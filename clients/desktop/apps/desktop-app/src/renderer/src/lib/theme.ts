@@ -19,6 +19,12 @@ let activeSystemColorScheme:
     }
   | undefined;
 
+/**
+ * Publish the window surface color as the page's theme color. The main process
+ * follows it (`did-change-theme-color`) to paint each app window's native
+ * background, so a live resize grows into the same color this renderer paints,
+ * whatever theme and mode this window shows, a paired computer's included.
+ */
 function publishWindowSurfaceColor(): void {
   const color = resolveTokenHex(document.documentElement, '--bg-sidebar');
   if (color === null) return;
@@ -59,6 +65,9 @@ function applyColorMode(colorMode: ColorMode): void {
 
   const mediaQuery = window.matchMedia(SYSTEM_DARK_MODE_QUERY);
   const listener = (event: MediaQueryListEvent): void => {
+    // Defensively ignore a change event that was already queued when an
+    // explicit preference replaced System. Only the currently registered
+    // System listener may update the resolved mode.
     if (activeSystemColorScheme?.listener !== listener) return;
     applyResolvedColorMode(event.matches);
   };
@@ -94,6 +103,26 @@ export function applyTheme(theme: ThemeName, colorMode: ColorMode): void {
   applyColorMode(colorMode);
 }
 
+/**
+ * Interface scale is a uniform Electron zoom owned by the main process
+ * (`main/lib/ui-zoom.ts`): saving `uiScale` zooms every app window by
+ * `uiScale / 100`, so text, controls, radii, icons and insets grow together.
+ * The renderer never sets the zoom; it publishes what it observes:
+ *
+ * - `data-ui-scale="<N>"` on `<html>` — the selected percentage, written
+ *   optimistically by {@link applyUiScale} and kept truthful from the
+ *   effective zoom whenever `devicePixelRatio` changes;
+ * - `--ui-zoom` — the effective zoom factor, for CSS that must stay in
+ *   physical units (the macOS traffic-light reservation, which the corner
+ *   divides by this value because the lights never move);
+ * - `--border-hairline` — one device pixel: `devicePixelRatio` already
+ *   includes the page zoom, so `1 / devicePixelRatio` CSS px is exactly one
+ *   physical pixel at every zoom on every display, unlike the static
+ *   resolution media query in `canopy-tokens.css` that the web app keeps.
+ *
+ * Panel pull-out windows mirror `<html>`'s attributes and inline style from
+ * the opener (`panels/child-window-styles.ts`), so they inherit all three.
+ */
 const UI_SCALE_ATTRIBUTE = 'data-ui-scale';
 const UI_ZOOM_PROPERTY = '--ui-zoom';
 const BORDER_HAIRLINE_PROPERTY = '--border-hairline';
@@ -118,6 +147,12 @@ function publishUiZoomMetrics(options: { syncScaleAttribute: boolean }): void {
   }
 }
 
+/**
+ * Re-publishes the metrics every time `devicePixelRatio` changes — a zoom
+ * change or a move to a display with another native scale. A resolution
+ * media query for the current ratio stops matching on the first change, so
+ * the listener fires once and re-arms for the new ratio.
+ */
 function watchDevicePixelRatio(): void {
   if (typeof window.matchMedia !== 'function') return;
   if (devicePixelRatioWatch) {
@@ -139,12 +174,25 @@ function watchDevicePixelRatio(): void {
   devicePixelRatioWatch = { mediaQuery, listener };
 }
 
+/**
+ * Publishes the effective zoom metrics from the current renderer state and
+ * starts following `devicePixelRatio`. Called before React mounts so the
+ * hairline and `--ui-zoom` are right for the very first paint (the main
+ * process has already zoomed the window by then), and by every
+ * {@link applyUiScale}.
+ */
 export function installUiZoomMetrics(): void {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
   publishUiZoomMetrics({ syncScaleAttribute: true });
   if (!devicePixelRatioWatch) watchDevicePixelRatio();
 }
 
+/**
+ * Records the selected interface scale on `<html>` and refreshes the zoom
+ * metrics. The zoom itself follows from persisting the preference: the main
+ * process applies `uiScale / 100` to every window on save, after which the
+ * `devicePixelRatio` watcher republishes `--ui-zoom` and the hairline.
+ */
 export function applyUiScale(scale: number): void {
   document.documentElement.setAttribute(UI_SCALE_ATTRIBUTE, String(scale));
   publishUiZoomMetrics({ syncScaleAttribute: false });
@@ -168,6 +216,14 @@ export function applyChatWidth(width: PreferencesData['chatWidth']): void {
   }
 }
 
+/**
+ * Apply every display preference (named theme, color mode,
+ * scrollbar behavior, UI scale, chat width) to the current renderer's `<html>` in one
+ * call. Shared by startup hydration and the cross-window preference-sync
+ * broadcast so secondary renderers (e.g. the App Advisor window) update in
+ * immediate lockstep with the main window instead of waiting for the next
+ * show/reload.
+ */
 export function applyDisplayPreferences(
   preferences: Pick<
     PreferencesData,

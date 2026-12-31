@@ -1,3 +1,8 @@
+/**
+ * The desktop authorities Turn on writes through (CAN-10619): the Schedules
+ * tab's automation reads and writes, and the Triggers tab's save routes
+ * (its triggers, and Answer Telegram messages for CAN-10623).
+ */
 import {
   botScheduleRows,
   type BotScheduleRow,
@@ -13,12 +18,16 @@ import {
   saveDesktopBotTriggerChange,
 } from './desktop-bots-client';
 
+/** A Bot's routines as main lists them, with what each chat routine sends. */
 export interface DesktopBotRoutines {
   readonly rows: readonly BotScheduleRow[];
+  /** The prompt each chat routine sends, by id. */
   readonly prompts: ReadonlyMap<string, string>;
+  /** CAN-10514: each routine's stored revision as read with its prompt. */
   readonly revisions: ReadonlyMap<string, string>;
 }
 
+/** The Bot's schedules are the Schedules tab's: main's target read. */
 export async function readDesktopBotRoutines(
   botId: BotId,
 ): Promise<DesktopBotRoutines> {
@@ -65,6 +74,8 @@ export const DESKTOP_BOT_START_PORTS: BotStartPorts = {
     useFeatureFlagsStore
       .getState()
       .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key),
+  // CAN-10646: the one read of a Bot's triggers (core.bots.triggers.get);
+  // a new Bot is a custom Bot, whose read always carries the switch.
   readAnswersTelegram: async (botId) =>
     (await window.api.bots.loadTriggers({ botId })).answersTelegram ?? false,
   saveAnswersTelegram: saveDesktopBotAnswersTelegram,

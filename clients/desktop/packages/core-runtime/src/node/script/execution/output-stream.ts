@@ -12,7 +12,9 @@ import type {
 import type { ScriptExecutionWorker } from './worker-scripts';
 
 export const WORKER_SCRIPT_OUTPUT_AWAIT_START_MS = 60_000;
+/** A subscriber this many items behind has its line items dropped. */
 export const WORKER_SCRIPT_OUTPUT_BACKLOG = 64;
+/** How often a subscription rechecks a run that is still starting. */
 const STARTING_RECHECK_MS = 1_000;
 
 export interface WorkerScriptStreamHandlers {
@@ -23,6 +25,11 @@ export interface WorkerScriptStreamHandlers {
   ) => Promise<() => void>;
 }
 
+/**
+ * `worker.script.execution.output` over one worker's runs (CAN-5087): the
+ * started signal and lines of a run as the worker writes them, never resumed.
+ * Not in the worker registry; only hosts that serve remote runs compose it.
+ */
 export function createWorkerScriptStreamHandlers(
   worker: ScriptExecutionWorker,
   options: { readonly awaitStartMs?: number } = {},
@@ -59,6 +66,7 @@ export function createWorkerScriptStreamHandlers(
       const emit = (item: WorkerScriptExecutionOutputItem): boolean => {
         if (ended) return false;
         if (sink.emit(item) !== null) return true;
+        // The consumer closed the subscription.
         ended = true;
         cleanup();
         return false;
@@ -101,6 +109,7 @@ export function createWorkerScriptStreamHandlers(
           emit({ kind: 'lines', lines: cut, truncated });
         }
       };
+      // Registered before the state is read, so no transition is missed.
       unobserve = worker.observe(executionId, {
         onProcessStarted: emitStarted,
         onLines: (lines) => {
@@ -110,6 +119,8 @@ export function createWorkerScriptStreamHandlers(
           if (flushGap()) end();
         },
       });
+      // A run that fails before its process starts reports nothing, so a
+      // waiting subscription ends once no run with this id is executing.
       const recheck = (delayMs: number): void => {
         timer = setTimeout(() => {
           timer = null;

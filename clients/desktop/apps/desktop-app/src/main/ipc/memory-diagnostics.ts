@@ -26,6 +26,7 @@ export function registerMemoryDiagnosticsHandlers(): void {
         return false;
       }
 
+      // The service also checks the folder is a real directory in its root.
       const reportPath =
         getMemoryDiagnosticsService().resolveReportPath(reportId);
       if (reportPath === null) {

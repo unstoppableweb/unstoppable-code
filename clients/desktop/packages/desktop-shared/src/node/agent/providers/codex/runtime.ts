@@ -1,3 +1,10 @@
+/*
+ * In-process Codex provider runtime assembler (CAN-9909, Lane 3 PR 5).
+ *
+ * Only the composing host (`desktop-runtime.ts` on Electron main, or the core
+ * daemon's agent host) imports this module and installs its returned
+ * `CodexProviderRuntimePort` into `@canopy/core-runtime/node/agent/providers/codex`.
+ */
 import type { CodexProviderRuntimePort } from '@canopy/core-runtime/node/agent/providers/codex';
 import * as appServerClient from './app-server-client';
 import * as approvalPolicy from './approval-policy';
@@ -20,10 +27,12 @@ import * as speedPolicy from './speed-policy';
 import * as speedRouteContext from './speed-route-context';
 import * as transcriptSeed from './transcript-seed';
 
+/** Seeds are core-daemon's to write (CAN-9909 P4a); the host routes them. */
 export function createCodexProviderRuntime(
   publishSeed: CodexProviderRuntimePort['publishCodexReconstructionSeed'],
 ): CodexProviderRuntimePort {
   return {
+    // codex-worker-runtime
     onCodexWorkerRuntimeReplaced:
       codexWorkerRuntime.onCodexWorkerRuntimeReplaced,
     acquireCodexWorkerRuntime: codexWorkerRuntime.acquireCodexWorkerRuntime,
@@ -33,9 +42,11 @@ export function createCodexProviderRuntime(
     codexRuntimeForWorkerRun: codexWorkerRuntime.codexRuntimeForWorkerRun,
     getCodexWorkerRuntime: codexWorkerRuntime.getCodexWorkerRuntime,
 
+    // codex-gateway-proxy-service
     getCodexGatewayProxyService:
       codexGatewayProxyService.getCodexGatewayProxyService,
 
+    // capability-store
     getDesktopCodexCapabilityStore:
       capabilityStore.getDesktopCodexCapabilityStore,
     collectDesktopCodexCapabilityGarbage:
@@ -43,15 +54,18 @@ export function createCodexProviderRuntime(
     resetDesktopCodexCapabilityStoreForTests:
       capabilityStore.resetDesktopCodexCapabilityStoreForTests,
 
+    // codex-discovery
     discoverSelectedCodexCapabilityRootSkills:
       codexDiscovery.discoverSelectedCodexCapabilityRootSkills,
     discoverCodexWorktreeEnvironment:
       codexDiscovery.discoverCodexWorktreeEnvironment,
 
+    // codex-runner
     createCodexDelegationRunner: codexRunner.createCodexDelegationRunner,
     buildCodexDelegationThreadParams:
       codexRunner.buildCodexDelegationThreadParams,
 
+    // app-server-client parsers
     parseGetAccountResponsePayload:
       appServerClient.parseGetAccountResponsePayload,
     parseGetAccountRateLimitsPayload:
@@ -60,6 +74,7 @@ export function createCodexProviderRuntime(
     codexThreadProviderRouteIdentity:
       appServerClient.codexThreadProviderRouteIdentity,
 
+    // approval-policy
     codexApprovalPolicyFor: approvalPolicy.codexApprovalPolicyFor,
     codexSandboxPolicyFor: approvalPolicy.codexSandboxPolicyFor,
     codexSandboxModeFor: approvalPolicy.codexSandboxModeFor,
@@ -72,21 +87,27 @@ export function createCodexProviderRuntime(
     codexNeedsSandboxReopen: approvalPolicy.codexNeedsSandboxReopen,
     codexTurnSandbox: approvalPolicy.codexTurnSandbox,
 
+    // canopy-dynamic-tools & dynamic-tool-spec
     buildCanopyDynamicToolSpecs: canopyDynamicTools.buildCanopyDynamicToolSpecs,
     defineCodexFunctionToolSpec: dynamicToolSpec.defineCodexFunctionToolSpec,
 
+    // capability-transition
     materializeCodexCapabilityTransition:
       capabilityTransition.materializeCodexCapabilityTransition,
 
+    // command-output-clamp
     getCodexCommandOutputTruncationNotice: () =>
       commandOutputClamp.CODEX_COMMAND_OUTPUT_TRUNCATION_NOTICE,
     clampCodexCommandOutput: commandOutputClamp.clampCodexCommandOutput,
 
+    // delivery-history
     readCodexDeliveryHistory: deliveryHistory.readCodexDeliveryHistory,
 
-    trackPendingCodexFork: forkThread.trackPendingCodexFork,
+    // fork-thread
+    forkCodexThreadByIdViaOneShot: forkThread.forkCodexThreadByIdViaOneShot,
     waitForPendingCodexFork: forkThread.waitForPendingCodexFork,
 
+    // gateway-model-catalog
     buildGatewayCompatibleCodexCatalog:
       gatewayModelCatalog.buildGatewayCompatibleCodexCatalog,
     ensureGatewayCompatibleCodexCatalog:
@@ -94,15 +115,19 @@ export function createCodexProviderRuntime(
     cleanupGatewayCompatibleCodexCatalog:
       gatewayModelCatalog.cleanupGatewayCompatibleCodexCatalog,
 
+    // mcp-launcher-command
     resolveDesktopCodexMcpLauncher:
       mcpLauncherCommand.resolveDesktopCodexMcpLauncher,
 
+    // reconstruction-seed-store
     publishCodexReconstructionSeed: publishSeed,
     readCodexReconstructionSeed:
       reconstructionSeedStore.readCodexReconstructionSeed,
 
+    // resolve-codex-home
     resolveCodexHomeWithoutSpawn: resolveCodexHome.resolveCodexHomeWithoutSpawn,
 
+    // speed-policy
     classifyCodexSpeedRouteProfile: speedPolicy.classifyCodexSpeedRouteProfile,
     buildCodexSpeedRouteFacts: speedPolicy.buildCodexSpeedRouteFacts,
     admitCodexSpeed: speedPolicy.admitCodexSpeed,
@@ -113,9 +138,11 @@ export function createCodexProviderRuntime(
     codexSpeedGatewayForOrigin: speedPolicy.codexSpeedGatewayForOrigin,
     reportCodexSpeedTurnFailure: speedPolicy.reportCodexSpeedTurnFailure,
 
+    // speed-route-context
     predictCodexSpeedRouteFacts: speedRouteContext.predictCodexSpeedRouteFacts,
     readCodexSpeedRouteFacts: speedRouteContext.readCodexSpeedRouteFacts,
 
+    // transcript-seed
     persistedMessagesToCodexSeedItems:
       transcriptSeed.persistedMessagesToCodexSeedItems,
     loadPersistedCodexFallbackSeedItems:

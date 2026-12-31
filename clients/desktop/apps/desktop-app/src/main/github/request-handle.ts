@@ -1,15 +1,18 @@
 import {
   GitHubRequestError,
+  sameGitHubRepository,
   type GitHubPullRequestRecord,
-} from '@canopy/core-runtime/node/github/request-handle';
-import type { CorePullRequestHost } from '@canopy/core-runtime/node/github/core-pull-request';
-import { sameGitHubRepository } from '@canopy/core-runtime/node/github/pull-request-ids';
+  type GitHubRepositoryRecord,
+  type GitHubRequestHandle,
+  type GitHubRepositoryRef,
+} from '@canopy/core-runtime/node/github';
 import { getGitHubMergeQueue } from '../lib/github-merge-queue-read-model';
 import {
   classifyPrMergeError,
   mergePrForRemote,
   readGitHubPullRequestMergePolicy,
 } from '../lib/github-pr';
+import { describeGitHubCredential } from '../lib/github-auth';
 import {
   GitHubBrokerCredentialResetError,
   isGitHubBrokerError,
@@ -19,10 +22,22 @@ import {
   createGitHubPullRequest,
   findOpenGitHubPullRequestForBranch,
   readGitHubBranchHead,
+  reopenGitHubPullRequest,
+  replaceGitHubPullRequestLabels,
+  requestGitHubPullRequestReviewers,
   updateGitHubPullRequest,
 } from '../lib/github-pr-writes';
 import {
+  listOpenPullRequestsForRepo,
+  searchOpenPullRequestsForRepo,
+  searchOpenPullRequestsForRepository,
+} from '../lib/github-pr-listing';
+import {
+  getGitHubPullRequestStatus,
   invalidateGitHubPullRequest,
+  githubPullRequestDetailOf,
+  isCompleteGitHubPullRequestDetail,
+  listGitHubPullRequestProjections,
   readGitHubPullRequestProjection,
   type GitHubPullRequestProjection,
 } from '../lib/github-pr-read-model';
@@ -30,13 +45,23 @@ import {
   isDuplicatePrError,
   isPrBaseBranchCreationError,
 } from '../lib/github-pr-rejections';
+import type { CoreIntegrationGitHubRepositoryAccess } from '@canopy/protocol/canopy-core';
+import { readGitHubRepositoriesInDaemon } from '../canopy-runtime/daemon-github-repositories-route';
 import {
   currentGitHubProjection,
   type PullRequestWriteCapture,
 } from './projection-capture';
 
+// Spend-summary labels for the canonical reads.
 const GET_CALLER = 'core-pull-request-get';
+const LIST_CALLER = 'core-pull-request-list';
+// Today's resolver read, which `github:resolve-pull-request` keeps.
+const RESOLVER_READ = {
+  priority: 'interactive',
+  caller: 'pr-resolver',
+} as const;
 
+/** The host's failure as a typed handle error; the host error stays its cause. */
 function requestError(error: unknown): unknown {
   if (error instanceof GitHubRequestError) return error;
   if (error instanceof GitHubBrokerCredentialResetError)
@@ -80,6 +105,13 @@ async function mapped<T>(read: () => Promise<T>): Promise<T> {
   }
 }
 
+function projectionUnavailable(): GitHubRequestError {
+  return new GitHubRequestError(
+    'projection_unavailable',
+    'The compatibility projection read no canonical pull request.',
+  );
+}
+
 function pullRequestRecord({
   view,
   detail,
@@ -105,6 +137,7 @@ function pullRequestRecord({
   };
 }
 
+/** A GitHub refusal of a write, typed; the host error stays its cause. */
 function writeRejection(error: unknown, duplicate: boolean): unknown {
   if (duplicate && isDuplicatePrError(error))
     return new GitHubRequestError(
@@ -121,21 +154,73 @@ function writeRejection(error: unknown, duplicate: boolean): unknown {
   return requestError(error);
 }
 
+/** The write capture of the projection this call runs in, if any. */
 function writeCapture(): PullRequestWriteCapture | undefined {
   const capture = currentGitHubProjection();
   return capture?.kind === 'write' ? capture : undefined;
 }
 
-function servedByDaemon(): Promise<never> {
-  return Promise.reject(
-    new GitHubRequestError(
-      'unavailable',
-      'The background service serves this pull request operation.',
+function repositoryRecord(
+  access: CoreIntegrationGitHubRepositoryAccess,
+): GitHubRepositoryRecord {
+  return {
+    fullName: access.fullName,
+    webUrl: access.htmlUrl,
+    permissions: (['pull', 'push', 'admin'] as const).filter(
+      (permission) => access.permissions[permission],
     ),
-  );
+    updatedAt: access.updatedAt,
+  };
 }
 
-const handle: CorePullRequestHost['github'] = {
+/** Full records for canonical search; IPC captures only today's summary read. */
+export async function readPullRequestTitleSearch(
+  repoPath: string,
+  resolveRepository: () => Promise<GitHubRepositoryRef>,
+  query: string,
+  limit: number,
+  signal: AbortSignal,
+): Promise<{
+  github: GitHubRepositoryRef;
+  records: readonly GitHubPullRequestRecord[];
+}> {
+  return mapped(async () => {
+    const capture = currentGitHubProjection();
+    if (capture?.kind === 'search') {
+      capture.legacy = await searchOpenPullRequestsForRepo(repoPath, query);
+      throw projectionUnavailable();
+    }
+    // IPC's legacy cache resolves origin only on a miss. Canonical reads
+    // instead bind the repository before searching, without the path cache.
+    const repository = await resolveRepository();
+    const summaries = await searchOpenPullRequestsForRepository(
+      repository,
+      query,
+      signal,
+    );
+    const records = await Promise.all(
+      summaries
+        .slice(0, limit)
+        .map((summary) =>
+          handle.getPullRequest(
+            { ...repository, number: summary.number },
+            { refresh: false, signal },
+          ),
+        ),
+    );
+    return { github: repository, records };
+  });
+}
+
+/**
+ * The desktop's only `GitHubRequestHandle`: today's secure store, broker,
+ * shared pull-request read model and listings, behind results-only members.
+ * Inside a compatibility projection it makes today's read instead and
+ * captures its legacy result (CAN-4109). The daemon vault replaces this
+ * implementation, not the interface (CAN-4415).
+ */
+const handle: GitHubRequestHandle = {
+  describe: describeGitHubCredential,
   getMergeQueue: (params) => mapped(() => getGitHubMergeQueue(params)),
   getMergePolicy: (ref) =>
     mapped(async () => {
@@ -183,6 +268,7 @@ const handle: CorePullRequestHost['github'] = {
                 );
                 return projection.state === 'merged' ? true : null;
               } catch {
+                // Keep the legacy writer's verification and IPC result on a full-read failure.
                 projection = null;
                 return null;
               }
@@ -218,24 +304,72 @@ const handle: CorePullRequestHost['github'] = {
     }),
   getPullRequest: (ref, options) =>
     mapped(async (): Promise<GitHubPullRequestRecord> => {
-      const record = pullRequestRecord(
-        await readGitHubPullRequestProjection(ref, {
-          refresh: options.refresh,
-          caller: GET_CALLER,
-          ...(options.signal ? { signal: options.signal } : {}),
-        }),
-      );
       const capture = currentGitHubProjection();
-      if (capture?.kind === 'merge') {
-        capture.current = record;
-        if (capture.policy === undefined) {
-          capture.policy = await readGitHubPullRequestMergePolicy(ref);
-          capture.policyRead = { ref, record };
+      if (capture?.kind !== 'resolve') {
+        const record = pullRequestRecord(
+          await readGitHubPullRequestProjection(ref, {
+            refresh: options.refresh,
+            caller: GET_CALLER,
+            ...(options.signal ? { signal: options.signal } : {}),
+          }),
+        );
+        if (capture?.kind === 'merge') {
+          capture.current = record;
+          if (capture.policy === undefined) {
+            capture.policy = await readGitHubPullRequestMergePolicy(ref);
+            capture.policyRead = { ref, record };
+          }
         }
+        return record;
       }
-      return record;
+      // The resolver's own read, exactly as before; its view is the legacy
+      // answer. Its detail stands in only when that read listed everything.
+      if (capture.resolvedRepoPath !== capture.repoPath)
+        throw projectionUnavailable();
+      const view = await getGitHubPullRequestStatus(ref, { ...RESOLVER_READ });
+      capture.view = view;
+      const detail = githubPullRequestDetailOf(view);
+      if (!detail || !isCompleteGitHubPullRequestDetail(detail))
+        throw projectionUnavailable();
+      return pullRequestRecord({ view, detail });
     }),
-  listPullRequests: servedByDaemon,
+  listPullRequests: (repository, page, options) =>
+    mapped(async () => {
+      const capture = currentGitHubProjection();
+      if (capture?.kind === 'list') {
+        // Today's single REST listing and its per-path cache (rail answer
+        // Q2 (a)); the canonical full read runs only for canonical callers.
+        if (capture.resolvedRepoPath !== capture.repoPath)
+          throw projectionUnavailable();
+        capture.legacy = await listOpenPullRequestsForRepo(capture.repoPath, {
+          owner: repository.owner,
+          repo: repository.repo,
+        });
+        throw projectionUnavailable();
+      }
+      const listed = await listGitHubPullRequestProjections(
+        repository,
+        { states: page.states, first: page.first, after: page.after },
+        {
+          caller: LIST_CALLER,
+          ...(options.signal ? { signal: options.signal } : {}),
+        },
+      );
+      return {
+        pullRequests: listed.pullRequests.map(pullRequestRecord),
+        endCursor: listed.endCursor,
+      };
+    }),
+  // CAN-9912 L6 (Ruling 12:38): forwarded to core-daemon's listing, the
+  // only GitHub listing path; its failure passes through, nothing is read
+  // in process.
+  listRepositories: async (options) => {
+    const snapshot = await readGitHubRepositoriesInDaemon({}, options.signal);
+    return {
+      snapshotId: snapshot.snapshotId,
+      repositories: snapshot.access.map(repositoryRecord),
+    };
+  },
   getBranchHead: (repository, branch, options) =>
     mapped(async () => {
       const sha = await readGitHubBranchHead(
@@ -245,6 +379,8 @@ const handle: CorePullRequestHost['github'] = {
       );
       return sha === null ? null : { sha };
     }),
+  // The writes take no signal: a sent GitHub mutation is never aborted. In a
+  // projection they record that one was sent, and what it wrote.
   createPullRequest: async (repository, input) => {
     const capture = writeCapture();
     if (capture) capture.mutationSent = true;
@@ -270,6 +406,7 @@ const handle: CorePullRequestHost['github'] = {
         headBranch,
         options.signal,
       );
+      // Inside a write projection this is the adoption of GitHub's duplicate.
       const capture = writeCapture();
       if (found && capture && capture.written === undefined)
         capture.written = { ...found, created: false };
@@ -303,10 +440,37 @@ const handle: CorePullRequestHost['github'] = {
     if (capture) capture.written = { ...closed, created: false };
     return closed;
   },
-  reopenPullRequest: servedByDaemon,
-  replacePullRequestLabels: servedByDaemon,
-  requestPullRequestReviewers: servedByDaemon,
+  reopenPullRequest: async (ref) => {
+    const capture = writeCapture();
+    if (capture) capture.mutationSent = true;
+    let reopened: { number: number; url: string };
+    try {
+      reopened = await reopenGitHubPullRequest(ref);
+    } catch (error) {
+      throw writeRejection(error, false);
+    }
+    if (capture) capture.written = { ...reopened, created: false };
+    return reopened;
+  },
+  replacePullRequestLabels: async (ref, labels) => {
+    const capture = writeCapture();
+    if (capture) capture.mutationSent = true;
+    try {
+      await replaceGitHubPullRequestLabels(ref, labels);
+    } catch (error) {
+      throw writeRejection(error, false);
+    }
+  },
+  requestPullRequestReviewers: async (ref, reviewers) => {
+    const capture = writeCapture();
+    if (capture) capture.mutationSent = true;
+    try {
+      await requestGitHubPullRequestReviewers(ref, reviewers);
+    } catch (error) {
+      throw writeRejection(error, false);
+    }
+  },
 };
 
-export const desktopGitHubRequestHandle: CorePullRequestHost['github'] =
+export const desktopGitHubRequestHandle: GitHubRequestHandle =
   Object.freeze(handle);

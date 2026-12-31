@@ -10,6 +10,7 @@ import type {
 } from '@/lib/chat-interest/tracker';
 import { chatInterestRefKey } from '@/lib/chat-interest/tracker';
 import { registerPairedTeardown } from '@/lib/paired-teardown';
+import { applyCanonicalChanges } from './canonical-changes';
 import { chatScopeKey } from './revisioned-sync';
 import { registerStaleChatCatchUpResetHandler } from './stale-catch-up-reset';
 import { chatStoreApi } from './store-ref';
@@ -23,12 +24,6 @@ import {
   loadChatTranscriptPage,
   TRANSCRIPT_PAGE_LOAD_ERROR,
 } from './transcript-pages';
-import {
-  replayRecordedChanges,
-  startTranscriptReadRecording,
-  transcriptReadRecordings,
-  type TranscriptReadRecording,
-} from './transcript-read-recording';
 
 export interface StaleChatCatchUpHost {
   current(): ChatInterest | null;
@@ -42,8 +37,10 @@ export interface StaleChatCatchUpState {
 }
 
 interface Recording {
-  readonly read: TranscriptReadRecording;
+  target: ChatInterestChatRef;
+  generation: number;
   cancelled: boolean;
+  changes: Array<{ revision: number; changes: ChatStateChange[] }>;
 }
 
 interface PublishedCatchUpEntry {
@@ -63,6 +60,7 @@ export function getStaleChatCatchUpState(
   return states.get(chatInterestRefKey(target))?.state ?? idle;
 }
 
+/** A catch-up read for `target` is running (including its first 300 ms). */
 export function isStaleChatCatchUpRunning(
   target: ChatInterestChatRef,
 ): boolean {
@@ -86,6 +84,10 @@ function publish(
   listeners.forEach((listener) => listener());
 }
 
+/**
+ * Clears failed catch-up error entries for a reconnected scope so still-focused
+ * stale tabs retry catch-up once the scope refresh finishes.
+ */
 export function clearFailedStaleChatCatchUpForScope(
   projectId: string,
   worktreeId: string,
@@ -110,11 +112,15 @@ export function clearFailedStaleChatCatchUpForScope(
 
 registerStaleChatCatchUpResetHandler(clearFailedStaleChatCatchUpForScope);
 
+// A torn-down paired computer's recorded changes and catch-up states go, and
+// its reads in flight install nothing (CAN-8307).
 registerPairedTeardown('stale chat catch-ups', (drops) => {
   let changed = false;
   for (const [key, recording] of Array.from(recordings.entries()))
-    if (drops(recording.read.target.projectId)) {
+    if (drops(recording.target.projectId)) {
       recording.cancelled = true;
+      // A catch-up still awaiting holds the recording: its bodies go now.
+      recording.changes = [];
       recordings.delete(key);
       changed = true;
     }
@@ -126,10 +132,12 @@ registerPairedTeardown('stale chat catch-ups', (drops) => {
   if (changed) listeners.forEach((listener) => listener());
 });
 
+/** Called inside canonical publication, before store subscribers can start a read.
+ * Cadence batches may contain several transcript revisions; retain each boundary. */
 export function recordStaleChatCatchUpChanges(
   event: ChatStateChangedEvent,
 ): void {
-  for (const recording of Array.from(transcriptReadRecordings)) {
+  for (const recording of Array.from(recordings.values())) {
     const { target } = recording;
     if (
       target.projectId !== event.projectId ||
@@ -175,11 +183,12 @@ export function recordStaleChatCatchUpChanges(
   }
 }
 
+/** A scope snapshot supersedes any body history recorded during its read. */
 export function invalidateStaleChatCatchUpScope(
   projectId: string,
   worktreeId: string,
 ): void {
-  for (const recording of Array.from(transcriptReadRecordings)) {
+  for (const recording of Array.from(recordings.values())) {
     if (
       recording.target.projectId === projectId &&
       recording.target.worktreeId === worktreeId
@@ -191,6 +200,12 @@ export function invalidateStaleChatCatchUpScope(
 
 class RestartCatchUp extends Error {}
 
+/**
+ * Keep cached rows until one newest page plus its live overlap installs
+ * atomically. On a paired computer that ended the session, only the person
+ * (`userAsked`, as Retry does) reads again: anything else would open a fresh
+ * session the host ended (CAN-8698).
+ */
 export async function catchUpStaleChat(
   target: ChatInterestChatRef,
   flushInterest: () => Promise<void>,
@@ -198,6 +213,11 @@ export async function catchUpStaleChat(
 ): Promise<void> {
   const key = chatInterestRefKey(target);
   if (recordings.has(key)) return;
+  /**
+   * Checked right before each automatic read, not once: the session can end
+   * during any await, and every paired read takes a new hold. When it has
+   * ended, the catch-up stops with nothing shown.
+   */
   const endedBeforeRead = (): boolean => {
     const paired = pairedComputerConnectionForProject(
       usePairedComputerConnectionStore.getState(),
@@ -213,8 +233,12 @@ export async function catchUpStaleChat(
   if (endedBeforeRead()) return;
   const api = chatStoreApi();
   const scopeKey = chatScopeKey(target.projectId, target.worktreeId);
-  const read = startTranscriptReadRecording(target);
-  const recording: Recording = { read, cancelled: false };
+  const recording: Recording = {
+    target,
+    generation: 0,
+    cancelled: false,
+    changes: [],
+  };
   recordings.set(key, recording);
   const cached = api
     .getState()
@@ -225,7 +249,10 @@ export async function catchUpStaleChat(
     if (!recording.cancelled) publish(target, { loading: true, error: null });
   }, 300);
   try {
+    // Record before awaiting the acknowledgement too: main can publish a body
+    // after applying focus but before the invoke reply reaches this window.
     await flushInterest();
+    // Torn down meanwhile (CAN-8307): nothing reads again.
     if (recording.cancelled) return;
     if (api.getState().chatStateSync[scopeKey]?.phase !== 'live') {
       if (endedBeforeRead()) return;
@@ -237,19 +264,31 @@ export async function catchUpStaleChat(
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (recording.cancelled) return;
       if (endedBeforeRead()) return;
-      read.changes = [];
-      const generation = read.generation;
+      recording.changes = [];
+      const generation = recording.generation;
       try {
         await loadChatTranscriptPage(target, false, undefined, {
           catchUp: (current, page) => {
-            if (recording.cancelled || generation !== read.generation)
+            if (recording.cancelled || generation !== recording.generation)
               throw new RestartCatchUp();
-            const next = replayRecordedChanges(
-              installTranscriptPage(current, page, false),
-              current,
-              page,
-              read,
+            const installed = installTranscriptPage(current, page, false);
+            const changes = recording.changes.flatMap((entry) =>
+              entry.revision > page.transcriptRevision ? entry.changes : [],
             );
+            const projection = applyCanonicalChanges(
+              {
+                chatState: { tabs: [installed], activeTabId: target.chatId },
+                archives: [],
+                runtimeByChatId: {},
+                pendingQuestions: {},
+              },
+              changes,
+              target,
+            );
+            const next = projection.chatState.tabs[0];
+            // TODOs fold the full canonical transcript, not only this newest page.
+            next.currentTodos = current.currentTodos;
+            next.currentTaskTodos = current.currentTaskTodos;
             delete next.transcriptStale;
             return next;
           },
@@ -266,7 +305,6 @@ export async function catchUpStaleChat(
     throw new Error(TRANSCRIPT_PAGE_LOAD_ERROR);
   } finally {
     clearTimeout(timer);
-    transcriptReadRecordings.delete(read);
     if (recordings.get(key) === recording) recordings.delete(key);
   }
 }
@@ -281,12 +319,16 @@ export function startStaleChatCatchUp(host: StaleChatCatchUpHost): () => void {
     const storeState = api.getState();
     for (const target of refs) {
       const scopeKey = chatScopeKey(target.projectId, target.worktreeId);
+      // Wait for an in-flight reconnect/gap refresh to settle before starting
+      // paged catch-up so we read against the refreshed scope revision.
       if (storeState.chatStateSync[scopeKey]?.phase === 'refreshing') {
         continue;
       }
       const tab = storeState.worktreeChats[scopeKey]?.tabs.find(
         (tab) => tab.id === target.chatId,
       );
+      // Only stale tabs; an unhydrated focused chat stays with today's
+      // selection path.
       if (
         tab?.transcriptStale &&
         (!previous.has(chatInterestRefKey(target)) ||

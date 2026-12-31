@@ -1,4 +1,3 @@
-import { bindTransferEntry } from './session-transfer';
 import { randomUUID } from 'node:crypto';
 import { readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -46,6 +45,13 @@ import {
   type WorkEntryRepository,
 } from './repository';
 
+// core-daemon's Work Entry reorder and update for the proven peer (CAN-9912 L6
+// W5) and the Cowork Auto Delete baseline (CAN-10387): a co-writer beside
+// main, under the registry lockfile and retired marker. Its read-only list
+// reads the same file without the lock, as main does: every install is an
+// atomic rename. Main holds the runtime-start reservation and archive lock
+// across a title or status update.
+
 export const W5_HOSTED_WORK_ENTRY_OPERATIONS = [
   'core.workEntry.reorder',
   'core.workEntry.list',
@@ -60,8 +66,10 @@ const MODULE = 'packages/core-runtime/src/node/work-entries/daemon-host.ts';
 const ROWS: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP;
 
 export interface W5WorkEntryHostDeps {
+  /** `<data>/app-workspaces`, where Bot registries and group files sit. */
   readonly appWorkspacesRoot: string;
   readonly rename: WorkEntryRegistryIo['rename'];
+  /** Electron main's `guardBotStorage`: refuses a custom Bot's write it would. */
   guardBotStorage(
     workspaceId: string,
     targets: readonly string[],
@@ -77,7 +85,6 @@ export interface W5WorkEntryHostOptions extends W5WorkEntryHostDeps {
   orderGroups(state: {
     groups: SidebarItemGroup[];
     order: string[];
-    pinnedIds?: ReadonlySet<string>;
   }): SidebarItemGroup[];
 }
 
@@ -87,6 +94,7 @@ const orMissing = <T>(read: Promise<T>, missing: T): Promise<T> =>
     throw error;
   });
 
+/** A list refusal, typed; main then reads the registry itself. */
 function listRefusal(error: unknown): never {
   const refused = error instanceof WorkEntryWorkspaceRefusedError;
   throw new CanopyOperationError(
@@ -112,7 +120,6 @@ function listRefusal(error: unknown): never {
 }
 
 export interface W5WorkEntryHost {
-  readonly createTransferEntry: ReturnType<typeof bindTransferEntry>;
   readonly handlers: Pick<
     ReturnType<typeof createWorkEntryLifecycleHandlers>,
     'core.workEntry.reorder' | 'core.workEntry.update'
@@ -121,26 +128,27 @@ export interface W5WorkEntryHost {
       params: CoreWorkEntryListParams,
     ) => Promise<CoreWorkEntryListResult>;
   };
+  /**
+   * Main's `touchAllWorkEntries`: stamps every row's `lastTouchedAt` with
+   * `touchedAt`, under the registry lock, for a Cowork save that turns Auto
+   * Delete on (CAN-10387). A retired, missing or unindexed workspace refuses.
+   */
   touchAll(
     workspaceId: string,
     touchedAt: string,
     options?: { readonly assertCanCommit?: () => void },
   ): Promise<void>;
+  /** Read-only Work Entry grouping projection, for `core.sidebar.group.list` (CAN-9905). */
   readEntries(
     workspaceId: string,
     signal?: AbortSignal,
   ): Promise<readonly SidebarGroupWorkEntryRow[]>;
-  removeIfUnstarted(
-    workspaceId: string,
-    entryId: string,
-    createdAt: string,
-    options: { readonly isEmpty: () => Promise<boolean> },
-  ): Promise<boolean>;
 }
 
 export function createW5WorkEntryHost(
   options: W5WorkEntryHostOptions,
 ): W5WorkEntryHost {
+  // As Electron main's `getWorkspaceWorkEntriesFilePath`.
   const registryPath = (workspaceId: string): string =>
     join(
       isBotProjectId(workspaceId) ? options.appWorkspacesRoot : options.root,
@@ -152,12 +160,16 @@ export function createW5WorkEntryHost(
       stat(path).then(() => true),
       false,
     );
+  // A custom Bot's registry, lockfile and group sidecar writes: guard first.
   const guard = (path: string): Promise<void> => {
     const workspaceId = basename(dirname(path));
     return isCustomBotProject(workspaceId)
       ? options.guardBotStorage(workspaceId, [path])
       : Promise.resolve();
   };
+  // `false`: deleted (retired by another process, its folder gone, or a
+  // Cowork workspace the index no longer lists); `null`: the index can't
+  // tell. One index read per check.
   const liveness = async (workspaceId: string): Promise<boolean | null> => {
     const path = registryPath(workspaceId);
     if (
@@ -194,10 +206,12 @@ export function createW5WorkEntryHost(
         : 'manual';
     },
     readWorkEntries: (workspaceId) => repository.readStrict(workspaceId),
+    // Work Entry reconciles use neither.
     readPreference: () => Promise.resolve(false),
     requireAppliedInventory: () => Promise.resolve(),
     stackUnits: () => [],
   });
+  // The work_entries row must still name the daemon a co-writer.
   const assertWriteAdmitted = (): void => {
     const row = ROWS.find(({ id }) => id === 'work_entries');
     if (
@@ -212,6 +226,7 @@ export function createW5WorkEntryHost(
       io: {
         readText: (path) => orMissing(readFile(path, 'utf8'), null),
         exists,
+        // The lock port refused a missing folder before this: never mkdir.
         mkdirParent: guard,
         tempPath: (path) =>
           join(dirname(path), `.work-entries-${randomUUID()}.tmp`),
@@ -236,10 +251,13 @@ export function createW5WorkEntryHost(
         try {
           await guard(registryPath(workspaceId));
         } catch (error) {
+          // As main: a refused Bot store refuses at its first write.
           return work(() => {
             throw error;
           });
         }
+        // Under the lock, before the reconcile and again at the write: a
+        // deletion that retired or unindexed it since refuses.
         const assertLive = async (): Promise<void> => {
           const live = await liveness(workspaceId);
           if (live === null)
@@ -250,6 +268,7 @@ export function createW5WorkEntryHost(
           if (!live) throw workEntryProjectDeletedError(workspaceId);
         };
         return fencedLock(workspaceId, async (prepare) => {
+          // A Bot with no folder keeps its no-op answer: Cowork only here.
           if (!isBotProjectId(workspaceId)) await assertLive();
           return work(async (createParent) => {
             await prepare(createParent);
@@ -262,6 +281,7 @@ export function createW5WorkEntryHost(
     throw new Error('Not served by core-daemon');
   };
   const host: WorkEntryLifecycleHost = {
+    // Main's `assertWorkEntryWorkspace`: a Bot project or a Cowork manifest.
     async resolveWorkspace(workspaceId) {
       if (isBotProjectId(workspaceId)) return workspaceId;
       const read = await options.readManifest(workspaceId);
@@ -283,26 +303,22 @@ export function createW5WorkEntryHost(
     delete: unserved,
     update: unserved,
     isRetired: async (workspaceId) => (await liveness(workspaceId)) === false,
+    // Electron main signals its list after the daemon answers.
     onListChanged: () => undefined,
   };
   const { 'core.workEntry.reorder': reorder } =
     createWorkEntryLifecycleHandlers(host);
   return {
-    createTransferEntry: bindTransferEntry(
-      host,
-      repository,
-      options,
-      ROWS,
-      MODULE,
-    ),
     handlers: {
       'core.workEntry.reorder': reorder,
+      // One W5 registration and replay table for every patch, including pins.
       'core.workEntry.update': createWorkEntryFullUpdateHandler({
         repository,
         assertWriteAdmitted,
         resolveWorkspace: (workspaceId) => host.resolveWorkspace(workspaceId),
         isRetired: (workspaceId) => host.isRetired(workspaceId),
       }),
+      // A missing registry lists empty; an unreadable one refuses.
       async 'core.workEntry.list'({ workspaceId }) {
         const read = await host
           .resolveWorkspace(workspaceId)
@@ -342,9 +358,5 @@ export function createW5WorkEntryHost(
     },
     readEntries: (workspaceId, signal) =>
       streamWorkEntriesForSidebarGroups(registryPath(workspaceId), signal),
-    removeIfUnstarted: (workspaceId, entryId, createdAt, removeOptions) =>
-      repository.removeIfUnstarted(workspaceId, entryId, createdAt, {
-        isEmpty: removeOptions.isEmpty,
-      }),
   };
 }

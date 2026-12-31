@@ -7,16 +7,25 @@ import {
   type OneWindowCapability,
 } from '@canopy/protocol/remote-control/channels';
 import {
-  withoutPluginBase,
   withoutSendSteerIntent,
   type HelloResult,
   type RemoteVersion,
 } from '../remote-protocol';
 import type { WindowlessSessionPolicy } from './paired-computer-connections';
 
+/**
+ * The windowless session policy of the one-window work (CAN-7761): the
+ * hello carries CAN-7758's one-window profile, and a channel is allowed
+ * only when it is on the reviewed list and the computer announced its
+ * capability in the hello (`oneWindowHostChannels`). Calls and sends also
+ * pass `oneWindowInvocationAllowed` on their arguments. Main injects it only
+ * while the one-window switch is on.
+ */
 export function createOneWindowSessionPolicy(
   local: RemoteVersion,
 ): WindowlessSessionPolicy {
+  // Pushes and invokes are checked one by one, so each hello's capability and
+  // channel sets are built once.
   const capabilitiesByHello = new WeakMap<
     HelloResult,
     ReadonlySet<OneWindowCapability>
@@ -48,20 +57,22 @@ export function createOneWindowSessionPolicy(
     allowsInvocation: (channel, args, hello) =>
       channelsOf(hello).has(channel) &&
       oneWindowInvocationAllowed(channel, args, capabilitiesOf(hello)),
-    prepareInvocation: (channel, args, hello) => {
-      const capabilities = capabilitiesOf(hello);
-      const send = capabilities.has('steerIntent')
+    // A send's steer request goes only to a computer that announced it;
+    // without it the message goes as a plain send and queues (CAN-10289).
+    prepareInvocation: (channel, args, hello) => [
+      ...(capabilitiesOf(hello).has('steerIntent')
         ? args
-        : withoutSendSteerIntent(channel, args);
-      return [
-        ...(capabilities.has('pluginBase')
-          ? send
-          : withoutPluginBase(channel, send)),
-      ];
-    },
+        : withoutSendSteerIntent(channel, args)),
+    ],
   };
 }
 
+/**
+ * The one-window capabilities a computer serves to this one, sorted as
+ * `ONE_WINDOW_CAPABILITIES`. Uses the host's announced capability set directly
+ * so capabilities sharing a multiplexed channel (`send` vs `createChat`) stay
+ * negotiated separately.
+ */
 export function oneWindowHostCapabilities(
   hello: HelloResult,
   local: RemoteVersion,
@@ -73,11 +84,20 @@ export function oneWindowHostCapabilities(
   );
 }
 
+/** The one-window switch as main reads it (`main/lib/one-window-switch.ts`). */
 export interface OneWindowSwitch {
   isEnabled: () => boolean;
+  /** Returns the unsubscribe. */
   onChange: (listener: (enabled: boolean) => void) => () => void;
 }
 
+/**
+ * Keeps the service's windowless policy in step with the switch: `policy`
+ * while it is on, none while it is off. The switch reads off until startup
+ * has read the saved choice and while preferences are unconfirmed, and turns
+ * off when a failed recovery latches; each time it goes off every windowless
+ * session closes and every hold is dropped. Returns the unsubscribe.
+ */
 export function followOneWindowSwitch(
   service: {
     setWindowlessSession: (policy: WindowlessSessionPolicy | null) => void;

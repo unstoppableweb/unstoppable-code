@@ -73,12 +73,15 @@ function sharedList(
     if (start.kind === 'refused') throw accountFailure(start);
     if (start.accountId !== expectedAccountId)
       throw refused('failed_precondition');
+    // Custody alone answered nothing definite: never call Cloud for it.
     if (custodyOnly) throw refused('unavailable');
     const params = new URLSearchParams();
     if (createdBy) params.set('createdBy', createdBy);
     if (query) params.set('q', query);
     const base = `/api/v1/${apiNamespace}/workspace-template-shares`;
     const path = params.size ? `${base}?${params}` : base;
+    // Custody leaving this account or generation (a sign-out or switch the
+    // desktop reconciled) ends the fetch at once.
     const moved = new AbortController();
     const stop = requests.onAccountChanged(() => {
       void requests.current().then(
@@ -95,6 +98,7 @@ function sharedList(
     });
     const live = AbortSignal.any([signal, moved.signal]);
     try {
+      // One attempt: main retries transient outages, admitting each again.
       const reply = await requests.request({
         audience: { operation: SHARED_LIST, key: requestId },
         path,
@@ -105,6 +109,8 @@ function sharedList(
         requireValidated401: true,
       });
       if (reply.kind === 'refused') {
+        // A 401 on the original generation while a newer same-account
+        // credential took its place expires nothing the caller now holds.
         const now = reply.reason === 'rejected' && (await requests.current());
         if (
           now &&
@@ -132,6 +138,7 @@ function sharedList(
           },
         });
       }
+      // Another status is an outage main does not retry on its own.
       if (reply.status !== 200)
         throw new CanopyOperationError({
           kind: 'unavailable',
@@ -157,6 +164,7 @@ function sharedList(
         signal.aborted
       )
         throw error;
+      // Ended by custody moving: an expiry or sign-out still asks for sign-in.
       const now = await requests.current();
       throw now.kind === 'refused'
         ? accountFailure(now)

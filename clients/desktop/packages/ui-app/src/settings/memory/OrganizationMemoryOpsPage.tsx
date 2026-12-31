@@ -6,6 +6,7 @@ import { memoryOrganizationId } from './memory-route';
 import { OpsView } from './OpsView';
 import { OrganizationMemoryLayout } from './OrganizationMemoryLayout';
 
+/** `/organization/[orgId]/memory/ops`: ingest jobs, search log, and configuration. */
 export function OrganizationMemoryOpsPage({
   route,
   page,

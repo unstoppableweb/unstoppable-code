@@ -1,8 +1,4 @@
-export {
-  createClaudeWorkerRunner,
-  type ClaudeWorkerChat,
-  type ClaudeWorkerRunner,
-} from './runner';
+export { createClaudeWorkerRunner, type ClaudeWorkerRunner } from './runner';
 export {
   parseStructuredOutputSchema,
   validateStructuredOutputReport,
@@ -13,10 +9,6 @@ export {
   resolveClaudeWorkerConfigDir,
   type ResolvedClaudeWorkerConfigDir,
 } from './config-dir';
-export {
-  ClaudeWorkerSignInRefusedError,
-  type ClaudeWorkerSignInWork,
-} from './sign-in';
 export { ClaudeWorkerSpawnConfirmedNoTerminalError } from './spawn-lifecycle';
 export {
   readClaudeTranscriptSummary,
@@ -34,7 +26,6 @@ export {
 export { pinTranscriptRoot } from './transcript-root';
 export type {
   ClaudeWorkerMemoryExposure,
-  ClaudeWorkerRunGuard,
   ClaudeWorkerRunnerHookHandler,
   ClaudeWorkerRunnerOptions,
   ClaudeWorkerRunnerPolicyPort,
@@ -43,7 +34,6 @@ export type {
   ClaudeWorkerRunnerRouteSession,
   ClaudeWorkerRunnerScopePort,
   ClaudeWorkerRunnerStructuredResult,
-  ClaudeWorkerNetworkEnvironment,
   ClaudeWorkerRunnerTerminalPort,
   ClaudeWorkerStructuredResultOutcome,
 } from './types';

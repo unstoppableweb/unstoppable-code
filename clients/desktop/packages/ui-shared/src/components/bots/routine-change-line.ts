@@ -5,6 +5,10 @@ import {
   type BotProposalCardModel,
 } from './bot-proposal-card-model';
 
+/**
+ * A Bot's routine change that applied without a card (CAN-9953), as the
+ * host's result of the tool call names it: never the new text itself.
+ */
 export interface RoutineChangeCall {
   readonly undoId: string;
   readonly routineId: string;
@@ -13,7 +17,9 @@ export interface RoutineChangeCall {
   readonly changed: readonly string[];
 }
 
+/** What the line offers, read from the host, and the person's click. */
 export interface RoutineChangeLineState {
+  /** `open`: only the routine's own settings can turn it back on. */
   readonly state: 'available' | 'open' | 'undone' | null;
   readonly pending: boolean;
   readonly error:
@@ -51,6 +57,10 @@ function parsed(text: string): Record<string, unknown> {
   }
 }
 
+/**
+ * The card-free routine change a successful DispatchAction call made, or
+ * null. The host checks the ID belongs to the chat before it undoes anything.
+ */
 export function readRoutineChangeToolCall(
   toolName: string,
   input: string,
@@ -58,6 +68,7 @@ export function readRoutineChangeToolCall(
   trustedMcpNamespace: string,
 ): RoutineChangeCall | null {
   if (!result || result.isError) return null;
+  // Most calls stop here, before either text is parsed.
   if (!result.output.includes('"appliedWithoutAsking"')) return null;
   if (!isDispatchActionToolName(toolName, { trustedMcpNamespace })) return null;
   const { action } = parsed(input);
@@ -133,6 +144,10 @@ function messageOf(error: RoutineChangeLineState['error']): string | null {
   }
 }
 
+/**
+ * The one compact line under the tool call: what changed, and the button
+ * that takes it back. It is the same note as a Bot change's (CAN-8925).
+ */
 export function deriveRoutineChangeLineModel(
   call: RoutineChangeCall,
   { state, pending, error }: RoutineChangeLineState,
@@ -147,6 +162,7 @@ export function deriveRoutineChangeLineModel(
         : call.change === 'pause'
           ? LABELS.resume
           : BOT_PROPOSAL_CARD_LABELS.undo;
+  // Refused for good: the button goes until the chat is read again.
   const offered =
     (state === 'available' || state === 'open') &&
     error !== 'undo_changed' &&

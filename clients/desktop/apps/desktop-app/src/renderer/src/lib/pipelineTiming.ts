@@ -4,6 +4,8 @@ import type {
   StepResult,
 } from '@canopy/execution-engine/types/pipeline';
 
+// Timestamp and elapsed-time display helpers live in @canopy/ui-shared/lib so
+// the renderer and the shared pipeline popover share one implementation.
 import {
   TIMING_NOT_AVAILABLE,
   formatElapsed,

@@ -25,6 +25,11 @@ import type {
 import { withPrivacyClass } from '../account/privacy-class';
 import { useSettingsPrivacy } from '../host';
 
+/**
+ * The Operations view as plain display parts, so the view and its loading
+ * skeleton draw the same ones. The status filter's requests stay in the view.
+ */
+
 export const OPS_JOB_STATUSES: readonly ExplorerIngestJobStatus[] = [
   'PENDING',
   'RUNNING',
@@ -70,6 +75,7 @@ const JOB_COLUMNS: ReadonlyArray<DataTableColumn<ExplorerIngestJob>> = [
   },
 ];
 
+/** Plain jobs the loading skeleton measures. */
 const SAMPLE_JOBS: readonly ExplorerIngestJob[] = [1, 2, 3].map(
   (index): ExplorerIngestJob => ({
     id: `memory-job-skeleton-${String(index)}`,
@@ -86,6 +92,7 @@ const SAMPLE_JOBS: readonly ExplorerIngestJob[] = [1, 2, 3].map(
   }),
 );
 
+/** The ingest jobs table. */
 export function IngestJobsTable({
   jobs,
 }: {
@@ -104,6 +111,7 @@ export function IngestJobsTable({
   );
 }
 
+/** The ingest jobs table with sample jobs, for a skeleton to measure. */
 export function IngestJobsSampleTable(): JSX.Element {
   return <IngestJobsTable jobs={SAMPLE_JOBS} />;
 }
@@ -112,11 +120,16 @@ export interface OpsViewLayoutProps {
   readonly status: ExplorerIngestJobStatus | 'ALL';
   readonly counts: Record<ExplorerIngestJobStatus, number>;
   readonly onStatusChange: (value: string) => void;
+  /** The jobs table, or its loading or error state. */
   readonly jobs: ReactNode;
   readonly searchEntries: readonly ExplorerSearchLogEntry[];
   readonly config: ExplorerMemoryConfigSnapshot;
 }
 
+/**
+ * Ingest jobs and recently injected searches beside the effective
+ * configuration.
+ */
 export function OpsViewLayout({
   status,
   counts,

@@ -55,6 +55,10 @@ import {
   type DelegationTranscriptTarget,
 } from './transcript-port';
 
+/**
+ * B2's metadata-only reader seam. Parent cards come from the stored point-row
+ * reader, not the descriptor overlay; registry access never reads row bodies.
+ */
 export interface DelegationRecordReadPort {
   generation(
     scope: ChatScopeKey,
@@ -88,6 +92,7 @@ export interface DelegationRecordReadStreamState {
   readonly latestRowTimestamp?: number | null;
 }
 
+/** The narrow, lazy ChatStateService surface used by the repository port. */
 export interface RepositoryDelegationTranscriptChatState {
   appendDelegationReceipt(
     scope: ChatScopeKey,
@@ -261,6 +266,8 @@ function toPortError(error: unknown): DelegationTranscriptPortError {
     return { code: 'unsupported_format', message, retryable: false };
   if (isAbortError(error))
     return { code: 'storage_failure', message, retryable: true };
+  // These child overlay messages are caller-visible classifications, even
+  // when the journal wraps them in its integrity-error class.
   if (message.includes('Final child row is immutable'))
     return { code: 'conflict', message, retryable: false };
   if (
@@ -391,6 +398,7 @@ function hasReference(value: unknown, seen: WeakSet<object>): boolean {
   seen.add(value);
   if (Array.isArray(value))
     return value.some((child) => hasReference(child, seen));
+  // References and their preparation markers are storage-only metadata.
   if (
     Object.getOwnPropertyNames(value).some(
       (key) => key.endsWith('Ref') || key === 'outputTruncated',
@@ -622,6 +630,8 @@ export class RepositoryDelegationTranscriptPort implements DelegationTranscriptP
         target,
         async (): Promise<DelegationTranscriptReceipt> => {
           assertNotAborted(signal);
+          // The stream and its stored rows are read in the commit's own turn
+          // of the scope lease, which concurrent delegates keep busy.
           const prepared: { classified?: ClassifiedChanges } = {};
           const committed = await this.chatState.commitPreparedChildStream(
             this.scope,
@@ -784,6 +794,7 @@ export class RepositoryDelegationTranscriptPort implements DelegationTranscriptP
           'invalid_request',
           'Invalid delegation settlement request.',
         );
+      // Empty finalChanges is valid; non-empty changes obey ordinary logical-row rules.
       const finalRows =
         input.finalChanges.length === 0
           ? []

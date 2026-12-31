@@ -2,6 +2,14 @@ import type { CodexLoginState } from '@canopy/desktop-shared/types';
 import { create } from 'zustand';
 type AccountProvider = 'claude' | 'codex';
 
+/**
+ * What surfaced the resume modal: a verified different-account login
+ * (`account-change`, the original trigger), the Usage page/panel per-provider
+ * Resume button (`usage-review`), the Usage page application-stop button
+ * (`app-restart`), or the Home page banner (`home`, every provider and every
+ * interruption reason). The modal keys its request and explanatory copy off
+ * this.
+ */
 export type UsageLimitResumePromptOrigin =
   | 'authentication'
   | 'account-change'
@@ -9,6 +17,7 @@ export type UsageLimitResumePromptOrigin =
   | 'app-restart'
   | 'home';
 
+/** Origins that review sessions across providers and need no `provider`. */
 export function isProviderlessResumePromptOrigin(
   origin: UsageLimitResumePromptOrigin,
 ): boolean {

@@ -11,6 +11,13 @@ import { useNavigationStore } from '@/stores/navigationStore';
 import { usePipelineEditorBridgeStore } from '@/stores/pipelineEditorBridgeStore';
 import { hasPendingWorkflowFieldEdits } from '@canopy/ui-app/workflows';
 
+/**
+ * Swaps a draft that just saved for its saved target, without asking and
+ * over the current history entry (CAN-4072). It runs after the save settles,
+ * so a save started from the unsaved-changes prompt lets that prompt's
+ * navigation through first; when the navigation left the draft, there is
+ * nothing to swap.
+ */
 export function replaceSavedDraft(
   draftKey: string,
   saved: WorkflowEditTarget,
@@ -19,6 +26,7 @@ export function replaceSavedDraft(
   prepareSavedDraftReplacement(draftKey, saved, canReplace)();
 }
 
+/** Captures the editor to replace when the related changes finish saving. */
 export function prepareSavedDraftReplacement(
   draftKey: string,
   saved: WorkflowEditTarget,

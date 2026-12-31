@@ -52,6 +52,15 @@ import {
   type SettingsRoute,
 } from '@canopy/protocol/settings';
 
+/**
+ * The loading body of every hosted settings page, keyed by page-data kind:
+ * composed from the skeletons the page's sections show while they load, so
+ * the route skeleton and the sections draw the same thing and the page
+ * replaces it in place. Each entry lives in a light `*-skeleton.tsx` module
+ * that imports only shared display parts, never its page, so a loading frame
+ * can import this without loading page chunks. The mapped type makes a new
+ * page kind fail to compile until it is listed here.
+ */
 const HOSTED_SETTINGS_PAGE_LOADING_BODIES: {
   readonly [K in SettingsPageDataKind]: (route: SettingsRoute) => JSX.Element;
 } = {
@@ -88,12 +97,22 @@ const HOSTED_SETTINGS_PAGE_LOADING_BODIES: {
   'organization.memory.fact': organizationMemoryFactLoadingBody,
   'organization.transcripts': organizationTranscriptsLoadingBody,
   'organization.transcripts.session': organizationTranscriptSessionLoadingBody,
+  // Desktop opens these in its own Settings sections (`navigationStore`'s
+  // `openAccountOrganizationSettings`) and web renders pages on the server,
+  // so no host shows their route skeleton.
   'account.labs': SettingsFormLoading,
   'account.appearance': SettingsFormLoading,
   'account.plugins': SettingsFormLoading,
   'account.mcp': SettingsFormLoading,
 };
 
+/**
+ * `/account/cloud-chats` before its page data arrives: its two sections in
+ * the page's own column (`CloudChatsPage`).
+ */
+// shortcut: Delegation's gate arrives with the page data, so its section is
+// always drawn; if the server turns it off, the page shifts on load. The keys
+// section's host gate is on wherever route skeletons show (desktop).
 function accountCloudChatsLoadingBody(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -111,6 +130,7 @@ const SAMPLE_FORM_ROWS = [
   { label: 'Show previews', description: 'Show message text in alerts' },
 ] as const;
 
+/** Setting rows in the settings box, each with a switch. */
 function SettingsFormSample(): JSX.Element {
   return (
     <SettingsRowsGroup>
@@ -128,6 +148,7 @@ function SettingsFormSample(): JSX.Element {
   );
 }
 
+/** A settings box of switch rows, for a page no host loads here. */
 function SettingsFormLoading(): JSX.Element {
   return (
     <Skeleton
@@ -141,8 +162,16 @@ function SettingsFormLoading(): JSX.Element {
   );
 }
 
+/** Said below a settings page's skeleton once its load runs long. */
 export const SETTINGS_PAGE_SLOW_LOAD_NOTE = 'Still loading settings…';
 
+/**
+ * The loading body for a settings route: its page's skeleton, in a box
+ * reserved from the first render and shown only once loading takes
+ * noticeably long, with one quiet line below it if the load runs long.
+ * `delayMs` overrides the delay, for example `0` when the previous page
+ * already held the screen for it.
+ */
 export function settingsPageSkeleton(
   route: SettingsRoute,
   delayMs?: number,

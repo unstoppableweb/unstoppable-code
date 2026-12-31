@@ -12,8 +12,6 @@ import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { getClaudeTerminalSessionService } from '../integration/claude-terminal-session-service';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import { committedSelectionsStillStored } from '../ipc/committed-plugin-selections';
-import { advisorPluginSelections } from './advisor-chat-reads';
 import { advisorChatCommandId } from './advisor-chat-command-id';
 import { withWorkflowSettingsSelection } from '../pipeline-editor/workflow-settings-commit';
 import { mainAdvisorChatReadHost } from './advisor-chat-read-host';
@@ -22,6 +20,13 @@ import type {
   AdvisorChatSettingsHost,
 } from './advisor-chat-settings';
 
+/**
+ * The main owners behind App Advisor's moved chat setters (CAN-5999 part 2):
+ * core.chat.update as the advisor chat with only core.chat.write, the Claude
+ * terminal restart the Portal makes after a settings change, the live
+ * session's plugin update the window's chat.updatePlugins uses, and the main
+ * window's lease for a change its guard sends to the window.
+ */
 export function mainAdvisorChatSettingsHost(options: {
   chatId: string;
   readUiState: () => Promise<AppAdvisorUiStateSnapshot | null>;
@@ -67,6 +72,7 @@ export function mainAdvisorChatSettingsHost(options: {
             outcome: 'conflict',
             reason: 'The selected workflow owner changed.',
           };
+        // The adapter requires the command id and both keys to match.
         const result = CoreChatLifecycleResultSchema.parse(
           await getActiveDesktopRuntime().instruction(
             'core.chat.update',
@@ -106,31 +112,12 @@ export function mainAdvisorChatSettingsHost(options: {
           )
         : apply();
     },
-    applyLivePluginSelections: async (
-      { projectId, worktreeId, chatId, tab },
-      pluginSelections,
-    ) => {
+    applyLivePluginSelections: async (request) => {
       try {
-        const target = { projectId, worktreeId, chatId };
-        if (tab.daemonSnapshot) {
-          const { updateTerminalPlugins } =
-            await import('../canopy-runtime/daemon-chat-plugin-save');
-          const saved = await advisorPluginSelections(tab, worktreeId);
-          if (
-            saved === null ||
-            !committedSelectionsStillStored(saved, pluginSelections)
-          )
-            return false;
-          await updateTerminalPlugins(target, {
-            pluginSelections: saved ?? pluginSelections,
-          });
-          return true;
-        }
         const { applyChatPluginSelectionsUpdate } = await import('../ipc/chat');
-        await applyChatPluginSelectionsUpdate(
-          { ...target, pluginSelections },
-          { committed: true },
-        );
+        // Committed already through core.chat.update; this only updates
+        // the live session and never writes the selections again.
+        await applyChatPluginSelectionsUpdate(request, { committed: true });
         return true;
       } catch (error: unknown) {
         logMainProcessWarn(

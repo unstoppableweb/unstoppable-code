@@ -351,6 +351,11 @@ class ArtifactDecryptTransform extends Transform {
   }
 }
 
+/**
+ * The plaintext size is explicit because v1 authenticates it in the header;
+ * requiring it up front lets the transform emit immediately without buffering
+ * the whole artifact.
+ */
 export function createArtifactEncryptStream(
   dek: Buffer,
   aad: string,

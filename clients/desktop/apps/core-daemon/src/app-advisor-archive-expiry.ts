@@ -35,6 +35,8 @@ export function createAdvisorArchiveExpiry(options: {
     entryIds.add(APP_ADVISOR_WORKTREE_ID);
     for (const id of entryIds) validateChatScopeIds(APP_ADVISOR_PROJECT_ID, id);
     checkActive();
+    // Select by writer admission alone. A missing or stopped daemon chat host
+    // must never turn a daemon-owned commit into an Electron write.
     if (!isAgentDaemonHostingRequired(options.ownership)) {
       assertChatStorageWriteAllowed('electron_main', options.ownership);
       return { entryIds: [...entryIds], beforeMs };

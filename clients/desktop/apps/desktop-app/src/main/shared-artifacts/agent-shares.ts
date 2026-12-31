@@ -6,14 +6,27 @@ import {
   type SharedArtifactSource,
 } from '@canopy/protocol/shared-artifacts';
 
-import { logMainProcessWarn } from '../lib/main-process-logging';
+/**
+ * Agent shares (CAN-8230, docs/shared-artifacts.md "Agent shares"). When an
+ * agent opens the share dialog with `sharing.open_dialog`, main remembers
+ * which chat asked, which source it named and the title the dialog opened
+ * with. Once the person changed the share and closed the panel, the window
+ * reports the id; main then reads the artifact itself (never the window's
+ * word for it), builds the link from the account's cloud origin and posts
+ * the outcome into the asking chat through the generated watcher message
+ * route. The read comes first, retried a few times, and the id is spent only
+ * once it answered (CAN-8241); the message is keyed by the id, so a share
+ * never posts twice.
+ *
+ * Entries live in memory only: a restart closes the dialog they wait on.
+ */
 
-const HELD_NOTICE_RETRY_MS = 5_000;
-const HELD_NOTICE_LIMIT_MS = 24 * 60 * 60_000;
-
+/** How long an agent share waits for the person. */
 export const AGENT_SHARE_TTL_MS = 60 * 60 * 1000;
+/** The most agent shares one session waits on; the oldest goes first. */
 export const MAX_PENDING_AGENT_SHARES = 32;
 
+/** The watcher title the chat shows above the message. */
 export const AGENT_SHARE_NOTICE_KIND = 'Artifact share';
 
 export interface AgentShareDestination {
@@ -25,6 +38,7 @@ export interface AgentShareDestination {
 export interface AgentShareRequest {
   readonly destination: AgentShareDestination;
   readonly source: SharedArtifactSource;
+  /** The title the dialog opened with, for a share that was stopped. */
   readonly title: string;
 }
 
@@ -33,9 +47,13 @@ interface PendingAgentShare extends AgentShareRequest {
 }
 
 export interface AgentShareRegistry {
+  /** Remembers an agent's share request; returns the id the window reports. */
   register(request: AgentShareRequest): string;
+  /** Forgets a request whose dialog never opened. */
   drop(id: string): void;
+  /** The request for `id`, kept, or undefined when unknown or expired. */
   peek(id: string): AgentShareRequest | undefined;
+  /** The request for `id`, removed, or undefined when unknown or expired. */
   take(id: string): AgentShareRequest | undefined;
 }
 
@@ -47,6 +65,7 @@ export function createAgentShareRegistry(
 ): AgentShareRegistry {
   const now = dependencies.now ?? Date.now;
   const newId = dependencies.newId ?? randomUUID;
+  // Insertion order is age order, so the first entry is the oldest.
   const pending = new Map<string, PendingAgentShare>();
   const prune = (): void => {
     const at = now();
@@ -89,6 +108,7 @@ export function createAgentShareRegistry(
 
 let registry: AgentShareRegistry | null = null;
 
+/** This session's registry. */
 export function getAgentShareRegistry(): AgentShareRegistry {
   return (registry ??= createAgentShareRegistry());
 }
@@ -113,6 +133,12 @@ type Outcome =
   | { readonly kind: 'not_shared' }
   | { readonly kind: 'stopped' };
 
+/**
+ * What the artifact's state says, by the panel's General access rule
+ * (`sharedArtifactAccess`): the public link when it is on and allowed, else
+ * its team or organization owner, else not shared. No artifact means
+ * sharing stopped. A link is given only to a shared artifact.
+ */
 function outcomeOf(artifact: SharedArtifact | null, origin: string): Outcome {
   if (artifact === null) return { kind: 'stopped' };
   const link = new URL(sharedArtifactSharePath(artifact.id), origin).href;
@@ -161,10 +187,13 @@ export interface AgentShareBrand {
   readonly toolNamespace: string;
 }
 
+/** The message one settled agent share posts; pure, for its golden. */
 export function agentShareNoticeMessage(input: {
   readonly id: string;
   readonly request: AgentShareRequest;
+  /** The source's artifact as main read it, or null once sharing stopped. */
   readonly artifact: SharedArtifact | null;
+  /** The cloud origin share links are built on. */
   readonly origin: string;
   readonly brand: AgentShareBrand;
 }): AgentShareNoticeMessage {
@@ -209,27 +238,44 @@ export type AgentShareNoticeDeliveryOutcome =
 
 export interface AgentShareSettleDependencies {
   readonly registry: AgentShareRegistry;
+  /** The source's artifact now, as the source index and the server say. */
   readonly findBySource: (
     source: SharedArtifactSource,
   ) => Promise<SharedArtifact | null>;
+  /** The signed-in account's share link origin, or null. */
   readonly origin: () => Promise<string | null>;
   readonly deliver: (
     message: AgentShareNoticeMessage,
   ) => Promise<AgentShareNoticeDeliveryOutcome>;
   readonly brand: AgentShareBrand;
+  /** Waits between read attempts; tests pass an immediate one. */
   readonly wait?: (ms: number) => Promise<void>;
 }
 
+/** The pauses before each retry of a failed read: three reads in all. */
 export const AGENT_SHARE_READ_RETRY_MS: readonly number[] = [250, 1_000];
 
 function waitFor(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Posts the outcome of the agent share `id` into the chat that asked for it,
+ * once. `origin` runs first and rejects while the shared artifact gate is
+ * closed, leaving the id unspent. Resolves false when there is nothing to
+ * post: an unknown, spent or expired id, or no share link origin.
+ *
+ * The source's artifact is read before the id is spent (CAN-8241), and a
+ * failed read is retried after each pause in `AGENT_SHARE_READ_RETRY_MS`.
+ * When every read fails it rejects and the id stays unspent until it
+ * expires: the chat is never told something main couldn't confirm. Of two
+ * reports racing on one id, only the one that spends it posts.
+ */
 export async function settleAgentShare(
   id: string,
   dependencies: AgentShareSettleDependencies,
 ): Promise<boolean> {
+  // The account gate first, so a closed gate never spends the id.
   const origin = await dependencies.origin();
   const pending = dependencies.registry.peek(id);
   if (pending === undefined || origin === null) return false;
@@ -247,59 +293,14 @@ export async function settleAgentShare(
   }
   const request = dependencies.registry.take(id);
   if (request === undefined) return false;
-  const message = agentShareNoticeMessage({
-    id,
-    request,
-    artifact,
-    origin,
-    brand: dependencies.brand,
-  });
-  try {
-    const outcome = await dependencies.deliver(message);
-    return outcome === 'submitted' || outcome === 'already_delivered';
-  } catch (error) {
-    if (!isHeldDelivery(error)) throw error;
-    void deliverOnceTaken(id, request, dependencies, wait);
-    return true;
-  }
-}
-
-function isHeldDelivery(error: unknown): boolean {
-  return error instanceof Error && Reflect.get(error, 'outcome') === 'held';
-}
-
-async function deliverOnceTaken(
-  id: string,
-  request: AgentShareRequest,
-  {
-    origin: readOrigin,
-    findBySource,
-    deliver,
-    brand,
-  }: AgentShareSettleDependencies,
-  wait: (ms: number) => Promise<void>,
-): Promise<void> {
-  const until = Date.now() + HELD_NOTICE_LIMIT_MS;
-  while (Date.now() < until) {
-    await wait(HELD_NOTICE_RETRY_MS);
-    const origin = await readOrigin().catch(() => null);
-    if (origin === null) return;
-    let artifact: SharedArtifact | null;
-    try {
-      artifact = await findBySource(request.source);
-    } catch {
-      continue;
-    }
-    try {
-      await deliver(
-        agentShareNoticeMessage({ id, request, artifact, origin, brand }),
-      );
-      return;
-    } catch (error) {
-      if (isHeldDelivery(error)) continue;
-      logMainProcessWarn('An artifact share outcome was not posted.', error);
-      return;
-    }
-  }
-  logMainProcessWarn('An artifact share outcome waited too long for its chat.');
+  const outcome = await dependencies.deliver(
+    agentShareNoticeMessage({
+      id,
+      request,
+      artifact,
+      origin,
+      brand: dependencies.brand,
+    }),
+  );
+  return outcome === 'submitted' || outcome === 'already_delivered';
 }

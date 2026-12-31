@@ -19,11 +19,20 @@ import {
   type CanopyOperationName,
 } from '@canopy/protocol/canopy-core';
 
+/**
+ * CAN-9911: one call relayed to the hosted web core with the daemon's cloud
+ * credential, after the caller, credential and account checks. The codes are
+ * the operation's own pre-effect decline codes.
+ */
 export interface CapabilitySetupRelayCall {
   readonly method: CanopyOperationName;
   readonly params: Record<string, unknown>;
   readonly context: CanopyHandlerContext;
   readonly codes: CapabilitySetupRelayCodes;
+  /**
+   * `keyed`: an instruction, so a reply lost after it was sent is an unknown
+   * outcome retried with the same idempotency key.
+   */
   readonly idempotency: 'keyed' | 'none';
 }
 
@@ -47,6 +56,11 @@ const RECOMMENDED: CapabilitySetupRelayCodes = {
   accountMismatch: 'core.catalog.recommendedConnectors.accountMismatch',
 };
 
+/**
+ * The organization capability setup reads core-daemon relays (CAN-9911): the
+ * Project defaults page (CAN-6237), the project setup panel (CAN-6239), the
+ * admin recommended-connector pages (CAN-8460) and the capability service.
+ */
 export const CAPABILITY_SETUP_RELAY_QUERY_DEFINITIONS = {
   ...CORE_CATALOG_CAPABILITY_SETUP_QUERY_DEFINITIONS,
   'core.catalog.recommendedConnectors.candidates':
@@ -59,6 +73,7 @@ export const CAPABILITY_SETUP_RELAY_QUERY_DEFINITIONS = {
     ],
 };
 
+/** The organization-admin writes core-daemon relays (CAN-9911). */
 export const CAPABILITY_SETUP_RELAY_INSTRUCTION_DEFINITIONS = {
   'core.catalog.organizationDefaults.update':
     CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS[
@@ -74,6 +89,10 @@ export const CAPABILITY_SETUP_RELAY_INSTRUCTION_DEFINITIONS = {
     ],
 };
 
+/**
+ * The binding is host-reserved: the web core gets only the request's own
+ * idempotency key, and serves its session's account without the name.
+ */
 function withoutBinding<P extends { readonly _meta: Record<string, unknown> }>(
   params: P,
 ): Record<string, unknown> {
@@ -87,6 +106,10 @@ function withoutBinding<P extends { readonly _meta: Record<string, unknown> }>(
   };
 }
 
+/**
+ * Each read is sent as the caller sent it. The web core decides membership
+ * and admin rights on every call; the daemon only relays and parses.
+ */
 export function createCapabilitySetupRelayHandlers(
   relay: CapabilitySetupRelay,
 ): {
@@ -146,6 +169,8 @@ export function createCapabilitySetupRelayHandlers(
           }),
         ),
     },
+    // Keyed org-admin writes. The web core keeps the admin and editor
+    // checks and the revision fence; the daemon caches no role.
     instructions: {
       'core.catalog.organizationDefaults.update': async (params, context) =>
         CatalogOrganizationDefaultsUpdateResultSchema.parse(

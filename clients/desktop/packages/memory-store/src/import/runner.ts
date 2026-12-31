@@ -43,7 +43,16 @@ import {
   stageImportedMemory,
 } from './staging';
 
+/*
+ * CAN-9905: the external memory importer (moved from Electron main's
+ * memory/local/import/import-runner.ts). core-daemon is its only caller:
+ * the process that stages imports. Policy and scope folders come through
+ * `ports`, the tool homes through `homes`.
+ */
+
 export const LOCAL_MEMORY_IMPORT_SOURCE_BUDGET_BYTES = 256 * 1024;
+export const CLAUDE_IMPORT_SOURCE_BUDGET_BYTES =
+  LOCAL_MEMORY_IMPORT_SOURCE_BUDGET_BYTES;
 
 interface ClaudeMemoryImportBaseOptions {
   ports: LocalMemoryImportPorts;
@@ -63,6 +72,7 @@ export interface ClaudeMemoryWorkspaceImportOptions extends ClaudeMemoryImportBa
 
 export interface ClaudeMemoryUserImportOptions extends ClaudeMemoryImportBaseOptions {
   userScope: true;
+  /** Origin project for queued per-project user imports; omit for global sources. */
   workspaceId?: string;
   worktreeId?: never;
 }
@@ -108,6 +118,12 @@ interface LocalMemoryImportProvider {
   route: (raw: string, fileMtime: Date) => RoutedMemoryContent;
 }
 
+/**
+ * Stages one source and records it in the ledger as it is now, in one
+ * critical section. When another run already staged these bytes under this
+ * name, its entry, note ID included, stays and nothing is staged again.
+ * Callers hold the scope's write lock.
+ */
 async function stageAndRecordImport(options: {
   scopeDir: string;
   source: LocalMemoryImportDiscoveredFile;
@@ -154,8 +170,14 @@ function newResult(): ClaudeMemoryImportResult {
   };
 }
 
+/** A run's change to one ledger entry: a new entry, or only a fresh check time. */
 type ImportStateChange = ImportStateEntry | { checkedAt: string; touch: true };
 
+/**
+ * Applies a run's ledger changes over the ledger as it is now, under the
+ * scope's write lock, so entries another writer changed since the run read
+ * the ledger (a consolidation stamping an import) are kept.
+ */
 async function writeImportStateChanges(
   scopeDir: string,
   changes: ReadonlyMap<string, ImportStateChange>,
@@ -240,6 +262,8 @@ async function runLocalMemoryImport(
       states.set(scopeDir, state);
       return state;
     } catch (error) {
+      // Corrupt/schema-invalid ledgers recover to empty state in the reader;
+      // a rejection here is a genuine filesystem I/O failure for the scope.
       ioUnavailableScopeDirs.add(scopeDir);
       result.errors.push(`${scopeDir}: ${errorMessage(error)}`);
       return null;
@@ -403,6 +427,8 @@ async function runLocalMemoryImport(
       );
       continue;
     }
+    // Charge the exact prepared representation written to disk, matching
+    // pendingStagedBytes' stat-derived sizes for files staged in earlier runs.
     const contentBytes = Buffer.byteLength(item.stagedContent, 'utf8');
     if (
       capacityReached ||

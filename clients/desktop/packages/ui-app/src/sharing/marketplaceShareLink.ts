@@ -36,6 +36,7 @@ export interface MarketplaceLinkAccess {
   readonly name?: string;
 }
 
+/** Readability, independently of management permission. Names come only from matching stored owners. */
 export function marketplaceLinkAccess(
   facts: ExistingShareFacts,
   personalOrganizationId: string | null = null,
@@ -74,7 +75,9 @@ export async function copyMarketplaceLink(
   let copied = false;
   try {
     copied = await port.write(link);
-  } catch {}
+  } catch {
+    /* Rejected clipboard writes are failures too. */
+  }
   if (isCurrent())
     port.notify({
       tone: copied ? 'success' : 'warning',

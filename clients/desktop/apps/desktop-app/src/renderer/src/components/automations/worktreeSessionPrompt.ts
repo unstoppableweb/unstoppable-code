@@ -1,3 +1,7 @@
+// Form + display helpers for the `worktree_session_prompt` automation action.
+// Form-authored activities carry optional explicit settings and logical references.
+// Chat-authored scheduled messages retain their existing attachment payloads.
+
 import type {
   AgentModelConfig,
   ApprovalMode,
@@ -27,6 +31,25 @@ type WorktreeSessionPromptAction = Extract<
   { type: 'worktree_session_prompt' }
 >;
 
+/** Extract the readonly target identity (+ display names) from an action. */
+export function worktreeSessionTargetFromAction(
+  action: WorktreeSessionPromptAction,
+): WorktreeSessionTarget {
+  return {
+    workspaceId: action.workspaceId,
+    worktreeId: action.worktreeId,
+    chatId: action.chatId,
+    ...(action.workspaceName ? { workspaceName: action.workspaceName } : {}),
+    ...(action.worktreeName ? { worktreeName: action.worktreeName } : {}),
+    ...(action.chatTitle ? { chatTitle: action.chatTitle } : {}),
+  };
+}
+
+/**
+ * Rebuild a session action with explicit settings for form-authored prompts.
+ * Chat-authored callers retain their reference and attachment metadata while
+ * the form permits choosing a new destination.
+ */
 export function buildWorktreeSessionPromptAction(args: {
   target: WorktreeSessionTarget;
   prompt: string;
@@ -37,12 +60,14 @@ export function buildWorktreeSessionPromptAction(args: {
   approvalMode?: ApprovalMode;
   plugins?: ShareablePluginRef[];
   pluginSelections?: ChatTabPluginSelections;
+  /** Allowed writes on the project's shared connections (CAN-6252). */
   sharedConnectionWrites?: Record<string, string[]>;
   fileReferences?: FileReference[];
   attachmentPaths?: string[];
   attachmentPromptContexts?: ChatAttachmentPromptContext[];
   inputMode?: 'typed' | 'voice';
   purpose?: 'usage_limit_resume' | 'scheduled_send';
+  /** A usage-limit watcher's guard (CAN-7483); kept through every edit. */
   resumeWhen?: 'provider_usage_clear';
   usageResumeInterruption?: UsageLimitResumeInterruption;
 }): { action?: AutomationAction; error?: string } {

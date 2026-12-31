@@ -14,6 +14,8 @@ interface TurnOrigin {
 }
 
 const turns = new Map<string, TurnOrigin>();
+// Terminal relaunch tears down an old runtime before the accepted scheduled
+// prompt runs. Keep its admission separate so old-runtime cleanup cannot erase it.
 const terminalAdmissions = new Map<string, TurnOrigin[]>();
 
 export function stageTerminalPresentationTurn(
@@ -62,21 +64,7 @@ export function presentationChatKey(origin: ShowFilesChatOrigin): string {
   return `${origin.projectId}/${origin.worktreeId}/${origin.chatTabId}`;
 }
 
-export function presentationChatIdsOfScope(
-  projectId: string,
-  worktreeId: string,
-): string[] {
-  const prefix = presentationChatKey({ projectId, worktreeId, chatTabId: '' });
-  return Array.from(
-    new Set([
-      ...Array.from(turns.keys()),
-      ...Array.from(terminalAdmissions.keys()),
-    ]),
-  ).flatMap((key) =>
-    key.startsWith(prefix) ? [key.slice(prefix.length)] : [],
-  );
-}
-
+/** Called only by trusted send/lifecycle code, never from tool arguments. */
 export function recordPresentationTurn(
   key: string,
   turnId: string,
@@ -96,6 +84,7 @@ export function capturePresentationTurn(
   return turns.get(presentationChatKey(origin));
 }
 
+/** Host-owned request markers also identify legacy scheduled requests without a source field. */
 export function resolvePresentationSource(
   request: Pick<
     ChatSendMessageRequest,
@@ -111,6 +100,16 @@ export function resolvePresentationSource(
   );
 }
 
+/**
+ * CAN-10531: the presentation source a send that starts a turn records. In a
+ * Bot or Orchestrator chat a watcher wake, or a message from another Canopy
+ * chat (a Bot's `bots.send_message`, a project chat, a pipeline or a cloud
+ * chat), is never the person's own turn, whatever usage source it carries (a
+ * watcher sends as `user` for usage), so its ShowFiles defers and it releases
+ * none of the person's browser handoffs. A tool sender (the owner's own chat
+ * app message, an MCP agent, a managed delegate) keeps today's source, as do
+ * other chats: {@link resolvePresentationSource}.
+ */
 export function resolveSendPresentationSource(
   projectId: string,
   request: Pick<
@@ -128,6 +127,13 @@ export function resolveSendPresentationSource(
   return resolvePresentationSource(request, foreground);
 }
 
+/**
+ * CAN-10531/CAN-10533: whether a turn may move the person (select a Bot,
+ * entry, chat or tab, or take focus), from the source main recorded at its
+ * send. A turn an automation, a hook, a watcher or another chat started, or
+ * one with no record (a restart, a rollback), may not. The one rule for
+ * ShowFiles, presentation actions and a custom Bot's questions.
+ */
 export function presentationTurnMayMove(
   source: UsageInitiationSource | undefined,
 ): boolean {

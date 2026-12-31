@@ -44,6 +44,11 @@ export const SEARCH_ACTIONS_JSON_SCHEMA: AgentJsonSchema = {
   additionalProperties: false,
 };
 
+/**
+ * The SearchActions input schema for a host's offer: a host whose reach is
+ * the current workspace names only its own categories and action types;
+ * any other host keeps {@link SEARCH_ACTIONS_JSON_SCHEMA}.
+ */
 export function buildSearchActionsJsonSchema(
   offer?: AgentActionDescriptionOffer,
 ): AgentJsonSchema {

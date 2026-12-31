@@ -17,6 +17,7 @@ interface DisplayRecord {
   logoUrl: string;
 }
 
+/** Travels with the materialized revision, including provider copies. */
 export function curatedPluginDisplay(entry: CuratedPluginEntry): DisplayRecord {
   return {
     schemaVersion: 1,
@@ -88,6 +89,7 @@ async function readDisplay(
   };
 }
 
+/** No catalog or sync-lock reads: display belongs to exactly this copy. */
 export async function withCuratedPluginDisplay(
   plugin: PluginInfo,
 ): Promise<PluginInfo> {
@@ -186,6 +188,7 @@ export async function withCuratedPluginDisplay(
   };
 }
 
+/** Refresh only when a valid staged revision differs from the executed copy. */
 export async function curatedCodexRefreshHash(
   stagedRoot: string,
   installedRoot: string,

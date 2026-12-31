@@ -49,6 +49,7 @@ async function read(): Promise<State> {
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT')
       return { version: 1, incidents: [] };
+    // Delivery history must not silently reset after a damaged read.
     throw error;
   }
 }
@@ -101,6 +102,35 @@ async function readWorkspaceAttention(
     .filter((row) => allowed.has(row.workspaceId));
 }
 
+/** Read-only projection; lifecycle owners retire replaced incarnations. */
+export async function projectAutoDeleteAttention(
+  workspaceIds: readonly string[],
+  incarnations: readonly {
+    workspaceId: string;
+    worktreeId: string;
+    createdAt: string;
+  }[],
+): Promise<AutoDeleteAttention[]> {
+  const current = new Map<string, string>(
+    incarnations.map((row) => [
+      JSON.stringify([row.workspaceId, row.worktreeId]),
+      row.createdAt,
+    ]),
+  );
+  return structuredClone(
+    (await readWorkspaceAttention(workspaceIds))
+      .filter((row) => {
+        if (row.kind !== 'worktree') return true;
+        const createdAt = current.get(
+          JSON.stringify([row.workspaceId, row.worktreeId]),
+        );
+        return createdAt === undefined || createdAt === row.createdAt;
+      })
+      .slice(0, 100),
+  );
+}
+
+/** Policy enumeration must not lose row-less cleanups to the UI's page bound. */
 export async function listAutoDeleteRecoveryCandidates(
   workspaceIds: readonly string[],
 ): Promise<AutoDeleteAttention[]> {
@@ -128,6 +158,7 @@ export async function listAutoDeleteAttention(
   );
 }
 
+/** Identity follows the unresolved incarnation, not a replaceable journal. */
 export async function recordAutoDeleteAttention(
   subject: {
     workspaceId: string;
@@ -178,6 +209,7 @@ export async function recordAutoDeleteAttention(
       incident = { attention, operationIds: [] };
       state.incidents.push(incident);
     } else {
+      // Journal withdrawal loses the step; it does not erase the explanation.
       if (
         reason.stoppingPoint.phase !== 'unknown' ||
         incident.attention.reason.stoppingPoint.phase === 'unknown'
@@ -217,6 +249,7 @@ export interface AutoDeleteAttentionGeneration {
   completedBefore?: string[];
 }
 
+/** Capture before observing evidence or starting a removal, never at finalization. */
 export async function captureAutoDeleteAttention(
   workspaceId: string,
 ): Promise<AutoDeleteAttentionGeneration[]> {
@@ -247,6 +280,7 @@ function observedGeneration(
   );
 }
 
+/** Requires removal/replacement proof, or a live checkout with no lifecycle evidence. */
 export async function resolveAutoDeleteAttention(
   workspaceId: string,
   worktreeId: string,
@@ -272,6 +306,7 @@ export async function resolveAutoDeleteAttention(
   });
 }
 
+/** A readable global scan resolves only the unattributable blocker, not worktrees. */
 export async function resolveAutoDeleteJournalAttention(
   workspaceId: string,
   observed: readonly AutoDeleteAttentionGeneration[],
@@ -288,6 +323,7 @@ export async function resolveAutoDeleteJournalAttention(
   });
 }
 
+/** Compatibility entry point: supplied rows identify targets, never prove replacement. */
 export async function retireReplacedAutoDeleteAttention(
   subjects: readonly {
     workspaceId: string;

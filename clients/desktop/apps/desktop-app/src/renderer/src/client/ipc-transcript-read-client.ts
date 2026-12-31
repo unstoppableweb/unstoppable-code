@@ -39,6 +39,10 @@ function failure<T>(error: unknown): TranscriptReadResult<T> {
   return { ok: false, kind: transcriptReadFailure(error) };
 }
 
+/**
+ * Abort fences only: the relay cannot cancel one request. In particular this
+ * promise stays pending until the relay settles, so the store retains its permit.
+ */
 async function invoke<T>(
   method: string,
   params: Record<string, unknown>,
@@ -81,15 +85,34 @@ const localTranscriptReadClient: TranscriptReadClient = {
         const parsed =
           CoreChatTranscriptBoundedBlocksPageResultSchema.safeParse(value);
         if (!parsed.success) return { ok: false, kind: 'failed' };
-        const { projection, ...page } = parsed.data;
-        void projection;
-        return { ok: true, value: page };
+        const page = parsed.data;
+        return {
+          ok: true,
+          value: {
+            messageId: page.messageId,
+            firstBlockOrdinal: page.firstBlockOrdinal,
+            entries: page.entries,
+            blockCount: page.blockCount,
+            transcriptRevision: page.transcriptRevision,
+            ...(page.cursor !== undefined ? { cursor: page.cursor } : {}),
+            ...(page.nextBlockOrdinal !== undefined
+              ? { nextBlockOrdinal: page.nextBlockOrdinal }
+              : {}),
+            ...(page.runTruncated ? { runTruncated: page.runTruncated } : {}),
+          },
+        };
       },
     ),
 };
 
 const UNAVAILABLE = { ok: false, kind: 'unavailable' } as const;
 
+/**
+ * A cloud chat's own delegate, as its web core ids: null unless the chat's
+ * transcript holds that delegate's card (CAN-7027). Installed with the cloud
+ * chat runtime, which reads the chat store; until then every cloud read is
+ * refused.
+ */
 type CloudDelegationScope = (
   request: DelegationPageRequest,
 ) => WebCoreTranscriptScope | null;
@@ -100,6 +123,7 @@ export function setCloudDelegationScope(resolve: CloudDelegationScope): void {
   cloudDelegationScope = resolve;
 }
 
+/** Whether a source names the web core: cloud, local, or neither (mixed). */
 function sourceAuthority(
   source: TranscriptReadSource,
 ): 'web-core' | 'local' | 'mixed' {
@@ -109,6 +133,7 @@ function sourceAuthority(
   return cloud === ids.length ? 'web-core' : 'mixed';
 }
 
+/** A paired computer's chat, read only through that computer (CAN-9185). */
 function isPairedSource(source: TranscriptReadSource): boolean {
   const { workspaceId, worktreeId, chatId } = source.scope;
   return [workspaceId, worktreeId, chatId].some(isPairedComputerId);
@@ -123,6 +148,14 @@ const UNAVAILABLE_READS: TranscriptReadClient = {
 const pairedReads = (): TranscriptReadClient =>
   pairedDelegationPageReads() ?? UNAVAILABLE_READS;
 
+/**
+ * The window's transcript reads. A paired chat's go to that computer (CAN-9185);
+ * a cloud chat's delegate pages go to the web
+ * core over the relay, only for a delegate on that chat's own card; a local
+ * chat's reads go to the local core as before. A cloud source never reaches
+ * the local core, and its bodies and block pages are unavailable, as the web
+ * core doesn't serve them here.
+ */
 export const ipcTranscriptReadClient: TranscriptReadClient = {
   delegationPage: (request, signal) => {
     if (isPairedSource(request))

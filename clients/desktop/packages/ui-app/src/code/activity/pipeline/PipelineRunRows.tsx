@@ -31,6 +31,7 @@ import {
   parseIsoToEpoch,
   runStatusGlyphState,
   STATUS_GLYPHS,
+  statusBadgeClassName,
   statusBadgeTone,
   type BadgeTone,
   type ExecutionTreeNode,
@@ -87,6 +88,9 @@ export interface PipelineRunJobDefinition {
   readonly steps: readonly { readonly id: string }[];
 }
 
+/**
+ * The result shape needed to render one physical matrix variant.
+ */
 export interface PipelineRunJobResult {
   readonly status: string;
   readonly started_at?: string;
@@ -117,6 +121,7 @@ const TERMINAL_VARIANT_STATUSES = new Set([
   'skipped',
 ]);
 
+/** `3 / 5 complete` for a matrix job, or `undefined` for ordinary jobs. */
 function getMatrixVariantProgress(
   group: PipelineRunJobGroup | undefined,
   jobs: Readonly<Record<string, PipelineRunJobResult>>,
@@ -128,6 +133,12 @@ function getMatrixVariantProgress(
   return `${String(complete)} / ${String(group.variant_job_ids.length)} complete`;
 }
 
+/**
+ * `3 succeeded · 1 failed · 1 running`.
+ *
+ * Counts read the actual **outcome** where it disagrees with status, so a
+ * `continue_on_error` fan-out never reports its failed children as clean.
+ */
 function getMatrixVariantBreakdown(
   group: PipelineRunJobGroup | undefined,
   jobs: Readonly<Record<string, PipelineRunJobResult>>,
@@ -230,12 +241,20 @@ export interface PipelineRunBreadcrumbEntry {
 
 export type PipelineRunRenderSlot = (run: PipelineRunSummary) => ReactNode;
 
+/**
+ * Exported so the shared run DETAIL gates its Cancel chip on the same
+ * predicate the rows do, rather than minting a third copy (desktop has one).
+ */
 export function isPipelineExecutionActiveStatus(
   status: PipelineRunStatus,
 ): boolean {
   return status === 'pending' || status === 'running' || status === 'paused';
 }
 
+/**
+ * Execution status → shared status-badge tone. `pending` is a muted paused
+ * chip so a queued run reads quieter than a paused one.
+ */
 function getPipelineExecutionStatusBadgeTone(status: PipelineRunStatus): {
   tone: StatusBadgeTone;
   muted: boolean;
@@ -255,6 +274,18 @@ function getPipelineExecutionStatusBadgeTone(status: PipelineRunStatus): {
   }
 }
 
+export function getPipelineExecutionStatusBadgeClassName(
+  status: PipelineRunStatus,
+): string {
+  const { tone, muted } = getPipelineExecutionStatusBadgeTone(status);
+  return statusBadgeClassName(tone, { muted });
+}
+
+/**
+ * The execution status at the head of a run row, as the shared `Badge`'s
+ * tone and quiet state; the badge's label is the raw status. Completed rows
+ * pass `muted` to quiet it beside their deemphasized timestamp.
+ */
 export function pipelineRunStatusBadge(
   status: PipelineRunStatus,
   options: { readonly muted?: boolean } = {},
@@ -288,6 +319,7 @@ function getStepProgress(
   return `${completed}/${total}`;
 }
 
+/** A run's jobs as the DAG progress bar draws them, from its execution state. */
 export function pipelineRunDag(executionState: PipelineRunExecutionState): {
   tiers: string[][];
   jobs: Record<string, DagJobMeta>;
@@ -322,6 +354,7 @@ export function PipelineRunDagProgressBar({
 }: {
   executionState: PipelineRunExecutionState;
   muted?: boolean;
+  /** Omit when a job has nowhere to open: its dot then opens its card on press. */
   onJobClick?: (jobId: string) => void;
 }): JSX.Element {
   const { tiers, jobs } = pipelineRunDag(executionState);
@@ -348,6 +381,7 @@ export function RerunLineageLabel({
   if (!sourceId) return null;
   const sourceSummary = summaryLookup[sourceId];
   const label = sourceSummary?.pipeline_name ?? 'an earlier run';
+  // It opens another run, so it reads as a link; the row must not also open.
   return (
     <div className="text-xs">
       <Button
@@ -367,6 +401,13 @@ export function RerunLineageLabel({
 const stopPropagation = (event: SyntheticEvent): void =>
   event.stopPropagation();
 
+/**
+ * A run's box, which opens the run anywhere it is pressed: the card is the
+ * row, so its hover, click target and focus ring share one rounded edge. A
+ * sub-workflow run sits in its parent's card as a plain row (a card inside a
+ * card is the nesting layout.md rules out), and its section stops its clicks
+ * and keys so they never also open the parent.
+ */
 function RunCard({
   nested,
   summary,
@@ -382,6 +423,7 @@ function RunCard({
 }): JSX.Element {
   const row = {
     'data-testid': `pipeline-run-card-${summary.id}`,
+    // The raw status, for UI automation; the visible label is copy.
     'data-run-status': summary.status,
     'data-run-id': summary.id,
     onClick: onOpen,
@@ -420,6 +462,12 @@ function RunCard({
   );
 }
 
+/**
+ * The run's name, the line under it (the status glyph beside the state it
+ * names, when the run was dispatched, any markers the host adds), then the
+ * rerun link and job dots. The name, glyph and first action share the card's
+ * left edge; the dots keep the 4px inset their scroller owns.
+ */
 function RunCardHeading({
   summary,
   hookTriggerSource,
@@ -469,8 +517,19 @@ function RunCardHeading({
   );
 }
 
+/**
+ * A ghost action has no edge, so its ink starts at the compact button's
+ * 12px padding. Leading a row, it gives that back so its label sits on the
+ * card's left edge (layout.md: judge by ink); its hover fill keeps 4px of the
+ * card's 16px padding.
+ */
 const GHOST_LEAD_CLASS = '-ml-3';
 
+/**
+ * A trailing icon-only ghost draws its 14px glyph centered in a 28px circle,
+ * 7px in from its edge. Ending a row, it gives back 8px so the glyph ends on
+ * the card's right edge, matching the lead (1px past, the nearest step).
+ */
 const GHOST_TRAIL_CLASS = '-mr-2';
 
 export function FollowUpButton({
@@ -505,15 +564,19 @@ export interface ActiveRunRowProps {
   resumingId: string | null;
   mutationPending?: boolean;
   onOpenDetail: () => void;
+  /** Hosts that cannot stop a run omit it, and the Stop chip is not rendered. */
   onCancel?: (id: string) => void;
+  /** Optional like `onCancel`: absent hides the Resume chip. */
   onResume?: (id: string, pauseResponses?: PipelineRunPauseResponse[]) => void;
   onJobClick: (jobId: string) => void;
+  /** Optional like `onCancel`: absent hides the plan chip. */
   onOpenPlan?: (executionId: string) => void;
   summaryLookup: Readonly<Record<string, PipelineRunSummary>>;
   onOpenSource: (executionId: string) => void;
   renderAdvisorBadge?: PipelineRunRenderSlot;
   renderWatcherButton?: PipelineRunRenderSlot;
   childrenSection?: ReactNode;
+  /** A sub-workflow run, drawn as a row inside its parent's card. */
   nested?: boolean;
 }
 
@@ -545,6 +608,8 @@ export function ActiveRunRow({
     summary.status === 'paused' &&
     executionState !== undefined &&
     !inputRequested;
+  // A run waiting on the user's input is the Needs you state; any other
+  // pause names its reason (a usage limit, a sign-in) where it has one.
   const glyphState = runStatusGlyphState(summary.status, inputRequested);
   const stateLabel = inputRequested
     ? 'Needs input'
@@ -632,6 +697,7 @@ export function ActiveRunRow({
                 ariaLabel="Open plan"
                 title="Open plan"
                 variant="ghost"
+                // Alone at the row's end, with room above and below.
                 touchArea="expanded"
               />
             </span>
@@ -646,6 +712,11 @@ export interface CompletedRunRowProps {
   summary: PipelineRunSummary;
   executionState?: PipelineRunExecutionState;
   onOpenDetail: () => void;
+  /**
+   * The follow-up, plan, report, retry and start-over actions are optional
+   * like `onDebugFailure`: a host that cannot perform one omits it and its
+   * chip is not rendered.
+   */
   onChatFollowUp?: (executionId: string) => void;
   onReportChatFollowUp?: (executionId: string) => void;
   onViewReport?: (executionId: string) => void;
@@ -653,6 +724,11 @@ export interface CompletedRunRowProps {
   onOpenPlan?: (executionId: string) => void;
   onRetry?: (executionId: string) => void;
   onRerun?: (executionId: string) => void;
+  /**
+   * Optional: hosts with no App Advisor surface (the web portal) omit it and
+   * the Debug chip is not rendered at all. A permanently disabled control is
+   * the defect CAN-2865 removes, so absent must stay absent here.
+   */
   onDebugFailure?: (executionId: string) => void;
   onResumePauseReason: () => void;
   onToggleHidden?: () => void;
@@ -666,6 +742,7 @@ export interface CompletedRunRowProps {
   onOpenSource: (executionId: string) => void;
   renderWatcherButton?: PipelineRunRenderSlot;
   childrenSection?: ReactNode;
+  /** See {@link ActiveRunRowProps.nested}. */
   nested?: boolean;
 }
 
@@ -701,6 +778,8 @@ export function CompletedRunRow({
   const canDebug = onDebugFailure !== undefined && summary.status === 'failure';
   const hasPlan = summary.has_plan === true;
   const hasReport = summary.has_report === true;
+  // A successful run's report is its result, so View report leads; a failed
+  // run leads with Debug and keeps the report in More.
   const reportLeads = !canDebug && hasReport && onViewReport !== undefined;
   const rerunSupported = hasRerunReplayData(executionState);
   const hidden = summary.hidden === true;
@@ -783,6 +862,9 @@ export function CompletedRunRow({
     });
   }
 
+  // Every action is a ghost (buttons.md: a repeated row action on a raised
+  // surface). Order carries the next step: Debug or View report leads when
+  // present; otherwise the resume chip or Try again does.
   const ghostLeads = !canDebug && !reportLeads;
   const hasActions =
     canDebug ||
@@ -873,6 +955,8 @@ export function CompletedRunRow({
               className={ghostLeads && !canResume ? GHOST_LEAD_CLASS : ''}
             />
           )}
+          {/* Start over runs from the More menu; while it works, its busy
+              button stands where Try again was. */}
           {rerunning && (
             <ExecutionActionButton
               label="Start over"
@@ -885,6 +969,8 @@ export function CompletedRunRow({
               className={ghostLeads && !canResume ? GHOST_LEAD_CLASS : ''}
             />
           )}
+          {/* The menu portals, so its clicks and keys still bubble
+              through React to the row and would open the run. */}
           <span
             className={`ml-auto inline-flex ${GHOST_TRAIL_CLASS}`}
             onClick={(event) => event.stopPropagation()}
@@ -917,8 +1003,14 @@ export interface PipelineRunTreeRowProps {
     viewStack: readonly PipelineRunBreadcrumbEntry[],
     jobId?: string,
   ) => void;
+  /** See {@link ActiveRunRowProps.onCancel}. */
   onCancel?: (id: string) => void;
+  /** See {@link ActiveRunRowProps.onResume}. */
   onResume?: (id: string, pauseResponses?: PipelineRunPauseResponse[]) => void;
+  /**
+   * The follow-up, plan, report, retry and start-over actions: see
+   * {@link CompletedRunRowProps.onChatFollowUp}.
+   */
   onChatFollowUp?: (id: string) => void;
   onReportChatFollowUp?: (id: string) => void;
   onViewReport?: (id: string) => void;
@@ -926,6 +1018,7 @@ export interface PipelineRunTreeRowProps {
   onOpenPlan?: (id: string) => void;
   onRetry?: (id: string) => void;
   onRerun?: (id: string) => void;
+  /** See {@link CompletedRunRowProps.onDebugFailure}. */
   onDebugFailure?: (id: string) => void;
   onToggleHidden?: (id: string, hidden: boolean) => void;
   chatFollowUpDisabled: boolean;

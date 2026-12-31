@@ -22,6 +22,16 @@ import { postShareToast } from '@/lib/share-toast';
 import { resolveSharedResourceErrorMessage } from '@/lib/sharedResourceErrors';
 import type { UnifiedPluginEntry } from '@/lib/unifiedPluginEntries';
 
+/**
+ * Sharing for the Marketplace entries a user owns: their skills, pipelines,
+ * automations, collections and local agents. Each kind already has a share dialog on its
+ * own page; this resolves an entry back to the object that dialog shares and
+ * opens the same dialog here, so Share works from the Marketplace row and
+ * detail as it does from the Skills, Pipelines, Automations and Collections
+ * lists.
+ */
+
+/** The local object a Marketplace entry shares. */
 export type OwnedShareTarget =
   | {
       kind: 'skill';
@@ -37,10 +47,27 @@ export interface OwnedShareSources {
   localCollections: readonly CollectionIndexEntry[];
   pipelines: readonly PipelineInfo[];
   automationActivities: readonly ScheduledActivity[];
+  /** Local agent definitions; omitted while the Agents flag is off. */
   localAgents?: readonly AgentModelDefinition[];
+  /** The sidebar's Personal or organization context. */
   context: WorkspaceContext | undefined;
 }
 
+/**
+ * The share target for an entry the user owns, or `null` when the entry is
+ * not theirs to share from here. The rules match each kind's own page:
+ *
+ * - Skills: custom skills and the bundled built-ins (shared as a snapshot).
+ *   Plugin-owned and externally installed skills are not shareable.
+ * - Collections: every locally owned collection can open its share dialog.
+ *   MCP-backed collections have a disabled Share action.
+ * - Pipelines: stored and bundled pipelines. A project pipeline is shared
+ *   from the Pipelines page, which knows the worktree its file lives in.
+ * - Automations: every local automation except a usage-limit resume, which
+ *   is bound to one local pipeline run.
+ * - Agents: every local agent, as the retired Agents page allowed. The share
+ *   dialog carries its own connection state.
+ */
 export function ownedShareTargetForEntry(
   entry: Pick<UnifiedPluginEntry, 'ref'>,
   sources: OwnedShareSources,
@@ -111,18 +138,25 @@ type OpenShare =
 export interface MarketplaceOwnedShareOptions {
   shareAction: ShareAction;
   onOpenAccountSettings: () => void;
+  /** Reload the lists a completed share can change. */
   onSharedSkillsChanged: () => void;
   onSharedCollectionsChanged: () => void;
   onPipelinesChanged: () => void;
+  /** Reload local and shared agents, so a new share dedupes at once. */
   onLocalAgentsChanged?: () => void;
   onSharedAgentsChanged?: () => void;
 }
 
 export interface MarketplaceOwnedShare {
+  /** Starts sharing a target resolved by {@link ownedShareTargetForEntry}. */
   share: (target: OwnedShareTarget) => void;
+  /** Whether the account can share this kind at all. */
   canShare: (kind: OwnedShareTarget['kind']) => boolean;
+  /** The open share dialog, if any. Render once in the host. */
   shareModal: JSX.Element | null;
+  /** The kind whose dialog is open, so the host can dismiss a retired kind. */
   openKind: OwnedShareTarget['kind'] | null;
+  /** Dismisses the open dialog and any pending request. */
   close: () => void;
 }
 
@@ -144,6 +178,8 @@ export function useMarketplaceOwnedShare({
   onSharedAgentsChanged,
 }: MarketplaceOwnedShareOptions): MarketplaceOwnedShare {
   const [open, setOpen] = useState<OpenShare | null>(null);
+  // A collection or pipeline loads before its dialog opens. Only the latest
+  // request may open one, so two quick Share clicks never stack dialogs.
   const requestSeq = useRef(0);
 
   const openTarget = useCallback((target: OwnedShareTarget): void => {
@@ -226,6 +262,7 @@ export function useMarketplaceOwnedShare({
         onClose={close}
         onOpenAccountSettings={onOpenAccountSettings}
         onPublicLinkRemoved={onSharedSkillsChanged}
+        // The dialog stays open on its success notice until Done.
         onShared={onSharedSkillsChanged}
       />
     );
@@ -256,7 +293,10 @@ export function useMarketplaceOwnedShare({
         activity={open.activity}
         onClose={close}
         onOpenAccountSettings={onOpenAccountSettings}
-        onShared={(): void => {}}
+        onShared={(): void => {
+          // Main persists the remote metadata and the automations store
+          // refreshes from its broadcast; nothing to reload here.
+        }}
       />
     );
   } else if (open?.kind === 'agent') {
@@ -265,6 +305,8 @@ export function useMarketplaceOwnedShare({
         agent={open.agent}
         onClose={close}
         onOpenAccountSettings={onOpenAccountSettings}
+        // The dialog stays open on success to show the share's audience and
+        // link, as it did on the Agents page.
         onShared={(): void => {
           onLocalAgentsChanged?.();
           onSharedAgentsChanged?.();

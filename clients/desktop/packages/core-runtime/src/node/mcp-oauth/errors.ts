@@ -1,33 +1,21 @@
-import { legacySecretNeedsAppMessage } from '@canopy/protocol/canopy-core';
-
-export const MCP_OAUTH_NEEDS_APP_MESSAGE =
-  legacySecretNeedsAppMessage('mcp-oauth-tokens');
-
+/**
+ * The token document could not be read or written now (vault locked,
+ * unavailable, or an unresolved write conflict). Fixed text; never carries
+ * the vault's error. Never means "signed out".
+ */
 export class McpOAuthTokenStoreUnavailableError extends Error {
-  constructor(
-    message = 'MCP sign-in storage is temporarily unavailable. Try again shortly.',
-  ) {
-    super(message);
+  constructor() {
+    super('MCP sign-in storage is temporarily unavailable. Try again shortly.');
     this.name = 'McpOAuthTokenStoreUnavailableError';
   }
 }
 
-export class McpOAuthUpstreamMismatchError extends Error {
-  constructor() {
-    super("The MCP server's address changed. Try again.");
-    this.name = 'McpOAuthUpstreamMismatchError';
-  }
-}
-
-export class McpOAuthAttachUnavailableError extends Error {
-  constructor(
-    message = 'MCP sign-in is temporarily unavailable. Try again shortly.',
-  ) {
-    super(message);
-    this.name = 'McpOAuthAttachUnavailableError';
-  }
-}
-
+/**
+ * A refresh could not decide now: a network error, a 5xx, a rate limit or
+ * any token-endpoint answer that does not revoke the grant. The grant stays;
+ * the broker reports unavailable (main's proxy answers 503). Same text as
+ * main's `McpOAuthRefreshUnavailable`.
+ */
 export class McpOAuthRefreshUnavailable extends Error {
   constructor(readonly revision: string) {
     super('MCP authorization is temporarily unavailable. Try again shortly.');
@@ -35,6 +23,11 @@ export class McpOAuthRefreshUnavailable extends Error {
   }
 }
 
+/**
+ * A token endpoint answered with an error status. Terminal only for a 4xx
+ * with `invalid_grant`, `invalid_client` or `unauthorized_client`, 429
+ * included, as main classifies it.
+ */
 export class McpOAuthTokenEndpointError extends Error {
   readonly requiresReauthorization: boolean;
   constructor(

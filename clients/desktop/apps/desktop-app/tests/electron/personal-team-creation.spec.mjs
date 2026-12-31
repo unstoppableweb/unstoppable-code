@@ -243,6 +243,9 @@ test('canceling a blank second setup retires the completed checklist', async () 
   });
 });
 
+// CAN-8598: closing a finished setup clears the saved recovery record only
+// when it is the dismissed run's own. A run whose save storage rejected keeps
+// the older run's record and its own progress in memory only.
 const recoveryKeyPrefix = 'canopy.personal-organization-upgrade.v1:';
 for (const saveFails of [true, false]) {
   const title = saveFails
@@ -263,6 +266,8 @@ for (const saveFails of [true, false]) {
       await dialog.getByTestId(`${prefix}-create-another`).click();
       await expect(dialog.getByTestId(`${prefix}-team-name`)).toHaveValue('');
 
+      // The first run's record comes back as an older run's leftover, and
+      // storage then refuses this run's writes.
       await page.evaluate(
         ({ key, value, failSaves }) => {
           localStorage.setItem(key, value);

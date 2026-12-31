@@ -10,11 +10,17 @@ import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { configureW5RootPresenceWindowsHost } from '../../w5-root-presence';
 import { servePipelineHost } from './server';
 
+// The daemon's pipeline host (CAN-5086): desktop-shared's executor in its own
+// owned process tree, so a step that crashes Node ends only this host.
+
 const channel = connectExecutionHostChannel();
 if (!channel) throw new Error('Launched without an execution host channel.');
 const os = hostOperatingSystem();
 if (os !== 'darwin' && os !== 'linux' && os !== 'win32')
   throw new Error('Daemon pipelines run on macOS, Linux and Windows only.');
+// Windows proves an owner's start identity with the process helper staged
+// beside the daemon executable this host runs as (CAN-5091). Without it the
+// owner fence keeps its PID-liveness fallback.
 const windowsHost =
   os === 'win32'
     ? {

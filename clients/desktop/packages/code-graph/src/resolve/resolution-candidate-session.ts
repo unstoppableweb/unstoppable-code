@@ -58,10 +58,12 @@ export interface ResolutionCandidateRepositoryResult {
 export interface ResolutionCandidateResult {
   mode: ResolutionCandidateMode;
   repositories: readonly ResolutionCandidateRepositoryResult[];
+  /** W2 counters are measured by its implementation, not invented here. */
   projection: ReturnType<SqliteResolutionProjection['getCounters']> | null;
   resetScopeReason: string;
 }
 
+/** Requires a NEW transaction full pass; never retries inside a dirty overlay. */
 export class ResolutionCandidateNeedsFullPass extends Error {
   public constructor(public readonly repositoryIds: readonly string[]) {
     super(
@@ -71,6 +73,11 @@ export class ResolutionCandidateNeedsFullPass extends Error {
   }
 }
 
+/**
+ * Construct inside the owned build transaction BEFORE reconcile/fact writers.
+ * It contains only repo state/affected IDs/keys. Previous graph rows are in
+ * SQLite TEMP, not a JavaScript all-edge mirror. close() never publishes.
+ */
 export class ResolutionCandidateBuildSession {
   private readonly priorFacts: ResolutionPriorFacts;
   private readonly states = new Map<string, RepositoryCandidateState>();
@@ -84,6 +91,7 @@ export class ResolutionCandidateBuildSession {
     forcedFullRepositoryIds: readonly string[] = [],
   ) {
     const writer = new SqliteResolutionDependencyWriter(db);
+    // Read eligibility before any changed-file or membership writer invalidates it.
     for (const input of repositories) {
       this.states.set(input.repoId, {
         input,
@@ -156,12 +164,13 @@ export class ResolutionCandidateBuildSession {
   }
 
   public run(timer?: CodeGraphBuildTimer): ResolutionCandidateResult {
-    const sortedStates = Array.from(this.states.values()).sort((a, b): number =>
-      a.input.repoId < b.input.repoId
-        ? -1
-        : a.input.repoId > b.input.repoId
-          ? 1
-          : 0,
+    const sortedStates = Array.from(this.states.values()).sort(
+      (a, b): number =>
+        a.input.repoId < b.input.repoId
+          ? -1
+          : a.input.repoId > b.input.repoId
+            ? 1
+            : 0,
     );
     const closures = new Map<string, ResolutionClosureResult>();
     let resetScopeReason = 'explicit-full-capture';
@@ -276,6 +285,7 @@ export class ResolutionCandidateBuildSession {
             ? { metadata: state.prior, closureComplete: true }
             : undefined;
         const incompleteReasons: string[] = [];
+        // Unknown facts/custom grammars must never become qualified captures.
         if (
           this.store
             .listFiles(state.input.repoId)

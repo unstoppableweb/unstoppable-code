@@ -51,6 +51,7 @@ const ID: AgentJson = {
   maxLength: PROJECT_DISCOVERY_ID_MAX,
 };
 
+/** A DispatchAction conditional: these action types require these fields. */
 export function requireFieldsFor(
   types: readonly string[],
   required: string[],
@@ -61,6 +62,12 @@ export function requireFieldsFor(
   };
 }
 
+/**
+ * Advertised payload fields shared by the project and bot read actions. The
+ * composed DispatchAction schema applies one definition per name to every
+ * family, so names other actions also take (`query`, `pageSize`, `projectId`)
+ * stay type-only; each family's strict schema enforces its own limits.
+ */
 export const PROJECT_READ_JSON_PROPERTIES: Record<string, AgentJson> = {
   taskId: {
     ...ID,
@@ -117,6 +124,7 @@ export const PROJECT_READ_JSON_PROPERTIES: Record<string, AgentJson> = {
   },
 };
 
+/** The projects family's share of the advertised DispatchAction payload. */
 export const projectDispatchJsonSchema: AgentActionFamilyJsonSchema = {
   properties: {
     projectId: {
@@ -197,6 +205,10 @@ export const projectDispatchJsonSchema: AgentActionFamilyJsonSchema = {
   ],
 };
 
+/**
+ * Run one explicit-target action on the host. The call must carry the
+ * trusted caller scope; the host authorizes the target itself.
+ */
 export async function dispatchProjectBotAction<H>(
   action: ProjectAction | BotAction,
   port: AgentProjectBotPort<H>,
@@ -213,6 +225,11 @@ export async function dispatchProjectBotAction<H>(
   }
 }
 
+/**
+ * The limits kind each project write reserves under. Steering and scheduling
+ * deliver an input, so they count as sends; creations spawn work, so the
+ * limits also check their depth.
+ */
 const PROJECT_WRITE_LIMIT_KIND: Record<
   ProjectWriteAction['type'],
   AgentActionLimitKind
@@ -224,6 +241,7 @@ const PROJECT_WRITE_LIMIT_KIND: Record<
   'projects.create_task_chat': 'chat.create',
 };
 
+/** The action, when it is one of the project writes. */
 function projectWrite(action: ProjectAction): ProjectWriteAction | null {
   switch (action.type) {
     case 'projects.send_message':
@@ -237,6 +255,10 @@ function projectWrite(action: ProjectAction): ProjectWriteAction | null {
   }
 }
 
+/**
+ * One project write behind the host's receipts and limits, keyed like the
+ * environment writes by the calling chat, actor, turn and tool call.
+ */
 async function dispatchProjectWrite<H>(
   action: ProjectWriteAction,
   writes: AgentProjectWrites<H>,
@@ -274,6 +296,14 @@ async function dispatchProjectWrite<H>(
   }
 }
 
+/**
+ * The explicit-target project actions: discovery of projects, tasks and
+ * chats, bounded reads of one chat, and the writes. Targets are canonical
+ * IDs, kept through the dispatch envelope; the host authorizes them per
+ * call. With `writes`, the project writes run behind the host's receipts
+ * and limits (see {@link AgentProjectWrites}); without it, the port
+ * dispatches them as it does every other action.
+ */
 export function createProjectActionFamily<H>(
   port: AgentProjectBotPort<H>,
   writes?: AgentProjectWrites<H>,

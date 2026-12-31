@@ -1,6 +1,7 @@
 import { AcpClientError } from '../acp/errors';
 import type { AcpClient } from '../acp/types';
 
+/** An optional recovery offer, never evidence that retry or replay is safe. */
 export class AntigravityResumeFailure extends Error {
   constructor(
     readonly sessionId: string,
@@ -11,6 +12,7 @@ export class AntigravityResumeFailure extends Error {
   }
 }
 
+/** Transport and authentication errors must not suggest replacing a session. */
 export function antigravityResumeFailure(
   error: unknown,
   sessionId: string,
@@ -23,6 +25,7 @@ export function antigravityResumeFailure(
     : undefined;
 }
 
+/** Qualified against 1.5.1; loadSession can accept an ID with no saved history. */
 export async function isAntigravitySessionMissing(
   client: AcpClient,
   error: unknown,
@@ -40,6 +43,8 @@ export async function isAntigravitySessionMissing(
   )
     return false;
 
+  // A read failure alone could be a damaged or temporarily unreadable session.
+  // Require a complete listing, without a cwd filter hiding a moved session.
   const cursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < 10; page += 1) {

@@ -28,6 +28,7 @@ const OUTPUT_CHUNK_BYTES = 64 * 1024;
 const MAX_OUTPUT_BYTES_PER_POLL = 512 * 1024;
 const SAFE_TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+/** Output-polling operations served on core-daemon (CAN-9912). */
 export const CORE_ACTIVITY_OUTPUT_POLLING_OPERATIONS = [
   'core.activity.outputPolling.start',
   'core.activity.outputPolling.stop',
@@ -114,6 +115,11 @@ function assertIds(params: {
   }
 }
 
+/**
+ * Daemon-hosted confined poller for background task output files (CAN-9912).
+ * Only opens files confined beneath this host's own temp folders; never
+ * accepts caller-supplied output roots.
+ */
 export class DaemonActivityOutputPoller {
   private readonly pollers = new Map<string, PollerState>();
   private readonly listeners = new Set<ActivityOutputPollingListener>();
@@ -141,7 +147,9 @@ export class DaemonActivityOutputPoller {
     for (const listener of Array.from(this.listeners)) {
       try {
         listener(event);
-      } catch {}
+      } catch {
+        // One subscriber failing never drops output for other listeners.
+      }
     }
   }
 
@@ -196,6 +204,7 @@ export class DaemonActivityOutputPoller {
       for (const chunk of chunks) {
         const normalized = (state.partialLine + chunk).replace(/\r\n/g, '\n');
         const parts = normalized.split('\n');
+        // Keep the trailing unfinished fragment buffered across polls (CAN-9024).
         state.partialLine = parts.pop() ?? '';
         if (parts.length === 0) continue;
 
@@ -405,6 +414,10 @@ export type CoreActivityOutputPollingModuleOptions =
       readonly pollerOptions: DaemonActivityOutputPollerOptions;
     };
 
+/**
+ * RuntimeModule serving `core.activity.outputPolling.{start,stop,events}` on
+ * core-daemon (CAN-9912).
+ */
 export function createCoreActivityOutputPollingModule(
   options: CoreActivityOutputPollingModuleOptions,
 ): RuntimeModule {

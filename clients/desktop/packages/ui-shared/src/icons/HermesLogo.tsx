@@ -2,6 +2,12 @@ import { useId, type JSX, type SVGProps } from 'react';
 
 /* eslint-disable shadcn/no-raw-colors -- Hermes Agent's official black-on-white mark. DESIGN.md keeps provider-owned brand colors literal. */
 
+/**
+ * Hermes Agent's app icon, from NousResearch/hermes-agent
+ * `assets/icon-master.svg`, optimized with svgo (whole-unit precision on its
+ * ~5000-unit inner grid, visually identical). The clip id is per-instance so
+ * several marks on one page don't share a definition.
+ */
 export function HermesLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   const clipId = useId();
   return (

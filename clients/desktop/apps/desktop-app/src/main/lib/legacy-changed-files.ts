@@ -1,3 +1,11 @@
+// The `activity:changed-files` compatibility projection (CAN-4103). The
+// canonical engine reads `-z` output once; these rebuild, from the same
+// records, the text the legacy commands printed (`core.quotePath=false`,
+// newline-separated, trimmed by runGit, empty on failure or past its 8 MiB
+// limit). CAN-3224 intentionally supersedes CAN-4103's C-quoted filename
+// parity: the builders now decode those fields to real filename identity,
+// including before untracked estimation. Edge trimming, dropped rename/copy
+// counts, the silent 200-file untracked cut and desktop status names remain.
 import type { ChangedFileInfo } from '@canopy/desktop-shared/types';
 import {
   parseGitNameStatusZ,
@@ -14,6 +22,7 @@ import {
 } from './untracked-line-estimate';
 import { LEGACY_MAX_OUTPUT_BYTES, quoteGitPath } from './git-quote';
 
+/** Git's `pprint_rename`: the name a non-`-z` numstat prints for a pair. */
 export function gitRenameDisplayName(from: string, to: string): string {
   const quotedFrom = quoteGitPath(from);
   const quotedTo = quoteGitPath(to);
@@ -26,6 +35,7 @@ export function gitRenameDisplayName(from: string, to: string): string {
     index += 1
   )
     if (from[index] === '/') prefix = index + 1;
+  // Both scans start at the strings' ends, as Git's start at the terminator.
   let suffix = 0;
   const floor = prefix - (prefix > 0 ? 1 : 0);
   for (
@@ -44,6 +54,7 @@ export function gitRenameDisplayName(from: string, to: string): string {
     : `${from.slice(0, prefix)}{${middle}}${from.slice(from.length - suffix)}`;
 }
 
+/** What runGit returned for one legacy command with these records. */
 export function legacyOutput(
   outcome: GitReadOutcome | null,
   lines: (stdout: string) => string[],
@@ -74,6 +85,10 @@ function numstatLines(stdout: string): string[] {
   );
 }
 
+/**
+ * Estimates for the legacy untracked list: the engine's when the list is the
+ * one it estimated, else the legacy estimate of the legacy names.
+ */
 export function legacyEstimate(
   sample: GitChangeSetSample,
 ): typeof estimateUntrackedChanges {
@@ -93,6 +108,7 @@ export function legacyEstimate(
       : estimateUntrackedChanges(root, files);
 }
 
+/** `getChangedFilesList(repoPath)` from a `HEAD..WORKTREE` sample. */
 export function legacyUncommittedFiles(
   repoPath: string,
   sample: GitChangeSetSample,
@@ -115,6 +131,7 @@ export function legacyUncommittedFiles(
   );
 }
 
+/** `getCommittedFilesBetween(…, mergeBase, 'HEAD')` from that sample. */
 export function legacyCommittedFiles(
   sample: GitChangeSetSample,
 ): ChangedFileInfo[] {

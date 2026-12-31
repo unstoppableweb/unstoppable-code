@@ -1,4 +1,5 @@
 import { noteChatCreatedInSession } from './created-in-session';
+// ChatTab transforms and stateful helpers shared by tab lifecycle actions.
 import type { StateCreator } from 'zustand';
 import {
   chatBannerKey,
@@ -6,7 +7,6 @@ import {
   type ChatBannerTarget,
 } from '../aiCreditsBannerStore';
 import type { ChatState } from './state';
-import type { ChatCommandDisposition } from './revisioned-commands';
 import { chatStoreApi } from './store-ref';
 import {
   getProviderForModel,
@@ -55,7 +55,6 @@ import {
   type UsageLimitNoticeIdentity,
 } from '@/lib/usageLimitResumePlan';
 import { codexSpeedFields, retainedCodexSpeedFields } from './codex-speed';
-import { readPromptStash } from '@/lib/promptStashStorage';
 import type {
   ChatMessage,
   ChatTab,
@@ -64,6 +63,13 @@ import type {
   SendMessageDispatchOptions,
 } from './types';
 
+/**
+ * Billing route to use for per-model capability lookups (supported thinking
+ * levels, context window). Mirrors the hydration and event-transform
+ * derivation: the authoritative per-session route recorded by main wins;
+ * before that, an accepted/requested AI Credits routing state or a
+ * gateway-only model implies the AI Credits route.
+ */
 export function isTabAiCreditsRouted(
   tab: Pick<ChatTab, 'aiCreditsRouted' | 'aiCreditsRouting' | 'model'>,
 ): boolean {
@@ -74,9 +80,19 @@ export function isTabAiCreditsRouted(
   );
 }
 
+/**
+ * Why a watcher message was refused by this renderer. Main delivers watcher
+ * messages straight into its chat queue; only a terminal-backed Claude chat,
+ * whose terminal lives in this window, still receives them from the renderer.
+ */
 export const WATCHER_TERMINAL_ONLY_MESSAGE =
   'This window delivers watcher messages only to terminal chats.';
 
+/**
+ * True when the tab's turns run in the managed Claude Code terminal. Matches
+ * main's rule for handing a watcher delivery to the window presenter: a
+ * Claude-managed chat whose effective interface mode is terminal-backed.
+ */
 export function isClaudeTerminalBackedChatTab(
   tab: Pick<ChatTab, 'interfaceMode' | 'model' | 'providerType'>,
 ): boolean {
@@ -118,6 +134,11 @@ export function buildClosedTabsState(
   };
 }
 
+/**
+ * Fork, continuation and branch titles derive from the source's effective
+ * name (its custom title first); the user-owned `customTitle` itself is never
+ * copied onto the new chat.
+ */
 export function createForkTabTitle(source: ChatTab): string {
   const generatedDescription =
     source.customTitle?.trim() || source.description?.trim();
@@ -126,6 +147,12 @@ export function createForkTabTitle(source: ChatTab): string {
   return forkLabel.startsWith('Fork: ') ? forkLabel : `Fork: ${forkLabel}`;
 }
 
+/**
+ * Title for a chat continued on another execution harness, e.g.
+ * `Codex: Fix the flaky archive spec`. Deliberately not the `Fork:` prefix:
+ * a continued chat is a different agent, not another run of the same one.
+ * The prefix guard is idempotent so re-continuing does not stack prefixes.
+ */
 export function createContinuedTabTitle(
   source: ChatTab,
   targetProviderLabel: string,
@@ -147,6 +174,8 @@ export function createContinuedTabTitle(
   return label.startsWith(prefix) ? label : `${prefix}${label}`;
 }
 
+/** Persistent belongs to the selected Codex model. Replace both effort
+ * fields before resolving a different destination, without editing the source. */
 export function resetPersistentForModelChange(
   source: ChatTab,
   model: ChatModel | undefined,
@@ -205,12 +234,19 @@ export interface ChatTabTranscriptClone {
   turnDiffs?: ChatTab['turnDiffs'];
 }
 
+/**
+ * Deep-clone the transcript-scoped state shared by fork, branch, and
+ * cross-harness continue actions. Provider/session/config fields deliberately
+ * stay with each caller because their carry rules differ.
+ */
 export function cloneChatTabTranscript(
   source: ChatTab,
   messagesToClone: readonly ChatMessage[],
 ): ChatTabTranscriptClone {
   const messages: ChatMessage[] = structuredClone([...messagesToClone]);
   const usage = source.usage ? structuredClone(source.usage) : undefined;
+  // Response snapshots belong to the source tip. A historical fork cannot
+  // attribute those counters to the earlier transcript it retained.
   if (usage && messagesToClone.length < source.messages.length) {
     delete usage.cursorReportedUsage;
     if (usage.reportedTurnUsage !== undefined) usage.reportedTurnUsage = null;
@@ -275,6 +311,8 @@ export function selectMessagesForForkOrBranch(
   const promptIds = new Set(
     source.messages.filter(isUserTurnBoundary).map((message) => message.id),
   );
+  // Steering and async answers stay in this reply. An autonomous execution
+  // starts another reply even when no person sends a new prompt.
   for (let i = userIdx + 1; i < source.messages.length; i++) {
     const message = source.messages[i];
     const block = message.blocks[0];
@@ -308,6 +346,11 @@ export function shouldGenerateTitleFromFirstMessage(title: string): boolean {
   return normalized === '' || normalized === 'new chat';
 }
 
+/**
+ * Optimistic first-message label for a placeholder-titled chat. It marks the
+ * chat `pending` so a renderer snapshot cannot turn the derived label into a
+ * saved name that blocks main's one-time automatic title; `closed` is kept.
+ */
 export function firstMessageTitlePatch(
   tab: Pick<ChatTab, 'title' | 'automaticTitleState'>,
   text: string,
@@ -342,11 +385,18 @@ export function usesStampedChatDefault(tab: ChatTab): boolean {
   );
 }
 
+/** The chat state {@link hasUnsentChatDraft} reads. */
 export type UnsentChatDraftState = Pick<
   ChatState,
   'tabDrafts' | 'composerTextPresent' | 'worktreeChats'
 >;
 
+/**
+ * Whether any chat holds unsent work: typed text or file references (the
+ * open composer, or a draft kept for another tab) or attachments waiting to
+ * send. An edit that empties a composer drops its tab's kept draft, so a
+ * restored draft the user cleared no longer counts (CAN-10028).
+ */
 export function hasUnsentChatDraft(state: UnsentChatDraftState): boolean {
   return (
     Object.keys(state.composerTextPresent).length > 0 ||
@@ -357,11 +407,18 @@ export function hasUnsentChatDraft(state: UnsentChatDraftState): boolean {
   );
 }
 
+/** Composer state, keyed by tab ID, that {@link isPristineChatTab} reads. */
 export type PristineChatTabComposerState = Pick<
   ChatState,
   'tabDrafts' | 'composerTextPresent' | 'pendingEditorSelections'
 >;
 
+/**
+ * Whether a chat tab is an untouched starter that a new conversation may take
+ * over. Anything the user typed, staged, or scheduled keeps the tab, including
+ * a saved draft whose composer has unmounted (for example after navigating to
+ * Home). An untouched empty editor paragraph still counts as pristine.
+ */
 export function isPristineChatTab(
   tab: ChatTab | undefined,
   composer: PristineChatTabComposerState,
@@ -377,10 +434,14 @@ export function isPristineChatTab(
   if (composer.composerTextPresent[tab.id] === true) return false;
   const draft = composer.tabDrafts[tab.id];
   if (draft !== undefined && draftHasContent(draft)) return false;
-  if (readPromptStash(tab.id).length > 0) return false;
   return (composer.pendingEditorSelections[tab.id]?.length ?? 0) === 0;
 }
 
+/**
+ * The tab fields {@link getOnlyQueuedHookPlaceholderQueueId} reads: a chat
+ * tab, or a tab-strip projection (`ChatTabStripTab`), which carries
+ * `hasMessages` instead of the transcript.
+ */
 export type QueuedHookPlaceholderTab = Pick<
   ChatTab,
   'kind' | 'queuedHookPlaceholder' | 'queuedMessages'
@@ -415,6 +476,13 @@ export interface FilePathRewrite {
   toRoot: string;
 }
 
+/**
+ * Apply the first matching file-path rewrite (the backend guarantees the
+ * rewrites are sorted longest-`fromRoot`-first). Returns `null` when no
+ * rewrite applies, in which case the caller decides whether to keep the tab
+ * (typically dropped because the file no longer lives under any path the
+ * destination knows about).
+ */
 export function rewriteFilePathForAdhocMigration(
   filePath: string,
   rewrites: readonly FilePathRewrite[],
@@ -425,6 +493,7 @@ export function rewriteFilePathForAdhocMigration(
     if (filePath === fromRoot) {
       return toRoot;
     }
+    // Match on a path boundary so `foo/bar` does not match `foo/barbaz`.
     if (
       filePath.startsWith(fromRoot) &&
       (filePath[fromRoot.length] === '/' || filePath[fromRoot.length] === '\\')
@@ -435,6 +504,13 @@ export function rewriteFilePathForAdhocMigration(
   return null;
 }
 
+/**
+ * Append a queued message to the given tab while clearing
+ * `pendingAttachments` unless the composer already reserved this send's
+ * inputs. In that case, attachments still on the tab belong to a later draft.
+ * Used by the duplicate `set(...)` reducers in `sendMessage` (hook
+ * placeholder, setup-pending, streaming queue paths).
+ */
 export function appendQueuedMessageToTab(
   tab: ChatTab,
   message: QueuedChatMessage,
@@ -468,10 +544,16 @@ export function clearUsageLimitBannerForNewUserMessage(
   const nextTab: ChatTab = { ...tab };
   delete nextTab.llmProviderUsageLimitBanner;
   delete nextTab.dismissedLlmProviderUsageLimitBannerKey;
+  // The persisted no-billing-source flag clears on the same boundary (CAN-2413):
+  // a dispatched message is the point at which the recorded failure stops
+  // describing the chat's current state. If credits are still empty the new turn
+  // re-emits the runtime signal, so a premature clear only ever costs one
+  // render, while never clearing would strand the banner forever.
   if (!preserveCreditWarning) delete nextTab.aiCreditsNoBillingSource;
   return nextTab;
 }
 
+/** The no-billing-source half of {@link clearUsageLimitBannerForNewUserMessage}. */
 function clearNoBillingSourceForNewUserMessage(
   tab: ChatTab,
   preserveCreditWarning: boolean,
@@ -490,28 +572,7 @@ export function toQueuedDispatchOptions(
 ): QueuedChatDispatchOptions | undefined {
   if (!options) return undefined;
   const queuedOptions: QueuedChatDispatchOptions = {
-    ...(options.localAccountEpoch !== undefined &&
-    !options.acceptedInputId &&
-    !options.agentSent &&
-    !options.watcherFired &&
-    (options.initiationSource ?? 'user') === 'user'
-      ? {
-          localAccountEpoch: options.localAccountEpoch,
-          ...(options.personalPrompt
-            ? {
-                personalPrompt: true as const,
-                userMessageId: options.userMessageId,
-              }
-            : {}),
-          ...(options.textKeptByCaller
-            ? { textKeptByCaller: true as const }
-            : {}),
-        }
-      : {}),
     ...(options.assistantMode ? { assistantMode: options.assistantMode } : {}),
-    ...(options.pressedBilling
-      ? { pressedBilling: options.pressedBilling }
-      : {}),
     ...(options.hiddenContext ? { hiddenContext: options.hiddenContext } : {}),
     ...(options.activePlan ? { activePlan: options.activePlan } : {}),
     ...(options.contextProjectId
@@ -533,6 +594,9 @@ export function toQueuedDispatchOptions(
     ...(options.watcherDeliveryId
       ? { watcherDeliveryId: options.watcherDeliveryId }
       : {}),
+    // Main-accepted input keeps its canonical id (= acceptedInputId) so a
+    // drained replay still matches main's retained request; other queued
+    // copies deliberately carry no message id.
     ...(options.acceptedInputId
       ? {
           acceptedInputId: options.acceptedInputId,
@@ -550,6 +614,12 @@ export function toQueuedDispatchOptions(
   return Object.keys(queuedOptions).length > 0 ? queuedOptions : undefined;
 }
 
+/**
+ * Map a remembered billing seed onto the mutually-exclusive per-tab billing
+ * bits, exactly as `selectBillingFramework` writes them on an explicit toggle:
+ * `'ai-credits'` → persistent `aiCreditsRouting`, `'subscription'` →
+ * `subscriptionBillingOverride`, unset → neither (today's default behavior).
+ */
 export function billingSeedFields(
   billingSeed?: ChatBillingFramework,
 ):
@@ -576,12 +646,21 @@ export interface CreateEmptyTabOptions {
   thinkingLevel?: ThinkingLevel;
   defaultChatInterfaceMode?: ChatInterfaceMode;
   modelConfig?: AgentModelConfig;
+  /**
+   * Whether the tab's Codex speed was explicitly chosen (so provider-default
+   * changes leave it alone). Defaults to whether `modelConfig` records any
+   * speed information (`speed`, or the legacy `fastMode`).
+   */
   fastModeExplicit?: boolean;
   deferredToolsAllowed?: boolean;
   billingSeed?: ChatBillingFramework;
   providerTypeHint?: AgentProviderType;
   modelExplicitlyChosen?: boolean;
   defaultStampModel?: ChatModel;
+  /**
+   * Pass `newChatPluginDefaultsStamp(projectId)` for a new chat, or the
+   * source's value when the tab continues another chat.
+   */
   inheritedPluginDefaultsVersion?: number;
 }
 
@@ -597,6 +676,13 @@ export function createEmptyTab(options: CreateEmptyTabOptions = {}): ChatTab {
     billingSeed,
     providerTypeHint,
     modelExplicitlyChosen = false,
+    // NO destructuring default here. A default fires on `undefined`, so
+    // `stale-session.ts` — which carries `sourceTab.defaultStampModel` across a
+    // restart — could not express "this tab has NO stamp": a pre-stamp tab whose
+    // model the user picked by hand would come back with
+    // `defaultStampModel = sourceTab.model`, flipping `modelIsOurs` to true and
+    // letting the next re-stamp overwrite that pick. Seed paths pass
+    // `defaultStampModel: model` explicitly instead.
     defaultStampModel,
     inheritedPluginDefaultsVersion,
   } = options;
@@ -605,6 +691,9 @@ export function createEmptyTab(options: CreateEmptyTabOptions = {}): ChatTab {
   const providerType = model
     ? (getProviderForModel(model) ?? providerTypeHint)
     : providerTypeHint;
+  // Only persist a non-default `interfaceMode` for Claude-backed tabs. The
+  // managed Claude Code terminal experience is Claude-specific, so Codex and
+  // Ollama chats stay on the default Canopy-native transcript.
   const interfaceMode =
     defaultChatInterfaceMode &&
     defaultChatInterfaceMode !== 'canopy' &&
@@ -619,6 +708,7 @@ export function createEmptyTab(options: CreateEmptyTabOptions = {}): ChatTab {
       )
     : {
         thinkingLevel: modelConfig?.thinkingLevel ?? thinkingLevel ?? 'high',
+        // No provider yet, so no Codex speed applies.
         ...codexSpeedFields(DEFAULT_CODEX_SPEED),
       };
   const effectivePluginSelections = sanitizePluginSelectionsWithCachedSupport(
@@ -632,7 +722,6 @@ export function createEmptyTab(options: CreateEmptyTabOptions = {}): ChatTab {
     status: 'idle',
     error: null,
     createdAt: new Date().toISOString(),
-    datedHere: true,
     newChatStartedWatcherPending: true,
     queuedMessages: [],
     planMode: false,
@@ -641,6 +730,9 @@ export function createEmptyTab(options: CreateEmptyTabOptions = {}): ChatTab {
     modelConfig: resolvedModelConfig,
     fastModeExplicit,
     deferredToolsAllowed,
+    // Record what the tab was seeded with, so a later lane-aware re-stamp can
+    // tell "still holding our own default" from "changed by something else"
+    // without needing to re-derive the default that was in force back then.
     ...(model ? { model, providerType } : {}),
     ...(defaultStampModel ? { defaultStampModel } : {}),
     ...(modelExplicitlyChosen ? { modelExplicitlyChosen: true } : {}),
@@ -682,6 +774,8 @@ export function emptyWorktreeChat(
 ): WorktreeChatState {
   const tab = createEmptyTab({
     ...options,
+    // A SEED path: the tab is being created with this model right now, so it is
+    // ours to re-stamp later.
     defaultStampModel: options.defaultStampModel ?? options.model,
     fastModeExplicit: readCodexSpeedRecord(options.modelConfig) !== undefined,
   });
@@ -707,6 +801,14 @@ function projectPluginDefaultsFor(
   return project?.defaultPluginSelections;
 }
 
+/**
+ * Selections a NEW chat copies into its own `pluginSelections`. Surfaces that
+ * inherit default plugins (worktree and cowork chats) copy nothing: their
+ * project defaults stay a live layer resolved at every turn (see
+ * {@link getProjectPluginDefaults}). Purpose-built surfaces (App Advisor,
+ * plan-explore, code-review, pipeline editor) still seed from their scoped
+ * override or project default at creation.
+ */
 export function getDefaultPlugins(
   projectId: string,
   worktreeId: string,
@@ -720,6 +822,12 @@ export function getDefaultPlugins(
   );
 }
 
+/**
+ * The live project layer a chat at `(projectId, worktreeId)` inherits: the
+ * scoped override (cowork mirrors its workspace defaults there) or the
+ * project's `defaultPluginSelections`. `undefined` for surfaces that do not
+ * inherit default plugins.
+ */
 export function getProjectPluginDefaults(
   projectId: string,
   worktreeId: string,
@@ -733,6 +841,13 @@ export function getProjectPluginDefaults(
   );
 }
 
+/**
+ * The global defaults `projectId` turned off for all its chats (its
+ * workspace's `disabledGlobalPluginSelections`). Every renderer resolution of
+ * a chat's inherited layers passes these as `projectTombstones`, as main
+ * does, so a global the project turned off never shows as on. `undefined`
+ * for surfaces that do not inherit default plugins.
+ */
 export function getProjectPluginTombstones(
   projectId: string,
 ): PluginSelectionTombstones | undefined {
@@ -743,6 +858,11 @@ export function getProjectPluginTombstones(
     ?.disabledGlobalPluginSelections;
 }
 
+/**
+ * The workspace whose owner decides a chat's connector scope: a legacy
+ * standalone chat takes its Cowork workspace, as main does. Undefined for
+ * surfaces that inherit no defaults.
+ */
 export function connectorScopeWorkspaceId(
   projectId: string,
   worktreeId: string,
@@ -751,6 +871,13 @@ export function connectorScopeWorkspaceId(
   return projectId === STANDALONE_CHAT_PROJECT_ID ? worktreeId : projectId;
 }
 
+/**
+ * Which workspace case a chat is in (CAN-6231), from its project row's owner
+ * binding: in an organization's workspace a person's global connectors do
+ * not load (CAN-6230). Main also treats an owner it cannot read as an
+ * organization's; the renderer never sees one, so its picker can only show a
+ * connector that won't load, never hide one that will.
+ */
 export function connectorScopeForOwner(
   owner: SidebarItem['owner'] | undefined,
 ): ConnectorScope {
@@ -760,6 +887,7 @@ export function connectorScopeForOwner(
   });
 }
 
+/** {@link connectorScopeForOwner} for a chat at `(projectId, worktreeId)`. */
 export function getProjectConnectorScope(
   projectId: string,
   worktreeId: string,
@@ -773,6 +901,11 @@ export function getProjectConnectorScope(
   );
 }
 
+/**
+ * Inherited-defaults state a cloned chat (fork, branch, continue) keeps from
+ * its source: the defaults it turned off, and the layering version that says
+ * whether its `pluginSelections` still hold copied project defaults.
+ */
 export function inheritedPluginDefaultsCarry(
   source: Pick<
     ChatTab,
@@ -798,9 +931,21 @@ export function inheritedPluginDefaultsCarry(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Adhoc multi-repo: tab cloning helpers
+//
+// Extracted from `forkTab` / `branchTab` so the adhoc multi-repo combine
+// migration (`migrateWorktreeTabsToAdhocWorkspace`) can reuse the same
+// continuity rules — Claude-only `sdkSessionId` carry, Codex thread/fork,
+// file-path rewrite. `forkTab` and `branchTab` are unchanged.
+// ---------------------------------------------------------------------------
+
 export interface ChatTabClonePolicy {
+  /** Optional override for the cloned tab's title. */
   titleOverride?: string;
+  /** Destination `selectedRepoId` after remapping (undefined for root). */
   selectedRepoId?: string;
+  /** Stable identity for idempotent adhoc migration retries. */
   adhocMigrationSource?: {
     projectId: string;
     worktreeId: string;
@@ -808,6 +953,17 @@ export interface ChatTabClonePolicy {
   };
 }
 
+/**
+ * Deep-clone a chat tab for placement in another worktree (or sibling slot).
+ * Carries Claude's `sdkSessionId` so the renderer can resume the session;
+ * Codex tabs intentionally omit the SDK session id at clone time — callers
+ * must call {@link forkCodexThreadForClonedTab} to backfill a forked thread.
+ *
+ * Reused by the adhoc multi-repo combine migration. Does NOT carry tab id;
+ * a fresh id is generated via {@link nextTabId} so the source and clone are
+ * independent records, matching the existing `forkTab` / `branchTab`
+ * semantics.
+ */
 export function cloneChatTabForWorktree(
   source: ChatTab,
   policy: ChatTabClonePolicy = {},
@@ -838,6 +994,8 @@ export function cloneChatTabForWorktree(
     ),
   );
 
+  // Context preservation: only safe for Claude. Codex starts a fresh
+  // forked thread (patched in via `forkCodexThreadForClonedTab`).
   const sourceProviderType = resolveTabProviderType(source) ?? 'claude';
   const carriedSdkSessionId =
     sourceProviderType === 'claude' ? source.sdkSessionId : undefined;
@@ -852,7 +1010,6 @@ export function cloneChatTabForWorktree(
     status: 'idle',
     error: null,
     createdAt: new Date().toISOString(),
-    datedHere: true,
     queuedMessages: [],
     planMode: source.planMode,
     proposalMode: source.proposalMode,
@@ -908,93 +1065,13 @@ export function cloneChatTabForWorktree(
   };
 }
 
-type ShownFileFields = Pick<
-  ChatTab,
-  'title' | 'filePath' | 'description' | 'fileViewMode' | 'fileDiffContext'
->;
-
-const shownFileOf = (tab: ShownFileFields): ShownFileFields => ({
-  title: tab.title,
-  filePath: tab.filePath,
-  description: tab.description,
-  fileViewMode: tab.fileViewMode,
-  fileDiffContext: tab.fileDiffContext,
-});
-
-interface PendingFilePick {
-  filePath: string;
-  unread: boolean;
-  baseline: { saved: ShownFileFields; savedBy: number };
-}
-const pendingFilePicks = new Map<number, PendingFilePick>();
-let filePickSequence = 0;
-
-export function beginFilePick(
-  tab: ChatTab,
-  picked: ShownFileFields & { filePath: string },
-): {
-  id: number;
-  settle: (
-    disposition: ChatCommandDisposition,
-    sent: boolean,
-  ) => ShownFileFields | undefined;
-} {
-  const id = ++filePickSequence;
-  const earlier =
-    tab.pendingFilePick === undefined
-      ? undefined
-      : pendingFilePicks.get(tab.pendingFilePick);
-  const baseline =
-    earlier && earlier.filePath === tab.filePath
-      ? earlier.baseline
-      : { saved: shownFileOf(tab), savedBy: 0 };
-  const pick = { filePath: picked.filePath, unread: false, baseline };
-  pendingFilePicks.set(id, pick);
-  return {
-    id,
-    settle: (disposition, sent): ShownFileFields | undefined => {
-      pendingFilePicks.delete(id);
-      const lost = disposition === 'transport_failed';
-      const keep = disposition === 'accepted' || (lost && sent && pick.unread);
-      if (keep && id > baseline.savedBy) {
-        baseline.saved = shownFileOf(picked);
-        baseline.savedBy = id;
-      }
-      return keep || (lost && !sent) ? undefined : baseline.saved;
-    },
-  };
-}
-
-export function markFilePickUnread(id: number): void {
-  const pick = pendingFilePicks.get(id);
-  if (pick) pick.unread = true;
-}
-
-export function saveMovedFilePick(tab: ChatTab): void {
-  const id = tab.pendingFilePick;
-  if (id === undefined) return;
-  const pick = pendingFilePicks.get(id);
-  if (!pick || pick.filePath !== tab.filePath) return;
-  pick.baseline.saved = shownFileOf(tab);
-  pick.baseline.savedBy = id;
-}
-
-const acceptedFilePicks = new WeakMap<ChatTab, ChatTab>();
-
-export function recordAcceptedFilePick(
-  before: ChatTab,
-  published: ChatTab,
-): void {
-  acceptedFilePicks.set(before, published);
-}
-
-export function isAcceptedFilePick(
-  before: ChatTab | undefined,
-  tab: ChatTab,
-): boolean {
-  return before !== undefined && acceptedFilePicks.get(before) === tab;
-}
-
+/**
+ * Clone a file tab into the destination worktree, rewriting its `filePath`
+ * through the supplied rewrites. The title temporarily mirrors the rewritten
+ * path so a subsequent `relabelFileTabs` pass can pick a unique suffix among
+ * the destination's file tabs. Returns `null` when no rewrite applies (file
+ * lived outside any path the backend mapped) so the caller can drop the tab.
+ */
 export function cloneFileTabForPathRewrite(
   source: ChatTab,
   rewrites: readonly FilePathRewrite[],
@@ -1006,21 +1083,29 @@ export function cloneFileTabForPathRewrite(
   if (nextPath === null) {
     return null;
   }
-  const clone: ChatTab = {
+  return {
     ...source,
     id: nextTabId(),
     filePath: nextPath,
     description: nextPath,
+    // `relabelFileTabs` rewrites `title` to the unique suffix among siblings.
     title: nextPath,
     messages: [],
     queuedMessages: [],
     status: 'idle',
     error: null,
   };
-  delete clone.pendingFilePick;
-  return clone;
 }
 
+/**
+ * Clears a chat's usage-limit notice, in the banner store and on its loaded
+ * tab, when `end` names it (CAN-8555 I3): the one place a notice is cleared.
+ * A notice `end` doesn't name, such as the started turn's own newer limit,
+ * stays. The store's notice and the tab's saved notice are each decided by
+ * their own interruption: a window can show no notice, or an older one,
+ * while the tab holds the started turn's own limit. The no-billing-source
+ * signal clears on every started turn.
+ */
 export function clearUsageLimitBannerForDispatchedUserMessage(
   projectId: string,
   worktreeId: string,
@@ -1043,6 +1128,11 @@ export function clearUsageLimitBannerForDispatchedUserMessage(
   ) {
     bannerStoreState.clearUsageLimitForChat(bannerTarget);
   }
+  // Same dispatched-message boundary for the runtime no-billing-source banner
+  // (CAN-2413), and deliberately NOT send intent: the main process emits
+  // `canopy_user_prompt` before external dispatch completes, so clearing any
+  // earlier would hide a still-unrecoverable chat the moment a send is
+  // attempted and rejected.
   if (bannerStoreState.noBillingSourceByChat[bannerKey] !== undefined) {
     bannerStoreState.clearNoBillingSourceForChat(bannerTarget);
   }
@@ -1084,8 +1174,17 @@ export function clearUsageLimitBannerForDispatchedUserMessage(
   });
 }
 
+/**
+ * Clears target-keyed usage-limit banner state for a successfully resumed chat,
+ * and clears persisted loaded-tab banner state when the tab is loaded.
+ */
 export function clearResumedChatUsageLimitBanner(
   target: ChatBannerTarget,
+  /**
+   * The notice the resume answered, read before it awaited (`undefined` when
+   * none showed): only that notice is cleared, so a newer interruption's
+   * notice stays (CAN-8555 I3).
+   */
   answered: UsageLimitNoticeIdentity | undefined,
 ): void {
   clearUsageLimitBannerForDispatchedUserMessage(
@@ -1095,10 +1194,4 @@ export function clearResumedChatUsageLimitBanner(
     chatStoreApi().setState,
     { kind: 'answered', notice: answered },
   );
-}
-
-export function isEmptyFileTab(
-  tab: Pick<ChatTab, 'kind' | 'filePath'> | undefined,
-): boolean {
-  return tab?.kind === 'file' && tab.filePath === '';
 }

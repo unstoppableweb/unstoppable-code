@@ -2,6 +2,10 @@ import type { Pipeline } from '@canopy/execution-engine/types/pipeline';
 import type { PipelineAssistantSelection } from '@canopy/ui-app/workflows';
 import type { PipelineEditorSelection } from '@/lib/pipelineEditor';
 
+/**
+ * The flow's selection, named as the flow names it: a job by its name or
+ * id, a step by its name, its id, or its place in the job.
+ */
 export function pipelineAssistantSelection(
   pipeline: Pipeline | null,
   selection: PipelineEditorSelection,

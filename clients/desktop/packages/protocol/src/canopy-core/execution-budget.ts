@@ -1,3 +1,18 @@
+/**
+ * How long one call of an operation may legitimately stay open when its
+ * caller sets no `deadlineAt` (CAN-9910 drain D1).
+ *
+ * - `exempt`: a healthy call can stay open for many minutes (a whole agent
+ *   turn, a person's decision, a download, a clone, a user's script), so a
+ *   default execution ceiling must never apply to it.
+ * - `bounded`: a healthy call answers quickly, so a default ceiling of minutes
+ *   never fires on it. This is also the answer for every unlisted operation.
+ *
+ * The table lists the queries and instructions whose names suggest long work,
+ * each checked against its handler. Streams are long-lived by kind and are
+ * never listed. Nothing enforces these budgets yet: this table only declares
+ * them, for the dispatcher's later default ceiling to read.
+ */
 export type CanopyExecutionBudget = 'exempt' | 'bounded';
 
 export interface CanopyExecutionBudgetEntry {
@@ -10,6 +25,10 @@ const exempt = (reason: string): CanopyExecutionBudgetEntry =>
 const bounded = (reason: string): CanopyExecutionBudgetEntry =>
   Object.freeze({ budget: 'bounded', reason });
 
+/**
+ * A map, not an object, so `__proto__`, `constructor` or another inherited
+ * name never finds an entry.
+ */
 export const CANOPY_EXECUTION_BUDGET: ReadonlyMap<
   string,
   CanopyExecutionBudgetEntry
@@ -120,8 +139,8 @@ export const CANOPY_EXECUTION_BUDGET: ReadonlyMap<
     'core.chat.transfer.import': exempt(
       'Creates a worktree, applies patches, copies attachments and can install plugins.',
     ),
-    'core.chat.turn.launch': exempt(
-      'Returns once the agent takes the message, which a slow agent start can hold for minutes.',
+    'core.chat.turn.launch': bounded(
+      'Hands the turn to the worker and returns; the turn ends separately.',
     ),
     'core.chat.turn.resume': bounded(
       'Hands the stopped turn back to the runner and returns.',
@@ -144,8 +163,8 @@ export const CANOPY_EXECUTION_BUDGET: ReadonlyMap<
     'core.integration.cloudAccount.refresh': bounded(
       'One cloud account refresh and a local custody read.',
     ),
-    'core.integration.cloudAccount.signIn.start': bounded(
-      'Reads custody and answers the consent page; the person finishes later with signIn.complete (CAN-10782).',
+    'core.integration.cloudAccount.signIn.start': exempt(
+      'Waits for the person to finish browser sign-in.',
     ),
     'core.integration.cloudAccount.signIn.step': bounded(
       'One sign-in request and, for a code, its exchange, each under a deadline.',
@@ -318,6 +337,7 @@ export const CANOPY_EXECUTION_BUDGET: ReadonlyMap<
   }),
 );
 
+/** The execution budget of an operation; unlisted operations are bounded. */
 export function canopyOperationExecutionBudget(
   name: string,
 ): CanopyExecutionBudget {

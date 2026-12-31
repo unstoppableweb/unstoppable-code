@@ -12,7 +12,10 @@ import { expect, test } from '@playwright/test';
 import { CanopyAppDriver } from './canopyApp.mjs';
 import { writeAuthenticatedGhFixture } from './ghAuthFixture.mjs';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
-import { readChatStorageTabs } from './readChatStorage.mjs';
+import {
+  readChatStorageMessages,
+  readChatStorageTabs,
+} from './readChatStorage.mjs';
 import {
   externalProjectCandidateIdFor,
   seedExternalProjectImportFixture,
@@ -35,10 +38,15 @@ import {
 } from './seeders/seedT3CodeImportFixture.mjs';
 import { seedWelcomeChecklist } from './seeders/seedWelcomeChecklist.mjs';
 
+// First run lands on the ordinary Home composer without the retired checklist.
+// Providers and sends use isolated mock scenarios, never live accounts.
+
 test('fresh user reaches the ordinary Home composer after the first-run page', async () => {
-  test.setTimeout(120_000);
+  test.setTimeout(60_000);
 
   const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-electron-'));
+  // The examples preview only queues behind a connected tool, so pin GitHub
+  // as signed in instead of reading the host's own `gh` login.
   const fixture = seedExternalProjectImportFixture({ userDataDir });
   writeFileSync(
     path.join(userDataDir, 'preferences.json'),
@@ -63,7 +71,10 @@ test('fresh user reaches the ordinary Home composer after the first-run page', a
     const window = await electronApp.firstWindow();
     const app = new CanopyAppDriver(window);
 
+    // Fresh launch shows the blocking first-run legal gate before the shell.
     await app.acceptLegalConsent();
+    // Accepting the pre-checked defaults saves the choices with the terms:
+    // Usage data on, activity sync left off, no onboarding decline.
     const accepted = await window.evaluate(() => window.api.loadPreferences());
     expect(accepted.dataChoicesConfirmedAt).toEqual(expect.any(String));
     expect(accepted.usageData).toMatchObject({
@@ -97,6 +108,7 @@ test('fresh user reaches the ordinary Home composer after the first-run page', a
     await expect(
       window.getByTestId('home-onboarding-credits-remaining'),
     ).toBeHidden();
+    // After the first-run page, the surface is the Home composer.
     await expect(window.getByTestId('page-home')).toBeVisible({
       timeout: 15_000,
     });
@@ -107,6 +119,8 @@ test('fresh user reaches the ordinary Home composer after the first-run page', a
       0,
     );
 
+    // CAN-7038: Skip finishes only once Personal's Chats exists, so Home can
+    // send without a project, and its picker offers a chat without one.
     const index = JSON.parse(
       readFileSync(path.join(userDataDir, 'workspaces', 'index.json'), 'utf8'),
     );
@@ -182,20 +196,21 @@ test('fresh user reaches the ordinary Home composer after the first-run page', a
         );
         if (!existsSync(manifest)) return '';
         return readChatStorageTabs(workspaceRoot, entry.id)
-          .tabs.map((tab) => JSON.stringify(tab.messages))
+          .tabs.map((tab) =>
+            JSON.stringify(
+              readChatStorageMessages(workspaceRoot, entry.id, tab.id),
+            ),
+          )
           .join('\n');
       })
       .toContain(prompt);
     expect(readChatStorageTabs(workspaceRoot, entry.id).tabs).toHaveLength(1);
-    const settled = await window.evaluate(() =>
-      window.api.workEntries.list({ projectId: 'cowork-default' }),
-    );
-    expect(settled.entries).toHaveLength(before.entries.length + 1);
   } finally {
     await closeCanopy(electronApp, userDataDir, { keepUserData: true });
     fixture.cleanup();
   }
 
+  // Relaunch preserves individual dismissals and keeps the next suggestion visible.
   const second = await launchCanopy({ userDataDir, env });
   try {
     const window2 = await second.electronApp.firstWindow();
@@ -212,6 +227,8 @@ test('fresh user reaches the ordinary Home composer after the first-run page', a
   }
 });
 
+// The Welcome gate's "What you share" card: Usage data pre-checked, activity
+// sync off, both saved with the terms in one Agree & continue.
 test('Welcome gate saves the What you share choices with the terms', async () => {
   test.setTimeout(60_000);
   const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-electron-'));
@@ -236,6 +253,8 @@ test('Welcome gate saves the What you share choices with the terms', async () =>
       window.getByTestId('legal-consent-activity-features'),
     ).toBeVisible();
 
+    // Customize opens the Settings rows in place, with Skill safety check
+    // outside the group and one plain switch per activity type.
     await window.getByTestId('legal-consent-customize').click();
     await expect(card).toHaveAttribute('data-expanded', 'true');
     await expect(
@@ -245,12 +264,14 @@ test('Welcome gate saves the What you share choices with the terms', async () =>
       window.getByTestId('legal-consent-activity-row-transcripts'),
     ).toBeVisible();
 
+    // Decline Usage analytics only: the group reads "Some on".
     await window
       .getByTestId('legal-consent-usage-data-toggle-productAnalytics')
       .click();
     await expect(
       window.getByTestId('legal-consent-group-usage-toggle-mixed'),
     ).toBeVisible();
+    // Turn activity sync on for every type.
     await window.getByTestId('legal-consent-group-activity-toggle').click();
     await expect(
       window.getByTestId('legal-consent-group-activity-toggle'),
@@ -268,6 +289,7 @@ test('Welcome gate saves the What you share choices with the terms', async () =>
       errorReports: true,
       skillSafetyCheck: true,
     });
+    // Main derives the decline from the consent-accepting commit.
     expect(saved.usageAnalyticsDeclinedAtOnboarding).toBe(true);
     expect(saved.telemetrySharing).toEqual({
       metadata: 'organization',
@@ -311,6 +333,9 @@ test('Home does not advertise plugin recommendations absent from the bundled cat
   }
 });
 
+// Billing setup gate: with no way to pay for a turn (providers signed out,
+// zero AI Credits, no gateway), Home shows the billing choices in place of
+// its composer; once a source is ready the composer comes back on its own.
 test('Home shows the billing setup gate until a billing source is ready', async () => {
   test.setTimeout(120_000);
   const userDataDir = mkdtempSync(
@@ -367,9 +392,11 @@ test('Home shows the billing setup gate until a billing source is ready', async 
       .getByTestId('home-composer-editor')
       .locator('visible=true');
 
+    // Nothing can pay: the billing choices replace the composer.
     await expect(gate).toBeVisible({ timeout: 30_000 });
     await expect(composer).toHaveCount(0);
 
+    // Spendable AI Credits are a ready source: the composer returns.
     await signIn(window, fundedKey);
     await expect(gate).toHaveCount(0, { timeout: 30_000 });
     await expect(composer).toBeVisible();
@@ -397,6 +424,9 @@ function importedChats(userDataDir, workspaceName) {
     .flatMap((name) => readChatStorageTabs(root, name.slice(0, -5)).tabs);
 }
 
+// T3 Code and OpenCode stores are real SQLite files under the isolated
+// provider state; one T3 thread is backed by a Codex rollout, the rest import
+// from the tools' own text copies as read-only history.
 test('first run names T3 Code and OpenCode, and their chats import as history', async () => {
   test.setTimeout(240_000);
   const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-electron-'));
@@ -415,6 +445,7 @@ test('first run names T3 Code and OpenCode, and their chats import as history', 
     await app.acceptLegalConsent();
     await app.waitForShell();
 
+    // The first-run page names the tool each project was used with.
     const firstRun = window.getByTestId('first-run-import-page');
     const rowTools = (id) =>
       firstRun
@@ -435,6 +466,8 @@ test('first run names T3 Code and OpenCode, and their chats import as history', 
     const modal = window.getByTestId('import-projects-modal');
     const list = modal.getByTestId('import-projects-list');
     await expect(list).toBeVisible({ timeout: 60_000 });
+    // The meta line carries the total; the note splits it by how each chat
+    // imports, and the chats checkbox starts on for both rows.
     await expect(
       list.getByTestId(`import-projects-row-meta-${t3Id}`),
     ).toHaveText(/^Cowork project · 3 chats(?: · .+)?$/);
@@ -451,6 +484,7 @@ test('first run names T3 Code and OpenCode, and their chats import as history', 
       await expect(chats).toBeChecked();
       await expect(chats).toHaveAccessibleName('Import chats');
     }
+    // Show chats lists the T3 titles, tagging only the history-only ones.
     await list
       .getByTestId(`import-projects-row-chat-list-${t3Id}-toggle`)
       .click();
@@ -487,6 +521,8 @@ test('first run names T3 Code and OpenCode, and their chats import as history', 
     await modal.getByTestId('import-projects-done').click();
     await expect(modal).toHaveCount(0);
 
+    // Importing persisted each project with its chats: the Codex-backed T3
+    // thread continues, the rest are read-only history from their tool.
     const t3Tabs = importedChats(userDataDir, T3_FIXTURE_PROJECT);
     expect(t3Tabs).toHaveLength(3);
     expect(
@@ -510,6 +546,7 @@ test('first run names T3 Code and OpenCode, and their chats import as history', 
       ocTabs.every((tab) => tab.importedFrom === 'opencode' && tab.readOnly),
     ).toBe(true);
 
+    // An imported history chat says where it came from.
     if (await window.getByTestId('settings-overlay').isVisible())
       await app.closeSettings();
     await app.openChatPage();

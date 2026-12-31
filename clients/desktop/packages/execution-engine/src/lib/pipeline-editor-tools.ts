@@ -1,3 +1,8 @@
+/**
+ * Single source of truth for the embedded pipeline-editor assistant's LLM tool
+ * names. The renderer transport is defined in `types.ts`; this file owns the
+ * provider-facing Claude MCP / Codex dynamic-tool contract.
+ */
 import { BRAND } from '@canopy/brand/current';
 import type { ChatTabPluginSelections } from '../execution-types';
 
@@ -187,6 +192,25 @@ export const PIPELINE_EDITOR_TOOL_ENTRIES: readonly PipelineEditorToolExposure[]
     PIPELINE_EDITOR_TOOL_REGISTRY.load_deferred_tools,
     PIPELINE_EDITOR_TOOL_REGISTRY.workflow_attachment_read,
   ];
+
+export const PIPELINE_EDITOR_TOOL_KEYS: readonly PipelineEditorToolKey[] = [
+  'ask_user_question',
+  'pipeline_list',
+  'pipeline_open',
+  'pipeline_create',
+  'pipeline_get_current',
+  'pipeline_set_yaml',
+  'pipeline_save',
+  'pipeline_get_action_definition',
+  'automation_list',
+  'automation_get',
+  'automation_create',
+  'automation_update',
+  'navigation_to_list',
+  'search_deferred_tools',
+  'load_deferred_tools',
+  'workflow_attachment_read',
+] as const;
 
 const PIPELINE_EDITOR_MCP_DISPLAY_TO_KEY: ReadonlyMap<
   string,

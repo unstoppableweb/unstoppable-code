@@ -1,3 +1,20 @@
+/**
+ * PanelAddTabMenu — the desktop add-panel menu opened by a group's
+ * `panel-add-tab-${groupId}` button (doc-09 §2.7: `panel-add-menu` /
+ * `panel-add-menu-item-${kind}`).
+ *
+ * Rendered by WorktreePart through the shared `PanelTabBarAddTab.menu` slot,
+ * so its REACT parent is the button's anchored wrapper
+ * (`.canopy-panel-add-tab-root`) — but the menu DOM itself portals into the
+ * host `document.body` through the shared floating layer, escaping grid-leaf
+ * clipping while retaining owner-window collision sizing and focus return.
+ * Long catalogs scroll within the available height. A leading "New Chat"
+ * entry creates a fresh chatStore tab and places its bound panel in the menu's
+ * own group (ahead of the sync bridge's MRU placement). A "Plans" entry after
+ * Terminal opens or reveals the plans list card — a plain row, or, once the
+ * owning worktree has visible tracked plans, a submenu of `All plans` and
+ * each plan (`usePlansAddMenuSection`).
+ */
 import { ImageThumbnail } from '@canopy/ui-shared/components';
 import {
   useEffect,
@@ -68,26 +85,17 @@ import {
   openSubagentsPanel,
   type SubagentPanelScope,
 } from '@/lib/panels/subagent-panel-open';
-import { useDesktopBotWorkEnabled } from '@/lib/bots/bot-work-enabled';
-import { openBotWorkPanelInGroup } from '@/lib/panels/open-bot-work-panel';
 import { earlyAccessTitle } from '@/lib/earlyAccessTitles';
-import { BrowserProfileDot } from '@canopy/ui-shared/components';
-import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import type {
-  BrowserProfileRecord,
-  BrowserProfileSelection,
-} from '@canopy/protocol/browser-profiles';
-import {
-  collidingProfileNames,
-  compareProfileNames,
-  profileNameQualifier,
-} from '@/lib/browserProfileNames';
 
 export interface PanelAddTabMenuProps {
-  opensChatPanel?: boolean;
+  /** The group the menu adds a tab to (menu items report it for context). */
   groupId: string;
+  /** Worktree layout key the addable catalog is resolved against. */
   worktreeKey: string;
+  /**
+   * Invoked with the chosen entry's kind plus (for instance-bound entries)
+   * its entity binding and display title; the caller adds the tab + closes.
+   */
   onSelect: (
     kind: PanelKind,
     opts?: {
@@ -95,11 +103,24 @@ export interface PanelAddTabMenuProps {
       readonly title?: string;
     },
   ) => void;
+  /** Dismissal request (outside mousedown / Escape). */
   onClose: () => void;
+  /**
+   * Panel kinds to omit from the catalog. Used by surfaces whose backend
+   * cannot host a kind yet (e.g. the App Advisor popout hides `browser`
+   * until main-process browser host ownership lands).
+   */
   excludeKinds?: readonly PanelKind[];
-  onNewChat?: (groupId: string) => void;
 }
 
+/**
+ * Test-id suffix for instance-bound entries: `-${sectionId}` for activity
+ * cards, `-${variant}` for usage variants, `-${chatTabId}` / `-${fileTabId}`
+ * for chat/file entries, and `-${chatId}` for Session breakdown entries.
+ * Singleton entries keep the bare
+ * `panel-add-menu-item-${kind}` id.
+ */
+/** A paired computer's own default shell (CAN-7779). */
 const PAIRED_SHELL: TerminalShellProfile = {
   id: 'default',
   label: 'Terminal',
@@ -118,6 +139,7 @@ function entryTestId(entry: AddablePanelEntry): string {
     : `panel-add-menu-item-${entry.kind}`;
 }
 
+/** The owning project/worktree for a main or auxiliary menu layout key. */
 function subagentPanelScopeForLayoutKey(
   layoutKey: string,
 ): SubagentPanelScope | null {
@@ -131,13 +153,11 @@ function subagentPanelScopeForLayoutKey(
 }
 
 export function PanelAddTabMenu({
-  opensChatPanel,
   groupId,
   worktreeKey,
   onSelect,
   onClose,
   excludeKinds,
-  onNewChat,
 }: PanelAddTabMenuProps): JSX.Element {
   const terminalPresetColorMode = useTerminalPresetColorMode();
   const anchorRef = useRef<HTMLSpanElement | null>(null);
@@ -147,19 +167,34 @@ export function PanelAddTabMenu({
     setAnchor(anchorRef.current?.parentElement ?? null);
   }, []);
 
+  // "New Chat" creates a fresh chatStore tab AND immediately materializes its
+  // bound panel in THIS group, so placement lands where the user clicked `+`.
+  // The chat ⇄ panel sync bridge reconciles on a microtask and skips instance
+  // keys that already have a panel, so adding the panel synchronously here
+  // (same task as `createTab`) wins over the bridge's MRU placement; the
+  // bridge's active-tab sweep then just focuses the panel we placed.
   const handleNewChat = (): void => {
-    if (onNewChat !== undefined) {
-      onNewChat(groupId);
-      return;
-    }
     addChatPanelToGroup(worktreeKey, groupId);
   };
 
+  // "File" creates an EMPTY file tab (picker state,
+  // embedded tree expanded) and binds its panel into THIS group.
   const handleNewFileTab = (): void => {
     addEmptyFileTabPanelToGroup(worktreeKey, groupId);
   };
 
+  // Repeatable Browser add: selecting the always-present `Browser` row first
+  // creates a blank backend session, then inserts a bound panel with
+  // `{ browserId }` into THIS group. Transactional: the menu closes only
+  // after the panel is successfully bound; on failure only the freshly
+  // created session is destroyed (never a pre-existing one), the menu stays
+  // usable, and a toast reports the failure. While the create is in flight
+  // the row is disabled with the existing spinner and `aria-busy`.
   const [browserAddBusy, setBrowserAddBusy] = useState(false);
+  // Seed from the shared cache so a warm open paints the COMPLETE row list
+  // immediately. Fetching straight into empty state made "Terminal (bash)"
+  // (and any other profile) appear a beat after the menu opened, shifting
+  // every row below it out from under the cursor.
   const [terminalProfiles, setTerminalProfiles] = useState<
     TerminalShellProfile[]
   >(() => getCachedTerminalShellProfiles() ?? []);
@@ -188,32 +223,11 @@ export function PanelAddTabMenu({
     };
   }, []);
 
+  // A task on another computer opens its default shell there: this
+  // computer's profiles and presets don't apply to it (CAN-7779).
   const ownerKey = getAuxPanelLayoutOwnerKey(worktreeKey) ?? worktreeKey;
   const pairedTask = isPairedComputerTask(ownerKey.split('/', 1)[0]);
   const terminalUpdate = usePairedTerminalUpdateLabel(ownerKey);
-  const offersBrowserProfiles =
-    !excludeKinds?.includes('browser') &&
-    !isAuxPanelLayoutKey(worktreeKey) &&
-    !pairedTask;
-  const [namedProfiles, setNamedProfiles] = useState<BrowserProfileRecord[]>(
-    [],
-  );
-  useEffect(() => {
-    if (!offersBrowserProfiles) return;
-    let canceled = false;
-    window.api.browser.profiles
-      .list({ named: true })
-      .then((page) => {
-        if (!canceled)
-          setNamedProfiles([...page.profiles].sort(compareProfileNames));
-      })
-      .catch((error: unknown) => {
-        reportClientAppError(error);
-      });
-    return (): void => {
-      canceled = true;
-    };
-  }, [offersBrowserProfiles]);
   const offersTerminal =
     !excludeKinds?.includes('terminal') &&
     !pairedTaskHidesPanelKind(ownerKey, 'terminal');
@@ -266,10 +280,10 @@ export function PanelAddTabMenu({
           command,
           ownerDocument,
         );
-        if (!added) {
-          onClose();
-          return;
-        }
+        if (!added) return;
+        // The new terminal may already hold the caret: its pane redeems the
+        // spawn's focus request as soon as it mounts. Hand focus back to `+`
+        // only while it is still on the picked row, which is about to unmount.
         const active = ownerDocument?.activeElement ?? null;
         if (active === pickedRow || active === ownerDocument?.body) {
           anchor?.querySelector<HTMLButtonElement>('button')?.focus();
@@ -296,14 +310,15 @@ export function PanelAddTabMenu({
     return <TerminalIcon />;
   };
 
-  const handleAddBrowser = (selection?: BrowserProfileSelection): void => {
+  const handleAddBrowser = (): void => {
     if (browserAddBusy || isAuxPanelLayoutKey(worktreeKey)) {
       return;
     }
     setBrowserAddBusy(true);
     void (async (): Promise<void> => {
       try {
-        await createBrowserPanel(worktreeKey, groupId, selection);
+        const added = await createBrowserPanel(worktreeKey, groupId);
+        if (!added) return;
         anchor?.querySelector<HTMLButtonElement>('button')?.focus();
         onClose();
       } finally {
@@ -316,16 +331,14 @@ export function PanelAddTabMenu({
     state.isEnabled(CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key),
   );
 
-  const botWorkEnabled = useDesktopBotWorkEnabled();
-
+  // Snapshot the addable catalog when the menu opens (it derives from live
+  // chat + layout store state; the menu is ephemeral, so open-time is enough).
   const entries = useMemo(() => {
     const catalog = listAddablePanels(worktreeKey, ledgerEnabled);
-    return catalog.filter(
-      (entry) =>
-        !excludeKinds?.includes(entry.kind) &&
-        (entry.kind !== 'bot-work' || botWorkEnabled),
-    );
-  }, [worktreeKey, excludeKinds, ledgerEnabled, botWorkEnabled]);
+    return catalog.filter((entry) => !excludeKinds?.includes(entry.kind));
+  }, [worktreeKey, excludeKinds, ledgerEnabled]);
+  // Primary (singletons + chat/file) lead; the labeled "Usage",
+  // "Workflows", and "Activity" groups each follow their own divider.
   const primaryEntries = entries.filter(
     (entry) =>
       (entry.kind !== 'activity-card' ||
@@ -336,15 +349,21 @@ export function PanelAddTabMenu({
   const automationsEntries = entries.filter(
     (entry) => entry.group === 'automations',
   );
+  // One row per chat without an open breakdown.
   const sessionBreakdownEntries = entries.filter(
     (entry) => entry.group === 'session-breakdown',
   );
+  // Memory leads the primary entries and the plans list card has its own
+  // Plans entry, so neither is repeated under Activity.
   const sectionEntries = entries.filter(
     (entry) =>
       entry.kind === 'activity-card' &&
       entry.instance?.sectionId !== 'memory' &&
       entry.instance?.sectionId !== 'plans',
   );
+  // The Plans entry is an open-or-reveal catalog read live from the plan
+  // and layout stores (not the open-time snapshot above), so the list card
+  // and open plans stay listed.
   const plansSection = usePlansAddMenuSection({
     worktreeKey,
     groupId,
@@ -359,12 +378,15 @@ export function PanelAddTabMenu({
         testId: entryTestId(entry),
         label: entry.label,
         icon: browserAddBusy ? <LoadingSpinner /> : entry.icon,
-        onActivate: (): void => handleAddBrowser(),
+        onActivate: handleAddBrowser,
         disabled: browserAddBusy,
         ariaBusy: browserAddBusy,
         keepOpenOnActivate: true,
       };
     }
+    // Chat and file rows show their own titles; panel and section names
+    // show in sentence case under early access. The added tab still stores
+    // the registry name (see `earlyAccessTitles`).
     const label =
       entry.kind === 'chat' ||
       entry.kind === 'file-diff' ||
@@ -387,20 +409,6 @@ export function PanelAddTabMenu({
         },
       };
     }
-    if (entry.kind === 'bot-work') {
-      return {
-        testId: entryTestId(entry),
-        label,
-        icon: entry.icon,
-        keepOpenOnActivate: true,
-        onActivate: (): void => {
-          void openBotWorkPanelInGroup(worktreeKey, groupId).catch(
-            reportClientAppError,
-          );
-          onClose();
-        },
-      };
-    }
     return {
       testId: entryTestId(entry),
       label,
@@ -416,49 +424,6 @@ export function PanelAddTabMenu({
     };
   };
 
-  const browserEntry = primaryEntries.find((entry) => entry.kind === 'browser');
-  const collidingNames = collidingProfileNames(namedProfiles);
-  const browserProfileSection =
-    browserEntry !== undefined && namedProfiles.length > 0
-      ? {
-          id: 'browser-profile',
-          label: 'Browser in shared profile',
-          presentation: 'submenu' as const,
-          icon: browserEntry.icon,
-          entries: namedProfiles.map((profile): PanelAddTabMenuViewEntry => {
-            const qualifier = profileNameQualifier(profile, collidingNames);
-            return {
-              key: profile.profileId,
-              testId: 'panel-add-menu-item-browser-profile',
-              label: profile.displayName,
-              labelPrivate: true,
-              accessory: qualifier ? (
-                <span
-                  className={`shrink-0 text-fg-tertiary ${REPLAY_MASK_CLASS}`}
-                >
-                  {qualifier}
-                </span>
-              ) : undefined,
-              icon: browserAddBusy ? (
-                <LoadingSpinner />
-              ) : (
-                <BrowserProfileDot
-                  {...(profile.color ? { color: profile.color } : {})}
-                />
-              ),
-              onActivate: (): void =>
-                handleAddBrowser({
-                  kind: 'named',
-                  profileId: profile.profileId,
-                }),
-              disabled: browserAddBusy,
-              ariaBusy: browserAddBusy,
-              keepOpenOnActivate: true,
-            };
-          }),
-        }
-      : null;
-
   return (
     <>
       <span ref={anchorRef} className="hidden" aria-hidden="true" />
@@ -471,9 +436,7 @@ export function PanelAddTabMenu({
               ? [
                   {
                     testId: 'panel-add-menu-item-new-chat',
-                    label: opensChatPanel
-                      ? 'Open chat panel'
-                      : `New ${CHAT_UNIT_LABEL}`,
+                    label: `New ${CHAT_UNIT_LABEL}`,
                     icon: <ChatIcon />,
                     onActivate: handleNewChat,
                   },
@@ -583,6 +546,7 @@ export function PanelAddTabMenu({
                         })),
                       },
                     ],
+                    // This computer's terminal settings don't apply there.
                     footerEntries: [
                       {
                         testId: 'panel-add-menu-terminal-settings',
@@ -630,7 +594,6 @@ export function PanelAddTabMenu({
               label: 'Activity',
               entries: sectionEntries.map(toViewEntry),
             },
-            ...(browserProfileSection !== null ? [browserProfileSection] : []),
           ]}
           onClose={onClose}
         />

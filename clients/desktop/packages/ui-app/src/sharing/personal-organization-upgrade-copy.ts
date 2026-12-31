@@ -4,6 +4,7 @@ import type {
 } from '@canopy/protocol/organizations';
 import type { PersonalOrganizationUpgradeFailure } from '@canopy/app-state/personal-organization-upgrade';
 
+/** Copy for promoting Personal into an organization and inviting into it (CAN-3706). */
 export const TEAM_UPGRADE_COPY = {
   createTitle: 'Create an organization from Personal',
   inviteTitle: 'Invite someone',
@@ -16,6 +17,8 @@ export const TEAM_UPGRADE_COPY = {
   projectsLoading: 'Loading your projects…',
   projectsEmpty: 'No Personal projects to include.',
   projectsFailed: "Couldn't load your projects.",
+  // The computer's build predates project conversion, so trying again can't
+  // help; only updating it or continuing without projects can (CAN-7469).
   projectsHostOutdated:
     'Update the desktop app on this computer to include its projects.',
   projectsRetry: 'Try again',
@@ -34,6 +37,7 @@ export const TEAM_UPGRADE_COPY = {
   creating: 'Creating organization…',
   inviteSubmit: 'Send invite',
   inviting: 'Sending invite…',
+  // Names where it goes: the organization's settings.
   manage: 'Organization settings',
   createAnotherTeam: 'Create another organization',
   restartUnavailable: "Couldn't open a new organization setup. Try again.",
@@ -42,6 +46,11 @@ export const TEAM_UPGRADE_COPY = {
   retryInvite: 'Try the invite again',
 } as const;
 
+export function teamCreatedTitle(team: string): string {
+  return `${team} is ready`;
+}
+
+/** Checklist row for the team itself, while and after it is created. */
 export function teamStepLabel(team: string, created: boolean): string {
   return created ? `Created ${team}` : `Creating ${team}`;
 }
@@ -50,6 +59,7 @@ function projectCount(count: number): string {
   return count === 1 ? '1 project' : `${String(count)} projects`;
 }
 
+/** Checklist row for the projects included in the team. */
 export function projectsStepLabel(
   count: number,
   team: string,
@@ -65,6 +75,7 @@ export function projectsStepLabel(
   }
 }
 
+/** Checklist row for one invitation while it is being sent. */
 export function invitingLabel(email: string): string {
   return `Inviting ${email}`;
 }
@@ -73,6 +84,7 @@ export const CONTEXT_SWITCH_PENDING =
   'Switch to it from the organization menu.';
 const INVALID_CONFIG_MESSAGE = "Couldn't read repository configuration.";
 
+/** Short status for one project in the outcome list. */
 export function projectOutcomeLabel(
   outcome: PersonalProjectOutcome['outcome'],
   team: string,
@@ -103,6 +115,7 @@ export function projectOutcomeLabel(
   }
 }
 
+/** Outcomes a retry can fix without recreating anything. */
 export function isRetryableOutcome(
   outcome: PersonalProjectOutcome['outcome'],
 ): boolean {
@@ -146,6 +159,7 @@ export function inviteFailureMessage(
     : `Couldn't invite ${email}. Try the invite again.`;
 }
 
+/** The promotion refusal sentence; the server message only for known refusals. */
 export function promotionFailureMessage(
   failure: PersonalOrganizationUpgradeFailure,
 ): string {

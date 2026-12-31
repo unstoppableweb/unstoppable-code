@@ -33,11 +33,6 @@ import {
 } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import { getCanonicalAppAdvisorToolKey } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import { applyCodexMultiAgentConfig } from '@canopy/execution-engine/lib/codex-multi-agent';
-import {
-  CODEX_PROMPT_SUGGESTION_EFFORT,
-  CODEX_PROMPT_SUGGESTION_PROMPT,
-  codexPromptSuggestionText,
-} from '@canopy/execution-engine/lib/codex-prompt-suggestion';
 import { clampCodexCommandOutput } from './command-output-clamp';
 import { normalizeEpochMs } from '@canopy/desktop-shared/ai-credits-routing-state';
 import { randomUUID } from 'node:crypto';
@@ -60,14 +55,6 @@ import {
 } from '@canopy/protocol/remote-control/shell/input-delivery';
 import type { AiGatewayToolSchemaProfile } from '@canopy/protocol/ai-gateway-models';
 import { codexProviderHostPort } from '@canopy/core-runtime/node/agent/providers/codex';
-import {
-  codexCommandApprovalAsk,
-  codexFileChangeApprovalAsk,
-  codexPermissionsApprovalAsk,
-  codexToolUseId,
-  type CodexApprovalAsk,
-  type CodexApprovalRequirement,
-} from '@canopy/core-runtime/node/agent/approvals/codex-approval-requests';
 import { isChatThinkingLevel } from '@canopy/protocol/thinking';
 import {
   type AgentModelConfig,
@@ -212,6 +199,7 @@ interface SteeringInputCorrelation {
 type JsonRpcId = number | string;
 
 const MAX_RETAINED_ROOT_EXECUTION_ANCHORS = 512;
+/** How an ephemeral client replays and resets its chat's native history. */
 interface CodexNativeHistory {
   readonly recoverHistory: (
     userMessageId: string | undefined,
@@ -219,6 +207,7 @@ interface CodexNativeHistory {
   readonly forgetNativeConversation: () => Promise<void>;
 }
 
+/** Bounds a crashed ephemeral thread's leftover capability lease. */
 const EPHEMERAL_THREAD_LEASE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const retainedRootExecutionAnchors = new Map<string, string>();
 
@@ -250,6 +239,7 @@ function rememberRootExecutionAnchor(
 function getRetainedRootExecutionAnchor(key: string): string | undefined {
   const executionUserMessageId = retainedRootExecutionAnchors.get(key);
   if (!executionUserMessageId) return undefined;
+  // Reads refresh the bounded map's insertion-ordered eviction policy.
   retainedRootExecutionAnchors.delete(key);
   retainedRootExecutionAnchors.set(key, executionUserMessageId);
   return executionUserMessageId;
@@ -268,6 +258,8 @@ function nativeTurnExecutionUserMessageId(
   const clientId = firstUserMessage
     ? readString(firstUserMessage, 'clientId')
     : undefined;
+  // Continuation messages are synthetic recovery instructions, not local
+  // transcript messages. Their client ids must never become execution anchors.
   return clientId?.startsWith('codex-recovery:') ? undefined : clientId;
 }
 
@@ -318,23 +310,34 @@ interface StartTurnOptions {
     onSettled(): void;
     onSetupFailure(): void;
   };
+  /** Admitted Canopy message that owns this native execution. */
   executionUserMessageId?: string;
   submissionId?: string;
+  /** Local transcript message id, distinct from the wire id used for retry. */
   userMessageId?: string;
   clientUserMessageId?: string;
   model?: ChatModel;
+  /** Local catalog ID used for capability checks when `model` is a gateway ID. */
   capabilityModel?: ChatModel;
   aiCreditsRouted?: boolean;
+  /** Route-scoped capability snapshot retained across live catalog refreshes. */
   supportedThinkingLevels?: readonly ThinkingLevel[];
   thinkingLevel: ThinkingLevel;
   persistentAdmission?: CodexPersistentAdmission;
   modelConfig?: AgentModelConfig;
   planMode: boolean;
   proposalMode?: 'optional' | 'required';
+  /** @deprecated Use modelConfig.speed. */
   codexFastModeEnabled?: boolean;
+  /**
+   * Set only by a caller that admitted Ultra fast for this exact turn
+   * (`admitCodexSpeed`). An Ultra fast turn without it is refused before any
+   * app-server request; Regular and Fast ignore it.
+   */
   ultrafastAdmitted?: boolean;
 }
 
+/** The turn's requested speed record, reading the deprecated alias last. */
 function startTurnModelConfig(
   opts: Pick<StartTurnOptions, 'modelConfig' | 'codexFastModeEnabled'>,
 ): AgentModelConfig | undefined {
@@ -347,6 +350,13 @@ function startTurnModelConfig(
     : withCodexSpeed(opts.modelConfig, speed);
 }
 
+/**
+ * Origin routing for a single thread item (`thread_id` / `turn_id` from the
+ * notification that first introduced or updated the item). Captured per-item
+ * so deferred completions and synthetic events can be attributed to the
+ * subagent thread that produced them, even when the flushing turn belongs to
+ * a different thread.
+ */
 interface CodexItemRouting {
   thread_id: string;
   turn_id?: string;
@@ -379,16 +389,25 @@ interface CodexTurnState {
   }>;
   providerRun?: ProviderRunHandle;
   providerOwned?: boolean;
+  /** Native turn whose root start was emitted; recovery reuses this state for a new native turn. */
   rootStartEmittedTurnId?: string;
   dispatchResponseObserved?: boolean;
   providerOwnedCompletion?: Promise<void>;
   providerOwnedCompletionResolve?: () => void;
+  /** Read-time lifecycle, separate from transcript finalization/admission. */
   controlPhase?: 'completed' | 'failed';
   resolve: (result: CodexTurnResult) => void;
   reject: (error: Error) => void;
   items: Map<string, Record<string, unknown>>;
+  /**
+   * Origin routing per item id. Populated whenever a Codex notification
+   * introduces or updates an item (item/started, item/*Delta, item/completed)
+   * so we can replay the correct `thread_id` / `turn_id` on synthetic
+   * (deferred / cancelled) emissions.
+   */
   itemRoutings: Map<string, CodexItemRouting>;
   completedItemIds: Set<string>;
+  /** Text of deferred items already given their row ahead of a steer. */
   steerPlacedText?: Map<string, string>;
   commandOutputEmissions: Map<
     string,
@@ -405,7 +424,9 @@ interface CodexTurnState {
   previousTurnId?: string;
   userInterruptAcknowledged?: boolean;
   startParams?: AppServerRequestParams<'turn/start'>;
+  /** Also gates replay and continuation after a process restart. */
   beforeTurnSend?: () => void;
+  /** The route this turn was started with; unset for adopted turns. */
   aiCreditsRouted?: boolean;
   recoveryPromise?: Promise<CodexProcessRecoveryResult>;
 }
@@ -546,10 +567,20 @@ function codexCumulativeUsageDelta(
 
 type ChatEventEmitter = (data: unknown) => void | Promise<void>;
 
+// Codex 0.146+ can execute injected tools inside the code-mode `exec` tool.
+// Its dynamic-tool item completes just before the enclosing JavaScript cell
+// records its custom-tool output. A small bounded drain after that completion
+// prevents turn/interrupt from cancelling the cell between those two events.
 const DEFERRED_TOOLS_CODE_MODE_DRAIN_MS = 250;
 const CODEX_COMMAND_OUTPUT_UPDATE_MIN_INTERVAL_MS = 100;
 const CODEX_COMMAND_OUTPUT_UPDATE_MIN_CHARS = 16 * 1024;
 const CODEX_PROCESS_RECOVERY_MAX_ATTEMPTS = 3;
+/**
+ * The `thread/sample` prompt for a next prompt suggestion: the person's own
+ * likely next message, short, in their words, or nothing.
+ */
+const CODEX_PROMPT_SUGGESTION_PROMPT =
+  'Predict the next message the user will send in this conversation. Reply with only that message, written as the user would type it, in under 20 words. Do not use tools. If there is no clear next step, reply with nothing.';
 const CODEX_PROCESS_RECOVERY_RETRY_DELAYS_MS: readonly number[] = [0, 250, 750];
 
 function recoveryDelay(ms: number): Promise<void> {
@@ -576,6 +607,7 @@ interface ParsedUserInputQuestion {
 }
 
 interface ThreadConfigOptions {
+  /** The thread's approval mode, for its default permissions profile. */
   approvalMode: ApprovalMode;
   threadConfig?: { [key in string]?: JsonValue };
   mcpServersConfig?: { [key in string]?: JsonValue };
@@ -593,6 +625,8 @@ function buildThreadConfig(
   const config: { [key in string]?: JsonValue } = {
     ...(options.threadConfig ?? {}),
   };
+  // The read-only profile sandboxed chats select (approval-policy.ts),
+  // defined on every thread so a mode change can switch to it.
   const profiles = codexCanopyPermissionProfiles();
   if (profiles) {
     const existing =
@@ -634,6 +668,7 @@ function buildThreadConfig(
   );
 }
 
+/** In-memory identity of the selected provider route, never diagnostic data. */
 export function codexThreadProviderRouteIdentity(
   config: { [key: string]: JsonValue | undefined } | undefined,
 ): string {
@@ -661,6 +696,8 @@ function combineDeveloperInstructions(
   const parts = [
     baseInstructions?.trim() ?? '',
     planMode ? buildCodexPlanModeDeveloperInstructions(proposalMode) : '',
+    // Session-specific exceptions to the Plan mode restrictions above, such
+    // as Ledger bookkeeping, follow them so they read as explicit carve-outs.
     planMode ? (planModeAddendum?.trim() ?? '') : '',
   ].filter((part) => part.length > 0);
 
@@ -689,6 +726,10 @@ function isCodexAppServerRequestTimeout(error: unknown): boolean {
   );
 }
 
+/**
+ * The app-server never answered a thread start or resume. Both precede
+ * `turn/start`, so the user's input has not been sent.
+ */
 function isUnansweredThreadSetupRequest(error: unknown): boolean {
   return (
     isCodexAppServerRequestTimeoutError(error) &&
@@ -1067,12 +1108,16 @@ function hasThreadDisplayMetadata(thread: Record<string, unknown>): boolean {
   );
 }
 
-export function mapThinkingToEffort(
+function mapThinkingToEffort(
   level: ThinkingLevel,
   model: string | undefined,
   aiCreditsRouted: boolean,
   supportedThinkingLevels?: readonly ThinkingLevel[],
 ): 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' {
+  // Clamp to the model's supported tiers first so `ultra` only reaches the
+  // app-server for models that declare it and `max` only reaches the
+  // app-server for models that declare it. Unsupported upper tiers fall back
+  // to the nearest supported lower tier.
   const clamped = clampThinkingLevelForModel(
     level,
     model,
@@ -1090,6 +1135,8 @@ export function mapThinkingToEffort(
     case 'high':
       return 'high';
     case 'ultra':
+      // Documented app-server reasoning effort for proactive multi-agent
+      // behavior (see generated TurnStartParams: `effort: "ultra"`).
       return 'ultra';
     case 'max':
       return 'max';
@@ -1103,6 +1150,7 @@ export function mapThinkingToEffort(
 function extractCompletedProposedPlan(
   turn: CodexTurnState,
 ): string | undefined {
+  // Check completed agent_message items for explicit <proposed_plan> tags.
   for (const itemId of Array.from(turn.completedItemIds)) {
     const routing = turn.itemRoutings.get(itemId);
     if (routing && routing.thread_id !== turn.rootThreadId) {
@@ -1119,7 +1167,19 @@ function extractCompletedProposedPlan(
     }
   }
 
+  // Fall back to native plan text from item/plan/delta events. Codex may
+  // deliver the plan through its built-in plan mechanism rather than wrapping
+  // it in <proposed_plan> tags inside an agent message.
   return turn.latestPlanText || undefined;
+}
+
+/**
+ * Derives an "always allow" rule pattern candidate for a shell command, e.g.
+ * `npm test` -> `npm test *`. Mirrors
+ * `claude-approval-adapter.ts`'s `commandSuggestedTarget`.
+ */
+function commandSuggestedPattern(command: string): string {
+  return suggestedCommandPattern(command);
 }
 
 function quoteLegacyCommandArgument(argument: string): string {
@@ -1131,6 +1191,191 @@ function quoteLegacyCommandArgument(argument: string): string {
 
 function formatLegacyCommand(command: readonly string[]): string {
   return command.map(quoteLegacyCommandArgument).join(' ');
+}
+
+function codexToolUseId(itemId: string | undefined): string | undefined {
+  return itemId ? `codex-${itemId}` : undefined;
+}
+
+interface CodexApprovalRequirement {
+  check: ApprovalCheck;
+  display: ApprovalCheckDisplay;
+}
+
+function filesystemPermissionRequirement(
+  access: 'read' | 'write',
+  path: string,
+  reason: string | undefined,
+  toolUseId: string | undefined,
+): CodexApprovalRequirement {
+  if (access === 'write') {
+    return {
+      check: { kind: 'file-write', path, isGrant: true },
+      display: {
+        title: 'Codex wants additional file access',
+        details: {
+          kind: 'file-write',
+          path,
+          ...(reason ? { reason } : {}),
+        },
+        suggestedTarget: { kind: 'file-write', path },
+        toolUseId,
+      },
+    };
+  }
+  const toolName = `codex:filesystem-read:${path}`;
+  return {
+    check: { kind: 'tool', toolName },
+    display: {
+      title: 'Codex wants additional file access',
+      details: {
+        kind: 'tool',
+        toolName: 'Codex filesystem read',
+        inputSummary: path,
+        ...(reason ? { reason } : {}),
+      },
+      suggestedTarget: { kind: 'tool', toolName },
+      toolUseId,
+    },
+  };
+}
+
+function permissionPathDisplay(value: unknown): string | null {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (!isRecord(value)) {
+    return null;
+  }
+  const type = readString(value, 'type');
+  if (type === 'path') {
+    return readString(value, 'path') ?? null;
+  }
+  if (type === 'glob_pattern') {
+    return readString(value, 'pattern') ?? null;
+  }
+  // Special roots do not provide enough path information to compare the
+  // effective authority with narrower deny rules, so fail closed.
+  return null;
+}
+
+interface ParsedPermissionRequirements {
+  requirements: CodexApprovalRequirement[];
+  normalizedPermissions: Record<string, unknown>;
+}
+
+function permissionRequirements(
+  permissions: Record<string, unknown>,
+  reason: string | undefined,
+  toolUseId?: string,
+): ParsedPermissionRequirements | null {
+  const requirements: CodexApprovalRequirement[] = [];
+  const normalizedPermissions: Record<string, unknown> = {};
+  const network = readRecord(permissions, 'network');
+  if (network) {
+    const enabled = network.enabled;
+    if (
+      enabled !== null &&
+      enabled !== undefined &&
+      typeof enabled !== 'boolean'
+    ) {
+      return null;
+    }
+    normalizedPermissions.network = { enabled: enabled ?? null };
+    if (enabled === true) {
+      requirements.push({
+        check: { kind: 'network', host: '*', isGrant: true },
+        display: {
+          title: 'Codex wants unrestricted network access',
+          details: {
+            kind: 'network',
+            host: '*',
+            ...(reason ? { reason } : {}),
+          },
+          suggestedTarget: { kind: 'network', host: '*' },
+          toolUseId,
+        },
+      });
+    }
+  } else if (
+    permissions.network !== null &&
+    permissions.network !== undefined
+  ) {
+    return null;
+  }
+
+  const fileSystem = readRecord(permissions, 'fileSystem');
+  if (fileSystem) {
+    const read = fileSystem.read;
+    const write = fileSystem.write;
+    const entries = fileSystem.entries;
+    const globScanMaxDepth = fileSystem.globScanMaxDepth;
+    if (
+      (read !== null && read !== undefined && !Array.isArray(read)) ||
+      (write !== null && write !== undefined && !Array.isArray(write)) ||
+      (entries !== null && entries !== undefined && !Array.isArray(entries)) ||
+      (globScanMaxDepth !== undefined &&
+        (typeof globScanMaxDepth !== 'number' ||
+          !Number.isInteger(globScanMaxDepth) ||
+          globScanMaxDepth < 0))
+    ) {
+      return null;
+    }
+    const normalizedFileSystem: Record<string, unknown> = {
+      ...(read !== undefined ? { read } : {}),
+      ...(write !== undefined ? { write } : {}),
+      ...(entries !== undefined ? { entries: [] } : {}),
+      ...(globScanMaxDepth !== undefined ? { globScanMaxDepth } : {}),
+    };
+    for (const path of read ?? []) {
+      if (typeof path !== 'string') return null;
+      requirements.push(
+        filesystemPermissionRequirement('read', path, reason, toolUseId),
+      );
+    }
+    for (const path of write ?? []) {
+      if (typeof path !== 'string') return null;
+      requirements.push(
+        filesystemPermissionRequirement('write', path, reason, toolUseId),
+      );
+    }
+    const normalizedEntries: Array<Record<string, unknown>> = [];
+    for (const entry of entries ?? []) {
+      if (!isRecord(entry)) return null;
+      const access = readString(entry, 'access');
+      if (access !== 'deny' && access !== 'read' && access !== 'write') {
+        return null;
+      }
+      const path = permissionPathDisplay(entry.path);
+      if (!path) return null;
+      let persistedPath: unknown;
+      if (typeof entry.path === 'string') {
+        persistedPath = entry.path;
+      } else if (
+        isRecord(entry.path) &&
+        readString(entry.path, 'type') === 'path'
+      ) {
+        persistedPath = { type: 'path', path };
+      } else {
+        persistedPath = { type: 'glob_pattern', pattern: path };
+      }
+      normalizedEntries.push({ access, path: persistedPath });
+      if (access === 'deny') continue;
+      requirements.push(
+        filesystemPermissionRequirement(access, path, reason, toolUseId),
+      );
+    }
+    if (entries !== undefined) {
+      normalizedFileSystem.entries = normalizedEntries;
+    }
+    normalizedPermissions.fileSystem = normalizedFileSystem;
+  } else if (
+    permissions.fileSystem !== null &&
+    permissions.fileSystem !== undefined
+  ) {
+    return null;
+  }
+  return { requirements, normalizedPermissions };
 }
 
 function toMcpQuestions(questions: ParsedUserInputQuestion[]): McpQuestion[] {
@@ -1251,6 +1496,7 @@ function buildMcpElicitationForm(
           header: title,
           question,
           options: ['Yes', 'No'],
+          // Its answer is the option alone; keep typed text in the composer.
           keepTextOnPick: true,
         },
         decode: (answer) => {
@@ -1553,6 +1799,13 @@ function parseRateLimitSnapshot(value: unknown): RateLimitSnapshot | null {
   };
 }
 
+/**
+ * Reduce a rate-limit snapshot to the fallback-routing decision (CAN-838, B2).
+ * Returns `null` unless the account has actually reached a limit
+ * (`rateLimitReachedType` is set). When reached, `resetsAt` is the soonest
+ * reset time across the primary/secondary windows (ms since epoch), or `null`
+ * when the app-server did not report one.
+ */
 function deriveRateLimitReached(
   snapshot: RateLimitSnapshot,
 ): { reachedType: RateLimitReachedType; resetsAt: number | null } | null {
@@ -1690,6 +1943,8 @@ function buildTurnErrorMessage(error: Record<string, unknown>): string {
 function isUnavailablePersistedThreadError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return (
+    // The app-server reports absent native history with this word order.
+    // It must use the same persisted-transcript recovery as "rollout not found".
     /\bno rollout found for thread id\b/i.test(message) ||
     /thread[^\n]*(?:not found|missing|does not exist|unavailable)/i.test(
       message,
@@ -1871,8 +2126,10 @@ export function parseGetAccountResponsePayload(
   return {
     account:
       chatGptAccount ?? (accountType === 'apiKey' ? { type: 'apiKey' } : null),
+    // Canopy does not consume the ChatGPT user id; avoid retaining it.
     userId: null,
     requiresOpenaiAuth: readBoolean(value, 'requiresOpenaiAuth') === true,
+    // Canopy does not consume backend routing; avoid retaining its account id.
     workspaceRouting: null,
   };
 }
@@ -1978,6 +2235,12 @@ function isDeferredChatItem(item: Record<string, unknown>): boolean {
   return itemType === 'agent_message' || itemType === 'reasoning';
 }
 
+/**
+ * Build an event payload that carries forwarded routing fields.
+ * - `routing` MAY be omitted (e.g. when the producer can't determine origin
+ *   routing); in that case the event is emitted without the fields rather
+ *   than with empty strings.
+ */
 function withRouting<T extends Record<string, unknown>>(
   payload: T,
   routing: CodexItemRouting | undefined,
@@ -1995,6 +2258,12 @@ function withRouting<T extends Record<string, unknown>>(
   return enriched;
 }
 
+/**
+ * Capture or refresh per-item origin routing. The routing for a given item id
+ * is set once and never overwritten so deferred completions still carry the
+ * thread/turn that originally produced the item, even if a later notification
+ * (e.g. the flushing turn/completed) had different routing.
+ */
 function captureItemRouting(
   turn: CodexTurnItemBuffer | null,
   itemId: string | undefined,
@@ -2025,6 +2294,8 @@ function emitCodexItemCompleted(
   }
 
   turn.completedItemIds.add(itemId);
+  // Its row already holds this text, placed ahead of a steer; sending it
+  // again would only restamp the row after the steered answer.
   const placedText = turn.steerPlacedText?.get(itemId);
   if (placedText !== undefined && placedText === readString(item, 'text')) {
     return;
@@ -2037,6 +2308,8 @@ function emitCodexItemCompleted(
       Date.now(),
     );
   }
+  // Prefer the explicit routing the caller passed in (latest notification);
+  // fall back to whatever was captured for this item id during streaming.
   const effectiveRouting = routing ?? turn.itemRoutings.get(itemId);
   void emit({
     type: 'codex',
@@ -2167,6 +2440,9 @@ function emitPendingDeferredCompletions(
       return;
     }
 
+    // Subagent text emitted asynchronously must remain attributable to its
+    // subagent thread for grouping. Use the routing we captured when the
+    // item was first seen, NOT the routing of the flushing turn.
     emitCodexItemCompleted(
       emit,
       turn,
@@ -2176,6 +2452,14 @@ function emitPendingDeferredCompletions(
   });
 }
 
+/**
+ * Gives the text a root turn wrote before a steer its row ahead of the steer
+ * (CAN-10285). Agent text and reasoning are held until their item completes,
+ * and a steer can cut an item off so it only completes with the turn, after
+ * the steered answer. Sending each pending root item as an update places its
+ * row now. A completion with more text replaces that row in place; one with
+ * the same text is not sent again (see emitCodexItemCompleted).
+ */
 function emitPendingDeferredUpdates(
   emit: ChatEventEmitter,
   turn: CodexTurnItemBuffer,
@@ -2211,6 +2495,7 @@ function emitPendingDeferredUpdates(
   });
 }
 
+/** A remote steer's pairing check refused it before turn/steer was written. */
 class CodexSteerHandoffRefusedError extends Error {
   constructor() {
     super('The steering handoff was refused before it was sent');
@@ -2244,6 +2529,11 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
   private readonly selectedCapabilityRoots?: SelectedCapabilityRoot[];
   private readonly capabilityStore?: CodexCapabilityLeaseStore;
   private readonly capabilitySnapshotId: string;
+  /**
+   * Fingerprint v1's id for the same capabilities (CAN-6168), when this
+   * client computed the snapshot: a thread whose lease still names it is
+   * upgraded on resume rather than rebuilt.
+   */
   private readonly legacyCapabilitySnapshotId: string | undefined;
   private readonly reasoningRouteFamily: string;
   private readonly nativeProvider: boolean;
@@ -2253,7 +2543,21 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
   >;
   private fallbackSeedItemsPromise?: Promise<readonly JsonValue[]>;
   private readonly seedNewThreadFromFallback: boolean;
+  /**
+   * Rebuild the thread on the next `ensureThread` even when the capability
+   * snapshot matches. Mutable and consumed after the rebuild it requested:
+   * `ensureThread` re-runs on this same client after a shared-process suspend
+   * or restart, and a latched flag would force a needless second rebuild.
+   */
   private forceMaterializeOnResume: boolean;
+  /**
+   * Route-family backfill for a legacy lease, held until a turn on the resumed
+   * thread actually completes. A successful `thread/resume` does not prove the
+   * persisted history came from the current route — the upstream provider only
+   * rejects foreign reasoning when the turn replays it — so stamping at resume
+   * time would record unverified provenance and let a later reconstruction
+   * skip sanitization entirely.
+   */
   private pendingReasoningRouteFamilyBackfill: CodexCapabilityLeaseFile | null =
     null;
   private readonly dynamicToolCallHandler?: DynamicToolCallHandler;
@@ -2268,6 +2572,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
   >();
   private readonly approvalSession?: ApprovalSessionHandle;
   private approvalMode: ApprovalMode;
+  /** How the client's thread was sandboxed when it last opened. */
   private threadSandboxKind: CodexThreadSandboxKind | null = null;
   private readonly onAwaitingUser?: () => void;
   private readonly onSteeringEligibilityChanged?: () => void;
@@ -2340,8 +2645,13 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       }
     >
   >();
-  threadId?: string;
+  private threadId?: string;
   private threadReady = false;
+  /**
+   * Set for a client whose threads keep no rollout on disk (workflow
+   * assistant chats): every thread is ephemeral, and a thread started without
+   * an earlier one in memory replays the chat's history from the transcript.
+   */
   private readonly nativeHistory?: CodexNativeHistory;
   private historyRecoveryPending = false;
   private threadSetupGeneration = 0;
@@ -2360,6 +2670,12 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     rejectTurn: ((error: Error) => void) | null;
     generation: number;
   }>();
+  /**
+   * Item state from the most recently settled root turn. Codex can finish a
+   * child after resolving its parent and carry the child's only transcript
+   * items on that late completion. Keep one bounded buffer for projection and
+   * de-duplication, then replace it when the next root turn starts.
+   */
   private settledTurnItems: CodexTurnItemBuffer | null = null;
   private turnStartGeneration = 0;
   private pendingTurnStartGeneration: number | null = null;
@@ -2380,7 +2696,21 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
   private readonly rateLimitsUpdatedListeners = new Set<
     (notification: AccountRateLimitsUpdatedNotification) => void
   >();
+  /**
+   * De-dupe key for the last proactively-emitted `rate_limit.reached` event
+   * (CAN-838, B2). Rate-limit snapshots arrive repeatedly; we only surface the
+   * synthetic banner event once per distinct reached-window (`reachedType` +
+   * `resetsAt`) and reset to `null` once the account is no longer reached so a
+   * later re-exhaustion re-emits.
+   */
   private lastEmittedRateLimitReachedKey: string | null = null;
+  /**
+   * Reset time (epoch ms) of the exhausted window in the latest reached
+   * rate-limit snapshot, or `null` once a snapshot shows no exhausted window.
+   * The Codex equivalent of Claude's `lastClaudeRejectedResetsAt`: attached to
+   * usage-limit turn failures so the banner can offer "Resume at <time>" and
+   * on-quota routing expires at reset (CAN-4564).
+   */
   private lastReachedRateLimitResetsAtMs: number | null = null;
   private readonly listenerUnsubscribes = new Set<() => void>();
   private readonly hydratedSubagentThreadIds = new Set<string>();
@@ -2390,6 +2720,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     JsonRpcId,
     { params: DynamicToolCallParams; controller: AbortController }
   >();
+  // Only terminal turns lacking a native completion need an open-row fallback.
   private readonly stoppedDynamicToolCalls = new Map<
     string,
     { params: DynamicToolCallParams; text: string; synthetic: boolean }
@@ -2434,6 +2765,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       )
         continue;
       const item = this.activeTurn?.items.get(params.callId);
+      // Never rewrite a completed row. Earlier item frames have drained before
+      // this terminal fallback, so a provider completion always wins normally.
       if (
         !item ||
         readString(item, 'type') !== 'dynamic_tool_call' ||
@@ -2498,39 +2831,75 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     onEvent: ChatEventEmitter;
     requestUserAnswers: AgentBrokerPort['requestUserAnswers'];
     extraEnv?: Record<string, string>;
+    /** Extra `-c key=value` app-server config overrides (e.g. gateway provider). */
     configArgs?: string[];
     spawnProfile?: CodexSpawnProfileRequest;
     mcpServersConfig?: { [key in string]?: JsonValue };
     onMcpToolEvidence?: (evidence: readonly CodexMcpToolEvidence[]) => void;
     mcpAuthorityIds?: readonly string[];
+    /** Fingerprint v1's authority ids for the same servers (CAN-6168). */
     legacyMcpAuthorityIds?: readonly string[];
+    /** Thread-scoped provider and feature configuration. */
     threadConfig?: { [key in string]?: JsonValue };
     multiAgentEnabled?: boolean;
     maxConcurrentSubagents?: number | null;
     modelConfig?: AgentModelConfig | (() => AgentModelConfig);
+    /** @deprecated Use modelConfig. */
     codexFastModeEnabled?: () => boolean;
     developerInstructions?: string;
+    /**
+     * Appended after the Plan mode developer instructions on Plan mode turns
+     * only: a session's explicit exceptions to those restrictions, such as
+     * Ledger bookkeeping when the thread has the Ledger tools.
+     */
     planModeDeveloperInstructionsAddendum?: string;
+    /** Canopy-injected dynamic tools sent on `thread/start`. */
     dynamicTools?: DynamicToolSpec[];
+    /** Projection used to produce the advertised dynamic tool schemas. */
     toolSchemaProfile?: AiGatewayToolSchemaProfile;
+    /**
+     * Provider compatibility family for persisted reasoning. Callers must
+     * supply this explicitly: it is derived from the *routed* model and the
+     * AI-Credits routing decision, which only the session layer knows. There
+     * is deliberately no model-derived fallback here — an omitted family used
+     * to resolve to `'native'`, the one value that suppresses sanitization
+     * against a native lease, so a gateway-routed caller that forgot to pass
+     * it would silently replay foreign reasoning.
+     */
     reasoningRouteFamily?: string;
+    /** Immutable plugin/skill/MCP roots supplied only when starting a thread. */
     selectedCapabilityRoots?: SelectedCapabilityRoot[];
     capabilityStore?: CodexCapabilityLeaseStore;
     capabilitySnapshotId?: string;
+    /** Visible transcript fallback used only when the native rollout is gone. */
     fallbackSeedItems?: readonly JsonValue[];
     fallbackSeedItemsLoader?: () => Promise<readonly JsonValue[]>;
     seedNewThreadFromFallback?: boolean;
+    /** Keep threads ephemeral; see {@link CodexAppServerClient.nativeHistory}. */
     nativeHistory?: CodexNativeHistory;
+    /** Rebuild even when the persisted snapshot id matches (stale tool state). */
     forceMaterializeOnResume?: boolean;
+    /**
+     * Dispatcher for `item/tool/call` requests targeting injected dynamic
+     * tools. If omitted, calls resolve to a failed `DynamicToolCallResponse`
+     * (NOT a JSON-RPC error) per Section 5.3.
+     */
     dynamicToolCallHandler?: DynamicToolCallHandler;
     onDynamicToolResultAccepted?: (call: {
       callId: string;
       threadId: string;
       turnId: string;
     }) => void;
+    /**
+     * Per-chat-session approval handle (Task 5/6). Optional because a few
+     * one-shot helper clients (thread fork, discovery, account/skills reads)
+     * never drive a turn and so never receive approval requests; when
+     * omitted, `handleApprovalRequest` fails closed.
+     */
     approvalSession?: ApprovalSessionHandle;
     approvalMode?: ApprovalMode;
     onAwaitingUser?: () => void;
+    /** Reports changes to steering inputs; the owner schedules any reaction. */
     onSteeringEligibilityChanged?: () => void;
     onTurnLifecycleObservation?: (
       observation: CodexTurnLifecycleObservation,
@@ -2542,6 +2911,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       sample: CodexIngestionLagSample,
     ) => void | Promise<void>;
     onProviderEventDropped?: (drop: ProviderEventDrop) => void;
+    /** Turn-state phase 43b: reports notifications the lifecycle table lacks. */
     providerContractGuard?: CodexContractGuard;
     onProcessStarted?: (pid: number) => void;
     onProcessExit?: (details: {
@@ -2568,6 +2938,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     this.chatId = opts.chatId;
     this.sessionKey = opts.sessionKey;
     this.nativeHistory = opts.nativeHistory;
+    // An ephemeral thread has no rollout to resume, so it is never resumed.
     this.initialThreadId = opts.nativeHistory
       ? undefined
       : opts.initialThreadId;
@@ -2600,6 +2971,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         if (this.notificationAdmissions) {
           this.notificationAdmissions.push(admission);
         } else {
+          // Setup and tool-request emissions have no incoming notification
+          // frame to hold. They are finite, but an unobserved failed write
+          // must still fail the attempt that emitted it, never a later turn.
           const token: {
             owner: CodexAppServerClient | null;
             turn: CodexTurnState | null;
@@ -2729,7 +3103,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
   private recordProviderEventDropped(drop: ProviderEventDrop): void {
     try {
       this.onProviderEventDropped?.(drop);
-    } catch {}
+    } catch {
+      // Diagnostics must never change app-server event delivery decisions.
+    }
   }
 
   private providerRunKey(threadId: string, turnId: string): string {
@@ -2792,7 +3168,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
   ): void {
     try {
       this.onTurnLifecycleObservation?.(observation);
-    } catch {}
+    } catch {
+      // Shadow tracking is observational only and must never gate provider work.
+    }
   }
 
   private bindStartIdentity(turn: CodexTurnState, turnId: string): void {
@@ -2814,6 +3192,13 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       }
       return;
     }
+    // A known-live resumed native turn can accept another prompt even when it
+    // happens to share the submitted message's existing execution anchor.
+    // The marker still matters: the tracker can dedupe an already-known
+    // binding while recognizing that this start joined provider-owned work.
+    // The merge is recorded for the shadow binding only. Events keep the
+    // dispatched anchor that the host's turn owns; re-anchoring canonical
+    // turn membership to the joined turn is the reducer's job (phase 35).
     turn.mergedResumeTurnId = turnId;
   }
 
@@ -2971,6 +3356,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     turn.providerRun = run;
     this.providerRuns.set(key, state);
     this.observeBackgroundSnapshot(this.backgroundWorkRegistry.snapshot());
+    // Items can precede the asynchronous start-response continuation. Bind
+    // their observed identities too, without retaining any extra output.
     for (const item of Array.from(turn.items.values())) {
       const itemId = readString(item, 'id');
       const itemType = readString(item, 'type');
@@ -3210,6 +3597,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       const turnId = readString(turn, 'id');
       if (!turnId) continue;
       if (readString(turn, 'status') !== 'inProgress') {
+        // A command still running from a closed turn already outlived that
+        // turn, so the registry must not replay it as foreground.
         this.backgroundWorkRegistry.observe('turn/completed', {
           threadId,
           turn: { id: turnId },
@@ -3342,6 +3731,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     const key = this.providerRunKey(threadId, turnId);
     const state = this.providerRuns.get(key);
     if (!state) {
+      // Runs without a currently registered tuple retain the legacy ordinary
+      // provider path. Only a known settled tuple receives bounded late-event
+      // authority; unknown work has no trusted provenance to filter here.
       return data;
     }
     if (state.run.generation !== this.providerRunGeneration) {
@@ -3407,6 +3799,10 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     return data;
   }
 
+  /**
+   * An ephemeral thread has no rollout to repair call ids from. Retire it
+   * instead: the next thread starts fresh and replays the Canopy transcript.
+   */
   private withoutEphemeralCallIdRepair(
     opts: StartTurnOptions,
   ): StartTurnOptions {
@@ -3460,6 +3856,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     };
     let attemptedCallIdRepair = false;
     let setupFailed = true;
+    // Read during setup, where Stop still cancels the start, and spent
+    // only once the turn is admitted (see `historyRecoveryPending`).
     let replaysHistory = false;
     let recoveredHistory: string | undefined;
     try {
@@ -3523,6 +3921,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         !this.disposed &&
         !sourceWorkBlocksRepair &&
         isUnansweredThreadSetupRequest(error) &&
+        // Only a worker with no other live work is replaced. Stopping it also
+        // ends the request that timed out, so a thread it was still creating
+        // cannot appear later; the retry then starts on a fresh worker.
         this.connection.recycleUnresponsiveProcess()
       ) {
         this.assertTurnStartNotCancelled(turnStartGeneration);
@@ -3602,7 +4003,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     this.settledTurnItems = null;
     this.activeTurn = active;
     this.onSteeringEligibilityChanged?.();
-    void result.catch(() => {});
+    void result.catch(() => {}); // prevent floating rejection on async process failure
 
     const reasoningModel = opts.capabilityModel ?? model ?? DEFAULT_CODEX_MODEL;
     const effort =
@@ -3639,13 +4040,21 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
               settings: {
                 model: model ?? DEFAULT_CODEX_MODEL,
                 reasoning_effort: effort,
+                // A null developer instruction can leave the previous
+                // Plan-mode instruction visible after a thread is resumed by
+                // a fresh client. Send an explicit Default-mode instruction
+                // so the higher-priority plan restrictions are revoked even
+                // across idle release, restart, and process recovery.
                 developer_instructions: DEFAULT_MODE_DEVELOPER_INSTRUCTIONS,
               },
             }
           : undefined;
 
+    // The MCP-refresh restart starts after the try, so its failure is not
+    // handled again as this turn's.
     let restartTurn = false;
     try {
+      // Codex keeps a turn's sandbox override for later turns: remember it.
       const turnSandbox = codexTurnSandbox(
         approvalMode,
         opts.cwd,
@@ -3664,6 +4073,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         cwd: opts.cwd,
         approvalPolicy: codexApprovalPolicyFor(approvalMode),
         ...turnSandbox.fields,
+        // The exact (admitted) tier for this turn.
         serviceTier: codexServiceTierForModelConfig(startTurnModelConfig(opts)),
         ...(model ? { model } : {}),
         effort,
@@ -3739,6 +4149,12 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         }
         restartTurn = true;
       } else if (turnResult.status === 'completed') {
+        // Only a COMPLETED turn proves the upstream provider accepted the
+        // replayed history. `interrupted` must not count: a user pressing Stop
+        // right after send — or `reconcileUserInterruptDuringRecovery` forcing
+        // that status after an app-server crash — can win before the provider
+        // ever validated the reasoning items, and stamping the family then is
+        // exactly the unverified-provenance write this staging prevents.
         await this.flushPendingReasoningRouteFamilyBackfill();
       }
       if (!restartTurn) return turnResult;
@@ -3774,6 +4190,11 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     );
   }
 
+  /**
+   * Updates the approval mode applied to future `turn/start` params. A
+   * Full Access turn has already captured `never` + danger-full-access, so a
+   * de-escalation interrupts it before the safer mode is reported as applied.
+   */
   async setApprovalMode(mode: ApprovalMode): Promise<void> {
     if (
       this.approvalMode === 'full-access' &&
@@ -3789,14 +4210,12 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     return this.threadId;
   }
 
-  hasReadyThread(): boolean {
-    return this.threadReady && this.threadId !== undefined;
-  }
-
+  /** Whether a turn in `mode` must reopen the thread first (approval-policy.ts). */
   needsSandboxReopen(mode: ApprovalMode): boolean {
     return codexNeedsSandboxReopen(this.threadSandboxKind, mode);
   }
 
+  /** A thread open's sandbox selection, remembered for its turns. */
   private openedThreadSandboxFields(
     mode: ApprovalMode,
   ): ReturnType<typeof codexThreadSandboxFields> {
@@ -3804,6 +4223,12 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     return codexThreadSandboxFields(mode);
   }
 
+  /**
+   * Codex's prediction of the person's next message after a completed turn
+   * (the `prompt-suggestions` Labs experiment), from one `thread/sample` on
+   * the turn's cached context at low effort. Null when Codex has none. Rejects
+   * when Codex refuses the sample, as it does once a newer turn has started.
+   */
   async samplePromptSuggestion(input: {
     threadId: string;
     turnId: string;
@@ -3812,9 +4237,14 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       threadId: input.threadId,
       expectedTurnId: input.turnId,
       prompt: CODEX_PROMPT_SUGGESTION_PROMPT,
-      effort: CODEX_PROMPT_SUGGESTION_EFFORT,
+      effort: 'low',
     });
-    return codexPromptSuggestionText(response);
+    // ThreadSampleResponse: `text` is null when Codex attempted a tool call
+    // or replied with nothing.
+    const text =
+      (isRecord(response) ? readString(response, 'text') : undefined)?.trim() ??
+      '';
+    return text.length > 0 ? text : null;
   }
 
   getIngestionLag(): CodexIngestionLagSnapshot | undefined {
@@ -3825,14 +4255,18 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     try {
       const report = this.onIngestionLagChange?.(change);
       if (report) void report.catch(() => undefined);
-    } catch {}
+    } catch {
+      // Diagnostics must never affect app-server notification admission.
+    }
   }
 
   handleIngestionLagSample(sample: CodexIngestionLagSample): void {
     try {
       const report = this.onIngestionLagSample?.(sample);
       if (report) void report.catch(() => undefined);
-    } catch {}
+    } catch {
+      // Observational samples must never affect app-server notification admission.
+    }
   }
 
   async reloadMcpServers(): Promise<void> {
@@ -3879,6 +4313,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     softTimeout?: { onLateResponse: (outcome: CodexLateSteerResponse) => void },
     target?: SteeringTarget,
     shadowBinding?: { submissionId?: string; userMessageId?: string },
+    /** A remote steer's check, run right before turn/steer is written (CAN-7947). */
     handoff?: TypedSteeringHandoff,
   ): Promise<
     | { kind: 'steered' }
@@ -3912,6 +4347,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           if (this.steeringInputs.size < 1024) break;
         }
       }
+      // Retain unresolved correlations. A rejected admission can stay in the
+      // host queue without risking a second delivery of an uncertain input.
       if (this.steeringInputs.size >= 1024)
         return {
           kind: 'refused',
@@ -3958,6 +4395,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         },
       );
     } catch (error) {
+      // Refused before the write, so the provider never saw it.
       if (error instanceof CodexSteerHandoffRefusedError) {
         if (clientUserMessageId)
           this.steeringInputs.delete(clientUserMessageId);
@@ -3966,6 +4404,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           refusal: chatInputRefusal('handoff-interrupted'),
         };
       }
+      // Internal (uncorrelated) steers keep propagating every error.
       if (!clientUserMessageId) throw error;
       if (
         softTimeout &&
@@ -3982,6 +4421,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         }
         return { kind: 'pending' };
       }
+      // A proven refusal means no input was submitted, so the ordinary send
+      // queue can safely retry after the turn settles. Anything else may have
+      // been accepted and keeps its correlation for a late pickup.
       const classified = classifyCodexSteerError(error);
       const attempt = this.steeringInputs.get(clientUserMessageId);
       if (attempt) delete attempt.onLateResponse;
@@ -3990,6 +4432,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       this.steeringInputs.delete(clientUserMessageId);
       return { kind: 'refused', refusal: classified.refusal };
     }
+    // An acknowledged user message was accepted even if completion raced its
+    // response. Refusing here would deliver it again via turn/start.
+    // User input must not arm the internal MCP-refresh restart capability.
     if (clientUserMessageId) {
       const attempt = this.steeringInputs.get(clientUserMessageId);
       if (attempt) delete attempt.onLateResponse;
@@ -4023,6 +4468,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     return { sessionId: threadId, turnId };
   }
 
+  /** The running turn for `turnId` when its start settings still apply. */
   private appliedTurn(turnId: string): CodexTurnState | undefined {
     const active = this.activeTurn;
     if (
@@ -4048,6 +4494,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     return this.appliedTurn(turnId)?.aiCreditsRouted;
   }
 
+  /** The service tier the running `turnId` was started with (CAN-9617). */
   getAppliedServiceTier(turnId: string): string | undefined {
     return this.appliedTurn(turnId)?.startParams?.serviceTier ?? undefined;
   }
@@ -4059,6 +4506,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     userMessageId?: string,
     handoff?: TypedSteeringHandoff,
   ): Promise<ChatInputSubmitResult> {
+    // No event: the identity belongs to an attempt that is still in flight.
     if (this.steeringInputs.has(attemptId))
       return {
         kind: 'unknown',
@@ -4177,6 +4625,10 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       pendingRestart.controller.abort(new Error('turn_cancelled'));
       return;
     }
+    // Close both approval entry points before interrupting the provider. The
+    // local gate rejects requests routed after cancellation starts, while the
+    // session invalidation rejects prompts/checks already queued behind the
+    // decision that requested "Deny and stop".
     this.approvalChecksCancelled = true;
     if (!options.approvalSessionAlreadyInvalidated) {
       this.approvalSession?.invalidatePending?.();
@@ -4187,6 +4639,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       options.userInitiated !== false &&
       this.pendingTurnStartAbort?.repairing
     ) {
+      // Cancel setup without restarting the worker. A live source turn still
+      // goes through the normal interrupt path below.
       this.cancelPendingTurnStart(new Error('turn_cancelled'));
     }
     if (!this.activeTurn && this.pendingTurnStartGeneration === null) {
@@ -4198,6 +4652,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       active &&
       this.activeTurn === active
     ) {
+      // Record cancellation intent before awaiting the transport response. If
+      // the response is lost with the worker, recovery must not continue a
+      // persisted interrupted turn after the user has already pressed Stop.
       active.userInterruptAcknowledged = true;
     }
     const target = this.getActiveTurnInterruptTarget();
@@ -4221,6 +4678,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     this.retireProviderRunGeneration(false, true);
     this.onSteeringEligibilityChanged?.();
     const isLastClient = this.connection.isOnlyOwner();
+    // Preserve the existing best-effort disposal failure before cancelling
+    // execution; a provider-resolved call is already absent from this set.
     this.connection.flushPendingServerRequests(!isLastClient);
     this.abortDynamicToolCalls();
     this.closeStoppedDynamicToolRows();
@@ -4394,6 +4853,13 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     return parsed;
   }
 
+  /**
+   * Fork an existing Codex thread on disk into a brand-new thread with the
+   * same prior context. Returns the new thread id. The source thread is
+   * loaded by id by the app-server, so this client does not need to be the
+   * one currently driving the source thread — any initialized client can
+   * fork by id.
+   */
   async forkThread(sourceThreadId: string): Promise<string> {
     await this.connection.ensureInitialized();
     const threadConfig = buildThreadConfig({
@@ -4407,6 +4873,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       cwd: this.cwd,
       approvalPolicy: codexApprovalPolicyFor(this.approvalMode),
       ...codexThreadSandboxFields(this.approvalMode),
+      // Metadata-only lifecycle request: never persists unadmitted Ultra fast.
       serviceTier: codexLifecycleServiceTier(this.getModelConfig?.()),
       ...(threadConfig ? { config: threadConfig } : {}),
       ...(this.developerInstructions
@@ -4431,6 +4898,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     await this.connection.ensureInitialized({ signal: turnStartSignal });
     this.assertNotDisposed();
     this.assertTurnStartNotCancelled(turnStartGeneration);
+    // A thread that is not ready lost its in-memory history with the process;
+    // an ephemeral client starts a new one and replays the transcript instead.
     if (this.nativeHistory && !this.threadReady) this.threadId = undefined;
     const resumeThreadId = this.threadId ?? this.initialThreadId;
     const callIdRepair =
@@ -4489,6 +4958,10 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       ...(callIdRepair
         ? codexThreadSandboxFields(approvalMode)
         : this.openedThreadSandboxFields(approvalMode)),
+      // Thread start/resume/materialization is lifecycle metadata: Regular and
+      // Fast keep their exact tier, Ultra fast sends an explicit `default`
+      // (clearing any inherited tier) and each admitted `turn/start` carries
+      // the exact tier.
       serviceTier: codexLifecycleServiceTier(startTurnModelConfig(opts)),
       ...(opts.model ? { model: opts.model } : {}),
       ...(startThreadConfig ? { config: startThreadConfig } : {}),
@@ -4500,10 +4973,22 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       ...(this.nativeHistory ? { ephemeral: true } : {}),
       experimentalRawEvents: false,
     };
+    // NOTE (Backend plan B3.2): experimental regeneration confirmed
+    // `ThreadStartParams.dynamicTools` exists, but `ThreadResumeParams` still
+    // does not declare `dynamicTools`. Do not forward dynamic tools on resume
+    // until the generated type adds the field or a live resume verification
+    // confirms the bundled app-server accepts it and emits `item/tool/call`
+    // requests for the injected Canopy tool names.
     let response: unknown;
     let resumedResponse = false;
+    // Hoisted out of the resume branch so the latch can be consumed at the
+    // commit site below, once `this.threadId` actually points at the rebuilt
+    // thread.
     let consumedForcedRebuild = false;
     if (resumeThreadId) {
+      // A lease from before fingerprint v2 that names exactly this host's v1
+      // id for the same capabilities moves to the v2 id (CAN-6168). Any
+      // other id stays as it is, and the thread is rebuilt as before.
       const existingCapabilityLease = this.capabilityStore
         ? await readResumeLease(this.capabilityStore, resumeThreadId, {
             snapshotId: this.capabilitySnapshotId,
@@ -4513,6 +4998,10 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       const hasThreadScopedCapabilities =
         (this.selectedCapabilityRoots?.length ?? 0) > 0 ||
         Object.keys(this.mcpServersConfig ?? {}).length > 0;
+      // Another spawn profile's worker released this idle thread recently and
+      // may still hold its writer. A plain resume comes first: the pool stops
+      // that worker when it is idle, which keeps the same thread. Only if the
+      // writer stays held is the thread rebuilt from history below.
       const releasedByAnotherProfile =
         this.connection.requiresThreadMaterialization(resumeThreadId);
       const loadedProviderRoute =
@@ -4546,6 +5035,12 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
               sourceRouteFamily: forcedRebuild
                 ? undefined
                 : existingCapabilityLease?.reasoningRouteFamily,
+              // Only trim the pending input on the retry rebuild. That path runs
+              // *after* a turn already failed, so the rollout genuinely contains
+              // that input and re-sending it would duplicate the prompt. Every
+              // other reconstruction here is proactive — it happens before
+              // `turn/start`, nothing has been persisted yet, and trimming would
+              // delete a real trailing message the user still has.
               pendingUserInputText: forcedRebuild ? opts.text : undefined,
               repairCallIds: Boolean(callIdRepair),
             },
@@ -4577,6 +5072,14 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
             ) {
               throw error;
             }
+            // A canonical rollout may be stale, imported, or no longer
+            // resumable even though its model-visible response items remain
+            // available. Reconstruct a new canonical thread instead of
+            // dropping the conversation or recreating a synthetic home.
+            // Unavailable-persisted-thread fallback: this also runs before
+            // `turn/start`, so no pending input has been persisted and there
+            // is nothing to trim. The same rebuild covers a writer that
+            // another profile's busy worker still holds.
             response = await this.materializeThreadFromHistory(
               resumeThreadId,
               startParams,
@@ -4599,6 +5102,12 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         ) {
           const rootContentIds = this.selectedCapabilityRootContentIds();
           const now = new Date().toISOString();
+          // Stage, do not write. Resume succeeding says nothing about which
+          // provider produced the persisted reasoning; only a turn that
+          // replays that history without being rejected does. Flushed by
+          // `flushPendingReasoningRouteFamilyBackfill` after the turn
+          // completes, so an unverified family can never downgrade the
+          // conservative "unknown provenance ⇒ sanitize" default.
           this.pendingReasoningRouteFamilyBackfill = {
             ...(existingCapabilityLease ?? {
               version: 1,
@@ -4626,6 +5135,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       }
     } else {
       try {
+        // The new root thread's events must not be read against the id of a
+        // thread that is gone, so the stored one is dropped first.
         await this.nativeHistory?.forgetNativeConversation();
         this.assertNotDisposed();
         this.assertTurnStartNotCancelled(turnStartGeneration);
@@ -4636,6 +5147,13 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         establishedProviderRoute = true;
         if (this.nativeHistory) this.historyRecoveryPending = true;
         if (this.seedNewThreadFromFallback) {
+          // Retained reconstruction seeds come from imported Codex/Ollama
+          // rollouts and carry no source-route provenance, so they can hold
+          // provider-private reasoning from a different family. Sanitize with
+          // an unknown source family (the conservative "drop" default) before
+          // injecting; otherwise opening an imported chat under another route
+          // sends foreign reasoning upstream on the very first turn, where the
+          // only recovery left is the error-message heuristic.
           const fallbackItems = sanitizeSeedItemsForRouteChange(
             await this.loadFallbackSeedItems(),
             { targetRouteFamily: this.reasoningRouteFamily },
@@ -4669,6 +5187,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       if (setupGeneration !== this.threadSetupGeneration) {
         throw new Error('Codex thread closed or worker changed during setup');
       }
+      // A definitive close can arrive while lease/MCP readiness is pending,
+      // including before the returned thread has an owner. The connection
+      // observes that close even when it cannot route a client notification.
       if (establishedProviderRoute) {
         this.connection.recordLoadedThreadProviderRoute(
           threadId,
@@ -4710,6 +5231,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           );
         }
         if (committed && sourceAdvanced()) {
+          // The source advanced while the new pointer was flushing. Restore
+          // the source before discarding a replacement that is now stale.
           if (
             !(await callIdRepair.commitThreadId(
               threadId,
@@ -4722,6 +5245,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           committed = false;
         }
       } catch (error) {
+        // A rejected durability receipt can leave the pointer uncertain.
+        // Keep both rollouts and prevent a turn from using the replacement.
         setCallIdRepairAttempted(false);
         this.connection.unregisterThread(threadId);
         this.connection.unsubscribeThreadBestEffort(threadId, {
@@ -4803,6 +5328,18 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       this.observeResumedBackgroundTerminalItems(threadId, response);
       this.reconcileResumedBackgroundWork(threadId);
     }
+    // Consume the latch only once the rebuilt thread is committed. `ensureThread`
+    // re-runs on this same client whenever the shared process is suspended or
+    // restarted (`markProcessSuspended`/`markProcessFailed` clear
+    // `threadReady`), and a committed rebuild already wrote a lease with the
+    // matching family that resumes cleanly, so leaving it latched would force a
+    // second needless rebuild — and would pass the *new* turn's text as pending
+    // input on a path where nothing was persisted. But every earlier exit from
+    // this method (cancellation or disposal while MCP startup is pending) leaves
+    // `this.threadId` on the original poisoned thread, whose lease family still
+    // matches the session's. Clearing the latch anywhere above this line left
+    // that thread with no self-heal at all: the next send would plain-resume it,
+    // hit the same rejection, and find the session-level retry already spent.
     if (consumedForcedRebuild) {
       this.forceMaterializeOnResume = false;
     }
@@ -4895,6 +5432,16 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         `Cannot repair Codex thread ${sourceThreadId}: no native rollout history was found`,
       );
     }
+    // The canonical rollout retains every response item, including the user
+    // input of the turn that just failed. The caller re-sends that same input
+    // after this rebuild, so trim the persisted copy to keep the model from
+    // seeing the prompt twice.
+    //
+    // Rollout-sourced items ONLY. The renderer fallback is loaded with
+    // `excludeMessageId`, so the pending message is already absent from it and
+    // its trailing item is a genuine earlier message — trimming there deletes
+    // real history whenever the user repeated themselves, which the usage-limit
+    // resume prompt (`Continue`) makes routine.
     let seedItems =
       seedSource === 'rollout'
         ? dropTrailingUserInput(loadedItems, pendingUserInputText)
@@ -4908,6 +5455,14 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       }
       seedItems = repaired;
     }
+    // Only "nothing was ever loaded" is fatal, and that is measured on the
+    // count *before* route sanitization. Narrowing a previously non-empty
+    // history down to nothing is not fatal: it happens when the whole usable
+    // tail was provider-private reasoning, or (on the self-heal retry) the
+    // failed turn's own input, which the caller is about to re-send. Throwing
+    // there hard-fails the user's turn with an internal message on the one
+    // path whose retry latch is already spent, so start the replacement thread
+    // with no injection instead — the live turn still carries the prompt.
     if (loadedItemCount === 0) {
       throw new Error(
         `Cannot reconstruct Codex thread ${sourceThreadId}: no persisted history was found`,
@@ -4927,13 +5482,21 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     return response;
   }
 
+  /**
+   * Persist a staged route-family backfill once a turn has proven the resumed
+   * history is compatible with the current route. A write failure is not fatal:
+   * the lease simply keeps its unknown provenance, which fails closed by
+   * sanitizing again on the next reconstruction.
+   */
   private async flushPendingReasoningRouteFamilyBackfill(): Promise<void> {
     const pending = this.pendingReasoningRouteFamilyBackfill;
     if (!pending || !this.capabilityStore) return;
     this.pendingReasoningRouteFamilyBackfill = null;
     try {
       await this.capabilityStore.writeLease(pending);
-    } catch {}
+    } catch {
+      // Intentionally ignored — see doc comment.
+    }
   }
 
   private async loadFallbackSeedItems(): Promise<readonly JsonValue[]> {
@@ -4965,6 +5528,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
 
   private async discardStartedThread(threadId: string): Promise<void> {
     this.connection.unregisterThread(threadId);
+    // Deletion can wait for authentication, which can be waiting for this chat.
     void this.connection
       .request('thread/delete', { threadId }, { timeoutMs: 10_000 })
       .catch((): void => this.connection.unsubscribeThreadBestEffort(threadId));
@@ -5011,6 +5575,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         reasoningRouteFamily: this.reasoningRouteFamily,
         createdAt: now,
         updatedAt: now,
+        // No rollout outlives the app-server process, so nothing resumes
+        // this thread; the lease only pins its capability roots meanwhile.
         ...(this.nativeHistory
           ? {
               expiresAt: new Date(
@@ -5045,10 +5611,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
   }
 
   private selectedCapabilityRootContentIds(
-    roots:
-      | readonly SelectedCapabilityRoot[]
-      | null
-      | undefined = this.selectedCapabilityRoots,
+    roots: readonly SelectedCapabilityRoot[] | null | undefined = this
+      .selectedCapabilityRoots,
   ): string[] {
     return (roots ?? []).map((root) => {
       if (!/^[a-f0-9]{64}$/.test(root.id)) {
@@ -5060,6 +5624,14 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     });
   }
 
+  /**
+   * Built-in `request_user_input` handler. Routes through the shared
+   * `requestAnswersFromRenderer` bridge AND emits synthetic
+   * `dynamic_tool_call` items (Section 7) so the renderer renders this like
+   * any other ask-user card. The synthetic items are dispatched DIRECTLY to
+   * the event sink (not re-passed through `mapThreadItem`) because they are
+   * already normalized.
+   */
   async handleRequestUserInput(
     requestId: JsonRpcId,
     request: Record<string, unknown>,
@@ -5087,6 +5659,10 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     const itemId = readString(params, 'itemId') ?? '';
     const toolUseId = codexToolUseId(itemId);
     const questions = toMcpQuestions(parsedQuestions);
+    // `ToolRequestUserInputParams` already exposes thread/turn/item ids;
+    // forward them on BOTH the synthetic `item.started` and `item.completed`
+    // events so ask-user cards spawned inside a subagent group under the
+    // subagent's `codex_agent` block.
     const eventThreadId = readString(params, 'threadId');
     const eventTurnId = readString(params, 'turnId');
     const syntheticRouting: CodexItemRouting | undefined =
@@ -5099,6 +5675,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           }
         : undefined;
 
+    // Synthetic started item (Section 7).
     if (itemId) {
       const startedItem: Record<string, unknown> = {
         type: 'dynamic_tool_call',
@@ -5215,6 +5792,11 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     }
   }
 
+  /**
+   * Replies to a pending approval-family server request, guarded by the
+   * shared `completePendingServerRequest` check (mirrors the pattern used by
+   * `handleRequestUserInput` / `handleDynamicToolCall`).
+   */
   private completeApprovalRequest(
     requestId: JsonRpcId,
     result: Record<string, unknown>,
@@ -5225,6 +5807,13 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     this.connection.send({ id: requestId, result });
   }
 
+  /**
+   * Runs a policy-engine check with an always-resolves guarantee. Approval
+   * handlers fail closed when the session is unavailable or a check fails,
+   * including rule-file and grant-persistence errors. A provider-resolved
+   * prompt returns undefined so callers leave its already-completed request
+   * alone rather than sending a second reply.
+   */
   private async checkApproval(
     approvalCheck: ApprovalCheck,
     display: ApprovalCheckDisplay,
@@ -5253,12 +5842,19 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     }
   }
 
+  /**
+   * The one funnel every Codex approval request goes through (CAN-10459):
+   * the session's Bot mode gate decides `call` as one op before any of
+   * Canopy's own checks, and again after they allow. `call` is required, so
+   * no request reaches a check without the gate.
+   */
   private async checkApprovalRequirements(
     requirements: readonly CodexApprovalRequirement[],
     call: CodexBotModeCall,
     subagentId?: string,
     signal?: AbortSignal,
   ): Promise<ApprovalOutcome | undefined> {
+    // A dead request asks nobody: no Bot row for a cancelled turn.
     if (signal?.aborted) return undefined;
     if (this.approvalChecksCancelled || !this.approvalSession)
       return { decision: 'deny' };
@@ -5286,6 +5882,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     );
   }
 
+  /** One check through the gated funnel (CAN-10459). */
   private checkGatedApproval(
     approvalCheck: ApprovalCheck,
     display: ApprovalCheckDisplay,
@@ -5301,6 +5898,17 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     );
   }
 
+  /**
+   * A Codex approval request belongs to this owner's root thread when its
+   * `threadId` matches `this.threadId` (see the "root-thread identity
+   * stickiness" comment on `emitThreadStartedFromThread`). Any other
+   * thread id sharing this owner was registered via
+   * the shared Codex connection's subagent registration — surface it on the
+   * approval display so the renderer can attribute the request to a
+   * subagent. If this owner's root thread isn't known yet, or the request
+   * carries no thread id at all (some legacy request shapes), leave it
+   * unattributed rather than guessing.
+   */
   private resolveSubagentId(threadId: string | undefined): string | undefined {
     if (!threadId || !this.threadId) {
       return undefined;
@@ -5308,6 +5916,22 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     return threadId !== this.threadId ? threadId : undefined;
   }
 
+  /**
+   * Dispatcher for the approval-family server requests routed here by
+   * the shared Codex connection's approval router: the v2
+   * command-execution / file-change / permissions approvals, the legacy
+   * `execCommandApproval` / `applyPatchApproval` pair, and *genuine* MCP
+   * elicitations (`mcpServer/elicitation/request` without a Canopy
+   * `mcp_tool_call` approval meta). Canopy-synthesized tool-call elicitations
+   * never reach this dispatcher — the connection's `routeMcpElicitation`
+   * calls `handleMcpElicitation` directly for those. Most branches here are
+   * routed through the shared policy engine via `this.approvalSession` — when
+   * no handle is configured (a one-shot helper client that never drives a
+   * turn), those branches fail closed. The genuine-elicitation branch is the
+   * exception: `form` mode bridges to the ask-user UI instead of the policy
+   * engine, and fails closed (declines) when no renderer is available to
+   * answer it; `url` / `openai/form` modes are always declined.
+   */
   async handleApprovalRequest(
     requestId: JsonRpcId,
     method: string,
@@ -5317,6 +5941,13 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     if (signal?.aborted) {
       return;
     }
+    // Every approval-shaped request carries its originating thread under
+    // `threadId` (v2 methods, `item/tool/requestUserInput`) or the legacy
+    // `conversationId` (`execCommandApproval` / `applyPatchApproval`) —
+    // `extractApprovalThreadId` is shared with the connection's routing.
+    // Resolve
+    // subagent attribution once, up front, so every per-method handler below
+    // can thread it straight into its display(s).
     const requestParams = readRecord(request, 'params');
     const requestThreadId = extractApprovalThreadId(requestParams);
     const subagentId = this.resolveSubagentId(requestThreadId);
@@ -5389,12 +6020,155 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     signal?: AbortSignal,
   ): Promise<void> {
     const params = readRecord(request, 'params') ?? {};
-    await this.decideApprovalAsk(
-      requestId,
-      codexCommandApprovalAsk(params, suggestedCommandPattern),
+    const approvalKind = readString(params, 'kind') ?? 'command';
+    if (approvalKind === 'writeStdin') {
+      const approvalId = readString(params, 'approvalId')?.trim();
+      if (!approvalId) {
+        this.completeApprovalRequest(requestId, { decision: 'decline' });
+        return;
+      }
+      const reason = readString(params, 'reason');
+      const outcome = await this.checkApprovalRequirements(
+        [
+          {
+            check: {
+              kind: 'tool',
+              toolName: `codex:write-stdin:${approvalId}`,
+            },
+            display: {
+              title: 'Terminal input approval',
+              details: {
+                kind: 'tool',
+                toolName: 'Terminal input',
+                ...(reason ? { inputSummary: reason } : {}),
+              },
+              toolUseId: codexToolUseId(approvalId),
+            },
+          },
+        ],
+        { kind: 'write-stdin' },
+        subagentId,
+        signal,
+      );
+      if (!outcome) return;
+      if (this.disposed) {
+        return;
+      }
+      if (outcome.decision === 'allow') {
+        this.completeApprovalRequest(requestId, { decision: 'accept' });
+        return;
+      }
+      this.completeApprovalRequest(requestId, { decision: 'decline' });
+      if (outcome.stopTurn) {
+        await this.interruptTurn();
+      }
+      return;
+    }
+    if (approvalKind !== 'command') {
+      this.completeApprovalRequest(requestId, { decision: 'decline' });
+      return;
+    }
+    const itemId = readString(params, 'itemId');
+    const command = readString(params, 'command');
+    const cwd = readString(params, 'cwd');
+    const reason = readString(params, 'reason');
+    const networkContext = readRecord(params, 'networkApprovalContext');
+    const additionalPermissions = readRecord(params, 'additionalPermissions');
+    if (
+      (params.networkApprovalContext !== null &&
+        params.networkApprovalContext !== undefined &&
+        !networkContext) ||
+      (params.additionalPermissions !== null &&
+        params.additionalPermissions !== undefined &&
+        !additionalPermissions)
+    ) {
+      this.completeApprovalRequest(requestId, { decision: 'decline' });
+      return;
+    }
+    const parsedOverlay = additionalPermissions
+      ? permissionRequirements(
+          additionalPermissions,
+          reason,
+          codexToolUseId(itemId),
+        )
+      : { requirements: [], normalizedPermissions: {} };
+    if (parsedOverlay === null) {
+      this.completeApprovalRequest(requestId, { decision: 'decline' });
+      return;
+    }
+    const requirements: CodexApprovalRequirement[] = [];
+    if (command?.trim()) {
+      requirements.push({
+        check: { kind: 'command', command, ...(cwd ? { cwd } : {}) },
+        display: {
+          title: 'Codex wants to run a command',
+          details: {
+            kind: 'command',
+            command,
+            ...(cwd ? { cwd } : {}),
+            ...(reason ? { reason } : {}),
+          },
+          suggestedTarget: {
+            kind: 'command',
+            pattern: commandSuggestedPattern(command),
+          },
+          toolUseId: codexToolUseId(itemId),
+        },
+      });
+    }
+    const networkHost = networkContext
+      ? readString(networkContext, 'host')
+      : undefined;
+    if (networkContext && !networkHost) {
+      this.completeApprovalRequest(requestId, { decision: 'decline' });
+      return;
+    }
+    if (networkHost) {
+      requirements.push({
+        check: { kind: 'network', host: networkHost },
+        display: {
+          title: 'Codex wants network access',
+          details: {
+            kind: 'network',
+            host: networkHost,
+            ...(reason ? { reason } : {}),
+          },
+          suggestedTarget: { kind: 'network', host: networkHost },
+          toolUseId: codexToolUseId(itemId),
+        },
+      });
+    }
+    requirements.push(...parsedOverlay.requirements);
+    if (requirements.length === 0) {
+      this.completeApprovalRequest(requestId, { decision: 'decline' });
+      return;
+    }
+
+    const outcome = await this.checkApprovalRequirements(
+      requirements,
+      {
+        kind: 'command',
+        ...(command?.trim() ? { command } : {}),
+        ...(cwd ? { cwd } : {}),
+        ...(networkHost ? { network: networkHost } : {}),
+        permissions: parsedOverlay.normalizedPermissions,
+      },
       subagentId,
       signal,
     );
+    if (!outcome) return;
+    if (this.disposed) {
+      return;
+    }
+
+    if (outcome.decision === 'allow') {
+      this.completeApprovalRequest(requestId, { decision: 'accept' });
+      return;
+    }
+    this.completeApprovalRequest(requestId, { decision: 'decline' });
+    if (outcome.stopTurn) {
+      await this.interruptTurn();
+    }
   }
 
   private async handleFileChangeApproval(
@@ -5405,28 +6179,56 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
   ): Promise<void> {
     const params = readRecord(request, 'params') ?? {};
     const itemId = readString(params, 'itemId');
+    const grantRoot = readString(params, 'grantRoot');
+    const reason = readString(params, 'reason');
     const item = itemId ? this.activeTurn?.items.get(itemId) : undefined;
-    await this.decideApprovalAsk(
-      requestId,
-      codexFileChangeApprovalAsk(params, item),
-      subagentId,
-      signal,
+    const changes =
+      item && readString(item, 'type') === 'file_change'
+        ? readArray(item, 'changes')
+        : [];
+    const paths = Array.from(
+      new Set(
+        changes.flatMap((change) => {
+          if (!isRecord(change)) return [];
+          const path = readString(change, 'path');
+          const movePath = readString(change, 'movePath');
+          return [path, movePath].filter(
+            (candidate): candidate is string => typeof candidate === 'string',
+          );
+        }),
+      ),
     );
-  }
-
-  private async decideApprovalAsk(
-    requestId: JsonRpcId,
-    ask: CodexApprovalAsk | null,
-    subagentId?: string,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    if (!ask) {
+    if (grantRoot && !paths.includes(grantRoot)) {
+      paths.push(grantRoot);
+    }
+    if (paths.length === 0) {
       this.completeApprovalRequest(requestId, { decision: 'decline' });
       return;
     }
+    const requirements = paths.map(
+      (path): CodexApprovalRequirement => ({
+        check: {
+          kind: 'file-write',
+          path,
+          ...(path === grantRoot ? { isGrant: true } : {}),
+        },
+        display: {
+          title: 'Codex wants to modify files',
+          details: {
+            kind: 'file-write',
+            path,
+            ...(itemId ? { itemId } : {}),
+            ...(reason ? { reason } : {}),
+          },
+          suggestedTarget: { kind: 'file-write', path },
+          toolUseId: codexToolUseId(itemId),
+        },
+      }),
+    );
+
     const outcome = await this.checkApprovalRequirements(
-      ask.requirements,
-      ask.call,
+      requirements,
+      { kind: 'checks' },
       subagentId,
       signal,
     );
@@ -5452,11 +6254,25 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     signal?: AbortSignal,
   ): Promise<void> {
     const params = readRecord(request, 'params') ?? {};
-    const ask = codexPermissionsApprovalAsk(params);
-    const outcome: ApprovalOutcome | undefined = ask
+    const itemId = readString(params, 'itemId');
+    const permissions = readRecord(params, 'permissions');
+    if (!permissions) {
+      this.completeApprovalRequest(requestId, {
+        permissions: {},
+        scope: 'turn',
+      });
+      return;
+    }
+    const reason = readString(params, 'reason');
+    const parsedPermissions = permissionRequirements(
+      permissions,
+      reason,
+      codexToolUseId(itemId),
+    );
+    const outcome: ApprovalOutcome | undefined = parsedPermissions
       ? await this.checkApprovalRequirements(
-          ask.requirements,
-          ask.call,
+          parsedPermissions.requirements,
+          { kind: 'checks' },
           subagentId,
           signal,
         )
@@ -5467,8 +6283,10 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     }
 
     if (outcome.decision === 'allow') {
+      // Grant exactly what was asked, turn-scoped — Canopy's rule store
+      // stays the single source of truth for anything longer-lived.
       this.completeApprovalRequest(requestId, {
-        permissions: ask?.permissions ?? {},
+        permissions: parsedPermissions?.normalizedPermissions ?? {},
         scope: 'turn',
       });
       return;
@@ -5507,6 +6325,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         },
         suggestedTarget: {
           kind: 'command',
+          // Legacy requests carry argv rather than an already-rendered shell
+          // command. Keep the remembered target exact so argument boundaries
+          // cannot collapse into a broader grant.
           pattern: command,
         },
       },
@@ -5559,23 +6380,25 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       this.completeApprovalRequest(requestId, { decision: 'denied' });
       return;
     }
-    const requirements = paths.map((path): CodexApprovalRequirement => ({
-      check: {
-        kind: 'file-write',
-        path,
-        ...(path === grantRoot ? { isGrant: true } : {}),
-      },
-      display: {
-        title: 'Codex wants to modify files',
-        details: {
+    const requirements = paths.map(
+      (path): CodexApprovalRequirement => ({
+        check: {
           kind: 'file-write',
           path,
-          ...(reason ? { reason } : {}),
+          ...(path === grantRoot ? { isGrant: true } : {}),
         },
-        suggestedTarget: { kind: 'file-write', path },
-        toolUseId: callId,
-      },
-    }));
+        display: {
+          title: 'Codex wants to modify files',
+          details: {
+            kind: 'file-write',
+            path,
+            ...(reason ? { reason } : {}),
+          },
+          suggestedTarget: { kind: 'file-write', path },
+          toolUseId: callId,
+        },
+      }),
+    );
 
     const outcome = await this.checkApprovalRequirements(
       requirements,
@@ -5597,6 +6420,12 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     });
   }
 
+  /**
+   * Older Codex builds surface MCP tool approval as a specially-prefixed
+   * request_user_input question. Treat that compatibility transport as an
+   * approval request, not a generic question, so remembered MCP rules and
+   * explicit denies remain authoritative.
+   */
   private async handleFallbackMcpApproval(
     requestId: JsonRpcId,
     request: Record<string, unknown>,
@@ -5664,6 +6493,15 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     }
   }
 
+  /**
+   * `mcpServer/elicitation/request` covers two unrelated things Codex
+   * multiplexes onto the same method: a synthesized tool-call approval
+   * prompt (`_meta.codex_approval_kind === 'mcp_tool_call'`, routed through
+   * the policy engine like any other approval) and a genuine MCP elicitation
+   * from the tool itself (no approval meta — bridged to the ask-user UI for
+   * `form` mode, declined outright for `url` / `openai/form` modes, which
+   * Canopy has no UI surface for).
+   */
   private async handleMcpElicitationRequest(
     requestId: JsonRpcId,
     request: Record<string, unknown>,
@@ -5704,6 +6542,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           },
           suggestedTarget: { kind: 'mcp', server: serverName, tool },
         },
+        // The call's own arguments bind its row; the display only if absent.
         {
           kind: 'mcp',
           args: Object.prototype.hasOwnProperty.call(meta, 'tool_params')
@@ -5737,6 +6576,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       return;
     }
 
+    // Genuine elicitation, not a Canopy-synthesized approval. `url` and
+    // `openai/form` modes have no Canopy UI surface today. Form schemas are
+    // bridged only when every property can be represented by the ask-user UI.
     if (mode !== 'form') {
       this.completeApprovalRequest(requestId, {
         action: 'decline',
@@ -5814,6 +6656,19 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     }
   }
 
+  /**
+   * Dispatcher for `item/tool/call` — the Codex app-server's request for the
+   * client to execute an injected dynamic tool and return a
+   * `DynamicToolCallResponse`.
+   *
+   * Per Section 5.3:
+   *  - Malformed payload → JSON-RPC `-32602` `Invalid dynamic tool call payload`
+   *  - No handler configured → failed `DynamicToolCallResponse` (NOT an
+   *    error)
+   *  - Unknown dynamic tool name → handler returns
+   *    `{ contentItems: [..Unsupported..], success: false }`
+   *  - Success → handler returns a valid `DynamicToolCallResponse`
+   */
   async handleDynamicToolCall(
     requestId: JsonRpcId,
     request: Record<string, unknown>,
@@ -5879,6 +6734,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         CANOPY_INJECTED_TOOL_REGISTRY.run_with_secrets.codexToolName ||
       parsed.tool ===
         CANOPY_INJECTED_TOOL_REGISTRY.write_secrets_file.codexToolName;
+    // Native subagent threads don't get the secret tools in v1. They wait on
+    // the person (the form, or the secrets approval), so they keep the
+    // ask-user timeout.
     if (requestsSecrets && parsed.threadId !== this.threadId) {
       if (!this.connection.completePendingServerRequest(requestId)) return;
       this.connection.send({
@@ -5972,6 +6830,10 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         this.immediateTurnRestartArmedTurnId = undefined;
         this.pendingImmediateTurnRestartResultIds.add(parsed.callId);
       }
+      // The JSON-RPC write only hands the result to app-server. Track responses
+      // while this scope has a deferred reload instead of matching one advertised
+      // tool-family name. The intent lookup filters unrelated concurrent calls
+      // after the matching item/completed acknowledgement.
       if (
         deferredToolsReloadCoordinator.hasActiveReload({
           projectId: this.projectId,
@@ -5985,6 +6847,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       if (this.disposed || signal.aborted) {
         return;
       }
+      // Error text can carry paths and workspace ids, so it goes to the log, never to the model.
       logMainProcessError('Codex dynamic tool call failed', error);
       const response: DynamicToolCallResponse = {
         contentItems: [{ type: 'inputText', text: 'Dynamic tool call failed' }],
@@ -6067,6 +6930,15 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     }
   }
 
+  /**
+   * Route a pre-normalized `dynamic_tool_call` item straight to the chat
+   * event sink. Used by `handleRequestUserInput` (Section 7) which already
+   * emits the normalized shape and MUST NOT go through `mapThreadItem()`.
+   *
+   * `routing` carries the originating `thread_id` / `turn_id` so synthetic
+   * completions group under the same subagent block as their `item.started`
+   * counterpart even when no `activeTurn` is available.
+   */
   private emitSyntheticCompleted(
     itemId: string,
     item: Record<string, unknown>,
@@ -6093,6 +6965,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       return;
     }
 
+    // `Thread.source` is `SessionSource = string | { custom: string } |
+    // { subAgent: SubAgentSource }`. Forward as-is so the renderer can detect
+    // subagents either by string-match or by inspecting the union.
     const sourceValue = thread.source;
     const sourceMetadata = extractSubagentThreadMetadata(sourceValue);
     const agentNickname =
@@ -6107,6 +6982,11 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       null;
     const source = parseJsonValue(sourceValue);
 
+    // Root-thread identity stickiness: only a client that has never been
+    // assigned a thread may adopt a thread.started id. `threadReady` is false
+    // both before first initialization and after an idle process suspension;
+    // using it as the identity guard lets a late notification for another
+    // pooled client replace the suspended client's known root thread.
     const isRootThread = !this.threadId;
     if (isRootThread) {
       this.threadId = threadId;
@@ -6229,6 +7109,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     )
       return;
     attempt.pickedUp = true;
+    // A pickup first seen in turn/completed's items arrives after the whole
+    // turn; its steer row lands at the end, and the buffer may hold text
+    // written after the steer, so nothing is placed ahead of it.
     if (
       live &&
       this.activeTurn &&
@@ -6273,6 +7156,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     if (!params) {
       return;
     }
+    // Observe host input before projectCodexThreadItem drops its display item.
+    // Child threads and unrelated/old root ids cannot acknowledge this input.
     if (method === 'item/started' || method === 'item/completed') {
       const item = readRecord(params, 'item');
       if (item)
@@ -6447,6 +7332,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           );
           return;
         }
+        // A provider-started run binds to its own evidence first, else to
+        // the last execution anchor actually bound (never a queued prompt).
         const executionUserMessageId =
           (turnRecord
             ? nativeTurnExecutionUserMessageId(turnRecord)
@@ -6727,6 +7614,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           )
         : undefined;
     if (oldRun?.settled) {
+      // Known settled roots reconcile without touching a newer active buffer.
+      // Unregistered tuples retain the descriptorless baseline path below.
       const mappedLateItem = mapThreadItem(item);
       if (mappedLateItem) {
         void this.onEvent({
@@ -7025,6 +7914,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     const totalUsage = tokenUsage ? readRecord(tokenUsage, 'total') : null;
 
     if (eventThreadId !== this.threadId) {
+      // App-server notifications are normally owner-routed by the connection,
+      // but keep direct routing fail-closed too: only child threads this owner
+      // explicitly registered may produce a subagent usage event.
       if (
         !this.registeredSubagentThreadIds.has(eventThreadId) ||
         !eventTurnId ||
@@ -7050,6 +7942,11 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     const belongsToActiveTurn =
       !!turn && !!turn.turnId && !!eventTurnId && eventTurnId === turn.turnId;
 
+    // Keep the whole provider-turn breakdown for turn.completed/turn.failed
+    // accounting. Codex `last` is one upstream response completion, not the
+    // whole turn, so advance from the cumulative thread snapshot when possible.
+    // A restored thread can emit this notification before a turn is active,
+    // so context-window propagation must not depend on this branch.
     if (turn && belongsToActiveTurn && latestUsage) {
       if (cumulativeUsage && turn.latestCumulativeUsage) {
         const delta = codexCumulativeUsageDelta(
@@ -7362,6 +8259,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       result: CodexTurnResult | null;
     } = { owner: this, turn, result };
     this.pendingTerminalSettlements.add(token);
+    // The notification callback acknowledges routing admission, not durable
+    // commit. Turn lifecycle still drains accepted events separately.
     void Promise.all(admissions).then(
       () => token.owner?.settlePendingTerminal(token, false),
       (error: unknown) =>
@@ -7535,6 +8434,10 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       );
       return;
     }
+    // A dispatched request already owns this slot. Its start response and
+    // terminal can arrive in one read before the response continuation runs;
+    // preserve baseline acceptance and bind that terminal's native ID. A
+    // provider-owned run, unlike a dispatch, requires its observed start.
     if (
       (turn.turnId && completedTurnId !== turn.turnId) ||
       (turn.providerOwned &&
@@ -7617,12 +8520,15 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     const eventThreadId = readString(params, 'threadId');
     const isRootError = !eventThreadId || eventThreadId === this.threadId;
     if (isRootError) {
+      // Root errors are provisional control evidence. The connection-frame
+      // handler captures matching details and waits for turn/completed.
       return;
     }
 
     void this.onEvent({
       type: 'codex',
       event: withRouting(
+        // The reducer reads `resetsAt` off the `error` event itself.
         this.withUsageLimitResetsAt({
           type: 'error',
           message,
@@ -7664,8 +8570,18 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     this.maybeEmitRateLimitReached(rateLimits);
   }
 
+  /**
+   * Proactively surface a usage-limit fallback signal (CAN-838, B2) when the
+   * Codex app-server reports that the account has reached a rate/usage limit,
+   * before a turn hard-fails. Emits a synthetic `rate_limit.reached` codex
+   * event (carrying the reset time) that the renderer turns into the AI Credits
+   * fallback banner without appending a transcript message. De-duped so the
+   * same reached-window is only surfaced once; cleared when no longer reached.
+   */
   private maybeEmitRateLimitReached(snapshot: RateLimitSnapshot): void {
     const reached = deriveRateLimitReached(snapshot);
+    // Updated before the de-dupe return so a repeat snapshot still refreshes
+    // the reset time attached to a later usage-limit failure.
     this.updateReachedRateLimitResetsAt(snapshot, reached);
     if (!reached) {
       this.lastEmittedRateLimitReachedKey = null;
@@ -7689,6 +8605,13 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     });
   }
 
+  /**
+   * Cache the reset time a usage-limit failure should carry. Quota returns
+   * once every exhausted window resets, so this prefers the latest reset among
+   * windows at 100%, not the earliest window. Rolling updates are sparse and a
+   * missing reached type does not clear a previously observed value, so the
+   * cache clears only when the snapshot shows no exhausted window.
+   */
   private updateReachedRateLimitResetsAt(
     snapshot: RateLimitSnapshot,
     reached: { resetsAt: number | null } | null,
@@ -7714,6 +8637,10 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       resetsAt === null ? null : (normalizeEpochMs(resetsAt) ?? null);
   }
 
+  /**
+   * Attach the cached reached reset time (epoch ms) to a usage-limit failure,
+   * while it is still in the future. Other failures pass through unchanged.
+   */
   private withUsageLimitResetsAt<
     T extends { message: string; codexErrorInfo?: CodexErrorInfo },
   >(error: T): T | (T & { resetsAt: number }) {
@@ -7728,6 +8655,11 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     return { ...error, resetsAt };
   }
 
+  // A turn whose terminal frame was read (`controlPhase`) stays active here
+  // until its transcript is finalized. The connection reads these to decide
+  // when it may suspend, evict or restart the shared worker, which would drop
+  // the transcript frames still waiting for admission. Only steering closes
+  // at the terminal read.
   hasActiveTurn(): boolean {
     return this.activeTurn !== null || this.pendingTurnStartGeneration !== null;
   }
@@ -7847,6 +8779,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         .ensureInitialized()
         .then((): CodexProcessRecoveryResult => ({ strategy: 'restarted' }));
     }
+    // An ephemeral thread died with its process and has no rollout to
+    // resume; the next turn starts a new thread and replays the transcript.
     if (active.hostOwnsAdmission || this.nativeHistory) {
       this.rejectActiveTurn(processError);
       return Promise.reject(processError);
@@ -7914,6 +8848,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           ...this.openedThreadSandboxFields(this.approvalMode),
           ...(active.startParams?.serviceTier
             ? {
+                // Recovery resume is lifecycle metadata; the continuation
+                // `turn/start` below replays the exact admitted tier.
                 serviceTier:
                   active.startParams.serviceTier === 'ultrafast'
                     ? 'default'
@@ -7979,6 +8915,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
             getStartupState: (serverName) =>
               this.mcpStartupStates.get(active.rootThreadId)?.get(serverName),
           });
+          // A long turn can outlive the catalog cache with no picker open.
+          // Refresh before the recovery fences and keep the original generation.
           if (active.beforeTurnSend) {
             await codexProviderHostPort().modelGatewayAndRouting.readCodexSpeedCatalog();
           }
@@ -8161,6 +9099,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     active.submissionId = undefined;
     active.clientUserMessageId = undefined;
     active.userMessageId = undefined;
+    // The continuation is a new running turn: a terminal frame read for the
+    // lost turn must not keep its steering closed.
     active.controlPhase = undefined;
     this.onSteeringEligibilityChanged?.();
     const continuationParams: AppServerRequestParams<'turn/start'> = {
@@ -8294,6 +9234,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         turn.turnId === turnId,
       );
       if (method === 'error' && terminal && rootFrame && turnId) {
+        // Tool ownership is scoped by the native tuple, so a fatal frame can
+        // abort that tool immediately even while turn identity is still
+        // awaiting the matching start response/notification.
         this.abortDynamicToolCalls(threadId ?? this.threadId, turnId);
       }
       if (terminal && rootFrame && turn && !turn.turnId && turnId) {
@@ -8338,6 +9281,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         const codexErrorInfo = error
           ? parseCodexErrorInfo(error.codexErrorInfo)
           : undefined;
+        // Held evidence belongs to one native turn: a recovery continuation
+        // reuses this state, and the lost turn's error must not mask its own.
         if (
           turn.fatalRootError?.threadId !== turn.rootThreadId ||
           turn.fatalRootError.turnId !== turn.turnId
@@ -8354,6 +9299,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           turn.controlPhase = 'failed';
           this.onSteeringEligibilityChanged?.();
         }
+        // The error is provisional control evidence only. The matching
+        // turn/completed frame is the sole owner of terminal settlement and
+        // the public turn.failed event.
         return;
       }
       if (retrying) {
@@ -8383,6 +9331,10 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
             )?.settled === true
           : false;
       if (terminal && exactRootTurn && turn && !knownSettledRoot) {
+        // Control state and steering close now, even though accepted transcript
+        // deltas may not yet have reached this reducer. Keep the item buffer
+        // alive until that drain, then finalize content/terminal receipts in
+        // order. The control frame is never retained in an admission lane.
         const terminalStatus = completedTurn
           ? readString(completedTurn, 'status')
           : undefined;
@@ -8404,6 +9356,9 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
         return;
       }
       if (transcriptDrain) {
+        // Only a root frame belongs to the turn active when it was read. A
+        // subagent's completion is still delivered after the drain when the
+        // root turn has been finalized meanwhile, as it was in the lane.
         const rootTurn = rootFrame ? turn : null;
         return transcriptDrain.then(() => {
           if (this.disposed || (rootTurn && this.activeTurn !== rootTurn))
@@ -8467,6 +9422,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       }
       this.handleNotification(method, notification);
     } catch (error) {
+      // Preserve the synchronous reducer failure while observing admissions
+      // emitted earlier in the same notification.
       void Promise.allSettled(admissions);
       throw error;
     } finally {

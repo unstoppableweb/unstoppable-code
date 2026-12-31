@@ -7,6 +7,7 @@ export interface AgentCardOpenChatActionProps {
   readonly onOpenChat: () => void;
 }
 
+/** Opens the subagent chat from an expanded agent card's details. */
 export function AgentCardOpenChatAction({
   onOpenChat,
 }: AgentCardOpenChatActionProps): JSX.Element {

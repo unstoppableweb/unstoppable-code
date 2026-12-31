@@ -9,6 +9,7 @@ import { canNavigateToWorktreeFromSidebarItems } from '@/lib/worktreeNavigation'
 import type { NavigationPage } from '@/stores/navigationStore';
 import '@/stores/terminalActivityStore';
 
+/** Desktop notification metadata and click navigation for shared completion notices. */
 export function useTerminalCompletionToasts(
   navigateToPage: (page: NavigationPage) => void,
 ): void {

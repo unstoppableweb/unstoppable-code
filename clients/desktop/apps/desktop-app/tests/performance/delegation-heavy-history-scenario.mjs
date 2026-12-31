@@ -1,3 +1,5 @@
+// `delegation-heavy-history` (CAN-7166): startup and scope open with about
+// 1 GiB of delegation records in 17 worktree scopes, one near 500 MiB.
 import { expect } from '@playwright/test';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -65,6 +67,7 @@ function seededTab(id, title, worktreeId) {
   };
 }
 
+/** Keep the largest scope outside the default worktree. */
 function scopeStorageKeys(count, defaultStorageKey) {
   const ids = [];
   for (let index = 1; index < count; index += 1)
@@ -75,6 +78,7 @@ function scopeStorageKeys(count, defaultStorageKey) {
 
 const SCOPE_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
+/** Read the worktree manifest version, 1 if absent, or null if unreadable. */
 export function chatStoreFormat(userDataDir, projectId, worktreeId) {
   if (!SCOPE_ID_PATTERN.test(projectId) || !SCOPE_ID_PATTERN.test(worktreeId))
     throw new Error('Delegation history scope ids must be plain ids');
@@ -140,6 +144,8 @@ export async function prepareDelegationHeavyHistory(
   const defaultCheckout = seed.workspaces[0]?.worktreePath;
   if (!defaultCheckout)
     throw new Error('Delegation history has no default worktree checkout');
+  // The seeded legacy worktree row keeps the checkout name as its storage
+  // key. Its derived UUID is the renderer's navigation id.
   const defaultWorktreeStorageKey = path.basename(defaultCheckout);
   const scopeCount = options.scopeSizesMiB.length;
   const seeded = helpers.seedPreexistingWorktrees(
@@ -168,6 +174,7 @@ export async function prepareDelegationHeavyHistory(
   );
   const largest = manifest.scopes[largestIndex];
   const largestWorktreeId = scopes[largestIndex].worktreeId;
+  // Model a prior complete repair pass with records older than its cutoff.
   const cutoffMs = Date.now() - 60_000;
   installDelegationHeavyHistory(
     template,
@@ -191,6 +198,8 @@ export async function prepareDelegationHeavyHistory(
     runGeneration: 1,
     limit: 1,
   };
+  // The largest scope shows every root in the picker. Other format-4 scopes
+  // need a parent tab for each stream. The default chat carries the ready marker.
   for (const scope of manifest.scopes) {
     const { scopeIndex, projectId, worktreeId } = scope;
     const streamParents = plan[scopeIndex].records
@@ -246,6 +255,7 @@ export async function prepareDelegationHeavyHistory(
     options,
     manifest: { ...manifest, scopes: manifest.scopes.map(withoutFiles) },
     largest: withoutFiles(largest),
+    // Discovery admits a scope only when it holds a version 3 record.
     expectedDiscovered: manifest.scopes.filter((scope) => scope.versions.v3 > 0)
       .length,
     totalBytes: manifest.scopes.reduce((sum, scope) => sum + scope.bytes, 0),
@@ -259,12 +269,16 @@ function readRepairSummary(userDataDir) {
   const log = readFileSync(logPath, 'utf8');
   const start = log.indexOf(REPAIR_COMPLETED_LINE);
   if (start < 0) return null;
+  // The logger can print the summary object over several lines; read it to
+  // its closing brace, and keep polling until that brace is written.
   const end = log.indexOf('}', start);
   if (end < 0) return null;
   const lineStart = log.lastIndexOf('\n', start) + 1;
   const timestamp = REPAIR_LOG_PREFIX.exec(log.slice(lineStart, start));
   if (!timestamp)
     throw new Error('Startup repair completion has no log timestamp');
+  // launchCanopy sets TZ=UTC for main. electron-log formats the producer
+  // timestamp before the async sink writes the line.
   const isoTimestamp = `${timestamp[1]}T${timestamp[2]}Z`;
   const completedAtEpochMs = Date.parse(isoTimestamp);
   if (
@@ -292,6 +306,7 @@ async function withTimeout(promise, remainingMs, message, signal) {
   let timer;
   let onAbort;
   try {
+    // The race handles a late rejection from evaluate even if the timer wins.
     return await Promise.race([
       new Promise((_, reject) => {
         onAbort = () => reject(signal.reason);
@@ -320,6 +335,7 @@ export function startDelegationHistoryRepairCapture(
     rssSampler,
     signal: controller.signal,
   });
+  // Shell or launch setup can fail before the scenario awaits the capture.
   void result.catch(() => {});
   return {
     result,
@@ -331,6 +347,10 @@ export function startDelegationHistoryRepairCapture(
   };
 }
 
+/**
+ * Poll without IPC until completion, then take the final OS RSS and Browser
+ * metrics under the same deadline as the polls.
+ */
 export async function waitForRepairSummary(
   userDataDir,
   electronApp,
@@ -473,6 +493,8 @@ export async function verifyDelegationHistoryChildStream({
 }
 
 const SCENARIO = 'delegation-heavy-history';
+// innerText keeps a line break between the row's title and its detail line;
+// textContent would join a title's digits to the count.
 const ROOT_COUNT_TEXT = /(?:^|\s)(\d+) subagents?\b/m;
 
 function visibleChatPanel(page) {
@@ -485,6 +507,7 @@ async function waitForReadyMarker(page, worktreeId) {
   ).toBeVisible({ timeout: ROOTS_TIMEOUT_MS });
 }
 
+/** Read root IDs and counts, or return undefined while a count is pending. */
 async function rootRows(page) {
   const rows = page
     .getByTestId('subagents-root-menu')
@@ -566,6 +589,7 @@ export function assertTypingBurst(tasks, kind) {
 
 const kibToMib = (value) => (Number.isFinite(value) ? value / 1024 : null);
 
+/** Exclude a journey that ended on a paint timeout from comparison. */
 export function incompleteJourneyError(error) {
   if (!(error instanceof Error) || error.name !== 'RendererPaintTimeoutError')
     return error;
@@ -604,6 +628,7 @@ async function runJourney(context, helpers) {
   );
   await context.startRecurringProbes?.();
 
+  // The first Subagents roots read runs with a cold app cache.
   const worktreeId = fixture.largestWorktreeId;
   await helpers.recordTask(
     tasks,
@@ -706,6 +731,7 @@ async function runJourney(context, helpers) {
       'managed-delegation actor start',
       'typing during startup repair',
     ],
+    // The fixture copy warms the OS page cache. The app's roots cache is cold.
     caveats: {
       osPageCache:
         'warm: the fixture copy leaves the record files in the page cache',

@@ -1,3 +1,17 @@
+/**
+ * Anonymous Bot usage events (CAN-10679): how many Bots people make, what
+ * they pin and which trigger kinds they use, so Bots can be counted and
+ * joined to project scope on the server. Sent only through the desktop's
+ * PostHog pipeline and only while Usage analytics is on.
+ *
+ * Privacy contract: every event carries exactly the keys in
+ * `BOT_USAGE_EVENT_KEYS`, built by `botUsageProperties` from ids, enums,
+ * counts and timestamps. Never a Bot's name, description, instructions,
+ * glyph, chats, memory, trigger configuration or a path. Project ids can be
+ * slugs of a project's name, so only their SHA-256 hashes leave.
+ *
+ * Electron-free: the host (`bot-usage-events-host.ts`) supplies every read.
+ */
 import { createHash } from 'node:crypto';
 import type { DesktopInstrumentationContext } from '@canopy/desktop-instrumentation';
 import type {
@@ -52,6 +66,7 @@ export const BOT_USAGE_EVENT_KEYS = {
 export type BotUsageEvent = keyof typeof BOT_USAGE_EVENT_KEYS;
 type BotUsagePropertyKey = (typeof BOT_USAGE_EVENT_KEYS)[BotUsageEvent][number];
 
+/** Trigger kinds the events may name; slack and schedule are not stored as triggers yet. */
 type BotUsageTriggerKind =
   | 'slack'
   | 'linear'
@@ -66,11 +81,13 @@ const SHARE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const ORGANIZATION_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/** What is known about a Bot's owner scope; see `botScopeFacts`. */
 interface BotScopeFacts {
   readonly kind: 'personal' | 'organization' | 'unknown';
   readonly organizationId: string | null;
 }
 
+/** The per-Bot settings facts the inventory reads. */
 export interface BotUsageSettingsFacts {
   readonly triggers: BotTriggerSettings;
   readonly createdFromTemplate: { readonly id: string } | null;
@@ -82,6 +99,7 @@ export interface BotUsageSettingsFacts {
 }
 
 interface BotUsageFacts {
+  /** `botId` is checked with `isBotId` before anything is sent. */
   readonly record: {
     readonly botId: string;
     readonly kind: BotRecord['kind'];
@@ -110,6 +128,11 @@ function storedTriggerKinds(
   );
 }
 
+/**
+ * The one property builder: each event gets exactly its listed keys, values
+ * only from ids, enums, counts and timestamps. `null` for an invalid Bot id
+ * (nothing is sent).
+ */
 export function botUsageProperties(
   event: BotUsageEvent,
   facts: BotUsageFacts,
@@ -162,11 +185,15 @@ export interface BotUsageEventsDependencies {
     event: BotUsageEvent,
     properties: DesktopInstrumentationContext,
   ) => void;
+  /** Usage analytics and the capture flag are both on. */
   readonly captureEnabled: () => boolean;
   readonly botsEnabled: () => boolean;
+  /** Every registry row, tombstones included; `null` while unreadable. */
   readonly readRegistry: () => Promise<readonly BotRecord[] | null>;
+  /** Throws when the Bot's settings can't be read. */
   readonly readSettings: (botId: string) => Promise<BotUsageSettingsFacts>;
   readonly workspaceContext: () => WorkspaceContext | undefined;
+  /** `read` throws on an I/O failure; `write` throws when it didn't land. */
   readonly dayStore: {
     readonly read: () => Promise<BotUsageDayRead>;
     readonly write: (day: string) => Promise<void>;
@@ -183,10 +210,15 @@ interface BaselineEntry {
 }
 
 export interface BotUsageEvents {
+  /** The next registry run records a baseline only (start, capture turned on). */
   rebaseline(): Promise<void>;
+  /** Capture turned off: forget everything seen. */
   clear(): void;
+  /** A registry change: report what changed since the baseline. */
   reconcile(): Promise<void>;
+  /** Sends the inventory unless it already went today (UTC). */
   maybeSendInventory(): Promise<void>;
+  /** Wraps one trigger save and reports a source added or removed. */
   observeTriggerSave(
     botId: string,
     change: BotTriggerChange,
@@ -209,6 +241,7 @@ function utcDay(time: number): string | null {
     : null;
 }
 
+/** A change's own source, and whether it can add or remove it. */
 function changeEffect(
   change: BotTriggerChange,
 ): { readonly source: BotUsageTriggerKind; readonly adds: boolean } | null {
@@ -225,6 +258,7 @@ function changeEffect(
   }
 }
 
+/** Runs `pass` once at a time; a call during a run schedules one more. */
 function singleFlight(pass: () => Promise<void>): () => Promise<void> {
   let running: Promise<void> | undefined;
   let again = false;
@@ -240,6 +274,7 @@ function singleFlight(pass: () => Promise<void>): () => Promise<void> {
           await pass().catch(() => undefined);
         } while (again);
       } finally {
+        // Cleared in the same turn as the last check, so no call is lost.
         running = undefined;
       }
     })();
@@ -259,9 +294,16 @@ export function createBotUsageEvents(
     if (properties === null) return;
     try {
       deps.capture(event, properties);
-    } catch {}
+    } catch {
+      // Telemetry never affects Bots.
+    }
   }
 
+  /**
+   * The one scope seam. Today only a Bot seen created live takes the
+   * selected workspace context; the Bot scope slice reads the stored owner
+   * scope here instead.
+   */
   function botScopeFacts(moment: 'create' | 'inventory'): BotScopeFacts {
     const context = moment === 'create' ? deps.workspaceContext() : undefined;
     if (context?.kind === 'personal')
@@ -325,10 +367,12 @@ export function createBotUsageEvents(
       return;
     const records = await deps.readRegistry();
     if (records === null) return;
+    // At most once a day: the day is stored before anything is sent.
     await deps.dayStore.write(today);
     for (const record of records) {
       if (record.deletedAt !== null || record.archive !== undefined) continue;
       const settings = await deps.readSettings(record.botId).catch(() => null);
+      // A save that finished meanwhile knows better than this read.
       if (settings !== null && !triggerSets.has(record.botId))
         triggerSets.set(record.botId, storedTriggerKinds(settings.triggers));
       send('bots:inventory_send', {
@@ -375,6 +419,8 @@ export function createBotUsageEvents(
         triggerSets.delete(botId);
         return result;
       }
+      // The set as of the latest finished save, so two overlapping saves of
+      // one source report it once.
       const known = triggerSets.get(botId);
       const after = storedTriggerKinds(result.triggers);
       triggerSets.set(botId, after);
@@ -396,6 +442,7 @@ export function createBotUsageEvents(
 
 let active: BotUsageEvents | undefined;
 
+/** The host's running instance; `undefined` to stop (only if still `owner`). */
 export function setActiveBotUsageEvents(
   next: BotUsageEvents | undefined,
   owner?: BotUsageEvents,
@@ -404,6 +451,7 @@ export function setActiveBotUsageEvents(
     active = next;
 }
 
+/** One trigger save, reported as a source added or removed when it is one. */
 export function observeBotTriggerSave(
   botId: string,
   change: BotTriggerChange,

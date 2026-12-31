@@ -1,3 +1,13 @@
+/**
+ * CAN-10162 R5: the toast for a workflow run a Bot's mode stopped. It is a
+ * warning, not an error: nothing failed, a step needs approval a background
+ * run can't ask for. It names the workflow and the Bot, opens the Bot's mode
+ * from its action, and opens the run from the card, where Try again runs
+ * the stopped step and the ones after it once the mode allows them (steps
+ * that already ran are kept, never run twice). One cause is one toast: a
+ * schedule that fires again under the same mode updates the count on the
+ * same card and raises no second native banner.
+ */
 import type { BotModeStepBlock } from '@canopy/protocol/bots/bot-mode-step-block';
 import type { ExecutionEvent } from '@canopy/execution-engine/types/pipeline';
 import {
@@ -10,11 +20,13 @@ import { addToast, type ToastMeta } from '@/stores/toastStore';
 import { botNameForId } from '@/stores/chat/bot-chat-names';
 import { requestBotModeReview } from '@/lib/bots/bot-mode-review';
 
+/** Every grouped warning of one workflow in one place starts with this. */
 export function botModeBlockToastPrefix(event: ExecutionEvent): string {
   const { state } = event;
   return `bot-mode-block:${state.project_id ?? ''}/${state.worktree_id ?? ''}/${state.pipeline_id}\u0000`;
 }
 
+/** One cause: the workflow, the Bot, its mode and why. */
 export function botModeBlockToastKey(
   event: ExecutionEvent,
   block: BotModeStepBlock,
@@ -22,12 +34,14 @@ export function botModeBlockToastKey(
   return `${botModeBlockToastPrefix(event)}${block.botId ?? ''}\u0000${block.mode ?? ''}\u0000${block.reason}`;
 }
 
+/** Whether a step ran before the stop, so the run "couldn't finish". */
 function startedBeforeBlock(event: ExecutionEvent): boolean {
   return Object.values(event.state.jobs).some((job) =>
     Object.values(job.steps).some((step) => step.status === 'success'),
   );
 }
 
+/** The gate's own text, kept for Copy details: never on the card. */
 function blockDetails(event: ExecutionEvent): string {
   const lines: string[] = [];
   for (const [jobId, job] of Object.entries(event.state.jobs))
@@ -37,6 +51,7 @@ function blockDetails(event: ExecutionEvent): string {
   return lines.join('\n');
 }
 
+/** ` since 9:00 AM`, with the date once the first stop isn't today. */
 function sinceLabel(since: string): string {
   const at = new Date(since);
   if (Number.isNaN(at.getTime())) return '';
@@ -79,6 +94,7 @@ export function addBotModeBlockToast({
       ? `Stopped ${String(count)} times${sinceLabel(since)}.`
       : undefined;
   const { botId } = block;
+  // A finished run's toast is a completion; this one waits on the person.
   const rest: ToastMeta = { ...meta };
   delete rest.agentCompletion;
   addToast(
@@ -91,8 +107,10 @@ export function addBotModeBlockToast({
       ...rest,
       key,
       title: botModeBlockTitle(block),
+      // The message names the person's Bot and workflow.
       blockMessageFromReplay: true,
       ...(repeats === undefined ? {} : { messageContext: repeats }),
+      // The gate's own text, for Copy details; the run shows the reason.
       copyDetails: `${botModeBlockReason({ botName, block })}\n\n${blockDetails(event)}`,
       ...(botId !== null && botModeBlockCanReview(block)
         ? {
@@ -104,6 +122,7 @@ export function addBotModeBlockToast({
             },
           }
         : {}),
+      // A repeat updates the card; only the first raises a native banner.
       ...(count > 1 ? { suppressOsNotification: true } : {}),
     },
   );

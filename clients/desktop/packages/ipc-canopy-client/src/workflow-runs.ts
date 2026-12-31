@@ -1,3 +1,10 @@
+/**
+ * A chat's workflow run over `activity:read-chat-workflow-run` (CAN-9286),
+ * for a controller that reads it from the computer the run is on. The
+ * request carries only the chat's ids and the run id; the computer finds the
+ * run in that chat's own launch receipt. The reply is validated against the
+ * same schema a paired desktop uses. Reads resolve and never reject.
+ */
 import {
   createKeyedReads,
   type ChatWorkflowAgentTranscriptRead,
@@ -19,10 +26,20 @@ import { anyReply } from './decoders';
 
 const UNSUPPORTED: ChatWorkflowRunRead = { kind: 'unsupported' };
 
+/**
+ * A run or agent transcript read the computer hasn't answered by then fails,
+ * and its request leaves the transport's queue (CAN-9494).
+ */
 export const WORKFLOW_RUN_READ_TIMEOUT_MS = 20_000;
 
 const BUSY = Symbol('busy');
 
+/**
+ * One call per identical request until that call has ended: a read made
+ * while an earlier one is still out on the computer, after timing out here,
+ * fails unsent rather than queueing behind it. A transport without
+ * deadlines keeps no key and invokes as before (CAN-9494 K15).
+ */
 async function timedInvoke(
   channels: ChannelClient,
   reads: KeyedReads<unknown>,
@@ -47,6 +64,7 @@ async function timedInvoke(
   return reply;
 }
 
+/** The channel was refused: by this controller's list or by the host. */
 function isRefused(error: unknown): boolean {
   if (typeof error !== 'object' || error === null || !('code' in error))
     return false;
@@ -56,6 +74,11 @@ function isRefused(error: unknown): boolean {
   );
 }
 
+/**
+ * A workflow agent's transcript as the computer sent it: lines of text only.
+ * Anything else is not a transcript, so the read fails closed and the card
+ * keeps the agent's result preview.
+ */
 function transcriptLines(reply: unknown): readonly string[] | null {
   if (typeof reply !== 'object' || reply === null || !('lines' in reply))
     return null;
@@ -68,7 +91,9 @@ function transcriptLines(reply: unknown): readonly string[] | null {
 
 export function createChannelWorkflowRunClient(
   channels: ChannelClient,
+  /** Whether the computer's open session announced the read, at call time. */
   supported: () => boolean,
+  /** Whether it also announced the agent transcript read, at call time. */
   agentsSupported?: () => boolean,
 ): ChatWorkflowRunClient {
   const reads = createKeyedReads<unknown>();

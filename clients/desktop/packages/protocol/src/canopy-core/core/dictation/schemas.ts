@@ -1,5 +1,12 @@
 import { z } from 'zod';
 
+/**
+ * `core.dictation.*`: the speech model a host's dictation helper needs. The
+ * host downloads it on first use, verifies every file and installs it per
+ * user. No host path crosses this wire.
+ */
+
+/** A model id names one model version, such as `moonshine-medium-streaming-en-quantized_26_11_02`. */
 export const DictationModelIdSchema = z
   .string()
   .regex(/^[a-z0-9][a-z0-9._-]{0,127}$/);
@@ -17,14 +24,25 @@ export type DictationModelArchitecture = z.output<
 
 export const DictationModelSchema = z.strictObject({
   id: DictationModelIdSchema,
+  /** The model's name as settings show it, such as `English (medium)`. */
   displayName: z.string().min(1).max(128),
   architecture: DictationModelArchitectureSchema,
+  /** BCP 47 language tag. */
   language: z.string().min(2).max(35),
+  /** The download size: the sum of every file's size. */
   sizeBytes: z.number().int().min(0),
+  /** SPDX identifier of the model's license, such as `MIT`. */
   license: z.string().min(1).max(64),
 });
 export type DictationModel = z.output<typeof DictationModelSchema>;
 
+/**
+ * `unsupported`: this host has no dictation model to manage (a host
+ * without dictation, with voice features off). `notInstalled`: nothing usable is on disk.
+ * `downloading` and `verifying` report progress. `installed`: a verified copy
+ * of this model is on disk. `failed`: the last install failed; `failure` says
+ * why.
+ */
 export const DICTATION_MODEL_STATES = [
   'unsupported',
   'notInstalled',
@@ -36,6 +54,12 @@ export const DICTATION_MODEL_STATES = [
 export const DictationModelStateSchema = z.enum(DICTATION_MODEL_STATES);
 export type DictationModelState = z.output<typeof DictationModelStateSchema>;
 
+/**
+ * `sourceUnavailable`: this build has no download location. `network`: a
+ * request failed or ended early. `checksum`: a file didn't match its pinned
+ * sha256. `storage`: writing or moving files failed. A download someone
+ * cancels or removes is not a failure.
+ */
 export const DICTATION_MODEL_FAILURE_CODES = [
   'sourceUnavailable',
   'network',
@@ -57,47 +81,35 @@ export const DictationModelProgressSchema = z.strictObject({
 
 export const DictationModelStatusSchema = z.strictObject({
   state: DictationModelStateSchema,
+  /** The model this build uses; null when `unsupported`. */
   model: DictationModelSchema.nullable(),
+  /** While `downloading` or `verifying`; null otherwise. */
   progress: DictationModelProgressSchema.nullable(),
+  /** The last failure while `failed`; null otherwise. */
   failure: DictationModelFailureSchema.nullable(),
+  /** Whether this build has a download location for the model. */
   sourceConfigured: z.boolean(),
+  /**
+   * Whether model files other than this model's verified install are on
+   * disk: an older model this version replaces, or a partial download of
+   * this model or another. Removing the model deletes them.
+   */
   extraFilesStored: z.boolean(),
+  /** Counts every change to the status. */
   revision: z.number().int().min(0),
 });
 export type DictationModelStatus = z.output<typeof DictationModelStatusSchema>;
 
 export const DictationModelStatusGetParamsSchema = z.strictObject({});
 
-export const SpeechModelProxyHopSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('direct') }),
-  z.strictObject({
-    kind: z.enum(['http', 'https', 'socks4', 'socks5']),
-    host: z
-      .string()
-      .min(1)
-      .max(255)
-      .regex(/^[A-Za-z0-9._:-]+$/),
-    port: z.number().int().min(1).max(65_535),
-  }),
-]);
-export type SpeechModelProxyHop = z.output<typeof SpeechModelProxyHopSchema>;
-
-export const SpeechModelProxySchema = z.strictObject({
-  origin: z
-    .string()
-    .max(512)
-    .regex(/^https?:\/\/[^\s/@]+$/),
-  hops: z.array(SpeechModelProxyHopSchema).max(16),
-});
-export type SpeechModelProxy = z.output<typeof SpeechModelProxySchema>;
-
-export const SpeechModelProxiesSchema = z.array(SpeechModelProxySchema).max(8);
-
-export const SPEECH_MODEL_PROXY_REVISION = 2;
-
+/**
+ * `user`: someone asked for the model; it downloads unless it's installed or
+ * already downloading. `launch`: the host started with dictation on; it
+ * downloads only to replace an older installed model, so first use still
+ * waits for someone to ask.
+ */
 export const DictationModelInstallParamsSchema = z.strictObject({
   trigger: z.enum(['user', 'launch']),
-  proxies: SpeechModelProxiesSchema.optional(),
 });
 export type DictationModelInstallParams = z.output<
   typeof DictationModelInstallParamsSchema
@@ -106,5 +118,3 @@ export type DictationModelInstallParams = z.output<
 export const DictationModelInstallCancelParamsSchema = z.strictObject({});
 
 export const DictationModelRemoveParamsSchema = z.strictObject({});
-
-export const DictationModelRetiredRemoveParamsSchema = z.strictObject({});

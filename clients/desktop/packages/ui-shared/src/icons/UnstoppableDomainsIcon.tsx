@@ -5,6 +5,16 @@ interface UnstoppableDomainsIconProps {
   tone?: 'brand' | 'mono';
 }
 
+/**
+ * Unstoppable Domains logo mark (the "U" glyph only, without the wordmark) for
+ * account-provider identity display. Legacy UD remains backend-compatible but
+ * is omitted from the hosted chooser. Mirrors the shape of
+ * {@link GoogleIcon} / {@link GitHubIcon}: a square, `size`-scaled SVG with
+ * `aria-hidden` (the adjacent label supplies the accessible name). The default
+ * brand tone keeps official colors; mono follows the surrounding foreground.
+ * The full lockup lives in the desktop renderer's
+ * `UnstoppableDomainsWordmark`; here we only need the compact mark.
+ */
 export function UnstoppableDomainsIcon({
   size = 18,
   tone = 'brand',

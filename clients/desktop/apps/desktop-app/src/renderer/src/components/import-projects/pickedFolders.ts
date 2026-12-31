@@ -1,5 +1,15 @@
 import type { ExternalProjectCandidate } from '@canopy/desktop-shared/types';
 
+/**
+ * Selection and summary rules for folders the user picked and the
+ * repositories discovered inside them (CAN-5487). Shared by the first-run
+ * page and the Settings import panel so both apply one policy.
+ *
+ * A picked plain folder and a repository found inside it cannot both be
+ * imported: selecting one removes the other. Relationships come from every
+ * `parentCandidateIds` entry, not only the parent a row is grouped under.
+ */
+
 export const PLAIN_FOLDER_DETAIL = 'Plain folder';
 export const CODE_REPOSITORY_DETAIL = 'Code repository';
 export const INCOMPLETE_SCAN_NOTE =
@@ -7,20 +17,25 @@ export const INCOMPLETE_SCAN_NOTE =
 export const CAPPED_SCAN_NOTE =
   'Choose a repository folder directly to import one that is not listed';
 
+/** The user chose this folder in the folder picker. */
 export function isDirectPick(candidate: ExternalProjectCandidate): boolean {
   return candidate.surfaces.includes('custom-folder');
 }
 
+/** Picked directly, or discovered inside a picked folder. */
 export function isPickerCandidate(
   candidate: ExternalProjectCandidate,
 ): boolean {
   return (
     isDirectPick(candidate) ||
     candidate.surfaces.includes('nested-repository') ||
+    // Independently discovered provider rows beyond the nested listing cap
+    // still carry exact discovery relationships and appear in its summary.
     (candidate.parentCandidateIds?.length ?? 0) > 0
   );
 }
 
+/** A picked plain folder holding at least one confirmed repository. */
 export function isRepositoryParent(
   candidate: ExternalProjectCandidate,
 ): boolean {
@@ -30,6 +45,10 @@ export function isRepositoryParent(
   );
 }
 
+/**
+ * A picked plain folder whose scan did not finish or reported nothing; its
+ * count is a lower bound at best, so it never defaults to selected.
+ */
 export function isUncertainPickedFolder(
   candidate: ExternalProjectCandidate,
 ): boolean {
@@ -40,6 +59,7 @@ export function isUncertainPickedFolder(
   );
 }
 
+/** Whether defaults and `Select all` may include the candidate. */
 export function isBulkSelectable(candidate: ExternalProjectCandidate): boolean {
   return !isRepositoryParent(candidate) && !isUncertainPickedFolder(candidate);
 }
@@ -57,6 +77,7 @@ function isPathInside(child: string, parent: string): boolean {
   );
 }
 
+/** Candidates that cannot be imported together with `candidate`. */
 function conflictsWith(
   candidate: ExternalProjectCandidate,
   other: ExternalProjectCandidate,
@@ -64,6 +85,8 @@ function conflictsWith(
   if (candidate.id === other.id) return false;
   if (candidate.parentCandidateIds?.includes(other.id)) return true;
   if (other.parentCandidateIds?.includes(candidate.id)) return true;
+  // A direct repository pick can be below the supported scan depth, or come
+  // from an older host without relationships. Match import's containment rule.
   if (isDirectPick(candidate) || isDirectPick(other))
     return (
       isPathInside(candidate.rootPath, other.rootPath) ||
@@ -72,6 +95,7 @@ function conflictsWith(
   return false;
 }
 
+/** Ids of the listed candidates that cannot be selected with `id`. */
 export function conflictingIds(
   id: string,
   candidates: readonly ExternalProjectCandidate[],
@@ -83,6 +107,7 @@ export function conflictingIds(
     .map((other) => other.id);
 }
 
+/** Adds `id` and drops every selection that conflicts with it. */
 export function selectExclusive(
   current: ReadonlySet<string>,
   id: string,
@@ -94,6 +119,11 @@ export function selectExclusive(
   return next;
 }
 
+/**
+ * Keeps the selected ids that are still `eligible` in `candidates` and free
+ * of conflicts. Repositories win over the folders that hold them; overlapping
+ * folders keep the outermost.
+ */
 export function reconcileSelection(
   selected: Iterable<string>,
   candidates: readonly ExternalProjectCandidate[],
@@ -116,6 +146,7 @@ export function reconcileSelection(
   return new Set(kept.map((candidate) => candidate.id));
 }
 
+/** A submission must preserve the entire choice, never silently import a subset. */
 export function isCurrentSelection(
   selected: ReadonlySet<string>,
   candidates: readonly ExternalProjectCandidate[],
@@ -127,6 +158,7 @@ export function isCurrentSelection(
   );
 }
 
+/** The conflict-free set `Select all` turns on among `eligible` rows. */
 export function bulkSelection(
   eligible: readonly ExternalProjectCandidate[],
 ): Set<string> {
@@ -137,6 +169,10 @@ export function bulkSelection(
   );
 }
 
+/**
+ * Turns on the bulk set and drops current selections that conflict with it,
+ * such as a picked parent of a repository being added.
+ */
 export function selectAllExclusive(
   current: ReadonlySet<string>,
   bulk: ReadonlySet<string>,
@@ -157,6 +193,7 @@ export function selectAllExclusive(
 export interface PickedSummaryLine {
   readonly key: string;
   readonly lead: string;
+  /** A folder name, rendered with the replay mask. */
   readonly name: string | null;
   readonly tail: string;
 }
@@ -187,6 +224,12 @@ function omittedNote(omitted: readonly ExternalProjectCandidate[]): string {
   ].join(' · ');
 }
 
+/**
+ * What the picks in `candidates` found, from every picked folder before
+ * availability filtering: one line per folder holding repositories, then the
+ * remaining direct picks. `shown` holds the ids the surface renders. Returns
+ * `null` when nothing was picked.
+ */
 export function pickedSummary(
   candidates: readonly ExternalProjectCandidate[],
   shown: ReadonlySet<string>,
@@ -241,6 +284,7 @@ export function pickedSummary(
   return { lines, notes };
 }
 
+/** `Contains 3 code repositories`, for a picked folder's row in Settings. */
 export function containedRepositoriesLabel(
   candidate: ExternalProjectCandidate,
 ): string | null {
@@ -250,6 +294,10 @@ export function containedRepositoriesLabel(
   return `Contains ${scan.count}${scan.complete ? '' : ' or more'} ${word}`;
 }
 
+/**
+ * Whether a picked folder lists fewer repositories than it holds, counting
+ * related rows in every status.
+ */
 export function isCappedParent(
   candidate: ExternalProjectCandidate,
   candidates: readonly ExternalProjectCandidate[],
@@ -262,6 +310,12 @@ export function isCappedParent(
   return related < count;
 }
 
+/**
+ * First-run row order: each picked folder's repositories A–Z, then the folder
+ * itself, grouped by folder path; then every other row by recent activity.
+ * A repository under several picked folders shows once, under the first by
+ * path; one whose folders are all absent shows among the other rows.
+ */
 export function orderPickedGroups(
   rows: readonly ExternalProjectCandidate[],
   compareRest: (
@@ -273,6 +327,7 @@ export function orderPickedGroups(
     .filter(isRepositoryParent)
     .sort((a, b) => a.rootPath.localeCompare(b.rootPath));
   const parentIds = new Set(parents.map((parent) => parent.id));
+  // Parents are sorted by path, so the first match is the stable group.
   const groupOf = (row: ExternalProjectCandidate): string | null =>
     parents.find((parent) => row.parentCandidateIds?.includes(parent.id))?.id ??
     null;

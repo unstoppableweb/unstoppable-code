@@ -5,6 +5,14 @@ import type {
 } from '../script/canopy-json-port';
 import type { WorkspaceConfigFile } from './workspace-config-types';
 
+/*
+ * CAN-9910: whether a project's tracking still matches its source-controlled
+ * manifest (`canopy.json`), moved from Electron main lib/workspace-drift.ts.
+ * Pure over its inputs: the caller hands it the workspace config it already
+ * read and the ports that resolve paths and read the manifest, so the daemon
+ * and Electron main answer alike. It writes nothing and fetches nothing.
+ */
+
 export type WorkspaceDriftIssueCode =
   | 'missing-canopy-json'
   | 'invalid-canopy-json'
@@ -33,20 +41,27 @@ export interface WorkspaceDriftSummary {
   warningIssueCount: number;
 }
 
+/** The config fields drift reads. */
 export type WorkspaceDriftConfig = Pick<
   WorkspaceConfigFile,
   'type' | 'repoPath' | 'sourceRepoPath' | 'repos' | 'suppressedRepoIds'
 >;
 
 export interface WorkspaceDriftPorts {
+  /** The product name the issue messages use. */
   readonly productName: string;
   readonly workspaceDir: (workspaceId: string) => string;
+  /** The worktree's root checkout directory. */
   readonly worktreeRootDir: (workspaceId: string, worktreeId: string) => string;
+  /** A single-repo project's reference checkout, else the configured path. */
   readonly projectReferenceRepoPath: (repoPath: string) => Promise<string>;
+  /** A source-backed project's reference checkout, else the configured path. */
   readonly workspaceReferenceRepoPath: (
     sourceRepoPath: string,
   ) => Promise<string>;
+  /** The directory's config file candidates, primary name first. */
   readonly configFileCandidates: (dirPath: string) => readonly string[];
+  /** The first existing config file, parsed and validated. */
   readonly readConfigFile: (dirPath: string) => Promise<CanopyJsonReadVerdict>;
 }
 
@@ -56,6 +71,7 @@ function manifestRepos(file: CanopyJsonScriptsView): readonly ManifestRepo[] {
   return file.repos ?? [];
 }
 
+/** desktop-shared's hasManifestRepos: the key is present, even when empty. */
 function hasManifestRepos(file: CanopyJsonScriptsView): boolean {
   return Object.prototype.hasOwnProperty.call(file, 'repos');
 }
@@ -86,6 +102,7 @@ function primaryConfigPath(
   return primary;
 }
 
+/** The project's drift issues against the manifest it is tracked from. */
 export async function computeWorkspaceDriftIssues(
   config: WorkspaceDriftConfig,
   workspaceId: string,
@@ -93,6 +110,7 @@ export async function computeWorkspaceDriftIssues(
   ports: WorkspaceDriftPorts,
 ): Promise<WorkspaceDriftReport> {
   const { productName } = ports;
+  // Local combinations have no source-controlled root manifest to drift from.
   if (config.type === 'multi-repo' && !config.sourceRepoPath) {
     const targetRepoPath = worktreeId
       ? ports.worktreeRootDir(workspaceId, worktreeId)
@@ -110,6 +128,8 @@ export async function computeWorkspaceDriftIssues(
     ports,
   );
   const verdict = await ports.readConfigFile(targetRepoPath);
+  // The file read is the first that exists among the brand's names, so name
+  // that one; the primary name only when none exists yet.
   const targetCanopyJsonPath =
     verdict.kind !== 'missing' && verdict.path !== ''
       ? verdict.path
@@ -131,6 +151,7 @@ export async function computeWorkspaceDriftIssues(
     ]);
 
   if (verdict.kind === 'missing')
+    // Single-repo projects don't need the file, so its absence isn't an issue.
     return report(
       config.type === 'single-repo'
         ? []
@@ -214,6 +235,7 @@ export async function computeWorkspaceDriftIssues(
   return report(issues);
 }
 
+/** The counts the drift badge shows. */
 export function summarizeWorkspaceDrift(
   report: Pick<WorkspaceDriftReport, 'issues'>,
 ): WorkspaceDriftSummary {

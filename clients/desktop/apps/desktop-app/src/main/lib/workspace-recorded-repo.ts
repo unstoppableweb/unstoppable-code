@@ -5,6 +5,12 @@ import {
 import { getWorkspaceIndexRepository } from './sidebar-items';
 import { readWorkspaceConfig } from './workspace-persistence';
 
+/**
+ * The repository location a workspace record names: the workspace's own
+ * repository (a single-repo `repoPath`, a multi-repo `sourceRepoPath`) for an
+ * absent `repoId` or `WORKSPACE_ROOT_REPO_ID`, otherwise the multi-repo member
+ * with that id. `null` when the record names none.
+ */
 export function recordedRepositoryPath(
   config: WorkspaceConfigFile,
   repoId?: string,
@@ -23,6 +29,11 @@ export interface RecordedRepository {
   repoId?: string;
 }
 
+/**
+ * The first workspace record, in index order, that names exactly `repoPath`
+ * as a repository location; `null` for every other path, including another
+ * spelling of a recorded one.
+ */
 export async function findRecordedRepository(
   repoPath: string,
 ): Promise<RecordedRepository | null> {
@@ -30,11 +41,10 @@ export async function findRecordedRepository(
   const configs = await Promise.all(
     entries.map(async ({ id }) => ({
       workspaceId: id,
-      config: await readWorkspaceConfig(id).catch(() => null),
+      config: await readWorkspaceConfig(id),
     })),
   );
   for (const { workspaceId, config } of configs) {
-    if (config === null) continue;
     if (recordedRepositoryPath(config) === repoPath) return { workspaceId };
     if (config.type !== 'multi-repo') continue;
     const member = config.repos.find((repo) => repo.repoPath === repoPath);

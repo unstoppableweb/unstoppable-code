@@ -5,6 +5,22 @@ import type {
 import { uniqueLiveShareEntries } from '@canopy/protocol/live-share';
 import { redactSecrets } from '@canopy/protocol/secret-redaction';
 
+/**
+ * The viewer projection of transcript rows (CAN-10120, D6). A viewer sees
+ * what the owner's chat shows, with these differences:
+ * - a hidden row (host-only orchestration input) is never sent;
+ * - a row carries exactly `id`, `role`, `blocks` and `timestamp`, so send
+ *   context, attachment paths, authorship internals and any field added
+ *   later stay on the host until they are reviewed in;
+ * - inside blocks, keys that hold send context, provider sessions, local
+ *   file locations or inline image bytes are dropped;
+ * - every other string runs through `redactSecrets` (keys, tokens, JWTs,
+ *   PEM blocks, emails, IP addresses, home folder names), on top of the
+ *   recorded-secret redaction the host transport applies with
+ *   `secretSafeView`.
+ */
+
+/** Keys whose values are identifiers or enums the renderer matches on. */
 const VERBATIM_KEYS: ReadonlySet<string> = new Set([
   'id',
   'type',
@@ -17,6 +33,7 @@ const VERBATIM_KEYS: ReadonlySet<string> = new Set([
   'kind',
 ]);
 
+/** Keys never sent to a viewer, wherever they appear. */
 const DROPPED_KEYS: ReadonlySet<string> = new Set([
   'hidden',
   'hiddenContext',
@@ -38,6 +55,12 @@ const DROPPED_KEYS: ReadonlySet<string> = new Set([
 
 const MAX_DEPTH = 64;
 
+/**
+ * Every string is redacted, except that an identifier key keeps a value
+ * redaction would change only when it has a strict id shape the renderer
+ * matches on: a UUID, or a tool or message id (`toolu_…`, `call_…`,
+ * `msg_…`). A token under an identifier key is still redacted.
+ */
 function redactVerbatimAware(value: string, key: string | null): string {
   const redacted = redactSecrets(value);
   if (redacted === value) return value;
@@ -64,6 +87,7 @@ function projectValue(
     return value.map((entry) => projectValue(entry, null, depth + 1));
   if (isRecord(value)) {
     const record = value;
+    // An image block keeps its place but not its bytes or host location.
     const isImage = record.type === 'image';
     const entries: [string, unknown][] = [];
     for (const [name, entry] of Object.entries(record)) {
@@ -71,17 +95,22 @@ function projectValue(
       if (isImage && (name === 'path' || name === 'data' || name === 'source'))
         continue;
       if (isImage && name === 'alt' && typeof entry !== 'string') continue;
+      // Keys are redacted too: tool input is model-written JSON.
       entries.push([redactSecrets(name), projectValue(entry, name, depth + 1)]);
     }
+    // The renderer's image block needs a path string; an empty one shows
+    // its place without reading anything.
     if (isImage) {
       entries.push(['path', '']);
       if (typeof record.alt !== 'string') entries.push(['alt', '']);
     }
+    // Own properties only (a `__proto__` key stays a key), each unique.
     return Object.fromEntries(uniqueLiveShareEntries(entries));
   }
   return value;
 }
 
+/** A row as a viewer receives it, or null when it is hidden. */
 export function projectLiveShareMessage(
   message: unknown,
 ): LiveShareTranscriptMessage | null {
@@ -104,6 +133,7 @@ export function projectLiveShareMessage(
   };
 }
 
+/** The chat list a viewer sees: titles redacted, archived chats left out. */
 export function projectLiveShareChats(
   chats: readonly {
     chatId: string;

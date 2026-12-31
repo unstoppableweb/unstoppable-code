@@ -38,6 +38,7 @@ function mutationOutcome(
   const notices = item?.notices ?? [];
   if (result.success && result.errors.length === 0)
     return { ok: true, notices };
+  // The item went; only copies its Add linked stay (CAN-9832).
   const key = installedItemTargetKey(target);
   if (
     result.removed.some((each) => installedItemTargetKey(each) === key) &&
@@ -63,6 +64,13 @@ function mutationOutcome(
   };
 }
 
+/**
+ * Loads the host's installed-item snapshot, refetches on host change events,
+ * and refetches after mutations. Only the latest read may publish state, so a
+ * slow earlier read never overwrites a newer one. Mutation responses may
+ * arrive out of order, so their snapshots never replace authoritative reads.
+ * Pass `null` with a reason on hosts that cannot manage status.
+ */
 export function useInstalledItemStatuses(
   source: InstalledItemStatusSource | null,
   unsupportedReason = 'Status is unavailable here.',
@@ -75,6 +83,9 @@ export function useInstalledItemStatuses(
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  // The source whose read `state` and `pendingKeys` describe. The reset for a
+  // new source lands in an effect, so the render that swaps sources (another
+  // scope, computer or connection) would otherwise still show the old rows.
   const [stateSource, setStateSource] = useState(source);
   const currentRead = useRef<{
     readonly outcome: Promise<InstalledItemSnapshot | null>;
@@ -100,6 +111,9 @@ export function useInstalledItemStatuses(
     const read = { outcome, finish };
     const previous = currentRead.current;
     currentRead.current = read;
+    // Adopt the successor only if this read had not published yet. A read
+    // that already published keeps its outcome even if the reporter hasn't
+    // resumed by the time an independent refresh starts.
     previous?.finish(outcome);
     void (async (): Promise<void> => {
       try {
@@ -146,6 +160,7 @@ export function useInstalledItemStatuses(
     const unsubscribe = source.subscribe?.(refreshAndReport);
     return (): void => {
       activeSource.current = null;
+      // Invalidate in-flight reads for a source that is going away.
       const read = currentRead.current;
       currentRead.current = null;
       sourceGenerationRef.current += 1;
@@ -166,6 +181,7 @@ export function useInstalledItemStatuses(
         return { ok: false, message: unsupportedReason, notices: [] };
       const key = installedItemTargetKey(target);
       const generation = sourceGenerationRef.current;
+      // One mutation per item: a repeated click is ignored, not queued.
       if (pendingRef.current.has(key))
         return { ok: false, message: MUTATION_UNCONFIRMED, notices: [] };
       pendingRef.current.add(key);
@@ -186,6 +202,8 @@ export function useInstalledItemStatuses(
       } catch (error) {
         if (generation === sourceGenerationRef.current) startRead();
         else if (confirmStatus) return RETIRED_PICKER_OUTCOME;
+        // Fixed copy: a caught message can quote paths. The caught error
+        // stays on a non-enumerable `cause` for local debugging.
         const outcome: InstalledItemMutationOutcome = {
           ok: false,
           message: MUTATION_UNCONFIRMED,

@@ -24,6 +24,11 @@ function isVisibleInContext(
   );
 }
 
+/**
+ * Whether the worktree is the selected one and its surface is on screen: the
+ * main page is showing and Settings is closed. Worktree-scoped
+ * prompts check this so they never open over another worktree or page.
+ */
 export function isWorktreeSurfaceVisible(
   projectId: string,
   worktreeId: string,
@@ -42,6 +47,7 @@ export function isWorktreeSurfaceVisible(
   );
 }
 
+/** Reactive {@link isWorktreeSurfaceVisible}; false when no worktree is given. */
 export function useIsWorktreeSurfaceVisible(
   target: { projectId: string; worktreeId: string } | null,
 ): boolean {

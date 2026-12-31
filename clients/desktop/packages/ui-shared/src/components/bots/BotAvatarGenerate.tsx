@@ -13,6 +13,10 @@ import { FieldError, TextInput } from '../../primitives/Field';
 import { Notice } from '../../primitives/Notice';
 import { rasterizeAvatarSvg, sanitizeAvatarSvg } from './bot-avatar-svg';
 
+/**
+ * The host's avatar generation (CAN-9946): the model's SVG for a
+ * description, or why there is none. Aborting `signal` cancels it.
+ */
 export type BotAvatarGenerator = (
   description: string,
   signal: AbortSignal,
@@ -29,6 +33,11 @@ interface Attempt {
   readonly controller: AbortController;
 }
 
+/**
+ * The picker's Generate tab: describe, Generate, then Use or Try again. Only
+ * the current attempt's result shows; switching tabs or closing the picker
+ * cancels it. Errors are fixed copy that never repeats the description.
+ */
 export function BotAvatarGenerate({
   generate,
   onUse,
@@ -121,6 +130,7 @@ export function BotAvatarGenerate({
         ) : null}
       </div>
       <div className="flex justify-center">
+        {/* While running, the Generate button carries the loading state. */}
         <div
           className="size-32 overflow-hidden rounded-full bg-muted"
           data-testid="bot-avatar-generate-preview"

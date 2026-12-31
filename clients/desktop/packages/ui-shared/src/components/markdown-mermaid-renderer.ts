@@ -1,3 +1,4 @@
+/** Loaded only after a visible, settled Mermaid block requests a diagram. */
 import mermaid from 'mermaid';
 import DOMPurify from 'dompurify';
 import {
@@ -13,11 +14,14 @@ let renderQueue: Promise<unknown> = Promise.resolve();
 let pendingRenders = 0;
 let nextDiagramId = 0;
 
+/** Mermaid requires concrete hex colors; the application owns their values. */
 function tokenColor(
   element: HTMLElement,
   token: string,
   background?: string,
 ): string {
+  // Border/foreground tokens may be translucent. Composite onto the semantic
+  // surface before converting to hex, rather than accidentally making them opaque.
   const color = resolveTokenHex(element, token, background);
   if (color === null) throw new Error('Color conversion unavailable');
   return color;
@@ -42,6 +46,7 @@ export function sanitizeMermaidSvg(svg: string): string {
   const root = parsed.documentElement;
   if (root.localName !== 'svg' || parsed.querySelector('parsererror'))
     throw new Error('Invalid diagram output');
+  // The React wrapper provides one accessible image; avoid a second nested image.
   root.setAttribute('aria-hidden', 'true');
   root.setAttribute('focusable', 'false');
   const diagramWidth = Number(
@@ -73,6 +78,7 @@ export function sanitizeMermaidSvg(svg: string): string {
   return new XMLSerializer().serializeToString(root);
 }
 
+/** Serialize initialize+render together: Mermaid configuration is global. */
 export function renderMermaid(
   source: string,
   element: HTMLElement,
@@ -86,6 +92,7 @@ export function renderMermaid(
   const result = renderQueue
     .catch(() => undefined)
     .then(async (): Promise<string> => {
+      // Yield between layouts. This is scheduling, not interruption of sync work.
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       await document.fonts?.ready;
       if (!isCurrent()) throw new Error('Diagram no longer visible');

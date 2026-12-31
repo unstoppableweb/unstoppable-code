@@ -25,6 +25,7 @@ import {
   useShareRequestStore,
 } from '@/stores/shareRequestStore';
 
+/** Copy for the usage nudge; the Notice gallery quotes the same strings. */
 export const SKILL_SHARE_NUDGE_COPY = {
   title: (name: string): string => `You use ${name} often`,
   skillMessage: 'Share it so others can use it too.',
@@ -34,8 +35,11 @@ export const SKILL_SHARE_NUDGE_COPY = {
 } as const;
 
 type Evaluation =
+  /** Data, authentication or audience is not known yet: wait, keep pending. */
   | { status: 'unknown' }
+  /** Confirmed missing or unshareable. */
   | { status: 'ineligible' }
+  /** Confirmed already shared somewhere. */
   | { status: 'shared' }
   | { status: 'eligible'; displayName: string };
 
@@ -43,10 +47,23 @@ interface SkillShareNudgeBannerProps {
   projectId: string;
   worktreeId: string;
   chatId: string;
+  /** Hidden while a turn streams; a hidden banner is never reported shown. */
   streaming: boolean;
+  /** Whether this composer is actually on screen (not a background mount). */
   isComposerVisible: () => boolean;
 }
 
+/**
+ * Suggests sharing a skill or plugin the user keeps reaching for (CAN-3611).
+ *
+ * Main owns the count and the once-ever state; this producer only decides
+ * whether the chat's pending target can honestly be suggested right now, and
+ * offers it to the shared suggestion corner (CAN-4343) while its composer is
+ * on screen. It reports `shown` only once the corner really displays it, so a
+ * hidden, streaming, background, host-less or refused offer never spends the
+ * one suggestion. Unknown data keeps the target pending and is retried when
+ * the cache changes.
+ */
 export function SkillShareNudgeBanner({
   projectId,
   worktreeId,
@@ -68,6 +85,8 @@ export function SkillShareNudgeBanner({
   const hostAvailable = useShareHostAvailable();
   const data = useChatShareData(pending !== null, pending?.id);
 
+  // Read the chat's pending target, and re-read whenever main says it moved.
+  // Nudges are for skills the local runtime made.
   const { localExecution } = useScopeCapabilities({ projectId });
   useEffect(() => {
     if (localExecution !== true) return undefined;
@@ -126,6 +145,11 @@ export function SkillShareNudgeBanner({
     };
   }, [data, pending]);
 
+  /**
+   * Persists a resolution for exactly the pending target it was decided for.
+   * Each (pending id, resolution) is sent once; a failed write is retried
+   * later without touching what is on screen.
+   */
   const report = useCallback(
     (
       current: PendingSkillShareNudge,
@@ -150,6 +174,9 @@ export function SkillShareNudgeBanner({
   const visible =
     status === 'eligible' && hostAvailable && !streaming && !locallySettled;
 
+  // Confirmed outcomes that need no banner. A target that was never shown is
+  // ineligible; one already on screen that turns out shared (from any entry
+  // point) is recorded as shared.
   useEffect(() => {
     if (!pending || locallySettled) return;
     if (status === 'shared') {
@@ -167,12 +194,17 @@ export function SkillShareNudgeBanner({
     }
   }, [locallySettled, pending, report, status]);
 
+  // Offer only while this composer is on screen. A composer mounted behind
+  // another page becomes visible without any of this producer's inputs
+  // changing, so the check runs after every render.
   const [composerShown, setComposerShown] = useState(false);
   useEffect(() => {
     const shown = visible && isComposerVisible();
     if (shown !== composerShown) setComposerShown(shown);
   });
 
+  // Only a completed share counts, whichever entry point it came from.
+  // Closing or cancelling the dialog leaves the banner in place.
   useEffect(() => {
     if (!pending) return;
     const key = shareTargetKey(pending.target);
@@ -196,6 +228,7 @@ export function SkillShareNudgeBanner({
     return null;
   return (
     <SkillShareNudgeOffer
+      // A new pending target is a new offer: callbacks never act on another.
       key={pending.id}
       pending={pending}
       displayName={evaluation.displayName}
@@ -216,6 +249,7 @@ interface SkillShareNudgeOfferProps {
   ) => void;
 }
 
+/** One pending target's corner card. */
 function SkillShareNudgeOffer({
   pending,
   displayName,
@@ -230,6 +264,8 @@ function SkillShareNudgeOffer({
     };
     return {
       suggestionId: 'skill-share',
+      // Data reloads and streaming can hide this target briefly after it
+      // showed; it comes back without spending a new cap window.
       itemKey: pending.id,
       presentable: true,
       card: {
@@ -248,6 +284,7 @@ function SkillShareNudgeOffer({
           label: SKILL_SHARE_NUDGE_COPY.action,
           testId: 'skill-share-nudge-banner-share',
           onClick: (event) => {
+            // The dialog opens in the document that shows the card.
             requestShare(pending.target, {
               source: 'usage_nudge',
               ownerDocument: event.currentTarget.ownerDocument,
@@ -266,6 +303,8 @@ function SkillShareNudgeOffer({
           onClick: dismiss,
         },
       },
+      // Not now settles this target; Don't show again also retires sharing
+      // suggestions for good through the shared dismissal.
       permanentDismiss: {
         testId: 'skill-share-nudge-banner-dismiss-forever',
         onDismissed: dismiss,

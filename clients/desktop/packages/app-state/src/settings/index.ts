@@ -1,3 +1,5 @@
+// Imported by path, not from the package barrel, so surfaces that never open
+// hosted settings do not carry this store.
 export {
   createSettingsStore,
   selectSettingsBootstrap,

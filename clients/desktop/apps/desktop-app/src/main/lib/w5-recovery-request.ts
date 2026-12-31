@@ -16,6 +16,7 @@ import { isErrnoException, isRecord } from './type-guards';
 
 const W5_RECOVERY_REQUEST_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const MAX_REQUEST_BYTES = 4096;
+// Covers status character bounds after JSON escaping; revisit if those bounds grow.
 const MAX_RESULT_BYTES = 4 * 1024 * 1024;
 export interface W5RecoveryRequest {
   readonly version: 1;
@@ -35,11 +36,20 @@ export const w5RecoveryRequestPath = (dataRoot: string): string =>
 export const w5RecoveryResultPath = (dataRoot: string): string =>
   join(dataRoot, 'runtime', 'w5-recovery-result.json');
 
+/**
+ * win32: the realpath the ordinary launch serves (deriveLocalAuthorityIdentity),
+ * so NTFS casing or short-name spellings of the configured root agree with it.
+ * A link in the configured path (junction, symlink) is followed on purpose, as
+ * that launch does; the checks below then refuse only a linked resolved root.
+ * POSIX unchanged; revisit once a Linux run can verify the POSIX change.
+ */
 export async function w5RecoveryDataRoot(configured: string): Promise<string> {
   if (hostPlatformOperatingSystem() !== 'win32') return configured;
+  // A missing or unreadable root keeps its spelling; the checks below refuse it.
   return realpath(resolve(configured)).catch(() => configured);
 }
 
+/** Verifies only; recovery must not repair linked or non-private runtime roots. */
 export async function requirePrivateW5RecoveryRuntime(
   dataRoot: string,
 ): Promise<void> {
@@ -95,9 +105,13 @@ async function privateBytes(
     observed.isSymbolicLink() ||
     observed.nlink !== 1 ||
     observed.size > max ||
+    // Windows reports regular files as 0o666; the ACL check below covers it.
     (!windows && (observed.mode & 0o077) !== 0)
   )
     refuse('runtime-unavailable');
+  // NTFS file IDs exceed Number precision, so Windows pins BigInt identity. It
+  // is pinned on both sides of the path-based ACL check, so a path replaced
+  // across that check is refused rather than read.
   const pinned: FileIdentity = windows
     ? await windowsIdentity(path, observed)
     : observed;
@@ -146,6 +160,7 @@ async function privateBytes(
   }
 }
 
+/** Single-use intent, deleted durably before any recovery can execute. */
 export async function consumeW5RecoveryRequest(
   dataRoot: string,
   now = Date.now(),
@@ -187,6 +202,8 @@ export async function consumeW5RecoveryRequest(
   return { version: 1, createdAt: value.createdAt };
 }
 
+// One full re-verify covers a descriptor replaced mid-read; a second
+// replacement (or a stable unverifiable file) refuses.
 const WINDOWS_DESCRIPTOR_READ_ATTEMPTS = 2;
 
 async function lstatOrNull(path: string): Promise<Stats | null> {
@@ -198,6 +215,7 @@ async function lstatOrNull(path: string): Promise<Stats | null> {
   }
 }
 
+/** Discovery only; never reads a token, leases, starts, or repairs a daemon. */
 export async function readW5RecoveryDescriptor(
   dataRoot: string,
 ): Promise<unknown> {
@@ -211,6 +229,9 @@ export async function readW5RecoveryDescriptor(
     try {
       bytes = await privateBytes(path, observed, 64 * 1024);
     } catch (error) {
+      // win32's extra identity rechecks widen the window in which a daemon's
+      // shutdown unlink lands mid-read; that is release, not a fault. A
+      // replacement goes through every check again on the next attempt.
       if (!windows) throw error;
       if ((await lstatOrNull(path).catch(() => observed)) === null) return null;
       if (attempt >= WINDOWS_DESCRIPTOR_READ_ATTEMPTS) throw error;

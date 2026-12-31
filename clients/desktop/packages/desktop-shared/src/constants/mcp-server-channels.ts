@@ -1,3 +1,7 @@
+// ---------------------------------------------------------------------------
+// MCP Server IPC channels
+// ---------------------------------------------------------------------------
+
 export const MCP_SERVER_CHANNELS = {
   LIST_ACCOUNT_CONNECTIONS: 'mcp-servers:list-account-connections',
   START_ACCOUNT: 'mcp-servers:start-account',

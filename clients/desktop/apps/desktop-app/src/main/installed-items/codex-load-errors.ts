@@ -1,13 +1,23 @@
-import * as path from 'node:path';
-import type { MarketplaceInfo } from '@canopy/execution-engine/types/plugins';
 import { isPathInside } from '../lib/path-safety';
 import { codexMarketplaceRootFromPath } from '../plugins/codex-marketplace-paths';
 
+/** A Codex marketplace the installed catalog reads Codex state for. */
 export interface TrackedCodexMarketplace {
+  /** The catalog's recorded Codex manifest path, when it has one. */
   readonly marketplacePath?: string | null;
+  /** The manifest path Codex reported for the matched listing, when loaded. */
   readonly listedPath?: string | null;
 }
 
+/**
+ * Whether a Codex load failure may belong to a marketplace the installed
+ * catalog depends on. A failure inside a tracked marketplace's root, or any
+ * failure while a tracked marketplace has no known root, leaves that
+ * marketplace's Codex state unknown. A failure in a Codex marketplace the
+ * catalog does not track (for example a broken entry in `config.toml` that
+ * Canopy never installed from) says nothing about tracked plugins, so it must
+ * not make every installed item's status unreadable.
+ */
 export function hasTrackedCodexLoadError(
   loadErrors: ReadonlyArray<{ readonly marketplacePath: string }>,
   tracked: readonly TrackedCodexMarketplace[],
@@ -18,6 +28,7 @@ export function hasTrackedCodexLoadError(
     const root = codexMarketplaceRootFromPath(
       marketplace.marketplacePath ?? marketplace.listedPath,
     );
+    // Unknown root: nothing can be ruled out for this marketplace.
     if (root === null) return true;
     roots.push(root);
   }
@@ -35,65 +46,11 @@ export function hasTrackedCodexLoadError(
   });
 }
 
-export const codexNameOf = ({
-  name,
-  providerStatus,
-}: MarketplaceInfo): string => providerStatus.codex.marketplaceName ?? name;
-
-function codexRootsOf({
-  installLocation,
-  sourceUrl,
-  providerStatus: { codex },
-}: MarketplaceInfo): string[] {
-  return [
-    codexMarketplaceRootFromPath(codex.marketplacePath),
-    codex.installLocation,
-    installLocation,
-    sourceUrl,
-  ].flatMap((root) =>
-    root && path.isAbsolute(root) ? [path.resolve(root)] : [],
-  );
-}
-
-function checkoutNameOf(root: string): string | undefined {
-  const parent = path.dirname(root);
-  return path.basename(parent) === 'marketplaces' &&
-    path.basename(path.dirname(parent)) === '.tmp'
-    ? path.basename(root)
-    : undefined;
-}
-
-export function mayBeLoadErrorOf(
-  marketplace: MarketplaceInfo,
-  failure: { readonly marketplacePath: string },
-  catalog: readonly MarketplaceInfo[],
-): boolean {
-  const found = codexMarketplaceRootFromPath(failure.marketplacePath);
-  if (found === null) return true;
-  const failed = path.resolve(found);
-  const checkout = checkoutNameOf(failed);
-  if (
-    checkout === codexNameOf(marketplace) ||
-    codexRootsOf(marketplace).some(
-      (root) =>
-        root === failed ||
-        isPathInside(root, failed) ||
-        isPathInside(failed, root),
-    )
-  )
-    return true;
-  if (
-    checkout !== undefined &&
-    marketplace.providerStatus.codex.marketplaceName !== undefined
-  )
-    return false;
-  return !catalog.some(
-    (other) =>
-      other !== marketplace &&
-      (checkout === codexNameOf(other) || codexRootsOf(other).includes(failed)),
-  );
-}
-
+/**
+ * The catalog's Codex marketplaces that Codex knows: accepted by Codex or
+ * returned in its listing. A Codex-compatible catalog Codex never registered
+ * has no Codex state to lose.
+ */
 export function trackedCodexMarketplaces(
   catalog: ReadonlyArray<{
     readonly name: string;

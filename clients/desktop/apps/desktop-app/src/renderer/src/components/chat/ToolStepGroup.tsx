@@ -24,10 +24,12 @@ import { codexAgentState } from './agent-block-state';
 
 type CleanStepsSegment = Extract<CleanStepSegment, { kind: 'steps' }>;
 
+/** Words that can carry paths, commands or task text stay out of replay. */
 function replayBlocked(label: ReactNode): JSX.Element {
   return <span className={POSTHOG_REPLAY_BLOCK_CLASS}>{label}</span>;
 }
 
+/** A held call stays visible even when a later reply ends its run. */
 function liveActivity(
   segment: CleanStepsSegment | undefined,
   workingLabel: string | undefined,
@@ -45,6 +47,7 @@ function liveActivity(
   );
   if (waiting || !isTail) return waiting;
   if (!segment) return liveThinkingActivity(workingLabel);
+  // A finished sibling must not suggest work while another run waits.
   const thinking =
     approvalWait === NO_TOOL_APPROVAL_WAIT
       ? liveThinkingActivity(workingLabel)
@@ -83,6 +86,8 @@ function liveActivity(
           icon: <AgentIcon />,
         };
       }
+      // A Codex helper runs until its status says otherwise; it has no
+      // result of its own.
       if (block.type === 'codex_agent' && codexAgentState(block).running) {
         const words = block.description || block.displayName;
         return {
@@ -91,12 +96,22 @@ function liveActivity(
           icon: <AgentIcon />,
         };
       }
+      // The newest step is done (or is a thought): the agent is thinking
+      // about the next one.
       return thinking;
     }
   }
   return thinking;
 }
 
+/**
+ * Clean chat look: one closed line for every step between two replies.
+ * Done, it counts what the run did ("Ran 4 commands, read 2 files · 1
+ * failed"); as the running turn's tail (`live`) it shimmers what the turn is
+ * doing now in the same place, and still opens to the run's steps. Without a
+ * segment it is the running turn's "Thinking" line, which the next run takes
+ * over in place.
+ */
 export const CleanToolStepGroup = memo(function CleanToolStepGroup({
   segment,
   live,
@@ -111,15 +126,26 @@ export const CleanToolStepGroup = memo(function CleanToolStepGroup({
   children,
 }: {
   segment?: CleanStepsSegment;
+  /** The run is the running turn's tail. */
   live: boolean;
+  /** Replaces "Thinking" while the turn waits on something else. */
   workingLabel?: string;
   forceExpanded?: boolean;
+  /** Which hit forced the group open; see `ChatToolStepGroup`. */
   forceExpandedFor?: string;
+  /** Opens the line as saved state once per new object (a call reveal). */
   openRequest?: object;
   isCodeReviewChat?: boolean;
+  /**
+   * Whether the turn settled with every result loaded, so a call without a
+   * result counts as interrupted; the turn's outcome counts use the same.
+   */
   outcomeEvidence?: TurnOutcomeEvidence;
+  /** Authoritative denials, including receipts outside this run. */
   deniedToolUseIds?: ReadonlySet<string>;
+  /** The opened content has no text inset of its own (the live thought). */
   bareChildren?: boolean;
+  /** The run's steps, rendered when the line is open. */
   children?: ReactNode;
 }): JSX.Element {
   const scope = {

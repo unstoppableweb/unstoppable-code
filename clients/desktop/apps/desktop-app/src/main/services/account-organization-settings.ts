@@ -35,6 +35,34 @@ import { sendToWebContents } from '../lib/web-contents-send';
 import { isRecord } from '../lib/type-guards';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
+/**
+ * Main-side dispatch for hosted account and organization settings.
+ *
+ * The renderer names a fixed `SETTINGS_OPERATIONS` entry and sends its input;
+ * this module re-validates both, executes the entry through the isolated
+ * settings bridge session of the asserted account, fences the result against
+ * an account change, and returns an `AccountOrganizationSettingsResponse`.
+ * Nothing the renderer sends selects a URL, method, header, identity, or
+ * upload target.
+ *
+ * Error codes for refusals that never reach the server:
+ * - unknown name, wrong kind, malformed or oversized input, or a malformed
+ *   upload file: `failed` (the renderer asked for something the table does
+ *   not allow; there is no server response to call `invalid_response`).
+ * - asserted account is not the signed-in one: `unauthenticated` (from the
+ *   bridge session).
+ * - the account or session generation changed while the call was in flight:
+ *   the result is discarded; `expired` for reads, `uncertain` for writes,
+ *   because the write may have landed.
+ * - an unexpected non-settings error: `failed` for reads, `uncertain` for
+ *   writes, because a write may have reached the server.
+ *
+ * Every renderer read and write is treated as user-initiated, so an expired
+ * session may remint once on that call. Stream subscriptions are not: a
+ * subscription never remints an expired session.
+ */
+
+/** Field of an upload entry's input that carries the file from the renderer. */
 export const SETTINGS_UPLOAD_FILE_FIELD = 'file';
 
 export type SettingsBridgeSessionState =
@@ -44,6 +72,7 @@ export type SettingsBridgeSessionState =
   | 'expired'
   | 'disposed';
 
+/** The part of a settings bridge session this module uses. */
 export interface SettingsSessionPort {
   readonly accountId: string;
   readonly generation: number;
@@ -64,17 +93,28 @@ export interface SettingsFeedStreamHandle {
   close(): void;
 }
 
+/**
+ * A table call executed through existing desktop orchestration instead of a
+ * raw table request. It returns the entry's result shape, which is validated
+ * again before it is returned.
+ */
 export type SettingsOrchestratedOperation = () => Promise<unknown>;
 
+/**
+ * Chooses existing orchestration for a validated table call, or `null` to
+ * execute the entry through the bridge session.
+ */
 export type SettingsOrchestrationResolver = (
   name: SettingsOperationName,
   validatedInput: unknown,
 ) => SettingsOrchestratedOperation | null;
 
+/** Best-effort synchronization after a confirmed, validated write. */
 export type SettingsWriteFollowUp = () => Promise<void>;
 export type SettingsWriteFollowUpResolver = (
   name: SettingsOperationName,
   validatedInput: unknown,
+  /** The signed-in account the write was authorized for. */
   accountId: string,
 ) => SettingsWriteFollowUp | null;
 
@@ -88,6 +128,7 @@ export type SettingsWriteObserver = (
 export interface AccountOrganizationSettingsDeps<
   TSession extends SettingsSessionPort,
 > {
+  /** Throws `SettingsOperationError('unauthenticated')` for another account. */
   acquireSession(this: void, accountId: string): Promise<TSession>;
   execute(
     this: void,
@@ -106,8 +147,14 @@ export interface AccountOrganizationSettingsDeps<
     this: void,
     accountId: string,
   ): Promise<CanopyCloudCredentialContext>;
+  /** The signed-in account id, or null when signed out or unreadable. */
   currentAccountId(this: void): Promise<string | null>;
+  /** The live bridge session, read from memory; never creates one. */
   currentSession(this: void): TSession | null;
+  /**
+   * The signed-in account id from main's in-memory account: null when signed
+   * out, undefined when main holds no snapshot yet. Never reads storage.
+   */
   signedInAccountId(this: void): string | null | undefined;
   subscribeAccountChanges(
     this: void,
@@ -119,11 +166,16 @@ export interface AccountOrganizationSettingsDeps<
     credentialContext: CanopyCloudCredentialContext,
   ): Promise<StrictAuthenticatedCloudPageResult>;
   paymentHandoffAvailable(this: void, accountId: string): Promise<boolean>;
+  /** Table calls routed through existing desktop orchestration. */
   resolveOrchestrated?: SettingsOrchestrationResolver;
+  /** Await synchronization without turning a confirmed write into a retry. */
   resolveWriteFollowUp?: SettingsWriteFollowUpResolver;
+  /** Synchronous no-throw observation before unrelated synchronization. */
   observeWrite?: SettingsWriteObserver;
+  randomId?(this: void): string;
 }
 
+/** The window that owns a subscription. Structural over `WebContents`. */
 export interface SettingsEventSender {
   readonly id: number;
   isDestroyed(): boolean;
@@ -197,6 +249,10 @@ type PreparedInput =
     }
   | { ok: false; response: AccountOrganizationSettingsResponse };
 
+/**
+ * Split the renderer's upload file from the entry's input, enforcing the
+ * table's size and type limits before the rest of the input is examined.
+ */
 function splitUploadInput(
   name: SettingsOperationName,
   input: unknown,
@@ -228,6 +284,8 @@ function splitUploadInput(
   const rest = Object.fromEntries(
     Object.entries(input).filter(([key]) => key !== SETTINGS_UPLOAD_FILE_FIELD),
   );
+  // Entries that declare the file's size or type to the signing route must
+  // declare the bytes actually sent.
   if (
     (typeof rest.size === 'number' && rest.size !== file.bytes.byteLength) ||
     (typeof rest.mimeType === 'string' &&
@@ -286,8 +344,9 @@ function errorResponse(
   return failure(write ? 'uncertain' : 'failed');
 }
 
-function billingRequestId(): string {
-  const id = randomUUID().replace(/[^a-zA-Z0-9_-]/g, '');
+/** A billing request id from a fresh UUID, filtered to the allowed charset. */
+function billingRequestId(random: () => string): string {
+  const id = random().replace(/[^a-zA-Z0-9_-]/g, '');
   if (!isBillingRequestId(id)) throw new Error('Invalid billing request id');
   return id;
 }
@@ -337,6 +396,7 @@ export function createAccountOrganizationSettingsService<
 >(
   deps: AccountOrganizationSettingsDeps<TSession>,
 ): AccountOrganizationSettingsService {
+  const random = deps.randomId ?? ((): string => randomUUID());
   const streams = new Map<string, StreamEntry>();
   const senders = new Map<number, SenderEntry>();
 
@@ -381,6 +441,7 @@ export function createAccountOrganizationSettingsService<
     }
     const onGone = (): void => closeSender(sender);
     sender.once('destroyed', onGone);
+    // A reload keeps the same WebContents; its new page owns none of these.
     sender.on('did-navigate', onGone);
     senders.set(sender.id, {
       subscriptions: new Set([subscriptionId]),
@@ -404,6 +465,7 @@ export function createAccountOrganizationSettingsService<
         message,
       );
     } catch {
+      // The window went away between the check and the send.
       closeStream(entry);
     }
   }
@@ -413,6 +475,14 @@ export function createAccountOrganizationSettingsService<
       if (entry.accountId !== accountId) closeStream(entry);
   });
 
+  /**
+   * Whether `session` is still the live session of the signed-in account.
+   * Reads memory only, so an unreadable credential store cannot turn a
+   * completed operation into `uncertain` or `expired`. Without an in-memory
+   * account snapshot the account check is inconclusive; disposal and the
+   * live session still fence, since the lifecycle disposes on any identity
+   * or credential change.
+   */
   function stillCurrent(accountId: string, session: TSession): boolean {
     const signedIn = deps.signedInAccountId();
     return (
@@ -457,6 +527,8 @@ export function createAccountOrganizationSettingsService<
       if (!stillCurrent(request.accountId, session))
         return failure(write ? 'uncertain' : 'expired');
       if (write) {
+        // The bridge validates too; enforce the same boundary for every port
+        // before resolving any post-write work.
         const validated = validateSettingsOperationResult(
           prepared.name,
           result,
@@ -470,7 +542,9 @@ export function createAccountOrganizationSettingsService<
             result,
             request.accountId,
           );
-        } catch {}
+        } catch {
+          /* Product telemetry must not change the result or retries. */
+        }
         try {
           const followUp = deps.resolveWriteFollowUp?.(
             prepared.name,
@@ -479,6 +553,9 @@ export function createAccountOrganizationSettingsService<
           );
           if (followUp !== undefined && followUp !== null) await followUp();
         } catch (error) {
+          // Resolver and refresh errors may contain credentials or payloads,
+          // so only the error's class name is logged. The periodic account
+          // refresh retries synchronization.
           logMainProcessWarn('[settings] Post-write follow-up failed', {
             operation: prepared.name,
             errorName:
@@ -510,6 +587,8 @@ export function createAccountOrganizationSettingsService<
       stream: null,
       stopSessionWatch: () => undefined,
     };
+    // Registered before the first await so an unsubscribe or a destroyed
+    // window during session setup cancels the pending stream.
     streams.set(key, entry);
     trackSender(sender, request.subscriptionId);
     try {
@@ -597,7 +676,7 @@ export function createAccountOrganizationSettingsService<
     let path: string;
     let requestId: string;
     try {
-      requestId = billingRequestId();
+      requestId = billingRequestId(random);
       path = billingHandoffPath(request, requestId);
     } catch {
       return { ok: false, reason: 'failed' };

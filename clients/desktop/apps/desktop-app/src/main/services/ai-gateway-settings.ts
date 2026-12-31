@@ -1,6 +1,5 @@
 import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 import type { AiGatewayConnectionResult } from '@canopy/protocol/model-gateway/discovery';
-import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 import {
   aiGatewayConnectSchema,
   type AiGatewayScope,
@@ -16,108 +15,22 @@ import {
   readCanopyCloudAccountWithStatus,
   subscribeCanopyCloudAccountChanges,
 } from '../lib/canopy-cloud-account-store';
-import { GatewayCredentialStorageUnavailableError } from '../lib/model-gateway-credential-store';
+import {
+  loadModelGatewayCredential,
+  GatewayCredentialStorageUnavailableError,
+} from '../lib/model-gateway-credential-store';
 import { modelGatewayCredentialConnectSaved } from '../lib/model-gateway-credential-save-outcome';
-import { LOCAL_MODEL_GATEWAY_ACCOUNT_ID } from '../lib/local-model-gateway-store';
+import { probeModelGateway } from './model-gateway-probe';
+import {
+  getLocalModelGatewayOrganizationId,
+  LOCAL_MODEL_GATEWAY_ACCOUNT_ID,
+  readLocalModelGateway,
+} from '../lib/local-model-gateway-store';
 import { accountUsesDeviceModelGateway } from '@canopy/desktop-shared/lib/org-model-gateway';
-import {
-  ModelGatewayCustodyRepairError,
-  ModelGatewayCustodyUnavailableError,
-  probeModelGatewayCredentialInDaemon,
-} from '../canopy-runtime/electron-daemon-model-gateway-custody-access';
-import {
-  legacyModelGatewayCustodyError,
-  modelGatewayCustodyAccount,
-  modelGatewayCustodyErrorCode,
-  readModelGatewayDeviceSnapshot,
-} from '../canopy-runtime/model-gateway-custody-callers';
-import {
-  CANOPY_OUTCOME_UNKNOWN_CODE,
-  MODEL_GATEWAY_CUSTODY_ERROR_CODES,
-  MODEL_GATEWAY_OUTSIDE_ACCOUNT_POLICY_CODE,
-} from '@canopy/protocol/canopy-core';
 
-async function probeConnectInCustody(
-  input: {
-    readonly organizationId: string;
-    readonly baseUrl: string;
-    readonly apiKey?: string;
-    readonly gatewayId?: string;
-    readonly kind?: AiGatewayKind;
-  },
-  expectedAccountId: string | null,
-  signal?: AbortSignal,
-): Promise<AiGatewayConnectionResult> {
-  try {
-    return await probeModelGatewayCredentialInDaemon(
-      {
-        expectedAccountId,
-        organizationId: input.organizationId,
-        baseUrl: input.baseUrl,
-        ...(input.gatewayId ? { gatewayId: input.gatewayId } : {}),
-        ...(input.apiKey === undefined ? {} : { apiKey: input.apiKey }),
-        ...(input.kind ? { kind: input.kind } : {}),
-      },
-      undefined,
-      signal,
-    );
-  } catch (error) {
-    if (
-      input.apiKey === undefined &&
-      modelGatewayCustodyErrorCode(error) ===
-        MODEL_GATEWAY_OUTSIDE_ACCOUNT_POLICY_CODE
-    )
-      return { status: 'key_required' };
-    throw legacyModelGatewayCustodyError(error);
-  }
-}
-
-export function custodyConnectError(
-  error: unknown,
-): SettingsOperationError | null {
-  if (modelGatewayCustodyErrorCode(error) === CANOPY_OUTCOME_UNKNOWN_CODE)
-    return new SettingsOperationError({ code: 'uncertain' });
-  if (error instanceof ModelGatewayCustodyRepairError)
-    return new SettingsOperationError({
-      code: 'failed',
-      serverCode: MODEL_GATEWAY_CUSTODY_ERROR_CODES.notSeeded,
-      message: error.message,
-    });
-  if (error instanceof ModelGatewayCustodyUnavailableError)
-    return new SettingsOperationError({
-      code: 'failed',
-      serverCode: 'background_service_unavailable',
-      message: error.message,
-    });
-  return null;
-}
-
-function connectSettingsError(error: unknown): SettingsOperationError {
-  if (error instanceof GatewayCredentialStorageUnavailableError)
-    return new SettingsOperationError({
-      code: 'failed',
-      serverCode: 'secure_storage_unavailable',
-    });
-  if (error instanceof SettingsOperationError) return error;
-  return (
-    custodyConnectError(error) ??
-    new SettingsOperationError({
-      code: 'failed',
-      serverCode: 'secure_storage_failed',
-    })
-  );
-}
-
-async function readForDeviceConnect<T>(read: () => Promise<T>): Promise<T> {
-  try {
-    return await read();
-  } catch (error) {
-    throw custodyConnectError(error) ?? error;
-  }
-}
-
+/** Loads the device store before a device gateway settings operation. */
 export async function requireDeviceAiGatewaySettings(): Promise<void> {
-  await readModelGatewayDeviceSnapshot();
+  await readLocalModelGateway();
 }
 export async function authorizeDesktopGatewayScope(
   session: SettingsBridgeSession,
@@ -157,6 +70,7 @@ export async function authorizeDesktopGatewayScope(
   return expected;
 }
 
+/** Called only by main's operation dispatcher. No API key reaches hosted settings. */
 export async function connectDesktopGateway(
   session: SettingsBridgeSession,
   name: SettingsOperationName,
@@ -190,6 +104,7 @@ export async function connectDesktopGateway(
     ? AbortSignal.any([signal, lifetime.signal])
     : lifetime.signal;
   const { enqueueModelGatewayCredentialSave } = await import('../ipc/settings');
+  // The key store's spelling of the id, as the load and save channels use.
   const gatewayId =
     parsed.gatewayId === undefined
       ? undefined
@@ -199,27 +114,36 @@ export async function connectDesktopGateway(
       organizationId,
       async (): Promise<AiGatewayConnectionResult> => {
         connectionSignal.throwIfAborted();
-        const result = await probeConnectInCustody(
-          {
-            organizationId,
-            baseUrl: parsed.baseUrl,
-            ...(parsed.apiKey ? { apiKey: parsed.apiKey } : {}),
-            ...(gatewayId ? { gatewayId } : {}),
-            ...(parsed.kind ? { kind: parsed.kind } : {}),
-          },
-          session.accountId,
-          connectionSignal,
-        );
+        // A gateway in the owner's list keeps its own key (CAN-10012);
+        // without an id the key is the default's.
+        const saved = parsed.apiKey
+          ? null
+          : await loadModelGatewayCredential(
+              organizationId,
+              parsed.baseUrl,
+              gatewayId,
+            );
+        const apiKey = parsed.apiKey ?? saved?.apiKey;
+        if (!apiKey) return { status: 'key_required' };
+        const result = await probeModelGateway({
+          baseUrl: parsed.baseUrl,
+          apiKey,
+          ...(parsed.kind ? { kind: parsed.kind } : {}),
+          signal: connectionSignal,
+        });
         if (result.status !== 'connected') return result;
         await authorizeDesktopGatewayScope(session, scope);
+        // A gateway being added has no slot yet: its key is kept once the
+        // list holds it.
         if (parsed.apiKey && parsed.saveKey !== false) {
+          // Reuses serialized validation/storage, including endpoint staging and identity fencing.
           const { saveModelGatewayCredentialInOrder } =
             await import('../ipc/settings');
           const save = await saveModelGatewayCredentialInOrder(
             {
               organizationId,
               baseUrl: result.baseUrl,
-              apiKey: parsed.apiKey,
+              apiKey,
               ...(parsed.kind ? { kind: parsed.kind } : {}),
               ...(gatewayId ? { gatewayId } : {}),
             },
@@ -238,12 +162,26 @@ export async function connectDesktopGateway(
       },
     );
   } catch (error) {
-    throw connectSettingsError(error);
+    if (error instanceof GatewayCredentialStorageUnavailableError)
+      throw new SettingsOperationError({
+        code: 'failed',
+        serverCode: 'secure_storage_unavailable',
+      });
+    if (error instanceof SettingsOperationError) throw error;
+    // Do not include storage/network errors, which can contain secrets.
+    throw new SettingsOperationError({
+      code: 'failed',
+      serverCode: 'secure_storage_failed',
+    });
   } finally {
     stopAccountWatch();
   }
 }
 
+/**
+ * Device gateway writes refuse once an account names a Personal organization,
+ * with the hosted stale-scope failure so shared copy applies.
+ */
 export async function requireDeviceGatewayScope(): Promise<void> {
   const current = await readCanopyCloudAccountWithStatus();
   if (current.status !== 'ok' || !accountUsesDeviceModelGateway(current.entry))
@@ -254,17 +192,20 @@ export async function requireDeviceGatewayScope(): Promise<void> {
     });
 }
 
+/**
+ * The device gateway's connect: the same discovery and key storage as
+ * `connectDesktopGateway`, with no hosted authorization, because nothing
+ * leaves the device. Refused once an account names a Personal organization.
+ */
 export async function connectDeviceGateway(
   raw: unknown,
   signal?: AbortSignal,
 ): Promise<AiGatewayConnectionResult> {
-  await readForDeviceConnect(requireDeviceAiGatewaySettings);
+  await requireDeviceAiGatewaySettings();
   const parsed = aiGatewayConnectSchema
     .extend({ expectedOrganizationId: z.uuid() })
     .parse(raw);
-  const { organizationId } = await readForDeviceConnect(() =>
-    readModelGatewayDeviceSnapshot(),
-  );
+  const organizationId = await getLocalModelGatewayOrganizationId();
   if (parsed.expectedOrganizationId !== organizationId)
     throw new SettingsOperationError({
       code: 'failed',
@@ -281,26 +222,24 @@ export async function connectDeviceGateway(
       organizationId,
       async (): Promise<AiGatewayConnectionResult> => {
         signal?.throwIfAborted();
-        const { expectedAccountId } =
-          await modelGatewayCustodyAccount(organizationId);
-        await requireDeviceGatewayScope();
-        const result = await probeConnectInCustody(
-          {
-            organizationId,
-            baseUrl: parsed.baseUrl,
-            ...(parsed.apiKey ? { apiKey: parsed.apiKey } : {}),
-            ...(parsed.kind ? { kind: parsed.kind } : {}),
-          },
-          expectedAccountId,
-          signal,
-        );
+        const saved = parsed.apiKey
+          ? null
+          : await loadModelGatewayCredential(organizationId, parsed.baseUrl);
+        const apiKey = parsed.apiKey ?? saved?.apiKey;
+        if (!apiKey) return { status: 'key_required' };
+        const result = await probeModelGateway({
+          baseUrl: parsed.baseUrl,
+          apiKey,
+          ...(parsed.kind ? { kind: parsed.kind } : {}),
+          ...(signal ? { signal } : {}),
+        });
         if (result.status !== 'connected') return result;
         if (parsed.apiKey) {
           const save = await saveModelGatewayCredentialInOrder(
             {
               organizationId,
               baseUrl: result.baseUrl,
-              apiKey: parsed.apiKey,
+              apiKey,
               ...(parsed.kind ? { kind: parsed.kind } : {}),
             },
             {
@@ -316,6 +255,16 @@ export async function connectDeviceGateway(
       },
     );
   } catch (error) {
-    throw connectSettingsError(error);
+    if (error instanceof GatewayCredentialStorageUnavailableError)
+      throw new SettingsOperationError({
+        code: 'failed',
+        serverCode: 'secure_storage_unavailable',
+      });
+    if (error instanceof SettingsOperationError) throw error;
+    // Do not include storage/network errors, which can contain secrets.
+    throw new SettingsOperationError({
+      code: 'failed',
+      serverCode: 'secure_storage_failed',
+    });
   }
 }

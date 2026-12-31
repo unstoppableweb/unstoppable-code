@@ -6,7 +6,6 @@ import {
   type WorktreeDiscarded,
 } from '@canopy/ui-app/worktree-discard';
 import { ipcCanopyClient } from '@/client/ipc-canopy-client';
-import { removePromptStashesForScope } from '@/lib/promptStashStorage';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
 import { useGitHubStore } from '@/stores/githubStore';
 import {
@@ -15,17 +14,19 @@ import {
 } from '@/stores/projectsStore';
 import { finishWorktreeArchive } from './finishWorktreeArchive';
 
-export function showRefusalNotice(offer: WorktreeDiscardOffer): void {
-  useGitHubStore.getState().addToast(offer.message, 'error', undefined, {
-    category: 'Worktree',
-    projectId: offer.workspaceId,
-    worktreeId: offer.worktreeId,
-    forceInApp: true,
-    suppressOsNotification: true,
-  });
-}
-
+/**
+ * CAN-5336: the desktop mount of the shared discard confirmation. A refusal
+ * with nothing to discard keeps today's toast; a discard reconciles the list
+ * (including a temporary project it left empty) and drops the worktree's
+ * panels, as a finished archive does.
+ */
 export function DesktopWorktreeDiscardHost(): JSX.Element {
+  const notify = useCallback((offer: WorktreeDiscardOffer): void => {
+    useGitHubStore.getState().addToast(offer.message, 'error', undefined, {
+      projectId: offer.workspaceId,
+      worktreeId: offer.worktreeId,
+    });
+  }, []);
   const onDiscarded = useCallback(
     ({
       workspaceId,
@@ -42,6 +43,7 @@ export function DesktopWorktreeDiscardHost(): JSX.Element {
           worktreeId,
         });
       }
+      // CAN-5338: no row was listed; the archived item goes as a deletion's does.
       if (retainedArchive) {
         void useArchivedContainersStore
           .getState()
@@ -49,25 +51,25 @@ export function DesktopWorktreeDiscardHost(): JSX.Element {
         return;
       }
       if (expectedCreatedAt) {
+        // An idempotent archive can succeed for an older incarnation while a
+        // newer row already exists. Re-read, never delete that row by id.
         void useProjectsStore
           .getState()
           .loadProjects({ silent: true, requireSuccess: true })
           .then(() => {
-            if (cleanupUnlistedWorktreeRendererState(workspaceId, worktreeId)) {
-              removePromptStashesForScope(workspaceId, worktreeId);
+            if (cleanupUnlistedWorktreeRendererState(workspaceId, worktreeId))
               finishWorktreeArchive({
                 projectId: workspaceId,
                 worktreeId,
                 refreshReferenceRepos: false,
               });
-            }
           })
           .catch((error: unknown) => {
             reportClientAppError(error);
           });
         return;
       }
-      removePromptStashesForScope(workspaceId, worktreeId);
+      // As performArchive does, drop a temporary project left empty.
       void useProjectsStore
         .getState()
         .reconcileArchivedWorktree(
@@ -86,7 +88,7 @@ export function DesktopWorktreeDiscardHost(): JSX.Element {
   return (
     <WorktreeDiscardHost
       client={ipcCanopyClient}
-      notify={showRefusalNotice}
+      notify={notify}
       onDiscarded={onDiscarded}
     />
   );

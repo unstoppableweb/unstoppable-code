@@ -8,7 +8,7 @@ import {
   type AgentActionDispatchOutput,
   type AgentActionFamily,
 } from '@canopy/agent-actions';
-import { actionCatalog } from '../app-advisor/action-catalog-lazy';
+import { APP_ADVISOR_ACTION_CATALOG } from '@canopy/desktop-shared/lib/app-advisor-actions';
 import type {
   AppAdvisorJson,
   SetupAppAdvisorWatchersResult,
@@ -55,6 +55,13 @@ async function dispatchDesktopLegacyAction(
       isError: true,
     };
   }
+  // automation.run_now reports the run to watchers before it returns, so its
+  // inline watchers must be armed BEFORE the dispatch — arming afterwards
+  // would race (and lose against) the run's event. Watchers match
+  // the automation's next run, not this specific run: a scheduled run
+  // dispatched inside the arm→dispatch window can consume the watcher first
+  // (see handleAutomationRunEvent — the subscriber is still woken with that
+  // run's outcome and id).
   let preArmedRunNowWatchers: InlineAutomationWatcherSetup | undefined;
   if (action.type === 'automation.run_now' && action.watchers?.length) {
     if (
@@ -67,6 +74,10 @@ async function dispatchDesktopLegacyAction(
       };
     const hasWatcherDestination = worktreeWatcherDestination(runtime) !== null;
     if (!hasWatcherDestination) {
+      // No watcher capability exists on this surface at all, so arming was
+      // never possible and blocking the run would make run_now+watchers
+      // permanently unusable here. Dispatch and report the limitation,
+      // mirroring how automation.create reports setup failures.
       preArmedRunNowWatchers = failedInlineAutomationWatcherSetup(
         'Inline watcher setup is only available for worktree chats.',
       );
@@ -79,6 +90,10 @@ async function dispatchDesktopLegacyAction(
       );
     }
     if (!preArmedRunNowWatchers.ok && hasWatcherDestination) {
+      // Watcher arming and the run must stay atomic: dispatching anyway
+      // would run the automation with no watcher armed and strand the
+      // subscribing chat — the exact failure mode this trigger exists to
+      // eliminate.
       return {
         text: JSON.stringify(
           {
@@ -109,8 +124,10 @@ async function dispatchDesktopLegacyAction(
         },
       }
     : { action };
+  // A Stop's abort signal reaches the action, so a long dispatch can end early.
   const actionRuntime = {
     ...runtime.worktreeActionRuntime,
+    // An agent's own change: only the follow-up below is the host's.
     scheduleChange: undefined,
     coreWrites: worktreeChatCoreWrites({
       chatId: runtime.worktreeActionRuntime.chatId,
@@ -126,12 +143,17 @@ async function dispatchDesktopLegacyAction(
         inlineWatcherSetup: preArmedRunNowWatchers.json,
       };
     } else {
+      // The run never dispatched; remove the pre-armed watchers so they do
+      // not linger waiting on a future unrelated run.
       await deleteInlineAutomationWatchers(
         preArmedRunNowWatchers.createdWatcherIds,
         runtime,
       );
     }
   }
+  // Keep a newly created automation non-runnable until its inline watcher is
+  // durable. Enabling first leaves an immediately-due one-time schedule free
+  // to complete before setup can observe its automation id.
   if (response.ok && createWithInlineWatchers) {
     const automationId = readCreatedAutomationId(response.result);
     const watcherSetup = automationId
@@ -145,6 +167,8 @@ async function dispatchDesktopLegacyAction(
           'Schedule was created, but its id could not be read for inline watcher setup.',
         );
     if (automationId && watcherSetup.ok && requestedCreateEnabled) {
+      // The agent asked for this create turned on; it was saved off until
+      // its watchers were armed.
       const enableResponse = await dispatchWorktreeAction(
         {
           action: {
@@ -197,14 +221,21 @@ function readCreatedAutomationId(result: unknown): string | null {
   return null;
 }
 
+/**
+ * Typed inline-watcher setup outcome. `json` is a hand-built JSON projection
+ * of the setup result (no type assertions) suitable for embedding in the
+ * dispatch response; `createdWatcherIds` backs run_now's failure cleanup.
+ */
 interface InlineAutomationWatcherSetup {
   ok: boolean;
   error: string;
+  /** A typed refusal code, such as the App Advisor access code. */
   code?: string;
   json: AppAdvisorJson;
   createdWatcherIds: string[];
 }
 
+/** The JSON an action response embeds for the inline watchers it armed. */
 export function inlineWatcherSetupJson(
   result: SetupAppAdvisorWatchersResult,
 ): AppAdvisorJson {
@@ -265,6 +296,9 @@ async function setupInlineAutomationWatchers(
     const refusal = await automationWatcherRefusal(automationId, destination);
     if (refusal)
       return failedInlineAutomationWatcherSetup(refusal.message, refusal.code);
+    // Keep the main-only watcher service lazy so unrelated injected tools do
+    // not initialize observer state; the static path remains packageable by
+    // Electron.
     const { getAppAdvisorWatcherService } =
       await import('../app-advisor/watchers');
     const result = await getAppAdvisorWatcherService().setup(
@@ -308,6 +342,7 @@ async function setupInlineAutomationWatchers(
   }
 }
 
+/** Best-effort removal of inline watchers whose run_now dispatch failed. */
 async function deleteInlineAutomationWatchers(
   watcherIds: string[],
   runtime: CanopyInjectedToolRuntime,
@@ -317,26 +352,42 @@ async function deleteInlineAutomationWatchers(
     return;
   }
   try {
+    // Keep the main-only watcher service lazy so unrelated injected tools do
+    // not initialize observer state; the static path remains packageable by
+    // Electron.
+    // Defer the scheduler-backed service because most injected tool calls do
+    // not need its persistence and process-lifecycle initialization graph.
     const { getAppAdvisorWatcherService } =
       await import('../app-advisor/watchers');
     await getAppAdvisorWatcherService().deleteAgentWatchers(
       { watcherIds },
       destination,
     );
-  } catch {}
+  } catch {
+    // Best-effort cleanup: a lingering automation watcher is inert until the
+    // automation actually runs, and the user can delete it from the UI.
+  }
 }
 
+/**
+ * The frozen chat-surface actions, plugged into the shared engine: their
+ * schema, catalog search, and dispatch, including the inline watchers that
+ * automation.create and automation.run_now arm.
+ */
 export const desktopLegacyActionFamily: AgentActionFamily<CanopyInjectedToolRuntime> =
   defineAgentActionFamily<CanopyInjectedToolRuntime, DesktopLegacyAction>({
     id: 'desktop-legacy',
     types: DESKTOP_LEGACY_ACTION_TYPES,
     catalog: () =>
-      actionCatalog().APP_ADVISOR_ACTION_CATALOG.filter((entry) =>
+      APP_ADVISOR_ACTION_CATALOG.filter((entry) =>
         DESKTOP_LEGACY_ACTION_TYPE_SET.has(entry.type),
       ),
     supportedTypes: () => DESKTOP_LEGACY_ACTION_TYPES,
     actionSchema: scopedDispatchActionSchema,
     findUiOnlyField: findScopedUiOnlyField,
+    // Per-surface catalog: directory-scoped runtimes (Cowork) never see
+    // worktree-only actions (tracked-plan/hook), and a restricted runtime
+    // sees only its allowed action types.
     search: (input, call) => {
       const executionScope =
         call.host.worktreeActionRuntime?.executionScope ?? 'worktree';

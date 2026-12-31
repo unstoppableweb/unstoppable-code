@@ -21,8 +21,6 @@ import {
   CodeBlock,
   ComposerDrawer,
   ComposerSuggestionMenu,
-  PromptStashMenu,
-  type PromptStashMenuEntry,
   MarkdownCodeBlock,
   AntigravityAccountCard,
   ModelUnlockPendingNotice,
@@ -123,6 +121,7 @@ const CODE_BLOCK_WRAPS: readonly CodeBlockWrap[] = [
   'anywhere',
 ];
 
+/** The page fill the `panel` surfaces sit on; the sheet itself is that fill. */
 function OnPageFill({
   children,
 }: {
@@ -135,6 +134,7 @@ function OnPageFill({
   );
 }
 
+/** CodeBlock: every format, and every variant, size, wrap and tone of plain. */
 export function CodeBlockSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -343,6 +343,7 @@ export function CodeBlockSpecimen(): JSX.Element {
   );
 }
 
+/** ModelUnlockPendingNotice: waiting and timed-out phases. */
 export function ModelUnlockPendingSpecimen(): JSX.Element {
   return (
     <SpecimenPanel title="Advanced-model purchase finishing in the browser">
@@ -419,6 +420,7 @@ function Tip({
   );
 }
 
+/** OnboardingTip: inline, composer drawer and composer notice. */
 export function OnboardingTipSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -631,6 +633,7 @@ const OPENCODE_READY: OpenCodeAccountSnapshot = {
   ],
 };
 
+/** OpenCodeAccountCard: ready, long text, empty and unavailable. */
 export function OpenCodeAccountSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -733,6 +736,7 @@ const ANTIGRAVITY_STATES: ReadonlyArray<{
   },
 ];
 
+/** AntigravityAccountCard: plan, no plan, long plan and couldn't check. */
 export function AntigravityAccountSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -772,6 +776,7 @@ function PageColumnSample({
   );
 }
 
+/** PageColumn: both page widths and a section element. */
 export function PageColumnSpecimen(): JSX.Element {
   return (
     <SpecimenPanel title="Centered column, one gutter, the page gap between sections">
@@ -812,6 +817,15 @@ const COMMANDS: readonly Command[] = [
 const getKey = (item: Command): string => item.id;
 const getLabel = (item: Command): string => item.label;
 
+/**
+ * The picker's own surface, drawn open in the page. A pick list's parts take
+ * their insets from it: 4px around the rows, with the search and footer rules
+ * running to its edges. Drawn in a box of the page's own, the rows touch the
+ * box's edges and the search, the rows and any note under them each start at
+ * a different inset. It sizes as a picker does (as wide as its longest row,
+ * 160px to 320px). It is a picture of a picker: nothing opens or dismisses
+ * it, so it is a labelled group, not a menu.
+ */
 function Frame({ children }: { readonly children: ReactNode }): JSX.Element {
   return (
     <MenuSurface shell="picker" role="group" aria-label="Picker preview">
@@ -869,6 +883,7 @@ const SECTIONED: readonly (Command & { readonly section: string })[] = [
 const isArchivedRow = (item: Command): boolean => item.id === 'off';
 const getSection = (item: (typeof SECTIONED)[number]): string => item.section;
 
+/** A host that owns its field, as a palette does. */
 function LivePickListResults(): JSX.Element {
   const listId = useId();
   const [query, setQuery] = useState('');
@@ -959,6 +974,7 @@ function PickerSearchTabs(): JSX.Element {
   );
 }
 
+/** PickerSearchResults and the PickerSearchList slots built on it. */
 export function PickerSearchResultsSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -1033,6 +1049,7 @@ export function PickerSearchResultsSpecimen(): JSX.Element {
   );
 }
 
+/** ComposerSuggestionMenu: floats above a sample composer without taking focus. */
 export function ComposerSuggestionMenuSpecimen(): JSX.Element {
   const anchorRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -1066,73 +1083,7 @@ export function ComposerSuggestionMenuSpecimen(): JSX.Element {
   );
 }
 
-const STASH_NOW = Date.parse('2026-12-22T12:00:00.000Z');
-const STASH_SAMPLE: readonly PromptStashMenuEntry[] = [
-  {
-    id: 'stash-3',
-    preview: 'Cap the retry delay at 30s and add a test that',
-    savedAt: STASH_NOW - 2 * 60_000,
-  },
-  {
-    id: 'stash-2',
-    preview:
-      'Walk me through the sign-up tests in @src/signup.test.ts, then compare them with the sign-in suite and list what is missing',
-    savedAt: STASH_NOW - 3 * 60 * 60_000,
-  },
-  {
-    id: 'stash-1',
-    preview: 'Rename the env flag and update @src/config.ts',
-    savedAt: STASH_NOW - 2 * 24 * 60 * 60_000,
-  },
-];
-
-export function PromptStashMenuSpecimen(): JSX.Element {
-  const anchorRef = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState(false);
-  const [entries, setEntries] =
-    useState<readonly PromptStashMenuEntry[]>(STASH_SAMPLE);
-  return (
-    <SpecimenPanel title="Stashed drafts, above the composer">
-      <SpecimenCell
-        label="Restore a draft, delete one (trash or Backspace), Esc closes; a long preview truncates"
-        wide
-      >
-        <div className="flex w-full max-w-md flex-col gap-3">
-          <div ref={anchorRef}>
-            <Surface variant="outline">
-              <span className="text-s fg-tertiary">A sample composer</span>
-            </Surface>
-          </div>
-          <div className="flex gap-2">
-            <Button
-              variant="secondary"
-              onClick={(): void => {
-                if (entries.length === 0) setEntries(STASH_SAMPLE);
-                setOpen(!open);
-              }}
-            >
-              {open ? 'Close the stash' : 'Open the stash'}
-            </Button>
-          </div>
-          <PromptStashMenu
-            open={open && entries.length > 0}
-            entries={entries}
-            anchorRef={anchorRef}
-            now={STASH_NOW}
-            onRestore={(id): void =>
-              setEntries(entries.filter((entry) => entry.id !== id))
-            }
-            onDelete={(id): void =>
-              setEntries(entries.filter((entry) => entry.id !== id))
-            }
-            onDismiss={(): void => setOpen(false)}
-          />
-        </div>
-      </SpecimenCell>
-    </SpecimenPanel>
-  );
-}
-
+/** PickerSearchList: live, empty, loading and server-search states. */
 export function PickerSearchListSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -1223,6 +1174,7 @@ export function PickerSearchListSpecimen(): JSX.Element {
 
 const NOW = Date.parse('2026-11-04T12:00:00.000Z');
 
+/** PipelineDispatchedTime: row and menu variants, and the unknown start. */
 export function PipelineDispatchedTimeSpecimen(): JSX.Element {
   return (
     <SpecimenPanel

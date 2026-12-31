@@ -1,6 +1,11 @@
+// CAN-9911: core-daemon is the sole writer of `<data>/skills`. Reads stay on
+// core-runtime's read exports; every write export forwards fail-closed to
+// core-daemon over main's pinned proven peer.
 import './skill-service-host';
 
 export {
+  assertNoUninstallRecord,
+  assertNoUninstallRecord as assertNoPendingUninstall,
   fetchAvailable,
   fingerprintInstalledSkillForCloudCopy,
   listSkillFiles,
@@ -11,15 +16,23 @@ export {
   readSkillContent,
   readSkillFile,
 } from '@canopy/core-runtime/node/catalog/skill-store/skill-service';
+export type { SkillInstallOutcome } from '@canopy/core-runtime/node/catalog/skill-store/skill-service';
 
-import type { WriteRawSkillRequest } from '@canopy/desktop-shared/types/skills';
+import type {
+  SaveCustomSkillRequest,
+  SkillUpdateProgress,
+  WriteRawSkillRequest,
+} from '@canopy/desktop-shared/types/skills';
 import type { ShareRemoteMetadata } from '@canopy/protocol/sharing';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
+  checkSkillUpdatesInDaemon,
   clearSkillRemoteMetadataByRemoteIdInDaemon,
   installSkillsInDaemon,
   installSkillsReportingInDaemon,
   removeSkillInDaemon,
+  saveCustomSkillInDaemon,
+  updateSkillInDaemon,
   writeDirectRawSkillInDaemon,
   writeRawSkillInDaemon,
   writeSkillRemoteMetadataInDaemon,
@@ -42,6 +55,17 @@ export function installSkillsReporting(
   return installSkillsReportingInDaemon(source, skillNames, options);
 }
 
+export function updateSkill(
+  sourceId: string,
+  skillName: string,
+  abort?: {
+    readonly signal?: AbortSignal;
+    readonly beforeCommit?: () => void;
+  },
+): ReturnType<typeof updateSkillInDaemon> {
+  return updateSkillInDaemon(sourceId, skillName, abort);
+}
+
 export function removeSkillForContext(
   sourceId: string,
   skillName: string,
@@ -49,6 +73,22 @@ export function removeSkillForContext(
   recheck?: () => Promise<void>,
 ): ReturnType<typeof removeSkillInDaemon> {
   return removeSkillInDaemon(sourceId, skillName, context, recheck);
+}
+
+export function saveCustomSkill(
+  payload: SaveCustomSkillRequest,
+): ReturnType<typeof saveCustomSkillInDaemon> {
+  return saveCustomSkillInDaemon(payload);
+}
+
+export function checkUpdates(
+  onProgress?: (progress: SkillUpdateProgress) => void,
+  abort?: {
+    readonly signal?: AbortSignal;
+    readonly beforeCommit?: () => void;
+  },
+): ReturnType<typeof checkSkillUpdatesInDaemon> {
+  return checkSkillUpdatesInDaemon(onProgress, abort);
 }
 
 export function writeRawSkillForContext(

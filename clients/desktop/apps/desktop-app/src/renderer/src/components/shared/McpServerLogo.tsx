@@ -11,6 +11,12 @@ export type McpServerLogoProps = Omit<
   'useRemoteLogo' | 'renderBrandMark'
 >;
 
+/**
+ * Desktop host adapter for the shared MCP logo display core. It injects the
+ * stateful IPC data-URL resolver and active brand renderer here so all desktop
+ * callers retain their existing prop contract while `@canopy/ui-shared`
+ * remains free of renderer, preload, and brand-runtime dependencies.
+ */
 export function McpServerLogo(props: McpServerLogoProps): JSX.Element {
   return (
     <SharedMcpServerLogo

@@ -32,6 +32,10 @@ export function AutomationAuthorTargetRequirement({
   requirement?: SharedAutomationTargetRequirement;
   installed: boolean;
   onChange: (contexts: TargetContext[] | undefined) => void;
+  /**
+   * The verdict for the current action: `null` with no action to check, and
+   * `pending` until the host facts for this exact action have loaded.
+   */
   onStatusChange?: (
     status: AutomationTargetResolution['status'] | null,
   ) => void;
@@ -60,8 +64,10 @@ export function AutomationAuthorTargetRequirement({
     return (): void => {
       cancelled = true;
     };
+    // The complete serialized action invalidates host facts without rereading on each form render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
+  // The Bot an Orchestrator-target prompt picked names the line (CAN-8615).
   const pickedBotId =
     action?.type === 'app_advisor_prompt' ? action.botId : undefined;
   const pickedBot = useBotIdentity(pickedBotId);
@@ -100,6 +106,8 @@ export function AutomationAuthorTargetRequirement({
     undefined,
     current?.pipeline,
   );
+  // A pipeline with no project runs in no project context, so only a
+  // refusal is worth showing.
   if (isGlobalPipelineAutomationAction(action))
     return resolved.status === 'error' ? (
       <Stack gap="inline" data-testid="automations-form-target-requirement">

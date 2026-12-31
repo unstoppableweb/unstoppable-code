@@ -4,6 +4,13 @@ import {
   type BotImageMediaType,
 } from '@canopy/protocol/bot-glyph';
 
+/*
+ * The one encoder from pixels to a CAN-9943 image glyph, shared by the
+ * picker tabs that make an image (Upload, CAN-9945; Generate, CAN-9946).
+ * Browser-only.
+ */
+
+/** Encodes the image at `side` px; `null` when the encoder can't. */
 export type AvatarEncode = (
   side: number,
   type: BotImageMediaType,
@@ -16,6 +23,11 @@ interface EncodeAttempt {
   readonly quality: number;
 }
 
+/**
+ * Each group is tried in turn; within a group the smallest accepted result
+ * wins. Lossless WebP (quality 1) keeps flat icons crisp and small; lossy
+ * WebP keeps photos small. PNG is last, for an encoder without WebP.
+ */
 const ENCODE_LADDER: readonly (readonly EncodeAttempt[])[] = [
   [
     { side: 256, type: 'image/webp', quality: 1 },
@@ -38,6 +50,11 @@ function base64Of(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+/**
+ * The avatar glyph for an encoder, or `null` when no attempt yields one the
+ * glyph rule accepts. A blob of another type than asked (an encoder without
+ * WebP returns PNG) does not count for that attempt.
+ */
 export async function pickAvatarEncoding(
   encode: AvatarEncode,
 ): Promise<BotImageGlyph | null> {
@@ -59,6 +76,12 @@ export async function pickAvatarEncoding(
   return null;
 }
 
+/**
+ * Draws with `draw` on a fresh `side`-px square canvas and encodes it;
+ * `null` when the browser has no 2D context or the encoder gives no blob.
+ * A throw from `draw` or `toBlob` (a tainted canvas) rejects: callers map it
+ * to their own failure.
+ */
 export async function encodeAvatarCanvas(
   side: number,
   type: BotImageMediaType,

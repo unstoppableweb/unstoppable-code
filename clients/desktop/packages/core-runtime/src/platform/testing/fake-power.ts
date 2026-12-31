@@ -6,6 +6,7 @@ import type {
   PlatformPowerServices,
 } from '../platform-services';
 
+/** How the fake answers the next `preventSystemSleep`. */
 export type FakePowerOutcome =
   | 'held'
   | 'pending'
@@ -15,21 +16,30 @@ export type FakePowerOutcome =
 
 export interface FakePowerAssertion extends PlatformPowerAssertion {
   readonly reason: string;
+  /** A pending assertion becomes held. */
   hold(): void;
+  /** Ends it as the OS would without a release request. */
   lose(reason: string): void;
+  /** Makes the next `release` throw without releasing. */
   refuseNextRelease(message: string): void;
+  /** Makes the next `release` reject later, still held. */
   failNextRelease(message: string): void;
+  /** Makes the next `release` stay pending, still held, until `settleRelease`. */
   holdNextRelease(): void;
   settleRelease(): void;
   readonly state: 'pending' | 'held' | 'released' | 'lost';
 }
 
 export interface FakePlatformPowerServices extends PlatformPowerServices {
+  /** Every acquired assertion, in request order. */
   readonly assertions: readonly FakePowerAssertion[];
+  /** Assertions still pending or held. */
   live(): FakePowerAssertion[];
+  /** Answers for later requests, consumed in order; `held` once empty. */
   readonly outcomes: FakePowerOutcome[];
 }
 
+/** An in-memory power backend for policy and composition tests. */
 export function createFakePlatformPowerServices(
   mechanism: PlatformPowerMechanism = 'power-assertion',
 ): FakePlatformPowerServices {

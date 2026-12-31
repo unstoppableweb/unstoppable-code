@@ -27,16 +27,20 @@ import type { AssertTrue, PortMembersAreExhaustive } from '../port-assertions';
 import { installIntoChatSlot } from '../../install-slot';
 import { messagingPortState } from './port-state';
 
+// from apps/desktop-app/src/main/agent-messaging/sender-context.ts:AgentSenderContextRevalidationOptions
 export interface AgentSenderContextRevalidationOptions {
+  /** Only for a trusted initial send before its new target chat is persisted. */
   allowMissingTarget?: boolean;
 }
 
+// from apps/desktop-app/src/main/agent-messaging/sender-context.ts:AgentSenderRuntimeSource
 export interface AgentSenderRuntimeSource {
   projectId: string;
   worktreeId: string;
   chatId: string;
 }
 
+// from apps/desktop-app/src/main/project-discovery/bots/target.ts:BotAccessContext
 export interface BotAccessContext {
   accountEpoch: number;
   caller: ProjectDiscoveryCaller;
@@ -44,6 +48,7 @@ export interface BotAccessContext {
   gate: { allowed: true };
 }
 
+// from apps/desktop-app/src/main/bots/memory-session.ts:BotChatInput
 export interface BotChatInput {
   projectId: string;
   chatId: string;
@@ -59,14 +64,17 @@ export interface BotChatInput {
   origin?: unknown;
 }
 
+// from apps/desktop-app/src/main/bots/primary-chat.ts:BotPrimary
 export interface BotPrimary {
   readonly botId: BotId;
   readonly projectId: string;
+  /** Always {@link BOT_PRIMARY_SCOPE_ID}: the scope is never a Work Entry. */
   readonly scopeId: typeof BOT_PRIMARY_SCOPE_ID;
   readonly chatId: string;
   readonly revision: number;
 }
 
+// from apps/desktop-app/src/main/bots/primary-chat.ts:BotPrimaryAddressResolution
 export type BotPrimaryAddressResolution =
   | {
       readonly kind: 'concrete';
@@ -87,18 +95,22 @@ export type BotPrimaryAddressResolution =
     }
   | { readonly kind: 'no_primary' };
 
+// from packages/desktop-shared/src/lib/bot-discovery.ts:BotRow
 export type BotRow = {
   botId: string;
   name: string;
+  /** Present only while the user-defined Bots experiment is enabled. */
   kind?: 'default' | 'custom';
   description?: string | null;
   scope?: 'default' | 'global' | 'pinned';
   pins?: { projectId: string; name: string }[];
   showInSidebar?: boolean;
+  /** The Bot's registry revision, the expectedRevision bots.propose update checks. */
   revision?: number;
   availability: 'available' | 'unavailable';
   unavailableReason?: string;
   taskCount: number | null;
+  // Only operations the bot implements today; never steering or scheduling.
   capabilities: {
     listTasks: boolean;
     readChats: boolean;
@@ -109,12 +121,15 @@ export type BotRow = {
   };
 };
 
+// from apps/desktop-app/src/main/bots/primary-handoff.ts:PrimaryHandoffClaim
 export interface PrimaryHandoffClaim {
   readonly botId: BotId;
   readonly sourceChatId: string;
+  /** The `primaryRevision` the handoff read; the registry write is fenced by it. */
   readonly revision: number;
 }
 
+// from apps/desktop-app/src/main/project-discovery/index.ts:ProjectDiscoveryCaller
 export type ProjectDiscoveryCaller =
   | {
       kind: 'project_agent';
@@ -124,11 +139,17 @@ export type ProjectDiscoveryCaller =
     }
   | { kind: 'app_advisor'; chatId: string }
   | {
+      /**
+       * A pipeline or automation run, authorized by the run's owner. An
+       * agent-originated run also carries the recording agent's chat (D11),
+       * whose own access applies to bot targets.
+       */
       kind: 'pipeline';
       owner: ProjectOwnerContext;
       agentOrigin?: AgentSenderRuntimeSource;
     };
 
+// from apps/desktop-app/src/main/project-discovery/bots/registry.ts:RegisteredBot
 export interface RegisteredBot {
   botId: BotId;
   projectId: string;
@@ -137,11 +158,13 @@ export interface RegisteredBot {
   capabilities: BotRow['capabilities'];
 }
 
+// from apps/desktop-app/src/main/lib/project-owner.ts:ResolvedProjectOwner
 export type ResolvedProjectOwner =
   | ProjectOwnerContext
   | { kind: 'none' }
   | { kind: 'unknown' };
 
+// from apps/desktop-app/src/main/agent-messaging/sender-context.ts:revalidateAgentSenderRequest (function type)
 export type RevalidateAgentSenderRequestFn = (
   request: ChatSendMessageRequest,
   options?: AgentSenderContextRevalidationOptions,
@@ -326,6 +349,7 @@ export class MessagingPortConflictError extends Error {
   }
 }
 
+/** Installs the host's port once, as `installIntoChatSlot` does; returns its uninstall handle. */
 export function installMessagingPort(port: MessagingPort): () => void {
   return installIntoChatSlot(messagingPortState, port, {
     conflict: () => new MessagingPortConflictError(),

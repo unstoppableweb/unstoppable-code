@@ -1,3 +1,10 @@
+/**
+ * A worktree's panel rows over IPC (CAN-5985): the plan, script, hook,
+ * pipeline and summary entities a Portal `worktree` snapshot carries, routed
+ * to `core-daemon` via `core.worktree.activityEntities.list` (CAN-9912) with
+ * fallback to the in-process section readers when unavailable or ineligible.
+ * Read-only.
+ */
 import {
   IPC_CHANNELS,
   type WorktreeActivityEntitiesRequest,

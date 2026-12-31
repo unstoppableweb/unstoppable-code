@@ -9,6 +9,10 @@ import {
   selectWindowsProcessPath,
 } from '../canopy-runtime/electron-daemon-host';
 
+/**
+ * Fence pipeline orphan detection with process start identity (CAN-4140)
+ * through the host's process inspector, the one the daemon claims use.
+ */
 export async function configureDesktopPipelineOwnerFence(): Promise<void> {
   const os = hostPlatformOperatingSystem();
   const windowsProcessPath =

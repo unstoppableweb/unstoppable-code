@@ -19,6 +19,13 @@ import {
   type CoreWorkspaceItemProvider,
 } from './workspace-items';
 
+/*
+ * `note` and `prompt` providers for the `core.workspace.item.*` router. Notes
+ * and prompts belong to the workspace scope only. The host stays the writer
+ * and resolves each store from trusted state; the core computes revisions,
+ * serializes each store and checks `expectedRevision` before every write.
+ */
+
 export type CoreWorkspaceTextItemKind = 'note' | 'prompt';
 
 export interface CoreWorkspaceTextItemOrigin {
@@ -27,42 +34,62 @@ export interface CoreWorkspaceTextItemOrigin {
   readonly worktreeExists?: boolean;
 }
 
+/** One stored note or prompt, as its host reads it. */
 export interface CoreWorkspaceTextItemEntry {
+  /** The file stem; it keys the item ID. */
   readonly name: string;
+  /** The stored or derived title, uncut. */
   readonly title: string;
+  /** The store's own times, which may not be valid timestamps. */
   readonly createdAt: string;
   readonly updatedAt: string;
+  /** RFC 3339 file times, used when a store time is not one. */
   readonly fileCreatedAt: string;
   readonly fileUpdatedAt: string;
   readonly origin: CoreWorkspaceTextItemOrigin;
+  /** The stored bytes, a prompt's frontmatter included. */
   readonly raw: Uint8Array;
 }
 
 export interface CoreWorkspaceTextItemDocument extends CoreWorkspaceTextItemEntry {
+  /** The Markdown body, without a prompt's frontmatter. */
   readonly content: string;
 }
 
 export interface CoreWorkspaceTextItemSave {
+  /** The stored name of the item to update, or null to create one. */
   readonly name: string | null;
   readonly title: string;
   readonly content: string;
   readonly originWorktreeId: string | null;
 }
 
+/**
+ * Host port for note and prompt stores. Hosts never return paths; unreadable
+ * files are left out of `list` or fail it, as the store always has.
+ */
 export interface CoreWorkspaceTextItemsHost {
+  /** An opaque key for the scope's store of the kind; equal for aliases. */
   storeKey(
     scope: CoreWorkspaceItemAdmittedScope,
     kind: CoreWorkspaceTextItemKind,
   ): string;
+  /** Every stored item, in the store's listing order. */
   list(
     scope: CoreWorkspaceItemAdmittedScope,
     kind: CoreWorkspaceTextItemKind,
   ): Promise<readonly CoreWorkspaceTextItemEntry[]>;
+  /**
+   * One stored item by its exact stored name, or null when there is none. A
+   * spelling the filesystem only resolves by folding case or normalization
+   * is not the item: each item has one ID, and writes key on the name.
+   */
   read(
     scope: CoreWorkspaceItemAdmittedScope,
     kind: CoreWorkspaceTextItemKind,
     name: string,
   ): Promise<CoreWorkspaceTextItemDocument | null>;
+  /** Write through the store's writer; returns the stored name. */
   save(
     scope: CoreWorkspaceItemAdmittedScope,
     kind: CoreWorkspaceTextItemKind,
@@ -73,15 +100,24 @@ export interface CoreWorkspaceTextItemsHost {
     kind: CoreWorkspaceTextItemKind,
     name: string,
   ): Promise<void>;
+  /**
+   * Admits a write before the store is read for it; throws to refuse. The
+   * desktop host checks storage ownership here (CAN-4735).
+   */
   admitWrite?(
     scope: CoreWorkspaceItemAdmittedScope,
     kind: CoreWorkspaceTextItemKind,
   ): void;
 }
 
+// The item schema's `title` and `content` bounds.
 const TITLE_MAX = 512;
 const CONTENT_MAX = 2_000_000;
 
+/**
+ * The opaque revision: the first 48 bits of a digest of the kind, the stored
+ * title and the stored bytes, so any edit to either changes it.
+ */
 export function workspaceTextItemRevision(
   kind: CoreWorkspaceTextItemKind,
   title: string,
@@ -101,6 +137,7 @@ function cutTitle(title: string, name: string): string {
   const fallback = title === '' ? name.replace(/-/g, ' ') : title;
   if (fallback.length <= TITLE_MAX) return fallback;
   const cut = fallback.slice(0, TITLE_MAX);
+  // Never end on half of a surrogate pair.
   return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut;
 }
 
@@ -126,6 +163,7 @@ function itemOrigin(
   };
 }
 
+/** The canonical item, or null when its name has no item ID. */
 export function workspaceTextItem(
   scope: CoreWorkspaceItemAdmittedScope,
   kind: CoreWorkspaceTextItemKind,
@@ -162,6 +200,7 @@ export function workspaceTextItem(
   };
 }
 
+/** One async mutex per key; callers run one at a time, in arrival order. */
 export function createWorkspaceItemStoreLocks(): <Result>(
   key: string,
   operation: () => Promise<Result>,
@@ -187,6 +226,10 @@ export type CoreWorkspaceTextItemProviders = Record<
   CoreWorkspaceItemProvider
 >;
 
+/**
+ * The `note` and `prompt` providers over one host. Upserts, deletes and lists
+ * of one store share its lock, since listing a store can rewrite its index.
+ */
 export function createWorkspaceTextItemProviders(
   host: CoreWorkspaceTextItemsHost,
 ): CoreWorkspaceTextItemProviders {
@@ -207,6 +250,11 @@ export function createWorkspaceTextItemProviders(
       if (key === null) return Promise.reject(workspaceItemNotFound());
       return withStore(key, operation);
     };
+    /**
+     * A write under the store's lock. Until `operation` calls `beginWrite`, an
+     * abort rejects at once, so the call frees its idempotency key while it
+     * still waits; the queued operation then writes nothing.
+     */
     const lockedWrite = <Result>(
       scope: CoreWorkspaceItemAdmittedScope,
       signal: AbortSignal,
@@ -230,6 +278,8 @@ export function createWorkspaceTextItemProviders(
       });
     };
 
+    // A digest key is resolved by listing, which may repair the index, so
+    // callers outside the lock pass a locked list.
     const find = async (
       ref: CoreWorkspaceItemRef,
       scope: CoreWorkspaceItemAdmittedScope,
@@ -242,6 +292,7 @@ export function createWorkspaceTextItemProviders(
       return entry ? host.read(scope, kind, entry.name) : null;
     };
 
+    /** The stored item at the expected revision, inside the store's lock. */
     const current = async (
       ref: CoreWorkspaceItemRef,
       scope: CoreWorkspaceItemAdmittedScope,
@@ -259,6 +310,11 @@ export function createWorkspaceTextItemProviders(
       return document;
     };
 
+    /**
+     * The item a save stored under `name`, as `get` returns it. The write has
+     * landed and the call keeps its key, so a failed read answers
+     * `same_idempotency_key`: a same-key repeat reads again and never writes.
+     */
     const readBack = async (
       scope: CoreWorkspaceItemAdmittedScope,
       name: string,
@@ -276,6 +332,8 @@ export function createWorkspaceTextItemProviders(
           error,
         );
       }
+      // A file gone since the save, or a name with no item ID, is not a
+      // transient read failure, so a repeat is not advised.
       const item = stored
         ? workspaceTextItem(scope, kind, stored, stored.content)
         : null;
@@ -323,6 +381,8 @@ export function createWorkspaceTextItemProviders(
             content: write.content,
             originWorktreeId: write.originWorktreeId,
           });
+          // A same-key repeat after a failed read-back reads the item again
+          // rather than saving a second time.
           commit(() => locked(scope, () => readBack(scope, name)));
           return readBack(scope, name);
         });

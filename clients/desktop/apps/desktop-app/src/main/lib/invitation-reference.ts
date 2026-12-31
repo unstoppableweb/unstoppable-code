@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 
+/** Approved pseudonymous joins, not anonymization. Never pass an email here. */
 export function invitationReference(
   domain: 'organization',
   serverId: string,

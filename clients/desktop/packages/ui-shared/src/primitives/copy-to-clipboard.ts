@@ -3,6 +3,16 @@ import { isFocusReturnTarget } from '../lib/focusable';
 
 export const DEFAULT_COPIED_DURATION_MS = 1500;
 
+/**
+ * Writes `text` to the clipboard through the browser clipboard API, with a
+ * hidden-textarea `execCommand` fallback for environments without one.
+ * Resolves to whether the write succeeded.
+ *
+ * `ownerDocument` is the document of the element the copy was invoked from.
+ * Pass it for a copy inside a pulled-out auxiliary window so the write and the
+ * fallback use that window's clipboard and document; it defaults to the
+ * global `document`.
+ */
 export async function copyTextToClipboard(
   text: string,
   ownerDocument?: Document,
@@ -17,7 +27,9 @@ export async function copyTextToClipboard(
     try {
       await clipboard.writeText(text);
       return true;
-    } catch {}
+    } catch {
+      // Fall through to the DOM selection fallback below.
+    }
   }
 
   return copyTextWithSelection(
@@ -46,6 +58,9 @@ function copyTextWithSelection(
   textArea.focus();
   textArea.select();
 
+  // Native copy can retain an earlier transcript selection. Supply the
+  // requested plain-text payload explicitly rather than relying on which
+  // selection the browser chooses after menu/preview focus changes.
   const handleCopy = (event: ClipboardEvent): void => {
     if (!event.clipboardData) return;
     event.clipboardData.setData('text/plain', text);
@@ -60,6 +75,9 @@ function copyTextWithSelection(
   } finally {
     doc.removeEventListener('copy', handleCopy, true);
     textArea.remove();
+    // A pulled-out panel can adopt main-window nodes. Their prototypes still
+    // belong to the original realm, so neither window's constructor alone
+    // identifies every focusable control in this document.
     if (
       isFocusReturnTarget(previousActiveElement) &&
       previousActiveElement.isConnected
@@ -70,16 +88,30 @@ function copyTextWithSelection(
 }
 
 export interface UseCopyToClipboardOptions {
+  /** How long the copied confirmation stays visible. */
   copiedDurationMs?: number;
+  /** Fires after a successful copy. */
   onCopy?: () => void;
+  /**
+   * Host clipboard writer. Defaults to {@link copyTextToClipboard}; hosts with
+   * their own clipboard port inject it so every copy goes through one path.
+   */
   write?: (text: string, ownerDocument?: Document) => Promise<boolean>;
 }
 
 export interface UseCopyToClipboardResult {
+  /** True while the copied confirmation should show. */
   copied: boolean;
+  /** Copies `text` and, on success, shows the confirmation for the duration. */
   copy: (text: string, ownerDocument?: Document) => Promise<boolean>;
 }
 
+/**
+ * The copy-to-clipboard behavior behind {@link CopyButton}: the clipboard
+ * write and the timed copied confirmation. Use it directly when the control
+ * is not a Button, such as a chat bubble's corner badge or the blog's share
+ * row, so those keep their own chrome while sharing the behavior.
+ */
 export function useCopyToClipboard({
   copiedDurationMs = DEFAULT_COPIED_DURATION_MS,
   onCopy,
@@ -87,6 +119,8 @@ export function useCopyToClipboard({
 }: UseCopyToClipboardOptions = {}): UseCopyToClipboardResult {
   const [copied, setCopied] = useState(false);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Counts copies so a slow write that a newer copy overtook, or one that
+  // settles after unmount, never restarts the confirmation.
   const operationRef = useRef(0);
   const mountedRef = useRef(true);
 
@@ -97,6 +131,8 @@ export function useCopyToClipboard({
       if (timeoutRef.current !== null) {
         clearTimeout(timeoutRef.current);
         timeoutRef.current = null;
+        // The confirmation ends with its timer: a host kept mounted and
+        // hidden (a desktop Settings page) is shown again with this state.
         setCopied(false);
       }
     };

@@ -68,8 +68,11 @@ export const useOllamaConnectionBannerStore =
       const key = chatBannerKey(target);
       set((state) => ({
         unavailableByChat: { ...state.unavailableByChat, [key]: true },
+        // Each failure gets a fresh identity, even on the same chat/port.
         unavailableTargetsByChat: {
           ...state.unavailableTargetsByChat,
+          // Late turn failures refer to the send's target, never whatever
+          // port happens to be configured when its error is delivered.
           [key]: { port: port ?? state.sendTargetsByChat[key]?.port ?? null },
         },
       }));
@@ -130,6 +133,16 @@ export const useOllamaConnectionBannerStore =
     },
   }));
 
+/** Existing per-chat API, also used by qualification consumers. */
+export function useOllamaConnectionUnavailable(
+  target: ChatBannerTarget | null,
+): boolean {
+  return useOllamaConnectionBannerStore((state) =>
+    target ? state.unavailableByChat[chatBannerKey(target)] === true : false,
+  );
+}
+
+/** Whether any chat's last send found the Ollama server unreachable. */
 export function useAnyOllamaConnectionUnavailable(): boolean {
   return useOllamaConnectionBannerStore((state) =>
     Object.values(state.unavailableByChat).some((value) => value === true),

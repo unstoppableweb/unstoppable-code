@@ -4,15 +4,24 @@ import {
 } from '@canopy/protocol/ledger-view';
 import type { WorkPathPart } from '@canopy/ui-shared/components';
 
+/** This device's names for a scope: its project, and its worktree or task. */
 export interface LedgerScopeNames {
   readonly projectName: string;
+  /** Null when this device lists the project but not the task. */
   readonly taskName: string | null;
 }
 
+/** Looks up this device's names for a scope; null when it doesn't list it. */
 export type LedgerScopeNamesFor = (
   scope: LedgerViewScope,
 ) => LedgerScopeNames | null;
 
+/**
+ * A scope's work path, project › task, for `WorkPath`. Each part opens the
+ * scope when the host can (`onOpenScope`); `fallback` names unknown work.
+ * Further parts, such as an operation, follow in `extra`. Inside `root`, the
+ * scope a panel already shows, the path starts below the task: only `extra`.
+ */
 export function ledgerScopeWorkPath(
   scope: LedgerViewScope,
   names: LedgerScopeNames | null,

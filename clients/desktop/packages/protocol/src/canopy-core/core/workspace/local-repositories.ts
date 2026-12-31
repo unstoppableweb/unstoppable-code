@@ -10,17 +10,30 @@ import {
   CanopyQueryRetryDirectiveSchema,
 } from '../../errors';
 
+/**
+ * Local repository reads for the add-repository flow (CAN-9912): the default
+ * clone folder under the data root, the repositories already cloned there, a
+ * clone destination probe, a checkout's canopy.json, the repository name
+ * of a picked or typed folder, whether a folder is
+ * already a tracked project, and a project's resolved start page. They read local
+ * paths the desktop names, so only the launching desktop's proven peer holds
+ * the grant; windows and attached peers never do.
+ */
 export const CORE_WORKSPACE_LOCAL_REPOSITORY_GRANTS = {
   read: 'core.workspace.localRepository.read',
 } as const;
 
+/** The most repositories one default-folder listing returns. */
 export const CORE_WORKSPACE_LOCAL_REPOSITORY_LIST_MAX = 2000;
 
+/** The largest canopy.json one config read answers, as UTF-8 JSON. */
 export const CORE_WORKSPACE_LOCAL_REPOSITORY_CONFIG_MAX_BYTES = 2 * 1024 * 1024;
 
+/** A checkout's validated canopy.json as it crosses the wire. */
 export const CoreWorkspaceLocalRepositoryManifestSchema =
   canopyJsonValueSchemaWithin(CORE_WORKSPACE_LOCAL_REPOSITORY_CONFIG_MAX_BYTES);
 
+/** A path the daemon answers with: a folder the caller named, plus one name. */
 const localPath = z.string().min(1).max(8192);
 
 export const CoreWorkspaceLocalRepositorySchema = z.strictObject({
@@ -100,12 +113,18 @@ export type CoreWorkspaceLocalRepositoryConfigReadParams = z.output<
 >;
 export const CoreWorkspaceLocalRepositoryConfigReadResultSchema =
   z.strictObject({
+    /** The checkout's validated canopy.json; null when it has none. */
     manifest: CoreWorkspaceLocalRepositoryManifestSchema.nullable(),
   });
 export type CoreWorkspaceLocalRepositoryConfigReadResult = z.output<
   typeof CoreWorkspaceLocalRepositoryConfigReadResultSchema
 >;
 
+/**
+ * A folder the person picked (`repo:browse`) or typed (`repo:add-local`):
+ * its repository name and path. Without `allowNonGit` a folder that is not a
+ * Git checkout is refused; with it, the folder's own name answers.
+ */
 export const CoreWorkspaceLocalRepositorySelectionResolveParamsSchema =
   z.strictObject({
     repoPath: z.string().max(32768),
@@ -115,6 +134,10 @@ export const CoreWorkspaceLocalRepositorySelectionResolveParamsSchema =
 export type CoreWorkspaceLocalRepositorySelectionResolveParams = z.output<
   typeof CoreWorkspaceLocalRepositorySelectionResolveParamsSchema
 >;
+/**
+ * The path as sent, within the import check's bound; the name is empty for a
+ * drive or file system root, as main answered.
+ */
 export const CoreWorkspaceLocalRepositorySelectionResolveResultSchema =
   z.strictObject({
     name: z.string().max(1024),
@@ -124,6 +147,7 @@ export type CoreWorkspaceLocalRepositorySelectionResolveResult = z.output<
   typeof CoreWorkspaceLocalRepositorySelectionResolveResultSchema
 >;
 
+/** The repository folder the desktop is about to add as a project. */
 export const CoreWorkspaceImportCheckParamsSchema = z.strictObject({
   repoPath: z.string().max(32768),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
@@ -132,6 +156,7 @@ export type CoreWorkspaceImportCheckParams = z.output<
   typeof CoreWorkspaceImportCheckParamsSchema
 >;
 
+/** An organization project binding, as the sidebar projects it. */
 export const CoreWorkspaceLocalRepositoryOwnerSchema = z.strictObject({
   type: z.literal('organization'),
   organizationId: z.string().min(1).max(64),
@@ -147,6 +172,7 @@ export const CoreWorkspaceImportCheckResultSchema = z.discriminatedUnion(
     z.strictObject({
       status: z.literal('already-tracked'),
       workspaceId: z.string().min(1).max(255),
+      /** Null: Personal, including a malformed binding. */
       owner: CoreWorkspaceLocalRepositoryOwnerSchema.nullable(),
     }),
   ],
@@ -155,6 +181,7 @@ export type CoreWorkspaceImportCheckResult = z.output<
   typeof CoreWorkspaceImportCheckResultSchema
 >;
 
+/** A project's start page: a repository file or an http(s) URL. */
 export const CoreWorkspaceResolvedStartPageSchema = z.discriminatedUnion(
   'kind',
   [
@@ -183,6 +210,7 @@ export type CoreWorkspaceStartPageResolveParams = z.output<
   typeof CoreWorkspaceStartPageResolveParamsSchema
 >;
 export const CoreWorkspaceStartPageResolveResultSchema = z.strictObject({
+  /** Null when the project has no start page. */
   resolved: z
     .strictObject({
       startPage: CoreWorkspaceResolvedStartPageSchema,
@@ -194,6 +222,11 @@ export type CoreWorkspaceStartPageResolveResult = z.output<
   typeof CoreWorkspaceStartPageResolveResultSchema
 >;
 
+/**
+ * Daemon-served local repository reads (CAN-9912). Kept in their own registry
+ * so only the daemon composes handlers; desktop and web core dispatchers keep
+ * their existing query maps unchanged.
+ */
 export const CORE_WORKSPACE_LOCAL_REPOSITORY_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.workspace.localRepository.defaultDirectory.get': defineCanopyQuery({

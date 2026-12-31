@@ -10,6 +10,13 @@ import { MENU_GAP, Menu } from '../../primitives/Menu';
 import { TurnFeedbackAsMenuItemsContext } from '../TurnFeedbackControl';
 import { Tooltip } from '../../primitives/Tooltip';
 
+/**
+ * The clean chat look's "…" at the end of a reply's action row, after the
+ * ChatGPT transcript: the less-used actions (branch into a worktree, share,
+ * run comments) live in this small menu instead of more icons. Hosts own
+ * the open state so a menu item can close it after opening a dialog, and
+ * pass `MenuItem`s as children.
+ */
 export function TurnMoreMenu({
   open,
   onOpenChange,
@@ -19,7 +26,9 @@ export function TurnMoreMenu({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** The menu's items. */
   children: ReactNode;
+  /** The trigger's name and tooltip, in sentence case. */
   label?: string;
   dataTestId?: string;
 }): JSX.Element {
@@ -60,6 +69,8 @@ export function TurnMoreMenu({
         className="w-max min-w-48"
         onClick={(event): void => {
           event.stopPropagation();
+          // Picking any row closes the menu; dialogs a row opens live
+          // outside it.
           if (
             event.target instanceof Element &&
             event.target.closest('[role^="menuitem"]') !== null
@@ -67,6 +78,8 @@ export function TurnMoreMenu({
             onOpenChange(false);
         }}
       >
+        {/* Small text and quiet icons, like the reference's menu. The thumbs
+            render as "Good response" / "Bad response" rows here. */}
         <MenuRowStyleProvider value={QUIET_MENU_ROW_STYLE}>
           <TurnFeedbackAsMenuItemsContext.Provider value>
             {children}

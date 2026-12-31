@@ -1,6 +1,3 @@
-/**
- * @jest-environment-options {"releaseFinishedTests": true}
- */
 import {
   chmodSync,
   mkdirSync,
@@ -51,8 +48,6 @@ import {
   type DesktopUpdateSnapshot,
 } from '@canopy/core-runtime/update';
 import {
-  BOT_APPROVAL_INSTRUCTION_DEFINITIONS,
-  BOT_APPROVAL_QUERY_DEFINITIONS,
   CanopyErrorPayloadSchema,
   UPDATE_INSTRUCTION_DEFINITIONS,
   UPDATE_QUERY_DEFINITIONS,
@@ -103,7 +98,6 @@ import { toIpcRejection } from '../../ipc/app-error-rejection';
 import type { SecureSession } from '../transport/session-manager';
 import { flushRelay, InMemoryRelayHub } from './in-memory-relay';
 import { createTestDevice, openControlSession } from './session-pair';
-import { registerRestartWhenIdleDaemonTurnSuite } from './restart-when-idle-daemon-turn-suite';
 
 const SavedSettingsSchema = z.object({ allowRemoteUpdates: z.boolean() });
 
@@ -111,6 +105,7 @@ const HOST_VERSION = {
   protocolVersion: REMOTE_PROTOCOL_VERSION,
   appVersion: '1.4.0',
 };
+/** A controller on another protocol: the tunnel refuses it. */
 const OLD_CONTROLLER = { protocolVersion: 3, appVersion: '1.1.0' };
 
 interface Harness {
@@ -118,16 +113,22 @@ interface Harness {
   events: unknown[];
   setSnapshot: (next: Partial<DesktopUpdateSnapshot>) => void;
   allow: { value: boolean };
+  /** Changes whether remote updates are allowed and tells core.update. */
   setAllowed: (allowed: boolean) => void;
   installs: string[];
+  /** Every attempt record the host was given; null withdraws it. */
   attempts: Array<string | null>;
+  /** The controller's `remote-device:<id>` principal on this host. */
   principal: string;
+  /** Channels the host's bridge was asked to run (CAN-8398 2b). */
   bridged: string[];
+  /** Holds the controller's frames at the relay until `release`. */
   hold: () => void;
   release: () => void;
   close: () => Promise<void>;
 }
 
+/** A host dispatcher serving core.update. */
 function updateDispatcher(
   update: CoreUpdateHandlers,
 ): ReturnType<typeof createCanopyDispatcher> {
@@ -224,6 +225,8 @@ async function harness(
     session: responder,
     kind,
     attributedDeviceId: responder.peerDeviceId,
+    // A compatible hello warms the bridge, and a bridge that fails to start
+    // ends the session: this one starts and records each tunneled call.
     createBridge: (): Promise<HostBridge> =>
       Promise.resolve({
         getChatInterest: () => undefined,
@@ -444,6 +447,7 @@ describe('updates over a remote session, across protocol versions', () => {
         Promise.resolve({ reliable: false }),
       webOrigin: (): string => 'https://app.example.test',
     });
+    // The renderer's preload API, invoking main's handler for the channel.
     const ipc: PreloadIpcRenderer = {
       invoke: (channel: string, ...args: unknown[]) => {
         const [allow] = args;
@@ -470,6 +474,7 @@ describe('updates over a remote session, across protocol versions', () => {
       await controller.request(REMOTE_METHODS.hello, {
         version: OLD_CONTROLLER,
       });
+      // On by default on macOS while incoming control is on.
       expect((await api.getState()).allowRemoteUpdates).toBe(true);
 
       expect((await api.setAllowRemoteUpdates(false)).allowRemoteUpdates).toBe(
@@ -504,8 +509,10 @@ describe('updates over a remote session, across protocol versions', () => {
         }),
       ).toMatchObject({ ok: true, result: { cancelled: false } });
       expect(installs).toEqual([]);
+      // core.update heard each change of the switch.
       expect(policyChanges).toBeGreaterThanOrEqual(2);
 
+      // A cache refresh while the opt-out is still saving cannot undo it.
       const on = api.setAllowRemoteUpdates(true);
       const off = api.setAllowRemoteUpdates(false);
       await api.getState();
@@ -513,6 +520,7 @@ describe('updates over a remote session, across protocol versions', () => {
       await Promise.all([on, off]);
       expect(service.remoteUpdatesAllowed()).toBe(false);
 
+      // An opt-in that fails to save leaves remote updates off.
       jest
         .spyOn(store, 'update')
         .mockRejectedValueOnce(new Error('The disk is full.'));
@@ -553,6 +561,7 @@ describe('updates over a remote session, across protocol versions', () => {
         version: 1,
         params: cursor === undefined ? {} : { cursor },
       });
+    // A cursor from another stream ends at once with snapshotRequired.
     await subscribe({ daemonEpoch: 'another-host', sequence: 1 });
     await expect(subscribe()).resolves.toMatchObject({ ok: true });
     await controller.request(REMOTE_METHODS.coreUnsubscribe, {
@@ -589,6 +598,7 @@ describe('updates over a remote session, across protocol versions', () => {
           params,
           onFrame,
         );
+        // The dispatcher ends the stream, as a real end frame means.
         ends.push(() => {
           if (opened.ok) opened.close();
           onFrame({ kind: 'end', reason: 'closed' });
@@ -625,6 +635,7 @@ describe('updates over a remote session, across protocol versions', () => {
         onFrame,
       ): ReturnType<RemoteCoreAccess['subscribe']> => {
         calls += 1;
+        // The first stream is slow to open.
         if (calls === 1)
           await new Promise<void>((resolve) => gates.push(resolve));
         return core.subscribe(deviceId, operation, version, params, onFrame);
@@ -685,6 +696,7 @@ describe('updates over a remote session, across protocol versions', () => {
   it('applies a Linux opt-in only once it is saved', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'remote-updates-linux-'));
     const settingsPath = join(dir, 'remote-control.json');
+    // Never set on this Linux computer, so remote updates are off.
     writeFileSync(
       settingsPath,
       JSON.stringify({
@@ -716,6 +728,7 @@ describe('updates over a remote session, across protocol versions', () => {
     current = await harness();
     const { controller, installs, setSnapshot } = current;
     await controller.request(REMOTE_METHODS.hello, { version: OLD_CONTROLLER });
+    // Someone at this computer already chose to restart when idle.
     setSnapshot({ restartPending: true });
     expect(
       await call(controller, 'core.update.apply', {
@@ -744,6 +757,7 @@ describe('updates over a remote session, across protocol versions', () => {
       ...keyed('apply-withdrawn'),
     });
     expect(attempts).toEqual(['1.4.0']);
+    // An update check here withdraws the waiting restart.
     setSnapshot({ restartPending: false });
     expect(attempts).toEqual(['1.4.0', null]);
   });
@@ -815,6 +829,8 @@ describe('updates over a remote session, across protocol versions', () => {
     expect(await call(controller, 'core.update.status.get', {})).toMatchObject({
       ok: true,
     });
+    // Not an update operation, and no channel, even one on the one-window
+    // list: below the floor the compatible-hello gate refuses it (CAN-4182).
     expect(await call(controller, 'core.chat.list', {})).toMatchObject({
       ok: false,
       error: { kind: 'failed_precondition', code: 'controller_incompatible' },
@@ -858,6 +874,13 @@ describe('updates over a remote session, across protocol versions', () => {
   });
 });
 
+/*
+ * CAN-4182 PR 4: the per-call gate. A core operation beyond `core.update.*`
+ * needs a compatible hello that announced delivery expiries, and every such
+ * call or subscription carries an expiry on the host's session clock, checked
+ * before dispatch. No such operation is served yet, so a call that passes the
+ * gate reaches `capability_unavailable`.
+ */
 describe('the per-call gate for core operations beyond updates (CAN-4182)', () => {
   const COMPATIBLE = { version: HOST_VERSION, expiries: true };
   const SessionClockSchema = z.object({
@@ -870,6 +893,7 @@ describe('the per-call gate for core operations beyond updates (CAN-4182)', () =
     current = null;
   });
 
+  /** A host whose wall and monotonic clocks the test moves. */
   async function gated(): Promise<{
     controller: RpcPeer;
     sleep: (ms: number) => void;
@@ -888,6 +912,7 @@ describe('the per-call gate for core operations beyond updates (CAN-4182)', () =
       controller: current.controller,
       hold: current.hold,
       release: current.release,
+      // A sleep: the wall clock runs on while the monotonic clock pauses.
       sleep: (ms) => {
         time.wall += ms;
       },
@@ -895,6 +920,7 @@ describe('the per-call gate for core operations beyond updates (CAN-4182)', () =
         time.wall += ms;
         time.monotonic += ms;
       },
+      // The system reports a resume from sleep.
       resume: () => {
         time.resumes += 1;
       },
@@ -935,6 +961,7 @@ describe('the per-call gate for core operations beyond updates (CAN-4182)', () =
         operation: 'core.chat.events',
       }),
     ).toMatchObject(refused);
+    // Its update operations stay reachable, with no expiry.
     expect(await call(controller, 'core.update.status.get', {})).toMatchObject({
       ok: true,
     });
@@ -961,6 +988,7 @@ describe('the per-call gate for core operations beyond updates (CAN-4182)', () =
       ok: false,
       error: { kind: 'failed_precondition', code: 'stale_clock' },
     });
+    // An expiry already past when the call arrives.
     const expiry = { at: clock.reading + 1_000, generation: clock.generation };
     tick(1_500);
     for (const method of [
@@ -978,6 +1006,7 @@ describe('the per-call gate for core operations beyond updates (CAN-4182)', () =
         error: { kind: 'deadline_exceeded', code: 'delivery_expired' },
       });
     }
+    // A live expiry passes the gate and meets the served check.
     expect(
       await stamped(controller, REMOTE_METHODS.coreCall, {
         operation: 'core.chat.list',
@@ -986,161 +1015,8 @@ describe('the per-call gate for core operations beyond updates (CAN-4182)', () =
     ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
   });
 
-  it('refuses the Cloud account key login, status and sign-out to a paired computer or browser (CAN-10811)', async () => {
-    const dispatched: string[] = [];
-    for (const kind of ['desktop', 'browser'] as const) {
-      current = await harness(undefined, kind, () =>
-        createRemoteCoreAccess(
-          () => {
-            dispatched.push(kind);
-            throw new Error('A refused call reached the dispatcher.');
-          },
-          () => null,
-        ),
-      );
-      const { controller } = current;
-      const clock = await hello(controller, COMPATIBLE);
-      const expiry = {
-        at: clock.reading + 60_000,
-        generation: clock.generation,
-      };
-      for (const [operation, params] of [
-        [
-          'core.integration.cloudAccount.connectWithKey',
-          {
-            apiKey: 'csk-paired-0123456789',
-            replace: true,
-            ...keyed('login'),
-          },
-        ],
-        ['core.integration.cloudAccount.status.get', {}],
-        [
-          'core.integration.cloudAccount.disconnect',
-          { expectedCredentialGeneration: 0, ...keyed('logout') },
-        ],
-      ] as const) {
-        expect(
-          await stamped(controller, REMOTE_METHODS.coreCall, {
-            operation,
-            params,
-            expiry,
-          }),
-        ).toMatchObject({
-          ok: false,
-          error: {
-            kind: 'capability_unavailable',
-            message: `This computer does not serve ${operation} version 1.`,
-          },
-        });
-      }
-      await current.close();
-      current = null;
-    }
-    expect(dispatched).toEqual([]);
-  });
-
-  it.each([
-    { name: 'a paired computer', kind: 'desktop' as const },
-    { name: 'a remote browser', kind: 'browser' as const },
-  ])(
-    'offers $name no Bot approvals operation, and refuses each one before the dispatcher (CAN-9905)',
-    async ({ kind }) => {
-      let dispatched = 0;
-      current = await harness(undefined, kind, () =>
-        createRemoteCoreAccess(
-          () => {
-            dispatched += 1;
-            throw new Error('A refused call reached the dispatcher.');
-          },
-          () => null,
-        ),
-      );
-      const { controller } = current;
-      const greeting = HelloResultSchema.parse(
-        await controller.request(REMOTE_METHODS.hello, COMPATIBLE),
-      );
-      const clock = SessionClockSchema.parse(greeting.clock);
-      const expiry = {
-        at: clock.reading + 60_000,
-        generation: clock.generation,
-      };
-      const chat = { projectId: 'app-advisor', worktreeId: 'w', chatId: 'c' };
-      const approvalId = `bot_approval_${'0'.repeat(36)}`;
-      const contextKey = 'b'.repeat(64);
-      const calls: Readonly<Record<string, object>> = {
-        'core.bots.approvals.list': {},
-        'core.bots.approvals.checkTool': {
-          chat,
-          toolName: 'Bash',
-          toolInput: { command: 'ls' },
-          toolUseId: 't',
-        },
-        'core.bots.approvals.resolve': {
-          request: {
-            botId: 'app-advisor',
-            chat,
-            surface: 'native',
-            toolKey: 'Bash',
-            actionKey: 'native:Bash',
-            actionClass: 'shell',
-            fingerprint: 'a'.repeat(64),
-            contextKey,
-            context: { kind: 'personal' },
-            requestedMode: 'asks-first',
-            call: { command: 'ls' },
-          },
-          toolUseId: 't',
-        },
-        'core.bots.approvals.claim': {
-          approvalId,
-          botId: 'app-advisor',
-          chat,
-          contextKey,
-          toolUseId: 't',
-          replayable: false,
-        },
-        'core.bots.approvals.answer': {
-          approvalId,
-          expectedRevision: 1,
-          decision: 'approved',
-        },
-        'core.bots.approvals.removeRule': {
-          rule: {
-            kind: 'upload',
-            ruleId: `bot_upload_rule_${'0'.repeat(36)}`,
-            scope: { kind: 'personal' },
-          },
-        },
-      };
-      const definitions = {
-        ...BOT_APPROVAL_QUERY_DEFINITIONS,
-        ...BOT_APPROVAL_INSTRUCTION_DEFINITIONS,
-      };
-      expect(Object.keys(calls).sort()).toEqual(
-        Object.keys(definitions).sort(),
-      );
-      for (const [operation, definition] of Object.entries(definitions)) {
-        const params = calls[operation];
-        expect(definition.params.safeParse(params).success).toBe(true);
-        expect(greeting.coreOperations ?? {}).not.toHaveProperty([operation]);
-        expect(
-          await stamped(controller, REMOTE_METHODS.coreCall, {
-            operation,
-            params,
-            expiry,
-          }),
-        ).toMatchObject({
-          ok: false,
-          error: {
-            kind: 'capability_unavailable',
-            message: `This computer does not serve ${operation} version 1.`,
-          },
-        });
-      }
-      expect(dispatched).toBe(0);
-    },
-  );
-
+  // The params check runs before the gate: a half-built stamp is a client bug,
+  // refused as an RPC error and never dispatched; the session keeps serving.
   it('refuses an expiry missing a field before the gate', async () => {
     const { controller } = await gated();
     const clock = await hello(controller, COMPATIBLE);
@@ -1160,6 +1036,8 @@ describe('the per-call gate for core operations beyond updates (CAN-4182)', () =
     ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
   });
 
+  // A frame the relay held, or a resume replayed, reaches the same check on
+  // arrival: its expiry has passed by then, so it is never run.
   it('refuses a delivery the relay held past its expiry', async () => {
     const { controller, tick, hold, release } = await gated();
     const clock = await hello(controller, COMPATIBLE);
@@ -1182,6 +1060,7 @@ describe('the per-call gate for core operations beyond updates (CAN-4182)', () =
     const before = await hello(controller, COMPATIBLE);
     sleep(60_000);
 
+    // The first request after the sleep already reads the new generation.
     const after = SessionClockSchema.parse(
       await controller.request(REMOTE_METHODS.sessionClock, {}),
     );
@@ -1201,12 +1080,15 @@ describe('the per-call gate for core operations beyond updates (CAN-4182)', () =
         expiry: { at: after.reading + 60_000, generation: after.generation },
       }),
     ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
+    // An update call carries no expiry, so no sleep fails it.
     sleep(60_000);
     expect(await call(controller, 'core.update.status.get', {})).toMatchObject({
       ok: true,
     });
   });
 
+  // Where the monotonic clock counts through sleep (Windows), wall and
+  // monotonic agree, so only the system's resume event marks the sleep.
   it('starts a new clock generation on a resume the clocks do not show', async () => {
     const { controller, tick, resume } = await gated();
     const before = await hello(controller, COMPATIBLE);
@@ -1246,6 +1128,8 @@ describe('the per-call gate for core operations beyond updates (CAN-4182)', () =
   it('reads the new generation in a hello after the host sleeps', async () => {
     const { controller, sleep } = await gated();
     sleep(60_000);
+    // A session's clock starts at generation 1; the hello itself notices
+    // the sleep, so its reading is already on the next one.
     const greeted = await hello(controller, COMPATIBLE);
     expect(greeted.generation).toBe(2);
     expect(
@@ -1264,6 +1148,7 @@ describe("a browser's search patterns (CAN-8946)", () => {
     current = null;
   });
 
+  /** A browser's session to a host that records each search it dispatches. */
   async function browser(): Promise<{
     search: (globs: {
       include?: string[];
@@ -1345,6 +1230,7 @@ describe("a browser's search patterns (CAN-8946)", () => {
         include: ['src/**/*.ts', '!**/*.d.ts', 'docs/[a-c]?.md', 'b[^0-9].ts'],
         exclude: ['**/node_modules/**', '*'],
       },
+      // At every limit: 16 patterns a list, 1,024 characters in all.
       {
         include: Array.from({ length: 16 }, () => 'x'.repeat(32)),
         exclude: Array.from({ length: 16 }, () => 'y'.repeat(32)),
@@ -1353,11 +1239,13 @@ describe("a browser's search patterns (CAN-8946)", () => {
     ];
     for (const globs of served)
       expect([globs, await search(globs)]).toMatchObject([globs, { ok: true }]);
+    // Each dispatched search carries its pattern lists as sent.
     expect(searches).toMatchObject(served);
   });
 
   it('refuses patterns outside the bounded grammar before dispatch', async () => {
     const { search, searches } = await browser();
+    // The first seven backtracked in picomatch on ordinary names (CAN-8398 1c).
     const refused = [
       '**/(a+)+b',
       '**/([^/]+)+x',
@@ -1371,14 +1259,20 @@ describe("a browser's search patterns (CAN-8946)", () => {
       '[[:alpha:]]',
       '[!a]',
       '[!a-c]x',
+      // picomatch also reads a class with no range or special character as
+      // its literal text, so it keeps picomatch locally and is refused here.
       '[id]',
       '[ab]',
       'app/[id]/page.tsx',
+      // picomatch unquotes `"`, and compiles these whole patterns through
+      // fast paths the bounded matcher doesn't follow.
       'src/"my file.ts"',
       '*.*',
       '**/*.*',
       '!*.*',
       '!**/*.*',
+      // picomatch's class matches `/` here, and it escapes only the first of
+      // a doubled `+`, `$` or `^`.
       'docs[ -~]README.md',
       '[^.-0]x',
       'C++*.md',
@@ -1427,22 +1321,46 @@ const NEW_CONTROLLER = {
 interface ControllerFixture {
   deviceId: string;
   connection: RemoteHostConnection;
+  /**
+   * Holds the host through the main window's windowless connections with the
+   * one-window policy (CAN-7770), on the same host and connect as
+   * `connection`, recording every event they report.
+   */
   holdWindowless: () => {
     connections: PairedComputerConnections;
     deviceId: string;
     events: PairedComputerEvent[];
+    /** The update phase each state event carried, as a listener reads it. */
     phases: (RemoteHostUpdateStatus['phase'] | null)[];
   };
   setSnapshot: (next: Partial<DesktopUpdateSnapshot>) => void;
   setAllowed: (allowed: boolean) => void;
+  /** Turns the switch off without the host's stream reporting it yet. */
   refuseWritesQuietly: () => void;
   installs: string[];
+  /** Sessions the host answered, in order. */
   sessions: RemoteHostSession[];
+  /** Times the window would reload after a new session. */
   reconnects: { count: number };
+  /**
+   * The connection drops; the host keeps running. With `offline`, it can't
+   * be reached again until `comeBack` is called.
+   */
   dropSession: (options?: { offline: boolean }) => { comeBack: () => void };
+  /**
+   * The host goes away to install; it answers again, on `version`, once
+   * `comeBack` is called.
+   */
   restartHost: (version: typeof HOST_VERSION) => { comeBack: () => void };
+  /** The version the host's next hello reports, without a restart. */
   setHostVersion: (version: typeof HOST_VERSION) => void;
+  /** Channels the host's bridge was asked to run. */
   bridgeCalls: string[];
+  /**
+   * The relay toward this computer. `hold` keeps the host's frames from
+   * arriving; `outage` drops this computer's relay connection, losing what
+   * was held, until the returned `restore`, when the session resumes.
+   */
   relay: {
     hold: () => void;
     held: () => number;
@@ -1451,6 +1369,10 @@ interface ControllerFixture {
   close: () => Promise<void>;
 }
 
+/**
+ * A real controller connection to a host that serves `core.update` over
+ * real handshaken sessions, one per connect, so the host can restart.
+ */
 async function controllerFixture(
   options: {
     controller?: typeof HOST_VERSION;
@@ -1458,9 +1380,13 @@ async function controllerFixture(
     hostPlatform?: 'darwin' | 'win32';
     serveCore?: boolean;
     minIntervalMs?: number;
+    /** The host's version until it restarts; the current protocol if absent. */
     hostVersion?: typeof HOST_VERSION;
+    /** How long the host takes on a hello before it reads its clock. */
     helloDelayMs?: number;
+    /** The host's clocks, which the test moves; the real ones if absent. */
     hostClock?: HostClocks;
+    /** Wraps the host's core access, as an older host would answer. */
     wrapCore?: (core: RemoteCoreAccess) => RemoteCoreAccess;
   } = {},
 ): Promise<ControllerFixture> {
@@ -1517,6 +1443,7 @@ async function controllerFixture(
     },
     cancelScheduledRestart: () => setSnapshot({ restartPending: false }),
   };
+  // Each run of the host has its own core.update handlers and stream epoch.
   const runs: Array<ReturnType<typeof createCanopyDispatcher>> = [];
   const startRun = (): ReturnType<typeof createCanopyDispatcher> => {
     const run = updateDispatcher(
@@ -1574,6 +1501,7 @@ async function controllerFixture(
         session: responder,
         kind: 'desktop',
         attributedDeviceId: responder.peerDeviceId,
+        // A compatible session starts its bridge at once.
         createBridge: (): Promise<HostBridge> => Promise.resolve(bridge),
         mainWindowPushes: {
           subscribe: (): (() => void) => (): void => undefined,
@@ -1587,6 +1515,7 @@ async function controllerFixture(
         isAuthorized: (): boolean => true,
         version: hostVersion,
         hello: (): { name: string; platform: 'darwin' | 'win32' } => {
+          // Spent before the host reads its clock for the reply.
           const until = performance.now() + (options.helloDelayMs ?? 0);
           while (performance.now() < until);
           return {
@@ -1691,6 +1620,7 @@ async function controllerFixture(
       offline = true;
       sessions.at(-1)?.rpc.close('closed');
       dispatcher = startRun();
+      // A fresh process: nothing checked, nothing pending.
       setSnapshot({
         phase: 'idle',
         availableVersion: null,
@@ -1731,6 +1661,7 @@ describe('updating an older host from the controller (slice 3)', () => {
   });
 
   it('keeps the session for updates, updates the host and reconnects once it restarts', async () => {
+    // Rate-limited between steps: the controller waits as the host says.
     fixture = await controllerFixture({ minIntervalMs: 20 });
     const { connection, installs } = fixture;
 
@@ -1743,6 +1674,7 @@ describe('updating an older host from the controller (slice 3)', () => {
       hostFlavor: 'stable',
     });
     expect(connection.ended).toBe(false);
+    // Nothing but the host's updates goes over the kept session.
     await expect(connection.invoke('update:get-state', [])).rejects.toThrow(
       'Update Studio to connect.',
     );
@@ -1764,6 +1696,7 @@ describe('updating an older host from the controller (slice 3)', () => {
     );
     restart.comeBack();
     await waitUntil(() => connection.update?.phase === 'ready', 'came back');
+    // Back on the same version: the install did not take.
     expect(connection.update?.reason).toBe('restarted-without-updating');
 
     await connection.updateHost('update');
@@ -1777,6 +1710,7 @@ describe('updating an older host from the controller (slice 3)', () => {
     await waitUntil(() => connection.status === 'connected', 'connected');
     expect(connection.update).toBeNull();
     expect(connection.ended).toBe(false);
+    // The window that could not load reloads now.
     expect(fixture.reconnects.count).toBe(1);
   });
 
@@ -1801,6 +1735,7 @@ describe('updating an older host from the controller (slice 3)', () => {
       hostVersion: '1.3.0',
       localVersion: '1.4.0',
     });
+    // Nothing but its update goes to it.
     await expect(
       connections.invoke(deviceId, 'chat:get-state', []),
     ).rejects.toThrow();
@@ -1814,6 +1749,8 @@ describe('updating an older host from the controller (slice 3)', () => {
     await waitUntil(() => update()?.phase === 'restarting', 'restarting');
     updated.comeBack();
     await waitUntil(() => state()?.status === 'connected', 'connected');
+    // Each step reached the window's listener as a state change, in order,
+    // then the connected state (no update) once it was back.
     const steps = new Set(['checking', 'downloading', 'waiting', 'restarting']);
     const seen = phases
       .filter((phase) => phase === null || steps.has(phase))
@@ -1825,6 +1762,7 @@ describe('updating an older host from the controller (slice 3)', () => {
       'restarting',
       null,
     ]);
+    // The sidebar reads the computer's tasks again.
     expect(events).toContainEqual({ type: 'reconnected', deviceId });
   });
 
@@ -1842,6 +1780,8 @@ describe('updating an older host from the controller (slice 3)', () => {
       return current?.status === 'needs-update' ? current.update : null;
     };
     await waitUntil(() => update()?.phase === 'ready', 'ready');
+    // The window lets go after the check is sent: the download that would
+    // follow isn't, and the step leaves no failure behind for other windows.
     let held = true;
     await connections.updateComputer(deviceId, 'update', () => {
       const now = held;
@@ -1854,6 +1794,7 @@ describe('updating an older host from the controller (slice 3)', () => {
     );
     expect(installs).toEqual(['check']);
     expect(update()?.detail).toBeNull();
+    // Nothing is sent once it no longer holds the computer.
     await expect(
       connections.updateComputer(deviceId, 'restart-now', () => false),
     ).rejects.toThrow();
@@ -1879,11 +1820,15 @@ describe('updating an older host from the controller (slice 3)', () => {
       phase: 'unavailable',
       reason: 'windows-host',
     });
+    // No update runs on it from here.
     await expect(
       connections.updateComputer(deviceId, 'update'),
     ).rejects.toThrow("The other computer isn't waiting for an update.");
     expect(fixture.installs).toEqual([]);
 
+    // Reconnect asks it again, on a new session, and it says the same from
+    // its new hello. Until it answers, its last status stays, so the
+    // window's notice does too.
     fixture.setHostVersion({
       protocolVersion: DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION - 1,
       appVersion: '1.3.1',
@@ -1900,6 +1845,7 @@ describe('updating an older host from the controller (slice 3)', () => {
     });
     expect(fixture.installs).toEqual([]);
 
+    // A computer nothing holds is refused.
     connections.closeAll();
     await expect(
       connections.updateComputer(deviceId, 'update'),
@@ -1917,6 +1863,7 @@ describe('updating an older host from the controller (slice 3)', () => {
     fixture.dropSession();
     await waitUntil(() => fixture?.sessions.length === 2, 'reconnected');
     await waitUntil(() => connection.update?.phase === 'waiting', 'waiting');
+    // The same run answered: nothing restarted, and the restart is still ours.
     expect(connection.update).toMatchObject({ reason: null, canCancel: true });
     expect(installs).toEqual(['check', 'download', 'when_idle']);
   });
@@ -1935,6 +1882,7 @@ describe('updating an older host from the controller (slice 3)', () => {
 
     await connection.updateHost('update');
     await waitUntil(() => connection.update?.phase === 'waiting', 'waiting');
+    // The person at the host withdraws it there.
     setSnapshot({ restartPending: false });
     await waitUntil(() => connection.update?.phase === 'ready', 'withdrawn');
     expect(connection.update?.reason).toBe('cancelled-at-host');
@@ -1945,6 +1893,7 @@ describe('updating an older host from the controller (slice 3)', () => {
     const { connection, setSnapshot, installs } = fixture;
     connection.keepConnected();
     await waitUntil(() => connection.update?.phase === 'ready', 'ready');
+    // The person at the host already downloaded and scheduled the restart.
     setSnapshot({
       phase: 'downloaded',
       availableVersion: '1.4.0',
@@ -1979,8 +1928,10 @@ describe('updating an older host from the controller (slice 3)', () => {
     await waitUntil(() => connection.update?.phase === 'ready', 'cancelled');
     expect(installs).toEqual(['when_idle']);
 
+    // Inside the host's rate limit: the next apply waits out its delay.
     await connection.updateHost('update');
     await new Promise((resolve) => setTimeout(resolve, 50));
+    // Meanwhile someone at the host schedules a restart and withdraws it.
     setSnapshot({ restartPending: true });
     await waitUntil(() => connection.update?.phase === 'waiting', 'theirs');
     setSnapshot({ restartPending: false });
@@ -1989,6 +1940,7 @@ describe('updating an older host from the controller (slice 3)', () => {
       'withdrawn',
     );
     await new Promise((resolve) => setTimeout(resolve, 400));
+    // The waiting request was never sent: their cancel stands.
     expect(installs).toEqual(['when_idle']);
     expect(connection.update?.phase).toBe('ready');
   });
@@ -2049,6 +2001,7 @@ describe('updating an older host from the controller (slice 3)', () => {
     await waitUntil(() => connection.update?.phase === 'ready', 'allowed');
     expect(installs).toEqual([]);
 
+    // A step refused while the switch is off clears once it is back on.
     fixture.refuseWritesQuietly();
     await connection.updateHost('update');
     await waitUntil(
@@ -2070,6 +2023,7 @@ describe('updating an older host from the controller (slice 3)', () => {
       phase: 'ready',
       hostVersion: '1.4.0',
     });
+    // Nothing keeps the session: the host sees it close.
     await waitUntil(
       () => fixture?.sessions[0]?.rpc.isClosed === true,
       'the session closed',
@@ -2147,7 +2101,10 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
         { ...scope, chatId: 'chat-1', expectedUserMessageId: 'user-1' },
       ]),
     ).toBe(30_000);
+    // Not on the write list: the default, never none.
     expect(await deadlineOf('chat:get-state', [scope])).toBe(60_000);
+    // A send waits as long as it takes, until a timed-out send can wait to
+    // be confirmed rather than invite a second one (CAN-8536 part 2).
     expect(
       await deadlineOf('chat:command', [
         envelope({
@@ -2160,6 +2117,9 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
     ).toBeNull();
   });
 
+  // A paired spawn carries when its controller stops waiting, on the host's
+  // session clock (CAN-9276); the host refuses it before dispatch once that
+  // has passed.
   describe("a paired spawn's expiry (CAN-9276)", () => {
     const spawn = { ...scope, cols: 80, rows: 24 };
     const connected = async (
@@ -2175,6 +2135,7 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
       );
       return held;
     };
+    /** The invoke sent while `act` ran, and the session it went on. */
     const sentDuring = async (
       act: () => Promise<unknown>,
     ): Promise<{ params: Record<string, unknown>; rpc: RpcPeer }> => {
@@ -2203,11 +2164,14 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
         generation: 1,
         at: expect.any(Number) as number,
       });
+      // Any other call keeps only this computer's deadline, so a write the
+      // relay held through an outage still runs when it resumes.
       const read = await sentDuring(() =>
         held.connections.invoke(held.deviceId, 'chat:get-state', [scope]),
       );
       expect(read.params.expiry).toBeUndefined();
       await fixture?.close();
+      // A host without one, as an older host: nothing is sent.
       held = await connected({ serveCore: false });
       const older = await sentDuring(() =>
         held.connections.invoke(held.deviceId, 'terminal:task-spawn', [spawn]),
@@ -2216,6 +2180,7 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
     });
 
     it("errs early, never late: the base is timed from when the host's reading arrived", async () => {
+      // The host spends 300 ms on the hello before it reads its clock.
       const held = await connected({ helloDelayMs: 300 });
       const sentAt = performance.now();
       const { params, rpc } = await sentDuring(() =>
@@ -2225,6 +2190,8 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
       const now: unknown = await rpc.request(REMOTE_METHODS.sessionClock, {});
       const { reading } = now as { reading: number };
       const expiry = params.expiry as { at: number };
+      // The host's clock when this computer stops waiting, 60 s after the
+      // send: the expiry may come before it, never after.
       expect(expiry.at).toBeLessThanOrEqual(
         reading - (readAt - sentAt) + 60_000 + 50,
       );
@@ -2232,6 +2199,7 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
 
     it("sends none on a base this computer's sleep made stale", async () => {
       const held = await connected();
+      // The wall clock moves on 10 s the monotonic clock never saw.
       const slept = jest
         .spyOn(Date, 'now')
         .mockReturnValue(Date.now() + 10_000);
@@ -2247,7 +2215,14 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
       }
     });
 
+    // A session.clock reply the relay held through an outage was read
+    // before it (CAN-9335).
     describe('across a relay outage during a clock read', () => {
+      /**
+       * Starts a clock read whose reply the relay holds, runs `during` while
+       * it is pending, then drops the relay while the host's clock moves on
+       * 70 s, past a spawn's 60 s, and resumes the session.
+       */
       const outageDuringRead = async (
         during: (held: Awaited<ReturnType<typeof connected>>) => unknown = () =>
           undefined,
@@ -2262,6 +2237,8 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
         });
         const outage = fixture as ControllerFixture;
         outage.relay.hold();
+        // A base this computer's sleep made stale starts a read; the spawn
+        // goes out without an expiry.
         const request = jest.spyOn(RpcPeer.prototype, 'request');
         const slept = jest
           .spyOn(Date, 'now')
@@ -2279,6 +2256,7 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
         slept.mockRestore();
         request.mockRestore();
         await during(held);
+        // The host answers; its replies wait at the relay.
         await waitUntil(() => outage.relay.held() >= 2, 'the host answered');
         const { restore } = outage.relay.outage();
         await waitUntil(
@@ -2320,6 +2298,7 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
               (error: unknown) => String(error),
             );
         });
+        // Refused here, before it went out, not by the host on a stale clock.
         expect(await waited).toContain('is resuming');
       });
     });
@@ -2337,6 +2316,8 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
         await held.connections.invoke(held.deviceId, 'chat:get-state', [scope]);
         expect(settled).not.toHaveBeenCalled();
         request.mockClear();
+        // A clock read is under way when each spawn is made (each replaces the
+        // last, so the second spawn never sees the first, already-finished read).
         let finish: () => void = () => undefined;
         const pendingRead = (): void => {
           settled.mockReturnValue(
@@ -2353,6 +2334,8 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
               () => 'refused',
             );
 
+        // Made while suspended: refused at once, without waiting on the read,
+        // even though the session resumes as the read finishes.
         pendingRead();
         let status = jest
           .spyOn(RemoteHostConnection.prototype, 'status', 'get')
@@ -2370,6 +2353,7 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
         expect(await whileSuspended).toBe('refused');
         expect(settled).not.toHaveBeenCalled();
 
+        // Suspended while it waited on the read: refused once it settles.
         pendingRead();
         const waited = spawnNow();
         await waitUntil(
@@ -2625,6 +2609,7 @@ describe('installed package updates visible to the host and paired computer (CAN
         writeStatus('1.23.0');
         await jest.advanceTimersByTimeAsync(62_000);
         await drainUntil(() => observed === 'installed-changed');
+        // Drain reads queued by both fs.watch and the stat poll before asserting readiness.
         await packageWatch.readNow();
         expect(updater?.isInstalledUpdateRelaunchReady()).toBe(true);
         expect(updater?.getUpdateState()).toMatchObject({
@@ -2682,29 +2667,9 @@ describe('installed package updates visible to the host and paired computer (CAN
   );
 });
 
-registerRestartWhenIdleDaemonTurnSuite();
-
-const preferencesStore = jest.requireActual<object>(
-  '../../lib/preferences-store',
-);
-const mainLogger = jest.requireActual<object>('electron-log/main.js');
-
-function isolateUpdateWindow(load: () => void): void {
-  jest.doMock('../../lib/preferences-store', () => preferencesStore);
-  jest.doMock('electron-log/main.js', () => mainLogger);
-  try {
-    jest.isolateModules(load);
-  } finally {
-    jest.dontMock('electron-log/main.js');
-    jest.dontMock('../../lib/preferences-store');
-  }
-}
-
-function forgetWindowMock(name: string): void {
-  jest.doMock(name, () => ({}));
-  jest.dontMock(name);
-}
-
+// CAN-4735: a build before v1.24.0 reads version 2 annotation files as empty
+// and replaces them on its first write, so a targeted update never goes below
+// it. internal-514 is the first internal build with v1.24.0's code.
 const TargetVersionListSchema = z.object({
   items: z.array(z.object({ tag: z.string() })),
   nextCursor: z.string().nullable(),
@@ -2725,6 +2690,13 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
     }),
   });
 
+  /**
+   * Loads the real updater as an internal build on `platform` and runs
+   * `run` with the window's real preload API over the real update IPC
+   * handlers, a fake electron-updater and every GitHub request recorded.
+   * The release list serves `releasePages` in order, linking each page to
+   * the next; a `null` page fails with HTTP 503.
+   */
   async function withInternalUpdater(
     platform: 'darwin' | 'linux',
     run: (context: {
@@ -2735,12 +2707,6 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
         setFeedURL: jest.Mock;
       };
       requested: string[];
-      updater: typeof Updater;
-      appUpdater: EventEmitter;
-      nativeUpdater: EventEmitter;
-      checkForUpdates: jest.Mock;
-      downloadUpdate: jest.Mock;
-      quitAndInstall: jest.Mock;
     }) => Promise<void>,
     releasePages: (string[] | null)[] = [
       ['internal-513', 'internal-514', 'internal-600'],
@@ -2751,19 +2717,12 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
       '__CANOPY_RELEASE_FLAVOR__',
     );
     Reflect.set(globalThis, '__CANOPY_RELEASE_FLAVOR__', 'internal');
-    const nativeUpdater = new EventEmitter();
-    const appUpdater = new EventEmitter();
-    const checkForUpdates = jest.fn(() => Promise.resolve(null));
-    const downloadUpdate = jest.fn(() => Promise.resolve([]));
-    const quitAndInstall = jest.fn();
-    const autoUpdater = Object.assign(appUpdater, {
+    const autoUpdater = {
       allowDowngrade: false,
       allowPrerelease: false,
       setFeedURL: jest.fn(),
-      checkForUpdates,
-      downloadUpdate,
-      quitAndInstall,
-    });
+      checkForUpdates: jest.fn(() => Promise.resolve(null)),
+    };
     const requested: string[] = [];
     const handlers = new Map<
       string,
@@ -2792,12 +2751,12 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
       'contextIsolated',
     );
     let updater: typeof Updater | undefined;
-    let fetchSpy: jest.SpiedFunction<typeof fetch> | undefined;
     try {
       Object.defineProperty(process, 'contextIsolated', {
         configurable: true,
         value: true,
       });
+      // The window reaches the updater through its preload and ipcMain.
       jest.doMock('electron', () => {
         const electron = jest.requireActual<typeof Electron>('electron');
         return {
@@ -2807,7 +2766,6 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
             getVersion: (): string => '9999.0.0-internal.600',
             isPackaged: true,
           },
-          autoUpdater: nativeUpdater,
           ipcMain: {
             ...electron.ipcMain,
             removeHandler: (channel: string): void => {
@@ -2842,6 +2800,7 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
         default: { autoUpdater },
         autoUpdater,
       }));
+      // A supported Linux install: an x64 Debian package.
       jest.doMock('../../updater/linux-manual-update', () => ({
         ...jest.requireActual<typeof LinuxManualUpdate>(
           '../../updater/linux-manual-update',
@@ -2868,7 +2827,7 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
         resolveGitHubToken: (): Promise<string> =>
           Promise.resolve('test-token'),
       }));
-      isolateUpdateWindow(() => {
+      jest.isolateModules(() => {
         updater = jest.requireActual<typeof Updater>('../../updater');
         jest
           .requireActual<typeof UpdateIpc>('../../ipc/update')
@@ -2888,6 +2847,7 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
           );
         jest.requireActual('../../../preload/index');
       });
+      // Every platform's feed file, so each release offers this host's.
       const { BRAND } = jest.requireActual<typeof CurrentBrand>(
         '@canopy/brand/current',
       );
@@ -2909,7 +2869,7 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
         prerelease: true,
         assets,
       });
-      fetchSpy = jest
+      jest
         .spyOn(globalThis, 'fetch')
         .mockImplementation((input): Promise<Response> => {
           const url =
@@ -2942,6 +2902,7 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
           );
         });
       if (!updater) throw new Error('The updater did not load');
+      // A local window: the preload loaded with no paired-window context.
       expect(exposed.get('localPlatform')).toBeTruthy();
       expect(exposed.get('platform')).toBe(exposed.get('localPlatform'));
       await run({
@@ -2949,16 +2910,10 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
         invoked,
         autoUpdater,
         requested,
-        updater,
-        appUpdater,
-        nativeUpdater,
-        checkForUpdates,
-        downloadUpdate,
-        quitAndInstall,
       });
     } finally {
       updater?.stopUpdater();
-      fetchSpy?.mockRestore();
+      jest.restoreAllMocks();
       if (contextIsolated)
         Object.defineProperty(process, 'contextIsolated', contextIsolated);
       else Reflect.deleteProperty(process, 'contextIsolated');
@@ -2970,9 +2925,8 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
         '../../updater/linux-manual-update',
         '@canopy/core-runtime/node/agent/session',
         '../../lib/github-auth',
-        '../../lib/preferences-store',
       ])
-        forgetWindowMock(name);
+        jest.dontMock(name);
       if (previousFlavor === undefined)
         Reflect.deleteProperty(globalThis, '__CANOPY_RELEASE_FLAVOR__');
       else Reflect.set(globalThis, '__CANOPY_RELEASE_FLAVOR__', previousFlavor);
@@ -2998,6 +2952,7 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
           'internal-600',
         ]);
 
+        // The floor itself is still a valid target.
         await api.update.checkForVersion({ tag: 'internal-514' });
         expect(autoUpdater.allowDowngrade).toBe(true);
         expect(autoUpdater.setFeedURL).toHaveBeenCalledTimes(1);
@@ -3055,6 +3010,7 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
       ],
     ));
 
+  // An empty search page with a cursor would read as "no matching releases".
   it('keeps a search scanning past a page wholly below the floor to a later match', () =>
     withInternalUpdater(
       'darwin',
@@ -3069,6 +3025,7 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
       [['internal-600'], ['internal-513', 'internal-512'], ['internal-550']],
     ));
 
+  // An old-line release published late can fill a page below the floor.
   it('reaches a supported release after an old-line page with the returned cursor', () =>
     withInternalUpdater(
       'darwin',
@@ -3088,6 +3045,7 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
       [['internal-600'], ['internal-513', 'internal-512'], ['internal-550']],
     ));
 
+  // A page of other flavors' releases says nothing about the floor.
   it('keeps paging past a page with none of its flavor', () =>
     withInternalUpdater(
       'darwin',
@@ -3104,111 +3062,7 @@ describe('targeted updates below the support floor (CAN-4735)', () => {
       [['internal-600'], ['v1.30.0-rc.2', 'v1.30.0-rc.1'], ['internal-550']],
     ));
 
-  async function withMacDownloadWaiting(
-    run: (context: {
-      updater: typeof Updater;
-      appUpdater: EventEmitter;
-      nativeUpdater: EventEmitter;
-      quitAndInstall: jest.Mock;
-      beforeInstall: jest.Mock;
-      download: Promise<unknown>;
-    }) => Promise<void>,
-  ): Promise<void> {
-    await withInternalUpdater('darwin', async (context) => {
-      const { api, updater, appUpdater, nativeUpdater } = context;
-      const info = { version: '9999.0.0-internal.514' };
-      const beforeInstall = jest.fn(() => Promise.resolve());
-      const requestedDownload = new Promise<void>((resolve) => {
-        context.downloadUpdate.mockImplementation(() => {
-          appUpdater.emit('update-downloaded', info);
-          resolve();
-          return Promise.resolve([]);
-        });
-      });
-      context.checkForUpdates.mockImplementation(() => {
-        appUpdater.emit('update-available', info);
-        return Promise.resolve(null);
-      });
-      updater.startUpdater(() => null, beforeInstall);
-      await api.update.checkForVersion({ tag: 'internal-514' });
-      const download = updater.downloadUpdate().then(
-        () => null,
-        (error: unknown) => error,
-      );
-      await requestedDownload;
-      await new Promise((resolve) => setImmediate(resolve));
-      await run({
-        updater,
-        appUpdater,
-        nativeUpdater,
-        quitAndInstall: context.quitAndInstall,
-        beforeInstall,
-        download,
-      });
-    });
-  }
-
-  it('offers the restart on macOS only once macOS itself has the update', () =>
-    withMacDownloadWaiting(
-      async ({
-        updater,
-        nativeUpdater,
-        quitAndInstall,
-        beforeInstall,
-        download,
-      }) => {
-        expect(updater.getUpdateState().phase).not.toBe('downloaded');
-        await expect(updater.installUpdate()).rejects.toThrow(
-          'No downloaded update is ready to install.',
-        );
-        expect(beforeInstall).not.toHaveBeenCalled();
-        expect(quitAndInstall).not.toHaveBeenCalled();
-
-        nativeUpdater.emit('update-downloaded');
-        expect(await download).toBeNull();
-        expect(updater.getUpdateState()).toMatchObject({
-          phase: 'downloaded',
-          info: { version: 'internal-514' },
-        });
-        await updater.installUpdate();
-        expect(beforeInstall).toHaveBeenCalledTimes(1);
-        expect(quitAndInstall).toHaveBeenCalledTimes(1);
-      },
-    ));
-
-  it('knows that quitting installs an update from the moment macOS has it, whatever a later check finds', () =>
-    withMacDownloadWaiting(
-      async ({ updater, appUpdater, nativeUpdater, download }) => {
-        expect(updater.installsUpdateOnQuit()).toBe(false);
-        nativeUpdater.emit('update-downloaded');
-        expect(await download).toBeNull();
-        expect(updater.installsUpdateOnQuit()).toBe(true);
-
-        appUpdater.emit('update-not-available');
-        expect(updater.getUpdateState().phase).toBe('not-available');
-        expect(updater.installsUpdateOnQuit()).toBe(true);
-        appUpdater.emit('error', new Error('The next download failed'));
-        expect(updater.getUpdateState().phase).toBe('error');
-        expect(updater.installsUpdateOnQuit()).toBe(true);
-      },
-    ));
-
-  it('shows an error when macOS refuses the downloaded update', () =>
-    withMacDownloadWaiting(
-      async ({ updater, nativeUpdater, quitAndInstall, download }) => {
-        nativeUpdater.emit('error', new Error('The update could not be read'));
-        expect(await download).toEqual(
-          new Error('The update could not be read'),
-        );
-        expect(updater.getUpdateState()).toMatchObject({
-          phase: 'error',
-          message: 'The update could not be read',
-        });
-        expect(updater.installsUpdateOnQuit()).toBe(false);
-        expect(quitAndInstall).not.toHaveBeenCalled();
-      },
-    ));
-
+  // Linux reports its own failures; the floor's reason must survive them.
   it('keeps the floor refusal on a Linux package install', () =>
     withInternalUpdater('linux', async ({ api, invoked, requested }) => {
       await expect(
@@ -3301,7 +3155,7 @@ describe('local updater actions in a handshaken paired window', () => {
         configurable: true,
         value: true,
       });
-      isolateUpdateWindow(() => {
+      jest.isolateModules(() => {
         jest.doMock('electron', () => {
           const electron = jest.requireActual<typeof Electron>('electron');
           return {
@@ -3462,7 +3316,7 @@ describe('local updater actions in a handshaken paired window', () => {
       if (contextIsolated)
         Object.defineProperty(process, 'contextIsolated', contextIsolated);
       else Reflect.deleteProperty(process, 'contextIsolated');
-      for (const module of mockedModules) forgetWindowMock(module);
+      for (const module of mockedModules) jest.dontMock(module);
       await fixture.close();
     }
   });

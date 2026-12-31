@@ -106,6 +106,11 @@ const conformanceWorldSchema = z.strictObject({
       }),
     ),
   }),
+  /**
+   * GitHub.com pull requests the signed-in owner can read, with the status
+   * each host must return (without `fetchedAt`, which the host stamps), and
+   * one the owner cannot see.
+   */
   pullRequests: z.strictObject({
     readable: z.array(
       z.strictObject({
@@ -120,6 +125,7 @@ const conformanceWorldSchema = z.strictObject({
     }),
   }),
   defaultModelId: idSchema,
+  /** The signed-in account's current organization memberships. */
   organizations: z
     .array(
       z.strictObject({
@@ -128,6 +134,10 @@ const conformanceWorldSchema = z.strictObject({
       }),
     )
     .min(1),
+  /**
+   * A workspace the calling chat must never reach, and an organization the
+   * signed-in account does not belong to.
+   */
   foreign: z.strictObject({
     workspaceId: idSchema,
     worktreeId: idSchema,
@@ -142,6 +152,7 @@ const conformanceWorldSchema = z.strictObject({
   callerDepth: z.number().int().nonnegative(),
 });
 
+/** The neutral world every conformance host seeds before the suite runs. */
 export type ConformanceWorld = z.output<typeof conformanceWorldSchema>;
 
 export function loadConformanceWorld(): ConformanceWorld {

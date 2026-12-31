@@ -3,6 +3,19 @@ import type {
   PipelinePackageResource,
 } from '@canopy/protocol/pipelines';
 
+/**
+ * Pure derivations over a package manifest, used by the publisher's dependency
+ * review to decide which rows are locked on and to explain why a private file
+ * is being copied. Kept out of the component file so both stay pure and
+ * independently testable.
+ */
+
+/**
+ * A resource is locked on when a step binding requires it directly or
+ * transitively; anything else is publisher-optional. Derived from the manifest
+ * rather than a server flag so the checkbox state always matches the closure
+ * actually being packaged.
+ */
 export function computeRequiredResourceIds(
   manifest: PipelinePackageManifestV1,
 ): Set<string> {
@@ -12,6 +25,7 @@ export function computeRequiredResourceIds(
   );
 }
 
+/** Expand selected roots to the exact transitive member closure packaged. */
 export function computeResourceClosureIds(
   manifest: PipelinePackageManifestV1,
   rootResourceIds: readonly string[],
@@ -32,6 +46,11 @@ export function computeResourceClosureIds(
   return included;
 }
 
+/**
+ * `Required by /review-loop → review-multi` — the shortest chain from a bound
+ * invocation down to this resource, so the publisher can see *why* a private
+ * file is being copied. Returns null for directly bound resources.
+ */
 export function describeDependencyReason(
   manifest: PipelinePackageManifestV1,
   resourceId: string,
@@ -44,6 +63,8 @@ export function describeDependencyReason(
   );
   if (boundIds.has(resourceId)) return null;
 
+  // Breadth-first from every directly bound resource so the reported chain is
+  // the shortest explanation rather than an arbitrary walk.
   const queue: string[][] = Array.from(boundIds, (id) => [id]);
   const seen = new Set<string>(boundIds);
   while (queue.length > 0) {

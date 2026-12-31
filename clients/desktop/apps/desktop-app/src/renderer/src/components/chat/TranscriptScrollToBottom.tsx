@@ -12,6 +12,7 @@ export const TranscriptScrollToBottom = memo(function TranscriptScrollToBottom({
   const visible = useSyncExternalStore(visibility.subscribe, visibility.get);
   if (!visible) return null;
   return (
+    // Above the pinned user bubble (z-20).
     <div className="absolute left-1/2 bottom-3 z-30 flex -translate-x-1/2">
       <ScrollToBottomButton
         onClick={onClick}

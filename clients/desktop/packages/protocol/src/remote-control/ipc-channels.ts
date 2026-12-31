@@ -1,5 +1,26 @@
 import { SCRIPT_ACTIONS_CHANNELS } from '../script-actions';
 
+/**
+ * Every IPC channel the portable CanopyClient adapter (`@canopy/ipc-canopy-client`)
+ * can reach over a `RemoteIpcTransport`: invokes and push listeners.
+ * Keys match the desktop `IPC_CHANNELS` catalog key (pipeline channels use a
+ * `pipelines*` prefix), and the desktop catalogs reference these constants so
+ * both stay one value. Reachability per operation, including conditional and
+ * capability-gated branches, is in `./operation-channels`.
+ *
+ * This is the adapter's reach, not authority: a controller may use only its
+ * own allowlist, and the host's channel dispositions still apply (a few of
+ * these are `local` or `blocked` while controlling another computer).
+ * Host-local channels the adapter must never tunnel (`chat:event-output-reset`)
+ * and port-owned slices (settings, feedback, marketplace sources, external
+ * URLs) are deliberately absent. Of the marketplace, only the installed-item
+ * status reads and changes and the two plugin installs that take no source URL
+ * from a controller are here (CAN-7442); adding a marketplace, harness
+ * records, Codex compatibility and component reads stay port-owned. Transcript reads stay port-owned on the
+ * desktop; a controller without that port reads delegate transcripts through
+ * the narrow `chat:read-delegation-*` channels (CAN-7432), never the
+ * `managed-delegation:*` ones.
+ */
 export const REMOTE_IPC_CHANNELS = {
   homeListBranchTargets: 'home:list-branch-targets',
   activityFileDiff: 'activity:file-diff',
@@ -7,6 +28,7 @@ export const REMOTE_IPC_CHANNELS = {
   activityReadChatWorkflowAgentTranscript:
     'activity:read-chat-workflow-agent-transcript',
   activityStopBgProcess: 'activity:stop-bg-process',
+  // Harness setup (gap 1 of CAN-6718): the managed Antigravity CLI.
   antigravityRuntimeCancel: 'antigravity-runtime:cancel',
   antigravityRuntimeInstall: 'antigravity-runtime:install',
   antigravityRuntimeProgress: 'antigravity-runtime:progress',
@@ -18,20 +40,30 @@ export const REMOTE_IPC_CHANNELS = {
   appAdvisorToolResponse: 'app-advisor:tool-response',
   appAdvisorWatcherDelete: 'app-advisor:watcher-delete',
   appAdvisorWindowRendererReady: 'app-advisor:window-renderer-ready',
+  // CAN-7400: the Bot registry read for a host that announces `bots`.
   botsList: 'bots:list',
+  // CAN-8299: Archive and Unarchive a custom Bot, and the running archive's
+  // steps, for a host that announces `botsArchive`.
   botsArchive: 'bots:archive',
   botsArchiveProgress: 'bots:archive-progress',
   botsUnarchive: 'bots:unarchive',
+  // CAN-10466: a custom Bot's triggers, read only, for a browser whose host
+  // announces `botTriggers`.
   botsTriggersRead: 'bots:triggers:read',
+  // CAN-10512: a custom Bot's schedules, read only, for a browser whose host
+  // announces `botSchedules`.
   botsSchedulesRead: 'bots:schedules:read',
-  botWorkRead: 'bots:work:read',
-  botModeRead: 'bots:mode:read',
-  botSignInsRead: 'bots:sign-ins:read',
-  botSignInsAnswer: 'bots:sign-ins:answer',
+  // CAN-9877: the organization's suggested Bots not added on the computer,
+  // and the cue to read them again, for a host that announces
+  // `suggestedBots`.
   organizationSuggestedBotsChanged: 'organization-suggested-bots:changed',
   organizationSuggestedBotsList: 'organization-suggested-bots:list',
+  // CAN-9847: an agent's Slack interest terms and the removal of one, for a
+  // host that announces `slackInterestTerms`.
   slackInterestListTerms: 'slack-interest:list-terms',
   slackInterestRemoveTerm: 'slack-interest:remove-term',
+  // The fixed sign-in commands' text stream (no resize: see the browser
+  // sign-in policy in `./browser-arguments`).
   authTerminalExit: 'auth-terminal:exit',
   authTerminalOutput: 'auth-terminal:output',
   authTerminalStart: 'auth-terminal:start',
@@ -59,6 +91,8 @@ export const REMOTE_IPC_CHANNELS = {
   claudeModSurfaceCommand: 'claude-mods:surface-command',
   claudeModsGet: 'claude-mods:get',
   claudeModsUpdate: 'claude-mods:update',
+  // Codex sign-in. `codex-login:open-browser` is deliberately absent: only
+  // the computer's own window opens its browser.
   codexLoginCancel: 'codex-login:cancel',
   codexLoginRetryVerification: 'codex-login:retry-verification',
   codexLoginStart: 'codex-login:start',
@@ -155,6 +189,8 @@ export const REMOTE_IPC_CHANNELS = {
   pluginsInstallPlugin: 'plugins:install-plugin',
   preferencesChanged: 'preferences:changed',
   preferencesLoad: 'preferences:load',
+  // Only the tips or suggestions state, for controllers that are not served
+  // the full preferences (CAN-7434).
   preferencesLoadOnboardingTips: 'preferences:load-onboarding-tips',
   preferencesLoadSuggestions: 'preferences:load-suggestions',
   preferencesUpdateOnboardingTips: 'preferences:update-onboarding-tips',
@@ -167,8 +203,6 @@ export const REMOTE_IPC_CHANNELS = {
   referencePreviewGitHub: 'reference-preview:github',
   referencePreviewGitHubOrigin: 'reference-preview:github-origin',
   referencePreviewGitHubScope: 'reference-preview:github-scope',
-  referencePreviewIssue: 'reference-preview:issue',
-  referencePreviewIssueKeys: 'reference-preview:issue-keys',
   referencePreviewLinearIssue: 'reference-preview:linear-issue',
   referencePreviewLinearScope: 'reference-preview:linear-scope',
   referencePreviewLinearTeams: 'reference-preview:linear-teams',
@@ -265,6 +299,8 @@ export const REMOTE_IPC_CHANNELS = {
   worktreeSummaryGenerating: 'worktree-summary:generating',
   worktreeSummaryRefresh: 'worktree-summary:refresh',
   worktreeSummaryUpdated: 'worktree-summary:updated',
+  // Voice calls from a phone or a browser (CAN-8470, CAN-8620); values match
+  // `VOICE_CALL_*_CHANNEL` in ./voice-call.
   voiceCallSignal: 'voice-call:signal',
   voiceCallEvent: 'voice-call:event',
 } as const;

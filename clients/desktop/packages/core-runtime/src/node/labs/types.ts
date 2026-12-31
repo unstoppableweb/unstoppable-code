@@ -3,6 +3,11 @@ import type {
   LabsExperimentAvailabilitySource,
 } from '@canopy/protocol/experiments';
 
+/**
+ * One Labs registry entry as core-runtime evaluates it (CAN-9905). The
+ * desktop registry (`@canopy/desktop-shared/lib/labs-experiments`) is
+ * assignable to it; core-daemon injects it and its validator.
+ */
 export interface LabsRegistryEntry {
   readonly id: string;
   readonly name: string;
@@ -16,6 +21,9 @@ export interface LabsRegistryEntry {
   readonly fixtureAvailability?: LabsExperimentAvailability;
 }
 
+/** A registry entry with its evaluated state, as the snapshot carries it. */
+// A type alias (not an interface) so it meets the protocol schema's open
+// experiment record.
 export type LabsExperimentState = Omit<
   LabsRegistryEntry,
   'pages' | 'sidebarKeys'
@@ -30,6 +38,7 @@ export type LabsExperimentState = Omit<
   blockedBy?: string;
 };
 
+/** The snapshot `core.featureFlag.labs.*` serves (LabsExperimentsSnapshotSchema). */
 export interface LabsSnapshot {
   generation: number;
   revision: number;

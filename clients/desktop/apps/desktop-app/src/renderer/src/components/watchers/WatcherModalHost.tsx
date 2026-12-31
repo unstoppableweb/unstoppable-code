@@ -1,3 +1,9 @@
+// App-level host for the "watch this chat" modal. Mounted once so the modal
+// survives the {@link ChatWatcherButton} unmounting when its turn ends — the
+// button is only visible during an active turn, but the modal must stay open
+// until the user closes it. Open/close (and the firing hold/release) are driven
+// by `watcherModalStore`.
+
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { useEffect, useMemo, type JSX } from 'react';
 import { useAppAdvisorWatchersStore } from '@/stores/appAdvisorWatchersStore';
@@ -12,6 +18,8 @@ export function WatcherModalHost(): JSX.Element {
   const allWatchers = useAppAdvisorWatchersStore((s) => s.watchers);
   const recipientGroups = useWatcherRecipientGroups();
 
+  // Keep the watcher store hydrated/subscribed so the list and created watchers
+  // stay in sync even if no other consumer is mounted.
   useEffect(() => {
     const unsubscribe = useAppAdvisorWatchersStore.getState().subscribeBridge();
     void useAppAdvisorWatchersStore.getState().hydrate();
@@ -32,6 +40,10 @@ export function WatcherModalHost(): JSX.Element {
 
   const add = useMemo<WatcherManagementModalAddConfig | null>(() => {
     if (!target) return null;
+    // A destination that already has a watcher on this chat would just dedupe,
+    // so drop it from the "add" picker. Deleting that watcher updates
+    // `watchers`, which recomputes this and returns the destination to the
+    // dropdown so it can be re-added.
     const watchedDestinationKeys = new Set(
       watchers.map(
         (watcher) =>

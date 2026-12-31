@@ -1,7 +1,12 @@
-import { isConclusiveAccountRead } from '@canopy/desktop-shared/lib/canopy-cloud-account-read';
-import { messageOwnerOf } from '@canopy/desktop-shared/lib/guest-account';
-import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
-
+/**
+ * A chat switch mounts many independent views of the same public account and
+ * preferences. Share just their synchronous burst of initial IPC reads. Drop
+ * the reference at the next microtask, even if the request is still in flight.
+ * A change notification always starts a fresh read and ends the burst early.
+ *
+ * Only for read-only display projections, never actions or write preconditions.
+ * Each subscriber owns its own cancellation, ordering and error handling.
+ */
 function shareMountRead<T>(
   read: () => Promise<T>,
 ): (reason: 'mount' | 'refresh') => Promise<T> {
@@ -21,23 +26,9 @@ function shareMountRead<T>(
   };
 }
 
-export const readDisplayAccount = shareMountRead(async () => {
-  const { accountEpoch } = useWorkspaceContextStore.getState();
-  const account = await window.api.loadCanopyCloudAccount();
-  const current = useWorkspaceContextStore.getState();
-  if (
-    current.accountEpoch === accountEpoch &&
-    !current.messageOwner &&
-    !current.displayedOwner &&
-    account &&
-    isConclusiveAccountRead(account)
-  ) {
-    useWorkspaceContextStore.setState({
-      displayedOwner: messageOwnerOf(account, account.hasApiKey),
-    });
-  }
-  return account;
-});
+export const readDisplayAccount = shareMountRead(() =>
+  window.api.loadCanopyCloudAccount(),
+);
 
 export const readDisplayPreferences = shareMountRead(() =>
   window.api.loadPreferences(),

@@ -49,8 +49,9 @@ interface LegacyBrowserStateFile {
 }
 
 export class BrowserStateHydrationError extends Error {
-  constructor(message: string) {
+  constructor(message: string, cause?: unknown) {
     super(message);
+    void cause;
     this.name = 'BrowserStateHydrationError';
   }
 }
@@ -78,6 +79,13 @@ function isThemeMode(value: unknown): value is BrowserThemeMode {
   return value === 'system' || value === 'light' || value === 'dark';
 }
 
+/**
+ * `system` is stored as `themeMode: 'light'` plus this flag. Builds that
+ * predate `system` accept only `light` or `dark` and drop the whole saved
+ * browser state for any other value (or for a missing one), so the stored
+ * mode stays one they read; they open the page Light and drop the flag on
+ * their next save.
+ */
 const THEME_FOLLOWS_APP_KEY = 'themeFollowsApp';
 
 function readThemeMode(record: Record<string, unknown>): BrowserThemeMode {
@@ -405,6 +413,7 @@ function readWorktreeBrowserState(
   return parseWorktreeBrowserState(raw, filePath, projectId, worktreeId);
 }
 
+/** Bounded async metadata reads for cross-task profile previews; never opens Sessions. */
 export async function loadWorktreeBrowserStateAsync(
   projectId: string,
   worktreeId: string,
@@ -526,6 +535,8 @@ export async function saveWorktreeBrowserState(
   commitBinding?: BrowserStateCommit,
   signal?: AbortSignal,
 ): Promise<void> {
+  // Authorization URLs contain transient state. Sign-in views have no
+  // workspace activity and must not be saved or resurrected on restart.
   if (
     isMcpOAuthBrowserScope(request.projectId, request.worktreeId) ||
     isRemotePreviewBrowserScope(request.projectId)
@@ -555,10 +566,44 @@ export async function saveWorktreeBrowserState(
             );
             await writeStateAtomicallyAsync(filePath, serializeState(state));
           };
+          // Workspace deletion/restore also accesses the profile repository while
+          // holding this lock. Acquire binding authority only after the workspace
+          // lock, and retain it through the durable write (and switch decision).
           if (commitBinding) await commitBinding(write);
           else await write();
         },
         signal,
       ),
+  );
+}
+
+/** Capture raw reset bytes under the same workspace lock as browser state saves. */
+export async function captureWorktreeBrowserStateRollback(
+  projectId: string,
+  worktreeId: string,
+): Promise<() => Promise<void>> {
+  const filePath = getWorktreeBrowserStateFilePath(projectId, worktreeId);
+  return withWorkspaceTargetRuntimeStartReservation(projectId, worktreeId, () =>
+    withArchivedWorkspaceOperationLock(projectId, async () => {
+      let contents: Buffer | null;
+      try {
+        contents = await readFile(filePath);
+      } catch (error) {
+        if (!isRecord(error) || error.code !== 'ENOENT') throw error;
+        contents = null;
+      }
+      // Release ownership before shutdown: it may drain saves queued outside this context.
+      return (): Promise<void> =>
+        withWorkspaceTargetRuntimeStartReservation(projectId, worktreeId, () =>
+          withArchivedWorkspaceOperationLock(projectId, async () => {
+            await touchWorkspaceTargetWithoutOperationLock(
+              projectId,
+              worktreeId,
+            );
+            if (contents === null) await rm(filePath, { force: true });
+            else await writeStateAtomicallyAsync(filePath, contents);
+          }),
+        );
+    }),
   );
 }

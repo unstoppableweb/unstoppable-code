@@ -1,31 +1,28 @@
-import { workflowAssistantChatsRoot } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
 import {
   getAppWorkspacesRootDir,
-  getDataDir,
-  getFinishedPipelineRunIndexPath,
+  getWorkflowAssistantChatsDir,
   getWorkspacesRootDir,
 } from './paths';
 
-export type InterruptedWorkScanPart = 'chats' | 'workflows';
-
+/** What main sends the interrupted work scan worker to start a scan. */
 export interface InterruptedWorkScanStartMessage {
   roots: string[];
-  executionsDir?: string;
+  executionsDir: string;
   workflowAssistantChatsDir: string;
-  finishedRunIndexPath: string;
 }
 
+/**
+ * The worker's start message. The worker can't open a sealed workflow
+ * assistant scope, so it skips any in `workflowAssistantChatsDir`. The roots
+ * never hold one today; phase 01g of the workflow assistant history plan
+ * decides how main recovers them.
+ */
 export function interruptedWorkScanStartMessage(
   executionsDir: string,
-  part: InterruptedWorkScanPart,
 ): InterruptedWorkScanStartMessage {
   return {
-    roots:
-      part === 'workflows'
-        ? []
-        : [getWorkspacesRootDir(), getAppWorkspacesRootDir()],
-    ...(part !== 'chats' && { executionsDir }),
-    workflowAssistantChatsDir: workflowAssistantChatsRoot(getDataDir()),
-    finishedRunIndexPath: getFinishedPipelineRunIndexPath(),
+    roots: [getWorkspacesRootDir(), getAppWorkspacesRootDir()],
+    executionsDir,
+    workflowAssistantChatsDir: getWorkflowAssistantChatsDir(),
   };
 }

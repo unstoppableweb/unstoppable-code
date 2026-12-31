@@ -40,6 +40,8 @@ export function resolveImportEdges(input: {
       if (edge.targetSymbolId !== null) {
         input.store.getFileById(edge.sourceFileId);
         input.store.listSymbolsForFile(edge.sourceFileId);
+        // Parser-owned binding has no resolver lookup to recapture. Its source
+        // facts and every changed destination ID still seed affected closure.
         continue;
       }
       if (edge.targetRef === null) {
@@ -77,7 +79,7 @@ export function resolveImportEdges(input: {
         if (edge.evidence.external === true) {
           input.store.updateEdgeEvidence(edge.id, localEvidence);
         }
-        continue;
+        continue; // resolved outside this repository root
       }
       const canonical = canonicalRelativePath(relative);
       input.capture?.observeUnknown(
@@ -100,7 +102,7 @@ export function resolveImportEdges(input: {
         if (edge.evidence.external === true) {
           input.store.updateEdgeEvidence(edge.id, localEvidence);
         }
-        continue;
+        continue; // target file not in graph (e.g. .d.ts or unparsed); stay honest, leave unresolved
       }
       input.store.updateEdgeResolution(edge.id, {
         targetSymbolId,

@@ -2,6 +2,7 @@ import { TextLink } from '../primitives/TextLink';
 import type { JSX } from 'react';
 import type { SkillPublisherProvenance as Provenance } from '@canopy/protocol';
 
+/** Publisher terms and the exact reviewed upstream source, shared by both hosts. */
 export function SkillPublisherProvenance({
   publisher,
 }: {

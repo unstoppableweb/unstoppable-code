@@ -38,10 +38,16 @@ import { brandText } from '@/lib/brand';
 import { announceCanopyCloudAccountChanged } from '@/lib/canopyCloudAccountChange';
 import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
 
+/** Sized like the provider rows' Connect buttons beside it. */
 function handleConnectSuccess(result: CanopyCloudConnectSuccess): void {
   if (didGuestMergeFail(result)) showGuestMergeFailureToast();
 }
 
+/**
+ * true: a real account; false: a guest or no account; null: still reading.
+ * The hook reads as not connected while it holds an error, but a failed
+ * Change account leaves the real account it had signed in.
+ */
 function accountSignedIn(auth: UseCanopyCloudAuthResult): boolean | null {
   if (auth.loading) return null;
   if (auth.connected) return true;
@@ -53,6 +59,7 @@ function accountSignedIn(auth: UseCanopyCloudAuthResult): boolean | null {
   );
 }
 
+/** Signs in again in the browser, as on the Claude and Codex rows. */
 function ChangeAccountButton({
   auth,
 }: {
@@ -72,11 +79,27 @@ function ChangeAccountButton({
   );
 }
 
+/**
+ * The first-run account row with the desktop's sign-in and purchase
+ * (CAN-4762, CAN-4765). A guest or signed-out user gets Connect, which only
+ * signs in through the shared cloud connect gate and never opens billing.
+ * Once signed in, the row says who is signed in and Buy AI Credits is the
+ * second step: the shared control skips billing when the account already has
+ * credits, and otherwise opens billing in the browser, keeping the wait and
+ * Check again in this row. With credits, Change account signs in again in
+ * the browser, as on the Claude and Codex rows.
+ */
 export function FirstRunAccountRowHost({
   onAction,
 }: {
+  /**
+   * The user picked this row's way to pay: `connect` (sign in) or `buy`
+   * (a purchase hand-off started). For the billing setup gate's analytics.
+   */
   readonly onAction?: (action: 'connect' | 'buy') => void;
 } = {}): JSX.Element {
+  // The one account source, so the dot, the email and the action agree. The
+  // page has no key field, so nothing is saved on unmount.
   const auth = useCanopyCloudAuth({
     autoSaveApiKey: false,
     onConnectSuccess: handleConnectSuccess,
@@ -85,6 +108,9 @@ export function FirstRunAccountRowHost({
   const email = auth.accountInfo?.email;
   const credits = useAiCreditsAvailability();
   const accountId = auth.accountInfo?.id ?? null;
+  // The credits hook marks its last answer stale both on a routine refresh
+  // and after an account change. Only the second can belong to another
+  // account, so a stale answer counts only for the account it settled under.
   const [creditsAccountId, setCreditsAccountId] = useState<
     string | null | undefined
   >(undefined);
@@ -99,6 +125,9 @@ export function FirstRunAccountRowHost({
     credits.loading ||
     (credits.stale === true && creditsAccountId !== accountId);
   const creditsReady = credits.eligible && !creditsSettling;
+  // The hook keeps its error until its own next action, so show it only under
+  // the account it was raised for: a sign-in or sign-out elsewhere dismisses
+  // it, and switching back does not bring it back.
   const [errorOwner, setErrorOwner] = useState<{
     readonly message: string;
     readonly accountId: string | null;
@@ -125,6 +154,9 @@ export function FirstRunAccountRowHost({
       ? errorOwner.message
       : null;
   const [handoff, setHandoff] = useState<GetAiCreditsHandoffState | null>(null);
+  // The purchase control unmounts on sign-out without reporting its hand-off
+  // as closed, so drop it here; it must not come back on the next sign-in.
+  // The derived value below hides it on the render before this runs.
   useEffect(() => {
     if (signedIn !== true) setHandoff(null);
   }, [signedIn]);
@@ -147,7 +179,13 @@ export function FirstRunAccountRowHost({
     action = (
       <Button
         size="compact"
+        // Inert until the account read settles.
         disabled={signedIn === null}
+        // No connect context: the modal's default copy describes a plain
+        // sign-in. The AI Credits context would promise billing. The gate
+        // proceeds without a modal when its own read finds a real account
+        // this row's read missed, so re-read rather than do nothing; the gate
+        // confirmed that account, so it is not an identity change.
         onClick={(): void => {
           onAction?.('connect');
           useCloudConnectGateStore
@@ -164,6 +202,8 @@ export function FirstRunAccountRowHost({
   } else if (activeHandoff === null && creditsReady) {
     action = <ChangeAccountButton auth={auth} />;
   } else if (activeHandoff === null && creditsSettling) {
+    // Nothing until the balance read settles, so a ready account never
+    // flashes Buy AI Credits before Change account.
     action = null;
   } else {
     action = (
@@ -185,11 +225,20 @@ export function FirstRunAccountRowHost({
           )}
         <GetAiCreditsCta
           label={AI_CREDITS_PURCHASE_LABEL}
+          // A read that found credits (after Check again) re-reads
+          // availability, so the row turns ready.
           onCovered={(): void => invalidateAiCreditsAvailabilityCache()}
+          // Inert until the balance read settles, so the decision never
+          // comes from a guess.
           disabled={credits.loading}
+          // The row is one line: the CTA shows only Check again and the row's
+          // description says what is happening.
           handoffLayout="compact"
+          // Always the browser, so the wait and Check again stay on this page
+          // instead of leaving it for Settings.
           billingDestination="browser"
           onHandoffChange={(next): void => {
+            // A purchase hand-off starting is the Buy click.
             if (next !== null && handoff === null) onAction?.('buy');
             setHandoff(next);
           }}

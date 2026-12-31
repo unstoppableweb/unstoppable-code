@@ -104,6 +104,13 @@ function projectReadEntry(
   };
 }
 
+/**
+ * Runs the daemon inspection under main's shared journal access. A failure
+ * reaches the caller at once, but when the daemon never answered the
+ * dispatched scan the access stays held until core-daemon confirms that scan
+ * drained, so no main exclusive writer (D3-3b-2 set-aside) enters while it
+ * may still run.
+ */
 function inspectUnderSharedAccess(): Promise<CoreWorktreeRecoveryJournalReadResult> {
   return new Promise((resolve, reject) => {
     withSharedLifecycleJournalAccess(async () => {
@@ -171,6 +178,7 @@ export async function quarantineLifecycleJournalEntry(
   };
 }
 
+// D3-3b-2 moves these remaining readable-copy writes off main.
 export function setAsideHost(): SetAsideHost {
   return {
     dataRoot: getDataDir(),

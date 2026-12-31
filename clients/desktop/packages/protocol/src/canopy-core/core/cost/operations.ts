@@ -41,6 +41,10 @@ import {
 
 export const COST_GRANTS = {
   read: 'core.cost.read',
+  /**
+   * CAN-9905: the cost index's lifecycle, watch and retention operations on
+   * core-daemon. Only Electron main's cost connection holds it.
+   */
   index: 'core.cost.index',
 } as const;
 
@@ -141,6 +145,8 @@ export const CostUpdatesEndSchema = CanopyStreamEndSchema.extend({
 export const COST_INDEX_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
   'core',
   {
+    // Live only: each scope whose projection a pass revised, from the time the
+    // stream opened. A reattach re-reads the views it shows.
     'core.cost.updates': defineCanopyStream({
       plane: 'core',
       domain: 'cost',
@@ -157,6 +163,11 @@ export const COST_INDEX_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
   },
 );
 
+/*
+ * CAN-9905 (Ruling 15:13 C): the cost index's own operations on core-daemon,
+ * its only writer. Only Electron main's proven peer calls them, so they stay
+ * out of the desktop dispatcher's core registries, as core.ollama.* do.
+ */
 export const COST_INDEX_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   'core.cost.retained.get': defineCanopyQuery({
     plane: 'core',
@@ -252,6 +263,7 @@ export const COST_INDEX_INSTRUCTION_DEFINITIONS =
     }),
   });
 
+/** The cost index operations only Electron main's cost connection calls (CAN-9905). */
 export const COST_INDEX_OPERATIONS: readonly string[] = [
   'core.cost.retained.get',
   'core.cost.scope.watch',

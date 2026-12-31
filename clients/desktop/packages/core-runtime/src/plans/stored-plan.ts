@@ -1,3 +1,4 @@
+/** The v1 tracked-plans file's records, as the plan engine stores them. */
 export type StoredPlanReviewStatus = 'pending' | 'approved' | 'dismissed';
 export type StoredPlanEditSource = 'agent' | 'pipeline';
 

@@ -1,5 +1,11 @@
 import type { CoreProviderAuthStatus } from '@canopy/protocol/canopy-core';
 
+// ---------------------------------------------------------------------------
+// Pure Claude native auth status helpers shared by core-daemon and core-runtime
+// (CAN-9909). Zero Electron or desktop-shared dependencies; never returns or
+// retains raw OAuth tokens.
+// ---------------------------------------------------------------------------
+
 export interface ClaudeOauthPlanMetadata {
   readonly rateLimitTier?: string;
 }
@@ -62,6 +68,7 @@ function buildClaudeAuthDetail(
   return method ?? subscription;
 }
 
+/** Map a parsed `claude auth status --json` payload to the wire auth status. */
 export function buildClaudeAuthStatusFromPayload(
   payload: Record<string, unknown>,
 ): CoreProviderAuthStatus {
@@ -91,6 +98,11 @@ export function buildClaudeAuthStatusFromPayload(
   };
 }
 
+/**
+ * Unwrap stdout from a non-zero `claude auth status --json` exit ONLY when it
+ * carries an explicit `loggedIn: false` payload (Claude CLI's normal signed-out
+ * exit). Every other non-zero exit remains an inconclusive probe failure.
+ */
 export function readConfirmedClaudeLogoutStdout(error: unknown): string | null {
   if (
     !isRecord(error) ||
@@ -118,6 +130,10 @@ export function isMissingClaudeExecutableError(error: unknown): boolean {
   );
 }
 
+/**
+ * Resolve sub-plan tiers (`max` -> `rateLimitTier`, `team` + `default_claude_max_5x`
+ * -> `team-premium`) without leaking any credential material.
+ */
 export function resolveClaudePlanType(
   subscriptionType: string | null,
   rateLimitTier: string | null,
@@ -139,6 +155,10 @@ export function resolveClaudePlanType(
   }
 }
 
+/**
+ * Extract only the non-secret rate limit tier
+ * from Claude Code's OAuth credentials JSON, regardless of token expiry.
+ */
 export function parseClaudeOauthPlanMetadataJson(
   raw: string,
 ): ClaudeOauthPlanMetadata | null {
@@ -167,6 +187,11 @@ export function parseClaudeOauthPlanMetadataJson(
   }
 }
 
+/**
+ * Whether an effective agent spawn environment supplies a Claude credential or
+ * enabled Bedrock/Vertex redirect not visible to the clean auth probe.
+ * Deliberately excludes `ANTHROPIC_BASE_URL` (a route, not a credential).
+ */
 export function hasUserSuppliedClaudeCredentialInEnv(
   env: Readonly<Record<string, string | undefined>>,
 ): boolean {

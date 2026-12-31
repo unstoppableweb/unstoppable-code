@@ -1,16 +1,14 @@
 import type { Descendant } from 'slate';
 import { useChatStore, type WorktreeChatState } from '@/stores/chatStore';
-import { noteChatDraftChanged } from './chatDraftRevision';
-import {
-  isSameChatDraft,
-  isWaitingChatDraft,
-  readStoredTabDraft,
-  removeOwnChatDrafts,
-} from './chatDraftStorage';
 import { retireDraftAttachmentsForTab } from './draftAttachmentStaging';
 
+/**
+ * Asks the composer showing `detail.tabId` to empty itself, as Discard in an
+ * unsaved-changes prompt does to a draft it counted.
+ */
 export const DISCARD_CHAT_DRAFT_EVENT = 'canopy:discard-chat-draft';
 
+/** Drops a chat tab's unsent draft: the saved copy and the composer's text. */
 export function discardChatDraft(tabId: string): void {
   retireDraftAttachmentsForTab(tabId);
   useChatStore.getState().clearTabDraft(tabId);
@@ -19,55 +17,14 @@ export function discardChatDraft(tabId: string): void {
   );
 }
 
-export const TAKE_SENT_CHAT_DRAFT_EVENT = 'canopy:take-sent-chat-draft';
-
-export interface TakeSentChatDraftDetail {
-  readonly tabId: string;
-  readonly sent: readonly Descendant[];
-  readonly prior?: Descendant[];
-  readonly departed?: { readonly own: readonly Descendant[][] };
-}
-
-export function takeSentChatDraft(detail: TakeSentChatDraftDetail): void {
-  const { tabId, sent } = detail;
-  noteChatDraftChanged(tabId);
-  const state = useChatStore.getState();
-  const matches = isSameChatDraft(state.tabDrafts[tabId], sent);
-  let replacement = detail.prior;
-  if (detail.departed) {
-    const own = [sent, ...detail.departed.own];
-    removeOwnChatDrafts(tabId, ...own);
-    const stored = readStoredTabDraft(tabId);
-    if (!matches && state.tabDrafts[tabId])
-      replacement = state.tabDrafts[tabId];
-    else if (
-      stored.kind === 'draft' &&
-      !own.some((revision) => isSameChatDraft(stored.content, revision))
-    )
-      replacement = stored.content;
-    else if (replacement && stored.kind === 'none')
-      state.saveTabDraft(tabId, replacement);
-    useChatStore.setState((current) => {
-      const tabDrafts = { ...current.tabDrafts };
-      if (replacement) tabDrafts[tabId] = replacement;
-      else delete tabDrafts[tabId];
-      return { tabDrafts };
-    });
-  } else if (
-    isSameChatDraft(state.getTabDraft(tabId), sent) ||
-    isWaitingChatDraft(tabId, sent)
-  ) {
-    state.clearTabDraft(tabId);
-  }
-  document.dispatchEvent(
-    new CustomEvent(TAKE_SENT_CHAT_DRAFT_EVENT, {
-      detail: { ...detail, prior: replacement },
-    }),
-  );
-}
-
+/** Asks every mounted composer to save its tab's draft now. */
 export const SAVE_CHAT_DRAFTS_EVENT = 'canopy:save-chat-drafts';
 
+/**
+ * Saves the text in every open composer before its tab leaves the store. A
+ * composer saves on its own only when its tab changes or it unmounts, and
+ * by then a dropped tab is gone and the save is skipped.
+ */
 export function saveOpenChatDrafts(): void {
   document.dispatchEvent(new CustomEvent(SAVE_CHAT_DRAFTS_EVENT));
 }

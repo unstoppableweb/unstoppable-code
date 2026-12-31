@@ -20,6 +20,7 @@ interface E2eWindowsBoundaryDiagnosticsDeps {
   getMainWindow: () => BrowserWindow | null;
   getBrowserService: typeof getBrowserService;
   getBrowserProfileService: typeof getBrowserProfileService;
+  // IPC sites stay in index.ts so the backend census ids do not move.
   firstProjectsLoadChannel: string;
   listenFirstProjectsLoad: (
     listener: (
@@ -34,6 +35,7 @@ interface E2eWindowsBoundaryDiagnosticsDeps {
   observeLoadedTaskReset: typeof observeLoadedTaskReset;
 }
 
+// Called only inside index.ts's build-time E2E gate; importing is inert.
 export function installE2eWindowsBoundaryDiagnostics({
   app,
   ipcMain,
@@ -50,6 +52,8 @@ export function installE2eWindowsBoundaryDiagnostics({
   sendFirstProjectsLoadStop,
 }: E2eWindowsBoundaryDiagnosticsDeps): void {
   if (!__CANOPY_E2E__) return;
+  // Selected Windows acceptance fixtures only. Activation shares startup's
+  // existing service registration; no diagnostic transport request is added.
   interface WindowsBoundaryDiagnosticsConfig {
     file: string;
     mode: string;
@@ -496,7 +500,9 @@ export function installE2eWindowsBoundaryDiagnostics({
             const bytes = Buffer.byteLength(line);
             if (firstProjectsLoadBytes + bytes <= 65536)
               fs.appendFileSync(firstProjectsLoadFile, line);
-          } catch {}
+          } catch {
+            /* Disk failure makes the summary unavailable. */
+          }
         };
         const writeFirstProjectsLoad = (
           event: {
@@ -576,7 +582,9 @@ export function installE2eWindowsBoundaryDiagnostics({
             const window = getMainWindow();
             if (window && !window.isDestroyed())
               sendFirstProjectsLoadStop(window);
-          } catch {}
+          } catch {
+            /* Renderer stop delivery is best effort; persistence is retired. */
+          }
           clearTimeout(firstProjectsLoadTimer);
           ipcMain.removeListener(
             firstProjectsLoadChannel,
@@ -1046,7 +1054,9 @@ export function installE2eWindowsBoundaryDiagnostics({
             }
             screenshotRows++;
             screenshotBytes += lineBytes;
-          } catch {}
+          } catch {
+            /* The trusted synchronous observer must remain nonthrowing. */
+          }
         };
         if (!stopped) {
           Object.defineProperty(globalThis, callbackKey, {
@@ -1058,6 +1068,8 @@ export function installE2eWindowsBoundaryDiagnostics({
           screenshotReleased = true;
         }
       }
-    } catch {}
+    } catch {
+      /* Bounded optional observation must not block startup. */
+    }
   }
 }

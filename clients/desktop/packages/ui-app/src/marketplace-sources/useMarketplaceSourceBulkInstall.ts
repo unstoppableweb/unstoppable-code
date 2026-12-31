@@ -23,7 +23,9 @@ export interface UseMarketplaceSourceBulkInstallResult {
   readonly cancelling: boolean;
   readonly progress: MarketplaceSourceBulkInstallProgress | undefined;
   readonly summary: string | undefined;
+  /** Snapshot `pluginKeys` and install them one at a time. */
   readonly start: (pluginKeys: readonly string[]) => void;
+  /** Stop after the current plugin settles. */
   readonly cancel: () => void;
 }
 
@@ -39,6 +41,7 @@ export interface UseMarketplaceSourceBulkInstallOptions {
     sourceId: string,
     pluginKey: string,
   ) => Promise<boolean | null>;
+  /** Read at execution time so plugins satisfied meanwhile are skipped. */
   readonly stillNeedsInstall: (pluginKey: string) => boolean;
 }
 
@@ -53,6 +56,11 @@ export function marketplaceSourceBulkInstallSummary(
   return `${parts.join(', ')}.`;
 }
 
+/**
+ * Sequential bulk install with cancel-after-current. Unmount or a source
+ * change stops scheduling; an in-flight install still settles through the
+ * shared state that owns `installPlugin`.
+ */
 export function useMarketplaceSourceBulkInstall({
   sourceId,
   enabled = true,
@@ -140,6 +148,11 @@ export function useMarketplaceSourceBulkInstall({
               }
               if (installed) outcome.installed += 1;
               else outcome.failed += 1;
+              // installPlugin (useMarketplaceSources) catches its own install
+              // failures: it links a host-recorded error to the session or leaves
+              // it to the source banner, then resolves false. So this catch only
+              // sees a host whose install rejects; those are recorded here once
+              // per run.
             } catch (error) {
               outcome.failed += 1;
               firstError ??= { error };
@@ -147,6 +160,10 @@ export function useMarketplaceSourceBulkInstall({
           }
           if (live()) setProgress({ done: index + 1, total: keys.length });
         }
+        // One record per run: the summary counts the rest, and every failure
+        // of a source usually shares one cause. A failure main recorded (it
+        // reached here carrying that record) is linked to this session, not
+        // recorded again.
         if (firstError) {
           if (recordedErrorOf(firstError.error))
             linkRecordedError(

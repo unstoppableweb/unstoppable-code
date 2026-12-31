@@ -25,6 +25,7 @@ import {
 import type { MigrationAttemptContext } from './migration-ports';
 import type { RemoteControlDeviceKeyMirrorEpoch } from './remote-control-device-key-mirror';
 
+/** Electron main's legacy Copilot ciphertext, directly in its secure data root. */
 export const COPILOT_LEGACY_CREDENTIAL_FILE = 'copilot-account.enc';
 const LEGACY_MAX_BYTES = 1_048_576;
 
@@ -47,6 +48,7 @@ function sameFile(a: Stats, b: Stats): boolean {
   );
 }
 
+/** Main's own read rules: one regular, unlinked-elsewhere file that held still. */
 async function readLegacyCiphertext(
   path: string,
 ): ReturnType<CopilotLegacyCiphertextPort['read']> {
@@ -95,6 +97,11 @@ async function readLegacyCiphertext(
   }
 }
 
+/**
+ * The legacy Copilot ciphertext's generation, as main hashes it: null when the
+ * file is absent; a throw when it can't be read as one stable regular file.
+ * `path` is main's exact file, never a fallback list.
+ */
 export function createCopilotLegacyGenerationReader(options: {
   readonly path: string;
 }): () => Promise<string | null> {
@@ -110,18 +117,28 @@ export function createCopilotLegacyGenerationReader(options: {
   };
 }
 
+/** The daemon's spawn owner epoch; `unseal` throws on any failure. */
 export type CopilotSealedImportEpoch = RemoteControlDeviceKeyMirrorEpoch;
+/** Main's selection receipt. `abandon` is required: a refreshed source retires through it. */
 export type CopilotSealedImportSelection = Parameters<
   typeof createCopilotImportControls
 >[0]['selection'] &
   Required<Pick<CopilotSelectionPort, 'abandon'>>;
 
 export interface CopilotSealedImportRequest {
+  /** The legacy ciphertext generation the seal binds. */
   readonly generation: string;
+  /** Main's receipt generation; only a fresh binding takes it. */
   readonly predecessorGeneration: string | null;
   readonly envelope: Uint8Array;
 }
 
+/**
+ * `refused`: nothing durable was written; `busy` doesn't last, `occupied` does
+ * (the vault holds or held an imported account, or holds a setup one; or it
+ * retired, fenced or journalled this generation, or can't seed it).
+ * `unresolved`: durable progress may exist; `recover()` or resupply.
+ */
 export type CopilotSealedImportResult =
   | { readonly kind: 'published' }
   | {
@@ -145,6 +162,7 @@ interface SeedAttempt {
   readonly identity: MigrationIdentity;
 }
 
+/** One request's admission, decided from the state before any write. */
 type Admission =
   | { readonly kind: 'answer'; readonly result: CopilotSealedImportResult }
   | { readonly kind: 'resume'; readonly binding: CopilotImportBinding }
@@ -155,8 +173,16 @@ const refused = (
   reason: 'stale' | 'denied' | 'busy' | 'occupied',
 ): CopilotSealedImportResult => ({ kind: 'refused', reason });
 
+/**
+ * The one sealed Copilot import (CAN-10636): main seals the legacy grant to
+ * the daemon's spawn epoch, and this imports it under a seed attempt in the
+ * Copilot migration journal, with no qualification channel. Only a live epoch
+ * unseals; recovery and finalize never need one, so a restarted daemon can
+ * finish an import that already committed.
+ */
 export function createCopilotSealedImport(options: {
   readonly state: CopilotPilotState;
+  /** The running daemon's identity. `build` is provenance only, never admission. */
   readonly identity: {
     readonly brand: string;
     readonly build: string;
@@ -173,6 +199,7 @@ export function createCopilotSealedImport(options: {
   const source = { ...options.identity };
   let stopped = false;
   let busy = false;
+  /** The legacy generation the running import read; prepare re-checks it. */
   let reading: string | null = null;
   const selection: CopilotSealedImportSelection = {
     confirm: (request) => options.selection.confirm(request),
@@ -182,6 +209,7 @@ export function createCopilotSealedImport(options: {
       const expected = reading;
       if (!(await options.selection.prepare(identity, predecessor)))
         return false;
+      // Main's prepare turns legacy off; a refresh before that never commits.
       try {
         return (
           expected !== null && (await options.legacyGeneration()) === expected
@@ -192,6 +220,7 @@ export function createCopilotSealedImport(options: {
     },
   };
 
+  // An app update changes the build; a published import must stay usable.
   function fromSource(identity: MigrationIdentity): boolean {
     return (
       identity.brand === source.brand &&
@@ -219,6 +248,7 @@ export function createCopilotSealedImport(options: {
     });
   }
   let controls = createControls();
+  // Cancellation latches its controls shut, so the next binding gets new ones.
   async function retire(operationId: string): Promise<void> {
     const retiring = controls;
     try {
@@ -247,6 +277,7 @@ export function createCopilotSealedImport(options: {
     };
   }
 
+  /** A generation this vault cancelled or retired; it never imports again. */
   function barred(generation: string): boolean {
     const { binding: b, controls: records } = state.read();
     if (b?.identity.generation === generation)
@@ -264,6 +295,11 @@ export function createCopilotSealedImport(options: {
       generation,
     };
   }
+  /**
+   * The held, unaccepted attempt a stop left unbound for this generation and
+   * source. It resumes under its own identity: a later build doesn't make it
+   * another import.
+   */
   function unbound(attempt: MigrationAttempt, generation: string): boolean {
     const { identity } = attempt;
     return (
@@ -275,6 +311,7 @@ export function createCopilotSealedImport(options: {
       state.migration.resolveExact(attempt.id).kind === 'not_accepted'
     );
   }
+  /** A journalled generation, under any build, never seeds again (CAN-10636). */
   function seedable(generation: string): boolean {
     return !state.migration
       .read()
@@ -283,6 +320,7 @@ export function createCopilotSealedImport(options: {
       );
   }
 
+  /** Whether this binding's put intent ever landed; a missing attempt counts. */
   function accepted(b: CopilotImportBinding): boolean {
     const attempt = state.migration
       .read()
@@ -290,6 +328,10 @@ export function createCopilotSealedImport(options: {
     return !attempt || attempt.destination !== null;
   }
 
+  /**
+   * The whole decision for one request, made synchronously before any write,
+   * so nothing it acts on can change underneath it.
+   */
   function admit(generation: string): Admission {
     const bundle = state.read();
     const b = bundle.binding;
@@ -301,32 +343,40 @@ export function createCopilotSealedImport(options: {
     if (barred(generation)) return occupied;
     if (b?.identity.generation === generation)
       return { kind: 'resume', binding: b };
+    // Never recover or publish another generation's import for this request.
     if (
       !seedable(generation) ||
       bundle.authority.head ||
       bundle.authority.removal
     )
       return occupied;
+    // recover() finishes a cancellation.
     if (b?.phase === 'cancelling') return unresolved;
     const live = b && b.phase !== 'retired' ? b : null;
+    // An accepted put is recover()'s; a refresh never retires it.
     if (live && accepted(live)) return unresolved;
+    // After an accepted import, even a removed one, reconnecting is a setup (P8).
     if (
       (b && accepted(b)) ||
       state.migration.read().attempts.some((a) => a.destination !== null)
     )
       return occupied;
+    // A refreshed source replaces only an import whose put never landed (Q3),
+    // and only its own: another source's import is never retired for it.
     if (live)
       return fromSource(live.identity)
         ? { kind: 'replace', operationId: live.operationId }
         : occupied;
     if (bundle.authority.mutation || state.migration.entryPin() !== null)
       return occupied;
+    // Nor is another source's attempt a stop left unbound superseded for it.
     const journal = state.migration.read();
     const held = journal.attempts.find((a) => a.id === journal.head.attemptId);
     if (held && !fromSource(held.identity)) return occupied;
     return { kind: 'seed' };
   }
 
+  /** A seed attempt for this generation, or a refusal before any write. */
   function seedAttempt(generation: string): SeedAttempt | 'occupied' {
     const bundle = state.read();
     const journal = state.migration.read();
@@ -334,6 +384,7 @@ export function createCopilotSealedImport(options: {
     if (held) {
       if (state.migration.resolveExact(held.id).kind !== 'not_accepted')
         return 'occupied';
+      // A stop between prepare and begin left this attempt unbound.
       if (unbound(held, generation)) return held;
     }
     if (held)
@@ -341,6 +392,7 @@ export function createCopilotSealedImport(options: {
         Math.max(journal.head.epoch, bundle.migrationEpoch) + 1,
         'seed-import-superseded',
       );
+    // The bundle's epoch never moves back; prepare takes any epoch at the head.
     return state.migration.prepare(
       seedIdentity(generation),
       Math.max(state.migration.read().head.epoch, bundle.migrationEpoch),
@@ -355,6 +407,8 @@ export function createCopilotSealedImport(options: {
     const admission = admit(request.generation);
     if (admission.kind === 'answer') return admission.result;
     if (admission.kind === 'replace') {
+      // Retiring is durable, so this call ends here: recover() then answers
+      // resupply, and main's resend seeds the new generation.
       await retire(admission.operationId);
       return { kind: 'unresolved' };
     }
@@ -370,8 +424,10 @@ export function createCopilotSealedImport(options: {
         epoch: b.migrationEpoch,
         identity: b.identity,
       };
+      // Main's prepare re-mints its receipt; a resupply keeps the bound predecessor.
       predecessorGeneration = b.predecessorGeneration;
     } else {
+      // No await since importOnce's stop check, so a stop can't land here.
       const seeded = seedAttempt(request.generation);
       if (seeded === 'occupied') return refused('occupied');
       attempt = seeded;
@@ -399,6 +455,7 @@ export function createCopilotSealedImport(options: {
   async function importOnce(
     request: CopilotSealedImportRequest,
   ): Promise<CopilotSealedImportResult> {
+    // A closed epoch reads no file and opens nothing.
     if (!epochOpen()) return refused('denied');
     let generation: string | null;
     try {
@@ -411,6 +468,7 @@ export function createCopilotSealedImport(options: {
     if (stopped) return refused('busy');
     let plain: Uint8Array;
     try {
+      // The seal binds the generation, so the check above holds for these bytes.
       plain = epoch.unseal(
         COPILOT_MIGRATION_SLOT,
         request.generation,
@@ -462,6 +520,7 @@ export function createCopilotSealedImport(options: {
       busy = true;
       try {
         const b = state.read().binding;
+        // A committed cancellation fence is finished here; it needs no epoch.
         if (b?.phase === 'cancelling') await retire(b.operationId);
         else if (b && b.phase !== 'retired') return await controls.recover();
         return 'resupply';

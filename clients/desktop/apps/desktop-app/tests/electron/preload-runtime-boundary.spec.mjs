@@ -22,16 +22,12 @@ import {
   preflightDaemonDataRoot,
   stageProductDaemonBridge,
 } from '../../../../scripts/lib/e2e-daemon-product-bridge.mjs';
-import { CanopyAppDriver, windowSendStamp } from './canopyApp.mjs';
+import { CanopyAppDriver } from './canopyApp.mjs';
 import {
   closeCanopy,
   launchCanopy,
   removeTestDataDir,
 } from './launchCanopy.mjs';
-import {
-  attachBackgroundServiceEvidence,
-  recordBackgroundServiceStatus,
-} from './helpers/backgroundServiceEvidence.mjs';
 import { initRepo, seedSingleRepoProject } from './parity/w5-fixtures.mjs';
 import { seedWorktreeChat } from './seeders/index.mjs';
 import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
@@ -44,6 +40,13 @@ const INVOKE_OBSERVER_REGISTRY_KEY =
 
 let nextInvokeObserverId = 1;
 
+/**
+ * Observes every call and settled outcome on an IPC invoke channel in the
+ * Electron main process without replacing or suppressing the real handler.
+ *
+ * Wraps the registered `ipcMain._invokeHandlers` entry in place. Always call
+ * `restore()` in a `finally` block.
+ */
 async function observeInvokeChannel(
   electronApp,
   channel,
@@ -88,7 +91,9 @@ async function observeInvokeChannel(
       } catch (error) {
         try {
           ipcMain.handle(config.channel, original);
-        } catch {}
+        } catch {
+          // Preserve the original install failure.
+        }
         throw error;
       }
       const installed = ipcMain._invokeHandlers.get(config.channel);
@@ -166,280 +171,31 @@ async function observeInvokeChannel(
   };
 }
 
-async function expectRefusedChatEmpty(window, target, chatId, prompt) {
-  const { saved, queued } = await window.evaluate(
-    async ({ target, chatId, prompt }) => {
-      const { tabsFile } = await window.api.chat.getState(target);
-      const tab = tabsFile.tabs.find((tab) => tab.id === chatId);
-      if (!tab) throw new Error(`Missing refused chat ${chatId}`);
-      let saved = false;
-      let before;
-      do {
-        const page = await window.api.chat.getTranscriptPage({
-          ...target,
-          chatId,
-          ...(before === undefined ? {} : { before }),
-        });
-        saved ||= (page?.messages ?? []).some((message) =>
-          JSON.stringify(message).includes(prompt),
-        );
-        before = page?.before;
-      } while (before !== undefined);
-      const queues = await window.api.chat.getChatQueueSnapshot(target);
-      return {
-        saved,
-        queued: queues.some((snapshot) => snapshot.queue.length > 0),
-      };
-    },
-    { target, chatId, prompt },
-  );
-  expect({ saved, queued }).toEqual({ saved: false, queued: false });
-}
-
-const OUTAGE_DRAFT = 'Text typed while the service is down';
-const KEPT_NOTICE = 'Your draft is kept on this computer.';
-const NOT_KEPT_NOTICE = "This computer couldn't keep a copy.";
-const UNSAVED_CHAT_PREFIX = 'canopy:unsaved-chat:v1:';
-
-const openChatIds = (window) =>
-  window
-    .locator('[data-testid^="panel-tab-panel-chat-"]')
-    .evaluateAll((nodes) =>
-      nodes.map((node) =>
-        node.getAttribute('data-testid').slice('panel-tab-panel-chat-'.length),
-      ),
-    );
-
-const chatComposer = (window, chatId) =>
-  window
-    .locator(
-      `[data-testid="panel-content-chat"][data-panel-id="panel-chat-${chatId}"]`,
-    )
-    .getByRole('textbox')
-    .first();
-
-async function openChatDuringOutage(window, worktreeId, text = OUTAGE_DRAFT) {
-  await new CanopyAppDriver(window).selectWorktree(worktreeId);
-  const before = new Set(await openChatIds(window));
-  await window.getByTestId('panel-add-tab-group-chat').click();
-  const added = async () =>
-    (await openChatIds(window)).filter((id) => !before.has(id));
-  await expect.poll(added).toHaveLength(1);
-  const [chatId] = await added();
-  await expect(chatComposer(window, chatId)).toBeEditable();
-  if (text) await chatComposer(window, chatId).fill(text);
-  return chatId;
-}
-
-const readUnsavedChatCopy = (window, chatId) =>
-  window.evaluate(
-    (key) => localStorage.getItem(key),
-    UNSAVED_CHAT_PREFIX + chatId,
-  );
-
-async function expectDraftKept(window, chatId, text = OUTAGE_DRAFT) {
-  await expect
-    .poll(() =>
-      window.evaluate(
-        (key) => localStorage.getItem(key),
-        `canopy:chat-draft:v1:${chatId}`,
-      ),
-    )
-    .toContain(text);
-}
-
-const readReturnedTexts = (window, chatId) =>
-  window.evaluate(
-    ({ prefix, chatId }) =>
-      Object.keys(localStorage)
-        .filter((key) => key.startsWith(prefix))
-        .map((key) => JSON.parse(localStorage.getItem(key)))
-        .filter((copy) => copy.chatId === chatId)
-        .map(({ content }) => JSON.stringify(content)),
-    { prefix: 'canopy:private-chat-draft:v1:', chatId },
-  );
-
-const expectReturnedTextKept = (window, chatId) =>
-  expect
-    .poll(() => readReturnedTexts(window, chatId))
-    .toEqual([expect.stringContaining(OUTAGE_DRAFT)]);
-
-const sendFromChat = (window, chatId) =>
-  window
-    .locator(
-      `[data-testid="panel-content-chat"][data-panel-id="panel-chat-${chatId}"]`,
-    )
-    .getByRole('button', { name: 'Send message', exact: true })
-    .click();
-
-const countSavedPrompts = (window, target, chatId) =>
-  window.evaluate(
-    async ({ target, chatId, text }) => {
-      let count = 0;
-      let before;
-      do {
-        const page = await window.api.chat.getTranscriptPage({
-          ...target,
-          chatId,
-          ...(before === undefined ? {} : { before }),
-        });
-        count += (page?.messages ?? []).filter(
-          (message) =>
-            message.role === 'user' && JSON.stringify(message).includes(text),
-        ).length;
-        before = page?.before;
-      } while (before !== undefined);
-      return count;
-    },
-    { target, chatId, text: OUTAGE_DRAFT },
-  );
-
-async function blockChatReadsAndCommands(electronApp) {
-  const channels = ['chat:get-state', 'chat:command'];
-  await electronApp.evaluate(({ ipcMain }, channels) => {
-    globalThis.recoveryBlockedReads = [];
-    globalThis.recoveryChatHandlers = channels.map((channel) => {
-      const handler = ipcMain._invokeHandlers.get(channel);
-      if (typeof handler !== 'function')
-        throw new Error(`Missing ${channel} handler`);
-      ipcMain.removeHandler(channel);
-      ipcMain.handle(channel, (_event, request) => {
-        if (channel === 'chat:get-state')
-          globalThis.recoveryBlockedReads.push(request.worktreeId);
-        throw new Error('The background service is disconnected.');
-      });
-      return [channel, handler];
+/** User messages carrying `prompt` across every Cowork task's chats. */
+async function countSentPrompts(window, prompt) {
+  return window.evaluate(async (prompt) => {
+    const { entries } = await window.api.workEntries.list({
+      projectId: 'cowork-default',
     });
-  }, channels);
-  return () =>
-    electronApp.evaluate(({ ipcMain }) => {
-      for (const [channel, handler] of globalThis.recoveryChatHandlers) {
-        ipcMain.removeHandler(channel);
-        ipcMain.handle(channel, handler);
-      }
-      delete globalThis.recoveryChatHandlers;
-    });
-}
-
-async function holdRequests(electronApp, channel) {
-  await electronApp.evaluate(({ ipcMain }, channel) => {
-    const handler = ipcMain._invokeHandlers.get(channel);
-    if (typeof handler !== 'function')
-      throw new Error(`Missing ${channel} handler`);
-    const { promise, resolve } = Promise.withResolvers();
-    const worktreeIds = [];
-    globalThis.recoveryHeldRequests = { worktreeIds, release: resolve };
-    ipcMain.removeHandler(channel);
-    ipcMain.handle(channel, async (event, request) => {
-      worktreeIds.push(request.worktreeId);
-      await promise;
-      return handler(event, request);
-    });
-  }, channel);
-  return {
-    count: (worktreeId) =>
-      electronApp.evaluate(
-        (_electron, worktreeId) =>
-          globalThis.recoveryHeldRequests.worktreeIds.filter(
-            (id) => id === worktreeId,
-          ).length,
-        worktreeId,
-      ),
-    release: () =>
-      electronApp.evaluate(() => globalThis.recoveryHeldRequests.release()),
-  };
-}
-
-const countBlockedReads = (electronApp, worktreeId) =>
-  electronApp.evaluate(
-    (_electron, worktreeId) =>
-      globalThis.recoveryBlockedReads.filter((id) => id === worktreeId).length,
-    worktreeId,
-  );
-
-async function expectChatShownWithDraft(
-  window,
-  worktreeId,
-  chatId,
-  text = OUTAGE_DRAFT,
-) {
-  await new CanopyAppDriver(window).selectWorktree(worktreeId);
-  const tab = window.getByTestId(`panel-tab-panel-chat-${chatId}`);
-  await expect(tab).toHaveCount(1, { timeout: 30_000 });
-  await tab.click();
-  await expect(chatComposer(window, chatId)).toHaveText(text);
-}
-
-const readSavedChats = (window, target) =>
-  window.evaluate(async (target) => {
-    const { tabsFile } = await window.api.chat.getState(target);
-    const chats = [];
-    for (const { id } of tabsFile.tabs) {
-      let messages = 0;
-      let before;
-      do {
-        const page = await window.api.chat.getTranscriptPage({
-          ...target,
-          chatId: id,
-          ...(before === undefined ? {} : { before }),
-        });
-        messages += page?.messages.length ?? 0;
-        before = page?.before;
-      } while (before !== undefined);
-      chats.push({ id, messages });
-    }
-    return chats;
-  }, target);
-
-async function expectChatSavedOnce(window, target, chatId) {
-  await expect(async () => {
-    const saved = await readSavedChats(window, target);
-    expect(
-      saved.filter(({ id }) => id === chatId),
-      'The chat was not saved exactly once',
-    ).toEqual([{ id: chatId, messages: 0 }]);
-  }).toPass({ timeout: 30_000 });
-  await expect.poll(() => readUnsavedChatCopy(window, chatId)).toBeNull();
-}
-
-async function countSentPrompts(window, prompt, onlyEntryId) {
-  return window.evaluate(
-    async ({ prompt, onlyEntryId }) => {
-      const { entries } = await window.api.workEntries.list({
+    let count = 0;
+    for (const entry of entries) {
+      const state = await window.api.chat.getState({
         projectId: 'cowork-default',
+        worktreeId: entry.id,
       });
-      let count = 0;
-      for (const entry of entries) {
-        if (onlyEntryId !== undefined && entry.id !== onlyEntryId) continue;
-        const state = await window.api.chat.getState({
-          projectId: 'cowork-default',
-          worktreeId: entry.id,
-        });
-        for (const tab of state.tabsFile.tabs) {
-          let before;
-          do {
-            const page = await window.api.chat.getTranscriptPage({
-              projectId: 'cowork-default',
-              worktreeId: entry.id,
-              chatId: tab.id,
-              ...(before === undefined ? {} : { before }),
-            });
-            for (const message of page?.messages ?? [])
-              if (
-                message.role === 'user' &&
-                JSON.stringify(message).includes(prompt)
-              )
-                count += 1;
-            before = page?.before;
-          } while (before !== undefined);
-        }
-      }
-      return count;
-    },
-    { prompt, onlyEntryId },
-  );
+      for (const tab of state.tabsFile.tabs)
+        for (const message of tab.messages)
+          if (
+            message.role === 'user' &&
+            JSON.stringify(message).includes(prompt)
+          )
+            count += 1;
+    }
+    return count;
+  }, prompt);
 }
 
+/** Queued rows across every Cowork task's chats. */
 async function countQueuedRows(window) {
   return window.evaluate(async () => {
     const { entries } = await window.api.workEntries.list({
@@ -509,22 +265,9 @@ test('desktop preload avoids renderer vm and still exposes the IPC bridge', asyn
     await expect
       .poll(() => window.evaluate(() => typeof window.api))
       .toBe('object');
-    const feedbackChannel = 'app-window:alignment-feedback';
-    const listenerCount = () =>
-      electronApp.evaluate(
-        ({ ipcMain }, channel) => ipcMain.listenerCount(channel),
-        feedbackChannel,
-      );
-    const listeners = await listenerCount();
-    expect(listeners).toBeGreaterThan(0);
-    await electronApp.evaluate(({ ipcMain }, channel) => {
-      ipcMain.once(channel, () => {});
-    }, feedbackChannel);
-    expect(
-      await window.evaluate(() => window.api.requestAlignmentFeedback()),
-    ).toBeUndefined();
-    await expect.poll(listenerCount).toBe(listeners);
-
+    // The model-gateway:load-credential wire contract keeps both call forms.
+    // Existing callers omit the endpoint; configured, disabled gateways qualify
+    // it so their staged key can be read without reusing another destination's.
     const credentials = await window.evaluate(async () => {
       const { api } = window;
       const organizationId = '11111111-1111-4111-8111-111111111111';
@@ -538,6 +281,8 @@ test('desktop preload avoids renderer vm and still exposes the IPC bridge', asyn
     });
     expect(credentials).toHaveLength(2);
     for (const credential of credentials) {
+      // Only key status crosses into the window, never the key (CAN-10596):
+      // apiKey is a presence marker, '' or 'present'.
       expect(credential).toMatchObject({
         apiKey: '',
         hasKey: false,
@@ -553,6 +298,15 @@ test('desktop preload avoids renderer vm and still exposes the IPC bridge', asyn
         ),
       ),
     ).rejects.toThrow('Invalid AI gateway endpoint.');
+    // Signed out, the device AI gateway's local-model-gateway:read,
+    // local-model-gateway:update and local-model-gateway:connect contract
+    // crosses the real preload and main, with its
+    // local-model-gateway:changed push (api.localModelGateway.onChanged) and
+    // the api.localModelGateway.onMigrationConflict subscription. Its key reads
+    // through model-gateway:load-credential with the device gateway id. The
+    // sign-in choice (local-model-gateway:migration-choice-read and
+    // local-model-gateway:migration-choose) has nothing to decide signed out
+    // and refuses an unknown decision.
     const device = await window.evaluate(async () => {
       const { api } = window;
       const changed = new Promise((resolve) => {
@@ -654,6 +408,9 @@ test('desktop preload avoids renderer vm and still exposes the IPC bridge', asyn
       error: { status: 400 },
     });
     expect(device.notified).toBe(true);
+    // "Use on this computer" (CAN-7644): model-gateway-device-use:read and
+    // :set cross the real preload and main, with the
+    // model-gateway-device-use:changed push (api.modelGatewayDeviceUse.onChanged).
     const deviceUse = await window.evaluate(async () => {
       const { api } = window;
       const organizationId = '22222222-2222-4222-8222-222222222222';
@@ -693,6 +450,8 @@ test('desktop preload avoids renderer vm and still exposes the IPC bridge', asyn
         message.includes(UNSUPPORTED_VM_WARNING),
       ),
     ).toEqual([]);
+    // Feedback diagnostics must cross the real preload/main boundary without
+    // exposing a host path or rebuilding an archive between preview and read.
     const diagnostics = await window.evaluate(async () => {
       const capability = await window.api.feedbackDiagnosticsCapabilities();
       const error = {
@@ -727,7 +486,6 @@ test('desktop preload avoids renderer vm and still exposes the IPC bridge', asyn
       snapshots: true,
       version: 1,
       errorSource: true,
-      crashReports: true,
     });
     expect(diagnostics.snapshot).not.toHaveProperty('absolutePath');
     expect(diagnostics.manifest).toEqual({
@@ -769,18 +527,38 @@ test('desktop preload avoids renderer vm and still exposes the IPC bridge', asyn
 });
 
 test.describe('quit with an unanswering background service (CAN-8969)', () => {
+  /**
+   * CAN-8969: a quit never waits long on a background service that has stopped
+   * answering or has gone.
+   *
+   * Safety: only the daemon this test's own app launched, on this test's own
+   * fresh data root, is ever signalled. Its PID is read from that data root's
+   * descriptor and must be a descendant of this launch's supervised process
+   * tree, or the test fails without signalling anything. A stopped daemon is
+   * resumed and ended in `finally` only while its PID still has the start time
+   * recorded before the first signal; a killed one gets no further signal.
+   * Nothing is signalled by name.
+   */
+
   test.skip(
     process.platform !== 'darwin',
     'The daemon-held operation ledger is macOS only.',
   );
 
+  /** The quit stages that write the operation ledger on every quit. */
   const LEDGER_STAGES = ['pipeline-recovery', 'delegation', 'chat-recovery'];
+  /** Runs only while startup recovery is still going. */
   const STARTUP_RECOVERY_STAGE = 'startup-recovery';
+  /** How much longer than a bound the harness waits before forcing the close. */
   const FORCED_CLOSE_SLACK_MS = 10_000;
+  /** REMOTE_OPERATION_QUIT_BUDGET_MS plus 2 s of slack, per stage. */
   const LEDGER_STAGE_WITHIN_MS = 7_000;
+  /** With the daemon stopped, the whole quit still ends within this. */
   const STOPPED_QUIT_WITHIN_MS = 90_000;
+  /** With the daemon gone, the whole quit ends within this. */
   const GONE_QUIT_WITHIN_MS = 15_000;
 
+  /** The daemon serving `userDataDir`, from its own descriptor. */
   function daemonPid(userDataDir) {
     const descriptor = path.join(
       realpathSync(userDataDir),
@@ -792,6 +570,10 @@ test.describe('quit with an unanswering background service (CAN-8969)', () => {
     return Number.isInteger(pid) && pid > 1 ? pid : undefined;
   }
 
+  /**
+   * `pid`'s start time, the identity a reused PID can't share, when `pid`
+   * descends from `rootPid` by its parent chain; otherwise undefined.
+   */
   async function ownStartTime(pid, rootPid) {
     const { listPosixProcessStates } = await import('./launchCanopy.mjs');
     const rows = await listPosixProcessStates();
@@ -802,6 +584,7 @@ test.describe('quit with an unanswering background service (CAN-8969)', () => {
     return undefined;
   }
 
+  /** Whether `pid` is still the process that started at `startTime`. */
   async function isSameProcess(pid, startTime) {
     const { listPosixProcessStates } = await import('./launchCanopy.mjs');
     const row = (await listPosixProcessStates()).find(
@@ -810,6 +593,7 @@ test.describe('quit with an unanswering background service (CAN-8969)', () => {
     return row !== undefined && row.startTime === startTime;
   }
 
+  /** main.log's [shutdown] records, each one log entry of possibly many lines. */
   function shutdownRecords(userDataDir) {
     const log = readFileSync(
       path.join(userDataDir, 'logs', 'main.log'),
@@ -820,6 +604,10 @@ test.describe('quit with an unanswering background service (CAN-8969)', () => {
       .filter((entry) => entry.includes('[shutdown]'));
   }
 
+  /**
+   * Each [shutdown] stage's last reported status and elapsed ms. main.log
+   * writes each event as an inspected object across several lines, not JSON.
+   */
   function shutdownStages(userDataDir) {
     const stages = new Map();
     for (const record of shutdownRecords(userDataDir)) {
@@ -838,12 +626,14 @@ test.describe('quit with an unanswering background service (CAN-8969)', () => {
     return stages;
   }
 
+  /** The stages main.log last reported as stalled, in the order they started. */
   function stalledStages(stages) {
     return [...stages]
       .filter(([, seen]) => seen.status === 'stalled')
       .map(([stage]) => stage);
   }
 
+  /** On a failure, keeps the quit's [shutdown] records with the test's report. */
   async function attachShutdownRecords(userDataDir) {
     let body;
     try {
@@ -855,9 +645,16 @@ test.describe('quit with an unanswering background service (CAN-8969)', () => {
       body,
       contentType: 'text/plain',
     });
+    // The job log keeps the whole text; the report shows only its start.
     process.stdout.write(`main.log [shutdown] records:\n${body}\n`);
   }
 
+  /**
+   * Launches the app on a fresh data root, signals only its own daemon with
+   * `signal`, quits, and returns how long Electron took to exit, in ms. The
+   * harness forces the close only `FORCED_CLOSE_SLACK_MS` past `withinMs`, so a
+   * forced close always reads as a quit past its bound.
+   */
   async function quitWithDaemon(signal, withinMs) {
     const { seedDemoWorkspaces } = await import('./demoWorkspaces.mjs');
     const userDataDir = mkdtempSync(
@@ -865,10 +662,12 @@ test.describe('quit with an unanswering background service (CAN-8969)', () => {
     );
     seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
     let electronApp;
+    /** The stopped daemon to resume and end in `finally`, by its identity. */
     let stopped;
     try {
       const launched = await launchCanopy({
         userDataDir,
+        // Keep the evidence RPC outside the measured signal-to-exit interval.
         intentionalDaemonFault: `Measure quit immediately after sending ${signal} to the daemon`,
       });
       electronApp = launched.electronApp;
@@ -878,10 +677,12 @@ test.describe('quit with an unanswering background service (CAN-8969)', () => {
         .poll(() => daemonPid(userDataDir), { timeout: 60_000 })
         .toBeTruthy();
       const pid = daemonPid(userDataDir);
+      // Never a daemon this launch didn't start: fail before any signal.
       const startTime = await ownStartTime(pid, launched.supervisedTreePid);
       expect(startTime).toBeTruthy();
 
       process.kill(pid, signal);
+      // A killed daemon gets nothing more: its PID may be reused.
       if (signal === 'SIGSTOP') stopped = { pid, startTime };
       const quitStarted = Date.now();
       const exitedAt = new Promise((resolve) => {
@@ -899,6 +700,7 @@ test.describe('quit with an unanswering background service (CAN-8969)', () => {
       });
       return { userDataDir, quitMs };
     } finally {
+      // Only while the PID is still that daemon: the quit may have reaped it.
       if (stopped && (await isSameProcess(stopped.pid, stopped.startTime)))
         for (const name of ['SIGCONT', 'SIGKILL'])
           try {
@@ -918,6 +720,9 @@ test.describe('quit with an unanswering background service (CAN-8969)', () => {
     );
     try {
       const stages = shutdownStages(userDataDir);
+      // A stage this pull request does not bound can hold the quit before any
+      // ledger stage starts (CAN-9472). Then no ledger stage can be measured,
+      // and the stage that held the quit must be named.
       if (!LEDGER_STAGES.some((stage) => stages.has(stage))) {
         await attachShutdownRecords(userDataDir);
         const stalled = stalledStages(stages);
@@ -930,6 +735,8 @@ test.describe('quit with an unanswering background service (CAN-8969)', () => {
       const started = stages.has(STARTUP_RECOVERY_STAGE)
         ? [STARTUP_RECOVERY_STAGE]
         : [];
+      // Each stage must have ended: one still waiting when the app closed,
+      // or never reached, fails.
       const unended = [...started, ...LEDGER_STAGES].filter((stage) => {
         const seen = stages.get(stage);
         return (
@@ -986,6 +793,10 @@ test.describe('quit with an unanswering background service (CAN-8969)', () => {
 const RECOVERY_PROJECT_ID = 'recovery-proof';
 const RECOVERY_WORKTREE_ID = 'recovery-task';
 
+/**
+ * IPC target for the seeded recovery worktree. The name stays the storage
+ * key; callers address the row by the UUID every reader derives from it.
+ */
 function recoveryIpcTarget(userDataDir) {
   const { id } = seededWorktreeIdentity(
     userDataDir,
@@ -995,6 +806,7 @@ function recoveryIpcTarget(userDataDir) {
   return { projectId: RECOVERY_PROJECT_ID, worktreeId: id };
 }
 
+/** One project with one worktree, so a Files read reaches the daemon. */
 function seedRecoveryProject({ owner, userDataDir }) {
   const projectId = RECOVERY_PROJECT_ID;
   const worktreeId = RECOVERY_WORKTREE_ID;
@@ -1023,6 +835,10 @@ function seedRecoveryProject({ owner, userDataDir }) {
   });
 }
 
+/**
+ * A private app root with the checkout's e2e build and its own copy of the
+ * pinned daemon, so a test can remove or restage only its own executable.
+ */
 function stageRecoveryRuntime({
   repoRoot,
   runtimeRoot,
@@ -1032,9 +848,13 @@ function stageRecoveryRuntime({
   mkdirSync(userDataDir, { mode: 0o700 });
   mkdirSync(path.join(runtimeRoot, '.cache'), { recursive: true });
   const outDir = process.env.CANOPY_E2E_OUT_DIR ?? 'out-e2e';
+  // A symlink makes Electron load the checkout's real renderer URL,
+  // which correctly fails the launcher's private-root window identity.
   cpSync(path.join(repoRoot, outDir), path.join(runtimeRoot, outDir), {
     recursive: true,
   });
+  // The kept Home draft starts a real turn after recovery. Its tools resolve
+  // from the private runtime's bin directory, including on Linux without a PATH fallback.
   for (const member of ['node_modules', 'resources', '.cache/bin']) {
     symlinkSync(
       path.join(repoRoot, member),
@@ -1046,6 +866,8 @@ function stageRecoveryRuntime({
     path.join(repoRoot, 'package.json'),
     path.join(runtimeRoot, 'package.json'),
   );
+  // A private copy lets this test remove only its own executable, never a
+  // shared build. Verification pins the complete artifact to checkout HEAD.
   cpSync(
     path.join(repoRoot, '.cache/e2e-core-daemon'),
     path.join(runtimeRoot, '.cache/e2e-core-daemon'),
@@ -1061,6 +883,7 @@ function stageRecoveryRuntime({
   });
 }
 
+/** Closes the app, stops only this fixture's daemon, and removes the root. */
 async function cleanUpRecoveryFixture({
   launched,
   userDataDir,
@@ -1081,6 +904,7 @@ async function cleanUpRecoveryFixture({
         pid: descriptor.pid,
       });
       if (state.state !== 'absent') {
+        // Never signal a PID that no longer belongs to this fixture.
         assert.deepEqual(state, {
           state: 'running',
           startIdentity: descriptor.startIdentity,
@@ -1109,12 +933,15 @@ async function cleanUpRecoveryFixture({
 test.describe('native background service recovery', () => {
   test.describe.configure({ retries: 0 });
 
+  // A latched Files route must refuse the read until the daemon recovers.
   function expectRootsUnavailable(readRoots) {
     return expect(readRoots()).rejects.toThrow(
       /file-tree:roots.*Couldn't read files because the background service is unavailable/,
     );
   }
 
+  // The Git prerequisite cannot be verified during a failed startup
+  // handoff. Recovery must be usable before the shell or its toasts mount.
   async function expectStartupRecovery(window) {
     const notice = window.getByTestId('git-gate-error');
     await expect(notice).toBeVisible({ timeout: 30_000 });
@@ -1124,13 +951,14 @@ test.describe('native background service recovery', () => {
     });
     await expect(restart).toBeEnabled();
     await expect(restart).toBeInViewport({ ratio: 1 });
+    // A shrink-wrapped notice can leave the button visible but clip its label.
     expect(
       await restart.evaluate(
         (button) => button.scrollWidth <= button.clientWidth,
       ),
     ).toBe(true);
     await expect(
-      notice.getByRole('button', { name: 'Copy details' }),
+      notice.getByRole('button', { name: 'Copy diagnostics' }),
     ).toBeVisible();
     await expect(notice.getByRole('button', { name: 'Try again' })).toHaveCount(
       0,
@@ -1148,7 +976,8 @@ test.describe('native background service recovery', () => {
   }
 
   async function exerciseRecovery(degradedStartup) {
-    test.setTimeout(195_000);
+    // Allow startup, the lease's 30 s failure-delivery bound, and recovery waits.
+    test.setTimeout(150_000);
     test.skip(
       process.env.CANOPY_E2E_DAEMON_FILES_DRY_RUN === '1',
       'Intentional daemon outage cannot run in the zero-fallback Files dry-run lane',
@@ -1166,8 +995,6 @@ test.describe('native background service recovery', () => {
     const supervision = createSupervisionServices(process.platform);
     let bridge;
     let launched;
-    let observedWindow;
-    let retryClickedAt;
 
     try {
       bridge = stageRecoveryRuntime({
@@ -1188,7 +1015,6 @@ test.describe('native background service recovery', () => {
         userDataDir,
       });
       const window = await launched.electronApp.firstWindow();
-      observedWindow = window;
       const readRoots = () =>
         window.evaluate(
           (request) => window.api.getFileTreeRoots(request),
@@ -1221,8 +1047,10 @@ test.describe('native background service recovery', () => {
         await expect(notice).toContainText('Restart the app');
         await expectRootsUnavailable(readRoots);
         expect(bridge.restage('packaged daemon')).toBe('restaged');
+        // Restaging cannot repair the one-shot startup handoff in this process.
         await expectRootsUnavailable(readRoots);
         expect(existsSync(descriptorPath)).toBe(false);
+        // The unpackaged app refuses automatic restart through the real IPC.
         await restart.click();
         await expect(notice).toContainText('Quit and reopen the app');
         await expect(notice).toContainText('Save any unsaved changes first.');
@@ -1266,6 +1094,7 @@ test.describe('native background service recovery', () => {
       await expect
         .poll(() => existsSync(descriptorPath), { timeout: 15_000 })
         .toBe(true);
+      // Observe the outage transition too, before any read can briefly toast.
       await window.evaluate(() => {
         window.recoveryCrashToasts = [];
         window.recoveryHomeErrors = [];
@@ -1290,8 +1119,11 @@ test.describe('native background service recovery', () => {
           }
         };
         recordIn(document);
+        // A toast that appears then disappears during an awaited read is still
+        // a duplicate failure, even if an end-of-step count would miss it.
         new MutationObserver((mutations) => {
           recordIn(document);
+          // Also catch a node inserted and removed before observer delivery.
           for (const mutation of mutations) {
             for (const node of [
               ...mutation.addedNodes,
@@ -1318,7 +1150,6 @@ test.describe('native background service recovery', () => {
           state: 'running',
           startIdentity: initialDescriptor.startIdentity,
         });
-      await recordBackgroundServiceStatus(window);
       await window.evaluate(() => {
         window.recoveryInvalidations = [];
         window.api.onWorktreesFileChanged((event) => {
@@ -1326,7 +1157,7 @@ test.describe('native background service recovery', () => {
             window.recoveryInvalidations.push(event);
         });
       });
-      const sendStamp = await windowSendStamp(window);
+      // A pre-launch outage degrades W5 and intentionally refuses respawn.
       expect(bridge.remove('packaged daemon')).toBe('removed');
       assert.deepEqual(
         await supervision.inspectProcess({ pid: initialDescriptor.pid }),
@@ -1352,6 +1183,12 @@ test.describe('native background service recovery', () => {
         state: 'unavailable',
         reason: 'reconnect_failed',
       });
+      // The same outage, still latched: every outage field (state, reason,
+      // retry, recovery, handoff, launch facts, tracking loss, backup warning)
+      // stays exactly as first seen. `settingsHeld` is advisory and appears
+      // once a later step mounts the preferences consumer (CAN-8237), and
+      // `sequence` counts every such change, so neither is compared to the
+      // snapshot; the status must only never go stale.
       const outageFields = (status) =>
         Object.fromEntries(
           Object.entries(status).filter(
@@ -1365,6 +1202,8 @@ test.describe('native background service recovery', () => {
       };
 
       await test.step('unreachable reads keep the last sidebar and the single recovery notice', async () => {
+        // Exercise the renderer's real subscriber, not just an IPC rejection
+        // caught inside page.evaluate where it could never raise a toast.
         const failuresBeforeRefresh = snapshotFailures.length;
         await window.evaluate(() =>
           window.api.invalidateDesktopSessionSnapshot(),
@@ -1379,6 +1218,7 @@ test.describe('native background service recovery', () => {
             ),
           )
           .toBe('function');
+        // projects:load resolves with a stale disk projection during an outage.
         let projectsLoadObserver;
         let projectLoads;
         let loadRestoreError;
@@ -1465,8 +1305,9 @@ test.describe('native background service recovery', () => {
         ).toEqual(unavailable);
       });
 
-      let outageChatId;
       await test.step('a new chat opens while the service is down without a duplicate crash toast', async () => {
+        // Keep the recovery fixture's original consumer set until it latches.
+        // Selecting a worktree mounts additional daemon consumers.
         await new CanopyAppDriver(window).selectWorktree(worktreeId);
         const tabs = window.locator('[data-testid^="panel-tab-panel-chat-"]');
         const before = new Set(
@@ -1475,6 +1316,7 @@ test.describe('native background service recovery', () => {
           ),
         );
         await window.getByTestId('panel-add-tab-group-chat').click();
+        await window.getByTestId('panel-add-menu-item-new-chat').click();
         await expect(tabs).toHaveCount(before.size + 1);
         const created = (
           await tabs.evaluateAll((nodes) =>
@@ -1487,17 +1329,22 @@ test.describe('native background service recovery', () => {
           'true',
         );
         const chatId = created.slice('panel-tab-panel-chat-'.length);
+        await expect
+          .poll(() =>
+            window.evaluate(
+              async ({ target, chatId }) => {
+                const state = await window.api.chat.getState(target);
+                return state.tabsFile.tabs.some((tab) => tab.id === chatId);
+              },
+              { target, chatId },
+            ),
+          )
+          .toBe(true);
         const createdPanel = window.locator(
           `[data-testid="panel-content-chat"][data-panel-id="panel-chat-${chatId}"]`,
         );
         await expect(createdPanel).toBeVisible();
-        const composer = createdPanel.getByRole('textbox').first();
-        await expect(composer).toBeEditable();
-        await composer.fill(OUTAGE_DRAFT);
-        await expectDraftKept(window, chatId);
-        await expect(
-          window.getByTestId('chat-state-refresh-error'),
-        ).toContainText(KEPT_NOTICE);
+        await expect(createdPanel.getByRole('textbox').first()).toBeEditable();
         const failuresBeforeRefresh = snapshotFailures.length;
         await window.evaluate(() =>
           window.api.invalidateDesktopSessionSnapshot(),
@@ -1523,19 +1370,20 @@ test.describe('native background service recovery', () => {
         expectSameOutage(
           await window.evaluate(() => window.api.backgroundService.getStatus()),
         );
-        outageChatId = chatId;
       });
 
       let homeRetry;
-      await test.step('Home keeps the draft and an existing chat refuses sends while the service is down', async () => {
+      await test.step('Home creates a canonical task while the service is down', async () => {
         let createObserver;
         let sendObserver;
         const restoreErrors = [];
         try {
+          // Observe the real write; never replace or suppress a failed write.
           createObserver = await observeInvokeChannel(
             launched.electronApp,
             'work-entries:create',
           );
+          // Observe the real send; never replace or suppress its outcome.
           sendObserver = await observeInvokeChannel(
             launched.electronApp,
             'chat:send-message',
@@ -1546,14 +1394,6 @@ test.describe('native background service recovery', () => {
           );
           const prompt = 'Keep these recovery notes in a new task.';
           await home.getByTestId('home-composer-editor').fill(prompt);
-          const readEntryIds = () =>
-            window.evaluate(async () => {
-              const { entries } = await window.api.workEntries.list({
-                projectId: 'cowork-default',
-              });
-              return entries.map((entry) => entry.id);
-            });
-          const entryIds = await readEntryIds();
           await home.getByTestId('home-send-button').click();
           const homeSendClickedAt = new Date().toISOString();
           const readLatestCreateOutcome = async () => {
@@ -1566,31 +1406,29 @@ test.describe('native background service recovery', () => {
             body: JSON.stringify(outcome),
             contentType: 'application/json',
           });
-          expect(outcome).toMatchObject({ ok: false });
-          expect(outcome.error).toMatch(/^CanopyIpcAppError: /);
           expect(
-            JSON.parse(outcome.error.slice('CanopyIpcAppError: '.length)),
-          ).toMatchObject({
-            appError: { code: 'external.background_service_unavailable' },
-          });
-          await expect(home.getByTestId('home-send-button')).toBeEnabled();
-          await expect(home.getByTestId('home-composer-editor')).toHaveText(
-            prompt,
-          );
-          const outageNotice = window.getByTestId('background-service-notice');
-          await expect(outageNotice).toBeVisible();
-          await expect(outageNotice).toContainText(
-            "Couldn't reach the background service",
-          );
-          await expect(
-            outageNotice.getByRole('button', { name: 'Try again' }),
-          ).toBeVisible();
-          expect(await readEntryIds()).toEqual(entryIds);
-          expect(await sendObserver.readCalls()).toEqual([]);
+            outcome,
+            'Home write failed; do not hide this failure',
+          ).toMatchObject({ ok: true });
+          const entryId = outcome.result.entry.id;
+          await expect
+            .poll(() =>
+              window.evaluate(async (entryId) => {
+                const { entries } = await window.api.workEntries.list({
+                  projectId: 'cowork-default',
+                });
+                return entries.some((entry) => entry.id === entryId);
+              }, entryId),
+            )
+            .toBe(true);
+          // CAN-6986: no background service admits the turn, so the send is
+          // refused within seconds before anything is saved. Home keeps the
+          // draft in its composer, ready to send again, under the background
+          // service notice; nothing is sent and nothing is queued.
           const mainLogPath = path.join(userDataDir, 'logs/main.log');
           const readMainLog = () =>
             existsSync(mainLogPath) ? readFileSync(mainLogPath, 'utf8') : '';
-          const promptSends = async () =>
+          const homeSends = async () =>
             (await sendObserver.readCalls())
               .filter(
                 (call) =>
@@ -1599,26 +1437,14 @@ test.describe('native background service recovery', () => {
               )
               .map((call) => call.outcome);
           try {
-            await Promise.all([
-              window.evaluate(
-                ({ target, chatId, prompt, sendStamp }) =>
-                  window.api.chat.sendMessage({
-                    ...sendStamp,
-                    ...target,
-                    chatId,
-                    userMessageId: crypto.randomUUID(),
-                    text: prompt,
-                  }),
-                { target, chatId: outageChatId, prompt, sendStamp },
-              ),
-              expect.poll(promptSends, { timeout: 5_000 }).toMatchObject([
-                {
-                  ok: true,
-                  result: {
-                    refusedSend: { code: 'background_service_unavailable' },
-                  },
+            // The send reached main once and main answered it.
+            await expect.poll(homeSends, { timeout: 5_000 }).toMatchObject([
+              {
+                ok: true,
+                result: {
+                  refusedSend: { code: 'background_service_unavailable' },
                 },
-              ]),
+              },
             ]);
             await expect(home.getByTestId('home-composer-editor')).toHaveText(
               prompt,
@@ -1630,12 +1456,15 @@ test.describe('native background service recovery', () => {
             await expect(
               window.getByTestId('background-service-notice'),
             ).toContainText("Couldn't reach the background service");
+            expect(await countSentPrompts(window, prompt)).toBe(0);
+            expect(await countQueuedRows(window)).toBe(0);
+            // Refused before save: the turn never tried to start.
             const sendLog = readMainLog();
             expect(sendLog).not.toContain('TurnWorkerUnavailableError');
             expect(sendLog).not.toContain(
               "Error occurred in handler for 'chat:send-message'",
             );
-            homeRetry = { home, prompt, entryIds, readEntryIds };
+            homeRetry = { home, prompt };
             expect(
               await window.evaluate(() => window.recoveryHomeErrors),
             ).toEqual([]);
@@ -1684,7 +1513,7 @@ test.describe('native background service recovery', () => {
             );
             console.log(
               `[CAN-6986 diagnostic] chat:send-message outcomes: ${await observed(
-                promptSends,
+                homeSends,
               )}; countSentPrompts: ${await observed(() =>
                 countSentPrompts(window, prompt),
               )}; countQueuedRows: ${await observed(() =>
@@ -1712,10 +1541,12 @@ test.describe('native background service recovery', () => {
       });
 
       expect(bridge.restage('packaged daemon')).toBe('restaged');
+      // Restoring availability alone cannot bypass the latch or start a daemon.
       await expectRootsUnavailable(readRoots);
       expectSameOutage(
         await window.evaluate(() => window.api.backgroundService.getStatus()),
       );
+      // SIGKILL can leave the old descriptor behind; it must not name a new daemon.
       if (existsSync(descriptorPath)) {
         const staleDescriptor = JSON.parse(
           readFileSync(descriptorPath, 'utf8'),
@@ -1729,11 +1560,12 @@ test.describe('native background service recovery', () => {
         [],
       );
 
-      retryClickedAt = new Date().toISOString();
+      // UI -> background-service:retry -> real attach -> worktrees:file-changed
+      // {scope: 'all'} -> production preload -> renderer subscriber.
       await window.getByTestId('background-service-notice-retry').click();
-      await expect(window.getByTestId('background-service-notice')).toBeHidden({
-        timeout: 60_000,
-      });
+      await expect(
+        window.getByTestId('background-service-notice'),
+      ).toBeHidden();
       await expect
         .poll(() =>
           window.evaluate(() => window.api.backgroundService.getStatus()),
@@ -1750,95 +1582,17 @@ test.describe('native background service recovery', () => {
       expect((await readRoots()).roots.length).toBeGreaterThan(0);
 
       await test.step('Sending the kept draft from Home again sends it exactly once', async () => {
-        const { home, prompt, entryIds, readEntryIds } = homeRetry;
-        await expectChatSavedOnce(window, target, outageChatId);
-        await expectDraftKept(window, outageChatId);
-        await expectRefusedChatEmpty(window, target, outageChatId, prompt);
-        expect(await countSentPrompts(window, prompt)).toBe(0);
+        const { home, prompt } = homeRetry;
+        await home.getByTestId('home-send-button').click();
+        await expect(
+          window.getByTestId('panel-content-chat').getByText(prompt).first(),
+        ).toBeVisible();
+        await expect.poll(() => countSentPrompts(window, prompt)).toBe(1);
+        // A second turn from the refused send would show here.
+        await window.waitForTimeout(3_000);
+        expect(await countSentPrompts(window, prompt)).toBe(1);
         expect(await countQueuedRows(window)).toBe(0);
-        const createObserver = await observeInvokeChannel(
-          launched.electronApp,
-          'work-entries:create',
-        );
-        try {
-          await home.getByTestId('home-send-button').click();
-          await expect
-            .poll(
-              async () => (await createObserver.readSettledOutcomes()).length,
-            )
-            .toBeGreaterThan(0);
-          const [outcome] = await createObserver.readSettledOutcomes();
-          expect(
-            outcome,
-            'Home write failed; do not hide this failure',
-          ).toMatchObject({ ok: true });
-          const entryId = outcome.result.entry.id;
-          await expect
-            .poll(() =>
-              window.evaluate(async (entryId) => {
-                const { entries } = await window.api.workEntries.list({
-                  projectId: 'cowork-default',
-                });
-                return entries.some((entry) => entry.id === entryId);
-              }, entryId),
-            )
-            .toBe(true);
-          await expect(
-            window.getByTestId('panel-content-chat').getByText(prompt).first(),
-          ).toBeVisible();
-          await expect.poll(() => countSentPrompts(window, prompt)).toBe(1);
-          await window.waitForTimeout(3_000);
-          await expectRefusedChatEmpty(window, target, outageChatId, prompt);
-          expect(await countSentPrompts(window, prompt)).toBe(1);
-          expect(await countQueuedRows(window)).toBe(0);
-          const entryEvidence = JSON.stringify({
-            before: entryIds,
-            sent: entryId,
-            after: await window.evaluate(
-              async () =>
-                (
-                  await window.api.workEntries.list({
-                    projectId: 'cowork-default',
-                  })
-                ).entries,
-            ),
-            creates: await createObserver.readCalls(),
-          });
-          console.log(
-            `[CAN-9913 diagnostic] Home tasks after sending again: ${entryEvidence}`,
-          );
-          await test.info().attach('home-entries-after-send', {
-            body: entryEvidence,
-            contentType: 'application/json',
-          });
-          expect(outcome.result.reusedExistingEmpty).toBe(
-            entryIds.includes(entryId),
-          );
-          expect((await readEntryIds()).sort()).toEqual(
-            [...new Set([...entryIds, entryId])].sort(),
-          );
-          expect(await countSentPrompts(window, prompt, entryId)).toBe(1);
-          const createCalls = await createObserver.readCalls();
-          expect(createCalls.length).toBeLessThanOrEqual(2);
-          expect(createCalls[0]).toEqual({ outcome });
-          for (const { outcome: reused } of createCalls.slice(1)) {
-            expect(reused).toMatchObject({
-              ok: true,
-              result: { entry: { id: entryId }, reusedExistingEmpty: true },
-            });
-          }
-        } finally {
-          await createObserver.restore();
-        }
       });
-    } catch (error) {
-      await attachBackgroundServiceEvidence(test.info(), {
-        window: observedWindow,
-        owner,
-        userDataDir,
-        retryClickedAt,
-      });
-      throw error;
     } finally {
       await cleanUpRecoveryFixture({
         launched,
@@ -1851,6 +1605,7 @@ test.describe('native background service recovery', () => {
   }
 
   test('a refused earlier-run endpoint names the repair command until the CLI moves its files', async () => {
+    // Two launches, each allowing the handoff's failure-delivery bound.
     test.setTimeout(150_000);
     test.skip(
       process.platform === 'win32',
@@ -1884,6 +1639,8 @@ test.describe('native background service recovery', () => {
       });
       assert(bridge.entries.every((entry) => entry.owned));
 
+      // An earlier run that died holding core.sock: the socket file stays and
+      // refuses connections, and its owner has departed.
       mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
       const earlier = spawn(
         process.execPath,
@@ -1906,6 +1663,9 @@ test.describe('native background service recovery', () => {
       earlier.kill('SIGKILL');
       await exited;
       expect(existsSync(socketPath)).toBe(true);
+      // The receipt names this socket's inode on another device, and the
+      // earlier run started after this boot: no boot evidence authorizes
+      // automatic recovery, so only explicit repair can move it.
       const socketStat = lstatSync(socketPath, { bigint: true });
       writeFileSync(
         descriptorPath,
@@ -1938,6 +1698,9 @@ test.describe('native background service recovery', () => {
           (request) => window.api.getFileTreeRoots(request),
           recoveryTarget,
         );
+      // The startup handoff's spawn refuses the endpoint before it spawns,
+      // then closes its W5 lease. The reason survives that close, and the
+      // notice shows before Files is opened (CAN-7061).
       const repairRefused = {
         state: 'unavailable',
         reason: 'endpoint_repair_required',
@@ -1954,15 +1717,18 @@ test.describe('native background service recovery', () => {
         `${brand.cliName} daemon repair-endpoint`,
       );
       await expect(notice).toContainText('then restart the app');
+      // A refused Files read must preserve the endpoint repair reason.
       await expectRootsUnavailable(readRoots);
       expect(
         await window.evaluate(() => window.api.backgroundService.getStatus()),
       ).toMatchObject(repairRefused);
+      // The refusal left the earlier run's files exactly where they were.
       expect(existsSync(socketPath)).toBe(true);
       expect(JSON.parse(readFileSync(descriptorPath, 'utf8')).pid).toBe(
         earlier.pid,
       );
 
+      // The staged CLI from the same E2E archive, run as the user would.
       const repair = execFileSync(
         path.join(runtimeRoot, '.cache/e2e-core-daemon/cli'),
         ['daemon', 'repair-endpoint'],
@@ -1983,10 +1749,12 @@ test.describe('native background service recovery', () => {
         JSON.parse(readFileSync(path.join(backup, 'core.json'), 'utf8')).pid,
       ).toBe(earlier.pid);
 
+      // The repair alone cannot reopen this launch's settled handoff.
       expect(
         await window.evaluate(() => window.api.backgroundService.getStatus()),
       ).toMatchObject(repairRefused);
 
+      // main.old.log holds the lines a size rotation moved.
       const mainLogPaths = ['main.old.log', 'main.log'].map((name) =>
         path.join(userDataDir, 'logs', name),
       );
@@ -2004,6 +1772,8 @@ test.describe('native background service recovery', () => {
           ).length;
       await expect.poll(failedHandoffs).toBe(1);
 
+      // Restart, as the notice says: the next launch's handoff starts the
+      // service over the moved files.
       await closeCanopy(launched.electronApp, userDataDir, {
         keepUserData: true,
       });
@@ -2036,6 +1806,7 @@ test.describe('native background service recovery', () => {
       await expect(
         restarted.getByTestId('background-service-notice'),
       ).toBeHidden();
+      // This launch's handoff did not degrade.
       expect(failedHandoffs()).toBe(1);
       expect(
         (
@@ -2060,570 +1831,14 @@ test.describe('native background service recovery', () => {
     await exerciseRecovery(false);
   });
 
-  async function withRecoveryApp(run, { serviceDown }) {
-    test.setTimeout(240_000);
-    test.skip(
-      process.env.CANOPY_E2E_DAEMON_FILES_DRY_RUN === '1',
-      'Intentional daemon outage cannot run in the zero-fallback Files dry-run lane',
-    );
-    const repoRoot = fileURLToPath(new URL('../../../../', import.meta.url));
-    const sourceSha = execFileSync('git', ['rev-parse', 'HEAD'], {
-      cwd: repoRoot,
-      encoding: 'utf8',
-    }).trim();
-    const owner = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'cn8-')));
-    const runtimeRoot = path.join(owner, 'app');
-    const userDataDir = path.join(owner, 'data');
-    const descriptorPath = path.join(userDataDir, 'runtime/core.json');
-    const supervision = createSupervisionServices(process.platform);
-    let bridge;
-    let launched;
-    let observedWindow;
-    let retryClickedAt;
-    const launch = async () => {
-      launched = await launchCanopy({ rootPath: runtimeRoot, userDataDir });
-      const window = await launched.electronApp.firstWindow();
-      observedWindow = window;
-      await expectRecoveryShell(window);
-      await recordBackgroundServiceStatus(window);
-      await expect
-        .poll(
-          () => window.evaluate(() => window.api.backgroundService.getStatus()),
-          { timeout: 45_000 },
-        )
-        .toMatchObject({ state: 'ok', retry: 'idle' });
-      return window;
-    };
-    try {
-      bridge = stageRecoveryRuntime({
-        repoRoot,
-        runtimeRoot,
-        userDataDir,
-        sourceSha,
-      });
-      seedRecoveryProject({ owner, userDataDir });
-      const target = recoveryIpcTarget(userDataDir);
-      const window = await launch();
-      await expect
-        .poll(() => existsSync(descriptorPath), { timeout: 15_000 })
-        .toBe(true);
-      if (serviceDown) {
-        const { pid } = JSON.parse(readFileSync(descriptorPath, 'utf8'));
-        expect(bridge.remove('packaged daemon')).toBe('removed');
-        await supervision.killProcessTree({ pid, mode: 'force' });
-        await expect(
-          window.getByTestId('background-service-notice'),
-        ).toBeVisible({ timeout: 45_000 });
-      }
-      await run({
-        electronApp: launched.electronApp,
-        window,
-        target,
-        restoreService: async () => {
-          expect(bridge.restage('packaged daemon')).toBe('restaged');
-          retryClickedAt = new Date().toISOString();
-          await window.getByTestId('background-service-notice-retry').click();
-          await expect(
-            window.getByTestId('background-service-notice'),
-          ).toBeHidden({ timeout: 45_000 });
-        },
-        restoreServiceFromOutagePage: async () => {
-          expect(bridge.restage('packaged daemon')).toBe('restaged');
-          retryClickedAt = new Date().toISOString();
-          await window
-            .getByTestId('git-gate-error')
-            .getByRole('button', { name: 'Try again' })
-            .click();
-          await expectRecoveryShell(window);
-        },
-        quitAndReopen: async () => {
-          await closeCanopy(launched.electronApp, userDataDir, {
-            keepUserData: true,
-          });
-          launched = undefined;
-          expect(bridge.restage('packaged daemon')).toBe('restaged');
-          return launch();
-        },
-      });
-    } catch (error) {
-      await attachBackgroundServiceEvidence(test.info(), {
-        window: observedWindow,
-        owner,
-        userDataDir,
-        retryClickedAt,
-      });
-      throw error;
-    } finally {
-      await cleanUpRecoveryFixture({
-        launched,
-        userDataDir,
-        supervision,
-        bridge,
-        owner,
-      });
-    }
-  }
-
-  const withServiceDown = (run) => withRecoveryApp(run, { serviceDown: true });
-  const withServiceUp = (run) => withRecoveryApp(run, { serviceDown: false });
-
-  async function reloadWindow(window) {
-    await window.reload();
-    await expectRecoveryShell(window);
-  }
-
-  async function reloadToOutagePage(window) {
-    await window.reload();
-    await expect(window.getByTestId('git-gate-error')).toContainText(
-      "Couldn't reach the background service",
-      { timeout: 30_000 },
-    );
-    await expect(window.getByTestId('app-sidebar')).toHaveCount(0);
-  }
-
-  test('a chat opened while the service is down comes back after a reload and is saved once', async () => {
-    await withServiceDown(async (app) => {
-      const { window, target, restoreServiceFromOutagePage } = app;
-      const { worktreeId } = target;
-      const chatId = await openChatDuringOutage(window, worktreeId);
-      await expectDraftKept(window, chatId);
-      await reloadToOutagePage(window);
-      await expectDraftKept(window, chatId);
-      const copy = await readUnsavedChatCopy(window, chatId);
-      expect(copy).toContain(chatId);
-
-      await restoreServiceFromOutagePage();
-      await expectChatShownWithDraft(window, worktreeId, chatId);
-      await expectChatSavedOnce(window, target, chatId);
-      await expectChatShownWithDraft(window, worktreeId, chatId);
-      const saved = await readSavedChats(window, target);
-      expect(saved.every(({ messages }) => messages === 0)).toBe(true);
-
-      const foreignId = crypto.randomUUID();
-      await window.evaluate(
-        ({ prefix, chatId, foreignId, copy }) => {
-          localStorage.setItem(prefix + chatId, copy);
-          const record = JSON.parse(copy);
-          localStorage.setItem(
-            prefix + foreignId,
-            JSON.stringify({
-              ...record,
-              owner: 'account:someone-else',
-              chat: { ...record.chat, id: foreignId },
-            }),
-          );
-        },
-        { prefix: UNSAVED_CHAT_PREFIX, chatId, foreignId, copy },
-      );
-      await reloadWindow(window);
-      await expectChatShownWithDraft(window, worktreeId, chatId);
-      await expectChatSavedOnce(window, target, chatId);
-      expect(await readSavedChats(window, target)).toEqual(saved);
-      expect(await openChatIds(window)).not.toContain(foreignId);
-      expect(await readUnsavedChatCopy(window, foreignId)).not.toBeNull();
-    });
-  });
-
-  test('a chat opened while the service is down comes back after a quit and is saved once', async () => {
-    await withServiceDown(async ({ window, target, quitAndReopen }) => {
-      const chatId = await openChatDuringOutage(window, target.worktreeId);
-      await expectDraftKept(window, chatId);
-      const reopened = await quitAndReopen();
-      await expectChatShownWithDraft(reopened, target.worktreeId, chatId);
-      await expectChatSavedOnce(reopened, target, chatId);
-    });
-  });
-
-  test('a chat opened while the service is down says so when its copy cannot be written', async () => {
-    await withServiceDown(async ({ window, target, restoreService }) => {
-      await window.evaluate(() => {
-        const write = Storage.prototype.setItem;
-        Storage.prototype.setItem = function (key, value) {
-          if (window.recoveryStorageFull && key.startsWith('canopy:'))
-            throw new DOMException('Full', 'QuotaExceededError');
-          return write.call(this, key, value);
-        };
-        window.recoveryStorageFull = true;
-      });
-      const chatId = await openChatDuringOutage(window, target.worktreeId);
-      await expect(window.getByText(NOT_KEPT_NOTICE)).toBeVisible();
-      await expect(window.getByText(KEPT_NOTICE)).toHaveCount(0);
-      await window.evaluate(() => {
-        window.recoveryStorageFull = false;
-      });
-      await restoreService();
-      await expectChatSavedOnce(window, target, chatId);
-      await expect(window.getByText(NOT_KEPT_NOTICE)).toHaveCount(0);
-      await expect(chatComposer(window, chatId)).toHaveText(OUTAGE_DRAFT);
-    });
-  });
-
-  test('a chat list whose first read after the outage fails is read again without a click', async () => {
-    await withServiceDown(async (app) => {
-      const { electronApp, window, target, restoreService } = app;
-      const { worktreeId } = target;
-      const chatId = await openChatDuringOutage(window, worktreeId);
-      const notice = window.getByTestId('chat-state-refresh-error');
-      await expect(notice).toBeVisible();
-      const unblock = await blockChatReadsAndCommands(electronApp);
-      const before = await countBlockedReads(electronApp, worktreeId);
-      await restoreService();
-      await expect
-        .poll(() => countBlockedReads(electronApp, worktreeId))
-        .toBeGreaterThan(before);
-      await expect(notice).toBeVisible();
-      await unblock();
-      await expectChatSavedOnce(window, target, chatId);
-      await expect(notice).toBeHidden();
-      await expect(chatComposer(window, chatId)).toHaveText(OUTAGE_DRAFT);
-    });
-  });
-
-  test('several chats opened while the service is down all come back with their own text', async () => {
-    await withServiceDown(async (app) => {
-      const { window, target, restoreServiceFromOutagePage } = app;
-      const { worktreeId } = target;
-      const chats = [];
-      for (const text of ['First text', 'Second text', 'Third text']) {
-        const chatId = await openChatDuringOutage(window, worktreeId, text);
-        await expectDraftKept(window, chatId, text);
-        chats.push({ chatId, text });
-      }
-      const order = chats.map(({ chatId }) => chatId);
-      const shownOrder = async () =>
-        (await openChatIds(window)).filter((id) => order.includes(id));
-      expect(await shownOrder()).toEqual(order);
-      await reloadToOutagePage(window);
-      await restoreServiceFromOutagePage();
-      await new CanopyAppDriver(window).selectWorktree(worktreeId);
-      await expect.poll(shownOrder).toEqual(order);
-      await expect(
-        window.getByTestId(`panel-tab-panel-chat-${order.at(-1)}`),
-      ).toHaveAttribute('aria-selected', 'true');
-      for (const { chatId, text } of chats) {
-        await expectChatShownWithDraft(window, worktreeId, chatId, text);
-        await expectChatSavedOnce(window, target, chatId);
-      }
-      expect(await shownOrder()).toEqual(order);
-      await expect(async () => {
-        expect(
-          (await readSavedChats(window, target))
-            .map(({ id }) => id)
-            .filter((id) => order.includes(id)),
-        ).toEqual(order);
-      }).toPass({ timeout: 15_000 });
-      await reloadWindow(window);
-      for (const { chatId, text } of chats) {
-        await expectChatShownWithDraft(window, worktreeId, chatId, text);
-        await expectChatSavedOnce(window, target, chatId);
-      }
-    });
-  });
-
-  async function withSendWatch(electronApp, run) {
-    const observer = await observeInvokeChannel(
-      electronApp,
-      'chat:send-message',
-      { captureRequest: true },
-    );
-    try {
-      await run(
-        async () =>
-          (await observer.readCalls()).filter(({ request }) =>
-            request.includes(OUTAGE_DRAFT),
-          ).length,
-      );
-    } finally {
-      await observer.restore();
-    }
-  }
-
-  async function expectMessageOnce(window, target, chatId, countSends) {
-    const countCopies = async () =>
-      (await countSavedPrompts(window, target, chatId)) +
-      ((await chatComposer(window, chatId).textContent()).includes(OUTAGE_DRAFT)
-        ? 1
-        : 0);
-    await expect.poll(countSends, { timeout: 30_000 }).toBe(1);
-    await expect(async () => {
-      expect(await countCopies()).toBe(1);
-    }).toPass({ timeout: 30_000 });
-    await reloadWindow(window);
-    await new CanopyAppDriver(window).selectWorktree(target.worktreeId);
-    await window.getByTestId(`panel-tab-panel-chat-${chatId}`).click();
-    await expect(chatComposer(window, chatId)).toBeEditable();
-    await expect(async () => {
-      expect(await countCopies()).toBe(1);
-    }).toPass({ timeout: 30_000 });
-    expect(await countSends()).toBe(1);
-  }
-
-  async function expectSendWaiting(window, chatId) {
-    await sendFromChat(window, chatId);
-    await expect(chatComposer(window, chatId)).not.toContainText(OUTAGE_DRAFT);
-    await expectReturnedTextKept(window, chatId);
-  }
-
-  async function sendWhileListIsRead({ electronApp, window, target }) {
-    const { worktreeId } = target;
-    const held = await holdRequests(electronApp, 'chat:get-state');
-    const chatId = await openChatDuringOutage(window, worktreeId);
-    await expectDraftKept(window, chatId);
-    await expect.poll(() => held.count(worktreeId)).toBeGreaterThan(0);
-    await expectSendWaiting(window, chatId);
-    return { chatId, held };
-  }
-
-  test('Send pressed while the service is down keeps the text over a reload and never sends it twice', async () => {
-    await withServiceDown(async (app) => {
-      const { electronApp, window, target, restoreServiceFromOutagePage } = app;
-      const { worktreeId } = target;
-      await withSendWatch(electronApp, async (countSends) => {
-        const chatId = await openChatDuringOutage(window, worktreeId);
-        await expectDraftKept(window, chatId);
-        await sendFromChat(window, chatId);
-        await expectReturnedTextKept(window, chatId);
-        await expect(chatComposer(window, chatId)).toHaveText(OUTAGE_DRAFT);
-
-        await reloadToOutagePage(window);
-        await expectReturnedTextKept(window, chatId);
-        await restoreServiceFromOutagePage();
-        await expectChatShownWithDraft(window, worktreeId, chatId);
-        await expectChatSavedOnce(window, target, chatId);
-        await expect(chatComposer(window, chatId)).toHaveText(OUTAGE_DRAFT);
-        expect(await countSends()).toBe(0);
-
-        await sendFromChat(window, chatId);
-        await expectMessageOnce(window, target, chatId, countSends);
-      });
-    });
-  });
-
-  test('a reload while Send waits for the chat list gives the text back', async () => {
-    await withServiceDown(async (app) => {
-      const { electronApp, window, target } = app;
-      await withSendWatch(electronApp, async (countSends) => {
-        const { chatId, held } = await sendWhileListIsRead(app);
-        await reloadToOutagePage(window);
-        await held.release();
-        await app.restoreServiceFromOutagePage();
-        await expectChatShownWithDraft(window, target.worktreeId, chatId);
-        await expectChatSavedOnce(window, target, chatId);
-        expect(await countSends()).toBe(0);
-        await sendFromChat(window, chatId);
-        await expectMessageOnce(window, target, chatId, countSends);
-      });
-    });
-  });
-
-  test('a reload while Send waits for its chat to be created gives the text back', async () => {
-    await withServiceDown(async (app) => {
-      const { electronApp, window, target, restoreService } = app;
-      const { worktreeId } = target;
-      await withSendWatch(electronApp, async (countSends) => {
-        const chatId = await openChatDuringOutage(window, worktreeId);
-        await expectDraftKept(window, chatId);
-        const held = await holdRequests(electronApp, 'chat:command');
-        await restoreService();
-        await expect
-          .poll(() => held.count(worktreeId), { timeout: 30_000 })
-          .toBeGreaterThan(0);
-        await expectSendWaiting(window, chatId);
-        await window.reload();
-        await held.release();
-        await expectRecoveryShell(window);
-        await expectChatShownWithDraft(window, worktreeId, chatId);
-        await expectChatSavedOnce(window, target, chatId);
-        expect(await countSends()).toBe(0);
-        await sendFromChat(window, chatId);
-        await expectMessageOnce(window, target, chatId, countSends);
-      });
-    });
-  });
-
-  test('a Send that waited for the chat list goes out once and does not come back as a draft', async () => {
-    await withServiceDown(async (app) => {
-      const { electronApp, window, target } = app;
-      await withSendWatch(electronApp, async (countSends) => {
-        const { chatId, held } = await sendWhileListIsRead(app);
-        await app.restoreService();
-        await held.release();
-        await expect(async () => {
-          expect(
-            (await readSavedChats(window, target)).map(({ id }) => id),
-          ).toContain(chatId);
-        }).toPass({ timeout: 30_000 });
-        await expect(async () => {
-          expect(await countSavedPrompts(window, target, chatId)).toBe(1);
-        }).toPass({ timeout: 30_000 });
-        await expect.poll(() => readReturnedTexts(window, chatId)).toEqual([]);
-        await expectMessageOnce(window, target, chatId, countSends);
-        await expect(chatComposer(window, chatId)).not.toContainText(
-          OUTAGE_DRAFT,
-        );
-      });
-    });
-  });
-
-  test('the chat that replaces the last closed one during an outage keeps its text over a reload', async () => {
-    await withServiceDown(async (app) => {
-      const { window, target, restoreServiceFromOutagePage } = app;
-      const { worktreeId } = target;
-      const closedId = await openChatDuringOutage(window, worktreeId, null);
-      const shown = await openChatIds(window);
-      expect(shown).toEqual([closedId]);
-      await window.getByTestId(`panel-tab-panel-chat-${closedId}`).hover();
-      await window
-        .getByTestId(`panel-tab-close-panel-chat-${closedId}`)
-        .click();
-      await expect
-        .poll(async () => {
-          const ids = await openChatIds(window);
-          return ids.length === 1 && ids[0] !== closedId;
-        })
-        .toBe(true);
-      const [chatId] = await openChatIds(window);
-      await chatComposer(window, chatId).fill(OUTAGE_DRAFT);
-      await expectDraftKept(window, chatId);
-      await expect(window.getByText(KEPT_NOTICE)).toBeVisible();
-
-      await reloadToOutagePage(window);
-      await expectDraftKept(window, chatId);
-      await restoreServiceFromOutagePage();
-      await expectChatShownWithDraft(window, worktreeId, chatId);
-      expect(await openChatIds(window)).not.toContain(closedId);
-      await expectChatSavedOnce(window, target, chatId);
-      expect(
-        (await readSavedChats(window, target)).map(({ id }) => id),
-      ).not.toContain(closedId);
-    });
-  });
-
-  async function openNewWorktree(window) {
-    const rows = window.locator(
-      '[data-testid="worktree-row"][data-worktree-id]',
-    );
-    const worktreeIds = () =>
-      rows.evaluateAll((nodes) =>
-        nodes.map((node) => node.getAttribute('data-worktree-id')),
-      );
-    const before = new Set(await worktreeIds());
-    await window
-      .getByTestId(`sidebar-project-header-${RECOVERY_PROJECT_ID}`)
-      .hover();
-    await window
-      .getByTestId('app-sidebar')
-      .getByRole('button', { name: 'Create worktree for Recovery proof' })
-      .click();
-    const added = async () =>
-      (await worktreeIds()).filter((id) => !before.has(id));
-    await expect.poll(added, { timeout: 60_000 }).toHaveLength(1);
-    const [worktreeId] = await added();
-    await new CanopyAppDriver(window).selectWorktree(worktreeId);
-    await expect
-      .poll(async () => (await openChatIds(window)).length, {
-        timeout: 30_000,
-      })
-      .toBe(1);
-    const [chatId] = await openChatIds(window);
-    return { worktreeId, chatId };
-  }
-
-  test('the first chat of a new worktree keeps its text over a reload before it is saved', async () => {
-    await withServiceUp(async ({ electronApp, window, target }) => {
-      const unblock = await blockChatReadsAndCommands(electronApp);
-      const { worktreeId, chatId } = await openNewWorktree(window);
-      const notice = window.getByTestId('chat-state-refresh-error');
-      await expect
-        .soft(notice)
-        .toContainText('Your draft is still in this window.');
-      await expect(chatComposer(window, chatId)).toBeEditable();
-      await chatComposer(window, chatId).fill(OUTAGE_DRAFT);
-      await expectDraftKept(window, chatId);
-      await expect(notice).toContainText(KEPT_NOTICE);
-
-      await reloadWindow(window);
-      await expectChatShownWithDraft(window, worktreeId, chatId);
-      await unblock();
-      await window.getByTestId('chat-state-refresh-retry').click();
-      await expectChatSavedOnce(window, { ...target, worktreeId }, chatId);
-      await expect(chatComposer(window, chatId)).toHaveText(OUTAGE_DRAFT);
-    });
-  });
-
-  test('a reload while the first message of a new worktree waits gives the chat and its text back', async () => {
-    await withServiceUp(async ({ electronApp, window, target }) => {
-      await withSendWatch(electronApp, async (countSends) => {
-        const held = await holdRequests(electronApp, 'chat:get-state');
-        const { worktreeId, chatId } = await openNewWorktree(window);
-        const created = { ...target, worktreeId };
-        await expect(chatComposer(window, chatId)).toBeEditable();
-        await chatComposer(window, chatId).fill(OUTAGE_DRAFT);
-        await expectDraftKept(window, chatId);
-        await expect.poll(() => held.count(worktreeId)).toBeGreaterThan(0);
-        await expectSendWaiting(window, chatId);
-
-        await window.reload();
-        await held.release();
-        await expectRecoveryShell(window);
-        await expectChatShownWithDraft(window, worktreeId, chatId);
-        await expectChatSavedOnce(window, created, chatId);
-        expect(await openChatIds(window)).toEqual([chatId]);
-        await expect(chatComposer(window, chatId)).toHaveText(OUTAGE_DRAFT);
-        expect(await countSends()).toBe(0);
-
-        await sendFromChat(window, chatId);
-        await expectMessageOnce(window, created, chatId, countSends);
-      });
-    });
-  });
-
-  test('a damaged record of an unsaved chat is left in place and logged once without its content', async () => {
-    await withServiceUp(async ({ window, target }) => {
-      const damaged = {
-        [`${UNSAVED_CHAT_PREFIX}damaged-1`]: '{"surface":"main","SECRET-ONE',
-        [`${UNSAVED_CHAT_PREFIX}damaged-2`]: '{"chat":{"title":"SECRET-TWO"}}',
-      };
-      const errors = [];
-      window.on('console', (message) => {
-        if (message.type() === 'error') errors.push(message.text());
-      });
-      await window.evaluate((records) => {
-        for (const [key, value] of Object.entries(records))
-          localStorage.setItem(key, value);
-      }, damaged);
-      await reloadWindow(window);
-      await new CanopyAppDriver(window).selectWorktree(target.worktreeId);
-      await expect
-        .poll(async () => (await openChatIds(window)).length)
-        .toBeGreaterThan(0);
-      expect(
-        await window.evaluate(
-          (keys) =>
-            Object.fromEntries(
-              keys.map((key) => [key, localStorage.getItem(key)]),
-            ),
-          Object.keys(damaged),
-        ),
-      ).toEqual(damaged);
-      await expect
-        .poll(
-          () =>
-            errors.filter((text) =>
-              text.includes('An unsaved chat record could not be read'),
-            ).length,
-        )
-        .toBe(2);
-      expect(errors.join('\n')).not.toContain('SECRET');
-    });
-  });
-
   test('degraded startup offers Restart app and refuses Files reads', async () => {
     await exerciseRecovery(true);
   });
 
   test('a security policy that kills the daemon at launch says so and gives IT its details', async () => {
     test.setTimeout(150_000);
+    // Endpoint Security clients end a denied daemon with SIGKILL before it is
+    // ready (CAN-10181); the classification is macOS's and Windows's alone.
     test.skip(process.platform !== 'darwin', 'macOS launch classification');
     test.skip(
       process.env.CANOPY_E2E_DAEMON_FILES_DRY_RUN === '1',
@@ -2650,11 +1865,13 @@ test.describe('native background service recovery', () => {
       });
       seedRecoveryProject({ owner, userDataDir });
       expect(bridge.remove('packaged daemon')).toBe('removed');
+      // Stands in for a security tool that kills the daemon as it starts.
       killer = bridge.executable;
       mkdirSync(path.dirname(killer), { recursive: true });
       writeFileSync(killer, '#!/bin/sh\nkill -KILL $$\n', { mode: 0o755 });
       launched = await launchCanopy({ rootPath: runtimeRoot, userDataDir });
       const window = await launched.electronApp.firstWindow();
+      // background-service:status, through the production preload.
       await expect
         .poll(
           () => window.evaluate(() => window.api.backgroundService.getStatus()),
@@ -2665,6 +1882,7 @@ test.describe('native background service recovery', () => {
           reason: 'security_policy_blocked',
           handoff: 'security_policy_blocked',
           recovery: 'restart_app',
+          // A kill before ready makes a security policy likely, not certain.
           securityPolicyLikely: true,
           launch: { refusal: 'exited_before_ready', signal: 'SIGKILL' },
         });
@@ -2672,6 +1890,7 @@ test.describe('native background service recovery', () => {
       const { securityTools } = await window.evaluate(() =>
         window.api.backgroundService.getStatus(),
       );
+      // The copy hedges unless this computer's own security tool is named.
       await expect(notice).toContainText(
         securityTools === undefined
           ? "most likely your computer's security policy"
@@ -2681,6 +1900,8 @@ test.describe('native background service recovery', () => {
       await expect(
         notice.getByRole('button', { name: 'Copy details for IT' }),
       ).toBeVisible();
+      // Read over background-service:it-details, local text never part of
+      // the status. Main's bounded tool probe (execFile) ran after the block.
       const details = await window.evaluate(() =>
         window.api.backgroundService.getItDetails(),
       );

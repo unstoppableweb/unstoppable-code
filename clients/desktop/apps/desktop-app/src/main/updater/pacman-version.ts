@@ -6,6 +6,7 @@ const isAlpha = (c: string | undefined): boolean =>
   c !== undefined && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
 const isAlnum = (c: string | undefined): boolean => isDigit(c) || isAlpha(c);
 
+// Port of scripts/release/arch/vercmp.mjs (libalpm's segment ordering).
 function rpmvercmp(a: string, b: string): number {
   if (a === b) return 0;
   let one = 0;
@@ -59,6 +60,7 @@ function parseEvr(evr: string): {
     : { epoch, version: rest.slice(0, dash), release: rest.slice(dash + 1) };
 }
 
+/** Return -1, 0 or 1, including epoch and pkgrel when present. */
 export function pacmanVercmp(a: string, b: string): number {
   if (a === b) return 0;
   const left = parseEvr(a);
@@ -84,6 +86,7 @@ export function channelOfPkgver(pkgver: string): PacmanChannel | null {
   return null;
 }
 
+/** Map a running app version to the package's pkgver, not its pkgrel. */
 export function pkgverFromAppVersion(
   appVersion: string,
   flavor: PacmanChannel,

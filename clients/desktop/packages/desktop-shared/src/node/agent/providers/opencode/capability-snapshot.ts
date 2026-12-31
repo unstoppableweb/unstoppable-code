@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { readOpenCodeMcpSnapshot } from '@canopy/desktop-shared/node/opencode/mcp-snapshot';
 import type { OpenCodeCapabilitySnapshot } from '@canopy/desktop-shared/node/opencode/capability-snapshot';
 
+/** Discovery uses the existing process broker so cancellation owns descendants too. */
 export async function snapshotOpenCodeMcpTools(
   servers: readonly OpenCodeMcpLaunch[],
   identities: Readonly<Record<string, unknown>>,
@@ -53,6 +54,8 @@ export async function snapshotOpenCodeMcpTools(
           name: server.name,
           command: route.command,
           args: route.args,
+          // Only the launcher needs the host rendezvous directory. The selected
+          // server's environment and credentials remain owned by the broker.
           env: launcherEnv,
         };
       },

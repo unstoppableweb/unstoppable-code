@@ -8,17 +8,32 @@ import {
   modelLibraryPendingBody,
 } from './creditsPromptCopy';
 
+/** The pending phases a composer notice narrates. */
 export type ModelUnlockPendingPhase = 'waiting' | 'timed-out';
 
 export interface ModelUnlockPendingNoticeProps {
   readonly phase: ModelUnlockPendingPhase;
+  /** The model the purchase will switch to; omit when the host cannot name it. */
   readonly modelLabel?: string;
+  /** A check the user asked for is in flight. */
   readonly checking?: boolean;
   readonly onCheckNow: () => void;
+  /**
+   * Stop tracking this purchase, from the close icon. Offered in both phases:
+   * `detail` says that closing stops tracking but keeps the purchase.
+   */
   readonly onDismiss?: () => void;
   readonly dataTestId?: string;
 }
 
+/**
+ * The composer cue for an advanced-model purchase finishing in the browser
+ * (CAN-5030). It stays while the dialog that started the purchase is closed,
+ * and only ever checks: it never opens another checkout.
+ *
+ * The content changes only with the phase, so polling behind it does not
+ * re-announce the `Notice`'s own polite live region.
+ */
 export function ModelUnlockPendingNotice({
   phase,
   modelLabel,
@@ -31,6 +46,8 @@ export function ModelUnlockPendingNotice({
   return (
     <Notice
       intent={waiting ? 'neutral' : 'attention'}
+      // The clock every purchase in the browser shows (CAN-5160), and the
+      // intent's warning glyph once checks stop.
       {...(waiting
         ? { icon: <TimeslotIcon size={16} aria-hidden="true" /> }
         : {})}

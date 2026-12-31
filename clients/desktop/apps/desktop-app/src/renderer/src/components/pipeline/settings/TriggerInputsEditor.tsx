@@ -70,6 +70,9 @@ function coerceDefault(
 }
 
 function defaultToString(value: PipelineInputValue | undefined): string {
+  // `PipelineInputDef.default` is widened to `PipelineInputValue` for `json`
+  // inputs; the shared formatter renders structured values as JSON rather than
+  // `[object Object]` and leaves scalars byte-identical.
   return formatPipelineInputDefault(value);
 }
 
@@ -86,6 +89,10 @@ function JsonDefaultField({
   onChange,
   readonly,
 }: JsonDefaultFieldProps): JSX.Element {
+  // Keep free-form JSON text local so a valid value such as `[1, 2]` does not
+  // snap to its normalized representation while the author is typing. This
+  // component unmounts when the input identity or type changes, which resets
+  // the draft without synchronizing state during render.
   const [draft, setDraft] = useState(() => formatJsonInputDefault(def.default));
   const [error, setError] = useState<string>();
   const locallyEmittedDefault = useRef<string | undefined>(undefined);
@@ -183,6 +190,7 @@ function InputDefEditor({
       delete next.min;
       delete next.max;
     }
+    // Reset default when switching to a type the current value can't represent.
     if (next.default !== undefined) {
       const coerced = coerceDefault(defaultToString(next.default), nextType);
       next.default = coerced;

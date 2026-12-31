@@ -26,7 +26,9 @@ function readDismissal(chatKey: string): string | undefined {
           return entry[1];
       }
     }
-  } catch {}
+  } catch {
+    // An unreadable preference leaves the explanation visible.
+  }
   return undefined;
 }
 
@@ -45,7 +47,9 @@ function dismissLocally(chatKey: string, launchId: string): void {
           entries.set(entry[0], entry[1]);
       }
     }
-  } catch {}
+  } catch {
+    // Keep a session preference if storage is unavailable.
+  }
   sessionDismissals.delete(chatKey);
   sessionDismissals.set(chatKey, launchId);
   for (const [key, value] of sessionDismissals) entries.set(key, value);
@@ -59,7 +63,9 @@ function dismissLocally(chatKey: string, launchId: string): void {
   }
   try {
     globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify([...entries]));
-  } catch {}
+  } catch {
+    // Dismissal never changes the durable launch's availability fact.
+  }
   for (const listener of listeners) listener();
 }
 
@@ -78,12 +84,14 @@ function subscribe(listener: () => void): () => void {
 }
 
 export interface ClaudeConnectorNoticeProps {
+  /** Stable workspace/worktree/chat identity for legacy and older-host storage. */
   readonly chatKey: string;
   readonly availability?: ClaudeConnectorAvailability;
   readonly appName: string;
   readonly onManageConnections: () => void;
 }
 
+/** One explanation shared by desktop and paired web; no discovery on render. */
 export function ClaudeConnectorNotice({
   chatKey,
   availability,
@@ -114,6 +122,8 @@ export function ClaudeConnectorNotice({
     if (cause || localDismissal) load();
   }, [cause, localDismissal, load]);
   useEffect(() => {
+    // Local records belong to one chat and one admitted launch. Importing an
+    // unrelated record could dismiss the notice on another paired computer.
     if (status === 'ready' && localDismissal && !dismissed) {
       dismiss(CLAUDE_CONNECTOR_NOTICE_DISMISSAL_ID);
     }
@@ -135,6 +145,8 @@ export function ClaudeConnectorNotice({
         : cause === 'organization_gateway'
           ? 'an organization gateway'
           : 'an API connection';
+  // Route names answer why this chat differs from the user's own terminal.
+  // The action leads to separate account connections, never imported grants.
   return (
     <Notice
       intent="attention"
@@ -146,6 +158,8 @@ export function ClaudeConnectorNotice({
       }
       data-testid="claude-connector-notice"
       onDismiss={(): void => {
+        // Older hosts reject this ID. Keep the existing chat/launch record
+        // before the host write so a rejection or reload cannot lose dismissal.
         dismissLocally(chatKey, availability.launchId);
         dismiss(CLAUDE_CONNECTOR_NOTICE_DISMISSAL_ID);
       }}

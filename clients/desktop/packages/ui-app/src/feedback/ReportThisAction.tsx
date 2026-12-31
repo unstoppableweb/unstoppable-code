@@ -19,11 +19,21 @@ export { ReportActionBoundary };
 export interface ReportThisActionProps {
   readonly error: AppError;
   readonly appName: string;
+  /** Session links read when the error happened. */
   readonly telemetry?: FeedbackReportTelemetry;
   readonly size?: ButtonSize;
+  /**
+   * `ghost` beside a retry in a notice or toast. `secondary` beside the
+   * primary recovery of a caught render failure.
+   */
   readonly variant?: 'ghost' | 'secondary';
 }
 
+/**
+ * The secondary `Report this` action beside a defect's recovery. Only defects
+ * offer it, and only where the client can deliver the report. The shared
+ * dialog entry loads its form on opening and keeps load failures recoverable.
+ */
 export function ReportThisAction(props: ReportThisActionProps): JSX.Element {
   return (
     <ReportActionBoundary
@@ -35,6 +45,7 @@ export function ReportThisAction(props: ReportThisActionProps): JSX.Element {
   );
 }
 
+/** What reporting `error` needs here, or `null` when it cannot be offered. */
 function useReportAvailability(error: AppError): {
   readonly feedback: NonNullable<CanopyClient['feedback']>;
   readonly reportError: FeedbackReportError;
@@ -48,6 +59,7 @@ function useReportAvailability(error: AppError): {
       return { reportError: null, threw: true };
     }
   }, [error]);
+  // Only a defect offers Report this, so only a defect's throw takes it away.
   const unreportable = threw && error.kind === 'defect';
   const { referenceId } = error;
   useEffect(() => {
@@ -63,6 +75,7 @@ function useReportAvailability(error: AppError): {
   };
 }
 
+/** Whether `Report this` can be offered for `error` where this is mounted. */
 export function useCanReportError(error: AppError): boolean {
   return useReportAvailability(error) !== null;
 }
@@ -70,11 +83,17 @@ export function useCanReportError(error: AppError): boolean {
 export interface ReportThisDialogProps {
   readonly error: AppError;
   readonly appName: string;
+  /** Session links read when the error happened. */
   readonly telemetry?: FeedbackReportTelemetry;
   readonly ownerDocument?: Document | undefined;
   readonly onClose: () => void;
 }
 
+/**
+ * The report form on its own, for a surface whose `Report this` can leave the
+ * screen while the form is open. Mount it beyond that surface, inside a
+ * {@link ReportActionBoundary}.
+ */
 export function ReportThisDialog({
   error,
   appName,
@@ -105,6 +124,7 @@ function ReportThisButton({
   variant = 'ghost',
 }: ReportThisActionProps): JSX.Element | null {
   const canReport = useCanReportError(error);
+  // Set while open: a popped-out panel's form belongs in that panel's window.
   const [openIn, setOpenIn] = useState<Document | null>(null);
   if (!canReport) return null;
   return (

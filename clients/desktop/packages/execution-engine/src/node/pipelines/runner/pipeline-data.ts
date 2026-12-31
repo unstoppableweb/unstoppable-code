@@ -26,15 +26,43 @@ import {
   type ArchiveFormat,
 } from './archive';
 
+/*
+ * A pipeline's data on the cloud runner (CAN-6317, cloud pipelines CP-35).
+ * The runner's data root is lost with its sandbox, so the web core keeps
+ * each pipeline's data per run owner and pipeline, imports it before a
+ * start on each new incarnation and exports it after a checkpoint and when
+ * the run ends (`worker.pipeline.data.*`). On the runner it lives in
+ * `<dataRoot>/pipeline-data/<key>/`, as desktop keeps it under
+ * `<data>/pipeline-data/<key>/`:
+ *
+ * - `state/`: the run's `canopy.pipeline_data_dir`.
+ * - `assets/<id>/`: the installed copy of each declared asset. A cloud run
+ *   reads every asset from here, whatever path the definition declares, so
+ *   an absolute or `~` path on the author's computer is remapped into it.
+ * - `workspace/`: the folder a global run works in. `memory` and
+ *   `comms-setup` keep their databases in its `.canopy/`, and `memory-read`
+ *   and `memory-write` resolve relative files against it, so they last from
+ *   one run to the next as they do in a desktop run's folder.
+ *
+ * A checkout is not part of it: what a run writes inside its checkout goes
+ * with the checkout.
+ */
+
+/** Where pipeline data lives under the runner's data root. */
 export const PIPELINE_RUNNER_DATA_DIR = 'pipeline-data';
 
+/** The folders of one pipeline's data on the runner. */
 export interface PipelineRunnerDataFolders {
   readonly root: string;
+  /** `canopy.pipeline_data_dir`. */
   readonly state: string;
+  /** The installed asset root: `assets/<id>/` per asset. */
   readonly assets: string;
+  /** A global run's workspace. */
   readonly workspace: string;
 }
 
+/** The folder name of one owner's pipeline: never a path a start names. */
 export function pipelineRunnerDataKey(
   owner: string,
   pipelineId: string,
@@ -62,6 +90,11 @@ export function pipelineRunnerDataFolders(
   };
 }
 
+/*
+ * The archive (`archive.ts`): `CANOPY-PIPELINE-DATA/1\n`, then one entry per
+ * folder and regular file. The format is the runner's own; the web core
+ * stores it unread.
+ */
 const DATA_ARCHIVE: ArchiveFormat = {
   magic: Buffer.from('CANOPY-PIPELINE-DATA/1\n'),
   maxBytes: WORKER_PIPELINE_DATA_ARCHIVE_MAX_BYTES,
@@ -104,18 +137,35 @@ function sameArchive(
   return a.sha256 === b.sha256 && a.byteSize === b.byteSize;
 }
 
+/**
+ * Each pipeline's data on one runner: what its imports restored, its runs
+ * wrote and its exports read. The host module refuses either call while a
+ * run of the pipeline is pending or running.
+ */
 export class PipelineRunnerDataStore implements PipelineRunnerDataPort {
   readonly #dataRoot: string;
+  /** Imports still receiving chunks or unpacking, by data key. */
   readonly #staging = new Map<string, Staging>();
+  /** Keys a start used on this incarnation: they take no import after it. */
   readonly #started = new Set<string>();
+  /** Keys whose import is checking and unpacking its last chunk. */
   readonly #finishing = new Set<string>();
+  /** The archive each key's last import completed with. */
   readonly #imported = new Map<string, WorkerPipelineDataArchive>();
+  /** The last snapshot each key's export packed, until the next. */
   readonly #snapshots = new Map<string, Snapshot>();
 
   constructor(dataRoot: string) {
     this.#dataRoot = dataRoot;
   }
 
+  /**
+   * The pipeline's folders for a start, created when missing. Throws while
+   * an import of its data is unfinished, until it is unpacked and swapped
+   * in: the run would miss its data. Once a start used them, the pipeline
+   * takes no import on this incarnation, so a restore never replaces the
+   * folders under a run.
+   */
   async prepare(
     owner: string,
     pipelineId: string,
@@ -143,11 +193,15 @@ export class PipelineRunnerDataStore implements PipelineRunnerDataPort {
     params: WorkerPipelineDataImportParams,
   ): Promise<WorkerPipelineDataImportResult> {
     const key = pipelineRunnerDataKey(params.owner, params.pipelineId);
+    // Restored once, before this incarnation's first start of the pipeline,
+    // and one import at a time: nothing replaces an import's staging while
+    // it unpacks, so an older import never swaps in over a newer one.
     if (this.#started.has(key) || this.#finishing.has(key))
       throw pipelineDataBusyError();
     const { archive, offset } = params;
     const chunk = decodeChunk(params.chunk);
     const imported = this.#imported.get(key);
+    // The last chunk sent again after it completed the import.
     if (
       imported &&
       sameArchive(imported, archive) &&
@@ -164,6 +218,7 @@ export class PipelineRunnerDataStore implements PipelineRunnerDataPort {
       throw pipelineDataRefusedError(
         "This workflow's data must be restored from its first chunk.",
       );
+    // A chunk sent again after its reply was lost.
     if (
       offset + chunk.byteLength <= staging.received &&
       offset < staging.received
@@ -183,6 +238,7 @@ export class PipelineRunnerDataStore implements PipelineRunnerDataPort {
     staging.received += chunk.byteLength;
     if (staging.received < archive.byteSize)
       return { received: staging.received, complete: false };
+    // Staging stays until the swap ends, so no start sees half the data.
     this.#finishing.add(key);
     try {
       const bytes = Buffer.concat(staging.chunks, staging.received);
@@ -238,6 +294,7 @@ export class PipelineRunnerDataStore implements PipelineRunnerDataPort {
     };
   }
 
+  /** Unpacks beside the pipeline's folder, then swaps it in. */
   async #replace(
     owner: string,
     pipelineId: string,
@@ -255,6 +312,8 @@ export class PipelineRunnerDataStore implements PipelineRunnerDataPort {
       await rename(incoming, root);
     } catch (error) {
       await rm(incoming, { recursive: true, force: true });
+      // An archive whose entries clash, such as a file where a folder
+      // follows, fails here; the pipeline's data is unchanged.
       throw error instanceof CanopyOperationError
         ? error
         : pipelineDataRefusedError(

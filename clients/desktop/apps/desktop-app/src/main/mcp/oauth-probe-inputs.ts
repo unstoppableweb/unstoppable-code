@@ -2,28 +2,46 @@ import type {
   McpServerConfigData,
   McpServerDefinitionData,
 } from '@canopy/execution-engine/types/mcp-servers';
-import { mcpServerConfigHasAuthToken } from '@canopy/core-runtime/node/catalog/mcp-server-security';
-import { standaloneMcpOAuthProbeCacheKey } from '@canopy/core-runtime/node/mcp-oauth/oauth-probe';
 import {
-  NO_MCP_SERVER_VAULT_SLOTS,
-  type McpServerVaultSlots,
-} from '@canopy/protocol/mcp-servers';
+  buildPluginHttpMcpServerForAuth,
+  hasPluginManagedAuth,
+  hasPluginOAuthLikeMetadata,
+  type PluginMcpAuthIdentity,
+} from '../plugins/plugin-mcp-auth';
 
-export function standaloneMcpOAuthProbeCacheLookup(
+interface McpOAuthProbeInputs {
+  url: string;
+  headers: Record<string, string>;
+}
+
+/** Identical inputs for passive cache reads and explicit Connect discovery. */
+export function standaloneMcpOAuthProbeInputs(
   definition: McpServerDefinitionData,
   config: McpServerConfigData,
-  vaultSlots: McpServerVaultSlots = NO_MCP_SERVER_VAULT_SLOTS,
-): { url: string; cacheKey: string } | null {
+): McpOAuthProbeInputs | null {
   if (
     definition.type !== 'http' ||
     !definition.url ||
     definition.oauth ||
-    mcpServerConfigHasAuthToken(config, vaultSlots)
+    config.authToken
   ) {
     return null;
   }
   return {
     url: definition.url,
-    cacheKey: standaloneMcpOAuthProbeCacheKey(definition, config),
+    headers: { ...definition.headers, ...config.extraHeaders },
   };
+}
+
+export function pluginMcpOAuthProbeInputs(
+  identity: PluginMcpAuthIdentity,
+  rawValue: Record<string, unknown>,
+): McpOAuthProbeInputs | null {
+  if (hasPluginManagedAuth(rawValue) || hasPluginOAuthLikeMetadata(rawValue)) {
+    return null;
+  }
+  const server = buildPluginHttpMcpServerForAuth(identity, rawValue, false);
+  return server?.definition.url
+    ? { url: server.definition.url, headers: server.headers }
+    : null;
 }

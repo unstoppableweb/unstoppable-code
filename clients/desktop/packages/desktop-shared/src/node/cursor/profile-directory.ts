@@ -1,17 +1,3 @@
-import type { WorkerAgentTurnCapabilities } from '@canopy/protocol/canopy-core';
-import { parseFrontmatterAndBody } from '@canopy/plugin-interop';
-import { CursorForkContext } from '@canopy/core-runtime/node/agent/providers/cursor';
-import { buildTranscriptForkPrompt } from '../lib/transcript-context';
-import type { PersistedChatTab } from '../../types';
-import { expandLeadingCursorCommand } from '../../lib/cursor-capabilities';
-import { buildCursorCapabilityProjection } from './capability-projection';
-import { materializeCursorCapabilityRoot } from './capability-root';
-import {
-  discoverInheritedCursorCapabilities,
-  emptyInheritedCursorCapabilities,
-  type InheritedCursorCapabilities,
-} from './inherited-capabilities';
-import { resolveInheritedCursorRoots } from './inherited-roots';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmod,
@@ -34,6 +20,7 @@ import {
   encodeCursorProjectDir,
 } from './project-dir';
 
+/** Cursor state belongs to the work entry that owns the conversation. */
 export function getCursorProfileDirectory(
   ownerDirectory: string,
   profileId: string,
@@ -105,6 +92,9 @@ function isDirectory(info: Awaited<ReturnType<typeof inspect>>): boolean {
   return Boolean(info?.isDirectory() && !info.isSymbolicLink());
 }
 
+// The old app always writes this generated file before spawning Cursor. Keep
+// it read-only until the permanent guard is in place, including across a crash
+// between moving the private HOME and installing its guard.
 async function legacyHookFile(legacy: string, cwd: string): Promise<string> {
   let directory = legacy;
   for (const part of ['projects', encodeCursorProjectDir(cwd), '.cursor']) {
@@ -129,6 +119,8 @@ async function protectLegacyHook(
     await chmod(target, 0o400);
     return;
   }
+  // Replace only the generated hooks configuration. No native session data
+  // moves until the legacy app is unable to overwrite this marker on Windows.
   await publishRecord(target, record, stagingRoot, true);
 }
 
@@ -137,6 +129,8 @@ async function moveEntry(source: string, target: string): Promise<void> {
   await rename(source, target);
 }
 
+// A retry must distinguish the original HOME from one an older app recreated
+// after the rename. The directory's file ID survives a same-volume rename.
 async function stageLegacyHome(home: string, stage: string): Promise<void> {
   const saved = join(stage, 'home');
   const staged = await inspect(saved);
@@ -181,11 +175,14 @@ async function stageLegacyProfile(
     await publishRecord(home, record, dirname(stage));
   }
   await rm(`${stage}.home-id`, { force: true });
+  // Older builds reject the regular file as their private HOME. Their driver
+  // can no longer start, even if it runs from a different working directory.
   if (await inspect(join(legacy, 'projects'))) {
     const hook = await legacyHookFile(legacy, cwd);
     if ((await readRecord(hook)) !== record || (await lstat(hook)).nlink !== 1)
       throw new Error(CONFLICT);
     await chmod(hook, 0o600);
+    // Move projects first so interrupted retries know whether to unseal it.
     await moveEntry(join(legacy, 'projects'), join(stage, 'projects'));
   }
   for (const name of await readdir(legacy)) {
@@ -197,6 +194,7 @@ async function stageLegacyProfile(
 
 interface PreparedCursorProfile {
   directory: string;
+  /** Only the saved session that accompanied an actual migration needs verification. */
   confirmResume?: () => Promise<void>;
 }
 
@@ -257,6 +255,7 @@ export async function prepareCursorProfileDirectory(
           if (!guarded || (await readdir(legacy)).length !== 1)
             throw new Error(CONFLICT);
         } else if (!old) {
+          // Finish the marker for an interrupted upgrade from the initial layout.
           await publishRecord(legacy, record, dirname(profile));
         }
       } else {
@@ -277,6 +276,8 @@ export async function prepareCursorProfileDirectory(
         } else if (!old) {
           await publishRecord(legacy, record, dirname(profile));
         }
+        // Only a complete profile is visible to a provider. Staging and guards
+        // are inside this work entry and use same-volume renames.
         await rename(stage, profile);
       }
       if (sessionDigest && (await readRecord(pending)) === sessionDigest) {
@@ -293,149 +294,4 @@ export async function prepareCursorProfileDirectory(
         "Couldn't prepare Cursor's saved conversation because another process is moving it. Wait for it to finish, then try again.",
     },
   );
-}
-
-export function cursorProfileFork(
-  scope: { projectId: string; worktreeId: string; chatId: string },
-  read: (fullTranscript: boolean) => Promise<PersistedChatTab>,
-): CursorForkContext {
-  return new CursorForkContext(scope, {
-    readChatTabsFile: async (_projectId, _worktreeId, options) => ({
-      tabs: [await read(options?.fullTranscript === true)],
-    }),
-    buildTranscriptForkPrompt,
-  });
-}
-
-export async function prepareCursorProfilePrompt(
-  home: string,
-  text: string,
-  folders: Pick<WorkerAgentTurnCapabilities, 'skills' | 'plugins'>,
-  environment: Readonly<Record<string, string | undefined>>,
-  signal: AbortSignal,
-  onPluginNotice?: (message: string) => void,
-): Promise<string | undefined> {
-  const inherited = await discoverInheritedCursorCapabilities(
-    resolveInheritedCursorRoots(environment),
-  );
-  const notices: string[] = [];
-  const warnings: string[] = [];
-  const projection = buildCursorCapabilityProjection(
-    folders.skills.map(({ name, sourceDir, description }) => ({
-      ref: { sourceId: 'selected', skillName: name },
-      sourceDir,
-      description,
-    })),
-    folders.plugins.map(({ path, ...plugin }) => ({
-      ...plugin,
-      pluginPath: path,
-    })),
-    new Set(
-      folders.plugins.flatMap(({ path, removeMcpServers }) =>
-        removeMcpServers ? [path] : [],
-      ),
-    ),
-    notices,
-    warnings,
-    inherited,
-  );
-  if (
-    inherited.skipped.length ||
-    warnings.length ||
-    (notices.length && !onPluginNotice)
-  )
-    return undefined;
-  for (const notice of notices) onPluginNotice?.(notice);
-  const root = await materializeCursorCapabilityRoot(home, projection, {
-    signal,
-    verifyContent: true,
-  });
-  if (
-    root.warnings.length ||
-    projection.commands.some(({ id }) => !root.commandIds.includes(id)) ||
-    projection.skills.some(({ id }) => !root.skillIds.includes(id))
-  )
-    return undefined;
-  return expandLeadingCursorCommand(text, projection.commands);
-}
-export interface CursorProfileCapabilities {
-  readonly text: string;
-  readonly notices: readonly string[];
-  readonly loadsAny: boolean;
-  readonly invocable: ReadonlyMap<string, string>;
-}
-
-async function isUserInvocable(sourceDir: string): Promise<boolean> {
-  const text = await readFile(join(sourceDir, 'SKILL.md'), 'utf8').catch(
-    () => '',
-  );
-  return parseFrontmatterAndBody(text).frontmatter['user-invocable'] !== false;
-}
-
-export async function prepareCursorProfileCapabilities(
-  home: string,
-  text: string,
-  { skills, plugins }: Pick<WorkerAgentTurnCapabilities, 'skills' | 'plugins'>,
-  environment: Readonly<Record<string, string | undefined>>,
-  signal: AbortSignal,
-): Promise<CursorProfileCapabilities> {
-  const notices: string[] = [];
-  let inherited: InheritedCursorCapabilities =
-    emptyInheritedCursorCapabilities();
-  try {
-    inherited = await discoverInheritedCursorCapabilities(
-      resolveInheritedCursorRoots(environment),
-    );
-  } catch {
-    notices.push('Your own Cursor skills and commands could not be read.');
-  }
-  signal.throwIfAborted();
-  if (inherited.skipped.length > 0)
-    notices.push(
-      `Some of your Cursor skills or commands could not be loaded: ${inherited.skipped
-        .map(({ label }) => label)
-        .join(', ')}.`,
-    );
-  const projection = buildCursorCapabilityProjection(
-    await Promise.all(
-      skills.map(async ({ name, sourceDir, description }) => ({
-        ref: { sourceId: sourceDir, skillName: name },
-        sourceDir,
-        description,
-        userInvocable: await isUserInvocable(sourceDir),
-      })),
-    ),
-    plugins.map(({ path, ...plugin }) => ({ ...plugin, pluginPath: path })),
-    new Set(
-      plugins.flatMap(({ path, removeMcpServers }) =>
-        removeMcpServers ? [path] : [],
-      ),
-    ),
-    notices,
-    [],
-    inherited,
-  );
-  const root = await materializeCursorCapabilityRoot(home, projection, {
-    signal,
-  });
-  notices.push(...root.warnings);
-  const loadedSkills = new Set(root.skillIds);
-  const loadedCommands = new Set(root.commandIds);
-  const commands = projection.commands.filter(({ id }) =>
-    loadedCommands.has(id),
-  );
-  return {
-    text: expandLeadingCursorCommand(text, commands),
-    notices,
-    loadsAny: loadedSkills.size > 0 || loadedCommands.size > 0,
-    invocable: new Map(
-      [
-        ...projection.skills.filter(
-          ({ id, userInvocable }) =>
-            loadedSkills.has(id) && userInvocable !== false,
-        ),
-        ...commands,
-      ].map(({ id, label }) => [id, label]),
-    ),
-  };
 }

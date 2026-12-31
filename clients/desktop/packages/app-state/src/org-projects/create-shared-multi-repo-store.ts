@@ -53,6 +53,7 @@ function currentStatus(
     : next;
 }
 
+/** Renderer drafts are editable only until acceptance. The host persists intent. */
 export function createSharedMultiRepoStore(
   client: SharedMultiRepoClient,
   newKey: () => string = () => crypto.randomUUID(),
@@ -149,6 +150,7 @@ export function createSharedMultiRepoStore(
             })),
           },
         };
+        // Lock synchronously, including when the transport loses the reply.
         set({ submitted: params });
       }
       set({ busy: true, error: null });
@@ -228,6 +230,8 @@ export function createSharedMultiRepoStore(
   }));
 }
 
+// The provider keeps immutable attempts when their dialog closes. Host identity
+// is part of the key: switching a paired desktop never carries a request over.
 const sessionsKey = Symbol('shared-multi-repo-sessions');
 interface SharedMultiRepoSessions {
   epoch: number;

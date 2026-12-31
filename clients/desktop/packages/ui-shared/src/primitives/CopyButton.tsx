@@ -9,6 +9,7 @@ import { ReservedLabel } from './busy-layers';
 
 export { copyTextToClipboard } from './copy-to-clipboard';
 
+/** Glyph size per button size, matching the icon-only buttons elsewhere. */
 const GLYPH_SIZE: Record<ButtonSize, IconSize> = {
   xs: 'sm',
   sm: 'sm',
@@ -19,22 +20,56 @@ const GLYPH_SIZE: Record<ButtonSize, IconSize> = {
 };
 
 export interface CopyButtonProps {
+  /** Text to write to the clipboard. */
   value: string;
+  /**
+   * Accessible name when not in the copied state. An icon-only button
+   * defaults to `Copy`; a labeled button is named by its label.
+   */
   ariaLabel?: string;
+  /** Referenced accessible name when not in the copied state. */
   ariaLabelledBy?: string;
+  /**
+   * Tooltip when not in the copied state. An icon-only button defaults to
+   * `Copy`; a labeled button has none, so it never repeats its own text.
+   */
   title?: string;
+  /** Button treatment. Defaults to the quiet ghost button. */
   variant?: ButtonVariant;
+  /** Button size; the glyph follows it. Defaults to the small button. */
   size?: ButtonSize;
+  /**
+   * The glyph's step on the icon scale, when it should be smaller than the
+   * size's own (an inline copy beside a short value, such as a reference ID).
+   */
   glyphSize?: IconSize;
+  /** Optional label. With one, this is a labeled button; without, icon-only. */
   label?: string;
+  /** Label and accessible name while the copied confirmation shows. */
   copiedLabel?: string;
+  /** Placement in the host. The button's look is not the caller's. */
   className?: string;
+  /** Test ID hook for automation. */
   dataTestId?: string;
+  /** Fires after a successful copy. */
   onCopy?: () => void;
+  /** Number of milliseconds the copied confirmation remains visible. */
   copiedDurationMs?: number;
+  /** Host clipboard writer; defaults to the browser clipboard. */
   write?: (text: string) => Promise<boolean>;
 }
 
+/**
+ * A copy control's label and its copied confirmation in one fixed-width
+ * slot, for a button whose copied state is set from outside it (the share
+ * panel's Copy link, which also copies when access widens).
+ *
+ * Both labels share one grid cell, so the button is as wide as the wider
+ * label in both states and never resizes when it confirms. The label not
+ * showing is drawn from an attribute, so the DOM text and accessible name
+ * are only the showing one; start alignment keeps the shorter label beside
+ * the glyph.
+ */
 export function CopiedLabelSwap({
   label,
   copiedLabel,
@@ -62,6 +97,11 @@ export function CopiedLabelSwap({
   );
 }
 
+/**
+ * Copy-to-clipboard as the shared {@link Button}. The caller picks a variant
+ * and size like any other action; the copy behavior and the timed copied
+ * confirmation come from {@link useCopyToClipboard}.
+ */
 export function CopyButton(props: CopyButtonProps): JSX.Element {
   return <CopyButtonControl key={props.value} {...props} />;
 }
@@ -93,6 +133,9 @@ function CopyButtonControl({
     (event: MouseEvent<HTMLButtonElement>): void => {
       event.stopPropagation();
       event.preventDefault();
+      // Write through the window the button is in: a button in a pulled-out
+      // window or the desktop overlay layer is in a document other than the
+      // global one, and only the focused document can write the clipboard.
       void copy(value, event.currentTarget.ownerDocument);
     },
     [copy, value],
@@ -106,8 +149,10 @@ function CopyButtonControl({
   );
   const iconOnly = label === undefined;
   const iconName = copied ? copiedLabel : (ariaLabel ?? 'Copy');
+  // A labeled button is named by its own text unless the caller names it.
   const labeledName =
     ariaLabel === undefined ? undefined : copied ? copiedLabel : ariaLabel;
+  // A labeled button already shows its text, so it has no tooltip of its own.
   const tooltip =
     !iconOnly && title === undefined
       ? null

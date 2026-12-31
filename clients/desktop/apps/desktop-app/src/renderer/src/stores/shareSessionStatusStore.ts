@@ -22,6 +22,7 @@ interface ShareSessionStatusState {
 
 let nextOperationId = 0;
 
+/** Foreground status for a user-initiated private session upload. */
 export const useShareSessionStatusStore = create<ShareSessionStatusState>(
   (set) => ({
     target: null,

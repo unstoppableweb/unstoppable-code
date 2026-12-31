@@ -37,6 +37,10 @@ import {
 } from './MessageEditEntry';
 
 const LABELS = {
+  // Rows here are input into a live session, almost always a steer into the
+  // running turn, so until the provider takes one it reads as steering
+  // (CAN-7354). A Bot's handoff to a managed terminal shares this ledger and
+  // label; the view has no field that tells it apart.
   sending: 'Steering…',
   pending: 'Steering…',
   cancelling: 'Cancelling',
@@ -47,13 +51,26 @@ const LABELS = {
   queued: 'Queued',
 };
 
+/**
+ * A steer the running turn hasn't taken yet, including one being withdrawn,
+ * shows in the gray bubble (CAN-7354). Once it is taken, refused or its turn
+ * ends, the row reads as an ordinary message.
+ */
 function isSteerInFlight(state: ChatInputDeliveryView['state']): boolean {
   return state === 'sending' || state === 'pending' || state === 'cancelling';
 }
 
 const DRAFT_REVISION_TIMEOUT_MS = 10_000;
+// A Save or Close the host didn't confirm keeps the editor read-only until a
+// row update shows whether it was applied, at most this long.
 const UNCONFIRMED_OUTCOME_WAIT_MS = 10_000;
 
+/**
+ * Why a host refused a delivery row's action, for a surface that can tell
+ * (CAN-8838). `stale`: the row changed there since the text's base, so
+ * pressing again replaces it. `unconfirmed`: no answer came, so the editor
+ * waits for the row to show the outcome. Any other failure keeps the base.
+ */
 export class InputDeliveryRefusal extends Error {
   override readonly name = 'InputDeliveryRefusal';
   constructor(
@@ -64,6 +81,15 @@ export class InputDeliveryRefusal extends Error {
   }
 }
 
+/**
+ * Rethrows a computer's refusal of a delivery action, typed by its code,
+ * for a surface that receives it untyped (web Remote Control, CAN-8921), as
+ * the desktop's paired adapter types it (CAN-8838). A stale refusal moves
+ * the editor's base. A call that computer never answered (it timed out, or
+ * its outcome is unknown, as after a dropped connection) is unconfirmed: it
+ * may have run there, so the row decides. Anything else is rethrown as it
+ * came.
+ */
 export function rethrowInputDeliveryRefusal(error: unknown): never {
   if (!(error instanceof Error) || error instanceof InputDeliveryRefusal)
     throw error;
@@ -77,10 +103,13 @@ export function rethrowInputDeliveryRefusal(error: unknown): never {
     );
   throw error;
 }
+// An Edit that settles without opening the row (one that timed out resolves
+// too) stops waiting for it after this long.
 const EDIT_CLAIM_TIMEOUT_MS = 5_000;
 
 export interface InputDeliveryListProps {
   receivingContext?: AgentSentReceivingContext;
+  /** Host notice outlives a conditionally mounted queue list; empty clears it. */
   onError?: (message: string) => void;
   rows: readonly ChatInputDeliveryView[];
   onFocusedRowRemoved?: () => void;
@@ -89,11 +118,30 @@ export interface InputDeliveryListProps {
     action: ChatInputDeliveryAction,
     text?: string,
   ) => Promise<void>;
+  /**
+   * The actions this surface may take, for every row or per row; others
+   * aren't offered. Omitted, every action is (a paired computer's chat takes
+   * only some, CAN-8532).
+   */
   actions?:
     | ReadonlySet<ChatInputDeliveryAction>
     | ((row: ChatInputDeliveryView) => ReadonlySet<ChatInputDeliveryAction>);
+  /**
+   * A row opened for editing elsewhere takes neither focus nor a draft from
+   * this surface until it presses Edit on that row.
+   */
   requireLocalEdit?: boolean;
+  /**
+   * Edit opens a session under a token minted here, which the editor's
+   * writes carry (CAN-8815). The row is this surface's while it shows that
+   * token, so its draft saves while typing; a reopen elsewhere ends it.
+   */
   editTokens?: boolean;
+  /**
+   * A host's status line for a typed steer the running turn hasn't taken
+   * yet, in place of `label` ("Steering…"), such as the first-steer note
+   * (CAN-10306). It owns its live region, so its controls stay out of it.
+   */
   steeringStatus?: ComponentType<InputDeliverySteeringStatusProps>;
 }
 
@@ -106,6 +154,7 @@ interface InputDeliveryRowProps {
   row: ChatInputDeliveryView;
   onAction: InputDeliveryListProps['onAction'];
   receivingContext?: AgentSentReceivingContext;
+  /** Reports an action's outcome so the list can outlive a removed row. */
   onActionSettled: (rowId: string, error: string) => void;
   reportErrorInHost: boolean;
   actions?: ReadonlySet<ChatInputDeliveryAction>;
@@ -135,19 +184,26 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
       receivingContext={receivingContext}
     />
   ) : null;
+  // The editor's text and the revision it's based on, set together so a Save
+  // or Close never pairs text from one revision with another (CAN-8838).
   const [edit, setEdit] = useState({
     text: row.draft ?? row.text,
     base: row.revision,
   });
   const draft = edit.text;
   const [acting, setBusy] = useState(false);
+  // A saved draft bumps the row revision on the host. Hold every action until
+  // that revision arrives so none is sent with the one the draft replaced.
   const [draftSave, setDraftSave] = useState<{ revision: number }>();
   const awaitingDraftRevision =
     row.state === 'editing' &&
     draftSave !== undefined &&
     row.revision <= draftSave.revision;
   const busy = acting || awaitingDraftRevision;
+  // Text typed after Save or Close is pressed would never be sent.
   const [closing, setClosing] = useState(false);
+  // An unconfirmed Save or Close may still be applied there: the revision it
+  // was sent at, until the row moves on.
   const [awaitingOutcome, setAwaitingOutcome] = useState<number>();
   useEffect(() => {
     if (awaitingOutcome === undefined) return;
@@ -165,6 +221,9 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
   const [resendWarningOpen, setResendWarningOpen] = useState(false);
   useEffect(() => {
     if (!awaitingDraftRevision) return;
+    // A host can acknowledge the draft before running it (the Portal answers
+    // 202), so a draft that later fails never bumps the revision. Release the
+    // wait instead of leaving the row locked.
     const timer = setTimeout(() => {
       setDraftSave(undefined);
       setError('Your draft wasn’t confirmed. Check your edits before saving.');
@@ -172,9 +231,20 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
     return (): void => clearTimeout(timer);
   }, [awaitingDraftRevision, draftSave]);
   const pendingAction = useRef(false);
+  // An Edit pressed here waits ('pending') until it succeeds ('settled'), and
+  // the row is this surface's ('owned') only once it is open after that.
+  // Only an owned row takes focus and drafts here: one opened while the Edit
+  // is in flight, or after it failed, never is.
   const editClaim = useRef<'pending' | 'settled' | 'owned' | null>(null);
   const editClaimTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  // Where drafts don't save here, Save and Close send the revision the local
+  // text is based on, so a newer draft saved elsewhere refuses them instead
+  // of being replaced. It follows the row while nothing is typed here.
   const holdsBase = requireLocalEdit && !offers('save-draft');
+  // The sessions this surface's Edits asked for (CAN-8815), one live while
+  // the row shows it. An unconfirmed Edit's stays through a retry, as that
+  // computer may hold it (CAN-8910). Without one the editor's writes hold
+  // their base as above.
   const editTokenSet = useRef<readonly string[]>([]);
   const session = (): string | undefined =>
     editTokens &&
@@ -183,12 +253,15 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
     editTokenSet.current.includes(row.editToken)
       ? row.editToken
       : undefined;
+  // Once the row shows one of them, the others can no longer open it.
   useEffect(() => {
     if (row.editToken && editTokenSet.current.includes(row.editToken))
       editTokenSet.current = [row.editToken];
   }, [row.editToken]);
   const owns = (): boolean =>
     editTokens ? session() !== undefined : editClaim.current === 'owned';
+  // After a stale Save or Close, only a press sends again: the base moved to
+  // the newer draft, which typed text must not reach on its own (CAN-8815).
   const staleHold = useRef(false);
   useEffect(() => {
     if (row.state === 'editing') {
@@ -223,8 +296,11 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
     if (row.state !== 'editing' || !localDraft.current) {
       setEdit({ text: row.draft ?? row.text, base: row.revision });
       localDraft.current = false;
+      // The adopted draft is the base now: typing on it autosaves again.
       staleHold.current = false;
     } else if (
+      // This surface's own draft, shown back (CAN-8815): typed text goes on
+      // from it. A draft saved elsewhere never moves the base.
       editTokens &&
       saveRevision.current?.revision === row.revision - 1 &&
       saveRevision.current.draft === row.draft
@@ -279,6 +355,8 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
           ...row,
           revision:
             closes && (holdsBase || editTokens) ? edit.base : row.revision,
+          // Only this surface's session crosses, never one shown from
+          // elsewhere.
           editToken: action === 'edit' || closes ? token : undefined,
         },
         action,
@@ -290,7 +368,10 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
           opened.state === 'editing' &&
           (!editTokens || opened.editToken === minted)
         ) {
+          // Already open for this Edit: it takes focus now.
           editClaim.current = 'owned';
+          // Only where the row's opening didn't focus it already, and only
+          // if nothing else took focus since Edit was pressed.
           const input = editorRef.current;
           if (
             input &&
@@ -311,14 +392,21 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
       }
       onActionSettled(row.id, '');
     } catch (failure) {
+      // Only a stale refusal shows the change, so pressing again replaces it.
+      // Any other failure keeps the base: a retry can't pass a newer draft.
       if (
         (action === 'save' || action === 'close-editor') &&
         failure instanceof InputDeliveryRefusal &&
         failure.reason === 'stale' &&
+        // An untouched editor that adopted a newer draft meanwhile already
+        // shows the change; holding it would stop its autosave.
         (localDraft.current || currentAction.current.row.revision <= edit.base)
       ) {
         const latest = currentAction.current.row.revision;
         staleHold.current = editTokens;
+        // Only to the newest row seen now: a row that arrives later can't be
+        // told from a draft saved after the refusal, so it never moves the
+        // base, and a retry then is refused once more (CAN-8921).
         setEdit((current) =>
           latest > current.base ? { ...current, base: latest } : current,
         );
@@ -330,15 +418,24 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
       )
         setAwaitingOutcome(row.revision);
       if (action === 'edit') {
+        // A refused Edit opens nothing here, even a row already open. It
+        // never focused the editor (only a confirmed Edit does), so focus
+        // stays where the user or another accepted Edit put it (CAN-8845).
         editClaim.current = null;
-        if (!(
-          editTokens &&
-          failure instanceof InputDeliveryRefusal &&
-          failure.reason === 'unconfirmed'
-        )) {
+        // Unconfirmed, that computer may hold it: the row decides, and focus
+        // the user moved since stays theirs.
+        if (
+          !(
+            editTokens &&
+            failure instanceof InputDeliveryRefusal &&
+            failure.reason === 'unconfirmed'
+          )
+        ) {
           editTokenSet.current = editTokenSet.current.filter(
             (token) => token !== minted,
           );
+          // An earlier Edit that computer may still confirm keeps the guard,
+          // so focus the user moved since stays theirs (CAN-8910).
           if (editTokenSet.current.length === 0) {
             editFocus.current?.dispose();
             editFocus.current = null;
@@ -364,6 +461,8 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
       draft === (row.draft ?? row.text) ||
       (actions !== undefined && !actions.has('save-draft')) ||
       (requireLocalEdit && !owns()) ||
+      // A draft saved elsewhere moved the row: nothing typed here goes over
+      // it (CAN-8815).
       (editTokens && (edit.base !== row.revision || staleHold.current))
     )
       return;
@@ -427,6 +526,8 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
     returnEditFocus.current = false;
     const element = rowRef.current;
     const active = element?.ownerDocument.activeElement;
+    // Restore the editor's focus without taking it from a different control
+    // the user selected while the canonical mutation was in flight.
     if (
       active === element?.ownerDocument.body ||
       element?.contains(active ?? null)
@@ -449,12 +550,17 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
         : '');
   const shownText =
     row.state === 'cancelled' ? (row.draft ?? row.text) : row.text;
+  // A generated internal row can be cancelled or resent, never edited.
   const editable =
     ((row.state === 'pending' && row.canWithdraw) ||
       row.state === 'cancelled') &&
     !row.generated &&
     offers('edit');
   const steeringRequest = hostMessagePresentation(shownText);
+  // A fired watcher's message reads as the wake row it becomes, not an info
+  // bubble (chat-blocks.md, Watchers): its delivery state is the row's status,
+  // Cancel or Dismiss take that place on hover, and Resend and Queue stay
+  // below. A message with a sender keeps its bubble.
   const watcherWake =
     row.watcherFired !== undefined && !row.agentSent
       ? row.watcherFired
@@ -465,6 +571,8 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
         row.state === 'cancelled' ||
         row.state === 'uncertain') &&
         (offers('resend') || offers('queue')) && (
+          // The resend warning only follows these actions (it needs the
+          // uncertain state), so they share one group.
           <Stack gap="inline">
             <div className="flex flex-wrap justify-end gap-2">
               {(row.state === 'cancelled' || row.state === 'uncertain') &&
@@ -554,6 +662,7 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
             inputTestId="input-delivery-editor"
             ariaLabel="Edit pending message"
             value={draft}
+            // Text this surface can't save or keep isn't typed into.
             readOnly={
               closing ||
               awaitingOutcome !== undefined ||
@@ -620,6 +729,7 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
                 className="text-s fg-secondary"
                 role={error ? 'alert' : undefined}
               >
+                {/* Either can name the other computer's files. */}
                 <span className={REPLAY_BLOCK_CLASS}>{error || reason}</span>
               </p>
             )}
@@ -702,6 +812,9 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
             >
               {((row.state === 'pending' && row.canWithdraw) ||
                 row.state === 'cancelled') && (
+                // On touch each Button's hit area reaches 8px past its 28px
+                // disc; `pointer-coarse:gap-4` lets the 44px targets meet
+                // without overlapping.
                 <div className="absolute -right-2 -top-2 z-10 flex gap-1 transition-colors pointer-coarse:gap-4">
                   {editable && (
                     <MessageEditBadge
@@ -776,6 +889,7 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
                     {statusLabel}
                   </div>
                 )}
+                {/* The title controls keep their own spacing above the text. */}
                 <div>
                   {agentTitle}
                   {row.watcherFired ? (
@@ -797,6 +911,7 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
                 )}
                 {detail && (
                   <p
+                    // A refusal can name the other computer's files.
                     className={`text-3xs fg-secondary ${REPLAY_BLOCK_CLASS}`}
                     role={error ? 'alert' : undefined}
                   >
@@ -839,6 +954,8 @@ export const InputDeliveryList = memo(function InputDeliveryList({
   const visible = rows.filter(
     (row) => row.state !== 'picked-up' && row.state !== 'queued',
   );
+  // A row shows its own error; once the row is gone, the list keeps the
+  // explanation so a rejected action never disappears silently.
   const orphanedFailure =
     failure && !visible.some((row) => row.id === failure.rowId)
       ? failure

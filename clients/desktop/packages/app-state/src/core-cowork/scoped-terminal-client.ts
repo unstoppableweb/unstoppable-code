@@ -11,6 +11,12 @@ import type {
 } from '@canopy/app-core';
 import type { DurableTerminalClient } from './durable-terminal-client';
 
+/**
+ * One terminal client for a host whose work entries live in two places
+ * (CAN-6175 R10): cloud chat scopes go to `cloud`, every other scope to
+ * `local`. Calls that name only a terminal go to whichever client owns it,
+ * and events from both reach every subscriber.
+ */
 export function createScopedTerminalClient(options: {
   readonly local: TerminalClient;
   readonly cloud: DurableTerminalClient;

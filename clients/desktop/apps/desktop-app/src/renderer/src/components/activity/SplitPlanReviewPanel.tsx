@@ -68,6 +68,12 @@ const ISSUE_CODE_LABELS: Record<SplitPlanIssueCode, string> = {
   'multi-parent-unsupported': 'Multiple parents not supported',
 };
 
+/**
+ * Renumbers children to 1..N following their current array order, and remaps
+ * every `dependsOn` reference from the old index to the new index. `changes`
+ * entries reference files/hunks (not child indices), so they never need
+ * remapping — only `dependsOn` does.
+ */
 function renumberChildren(children: SplitPlanChild[]): SplitPlanChild[] {
   const oldToNew = new Map<number, number>();
   children.forEach((child, position) => {
@@ -101,6 +107,7 @@ function moveChild(
   return renumberChildren(next);
 }
 
+/** All hunk keys (`file#hunkIndex`, or `file#-1` for zero-hunk/binary files) owned by a change entry. */
 function changeHunkKeys(change: ChildChange, file: DiffFileEntry): string[] {
   if (change.hunks === 'all') {
     if (file.hunks.length === 0) return [`${file.path}#-1`];
@@ -109,6 +116,11 @@ function changeHunkKeys(change: ChildChange, file: DiffFileEntry): string[] {
   return change.hunks.map((hunkIndex) => `${file.path}#${hunkIndex}`);
 }
 
+/**
+ * Reassigns one file's changes (whole-file or a single hunk) from its current
+ * owning child to `targetChildIndex`. Always results in the moved portion
+ * being owned by exactly one child, so `unassignedHunks` stays empty.
+ */
 function reassignHunk(
   children: SplitPlanChild[],
   file: DiffFileEntry,
@@ -124,6 +136,9 @@ function reassignHunk(
   return children.map((child) => {
     let changed = false;
     const otherFileChanges: ChildChange[] = [];
+    // Hunk indices of `file.path` this child still owns after removing the
+    // moved portion (unaffected by this reassignment when the child isn't
+    // touched at all).
     let remainingFileIndices: number[] | 'all' | null = null;
 
     for (const change of child.changes) {
@@ -134,6 +149,7 @@ function reassignHunk(
       const ownedKeys = changeHunkKeys(change, file);
       const remainingKeys = ownedKeys.filter((key) => !movedKeySet.has(key));
       if (remainingKeys.length === ownedKeys.length) {
+        // This change doesn't own any of the moved portion; keep as-is.
         remainingFileIndices = change.hunks;
         continue;
       }
@@ -157,6 +173,11 @@ function reassignHunk(
       const merged = Array.from(
         new Set([...baseIndices, ...addedIndices]),
       ).sort((a, b) => a - b);
+      // A zero-hunk file (binary or otherwise hunk-less) is always owned whole:
+      // reassigning it via the `'all'` path yields no hunk indices to merge, so
+      // treat it as whole-file ownership directly. Without this the target
+      // child would receive `hunks: []`, tripping `unassigned-hunk` (the
+      // `file#-1` sentinel goes unowned) and `binary-not-whole`.
       const isWholeFile =
         file.hunks.length === 0 ||
         (merged.length === file.hunks.length &&
@@ -176,6 +197,7 @@ function reassignHunk(
   });
 }
 
+/** Maps every snapshot file/hunk to its current owning child index (or -1 if unowned). */
 function computeOwnership(
   snapshot: PrDiffSnapshot,
   children: SplitPlanChild[],
@@ -593,6 +615,13 @@ const SplitPlanChildRow = memo(function SplitPlanChildRow({
   );
 });
 
+/**
+ * Embeddable split-plan review UI: the editable child table, validation
+ * banners, aggregate check, and the Cancel/Regenerate/Approve action row —
+ * WITHOUT any dialog chrome. `SplitWorkflowView` renders this as the
+ * embedded "review" workflow step. It re-seeds its local edit state whenever
+ * the parent hands it a new `planResponse` identity (e.g. after Regenerate).
+ */
 export function SplitPlanReviewPanel({
   planResponse,
   onApprove,
@@ -602,6 +631,12 @@ export function SplitPlanReviewPanel({
   const [plan, setPlan] = useState<SplitPlan>(() =>
     structuredClone(planResponse.plan),
   );
+  // Render-time "previous value" pattern: when the parent hands us a new
+  // `planResponse` (e.g. after Regenerate), reset local edit state to match
+  // it instead of continuing to show edits made against the old plan. This
+  // runs during render rather than in a `useEffect` so the stale plan is
+  // never painted. `expandedFiles` in `SplitPlanChangesEditor` is left alone
+  // — it's pure UI state keyed by file path, not derived from plan content.
   const [previousPlanResponse, setPreviousPlanResponse] =
     useState(planResponse);
   if (previousPlanResponse !== planResponse) {

@@ -14,6 +14,7 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 
 const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
 
+/** Canonical JSON retains array order, sorts record keys and refuses non-JSON data. */
 export function canonicalOpenCodeCapability(value: unknown, depth = 0): string {
   if (depth > 64)
     throw new Error('OpenCode capabilities are too deeply nested.');
@@ -44,6 +45,7 @@ export function openCodeCapabilityDigest(value: unknown): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
+/** Hash the delivered private copies, not source mtimes or selection labels. */
 export async function openCodeCapabilityFiles(
   roots: readonly string[],
   signal: AbortSignal,
@@ -68,6 +70,7 @@ export interface OpenCodeCapabilitySnapshot {
   mcp: readonly { name: string; identity: unknown; tools: readonly Tool[] }[];
 }
 export interface OpenCodeCapabilityBinding {
+  /** Older hosts must reject authority/connection metadata they cannot verify. */
   version: 1 | 2 | 3 | 4;
   sessionId: string;
   digest: string;
@@ -289,6 +292,7 @@ export async function saveOpenCodeCapabilitySnapshot(
   return binding;
 }
 
+/** Retain verified history for a native fork, without copying credentials or runtime state. */
 export async function forkOpenCodeCapabilityBinding(
   source: string,
   sourceSessionId: string,
@@ -320,6 +324,7 @@ export async function forkOpenCodeCapabilityBinding(
   if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_SNAPSHOT_BYTES)
     throw new Error('OpenCode source capability snapshot is invalid.');
   const snapshot: unknown = JSON.parse(await readFile(file, 'utf8'));
+  // Recheck the actual copied value: source history can change between reads.
   if (openCodeCapabilityDigest(snapshot) !== original.digest)
     throw new Error('OpenCode capability snapshot changed on disk.');
   const binding = { ...original, sessionId: forkSessionId };

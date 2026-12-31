@@ -24,6 +24,27 @@ import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-hos
 import { resolveReadRoutePlatform } from '../canopy-runtime/daemon-read-route-guard';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
+/*
+ * `provider-usage:load` on core-daemon (CAN-9909), darwin, linux and win32.
+ *
+ * Interim host-fact snapshot (CR 805): main keeps the usage authority and
+ * publishes the curated projection it already derived for Remote Control as
+ * `worker.agent.providerUsage.snapshot.publish`; the daemon holds it and
+ * answers `worker.agent.providerUsage.load`. Main publishes a new revision
+ * when its facts differ from the held ones: before each load and, once the
+ * first load has run, after each reconnect and whenever cached usage, a
+ * native sign-in, the account proxy inventory, a durable account proxy
+ * opt-in or routing commit (before the proxy reconciles it) or the AI
+ * Credits routing choice changes. A native sign-in change invalidates the held revision at
+ * once; a proxy or routing change invalidates it when the accounts the new
+ * read lists differ. Any change fences in-flight loads until main has
+ * checked its facts again, and a load that newer facts overtake is read
+ * again. Every load names this run's
+ * publisher id and newest revision, so the daemon refuses, typed, a missing,
+ * invalidated or older snapshot rather than serve stale accounts. An outage
+ * refuses typed too: nothing is answered in process. Refresh uses the same revision and account fences.
+ */
+
 export const DAEMON_PROVIDER_USAGE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -37,35 +58,71 @@ type ReadSource = Extract<
 const REFRESH = 'worker.agent.providerUsage.refresh';
 const LOAD = 'worker.agent.providerUsage.load' as const;
 const PUBLISH = 'worker.agent.providerUsage.snapshot.publish' as const;
+/** Bounds each call, its session setup and owner handover included. */
 const CALL_TIMEOUT_MS = 5_000;
+/** Fact checks one load may wait for before it gives up. */
 const MAX_LOAD_SYNCS = 4;
+/** Bounds a load's wait for main's facts to reach the daemon. */
 const SYNC_TIMEOUT_MS = 10_000;
+/** Bounds the credential read a worker ticket allows. */
 const READ_TIMEOUT_MS = 65_000;
+/**
+ * Bounds the checks and completions after a read. The worker's ticket
+ * (95s) outlasts the read plus this window.
+ */
 const COMPLETE_TIMEOUT_MS = 20_000;
+/** Main's own outage refusal; the daemon never answers it. */
 const DAEMON_UNAVAILABLE_CODE = 'worker.agent.providerUsage.daemonUnavailable';
 
+/** Main's own usage facts and their change signals; no provider I/O. */
 export interface ProviderUsageSnapshotSource {
-  read(signal: AbortSignal): Promise<RemoteControlProviderUsageProjection>;
-  readQuota(
+  /** The curated projection over cached usage and the passive proxy state. */
+  read(signal?: AbortSignal): Promise<RemoteControlProviderUsageProjection>;
+  /**
+   * A credential-bound read, only upon a worker ticket. `scope` is the one
+   * the refresh asked the worker for; a native read never joins a routed one.
+   */
+  readQuota?(
     provider: RefreshProvider,
     source: ReadSource,
     signal: AbortSignal,
     scope: RefreshScope,
   ): Promise<void>;
-  onChanged(listener: () => void): void;
-  onSignInChanged(listener: () => void): void;
-  onAccountsChanged(listener: () => void): void;
-  routingRevision(): string;
+  /** Cached usage changed. */
+  onChanged(listener: () => void): () => void;
+  /**
+   * A native provider sign-in changed (Codex `account/updated`), before any
+   * usage of the new account is cached. Until it is, `read` withholds the
+   * previous account's entry.
+   */
+  onSignInChanged(listener: () => void): () => void;
+  /**
+   * Whose accounts the projection lists may have changed: the account
+   * proxy's connection or inventory, a committed proxy opt-in or routing
+   * preference, or the AI Credits routing choice.
+   */
+  onAccountsChanged(listener: () => void): () => void;
+  /** Includes generations that are retired without an inventory event. */
+  routingRevision?(): string;
 }
 
 export interface ProviderUsageDaemonRoute {
+  /** The projection the daemon holds for this run's newest revision. */
   load(): Promise<RemoteControlProviderUsageProjection>;
+  /**
+   * Remote Control's routed refresh, or the desktop Usage surface's native
+   * one (`observability:refresh-usage`, CAN-9905). Both share the worker's
+   * single-flight, epoch and revision fences.
+   */
   refresh(
     provider: RefreshProvider,
     options?: { readonly scope?: RefreshScope },
   ): Promise<RemoteControlProviderUsageProjection>;
+  /** Stops following changes; for tests and shutdown. */
+  dispose(): void;
 }
 
+/** The retryable outage refusal every unreachable-daemon path answers. */
 export function createProviderUsageUnavailableError(
   cause?: unknown,
 ): CanopyOperationError {
@@ -83,6 +140,7 @@ export function createProviderUsageUnavailableError(
 
 const unavailable = createProviderUsageUnavailableError;
 
+/** The route's sessions on main's shared lane, with owner handover. */
 export function createProviderUsageRouteSessions(
   host: Omit<
     ElectronDaemonRouteSessionOptions<ElectronDaemonClient>,
@@ -107,6 +165,8 @@ export function createProviderUsageRouteSessions(
         }),
     });
   const snapshots = create(CALL_TIMEOUT_MS);
+  // A refresh may join another's read until its 95s worker ticket expires.
+  // Keep the 5s deadline for snapshots.
   const refresh = create(100_000);
   return {
     run: (op, call) => (op === REFRESH ? refresh : snapshots).run(op, call),
@@ -127,6 +187,7 @@ function typed(error: unknown): unknown {
     : error;
 }
 
+/** The daemon holds no current snapshot of this run (it may have restarted). */
 function isSnapshotRefusal(error: unknown): boolean {
   const code =
     error instanceof CanopyClientError || error instanceof CanopyOperationError
@@ -138,6 +199,10 @@ function isSnapshotRefusal(error: unknown): boolean {
   );
 }
 
+/**
+ * What a publish compares: the state without the overview's read time,
+ * which main stamps on every read, so unchanged facts are not sent again.
+ */
 function fingerprintOf(state: WorkerAgentProviderUsageSnapshotState): string {
   return JSON.stringify(
     state.kind === 'present'
@@ -146,6 +211,11 @@ function fingerprintOf(state: WorkerAgentProviderUsageSnapshotState): string {
   );
 }
 
+/**
+ * Whose accounts a state lists: each entry's sign-in and the proxy's
+ * accounts, without usage. An account change that keeps them republishes
+ * without first invalidating the held revision.
+ */
 function accountsOf(state: WorkerAgentProviderUsageSnapshotState): string {
   if (state.kind !== 'present') return state.kind;
   return JSON.stringify(
@@ -164,6 +234,7 @@ function accountsOf(state: WorkerAgentProviderUsageSnapshotState): string {
   );
 }
 
+/** Settles with `pending`, or refuses typed once `ms` passes. */
 function within<T>(
   pending: Promise<T>,
   ms: number,
@@ -197,23 +268,32 @@ export function createProviderUsageDaemonRoute(options: {
     ElectronDaemonRouteSessions<ElectronDaemonClient>,
     'run'
   >;
-  readonly onReconnect: (listener: () => void) => void;
+  /** Each time the daemon lease is active again, as after a reconnect. */
+  readonly onReconnect: (listener: () => void) => () => void;
+  readonly publisherId?: string;
 }): ProviderUsageDaemonRoute {
   const { source, sessions } = options;
   let epoch = 0;
   let accountLifetime = new AbortController();
-  const publisherId = randomUUID();
+  const publisherId = options.publisherId ?? randomUUID();
+  /** The newest revision sent; loads accept nothing older. */
   let revision = 0;
+  /** Advanced by every change; a fact check or load from before is fenced. */
   let generation = 0;
   let running = false;
   let pending = false;
   let waiters: LoadWaiter[] = [];
+  /** A native sign-in change's invalidation, pending until the daemon takes it. */
   let invalidate = false;
+  /** A proxy or routing change, pending until a read compares its accounts. */
   let recheck = false;
+  /** The state last confirmed; an unchanged state is not sent again. */
   let held: string | undefined;
+  /** Whose accounts the state last confirmed lists; kept across reconnects. */
   let heldAccounts: string | undefined;
-  let following = false;
+  let stops: (() => void)[] | undefined;
 
+  /** Check again at dispatch and acknowledgement, including lease changes. */
   const publish = async (
     state: WorkerAgentProviderUsageSnapshotState,
     observed: number,
@@ -240,6 +320,11 @@ export function createProviderUsageDaemonRoute(options: {
     return true;
   };
 
+  /**
+   * The projection as a snapshot state; never a partial or raw one. A read
+   * that missed its deadline also carries that retryable refusal, so the
+   * load answers it rather than the absent snapshot's `never`.
+   */
   const readState = async (): Promise<{
     readonly state: WorkerAgentProviderUsageSnapshotState;
     readonly timedOut?: CanopyOperationError;
@@ -247,6 +332,7 @@ export function createProviderUsageDaemonRoute(options: {
     const controller = new AbortController();
     try {
       const readPromise = source.read(controller.signal);
+      // Avoid unhandled rejections if `readPromise` settles after expiry.
       void readPromise.catch(() => undefined);
       const parsed = WorkerAgentProviderUsageProjectionSchema.safeParse(
         await within(readPromise, CALL_TIMEOUT_MS, () => controller.abort()),
@@ -282,6 +368,8 @@ export function createProviderUsageDaemonRoute(options: {
     }
     const { state, timedOut } = await readState();
     if (observed !== generation) return undefined;
+    // Only accounts that differ revoke the held revision; an unchanged
+    // inventory refresh leaves it, and its loads, alone.
     if (
       recheck &&
       accountsOf(state) !== heldAccounts &&
@@ -290,6 +378,7 @@ export function createProviderUsageDaemonRoute(options: {
       return undefined;
     if (!(await publish(state, observed)) || observed !== generation)
       return undefined;
+    // The daemon now holds nothing current; the caller may retry the read.
     if (timedOut) throw timedOut;
     recheck = false;
     return {
@@ -300,6 +389,9 @@ export function createProviderUsageDaemonRoute(options: {
     };
   };
 
+  // Detach this read's callers before the first await. Later loads and
+  // changes share the next read, even if this one fails. With no new work
+  // a failed attempt stops here instead of spinning on an offline daemon.
   const drain = async (): Promise<void> => {
     running = true;
     while (pending) {
@@ -311,6 +403,8 @@ export function createProviderUsageDaemonRoute(options: {
         const snapshot = await sync();
         for (const waiter of batch) waiter.resolve(snapshot);
       } catch (error) {
+        // A change overtook this attempt: its failure is not the current
+        // facts' answer. Its loads check again within their bound.
         if (observed !== generation) {
           for (const waiter of batch) waiter.resolve(undefined);
           continue;
@@ -340,17 +434,18 @@ export function createProviderUsageDaemonRoute(options: {
     }
     if (cause === 'signIn') invalidate = true;
     if (cause === 'accounts') recheck = true;
+    // A restarted daemon holds nothing, so the same state is sent again.
     if (cause === 'reconnect') held = undefined;
     request();
   };
 
   const follow = (): void => {
-    if (following) return;
-    source.onChanged(() => changed('usage'));
-    source.onSignInChanged(() => changed('signIn'));
-    source.onAccountsChanged(() => changed('accounts'));
-    options.onReconnect(() => changed('reconnect'));
-    following = true;
+    stops ??= [
+      source.onChanged(() => changed('usage')),
+      source.onSignInChanged(() => changed('signIn')),
+      source.onAccountsChanged(() => changed('accounts')),
+      options.onReconnect(() => changed('reconnect')),
+    ];
   };
 
   const refreshed = (): Promise<VerifiedSnapshot | undefined> =>
@@ -363,6 +458,7 @@ export function createProviderUsageDaemonRoute(options: {
     verifiedRevision: number,
     action: WorkerAgentProviderUsageRefreshParams['action'],
   ): Promise<WorkerAgentProviderUsageRefreshResult> => {
+    // A routed refresh keeps the wire it had before scopes (CAN-9909).
     const params = {
       publisherId,
       provider,
@@ -379,6 +475,10 @@ export function createProviderUsageDaemonRoute(options: {
     return parsed.data;
   };
 
+  /**
+   * Begins a refresh against freshly checked facts. Undefined when a change
+   * or retirement overtook it; the caller starts another attempt.
+   */
   const begin = async (
     provider: RefreshProvider,
     scope: RefreshScope,
@@ -404,11 +504,19 @@ export function createProviderUsageDaemonRoute(options: {
       );
       return retired() ? undefined : { snapshot, result };
     } catch (error) {
+      // A newer revision overtook the request: its refusal answers older facts.
       if (retired() || snapshot.generation !== generation) return undefined;
       throw unavailable(error);
     }
   };
 
+  /**
+   * Completes a read the worker ticketed. Another provider's usage can
+   * publish a newer revision at any point; the ticket stays live, so this
+   * checks the facts again and completes against the newer revision, within
+   * `MAX_LOAD_SYNCS` checks and `COMPLETE_TIMEOUT_MS`. Undefined on
+   * retirement; an exhausted bound discharges the ticket and refuses typed.
+   */
   const complete = async (
     provider: RefreshProvider,
     scope: RefreshScope,
@@ -450,9 +558,11 @@ export function createProviderUsageDaemonRoute(options: {
       } catch (error) {
         if (retired()) return undefined;
         cause = error;
+        // Only a newer revision may retry; any other refusal is final.
         if (snapshot.generation === generation) break;
       }
     }
+    // A failure consumes the ticket at any held revision at or above `begun`.
     await advance(provider, scope, observed, begun, {
       kind: 'failed',
       ticket,
@@ -470,9 +580,9 @@ export function createProviderUsageDaemonRoute(options: {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const observed = epoch;
         const signal = accountLifetime.signal;
-        const routing = source.routingRevision();
+        const routing = source.routingRevision?.();
         const retired = (): boolean => {
-          if (!signal.aborted && routing !== source.routingRevision())
+          if (!signal.aborted && routing !== source.routingRevision?.())
             changed('accounts');
           return signal.aborted;
         };
@@ -488,6 +598,7 @@ export function createProviderUsageDaemonRoute(options: {
         if (result.kind === 'read') {
           const { ticket, source: port } = result;
           try {
+            if (!source.readQuota) throw unavailable();
             const timeout = new AbortController();
             await within(
               source.readQuota(
@@ -526,11 +637,16 @@ export function createProviderUsageDaemonRoute(options: {
           ({ snapshot, result } = completed);
         }
         if (result.kind !== 'done') throw unavailable();
+        // The desktop's native refresh is answered once its own read is done;
+        // it reads usage from main's overview, never from this projection, so
+        // a newer revision of other providers' usage does not refuse it.
         if (scope === 'native')
           return {
             ...result.projection,
             updatedAt: snapshot.updatedAt ?? result.projection.updatedAt,
           };
+        // A usage event during the reply can change other providers too.
+        // The load keeps its own typed refusals.
         if (snapshot.generation !== generation || result.revision < revision)
           return this.load();
         if (result.revision !== revision) throw unavailable();
@@ -550,6 +666,7 @@ export function createProviderUsageDaemonRoute(options: {
         syncs += 1;
         return within(refreshed(), SYNC_TIMEOUT_MS);
       };
+      /** A newer revision a recheck verified, queried next without another. */
       let carried: VerifiedSnapshot | undefined;
       read: for (;;) {
         let snapshot = carried ?? (await verified());
@@ -569,7 +686,10 @@ export function createProviderUsageDaemonRoute(options: {
             client.query(LOAD, params, callOptions),
           );
         } catch (error) {
+          // A change overtook the query: its failure answers older facts.
           if (snapshot.generation !== generation) continue;
+          // The daemon restarted inside this load's own session and holds
+          // nothing of this run yet: send the facts again, once.
           if (!resent && isSnapshotRefusal(error)) {
             resent = true;
             held = undefined;
@@ -577,6 +697,8 @@ export function createProviderUsageDaemonRoute(options: {
           }
           throw typed(error);
         }
+        // A change during the query: answer only once main has checked its
+        // facts again and they still match the revision read.
         while (snapshot.generation !== generation) {
           const next = await verified();
           if (!next) continue read;
@@ -587,15 +709,22 @@ export function createProviderUsageDaemonRoute(options: {
           snapshot = next;
         }
         if (snapshot.revision !== revision) continue;
+        // Remote Control orders loads against refreshes by read time. An
+        // unchanged revision still has a fresh observation from this batch.
         return {
           ...result.projection,
           updatedAt: snapshot.updatedAt ?? result.projection.updatedAt,
         };
       }
     },
+    dispose(): void {
+      accountLifetime.abort();
+      for (const stop of stops?.splice(0) ?? []) stop();
+    },
   };
 }
 
+/** Whether this platform reads provider usage through the daemon. */
 export function selectDaemonProviderUsage(): boolean {
   const platform = resolveReadRoutePlatform();
   return (

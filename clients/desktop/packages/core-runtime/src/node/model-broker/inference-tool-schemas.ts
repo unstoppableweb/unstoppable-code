@@ -7,6 +7,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Bound the entire request before calling the recursive schema projector. */
 function isBoundedJson(value: unknown): value is JsonSchemaValue {
   const pending: [unknown, number][] = [[value, 0]];
   let nodes = 0;
@@ -35,6 +36,7 @@ function isBoundedJson(value: unknown): value is JsonSchemaValue {
   return true;
 }
 
+/** Only the advertised schemas change. Native validation and approval stay intact. */
 export function flattenOpenCodeInferenceTools(payload: object): void {
   const tools: unknown = Reflect.get(payload, 'tools');
   if (tools === undefined) return;
@@ -42,6 +44,8 @@ export function flattenOpenCodeInferenceTools(payload: object): void {
     throw new Error('OpenCode tool definitions exceed the supported limits.');
   for (const tool of tools) {
     if (!isRecord(tool)) throw new Error('Invalid OpenCode tool definition.');
+    // Messages input_schema and Responses function parameters are the only
+    // schemas emitted by the pinned native runtime. Never traverse prompt data.
     for (const field of ['input_schema', 'parameters']) {
       const schema = tool[field];
       if (schema === undefined) continue;

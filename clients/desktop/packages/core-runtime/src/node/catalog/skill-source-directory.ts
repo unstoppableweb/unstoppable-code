@@ -17,5 +17,3 @@ export function getSkillSourceDirectoryName(
     ).join(''),
   );
 }
-
-export const SKILL_REPLACEMENT_JOURNAL = '.canopy-shared-update.json';

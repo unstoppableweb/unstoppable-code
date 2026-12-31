@@ -7,6 +7,7 @@ const REFUSED = 'Windows refused to recycle the entry.';
 const DELETED = 'Windows reported the entry deleted, not recycled.';
 const UNREPORTED = 'The recycle call ended without a report.';
 
+/** Maps the addon's fixed result strings; anything else is no report. */
 export function parseWindowsRecycleResult(result: unknown): TrashAttempt {
   switch (result) {
     case 'recycled':
@@ -22,6 +23,11 @@ export function parseWindowsRecycleResult(result: unknown): TrashAttempt {
   }
 }
 
+/**
+ * `IFileOperation` through the owned-child addon's `recycleItem`, loaded on
+ * the first request. No addon (`null`), or one that fails to load, leaves
+ * Trash unavailable.
+ */
 export function windowsTrashBackend(
   load: (() => (path: string) => Promise<unknown>) | null,
 ): () => TrashAttempter | string {

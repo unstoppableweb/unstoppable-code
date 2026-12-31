@@ -1,3 +1,6 @@
+// Claude Messages <-> Bob Chat Completions. Claude Code speaks the Anthropic
+// Messages API; Bob's Inference keys answer only Chat Completions.
+
 import {
   arrayField,
   BobTranslationError,
@@ -19,6 +22,7 @@ import {
   type JsonRecord,
 } from './shared';
 
+/** Stands in for content Bob is not sent, so a chat that holds it continues. */
 export const BOB_OMITTED_IMAGE_TEXT =
   '[An image was here. It was not sent to IBM Bob, which this app connects without image input.]';
 export const BOB_OMITTED_DOCUMENT_TEXT =
@@ -49,6 +53,10 @@ function blockText(block: JsonRecord): string | undefined {
   }
 }
 
+/**
+ * Blocks Bob can't take, such as server tool calls and their results from an
+ * earlier Claude turn, become a note, so a chat that switched to Bob goes on.
+ */
 function omittedBlockText(block: JsonRecord): string {
   const type = typeof block.type === 'string' ? block.type : 'unknown';
   return `[A ${type} block from this chat was not sent to IBM Bob.]`;
@@ -67,6 +75,8 @@ function toolResultContent(block: JsonRecord): string {
   return block.is_error === true ? `Error: ${text}` : text;
 }
 
+// Assistant history blocks Bob never produced and can't take back: the
+// thinking a Claude model returned earlier in a chat that switched to Bob.
 const DROPPED_ASSISTANT_BLOCKS: ReadonlySet<string> = new Set([
   'thinking',
   'redacted_thinking',
@@ -132,6 +142,8 @@ function translateMessages(
       if (texts.length > 0 || toolCalls.length > 0) out.push(assistant);
       continue;
     }
+    // A user turn: tool results go first, as `tool` messages answering the
+    // assistant's calls, then any remaining text as the user's own message.
     const texts: string[] = [];
     for (const block of content) {
       if (!isRecord(block)) continue;
@@ -160,6 +172,8 @@ function translateTools(tools: unknown[]): JsonRecord[] {
   for (const tool of tools) {
     if (!isRecord(tool)) continue;
     const name = stringField(tool, 'name');
+    // Server tools (web search, code execution) run at Anthropic and have no
+    // schema; Bob can't run them, so they are not offered.
     const schema = recordField(tool, 'input_schema');
     if (!name || !schema) continue;
     const description = stringField(tool, 'description');
@@ -196,9 +210,11 @@ function translateToolChoice(choice: JsonRecord): unknown {
 export interface TranslatedRequest {
   readonly body: JsonRecord;
   readonly stream: boolean;
+  /** The model the client asked for, echoed back in responses. */
   readonly model: string;
 }
 
+/** An Anthropic Messages request as a Bob Chat Completions request. */
 export function translateAnthropicRequest(
   request: JsonRecord,
 ): TranslatedRequest {
@@ -234,6 +250,8 @@ export function translateAnthropicRequest(
   const choice = recordField(request, 'tool_choice');
   const forced =
     choice?.type === 'tool' ? stringField(choice, 'name') : undefined;
+  // A forced tool must be one Bob was offered, not a dropped server tool,
+  // even when every offered tool was dropped.
   if (
     forced !== undefined &&
     !chatTools.some(
@@ -249,6 +267,9 @@ export function translateAnthropicRequest(
         body.parallel_tool_calls = false;
     }
   }
+  // Not sent: `thinking` (Bob's aliases are not qualified for reasoning
+  // control), `metadata` (an account identifier), `top_k`, and every
+  // `cache_control` marker, which Chat Completions doesn't define.
   return { body, stream, model };
 }
 
@@ -259,6 +280,10 @@ type AnthropicStopReason =
   | 'refusal'
   | 'stop_sequence';
 
+/**
+ * Some backends finish a tool-calling turn with `stop`; a turn that returned
+ * a tool call still ends in `tool_use`, unless it ran out of tokens.
+ */
 function stopReason(
   finish: string | undefined,
   returnedToolCall: boolean,
@@ -277,6 +302,11 @@ function stopReason(
   }
 }
 
+/**
+ * Anthropic counts cache reads and writes outside `input_tokens`; Bob's
+ * `prompt_tokens` includes them. The total a harness uses to track its
+ * context stays the prompt total either way.
+ */
 function anthropicUsage(usage: BobUsage | undefined): JsonRecord {
   if (!usage) return { input_tokens: 0, output_tokens: 0 };
   return {
@@ -290,6 +320,7 @@ function anthropicUsage(usage: BobUsage | undefined): JsonRecord {
   };
 }
 
+/** A complete Bob response as an Anthropic message. */
 export function anthropicMessageFromChat(
   chat: JsonRecord,
   model: string,
@@ -324,6 +355,12 @@ export function anthropicMessageFromChat(
   };
 }
 
+/**
+ * Turns Bob's `chat.completion.chunk` events into Anthropic stream events.
+ * Bob sends text and tool argument deltas, a finish reason, then a usage
+ * chunk (with empty or absent choices), a metadata chunk with no choices, and
+ * `[DONE]`. `message_delta` waits for the usage, so it is sent at the end.
+ */
 export class AnthropicStreamTranslator {
   private started = false;
   private finished = false;
@@ -354,6 +391,7 @@ export class AnthropicStreamTranslator {
     return this.finished || this.failed;
   }
 
+  /** Translate one SSE `data` payload. */
   push(data: string): Uint8Array[] {
     if (this.finished || this.failed) return [];
     if (data.trim() === '[DONE]') return this.finish();
@@ -415,6 +453,7 @@ export class AnthropicStreamTranslator {
     return out;
   }
 
+  /** The upstream ended. Without a finish reason this is a failure. */
   end(): Uint8Array[] {
     if (this.finished || this.failed) return [];
     if (this.finishReason === undefined)
@@ -434,6 +473,8 @@ export class AnthropicStreamTranslator {
     const fn = recordField(call, 'function');
     const args = fn ? stringField(fn, 'arguments') : undefined;
     if (this.open?.kind !== 'tool' || this.open.toolIndex !== toolIndex) {
+      // Anthropic blocks are sequential: a fragment for a call that already
+      // closed can't be placed, so the response fails instead of misplacing it.
       if (this.closedTools.has(toolIndex))
         return this.fail('IBM Bob interleaved tool call arguments.');
       const name = fn ? stringField(fn, 'name') : undefined;
@@ -496,6 +537,11 @@ export class AnthropicStreamTranslator {
     );
   }
 
+  /**
+   * End the open block. A tool call whose streamed arguments aren't a JSON
+   * object fails the response instead, as the non-streamed path does, so the
+   * harness never gets a `tool_use` it can't parse.
+   */
   private close(out: Uint8Array[]): void {
     if (!this.open) return;
     if (this.open.kind === 'tool') {
@@ -540,6 +586,7 @@ export class AnthropicStreamTranslator {
     return out;
   }
 
+  /** End the response with an error event, once. */
   fail(message: string): Uint8Array[] {
     if (this.finished || this.failed) return [];
     this.failed = true;

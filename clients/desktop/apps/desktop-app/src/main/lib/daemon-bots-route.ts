@@ -1,9 +1,8 @@
-import { chatStateConstructionRefusal } from '../services/chat-state-construction-gate';
-import { BOT_MODE_CHECK_FAILED_MESSAGE } from '@canopy/desktop-shared/node/approvals/bot-mode-call';
 import { randomUUID } from 'node:crypto';
 import { mkdir, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { TaskMonitoringReceipt } from '@canopy/agent-actions/families/projects/receipts';
+import { BRAND } from '@canopy/brand/current';
 import {
   CanopyClientError,
   type CanopyClientStreamHandle,
@@ -33,7 +32,6 @@ import {
   type BotProposalStore,
 } from '@canopy/core-runtime/node/bots/proposal-store';
 import type { BotProposalProposeResult } from '@canopy/core-runtime/node/bots/proposals';
-import { checkInDueCount } from '@canopy/core-runtime/node/bots/work-check-ins';
 import type {
   AppendOutcome,
   ChatStorage,
@@ -57,44 +55,15 @@ import {
   CORE_BOTS_OWNER_SCOPE_SCHEMA_REVISION,
   BOT_APPROVAL_LIMITS,
   botApprovalCallBytes,
-  type BotToolCheckParams,
-  type BotToolCheckResult,
   type BotApprovalAnswerParams,
   type BotApprovalAnswerResult,
   type BotApprovalClaimParams,
   type BotApprovalClaimResult,
   type BotApprovalListParams,
   type BotModeException,
-  type BotTurnContext,
-  type BotTurnContextRequest,
-  type BotTurnJoinRequest,
-  type BotTurnRefusal,
-  type BotUploadRule,
-  type BotApprovalRemoveRuleParams,
-  type BotApprovalRemoveRuleResult,
   type BotApprovalResolveParams,
   type BotApprovalResolveResult,
   type BotApprovalRow,
-  type BotSuggestionClaimParams,
-  type BotSuggestionClaimResult,
-  type BotWorkApplyParams,
-  type BotDecisionsAnswerParams,
-  type BotDecisionsAnswerResult,
-  type BotDecisionsApplyParams,
-  type BotDecisionsApplyResult,
-  type BotDecisionsListParams,
-  type BotDecisionsListResult,
-  type BotDecisionsReadArtifactParams,
-  type BotDecisionsReadArtifactResult,
-  type BotWorkApplyResult,
-  type BotWorkListParams,
-  type BotWorkListResult,
-  type BotSignInListParams,
-  type BotSignInListResult,
-  type BotSignInRecordParams,
-  type BotSignInRecordResult,
-  type BotSignInResolveParams,
-  type BotSignInResolveResult,
   type BotEventsItem,
   type BotGetParams,
   type BotHeldTasksListResult,
@@ -125,8 +94,6 @@ import {
   type BotSettingsGetResult,
   type BotTriggersGetParams,
   type BotTriggersGetResult,
-  type BotBrowserProfileGetParams,
-  type BotBrowserProfileGetResult,
   type BotSettingsSaveParams,
   type BotSettingsSaveResult,
   type BotSharedUpdateApplyParams,
@@ -142,23 +109,17 @@ import {
   type CanopyCallerDescriptor,
   type CanopyErrorPayload,
   type WorkerPipelineHostRequest,
-  type WorkerPipelineOwnerRequest,
   BOT_ARCHIVE_SHARE_REFUSALS,
-  BOT_CHECK_IN_WATCHER_KIND,
-  BOT_DECISION_WATCHER_KIND,
   normalizeBotWorkAtOnce,
 } from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
   BOT_PRIMARY_SCOPE_ID,
-  botIdForProjectId,
   isBotId,
   projectIdForBotId,
   type BotId,
 } from '@canopy/protocol/chat-targets';
-import type { RemoteBotMode } from '@canopy/protocol/remote-control/bot-mode-read';
-import { recordBotCheckInSend } from '../bots/work-telemetry';
 import {
   OrchestratorInstructionsConflictError,
   type ChatAgentSentInfo,
@@ -176,14 +137,9 @@ import {
   readBotInstructions,
   saveBotInstructions,
 } from '../bots/bot-home';
-import { isBotDecisionsEnabled } from '../bots/bot-decisions-rollout';
 import { isBotsExperimentEnabled } from '../bots/gate';
 import { readBotPrimary } from '../bots/primary-chat';
-import {
-  notifyBotSignInsChanged,
-  notifyBotWorkWritten,
-  onBotMonitorsWritten,
-} from '../bots/registry-change-events';
+import { onBotMonitorsWritten } from '../bots/registry-change-events';
 import {
   botArchiveLifecycle,
   BotRegistryError,
@@ -213,7 +169,14 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-id
 import { writeFileAtomically } from './atomic-file';
 import { logMainProcessInfo, logMainProcessWarn } from './main-process-logging';
 import { isErrnoException } from './type-guards';
-import { getBotProposalsFilePath, getDataDir } from './paths';
+import type { BotApprovalNoticeDelivery } from '@canopy/core-runtime/node/bots/approval-notices';
+import type { BotApprovalStore } from '@canopy/core-runtime/node/bots/approval-store';
+import {
+  getBotApprovalsFilePath,
+  getBotModeExceptionsFilePath,
+  getBotProposalsFilePath,
+  getDataDir,
+} from './paths';
 import {
   ensureDaemonPipelineOwnerSettlement,
   onDaemonPipelineOwnerClosed,
@@ -222,6 +185,44 @@ import {
 } from '../pipelines/daemon-pipeline-owner';
 import { getLabsExperimentsService } from '../services/labs-experiments-runtime';
 
+/**
+ * Electron main's core-daemon route for Slices B1 & B2 (`core.bots.*`, CAN-9910):
+ * - B1: registry CRUD, placement, bot settings, bot home, and `core.bots.events`.
+ * - B2: bot monitors (`list`, `start`, `stop`, `notify`), proposals (`create`,
+ *   `get`, `answer`), and background task-result delivery.
+ *
+ * - Reads (`core.bots.list`, `core.bots.get`, `core.bots.monitors.list`) and
+ *   narrow peer writes (`core.bots.placement.*`, `core.bots.monitors.stop`) run
+ *   over main's proven desktop peer session (`ElectronDaemonClient`).
+ * - Registry mutations, settings, monitor start/notify, proposal operations,
+ *   and `core.bots.events` run over main's proven owner session
+ *   (`ElectronDaemonOwnerClient`).
+ * - Cross-lane callbacks (`owner.bots.*`) arrive on `worker.pipeline.hostRequests`
+ *   in scope `core:bots` and execute in Electron main until chat and automations
+ *   move to the daemon.
+ * - A desktop that is not the spawned daemon's proven peer or owner (one that
+ *   only attached, on any OS), a daemon that doesn't serve the operation and
+ *   an unknown host answer before send from `@canopy/core-runtime/node/bots`.
+ *   A daemon outage (latched, unreachable, connection lost) refuses this
+ *   computer's own window with `unavailable` (CAN-9913); other B1 readers,
+ *   such as Remote Control, still read in process then.
+ *   Writes never fall back after they are sent.
+ * - Bot monitors, task results, proposals and their notices are
+ *   core-daemon's alone (CAN-9910 S-A, S-B): main has no writer for them, so
+ *   an outage, an older build or a latched daemon refuses every caller:
+ *   reads answer `unavailable`, monitor start and proposal create refuse
+ *   with `storage_failed` (retry never), and a proposal answer returns
+ *   `try_again`. Main keeps only the Always allow switch and routine undo
+ *   (CAN-9953).
+ */
+
+/**
+ * Which hosts route B1 & B2 `core.bots.*` operations to `core-daemon`. Windows
+ * main is the spawned daemon's proven peer and owner since CAN-5771 D19 mints
+ * its owner credential on every OS, and a Windows desktop that only attached
+ * takes the owner over by pipe token (CAN-6986), so B2 monitors and owed
+ * deliveries resume there as on POSIX (CAN-9910).
+ */
 export const DAEMON_BOTS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -243,34 +244,38 @@ function isDaemonBotsHost(): boolean {
   return platform !== null && DAEMON_BOTS_PLATFORMS[platform] === true;
 }
 
+/**
+ * A live daemon offered no owner claim (a desktop that only attached). It is
+ * no outage, so shared health never latches on it (CAN-9913): only Bot-mode
+ * approvals stay on main's fallback (CAN-10157 D0 R1 residual); the rest of
+ * B2 refuses, and the window answers in process as when latched before,
+ * without re-running owner settlement on each call. Cleared when the service
+ * is reached again or offers the claim; a re-probe sets it again while still
+ * unsupported.
+ */
 let ownerClaimUnsupported = false;
 
-function selectDaemonBotsRoute(): boolean {
-  return daemonBotsRouteUnselectedReason() === null;
+function daemonBotsUnserved(): boolean {
+  return ownerClaimUnsupported || getElectronDaemonHealth().isLatched();
 }
 
-type DaemonBotsUnavailableReason =
-  | 'not_daemon_host'
-  | 'owner_claim_unsupported'
-  | 'daemon_latched'
-  | 'daemon_unreachable'
-  | 'operation_not_served'
-  | 'gate_mirror_failed';
-
-function daemonBotsRouteUnselectedReason(): DaemonBotsUnavailableReason | null {
-  if (!isDaemonBotsHost()) return 'not_daemon_host';
-  if (ownerClaimUnsupported) return 'owner_claim_unsupported';
-  if (getElectronDaemonHealth().isLatched()) return 'daemon_latched';
-  return null;
+function selectDaemonBotsRoute(): boolean {
+  return isDaemonBotsHost() && !daemonBotsUnserved();
 }
 
 let routeLifetime = new AbortController();
+/**
+ * Active per-call Bot-effect admission assertions keyed by opaque UUID token,
+ * verified synchronously by `core-daemon` via `owner.bots.proposal.checkAdmission`
+ * at the daemon write boundary (before recording and before standing auto-apply).
+ */
 const activeProposalAdmissions = new Map<
   string,
   { readonly assertCurrent?: () => true; readonly signal?: AbortSignal }
 >();
 let instructionChangesSingleton: BotInstructionsChatChanges | null = null;
 
+/** Instructions changes the person asked for in a Bot's chat (CAN-8696). */
 export function getBotInstructionsChatChanges(): BotInstructionsChatChanges {
   return (instructionChangesSingleton ??= createBotInstructionsChatChanges({
     io: {
@@ -363,6 +368,8 @@ let queuedBotsGate: {
 let botsGateSyncQueue: Promise<boolean> = Promise.resolve(true);
 let stopLabsGateSync: (() => void) | null = null;
 
+// A new queue entry invalidates the previous acknowledgement immediately,
+// including an off/on cycle whose writes have not yet reached disk.
 export function isCurrentBotsGateGeneration(generation: string): boolean {
   return (
     stopLabsGateSync !== null &&
@@ -373,6 +380,7 @@ export function isCurrentBotsGateGeneration(generation: string): boolean {
   );
 }
 
+/** Join the registry mirror queue and open the live commit check before send. */
 export async function syncEffectiveBotsGateForDaemon(): Promise<
   string | false
 > {
@@ -444,6 +452,8 @@ async function syncBotsGateDisabledIfFileExists(): Promise<void> {
   ) {
     return;
   }
+  // If a `true` write is already queued/in-flight for this dataDir, immediately
+  // enqueue `false` behind it so the in-flight `true` write cannot land last.
   if (
     queuedBotsGate !== null &&
     queuedBotsGate.dataDir === dataDir &&
@@ -452,8 +462,13 @@ async function syncBotsGateDisabledIfFileExists(): Promise<void> {
     await syncBotsGateForDaemon(false);
     return;
   }
+  // Chain existence checks after any settled queue work so an in-flight write
+  // cannot overtake our stat check. Also write `enabled: false` when
+  // `choices.json` exists so a stale per-account choice cannot fail open in
+  // core-daemon when main has Bots disabled.
   await botsGateSyncQueue.catch(() => false);
   const effectivePath = join(dataDir, ...BOTS_EFFECTIVE_GATE_RELATIVE_PATH);
+  // Read only: core-runtime's Labs store writes choices.json (CAN-9905).
   const choicesPath = localLabsChoicesPath(dataDir);
   const [hasEffective, hasChoices] = await Promise.all([
     fileExists(effectivePath),
@@ -497,7 +512,9 @@ function ensureLabsGateSyncSubscribed(): void {
         disconnectSharedDaemonStream();
       }
     });
-  } catch {}
+  } catch {
+    // Unit tests or early startup may run without LabsExperimentsService initialized.
+  }
 }
 
 async function getPeerClient(): Promise<ElectronDaemonClient> {
@@ -576,6 +593,8 @@ function toPostSendWriteError(
 ): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   if (error instanceof CanopyClientError) {
+    // Preserve definite protocol refusals (e.g. revisionConflict, nameConflict)
+    // even if the daemon connection drops right after sending the refusal.
     if (isDefiniteRefusal(error.payload)) {
       return new CanopyOperationError(error.payload, error);
     }
@@ -607,11 +626,30 @@ function toPostSendWriteError(
   );
 }
 
+// ---------------------------------------------------------------------------
+// Shared Electron-main helpers for owner hostRequests & offline fallback
+// ---------------------------------------------------------------------------
+
 function logBotsWarn(message: string, error?: unknown): void {
   logMainProcessWarn(`[bots] ${message}`, error);
 }
 
 interface TaskResultChatStatePort {
+  turnOpeningAndReplies(input: {
+    projectId: string;
+    worktreeId: string;
+    chatId: string;
+    userMessageId: string;
+  }): Promise<{
+    opening: PersistedChatMessage;
+    replies: readonly PersistedChatMessage[];
+  } | null>;
+  consumeTranscript<T>(
+    scope: { projectId: string; worktreeId: string },
+    chatId: string,
+    includeStored: boolean,
+    consumer: (rows: AsyncIterable<PersistedChatMessage>) => Promise<T>,
+  ): Promise<T>;
   appendIdleChatDisplayMessage(
     scope: { projectId: string; worktreeId: string },
     chatId: string,
@@ -660,6 +698,14 @@ async function readMainChatArchived(
   );
 }
 
+function messageTextOf(message: PersistedChatMessage): string {
+  return message.blocks
+    .map((block) => (block.type === 'text' ? block.text : ''))
+    .filter((value) => value.length > 0)
+    .join('\n\n')
+    .trim();
+}
+
 async function resolveTaskResultSenderDisplay(
   task: TaskChatRef,
   source: ChatStorage,
@@ -681,7 +727,9 @@ async function resolveTaskResultSenderDisplay(
         fallback: 'Task',
       }).slice(0, 256);
     }
-  } catch {}
+  } catch {
+    /* Display only. */
+  }
   if (task.kind === 'bot') {
     return {
       sender: {
@@ -701,7 +749,9 @@ async function resolveTaskResultSenderDisplay(
     const workspace = await readWorkspaceIndexEntry(task.projectId);
     projectLabel = workspace?.name.trim().slice(0, 256) ?? '';
     if (workspace?.type === 'cowork') projectType = 'cowork';
-  } catch {}
+  } catch {
+    /* Display only. */
+  }
   return {
     sender: {
       kind: 'project',
@@ -713,6 +763,24 @@ async function resolveTaskResultSenderDisplay(
     chatTitle,
     projectLabel,
   };
+}
+
+async function readFullTaskResultReplyText(
+  source: ChatStorage,
+  replyId: string,
+): Promise<string> {
+  const chatState = await loadChatStateService();
+  const full = await chatState.consumeTranscript(
+    { projectId: source.projectId, worktreeId: source.worktreeId },
+    source.chatId,
+    true,
+    async (rows) => {
+      let found: PersistedChatMessage | null = null;
+      for await (const row of rows) if (row.id === replyId) found = row;
+      return found;
+    },
+  );
+  return full ? messageTextOf(full) : '';
 }
 
 async function appendTaskResultMessageInMain(input: {
@@ -761,6 +829,57 @@ let fallbackProposalStore: BotProposalStore | null = null;
 let botDeliveriesStartupUnlocked = false;
 let stopBotHealthListener: (() => void) | null = null;
 
+let fallbackDisposeInFlight: Promise<void> | null = null;
+
+/**
+ * Route reset and the daemonB2Owned latch drop main's CAN-10157 approvals
+ * cache (a reset or takeover never reuses its file path) and drain its queued
+ * notice flushes within 1.5 s, so the daemon re-sends none of them (CAN-9913).
+ */
+function disposeFallbackB2(): Promise<void> {
+  const approvals = fallbackApprovals;
+  fallbackApprovals = null;
+  if (approvals === null) {
+    return fallbackDisposeInFlight ?? Promise.resolve();
+  }
+  const previous = fallbackDisposeInFlight ?? Promise.resolve();
+  const drain = previous.then(async () => {
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled([
+          approvals.then((fallback) => fallback.notices.flush()),
+        ]),
+        new Promise<void>((resolve) => {
+          flushTimer = setTimeout(resolve, 1500);
+          flushTimer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (flushTimer !== undefined) clearTimeout(flushTimer);
+    }
+  });
+  const tracked = drain.finally(() => {
+    if (fallbackDisposeInFlight === tracked) {
+      fallbackDisposeInFlight = null;
+    }
+  });
+  fallbackDisposeInFlight = tracked;
+  return tracked;
+}
+
+async function latchDaemonB2Owned(): Promise<void> {
+  daemonB2Owned = true;
+  await disposeFallbackB2();
+}
+
+/**
+ * The Bot's saved record, or null when it is deleted: its record says so
+ * (CAN-9952). Throws when the registry shows no record. A failed read leaves
+ * only the default Bot, even after a reload that keeps the store `loaded`,
+ * so a missing record never proves the Bot is gone. A Bot purged after its
+ * retention reads the same way, and its brief stays owed until its deadline.
+ */
 async function savedBotForBrief(botId: string): Promise<BotRecord | null> {
   const { getBotRegistryStore, readBotRegistryLoadState } =
     await import('../bots/store-runtime');
@@ -776,26 +895,12 @@ async function savedBotForBrief(botId: string): Promise<BotRecord | null> {
   return record.deletedAt === null ? record : null;
 }
 
-async function briefChat(
-  brief: BotProposalBrief,
-): Promise<{ projectId: string; worktreeId: string; chatId: string } | null> {
-  const bot = await savedBotForBrief(brief.botId);
-  if (bot === null || bot.primaryChatId === null) return null;
-  return {
-    projectId: projectIdForBotId(bot.botId),
-    worktreeId: BOT_PRIMARY_SCOPE_ID,
-    chatId: bot.primaryChatId,
-  };
-}
-
-async function briefSaved(brief: BotProposalBrief): Promise<boolean> {
-  const chat = await briefChat(brief);
-  if (chat === null) return false;
-  const { agentSendHeld } =
-    await import('../agent-messaging/send-orchestration');
-  return agentSendHeld(chat, brief.ids);
-}
-
+/**
+ * CAN-9952: a new Bot's brief goes to its Primary chat as a bots.send_message
+ * from the proposing chat, under the proposal's fixed IDs, so its sender is
+ * that chat and a replay finds the first send's receipt. Deferred: the send
+ * path imports much of main.
+ */
 const BOT_PROPOSAL_BRIEFS: BotProposalBriefPort = {
   send: async (brief: BotProposalBrief) => {
     if (!isBotsExperimentEnabled())
@@ -831,10 +936,6 @@ const BOT_PROPOSAL_BRIEFS: BotProposalBriefPort = {
           const bot = await savedBotForBrief(brief.botId);
           if (bot !== null && bot.archive?.state !== 'archived') throw error;
         }
-        const { isPassingRefusal } =
-          await import('../agent-messaging/passing-refusals');
-        if (isPassingRefusal(error)) throw error;
-        if (await briefSaved(brief).catch(() => true)) throw error;
         logBotsWarn(`A new Bot's brief was refused (${error.code})`, error);
         return 'refused';
       }
@@ -842,24 +943,30 @@ const BOT_PROPOSAL_BRIEFS: BotProposalBriefPort = {
     }
   },
   held: async (brief: BotProposalBrief) => {
+    const { agentSendHeld } =
+      await import('../agent-messaging/send-orchestration');
     if (!isBotsExperimentEnabled())
       throw new Error('Bots are off; the brief cannot be checked.');
-    if (!(await briefSaved(brief))) return false;
-    const [chat, { unsentMainHostedPrompt }] = await Promise.all([
-      briefChat(brief),
-      import('../canopy-runtime/daemon-chat-provider-event-route'),
-    ]);
-    const kept =
-      chat &&
-      unsentMainHostedPrompt({
-        ...chat,
-        userMessageId: brief.ids.userMessageId,
-      });
-    if (kept) throw kept;
-    return false;
+    const bot = await savedBotForBrief(brief.botId);
+    if (bot === null || bot.primaryChatId === null) return false;
+    return agentSendHeld(
+      {
+        projectId: projectIdForBotId(bot.botId),
+        worktreeId: BOT_PRIMARY_SCOPE_ID,
+        chatId: bot.primaryChatId,
+      },
+      brief.ids,
+    );
   },
 };
 
+/**
+ * CAN-9953: this process's handle on the proposal store's files, for the
+ * undo of routine changes: routines live in Electron main. The daemon's
+ * store and this one take the same file lock. CAN-9910: main writes only
+ * the routine undo through it (bot-change-undo.json); the Always allow
+ * switch in Settings and bot-proposals.json are the daemon's.
+ */
 export function getFallbackBotProposalStore(): BotProposalStore {
   return (fallbackProposalStore ??= createBotProposalStore({
     filePath: getBotProposalsFilePath(),
@@ -869,9 +976,23 @@ export function getFallbackBotProposalStore(): BotProposalStore {
   }));
 }
 
+// ---------------------------------------------------------------------------
+// Owner host-request handler for `owner.bots.*` (scope `core:bots`)
+// ---------------------------------------------------------------------------
+
+/**
+ * CAN-9953: how long main holds the routines for a daemon's save. The daemon
+ * hands nothing over in the last five seconds, and one that died is not
+ * waited for.
+ */
 const PLAIN_ROUTINES_HOLD_MS = 15_000;
 const plainRoutineHolds = new Map<string, () => void>();
 
+/**
+ * The daemon's `owner.bots.proposal.plainRoutines`: `hold` keeps the routines'
+ * queue until `release` names the same hold or the limit passes. False, with
+ * nothing held, when the Bot runs an elevated routine.
+ */
 export async function answerPlainRoutines(
   request: { botId: BotId; holdId: string; op: 'hold' | 'release' },
   limitMs = PLAIN_ROUTINES_HOLD_MS,
@@ -881,6 +1002,7 @@ export async function answerPlainRoutines(
     plainRoutineHolds.get(holdId)?.();
     return false;
   }
+  // Before the first wait, so a release never arrives unknown.
   const released = new Promise<void>((resolve) => {
     plainRoutineHolds.set(holdId, resolve);
   });
@@ -913,11 +1035,17 @@ interface ArchiveStopsEntry {
   readonly botId: BotId;
   readonly controller: AbortController;
   readonly stops: readonly BotActivityStop[];
+  /** Stops core-daemon already committed or rolled back. */
   readonly settled: Set<number>;
   timer?: ReturnType<typeof setTimeout>;
+  /** Registry reads that failed while settling. */
   misses: number;
 }
 
+// The activity stops core-daemon opened for each Bot's archive (`begin`).
+// After `end` they are kept briefly, so channel-racing rollbacks still find
+// them. Stops the daemon left open, because it went away mid-archive or never
+// sent `end`, are settled here from the Bot's saved state.
 const archiveStops = new Map<string, ArchiveStopsEntry>();
 const ARCHIVE_STOPS_POST_END_TTL_MS = 60_000;
 const ARCHIVE_STOPS_MAX_TTL_MS = 300_000;
@@ -929,6 +1057,13 @@ function settleArchiveStopsLater(entry: ArchiveStopsEntry, ms: number): void {
   entry.timer.unref?.();
 }
 
+/**
+ * Settles the stops core-daemon left open. A Bot whose saved record is
+ * archived or deleted keeps its stops (commit); any other Bot is active again
+ * after the daemon's startup recovery, so its queued messages are released and
+ * its schedules turned back on (rollback, last stop first). An unreadable
+ * registry retries later and never guesses.
+ */
 async function settleArchiveStops(entry: ArchiveStopsEntry): Promise<void> {
   if (archiveStops.get(entry.botId) === entry) archiveStops.delete(entry.botId);
   if (entry.timer !== undefined) clearTimeout(entry.timer);
@@ -966,6 +1101,7 @@ async function settleArchiveStops(entry: ArchiveStopsEntry): Promise<void> {
   }
 }
 
+/** core-daemon's owner connection dropped: settle every archive it left open. */
 function settleAllArchiveStops(): void {
   for (const entry of [...archiveStops.values()])
     void settleArchiveStops(entry);
@@ -994,44 +1130,6 @@ function ownerOk(
 const BOTS_DISABLED_OWNER_MESSAGE =
   'Bots are unavailable while the experiment is off.';
 const OWNER_REQUEST_CANCELLED_MESSAGE = 'Desktop owner request was cancelled.';
-
-const botsOffFor = (projectId: string): boolean =>
-  projectId !== APP_ADVISOR_PROJECT_ID && !isBotsExperimentEnabled();
-
-export interface DaemonBotTurnOwner {
-  readonly context: (
-    turn: BotTurnContextRequest,
-  ) => Promise<BotTurnContext | BotTurnRefusal>;
-  readonly join: (
-    turn: BotTurnJoinRequest,
-  ) => Promise<{ joinKey: string | null }>;
-  readonly session: (chat: {
-    readonly projectId: string;
-    readonly chatId: string;
-    readonly providerSessionId: string;
-  }) => Promise<void>;
-  readonly checkTool: (
-    request: Extract<
-      WorkerPipelineOwnerRequest,
-      { readonly action: 'owner.bots.turnToolCheck' }
-    >,
-  ) => Promise<string | null>;
-  readonly checkHarness: (
-    request: Extract<
-      WorkerPipelineOwnerRequest,
-      { readonly action: 'owner.bots.turnHarnessCheck' }
-    >,
-  ) => Promise<string | null>;
-}
-
-let botTurnOwner: DaemonBotTurnOwner | undefined;
-
-export function provideDaemonBotTurnOwner(owner: DaemonBotTurnOwner): void {
-  botTurnOwner = owner;
-}
-
-const BOT_TURNS_NOT_READY_MESSAGE =
-  'The app is still starting, so it cannot help this Bot yet.';
 
 const botOwnerHandler = async (
   envelope: WorkerPipelineHostRequest,
@@ -1072,68 +1170,6 @@ const botOwnerHandler = async (
         await provisionBotPrimary(req.botId);
         return ownerOk({ kind: 'bots.provisionPrimary' });
       }
-      case 'owner.bots.approvalsChanged':
-        emitBotApprovalsChanged(req.chat);
-        return ownerOk({ kind: 'bots.approvalsChanged' });
-      case 'owner.bots.turnSession': {
-        if (!botTurnOwner) return ownerFailure(BOT_TURNS_NOT_READY_MESSAGE);
-        await botTurnOwner.session({
-          projectId: req.chat.projectId,
-          chatId: req.chat.chatId,
-          providerSessionId: req.providerSessionId,
-        });
-        return ownerOk({ kind: 'bots.turnSession' });
-      }
-      case 'owner.bots.workChanged': {
-        const { applyDaemonBotWorkNotice } =
-          await import('../bots/daemon-work-notice');
-        applyDaemonBotWorkNotice(req.botId, req.change);
-        return ownerOk({ kind: 'bots.workChanged' });
-      }
-      case 'owner.bots.turnToolCheck': {
-        if (!botTurnOwner) return ownerFailure(BOT_TURNS_NOT_READY_MESSAGE);
-        const refusal = await botTurnOwner.checkTool(req);
-        if (requestSignal.aborted)
-          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
-        return ownerOk({ kind: 'bots.turnToolCheck', refusal });
-      }
-      case 'owner.bots.turnHarnessCheck': {
-        if (!botTurnOwner) return ownerFailure(BOT_TURNS_NOT_READY_MESSAGE);
-        const refusal = await botTurnOwner.checkHarness(req);
-        if (requestSignal.aborted)
-          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
-        return ownerOk({ kind: 'bots.turnHarnessCheck', refusal });
-      }
-      case 'owner.bots.outsideAgentTurn': {
-        const { answerOutsideAgentTurn } =
-          await import('../canopy-runtime/outside-agent-sends');
-        if (requestSignal.aborted)
-          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
-        return ownerOk({
-          kind: 'bots.outsideAgentTurn',
-          ...answerOutsideAgentTurn(req),
-        });
-      }
-      case 'owner.bots.toolFacts': {
-        if (botsOffFor(req.chat.projectId))
-          return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
-        const { readBotToolFacts } = await import('../bots/tool-mode-facts');
-        const facts = await readBotToolFacts(req.chat, req.turn);
-        if (requestSignal.aborted)
-          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
-        return ownerOk({ kind: 'bots.toolFacts', facts });
-      }
-      case 'owner.bots.turnContext': {
-        if (botsOffFor(req.turn.chat.projectId))
-          return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
-        if (!botTurnOwner) return ownerFailure(BOT_TURNS_NOT_READY_MESSAGE);
-        const context = await ('joins' in req.turn
-          ? botTurnOwner.join(req.turn)
-          : botTurnOwner.context(req.turn));
-        if (requestSignal.aborted)
-          return ownerFailure(OWNER_REQUEST_CANCELLED_MESSAGE);
-        return ownerOk({ kind: 'bots.turnContext', context });
-      }
       case 'owner.bots.readPrimary': {
         if (!isBotsExperimentEnabled())
           return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
@@ -1153,31 +1189,12 @@ const botOwnerHandler = async (
       case 'owner.bots.deliverWatcherMessage': {
         if (!isBotsExperimentEnabled())
           return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
-        if (
-          (req.message.watcherFired?.kind === BOT_DECISION_WATCHER_KIND &&
-            !isBotDecisionsEnabled()) ||
-          (req.message.watcherFired?.kind === BOT_CHECK_IN_WATCHER_KIND &&
-            (await isCheckInHeldByEgress(req.message)))
-        )
-          return ownerOk({
-            kind: 'bots.deliverWatcherMessage',
-            outcome: 'parent_gone',
-          });
         const { deliverGeneratedWatcherMessageToChat } =
           await import('../services/watcher-chat-delivery');
-        let outcome;
-        try {
-          outcome = await deliverGeneratedWatcherMessageToChat(req.message, {
-            canDeliver: isBotsExperimentEnabled,
-          });
-        } catch (error) {
-          const { heldWatcherOwnerFailure } =
-            await import('../app-advisor/hosted-bot-watcher');
-          const held = heldWatcherOwnerFailure(error);
-          if (held) return { result: held };
-          throw error;
-        }
-        recordDeliveredCheckIn(req.message, outcome);
+        const outcome = await deliverGeneratedWatcherMessageToChat(
+          req.message,
+          { canDeliver: isBotsExperimentEnabled },
+        );
         return ownerOk({ kind: 'bots.deliverWatcherMessage', outcome });
       }
       case 'owner.bots.proposerProjects': {
@@ -1186,15 +1203,9 @@ const botOwnerHandler = async (
         const projects = await readProposerAuthorizedProjects(req.proposer);
         return ownerOk({ kind: 'bots.proposerProjects', projects });
       }
-      case 'owner.bots.chatTurn.check': {
-        if (!isBotsExperimentEnabled())
-          return ownerOk({ kind: 'bots.chatTurn.check', access: 'unknown' });
-        const { botChatTurnAccess } =
-          await import('../bots/bot-chat-turn-access');
-        const access = await botChatTurnAccess(req.chat);
-        return ownerOk({ kind: 'bots.chatTurn.check', access });
-      }
       case 'owner.bots.sharedUpdates.seen': {
+        // Rule R3 (CAN-9910 B4a): main's checker holds what this computer
+        // read from the share; null while Bots is off or nothing was read.
         const { getMainSharedBotUpdateChecker } =
           await import('../bots/share/main-bot-update');
         const seen = await getMainSharedBotUpdateChecker().seen(
@@ -1206,6 +1217,9 @@ const botOwnerHandler = async (
           installedContentHash: seen?.installedContentHash ?? null,
         });
       }
+      // CAN-9910 B4b: Review needs the share's document and the copy's own
+      // files, so main makes it; core-daemon records what it read. With
+      // Bots off, the review says so and reads nothing.
       case 'owner.bots.sharedUpdates.review': {
         const { reviewSharedBotUpdateForDaemon } =
           await import('../bots/share/main-bot-update');
@@ -1419,6 +1433,8 @@ const botOwnerHandler = async (
             return ownerFailure('Unsupported workflow routine request.');
         }
       }
+      // The owner cloud transport (CAN-9910 B4b): main keeps the cloud
+      // credential and reads the share for core-daemon's update check.
       case 'owner.bots.share.account': {
         if (!isBotsExperimentEnabled())
           return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
@@ -1482,40 +1498,6 @@ const botOwnerHandler = async (
                     : null,
                 },
         });
-      }
-      case 'owner.bots.browserProfile.read': {
-        if (!isBotsExperimentEnabled())
-          return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
-        const { readNamedBrowserProfileForBot } =
-          await import('../browser/bot-browser-profile-setting');
-        return ownerOk({
-          kind: 'bots.browserProfile.read',
-          profile: await readNamedBrowserProfileForBot(req.profileId),
-        });
-      }
-      case 'owner.bots.browserProfile.create': {
-        if (!isBotsExperimentEnabled())
-          return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
-        const { browserProfileCreateRefusal, createNamedBrowserProfileForBot } =
-          await import('../browser/bot-browser-profile-setting');
-        try {
-          return ownerOk({
-            kind: 'bots.browserProfile.create',
-            profile: await createNamedBrowserProfileForBot(
-              req.operationId,
-              req.displayName,
-            ),
-            refused: null,
-          });
-        } catch (error) {
-          const refused = browserProfileCreateRefusal(error);
-          if (refused === null) throw error;
-          return ownerOk({
-            kind: 'bots.browserProfile.create',
-            profile: null,
-            refused,
-          });
-        }
       }
       case 'owner.bots.wakeCheck.write': {
         const { getAutomationsService } =
@@ -1584,13 +1566,55 @@ const botOwnerHandler = async (
         if (!isBotsExperimentEnabled()) {
           return ownerOk({ kind: 'bots.taskResult.readTurn', turn: null });
         }
-        throw chatStateConstructionRefusal();
+        const chatState = await loadChatStateService();
+        const turn = await chatState.turnOpeningAndReplies({
+          projectId: req.source.projectId,
+          worktreeId: req.source.worktreeId,
+          chatId: req.source.chatId,
+          userMessageId: req.userMessageId,
+        });
+        if (turn === null) {
+          return ownerOk({ kind: 'bots.taskResult.readTurn', turn: null });
+        }
+        const agentSent = turn.opening.agentSent;
+        const sender =
+          agentSent && !('kind' in agentSent) ? agentSent.sender : null;
+        const openingBotSender =
+          sender && sender.kind === 'bot' && isBotId(sender.botId)
+            ? {
+                botId: sender.botId,
+                taskId: sender.taskId,
+                chatId: sender.chatId,
+              }
+            : null;
+        return ownerOk({
+          kind: 'bots.taskResult.readTurn',
+          turn: {
+            openingBotSender,
+            replies: turn.replies.map((reply) => ({
+              id: reply.id,
+              role: reply.role,
+              ...(reply.parentToolUseId
+                ? { parentToolUseId: reply.parentToolUseId }
+                : {}),
+              ...(reply.parentBlockId
+                ? { parentBlockId: reply.parentBlockId }
+                : {}),
+              ...(reply.silent !== undefined ? { silent: reply.silent } : {}),
+              text: messageTextOf(reply),
+              hasStoredText: reply.blocks.some(
+                (block) => block.type === 'text' && block.textRef !== undefined,
+              ),
+            })),
+          },
+        });
       }
       case 'owner.bots.taskResult.readReplyText': {
         if (!isBotsExperimentEnabled()) {
           return ownerOk({ kind: 'bots.taskResult.readReplyText', text: '' });
         }
-        throw chatStateConstructionRefusal();
+        const text = await readFullTaskResultReplyText(req.source, req.replyId);
+        return ownerOk({ kind: 'bots.taskResult.readReplyText', text });
       }
       case 'owner.bots.taskResult.append': {
         if (!isBotsExperimentEnabled()) {
@@ -1804,6 +1828,7 @@ const botOwnerHandler = async (
         if (req.step === 'begin') {
           if (!isBotsExperimentEnabled())
             return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
+          // A new attempt replaces one the daemon abandoned: settle it first.
           const previous = archiveStops.get(req.botId);
           if (previous) await settleArchiveStops(previous);
           const { beginBotActivityStops } =
@@ -1831,6 +1856,7 @@ const botOwnerHandler = async (
         if (req.step === 'end') {
           if (entry) {
             entry.controller.abort();
+            // Keep briefly so channel-racing rollbacks can still find their stops.
             settleArchiveStopsLater(entry, ARCHIVE_STOPS_POST_END_TTL_MS);
           }
           return done();
@@ -1839,6 +1865,7 @@ const botOwnerHandler = async (
         if (req.step === 'commit' || req.step === 'rollback')
           entry?.settled.add(req.index);
         if (req.step === 'rollback') {
+          // `end` may have released the stops already: nothing to roll back.
           await stop?.rollback();
           return done();
         }
@@ -1847,6 +1874,9 @@ const botOwnerHandler = async (
         await (req.step === 'stop' ? stop.stop() : stop.commit());
         return done();
       }
+      // core-daemon's deletion owner reaches main's chats, Tasks, schedules,
+      // archive and files through the host the in-process owner uses, on the
+      // Bot's own project only.
       case 'owner.bots.delete.host': {
         if (!isBotsExperimentEnabled())
           return ownerFailure(BOTS_DISABLED_OWNER_MESSAGE);
@@ -1887,6 +1917,7 @@ const botOwnerHandler = async (
           case 'removeBotFiles':
             await host.removeBotFiles(req.botId);
             return done();
+          // CAN-9594: the Bot's share, in the share IPC's per-Bot queue.
           case 'takeDeleteAcceptance':
             return done(await host.share.takeDeleteAcceptance(req.botId));
           case 'stopForDelete': {
@@ -1905,6 +1936,7 @@ const botOwnerHandler = async (
                 : {
                     ok: false,
                     reason: stopped.reason,
+                    // Within the answer's bound; never empty.
                     message:
                       stopped.message.slice(0, 2_000) ||
                       'Sharing couldn’t be stopped.',
@@ -2017,6 +2049,8 @@ const botOwnerHandler = async (
                 refusal = 'task_busy';
                 throw new Error(refusal);
               }
+              // `readOnly: true` stat-reloads `bots.json` from disk under the
+              // store serializer so main never checks a stale snapshot.
               const { record } = await readBotRegistryLoadState(
                 getBotRegistryStore(),
                 req.botId,
@@ -2059,62 +2093,61 @@ const botOwnerHandler = async (
   }
 };
 
-async function openOwnerSettlement(): Promise<void> {
-  await getOwnerClient().catch(() => undefined);
+async function openOwnerSettlementAndLatchB2(): Promise<void> {
+  try {
+    const client = await getOwnerClient();
+    if (client.manifest.has('operations', 'core.bots.monitors.notify')) {
+      // Latch before owner settlement so a later outage never opens main's
+      // bot-approvals.json writer (CAN-10157 D0 R1 residual).
+      await latchDaemonB2Owned();
+    }
+  } catch {
+    // Manifest probe is best-effort; owner settlement and first B2 call also latch.
+  }
   await ensureDaemonPipelineOwnerSettlement();
 }
 
-function settleOwner(): void {
-  void openOwnerSettlement().catch((error: unknown) => {
+/**
+ * Opens owner settlement. An outage before the send is noted: an owner claim
+ * the live daemon doesn't offer sets the Bots flag, never shared health; an
+ * unreachable owner latches it. Owed approval notices then flush on main's
+ * fallback (CAN-10157 D0 R1 residual) while the daemon doesn't own B2.
+ */
+function settleOwnerOrResumeFallback(): void {
+  void openOwnerSettlementAndLatchB2().catch((error: unknown) => {
     if (isPreSendDaemonUnavailable(error)) notePreSendFallback(error);
+    if (canUseFallbackB2()) void flushFallbackBotApprovalNotices();
   });
 }
 
 function startBotOwnerDeliveryConnection(): void {
   if (!isBotsExperimentEnabled() || !botDeliveriesStartupUnlocked) return;
-  if (selectDaemonBotsRoute()) settleOwner();
+  if (selectDaemonBotsRoute()) {
+    // CAN-9910 S-B: owed notices and task results are core-daemon's alone;
+    // the owner settlement lets it resume them.
+    settleOwnerOrResumeFallback();
+  } else if (canUseFallbackB2()) {
+    // Named residual (CAN-10157 D0 R1): owed approval notices only.
+    void flushFallbackBotApprovalNotices();
+  }
 }
 
+/**
+ * Releases background Bot notice flushing and owed task-result delivery once
+ * Electron main has finished workspace migrations and interrupted-work recovery
+ * (`notifyStartupUnlocked()`).
+ */
 export function notifyBotDeliveriesStartupUnlocked(): void {
   if (botDeliveriesStartupUnlocked) return;
   botDeliveriesStartupUnlocked = true;
   startBotOwnerDeliveryConnection();
 }
 
-async function isCheckInHeldByEgress(message: {
-  readonly projectId: string;
-  readonly worktreeId: string;
-  readonly chatId: string;
-}): Promise<boolean> {
-  const { readTabHoldsEgress } = await import('../bots/bot-mode-origins');
-  return readTabHoldsEgress({
-    projectId: message.projectId,
-    worktreeId: message.worktreeId,
-    chatId: message.chatId,
-  });
-}
-
-const CHECK_IN_RECORDED_DELAY_MS = 2_000;
-
-function recordDeliveredCheckIn(
-  message: {
-    readonly projectId: string;
-    readonly text: string;
-    readonly watcherFired?: { readonly kind: string };
-  },
-  outcome: string,
-): void {
-  if (message.watcherFired?.kind !== BOT_CHECK_IN_WATCHER_KIND) return;
-  if (outcome !== 'submitted' && outcome !== 'already_delivered') return;
-  setTimeout(notifyBotWorkWritten, CHECK_IN_RECORDED_DELAY_MS).unref();
-  if (outcome !== 'submitted') return;
-  const botId = botIdForProjectId(message.projectId);
-  if (botId === null) return;
-  recordBotCheckInSend(botId, checkInDueCount(message));
-}
-
-export const daemonBotOwnerHandlerForTests = botOwnerHandler;
-
+/**
+ * Registers Electron main's handler for `core:bots` owner requests
+ * (`owner.bots.*`) on the shared daemon owner channel.
+ * Idempotent and safe to call at startup or before the first daemon Bot write.
+ */
 export function registerDaemonBotOwnerHandler(): void {
   ensureLabsGateSyncSubscribed();
   if (isBotsExperimentEnabled()) {
@@ -2132,11 +2165,14 @@ export function registerDaemonBotOwnerHandler(): void {
   stopBotHealthListener ??= getElectronDaemonHealth().onStatusChanged(
     (status) => {
       if (!isBotsExperimentEnabled() || !botDeliveriesStartupUnlocked) return;
-      if (status.state !== 'ok') return;
-      ownerClaimUnsupported = false;
-      if (!selectDaemonBotsRoute()) return;
-      settleOwner();
-      for (const resume of [...pendingWorkReads]) resume();
+      if (status.state === 'ok') ownerClaimUnsupported = false;
+      if (status.state === 'ok' && selectDaemonBotsRoute()) {
+        // Probe the owner manifest before latching single-writer ownership so
+        // an older daemon without B2 operations does not disable fallback.
+        settleOwnerOrResumeFallback();
+      } else if (canUseFallbackB2()) {
+        void flushFallbackBotApprovalNotices();
+      }
     },
   );
   if (botDeliveriesStartupUnlocked) {
@@ -2144,9 +2180,14 @@ export function registerDaemonBotOwnerHandler(): void {
   }
 }
 
+/**
+ * Tears down the daemon Bots route during app shutdown: aborts route lifetime,
+ * closes the shared `core.bots.events` stream and reconnect timer, detaches the
+ * Labs snapshot and health listeners, and unregisters the `core:bots` owner
+ * handler.
+ */
 export function disposeDaemonBotsRoute(): Promise<void> {
   routeLifetime.abort();
-  for (const resume of [...pendingWorkReads]) resume();
   botEventListeners.clear();
   stopSharedBotEvents();
   stopLabsGateSync?.();
@@ -2160,7 +2201,7 @@ export function disposeDaemonBotsRoute(): Promise<void> {
     stopOwnerClosedListener = null;
     botOwnerHandlerRegistered = false;
   }
-  return Promise.resolve();
+  return disposeFallbackB2();
 }
 
 async function getReadyOwnerClient(): Promise<ElectronDaemonOwnerClient> {
@@ -2174,6 +2215,10 @@ const OWNER_ACQUIRERS: ReadonlySet<unknown> = new Set([
   getReadyOwnerClient,
 ]);
 
+// ---------------------------------------------------------------------------
+// 10 B1 daemon-routed operations
+// ---------------------------------------------------------------------------
+
 interface DaemonBotsClientShape {
   readonly signal: AbortSignal;
   readonly manifest: {
@@ -2182,12 +2227,14 @@ interface DaemonBotsClientShape {
   };
 }
 
+/** The client's connection dropped while the route lives; noted if so. */
 function lostConnection(client: DaemonBotsClientShape): boolean {
   if (!client.signal.aborted || routeLifetime.signal.aborted) return false;
   getElectronDaemonHealth().noteFallback('bots', 'connection_lost');
   return true;
 }
 
+/** Whether `error` of a call on `client` is a daemon outage; noted if so. */
 function noteDaemonOutage(
   client: DaemonBotsClientShape,
   error: unknown,
@@ -2198,17 +2245,34 @@ function noteDaemonOutage(
   return true;
 }
 
-export function botsDaemonUnavailable(): Promise<never> {
+/**
+ * A daemon outage before the send (CAN-9913, Ruling 17:00 Dec 11 option (b)):
+ * a typed refusal, so this computer's own window never reads or writes the
+ * Bot registry in process. Nothing was sent, so it is retried as a new
+ * request (`never`, as the gate mirror's refusal): the runtime answers a
+ * keyed `same_request` as possibly written. The outage is still noted, so
+ * the background service warning and its Try again show.
+ */
+function botsDaemonUnavailable(): Promise<never> {
   return Promise.reject(
     botsStorageUnavailable('Bots isn’t available right now. Try again.'),
   );
 }
 
+/**
+ * Opens the daemon client for `operation`: `true` answers in process (an
+ * unknown host, a daemon that doesn't serve it, or a live daemon that offers
+ * no owner claim, as on a desktop that only attached), `false` is an outage
+ * before the send. While that claim is flagged unsupported, an owner call
+ * first probes the owner session alone: settlement runs again only once the
+ * claim is offered, and an unreachable owner still refuses.
+ */
 async function openDaemonBotsClient<Client extends DaemonBotsClientShape>(
   acquireClient: () => Promise<Client>,
   operation: string,
-): Promise<Client | null> {
-  if (!isDaemonBotsHost() || getElectronDaemonHealth().isLatched()) return null;
+): Promise<Client | boolean> {
+  if (!isDaemonBotsHost()) return true;
+  if (getElectronDaemonHealth().isLatched()) return false;
   ensureLabsGateSyncSubscribed();
   let client: Client;
   try {
@@ -2220,20 +2284,29 @@ async function openDaemonBotsClient<Client extends DaemonBotsClientShape>(
   } catch (error) {
     if (!isPreSendDaemonUnavailable(error)) throw toOperationError(error);
     notePreSendFallback(error);
-    return null;
+    // Attach tags that live daemon start_failed; it is no outage.
+    return isDaemonOwnerClaimUnsupported(error);
   }
-  return client.manifest.has('operations', operation) ? client : null;
+  return client.manifest.has('operations', operation) ? client : true;
 }
 
+/**
+ * A read over core-daemon. An outage refuses when `failClosed` (this
+ * computer's own window, CAN-9913); any other caller, such as Remote
+ * Control, reads in process as before.
+ */
 async function runDaemonRead<Client extends DaemonBotsClientShape, Result>(
   acquireClient: () => Promise<Client>,
   operation: string,
   invoke: (client: Client) => Promise<Result>,
-  onUnavailable: () => Promise<Result> = botsDaemonUnavailable,
+  inProcess: () => Promise<Result>,
+  failClosed: boolean,
 ): Promise<Result> {
+  const onUnavailable = failClosed ? botsDaemonUnavailable : inProcess;
   const client = await openDaemonBotsClient(acquireClient, operation);
+  if (client === true) return inProcess();
   if (
-    client === null ||
+    client === false ||
     !(await syncBotsGateForDaemon(isBotsExperimentEnabled()))
   )
     return onUnavailable();
@@ -2263,8 +2336,15 @@ function botsGateMirrorFailed(): CanopyOperationError {
   );
 }
 
+/**
+ * Mirrors main's live Labs gate into `bots-effective.json` before a daemon
+ * write, so the daemon never decides on a stale gate. A failed mirror is
+ * retried once, then refused before anything is sent: the daemon stays the
+ * Bot registry's one writer, and the person retries the change.
+ */
 async function requireBotsGateMirroredForWrite(): Promise<void> {
   if (await syncBotsGateForDaemon(isBotsExperimentEnabled())) return;
+  // One retry, after a short pause for a transient disk or lock hiccup.
   await new Promise<void>((resolve) => {
     setTimeout(resolve, BOTS_GATE_MIRROR_RETRY_MS);
   });
@@ -2272,11 +2352,19 @@ async function requireBotsGateMirroredForWrite(): Promise<void> {
   throw botsGateMirrorFailed();
 }
 
+/**
+ * A write over core-daemon. Every caller is this computer's own window, so
+ * an outage before the send answers `onUnavailable`, a typed refusal by
+ * default (CAN-9913): main never writes the Bot registry in process then.
+ * A sent write never falls back.
+ */
 async function runDaemonWrite<Client extends DaemonBotsClientShape, Result>(
   acquireClient: () => Promise<Client>,
   operation: string,
   keyed: boolean,
   invoke: (client: Client) => Promise<Result>,
+  inProcess: () => Promise<Result>,
+  /** `null`: a write no listener needs to hear about. */
   onSuccessEvent:
     | BotEventsItem
     | ((result: Result) => BotEventsItem | null)
@@ -2284,7 +2372,10 @@ async function runDaemonWrite<Client extends DaemonBotsClientShape, Result>(
   onUnavailable: () => Promise<Result> = botsDaemonUnavailable,
 ): Promise<Result> {
   const client = await openDaemonBotsClient(acquireClient, operation);
-  if (client === null) return onUnavailable();
+  if (client === true) return inProcess();
+  if (client === false) return onUnavailable();
+  // A failed mirror of the Labs gate never falls back in process: that made
+  // Electron main a Bot registry writer again on a disk hiccup (#12844 audit).
   await requireBotsGateMirroredForWrite();
   if (lostConnection(client)) return onUnavailable();
   let result: Result;
@@ -2315,20 +2406,36 @@ function instructionCallOptions(
     : { signal, metadata: { idempotencyKey } };
 }
 
-export function listBotsInDaemon(): Promise<BotListResult> {
-  return runDaemonRead(getPeerClient, 'core.bots.list', (client) =>
-    client.query('core.bots.list', {}),
+export function listBotsInDaemon(
+  inProcess: () => Promise<BotListResult>,
+  failClosed: boolean,
+): Promise<BotListResult> {
+  return runDaemonRead(
+    getPeerClient,
+    'core.bots.list',
+    (client) => client.query('core.bots.list', {}),
+    inProcess,
+    failClosed,
   );
 }
 
-export function getBotInDaemon(params: BotGetParams): Promise<BotResult> {
-  return runDaemonRead(getPeerClient, 'core.bots.get', (client) =>
-    client.query('core.bots.get', params),
+export function getBotInDaemon(
+  params: BotGetParams,
+  inProcess: () => Promise<BotResult>,
+  failClosed: boolean,
+): Promise<BotResult> {
+  return runDaemonRead(
+    getPeerClient,
+    'core.bots.get',
+    (client) => client.query('core.bots.get', params),
+    inProcess,
+    failClosed,
   );
 }
 
 export function updateBotPlacementInDaemon(
   params: BotPlacementUpdateParams,
+  inProcess: () => Promise<BotResult>,
   idempotencyKey?: string,
 ): Promise<BotResult> {
   return runDaemonWrite(
@@ -2341,12 +2448,14 @@ export function updateBotPlacementInDaemon(
         params,
         instructionCallOptions(client.signal, idempotencyKey),
       ),
+    inProcess,
     { kind: 'registry_changed' },
   );
 }
 
 export function setBotPlacementPinsInDaemon(
   params: BotPlacementPinsSetParams,
+  inProcess: () => Promise<BotResult>,
   idempotencyKey?: string,
 ): Promise<BotResult> {
   return runDaemonWrite(
@@ -2359,10 +2468,15 @@ export function setBotPlacementPinsInDaemon(
         params,
         instructionCallOptions(client.signal, idempotencyKey),
       ),
+    inProcess,
     { kind: 'registry_changed' },
   );
 }
 
+/**
+ * CAN-10681: another build's daemon refuses `ownerScope` as an unknown key;
+ * it gets the Bot without one, which the read-time inference then decides.
+ */
 function storesOwnerScope(client: DaemonBotsClientShape): boolean {
   return (
     client.manifest.schemaRevisions?.get('core.bots.create') ===
@@ -2378,6 +2492,7 @@ function withoutOwnerScope(params: BotCreateParams): BotCreateParams {
 
 export function createBotInDaemon(
   params: BotCreateParams,
+  inProcess: () => Promise<BotResult>,
   idempotencyKey?: string,
 ): Promise<BotResult> {
   return runDaemonWrite(
@@ -2390,12 +2505,14 @@ export function createBotInDaemon(
         storesOwnerScope(client) ? params : withoutOwnerScope(params),
         instructionCallOptions(client.signal, idempotencyKey),
       ),
+    inProcess,
     { kind: 'registry_changed' },
   );
 }
 
 export function updateBotInDaemon(
   params: BotUpdateParams,
+  inProcess: () => Promise<BotResult>,
   idempotencyKey?: string,
 ): Promise<BotResult> {
   return runDaemonWrite(
@@ -2408,12 +2525,14 @@ export function updateBotInDaemon(
         params,
         instructionCallOptions(client.signal, idempotencyKey),
       ),
+    inProcess,
     { kind: 'registry_changed' },
   );
 }
 
 export function setBotPinsInDaemon(
   params: BotSetPinsParams,
+  inProcess: () => Promise<BotResult>,
   idempotencyKey?: string,
 ): Promise<BotResult> {
   return runDaemonWrite(
@@ -2426,45 +2545,49 @@ export function setBotPinsInDaemon(
         params,
         instructionCallOptions(client.signal, idempotencyKey),
       ),
+    inProcess,
     { kind: 'registry_changed' },
-  );
-}
-
-export function getBotModeInDaemon(botId: BotId): Promise<RemoteBotMode> {
-  return runDaemonRead(getOwnerClient, 'core.bots.mode.get', (client) =>
-    client.query('core.bots.mode.get', { botId }),
   );
 }
 
 export function getBotSettingsInDaemon(
   params: BotSettingsGetParams,
+  inProcess: () => Promise<BotSettingsGetResult>,
 ): Promise<BotSettingsGetResult> {
-  return runDaemonRead(getOwnerClient, 'core.bots.settings.get', (client) =>
-    client.query('core.bots.settings.get', params),
+  return runDaemonRead(
+    getOwnerClient,
+    'core.bots.settings.get',
+    (client) => client.query('core.bots.settings.get', params),
+    inProcess,
+    true,
   );
 }
 
 export function getBotTriggersInDaemon(
   params: BotTriggersGetParams,
+  inProcess: () => Promise<BotTriggersGetResult>,
 ): Promise<BotTriggersGetResult> {
-  return runDaemonRead(getOwnerClient, 'core.bots.triggers.get', (client) =>
-    client.query('core.bots.triggers.get', params),
-  );
-}
-
-export function getBotBrowserProfileInDaemon(
-  params: BotBrowserProfileGetParams,
-): Promise<BotBrowserProfileGetResult> {
   return runDaemonRead(
     getOwnerClient,
-    'core.bots.browserProfile.get',
-    (client) => client.query('core.bots.browserProfile.get', params),
+    'core.bots.triggers.get',
+    (client) => client.query('core.bots.triggers.get', params),
+    inProcess,
+    true,
   );
 }
 
 export function saveBotSettingsInDaemon(
   params: BotSettingsSaveParams,
+  inProcess: () => Promise<BotSettingsSaveResult>,
 ): Promise<BotSettingsSaveResult> {
+  // Deliberately unkeyed: `core.bots.settings.save` carries no idempotency key
+  // in its protocol contract (`instructions` uses optimistic CAS via
+  // `expectedVersion`, and `retention`/`plugins` are idempotent full-value
+  // overwrites where re-reading/re-saving recovers cleanly after a disconnect;
+  // `botModeIntroSeen` is write-once, so a repeat keeps the first time and
+  // answers `recorded: false`, which shows no second card, CAN-10161;
+  // `templateProvenance` is write-once too and answers what is stored,
+  // CAN-10491).
   return runDaemonWrite(
     getOwnerClient,
     'core.bots.settings.save',
@@ -2473,14 +2596,16 @@ export function saveBotSettingsInDaemon(
       client.instruction('core.bots.settings.save', params, {
         signal: client.signal,
       }),
+    inProcess,
+    // Recording the Autopilot card (CAN-10161), Resume after usage limits
+    // (CAN-10174), a trigger change (CAN-10216), Answer Telegram messages
+    // (CAN-10495) or a new Bot's template (CAN-10491) changes nothing a
+    // Bot session reads, so it never marks the Bot's sessions for
+    // rebuilding.
     params.kind === 'botModeIntroSeen' ||
       params.kind === 'resumeAfterUsageLimits' ||
       params.kind === 'triggers' ||
       params.kind === 'answersTelegram' ||
-      params.kind === 'checkIns' ||
-      params.kind === 'activeHours' ||
-      params.kind === 'suggestionsPerDay' ||
-      params.kind === 'browserProfile' ||
       params.kind === 'templateProvenance'
       ? null
       : { kind: 'settings_changed', botId: params.botId },
@@ -2493,26 +2618,15 @@ function botPrimaryUnavailable(): CanopyOperationError {
   );
 }
 
-const announcedPrimaryRevisions = new Map<BotId, number>();
-const ANNOUNCED_PRIMARIES_KEPT = 256;
-
-function announceBotPrimary({ botId, primaryRevision }: BotRecord): void {
-  if (sharedEventsStream !== null || botEventListeners.size === 0) return;
-  if (announcedPrimaryRevisions.get(botId) === primaryRevision) return;
-  announcedPrimaryRevisions.set(botId, primaryRevision);
-  if (announcedPrimaryRevisions.size > ANNOUNCED_PRIMARIES_KEPT) {
-    const held = new Set<string>(
-      getBotRegistryStore()
-        .snapshot()
-        .map((bot) => bot.botId),
-    );
-    for (const known of [...announcedPrimaryRevisions.keys()])
-      if (known !== botId && !held.has(known))
-        announcedPrimaryRevisions.delete(known);
-  }
-  emitLocalBotEvent({ kind: 'registry_changed' });
-}
-
+/**
+ * Names a Bot's Primary chat through `core-daemon` (CAN-9910), the Bot
+ * registry's one writer: Primary provisioning's repair and the Primary
+ * handoff. There is no in-process path. When the daemon cannot take the
+ * write, it fails before anything is sent and the Primary repair runs again
+ * the next time the Bot's Primary is needed. `assertCurrent` is the caller's
+ * Bot effect admission, checked just before the write is sent; the daemon
+ * fences the write on `expectedPrimaryRevision`.
+ */
 export async function setBotPrimaryInDaemon(
   params: BotPrimarySetParams,
   assertCurrent: () => true,
@@ -2523,6 +2637,7 @@ export async function setBotPrimaryInDaemon(
   try {
     client = await getOwnerClient();
   } catch (error) {
+    // No fallback is taken, so none is noted in the daemon health record.
     if (isPreSendDaemonUnavailable(error)) throw botPrimaryUnavailable();
     throw toOperationError(error);
   }
@@ -2530,6 +2645,12 @@ export async function setBotPrimaryInDaemon(
     throw botPrimaryUnavailable();
   await requireBotsGateMirroredForWrite();
   if (client.signal.aborted) throw botPrimaryUnavailable();
+  // Main's admission (account epoch, Bot liveness, the Primary it expects)
+  // is checked here, just before the send, and no longer under the registry
+  // lock. The daemon re-checks the Primary revision, liveness, archive state
+  // and the Labs gate under its lock; only an account switch landing between
+  // this check and the commit is unfenced, and the Primary named then is
+  // still the Bot's own.
   assertCurrent();
   let result: BotResult;
   try {
@@ -2537,27 +2658,44 @@ export async function setBotPrimaryInDaemon(
       signal: client.signal,
     });
   } catch (error) {
-    if (
-      client.signal.aborted &&
-      !(error instanceof CanopyClientError && isDefiniteRefusal(error.payload))
-    )
-      throw botPrimaryUnavailable();
     throw toPostSendWriteError(error, client.signal.aborted, false);
   }
-  announceBotPrimary(result.bot);
+  if (sharedEventsStream === null) {
+    emitLocalBotEvent({ kind: 'registry_changed' });
+  }
   return result.bot;
 }
 
+// ---------------------------------------------------------------------------
+// B3b daemon-routed operations (archive, unarchive, archive progress, delete)
+// ---------------------------------------------------------------------------
+
+/**
+ * An archive's progress, read where the archive runs: core-daemon's archive
+ * service once it serves `core.bots.archive`, over main's proven peer.
+ */
 export function readBotArchiveProgressInDaemon(
   params: BotArchiveProgressParams,
+  inProcess: () => Promise<BotArchiveProgressResult>,
+  failClosed: boolean,
 ): Promise<BotArchiveProgressResult> {
-  return runDaemonRead(getPeerClient, 'core.bots.archive.progress', (client) =>
-    client.query('core.bots.archive.progress', params),
+  return runDaemonRead(
+    getPeerClient,
+    'core.bots.archive.progress',
+    (client) => client.query('core.bots.archive.progress', params),
+    inProcess,
+    failClosed,
   );
 }
 
+/**
+ * Archive (BOTS-56) over main's proven owner session: core-daemon raises each
+ * activity stop back to main as `owner.bots.archive.*`, so the owner handler
+ * is registered and settled before the call. Converges, so a retry is safe.
+ */
 export function archiveBotInDaemon(
   params: BotArchiveParams,
+  inProcess: () => Promise<BotArchiveResult>,
 ): Promise<BotArchiveResult> {
   return runDaemonWrite(
     getReadyOwnerClient,
@@ -2567,45 +2705,52 @@ export function archiveBotInDaemon(
       client.instruction('core.bots.archive', params, {
         signal: client.signal,
       }),
+    inProcess,
     { kind: 'registry_changed' },
   );
 }
 
-function botShareNotStopped(): Promise<never> {
-  return Promise.reject(
-    new CanopyOperationError({
-      kind: 'failed_precondition',
-      code: 'core.bots.sharingNotStopped',
-      message: BOT_ARCHIVE_SHARE_REFUSALS.sharing_not_stopped,
-      details: { reason: 'sharing_not_stopped' },
-      retry: { kind: 'never' },
-    }),
-  );
-}
-
+/**
+ * CAN-9910: an archive that stops sharing first, where core-daemon is the
+ * share record's one writer: the daemon stops the share and archives in the
+ * Bot's share queue. Sent only to a daemon that serves `core.bots.share.*`
+ * (an older one takes `stopSharing` and ignores it); `refuse` answers
+ * otherwise, before anything is sent, and when the daemon can't be reached.
+ */
 export function archiveBotStoppingShareInDaemon(
   botId: BotArchiveParams['botId'],
+  refuse: () => Promise<BotArchiveResult>,
 ): Promise<BotArchiveResult> {
   return runDaemonWrite(
     getReadyOwnerClient,
     'core.bots.archive',
     false,
     async (client) => {
+      // An older daemon would archive and leave the share live.
       if (!client.manifest.has('operations', 'core.bots.share.stop'))
-        return botShareNotStopped();
+        throw new CanopyOperationError({
+          kind: 'failed_precondition',
+          code: 'core.bots.sharingNotStopped',
+          message: BOT_ARCHIVE_SHARE_REFUSALS.sharing_not_stopped,
+          details: { reason: 'sharing_not_stopped' },
+          retry: { kind: 'never' },
+        });
       return client.instruction(
         'core.bots.archive',
         { botId, stopSharing: true },
         { signal: client.signal },
       );
     },
+    refuse,
     { kind: 'registry_changed' },
-    botShareNotStopped,
+    refuse,
   );
 }
 
+/** Unarchive (BOTS-56) over main's proven owner session. Converges. */
 export function unarchiveBotInDaemon(
   params: BotUnarchiveParams,
+  inProcess: () => Promise<BotResult>,
 ): Promise<BotResult> {
   return runDaemonWrite(
     getReadyOwnerClient,
@@ -2615,12 +2760,19 @@ export function unarchiveBotInDaemon(
       client.instruction('core.bots.unarchive', params, {
         signal: client.signal,
       }),
+    inProcess,
     { kind: 'registry_changed' },
   );
 }
 
+/**
+ * Delete (BOTS-27) over main's proven owner session: core-daemon raises its
+ * running-turn, Task, schedule and file steps back to main as
+ * `owner.bots.delete.*`. Keyed, so a lost reply is retried with its key.
+ */
 export function deleteBotInDaemon(
   params: BotDeleteParams,
+  inProcess: () => Promise<BotResult>,
   idempotencyKey?: string,
 ): Promise<BotResult> {
   return runDaemonWrite(
@@ -2633,12 +2785,25 @@ export function deleteBotInDaemon(
         params,
         instructionCallOptions(client.signal, idempotencyKey),
       ),
+    inProcess,
     { kind: 'registry_changed' },
   );
 }
 
+// ---------------------------------------------------------------------------
+// B4a daemon-routed operations (shared Bots)
+// ---------------------------------------------------------------------------
+
+/**
+ * Not now on a shared Bot's update (CAN-9910 B4a). core-daemon writes the
+ * copy's `settings.json` and asks main, which read the share, which version
+ * it read (`owner.bots.sharedUpdates.seen`), so the owner channel is
+ * subscribed before the send. Unkeyed: dismissing a version again changes
+ * nothing.
+ */
 export function dismissSharedBotUpdateInDaemon(
   params: BotSharedUpdateDismissParams,
+  inProcess: () => Promise<BotSharedUpdateDismissResult>,
 ): Promise<BotSharedUpdateDismissResult> {
   return runDaemonWrite(
     getReadyOwnerClient,
@@ -2648,10 +2813,18 @@ export function dismissSharedBotUpdateInDaemon(
       client.instruction('core.bots.sharedUpdates.dismiss', params, {
         signal: client.signal,
       }),
+    inProcess,
     { kind: 'updates_changed', botId: params.botId },
   );
 }
 
+/**
+ * CAN-9910: one Bot share call (`core.bots.share.*`) over main's proven
+ * owner session. Sharing has one writer, core-daemon, so nothing falls back
+ * in process: a daemon that can't be reached, or doesn't serve `operation`,
+ * refuses the call before anything is sent. A call that was sent is never
+ * retried here: a lost reply is settled by the next share read (rule S).
+ */
 export async function runBotShareCallInDaemon<Result>(
   operation: string,
   invoke: (client: ElectronDaemonOwnerClient) => Promise<Result>,
@@ -2669,6 +2842,7 @@ export async function runBotShareCallInDaemon<Result>(
   }
   if (!client.manifest.has('operations', operation))
     throw botShareUnavailableError();
+  // The daemon checks the Labs gate it mirrors; never decide on a stale one.
   await requireBotsGateMirroredForWrite();
   try {
     return await invoke(client);
@@ -2685,28 +2859,56 @@ function botShareUnavailableError(): CanopyOperationError {
   });
 }
 
+/**
+ * The update check of shared Bot copies (CAN-9910 B4b). core-daemon keeps
+ * the checks and their cache, and reads each share through main's owner
+ * cloud transport (`owner.bots.share.read`), so the owner channel is
+ * subscribed before the send. Owner only: the read uses the person's
+ * credential. A changed state reaches the windows as `updates_changed`.
+ */
 export function checkSharedBotUpdatesInDaemon(
   params: BotSharedUpdatesCheckParams,
+  inProcess: () => Promise<BotSharedUpdatesCheckResult>,
+  failClosed: boolean,
 ): Promise<BotSharedUpdatesCheckResult> {
   return runDaemonRead(
     getReadyOwnerClient,
     'core.bots.sharedUpdates.check',
     (client) => client.query('core.bots.sharedUpdates.check', params),
+    inProcess,
+    failClosed,
   );
 }
 
+/**
+ * Review update of a shared Bot's copy (CAN-9910 B4b). core-daemon asks
+ * main to make it (`owner.bots.sharedUpdates.review`) and records what its
+ * read found in the one update cache, so the windows offer, and Not now
+ * dismisses, the version Review listed. Owner only, as the check.
+ */
 export function reviewSharedBotUpdateInDaemon(
   params: BotSharedUpdateReviewParams,
+  inProcess: () => Promise<BotSharedUpdateReviewResult>,
+  failClosed: boolean,
 ): Promise<BotSharedUpdateReviewResult> {
   return runDaemonRead(
     getReadyOwnerClient,
     'core.bots.sharedUpdates.review',
     (client) => client.query('core.bots.sharedUpdates.review', params),
+    inProcess,
+    failClosed,
   );
 }
 
+/**
+ * Apply update of a shared Bot's copy (CAN-9529 S7b / CAN-9910). core-daemon
+ * delegates the copy's write to Electron main (`owner.bots.sharedUpdates.apply`),
+ * updates its own update cache from what the read saw, and announces
+ * `updates_changed`.
+ */
 export function applySharedBotUpdateInDaemon(
   params: BotSharedUpdateApplyParams,
+  inProcess: () => Promise<BotSharedUpdateApplyResult>,
 ): Promise<BotSharedUpdateApplyResult> {
   return runDaemonWrite(
     getReadyOwnerClient,
@@ -2716,6 +2918,7 @@ export function applySharedBotUpdateInDaemon(
       client.instruction('core.bots.sharedUpdates.apply', params, {
         signal: client.signal,
       }),
+    inProcess,
     (result) =>
       result.status === 'applied'
         ? { kind: 'updates_changed', botId: params.botId }
@@ -2723,13 +2926,27 @@ export function applySharedBotUpdateInDaemon(
   );
 }
 
-export function listBotHeldTasksInDaemon(): Promise<BotHeldTasksListResult> {
+/**
+ * Lists the Bot tasks currently held for a free slot (CAN-10290 S3 / CAN-9910).
+ * core-daemon asks main's held-start store over `owner.bots.heldTasks.list`
+ * over the proven owner session.
+ */
+export function listBotHeldTasksInDaemon(
+  inProcess: () => Promise<BotHeldTasksListResult>,
+  failClosed: boolean,
+): Promise<BotHeldTasksListResult> {
   return runDaemonRead(
     getReadyOwnerClient,
     'core.bots.heldTasks.list',
     (client) => client.query('core.bots.heldTasks.list', {}),
+    inProcess,
+    failClosed,
   );
 }
+
+// ---------------------------------------------------------------------------
+// B2 daemon-routed operations (monitors, proposals, task-result delivery)
+// ---------------------------------------------------------------------------
 
 function extractMonitorFailure(
   error: unknown,
@@ -2784,10 +3001,6 @@ const PROPOSAL_FAILURE_REASONS: ReadonlySet<string> =
     'wake_check_blank',
     'wake_check_too_long',
     'wake_check_unchanged',
-    'unknown_browser_profile',
-    'browser_profile_agent_access_off',
-    'browser_profile_not_created',
-    'browser_profiles_unavailable',
     'turn_stopped',
     'storage_failed',
   ]);
@@ -2821,6 +3034,11 @@ function extractProposalFailure(error: unknown): BotProposalError | null {
   });
 }
 
+/**
+ * Whether this daemon serves `operation` by this build's rules. Another
+ * build's daemon has the same operation names, but an older one applies Bot
+ * proposals by choices this build ended (CAN-9953).
+ */
 function servesOperation(
   client: Pick<DaemonBotsClientShape, 'manifest'>,
   operation: string,
@@ -2833,6 +3051,11 @@ function servesOperation(
   );
 }
 
+/**
+ * CAN-9910 S-A/S-B: Bot monitors, task results and proposals are core-daemon
+ * only. An unreachable, older-build or latched daemon refuses every caller
+ * through `onUnavailable`; nothing runs in process.
+ */
 async function runDaemonBotsRead<Client extends DaemonBotsClientShape, Result>(
   acquireClient: () => Promise<Client>,
   operation: string,
@@ -2853,6 +3076,7 @@ async function runDaemonBotsRead<Client extends DaemonBotsClientShape, Result>(
     return onError(error);
   }
   if (!servesOperation(client, operation)) return onUnavailable();
+  await latchDaemonB2Owned();
   if (!(await syncBotsGateForDaemon(isBotsExperimentEnabled()))) {
     return onUnavailable();
   }
@@ -2872,9 +3096,7 @@ async function runDaemonBotsWrite<Client extends DaemonBotsClientShape, Result>(
   acquireClient: () => Promise<Client>,
   operation: string,
   invoke: (client: Client) => Promise<Result>,
-  onUnavailable: (
-    reason: DaemonBotsUnavailableReason,
-  ) => Result | Promise<Result>,
+  onUnavailable: () => Result | Promise<Result>,
   onPreSendError: (error: unknown) => Result | Promise<Result>,
   onPostSendError: (
     error: unknown,
@@ -2882,8 +3104,7 @@ async function runDaemonBotsWrite<Client extends DaemonBotsClientShape, Result>(
   ) => Result | Promise<Result>,
   onSuccessEvent?: BotEventsItem,
 ): Promise<Result> {
-  const unselected = daemonBotsRouteUnselectedReason();
-  if (unselected !== null) return onUnavailable(unselected);
+  if (!selectDaemonBotsRoute()) return onUnavailable();
   ensureLabsGateSyncSubscribed();
   let client: Client;
   try {
@@ -2891,19 +3112,14 @@ async function runDaemonBotsWrite<Client extends DaemonBotsClientShape, Result>(
   } catch (error) {
     if (isPreSendDaemonUnavailable(error)) {
       notePreSendFallback(error);
-      return onUnavailable(
-        isDaemonOwnerClaimUnsupported(error)
-          ? 'owner_claim_unsupported'
-          : 'daemon_unreachable',
-      );
+      return onUnavailable();
     }
     return onPreSendError(error);
   }
-  if (!servesOperation(client, operation)) {
-    return onUnavailable('operation_not_served');
-  }
+  if (!servesOperation(client, operation)) return onUnavailable();
+  await latchDaemonB2Owned();
   if (!(await syncBotsGateForDaemon(isBotsExperimentEnabled()))) {
-    return onUnavailable('gate_mirror_failed');
+    return onUnavailable();
   }
   let result: Result;
   try {
@@ -2943,6 +3159,8 @@ export async function listBotMonitorsInDaemon(): Promise<BotMonitorsListResult> 
     },
     throwOperationError,
   );
+  // CAN-10091: every desktop reader of monitor titles lists through here, so
+  // a worktree task is named from its current record in this one place.
   const { withCurrentMonitorTitles } =
     await import('../project-discovery/bots/monitor-titles');
   return { monitors: await withCurrentMonitorTitles(monitors) };
@@ -3056,7 +3274,9 @@ function dispatchBotEvent(event: BotEventsItem): void {
   for (const listener of Array.from(botEventListeners)) {
     try {
       listener(event);
-    } catch {}
+    } catch {
+      // One failing listener must not break sibling window or sync subscribers.
+    }
   }
 }
 
@@ -3125,8 +3345,11 @@ async function connectSharedBotEvents(generation: number): Promise<void> {
     ) {
       return;
     }
+    if (client.manifest.has('operations', 'core.bots.monitors.notify')) {
+      await latchDaemonB2Owned();
+    }
     if (botDeliveriesStartupUnlocked && botOwnerHandlerRegistered) {
-      void openOwnerSettlement().catch(() => undefined);
+      void openOwnerSettlementAndLatchB2().catch(() => undefined);
     }
     if (!client.manifest.has('streams', 'core.bots.events')) {
       if (!sharedEventsLoggedMissingStream) {
@@ -3201,6 +3424,8 @@ async function connectSharedBotEvents(generation: number): Promise<void> {
       sharedEventsStream = opened;
       sharedEventsAttempt = 0;
       sharedEventsLoggedMissingStream = false;
+      // Catch-up notice on every open/reopen so commits made before initial
+      // connect, during reconnect backoff, or across a daemon restart are not missed.
       emitLocalBotEvent({ kind: 'registry_changed' });
     } catch {
       shouldScheduleReconnect = true;
@@ -3244,6 +3469,8 @@ function startSharedBotEventsIfNeeded(): void {
       void connectSharedBotEvents(generation);
     },
   );
+  // Avoid opening the daemon owner session or writing bots-effective.json at
+  // startup when Bots is disabled; the Labs snapshot listener connects once enabled.
   if (isBotsExperimentEnabled()) {
     void syncBotsGateForDaemon(true);
     void connectSharedBotEvents(generation);
@@ -3265,6 +3492,10 @@ function stopSharedBotEvents(): void {
   pendingRegistryChangeBroadcast = false;
 }
 
+/**
+ * The default monitor of a task a Bot created. The task is committed, so this
+ * never throws: a refusal is reported in the creation receipt instead.
+ */
 export async function startCreationMonitorInDaemon(
   creator: TaskCreator,
   task: { projectId: string; taskId: string; title: string | null },
@@ -3325,6 +3556,7 @@ export async function notifyBotMonitorsInDaemon(
   );
 }
 
+/** Watcher intake: forwards canonical terminal event to daemon monitors & task-result delivery. */
 export function noteBotChatTerminalInDaemon(
   event: BotMonitorChatTerminalInput & {
     readonly sourceInputId: string;
@@ -3362,6 +3594,7 @@ export function noteBotChatTerminalInDaemon(
   }).catch(() => undefined);
 }
 
+/** Watcher intake: a task scope was archived or deleted. Never throws. */
 export function noteBotMonitorScopeEndedInDaemon(
   scopeProjectId: string,
   worktreeId: string,
@@ -3375,6 +3608,7 @@ export function noteBotMonitorScopeEndedInDaemon(
   });
 }
 
+/** Watcher intake: a whole project was deleted. Never throws. */
 export function noteBotMonitorProjectEndedInDaemon(
   scopeProjectId: string,
 ): void {
@@ -3386,6 +3620,7 @@ export function noteBotMonitorProjectEndedInDaemon(
   });
 }
 
+/** Archive commit: ends all monitors for an archived Bot. */
 export async function endBotMonitorsForBotInDaemon(
   botId: BotId,
 ): Promise<void> {
@@ -3491,7 +3726,7 @@ export async function answerBotProposalInDaemon(
   if (!isBotsExperimentEnabled()) {
     return { view: null, error: 'unavailable' };
   }
-  return runDaemonBotsWrite<ElectronDaemonOwnerClient, BotProposalAnswerResult>(
+  return runDaemonBotsWrite(
     getReadyOwnerClient,
     'core.bots.proposals.answer',
     (client) =>
@@ -3520,6 +3755,10 @@ export async function answerBotProposalInDaemon(
   );
 }
 
+/**
+ * CAN-9953 / CAN-9910: reads a card-free routine-change undo view from
+ * core-daemon (`core.bots.proposals.get` kind `routine_undo`).
+ */
 export async function getBotRoutineUndoInDaemon(
   chatId: string,
   undoId: string,
@@ -3543,6 +3782,11 @@ export async function getBotRoutineUndoInDaemon(
   );
 }
 
+/**
+ * CAN-9953 / CAN-9910: undoes a card-free routine change through core-daemon
+ * (`core.bots.proposals.answer` answer `undo_routine`), which owns the undo
+ * store and calls main to restore the routine.
+ */
 export async function undoBotRoutineChangeInDaemon(
   chatId: string,
   undoId: string,
@@ -3587,10 +3831,130 @@ export async function undoBotRoutineChangeInDaemon(
   );
 }
 
+// ---------------------------------------------------------------------------
+/**
+ * NAMED RESIDUAL (transitional, CAN-10157 D0 R1, pending owner agreement):
+ * the only B2 main fallback CAN-9910 S-B keeps. Bot-mode approvals
+ * (`bot-approvals.json`) still run in process while core-daemon can't serve
+ * them, until the approvals owner agrees they fail closed like proposals.
+ * Everything else in this file is core-daemon only. `daemonB2Owned` latches
+ * once core-daemon has served any Bots operation, connected Bots events or
+ * opened owner settlement with B2 in its manifest, so a transient disconnect
+ * never opens a second local writer.
+ */
+let daemonB2Owned = false;
+
+function canUseFallbackB2(): boolean {
+  const platform = hostPlatform();
+  if (platform === null || DAEMON_BOTS_PLATFORMS[platform] !== true) {
+    return true;
+  }
+  return !daemonB2Owned && daemonBotsUnserved();
+}
+
+function runDaemonB2Read<Client extends DaemonBotsClientShape, Result>(
+  acquireClient: () => Promise<Client>,
+  operation: string,
+  invoke: (client: Client) => Promise<Result>,
+  inProcess: () => Promise<Result>,
+  onUnavailable: () => Result | Promise<Result>,
+  onError: (error: unknown) => Result | Promise<Result>,
+): Promise<Result> {
+  return runDaemonBotsRead(
+    acquireClient,
+    operation,
+    invoke,
+    () => (daemonB2Owned ? onUnavailable() : inProcess()),
+    onError,
+  );
+}
+
+function runDaemonB2Write<Client extends DaemonBotsClientShape, Result>(
+  acquireClient: () => Promise<Client>,
+  operation: string,
+  invoke: (client: Client) => Promise<Result>,
+  inProcess: () => Promise<Result>,
+  onUnavailable: () => Result | Promise<Result>,
+  onPreSendError: (error: unknown) => Result | Promise<Result>,
+  onPostSendError: (
+    error: unknown,
+    clientAborted: boolean,
+  ) => Result | Promise<Result>,
+): Promise<Result> {
+  return runDaemonBotsWrite(
+    acquireClient,
+    operation,
+    invoke,
+    () => (daemonB2Owned ? onUnavailable() : inProcess()),
+    onPreSendError,
+    onPostSendError,
+  );
+}
+
+// CAN-10157 (Bot modes S6b): Bot-mode approvals. The daemon serves them; while
+// it can't (the B2 rules above), main runs the same store on the same file
+// under the same file lock, so the lock is the one writer (D0 R1). Every
+// failure is a typed result; nothing here throws to the gate.
+// ---------------------------------------------------------------------------
+
 export type BotApprovalRouteFailure = {
   readonly kind: 'unavailable' | 'outcome_unknown';
 };
 const APPROVALS_UNAVAILABLE: BotApprovalRouteFailure = { kind: 'unavailable' };
+
+interface BotApprovalsFallback {
+  readonly store: BotApprovalStore;
+  readonly notices: BotApprovalNoticeDelivery;
+}
+let fallbackApprovals: Promise<BotApprovalsFallback> | null = null;
+
+function getFallbackBotApprovals(): Promise<BotApprovalsFallback> {
+  fallbackApprovals ??= Promise.all([
+    import('@canopy/core-runtime/node/bots/approval-store'),
+    import('@canopy/core-runtime/node/bots/approval-notices'),
+  ]).then(
+    ([{ createBotApprovalStore }, { createBotApprovalNoticeDelivery }]) => {
+      const now = (): Date => new Date();
+      const store = createBotApprovalStore({
+        filePath: getBotApprovalsFilePath(),
+        exceptionsFilePath: getBotModeExceptionsFilePath(),
+        now,
+        log: logBotsWarn,
+      });
+      const notices = createBotApprovalNoticeDelivery({
+        store,
+        now,
+        log: logBotsWarn,
+        brand: {
+          displayName: BRAND.displayName,
+          toolNamespace: BRAND.tools.namespace,
+        },
+        deliver: async (message) => {
+          const { deliverGeneratedWatcherMessageToChat } =
+            await import('../services/watcher-chat-delivery');
+          return deliverGeneratedWatcherMessageToChat(message, {
+            canDeliver: isBotsExperimentEnabled,
+          });
+        },
+      });
+      return { store, notices };
+    },
+    (error: unknown) => {
+      fallbackApprovals = null;
+      throw error;
+    },
+  );
+  return fallbackApprovals;
+}
+
+async function flushFallbackBotApprovalNotices(): Promise<void> {
+  if (!isBotsExperimentEnabled()) return;
+  try {
+    await (await getFallbackBotApprovals()).notices.flush();
+  } catch (error) {
+    logBotsWarn('Owed Bot approval notices could not be flushed.', error);
+  }
+}
 
 function isOutcomeUnknown(value: unknown): boolean {
   return (
@@ -3601,20 +3965,36 @@ function isOutcomeUnknown(value: unknown): boolean {
   );
 }
 
+async function runBotApprovalFallback<Result>(
+  run: (fallback: BotApprovalsFallback) => Promise<Result>,
+): Promise<Result | BotApprovalRouteFailure> {
+  if (!isBotsExperimentEnabled()) return APPROVALS_UNAVAILABLE;
+  try {
+    return await run(await getFallbackBotApprovals());
+  } catch (error) {
+    // `BotApprovalStoreError.outcomeUnknown`: the write may have landed.
+    return isOutcomeUnknown(error)
+      ? { kind: 'outcome_unknown' }
+      : APPROVALS_UNAVAILABLE;
+  }
+}
+
 function runBotApprovalWrite<Result>(
   operation: string,
   invoke: (client: ElectronDaemonOwnerClient) => Promise<Result>,
+  inProcess: (fallback: BotApprovalsFallback) => Promise<Result>,
 ): Promise<Result | BotApprovalRouteFailure> {
   if (!isBotsExperimentEnabled()) {
     return Promise.resolve(APPROVALS_UNAVAILABLE);
   }
-  return runDaemonBotsWrite<
+  return runDaemonB2Write<
     ElectronDaemonOwnerClient,
     Result | BotApprovalRouteFailure
   >(
     getReadyOwnerClient,
     operation,
     invoke,
+    () => runBotApprovalFallback(inProcess),
     () => APPROVALS_UNAVAILABLE,
     () => APPROVALS_UNAVAILABLE,
     (error, clientAborted) => {
@@ -3630,6 +4010,7 @@ function runBotApprovalWrite<Result>(
   );
 }
 
+/** A Bot chat whose approval rows a write may have changed (CAN-10159 U2). */
 export interface BotApprovalsChangedChat {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -3641,6 +4022,12 @@ const botApprovalChangeListeners = new Set<
 >();
 const pendingBotApprovalChanges = new Map<string, BotApprovalsChangedChat>();
 
+/**
+ * CAN-10159 U2: called after every approval write main makes (resolve, claim
+ * and answer), whatever its result: a failed or lost reply may still have
+ * written. Notices for one chat queued in one microtask turn go once. The notice
+ * names the chat only; listeners read the rows again.
+ */
 export function onBotApprovalsChanged(
   listener: (chat: BotApprovalsChangedChat) => void,
 ): () => void {
@@ -3651,6 +4038,7 @@ export function onBotApprovalsChanged(
 }
 
 function emitBotApprovalsChanged(chat: BotApprovalsChangedChat): void {
+  // Nobody listens outside the desktop app's registered handlers.
   if (botApprovalChangeListeners.size === 0) return;
   const key = JSON.stringify([chat.projectId, chat.worktreeId, chat.chatId]);
   if (pendingBotApprovalChanges.has(key)) return;
@@ -3667,12 +4055,15 @@ function emitBotApprovalsChanged(chat: BotApprovalsChangedChat): void {
       for (const listener of Array.from(botApprovalChangeListeners)) {
         try {
           listener(changed);
-        } catch {}
+        } catch {
+          // One failing listener must not keep the others from re-reading.
+        }
       }
     }
   });
 }
 
+/** Runs one approval write and then tells listeners its chat may have changed. */
 async function notifyingBotApprovalWrite<Result>(
   chat: BotApprovalsChangedChat,
   write: Promise<Result>,
@@ -3684,49 +4075,13 @@ async function notifyingBotApprovalWrite<Result>(
   }
 }
 
-function describeCheckToolError(error: unknown): string {
-  if (error instanceof CanopyClientError) {
-    return `${error.payload.kind}/${error.payload.code}`;
-  }
-  if (error instanceof CanopyOperationError) {
-    return `${error.payload.kind}/${error.payload.code}`;
-  }
-  return error instanceof Error ? error.name : typeof error;
-}
-
-export async function checkBotToolInDaemon(
-  params: BotToolCheckParams,
-): Promise<string | null> {
-  const unavailable = (reason: string, error?: unknown): BotToolCheckResult => {
-    logMainProcessWarn(
-      `[bots] Bot tool check failed closed: ${reason}`,
-      error === undefined ? undefined : describeCheckToolError(error),
-    );
-    return { refusal: BOT_MODE_CHECK_FAILED_MESSAGE };
-  };
-  if (!isBotsExperimentEnabled()) return unavailable('experiment_off').refusal;
-  const result = await runDaemonBotsWrite<
-    ElectronDaemonOwnerClient,
-    BotToolCheckResult
-  >(
-    getReadyOwnerClient,
-    'core.bots.approvals.checkTool',
-    (client) =>
-      client.instruction('core.bots.approvals.checkTool', params, {
-        signal: client.signal,
-      }),
-    (reason) => unavailable(reason),
-    (error) => unavailable('owner_client_failed', error),
-    (error, clientAborted) =>
-      unavailable(clientAborted ? 'send_aborted' : 'send_failed', error),
-  );
-  return result.refusal;
-}
-
+/** The gate's one write for a held call (D0 §4). */
 export function resolveBotApprovalInDaemon(
   request: BotApprovalResolveParams['request'],
   toolUseId: string | null,
 ): Promise<BotApprovalResolveResult | BotApprovalRouteFailure> {
+  // Answer as the store does for what the wire refuses (D0 §4 step 5), so
+  // the daemon and the in-process fallback agree.
   if (botApprovalCallBytes(request.call) > BOT_APPROVAL_LIMITS.callBytes)
     return Promise.resolve({ kind: 'cannot_queue', reason: 'too_large' });
   const params: BotApprovalResolveParams = {
@@ -3735,62 +4090,98 @@ export function resolveBotApprovalInDaemon(
   };
   return notifyingBotApprovalWrite(
     request.chat,
-    runBotApprovalWrite('core.bots.approvals.resolve', (client) =>
-      client.instruction('core.bots.approvals.resolve', params, {
-        signal: client.signal,
-      }),
+    runBotApprovalWrite(
+      'core.bots.approvals.resolve',
+      (client) =>
+        client.instruction('core.bots.approvals.resolve', params, {
+          signal: client.signal,
+        }),
+      (fallback) => fallback.store.resolve(params.request, params.toolUseId),
     ),
   );
 }
 
+/** Spends an app-action grant for one tool call (R5). */
 export function claimBotApprovalInDaemon(
   params: BotApprovalClaimParams,
 ): Promise<BotApprovalClaimResult | BotApprovalRouteFailure> {
   return notifyingBotApprovalWrite(
     params.chat,
-    runBotApprovalWrite('core.bots.approvals.claim', (client) =>
-      client.instruction('core.bots.approvals.claim', params, {
-        signal: client.signal,
-      }),
+    runBotApprovalWrite(
+      'core.bots.approvals.claim',
+      (client) =>
+        client.instruction('core.bots.approvals.claim', params, {
+          signal: client.signal,
+        }),
+      (fallback) => fallback.store.claim(params),
     ),
   );
 }
 
-export async function answerBotApprovalInDaemon(
+/**
+ * The person's Approve or Decline (R6); its notice is sent after (R8).
+ * `chat` is the row's chat, which hears that its rows changed (CAN-10159 U2).
+ */
+export function answerBotApprovalInDaemon(
   params: BotApprovalAnswerParams,
   chat: BotApprovalsChangedChat,
 ): Promise<BotApprovalAnswerResult | BotApprovalRouteFailure> {
-  const result = await notifyingBotApprovalWrite(
+  return notifyingBotApprovalWrite(
     chat,
-    runBotApprovalWrite('core.bots.approvals.answer', (client) =>
-      client.instruction('core.bots.approvals.answer', params, {
-        signal: client.signal,
-      }),
+    runBotApprovalWrite(
+      'core.bots.approvals.answer',
+      (client) =>
+        client.instruction('core.bots.approvals.answer', params, {
+          signal: client.signal,
+        }),
+      async (fallback) => {
+        const result = await fallback.store.answer(params);
+        if (result.kind === 'ok') void fallback.notices.flush();
+        return result;
+      },
     ),
   );
-  if (params.alwaysAllow === true) emitBotSavedRulesChanged();
-  return result;
 }
 
+/** Current rows, or `null` when approvals can't be read. */
 export async function listBotApprovalsInDaemon(
   params: BotApprovalListParams,
 ): Promise<readonly BotApprovalRow[] | null> {
   if (!isBotsExperimentEnabled()) return null;
-  return runDaemonBotsRead(
+  const chat = params.chat;
+  return runDaemonB2Read(
     getReadyOwnerClient,
     'core.bots.approvals.list',
     async (client) =>
       (await client.query('core.bots.approvals.list', params)).approvals,
+    async () => {
+      const rows = await runBotApprovalFallback((fallback) =>
+        fallback.store.list(),
+      );
+      if (!Array.isArray(rows)) return null;
+      return chat
+        ? rows.filter(
+            (row) =>
+              row.chat.projectId === chat.projectId &&
+              row.chat.worktreeId === chat.worktreeId &&
+              row.chat.chatId === chat.chatId,
+          )
+        : rows;
+    },
     () => null,
     () => null,
   );
 }
 
+/**
+ * The Bot mode exceptions (CAN-10157 S6d), or `null` when they can't be
+ * read; the gate then grants nothing by exception.
+ */
 export async function listBotModeExceptionsInDaemon(): Promise<
   readonly BotModeException[] | null
 > {
   if (!isBotsExperimentEnabled()) return null;
-  return runDaemonBotsRead(
+  return runDaemonB2Read(
     getReadyOwnerClient,
     'core.bots.approvals.list',
     async (client) =>
@@ -3799,70 +4190,26 @@ export async function listBotModeExceptionsInDaemon(): Promise<
           only: 'exceptions',
         })
       ).exceptions ?? null,
-    () => null,
-    () => null,
-  );
-}
-
-export interface BotSavedRules {
-  readonly exceptions: readonly BotModeException[];
-  readonly uploadRules: readonly BotUploadRule[];
-}
-
-export async function listBotSavedRulesInDaemon(): Promise<BotSavedRules | null> {
-  if (!isBotsExperimentEnabled()) return null;
-  return runDaemonBotsRead(
-    getReadyOwnerClient,
-    'core.bots.approvals.list',
-    async (client) => {
-      const result = await client.query('core.bots.approvals.list', {
-        only: 'exceptions',
-      });
-      return result.exceptions === undefined
-        ? null
-        : {
-            exceptions: result.exceptions,
-            uploadRules: result.uploadRules ?? [],
-          };
+    async () => {
+      const exceptions = await runBotApprovalFallback((fallback) =>
+        fallback.store.exceptions(),
+      );
+      return Array.isArray(exceptions) ? exceptions : null;
     },
     () => null,
     () => null,
   );
 }
 
-const botSavedRuleChangeListeners = new Set<() => void>();
-
-export function onBotSavedRulesChanged(listener: () => void): () => void {
-  botSavedRuleChangeListeners.add(listener);
-  return (): void => {
-    botSavedRuleChangeListeners.delete(listener);
-  };
-}
-
-export function emitBotSavedRulesChanged(): void {
-  for (const listener of Array.from(botSavedRuleChangeListeners)) {
-    try {
-      listener();
-    } catch {}
-  }
-}
-
-export async function removeBotRuleInDaemon(
-  params: BotApprovalRemoveRuleParams,
-): Promise<BotApprovalRemoveRuleResult | BotApprovalRouteFailure> {
-  try {
-    return await runBotApprovalWrite(
-      'core.bots.approvals.removeRule',
-      (client) =>
-        client.instruction('core.bots.approvals.removeRule', params, {
-          signal: client.signal,
-        }),
-    );
-  } finally {
-    emitBotSavedRulesChanged();
-  }
-}
-
+/**
+ * CAN-9953, CAN-9910: the person's Always allow switch, for Settings, on
+ * core-daemon (`core.bots.proposals.get` / `.answer`). A daemon that can't
+ * be reached, is another build's or doesn't answer refuses the switch: main
+ * never reads or writes its file for Settings (fail closed). Named residual:
+ * main's routine changes still read the switch and write their undo there
+ * (automations/routine-change-undo.ts), under the same Bot file lock, until
+ * routines leave main.
+ */
 const alwaysAllowUnavailable = (): never => {
   throw daemonB2UnavailableError(
     'Always allow isn’t available right now. Try again.',
@@ -3889,6 +4236,7 @@ export async function readBotAlwaysAllow(): Promise<boolean> {
   );
 }
 
+/** The person's change of it, from Settings. */
 export async function setBotAlwaysAllow(enabled: boolean): Promise<void> {
   if (!isBotsExperimentEnabled()) {
     throw new BotProposalError('experiment_off');
@@ -3908,283 +4256,16 @@ export async function setBotAlwaysAllow(enabled: boolean): Promise<void> {
   );
 }
 
-function botWorkUnavailable(): Promise<never> {
-  return Promise.reject(
-    botsStorageUnavailable(
-      "This Bot's work isn't available right now. Try again.",
-    ),
-  );
-}
+// ---------------------------------------------------------------------------
+// B3a daemon-routed operations (legacy Orchestrator task migration)
+// ---------------------------------------------------------------------------
 
-export function listBotWorkInDaemon(
-  params: BotWorkListParams,
-): Promise<BotWorkListResult> {
-  return runDaemonRead(
-    getReadyOwnerClient,
-    'core.bots.work.list',
-    (client) => client.query('core.bots.work.list', params),
-    botWorkUnavailable,
-  );
-}
-
-const pendingWorkReads = new Set<() => void>();
-
-export function isUncertainWorkWrite(
-  error: unknown,
-): error is CanopyOperationError {
-  return (
-    error instanceof CanopyOperationError &&
-    (error.payload.retry.kind === 'same_idempotency_key' ||
-      isOutcomeUnknown(error.payload.details))
-  );
-}
-
-export async function reconcileBotWork(
-  botId: BotId,
-  afterRequestKey: string,
-  reconcile: (items: BotWorkListResult['items']) => Promise<void> | void,
-): Promise<void> {
-  const signal = routeLifetime.signal;
-  let delay = 1000;
-  const read = async (): Promise<void> => {
-    if (signal.aborted) return;
-    try {
-      const current = await listBotWorkInDaemon({ botId, afterRequestKey });
-      if (!signal.aborted) await reconcile(current.items);
-    } catch (error) {
-      if (
-        signal.aborted ||
-        (error instanceof CanopyOperationError &&
-          (error.payload.kind === 'not_found' ||
-            error.payload.kind === 'permission_denied'))
-      )
-        return;
-      const resume = (): void => {
-        if (!pendingWorkReads.delete(resume)) return;
-        clearTimeout(timer);
-        void read();
-      };
-      const timer = setTimeout(resume, delay);
-      timer.unref();
-      pendingWorkReads.add(resume);
-      delay = Math.min(delay * 2, 30000);
-    }
-  };
-  await read();
-}
-
-export async function applyBotWorkInDaemon(
-  params: BotWorkApplyParams,
-): Promise<BotWorkApplyResult> {
-  let result: BotWorkApplyResult;
-  try {
-    result = await runDaemonWrite(
-      getReadyOwnerClient,
-      'core.bots.work.apply',
-      true,
-      (client) =>
-        client.instruction(
-          'core.bots.work.apply',
-          params,
-          instructionCallOptions(client.signal, params.requestKey),
-        ),
-      null,
-      botWorkUnavailable,
-    );
-  } catch (error) {
-    const { botId, change } = params;
-    const itemId = change.itemId;
-    if (change.kind !== 'question' && itemId && isUncertainWorkWrite(error)) {
-      await reconcileBotWork(botId, params.requestKey, (items) => {
-        const item = items.find((entry) => entry.itemId === itemId);
-        if (!item) {
-          notifyBotWorkWritten({
-            botId,
-            item: { itemId, revision: 0 },
-            deleted: true,
-          });
-        } else if (
-          change.kind === 'track' ||
-          item.revision > change.expectedRevision
-        ) {
-          notifyBotWorkWritten({ botId, item, deleted: false });
-        }
-      });
-    }
-    throw error;
-  }
-  notifyBotWorkWritten(
-    params.change.kind === 'question'
-      ? undefined
-      : {
-          botId: params.botId,
-          item: result.item,
-          deleted: params.change.kind === 'delete',
-        },
-  );
-  return result;
-}
-
-function botSignInsUnavailable(): Promise<never> {
-  return Promise.reject(
-    botsStorageUnavailable(
-      "This Bot's login items aren't available right now. Try again.",
-    ),
-  );
-}
-
-export function listBotSignInsInDaemon(
-  params: BotSignInListParams,
-): Promise<BotSignInListResult> {
-  return runDaemonRead(
-    getReadyOwnerClient,
-    'core.bots.signIns.list',
-    (client) => client.query('core.bots.signIns.list', params),
-    botSignInsUnavailable,
-  );
-}
-
-export async function recordBotSignInInDaemon(
-  params: BotSignInRecordParams,
-): Promise<BotSignInRecordResult> {
-  const result = await runDaemonWrite(
-    getReadyOwnerClient,
-    'core.bots.signIns.record',
-    false,
-    (client) =>
-      client.instruction(
-        'core.bots.signIns.record',
-        params,
-        instructionCallOptions(client.signal),
-      ),
-    null,
-    botSignInsUnavailable,
-  );
-  notifyBotSignInsChanged();
-  return result;
-}
-
-export async function resolveBotSignInInDaemon(
-  params: BotSignInResolveParams,
-): Promise<BotSignInResolveResult> {
-  const result = await runDaemonWrite(
-    getReadyOwnerClient,
-    'core.bots.signIns.resolve',
-    false,
-    (client) =>
-      client.instruction(
-        'core.bots.signIns.resolve',
-        params,
-        instructionCallOptions(client.signal),
-      ),
-    null,
-    botSignInsUnavailable,
-  );
-  notifyBotSignInsChanged();
-  return result;
-}
-
-export function claimBotSuggestionInDaemon(
-  params: BotSuggestionClaimParams,
-): Promise<BotSuggestionClaimResult> {
-  return runDaemonWrite(
-    getReadyOwnerClient,
-    'core.bots.suggestions.claim',
-    true,
-    (client) =>
-      client.instruction(
-        'core.bots.suggestions.claim',
-        params,
-        instructionCallOptions(client.signal, params.requestKey),
-      ),
-    null,
-    botWorkUnavailable,
-  );
-}
-
-function botDecisionsUnavailable(): Promise<never> {
-  return Promise.reject(
-    botsStorageUnavailable(
-      "This Bot's decisions aren't available right now. Try again.",
-    ),
-  );
-}
-
-function botDecisionsOff(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'capability_unavailable',
-    code: 'core.bots.unavailable',
-    message: 'Bot decisions are off.',
-    details: { reason: 'experiment_off' },
-    retry: { kind: 'never' },
-  });
-}
-
-export function listBotDecisionsInDaemon(
-  params: BotDecisionsListParams,
-): Promise<BotDecisionsListResult> {
-  if (!isBotDecisionsEnabled()) return Promise.reject(botDecisionsOff());
-  return runDaemonRead(
-    getReadyOwnerClient,
-    'core.bots.decisions.list',
-    (client) => client.query('core.bots.decisions.list', params),
-    botDecisionsUnavailable,
-  );
-}
-
-export function readBotDecisionArtifactInDaemon(
-  params: BotDecisionsReadArtifactParams,
-): Promise<BotDecisionsReadArtifactResult> {
-  if (!isBotDecisionsEnabled()) return Promise.reject(botDecisionsOff());
-  return runDaemonRead(
-    getReadyOwnerClient,
-    'core.bots.decisions.readArtifact',
-    (client) => client.query('core.bots.decisions.readArtifact', params),
-    botDecisionsUnavailable,
-  );
-}
-
-export function applyBotDecisionInDaemon(
-  params: BotDecisionsApplyParams,
-): Promise<BotDecisionsApplyResult> {
-  if (!isBotDecisionsEnabled()) return Promise.reject(botDecisionsOff());
-  return runDaemonWrite(
-    getReadyOwnerClient,
-    'core.bots.decisions.apply',
-    true,
-    (client) =>
-      client.instruction(
-        'core.bots.decisions.apply',
-        params,
-        instructionCallOptions(client.signal, params.requestKey),
-      ),
-    null,
-    botDecisionsUnavailable,
-  );
-}
-
-export function answerBotDecisionInDaemon(
-  params: BotDecisionsAnswerParams,
-  canSend: () => boolean = () => true,
-): Promise<BotDecisionsAnswerResult> {
-  if (!isBotDecisionsEnabled()) return Promise.reject(botDecisionsOff());
-  return runDaemonWrite(
-    getReadyOwnerClient,
-    'core.bots.decisions.answer',
-    true,
-    (client) =>
-      canSend()
-        ? client.instruction(
-            'core.bots.decisions.answer',
-            params,
-            instructionCallOptions(client.signal, params.requestKey),
-          )
-        : Promise.reject(botDecisionsOff()),
-    null,
-    botDecisionsUnavailable,
-  );
-}
-
+/**
+ * Runs a legacy Orchestrator task migration step (`start`, `resume`, or
+ * `delivered`) in `core-daemon` over the proven owner session (CAN-9910 B3a).
+ * Fails closed to `{ status: 'pending', step: 'admission' }` if the daemon is
+ * unreachable or drops mid-call so the caller retries cleanly from the journal.
+ */
 export async function runLegacyTaskMigrationInDaemon(
   params: BotLegacyMigrationRunParams,
 ): Promise<BotLegacyMigrationRunResult> {
@@ -4227,6 +4308,11 @@ export async function runLegacyTaskMigrationInDaemon(
   }
 }
 
+/**
+ * Reads a legacy Orchestrator task's migration journal state from `core-daemon`
+ * (CAN-9910 B3a). Returns `{ state: 'unreadable' }` if the daemon cannot be
+ * reached so the dialog never starts a duplicate Bot over an unseen journal.
+ */
 export async function getLegacyTaskMigrationInDaemon(
   taskId: string,
 ): Promise<BotLegacyMigrationGetResult> {
@@ -4261,6 +4347,10 @@ export async function getLegacyTaskMigrationInDaemon(
   }
 }
 
+/**
+ * Lists all readable legacy Orchestrator task migration journals held by
+ * `core-daemon` (CAN-9910 B3a).
+ */
 export async function listLegacyTaskMigrationsInDaemon(): Promise<
   readonly BotLegacyMigrationListing[]
 > {
@@ -4299,6 +4389,15 @@ export async function listLegacyTaskMigrationsInDaemon(): Promise<
   }
 }
 
+/**
+ * Subscribes to Bot registry/settings/monitor changes from `core-daemon`
+ * (`core.bots.events`) on selected hosts, plus local store commits (B3
+ * archive/delete and fallback).
+ *
+ * Uses one shared daemon stream fanned out to all local listeners, with a
+ * catch-up `registry_changed` notice on every stream open/reopen and immediate
+ * local emission after main's own daemon writes.
+ */
 export function subscribeDaemonBotEvents(
   onEvent: (event: BotEventsItem) => void,
 ): () => void {
@@ -4315,6 +4414,7 @@ export function subscribeDaemonBotEvents(
   };
 }
 
+/** Resets cached stores, shared event stream, and owner handler registration (tests only). */
 export function resetDaemonBotsRouteForTesting(): void {
   void disposeDaemonBotsRoute();
   for (const entry of archiveStops.values()) clearTimeout(entry.timer);
@@ -4322,7 +4422,9 @@ export function resetDaemonBotsRouteForTesting(): void {
   routeLifetime = new AbortController();
   resetMainBotStoreContextForTesting();
   fallbackProposalStore = null;
+  fallbackDisposeInFlight = null;
   botDeliveriesStartupUnlocked = false;
+  daemonB2Owned = false;
   ownerClaimUnsupported = false;
   instructionChangesSingleton = null;
   queuedBotsGate = null;

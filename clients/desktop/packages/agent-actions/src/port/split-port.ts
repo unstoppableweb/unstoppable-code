@@ -25,9 +25,11 @@ export interface AgentForkChatInput {
 export interface AgentForkChatReceipt {
   chatId: string;
   worktreeId: string;
+  /** Saved transcript copied into a new native session, without hidden state. */
   contextTransfer?: 'transcript';
 }
 
+/** Host-side fork of the calling chat into an independent chat. */
 export interface AgentForkPort<H> {
   forkChat(
     input: AgentForkChatInput,
@@ -35,10 +37,15 @@ export interface AgentForkPort<H> {
   ): Promise<AgentForkChatReceipt>;
 }
 
+/**
+ * The split-agent tools over a fork port. Forks count against the limits;
+ * branched agents need a host with local worktrees and are not offered.
+ */
 export function createForkSplitPort<H>(options: {
   fork: AgentForkPort<H>;
   environment: Pick<AgentEnvironmentPort<H>, 'callerDepth'>;
   limits: AgentActionLimitsPort | null;
+  /** The same receipt store the host's environment family uses. */
   receipts: AgentActionReceiptStore<H>;
 }): AgentActionSplitPort<H> {
   const type = AGENT_ACTION_TOOL_DISPLAY_NAMES.start_forked_agent;

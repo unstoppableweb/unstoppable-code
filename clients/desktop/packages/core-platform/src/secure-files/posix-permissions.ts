@@ -32,6 +32,12 @@ function checkMode(stats: BigIntStats, expected: number): PermissionResult {
       );
 }
 
+/**
+ * Restriction and Darwin ACL checks use a no-follow handle whose identity,
+ * kind and owner match the checked path. Darwin clears and proves its ACL by fd.
+ * Parents are the caller's private precondition: re-checks narrow, but do not
+ * eliminate, races inside them. A node its owner cannot read is unverifiable.
+ */
 export async function posixPermissions(
   request: PermissionRequest,
   uid: number | undefined,

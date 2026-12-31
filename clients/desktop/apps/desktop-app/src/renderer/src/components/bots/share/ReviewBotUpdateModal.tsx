@@ -17,6 +17,7 @@ import {
   reviewSharedBotUpdate,
 } from '@/lib/bots/shared-bot-updates';
 
+/** Desktop-only copy, as the install modal's (CAN-9527). */
 const COPY = {
   title: 'Review update',
   loading: 'Checking the update…',
@@ -52,6 +53,7 @@ const COPY = {
     `Changed workflow routines, turned off and held for your review again: ${names.join(', ')}`,
   workflowsRemoved: (names: readonly string[]): string =>
     `Removed workflow routines: ${names.join(', ')}`,
+  // Every schedule of a workflow whose text Update writes is held.
   ownSchedulesHeld:
     'Your own schedules of a changed workflow turn off too, until you review it and turn them on.',
   newInstructions: 'New instructions',
@@ -68,6 +70,10 @@ type RefusalReason = Extract<
   { status: 'refused' }
 >['reason'];
 
+/**
+ * Main's closed refusal reasons, in this window's words. `retry` loads the
+ * review again; `failed` from Update tries Update again instead.
+ */
 const REFUSALS: Readonly<
   Record<RefusalReason, { readonly message: string; readonly retry: boolean }>
 > = {
@@ -97,7 +103,9 @@ type Phase =
       readonly kind: 'message';
       readonly message: string;
       readonly retry: boolean;
+      /** Update stopped part way: Try again repeats it for this version. */
       readonly resume?: string;
+      /** The share moved since Review: the retry reads "Review again". */
       readonly newer?: true;
     }
   | {
@@ -108,6 +116,7 @@ type Phase =
       readonly applying: boolean;
     };
 
+/** What Update does with the copy's name, when the creator renamed it. */
 function nameLine({
   before,
   after,
@@ -123,6 +132,10 @@ function nameLine({
   }
 }
 
+/**
+ * One line per change, then "Your changes will be replaced" where the
+ * person edited it. The instructions follow as text.
+ */
 function summaryLines(diff: BotSharedUpdateDiff): string[] {
   const { name, identity, instructions, plugins, routines } = diff;
   const { workflows } = routines;
@@ -164,10 +177,16 @@ function summaryLines(diff: BotSharedUpdateDiff): string[] {
   return lines.length > 0 ? lines : [COPY.noChanges];
 }
 
+/** The diff viewer shows no change for a final newline alone. */
 function withoutFinalNewline(text: string): string {
   return text.replace(/\r?\n$/, '');
 }
 
+/**
+ * The instructions before and after, as a diff. The new text alone when
+ * there is nothing to compare: main left out the old one (both are too
+ * long), or the copy already has the new one.
+ */
 function InstructionsChange({
   before,
   after,
@@ -205,6 +224,7 @@ function InstructionsChange({
           variant="tint"
           size="xs"
           font="sans"
+          // CodeBlock blocks its own content in replay.
           className="max-h-60"
           data-testid="bot-update-instructions"
         >
@@ -218,9 +238,20 @@ function InstructionsChange({
 interface ReviewBotUpdateModalProps {
   readonly botId: string;
   readonly onClose: () => void;
+  /**
+   * The copy has no update to take, or Update just wrote it: its notice is
+   * checked again.
+   */
   readonly onUpToDate: () => void;
 }
 
+/**
+ * Review update for a shared Bot's copy (CAN-9529): what an update would
+ * change, with "Your changes will be replaced" on the parts the person
+ * edited, the instructions before and after, and Update (S7b), which writes
+ * the version shown and closes. Update reads "Try again" while an earlier
+ * one hasn't finished.
+ */
 export function ReviewBotUpdateModal({
   botId,
   onClose,

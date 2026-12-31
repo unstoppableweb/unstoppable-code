@@ -1,11 +1,10 @@
 import type { PersistedChatTab } from '@canopy/agent-transcript/chat-state/types';
 
-export { isRootUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
-
 export type InterruptedTurns = NonNullable<
   PersistedChatTab['interruptedTurns']
 >;
 
+/** Records a turn an app restart interrupted, awaiting a resume. */
 export function withInterruptedTurn(
   turns: InterruptedTurns | undefined,
   userMessageId: string,
@@ -13,6 +12,11 @@ export function withInterruptedTurn(
   return { ...turns, [userMessageId]: turns?.[userMessageId] ?? {} };
 }
 
+/**
+ * Settles every interrupted turn still awaiting a resume when the turn of
+ * `userMessageId` starts: a resume continues them, any other turn abandons
+ * them. Returns the record and the turns it abandoned.
+ */
 export function succeedInterruptedTurns(
   turns: InterruptedTurns | undefined,
   userMessageId: string,
@@ -35,21 +39,12 @@ export function succeedInterruptedTurns(
   return { turns: next ?? turns, abandoned };
 }
 
-export function succeedByAcceptedMessage(
-  tab: Pick<PersistedChatTab, 'messages' | 'interruptedTurns'>,
-  userMessageId: string,
-): ReturnType<typeof succeedInterruptedTurns> {
-  const resume = tab.messages.find(
-    ({ id }) => id === userMessageId,
-  )?.autoResume;
-  return succeedInterruptedTurns(
-    tab.interruptedTurns,
-    userMessageId,
-    resume !== undefined,
-    resume?.resumesUserMessageId,
-  );
-}
-
+/**
+ * The turn that carries a watched turn on: the watched turn itself, or the
+ * last resume in its chain of resumes. `awaitingResume` when that turn was
+ * interrupted and nothing resumed it yet; `abandoned` when another turn
+ * started instead.
+ */
 export function resolveTurnSuccession(
   turns: InterruptedTurns | undefined,
   userMessageId: string,
@@ -76,6 +71,7 @@ export function resolveTurnSuccession(
   }
 }
 
+/** The interrupted turns a turn resumes, nearest first. */
 export function resumedTurns(
   turns: InterruptedTurns | undefined,
   userMessageId: string,

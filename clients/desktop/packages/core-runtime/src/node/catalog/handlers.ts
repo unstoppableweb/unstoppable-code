@@ -60,12 +60,14 @@ export const CORE_CATALOG_SELECTION_RESOURCE = 'core.catalog.selection';
 export const CORE_CATALOG_SOURCE_RESOURCE = 'core.catalog.source';
 export const CORE_CATALOG_ENTRY_RESOURCE = 'core.catalog.entry';
 
+/** The refresh classification recorded when the refresh was admitted. */
 const RecordedRefreshAcknowledgementSchema =
   CatalogSourceRefreshResultSchema.pick({
     acceptedSources: true,
     scanOnlySources: true,
   });
 
+/** An install receipt recorded before per-provider outcomes (CAN-5859). */
 const LegacyPluginInstallOutcomeSchema = CatalogPluginInstallResultSchema.pick({
   entryId: true,
   providers: true,
@@ -115,6 +117,11 @@ function fail(
   );
 }
 
+/**
+ * Kind `collection` on publish and unpublish is a contract only (CAN-4170
+ * 5a): refused before any catalog read, cloud request or operation record
+ * until 5b serves it.
+ */
 const collectionShareUnavailable = (): CanopyOperationError =>
   fail(
     'capability_unavailable',
@@ -137,11 +144,13 @@ const selectionNotFound = (cause?: unknown): CanopyOperationError =>
     cause,
   });
 
+/** Scope keys that are present with a value. */
 const presentKeys = (scope: CanopyWorkspaceScope): string[] =>
   Object.entries(scope)
     .filter(([, value]) => value !== undefined)
     .map(([key]) => key);
 
+/** The selection scope a request names, or the error it answers with. */
 export function catalogSelectionScopeOf(
   scope: CanopyWorkspaceScope,
   targetId: string | null | undefined,
@@ -195,8 +204,13 @@ async function readSnapshot(
   }
 }
 
+/** The kind an entry id names: every catalog entry id is `<kind>:<rest>`. */
 const entryIdKind = (id: string): string => id.slice(0, id.indexOf(':'));
 
+/**
+ * The snapshot for a read covering `kinds`. A kind the host could not read
+ * fails the read rather than answering without its entries.
+ */
 async function readSnapshotCovering(
   host: CoreCatalogHost,
   kinds: readonly string[],
@@ -243,6 +257,7 @@ function resolveIds(
   return resolution.refs;
 }
 
+/** The payload a host refusal answers with; null when `map` does not name it. */
 function refusalError(
   error: unknown,
   map: Partial<
@@ -254,6 +269,7 @@ function refusalError(
   return build ? build(error.cause) : null;
 }
 
+/** A host's pre-send outage refusal names its reason (CAN-9913). */
 function hasOutageReason(details: unknown): boolean {
   return (
     typeof details === 'object' &&
@@ -263,6 +279,7 @@ function hasOutageReason(details: unknown): boolean {
   );
 }
 
+/** A downstream failure whose effect may have run: retry the same key. */
 function mayHaveCompleted(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError &&
@@ -275,6 +292,7 @@ const exactlyBoth = (providers: readonly string[]): boolean =>
   providers.includes('claude') &&
   providers.includes('codex');
 
+/** `core.catalog.source.list` over any host that lists sources: the desktop dispatcher and the daemon (CAN-9057). */
 export function createCoreCatalogSourceListQuery(
   host: Pick<CoreCatalogHost, 'listSources'>,
 ): CatalogSourceListQuery {
@@ -307,14 +325,18 @@ export function createCoreCatalogSourceListQuery(
   };
 }
 
+/** A workspace selection save refused before its W5 write (CAN-9911 T05). */
 export const CATALOG_SELECTION_NOT_WRITTEN = { reason: 'not_written' } as const;
 
 export function createCoreCatalogHandlers(options: {
   host: CoreCatalogHost;
   runs: CatalogMutationRuns;
+  clock?: () => Date;
+  /** Whether a source write by this caller refuses a daemon outage (CAN-9913). */
   failClosed?: (context: CanopyHandlerContext) => boolean;
 }): CoreCatalogHandlers {
   const { host, runs } = options;
+  const clock = options.clock ?? ((): Date => new Date());
 
   const writeWorkspaceSelection = async (
     scope: Extract<CatalogSelectionScope, { kind: 'workspace' }>,
@@ -335,6 +357,8 @@ export function createCoreCatalogHandlers(options: {
       );
       refs = resolveIds(params.selectedItemIds, snapshot, current);
     } catch (error) {
+      // Refused before the W5 write was dispatched: the caller's prepared
+      // preimage was not used. The detail survives keyed normalization.
       throw error instanceof CanopyOperationError &&
         error.payload.kind === 'unavailable'
         ? new CanopyOperationError(
@@ -388,6 +412,8 @@ export function createCoreCatalogHandlers(options: {
   return {
     queries: {
       'core.catalog.snapshot.get': async (params) => {
+        // The hosted model catalog's revision (CAN-6093); only the web core
+        // advertises it.
         if (params.revision !== undefined)
           throw new CanopyOperationError({
             kind: 'capability_unavailable',
@@ -426,7 +452,7 @@ export function createCoreCatalogHandlers(options: {
             })),
           ),
           entries,
-          generatedAt: new Date().toISOString(),
+          generatedAt: clock().toISOString(),
         };
       },
       'core.catalog.selection.get': async (params) => {
@@ -478,6 +504,9 @@ export function createCoreCatalogHandlers(options: {
           return result(
             await writeWorkspaceSelection(scope, params, context, key),
           );
+        // A recorded key replays without reading anything. A new key reads
+        // before admission, so a transient read failure stays retryable
+        // under the same key instead of becoming its outcome.
         const recorded = await runs.recordedOperationId({
           kind: 'core.catalog.selection.update',
           context,
@@ -517,6 +546,7 @@ export function createCoreCatalogHandlers(options: {
               ),
             };
             const refs = resolveIds(params.selectedItemIds, snapshot, current);
+            // CAN-5898: refuse before writing what the ledger cannot record.
             if (
               !isBoundedCanopyJsonValue({
                 revision: Number.MAX_SAFE_INTEGER,
@@ -562,6 +592,8 @@ export function createCoreCatalogHandlers(options: {
             const parsed = CatalogSourceUpsertResultSchema.safeParse(outcome);
             return parsed.success ? parsed.data : null;
           },
+          // An add whose outcome is unknown leaves the upsert open; a
+          // same-key retry reconciles under the derived key (CAN-9911 S1).
           unsettled: mayHaveCompleted,
           effect: async (attempt) => {
             try {
@@ -579,6 +611,7 @@ export function createCoreCatalogHandlers(options: {
                   'The source may have been added. Retry with the same key to finish it.',
                   { retry: { kind: 'same_idempotency_key' }, cause: error },
                 );
+              // A window's outage refusal keeps its retry and reason (CAN-9913).
               if (
                 failClosed &&
                 error instanceof CanopyOperationError &&
@@ -692,6 +725,9 @@ export function createCoreCatalogHandlers(options: {
             'This core refreshes both providers of a source.',
           );
         if (context.signal.aborted) throw canopyCancelledError();
+        // A retry of a recorded refresh replays its recorded acknowledgement
+        // without reading the sources; a reused key conflicts before reading
+        // current sources so a deleted source cannot mask the conflict.
         const receiptState = await runs.receiptState({
           kind: 'core.catalog.source.refresh',
           context,
@@ -716,6 +752,7 @@ export function createCoreCatalogHandlers(options: {
         );
         const requested =
           params.sourceIds === 'all' ? [...byId.keys()] : params.sourceIds;
+        // The receipt records every accepted source, so it stays bounded.
         if (requested.length > CATALOG_REFRESH_MAX_SOURCES)
           throw fail(
             'resource_exhausted',
@@ -743,6 +780,9 @@ export function createCoreCatalogHandlers(options: {
           acceptedSources: [...requested],
           scanOnlySources: scanOnlySourceIds,
         };
+        // CAN-5898: the acknowledgement records at admission, and the
+        // outcome names no more than it, so both fit the ledger. A recorded
+        // request replays what it recorded, so only a new one is checked.
         if (!recorded && !isBoundedCanopyJsonValue(acknowledgement))
           throw fail(
             'resource_exhausted',
@@ -779,6 +819,7 @@ export function createCoreCatalogHandlers(options: {
               scanOnlySourceIds,
               failClosed: options.failClosed?.(context) === true,
             });
+            // An empty `'all'` names no source that could have failed.
             if (
               requested.length > 0 &&
               requested.every((id) => outcome.failed.includes(id))
@@ -867,6 +908,7 @@ export function createCoreCatalogHandlers(options: {
                 }) ?? error
               );
             }
+            // A requested provider the host does not report installed failed.
             const providers = [...params.providers].sort();
             const installedProviders = providers.filter((provider) =>
               installed.includes(provider),
@@ -883,6 +925,7 @@ export function createCoreCatalogHandlers(options: {
           },
         }),
       'core.catalog.entry.publish': async (params, context) => {
+        // CAN-4170 5a: before the run records anything.
         if (params.kind === 'collection') throw collectionShareUnavailable();
         return runs.run({
           kind: 'core.catalog.entry.publish',
@@ -914,6 +957,8 @@ export function createCoreCatalogHandlers(options: {
               params.expectedAccountId === undefined
                 ? {}
                 : { expectedAccountId: params.expectedAccountId };
+            // A plugin without a package publishes its public marketplace
+            // source; with one, its consented files upload (CAN-6176 D13).
             const publishFoundPlugin =
               (
                 publishTarget: (
@@ -998,6 +1043,8 @@ export function createCoreCatalogHandlers(options: {
                       { code: 'core.catalog.entryReadOnly', cause },
                     ),
                   'publish-revision-moved': moved,
+                  // The cloud names the other local marketplace; its message
+                  // carries no secret, only the plugin's and that one's names.
                   'publish-account-mismatch': (cause) =>
                     fail(
                       'failed_precondition',
@@ -1032,6 +1079,8 @@ export function createCoreCatalogHandlers(options: {
                         cause,
                       },
                     ),
+                  // CAN-7226: the host's message names the skill or plugin,
+                  // the file and the rule, never the matched text.
                   'publish-secret-detected': (cause) =>
                     fail(
                       'failed_precondition',
@@ -1047,6 +1096,8 @@ export function createCoreCatalogHandlers(options: {
                         cause,
                       },
                     ),
+                  // CAN-7037: the wording is for the security reviewer to
+                  // confirm; it names the cause and what the person can do.
                   'publish-audience-wider': (cause) =>
                     fail(
                       'failed_precondition',
@@ -1070,6 +1121,8 @@ export function createCoreCatalogHandlers(options: {
                     fail(
                       'unavailable',
                       'The cloud catalog cannot be reached right now.',
+                      // The run records this failure under its key, so only
+                      // a new request (and key) reaches the cloud again.
                       { code: 'core.catalog.remoteUnavailable', cause },
                     ),
                 }) ?? error
@@ -1134,6 +1187,7 @@ export function createCoreCatalogHandlers(options: {
                     fail(
                       'unavailable',
                       'The cloud catalog cannot be reached right now.',
+                      // Recorded under its key, like a publish failure.
                       { code: 'core.catalog.remoteUnavailable', cause },
                     ),
                 }) ?? error

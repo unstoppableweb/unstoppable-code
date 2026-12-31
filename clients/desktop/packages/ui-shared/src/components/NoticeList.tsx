@@ -14,6 +14,11 @@ export interface NoticeListItemProps extends Omit<
   children: ReactNode;
 }
 
+/**
+ * A bulleted list inside a `Notice` message. The message slot is an inline
+ * span, so the list is built from spans carrying list roles rather than a
+ * `<ul>`, which the HTML content model would not allow there.
+ */
 export function NoticeList({
   children,
   ...rest
@@ -25,6 +30,11 @@ export function NoticeList({
   );
 }
 
+/**
+ * One item: a bullet, then text that hangs past it (`pl-4 -indent-4`) when it
+ * wraps. The bullet is typography, not an icon, and is hidden from assistive
+ * technology because the list roles already convey the structure.
+ */
 export function NoticeListItem({
   children,
   ...rest

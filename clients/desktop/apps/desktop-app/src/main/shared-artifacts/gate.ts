@@ -5,6 +5,10 @@ import {
 import { signedInAccountId } from '../ipc/cloud-chats';
 import { sharedArtifactFailure } from './hosted-client';
 
+/**
+ * Shared artifacts on desktop (CAN-8018) need a signed-in cloud account. A
+ * local-only build never has one, so the feature stays off there.
+ */
 export async function sharedArtifactsEnabled(): Promise<boolean> {
   try {
     return (await signedInAccountId()) !== null;
@@ -13,11 +17,16 @@ export async function sharedArtifactsEnabled(): Promise<boolean> {
   }
 }
 
+/** The account and key one action runs under, captured at its start. */
 export interface SharedArtifactAccount {
   readonly accountId: string;
   readonly credentials: CanopyCloudCredentialContext;
 }
 
+/**
+ * The gate plus the account an action runs under. Rejects with
+ * `capability_unavailable` when nobody is signed in.
+ */
 export async function requireSharedArtifactAccount(): Promise<SharedArtifactAccount> {
   let accountId: string | null;
   let credentials: CanopyCloudCredentialContext;
@@ -30,6 +39,8 @@ export async function requireSharedArtifactAccount(): Promise<SharedArtifactAcco
     throw sharedArtifactFailure('capability_unavailable');
   }
   if (accountId === null) throw sharedArtifactFailure('capability_unavailable');
+  // The two reads raced an account switch: refuse rather than pair one
+  // account's id with another's key.
   if (
     credentials.account?.id !== undefined &&
     credentials.account.id !== accountId
@@ -38,14 +49,7 @@ export async function requireSharedArtifactAccount(): Promise<SharedArtifactAcco
   return { accountId, credentials };
 }
 
-export async function forSharedArtifactAccount<Result>(
-  accountId: string,
-  read: (account: SharedArtifactAccount) => Result,
-): Promise<Result | null> {
-  const account = await requireSharedArtifactAccount();
-  return account.accountId === accountId ? read(account) : null;
-}
-
+/** True while `account` is still the signed-in account. */
 export async function isCurrentSharedArtifactAccount(
   account: SharedArtifactAccount,
 ): Promise<boolean> {

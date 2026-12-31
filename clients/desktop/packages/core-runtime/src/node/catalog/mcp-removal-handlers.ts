@@ -22,6 +22,8 @@ import type {
   CanopyDispatcherInstructionHandlerMap,
 } from '../../runtime/types';
 
+// The daemon commits to the source identity and both exact documents. The
+// nonce keeps the pin distinct across inspections. It is never a force input.
 export function mcpRemovalStatePin(
   nonce: string,
   serverId: string,
@@ -59,8 +61,8 @@ export interface CoreMcpRemovalHost {
   force(
     request: ForceMcpRemovalRequest,
     caller: CanopyCallerDescriptor,
-    signal?: AbortSignal,
   ): Promise<ForceMcpRemovalResult>;
+  /** The daemon-only confirm step (CAN-10223); absent on other hosts. */
   confirmCredentials?(
     request: ConfirmMcpRemovalCredentialsRequest,
     caller: CanopyCallerDescriptor,
@@ -75,6 +77,11 @@ export function removalAuthorizationError(): CanopyOperationError {
   });
 }
 
+/**
+ * A host's typed refusal passes through when it fits the force error schema
+ * (retry `never`, no code or `removalUnavailable`); anything else is the
+ * generic unconfirmed answer, so no path, document or parser detail leaks.
+ */
 export function forcedRemovalError(error: unknown): CanopyOperationError {
   if (
     error instanceof CanopyOperationError &&
@@ -91,6 +98,7 @@ export function forcedRemovalError(error: unknown): CanopyOperationError {
   });
 }
 
+/** No policy or storage duplicate: the host retains one repository and OAuth owner. */
 export function createCoreMcpRemovalHandlers(host: CoreMcpRemovalHost): {
   queries: CanopyDispatcherHandlerMap<
     typeof CORE_CATALOG_MCP_REMOVAL_QUERY_DEFINITIONS
@@ -121,6 +129,8 @@ export function createCoreMcpRemovalHandlers(host: CoreMcpRemovalHost): {
             retry: { kind: 'same_request' },
           });
         }
+        // Protocol rule 5: only a revision-2 caller gets the pin. Any other
+        // caller gets the exact version-1 result.
         const { statePin, ...result } = answer;
         return request.revision ===
           CORE_CATALOG_MCP_REMOVAL_INSPECT_PIN_REVISION &&
@@ -131,6 +141,7 @@ export function createCoreMcpRemovalHandlers(host: CoreMcpRemovalHost): {
     },
     instructions: {
       'core.catalog.mcpServer.removal.force': async (request, context) => {
+        // Also guard direct handler use; request fields can never confer this grant.
         if (!context.caller.grants.includes(MCP_REMOVAL_GRANT))
           throw removalAuthorizationError();
         try {
@@ -144,7 +155,6 @@ export function createCoreMcpRemovalHandlers(host: CoreMcpRemovalHost): {
                 : { recoveryId: request.recoveryId }),
             },
             context.caller,
-            context.signal,
           );
         } catch (error) {
           throw forcedRemovalError(error);

@@ -9,6 +9,14 @@ import {
 import type { WorkspaceTemplateShareSummary } from '@canopy/protocol';
 import { FormSectionHeading } from './FormSectionHeading';
 
+/**
+ * How many Blueprints render before the rest fold behind a reveal link
+ * (CAN-2964 §7.1): the picker must not turn the create panel into a catalog.
+ *
+ * Six is the size of the curated set, so today it shows in full and no reveal
+ * link renders. The link is not dead code — the curated set is server-side
+ * editable, so a seventh Blueprint brings it straight back.
+ */
 const VISIBLE_BLUEPRINT_LIMIT = 6;
 
 export interface BlueprintPickerProps {
@@ -16,12 +24,28 @@ export interface BlueprintPickerProps {
   readonly sharedTemplates?: readonly WorkspaceTemplateShareSummary[];
   readonly loading: boolean;
   readonly unavailable: boolean;
+  /**
+   * `null` is nothing selected, a string is a Blueprint. There is no third
+   * "explicitly empty" state: not picking one IS the empty project, so the
+   * picker has no option that means the same thing as leaving it alone.
+   */
   readonly selectedExternalId: string | null;
   readonly onSelect: (externalId: string | null) => void;
   readonly onRetry: () => void;
   readonly disabled?: boolean;
 }
 
+/**
+ * Curated Blueprint picker for the Work-mode create-project panel.
+ *
+ * Nothing is preselected (CAN-2964 §9.2): confirming the modal without
+ * touching the picker takes the plain create path. The picker never reads the
+ * onboarding role — leaving that read out is what keeps it from drifting back
+ * into a preselect.
+ *
+ * Each chip is the shared `StartingPointChip`, the same toggle the web
+ * Add workspace dialog renders.
+ */
 export function BlueprintPicker({
   blueprints,
   sharedTemplates = [],
@@ -120,6 +144,9 @@ export function BlueprintPicker({
                 </Button>
               </p>
             )}
+            {/* The explanation is the heading's subtitle (CAN-3453); only a
+              selected starting point's description or the unavailable notice
+              sits under the chips. */}
             {unavailable ? (
               <p className="text-xs fg-secondary">
                 Starting points are unavailable right now.{' '}

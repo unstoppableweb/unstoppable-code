@@ -9,6 +9,7 @@ export interface AppActivationWindowHelpersDeps<TWindow> {
   lastFocusedAt: (window: TWindow) => number | undefined;
   focusWindow: (window: TWindow) => void;
   ensureMainWindow: () => Promise<void>;
+  onRecreationFailure?: (error: unknown) => void;
 }
 
 export interface AppActivationWindowHelpers<TWindow> {
@@ -34,18 +35,24 @@ export function collectAppActivationWindows<TWindow>(
   };
 }
 
+/**
+ * Bring forward the window a Dock click or the tray chose (CAN-4247). No
+ * `steal`: the user already activated the app.
+ */
 export function bringAppWindowForwardWithDeps<TWindow>(
   target: AppActivationTarget<TWindow>,
   deps: Pick<
     AppActivationWindowHelpersDeps<TWindow>,
-    'focusWindow' | 'ensureMainWindow'
+    'focusWindow' | 'ensureMainWindow' | 'onRecreationFailure'
   >,
 ): void {
   if (target.kind === 'focus') {
     deps.focusWindow(target.window);
     return;
   }
-  deps.ensureMainWindow().catch(reportMainWindowRecreationFailure);
+  const onRecreationFailure =
+    deps.onRecreationFailure ?? reportMainWindowRecreationFailure;
+  deps.ensureMainWindow().catch(onRecreationFailure);
 }
 
 export function createAppActivationWindowHelpers<TWindow>(

@@ -27,11 +27,21 @@ import {
 import type { AgentActionCall } from '../surface/family';
 import type { AgentActionToolResult, AgentJsonSchema } from './definition';
 
+/*
+ * AddFeedEntry, SearchFeedEntries and UpdateFeedEntry on the agent action
+ * surface (CAN-6313). Their descriptions, JSON Schemas, argument checks and
+ * result text are the protocol's Feed tool contract (`core/ledger/tools.ts`),
+ * the one desktop's tools runtime renders through, so the model sees the same
+ * tool on every host. The host's `AgentFeedPort` runs the Ledger operations
+ * as the calling chat.
+ */
+
 export type AgentFeedToolKey =
   | 'add_ledger_entry'
   | 'search_ledger_entries'
   | 'update_ledger_entry';
 
+/** The names the Feed tools' descriptions and hints use. */
 function descriptionNames(brand: AgentActionBrand): {
   readonly appName: string;
   readonly searchCodexToolName: string;
@@ -69,15 +79,24 @@ export function feedToolJsonSchema(key: AgentFeedToolKey): AgentJsonSchema {
   }
 }
 
+/** Open statuses: the ones an owner keeps current. */
 const OPEN_LEDGER_STATUSES: readonly LedgerStatus[] = [
   'TODO',
   'IN_PROGRESS',
   'BLOCKED',
   'NEEDS_REVIEW',
 ];
+/** Open operations the hint after a top-level task names. */
 const OPEN_OPERATION_HINT_LIMIT = 3;
+/** The name the hint tells the agent to search with. */
 const SEARCH_TOOL_NAME = 'SearchFeedEntries';
 
+/**
+ * A keyed write's key: the model's `requestKey`, which holds across
+ * sessions, else the provider invocation, so a redelivered call dedupes
+ * while a new call never aliases an earlier receipt. Undefined when the call
+ * carries neither; the port then mints a fresh key.
+ */
 function idempotencyKeyOf(
   requestKey: string | undefined,
   call: AgentActionCall<unknown>,
@@ -101,6 +120,7 @@ function failureResult(
     : ledgerFailureResult(refusal.failure, site, error.selfActorId);
 }
 
+/** Names open operations a newly added top-level task could sit under. */
 async function openOperationsHint<H>(
   port: AgentFeedPort<H>,
   call: AgentActionCall<H>,
@@ -123,6 +143,7 @@ async function openOperationsHint<H>(
       SEARCH_TOOL_NAME,
     );
   } catch {
+    // The write already committed; a failed or cancelled hint is best effort.
     return undefined;
   }
 }
@@ -141,6 +162,7 @@ async function runCommand(
       explicitKey: requestKey !== undefined,
     });
   }
+  // A follow-up hint must never turn a committed write into a failure.
   const additionalLine =
     afterSuccess === undefined ? undefined : await afterSuccess();
   return ledgerCommandResult(
@@ -150,6 +172,7 @@ async function runCommand(
   );
 }
 
+/** Runs one Feed tool call through the host's Feed port. */
 export async function executeFeedTool<H>(
   key: AgentFeedToolKey,
   rawArgs: unknown,

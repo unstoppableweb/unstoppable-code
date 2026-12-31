@@ -16,8 +16,18 @@ import {
 import { InvoiceRowView } from './invoice-row';
 import { BalanceSettingsRowLayout } from './balance-settings-row-layout';
 
+// The personal Billing page's loading states, with sample figures inside
+// `Skeleton`. The live rows mount payment controls, the purchase provider and
+// the host's billing slots, which a skeleton must not reach, so the samples
+// draw the rows' layouts (or their markup, for the plain rows) with plain
+// buttons instead of mounting them.
+
 const noop = (): void => undefined;
 
+/**
+ * The balance at the head of the Balance section, drawn by the loaded row's
+ * layout with a sample wallet and plain buttons for History and Buy.
+ */
 export function BalanceRowSkeleton(): JSX.Element {
   return (
     <Skeleton loading label="Loading your balance">
@@ -44,6 +54,7 @@ export function BalanceRowSkeleton(): JSX.Element {
   );
 }
 
+/** The Automatic top-up row while the wallet loads: its name as itself. */
 export function AutoTopUpRowSkeleton(): JSX.Element {
   return (
     <Skeleton loading label="Loading automatic top-up">
@@ -60,6 +71,7 @@ export function AutoTopUpRowSkeleton(): JSX.Element {
   );
 }
 
+/** The saved card's row while the billing summary loads. */
 export function PaymentMethodRowSkeleton(): JSX.Element {
   return (
     <Skeleton loading label="Loading your payment method">
@@ -106,6 +118,7 @@ function sampleInvoice(
   };
 }
 
+/** A full first page of invoices (`INVOICES_PAGE_LIMIT`, three). */
 const SAMPLE_INVOICES: readonly InvoiceListItem[] = [
   sampleInvoice(
     '2026-03-01',
@@ -130,6 +143,7 @@ const SAMPLE_INVOICES: readonly InvoiceListItem[] = [
   ),
 ];
 
+/** The Invoices section's rows while the first page loads. */
 export function InvoiceRowsSkeleton(): JSX.Element {
   return (
     <Skeleton loading label="Loading your invoices">
@@ -142,6 +156,10 @@ export function InvoiceRowsSkeleton(): JSX.Element {
   );
 }
 
+/**
+ * `/account/billing` before it loads, section for section: Balance with its
+ * automatic top-up row, Payment methods, then Invoices.
+ */
 export function accountBillingLoadingBody(): JSX.Element {
   return (
     <div className="flex flex-col gap-10">

@@ -6,6 +6,7 @@ import {
   type RelocationTransition,
 } from './transition';
 
+/** A private sibling copy that B will publish by rename, never a canonical identity. */
 export function relocationWorkingPath(
   transition: RelocationTransition,
   workingRoot: string,

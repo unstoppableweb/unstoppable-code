@@ -24,6 +24,7 @@ export interface CostPanelHostProps {
   readonly worktreeId: string;
 }
 
+/** Reports the open Cost panel to App Advisor (see `costPanelUiState`). */
 function CostPanelUiStateReporter({
   store,
   projectId,
@@ -69,6 +70,12 @@ function CostPanelBody({
   );
 }
 
+/**
+ * Whether a cloud scope's Cost reads wait on the web core's manifest
+ * (CAN-7464): a kept tab reads nothing while the manifest read is in flight
+ * or failed. A local scope, or a cloud one once the read lands, reads as
+ * before.
+ */
 function useCloudCostManifest(
   projectId: string,
 ): 'read' | 'pending' | 'failed' {
@@ -80,10 +87,12 @@ function useCloudCostManifest(
   return failed ? 'failed' : 'pending';
 }
 
+/** Try again on a failed manifest read; the read stays one at a time. */
 function retryManifest(): void {
   retryWebCoreServedOperations();
 }
 
+/** The desktop Cost panel (panel kind `cost`) for the panel's own work scope. */
 export function CostPanelHost({
   projectId,
   worktreeId,

@@ -3,21 +3,27 @@ import {
   MCP_HOST_REQUEST_HEADERS,
   MCP_HOST_RESPONSE_MAX_BODY_BYTES,
 } from '@canopy/protocol/canopy-core';
-import { mcpServerRedactedForRevision } from '@canopy/core-runtime/node/catalog/mcp-server-security';
-import type {
-  ReachBackForwarder,
-  ReachBackServer,
-  ReachBackUpstreamResponse,
-} from '@canopy/core-runtime/node/mcp-host-requests';
 import type { McpServerFile } from '@canopy/execution-engine/types/mcp-servers';
-import type { McpServerVaultSlots } from '@canopy/protocol/mcp-servers';
 import type { McpHttpProxyServiceForResolver } from '../../plugins/plugin-resolver';
+import type { ReachBackServer } from './allow-list';
+import type { ReachBackForwarder, ReachBackUpstreamResponse } from './serve';
 
-export interface ReachBackServerRead {
-  readonly file: McpServerFile;
-  readonly vaultSlots: McpServerVaultSlots;
-}
+/**
+ * Forwards a reach-back request to an HTTP server through the integration
+ * server's loopback route (CAN-6176 D25), which injects the config's token
+ * or OAuth credential, so none leaves main. One route per allowed server and
+ * config, registered on first use and dropped when the server is turned off
+ * or the service stops. Every request reads the config again: an edit
+ * replaces the route, and a disabled or deleted config drops it and
+ * forwards nothing, so no call runs on settings the person has changed.
+ *
+ * MCP Streamable HTTP may answer a POST with an event stream; reach-back
+ * answers once (D24), so the stream is read until the JSON-RPC response
+ * for the request arrives and that response is returned as JSON. Progress
+ * notifications before it are dropped in v1.
+ */
 
+/** The route session reach-back registers under, one per account. */
 export const reachBackRouteSession = (accountId: string): string =>
   `cloud-reach-back:${accountId}`;
 
@@ -31,6 +37,7 @@ function unsupported(): ReachBackUpstreamResponse {
   };
 }
 
+/** Reads at most `limit` bytes; null when the body is larger. */
 async function readCapped(
   response: Response,
   limit: number,
@@ -52,6 +59,7 @@ async function readCapped(
   return Buffer.concat(chunks);
 }
 
+/** The JSON-RPC response for `id` in an event stream, or null. */
 export function responseFromEventStream(
   text: string,
   id: unknown,
@@ -92,25 +100,33 @@ function requestId(body: Uint8Array): unknown {
   }
 }
 
+/**
+ * A digest of a server's definition and one config, the settings a reach-back
+ * call goes through. A digest, so nothing that keeps it keeps a token or a
+ * header. Any edit to either changes it.
+ */
 export const serverConfigRevision = (
   serverFile: McpServerFile,
   configId: string,
-): string => {
-  const { definition, configs } = mcpServerRedactedForRevision(
-    serverFile.server,
-  );
-  return createHash('sha256')
+): string =>
+  createHash('sha256')
     .update(
       JSON.stringify([
-        definition,
-        configs.find((config) => config.id === configId) ?? null,
+        serverFile.server.definition,
+        serverFile.server.configs.find((config) => config.id === configId) ??
+          null,
       ]),
     )
     .digest('hex');
-};
 
+/** The body the integration server answers when it can't reach the server. */
 const PROXY_UPSTREAM_FAILURE = 'MCP proxy upstream request failed';
 
+/**
+ * The integration server's own 502 for a server it couldn't reach, as a
+ * failed call (CAN-6659): with the socket error's code, so the server is held
+ * back and reported unreachable, not reached. A server's own 502 passes on.
+ */
 function proxyUpstreamFailure(
   status: number,
   body: Uint8Array | null,
@@ -142,48 +158,44 @@ function proxyUpstreamFailure(
 
 export function createReachBackHttpForwarder(deps: {
   readonly accountId: () => string | null;
-  readonly readServer: (serverId: string) => Promise<ReachBackServerRead>;
+  readonly readServer: (serverId: string) => Promise<McpServerFile>;
   readonly service: McpHttpProxyServiceForResolver & {
     unregisterRoutesForSession(sessionId: string): void;
   };
+  /** The integration server's port while it runs; null when it doesn't. */
   readonly runningPort: () => number | null;
+  /** The person's Proxy port setting, which a stopped server starts on. */
   readonly preferredPort: () => Promise<number>;
   readonly registerRoute: (args: {
-    serverId: string;
     serverFile: McpServerFile;
-    vaultSlots: McpServerVaultSlots;
     configId: string;
     sessionId: string;
     service: McpHttpProxyServiceForResolver;
     port: number;
-    signal: AbortSignal;
-  }) => Promise<{ routeId: string; url: string } | null | 'configChanged'>;
+  }) => Promise<{ routeId: string; url: string } | null>;
   readonly fetch?: typeof fetch;
 }): ReachBackForwarder & {
+  /** Drops the route of a server turned off. */
   forget(serverId: string, configId: string): void;
+  /** Drops every route of an account. */
   close(accountId: string): void;
 } {
   const send = deps.fetch ?? globalThis.fetch;
   interface CachedRoute {
+    /** A digest of the definition and config the route was built from. */
     readonly revision: string;
-    readonly target: Promise<
-      { routeId: string; url: string } | null | 'configChanged'
-    >;
-    readonly registration: AbortController;
-    settled: boolean;
-    waiting: number;
+    readonly target: Promise<{ routeId: string; url: string } | null>;
   }
   const routes = new Map<string, CachedRoute>();
-  const WITHDRAWN = 'The request was withdrawn.';
   const key = (serverId: string, configId: string): string =>
     JSON.stringify([serverId, configId]);
+  // A digest, so the map never keeps a config's token or headers.
   const drop = (id: string): void => {
     const cached = routes.get(id);
     routes.delete(id);
     void cached?.target
       .then((target) => {
-        if (target !== null && target !== 'configChanged')
-          deps.service.unregisterRoute(target.routeId);
+        if (target !== null) deps.service.unregisterRoute(target.routeId);
       })
       .catch(() => undefined);
   };
@@ -191,87 +203,45 @@ export function createReachBackHttpForwarder(deps: {
   const route = async (
     accountId: string,
     server: ReachBackServer,
-  ): Promise<CachedRoute> => {
+  ): Promise<{
+    revision: string;
+    target: Promise<{ routeId: string; url: string } | null>;
+  }> => {
     const id = key(server.serverId, server.configId);
-    let read: ReachBackServerRead;
+    let serverFile: McpServerFile;
     try {
-      read = await deps.readServer(server.serverId);
+      serverFile = await deps.readServer(server.serverId);
     } catch (error) {
+      // Gone or unreadable: nothing runs through the route built before.
       drop(id);
       throw error;
     }
-    const { file: serverFile, vaultSlots } = read;
     const revision = serverConfigRevision(serverFile, server.configId);
     const cached = routes.get(id);
     if (cached?.revision === revision) return cached;
     drop(id);
-    const registration = new AbortController();
     const entry: CachedRoute = {
       revision,
-      registration,
-      settled: false,
-      waiting: 0,
       target: (async () =>
         deps.registerRoute({
-          serverId: server.serverId,
           serverFile,
-          vaultSlots,
           configId: server.configId,
           sessionId: reachBackRouteSession(accountId),
           service: deps.service,
+          // Never a fixed default: the setting is what a person changes when
+          // the default port is taken.
           port: deps.runningPort() ?? (await deps.preferredPort()),
-          signal: registration.signal,
         }))(),
     };
-    entry.target.then(
-      (target) => {
-        entry.settled = true;
-        if (target === 'configChanged' && routes.get(id) === entry)
-          routes.delete(id);
-      },
-      () => {
-        entry.settled = true;
-        if (routes.get(id) === entry) routes.delete(id);
-      },
-    );
+    // A failed registration is tried again on the next request.
+    entry.target.catch(() => {
+      if (routes.get(id) === entry) routes.delete(id);
+    });
     routes.set(id, entry);
     return entry;
   };
 
-  const waitFor = async (
-    server: ReachBackServer,
-    entry: CachedRoute,
-    signal: AbortSignal,
-  ): Promise<Awaited<CachedRoute['target']>> => {
-    const id = key(server.serverId, server.configId);
-    let waiting = true;
-    const leave = (): void => {
-      if (!waiting) return;
-      waiting = false;
-      entry.waiting -= 1;
-      signal.removeEventListener('abort', withdraw);
-    };
-    let withdraw = (): void => undefined;
-    const withdrawn = new Promise<never>((_resolve, reject) => {
-      withdraw = (): void => {
-        if (!waiting) return;
-        leave();
-        reject(new Error(WITHDRAWN));
-        if (entry.waiting > 0 || entry.settled) return;
-        entry.registration.abort();
-        if (routes.get(id) === entry) drop(id);
-      };
-    });
-    entry.waiting += 1;
-    if (signal.aborted) withdraw();
-    else signal.addEventListener('abort', withdraw, { once: true });
-    try {
-      return await Promise.race([entry.target, withdrawn]);
-    } finally {
-      leave();
-    }
-  };
-
+  /** Sends one request through its route and reads the server's answer. */
   const relay = async (
     url: string,
     request: Parameters<ReachBackForwarder['forward']>[1],
@@ -300,6 +270,7 @@ export function createReachBackHttpForwarder(deps: {
       return {
         status: response.status,
         headers: passed,
+        // Larger than the protocol carries: the caller answers 502.
         body: new Uint8Array(MCP_HOST_RESPONSE_MAX_BODY_BYTES + 1),
       };
     const type = response.headers.get('content-type') ?? '';
@@ -328,24 +299,19 @@ export function createReachBackHttpForwarder(deps: {
 
   return {
     async forward(server, request) {
-      let entry: CachedRoute | undefined;
-      while (entry === undefined || entry.registration.signal.aborted) {
-        if (request.signal.aborted) throw new Error(WITHDRAWN);
-        const accountId = deps.accountId();
-        if (accountId === null) throw new Error('Signed out.');
-        entry = await route(accountId, server);
-      }
-      const { revision } = entry;
+      const accountId = deps.accountId();
+      if (accountId === null) throw new Error('Signed out.');
+      const { revision, target: pending } = await route(accountId, server);
       if (
         request.expectedConfigRevision !== undefined &&
         request.expectedConfigRevision !== revision
       )
         return 'configChanged';
-      const target = await waitFor(server, entry, request.signal);
-      if (request.signal.aborted) throw new Error(WITHDRAWN);
-      if (target === 'configChanged') return target;
+      const target = await pending;
       if (target === null)
         return { ...unsupported(), configRevision: revision };
+      // The route's URL as the integration server serves it now: a port
+      // change moves the listener, not the route.
       return {
         ...(await relay(deps.service.getProxyUrl(target.routeId), request)),
         configRevision: revision,
@@ -355,7 +321,6 @@ export function createReachBackHttpForwarder(deps: {
       drop(key(serverId, configId));
     },
     close(accountId) {
-      for (const entry of routes.values()) entry.registration.abort();
       routes.clear();
       deps.service.unregisterRoutesForSession(reachBackRouteSession(accountId));
     },

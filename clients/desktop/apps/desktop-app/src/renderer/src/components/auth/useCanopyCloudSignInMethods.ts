@@ -6,6 +6,11 @@ export type CanopyCloudSignInMethodsState =
   | { kind: 'loading' }
   | CanopyCloudSignInMethods;
 
+/**
+ * Asks desktop main once per mount what the connected server offers the
+ * account screen (CAN-10018). Any failure reads as `legacy`, which keeps the
+ * browser login every server supports.
+ */
 export function useCanopyCloudSignInMethods(): CanopyCloudSignInMethodsState {
   const [state, setState] = useState<CanopyCloudSignInMethodsState>({
     kind: 'loading',
@@ -22,6 +27,7 @@ export function useCanopyCloudSignInMethods(): CanopyCloudSignInMethodsState {
         if (!cancelled) setState(methods);
       })
       .catch((error: unknown) => {
+        // An IPC failure is a real fault; the legacy login still works.
         reportClientAppError(error);
         if (!cancelled) setState({ kind: 'legacy' });
       });

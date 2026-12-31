@@ -1,3 +1,4 @@
+// Run through run-guarded-dev-script.mjs --suite e2e. Not app UI coverage.
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -47,6 +48,7 @@ try {
       () => '{"error":"No native result"}',
     ),
   );
+  // Preserve the exact owned fixture bytes and source identity before cleanup.
   evidence.diagnosticIdentity = { fixtureSha256: {}, runner: process.versions };
   try {
     evidence.diagnosticIdentity.source = execFileSync(

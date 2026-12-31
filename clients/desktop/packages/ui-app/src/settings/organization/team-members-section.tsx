@@ -58,32 +58,50 @@ import { Surface } from '@canopy/ui-shared/components';
 
 interface TeamMembersSectionProps {
   detail: OrganizationDetail;
+  /** Session email used to mark the viewer's own row and offer "Leave". */
   viewerEmail: string;
   onDetailChange: (detail: OrganizationDetail) => void;
+  /** Called after an invitation is created. */
   onInvited?: () => void;
+  /** Called after the viewer leaves the org so the page can navigate away. */
   onLeft: () => void;
+  /**
+   * Whether the invite dialog is open. The page shell owns this because its
+   * "Add member" action sits in the page header.
+   */
   adding: boolean;
   onAddingChange: (adding: boolean) => void;
 }
 
+/** Roles an invitation can carry; ownership is only ever transferred. */
 type AddableRole = 'MEMBER' | 'ADMIN';
 
 const ADDABLE_ROLES: AddableRole[] = ['MEMBER', 'ADMIN'];
 const ASSIGNABLE_ROLES: OrganizationRole[] = ['OWNER', 'ADMIN', 'MEMBER'];
 
+/** A destructive action awaiting confirmation in a {@link SettingsConfirmDialog}. */
 type PendingAction =
   | { type: 'leave' }
   | { type: 'remove'; member: OrganizationMember }
   | { type: 'revoke'; inviteId: string; email: string | null };
 
+/** One invite from `organization.invitations.list`. */
 type TeamInvite = OrganizationOpenInvite;
 
+/**
+ * Invite links leave the host (the invitee opens them), so they are built on
+ * the web origin, never a desktop file origin.
+ */
 function buildInviteUrl(origin: string, code: string): string {
   return `${origin}/invite/${encodeURIComponent(code)}`;
 }
 
 const MEMBERS_ERROR_SCOPE = 'settings.organization.members';
 
+/**
+ * Failures of a role change or leave that have their own copy: the server
+ * refuses to demote or let leave the last owner.
+ */
 const LAST_OWNER_KNOWN_ERRORS: readonly KnownSettingsError[] = [
   {
     status: 409,
@@ -100,12 +118,18 @@ const ROLE_CHANGE_KNOWN_ERRORS: readonly KnownSettingsError[] = [
   ...LAST_OWNER_KNOWN_ERRORS,
 ];
 
+/**
+ * Failures of `organization.members.invite` that have their own copy, by the
+ * invite route's status and `code`.
+ */
 const INVITE_KNOWN_ERRORS: readonly KnownSettingsError[] = [
   {
+    // The per-organization invitation rate limit.
     status: 429,
     copy: "You've sent a lot of invitations recently. Try again later.",
   },
   {
+    // Already a member, or an outstanding invite with another role or team.
     status: 409,
     serverCode: 'invite_refused',
     copy: "Couldn't add this member. They may already be in the organization or have a pending invitation.",
@@ -116,6 +140,15 @@ function titleCaseRole(role: OrganizationRole): string {
   return role.charAt(0) + role.slice(1).toLowerCase();
 }
 
+/**
+ * Members list: avatar, name, then email and teams on one quiet line, the
+ * role (a quiet dropdown where the viewer may change it), and a ⋯ menu with
+ * Remove, or Leave on the viewer's own row. The single "Add member" action always creates a pending
+ * invitation and the server emails the invitee their link, so the admin sees one
+ * outcome whether or not that address already had an account. Outstanding
+ * invites render below the members with organization-scoped revocation.
+ * The viewer can leave the organization from their own row.
+ */
 export function TeamMembersSection({
   detail,
   viewerEmail,
@@ -128,13 +161,19 @@ export function TeamMembersSection({
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy(MEMBERS_ERROR_SCOPE);
   const { blockClassName } = useSettingsPrivacy();
+  // Adding a member is gated by the shell, which owns the invite action.
   const manageMembers = canManageMembers(detail.viewerRole);
+  // Removing a member destroys the row holding the Remove button, so focus
+  // has no trigger to return to. The member list survives the mutation: the
+  // viewer is always on it.
   const membersListRef = useRef<HTMLUListElement | null>(null);
 
   const [error, setError] = useState<SettingsFailure | null>(null);
   const [busyMemberId, setBusyMemberId] = useState<string | null>(null);
   const [leaving, setLeaving] = useState(false);
   const router = useSettingsRouter();
+  // The server refuses to let the last owner leave, so say why up front
+  // instead of failing after the confirm.
   const viewerIsLastOwner =
     detail.viewerRole === 'OWNER' &&
     detail.members.filter((member) => member.role === 'OWNER').length <= 1;
@@ -145,10 +184,13 @@ export function TeamMembersSection({
   const inviteScope = `${detail.id}:${detail.viewerRole}`;
   const pendingInvites = loadedInviteScope === inviteScope ? loadedInvites : [];
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  // Destructive actions confirm via a modal before firing (see ConfirmDialog).
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(
     null,
   );
 
+  // The teams a member row names. A team every member belongs to (an
+  // "Everyone" team) says nothing about one member, so rows leave it out.
   const memberTeamNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const team of detail.subTeams) {
@@ -195,6 +237,8 @@ export function TeamMembersSection({
       setPendingInvites(invites);
       setLoadedInviteScope(inviteScope);
     } catch {
+      // Pending invites are supplementary; a load failure leaves the list
+      // empty rather than blocking the members view.
       if (version === inviteRefreshVersion.current) setPendingInvites([]);
     }
   }, [client, detail.id, manageMembers, inviteScope]);
@@ -262,6 +306,8 @@ export function TeamMembersSection({
       setLeaving(true);
       setError(null);
       await leaveOrganization(client, detail.id);
+      // Closed here, not by leaving the page: desktop keeps a page it
+      // leaves mounted, so its dialog would stay busy.
       setPendingAction(null);
       setLeaving(false);
       onLeft();
@@ -297,6 +343,8 @@ export function TeamMembersSection({
   };
 
   return (
+    // The panel is the list itself: the page header above carries the title
+    // and Add member, so nothing else needs a frame.
     <section className="flex flex-col gap-6" data-testid="team-members-section">
       <span id={`${roleLabelPrefix}-caption`} hidden>
         Role for
@@ -308,6 +356,9 @@ export function TeamMembersSection({
         details={error?.details}
       />
 
+      {/* One grid for the whole list, each row a subgrid of it: the role
+          and ⋯ columns size to their widest entry across every row, so the
+          roles line up down the list whichever rows have a menu. */}
       <ul
         ref={membersListRef}
         tabIndex={-1}
@@ -357,6 +408,7 @@ export function TeamMembersSection({
                           icon: <Trash2 size="sm" aria-hidden />,
                           testId: 'team-delete-organization',
                           destructive: true,
+                          // Opens General, where Delete organization asks to confirm.
                           onSelect: (): void =>
                             router.push(
                               settingsRouteToPath({
@@ -408,6 +460,8 @@ export function TeamMembersSection({
                         void handleChangeRole(member, next);
                       }
                     }}
+                    // Named through ids: the menu renders outside the
+                    // replay-blocked page, so the member's name stays off it.
                     aria-labelledby={`${roleLabelPrefix}-caption ${roleLabelPrefix}-name-${member.id}`}
                     data-testid="team-member-role"
                     options={roleOptions.map((role) => ({
@@ -419,6 +473,8 @@ export function TeamMembersSection({
               }
               menu={
                 <DetailMoreMenu
+                  // Never the member's name: the trigger's label and the
+                  // menu, which renders at the page body, are recorded.
                   name={isViewer ? 'your membership' : 'this member'}
                   items={moreItems}
                   variant="ghost"
@@ -435,6 +491,7 @@ export function TeamMembersSection({
       {manageMembers && pendingInvites.length > 0 && (
         <SettingsRowsSection
           title="Pending invitations"
+          // Admins see only the invitations they sent; owners see all.
           description={
             detail.viewerRole === 'OWNER'
               ? undefined
@@ -456,6 +513,8 @@ export function TeamMembersSection({
                   <span className="flex size-8 shrink-0 items-center justify-center fg-tertiary">
                     <Mail size="md" aria-hidden />
                   </span>
+                  {/* Invites no longer charge a seat, so an older invite's
+                      stored seat payment state is not shown. */}
                   <span className="flex min-w-0 flex-col gap-0.5">
                     <span
                       className={joinClassNames(
@@ -480,6 +539,8 @@ export function TeamMembersSection({
                       </span>
                     )}
                   </div>
+                  {/* Revoking is the row's one action, so it stays on the
+                      row rather than behind ⋯. */}
                   <div className="flex items-center justify-end">
                     <Button
                       size="compact"
@@ -587,6 +648,9 @@ export function TeamMembersSection({
           dataTestId="confirm-revoke-invite"
           onConfirm={() => void handleRevokeInvite(pendingAction.inviteId)}
           onCancel={() => setPendingAction(null)}
+          // Same shape as remove-member: `refreshInvites()` drops the
+          // pending-invite row holding the Revoke button, so the opener is
+          // detached by the time focus would return to it.
           restoreFocusRef={membersListRef}
         />
       )}
@@ -598,17 +662,27 @@ interface AddMemberDialogProps {
   orgId: string;
   teamName: string;
   subTeams: OrganizationSubTeam[];
+  /** Whether the viewer may invite an Admin (Owners and Admins). */
   canAssignAdmin: boolean;
   onClose: () => void;
+  /** An invitation was created — refresh the pending list. */
   onInvited: () => void;
 }
 
+/** Outcome of one "Add member" submission attempt. */
 type AddAttempt =
   | { kind: 'created' }
+  /** A failure, with the copy to show for it. */
   | { kind: 'failed'; failure: SettingsFailure };
 
 const ADD_MEMBER_ACTION = 'add this member';
 
+/**
+ * The result of a successful "Add member" submission. One shape regardless of
+ * whether the address already had an account: both branches mint the same
+ * redeemable code, the invitee is emailed the link either way, and branching
+ * here would leak whether an arbitrary address is registered.
+ */
 interface AddOutcome {
   emailQueued: boolean;
   emailSuppressed: boolean;
@@ -631,6 +705,8 @@ function AddMemberDialog({
   const { blockClassName } = useSettingsPrivacy();
   const fieldId = useId();
   const formId = `${fieldId}-form`;
+  // Only owners may grant ADMIN, so admins don't see it as an option (the
+  // server enforces this too).
   const roleOptions: AddableRole[] = canAssignAdmin
     ? ADDABLE_ROLES
     : ['MEMBER'];
@@ -640,6 +716,9 @@ function AddMemberDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<SettingsFailure | null>(null);
   const [outcome, setOutcome] = useState<AddOutcome | null>(null);
+  // Every "Add member" submission creates a pending invite and the server emails
+  // the invitee their link, so the outcome is the same whether or not the
+  // address already had an account.
   const createInvite = async (trimmedEmail: string): Promise<AddAttempt> => {
     let parsed: OrganizationCreatedInvite;
     try {
@@ -650,6 +729,9 @@ function AddMemberDialog({
         role,
       });
     } catch (error: unknown) {
+      // The route tells its refusals apart by status and `code`: a rate-limit
+      // 429 or an `invite_refused` 409 each get their own copy; the server's
+      // text goes to the log only.
       return {
         kind: 'failed',
         failure: errorCopy.actionFailure(error, {
@@ -748,6 +830,7 @@ function AddMemberDialog({
       subtitle={`Add someone by email. We'll send them an invitation to join ${teamName}.`}
       maxWidth="md"
       footer={footer}
+      // Closing mid-submit would hide the result without stopping the request.
       closeOnBackdrop={!submitting}
       closeButtonDisabled={submitting}
       dataTestId="add-member-dialog"
@@ -791,6 +874,8 @@ function AddMemberDialog({
                   )}
                 </p>
               </Stack>
+              {/* Once the email went out the link is only a backup, so it
+                  shouldn't read as a step still to do. */}
               {outcome.emailQueued && !outcome.emailSuppressed ? (
                 <div>
                   <CopyButton

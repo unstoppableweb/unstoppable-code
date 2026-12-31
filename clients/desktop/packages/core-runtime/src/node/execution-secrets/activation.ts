@@ -10,7 +10,17 @@ import type {
   RedeemedExecutionSecrets,
 } from './types';
 
+/**
+ * A cloud runner's secret source (CAN-6215, plan CP-27): the one grant its
+ * bootstrap activation carries, staged in memory when the runner reads the
+ * activation and redeemed locally, because a runner never calls the web
+ * core. The CAN-5067 admission applies unchanged: the audience must be the
+ * activation's, the requested bindings exactly its set, within its deadline,
+ * once. Whatever the outcome, the first redemption for the audience, the
+ * deadline or `dispose` drops every value.
+ */
 export interface ActivationExecutionSecretSource extends ExecutionSecretSource {
+  /** Drops the grant and its values; the runner calls it as it exits. */
   dispose(): void;
 }
 
@@ -25,6 +35,8 @@ export function createActivationExecutionSecretSource(
   options: { readonly now?: () => number } = {},
 ): ActivationExecutionSecretSource {
   if (grant === null) return NO_GRANT;
+  // Nothing below keeps the parsed grant: the values live only in `values`,
+  // which every cleanup path empties. The caller drops the activation itself.
   const { audience, bindings, redeemWithinMs, values } = splitGrant(grant);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const clear = (): void => {
@@ -60,6 +72,7 @@ export function createActivationExecutionSecretSource(
       try {
         return await grants.redeem(request, signal);
       } finally {
+        // The grant is used up, burnt or expired: its values go with it.
         if (audienceOf(request)) {
           handle.revoke();
           clear();
@@ -74,6 +87,7 @@ export function createActivationExecutionSecretSource(
   };
 }
 
+/** The grant's value-free parts, and its values by binding fingerprint. */
 function splitGrant(grant: CloudRunnerSecretGrant): {
   readonly audience: CloudRunnerSecretGrant['audience'];
   readonly bindings: readonly ExecutionSecretBinding[];

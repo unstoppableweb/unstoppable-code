@@ -29,6 +29,11 @@ function validIds(...ids: string[]): boolean {
   }
 }
 
+/**
+ * The desktop's projection of a `worker.script.execute` scope and context
+ * onto its trusted checkouts and environments (CAN-4143). Scripts run with
+ * the worktree data environment.
+ */
 export async function resolveScriptExecutionPlace(
   scope: WorkerScriptExecuteParams['scope'],
   context: WorkerScriptContext,
@@ -77,6 +82,7 @@ export async function resolveScriptExecutionPlace(
       const childRepoEnv: NodeJS.ProcessEnv = {};
       setBrandEnv(childRepoEnv, 'WORKSPACE_CHILD_REPO_ID', context.repoId);
       return {
+        // A member sharing a repository runs in its owner's checkout.
         cwd: await resolveMemberCheckoutPath(
           workspaceId,
           worktreeId,
@@ -90,6 +96,7 @@ export async function resolveScriptExecutionPlace(
       };
     }
     case 'shared-container':
+      // Retired with whole-workspace sharing (CAN-10121).
       throw scriptContextUnavailableError();
   }
 }

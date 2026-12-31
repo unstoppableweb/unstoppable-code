@@ -71,6 +71,8 @@ interface AccountFacts {
   hasFile: boolean;
 }
 
+// Project every argument explicitly. In particular a connection request from
+// IPC includes a key, while this transport only knows whether one was supplied.
 type Operations = typeof ACCOUNT_PROXY_DESKTOP_QUERY_DEFINITIONS &
   typeof ACCOUNT_PROXY_DESKTOP_INSTRUCTION_DEFINITIONS;
 type Reply<N extends string> = Promise<

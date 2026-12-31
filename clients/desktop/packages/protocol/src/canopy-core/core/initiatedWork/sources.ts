@@ -31,6 +31,8 @@ export const CORE_INITIATED_WORK_SOURCE_ERROR_CODES = [
   CORE_INITIATED_WORK_SOURCE_UNSAFE_CONFIG,
 ] as const;
 
+// Identifier rules stay with the host validators so a rejected ID keeps its
+// existing message; the wire only requires strings.
 export const CoreHookSourceTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('project'),
@@ -50,6 +52,9 @@ export const CoreHookSourceTargetSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
+// Hook actions are the persisted `canopy.json` / workspace action records.
+// The discriminator is closed; the remaining fields are JSON values whose
+// shape is owned by the hook settings validators.
 export const CoreHookActionSchema = z
   .object({ type: z.enum(['command', 'chat', 'pipeline']) })
   .catchall(CanopyJsonValueSchema);
@@ -108,6 +113,8 @@ export const CoreInitiatedWorkSourceGetResultSchema = z.strictObject({
   layers: z.array(CoreHookSourceLayerSchema),
 });
 
+// The v1 error schemas keep `details` for wire compatibility; the daemon
+// host redacts it before a refusal crosses the wire (CAN-9910).
 export const CoreInitiatedWorkSourceGetErrorSchema =
   CanopyErrorPayloadSchema.extend({
     code: z.enum(CORE_INITIATED_WORK_SOURCE_GET_ERROR_CODES).optional(),

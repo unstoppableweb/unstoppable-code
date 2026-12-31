@@ -11,6 +11,7 @@ export function prepareSidebarReorder(userDataDir) {
   return seedSidebarReorderWorkspace(userDataDir);
 }
 
+/** Same driver and fake inventory for baseline/candidate production bundles. */
 export async function runSidebarReorder({
   page,
   app,
@@ -222,6 +223,7 @@ export async function runSidebarReorder({
         });
       });
     }, iteration + 1);
+    // Let the preceding projection settle before the next matched drop.
     await expect
       .poll(() =>
         page.evaluate(

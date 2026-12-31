@@ -13,29 +13,21 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { createHash } from 'node:crypto';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
-import { workflowAttachmentNames } from './chat-host-workflow-scopes';
 
 type TranscriptPage = Awaited<ReturnType<ChatStateV2Repository['page']>>;
 
+// Keep the daemon projection equivalent to the desktop in-process read adapter.
 export function portableDaemonTranscriptPage(
   page: TranscriptPage,
   primaryRaw: boolean,
-  forDesktop = false,
 ): ReturnType<typeof CoreChatTranscriptPageResultSchema.parse> {
   const rows = portableTranscriptRows(page, primaryRaw);
   const projectMessage = (
     message: TranscriptPage['messages'][number],
-  ): Record<string, unknown> => {
-    const names = workflowAttachmentNames(message.attachmentPaths);
-    return {
-      ...message,
-      scopedCaller: forDesktop ? message.scopedCaller : undefined,
-      voiceHandoff: undefined,
-      continuesAutomated: undefined,
-      ...(names.length > 0 && { workflowAttachments: names }),
-      blocks: portableDaemonTranscriptBlocks(message.blocks),
-    };
-  };
+  ): Record<string, unknown> => ({
+    ...message,
+    blocks: portableDaemonTranscriptBlocks(message.blocks),
+  });
   const serialized = JSON.stringify(
     {
       ...page,
@@ -43,9 +35,6 @@ export function portableDaemonTranscriptPage(
       messages: rows.messages.map(projectMessage),
       ...(rows.messageOrdinals
         ? { messageOrdinals: rows.messageOrdinals }
-        : {}),
-      ...(rows.hiddenUserMessages
-        ? { hiddenUserMessages: rows.hiddenUserMessages }
         : {}),
       latestHumanMessage:
         page.latestHumanMessage && !page.latestHumanMessage.hidden
@@ -58,6 +47,11 @@ export function portableDaemonTranscriptPage(
   return CoreChatTranscriptPageResultSchema.parse(JSON.parse(serialized));
 }
 
+/**
+ * Child pages cross the renderer relay, whose replies are capped at 1 MiB.
+ * The backend already keeps a page's rows within 768 KiB; this is the guard
+ * on the whole result, so an oversized page fails here, not in the relay.
+ */
 export const DAEMON_CHILD_PAGE_RESULT_BYTES = 960_000;
 
 const HOST_PATH_FIELDS = [
@@ -67,6 +61,8 @@ const HOST_PATH_FIELDS = [
   'attachmentPromptContexts',
 ];
 
+// Send only the generated image's root-relative identifiers. Never copy a
+// reference supplied by a stored block or a path outside the image root.
 function generatedImageParts(value: object): string[] | undefined {
   if (!('path' in value) || typeof value.path !== 'string') return undefined;
   const home = resolveCodexHomeFromEnvironment();
@@ -116,6 +112,8 @@ function portableDisplayPath(path: string): string {
 export const daemonEventTranscriptProjection = {
   imageParts: generatedImageParts,
   displayPath: portableDisplayPath,
+  // The event already carries the rows. Project the window separately so
+  // turn files and the sticky prompt use the same rules as a page read.
   window(value: Omit<TranscriptPage, 'messages'>): object {
     const { messages, ...window } = portableDaemonTranscriptPage(
       { ...value, messages: [] },
@@ -156,6 +154,11 @@ function pickFields(
   );
 }
 
+/**
+ * Rows the archive reader never sees: hidden host-replay rows, and the MCP
+ * activation recovery row (its record holds provider sessions and recovery
+ * receipts, and the tab keeps the same record host-side).
+ */
 function hostOwnedRow(row: unknown): boolean {
   const record = plainRecord(row);
   if (!record) return false;
@@ -166,10 +169,17 @@ function hostOwnedRow(row: unknown): boolean {
   );
 }
 
+/** Where a host path starts: POSIX, a drive, UNC (either separator) or a file URI. */
 const HOST_PATH_START = /^(?:\/|[A-Za-z]:[\\/]|\\\\|file:\/\/)/;
 
+/** The label an absolute attachment path in prompt text becomes. */
 const ARCHIVED_PATH_LABEL = '[attachment]';
 
+/**
+ * The absolute path spellings a row's prompt text can hold: every file
+ * reference's absolute display and absolute path, and the row's recorded
+ * attachment paths, each in both separator families.
+ */
 function rowHostPaths(row: Record<string, unknown>): string[] {
   const found = new Set<string>();
   const add = (value: unknown): void => {
@@ -198,6 +208,10 @@ function rowHostPaths(row: Record<string, unknown>): string[] {
   return [...found].filter((path) => path.length > 1);
 }
 
+/**
+ * Prompt text with each absolute path replaced by a portable label, longest
+ * spelling first so an overlapping shorter name never splits a longer one.
+ */
 function withoutTextPaths(value: unknown, paths: readonly string[]): unknown {
   if (typeof value === 'string')
     return paths.reduce(
@@ -216,6 +230,12 @@ function withoutTextPaths(value: unknown, paths: readonly string[]): unknown {
   );
 }
 
+/**
+ * One archived row's blocks without host data: file mentions keep neither
+ * path nor a stale pill offset, a resume failure keeps neither its provider
+ * session nor its raw recovery details, and a compaction keeps only its
+ * banner fields.
+ */
 function portableArchivedBlock(block: unknown): unknown {
   const record = plainRecord(block);
   if (!record) return block;
@@ -240,6 +260,13 @@ function portableArchivedBlock(block: unknown): unknown {
   return record;
 }
 
+/**
+ * Archived rows as transcript pages project them. Composer attachment pills
+ * write their absolute path into the prompt text, so while the row still
+ * knows those paths its text replaces them with a label; then file mentions
+ * keep neither path (a `displayPath` can be absolute) and recovery data
+ * stays home.
+ */
 function portableArchivedRows(rows: readonly unknown[]): unknown[] {
   return portableDaemonTranscriptBlocks(
     rows.map((row) => {
@@ -251,17 +278,16 @@ function portableArchivedRows(rows: readonly unknown[]): unknown[] {
   ).map((row) => {
     const record = plainRecord(row);
     if (!record || !Array.isArray(record.blocks)) return row;
-    const portable = {
-      ...record,
-      blocks: record.blocks.map(portableArchivedBlock),
-    };
-    Reflect.deleteProperty(portable, 'scopedCaller');
-    Reflect.deleteProperty(portable, 'voiceHandoff');
-    Reflect.deleteProperty(portable, 'continuesAutomated');
-    return portable;
+    return { ...record, blocks: record.blocks.map(portableArchivedBlock) };
   });
 }
 
+/**
+ * Terminal compaction rows fall back to `postcompact:<provider session>:…`
+ * ids (claude-terminal-transcript-sync). Every such id, a derived one
+ * included, becomes the same opaque token wherever it appears: row ids,
+ * ordinal and turn-end keys, turn ids, final ids and the fork anchor.
+ */
 const SESSION_BEARING_ID = /^postcompact:\S*$/;
 
 function withOpaqueSessionIds(value: unknown, chatId: string): unknown {
@@ -278,6 +304,7 @@ function withOpaqueSessionIds(value: unknown, chatId: string): unknown {
     const mapped = Object.fromEntries(
       entries.map(([key, inner]) => [opaque(key), map(inner)]),
     );
+    // A token that collides with an existing key is ambiguous: fail closed.
     if (Object.keys(mapped).length !== entries.length)
       throw new Error('Ambiguous archived id.');
     return mapped;
@@ -285,6 +312,7 @@ function withOpaqueSessionIds(value: unknown, chatId: string): unknown {
   return map(value);
 }
 
+/** A turn summary without deliverable files, a continuation's included. */
 function withoutTurnFiles(
   summary: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -301,6 +329,7 @@ function withoutTurnFiles(
   return summary;
 }
 
+/** The archived tab's page window, projected as transcript pages are. */
 function portableArchivedTranscriptWindow(
   value: unknown,
   hiddenIds: ReadonlySet<string>,
@@ -308,6 +337,7 @@ function portableArchivedTranscriptWindow(
   const source = plainRecord(value);
   if (!source) return undefined;
   const window = pickFields(source, ARCHIVED_TRANSCRIPT_WINDOW_FIELDS);
+  // Hidden rows are host-only: their ids leave the turn list and ordinals.
   if (Array.isArray(window.turns))
     window.turns = window.turns.flatMap((turn: unknown): unknown[] => {
       const summary = plainRecord(turn);
@@ -332,12 +362,21 @@ function portableArchivedTranscriptWindow(
   return window;
 }
 
+/**
+ * An archived tab for `core.chat.archive.get` (CAN-9199 S39): only the
+ * allowlisted tab fields, visible messages with host paths stripped as on
+ * transcript pages (file mention paths too), no MCP activation recovery
+ * rows, the page window without turn or continuation files, and a fork
+ * origin without a hidden anchor. Returns
+ * `undefined` when the stored tab does not fit the wire shape.
+ */
 export function portableDaemonArchivedTab(
   tab: object,
 ): CoreChatArchivedTab | undefined {
   const source: unknown = JSON.parse(JSON.stringify(tab));
   const stored = plainRecord(source) ?? {};
   const portable = pickFields(stored, CORE_CHAT_ARCHIVED_TAB_FIELDS);
+  // A file tab's description repeats its host path.
   if (portable.kind === 'file') delete portable.description;
   const hiddenIds = new Set<string>();
   const visibleIds = new Set<string>();
@@ -354,9 +393,11 @@ export function portableDaemonArchivedTab(
     portable.messages = portableArchivedRows(
       portable.messages.filter((row) => !hostOwnedRow(row)),
     );
+  // The fork anchor names a row: only one this read shows stays (a page
+  // read cannot tell an older row's visibility), and an origin whose ids are
+  // not portable tokens is not shown at all.
   const forkedFrom = plainRecord(portable.forkedFrom);
   if (forkedFrom) {
-    delete forkedFrom.handoffSummary;
     const anchor = forkedFrom.atMessageId;
     if (
       typeof anchor === 'string' &&

@@ -1,15 +1,9 @@
 import { brandEnvName } from '@canopy/execution-engine/brand/env';
-import {
-  isIssueTrackerOffered,
-  RUN_ISSUE_TRACKER_IDS,
-  type RunIssueTrackerId,
-} from '../canopy-runtime/issue-tracker-rollout';
+import { resolveLinearToken } from '../lib/linear-auth';
+import { LINEAR_TOKEN_OWNED_CUSTODY } from '../lib/linear-token-owned-custody';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   EXECUTION_SECRET_BINDINGS_MAX,
-  JIRA_ISSUE_TRACKER,
-  LINEAR_ISSUE_TRACKER,
-  issueTrackerCredentialEnvSuffix,
   type ExecutionSecretBinding,
   type WorkerScriptContext,
 } from '@canopy/protocol/canopy-core';
@@ -23,30 +17,23 @@ import type { ResolveEnvironmentRequest } from '@canopy/execution-engine/types/u
 import { readEnvironmentConfig } from '../lib/user-environment-store';
 import { readGitHubPatForExecution } from '../lib/github-pat-env';
 
-const RUN_ISSUE_TRACKER_LABELS: Readonly<Record<RunIssueTrackerId, string>> = {
-  linear: LINEAR_ISSUE_TRACKER.label,
-  jira: JIRA_ISSUE_TRACKER.label,
-};
-
-async function issueTrackerBinding(
-  id: RunIssueTrackerId,
-): Promise<ExecutionSecretBinding[]> {
-  if (!isIssueTrackerOffered(id)) return [];
-  const { readIssueTrackerCredentialPresenceOnDaemon } =
+/**
+ * Whether to bind the Linear key. Under owned custody (CAN-10593) the
+ * daemon's typed presence read decides, so the key itself reaches main only
+ * through the run's q-10 read. Only `stored` binds it: a bound source that
+ * reads `missing` refuses the run. An unreadable key was always left out; it
+ * now also logs.
+ */
+async function linearTokenConfigured(): Promise<boolean> {
+  if (!LINEAR_TOKEN_OWNED_CUSTODY) return Boolean(await resolveLinearToken());
+  const { readLinearCredentialPresenceOnDaemon } =
     await import('../canopy-runtime/daemon-linear-token-route');
-  const state = await readIssueTrackerCredentialPresenceOnDaemon(id);
+  const state = await readLinearCredentialPresenceOnDaemon();
   if (state === 'unreadable')
     logMainProcessWarn(
-      `[execution-secrets] ${RUN_ISSUE_TRACKER_LABELS[id]} key unreadable; the run starts without it`,
+      '[execution-secrets] Linear key unreadable; the run starts without it',
     );
-  return state === 'stored'
-    ? [
-        {
-          name: brandEnvName(issueTrackerCredentialEnvSuffix(id)),
-          source: { kind: 'integration-token', provider: id },
-        },
-      ]
-    : [];
+  return state === 'stored';
 }
 
 async function environmentBindings(
@@ -54,11 +41,16 @@ async function environmentBindings(
 ): Promise<ExecutionSecretBinding[]> {
   try {
     const { data } = await readEnvironmentConfig();
+    // The daemon's injector computes the same bindings (CAN-10295).
     return userEnvironmentSecretBindings(data, request);
   } catch {
     throw executionSecretUnavailableError();
   }
 }
+/**
+ * Whether a GitHub PAT should be bound. `refuse` turns an unreadable stored
+ * PAT into the fixed unavailable error; `omit` leaves the binding out.
+ */
 function githubPatConfigured(onUnreadable: 'omit' | 'refuse'): boolean {
   try {
     return readGitHubPatForExecution() !== null;
@@ -84,6 +76,8 @@ export async function buildScriptSecretBindings(args: {
   workspaceId: string | undefined;
   worktreeId: string | undefined;
 }): Promise<ExecutionSecretBinding[]> {
+  // Every host refuses the retired shared-container context (CAN-10121), so
+  // refuse it before any secret is resolved or staged.
   if (args.context.kind === 'shared-container')
     throw scriptContextUnavailableError();
   const bindings = await environmentBindings({
@@ -93,6 +87,8 @@ export async function buildScriptSecretBindings(args: {
       ? { workspaceId: args.workspaceId }
       : {}),
   });
+  // Scripts keep their best-effort GH_TOKEN: an unreadable PAT omits the
+  // binding (the read already reported it) instead of refusing the script.
   if (githubPatConfigured('omit'))
     bindings.push({
       name: 'GH_TOKEN',
@@ -105,6 +101,7 @@ export async function buildPipelineSecretBindings(args: {
   workspaceId: string | undefined;
 }): Promise<ExecutionSecretBinding[]> {
   const bindings: ExecutionSecretBinding[] = [];
+  // A stored but unreadable PAT refuses the run before any step starts.
   if (githubPatConfigured('refuse'))
     bindings.push({
       name: 'GH_TOKEN',
@@ -118,9 +115,10 @@ export async function buildPipelineSecretBindings(args: {
         : {}),
     })),
   );
-  for (const tracker of await Promise.all(
-    RUN_ISSUE_TRACKER_IDS.map(issueTrackerBinding),
-  ))
-    bindings.push(...tracker);
+  if (await linearTokenConfigured())
+    bindings.push({
+      name: brandEnvName('LINEAR_API_KEY'),
+      source: { kind: 'integration-token', provider: 'linear' },
+    });
   return checkedBindings(bindings);
 }

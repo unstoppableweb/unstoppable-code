@@ -1,5 +1,11 @@
 'use client';
 
+/**
+ * The Bots list as a table: Bot, Starts when, Works in and Workflows, one
+ * row per Bot that opens it. Every value comes from the same setup facts as
+ * the Bot's empty chat (`BotSetupFacts`), so the two never disagree.
+ * Presentational, for desktop and the web Portal.
+ */
 import { Fragment, useEffect, useRef, type JSX, type ReactNode } from 'react';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import {
@@ -18,8 +24,13 @@ import { ChatIcon, TimeFliesIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import type { BotArchiveControls } from '@canopy/app-state/bots';
 import { OrchestratorGlyph } from '../orchestrator/OrchestratorGlyph';
-import { BOT_EMPTY_STATE_COPY } from './BotEmptyState';
-import { BotStartsWhenList, type BotStartsWhen } from './bot-starts-when';
+import {
+  BOT_EMPTY_STATE_COPY,
+  botSetupNamesProjects,
+  botSetupWorksIn,
+  type BotSetupFacts,
+} from './BotEmptyState';
+import { BotStartsWhenList } from './bot-starts-when';
 import { BOTS_COPY } from './bots-copy';
 import {
   BOTS_TABLE_CELL_CLASS,
@@ -32,39 +43,16 @@ const BOTS_TABLE_COPY = {
   worksIn: 'Works in',
   workflows: 'Workflows',
   none: '—',
-  allProjects: 'All your projects',
-  noProject: 'No project yet',
-  projects: (count: number): string =>
-    count === 1 ? '1 project' : `${String(count)} projects`,
 } as const;
 
-export interface BotSetupFacts {
-  readonly isDefault: boolean;
-  readonly pinCount: number;
-  readonly pinNames: readonly string[] | null;
-  readonly startsWhen: BotStartsWhen;
-}
-
-function botSetupWorksIn(props: BotSetupFacts): string {
-  if (props.pinCount === 0)
-    return props.isDefault
-      ? BOTS_TABLE_COPY.allProjects
-      : BOTS_TABLE_COPY.noProject;
-  return props.pinNames === null
-    ? BOTS_TABLE_COPY.projects(props.pinCount)
-    : props.pinNames.join(', ');
-}
-
-function botSetupNamesProjects(props: BotSetupFacts): boolean {
-  return props.pinCount > 0 && props.pinNames !== null;
-}
-
+/** Hands a Bot's setup facts, as the host read them, to `render`. */
 export type BotFactsSlot = (
   bot: BotRecord,
   isDefault: boolean,
   render: (facts: BotSetupFacts) => ReactNode,
 ) => ReactNode;
 
+/** Starts-when lines a row shows before "+N more". */
 const STARTS_WHEN_LINES = 3;
 
 function BotCell({
@@ -164,11 +152,14 @@ function BotsTableRow({
   readonly focusRequest: number | undefined;
 }): JSX.Element {
   const ref = useRef<HTMLTableRowElement>(null);
+  // Each request to show the focused Bot scrolls to it, a repeat included.
   useEffect(() => {
     if (focused) ref.current?.scrollIntoView?.({ block: 'nearest' });
   }, [focused, focusRequest]);
   const worksIn = botSetupWorksIn(facts);
   const pinnedNowhere = !isDefault && facts.pinCount === 0;
+  // Works in names the person's projects: masked in place, and its tooltip,
+  // which portals to the body, kept out of session replay.
   const namesProjects = botSetupNamesProjects(facts);
   const archived = bot.archive?.state === 'archived';
   return (
@@ -276,10 +267,14 @@ export function BotsTable({
   readonly onOpenBot: (botId: string) => void;
   readonly focusBotId: string | null;
   readonly archive: BotArchiveControls | undefined;
+  /** The archived Bots: an Unarchive column, no Workflows counts. */
   readonly archivedView?: boolean;
+  /** Whether the host read how each Bot starts; without it, no column. */
   readonly showStartsWhen: boolean;
+  /** Changes with every request to show `focusBotId` (see `BotsListPage`). */
   readonly focusRequest?: number;
   readonly testId: string;
+  /** CAN-10683: a Bot of an organization the person left. */
   readonly unavailable?: (bot: BotRecord) => boolean;
 }): JSX.Element | null {
   if (bots.length === 0) return null;
@@ -312,6 +307,7 @@ export function BotsTable({
       <DataTableBody>
         {bots.map((bot) => {
           const isDefault = bot.botId === defaultBotId;
+          // An archiving or archived Bot runs no workflows (BOTS-56).
           const workflows =
             bot.archive === undefined
               ? (workflowCounts?.get(bot.botId) ?? 0)

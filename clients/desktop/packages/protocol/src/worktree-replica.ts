@@ -1,3 +1,4 @@
+/** Unknown is an observation state, never an empty OID or a guessed identity. */
 export type ReplicaObservation<T> =
   | { state: 'unknown' }
   | { state: 'known'; value: T };
@@ -11,6 +12,7 @@ export interface WorktreeRepositoryReplica {
   workspaceId: string;
   worktreeId: string;
   repoId: string;
+  /** Target ids are scoped to the owning primary, including the local target. */
   targetId: { primaryAuthorityId: string; targetId: string };
   replicaId: string;
   remoteIdentity: ReplicaRemoteIdentity;
@@ -37,6 +39,7 @@ export interface WorktreeRepositoryReplica {
     | 'unavailable';
 }
 
+/** Revision belongs to the set; there is deliberately no aggregate sync state. */
 export type WorktreeReplicaState =
   | { state: 'never-recorded' }
   | { state: 'unreadable' }

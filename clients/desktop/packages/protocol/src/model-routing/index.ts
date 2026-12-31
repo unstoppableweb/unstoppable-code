@@ -5,8 +5,19 @@ export const MODEL_ROUTING_MAX_CANDIDATES = 12;
 export const MODEL_ROUTING_MAX_RECENT_MESSAGES = 12;
 export const MODEL_ROUTING_MAX_RECENT_CHARACTERS = 12_000;
 export const MODEL_ROUTING_MAX_PROMPT_CHARACTERS = 8_000;
+/** Upper bound on a reported conversation context, in tokens. */
 export const MODEL_ROUTING_MAX_CONTEXT_TOKENS = 10_000_000;
+/**
+ * How long a provider prompt cache is assumed to stay warm after a turn.
+ * Anthropic's default cache lifetime is five minutes; OpenAI's in-memory cache
+ * lasts at least that long, so this is the conservative shared value.
+ */
 export const MODEL_ROUTING_CACHE_WARM_MS = 5 * 60_000;
+/**
+ * Switch-cost assumptions for one Auto turn: an agentic turn re-reads its
+ * context on every model request after the first, and writes some output.
+ * Deliberately round numbers; they only need to rank "switch" against "stay".
+ */
 export const MODEL_ROUTING_ASSUMED_REQUESTS_PER_TURN = 4;
 export const MODEL_ROUTING_ASSUMED_OUTPUT_TOKENS_PER_TURN = 3_000;
 
@@ -14,6 +25,23 @@ export type ModelSelectionMode = 'manual' | 'auto';
 export type ModelRoutingHarness = 'claude' | 'codex' | 'opencode';
 export type ModelExecutionLane = 'provider_subscription' | 'ai_credits';
 
+/**
+ * Immutable pricing snapshot used for post-turn Auto comparisons. Rates are
+ * the standard, non-regional per-token values published by the Vercel AI
+ * Gateway `/v1/models` catalog on 2026-10-07. OpenAI models the gateway does
+ * not list use the OpenAI API Standard rates served by the web OpenAI pricing
+ * payload, fetched 2026-10-27. The three approved non-OpenAI additions use
+ * Gateway rates fetched 2026-10-29, including Mercury 3 launch pricing.
+ * GPT-6.2 Astra and Sol use the OpenAI API Standard rates fetched 2026-11-17.
+ * GPT-6.3 Astra uses OpenAI API Standard rates fetched 2026-12-11.
+ * Gemini 4 Neon and Hydrogen use Gateway rates fetched 2026-11-23. Gemini 4
+ * Carbon (its introductory price ended 2026-11-30), GLM 5.4 and Ergo 1.0 use
+ * Gateway rates fetched 2026-12-02. Opus and Sonnet 5.6 use Gateway rates
+ * fetched 2026-12-21. The `approved` date names the latest of
+ * these fetches, because the revision column holds at most 64 characters.
+ * Updating rates must change this revision so
+ * persisted estimates retain their historical basis.
+ */
 export const MODEL_ROUTING_PRICING_REVISION =
   'gateway:2026-10-07+openai:2026-12-11+approved:2026-12-21' as const;
 
@@ -97,6 +125,8 @@ const MODEL_ROUTING_STANDARD_TOKEN_RATES: Readonly<
     cacheReadInput: 0.0000002,
     cacheCreationInput: 0.0000025,
   },
+  // Every token in a request above 100,000 input tokens bills at five times
+  // the standard rate.
   'anthropic/claude-haiku-5.5': {
     input: 0.0000001,
     output: 0.0000005,
@@ -211,6 +241,7 @@ const MODEL_ROUTING_STANDARD_TOKEN_RATES: Readonly<
     cacheReadInput: 0.000000015,
     cacheCreationInput: 0.00000015,
   },
+  // Launch discount; regular pricing is $0.20 input / $0.70 output per 1M.
   'inception/mercury-3': {
     input: 0.0000001,
     output: 0.00000035,
@@ -235,12 +266,14 @@ const MODEL_ROUTING_STANDARD_TOKEN_RATES: Readonly<
     cacheReadInput: 0.000000075,
     cacheCreationInput: 0.0000015,
   },
+  // No explicit caching on Gateway, so a cache write costs plain input.
   'zai/glm-5.4': {
     input: 0.0000014,
     output: 0.0000044,
     cacheReadInput: 0.00000014,
     cacheCreationInput: 0.0000014,
   },
+  // Gateway's regional US rates are 10% higher; Auto prices the global rates.
   'amazon/ergo-1.0': {
     input: 0.000001,
     output: 0.000003,
@@ -340,6 +373,15 @@ const MODEL_ROUTING_STANDARD_TOKEN_RATES: Readonly<
   },
 };
 
+/**
+ * Catalog models with no published per-token rate. Listing a model here
+ * records that it is unpriced on purpose rather than missing from the table.
+ */
+const MODEL_ROUTING_UNPRICED_MODELS: ReadonlySet<string> = new Set([
+  // OpenAI API pricing does not list GPT-5.3-Codex-Spark.
+  'openai/gpt-5.3-codex-spark',
+]);
+
 const MODEL_ROUTING_PRICING_ALIASES: Readonly<Record<string, string>> = {
   'kimi-k3.1-pro': 'moonshotai/kimi-k3.1-pro',
   'minimax-m3.1-flash': 'minimax/minimax-m3.1-flash',
@@ -391,6 +433,11 @@ const MODEL_ROUTING_PRICING_ALIASES: Readonly<Record<string, string>> = {
   'gpt-5.3-codex-spark': 'openai/gpt-5.3-codex-spark',
 };
 
+/**
+ * The canonical gateway id for a model id or one of its provider aliases
+ * (`opus[1m]`, `claude-opus-5` → `anthropic/claude-opus-5`). Unknown ids are
+ * returned unchanged.
+ */
 export function canonicalModelRoutingModelId(modelId: string): string {
   return MODEL_ROUTING_PRICING_ALIASES[modelId] ?? modelId;
 }
@@ -401,11 +448,31 @@ function tokenRatesFor(modelId: string): ModelRoutingTokenRates | undefined {
   ];
 }
 
+export type ModelRoutingPricingCoverage = 'priced' | 'unpriced' | 'missing';
+
+/**
+ * Whether the rate table prices a model, deliberately leaves it unpriced, or
+ * has no entry for it at all.
+ */
+export function modelRoutingPricingCoverage(
+  modelId: string,
+): ModelRoutingPricingCoverage {
+  const canonical = canonicalModelRoutingModelId(modelId);
+  if (MODEL_ROUTING_STANDARD_TOKEN_RATES[canonical] !== undefined) {
+    return 'priced';
+  }
+  return MODEL_ROUTING_UNPRICED_MODELS.has(canonical) ? 'unpriced' : 'missing';
+}
+
+/** The current model's conversation, as the provider prompt cache sees it. */
 export interface ModelRoutingCurrentContext {
+  /** Tokens in the conversation the current model has cached. */
   tokens: number;
+  /** Milliseconds since that conversation's last model activity. */
   idleMs: number;
 }
 
+/** True when the current model's prompt cache is likely still warm. */
 export function isModelRoutingContextWarm(
   context: ModelRoutingCurrentContext | undefined,
 ): context is ModelRoutingCurrentContext {
@@ -416,6 +483,14 @@ export function isModelRoutingContextWarm(
   );
 }
 
+/**
+ * Whether switching from the current model to `selectedModelId` would cost
+ * more than it saves on this turn, because the selected model has to re-read
+ * the whole conversation without the current model's warm prompt cache.
+ *
+ * Switching to a model with a higher input rate is always allowed: moving up
+ * is a capability decision, not a cost one. Unknown rates never block.
+ */
 export function shouldKeepCurrentModelForCache(input: {
   currentModelId?: string;
   selectedModelId: string;
@@ -441,6 +516,12 @@ export function shouldKeepCurrentModelForCache(input: {
   return switchPenaltyUsd > turnSavingsUsd;
 }
 
+/**
+ * Usage to price the benchmark with. When Auto switched away from a warm
+ * model, the selected model re-read `cacheMissContextTokens` uncached; staying
+ * put would have read them from cache, so the benchmark prices them as cache
+ * reads (taken from cache writes first, then uncached input).
+ */
 export function benchmarkModelRoutingUsage(
   usage: ModelRoutingUsage,
   cacheMissContextTokens: number | undefined,
@@ -460,6 +541,36 @@ export function benchmarkModelRoutingUsage(
   };
 }
 
+/**
+ * Every distinct long-context threshold, ascending. A request's input size
+ * changes its price only where it crosses one of these.
+ */
+export const MODEL_ROUTING_LONG_CONTEXT_THRESHOLDS_TOKENS: readonly number[] =
+  Array.from(
+    new Set(
+      Object.values(MODEL_ROUTING_STANDARD_TOKEN_RATES).flatMap((rates) =>
+        rates.longContext ? [rates.longContext.thresholdExclusive] : [],
+      ),
+    ),
+  ).sort((a, b) => a - b);
+
+/**
+ * A per-request input size that prices like every request exceeding exactly
+ * the `band` lowest long-context thresholds. Use it to price usage summed over
+ * requests that were grouped by band.
+ */
+export function modelRoutingLongContextBandInputTokens(band: number): number {
+  const threshold = MODEL_ROUTING_LONG_CONTEXT_THRESHOLDS_TOKENS[band - 1];
+  return threshold === undefined ? 0 : threshold + 1;
+}
+
+/**
+ * Reprice one completed turn against a catalog model using identical usage.
+ *
+ * `longContextInputTokens` overrides the per-request input size used to pick
+ * long-context rates. Pass it when `usage` is a sum over many turns, so the
+ * summed input doesn't trip the threshold that each turn is judged against.
+ */
 export function priceModelRoutingUsage(
   modelId: string,
   usage: ModelRoutingUsage,
@@ -519,6 +630,7 @@ export interface AutoModelRoutingRequestV1 {
   requestId: string;
   surface: 'desktop' | 'cloud';
   currentModelId?: string;
+  /** Size and age of the current model's conversation, for switch costs. */
   currentContext?: ModelRoutingCurrentContext;
   fallbackModelId: string;
   capturedHarness?: ModelRoutingHarness;
@@ -588,6 +700,10 @@ export interface ModelRoutingAttributionV1 {
   selectedModelId: string;
   routingCostUsd?: number;
   routingCredits?: number;
+  /**
+   * Context the selected model re-read uncached because Auto switched away
+   * from a warm model. The benchmark prices it as cache reads.
+   */
   cacheMissContextTokens?: number;
   savings?: ModelRoutingSavingsV1;
 }
@@ -606,6 +722,7 @@ function roundedUsd(value: number): number {
   return Number(value.toFixed(12));
 }
 
+/** Complete bounded Auto savings only after authoritative usage is available. */
 export function finalizeModelRoutingSavings(
   input: FinalizeModelRoutingSavingsInput,
 ): ModelRoutingAttributionV1 {

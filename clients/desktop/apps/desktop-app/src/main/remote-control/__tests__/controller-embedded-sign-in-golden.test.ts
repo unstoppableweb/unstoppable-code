@@ -1,3 +1,12 @@
+/**
+ * CAN-7030: an embedded account MCP sign-in mints an authenticated portal
+ * link for this computer's cloud account and returns it. Drives the real host
+ * session over an encrypted session pair, with the bridge answering
+ * `mcp-servers:start-account` through the real `startAccountMcpConnection`;
+ * only the daemon response, the cloud client, the portal link minting and the external browser are
+ * fakes. No controller kind gets a minted link, the external sign-in still
+ * works from a controller, and the local window still gets its link.
+ */
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -82,6 +91,7 @@ const mint = jest.mocked(mintAuthenticatedCloudPageUrl);
 const openCloudPageMock = jest.mocked(openAuthenticatedCloudPage);
 const cloudRequest = jest.mocked(requestCanopyCloudJson);
 
+/** The request the IPC handler would pass on, for the fixtures below. */
 function startRequest(
   value: unknown,
 ): Parameters<typeof startAccountMcpConnection>[0] {
@@ -253,6 +263,7 @@ describe('embedded account sign-in from a controller (CAN-7030)', () => {
     expect(result).toEqual({ authorizationUrl: AUTHORIZATION_URL });
     expect(current.bridgeCalls).toEqual([START]);
     expect(mint).not.toHaveBeenCalled();
+    // The host opens the sign-in in its own browser.
     expect(openCloudPageMock).toHaveBeenCalledTimes(1);
   });
 

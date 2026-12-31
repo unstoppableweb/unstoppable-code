@@ -19,6 +19,10 @@ import {
   type PipelineRunReceiptLiveOverride,
 } from './pipeline-run-receipt';
 
+/**
+ * The run actions a host can perform. An absent action renders no control
+ * (row clicks without `onOpenDetail` do nothing).
+ */
 export type PipelineRunReceiptActions = Partial<
   Pick<
     PipelineRunTreeRowProps,
@@ -48,15 +52,24 @@ export interface PipelineRunReceiptPending {
 
 export interface PipelineRunReceiptCardProps {
   readonly receipt: PipelineRunArtifactReceiptV1;
+  /** The host's run summaries; the receipt snapshot stands in without them. */
   readonly summaries?: readonly PipelineRunSummary[];
   readonly statesById?: Readonly<
     Record<string, PipelineRunExecutionState | undefined>
   >;
   readonly liveOverride?: PipelineRunReceiptLiveOverride;
+  /**
+   * The host has no record of the run (its record was deleted, for example
+   * with its worktree). The card then says so instead of the receipt's
+   * stale status, and offers no run actions.
+   */
   readonly recordMissing?: boolean;
+  /** Controlled sub-pipeline expansion; uncontrolled internal state when omitted. */
   readonly expandedIds?: ReadonlySet<string>;
   readonly onToggleExpand?: (executionId: string) => void;
+  /** Must be memoized by the host, or the card re-renders on every update. */
   readonly actions?: PipelineRunReceiptActions;
+  /** Must be memoized by the host, or the card re-renders on every update. */
   readonly pending?: PipelineRunReceiptPending;
   readonly renderAdvisorBadge?: PipelineRunRenderSlot;
   readonly renderWatcherButton?: PipelineRunRenderSlot;
@@ -82,6 +95,11 @@ function toggled(current: ReadonlySet<string>, id: string): Set<string> {
   return next;
 }
 
+/**
+ * One `pipeline_run` receipt as the shared run row, with the host's live run
+ * state overlaid on the receipt snapshot. Hosts own the transport and supply
+ * only the actions they can perform.
+ */
 export const PipelineRunReceiptCard = memo(function PipelineRunReceiptCard({
   receipt,
   summaries = EMPTY_SUMMARIES,
@@ -95,6 +113,8 @@ export const PipelineRunReceiptCard = memo(function PipelineRunReceiptCard({
   renderAdvisorBadge,
   renderWatcherButton,
 }: PipelineRunReceiptCardProps): JSX.Element {
+  // The tree build walks every summary the host has, so it runs only when
+  // the receipt, the summaries or the live overlay change.
   const view = useMemo(
     () => pipelineRunReceiptView(receipt, summaries, liveOverride),
     [liveOverride, receipt, summaries],

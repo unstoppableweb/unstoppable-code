@@ -20,6 +20,21 @@ import {
 } from './data-sharing-opt-in-dismissal';
 import type { ViewerDataSharingLoadState } from './use-viewer-data-sharing';
 
+/**
+ * What the web can say about one feature from viewer-only evidence.
+ *
+ * - `managed`: the organization prohibits metadata, which every feature needs.
+ * - `offer`: an allowed required scope is not `shared`. That covers positive
+ *   `private` evidence and `unknown` (no evidence, for example a viewer whose
+ *   sharing is still Off, which is the default on every plan). The offer copy
+ *   describes the desktop review without claiming what the viewer shares.
+ * - `none`: every allowed required scope is already `shared`, or policy alone
+ *   explains the gap (no required scope is allowed). A policy gap never
+ *   produces an enable action.
+ *
+ * Loading and fetch errors never reach this resolver: they are separate
+ * {@link ViewerDataSharingLoadState} states and render nothing.
+ */
 export type WebDataSharingOptInResolution =
   | { kind: 'none' }
   | { kind: 'managed' }
@@ -57,6 +72,7 @@ interface DeepLinks {
   fallbackHref: string;
 }
 
+/** `null` when the scheme or organization id cannot form a valid link. */
 function buildDeepLinks(
   scheme: string,
   feature: DataSharingOptInFeature,
@@ -77,14 +93,25 @@ function buildDeepLinks(
 
 export interface WebDataSharingOptInProps {
   feature: DataSharingOptInFeature;
+  /** Organization external UUID. */
   orgId: string;
   organizationName: string;
+  /** Server-derived from the request user agent. */
   mobileBrowser: boolean;
+  /** The host's single {@link useViewerDataSharing} result; never refetched. */
   sharing: ViewerDataSharingLoadState;
   className?: string;
+  /** Test seam; defaults to the page-wide localStorage store. */
   dismissalStore?: DataSharingOptInDismissalStore;
 }
 
+/**
+ * The web adapter for {@link DataSharingOptInCta}. Hosts call
+ * `useViewerDataSharing` once and pass its state here; this component only
+ * resolves that state, wires the desktop link, and persists dismissals.
+ * Idle, loading, and error states render nothing; only a settled status
+ * (including `unknown` evidence) can produce a hint.
+ */
 export function WebDataSharingOptIn({
   sharing,
   feature,
@@ -102,6 +129,8 @@ export function WebDataSharingOptIn({
   }
   return (
     <OfferHint
+      // A new viewer, organization, or feature is a new hint: remounting
+      // drops any awaiting-desktop state that belonged to the old identity.
       key={`${sharing.status.viewerUserId}:${rest.orgId}:${feature}`}
       feature={feature}
       viewerUserId={sharing.status.viewerUserId}
@@ -112,6 +141,10 @@ export function WebDataSharingOptIn({
   );
 }
 
+/**
+ * The opt-in hint the shared organization pages mount: the host's inline
+ * opt-in when it supplies one, otherwise the web's desktop handoff.
+ */
 export function OrganizationDataSharingOptIn(
   props: WebDataSharingOptInProps,
 ): JSX.Element | null {
@@ -169,6 +202,8 @@ function OfferHint({
     { viewerUserId, organizationId: orgId, feature },
     dismissalStore,
   );
+  // Set only by following the desktop link. It never means the desktop saved
+  // anything: the web has no way to know, so it keeps the fallback in view.
   const [awaitingDesktop, setAwaitingDesktop] = useState(false);
   const links = mobileBrowser
     ? null

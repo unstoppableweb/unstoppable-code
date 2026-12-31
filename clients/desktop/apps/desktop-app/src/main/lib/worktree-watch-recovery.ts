@@ -1,11 +1,6 @@
 import { dialog } from 'electron';
 import { watch, type FSWatcher, type WatchListener } from 'node:fs';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
-import {
-  FILE_WATCH_LIMIT_TEXT,
-  FILE_WATCH_LINUX_LIMIT_TEXT,
-  FILE_WATCH_UNAVAILABLE_TITLE,
-} from '@canopy/desktop-shared/lib/file-watch-unavailable';
 import { logMainProcessInfo, logMainProcessWarn } from './main-process-logging';
 
 const POLL_INTERVAL_MS = 2_000;
@@ -19,6 +14,7 @@ const FALLBACK_CODES = new Set([
 ]);
 let warningShown = false;
 
+/** The watch-limit and access errors that native watching cannot ride out. */
 export function isWatchFallbackError(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -27,30 +23,51 @@ export function isWatchFallbackError(error: unknown): boolean {
   );
 }
 
-const WARNING_TEXT = {
-  lead: 'Worktree changes are being checked every few seconds. Native file watching will resume automatically when available.',
-  permission:
-    'Check that your account can access the workspace and its Git directory.',
+export type WatchUnavailableSurface = 'worktree' | 'file-tree';
+
+const WARNING_TEXT: Record<
+  WatchUnavailableSurface,
+  { lead: string; permission: string }
+> = {
+  worktree: {
+    lead: 'Worktree changes are being checked every few seconds. Native file watching will resume automatically when available.',
+    permission:
+      'Check that your account can access the workspace and its Git directory.',
+  },
+  'file-tree': {
+    lead: 'The file explorer may not show file changes until file watching resumes. Watching resumes automatically, and the explorer then updates.',
+    permission: "Check that your account can access the project's folders.",
+  },
 };
 
-export function warnWatchUnavailableOnce(error: unknown): void {
+/**
+ * Shows the session's one watch-failure warning. Every surface shares the
+ * gate, so whichever watcher fails first names itself.
+ */
+export function warnWatchUnavailableOnce(
+  error: unknown,
+  surface: WatchUnavailableSurface,
+): void {
   if (warningShown) return;
   warningShown = true;
   const code =
     error instanceof Error && 'code' in error ? String(error.code) : '';
   const permission = code === 'EACCES' || code === 'EPERM';
+  const text = WARNING_TEXT[surface];
   const detail = [
-    WARNING_TEXT.lead,
-    permission ? WARNING_TEXT.permission : FILE_WATCH_LIMIT_TEXT,
+    text.lead,
+    permission
+      ? text.permission
+      : 'The system has reached a file-watching or open-file limit. Close other applications that watch many files.',
     hostOperatingSystem() === 'linux'
-      ? FILE_WATCH_LINUX_LIMIT_TEXT
+      ? 'On Linux, check fs.inotify.max_user_watches and fs.inotify.max_user_instances. To raise these limits, run sudo sysctl fs.inotify.max_user_watches=524288 and sudo sysctl fs.inotify.max_user_instances=1024. To persist them, add fs.inotify.max_user_watches=524288 and fs.inotify.max_user_instances=1024 to a .conf file in /etc/sysctl.d, then run sudo sysctl --system. Raising limits does not fix permission errors.'
       : 'For open-file limits, check your operating system settings.',
   ].join('\n\n');
   try {
     void dialog
       .showMessageBox({
         type: 'warning',
-        message: FILE_WATCH_UNAVAILABLE_TITLE,
+        message: 'File watching is temporarily unavailable',
         detail,
         buttons: ['OK'],
       })
@@ -68,6 +85,7 @@ export function warnWatchUnavailableOnce(error: unknown): void {
 
 export interface WorktreeWatch {
   close: () => void;
+  /** Stop work immediately while retaining the native handle until shutdown. */
   retire: () => void;
 }
 
@@ -79,6 +97,7 @@ interface WatchOptions {
   onFatal: (error: unknown) => void;
 }
 
+/** Recovery is private to the branch and worktrees-file observers. */
 export function createWorktreeWatch(options: WatchOptions): WorktreeWatch {
   let native: FSWatcher | null = null;
   let active = true;
@@ -100,7 +119,9 @@ export function createWorktreeWatch(options: WatchOptions): WorktreeWatch {
     native = null;
     try {
       watcher?.close();
-    } catch {}
+    } catch {
+      /* A failed watcher may already be closed. */
+    }
   }
 
   function schedulePoll(): void {
@@ -118,6 +139,7 @@ export function createWorktreeWatch(options: WatchOptions): WorktreeWatch {
     try {
       await options.poll();
     } catch {
+      // A denied or missing path is checked again only after the fixed delay.
     } finally {
       polling = false;
       if (active && catchUpPending) {
@@ -150,7 +172,7 @@ export function createWorktreeWatch(options: WatchOptions): WorktreeWatch {
         watcher: options.label,
         error: String(error),
       });
-      warnWatchUnavailableOnce(error);
+      warnWatchUnavailableOnce(error, 'worktree');
     }
     schedulePoll();
     scheduleRetry();
@@ -181,6 +203,7 @@ export function createWorktreeWatch(options: WatchOptions): WorktreeWatch {
       if (fallingBack) {
         fallingBack = false;
         clearTimers();
+        // Catch the final change between the last poll and the native attach.
         if (polling) catchUpPending = true;
         else void poll();
         logMainProcessInfo('Worktree native watch recovered', {

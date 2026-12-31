@@ -1,3 +1,11 @@
+// A private copy of the UI-automation mock server for the local-only smoke
+// spec. It runs `mock-server/start.mjs` as a child process on a free loopback
+// port instead of using the suite's shared server on 4011, so the spec
+// behaves the same in this repository and in the public client export, which
+// has no Playwright `webServer`.
+//
+// Imports stay inside apps/desktop-app/tests/electron and node_modules so the
+// public export can carry this file (`check:public-export`).
 import { spawn } from 'node:child_process';
 import net from 'node:net';
 import path from 'node:path';
@@ -15,6 +23,7 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** A loopback port that was free a moment ago. */
 export function pickFreeLoopbackPort() {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -50,6 +59,9 @@ async function startOnPort(port) {
   const baseUrl = `http://127.0.0.1:${port}`;
   const output = [];
   const child = spawn(process.execPath, [MOCK_ENTRY], {
+    // start.mjs reads its port from this variable. Nothing else from the
+    // runner's environment is needed, so a developer's provider or cloud
+    // variables never reach it.
     env: {
       PATH: process.env.PATH ?? '',
       CANOPY_E2E_MOCK_BASE_URL: baseUrl,
@@ -77,7 +89,9 @@ async function startOnPort(port) {
       if (response.ok) {
         return { ok: true, child, baseUrl, output };
       }
-    } catch {}
+    } catch {
+      // Not listening yet.
+    }
     await sleep(100);
   }
   await stopChild(child);
@@ -87,6 +101,11 @@ async function startOnPort(port) {
   };
 }
 
+/**
+ * Starts the mock server on a free loopback port and waits for `/healthz`.
+ * Retries once with a new port, for the case where another process took the
+ * port between picking and binding it.
+ */
 export async function startMockProvider() {
   let lastOutput = '';
   for (let attempt = 1; attempt <= 2; attempt += 1) {
@@ -95,7 +114,13 @@ export async function startMockProvider() {
       const { child, baseUrl, output } = started;
       return {
         baseUrl,
+        /** Recent mock server output, for a failure message. */
         output: () => output.join(''),
+        /**
+         * Registers a scenario with the mock's control plane
+         * (`mock-server/control-plane.mjs`, `POST /__mock/state`). Live
+         * turns select it with a `[<key>]` marker in the user message.
+         */
         async registerScenario(key, scenario) {
           const response = await fetch(`${baseUrl}/__mock/state`, {
             method: 'POST',

@@ -1,3 +1,9 @@
+/**
+ * Main's wiring for sharing a Bot (CAN-9525): the real Bot files, and its
+ * routines (CAN-9528), behind `ipc/bot-share.ts`. Loaded on first use, off
+ * the startup path. Rule M: it reads the plugin catalog from this computer's
+ * cache and never refreshes it.
+ */
 import { checkSharedBotDocumentInstallable } from '@canopy/pipeline-interop/shared-bot-installable';
 import type { MarketplaceInfo } from '@canopy/execution-engine/types/plugins';
 import type { BotId } from '@canopy/protocol/chat-targets';
@@ -26,6 +32,27 @@ import {
   type SharedBotInclude,
 } from './build-shared-bot-document';
 
+/**
+ * Every schedule the person may see in the current context, as stored, and
+ * each workflow with the Bot its Start chat step targets.
+ *
+ * Rule O's inputs (CAN-9528): only a workflow whose authorized target names
+ * a Bot is projected, in one pass against every stored schedule (one in
+ * another context may share its pipeline), and only the projection's
+ * `ownedPipeline` and `workflowSchedule` are kept; the stored action stays.
+ * A row the target read refused is never projected, so no prompt of a
+ * workflow this context can't read is read. A projection that throws leaves
+ * its row unprojected, which the collector lists as a workflow.
+ *
+ * Read only: `listForContext` authorizes each schedule for the caller's
+ * context with the read-only check, so opening Share records no install
+ * receipts (`list()` would refresh them). Without resource contexts,
+ * `list()` shows every stored schedule, as `allActivities()` returns them.
+ * Workflow targets come from `readShareWorkflow`, the authorized target
+ * read the Automations page uses, which never fetches or installs a
+ * definition. A workflow whose target is a Bot also carries the stored text
+ * that same read authorized (CAN-9550).
+ */
 async function listShareActivities(): Promise<ShareListedActivity[]> {
   const service = getAutomationsService();
   const callerContext = await captureBackgroundExecutionContext();
@@ -34,6 +61,7 @@ async function listShareActivities(): Promise<ShareListedActivity[]> {
     visible = await service.allActivities();
   } else {
     const context = parseWorkspaceContext(callerContext);
+    // Fail closed: an unreadable context authorizes nothing.
     if (context === null)
       throw new Error('Couldn’t read the current workspace context.');
     visible = (await service.listForContext(context)).activities;
@@ -46,6 +74,7 @@ async function listShareActivities(): Promise<ShareListedActivity[]> {
     string,
     { target?: WorkflowTarget; storedText?: string }
   >();
+  // One at a time, as the Automations page reads them.
   for (const activity of workflows)
     reads.set(
       activity.id,
@@ -56,6 +85,7 @@ async function listShareActivities(): Promise<ShareListedActivity[]> {
     const project = ownedChatProjector();
     return visible.map((activity) => {
       const { target, storedText } = reads.get(activity.id) ?? {};
+      // Only the projection below may say what an owned pipeline stands for.
       const { ownedPipeline, workflowSchedule, ...stored } = activity;
       void ownedPipeline;
       void workflowSchedule;
@@ -84,6 +114,7 @@ function ownedChatProjection(
     return {
       ...(ownedPipeline === undefined ? {} : { ownedPipeline }),
       ...(workflowSchedule === undefined ? {} : { workflowSchedule }),
+      // While an agent's save is not yet recorded, its runs are refused.
       ...(workflowSchedule !== undefined &&
       pipelineMarkerRefusalMessage(workflowSchedule.pipelineId) !== undefined
         ? { workflowAuthorUnknown: true }
@@ -94,6 +125,7 @@ function ownedChatProjection(
   }
 }
 
+/** Rule M: the cached catalog, or null when it was never refreshed here. */
 async function readCachedMarketplaces(): Promise<
   readonly MarketplaceInfo[] | null
 > {
@@ -105,6 +137,11 @@ async function readCachedMarketplaces(): Promise<
     : null;
 }
 
+/**
+ * CAN-9910: the copies one core-daemon share call may need, one per
+ * include choice, built read-only from one read of the Bot's files, its
+ * routines and the cached catalog. Each build runs the one install gate.
+ */
 export async function buildMainSharedBotDocuments(
   botId: BotId,
   includes: readonly SharedBotInclude[],
@@ -131,6 +168,7 @@ export async function buildMainSharedBotDocuments(
     readonly include: SharedBotInclude;
     readonly built: PromiseSettledResult<BuiltSharedBotDocument>;
   }> = [];
+  // One at a time: the reads are shared, and each build is quick after them.
   for (const include of includes) {
     const [result] = await Promise.allSettled([
       buildSharedBotDocument(botId, include, {

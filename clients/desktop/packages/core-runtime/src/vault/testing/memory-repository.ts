@@ -28,8 +28,11 @@ export type VaultTestCommit =
 
 export interface VaultRepositoryTestSubject {
   readonly repository: VaultRepository;
+  /** Trusted test composition only; never injected into a domain consumer. */
   writer(family: string): VaultFamilyWriter;
+  /** Holds the next accepted mutation at its durability boundary. */
   holdNextCommit(): { release(outcome: VaultTestCommit): void };
+  /** Confirms an applied unknown outcome, not a general admission override. */
   reconcile(ref: VaultSecretRef): Promise<void>;
   dispose?(): Promise<void>;
 }
@@ -53,6 +56,7 @@ interface Receipt {
   applied?: boolean;
 }
 
+/** Test-only semantic oracle. No encryption, filesystem, persistence or crash safety. */
 export function createMemoryVaultRepository(
   vaultId = 'test-vault',
 ): VaultRepositoryTestSubject {
@@ -131,6 +135,8 @@ export function createMemoryVaultRepository(
       return { kind: 'admitted' };
     },
     status(): VaultStatusGetResult {
+      // The oracle always holds its key, matching get. The backend is not in
+      // VAULT_BACKENDS: the oracle protects nothing, so no adapter may report it.
       return {
         protection: { state: 'available', backend: MEMORY_ORACLE_BACKEND },
         observedAt,
@@ -180,6 +186,7 @@ export function createMemoryVaultRepository(
     const creating = 'entryId' in request;
     if (creating && request.family !== family)
       return Promise.resolve({ kind: 'refused', reason: 'managed_family' });
+    // Canonical field order also snapshots refs and binary input before the first await.
     const input =
       'material' in request
         ? {

@@ -18,6 +18,10 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * A model as the Designer's picker shows it: the catalog's name for one it
+ * lists, and the ID or alias as written otherwise (`DesignerModelChoice`).
+ */
 function designerModelLabel(
   pipeline: Pick<Pipeline, 'model_aliases'>,
   model: string,
@@ -28,6 +32,12 @@ function designerModelLabel(
   return listed ? getModelDisplayName(model.trim()) : model.trim();
 }
 
+/**
+ * Each step card's lines (CAN-7836 phase 08): its detail from the Setup
+ * readers, and its draft validation issue (`getDraftValidation`, by the
+ * step's issue path), errors before warnings. Pass no issues for a
+ * read-only workflow: it shows none.
+ */
 export function designerCardLines(
   pipeline: Pipeline,
   issues: readonly ValidationIssue[],
@@ -44,6 +54,8 @@ export function designerCardLines(
     ...(workflowLabel ? { workflowLabel } : {}),
   };
   const lines = new Map<string, WorkflowDesignerCardLines>();
+  // Read as the YAML holds it, whatever its shape: a draft can hold a job or
+  // step that isn't a map, and the card reads its fields by type.
   const jobs: unknown = pipeline.jobs;
   if (!isRecord(jobs)) return lines;
   for (const [jobId, job] of Object.entries(jobs)) {
@@ -74,6 +86,10 @@ export function designerCardLines(
   return lines;
 }
 
+/**
+ * Whether a step runs another workflow (`run-pipeline`), so its card names
+ * that workflow and the host lists them.
+ */
 export function pipelineRunsWorkflow(pipeline: Pipeline): boolean {
   const jobs: unknown = pipeline.jobs;
   if (!isRecord(jobs)) return false;

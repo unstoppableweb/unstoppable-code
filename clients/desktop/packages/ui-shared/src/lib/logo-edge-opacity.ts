@@ -3,11 +3,22 @@
 import { useEffect, useState } from 'react';
 import { imageReferrerPolicyFor } from './first-party-image-referrer';
 
+/**
+ * Whether a logo image fills its own square (New Customize, Sergii's QA): a
+ * purple UD tile or a photo avatar is opaque to its edges and needs no light
+ * plate, which would only show as a ring around it. Transparent dark art
+ * (Amazon's "a") keeps the plate. Read once per URL from a tiny canvas;
+ * `undefined` while unknown, and for an image the canvas may not read
+ * (a cross-origin image without CORS), which keeps today's plate.
+ */
 const results = new Map<string, boolean | undefined>();
 const pending = new Map<string, Promise<boolean | undefined>>();
 
+/** Side of the sampling canvas: enough to see a transparent margin. */
 const SAMPLE = 24;
+/** An edge pixel at or above this alpha counts as opaque (0–255). */
 const OPAQUE_ALPHA = 230;
+/** The share of edge pixels that must be opaque. */
 const OPAQUE_SHARE = 0.9;
 
 function measure(src: string): Promise<boolean | undefined> {
@@ -17,8 +28,12 @@ function measure(src: string): Promise<boolean | undefined> {
       return;
     }
     const image = new Image();
+    // A data or same-origin URL reads either way; a remote one reads only
+    // when its server allows CORS, and otherwise fails to the plate.
     if (!src.startsWith('data:')) image.crossOrigin = 'anonymous';
     image.decoding = 'async';
+    // The same referrer policy as the displayed logo: a third-party host
+    // learns nothing from the probe either.
     image.referrerPolicy = imageReferrerPolicyFor(src);
     image.onload = (): void => {
       try {
@@ -44,6 +59,7 @@ function measure(src: string): Promise<boolean | undefined> {
           }
         resolve(edge > 0 && opaque / edge >= OPAQUE_SHARE);
       } catch {
+        // A tainted canvas: the image is shown, but cannot be read.
         resolve(undefined);
       }
     };
@@ -63,6 +79,7 @@ function edgeOpacity(src: string): Promise<boolean | undefined> {
   return next;
 }
 
+/** True once the logo at `src` is known to be opaque to its edges. */
 export function useLogoOpaqueEdges(src: string | undefined): boolean {
   const [opaque, setOpaque] = useState<boolean>(() =>
     src === undefined ? false : results.get(src) === true,

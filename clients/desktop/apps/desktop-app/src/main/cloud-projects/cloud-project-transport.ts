@@ -6,6 +6,11 @@ import {
 import type { CloudProjectBindingFailure } from './cloud-project-binding';
 import type { CloudProjectTransport } from './cloud-project-client';
 
+/**
+ * The cloud project identity routes over the Cloud JSON client: each request
+ * under its context's credential, and its `beforeRequest` awaited before
+ * every attempt, the client's own read retries included.
+ */
 export const cloudProjectTransport: CloudProjectTransport = (
   path,
   init,
@@ -22,6 +27,7 @@ export const cloudProjectTransport: CloudProjectTransport = (
         }),
   });
 
+/** A transport failure as the binding reads it: status, code and reason. */
 export function cloudProjectFailure(
   error: unknown,
 ): CloudProjectBindingFailure {

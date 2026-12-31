@@ -54,7 +54,13 @@ export interface CuratedPipelineCatalogProps {
   onOpenImported?: (id: string) => void;
   importDisabledReason?: string;
   hideSearch?: boolean;
+  /** Drop the heading and its description, for a host that titles the catalog (a dialog). */
   hideHeading?: boolean;
+  /**
+   * Whether the previewed template appears when running a pipeline, and how
+   * to change that. The host owns the preference; omit it where the host
+   * keeps none.
+   */
   launchAvailability?: CuratedPipelineLaunchAvailability;
 }
 
@@ -86,6 +92,7 @@ export function curatedPipelineStaleMessage(cloudDisplayName: string): string {
   return `Showing saved catalog metadata. Connect to ${cloudDisplayName} to preview or add a workflow.`;
 }
 
+/** Display only: all content loading, authorization and import work belongs to the host. */
 export function CuratedPipelineCatalog(
   props: CuratedPipelineCatalogProps,
 ): JSX.Element {
@@ -93,6 +100,7 @@ export function CuratedPipelineCatalog(
   const importReasonId = useId();
   const filter = (next: Partial<CuratedPipelineListQuery>): void =>
     props.onQueryChange({ ...query, ...next, cursor: undefined });
+  // A host-owned search (`hideSearch`) is not this catalog's filter to clear.
   const clearFilters = curatedPipelineFiltersActive(
     props.hideSearch ? { ...query, q: undefined } : query,
   )
@@ -124,6 +132,8 @@ export function CuratedPipelineCatalog(
           </Stack>
         )}
         <Button
+          // `loading` also covers Load more and filter fetches, so it only
+          // disables: a spinner here would claim a refresh that isn't running.
           disabled={props.loading}
           onClick={props.onRefresh}
           data-testid="curated-pipeline-refresh"
@@ -299,6 +309,7 @@ export function CuratedPipelineCatalog(
                 placeholder="Search workflow templates…"
                 value={query.q ?? ''}
                 onValueChange={(next) => filter({ q: next || undefined })}
+                // Escape closes the catalog, as it does from any other field.
                 clearOnEscape={false}
                 data-testid="curated-pipeline-search"
               />
@@ -376,6 +387,10 @@ export function CuratedPipelineCatalog(
   );
 }
 
+/**
+ * Available without the definition, so a disabled template can be re-enabled
+ * even when its preview cannot load.
+ */
 function LaunchAvailabilityControl({
   enabled,
   pending = false,
@@ -428,6 +443,7 @@ type CuratedPipelineDetailFields = Pick<
   | 'docsUrl'
 >;
 
+/** Sample data for the measured loading skeletons. */
 const SAMPLE_ROWS: readonly CuratedPipelineRowFields[] = [1, 2, 3].map(
   (index) => ({
     key: `sample-${index}`,
@@ -497,6 +513,7 @@ function CuratedPipelineRows<Row extends CuratedPipelineRowFields>({
   onSelect,
 }: {
   rows: readonly Row[];
+  /** Omitted for the loading skeleton's sample rows. */
   onSelect?: (row: Row) => void;
 }): JSX.Element {
   return (

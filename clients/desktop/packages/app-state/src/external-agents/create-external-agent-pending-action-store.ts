@@ -11,6 +11,7 @@ import type {
 
 export type ExternalAgentDecision = 'confirm' | 'decline';
 
+/** Why the last decision did not apply as asked. */
 export type ExternalAgentDecisionOutcome =
   | { readonly kind: 'conflict' }
   | { readonly kind: 'expired' }
@@ -20,11 +21,16 @@ export interface ExternalAgentPendingActionState {
   readonly pendingActionId: string;
   readonly status: 'idle' | 'loading' | 'ready' | 'not_found' | 'problem';
   readonly action: ExternalAgentPendingAction | null;
+  /** Load failure other than not_found. */
   readonly problem: ExternalAgentsFailure | null;
+  /** The decision request in flight. */
   readonly deciding: ExternalAgentDecision | null;
+  /** The decision this page made successfully (drives the pause offer after decline). */
   readonly decided: ExternalAgentDecision | null;
   readonly decisionOutcome: ExternalAgentDecisionOutcome | null;
+  /** 'polling' while a confirmed action's result is awaited (getPendingAction every 2 s); 'timed_out' after 60 s without a terminal state; 'idle' otherwise. */
   readonly resultPoll: 'idle' | 'polling' | 'timed_out';
+  /** The offer to pause the connection after Decline. */
   readonly pauseOffer: 'idle' | 'pausing' | 'paused' | 'failed';
   readonly load: () => Promise<void>;
   readonly decide: (decision: ExternalAgentDecision) => Promise<boolean>;

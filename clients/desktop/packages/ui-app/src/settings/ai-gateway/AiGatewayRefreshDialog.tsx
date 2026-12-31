@@ -39,6 +39,8 @@ import {
   presetShortName,
 } from './ai-gateway-copy';
 
+// The dialog can't turn stored models off, so once they alone fill the
+// gateway it points to settings; picks made here can just be turned off.
 const REFRESH_CAP_HINT = `This gateway already has ${MODEL_GATEWAY_MAX_MODELS} models. Remove one in settings to add another.`;
 const NO_MODELS: readonly ModelGatewayModel[] = [];
 
@@ -46,6 +48,7 @@ export interface AiGatewayRefreshDialogProps {
   readonly adapter: AiGatewayEditorAdapter;
   readonly config: AiGatewayEditorConfig & { baseUrl: string };
   readonly onClose: () => void;
+  /** Adds the chosen models; resolves `false` when the save failed. */
   readonly onAdd: (models: readonly ModelGatewayModel[]) => Promise<boolean>;
   readonly onKeySaved: () => void;
 }
@@ -60,6 +63,12 @@ type RefreshState =
       readonly openWeightIds: ReadonlySet<string>;
     };
 
+/**
+ * Lists only the models the gateway serves that aren't configured yet.
+ * Existing models keep their IDs and edits, and a model the gateway stopped
+ * listing is never removed here. Where the host keeps keys the stored key is
+ * used; elsewhere the key is asked for again and goes with this request only.
+ */
 export function AiGatewayRefreshDialog({
   adapter,
   config,
@@ -112,13 +121,13 @@ export function AiGatewayRefreshDialog({
       }
       setApiKey('');
       if (key && keepsKeys) onKeySaved();
-      else if (key && config.isDefault !== false) {
+      else if (key) {
+        // Still loading and locked, so a second Connect can't race this save.
         await keepKeyForCloudChats(
           client,
           adapter.organizationId,
           key,
           config.baseUrl,
-          config.gatewayId,
         );
         onKeySaved();
         if (attempt !== attemptRef.current) return;
@@ -161,20 +170,28 @@ export function AiGatewayRefreshDialog({
     }
   };
 
+  // Opening Refresh is the request on a host with a stored key. Closing
+  // drops any answer still on its way. So does hiding: a desktop Settings
+  // page keeps the dialog mounted while hidden and runs this again when it is
+  // shown, and the dropped request must not hold back the one made then.
   useEffect(() => {
     if (keepsKeys) void discover('');
     return (): void => {
       attemptRef.current += 1;
       discoveringRef.current = false;
     };
+    // Runs once per dialog.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const listed = state.kind === 'listed' ? state.suggestions : NO_MODELS;
+  // Stable across renders that don't change it: the browser indexes the
+  // catalog once per array.
   const models = useMemo(() => [...listed, ...manual], [listed, manual]);
   const chosen = models.filter((model) => selected.has(model.id));
   const atCapacity =
     config.models.length + chosen.length >= MODEL_GATEWAY_MAX_MODELS;
+  // A safety net only: the browser stops turning models on at the limit.
   const overLimit =
     config.models.length + chosen.length > MODEL_GATEWAY_MAX_MODELS;
   const openManual = (gatewayId: string): void => {

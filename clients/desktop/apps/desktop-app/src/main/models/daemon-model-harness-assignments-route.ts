@@ -25,6 +25,16 @@ import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-hos
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/**
+ * Electron main's model harness assignments on the daemon (CAN-9905, model
+ * catalog CAN-5092). The daemon runs the assignment policy over the overrides
+ * file it writes and the catalog main publishes; main follows its snapshots.
+ * macOS, Linux and Windows route every operation over main's proven peer. An
+ * unreachable or latched daemon throws
+ * {@link ModelHarnessOverridesDaemonUnavailableError} with nothing written in
+ * process, as does a read or publish whose connection drops; a change already
+ * sent is unconfirmed and never replayed.
+ */
 export const DAEMON_MODEL_HARNESS_ASSIGNMENTS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -33,6 +43,13 @@ const OP_SET = 'core.model.harnessAssignments.set' as const;
 const OP_RESET = 'core.model.harnessAssignments.reset' as const;
 const OP_PUBLISH = 'core.model.catalog.hostFacts.publish' as const;
 
+/**
+ * How long main waits for each operation, setup included (CAN-9909). A
+ * daemon that keeps its lease but never answers must not hold startup or
+ * main's change queue: a read past its deadline is unavailable (nothing was
+ * written), a change past its deadline is unconfirmed, and the call is
+ * dropped on the wire.
+ */
 const DEFAULT_DEADLINES = { readMs: 3_000, replaceMs: 15_000 } as const;
 let deadlines: { readMs: number; replaceMs: number } = DEFAULT_DEADLINES;
 
@@ -59,7 +76,12 @@ export function selectDaemonModelHarnessAssignments(): boolean {
   );
 }
 
+/** The daemon could not take the call; nothing was sent or written. */
 export class ModelHarnessOverridesDaemonUnavailableError extends Error {
+  /**
+   * Retrying won't help until the daemon changes: it is latched, too old to
+   * offer the operation, or serves another data folder (CAN-4706).
+   */
   readonly persistent: boolean;
 
   constructor(operation: string, options: { persistent?: boolean } = {}) {
@@ -73,6 +95,7 @@ export class ModelHarnessOverridesDaemonUnavailableError extends Error {
   }
 }
 
+/** The daemon connection dropped after the call was sent. */
 export class ModelHarnessOverridesUnconfirmedError extends Error {
   constructor() {
     super(
@@ -91,6 +114,7 @@ function noteUnavailable(operation: string, reason: string): void {
 
 const owner = new AbortController();
 
+/** The setup stage: nothing has been sent when this resolves or throws. */
 async function acquireSession(
   operation: string,
 ): Promise<ElectronDaemonClient> {
@@ -126,6 +150,7 @@ async function acquireSession(
   return session;
 }
 
+/** A selected, reachable session, or the unavailable error. */
 async function connect(operation: string): Promise<ElectronDaemonClient> {
   if (!selectDaemonModelHarnessAssignments()) {
     noteUnavailable(operation, 'not selected');
@@ -146,6 +171,7 @@ async function connect(operation: string): Promise<ElectronDaemonClient> {
   }
 }
 
+/** The policy's refusals keep the policy error main always threw. */
 const POLICY_CODES: Readonly<
   Record<string, ConstructorParameters<typeof ModelHarnessPolicyError>[0]>
 > = {
@@ -160,6 +186,8 @@ async function runOnDaemon<T>(
   deadlineMs: number,
   call: (session: ElectronDaemonClient, signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
+  // Enabled before the latch check, so a latched service shows its Try
+  // again for this consumer too; main's retries read once it is lifted.
   getElectronDaemonHealth().setConsumerEnabled('model_harness_overrides', true);
   const expiry = new AbortController();
   let sent = false;
@@ -179,6 +207,7 @@ async function runOnDaemon<T>(
     sent = true;
     return call(session, expiry.signal);
   });
+  // The losing side settles later with nothing waiting on it.
   void running.catch(() => undefined);
   try {
     return await Promise.race([running, expired]);
@@ -193,6 +222,7 @@ async function runOnDaemonUntil<T>(
   call: (session: ElectronDaemonClient) => Promise<T>,
 ): Promise<T> {
   const session = await connect(operation);
+  // Past the deadline: send nothing.
   if (expiry.aborted)
     throw new ModelHarnessOverridesDaemonUnavailableError(operation);
   try {
@@ -204,6 +234,8 @@ async function runOnDaemonUntil<T>(
         : error;
     const reason = daemonUnreachableReason(wrapped);
     if (reason !== null) {
+      // A publish writes nothing: a connection lost mid-call is the daemon
+      // being unavailable, and main reads again later.
       if (operation === OP_PUBLISH) {
         getElectronDaemonHealth().noteFallback(
           'model_harness_overrides',
@@ -227,6 +259,7 @@ async function runOnDaemonUntil<T>(
   }
 }
 
+/** Publishes main's live catalog; answers the snapshot over it. */
 export function publishModelHarnessCatalogOnDaemon(
   params: CoreModelHarnessCatalogHostFactsPublishParams,
 ): Promise<CoreModelHarnessAssignmentsReadyState> {
@@ -235,6 +268,7 @@ export function publishModelHarnessCatalogOnDaemon(
   );
 }
 
+/** One change: the daemon runs the policy and writes the overrides. */
 export function changeModelHarnessAssignmentOnDaemon(input: {
   modelId: string;
   harness?: CoreModelHarness;
@@ -254,6 +288,7 @@ export function changeModelHarnessAssignmentOnDaemon(input: {
   );
 }
 
+/** The daemon restarted, or never had main's catalog: publish it again. */
 export function isModelHarnessCatalogPending(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError &&

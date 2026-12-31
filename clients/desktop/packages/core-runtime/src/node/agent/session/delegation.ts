@@ -23,6 +23,11 @@ import {
   type DelegationLifecycle,
 } from './types';
 
+/**
+ * Separate from root-turn state: children keep resources alive without
+ * blocking the chat queue. `count` is slot holders only (running or starting
+ * work); `queued` is work waiting for a slot, which holds no resources.
+ */
 const counts = new Map<
   string,
   { sessionKey: string; count: number; queued: number }
@@ -47,7 +52,9 @@ function notify(entry: DelegationActivityEntry): void {
   for (const listener of Array.from(listeners)) {
     try {
       listener(entry);
-    } catch {}
+    } catch {
+      // A failing observer must not break the broker's activity callback.
+    }
   }
 }
 
@@ -82,6 +89,7 @@ export function setDelegationActivity(
   }
 }
 
+/** Slot holders only: wake lock, resource guard and client retention. */
 export function activeDelegationCount(sessionKey?: string): number {
   let total = 0;
   for (const entry of Array.from(counts.values()))
@@ -89,6 +97,7 @@ export function activeDelegationCount(sessionKey?: string): number {
   return total;
 }
 
+/** Work waiting for a slot. */
 export function queuedDelegationCount(sessionKey?: string): number {
   let total = 0;
   for (const entry of Array.from(counts.values()))
@@ -96,6 +105,7 @@ export function queuedDelegationCount(sessionKey?: string): number {
   return total;
 }
 
+/** Any running, starting or queued delegated work, e.g. to keep it live. */
 export function hasLiveDelegations(sessionKey?: string): boolean {
   for (const entry of Array.from(counts.values()))
     if (
@@ -106,6 +116,7 @@ export function hasLiveDelegations(sessionKey?: string): boolean {
   return false;
 }
 
+/** Every root chat with live or queued delegates, aggregated across owners. */
 export function listDelegationActivity(): DelegationActivityEntry[] {
   const sessionKeys = new Set<string>();
   for (const entry of Array.from(counts.values()))
@@ -113,6 +124,7 @@ export function listDelegationActivity(): DelegationActivityEntry[] {
   return Array.from(sessionKeys, aggregate);
 }
 
+/** Fires when a chat's aggregate changes, including the change to 0/0. */
 export function subscribeDelegationActivity(
   listener: (entry: DelegationActivityEntry) => void,
 ): () => void {
@@ -122,6 +134,7 @@ export function subscribeDelegationActivity(
   };
 }
 
+/** The chat a delegation session key names, or null for another key shape. */
 export function parseDelegationSessionKey(
   sessionKey: string,
 ): { projectId: string; worktreeId: string; chatId: string } | null {
@@ -139,6 +152,7 @@ function hasLiveDelegationsWithPrefix(prefix: string): boolean {
   return false;
 }
 
+/** Live delegates in one chat. */
 export function chatHasLiveDelegations(
   projectId: string,
   worktreeId: string,
@@ -147,6 +161,7 @@ export function chatHasLiveDelegations(
   return hasLiveDelegations(buildChatSessionKey(projectId, worktreeId, chatId));
 }
 
+/** Live delegates in any chat of a worktree or Work Entry. */
 export function worktreeHasLiveDelegations(
   projectId: string,
   worktreeId: string,
@@ -154,10 +169,12 @@ export function worktreeHasLiveDelegations(
   return hasLiveDelegationsWithPrefix(`${projectId}/${worktreeId}/`);
 }
 
+/** Live delegates in any chat of a workspace. */
 export function workspaceHasLiveDelegations(projectId: string): boolean {
   return hasLiveDelegationsWithPrefix(`${projectId}/`);
 }
 
+/** Refuses in-app removal of a worktree or Work Entry with live delegates. */
 export function assertNoLiveDelegationsInWorktree(
   projectId: string,
   worktreeId: string,
@@ -166,6 +183,7 @@ export function assertNoLiveDelegationsInWorktree(
     throw new LiveDelegationsError(LIVE_DELEGATES_REMOVAL_REFUSAL);
 }
 
+/** Refuses in-app removal of a workspace with live delegates. */
 export function assertNoLiveDelegationsInWorkspace(projectId: string): void {
   if (workspaceHasLiveDelegations(projectId))
     throw new LiveDelegationsError(LIVE_DELEGATES_REMOVAL_REFUSAL);
@@ -173,6 +191,7 @@ export function assertNoLiveDelegationsInWorkspace(projectId: string): void {
 
 let installedLifecycle: DelegationLifecycle | undefined;
 
+/** The disabled developer feature does not load its runtime on normal app paths. */
 export function installDelegationLifecycle(
   lifecycle: DelegationLifecycle,
 ): void {
@@ -184,6 +203,7 @@ export function hasDelegationLifecycle(): boolean {
   return installedLifecycle.isInstalled?.() ?? true;
 }
 
+/** Whether teardown of this scope must close delegation state. */
 export function needsDelegationScopeClose(scope: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -206,6 +226,7 @@ export function releaseDelegationDelivery(
   installedLifecycle?.releaseDelivery(target, deliveryId);
 }
 
+/** Permanently prevents an ambiguous or abandoned delivery from being replayed. */
 export function retireDelegationDelivery(
   target: ChatQueueTarget,
   deliveryId: string,
@@ -236,6 +257,8 @@ export function isDelegationDeliveryActive(
 ): boolean {
   return installedLifecycle?.isDeliveryActive(target, deliveryId) ?? false;
 }
+
+// --- Background work ---
 
 interface BackgroundWorkTargetScope {
   sessionKey: string;
@@ -281,6 +304,7 @@ function scopeHasBackgroundWork(
   );
 }
 
+/** Whether any chat in this worktree blocks close. */
 export function worktreeBlocksClose(
   projectId: string,
   worktreeId: string,
@@ -288,6 +312,7 @@ export function worktreeBlocksClose(
   return scopeHasBackgroundWork(`${projectId}/${worktreeId}/`, true);
 }
 
+/** The reason a chat cannot close, or null; delegates keep priority and their copy. */
 export function chatCloseBlockReason(
   projectId: string,
   worktreeId: string,
@@ -299,6 +324,7 @@ export function chatCloseBlockReason(
     : null;
 }
 
+/** Refuses closing or archiving a chat while close-blocking work is live. */
 export function assertChatCanClose(
   projectId: string,
   worktreeId: string,
@@ -311,6 +337,7 @@ export function assertChatCanClose(
     throw new LiveDelegationsError(BACKGROUND_WORK_CHAT_REFUSAL);
 }
 
+/** Refuses removing a worktree or Work Entry while close-blocking work is live. */
 export function assertWorktreeCanBeRemoved(
   projectId: string,
   worktreeId: string,
@@ -321,6 +348,7 @@ export function assertWorktreeCanBeRemoved(
     throw new LiveDelegationsError(BACKGROUND_WORK_REMOVAL_REFUSAL);
 }
 
+/** Refuses removing a workspace or project while close-blocking work is live. */
 export function assertWorkspaceCanBeRemoved(projectId: string): void {
   if (workspaceHasLiveDelegations(projectId))
     throw new LiveDelegationsError(LIVE_DELEGATES_REMOVAL_REFUSAL);
@@ -328,6 +356,7 @@ export function assertWorkspaceCanBeRemoved(projectId: string): void {
     throw new LiveDelegationsError(BACKGROUND_WORK_REMOVAL_REFUSAL);
 }
 
+/** Current background-work answer for each live-task or delegation owner. */
 export function listBackgroundWorkTargets(): AgentSessionBackgroundWorkTarget[] {
   const targets = new Map<string, BackgroundWorkTargetScope>();
 
@@ -368,6 +397,7 @@ export function listBackgroundWorkTargets(): AgentSessionBackgroundWorkTarget[] 
   });
 }
 
+/** Observe task and delegation changes for one or more session keys. */
 export function subscribeBackgroundWork(
   listener: (sessionKey: string) => void,
 ): () => void {

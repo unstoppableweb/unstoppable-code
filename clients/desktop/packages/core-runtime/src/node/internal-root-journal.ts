@@ -20,6 +20,8 @@ import type {
   RelocationGitPlan,
   RelocationWorkspaceEvidence,
 } from './relocation';
+// Keep startup journal validation independent of the W5 execution graph: source
+// consumers also load it through tsx's CommonJS loader beside native ESM.
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -47,6 +49,7 @@ function isNonnegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+/** An advisory report is not transaction evidence and cannot authorize startup. */
 export const internalRootCleanupCategories = [
   'unindexed-workspace',
   'unrecognized-w5-file',
@@ -57,6 +60,7 @@ export const internalRootCleanupCategories = [
   'orphaned-worktree-data',
   'unrecognized-workspace-file',
 ] as const;
+/** Only durableJson's lowercase UUID-v4 advisory staging names are recognized. */
 export function isInternalRootCleanupStagingName(name: string): boolean {
   return /^cleanup-candidates\.json\.[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.tmp(?![\s\S])/.test(
     name,
@@ -109,6 +113,7 @@ function isCleanupTotals(value: unknown): boolean {
         isNonnegativeInteger(total.bytes),
     ) &&
     new Set(value.map((total) => total.category)).size === value.length &&
+    // Version 1 reports written before CAN-6119 omit this zero total.
     internalRootCleanupCategories.every(
       (category) =>
         category === 'abandoned-archive' ||
@@ -419,6 +424,7 @@ function isJournal(value: unknown): value is InternalRootJournal {
   );
 }
 
+/** Single pure validator shared by synchronous admission and offline recovery. */
 export function validateInternalRootJournal(
   raw: unknown,
   expectedIdentity: Omit<InternalRootIdentity, 'brandDisplayName'>,
@@ -427,6 +433,8 @@ export function validateInternalRootJournal(
   try {
     if (!isJournal(raw)) throw new Error('Unrecognized journal shape');
     const journal = raw;
+    // Startup consumes the recorded explicit source without probing it. Offline
+    // resume still requires the operator's exact source selection to match.
     const identity = options.recordedSource
       ? { ...expectedIdentity, source: journal.identity.source }
       : expectedIdentity;
@@ -441,6 +449,7 @@ export function validateInternalRootJournal(
           `.${identity.brandId}-internal-startup.json`,
         ),
       ]) ||
+      // Display copy comes from B's trusted manifest, not routing authority.
       [
         'brandId',
         'build',

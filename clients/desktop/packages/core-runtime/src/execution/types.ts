@@ -1,5 +1,6 @@
 import type { WakeLockHolderKind } from '../power/wake-lock-policy';
 
+/** Work whose admission and lifetime core execution accounting owns. */
 export type ExecutionFamily =
   | 'pipeline'
   | 'script'
@@ -7,8 +8,18 @@ export type ExecutionFamily =
   | 'codeGraph'
   | 'agent';
 
+export const EXECUTION_FAMILIES: readonly ExecutionFamily[] = [
+  'pipeline',
+  'script',
+  'terminal',
+  'codeGraph',
+  'agent',
+];
+
 export interface ExecutionFamilyPolicy {
+  /** Critical memory pressure refuses new work while the guard is on. */
   readonly memoryGuarded: boolean;
+  /** The wake-lock holder its running work takes, if any. */
   readonly keepAwake: WakeLockHolderKind | null;
 }
 
@@ -50,6 +61,7 @@ export type ExecutionResourceKind =
 
 export type ExecutionPressureLevel = 'unknown' | 'ok' | 'warning' | 'critical';
 
+/** Metadata core attaches to processes it finds; hosts add their own kinds. */
 export interface GenericResourceMetadata {
   type: 'generic';
 }
@@ -87,6 +99,7 @@ export interface ExecutionPressure {
   criticalMemoryBytes: number;
 }
 
+/** A process or unit of work shown in the accounting snapshot. */
 export interface ExecutionRegistration<TMetadata extends { type: string }> {
   id: string;
   groupId: ExecutionResourceGroupId;
@@ -106,9 +119,12 @@ export interface ExecutionRegistrationHandle<
 }
 
 export interface ExecutionFamilyStatus {
+  /** Work holding a lease: accepted and not yet settled. */
   active: number;
+  /** Admitted starts that have not handed over to a lease yet. */
   pending: number;
   maxActive: number | null;
+  /** A new start would be refused now. */
   blocked: boolean;
 }
 
@@ -123,35 +139,49 @@ export interface ExecutionAccountingSnapshot<
   pressure: ExecutionPressure;
   groups: ExecutionResourceGroup<TMetadata>[];
   families: Record<ExecutionFamily, ExecutionFamilyStatus>;
+  /** Critical memory refuses memory-guarded families. */
   memoryGuardBlocked: boolean;
   error?: string;
 }
 
+/**
+ * What memory-guarded work may still take before critical pressure refuses
+ * it (CAN-6325), from one sample.
+ */
 export interface ExecutionMemoryHeadroom {
+  /** The critical threshold less the memory the guard counts; 0 or less is tight. */
   readonly availableBytes: number;
+  /** The critical threshold. */
   readonly totalBytes: number;
+  /** The sample's time, in epoch milliseconds. */
   readonly sampledAt: number;
 }
 
+/** Limits the host reads from its preferences at each decision. */
 export interface ExecutionAccountingLimits {
   readonly maxActive: Readonly<Partial<Record<ExecutionFamily, number | null>>>;
   readonly memoryGuardEnabled: boolean;
   readonly warningMemoryBytes: number;
   readonly criticalMemoryBytes: number;
+  /** Chat-turn cap (CAN-4115); null or absent means no cap. */
   readonly maxActiveChatTurns?: number | null;
 }
 
+/** Held admission for one start; release it once the work holds a lease. */
 export interface ExecutionReservation {
   release(): void;
 }
 
+/** Accepted work; released after success, failure, crash or cancel. */
 export interface ExecutionLease {
   readonly family: ExecutionFamily;
   readonly id: string;
   release(): void;
+  /** Releases once `settled` resolves or rejects. */
   releaseWhenSettled(settled: PromiseLike<unknown>): void;
 }
 
+/** The wake-lock holder port: `WakeLockPolicy`, or a host composition of it. */
 export interface ExecutionWakeLock {
   acquire(key: string, reason: string): void;
   release(key: string): void;
@@ -184,6 +214,7 @@ export class ExecutionAdmissionError extends Error {
 
 export type ChatTurnAdmissionRefusal = 'limit' | 'memory';
 
+/** Chat-turn admission refused at the cap or under critical memory (CAN-4115). */
 export class ChatTurnAdmissionError extends Error {
   readonly code = 'resource-guard-blocked';
   readonly reason: ChatTurnAdmissionRefusal;

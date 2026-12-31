@@ -55,6 +55,7 @@ function member(
   };
 }
 
+/** Freeze only successfully materialized private copies, before a parent tool call. */
 export async function captureHomeCapabilities(input: {
   root: string;
   projection: CursorCapabilityProjection;
@@ -174,6 +175,8 @@ export async function captureHomeCapabilities(input: {
           );
         }
         input.signal.throwIfAborted();
+        // Both host adapters receive the same retained text. Native ambient
+        // settings and executable plugin hooks are never part of this copy.
         const declaration = candidate.skill
           ? { skills: './skills' }
           : { commands: './commands' };
@@ -304,14 +307,16 @@ export async function captureHomeCapabilities(input: {
     }
     const retainedRoot = root;
     mcpSelections.push(
-      ...binding.mcpServers.map((server): AgentMcpSelection => ({
-        source: 'inherited-plugin',
-        root: retainedRoot,
-        installationDigest: binding.installationDigest,
-        marketplaceId: binding.marketplaceId,
-        pluginName: binding.pluginName,
-        ...server,
-      })),
+      ...binding.mcpServers.map(
+        (server): AgentMcpSelection => ({
+          source: 'inherited-plugin',
+          root: retainedRoot,
+          installationDigest: binding.installationDigest,
+          marketplaceId: binding.marketplaceId,
+          pluginName: binding.pluginName,
+          ...server,
+        }),
+      ),
     );
     mcpHttpAuthPreferences.push(...binding.mcpHttpAuthPreferences);
   }

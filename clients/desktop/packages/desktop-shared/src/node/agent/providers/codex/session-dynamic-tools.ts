@@ -8,15 +8,23 @@ import type { AiGatewayToolSchemaProfile } from '@canopy/protocol/ai-gateway-mod
 export function buildCodexSessionDynamicToolSpecs(options: {
   assistantMode?: AssistantMode;
   workspaceMode: 'cowork' | 'worktree';
+  isCodeReview: boolean;
   includeCodeGraph: boolean;
   includeChatVisuals: boolean;
   interfaceTools: readonly InterfaceToolName[];
+  /** Only for a session that passed the Ledger exposure gate. */
   includeLedger?: boolean;
+  /** Only for a Bot chat session that started with the memory tools. */
   includeAppAdvisorMemory?: boolean;
+  /** Only for a Bot chat session that started with RecordDecision. */
   includeAppAdvisorDecision?: boolean;
-  includeAppAdvisorWork?: boolean;
+  /** Only for an interactive root chat with secret requests on. */
   includeSecretRequests?: boolean;
   toolSchemaProfile: AiGatewayToolSchemaProfile;
+  /**
+   * The session's chat scope; it decides the workflow-only Pipeline Editor
+   * tools, which are not listed without one.
+   */
   scope?: { readonly projectId: string; readonly worktreeId: string };
 }): DynamicToolSpec[] {
   if (options.assistantMode === 'app-advisor') {
@@ -24,7 +32,6 @@ export function buildCodexSessionDynamicToolSpecs(options: {
       includeLedger: options.includeLedger === true,
       includeMemory: options.includeAppAdvisorMemory === true,
       includeDecision: options.includeAppAdvisorDecision === true,
-      includeWork: options.includeAppAdvisorWork === true,
       includeUiState: options.interfaceTools.includes(
         'ui.get_current_ui_state',
       ),
@@ -46,6 +53,7 @@ export function buildCodexSessionDynamicToolSpecs(options: {
     includeShowFiles: options.interfaceTools.includes('ui.show_files'),
     includeLedger: options.includeLedger === true,
     includeSecretRequests: options.includeSecretRequests === true,
+    isCodeReview: options.isCodeReview,
     toolSchemaProfile: options.toolSchemaProfile,
   });
 }

@@ -1,5 +1,14 @@
 #!/usr/bin/env node
 
+// Focused hidden-window archive measurement for a production desktop build.
+// This is an evidence driver, not a CI timing assertion. Build with `pnpm run
+// build`, then run the same immutable workload on baseline and candidate:
+//   node apps/desktop-app/tests/performance/archive-responsiveness-release.mjs
+// Results are written under `.performance/desktop/archive-responsiveness/`.
+// A production-compatible local provider fixture is supplied through
+// ARCHIVE_RESPONSIVENESS_PROVIDER_ENV_JSON plus PROMPT/EXPECTED_OUTPUT. Without
+// all three, the driver records archive/model/composer/resource data but exits
+// unaccepted because submission-to-first-output was not measured.
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -145,7 +154,9 @@ async function runSample(fixtureName, payloadBytes, sequence) {
         .catch(() => undefined);
       try {
         nativeTreeMetrics.push(readPosixProcessTree(fixture.supervisedTreePid));
-      } catch {}
+      } catch {
+        // Retain a missing sample instead of perturbing the measured flow.
+      }
     }, 25);
     sampler.unref?.();
 

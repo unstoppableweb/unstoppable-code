@@ -21,30 +21,42 @@ import {
   type SharedRunCommentTarget,
 } from './run-comment-keys';
 
+/*
+ * The device's registry of shared runs whose comments are polled
+ * (`shared_run_comments`, CAN-397), owned by core-daemon as its single writer
+ * (CAN-10301 A2). It bounds the poll to the runs shared here, keyed by chat
+ * with the hosted run id saved at share time, and keeps each run's seen and
+ * polled comment revisions so an unread badge survives a restart. Comment
+ * bodies are never stored: comments stay hosted. The file format is Electron
+ * main's, unchanged, so the move needs no migration.
+ */
+
 export const SHARED_RUN_COMMENTS_FILE_NAME = 'shared-run-comments.json';
+/**
+ * The registry as Electron main left it, kept once before the daemon's first
+ * write (the Phase 0B backup, CAN-10301 A2), relative to the data root.
+ */
 const SHARED_RUN_COMMENTS_BACKUP_PATH = [
   'backups',
   'shared-run-comments',
   SHARED_RUN_COMMENTS_FILE_NAME,
 ] as const;
 
+/** One watched shared run, keyed by its chat. */
 export interface SharedRunCommentEntry extends SharedRunCommentTarget {
+  /** `SharedRun.externalId` as of the last successful share. */
   readonly externalId: string;
-  readonly accountId?: string;
-  readonly hiddenFrom?: readonly string[];
+  /** Highest `commentRevision` the user has seen for this run. */
   readonly lastSeenCommentRevision: number;
+  /** Highest `commentRevision` observed from the server. */
   readonly lastPolledCommentRevision: number;
+  /** Comments added since `lastSeenCommentRevision`, for the unread badge. */
   readonly unreadCommentCount: number;
-}
-
-export interface ReplacedSharedRun extends SharedRunCommentTarget {
-  readonly externalId: string;
-  readonly accountId?: string;
 }
 
 interface RegistryState {
   readonly entries: readonly SharedRunCommentEntry[];
-  readonly replaced: readonly ReplacedSharedRun[];
+  /** The poll window's rotating start, so no entry starves. */
   readonly pollCursor: number;
 }
 
@@ -64,56 +76,28 @@ function normalizeEntry(value: unknown): SharedRunCommentEntry | null {
     return null;
   return {
     projectId,
+    // An entry saved under the worktree's older id is the current worktree's.
     worktreeId: worktreeIdForSavedReference(projectId, worktreeId),
     chatId,
     externalId,
-    ...(typeof value.accountId === 'string' && value.accountId.length > 0
-      ? { accountId: value.accountId }
-      : {}),
-    ...(Array.isArray(value.hiddenFrom)
-      ? {
-          hiddenFrom: value.hiddenFrom.filter(
-            (account) => typeof account === 'string',
-          ),
-        }
-      : {}),
     lastSeenCommentRevision: normalizeCount(value.lastSeenCommentRevision),
     lastPolledCommentRevision: normalizeCount(value.lastPolledCommentRevision),
     unreadCommentCount: normalizeCount(value.unreadCommentCount),
   };
 }
 
-function replacedRun(entry: SharedRunCommentEntry): ReplacedSharedRun {
-  const { projectId, worktreeId, chatId, externalId, accountId } = entry;
-  return {
-    projectId,
-    worktreeId,
-    chatId,
-    externalId,
-    ...(accountId === undefined ? {} : { accountId }),
-  };
-}
-
-export function isHiddenFrom(
-  entry: SharedRunCommentEntry,
-  account: string,
-): boolean {
-  return entry.hiddenFrom?.includes(account) === true;
-}
-
-function normalizeReplaced(value: unknown): ReplacedSharedRun[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((candidate) => {
-    const entry = normalizeEntry(candidate);
-    return entry ? [replacedRun(entry)] : [];
-  });
-}
-
+/** A comment's sortable time; an unparseable one sorts oldest. */
 function commentTimestamp(comment: { createdAt: string }): number {
   const parsed = Date.parse(comment.createdAt);
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+/**
+ * Comments newer than the seen revision. The revision moves once per change
+ * (create, reply, resolve), so its delta is an upper bound, clamped to the
+ * run's comment total. `ownCommentsOnly` is true when every new comment is
+ * the viewer's own, read newest first across threads.
+ */
 export function countUnreadComments(
   detail: SharedRunCommentDetail,
   entry: SharedRunCommentEntry,
@@ -122,6 +106,7 @@ export function countUnreadComments(
     (sum, thread) => sum + thread.comments.length,
     0,
   );
+  // First poll of an already-commented run: everything is unread.
   const previouslyCounted =
     entry.lastSeenCommentRevision === 0 ? 0 : entry.unreadCommentCount;
   const revisionDelta = Math.max(
@@ -132,6 +117,8 @@ export function countUnreadComments(
     totalComments,
     Math.max(previouslyCounted, revisionDelta),
   );
+  // Threads arrive in thread order, so sort by comment time before taking the
+  // newest; only the revisions above the seen marker count.
   const authorWindow = Math.min(unreadCount, revisionDelta);
   const newestComments =
     authorWindow === 0
@@ -151,29 +138,34 @@ export function countUnreadComments(
 }
 
 export interface SharedRunCommentRegistry {
+  /** Whether anything is watched, without a write. */
   hasEntries(): Promise<boolean>;
-  entries(): Promise<readonly SharedRunCommentEntry[]>;
-  replaced(): Promise<readonly ReplacedSharedRun[]>;
-  dropReplaced(externalId: string): Promise<void>;
-  hide(entry: SharedRunCommentEntry, account: string): Promise<void>;
   find(target: SharedRunCommentTarget): Promise<SharedRunCommentEntry | null>;
-  claimWindow(limit: number, account: string): Promise<SharedRunCommentEntry[]>;
+  /** This tick's window, advancing the persisted rotating cursor. */
+  claimWindow(limit: number): Promise<SharedRunCommentEntry[]>;
+  /**
+   * Watch a run; the same run keeps its state, a new one starts clean. With
+   * `ifUnwatched`, a chat that already watches a run keeps it.
+   */
   register(
-    target: SharedRunCommentTarget & {
-      readonly externalId: string;
-      readonly accountId?: string;
-    },
-    options?: {
-      readonly ifUnwatched?: boolean;
-      readonly ifWatched?: boolean;
-      readonly shownTo?: string;
-    },
+    target: SharedRunCommentTarget & { readonly externalId: string },
+    options?: { readonly ifUnwatched?: boolean },
   ): Promise<void>;
+  /**
+   * Stop watching; false when the chat was not watched, when `externalId`
+   * is given and the row names another run (checked in the same serialized
+   * update as the write), or when `stillCurrent` fails just before the write.
+   */
   unregister(
     target: SharedRunCommentTarget,
     stillCurrent?: () => boolean,
     externalId?: string,
   ): Promise<boolean>;
+  /**
+   * Record a poll, reconciled against the row as it is now. With
+   * `stillCurrent`, nothing is written, and null answered, unless it holds
+   * just before the file is replaced.
+   */
   recordPolled(
     target: SharedRunCommentTarget,
     update: {
@@ -183,6 +175,13 @@ export interface SharedRunCommentRegistry {
     },
     stillCurrent?: () => boolean,
   ): Promise<SharedRunCommentEntry | null>;
+  /**
+   * Mark comments seen through `commentRevision`, never backwards. Null when
+   * no watched run has that publication id. `beforeWrite` runs in the queue
+   * before the read, so a caller that stopped waiting can write nothing.
+   * With `externalId`, a row now watching another run is answered as it is,
+   * unwritten.
+   */
   markSeen(
     publicationId: string,
     commentRevision: number,
@@ -193,13 +192,25 @@ export interface SharedRunCommentRegistry {
 
 export interface SharedRunCommentRegistryOptions {
   readonly dataRoot: string;
+  /** The host operating system, for Windows rename retries. */
   readonly platform: string | null;
+  /** The compiled rows by default; writes refuse unless they name the daemon. */
   readonly ownership?: readonly StorageOwnershipRow[];
+  /** A file that exists but cannot be read: every badge goes quiet. */
   readonly onUnreadable?: (error: string) => void;
+  /**
+   * Runs after the new text is staged and before the file is compared and
+   * replaced: a seam for proving the compare against an outside writer.
+   */
   readonly beforeReplace?: () => Promise<void>;
+  /**
+   * Runs after the backup's bytes are staged and before they are published:
+   * a seam for proving an interrupted backup is never taken as one.
+   */
   readonly beforeBackupPublish?: () => Promise<void>;
 }
 
+/** The update's caller no longer holds: nothing is written. */
 class UpdateWithdrawnError extends Error {
   public constructor() {
     super('The update was withdrawn before it was written.');
@@ -207,6 +218,7 @@ class UpdateWithdrawnError extends Error {
   }
 }
 
+/** The file changed since this process read it: re-read and try again. */
 class RegistryChangedError extends Error {
   public constructor() {
     super('The registry changed since it was read.');
@@ -214,6 +226,7 @@ class RegistryChangedError extends Error {
   }
 }
 
+/** How often an update re-reads after an outside write before giving up. */
 const MAX_UPDATE_ATTEMPTS = 3;
 
 export function createSharedRunCommentRegistry(
@@ -222,12 +235,17 @@ export function createSharedRunCommentRegistry(
   const file = join(options.dataRoot, SHARED_RUN_COMMENTS_FILE_NAME);
   const rows = options.ownership ?? STORAGE_OWNERSHIP;
 
+  // Every read-modify-write runs one at a time, so a poll and a markSeen
+  // never clobber each other.
   let queue: Promise<unknown> = Promise.resolve();
   const serial = <T>(run: () => Promise<T>): Promise<T> => {
     const next = queue.then(run, run);
     queue = next.catch(() => undefined);
     return next;
   };
+  // A careful co-writer (review 2): an older desktop may still write this
+  // file beside the daemon. Each update re-runs from a fresh read when the
+  // file changed since its read, so an outside write is never lost.
   const serialUpdate = <T>(run: () => Promise<T>): Promise<T> =>
     serial(async () => {
       for (let attempt = 1; ; attempt += 1) {
@@ -242,6 +260,7 @@ export function createSharedRunCommentRegistry(
         }
       }
     });
+  // The text the last read found (null: no file), which a write compares.
   let readText: string | null = null;
   const currentText = async (): Promise<string | null> => {
     try {
@@ -252,6 +271,7 @@ export function createSharedRunCommentRegistry(
     }
   };
 
+  // The file's text: null when there is none, undefined when it can't be read.
   const readRaw = async (): Promise<string | null | undefined> => {
     try {
       return await readFile(file, 'utf8');
@@ -265,8 +285,8 @@ export function createSharedRunCommentRegistry(
   };
 
   const parse = (text: string | null | undefined): RegistryState => {
-    const empty: RegistryState = { entries: [], replaced: [], pollCursor: 0 };
-    if (text === null || text === undefined) return empty;
+    if (text === null || text === undefined)
+      return { entries: [], pollCursor: 0 };
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
@@ -274,32 +294,36 @@ export function createSharedRunCommentRegistry(
       options.onUnreadable?.(
         error instanceof Error ? error.message : String(error),
       );
-      return empty;
+      return { entries: [], pollCursor: 0 };
     }
     if (!isRecord(parsed) || !Array.isArray(parsed.entries)) {
       options.onUnreadable?.('registry file has an unexpected shape');
-      return empty;
+      return { entries: [], pollCursor: 0 };
     }
     const entries: SharedRunCommentEntry[] = [];
     for (const candidate of parsed.entries) {
       const entry = normalizeEntry(candidate);
       if (entry) entries.push(entry);
     }
-    return {
-      entries,
-      replaced: normalizeReplaced(parsed.replaced),
-      pollCursor: normalizeCount(parsed.pollCursor),
-    };
+    return { entries, pollCursor: normalizeCount(parsed.pollCursor) };
   };
 
   const read = async (): Promise<RegistryState> => parse(await readRaw());
 
+  // An update's own read: its text is what that update's write compares, so
+  // a read outside the queue never stands in for it.
   const readForUpdate = async (): Promise<RegistryState> => {
     const text = await readRaw();
     readText = text ?? null;
     return parse(text);
   };
 
+  // Before this process's first write, the file as it was is copied to
+  // SHARED_RUN_COMMENTS_BACKUP_PATH, unless a copy is there: the copy is made
+  // once and never replaced, as the tracked-plans backup (CAN-9910) is. The
+  // bytes are staged in a temp file first and published with link(), which
+  // never replaces a backup, so a copy cut short is never taken for one
+  // (review 7).
   let backedUp = false;
   const backUp = async (): Promise<void> => {
     if (backedUp) return;
@@ -308,6 +332,9 @@ export function createSharedRunCommentRegistry(
       bytes = await readFile(file);
     } catch (error) {
       if (!isRecord(error) || error.code !== 'ENOENT') throw error;
+      // Nothing to keep yet. The backup stays due: an older desktop may
+      // create the file before this write's compare, and the retry backs
+      // that file up. A write that lands from nothing settles it (review 11).
       return;
     }
     const copy = join(options.dataRoot, ...SHARED_RUN_COMMENTS_BACKUP_PATH);
@@ -317,6 +344,7 @@ export function createSharedRunCommentRegistry(
       await writeFile(staged, bytes, { flag: 'wx', mode: 0o600 });
       await options.beforeBackupPublish?.();
       await link(staged, copy).catch((error: unknown) => {
+        // A backup is already there: it was published whole, and stays.
         if (!isRecord(error) || error.code !== 'EEXIST') throw error;
       });
     } finally {
@@ -325,10 +353,12 @@ export function createSharedRunCommentRegistry(
     backedUp = true;
   };
 
+  // False when `stillCurrent` failed and nothing was written.
   const write = async (
     state: RegistryState,
     stillCurrent?: () => boolean,
   ): Promise<boolean> => {
+    // The daemon is the row's single writer (CAN-10301 flip).
     assertStorageWriteAllowed('shared_run_comments', 'daemon', rows);
     try {
       if (!(await lstat(file)).isFile())
@@ -345,7 +375,6 @@ export function createSharedRunCommentRegistry(
     const body = {
       version: 1,
       entries: state.entries,
-      ...(state.replaced.length === 0 ? {} : { replaced: state.replaced }),
       pollCursor: state.pollCursor,
     };
     const text = `${JSON.stringify(body, null, 2)}\n`;
@@ -354,6 +383,10 @@ export function createSharedRunCommentRegistry(
       await options.beforeReplace?.();
       await renameReplacing(temp, file, {
         platform: options.platform,
+        // Before every attempt, Windows retries included (review 4): an
+        // outside write since the read refuses this one, and the update
+        // re-runs from a fresh read; a caller that no longer holds writes
+        // nothing.
         rename: async (from, to) => {
           if ((await currentText()) !== readText)
             throw new RegistryChangedError();
@@ -367,6 +400,8 @@ export function createSharedRunCommentRegistry(
       throw error;
     }
     readText = text;
+    // Landed: the file was either backed up first or created here from
+    // nothing, so there is nothing older left to keep (review 11).
     backedUp = true;
     return true;
   };
@@ -384,62 +419,30 @@ export function createSharedRunCommentRegistry(
   return {
     hasEntries: async () => (await read()).entries.length > 0,
 
-    entries: async () => (await read()).entries,
-
-    replaced: async () => (await read()).replaced,
-
-    dropReplaced: (externalId) =>
-      serialUpdate(async () => {
-        const state = await readForUpdate();
-        const replaced = state.replaced.filter(
-          (run) => run.externalId !== externalId,
-        );
-        if (replaced.length !== state.replaced.length)
-          await write({ ...state, replaced });
-      }),
-
     find: async (target) => {
       const state = await read();
       return state.entries[indexOf(state, target)] ?? null;
     },
 
-    claimWindow: (limit, account) =>
+    // A fixed window starved every entry past it (new shares append, quiet
+    // runs never move), so the window rotates through a persisted cursor.
+    claimWindow: (limit) =>
       serialUpdate(async () => {
         const state = await readForUpdate();
-        const visible = state.entries.filter(
-          (entry) => !isHiddenFrom(entry, account),
-        );
-        const total = visible.length;
+        const total = state.entries.length;
         if (total === 0 || limit <= 0) return [];
         if (total <= limit) {
           if (state.pollCursor !== 0) await write({ ...state, pollCursor: 0 });
-          return visible;
+          return [...state.entries];
         }
         const start = state.pollCursor % total;
         const window: SharedRunCommentEntry[] = [];
         for (let offset = 0; offset < limit; offset += 1) {
-          const entry = visible[(start + offset) % total];
+          const entry = state.entries[(start + offset) % total];
           if (entry) window.push(entry);
         }
         await write({ ...state, pollCursor: (start + limit) % total });
         return window;
-      }),
-
-    hide: (entry, account) =>
-      serialUpdate(async () => {
-        const state = await readForUpdate();
-        const index = indexOf(state, entry);
-        const existing = state.entries[index];
-        if (existing?.externalId !== entry.externalId) return;
-        const hiddenFrom = [
-          ...new Set([...(existing.hiddenFrom ?? []), account]),
-        ];
-        await write({
-          ...state,
-          entries: state.entries.map((held, position) =>
-            position === index ? { ...held, hiddenFrom } : held,
-          ),
-        });
       }),
 
     register: (target, registerOptions) =>
@@ -447,67 +450,24 @@ export function createSharedRunCommentRegistry(
         const state = await readForUpdate();
         const index = indexOf(state, target);
         const existing = state.entries[index];
+        if (existing && existing.externalId === target.externalId) return;
         if (existing && registerOptions?.ifUnwatched) return;
-        if (
-          registerOptions?.ifWatched &&
-          existing?.externalId !== target.externalId
-        )
-          return;
-        if (existing && existing.externalId === target.externalId) {
-          const accountId = target.accountId ?? existing.accountId;
-          const shownTo = registerOptions?.shownTo ?? target.accountId;
-          if (
-            shownTo === undefined ||
-            (existing.accountId === accountId &&
-              !isHiddenFrom(existing, shownTo))
-          )
-            return;
-          const { hiddenFrom = [], ...shown } = existing;
-          const stillHidden = hiddenFrom.filter((held) => held !== shownTo);
-          await write({
-            ...state,
-            entries: state.entries.map((entry, position) =>
-              position === index
-                ? {
-                    ...shown,
-                    ...(stillHidden.length === 0
-                      ? {}
-                      : { hiddenFrom: stillHidden }),
-                    ...(accountId === undefined ? {} : { accountId }),
-                  }
-                : entry,
-            ),
-          });
-          return;
-        }
+        // A new hosted run starts clean: the old run's threads went with it.
         const next: SharedRunCommentEntry = {
           projectId: target.projectId,
           worktreeId: target.worktreeId,
           chatId: target.chatId,
           externalId: target.externalId,
-          ...(target.accountId === undefined
-            ? {}
-            : { accountId: target.accountId }),
           lastSeenCommentRevision: 0,
           lastPolledCommentRevision: 0,
           unreadCommentCount: 0,
         };
-        const replaced = state.replaced.filter(
-          (run) => run.externalId !== target.externalId,
-        );
-        if (
-          existing &&
-          (existing.accountId === undefined ||
-            existing.accountId !== target.accountId)
-        )
-          replaced.push(replacedRun(existing));
         await write({
           ...state,
           entries: [
             ...state.entries.filter((_, position) => position !== index),
             next,
           ],
-          replaced,
         });
       }),
 
@@ -530,17 +490,22 @@ export function createSharedRunCommentRegistry(
         );
       }),
 
+    // The caller counted from a snapshot taken before its fetch, so a
+    // markSeen may have landed since: reconcile against the row now.
     recordPolled: (target, update, stillCurrent) =>
       serialUpdate(async () => {
         const state = await readForUpdate();
         const index = indexOf(state, target);
         const existing = state.entries[index];
-        if (existing?.externalId !== update.externalId) return null;
-        const { lastSeenCommentRevision } = existing;
+        const lastSeenCommentRevision = existing?.lastSeenCommentRevision ?? 0;
         const next: SharedRunCommentEntry = {
-          ...existing,
+          projectId: target.projectId,
+          worktreeId: target.worktreeId,
+          chatId: target.chatId,
+          externalId: update.externalId,
+          lastSeenCommentRevision,
           lastPolledCommentRevision: Math.max(
-            existing.lastPolledCommentRevision,
+            existing?.lastPolledCommentRevision ?? 0,
             update.commentRevision,
           ),
           unreadCommentCount: Math.min(
@@ -548,9 +513,13 @@ export function createSharedRunCommentRegistry(
             Math.max(0, update.commentRevision - lastSeenCommentRevision),
           ),
         };
-        const entries = state.entries.map((entry, position) =>
-          position === index ? next : entry,
-        );
+        // In place, so the poll window's rotation never depends on activity.
+        const entries =
+          index === -1
+            ? [...state.entries, next]
+            : state.entries.map((entry, position) =>
+                position === index ? next : entry,
+              );
         return (await write({ ...state, entries }, stillCurrent)) ? next : null;
       }),
 
@@ -568,6 +537,8 @@ export function createSharedRunCommentRegistry(
         );
         const existing = state.entries[index];
         if (!existing) return null;
+        // A mark for the chat's old run, queued before it was shared again,
+        // never moves the new run's marker (review 5).
         if (externalId !== undefined && existing.externalId !== externalId)
           return existing;
         const seen = Math.max(
@@ -581,6 +552,8 @@ export function createSharedRunCommentRegistry(
             existing.lastPolledCommentRevision,
             seen,
           ),
+          // Only a mark covering the latest poll clears the badge: a false
+          // unread is safer than a hidden one.
           unreadCommentCount:
             seen >= existing.lastPolledCommentRevision
               ? 0

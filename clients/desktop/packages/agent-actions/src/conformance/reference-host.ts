@@ -79,6 +79,7 @@ import type {
 } from './suite';
 import type { ConformanceWorld } from './world';
 
+/** Everything the shared layer offers, as a single in-memory host. */
 export const REFERENCE_HOST_CAPABILITIES: AgentActionHostCapabilities = {
   executionScope: 'worktree',
   actionTypes: [
@@ -132,11 +133,16 @@ interface ReferenceWatcher extends AgentChatWatcherRecord {
 interface ReferenceWakeup extends AgentScheduledWakeupWatcherRecord {
   ownerChatId: string;
   followUpInstruction: string | null;
+  /** When it is due, by the host's clock. */
   dueAt: number;
 }
 
 const CREATED_AT = '2026-01-01T00:00:00.000Z';
 
+/**
+ * An in-memory host over the conformance world. It implements every port the
+ * shared layer defines, so the suite can run against the shared code alone.
+ */
 export function createReferenceHost(
   world: ConformanceWorld,
   options: { capabilities?: AgentActionHostCapabilities } = {},
@@ -236,6 +242,8 @@ export function createReferenceHost(
     },
   ];
   const watchers: ReferenceWatcher[] = [];
+  // Each chat's running turn and the turns queued behind it, by the
+  // idempotency key of the write that submitted them (null: not an agent's).
   const turns = new Map<string, (string | null)[]>(
     chats
       .filter((chat) => chat.state === 'running')
@@ -244,13 +252,16 @@ export function createReferenceHost(
   const submitTurn = (chatId: string, writeKey: string): void => {
     turns.set(chatId, [...(turns.get(chatId) ?? []), writeKey]);
   };
+  // The writes whose turn has finished, by idempotency key.
   const finishedWrites = new Set<string>();
   const startReceipts = new Map<string, AgentStartChatReceipt>();
   const postReceipts = new Map<string, AgentPostMessageReceipt>();
   const forkReceipts = new Map<string, AgentForkChatReceipt>();
   const watcherIds = new Map<string, AgentArmedChatWatcher>();
+  // A fired watcher is still the one its key armed; a deleted one is not.
   const firedWatcherIds = new Set<string>();
   const firedLog: string[] = [];
+  // Pending wakeups, and what each ScheduleWakeup key armed.
   const wakeups: ReferenceWakeup[] = [];
   const wakeupKeys = new Map<string, AgentArmedScheduledWakeup>();
   const withdrawnModels = new Set<string>();
@@ -662,6 +673,7 @@ export function createReferenceHost(
     watchers: offersWatchers ? chatWatchers : null,
     receipts,
   });
+  // Ends a chat's turns: the running one, and with `all` those queued behind.
   const stopTurns = (
     chatId: string,
     all: boolean,
@@ -704,6 +716,7 @@ export function createReferenceHost(
       },
     },
   });
+  // GitHub as the owner sees it: one shared read per pull request, kept.
   let gitHubConnected = true;
   let pullRequestReads = 0;
   const pullRequestCache = new Map<string, Promise<AgentPullRequestStatus>>();
@@ -740,6 +753,7 @@ export function createReferenceHost(
     },
   };
   const memory = createInMemoryAgentMemoryPort<null>();
+  // One chat-scoped Ledger: each calling chat records as its own actor.
   const feedLedger = createConformanceFeedLedger(() =>
     new Date(clock).toISOString(),
   );
@@ -749,6 +763,7 @@ export function createReferenceHost(
     pullRequestStatus,
     memory: createMemoryTools({ port: memory, receipts }),
     feed: createConformanceFeedPort(feedLedger),
+    // The world's chat may delegate, over the in-memory delegation backend.
     managedDelegation: {
       port: createReferenceDelegationBackend().port,
       parentTools: true,

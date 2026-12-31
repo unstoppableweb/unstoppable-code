@@ -27,6 +27,7 @@ export const CoworkFolderStatusSchema = z.union([
 ]);
 export type CoworkFolderStatus = z.output<typeof CoworkFolderStatusSchema>;
 
+/** Core-daemon checks the saved Cowork workspace and its folder binding. */
 export const CORE_COWORK_FOLDER_QUERIES = {
   'core.workspace.cowork.folder.check': defineCanopyQuery({
     plane: 'core',
@@ -46,6 +47,7 @@ export const CoworkUnstartedSendSchema = z.strictObject({
   worktreeId: z.string().min(1).max(512),
   chatId: z.string().min(1).max(512),
   userMessageId: z.string().min(1).max(512),
+  /** Only supplied when this attempt allocated the Work Entry. */
   entryCreatedAt: z.string().min(1).max(128).optional(),
 });
 export type CoworkUnstartedSend = z.output<typeof CoworkUnstartedSendSchema>;
@@ -64,20 +66,29 @@ export const CORE_COWORK_FOLDER_INSTRUCTIONS = {
   }),
 };
 
+/**
+ * CAN-9912 L6: core-daemon creates a Cowork workspace's `derived` folder
+ * (storage row `workspace_derived`), which Electron main's Cowork scaffold
+ * asks for. Daemon only: Electron main serves no handler for it.
+ */
 export const CORE_COWORK_DERIVED_INSTRUCTIONS = {
   'core.workspace.cowork.derived.ensure': defineCanopyInstruction({
     plane: 'core',
     domain: 'workspace',
+    // v2: result {} (was void), error.code dropped from the closed error.
     version: 2,
     placement: 'core-only',
+    // Creating a folder that already exists changes nothing.
     idempotency: 'inherent',
     requiredGrants: ['core.workspace.write'],
     params: z.strictObject({ workspaceId: z.string().min(1).max(512) }),
+    // JSON-RPC requires a result member even when there is no payload.
     result: z.strictObject({}),
     error: CanopyErrorPayloadSchema.omit({ code: true }),
   }),
 };
 
+/** Read only validated recovery data, including through trusted wrappers' causes. */
 export function readCoworkFolderMissing(
   error: unknown,
 ): CoworkFolderMissing | undefined {

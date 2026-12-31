@@ -71,6 +71,12 @@ function isMcpServerRefArray(
   );
 }
 
+/**
+ * Parse a single persisted {@link McpHttpAuthPreference} entry. Returns `null`
+ * for any malformed shape (missing `target.kind`, missing required string
+ * fields, or unknown handler) so corrupt entries are silently dropped rather
+ * than breaking selection loading.
+ */
 function parseMcpHttpAuthPreference(
   value: unknown,
 ): McpHttpAuthPreference | null {
@@ -152,6 +158,9 @@ export function parseSelectionsJson(
     mcpHttpAuthPreferences,
   } = parsed;
 
+  // Accept either the canonical `collectionIds` field or the deprecated
+  // `bundleIds` alias on input. At least one must be present and an array of
+  // strings; the helper merges them into `collectionIds` on output.
   const hasCollectionIds = rawCollectionIds !== undefined;
   const hasBundleIds = rawBundleIds !== undefined;
   if (!hasCollectionIds && !hasBundleIds) {
@@ -171,6 +180,8 @@ export function parseSelectionsJson(
     return null;
   }
 
+  // Malformed individual auth preference entries are silently dropped so a
+  // single corrupt persisted override cannot break selection loading.
   const parsedAuthPreferences =
     mcpHttpAuthPreferences === undefined
       ? undefined

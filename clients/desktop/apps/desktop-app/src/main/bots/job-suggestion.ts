@@ -1,3 +1,17 @@
+// ---------------------------------------------------------------------------
+// The New Bot setup's typed job, as a template would describe it (CAN-10625).
+//
+// One structured helper call over the Bot helper route (`bot-helper-call.ts`:
+// the default Bot's scope, the small-tasks helper model, the organization
+// model policy, report-only, no tools, no MCP, no project settings). The
+// typed job is data inside a fixed prompt. The answer is checked with the
+// template schema (`parseBotJobSuggestion`); nothing here writes, and the
+// setup only prefills from it.
+//
+// The IPC route and its one run per window live in
+// `ipc/bot-job-suggestion.ts`, which loads this module on first use.
+// ---------------------------------------------------------------------------
+
 import {
   BOT_TRIGGER_EVENT_KINDS,
   parseBotJobSuggestion,
@@ -76,12 +90,19 @@ const SYSTEM_PROMPT = [
   'Return only JSON that matches the schema.',
 ].join('\n');
 
+/** The typed job as data; it can't close its own tag. */
 export function jobSuggestionUserPrompt(job: string): string {
   return ['<job>', job.replace(/<\/?\s*job\s*>/gi, '[job]'), '</job>'].join(
     '\n',
   );
 }
 
+/**
+ * What one helper run gave: the checked suggestion, `invalid` when the model
+ * answered with anything that doesn't pass the template schema, or
+ * `policy_blocked` when the organization's policy blocks the helper model
+ * (nothing is sent).
+ */
 export type JobSuggestionOutcome =
   | { readonly suggestion: BotJobSuggestion }
   | 'invalid'
@@ -91,6 +112,7 @@ function isSuggestion(value: unknown): value is BotJobSuggestion {
   return parseBotJobSuggestion(value) !== null;
 }
 
+/** Runs the helper. Throws on no billing source, abort or provider failure. */
 export async function runJobSuggestionHelper(
   job: string,
   abortController: AbortController,

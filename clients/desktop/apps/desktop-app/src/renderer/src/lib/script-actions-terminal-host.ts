@@ -12,11 +12,17 @@ import {
 export interface DesktopTerminalRunHostOptions {
   readonly projectId: string;
   readonly worktreeId: string;
+  /** Panel group that issued the run; null uses the worktree's default terminal placement. */
   readonly panelPlacement?: TerminalPanelActivationSource | null;
   readonly ownerDocument?: Document;
+  /** Focus the revealed terminal. Defaults to true. */
   readonly focus?: boolean;
 }
 
+/**
+ * Desktop hydrate/reveal callbacks for `runCommandInTerminal`: hydrate the
+ * worktree's terminal store, add the new PTY as a group, and show its panel.
+ */
 export function desktopTerminalRunHost({
   projectId,
   worktreeId,
@@ -47,6 +53,7 @@ export function desktopTerminalRunHost({
   };
 }
 
+/** Reveal and focus an already running terminal instead of spawning another. */
 export function revealDesktopTerminal(
   options: DesktopTerminalRunHostOptions & { readonly terminalId: string },
 ): void {

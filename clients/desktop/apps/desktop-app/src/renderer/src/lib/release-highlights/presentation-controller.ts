@@ -23,24 +23,46 @@ import {
 } from './presentation-gate';
 import { watchPresentationMilestones } from './presentation-milestones';
 
+/**
+ * Never stack on an open modal. `DialogModal` marks its overlay root; other
+ * root dialogs (the App Advisor quick prompt) declare `role="dialog"` with
+ * `aria-modal`; Settings is a full-window page tracked by navigation state
+ * rather than a dialog element.
+ */
 const OPEN_MODAL_SELECTOR =
   '[data-canopy-overlay-root="modal"], [role="dialog"][aria-modal="true"]';
 
+/**
+ * Safety net only: overlay-stack, navigation, focus, and store events are the
+ * expected way a blocker clears.
+ */
 export const BLOCKED_RECHECK_MS = 2_000;
 
 const INTERACTION_EVENTS = ['pointerdown', 'keydown', 'wheel'] as const;
 
 export interface AutomaticPresentationController {
+  /** Reports an interaction the document listeners cannot observe. */
   readonly noteInteraction: () => void;
+  /** Requests a coalesced recheck of every gate. */
   readonly reevaluate: () => void;
   readonly dispose: () => void;
 }
 
 export interface AutomaticPresentationControllerOptions {
+  /** Monotonic clock; defaults to `performance.now`. */
   readonly now?: () => number;
+  /** Current startup readiness; tracking continues after it first becomes true. */
   readonly isReady?: () => boolean;
 }
 
+/**
+ * Tracks interaction and blockers for the pending automatic release
+ * highlights decision in one document, and presents the queued dialog once
+ * {@link decidePresentation} allows it. The deferral and milestone history
+ * live in the store; this controller holds only DOM resources and timers, so
+ * the host creates one per tracking effect and disposes it on cleanup. A
+ * remount resumes the same monotonic quiet deadline and pointer history.
+ */
 export function createAutomaticPresentationController(
   doc: Document,
   options: AutomaticPresentationControllerOptions = {},
@@ -105,6 +127,7 @@ export function createAutomaticPresentationController(
       now: now(),
     };
     const cheap = decidePresentation({ ...base, blockers: stateBlockers() });
+    // Scan the DOM only when nothing cheaper already rules presentation out.
     if (cheap.action !== 'present') return cheap;
     return decidePresentation({ ...base, blockers: domBlockers() });
   }
@@ -131,6 +154,8 @@ export function createAutomaticPresentationController(
     const decision = decide();
     if (decision.action === 'present') {
       setSafetyInterval(false);
+      // The store rechecks rollout, queue, and presentation, so a duplicate
+      // or stale attempt is a no-op.
       useReleaseHighlightsStore.getState().presentQueuedAutomatic();
       return;
     }
@@ -156,11 +181,15 @@ export function createAutomaticPresentationController(
   function noteInteraction(): void {
     if (!isCurrent()) return;
     useReleaseHighlightsStore.getState().noteAutomaticInteraction(now());
+    // A pending quiet timer recomputes the remaining time when it fires, so
+    // high-frequency input never reschedules it.
     if (quietTimer === null) reevaluate();
   }
 
   const onInteraction = (): void => noteInteraction();
   const onPointerMove = (event: PointerEvent): void => {
+    // Coordinates cannot tell physical from synthetic movement, so the first
+    // position counts and only repeats of the same point are ignored.
     if (!isCurrent()) return;
     const { lastPointer } = useReleaseHighlightsStore.getState().automaticGate;
     if (
@@ -184,6 +213,8 @@ export function createAutomaticPresentationController(
     useReleaseHighlightsStore.getState().noteAutomaticComposition(false);
     reevaluate();
   };
+  // Focus moves as focusout then focusin; recheck once the move has landed
+  // so the dialog never opens in the gap between them.
   const onFocusOut = (): void => {
     if (focusOutTimer !== null) view.clearTimeout(focusOutTimer);
     focusOutTimer = view.setTimeout((): void => {
@@ -205,6 +236,7 @@ export function createAutomaticPresentationController(
   view.addEventListener('focus', reevaluate);
   view.addEventListener('blur', reevaluate);
 
+  // Modals that skip the overlay stack still portal to <body>.
   const bodyObserver = new view.MutationObserver(reevaluate);
   if (doc.body) bodyObserver.observe(doc.body, { childList: true });
 
@@ -213,6 +245,8 @@ export function createAutomaticPresentationController(
     subscribeOverlayStack(doc, reevaluate),
     subscribeResumePending(reevaluate),
     useReleaseHighlightsStore.subscribe((state, previous): void => {
+      // Timestamp/pointer updates do not reschedule an existing quiet timer.
+      // It reads the latest history at its deadline instead.
       if (
         state.automaticStatus !== previous.automaticStatus ||
         state.automaticGeneration !== previous.automaticGeneration ||

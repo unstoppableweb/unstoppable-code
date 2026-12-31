@@ -56,6 +56,11 @@ async function topicIdentities(scopeDir: string): Promise<Set<string> | null> {
   }
 }
 
+/**
+ * Deletes usage rows whose files are gone. Topic rows are keyed by topic
+ * identity (case-folded), so a topic row is stale only when no file in
+ * `topics/` has that identity.
+ */
 export async function deleteStaleUsageRows(
   scopeDir: string,
   fileKeys: Iterable<string>,

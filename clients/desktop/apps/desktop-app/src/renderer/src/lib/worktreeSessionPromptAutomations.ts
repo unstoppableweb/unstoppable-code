@@ -3,25 +3,18 @@ import {
   type ChatAttachmentPromptContext,
   type FileReference,
   type ScheduledActivity,
-  type ScheduledActivityRun,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { describeFiveFieldCron } from '@canopy/ui-shared/lib/cron-description';
 import type { QueuedChatMessage } from '@/stores/chatStore';
 import { formatUsageLimitTimeLabel } from './usage-limit-time-label';
 
-export type UnsentScheduledMessage =
-  | {
-      readonly state: 'sending' | 'paused';
-      readonly runId: string;
-      readonly executionId?: string;
-    }
-  | {
-      readonly state: 'not_sent' | 'maybe_sent' | 'unknown';
-      readonly reason?: string;
-      readonly attemptedMessageId?: string;
-    };
-
+/**
+ * A scheduled `worktree_session_prompt` automation, projected into the shape the
+ * chat history needs to render it next to ordinary queued messages. Derived
+ * from `useAutomationsStore.activities`, so disable/delete/re-enable/edit stay
+ * in sync automatically — these are never stored as `tab.queuedMessages`.
+ */
 export interface ScheduledQueuedMessage {
   automationId: string;
   activityName: string;
@@ -32,15 +25,27 @@ export interface ScheduledQueuedMessage {
   attachmentPaths?: string[];
   attachmentPromptContexts?: ChatAttachmentPromptContext[];
   inputMode?: 'typed' | 'voice';
+  /** ISO 8601 next fire time (`activity.nextRunAt`). */
   scheduledAt: string;
+  /** Whether the underlying schedule is one-time or recurring. */
   scheduleKind: 'one_time' | 'cron';
+  /** Five-field cron expression; present only when `scheduleKind` is `cron`. */
   scheduleExpression?: string;
+  /**
+   * CAN-5782: read-only in chat. Other schedules share the workflow this
+   * message's automation runs, so it is edited on that Workflow page.
+   */
   workflowPipelineId?: string;
-  unsent?: UnsentScheduledMessage;
 }
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
+/**
+ * Human cadence for a recurring scheduled message ("Every hour"), falling
+ * back to "Recurring" when the expression has no confident description.
+ * Returns `null` for one-time schedules. Shared by the composer notice, the
+ * scheduled bubble, and the sidebar popover so their wording cannot drift.
+ */
 export function formatScheduledCadence(
   message: Pick<ScheduledQueuedMessage, 'scheduleKind' | 'scheduleExpression'>,
 ): string | null {
@@ -51,6 +56,13 @@ export function formatScheduledCadence(
   return described ?? 'Recurring';
 }
 
+/**
+ * Short send time for a scheduled message: a clock time today, a weekday and
+ * time within the week, and a short date ("Oct 14, 9:00 AM") wherever a bare
+ * weekday would be ambiguous: seven or more days away, or on today's weekday
+ * but another date (a weekly run right after it fires). Returns `null` for a
+ * missing or invalid time.
+ */
 export function formatScheduledSendLabel(
   at: number | string | undefined,
 ): string | null {
@@ -71,6 +83,11 @@ export function formatScheduledSendLabel(
   });
 }
 
+/**
+ * Display union for the chat history queue area: ordinary queued chat messages
+ * and derived scheduled `worktree_session_prompt` automations. Kept separate so
+ * `QueuedChatMessage` storage is never mutated.
+ */
 export type ChatQueuedDisplayMessage =
   | { source: 'chat_queue'; message: QueuedChatMessage; index: number }
   | {
@@ -85,135 +102,39 @@ export type ChatQueuedDisplayMessage =
       activityName: string;
     };
 
+/**
+ * Derive the scheduled messages to show in an existing chat's history from the
+ * automations store. Enabled `worktree_session_prompt` activities targeting
+ * this exact Code, Cowork, or App Advisor chat stay visible even after their
+ * due time while the main-process scheduler waits for an active session to
+ * become idle.
+ */
 export function getScheduledMessagesForChat(args: {
   activities: ScheduledActivity[];
   workspaceId: string;
   worktreeId: string;
   chatId: string;
-  recentRuns?: readonly ScheduledActivityRun[];
+  now?: Date;
 }): ScheduledQueuedMessage[] {
-  const { activities, workspaceId, worktreeId, chatId, recentRuns = [] } = args;
-  const unsent = activities.flatMap((activity): ScheduledQueuedMessage[] => {
-    const state = targetsWorktree(activity, workspaceId, worktreeId)
-      ? unsentState(activity, recentRuns)
-      : undefined;
-    return state
-      ? scheduledMessage(activity).map((message) => ({
-          ...message,
-          unsent: state,
-        }))
-      : [];
-  });
+  const { activities, workspaceId, worktreeId, chatId } = args;
 
-  return [
-    ...unsent.sort((left, right) =>
-      left.scheduledAt.localeCompare(right.scheduledAt),
-    ),
-    ...getScheduledMessagesForWorktree({
-      activities,
-      workspaceId,
-      worktreeId,
-    }),
-  ].filter((message) => message.chatId === chatId);
+  return getScheduledMessagesForWorktree({
+    activities,
+    workspaceId,
+    worktreeId,
+  }).filter((message) => message.chatId === chatId);
 }
 
-function attemptedIdOf({ unsent }: ScheduledQueuedMessage): string | undefined {
-  return unsent && 'attemptedMessageId' in unsent
-    ? unsent.attemptedMessageId
-    : undefined;
-}
+/**
+ * Derive all active scheduled messages for a worktree, regardless of the
+ * target chat tab. Used by the sidebar worktree row indicator/popover.
+ */
 
-export function attemptsInChat(
-  messages: readonly ScheduledQueuedMessage[],
-  chat: readonly { readonly id: string }[],
-): string[] {
-  return messages.flatMap((message) => {
-    const id = attemptedIdOf(message);
-    return id !== undefined && chat.some((saved) => saved.id === id)
-      ? [id]
-      : [];
-  });
-}
-
-export function withoutAttempts(
-  messages: ScheduledQueuedMessage[],
-  arrived: readonly string[],
-): ScheduledQueuedMessage[] {
-  return arrived.length === 0
-    ? messages
-    : messages.filter((message) => {
-        const id = attemptedIdOf(message);
-        return id === undefined || !arrived.includes(id);
-      });
-}
-
-function doubtfulRun(
-  activityId: string,
-  recentRuns: readonly ScheduledActivityRun[],
-): Pick<ScheduledActivityRun, 'result'> | undefined {
-  const runs = recentRuns
-    .filter((run) => run.activityId === activityId)
-    .sort((left, right) => right.startedAt.localeCompare(left.startedAt));
-  const sent = runs.findIndex(({ status }) => status === 'success');
-  return runs
-    .slice(0, sent === -1 ? undefined : sent)
-    .find(
-      ({ status, result }) =>
-        status === 'failure' &&
-        result?.userMessageId === undefined &&
-        result?.delivery !== 'not_sent',
-    );
-}
-
-function unsentState(
-  activity: ScheduledActivity,
-  recentRuns: readonly ScheduledActivityRun[],
-): UnsentScheduledMessage | undefined {
-  if (
-    activity.schedule.kind !== 'one_time' ||
-    (activity.enabled && activity.nextRunAt) ||
-    sessionPromptAction(activity)?.purpose === 'usage_limit_resume'
-  )
-    return undefined;
-  const running = recentRuns.find(
-    (run) => run.activityId === activity.id && run.status === 'running',
-  );
-  if (running) {
-    const { userMessageId, pipelineExecutionId, delivery } =
-      running.result ?? {};
-    return userMessageId === undefined
-      ? {
-          state: delivery === 'paused' ? 'paused' : 'sending',
-          runId: running.id,
-          ...(pipelineExecutionId && { executionId: pipelineExecutionId }),
-        }
-      : undefined;
-  }
-  const { lastResult } = activity;
-  if (!lastResult || lastResult.result?.userMessageId !== undefined)
-    return undefined;
-  const skippedUnasked =
-    lastResult.status === 'skipped' && activity.ifCommand === undefined;
-  if (lastResult.status !== 'failure' && !skippedUnasked) return undefined;
-  const reason = lastResult.message?.trim();
-  const certain = skippedUnasked || lastResult.result?.delivery === 'not_sent';
-  const { unconfirmedSend } = lastResult;
-  const doubtful = certain
-    ? (doubtfulRun(activity.id, recentRuns) ??
-      (unconfirmedSend && { result: unconfirmedSend }))
-    : { result: lastResult.result };
-  const attemptedMessageId = doubtful?.result?.attemptedMessageId;
-  return {
-    state: !doubtful
-      ? 'not_sent'
-      : doubtful.result?.delivery === 'unconfirmed'
-        ? 'maybe_sent'
-        : 'unknown',
-    ...(reason && { reason }),
-    ...(attemptedMessageId && { attemptedMessageId }),
-  };
-}
-
+/**
+ * The session prompt an activity sends, if it sends one. A converted
+ * automation whose workflow other schedules share keeps it as
+ * `ownedPipeline.chatAction` (CAN-5782).
+ */
 function sessionPromptAction(
   activity: ScheduledActivity,
 ): Extract<AutomationAction, { type: 'worktree_session_prompt' }> | undefined {
@@ -221,31 +142,37 @@ function sessionPromptAction(
   return action.type === 'worktree_session_prompt' ? action : undefined;
 }
 
-function targetsWorktree(
-  activity: ScheduledActivity,
-  workspaceId: string,
-  worktreeId: string,
-): boolean {
-  const action = sessionPromptAction(activity);
-  return (
-    action !== undefined &&
-    action.workspaceId === workspaceId &&
-    (isBotProjectId(workspaceId) || action.worktreeId === worktreeId)
-  );
-}
-
+/** The `getScheduledMessagesForWorktree`/`hasScheduledMessagesForWorktree` match rule, shared so the two never drift. */
 function matchesWorktreeSessionPromptSchedule(
   activity: ScheduledActivity,
   workspaceId: string,
   worktreeId: string,
 ): boolean {
   if (!activity.enabled) return false;
-  if (!targetsWorktree(activity, workspaceId, worktreeId)) return false;
+  const action = sessionPromptAction(activity);
+  if (action === undefined) return false;
+  if (action.workspaceId !== workspaceId) return false;
+  // App Advisor chats are entry-keyed but persisted automations stay
+  // entry-agnostic (legacy rows carry the read-only `global` slot, and
+  // entries can change when a chat is recreated). Match project-wide and
+  // let the per-chat filter scope by chatId, mirroring the transport rule
+  // that chat-id targets resolve entries dynamically.
+  if (!isBotProjectId(workspaceId) && action.worktreeId !== worktreeId) {
+    return false;
+  }
   if (!activity.nextRunAt) return false;
   const next = new Date(activity.nextRunAt).getTime();
   return Number.isFinite(next);
 }
 
+/**
+ * Whether a worktree has any scheduled `worktree_session_prompt` automation,
+ * without projecting the full message list. A per-row sidebar selector reads
+ * this boolean reactively (see `desktopWorktreeRowOverrides.tsx`) so a change
+ * to an unrelated automation does not re-render every row; the popover
+ * itself still snapshots the full list from `getScheduledMessagesForWorktree`
+ * only when it opens.
+ */
 export function hasScheduledMessagesForWorktree(
   activities: ScheduledActivity[],
   workspaceId: string,
@@ -274,42 +201,37 @@ export function getScheduledMessagesForWorktree(args: {
     return left.id.localeCompare(right.id);
   });
 
-  return matches.flatMap(scheduledMessage);
-}
-
-function scheduledMessage(
-  activity: ScheduledActivity,
-): ScheduledQueuedMessage[] {
-  const action = sessionPromptAction(activity);
-  if (action === undefined) return [];
-  const { ownedPipeline, schedule } = activity;
-  return [
-    {
-      automationId: activity.id,
-      activityName: activity.name,
-      chatId: action.chatId,
-      ...(action.chatTitle ? { chatTitle: action.chatTitle } : {}),
-      text: action.prompt,
-      ...(action.fileReferences
-        ? { fileReferences: action.fileReferences }
-        : {}),
-      ...(action.attachmentPaths
-        ? { attachmentPaths: action.attachmentPaths }
-        : {}),
-      ...(action.attachmentPromptContexts
-        ? { attachmentPromptContexts: action.attachmentPromptContexts }
-        : {}),
-      ...(action.inputMode ? { inputMode: action.inputMode } : {}),
-      scheduledAt:
-        activity.nextRunAt ??
-        (schedule.kind === 'one_time' ? schedule.runAt : ''),
-      scheduleKind: schedule.kind,
-      ...(schedule.kind === 'cron'
-        ? { scheduleExpression: schedule.expression }
-        : {}),
-      ...(ownedPipeline !== undefined && !ownedPipeline.chatEditable
-        ? { workflowPipelineId: ownedPipeline.pipelineId }
-        : {}),
-    },
-  ];
+  return matches.flatMap((activity): ScheduledQueuedMessage[] => {
+    const action = sessionPromptAction(activity);
+    // The filter guarantees a session prompt.
+    if (action === undefined) return [];
+    const { ownedPipeline } = activity;
+    return [
+      {
+        automationId: activity.id,
+        activityName: activity.name,
+        chatId: action.chatId,
+        ...(action.chatTitle ? { chatTitle: action.chatTitle } : {}),
+        text: action.prompt,
+        ...(action.fileReferences
+          ? { fileReferences: action.fileReferences }
+          : {}),
+        ...(action.attachmentPaths
+          ? { attachmentPaths: action.attachmentPaths }
+          : {}),
+        ...(action.attachmentPromptContexts
+          ? { attachmentPromptContexts: action.attachmentPromptContexts }
+          : {}),
+        ...(action.inputMode ? { inputMode: action.inputMode } : {}),
+        scheduledAt: activity.nextRunAt ?? '',
+        scheduleKind: activity.schedule.kind,
+        ...(activity.schedule.kind === 'cron'
+          ? { scheduleExpression: activity.schedule.expression }
+          : {}),
+        ...(ownedPipeline !== undefined && !ownedPipeline.chatEditable
+          ? { workflowPipelineId: ownedPipeline.pipelineId }
+          : {}),
+      },
+    ];
+  });
 }

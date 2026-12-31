@@ -26,6 +26,7 @@ import { LedgerStatusControl } from './LedgerStatusControl';
 import { Heading } from '../../primitives/Heading';
 import { useMediaQuery } from '../../primitives/useMediaQuery';
 
+/** The Ledger's limits, in code points and items. */
 export const LEDGER_FORM_LIMITS = {
   title: 100,
   content: 1_000,
@@ -34,6 +35,7 @@ export const LEDGER_FORM_LIMITS = {
   referenceFiles: 25,
 } as const;
 
+/** The fields a person writes; the owner is chosen through `ownerControl`. */
 export interface LedgerEntryFormValue {
   readonly type: LedgerPublicEntryType;
   readonly title: string;
@@ -45,14 +47,33 @@ export interface LedgerEntryFormValue {
 
 export interface LedgerEntryFormProps {
   value: LedgerEntryFormValue;
+  /** The entry a correction corrects; null for a new entry. */
   correctionOf: { readonly title: string } | null;
   saving: boolean;
+  /** Why the last save did not apply, first in the form. */
   problem: string | null;
+  /**
+   * Where the entry goes, before every field: the Feed's project, task and
+   * owner. Omitted where the form belongs to one scope already.
+   */
   targetControl?: ReactNode;
+  /**
+   * The owner picker, after the content. Its trigger takes the ID
+   * `${labelId}-picker`, which the form's "Owner" label activates, and
+   * `aria-labelledby={labelId}`. Omitted when `targetControl` chooses the
+   * owner.
+   */
   ownerControl?: (labelId: string) => ReactNode;
+  /** Why the entry can't be saved yet, such as no task chosen; Save waits. */
   saveBlockedReason?: string | null;
+  /** Focuses Content when the form mounts; defaults to true. */
   autoFocusContent?: boolean;
+  /** Finds files to reference; omitted where the host has no file search. */
   fileSearch?: ReactNode;
+  /**
+   * Whether entries here can reference files at all; false leaves out the
+   * Files section. Defaults to true.
+   */
   referencesFiles?: boolean;
   onChange: (patch: Partial<LedgerEntryFormValue>) => void;
   onSave: () => void;
@@ -70,6 +91,8 @@ function Counter({
 }): JSX.Element {
   const count = countLedgerCodePoints(value);
   return (
+    // Not a live region: the field's description reads it on focus, and a
+    // live count would be read out after every keystroke.
     <span
       id={id}
       className={`text-2xs tabular-nums ${count > limit ? 'fg-destructive' : 'fg-tertiary'}`}
@@ -92,6 +115,12 @@ function withLine(file: LedgerFileRef, text: string): LedgerFileRef {
     : { rootId: file.rootId, path: file.path };
 }
 
+/**
+ * Writes a new entry or a correction. Every field keeps its label; title,
+ * highlights, and files are optional. The title and content show their length
+ * against the Ledger's limits. The person is the author, so there is no author
+ * field; the owner starts as "You".
+ */
 export function LedgerEntryForm({
   value,
   correctionOf,
@@ -109,12 +138,15 @@ export function LedgerEntryForm({
 }: LedgerEntryFormProps): JSX.Element {
   const id = useId();
   const contentRef = useRef<HTMLTextAreaElement>(null);
+  // Never on touch: focusing would open the on-screen keyboard unasked.
   const coarsePointer = useMediaQuery('(pointer: coarse)');
   const shouldFocusContentOnMount = useRef(autoFocusContent && !coarsePointer);
   useEffect(() => {
     if (shouldFocusContentOnMount.current) contentRef.current?.focus();
   }, []);
 
+  // A Remove unmounts its own row, so focus moves to the row that took its
+  // place, or to the group's first control, never to the page.
   const highlightsRef = useRef<HTMLFieldSetElement>(null);
   const filesRef = useRef<HTMLFieldSetElement>(null);
   const focusAfterRemove = useRef<{
@@ -134,6 +166,7 @@ export function LedgerEntryForm({
     target?.focus();
   }, [value.highlights, value.referenceFiles]);
 
+  // Save by keyboard from the multi-line Content, as the correction box does.
   const onContentKeyDown = (
     event: KeyboardEvent<HTMLTextAreaElement>,
   ): void => {
@@ -246,6 +279,8 @@ export function LedgerEntryForm({
           <TextInput
             {...control}
             value={value.title}
+            // Read-only, not disabled: disabling the focused field while
+            // saving would drop keyboard focus to the page.
             readOnly={saving}
             data-testid="ledger-entry-form-title"
             onChange={(event) => onChange({ title: event.target.value })}

@@ -40,7 +40,9 @@ export interface FileTreeFileActionTarget {
   x: number;
   y: number;
   node: FileTreeActionNode;
+  /** Defaults to true. Changed Files marks deleted paths as unavailable. */
   fileExists?: boolean;
+  /** Existing path to reveal when the target path itself is unavailable. */
   fileManagerPath?: string;
 }
 
@@ -78,15 +80,31 @@ export interface FileTreeActionMenuProps {
   canPaste: boolean;
   variant?: 'explorer' | 'changed-file' | 'diff-tree';
   startPageState?: { isStartPage: boolean; toggle: () => void };
+  /**
+   * The files are on this computer (the default). A cloud chat's aren't, so
+   * the rows that hand them to the OS, and Copy, which main runs, are hidden.
+   */
   localFiles?: boolean;
+  /** The scope's composer takes file mentions (the default). */
   canMention?: boolean;
+  /**
+   * Shares a file as an artifact (CAN-8219) or a folder as a site
+   * (CAN-8079). Absent where the window has no share dialog. The row follows
+   * the shared Share control state, as the file viewer's Share button does.
+   */
   onShareAsArtifact?: (target: FileTreeActionTarget) => void;
+  /**
+   * Shares the folder an `index.html` below its file root sits in as a site,
+   * listed before "Share as artifact". It shows, hidden or disabled, exactly
+   * when the file's own share row does.
+   */
   onShareFolderAsSite?: (
     target: FileTreeActionTarget,
     siteFolder: string,
   ) => void;
 }
 
+/** Desktop's current copy; the shared defaults use sentence case. */
 const DESKTOP_FILE_TREE_MENU_LABELS: Partial<FileTreeMenuLabels> = {
   newFile: 'New file…',
   newFolder: 'New folder…',
@@ -94,6 +112,7 @@ const DESKTOP_FILE_TREE_MENU_LABELS: Partial<FileTreeMenuLabels> = {
   copyPath: 'Copy relative path',
 };
 
+/** Test ids desktop specs already use for these rows. */
 const DESKTOP_FILE_TREE_MENU_TEST_IDS: Partial<
   Record<FileTreeMenuKey, string>
 > = {
@@ -126,6 +145,10 @@ function sendFileReferenceToChat(target: FileTreeFileActionTarget): void {
   );
 }
 
+/**
+ * Desktop adapter onto the shared file tree menu, used by Explorer and
+ * Changed Files. It supplies the rows desktop supports and their behavior.
+ */
 export function FileTreeActionMenu({
   target,
   onClose,
@@ -179,6 +202,8 @@ export function FileTreeActionMenu({
       );
     };
   const preferredAppIcon = preferredApp?.icon;
+  // The tree's paths are inside the file root, so an index.html at a
+  // repository's root gets no site row.
   const siteFolder =
     target.kind === 'file'
       ? sharedArtifactSiteFolderOf(target.node.relativePath)
@@ -220,6 +245,11 @@ export function FileTreeActionMenu({
           : undefined
       }
       shareAsArtifact={
+        // A file the viewer's Share button offers (HTML, Markdown, an image
+        // or a PDF), or a folder below the worktree root (R4), on this
+        // computer. Whether a folder holds an index.html is main's check
+        // (`entryMissing`), since a collapsed folder's entries aren't loaded
+        // here.
         explorer &&
         localFiles &&
         fileExists &&

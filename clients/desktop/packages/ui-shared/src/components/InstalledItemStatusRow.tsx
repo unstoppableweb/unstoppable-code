@@ -53,11 +53,29 @@ import { UninstallConfirmDialog } from './UninstallConfirmDialog';
 import { InstalledItemRemovalScope } from './InstalledItemRemovalScope';
 import type { InstalledItemRemovalScopeRow } from '../lib/installed-entry-batch';
 
+/**
+ * Installed-item status surfaces (CAN-4255).
+ *
+ * `InstalledItemStatusControl` is the compact picker an Installed card shows,
+ * in a fixed right-aligned slot so pickers line up down a list;
+ * `InstalledItemStatusRow` is the detail page's Status section, with one
+ * picker per configuration of a device MCP server and the item's provider
+ * notices. Its Uninstall joins the detail's action bar as the destructive row
+ * of a ⋯ More menu, through `DetailPageActions`.
+ *
+ * Both are callback-driven. The host passes the controller's `setStatus` and
+ * `uninstall`; an omitted callback leaves that action out.
+ */
+
 export type InstalledItemSetStatus = (
   target: InstalledItemTarget,
   status: InstalledItemStatus,
 ) => Promise<InstalledItemMutationOutcome>;
 
+/**
+ * Uninstalls `target`; `companions` are the linked copies its confirmation
+ * listed (`batchRemovalPlan`), and main removes only those (CAN-9832).
+ */
 export type InstalledItemUninstall = (
   target: InstalledItemUninstallTarget,
   companions?: UninstallInstalledItemRequest['companions'],
@@ -68,15 +86,19 @@ export interface InstalledItemStatusControlProps {
   readonly state: InstalledEntryStatusState | undefined;
   readonly pendingKeys: ReadonlySet<string>;
   readonly onSetStatus?: InstalledItemSetStatus;
+  /** Reports a failed change; cards have no room for inline errors. */
   readonly onError?: (message: string) => void;
   readonly testId?: string;
 }
 
+/** A non-interactive status in the picker trigger's 28px capsule line. */
 const QUIET_STATUS_CLASS =
   'inline-flex h-7 shrink-0 items-center rounded-lg px-2 text-xs whitespace-nowrap fg-tertiary';
 
+/** The status the loading picker is measured from: a typical one. */
 const SAMPLE_LOADING_STATUS: InstalledItemStatus = 'active';
 
+/** The card-level picker. Renders nothing for rows without an installed status. */
 export function InstalledItemStatusControl({
   itemName,
   state,
@@ -176,6 +198,10 @@ function NoticeLines({
   );
 }
 
+/**
+ * The ⋯ More menu an installed item's detail declares into its action bar,
+ * with the host's rows first and Uninstall as its destructive row, last.
+ */
 function InstalledItemMoreMenu({
   itemName,
   deviceServer,
@@ -185,15 +211,21 @@ function InstalledItemMoreMenu({
   onUninstall,
 }: {
   readonly itemName: string;
+  /** The item removes a device MCP server. */
   readonly deviceServer: boolean;
   readonly anchorRef: RefObject<HTMLSpanElement | null>;
   readonly disabled: boolean;
   readonly testId: string;
+  /** Opens the confirmation, titled with the verb this menu showed. */
   readonly onUninstall: (verb: RemovalVerb) => void;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
   const menuId = useId();
+  // A host's own rows (a plugin's Update) join this menu, above Uninstall.
   const hostItems = useDetailMoreItems();
+  // New Customize: a destructive host row (an MCP server's scoped Delete…)
+  // already removes the item, so a second Uninstall… beside it would read as
+  // the same action. A disabled Delete… removes nothing, so Uninstall stays.
   const newCustomize = useItemStateMarks();
   const hostDestructive = hostItems.some((item) => item.destructive === true);
   const hostRemoves =
@@ -201,6 +233,9 @@ function InstalledItemMoreMenu({
     hostItems.some(
       (item) => item.destructive === true && item.disabled !== true,
     );
+  // New Customize deletes a device MCP server, as its row says. Beside a
+  // host's own Delete… (and with New Customize off) this full cleanup, which
+  // also clears saved selections, keeps Uninstall… so the two differ.
   const verb: RemovalVerb =
     deviceServer && newCustomize && !hostDestructive ? 'Delete' : 'Uninstall';
   return (
@@ -235,6 +270,8 @@ function InstalledItemMoreMenu({
         className="min-w-44 max-w-64"
       >
         {hostItems.length > 0 ? (
+          // With host rows, Uninstall joins them in one row style, last
+          // below a divider.
           <DetailMoreMenuRows
             items={[
               ...hostItems,
@@ -275,6 +312,11 @@ function InstalledItemMoreMenu({
   );
 }
 
+/**
+ * The ⋯ More menu of an item its marketplace owns. Only a menu that renders may
+ * ask for the host's rows: the first to ask gets them, so a row that asked
+ * while loading would leave a later Uninstall menu without them.
+ */
 function ManageSourceMoreMenu({
   itemName,
   testId,
@@ -310,14 +352,21 @@ function ManageSourceMoreMenu({
 }
 
 export interface InstalledItemStatusRowProps {
+  /**
+   * The installed copies one Uninstall removes together. With more than one,
+   * the confirmation lists each with its harness and marketplace.
+   */
   readonly removalScope?: readonly InstalledItemRemovalScopeRow[];
+  /** Opens the marketplace that owns an item this page can't remove. */
   readonly onManageSource?: () => void;
   readonly itemName: string;
   readonly state: InstalledEntryStatusState | undefined;
   readonly pendingKeys: ReadonlySet<string>;
   readonly onSetStatus?: InstalledItemSetStatus;
   readonly onUninstall?: InstalledItemUninstall;
+  /** Called after a confirmed uninstall, so the host can leave the detail. */
   readonly onUninstalled?: () => void;
+  /** Names a device server's configuration; defaults to its id. */
   readonly configurationLabel?: (ref: InstalledItemRef) => string;
   readonly testId?: string;
 }
@@ -335,6 +384,7 @@ export function InstalledItemStatusRow({
   testId = 'installed-item-status-row',
 }: InstalledItemStatusRowProps): JSX.Element | null {
   const [error, setError] = useState<string | null>(null);
+  // The verb of the menu row that opened the confirmation, if one is open.
   const [confirming, setConfirming] = useState<RemovalVerb | null>(null);
   const [removalRecorded, setRemovalRecorded] = useState(false);
   const uninstallRef = useRef<HTMLSpanElement>(null);
@@ -418,6 +468,8 @@ export function InstalledItemStatusRow({
       data-testid={testId}
       className="flex flex-col gap-1"
     >
+      {/* One unit (CAN-4261): the heading, the current state right beside
+          it, and what that state means. */}
       <div className={DETAIL_FACT_GRID_CLASS} data-testid={`${testId}-line`}>
         <span className="inline-flex items-center gap-1.5">
           <span className="text-s fg-secondary">Status</span>
@@ -534,6 +586,8 @@ export function InstalledItemStatusRow({
           </p>
         ))}
       {canUninstall && (
+        // Uninstall is rare and destructive, so it lives in the ⋯ More menu
+        // that leads the detail's action bar, not in the Status body.
         <DetailPageActions
           more={
             <InstalledItemMoreMenu
@@ -576,10 +630,14 @@ export function InstalledItemStatusRow({
           onConfirm={async (): Promise<string | null> => {
             const reportCleanup = captureMcpDeleteCleanupReporter();
             const outcome = await onUninstall(uninstallTarget);
+            // A rejection main recorded stays on the outcome's `cause`.
             setRemovalRecorded(
               !outcome.ok &&
                 recordedErrorOf(Reflect.get(outcome, 'cause')) !== undefined,
             );
+            // A deleted device server leaves nothing here to retry: close
+            // once the page's notice takes it and offers Repair (CAN-7362).
+            // Without one, as in remote windows, keep the retry below.
             if (
               outcome.cleanupIncomplete === true &&
               uninstallTarget.kind === 'mcp-server' &&

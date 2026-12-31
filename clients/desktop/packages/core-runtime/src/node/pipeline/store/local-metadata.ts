@@ -1,5 +1,6 @@
 import { isStorageOutcomeUnknownError } from '../../../storage';
 
+/** The file-identity facts a read compares to notice a replaced file. */
 export interface PipelineLocalMetadataFileStat {
   readonly ino: number;
   readonly size: number;
@@ -7,51 +8,79 @@ export interface PipelineLocalMetadataFileStat {
   readonly ctimeMs: number;
 }
 
+/**
+ * Where a host keeps the pipeline local metadata file and how it writes it.
+ * The host owns the file's path and its atomic, durable install.
+ */
 export interface PipelineLocalMetadataEnvironment {
+  /** Where the file is now; a parsed copy is reused only for the same one. */
   readonly location: () => string;
+  /** The file's identity; throws when it is missing or unreadable. */
   readonly stat: () => PipelineLocalMetadataFileStat;
+  /** The file's text; throws with `code: 'ENOENT'` when it is missing. */
   readonly readText: () => string;
+  /**
+   * Installs the whole file atomically. A thrown storage outcome-unknown
+   * error means the file was installed but its folder flush failed.
+   */
   readonly install: (data: string) => void;
   readonly warn: (message: string) => void;
 }
 
+/** How a host reads entries it keeps and names a user pipeline's entry. */
 export interface PipelineLocalMetadataCodec<Entry extends object> {
+  /** A raw entry as the host trusts it; `{}` when nothing is usable. */
   readonly normalizeEntry: (value: unknown) => Entry;
+  /** The entry key of a user pipeline. */
   readonly userPipelineKey: (pipelineId: string) => string;
 }
 
 export interface PipelineLocalMetadataFile<Entry extends object> {
   version: 1;
   entries: Record<string, Entry>;
+  /** The file exists but can't be read; it is never overwritten. */
   unreadable?: true;
 }
 
+/**
+ * How a write ended. Only `written` is a durable save: `unflushed` installed
+ * the file but couldn't flush its folder, so it may not survive a crash.
+ */
 export type PipelineLocalMetadataWriteOutcome =
   | 'written'
   | 'unreadable'
   | 'failed'
   | 'unflushed';
 
+/** The pipeline local metadata file over a host's environment (CAN-5092). */
 export interface PipelineLocalMetadataStore<Entry extends object> {
+  /** The file as parsed, or empty and unreadable when it can't be read. */
   readonly read: () => PipelineLocalMetadataFile<Entry>;
+  /**
+   * Writes the file without its empty entries and reports the write outcome.
+   * An unreadable file is left unchanged, and a failed write is logged.
+   */
   readonly write: (
     file: PipelineLocalMetadataFile<Entry>,
   ) => PipelineLocalMetadataWriteOutcome;
+  /** Whether stored entries can be read; a missing file counts as readable. */
   readonly isReadable: () => boolean;
+  /** A synchronous read-modify-write of one user pipeline's entry. */
+  readonly updateUserPipeline: (
+    pipelineId: string,
+    update: (entry: Entry) => Entry,
+  ) => void;
+  /**
+   * The same read-modify-write, for a caller that must not proceed on a
+   * save it can't show: it reports how the write ended (CAN-7507).
+   */
   readonly updateUserPipelineReported: (
     pipelineId: string,
     update: (entry: Entry) => Entry,
   ) => PipelineLocalMetadataWriteOutcome;
+  /** Removes a user pipeline's entry; a missing one writes nothing. */
   readonly deleteUserPipeline: (pipelineId: string) => void;
   readonly userPipelineKey: (pipelineId: string) => string;
-}
-
-export function isInstalledWorkflowEntry(entry: object | undefined): boolean {
-  return (
-    entry !== undefined &&
-    (Reflect.get(entry, 'workflowInstallRevision') !== undefined ||
-      Reflect.get(entry, 'installedCopy') === true)
-  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -68,6 +97,12 @@ function errorCode(error: unknown): unknown {
     : undefined;
 }
 
+/**
+ * The pipeline local metadata file's read, write and recovery policy, over
+ * a host's environment and entry codec. Its one writer replaces the file
+ * atomically on every write and refreshes the parsed copy; the stat key only
+ * lets a read notice a file replaced some other way.
+ */
 export function createPipelineLocalMetadataStore<Entry extends object>(
   environment: PipelineLocalMetadataEnvironment,
   codec: PipelineLocalMetadataCodec<Entry>,
@@ -94,6 +129,8 @@ export function createPipelineLocalMetadataStore<Entry extends object>(
   ): void => {
     try {
       const key = statKey(environment.stat());
+      // An unlocked read may overlap an atomic replacement. Never associate
+      // the old bytes with the new file when a binder reads under writer.lock.
       cached =
         beforeRead === undefined || beforeRead === key
           ? { location, key, file: copyOf(file) }
@@ -137,8 +174,11 @@ export function createPipelineLocalMetadataStore<Entry extends object>(
       key = statKey(environment.stat());
       if (cached?.location === location && cached.key === key)
         return copyOf(cached.file);
-    } catch {}
+    } catch {
+      // Missing or unreadable; parsing below reports which.
+    }
     const file = parse();
+    // Only a parsed file is kept; a failed read is retried on the next call.
     if (file.unreadable || key === undefined) cached = undefined;
     else remember(location, file, key);
     return file;
@@ -147,6 +187,7 @@ export function createPipelineLocalMetadataStore<Entry extends object>(
   const install = (
     file: PipelineLocalMetadataFile<Entry>,
   ): PipelineLocalMetadataWriteOutcome => {
+    // Rewriting a file that can't be read would drop every entry it holds.
     if (file.unreadable) {
       environment.warn('Metadata file is unreadable; leaving it unchanged.');
       return 'unreadable';
@@ -191,6 +232,9 @@ export function createPipelineLocalMetadataStore<Entry extends object>(
     read,
     write: install,
     isReadable: () => read().unreadable !== true,
+    updateUserPipeline: (pipelineId, update) => {
+      updateUserPipelineReported(pipelineId, update);
+    },
     updateUserPipelineReported,
     deleteUserPipeline: (pipelineId) => {
       const file = read();

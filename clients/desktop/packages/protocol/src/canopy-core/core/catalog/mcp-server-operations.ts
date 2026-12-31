@@ -4,7 +4,6 @@ import {
   defineCanopyQuery,
   defineCanopyQueryRegistry,
 } from '../../definitions';
-import { CORE_INTEGRATION_MCP_OAUTH_GRANT } from '../integration/mcp-oauth';
 import { inherentOperationErrorSchema } from '../shared';
 import { CATALOG_GRANTS } from './operations';
 import {
@@ -13,8 +12,6 @@ import {
   CatalogMcpServerConfigSetEnabledParamsSchema,
   CatalogMcpServerConfigSetEnabledResultSchema,
   CatalogMcpServerConnectionTestParamsSchema,
-  CatalogMcpServerConnectionVerifyParamsSchema,
-  CatalogMcpServerConnectionVerifyResultSchema,
   CatalogMcpServerConnectionTestResultSchema,
   CatalogMcpServerDeleteParamsSchema,
   CatalogMcpServerDeletePlanParamsSchema,
@@ -26,22 +23,15 @@ import {
   CatalogMcpServerGetResultSchema,
   CatalogMcpServerHealthCheckParamsSchema,
   CatalogMcpServerHealthCheckResultSchema,
-  CatalogMcpServerHealthReportParamsSchema,
-  CatalogMcpServerHealthReportResultSchema,
   CatalogMcpServerIndexListParamsSchema,
   CatalogMcpServerIndexListResultSchema,
-  CatalogMcpServerRefsRewriteParamsSchema,
-  CatalogMcpServerRefsRewriteResultSchema,
   CatalogMcpServerSaveParamsSchema,
   CatalogMcpServerSaveResultSchema,
   CatalogMcpServerStatusListParamsSchema,
   CatalogMcpServerStatusListResultSchema,
   CatalogMcpServerToolsGetParamsSchema,
   CatalogMcpServerToolsGetResultSchema,
-  CatalogMcpServerTransportDigestGetParamsSchema,
-  CatalogMcpServerTransportDigestGetResultSchema,
   CORE_CATALOG_MCP_SERVER_DELETE_OWNER_FENCE_REVISION,
-  CORE_CATALOG_MCP_SERVER_STATUS_ACCOUNT_REVISION,
   CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
 } from './mcp-server-schemas';
 
@@ -73,55 +63,60 @@ export const CORE_CATALOG_MCP_SERVER_CODES = {
     'core.catalog.mcpServer.notFound',
     'core.catalog.mcpServer.configNotFound',
     'core.catalog.mcpServer.invalidConfig',
-    'core.catalog.mcpServer.oauthUnavailable',
   ],
-  verify: [
-    'core.catalog.mcpServer.notFound',
-    'core.catalog.mcpServer.configNotFound',
-    'core.catalog.mcpServer.invalidConfig',
-    'core.catalog.mcpServer.oauthUnavailable',
-    'core.catalog.mcpServer.serverSecretsUnavailable',
-  ],
+  /**
+   * `health.check` and `connection.test` also refuse an account-handler
+   * server the daemon can't reach through the Cloud MCP proxy (CAN-10372):
+   * `failed_precondition`, with main's own message, nothing sent upstream.
+   * `accountSignInRequired` is the D1 refusal (no usable custody, another
+   * account's, or an unbound caller), which stable IPC presents as sign-in.
+   */
   accountProbe: [
     'core.catalog.mcpServer.notFound',
     'core.catalog.mcpServer.configNotFound',
     'core.catalog.mcpServer.invalidConfig',
     'core.catalog.mcpServer.accountUnavailable',
     'core.catalog.mcpServer.accountSignInRequired',
-    'core.catalog.mcpServer.oauthUnavailable',
-    'core.catalog.mcpServer.serverSecretsUnavailable',
   ],
+  /**
+   * `accountTools.discover`: refused before the proxy (`accountUnavailable`,
+   * or `accountSignInRequired` for D1, also when custody changed while the
+   * discovery ran), or a discovery the proxy or its upstream failed
+   * (`toolsDiscoveryFailed`).
+   */
   accountTools: [
     'core.catalog.mcpServer.accountUnavailable',
     'core.catalog.mcpServer.accountSignInRequired',
     'core.catalog.mcpServer.toolsDiscoveryFailed',
   ],
-  transportDigest: [
-    'core.catalog.mcpServer.notFound',
-    'core.catalog.mcpServer.configNotFound',
-    'core.catalog.mcpServer.stateUnusable',
-    'core.catalog.mcpServer.serverSecretsUnavailable',
-  ],
 } as const;
 
+/**
+ * Minor schema revisions the daemon's MCP server module advertises for these
+ * operations (rule 5): `index.list` and `get` (CAN-10371), `delete` (CAN-10242:
+ * revision 2's precondition and fence, revision 3's fence `project`).
+ */
 export const CORE_CATALOG_MCP_SERVER_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
 > = {
   'core.catalog.mcpServer.index.list':
     CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
   'core.catalog.mcpServer.get': CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
-  'core.catalog.mcpServer.status.list':
-    CORE_CATALOG_MCP_SERVER_STATUS_ACCOUNT_REVISION,
   'core.catalog.mcpServer.delete':
     CORE_CATALOG_MCP_SERVER_DELETE_OWNER_FENCE_REVISION,
 };
 
+/**
+ * Local MCP server registry reads, tools cache read, status list and detected
+ * server resolution (CAN-3166 S11a). Kept out of composed desktop registries
+ * and installed directly on the daemon core.
+ */
 export const CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.catalog.mcpServer.status.list': defineCanopyQuery({
       plane: 'core',
       domain: 'catalog',
-      version: 2,
+      version: 1,
       placement: 'core-only',
       idempotency: 'inherent',
       requiredGrants: [CATALOG_GRANTS.read],
@@ -162,6 +157,11 @@ export const CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS =
       result: CatalogMcpServerToolsGetResultSchema,
       error: inherentOperationErrorSchema(CORE_CATALOG_MCP_SERVER_CODES.probe),
     }),
+    // CAN-10372: an account connection's live tools through the Cloud MCP
+    // proxy, on the daemon's own Cloud credential. Also the marker that this
+    // daemon probes account-handler servers through the proxy: main routes
+    // them only to a daemon that advertises it. It spends the credential, so
+    // it takes the mcpAccount reads' grant, never core.catalog.read.
     'core.catalog.mcpServer.accountTools.discover': defineCanopyQuery({
       plane: 'core',
       domain: 'catalog',
@@ -175,19 +175,6 @@ export const CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS =
         CORE_CATALOG_MCP_SERVER_CODES.accountTools,
       ),
     }),
-    'core.catalog.mcpServer.transportDigest.get': defineCanopyQuery({
-      plane: 'core',
-      domain: 'catalog',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'inherent',
-      requiredGrants: [CATALOG_GRANTS.write],
-      params: CatalogMcpServerTransportDigestGetParamsSchema,
-      result: CatalogMcpServerTransportDigestGetResultSchema,
-      error: inherentOperationErrorSchema(
-        CORE_CATALOG_MCP_SERVER_CODES.transportDigest,
-      ),
-    }),
     'core.catalog.mcpServer.detected.list': defineCanopyQuery({
       plane: 'core',
       domain: 'catalog',
@@ -199,6 +186,8 @@ export const CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS =
       result: CatalogMcpServerDetectedListResultSchema,
       error: inherentOperationErrorSchema(CORE_CATALOG_MCP_SERVER_CODES.read),
     }),
+    // Read-only (CAN-10242): what a delete would remove now, for the caller's
+    // recovery record before an uninstall's delete.
     'core.catalog.mcpServer.delete.plan': defineCanopyQuery({
       plane: 'core',
       domain: 'catalog',
@@ -214,6 +203,11 @@ export const CORE_CATALOG_MCP_SERVER_QUERY_DEFINITIONS =
     }),
   });
 
+/**
+ * Local MCP server registry writes and health/connection probes (CAN-3166
+ * S11a). Writes and probes require `core.catalog.write`, granted on the daemon
+ * only to the launching desktop's proven peer.
+ */
 export const CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.catalog.mcpServer.save': defineCanopyInstruction({
@@ -238,6 +232,8 @@ export const CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS =
       result: CatalogMcpServerDeleteResultSchema,
       error: inherentOperationErrorSchema(CORE_CATALOG_MCP_SERVER_CODES.delete),
     }),
+    // One locked daemon turn (CAN-10242); a no-op republishes only the index
+    // row and keeps the stored timestamps.
     'core.catalog.mcpServer.config.setEnabled': defineCanopyInstruction({
       plane: 'core',
       domain: 'catalog',
@@ -264,17 +260,6 @@ export const CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS =
         CORE_CATALOG_MCP_SERVER_CODES.accountProbe,
       ),
     }),
-    'core.catalog.mcpServer.health.report': defineCanopyInstruction({
-      plane: 'core',
-      domain: 'catalog',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'inherent',
-      requiredGrants: [CATALOG_GRANTS.write],
-      params: CatalogMcpServerHealthReportParamsSchema,
-      result: CatalogMcpServerHealthReportResultSchema,
-      error: inherentOperationErrorSchema(CORE_CATALOG_MCP_SERVER_CODES.read),
-    }),
     'core.catalog.mcpServer.connection.test': defineCanopyInstruction({
       plane: 'core',
       domain: 'catalog',
@@ -287,37 +272,5 @@ export const CORE_CATALOG_MCP_SERVER_INSTRUCTION_DEFINITIONS =
       error: inherentOperationErrorSchema(
         CORE_CATALOG_MCP_SERVER_CODES.accountProbe,
       ),
-    }),
-  });
-
-export const CORE_CATALOG_MCP_SERVER_REF_INSTRUCTION_DEFINITIONS =
-  defineCanopyInstructionRegistry('core', {
-    'core.catalog.mcpServer.refs.rewriteScope': defineCanopyInstruction({
-      plane: 'core',
-      domain: 'catalog',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'inherent',
-      requiredGrants: [CATALOG_GRANTS.write],
-      params: CatalogMcpServerRefsRewriteParamsSchema,
-      result: CatalogMcpServerRefsRewriteResultSchema,
-      error: inherentOperationErrorSchema([
-        'core.catalog.mcpServer.rewriteFailed',
-      ]),
-    }),
-  });
-
-export const CORE_CATALOG_MCP_SERVER_VERIFY_INSTRUCTION_DEFINITIONS =
-  defineCanopyInstructionRegistry('core', {
-    'core.catalog.mcpServer.connection.verify': defineCanopyInstruction({
-      plane: 'core',
-      domain: 'catalog',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'inherent',
-      requiredGrants: [CATALOG_GRANTS.write, CORE_INTEGRATION_MCP_OAUTH_GRANT],
-      params: CatalogMcpServerConnectionVerifyParamsSchema,
-      result: CatalogMcpServerConnectionVerifyResultSchema,
-      error: inherentOperationErrorSchema(CORE_CATALOG_MCP_SERVER_CODES.verify),
     }),
   });

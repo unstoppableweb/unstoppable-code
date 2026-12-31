@@ -6,21 +6,32 @@ import type {
   DigestProfileFeatureResponse,
 } from '@canopy/protocol/settings';
 
+/**
+ * Whose digests a control acts on. One component, two subjects: the viewer's
+ * own digests or one organization's. Each owner maps onto a fixed settings
+ * operation, so no control ever carries an API path.
+ */
 export type DigestOwner =
   | { kind: 'account' }
   | { kind: 'organization'; organizationId: string };
 
 export const ACCOUNT_DIGEST_OWNER: DigestOwner = { kind: 'account' };
 
+/** The share mutation body both owners accept. */
 export type DigestShareUpdate =
   | { action: 'rotate' }
   | { action: 'set-sharing'; sharingEnabled: boolean };
 
+/**
+ * A share mutation result. `sharePath` is optional because the serializer
+ * omits the share link for viewers who cannot manage sharing.
+ */
 export interface DigestShareUpdateResult {
   sharePath?: string;
   sharingEnabled: boolean;
 }
 
+/** Request an on-demand digest for the owner (`POST .../digests`). */
 export function requestDigest(
   client: AccountOrganizationSettingsClient,
   owner: DigestOwner,
@@ -39,6 +50,10 @@ export function requestDigest(
   });
 }
 
+/**
+ * The owner's cadence preferences, unparsed: the card narrows the result
+ * itself so a malformed body reads as a load failure, never as "all off".
+ */
 export function readDigestPreferences(
   client: AccountOrganizationSettingsClient,
   owner: DigestOwner,
@@ -51,6 +66,7 @@ export function readDigestPreferences(
   });
 }
 
+/** Write the complete preference object for the owner. */
 export function updateDigestPreferences(
   client: AccountOrganizationSettingsClient,
   owner: DigestOwner,
@@ -72,6 +88,7 @@ export function updateDigestPreferences(
   });
 }
 
+/** Turn the anonymous share link on or off, or rotate it. */
 export async function updateDigestSharing(
   client: AccountOrganizationSettingsClient,
   owner: DigestOwner,
@@ -90,6 +107,8 @@ export async function updateDigestSharing(
             action: 'set-sharing',
             sharingEnabled: update.sharingEnabled,
           });
+    // The entry's result schema requires `sharingEnabled`; the shared
+    // `AccountDigestDetail` type only marks it optional for other reads.
     return shareResult(result.sharingEnabled === true, result.sharePath);
   }
   const result =
@@ -117,6 +136,10 @@ function shareResult(
     : { sharingEnabled, sharePath };
 }
 
+/**
+ * Feature a personal digest on an organization member profile (PUT) or
+ * unfeature it (DELETE). Personal digests only.
+ */
 export function setDigestProfileFeature(
   client: AccountOrganizationSettingsClient,
   digestId: string,

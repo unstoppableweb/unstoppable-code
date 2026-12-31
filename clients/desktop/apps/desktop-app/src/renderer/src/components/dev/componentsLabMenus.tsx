@@ -3,7 +3,6 @@ import {
   ActionMenuItems,
   ActionMenuRowStyle,
   Button,
-  ComposerActionList,
   MenuItemIcon,
   MenuLinkItem,
   MenuSurface,
@@ -14,20 +13,17 @@ import {
   spaceNotificationMenuChoices,
   spaceNotificationMenuStatus,
   type ActionMenuItem,
-  type ComposerActionRow,
   type SpaceNotificationMenuChoice,
   type SpaceNotificationMenuState,
 } from '@canopy/ui-shared/components';
 import {
   ArchiveIcon,
-  CardStackIcon,
   ChevronTopMediumIcon,
   CloseIcon,
   CopyIcon,
   FolderIcon,
   FolderPlusIcon,
   LoginIcon,
-  MapIcon,
   MinusIcon,
   PencilIcon,
   PinIcon,
@@ -40,8 +36,22 @@ import {
   SpecimenPanel,
 } from './componentsLabParts';
 
+/**
+ * The Menus sheet. Each menu is one the product draws (a chat row's menu, a
+ * sidebar group's, a space's Notifications group) and shows one thing. The
+ * menus sit open on the page, sized as a real menu is (as wide as the longest
+ * row, between 160px and 320px), so a state reads without a click; the last
+ * panel opens one from a button.
+ */
+
 const noop = (): void => undefined;
 
+/**
+ * A menu drawn open in the page, in the action menus' row style. It is a
+ * picture of a menu, not one: nothing opens or dismisses it, so it is a
+ * labelled group rather than a `menu` (a real menu is a `Menu`, as
+ * in the last panel).
+ */
 function OpenMenu({ children }: { readonly children: ReactNode }): JSX.Element {
   return (
     <ActionMenuRowStyle>
@@ -94,6 +104,7 @@ const CHAT_ROW_ITEMS: readonly ActionMenuItem[] = [
   },
 ];
 
+/** A sidebar group's rows, under the group's name and a "Move to" label. */
 const GROUP_ITEMS: readonly ActionMenuItem[] = [
   { key: 'group-name', kind: 'label', label: 'Design', icon: null },
   { key: 'group-edit', label: 'Edit group…', icon: <SettingsIcon /> },
@@ -148,23 +159,30 @@ const CHOICE_BY_KEY: Readonly<Record<string, SpaceNotificationMenuChoice>> = {
   'notify-mute': 'mute',
 };
 
+/**
+ * The Notifications group as the sidebar's menus build it: the three choices
+ * as radio rows, the check (or the pending save's spinner) in the icon
+ * column, and one status line closing the group.
+ */
 function notificationItems(
   state: SpaceNotificationMenuState,
 ): readonly ActionMenuItem[] {
   const rows = spaceNotificationMenuChoices(state);
   const status = spaceNotificationMenuStatus(state);
-  return rows.map((row, index): ActionMenuItem => ({
-    key: row.key,
-    label: row.label,
-    icon: <SpaceNotificationMenuRowIcon row={row} />,
-    role: 'menuitemradio',
-    checked: row.checked,
-    busy: row.pending,
-    disabled: row.disabled,
-    tooltip: row.description,
-    sectionLabel: index === 0 ? SPACE_NOTIFICATION_MENU_HEADING : undefined,
-    sectionStatus: index === rows.length - 1 ? status : undefined,
-  }));
+  return rows.map(
+    (row, index): ActionMenuItem => ({
+      key: row.key,
+      label: row.label,
+      icon: <SpaceNotificationMenuRowIcon row={row} />,
+      role: 'menuitemradio',
+      checked: row.checked,
+      busy: row.pending,
+      disabled: row.disabled,
+      tooltip: row.description,
+      sectionLabel: index === 0 ? SPACE_NOTIFICATION_MENU_HEADING : undefined,
+      sectionStatus: index === rows.length - 1 ? status : undefined,
+    }),
+  );
 }
 
 function NotificationsMenu({
@@ -175,6 +193,7 @@ function NotificationsMenu({
   return <ItemsMenu items={notificationItems(state)} />;
 }
 
+/** The saved state, live: choosing a row moves the check. */
 function LiveNotificationsMenu(): JSX.Element {
   const [override, setOverride] =
     useState<SpaceNotificationMenuChoice>('attention');
@@ -188,91 +207,6 @@ function LiveNotificationsMenu(): JSX.Element {
         }}
       />
     </OpenMenu>
-  );
-}
-
-const COMPOSER_ROWS: readonly ComposerActionRow[] = [
-  {
-    id: 'files',
-    label: 'Files',
-    description: 'Add files or photos from this computer',
-    icon: <FolderIcon size="sm" />,
-    group: 'Add',
-    onSelect: noop,
-  },
-  {
-    id: 'plan',
-    label: 'Plan',
-    description:
-      'Agree on the steps before anything changes, with a description too long for one line',
-    icon: <MapIcon size="sm" />,
-    group: 'Add',
-    value: 'On',
-    opensMenu: true,
-    onSelect: noop,
-  },
-  {
-    id: 'stash',
-    label: 'Stash draft',
-    description: 'Set it aside for later',
-    icon: <CardStackIcon size="sm" />,
-    group: 'Add',
-    shortcut: '⌘S',
-    onSelect: noop,
-  },
-  {
-    id: 'link',
-    label: 'Copy link',
-    description: 'This chat has no link yet',
-    icon: <CopyIcon size="sm" />,
-    group: 'Add',
-    disabled: true,
-    onSelect: noop,
-  },
-  {
-    id: 'skill',
-    label: 'Release notes',
-    description: 'Turning on',
-    icon: <SettingsIcon size="sm" />,
-    group: 'Skills',
-    busy: true,
-    onSelect: noop,
-  },
-];
-
-const COMPOSER_CHOICE_IDS: readonly string[] = ['Ask first', 'Edit files'];
-
-function ComposerMenu({
-  rows,
-}: {
-  readonly rows: ComposerActionRow[];
-}): JSX.Element {
-  return (
-    <div className="w-full max-w-md">
-      <MenuSurface
-        role="group"
-        aria-label="Composer menu preview"
-        style={{ borderRadius: 'var(--radius-2xl)', paddingBlock: 0 }}
-      >
-        <ComposerActionList rows={rows} dataTestIdPrefix="components-lab" />
-      </MenuSurface>
-    </div>
-  );
-}
-
-function ComposerChoiceMenu(): JSX.Element {
-  const [choice, setChoice] = useState('Ask first');
-  return (
-    <ComposerMenu
-      rows={COMPOSER_CHOICE_IDS.map((id) => ({
-        id,
-        label: id,
-        icon: <PencilIcon size="sm" />,
-        group: 'Permissions',
-        checked: id === choice,
-        onSelect: (): void => setChoice(id),
-      }))}
-    />
   );
 }
 
@@ -380,27 +314,6 @@ export function MenusSheet(): JSX.Element {
                 disabledReason: SPACE_NOTIFICATION_MENU_COPY.signIn,
               }}
             />
-          </SpecimenCell>
-        </SpecimenGrid>
-      </SpecimenPanel>
-      <SpecimenPanel
-        title="Composer menus"
-        hint="The + and / menus: the same row, with corners that match the composer"
-      >
-        <SpecimenGrid min={360}>
-          <SpecimenCell label="Pointer: a value, a shortcut, a disabled row and a busy row">
-            <ComposerMenu rows={[...COMPOSER_ROWS]} />
-          </SpecimenCell>
-          <SpecimenCell label="Keyboard: the arrow keys move the highlight">
-            <ComposerMenu
-              rows={COMPOSER_ROWS.map((row) => ({
-                ...row,
-                selected: row.id === 'plan',
-              }))}
-            />
-          </SpecimenCell>
-          <SpecimenCell label="A choice: the check marks the saved row">
-            <ComposerChoiceMenu />
           </SpecimenCell>
         </SpecimenGrid>
       </SpecimenPanel>

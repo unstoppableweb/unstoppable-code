@@ -7,13 +7,11 @@ import {
 
 import type {
   VaultDeleteRequest,
-  VaultFamilyRecoveryWriter,
-  VaultLastCommittedRead,
+  VaultFamilyWriter,
   VaultMutationStep,
   VaultNotFound,
   VaultPutOutcome,
   VaultPutRequest,
-  VaultReadOutcome,
   VaultSecretRef,
 } from '../../../vault/contracts';
 import { isWellFormedText } from './canonical-encoding';
@@ -21,7 +19,6 @@ import { createVaultDeletePath, type VaultDeleteHooks } from './delete-path';
 import type { VaultKeyHolder } from './key-holder';
 import {
   committedEntry,
-  isVaultEntryBehindItsIntents,
   type VaultReadView,
   type VaultViewEntry,
 } from './read-view';
@@ -48,6 +45,17 @@ import {
 } from './write-refusal';
 import { zeroBytes } from './zero-bytes';
 
+/*
+ * `put` on the durable store (CAN-4500 unit D1), in this synchronous order:
+ * validate, close admission, write the put intent, then the hold point, and
+ * seal and commit after it. Every check before the intent commits refuses
+ * through `notAccepted`. `put` never calls the key-slot backend. The family
+ * writer pairs it with the delete path (unit D2), which shares its keys.
+ * Unit E adds `reconcile`, with tombstone retention, and reopens a faulted
+ * store before a new intent.
+ */
+
+/** The check that refused a put, in reporting order. */
 export type VaultPutRefusalStep =
   | 'validation'
   | 'managed_family'
@@ -55,16 +63,22 @@ export type VaultPutRefusalStep =
   | 'idempotency'
   | 'entry_closed'
   | 'revision'
+  /** The vault key is not held. */
   | 'key'
   | 'corrupt'
+  /** The put intent was not written. */
   | 'intent';
 
 export interface VaultPutHooks {
+  /** Qualification binding admission, including same-key retries. */
   readonly migrationAdmission?: (family: string, key: string) => void;
+  /** Internal inert seam: attach authenticated provenance to the minted intent. */
   readonly migrationIntent?: (
     draft: VaultIntentDraft,
   ) => VaultMigrationUpdate | undefined;
+  /** Test seam: awaited at each put's hold point, after its intent is durable. */
   readonly holdPut?: (sequence: number) => Promise<void>;
+  /** Observes every refused put; it cannot change the outcome. */
   readonly onPutRefused?: (
     refusal: VaultWriteRefusal<VaultPutRefusalStep>,
   ) => void;
@@ -75,19 +89,27 @@ interface VaultPutPathOptions extends VaultPutHooks, VaultDeleteHooks {
   readonly holder: VaultKeyHolder;
   readonly store: VaultStore;
   readonly clock: () => Date;
+  /** The cached tag check of an entry's committed revision. */
   readonly isCorrupt: (entry: VaultViewEntry, keys: VaultSubkeys) => boolean;
-  readonly readCommitted: (entry: VaultViewEntry) => Promise<VaultReadOutcome>;
+  /** A delete's custody record fence (CF-0b). */
   readonly custodyIntent?: (
     draft: VaultIntentDraft,
   ) => VaultMigrationUpdate | undefined;
+  /**
+   * Run in each entry commit's transaction (CF-0b): false refuses a put the
+   * family's custody record no longer names, such as a retried older intent.
+   */
   readonly custodyCommit?: (
     intent: VaultStoredIntent,
     revision: number,
   ) => boolean;
 }
 
+/** A validated snapshot; `material` is the put's own copy, zeroed when it ends. */
 interface PutInput {
+  /** Null for a replace. */
   readonly family: string | null;
+  /** Null for a create. */
   readonly ref: VaultSecretRef | null;
   readonly expectedRevision: number | null;
   readonly label: string;
@@ -103,18 +125,23 @@ type Retained =
   | { readonly kind: 'outcome_unknown' }
   | { readonly kind: 'superseded' };
 
+/** An accepted put key and the outcome it replays. */
 interface PutReceipt {
   readonly family: string;
   readonly idempotencyKey: string;
   readonly entryId: string;
   readonly expectedRevision: number | null;
   readonly mac: Uint8Array;
+  /** Null when the intent write itself is uncertain. */
   readonly sequence: number | null;
+  /** Set once an accepted delete owns the entry. */
   superseded: boolean;
+  /** The first delete that superseded it; null when the records show it. */
   supersededBy: { readonly sequence: number | null } | null;
   outcome: Retained;
 }
 
+/** Reads each request field once; anything outside its bounds is a TypeError. */
 function snapshotPut(request: VaultPutRequest): PutInput {
   const { idempotencyKey, material, ...params } = request;
   if (
@@ -160,19 +187,23 @@ function toTypeError(error: unknown): TypeError {
 }
 
 interface VaultWritePath {
-  writer(family: string): VaultFamilyRecoveryWriter;
+  writer(family: string): VaultFamilyWriter;
   reconcile(): void;
   forgetRetiredImport(family: string, idempotencyKey: string): void;
 }
 
+/** Mints each family's writer: put here, delete through the delete path. */
 export function createVaultWritePath(
   options: VaultPutPathOptions,
 ): VaultWritePath {
   const { view, holder, store, clock, isCorrupt } = options;
   const { vaultId, entries, deleted } = view;
   const hold = options.holdPut ?? ((): Promise<void> => Promise.resolve());
+  /** By family and key; put and delete share each family's keys. */
   const receipts = new Map<string, PutReceipt>();
+  /** The put that holds each entry closed in this process. */
   const closedBy = new Map<string, PutReceipt>();
+  /** Every entry ID the store has seen, so a minted ID is never reissued. */
   const issued = new Set<string>(Array.from(entries.keys()));
   deleted.forEach((entryId) => issued.add(entryId));
 
@@ -180,6 +211,9 @@ export function createVaultWritePath(
     return JSON.stringify([family, idempotencyKey]);
   }
 
+  // A pending put that the reopened store holds did not commit: it retains
+  // `unavailable`, unless a delete was accepted after it. So does a commit
+  // that landed while a delete superseded it (unit E).
   const deleteTargets = new Set(deleted);
   for (const intent of view.intents)
     if (intent.kind === 'delete') deleteTargets.add(intent.entryId);
@@ -209,6 +243,8 @@ export function createVaultWritePath(
     });
   }
 
+  // A create's uncertain commit that landed is at the revision its delete
+  // expected, so a restart replays it `committed`: it stays unknown here.
   function staysUnknown(
     receipt: PutReceipt,
     kind: Retained['kind'] | VaultPutOutcome['kind'],
@@ -239,14 +275,25 @@ export function createVaultWritePath(
     },
   });
 
+  /**
+   * Reopens a faulted store before a new intent is written, so one uncertain
+   * write does not refuse every later write in the process, then writes each
+   * delete intent an uncertain write lost. Promoting what that write left is
+   * `reconcile`'s.
+   */
   function recover(): void {
     if (store.state === 'faulted') store.reopen();
     if (store.state !== 'open') return;
     try {
       deletes.recordUnrecorded();
-    } catch {}
+    } catch {
+      // A malformed row leaves each lost intent for the next attempt.
+    }
   }
 
+  // Final only once its own intent and the delete that superseded it are
+  // durable, so a restart cannot revive it; until then nothing knows. A lost
+  // put intent is never written again, so its put stays unknown.
   function reportSuperseded(receipt: PutReceipt): VaultPutOutcome {
     recover();
     const by = receipt.supersededBy;
@@ -258,6 +305,7 @@ export function createVaultWritePath(
     };
   }
 
+  /** Commits an applied uncertain put; anything else keeps its outcome. */
   function promote(receipt: PutReceipt): void {
     const intent = store.findIntent(receipt.family, receipt.idempotencyKey);
     const revision = intent?.outcomeRevision ?? null;
@@ -273,6 +321,12 @@ export function createVaultWritePath(
     receipt.outcome = { kind: 'committed', revision };
   }
 
+  /**
+   * Forgets a put whose copy-slot import a newer generation retired. Its
+   * intent is gone, so it can never land: the receipt goes, a create's
+   * placeholder goes, and a replace's entry shows its committed row again,
+   * whether this process or a restart's replay closed it.
+   */
   function forgetRetiredImport(family: string, idempotencyKey: string): void {
     const key = receiptKey(family, idempotencyKey);
     const receipt = receipts.get(key);
@@ -302,8 +356,10 @@ export function createVaultWritePath(
     else entries.set(entryId, committedEntry(vaultId, row));
   }
 
+  /** Retention without a restart; receipts are untouched, so keys replay. */
   function expireTombstones(): void {
     const expired = pruneExpiredTombstones(store, clock());
+    // An uncertain prune faults the store; reopening shows what it removed.
     recover();
     if (store.state !== 'open') return;
     for (const entryId of expired) {
@@ -313,12 +369,20 @@ export function createVaultWritePath(
     }
   }
 
+  /**
+   * Trusted in-process reconciliation (unit E): reopens a faulted store,
+   * promotes each uncertain write that landed and nothing superseded, then
+   * prunes expired tombstones. One that did not land stays `outcome_unknown`
+   * and closed until a restart.
+   */
   function reconcile(): void {
     recover();
     if (store.state !== 'open') return;
     receipts.forEach((receipt) => {
       if (receipt.outcome.kind === 'outcome_unknown' && !receipt.superseded)
         promote(receipt);
+      // Catches a retire whose journal write was uncertain, so its hook never
+      // ran; a lost intent (no sequence) stays closed until a restart.
       if (receipt.sequence !== null)
         forgetRetiredImport(receipt.family, receipt.idempotencyKey);
     });
@@ -359,6 +423,8 @@ export function createVaultWritePath(
     );
   }
 
+  // A put pending, in flight or uncertain, or any delete, holds its entry
+  // closed; only an unavailable put lets another through.
   function isClosed(entry: VaultViewEntry): boolean {
     if (entry.closure === 'delete_pending') return true;
     if (entry.closure !== 'put_pending') return false;
@@ -397,6 +463,7 @@ export function createVaultWritePath(
     };
   }
 
+  // The non-secret fields the intent stores; the MAC covers the rest.
   function sameTarget(receipt: PutReceipt, input: PutInput): boolean {
     if (input.ref === null) return receipt.expectedRevision === null;
     return (
@@ -406,6 +473,7 @@ export function createVaultWritePath(
     );
   }
 
+  /** Closes admission synchronously, before the intent is written. */
   function close(
     family: string,
     input: PutInput,
@@ -477,6 +545,8 @@ export function createVaultWritePath(
     if (written.kind !== 'written')
       return vaultStoreUnavailableOutcome(ref, written);
     const next = committedEntry(vaultId, written.value);
+    // An accepted delete superseded this put already, so a delete closure here
+    // is one that failed closed; the commit does not reopen it.
     if (entries.get(entryId)?.closure === 'delete_pending')
       next.closure = 'delete_pending';
     entries.set(entryId, next);
@@ -484,6 +554,7 @@ export function createVaultWritePath(
     return { kind: 'committed', pin: { ref, revision } };
   }
 
+  /** The hold point, then seal and commit, unless a delete superseded it. */
   async function commit(
     family: string,
     receipt: PutReceipt,
@@ -529,6 +600,7 @@ export function createVaultWritePath(
     closedBy.set(receipt.entryId, receipt);
     const settled = commit(family, receipt, sequence, revision, input).then(
       (result) => {
+        // Once a delete is accepted, even mid-settlement, only a commit stands.
         const outcome: VaultPutOutcome =
           receipt.superseded &&
           result.kind !== 'committed' &&
@@ -545,6 +617,7 @@ export function createVaultWritePath(
     return settled.then((outcome) => structuredClone(outcome));
   }
 
+  /** A same-key put: join, replay, or re-attempt a retained `unavailable`. */
   function replay(
     family: string,
     receipt: PutReceipt,
@@ -556,6 +629,8 @@ export function createVaultWritePath(
     const keys = holder.keys();
     const { outcome } = receipt;
     if (keys === null) {
+      // No receipt can be checked: a retry of a put in flight decides once it
+      // settles. An outcome without a pin grants nothing.
       if (outcome.kind === 'in_flight')
         return outcome.settled.then(() => replay(family, receipt, input));
       if (outcome.kind === 'committed')
@@ -575,6 +650,7 @@ export function createVaultWritePath(
       zeroBytes(input.material);
       return Promise.resolve(retainedOutcome(receipt, outcome));
     }
+    // The re-attempt reuses its durable intent, so it is never closure_unrecorded.
     const entry = entries.get(receipt.entryId);
     if (entry === undefined || isClosed(entry))
       return notAccepted('entry_closed', input, null, {
@@ -596,6 +672,7 @@ export function createVaultWritePath(
     return run(family, receipt, receipt.sequence, revision, input);
   }
 
+  /** A put under a key this family never accepted. */
   function accept(
     family: string,
     input: PutInput,
@@ -673,6 +750,7 @@ export function createVaultWritePath(
     };
     receipts.set(receiptKey(family, input.idempotencyKey), receipt);
     if (receipt.sequence === null) {
+      // The intent may have landed: the entry stays closed, as if committed.
       closedBy.set(entryId, receipt);
       zeroBytes(input.material);
       return Promise.resolve({ kind: 'outcome_unknown', ref: refOf(entryId) });
@@ -701,6 +779,7 @@ export function createVaultWritePath(
     }
   }
 
+  /** The checks before acceptance, in the contract's reporting order. */
   function route(family: string, input: PutInput): Promise<VaultPutOutcome> {
     const found = input.ref === null ? null : find(input.ref);
     const entry = found !== null && 'closure' in found ? found : null;
@@ -724,93 +803,8 @@ export function createVaultWritePath(
     return accept(family, input, entry);
   }
 
-  const UNCONFIRMED = Object.freeze({ kind: 'unconfirmed' } as const);
-
-  function pendingPut(
-    family: string,
-    ref: VaultSecretRef,
-  ):
-    | { readonly entry: VaultViewEntry; readonly intent: VaultStoredIntent }
-    | Exclude<VaultLastCommittedRead, { kind: 'available' | 'empty' }> {
-    const found = find(ref);
-    if (!('closure' in found)) return found;
-    if (found.family !== family)
-      return { kind: 'refused', reason: 'managed_family' };
-    if (found.closure === 'open') return { kind: 'open' };
-    if (found.closure !== 'put_pending' || isClosed(found)) return UNCONFIRMED;
-    let all: readonly VaultStoredIntent[];
-    try {
-      recover();
-      all = store.listIntents();
-    } catch {
-      return UNCONFIRMED;
-    }
-    if (isVaultEntryBehindItsIntents(found.entryId, found.record, all))
-      return UNCONFIRMED;
-    const intents = all.filter(
-      (stored) =>
-        stored.state === 'pending' && stored.entryId === found.entryId,
-    );
-    const newest = intents.reduce<VaultStoredIntent | null>(
-      (latest, stored) =>
-        latest === null || stored.sequence > latest.sequence ? stored : latest,
-      null,
-    );
-    if (
-      newest === null ||
-      newest.kind !== 'put' ||
-      newest.family !== family ||
-      intents.some((stored) => stored.kind === 'delete')
-    )
-      return UNCONFIRMED;
-    const receipt = receipts.get(receiptKey(family, newest.idempotencyKey));
-    if (
-      receipt === undefined ||
-      receipt.superseded ||
-      receipt.outcome.kind !== 'unavailable' ||
-      receipt.sequence !== newest.sequence
-    )
-      return UNCONFIRMED;
-    const committed = found.record?.revision ?? null;
-    const expected =
-      committed === null
-        ? newest.expectedRevision === null ||
-          newest.expectedRevision === found.revision
-        : newest.expectedRevision === committed && found.revision === committed;
-    return expected ? { entry: found, intent: newest } : UNCONFIRMED;
-  }
-
-  async function readLastCommitted(
-    family: string,
-    ref: VaultSecretRef,
-  ): Promise<VaultLastCommittedRead> {
-    const before = pendingPut(family, ref);
-    if (!('entry' in before)) return before;
-    const pendingIntent = before.intent.idempotencyKey;
-    if (before.entry.record === null)
-      return { kind: 'empty', ref: refOf(before.entry.entryId), pendingIntent };
-    const read = await options.readCommitted(before.entry);
-    if (read.kind !== 'available')
-      return read.kind === 'blocked' ? read : UNCONFIRMED;
-    const after = pendingPut(family, ref);
-    if (
-      !('entry' in after) ||
-      after.intent.idempotencyKey !== pendingIntent ||
-      after.entry.record?.revision !== read.pin.revision
-    ) {
-      zeroBytes(read.material);
-      return UNCONFIRMED;
-    }
-    return {
-      kind: 'available',
-      pin: read.pin,
-      material: read.material,
-      pendingIntent,
-    };
-  }
-
   return {
-    writer(family: string): VaultFamilyRecoveryWriter {
+    writer(family: string): VaultFamilyWriter {
       VaultFamilySchema.parse(family);
       return Object.freeze({
         family,
@@ -818,8 +812,6 @@ export function createVaultWritePath(
           put(family, request),
         delete: (request: VaultDeleteRequest) =>
           deletes.delete(family, request),
-        readLastCommitted: (ref: VaultSecretRef) =>
-          readLastCommitted(family, ref),
       });
     },
     reconcile,

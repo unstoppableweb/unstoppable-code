@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, type JSX, type ReactNode } from 'react';
+import { useEffect, type JSX, type ReactNode } from 'react';
 import type { SlackInterestAgent } from '@canopy/protocol/remote-control/slack-interest-terms';
 import type {
   BotsSnapshot,
@@ -14,10 +14,7 @@ import {
 } from '@canopy/app-state/bots';
 import { useOrchestratorSettingsDraft } from '@canopy/app-state';
 import {
-  BotGlyph,
   Button,
-  FactList,
-  Fact,
   ConfirmDialog,
   ErrorState,
   Notice,
@@ -39,12 +36,12 @@ import {
   BOT_SETTINGS_COPY,
   BOT_SETTINGS_FAILURE_COPY,
   BOT_SHARE_COPY,
-  NEW_BOT_COPY,
 } from './bots-copy';
 
 const PREFIX = 'bot-settings';
 const DEFAULT_DAYS = 7;
 
+/** Why a Bot settings Save failed, as one sentence. */
 export function botSettingsFailureCopy(reason: BotsWriteFailureReason): string {
   switch (reason) {
     case 'name_conflict':
@@ -59,12 +56,17 @@ export function botSettingsFailureCopy(reason: BotsWriteFailureReason): string {
   }
 }
 
+/**
+ * Why a Bot's plugins weren't saved, as one sentence. Plugins save on their
+ * own as soon as they change, so an unreadable settings file names only them.
+ */
 export function botPluginsFailureCopy(reason: BotsWriteFailureReason): string {
   return reason === 'settings_unreadable'
     ? BOT_SETTINGS_FAILURE_COPY.pluginsUnreadable
     : BOT_SETTINGS_FAILURE_COPY.fallback;
 }
 
+/** A failed plugins save, shown under the Bot's plugin picker. */
 export function BotPluginsSaveFailure({
   reason,
 }: {
@@ -84,29 +86,68 @@ export function BotPluginsSaveFailure({
 
 export interface BotSettingsDialogProps {
   readonly dialog: BotSettingsDialogControls;
+  /** The tab the settings open on; the first tab when absent. */
   readonly initialTab?: OrchestratorSettingsTab;
+  /**
+   * The Bot's instructions and chat retention, where the host can read and
+   * save them. Absent, Bot settings show the Bot's identity read-only.
+   */
   readonly settingsClient?: OrchestratorSettingsDraftClient;
+  /** Projects the person can pin the Bot to. */
   readonly projects: readonly BotIdentityProject[];
+  /**
+   * CAN-10683: names the Bot's pins outside its scope, which changing its
+   * pins drops. Absent, nothing.
+   */
   readonly pinsNote?: string;
-  readonly mode?: ReactNode;
+  /** The host's plugin picker for this Bot, under the identity fields. */
   readonly plugins?: ReactNode;
-  readonly savedRules?: ReactNode;
+  /** CAN-10682: a notice above the identity fields (a paused Bot's Resume). */
   readonly notice?: ReactNode;
+  /**
+   * CAN-10216: the Bot's Triggers tab, given its Slack settings as the first
+   * tab (CAN-10305). Absent, Triggers holds only Slack, while Slack shows.
+   */
   readonly triggers?: (slack: ReactNode | null) => ReactNode;
+  /**
+   * CAN-10513: the Bot's schedules, shown first in Triggers (CAN-10653: no
+   * Schedules tab). Absent, none.
+   */
   readonly schedules?: () => ReactNode;
+  /**
+   * CAN-9525: the host stops the Bot's share as part of Delete. Absent
+   * where the host can't share Bots.
+   */
   readonly deleteStopSharing?: BotDeleteStopSharing;
+  /** The host's avatar generation (CAN-9946); absent, no Generate tab. */
   readonly generateAvatar?: BotAvatarGenerator;
   readonly onClose: () => void;
 }
 
+/**
+ * A shared Bot's Delete (CAN-9525): the confirm says the share stops too,
+ * with no opt-out. The host stops the share first; if that fails, nothing
+ * is deleted and `error` says why.
+ */
 export interface BotDeleteStopSharing {
+  /** The share state is still being read: Delete waits. */
   readonly reading: boolean;
+  /**
+   * `shared`: the confirm says the share stops too. `unknown`: the read
+   * failed, so it says Delete also stops any sharing.
+   */
   readonly offer: 'shared' | 'unknown' | null;
+  /** The host is getting ready, before the delete itself starts. */
   readonly stopping: boolean;
   readonly error: string | null;
+  /**
+   * The share couldn't be read or confirmed gone, so nothing was stopped:
+   * Delete anyway forgets the share on this computer and deletes.
+   */
   readonly forgetOffered?: boolean;
 }
 
+/** The Bot whose Slack interest terms its Slack tab lists (CAN-9847). */
 function botSlackAgent(
   dialog: BotSettingsDialogControls,
 ): SlackInterestAgent | undefined {
@@ -133,7 +174,6 @@ function IdentityFields({
   const show = dialog.showValidation;
   return (
     <BotIdentityFields
-      layout="profile"
       name={draft.name}
       description={draft.description}
       glyph={draft.glyph}
@@ -158,41 +198,6 @@ function IdentityFields({
   );
 }
 
-function ReadOnlyProfile({
-  dialog,
-  projects,
-}: Pick<BotSettingsDialogProps, 'dialog' | 'projects'>): JSX.Element | null {
-  const { bot } = dialog;
-  if (!bot) return null;
-  const pinned = projects.filter((project) =>
-    bot.pins.some((pin) => pin.projectId === project.id),
-  );
-  return (
-    <Stack gap="item">
-      <div className="flex min-w-0 flex-col items-center gap-2 text-center">
-        <BotGlyph value={bot.glyph} size="lg" />
-        <div className={`w-full break-words ${REPLAY_MASK_CLASS}`}>
-          <p className="text-m font-medium fg-primary">{bot.name}</p>
-          {bot.description && (
-            <p className="text-xs text-pretty fg-secondary">
-              {bot.description}
-            </p>
-          )}
-        </div>
-      </div>
-      {pinned.length > 0 && (
-        <FactList size="s" labelTone="tertiary">
-          <Fact label={NEW_BOT_COPY.pins}>
-            <span className={REPLAY_MASK_CLASS}>
-              {pinned.map((project) => project.name).join(', ')}
-            </span>
-          </Fact>
-        </FactList>
-      )}
-    </Stack>
-  );
-}
-
 function DeleteSection({
   dialog,
   stopSharing,
@@ -204,6 +209,9 @@ function DeleteSection({
   if (bot === null || !dialog.deletable) return null;
   const deleting =
     dialog.deletePhase === 'deleting' || stopSharing?.stopping === true;
+  // The latest attempt's result only: every Delete clears the earlier share
+  // error, so one shown is this attempt's, in the share dialog's words. As
+  // in the Archive confirmation.
   const failure =
     stopSharing?.error ??
     (dialog.deleteFailure === null
@@ -255,6 +263,7 @@ function DeleteSection({
           dataTestId={`${PREFIX}-delete-dialog`}
           confirmTestId={`${PREFIX}-delete-confirm`}
           cancelTestId={`${PREFIX}-delete-cancel`}
+          // Main logs the failed delete; the sentence is the person's answer.
           errorMessage={failure}
           errorRecordingDisabled
         >
@@ -286,25 +295,26 @@ function SaveFailure({
 }): JSX.Element | null {
   if (reason === null) return null;
   return (
-    <Notice
-      intent="attention"
-      announcement="assertive"
-      title={BOT_SETTINGS_COPY.saveFailedTitle}
-      data-testid={`${PREFIX}-save-failure`}
-    >
-      {botSettingsFailureCopy(reason)}
-    </Notice>
+    <div className="px-5 pb-3">
+      <Notice
+        intent="attention"
+        announcement="assertive"
+        title={BOT_SETTINGS_COPY.saveFailedTitle}
+        data-testid={`${PREFIX}-save-failure`}
+      >
+        {botSettingsFailureCopy(reason)}
+      </Notice>
+    </div>
   );
 }
 
+/** The editable dialog: identity, plugins, instructions, retention, Delete. */
 function EditableBotSettings({
   dialog,
   settingsClient,
   projects,
   pinsNote,
-  mode,
   plugins,
-  savedRules,
   notice,
   triggers,
   schedules,
@@ -317,23 +327,26 @@ function EditableBotSettings({
   readonly settingsClient: OrchestratorSettingsDraftClient;
   readonly title: string;
 }): JSX.Element {
+  // A refusal the host can name (an unreadable settings file) says why;
+  // every other failed save reads as not saved.
   const draft = useOrchestratorSettingsDraft(
     settingsClient,
     (error: unknown): BotsWriteFailureReason =>
       error instanceof BotsWriteRefusedError ? error.reason : 'storage_failed',
   );
   const slackAgent = botSlackAgent(dialog);
-  const formId = useId();
   const busy = dialog.saving || draft.saving;
+  const failed = dialog.failure !== null || draft.saveError !== null;
+  const dirty = dialog.dirty || draft.isDirty;
   return (
     <OrchestratorSettingsModal
       onClose={onClose}
-      onSheetClose={draft.clearSaveError}
-      title={BOT_SETTINGS_COPY.settings}
-      placement="top"
+      title={title}
       {...(initialTab === undefined ? {} : { initialTab })}
+      defaultsLabel={BOT_SETTINGS_COPY.generalTab}
       testIdPrefix={PREFIX}
       slackAgent={slackAgent}
+      // A custom Bot's Slack settings sit in Triggers (CAN-10305).
       slackPlacement="triggers"
       {...(triggers === undefined ? {} : { triggers })}
       {...(schedules === undefined ? {} : { schedules })}
@@ -341,57 +354,17 @@ function EditableBotSettings({
       defaults={
         <Stack gap="item">
           {notice}
-          <form
-            id={formId}
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (dialog.dirty && !busy) void dialog.save();
-            }}
-          >
-            <Stack gap="group">
-              <IdentityFields
-                dialog={dialog}
-                projects={projects}
-                {...(pinsNote === undefined ? {} : { pinsNote })}
-                disabled={busy}
-                generateAvatar={generateAvatar}
-              />
-              <SaveFailure reason={dialog.failure} />
-            </Stack>
-          </form>
-          {mode}
-          {savedRules}
+          <IdentityFields
+            dialog={dialog}
+            projects={projects}
+            {...(pinsNote === undefined ? {} : { pinsNote })}
+            disabled={busy}
+            generateAvatar={generateAvatar}
+          />
+          {plugins}
         </Stack>
       }
-      defaultsFooter={
-        (dialog.dirty || dialog.saving) && (
-          <>
-            <Button
-              variant="secondary"
-              size="compact"
-              disabled={busy}
-              onClick={dialog.discardChanges}
-              data-testid={`${PREFIX}-profile-cancel`}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="submit"
-              form={formId}
-              variant="primary"
-              size="compact"
-              loading={dialog.saving}
-              loadingLabel="Saving…"
-              disabled={!dialog.dirty || draft.saving}
-              data-testid={`${PREFIX}-profile-save`}
-            >
-              Save
-            </Button>
-          </>
-        )
-      }
       instructions={draft.instructions}
-      savedInstructions={draft.savedInstructions}
       onInstructionsChange={draft.setInstructions}
       instructionsLoading={draft.instructionsLoading}
       instructionsError={
@@ -413,29 +386,39 @@ function EditableBotSettings({
       onAutoArchiveEnabledChange={draft.setAutoArchiveEnabled}
       autoArchiveDays={draft.autoArchiveDays}
       onAutoArchiveDaysChange={draft.setAutoArchiveDays}
-      advancedSettings={plugins}
       advancedExtra={
         <>
           <DeleteSection dialog={dialog} stopSharing={deleteStopSharing} />
         </>
       }
-      showSave={draft.isDirty || draft.saveError !== null}
-      saveDisabled={draft.saving || !draft.isDirty}
+      showSave={dirty || failed}
+      saveDisabled={busy || !dirty}
       saving={busy}
       onSave={(): void => {
-        void draft.save();
+        void dialog.save().then((saved) => {
+          if (saved && draft.isDirty) return draft.save();
+          return undefined;
+        });
       }}
       error={
-        draft.saveError !== null && (
-          <div className="px-5 pb-3">
-            <SaveFailure reason={draft.saveError} />
-          </div>
-        )
+        <>
+          <SaveFailure reason={dialog.failure} />
+          <SaveFailure reason={draft.saveError} />
+        </>
       }
     />
   );
 }
 
+/**
+ * A custom Bot's settings (BOTS-26): the Orchestrator's settings dialog,
+ * generalized and titled with the Bot's name. Where the host has the
+ * person's edit route, the General tab edits the Bot's avatar, name,
+ * description and pinned projects, beside the host's plugin picker;
+ * Instructions and Advanced (chat retention, Delete) follow. Elsewhere the
+ * dialog shows the Bot's identity read-only and says where to change it.
+ * The dialog closes when the Bot is deleted, archived or gone.
+ */
 export function BotSettingsDialog(
   props: BotSettingsDialogProps,
 ): JSX.Element | null {
@@ -458,8 +441,12 @@ export function BotSettingsDialog(
   return (
     <OrchestratorSettingsModal
       onClose={onClose}
-      title={BOT_SETTINGS_COPY.settings}
-      readOnly
+      title={title}
+      // Read-only identity; the Slack tab still lists and removes the Bot's
+      // terms, a removal the computer serves to this controller (CAN-9847).
+      // With the Bot's read-only triggers (CAN-10466), Slack sits in
+      // Triggers, as on desktop (CAN-10305).
+      // Its read-only schedules (CAN-10513) open Triggers (CAN-10653).
       sections={[
         'defaults',
         'slack',
@@ -470,23 +457,23 @@ export function BotSettingsDialog(
       slackPlacement={triggers === undefined ? 'tab' : 'triggers'}
       {...(triggers === undefined ? {} : { triggers })}
       {...(schedules === undefined ? {} : { schedules })}
+      defaultsLabel={BOT_SETTINGS_COPY.generalTab}
       testIdPrefix={PREFIX}
       slackAgent={botSlackAgent(dialog)}
       formLayout="stack"
       defaults={
-        <Stack gap="group">
-          <ReadOnlyProfile dialog={dialog} projects={projects} />
-          {props.mode}
-          <p
+        <Stack gap="item">
+          <Notice
+            intent="neutral"
+            title={BOT_SETTINGS_COPY.readOnlyTitle}
             data-testid={`${PREFIX}-read-only`}
-            className="text-xs text-pretty fg-secondary"
           >
             {BOT_SETTINGS_COPY.readOnlyBody}
-          </p>
+          </Notice>
+          <IdentityFields dialog={dialog} projects={projects} disabled />
         </Stack>
       }
       instructions=""
-      savedInstructions=""
       onInstructionsChange={(): void => undefined}
       instructionsPlaceholder=""
       retentionDays={DEFAULT_DAYS}
@@ -506,18 +493,27 @@ export function BotSettingsDialog(
 export interface ReadOnlyBotSettingsDialogProps {
   readonly snapshot: BotsSnapshot;
   readonly botId: string;
+  /** Projects the Bot may be pinned to, to name its pins. */
   readonly projects: readonly BotIdentityProject[];
-  readonly mode?: ReactNode;
+  /**
+   * The Bot's read-only Triggers tab (CAN-10466), given its Slack settings
+   * as the first sub-tab. Absent, Slack keeps its own tab.
+   */
   readonly triggers?: (slack: ReactNode | null) => ReactNode;
+  /** The Bot's read-only Schedules tab (CAN-10513); absent, none. */
   readonly schedules?: () => ReactNode;
   readonly onClose: () => void;
 }
 
+/**
+ * A custom Bot's settings where the host has no person-scoped route to
+ * change them (Remote Control and cloud on the web): the Bot's identity from
+ * the registry read, and its triggers where the host reads them, read-only.
+ */
 export function ReadOnlyBotSettingsDialog({
   snapshot,
   botId,
   projects,
-  mode,
   triggers,
   schedules,
   onClose,
@@ -527,7 +523,6 @@ export function ReadOnlyBotSettingsDialog({
     <BotSettingsDialog
       dialog={dialog}
       projects={projects}
-      mode={mode}
       {...(triggers === undefined ? {} : { triggers })}
       {...(schedules === undefined ? {} : { schedules })}
       onClose={onClose}

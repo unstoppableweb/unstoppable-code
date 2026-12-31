@@ -17,10 +17,10 @@ export {
 export {
   classifyMcpAuthFailure,
   type McpAuthFailureInput,
-} from '@canopy/protocol/auth-recovery';
+} from './mcp-auth-classifier';
 export {
   classifyGitHubIntegrationAuthFailure,
   GITHUB_INTEGRATION_DEPENDENCY_ID,
   GITHUB_NOT_AUTHENTICATED_CODE,
   type GitHubIntegrationAuthFailureInput,
-} from '@canopy/protocol/auth-recovery';
+} from './integration-auth-classifier';

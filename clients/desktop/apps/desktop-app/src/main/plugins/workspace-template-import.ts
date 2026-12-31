@@ -35,27 +35,65 @@ import {
   type McpServerStatusLookups,
 } from '../mcp/connection-status';
 import type { PipelinePackageEnvironmentRequirement } from '@canopy/protocol/pipelines';
+import type { McpServerStatusEntry } from '@canopy/execution-engine/types/mcp-servers';
+
+export interface WorkspaceTemplateImportDependencies {
+  prepareRefs(refs: readonly PinnedShareablePluginRef[]): Promise<unknown>;
+  matchRefs: typeof matchSharedImportRefs;
+  writeCustomSkill(input: { skillName: string; rawSkill: string }):
+    | {
+        skillName: string;
+      }
+    | Promise<{
+        skillName: string;
+      }>;
+}
 
 export interface ResolvedDesktopWorkspaceTemplate {
   selections: ChatTabPluginSelections;
   unresolvedRefs: string[];
 }
 
-export async function installDesktopWorkspaceTemplateCapabilityPackages(input: {
-  projectId: string;
-  externalId: string;
-  contentHash: string;
-  package?: PipelinePackageSummary;
-  skillPackages?: Array<{
-    clientKey: string;
-    package: PipelinePackageSummary;
-  }>;
-}): Promise<{
+interface TemplatePackageInstallDependencies {
+  getPackage: typeof getPublicBlueprintPackage;
+  getBlob: typeof getPublicBlueprintPackageBlob;
+  installPackage: typeof installSubjectCapabilityPackage;
+  getMcpByCatalogId(catalogId: string): Promise<McpServerStatusEntry | null>;
+  getMcpByName(name: string): Promise<McpServerStatusEntry | null>;
+}
+
+function defaultTemplatePackageInstallDependencies(): TemplatePackageInstallDependencies {
+  // One device index for the whole batch, read only once a package names an
+  // MCP server.
+  let lookups: McpServerStatusLookups | undefined;
+  const mcp = (): McpServerStatusLookups =>
+    (lookups ??= mcpServerStatusLookups());
+  return {
+    getPackage: getPublicBlueprintPackage,
+    getBlob: getPublicBlueprintPackageBlob,
+    installPackage: installSubjectCapabilityPackage,
+    getMcpByCatalogId: (catalogId) => mcp().byCatalogId(catalogId),
+    getMcpByName: (name) => mcp().byName(name),
+  };
+}
+
+export async function installDesktopWorkspaceTemplateCapabilityPackages(
+  input: {
+    projectId: string;
+    externalId: string;
+    contentHash: string;
+    package?: PipelinePackageSummary;
+    skillPackages?: Array<{
+      clientKey: string;
+      package: PipelinePackageSummary;
+    }>;
+  },
+  dependencies: TemplatePackageInstallDependencies = defaultTemplatePackageInstallDependencies(),
+): Promise<{
   skillRefs: Array<{ sourceId: string; skillName: string }>;
   mcpServerRefs: Array<{ serverId: string; configId: string }>;
   unmetRequirements: PipelinePackageEnvironmentRequirement[];
 }> {
-  let lookups: McpServerStatusLookups | undefined;
   const packages = [
     ...(input.package ? [{ package: input.package }] : []),
     ...(input.skillPackages ?? []),
@@ -71,17 +109,17 @@ export async function installDesktopWorkspaceTemplateCapabilityPackages(input: {
   >();
   for (const item of packages) {
     const clientKey = 'clientKey' in item ? item.clientKey : undefined;
-    const download = await getPublicBlueprintPackage(
+    const download = await dependencies.getPackage(
       input.externalId,
       item.package.digest,
       clientKey,
     );
+    // Before this package's install, so a refused read writes nothing for it.
     for (const requirement of download.manifest.environmentRequirements) {
       if (requirement.kind !== 'mcp') continue;
-      lookups ??= mcpServerStatusLookups();
       const status =
-        (await lookups.byCatalogId(requirement.displayName)) ??
-        (await lookups.byName(requirement.displayName));
+        (await dependencies.getMcpByCatalogId(requirement.displayName)) ??
+        (await dependencies.getMcpByName(requirement.displayName));
       const config = status?.configs[0];
       if (!status || !config) {
         unmetRequirements.set(requirement.id, requirement);
@@ -92,7 +130,7 @@ export async function installDesktopWorkspaceTemplateCapabilityPackages(input: {
         configId: config.configId,
       });
     }
-    const result = await installSubjectCapabilityPackage({
+    const result = await dependencies.installPackage({
       owner: { kind: 'blueprint', localId: input.projectId },
       originExternalId: input.externalId,
       packageRef: {
@@ -101,7 +139,7 @@ export async function installDesktopWorkspaceTemplateCapabilityPackages(input: {
       },
       download,
       fetchBlob: (sha256) =>
-        getPublicBlueprintPackageBlob(
+        dependencies.getBlob(
           input.externalId,
           item.package.digest,
           sha256,
@@ -125,13 +163,16 @@ export async function installDesktopWorkspaceTemplateCapabilityPackages(input: {
 
 export async function resolveDesktopWorkspaceTemplate(
   document: SharedWorkspaceTemplateDocument,
+  dependencies: WorkspaceTemplateImportDependencies = defaultWorkspaceTemplateImportDependencies,
 ): Promise<ResolvedDesktopWorkspaceTemplate> {
   const refs = new Map(
     document.plugins.map((ref) => [getShareablePluginRefKey(ref), ref]),
   );
   const uniqueRefs = Array.from(refs.values());
-  await prepareSharedImportRefs(uniqueRefs);
-  const matches = await matchSharedImportRefs(uniqueRefs, {
+  await dependencies.prepareRefs(uniqueRefs);
+  // CAN-10044 rule W5 (slice 4a P1): a pinned plugin is matched only to a
+  // copy here, never from the listing.
+  const matches = await dependencies.matchRefs(uniqueRefs, {
     pinnedKeys: pinnedRefKeys(uniqueRefs),
   });
   const skillRefs = new Map<string, { sourceId: string; skillName: string }>();
@@ -158,7 +199,7 @@ export async function resolveDesktopWorkspaceTemplate(
   const customSkills = new Map<string, string>();
   for (const customSkill of document.customSkills) {
     if (customSkills.has(customSkill.clientKey)) continue;
-    const written = await writeRawSkill({
+    const written = await dependencies.writeCustomSkill({
       skillName: customSkill.name,
       rawSkill: customSkill.rawSkill,
     });
@@ -179,6 +220,7 @@ export async function resolveDesktopWorkspaceTemplate(
   };
 }
 
+/** The installers, narrowed to what this reads. */
 interface WorkspaceTemplateRefPreparationDependencies {
   addMarketplace(repo: string): Promise<{
     readonly success: boolean;
@@ -193,6 +235,7 @@ interface WorkspaceTemplateRefPreparationDependencies {
       };
     };
   }>;
+  /** `revision`: the commit a shared Bot pinned (CAN-9546), or none. */
   installPlugin(
     marketplaceId: string,
     pluginName: string,
@@ -203,6 +246,7 @@ interface WorkspaceTemplateRefPreparationDependencies {
   recordShared: typeof recordSharedPluginRefs;
 }
 
+/** Why a shared ref did not install. Fixed codes, never remote text. */
 export type SharedRefInstallFailure =
   | 'occupied'
   | 'not_found'
@@ -212,6 +256,7 @@ export type SharedRefInstallFailure =
   | 'unsupported_source'
   | 'revision_unavailable';
 
+/** What one shared ref's install came to (CAN-9774, Rule O1). */
 export type SharedRefInstallOutcome =
   | { readonly key: string; readonly outcome: 'installed' | 'kept' }
   | {
@@ -220,6 +265,7 @@ export type SharedRefInstallOutcome =
       readonly reason: SharedRefInstallFailure;
     };
 
+/** A skill install error, after every repository was tried, with outcomes. */
 export class SharedRefInstallError extends Error {
   constructor(
     message: string,
@@ -239,10 +285,23 @@ const failed = (
   reason,
 });
 
+/**
+ * Installs shared skill and plugin refs from their GitHub repositories and
+ * reports one outcome per ref (CAN-9774). Rule M1: a repository is added as
+ * a marketplace only when its refs include a plugin; a skill-only group
+ * never registers one. With `keepExistingSkills`, a skill whose folder is
+ * taken is kept, never replaced (Rule K1). Rejects with the first skill
+ * install error once every repository was tried, as callers expect; the
+ * `SharedRefInstallError` still carries every ref's outcome. Rejects before
+ * installing anything when the refs can't be recorded as shared (CAN-9968).
+ */
 export async function prepareDesktopWorkspaceTemplateRefs(
   refs: readonly PinnedShareablePluginRef[],
   dependencies: WorkspaceTemplateRefPreparationDependencies = {
     addMarketplace: (repo) => addMarketplace(repo),
+    // Someone else's refs choose the marketplace, and its manifest the
+    // address, so the strict source rule applies (CAN-9924): also, some
+    // callers are reachable over Remote Control. `sourceUrl` is the row's own.
     installPlugin: async (marketplaceId, pluginName, sourceUrl, revision) => {
       const { installImportedPlugin } = await import('./plugin-import-install');
       const request = {
@@ -274,6 +333,9 @@ export async function prepareDesktopWorkspaceTemplateRefs(
   >();
   for (const ref of refs) {
     const source = ref.type === 'skill' ? ref.source : ref.marketplace;
+    // Someone else's ref, checked so far only for its "a/b" shape, which an
+    // SSH address or a local path can have too. Only a GitHub repository is
+    // ever added or downloaded (CAN-9924).
     if (
       source.type !== 'github' ||
       parseShareableGitHubSource(source.repo) === undefined
@@ -293,6 +355,7 @@ export async function prepareDesktopWorkspaceTemplateRefs(
   for (const { repo, refs: repositoryRefs } of Array.from(
     repositories.values(),
   )) {
+    // One install per ref key: keys that differ only in case are one skill.
     const skillRefs = Array.from(
       new Map(
         repositoryRefs.flatMap((ref) =>
@@ -326,6 +389,7 @@ export async function prepareDesktopWorkspaceTemplateRefs(
         );
       }
     }
+    // Rule M1: no plugin, no marketplace.
     if (pluginRefs.length === 0) continue;
     const added = await dependencies
       .addMarketplace(repo)
@@ -349,7 +413,12 @@ export async function prepareDesktopWorkspaceTemplateRefs(
         );
         continue;
       }
+      // A plugin hosted in the marketplace itself is available once it is
+      // added. Any other is fetched from its own source, as Plugins does,
+      // never from the marketplace's address (CAN-9924).
       if (plugin.externalSource === undefined) {
+        // CAN-9546 R5: a pinned plugin is never taken from the marketplace's
+        // own copy, which is at whatever commit it was added at.
         outcomes.set(
           key,
           revision !== undefined
@@ -360,6 +429,8 @@ export async function prepareDesktopWorkspaceTemplateRefs(
         );
         continue;
       }
+      // A strict download would replace the person's own copy, its LFS files
+      // with pointers (CAN-9968).
       if (await hasOwnPluginCopy(plugin)) {
         outcomes.set(key, { key, outcome: 'installed' });
         continue;
@@ -373,11 +444,14 @@ export async function prepareDesktopWorkspaceTemplateRefs(
           revision,
         )
         .catch(() => ({ success: false, error: undefined }));
+      // A source with no address was never refused: nothing can download it.
       if (
         !result.success &&
         sourceUrl !== undefined &&
         strictSourceRefused(result.error)
       )
+        // As listed: an older share calls it by its own name, which another
+        // plugin can have too.
         await dependencies.recordShared(
           [{ ...ref, plugin_name: listedPluginName(plugin) }],
           { refused: true },
@@ -388,6 +462,8 @@ export async function prepareDesktopWorkspaceTemplateRefs(
           ? { key, outcome: 'installed' }
           : failed(
               ref,
+              // CAN-10045: our own fixed refusal for a pin that can't be
+              // downloaded; any other text keeps the general reason.
               result.error === REVIEWED_REVISION_UNAVAILABLE_MESSAGE
                 ? 'revision_unavailable'
                 : 'install_failed',
@@ -401,6 +477,7 @@ export async function prepareDesktopWorkspaceTemplateRefs(
   return reported;
 }
 
+/** The keys of those `refs` that carry a pin (the pin is never in the key). */
 export function pinnedRefKeys(
   refs: readonly PinnedShareablePluginRef[],
 ): Set<string> {
@@ -415,6 +492,13 @@ export function pinnedRefKeys(
   );
 }
 
+/**
+ * CAN-10044 rule P2: a share-started import installs its refs, and a pinned
+ * ref whose install failed refuses the whole import with the pin wording; it
+ * is never matched from the listing instead. Checked before a skill's error
+ * is rethrown, so that error never hides a failed pin. Callers pass only
+ * refs whose pins come from a checked source, never from a renderer.
+ */
 export async function prepareSharedImportRefs(
   refs: readonly PinnedShareablePluginRef[],
 ): Promise<void> {
@@ -429,6 +513,9 @@ export async function prepareSharedImportRefs(
     )
       throw new Error(SHARED_PLUGIN_PIN_UNAVAILABLE);
   };
+  // Pinned refs install first, so an unpinned twin (`plugin` and
+  // `claude_plugin` of one plugin) never lands a default-branch copy the
+  // pinned ref would then take as its own.
   const ordered = [
     ...refs.filter((ref) => pinned.has(getShareablePluginRefKey(ref))),
     ...refs.filter((ref) => !pinned.has(getShareablePluginRefKey(ref))),
@@ -442,3 +529,10 @@ export async function prepareSharedImportRefs(
   }
   refuseFailedPin(outcomes);
 }
+
+const defaultWorkspaceTemplateImportDependencies: WorkspaceTemplateImportDependencies =
+  {
+    prepareRefs: prepareSharedImportRefs,
+    matchRefs: matchSharedImportRefs,
+    writeCustomSkill: writeRawSkill,
+  };

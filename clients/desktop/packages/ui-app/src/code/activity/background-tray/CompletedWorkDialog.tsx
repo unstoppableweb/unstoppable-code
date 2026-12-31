@@ -2,7 +2,6 @@
 import { ControlButton } from '@canopy/ui-shared/components';
 import {
   useEffect,
-  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -14,8 +13,6 @@ import {
   DialogModal,
   OverlayScrollArea,
   Count,
-  TrayRowHeader,
-  TrayRowSurface,
 } from '@canopy/ui-shared/components';
 import { ChevronRightIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { drawerReducedMotion } from '../../ComposerWorkDrawer';
@@ -33,36 +30,28 @@ export function CompletedWorkTrigger({
   readonly onOpen: () => void;
   readonly restoreFocusRef: RefObject<HTMLElement | null>;
 }): JSX.Element {
-  const labelId = useId();
   return (
-    <TrayRowSurface as="div" modal={false} open={false} actionable>
-      <TrayRowHeader modalClosed={false} layout="compact">
-        <ControlButton
-          data-testid="background-tray-completed"
-          onClick={(event): void => {
-            restoreFocusRef.current =
-              event.currentTarget
-                .closest('[data-testid="composer-work-drawer"]')
-                ?.querySelector<HTMLButtonElement>(
-                  '[data-testid="composer-work-pill"][aria-expanded="true"]',
-                ) ?? null;
-            onOpen();
-          }}
-          presentation="card-open"
-          appearance={{}}
-          aria-labelledby={labelId}
-        />
-        <span className="pointer-events-none flex h-9 min-w-0 flex-1 items-center gap-2.5 pl-2.75 fg-secondary">
-          <span aria-hidden="true" className="w-3.5 shrink-0" />
-          <span id={labelId} className="flex flex-1 items-center gap-1.5">
-            View completed <Count value={count} />
-          </span>
-          <span className="flex h-7 w-7 items-center justify-center">
-            <ChevronRightIcon size={14} />
-          </span>
-        </span>
-      </TrayRowHeader>
-    </TrayRowSurface>
+    <ControlButton
+      data-testid="background-tray-completed"
+      onClick={(event): void => {
+        restoreFocusRef.current =
+          event.currentTarget
+            .closest('[data-testid="composer-work-drawer"]')
+            ?.querySelector<HTMLButtonElement>(
+              '[data-testid="composer-work-pill"][aria-expanded="true"]',
+            ) ?? null;
+        onOpen();
+      }}
+      presentation="drawer-completed-open"
+    >
+      <span aria-hidden="true" className="w-3.5 shrink-0" />
+      <span className="flex flex-1 items-center gap-1.5">
+        View completed <Count value={count} />
+      </span>
+      <span className="flex h-7 w-7 items-center justify-center">
+        <ChevronRightIcon size={14} />
+      </span>
+    </ControlButton>
   );
 }
 

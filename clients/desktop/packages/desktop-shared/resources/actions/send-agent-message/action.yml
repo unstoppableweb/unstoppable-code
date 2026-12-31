@@ -84,7 +84,7 @@ outputs:
   chat_id:
     description: The chat that received the message.
   state:
-    description: 'sent when the chat started a turn with the message, queued when it waits behind a running turn, steered when it joined the running turn. On a failed step: not_sent when nothing was sent, unconfirmed when the chat may already have the message, empty when the step did not find out.'
+    description: 'sent when the chat started a turn with the message, queued when it waits behind a running turn, steered when it joined the running turn.'
   project_id:
     description: The project that holds the chat, or empty for an Orchestrator chat.
   bot_id:
@@ -94,7 +94,7 @@ outputs:
   chat_created:
     description: 'true when this step created the chat.'
   message_id:
-    description: Id of the accepted message, or of the one the chat may already have when state is unconfirmed.
+    description: Id of the accepted message.
   queued_message_id:
     description: Id of the queued message when the message was queued or steered, or empty.
   turn_id:

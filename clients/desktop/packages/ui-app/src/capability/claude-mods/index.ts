@@ -12,11 +12,6 @@ export {
   type ClaudeModsComposerNoticeProps,
 } from './ClaudeModsComposerNotice';
 export { ClaudeModsKillSwitch } from './ClaudeModsKillSwitch';
-export { ClaudeProjectServersAnswers } from './ClaudeProjectServersAnswers';
-export {
-  ClaudeProjectServersNotice,
-  type ClaudeProjectServersNoticeProps,
-} from './ClaudeProjectServersNotice';
 export {
   ClaudeModsSkippedHostProvider,
   useClaudeModsSkippedHost,

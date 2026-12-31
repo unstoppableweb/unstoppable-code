@@ -9,6 +9,7 @@ import {
 const MAX_EVIDENCE_CHARS = 24_000;
 const MAX_ROWS = 20_000;
 
+/** No blocks from unregistered, hidden, synthetic or delegated turns reach evidence. */
 export async function collectChatEvidence(
   messages: AsyncIterable<PersistedChatMessage>,
   allowed: ReadonlySet<string>,
@@ -63,6 +64,8 @@ export async function collectChatEvidence(
         block.textRef !== undefined ||
         raw.length + block.text.length + 1 > 6000
       ) {
+        // Omit oversized or artifact-preview messages: a partial PEM can
+        // expose secret material when its closing marker was clipped away.
         raw = '';
         break;
       }

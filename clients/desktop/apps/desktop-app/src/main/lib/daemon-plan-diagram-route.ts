@@ -13,7 +13,10 @@ import {
   type PlanScope,
 } from '@canopy/protocol/canopy-core';
 import type { TrackedPlanData } from '@canopy/desktop-shared/types';
-import { resolveReadRoutePlatform } from '../canopy-runtime/daemon-read-route-guard';
+import {
+  resolveReadRoutePlatform,
+  type ReadRoutePlatform,
+} from '../canopy-runtime/daemon-read-route-guard';
 import { isDaemonRoutableWindowCaller } from '../canopy-runtime/daemon-routable-caller';
 import {
   daemonUnreachableReason,
@@ -36,6 +39,24 @@ import {
 import { logMainProcessWarn } from './main-process-logging';
 import { getTrackedPlan } from './plan-persistence';
 
+/**
+ * Electron main's `core.plan.diagram.generate` daemon route (CAN-9910).
+ *
+ * Local desktop window diagram generation requests route to `core-daemon` on
+ * macOS, Linux, and Windows (`win32: true`). The daemon owns request
+ * validation, scope/writability admission, stored-plan lookup and revision CAS,
+ * keyed idempotency replay, and person-caller attendedness derivation, then
+ * dispatches `owner.plan.diagram.generate` back over `core:plan` so Electron
+ * main's single plan diagram scheduler coordinates the run alongside debounced
+ * content-change generations and window pushes.
+ *
+ * Non-window callers (Remote Control bridges, agent/pipeline principals) stay
+ * on the in-process path so unattended callers never adopt main's window
+ * principal. Selected window requests fail closed on daemon outages and fall
+ * back only on exact `capability_unavailable`.
+ */
+
+/** Which hosts route window `core.plan.diagram.generate` calls to the daemon. */
 export const DAEMON_PLAN_DIAGRAM_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -47,14 +68,14 @@ export const DAEMON_PLAN_DIAGRAM_PLATFORMS: Readonly<
 const PLAN_DIAGRAM_CLIENT_INSTANCE_ID = 'electron-main:plan-diagram';
 const MAX_OWNER_MESSAGE_CHARS = 1_024;
 
-const controlLifetime = new AbortController();
+let controlLifetime = new AbortController();
 let ownerHandlerInstalled = false;
 let diagramHost: typeof PlanDiagramHost | undefined;
 
 const loadDiagramHost = async (): Promise<typeof PlanDiagramHost> =>
   (diagramHost ??= await import('../canopy-runtime/plan-diagram-host'));
 
-interface PlanDiagramOwnerHandlers {
+export interface PlanDiagramOwnerHandlers {
   getPlan(scope: PlanScope, planId: string): Promise<TrackedPlanData | null>;
   modelUnavailable(): Promise<string | null>;
   request(
@@ -63,7 +84,7 @@ interface PlanDiagramOwnerHandlers {
   ): Promise<'started' | 'queued'>;
 }
 
-const ownerHandlers: PlanDiagramOwnerHandlers = {
+const defaultOwnerHandlers: PlanDiagramOwnerHandlers = {
   getPlan: (scope, planId) =>
     getTrackedPlan(scope.projectId, scope.worktreeId, planId),
   modelUnavailable: async () =>
@@ -114,6 +135,11 @@ function logRouteFallback(reason: string): void {
   });
 }
 
+/**
+ * Caller-scoped deterministic idempotency key for forwarded
+ * `core.plan.diagram.generate` instructions, because main shares one proven
+ * peer session across desktop windows.
+ */
 export function forwardedPlanDiagramKey(
   caller: CanopyCallerDescriptor,
   idempotencyKey: string,
@@ -130,8 +156,8 @@ export function forwardedPlanDiagramKey(
 
 export function selectDaemonPlanDiagramGenerate(
   caller: CanopyCallerDescriptor | undefined,
+  platform: ReadRoutePlatform | null = resolveReadRoutePlatform(),
 ): boolean {
-  const platform = resolveReadRoutePlatform();
   if (platform === null || !DAEMON_PLAN_DIAGRAM_PLATFORMS[platform])
     return false;
   return isDaemonRoutableWindowCaller(caller);
@@ -184,7 +210,14 @@ async function ensurePlanDiagramOwnerSettlement(): Promise<void> {
   }
 }
 
-export function servePlanDiagramOwnerRequests(): void {
+/**
+ * Registers the `core:plan` owner scope handler on `daemon-pipeline-owner` so
+ * core-daemon can dispatch `owner.plan.diagram.generate` to Electron main's
+ * plan diagram scheduler.
+ */
+export function servePlanDiagramOwnerRequests(
+  handlers: PlanDiagramOwnerHandlers = defaultOwnerHandlers,
+): void {
   const BAD = { status: 'failure' as const, failureReason: null, outputs: {} };
   setDaemonPipelineOwnerScopeHandler(
     'core:plan',
@@ -206,7 +239,7 @@ export function servePlanDiagramOwnerRequests(): void {
         };
       }
       try {
-        const unavailable = await ownerHandlers.modelUnavailable();
+        const unavailable = await handlers.modelUnavailable();
         if (signal.aborted) {
           return {
             result: {
@@ -228,7 +261,7 @@ export function servePlanDiagramOwnerRequests(): void {
             },
           };
         }
-        const plan = await ownerHandlers.getPlan(request.scope, request.planId);
+        const plan = await handlers.getPlan(request.scope, request.planId);
         if (signal.aborted) {
           return {
             result: {
@@ -249,7 +282,7 @@ export function servePlanDiagramOwnerRequests(): void {
             },
           };
         }
-        const status = await ownerHandlers.request(plan, request.attended);
+        const status = await handlers.request(plan, request.attended);
         return {
           result: {
             status: 'owner',
@@ -289,6 +322,10 @@ function ensureOwnerHandlerInstalled(): void {
   if (!ownerHandlerInstalled) servePlanDiagramOwnerRequests();
 }
 
+/**
+ * Routes `core.plan.diagram.generate` for local desktop windows to core-daemon
+ * on macOS, Linux, and Windows (CAN-9910).
+ */
 export async function generatePlanDiagramsInDaemon(
   params: PlanDiagramGenerateParams,
   context: CanopyHandlerContext,
@@ -347,4 +384,12 @@ export async function generatePlanDiagramsInDaemon(
       ? new CanopyOperationError(error.payload, error)
       : error;
   }
+}
+
+/** Resets module-level route state between isolated tests. */
+export function resetDaemonPlanDiagramRouteForTests(): void {
+  controlLifetime.abort();
+  controlLifetime = new AbortController();
+  ownerHandlerInstalled = false;
+  setDaemonPipelineOwnerScopeHandler('core:plan', null);
 }

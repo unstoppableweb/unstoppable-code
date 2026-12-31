@@ -7,6 +7,7 @@ import {
   prependPathEntries,
   sanitizeManagedBaseEnv,
   type TerminalEngineHost,
+  type TerminalEngineOptions,
   type TerminalResourceHandle,
   type TerminalEnvironment,
   type TerminalShellHostPort,
@@ -33,10 +34,10 @@ import {
   withExecutionLease,
 } from '../execution-accounting';
 import { getResourceMonitorService } from '../resource-monitor';
-import { terminalBrowserShellEnvironment } from '../terminal-browser/environment';
 import { terminalPersistenceStore } from './persistence';
 import { RoutedWorkerTerminal } from './routed-worker-terminal';
 
+/** The renderer IPC channel each terminal event is sent on. */
 export const TERMINAL_EVENT_CHANNELS = {
   spawned: IPC_CHANNELS.terminalSpawned,
   output: IPC_CHANNELS.terminalOutput,
@@ -74,6 +75,7 @@ function runTerminalProbe(
   });
 }
 
+/** Shell selection for every desktop terminal, sharing one account-shell cache. */
 export const desktopTerminalShells = new TerminalShells(desktopShellHost);
 
 const desktopTerminalEnvironment: TerminalEngineHost['environment'] = {
@@ -85,6 +87,10 @@ const desktopTerminalEnvironment: TerminalEngineHost['environment'] = {
   variable: (name) => process.env[name],
 };
 
+/**
+ * A user shell's whole environment for a worktree, as the engine merges it;
+ * daemon terminals receive it from main (CAN-5088).
+ */
 export function desktopTerminalEnvironmentFor(
   projectId: string,
   worktreeId: string,
@@ -95,17 +101,11 @@ export function desktopTerminalEnvironmentFor(
   };
 }
 
-export function desktopShellTerminalEnvironmentFor(
-  projectId: string,
-  worktreeId: string,
-): TerminalEnvironment {
-  const environment = desktopTerminalEnvironmentFor(projectId, worktreeId);
-  return {
-    ...environment,
-    ...terminalBrowserShellEnvironment(projectId, worktreeId, environment),
-  };
-}
-
+/**
+ * A managed command's whole environment as the in-process engine gives its
+ * PTY, less what the terminal host adds itself (TERM, COLORTERM, a LANG
+ * fallback); daemon-placed Claude terminals receive it from main (CAN-5097).
+ */
 export function desktopManagedTerminalEnvironmentFor(
   projectId: string,
   worktreeId: string,
@@ -122,6 +122,7 @@ export function desktopManagedTerminalEnvironmentFor(
   };
 }
 
+/** Electron main's host ports for the terminal engine. */
 export function createDesktopTerminalHost(): TerminalEngineHost {
   return {
     shells: desktopTerminalShells,
@@ -164,14 +165,20 @@ export function createDesktopTerminalHost(): TerminalEngineHost {
 export function createDesktopTerminalEngine(
   overrides: {
     host?: Partial<TerminalEngineHost>;
+    options?: TerminalEngineOptions;
   } = {},
 ): TerminalEngine {
-  return new TerminalEngine({
-    ...createDesktopTerminalHost(),
-    ...overrides.host,
-  });
+  return new TerminalEngine(
+    { ...createDesktopTerminalHost(), ...overrides.host },
+    overrides.options,
+  );
 }
 
+/**
+ * The `worker.terminal` port every main-process caller uses: the in-process
+ * engine, and eligible local window terminals placed in the
+ * daemon (CAN-5088).
+ */
 export const workerTerminal = new RoutedWorkerTerminal(
   createDesktopTerminalEngine(),
 );

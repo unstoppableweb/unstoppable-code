@@ -36,11 +36,17 @@ interface OrgProjectSetupDialogProps {
   state?: OrgProjectPlaceholderState;
   restoreFocusRef?: RefObject<HTMLElement | null>;
   unfinished?: boolean;
+  /** `destinationRoot` is omitted for a Cowork project, which clones nothing. */
   onStart: (projectId: string, destinationRoot?: string) => Promise<void>;
+  /**
+   * Set up a Code project that has no GitHub repository from the member's own
+   * folder (CAN-3534). The folder is bound in place; nothing is cloned.
+   */
   onStartFromFolder: (projectId: string, path: string) => Promise<void>;
   onClose: () => void;
 }
 
+/** Desktop-only consent and destination UI over the existing setup coordinator. */
 export function OrgProjectSetupDialog({
   project,
   relationship,
@@ -57,7 +63,11 @@ export function OrgProjectSetupDialog({
   const closed = useRef(false);
   const [error, setError] = useState<InlineFailure | null>(null);
   const canStart = state === 'ready-to-set-up' && !unfinished;
+  // A Cowork project has no repository, branch or destination (CAN-3453):
+  // setup creates an empty project on this computer.
   const cowork = project.kind === 'COWORK';
+  // A member's Code project with no GitHub repository (CAN-3534) has nothing
+  // to clone and so no destination: the member points at its folder instead.
   const withoutRepository = cowork === false && project.repository === null;
   const canChooseFolder = state === 'choose-folder' && !unfinished;
   const folder = useOrgCloneDestination(
@@ -81,6 +91,8 @@ export function OrgProjectSetupDialog({
     closed.current = true;
     onClose();
   };
+  // Opened from a sidebar row, with no navigable route: this modal has no
+  // NavigationPage or navigation.go_to_page target.
   useCurrentUiStateReporter('orgProjectSetup.modal', {
     open: true,
     projectId: project.id,
@@ -145,6 +157,8 @@ export function OrgProjectSetupDialog({
                 void perform(async (): Promise<void> => {
                   if (closed.current || !latestEligibility.current) return;
                   await onStart(project.id, cowork ? undefined : destination);
+                  // A dialog dismissed meanwhile must not close the next one,
+                  // which shares this close callback.
                   if (!closed.current) close();
                 });
               }}
@@ -160,6 +174,8 @@ export function OrgProjectSetupDialog({
               data-testid="org-project-setup-choose-folder"
               onClick={(): void => {
                 void perform(async (): Promise<void> => {
+                  // Git folders only: a folder that is not a repository is
+                  // refused by the picker, before anything is bound.
                   const selected = await window.api.browseForRepo();
                   if (selected === null) return;
                   if (closed.current || !latestEligibility.current) return;
@@ -218,6 +234,8 @@ export function OrgProjectSetupDialog({
             {`Creates an empty ${CHAT_LABEL} project on this computer. Chats stay on this computer.`}
           </p>
         ) : withoutRepository ? (
+          // Offline or without access there is no folder to ask for yet: the
+          // status line below says why, and no destination is offered either.
           state === 'choose-folder' && (
             <p
               className="text-s fg-secondary"
@@ -237,6 +255,8 @@ export function OrgProjectSetupDialog({
             </p>
           )
         )}
+        {/* `choose-folder` is the dialog's action, not a status: its button
+            below says it once. */}
         {state !== 'ready-to-set-up' && state !== 'choose-folder' && (
           <p role="status" className="text-s fg-secondary">
             {ORG_PROJECT_STATE_TEXT[state]}

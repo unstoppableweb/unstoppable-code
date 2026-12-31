@@ -1,9 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createFakeSecretProtection } from '../../../../platform/testing/fake-secret-protection';
-import type {
-  CloudAccountAuthority,
-  CloudAccountAuthorityRead,
-} from '../../../cloud-account/authority';
+import type { CloudAccountAuthority } from '../../../cloud-account/authority';
 import {
   readCloudAccountRecord,
   type CloudAccountRecord,
@@ -15,6 +12,7 @@ import {
   MODEL_GATEWAY_CUSTODY_PURPOSE,
   MODEL_GATEWAY_FAMILY_ROW,
   servedVaultFamilySeed,
+  VAULT_FAMILY_EXECUTION_PURPOSE,
   vaultFamilyJournalSlot,
   type DaemonVaultFamilyRow,
 } from '../../families';
@@ -22,7 +20,6 @@ import { vaultFamilySeedServed } from '../../family-seed-module';
 import type { VaultFamilyAuthority } from '../../github-credential-authority';
 import {
   encodeLocalModelGatewayDocument,
-  LOCAL_MODEL_GATEWAY_ACCOUNT_ID,
   type LocalModelGatewayDocument,
 } from '../../local-model-gateway-document';
 import {
@@ -38,9 +35,7 @@ import {
   type ModelGatewayCustodyFamily,
 } from '../../model-gateway-family';
 import {
-  accountModelGatewayBaseUrls,
   gatewayUrlFingerprint,
-  MODEL_GATEWAY_REJECTION_ERROR,
   modelGatewayCredentialKey,
   parseModelGatewayDocument,
   type ModelGatewayDocument,
@@ -49,19 +44,26 @@ import { openVaultReadRepository } from '../read-repository';
 import type { VaultStoreFaults } from '../store';
 import { storeFixtureClock, storeFolder } from './store-fixtures';
 
+/*
+ * CAN-10597 (G-1): the daemon's gateway key custody over the two reserved
+ * owned families, composed active by the test as G-2 will ship them, over a
+ * real vault store and journaled authorities. Registered as a fixture of the
+ * vault conformance golden, which calls it.
+ */
+
 const identity = { brandId: 'canopy', build: 'development' };
-export const ACCOUNT_ID = 'acct-gateway-10597';
-export const OTHER_ACCOUNT_ID = 'acct-other-10597';
-export const ORGANIZATION_ID = '11111111-1111-4111-8111-111111111111';
+const ACCOUNT_ID = 'acct-gateway-10597';
+const OTHER_ACCOUNT_ID = 'acct-other-10597';
+const ORGANIZATION_ID = '11111111-1111-4111-8111-111111111111';
 const PERSONAL_ORGANIZATION_ID = '22222222-2222-4222-8222-222222222222';
-export const DEVICE_ORGANIZATION_ID = '33333333-3333-4333-8333-333333333333';
-export const LITELLM_ID = '44444444-4444-4444-8444-444444444444';
+const DEVICE_ORGANIZATION_ID = '33333333-3333-4333-8333-333333333333';
+const LITELLM_ID = '44444444-4444-4444-8444-444444444444';
 const LITELLM_2_ID = '55555555-5555-4555-8555-555555555555';
 const PERSONAL_A_ID = '66666666-6666-4666-8666-666666666666';
 const PERSONAL_B_ID = '77777777-7777-4777-8777-777777777777';
-export const GATEWAY_URL = 'https://gateway.example.test';
+const GATEWAY_URL = 'https://gateway.example.test';
 const MOVED_URL = 'https://moved.example.test';
-export const DEVICE_URL = 'https://device.example.test';
+const DEVICE_URL = 'https://device.example.test';
 const generation = (value: string): string =>
   createHash('sha256').update(value).digest('hex');
 
@@ -71,13 +73,18 @@ interface Policy {
   readonly gatewayKind?: 'ibm-bob' | 'litellm';
 }
 
-export function entry(
+function entry(
   options: {
     readonly accountId?: string;
     readonly personal?: boolean;
     readonly role?: 'OWNER' | 'ADMIN' | 'MEMBER';
     readonly policies?: readonly Policy[];
+    /** The Personal gateways routed at the device URL, the default first. */
     readonly personalGateways?: readonly string[];
+    /**
+     * The team organization's per-gateway URL fingerprints, as a current
+     * server reports them (what an ID-scoped endpoint clear reads).
+     */
     readonly fingerprints?: boolean;
   } = {},
 ): CloudAccountRecord {
@@ -179,42 +186,36 @@ const active = (row: DaemonVaultFamilyRow): DaemonVaultFamilyRow => ({
   ...row,
   state: 'active',
 });
-const reserved = (row: DaemonVaultFamilyRow): DaemonVaultFamilyRow => ({
-  ...row,
-  state: 'reserved',
-});
 
-export interface Subject {
+interface Subject {
   readonly custody: ModelGatewayCustody;
-  readonly cloud: {
-    record: CloudAccountRecord | null;
-    read?: CloudAccountAuthorityRead | Error;
-  };
-  readonly legacy: {
-    account: string | null | Error;
-    device: string | null | Error;
-  };
+  /** The daemon's Cloud account; null when signed out (inactive). */
+  readonly cloud: { record: CloudAccountRecord | null };
+  readonly legacy: { account: string | null; device: string | null };
   readonly raw: {
     readonly account: VaultFamilyAuthority;
     readonly device: VaultFamilyAuthority;
   };
   readonly changes: ModelGatewayCustodyChange[];
   readonly clock: { now: number };
+  /** The custody's reads and puts of the device family. */
+  readonly deviceTouches: { readonly count: number };
   accountDocument(): Promise<ModelGatewayDocument | null>;
   deviceDocument(): Promise<unknown>;
   dispose(): void;
 }
 
-export async function subject(
+async function subject(
   options: {
     readonly reserved?: boolean;
+    /** Runs after the custody's read of the account document returns. */
     readonly afterAccountRead?: () => Promise<void>;
+    /** Runs after the custody's put of the account document returns. */
     readonly afterAccountWrite?: () => Promise<void>;
-    readonly afterDeviceRead?: () => Promise<void>;
-    readonly afterDeviceWrite?: () => Promise<void>;
+    /** Runs inside the account family's import, before its write. */
     readonly beforeAccountImport?: () => Promise<void>;
+    /** The vault store's fault hooks. */
     readonly faults?: VaultStoreFaults;
-    readonly deviceOrganizationId?: string;
   } = {},
 ): Promise<Subject> {
   const dir = storeFolder();
@@ -231,18 +232,15 @@ export async function subject(
   const legacy: Subject['legacy'] = { account: null, device: null };
   function family(
     row: DaemonVaultFamilyRow,
-    file: () => string | null | Error,
-    afterRead?: () => Promise<void>,
-    afterWrite?: () => Promise<void>,
-    beforeImport?: () => Promise<void>,
+    file: () => string | null,
   ): ModelGatewayCustodyFamily {
     const journal = reader.openFamilyJournal(row.family);
     if (!journal) throw new Error('No custody journal');
+    // Issued once, as the daemon vault issues them: the family shares both.
     let writers = 0;
     let journals = 0;
     const legacyGeneration = (): Promise<string | null> => {
       const bytes = file();
-      if (bytes instanceof Error) return Promise.reject(bytes);
       return Promise.resolve(bytes === null ? null : generation(bytes));
     };
     const composed = createModelGatewayCustodyFamily({
@@ -260,67 +258,82 @@ export async function subject(
           : Promise.reject(new Error('The journal is issued once.')),
       legacyGeneration,
     });
-    return {
-      ...composed,
-      row,
-      put: {
-        put: async (
-          material: Uint8Array,
-        ): ReturnType<ModelGatewayCustodyFamily['put']['put']> => {
-          const put = await composed.put.put(material);
-          await afterWrite?.();
-          return put;
-        },
-      },
-      authority: {
-        ...composed.authority,
-        resolve: async (
-          purpose: string,
-        ): ReturnType<VaultFamilyAuthority['resolve']> => {
-          const read = await composed.authority.resolve(purpose);
-          await afterRead?.();
-          return read;
-        },
-        importIfAbsent: async (
-          input: Parameters<VaultFamilyAuthority['importIfAbsent']>[0],
-        ): ReturnType<VaultFamilyAuthority['importIfAbsent']> => {
-          await beforeImport?.();
-          return composed.authority.importIfAbsent(input);
-        },
-      },
-    };
+    return { ...composed, row };
   }
   const shape = (row: DaemonVaultFamilyRow): DaemonVaultFamilyRow =>
-    options.reserved ? reserved(row) : active(row);
-  const account = family(
+    options.reserved ? row : active(row);
+  const composed = family(
     shape(MODEL_GATEWAY_FAMILY_ROW),
     () => legacy.account,
-    options.afterAccountRead,
-    options.afterAccountWrite,
-    options.beforeAccountImport,
   );
-  const device = family(
+  const { afterAccountRead, afterAccountWrite, beforeAccountImport } = options;
+  const account = {
+    ...composed,
+    put: {
+      put: async (
+        material: Uint8Array,
+      ): ReturnType<ModelGatewayCustodyFamily['put']['put']> => {
+        const put = await composed.put.put(material);
+        await afterAccountWrite?.();
+        return put;
+      },
+    },
+    authority: {
+      ...composed.authority,
+      resolve: async (
+        purpose: string,
+      ): ReturnType<VaultFamilyAuthority['resolve']> => {
+        const read = await composed.authority.resolve(purpose);
+        await afterAccountRead?.();
+        return read;
+      },
+      importIfAbsent: async (
+        input: Parameters<VaultFamilyAuthority['importIfAbsent']>[0],
+      ): ReturnType<VaultFamilyAuthority['importIfAbsent']> => {
+        await beforeAccountImport?.();
+        return composed.authority.importIfAbsent(input);
+      },
+    },
+  };
+  const composedDevice = family(
     shape(LOCAL_MODEL_GATEWAY_FAMILY_ROW),
     () => legacy.device,
-    options.afterDeviceRead,
-    options.afterDeviceWrite,
   );
+  // The custody's own device reads and puts, never the test's: none until G-1b.
+  const deviceTouches = { count: 0 };
+  const device = {
+    ...composedDevice,
+    put: {
+      put: (
+        material: Uint8Array,
+      ): ReturnType<ModelGatewayCustodyFamily['put']['put']> => {
+        deviceTouches.count += 1;
+        return composedDevice.put.put(material);
+      },
+    },
+    authority: {
+      ...composedDevice.authority,
+      resolve: (
+        purpose: string,
+      ): ReturnType<VaultFamilyAuthority['resolve']> => {
+        deviceTouches.count += 1;
+        return composedDevice.authority.resolve(purpose);
+      },
+    },
+  };
   const cloud: Subject['cloud'] = { record: entry() };
   const cloudAccount: Pick<CloudAccountAuthority, 'read'> = {
     read: () =>
-      cloud.read instanceof Error
-        ? Promise.reject(cloud.read)
-        : Promise.resolve(
-            cloud.read ??
-              (cloud.record
-                ? {
-                    kind: 'ok',
-                    record: cloud.record,
-                    credentialGeneration: 1,
-                    sessionExpired: false,
-                  }
-                : { kind: 'inactive' }),
-          ),
+      Promise.resolve(
+        cloud.record
+          ? {
+              kind: 'ok',
+              record: cloud.record,
+              credentialGeneration: 1,
+              sessionExpired: false,
+            }
+          : { kind: 'inactive' },
+      ),
   };
   const clock = { now: Date.parse('2026-12-19T10:00:00.000Z') };
   const custody = createModelGatewayCustody({
@@ -328,8 +341,6 @@ export async function subject(
     device,
     cloudAccount,
     now: () => new Date(clock.now),
-    mintDeviceOrganizationId: () =>
-      options.deviceOrganizationId ?? DEVICE_ORGANIZATION_ID,
   });
   const changes: ModelGatewayCustodyChange[] = [];
   custody.onChange((change) => changes.push(change));
@@ -346,15 +357,16 @@ export async function subject(
     custody,
     cloud,
     legacy,
-    raw: { account: account.authority, device: device.authority },
+    raw: { account: account.authority, device: composedDevice.authority },
     changes,
     clock,
+    deviceTouches,
     accountDocument: async () => {
       const read = await text(account.authority);
       return read === null ? null : parseModelGatewayDocument(read);
     },
     deviceDocument: async () => {
-      const read = await text(device.authority);
+      const read = await text(composedDevice.authority);
       if (read === null) return null;
       const parsed: unknown = JSON.parse(read);
       return parsed;
@@ -394,7 +406,7 @@ const seedOf = (
   return found.authority;
 };
 
-export function seed(
+function seed(
   target: Subject,
   family: 'model-gateway' | 'local-model-gateway',
   text: string,
@@ -435,6 +447,11 @@ function deviceDocument(
   });
 }
 
+/*
+ * The owner-race goldens' world: a team organization with two gateways at
+ * one URL and a Personal organization with two gateways at the device URL,
+ * each holding keys.
+ */
 const TEAM_A: Policy = { gatewayId: LITELLM_ID, baseUrl: GATEWAY_URL };
 const TEAM_B: Policy = { gatewayId: LITELLM_2_ID, baseUrl: GATEWAY_URL };
 const raceAccount = (
@@ -458,627 +475,540 @@ const RACE_STATES = {
   }),
   teamBRemoved: raceAccount({ policies: [TEAM_A] }),
 };
-const RACE_DEVICE_KEY = 'dev_race_device_key_0030';
-const ANY_EGRESS: unknown = expect.anything();
-
-function configureDevice(
-  target: Subject,
-): ReturnType<ModelGatewayCustody['updateDevice']> {
-  return target.custody.updateDevice({
-    expectedOrganizationId: DEVICE_ORGANIZATION_ID,
-    expectedRevision: 'absent',
-    baseUrl: DEVICE_URL,
-  });
-}
-
-function storeDeviceKey(
-  target: Subject,
-  apiKey: string,
-): ReturnType<ModelGatewayCustody['save']> {
-  return target.custody.save({
-    organizationId: DEVICE_ORGANIZATION_ID,
-    baseUrlAtSave: DEVICE_URL,
-    apiKey,
-  });
-}
-
-function storeTeamKey(
-  target: Subject,
-  apiKey: string,
-): ReturnType<ModelGatewayCustody['save']> {
-  return target.custody.save({
+/** Saves the race world's keys. */
+async function prepareRace(target: Subject): Promise<void> {
+  const saved = async (
+    input: Parameters<ModelGatewayCustody['save']>[0],
+  ): Promise<void> => {
+    const result = await target.custody.save(input);
+    if (result.kind !== 'saved') throw new Error(`Setup save: ${result.kind}`);
+    target.clock.now += 1000;
+  };
+  target.cloud.record = RACE_STATES.base;
+  await saved({
     organizationId: ORGANIZATION_ID,
     gatewayId: LITELLM_ID,
     baseUrlAtSave: GATEWAY_URL,
-    apiKey,
+    apiKey: 'gw_race_team_a_0030',
   });
-}
-
-function adoptPersonalKey(
-  target: Subject,
-  deviceRevision: string,
-): ReturnType<ModelGatewayCustody['adoptDevice']> {
-  return target.custody.adoptDevice({
-    accountId: ACCOUNT_ID,
+  await saved({
+    organizationId: ORGANIZATION_ID,
+    gatewayId: LITELLM_2_ID,
+    baseUrlAtSave: GATEWAY_URL,
+    apiKey: 'gw_race_team_b_0030',
+  });
+  await saved({
     organizationId: PERSONAL_ORGANIZATION_ID,
-    baseUrl: DEVICE_URL,
-    deviceRevision,
+    gatewayId: PERSONAL_A_ID,
+    baseUrlAtSave: DEVICE_URL,
+    apiKey: 'gw_race_personal_a_0030',
   });
-}
-
-interface ReadRace {
-  readonly target: Subject;
-  readonly during: Record<'account' | 'device', (() => void) | null>;
-}
-
-async function readRace(): Promise<ReadRace> {
-  const during: ReadRace['during'] = { account: null, device: null };
-  const switched = (family: 'account' | 'device') => (): Promise<void> => {
-    const run = during[family];
-    during[family] = null;
-    run?.();
-    return Promise.resolve();
-  };
-  const target = await subject({
-    afterAccountRead: switched('account'),
-    afterDeviceRead: switched('device'),
+  target.cloud.record = RACE_STATES.moved;
+  await saved({
+    organizationId: ORGANIZATION_ID,
+    gatewayId: LITELLM_ID,
+    baseUrlAtSave: MOVED_URL,
+    apiKey: 'gw_race_team_a_moved_0030',
   });
-  return { target, during };
-}
-
-const seededTime = '2026-12-18T00:00:00.000Z';
-function seedRecord(
-  apiKey: string,
-  accountId = ACCOUNT_ID,
-): ModelGatewayDocument['records'] {
-  return {
-    [modelGatewayCredentialKey(accountId, ORGANIZATION_ID)]: {
-      ...owner,
-      accountId,
-      apiKey,
-      baseUrlAtSave: GATEWAY_URL,
-      updatedAt: seededTime,
-      ...(accountId === ACCOUNT_ID && {
-        gatewayId: LITELLM_ID,
-        validated: true,
-      }),
-    },
-  };
-}
-const enabledDevice = {
-  kind: 'litellm',
-  enabled: true,
-  models: [
-    {
-      id: 'device-model',
-      gatewayId: 'device-model',
-      label: 'Device model',
-      harness: 'claude',
-      contextWindow: 200000,
-      supportedThinkingLevels: [],
-      toolSchemaProfile: 'standard',
-    },
-  ],
-};
-const teamScope = { organizationId: ORGANIZATION_ID, baseUrl: GATEWAY_URL };
-const deviceScope = {
-  organizationId: DEVICE_ORGANIZATION_ID,
-  baseUrl: DEVICE_URL,
-};
-const personalScope = {
-  organizationId: PERSONAL_ORGANIZATION_ID,
-  baseUrl: DEVICE_URL,
-};
-const teamKey = {
-  organizationId: ORGANIZATION_ID,
-  gatewayId: LITELLM_ID,
-  baseUrlAtSave: GATEWAY_URL,
-};
-const deviceSlot = {
-  organizationId: DEVICE_ORGANIZATION_ID,
-  baseUrlAtSave: DEVICE_URL,
-};
-const personalSlot = {
-  organizationId: PERSONAL_ORGANIZATION_ID,
-  baseUrlAtSave: DEVICE_URL,
-};
-const owner = { accountId: ACCOUNT_ID, organizationId: ORGANIZATION_ID };
-const personalOwner = { accountId: ACCOUNT_ID, ...personalScope };
-const deviceConfig = {
-  expectedOrganizationId: DEVICE_ORGANIZATION_ID,
-  baseUrl: DEVICE_URL,
-};
-const saved = { kind: 'saved' };
-const missing = { kind: 'missing' };
-const outside = { kind: 'outsideAccountPolicy' };
-const adopted = { kind: 'ok', key: 'adopted', deviceCleared: true };
-const exists = { ...adopted, key: 'exists' };
-const staleCopy = { ...adopted, deviceCleared: false };
-const approvedTeam = { ...teamScope, gatewayId: LITELLM_ID };
-async function revisionOf(c: ModelGatewayCustody): Promise<string> {
-  const result = await c.readDevice();
-  if (result.kind !== 'ok') throw new Error(result.kind);
-  return result.revision;
-}
-async function required(
-  c: ModelGatewayCustody,
-  scope: Parameters<ModelGatewayCustody['lease']>[0],
-): Promise<Extract<ModelGatewayLease, { kind: 'available' }>> {
-  const result = await c.lease(scope);
-  if (result.kind !== 'available') throw new Error(result.kind);
-  return result;
-}
-async function documents(t: Subject): Promise<unknown> {
-  return [await t.accountDocument(), await t.deviceDocument(), [...t.changes]];
-}
-async function prepareRace(target: Subject): Promise<string> {
-  const { custody: c, cloud, clock } = target;
-  cloud.record = RACE_STATES.base;
-  for (const input of [
-    { ...teamKey, apiKey: 'gw_race_team_a_0030' },
-    { ...teamKey, gatewayId: LITELLM_2_ID, apiKey: 'gw_race_team_b_0030' },
-    {
-      ...personalSlot,
-      gatewayId: PERSONAL_A_ID,
-      apiKey: 'gw_race_personal_a_0030',
-    },
-    {
-      ...teamKey,
-      baseUrlAtSave: MOVED_URL,
-      apiKey: 'gw_race_team_a_moved_0030',
-    },
-  ]) {
-    if (input.baseUrlAtSave === MOVED_URL) cloud.record = RACE_STATES.moved;
-    expect(await c.save(input)).toEqual(saved);
-    clock.now += 1000;
-  }
-  cloud.record = null;
-  const updated = await configureDevice(target);
-  if (updated.kind !== 'ok') throw new Error(updated.kind);
-  expect(await storeDeviceKey(target, RACE_DEVICE_KEY)).toEqual(saved);
-  return updated.gateway.revision;
 }
 
 export function registerModelGatewayCustodySuite(): void {
-  const subjects: Subject[] = [];
-  async function setup(
-    options?: Parameters<typeof subject>[0],
-  ): Promise<Subject> {
-    const t = await subject(options);
-    subjects.push(t);
-    return t;
-  }
-
   describe('gateway key custody (CAN-10597 G-1)', () => {
-    afterEach(() => {
-      for (const t of subjects.splice(0)) t.dispose();
-    });
-    it('ships both owned families active with their journals, the create-only seed and an admitted execution read, and stays inert while reserved', async () => {
-      for (const row of [
-        MODEL_GATEWAY_FAMILY_ROW,
-        LOCAL_MODEL_GATEWAY_FAMILY_ROW,
-      ]) {
-        expect(row).toMatchObject({ state: 'active', custody: 'owned' });
+    it('reserves both owned families with their journals, the create-only seed and an admitted execution read, and stays inert while reserved', async () => {
+      for (const [row, fileName] of [
+        [MODEL_GATEWAY_FAMILY_ROW, 'model-gateway-credentials.json'],
+        [LOCAL_MODEL_GATEWAY_FAMILY_ROW, 'local-model-gateway.json'],
+      ] as const) {
+        expect(row).toMatchObject({
+          state: 'reserved',
+          owner: 'CAN-6998',
+          wire: { op: 'family' },
+          custody: 'owned',
+          seed: 'create-only',
+          clear: 'allowed',
+          codec: 'document',
+          legacy: { fileName },
+          readPurposes: [
+            VAULT_FAMILY_EXECUTION_PURPOSE,
+            MODEL_GATEWAY_CUSTODY_PURPOSE,
+          ],
+          executionRead: 'debt',
+          selection: null,
+          journalSlot: row.family,
+        });
+        expect(row.label).toEqual(expect.any(String));
         expect(row.maxBytes).toBeLessThanOrEqual(900_000);
         expect(DAEMON_VAULT_FAMILY_ROWS).toContain(row);
-
         expect(vaultFamilyJournalSlot(row)).toBe(row.family);
         expect(servedVaultFamilySeed(row)).toBe('create-only');
+        // The custody writes through its own put; the row's family set and
+        // seed stay fenced to main's file.
         expect(row).not.toHaveProperty('unfencedSet');
-        expect(vaultFamilySeedServed(row)).toBe(true);
-        expect(vaultFamilyExecutionReadServed(row)).toBe(true);
-        expect(vaultFamilySeedServed(reserved(row))).toBe(false);
-        expect(vaultFamilyExecutionReadServed(reserved(row))).toBe(false);
+        // Reserved: no seed and no execution read; active, both are served.
+        expect(vaultFamilySeedServed(row)).toBe(false);
+        expect(vaultFamilyExecutionReadServed(row)).toBe(false);
+        expect(vaultFamilySeedServed(active(row))).toBe(true);
+        expect(vaultFamilyExecutionReadServed(active(row))).toBe(true);
       }
+      const target = await subject({ reserved: true });
+      try {
+        const notServed = { kind: 'notServed' };
+        await expect(
+          target.custody.save({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+            baseUrlAtSave: GATEWAY_URL,
+            apiKey: 'gw_never_stored',
+          }),
+        ).resolves.toEqual(notServed);
+        await expect(
+          lease(target, ORGANIZATION_ID, GATEWAY_URL),
+        ).resolves.toEqual(notServed);
+        await expect(target.custody.claimLegacy({})).resolves.toEqual(
+          notServed,
+        );
+        await expect(
+          target.custody.status({ organizationId: ORGANIZATION_ID }),
+        ).resolves.toEqual(notServed);
+        expect(await target.accountDocument()).toBeNull();
+        expect(target.changes).toEqual([]);
+      } finally {
+        target.dispose();
+      }
+    });
 
-      const t = await setup({ reserved: true });
-      t.legacy.account = t.legacy.device = 'cipher:main file';
-      const c = t.custody;
-      for (const result of [
-        await storeTeamKey(t, 'gw_never_stored'),
-        await c.lease(teamScope),
-        await c.readDevice(),
-        await c.status({ organizationId: ORGANIZATION_ID }),
-        await c.status({
+    it('keeps account and device keys apart: each family holds only its own, and a key the account may route to the device gateway answers notServed, refused as main refuses it otherwise', async () => {
+      const target = await subject();
+      try {
+        const deviceText = deviceDocument();
+        await expect(
+          seed(target, 'local-model-gateway', deviceText),
+        ).resolves.toEqual({ kind: 'committed' });
+        // Signed in: an organization key goes to the account family.
+        await expect(
+          target.custody.save({
+            expectedAccountId: ACCOUNT_ID,
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+            baseUrlAtSave: GATEWAY_URL,
+            apiKey: 'gw_account_key_0001',
+            validated: true,
+          }),
+        ).resolves.toEqual({ kind: 'saved' });
+        const accountDocument = await target.accountDocument();
+        expect(Object.values(accountDocument?.records ?? {})).toEqual([
+          expect.objectContaining({
+            accountId: ACCOUNT_ID,
+            organizationId: ORGANIZATION_ID,
+            apiKey: 'gw_account_key_0001',
+            gatewayId: LITELLM_ID,
+          }),
+        ]);
+        // While the account names a Personal organization, the device
+        // gateway's id is one it doesn't know: refused, as main refuses it.
+        const deviceKey = {
+          organizationId: DEVICE_ORGANIZATION_ID,
+          baseUrlAtSave: DEVICE_URL,
+          apiKey: 'dev_device_key_0001',
+        };
+        await expect(target.custody.save(deviceKey)).resolves.toEqual({
+          kind: 'outsideAccountPolicy',
+        });
+        await expect(
+          target.custody.clear({ organizationId: DEVICE_ORGANIZATION_ID }),
+        ).resolves.toEqual({ kind: 'unauthorized' });
+        await expect(
+          lease(target, DEVICE_ORGANIZATION_ID, DEVICE_URL),
+        ).resolves.toEqual({ kind: 'missing' });
+        // Signed out, or a guest without a Personal organization, main routes
+        // an organization the account doesn't name to the device gateway,
+        // which G-1b serves: notServed, so the caller keeps main's store.
+        const notServed = { kind: 'notServed' };
+        for (const record of [null, entry({ personal: false })]) {
+          target.cloud.record = record;
+          await expect(
+            target.custody.authorize({
+              organizationId: DEVICE_ORGANIZATION_ID,
+              baseUrl: DEVICE_URL,
+            }),
+          ).resolves.toEqual(notServed);
+          await expect(target.custody.save(deviceKey)).resolves.toEqual(
+            notServed,
+          );
+          await expect(
+            target.custody.clear({ organizationId: DEVICE_ORGANIZATION_ID }),
+          ).resolves.toEqual(notServed);
+          await expect(
+            target.custody.status({ organizationId: DEVICE_ORGANIZATION_ID }),
+          ).resolves.toEqual(notServed);
+          await expect(
+            lease(target, DEVICE_ORGANIZATION_ID, DEVICE_URL),
+          ).resolves.toEqual(notServed);
+        }
+        // A guest's own team organization is still the account's.
+        expect(
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
+        ).toBe('gw_account_key_0001');
+        // A device key's 401 is G-1b's too: this core never leased one.
+        await expect(
+          target.custody.reject({
+            rejection: {
+              accountId: 'device',
+              organizationId: DEVICE_ORGANIZATION_ID,
+              gatewayId: null,
+              endpoint: DEVICE_URL,
+              credentialVersion: '2026-12-18T00:00:00.000Z',
+            },
+            status: 401,
+          }),
+        ).resolves.toEqual(notServed);
+        // Each family holds only its own: the device record as seeded.
+        expect(await target.accountDocument()).toEqual(accountDocument);
+        expect(JSON.stringify(accountDocument)).not.toContain('dev_');
+        expect(await target.deviceDocument()).toEqual(JSON.parse(deviceText));
+        expect(target.deviceTouches.count).toBe(0);
+        expect(target.changes).toEqual([
+          { family: 'local-model-gateway' },
+          { family: 'model-gateway' },
+        ]);
+      } finally {
+        target.dispose();
+      }
+    });
+
+    it('keeps the device record across sign-out and account replacement: no account operation reads or writes it', async () => {
+      const target = await subject();
+      try {
+        const deviceText = deviceDocument({
+          conflictNotices: { [ACCOUNT_ID]: 'rev-1' },
+          keptAccountGateway: { [ACCOUNT_ID]: 'rev-1' },
+        });
+        await expect(
+          seed(target, 'local-model-gateway', deviceText),
+        ).resolves.toEqual({ kind: 'committed' });
+        const team = {
           organizationId: ORGANIZATION_ID,
           gatewayId: LITELLM_ID,
-        }),
-        await c.probeKey({ ...teamScope, apiKey: 'gw_candidate_0022' }),
-        await c.authorize({ ...teamScope, forSave: true }),
-      ])
-        expect(result).toEqual({ kind: 'notServed' });
-      expect(await t.accountDocument()).toBeNull();
-      expect(t.changes).toEqual([]);
-    });
-
-    it('keeps account and device keys apart: each family holds only its own, and the device gateway serves only while the account names no Personal organization', async () => {
-      const t = await setup();
-      const c = t.custody;
-      expect(
-        await c.save({
-          expectedAccountId: ACCOUNT_ID,
-          ...teamKey,
-          apiKey: 'gw_account_key_0001',
-          validated: true,
-        }),
-      ).toEqual({ kind: 'saved' });
-      expect(await c.readDevice()).toMatchObject({
-        kind: 'ok',
-        organizationId: DEVICE_ORGANIZATION_ID,
-        gateway: null,
-        revision: 'absent',
-      });
-      expect(await storeDeviceKey(t, 'dev_device_key_0001')).toEqual({
-        kind: 'outsideAccountPolicy',
-      });
-      expect(await t.deviceDocument()).toBeNull();
-      t.cloud.record = null;
-      expect(await configureDevice(t)).toMatchObject({
-        kind: 'ok',
-        gateway: { organizationId: DEVICE_ORGANIZATION_ID },
-      });
-      expect(
-        await c.save({
-          expectedAccountId: null,
-          ...deviceSlot,
-          apiKey: 'dev_device_key_0001',
-        }),
-      ).toEqual({ kind: 'saved' });
-      expect(value(await c.lease(deviceScope))).toBe('dev_device_key_0001');
-      const accountDocument = await t.accountDocument();
-      expect(Object.values(accountDocument?.records ?? {})).toEqual([
-        expect.objectContaining({
-          ...owner,
-          apiKey: 'gw_account_key_0001',
-          gatewayId: LITELLM_ID,
-        }),
-      ]);
-      expect(await t.deviceDocument()).toMatchObject({
-        organizationId: DEVICE_ORGANIZATION_ID,
-        credentials: {
-          [DEVICE_URL]: { apiKey: 'dev_device_key_0001' },
-        },
-      });
-      expect(JSON.stringify(accountDocument)).not.toContain('dev_device');
-      expect(JSON.stringify(await t.deviceDocument())).not.toContain(
-        'gw_account',
-      );
-      expect(await c.clear({ organizationId: DEVICE_ORGANIZATION_ID })).toEqual(
-        { kind: 'cleared' },
-      );
-      expect(await t.accountDocument()).toEqual(accountDocument);
-      expect(await c.readDevice()).toMatchObject({
-        kind: 'ok',
-        endpointHosts: ['device.example.test'],
-      });
-    });
-
-    it('keeps the device record across sign-out and account replacement, and serves it again once signed out', async () => {
-      const t = await setup();
-      const c = t.custody;
-      t.cloud.record = null;
-      await configureDevice(t);
-      await storeDeviceKey(t, 'dev_device_key_0002');
-      expect(
-        await c.recordConflictNotice({
-          accountId: ACCOUNT_ID,
-          revision: 'rev-1',
-        }),
-      ).toEqual({ kind: 'ok', recorded: true });
-      expect(
-        await c.recordConflictNotice({
-          accountId: ACCOUNT_ID,
-          revision: 'rev-1',
-        }),
-      ).toEqual({ kind: 'ok', recorded: false });
-      await c.recordKeptAccountChoice({
-        accountId: ACCOUNT_ID,
-        revision: 'rev-1',
-      });
-      const before = await t.deviceDocument();
-      t.cloud.record = entry();
-      expect(await c.lease(deviceScope)).toEqual(missing);
-      t.cloud.record = entry({ accountId: OTHER_ACCOUNT_ID });
-      expect(
-        await c.status({ organizationId: DEVICE_ORGANIZATION_ID }),
-      ).toMatchObject({ kind: 'ok', hasKey: false });
-      t.cloud.record = null;
-      expect(await t.deviceDocument()).toEqual(before);
-      expect(value(await c.lease(deviceScope))).toBe('dev_device_key_0002');
-      expect(await c.readKeptAccountChoice({ accountId: ACCOUNT_ID })).toEqual({
-        kind: 'ok',
-        revision: 'rev-1',
-      });
-      t.cloud.record = entry({ personal: false });
-      expect(value(await c.lease(deviceScope))).toBe('dev_device_key_0002');
+          baseUrlAtSave: GATEWAY_URL,
+        };
+        // Sign in, write, switch accounts, clear, sign out.
+        await expect(
+          target.custody.save({ ...team, apiKey: 'gw_account_key_0002' }),
+        ).resolves.toEqual({ kind: 'saved' });
+        await expect(target.custody.claimLegacy({})).resolves.toMatchObject({
+          kind: 'ok',
+        });
+        target.cloud.record = entry({ accountId: OTHER_ACCOUNT_ID });
+        await expect(
+          target.custody.save({ ...team, apiKey: 'gw_other_key_0002' }),
+        ).resolves.toEqual({ kind: 'saved' });
+        await expect(
+          target.custody.clear({ organizationId: ORGANIZATION_ID }),
+        ).resolves.toEqual({ kind: 'cleared' });
+        target.cloud.record = null;
+        await expect(
+          target.custody.clear({ organizationId: ORGANIZATION_ID }),
+        ).resolves.toEqual({ kind: 'notServed' });
+        expect(await target.deviceDocument()).toEqual(JSON.parse(deviceText));
+        // Signed in again, the account's own key is where it left it.
+        target.cloud.record = entry();
+        expect(
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
+        ).toBe('gw_account_key_0002');
+        expect(await target.deviceDocument()).toEqual(JSON.parse(deviceText));
+        expect(target.deviceTouches.count).toBe(0);
+      } finally {
+        target.dispose();
+      }
     });
 
     it('answers accountChanged whenever the daemon account differs from the expected one, a signed-out daemon included, and changes nothing', async () => {
-      const t = await setup();
-      const c = t.custody;
-      const changed = { kind: 'accountChanged' };
-      const save = (
-        expectedAccountId: string | null,
-      ): ReturnType<ModelGatewayCustody['save']> =>
-        c.save({
-          expectedAccountId,
-          ...teamKey,
-          apiKey: 'gw_account_key_0003',
-        });
-      expect(await save(OTHER_ACCOUNT_ID)).toEqual(changed);
-      expect(await save(null)).toEqual(changed);
-      t.cloud.record = null;
-      expect(await save(ACCOUNT_ID)).toEqual(changed);
-      expect(
-        await c.lease({
+      const target = await subject();
+      try {
+        const changed = { kind: 'accountChanged' };
+        const save = (
+          expectedAccountId: string | null,
+        ): ReturnType<ModelGatewayCustody['save']> =>
+          target.custody.save({
+            expectedAccountId,
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+            baseUrlAtSave: GATEWAY_URL,
+            apiKey: 'gw_account_key_0003',
+          });
+        await expect(save(OTHER_ACCOUNT_ID)).resolves.toEqual(changed);
+        await expect(save(null)).resolves.toEqual(changed);
+        target.cloud.record = null;
+        await expect(save(ACCOUNT_ID)).resolves.toEqual(changed);
+        await expect(
+          target.custody.lease({
+            expectedAccountId: ACCOUNT_ID,
+            organizationId: ORGANIZATION_ID,
+            baseUrl: GATEWAY_URL,
+          }),
+        ).resolves.toEqual(changed);
+        expect(await target.accountDocument()).toBeNull();
+        // A save that authorized before its probe, under an account replaced
+        // since, refuses rather than writing to the new account's slot.
+        target.cloud.record = entry();
+        const authorized = await target.custody.authorize({
           expectedAccountId: ACCOUNT_ID,
-          ...teamScope,
-        }),
-      ).toEqual(changed);
-      expect(await t.accountDocument()).toBeNull();
-      t.cloud.record = entry();
-      const authorized = await c.authorize({
-        expectedAccountId: ACCOUNT_ID,
-        ...approvedTeam,
-      });
-      expect(authorized).toMatchObject({
-        kind: 'authorized',
-        accountId: ACCOUNT_ID,
-      });
-      if (authorized.kind !== 'authorized') throw new Error('unreachable');
-      t.cloud.record = entry({ accountId: OTHER_ACCOUNT_ID });
-      expect(
-        await c.save({
-          ...teamKey,
-          apiKey: 'gw_account_key_0003',
-          authorized,
-        }),
-      ).toEqual(changed);
-      expect(await t.accountDocument()).toBeNull();
-      expect(
-        await c.authorize({
           organizationId: ORGANIZATION_ID,
           gatewayId: LITELLM_ID,
-          baseUrl: MOVED_URL,
-        }),
-      ).toEqual({ kind: 'outsideAccountPolicy' });
+          baseUrl: GATEWAY_URL,
+        });
+        expect(authorized).toMatchObject({
+          kind: 'authorized',
+          accountId: ACCOUNT_ID,
+        });
+        if (authorized.kind !== 'authorized') throw new Error('unreachable');
+        target.cloud.record = entry({ accountId: OTHER_ACCOUNT_ID });
+        await expect(
+          target.custody.save({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+            baseUrlAtSave: GATEWAY_URL,
+            apiKey: 'gw_account_key_0003',
+            authorized,
+          }),
+        ).resolves.toEqual(changed);
+        expect(await target.accountDocument()).toBeNull();
+        // Outside the policy (another URL than the gateway's) before any write.
+        await expect(
+          target.custody.authorize({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+            baseUrl: MOVED_URL,
+          }),
+        ).resolves.toEqual({ kind: 'outsideAccountPolicy' });
+      } finally {
+        target.dispose();
+      }
     });
 
     it('never lets a late rejection touch a newer key: only a 401 records, only against the exact version it leased', async () => {
-      const t = await setup();
-      const c = t.custody;
-      const save = (apiKey: string): ReturnType<ModelGatewayCustody['save']> =>
-        c.save({
-          ...teamKey,
-          apiKey,
-          validated: true,
+      const target = await subject();
+      try {
+        const save = (
+          apiKey: string,
+        ): ReturnType<ModelGatewayCustody['save']> =>
+          target.custody.save({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+            baseUrlAtSave: GATEWAY_URL,
+            apiKey,
+            validated: true,
+          });
+        await save('gw_first_key_0004');
+        const first = await lease(
+          target,
+          ORGANIZATION_ID,
+          GATEWAY_URL,
+          LITELLM_ID,
+        );
+        if (first.kind !== 'available') throw new Error('No first lease');
+        expect(first).toMatchObject({
+          value: 'gw_first_key_0004',
+          rejection: {
+            accountId: ACCOUNT_ID,
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+            endpoint: GATEWAY_URL,
+            credentialVersion: first.credentialVersion,
+          },
         });
-      await save('gw_first_key_0004');
-      const first = await lease(t, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID);
-      if (first.kind !== 'available') throw new Error('No first lease');
-      expect(first).toMatchObject({
-        value: 'gw_first_key_0004',
-        rejection: {
-          ...owner,
-          gatewayId: LITELLM_ID,
-          endpoint: GATEWAY_URL,
-          credentialVersion: first.credentialVersion,
-        },
-      });
-      await save('gw_second_key_0004');
-      const second = await lease(t, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID);
-      if (second.kind !== 'available') throw new Error('No second lease');
-      expect(second.value).toBe('gw_second_key_0004');
-      expect(Date.parse(second.credentialVersion)).toBeGreaterThan(
-        Date.parse(first.credentialVersion),
-      );
-      const before = await t.accountDocument();
-      expect(
-        await c.reject({ rejection: first.rejection, status: 401 }),
-      ).toEqual({ kind: 'stale' });
-      expect(
-        await c.reject({ rejection: second.rejection, status: 403 }),
-      ).toEqual({ kind: 'ignored' });
-      for (const rejection of [
-        { ...second.rejection, gatewayId: LITELLM_2_ID },
-        { ...second.rejection, endpoint: MOVED_URL },
-        { ...second.rejection, accountId: OTHER_ACCOUNT_ID },
-      ])
-        expect(await c.reject({ rejection, status: 401 })).toEqual({
-          kind: 'stale',
+        // Saved again in the same millisecond: still a newer version.
+        await save('gw_second_key_0004');
+        const second = await lease(
+          target,
+          ORGANIZATION_ID,
+          GATEWAY_URL,
+          LITELLM_ID,
+        );
+        if (second.kind !== 'available') throw new Error('No second lease');
+        expect(second.value).toBe('gw_second_key_0004');
+        expect(Date.parse(second.credentialVersion)).toBeGreaterThan(
+          Date.parse(first.credentialVersion),
+        );
+        const before = await target.accountDocument();
+        await expect(
+          target.custody.reject({ rejection: first.rejection, status: 401 }),
+        ).resolves.toEqual({ kind: 'stale' });
+        // A 403 is a plan or policy refusal, not a bad key.
+        await expect(
+          target.custody.reject({ rejection: second.rejection, status: 403 }),
+        ).resolves.toEqual({ kind: 'ignored' });
+        // Another gateway or endpoint never matches.
+        for (const rejection of [
+          { ...second.rejection, gatewayId: LITELLM_2_ID },
+          { ...second.rejection, endpoint: MOVED_URL },
+          { ...second.rejection, accountId: OTHER_ACCOUNT_ID },
+        ])
+          await expect(
+            target.custody.reject({ rejection, status: 401 }),
+          ).resolves.toEqual({ kind: 'stale' });
+        expect(await target.accountDocument()).toEqual(before);
+        await expect(
+          target.custody.reject({ rejection: second.rejection, status: 401 }),
+        ).resolves.toEqual({ kind: 'recorded' });
+        await expect(
+          lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID),
+        ).resolves.toEqual({ kind: 'missing' });
+        await expect(
+          target.custody.status({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+          }),
+        ).resolves.toMatchObject({
+          kind: 'ok',
+          hasKey: true,
+          validated: false,
+          lastError: 'Gateway returned HTTP 401.',
         });
-      expect(await t.accountDocument()).toEqual(before);
-      expect(
-        await c.reject({ rejection: second.rejection, status: 401 }),
-      ).toEqual({ kind: 'recorded' });
-      expect(await c.lease(approvedTeam)).toEqual(missing);
-      expect(
-        await c.status({
-          organizationId: ORGANIZATION_ID,
-          gatewayId: LITELLM_ID,
-        }),
-      ).toMatchObject({
-        kind: 'ok',
-        hasKey: true,
-        validated: false,
-        lastError: 'Gateway returned HTTP 401.',
-      });
-      t.cloud.record = null;
-      await configureDevice(t);
-      await storeDeviceKey(t, 'dev_first_key_0004');
-      const device = await c.lease(deviceScope);
-      if (device.kind !== 'available') throw new Error('No device lease');
-      await storeDeviceKey(t, 'dev_second_key_0004');
-      expect(
-        await c.reject({ rejection: device.rejection, status: 401 }),
-      ).toEqual({ kind: 'stale' });
-      expect(value(await c.lease(deviceScope))).toBe('dev_second_key_0004');
+      } finally {
+        target.dispose();
+      }
     });
 
     it('keeps a leased legacy key rejectable across the one-time legacy claim: a late 401 still invalidates it, and only it', async () => {
-      const t = await setup();
-      const c = t.custody;
-      const legacyKey = modelGatewayCredentialKey(ACCOUNT_ID, ORGANIZATION_ID);
-      expect(
-        await seed(
-          t,
-          'model-gateway',
-          JSON.stringify({
-            version: 2,
-            records: {
-              [legacyKey]: {
-                ...owner,
-                apiKey: 'gw_legacy_untagged_0031',
-                baseUrlAtSave: GATEWAY_URL,
-                updatedAt: '2026-12-18T00:00:00.000Z',
-                validated: true,
+      const target = await subject();
+      try {
+        const legacyKey = modelGatewayCredentialKey(
+          ACCOUNT_ID,
+          ORGANIZATION_ID,
+        );
+        // A key an earlier build saved into the legacy slot, naming no gateway.
+        await expect(
+          seed(
+            target,
+            'model-gateway',
+            JSON.stringify({
+              version: 2,
+              records: {
+                [legacyKey]: {
+                  accountId: ACCOUNT_ID,
+                  organizationId: ORGANIZATION_ID,
+                  apiKey: 'gw_legacy_untagged_0031',
+                  baseUrlAtSave: GATEWAY_URL,
+                  updatedAt: '2026-12-18T00:00:00.000Z',
+                  validated: true,
+                },
               },
-            },
-          }),
-        ),
-      ).toMatchObject({ kind: 'committed' });
-      const leased = await lease(t, ORGANIZATION_ID, GATEWAY_URL);
-      if (leased.kind !== 'available') throw new Error('No legacy lease');
-      expect(leased).toMatchObject({
-        value: 'gw_legacy_untagged_0031',
-        rejection: { gatewayId: null, endpoint: GATEWAY_URL },
-      });
-      expect(await c.claimLegacy({})).toEqual({
-        kind: 'ok',
-        changed: true,
-      });
-      const claimed = (await t.accountDocument())?.records[legacyKey];
-      expect(claimed).toMatchObject({
-        gatewayId: LITELLM_ID,
-        updatedAt: leased.credentialVersion,
-      });
-      const before = await t.accountDocument();
-      for (const rejection of [
-        { ...leased.rejection, gatewayId: LITELLM_2_ID },
-        { ...leased.rejection, endpoint: MOVED_URL },
-        { ...leased.rejection, accountId: OTHER_ACCOUNT_ID },
-        {
-          ...leased.rejection,
-          credentialVersion: '2026-12-18T00:00:00.001Z',
-        },
-      ])
-        expect(await c.reject({ rejection, status: 401 })).toEqual({
-          kind: 'stale',
-        });
-      expect(await t.accountDocument()).toEqual(before);
-      expect(
-        await c.reject({ rejection: leased.rejection, status: 401 }),
-      ).toEqual({ kind: 'recorded' });
-      expect(await lease(t, ORGANIZATION_ID, GATEWAY_URL)).toEqual(missing);
-      expect(await c.lease(approvedTeam)).toEqual(missing);
-    });
-
-    it("names legacy keys by the caller's defaults only for organizations the account's record holds (CAN-10598 G-2c)", async () => {
-      const t = await setup();
-      const c = t.custody;
-      const FOREIGN_ORGANIZATION_ID = '99999999-9999-4999-8999-999999999999';
-      const fingerprint = gatewayUrlFingerprint(GATEWAY_URL);
-      if (fingerprint === null) throw new Error('No fingerprint');
-      const legacyOf = (organizationId: string): string =>
-        modelGatewayCredentialKey(ACCOUNT_ID, organizationId);
-      const unnamed = (organizationId: string, apiKey: string): object => ({
-        accountId: ACCOUNT_ID,
-        organizationId,
-        apiKey,
-        baseUrlAtSave: GATEWAY_URL,
-        updatedAt: '2026-12-18T00:00:00.000Z',
-        validated: true,
-      });
-      expect(
-        await seed(
-          t,
-          'model-gateway',
-          JSON.stringify({
-            version: 2,
-            records: {
-              [legacyOf(ORGANIZATION_ID)]: unnamed(
-                ORGANIZATION_ID,
-                'gw_legacy_held_0040',
-              ),
-              [legacyOf(FOREIGN_ORGANIZATION_ID)]: unnamed(
-                FOREIGN_ORGANIZATION_ID,
-                'gw_legacy_foreign_0041',
-              ),
-            },
-          }),
-        ),
-      ).toMatchObject({ kind: 'committed' });
-      expect(
-        await c.claimLegacy({
-          expectedAccountId: ACCOUNT_ID,
-          defaults: [ORGANIZATION_ID, FOREIGN_ORGANIZATION_ID].map(
-            (organizationId) => ({
-              organizationId,
-              gatewayId: LITELLM_2_ID,
-              baseUrlFingerprint: fingerprint,
             }),
           ),
-        }),
-      ).toEqual({ kind: 'ok', changed: true });
-      const records = (await t.accountDocument())?.records ?? {};
-      expect(records[legacyOf(ORGANIZATION_ID)]).toMatchObject({
-        gatewayId: LITELLM_2_ID,
-      });
-      expect(records[legacyOf(FOREIGN_ORGANIZATION_ID)]).not.toHaveProperty(
-        'gatewayId',
-      );
+        ).resolves.toMatchObject({ kind: 'committed' });
+        const leased = await lease(target, ORGANIZATION_ID, GATEWAY_URL);
+        if (leased.kind !== 'available') throw new Error('No legacy lease');
+        expect(leased).toMatchObject({
+          value: 'gw_legacy_untagged_0031',
+          rejection: { gatewayId: null, endpoint: GATEWAY_URL },
+        });
+        // The claim tags the record in place: same key, URL and version.
+        await expect(target.custody.claimLegacy({})).resolves.toEqual({
+          kind: 'ok',
+          changed: true,
+        });
+        const claimed = (await target.accountDocument())?.records[legacyKey];
+        expect(claimed).toMatchObject({
+          gatewayId: LITELLM_ID,
+          updatedAt: leased.credentialVersion,
+        });
+        const before = await target.accountDocument();
+        // Account, organization, endpoint and version still have to match.
+        for (const rejection of [
+          { ...leased.rejection, gatewayId: LITELLM_2_ID },
+          { ...leased.rejection, endpoint: MOVED_URL },
+          { ...leased.rejection, accountId: OTHER_ACCOUNT_ID },
+          {
+            ...leased.rejection,
+            credentialVersion: '2026-12-18T00:00:00.001Z',
+          },
+        ])
+          await expect(
+            target.custody.reject({ rejection, status: 401 }),
+          ).resolves.toEqual({ kind: 'stale' });
+        expect(await target.accountDocument()).toEqual(before);
+        // The 401 for the key the lease issued lands after the claim.
+        await expect(
+          target.custody.reject({ rejection: leased.rejection, status: 401 }),
+        ).resolves.toEqual({ kind: 'recorded' });
+        await expect(
+          lease(target, ORGANIZATION_ID, GATEWAY_URL),
+        ).resolves.toEqual({ kind: 'missing' });
+        await expect(
+          lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID),
+        ).resolves.toEqual({ kind: 'missing' });
+      } finally {
+        target.dispose();
+      }
     });
 
     it("never reissues a cleared key's version: a late 401 for it leaves a key saved after the clear at the same clock", async () => {
-      const t = await setup();
-      const c = t.custody;
-
-      for (const mode of ['clear', 'blank', 'device key', 'device record']) {
-        const device = mode.startsWith('device');
-        if (device && t.cloud.record !== null) {
-          t.cloud.record = null;
-          await configureDevice(t);
-        }
-        const scope = device ? deviceScope : approvedTeam;
-        const slot = device ? deviceSlot : teamKey;
-        const apiKey = 'gw_after_0020';
-        await c.save({ ...slot, apiKey: 'gw_before_0020' });
-        const before = await required(c, scope);
-        if (mode === 'device record') {
-          await c.clearDevice({ expectedRevision: await revisionOf(c) });
-          await configureDevice(t);
-        } else {
-          const cleared =
-            mode === 'blank'
-              ? await c.save({ ...slot, apiKey: '' })
-              : await c.clear({
-                  organizationId: scope.organizationId,
-                  ...(!device && { gatewayId: LITELLM_ID }),
-                });
-          expect(cleared.kind).toBe('cleared');
-        }
-        expect(await c.lease(scope)).toEqual(missing);
-        if (!device)
-          expect(await t.accountDocument()).toEqual({
+      // The subject's clock stands still throughout.
+      const target = await subject();
+      try {
+        const leased = async (
+          organizationId: string,
+          baseUrl: string,
+          gatewayId?: string,
+        ): Promise<Extract<ModelGatewayLease, { kind: 'available' }>> => {
+          const result = await lease(
+            target,
+            organizationId,
+            baseUrl,
+            gatewayId,
+          );
+          if (result.kind !== 'available') throw new Error('No lease');
+          return result;
+        };
+        const account = {
+          organizationId: ORGANIZATION_ID,
+          gatewayId: LITELLM_ID,
+          baseUrlAtSave: GATEWAY_URL,
+        };
+        // Both of the account's clears: the gateway clear and a blank save.
+        for (const clear of [
+          (): Promise<unknown> =>
+            target.custody.clear({
+              organizationId: ORGANIZATION_ID,
+              gatewayId: LITELLM_ID,
+            }),
+          (): Promise<unknown> =>
+            target.custody.save({ ...account, apiKey: '' }),
+        ]) {
+          await target.custody.save({ ...account, apiKey: 'gw_before_0020' });
+          const before = await leased(ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID);
+          await expect(clear()).resolves.toMatchObject({ kind: 'cleared' });
+          // The empty document keeps the cleared key's version.
+          expect(await target.accountDocument()).toEqual({
             version: 2,
             records: {},
             lastCredentialVersion: before.credentialVersion,
           });
-        await c.save({ ...slot, apiKey });
-        const after = await required(c, scope);
-        expect(Date.parse(after.credentialVersion)).toBeGreaterThan(
-          Date.parse(before.credentialVersion),
-        );
-        expect(
-          await c.reject({ rejection: before.rejection, status: 401 }),
-        ).toEqual({ kind: 'stale' });
-        expect(value(await c.lease(scope))).toBe(apiKey);
+          await target.custody.save({ ...account, apiKey: 'gw_after_0020' });
+          const after = await leased(ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID);
+          expect(Date.parse(after.credentialVersion)).toBeGreaterThan(
+            Date.parse(before.credentialVersion),
+          );
+          await expect(
+            target.custody.reject({ rejection: before.rejection, status: 401 }),
+          ).resolves.toEqual({ kind: 'stale' });
+          expect(after.value).toBe('gw_after_0020');
+          expect(
+            value(
+              await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID),
+            ),
+          ).toBe('gw_after_0020');
+          await target.custody.clear({ organizationId: ORGANIZATION_ID });
+        }
+      } finally {
+        target.dispose();
       }
     });
 
     it('cancels a save only before its put: an abort past the dispatch mark still commits, and a put that may have committed answers outcomeUnknown', async () => {
       const fault = { commitThenThrow: false };
-      const t = await setup({
+      const target = await subject({
         faults: {
           sync: (commit): void => {
             commit();
@@ -1088,633 +1018,751 @@ export function registerModelGatewayCustodySuite(): void {
           },
         },
       });
-      const input = teamKey;
-      const early = new AbortController();
-      early.abort();
-      const marks: string[] = [];
-      expect(
-        await t.custody.save({
-          ...input,
-          apiKey: 'gw_cancelled_0021',
-          signal: early.signal,
-          markDispatched: () => marks.push('early'),
-        }),
-      ).toEqual({ kind: 'cancelled' });
-      expect(marks).toEqual([]);
-      expect(await t.accountDocument()).toBeNull();
-      const late = new AbortController();
-      await expect(
-        t.custody.save({
-          ...input,
-          apiKey: 'gw_dispatched_0021',
-          signal: late.signal,
-          markDispatched: () => {
-            marks.push('late');
-            late.abort();
-          },
-        }),
-      ).resolves.toEqual({ kind: 'saved' });
-      expect(marks).toEqual(['late']);
-      expect(
-        value(await lease(t, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
-      ).toBe('gw_dispatched_0021');
-      t.changes.length = 0;
-      fault.commitThenThrow = true;
-      expect(
-        await t.custody.save({
-          ...input,
-          apiKey: 'gw_uncertain_0021',
-          markDispatched: () => marks.push('uncertain'),
-        }),
-      ).toEqual({ kind: 'outcomeUnknown' });
-
-      expect(marks).toEqual(['late', 'uncertain']);
-      expect(t.changes).toEqual([{ family: 'model-gateway' }]);
-      expect(await lease(t, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)).toEqual({
-        kind: 'storageUnavailable',
-      });
+      try {
+        const input = {
+          organizationId: ORGANIZATION_ID,
+          gatewayId: LITELLM_ID,
+          baseUrlAtSave: GATEWAY_URL,
+        };
+        // Aborted before the put: cancelled, nothing written, never marked.
+        const early = new AbortController();
+        early.abort();
+        const marks: string[] = [];
+        await expect(
+          target.custody.save({
+            ...input,
+            apiKey: 'gw_cancelled_0021',
+            signal: early.signal,
+            markDispatched: () => marks.push('early'),
+          }),
+        ).resolves.toEqual({ kind: 'cancelled' });
+        expect(marks).toEqual([]);
+        expect(await target.accountDocument()).toBeNull();
+        // Aborted at the mark, as the put starts: the put commits, and the
+        // dispatcher (not the custody) answers the caller outcome-unknown.
+        const late = new AbortController();
+        await expect(
+          target.custody.save({
+            ...input,
+            apiKey: 'gw_dispatched_0021',
+            signal: late.signal,
+            markDispatched: () => {
+              marks.push('late');
+              late.abort();
+            },
+          }),
+        ).resolves.toEqual({ kind: 'saved' });
+        expect(marks).toEqual(['late']);
+        expect(
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
+        ).toBe('gw_dispatched_0021');
+        // The store commits, then its sync fails: the put's outcome is
+        // unknown, never a definite failure, and announced as a change so a
+        // subscriber retires the key it leased.
+        target.changes.length = 0;
+        fault.commitThenThrow = true;
+        await expect(
+          target.custody.save({
+            ...input,
+            apiKey: 'gw_uncertain_0021',
+            markDispatched: () => marks.push('uncertain'),
+          }),
+        ).resolves.toEqual({ kind: 'outcomeUnknown' });
+        expect(fault.commitThenThrow).toBe(false);
+        expect(marks).toEqual(['late', 'uncertain']);
+        expect(target.changes).toEqual([{ family: 'model-gateway' }]);
+        // The vault holds the entry unconfirmed: reads fail closed.
+        await expect(
+          lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID),
+        ).resolves.toEqual({ kind: 'storageUnavailable' });
+      } finally {
+        target.dispose();
+      }
     });
 
     it('fences every mutation by its request: one aborted while it waits behind a held put, or after its reads and before its put, writes nothing and is never marked dispatched; unaborted, the same call writes', async () => {
-      let holdNextDevicePut: (() => Promise<void>) | null = null;
+      /** Holds the next account put after it commits, until released. */
+      let holdNextAccountPut: (() => Promise<void>) | null = null;
+      /** Aborted by the next document read: the abort lands before the put. */
       let abortOnRead: AbortController | null = null;
       const onRead = (): Promise<void> => {
         abortOnRead?.abort();
         abortOnRead = null;
         return Promise.resolve();
       };
-      const target = await setup({
+      const target = await subject({
         afterAccountRead: onRead,
-        afterDeviceRead: onRead,
-        afterDeviceWrite: () => {
-          const hold = holdNextDevicePut;
-          holdNextDevicePut = null;
+        afterAccountWrite: () => {
+          const hold = holdNextAccountPut;
+          holdNextAccountPut = null;
           return hold ? hold() : Promise.resolve();
         },
       });
-      const c = target.custody;
-      const legacyKey = modelGatewayCredentialKey(ACCOUNT_ID, ORGANIZATION_ID);
-      const record = {
-        ...owner,
-        apiKey: 'gw_fence_legacy_0041',
-        baseUrlAtSave: GATEWAY_URL,
-        updatedAt: '2026-12-18T00:00:00.000Z',
-        validated: true,
-      };
-      expect(
-        await seed(
-          target,
-          'model-gateway',
-          JSON.stringify({ version: 2, records: { [legacyKey]: record } }),
-        ),
-      ).toMatchObject({ kind: 'committed' });
-      type Row = [
-        string,
-        (f: ModelGatewayMutationFence) => Promise<unknown>,
-        object,
-      ];
-      async function* operations(): AsyncGenerator<Row> {
-        const apiKey = 'gw_fence_key_0041';
-        const recorded = { kind: 'recorded' };
-        const cleared = { kind: 'cleared' };
-        const deleted = { kind: 'ok', deleted: true };
-        yield [
-          'claim',
-          (f): Promise<unknown> => c.claimLegacy(f),
-          { kind: 'ok', changed: true },
-        ];
-        async function* keyOperations(
-          name: 'team' | 'device',
-        ): AsyncGenerator<Row> {
-          const slot = name === 'team' ? teamKey : deviceSlot;
-          const scope = name === 'team' ? approvedTeam : deviceScope;
-          const clear = {
-            organizationId: scope.organizationId,
-            ...(name === 'team' && { gatewayId: LITELLM_ID }),
-          };
-          yield [
-            name + ' save',
-            (f): Promise<unknown> => c.save({ ...slot, apiKey, ...f }),
-            saved,
-          ];
-          const { rejection } = await required(c, scope);
-          yield [
-            name + ' 401',
-            (f): Promise<unknown> => c.reject({ rejection, status: 401, ...f }),
-            recorded,
-          ];
-          yield [
-            name + ' clear',
-            (f): Promise<unknown> => c.clear({ ...clear, ...f }),
-            cleared,
-          ];
-        }
-        yield* keyOperations('team');
-        await storeTeamKey(target, apiKey);
-        target.cloud.record = entry({
-          policies: [{ gatewayId: LITELLM_ID, baseUrl: MOVED_URL }],
-          fingerprints: true,
-        });
-        const baseUrlFingerprint = gatewayUrlFingerprint(GATEWAY_URL);
-        if (!baseUrlFingerprint) throw new Error('No fingerprint');
-        const endpoint = {
-          ...owner,
-          baseUrlFingerprint,
+      try {
+        const legacyKey = modelGatewayCredentialKey(
+          ACCOUNT_ID,
+          ORGANIZATION_ID,
+        );
+        await expect(
+          seed(
+            target,
+            'model-gateway',
+            JSON.stringify({
+              version: 2,
+              records: {
+                [legacyKey]: {
+                  accountId: ACCOUNT_ID,
+                  organizationId: ORGANIZATION_ID,
+                  apiKey: 'gw_fence_legacy_0041',
+                  baseUrlAtSave: GATEWAY_URL,
+                  updatedAt: '2026-12-18T00:00:00.000Z',
+                  validated: true,
+                },
+              },
+            }),
+          ),
+        ).resolves.toMatchObject({ kind: 'committed' });
+        const rejectionOf = async (
+          organizationId: string,
+          baseUrl: string,
+          gatewayId?: string,
+        ): Promise<
+          Extract<ModelGatewayLease, { kind: 'available' }>['rejection']
+        > => {
+          const leased = await lease(
+            target,
+            organizationId,
+            baseUrl,
+            gatewayId,
+          );
+          if (leased.kind !== 'available') throw new Error('No lease');
+          return leased.rejection;
+        };
+        const saveKey = async (
+          input: Parameters<ModelGatewayCustody['save']>[0],
+        ): Promise<void> => {
+          const saved = await target.custody.save(input);
+          if (saved.kind !== 'saved')
+            throw new Error(`Setup save: ${saved.kind}`);
+        };
+        const fingerprint = gatewayUrlFingerprint(GATEWAY_URL);
+        if (fingerprint === null) throw new Error('No fingerprint');
+        const team = {
+          organizationId: ORGANIZATION_ID,
           gatewayId: LITELLM_ID,
+          baseUrlAtSave: GATEWAY_URL,
         };
-        yield [
-          'endpoint',
-          (f): Promise<unknown> => c.clearForEndpoint({ ...endpoint, ...f }),
-          deleted,
-        ];
-        target.cloud.record = entry({ policies: [TEAM_A, TEAM_B] });
-        const removed = { ...owner, gatewayId: LITELLM_2_ID };
-        await c.save({ ...teamKey, gatewayId: LITELLM_2_ID, apiKey });
-        target.cloud.record = entry({ policies: [TEAM_A] });
-        yield [
-          'removed',
-          (f): Promise<unknown> =>
-            c.clearForRemovedGateway({ ...removed, ...f }),
-          deleted,
-        ];
-        target.cloud.record = null;
-        const patch = {
-          ...deviceConfig,
-          expectedRevision: await revisionOf(c),
+        type Run = (fence: ModelGatewayMutationFence) => Promise<unknown>;
+        interface Mutation {
+          readonly name: string;
+          readonly method: keyof ModelGatewayCustody;
+          /** Puts the world where the call writes, and returns the call. */
+          readonly prepare: () => Promise<Run>;
+          /** The unaborted call's result. */
+          readonly wrote: unknown;
+        }
+        const signedIn = (record = entry()): void => {
+          target.cloud.record = record;
         };
-        yield [
-          'config',
-          (f): Promise<unknown> => c.updateDevice(patch, f),
-          { kind: 'ok' },
+        // In order: each call's world is the one the calls before it left.
+        const mutations: readonly Mutation[] = [
+          {
+            name: 'legacy claim',
+            method: 'claimLegacy',
+            prepare: () => {
+              signedIn();
+              return Promise.resolve((fence) =>
+                target.custody.claimLegacy({ ...fence }),
+              );
+            },
+            wrote: { kind: 'ok', changed: true },
+          },
+          {
+            name: 'team save',
+            method: 'save',
+            prepare: () => {
+              signedIn();
+              return Promise.resolve((fence) =>
+                target.custody.save({
+                  ...team,
+                  apiKey: 'gw_fence_team_0041',
+                  ...fence,
+                }),
+              );
+            },
+            wrote: { kind: 'saved' },
+          },
+          {
+            name: 'team 401',
+            method: 'reject',
+            prepare: async () => {
+              signedIn();
+              const rejection = await rejectionOf(
+                ORGANIZATION_ID,
+                GATEWAY_URL,
+                LITELLM_ID,
+              );
+              return (fence) =>
+                target.custody.reject({ rejection, status: 401, ...fence });
+            },
+            wrote: { kind: 'recorded' },
+          },
+          {
+            name: 'team gateway clear',
+            method: 'clear',
+            prepare: () => {
+              signedIn();
+              return Promise.resolve((fence) =>
+                target.custody.clear({
+                  organizationId: ORGANIZATION_ID,
+                  gatewayId: LITELLM_ID,
+                  ...fence,
+                }),
+              );
+            },
+            wrote: { kind: 'cleared' },
+          },
+          {
+            name: 'endpoint clear',
+            method: 'clearForEndpoint',
+            prepare: async () => {
+              signedIn();
+              await saveKey({ ...team, apiKey: 'gw_fence_endpoint_0041' });
+              signedIn(
+                entry({
+                  policies: [{ gatewayId: LITELLM_ID, baseUrl: MOVED_URL }],
+                  fingerprints: true,
+                }),
+              );
+              return (fence) =>
+                target.custody.clearForEndpoint({
+                  accountId: ACCOUNT_ID,
+                  organizationId: ORGANIZATION_ID,
+                  baseUrlFingerprint: fingerprint,
+                  gatewayId: LITELLM_ID,
+                  ...fence,
+                });
+            },
+            wrote: { kind: 'ok', deleted: true },
+          },
+          {
+            name: 'removed gateway clear',
+            method: 'clearForRemovedGateway',
+            prepare: async () => {
+              signedIn(entry({ policies: [TEAM_A, TEAM_B] }));
+              await saveKey({
+                organizationId: ORGANIZATION_ID,
+                gatewayId: LITELLM_2_ID,
+                baseUrlAtSave: GATEWAY_URL,
+                apiKey: 'gw_fence_removed_0041',
+              });
+              signedIn(entry({ policies: [TEAM_A] }));
+              return (fence) =>
+                target.custody.clearForRemovedGateway({
+                  accountId: ACCOUNT_ID,
+                  organizationId: ORGANIZATION_ID,
+                  gatewayId: LITELLM_2_ID,
+                  ...fence,
+                });
+            },
+            wrote: { kind: 'ok', deleted: true },
+          },
         ];
-        yield* keyOperations('device');
-        const notice = {
-          accountId: ACCOUNT_ID,
-          revision: await revisionOf(c),
-        };
-        yield [
-          'notice',
-          (f): Promise<unknown> => c.recordConflictNotice({ ...notice, ...f }),
-          { kind: 'ok', recorded: true },
+        // Every method that isn't a read is a mutation, and is driven here.
+        const reads: readonly string[] = [
+          'served',
+          'authorize',
+          'status',
+          'lease',
+          'listGatewayIds',
+          'onChange',
+          'seedFamilies',
         ];
-        const choice = {
-          accountId: ACCOUNT_ID,
-          revision: await revisionOf(c),
-        };
-        yield [
-          'choice',
-          (f): Promise<unknown> =>
-            c.recordKeptAccountChoice({ ...choice, ...f }),
-          { kind: 'ok' },
-        ];
-        await storeDeviceKey(target, apiKey);
-        const copy = {
-          ...personalOwner,
-          expectedAccountId: ACCOUNT_ID,
-          deviceRevision: await revisionOf(c),
-        };
-        target.cloud.record = entry();
-        yield [
-          'adopt',
-          (f): Promise<unknown> => c.adoptDevice({ ...copy, ...f }),
-          adopted,
-        ];
-        target.cloud.record = null;
-        const updated = await c.updateDevice({
-          ...deviceConfig,
-          expectedRevision: await revisionOf(c),
+        expect(new Set(mutations.map((mutation) => mutation.method))).toEqual(
+          new Set(
+            Object.keys(target.custody).filter((key) => !reads.includes(key)),
+          ),
+        );
+        const documents = async (): Promise<{
+          readonly account: unknown;
+          readonly device: unknown;
+          readonly changes: readonly ModelGatewayCustodyChange[];
+        }> => ({
+          account: await target.accountDocument(),
+          device: await target.deviceDocument(),
+          changes: [...target.changes],
         });
-        if (updated.kind !== 'ok') throw new Error(updated.kind);
-        const expectedRevision = updated.gateway.revision;
-        yield [
-          'device record',
-          (f): Promise<unknown> => c.clearDevice({ expectedRevision, ...f }),
-          { kind: 'ok', cleared: true },
-        ];
-      }
-      for await (const [name, run, wrote] of operations()) {
         const marks: string[] = [];
-        const call = (controller: AbortController): Promise<unknown> =>
-          run({
-            signal: controller.signal,
-            markDispatched: () => marks.push(name),
+        let blockers = 0;
+        for (const mutation of mutations) {
+          const run = await mutation.prepare();
+          const fence = (signal: AbortSignal): ModelGatewayMutationFence => ({
+            signal,
+            markDispatched: () => marks.push(mutation.name),
           });
-        const reached = Promise.withResolvers<void>();
-        const held = Promise.withResolvers<void>();
-        holdNextDevicePut = (): Promise<void> => {
-          reached.resolve();
-          return held.promise;
-        };
-        const blocker = c.recordConflictNotice({
-          accountId: 'fence-blocker',
-          revision: name,
-        });
-        await reached.promise;
-        const account = await target.accountDocument(),
-          device = await target.deviceDocument();
-        const changes = [...target.changes, { family: 'local-model-gateway' }];
-        const queued = new AbortController();
-        const waiting = call(queued);
-        queued.abort();
-        held.resolve();
-        await blocker;
-        const cancelled = { kind: 'cancelled' };
-        const before = [account, device, changes];
-        expect(await waiting).toEqual(cancelled);
-        expect(await documents(target)).toEqual(before);
-        abortOnRead = new AbortController();
-        expect(await call(abortOnRead)).toEqual(cancelled);
-        expect(await documents(target)).toEqual(before);
-        expect(marks).toEqual([]);
-        expect(await call(new AbortController())).toMatchObject(wrote);
-        expect(marks).toEqual([name]);
-        expect(await documents(target)).not.toEqual(before);
+          // Queued behind a put that holds the queue, aborted while it waits.
+          let reach = (): void => undefined;
+          const reached = new Promise<void>((resolve) => {
+            reach = resolve;
+          });
+          let release = (): void => undefined;
+          const held = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          holdNextAccountPut = (): Promise<void> => {
+            reach();
+            return held;
+          };
+          blockers += 1;
+          // A Personal key: no mutation below reads or changes that slot.
+          const blocker = target.custody.save({
+            organizationId: PERSONAL_ORGANIZATION_ID,
+            baseUrlAtSave: DEVICE_URL,
+            apiKey: `gw_fence_blocker_${blockers}`,
+          });
+          await reached;
+          const whileHeld = await documents();
+          const queued = new AbortController();
+          const waiting = run(fence(queued.signal));
+          queued.abort();
+          release();
+          await expect(blocker).resolves.toEqual({ kind: 'saved' });
+          await expect(waiting).resolves.toEqual({ kind: 'cancelled' });
+          // The blocker announces its own write once its put returns.
+          const before = {
+            ...whileHeld,
+            changes: [
+              ...whileHeld.changes,
+              { family: 'model-gateway' } as const,
+            ],
+          };
+          expect(await documents()).toEqual(before);
+          // Aborted after its reads, just before its put.
+          const late = new AbortController();
+          abortOnRead = late;
+          await expect(run(fence(late.signal))).resolves.toEqual({
+            kind: 'cancelled',
+          });
+          expect(abortOnRead).toBeNull();
+          expect(await documents()).toEqual(before);
+          expect(marks).toEqual([]);
+          // Unaborted, the same call writes, marked once.
+          await expect(
+            run(fence(new AbortController().signal)),
+          ).resolves.toEqual(mutation.wrote);
+          expect(marks).toEqual([mutation.name]);
+          marks.length = 0;
+          expect(await documents()).not.toEqual(before);
+        }
+      } finally {
+        target.dispose();
       }
     }, 120_000);
 
     it('keeps two gateways at one URL apart: their keys, rejections, a default change and a removal', async () => {
-      const t = await setup();
-      const c = t.custody;
-
-      t.cloud.record = entry({ policies: [TEAM_A, TEAM_B] });
-      const a = approvedTeam,
-        b = { ...teamScope, gatewayId: LITELLM_2_ID };
-      const saveB = (apiKey: string): ReturnType<ModelGatewayCustody['save']> =>
-        c.save({ ...teamKey, gatewayId: b.gatewayId, apiKey });
-      const first = 'gw_litellm_0005',
-        second = 'gw_litellm2_0006';
-      await storeTeamKey(t, first);
-      await saveB('gw_litellm2_0005');
-      const leased = await required(c, b);
-      expect(leased.value).toBe('gw_litellm2_0005');
-      expect(
-        await c.reject({ rejection: leased.rejection, status: 401 }),
-      ).toEqual({ kind: 'recorded' });
-      expect(value(await c.lease(a))).toBe(first);
-      await saveB(second);
-      const authorized = await c.authorize(teamScope);
-      if (authorized.kind !== 'authorized') throw new Error(authorized.kind);
-      const slotKey = modelGatewayCredentialKey(ACCOUNT_ID, ORGANIZATION_ID);
-      expect(authorized).toMatchObject({ slotKey, gatewayId: a.gatewayId });
-      const before = await t.accountDocument();
-      t.cloud.record = entry({ policies: [TEAM_B, TEAM_A] });
-      const changed = {
-        organizationId: ORGANIZATION_ID,
-        baseUrlAtSave: GATEWAY_URL,
-        apiKey: 'gw_probed_for_a_0022',
-        authorized,
-      };
-      expect(await c.save(changed)).toEqual({ kind: 'accountChanged' });
-      expect(await t.accountDocument()).toEqual(before);
-      expect(value(await c.lease(teamScope))).toBe(second);
-      await saveB('gw_litellm2_0007');
-      expect(value(await c.lease(a))).toBe(first);
-      expect(value(await c.lease(teamScope))).toBe('gw_litellm2_0007');
-      const listed = await c.listGatewayIds(owner);
-      expect(listed.kind === 'ok' && [...listed.gatewayIds].sort()).toEqual(
-        [a.gatewayId, b.gatewayId].sort(),
-      );
-      const removed = { ...owner, gatewayId: a.gatewayId };
-      expect(await c.clearForRemovedGateway(removed)).toEqual({
-        kind: 'ok',
-        deleted: false,
-      });
-      t.cloud.record = entry({ policies: [TEAM_B] });
-      expect(await c.clearForRemovedGateway(removed)).toEqual({
-        kind: 'ok',
-        deleted: true,
-      });
-      expect(Object.keys((await t.accountDocument())?.records ?? {})).toEqual([
-        slotKey,
-      ]);
-      expect(value(await c.lease(teamScope))).toBe('gw_litellm2_0007');
-    });
-
-    it("reads a gateway UUID in any case as Cloud's lowercase id: a mixed-case save lands in the slot lowercase status, lease, reject and clear use", async () => {
-      const t = await setup();
-      const c = t.custody;
-
-      const lower = 'abcdef01-2345-4abc-8def-0123456789ab',
-        mixed = 'ABCDEF01-2345-4abc-8DEF-0123456789Ab';
-      const policies = [TEAM_A, { gatewayId: lower, baseUrl: GATEWAY_URL }];
-      t.cloud.record = entry({ role: 'ADMIN', policies });
-      const scope = { ...teamScope, gatewayId: mixed };
-      const normalized = { ...scope, gatewayId: lower };
-      const authorized = await c.authorize(scope);
-      if (authorized.kind !== 'authorized') throw new Error(authorized.kind);
-      const slotKey = modelGatewayCredentialKey(
-        ACCOUNT_ID,
-        ORGANIZATION_ID,
-        lower,
-      );
-      expect(authorized).toMatchObject({ gatewayId: lower, slotKey });
-      const apiKey = 'gw_mixed_case_0040';
-      await c.save({ ...teamKey, gatewayId: mixed, apiKey, authorized });
-      expect(Object.keys((await t.accountDocument())?.records ?? {})).toEqual([
-        slotKey,
-      ]);
-      expect(
-        await c.status({ organizationId: ORGANIZATION_ID, gatewayId: lower }),
-      ).toMatchObject({ hasKey: true });
-      expect(await c.probeKey(scope)).toMatchObject({ kind: 'key', apiKey });
-      const leased = await required(c, normalized);
-      expect(leased.value).toBe(apiKey);
-      expect(leased.rejection.gatewayId).toBe(lower);
-      t.cloud.record = entry({ policies });
-      expect(value(await c.lease(scope))).toBe(apiKey);
-      const rejection = { ...leased.rejection, gatewayId: mixed };
-      expect(await c.reject({ rejection, status: 401 })).toEqual({
-        kind: 'recorded',
-      });
-      expect(
-        await c.clear({ organizationId: ORGANIZATION_ID, gatewayId: mixed }),
-      ).toEqual({ kind: 'cleared' });
-      expect((await t.accountDocument())?.records).toEqual({});
-    });
-
-    it('never leases a device key to a URL other than the one it was saved for: a seeded record whose index and saved URL disagree is kept and leases missing', async () => {
       const target = await subject();
-      target.cloud.record = null;
+      const both = [
+        { gatewayId: LITELLM_ID, baseUrl: GATEWAY_URL },
+        { gatewayId: LITELLM_2_ID, baseUrl: GATEWAY_URL },
+      ];
+      target.cloud.record = entry({ policies: both });
       try {
-        const inconsistent = deviceDocument({
-          credentials: {
-            [DEVICE_URL]: {
-              apiKey: 'dev_saved_elsewhere_0041',
-              baseUrlAtSave: MOVED_URL,
-              updatedAt: '2026-12-18T00:00:00.000Z',
-            },
-          },
+        const save = (
+          gatewayId: string,
+          apiKey: string,
+        ): ReturnType<ModelGatewayCustody['save']> =>
+          target.custody.save({
+            organizationId: ORGANIZATION_ID,
+            gatewayId,
+            baseUrlAtSave: GATEWAY_URL,
+            apiKey,
+          });
+        await expect(save(LITELLM_ID, 'gw_litellm_0005')).resolves.toEqual({
+          kind: 'saved',
         });
-        await expect(
-          seed(target, 'local-model-gateway', inconsistent),
-        ).resolves.toMatchObject({ kind: 'committed' });
-        await expect(
-          lease(target, DEVICE_ORGANIZATION_ID, DEVICE_URL),
-        ).resolves.toEqual({ kind: 'missing' });
-        await expect(
-          lease(target, DEVICE_ORGANIZATION_ID, MOVED_URL),
-        ).resolves.toEqual({ kind: 'missing' });
-        expect(await target.deviceDocument()).toMatchObject({
-          credentials: {
-            [DEVICE_URL]: { apiKey: 'dev_saved_elsewhere_0041' },
-          },
+        await expect(save(LITELLM_2_ID, 'gw_litellm2_0005')).resolves.toEqual({
+          kind: 'saved',
         });
-        target.cloud.record = entry();
-        const read = await target.custody.readDevice();
-        if (read.kind !== 'ok') throw new Error('No device record');
-        await expect(
-          target.custody.adoptDevice({
-            accountId: ACCOUNT_ID,
-            organizationId: PERSONAL_ORGANIZATION_ID,
-            baseUrl: DEVICE_URL,
-            deviceRevision: read.revision,
-          }),
-        ).resolves.toEqual({ kind: 'ok', key: 'adopted', deviceCleared: true });
+        // The default keeps the legacy slot, the other its own.
+        const slots = async (): Promise<Record<string, string | undefined>> =>
+          Object.fromEntries(
+            Object.entries((await target.accountDocument())?.records ?? {}).map(
+              ([key, record]) => [key, record.gatewayId],
+            ),
+          );
+        expect(await slots()).toEqual({
+          [modelGatewayCredentialKey(ACCOUNT_ID, ORGANIZATION_ID)]: LITELLM_ID,
+          [modelGatewayCredentialKey(
+            ACCOUNT_ID,
+            ORGANIZATION_ID,
+            LITELLM_2_ID,
+          )]: LITELLM_2_ID,
+        });
         expect(
-          value(await lease(target, PERSONAL_ORGANIZATION_ID, DEVICE_URL)),
-        ).toBe('dev_saved_elsewhere_0041');
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
+        ).toBe('gw_litellm_0005');
+        expect(
+          value(
+            await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_2_ID),
+          ),
+        ).toBe('gw_litellm2_0005');
+        // A rejection marks only its own gateway's key.
+        const second = await lease(
+          target,
+          ORGANIZATION_ID,
+          GATEWAY_URL,
+          LITELLM_2_ID,
+        );
+        if (second.kind !== 'available') throw new Error('No lease');
         await expect(
-          lease(target, PERSONAL_ORGANIZATION_ID, MOVED_URL),
-        ).resolves.toEqual({ kind: 'missing' });
+          target.custody.reject({ rejection: second.rejection, status: 401 }),
+        ).resolves.toEqual({ kind: 'recorded' });
+        expect(
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
+        ).toBe('gw_litellm_0005');
+        await save(LITELLM_2_ID, 'gw_litellm2_0006');
+        // The second gateway becomes the default: a save of its key moves the
+        // old default's key to its own slot first, never handing it over.
+        target.cloud.record = entry({ policies: [...both].reverse() });
+        await save(LITELLM_2_ID, 'gw_litellm2_0007');
+        expect(await slots()).toEqual({
+          [modelGatewayCredentialKey(ACCOUNT_ID, ORGANIZATION_ID)]:
+            LITELLM_2_ID,
+          [modelGatewayCredentialKey(ACCOUNT_ID, ORGANIZATION_ID, LITELLM_ID)]:
+            LITELLM_ID,
+        });
+        expect(
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
+        ).toBe('gw_litellm_0005');
+        expect(value(await lease(target, ORGANIZATION_ID, GATEWAY_URL))).toBe(
+          'gw_litellm2_0007',
+        );
+        const listed = await target.custody.listGatewayIds({
+          accountId: ACCOUNT_ID,
+          organizationId: ORGANIZATION_ID,
+        });
+        expect(listed.kind === 'ok' && [...listed.gatewayIds].sort()).toEqual(
+          [LITELLM_ID, LITELLM_2_ID].sort(),
+        );
+        // A gateway the account still routes keeps its keys; once removed,
+        // only its keys go.
+        await expect(
+          target.custody.clearForRemovedGateway({
+            accountId: ACCOUNT_ID,
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+          }),
+        ).resolves.toEqual({ kind: 'ok', deleted: false });
+        target.cloud.record = entry({
+          policies: [{ gatewayId: LITELLM_2_ID, baseUrl: GATEWAY_URL }],
+        });
+        await expect(
+          target.custody.clearForRemovedGateway({
+            accountId: ACCOUNT_ID,
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+          }),
+        ).resolves.toEqual({ kind: 'ok', deleted: true });
+        expect(await slots()).toEqual({
+          [modelGatewayCredentialKey(ACCOUNT_ID, ORGANIZATION_ID)]:
+            LITELLM_2_ID,
+        });
       } finally {
         target.dispose();
       }
     });
 
-    it("never re-probes a saved key at a URL other than the one it was saved for, by the lease's rule, and leaves the record as it was (CAN-10598)", async () => {
-      const t = await setup();
-      const c = t.custody;
-      t.cloud.record = null;
-      expect(
-        await seed(
-          t,
-          'local-model-gateway',
-          deviceDocument({
-            credentials: {
-              [DEVICE_URL]: {
-                apiKey: 'dev_saved_elsewhere_0042',
-                baseUrlAtSave: MOVED_URL,
-                updatedAt: '2026-12-18T00:00:00.000Z',
-              },
-            },
-          }),
-        ),
-      ).toMatchObject({ kind: 'committed' });
-      const probeKey = (
-        input: Partial<Parameters<ModelGatewayCustody['probeKey']>[0]> = {},
-      ): ReturnType<ModelGatewayCustody['probeKey']> =>
-        c.probeKey({
-          ...deviceScope,
-          ...input,
-        });
-      for (const baseUrl of [DEVICE_URL, MOVED_URL])
-        expect(await probeKey({ baseUrl })).toEqual({
-          kind: 'noKey',
-        });
-      expect(await probeKey({ apiKey: 'dev_candidate_0042' })).toMatchObject({
-        kind: 'key',
-        apiKey: 'dev_candidate_0042',
-      });
-      expect(await t.deviceDocument()).toMatchObject({
-        credentials: {
-          [DEVICE_URL]: {
-            apiKey: 'dev_saved_elsewhere_0042',
-            baseUrlAtSave: MOVED_URL,
-          },
-        },
-      });
-      await storeDeviceKey(t, 'dev_saved_here_0042');
-      expect(await probeKey()).toMatchObject({
-        kind: 'key',
-        apiKey: 'dev_saved_here_0042',
-      });
-      expect(await probeKey({ apiKey: '' })).toMatchObject({
-        kind: 'key',
-        apiKey: '',
-      });
-      t.cloud.record = entry({ role: 'ADMIN' });
-      await storeTeamKey(t, 'gw_saved_0042');
-      const team = { organizationId: ORGANIZATION_ID, gatewayId: LITELLM_ID };
-      expect(await probeKey({ ...team, baseUrl: GATEWAY_URL })).toMatchObject({
-        kind: 'key',
-        apiKey: 'gw_saved_0042',
-      });
-      expect(
-        await probeKey({ ...team, baseUrl: GATEWAY_URL, apiKey: '' }),
-      ).toMatchObject({ kind: 'key', apiKey: '' });
-      expect(await probeKey({ ...team, baseUrl: 'not a url' })).toEqual({
-        kind: 'noKey',
-      });
-    });
-
-    it('leases and re-probes an account key at the one endpoint every spelling of its URL resolves to, never at another path on the same origin, and a 401 there records against that key at every spelling (CAN-10598, CAN-10708)', async () => {
-      const t = await setup();
-      const c = t.custody;
-
-      const routed = GATEWAY_URL + '/prefix',
-        typed = routed + '/v1/v1';
-      t.cloud.record = entry({
+    it("reads a gateway UUID in any case as Cloud's lowercase id: a mixed-case save lands in the slot lowercase status, lease, reject and clear use", async () => {
+      const target = await subject();
+      const lower = 'abcdef01-2345-4abc-8def-0123456789ab';
+      const mixed = 'ABCDEF01-2345-4abc-8DEF-0123456789Ab';
+      // An admin's save is authorized by role, the finding's orphan case.
+      target.cloud.record = entry({
         role: 'ADMIN',
-        policies: [{ gatewayId: LITELLM_ID, baseUrl: routed }],
+        policies: [
+          { gatewayId: LITELLM_ID, baseUrl: GATEWAY_URL },
+          { gatewayId: lower, baseUrl: GATEWAY_URL },
+        ],
       });
-      const apiKey = 'gw_saved_as_stored_0044';
-      await c.save({ ...teamKey, baseUrlAtSave: typed, apiKey });
-      expect(
-        Object.values((await t.accountDocument())?.records ?? {}).map(
-          (r) => r.baseUrlAtSave,
-        ),
-      ).toEqual([routed]);
-      const variants = [routed, typed + '/v1/'];
-      for (const baseUrl of variants) {
-        const scope = { ...approvedTeam, baseUrl };
-        expect(value(await c.lease(scope))).toBe(apiKey);
-        expect(await c.probeKey(scope)).toMatchObject({ kind: 'key', apiKey });
+      try {
+        const authorized = await target.custody.authorize({
+          organizationId: ORGANIZATION_ID,
+          gatewayId: mixed,
+          baseUrl: GATEWAY_URL,
+        });
+        expect(authorized).toMatchObject({
+          kind: 'authorized',
+          gatewayId: lower,
+          slotKey: modelGatewayCredentialKey(
+            ACCOUNT_ID,
+            ORGANIZATION_ID,
+            lower,
+          ),
+        });
+        if (authorized.kind !== 'authorized') throw new Error('Refused');
+        await expect(
+          target.custody.save({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: mixed,
+            baseUrlAtSave: GATEWAY_URL,
+            apiKey: 'gw_mixed_case_0040',
+            authorized,
+          }),
+        ).resolves.toEqual({ kind: 'saved' });
+        expect(
+          Object.keys((await target.accountDocument())?.records ?? {}),
+        ).toEqual([
+          modelGatewayCredentialKey(ACCOUNT_ID, ORGANIZATION_ID, lower),
+        ]);
+        await expect(
+          target.custody.status({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: lower,
+          }),
+        ).resolves.toMatchObject({ kind: 'ok', hasKey: true });
+        const leased = await lease(target, ORGANIZATION_ID, GATEWAY_URL, lower);
+        expect(value(leased)).toBe('gw_mixed_case_0040');
+        if (leased.kind !== 'available') throw new Error('No lease');
+        expect(leased.rejection.gatewayId).toBe(lower);
+        // A member is authorized by the gateway's own policy, in any case.
+        target.cloud.record = entry({
+          policies: [
+            { gatewayId: LITELLM_ID, baseUrl: GATEWAY_URL },
+            { gatewayId: lower, baseUrl: GATEWAY_URL },
+          ],
+        });
+        expect(
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, mixed)),
+        ).toBe('gw_mixed_case_0040');
+        await expect(
+          target.custody.reject({
+            rejection: { ...leased.rejection, gatewayId: mixed },
+            status: 401,
+          }),
+        ).resolves.toEqual({ kind: 'recorded' });
+        await expect(
+          target.custody.clear({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: mixed,
+          }),
+        ).resolves.toEqual({ kind: 'cleared' });
+        expect((await target.accountDocument())?.records).toEqual({});
+      } finally {
+        target.dispose();
       }
-      for (const baseUrl of [GATEWAY_URL, routed + '/v2']) {
-        const scope = { ...approvedTeam, baseUrl };
-        expect(await c.lease(scope)).toEqual(missing);
-        expect(await c.probeKey(scope)).toEqual({ kind: 'noKey' });
-      }
-      const { rejection } = await required(c, {
-        ...approvedTeam,
-        baseUrl: typed,
-      });
-      expect(rejection.endpoint).toBe(routed);
-      expect(await c.reject({ rejection, status: 401 })).toEqual({
-        kind: 'recorded',
-      });
-      for (const baseUrl of variants)
-        expect(await c.lease({ ...approvedTeam, baseUrl })).toEqual(missing);
     });
 
     it('stages a key for a new endpoint beside the active one, and promotes it once the gateway moved and its old URL is cleared', async () => {
-      const t = await setup();
-      const c = t.custody;
-
+      const target = await subject();
+      // An admin may set up the gateway at a URL its policy doesn't name yet.
       const admin = entry({ role: 'ADMIN' });
-      t.cloud.record = admin;
-      const old = 'gw_old_url_0008',
-        next = 'gw_new_url_0008';
-      const moved = { ...approvedTeam, baseUrl: MOVED_URL };
-      await storeTeamKey(t, old);
-      t.clock.now += 1000;
-      await c.save({ ...teamKey, baseUrlAtSave: MOVED_URL, apiKey: next });
-      expect(value(await c.lease(approvedTeam))).toBe(old);
-      expect(await c.lease(moved)).toEqual(missing);
-      expect(await c.status(moved)).toMatchObject({
-        hasKey: true,
-        baseUrlAtSave: MOVED_URL,
-        keyForOtherUrl: false,
-      });
-      expect(
-        await c.status({ ...moved, baseUrl: 'not a gateway url' }),
-      ).toEqual({ kind: 'invalidEndpoint' });
-      const clear = {
-        ...owner,
-        baseUrlFingerprint: gatewayUrlFingerprint(GATEWAY_URL) ?? '',
-      };
-      expect(await c.clearForEndpoint(clear)).toEqual({
-        kind: 'ok',
-        deleted: false,
-      });
-      t.cloud.record = entry({ role: 'ADMIN', policies: [] });
-      expect(value(await c.lease(approvedTeam))).toBe(old);
-      expect(await c.lease(moved)).toEqual(missing);
-      expect(await c.lease({ ...teamScope, baseUrl: MOVED_URL })).toEqual(
-        missing,
-      );
-      t.cloud.record = entry({ role: 'MEMBER', policies: [] });
-      for (const scope of [approvedTeam, moved])
-        expect(await c.lease(scope)).toEqual(missing);
-      t.cloud.record = entry({
-        role: 'ADMIN',
-        policies: [{ gatewayId: LITELLM_ID, baseUrl: MOVED_URL }],
-      });
-      expect(value(await c.lease(moved))).toBe(next);
-      expect(await c.lease(approvedTeam)).toEqual(missing);
-      t.cloud.record = readCloudAccountRecord({
-        ...admin.entry,
-        organizationModelGatewayConfigs: [
-          {
+      target.cloud.record = admin;
+      try {
+        const save = (
+          baseUrlAtSave: string,
+          apiKey: string,
+        ): ReturnType<ModelGatewayCustody['save']> =>
+          target.custody.save({
             organizationId: ORGANIZATION_ID,
-            enabled: true,
-            configured: true,
-            baseUrlFingerprint: gatewayUrlFingerprint(MOVED_URL),
-          },
-        ],
-      });
-      expect(await c.clearForEndpoint(clear)).toEqual({
-        kind: 'ok',
-        deleted: true,
-      });
-      const records = (await t.accountDocument())?.records ?? {};
-      const slot = modelGatewayCredentialKey(ACCOUNT_ID, ORGANIZATION_ID);
-      expect(Object.keys(records)).toEqual([slot]);
-      expect(records[slot]).toMatchObject({
-        apiKey: next,
-        baseUrlAtSave: MOVED_URL,
-      });
+            gatewayId: LITELLM_ID,
+            baseUrlAtSave,
+            apiKey,
+          });
+        await save(GATEWAY_URL, 'gw_old_url_0008');
+        target.clock.now += 1000;
+        await save(MOVED_URL, 'gw_new_url_0008');
+        const legacyKey = modelGatewayCredentialKey(
+          ACCOUNT_ID,
+          ORGANIZATION_ID,
+        );
+        const staged = JSON.stringify([ACCOUNT_ID, ORGANIZATION_ID, MOVED_URL]);
+        expect(
+          Object.keys((await target.accountDocument())?.records ?? {}).sort(),
+        ).toEqual([legacyKey, staged].sort());
+        // The policy still routes the old URL: that key is the one leased.
+        expect(
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
+        ).toBe('gw_old_url_0008');
+        await expect(
+          target.custody.status({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+            baseUrl: MOVED_URL,
+          }),
+        ).resolves.toMatchObject({
+          kind: 'ok',
+          hasKey: true,
+          baseUrlAtSave: MOVED_URL,
+          keyForOtherUrl: false,
+        });
+        // A malformed URL given never reads as the active slot's key.
+        await expect(
+          target.custody.status({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+            baseUrl: 'not a gateway url',
+          }),
+        ).resolves.toEqual({ kind: 'invalidEndpoint' });
+        // While the account still reports the old URL, its keys stay.
+        const oldFingerprint = gatewayUrlFingerprint(GATEWAY_URL) ?? '';
+        const clearOld = (): ReturnType<
+          ModelGatewayCustody['clearForEndpoint']
+        > =>
+          target.custody.clearForEndpoint({
+            accountId: ACCOUNT_ID,
+            organizationId: ORGANIZATION_ID,
+            baseUrlFingerprint: oldFingerprint,
+          });
+        // An older server reports nothing for the organization: keep the key.
+        await expect(clearOld()).resolves.toEqual({
+          kind: 'ok',
+          deleted: false,
+        });
+        const moved = readCloudAccountRecord({
+          ...admin.entry,
+          organizationModelGatewayConfigs: [
+            {
+              organizationId: ORGANIZATION_ID,
+              enabled: true,
+              configured: true,
+              baseUrlFingerprint: gatewayUrlFingerprint(MOVED_URL),
+            },
+          ],
+        });
+        if (!moved) throw new Error('Invalid moved entry');
+        target.cloud.record = moved;
+        await expect(clearOld()).resolves.toEqual({
+          kind: 'ok',
+          deleted: true,
+        });
+        const records = (await target.accountDocument())?.records ?? {};
+        expect(Object.keys(records)).toEqual([legacyKey]);
+        expect(records[legacyKey]).toMatchObject({
+          apiKey: 'gw_new_url_0008',
+          baseUrlAtSave: MOVED_URL,
+        });
+      } finally {
+        target.dispose();
+      }
     });
 
     it('serves create-only seeds through the custody queue: whole documents only, never over a held copy, and never after a family clear', async () => {
-      const t = await setup();
-      const account = (document: object): ReturnType<typeof seed> =>
-        seed(t, 'model-gateway', JSON.stringify(document));
-      const device = (text = deviceDocument()): ReturnType<typeof seed> =>
-        seed(t, 'local-model-gateway', text);
-      const denied = { kind: 'blocked', reason: 'denied' };
-      for (const doc of [
-        { version: 1, records: {} },
-        { version: 2, records: { x: { accountId: ACCOUNT_ID } } },
-      ])
-        expect(await account(doc)).toEqual(denied);
-      expect(await device('{"version":1,"organizationId":"x"}')).toEqual(
-        denied,
-      );
-      expect(await t.accountDocument()).toBeNull();
-      const authority = seedOf(t, 'model-gateway');
-      expect(await authority.resolve(MODEL_GATEWAY_CUSTODY_PURPOSE)).toEqual(
-        denied,
-      );
-      expect(await authority.clear()).toEqual(denied);
-      const key = 'gw_seeded_key_0009';
-      const seeded = { version: 2, records: seedRecord(key) };
-      const stale = { kind: 'absent', reason: 'stale' };
-      t.legacy.account = 'cipher:another file';
-      expect(
-        await authority.importIfAbsent({
-          source: identity,
-          legacyGeneration: generation('cipher:main file'),
-          material: Buffer.from(JSON.stringify(seeded)),
-        }),
-      ).toEqual(stale);
-      const committed = { kind: 'committed' };
-      const unchanged = { kind: 'unchanged' };
-      expect(await account(seeded)).toEqual(committed);
-      expect(t.changes).toEqual([{ family: 'model-gateway' }]);
-      expect(await device()).toEqual(committed);
-      expect(await t.accountDocument()).toEqual({
-        ...seeded,
-        lastCredentialVersion: seededTime,
-      });
-      expect(
-        await account({ version: 2, records: seedRecord('gw_replaced_0009') }),
-      ).toEqual(unchanged);
-      expect(value(await t.custody.lease(approvedTeam))).toBe(key);
-      expect(
-        await t.custody.clear({ organizationId: ORGANIZATION_ID }),
-      ).toEqual({ kind: 'cleared' });
-      const cleared = {
-        version: 2,
-        records: {},
-        lastCredentialVersion: seededTime,
-      };
-      expect(await t.accountDocument()).toEqual(cleared);
-      expect(await account(seeded)).toEqual(unchanged);
-      expect(await t.accountDocument()).toEqual(cleared);
-      expect(await t.raw.device.clear()).toEqual(committed);
-      expect(await device()).toEqual(stale);
-      expect(await t.deviceDocument()).toBeNull();
+      const target = await subject();
+      try {
+        const seeded: ModelGatewayDocument = {
+          version: 2,
+          records: {
+            [modelGatewayCredentialKey(ACCOUNT_ID, ORGANIZATION_ID)]: {
+              accountId: ACCOUNT_ID,
+              organizationId: ORGANIZATION_ID,
+              apiKey: 'gw_seeded_key_0009',
+              baseUrlAtSave: GATEWAY_URL,
+              updatedAt: '2026-12-18T00:00:00.000Z',
+              validated: true,
+              gatewayId: LITELLM_ID,
+            },
+          },
+        };
+        const denied = { kind: 'blocked', reason: 'denied' };
+        // Main's ownerless v1 file is never seeded, even with a well-formed
+        // records map: the version alone refuses it.
+        await expect(
+          seed(
+            target,
+            'model-gateway',
+            JSON.stringify({ version: 1, records: {} }),
+          ),
+        ).resolves.toEqual(denied);
+        // Nor is anything not whole: one malformed record refuses the file.
+        await expect(
+          seed(
+            target,
+            'model-gateway',
+            JSON.stringify({
+              version: 2,
+              records: { x: { accountId: ACCOUNT_ID } },
+            }),
+          ),
+        ).resolves.toEqual(denied);
+        await expect(
+          seed(
+            target,
+            'local-model-gateway',
+            '{"version":1,"organizationId":"x"}',
+          ),
+        ).resolves.toEqual(denied);
+        expect(await target.accountDocument()).toBeNull();
+        // The seed path serves nothing but its import.
+        const authority = seedOf(target, 'model-gateway');
+        await expect(
+          authority.resolve(MODEL_GATEWAY_CUSTODY_PURPOSE),
+        ).resolves.toEqual(denied);
+        await expect(authority.clear()).resolves.toEqual(denied);
+        // A seed fenced to another file is stale; then the import commits.
+        target.legacy.account = 'cipher:another file';
+        await expect(
+          authority.importIfAbsent({
+            source: identity,
+            legacyGeneration: generation('cipher:main file'),
+            material: Buffer.from(JSON.stringify(seeded)),
+          }),
+        ).resolves.toEqual({ kind: 'absent', reason: 'stale' });
+        await expect(
+          seed(target, 'model-gateway', JSON.stringify(seeded)),
+        ).resolves.toEqual({ kind: 'committed' });
+        expect(target.changes).toEqual([{ family: 'model-gateway' }]);
+        await expect(
+          seed(target, 'local-model-gateway', deviceDocument()),
+        ).resolves.toEqual({ kind: 'committed' });
+        // Read back as seeded, its newest key's version as the high-water mark.
+        const seededVersion = '2026-12-18T00:00:00.000Z';
+        expect(await target.accountDocument()).toEqual({
+          ...seeded,
+          lastCredentialVersion: seededVersion,
+        });
+        expect(
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
+        ).toBe('gw_seeded_key_0009');
+        // A held copy is never overwritten, whatever main's file says now.
+        const replaced = {
+          ...seeded,
+          records: Object.fromEntries(
+            Object.entries(seeded.records).map(([key, record]) => [
+              key,
+              { ...record, apiKey: 'gw_replaced_0009' },
+            ]),
+          ),
+        };
+        await expect(
+          seed(target, 'model-gateway', JSON.stringify(replaced)),
+        ).resolves.toEqual({ kind: 'unchanged' });
+        // A custody clear of the last key writes an empty document that
+        // keeps the cleared key's version: still a held copy, so a later seed
+        // changes nothing.
+        await expect(
+          target.custody.clear({ organizationId: ORGANIZATION_ID }),
+        ).resolves.toEqual({ kind: 'cleared' });
+        const cleared = {
+          version: 2,
+          records: {},
+          lastCredentialVersion: seededVersion,
+        };
+        expect(await target.accountDocument()).toEqual(cleared);
+        await expect(
+          seed(target, 'model-gateway', JSON.stringify(seeded)),
+        ).resolves.toEqual({ kind: 'unchanged' });
+        expect(await target.accountDocument()).toEqual(cleared);
+        // After a family clear the family stays cleared until a set.
+        await expect(target.raw.device.clear()).resolves.toEqual({
+          kind: 'committed',
+        });
+        await expect(
+          seed(target, 'local-model-gateway', deviceDocument()),
+        ).resolves.toEqual({ kind: 'absent', reason: 'stale' });
+        expect(await target.deviceDocument()).toBeNull();
+      } finally {
+        target.dispose();
+      }
     });
 
     it('announces a seed whose commit is unconfirmed, as it announces an uncertain put: either family', async () => {
@@ -1732,7 +1780,16 @@ export function registerModelGatewayCustodySuite(): void {
       try {
         const accountText = JSON.stringify({
           version: 2,
-          records: seedRecord('gw_unconfirmed_seed_0042'),
+          records: {
+            [modelGatewayCredentialKey(ACCOUNT_ID, ORGANIZATION_ID)]: {
+              accountId: ACCOUNT_ID,
+              organizationId: ORGANIZATION_ID,
+              apiKey: 'gw_unconfirmed_seed_0042',
+              baseUrlAtSave: GATEWAY_URL,
+              updatedAt: '2026-12-18T00:00:00.000Z',
+              gatewayId: LITELLM_ID,
+            },
+          },
         });
         for (const [family, text] of [
           ['model-gateway', accountText],
@@ -1744,12 +1801,15 @@ export function registerModelGatewayCustodySuite(): void {
             kind: 'blocked',
             reason: 'unconfirmed',
           });
-
+          expect(fault.commitThenThrow).toBe(false);
+          // It may have committed: a subscriber re-reads.
           expect(target.changes).toEqual([{ family }]);
         }
+        // The account copy is held unconfirmed: its reads fail closed.
         await expect(
           lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID),
         ).resolves.toEqual({ kind: 'storageUnavailable' });
+        // A refused seed changed nothing, so it announces nothing.
         target.changes.length = 0;
         await expect(
           seed(target, 'model-gateway', '{"version":1,"records":{}}'),
@@ -1760,1221 +1820,793 @@ export function registerModelGatewayCustodySuite(): void {
       }
     });
 
-    it('lands a save or clear queued behind a parked seed after it, and the seed never overwrites either', async () => {
-      for (const after of ['save', 'clear']) {
-        const parked = Promise.withResolvers<void>();
-        const held = Promise.withResolvers<void>();
-        const t = await setup({
-          beforeAccountImport: () => {
-            parked.resolve();
-            return held.promise;
-          },
-        });
-        const other = 'gw_other_account_0010';
-        const key = 'gw_queued_save_0013';
-        const text = JSON.stringify({
+    it('queues a seed and a save on one queue: a seed that lands first is kept by the save, never overwritten', async () => {
+      const target = await subject();
+      try {
+        const seeded: ModelGatewayDocument = {
           version: 2,
           records: {
-            ...seedRecord(other, OTHER_ACCOUNT_ID),
-            ...seedRecord('gw_parked_seed_0013'),
+            [modelGatewayCredentialKey(OTHER_ACCOUNT_ID, ORGANIZATION_ID)]: {
+              accountId: OTHER_ACCOUNT_ID,
+              organizationId: ORGANIZATION_ID,
+              apiKey: 'gw_other_account_0010',
+              baseUrlAtSave: GATEWAY_URL,
+              updatedAt: '2026-12-18T00:00:00.000Z',
+            },
           },
-        });
-        const start = (): Promise<unknown> => seed(t, 'model-gateway', text);
-        const seeding = start();
-        await parked.promise;
-        const outcome =
-          after === 'save'
-            ? storeTeamKey(t, key)
-            : t.custody.clear({
-                organizationId: ORGANIZATION_ID,
-                gatewayId: LITELLM_ID,
-              });
-        await new Promise((resolve) => setImmediate(resolve));
-        held.resolve();
-        expect(await seeding).toEqual({ kind: 'committed' });
-        expect(await outcome).toEqual({
-          kind: after === 'save' ? 'saved' : 'cleared',
-        });
-        expect(await start()).toEqual({ kind: 'unchanged' });
-        expect(
-          Object.values((await t.accountDocument())?.records ?? {})
-            .map((r) => r.apiKey)
-            .sort(),
-        ).toEqual(after === 'save' ? [other, key] : [other]);
-      }
-    });
-
-    it('holds a seed behind a save that already read the document, so the save never overwrites a committed seed', async () => {
-      const paused = Promise.withResolvers<void>();
-      const gate = Promise.withResolvers<void>();
-      const t = await setup({
-        afterAccountRead: () => {
-          paused.resolve();
-          return gate.promise;
-        },
-      });
-      const key = 'gw_paused_save_0012';
-      const saving = storeTeamKey(t, key);
-      await paused.promise;
-      const records = seedRecord('gw_seeded_meanwhile_0012', OTHER_ACCOUNT_ID);
-      const seeding = seed(
-        t,
-        'model-gateway',
-        JSON.stringify({ version: 2, records }),
-      );
-      await new Promise((resolve) => setImmediate(resolve));
-      gate.resolve();
-      expect(await saving).toEqual(saved);
-      expect(await seeding).toEqual({ kind: 'unchanged' });
-      expect(
-        Object.values((await t.accountDocument())?.records ?? {}).map(
-          (r) => r.apiKey,
-        ),
-      ).toEqual([key]);
-    });
-
-    it('writes through its own custody put, never the owned family set: the set is refused, a family clear is written over, and a seed stays out after', async () => {
-      const t = await setup();
-      const c = t.custody;
-      const saved = teamKey;
-      expect(await c.save({ ...saved, apiKey: 'gw_custody_put_0014' })).toEqual(
-        { kind: 'saved' },
-      );
-      const before = await t.accountDocument();
-      for (const raw of [t.raw.account, t.raw.device])
-        expect(
-          await raw.set({
-            source: identity,
-            legacyGeneration: generation('cipher:no main file'),
-            material: Buffer.from('{"version":2,"records":{}}'),
-          }),
-        ).toEqual({ kind: 'absent', reason: 'stale' });
-      expect(await t.accountDocument()).toEqual(before);
-      expect(await t.raw.account.clear()).toEqual({
-        kind: 'committed',
-      });
-      expect(await t.accountDocument()).toBeNull();
-      expect(await c.save({ ...saved, apiKey: 'gw_after_clear_0014' })).toEqual(
-        { kind: 'saved' },
-      );
-      expect(value(await c.lease(approvedTeam))).toBe('gw_after_clear_0014');
-      expect(
-        await seed(
-          t,
-          'model-gateway',
-          JSON.stringify({ version: 2, records: {} }),
-        ),
-      ).toEqual({ kind: 'unchanged' });
-      expect(value(await c.lease(approvedTeam))).toBe('gw_after_clear_0014');
-    });
-
-    it('decides an adoption from the owner read after its vault reads: a sign-out or switch during them answers unauthorized, and neither the account copy nor the device clear commits', async () => {
-      const { target, during } = await readRace();
-      try {
-        target.cloud.record = null;
-        const updated = await configureDevice(target);
-        if (updated.kind !== 'ok') throw new Error('No device config');
-        await storeDeviceKey(target, 'dev_fenced_key_0023');
-        const deviceBefore = await target.deviceDocument();
-        const adopt = (
-          baseUrl: string,
-        ): ReturnType<ModelGatewayCustody['adoptDevice']> =>
-          target.custody.adoptDevice({
-            accountId: ACCOUNT_ID,
-            organizationId: PERSONAL_ORGANIZATION_ID,
-            baseUrl,
-            deviceRevision: updated.gateway.revision,
-          });
-        const unauthorized = {
-          kind: 'ok',
-          key: 'unauthorized',
-          deviceCleared: false,
         };
-        const switches = [null, entry({ accountId: OTHER_ACCOUNT_ID })];
-        for (const next of switches) {
-          target.cloud.record = entry();
-          during.account = (): void => {
-            target.cloud.record = next;
-          };
-          expect(await adopt(DEVICE_URL)).toEqual(unauthorized);
-          expect(during.account).toBeNull();
-          expect(await target.accountDocument()).toBeNull();
-          expect(await target.deviceDocument()).toEqual(deviceBefore);
-        }
-        target.cloud.record = entry();
-        expect(await adopt(DEVICE_URL)).toEqual({
-          kind: 'ok',
-          key: 'adopted',
-          deviceCleared: true,
+        const seeding = seed(target, 'model-gateway', JSON.stringify(seeded));
+        const saving = target.custody.save({
+          organizationId: ORGANIZATION_ID,
+          gatewayId: LITELLM_ID,
+          baseUrlAtSave: GATEWAY_URL,
+          apiKey: 'gw_racing_save_0010',
         });
+        await expect(seeding).resolves.toEqual({ kind: 'committed' });
+        await expect(saving).resolves.toEqual({ kind: 'saved' });
+        const records = (await target.accountDocument())?.records ?? {};
         expect(
-          value(await lease(target, PERSONAL_ORGANIZATION_ID, DEVICE_URL)),
-        ).toBe('dev_fenced_key_0023');
-
-        target.cloud.record = null;
-        const again = await configureDevice(target);
-        if (again.kind !== 'ok') throw new Error('No device config');
-        expect(again.gateway.revision).toBe(updated.gateway.revision);
-        const keyless = await target.deviceDocument();
-        expect(keyless).toMatchObject({ config: { baseUrl: DEVICE_URL } });
-        for (const next of switches) {
-          target.cloud.record = entry();
-          during.device = (): void => {
-            target.cloud.record = next;
-          };
-          expect(await adopt(DEVICE_URL)).toEqual(unauthorized);
-          expect(during.device).toBeNull();
-          expect(await target.deviceDocument()).toEqual(keyless);
-        }
-        target.cloud.record = entry();
-        expect(await adopt(DEVICE_URL)).toEqual({
-          kind: 'ok',
-          key: 'no-key',
-          deviceCleared: true,
-        });
-        expect(await target.deviceDocument()).not.toHaveProperty('config');
+          Object.values(records)
+            .map((record) => record.apiKey)
+            .sort(),
+        ).toEqual(['gw_other_account_0010', 'gw_racing_save_0010']);
       } finally {
         target.dispose();
       }
     });
 
-    it('decides every owner-reading operation from the owner read after its vault reads: a change during a read answers exactly as if it had landed before the call', async () => {
-      const { base, other, moved, teamSwapped, personalSwapped, teamBRemoved } =
-        RACE_STATES;
-      type Change = [
-        string,
-        CloudAccountRecord | null,
-        CloudAccountRecord | null,
-      ];
-      const owners: Change[] = [
-        ['out', base, null],
-        ['switch', base, other],
-        ['in', null, base],
-      ];
-      const team: Change[] = [
-        ['moved', base, moved],
-        ['default', base, teamSwapped],
-      ];
-      const personal: Change[] = [['default', base, personalSwapped]];
-      type Read = 'account' | 'device';
-      type Row = [
-        string,
-        Read[],
-        readonly Change[],
-        (
-          c: ModelGatewayCustody,
-          revision: string,
-          grant?: ModelGatewayAuthorization,
-        ) => Promise<unknown>,
-        typeof teamScope?,
-      ];
-      const both: Read[] = ['device', 'account'];
-      const candidate = 'gw_race_candidate_0030';
-      const apiKey = 'gw_race_saved_0030';
-      const baseUrlFingerprint = gatewayUrlFingerprint(GATEWAY_URL);
-      if (!baseUrlFingerprint) throw new Error('No fingerprint');
-      const writes: Row[] = [
-        [
-          'save',
-          both,
-          team,
-          (c) =>
-            c.save({
-              organizationId: ORGANIZATION_ID,
-              baseUrlAtSave: GATEWAY_URL,
-              apiKey,
-            }),
-        ],
-        [
-          'endpoint',
-          ['account'],
-          [...team, ['restored', moved, base]],
-          (c) =>
-            c.clearForEndpoint({
-              ...owner,
-              baseUrlFingerprint,
-              gatewayId: LITELLM_ID,
-            }),
-        ],
-        [
-          'gateway',
-          ['account'],
-          [
-            ['removed', base, teamBRemoved],
-            ['restored', teamBRemoved, base],
-          ],
-          (c) =>
-            c.clearForRemovedGateway({ ...owner, gatewayId: LITELLM_2_ID }),
-        ],
-        [
-          'claim',
-          ['account'],
-          [...team, ...personal],
-          (c) => c.claimLegacy({}),
-        ],
-        [
-          'adopt',
-          both,
-          personal,
-          (c, deviceRevision) =>
-            c.adoptDevice({ ...personalOwner, deviceRevision }),
-        ],
-      ];
-      const readers: Row[] = [
-        ['named', both, team, (c) => c.lease(approvedTeam)],
-        [
-          'expected',
-          both,
-          team,
-          (c) => c.lease({ ...approvedTeam, expectedAccountId: ACCOUNT_ID }),
-        ],
-      ];
-      for (const [name, scope, changes] of [
-        ['team', teamScope, team],
-        ['device', deviceScope, []],
-        ['personal', personalScope, personal],
-      ] as const) {
-        const { organizationId, baseUrl: baseUrlAtSave } = scope;
-        const read = (
-          action: string,
-          run: Row[3],
-          families: Read[] = both,
-        ): void => {
-          readers.push([name + ' ' + action, families, changes, run]);
-        };
-        read('authorize', (c) => c.authorize(scope), ['device']);
-        read('status', (c) => c.status({ organizationId }));
-        read('lease', (c) => c.lease(scope));
-        read('candidate', (c) => c.probeKey({ ...scope, apiKey: candidate }), [
-          'device',
-        ]);
-        read('probe', (c) => c.probeKey(scope));
-        writes.push(
-          [
-            name + ' grant',
-            both,
-            changes,
-            (c, _, authorized): Promise<unknown> =>
-              c.save({
-                organizationId,
-                baseUrlAtSave,
-                apiKey,
-                ...(authorized && { authorized }),
-              }),
-            scope,
-          ],
-          [
-            name + ' clear',
-            both,
-            changes,
-            (c): Promise<unknown> => c.clear({ organizationId }),
-          ],
-        );
-      }
-      const outcomes = new Map<string, unknown>();
-      const reader = await readRace();
-      subjects.push(reader.target);
-      const initial = await prepareRace(reader.target);
-      const unchanged = await documents(reader.target);
-
-      for (const row of [...writes, ...readers]) {
-        const [name, reads, changes, run, scope] = row;
-        const readOnly = readers.includes(row);
-        for (const [change, before, after] of [...owners, ...changes]) {
-          const cell = change + ' ' + name;
-          let expected: unknown;
-          for (const read of [null, ...reads]) {
-            const { target: t, during } = readOnly ? reader : await readRace();
-            try {
-              const revision = readOnly ? initial : await prepareRace(t);
-              t.cloud.record = before;
-              const grant = scope && (await t.custody.authorize(scope));
-              if (read)
-                during[read] = (): void => {
-                  t.cloud.record = after;
-                };
-              else t.cloud.record = after;
-              const result = await run(
-                t.custody,
-                revision,
-                grant?.kind === 'authorized'
-                  ? {
-                      accountId: grant.accountId,
-                      slotKey: grant.slotKey,
-                      gatewayId: grant.gatewayId,
-                    }
-                  : undefined,
-              );
-              if (read) expect(during[read]).toBeNull();
-              const state = { cell, result, stored: await documents(t) };
-              if (!read) expected = state;
-              else expect(state).toEqual(expected);
-              outcomes.set(cell, result);
-              if (cell === 'default adopt') {
-                expect(value(await t.custody.lease(personalScope))).toBe(
-                  RACE_DEVICE_KEY,
-                );
-                expect(
-                  value(
-                    await t.custody.lease({
-                      ...personalScope,
-                      gatewayId: PERSONAL_A_ID,
-                    }),
-                  ),
-                ).toBe('gw_race_personal_a_0030');
-                expect(await t.deviceDocument()).toHaveProperty(
-                  'credentials',
-                  {},
-                );
-              }
-            } finally {
-              if (!readOnly) t.dispose();
-            }
-          }
+    // The CAN-10593 shape (#14963): a save or clear queued behind a parked
+    // seed lands afterwards, and the seed never overwrites it.
+    it('lands a save or clear queued behind a parked seed after it, and the seed never overwrites either', async () => {
+      for (const after of ['save', 'clear'] as const) {
+        let parked = (): void => undefined;
+        const atImport = new Promise<void>((resolve) => {
+          parked = resolve;
+        });
+        let release = (): void => undefined;
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let imports = 0;
+        const target = await subject({
+          beforeAccountImport: async () => {
+            imports += 1;
+            if (imports !== 1) return;
+            parked();
+            await held;
+          },
+        });
+        try {
+          const seededText = JSON.stringify({
+            version: 2,
+            records: {
+              [modelGatewayCredentialKey(ACCOUNT_ID, ORGANIZATION_ID)]: {
+                accountId: ACCOUNT_ID,
+                organizationId: ORGANIZATION_ID,
+                apiKey: 'gw_parked_seed_0013',
+                baseUrlAtSave: GATEWAY_URL,
+                updatedAt: '2026-12-18T00:00:00.000Z',
+                gatewayId: LITELLM_ID,
+              },
+            },
+          });
+          const seeding = seed(target, 'model-gateway', seededText);
+          await atImport;
+          let settled = false;
+          const outcome = (
+            after === 'save'
+              ? target.custody.save({
+                  organizationId: ORGANIZATION_ID,
+                  gatewayId: LITELLM_ID,
+                  baseUrlAtSave: GATEWAY_URL,
+                  apiKey: 'gw_queued_save_0013',
+                })
+              : target.custody.clear({
+                  organizationId: ORGANIZATION_ID,
+                  gatewayId: LITELLM_ID,
+                })
+          ).finally(() => {
+            settled = true;
+          });
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          expect(settled).toBe(false);
+          release();
+          await expect(seeding).resolves.toEqual({ kind: 'committed' });
+          await expect(outcome).resolves.toEqual({
+            kind: after === 'save' ? 'saved' : 'cleared',
+          });
+          const keys = async (): Promise<string[]> =>
+            Object.values((await target.accountDocument())?.records ?? {}).map(
+              (record) => record.apiKey,
+            );
+          expect(await keys()).toEqual(
+            after === 'save' ? ['gw_queued_save_0013'] : [],
+          );
+          // The seed's later retry keeps the save or the clear.
+          await expect(
+            seed(target, 'model-gateway', seededText),
+          ).resolves.toEqual({ kind: 'unchanged' });
+          expect(await keys()).toEqual(
+            after === 'save' ? ['gw_queued_save_0013'] : [],
+          );
+        } finally {
+          release();
+          target.dispose();
         }
       }
-      expect(await documents(reader.target)).toEqual(unchanged);
-      const movedOrigins: unknown = expect.arrayContaining([MOVED_URL]);
-      const changed = { kind: 'accountChanged' };
-      for (const change of ['out', 'switch', 'moved']) {
-        expect(outcomes.get(change + ' named')).toEqual(missing);
-        expect(outcomes.get(change + ' expected')).toEqual(
-          change === 'moved' ? missing : changed,
-        );
-      }
-      expect(outcomes.get('in device lease')).toEqual(missing);
-      reader.target.cloud.record = base;
-      expect(value(await reader.target.custody.lease(approvedTeam))).toBe(
-        'gw_race_team_a_0030',
-      );
-      reader.target.cloud.record = null;
-      expect(value(await reader.target.custody.lease(deviceScope))).toBe(
-        RACE_DEVICE_KEY,
-      );
-      const second = 'gw_race_team_b_0030';
-      expect(Object.fromEntries(outcomes)).toMatchObject({
-        'out team lease': missing,
-        'switch team lease': missing,
-        'moved team lease': missing,
-        'out team grant': changed,
-        'in device grant': changed,
-        'default team grant': changed,
-        'default save': saved,
-        'moved endpoint': { kind: 'ok', deleted: true },
-        'restored endpoint': { kind: 'ok', deleted: false },
-        'removed gateway': { kind: 'ok', deleted: true },
-        'restored gateway': { kind: 'ok', deleted: false },
-        'default team lease': { kind: 'available', value: second },
-        'default adopt': adopted,
-        'in device candidate': outside,
-        'in device probe': outside,
-        'moved team candidate': {
-          kind: 'key',
-          apiKey: candidate,
-          egress: { accountBaseUrls: movedOrigins },
-        },
-        'out team candidate': { kind: 'key', egress: { accountBaseUrls: [] } },
-        'switch team probe': { kind: 'noKey' },
-        'default team probe': {
-          kind: 'key',
-          apiKey: second,
-          egress: ANY_EGRESS,
+    });
+
+    it('holds a seed behind a save that already read the document, so the save never overwrites a committed seed', async () => {
+      let paused = (): void => undefined;
+      const reached = new Promise<void>((resolve) => {
+        paused = resolve;
+      });
+      let release = (): void => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let reads = 0;
+      const target = await subject({
+        afterAccountRead: async () => {
+          reads += 1;
+          if (reads !== 1) return;
+          paused();
+          await gate;
         },
       });
-    }, 600_000);
+      try {
+        const saving = target.custody.save({
+          organizationId: ORGANIZATION_ID,
+          gatewayId: LITELLM_ID,
+          baseUrlAtSave: GATEWAY_URL,
+          apiKey: 'gw_paused_save_0012',
+        });
+        await reached;
+        const seeding = seed(
+          target,
+          'model-gateway',
+          JSON.stringify({
+            version: 2,
+            records: {
+              [modelGatewayCredentialKey(OTHER_ACCOUNT_ID, ORGANIZATION_ID)]: {
+                accountId: OTHER_ACCOUNT_ID,
+                organizationId: ORGANIZATION_ID,
+                apiKey: 'gw_seeded_meanwhile_0012',
+                baseUrlAtSave: GATEWAY_URL,
+                updatedAt: '2026-12-18T00:00:00.000Z',
+              },
+            },
+          }),
+        );
+        // Give an unqueued seed every chance to commit during the pause.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        release();
+        await expect(saving).resolves.toEqual({ kind: 'saved' });
+        // The save committed first, so the create-only seed changes nothing.
+        await expect(seeding).resolves.toEqual({ kind: 'unchanged' });
+        expect(
+          Object.values((await target.accountDocument())?.records ?? {}).map(
+            (record) => record.apiKey,
+          ),
+        ).toEqual(['gw_paused_save_0012']);
+      } finally {
+        release();
+        target.dispose();
+      }
+    });
 
-    it('clears the device after an adoption only while the slot the owner resolves after the account write holds the key: a change during the write keeps the device record', async () => {
-      for (const next of [
-        RACE_STATES.personalSwapped,
-        null,
-        RACE_STATES.other,
-      ]) {
-        const during: { write: (() => void) | null } = { write: null };
+    it('writes through its own custody put, never the owned family set: the set is refused, a family clear is written over, and a seed stays out after', async () => {
+      const target = await subject();
+      try {
+        const saved = {
+          organizationId: ORGANIZATION_ID,
+          gatewayId: LITELLM_ID,
+          baseUrlAtSave: GATEWAY_URL,
+        };
+        // No main file exists, yet the save commits: it never needed the set.
+        await expect(
+          target.custody.save({ ...saved, apiKey: 'gw_custody_put_0014' }),
+        ).resolves.toEqual({ kind: 'saved' });
+        const before = await target.accountDocument();
+        // The family set is fenced to main's file, so here it's refused.
+        for (const raw of [target.raw.account, target.raw.device])
+          await expect(
+            raw.set({
+              source: identity,
+              legacyGeneration: generation('cipher:no main file'),
+              material: Buffer.from('{"version":2,"records":{}}'),
+            }),
+          ).resolves.toEqual({ kind: 'absent', reason: 'stale' });
+        expect(await target.accountDocument()).toEqual(before);
+        // After a family clear, the custody's put still writes the document.
+        await expect(target.raw.account.clear()).resolves.toEqual({
+          kind: 'committed',
+        });
+        expect(await target.accountDocument()).toBeNull();
+        await expect(
+          target.custody.save({ ...saved, apiKey: 'gw_after_clear_0014' }),
+        ).resolves.toEqual({ kind: 'saved' });
+        expect(
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
+        ).toBe('gw_after_clear_0014');
+        // The custody's copy is held: a create-only seed changes nothing.
+        await expect(
+          seed(
+            target,
+            'model-gateway',
+            JSON.stringify({ version: 2, records: {} }),
+          ),
+        ).resolves.toEqual({ kind: 'unchanged' });
+        expect(
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
+        ).toBe('gw_after_clear_0014');
+      } finally {
+        target.dispose();
+      }
+    });
+
+    it("leases an account key as main's send path selects it: a staged key never while another URL is routed", async () => {
+      const target = await subject();
+      // An admin may save a key for a URL no policy routes.
+      target.cloud.record = entry({ role: 'ADMIN' });
+      try {
+        await target.custody.save({
+          organizationId: ORGANIZATION_ID,
+          gatewayId: LITELLM_ID,
+          baseUrlAtSave: GATEWAY_URL,
+          apiKey: 'gw_routed_key_0015',
+        });
+        target.clock.now += 1000;
+        await target.custody.save({
+          organizationId: ORGANIZATION_ID,
+          gatewayId: LITELLM_ID,
+          baseUrlAtSave: MOVED_URL,
+          apiKey: 'gw_staged_key_0015',
+        });
+        expect(
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
+        ).toBe('gw_routed_key_0015');
+        // The staged key's endpoint has no route.
+        await expect(
+          lease(target, ORGANIZATION_ID, MOVED_URL, LITELLM_ID),
+        ).resolves.toEqual({ kind: 'missing' });
+        // Without any configured route, main's send path takes the active
+        // slot's key, only at the URL it was saved for: the staged key stays
+        // out.
+        target.cloud.record = entry({ role: 'ADMIN', policies: [] });
+        expect(
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
+        ).toBe('gw_routed_key_0015');
+        for (const gatewayId of [LITELLM_ID, undefined])
+          await expect(
+            lease(target, ORGANIZATION_ID, MOVED_URL, gatewayId),
+          ).resolves.toEqual({ kind: 'missing' });
+        // A member reaches no slot without a route at all.
+        target.cloud.record = entry({ role: 'MEMBER', policies: [] });
+        for (const url of [GATEWAY_URL, MOVED_URL])
+          await expect(
+            lease(target, ORGANIZATION_ID, url, LITELLM_ID),
+          ).resolves.toEqual({ kind: 'missing' });
+        // Once the gateway routes the new URL, the staged key is the one sent.
+        target.cloud.record = entry({
+          role: 'ADMIN',
+          policies: [{ gatewayId: LITELLM_ID, baseUrl: MOVED_URL }],
+        });
+        expect(
+          value(await lease(target, ORGANIZATION_ID, MOVED_URL, LITELLM_ID)),
+        ).toBe('gw_staged_key_0015');
+        await expect(
+          lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID),
+        ).resolves.toEqual({ kind: 'missing' });
+      } finally {
+        target.dispose();
+      }
+    });
+
+    it("never leases the previous account's key when the account switches while a lease reads the vault: it answers for the owner read after the vault", async () => {
+      const during: { account: (() => void) | null } = { account: null };
+      const target = await subject({
+        afterAccountRead: () => {
+          const run = during.account;
+          during.account = null;
+          run?.();
+          return Promise.resolve();
+        },
+      });
+      try {
+        await target.custody.save({
+          organizationId: ORGANIZATION_ID,
+          gatewayId: LITELLM_ID,
+          baseUrlAtSave: GATEWAY_URL,
+          apiKey: 'gw_previous_account_0016',
+        });
+        const missing = { kind: 'missing' };
+        for (const next of [
+          // Signed out, replaced by another account, or the route moved.
+          null,
+          entry({ accountId: OTHER_ACCOUNT_ID }),
+          entry({ policies: [{ gatewayId: LITELLM_ID, baseUrl: MOVED_URL }] }),
+        ]) {
+          target.cloud.record = entry();
+          during.account = (): void => {
+            target.cloud.record = next;
+          };
+          // Signed out, any organization may be the device gateway's: G-1b's.
+          await expect(
+            lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID),
+          ).resolves.toEqual(next === null ? { kind: 'notServed' } : missing);
+          expect(during.account).toBeNull();
+          // A caller that names its account learns it changed.
+          target.cloud.record = entry();
+          during.account = (): void => {
+            target.cloud.record = next;
+          };
+          await expect(
+            target.custody.lease({
+              expectedAccountId: ACCOUNT_ID,
+              organizationId: ORGANIZATION_ID,
+              gatewayId: LITELLM_ID,
+              baseUrl: GATEWAY_URL,
+            }),
+          ).resolves.toEqual(
+            next?.accountId === ACCOUNT_ID
+              ? missing
+              : { kind: 'accountChanged' },
+          );
+        }
+        target.cloud.record = entry();
+        expect(
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
+        ).toBe('gw_previous_account_0016');
+      } finally {
+        target.dispose();
+      }
+    });
+
+    it("binds a save to the gateway it was authorized for, and a lease to the default it reads after the vault: a default moved to another gateway at the same URL answers accountChanged to the save and the new default's own key to the lease", async () => {
+      const during: { account: (() => void) | null } = { account: null };
+      const target = await subject({
+        afterAccountRead: () => {
+          const run = during.account;
+          during.account = null;
+          run?.();
+          return Promise.resolve();
+        },
+      });
+      const both = [
+        { gatewayId: LITELLM_ID, baseUrl: GATEWAY_URL },
+        { gatewayId: LITELLM_2_ID, baseUrl: GATEWAY_URL },
+      ];
+      // Both defaults share the legacy [account, organization] slot key.
+      const firstDefault = entry({ policies: both });
+      const secondDefault = entry({ policies: [...both].reverse() });
+      try {
+        target.cloud.record = firstDefault;
+        const save = (
+          apiKey: string,
+          gatewayId?: string,
+        ): ReturnType<ModelGatewayCustody['save']> =>
+          target.custody.save({
+            organizationId: ORGANIZATION_ID,
+            ...(gatewayId ? { gatewayId } : {}),
+            baseUrlAtSave: GATEWAY_URL,
+            apiKey,
+          });
+        await expect(save('gw_default_a_0022')).resolves.toEqual({
+          kind: 'saved',
+        });
+        await expect(save('gw_other_b_0022', LITELLM_2_ID)).resolves.toEqual({
+          kind: 'saved',
+        });
+        const authorized = await target.custody.authorize({
+          organizationId: ORGANIZATION_ID,
+          baseUrl: GATEWAY_URL,
+        });
+        expect(authorized).toMatchObject({
+          kind: 'authorized',
+          slotKey: modelGatewayCredentialKey(ACCOUNT_ID, ORGANIZATION_ID),
+          gatewayId: LITELLM_ID,
+        });
+        if (authorized.kind !== 'authorized') throw new Error('unreachable');
+        // The default moves between the authorization and the save.
+        const before = await target.accountDocument();
+        target.cloud.record = secondDefault;
+        await expect(
+          target.custody.save({
+            organizationId: ORGANIZATION_ID,
+            baseUrlAtSave: GATEWAY_URL,
+            apiKey: 'gw_probed_for_a_0022',
+            authorized,
+          }),
+        ).resolves.toEqual({ kind: 'accountChanged' });
+        expect(await target.accountDocument()).toEqual(before);
+        // The default moves while a lease reads the vault: the lease answers
+        // for the default it reads after the vault, never the old one's key.
+        target.cloud.record = firstDefault;
+        during.account = (): void => {
+          target.cloud.record = secondDefault;
+        };
+        expect(value(await lease(target, ORGANIZATION_ID, GATEWAY_URL))).toBe(
+          'gw_other_b_0022',
+        );
+        expect(during.account).toBeNull();
+        // Read again, the new default's own key is the one leased.
+        expect(value(await lease(target, ORGANIZATION_ID, GATEWAY_URL))).toBe(
+          'gw_other_b_0022',
+        );
+        expect(
+          value(await lease(target, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
+        ).toBe('gw_default_a_0022');
+      } finally {
+        target.dispose();
+      }
+    });
+
+    it('decides every owner-reading operation from the owner read after its vault read: a change during a read answers exactly as if it had landed before the call', async () => {
+      const changes: readonly {
+        readonly name: string;
+        readonly before: CloudAccountRecord | null;
+        readonly after: CloudAccountRecord | null;
+      }[] = [
+        { name: 'sign-out', before: RACE_STATES.base, after: null },
+        {
+          name: 'account switch',
+          before: RACE_STATES.base,
+          after: RACE_STATES.other,
+        },
+        {
+          name: 'route moved',
+          before: RACE_STATES.base,
+          after: RACE_STATES.moved,
+        },
+        {
+          name: 'route restored',
+          before: RACE_STATES.moved,
+          after: RACE_STATES.base,
+        },
+        {
+          name: 'team default A to B',
+          before: RACE_STATES.base,
+          after: RACE_STATES.teamSwapped,
+        },
+        {
+          name: 'team default B to A',
+          before: RACE_STATES.teamSwapped,
+          after: RACE_STATES.base,
+        },
+        {
+          name: 'Personal default A to B',
+          before: RACE_STATES.base,
+          after: RACE_STATES.personalSwapped,
+        },
+        {
+          name: 'Personal default B to A',
+          before: RACE_STATES.personalSwapped,
+          after: RACE_STATES.base,
+        },
+        {
+          name: 'team gateway B removed',
+          before: RACE_STATES.base,
+          after: RACE_STATES.teamBRemoved,
+        },
+        {
+          name: 'team gateway B restored',
+          before: RACE_STATES.teamBRemoved,
+          after: RACE_STATES.base,
+        },
+        { name: 'sign-in', before: null, after: RACE_STATES.base },
+      ];
+      interface Given {
+        /** The grant authorized before the change, as a probe would hold it. */
+        readonly grants: ReadonlyMap<string, ModelGatewayAuthorization>;
+      }
+      const urlOf = (organizationId: string): string =>
+        organizationId === ORGANIZATION_ID ? GATEWAY_URL : DEVICE_URL;
+      const organizations = [
+        ORGANIZATION_ID,
+        PERSONAL_ORGANIZATION_ID,
+        DEVICE_ORGANIZATION_ID,
+      ];
+      const endpointFingerprint = gatewayUrlFingerprint(GATEWAY_URL);
+      if (endpointFingerprint === null) throw new Error('No fingerprint');
+      const calls: Record<
+        string,
+        {
+          /** The documents the operation reads: each is a race point. */
+          readonly reads: readonly 'account'[];
+          /** False for a read, which changes no document. */
+          readonly writes: boolean;
+          readonly run: (target: Subject, given: Given) => Promise<unknown>;
+        }
+      > = {};
+      for (const organizationId of organizations) {
+        const where =
+          organizationId === ORGANIZATION_ID
+            ? 'team'
+            : organizationId === PERSONAL_ORGANIZATION_ID
+              ? 'Personal'
+              : 'device';
+        // Reads no document: the owner read is its only one.
+        calls[`authorize ${where}`] = {
+          reads: [],
+          writes: false,
+          run: (target): Promise<unknown> =>
+            target.custody.authorize({
+              organizationId,
+              baseUrl: urlOf(organizationId),
+            }),
+        };
+        calls[`save ${where} with its grant`] = {
+          reads: ['account'],
+          writes: true,
+          run: (target, given): Promise<unknown> => {
+            const authorized = given.grants.get(organizationId);
+            return target.custody.save({
+              organizationId,
+              baseUrlAtSave: urlOf(organizationId),
+              apiKey: 'gw_race_saved_0030',
+              ...(authorized && { authorized }),
+            });
+          },
+        };
+        calls[`clear ${where}`] = {
+          reads: ['account'],
+          writes: true,
+          run: (target): Promise<unknown> =>
+            target.custody.clear({ organizationId }),
+        };
+        calls[`status ${where}`] = {
+          reads: ['account'],
+          writes: false,
+          run: (target): Promise<unknown> =>
+            target.custody.status({ organizationId }),
+        };
+        calls[`lease ${where}`] = {
+          reads: ['account'],
+          writes: false,
+          run: (target): Promise<unknown> =>
+            lease(target, organizationId, urlOf(organizationId)),
+        };
+      }
+      calls['save team without a grant'] = {
+        reads: ['account'],
+        writes: true,
+        run: (target): Promise<unknown> =>
+          target.custody.save({
+            organizationId: ORGANIZATION_ID,
+            baseUrlAtSave: GATEWAY_URL,
+            apiKey: 'gw_race_saved_0030',
+          }),
+      };
+      calls.clearForEndpoint = {
+        reads: ['account'],
+        writes: true,
+        run: (target): Promise<unknown> =>
+          target.custody.clearForEndpoint({
+            accountId: ACCOUNT_ID,
+            organizationId: ORGANIZATION_ID,
+            baseUrlFingerprint: endpointFingerprint,
+            gatewayId: LITELLM_ID,
+          }),
+      };
+      calls.clearForRemovedGateway = {
+        reads: ['account'],
+        writes: true,
+        run: (target): Promise<unknown> =>
+          target.custody.clearForRemovedGateway({
+            accountId: ACCOUNT_ID,
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_2_ID,
+          }),
+      };
+      calls.claimLegacy = {
+        reads: ['account'],
+        writes: true,
+        run: (target): Promise<unknown> => target.custody.claimLegacy({}),
+      };
+      const outcomes = new Map<string, unknown>();
+      const snapshot = async (
+        target: Subject,
+        cell: string,
+        result: unknown,
+      ): Promise<unknown> => ({
+        cell,
+        result,
+        account: await target.accountDocument(),
+        device: await target.deviceDocument(),
+        changes: [...target.changes],
+      });
+      interface Hooked {
+        readonly target: Subject;
+        readonly during: { account: (() => void) | null };
+      }
+      /** A prepared subject whose next account read runs `during`. */
+      async function hooked(): Promise<Hooked> {
+        const during: Hooked['during'] = { account: null };
         const target = await subject({
-          afterAccountWrite: () => {
-            const run = during.write;
-            during.write = null;
+          afterAccountRead: () => {
+            const run = during.account;
+            during.account = null;
             run?.();
             return Promise.resolve();
           },
         });
         try {
-          const revision = await prepareRace(target);
-          target.cloud.record = RACE_STATES.base;
-          const deviceBefore = await target.deviceDocument();
-          during.write = (): void => {
-            target.cloud.record = next;
-          };
-          expect(await adoptPersonalKey(target, revision)).toEqual({
-            kind: 'ok',
-            key: 'adopted',
-            deviceCleared: false,
-          });
-          expect(during.write).toBeNull();
-          expect(await target.deviceDocument()).toEqual(deviceBefore);
-          target.cloud.record = RACE_STATES.base;
-          expect(
-            value(await lease(target, PERSONAL_ORGANIZATION_ID, DEVICE_URL)),
-          ).toBe(RACE_DEVICE_KEY);
-          expect(await adoptPersonalKey(target, revision)).toEqual({
-            kind: 'ok',
-            key: 'exists',
-            deviceCleared: true,
-          });
-        } finally {
+          await prepareRace(target);
+          return { target, during };
+        } catch (error) {
           target.dispose();
+          throw error;
         }
       }
-      const target = await subject();
+      // A read changes no document, so one subject serves every read cell,
+      // as the twin and as the raced call; it is checked untouched after.
+      const reader = await hooked();
       try {
-        const revision = await prepareRace(target);
-        target.cloud.record = RACE_STATES.base;
-        expect(await adoptPersonalKey(target, revision)).toEqual({
-          kind: 'ok',
-          key: 'adopted',
-          deviceCleared: true,
+        const untouched = await snapshot(reader.target, 'reader', null);
+        for (const change of changes)
+          for (const [name, call] of Object.entries(calls)) {
+            // The twin: the same call with the change landed before it.
+            const twin = call.writes ? await hooked() : reader;
+            try {
+              twin.target.cloud.record = change.before;
+              const grants = new Map<string, ModelGatewayAuthorization>();
+              for (const organizationId of organizations) {
+                const authorized = await twin.target.custody.authorize({
+                  organizationId,
+                  baseUrl: urlOf(organizationId),
+                });
+                if (authorized.kind === 'authorized')
+                  grants.set(organizationId, {
+                    accountId: authorized.accountId,
+                    slotKey: authorized.slotKey,
+                    gatewayId: authorized.gatewayId,
+                  });
+              }
+              const given = { grants };
+              twin.target.cloud.record = change.after;
+              const cell = `${change.name} / ${name}`;
+              const expected = await snapshot(
+                twin.target,
+                cell,
+                await call.run(twin.target, given),
+              );
+              for (const read of call.reads) {
+                const raced = call.writes ? await hooked() : reader;
+                try {
+                  raced.target.cloud.record = change.before;
+                  raced.during[read] = (): void => {
+                    raced.target.cloud.record = change.after;
+                  };
+                  const result = await call.run(raced.target, given);
+                  expect(raced.during[read]).toBeNull();
+                  expect(await snapshot(raced.target, cell, result)).toEqual(
+                    expected,
+                  );
+                  outcomes.set(cell, result);
+                } finally {
+                  if (raced !== reader) raced.target.dispose();
+                }
+              }
+            } finally {
+              if (twin !== reader) twin.target.dispose();
+            }
+          }
+        expect(await snapshot(reader.target, 'reader', null)).toEqual(
+          untouched,
+        );
+      } finally {
+        reader.target.dispose();
+      }
+      // A few cells, spelled out.
+      for (const cell of ['account switch', 'route moved'])
+        expect(outcomes.get(`${cell} / lease team`)).toEqual({
+          kind: 'missing',
         });
-        expect(await target.deviceDocument()).toHaveProperty('credentials', {});
+      // Signed out, any organization may be the device gateway's: G-1b's.
+      expect(outcomes.get('sign-out / lease team')).toEqual({
+        kind: 'notServed',
+      });
+      // The device gateway's id: refused once a Personal organization is
+      // named, and G-1b's (notServed) once signed out.
+      expect(outcomes.get('sign-in / lease device')).toEqual({
+        kind: 'missing',
+      });
+      expect(outcomes.get('sign-out / lease device')).toEqual({
+        kind: 'notServed',
+      });
+      // A save the account authorized and probed keeps its account answer.
+      expect(outcomes.get('sign-out / save team with its grant')).toEqual({
+        kind: 'accountChanged',
+      });
+      expect(outcomes.get('sign-out / save team without a grant')).toEqual({
+        kind: 'notServed',
+      });
+      // The account reports each gateway's URL fingerprint, so the ID-scoped
+      // clears reach their deletion: the owner read after the vault decides.
+      expect(outcomes.get('route moved / clearForEndpoint')).toEqual({
+        kind: 'ok',
+        deleted: true,
+      });
+      expect(outcomes.get('route restored / clearForEndpoint')).toEqual({
+        kind: 'ok',
+        deleted: false,
+      });
+      expect(
+        outcomes.get('team gateway B removed / clearForRemovedGateway'),
+      ).toEqual({ kind: 'ok', deleted: true });
+      expect(
+        outcomes.get('team gateway B restored / clearForRemovedGateway'),
+      ).toEqual({ kind: 'ok', deleted: false });
+      expect(
+        outcomes.get('team default A to B / save team with its grant'),
+      ).toEqual({ kind: 'accountChanged' });
+      expect(
+        outcomes.get('team default A to B / save team without a grant'),
+      ).toEqual({ kind: 'saved' });
+      expect(outcomes.get('team default A to B / lease team')).toMatchObject({
+        kind: 'available',
+        value: 'gw_race_team_b_0030',
+      });
+    }, 600_000);
+
+    it('names the routed gateway preset for the save probe, only at the URL the gateway is routed at', async () => {
+      const target = await subject();
+      target.cloud.record = entry({
+        role: 'ADMIN',
+        policies: [
+          {
+            gatewayId: LITELLM_ID,
+            baseUrl: GATEWAY_URL,
+            gatewayKind: 'ibm-bob',
+          },
+        ],
+      });
+      try {
+        const authorize = (
+          baseUrl: string,
+          organizationId = ORGANIZATION_ID,
+          // Null omits the gateway id (undefined would take the default).
+          gatewayId: string | null = LITELLM_ID,
+        ): ReturnType<ModelGatewayCustody['authorize']> =>
+          target.custody.authorize({
+            organizationId,
+            baseUrl,
+            ...(gatewayId === null ? {} : { gatewayId }),
+          });
+        await expect(authorize(GATEWAY_URL)).resolves.toMatchObject({
+          kind: 'authorized',
+          gatewayKind: 'ibm-bob',
+        });
+        // The default, unnamed, is the same gateway.
+        await expect(
+          target.custody.authorize({
+            organizationId: ORGANIZATION_ID,
+            baseUrl: GATEWAY_URL,
+          }),
+        ).resolves.toMatchObject({
+          kind: 'authorized',
+          gatewayId: LITELLM_ID,
+          gatewayKind: 'ibm-bob',
+        });
+        // Another URL than the routed one names no preset.
+        await expect(authorize(MOVED_URL)).resolves.not.toHaveProperty(
+          'gatewayKind',
+        );
+        // Signed out, the device gateway's preset is G-1b's to name.
+        target.cloud.record = null;
+        await expect(
+          authorize(DEVICE_URL, DEVICE_ORGANIZATION_ID, null),
+        ).resolves.toEqual({ kind: 'notServed' });
       } finally {
         target.dispose();
       }
     });
 
-    it('reports a committed adoption whose device clear definitely failed as adopted, device kept (CAN-10670): the retry answers exists and clears it; a clear that may have committed stays outcomeUnknown', async () => {
-      const fault = { failNextWrite: false, commitThenThrow: false };
-      const armed: { next: 'failNextWrite' | 'commitThenThrow' | null } = {
-        next: null,
-      };
-      const t = await setup({
-        faults: {
-          beforeWrite: (): void => {
-            if (!fault.failNextWrite) return;
-            fault.failNextWrite = false;
-            throw new Error('Synthetic write failure before commit');
-          },
-          sync: (commit): void => {
-            commit();
-            if (!fault.commitThenThrow) return;
-            fault.commitThenThrow = false;
-            throw new Error('Synthetic sync failure after commit');
-          },
-        },
-        afterAccountWrite: () => {
-          if (armed.next) {
-            fault[armed.next] = true;
-            armed.next = null;
-          }
-          return Promise.resolve();
-        },
-      });
-      const deviceKey = async (apiKey: string): Promise<string> => {
-        t.cloud.record = null;
-        const read = await t.custody.readDevice();
-        if (read.kind !== 'ok') throw new Error('No device record');
-        const updated = await t.custody.updateDevice({
-          expectedOrganizationId: DEVICE_ORGANIZATION_ID,
-          expectedRevision: read.revision,
-          baseUrl: DEVICE_URL,
-        });
-        if (updated.kind !== 'ok') throw new Error('No device config');
-        expect(await storeDeviceKey(t, apiKey)).toEqual({
-          kind: 'saved',
-        });
-        t.cloud.record = entry();
-        t.clock.now += 1000;
-        return updated.gateway.revision;
-      };
-      const adopt = adoptPersonalKey.bind(null, t);
-      const personalKey = async (): Promise<string | null> =>
-        value(await lease(t, PERSONAL_ORGANIZATION_ID, DEVICE_URL));
-
-      const revision = await deviceKey('dev_cleanup_failed_0061');
-      t.changes.length = 0;
-      armed.next = 'failNextWrite';
-      expect(await adopt(revision)).toEqual({
-        kind: 'ok',
-        key: 'adopted',
-        deviceCleared: false,
-      });
-
-      expect(t.changes).toEqual([{ family: 'model-gateway' }]);
-      expect(await personalKey()).toBe('dev_cleanup_failed_0061');
-      expect(await t.deviceDocument()).toMatchObject({
-        config: { baseUrl: DEVICE_URL },
-        credentials: {
-          [DEVICE_URL]: { apiKey: 'dev_cleanup_failed_0061' },
-        },
-      });
-      expect(await adopt(revision)).toEqual({
-        kind: 'ok',
-        key: 'exists',
-        deviceCleared: true,
-      });
-      expect(await t.deviceDocument()).not.toHaveProperty('config');
-
-      t.clock.now += 1000;
-      const again = await deviceKey('dev_cleanup_uncertain_0061');
-      armed.next = 'commitThenThrow';
-      expect(await adopt(again)).toEqual({ kind: 'outcomeUnknown' });
-    });
-
-    it('routes an organization the account names to the account while the device record cannot be read (CAN-10670): only the device gateway needs it', async () => {
-      const fault = { commitThenThrow: false };
-      const t = await setup({
-        faults: {
-          sync: (commit): void => {
-            commit();
-            if (!fault.commitThenThrow) return;
-            fault.commitThenThrow = false;
-            throw new Error('Synthetic sync failure after commit');
-          },
-        },
-      });
-      const noPersonal = entry({ personal: false });
-      t.cloud.record = noPersonal;
-      expect(await storeTeamKey(t, 'gw_team_before_0062')).toEqual({
-        kind: 'saved',
-      });
-      fault.commitThenThrow = true;
-      expect(await storeDeviceKey(t, 'dev_unconfirmed_0062')).toEqual({
-        kind: 'outcomeUnknown',
-      });
-      expect(await t.custody.readDevice()).toEqual({
-        kind: 'storageUnavailable',
-      });
-      const team = {
-        organizationId: ORGANIZATION_ID,
-        gatewayId: LITELLM_ID,
-      };
-      expect(
-        await t.custody.authorize({ ...team, baseUrl: GATEWAY_URL }),
-      ).toMatchObject({ kind: 'authorized', accountId: ACCOUNT_ID });
-      expect(
-        await t.custody.save({
-          ...team,
-          baseUrlAtSave: GATEWAY_URL,
-          apiKey: 'gw_team_after_0062',
-        }),
-      ).toEqual({ kind: 'saved' });
-      expect(
-        value(await lease(t, ORGANIZATION_ID, GATEWAY_URL, LITELLM_ID)),
-      ).toBe('gw_team_after_0062');
-      expect(await t.custody.status(team)).toMatchObject({
-        kind: 'ok',
-        hasKey: true,
-      });
-      expect(await t.custody.clear(team)).toEqual({
-        kind: 'cleared',
-      });
-      expect(await storeDeviceKey(t, 'dev_refused_0062')).toEqual({
-        kind: 'storageUnavailable',
-      });
-      expect(await lease(t, DEVICE_ORGANIZATION_ID, DEVICE_URL)).toEqual({
-        kind: 'storageUnavailable',
-      });
-    });
-
-    it('adopts only into the signed-in account and its Personal organization, checked before either write, key or no key', async () => {
-      const t = await setup();
-      const c = t.custody;
-
-      t.cloud.record = null;
-      await configureDevice(t);
-      await storeDeviceKey(t, 'dev_kept_key_0017');
-      const before = await documents(t);
-      const copy = { ...personalOwner, deviceRevision: await revisionOf(c) };
-      const unauthorized = {
-        kind: 'ok',
-        key: 'unauthorized',
-        deviceCleared: false,
-      };
-      for (const baseUrl of [DEVICE_URL, MOVED_URL]) {
-        t.cloud.record = null;
-        expect(await c.adoptDevice({ ...copy, baseUrl })).toEqual(unauthorized);
-        t.cloud.record = entry({ role: 'OWNER' });
-        for (const change of [
-          { accountId: OTHER_ACCOUNT_ID },
-          { organizationId: ORGANIZATION_ID },
-        ])
-          expect(await c.adoptDevice({ ...copy, baseUrl, ...change })).toEqual(
-            unauthorized,
-          );
-      }
-      t.cloud.record = entry({ personal: false });
-      expect(await c.adoptDevice(copy)).toEqual(unauthorized);
-      t.cloud.record = entry();
-      for (const baseUrl of [
-        '',
-        'not a url',
-        'http://device.example.test',
-        DEVICE_URL + '?q=1',
-        MOVED_URL,
-      ])
-        expect(await c.adoptDevice({ ...copy, baseUrl })).toEqual({
-          kind: 'ok',
-          key: 'no-key',
-          deviceCleared: false,
-        });
-      expect(await documents(t)).toEqual(before);
-      t.cloud.record = null;
-      await c.save({
-        ...deviceSlot,
-        baseUrlAtSave: MOVED_URL,
-        apiKey: 'dev_staged_key_0017',
-      });
-      t.cloud.record = entry();
-      expect(await c.adoptDevice({ ...copy, baseUrl: MOVED_URL })).toEqual(
-        staleCopy,
-      );
-      expect(await t.deviceDocument()).toMatchObject({
-        config: { baseUrl: DEVICE_URL },
-        credentials: { [DEVICE_URL]: { apiKey: 'dev_kept_key_0017' } },
-      });
-      t.cloud.record = null;
-      await storeDeviceKey(t, '');
-      t.cloud.record = entry();
-      expect(
-        await c.adoptDevice({ ...copy, baseUrl: DEVICE_URL + '/v1' }),
-      ).toEqual({ kind: 'ok', key: 'no-key', deviceCleared: true });
-      expect(await t.deviceDocument()).toHaveProperty('credentials', {});
-      expect(await t.deviceDocument()).not.toHaveProperty('config');
-    });
-
-    it('orders an adoption by save time within the slot (CAN-10670): an unrelated account save never makes it answer exists, and the device record clears only once its newest key is in the account', async () => {
-      const t = await setup();
-      const c = t.custody;
-
-      const start = t.clock.now;
-      const at = (seconds: number): void => {
-        t.clock.now = start + 1000 * seconds;
-      };
-      async function device(seconds: number, apiKey: string): Promise<string> {
-        at(seconds);
-        t.cloud.record = null;
-        const expectedRevision = await revisionOf(c);
-        const updated = await c.updateDevice({
-          ...deviceConfig,
-          expectedRevision,
-        });
-        if (updated.kind !== 'ok') throw new Error(updated.kind);
-        await storeDeviceKey(t, apiKey);
-        t.cloud.record = entry();
-        return updated.gateway.revision;
-      }
-      const old = 'gw_personal_older_0050',
-        key = 'dev_newer_0050';
-      at(3600);
-      await storeTeamKey(t, 'gw_team_ahead_0050');
-      at(60);
-      await c.save({ ...personalSlot, apiKey: old });
-      const replaced = await required(c, personalScope);
-      const first = await device(120, key);
-      at(55);
-      expect(await adoptPersonalKey(t, 'older')).toEqual(staleCopy);
-      const record = Object.values(
-        (await t.accountDocument())?.records ?? {},
-      ).find((r) => r.apiKey === key);
-      expect(record).toMatchObject({ ...personalSlot, accountId: ACCOUNT_ID });
-      expect(Date.parse(record?.updatedAt ?? '')).toBeGreaterThan(
-        Date.parse(replaced.credentialVersion),
-      );
-      expect(Date.parse(record?.savedAt ?? '')).toBeGreaterThanOrEqual(
-        start + 120000,
-      );
-      expect(
-        await c.reject({ rejection: replaced.rejection, status: 401 }),
-      ).toEqual({ kind: 'stale' });
-      const adopt = (
-        deviceRevision: string,
-      ): ReturnType<ModelGatewayCustody['adoptDevice']> =>
-        c.adoptDevice({
-          ...personalOwner,
-          deviceRevision,
-          expectedAccountId: ACCOUNT_ID,
-        });
-      expect(await adopt(first)).toEqual(exists);
-      expect(value(await c.lease(personalScope))).toBe(key);
-      expect(await t.deviceDocument()).toMatchObject({
-        organizationId: DEVICE_ORGANIZATION_ID,
-        credentials: {},
-      });
-      expect(await c.readDevice()).toMatchObject({ kind: 'ok', gateway: null });
-      at(7200);
-      await storeTeamKey(t, 'gw_team_ahead_again_0050');
-      const second = await device(240, 'dev_newest_0050');
-      at(300);
-      expect(await adopt(second)).toEqual(adopted);
-      expect(value(await c.lease(personalScope))).toBe('dev_newest_0050');
-      expect(await adopt(second)).toEqual({
-        kind: 'ok',
-        key: 'no-key',
-        deviceCleared: false,
-      });
-      await device(10800, 'dev_ahead_then_cleared_0050');
-      t.cloud.record = null;
-      expect(await storeDeviceKey(t, '')).toEqual({ kind: 'cleared' });
-      const fourth = await device(480, 'dev_on_time_0050');
-      at(540);
-      await c.save({
-        ...personalSlot,
-        apiKey: 'gw_personal_after_device_0050',
-      });
-      expect(await adopt(fourth)).toEqual(exists);
-      expect(value(await c.lease(personalScope))).toBe(
-        'gw_personal_after_device_0050',
-      );
-      expect(value(await c.lease(approvedTeam))).toBe(
-        'gw_team_ahead_again_0050',
-      );
-    });
-
-    it('clears the adopted device key and older ones but keeps a key staged after it, on a fresh, retried or exists adoption, and every key when nothing was copied (CAN-10670)', async () => {
-      for (const mode of ['fresh', 'owned', 'empty', 'retry']) {
-        const t = await setup();
-        const c = t.custody;
-        t.cloud.record = null;
-        await configureDevice(t);
-        const revision = await revisionOf(c);
-        async function stage(
-          baseUrlAtSave: string,
-          apiKey: string,
-        ): Promise<void> {
-          t.cloud.record = null;
-          expect(
-            await c.save({ ...deviceSlot, baseUrlAtSave, apiKey }),
-          ).toEqual(saved);
-          t.clock.now += 1000;
-        }
-        const key = 'dev_adopted_0060',
-          newer = 'gw_personal_newer_0060';
-        if (mode !== 'empty') {
-          await stage(GATEWAY_URL, 'dev_staged_before_0060');
-          await stage(DEVICE_URL, key);
-        }
-        if (mode === 'retry') {
-          t.cloud.record = entry();
-          expect(await adoptPersonalKey(t, 'older')).toEqual(staleCopy);
-        }
-        await stage(MOVED_URL, 'dev_staged_after_0060');
-        t.cloud.record = entry();
-        if (mode === 'owned') await c.save({ ...personalSlot, apiKey: newer });
-        const result = await adoptPersonalKey(t, revision);
-        const empty = mode === 'empty';
-        expect(result).toEqual(
-          empty
-            ? { ...adopted, key: 'no-key' }
-            : mode === 'fresh'
-              ? adopted
-              : exists,
-        );
-        if (!empty)
-          expect(value(await c.lease(personalScope))).toBe(
-            mode === 'owned' ? newer : key,
-          );
-        expect(await t.deviceDocument()).not.toHaveProperty('config');
-        t.cloud.record = null;
-        for (const baseUrl of [GATEWAY_URL, DEVICE_URL, MOVED_URL])
-          expect(await c.status({ ...deviceScope, baseUrl })).toMatchObject({
-            kind: 'ok',
-            hasKey: !empty && baseUrl === MOVED_URL,
-          });
-      }
-    });
-
-    it('recognizes a retried adoption by the device key it copied (CAN-10670): a replacement saved while the clock ran back is adopted, never cleared as copied, and a copy whose device key time never parsed keeps its recorded 401', async () => {
-      const t = await setup();
-      const c = t.custody;
-
-      const start = t.clock.now;
-      t.cloud.record = null;
-      await configureDevice(t);
-      const revision = await revisionOf(c);
-      await storeDeviceKey(t, 'dev_first_0061');
-      t.cloud.record = entry();
-      t.clock.now = start + 60000;
-      expect(await adoptPersonalKey(t, 'older')).toEqual(staleCopy);
-      t.cloud.record = null;
-      t.clock.now = start - 3600000;
-      await storeDeviceKey(t, 'dev_replacement_0061');
-      t.cloud.record = entry();
-      expect(await adoptPersonalKey(t, revision)).toEqual(adopted);
-      expect(value(await c.lease(personalScope))).toBe('dev_replacement_0061');
-      const legacy = await setup();
-      const port = legacy.custody;
-      const record = {
-        apiKey: 'dev_legacy_time_0061',
-        baseUrlAtSave: DEVICE_URL,
-        updatedAt: 'not-a-time',
-      };
-      await seed(
-        legacy,
-        'local-model-gateway',
-        deviceDocument({ credentials: { [DEVICE_URL]: record } }),
-      );
-      const original = await revisionOf(port);
-      expect(await adoptPersonalKey(legacy, 'older')).toEqual(staleCopy);
-      const { rejection } = await required(port, personalScope);
-      expect(await port.reject({ rejection, status: 401 })).toEqual({
-        kind: 'recorded',
-      });
-      expect(await adoptPersonalKey(legacy, original)).toEqual(exists);
-      expect(await port.status(personalScope)).toMatchObject({
-        hasKey: true,
-        validated: false,
-        lastError: MODEL_GATEWAY_REJECTION_ERROR,
-      });
-      expect(await port.lease(personalScope)).toEqual(missing);
-      legacy.cloud.record = null;
-      legacy.clock.now += 60000;
-      await configureDevice(legacy);
-      await storeDeviceKey(legacy, 'dev_after_legacy_0061');
-      legacy.cloud.record = entry();
-      expect(await adoptPersonalKey(legacy, await revisionOf(port))).toEqual(
-        adopted,
-      );
-      expect(value(await port.lease(personalScope))).toBe(
-        'dev_after_legacy_0061',
-      );
-    });
-
-    it('resolves a device URL with repeated /v1 segments to one endpoint: every read returns the URL and revision the update returned, a key saved at any spelling is the configured key, the lease and status find it at every spelling, an update, the save probe and a save sent any spelling name that endpoint with config and key kept, and adoption at any spelling copies the key to the account endpoint the account lease reads, replacing an older account key saved at another spelling, before the device record is cleared (CAN-10670, CAN-10708)', async () => {
-      const t = await setup();
-      const c = t.custody;
-
-      t.cloud.record = null;
-      const url = DEVICE_URL,
-        deep = url + '/v1/v1';
-      const patch = { ...deviceConfig, baseUrl: deep };
-      const updated = await c.updateDevice({
-        ...patch,
-        expectedRevision: 'absent',
-      });
-      if (updated.kind !== 'ok') throw new Error(updated.kind);
-      const revision = updated.gateway.revision;
-      expect(updated.gateway.baseUrl).toBe(url);
-      expect(await c.readDevice()).toMatchObject({
-        revision,
-        gateway: { baseUrl: url },
-      });
-      const apiKey = 'dev_repeated_v1_0061';
-      await c.save({ ...deviceSlot, baseUrlAtSave: deep + '/v1', apiKey });
-      for (const scope of [
-        { organizationId: DEVICE_ORGANIZATION_ID },
-        deviceScope,
-        { ...deviceScope, baseUrl: deep },
-      ])
-        expect(await c.status(scope)).toMatchObject({
-          hasKey: true,
-          baseUrlAtSave: url,
-          keyForOtherUrl: false,
-        });
-      expect(value(await c.lease(deviceScope))).toBe(apiKey);
-      expect(await c.lease({ ...deviceScope, baseUrl: url + '/v2' })).toEqual(
-        missing,
-      );
-      const on = await c.updateDevice({
-        ...patch,
-        expectedRevision: revision,
-        ...enabledDevice,
-      });
-      if (on.kind !== 'ok') throw new Error(on.kind);
-      const expectedRevision = on.gateway.revision;
-      expect(
-        await c.updateDevice({
-          ...patch,
-          expectedRevision,
-          baseUrl: url + '/v1/',
-        }),
-      ).toMatchObject({
-        gateway: { baseUrl: url, revision: expectedRevision },
-      });
-      expect(value(await c.lease({ ...deviceScope, baseUrl: deep }))).toBe(
-        apiKey,
-      );
-      expect(
-        await c.authorize({ ...deviceScope, baseUrl: deep + '/' }),
-      ).toMatchObject({
-        kind: 'authorized',
-        accountId: 'device',
-        baseUrl: url,
-        endpoint: url,
-        gatewayKind: 'litellm',
-      });
-      const personal = entry({ personalGateways: [PERSONAL_A_ID] });
-      t.cloud.record = personal;
-      t.clock.now += 1000;
-      await c.save({
-        ...personalSlot,
-        baseUrlAtSave: deep,
-        apiKey: 'acct_deeper_v1_0061',
-      });
-      expect(value(await c.lease(personalScope))).toBe('acct_deeper_v1_0061');
-      t.cloud.record = null;
-      t.clock.now += 1000;
-      const rotated = 'dev_rotated_v1_0061';
-      await c.save({ ...deviceSlot, baseUrlAtSave: deep, apiKey: rotated });
-      expect(value(await c.lease(deviceScope))).toBe(rotated);
-      expect(await revisionOf(c)).toBe(expectedRevision);
-      t.cloud.record = personal;
-      const adopt = (
-        deviceRevision: string,
-      ): ReturnType<ModelGatewayCustody['adoptDevice']> =>
-        c.adoptDevice({ ...personalOwner, baseUrl: deep, deviceRevision });
-      expect(await adopt('stale')).toEqual(staleCopy);
-      expect(await t.deviceDocument()).toHaveProperty(
-        ['credentials', url, 'apiKey'],
-        rotated,
-      );
-      expect(value(await c.lease(personalScope))).toBe(rotated);
-      expect(await adopt(expectedRevision)).toEqual(exists);
-      expect(
-        Object.values((await t.accountDocument())?.records ?? {}),
-      ).toMatchObject([{ apiKey: rotated, baseUrlAtSave: url }]);
-      expect(await t.deviceDocument()).toHaveProperty('credentials', {});
-      expect(value(await c.lease({ ...personalScope, baseUrl: deep }))).toBe(
-        rotated,
-      );
-    });
-
-    it('decides an adoption by the account key the account lease serves, whatever spelling stored either key: an account key the single-strip rule stored at a deeper /v1 path covers a device key saved at repeated /v1 segments, an update sent that deeper path keeps the device key, a save at a URL that only fits the length limit before resolving is refused with the device key kept, and adoption answers exists and clears the device record only while the account lease and status find that account key at every spelling (CAN-10597, CAN-10670, CAN-10708)', async () => {
-      const t = await setup();
-      const c = t.custody;
-
-      const url = DEVICE_URL,
-        single = url + '/v1',
-        deep = single + '/v1';
-      const accountKey = 'acct_single_strip_0082',
-        deviceKey = 'dev_repeated_v1_0082';
-      const timestamp = '2026-12-20T00:00:00.000Z';
-      const slot = modelGatewayCredentialKey(
-        ACCOUNT_ID,
-        PERSONAL_ORGANIZATION_ID,
-      );
-      const record = {
-        ...personalSlot,
-        accountId: ACCOUNT_ID,
-        apiKey: accountKey,
-        baseUrlAtSave: single,
-        updatedAt: timestamp,
-        savedAt: timestamp,
-        gatewayId: PERSONAL_A_ID,
-      };
-      await seed(
-        t,
-        'model-gateway',
-        JSON.stringify({ version: 2, records: { [slot]: record } }),
-      );
-      t.cloud.record = null;
-      const patch = { ...deviceConfig, baseUrl: deep };
-      const updated = await c.updateDevice({
-        ...patch,
-        expectedRevision: 'absent',
-      });
-      if (updated.kind !== 'ok') throw new Error(updated.kind);
-      const revision = updated.gateway.revision;
-      await c.save({ ...deviceSlot, baseUrlAtSave: deep, apiKey: deviceKey });
-      expect(
-        await c.updateDevice({
-          ...patch,
-          expectedRevision: revision,
-          baseUrl: single,
-        }),
-      ).toMatchObject({ gateway: { baseUrl: url, revision } });
-      const expanded = {
-        ...deviceSlot,
-        baseUrlAtSave: url + '/' + 'é'.repeat(400) + '/v1/v1',
-        apiKey: 'dev_expanded_url_0082',
-      };
-      expect(await c.save(expanded)).toEqual({ kind: 'invalidEndpoint' });
-      expect(value(await c.lease(deviceScope))).toBe(deviceKey);
-      t.cloud.record = entry({ personalGateways: [PERSONAL_A_ID] });
-      for (const baseUrl of [url, deep + '/']) {
-        const scope = { ...personalScope, baseUrl };
-        expect(value(await c.lease(scope))).toBe(accountKey);
-        expect(await c.status(scope)).toMatchObject({
-          hasKey: true,
-          baseUrlAtSave: single,
-        });
-      }
-      expect(
-        await c.adoptDevice({
-          ...personalOwner,
-          baseUrl: deep,
-          deviceRevision: revision,
-        }),
-      ).toEqual(exists);
-      expect(await t.deviceDocument()).toHaveProperty('credentials', {});
-      expect(
-        Object.values((await t.accountDocument())?.records ?? {}).map(
-          (r) => r.apiKey,
-        ),
-      ).toEqual([accountKey]);
-      expect(value(await c.lease(personalScope))).toBe(accountKey);
-    });
-
-    it('seeds main device file with each URL resolved to its one endpoint, as main reads it: endpoints that resolve to one keep only the newest key, whole (CAN-10670, CAN-10708)', async () => {
-      const t = await setup();
-      const c = t.custody;
-      t.cloud.record = null;
-      const url = `${DEVICE_URL}/prefix`;
-      const older = {
-        apiKey: 'dev_seed_older_0072',
-        baseUrlAtSave: `${url}/v1/v1`,
-        updatedAt: '2026-12-18T00:00:00.000Z',
-        lastError: 'stale',
-      };
-      const newer = {
-        apiKey: 'dev_seed_newer_0072',
-        baseUrlAtSave: `${url}/v1/v1/`,
-        updatedAt: '2026-12-19T00:00:00.000Z',
-        validated: true,
-      };
-      const legacy = deviceDocument({
-        config: {
-          displayName: null,
-          baseUrl: `${url}/v1/v1`,
-          models: [],
-          enabled: true,
-          kind: 'litellm',
-          onlyThisGateway: false,
-          promptCachePassthrough: true,
-        },
-        credentials: {
-          [`${url}/v1/v1/`]: newer,
-          [`${url}/v1/v1`]: older,
-        },
-      });
-      await expect(
-        seed(t, 'local-model-gateway', legacy),
-      ).resolves.toMatchObject({ kind: 'committed' });
-      expect(await t.deviceDocument()).toHaveProperty('credentials', {
-        [url]: { ...newer, baseUrlAtSave: url },
-      });
-      const read = await t.custody.readDevice();
-      if (read.kind !== 'ok') throw new Error('No device record');
-      expect(read.gateway?.baseUrl).toBe(url);
-      await expect(
-        t.custody.status({ organizationId: DEVICE_ORGANIZATION_ID }),
-      ).resolves.toMatchObject({
-        hasKey: true,
-        baseUrlAtSave: url,
-        validated: true,
-      });
-
-      for (const baseUrl of [url, url + '/v1/v1']) {
-        const scope = { ...deviceScope, baseUrl };
-        expect(await c.probeKey(scope)).toEqual({
-          kind: 'key',
-          apiKey: newer.apiKey,
-          gatewayKind: 'litellm',
-          egress: ANY_EGRESS,
-        });
-        expect(value(await c.lease(scope))).toBe(newer.apiKey);
-      }
-      expect(await c.probeKey(deviceScope)).toEqual({ kind: 'noKey' });
-      expect(await c.lease(deviceScope)).toEqual(missing);
-    });
-
-    it('keeps a staged device key at its own endpoint: an active key and one staged at another path stay apart through reads, the lease and the next write, while a key saved one /v1 segment deeper is the active endpoint and replaces only the active key (CAN-10670, CAN-10708)', async () => {
-      const t = await setup();
-      const c = t.custody;
-
-      t.cloud.record = null;
-      const update = await c.updateDevice({
-        ...deviceConfig,
-        expectedRevision: 'absent',
-        baseUrl: DEVICE_URL + '/v1',
-      });
-      if (update.kind !== 'ok') throw new Error(update.kind);
-      expect(update.gateway.baseUrl).toBe(DEVICE_URL);
-      const staged = DEVICE_URL + '/staged';
-      const active = 'dev_active_0071',
-        next = 'dev_staged_0071',
-        replaced = 'dev_deeper_0071';
-      async function save(
-        baseUrlAtSave: string,
-        apiKey: string,
-      ): Promise<void> {
-        t.clock.now += 1000;
-        expect(await c.save({ ...deviceSlot, baseUrlAtSave, apiKey })).toEqual(
-          saved,
-        );
-      }
-      const stored = (apiKey: string): object => ({
-        credentials: {
-          [DEVICE_URL]: { apiKey, baseUrlAtSave: DEVICE_URL },
-          [staged]: { apiKey: next, baseUrlAtSave: staged },
-        },
-      });
-      await save(DEVICE_URL + '/v1', active);
-      await save(staged + '/v1/v1', next);
-      expect(value(await c.lease(deviceScope))).toBe(active);
-      for (const baseUrl of [undefined, staged + '/v1']) {
-        expect(
-          await c.status({
-            organizationId: DEVICE_ORGANIZATION_ID,
-            ...(baseUrl && { baseUrl }),
-          }),
-        ).toMatchObject({
-          hasKey: true,
-          baseUrlAtSave: baseUrl ? staged : DEVICE_URL,
-        });
-      }
-      expect(
-        await c.recordConflictNotice({
-          accountId: ACCOUNT_ID,
-          revision: update.gateway.revision,
-        }),
-      ).toEqual({ kind: 'ok', recorded: true });
-      expect(await t.deviceDocument()).toMatchObject(stored(active));
-      expect(value(await c.lease(deviceScope))).toBe(active);
-      await save(DEVICE_URL + '/v1/v1', replaced);
-      expect(await t.deviceDocument()).toMatchObject(stored(replaced));
-      for (const suffix of ['', '/v1', '/v1/v1'])
-        expect(
-          value(
-            await c.lease({ ...deviceScope, baseUrl: DEVICE_URL + suffix }),
-          ),
-        ).toBe(replaced);
-    });
-
-    it('names the routed gateway preset for the save probe, only at the URL the gateway is routed at', async () => {
-      const t = await setup();
-      const c = t.custody;
-
-      t.cloud.record = entry({
-        role: 'ADMIN',
-        policies: [{ ...TEAM_A, gatewayKind: 'ibm-bob' }],
-      });
-      for (const scope of [approvedTeam, teamScope])
-        expect(await c.authorize(scope)).toMatchObject({
-          kind: 'authorized',
-          gatewayId: LITELLM_ID,
-          gatewayKind: 'ibm-bob',
-        });
-      expect(
-        await c.authorize({ ...approvedTeam, baseUrl: MOVED_URL }),
-      ).not.toHaveProperty('gatewayKind');
-      t.cloud.record = null;
-      await c.updateDevice({
-        ...deviceConfig,
-        ...enabledDevice,
-        expectedRevision: 'absent',
-      });
-      expect(await c.authorize(deviceScope)).toMatchObject({
-        kind: 'authorized',
-        accountId: 'device',
-        gatewayKind: 'litellm',
-      });
-      expect(
-        await c.authorize({ ...deviceScope, baseUrl: MOVED_URL }),
-      ).not.toHaveProperty('gatewayKind');
-    });
-
     it('never puts a key in a result, event, status or log: only the lease carries it', async () => {
-      const t = await setup();
-      const c = t.custody;
-      t.cloud.record = entry({ role: 'ADMIN' });
+      const target = await subject();
+      // An admin, so a save reaches the endpoint check.
+      target.cloud.record = entry({ role: 'ADMIN' });
       const logged: unknown[] = [];
       const methods = ['log', 'info', 'warn', 'error', 'debug'] as const;
       const spies = methods.map((method) =>
@@ -2984,22 +2616,45 @@ export function registerModelGatewayCustodySuite(): void {
       );
       const KEY = 'sk-secretvalue0123456789WXYZ';
       try {
-        const status = (): Promise<unknown> =>
-          c.status({ organizationId: ORGANIZATION_ID, gatewayId: LITELLM_ID });
-        const outcomes: unknown[] = [
-          await storeTeamKey(t, KEY),
-          await c.save({ ...teamKey, apiKey: KEY, baseUrlAtSave: 'not a url' }),
-          await status(),
-          await c.listGatewayIds(owner),
-          await c.claimLegacy({}),
-          await c.readDevice(),
-        ];
-        const leased = await required(c, approvedTeam);
+        const outcomes: unknown[] = [];
+        outcomes.push(
+          await target.custody.save({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+            baseUrlAtSave: GATEWAY_URL,
+            apiKey: KEY,
+          }),
+          await target.custody.save({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+            baseUrlAtSave: 'not a url',
+            apiKey: KEY,
+          }),
+          await target.custody.status({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+          }),
+          await target.custody.listGatewayIds({
+            accountId: ACCOUNT_ID,
+            organizationId: ORGANIZATION_ID,
+          }),
+          await target.custody.claimLegacy({}),
+        );
+        const leased = await lease(
+          target,
+          ORGANIZATION_ID,
+          GATEWAY_URL,
+          LITELLM_ID,
+        );
+        if (leased.kind !== 'available') throw new Error('No lease');
         expect(leased.value).toBe(KEY);
         outcomes.push(
           leased.rejection,
-          await c.reject({ rejection: leased.rejection, status: 401 }),
-          await c.clear({ organizationId: ORGANIZATION_ID }),
+          await target.custody.reject({
+            rejection: leased.rejection,
+            status: 401,
+          }),
+          await target.custody.clear({ organizationId: ORGANIZATION_ID }),
         );
         expect(outcomes[1]).toEqual({ kind: 'invalidEndpoint' });
         expect(outcomes[2]).toMatchObject({
@@ -3007,527 +2662,38 @@ export function registerModelGatewayCustodySuite(): void {
           hasKey: true,
           maskedSuffix: 'sk-…WXYZ',
         });
-        for (const [short, maskedSuffix] of [
+        // A short key's mask keeps at least as much hidden as it shows.
+        for (const [short, mask] of [
           ['ab12', '…'],
           ['sk-ab12', 'sk-…'],
           ['sk-abc123', 'sk-…'],
           ['sk-ab12cd34', 'sk-…cd34'],
-        ]) {
-          await storeTeamKey(t, short);
-          const masked = await status();
-          expect(masked).toMatchObject({
+        ] as const) {
+          await target.custody.save({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+            baseUrlAtSave: GATEWAY_URL,
+            apiKey: short,
+          });
+          const status = await target.custody.status({
+            organizationId: ORGANIZATION_ID,
+            gatewayId: LITELLM_ID,
+          });
+          expect(status).toMatchObject({
             kind: 'ok',
             hasKey: true,
-            maskedSuffix,
+            maskedSuffix: mask,
           });
-          outcomes.push(masked);
+          outcomes.push(status);
         }
-        const seen = JSON.stringify([outcomes, t.changes, logged]);
+        const seen = JSON.stringify([outcomes, target.changes, logged]);
         expect(seen).not.toContain(KEY);
         expect(seen).not.toContain('secretvalue');
+        expect(logged).toEqual([]);
       } finally {
         for (const spy of spies) spy.mockRestore();
-      }
-    });
-  });
-
-  describe('gateway key custody, main to the daemon (CAN-10598 G-2a)', () => {
-    afterEach(() => {
-      for (const t of subjects.splice(0)) t.dispose();
-    });
-    const notSeeded = {
-      kind: 'notSeeded',
-      slot: expect.stringMatching(/^(local-)?model-gateway$/) as string,
-    };
-    const accountStatus = (
-      target: Subject,
-    ): ReturnType<ModelGatewayCustody['status']> =>
-      target.custody.status({
-        organizationId: ORGANIZATION_ID,
-        gatewayId: LITELLM_ID,
-      });
-
-    it('answers notSeeded on every read, write, lease and device read while main still holds a family the vault never took, and an empty-document seed clears it', async () => {
-      const t = await setup();
-      const c = t.custody;
-      t.legacy.account = 'cipher:main account file';
-      t.legacy.device = 'cipher:main device file';
-      expect(await accountStatus(t)).toEqual(notSeeded);
-      expect(
-        await c.save({
-          expectedAccountId: ACCOUNT_ID,
-          ...teamKey,
-          apiKey: 'gw_never_stored_0020',
-        }),
-      ).toEqual(notSeeded);
-      expect(await c.clear({ organizationId: ORGANIZATION_ID })).toEqual(
-        notSeeded,
-      );
-      expect(await c.lease(approvedTeam)).toEqual(notSeeded);
-      expect(await c.readDevice()).toEqual({
-        kind: 'notSeeded',
-        slot: 'local-model-gateway',
-      });
-      expect(await c.probeKey(approvedTeam)).toEqual(notSeeded);
-      expect(
-        await c.probeKey({
-          ...approvedTeam,
-          apiKey: 'gw_candidate_0020',
-        }),
-      ).toEqual({
-        kind: 'key',
-        apiKey: 'gw_candidate_0020',
-        egress: { deviceHosts: notSeeded, accountBaseUrls: [GATEWAY_URL] },
-      });
-      t.cloud.record = null;
-      expect(await c.lease(deviceScope)).toEqual(notSeeded);
-      t.cloud.record = entry();
-      expect(await t.accountDocument()).toBeNull();
-      expect(await t.deviceDocument()).toBeNull();
-      expect(t.changes).toEqual([]);
-      expect(await seed(t, 'local-model-gateway', deviceDocument())).toEqual({
-        kind: 'committed',
-      });
-      expect(await c.readDevice()).toMatchObject({
-        kind: 'ok',
-        organizationId: DEVICE_ORGANIZATION_ID,
-      });
-      expect(await accountStatus(t)).toEqual({
-        kind: 'notSeeded',
-        slot: 'model-gateway',
-      });
-      expect(
-        await seed(
-          t,
-          'model-gateway',
-          JSON.stringify({ version: 2, records: {} }),
-        ),
-      ).toEqual({ kind: 'committed' });
-      expect(await accountStatus(t)).toMatchObject({
-        kind: 'ok',
-        hasKey: false,
-      });
-      expect(
-        await c.save({
-          expectedAccountId: ACCOUNT_ID,
-          ...teamKey,
-          apiKey: 'gw_after_seed_0020',
-        }),
-      ).toEqual({ kind: 'saved' });
-      expect(value(await c.lease(approvedTeam))).toBe('gw_after_seed_0020');
-    });
-
-    it('raises no guard without a legacy file or for a family the owner cleared, and stays off once seen for the process', async () => {
-      const target = await subject();
-      const cleared = await subject();
-      try {
-        expect(await target.custody.readDevice()).toMatchObject({
-          kind: 'ok',
-          revision: 'absent',
-        });
-        target.legacy.device = 'cipher:late device file';
-        expect(await target.custody.readDevice()).toMatchObject({
-          kind: 'ok',
-        });
-        cleared.legacy.account = 'cipher:main account file';
-        expect(await cleared.raw.account.clear()).toEqual({
-          kind: 'committed',
-        });
-        expect(await accountStatus(cleared)).toMatchObject({
-          kind: 'ok',
-          hasKey: false,
-        });
-      } finally {
         target.dispose();
-        cleared.dispose();
       }
-    });
-
-    it('answers storageUnavailable for a legacy file it cannot read, never an empty read, and asks again on the next call', async () => {
-      const t = await setup();
-      const c = t.custody;
-      t.cloud.record = null;
-      t.legacy.device = Object.assign(new Error('EACCES: permission denied'), {
-        code: 'EACCES',
-      });
-      const unavailable = { kind: 'storageUnavailable' };
-      expect(await c.readDevice()).toEqual(unavailable);
-      expect(await c.lease(deviceScope)).toEqual(unavailable);
-      expect(await storeDeviceKey(t, 'dev_never_stored_0021')).toEqual(
-        unavailable,
-      );
-      expect(await t.deviceDocument()).toBeNull();
-      t.legacy.device = 'cipher:readable device file';
-      expect(await c.readDevice()).toEqual(notSeeded);
-    });
-
-    it("keeps the guard on for a newer writer's file (a version above 2): it is never seeded, so nothing reads as empty", async () => {
-      const t = await setup();
-      const newer = JSON.stringify({ version: 3, records: {} });
-      t.legacy.account = `cipher:${newer}`;
-      expect(await accountStatus(t)).toEqual(notSeeded);
-      expect(await seed(t, 'model-gateway', newer)).toEqual({
-        kind: 'blocked',
-        reason: 'denied',
-      });
-      expect(await accountStatus(t)).toEqual(notSeeded);
-      expect(await t.accountDocument()).toBeNull();
-    });
-
-    it('picks the re-probe key: a candidate needs no saved slot, a saved key needs the policy of the owner read after the vault, and the device key is refused once a Personal organization exists', async () => {
-      const { target: t, during } = await readRace();
-      subjects.push(t);
-      const c = t.custody;
-      t.cloud.record = entry({
-        policies: [{ ...TEAM_A, gatewayKind: 'ibm-bob' }],
-      });
-      const apiKey = 'gw_candidate_0023';
-      const candidate = { ...approvedTeam, apiKey };
-      const key = { kind: 'key', apiKey, egress: ANY_EGRESS };
-      expect(await c.probeKey({ ...candidate, baseUrl: MOVED_URL })).toEqual(
-        key,
-      );
-      expect(await c.probeKey(candidate)).toEqual({
-        ...key,
-        gatewayKind: 'ibm-bob',
-      });
-      expect(await c.probeKey({ ...approvedTeam, baseUrl: MOVED_URL })).toEqual(
-        outside,
-      );
-      expect(await c.probeKey(approvedTeam)).toEqual({ kind: 'noKey' });
-      await storeTeamKey(t, 'gw_saved_0023');
-      expect(await c.probeKey(approvedTeam)).toEqual({
-        ...key,
-        apiKey: 'gw_saved_0023',
-        gatewayKind: 'ibm-bob',
-      });
-      const changed = { kind: 'accountChanged' };
-      expect(
-        await c.probeKey({
-          ...approvedTeam,
-          expectedAccountId: OTHER_ACCOUNT_ID,
-        }),
-      ).toEqual(changed);
-      during.account = (): void => {
-        t.cloud.record = entry({ accountId: OTHER_ACCOUNT_ID });
-      };
-      expect(
-        await c.probeKey({ ...approvedTeam, expectedAccountId: ACCOUNT_ID }),
-      ).toEqual(changed);
-      expect(await c.probeKey(approvedTeam)).toEqual({ kind: 'noKey' });
-      for (const scope of [deviceScope, { ...deviceScope, apiKey }])
-        expect(await c.probeKey(scope)).toEqual(outside);
-      t.cloud.record = null;
-      expect(await c.probeKey(deviceScope)).toEqual({ kind: 'noKey' });
-      await c.updateDevice({
-        ...deviceConfig,
-        ...enabledDevice,
-        expectedRevision: 'absent',
-      });
-      await storeDeviceKey(t, 'dev_saved_0023');
-      const deviceHosts = ['device.example.test', 'device.example.test'];
-      expect(await c.probeKey(deviceScope)).toEqual({
-        kind: 'key',
-        apiKey: 'dev_saved_0023',
-        gatewayKind: 'litellm',
-        egress: { deviceHosts, accountBaseUrls: [] },
-      });
-      expect(await c.probeKey({ ...deviceScope, apiKey })).toEqual({
-        ...key,
-        gatewayKind: 'litellm',
-      });
-      during.device = (): void => {
-        t.cloud.record = entry();
-      };
-      expect(await c.probeKey({ ...teamScope, apiKey })).toEqual({
-        ...key,
-        egress: { deviceHosts, accountBaseUrls: [GATEWAY_URL] },
-      });
-    });
-
-    it("authorizes a save only once its target family is seeded, before any probe, while a candidate's validate needs no seed", async () => {
-      const t = await setup();
-      const c = t.custody;
-      t.legacy.account = 'cipher:main account file';
-      const authorize = (
-        input: Partial<Parameters<ModelGatewayCustody['authorize']>[0]>,
-      ): ReturnType<ModelGatewayCustody['authorize']> =>
-        c.authorize({
-          ...approvedTeam,
-          ...input,
-        });
-      expect(await authorize({ forSave: true })).toEqual(notSeeded);
-      expect(await authorize({})).toMatchObject({
-        kind: 'authorized',
-        accountId: ACCOUNT_ID,
-      });
-      t.cloud.record = null;
-      expect(
-        await authorize({
-          organizationId: DEVICE_ORGANIZATION_ID,
-          gatewayId: undefined,
-          baseUrl: DEVICE_URL,
-          forSave: true,
-        }),
-      ).toMatchObject({ kind: 'authorized' });
-      t.cloud.record = entry();
-      expect(
-        await seed(
-          t,
-          'model-gateway',
-          JSON.stringify({ version: 2, records: {} }),
-        ),
-      ).toEqual({ kind: 'committed' });
-      expect(await authorize({ forSave: true })).toMatchObject({
-        kind: 'authorized',
-        accountId: ACCOUNT_ID,
-      });
-    });
-
-    it("never classifies an organization the account doesn't name as an account's while the device document is unreadable: a candidate gets that read's failure", async () => {
-      const t = await setup();
-      const c = t.custody;
-      t.legacy.device = 'cipher:main device file';
-      const candidate = (
-        organizationId: string,
-      ): ReturnType<ModelGatewayCustody['probeKey']> =>
-        c.probeKey({
-          organizationId,
-          baseUrl: DEVICE_URL,
-          apiKey: 'dev_candidate_0026',
-        });
-      expect(await candidate(DEVICE_ORGANIZATION_ID)).toEqual(notSeeded);
-      expect(await candidate('66666666-6666-4666-8666-666666666666')).toEqual(
-        notSeeded,
-      );
-      expect(await c.probeKey(deviceScope)).toEqual({
-        kind: 'outsideAccountPolicy',
-      });
-      for (const organizationId of [ORGANIZATION_ID, PERSONAL_ORGANIZATION_ID])
-        expect(await candidate(organizationId)).toMatchObject({
-          kind: 'key',
-          apiKey: 'dev_candidate_0026',
-        });
-    });
-
-    it("keeps a healthy device gateway serving beside an account file it can't read: only a decision needing the account family fails", async () => {
-      const t = await setup();
-      const c = t.custody;
-      t.legacy.account = Object.assign(new Error('EACCES: permission denied'), {
-        code: 'EACCES',
-      });
-      expect(await seed(t, 'local-model-gateway', deviceDocument())).toEqual({
-        kind: 'committed',
-      });
-      const device = deviceScope;
-      for (const [index, record] of [
-        null,
-        entry({ personal: false }),
-      ].entries()) {
-        t.cloud.record = record;
-        const key = `dev_saved_beside_eacces_002${index}`;
-        expect(await c.authorize({ ...device, forSave: true })).toMatchObject({
-          kind: 'authorized',
-          accountId: LOCAL_MODEL_GATEWAY_ACCOUNT_ID,
-        });
-        expect(
-          await c.save({
-            ...device,
-            baseUrlAtSave: DEVICE_URL,
-            apiKey: key,
-          }),
-        ).toEqual({ kind: 'saved' });
-        expect(value(await c.lease(deviceScope))).toBe(key);
-        expect(await c.probeKey(device)).toMatchObject({
-          kind: 'key',
-          apiKey: key,
-        });
-        expect(
-          await c.status({ organizationId: DEVICE_ORGANIZATION_ID }),
-        ).toMatchObject({ kind: 'ok', hasKey: true });
-      }
-      const unavailable = { kind: 'storageUnavailable' };
-      expect(await accountStatus(t)).toEqual(unavailable);
-      expect(await c.probeKey(approvedTeam)).toEqual(unavailable);
-      expect(
-        await c.authorize({
-          ...approvedTeam,
-          forSave: true,
-        }),
-      ).toEqual(unavailable);
-      expect(await c.lease(approvedTeam)).toEqual(unavailable);
-      expect(await t.accountDocument()).toBeNull();
-      t.legacy.account = 'cipher:main account file';
-      expect(await accountStatus(t)).toEqual(notSeeded);
-    });
-
-    it('decides an organization the account names from the account while the device document is unseeded or unreadable: its re-probe, lease, status and save never wait on the device family', async () => {
-      const t = await setup();
-      const c = t.custody;
-
-      t.cloud.record = entry({ personal: false });
-      t.legacy.device = 'cipher:main device file';
-      const apiKey = 'gw_team_beside_unseeded_0027';
-      const team = approvedTeam;
-      await storeTeamKey(t, apiKey);
-      for (const failure of [notSeeded, { kind: 'storageUnavailable' }]) {
-        expect(await c.probeKey(team)).toEqual({
-          kind: 'key',
-          apiKey,
-          egress: { deviceHosts: failure, accountBaseUrls: [GATEWAY_URL] },
-        });
-        expect(await c.probeKey({ ...team, baseUrl: MOVED_URL })).toEqual(
-          outside,
-        );
-        expect(value(await c.lease(team))).toBe(apiKey);
-        expect(await accountStatus(t)).toMatchObject({
-          kind: 'ok',
-          hasKey: true,
-        });
-        expect(await c.authorize({ ...team, forSave: true })).toMatchObject({
-          kind: 'authorized',
-          accountId: ACCOUNT_ID,
-        });
-        for (const organizationId of [
-          DEVICE_ORGANIZATION_ID,
-          '88888888-8888-4888-8888-888888888888',
-        ]) {
-          const scope = { ...deviceScope, organizationId };
-          expect(await c.probeKey(scope)).toEqual(failure);
-          expect(await c.probeKey({ ...scope, apiKey })).toEqual(failure);
-          expect(await c.lease(scope)).toEqual(failure);
-        }
-        t.legacy.device = Object.assign(new Error('permission denied'), {
-          code: 'EACCES',
-        });
-      }
-      const replacement = 'gw_team_saved_beside_unread_0027';
-      expect(
-        await c.save({
-          ...teamKey,
-          apiKey: replacement,
-          expectedAccountId: ACCOUNT_ID,
-        }),
-      ).toEqual(saved);
-      expect(value(await c.lease(team))).toBe(replacement);
-      expect(await t.deviceDocument()).toBeNull();
-    });
-
-    it("reports the device gateway's hosts and the account's gateway URLs for the egress check, with main's base URL rules", async () => {
-      const t = await setup();
-      const c = t.custody;
-
-      const extra = 'https://second.example.test:8443';
-      t.cloud.record = entry({
-        policies: [TEAM_A, { gatewayId: LITELLM_2_ID, baseUrl: extra }],
-      });
-      await configureDevice(t);
-      const probe = { ...teamScope, apiKey: 'gw_candidate_0027' };
-      const deviceHosts = ['device.example.test'];
-      const egress = { deviceHosts, accountBaseUrls: [GATEWAY_URL, extra] };
-      expect(await c.authorize(approvedTeam)).toMatchObject({
-        kind: 'authorized',
-        egress,
-      });
-      expect(await c.probeKey(probe)).toMatchObject({ kind: 'key', egress });
-      t.cloud.record = null;
-      for (const read of [
-        { kind: 'inactive' },
-        {
-          kind: 'ok',
-          record: null,
-          credentialGeneration: 1,
-          sessionExpired: false,
-        },
-      ] as const) {
-        t.cloud.read = read;
-        expect(await c.probeKey(probe)).toMatchObject({
-          kind: 'key',
-          egress: { deviceHosts, accountBaseUrls: [] },
-        });
-      }
-      for (const failure of [
-        { kind: 'unavailable', reason: 'busy' },
-        new Error('read failed'),
-      ] as const) {
-        t.cloud.read = failure;
-        const unavailable = { kind: 'storageUnavailable' };
-        expect(await c.authorize(approvedTeam)).toEqual(unavailable);
-        expect(await c.probeKey(probe)).toEqual(unavailable);
-      }
-      const personal = (
-        baseUrl: string,
-      ): {
-        organizationId: string;
-        kind: 'model-gateway';
-        baseUrl: string;
-        models: [];
-        enforced: boolean;
-        promptCachePassthrough: boolean;
-      } => ({
-        organizationId: PERSONAL_ORGANIZATION_ID,
-        kind: 'model-gateway',
-        baseUrl,
-        models: [],
-        enforced: false,
-        promptCachePassthrough: true,
-      });
-      expect(accountModelGatewayBaseUrls(null)).toEqual([]);
-      expect(
-        accountModelGatewayBaseUrls({
-          accountId: ACCOUNT_ID,
-          capabilities: [],
-          personalOrganizationId: PERSONAL_ORGANIZATION_ID,
-          organizations: [],
-          enforcedSettings: entry().enforcedSettings,
-          personalModelGateway: personal('https://personal.example.test'),
-          personalModelGateways: [
-            personal('https://personal.example.test'),
-            personal('https://personal-2.example.test'),
-          ],
-        }),
-      ).toEqual([
-        GATEWAY_URL,
-        'https://personal.example.test',
-        'https://personal.example.test',
-        'https://personal-2.example.test',
-      ]);
-    });
-
-    it("reports main's connection fingerprint for a usable key only, never the key", async () => {
-      const t = await setup();
-      const c = t.custody;
-
-      const fingerprint = 'connectionFingerprint';
-      expect(await accountStatus(t)).not.toHaveProperty(fingerprint);
-      for (const validated of [true, undefined]) {
-        const apiKey = validated ? 'gw_validated_0024' : 'gw_unchecked_0024';
-        await c.save({ ...teamKey, apiKey, ...(validated && { validated }) });
-        const status = await accountStatus(t);
-        expect(status).toMatchObject({
-          connectionFingerprint: generation(
-            JSON.stringify([GATEWAY_URL, apiKey]),
-          ),
-        });
-        expect(JSON.stringify(status)).not.toContain(apiKey);
-      }
-      const apiKey = 'gw_invalid_0024';
-      await c.save({ ...teamKey, apiKey, validated: false });
-      expect(await accountStatus(t)).not.toHaveProperty(fingerprint);
-      const lastError = 'Gateway returned HTTP 500.';
-      await c.save({ ...teamKey, apiKey, validated: true, lastError });
-      const errored = await accountStatus(t);
-      expect(errored).toMatchObject({ kind: 'ok', validated: true, lastError });
-      expect(errored).not.toHaveProperty(fingerprint);
-      await c.save({ ...teamKey, apiKey: 'gw_rejected_0024', validated: true });
-      const { rejection } = await required(c, approvedTeam);
-      await c.reject({ rejection, status: 401 });
-      const rejected = await accountStatus(t);
-      expect(rejected).toMatchObject({
-        kind: 'ok',
-        lastError: MODEL_GATEWAY_REJECTION_ERROR,
-      });
-      expect(rejected).not.toHaveProperty(fingerprint);
     });
   });
 }

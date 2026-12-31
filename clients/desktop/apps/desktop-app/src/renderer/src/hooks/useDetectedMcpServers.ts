@@ -31,17 +31,51 @@ const OAUTH_POLL_PENDING_STATUSES: readonly McpServerAuthStatus[] = [
 ];
 
 export interface UseDetectedMcpServersOptions {
+  /**
+   * Optional callback invoked with the next {@link ChatTabPluginSelections}
+   * after a per-server proxy toggle. Hosts pass their `setPluginSelections`
+   * here so the toggle persists into the active chat tab.
+   */
   onSelectionsChange?: (
     next: ChatTabPluginSelections,
   ) => void | boolean | Promise<void | boolean>;
+  /** Invalidates observation when the draft or captured chat changes. */
   ownerKey?: string;
   isCurrent?: () => Promise<boolean>;
+  /** A detail-owned flow is cancelled when that detail leaves the screen. */
   cancelOnDispose?: boolean;
+  /**
+   * The generation of the scope the host resolves these reads under (for
+   * Customize, a counter that moves whenever the app-wide MCP auth default
+   * changes). Each read takes it when it starts and publishes it with the
+   * state it applies, as `appliedScope`.
+   */
   scope?: number;
+  /**
+   * The saved-server revisions behind the selections (for Customize, one key
+   * per saved server and its last save). A save that keeps the same server and
+   * configuration ids leaves the selections equal, so the reads would not move
+   * with it: a change here re-reads, and each read publishes the revisions it
+   * started under as `appliedRevisions`.
+   */
   revisions?: ReadonlySet<string>;
+  /**
+   * The saved revision (one of `revisions`) of the server a sign-in is for, or
+   * null when it is not saved. A sign-in attempt takes it when it starts and
+   * hands it to its failure as `revision`, so the failure is judged against
+   * its own server and no other. Without it every failure's `revision` is
+   * null.
+   */
   revisionOf?: (server: DetectedMcpServerInfo) => string | null;
 }
 
+/**
+ * One failed OAuth sign-in. `seq` grows with every failure, so a caller can
+ * tell a new failure from the same one it already saw. `scope` and `revision`
+ * are what the attempt started under (the `scope` option and the `revisionOf`
+ * option for the attempted server alone), so a caller can tell a failure of a
+ * superseded configuration from one of the current.
+ */
 export interface SignInFailure {
   readonly seq: number;
   readonly message: string;
@@ -55,17 +89,48 @@ export interface UseDetectedMcpServersResult {
   warnings: string[];
   loading: boolean;
   error: string | null;
+  /**
+   * The `scope` the servers above were read under: published together with
+   * them by a read that applied. Null while no read has applied (the first
+   * one, or one for new selections), after the latest read failed, and for
+   * reads that were superseded: only a read that applied can say what scope
+   * the servers belong to, so a caller never reads it from where a request
+   * settled.
+   */
   appliedScope: number | null;
+  /**
+   * The `revisions` the servers above were read under, published with them the
+   * way `appliedScope` is: null while no read has applied or after the latest
+   * one failed. A read that started before a save never describes the saved
+   * server, however its scope compares.
+   */
   appliedRevisions: ReadonlySet<string> | null;
+  /**
+   * The message of the last inventory read that failed, kept until a read
+   * applies: it is what marks `error` as the read's own (a sign-in attempt's
+   * error never sets it), so a caller can show it for exactly that long even
+   * while the next read is pending and `error` is empty. Null otherwise.
+   */
   inventoryError: string | null;
+  /**
+   * The last failed sign-in attempt, kept apart from `error` for a caller that
+   * must not lose it: no read sets, hides or clears it. Only the next sign-in
+   * attempt or a change of owner or selections does. Null otherwise.
+   */
   signInFailure: SignInFailure | null;
   connectingKey: string | null;
+  /**
+   * Server key currently being toggled between Canopy proxy and provider auth.
+   * Cleared on both success and failure.
+   */
   proxyUpdatingKey: string | null;
   refresh(this: void): Promise<void>;
+  /** True only after confirmed completion; failures retain the sign-in error. */
   connect(
     server: DetectedMcpServerInfo,
     options?: { readonly signInRequired: boolean },
   ): Promise<boolean>;
+  /** Re-resolves eligibility using selections already accepted by the host writer. */
   connectOnDevice(
     key: string,
     accepted: ChatTabPluginSelections,
@@ -120,6 +185,8 @@ function isOAuthStillPending(
   initialErrorRevision?: string,
   startedUnknown = false,
 ): boolean {
+  // An unknown requirement only waits for an attempt that began there; any
+  // other attempt arriving in that state has lost its sign-in.
   if (startedUnknown && server && mcpRequirementUnknown(server)) return true;
   if (
     server?.authStatus === 'error' &&
@@ -152,7 +219,9 @@ export function getOAuthFailureMessage(
 interface LocalAttempt {
   readonly key: string;
   readonly owner: string;
+  /** The selections this attempt started under. */
   readonly selectionKey: string | null;
+  /** The scope and the attempted server's saved revision it started under. */
   readonly scope: number;
   readonly revision: string | null;
   cancelled: boolean;
@@ -241,6 +310,8 @@ export function useDetectedMcpServers(
   useEffect(() => {
     stopAttempt(cancelOnDisposeRef.current);
     requestSeqRef.current += 1;
+    // A state still empty from mount stays as it is, so mounting the chat does
+    // not render it twice.
     setState((previous) =>
       previous === EMPTY_STATE ? previous : { ...EMPTY_STATE },
     );
@@ -248,6 +319,8 @@ export function useDetectedMcpServers(
   }, [options.ownerKey, stopAttempt]);
   const [proxyUpdatingKey, setProxyUpdatingKey] = useState<string | null>(null);
 
+  // Stable cancellation token so concurrent refreshes don't clobber each
+  // other. The latest call wins.
   const requestSeqRef = useRef<number>(0);
   const inventoryFailure = useRef<string | null>(null);
   const selectionsRef = useRef<ChatTabPluginSelections | null>(selections);
@@ -267,6 +340,7 @@ export function useDetectedMcpServers(
         return null;
       }
       const owner = ownerRef.current;
+      // Taken at the start: the read answers for the scope it began under.
       const scope = scopeRef.current;
       const revisions = revisionsRef.current;
       const seq = requestSeqRef.current + 1;
@@ -395,12 +469,17 @@ export function useDetectedMcpServers(
     [fetchInventory, validAttempt],
   );
 
+  // Refetch whenever selections change. Use a stable JSON snapshot so we
+  // don't re-run on object identity changes that produce equal contents.
   const selectionsKey = selections ? JSON.stringify(selections) : null;
+  // The same for the revisions: a new Set with equal contents is no change.
   const revisionsKey = [...(options.revisions ?? NO_REVISIONS)]
     .sort()
     .join('|');
   useEffect((): void => {
     void fetchInventory();
+    // selectionsKey and revisionsKey intentionally capture the structural
+    // identity. A changed revision re-reads once: nothing else polls.
   }, [fetchInventory, selectionsKey, revisionsKey, options.ownerKey]);
 
   useEffect(
@@ -411,6 +490,8 @@ export function useDetectedMcpServers(
     [fetchInventory],
   );
 
+  // Token expiry changes cached validity without a disk write. Update the
+  // visible snapshot locally; never probe servers or open auth from a timer.
   useEffect(() => {
     const expirations = state.servers.flatMap((server) =>
       server.authStatus === 'connected' &&
@@ -460,6 +541,8 @@ export function useDetectedMcpServers(
       !state.servers.some((server) => server.key === attempt.key)
     ) {
       stopAttempt(false);
+      // Removing it from the selections is the user's own doing; vanishing
+      // from the same selections leaves the attempt unfinished, so say so.
       if (state.selectionKey === attempt.selectionKey) {
         setState((previous) => ({
           ...previous,
@@ -470,10 +553,14 @@ export function useDetectedMcpServers(
     }
   }, [state, stopAttempt, failSignIn]);
 
+  // Clearing the selections removes every server, but the empty inventory is
+  // never initialized, so the check above can't see it. End the attempt here
+  // so a later selection doesn't inherit its stale wait.
   useEffect(() => {
     if (selectionsKey === null) stopAttempt(false);
   }, [selectionsKey, stopAttempt]);
 
+  // A failure belongs to the selections it happened under.
   useEffect(() => {
     setSignInFailure(null);
   }, [selectionsKey]);
@@ -487,6 +574,8 @@ export function useDetectedMcpServers(
       server: DetectedMcpServerInfo,
       options?: { readonly signInRequired: boolean },
     ): Promise<boolean> => {
+      // A tools request can require auth even when initialize was open.
+      // Health may request sign-in without rewriting the cached requirement.
       const signInRequired =
         options?.signInRequired === true &&
         server.enabled &&
@@ -557,6 +646,8 @@ export function useDetectedMcpServers(
         }
         setSignInUrl(response.authorizationUrl);
         setAwaitingAuthorization(response.status === 'started');
+        // No flow ran, so the row either holds a valid token or needs no
+        // sign-in. Neither says the server is reachable.
         const finishedWithoutFlow =
           response.status === 'completed' && response.flowId === undefined;
         if (response.status === 'completed') {
@@ -574,6 +665,7 @@ export function useDetectedMcpServers(
               return true;
           }
         }
+        // A launch/completed acknowledgement is not proof of connection.
         return await pollUntilOAuthCompletes(
           server,
           attempt,
@@ -684,6 +776,9 @@ export function useDetectedMcpServers(
           if ((await callback(next)) === false)
             throw new Error(DEFAULT_PROXY_TOGGLE_FAILED_MESSAGE);
           if (!mounted.current || ownerRef.current !== owner) return;
+          // Optimistically reflect the change locally so the inventory
+          // refresh below sees the override even if the host's
+          // `setPluginSelections` has not yet flowed back through props.
           selectionsRef.current = next;
         }
         await fetchInventory();

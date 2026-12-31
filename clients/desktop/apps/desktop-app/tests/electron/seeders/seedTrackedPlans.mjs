@@ -1,6 +1,18 @@
 import path from 'node:path';
 import { writeJson } from './fsHelpers.mjs';
 
+/**
+ * Seed tracked plans for a worktree before launching Electron.
+ *
+ * Mirrors `getWorkspaceTrackedPlansFilePath()` because current single-repo and
+ * workspace plan storage both resolve to `workspaces/<id>/plans/<worktree>.json`.
+ *
+ * @param {object} options
+ * @param {string} options.userDataDir
+ * @param {string} options.workspaceId
+ * @param {string} options.worktreeId
+ * @param {unknown[]} options.plans
+ */
 export function seedTrackedPlans({
   userDataDir,
   workspaceId,

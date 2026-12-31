@@ -35,6 +35,7 @@ const AVATAR_INPUT_ACCEPT = ALLOWED_AVATAR_MIME_TYPES.join(',');
 interface AvatarEditorProps {
   name: string;
   image: string | null;
+  /** A shared avatar step; defaults to the 72px profile size. */
   size?: DisplayAvatarSize;
   busy: boolean;
   error: SettingsFailure | null;
@@ -42,6 +43,11 @@ interface AvatarEditorProps {
   onRemove: () => void;
 }
 
+/**
+ * Avatar with a hover/focus "change photo" overlay that opens a file picker,
+ * plus a "Remove photo" affordance when a custom image is set. Presentational:
+ * the parent owns the upload state and feeds `busy`/`error` back in.
+ */
 export function AvatarEditor({
   name,
   image,
@@ -57,6 +63,7 @@ export function AvatarEditor({
 
   const handleChange = (event: ChangeEvent<HTMLInputElement>): void => {
     const file = event.target.files?.[0];
+    // Reset so re-picking the same file re-triggers `onChange`.
     event.target.value = '';
     if (file) {
       onPick(file);
@@ -72,8 +79,11 @@ export function AvatarEditor({
         disabled={busy}
         aria-busy={busy || undefined}
         aria-label="Change profile photo"
-        presentation="profile-photo-edit"
-        appearance={{ recordingHidden: blockClassName !== '' }}
+        presentation={
+          blockClassName === ''
+            ? 'profile-photo-edit'
+            : 'profile-photo-edit-private'
+        }
         style={{ width: px, height: px }}
       >
         <MemberAvatar name={name} image={image} size={size} />
@@ -124,9 +134,15 @@ interface NameEditorProps {
   error: SettingsFailure | null;
   onSave: (name: string) => void;
   onOpen: () => void;
+  /** Rendered next to the name in read mode (e.g. a role badge). */
   aux?: ReactNode;
 }
 
+/**
+ * Inline-editable display name: an `<h1>` with a pencil affordance that swaps
+ * to a text input + Save/Cancel. The parent persists via the shared editor and
+ * feeds `busy`/`error` back in.
+ */
 export function NameEditor({
   name,
   busy,
@@ -251,12 +267,26 @@ export function NameEditor({
 interface ProfileIdentityEditorProps {
   initialName: string;
   initialImage: string | null;
+  /** Rendered next to the name (e.g. the org role badge). */
   roleBadge?: ReactNode;
+  /** The remaining (read-only) meta column content. */
   children?: ReactNode;
   avatarSize?: DisplayAvatarSize;
+  /**
+   * Which identity these edits write to. Defaults to the signed-in user's own
+   * global profile (`{ mode: 'self' }`); pass an `org-member` target to edit
+   * another member's org-scoped override instead.
+   */
   target?: ProfileEditTarget;
 }
 
+/**
+ * The owner-editable identity block of a member profile header: an editable
+ * avatar plus an inline-editable display name, with the read-only meta column
+ * (email / member-since / bio / links) passed through as `children`. Holds the
+ * locally-optimistic `name`/`image` so edits reflect immediately without a
+ * reload; full site-wide propagation lands on the next navigation.
+ */
 export function ProfileIdentityEditor({
   initialName,
   initialImage,

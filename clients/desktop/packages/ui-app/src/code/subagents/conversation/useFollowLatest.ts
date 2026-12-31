@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+/** How close to the bottom still counts as reading the latest output. */
 const FOLLOW_THRESHOLD_PX = 48;
 
 export interface FollowLatestRefs {
+  /** Attach to the scrolling element. */
   readonly scrollerRef: (element: HTMLElement | null) => void;
+  /** Attach to the content inside it, whose growth is followed. */
   readonly contentRef: (element: HTMLElement | null) => void;
 }
 
+/**
+ * Keeps a transcript scrolled to its latest output, as the main chat does:
+ * it opens at the bottom and follows new content while the reader is at the
+ * bottom. Scrolling up stops following until the reader returns.
+ */
 export function useFollowLatest(): FollowLatestRefs {
   const [scroller, setScroller] = useState<HTMLElement | null>(null);
   const [content, setContent] = useState<HTMLElement | null>(null);

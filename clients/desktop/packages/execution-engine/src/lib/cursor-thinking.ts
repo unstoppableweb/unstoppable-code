@@ -1,13 +1,14 @@
 import type {
   SessionConfigOption,
   SessionConfigSelectOption,
-} from '@agentclientprotocol/sdk/unstable';
+} from '@agentclientprotocol/sdk';
 import {
   THINKING_LEVELS,
   clampThinkingLevelToDeclared,
   type ThinkingLevel,
 } from '@canopy/protocol/thinking';
 
+/** Option category the CLI assigns to reasoning, effort, and thinking selects. */
 export const CURSOR_THOUGHT_LEVEL_CATEGORY = 'thought_level';
 
 export interface CursorModelParameter {
@@ -15,11 +16,18 @@ export interface CursorModelParameter {
   value: string;
 }
 
+/** A variants-mode identity split into the parameterized picker's parts. */
 export interface CursorModelVariant {
+  /** The parameterized picker's `model` value (`default` for Auto). */
   base: string;
   parameters: CursorModelParameter[];
 }
 
+/**
+ * Interpret the ACP `[id=value,…]` suffix of an advertised variant ID. Only
+ * a well-formed suffix is split; anything else stays the whole base so an
+ * identity the runtime never advertised fails closed at selection time.
+ */
 export function parseCursorModelVariant(
   rawModelId: string,
 ): CursorModelVariant {
@@ -36,6 +44,12 @@ export function parseCursorModelVariant(
   return { base: match[1], parameters };
 }
 
+/**
+ * Vendor graded values the shared levels can express. The vocabulary itself
+ * lives in `@canopy/protocol/thinking`; this only names the vendor spellings
+ * that map onto it. An option's own value order decides ties (`none` before
+ * `minimal`), so nothing here is ordered.
+ */
 const GRADED_VALUES: Readonly<Record<string, ThinkingLevel>> = {
   none: 'off',
   minimal: 'off',
@@ -87,8 +101,14 @@ function thoughtOptions(
     });
 }
 
+/** The "on" level a lone thinking toggle exposes; every non-off level maps to it. */
 const TOGGLE_ON_LEVEL: ThinkingLevel = 'medium';
 
+/**
+ * Project a model's `thought_level` options onto the shared levels, in
+ * canonical ascending order. Exact per model: an empty result means the
+ * model exposes no thinking control and the composer hides it.
+ */
 export function cursorThinkingLevelsFromConfigOptions(
   options: readonly SessionConfigOption[],
 ): ThinkingLevel[] {
@@ -107,6 +127,7 @@ export function cursorThinkingLevelsFromConfigOptions(
   return THINKING_LEVELS.filter((level) => levels.has(level));
 }
 
+/** Values a select option offers, or `undefined` when the option is absent. */
 export function cursorConfigOptionValues(
   options: readonly SessionConfigOption[],
   id: string,
@@ -115,6 +136,7 @@ export function cursorConfigOptionValues(
   return option && option.type === 'select' ? selectValues(option) : undefined;
 }
 
+/** A select option's acknowledged value, or `undefined` when absent. */
 export function cursorConfigOptionValue(
   options: readonly SessionConfigOption[],
   id: string,
@@ -131,10 +153,16 @@ export interface CursorConfigSet {
 }
 
 export interface CursorThinkingPlan {
+  /** The declared level the runtime will run at after `sets` apply. */
   applied: ThinkingLevel;
+  /** Option values to set, in order; a set may already hold. */
   sets: CursorConfigSet[];
 }
 
+/**
+ * Resolve a requested level against a selected model's options. `undefined`
+ * when the model declares no thinking control at all.
+ */
 export function planCursorThinking(
   options: readonly SessionConfigOption[],
   level: ThinkingLevel,
@@ -149,6 +177,9 @@ export function planCursorThinking(
     configId: option.id,
     value: applied === 'off' ? 'false' : 'true',
   }));
+  // A toggle turns thinking off by itself; the graded effort keeps its value
+  // for the next time thinking is on. Without a toggle, "off" is the weakest
+  // graded value the model offers.
   if (applied !== 'off' || toggles.length === 0)
     for (const option of graded) {
       const value = option.values.find((raw) => gradedLevel(raw) === applied);
@@ -188,6 +219,8 @@ function selectConfigOption(value: unknown): SessionConfigOption | undefined {
     throw invalidListing();
   if (!('options' in value) || !Array.isArray(value.options))
     throw invalidListing();
+  // Grouped options (`{ group, name, options }`) are flattened: a turn sets
+  // and verifies values, never groups, and `selectValues` reads the same shape.
   const options: SessionConfigSelectOption[] = [];
   const entries: unknown[] = value.options;
   for (const entry of entries) {
@@ -215,6 +248,14 @@ function invalidListing(): Error {
   return new Error('Cursor model options are unavailable. Try again.');
 }
 
+/**
+ * Validate a `cursor/list_available_models` result into base model ID →
+ * settable options. Only select options survive: they are the ones a turn
+ * can apply through `session/set_config_option`. A response without a model
+ * list is rejected; a malformed row (or a duplicate) is skipped so one odd
+ * model leaves only its own support unknown, and the list is bounded like
+ * the names parser that reads the same response.
+ */
 export function cursorModelConfigOptionsFromListing(
   result: unknown,
 ): Map<string, SessionConfigOption[]> {

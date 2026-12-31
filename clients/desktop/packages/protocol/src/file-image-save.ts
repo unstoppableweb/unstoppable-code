@@ -1,9 +1,12 @@
+/** Maximum decoded image body. Base64 is bounded before decoding. */
 export const MAX_IMAGE_SAVE_BYTES = 5 * 1024 * 1024;
 export const MAX_IMAGE_SAVE_BASE64_LENGTH =
   4 * Math.ceil(MAX_IMAGE_SAVE_BYTES / 3);
 
 export interface FileSaveOptions {
+  /** Omission preserves the existing UTF-8 text editor contract. */
   encoding?: 'utf8' | 'base64';
+  /** Exclusive creation; never overwrite a file, directory or symlink. */
   createOnly?: boolean;
 }
 
@@ -25,6 +28,7 @@ export const DESKTOP_FILE_IMAGE_SAVE_SUPPORT: Readonly<FileImageSaveSupport> = {
   },
 };
 
+/** Missing/older peers and providers without an explicit format opt-in are unavailable. */
 export function supportsFileImageSave(
   support: FileImageSaveSupport | undefined,
   format: 'png' | 'svg',
@@ -39,6 +43,8 @@ export function supportsFileImageSave(
   );
 }
 
+// Electron invoke serializes error names. Keep a distinct name for each code
+// so transports can restore identity without guessing from filesystem shapes.
 export class FileNameConflictError extends Error {
   override readonly name = 'FileNameConflictError';
   readonly code = 'name_conflict';
@@ -60,6 +66,8 @@ export class FileSaveOperationalError extends Error {
 
   constructor(message: string, options?: { cause?: unknown }) {
     super(message);
+    // No class field: Playwright's Babel transform rejects `declare` fields,
+    // and a plain field needs `override` only where the lib has Error.cause.
     Object.defineProperty(this, 'cause', {
       value: options?.cause,
       configurable: true,
@@ -73,6 +81,7 @@ export type FileImageSaveError =
   | FileSaveUnsupportedError
   | FileSaveOperationalError;
 
+/** Restore only this channel's exact named failures, never arbitrary error-object shapes. */
 export function restoreFileImageSaveError(
   error: unknown,
 ): FileImageSaveError | null {

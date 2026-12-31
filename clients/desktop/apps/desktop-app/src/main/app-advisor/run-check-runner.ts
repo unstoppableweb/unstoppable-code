@@ -1,10 +1,36 @@
+/*
+ * CAN-10170 RC2 (Bot modes): the no-shell runner behind `RunCheck` (D0 R8).
+ *
+ * It runs exactly the plan RC1 built: one absolute binary, an argv array,
+ * the verified cwd and the allow-listed env, always with `shell: false` and
+ * stdin ignored. The watcher's runner is not reused because it hardcodes
+ * `/bin/sh -c`.
+ *
+ * - One run per checkout in this process; a second call gets `busy`. The
+ *   slot is taken synchronously, before any await.
+ * - Right before spawning, the plan is resolved again and its digest must
+ *   equal the one the gate classified (`plan_changed` otherwise). After exit
+ *   it is resolved once more; a different digest sets
+ *   `configChangedDuringRun`.
+ * - The child leads its own process group. Timeout, cancel, archive drain
+ *   and quit kill the group: SIGTERM, then SIGKILL 5 s later (drain and quit
+ *   send SIGKILL at once). When the run ends the group is killed, so nothing
+ *   it started outlives it. After quit no run starts.
+ * - stdout and stderr are merged; only the last 64 KiB is kept, cut at a
+ *   UTF-8 boundary, with the dropped byte count. Canopy writes no file.
+ *
+ * Not covered: after a main crash the child runs until it exits, and a
+ * process that leaves the group (`setsid`) escapes the kill.
+ */
 import { spawn } from 'node:child_process';
 import type { RunCheckPlan } from '@canopy/desktop-shared/lib/bot-run-check-plan';
 import { killChildProcessGroup } from '../lib/process-kill';
 
 export const RUN_CHECK_OUTPUT_TAIL_BYTES = 64 * 1024;
 const KILL_GRACE_MS = 5_000;
+/** How long output may still arrive after the leader exits. */
 const CLOSE_AFTER_EXIT_MS = 2_000;
+/** A plan re-check that takes longer than this counts as changed. */
 const DIGEST_DEADLINE_MS = 30_000;
 
 export type RunCheckRunRefusal =
@@ -26,6 +52,7 @@ export type RunCheckRunResult = {
   readonly configChangedDuringRun: boolean;
 };
 
+/** The only spawn options the runner ever uses. */
 export type RunCheckSpawnOptions = {
   readonly cwd: string;
   readonly env: Readonly<Record<string, string>>;
@@ -86,8 +113,10 @@ type ActiveRun = RunCheckTarget & {
 };
 
 const activeRuns = new Map<string, ActiveRun>();
+/** Set at quit: no run starts after the app began to close. */
 let closing = false;
 
+/** The re-resolved digest, or null when it fails or misses the deadline. */
 function digestWithin(
   currentDigest: () => Promise<string | null>,
 ): Promise<string | null> {
@@ -106,6 +135,7 @@ function digestWithin(
   });
 }
 
+/** Bounded tail of the merged output. */
 class OutputTail {
   private chunks: Buffer[] = [];
   private size = 0;
@@ -129,6 +159,7 @@ class OutputTail {
     if (this.size > RUN_CHECK_OUTPUT_TAIL_BYTES) this.trim();
     let buffer = Buffer.concat(this.chunks);
     if (this.dropped > 0) {
+      // Skip continuation bytes so the tail starts on a character.
       let start = 0;
       while (start < buffer.length && ((buffer[start] ?? 0) & 0xc0) === 0x80)
         start += 1;
@@ -140,11 +171,14 @@ class OutputTail {
 }
 
 export type RunPlanOptions = {
+  /** Resolves the plan again from fresh reads; null when it now refuses. */
   readonly currentDigest: () => Promise<string | null>;
   readonly signal?: AbortSignal;
   readonly spawn?: RunCheckSpawn;
+  readonly now?: () => number;
 };
 
+/** Runs the frozen plan once (R8). Refusals are fixed strings. */
 export async function runPlan(
   plan: RunCheckPlan,
   target: RunCheckTarget,
@@ -152,6 +186,7 @@ export async function runPlan(
 ): Promise<RunCheckRunResult | { ok: false; reason: RunCheckRunRefusal }> {
   const key = target.checkoutRealPath;
   if (closing) return { ok: false, reason: 'cancelled' };
+  // The single-flight key must be the checkout the plan runs in.
   if (plan.cwd !== key && !plan.cwd.startsWith(`${key}/`))
     return { ok: false, reason: 'plan_changed' };
   if (activeRuns.has(key)) return { ok: false, reason: 'busy' };
@@ -200,7 +235,8 @@ function spawnAndWait(
   options: RunPlanOptions,
   exposeStop: (stop: (signal: NodeJS.Signals) => void) => void,
 ): Promise<Outcome | 'spawn_failed'> {
-  const started = Date.now();
+  const now = options.now ?? Date.now;
+  const started = now();
   let child: RunCheckChild;
   try {
     child = (options.spawn ?? spawnRunCheckChild)(plan.binary, plan.argv, {
@@ -229,6 +265,8 @@ function spawnAndWait(
       options.signal?.removeEventListener('abort', onAbort);
       resolve(value);
     };
+    // The group goes with its leader: a member that ignored SIGTERM, or one
+    // the check left behind, is killed once the run ends.
     const finish = (): void => {
       if (!settled) child.killGroup('SIGKILL');
       settle({
@@ -236,11 +274,12 @@ function spawnAndWait(
         signal: exit?.signal ?? null,
         timedOut,
         cancelled,
-        durationMs: Date.now() - started,
+        durationMs: now() - started,
         output: tail.text(),
         outputBytesDropped: tail.dropped,
       });
     };
+    /** False once the leader has exited: nothing is left to stop. */
     const terminate = (first: NodeJS.Signals): boolean => {
       if (exit !== null) return false;
       if (first === 'SIGKILL') child.killGroup('SIGKILL');
@@ -262,6 +301,8 @@ function spawnAndWait(
     });
     child.onExit((code, signal) => {
       exit = { code, signal };
+      // A grandchild may hold the pipes open: give output a short grace,
+      // then kill the rest of the group and stop reading.
       timers.push(
         setTimeout(() => {
           finish();
@@ -284,6 +325,7 @@ function spawnAndWait(
   });
 }
 
+/** Archive: kill every run in the worktree's checkouts and wait for them. */
 export async function drainRunChecks(
   projectId: string,
   worktreeId: string,
@@ -295,6 +337,7 @@ export async function drainRunChecks(
   await Promise.all(runs.map((run) => run.done));
 }
 
+/** Quit: kill every run without waiting, and start no new one. */
 export function stopAllRunChecks(): void {
   closing = true;
   activeRuns.forEach((run) => run.stop('SIGKILL'));

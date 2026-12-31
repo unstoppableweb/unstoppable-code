@@ -29,7 +29,9 @@ function getRunDir(): string {
       mkdirSync(candidate);
       resolvedRunDir = candidate;
       return resolvedRunDir;
-    } catch {}
+    } catch {
+      // Directory already claimed by another process, try the next index
+    }
   }
 
   throw new Error(`Failed to allocate run directory under ${baseDir}`);
@@ -45,6 +47,10 @@ export function setOutput(key: string, value: string): void {
   }
 
   appendFileSync(getOutputFilePath(), `${key}=${value}\n`, 'utf8');
+}
+
+export function requestPause(): void {
+  setOutput(brandEnvName('PAUSE'), 'true');
 }
 
 export function writeOutputFile(

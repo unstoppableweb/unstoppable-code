@@ -1,3 +1,9 @@
+/**
+ * The live worktree state that blocks Split project. A split moves checkouts
+ * and tears the source down, so — mirroring the Split PR launch gating —
+ * active agent chats and active (running or paused) pipelines block it, as do
+ * done worktrees and in-flight setup.
+ */
 export interface SplitWorkspaceGates {
   readonly hasActiveSession: boolean;
   readonly hasActivePipelines: boolean;
@@ -8,9 +14,11 @@ export interface SplitWorkspaceGates {
 
 export interface SplitWorkspaceMenuState {
   readonly disabled: boolean;
+  /** Why the item is disabled, in precedence order; absent when enabled. */
   readonly tooltip: string | undefined;
 }
 
+/** Split project's availability, shared by both sidebar rails' row menus. */
 export function getSplitWorkspaceMenuState(
   gates: SplitWorkspaceGates,
 ): SplitWorkspaceMenuState {

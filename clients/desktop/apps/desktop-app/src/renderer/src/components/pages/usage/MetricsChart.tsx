@@ -115,6 +115,7 @@ export function MetricsChart({
   >(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Reset when changing tabs (spec.id changes).
   useEffect(() => {
     setMode('counts');
     const nextCountView = spec.chartCountViews?.[0];
@@ -195,6 +196,7 @@ export function MetricsChart({
     [countView.dynamicSeries, countView.series, dynamicCountSeries],
   );
 
+  // Load data when relevant inputs change.
   useEffect(() => {
     let cancelled = false;
     setError(null);

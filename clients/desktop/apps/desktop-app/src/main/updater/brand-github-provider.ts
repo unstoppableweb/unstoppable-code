@@ -22,7 +22,6 @@ import {
   type ProviderPlatform,
   type ProviderRuntimeOptions,
 } from 'electron-updater/out/providers/Provider';
-import { logMainProcessWarn } from '../lib/main-process-logging';
 
 type GitHubRequestOptions = RequestOptions & {
   redirect?: 'manual';
@@ -295,9 +294,20 @@ function selectLatestStableRelease(
 const WINDOWS_INSTALLER_ARCH_SUFFIX =
   /-win-(x64|arm64|ia32)(?:-unsigned-development)?\.exe$/i;
 
+/**
+ * Shared plain user-facing message used by every Windows refusal branch so
+ * internal architecture, manifest, and asset-resolution jargon never surfaces
+ * to users. The specific reason for each refusal is documented in the code
+ * comments at each refusal branch in `selectWindowsUpdateFiles` and
+ * `resolveFiles`.
+ */
 const WINDOWS_INSTALLER_UNAVAILABLE_MESSAGE =
   "Couldn't update: this release doesn't include an installer for this device. Check for updates again later, or download the installer from the website.";
 
+/**
+ * CAN-10374: a failed request isn't a missing release. GitHub answers a spent
+ * request quota with 429, or 403 and a rate-limit message.
+ */
 function latestReleaseReadError(error: unknown): Error {
   if (error instanceof CancellationError) return error;
   if (
@@ -323,36 +333,6 @@ function latestReleaseReadError(error: unknown): Error {
   );
 }
 
-function logGitHubReadFailure(
-  read: 'latest-release' | 'target-release' | 'update-metadata',
-  error: unknown,
-): void {
-  if (error instanceof CancellationError) return;
-  const message = error instanceof Error ? error.message : '';
-  const code = isNonNullObject(error) ? getObjectProperty(error, 'code') : null;
-  logMainProcessWarn('Update check could not read from GitHub', {
-    read,
-    statusCode: error instanceof HttpError ? error.statusCode : null,
-    code:
-      typeof code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(code) ? code : null,
-    networkError: /net::(ERR_[A-Z0-9_]+)/.exec(message)?.[1] ?? null,
-    timedOut: /timed out/i.test(message),
-    invalidJson: error instanceof SyntaxError,
-  });
-}
-
-function updateMetadataReadError(error: unknown, channelFile: string): Error {
-  const invalidFile =
-    isNonNullObject(error) &&
-    getObjectProperty(error, 'code') === 'ERR_UPDATER_INVALID_UPDATE_INFO';
-  if (invalidFile || (error instanceof HttpError && error.statusCode === 404))
-    return newError(
-      `Cannot read expected update metadata asset ${channelFile} from the latest release.`,
-      'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND',
-    );
-  return latestReleaseReadError(error);
-}
-
 function extractWindowsAssetBaseName(updateFileUrl: string): string {
   let pathname: string;
   try {
@@ -363,6 +343,11 @@ function extractWindowsAssetBaseName(updateFileUrl: string): string {
   return path.posix.basename(pathname);
 }
 
+/**
+ * Shared filename normalization matching `candidateAssetNames` (URI decode +
+ * space-to-dash equivalence) so Windows architecture classification and GitHub
+ * asset lookup apply the exact same naming rule.
+ */
 function normalizeWindowsInstallerName(baseName: string): string {
   return decodeName(baseName).replace(/ /g, '-');
 }
@@ -384,6 +369,17 @@ function parseWindowsInstallerArch(
   return arch === 'x64' || arch === 'arm64' || arch === 'ia32' ? arch : null;
 }
 
+/**
+ * GitHub REST API asset URLs (`/releases/assets/<id>`) have no `.exe` suffix,
+ * so electron-updater's `findFile(files, "exe")` skips its architecture filter
+ * and falls back to `files[0]`. Pre-select the running Windows architecture
+ * (`x64` or `arm64` only) here using the parsed installer base name and
+ * release-generator suffix so multi-arch `latest.yml` manifests match exactly
+ * one installer for the running architecture, while refusing unsupported client
+ * architectures (such as `ia32`) up front and restricting legacy fallback
+ * strictly to a single unlabelled `.exe` on Windows `x64` when no arch-labelled
+ * `.exe` installers are present.
+ */
 function selectWindowsUpdateFiles<T extends { url: string }>(
   files: readonly T[],
   arch: string,
@@ -394,6 +390,7 @@ function selectWindowsUpdateFiles<T extends { url: string }>(
 }> {
   const targetArch = arch.toLowerCase();
   if (targetArch !== 'x64' && targetArch !== 'arm64') {
+    // Refuse unsupported Windows client architectures before selection.
     throw newError(
       WINDOWS_INSTALLER_UNAVAILABLE_MESSAGE,
       'ERR_UPDATER_ASSET_NOT_FOUND',
@@ -416,6 +413,7 @@ function selectWindowsUpdateFiles<T extends { url: string }>(
     return [{ ...archMatches[0], expectedArch: targetArch }];
   }
   if (archMatches.length > 1) {
+    // Ambiguous manifest: multiple installers match the running architecture.
     throw newError(
       WINDOWS_INSTALLER_UNAVAILABLE_MESSAGE,
       'ERR_UPDATER_ASSET_NOT_FOUND',
@@ -428,6 +426,7 @@ function selectWindowsUpdateFiles<T extends { url: string }>(
     return [{ ...unlabelled[0], expectedArch: null }];
   }
 
+  // No unique matching installer for the running Windows architecture.
   throw newError(
     WINDOWS_INSTALLER_UNAVAILABLE_MESSAGE,
     'ERR_UPDATER_ASSET_NOT_FOUND',
@@ -516,9 +515,11 @@ export class BrandedPrivateGitHubProvider extends BaseGitHubProvider<BrandedPriv
         channelFile,
         url,
       );
-    } catch (error) {
-      logGitHubReadFailure('update-metadata', error);
-      throw updateMetadataReadError(error, channelFile);
+    } catch {
+      throw newError(
+        `Cannot read expected update metadata asset ${channelFile} from the latest release.`,
+        'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND',
+      );
     }
 
     return {
@@ -551,6 +552,7 @@ export class BrandedPrivateGitHubProvider extends BaseGitHubProvider<BrandedPriv
           !isWindowsExeInstaller(resolvedName) ||
           parseWindowsInstallerArch(resolvedName) !== expectedArch
         ) {
+          // Resolved GitHub asset does not match the selected Windows target.
           throw newError(
             WINDOWS_INSTALLER_UNAVAILABLE_MESSAGE,
             'ERR_UPDATER_ASSET_NOT_FOUND',
@@ -613,7 +615,6 @@ export class BrandedPrivateGitHubProvider extends BaseGitHubProvider<BrandedPriv
         )) ?? 'null',
       );
     } catch (error) {
-      logGitHubReadFailure('latest-release', error);
       throw latestReleaseReadError(error);
     }
 
@@ -655,8 +656,7 @@ export class BrandedPrivateGitHubProvider extends BaseGitHubProvider<BrandedPriv
           cancellationToken,
         )) ?? 'null',
       );
-    } catch (error) {
-      logGitHubReadFailure('target-release', error);
+    } catch {
       throw newError(
         `Unable to find the targeted update release ${this.targetReleaseTag} on GitHub.`,
         'ERR_UPDATER_TARGET_VERSION_NOT_FOUND',

@@ -2,18 +2,39 @@ import { once } from 'node:events';
 import { join } from 'node:path';
 import type * as WorkerThreads from 'node:worker_threads';
 
+/*
+ * `node:worker_threads` for tests that run the real Ledger storage worker.
+ * Jest runs TypeScript sources, so the worker entry runs through tsx; the app
+ * starts the bundled `ledger-storage-worker.js` instead. Use it as a module
+ * mock factory:
+ *
+ *   jest.mock('node:worker_threads', () =>
+ *     jest
+ *       .requireActual<typeof TsxWorkerThreads>('./fixtures/tsx-worker-threads')
+ *       .createTsxWorkerThreads(),
+ *   );
+ */
+
+/**
+ * tsx's CommonJS hooks. Under `--import tsx` a worker entry loads as an ES
+ * module, and tsx's ES module resolver cannot load workspace subpaths such as
+ * `@canopy/desktop-shared/node/ledger` that name a directory.
+ */
 export const TSX_EXEC_ARGV: readonly string[] = ['--require', 'tsx/cjs'];
 
+/** A worker a test started, with its exit code once it has exited. */
 export interface StartedWorker {
   readonly filename: string | URL;
   readonly workerData: unknown;
   readonly exited: Promise<void>;
+  /** Arms an entry-INSERT barrier and resolves once the worker reaches it. */
   pauseNextEntryInsert(): Promise<void>;
   exitCode: number | undefined;
   workersStartedAtExit: number | undefined;
   termination: { active: boolean; sqliteCall: number | undefined } | undefined;
 }
 
+/** Every worker started in this test file, in start order. */
 export const startedWorkers: StartedWorker[] = [];
 
 export function createTsxWorkerThreads({
@@ -55,9 +76,7 @@ export function createTsxWorkerThreads({
             }
           : {}),
         execArgv: [
-          ...(String(filename).endsWith('.js') && !sqliteCallState
-            ? []
-            : TSX_EXEC_ARGV),
+          ...TSX_EXEC_ARGV,
           ...(sqliteCallState
             ? ['--require', join(__dirname, 'observe-sqlite-call.ts')]
             : []),

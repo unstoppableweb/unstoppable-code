@@ -10,6 +10,11 @@ import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider'
 const IDLE: ReadAloudTurnState = { phase: 'idle' };
 const noSubscription = (): (() => void) => () => undefined;
 
+/**
+ * The host's voice features while they are on, or null: a host without the
+ * `voiceFeatures` capability (web in v1), or with its voice flag off now.
+ * Follows the flag as it changes.
+ */
 export function useVoiceFeatures(): VoiceFeaturesClient | null {
   const client = useOptionalCanopyClient();
   const voice =
@@ -29,6 +34,7 @@ export function useVoiceFeatures(): VoiceFeaturesClient | null {
   return enabled ? voice : null;
 }
 
+/** The read aloud state of the reply `key`: idle unless it is the active one. */
 export function useReadAloudTurnState(
   voice: VoiceFeaturesClient | null,
   key: string,
@@ -48,6 +54,10 @@ export function useReadAloudTurnState(
   );
 }
 
+/**
+ * The key among `keys` that read aloud is on now, or `fallback` when none
+ * is: one reading several messages answers to any of their keys.
+ */
 export function useReadAloudMemberKey(
   voice: VoiceFeaturesClient | null,
   keys: readonly string[],
@@ -68,6 +78,11 @@ export function useReadAloudMemberKey(
   );
 }
 
+/**
+ * The key read aloud is getting ready or playing now when `accepts` takes
+ * it, or null: idle, the last reading failed, or another key. A component
+ * that only cares about its own keys re-renders only for them.
+ */
 export function useReadAloudActiveKey(
   voice: VoiceFeaturesClient | null,
   accepts: (key: string) => boolean,

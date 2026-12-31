@@ -11,11 +11,23 @@ export type WorkspaceKind = 'single-repo' | 'multi-repo' | 'cowork';
 
 export interface WorkspaceKindBadgeProps {
   readonly glyph?: ProjectGlyph;
+  /** Which workspace kind glyph to render inside the badge. */
   kind: WorkspaceKind;
+  /**
+   * Marks the workspace as a transient adhoc container, rendering its glyph
+   * inside a dashed neutral badge. Only meaningful for `kind: 'multi-repo'`.
+   */
   temporary?: boolean;
+  /** Hex color used for the badge background. Falls back to neutral gray. */
   color?: string;
+  /**
+   * Badge size. Both variants use the canonical 16px badge footprint; `'sm'`
+   * reduces the glyph for dense chips.
+   */
   size?: 'sm' | 'md';
+  /** Optional extra classes merged onto the badge wrapper. */
   className?: string;
+  /** Appended to the fixed test id; see `WorkspaceSectionHeader.testIdSuffix`. */
   testIdSuffix?: string;
 }
 
@@ -55,6 +67,11 @@ function hueFromHexColor(color: string): number | null {
   return (hueSegment * 60 + 360) % 360;
 }
 
+/**
+ * Maps persisted workspace colors onto the generated, theme-aware categorical
+ * palette. The stored value preserves the workspace's hue identity while the
+ * rendered color follows the active UI Kit recipe.
+ */
 export function resolveWorkspaceBadgeBackgroundColor(
   color?: string,
   temporary = false,
@@ -71,6 +88,12 @@ export function resolveWorkspaceBadgeBackgroundColor(
   return WORKSPACE_CATEGORICAL_COLORS.purple;
 }
 
+/**
+ * Shared workspace identity. Single-repo and cowork projects use a compact
+ * filled white folder inside their colored badge. Multi-repo projects retain
+ * their solid or temporary badge.
+ * The 16px slot keeps sidebar and picker labels aligned.
+ */
 export function WorkspaceKindBadge({
   glyph,
   kind,
@@ -105,6 +128,7 @@ export function WorkspaceKindBadge({
           : {}),
       }}
     >
+      {/* Solid badges keep white artwork; temporary badges use the neutral foreground. */}
       <span
         className={`flex items-center justify-center ${isTemporary ? 'fg-primary' : 'text-white'}`}
         data-project-glyph={glyph}

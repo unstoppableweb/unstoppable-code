@@ -1,3 +1,11 @@
+/**
+ * The plugins selector's catalog (CAN-1219) from a computer's
+ * `plugin-catalog:list` reply, as web Remote Control's `editor.pluginCatalog`
+ * receipt and a paired computer's read in the desktop main window carry it:
+ * the computer's cached local plugin inventory (collections / skills /
+ * plugins / MCP servers) as a browser-safe {@link RemoteControlPluginCatalog},
+ * so a selector never needs that computer's filesystem (CAN-8531).
+ */
 import type {
   RemoteControlPluginCatalog,
   RemoteControlPluginCatalogCollection,
@@ -91,6 +99,7 @@ const EMPTY_CATALOG: RemoteControlPluginCatalog = {
   mcpServers: [],
 };
 
+/** A browser-safe catalog from a receipt's result; malformed lists are empty. */
 export function pluginCatalogFromResult(
   result: unknown,
 ): RemoteControlPluginCatalog {

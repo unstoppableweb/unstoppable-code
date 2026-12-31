@@ -21,6 +21,16 @@ import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-hos
 import { getDaemonOwnerSession } from '../canopy-runtime/electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/**
+ * Electron main's daemon route for `personal-organization-upgrade:list`
+ * (CAN-9912).
+ *
+ * core-daemon serves `core.workspace.personalUpgrade.list` on macOS, Linux,
+ * and Windows (`win32: true`) from its W5 workspace index, manifests, worktree
+ * lists, and archived container roots. This route sends the query on main's
+ * shared read session and fails closed with `unavailable` or
+ * `capability_unavailable` with zero in-process fallback.
+ */
 export const DAEMON_PERSONAL_UPGRADE_LIST_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -39,8 +49,9 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-export function selectDaemonPersonalUpgradeList(): boolean {
-  const platform = hostPlatform();
+export function selectDaemonPersonalUpgradeList(
+  platform: PlatformOperatingSystem | null = hostPlatform(),
+): boolean {
   return (
     platform !== null &&
     DAEMON_PERSONAL_UPGRADE_LIST_PLATFORMS[platform] === true

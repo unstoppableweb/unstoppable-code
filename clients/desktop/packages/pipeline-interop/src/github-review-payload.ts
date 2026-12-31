@@ -1,3 +1,11 @@
+// ---------------------------------------------------------------------------
+// Pure GitHub review payload helpers, shared by the `gh` review poster
+// (`builtin/github-post-review-comment`), the executor's
+// `github-publish-review` host request builder and the web review publisher.
+// Browser-safe: no Node, filesystem or network access.
+// ---------------------------------------------------------------------------
+
+/** One inline (or file-level) review comment, in GitHub's REST shape. */
 export interface ReviewInlineComment {
   path: string;
   body: string;
@@ -8,6 +16,7 @@ export interface ReviewInlineComment {
   subject_type?: 'line' | 'file';
 }
 
+/** A reply to an existing review thread, optionally resolving it. */
 export interface ReviewThreadReply {
   comment_id?: number;
   commentId?: number;
@@ -164,6 +173,10 @@ export function normalizeReviewContent(raw: unknown): ReviewContent {
   };
 }
 
+/**
+ * The omitted-comments section. `additionalCount` names comments left out of
+ * the JSON block to keep the body within a size bound ("And N more.").
+ */
 export function buildOmittedInlineCommentsSection(
   comments: ReviewInlineComment[],
   additionalCount = 0,
@@ -189,6 +202,7 @@ export function buildOmittedInlineCommentsSection(
 const AI_REVIEW_DATA_TRAILER =
   /(\n?<!-- AI_REVIEW_DATA:\s*\{[\s\S]*?\}\s*-->\s*)$/;
 
+/** Insert `section` before the `AI_REVIEW_DATA` trailer, so it stays last. */
 function insertBeforeReviewDataTrailer(body: string, section: string): string {
   const trailerMatch = body.match(AI_REVIEW_DATA_TRAILER);
   if (!trailerMatch) {
@@ -208,6 +222,12 @@ export function appendOmittedInlineCommentsToBody(
   );
 }
 
+/**
+ * {@link appendOmittedInlineCommentsToBody}, keeping the result within
+ * `maxChars`: the omitted section drops comments from the end and counts them
+ * instead ("And N more."). The review text itself is never truncated, so a
+ * body already over the bound is returned unchanged.
+ */
 export function appendOmittedInlineCommentsWithinBound(
   body: string,
   comments: ReviewInlineComment[],
@@ -231,6 +251,10 @@ export function appendOmittedInlineCommentsWithinBound(
   return body;
 }
 
+/**
+ * Insert a line before the `AI_REVIEW_DATA` trailer (at the end when the body
+ * has none), so the marker stays last.
+ */
 export function insertReviewFooterLine(body: string, line: string): string {
   return insertBeforeReviewDataTrailer(body, `${line}\n`);
 }
@@ -410,6 +434,7 @@ export function splitInvalidLineCommentsForRetry(
   };
 }
 
+/** The review a host sends to the publisher, before or after fitting. */
 export interface ReviewPublishPayloadContent {
   body: string;
   comments: ReviewInlineComment[];
@@ -417,6 +442,7 @@ export interface ReviewPublishPayloadContent {
 }
 
 export interface FittedReviewPayload extends ReviewPublishPayloadContent {
+  /** Inline comments moved into the body's omitted section. */
   omittedCount: number;
 }
 
@@ -424,6 +450,13 @@ function utf8JsonByteLength(value: unknown): number {
   return new TextEncoder().encode(JSON.stringify(value)).length;
 }
 
+/**
+ * Fit a review into `maxBytes` of UTF-8 JSON by moving inline comments (last
+ * first) into the body's omitted section, keeping the body within
+ * `maxBodyChars` (the omitted section is truncated with a count, never the
+ * review text). At most `maxComments` stay inline; the rest are omitted the
+ * same way. Returns `null` when the body and replies alone are too large.
+ */
 export function fitReviewPayload(
   content: ReviewPublishPayloadContent,
   maxBytes: number,

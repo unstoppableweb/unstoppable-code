@@ -1,3 +1,4 @@
+/** Standalone Node qualification. Only disposable test bytes; no Electron. */
 import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { readFileSync } from 'node:fs';
@@ -370,6 +371,7 @@ if (mode === 'create') {
     }
   }
   report.tests = tests.length;
+  // Separate instances submit concurrent create calls to the native backend.
   const concurrentSlot = { name: 'concurrent-create' };
   const results = await Promise.all(
     Array.from({ length: 8 }, () =>
@@ -385,6 +387,7 @@ if (mode === 'create') {
     kind: 'deleted',
   });
 } else if (mode === 'namespace') {
+  // V-3: brand + build must separate both names even at the same authority.
   const identity = (
     brandId: string,
     rootPath: string,
@@ -434,6 +437,7 @@ if (mode === 'create') {
         });
         assert.equal(policy.enabled, true);
         pairs.push(make(policy.namespace));
+        // All builds must still refuse a fixture addon through the product loader.
         const forged = createSecretProtectionServices({
           os: 'darwin',
           nativePath: addon,

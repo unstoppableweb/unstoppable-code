@@ -3,6 +3,19 @@ import type {
   CodeGraphPreferences,
 } from '@canopy/desktop-shared/types';
 
+/**
+ * Renderer-side defaults + normalization for the Code Graph feature
+ * preferences surfaced on Settings → Labs.
+ *
+ * The main-process preferences store owns the authoritative default and
+ * load-time normalization (see {@link CodeGraphPreferences}). This module
+ * mirrors that contract on the renderer so the Experiments UI always has a
+ * complete, in-range value to render even when `PreferencesData.codeGraph` is
+ * absent (migrated/older preferences) or the backend handlers are not yet
+ * live — and so every `savePreferences({ codeGraph })` patch carries a
+ * *complete* object, honoring the cross-boundary save invariant.
+ */
+
 export const MIN_GENERATION_TIMEOUT_MINUTES = 1;
 export const MAX_GENERATION_TIMEOUT_MINUTES = 1440;
 export const DEFAULT_GENERATION_TIMEOUT_MINUTES = 30;
@@ -19,6 +32,10 @@ export const DEFAULT_CODE_GRAPH_PREFERENCES: CodeGraphPreferences = {
   generationTimeoutMinutes: DEFAULT_GENERATION_TIMEOUT_MINUTES,
 };
 
+/**
+ * Returns `true` when `value` is a whole number within the inclusive
+ * `1`–`1440` generation-timeout range.
+ */
 export function isValidGenerationTimeoutMinutes(value: number): boolean {
   return (
     Number.isInteger(value) &&
@@ -27,6 +44,12 @@ export function isValidGenerationTimeoutMinutes(value: number): boolean {
   );
 }
 
+/**
+ * Coerce a possibly-absent/partial `codeGraph` preference into a complete,
+ * in-range {@link CodeGraphPreferences}. Mirrors the backend normalization so
+ * the renderer never renders (or saves) an out-of-range timeout, an unknown
+ * mode, or a non-array selection.
+ */
 export function normalizeCodeGraphPreferences(
   value: CodeGraphPreferences | undefined | null,
 ): CodeGraphPreferences {

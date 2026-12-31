@@ -43,6 +43,7 @@ export interface CanopyCloudCredentialContext {
   baseUrl: string;
   apiKey: string;
   capabilities?: readonly string[];
+  /** Server account the credential resolved to, when known. */
   account?: CanopyServerAccountInfo;
 }
 
@@ -51,6 +52,10 @@ export interface CanopyCloudAuthenticatedRequestInit extends CanopyCloudRequestI
 }
 
 export interface CanopyCloudJsonRequestInit extends CanopyCloudAuthenticatedRequestInit {
+  /**
+   * Awaited before every attempt, retries included. A rejection stops the
+   * request before that attempt is sent and is thrown as it is.
+   */
   beforeRequest?: () => Promise<void>;
 }
 
@@ -67,17 +72,54 @@ export class CanopyCloudClientError extends Error {
     readonly code: CanopyCloudClientErrorCode,
     message: string,
     readonly status?: number,
+    /**
+     * Machine-readable `code` from the server's JSON error body, when it sent
+     * one (e.g. `telemetry_scope_prohibited`). Distinct from {@link code},
+     * which classifies the TRANSPORT failure and is always one of
+     * {@link CanopyCloudClientErrorCode}.
+     *
+     * Callers that need to branch on a specific server rejection must read
+     * this rather than substring-matching {@link Error.message}: `message`
+     * carries the human-readable `error` string, which is prose the server is
+     * free to reword and never contains the code.
+     */
     readonly serverCode?: string,
+    /**
+     * Machine-readable `scope` from the server's JSON error body, when it sent
+     * one. Paired with {@link serverCode} — a `telemetry_scope_prohibited`
+     * rejection names the scope it refused, and that is the only trustworthy
+     * attribution at the moment of the refusal: the client's cached policy is
+     * by definition stale (it is what let the request through), and a re-probe
+     * cannot complete before the caller has to answer.
+     */
     readonly serverScope?: string,
+    /**
+     * True only when the response carried the Cloud API's JSON error envelope
+     * with a human-readable `error` string. Status alone is not authoritative:
+     * gateways and captive portals can synthesize HTTP failures.
+     */
     readonly isValidatedServerError = false,
+    /** Parsed Retry-After delay for non-2xx responses, when supplied. */
     readonly retryAfterMs?: number,
+    /** Whether an idempotent read may retry this transport-level failure. */
     readonly retryableNetworkFailure = false,
+    /** Required pipeline-package client version from a structured 426 body. */
     readonly requiredPackageVersion?: number,
+    /** Header name a structured error body refused, e.g. `invalid_headers`. */
     readonly serverHeader?: string,
+    /** OAuth app setup a `client_credentials_required` MCP start refusal carries. */
     readonly serverClientSetup?: AccountMcpClientSetup,
+    /** Whether a device signs in where a `sign_in_unavailable` MCP start refusal says the account can't. */
     readonly serverDesktopSignIn?: boolean,
+    /**
+     * Machine-readable `reason` from the error body, e.g. `org_teams_lapsed`.
+     * Unlike {@link serverCode}, which names the client behavior shipped
+     * builds rely on, this names the cause.
+     */
     readonly serverReason?: string,
+    /** Response request id header, when the server set one. */
     readonly requestId?: string,
+    /** External organization id a refusal body named, e.g. a lapsed org. */
     readonly serverOrganizationId?: string,
   ) {
     super(status === undefined ? message : `HTTP ${status}: ${message}`);
@@ -94,6 +136,10 @@ export class CanopyCloudClientError extends Error {
     }
   }
 
+  /**
+   * Set when the failed request was an idempotent read, which cannot have
+   * changed anything on the server (for example a share's pre-flight check).
+   */
   failedRead = false;
 }
 
@@ -102,6 +148,7 @@ function buildCloudPath(baseUrl: string, pathname: string): string {
 }
 
 interface CanopyCloudAccountBinding {
+  /** The account every credential resolved in scope must be; null: none. */
   readonly accountId: string | null;
   readonly refuse: () => Error;
   readonly parent: CanopyCloudAccountBinding | undefined;
@@ -109,6 +156,15 @@ interface CanopyCloudAccountBinding {
 
 const accountBindings = new AsyncLocalStorage<CanopyCloudAccountBinding>();
 
+/**
+ * Runs `operation` with every credential it resolves bound to `accountId`
+ * (null: signed out). The binding is fixed when the scope opens, never pinned
+ * by a credential resolved inside it. A credential of another account, or of
+ * none, throws `refuse()` before any request is sent with it, so an
+ * in-process fallback never reaches the cloud under an account its call did
+ * not start on (CAN-9911). Scopes nest: every enclosing binding must hold
+ * too.
+ */
 export function runWithCanopyCloudAccountBinding<T>(
   accountId: string | null,
   refuse: () => Error,
@@ -142,6 +198,7 @@ async function resolveCloudCredentials(
   } catch (error) {
     if (error instanceof CanopyCloudConfigError) {
       throw new CanopyCloudClientError(
+        // A local-only build reads as "not configured": the cloud is off.
         error.code === 'api-key-required'
           ? 'missing-api-key'
           : 'cloud-not-configured',
@@ -159,18 +216,29 @@ export async function resolveCanopyCloudCredentialContext(
 }
 
 interface CloudResponseErrorDetail {
+  /** Human-readable message, from a supported error envelope when present. */
   message: string;
+  /** Machine-readable `code` from the body, when the server sent one. */
   serverCode?: string;
+  /** Machine-readable `scope` from the body, when the server sent one. */
   serverScope?: string;
+  /** Whether the body matched a supported Cloud API JSON error envelope. */
   isValidatedServerError: boolean;
+  /** Required pipeline-package client version, when supplied by the server. */
   requiredPackageVersion?: number;
+  /** Header name the server refused, when the body named one. */
   serverHeader?: string;
+  /** OAuth app setup a refused MCP connection start carried. */
   serverClientSetup?: AccountMcpClientSetup;
+  /** `desktopSignIn` a refused MCP connection start carried. */
   serverDesktopSignIn?: boolean;
+  /** Machine-readable `reason` from the body, when the server sent one. */
   serverReason?: string;
+  /** External organization id the body named, when the server sent one. */
   serverOrganizationId?: string;
 }
 
+/** Bounded identifier-like string from an error body or header. */
 function boundedToken(value: unknown): string | undefined {
   return typeof value === 'string' &&
     value.length > 0 &&
@@ -180,6 +248,19 @@ function boundedToken(value: unknown): string | undefined {
     : undefined;
 }
 
+/**
+ * Read a failed response into a message plus (when present) the server's
+ * machine-readable `code`.
+ *
+ * The body is read ONCE, as text, and parsed from that text. Consuming it with
+ * `response.json()` first would leave the non-JSON fallback with an
+ * already-drained stream — and, worse, a structured body carrying only a `code`
+ * (no `error` prose) would fall through to that dead fallback and lose the code
+ * entirely, which is the one signal callers branch on.
+ *
+ * `code` is therefore extracted independently of `error`: neither field's
+ * absence may suppress the other.
+ */
 async function readResponseErrorDetail(
   response: Response,
 ): Promise<CloudResponseErrorDetail> {
@@ -262,6 +343,8 @@ async function readResponseErrorDetail(
         const serverOrganizationId = boundedToken(
           'organizationId' in payload ? payload.organizationId : undefined,
         );
+        // A structured body with no human-readable message gets the status
+        // line rather than raw JSON dumped at the user.
         const isValidatedServerError =
           errorMessage !== undefined && errorMessage.trim().length > 0;
         const message = isValidatedServerError ? errorMessage : statusMessage;
@@ -280,7 +363,9 @@ async function readResponseErrorDetail(
           ...(serverOrganizationId ? { serverOrganizationId } : {}),
         };
       }
-    } catch {}
+    } catch {
+      // Mislabeled content type — fall through to the raw text.
+    }
   }
 
   return {
@@ -289,6 +374,10 @@ async function readResponseErrorDetail(
   };
 }
 
+/**
+ * Build the `http-error` rejection for a non-OK response, preserving the
+ * server's machine-readable code on {@link CanopyCloudClientError.serverCode}.
+ */
 async function httpErrorFromResponse(
   response: Response,
 ): Promise<CanopyCloudClientError> {
@@ -407,6 +496,7 @@ function withModelLibraryProtocolHeader(
     next.set(MODEL_LIBRARY_PROTOCOL_HEADER, version);
     return next;
   }
+  // Callers pass plain records; keep that shape so header names stay as written.
   return { ...headers, [MODEL_LIBRARY_PROTOCOL_HEADER]: version };
 }
 
@@ -422,6 +512,8 @@ async function fetchCanopyCloud(
     ...init,
     headers: withModelLibraryProtocolHeader(init.headers),
   });
+  // A write counts once it is attempted: if it fails before a response, the
+  // server may still have applied it.
   if (!isIdempotentGet(init)) noteCloudWriteSent();
   try {
     return {
@@ -445,6 +537,11 @@ function isIdempotentGet(init: CanopyCloudRequestInit): boolean {
   );
 }
 
+/**
+ * A transport failure or server-side outage rather than an authoritative
+ * rejection. Unvalidated HTTP failures count as transient because gateways
+ * and captive portals can synthesize them.
+ */
 export function isTransientCanopyCloudFailure(error: unknown): boolean {
   if (!(error instanceof CanopyCloudClientError)) return false;
   if (error.code === 'network-error' || error.code === 'invalid-response')
@@ -488,6 +585,7 @@ function waitForCloudReadRetry(
         'network-error',
         `${CLOUD_DISPLAY_NAME} request cancelled.`,
       );
+      // Only reads wait to retry, so the cancelled request changed nothing.
       cancelled.failedRead = true;
       reject(cancelled);
     };
@@ -533,15 +631,22 @@ async function withBoundedCloudReadRetry<T>(options: {
   throw new Error('Cloud read retry loop ended unexpectedly.');
 }
 
+/**
+ * CAN-9628, rule R-B: a cloud read a dialog waits on, such as the Share
+ * dialog's teams, organizations and share state. Each attempt times out at
+ * 4 seconds, and the signal this passes ends the whole read at 8 seconds,
+ * its retry and any Retry-After wait included (an aborted signal stops the
+ * read retries above), so a hanging cloud leaves the dialog in time to show
+ * its error with Try again. Reads only: writes, and the reads that decide a
+ * write, keep this client's own bounds.
+ */
 export async function withDialogReadBound<T>(
   read: (bound: {
     readonly timeoutMs: number;
     readonly signal: AbortSignal;
-    readonly deadlineAt: number;
   }) => Promise<T>,
 ): Promise<T> {
   const deadline = new AbortController();
-  const deadlineAt = Date.now() + DIALOG_READ_DEADLINE_MS;
   const timer = setTimeout(() => {
     deadline.abort();
   }, DIALOG_READ_DEADLINE_MS);
@@ -549,15 +654,19 @@ export async function withDialogReadBound<T>(
     return await read({
       timeoutMs: DIALOG_READ_ATTEMPT_TIMEOUT_MS,
       signal: deadline.signal,
-      deadlineAt,
     });
   } finally {
     clearTimeout(timer);
   }
 }
 
+/** Sign-out relay revocations still in flight (CAN-7468). */
 const pendingSignOutRevocations = new Set<Promise<void>>();
 
+/**
+ * Tracks sign-out's relay revocation until it settles, so a relay token
+ * minted meanwhile isn't stamped before its cutoff. Never rejects.
+ */
 export function trackSignOutRevocation(
   revocation: Promise<void>,
 ): Promise<void> {
@@ -570,6 +679,10 @@ export function trackSignOutRevocation(
   return settled;
 }
 
+/**
+ * Mints this computer's relay token, after any sign-out revocation still in
+ * flight (bounded by its request timeout). Callers hold no lock.
+ */
 export async function requestDeviceRelayToken(body: string): Promise<unknown> {
   await Promise.all([...pendingSignOutRevocations]);
   return requestCanopyCloudJson<unknown>('/api/v1/device-relay/token', {
@@ -630,23 +743,45 @@ export async function requestCanopyCloudJson<T>(
   });
 }
 
+/** A bounded, unparsed answer from {@link requestCanopyCloudRaw}. */
 export interface CanopyCloudRawResponse {
   readonly status: number;
   readonly contentType: string | null;
+  /**
+   * The body as UTF-8 text, or null when it exceeded `maxResponseBytes` or
+   * the request asked for `responseAs: 'bytes'`.
+   */
   readonly text: string | null;
+  /**
+   * The same body as bytes (an artifact poster, CAN-8231); absent when it
+   * exceeded `maxResponseBytes`.
+   */
   readonly bytes?: Uint8Array;
+  /** The response headers. */
   readonly headers?: Headers;
 }
 
+/**
+ * One authenticated request whose status and body the caller interprets
+ * itself (shared artifacts, CAN-8018): a non-OK status is returned, not
+ * thrown, so a protocol error payload keeps its kind and code. Never retried
+ * and never redirected (`redirect: 'error'`), so the desktop key reaches only
+ * the configured cloud origin. Transport failures and timeouts throw
+ * `network-error`. The body is read up to `maxResponseBytes`; with
+ * `responseAs: 'bytes'` it is never decoded to text (a binary body,
+ * CAN-8238).
+ */
 export async function requestCanopyCloudRaw(
   pathname: string,
   init: {
     readonly method: 'GET' | 'POST' | 'PUT';
     readonly headers: Readonly<Record<string, string>>;
+    /** Absent for a `GET`. */
     readonly body?: string | Uint8Array<ArrayBuffer>;
     readonly timeoutMs: number;
     readonly maxResponseBytes: number;
     readonly credentialContext: CanopyCloudCredentialContext;
+    /** `bytes`: answer the body as bytes only, with `text` null. */
     readonly responseAs?: 'bytes';
   },
 ): Promise<CanopyCloudRawResponse> {
@@ -704,6 +839,7 @@ export async function requestCanopyCloudRaw(
       contentType: response.headers.get('content-type'),
       headers: response.headers,
       text: init.responseAs === 'bytes' ? null : body.toString('utf8'),
+      // A Buffer already is a Uint8Array; no second copy.
       bytes: body,
     };
   } catch (error) {
@@ -714,6 +850,7 @@ export async function requestCanopyCloudRaw(
   }
 }
 
+/** Ensure the caller's organization-local default Chats definition. */
 export async function ensureOrgDefaultChats(
   request: EnsureOrgDefaultChatsRequest,
 ): Promise<EnsureOrgDefaultChatsResponse> {
@@ -733,6 +870,7 @@ export type CreateMemberOrgProjectResult =
         | 'member-project-exists';
     };
 
+/** Create a member-owned organization project. POSTs are never retried. */
 export async function createMemberOrgProject(
   request: CreateMemberOrgProjectRequest,
   credentialContext?: CanopyCloudCredentialContext,
@@ -770,10 +908,16 @@ export async function createMemberOrgProject(
   }
 }
 
+/** Outcome of a conditional GET: a fresh body with its ETag, or unchanged. */
 export type CanopyCloudConditionalResult<T> =
   | { status: 'fresh'; body: T; etag: string | null }
   | { status: 'not-modified' };
 
+/**
+ * `GET` with `If-None-Match` (CAN-2955). A 304 answers `not-modified` instead
+ * of throwing, so a cached catalog can be kept without re-downloading it;
+ * every other non-2xx maps to the usual {@link CanopyCloudClientError}.
+ */
 export async function requestCanopyCloudJsonConditional<T>(
   pathname: string,
   options: {
@@ -826,6 +970,59 @@ export async function requestCanopyCloudJsonConditional<T>(
       }
     },
   });
+}
+
+export async function requestCanopyCloudMultipartJson<T>(
+  pathname: string,
+  options: {
+    formData: FormData;
+    timeoutMs?: number;
+    credentials?: CanopyCloudCredentialContext;
+  },
+): Promise<T> {
+  const { baseUrl, apiKey } =
+    options.credentials ?? (await resolveCloudCredentials());
+  const url = buildCloudPath(baseUrl, pathname);
+
+  let handle: Awaited<ReturnType<typeof fetchCanopyCloud>> | null = null;
+  try {
+    handle = await fetchCanopyCloud(url, {
+      method: 'POST',
+      body: options.formData,
+      timeoutMs: options.timeoutMs,
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+    });
+    const response = handle.response;
+    if (!response.ok) {
+      throw await httpErrorFromResponse(response);
+    }
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- The transport helper preserves the typed response contract used by Cloud resource clients.
+      return await response.json();
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      throw new CanopyCloudClientError(
+        'invalid-response',
+        `${CLOUD_DISPLAY_NAME} returned invalid JSON.`,
+        response.status,
+      );
+    }
+  } catch (error) {
+    if (error instanceof CanopyCloudClientError) throw error;
+    throw new CanopyCloudClientError(
+      'network-error',
+      isAbortError(error)
+        ? `${CLOUD_DISPLAY_NAME} request timed out.`
+        : error instanceof Error
+          ? error.message
+          : `Failed to reach ${CLOUD_DISPLAY_NAME}.`,
+    );
+  } finally {
+    handle?.cleanup();
+  }
 }
 
 export async function requestCanopyCloudBinary(
@@ -955,6 +1152,13 @@ export async function requestCanopyCloudPublicBinary(
   });
 }
 
+/**
+ * Open a long-lived authenticated stream (e.g. SSE) to Canopy Cloud. Unlike the
+ * JSON helpers this applies NO request timeout — the caller owns the connection
+ * lifetime via `signal`, so a persistent stream is never torn down after the
+ * short JSON timeout. Returns the raw `Response`; the caller reads
+ * `response.body`.
+ */
 export async function openCanopyCloudStream(
   pathname: string,
   init: { signal: AbortSignal; headers?: Record<string, string> },
@@ -1028,6 +1232,11 @@ export async function requestCanopyCloudNoContent(
   }
 }
 
+/**
+ * Asks the web app to close and refuse one of the account's devices' relay
+ * tokens (CAN-7468). Each call is one revocation; a retry of it would carry
+ * the same idempotency key.
+ */
 export async function revokeDeviceRelayAccess(
   apiKey: string,
   deviceId: string,
@@ -1065,6 +1274,10 @@ export async function revokeDeviceRelayAccess(
   }
 }
 
+/**
+ * Revokes this desktop's OAuth key. With `relayDeviceId`, the web app
+ * revokes that relay device in the same step (CAN-7468).
+ */
 export async function revokeCurrentOAuthDesktopKey(
   apiKey: string,
   relayDeviceId: string | null = null,
@@ -1117,6 +1330,7 @@ export async function assertCanopyCloudCapability(
   await checkCapability(capability, credentialContext, !credentials, signal);
 }
 
+/** A read using one account for capability discovery and the request itself. */
 export async function resolveCanopyCloudCredentialContextWithCapability(
   capability: string,
 ): Promise<CanopyCloudCredentialContext> {

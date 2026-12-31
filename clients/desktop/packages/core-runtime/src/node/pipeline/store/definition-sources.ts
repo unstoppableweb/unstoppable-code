@@ -21,10 +21,19 @@ import type {
   StoredPipelineWriteOptions,
 } from './definitions-store';
 
+/*
+ * The definitions store's source port and writer (CAN-5092), over a store
+ * instance: Electron main and the CLI pass the execution-engine binding,
+ * the daemon a store over its own data root.
+ */
+
 export interface StoredPipelineDefinitionPortOptions {
+  /** A user definition's saved local owner; `null` when it has none. */
   owner?(definitionId: string): string | null;
   prepare?: StoredPipelineWriteOptions['prepare'];
+  /** Host-only finalizer for the current write invocation. */
   finalize?: StoredPipelineWriteOptions['finalize'];
+  /** Optional atomic commit marker for keyed saves (CAN-8244 phase 01h3). */
   commitMarker?: StoredPipelineWriteOptions['commitMarker'];
 }
 
@@ -33,6 +42,12 @@ function isoTimestamp(value: string | undefined): string | null {
   return Number.isFinite(time) ? new Date(time).toISOString() : null;
 }
 
+/**
+ * A user copy's install date (CAN-5239), read by the rule the Remote Control
+ * rows use. Unknown (null) is a stored value that is not a valid instant, and
+ * an instant whose year the core contract's timestamp cannot carry (outside
+ * 0000 to 9999): passing that one on would fail the whole list.
+ */
 function installedTimestamp(value: string | undefined): string | null {
   const installedAt = normalizeInstalledAt(value);
   return installedAt !== undefined && /^\d{4}-/.test(installedAt)
@@ -72,6 +87,10 @@ function storedSource(info: PipelineInfo): 'user' | 'bundled' | null {
     : null;
 }
 
+/**
+ * The bundled and user definitions of the local pipeline store. The store
+ * stays their reader and writer; core resolves and validates through this.
+ */
 export function createStoredPipelineDefinitionPort(
   store: PipelineDefinitionStore,
   options: StoredPipelineDefinitionPortOptions = {},
@@ -120,6 +139,10 @@ export function createStoredPipelineDefinitionPort(
   };
 }
 
+/**
+ * The stored revision of a user definition, refusing a bundled or unknown
+ * id and a stale expected revision with the store's messages.
+ */
 function storedRevision(
   store: PipelineDefinitionStore,
   definitionId: string,
@@ -152,6 +175,8 @@ function asError(error: unknown): Error {
 function refusalError(
   result: Extract<StoredPipelineWriteResult<unknown>, { ok: false }>,
 ): Error {
+  // Another owner keeps the definitions now, or its record can't be read
+  // (CAN-7690): the details name the owner, so a client can say who.
   if (result.reason === 'owner_moved')
     return new PipelineDefinitionSourceError(
       'core.pipeline.targetUnavailable',
@@ -159,6 +184,8 @@ function refusalError(
       undefined,
       { namespaceId: 'pipeline_definitions', owner: result.owner ?? null },
     );
+  // A create id another definition holds is a conflict to refresh, not a
+  // source to retry.
   const code =
     result.reason === 'revision_conflict' || result.reason === 'exists'
       ? 'core.pipeline.revisionConflict'
@@ -170,6 +197,10 @@ function refusalError(
   return new PipelineDefinitionSourceError(code, result.message, result);
 }
 
+/**
+ * The stored bytes of a copy's package-installed source (CAN-7590), only
+ * while they hash to the pin the owner answered for that source.
+ */
 function pinnedSourceText(
   store: PipelineDefinitionStore,
   sourceId: string,
@@ -198,12 +229,14 @@ function sha256(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
+/** The document the store keeps for `text`, without a read-only marker. */
 function storedDocument(text: string): Pipeline {
   const pipeline = { ...parsePipelineText(text) };
   delete pipeline.readonly;
   return pipeline;
 }
 
+/** The store's writer, which always keeps share links. */
 export type StoredPipelineDefinitionWriter = PipelineDefinitionWritePort &
   Required<
     Pick<
@@ -215,6 +248,11 @@ export type StoredPipelineDefinitionWriter = PipelineDefinitionWritePort &
     >
   >;
 
+/**
+ * Writes the user definitions of the local pipeline store, which stays their
+ * writer. Each expected revision is checked under the cross-process writer
+ * lock against the fresh index before the write.
+ */
 export function createStoredPipelineDefinitionWriter(
   store: PipelineDefinitionStore,
   options: StoredPipelineDefinitionPortOptions = {},
@@ -222,6 +260,8 @@ export function createStoredPipelineDefinitionWriter(
   return {
     upsert: (write): Promise<PipelineDefinitionSourceDocument> => {
       try {
+        // Read the owner before saving, so a failure here writes nothing.
+        // A new definition has none until its caller records it.
         let owner: string | null = null;
         if (write.definitionId !== null) {
           storedRevision(
@@ -257,6 +297,8 @@ export function createStoredPipelineDefinitionWriter(
           },
         );
         if (!saved.ok) throw refusalError(saved);
+        // The save committed: answer from its entry and the bytes written,
+        // so nothing after it can fail the request.
         return Promise.resolve({
           ...storedEntry(saved.value, 'user', options, () => owner),
           format: 'yaml',
@@ -268,9 +310,12 @@ export function createStoredPipelineDefinitionWriter(
     },
     copy: (copy, context): Promise<PipelineDefinitionSourceDocument> => {
       try {
+        // A package-installed source's copy holds the source's own bytes,
+        // the ones its install record pins, checked before they commit.
         const text = context.pinned
           ? pinnedSourceText(store, copy.origin.definitionId, context.pinned)
           : copy.text;
+        // A stored copy keeps the curated catalog entry its source came from.
         const curatedOrigin =
           copy.origin.source === 'user' || copy.origin.source === 'bundled'
             ? store
@@ -314,6 +359,8 @@ export function createStoredPipelineDefinitionWriter(
         return Promise.reject(asError(error));
       }
     },
+    // A resent copy whose record pins other bytes than it holds is given
+    // the pinned bytes, refused if it was edited since it was matched.
     finishCopy: (copy, context): Promise<void> => {
       try {
         const { pinned } = context;
@@ -360,6 +407,7 @@ export function createStoredPipelineDefinitionWriter(
       try {
         const stored = store.readStoredPipelineRevision(definitionId);
         if (stored?.source === 'user') return Promise.resolve(stored.revision);
+        // An index that can't be read is not one without the definition.
         const status = store.readStoredPipelineIndexStatus();
         if (status === 'unreadable' || status === 'newer')
           throw refusalError({
@@ -391,6 +439,7 @@ export function createStoredPipelineDefinitionWriter(
           contentSha256,
         );
         if (removed.ok) return Promise.resolve(removed.value.removed);
+        // Changed bytes, a listed copy or a damaged list: never removed.
         if (removed.reason === 'invalid')
           throw new PipelineDefinitionSourceError(
             'core.pipeline.revisionConflict',
@@ -405,6 +454,8 @@ export function createStoredPipelineDefinitionWriter(
     setRemoteLink: (definitionId, remote): Promise<void> => {
       try {
         storedRevision(store, definitionId, null, 'link');
+        // A link is never replaced by an older one, so a resend whose replay
+        // receipt was lost can't put back a link a later share replaced.
         const linked = store.setStoredPipelineRemoteLink(definitionId, remote);
         if (!linked.ok) throw refusalError(linked);
         return Promise.resolve();

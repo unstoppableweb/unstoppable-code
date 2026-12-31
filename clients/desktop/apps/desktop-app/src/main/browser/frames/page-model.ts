@@ -43,16 +43,26 @@ import { readMissingLayoutStyles } from './page-model-styles';
 
 export type {
   BrowserPageModel,
+  FrameCoverage,
+  PageModelAccessibilityNode,
   PageModelCacheKey,
   PageModelDeps,
   PageModelFrame,
+  PageModelListenerResult,
+  PageModelNode,
   PageModelStyleRead,
 } from './model-types';
 
 const MAX_FRAMES = 100;
 const MAX_FRAME_DEPTH = 5;
+/** An out-of-process frame is walked only if this much of it is visible. */
 const MIN_VISIBLE_FRAME_EDGE = 10;
 const MODEL_CACHE_TTL_MS = 500;
+/**
+ * Builds per request when the page changes underneath: one retry, then the
+ * last model is used uncached, so a continuously mutating page costs at most
+ * two builds.
+ */
 export const MAX_CONSISTENT_BUILD_ATTEMPTS = 2;
 
 interface FrameCandidate {
@@ -76,11 +86,27 @@ function sameKey(first: PageModelCacheKey, second: PageModelCacheKey): boolean {
   );
 }
 
+/**
+ * A built model and, for the same capture, the model with every form
+ * control treated as secret.
+ */
 export interface PageModelBuild {
   model: BrowserPageModel;
+  /**
+   * Re-assembles the same capture with every input, textarea and select
+   * secret, so the one secret predicate and its propagation withhold every
+   * form value (attributes, text, markup). No CDP request is sent.
+   */
   withheld(): BrowserPageModel;
 }
 
+/**
+ * Builds until the revision observed when a build starts still holds when it
+ * completes. A page that keeps changing gets the last capture after
+ * `maxAttempts`, flagged as not consistent so it is not cached, and
+ * re-assembled with every form control secret: its structure and values may
+ * come from different instants.
+ */
 export async function buildConsistentModel(
   currentKey: () => PageModelCacheKey,
   build: () => Promise<PageModelBuild>,
@@ -113,6 +139,12 @@ interface PendingBuild {
   promise: Promise<BrowserPageModel>;
 }
 
+/**
+ * Caches one model for 500 ms per revision key. The key is compared when a
+ * build completes (not only when it starts), so a DOM change during a build
+ * discards it; retries are capped so a continuously mutating page still gets
+ * a model, which is then returned without being cached.
+ */
 export class PageModelCache {
   private cache: CacheEntry | undefined;
 
@@ -125,6 +157,7 @@ export class PageModelCache {
     private readonly maxAttempts: number = MAX_CONSISTENT_BUILD_ATTEMPTS,
   ) {}
 
+  /** Host diagnostics distinguish a real cache hit from a coalesced build. */
   public hasFresh(key: PageModelCacheKey): boolean {
     return (
       this.cache !== undefined &&
@@ -156,6 +189,7 @@ export class PageModelCache {
     return promise;
   }
 
+  /** Discards the cached model and any in-flight build's result. */
   public invalidate(): void {
     this.generation += 1;
     this.cache = undefined;
@@ -263,6 +297,7 @@ function coverageFor(
   };
 }
 
+/** Child frames by depth, within the 5-level and 100-frame limits. */
 function buildCandidateList(
   registeredFrames: RegisteredFrame[],
   root: RegisteredFrame,
@@ -293,6 +328,7 @@ function buildCandidateList(
   return { candidates: admitted, omitted };
 }
 
+/** The `#document` node containing a node, crossing shadow roots. */
 function documentOf(node: DomTreeNode): DomTreeNode | undefined {
   let current: DomTreeNode | undefined = node;
   while (current && current.nodeType !== 9) current = current.parent;
@@ -304,12 +340,19 @@ function parsePixels(value: string | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+/** The owner's on-screen geometry and the child frame's mapping. */
 interface OwnerGeometry {
+  /** Content box in top-level viewport coordinates. */
   content: BrowserRectangle;
   scaleX: number;
   scaleY: number;
 }
 
+/**
+ * The owner's border box in its own document's viewport, from the DOM
+ * snapshot: the bounding box after its own and its ancestors' CSS
+ * transforms within that document. Undefined without a layout box.
+ */
 function ownerBorderBox(
   parent: FrameContext,
   owner: DomTreeNode,
@@ -326,6 +369,11 @@ function ownerBorderBox(
   );
 }
 
+/**
+ * Maps an axis-aligned owner: its scale is the transformed border box over
+ * its untransformed size, and its content box starts `clientLeft` plus the
+ * left/top padding (both untransformed, so scaled) inside the border box.
+ */
 function ownerGeometry(
   parent: FrameContext,
   owner: DomTreeNode,
@@ -365,6 +413,7 @@ function ownerGeometry(
   };
 }
 
+/** `DOM.getBoxModel` for an owner in its parent's session, one retry. */
 async function ownerBoxModel(
   deps: PageModelDeps,
   parent: FrameContext,
@@ -488,6 +537,8 @@ async function resolveOwner(
     candidate.registered.sessionId !== parent.registered.sessionId;
   const border = ownerBorderBox(parent, owner);
   if (!border) {
+    // No layout box: nothing of the frame is on screen. A same-process
+    // frame is still modeled, at the owner's origin.
     if (outOfProcess) return { candidate, reason: 'owner_not_visible' };
     return {
       candidate,
@@ -500,6 +551,9 @@ async function resolveOwner(
       },
     };
   }
+  // The 10 px rule applies to the on-screen size. The bounding box already
+  // includes the owner's transforms, so hidden or tiny owners need no
+  // geometry request.
   if (
     outOfProcess &&
     (ownerOrAncestorHidden(parent, owner) ||
@@ -519,6 +573,11 @@ async function resolveOwner(
   return { candidate, parent, owner, geometry };
 }
 
+/**
+ * Reports, once per session, documents and frame owners whose frame the
+ * registry does not know. Registered frames are already covered as included
+ * or omitted.
+ */
 function unmatchedCoverage(
   captures: SessionCapture[],
   registeredIds: Set<string>,
@@ -566,6 +625,20 @@ function snapshotDocumentFor(
   );
 }
 
+/**
+ * Builds the page model from CDP. Structure comes from the pierced
+ * `DOM.getDocument` of each session; the DOM snapshot is only a lookup for
+ * layout, styles and live values. Out-of-process frames are captured only
+ * after their owner is found visible, level by level.
+ */
+export async function buildPageModel(
+  deps: PageModelDeps,
+  options: { accessibility?: boolean; listeners?: boolean } = {},
+): Promise<BrowserPageModel> {
+  return (await buildPageModelWithFallback(deps, options)).model;
+}
+
+/** `buildPageModel`, plus the withheld re-assembly of the same capture. */
 export async function buildPageModelWithFallback(
   deps: PageModelDeps,
   options: { accessibility?: boolean; listeners?: boolean } = {},
@@ -650,11 +723,13 @@ export async function buildPageModelWithFallback(
     const atDepth = candidates.filter((candidate) => candidate.depth === depth);
     if (atDepth.length === 0) continue;
     const resolutions = await Promise.all(
-      atDepth.map((candidate): Promise<OwnerResolution> =>
-        candidate.registered.parentId !== undefined &&
-        transformedFrameIds.has(candidate.registered.parentId)
-          ? Promise.resolve({ candidate, reason: 'owner_transformed' })
-          : resolveOwner(deps, candidate, contexts, viewport),
+      atDepth.map(
+        (candidate): Promise<OwnerResolution> =>
+          // A frame inside a transformed owner is omitted with it.
+          candidate.registered.parentId !== undefined &&
+          transformedFrameIds.has(candidate.registered.parentId)
+            ? Promise.resolve({ candidate, reason: 'owner_transformed' })
+            : resolveOwner(deps, candidate, contexts, viewport),
       ),
     );
     for (const resolution of resolutions) {
@@ -820,6 +895,7 @@ export async function buildPageModelWithFallback(
         allControlsSecret: true,
       });
       const withheldAt = deps.now();
+      // The optional stages are not re-run: their names could carry values.
       return {
         ...model,
         nodes: withheldAssembly.nodes,

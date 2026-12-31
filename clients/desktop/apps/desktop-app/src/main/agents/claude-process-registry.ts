@@ -16,6 +16,19 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/*
+ * Electron main's PID records for the Claude CLIs and Codex app-servers it
+ * spawns (CAN-9909) live on core-daemon, the files' single writer. Main lists
+ * its previous run's records and replaces its own slice with typed records;
+ * it never opens the files. The execution engine's registries keep their
+ * text store, so this adapter reads and writes their version 1 text locally.
+ *
+ * Unavailable daemon: the read rejects, so the registry treats the previous
+ * run as empty and reaps nothing; a write fails and the next registration
+ * writes the newest set. There is no direct-file fallback.
+ */
+
+/** Every desktop platform routes; nothing here is POSIX-only. */
 export const DAEMON_PROCESS_PIDS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -27,6 +40,11 @@ export const DAEMON_PROCESS_PIDS_PLATFORMS: Readonly<
 export type DaemonProcessPidRegistry =
   CoreAgentProcessPidsReplaceParams['registry'];
 
+/**
+ * Bounds each call, launch included, so a stalled daemon never holds startup
+ * recovery for long; a cold daemon start fits inside it, so the startup reap
+ * still runs.
+ */
 export const DAEMON_PROCESS_PIDS_CALL_TIMEOUT_MS = 30_000;
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -47,6 +65,11 @@ export function selectDaemonProcessPids(
   );
 }
 
+/**
+ * One owner for every PID call: the connection service reuses a caller's
+ * session only for the same owner signal and closes it for another, so a
+ * per-call owner would cancel the other registry's call in flight.
+ */
 const owner = new AbortController();
 
 function withinCallBound<T>(
@@ -91,6 +114,7 @@ async function onDaemon<T>(
     interfaceKind: 'desktop',
     grants: [CORE_AGENT_PROCESS_PIDS_GRANTS.host],
   };
+  // The bound applies to this call alone, never to the shared session.
   const signal = AbortSignal.any([
     owner.signal,
     AbortSignal.timeout(DAEMON_PROCESS_PIDS_CALL_TIMEOUT_MS),
@@ -102,6 +126,7 @@ async function onDaemon<T>(
   return run(client, signal);
 }
 
+/** The registries' version 1 text for main's slice. */
 export function processPidText(result: CoreAgentProcessPidsListResult): string {
   return JSON.stringify(
     result.registry === 'claude_cli'
@@ -110,6 +135,10 @@ export function processPidText(result: CoreAgentProcessPidsListResult): string {
   );
 }
 
+/**
+ * The typed records in a registry's version 1 text. The registries write
+ * only valid records; anything else is refused here, before any send.
+ */
 export function processPidReplaceParams(
   registry: DaemonProcessPidRegistry,
   text: string,
@@ -134,6 +163,11 @@ function listPrevious(
   );
 }
 
+/**
+ * Adds the previous run's records this run could not reap to a replacement,
+ * this run's own records first; a PID this run recorded again keeps its new
+ * record. The bound is the protocol's.
+ */
 function withCarried(
   params: CoreAgentProcessPidsReplaceParams,
   carried: CoreAgentProcessPidsListResult,
@@ -164,11 +198,31 @@ function withCarried(
   return params;
 }
 
+/**
+ * A registry store over core-daemon's `core.agent.processPids.*`.
+ *
+ * The registry reads the previous run once, reaps it and then replaces the
+ * slice with this run's processes. A replacement can come first (a process
+ * registered before or during that lookup) or after a failed lookup, which
+ * reaps nothing: those records were never reaped and must survive. So a
+ * replacement waits for the lookup in flight, then, unless the registry's
+ * lookup succeeded, lists the previous run itself and sends nothing if it
+ * cannot; once listed, every replacement of this run keeps those records for
+ * the next start's reap.
+ */
 export function daemonProcessPidStore(registry: DaemonProcessPidRegistry): {
   read(): Promise<string>;
   write(text: string): Promise<void>;
 } {
+  /**
+   * The previous run as far as this store knows it: `null` until a lookup
+   * succeeds (before the first lookup, or after a failed one); `undefined`
+   * once the registry's own lookup succeeded, since it reaps and rewrites;
+   * a list once a replacement had to recover it, carried into every
+   * replacement of this run.
+   */
   let carried: CoreAgentProcessPidsListResult | null | undefined = null;
+  /** The registry's own lookup while it is in flight. */
   let lookup: Promise<unknown> | undefined;
   return {
     read: () => {
@@ -186,6 +240,8 @@ export function daemonProcessPidStore(registry: DaemonProcessPidRegistry): {
     },
     write: async (text) => {
       let params = processPidReplaceParams(registry, text);
+      // A replacement never runs ahead of the lookup in flight: until the
+      // previous run is known it is listed here, or nothing is sent.
       await lookup;
       if (carried === null) carried = await listPrevious(registry);
       if (carried) params = withCarried(params, carried);

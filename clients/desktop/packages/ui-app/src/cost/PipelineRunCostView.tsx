@@ -69,6 +69,8 @@ function stepMetadata(step: PipelineRunStepCost): string {
   if (step.attemptCount > 1) {
     parts.push(plural(step.attemptCount, 'attempt', 'attempts'));
   }
+  // How the step was paid: a step resumed on AI Credits after a limit pause
+  // reads "Subscription, AI Credits".
   const bases = costBillingBasesUsed(step.totals);
   if (bases.length > 0) {
     parts.push(bases.map((basis) => COST_BILLING_LABELS[basis]).join(', '));
@@ -76,6 +78,11 @@ function stepMetadata(step: PipelineRunStepCost): string {
   return parts.join(' · ');
 }
 
+/**
+ * A cost row with its bar: the label over its details and the bar, the
+ * amount at the end. A `ListRow` when the host can open what it costs, a
+ * `ListRowStatic` otherwise, so both read as the same row.
+ */
 function CostBarRow({
   label,
   metadata,
@@ -161,6 +168,8 @@ function StepCostRow({
       scale={costBarScale(total, maxTotal)}
     />
   );
+  // Account names stay out of the accessible name: session replay records
+  // attributes, and the visible names are blocked from it.
   const accountsLabel =
     proxyAccounts.length === 0
       ? undefined
@@ -367,6 +376,7 @@ function PipelineRunCostContent({
   readonly now?: number;
 }): JSX.Element {
   const currency = useCostCurrency();
+  // A nested run's steps are represented by its child run row.
   const runSteps = view.steps.filter(
     (step) => step.executionId === view.run.executionId,
   );
@@ -491,6 +501,7 @@ export interface PipelineRunCostViewProps {
   readonly now?: number;
 }
 
+/** A cost details view for an agent-bearing pipeline run. */
 export function PipelineRunCostView(
   props: PipelineRunCostViewProps,
 ): JSX.Element {

@@ -23,10 +23,18 @@ export interface StoredKeysConformanceOptions<
   T extends object,
   K extends string,
 > {
+  /** The domain codec the wrapper composes, desktop or daemon. */
   readonly inner: PreferencesCodec<T>;
   readonly keys: readonly K[];
+  /** A value for every key, as an older build stored them. */
   readonly storedValues: Readonly<Record<string, unknown>>;
+  /** A patch of one key outside `keys` that the inner codec accepts. */
   readonly unrelatedPatch: Partial<T>;
+  /**
+   * The format conversion a later owner ships (CAN-5722): the stored
+   * preferences record in, the record it writes out. Without one the case
+   * checks a re-save through the wrapped codec.
+   */
   readonly convertFormat?: (
     stored: Record<string, unknown>,
   ) => Record<string, unknown> | Promise<Record<string, unknown>>;
@@ -79,6 +87,7 @@ function toRecord(value: object): Record<string, unknown> {
 const missing = (): Error =>
   Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
 
+/** An in-memory document: the slots and backups, nothing else. */
 class MemoryDocument implements PreferencesDocument {
   readonly slots = new Map<PreferencesDocumentSlot, string>();
   readonly backups = new Map<string, string>();
@@ -129,6 +138,12 @@ const CONTEXT: PreferencesMergeContext = {
   migrationTimestamp: () => '2026-11-25T00:00:00.000Z',
 };
 
+/**
+ * The stored-keys contract a domain codec must keep once wrapped with
+ * `preserveStoredKeys` (CAN-4472): every read, write, recovery and format
+ * conversion keeps the stored copy of `keys` exactly and never adds one.
+ * Run it over each inner codec; the daemon's port runs it over its own.
+ */
 export function runStoredKeysConformance<T extends object, K extends string>(
   api: StoredKeysConformanceTestApi,
   name: string,
@@ -137,6 +152,7 @@ export function runStoredKeysConformance<T extends object, K extends string>(
   const { keys, storedValues } = options;
   const codec = preserveStoredKeys(options.inner, keys);
   type Stored = WithStoredKeys<T, K>;
+  /** Every key with a value no stored document holds. */
   const changed = (): Partial<Stored> => {
     const patch: Partial<Stored> = {};
     for (const key of keys) Reflect.set(patch, key, `changed-${key}`);
@@ -230,6 +246,7 @@ export function runStoredKeysConformance<T extends object, K extends string>(
         await repository.flush();
         sameKeys(document.storedPreferences(), storedValues, keys, 'stamp');
 
+        // A damaged primary recovers from last-good with the copy intact.
         document.slots.set('primary', '{ not json');
         const recovered = open(document);
         sameKeys(

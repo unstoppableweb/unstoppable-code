@@ -90,12 +90,14 @@ export async function resolveBackgroundWorkspaceTarget(
       throw new Error(backgroundExecutionDeniedMessage('unknown-provenance'));
     workspaceId = resolveCoworkWorkspaceId(worktreeId);
   }
+  // Defer the heavy workspace persistence/Portal/script-runner graph until authorization.
   const { readWorkspaceConfigDetailed } =
     await import('../lib/workspace-persistence');
   const read = await readWorkspaceConfigDetailed(workspaceId);
   return projectBackgroundWorkspaceTarget(read);
 }
 
+/** Read owner authority, never a renderer selection or a default on failed reads. */
 export async function resolveBackgroundWorkspaceContext(
   projectId: string,
   worktreeId?: string,
@@ -104,6 +106,7 @@ export async function resolveBackgroundWorkspaceContext(
   return serializeWorkspaceContext(target.workspaceOwner);
 }
 
+/** Resolve current provenance while authorizing the exact persisted definition. */
 export function persistedPipelineContextResources(
   state: ExecutionState | null,
   lookup: typeof getStoredPipelineBySource,
@@ -198,15 +201,27 @@ export function persistedPipelineContextResources(
 }
 
 export interface BackgroundTargetContext {
+  /** The target may run in the invocation context. */
   matches: boolean;
   target: NonNullable<ResourceContextInput['target']>;
+  /** Where the target lives; the invocation context itself for App Advisor. */
   targetOwner: WorkspaceContext;
   ownershipTransferred: boolean;
 }
 
+/**
+ * Resolve a background destination's owner and whether it matches `context`.
+ * App Advisor has no workspace of its own, so it runs in whichever context
+ * invoked it; per-resource checks still apply against that context.
+ * Throws `WorkspaceTargetResolutionError` when the target can't be resolved.
+ */
 export async function resolveBackgroundTargetContext(
   destination: { projectId: string; worktreeId?: string },
   context: WorkspaceContext,
+  /**
+   * The destination's persisted owner, when the caller already read it with
+   * {@link resolveBackgroundWorkspaceTarget}; skips a second config read.
+   */
   workspaceTarget?: Pick<
     Awaited<ReturnType<typeof resolveBackgroundWorkspaceTarget>>,
     'workspaceOwner' | 'linkedPersonalCandidate' | 'ownershipTransferred'
@@ -266,6 +281,7 @@ export async function authorizeBackgroundExecution(
   );
 }
 
+/** Authorize the selected definitions and destination, never their run dependencies. */
 export function authorizeBackgroundRead(
   executionContext: string | undefined,
   resources: readonly PipelineContextResource[],
@@ -318,6 +334,7 @@ async function decideBackgroundAccess(
         return { allow: false, reason: 'context-mismatch' };
       target = resolved.target;
     }
+    // Defer the heavy local policy/observability graph until an organization-aware dispatch.
     const { getResourceContextPolicyService } =
       await import('./resource-context-policy-service');
     const decide = async (
@@ -371,6 +388,8 @@ async function decideBackgroundAccess(
       : [{ owner: undefined }];
     if (purpose === 'read') {
       for (const resource of definitions) {
+        // Installed automation receipts establish definition ownership;
+        // MCP, model, plugin, action and child checks belong only to a run.
         if (resource.childPipeline || resource.unsupportedTarget)
           return { allow: false, reason: 'unsupported-target' };
         const installedAutomation = resource.capabilities?.installedAutomation;
@@ -393,6 +412,7 @@ async function decideBackgroundAccess(
       authorizations,
     );
   } catch (error) {
+    // Defer the cloud client to the failure path it classifies.
     const { isTransientCanopyCloudFailure } =
       await import('../canopy-cloud/client');
     return isTransientCanopyCloudFailure(error)
@@ -401,6 +421,13 @@ async function decideBackgroundAccess(
   }
 }
 
+// Moved with the hook context rebind decision (W5c2).
+export { rebindHookExecutionContexts } from '../lib/worktree-record-decision-apply';
+
+/**
+ * The workspace destination an automation action runs against, if any. A
+ * pipeline with no project has none; its stored `workspaceId` is inert.
+ */
 export function automationActionDestination(
   action: AutomationAction,
 ): { projectId: string; worktreeId?: string } | null {
@@ -429,6 +456,10 @@ export function automationActionDestination(
   }
 }
 
+/**
+ * The workspace a background destination belongs to: Cowork sentinel ids
+ * resolve through the migration map, and App Advisor has none.
+ */
 export function backgroundDestinationWorkspaceId(destination: {
   projectId: string;
   worktreeId?: string;
@@ -441,6 +472,12 @@ export function backgroundDestinationWorkspaceId(destination: {
   return destination.projectId;
 }
 
+/**
+ * The ownership change to apply when an automation's run is refused because
+ * its target moved: only when the target records a transfer, the automation
+ * is still bound to the owner it moved from, and the signed-in account may
+ * run in the owner it moved to. Anything else stays a refusal.
+ */
 export async function resolveMovedTargetOwnershipChange(
   action: AutomationAction,
   executionContext: string | undefined,
@@ -463,6 +500,7 @@ export async function resolveMovedTargetOwnershipChange(
   return (await accountMayRunIn(change.to)) ? change : null;
 }
 
+/** Personal, or an organization the signed-in account belongs to. */
 export async function accountMayRunIn(
   context: WorkspaceContext,
 ): Promise<boolean> {
@@ -477,6 +515,14 @@ export async function accountMayRunIn(
     );
 }
 
+/**
+ * The context to bind an automation to when it is created on or turned on,
+ * from any surface (CAN-3598): `selectedContext` when its target runs there,
+ * otherwise the context that owns the target. App Advisor, a target that
+ * can't be resolved, or one in an organization the account isn't in keeps
+ * `selectedContext`, so the refusal and run-time checks still report it.
+ * `destination` is where the automation runs, as the run-time check resolves it.
+ */
 export async function automationBindingContext(
   destination: { projectId: string; worktreeId?: string },
   selectedContext: string,
@@ -494,8 +540,14 @@ export async function automationBindingContext(
   return serializeWorkspaceContext(resolved.targetOwner);
 }
 
+/** The target and contexts behind a refusal; `boundContext` is the context it was (or would be) bound to. */
 export type AutomationContextMismatch = BackgroundContextMismatchDetails;
 
+/**
+ * Names for an automation whose target sits outside `executionContext`, or
+ * `null` when it matches, targets App Advisor, or can't be resolved. A target
+ * that can't be resolved here is left to the run-time check.
+ */
 export async function describeAutomationContextMismatch(
   action: AutomationAction,
   executionContext: string | undefined,
@@ -519,13 +571,17 @@ export async function describeAutomationContextMismatch(
       : destination.projectId;
   let targetName = 'This project';
   try {
+    // Defer the sidebar persistence graph to the refusal path that needs a name.
     const { readWorkspaceIndexEntry } = await import('../lib/sidebar-items');
     const entry = await readWorkspaceIndexEntry(workspaceId);
     if (entry?.name.trim()) targetName = entry.name.trim();
-  } catch {}
+  } catch {
+    // Keep the generic name; the refusal itself doesn't depend on it.
+  }
   const { organizations } = getWorkspaceContextService().getState();
   return {
     targetName,
+    // "another organization" only reads right when both sides are organizations.
     targetContext: workspaceContextDisplayLabel(
       resolved.targetOwner,
       organizations,
@@ -540,6 +596,10 @@ export async function describeAutomationContextMismatch(
   };
 }
 
+/**
+ * Refusal copy for turning on or running an automation in `executionContext`
+ * (from {@link automationBindingContext}) when its target is elsewhere.
+ */
 export async function automationContextRefusal(
   action: AutomationAction,
   executionContext: string | undefined,
@@ -557,6 +617,11 @@ export async function automationContextRefusal(
     : null;
 }
 
+/**
+ * Whether an automation belongs in the selected context's lists. App Advisor
+ * shows everywhere; a target that can't be resolved stays visible rather than
+ * disappearing from every list.
+ */
 export async function automationTargetInContext(
   action: AutomationAction,
   context: WorkspaceContext,
@@ -570,6 +635,11 @@ export async function automationTargetInContext(
   }
 }
 
+/**
+ * Whether an automation belongs in `context`'s lists. A pipeline with no
+ * project is filed under its saved owner (absent reads as Personal), never
+ * by its inert `workspaceId` or the "show everywhere" App Advisor rule.
+ */
 export async function automationInContext(
   activity: Pick<ScheduledActivity, 'action' | 'executionContext'>,
   context: WorkspaceContext,
@@ -582,6 +652,10 @@ export async function automationInContext(
   return automationTargetInContext(activity.action, context);
 }
 
+/**
+ * Narrow an automations list to the selected context, matching the Automations
+ * page. Unchanged while org projects are off.
+ */
 export async function scopeAutomationsToSelectedContext(
   list: AutomationsListResponse,
 ): Promise<AutomationsListResponse> {
@@ -589,6 +663,7 @@ export async function scopeAutomationsToSelectedContext(
   const context =
     serialized === undefined ? null : parseWorkspaceContext(serialized);
   if (!context) return list;
+  // Resolve each destination once: many automations share a project.
   const verdicts = new Map<string, Promise<boolean>>();
   const keep = await Promise.all(
     list.activities.map((activity) => {

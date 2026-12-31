@@ -6,6 +6,11 @@ import {
   useStandaloneChatStore,
 } from '@/stores/standaloneChatStore';
 
+/**
+ * The name a Cowork entry's sidebar row shows: its rename, else its latest
+ * chat's label. Until the rows load, the given chat's own label stands in.
+ * Undefined when neither is known, so callers fall back to their own label.
+ */
 export function useCoworkEntryLabel(
   projectId: string | undefined,
   entryId: string | undefined,

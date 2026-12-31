@@ -23,14 +23,6 @@ import {
   RECORD_DECISION_JSON_SCHEMA,
 } from '../bots/decision-tool';
 import {
-  LIST_WORK_DESCRIPTION,
-  LIST_WORK_JSON_SCHEMA,
-  SUGGEST_DESCRIPTION,
-  SUGGEST_JSON_SCHEMA,
-  TRACK_WORK_DESCRIPTION,
-  TRACK_WORK_JSON_SCHEMA,
-} from '@canopy/agent-actions/tools/bot-work';
-import {
   SHOW_CAPABILITIES_DESCRIPTION,
   showCapabilitiesJsonSchema,
 } from '../canopy-tools/show-capabilities';
@@ -60,7 +52,6 @@ import {
   isAppAdvisorLedgerToolKey,
   isAppAdvisorBotChatToolKey,
   isAppAdvisorDecisionToolKey,
-  isAppAdvisorWorkToolKey,
   type AppAdvisorToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import {
@@ -71,7 +62,7 @@ import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/gene
 import { isClaudeWorkerToolExposed } from '../integration/claude-worker-tool-exposure';
 import { pipelineAgentActionToolDefinitions } from '../canopy-tools/pipeline-agent-actions';
 import { isRecord } from './integration-http';
-import { antigravityAppToolDeclaration } from '@canopy/desktop-shared/node/antigravity/app-tool-declarations';
+import { antigravityAppToolDeclaration } from '../antigravity/app-tool-declarations';
 import { hasInterfaceTool } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import { isPipelineEditorToolAdvertised } from '../pipeline-editor/tool-advertisement';
 import type { CanopyInjectedToolTextResult } from '../canopy-tools/core';
@@ -92,6 +83,7 @@ import {
   GET_CODE_GRAPH_CONTEXT_DESCRIPTION,
   GET_GIT_PREFERENCES_DESCRIPTION,
   GET_FILE_COMMENTS_DESCRIPTION,
+  GET_REVIEW_COMMENTS_DESCRIPTION,
   GET_IMPACT_RADIUS_DESCRIPTION,
   GET_REVIEW_CONTEXT_DESCRIPTION,
   GET_SCRIPT_OUTPUT_DESCRIPTION,
@@ -105,6 +97,7 @@ import {
   SHOW_FILES_DESCRIPTION,
   SHOW_VISUAL_DESCRIPTION,
   RESPOND_TO_FILE_COMMENT_DESCRIPTION,
+  RESPOND_TO_REVIEW_COMMENT_DESCRIPTION,
   REPORT_STRUCTURED_RESULT_DESCRIPTION,
   SEARCH_ACTIONS_DESCRIPTION,
   SEARCH_CODE_GRAPH_DESCRIPTION,
@@ -128,6 +121,7 @@ import {
   getFileCommentsJsonSchema,
   getImpactRadiusJsonSchema,
   getReviewContextJsonSchema,
+  getReviewCommentsJsonSchema,
   getScriptOutputJsonSchema,
   queryCodeGraphJsonSchema,
   readPipelineYamlJsonSchema,
@@ -141,6 +135,7 @@ import {
   previewVisualJsonSchema,
   PREVIEW_VISUAL_DESCRIPTION,
   respondToFileCommentJsonSchema,
+  respondToCommentJsonSchema,
   searchActionsJsonSchema,
   searchCodeGraphJsonSchema,
   searchWatchersJsonSchema,
@@ -224,6 +219,17 @@ import {
 } from '../pipeline-editor/definitions';
 import type { CanopyWorktreeSessionRoute } from './canopy-tool-router';
 
+/**
+ * Stable display name for the bespoke code-review reply tool (formerly shared
+ * with the retired plan-chat takeover).
+ */
+export const RESPOND_TO_COMMENT_TOOL_NAME = 'RespondToComment';
+/**
+ * Stable display name for the bespoke code-review read tool. Code-review
+ * sessions reuse `RespondToComment` (with a review-specific description) for
+ * the reply side.
+ */
+export const GET_REVIEW_COMMENTS_TOOL_NAME = 'GetReviewComments';
 export { REPORT_STRUCTURED_RESULT_TOOL_NAME };
 
 export interface CanopyRouteTool {
@@ -448,6 +454,7 @@ export function buildClaudeCanopyMcpTools(
       canonicalKey: key,
       name: CANOPY_INJECTED_TOOL_REGISTRY[key].displayName,
       description: definition.description,
+      // Cowork chats cannot start chats in new worktrees.
       inputSchema:
         key === 'dispatch_action' && COWORK_TOOL_SURFACES.has(surface)
           ? coworkDispatchActionJsonSchema
@@ -596,6 +603,7 @@ export const APP_ADVISOR_TERMINAL_TOOL_DEFINITIONS: Readonly<
     description: LOAD_DEFERRED_TOOLS_DESCRIPTION,
     inputSchema: loadDeferredToolsJsonSchema,
   },
+  // Listed only on a route whose session has Ledger tools.
   add_ledger_entry: {
     description: APP_ADVISOR_ADD_LEDGER_ENTRY_DESCRIPTION,
     inputSchema: addLedgerEntryJsonSchema,
@@ -608,6 +616,7 @@ export const APP_ADVISOR_TERMINAL_TOOL_DEFINITIONS: Readonly<
     description: APP_ADVISOR_UPDATE_LEDGER_ENTRY_DESCRIPTION,
     inputSchema: updateLedgerEntryJsonSchema,
   },
+  // Listed only on a Bot chat route whose session started with them.
   save_memory: {
     description: SAVE_BOT_CHAT_MEMORY_DESCRIPTION,
     inputSchema: SAVE_BOT_CHAT_MEMORY_JSON_SCHEMA,
@@ -620,29 +629,21 @@ export const APP_ADVISOR_TERMINAL_TOOL_DEFINITIONS: Readonly<
     description: READ_BOT_CHAT_MEMORY_DESCRIPTION,
     inputSchema: READ_BOT_CHAT_MEMORY_JSON_SCHEMA,
   },
+  // Listed only on a Bot chat route whose session started with the memory
+  // tools; refused while Bot modes are off (CAN-10157).
   run_approved_action: {
     description: RUN_APPROVED_ACTION_DESCRIPTION,
     inputSchema: runApprovedActionJsonSchema,
   },
+  // Listed only while the Bot modes switch is on (CAN-10170).
   run_check: {
     description: RUN_CHECK_DESCRIPTION,
     inputSchema: runCheckJsonSchema,
   },
+  // Listed only on a Bot chat route whose session started with it.
   record_decision: {
     description: RECORD_DECISION_DESCRIPTION,
     inputSchema: RECORD_DECISION_JSON_SCHEMA,
-  },
-  track_work: {
-    description: TRACK_WORK_DESCRIPTION,
-    inputSchema: TRACK_WORK_JSON_SCHEMA,
-  },
-  list_work: {
-    description: LIST_WORK_DESCRIPTION,
-    inputSchema: LIST_WORK_JSON_SCHEMA,
-  },
-  suggest: {
-    description: SUGGEST_DESCRIPTION,
-    inputSchema: SUGGEST_JSON_SCHEMA,
   },
 };
 
@@ -760,6 +761,7 @@ export const PIPELINE_EDITOR_UI_MCP_TOOLS =
     (tool) => tool.canonicalKey === 'ask_user_question',
   );
 
+/** The tool_use ID the bundled Claude CLI sends in a tools/call `_meta`. */
 export function getClaudeToolUseId(meta: unknown): string | undefined {
   const toolUseId = isRecord(meta) ? meta['claudecode/toolUseId'] : undefined;
   return typeof toolUseId === 'string' && toolUseId.length > 0
@@ -831,77 +833,7 @@ export function getClaudeCanopyToolsForSurface(
   }
 }
 
-export function appAdvisorRouteTools(
-  route: Pick<
-    CanopyWorktreeSessionRoute,
-    | 'interfaceTools'
-    | 'providerType'
-    | 'ledgerTools'
-    | 'appAdvisorMemoryTools'
-    | 'appAdvisorDecisionTool'
-    | 'appAdvisorWorkTools'
-  > & {
-    readonly appAdvisorRuntime?: Pick<
-      NonNullable<CanopyWorktreeSessionRoute['appAdvisorRuntime']>,
-      'startForkedAgent'
-    >;
-  },
-  advertiseDeferredLoaders: boolean,
-): typeof APP_ADVISOR_MAIN_MCP_TOOLS {
-  return APP_ADVISOR_MAIN_MCP_TOOLS.filter((tool) => {
-    const key = getClaudeTerminalAppAdvisorToolKey(tool.name);
-    if (
-      key === 'get_current_ui_state' &&
-      !hasInterfaceTool(route.interfaceTools, 'ui.get_current_ui_state')
-    )
-      return false;
-    if (
-      key === 'show_files' &&
-      !hasInterfaceTool(route.interfaceTools, 'ui.show_files') &&
-      !hasInterfaceTool(route.interfaceTools, 'ui.app_advisor.show_files')
-    )
-      return false;
-    if (
-      key !== null &&
-      isAppAdvisorLedgerToolKey(key) &&
-      route.ledgerTools === undefined
-    ) {
-      return false;
-    }
-    if (
-      key !== null &&
-      isAppAdvisorBotChatToolKey(key) &&
-      route.appAdvisorMemoryTools === undefined
-    ) {
-      return false;
-    }
-    if (
-      key !== null &&
-      isAppAdvisorDecisionToolKey(key) &&
-      route.appAdvisorDecisionTool !== true
-    ) {
-      return false;
-    }
-    if (
-      key !== null &&
-      isAppAdvisorWorkToolKey(key) &&
-      route.appAdvisorWorkTools !== true
-    ) {
-      return false;
-    }
-    if (key === 'run_check' && !isBotModesEnabled()) return false;
-    if (
-      key === 'start_forked_agent' &&
-      (route.providerType === 'cursor' ||
-        !route.appAdvisorRuntime?.startForkedAgent)
-    ) {
-      return false;
-    }
-    if (advertiseDeferredLoaders) return true;
-    return key !== 'search_deferred_tools' && key !== 'load_deferred_tools';
-  });
-}
-
+/** One projection for advertised MCP schemas and persisted capability snapshots. */
 export function getCanopyRouteTools(
   route: CanopyWorktreeSessionRoute,
   uiServer: boolean,
@@ -909,6 +841,9 @@ export function getCanopyRouteTools(
   const effectiveSurface = uiServer
     ? 'native-sdk-ui'
     : getClaudeCanopyToolSurface(route);
+  // Cursor, Copilot and Antigravity omit deferred loaders when chat policy
+  // disables them. Claude and Codex retain the schemas and return guidance
+  // for disallowed calls.
   const advertiseDeferredLoaders = !(
     (route.providerType === 'cursor' ||
       route.providerType === 'copilot' ||
@@ -919,7 +854,64 @@ export function getCanopyRouteTools(
     route.assistantMode === 'app-advisor'
       ? uiServer
         ? APP_ADVISOR_UI_MCP_TOOLS
-        : appAdvisorRouteTools(route, advertiseDeferredLoaders)
+        : APP_ADVISOR_MAIN_MCP_TOOLS.filter((tool) => {
+            const key = getClaudeTerminalAppAdvisorToolKey(tool.name);
+            if (
+              key === 'get_current_ui_state' &&
+              !hasInterfaceTool(route.interfaceTools, 'ui.get_current_ui_state')
+            )
+              return false;
+            if (
+              key === 'show_files' &&
+              !hasInterfaceTool(route.interfaceTools, 'ui.show_files') &&
+              !hasInterfaceTool(
+                route.interfaceTools,
+                'ui.app_advisor.show_files',
+              )
+            )
+              return false;
+            // The Ledger tools only for a session that passed the Ledger
+            // exposure gate when it started.
+            if (
+              key !== null &&
+              isAppAdvisorLedgerToolKey(key) &&
+              route.ledgerTools === undefined
+            ) {
+              return false;
+            }
+            // The memory tools and RunApprovedAction only for a Bot chat
+            // session that started with them (BOTS-25 phase 02c).
+            if (
+              key !== null &&
+              isAppAdvisorBotChatToolKey(key) &&
+              route.appAdvisorMemoryTools === undefined
+            ) {
+              return false;
+            }
+            // RecordDecision only for a Bot chat session that started with
+            // it (CAN-10156).
+            if (
+              key !== null &&
+              isAppAdvisorDecisionToolKey(key) &&
+              route.appAdvisorDecisionTool !== true
+            ) {
+              return false;
+            }
+            if (key === 'run_check' && !isBotModesEnabled()) return false;
+            // Cursor cannot carry provider context into a fork, and a
+            // managed terminal runtime is built without the fork.
+            if (
+              key === 'start_forked_agent' &&
+              (route.providerType === 'cursor' ||
+                !route.appAdvisorRuntime?.startForkedAgent)
+            ) {
+              return false;
+            }
+            if (advertiseDeferredLoaders) return true;
+            return (
+              key !== 'search_deferred_tools' && key !== 'load_deferred_tools'
+            );
+          })
       : route.assistantMode === 'pipeline-editor'
         ? uiServer
           ? PIPELINE_EDITOR_UI_MCP_TOOLS
@@ -963,6 +955,8 @@ export function getCanopyRouteTools(
       )
         return false;
       const canonicalKey = getCanonicalCanopyToolKey(tool.name);
+      // Only a root local chat that offers secret requests; RunWithSecrets
+      // not on Windows yet (isRunWithSecretsSupported).
       if (
         canonicalKey !== null &&
         isAgentSecretInjectedToolKey(canonicalKey) &&
@@ -980,6 +974,9 @@ export function getCanopyRouteTools(
       if (canonicalKey === null) {
         return true;
       }
+      // A delegate never arms removal of the work entry its parent owns; every
+      // managed-delegate profile's listing otherwise falls back to the
+      // terminal set.
       if (
         canonicalKey === 'set_work_entry_auto_delete' &&
         effectiveSurface.startsWith('managed-delegate')
@@ -999,16 +996,35 @@ export function getCanopyRouteTools(
       ) {
         return false;
       }
+      // The Ledger tools are allowlisted on the native chat surfaces but
+      // advertised only to a session that passed the exposure gate.
       return ledgerToolsAdvertised || !isLedgerInjectedToolKey(canonicalKey);
     })
     .map((tool) => ({
       name: tool.name,
       description: tool.description,
-      inputSchema:
-        tool.inputSchema === appAdvisorSearchActionsJsonSchema
-          ? structuredClone(tool.inputSchema)
-          : tool.inputSchema,
+      inputSchema: tool.inputSchema,
     }));
+  if (
+    route.assistantMode !== 'app-advisor' &&
+    !uiServer &&
+    route.isCodeReview
+  ) {
+    if (route.respondToReviewComment) {
+      tools.push({
+        name: RESPOND_TO_COMMENT_TOOL_NAME,
+        description: RESPOND_TO_REVIEW_COMMENT_DESCRIPTION,
+        inputSchema: respondToCommentJsonSchema,
+      });
+    }
+    if (route.getReviewCommentThread) {
+      tools.push({
+        name: GET_REVIEW_COMMENTS_TOOL_NAME,
+        description: GET_REVIEW_COMMENTS_DESCRIPTION,
+        inputSchema: getReviewCommentsJsonSchema,
+      });
+    }
+  }
   if (!uiServer && route.managedDelegation)
     tools.push(...route.managedDelegation.tools);
   return route.managedDelegation?.exclusive
@@ -1024,7 +1040,10 @@ export function getClaudeCanopyToolKey(
 ): CanopyInjectedToolKey | null {
   const canonicalKey =
     typeof toolName === 'string'
-      ? (CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS[surface].find(
+      ? // MCP calls use the advertised short name. Resolve it within this
+        // route, not as a global transcript alias: ScheduleWakeup is also a
+        // distinct provider-native tool outside this authenticated surface.
+        (CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS[surface].find(
           (key) => CANOPY_INJECTED_TOOL_REGISTRY[key].displayName === toolName,
         ) ?? getCanonicalCanopyToolKey(toolName))
       : null;
@@ -1049,6 +1068,9 @@ export function getClaudeTerminalAppAdvisorToolKey(
       candidate.codexToolName === toolName,
   );
   if (entry) return entry.canonicalKey;
+  // Resumed sessions still call chat auto-archive by its pre-rename names.
+  // Only that ungated tool falls back; other legacy names stay unresolved so
+  // they cannot bypass the listing's gates.
   return getCanonicalAppAdvisorToolKey(toolName) === 'set_auto_archive'
     ? 'set_auto_archive'
     : null;
@@ -1069,6 +1091,10 @@ export function getClaudeTerminalPipelineEditorToolKey(
   return entry?.canonicalKey ?? null;
 }
 
+/**
+ * The tools a session's MCP server lists: the `tools/list` body of
+ * handleCanopyMcpJsonRpc moved unchanged, including the `claude-worker` branch.
+ */
 export function listCanopyRouteTools(
   route: CanopyWorktreeSessionRoute,
   uiServer: boolean,
@@ -1095,6 +1121,7 @@ export function listCanopyRouteTools(
           route.pipelineAgentActions !== undefined,
         ),
       ).map((tool) => {
+        // A pipeline agent's action tools list only the review publish type.
         const restricted = PIPELINE_AGENT_ACTION_CLAUDE_TOOLS.find(
           (candidate) => candidate.key === tool.canonicalKey,
         );

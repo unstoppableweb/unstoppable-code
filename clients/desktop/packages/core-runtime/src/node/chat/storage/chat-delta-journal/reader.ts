@@ -8,10 +8,36 @@ import type {
   DelegationRegistryCheckpointReader,
   DelegationRegistryJournalEffect,
 } from './delegation-registry-api';
+/**
+ * The shared read-only "checkpoint + journal replay" helper.
+ *
+ * Direct file readers that bypass `ChatStateService` (search indexing, the
+ * interrupted-work scan, catalog readers and the CLI, export and portable
+ * transfer, feedback bundles, shared-container publication, local-memory
+ * import, archive capture and restore, recovery tools) see only the last
+ * checkpoint when they read a delta-journal scope's files. This helper gives
+ * them the committed state instead: the exact indexes a checkpoint would
+ * write, and a read-only transcript log per chat.
+ *
+ * It never writes the scope. Chats that journal records changed after the
+ * checkpoint are materialized on a private scratch copy, through the same
+ * `ChatTranscriptLog` operations the checkpoint uses, so what a reader sees
+ * is what the checkpoint will write. Callers that need a stable view hold
+ * the scope lease; the helper itself takes none.
+ */
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, link, mkdtemp, rm } from 'node:fs/promises';
+import {
+  copyFile,
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import type { TranscriptDescriptor } from '@canopy/agent-transcript/transcript-storage';
 import type { DelegationChildRow } from '@canopy/agent-transcript';
 import type {
@@ -28,19 +54,9 @@ import {
 } from '../chat-transcript-log';
 import { ChatTranscriptArtifacts } from '../chat-transcript-artifacts';
 import {
-  assertPathConfined,
-  confinedFsAt,
-  confinedFsFor,
-  readFile,
-  readdir,
-  rethrowConfinementError,
-  stat,
-} from '../confined-fs';
-import {
   delegationStreamKey,
   delegationTranscriptPaths,
 } from '../transcript-stream-paths';
-import { ChatScopePathEscapeError } from '../../host/workspace/chat-scope-paths';
 import { isErrnoException, isRecord } from '../../../type-guards';
 import {
   chatDelegationStreamActiveSidecarCodec,
@@ -106,24 +122,40 @@ export * from './journal-summary';
 
 export interface ReplayedChatScopeOptions {
   maxManifestVersion?: 3 | 4;
+  /**
+   * Parent of the private scratch directory used for chats changed since
+   * the checkpoint. Defaults to the operating system's per-user temporary
+   * directory. Prefer one on the same volume as the scope, so tool outputs
+   * are linked rather than copied.
+   */
   scratchRoot?: string;
 }
 
 export interface ReplayedChatScope extends DelegationRegistryCheckpointReader {
+  /** Revision of the last journal record (or the checkpoint). */
   readonly revision: number;
+  /** The indexes a checkpoint at `revision` would write, byte for byte. */
   readonly indexes: ChatStorageIndexes;
+  /** Records after the checkpoint that this view replayed. */
   readonly recordCount: number;
   readonly journalBytes: number;
   readonly streamRegistrations: readonly TranscriptStreamRegistration[];
   descriptor(
     target: DelegationTranscriptTarget,
   ): Promise<TranscriptStreamDescriptor | undefined>;
+  /** An unacknowledged partial append that was ignored. */
   readonly tornTail?: DeltaJournalTornTail;
+  /** A read-only log holding this chat's committed and active rows. */
   transcript(chatId: string): ChatTranscriptLog;
+  /**
+   * Page one registered child stream. Its files are copied only when a
+   * checkpoint's child append intent must be recovered first.
+   */
   stream(
     target: Extract<TranscriptTarget, { kind: 'delegation' }>,
     options?: { before?: number; limit?: number },
   ): Promise<{ rows: readonly DelegationChildRow[]; nextBefore?: number }>;
+  /** Remove the scratch copy. Logs returned earlier stop working. */
   dispose(): Promise<void>;
 }
 
@@ -144,6 +176,7 @@ async function publishingStreamRegistrations(
     );
   const digest = (bytes: Buffer): string =>
     createHash('sha256').update(bytes).digest('hex');
+  // The marker pins the stored bytes; a sealed scope's are then opened.
   const selected = async (path: string, expected?: string): Promise<Buffer> => {
     let bytes: Buffer;
     try {
@@ -201,6 +234,7 @@ async function publishingStreamRegistrations(
           )?.sha256,
         ),
       );
+      // A sealed log's digest is over its rows' JSON; see streamLogIdentity.
       const codec = streamLogCodec(root, parent, entry.streamKey);
       const body = codec ? undefined : await readFile(item.log);
       const log = body
@@ -236,29 +270,7 @@ async function listOptional(directory: string): Promise<string[]> {
   }
 }
 
-function readScopeManifest(scope: {
-  directory: string;
-  scopeId: string;
-}): Promise<Buffer> {
-  const path = scopeManifestPath(scope);
-  return confinedFsFor(dirname(path)).readFile(path);
-}
-
-async function assertCopyConfined(
-  source: string,
-  target: string,
-  scratch: string,
-): Promise<void> {
-  await assertPathConfined(source);
-  await assertPathConfined(target, scratch);
-}
-
-async function copyOptional(
-  source: string,
-  target: string,
-  scratch: string,
-): Promise<void> {
-  await assertCopyConfined(source, target, scratch);
+async function copyOptional(source: string, target: string): Promise<void> {
   try {
     await copyFile(source, target);
   } catch (error) {
@@ -267,37 +279,31 @@ async function copyOptional(
   }
 }
 
-async function linkOrCopy(
-  source: string,
-  target: string,
-  scratch: string,
-): Promise<void> {
-  await assertCopyConfined(source, target, scratch);
+/** Tool outputs are immutable once published, so a hard link is a copy. */
+async function linkOrCopy(source: string, target: string): Promise<void> {
   try {
     await link(source, target);
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') return;
-    await copyOptional(source, target, scratch);
+    await copyOptional(source, target);
   }
 }
 
 async function copyDirectory(
   source: string,
   target: string,
-  scratch: string,
-  copy: (from: string, to: string, scratch: string) => Promise<void>,
+  copy: (from: string, to: string) => Promise<void>,
 ): Promise<void> {
   const names = await listOptional(source);
   if (names.length === 0) return;
-  await confinedFsAt(scratch).mkdir(target, { recursive: true });
-  for (const name of names)
-    await copy(join(source, name), join(target, name), scratch);
+  await mkdir(target, { recursive: true });
+  for (const name of names) await copy(join(source, name), join(target, name));
 }
 
+/** Copy every file one chat owns into a scratch transcripts directory. */
 async function copyChatFiles(
   source: string,
   target: string,
-  scratch: string,
   chatId: string,
   rootNames: readonly string[],
 ): Promise<void> {
@@ -310,22 +316,24 @@ async function copyChatFiles(
       ) ||
         name.endsWith('.append.tmp'))
     )
-      await copyOptional(join(source, name), join(target, name), scratch);
+      await copyOptional(join(source, name), join(target, name));
   await copyDirectory(
     join(source, 'message-index', chatId),
     join(target, 'message-index', chatId),
-    scratch,
     copyOptional,
   );
   for (const directory of storedArtifactDirectories())
     await copyDirectory(
       join(source, directory, chatId),
       join(target, directory, chatId),
-      scratch,
       linkOrCopy,
     );
 }
 
+/**
+ * A child sidecar whose header still names a checkpoint's staged append. A
+ * sealed scope's `codec` opens the header line.
+ */
 async function hasChildAppendIntent(
   streamDirectory: string,
   codec: ChatActiveSidecarCodec | undefined,
@@ -345,6 +353,7 @@ async function hasChildAppendIntent(
   return isRecord(header) && header.finalizing !== undefined;
 }
 
+/** Child files change only under a checkpoint marker, so this names their version. */
 function checkpointGeneration(
   marker: DeltaCheckpointMarker | undefined,
   catalogRevision: number,
@@ -354,6 +363,12 @@ function checkpointGeneration(
     : `checkpoint:${catalogRevision}`;
 }
 
+/**
+ * Acquire registry/descriptor reads for journal-replay OR checkpoint-only format
+ * 4 scopes, including scopes with no selected journal. Never promotes, writes,
+ * implicitly checkpoints or acquires a writer. Accessors live until dispose().
+ * S2 implements this opener; S3 uses it for no-writer/no-journal fallback.
+ */
 function registryFailure(
   code: 'unsupported_format' | 'not_found' | 'corruption' | 'invalid_request',
   message: string,
@@ -420,12 +435,13 @@ function scopedRegistryReader(
         input.limit > 65_536
       )
         registryFailure('invalid_request', 'The answer range is invalid');
+      // A sealed answer's range read authenticates each chunk it opens, so a
+      // page never decrypts the whole answer; a plaintext one is verified whole.
       if (!artifacts.sealing.sealed)
         try {
           await artifacts.verify(input.chatId, answer.ref, signal);
         } catch (error) {
           signal?.throwIfAborted();
-          rethrowConfinementError(error);
           if (isErrnoException(error) && error.code !== 'ENOENT') throw error;
           registryFailure(
             'corruption',
@@ -443,7 +459,6 @@ function scopedRegistryReader(
         return { ...range, encoding: answer.encoding };
       } catch (error) {
         signal?.throwIfAborted();
-        rethrowConfinementError(error);
         if (isErrnoException(error)) {
           if (error.code === 'ENOENT')
             registryFailure('corruption', 'The known result answer is missing');
@@ -540,6 +555,7 @@ export async function openDelegationRegistryReadView(
   scope: Parameters<typeof openReplayedChatScope>[0],
   assertIndexes: AssertChatStorageIndexes,
   options: ReplayedChatScopeOptions = {},
+  /** A caller's long-lived verifier keeps answer hashes across views. */
   artifacts?: ChatTranscriptArtifacts,
 ): Promise<DelegationRegistryReadView> {
   const manifest: unknown = JSON.parse(
@@ -547,7 +563,7 @@ export async function openDelegationRegistryReadView(
       chatManifestRecord(
         chatScopeSealingForDirectory(scope.directory, scope.scopeId),
       ),
-      await readScopeManifest(scope),
+      await readFile(scopeManifestPath(scope)),
     ),
   );
   assertNoNewerChatStorageManifest(
@@ -609,13 +625,18 @@ export async function openDelegationRegistryReadView(
   };
 }
 
+/**
+ * Open a consistent read-only view of a delta-journal scope. The caller
+ * disposes it. Integrity failures (a broken chain, a missing artifact, a
+ * record that does not apply) reject; a torn tail is reported, not applied.
+ */
 export async function openReplayedChatScope(
   scope: { directory: string; scopeId: string },
   assertIndexes: AssertChatStorageIndexes,
   options: ReplayedChatScopeOptions = {},
   attempt = 0,
 ): Promise<ReplayedChatScope> {
-  const manifestBytes = await readScopeManifest(scope);
+  const manifestBytes = await readFile(scopeManifestPath(scope));
   const manifest: unknown = JSON.parse(
     await decodeChatScopeRecordText(
       chatManifestRecord(
@@ -642,7 +663,7 @@ export async function openReplayedChatScope(
     );
     assertJournalCovers(journal, checkpoint);
   } catch (error) {
-    const current = await readScopeManifest(scope);
+    const current = await readFile(scopeManifestPath(scope));
     if (attempt < 3 && !current.equals(manifestBytes))
       return openReplayedChatScope(scope, assertIndexes, options, attempt + 1);
     throw error;
@@ -651,7 +672,9 @@ export async function openReplayedChatScope(
   const metadataRecords = recordsAfter(journal, checkpoint.revision);
   const selected = parseChatStorageManifest(manifest);
   const streamRegistrations: TranscriptStreamRegistration[] = [];
+  // Before publication, a checkpoint may already have written child logs and sidecars.
   const checkpointInProgress = checkpoint.marker?.phase === 'transcripts';
+  // Staged descriptors the publishing marker selects; the canonical catalog may still be older.
   let publishingDescriptors:
     | Map<string, TranscriptStreamDescriptor>
     | undefined;
@@ -672,6 +695,7 @@ export async function openReplayedChatScope(
     } else {
       const root = join(scope.directory, 'transcripts');
       const catalog = await loadStreamCatalog(root);
+      // A concurrent checkpoint or journal re-entry; the caller retries.
       if (catalog.checkpointRevision !== checkpoint.revision)
         throw new ChatDeltaJournalIntegrityError(
           'Stream catalog revision does not match checkpoint',
@@ -683,6 +707,8 @@ export async function openReplayedChatScope(
           logMayExtend: checkpointInProgress,
         });
       } catch (error) {
+        // A checkpoint that started after the state was read may have
+        // extended a child log; reopen against its marker.
         if (
           error instanceof ChatDeltaJournalIntegrityError &&
           attempt < 3 &&
@@ -732,6 +758,8 @@ export async function openReplayedChatScope(
       primaryEffects(record).map((effect) => effect.chatId),
     ),
   );
+  // The scratch copy's rows stay sealed as the scope's own: they open under
+  // the scope's sealing, never one derived from the scratch path.
   const sealing = chatScopeSealingForDirectory(scope.directory, scope.scopeId);
   const canonical = new ChatTranscriptLog(canonicalRoot, undefined, {
     readOnly: true,
@@ -745,16 +773,10 @@ export async function openReplayedChatScope(
         join(options.scratchRoot ?? tmpdir(), 'chat-delta-replay-'),
       );
       const scratchRoot = join(scratch, 'transcripts');
-      await confinedFsAt(scratch).mkdir(scratchRoot, { recursive: true });
+      await mkdir(scratchRoot, { recursive: true });
       const rootNames = await listOptional(canonicalRoot);
       for (const chatId of Array.from(materialized))
-        await copyChatFiles(
-          canonicalRoot,
-          scratchRoot,
-          scratch,
-          chatId,
-          rootNames,
-        );
+        await copyChatFiles(canonicalRoot, scratchRoot, chatId, rootNames);
       const writable = new ChatTranscriptLog(scratchRoot, undefined, {
         sealing,
       });
@@ -764,6 +786,7 @@ export async function openReplayedChatScope(
           scratchRoot,
           record,
           join(scratch, `work-${randomUUID()}`),
+          // A reader never publishes: format 4 rows were prepared by their writer.
           selected.version === 4 ? 'format4-verify' : 'legacy',
           transcriptMarker
             ? async (
@@ -873,6 +896,7 @@ export async function openReplayedChatScope(
         const registration = streamRegistrations.find(
           (entry) => transcriptTargetKey(entry.target) === identity,
         );
+        // A parent deleted since the checkpoint takes its child streams with it.
         if (!registration || !chats.has(target.chatId))
           throw new Error('Unknown child stream');
         const checkpointed = !metadataRecords.some(
@@ -921,6 +945,7 @@ export async function openReplayedChatScope(
         const advanced = new ChatDeltaJournalIntegrityError(
           'Checkpoint advanced past this view',
         );
+        // Check before and after reading: a checkpoint may start or finish meanwhile.
         if ((await currentGeneration()) !== openGeneration)
           return retry(advanced);
         const { streamDirectory, log: childLog } = streamRegistryPaths(
@@ -933,6 +958,7 @@ export async function openReplayedChatScope(
           target.chatId,
           key,
         );
+        // A resumed checkpoint can append finals without changing its generation.
         const childLogBytes = async (): Promise<number> => {
           try {
             return (await stat(childLog)).size;
@@ -948,12 +974,14 @@ export async function openReplayedChatScope(
             checkpointed &&
             (await hasChildAppendIntent(streamDirectory, childActiveCodec))
           ) {
+            // Only a checkpoint writes the intent; this view predates it.
             if (!checkpointInProgress)
               return await retry(
                 new ChatDeltaJournalIntegrityError(
                   'Child append intent outside a checkpoint',
                 ),
               );
+            // Recovery needs a writable store, so finish the append on a copy.
             childScratch = await mkdtemp(
               join(options.scratchRoot ?? tmpdir(), 'chat-child-replay-'),
             );
@@ -962,18 +990,15 @@ export async function openReplayedChatScope(
               target.chatId,
               key,
             ).streamDirectory;
-            await confinedFsAt(childScratch).mkdir(copy, { recursive: true });
+            await mkdir(copy, { recursive: true });
             for (const entry of await readdir(streamDirectory, {
               withFileTypes: true,
-            })) {
-              if (entry.isSymbolicLink()) throw new ChatScopePathEscapeError();
+            }))
               if (entry.isFile())
                 await copyOptional(
                   join(streamDirectory, entry.name),
                   join(copy, entry.name),
-                  childScratch,
                 );
-            }
           }
           const child = new TranscriptStreamStore(
             delegationTranscriptPaths(
@@ -982,6 +1007,7 @@ export async function openReplayedChatScope(
             ),
             new ChatTranscriptArtifacts(canonicalRoot, true),
             () => Promise.resolve(),
+            // A scratch copy's rows stay sealed as the scope's own.
             {
               childMode: true,
               readOnly: childScratch === undefined,
@@ -1011,6 +1037,7 @@ export async function openReplayedChatScope(
                   },
                 );
               } catch (error) {
+                // A checkpoint that began after this view opened may have extended the log.
                 if (
                   checkpointInProgress ||
                   !(error instanceof ChatDeltaJournalIntegrityError)
@@ -1061,6 +1088,7 @@ export async function openReplayedChatScope(
             return await retry(advanced);
           return page;
         } catch (error) {
+          // A checkpoint may start, finish or publish an append intent mid-read.
           if (
             !retrying &&
             ((await currentGeneration()) !== openGeneration ||
@@ -1085,7 +1113,7 @@ export async function openReplayedChatScope(
           await rm(scratchDirectory, { recursive: true, force: true });
       },
     };
-    const current = await readScopeManifest(scope);
+    const current = await readFile(scopeManifestPath(scope));
     if (!current.equals(manifestBytes)) {
       await view.dispose();
       if (attempt >= 3)
@@ -1104,6 +1132,7 @@ export async function openReplayedChatScope(
   }
 }
 
+/** The committed indexes of a delta-journal scope, read-only. */
 export async function readReplayedChatIndexes(
   scope: { directory: string; scopeId: string },
   assertIndexes: AssertChatStorageIndexes,

@@ -6,6 +6,13 @@ import {
   type OnboardingDirection,
 } from './motion';
 
+/**
+ * The fade over a list's edge that has more past it. A sine ease-out in
+ * twelve stops rather than the scroll area's straight ramp: changing at full
+ * rate at the clear end, easing to solid at the other, so a long fade (40px
+ * at the bottom) does not read as a band. `inset` is a fully clear band at
+ * the very bottom, so a row is gone before it reaches the buttons.
+ */
 export function listFadeMask(
   top: number,
   bottom: number,
@@ -35,17 +42,35 @@ const LIST_FADE = { top: 24, bottom: 40, inset: 3 };
 
 export interface StepPanelProps {
   readonly children: ReactNode;
+  /** The content fills the section edge to edge and does not scroll. */
   readonly bleed?: boolean;
+  /** Changes when the step does, so the new content plays its arrival. */
   readonly motionKey: string;
   readonly direction: OnboardingDirection;
+  /** The way back, at the row's leading edge. */
   readonly back?: ReactNode;
+  /** Where the person is in first run, in the middle of the row. */
   readonly dots?: ReactNode;
+  /**
+   * The content fills the whole section and the actions' row sits over its
+   * foot, with no rule: the welcome step's picture runs under its button,
+   * and past the tray's 4px rim to the dialog's top, right and bottom edges.
+   * Needs `bleed`.
+   */
   readonly underlay?: boolean;
+  /** One quiet line in Back's place, on a screen that has no way back. */
   readonly hint?: ReactNode;
+  /** A field at the row's leading edge, in line with the action. */
   readonly field?: ReactNode;
   readonly action?: ReactNode;
 }
 
+/**
+ * The section every step uses. Its size never changes: the body scrolls in
+ * the app's scroll area, its edges fade out where there is more, and the
+ * actions' row stays on the bottom edge under a hairline that fades out at
+ * both ends (hidden while the body scrolls, without moving anything).
+ */
 export function StepPanel({
   children,
   motionKey,
@@ -77,6 +102,8 @@ export function StepPanel({
       );
     };
     body.addEventListener('scroll', measure, { passive: true });
+    // A row that opens makes the content taller without the body changing,
+    // so the content wrapper is watched too.
     const sizes = new ResizeObserver(measure);
     const watch = (): void => {
       sizes.observe(body);
@@ -108,6 +135,8 @@ export function StepPanel({
             {children}
           </div>
         ) : (
+          // The area reaches 16px under its own box, through the actions'
+          // row's top padding, so the list fades out right over the buttons.
           <div
             key={motionKey}
             data-direction={direction}
@@ -141,11 +170,15 @@ export function StepPanel({
           aria-hidden
           className={`shrink-0 ${underlay ? 'mt-auto' : 'h-0 border-t-[length:var(--border-hairline)]'} border-line-depth mask-x-from-50% transition-opacity motion-reduce:transition-none ${fadeAbove || fadeBelow ? 'opacity-0' : ''}`}
         />
+        {/* The buttons sit 16px from every edge a person sees: the row's
+            padding is 12px on the two outer sides, plus the dialog's 4px
+            rim, and 16px toward the rule and the card. */}
         {field !== undefined ? (
           <div
             data-onboarding-actions
             className="relative flex shrink-0 items-center gap-4 pb-3 pl-4 pr-3 pt-4"
           >
+            {/* Back stays beside the field: Escape is the field's own. */}
             {back !== undefined && (
               <div data-onboarding-obstacle className="flex shrink-0">
                 {back}
@@ -179,6 +212,8 @@ export function StepPanel({
           </div>
         )}
       </div>
+      {/* The card's shadow on this section, drawn from the scrim token (the
+          surface shadows only fall downward), fading out top and bottom. */}
       <div
         aria-hidden
         className="pointer-events-none absolute inset-y-0 left-0 w-12 bg-linear-to-r from-overlay-scrim/8 to-transparent mask-y-from-85%"

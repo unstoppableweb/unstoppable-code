@@ -94,6 +94,11 @@ export const MemoryImportToolSchema = z.enum([
   'canopy-device',
 ]);
 
+/**
+ * `originKey` is a hash of the tool and its logical source path, never the
+ * path itself, so imports of one source from two devices can be de-duplicated
+ * without uploading where the file lived.
+ */
 export const MemoryImportSourceSchema = z.strictObject({
   tool: MemoryImportToolSchema,
   originKey: MemorySha256Schema,
@@ -109,6 +114,10 @@ const NoteBodySchema = z
   .min(1)
   .refine(isNormalizedText, 'Expected a normalized note body');
 
+/**
+ * An import note carries a whole local document (first enable, section 17),
+ * so it may be as large as a document; every other note keeps the note limit.
+ */
 export function memoryNoteBodyMaxBytes(note: {
   readonly importSource?: unknown;
 }): number {
@@ -165,6 +174,10 @@ function refineNote(
   if (issue !== null) context.addIssue({ code: 'custom', message: issue });
 }
 
+/**
+ * A note as its device wrote it. Notes never change after they are written:
+ * an edit is a new note that supersedes the old one.
+ */
 export const MemoryNoteSchema = z
   .strictObject(memoryNoteShape)
   .superRefine(refineNote);
@@ -206,8 +219,13 @@ export const MemoryNoteRecordSchema = z
   });
 export type MemoryNoteRecord = z.output<typeof MemoryNoteRecordSchema>;
 
+/**
+ * Why a document is outside the contract: a path no document has, bytes that
+ * are not normalized text, or content past `documentMaxBytes`.
+ */
 export type MemoryDocumentRefusal = 'name' | 'not_text' | 'too_large';
 
+/** Why {@link DocumentContentSchema} would refuse `content`, if it would. */
 export function memoryDocumentContentRefusal(
   content: string,
 ): Exclude<MemoryDocumentRefusal, 'name'> | null {
@@ -218,6 +236,13 @@ export function memoryDocumentContentRefusal(
   return null;
 }
 
+/**
+ * Why a document put is outside the contract, or null when it is within it:
+ * the one reading of {@link MemoryDocumentChangeSchema}'s own limits, as a
+ * reason a caller can report. A caller that builds a commit asks this first,
+ * so a change the schema would refuse never reaches a request, and nothing
+ * it has already shown a person is refused when it is sent.
+ */
 export function memoryDocumentRefusal(
   path: string,
   content: string,

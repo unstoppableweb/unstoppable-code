@@ -58,10 +58,7 @@ import {
   refreshArchivedPullRequestsInDaemon,
 } from '../lib/daemon-archive-list-route';
 import { readRetainedEntryCost } from '../cost-index/lifecycle';
-import { secretSafeView } from '../agent-secrets/view-redaction';
-import type { SecretSafeReply } from '../agent-secrets/secret-safe-view';
 import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
-import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { restoreArchivedContainer } from '../lib/archived-container-restore';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import {
@@ -83,7 +80,6 @@ import {
 import { retryDeferredTemporaryWorkspaceDeletion } from '../lib/worktree-service';
 import { validateId } from '../lib/validation';
 import {
-  archivedFilePaths,
   assertArchivedGitStateMatchesWorkspace,
   getArchivedContainerChangesService,
 } from '../lib/archived-container-git';
@@ -342,6 +338,15 @@ function sanitizeReadChangeDiffResponse(
   };
 }
 
+export interface ArchivedContainerChangesService {
+  listChanges(
+    request: ArchivedContainerListChangesRequest,
+  ): Promise<ArchivedContainerListChangesResponse>;
+  readChangeDiff(
+    request: ArchivedContainerReadChangeDiffRequest,
+  ): Promise<ArchivedContainerReadChangeDiffResponse>;
+}
+
 function turnCountForTab(tab: {
   messages: Array<{ role: string }>;
   transcript?: { userMessageCount?: number };
@@ -352,6 +357,12 @@ function turnCountForTab(tab: {
   );
 }
 
+/**
+ * In-flight refreshes keyed `${route}:${projectId}:${containerId}` (route is a
+ * window or a Remote Control bridge). The renderer owns the TTL; this only
+ * collapses one route's concurrent callers (windows, a popout, a re-select
+ * landing mid-flight) onto one read instead of duplicate requests.
+ */
 const inFlightPullRequestRefreshes = new Map<
   string,
   Promise<ArchivedContainerRefreshPullRequestsResponse>
@@ -362,6 +373,8 @@ async function refreshArchivedPullRequests(
   containerId: string,
 ): Promise<ArchivedContainerRefreshPullRequestsResponse> {
   const manifest = await readArchivedContainerManifest(projectId, containerId);
+  // Only version-2 worktree archives record the repository/branch identity a
+  // live lookup needs; everything else resolves to an empty result.
   if (manifest.version !== 2) {
     return { repos: [], fetchedAt: new Date().toISOString() };
   }
@@ -382,6 +395,8 @@ async function refreshArchivedPullRequests(
             status: null,
           };
         }
+        // A failed lookup is indistinguishable from "no PR" to the renderer,
+        // which falls back to the immutable archive-time capture either way.
         const status = await fetchPrStatusForRepo(
           repository.referenceRepoPath,
           branchName,
@@ -397,11 +412,18 @@ async function refreshArchivedPullRequests(
   return { repos, fetchedAt: new Date().toISOString() };
 }
 
-export function registerArchivedContainerHandlers(runtime: {
-  dispatcher: Pick<DesktopCanopyDispatcher, 'instruction'>;
-  resolveCaller: DesktopIpcCallerResolver;
-}): void {
-  const changesService = getArchivedContainerChangesService();
+export function registerArchivedContainerHandlers(
+  runtime: {
+    dispatcher: Pick<DesktopCanopyDispatcher, 'instruction'>;
+    resolveCaller: DesktopIpcCallerResolver;
+  },
+  changesService?: ArchivedContainerChangesService,
+): void {
+  const useDefaultChangesService = changesService === undefined;
+  const resolvedChangesService =
+    changesService ?? getArchivedContainerChangesService();
+  // CAN-9912: only a verified local window reads an archive on the daemon;
+  // a Remote Control bridge or any other sender reads in process.
   const routesChatsToDaemon = (event: IpcMainInvokeEvent): boolean => {
     try {
       return isDaemonRoutableCaller(runtime.resolveCaller(event));
@@ -482,11 +504,12 @@ export function registerArchivedContainerHandlers(runtime: {
       ...(request.cursor !== undefined ? { cursor: request.cursor } : {}),
       ...(request.limit !== undefined ? { limit: request.limit } : {}),
     };
-    const response = routesChatsToDaemon(event)
-      ? await listArchivedContainerChangesInDaemon(safeRequest, () =>
-          changesService.listChanges(safeRequest),
-        )
-      : await changesService.listChanges(safeRequest);
+    const response =
+      useDefaultChangesService && routesChatsToDaemon(event)
+        ? await listArchivedContainerChangesInDaemon(safeRequest, () =>
+            resolvedChangesService.listChanges(safeRequest),
+          )
+        : await resolvedChangesService.listChanges(safeRequest);
     return sanitizeListChangesResponse(
       response,
       safeRequest.limit ?? ARCHIVED_CONTAINER_CHANGES_DEFAULT_PAGE_SIZE,
@@ -495,7 +518,7 @@ export function registerArchivedContainerHandlers(runtime: {
 
   registerIpcHandler<
     [ArchivedContainerReadChangeDiffRequest],
-    SecretSafeReply<ArchivedContainerReadChangeDiffResponse>
+    ArchivedContainerReadChangeDiffResponse
   >(IPC_CHANNELS.archivedContainersReadChangeDiff, async (event, request) => {
     validateIdentity(request);
     validateArchivedRepoId(request.repoId);
@@ -506,34 +529,13 @@ export function registerArchivedContainerHandlers(runtime: {
       repoId: request.repoId,
       filePath: request.filePath,
     };
-    const response = routesChatsToDaemon(event)
-      ? await readArchivedContainerChangeDiffInDaemon(safeRequest, () =>
-          changesService.readChangeDiff(safeRequest),
-        )
-      : await changesService.readChangeDiff(safeRequest);
-    const { filePath, source, truncated, binary, ...sides } =
-      sanitizeReadChangeDiffResponse(response, safeRequest.filePath);
-    const { oldValue, newValue, imagePreview } = await secretSafeView({
-      kind: 'diff',
-      truncated,
-      ...sides,
-      archived: true,
-      paths: await archivedFilePaths(
-        safeRequest.projectId,
-        safeRequest.containerId,
-        safeRequest.repoId,
-        filePath,
-      ),
-    });
-    return {
-      oldValue,
-      newValue,
-      filePath,
-      source,
-      truncated,
-      binary,
-      ...(imagePreview !== undefined ? { imagePreview } : {}),
-    };
+    const response =
+      useDefaultChangesService && routesChatsToDaemon(event)
+        ? await readArchivedContainerChangeDiffInDaemon(safeRequest, () =>
+            resolvedChangesService.readChangeDiff(safeRequest),
+          )
+        : await resolvedChangesService.readChangeDiff(safeRequest);
+    return sanitizeReadChangeDiffResponse(response, safeRequest.filePath);
   });
 
   registerIpcHandler<
@@ -543,6 +545,7 @@ export function registerArchivedContainerHandlers(runtime: {
     IPC_CHANNELS.archivedContainersRefreshPullRequests,
     async (event, request) => {
       validateIdentity(request);
+      // CAN-9912: Remote Control's tunnelled senders keep main's read.
       const bridge = isRemoteBridgeSender(event.sender);
       const { projectId, containerId } = request;
       const key = `${bridge ? 'bridge' : 'window'}:${projectId}:${containerId}`;
@@ -572,6 +575,7 @@ export function registerArchivedContainerHandlers(runtime: {
   >(IPC_CHANNELS.archivedContainersListChats, async (event, request) => {
     validateIdentity(request);
     await delayArchivedChatListForE2e(request.containerId);
+    // CAN-9912: a window's list of a native v2 archive is the daemon's.
     const routed = !routesChatsToDaemon(event)
       ? null
       : await readArchivedContainerChatInDaemon(
@@ -642,6 +646,9 @@ export function registerArchivedContainerHandlers(runtime: {
   >(IPC_CHANNELS.archivedContainersReadChat, async (event, request) => {
     validateIdentity(request);
     validateId(request.chatId, 'chatId');
+    // CAN-9912: a window's read of a native v2 archive is the daemon's, with
+    // image and file mention paths left on its host (empty stand-ins, as
+    // chat:read-archive shows them).
     const routed = !routesChatsToDaemon(event)
       ? null
       : await readArchivedContainerChatInDaemon(
@@ -749,6 +756,8 @@ export function registerArchivedContainerHandlers(runtime: {
     async (event, request) => {
       validateIdentity(request);
       validateId(request.executionId, 'executionId');
+      // Persisted pipeline-authored ids use the documented IPC exception:
+      // legacy executions may contain hyphens and matrix ids start with underscores.
       validatePipelineRuntimeIdentifier(request.jobId, 'jobId');
       validatePipelineRuntimeIdentifier(request.stepId, 'stepId');
       const legacyMatrixChildId =
@@ -792,6 +801,7 @@ export function registerArchivedContainerHandlers(runtime: {
     ArchivedContainerRestoreResponse
   >(IPC_CHANNELS.archivedContainersRestore, async (event, request) => {
     validateIdentity(request);
+    // Projected as core.archive.container.restore (W7b-2a).
     return projectedWorkspaceLifecycleCommands({
       dispatcher: runtime.dispatcher,
       caller: runtime.resolveCaller(event),
@@ -828,8 +838,7 @@ export function registerArchivedContainerHandlers(runtime: {
   registerIpcHandler<
     [ArchivedContainerDeleteRequest],
     ArchivedContainerDeleteResponse
-  >(IPC_CHANNELS.archivedContainersDelete, async (event, request) => {
-    const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+  >(IPC_CHANNELS.archivedContainersDelete, async (_event, request) => {
     validateIdentity(request);
     if (
       request.onlyIfDeleted !== undefined &&
@@ -843,11 +852,12 @@ export function registerArchivedContainerHandlers(runtime: {
         deleted: boolean;
         manifest: ArchivedContainerManifest | null;
       }> => {
+        // Read the identity under the lock the purge takes, so a restore
+        // cannot record a destination between this read and the purge.
         const identity = await readArchivedIdentity(
           request.projectId,
           request.containerId,
         );
-        assertCanRemove?.();
         if (identity && !(await recordLedgerMappingBeforeDeletion(identity))) {
           throw new Error(LEDGER_ARCHIVE_NOT_SAVED_MESSAGE);
         }
@@ -858,7 +868,6 @@ export function registerArchivedContainerHandlers(runtime: {
             {
               operation: 'core.archive.container.delete',
               onlyIfDeleted: request.onlyIfDeleted,
-              ...(assertCanRemove && { assertCanRemove }),
             },
           ),
           manifest: identity,

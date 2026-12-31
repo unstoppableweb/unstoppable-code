@@ -1,3 +1,4 @@
+/** Pure release fixture/classification rules. Host identity and cleanup remain caller-owned. */
 import assert from 'node:assert/strict';
 import { assessResponsiveness } from './responsiveness.mjs';
 
@@ -253,6 +254,10 @@ function assessMonitor(monitor, thresholds, scope) {
   return assessResponsiveness(summary, thresholds);
 }
 
+/** Classifies only complete raw schema-2 reports; throws on all structural invalidity.
+ * The caller must still attest source/runtime/configuration/native archives and safe
+ * owned cleanup before publishing structuralStatus=valid or launching again.
+ */
 export function classifyReleaseReport(mode, raw, code, thresholds) {
   assert.equal(raw?.schemaVersion, 2, 'Raw release schema mismatch');
   assert.equal(raw.configuration?.samples, 1);

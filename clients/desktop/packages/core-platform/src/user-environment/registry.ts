@@ -18,6 +18,7 @@ const WIN32_DRIVE = /^[A-Za-z]:\\/;
 const VALUE_LINE = /^\s+(\S(?:.*?\S)?)\s+(REG_SZ|REG_EXPAND_SZ)(?: {4}(.*))?$/i;
 const VARIABLE = /%([A-Za-z_][A-Za-z0-9_()]*)%/g;
 
+/** A Windows env value by case-insensitive name; conflicting variants count as absent. */
 export function readWindowsVariable(
   env: Env,
   name: string,
@@ -37,6 +38,7 @@ export function readWindowsVariable(
     : undefined;
 }
 
+/** The daemon's SystemRoot when it is a drive path (as supervision/child.ts). */
 export function windowsSystemRoot(env: Env): string | undefined {
   const root = readWindowsVariable(env, 'SystemRoot');
   return root !== undefined && WIN32_DRIVE.test(root) && !root.includes(';')
@@ -44,6 +46,7 @@ export function windowsSystemRoot(env: Env): string | undefined {
     : undefined;
 }
 
+/** System32, SystemRoot and Windows PowerShell 5.1: the daemon's own PATH. */
 export function windowsSystemPath(root: string): string[] {
   const system32 = path.win32.join(root, 'System32');
   return [
@@ -53,6 +56,11 @@ export function windowsSystemPath(root: string): string[] {
   ];
 }
 
+/**
+ * The string values of one `reg query <key>` by upper-case name (first one
+ * wins). NULs from a UTF-16 read are stripped. reg.exe's type tokens are not
+ * localized.
+ */
 export function parseRegValues(
   stdout: string,
 ): ReadonlyMap<string, RegistryValue> {
@@ -72,10 +80,18 @@ export function parseRegValues(
   return values;
 }
 
+/** The `Path` value of one `reg query <key>`, or null when absent. */
 export function parseRegQuery(stdout: string): RegistryValue | null {
   return parseRegValues(stdout).get('PATH') ?? null;
 }
 
+/**
+ * [SEC] REG_EXPAND_SZ expansion over a fixed variable set taken from the
+ * daemon's validated env, then the registry `variables` (see
+ * registryVariables). A value naming any other `%VAR%` (or a known one that
+ * is unset) is null, so the entry is dropped rather than resolved to an
+ * attacker-chosen or relative directory.
+ */
 export function expandWindowsVariables(
   value: string,
   env: Env,
@@ -101,6 +117,7 @@ export function expandWindowsVariables(
   let dropped = false;
   const expanded = value.replace(VARIABLE, (whole, name: string) => {
     const upper = name.toUpperCase();
+    // A fixed name never falls through to the registry, even when unset.
     const replacement = upper in known ? known[upper] : variables?.get(upper);
     if (replacement === undefined) {
       dropped = true;
@@ -111,6 +128,14 @@ export function expandWindowsVariables(
   return dropped ? null : expanded;
 }
 
+/**
+ * [SEC] The variables a hive's PATH entries may name (`%NVM_SYMLINK%`), as
+ * Windows builds a logon session's env: Machine values, then User values over
+ * them for User PATH entries only, so a User variable never redirects a
+ * Machine entry. A value is kept only as one absolute, control-free
+ * directory; a REG_EXPAND_SZ value expands over the fixed set and `inherited`.
+ * PATH itself is never one.
+ */
 export function registryVariables(
   values: ReadonlyMap<string, RegistryValue>,
   env: Env,
@@ -150,6 +175,12 @@ function registryEntries(
   return entries;
 }
 
+/**
+ * [SEC] Machine PATH before User PATH, as Explorer builds a logon session's
+ * PATH, so a user-writable HKCU entry cannot shadow System32 or machine
+ * tools. Then the daemon's own system PATH and WindowsApps (winget/App
+ * Installer aliases) if missing.
+ */
 export function composeWindowsPath(options: {
   readonly machine: RegistryValue | null;
   readonly user: RegistryValue | null;
@@ -173,6 +204,7 @@ export function composeWindowsPath(options: {
   ]);
 }
 
+/** The PATH when the registry cannot be read. */
 export function windowsFallbackPath(daemonEnv: Env): string[] {
   const root = windowsSystemRoot(daemonEnv);
   const programFiles = readWindowsVariable(daemonEnv, 'ProgramFiles');
@@ -189,6 +221,10 @@ export function windowsFallbackPath(daemonEnv: Env): string[] {
   ]);
 }
 
+/**
+ * [SEC] reg.exe by absolute System32 path (never a PATH lookup, so a planted
+ * reg.exe is not run), with a from-scratch env.
+ */
 export function registryQuery(
   root: string,
   key: string,

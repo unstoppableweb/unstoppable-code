@@ -21,9 +21,19 @@ import type { ChatToolStepLive } from './chat/live-tool-activity';
 import { TOOL_APPROVAL_WAITING_LABEL } from './chat/tool-approval-wait';
 import { TurnOutcomeWords } from './chat/TurnOutcomeWords';
 
+/** Clear each mark after its last frame, even when offscreen CSS is paused. */
 const WORDS_ARRIVING_MS = 400;
 const LIVE_REVEAL_MS = 900;
 
+/**
+ * One transcript row standing in for a run of agent steps (tool calls, and
+ * thinking when the host counts it). Closed, it reads like "Searched 3 times,
+ * read 4 files". A live call takes the summary's place. Opening the row
+ * shows every step (`children`), which keeps updating while the turn runs.
+ *
+ * Under the clean chat look a run is every step between two replies, drawn
+ * as one closed line (see `groupCleanSteps`).
+ */
 export const ChatToolStepGroup = memo(function ChatToolStepGroup({
   summary,
   forceExpanded = false,
@@ -39,30 +49,77 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
   inset = true,
   bareChildren = false,
 }: {
+  /** Plain-words summary of every step in the run. */
   summary: string;
+  /**
+   * Opens the group without changing its saved state (search reveal). A
+   * click still wins: the person can close a group a search opened.
+   */
   forceExpanded?: boolean;
+  /**
+   * Which hit forced the group open. A new hit opens a group the person
+   * closed during an earlier one, even when both hits sit in this group.
+   */
   forceExpandedFor?: string;
+  /**
+   * Opens the group as saved state once per new object, so a host can reveal
+   * a step and the person can still close the group.
+   */
   openRequest?: object;
+  /** Keep completed thoughts directly expandable when no other steps ran. */
   thoughtsOnly?: boolean;
+  /** Every step in the run, rendered when the group is open. */
   children?: ReactNode;
+  /**
+   * The run's kind of step. Under the clean chat look the group leads with
+   * it, like a step row.
+   */
   icon?: ReactNode;
+  /** Clean chat look: how many steps ran into an error, said quietly after the words. */
   failedCount?: number;
+  /**
+   * Clean chat look: how many steps an approval rule or the person stopped
+   * before they ran, said before the failures ("· 2 blocked · 1 failed").
+   */
   blockedCount?: number;
+  /**
+   * Clean chat look: how many steps were cut off without a result, said
+   * after the failures ("· 1 failed · 1 interrupted").
+   */
   interruptedCount?: number;
+  /**
+   * The last run shimmers what the turn is doing now in place of its
+   * summary. A call waiting for approval holds its own run still and
+   * visible, even when a reply or visual follows it.
+   */
   live?: ChatToolStepLive;
+  /**
+   * Clean chat look: the line's own 12px text inset. Off where its host
+   * already insets it (the web timer row inside its message).
+   */
   inset?: boolean;
+  /**
+   * The opened content has no text inset of its own (the live line's
+   * thought), so an inset line insets it too. Step rows carry their own.
+   */
   bareChildren?: boolean;
 }): JSX.Element {
   const [open, setOpen] = useState<boolean | null>(null);
+  // A host reveal opens the group as saved state, so it can be closed again.
   useLayoutEffect(() => {
     if (openRequest) setOpen(true);
   }, [openRequest]);
+  // A new forced open (another search hit, here or in another group) opens
+  // a group the person closed during an earlier one.
   useLayoutEffect(() => {
     if (forceExpanded)
       setOpen((current) => (current === false ? null : current));
   }, [forceExpanded, forceExpandedFor]);
 
+  // What the line shows: `live`, held long enough to read (see the hook).
   const shown = useHeldLiveActivity(live);
+  // Keep the last committed words, including edits under the same id. Only
+  // switching activities reveals a new line. Mounts and approvals are instant.
   const wordsKey = shown === undefined ? 'summary' : `live:${shown.id ?? ''}`;
   const previous = useRef({ key: wordsKey, shown });
   const [arrival, setArrival] = useState<{
@@ -104,6 +161,8 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
       </div>
     );
   }
+  // The person's own click outranks a forced open, so the toggle always
+  // does what it says and `aria-expanded` matches what shows.
   const isOpen = open ?? forceExpanded;
   const expandable = children !== undefined && children !== null;
   const waiting = shown?.waiting === true;
@@ -114,6 +173,8 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
       data-live={live === undefined ? undefined : ''}
       data-tool-approval={waiting ? 'waiting' : undefined}
     >
+      {/* A live line keeps a step row's 32px with or without an icon, so
+          nothing under it moves when "Thinking" gives way to a call. */}
       <div
         className={`flex min-w-0 max-w-full${inset ? ' px-3' : ''}${shown !== undefined ? ' min-h-8 items-center' : ''}`}
       >

@@ -30,6 +30,12 @@ import {
   type Input,
 } from '../pipelines/daemon-shared-route';
 
+/*
+ * CAN-9910: shared automations and public links go to core-daemon on
+ * every platform (cloud HTTP, nothing POSIX-only), under the daemon's
+ * verified credential generation. Fail closed: no in-process fallback, and a
+ * write that may have been sent is never replayed.
+ */
 export const DAEMON_AUTOMATION_SHARED_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -43,6 +49,8 @@ const AUTOMATIONS: CloudShareRouteFamily = {
     CORE_AUTOMATION_SHARED_WRITE_GRANT.write,
   ],
   platforms: DAEMON_AUTOMATION_SHARED_PLATFORMS,
+  // The direct client's signed-out refusal: never a removed workflow, which
+  // AutomationsService reads as "turn off background schedules".
   refused: () =>
     new CanopyCloudClientError(
       'missing-api-key',
@@ -53,6 +61,10 @@ const AUTOMATIONS: CloudShareRouteFamily = {
 
 type Page = { data: SharedAutomationSummary[]; nextCursor: string | null };
 
+/**
+ * A Cloud reply the daemon refused as invalid is null, never a network
+ * error, so main's cached-page fallback stays closed for it.
+ */
 async function invalidAsNull(reply: Promise<unknown>): Promise<unknown> {
   try {
     return await reply;
@@ -71,6 +83,7 @@ async function invalidAsNull(reply: Promise<unknown>): Promise<unknown> {
 }
 
 export const sharedAutomationDaemon = {
+  /** One lane page, conditional on the lane's last ETag. */
   listConditional: (
     params: Input<AutomationSharedListParams>,
     etag: string | null,
@@ -89,6 +102,7 @@ export const sharedAutomationDaemon = {
           { signal },
         );
         if (reply.status === 'not-modified') return reply;
+        // Kinds stay open text on the wire: main never validated them.
         const data = reply.automations as SharedAutomationSummary[];
         return {
           status: 'fresh',
@@ -110,6 +124,12 @@ export const sharedAutomationDaemon = {
     const { data, nextCursor } = reply.body;
     return { automations: data, ...(nextCursor ? { nextCursor } : {}) };
   },
+  /**
+   * CAN-9910 W623: the schedules a save of shared workflow `remoteId` would
+   * affect, computed on core-daemon from its committed schedules, each
+   * linked share and the selected workspace context
+   * (`pipelines:shared-update-impact`). Fail closed: no in-process read.
+   */
   saveImpact: (remoteId: string): Promise<AutomationSharedSaveImpactResult> =>
     route(
       undefined,
@@ -167,14 +187,10 @@ export const sharedAutomationDaemon = {
         ),
       AUTOMATIONS,
     ),
-  delete: async (
-    remoteId: string,
-    snapshot?: string,
-    assertCanSend?: () => void,
-  ): Promise<void> => {
+  delete: async (remoteId: string, snapshot?: string): Promise<void> => {
     await route(
       snapshot,
-      { write: true, assertCanSend },
+      { write: true },
       (client, binding, signal) =>
         client.instruction(
           'core.automation.shared.delete',
@@ -205,6 +221,11 @@ export const sharedAutomationDaemon = {
         AUTOMATIONS,
       )
     ).publicShare,
+  /**
+   * One curated catalog page; main validates it and keeps the cache. The
+   * read is admitted only under the credential main captured for it, so a
+   * page asked for under one account is never requested under another.
+   */
   curatedList: (
     params: Input<AutomationCuratedListParams>,
     credential: CapturedCredential,
@@ -222,6 +243,7 @@ export const sharedAutomationDaemon = {
         ),
       AUTOMATIONS,
     ),
+  /** One curated entry; main verifies its content hash and size. */
   curatedGet: (key: string, credential: CapturedCredential): Promise<unknown> =>
     route(
       undefined,
@@ -236,6 +258,7 @@ export const sharedAutomationDaemon = {
         ),
       AUTOMATIONS,
     ),
+  /** CAN-10571: the Bot template catalog page; main verifies each entry. */
   curatedBotTemplateList: (credential: CapturedCredential): Promise<unknown> =>
     route(
       undefined,
@@ -263,6 +286,10 @@ export const sharedAutomationDaemon = {
       AUTOMATIONS,
     );
   },
+  /**
+   * Downloads and validates a shared, curated, or public automation capability
+   * package manifest on core-daemon and evaluates its PATH requirements.
+   */
   packageReadiness: (
     params: {
       source: 'shared' | 'curated' | 'public';

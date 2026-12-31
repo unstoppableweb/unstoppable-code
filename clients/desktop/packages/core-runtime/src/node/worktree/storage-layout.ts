@@ -101,6 +101,7 @@ const stores = [
   },
 ] as const;
 
+/** Metadata only; restore order is part of the existing adoption check. */
 export const WORKTREE_STORES = Object.freeze(
   stores.map((store) => Object.freeze(store)),
 );
@@ -158,6 +159,7 @@ export function restoreCheckedWorktreeStores(): readonly WorktreeStore[] {
   return restoreStores;
 }
 
+/** Recovery siblings retain the complete keyed base name, including its extension. */
 export function isKeyedSiblingOf(entry: string, baseName: string): boolean {
   return (
     entry.startsWith(`${baseName}.`) ||

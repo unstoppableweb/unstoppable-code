@@ -10,6 +10,11 @@ export interface MarketplaceSourceInvalidBannerProps {
   readonly state: UseMarketplaceSourcesResult;
 }
 
+/**
+ * Invalid-source banner with the recovery actions this source permits.
+ * Refresh only re-reads status; Update is the repair attempt. Never offers
+ * Remove: removal stays on the row, where protected rows have none.
+ */
 export function MarketplaceSourceInvalidBanner({
   source,
   state,

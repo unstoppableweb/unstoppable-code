@@ -87,8 +87,14 @@ export interface CustomMcpHeaderRows {
     patch: Partial<Pick<CustomMcpHeaderRow, 'name' | 'value'>>,
   ) => void;
   readonly remove: (id: number) => void;
+  /** Shows a check's problems on the rows without moving focus. */
   readonly show: (check: CustomMcpHeadersCheck) => void;
+  /** Focuses the first row the check faults. True when the check has any problem. */
   readonly focusProblem: (check: CustomMcpHeadersCheck) => boolean;
+  /**
+   * Places a message on the row naming a header the server refused and
+   * focuses it. False when no row names it.
+   */
   readonly refuse: (header: string | undefined, message: string) => boolean;
 }
 
@@ -165,6 +171,10 @@ interface CustomMcpHeaderRowsEditorProps {
   testIdPrefix: string;
 }
 
+/**
+ * The header rows, the Add header button (or the limit once reached), and a
+ * problem that belongs to no single row. Test ids are `${testIdPrefix}-header-…`.
+ */
 export function CustomMcpHeaderRowsEditor({
   headers,
   testIdPrefix,
@@ -263,6 +273,7 @@ export function CustomMcpHeaderRowsEditor({
   );
 }
 
+/** One of the custom server fields; everything else is the host's to pass. */
 export interface CustomMcpTextField {
   readonly id: string;
   readonly label: string;
@@ -306,10 +317,13 @@ function CustomMcpTextInput({
 
 export interface CustomMcpServerFieldsProps {
   readonly name: CustomMcpTextField;
+  /** Omitted while the server has no URL of its own to enter. */
   readonly url?: CustomMcpTextField;
+  /** A host's own fields between the two, such as a description. */
   readonly between?: ReactNode;
 }
 
+/** The name and URL every custom MCP server form asks for, on either host. */
 export function CustomMcpServerFields({
   name,
   url,
@@ -324,6 +338,7 @@ export function CustomMcpServerFields({
   );
 }
 
+/** Always visible beside Add server, including when Advanced is collapsed. */
 export function CustomMcpServerPlacement({
   placement,
   hasHeaders = false,
@@ -354,11 +369,16 @@ export function CustomMcpServerPlacement({
 export interface CustomMcpAdvancedProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
+  /** Names the non-default choices inside, so closing never hides them. */
   readonly hint?: string;
   readonly dataTestId: string;
   readonly children: ReactNode;
 }
 
+/**
+ * The optional settings under a create form's Name and URL. The body stays
+ * mounted, so what was typed there survives closing it.
+ */
 export function CustomMcpAdvanced({
   open,
   onOpenChange,

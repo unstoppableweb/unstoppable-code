@@ -1,3 +1,4 @@
+/** The project palette; a workspace's stored color is one of these. */
 export const PROJECT_COLORS = [
   '#7C3AED',
   '#0EA5E9',

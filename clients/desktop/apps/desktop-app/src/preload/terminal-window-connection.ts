@@ -1,3 +1,7 @@
+/**
+ * The window's own daemon connection (CAN-8069), loaded only once main first
+ * admits a window, so no window parses the client and its schemas at startup.
+ */
 import {
   connectCanopyClient,
   connectCanopyWindowClient,
@@ -15,6 +19,7 @@ import type {
   TerminalWindowReply,
 } from '@canopy/desktop-shared/types';
 
+/** Exactly what the daemon serves a window (CAN-8039) and the window uses. */
 const WINDOW_DEFINITIONS = {
   queries: {},
   instructions: {
@@ -30,6 +35,10 @@ const WINDOW_DEFINITIONS = {
   },
 };
 
+/**
+ * 30 s, so the daemon's TTL (4×) is 120 s: a hidden window's timers can run
+ * once a minute under Chromium's intensive throttling, and still renew.
+ */
 const RENEWAL_INTERVAL_MS = 30_000;
 const CONNECT_TIMEOUT_MS = 10_000;
 
@@ -39,6 +48,7 @@ export interface TerminalWindowConnectionOptions {
   readonly foreground: () => boolean;
 }
 
+/** One live window connection; `signal` aborts once it ends for good. */
 export type TerminalWindowConnection = Pick<
   TerminalWindowApi,
   'attach' | 'write' | 'resize' | 'close'
@@ -123,6 +133,8 @@ export async function openTerminalWindowConnection(
         return { ok: false, error: payloadOf(error) };
       }
     },
+    // While the lease reconnects, its closed client reports a call it never
+    // sends as an unknown outcome; this one was never sent (CAN-8070).
     write: (params) =>
       window.client.signal.aborted
         ? Promise.resolve({ ok: false, error: RECONNECTING })

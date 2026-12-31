@@ -1,7 +1,5 @@
 import { z } from 'zod';
 
-import { WatcherStoreBotFenceSchema } from '../initiatedWork/watcher-store';
-import { boundedRecord } from '../../bounded-record';
 import { CanopyRequestMetadataSchema } from '../../common';
 import {
   defineCanopyInstruction,
@@ -11,8 +9,19 @@ import {
   inherentOperationErrorSchema,
   keyedOperationErrorSchema,
 } from '../shared';
-import { CoreChatBundleMcpChoicesSchema } from './bundle';
 import { PrimaryChatRefusalSchema } from './commands-lifecycle';
+
+/*
+ * Chat scope lifecycle (CAN-9176): flush, capture, import, copy and the
+ * scope deletion fence, for callers that manage a whole chat scope around
+ * their own file work. Spec-first: no host serves them yet, and like
+ * CORE_CHAT_TRANSFER_INSTRUCTION_DEFINITIONS they stay out of
+ * CORE_INSTRUCTION_DEFINITIONS, whose daemon dispatcher requires a handler
+ * for every definition. No params carry a host path, storage bytes, a
+ * callback or a compatibility tabs file: storage is named by opaque ids the
+ * host resolves under its own data root, and the host mints the ids of the
+ * storage it creates.
+ */
 
 const id = z.string().min(1).max(512);
 const storageId = z
@@ -24,6 +33,7 @@ const keyedMetadata = CanopyRequestMetadataSchema.extend({
   idempotencyKey: id,
 });
 
+/** A deletion fence's lifetime; it is never extended. */
 export const CORE_CHAT_SCOPE_FENCE_TTL_MS = { min: 1_000, max: 900_000 };
 const ttlMs = z
   .number()
@@ -44,6 +54,7 @@ const archivedContainer = z.strictObject({
   containerId: storageId,
 });
 
+/** Where a capture writes. The host mints the recovery and staging ids. */
 export const CoreChatScopeCaptureDestinationSchema = z.discriminatedUnion(
   'kind',
   [
@@ -53,18 +64,23 @@ export const CoreChatScopeCaptureDestinationSchema = z.discriminatedUnion(
   ],
 );
 
+/** A chat storage location, named only by opaque host-side ids. */
 export const CoreChatStorageLocationSchema = z.discriminatedUnion('kind', [
+  /** An archived container's chat storage (`archived_containers`). */
   archivedContainer,
+  /** A temporary workspace split's undo copy (`split_recovery`). */
   z.strictObject({
     kind: z.literal('splitRecovery'),
     projectId: storageId,
     recoveryId: storageId,
   }),
+  /** Host-owned staging for imports and exports (`chat_import_staging`). */
   z.strictObject({
     kind: z.literal('staging'),
     projectId: storageId,
     stagingId: storageId,
   }),
+  /** One standalone chat's history (`chat_history_legacy`). */
   z.strictObject({
     kind: z.literal('standaloneHistory'),
     projectId: storageId,
@@ -75,6 +91,11 @@ export type CoreChatStorageLocation = z.output<
   typeof CoreChatStorageLocationSchema
 >;
 
+/**
+ * The most chats, or archive entries, one scope operation may touch. A wipe,
+ * capture or default import of a larger scope is refused with
+ * core.chat.scope.tooLarge before any write, so no result outgrows it.
+ */
 export const CORE_CHAT_SCOPE_MAX_ENTRIES = 10_000;
 const chatIds = z.array(id).max(CORE_CHAT_SCOPE_MAX_ENTRIES);
 const outcome = z.enum(['applied', 'rejected']);
@@ -82,6 +103,7 @@ const refusal = PrimaryChatRefusalSchema.optional();
 
 export const CoreChatScopeFlushParamsSchema = z.strictObject({
   scope: CoreChatScopeSchema,
+  /** Flush inside this caller's deletion fence, as an archive capture does. */
   fenceId: id.optional(),
   _meta: CanopyRequestMetadataSchema.optional(),
 });
@@ -96,86 +118,31 @@ export const CoreChatScopeCaptureParamsSchema = z.strictObject({
   _meta: keyedMetadata,
 });
 export const CoreChatScopeCaptureResultSchema = z.strictObject({
+  /** The written location, with the id the host minted for it. */
   location: CoreChatStorageLocationSchema,
   capturedChatIds: chatIds,
   capturedArchiveIds: chatIds,
 });
 
-const workingDirectory = z.string().min(1).max(4096);
-
-const returningChat = z
-  .strictObject({
-    chatId: id,
-    readOnly: z.boolean().optional(),
-    sdkSessionId: id.optional(),
-    claudeForkSessionOnNextSend: z.literal(true).optional(),
-    moved: z
-      .strictObject({ from: workingDirectory, to: workingDirectory })
-      .optional(),
-  })
-  .refine(
-    (chat) =>
-      chat.readOnly !== true ||
-      (chat.sdkSessionId === undefined &&
-        chat.claudeForkSessionOnNextSend === undefined),
-    'A read-only chat resumes no session.',
-  );
-const returningChats = z.array(returningChat).max(CORE_CHAT_SCOPE_MAX_ENTRIES);
-
-export const CoreChatScopeReturningSchema = z.strictObject({
-  chats: returningChats,
-  archives: returningChats,
-  mcpChoices: CoreChatBundleMcpChoicesSchema.optional(),
+export const CoreChatScopeImportParamsSchema = z.strictObject({
+  scope: CoreChatScopeSchema,
+  source: CoreChatStorageLocationSchema,
+  /** Defaults to every chat and archive entry the source holds. */
+  selection: z
+    .strictObject({
+      chatIds: chatIds.optional(),
+      archiveIds: chatIds.optional(),
+    })
+    .optional(),
+  /** Keep the scope's other chats instead of replacing them. */
+  merge: z.boolean().optional(),
+  /** Replace the scope's active chat when it is an empty starter chat. */
+  replaceEmptyStarter: z.boolean().optional(),
+  activateChatId: id.optional(),
+  /** Drop stored approval modes and session approval rules on the way in. */
+  dropApprovalState: z.boolean().optional(),
+  _meta: keyedMetadata,
 });
-export type CoreChatScopeReturning = z.output<
-  typeof CoreChatScopeReturningSchema
->;
-
-export const CoreChatScopeImportParamsSchema = z
-  .strictObject({
-    scope: CoreChatScopeSchema,
-    source: CoreChatStorageLocationSchema,
-    returning: CoreChatScopeReturningSchema.optional(),
-    selection: z
-      .strictObject({
-        chatIds: chatIds.optional(),
-        archiveIds: chatIds.optional(),
-      })
-      .optional(),
-    merge: z.boolean().optional(),
-    replaceEmptyStarter: z.boolean().optional(),
-    activateChatId: id.optional(),
-    dropApprovalState: z.boolean().optional(),
-    _meta: keyedMetadata,
-  })
-  .superRefine((params, context) => {
-    const { returning } = params;
-    if (returning === undefined) return;
-    const refuse = (path: (string | number)[], message: string): void => {
-      context.addIssue({ code: 'custom', path, message });
-    };
-    if (params.source.kind !== 'archivedContainer')
-      refuse(['returning'], 'Only an archived container has returning chats.');
-    for (const option of [
-      'selection',
-      'merge',
-      'replaceEmptyStarter',
-      'activateChatId',
-      'dropApprovalState',
-    ] as const)
-      if (params[option] !== undefined)
-        refuse(
-          [option],
-          'Returning chats are imported whole, without options.',
-        );
-    const seen = new Set<string>();
-    for (const list of ['chats', 'archives'] as const)
-      for (const [index, { chatId }] of returning[list].entries()) {
-        if (seen.has(chatId))
-          refuse(['returning', list, index], `Duplicate chat id ${chatId}.`);
-        seen.add(chatId);
-      }
-  });
 export const CoreChatScopeImportResultSchema = z.strictObject({
   outcome,
   refusal,
@@ -185,15 +152,22 @@ export const CoreChatScopeImportResultSchema = z.strictObject({
 
 const copiedChat = z.strictObject({
   chatId: id,
+  /** Defaults to `chatId`. */
   destinationChatId: id.optional(),
 });
 
+/**
+ * A pure copy by id: whole chats and archive entries, unchanged. Forking,
+ * clone rules and path or attachment rewrites belong to the commands that
+ * call it, never to a mode of copy.
+ */
 export const CoreChatScopeCopyParamsSchema = z
   .strictObject({
     source: CoreChatScopeSchema,
     destination: CoreChatScopeSchema,
     chats: z.array(copiedChat).max(1000),
     archives: z.array(copiedChat).max(1000).optional(),
+    /** Then remove the copied chats from the source scope, making it a move. */
     removeFromSource: z.boolean().optional(),
     activateChatId: id.optional(),
     _meta: keyedMetadata,
@@ -227,16 +201,27 @@ export const CoreChatScopeCopyResultSchema = z.strictObject({
   copiedArchiveIds: chatIds,
 });
 
+/**
+ * The most tabs, and serialized bytes of them, one `core.chat.scope.importTabs`
+ * call carries. A larger import is sent as several calls, each its own
+ * transaction; a single tab over the byte cap cannot be imported.
+ */
 export const CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS = 200;
 export const CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES = 64 * 1024 * 1024;
+/** The most messages one imported tab carries. */
 export const CORE_CHAT_SCOPE_IMPORT_TABS_MAX_MESSAGES = 100_000;
-export const CORE_CHAT_SCOPE_IMPORT_TABS_MAX_ALIASES = 16;
 
 const encoder = new TextEncoder();
+/** UTF-8 bytes of a value's JSON, as the import tabs byte cap counts them. */
 export function coreChatScopeImportTabsBytes(value: unknown): number {
   return encoder.encode(JSON.stringify(value) ?? '').byteLength;
 }
 
+/**
+ * One prepared chat tab, as a compatibility tabs file stores it. Only its
+ * identity is typed here; the host's chat state reducer owns the rest of the
+ * shape. A Primary role is never imported: the host drops `role`.
+ */
 const importedTab = z.looseObject({
   id,
   title: z.string(),
@@ -246,18 +231,21 @@ const importedTab = z.looseObject({
     .max(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_MESSAGES),
 });
 
+/**
+ * CAN-9908: write tabs a caller already prepared (an external project
+ * import) into a chat scope the host serves, in one transaction. It never
+ * overwrites: a tab id the scope already holds, live or archived, refuses
+ * with `already_exists` and nothing is written.
+ */
 export const CoreChatScopeImportTabsParamsSchema = z
   .strictObject({
     scope: CoreChatScopeSchema,
     tabs: z.array(importedTab).min(1).max(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS),
+    /**
+     * Defaults to the scope's active chat, or the first imported tab when the
+     * scope has none.
+     */
     activeTabId: id.optional(),
-    aliasIdsByTabId: boundedRecord(
-      z.record(
-        id,
-        z.array(id).min(1).max(CORE_CHAT_SCOPE_IMPORT_TABS_MAX_ALIASES),
-      ),
-      CORE_CHAT_SCOPE_IMPORT_TABS_MAX_TABS,
-    ).optional(),
     _meta: keyedMetadata,
   })
   .superRefine((params, context) => {
@@ -270,12 +258,6 @@ export const CoreChatScopeImportTabsParamsSchema = z
           message: `Duplicate tab id ${tab.id}.`,
         });
       seen.add(tab.id);
-      if (tab.id === '__proto__')
-        context.addIssue({
-          code: 'custom',
-          path: ['tabs', index, 'id'],
-          message: 'The tab id __proto__ is reserved.',
-        });
     }
     if (params.activeTabId !== undefined && !seen.has(params.activeTabId))
       context.addIssue({
@@ -283,16 +265,6 @@ export const CoreChatScopeImportTabsParamsSchema = z
         path: ['activeTabId'],
         message: 'The active tab must be one of the imported tabs.',
       });
-    if (params.aliasIdsByTabId !== undefined) {
-      for (const tabId of Object.keys(params.aliasIdsByTabId)) {
-        if (!seen.has(tabId))
-          context.addIssue({
-            code: 'custom',
-            path: ['aliasIdsByTabId', tabId],
-            message: 'Alias entries must name one of the imported tabs.',
-          });
-      }
-    }
     if (
       coreChatScopeImportTabsBytes(params.tabs) >
       CORE_CHAT_SCOPE_IMPORT_TABS_MAX_BYTES
@@ -337,16 +309,19 @@ const splitDestination = z.strictObject({
   destination: CoreChatScopeSchema,
   chatIds: chatIds.optional(),
   archiveIds: chatIds.optional(),
+  /** Pure string prefix rewrite for migrated file tabs' `filePath` (no host I/O). */
   checkoutPathRewrite: z
     .strictObject({
       fromPrefix: splitRewriteString,
       toPrefix: splitRewriteString,
     })
     .optional(),
+  /** Attachment file names whose references move with this destination. */
   attachmentNames: z
     .array(splitAttachmentName)
     .max(CORE_CHAT_SCOPE_SPLIT_MAX_ATTACHMENTS)
     .optional(),
+  /** Pure string directory rewrite for paths naming `attachmentNames` (no host I/O). */
   attachmentDirRewrite: z
     .strictObject({ fromDir: splitRewriteString, toDir: splitRewriteString })
     .optional(),
@@ -418,13 +393,17 @@ function checkSplitDestinations(
   }
 }
 
+/**
+ * CAN-9908: snapshot a source scope to `splitRecovery`, copy and rewrite
+ * selected chats and archives into each destination scope, and remove moved
+ * and hard-deleted entries from the source scope.
+ */
 export const CoreChatScopeSplitParamsSchema = z
   .strictObject({
     source: CoreChatScopeSchema,
     targets: z.array(splitDestination).max(CORE_CHAT_SCOPE_SPLIT_MAX_TARGETS),
     hardDeleteChatIds: chatIds.optional(),
     hardDeleteArchiveIds: chatIds.optional(),
-    requireIdleSource: z.literal(true).optional(),
     _meta: keyedMetadata,
   })
   .superRefine((params, context) => {
@@ -486,6 +465,11 @@ export const CoreChatScopeSplitResultSchema = z.strictObject({
   removedSourceArchiveIds: chatIds,
 });
 
+/**
+ * CAN-9908: restore a split's source scope from its `splitRecovery` copy,
+ * prune unchanged migrated destination entries, and discard the recovery copy
+ * on full undo or split finalization.
+ */
 export const CoreChatScopeSplitUndoParamsSchema = z
   .strictObject({
     source: CoreChatScopeSchema,
@@ -569,10 +553,12 @@ export const CoreChatScopeSplitUndoResultSchema = z.strictObject({
 
 export const CoreChatScopeDeletionBeginParamsSchema = z.strictObject({
   scope: CoreChatScopeSchema,
+  /**
+   * `service` closes chat command admission and waits for admitted work;
+   * `storage` also closes repository writes for the fence's lifetime.
+   */
   fence: z.enum(['service', 'storage']),
   ttlMs,
-  teardownLiveTurns: z.literal(true).optional(),
-  requireEmpty: z.literal(true).optional(),
   _meta: keyedMetadata,
 });
 export const CoreChatScopeDeletionBeginResultSchema = z.strictObject({
@@ -582,6 +568,7 @@ export const CoreChatScopeDeletionBeginResultSchema = z.strictObject({
 
 export const CoreChatScopeDeletionCompleteParamsSchema = z.strictObject({
   fenceId: id,
+  /** Remove every chat, archive and storage file of the scope first. */
   wipe: z.boolean(),
   _meta: keyedMetadata,
 });
@@ -599,108 +586,6 @@ export const CoreChatScopeDeletionAbortResultSchema = z.strictObject({
   released: z.literal(true),
 });
 
-const workflowLibraryScopeId = z
-  .string()
-  .regex(/^wf-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-const workflowArchiveScopeId = z
-  .string()
-  .regex(
-    /^wf-legacy-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
-  );
-const workflowAttachmentName = z
-  .string()
-  .regex(
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.cwfblob$/,
-  );
-export const CORE_CHAT_SCOPE_WORKFLOW_ARCHIVE_MAX_ATTACHMENTS = 10_000;
-
-export const CoreChatScopeWorkflowArchiveParamsSchema = z
-  .strictObject({
-    sourceScopeId: workflowLibraryScopeId,
-    archiveScopeId: workflowArchiveScopeId.optional(),
-    attachmentNames: z
-      .array(workflowAttachmentName)
-      .max(CORE_CHAT_SCOPE_WORKFLOW_ARCHIVE_MAX_ATTACHMENTS)
-      .optional(),
-    _meta: keyedMetadata,
-  })
-  .superRefine((params, context) => {
-    if (params.archiveScopeId === undefined && params.attachmentNames)
-      context.addIssue({
-        code: 'custom',
-        path: ['attachmentNames'],
-        message: 'Attachment names come only with an archive scope.',
-      });
-  });
-export const CoreChatScopeWorkflowArchiveResultSchema = z.discriminatedUnion(
-  'outcome',
-  [
-    z.strictObject({ outcome: z.literal('empty') }),
-    z.strictObject({
-      outcome: z.literal('planned'),
-      attachmentNames: z
-        .array(workflowAttachmentName)
-        .max(CORE_CHAT_SCOPE_WORKFLOW_ARCHIVE_MAX_ATTACHMENTS),
-    }),
-    z.strictObject({
-      outcome: z.literal('applied'),
-      archivedChatIds: z.array(id).max(CORE_CHAT_SCOPE_MAX_ENTRIES),
-    }),
-  ],
-);
-
-export const CoreChatScopeFlatSplitParamsSchema = z.strictObject({
-  projectId: id,
-  step: z.enum(['copy', 'retire']),
-  inUseChatIds: chatIds.optional(),
-  _meta: keyedMetadata,
-});
-export const CoreChatScopeFlatSplitResultSchema = z.discriminatedUnion(
-  'outcome',
-  [
-    z.strictObject({
-      outcome: z.literal('copied'),
-      entries: z
-        .array(
-          z.strictObject({
-            chatId: id,
-            entryId: id,
-            entryChatId: id,
-            createdAt: z.string().min(1).max(256),
-          }),
-        )
-        .max(CORE_CHAT_SCOPE_MAX_ENTRIES),
-      failedChatIds: chatIds,
-    }),
-    z.strictObject({
-      outcome: z.literal('retired'),
-      retiredChatIds: chatIds,
-      keptChatIds: chatIds,
-      failedChatIds: chatIds,
-      withdrawnEntryIds: chatIds,
-    }),
-  ],
-);
-
-export const CoreChatScopeSetExecutionContextParamsSchema = z.strictObject({
-  scope: CoreChatScopeSchema,
-  chatId: id,
-  executionContext: z.union([
-    z.literal('personal'),
-    z
-      .string()
-      .regex(
-        /^org:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
-      ),
-  ]),
-  hookStart: z.literal(true).optional(),
-  botFences: z
-    .array(WatcherStoreBotFenceSchema.omit({ rowId: true }))
-    .max(16)
-    .optional(),
-  _meta: keyedMetadata.required({ deadlineAt: true }),
-});
-
 const SCOPE_CODES = [
   'core.chat.scopeReadOnly',
   'core.chat.scope.deleting',
@@ -710,29 +595,33 @@ const SCOPE_CODES = [
   'core.chat.scope.importInvalid',
   'core.chat.scope.tooLarge',
   'core.chat.notFound',
+  // CAN-9199 S27a: the daemon could not resolve the scope's storage, so it
+  // admitted, fenced and counted nothing (kind unavailable, retry never).
   'core.chat.scope.storageUnresolved',
+  // CAN-9199 CQ-2c-0: a deletion's queue discard did not reach chat storage
+  // and was rolled back, so the complete failed definitely (kind internal,
+  // retry never); the same key answers it again.
   'core.chat.scope.queueNotDiscarded',
-  'core.chat.scope.notEmpty',
 ] as const;
 
 export const CORE_CHAT_SCOPE_GRANTS = {
+  /**
+   * Flush's own grant (CAN-9176 S15). It changes no chat, but it is not
+   * core.chat.write either: a holder of this grant reaches flush and no
+   * other chat write, and core.chat.write never admits flush.
+   */
   flush: 'core.chat.flush',
+  /**
+   * Every operation here but flush rewrites or removes whole chat scopes.
+   * Only the trusted local desktop caller and the daemon's launching desktop
+   * peer hold it, never a window, the renderer relay, Remote Control or the
+   * CLI; core.chat.write never admits these.
+   */
   host: 'core.chat.host',
 } as const;
 
 export const CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
-    'core.chat.scope.setExecutionContext': defineCanopyInstruction({
-      plane: 'core',
-      domain: 'chat',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'keyed',
-      requiredGrants: [CORE_CHAT_SCOPE_GRANTS.host],
-      params: CoreChatScopeSetExecutionContextParamsSchema,
-      result: z.strictObject({ stored: z.literal(true) }),
-      error: keyedOperationErrorSchema(SCOPE_CODES),
-    }),
     'core.chat.scope.flush': defineCanopyInstruction({
       plane: 'core',
       domain: 'chat',
@@ -846,28 +735,6 @@ export const CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS =
       requiredGrants: [CORE_CHAT_SCOPE_GRANTS.host],
       params: CoreChatScopeDeletionAbortParamsSchema,
       result: CoreChatScopeDeletionAbortResultSchema,
-      error: keyedOperationErrorSchema(SCOPE_CODES),
-    }),
-    'core.chat.scope.workflowArchive': defineCanopyInstruction({
-      plane: 'core',
-      domain: 'chat',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'keyed',
-      requiredGrants: [CORE_CHAT_SCOPE_GRANTS.host],
-      params: CoreChatScopeWorkflowArchiveParamsSchema,
-      result: CoreChatScopeWorkflowArchiveResultSchema,
-      error: keyedOperationErrorSchema(SCOPE_CODES),
-    }),
-    'core.chat.scope.flatSplit': defineCanopyInstruction({
-      plane: 'core',
-      domain: 'chat',
-      version: 1,
-      placement: 'core-only',
-      idempotency: 'keyed',
-      requiredGrants: [CORE_CHAT_SCOPE_GRANTS.host],
-      params: CoreChatScopeFlatSplitParamsSchema,
-      result: CoreChatScopeFlatSplitResultSchema,
       error: keyedOperationErrorSchema(SCOPE_CODES),
     }),
   });

@@ -17,6 +17,7 @@ import { TEAM_UPGRADE_COPY as COPY } from './personal-organization-upgrade-copy'
 export interface CreateTeamStepProps {
   readonly name: string;
   readonly onNameChange: (name: string) => void;
+  /** `false` when this host cannot list Personal projects (web without a desktop). */
   readonly canBringProjects: boolean;
   readonly projects: PersonalProjectListState;
   readonly selection: readonly string[];
@@ -53,6 +54,14 @@ function ProjectRow({
   );
 }
 
+/**
+ * The inline step that turns Personal into a team: a name, the Personal
+ * projects to include (all chosen at first).
+ * Loading and failure never read as an empty project list, and a refresh
+ * keeps the person's choices. When the host's build predates Personal project
+ * conversion, the step asks to update the desktop app and offers only
+ * continuing without projects, since trying again cannot help (CAN-7469).
+ */
 export function CreateTeamStep({
   name,
   onNameChange,

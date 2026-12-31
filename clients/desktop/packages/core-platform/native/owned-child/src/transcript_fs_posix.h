@@ -1,3 +1,25 @@
+// Handle-relative file-system ports for the daemon Claude worker's pinned
+// transcript reader (CAN-9909, Darwin and Linux). Included once, by
+// owned_child.c.
+//
+// Node's fs has no openat(2), fstatat(2) or statx(2): the reader in
+// packages/core-runtime/src/node/agent/claude-worker-runner/transcript-read.ts
+// needs each directory entry opened and re-checked relative to a held
+// directory descriptor, and on Linux a stat that reports whether the kernel
+// returned a birth time (STATX_BTIME in stx_mask). Every call runs on a libuv
+// pool thread and resolves with plain values; no path is ever reopened by
+// name here except the one lstat the root pin performs.
+//
+//   transcriptOpenAt(dirFd, name, flags) -> Promise<fd>
+//   transcriptStatAt(dirFd, name)        -> Promise<stat>  (no final follow)
+//   transcriptFstat(fd)                  -> Promise<stat>
+//   transcriptLstat(path)                -> Promise<stat>
+//
+// `stat` is { dev, ino, nlink, size, birthtimeNs (bigint), mode (number),
+// statxMask (number, Linux only) }. A Linux kernel or file system without
+// statx or birth time reports a mask without STATX_BTIME (or rejects with
+// ENOSYS), and the reader then fails closed: it never substitutes ctime.
+// Rejections carry `code` set to the errno name (ENOENT, ELOOP, ...), or EIO.
 #ifndef CANOPY_TRANSCRIPT_FS_POSIX_H
 #define CANOPY_TRANSCRIPT_FS_POSIX_H
 
@@ -59,6 +81,8 @@ static const char *tfs_errno_name(int error) {
   }
 }
 
+// One directory entry name: never empty, `.`, `..`, or holding a separator
+// or NUL (the JS string's length is checked against strlen).
 static bool tfs_valid_name(const char *name, size_t length) {
   if (length == 0 || length > TFS_MAX_NAME || strlen(name) != length)
     return false;
@@ -79,6 +103,7 @@ static int tfs_statx(int dirfd, const char *name, int flags, tfs_stat *out) {
   out->size = (int64_t)sx.stx_size;
   out->mode = sx.stx_mode;
   out->mask = sx.stx_mask;
+  // No birth time from the kernel is reported as such, never as ctime.
   if (sx.stx_mask & STATX_BTIME) {
     out->birth_sec = sx.stx_btime.tv_sec;
     out->birth_nsec = sx.stx_btime.tv_nsec;
@@ -168,6 +193,8 @@ static bool tfs_set_u32(napi_env env, napi_value out, const char *key,
 
 static napi_value tfs_stat_value(napi_env env, const tfs_stat *st) {
   napi_value out;
+  // Saturates instead of wrapping: a birth time before the epoch is refused
+  // by the reader (it needs a positive one).
   int64_t birth = st->birth_sec > 0 && st->birth_sec < INT64_MAX / 1000000000
                       ? st->birth_sec * 1000000000 + st->birth_nsec
                       : 0;
@@ -214,6 +241,7 @@ static void tfs_complete(napi_env env, napi_status status, void *data) {
     }
   } else if (status != napi_ok && job->op == TFS_OPENAT && job->error == 0 &&
              job->result_fd >= 0) {
+    // The work ran but the promise cannot carry the descriptor: close it.
     close(job->result_fd);
   }
   if (value)
@@ -286,6 +314,7 @@ static napi_value tfs_start(napi_env env, napi_callback_info info, tfs_op op) {
   if (ok && op == TFS_OPENAT) {
     int32_t flags = 0;
     ok = napi_get_value_int32(env, argv[2], &flags) == napi_ok &&
+         // Read-only opens only: never create, truncate or write.
          (flags & O_ACCMODE) == O_RDONLY &&
          (flags & (O_CREAT | O_TRUNC | O_APPEND)) == 0;
     job->flags = flags;

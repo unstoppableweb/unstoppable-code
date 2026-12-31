@@ -1,3 +1,11 @@
+/*
+ * Electron main's worker-plane helper execution adapter for `AgentSessionHostPort`
+ * (CAN-9909, Lane 3 PR 3).
+ *
+ * Lives under `main/helper-runs/` (inside `MAIN_WORKER_PLANE`) so provider SDK
+ * and worker-runtime launches stay inside the worker plane rather than crossing
+ * into `main/agent-host-adapters/`.
+ */
 import { query as claudeQuery } from '@anthropic-ai/claude-agent-sdk';
 import type { SessionHostHelperExecutionPort } from '@canopy/core-runtime/node/agent/session';
 import { resolveClaudeModAdmissionLaunch } from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
@@ -8,10 +16,15 @@ import {
   admitCodexSpeed,
   reportCodexSpeedTurnFailure,
 } from '@canopy/core-runtime/node/agent/providers/codex';
+import { getClaudeWorkerSessionService } from '../integration/claude-worker-session-service';
 import { runDaemonClaudeWorker } from '../canopy-runtime/daemon-workers-ipc-bridge';
 import { helperProfileEnvironment } from './helper-claude-profile';
 import { prepareCodexReportOnlyThread } from '../integration/codex-report-only';
-import { isEligibleForDaemonClaudeWorkerRunner } from '../lib/claude-tui-workers';
+import {
+  getEffectiveClaudeWorkerModePreferences,
+  isClaudeWorkerHostUnavailable,
+  isEligibleForDaemonClaudeWorkerRunner,
+} from '../lib/claude-tui-workers';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { admitDisplacedClaudeHelperLaunch } from '../integration/displaced-claude-launch-gate';
 import { markObservedHelperTaskAiCreditsRouted } from '../lib/helper-observed-task';
@@ -22,6 +35,7 @@ import {
 } from '../ollama/helper-invocation';
 import { runHelperThroughWorker } from './helper-runs';
 
+/** Worker-plane implementation of `AgentSessionHostPort['helperExecution']`. */
 export function createDesktopSessionHelperExecutionPort(): SessionHostHelperExecutionPort {
   const port: SessionHostHelperExecutionPort = {
     runHelperThroughWorker,
@@ -39,18 +53,22 @@ export function createDesktopSessionHelperExecutionPort(): SessionHostHelperExec
         },
       });
     },
-    runClaudeWorker: async (request) => {
+    runClaudeWorker: (request) => {
+      // Profile parity: the legacy worker resolves the workspace profile with
+      // its default worktree, so eligibility inspects that same environment.
       if (
-        !isEligibleForDaemonClaudeWorkerRunner({
+        isEligibleForDaemonClaudeWorkerRunner({
           ...request,
           ...helperProfileEnvironment(request.projectId, undefined),
         })
-      )
-        throw new Error('Claude terminal worker mode is disabled.');
-      return runDaemonClaudeWorker(request);
+      ) {
+        return runDaemonClaudeWorker(request);
+      }
+      return getClaudeWorkerSessionService().runWorker(request);
     },
     canRunClaudeTextWorkerOnDaemon: (input) =>
       isEligibleForDaemonClaudeWorkerRunner({
+        // Text helpers: no tools, settings, MCP servers, plugins, or resume.
         settingSources: [],
         permission: { tools: [] },
         ...(input.projectId !== undefined && { projectId: input.projectId }),
@@ -61,9 +79,16 @@ export function createDesktopSessionHelperExecutionPort(): SessionHostHelperExec
       }),
     resolveClaudeModAdmissionLaunch,
     admitDisplacedClaudeTextLaunch: async (request) => {
+      // Displaced exactly when structured helpers are: a saved terminal mode
+      // the ownership gate turned off. A flag outage keeps the SDK policy.
       const preferences = await readPreferencesFile().catch(() => null);
-      if (preferences?.canopyBackgroundProcessesMode !== 'terminal')
+      if (
+        preferences?.canopyBackgroundProcessesMode !== 'terminal' ||
+        !isClaudeWorkerHostUnavailable()
+      )
         return undefined;
+      // The worker ran text helpers with no tools, settings or MCP servers,
+      // under full access in the workspace's managed terminal.
       const launch = await admitDisplacedClaudeHelperLaunch({
         site: 'text_helper',
         ...(request.workspaceId !== undefined
@@ -85,6 +110,7 @@ export function createDesktopSessionHelperExecutionPort(): SessionHostHelperExec
         dispose: launch.dispose,
       };
     },
+    getEffectiveClaudeWorkerModePreferences,
     markObservedHelperTaskAiCreditsRouted,
     getContextUsageForClaudeSession: (...args) =>
       claudeRuntime().getContextUsageForClaudeSession(...args),

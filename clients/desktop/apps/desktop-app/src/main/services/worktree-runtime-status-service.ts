@@ -10,12 +10,23 @@ import type {
   ExecutionSummary,
 } from '@canopy/execution-engine/types/pipeline';
 import {
-  getAllActiveSessionInfos,
   listBackgroundWorkTargets,
+  subscribeBackgroundWork,
 } from '@canopy/core-runtime/node/agent/session';
-import { listActiveHookRunTargets } from '../lib/hook-runner';
+import { subscribeDelegationActivity } from '@canopy/core-runtime/node/agent/session';
+import {
+  getAllActiveSessionInfos,
+  subscribeChatSessionActivity,
+} from '@canopy/core-runtime/node/agent/session';
+import {
+  listActiveHookRunTargets,
+  subscribeActiveHookRunsChanged,
+} from '../lib/hook-runner';
 import { getDataDir } from '../lib/paths';
-import { listTrackedShellScripts } from '../lib/script-runner';
+import {
+  listTrackedShellScripts,
+  subscribeTrackedScriptsChanged,
+} from '../lib/script-runner';
 import { deriveWorktreeChatBadgesSummary } from '../lib/chat-badge-sync';
 import { subscribeDurablePausedPipelinesChanged } from '../pipelines/paused-pipeline-cache-signal';
 import {
@@ -24,17 +35,20 @@ import {
   subscribePipelineLifecycleTransitions,
   type PipelineExecutionTarget,
 } from '../pipelines/pipeline-execution-event-broadcaster';
-import { getActivePipelineExecutionHandles } from '../pipelines/pipeline-execution-registry';
-import { workerTerminal } from '../terminal/worker-terminal';
 import {
-  daemonChatScopeStatus,
-  type DaemonChatScopeStatus,
-} from './daemon-chat-scope-status';
+  getActivePipelineExecutionHandles,
+  subscribeToActiveCountChange,
+} from '../pipelines/pipeline-execution-registry';
+import { workerTerminal } from '../terminal/worker-terminal';
+import { subscribePipelineRunUpdates } from './pipelines-service';
 import { requestDesktopSessionSnapshotInvalidation } from './desktop-session-snapshot-invalidation';
+
+const SESSION_REFRESH_DELAY_MS = 35;
 
 export interface WorktreeRuntimeStatus {
   isStreaming?: boolean;
   hasBackgroundWork?: true;
+  /** The worktree's background tasks (D11), summed over its chats. */
   backgroundTasks?: number;
   hasUnread?: boolean;
   awaitingApproval?: boolean;
@@ -47,6 +61,12 @@ export interface WorktreeRuntimeStatus {
 }
 
 export interface WorktreeRuntimeStatusOptions {
+  /**
+   * Include settled paused workflows (hydrated from persisted execution state
+   * and live pause broadcasts after a paused run leaves `activeExecutions`).
+   * Defaults to `true`. Auto Delete passes `false` so settled pauses do not
+   * block cleanup while still-active handles keep blocking it.
+   */
   includeSettledPausedPipelines?: boolean;
 }
 
@@ -73,13 +93,31 @@ interface MirroredBadges {
   awaitingApproval: boolean;
 }
 
+let started = false;
+let unsubscribeSessionActivity: (() => void) | null = null;
+let unsubscribeDelegationActivity: (() => void) | null = null;
+let unsubscribeBackgroundWork: (() => void) | null = null;
+let unsubscribePipelineCount: (() => void) | null = null;
+let unsubscribePipelineUpdates: (() => void) | null = null;
+let unsubscribeTerminalActivity: (() => void) | null = null;
+let unsubscribeScriptActivity: (() => void) | null = null;
+let unsubscribeHookActivity: (() => void) | null = null;
+let sessionRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+// These maps hold one entry per worktree observed this process session.
+// They are bounded by the user's worktree set (not by activity volume); stale
+// entries for deleted worktrees are inert. Persisted statuses follow every
+// chat write, so they outlive a stop; the badge mirror clears on stop.
 const persistedStatuses = new Map<string, PersistedStatus>();
+// The worktrees.json badge mirror as of the latest snapshot.
 const mirroredBadges = new Map<string, MirroredBadges>();
 
 interface DurablePausedPipelineEntry extends PipelineExecutionTarget {
   ancestorIds: readonly string[];
 }
 
+// Durable paused workflows hydrated once at cold start and updated in memory
+// from live lifecycle broadcasts and explicit archive/restore/relocation
+// invalidations.
 const durablePausedByExecutionId = new Map<
   string,
   DurablePausedPipelineEntry
@@ -288,6 +326,8 @@ async function ensureDurablePausedPipelinesHydrated(): Promise<void> {
           durablePausedByExecutionId.set(id, entry);
         }
         hydratedExecutionsDir = executionsDir;
+        // Leave hydration retryable when any execution state file could not be
+        // read so a transiently unreadable pause appears once the file recovers.
         if (unreadableFiles.length > 0) {
           return true;
         }
@@ -315,7 +355,12 @@ async function ensureDurablePausedPipelinesHydrated(): Promise<void> {
   }
 }
 
-function invalidateDurablePausedPipelinesCache(
+/**
+ * Invalidates the durable paused-workflow index after archive, restore,
+ * relocation, or deletion modifies persisted execution files outside live
+ * transitions.
+ */
+export function invalidateDurablePausedPipelinesCache(
   executionIds?: readonly string[],
 ): void {
   if (executionIds && executionIds.length > 0) {
@@ -407,6 +452,8 @@ function buildSessionStatuses(): Map<string, SessionStatus> {
       ),
     });
   }
+  // Delegates are background work (D15): they count toward the worktree's
+  // background tasks, never its streaming turn (turn-state phase 41f).
   for (const target of listBackgroundWorkTargets()) {
     if (!target.hasBackgroundWork) continue;
     const key = statusKey(target.projectId, target.worktreeId);
@@ -419,37 +466,6 @@ function buildSessionStatuses(): Map<string, SessionStatus> {
     });
   }
   return statuses;
-}
-
-function withDaemonChatWork(
-  session: SessionStatus | undefined,
-  daemon: DaemonChatScopeStatus | undefined,
-  key: string,
-): SessionStatus | undefined {
-  if (!daemon || daemon.work.size === 0) return session;
-  const mainBackgroundChats = new Set(
-    listBackgroundWorkTargets()
-      .filter(
-        (target) =>
-          target.hasBackgroundWork &&
-          statusKey(target.projectId, target.worktreeId) === key,
-      )
-      .map(({ chatId }) => chatId),
-  );
-  let isStreaming = session?.isStreaming === true;
-  let backgroundTasks = session?.backgroundTasks ?? 0;
-  for (const [chatId, work] of Array.from(daemon.work)) {
-    isStreaming ||= work.isStreaming;
-    if (!mainBackgroundChats.has(chatId))
-      backgroundTasks += work.backgroundTasks;
-  }
-  return {
-    ...session,
-    isStreaming,
-    ...(backgroundTasks > 0
-      ? { hasBackgroundWork: true, backgroundTasks }
-      : {}),
-  };
 }
 
 function buildExecutionStatuses(
@@ -509,10 +525,9 @@ function combineStatus(
   key: string,
   sessions: Map<string, SessionStatus>,
   executions: Map<string, WorktreeRuntimeStatus>,
-  daemon: DaemonChatScopeStatus | undefined,
 ): WorktreeRuntimeStatus {
-  const session = withDaemonChatWork(sessions.get(key), daemon, key);
-  const persisted = persistedStatuses.get(key) ?? daemon;
+  const session = sessions.get(key);
+  const persisted = persistedStatuses.get(key);
   const execution = executions.get(key);
   const badges = mirroredBadges.get(key);
   const liveLastActivityAt = session?.lastActivityAt;
@@ -529,6 +544,8 @@ function combineStatus(
     ...(session?.backgroundTasks
       ? { backgroundTasks: session.backgroundTasks }
       : {}),
+    // Live chat writes are always at least as fresh as the asynchronously
+    // flushed mirror, so they win over it.
     ...(persisted?.hasUnread === true ||
     (persisted?.hasUnread === undefined && badges?.hasUnread === true)
       ? { hasUnread: true }
@@ -543,11 +560,80 @@ function combineStatus(
   };
 }
 
+function scheduleSessionRefresh(): void {
+  if (!started || sessionRefreshTimer !== null) return;
+  requestDesktopSessionSnapshotInvalidation('runtime-status.session-refresh');
+  // Coalesce a burst of activity into one invalidation request per window.
+  sessionRefreshTimer = setTimeout((): void => {
+    sessionRefreshTimer = null;
+  }, SESSION_REFRESH_DELAY_MS);
+}
+
+export function startWorktreeRuntimeStatusService(): void {
+  if (started) return;
+  started = true;
+  unsubscribeSessionActivity = subscribeChatSessionActivity(
+    scheduleSessionRefresh,
+  );
+  unsubscribeDelegationActivity = subscribeDelegationActivity(
+    scheduleSessionRefresh,
+  );
+  unsubscribeBackgroundWork = subscribeBackgroundWork(scheduleSessionRefresh);
+  unsubscribePipelineCount = subscribeToActiveCountChange(
+    scheduleSessionRefresh,
+  );
+  unsubscribePipelineUpdates = subscribePipelineRunUpdates(
+    scheduleSessionRefresh,
+  );
+  // Only the running-detector flip and exit affect getRunningWorktreeTargets;
+  // filtering keeps per-chunk terminalOutput events from scheduling refreshes.
+  unsubscribeTerminalActivity = workerTerminal.addEventListener(
+    (event): void => {
+      if (event.type === 'runningChanged' || event.type === 'exit') {
+        scheduleSessionRefresh();
+      }
+    },
+  );
+  unsubscribeScriptActivity = subscribeTrackedScriptsChanged(
+    scheduleSessionRefresh,
+  );
+  unsubscribeHookActivity = subscribeActiveHookRunsChanged(
+    scheduleSessionRefresh,
+  );
+}
+
+export function stopWorktreeRuntimeStatusService(): void {
+  started = false;
+  unsubscribeSessionActivity?.();
+  unsubscribeSessionActivity = null;
+  unsubscribeDelegationActivity?.();
+  unsubscribeDelegationActivity = null;
+  unsubscribeBackgroundWork?.();
+  unsubscribeBackgroundWork = null;
+  unsubscribePipelineCount?.();
+  unsubscribePipelineCount = null;
+  unsubscribePipelineUpdates?.();
+  unsubscribePipelineUpdates = null;
+  unsubscribeTerminalActivity?.();
+  unsubscribeTerminalActivity = null;
+  unsubscribeScriptActivity?.();
+  unsubscribeScriptActivity = null;
+  unsubscribeHookActivity?.();
+  unsubscribeHookActivity = null;
+  if (sessionRefreshTimer !== null) {
+    clearTimeout(sessionRefreshTimer);
+    sessionRefreshTimer = null;
+  }
+  mirroredBadges.clear();
+}
+
 export async function getWorktreeRuntimeStatuses(
   inputs: WorktreeRuntimeStatusInput[],
   target?: RemoteControlTarget,
   options?: WorktreeRuntimeStatusOptions,
 ): Promise<Map<string, WorktreeRuntimeStatus>> {
+  // A read answers its caller alone: the Portal snapshot, the desktop session
+  // snapshot or auto-archive.
   const includeSettledPausedPipelines =
     options?.includeSettledPausedPipelines !== false;
   if (includeSettledPausedPipelines) {
@@ -560,6 +646,9 @@ export async function getWorktreeRuntimeStatuses(
       (!target?.workspaceLocalId || target.workspaceLocalId === workspaceId) &&
       (!target?.worktreeLocalId || target.worktreeLocalId === worktree.uuid),
   );
+  // Never reads chat storage: badges come from live chat writes, else from
+  // the worktrees.json mirror every chat write updates; durable activity is
+  // the worktree's own lastTouchedAt, which the snapshot projection merges.
   const statuses = new Map<string, WorktreeRuntimeStatus>();
   for (const { workspaceId, worktree } of selected) {
     const key = statusKey(workspaceId, worktree.uuid);
@@ -567,15 +656,7 @@ export async function getWorktreeRuntimeStatuses(
       hasUnread: (worktree.chatBadges?.unreadChats.length ?? 0) > 0,
       awaitingApproval: (worktree.chatBadges?.approvalChats.length ?? 0) > 0,
     });
-    statuses.set(
-      key,
-      combineStatus(
-        key,
-        sessions,
-        executions,
-        daemonChatScopeStatus(workspaceId, worktree.uuid),
-      ),
-    );
+    statuses.set(key, combineStatus(key, sessions, executions));
   }
   return statuses;
 }
@@ -595,6 +676,10 @@ export function handleChatTabsWritten(
     awaitingApproval,
     lastActivityAt: Date.now(),
   });
+  // A paired main window reads these badges from the session snapshot, so a
+  // change must stale it here: the worktrees.json mirror that would otherwise
+  // signal it is skipped for work entries and refused while records are
+  // read-only (CAN-8353).
   if (
     previous?.hasUnread !== hasUnread ||
     previous.awaitingApproval !== awaitingApproval
@@ -604,8 +689,8 @@ export function handleChatTabsWritten(
 }
 
 export function resetWorktreeRuntimeStatusServiceForTests(): void {
+  stopWorktreeRuntimeStatusService();
   persistedStatuses.clear();
-  mirroredBadges.clear();
   liveNonTerminalParentByExecutionId.clear();
   clearDurablePausedCacheState();
 }

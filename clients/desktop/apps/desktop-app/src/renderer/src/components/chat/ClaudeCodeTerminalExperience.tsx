@@ -14,21 +14,9 @@ import {
   useClaudeTerminalStore,
   type ClaudeTerminalClientState,
 } from '@/stores/claudeTerminalStore';
-import { claudeTerminalInterrupt } from '@/stores/chat/claudeTerminalPrompt';
-import {
-  queuedRowForceAction,
-  type QueuedRowForceAction,
-} from '@/stores/chat/queue-mirror';
-import { localTurnActivity } from '@/stores/chat/turn-activity';
-import type { ChatTab, QueuedChatMessage } from '@/stores/chat/types';
 import { useCancelRunningChatShortcut } from './useCancelRunningChatShortcut';
 import type { ClaudeTerminalLaunchRequest } from '@canopy/desktop-shared/types';
-import {
-  Surface,
-  Button,
-  Inline,
-  LoadingSpinner,
-} from '@canopy/ui-shared/components';
+import { Surface, Button, LoadingSpinner } from '@canopy/ui-shared/components';
 
 const COPY_STARTING = 'Starting Claude Code…';
 const COPY_LAUNCH_FAILED =
@@ -36,14 +24,37 @@ const COPY_LAUNCH_FAILED =
 const COPY_UNAVAILABLE =
   'Claude Code terminal mode is unavailable on this platform.';
 
+/**
+ * Alternate chat experience that mounts the managed Claude Code terminal in
+ * place of the Canopy-native composer/transcript pair. The component is
+ * declarative: it asks {@link useChatStore.ensureClaudeTerminal} to make sure
+ * a terminal is alive for the active chat, then watches
+ * {@link useClaudeTerminalStore} to decide which copy / pane to render.
+ *
+ * Switching back to Canopy unmounts this component without tearing down the
+ * managed terminal — the chatStore is the only renderer caller of
+ * `cleanupClaudeTerminalForNativeSend`, and that path runs from the
+ * Canopy-native send pipeline (Phase F5).
+ */
 export interface ClaudeCodeTerminalExperienceProps {
   projectId: string;
   worktreeId: string;
   chatId: string;
   assistantMode?: ClaudeTerminalLaunchRequest['assistantMode'];
+  /** Optional platform-availability flag from a feature gate. */
   unsupported?: boolean;
+  /**
+   * Whether this experience is rendered inside the panel the user currently
+   * has active. Gates the Escape-to-cancel shortcut, whose listener is
+   * document-level: without this, a second mounted Claude-terminal chat in
+   * another panel would interrupt its agent from an Escape pressed anywhere
+   * in the app (CAN-2309). Defaults to `true` for single-instance hosts
+   * (modals, drawers) where exactly one surface is mounted.
+   */
   isActivePanel?: boolean;
+  /** Owning document for Escape handling when rendered in a popped-out panel. */
   cancelShortcutOwnerDocument?: Document;
+  /** Active chat-panel root used to reject Escape from sibling surfaces. */
   cancelShortcutTargetRootRef?: RefObject<HTMLElement | null>;
 }
 
@@ -71,6 +82,16 @@ export function ClaudeCodeTerminalExperience({
 
     void (async (): Promise<void> => {
       try {
+        await window.api.terminal.write({
+          terminalId,
+          data: '\x03',
+        });
+      } catch (error) {
+        reportRendererConsoleError('Claude terminal Ctrl-C write failed', {
+          error,
+        });
+      }
+      try {
         await window.api.claudeTerminal.interrupt({
           projectId,
           worktreeId,
@@ -78,15 +99,6 @@ export function ClaudeCodeTerminalExperience({
         });
       } catch (error) {
         reportRendererConsoleError('Claude terminal interrupt failed', {
-          error,
-        });
-      }
-    })();
-    void (async (): Promise<void> => {
-      try {
-        await window.api.terminal.write(claudeTerminalInterrupt(terminalId));
-      } catch (error) {
-        reportRendererConsoleError('Claude terminal Ctrl-C write failed', {
           error,
         });
       }
@@ -107,6 +119,14 @@ export function ClaudeCodeTerminalExperience({
     targetRootRef: cancelShortcutTargetRootRef ?? experienceRootRef,
   });
 
+  // CAN-2309: a managed Claude terminal may take the caret when THIS mount
+  // launched it (the user opened Claude Code here), but not when it is simply
+  // re-rendered for an already-running runtime — returning to a task must
+  // leave the caret where the user left it.
+  // Restart is an explicit gesture, but it does NOT remount this component —
+  // it only bumps `launchAttempt`. The launch entitlement below is one-shot
+  // and armed only at first mount, so restart needs its own intent record or
+  // the user clicks Restart and the caret stays wherever it was (CAN-2309).
   const restartPendingRef = useRef(false);
   const restartRelaunchSeenRef = useRef(false);
   const observedFirstRuntimeRef = useRef(false);
@@ -124,6 +144,12 @@ export function ClaudeCodeTerminalExperience({
     }
     if (!launchedDuringThisMountRef.current) return;
     if (!runtime.terminalId) return;
+    // Keep the claim pending while this panel is inactive rather than
+    // consuming it. The launch is asynchronous, so the terminal id routinely
+    // arrives after the user has switched away; clearing the flag first would
+    // permanently forget that this mount launched the terminal, and coming
+    // back to the task would never focus it. `isActivePanel` is in this
+    // effect's deps, so returning here re-runs the claim when it flips true.
     if (!isActivePanel) return;
     launchedDuringThisMountRef.current = false;
     requestTerminalFocus(
@@ -138,6 +164,11 @@ export function ClaudeCodeTerminalExperience({
     setLaunchAttempt((value) => value + 1);
   }, []);
 
+  // Honor a restart gesture once the relaunch has actually produced a ready
+  // runtime. Waiting for a non-ready phase first matters because the runtime
+  // that was on screen when Restart was clicked can still read `ready` for a
+  // tick, and claiming off that one would target the terminal being replaced.
+  // Deferral while inactive mirrors the launch path above.
   useEffect(() => {
     if (!restartPendingRef.current) return;
     if (runtime === undefined) return;
@@ -157,6 +188,11 @@ export function ClaudeCodeTerminalExperience({
     );
   }, [isActivePanel, runtime]);
 
+  // The send path owns the launch only when it queued a prompt to ride along
+  // as the CLI's initial argument. A pending auto send WITHOUT a queued
+  // message means the prompt was written directly into a live terminal (e.g.
+  // after a renderer reload) — this mount effect must still run then, because
+  // it doubles as the renderer's rehydration path for live runtimes.
   const hasQueuedMessages = useChatTabRenderState(
     { projectId, worktreeId, chatId },
     ({ tab }) => (tab?.queuedMessages.length ?? 0) > 0,
@@ -167,7 +203,14 @@ export function ClaudeCodeTerminalExperience({
     hasQueuedMessages;
   useEffect(() => {
     if (unsupported) return;
+    // While an auto-mode send is pending and no terminal exists yet, the
+    // send path owns the launch and passes the prompt as the CLI's initial
+    // argument. Launching from here would race it with a promptless launch,
+    // win the in-flight dedupe, and strand the prompt (it would then be
+    // pasted into a TUI that is still booting and get swallowed).
     if (autoSendOwnsLaunch) return;
+    // The store guarantees idempotency, so re-running this effect on
+    // dependency changes simply resolves with the already-launched runtime.
     void ensureClaudeTerminal(
       chatId,
       { projectId, worktreeId },
@@ -183,6 +226,8 @@ export function ClaudeCodeTerminalExperience({
     assistantMode,
     unsupported,
     autoSendOwnsLaunch,
+    // Re-fire when the user clicks Restart — `setLaunchAttempt` bumps the
+    // counter so the store gets another `ensureLaunch` call.
     launchAttempt,
   ]);
 
@@ -243,7 +288,13 @@ export function ClaudeCodeTerminalExperience({
     >
       <TerminalPane
         terminalId={runtime.terminalId}
+        // We only reach this branch once the runtime is `ready` and the
+        // turn-state has narrowed away from the `'exited'` / `'starting'`
+        // variants above, so the PTY is always live here.
         live
+        // The managed PTY is created (and lazy-attached) by the launch
+        // pathway in the main process; the renderer never restores it on
+        // mount the way the drawer terminals do.
         restoreOnMount={false}
         readOnlyMessage={null}
         addToChatSelectionHelper={false}
@@ -251,12 +302,12 @@ export function ClaudeCodeTerminalExperience({
         focused={isActivePanel}
         onFocus={(): void => {}}
       />
-      <KeptPromptLine
-        projectId={projectId}
-        worktreeId={worktreeId}
-        chatId={chatId}
-      />
       {runtime.firstOutputAt === undefined ? (
+        // A freshly spawned CLI boots silently for seconds (binary cold
+        // read, plugin/config load, session resume). Keep the starting copy
+        // over the pane until the PTY produces output so the user never
+        // stares at a blank screen; the pane stays mounted underneath so it
+        // attaches and sizes the PTY correctly while hidden.
         <Surface
           data-testid="claude-code-experience-booting"
           variant="pane"
@@ -269,91 +320,6 @@ export function ClaudeCodeTerminalExperience({
         </Surface>
       ) : null}
     </div>
-  );
-}
-
-const KEPT_PROMPT_ACTIONS: Record<QueuedRowForceAction, string> = {
-  'run-now': 'Run now',
-  'start-now': 'Start now',
-  interrupt: 'Interrupt',
-  retry: 'Try again',
-};
-const KEPT_PROMPT_HIDE_MS = 1_500;
-
-function keptPromptOf(tab: ChatTab | undefined): QueuedChatMessage | undefined {
-  const head = tab?.queuedMessages[0];
-  return head?.dispatchOptions?.acceptedInputId !== undefined &&
-    head.reason !== undefined
-    ? head
-    : undefined;
-}
-
-function KeptPromptLine(
-  target: Pick<
-    ClaudeCodeTerminalExperienceProps,
-    'projectId' | 'worktreeId' | 'chatId'
-  >,
-): JSX.Element | null {
-  const reason = useChatTabRenderState(
-    target,
-    ({ tab }) => keptPromptOf(tab)?.reason,
-  );
-  const action = useChatTabRenderState(target, ({ tab, runtime }) => {
-    const kept = keptPromptOf(tab);
-    return tab && kept
-      ? queuedRowForceAction(kept, localTurnActivity(tab, Date.now(), runtime))
-      : undefined;
-  });
-  const [lastReason, setLastReason] = useState(reason);
-  const [lastAction, setLastAction] = useState(action);
-  useEffect(() => {
-    if (reason !== undefined) {
-      setLastReason(reason);
-      setLastAction(action);
-      return undefined;
-    }
-    const timer = setTimeout(
-      () => setLastReason(undefined),
-      KEPT_PROMPT_HIDE_MS,
-    );
-    return (): void => clearTimeout(timer);
-  }, [reason, action]);
-  const shownReason = reason ?? lastReason;
-  const shownAction = reason === undefined ? lastAction : action;
-  if (shownReason === undefined) return null;
-  return (
-    <Surface
-      data-testid="claude-code-kept-prompt"
-      variant="pane"
-      role="status"
-      padding="compact-toolbar"
-      className="absolute inset-x-0 top-0 z-10"
-    >
-      <Inline gap="item">
-        <span className="min-w-0 flex-1 text-s fg-secondary">
-          {shownReason}
-        </span>
-        {shownAction ? (
-          <Button
-            variant="secondary"
-            size="compact"
-            data-testid="claude-code-kept-prompt-action"
-            disabled={reason === undefined}
-            onClick={(): void => {
-              const { worktreeChats, forceQueuedMessage } =
-                useChatStore.getState();
-              const tab = worktreeChats[
-                `${target.projectId}/${target.worktreeId}`
-              ]?.tabs.find(({ id }) => id === target.chatId);
-              if (keptPromptOf(tab))
-                forceQueuedMessage(0, target, { releaseHold: true });
-            }}
-          >
-            {KEPT_PROMPT_ACTIONS[shownAction]}
-          </Button>
-        ) : null}
-      </Inline>
-    </Surface>
   );
 }
 

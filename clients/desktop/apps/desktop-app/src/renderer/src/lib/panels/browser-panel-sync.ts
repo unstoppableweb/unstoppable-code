@@ -1,3 +1,37 @@
+/**
+ * Browser panel ⇄ session lifecycle coordinator.
+ *
+ * The single renderer authority translating PERMANENT panel removal into
+ * PERMANENT browser-session destruction. Modeled on `chat-panel-sync`:
+ * it lives OUTSIDE the stores (the layout store stays a pure grid model and
+ * the browser store stays panel-agnostic), installs one out-of-store
+ * subscription to committed panel-layout changes, and coalesces to one
+ * microtask sweep per committed mutation with a `syncing` guard against
+ * recursive store updates.
+ *
+ * Sweep semantics:
+ * - Bindings are compared per OWNER worktree, and only when that worktree's
+ *   layout family existed both before and after the committed mutation —
+ *   worktree unmount, layout-cache eviction, and `disposeLayout` teardown
+ *   remove the whole family and are ignored (layout teardown is not
+ *   tab-by-tab closing).
+ * - A browser id bound before but missing from the committed layout was
+ *   CLOSED (any close source: tab close button, batch Close Others/Right/
+ *   Left/All, group close, commands, App Advisor, context menus, test API):
+ *   its session is permanently destroyed via the idempotent
+ *   `destroyBrowser`.
+ * - Move, reorder, pin, collapse, maximize, hide/show, tab switch, and
+ *   atomic inter-group transfer keep the binding present in the committed
+ *   layout, so sessions are preserved. Multi-commit grid operations coalesce
+ *   into one sweep, so intermediate absence is never observed.
+ * - Ids mid-activation (`isBrowserActivationPending`) and the migration
+ *   recovery placeholder are never destroyed. Closing a recovery placeholder
+ *   destroys nothing.
+ * - An independent main-process `destroyed` push event removes the matching
+ *   panel + local session via {@link handleBrowserDestroyedEvent}; the id is
+ *   remembered so the resulting sweep does not re-issue a destroy (no
+ *   destroy loop). Shutdown does not emit this event.
+ */
 import {
   getAuxPanelLayoutOwnerKey,
   usePanelLayoutStore,
@@ -15,8 +49,18 @@ let syncing = false;
 let pendingSweep = false;
 let unsubscribePanels: (() => void) | null = null;
 
+/**
+ * Bound browser ids per owner worktree key at the END of the last sweep.
+ * Ids present here but missing from the live committed layout were closed on
+ * the panel side and propagate to permanent session destruction.
+ */
 let lastBrowserBindings = new Map<string, Set<string>>();
 
+/**
+ * Browser ids whose removal was driven by a main-process `destroyed` push
+ * event. The next sweep observes their binding disappear and must NOT
+ * re-issue a destroy (the session is already gone).
+ */
 const destroyedByEvent = new Set<string>();
 
 interface PendingBrowserDestruction {
@@ -28,6 +72,13 @@ interface PendingBrowserDestruction {
   inFlight: boolean;
 }
 
+/**
+ * Material destroy failures must remain retryable after the panel binding is
+ * gone. Without this table the settled binding snapshot forgets the close and
+ * no future layout mutation necessarily reissues it, leaving an invisible
+ * persisted session forever. Retries are exact-ID, idempotent, and back off;
+ * rebinding the browser or tearing down the whole layout family cancels them.
+ */
 const pendingDestructions = new Map<string, PendingBrowserDestruction>();
 const DESTRUCTION_RETRY_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
 
@@ -46,6 +97,7 @@ function splitWorktreeKey(worktreeKey: string): {
   };
 }
 
+/** `ownerWorktreeKey → bound browser ids` across every layout family. */
 function collectBrowserBindingsByOwner(
   layouts: Record<string, WorktreePanelLayout>,
 ): Map<string, Set<string>> {
@@ -142,6 +194,8 @@ function requestBrowserDestruction(
   const key = destructionKey(ownerKey, browserId);
   const existing = pendingDestructions.get(key);
   if (existing !== undefined) {
+    // A rollback request is stronger than a normal close request: it must
+    // keep retrying even when the layout family has not mounted yet.
     existing.cancelWhenLayoutMissing =
       existing.cancelWhenLayoutMissing && cancelWhenLayoutMissing;
     attemptBrowserDestruction(existing);
@@ -159,6 +213,11 @@ function requestBrowserDestruction(
   attemptBrowserDestruction(record);
 }
 
+/**
+ * Roll back a freshly-created session that could not be bound to a panel.
+ * Uses the same exact-ID retry/backoff path as a normal panel close, so a
+ * transient persistence failure cannot strand an invisible session.
+ */
 export function requestBrowserSessionDestruction(
   projectId: string,
   worktreeId: string,
@@ -167,6 +226,15 @@ export function requestBrowserSessionDestruction(
   requestBrowserDestruction(`${projectId}/${worktreeId}`, browserId, false);
 }
 
+/**
+ * Removes a session the caller just opened but could not place or keep
+ * (renderer-first opens bind their panel before the backend create lands).
+ * Destroys the session exact-ID, then removes any bound panel without a
+ * second destroy. When destruction fails, closing the bound panel hands the
+ * retry to the normal close path; an unbound session gets the rollback retry.
+ * Callers must release any pending activation for `browserId` first, or the
+ * close sweep would skip it.
+ */
 export async function discardOpenedBrowser(
   projectId: string,
   worktreeId: string,
@@ -185,12 +253,18 @@ export async function discardOpenedBrowser(
   handleBrowserDestroyedEvent(browserId);
 }
 
+/** A panel bound to a browser session, located by layout and group. */
 export interface BrowserPanelBinding {
   layoutKey: string;
   groupId: string;
   panelId: string;
 }
 
+/**
+ * Every panel bound to `browserId` across all layout families, including
+ * auxiliary (App Advisor) layouts. Tabs not yet bound to a session are
+ * skipped.
+ */
 export function findBrowserPanelBindings(
   browserId: string,
 ): BrowserPanelBinding[] {
@@ -212,6 +286,7 @@ export function findBrowserPanelBindings(
   return bindings;
 }
 
+/** Closes every panel bound to `browserId`; returns whether any existed. */
 function closeBoundBrowserPanels(browserId: string): boolean {
   const bindings = findBrowserPanelBindings(browserId);
   keepingFocus(() => {
@@ -224,6 +299,11 @@ function closeBoundBrowserPanels(browserId: string): boolean {
   return bindings.length > 0;
 }
 
+/**
+ * Runs `close` and then gives focus back to the element that had it (the
+ * chat composer, say) if closing a page's group dropped it: removing a grid
+ * view reinserts its neighbor, which loses DOM focus.
+ */
 function keepingFocus(close: () => void): void {
   const focused =
     typeof document !== 'undefined' &&
@@ -252,6 +332,9 @@ function runSweep(): void {
     )) {
       const current = bindingsNow.get(ownerKey);
       if (current === undefined) {
+        // The whole family was disposed (worktree unmounted / archived /
+        // cache-evicted); that is layout teardown, not closing — leave the
+        // sessions alone.
         continue;
       }
       for (const browserId of Array.from(previous)) {
@@ -259,12 +342,15 @@ function runSweep(): void {
           continue;
         }
         if (isRecoveryBrowserId(browserId)) {
+          // The migration recovery placeholder binds no real session.
           continue;
         }
         if (isBrowserActivationPending(browserId)) {
+          // Mid-activation (e.g. re-inserting after an atomic transfer).
           continue;
         }
         if (destroyedByEvent.delete(browserId)) {
+          // Already destroyed by the main process; do not loop.
           continue;
         }
         requestBrowserDestruction(ownerKey, browserId);
@@ -291,6 +377,11 @@ function scheduleSweep(): void {
   });
 }
 
+/**
+ * Handles an independent main-process `destroyed` push event: removes the
+ * matching bound panel (when one exists) and the local session mirror, and
+ * prevents the resulting sweep from re-issuing a destroy.
+ */
 export function handleBrowserDestroyedEvent(browserId: string): void {
   for (const record of Array.from(pendingDestructions.values())) {
     if (record.browserId === browserId) {
@@ -311,6 +402,8 @@ export function handleBrowserDestroyedEvent(browserId: string): void {
   } finally {
     syncing = false;
   }
+  // Refresh the settled binding snapshot so the panel removal above does not
+  // read as a user close on the next sweep.
   lastBrowserBindings = collectBrowserBindingsByOwner(
     usePanelLayoutStore.getState().layouts,
   );
@@ -324,6 +417,11 @@ export function handleBrowserDestroyedEvent(browserId: string): void {
   }
 }
 
+/**
+ * Installs the lifecycle subscription (idempotent; called from
+ * `PanelGridSurface` beside the chat sync bridge) and seeds the binding
+ * snapshot from the current committed layouts.
+ */
 export function initBrowserPanelSync(): void {
   if (installed) {
     return;
@@ -344,6 +442,7 @@ export function initBrowserPanelSync(): void {
   });
 }
 
+/** Test-only: tears down the subscription and clears all module state. */
 export function resetBrowserPanelSyncForTests(): void {
   unsubscribePanels?.();
   unsubscribePanels = null;

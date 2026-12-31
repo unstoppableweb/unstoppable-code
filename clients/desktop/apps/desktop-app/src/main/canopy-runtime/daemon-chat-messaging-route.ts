@@ -1,4 +1,3 @@
-import { checkWindowSend } from './window-send-admission';
 import {
   runAgentHostWrite,
   type AgentHostWriteAttempt,
@@ -18,40 +17,36 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import {
   agentSendFromCaller,
-  hostSendFromCaller,
   capturedLegacyChatMessageCommand,
 } from './core-chat-message-command-adapter';
-import {
-  PICKED_ROUTE,
-  staysInMain,
-  type ChatSendRouteFacts,
-} from './chat-send-route-facts';
-import { namesMainHostedRow } from './daemon-chat-main-hosted-offer-wire';
 import type { ChatScopeGuard } from './daemon-chat-route';
-import {
-  composedChatSendCommandId,
-  noteComposedSendSessionFailure,
-  isTrustedAttachmentSend,
-  trustedHostSendFeature,
-} from './daemon-host-send-trust';
-import {
-  isDaemonRoutableCaller,
-  isMainFeatureChatCaller,
-} from './daemon-routable-caller';
-import {
-  admitTrustedHostSend,
-  connectTrustedMainSends,
-} from './daemon-trusted-host-connection';
-import { planSendAttemptOf, planSendFromCaller } from './plan-send-attempt';
-import { sendRepeatingWhileBusy } from './service-overload-repeat';
-import { daemonUnreachableReason } from './electron-daemon-connection';
-import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   assertDaemonChatWriter,
   openDaemonChatSession,
   resolveDaemonChatRoute,
   typedChatDaemonError,
 } from './daemon-chat-session';
+
+/**
+ * CAN-9199 S31a: desktop route for `core.chat.message.send`. Under
+ * `in_process` (the compiled production rows today) the in-process message
+ * adapter answers every send as before. Under `daemon`, a terminal initial
+ * prompt commit (`origin.kind: 'terminalInitialPrompt'`) whose legacy command
+ * carries nothing beyond the wire params goes to `core-daemon` over Electron
+ * main's proven-peer `core.chat.write` session, with no in-process fallback:
+ * an unreachable daemon throws typed, a lost reply after dispatch throws
+ * `CanopyOutcomeUnknownError`, and a daemon refusal stays typed.
+ *
+ * CAN-9199 B2-A (S31b): under `daemon` a standard send whose legacy command
+ * carries only wire fields goes to the daemon too, where its turn launches
+ * through the chat host's turn runs (CAN-9909 8-C); until 8-C composes a
+ * provider launch, the daemon answers it `applied` with `turnDispatch:
+ * 'failed'` and records the unaccepted end. A send or terminal prompt
+ * carrying main-only state (attachments, file references, pending system
+ * instructions, input mode, watcher facts, execution options) is refused
+ * typed under `daemon`, because the wire params cannot carry it and nothing
+ * falls back (Ruling 17:58 Q3).
+ */
 
 export const DAEMON_CHAT_MESSAGING_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
@@ -68,6 +63,7 @@ type SendInstructions = Pick<
 type SendParams = CanopyInstructionParams<'core.chat.message.send'>;
 type SendResult = CanopyInstructionResult<'core.chat.message.send'>;
 
+/** The daemon's side of a routed send; tests inject one. */
 export interface DaemonChatMessagingWrites {
   send(
     params: SendParams,
@@ -81,72 +77,36 @@ export interface ChatMessagingRouteOptions {
   readonly route?: () => AgentHostRoute;
   readonly daemon?: DaemonChatMessagingWrites;
   readonly platform?: () => PlatformOperatingSystem | null;
-  readonly onLaunchPromptSaved?: (params: SendParams) => Promise<void>;
 }
 
-const startsPlan = (params: SendParams): boolean =>
-  params.planReviewApproval !== undefined ||
-  params.trackedPlanImplementation !== undefined;
-
+/** Electron main's chat sends on its proven-peer daemon session. */
 export const electronDaemonChatMessagingWrites: DaemonChatMessagingWrites = {
   send: async (params, attempt, signal, metadata) => {
-    const client = await (
-      params.hostSend === undefined && params.initiationSource === undefined
-        ? openDaemonChatSession('electron-main:chat-messaging', [
-            'core.chat.write',
-            ...(startsPlan(params) ? (['core.chat.agentSend'] as const) : []),
-            ...(params.botModeOrigins !== undefined
-              ? (['core.chat.ingest'] as const)
-              : []),
-          ])
-        : connectTrustedMainSends()
-    ).catch((error: unknown) => {
-      noteComposedSendSessionFailure(
-        params.commandId,
-        daemonUnreachableReason(error) === 'connect_timeout',
-      );
-      throw error;
-    });
-    checkWindowSend(params.messageId, true);
+    const client = await openDaemonChatSession('electron-main:chat-messaging', [
+      'core.chat.write',
+    ]);
     attempt.markReached();
     attempt.markDispatched();
-    return sendRepeatingWhileBusy(
-      {
-        chatId: params.chatId,
-        messageId: params.messageId,
-        signal,
-        deadlineAt: metadata?.deadlineAt,
-      },
-      () =>
-        client.instruction('core.chat.message.send', params, {
-          signal,
-          metadata,
-        }),
-    );
+    return client.instruction('core.chat.message.send', params, {
+      signal,
+      metadata,
+    });
   },
 };
 
-export type { ChatSendRouteFacts };
-
+/** Where a terminal prompt commit runs: the injected route, else the compiled one. */
 export function resolveChatMessagingRoute(
   options: ChatMessagingRouteOptions = {},
 ): () => AgentHostRoute {
   return resolveDaemonChatRoute(DAEMON_CHAT_MESSAGING_PLATFORMS, options);
 }
 
-export function resolveChatSendRoute(
-  options: ChatMessagingRouteOptions = {},
-): (send: ChatSendRouteFacts) => AgentHostRoute {
-  const route = resolveChatMessagingRoute(options);
-  return (send) =>
-    route() === 'daemon' &&
-    (send.deferredToolsAllowed === false
-      ? !staysInMain(send)
-      : send[PICKED_ROUTE] === 'daemon')
-      ? 'daemon'
-      : 'in_process';
-}
-
+/**
+ * Whether the daemon route takes this send. One carrying host state the wire
+ * cannot carry is refused typed: after the chat-row flip it never writes in
+ * process (Ruling 17:58 Q3). The flip is gated on the S31b wire revision
+ * (CAN-9909 8-C `core.chat.turn.launch`) carrying the composer's fields.
+ */
 function isRoutableSend(params: SendParams): boolean {
   if (capturedLegacyChatMessageCommand()?.carriesHostState === true)
     throw new CanopyOperationError({
@@ -164,17 +124,7 @@ function isRoutableSend(params: SendParams): boolean {
   );
 }
 
-async function noteLaunchPromptSaved(
-  params: SendParams,
-  note: ChatMessagingRouteOptions['onLaunchPromptSaved'],
-): Promise<void> {
-  try {
-    await note?.(params);
-  } catch (error) {
-    logMainProcessWarn('[chat-summary] Terminal naming failed to start', error);
-  }
-}
-
+/** Wraps `core.chat.message.send` with the daemon route; no fallback once routed. */
 export function routeChatMessagingInstructions(
   inProcess: SendInstructions,
   guard: ChatScopeGuard,
@@ -184,35 +134,12 @@ export function routeChatMessagingInstructions(
   const daemon = options.daemon ?? electronDaemonChatMessagingWrites;
   return {
     'core.chat.message.send': async (params, context) => {
+      // CAN-9909 SO-1: never relayed on main's peer, whatever the route.
       if (params.agentSend !== undefined) throw agentSendFromCaller();
-      if (params.stagePrompt !== undefined || params.remoteBridge !== undefined)
-        throw hostSendFromCaller();
-      if (
-        (params.launchIntent !== undefined ||
-          params.botModeOrigins !== undefined) &&
-        composedChatSendCommandId() !== params.commandId
-      )
-        throw hostSendFromCaller();
-      if (
-        params.hostSend !== undefined &&
-        (trustedHostSendFeature() !== params.hostSend.feature ||
-          !isMainFeatureChatCaller(context.caller, params.hostSend.feature))
-      )
-        throw hostSendFromCaller();
-      if (params.hostSend || params.initiationSource !== undefined)
-        admitTrustedHostSend(params, context.caller);
-      if (namesMainHostedRow(params)) throw hostSendFromCaller();
-      if (params.hostAttachments !== undefined && !isTrustedAttachmentSend())
-        throw hostSendFromCaller();
       if (route() !== 'daemon' || !isRoutableSend(params)) {
         return inProcess['core.chat.message.send'](params, context);
       }
-      if (
-        startsPlan(params) &&
-        (!planSendAttemptOf(params.messageId)?.names(params) ||
-          !isDaemonRoutableCaller(context.caller))
-      )
-        throw planSendFromCaller();
+      // CAN-9199 CQ-2a: this computer's callers only, before any daemon call.
       assertDaemonChatWriter(context.caller, 'core.chat.message.send');
       if (
         params._meta.idempotencyKey !== params.commandId ||
@@ -225,7 +152,7 @@ export function routeChatMessagingInstructions(
       const legacy = capturedLegacyChatMessageCommand();
       const { deadlineAt, traceparent, tracestate } = context.metadata;
       try {
-        const sent = await guard(
+        return await guard(
           {
             projectId: params.scope.workspaceId,
             worktreeId: params.scope.worktreeId,
@@ -240,17 +167,12 @@ export function routeChatMessagingInstructions(
                   traceparent,
                   tracestate,
                 });
+                // As the in-process adapter: admission ends once the write is sent.
                 legacy?.releaseAdmission();
                 return sent;
               },
             }),
         );
-        if (
-          params.origin?.kind === 'terminalInitialPrompt' &&
-          (sent.outcome === 'applied' || sent.outcome === 'already_applied')
-        )
-          void noteLaunchPromptSaved(params, options.onLaunchPromptSaved);
-        return sent;
       } catch (error) {
         throw typedChatDaemonError(error);
       }
@@ -258,6 +180,10 @@ export function routeChatMessagingInstructions(
   };
 }
 
+/**
+ * Wraps the chat message adapter so terminal prompt commits follow the daemon
+ * route; every other send and the queue instructions keep their handlers.
+ */
 export function wrapChatMessageAdapterWithDaemonMessagingRoute(
   adapter: {
     readonly instructions?: Partial<

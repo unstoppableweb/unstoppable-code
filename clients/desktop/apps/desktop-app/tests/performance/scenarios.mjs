@@ -1,4 +1,3 @@
-import { CODEX_PLUGINS_DISABLED } from './baseline-admission.mjs';
 import {
   prepareSidebarReorder,
   runSidebarReorder,
@@ -10,11 +9,6 @@ import {
   verifyDelegationHistoryChildStream,
 } from './delegation-heavy-history-scenario.mjs';
 import { createLaunchWallClock } from './scenario-wall-time.mjs';
-import {
-  chatDeviceMcpServerRecords,
-  prepareWithChatDeviceMcpObserver,
-  verifyChatDeviceMcpLaunches,
-} from './chat-device-mcp-servers.mjs';
 import {
   cleanupCloudCoworkFirstOpen,
   cloudCoworkFirstOpenLaunchEnv,
@@ -52,7 +46,6 @@ import { workflowDesignerScenarios } from './workflow-designer-scenario.mjs';
 import { turnCardsSharingScenarios } from './turn-cards-sharing-scenario.mjs';
 import {
   FALLBACK_BASELINE_READ_MS,
-  measureRetainedPhases,
   padRetainedWorktreeRow,
   retainedIdleRates,
   retainedEventWork,
@@ -141,11 +134,7 @@ import {
   summarizeLabTranscriptCheckpoint,
   updateLabTranscript,
 } from '../electron/lab-transcript-driver.mjs';
-import {
-  CanopyAppDriver,
-  closePanelTab,
-  windowSendStamp,
-} from '../electron/canopyApp.mjs';
+import { CanopyAppDriver, closePanelTab } from '../electron/canopyApp.mjs';
 import { selectModelOption } from '../electron/model-selection-fixture.mjs';
 import {
   openActivitySectionTab,
@@ -179,7 +168,6 @@ import {
   closeCanopy,
   registerElectronTerminalObservation,
   launchCanopy,
-  isolatedCodexPluginStartupSyncStarted,
   getMainWindow,
   RENDERER_CODE_CACHE_SCHEME_ENV,
 } from '../electron/launchCanopy.mjs';
@@ -207,42 +195,7 @@ import {
   seedWatchers,
   seedWorktreeChat,
 } from '../electron/seeders/index.mjs';
-import { HOLDS_MOCK_PORT, PERFORMANCE_MOCK_BASE_URL } from './mock-server.mjs';
-import {
-  assessMcpOAuthPerfForwarding,
-  cleanupMcpOAuthPerfFixture,
-  describeMcpOAuthPerfRuntime,
-  fetchMcpOAuthPerfModelRequests,
-  MCP_OAUTH_PERF_COMPLETION_TEXT,
-  MCP_OAUTH_PERF_MARKER,
-  MCP_OAUTH_PERF_REQUEST_TAG,
-  MCP_OAUTH_PERF_SERVICE_LOG_PATTERN,
-  MCP_OAUTH_PERF_SERVICE_TIMEOUT_MS,
-  MCP_OAUTH_PERF_TAB_ID,
-  mcpOAuthPerfApprovalRules,
-  mcpOAuthPerfConversation,
-  mcpOAuthPerfPluginSelections,
-  mcpOAuthPerfPrimeFacts,
-  mcpOAuthPerfPrimeSettle,
-  mcpOAuthPerfReadingShowsOutage,
-  mcpOAuthPerfUserMessage,
-  prepareMcpOAuthPerfFixture,
-  primeMcpOAuthPerfLaunch,
-  readMcpOAuthPerfBackgroundService,
-  readMcpOAuthPerfDaemonPid,
-  readMcpOAuthPerfProxyHealth,
-  readMcpOAuthPerfServiceLogTail,
-  readMcpOAuthPerfToolsCache,
-  redactMcpOAuthPerfText,
-  seedMcpOAuthPerfFiles,
-  summarizeMcpOAuthPerfModelRequests,
-  summarizeMcpOAuthPerfServerStatus,
-  summarizeMcpOAuthPerfServiceWait,
-  summarizeMcpOAuthPerfTranscript,
-  summarizeMcpOAuthPerfUpstream,
-  waitForMcpOAuthPerfBackgroundService,
-  watchMcpOAuthPerfMainLog,
-} from './mcp-oauth-perf.mjs';
+import { PERFORMANCE_MOCK_BASE_URL } from './mock-server.mjs';
 import { MOCK_GUEST_ACCOUNT_ID } from '../electron/mock-server/routes/cloud.mjs';
 import {
   APP_WORK_SOURCES,
@@ -262,24 +215,10 @@ import {
 } from './monitor.mjs';
 import {
   WORK_RATCHET_PROFILE,
-  MULTI_CHAT_CLAUDE_MAX_STEPS,
-  multiChatClaudeStepCount,
-  multiChatCodexQuickCommands,
   assertDelegationEligibility,
   DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION,
-  needsStagedDaemon,
   performanceDataRootParent,
 } from './profiles.mjs';
-import { stagedDaemonLaunchEnv } from './staged-daemon.mjs';
-import { watchProcessGroupMemory } from './process-group-memory.mjs';
-import {
-  deliveryError,
-  expectedClaudeDelivery,
-  expectedCodexDelivery,
-  multiChatUserMessage,
-  numberedReadOutput,
-  waitForSavedDelivery,
-} from './multi-chat-delivery.mjs';
 import { toolActiveTurnTaskKind } from './scaling-ratios.mjs';
 import {
   checkoutWritesTailLast,
@@ -311,7 +250,6 @@ import { assessCodexSubagentThreadRouting } from './mixed-provider-validation.mj
 import {
   captureScenarioFailure,
   createPerformanceLaunchObserver,
-  failedRunCounters,
 } from './scenario-failure-diagnostics.mjs';
 import {
   LEDGER_FIXTURE_COWORK_ID,
@@ -339,6 +277,7 @@ import { performanceScenarioStatus } from './scenario-status.mjs';
 import { settlePerformanceScenario } from './smoke-acceptance.mjs';
 import { percentile } from './statistics.mjs';
 
+// apps/desktop-app/tests/performance/ -> repository root
 const PERF_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../../../..',
@@ -425,6 +364,7 @@ class RendererPaintTimeoutError extends Error {
 
 const WAIT_UNTIL_TIMEOUT = Symbol('wait-until-timeout');
 
+/** Thrown by a `waitUntil` check whose condition can no longer be met. */
 export class FatalWaitError extends Error {
   constructor(message) {
     super(message);
@@ -484,6 +424,8 @@ export async function drainTransientItems({
         await dismissFirst();
         dismissedCount += 1;
       } catch (error) {
+        // Auto-dismiss can remove a toast while its button is becoming stable.
+        // Recount under the existing deadline; a persistent obstruction fails.
         if (error?.name !== 'TimeoutError') throw error;
       }
     } else {
@@ -497,6 +439,13 @@ export async function drainTransientItems({
   );
 }
 
+/**
+ * Flattens the E2E transcript accumulator
+ * (`renderer/src/lib/transcript-performance.ts`) into work counters: each
+ * stage's run count (`<stage>.count`), its work units (`<stage>.work.<unit>`),
+ * and the named counters (`counters.<name>`). Stage timings stay with the
+ * monitor summary; they are not work.
+ */
 export function projectTranscriptWork(snapshot) {
   const flat = {};
   for (const [stage, aggregate] of Object.entries(snapshot?.stages ?? {})) {
@@ -513,6 +462,11 @@ export function projectTranscriptWork(snapshot) {
   return flat;
 }
 
+/**
+ * The work done between two `sampleWork()` samples: the signed change of every
+ * observed counter, per source. A source missing from either end is left out,
+ * and its sampling error is kept so the scenario can discard that source.
+ */
 export function bracketWork(start, end) {
   const work = {};
   if (start?.transcript && end?.transcript) {
@@ -529,6 +483,7 @@ export function bracketWork(start, end) {
     const before = start?.[source];
     const after = end?.[source];
     if (!before || !after) continue;
+    // A reset (or a renderer reload) between the samples hides the change.
     if (before.generation === after.generation) {
       work[source] = diffWorkCounters(before.counters, after.counters);
     } else {
@@ -539,6 +494,12 @@ export function bracketWork(start, end) {
   return work;
 }
 
+/**
+ * Work over the whole measured window (the phase boundary). The transcript
+ * accumulator is installed empty at monitor start, so its final values are
+ * the window's work. A source with any sampling error, in the window or in a
+ * task bracket, is dropped so no partial count reaches the metrics.
+ */
 export function scenarioWorkCounters(summary, tasks = []) {
   const errors = [
     ...(summary?.workErrors ?? []),
@@ -565,12 +526,17 @@ export function scenarioWorkCounters(summary, tasks = []) {
       work[source] = summary.appWork[source];
     }
   }
+  // Evidence of which backend served routed reads; not a work metric source.
   if (summary?.routeWork) work[ROUTE_EVIDENCE_SOURCE] = summary.routeWork;
+  // W5 store evidence for the store arms (CAN-5532); not a work metric source.
   if (summary?.w5Work) work[W5_EVIDENCE_SOURCE] = summary.w5Work;
   if (errors.length > 0) work.errors = errors;
   return work;
 }
 
+/** Pull the transcript-page invoke and estimated main-to-renderer bytes from
+ * one task bracket. Byte samples exist only when the counters profile enabled
+ * IPC estimation; invoke counts are always collected by the work monitor. */
 export function chatSwitchTranscriptPageCounters(task) {
   const ipc = task?.work?.ipc ?? {};
   const byteCounters = Object.entries(ipc).filter(
@@ -591,6 +557,8 @@ export function chatSwitchTranscriptPageCounters(task) {
 
 export async function recordTask(tasks, kind, operation, metadata = {}) {
   const taskId = `${kind}:${tasks.length + 1}`;
+  // Work brackets sample outside the timed window and its renderer and trace
+  // marks, so collecting counters never adds to a task's duration.
   const workStart = await tasks.workSample?.();
   await tasks.traceMark?.(`task:start:${taskId}`)?.catch(() => undefined);
   const rendererStart = await tasks.rendererMark?.(`task:start:${taskId}`);
@@ -629,6 +597,12 @@ export async function recordTask(tasks, kind, operation, metadata = {}) {
   }
 }
 
+/**
+ * Copies a typing operation's `performanceTaskMetrics` onto its recorded
+ * task and derives the per-character key-to-paint fields from them. Shared
+ * by `recordResponsiveTask` and the scenarios that record a typing burst
+ * with `recordTask` (no responsiveness budget).
+ */
 function applyTypingBurstMetrics(task, value) {
   if (
     value &&
@@ -670,6 +644,12 @@ export async function recordResponsiveTask(
   return value;
 }
 
+/**
+ * Brackets one streamed reply for the advisory frame-budget report
+ * (`scenarios[].frameBudgets`): the renderer-clock window from before
+ * `operation` starts to after it settles. Tasks recorded inside it keep their
+ * own brackets.
+ */
 export async function recordStreamedReply(tasks, label, operation) {
   const start = await tasks.rendererMark?.(`reply:start:${label}`);
   let completed = false;
@@ -683,8 +663,16 @@ export async function recordStreamedReply(tasks, label, operation) {
   }
 }
 
+/**
+ * Brackets one interaction for the 120 Hz frame report
+ * (`scenarios[].frameBudgets.windows` and `.areas`): the renderer-clock
+ * window from before `operation` starts to after it settles, filed under a
+ * focus area (`chat`, `scroll`, `switching`, `feedback`).
+ */
 export async function recordFrameWindow(tasks, area, label, operation) {
   const id = `${area}:${label}`;
+  // Like task brackets, work samples and trace marks stay outside the
+  // renderer-clock window.
   const workStart = await tasks.workSample?.();
   await tasks.traceMark?.(`frames:start:${id}`)?.catch(() => undefined);
   const start = await tasks.rendererMark?.(`frames:start:${id}`);
@@ -710,6 +698,18 @@ export async function recordFrameWindow(tasks, area, label, operation) {
   }
 }
 
+/**
+ * Waits until an activity signature stops changing for `quietMs`: the
+ * "durable, rendered" settle of the sequential streaming variant. A signature
+ * is a string, or `{ key, busy }` where `busy` means work is still in flight
+ * although no counter moved; a busy or not-yet-`ready` signature never
+ * settles, and `onDeferred` hears the first time that held a quiet window
+ * back. Returns false instead of throwing when it never settles within
+ * `timeoutMs`, so the caller decides what an unsettled step costs: the
+ * sequential streaming variant fails the run (`requireQuiescence`), and a
+ * sized active turn marks its bracket `settled: false`, which makes the
+ * scaling ratios that read it unavailable.
+ */
 export async function waitForQuiescence({
   readSignature,
   quietMs = 150,
@@ -747,19 +747,37 @@ export async function waitForQuiescence({
   return false;
 }
 
+/**
+ * `waitForQuiescence` for a step that must settle: a step whose work is
+ * still in flight at the timeout would spill into the next bracket, so it
+ * fails the run, naming the step, rather than producing brackets that only
+ * look deterministic.
+ */
 export async function requireQuiescence(options, label) {
   const timeoutMs = options.timeoutMs ?? 10_000;
   if (await waitForQuiescence({ ...options, timeoutMs })) return true;
   throw new Error(`${label} did not settle within ${timeoutMs} ms`);
 }
 
+/**
+ * Chat work still in flight: main's commits, file syncs, ingested provider
+ * events and chat IPC sends, and the renderer's React commits, plus whether
+ * main has a file-system request in flight. A commit can wait on one sync
+ * for longer than a quiet window on a busy disk, and then no counter moves
+ * while events queue behind it, so such a request marks the signature busy.
+ * Reading it goes through the inspector and CDP, never the app's IPC, so it
+ * moves no counter itself.
+ */
 async function readChatActivity(electronApp, page) {
   const [main, react] = await Promise.all([
+    // Polled every 25 ms while main streams, so a lost result is read again.
     evaluateMainWithRetry(() =>
       electronApp.evaluate(() => {
         const pendingFs = process
           .getActiveResourcesInfo()
           .filter((name) => name.startsWith('FSReq')).length;
+        // A callback soon after this read reaches a microtask checkpoint, so
+        // the inspector delivers the result before a collection can lose it.
         globalThis.setImmediate?.(() => {});
         const snapshot = globalThis.__CANOPY_WORK_COUNTERS__?.snapshot();
         if (!snapshot) return { key: 'unavailable', pendingFs, events: null };
@@ -851,7 +869,8 @@ async function visibleChatTabIds(page) {
 
 export async function createFreshChatTab(page) {
   const before = new Set(await visibleChatTabIds(page));
-  await page.getByTestId('panel-add-tab-group-chat').click();
+  await openPanelAddMenu(page, 'group-chat');
+  await page.getByTestId('panel-add-menu-item-new-chat').click();
   let createdChatId = null;
   await expect
     .poll(async () => {
@@ -876,6 +895,16 @@ async function setRendererTypingProbe(page, active) {
   }, active);
 }
 
+/**
+ * Clears a typing probe's draft and verifies the clear.
+ *
+ * `fill('')` selects the Slate composer's contents through the DOM and then
+ * presses Delete. Under concurrent streaming that Delete can leave the text in
+ * place (a baseline worktree-concurrency run kept iteration 7's draft). An
+ * unverified clear then corrupts the next iteration: a tab switch saves the
+ * leftover text as the tab's draft, restores it, and the next burst types into
+ * the middle of it. `marker` is the prefix every probe draft starts with.
+ */
 export async function clearComposerDraft(
   composer,
   marker,
@@ -961,6 +990,7 @@ async function typeDraftAndWaitForPaint(
     await composer.press('ControlOrMeta+A');
     await composer.press('Backspace');
     await expect.poll(() => composer.textContent()).not.toContain(draft);
+    // Empty composers offer dictation when the native helper is available.
     const dictate = visibleChatPanel(page).getByRole('button', {
       name: 'Start voice dictation',
       exact: true,
@@ -996,6 +1026,10 @@ async function openMainPage(page) {
 }
 
 async function openPipelinesPage(page) {
+  // The ⌘4 page shortcut opens the pipelines list directly on builds from
+  // before and after CAN-3980 (which folded the Pipelines row into Workflows)
+  // and CAN-3981 (which made that list Workflows › Library), so a baseline and
+  // a candidate time the same single navigation.
   await page.evaluate(() => {
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
@@ -1017,6 +1051,12 @@ export function seedWorkspace(userDataDir, apps = ['ts-pnpm-vite']) {
     apps,
     checkRuntimes: false,
   });
+  // Non-startup scenarios measure their declared workload, not live provider
+  // marketplace discovery. Without a valid cache, an eager catalog load falls
+  // through to the user's real Claude/Codex registrations and performs
+  // synchronous plugin scans on Electron main. Realistic startup scenarios
+  // explicitly opt into the live background refresh when that work is in
+  // scope.
   writeFileSync(
     path.join(userDataDir, 'plugins-cache.json'),
     `${JSON.stringify({
@@ -1199,6 +1239,9 @@ function prepareManyWorktreeFileIndex(userDataDir) {
     ],
     { stdio: ['ignore', 'ignore', 'pipe'] },
   );
+  // Worktrees track `main`, checked out at the project root. Fast-forward it
+  // to the corpus so each worktree has no diff, and the renderer does not
+  // hold 10,000 changed files per worktree beside its file index.
   const corpusCommit = execFileSync(
     'git',
     ['-C', mainWorktreePath, 'rev-parse', 'HEAD'],
@@ -1587,6 +1630,7 @@ function prepareLoadedUi(userDataDir, config) {
   return { seed };
 }
 
+/** The deterministic large tree `file-explorer` and `menu-surfaces` read. */
 function seedExplorerPerformanceTree(worktreePath, config) {
   const treeRoot = path.join(worktreePath, 'explorer-performance');
   mkdirSync(treeRoot, { recursive: true });
@@ -2220,10 +2264,24 @@ function pluginPickerTargets(fixture, iterations) {
   return targets;
 }
 
+/**
+ * Target toggled while the unfiltered catalog is on screen. The search targets
+ * are always selected against a one-row result set, which measures the paint
+ * floor rather than the cost of a selection change over the whole catalog.
+ *
+ * Rows sort by name, and `perf-mcp-*` sorts ahead of `perf-plugin-*` and
+ * `perf-skill-*`, so the first MCP row stays near the top of the list and is on
+ * screen whether or not the table body is windowed.
+ */
 function pluginPickerFullListTarget(fixture) {
   return { kind: 'mcp', ...fixture.mcpServers[0] };
 }
 
+/**
+ * Reads the picker's logical filtered row count. The table publishes this so
+ * automation does not have to count `tbody tr`, which only equals the filtered
+ * total while the body is unwindowed.
+ */
 async function pluginPickerRowCount(dialog) {
   const value = await dialog
     .getByTestId('unified-table')
@@ -2232,6 +2290,11 @@ async function pluginPickerRowCount(dialog) {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+/**
+ * Rows actually mounted in the DOM. Recorded alongside the logical row count so
+ * a run proves whether the table body windowed instead of leaving it to be
+ * inferred from downstream timings.
+ */
 export async function pluginPickerDomRowCount(dialog) {
   return dialog.locator('tbody tr[data-index]').count();
 }
@@ -2441,6 +2504,9 @@ async function runPluginPicker({ page, app, config, tasks, fixture }) {
     );
   }
 
+  // Every selection above ran against a one-row result set, which measures the
+  // paint floor rather than a selection change over the whole catalog. Clear
+  // the search and toggle once more with the full list on screen.
   const clearedRows = await recordResponsiveTask(
     tasks,
     'clear_plugin_picker_search',
@@ -2523,6 +2589,15 @@ async function runPluginPicker({ page, app, config, tasks, fixture }) {
   };
 }
 
+/**
+ * `menu-surfaces`: every hand-keyed menu family on one launch, against the
+ * `plugin-picker` catalog and the `file-explorer` tree, so a menu migration
+ * has a baseline for the surfaces no other scenario reaches: the palettes, the
+ * `/` and `@` typeaheads, the plus menu and the Home branch picker. Each task
+ * ends at the next paint; a keystroke task ends when its character is painted,
+ * and the `_results` tasks end when the ranked row is painted, because the
+ * file palette defers its ranking.
+ */
 function prepareMenuSurfaces(userDataDir, config) {
   const seed = seedWorkspace(userDataDir);
   const worktreePath = seed.workspaces[0]?.worktreePath;
@@ -2537,6 +2612,7 @@ function prepareMenuSurfaces(userDataDir, config) {
       {
         id: 'menu-surfaces-chat',
         title: 'Menu Surfaces Performance',
+        // A seeded chat has no session to discover commands from.
         discovery: {
           slashCommands: Array.from(
             { length: config.pluginPickerSkills },
@@ -2589,6 +2665,7 @@ async function runMenuSurfaces({ page, app, config, tasks, fixture }) {
       config.responsivenessBudgetMs,
     );
 
+  /** One task per character, each ending when `echoed` holds and it paints. */
   async function typeKeystrokes(kind, text, echoed) {
     await setRendererTypingProbe(page, true);
     try {
@@ -2625,6 +2702,7 @@ async function runMenuSurfaces({ page, app, config, tasks, fixture }) {
     await clearComposerDraft(composer, marker);
   }
 
+  // Model picker: open, harness tab switch, search keystroke.
   const modelTrigger = page
     .locator('[data-testid="chat-model-picker"]:visible')
     .first();
@@ -2654,6 +2732,7 @@ async function runMenuSurfaces({ page, app, config, tasks, fixture }) {
     await closeWithEscape(modelMenu);
   }
 
+  // Command palette: open, keystroke over the seeded catalog, arrow keys.
   const palette = page.getByTestId('command-palette');
   const paletteInput = page.getByTestId('command-palette-input');
   for (let iteration = 0; iteration < iterations; iteration += 1) {
@@ -2671,6 +2750,7 @@ async function runMenuSurfaces({ page, app, config, tasks, fixture }) {
     await closeWithEscape(palette);
   }
 
+  // File palette: open, keystroke, ranked results, arrow keys.
   const filePalette = page.getByTestId('file-search-palette-input');
   const fileResults = page.getByTestId('file-search-palette-result');
   for (let iteration = 0; iteration < iterations; iteration += 1) {
@@ -2690,6 +2770,8 @@ async function runMenuSurfaces({ page, app, config, tasks, fixture }) {
         });
       await nextPaint(page);
     });
+    // The last character changes the first result from file-0000.ts to
+    // file-0007.ts, so the result task waits for deferred ranking to commit.
     const query = 'file-0007';
     await typeKeystrokes(
       'menu_file_palette_keystroke',
@@ -2717,6 +2799,8 @@ async function runMenuSurfaces({ page, app, config, tasks, fixture }) {
     await closeWithEscape(filePalette);
   }
 
+  // `/` and `@`: both open the composer's menu in a chat; only the web
+  // composer has a separate slash menu. Open, then keystroke with it open.
   for (const { name, trigger, text } of [
     { name: 'slash', trigger: '/', text: 'perf-s' },
     { name: 'mention', trigger: '@', text: 'file-00' },
@@ -2738,6 +2822,7 @@ async function runMenuSurfaces({ page, app, config, tasks, fixture }) {
     }
   }
 
+  // Plus menu: open over the plugin catalog, which renders unwindowed.
   const plusItem = page.getByTestId('chat-plugins-button');
   for (let iteration = 0; iteration < iterations; iteration += 1) {
     await task(
@@ -2752,6 +2837,7 @@ async function runMenuSurfaces({ page, app, config, tasks, fixture }) {
     await closeWithEscape(plusItem);
   }
 
+  // Home branch picker: open, tab switch, search keystroke.
   await app.openHomeForProject(WORKSPACE_ID);
   const branchMenu = page.getByTestId('home-branch-picker-menu');
   const branchSearch = page.getByTestId('home-branch-picker-search');
@@ -3088,72 +3174,6 @@ function prepareRealisticStartup(userDataDir, config, options = {}) {
   };
 }
 
-function prepareRealisticStartupScenario(userDataDir, config, options) {
-  const fixture = prepareRealisticStartup(userDataDir, config, options);
-  if (!(config.mcpOAuthServers > 0)) return fixture;
-  return prepareMcpOAuthPerfFixture({
-    userDataDir,
-    serverCount: config.mcpOAuthServers,
-  }).then((mcpOAuth) => ({ ...fixture, mcpOAuth }));
-}
-
-const MCP_OAUTH_TOOLS_CACHE_TIMEOUT_MS = 60_000;
-
-function lastStartupEventAtMs(timeline, event) {
-  const entry = (timeline ?? []).findLast((item) => item.event === event);
-  return entry?.atMs;
-}
-
-async function verifyRealisticStartupMcpOAuth({ counters, fixture }) {
-  const mcpOAuth = fixture?.mcpOAuth;
-  if (!mcpOAuth) return;
-  const startedAt = performance.now();
-  let entries = [];
-  await waitUntil(
-    () => {
-      entries = readMcpOAuthPerfToolsCache(
-        mcpOAuth,
-        mcpOAuth.prime.seededAtEpochMs,
-      );
-      return entries.every((entry) => entry.present);
-    },
-    {
-      timeoutMs: MCP_OAUTH_TOOLS_CACHE_TIMEOUT_MS,
-      label: 'every MCP OAuth tools-cache entry after the startup tool refresh',
-      intervalMs: 250,
-    },
-  ).catch((error) => {
-    throw new Error(
-      `${error.message}; entries ${JSON.stringify(entries)}; upstream ${JSON.stringify(
-        summarizeMcpOAuthPerfUpstream(mcpOAuth.upstream.counters(), 0),
-      )}; prime ${JSON.stringify(mcpOAuthPerfPrimeFacts(mcpOAuth))}`,
-      { cause: error },
-    );
-  });
-  const upstream = mcpOAuth.upstream.counters();
-  if (upstream.tokenRequests > 0 || upstream.authorizeRequests > 0)
-    throw new Error(
-      `MCP OAuth startup: ${upstream.tokenRequests} token and ${upstream.authorizeRequests} authorization request(s) reached the upstream`,
-    );
-  const timeline = counters.startupEventTimeline;
-  counters.mcpOAuth = {
-    servers: mcpOAuth.serverCount,
-    primeLaunchMs: mcpOAuth.prime.durationMs,
-    prime: mcpOAuthPerfPrimeSettle(mcpOAuth),
-    toolsCache: entries,
-    toolsCacheWaitMs: performance.now() - startedAt,
-    curatedMcpRefreshStartedAtMs: lastStartupEventAtMs(
-      timeline,
-      'startup:curated-mcp:started',
-    ),
-    curatedMcpRefreshCompletedAtMs: lastStartupEventAtMs(
-      timeline,
-      'startup:curated-mcp:completed',
-    ),
-    upstream: summarizeMcpOAuthPerfUpstream(upstream, 0),
-  };
-}
-
 function buildPowerUserMessages(containerIndex, tabIndex, count) {
   const startedAt = Date.parse('2026-07-01T12:00:00.000Z');
   return Array.from({ length: count }, (_, messageIndex) => ({
@@ -3361,6 +3381,12 @@ function seedPowerUserState(userDataDir, config, coworkIds) {
     );
   }
 
+  // The measured installation has many persisted chat files whose owning
+  // work entries are archived/removed or app-managed. Preserve those files,
+  // tabs, and transcript pressure without inventing visible Cowork rows for
+  // every retained container: doing so made the synthetic sidebar more than
+  // twice as large as the real one and turned a storage fixture into a DOM
+  // stress test.
   const retainedContainerCount =
     shape.regularChatContainerCount - containers.length;
   for (let index = 0; index < retainedContainerCount; index += 1) {
@@ -3434,6 +3460,9 @@ function seedPowerUserState(userDataDir, config, coworkIds) {
       target: {
         kind: 'worktree_pipeline',
         projectId: firstContainer.workspaceId,
+        // A saved watcher holds the legacy name: a build without UUID IDs
+        // matches it directly and one with them resolves it as a saved
+        // reference, so matched runs do the same watcher work.
         worktreeId: firstContainer.worktreeStorageKey,
         executionId: `history-execution-${String((index % config.powerUserPipelineExecutions) + 1).padStart(5, '0')}`,
         workspaceName: 'Power User Workspace',
@@ -3554,6 +3583,7 @@ function seedPowerUserState(userDataDir, config, coworkIds) {
       pipelineHistoryExecutions: config.powerUserPipelineExecutions,
       pipelineHistoryTotalBytes: config.powerUserPipelineTotalBytes,
     },
+    // Saved under the legacy name, like the watchers above that target them.
     { selectedWorktreeId: WORKTREE_BRANCH },
   );
   const actualPipelineStateFiles = readdirSync(
@@ -3605,6 +3635,10 @@ export function preparePowerUserIdle(userDataDir, config) {
 
 async function preparePowerUserActive(userDataDir, config) {
   const fixture = preparePowerUserIdle(userDataDir, config);
+  // This fixture restores 100,000 messages plus cold Code Graph maintenance
+  // before admitting eight live turns. Keep early streams alive long enough
+  // for all eight sessions to overlap; the regular chat/concurrency workloads
+  // retain their profile durations and cover the shorter lifecycle.
   await registerPerformanceChatScenarios({
     ...config,
     chatStreamMs: Math.max(config.chatStreamMs, 120_000),
@@ -3878,6 +3912,10 @@ async function runRealisticStartup({
       }, new Map()),
     ),
   );
+  // Production (`--release-like`) builds compile `__CANOPY_E2E__` to false, so
+  // `recordRealisticStartupPerformanceEvent` is a compile-time no-op while the
+  // underlying startup procedures run unconditionally. Assert the E2E event
+  // hooks only on E2E builds.
   if (!releaseLike) {
     const missingEvents = missingRealisticStartupProcedureEvents(eventCounts);
     if (missingEvents.length > 0) {
@@ -3940,6 +3978,12 @@ function retainedWorktreeLists(userDataDir) {
   });
 }
 
+/**
+ * CAN-6970: one reply streamed into the selected worktree's chat at about 25
+ * chunks a second, a little longer than the measured window, so the chat
+ * phase measures what intra-turn provider events cost while no turn starts
+ * or ends inside it.
+ */
 const RETAINED_CHAT_MARKER = 'Canopy-CRETAINED';
 const RETAINED_CHAT_CHUNK_CHARACTERS = 16;
 const RETAINED_CHAT_CHUNKS_PER_SECOND = 25;
@@ -3948,10 +3992,23 @@ function retainedChatStreamMs(config) {
   return config.retainedActiveMs + 15_000;
 }
 
+/**
+ * CAN-8628: idle opens only once main's worktree list writes have been quiet
+ * this long, read this often, waiting at most the timeout. Constants, not
+ * profile settings: the profile config is the ratchet's fingerprint.
+ */
 const RETAINED_LIST_QUIET_MS = 5_000;
 const RETAINED_LIST_QUIET_POLL_MS = 1_000;
 const RETAINED_LIST_QUIET_TIMEOUT_MS = 120_000;
 
+/**
+ * `row` as the app leaves it once reconciled (CAN-8628), so no launch writer
+ * rewrites it: current-version chat badges, named as main names them from the
+ * row's chat, and the PR status the poller derives for the fixture's
+ * non-GitHub remote. An older badge version made the launch backfill rewrite
+ * every row in turn, so the idle window measured how fast startup drained
+ * that backlog.
+ */
 function settledRetainedRow(row, chatName) {
   const settled = settledW5Row(row);
   return chatName
@@ -3959,6 +4016,10 @@ function settledRetainedRow(row, chatName) {
     : settled;
 }
 
+/**
+ * Installs the host ports legacy migration reaches, as production's chat
+ * repository module does before it imports migration (CAN-9199).
+ */
 function installLegacyChatMigrationPorts(tsRequire) {
   for (const installer of [
     '../../src/main/lib/chat-host-ports/workspace.ts',
@@ -3969,6 +4030,7 @@ function installLegacyChatMigrationPorts(tsRequire) {
   return {};
 }
 
+/** Production's chat storage upgrade and chat naming, loaded once. */
 let retainedChatModules;
 async function loadRetainedChatModules() {
   if (!retainedChatModules) {
@@ -3993,6 +4055,14 @@ async function loadRetainedChatModules() {
   return retainedChatModules;
 }
 
+/**
+ * Upgrades one row's seeded version-1 chat file to version 2 storage with
+ * production's migration, as the app's first load of the scope would, and
+ * returns the name main derives from it. A reconciled installation holds
+ * upgraded scopes; left legacy, the first load inside a measured phase would
+ * pay the upgrade there. Throws on a chat whose badges would not be empty,
+ * since the settled row could not match what main derives.
+ */
 async function settleRetainedChatScope(workspaceDir, storageKey) {
   const paths = {
     tabs: path.join(workspaceDir, 'chats', `${storageKey}.json`),
@@ -4023,7 +4093,11 @@ async function settleRetainedChatScope(workspaceDir, storageKey) {
     releaseChatScopeWriterLock,
   } = await loadRetainedChatModules();
   const store = ChatStorageV2.fromLegacyPaths(paths, { maxManifestVersion: 4 });
-  await migrateLegacyChatScope(store, paths, { writerPrincipal: 'daemon' });
+  await migrateLegacyChatScope(store, paths);
+  // The upgrade takes the scope's cross-process writer lock, which a writer
+  // keeps until it exits. This harness is done with the scope before the app
+  // launches, so it hands the lock back; held, main's first write to the
+  // scope fails WRITER_UNAVAILABLE and the chat never starts.
   await releaseChatScopeWriterLock(store.directory);
   return { settled: true, chatName: deriveWorktreeChatName(file.tabs) };
 }
@@ -4033,6 +4107,8 @@ async function prepareRetainedWorktreesIdle(userDataDir, config) {
     userDataDir,
     retainedWorktreesIdleConfig(config),
   );
+  // Seeded first: it finds its chats in the version 1 files that settling
+  // upgrades away.
   const activeChatWatchers = config.retainedActiveChatWatchers
     ? seedRetainedActiveChatWatchers(
         userDataDir,
@@ -4049,6 +4125,8 @@ async function prepareRetainedWorktreesIdle(userDataDir, config) {
     list,
     workspacesRoot,
   } of retainedWorktreeLists(userDataDir)) {
+    // Seeded before launch, like the other fixtures: no W5 writer runs yet.
+    // Padded last, so the row as stored is the target size.
     const settledRows = [];
     for (const row of list.worktrees) {
       const startedAt = performance.now();
@@ -4118,6 +4196,7 @@ async function prepareRetainedWorktreesIdle(userDataDir, config) {
   };
 }
 
+/** Bytes per worktree row across every list, as stored now. */
 function retainedRowBytes(userDataDir) {
   let bytes = 0;
   let rows = 0;
@@ -4128,6 +4207,7 @@ function retainedRowBytes(userDataDir) {
   return { rows, bytes, bytesPerRow: rows ? Math.round(bytes / rows) : 0 };
 }
 
+/** Main's CPU time and work counters, read without resetting them. */
 function readRetainedIdleSample(electronApp) {
   return electronApp.evaluate(() => {
     const counters = globalThis.__CANOPY_WORK_COUNTERS__?.snapshot() ?? null;
@@ -4167,7 +4247,6 @@ async function runRetainedWorktreesIdle({
   app,
   electronApp,
   config,
-  profile,
   tasks,
   fixture,
 }) {
@@ -4178,8 +4257,11 @@ async function runRetainedWorktreesIdle({
     await nextPaint(page);
   });
   const { userDataDir, ...retained } = fixture.retained;
+  // Past startup work, then a window with no input at all.
   await page.waitForTimeout(config.retainedSettleMs);
   const listWritesOf = ({ w5 }) => (w5 ? (w5[WORKTREE_LIST_WRITE] ?? 0) : null);
+  // Started inside the task, so a timed-out wait's task duration always
+  // exceeds the timeout budget that makes the sample unresponsive.
   let waitStartedAt;
   const waitForQuiet = () => {
     waitStartedAt ??= performance.now();
@@ -4202,6 +4284,7 @@ async function runRetainedWorktreesIdle({
   );
   const waitTask = tasks.at(-1);
   let rowsMeasured;
+  // Read after the task's own bookkeeping, which stays out of the window.
   const {
     listQuiet,
     baseline: start,
@@ -4220,6 +4303,8 @@ async function runRetainedWorktreesIdle({
   if (restarts > 0 || listQuiet.timedOut)
     waitTask.durationMs = performance.now() - waitStartedAt;
   if (listQuiet.timedOut) {
+    // The wait ran past its timeout, so this budget makes the sample
+    // unresponsive: a timeout is never silently measured as idle.
     waitTask.responsivenessBudgetMs = RETAINED_LIST_QUIET_TIMEOUT_MS;
     waitTask.status = 'unresponsive';
     waitTask.error = listQuiet.readPending
@@ -4233,6 +4318,7 @@ async function runRetainedWorktreesIdle({
     throw new Error(
       `retained-worktrees-idle: no idle baseline; ${waitTask.error}`,
     );
+  // Commits since the measured window opened at the usable shell.
   retained.listQuiet = {
     quietMs: listQuiet.quietMs,
     timeoutMs: listQuiet.timeoutMs,
@@ -4245,54 +4331,18 @@ async function runRetainedWorktreesIdle({
   await page.waitForTimeout(config.retainedIdleMs);
   const end = await readRetainedIdleSample(electronApp);
   const idle = retainedIdleRates(start, end);
-  const phases = await measureRetainedPhases({
-    profile,
-    idle,
-    stale: () =>
-      retainedActivePhase({
-        page,
-        electronApp,
-        durationMs: config.retainedActiveMs,
-        intervalMs: config.retainedStaleIntervalMs,
-        act: () =>
-          page.evaluate(() => window.api.invalidateDesktopSessionSnapshot()),
-        events: { key: 'send.desktop:session-snapshot-stale.main.messages' },
-      }),
-    settle: () => page.waitForTimeout(config.retainedSettleMs),
-    focus: () => retainedFocusPhase({ page, electronApp, config }),
-    chat: () => retainedChatPhase({ page, electronApp, config }),
+  // Main's own invalidation path, which the throttled stale broadcast follows.
+  const stale = await retainedActivePhase({
+    page,
+    electronApp,
+    durationMs: config.retainedActiveMs,
+    intervalMs: config.retainedStaleIntervalMs,
+    act: () =>
+      page.evaluate(() => window.api.invalidateDesktopSessionSnapshot()),
+    events: { key: 'send.desktop:session-snapshot-stale.main.messages' },
   });
-  const rowsAfter = retainedRowBytes(userDataDir);
-  if (retained.activeChatWatchers) {
-    retained.activeChatWatchers = {
-      ...retained.activeChatWatchers,
-      afterRun: retainedActiveChatWatchersAfterRun(
-        await page.evaluate(() => window.api.appAdvisor.listWatchers()),
-        retained.activeChatWatchers,
-      ),
-    };
-  }
-  const retainedWork = retainedEventWork(phases);
-  if (retainedWork) tasks.extraWork.retained = retainedWork;
-  console.log(
-    `[perf] retained-worktrees-idle list writes: ${retained.listQuiet.measured ? `${retained.listQuiet.timedOut ? 'not quiet' : 'quiet'} after ${retained.listQuiet.waitedMs}ms, ${retained.listQuiet.listCommitsBeforeIdle} before the idle window` : 'not measured (no work counters)'}`,
-  );
-  for (const [label, phase] of Object.entries(phases)) {
-    if (!phase) continue;
-    console.log(
-      `[perf] retained-worktrees-idle ${label}: main ${phase.mainCpuPercentOfCore}% of one core; ${phase.metadataReadsPerSecond} metadata reads/s; ${phase.configReadsPerSecond} config reads/s; ${phase.snapshotBuildsPerSecond ?? 'n/a'} snapshot builds/s${phase.events ? `; ${phase.events.count} events, ${phase.events.perEvent?.metadataReads ?? 'n/a'} metadata and ${phase.events.perEvent?.configReads ?? 'n/a'} config reads and ${phase.events.perEvent?.snapshotBuilds ?? 'n/a'} snapshot builds each` : ''}`,
-    );
-  }
-  return {
-    ...fixture.shape,
-    retainedWorktrees: config.retainedWorktrees,
-    worktreesPerRepository: fixture.worktreesPerRepository,
-    retained: { ...retained, rowsMeasured, rowsAfter },
-    ...phases,
-  };
-}
-
-async function retainedFocusPhase({ page, electronApp, config }) {
+  await page.waitForTimeout(config.retainedSettleMs);
+  // A window focus event as the renderer's focus listeners receive it.
   let focuses = 0;
   const focus = await retainedActivePhase({
     page,
@@ -4304,7 +4354,7 @@ async function retainedFocusPhase({ page, electronApp, config }) {
       await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     },
   });
-  return {
+  const focusRates = {
     ...focus,
     events: {
       key: 'window.focus',
@@ -4312,10 +4362,60 @@ async function retainedFocusPhase({ page, electronApp, config }) {
       perEvent: retainedPerEventFromRates(focus, focuses),
     },
   };
+  await page.waitForTimeout(config.retainedSettleMs);
+  const chat = await retainedChatPhase({ page, electronApp, config });
+  const rowsAfter = retainedRowBytes(userDataDir);
+  if (retained.activeChatWatchers) {
+    retained.activeChatWatchers = {
+      ...retained.activeChatWatchers,
+      afterRun: retainedActiveChatWatchersAfterRun(
+        await page.evaluate(() => window.api.appAdvisor.listWatchers()),
+        retained.activeChatWatchers,
+      ),
+    };
+  }
+  const retainedWork = retainedEventWork({
+    idle,
+    stale,
+    focus: focusRates,
+    chat,
+  });
+  if (retainedWork) tasks.extraWork.retained = retainedWork;
+  console.log(
+    `[perf] retained-worktrees-idle list writes: ${retained.listQuiet.measured ? `${retained.listQuiet.timedOut ? 'not quiet' : 'quiet'} after ${retained.listQuiet.waitedMs}ms, ${retained.listQuiet.listCommitsBeforeIdle} before the idle window` : 'not measured (no work counters)'}`,
+  );
+  for (const [label, phase] of [
+    ['idle', idle],
+    ['stale', stale],
+    ['focus', focusRates],
+    ['chat', chat],
+  ]) {
+    if (!phase) continue;
+    console.log(
+      `[perf] retained-worktrees-idle ${label}: main ${phase.mainCpuPercentOfCore}% of one core; ${phase.metadataReadsPerSecond} metadata reads/s; ${phase.configReadsPerSecond} config reads/s; ${phase.snapshotBuildsPerSecond ?? 'n/a'} snapshot builds/s${phase.events ? `; ${phase.events.count} events, ${phase.events.perEvent?.metadataReads ?? 'n/a'} metadata and ${phase.events.perEvent?.configReads ?? 'n/a'} config reads and ${phase.events.perEvent?.snapshotBuilds ?? 'n/a'} snapshot builds each` : ''}`,
+    );
+  }
+  return {
+    ...fixture.shape,
+    retainedWorktrees: config.retainedWorktrees,
+    worktreesPerRepository: fixture.worktreesPerRepository,
+    retained: { ...retained, rowsMeasured, rowsAfter },
+    idle,
+    stale,
+    focus: focusRates,
+    chat,
+  };
 }
 
+/**
+ * CAN-6970: a chat reply streaming in the selected worktree, measured once
+ * its first provider event lands and before the turn ends, then given up to
+ * a minute to settle.
+ */
 async function retainedChatPhase({ page, electronApp, config }) {
   const before = await readRetainedIdleSample(electronApp);
+  // Release-like builds carry no work counters, so nothing could show the
+  // stream starting: the phase reports null rather than wait it out.
   if (before.provider === null) return null;
   const applied = (sample) => sample.provider?.eventsApplied ?? 0;
   const panel = visibleChatPanel(page);
@@ -4324,13 +4424,11 @@ async function retainedChatPhase({ page, electronApp, config }) {
     .first()
     .fill(`[${RETAINED_CHAT_MARKER}] Stream the retained-worktrees reply.`);
   await panel.getByRole('button', { name: 'Send message' }).click();
-  const streamed = panel
-    .getByText('Retained worktrees streaming reply.', { exact: false })
-    .first();
-  await waitUntil(() => streamed.isVisible().catch(() => false), {
-    timeoutMs: 60_000,
-    label: 'retained-worktrees chat reply to stream',
-  });
+  await waitUntil(
+    async () =>
+      applied(await readRetainedIdleSample(electronApp)) > applied(before),
+    { timeoutMs: 60_000, label: 'retained-worktrees chat stream to start' },
+  );
   const chat = await retainedActivePhase({
     page,
     electronApp,
@@ -4339,6 +4437,9 @@ async function retainedChatPhase({ page, electronApp, config }) {
     act: () => Promise.resolve(),
     events: { source: 'provider', key: 'eventsApplied' },
   });
+  // Let the reply settle before the app closes, but never fail on it: the
+  // measurement is taken, and at 110 worktrees the reply can outlast its
+  // scripted stream by minutes.
   let last = -1;
   const settleUntil = performance.now() + 60_000;
   while (performance.now() < settleUntil) {
@@ -4567,6 +4668,8 @@ async function runPowerUserActive(args) {
 }
 
 export async function runLoadedUi({ page, app, config, tasks }) {
+  // Unbudgeted: the legacy seed's one-time V2 upgrade, kept out of
+  // select_worktree (see settleLegacyChatScopes).
   await recordTask(
     tasks,
     'migrate_loaded_ui_fixture',
@@ -4818,6 +4921,9 @@ export function prepareDefaultCoworkWorkspace(userDataDir, config, entryCount) {
       id: entryId,
       title: `Work entry ${ordinal}`,
       createdAt,
+      // Current builds should list from this compact registry data. Older
+      // builds ignore the forward-compatible field and reproduce the former
+      // all-transcript scan, making the same fixture useful for matched A/B.
       summary: {
         version: 1,
         title: `Pipeline review ${ordinal}`,
@@ -4941,6 +5047,8 @@ export function prepareDefaultCoworkWorkspace(userDataDir, config, entryCount) {
   };
 }
 
+// Cold catalog summaries reproduce the Home-send migration coupling. Keep
+// this workload opt-in; the existing scenarios exercise warm summary indexes.
 export function prepareHomeCoworkLegacy(userDataDir, config) {
   const fixture = prepareDefaultCoworkWorkspace(userDataDir, config, 50);
   const workspaceDir = path.join(
@@ -4961,6 +5069,8 @@ async function runHomeCoworkLegacy({ page, config, tasks, fixture }) {
   await page.getByTestId('sidebar-create-task').click();
   const home = page.getByTestId('page-home');
   await expect(home).toBeVisible();
+  // The sole workspace is selected automatically; its redundant picker is
+  // hidden, just as in the durable Home/Cowork summary regression spec.
   await expect(home.getByTestId('home-workspace-select')).toHaveCount(0);
   await home.getByTestId('home-composer-editor').fill(HOME_COWORK_PROMPT);
   await recordResponsiveTask(
@@ -4968,11 +5078,7 @@ async function runHomeCoworkLegacy({ page, config, tasks, fixture }) {
     'home_send_to_cowork',
     async () => {
       await home.getByTestId('home-send-button').click();
-      await expect(
-        page
-          .getByTestId('page-chat')
-          .getByTestId('worktree-activity-card-toggle'),
-      ).toBeVisible({
+      await expect(page.getByTestId('cowork-top-bar')).toBeVisible({
         timeout: 120_000,
       });
       await expect(
@@ -4997,12 +5103,15 @@ async function runHomeCoworkLegacy({ page, config, tasks, fixture }) {
     { characters: config.typingCharacters },
     config.responsivenessBudgetMs,
   );
+  // Compare resource/latency distributions over the same observation window,
+  // even when removing migration makes the foreground task much shorter.
   await delay(Math.max(0, 15_000 - (performance.now() - observationStartedAt)));
   const migratedEntryIds = fixture.entryIds.filter((id) =>
     existsSync(
       path.join(fixture.workspaceDir, 'chat-storage-manifests', id + '.json'),
     ),
   );
+  // Standalone bootstrap intentionally selects/admit the first registry entry.
   const bootstrapSelectedEntryId = fixture.entryIds[0];
   return {
     workEntries: fixture.entryCount,
@@ -5032,15 +5141,31 @@ function defaultCoworkNavigationIndexes(entryCount, requestedIterations) {
   );
 }
 
+// Version 2: the shared selection, tab-switch and typing probes run only on
+// chats inside the cap. Every record of these scenarios carries it, a paint
+// timeout included, and comparisons reject a pair recorded at another one.
 const DEFAULT_COWORK_WORKLOAD_VERSION = 2;
 
 async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
   await openMainPage(page);
+  // CAN-2363 lifted the catch-all out of the project list into the top-level
+  // Chats section, so its disclosure is the section's toggle. This scenario
+  // kept asking for the old project-row toggle and had been erroring out at
+  // this line — every metric it reported since was from a run that never got
+  // past the sidebar.
   const toggle = page.getByTestId('sidebar-section-chats-toggle');
   await expect(toggle).toBeVisible({ timeout: 30_000 });
   if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
     await toggle.click();
   }
+  // A build either expands the capped section in place (Show all, as
+  // develop did before the More page) or sends the rest to the project's
+  // More page. The comparison runs this driver against both builds, so take
+  // whichever control the build renders and run its own path, each under its
+  // own metric. `isVisible()` resolves immediately, and the cowork entry list
+  // arrives over IPC after the row mounts, so wait for one of the controls:
+  // a cold run could otherwise measure a list that is still in flight. Every
+  // fixture that runs this scenario seeds 50+ entries, so one is expected.
   const showAll = page.getByTestId(
     `sidebar-cowork-project-${DEFAULT_COWORK_WORKSPACE_ID}-show-all`,
   );
@@ -5052,6 +5177,8 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
     timeout: 30_000,
   });
   const expandsInPlace = await showAll.isVisible();
+  // The chats inside the cap, which every build selects the same way: a
+  // sidebar click. Read before Show all expands the list.
   const inCapEntryIds = new Set(
     await page
       .locator('[data-testid^="sidebar-work-entry-"]')
@@ -5063,17 +5190,29 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
         ),
       ),
   );
+  // Show all is clicked only once the shared selections are timed, so every
+  // build selects them with the same capped list mounted.
   let expanded = false;
   const expandList = async () => {
     if (!expandsInPlace || expanded) return;
     await showAll.click();
     expanded = true;
+    // Let the rows mount and paint. Without this their mount cost lands
+    // inside the next measurement, which is not what it measures.
     await nextPaint(page);
   };
 
+  // Scroll the long list. Selecting entries never exercised the scroll path,
+  // so the cost of a long list (masks, clips, anything recomputed per frame)
+  // went unmeasured. It runs after the selection timings: opening the More
+  // page loads a chat, and a probe that ran first would leave the shared
+  // selection starting warm on one build only.
   const scrollLongList = async () => {
     await expandList();
     if (expandsInPlace) {
+      // The whole list is in the rail. Chat navigation left it scrolled to
+      // the last row it opened, so start from the top: a pass from near the
+      // end would time a scroll that barely moves.
       const rail = page.getByTestId('sidebar-scroll-container');
       await rail.evaluate((element) => {
         element.scrollTop = 0;
@@ -5084,6 +5223,8 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
         'scroll_cowork_sidebar',
         async () => {
           const box = await rail.boundingBox();
+          // Returning here would bank a fast, zero-work "success" for a rail
+          // that never rendered. Fail the scenario instead.
           expect(box).not.toBeNull();
           await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
           for (let step = 0; step < 24; step += 1) {
@@ -5095,12 +5236,17 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
           for (let step = 0; step < 24; step += 1) {
             await page.mouse.wheel(0, -320);
           }
+          // Bounded: a stalled renderer is recorded as unresponsive.
           await nextPaint(page);
         },
+        // Only builds that expand Chats in place take this path.
         { entryCount: fixture.entryCount, diagnostic: true },
         config.responsivenessBudgetMs,
       );
     } else {
+      // The rail shows only the capped rows and does not scroll in this
+      // fixture; every seeded chat past the cap is an Earlier card on the
+      // project's More page, so that is the list scrolled here.
       await moreRow.click({ timeout: 30_000 });
       const morePage = page.getByTestId('more-worktrees-page');
       await morePage.waitFor({ state: 'visible', timeout: 30_000 });
@@ -5109,6 +5255,8 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
         .first()
         .waitFor({ state: 'visible', timeout: 30_000 });
       await nextPaint(page);
+      // A page that fits needs no scrolling: timing it would bank a zero-work
+      // "success". Every fixture seeds 50+ chats, so it must overflow.
       const moreOverflow = await morePage.evaluate(
         (element) => element.scrollHeight - element.clientHeight,
       );
@@ -5129,15 +5277,20 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
           for (let step = 0; step < 24; step += 1) {
             await page.mouse.wheel(0, -320);
           }
+          // Bounded: a stalled renderer is recorded as unresponsive.
           await nextPaint(page);
         },
         {
           entryCount: fixture.entryCount,
           overflowPx: moreOverflow,
+          // Only builds with a More page take this path.
           diagnostic: true,
         },
         config.responsivenessBudgetMs,
       );
+      // The More page has no Back button (Daniil, 2026-11-30): a person
+      // leaves it by opening something in the sidebar, so the scenario opens
+      // a chat that stays in the rail.
       const leaveId = fixture.entryIds.find((id) => inCapEntryIds.has(id));
       if (leaveId === undefined) {
         throw new Error('No in-cap chat to leave the More page through.');
@@ -5149,6 +5302,9 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
     }
   };
 
+  // Chats inside the cap first: they are the shared measurements, and the
+  // route-specific ones that follow change the list (Show all) or open
+  // another page.
   const navigationIndexes = defaultCoworkNavigationIndexes(
     fixture.entryCount,
     config.navigationIterations,
@@ -5164,15 +5320,23 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
     const entryId = fixture.entryIds[entryIndex];
     const ordinal = coworkEntryOrdinal(entryIndex);
     const row = page.getByTestId(`sidebar-work-entry-${entryId}`);
+    // `select_cowork_work_entry_in_cap` times only chats inside the cap, which
+    // every build selects the same way (a sidebar click), so the shared metric
+    // stays comparable. It replaces `select_cowork_work_entry`, which also
+    // timed expanded-list selections: a new key keeps a run from pairing with
+    // a baseline that measured that wider workload. A chat past the cap is timed under a diagnostic of
+    // its own route: after Show all, the sidebar click; with a More page,
+    // from the More click to the chat on screen.
     const openChat = async () => {
-      await expect(
-        page
-          .getByTestId('page-chat')
-          .getByTestId('worktree-activity-card-toggle'),
-      ).toBeVisible({
+      await expect(page.getByTestId('cowork-top-bar')).toBeVisible({
         timeout: 30_000,
       });
       await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
+      // The chat frame also renders loading states, and tab labels render
+      // before any message does. Stop once the clicked chat's open tab, its
+      // Overview, shows its last seeded user message (user text always
+      // carries the fixture marker), so every route ends at the same point:
+      // the transcript on screen.
       const lastUserMessage =
         config.coworkDefaultShortMessages -
         (config.coworkDefaultShortMessages % 2 === 0 ? 1 : 0);
@@ -5187,6 +5351,8 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
     if (inCapEntryIds.has(entryId) || expandsInPlace) {
       if (!inCapEntryIds.has(entryId)) await expandList();
       await row.scrollIntoViewIfNeeded({ timeout: 30_000 });
+      // A chat that is already open takes the selected-row shortcut and
+      // loads nothing, so timing it would not measure a selection.
       await expect(row).not.toHaveAttribute('aria-current', 'page');
       const inCap = inCapEntryIds.has(entryId);
       await recordResponsiveTask(
@@ -5198,6 +5364,7 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
           await row.click({ timeout: 30_000 });
           await openChat();
         },
+        // Only builds that expand Chats in place select past the cap here.
         inCap ? metadata : { ...metadata, diagnostic: true },
         config.responsivenessBudgetMs,
       );
@@ -5212,11 +5379,16 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
           await card.click({ timeout: 30_000 });
           await openChat();
         },
+        // Only builds with a More page take this path.
         { ...metadata, diagnostic: true },
         config.responsivenessBudgetMs,
       );
     }
 
+    // Tab switches and typing are shared timings, so they run only where
+    // every build reached the chat the same way, with the same capped list:
+    // a chat inside the cap. Past the cap, one build has expanded the rail
+    // and the other came back from the More page.
     if (!inCapEntryIds.has(entryId)) continue;
 
     for (const chatTitle of [
@@ -5267,6 +5439,9 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
   return {
     workEntries: fixture.entryCount,
     workEntriesVisited: navigationIndexes.length,
+    // 2: the shared selection, tab-switch and typing probes run only on chats
+    // inside the cap. Comparisons reject a pair recorded with another
+    // version (see comparison.mjs), as version 1 timed them on every chat.
     workloadVersion: DEFAULT_COWORK_WORKLOAD_VERSION,
     chatsPerEntry: 3,
     chatSelections,
@@ -5277,6 +5452,17 @@ async function runDefaultCoworkWorkspace({ page, config, tasks, fixture }) {
   };
 }
 
+/*
+ * Measure Cowork and worktree switches in one launch with matched transcripts:
+ * every destination has one chat with the same message count and size.
+ *
+ * - A separate cold Cowork open precedes one first-visit round that covers
+ *   W→W, W→E, E→E and E→W. Four revisit rounds cycle the same destinations.
+ * - Each switch dispatches a direct sidebar click without pointer intent.
+ * - The end point is click dispatch to usable paint: the last message is
+ *   painted in the visible chat panel and its composer is editable.
+ */
+// Keep the full five-entry Chats sidebar and matching Code fixture.
 const COWORK_SWITCH_PARITY_WORKLOAD_VERSION = 3;
 export const COWORK_SWITCH_PARITY_REVISITS = 4;
 export const COWORK_SWITCH_PARITY_MESSAGES = 24;
@@ -5337,6 +5523,8 @@ async function seedCoworkSwitchParityChat(
   );
   const marker = `${chatId} transcript end`;
   const suffix = `\n\n${marker}`;
+  // Initial transcript scroll lands at the tail. Put the marker there
+  // while keeping each message's configured text payload.
   lastText.text = lastText.text.slice(0, -suffix.length) + suffix;
   const title = `Parity ${chatId}`;
   const metadata = {
@@ -5365,42 +5553,39 @@ async function seedCoworkSwitchParityChat(
     storageKey,
     legacyFiles,
   );
-  const daemonWriter = { writerPrincipal: 'daemon' };
   const backend = new storage.ChatStateV2Backend(store, {
-    ...daemonWriter,
     deltaJournal: {},
     enableFormat4: true,
   });
   try {
-    await store.migrate(
-      async () => ({
-        revision: 0,
-        index: { activeTabId: chatId, runtimeByChatId: {} },
-        recovery: {
-          receipts: [],
-          mutationIds: [],
-          removedTabIds: [],
-          removedArchiveEntryIds: [],
-          removedMessageIds: [],
-        },
-        chats: (async function* () {
-          yield {
-            metadata,
-            messages: (async function* () {
-              yield* messages;
-            })(),
-          };
-        })(),
-      }),
-      undefined,
-      daemonWriter,
-    );
+    // Seed the canonical store directly. Start at format 4 so opening the
+    // destination cannot run legacy migration or either storage promotion.
+    await store.migrate(async () => ({
+      revision: 0,
+      index: { activeTabId: chatId, runtimeByChatId: {} },
+      recovery: {
+        receipts: [],
+        mutationIds: [],
+        removedTabIds: [],
+        removedArchiveEntryIds: [],
+        removedMessageIds: [],
+      },
+      chats: (async function* () {
+        yield {
+          metadata,
+          messages: (async function* () {
+            yield* messages;
+          })(),
+        };
+      })(),
+    }));
     await backend.promoteToDeltaJournal();
     await backend.promoteToFormat4();
     const journalFile = await store.journalFile();
     if ((await store.format()) !== 'v4' || !journalFile) {
       throw new Error(`Expected a canonical format 4 journal for ${chatId}`);
     }
+    // Reopen from disk and check the data the timed readiness probe will use.
     backend.releaseJournal();
     const { tabsFile } = await backend.state({
       chatIds: [chatId],
@@ -5448,6 +5633,7 @@ async function seedCoworkSwitchParityChat(
     };
   } finally {
     backend.releaseJournal();
+    // Keep the published database for the runtime's first writer admission.
     await storage.releaseChatScopeWriterLock(store.directory);
   }
 }
@@ -5460,6 +5646,7 @@ function coworkSwitchParityFixturePaths(
   const previousDataDir = process.env.CANOPY_DATA_DIR;
   process.env.CANOPY_DATA_DIR = userDataDir;
   try {
+    // These accessors resolve getDataDir() synchronously in the Node harness.
     return {
       worktreesPath: storage.getWorkspaceWorktreesFilePath(WORKSPACE_ID),
       workEntriesPath: storage.getWorkspaceWorkEntriesFilePath(
@@ -5509,6 +5696,7 @@ export async function prepareCoworkSwitchParity(
   const worktrees = [];
   for (const [index, row] of worktreeList.worktrees.entries()) {
     const chatId = `parity-w-${coworkEntryOrdinal(index)}`;
+    // Legacy rows keep their name on disk and expose a stable UUID in the UI.
     const storageKey =
       index === 0 ? WORKTREE_BRANCH : preexistingWorktreeName(index);
     const id = index === 0 ? WORKTREE_ID : preexistingWorktreeUuid(index);
@@ -5525,6 +5713,8 @@ export async function prepareCoworkSwitchParity(
         storageKey,
         chatId,
       );
+    // Match deriveWorktreeChatBadgesSummary for the single, already-read
+    // chat. Version 2 also keeps main's badge backfill off the chat file.
     row.chatBadges = {
       version: 2,
       chatName: title,
@@ -5551,6 +5741,8 @@ export async function prepareCoworkSwitchParity(
     workspaceId: DEFAULT_COWORK_WORKSPACE_ID,
     chatRootKind: 'workspace',
   });
+  // The legacy-home migration splits even an empty tab into a Work Entry.
+  // This fixture already seeds Work Entries and needs all five sidebar slots.
   rmSync(storage.worktreeStorePath('chats', coworkRoots, 'home'));
   rmSync(legacyHomeHistoryDir, { recursive: true });
   const registryEntries = [];
@@ -5643,9 +5835,14 @@ function coworkSwitchParityRow(page, destination) {
     .locator(coworkSwitchParityRowSelector(destination));
 }
 
+/**
+ * Serialized as one browser evaluation. Two consecutive ready rAF callbacks
+ * put a paint opportunity between readiness and confirmation, like nextPaint.
+ */
 function coworkSwitchParityPaint({ destination, rowSelector, timeoutMs }) {
   const worktree = destination.kind === 'worktree';
   const pageId = worktree ? 'page-main' : 'page-chat';
+  const headerId = worktree ? 'worktree-top-bar' : 'cowork-top-bar';
   const panelId = `panel-chat-${CSS.escape(destination.chatId)}`;
   const visible = (node) =>
     node?.checkVisibility({
@@ -5655,9 +5852,7 @@ function coworkSwitchParityPaint({ destination, rowSelector, timeoutMs }) {
 
   function pendingConditions() {
     const surface = document.querySelector(`[data-testid="${pageId}"]`);
-    const controls = surface?.querySelector(
-      '[data-testid="worktree-activity-card-toggle"]',
-    );
+    const header = surface?.querySelector(`[data-testid="${headerId}"]`);
     const title = surface?.querySelector(
       `[data-testid="panel-tab-${panelId}"][aria-selected="true"] .canopy-panel-tab-title`,
     );
@@ -5674,7 +5869,7 @@ function coworkSwitchParityPaint({ destination, rowSelector, timeoutMs }) {
       '[data-chat-composer-root] [data-chat-textarea]',
     );
     const pending = [];
-    if (!visible(controls)) pending.push('workspace controls');
+    if (!visible(header)) pending.push('route header');
     if (
       !visible(title) ||
       (title.firstElementChild ?? title).textContent.trim() !==
@@ -5712,6 +5907,7 @@ function coworkSwitchParityPaint({ destination, rowSelector, timeoutMs }) {
     if (!(row instanceof HTMLElement)) {
       throw new Error(`Parity sidebar row disappeared: ${destination.id}`);
     }
+    // Dispatch the click without synthesizing pointer or focus intent.
     startedAt = performance.now();
     row.click();
   }
@@ -5806,6 +6002,9 @@ function assertCoworkSwitchParityCanonical(
 }
 
 function coworkSwitchParityWriterHeld(writerLockPath) {
+  // The lock database has no owner row and acquisition leaves its bytes
+  // unchanged. This read-only probe runs in the harness process after seed
+  // release, so closing it cannot release Electron's SQLite file lock.
   let db;
   try {
     db = new DatabaseSync(writerLockPath, { readOnly: true });
@@ -5814,7 +6013,7 @@ function coworkSwitchParityWriterHeld(writerLockPath) {
     return false;
   } catch (error) {
     const code = error.errcode & 0xff;
-    if (code === 5 || code === 6) return true;
+    if (code === 5 || code === 6) return true; // SQLITE_BUSY or SQLITE_LOCKED
     throw error;
   } finally {
     db?.close();
@@ -5847,6 +6046,8 @@ async function setupCoworkSwitchParity({ page, app, fixture }) {
       `Parity writer probe did not see the open starting scope ${start.id}`,
     );
   }
+  // Wait for the sidebar list, leaving the Cowork page unopened until the
+  // first measured switch into it.
   await Promise.all(
     fixture.entries.map((entry) =>
       expect(coworkSwitchParityRow(page, entry)).toBeVisible({
@@ -5860,10 +6061,15 @@ async function setupCoworkSwitchParity({ page, app, fixture }) {
   }
 }
 
+/** Median of `values`, or null for none. */
 function coworkSwitchParityMedian(values) {
   return percentile(values, 0.5);
 }
 
+/**
+ * The cross-kind parity calculation: per population (visit × prefetch), each
+ * direction's median against the W→W median of the same population.
+ */
 export function coworkSwitchParitySummary(samples) {
   const populations = new Map();
   for (const sample of samples) {
@@ -5904,6 +6110,8 @@ function coworkSwitchParityCompletedCounters(tasks) {
   const overBudgetCompletedSwitches = { count: 0, byGroup: {} };
   for (const { status, direction, visit, prefetch } of tasks) {
     if (status === 'ok' || status === 'unresponsive') switches += 1;
+    // This runs only after the journey returned; a paint timeout throws and
+    // cannot be counted as a completed switch.
     if (status !== 'unresponsive') continue;
     overBudgetCompletedSwitches.count += 1;
     const key = `${visit}/${prefetch}`;
@@ -6232,6 +6440,11 @@ const LINEAR_REFERENCE_REQUEST_TAG = 'linear-references';
 const LINEAR_REFERENCE_TEAM_PAGE_SIZE = 10;
 const LINEAR_REFERENCE_ISSUES_PER_TEAM = 40;
 
+/**
+ * Prose for the Linear reference workload: dense bare identifiers that repeat
+ * across messages, unknown prefixes, explicit issue URLs, inline code, lists
+ * and tables, on both the plain-paragraph and Markdown render paths.
+ */
 export function linearReferenceMessageText(ordinal) {
   const can = (ordinal % LINEAR_REFERENCE_ISSUES_PER_TEAM) + 1;
   const next = ((ordinal + 7) % LINEAR_REFERENCE_ISSUES_PER_TEAM) + 1;
@@ -6264,6 +6477,7 @@ function buildLinearReferenceMessages(prefix, count, text) {
   }));
 }
 
+/** Team catalog spread over several pages; CAN and ECW sit on later pages. */
 export function linearReferenceTeams() {
   const filler = Array.from({ length: 28 }, (_, index) => ({
     id: `team_perf_${index}`,
@@ -6347,17 +6561,39 @@ async function prepareLinearReferenceTranscripts(userDataDir, config) {
   };
 }
 
-async function linearPreviewCounts() {
-  const { activity } = await getScenarioActivity(
-    PERFORMANCE_MOCK_BASE_URL,
-    LINEAR_REFERENCE_TOKEN,
-  );
-  return {
-    teams: activity['linear:referencePreviewTeams'] ?? 0,
-    issue: activity['linear:referencePreviewIssue'] ?? 0,
-  };
+/**
+ * Route E2E and release-like Linear GraphQL to this runner's isolated mock
+ * and count the preview operations.
+ */
+async function routeLinearToPerformanceMock(electronApp) {
+  await electronApp.evaluate((_electron, base) => {
+    const original = globalThis.fetch;
+    const counts = { teams: 0, issue: 0 };
+    Reflect.set(globalThis, '__perfLinearPreviewCounts', counts);
+    globalThis.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : String(input?.url ?? '');
+      if (
+        url !== 'https://api.linear.app/graphql' &&
+        !(url.endsWith('/graphql') && url.startsWith('http://127.0.0.1:'))
+      ) {
+        return original(input, init);
+      }
+      if (typeof init?.body === 'string') {
+        if (init.body.includes('referencePreviewTeams')) counts.teams += 1;
+        if (init.body.includes('referencePreviewIssue')) counts.issue += 1;
+      }
+      return original(`${base}/graphql`, init);
+    };
+  }, PERFORMANCE_MOCK_BASE_URL);
 }
 
+function linearPreviewCounts(electronApp) {
+  return electronApp.evaluate(() => ({
+    ...Reflect.get(globalThis, '__perfLinearPreviewCounts'),
+  }));
+}
+
+/** DOM footprint of the open transcript; zero references on a build without previews. */
 function linearReferenceDom(page) {
   return page.evaluate(() => {
     const scrollers = Array.from(
@@ -6368,6 +6604,9 @@ function linearReferenceDom(page) {
     const references = Array.from(
       scroller?.querySelectorAll('[data-testid="linear-reference"]') ?? [],
     );
+    // On screen as the IntersectionObserver sees it: inside the transcript's
+    // scroll viewport and every clipping ancestor (such as the sticky prompt's
+    // clamp), with a pixel of slack at the edges.
     const onScreen = (element) => {
       const rect = element.getBoundingClientRect();
       let top = viewport.top;
@@ -6386,10 +6625,14 @@ function linearReferenceDom(page) {
       return rect.width > 0 && rect.bottom > top + 1 && rect.top < bottom - 1;
     };
     const visible = viewport ? references.filter(onScreen) : [];
+    // Chips show only the identifier; a bare reference that resolved declares
+    // its canonical URL for the message menu.
     const resolved = (element) => element.hasAttribute('data-link-url');
     const untitled = visible.filter(
       (element) => element.getAttribute('href') === null && !resolved(element),
     );
+    // Inspect mounted React controllers, including closed ones; card DOM is
+    // already lazy and cannot distinguish the shell deferral.
     let tooltipControllers = 0;
     let recognizedTooltip = false;
     const fiberKey =
@@ -6412,6 +6655,7 @@ function linearReferenceDom(page) {
     };
     if (fiberKey) visit(scroller[fiberKey].child);
     return {
+      // Minified component names make this probe unavailable, not zero.
       tooltipControllers:
         fiberKey && recognizedTooltip ? tooltipControllers : null,
       domNodes: document.getElementsByTagName('*').length,
@@ -6420,6 +6664,7 @@ function linearReferenceDom(page) {
       icons: references.filter((element) =>
         element.querySelector('svg[aria-hidden="true"]'),
       ).length,
+      // Resolved bare references (the counter keeps its historical name).
       titles: references.filter(resolved).length,
       visibleReferences: visible.length,
       visibleUntitled: untitled.length,
@@ -6430,6 +6675,7 @@ function linearReferenceDom(page) {
   });
 }
 
+// The same work on both builds: the transcript opens and paints.
 async function openLinearReferenceTab(page, tabId, lastText) {
   const tab = page.getByTestId(`panel-tab-panel-chat-${tabId}`);
   await expect(tab).toBeVisible({ timeout: 60_000 });
@@ -6442,6 +6688,10 @@ async function openLinearReferenceTab(page, tabId, lastText) {
   await nextPaint(page);
 }
 
+/**
+ * Enabled state only: the complete catalog decorated the transcript and every
+ * visible bare reference resolved through the visibility queue.
+ */
 async function resolveVisibleLinearTitles(page) {
   let last = null;
   await waitUntil(
@@ -6469,11 +6719,15 @@ async function resolveVisibleLinearTitles(page) {
 async function runLinearReferenceTranscripts({
   page,
   app,
+  electronApp,
   config,
   tasks,
   fixture,
+  releaseLike = false,
 }) {
   await openMainPage(page);
+  await routeLinearToPerformanceMock(electronApp);
+  // Both matched builds must expose the same preview capability.
   const previews = await page.evaluate(
     () => typeof window.api.referencePreview?.linearTeams === 'function',
   );
@@ -6494,6 +6748,7 @@ async function runLinearReferenceTranscripts({
   );
   const lastDense = `Linear reference ${fixture.messages}:`;
   const lastPlain = `Plain transcript ${fixture.messages}:`;
+  // Cold: first decorated open loads the team catalog and visible titles.
   await recordResponsiveTask(
     tasks,
     'open_linear_reference_transcript_cold',
@@ -6502,6 +6757,7 @@ async function runLinearReferenceTranscripts({
     config.responsivenessBudgetMs,
   );
   if (previews) {
+    // Cold catalog plus the first visible title reads.
     await recordResponsiveTask(
       tasks,
       'resolve_linear_titles_cold',
@@ -6512,7 +6768,7 @@ async function runLinearReferenceTranscripts({
   }
   const coldDom = await linearReferenceDom(page);
   const coldCounts = previews
-    ? await linearPreviewCounts()
+    ? await linearPreviewCounts(electronApp)
     : { teams: 0, issue: 0 };
   if (previews && coldCounts.teams !== fixture.teamPages) {
     throw new Error(
@@ -6553,21 +6809,6 @@ async function runLinearReferenceTranscripts({
     );
     await recordResponsiveTask(
       tasks,
-      'return_to_latest_linear_reference',
-      async () => {
-        const viewport = page.getByTestId('chat-message-list-scroll').last();
-        await viewport.hover();
-        await page.mouse.wheel(0, 10_000_000);
-        await expect(
-          visibleChatPanel(page).getByText(lastDense).first(),
-        ).toBeAttached();
-        await nextPaint(page);
-      },
-      { iteration: index + 1 },
-      config.responsivenessBudgetMs,
-    );
-    await recordResponsiveTask(
-      tasks,
       'open_plain_transcript',
       () => openLinearReferenceTab(page, 'linear-plain', lastPlain),
       { iteration: index + 1 },
@@ -6585,6 +6826,7 @@ async function runLinearReferenceTranscripts({
       { iteration: index + 1, characters: config.typingCharacters },
       config.responsivenessBudgetMs,
     );
+    // Warm: the catalog and title cache are already loaded.
     await recordResponsiveTask(
       tasks,
       'open_linear_reference_transcript_warm',
@@ -6621,7 +6863,7 @@ async function runLinearReferenceTranscripts({
       {},
       config.responsivenessBudgetMs,
     );
-    const readsBeforeFocus = await linearPreviewCounts();
+    const readsBeforeFocus = await linearPreviewCounts(electronApp);
     await recordResponsiveTask(
       tasks,
       'focus_linear_reference',
@@ -6641,63 +6883,67 @@ async function runLinearReferenceTranscripts({
       {},
       config.responsivenessBudgetMs,
     );
-    const readsAfterFocus = await linearPreviewCounts();
+    const readsAfterFocus = await linearPreviewCounts(electronApp);
     if (readsAfterFocus.issue !== readsBeforeFocus.issue)
       throw new Error(
         'Focusing a fresh visible reference issued another provider read',
       );
   }
 
-  const panel = visibleChatPanel(page);
-  const userMessage = `[${LINEAR_REFERENCE_MARKER}] [Canopy-Mock-Request:${LINEAR_REFERENCE_REQUEST_TAG}] Stream Linear references.`;
-  await recordStreamedReply(tasks, 'linear_reference_stream', async () => {
-    await recordResponsiveTask(
-      tasks,
-      'start_linear_reference_stream',
-      async () => {
-        const composer = panel
-          .locator('[data-chat-composer-root]')
-          .getByRole('textbox')
-          .first();
-        await composer.fill(userMessage);
-        await panel.getByRole('button', { name: 'Send message' }).click();
-        await expect(panel.getByText(userMessage).first()).toBeVisible({
-          timeout: 30_000,
-        });
-        await waitUntil(
-          () =>
-            scenarioLlmRequestCount(
-              LINEAR_REFERENCE_MARKER,
-              LINEAR_REFERENCE_REQUEST_TAG,
-            ).then((count) => count > 0),
-          { timeoutMs: 60_000, label: 'Linear reference stream request' },
-        );
-      },
-      {},
-      config.responsivenessBudgetMs,
-    );
-    for (let index = 0; index < config.interactionIterations; index += 1) {
+  // Production bundles cannot execute the E2E-only scripted provider.
+  if (!releaseLike) {
+    const panel = visibleChatPanel(page);
+    const userMessage = `[${LINEAR_REFERENCE_MARKER}] [Canopy-Mock-Request:${LINEAR_REFERENCE_REQUEST_TAG}] Stream Linear references.`;
+    await recordStreamedReply(tasks, 'linear_reference_stream', async () => {
       await recordResponsiveTask(
         tasks,
-        'type_during_linear_reference_stream',
-        () =>
-          typeDraftAndWaitForPaint(page, {
-            scenario: 'linear-reference-stream',
-            iteration: index + 1,
-            characters: config.typingCharacters,
-          }),
-        { iteration: index + 1, characters: config.typingCharacters },
+        'start_linear_reference_stream',
+        async () => {
+          const composer = panel
+            .locator('[data-chat-composer-root]')
+            .getByRole('textbox')
+            .first();
+          await composer.fill(userMessage);
+          await panel.getByRole('button', { name: 'Send message' }).click();
+          await expect(panel.getByText(userMessage).first()).toBeVisible({
+            timeout: 30_000,
+          });
+          await waitUntil(
+            () =>
+              scenarioLlmRequestCount(
+                LINEAR_REFERENCE_MARKER,
+                LINEAR_REFERENCE_REQUEST_TAG,
+              ).then((count) => count > 0),
+            { timeoutMs: 60_000, label: 'Linear reference stream request' },
+          );
+        },
+        {},
         config.responsivenessBudgetMs,
       );
-    }
-    await recordTask(tasks, 'complete_linear_reference_stream', async () => {
-      await expect(
-        panel.getByText(`${LINEAR_REFERENCE_MARKER} complete.`),
-      ).toBeVisible({ timeout: config.transcriptStreamMs + 120_000 });
-      await nextPaint(page);
+      for (let index = 0; index < config.interactionIterations; index += 1) {
+        await recordResponsiveTask(
+          tasks,
+          'type_during_linear_reference_stream',
+          () =>
+            typeDraftAndWaitForPaint(page, {
+              scenario: 'linear-reference-stream',
+              iteration: index + 1,
+              characters: config.typingCharacters,
+            }),
+          { iteration: index + 1, characters: config.typingCharacters },
+          config.responsivenessBudgetMs,
+        );
+      }
+      await recordTask(tasks, 'complete_linear_reference_stream', async () => {
+        await expect(
+          panel.getByText(`${LINEAR_REFERENCE_MARKER} complete.`),
+        ).toBeVisible({ timeout: config.transcriptStreamMs + 120_000 });
+        await nextPaint(page);
+      });
     });
-  });
-  const settledDom = await (previews
+  }
+  // Settlement decorates the streamed reply's references.
+  const settledDom = await (previews && !releaseLike
     ? waitUntil(
         async () => {
           const dom = await linearReferenceDom(page);
@@ -6708,12 +6954,12 @@ async function runLinearReferenceTranscripts({
     : linearReferenceDom(page));
   await nextPaint(page);
   const finalCounts = previews
-    ? await linearPreviewCounts()
+    ? await linearPreviewCounts(electronApp)
     : { teams: 0, issue: 0 };
 
   return {
     linearReferencePreviews: previews ? 1 : 0,
-    linearReferenceStreamExercised: 1,
+    linearReferenceStreamExercised: releaseLike ? 0 : 1,
     linearReferenceMessages: fixture.messages,
     linearReferenceDenseBytes: fixture.denseBytes,
     linearReferenceTeamPages: fixture.teamPages,
@@ -6887,6 +7133,8 @@ async function prepareLargeTranscriptFixture(
   { concurrent, releaseLike = false },
 ) {
   if (concurrent) {
+    // Pin the background chat-summary helper so this foreground-concurrency
+    // benchmark does not depend on the active credits lane or its credentials.
     writeFileSync(
       path.join(userDataDir, 'preferences.json'),
       JSON.stringify(
@@ -6911,6 +7159,8 @@ async function prepareLargeTranscriptFixture(
   const persisted = JSON.parse(
     readFileSync(path.join(workspaceDir, 'worktrees.json'), 'utf8'),
   );
+  // The chat runLargeTranscriptConcurrency sends its first turn from: the
+  // primary tab of the worktree it selects.
   const largeWorktrees = persisted.worktrees.slice(
     0,
     config.largeTranscriptWorktrees,
@@ -7132,6 +7382,11 @@ async function waitForChatSearchResult(page, needle, chatId) {
   );
 }
 
+/**
+ * The index the measured build wrote: schema 11 and later use
+ * `chat-search-v11.sqlite`, earlier builds `chat-search.sqlite`, so matched
+ * runs against a pre-schema-11 baseline still find its database.
+ */
 function chatSearchIndexPath(userDataDir) {
   const current = path.join(userDataDir, 'derived', 'chat-search-v11.sqlite');
   const legacy = path.join(userDataDir, 'derived', 'chat-search.sqlite');
@@ -7277,6 +7532,10 @@ async function runChatSearchIndexing({
     tasks,
     'chat_search_append_reindex_with_typing',
     async () => {
+      // Durable chat state is main-owned: the transcript delta enters through
+      // the canonical E2E provider ingress (commit-before-broadcast), the same
+      // ordering real provider events take, and search indexing follows the
+      // post-commit materialization.
       const update = (async () => {
         const loadStartedAt = performance.now();
         const data = await page.evaluate(
@@ -7345,6 +7604,8 @@ async function runChatSearchIndexing({
   const storage = chatSearchIndexStorageStats(fixture.userDataDir);
   if (walDiagnostic) {
     walDiagnostic.afterAppend = storage;
+    // Only after all measured actions: this can checkpoint WAL pages and is
+    // diagnostic, never part of a comparable task duration or storage metric.
     walDiagnostic.finalPassiveCheckpoint = chatSearchIndexCheckpointState(
       fixture.userDataDir,
     );
@@ -7375,6 +7636,12 @@ async function prepareLargeTranscriptConcurrency(userDataDir, config, options) {
   };
 }
 
+// Fixtures seeded with legacy v1 chat files (and no `chatBadges`) upgrade
+// every scope to V2 storage once, starting at launch. Loading each scope
+// through the production preload joins that in-flight upgrade and returns when
+// it is done, so the one-time cost is recorded as its own task and stays out
+// of the measured selections, as `migrate_skill_suggestion_history_fixture`
+// does. `chat:load-tabs` returns tab metadata and one page of the active tab.
 async function settleLegacyChatScopes(page, worktreeIds) {
   let liveTabs = 0;
   for (const worktreeId of worktreeIds) {
@@ -7468,6 +7735,7 @@ async function runLargeTranscripts({ page, app, config, tasks, fixture }) {
       },
     ),
   );
+  // Unbudgeted: remaining settlement time of the launch-time V2 upgrade.
   await recordTask(
     tasks,
     'migrate_large_transcript_fixture',
@@ -7681,12 +7949,15 @@ export function prepareTranscriptStreamWorkspace(userDataDir) {
 
 const LAB_TRANSCRIPT_REQUEST_TAG = 'streaming-history';
 const LAB_TRANSCRIPT_STREAM_MARKER = 'Canopy-CLABTRANSCRIPT';
+// Both update bursts and the refocus must land inside one controlled stream.
+// Each legacy card patch rewrites the 130 MB chat, about 3 to 5 s per update.
 const LAB_TRANSCRIPT_MIN_STREAM_MS = 240_000;
 
 const LAB_CAPTURE_EVIDENCE_DELAY_MS = 35_000;
 const LAB_CAPTURE_MEMORY_DIAGNOSTICS_TIMEOUT_MS = 15_000;
 const LAB_CAPTURE_CHAT_ROW_BUCKETS = new Set([0, 1_000, 5_000, 20_000, 50_000]);
 
+/** Return whether `candidate` is lexically at or below `root`. */
 export function isPathWithinRoot(root, candidate) {
   const relative = path.relative(path.resolve(root), path.resolve(candidate));
   return (
@@ -7697,6 +7968,10 @@ export function isPathWithinRoot(root, candidate) {
   );
 }
 
+/**
+ * Resolve a path beneath a root, including any existing symlinks. Missing
+ * final segments are allowed only when the caller is about to create them.
+ */
 export function resolvePathWithinRoot(
   root,
   candidate,
@@ -8031,6 +8306,7 @@ async function captureLabTranscriptDiagnostics({
   await delay(Math.max(0, LAB_CAPTURE_EVIDENCE_DELAY_MS - elapsedMs));
   const visibilityState = await page.evaluate(() => document.visibilityState);
 
+  // Copy the A1 evidence before the memory report introduces its own pause.
   const dataDirectory = realpathSync(userDataDir);
   const appEventFiles = copyLabAppEventFiles(dataDirectory, attemptDirectory);
   const a1 = classifyLabA1Summaries(
@@ -8205,6 +8481,8 @@ async function startLabTranscriptStream({ page, config, tasks, fixture }) {
           label: 'lab transcript controlled provider request',
         },
       );
+      // Committed pages hold no in-progress text; the second provider request
+      // (after the tool results) is the one that streams the reply text.
       await waitUntil(
         async () => {
           const active = await readLabTranscriptActiveSession(page, fixture);
@@ -8245,6 +8523,11 @@ async function startLabTranscriptStream({ page, config, tasks, fixture }) {
   return { userMessage, providerStreamStart };
 }
 
+/**
+ * Measures how long the focused chat takes to render streamed provider text
+ * past `afterCharacters`. A slow render is the workload's measured outcome,
+ * not a harness failure; the provider must still be active.
+ */
 async function measureLabStreamingPayload(
   page,
   fixture,
@@ -8542,6 +8825,8 @@ async function runLabTranscriptScenario({
     };
   });
 
+  // Reread from main's canonical store without reloading the renderer: a
+  // reload would reset the renderer monitor this measurement depends on.
   const persistedRead = await readPersistedLabTranscriptPage(
     page,
     electronApp,
@@ -8608,6 +8893,8 @@ async function runLabTranscriptScenario({
       providerActiveChecks: focusedUpdates.providerActiveChecks,
       streamingTextAfterBurst: focusedStreamText,
     },
+    // The provider stream is proven by its text request and by an active turn
+    // around every update; committed pages carry no in-progress text.
     providerStream: {
       ...providerStreamStart,
       streamMs: fixture.streamMs,
@@ -8874,6 +9161,8 @@ async function runTranscriptStream({
 
   const panel = visibleChatPanel(page);
   const userMessage = `[${fixture.marker}] [Canopy-Mock-Request:${fixture.requestTag}] Run the controlled transcript stream.`;
+  // The whole controlled stream, probes included, is one streamed reply for
+  // the advisory frame-budget report.
   await recordStreamedReply(tasks, 'transcript_stream', () =>
     runTranscriptStreamReply({
       page,
@@ -8936,10 +9225,16 @@ const prepareTranscriptActiveTurnStop = (userDataDir, config) =>
 
 const FRAME_SMOOTHNESS_MARKER = 'Canopy-CFRAMESMOOTHNESS';
 const FRAME_SMOOTHNESS_REQUEST_TAG = 'frame-smoothness';
+// A trackpad delivers about one wheel event per 60 Hz frame.
 const FRAME_SMOOTHNESS_WHEEL_GAP_MS = 16;
 const FRAME_SMOOTHNESS_WHEEL_STEPS = 24;
 const FRAME_SMOOTHNESS_WHEEL_DELTA = 120;
 
+/**
+ * Markdown the frame-smoothness reply streams: headings, task lists, tables,
+ * code fences and links, the blocks a long agent reply renders while it
+ * streams.
+ */
 export function buildFrameSmoothnessStreamText(marker, characters) {
   const suffix = `\n\n${marker} complete.`;
   let text = '';
@@ -8950,6 +9245,9 @@ export function buildFrameSmoothnessStreamText(marker, characters) {
   return text.slice(0, Math.max(0, characters - suffix.length)) + suffix;
 }
 
+// Both mock streams read a synthetic script's output between steps. Without
+// a rule in the temporary workspace the reply waits on an approval card,
+// so the typing probe never overlaps any subsequent output.
 function seedStreamOutputRule(userDataDir, workspaceId) {
   seedWorkspaceApprovals({
     userDataDir,
@@ -8963,9 +9261,17 @@ function seedStreamOutputRule(userDataDir, workspaceId) {
   });
 }
 
+/**
+ * The frame-smoothness fixture: the stress transcript (one long transcript
+ * and a lean sibling in Default cowork), a loaded worktree with persisted
+ * chats, enough extra Cowork entries for the sidebar to scroll, and a
+ * Markdown reply the mock provider streams after two tool calls.
+ */
 async function prepareFrameSmoothness(userDataDir, config) {
   prepareTranscriptStreamWorkspace(userDataDir);
   seedLoadedUiState(userDataDir, config);
+  // The stress seeder writes a workspace index of its own; keep the loaded
+  // worktree's project beside Default cowork.
   const indexPath = path.join(userDataDir, 'workspaces', 'index.json');
   const gitWorkspaces = JSON.parse(readFileSync(indexPath, 'utf8')).workspaces;
   const fixture = await seedStressTranscript(userDataDir, {
@@ -9037,6 +9343,7 @@ async function prepareFrameSmoothness(userDataDir, config) {
   };
 }
 
+/** Wheel-scrolls `target` at trackpad cadence, `direction` 1 down, -1 up. */
 async function wheelAtTrackpadCadence(page, target, direction) {
   await target.hover();
   for (let step = 0; step < FRAME_SMOOTHNESS_WHEEL_STEPS; step += 1) {
@@ -9046,6 +9353,7 @@ async function wheelAtTrackpadCadence(page, target, direction) {
   await nextPaint(page);
 }
 
+/** Moves the pointer down `target` in small steps, as a hand sweeps a list. */
 async function sweepPointer(page, target) {
   const box = await target.boundingBox();
   if (!box) throw new Error('Hover sweep target has no box');
@@ -9058,13 +9366,22 @@ async function sweepPointer(page, target) {
   await nextPaint(page);
 }
 
+// An edge drag changes the window by a few points per display frame.
 const FRAME_SMOOTHNESS_RESIZE_STEPS = 32;
 const FRAME_SMOOTHNESS_RESIZE_STEP_POINTS = 10;
+// Past the 500 ms a loaded page waits before its standing snapshot is taken.
 const FRAME_SMOOTHNESS_WEBSITE_SETTLE_MS = 1_200;
 
+/**
+ * Narrows (or shortens) the main window step by step and brings it back, at
+ * one step per 60 Hz frame, as dragging a window edge does. The window never
+ * goes under its minimum size, and ends at the bounds it started with.
+ */
 async function sweepWindowSize(electronApp, page, axis) {
   const { bounds, minimum } = await electronApp.evaluate(
     ({ BrowserWindow }) => {
+      // Not a hidden Remote Control bridge window (a `data:` page that
+      // `--remote-control host` opens and getAllWindows may list first).
       const window = BrowserWindow.getAllWindows().find(
         (candidate) => !candidate.webContents.getURL().startsWith('data:'),
       );
@@ -9081,6 +9398,8 @@ async function sweepWindowSize(electronApp, page, axis) {
   const setSize = (size) =>
     electronApp.evaluate(
       ({ BrowserWindow }, next) => {
+        // Not a hidden Remote Control bridge window (a `data:` page that
+        // `--remote-control host` opens and getAllWindows may list first).
         BrowserWindow.getAllWindows()
           .find(
             (candidate) => !candidate.webContents.getURL().startsWith('data:'),
@@ -9100,8 +9419,15 @@ async function sweepWindowSize(electronApp, page, axis) {
   await nextPaint(page);
 }
 
+/**
+ * Counts, in main, what a window resize costs while a website is open: how
+ * long the page's native view takes to follow each window size, how often
+ * the page is captured, and how long main's event loop stalls.
+ */
 async function startWebsiteResizeProbe(electronApp) {
   await electronApp.evaluate(({ BrowserWindow, View }) => {
+    // Not a hidden Remote Control bridge window (a `data:` page that
+    // `--remote-control host` opens and getAllWindows may list first).
     const window = BrowserWindow.getAllWindows().find(
       (candidate) => !candidate.webContents.getURL().startsWith('data:'),
     );
@@ -9120,6 +9446,9 @@ async function startWebsiteResizeProbe(electronApp) {
     };
     window.on('resize', onResize);
     undo.push(() => window.off('resize', onResize));
+    // Every native view move goes through `View.prototype.setBounds`, so the
+    // count does not depend on finding the page's own views. A page area
+    // moves three views (frame, clip, page).
     const setBounds = View.prototype.setBounds;
     View.prototype.setBounds = function setBoundsCounted(...args) {
       stats.viewMoves += 1;
@@ -9190,6 +9519,11 @@ async function readWebsiteResizeProbe(electronApp, { stop = false } = {}) {
   }, stop);
 }
 
+/**
+ * Opens one website beside the chat and sweeps the window width, as a user
+ * dragging the window edge with a page open does. The page has been open
+ * long enough to have its standing snapshot, as it would in normal use.
+ */
 async function measureWebsiteResize({ electronApp, page, tasks, iterations }) {
   await addBrowserPanel(page, 1);
   const [binding] = await browserPanelBindings(page);
@@ -9205,12 +9539,15 @@ async function measureWebsiteResize({ electronApp, page, tasks, iterations }) {
   if (snapshot?.url !== url) {
     throw new Error('The website fixture did not load.');
   }
+  // Beside the chat, as a page is usually kept: both re-lay-out per step.
   await movePanelViaApi(page, binding.panelId, binding.groupId, 'right').catch(
     () => undefined,
   );
   await delay(FRAME_SMOOTHNESS_WEBSITE_SETTLE_MS);
   await nextPaint(page);
 
+  // What the page area and its native views look like before the sweep,
+  // so a run that moved no view says why.
   const paneState = () =>
     page.evaluate((browserId) => {
       const pane = document.querySelector(
@@ -9230,6 +9567,8 @@ async function measureWebsiteResize({ electronApp, page, tasks, iterations }) {
     }, binding.browserId);
   const nativeViews = () =>
     electronApp.evaluate(({ BrowserWindow }) =>
+      // Not a hidden Remote Control bridge window (a `data:` page that
+      // `--remote-control host` opens and getAllWindows may list first).
       BrowserWindow.getAllWindows()
         .find(
           (candidate) => !candidate.webContents.getURL().startsWith('data:'),
@@ -9265,6 +9604,9 @@ async function measureWebsiteResize({ electronApp, page, tasks, iterations }) {
       };
     }
     await delay(FRAME_SMOOTHNESS_WEBSITE_SETTLE_MS);
+    // The same pointer sweep and transcript scroll as earlier in the run,
+    // now with a live page beside the chat: what a page costs the rest of
+    // the app while it is open.
     await recordFrameWindow(
       tasks,
       'feedback',
@@ -9313,6 +9655,7 @@ async function runFrameSmoothness({
   };
 
   await openMainPage(page);
+  // The default differs between builds. Pin both before opening the transcript.
   await setChatDetail('compact');
   await openStressEntry(page);
   await area('chat', 'open_long_transcript', () =>
@@ -9333,6 +9676,8 @@ async function runFrameSmoothness({
     }
   });
 
+  // The window resized by an edge, over the long transcript and the loaded
+  // sidebar: width re-wraps every row, height moves the sticky geometry.
   await area('resize', 'window_width', async () => {
     for (let iteration = 0; iteration < iterations; iteration += 1) {
       await sweepWindowSize(electronApp, page, 'width');
@@ -9344,6 +9689,8 @@ async function runFrameSmoothness({
     }
   });
 
+  // One streamed Markdown reply after two tool steps, cut into what a user
+  // does during it: watch it follow the bottom, type, scroll back, finish.
   await returnToLatestStressTurn(page, fixture);
   const panel = visibleChatPanel(page);
   const userMessage = `[${fixture.marker}] [Canopy-Mock-Request:${fixture.requestTag}] Stream the frame-smoothness reply.`;
@@ -9516,6 +9863,8 @@ async function runFrameSmoothness({
     }
   });
 
+  // Reveals and state switches. Each is optional: a control this build or
+  // page does not have is listed in `skipped`, never a failed run.
   const skipped = [];
   const optionalArea = async (name, label, operation) => {
     try {
@@ -9534,9 +9883,11 @@ async function runFrameSmoothness({
       await nextPaint(page);
     }
   };
+  // A sidebar section collapsed and expanded over a loaded sidebar.
   await optionalArea('reveal', 'sidebar_section', () =>
     clickTwice(page.getByTestId('sidebar-section-code-toggle').first()),
   );
+  // Two switches per iteration. Keep this separate from the old three-level run.
   await optionalArea('state', 'chat_detail_two_levels', async () => {
     for (let iteration = 0; iteration < iterations; iteration += 1) {
       for (const chatDetail of ['detailed', 'compact']) {
@@ -9544,9 +9895,11 @@ async function runFrameSmoothness({
       }
     }
   });
+  // The worktree page: its top bar, tab strips and chat.
   await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
   await nextPaint(page);
+  // The window resized over a worktree page: chat, tab strips and top bar.
   await optionalArea('resize', 'worktree_page_width', async () => {
     for (let iteration = 0; iteration < iterations; iteration += 1) {
       await sweepWindowSize(electronApp, page, 'width');
@@ -9555,6 +9908,8 @@ async function runFrameSmoothness({
   await openStressEntry(page);
   await nextPaint(page);
 
+  // Last, since it leaves a website panel open beside the chat. A failure
+  // here is reported, and keeps the frame windows recorded above.
   const websiteResize = await measureWebsiteResize({
     electronApp,
     page,
@@ -9670,8 +10025,19 @@ export function buildTranscriptToolActiveTurnConversation(
   return { steps: [toolStep, finalStep] };
 }
 
+/**
+ * Tool calls a sized active turn issues per model step. Every pending call
+ * renders an animated spinner, and one step of 1,000 parallel calls froze
+ * the E2E renderer for minutes (its compositor thread saturated and the page
+ * stopped answering), so the sized turns grow by steps of this many calls,
+ * as a long agent turn does.
+ */
 export const TOOL_ACTIVE_TURN_BATCH = 10;
 
+/**
+ * A sized active turn: `size` tool calls, `batch` per model step, each with
+ * its own tool-use id, then the completion text.
+ */
 export function buildSizedToolActiveTurnConversation(
   marker,
   size,
@@ -9700,6 +10066,11 @@ export function buildSizedToolActiveTurnConversation(
   return { steps };
 }
 
+/**
+ * The clean active-turn brackets of `transcript-active-turn-tools`: one fresh
+ * chat per size, whose single turn carries that many tool calls. They are the
+ * inputs of the P1 and P2 scaling ratios (`scaling-ratios.mjs`).
+ */
 export function transcriptToolActiveTurnSizeFixtures(sizes) {
   return sizes.map((size) => ({
     size,
@@ -9712,6 +10083,11 @@ export function transcriptToolActiveTurnSizeFixtures(sizes) {
   }));
 }
 
+/**
+ * A sized turn's completion budget: a floor plus time per tool call. Calls
+ * run one at a time and slow as the turn grows (about 0.4-0.7 s each on the
+ * test Mac today), so this bounds a stall rather than predicting a duration.
+ */
 export function toolActiveTurnTimeoutMs(size) {
   return 180_000 + size * 2_000;
 }
@@ -9831,6 +10207,11 @@ async function runTranscriptToolActiveTurn({
     });
   });
 
+  // Clean brackets for the scaling ratios: each size runs in its own chat,
+  // with no input probe inside it, and opens and closes only once the chat is
+  // quiet. A bracket that could not wait for quiet at either end may hold
+  // another turn's work, so it is marked `settled: false` and the ratios that
+  // read it report unavailable instead of a value.
   const sizedTurns = [];
   for (const sized of fixture.sized ?? []) {
     const tab = page.getByTestId(`panel-tab-panel-chat-${sized.chatId}`);
@@ -9879,6 +10260,7 @@ async function runTranscriptToolActiveTurn({
       ),
     );
     const settled = quietAtStart && quietAtEnd;
+    // recordTask just pushed this bracket's task.
     const task = tasks.at(-1);
     Object.assign(task, { quietAtStart, quietAtEnd, settled });
     sizedTurns.push({
@@ -9970,6 +10352,13 @@ async function runTranscriptRetentionCycle({
   };
 }
 
+/**
+ * Web Animations whose target left the document stay in the renderer's
+ * document timeline while they loop, keeping the detached element alive.
+ * `document.getAnimations()` never lists them and an animation's JS wrapper
+ * can be collected while it runs, so only a heap snapshot counts them. The
+ * count is taken by node name; no snapshot or string is kept.
+ */
 const PROJECTS_RELOAD_ANIMATION_GROWTH_CEILING = 10;
 
 async function countRendererAnimations(page) {
@@ -9996,10 +10385,12 @@ async function countRendererAnimations(page) {
   }
 }
 
+/** Stream R's reproduction: the default demo workspaces, a worktree each. */
 function prepareProjectsReloadRetention(userDataDir) {
   return seedWorkspace(userDataDir, []);
 }
 
+/** Before the measured window: the loaded sidebar and its animation count. */
 async function setupProjectsReloadRetention({ page, fixture }) {
   await openMainPage(page);
   await waitUntil(
@@ -10012,6 +10403,10 @@ async function setupProjectsReloadRetention({ page, fixture }) {
   fixture.animationsBefore = await countRendererAnimations(page);
 }
 
+/**
+ * Silent projects reloads (the path every worktree-file change takes) each
+ * followed by a worktree row selection, as a user does between them.
+ */
 async function runProjectsReloadRetention({ page, config, tasks }) {
   const rows = page.getByTestId('worktree-row');
   const rowCount = await rows.count();
@@ -10020,6 +10415,8 @@ async function runProjectsReloadRetention({ page, config, tasks }) {
     'projects_reload_select_cycles',
     async () => {
       for (let cycle = 0; cycle < config.projectsReloadCycles; cycle++) {
+        // Stream R's pacing: each reload and selection draws and settles
+        // its loading skeletons before the next step.
         await page.evaluate(() =>
           window.__canopyProjectsTestApi.loadProjects(),
         );
@@ -10036,7 +10433,9 @@ async function runProjectsReloadRetention({ page, config, tasks }) {
   };
 }
 
+/** After the measured window: fails when Web Animations accumulated. */
 async function checkProjectsReloadRetention({ page, counters, fixture }) {
+  // Loops on removed elements may outlive their element by a moment.
   await page.waitForTimeout(2_000);
   const before = fixture.animationsBefore;
   const after = await countRendererAnimations(page);
@@ -10049,12 +10448,27 @@ async function checkProjectsReloadRetention({ page, counters, fixture }) {
   }
 }
 
+/**
+ * Extra initial-reply window per later chat in release-like
+ * large-transcript-concurrency (CAN-7028). Release-like chat starts are
+ * slower, so chat 1's reply must outlast the ramp to chat 8 with at least
+ * 10 s of conservative margin; 3 s per chat gives 51 s down to 30 s in the
+ * baseline profile. Derivation:
+ * docs/planning/2026-11-17-can-7028-release-like-ltc-turn-window/README.md,
+ * "Revision 3: the reply window".
+ */
 export const RELEASE_LIKE_LTC_REPLY_STAGGER_MS = 3_000;
 
+/** Initial reply window for chat `index` (0-based): flat without a stagger. */
 export function performanceChatReplyStreamMs(config, index, staggerMs = 0) {
   return config.chatStreamMs + (config.concurrentChats - 1 - index) * staggerMs;
 }
 
+/**
+ * The initial reply window registered for chat `index` (0-based), from a
+ * `GET /__mock/state/<marker>` response. Throws unless the tagged initial
+ * step and the first step both carry the same positive window.
+ */
 export function parseRegisteredInitialReplyStreamMs(state, marker, index) {
   const llm = state?.scenario?.llm;
   const tagged = llm?.stepsByRequestTag?.[`initial-${index + 1}`]?.streamMs;
@@ -10117,500 +10531,31 @@ async function registerPerformanceChatScenarios(
   }
 }
 
-const CHATS_FIRST_TAB_ID = 'performance-chat-1';
-
-const CHATS_DEVICE_MCP_WORKLOAD_VERSION = 2;
-
-function chatsWorkloadVersion(config) {
-  return config.chatDeviceMcpServers
-    ? CHATS_DEVICE_MCP_WORKLOAD_VERSION
-    : undefined;
-}
-
 async function prepareChats(userDataDir, config, options) {
   const releaseLike = options?.releaseLike === true;
-  const mcpOAuth =
-    config.mcpOAuthServers > 0
-      ? await prepareMcpOAuthPerfFixture({
-          userDataDir,
-          serverCount: config.mcpOAuthServers,
-        })
-      : null;
-  try {
-    return await prepareChatsFixture(
-      userDataDir,
-      config,
-      releaseLike,
-      mcpOAuth,
-    );
-  } catch (error) {
-    await cleanupMcpOAuthPerfFixture({ mcpOAuth }).catch(() => undefined);
-    throw error;
-  }
-}
-
-function prepareChatsFixture(userDataDir, config, releaseLike, mcpOAuth) {
   seedWorkspace(userDataDir);
-  return prepareWithChatDeviceMcpObserver(
-    config.chatDeviceMcpServers,
-    async (deviceMcp) => {
-      const mcpServerRefs = deviceMcp
-        ? seedChatDeviceMcpServers(
-            userDataDir,
-            config.chatDeviceMcpServers,
-            deviceMcp,
-          )
-        : null;
-      const seededChat = seedWorktreeChat({
-        userDataDir,
-        workspaceId: WORKSPACE_ID,
-        worktreeId: WORKTREE_BRANCH,
-        providerType: 'claude',
-        tabs: [
-          {
-            id: CHATS_FIRST_TAB_ID,
-            title: 'Performance Chat 1',
-            ...(releaseLike ? releaseLikeTabPin('claude') : {}),
-            ...(mcpServerRefs
-              ? {
-                  inheritedPluginDefaultsVersion: 1,
-                  pluginSelections: {
-                    collectionIds: [],
-                    skillRefs: [],
-                    pluginRefs: [],
-                    mcpServerRefs,
-                  },
-                }
-              : {}),
-          },
-          ...(mcpOAuth
-            ? [
-                {
-                  id: MCP_OAUTH_PERF_TAB_ID,
-                  title: 'Performance MCP OAuth',
-                  pluginSelections: mcpOAuthPerfPluginSelections(mcpOAuth),
-                  ...(releaseLike ? releaseLikeTabPin('claude') : {}),
-                },
-              ]
-            : []),
-        ],
-      });
-      await registerPerformanceChatScenarios(config);
-      if (mcpOAuth) {
-        seedMcpOAuthPerfApprovals(userDataDir, mcpOAuth);
-        await registerScenario(
-          PERFORMANCE_MOCK_BASE_URL,
-          MCP_OAUTH_PERF_MARKER,
-          {
-            llm: mcpOAuthPerfConversation(mcpOAuth),
-          },
-        );
-      }
-      return {
-        releaseLike,
-        ...(mcpOAuth ? { mcpOAuth } : {}),
-        ...(deviceMcp
-          ? {
-              deviceMcp,
-              deviceMcpServerCount: config.chatDeviceMcpServers,
-              deviceMcpChatFilePath: seededChat.filePath,
-              deviceMcpTabId: CHATS_FIRST_TAB_ID,
-              deviceMcpServerRefs: mcpServerRefs,
-            }
-          : {}),
-      };
-    },
-  );
-}
-
-function seedMcpOAuthPerfApprovals(userDataDir, mcpOAuth) {
-  const approvalsPath = path.join(
-    userDataDir,
-    'workspaces',
-    WORKSPACE_ID,
-    'approvals.json',
-  );
-  const existing = existsSync(approvalsPath)
-    ? JSON.parse(readFileSync(approvalsPath, 'utf8'))
-    : null;
-  seedWorkspaceApprovals({
+  seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
-    rules: [...(existing?.rules ?? []), ...mcpOAuthPerfApprovalRules(mcpOAuth)],
-    ...(existing?.defaultMode ? { defaultMode: existing.defaultMode } : {}),
-  });
-}
-
-async function mcpOAuthPerfDiagnosticRead(mcpOAuth, read, timeoutMs = 10_000) {
-  let timer;
-  try {
-    return await Promise.race([
-      read(),
-      new Promise((_resolve, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`timed out after ${timeoutMs} ms`)),
-          timeoutMs,
-        );
-      }),
-    ]);
-  } catch (error) {
-    return {
-      unavailable: redactMcpOAuthPerfText(
-        mcpOAuth,
-        error instanceof Error ? error.message : String(error),
-      ),
-    };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function mcpOAuthPerfProxySnapshot(page, mcpOAuth) {
-  const [state, tabSession] = await Promise.all([
-    mcpOAuthPerfDiagnosticRead(mcpOAuth, () =>
-      page.evaluate(() => window.mcpServers.getProxyState()),
-    ),
-    mcpOAuthPerfDiagnosticRead(mcpOAuth, async () => {
-      const sessions = await page.evaluate(
-        ({ projectId, worktreeId }) =>
-          window.api.chat.activeSessions({ projectId, worktreeId }),
-        { projectId: WORKSPACE_ID, worktreeId: WORKTREE_ID },
-      );
-      const session = (sessions?.sessions ?? []).find(
-        (entry) => entry?.chatId === MCP_OAUTH_PERF_TAB_ID,
-      );
-      return session
-        ? {
-            live: true,
-            turnActive: session.turnActive,
-            turnCount: session.turnCount,
-          }
-        : {
-            live: (sessions?.activeChatIds ?? []).includes(
-              MCP_OAUTH_PERF_TAB_ID,
-            ),
-          };
-    }),
-  ]);
-  if (!Number.isInteger(state?.port)) return { state, tabSession };
-  return {
-    tabSession,
-    state: {
-      port: state.port,
-      status: state.status,
-      ...(state.error
-        ? { error: redactMcpOAuthPerfText(mcpOAuth, state.error) }
-        : {}),
-    },
-    health: await mcpOAuthPerfDiagnosticRead(mcpOAuth, () =>
-      readMcpOAuthPerfProxyHealth(state.port),
-    ),
-  };
-}
-
-async function mcpOAuthPerfFailureDiagnostics({
-  page,
-  sendButton,
-  mcpOAuth,
-  beforeSend,
-  mainLog,
-}) {
-  const upstreamNow = summarizeMcpOAuthPerfUpstream(
-    mcpOAuth.upstream.counters(),
-    0,
-  );
-  const read = (fn) => mcpOAuthPerfDiagnosticRead(mcpOAuth, fn);
-  const [
-    mockModelTaggedRequests,
-    mockModel,
-    transcript,
-    servers,
-    proxy,
-    notices,
-    send,
-    service,
-    runtime,
-  ] = await Promise.all([
-    read(() =>
-      scenarioLlmRequestCount(
-        MCP_OAUTH_PERF_MARKER,
-        MCP_OAUTH_PERF_REQUEST_TAG,
-      ),
-    ),
-    read(async () =>
-      summarizeMcpOAuthPerfModelRequests(
-        mcpOAuth,
-        await fetchMcpOAuthPerfModelRequests(
-          PERFORMANCE_MOCK_BASE_URL,
-          MCP_OAUTH_PERF_MARKER,
-        ),
-      ),
-    ),
-    read(async () => {
-      const data = await page.evaluate(
-        ({ projectId, worktreeId }) =>
-          window.api.chat.loadTabs({ projectId, worktreeId }),
-        { projectId: WORKSPACE_ID, worktreeId: WORKTREE_ID },
-      );
-      return summarizeMcpOAuthPerfTranscript(
-        mcpOAuth,
-        (data?.tabs ?? []).find((tab) => tab?.id === MCP_OAUTH_PERF_TAB_ID),
-        MCP_OAUTH_PERF_MARKER,
-      );
-    }),
-    read(async () =>
-      summarizeMcpOAuthPerfServerStatus(
-        mcpOAuth,
-        await page.evaluate(() => window.mcpServers.listStatus()),
-      ),
-    ),
-    mcpOAuthPerfProxySnapshot(page, mcpOAuth),
-    read(async () => {
-      const corner = page.getByTestId('in-app-notification-corner');
-      return (await corner.count()) > 0
-        ? redactMcpOAuthPerfText(
-            mcpOAuth,
-            await corner.first().innerText({ timeout: 2_000 }),
-            600,
-          )
-        : 'none';
-    }),
-    read(async () => {
-      const count = await sendButton.count();
-      return count > 0
-        ? { count, disabled: await sendButton.first().isDisabled() }
-        : { count };
-    }),
-    read(() => readMcpOAuthPerfBackgroundService(page, mcpOAuth)),
-    read(() =>
-      describeMcpOAuthPerfRuntime(mcpOAuth.userDataDir, { fixture: mcpOAuth }),
-    ),
-  ]);
-  return {
-    mockModelTaggedRequests,
-    mockModel,
-    transcript,
-    servers,
-    proxyBeforeSend: beforeSend.proxy,
-    proxy,
-    expectedProxyRoutes: mcpOAuth.serverCount,
-    upstreamBeforeSend: beforeSend.upstream,
-    upstreamNow,
-    mainLog: mainLog.snapshot(),
-    notices,
-    sendButton: send,
-    service,
-    runtime,
-    serviceLog: mcpOAuthPerfServiceLog(mcpOAuth),
-    prime: mcpOAuthPerfPrimeFacts(mcpOAuth),
-  };
-}
-
-function mcpOAuthPerfServiceLog(mcpOAuth) {
-  return mcpOAuth.measured?.serviceLog?.snapshot() ?? 'not watched';
-}
-
-async function mcpOAuthPerfServiceDiagnostics({
-  page,
-  electronApp,
-  mcpOAuth,
-  service,
-  mainLog,
-}) {
-  const read = (fn) => mcpOAuthPerfDiagnosticRead(mcpOAuth, fn);
-  const [backgroundServiceLog, runtime, servers] = await Promise.all([
-    read(async () =>
-      readMcpOAuthPerfServiceLogTail(
-        mcpOAuth,
-        await electronApp.evaluate(({ app }) => app.getPath('logs')),
-      ),
-    ),
-    read(() =>
-      describeMcpOAuthPerfRuntime(mcpOAuth.userDataDir, { fixture: mcpOAuth }),
-    ),
-    read(async () =>
-      summarizeMcpOAuthPerfServerStatus(
-        mcpOAuth,
-        await page.evaluate(() => window.mcpServers.listStatus()),
-      ),
-    ),
-  ]);
-  return {
-    service: summarizeMcpOAuthPerfServiceWait(service),
-    backgroundServiceLog,
-    runtime,
-    serviceLog: mcpOAuthPerfServiceLog(mcpOAuth),
-    prime: mcpOAuthPerfPrimeFacts(mcpOAuth),
-    servers,
-    ...(mainLog ? { mainLog: mainLog.snapshot() } : {}),
-  };
-}
-
-async function assertMcpOAuthPerfServiceReachable({
-  page,
-  electronApp,
-  mcpOAuth,
-}) {
-  const mainLog = watchMcpOAuthPerfMainLog(electronApp, mcpOAuth);
-  try {
-    const service = await waitForMcpOAuthPerfBackgroundService(
-      () => readMcpOAuthPerfBackgroundService(page, mcpOAuth),
-      { timeoutMs: MCP_OAUTH_PERF_SERVICE_TIMEOUT_MS },
-    );
-    if (service.ready) return;
-    const diagnostics = await mcpOAuthPerfServiceDiagnostics({
-      page,
-      electronApp,
-      mcpOAuth,
-      service,
-      mainLog,
-    });
-    throw new Error(
-      `${MCP_OAUTH_PERF_ENVIRONMENT_FAILURE} the app's background service or its MCP proxy was unreachable before the send (${service.verdict} after ${Math.round(service.waitedMs)} ms), so no forwarding was measured; MCP OAuth diagnostics ${JSON.stringify(diagnostics)}`,
-    );
-  } finally {
-    mainLog.stop();
-  }
-}
-
-const MCP_OAUTH_PERF_ENVIRONMENT_FAILURE = 'MCP OAuth environment:';
-
-function runChatsScenario(args) {
-  return args.fixture?.mcpOAuth
-    ? runChatsCheckingMcpOAuthService(args)
-    : runChats(args);
-}
-
-async function runChatsCheckingMcpOAuthService(args) {
-  const { page, electronApp } = args;
-  const mcpOAuth = args.fixture.mcpOAuth;
-  const serviceLog = watchMcpOAuthPerfMainLog(electronApp, mcpOAuth, {
-    pattern: MCP_OAUTH_PERF_SERVICE_LOG_PATTERN,
-    limit: 30,
-    keep: 'last',
-  });
-  mcpOAuth.measured = {
-    daemonPidAtRunStart: readMcpOAuthPerfDaemonPid(mcpOAuth.userDataDir),
-    serviceLog,
-  };
-  try {
-    return await runChats(args);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message.includes('MCP OAuth diagnostics')) throw error;
-    const service = await waitForMcpOAuthPerfBackgroundService(
-      () => readMcpOAuthPerfBackgroundService(page, mcpOAuth),
-      { timeoutMs: 0 },
-    );
-    if (!mcpOAuthPerfReadingShowsOutage(service.reading)) throw error;
-    const diagnostics = await mcpOAuthPerfServiceDiagnostics({
-      page,
-      electronApp,
-      mcpOAuth,
-      service,
-    });
-    throw new Error(
-      `${MCP_OAUTH_PERF_ENVIRONMENT_FAILURE} the app's background service or its MCP proxy was unreachable when a chats step failed (${service.verdict}); step error: ${redactMcpOAuthPerfText(mcpOAuth, message, 2_000)}; MCP OAuth diagnostics ${JSON.stringify(diagnostics)}`,
-      { cause: error },
-    );
-  } finally {
-    serviceLog.stop();
-  }
-}
-
-async function runMcpOAuthPerfForwarding({
-  page,
-  electronApp,
-  tasks,
-  mcpOAuth,
-}) {
-  const tab = page.getByTestId(`panel-tab-panel-chat-${MCP_OAUTH_PERF_TAB_ID}`);
-  await expect(tab).toBeVisible({ timeout: 30_000 });
-  await tab.click();
-  await expect(tab).toHaveAttribute('aria-selected', 'true');
-  const panel = chatPanelForTab(page, MCP_OAUTH_PERF_TAB_ID);
-  await expect(panel).toBeVisible({ timeout: 30_000 });
-  await assertMcpOAuthPerfServiceReachable({ page, electronApp, mcpOAuth });
-  const beforeSend = {
-    upstream: summarizeMcpOAuthPerfUpstream(mcpOAuth.upstream.counters(), 0),
-    proxy: await mcpOAuthPerfProxySnapshot(page, mcpOAuth),
-  };
-  mcpOAuth.upstream.resetCounters();
-  const mainLog = watchMcpOAuthPerfMainLog(electronApp, mcpOAuth);
-  let sentAt = 0;
-  const userMessage = mcpOAuthPerfUserMessage();
-  const sendButton = panel.getByRole('button', { name: 'Send message' });
-  const fail = async (message, cause) => {
-    const diagnostics = await mcpOAuthPerfFailureDiagnostics({
-      page,
-      sendButton,
-      mcpOAuth,
-      beforeSend,
-      mainLog,
-    });
-    return new Error(
-      `${message}; MCP OAuth diagnostics ${JSON.stringify(diagnostics)}`,
-      cause ? { cause } : undefined,
-    );
-  };
-  try {
-    await recordTask(
-      tasks,
-      'mcp_oauth_tool_calls',
-      async () => {
-        sentAt = performance.now();
-        const composer = panel
-          .locator('[data-chat-composer-root]')
-          .getByRole('textbox')
-          .first();
-        await composer.fill(userMessage);
-        await expect(sendButton).toBeEnabled({ timeout: 30_000 });
-        await sendButton.evaluate((button) => button.click());
-        await expect(panel.getByText(userMessage).first()).toBeVisible({
-          timeout: 30_000,
-        });
-        await expect(
-          panel.getByText(MCP_OAUTH_PERF_COMPLETION_TEXT).first(),
-        ).toBeVisible({ timeout: 120_000 });
-        await waitUntil(
-          () => activeTurnCount(page).then((count) => count === 0),
-          {
-            timeoutMs: 30_000,
-            label: 'the MCP OAuth turn to end',
-            intervalMs: 100,
-          },
-        );
-      },
+    worktreeId: WORKTREE_BRANCH,
+    providerType: 'claude',
+    tabs: [
       {
-        servers: mcpOAuth.serverCount,
-        toolCalls: mcpOAuth.toolCallCount,
+        id: 'performance-chat-1',
+        title: 'Performance Chat 1',
+        ...(releaseLike ? releaseLikeTabPin('claude') : {}),
       },
-    ).catch(async (error) => {
-      throw await fail(
-        `${error.message}; MCP OAuth upstream ${JSON.stringify(
-          summarizeMcpOAuthPerfUpstream(mcpOAuth.upstream.counters(), sentAt),
-        )}`,
-        error,
-      );
-    });
-    const counters = mcpOAuth.upstream.counters();
-    const failures = assessMcpOAuthPerfForwarding(mcpOAuth, counters);
-    const upstream = summarizeMcpOAuthPerfUpstream(counters, sentAt);
-    if (failures.length > 0)
-      throw await fail(
-        `MCP OAuth forwarding: ${failures.join('; ')}; upstream ${JSON.stringify(upstream)}`,
-      );
-    return {
-      servers: mcpOAuth.serverCount,
-      primeLaunchMs: mcpOAuth.prime?.durationMs,
-      prime: mcpOAuthPerfPrimeSettle(mcpOAuth),
-      upstream,
-    };
-  } finally {
-    mainLog.stop();
-  }
+    ],
+  });
+  await registerPerformanceChatScenarios(config);
+  return { releaseLike };
 }
 
+/**
+ * Seed a tab with the release-like pin for its provider. The pin is an
+ * explicit model choice so lane resolution keeps it, without a billing
+ * override: forcing subscription billing would leave the AI Credits route.
+ */
 function releaseLikeTabPin(providerType) {
   return {
     model: releaseLikePinForProvider(providerType),
@@ -10705,6 +10650,9 @@ export async function registerMixedProviderAgentScenarios(config, descriptors) {
     await registerScenario(PERFORMANCE_MOCK_BASE_URL, descriptor.marker, {
       llm: {
         steps,
+        // Codex app-server contributes synthetic assistant bootstrap items to
+        // Responses requests. Advance this fixture only after its scripted
+        // tool has a matching output so step zero remains the real call.
         ...(descriptor.providerType === 'codex'
           ? { openAiStepCursor: 'completed-scenario-tool-calls' }
           : {}),
@@ -10724,6 +10672,10 @@ export async function registerMixedProviderAgentScenarios(config, descriptors) {
                   config.chatReplyCharacters,
                 ),
                 stopReason: 'end_turn',
+                // Keep the requested concurrent load, but finish before the
+                // root's extra drain window. Equal deadlines can deliver a
+                // Claude background result after its root has completed,
+                // measuring another full continuation stream on some runs.
                 streamMs: config.chatStreamMs,
                 chunkChars: 16,
               },
@@ -10755,6 +10707,8 @@ async function prepareMixedProviderAgentConcurrency(
       id: descriptor.id,
       title: descriptor.title,
       providerType: descriptor.providerType,
+      // This deterministic benchmark intentionally exercises background agent
+      // tools without stopping on an interactive approval prompt.
       approvalMode: 'full-access',
       ...(releaseLike ? releaseLikeTabPin(descriptor.providerType) : {}),
     })),
@@ -11080,6 +11034,8 @@ async function verifyMixedProviderAgentCards(page, descriptors, tasks) {
         const tab = page.getByTestId(`panel-tab-panel-chat-${descriptor.id}`);
         await tab.click();
         await expect(tab).toHaveAttribute('aria-selected', 'true');
+        // Every step on its own row, so the helper agent is not folded into
+        // a "Ran …" line. The clean step row has no background badge.
         await page.evaluate(() =>
           window.api.savePreferences({ chatDetail: 'detailed' }),
         );
@@ -11103,6 +11059,7 @@ async function runMixedProviderAgentConcurrency({
   await openMainPage(page);
   await app.selectWorktree(WORKTREE_BRANCH);
   await installMixedProviderAgentEventMonitor(page, fixture.descriptors);
+  // Release-like only: each chat's start task, to record its request route.
   const releaseLikeStartTasks = new Map();
   const peak = await startMixedProviderAgentChats({
     page,
@@ -11368,6 +11325,23 @@ async function runMixedProviderAgentConcurrency({
   };
 }
 
+// ── Managed delegation concurrency ─────────────────────────────────────────
+//
+// Two Claude and two Codex parent chats in one worktree, each seeded with a
+// large committed transcript, each delegate three background tasks through
+// Canopy's managed delegation tools (one of them on the other harness). As
+// the orchestrators of the 2026-10-06 field load did, each parent streams
+// briefly and ends its turn while its delegates keep running, so delegate
+// progress arrives for cards in committed history
+// (docs/planning/2026-10-06-delegation-transcripts-and-commit-load). Every
+// delegate reads a worktree file once per step and streams a little text,
+// which yields one delegate snapshot per item. Typing and navigation probes
+// run while delegates are live, then the Claude parents open a settled
+// delegate's card, which reads the delegate's child transcript.
+//
+// Provider binaries, managed delegation, chat storage and rendering run
+// through production paths; only inference is scripted (the shared mock LLM).
+
 const MANAGED_DELEGATION_PARENTS = 4;
 const MANAGED_DELEGATION_DELEGATES_PER_PARENT = 3;
 const MANAGED_DELEGATION_EVIDENCE_FILE = 'delegation-load-evidence.txt';
@@ -11379,6 +11353,10 @@ const MANAGED_DELEGATION_SETTLED = new Set([
   'interrupted',
 ]);
 
+// Canopy's injected tools take the built brand's namespace, such as
+// `mcp__canopy__DelegateTask` and `canopy_spawn_delegate`. The namespace is
+// read from the generated brand JSON on first use: Electron specs import this
+// module, and Playwright cannot load the generated `desktop-brand.ts` module.
 let toolNamespace = null;
 function currentBrandToolNamespace() {
   if (toolNamespace !== null) return toolNamespace;
@@ -11422,6 +11400,8 @@ export function managedDelegationDescriptors() {
             marker: `Canopy-CMDPERF${ordinal}D${delegateIndex + 1}`,
             harness,
             model: harness === 'claude' ? 'sonnet' : 'gpt-6.1-sol',
+            // Codex's `spawn_delegate` takes a task name, which its card
+            // shows in place of a description.
             description:
               providerType === 'claude'
                 ? `Load review ${ordinal}.${delegateIndex + 1}`
@@ -11433,10 +11413,15 @@ export function managedDelegationDescriptors() {
   });
 }
 
+/** The text a delegate streams before its read in step `step` (1-based). */
 export function managedDelegationStepText(marker, step) {
   return `Checking ${marker} part ${step}.`;
 }
 
+/**
+ * The mock LLM scripts for every parent and delegate, by marker. Pure, so the
+ * workload's shape is testable without a launch.
+ */
 export function managedDelegationScripts(config, descriptors, evidencePath) {
   const scripts = {};
   for (const descriptor of descriptors) {
@@ -11466,6 +11451,9 @@ export function managedDelegationScripts(config, descriptors, evidencePath) {
       }),
       stopReason: 'tool_use',
     };
+    // The parent works for about two delegate steps and ends its turn while
+    // its delegates keep running; a delegate result that wakes it gets a
+    // short reply (a Codex parent repeats this step).
     const work = {
       text: performanceStreamingText(
         `${descriptor.providerType} parent keeps working ${descriptor.id}`,
@@ -11535,6 +11523,7 @@ export function managedDelegationScripts(config, descriptors, evidencePath) {
   return scripts;
 }
 
+/** The preferences the scenario's fixture writes. Pure, for its tests. */
 export function managedDelegationPreferences() {
   return {
     onboardingCompleted: ['v1'],
@@ -11543,14 +11532,20 @@ export function managedDelegationPreferences() {
     defaultWorktreeProvider: 'claude',
     defaultChatProvider: 'claude',
     codexMultiAgentWorktreeChatsEnabled: false,
+    // Pin the background summary helper to the mock, as the
+    // large-transcript concurrency fixture does.
     summaryModel: 'claude-haiku-4-5-20251001',
     summaryModelSetByUser: true,
+    // Running managed delegates count as chat turns. At the default cap of
+    // 10, a later parent's send is refused once enough earlier delegates
+    // are running, and how many are depends on how fast they start.
     maxActiveChatTurns:
       MANAGED_DELEGATION_PARENTS *
       (1 + MANAGED_DELEGATION_DELEGATES_PER_PARENT),
   };
 }
 
+/** Chat-turn guard refusals in the run's main log, which the UI hides. */
 function managedDelegationGuardRefusals(userDataDir) {
   let log;
   try {
@@ -11604,6 +11599,7 @@ async function prepareManagedDelegationConcurrency(userDataDir, config) {
       id: descriptor.id,
       title: descriptor.title,
       providerType: descriptor.providerType,
+      // Deterministic: delegates read without stopping on an approval.
       approvalMode: 'full-access',
       createdAt: '2026-07-01T12:00:00.000Z',
       messages: buildSyntheticTranscriptMessages({
@@ -11839,6 +11835,10 @@ async function runManagedDelegationConcurrency({
     );
   });
 
+  // Delegate results reach the renderer before chat storage has committed
+  // every card; a build that commits card progress keeps rewriting parent
+  // transcripts after the delegates settle. Wait for chat storage to go quiet
+  // (no commit for two seconds) so the cards are opened on settled history.
   await recordTask(tasks, 'parent_transcripts_settled', async () => {
     if (!tasks.workSample) return;
     let lastCommits;
@@ -11862,9 +11862,14 @@ async function runManagedDelegationConcurrency({
   });
 
   const unrevealedCards = [];
+  // Claude parents only: on the merge base a Codex parent's settled delegate
+  // card stays out of reach after its steps expand, so opening one would not
+  // compare like with like across builds.
   for (const descriptor of fixture.descriptors.filter(
     (candidate) => candidate.providerType === 'claude',
   )) {
+    // Any of this parent's delegates: a card's label and position differ
+    // between harnesses and builds, its children do not.
     const stepOne = new RegExp(`Checking ${descriptor.marker}D\\d+ part 1\\.`);
     await recordResponsiveTask(
       tasks,
@@ -11874,8 +11879,13 @@ async function runManagedDelegationConcurrency({
         await tab.click();
         await expect(tab).toHaveAttribute('aria-selected', 'true');
         const parentPanel = visibleChatPanel(page);
+        // A completed turn collapses its steps, delegate cards included, and
+        // a transcript that is still settling can remount a card (and its
+        // steps) under the click, so reveal and expand until the delegate's
+        // children show, as the managed delegation flow test does.
         try {
           await expect(async () => {
+            // A tab can reopen above its latest turn.
             const latest = parentPanel.getByTestId('chat-scroll-to-bottom');
             if (await latest.isVisible().catch(() => false))
               await latest.click({ timeout: 2_000 }).catch(() => undefined);
@@ -11899,6 +11909,8 @@ async function runManagedDelegationConcurrency({
             });
           }).toPass({ timeout: 30_000, intervals: [250, 500, 1_000] });
         } catch (error) {
+          // Recorded, not fatal: a card that never shows its children is a
+          // result to compare, and the run's other measurements still hold.
           const shown = await parentPanel
             .innerText({ timeout: 5_000 })
             .catch(() => '');
@@ -11940,11 +11952,28 @@ async function runManagedDelegationConcurrency({
   };
 }
 
+// ── Delegation restart cycles ───────────────────────────────────────────────
+//
+// One Claude parent in a worktree chat whose committed history is very long
+// and holds many settled legacy delegation cards. Each cycle starts a turn
+// that launches background delegates (one of them on Codex), stops the
+// parent turn with the composer's Stop while they run, stops every delegate
+// from the background drawer's Stop all, and waits for chat storage to go
+// quiet before the next cycle starts. The parent's committed JSONL is watched
+// in main: every full replacement of it rewrites the whole history, the cost
+// the foreground-first streaming follow-up set out to remove. Main's heap is
+// sampled across the cycles, and typing and navigation probes run while the
+// delegates are live.
+//
+// Run it with format 4 on (`CANOPY_E2E_CHAT_FORMAT4=1`, stream cards) and off
+// (legacy cards, production today) to compare the two card paths.
+
 const DELEGATION_CYCLES_CHAT_ID = 'delegation-cycles-parent';
 const DELEGATION_CYCLES_MARKER = 'Canopy-CDRCPARENT';
 const DELEGATION_CYCLES_EVIDENCE_FILE = 'delegation-cycles-evidence.txt';
 const DELEGATION_CYCLES_HEAP_KEY = '__CANOPY_PERF_DELEGATION_CYCLES_HEAP__';
 
+// A settled card validates against its route, as a real retained card does.
 const DELEGATION_CYCLES_HISTORY_ROUTE = Object.freeze({
   selectedModelId: 'sonnet',
   selectedModelLabel: 'Claude Sonnet',
@@ -11986,6 +12015,12 @@ export function delegationCycleDelegates(config, cycle) {
   );
 }
 
+/**
+ * The mock LLM scripts for the parent and every delegate, by marker. The
+ * parent keeps one marker for its whole history, so each cycle's steps are
+ * keyed by that cycle's request tag. Pure, so the workload's shape is
+ * testable without a launch.
+ */
 export function delegationCycleScripts(config, evidencePath) {
   const parentStepsByTag = {};
   const scripts = {};
@@ -12004,6 +12039,7 @@ export function delegationCycleScripts(config, evidencePath) {
       })),
       stopReason: 'tool_use',
     };
+    // Outlasts the cycle, so the composer's Stop always lands mid-stream.
     const work = {
       text: performanceStreamingText(
         `Delegation cycle ${cycle} parent keeps working`,
@@ -12013,6 +12049,7 @@ export function delegationCycleScripts(config, evidencePath) {
       streamMs: config.delegationCyclesParentStreamMs,
       chunkChars: 4,
     };
+    // A stopped delegate's result can wake the parent; each wake ends at once.
     const wake = {
       text: `Noted the stopped reviews for cycle ${cycle}.`,
       stopReason: 'end_turn',
@@ -12068,6 +12105,11 @@ export function delegationCycleScripts(config, evidencePath) {
   return scripts;
 }
 
+/**
+ * Committed parent history: synthetic rich turns with a settled legacy
+ * delegation card after every few of them, as a long-running orchestrator
+ * chat accumulates. Deterministic for a given size.
+ */
 export function buildDelegationCycleHistory({
   transcriptBytes,
   historyCards,
@@ -12150,6 +12192,7 @@ async function prepareDelegationRestartCycles(userDataDir, config) {
         preferences: {
           onboardingCompleted: ['v1'],
           managedDelegationMode: 'explicit-only',
+          // Every cycle's delegates run at once; none waits in the queue.
           managedDelegationMaxConcurrent: Math.max(
             4,
             config.delegationCyclesDelegates,
@@ -12167,6 +12210,8 @@ async function prepareDelegationRestartCycles(userDataDir, config) {
     ),
     'utf8',
   );
+  // Normalize the tab as `seedWorktreeChat` does, then write the history
+  // straight into canonical V2 storage, so launch does not migrate it.
   const { file: legacyChats } = seedWorktreeChat({
     userDataDir,
     workspaceId: WORKSPACE_ID,
@@ -12179,6 +12224,7 @@ async function prepareDelegationRestartCycles(userDataDir, config) {
         title: 'Delegation cycles',
         kind: 'chat',
         providerType: 'claude',
+        // Deterministic: delegates read without stopping on an approval.
         approvalMode: 'full-access',
         createdAt: '2026-07-01T12:00:00.000Z',
       },
@@ -12203,31 +12249,30 @@ async function prepareDelegationRestartCycles(userDataDir, config) {
     import.meta.url,
   );
   const storage = new ChatStorageV2(workspaceRoot, WORKTREE_BRANCH);
-  await storage.migrate(
-    async () => ({
-      revision: 1,
-      index: { activeTabId: DELEGATION_CYCLES_CHAT_ID, runtimeByChatId: {} },
-      recovery: {
-        receipts: [],
-        mutationIds: [],
-        removedTabIds: [],
-        removedArchiveEntryIds: [],
-        removedMessageIds: [],
-      },
-      chats: (async function* () {
-        yield {
-          metadata: Object.fromEntries(
-            Object.entries(tab).filter(([key]) => key !== 'messages'),
-          ),
-          messages: (async function* () {
-            yield* history.messages;
-          })(),
-        };
-      })(),
-    }),
-    undefined,
-    { writerPrincipal: 'daemon' },
-  );
+  await storage.migrate(async () => ({
+    revision: 1,
+    index: { activeTabId: DELEGATION_CYCLES_CHAT_ID, runtimeByChatId: {} },
+    recovery: {
+      receipts: [],
+      mutationIds: [],
+      removedTabIds: [],
+      removedArchiveEntryIds: [],
+      removedMessageIds: [],
+    },
+    chats: (async function* () {
+      yield {
+        metadata: Object.fromEntries(
+          Object.entries(tab).filter(([key]) => key !== 'messages'),
+        ),
+        messages: (async function* () {
+          yield* history.messages;
+        })(),
+      };
+    })(),
+  }));
+  // The seed takes the scope's cross-process writer lock, which this harness
+  // process would hold until it exits; hand it back so main can write the
+  // scope after launch.
   await releaseChatScopeWriterLock(storage.directory);
   const transcriptPath = path.join(
     workspaceRoot,
@@ -12247,6 +12292,7 @@ async function prepareDelegationRestartCycles(userDataDir, config) {
   };
 }
 
+/** Samples main's heap until stopped; the peak is a lower bound. */
 async function startMainHeapSampler(electronApp, intervalMs) {
   await evaluateMainWithRetry(() =>
     electronApp.evaluate(
@@ -12291,6 +12337,7 @@ async function stopMainHeapSampler(electronApp) {
   );
 }
 
+/** Card rows in the committed parent, by store and status. */
 export function summarizeDelegationCycleCards(jsonl) {
   const summary = { cards: 0, byStore: {}, byStatus: {} };
   for (const line of jsonl.split('\n')) {
@@ -12319,12 +12366,14 @@ function replacementDelta(before, after) {
   };
 }
 
+/** Run keys the delegation monitor has seen so far. */
 function delegationRunKeys(page) {
   return page.evaluate(() =>
     Object.keys(window.__CANOPY_MANAGED_DELEGATION_PERF__?.state.runs ?? {}),
   );
 }
 
+/** Statuses of the runs this cycle created, newest state per run. */
 function cycleRunStatuses(page, known) {
   return page.evaluate((previous) => {
     const state = window.__CANOPY_MANAGED_DELEGATION_PERF__?.state;
@@ -12337,6 +12386,10 @@ function cycleRunStatuses(page, known) {
   }, known);
 }
 
+/**
+ * Every delegate of the cycle runs and has finished its first scripted read:
+ * its second model request answers that read's result.
+ */
 async function cycleDelegatesWorking(page, known, delegates) {
   const statuses = await cycleRunStatuses(page, known);
   if (
@@ -12529,6 +12582,8 @@ async function runDelegationRestartCycles({
         config.responsivenessBudgetMs,
       );
 
+      // A stopped delegate's result can wake the parent; let that turn end
+      // and chat storage commit before the next cycle starts.
       await recordTask(
         tasks,
         'delegation_cycle_settled',
@@ -12595,7 +12650,24 @@ async function runDelegationRestartCycles({
   };
 }
 
+// ── Multi-chat streaming ────────────────────────────────────────────────────
+//
+// Five worktrees, one chat each, alternating Claude and Codex. Both variants
+// replay the same deterministic event script; only the release of each chunk
+// differs. Every chunk waits at a gate whose `mode` file says `auto <s>` (the
+// concurrent variant: the gate releases itself after the tool interval) or
+// `manual` (the sequential variant: the harness releases it only after the
+// previous chunk is committed, rendered, and quiet).
+//
+// Claude chats run the real Claude CLI against the mock LLM. Each step is one
+// model response with one gated `Bash` tool call, so a tool call lands about
+// every tool interval; a few steps also `Read` a file larger than 64 KiB.
+// Codex chats run the E2E fake app-server (`perf-script` mode), which replays
+// app-server notifications through Canopy's real Codex client, including a
+// long command whose output streams in deltas.
+
 const MULTI_CHAT_GATE_SCRIPT = `#!/bin/sh
+# Desktop performance harness gate: waits for its release, then reports.
 dir="$1"
 step="$2"
 : > "$dir/waiting-$step"
@@ -12607,6 +12679,7 @@ esac
 printf 'performance gate %s passed: %s\\n' "$step" "$(cat "$dir/payload")"
 `;
 
+/** Five chats across five worktrees, alternating Claude and Codex. */
 export function multiChatStreamingChats(config) {
   return Array.from({ length: config.multiChatStreamingChats }, (_, index) => {
     const ordinal = index + 1;
@@ -12624,6 +12697,12 @@ export function multiChatStreamingChats(config) {
   });
 }
 
+/**
+ * Chat-switch catch-up compares two real Claude streams on separate
+ * worktrees. The warm stream is opened before it is hidden; the cold stream is
+ * never selected until all of its hidden steps have committed. Pass the
+ * prepared fixture's chats so the plan carries their gate directories.
+ */
 export function buildChatSwitchCatchUpPlan(
   config,
   chats = multiChatStreamingChats(config),
@@ -12671,7 +12750,26 @@ export function buildChatSwitchCatchUpPlan(
   };
 }
 
-export { multiChatClaudeStepCount };
+/**
+ * Gated steps in a Claude chat's script: one tool call per tool interval, at
+ * most 150.
+ */
+// A Claude chat turn ends after 200 model turns (`error_max_turns`), so a
+// chat's script stays well under that. Longer loads come from the Codex
+// chats' scripts, not from more Claude steps.
+const MULTI_CHAT_CLAUDE_MAX_STEPS = 150;
+
+export function multiChatClaudeStepCount(config) {
+  return Math.min(
+    MULTI_CHAT_CLAUDE_MAX_STEPS,
+    Math.max(
+      3,
+      Math.floor(
+        config.multiChatStreamingMs / config.multiChatStreamingToolIntervalMs,
+      ),
+    ),
+  );
+}
 
 function evenlySpacedIndexes(count, total) {
   const indexes = new Set();
@@ -12681,6 +12779,11 @@ function evenlySpacedIndexes(count, total) {
   return indexes;
 }
 
+/**
+ * A Claude chat's mock-LLM script: one response per gated step, each with a
+ * short text block and one `Bash` gate call, a few also reading the large
+ * output file, then a final text.
+ */
 export function buildMultiChatClaudeConversation({
   chat,
   config,
@@ -12756,6 +12859,12 @@ function codexOutputDelta(chatKey, index, bytes) {
   return `${prefix}${'o'.repeat(Math.max(0, bytes - prefix.length - 1))}\n`;
 }
 
+/**
+ * A Codex chat's fake app-server script. Quick commands land one per tool
+ * interval around one long command whose output streams in fixed-size deltas
+ * (and completes above 64 KiB). `brackets` are the chunk ranges of its first
+ * and last deltas, the inputs of the Codex-output scaling ratio.
+ */
 export function buildMultiChatCodexScript({ chat, config, gateDir, cwd }) {
   const toolIntervalMs = config.multiChatStreamingToolIntervalMs;
   const deltas = config.multiChatStreamingCommandOutputDeltas;
@@ -12765,7 +12874,12 @@ export function buildMultiChatCodexScript({ chat, config, gateDir, cwd }) {
     config.multiChatStreamingRatioBracketUpdates,
     Math.floor(deltas / 2),
   );
-  const quickCommands = multiChatCodexQuickCommands(config);
+  const quickCommands = Math.max(
+    2,
+    Math.floor(
+      (config.multiChatStreamingMs - deltas * deltaIntervalMs) / toolIntervalMs,
+    ),
+  );
   const chunks = [
     {
       delayMs: toolIntervalMs,
@@ -12897,15 +13011,18 @@ export function buildMultiChatCodexScript({ chat, config, gateDir, cwd }) {
   };
 }
 
-const GATE_PAYLOAD = 'deterministic gate payload '.repeat(8).trim();
-
 function writeGateDirectory(gateDir, mode) {
   mkdirSync(gateDir, { recursive: true });
   writeFileSync(path.join(gateDir, 'mode'), `${mode}\n`, 'utf8');
-  writeFileSync(path.join(gateDir, 'payload'), GATE_PAYLOAD, 'utf8');
+  writeFileSync(
+    path.join(gateDir, 'payload'),
+    'deterministic gate payload '.repeat(8).trim(),
+    'utf8',
+  );
 }
 
 const MANY_CHAT_RESIDENCY_STREAM_INTERVAL_MS = 1_000;
+// Under the 64 KiB artifact threshold, so streamed reads stay inline.
 const MANY_CHAT_RESIDENCY_STREAM_OUTPUT_BYTES = 49_152;
 const MANY_CHAT_RESIDENCY_STREAM_STEPS = 10;
 
@@ -12933,6 +13050,7 @@ async function prepareManyChatResidency(userDataDir) {
     multiChatStreamingMs:
       MANY_CHAT_RESIDENCY_STREAM_INTERVAL_MS * MANY_CHAT_RESIDENCY_STREAM_STEPS,
     multiChatStreamingToolIntervalMs: MANY_CHAT_RESIDENCY_STREAM_INTERVAL_MS,
+    // Every step reads the inline output, so each streamed chat carries it.
     multiChatStreamingLargeOutputs: MANY_CHAT_RESIDENCY_STREAM_STEPS,
   };
   const streamChats = [];
@@ -12950,6 +13068,7 @@ async function prepareManyChatResidency(userDataDir) {
       chatId: seededChat.id,
       worktreeId,
       providerType: 'claude',
+      // The mock provider only matches `[Canopy-C…]` markers.
       marker: `Canopy-CMCR${String(ordinal).padStart(3, '0')}`,
       gateDir: path.join(runtimeDir, 'gates', `residency-${ordinal}`),
     };
@@ -13197,7 +13316,9 @@ async function scopeResidencySampleMainHeap(electronApp, label) {
           gc();
           forcedGc = true;
         }
-      } catch {}
+      } catch {
+        // Heap sampling remains useful when this runtime cannot expose GC.
+      }
       const statistics = process.getHeapStatistics();
       return {
         usedHeapBytes: statistics.usedHeapSize * 1024,
@@ -13261,6 +13382,10 @@ async function scopeResidencyObserveChatInterest(electronApp, page) {
   }, webContentsId);
 }
 
+/**
+ * Evidence only: each chat-state scope's lifecycle and unload blockers from
+ * main. The unchanged code has no hook and reports null.
+ */
 async function scopeResidencyReadScopes(electronApp) {
   try {
     return await electronApp.evaluate(
@@ -13271,6 +13396,7 @@ async function scopeResidencyReadScopes(electronApp) {
   }
 }
 
+/** Evidence only: an unreadable interest hook never fails the workload. */
 async function scopeResidencyReadWarmChats(electronApp, page, fixture) {
   let observed = null;
   let observationError;
@@ -13410,6 +13536,8 @@ async function openFileSearchPaletteFor(page, app, worktree) {
   ).toBeVisible({ timeout: 60_000 });
   const openMs = performance.now() - startedAt;
 
+  // Search for a known corpus entry as well as waiting for a visible result:
+  // this proves that this worktree's file index contains the seeded corpus.
   await palette
     .getByTestId('file-search-palette-input')
     .fill('index-file-09999.txt');
@@ -13426,6 +13554,9 @@ async function openFileSearchPaletteFor(page, app, worktree) {
 async function runManyWorktreeFileIndex({ page, app, fixture }) {
   await openMainPage(page);
   const labWindowStartedAt = new Date().toISOString();
+  // A worktree's first diff stats arrive after its first visit and drop its
+  // file index. Field worktrees already have theirs, so warm every worktree
+  // once and measure the second pass, whose indexes nothing else drops.
   for (const worktree of fixture.worktrees) {
     await openFileSearchPaletteFor(page, app, worktree);
   }
@@ -13446,42 +13577,10 @@ async function runManyWorktreeFileIndex({ page, app, fixture }) {
   });
 }
 
-const PRODUCT_DEFAULT_ACTIVE_CHAT_TURNS = 10;
-
-function shellQuote(value) {
-  return `'${value.replaceAll("'", `'\\''`)}'`;
-}
-
-function writeFakeCodexLauncher(runtimeDir, env) {
-  const launcher = path.join(runtimeDir, 'fake-codex');
-  const fixture = fileURLToPath(
-    new URL('../electron/fixtures/fake-codex-app-server.mjs', import.meta.url),
-  );
-  writeFileSync(
-    launcher,
-    [
-      '#!/bin/sh',
-      ...Object.entries(env).map(
-        ([name, value]) => `export ${name}=${shellQuote(value)}`,
-      ),
-      `exec ${shellQuote(process.execPath)} ${shellQuote(fixture)} "$@"`,
-      '',
-    ].join('\n'),
-    { encoding: 'utf8', mode: 0o700 },
-  );
-  return launcher;
-}
-
 async function prepareMultiChatStreaming(userDataDir, config, { sequential }) {
-  if (!HOLDS_MOCK_PORT)
-    throw new Error(
-      'The multi-chat streaming scenarios need Linux or macOS. On Windows, another account could take over the mock server during full-access chats.',
-    );
   const seed = seedWorkspace(userDataDir);
   const chats = multiChatStreamingChats(config);
   seedPreexistingWorktrees(userDataDir, chats.length, seed);
-  if (chats.length > PRODUCT_DEFAULT_ACTIVE_CHAT_TURNS)
-    mergeSeededPreferences(userDataDir, { maxActiveChatTurns: null });
   const workspaceDir = path.join(userDataDir, 'workspaces', WORKSPACE_ID);
   const mainWorktreePath = seed.workspaces[0]?.worktreePath;
   if (!mainWorktreePath) {
@@ -13492,6 +13591,8 @@ async function prepareMultiChatStreaming(userDataDir, config, { sequential }) {
   mkdirSync(codexScriptDir, { recursive: true });
   const gateScriptPath = path.join(runtimeDir, 'gate.sh');
   writeFileSync(gateScriptPath, MULTI_CHAT_GATE_SCRIPT, { mode: 0o755 });
+  // One read of this file is a tool result above the 64 KiB inline limit, so
+  // chat storage externalizes it as an artifact.
   const largeOutputPath = path.join(runtimeDir, 'large-output.txt');
   const lineBytes = 72;
   const lines = Math.ceil(
@@ -13515,17 +13616,8 @@ async function prepareMultiChatStreaming(userDataDir, config, { sequential }) {
   const gateMode = sequential
     ? 'manual'
     : `auto ${config.multiChatStreamingToolIntervalMs / 1_000}`;
-  const readOutput = numberedReadOutput(readFileSync(largeOutputPath, 'utf8'));
-  let scriptDurationMs = config.multiChatStreamingMs;
   const prepared = [];
   for (const chat of chats) {
-    const transcriptPath = path.join(
-      workspaceDir,
-      'chat-storage-v2',
-      chat.worktreeStorageKey,
-      'transcripts',
-      `${chat.chatId}.jsonl`,
-    );
     const worktreePath =
       chat.worktreeStorageKey === WORKTREE_BRANCH
         ? mainWorktreePath
@@ -13543,6 +13635,7 @@ async function prepareMultiChatStreaming(userDataDir, config, { sequential }) {
           id: chat.chatId,
           title: `${chat.providerType === 'claude' ? 'Claude' : 'Codex'} stream ${chat.index}`,
           providerType: chat.providerType,
+          // Deterministic gate and read tools run without approval prompts.
           approvalMode: 'full-access',
           ...(chat.providerType === 'codex' ? { model: 'gpt-5.4' } : {}),
         },
@@ -13557,19 +13650,12 @@ async function prepareMultiChatStreaming(userDataDir, config, { sequential }) {
         largeOutputPath,
       });
       await registerScenario(PERFORMANCE_MOCK_BASE_URL, chat.marker, {
-        llm: { ...conversation.llm, captureStreamTiming: !sequential },
+        llm: conversation.llm,
       });
       prepared.push({
         ...chat,
         worktreePath,
         gateDir,
-        transcriptPath,
-        expectedDelivery: expectedClaudeDelivery({
-          chat,
-          steps: conversation.llm.steps,
-          readOutput,
-          gatePayload: GATE_PAYLOAD,
-        }),
         stepCount: conversation.stepCount,
         largeOutputSteps: conversation.largeOutputSteps,
       });
@@ -13580,10 +13666,6 @@ async function prepareMultiChatStreaming(userDataDir, config, { sequential }) {
         gateDir,
         cwd: worktreePath,
       });
-      scriptDurationMs = Math.max(
-        scriptDurationMs,
-        script.chunks.reduce((total, chunk) => total + chunk.delayMs, 0),
-      );
       writeFileSync(
         path.join(codexScriptDir, `${chat.marker}.json`),
         JSON.stringify({
@@ -13597,11 +13679,6 @@ async function prepareMultiChatStreaming(userDataDir, config, { sequential }) {
         ...chat,
         worktreePath,
         gateDir,
-        transcriptPath,
-        expectedDelivery: expectedCodexDelivery({
-          chat,
-          chunks: script.chunks,
-        }),
         chunkCount: script.chunks.length,
         brackets: script.brackets,
         longCommandOutputBytes: script.longCommandOutputBytes,
@@ -13609,21 +13686,22 @@ async function prepareMultiChatStreaming(userDataDir, config, { sequential }) {
       });
     }
   }
-  const codexEnv = {
-    CANOPY_E2E_CODEX_STATE_PATH: codexStatePath,
-    CANOPY_E2E_CODEX_CANONICAL_HOME: runtimeDir,
-    CANOPY_E2E_CODEX_MODE: 'perf-script',
-    CANOPY_E2E_CODEX_PERF_SCRIPT_DIR: codexScriptDir,
-  };
   return {
     sequential,
-    scriptDurationMs,
     chats: prepared,
     runtimeDir,
     largeOutputBytes: statSync(largeOutputPath).size,
     launchEnv: {
-      CODEX_EXECUTABLE: writeFakeCodexLauncher(runtimeDir, codexEnv),
-      ...codexEnv,
+      CODEX_EXECUTABLE: fileURLToPath(
+        new URL(
+          '../electron/fixtures/fake-codex-app-server.mjs',
+          import.meta.url,
+        ),
+      ),
+      CANOPY_E2E_CODEX_STATE_PATH: codexStatePath,
+      CANOPY_E2E_CODEX_CANONICAL_HOME: runtimeDir,
+      CANOPY_E2E_CODEX_MODE: 'perf-script',
+      CANOPY_E2E_CODEX_PERF_SCRIPT_DIR: codexScriptDir,
     },
   };
 }
@@ -13650,84 +13728,11 @@ async function waitForGateFile(filePath, timeoutMs, label) {
   });
 }
 
-const multiChatWorktreeRow = (page, worktreeId) =>
-  page.locator(
-    `[data-testid="worktree-row"][data-worktree-id="${worktreeId}"]`,
-  );
-
-async function scrollSidebarToWorktree(page, worktreeId) {
-  const row = multiChatWorktreeRow(page, worktreeId);
-  const sidebar = page.getByTestId('sidebar-scroll-container');
-  await sidebar.evaluate((element) =>
-    element.scrollTo({ top: 0, behavior: 'instant' }),
-  );
-  await nextPaint(page);
-  let canScroll = true;
-  while (canScroll && (await row.count()) === 0) {
-    canScroll = await sidebar.evaluate((element) => {
-      const before = element.scrollTop;
-      element.scrollBy({ top: element.clientHeight, behavior: 'instant' });
-      return element.scrollTop > before;
-    });
-    await nextPaint(page);
-  }
-}
-
-async function selectMultiChatWorktree({
-  page,
-  app,
-  worktreeId,
-  panelWaitTimeoutMs,
-}) {
-  if ((await multiChatWorktreeRow(page, worktreeId).count()) === 0)
-    await scrollSidebarToWorktree(page, worktreeId);
-  await app.selectWorktree(worktreeId, { panelWaitTimeoutMs });
-}
-
-async function switchMultiChatWorktree({
-  page,
-  app,
-  config,
-  tasks,
-  worktreeId,
-  metadata,
-  settle,
-}) {
-  if ((await multiChatWorktreeRow(page, worktreeId).count()) === 0)
-    await recordTask(
-      tasks,
-      'scroll_sidebar_to_worktree',
-      () => scrollSidebarToWorktree(page, worktreeId),
-      metadata,
-    );
-  await recordResponsiveTask(
-    tasks,
-    'navigate_during_multi_chat_streaming',
-    async () => {
-      await app.selectWorktree(worktreeId);
-      await settle();
-      await nextPaint(page);
-    },
-    metadata,
-    config.responsivenessBudgetMs,
-  );
-}
-
-async function sendMultiChatStreamingMessage({
-  page,
-  app,
-  chat,
-  panelWaitTimeoutMs,
-}) {
-  await selectMultiChatWorktree({
-    page,
-    app,
-    worktreeId: chat.worktreeId,
-    panelWaitTimeoutMs,
-  });
+async function sendMultiChatStreamingMessage({ page, app, chat }) {
+  await app.selectWorktree(chat.worktreeId);
   const panel = chatPanelForTab(page, chat.chatId);
   await expect(panel).toBeVisible({ timeout: 30_000 });
-  const userMessage = multiChatUserMessage(chat);
+  const userMessage = `[${chat.marker}] Stream the ${chat.providerType} workload for ${chat.key}.`;
   const composer = panel
     .locator('[data-chat-composer-root]')
     .getByRole('textbox')
@@ -13762,70 +13767,62 @@ function multiChatStreamingCounters(fixture, extra = {}) {
   };
 }
 
-async function readChatBatches(chats, read) {
-  const batchSize = 8;
-  const results = [];
-  for (let start = 0; start < chats.length; start += batchSize) {
-    const batch = chats.slice(start, start + batchSize);
-    results.push(...(await Promise.all(batch.map(read))));
-  }
-  return results;
-}
-
 async function countActiveMultiChatTurns(page, chats) {
-  const activeCounts = await readChatBatches(chats, (chat) =>
-    worktreeActiveTurnCount(page, chat.worktreeId),
+  const activeCounts = await Promise.all(
+    chats.map((chat) => worktreeActiveTurnCount(page, chat.worktreeId)),
   );
   return activeCounts.filter((count) => count > 0).length;
 }
 
 async function readMultiChatDeliveredCounts(page, chats) {
-  return readChatBatches(chats, (chat) =>
-    page.evaluate(
-      async ({
-        projectId,
-        worktreeId,
-        chatId,
-        chatKey,
-        marker,
-        providerType,
-      }) => {
-        const result = await window.api.chat.loadTabs({
+  return Promise.all(
+    chats.map((chat) =>
+      page.evaluate(
+        async ({
           projectId,
           worktreeId,
-        });
-        const tab = (result.tabs ?? []).find(
-          (candidate) => candidate.id === chatId,
-        );
-        const assistantMessages = (tab?.messages ?? []).filter(
-          (message) => message.role === 'assistant',
-        );
-        const assistantTexts = assistantMessages.flatMap((message) =>
-          message.blocks
-            .filter((block) => block.type === 'text')
-            .map((block) => block.text),
-        );
-        return {
+          chatId,
           chatKey,
-          worktreeId,
+          marker,
           providerType,
-          assistantMessages: assistantMessages.length,
-          deliveredSteps: assistantTexts.filter((value) =>
-            value.includes(`${chatKey} step `),
-          ).length,
-          finalMarkerDelivered: assistantTexts.some((value) =>
-            value.includes(`${marker} complete.`),
-          ),
-        };
-      },
-      {
-        projectId: WORKSPACE_ID,
-        worktreeId: chat.worktreeId,
-        chatId: chat.chatId,
-        chatKey: chat.key,
-        marker: chat.marker,
-        providerType: chat.providerType,
-      },
+        }) => {
+          const result = await window.api.chat.loadTabs({
+            projectId,
+            worktreeId,
+          });
+          const tab = (result.tabs ?? []).find(
+            (candidate) => candidate.id === chatId,
+          );
+          const assistantMessages = (tab?.messages ?? []).filter(
+            (message) => message.role === 'assistant',
+          );
+          const assistantTexts = assistantMessages.flatMap((message) =>
+            message.blocks
+              .filter((block) => block.type === 'text')
+              .map((block) => block.text),
+          );
+          return {
+            chatKey,
+            worktreeId,
+            providerType,
+            assistantMessages: assistantMessages.length,
+            deliveredSteps: assistantTexts.filter((value) =>
+              value.includes(`${chatKey} step `),
+            ).length,
+            finalMarkerDelivered: assistantTexts.some((value) =>
+              value.includes(`${marker} complete.`),
+            ),
+          };
+        },
+        {
+          projectId: WORKSPACE_ID,
+          worktreeId: chat.worktreeId,
+          chatId: chat.chatId,
+          chatKey: chat.key,
+          marker: chat.marker,
+          providerType: chat.providerType,
+        },
+      ),
     ),
   );
 }
@@ -13833,6 +13830,7 @@ async function readMultiChatDeliveredCounts(page, chats) {
 const CHAT_SWITCH_LOADING_PROBE_KEY =
   '__CANOPY_PERFORMANCE_CHAT_SWITCH_LOADING_PROBE__';
 
+/** Sample the active desktop transcript-page loading indicator once per frame. */
 async function startChatSwitchLoadingIndicatorProbe(page, chatId) {
   await page.evaluate(
     ({ probeKey, panelId }) => {
@@ -13879,6 +13877,7 @@ async function startChatSwitchLoadingIndicatorProbe(page, chatId) {
   );
 }
 
+/** Always returns a numeric frame count, including zero when no loader appeared. */
 async function stopChatSwitchLoadingIndicatorProbe(page) {
   return page.evaluate((probeKey) => {
     const probe = window[probeKey];
@@ -13942,11 +13941,13 @@ async function waitForMultiChatStreamsComplete(page, fixture, timeoutMs) {
         if ((await worktreeActiveTurnCount(page, chat.worktreeId)) > 0) {
           return false;
         }
-        const marker =
+        const finished =
           chat.providerType === 'claude'
-            ? `waiting-${chat.stepCount - 1}`
-            : 'done';
-        if (!existsSync(path.join(chat.gateDir, marker))) return false;
+            ? existsSync(
+                path.join(chat.gateDir, `waiting-${chat.stepCount - 1}`),
+              )
+            : existsSync(path.join(chat.gateDir, 'done'));
+        if (!finished) return false;
       }
       return true;
     },
@@ -13958,72 +13959,14 @@ async function waitForMultiChatStreamsComplete(page, fixture, timeoutMs) {
   );
 }
 
-const MULTI_CHAT_STREAMING_WORKLOAD_VERSION = 5;
-
-function firstStreamEvent(chat) {
-  return path.join(
-    chat.gateDir,
-    chat.providerType === 'claude' ? 'waiting-0' : 'emitted-0',
-  );
-}
-
-async function streamInterval(chat) {
-  let start;
-  let end;
-  if (chat.providerType === 'claude') {
-    const { activity } = await getScenarioActivity(
-      PERFORMANCE_MOCK_BASE_URL,
-      chat.marker,
-      {
-        signal: AbortSignal.timeout(10_000),
-      },
-    );
-    start = activity.streamStartNs;
-    end = activity.streamEndNs;
-  } else {
-    start = readFileSync(firstStreamEvent(chat), 'utf8');
-    end = readFileSync(
-      path.join(chat.gateDir, `emitted-${chat.chunkCount - 1}`),
-      'utf8',
-    );
-  }
-  if (!start || !end || BigInt(end) <= BigInt(start))
-    throw new Error(`Missing or invalid provider timing for ${chat.key}`);
-  return { start: BigInt(start), end: BigInt(end) };
-}
-
-async function verifyMultiChatDelivery({ counters, fixture }) {
-  const intervals = await readChatBatches(fixture.chats, streamInterval);
-  const latestStart = intervals.reduce(
-    (latest, { start }) => (start > latest ? start : latest),
-    0n,
-  );
-  const chatsStreamingTogether = intervals.filter(
-    ({ end }) => end > latestStart,
-  ).length;
-  counters.chatsStreamingTogether = chatsStreamingTogether;
-  if (chatsStreamingTogether < fixture.chats.length) {
-    throw new Error(
-      `Only ${chatsStreamingTogether} of ${fixture.chats.length} chats were streaming when the last one started. Raise --multi-chat-streaming-ms and adjust --multi-chat-streaming-tool-interval-ms so ${MULTI_CHAT_CLAUDE_MAX_STEPS} Claude tool calls cover the stream`,
-    );
-  }
-
-  counters.delivery = await waitForSavedDelivery(fixture.chats);
-}
-
-async function streamMultipleChats({ page, app, config, tasks, fixture }) {
+async function runMultiChatStreaming({ page, app, config, tasks, fixture }) {
   await openMainPage(page);
   for (const chat of fixture.chats) {
     await recordTask(
       tasks,
       'start_multi_chat_stream',
       async () => {
-        await sendMultiChatStreamingMessage({
-          page,
-          app,
-          chat,
-          panelWaitTimeoutMs: 5_000,
-        });
+        await sendMultiChatStreamingMessage({ page, app, chat });
         await waitUntil(
           () =>
             worktreeActiveTurnCount(page, chat.worktreeId).then(
@@ -14036,15 +13979,7 @@ async function streamMultipleChats({ page, app, config, tasks, fixture }) {
     );
   }
 
-  await Promise.all(
-    fixture.chats.map((chat) =>
-      waitForGateFile(
-        firstStreamEvent(chat),
-        60_000 + config.multiChatStreamingToolIntervalMs,
-        `${chat.key} provider to send its first event`,
-      ),
-    ),
-  );
+  // A passive bracket while every chat streams and the last one is visible.
   await recordStreamedReply(tasks, 'multi_chat_streaming_observe', () =>
     recordTask(
       tasks,
@@ -14074,32 +14009,25 @@ async function streamMultipleChats({ page, app, config, tasks, fixture }) {
       { iteration: index + 1, characters: config.typingCharacters },
       config.responsivenessBudgetMs,
     );
-    const other = fixture.chats[index % (fixture.chats.length - 1)];
-    await switchMultiChatWorktree({
-      page,
-      app,
-      config,
+    await recordResponsiveTask(
       tasks,
-      worktreeId: other.worktreeId,
-      metadata: { iteration: index + 1, direction: 'away' },
-      settle: () =>
-        expect(chatPanelForTab(page, other.chatId)).toBeVisible({
+      'navigate_during_multi_chat_streaming',
+      async () => {
+        const other = fixture.chats[index % (fixture.chats.length - 1)];
+        await app.selectWorktree(other.worktreeId);
+        await expect(chatPanelForTab(page, other.chatId)).toBeVisible({
           timeout: 30_000,
-        }),
-    });
-    await switchMultiChatWorktree({
-      page,
-      app,
-      config,
-      tasks,
-      worktreeId: fixture.chats.at(-1).worktreeId,
-      metadata: { iteration: index + 1, direction: 'back' },
-      settle: async () => {
+        });
+        await nextPaint(page);
+        await app.selectWorktree(fixture.chats.at(-1).worktreeId);
         const probeTab = page.getByTestId(probeTabId);
         await probeTab.click();
         await expect(probeTab).toHaveAttribute('aria-selected', 'true');
+        await nextPaint(page);
       },
-    });
+      { iteration: index + 1 },
+      config.responsivenessBudgetMs,
+    );
   }
   if (interactionsWithActiveTurns === 0) {
     throw new Error(
@@ -14111,13 +14039,10 @@ async function streamMultipleChats({ page, app, config, tasks, fixture }) {
     waitForMultiChatStreamsComplete(
       page,
       fixture,
-      fixture.scriptDurationMs * 4 + 300_000,
+      config.multiChatStreamingMs * 4 + 300_000,
     ),
   );
-  return multiChatStreamingCounters(fixture, {
-    workloadVersion: MULTI_CHAT_STREAMING_WORKLOAD_VERSION,
-    interactionsWithActiveTurns,
-  });
+  return multiChatStreamingCounters(fixture, { interactionsWithActiveTurns });
 }
 
 async function runBackgroundStreaming({
@@ -14139,6 +14064,8 @@ async function runBackgroundStreaming({
       tasks,
       'start_background_stream',
       async () => {
+        // `--cold-background-streams` never opens a stream's chat, so none is
+        // focused or warm in the window's declared interest.
         await (config.backgroundStreamingColdStart === true
           ? sendMultiChatStreamingMessageWithoutSelecting({ page, chat })
           : sendMultiChatStreamingMessage({ page, app, chat }));
@@ -14154,13 +14081,14 @@ async function runBackgroundStreaming({
     );
   }
 
+  // The composer path leaves the last stream's worktree selected; the cold
+  // path selects it too, so the observer chat opens in the same place.
   if (config.backgroundStreamingColdStart === true) {
-    await selectMultiChatWorktree({
-      page,
-      app,
-      worktreeId: fixture.chats.at(-1).worktreeId,
-    });
+    await app.selectWorktree(fixture.chats.at(-1).worktreeId);
   }
+  // Keep a different chat surface visible while all provider-backed workload
+  // chats continue. `createResponsivenessChat` uses the existing UI path and
+  // does not send a message or inject provider events.
   const observerTabId = await createResponsivenessChat(page, tasks);
   await expect(page.getByTestId(observerTabId)).toHaveAttribute(
     'aria-selected',
@@ -14202,7 +14130,7 @@ async function runBackgroundStreaming({
           return current.events > hiddenBaseline.events ? current : false;
         },
         {
-          timeoutMs: fixture.scriptDurationMs * 4 + 300_000,
+          timeoutMs: config.multiChatStreamingMs * 4 + 300_000,
           label:
             'provider events to continue while multi-chat panels are hidden',
           intervalMs: 25,
@@ -14226,9 +14154,11 @@ async function runBackgroundStreaming({
     waitForMultiChatStreamsComplete(
       page,
       fixture,
-      fixture.scriptDurationMs * 4 + 300_000,
+      config.multiChatStreamingMs * 4 + 300_000,
     ),
   );
+  // `loadTabs` returns messages only for each worktree's active tab, and the
+  // observer tab hid the idle worktree's stream; show it again before reading.
   const idleWorktreeStream = fixture.chats.at(-1);
   await page
     .getByTestId(`panel-tab-panel-chat-${idleWorktreeStream.chatId}`)
@@ -14269,6 +14199,7 @@ async function runBackgroundStreaming({
   });
 }
 
+/** The final reply is caught up once its marker is on screen and painted. */
 async function assertChatSwitchFinalTextVisible(page, panel, chat) {
   await expect(
     panel.getByText(`${chat.marker} complete.`).last(),
@@ -14311,8 +14242,10 @@ async function finishChatSwitchStreamWhileHidden({
 
 async function sendMultiChatStreamingMessageWithoutSelecting({ page, chat }) {
   const text = `[${chat.marker}] Stream the ${chat.providerType} workload for ${chat.key}.`;
+  // This is the same supported chat IPC used by product callers and other
+  // Electron specs. It dispatches a real provider request to the seeded chat;
+  // it does not forge provider events or select the target worktree.
   await page.evaluate(async (request) => window.api.chat.sendMessage(request), {
-    ...(await windowSendStamp(page)),
     projectId: WORKSPACE_ID,
     worktreeId: chat.worktreeId,
     chatId: chat.chatId,
@@ -14336,6 +14269,8 @@ async function measureChatSwitchCatchUpReturn({
   const taskKind = `${kind}_chat_switch_catch_up`;
   const panel = chatPanelForTab(page, chat.chatId);
   if (hoverMs) {
+    // A user's dwell before the click, outside the timed window. React
+    // derives pointer enter from `pointerover`, as from a real pointer.
     await page
       .locator(
         `[data-testid="worktree-row"][data-worktree-name="${chat.worktreeStorageKey}"]`,
@@ -14353,6 +14288,7 @@ async function measureChatSwitchCatchUpReturn({
       tasks,
       taskKind,
       async () => {
+        // Inside the task, so recordTask's pre-task sampling stays untimed.
         const clickStartedAt = performance.now();
         await app.selectWorktree(chat.worktreeId);
         await expect(panel).toBeVisible({ timeout: 30_000 });
@@ -14374,6 +14310,8 @@ async function measureChatSwitchCatchUpReturn({
     loadingIndicatorFrames = await stopChatSwitchLoadingIndicatorProbe(page);
     const task = tasks.at(-1);
     if (task?.kind === taskKind) {
+      // The active desktop page loader may never appear during a warm render;
+      // retain an explicit numeric zero in that case.
       task.loadingIndicatorFrames = loadingIndicatorFrames;
     }
   }
@@ -14439,6 +14377,8 @@ async function runChatSwitchCatchUp({
     { providerType: warmChat.providerType, worktreeId: warmChat.worktreeId },
   );
 
+  // Warm B is selected first, then hidden behind A. Releasing each Claude
+  // gate separately makes the next assistant step commit while B is hidden.
   await app.selectWorktree(observer.worktreeId);
   const observerPanel = chatPanelForTab(page, observer.chatId);
   await expect(observerPanel).toBeVisible({ timeout: 30_000 });
@@ -14492,6 +14432,8 @@ async function runChatSwitchCatchUp({
     hoverMs: config.chatSwitchHoverMs,
   });
 
+  // Cold B is started through normal chat IPC while A stays selected. Its
+  // worktree is never selected before the measured first return.
   await app.selectWorktree(observer.worktreeId);
   await expect(observerPanel).toBeVisible({ timeout: 30_000 });
   await expect(chatPanelForTab(page, coldChat.chatId)).toBeHidden();
@@ -14524,6 +14466,9 @@ async function runChatSwitchCatchUp({
   );
 
   const coldCommittedEvents = [coldFirstCommitEvents];
+  // Step zero has already committed behind A. Release only the preceding gate
+  // for each remaining hidden step, requiring provider counter quiescence and
+  // a renderer paint before continuing to the next gate.
   for (const hiddenStepIndex of plan.coldHiddenStepIndexes.slice(1)) {
     const committed = await recordTask(
       tasks,
@@ -14608,6 +14553,11 @@ async function runMultiChatStreamingSequential({
   await openMainPage(page);
   let deferredSettles = 0;
   const settleTimeoutMs = 30_000;
+  // A step's work is settled once main has ingested at least one of its
+  // provider events (`ready`), no counter has moved for the quiet window, no
+  // file-system request is in flight in main, and the renderer has painted.
+  // A step that does not settle fails the run: its work would spill into the
+  // next bracket, and this variant exists for brackets that repeat.
   const settle = async (label, ready, quietMs) => {
     await requireQuiescence(
       {
@@ -14623,6 +14573,8 @@ async function runMultiChatStreamingSequential({
     );
     await nextPaint(page);
   };
+  // A turn's end is followed by main's own bookkeeping (queue, search index,
+  // chat state), so the last step waits longer for it to land in its bracket.
   const turnEndQuietMs = 500;
   const eventsAfter = (before) => (current) =>
     Number.isFinite(current.events) && current.events > before.events;
@@ -14639,10 +14591,11 @@ async function runMultiChatStreamingSequential({
     );
     await settle(`${chat.key} chunk ${index}`, eventsAfter(before));
   };
+  // Chunks between bracket boundaries are grouped into tasks of this size.
   const segmentChunks = 20;
 
   for (const chat of fixture.chats) {
-    await selectMultiChatWorktree({ page, app, worktreeId: chat.worktreeId });
+    await app.selectWorktree(chat.worktreeId);
     await expect(chatPanelForTab(page, chat.chatId)).toBeVisible({
       timeout: 30_000,
     });
@@ -14667,6 +14620,7 @@ async function runMultiChatStreamingSequential({
         { chat: chat.index, providerType: chat.providerType },
       );
 
+      // Every chunk but the last, which ends the turn.
       const lastChunk =
         chat.providerType === 'claude'
           ? chat.stepCount - 1
@@ -14760,6 +14714,9 @@ async function runMultiChatStreamingSequential({
   }
   return multiChatStreamingCounters(fixture, {
     releasedChunks,
+    // Quiet windows held back because main still had a file-system request
+    // in flight or had not ingested the step: each is a step an idle-counter
+    // settle alone would have closed too early.
     deferredSettles,
   });
 }
@@ -14783,6 +14740,11 @@ async function scenarioLlmRequestCount(marker, requestTag) {
   return result.activity[`llmRequests:${requestTag}`] ?? 0;
 }
 
+/**
+ * The latest saved failure row in a chat transcript: the reducer saves a
+ * failed turn as a system message whose text starts with `Error: `, or a
+ * text block carrying provider error details.
+ */
 export function latestChatErrorText(messages) {
   for (let index = (messages ?? []).length - 1; index >= 0; index -= 1) {
     const message = messages[index];
@@ -14810,6 +14772,11 @@ function formatChatStartSession(session) {
   ].join(',');
 }
 
+/**
+ * The mock's marker-level counters that name how far a chat's turn got:
+ * every request (`llmRequests`), the model and AI Credits proxy each request
+ * used, and the tagged request count when the chat sends a request tag.
+ */
 export function chatStartActivityCounters(activity, requestTag) {
   const counters = { llmRequests: activity?.llmRequests ?? 0 };
   if (requestTag) {
@@ -14824,6 +14791,7 @@ export function chatStartActivityCounters(activity, requestTag) {
   return counters;
 }
 
+/** Why a chat turn did not start, from state read after the wait failed. */
 export function formatChatStartFailure({
   message,
   chatId,
@@ -14880,6 +14848,11 @@ async function describeChatStartFailure(
   return formatChatStartFailure(parts);
 }
 
+/**
+ * Name the stage a chat-start wait stopped at. Only the turn-activation
+ * timeout is rewritten; the failed task keeps its measured duration, because
+ * the state is read after `recordTask` has recorded it.
+ */
 async function rethrowChatStartFailure(
   error,
   { page, tasks, label, resolveChatId, marker, requestTag },
@@ -14905,6 +14878,12 @@ async function rethrowChatStartFailure(
   throw new Error(detailed, { cause: error });
 }
 
+// CAN-6888 plan, assumption A3: a release-like run has no native provider
+// login, so its turns take the AI Credits route as the mock guest, which may
+// run only guest-allowed models. Pin one per harness. A confirmed sign-out
+// routes to credits in any mode except `off` (CAN-7062; `off` refuses the turn
+// with `no_billing_source`), so `seedReleaseLikeAiCreditsRoutingMode` writes
+// `on-quota` into every release-like fixture's preferences.
 const RELEASE_LIKE_CLAUDE_PIN = 'haiku';
 const RELEASE_LIKE_CODEX_PIN = 'gpt-6-luna';
 const RELEASE_LIKE_PIN_ROUTES = {
@@ -14922,7 +14901,12 @@ const RELEASE_LIKE_PIN_ROUTES = {
   },
 };
 
-function mergeSeededPreferences(userDataDir, preferences) {
+/**
+ * Merge `aiCreditsRoutingMode: 'on-quota'` into the fixture's preferences, after
+ * the scenario's own seeding, so the release-like signed-out turns keep the
+ * `no-native-auth` AI Credits route the pins above describe (CAN-7062).
+ */
+function seedReleaseLikeAiCreditsRoutingMode(userDataDir) {
   const preferencesPath = path.join(userDataDir, 'preferences.json');
   const stored = existsSync(preferencesPath)
     ? JSON.parse(readFileSync(preferencesPath, 'utf8'))
@@ -14933,17 +14917,16 @@ function mergeSeededPreferences(userDataDir, preferences) {
       {
         ...stored,
         version: stored.version ?? 1,
-        preferences: { ...(stored.preferences ?? {}), ...preferences },
+        preferences: {
+          ...(stored.preferences ?? {}),
+          aiCreditsRoutingMode: 'on-quota',
+        },
       },
       null,
       2,
     ),
     'utf8',
   );
-}
-
-function seedReleaseLikeAiCreditsRoutingMode(userDataDir) {
-  mergeSeededPreferences(userDataDir, { aiCreditsRoutingMode: 'on-quota' });
 }
 
 export function releaseLikePinForProvider(providerType) {
@@ -14982,6 +14965,10 @@ function packageGatewayId(catalog, modelId) {
   return gatewayId;
 }
 
+/**
+ * The `llmModel:` spellings a pinned AI Credits request may carry: the pin,
+ * its package.json gateway id, and that id without the vendor prefix.
+ */
 export function releaseLikeAcceptedModelSpellings(pin) {
   const route = RELEASE_LIKE_PIN_ROUTES[pin];
   if (!route) throw new Error(`Unknown release-like model pin ${pin}`);
@@ -14989,6 +14976,11 @@ export function releaseLikeAcceptedModelSpellings(pin) {
   return [...new Set([pin, gatewayId, gatewayId.replace(/^[^/]+\//, '')])];
 }
 
+/**
+ * Route check phase 1, at activation: the chat's active session runs the
+ * pin's provider and harness, and its model when the session reports one.
+ * Returns the failure message, or null when the session matches.
+ */
 export function releaseLikeSessionRouteFailure({ chatId, pin, session }) {
   const route = RELEASE_LIKE_PIN_ROUTES[pin];
   if (!route) throw new Error(`Unknown release-like model pin ${pin}`);
@@ -15008,6 +15000,11 @@ export function releaseLikeSessionRouteFailure({ chatId, pin, session }) {
   return null;
 }
 
+/**
+ * Route check phase 2, after request evidence: the mock saw the pin's AI
+ * Credits proxy and an accepted model spelling for the chat's marker. With
+ * no request, the route is unknown; missing counters never read as native.
+ */
 export function releaseLikeRequestRouteFailure({
   chatId,
   pin,
@@ -15062,6 +15059,10 @@ async function assertReleaseLikeSessionRoute(page, { chatId, pin }) {
   return releaseLikeRouteEvidence({ pin, session });
 }
 
+/**
+ * What a passing route check observed, kept on the task it follows so the
+ * result file shows the route each chat ran. Never part of a timing.
+ */
 export function releaseLikeRouteEvidence({ pin, session, activity }) {
   return {
     pin,
@@ -15119,9 +15120,16 @@ async function storedReleaseLikeTab(page, chatId) {
   );
 }
 
+/**
+ * Pin a chat tab created through the UI to the release-like Claude model
+ * through the model-change IPC the composer's picker uses. Runs outside every
+ * measured task.
+ */
 async function pinReleaseLikeTabModel(page, panel, chatId) {
   const pin = RELEASE_LIKE_CLAUDE_PIN;
   try {
+    // Main treats a model change for a chat it does not hold yet as success
+    // and stores nothing, so wait for the tab first, as the picker does.
     await waitUntil(
       async () => (await storedReleaseLikeTab(page, chatId)) !== null,
       {
@@ -15169,12 +15177,17 @@ async function pinReleaseLikeTabModel(page, panel, chatId) {
   }
 }
 
+/**
+ * Release-like only: wait, outside every measured task, until each
+ * mixed-provider chat's marker has a provider request, then check its route.
+ */
 async function waitForReleaseLikeRequestEvidence(
   descriptors,
   config,
   startTasks,
 ) {
   const timeoutMs = providerRequestWaitTimeoutMs(config);
+  // One bound for every marker, so the wait adds at most timeoutMs.
   const startedAt = performance.now();
   for (const descriptor of descriptors) {
     try {
@@ -15191,7 +15204,9 @@ async function waitForReleaseLikeRequestEvidence(
           label: `provider request for release-like chat ${descriptor.id}`,
         },
       );
-    } catch {}
+    } catch {
+      // Fall through: phase 2 reports "route unknown" for a missing request.
+    }
     const evidence = await assertReleaseLikeRequestRoute({
       chatId: descriptor.id,
       marker: descriptor.marker,
@@ -15252,6 +15267,8 @@ async function startConcurrentChats({
   let peakConcurrentTurns = 0;
   const tabIds = [];
   const providerRequests = [];
+  // Read every chat's registered reply window before chat 1 starts, so the
+  // reads add nothing to the ramp. The tasks record what the mock holds.
   const replyStreamMs = [];
   for (let index = 0; index < config.concurrentChats; index += 1) {
     replyStreamMs.push(
@@ -15492,6 +15509,9 @@ async function activateLaterForegroundTurn({
     `[data-testid="panel-content-chat"][data-panel-id=${JSON.stringify(panelId)}]`,
   );
   await expect(panel).toBeVisible();
+  // The established reply can be virtualized off-DOM after navigating through
+  // large transcripts. The chat index is fixed when startConcurrentChats
+  // records this tab, so keep that explicit identity for the later turn.
   const marker = `Canopy-CPERF${chatIndex}`;
   const requestTag = `later-${chatIndex}`;
   const laterReply = `Later foreground performance reply ${chatIndex}.`;
@@ -15527,6 +15547,10 @@ async function activateLaterForegroundTurn({
         .getByRole('button', { name: /Stop generation/ })
         .count();
       const sendClickStartedAt = performance.now();
+      // Background turns can finish after the stable-empty toast drain above
+      // and place a clickable completion toast over the composer. Invoke the
+      // already-verified enabled control's native click so this task measures
+      // application activation latency, not an unrelated overlay's lifetime.
       await sendButton.evaluate((button) => button.click());
       const sendClickMs = performance.now() - sendClickStartedAt;
       await waitUntil(
@@ -15607,6 +15631,9 @@ async function createResponsivenessChat(page, tasks) {
     );
     const testId = currentIds.find((id) => !previousTabIds.has(id));
     if (!testId) throw new Error('Responsiveness chat tab has no test id');
+    // The new tab enters the roster before asynchronous canonical activation
+    // finishes. Typing into the previously selected composer would split the
+    // test draft across two chats when activation subsequently completes.
     await expect(page.getByTestId(testId)).toHaveAttribute(
       'aria-selected',
       'true',
@@ -15615,16 +15642,9 @@ async function createResponsivenessChat(page, tasks) {
   });
 }
 
-async function runChats({ page, app, electronApp, config, tasks, fixture }) {
+async function runChats({ page, app, config, tasks, fixture }) {
   await openMainPage(page);
   await app.selectWorktree(WORKTREE_BRANCH);
-  if (config.chatDeviceMcpServers)
-    await expect(
-      visibleChatPanel(page),
-      'chats: the seeded MCP tab is not the open chat',
-    ).toHaveAttribute('data-panel-id', `panel-chat-${CHATS_FIRST_TAB_ID}`, {
-      timeout: 30_000,
-    });
   const { peakConcurrentTurns, tabIds } = await startConcurrentChats({
     page,
     config,
@@ -15703,28 +15723,31 @@ async function runChats({ page, app, electronApp, config, tasks, fixture }) {
     });
   });
 
-  const mcpOAuth = fixture?.mcpOAuth
-    ? await runMcpOAuthPerfForwarding({
-        page,
-        electronApp,
-        tasks,
-        mcpOAuth: fixture.mcpOAuth,
-      })
-    : null;
-
-  const workloadVersion = chatsWorkloadVersion(config);
   return {
-    ...(workloadVersion === undefined ? {} : { workloadVersion }),
     requestedConcurrentTurns: config.concurrentChats,
     peakConcurrentTurns,
     interactionsWithActiveTurns,
     streamedCharacters: config.concurrentChats * config.chatReplyCharacters,
-    ...(mcpOAuth ? { mcpOAuth } : {}),
   };
 }
 
+/**
+ * `chat-stream-typing` and `paired-chat-stream-typing` (CAN-7934): one chat
+ * streams a reply while its own composer is typed into. The local scenario
+ * streams through the real Claude provider path against the mock model; the
+ * paired one opens a chat that lives on a scripted paired computer in the
+ * main window and streams the same reply, chunked the same way over the same
+ * time, through that computer's pushes. Both are judged by the suite's
+ * key-to-paint budgets.
+ */
 const STREAM_TYPING_CHUNK_CHARACTERS = 16;
 
+/**
+ * The streamed reply as the mock model's steps (`streamTypingTurn`): each a
+ * paragraph and one side-effect-free tool call, then the completion text. A
+ * Claude chat shows each model step as it completes, so the chat's output
+ * grows step by step through the whole reply.
+ */
 export function buildStreamTypingConversation(config) {
   const { steps, stepMs } = streamTypingTurn(config);
   const scripted = Array.from({ length: steps }, (_, index) => ({
@@ -15743,113 +15766,33 @@ export function buildStreamTypingConversation(config) {
   return { steps: scripted };
 }
 
-function seedChatDeviceMcpServers(userDataDir, count, observer) {
-  const servers = chatDeviceMcpServerRecords({
-    count,
-    timestamp: PLUGIN_PICKER_TIMESTAMP,
-    observer,
-  });
-  seedMcpServers({ userDataDir, servers });
-  return servers.map((server) => ({
-    serverId: server.definition.id,
-    configId: server.configs[0].id,
-  }));
-}
-
-const STREAM_TYPING_DEVICE_MCP_TAB_ID = 'stream-typing-chat';
-
-const CHAT_STREAM_TYPING_DEVICE_MCP_WORKLOAD_VERSION = 3;
-
-function chatStreamTypingWorkloadVersion(config) {
-  return config.chatDeviceMcpServers
-    ? CHAT_STREAM_TYPING_DEVICE_MCP_WORKLOAD_VERSION
-    : undefined;
-}
-
-function streamTypingDeviceMcpChat(userDataDir, mcpServerRefs) {
-  return {
-    userDataDir,
-    workspaceId: WORKSPACE_ID,
-    worktreeId: WORKTREE_BRANCH,
-    providerType: 'claude',
-    tabs: [
-      {
-        id: STREAM_TYPING_DEVICE_MCP_TAB_ID,
-        title: 'New Chat',
-        createdAt: new Date().toISOString(),
-        newChatStartedWatcherPending: true,
-        deferredToolsAllowed: true,
-        inheritedPluginDefaultsVersion: 1,
-        pluginSelections: {
-          collectionIds: [],
-          skillRefs: [],
-          pluginRefs: [],
-          mcpServerRefs,
-        },
-      },
-    ],
-  };
-}
-
 async function prepareChatStreamTyping(userDataDir, config) {
   seedWorkspace(userDataDir);
   seedStreamOutputRule(userDataDir, WORKSPACE_ID);
-  return prepareWithChatDeviceMcpObserver(
-    config.chatDeviceMcpServers,
-    async (deviceMcp) => {
-      const mcpServerRefs = deviceMcp
-        ? seedChatDeviceMcpServers(
-            userDataDir,
-            config.chatDeviceMcpServers,
-            deviceMcp,
-          )
-        : null;
-      const seededChat = seedWorktreeChat(
-        mcpServerRefs
-          ? streamTypingDeviceMcpChat(userDataDir, mcpServerRefs)
-          : {
-              userDataDir,
-              workspaceId: WORKSPACE_ID,
-              worktreeId: WORKTREE_ID,
-              providerType: 'claude',
-              tabs: [{ id: 'stream-typing-chat', title: 'Stream typing chat' }],
-            },
-      );
-      await registerScenario(PERFORMANCE_MOCK_BASE_URL, STREAM_TYPING_MARKER, {
-        llm: buildStreamTypingConversation(config),
-      });
-      return deviceMcp
-        ? {
-            deviceMcp,
-            deviceMcpServerCount: config.chatDeviceMcpServers,
-            deviceMcpChatFilePath: seededChat.filePath,
-            deviceMcpTabId: STREAM_TYPING_DEVICE_MCP_TAB_ID,
-            deviceMcpServerRefs: mcpServerRefs,
-          }
-        : {};
-    },
-  );
+  seedWorktreeChat({
+    userDataDir,
+    workspaceId: WORKSPACE_ID,
+    worktreeId: WORKTREE_ID,
+    providerType: 'claude',
+    tabs: [{ id: 'stream-typing-chat', title: 'Stream typing chat' }],
+  });
+  await registerScenario(PERFORMANCE_MOCK_BASE_URL, STREAM_TYPING_MARKER, {
+    llm: buildStreamTypingConversation(config),
+  });
+  return {};
 }
 
-function storedDeviceMcpSelectionCount(chatFilePath, tabId, refs) {
-  const index = resolvePluginPickerChatIndex(chatFilePath);
-  if (index === chatFilePath || !existsSync(index)) return null;
-  let stored;
-  try {
-    stored = JSON.parse(readFileSync(index, 'utf8')).tabs?.find(
-      (tab) => tab.id === tabId,
-    )?.pluginSelections?.mcpServerRefs;
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(stored)) return 0;
-  const keys = new Set(
-    stored.map((ref) => `${String(ref?.serverId)}/${String(ref?.configId)}`),
-  );
-  return refs.filter((ref) => keys.has(`${ref.serverId}/${ref.configId}`))
-    .length;
-}
-
+/**
+ * Types `interactionIterations` bursts into the visible chat's composer,
+ * each while `turnActive()` reports the turn running at its start and its
+ * end, so every measured key lands while output streams.
+ */
+/**
+ * Starts timing the visible chat's reply steps on the renderer clock, and
+ * the typing probe's measured keys beside them (`measuredKeyWindows`). It
+ * watches only the transcript list, never the composer, and reads only the
+ * nodes each change adds, so typing costs it nothing.
+ */
 async function watchStreamSteps(page) {
   await visibleChatPanel(page)
     .getByTestId('chat-message-list-scroll')
@@ -15890,6 +15833,7 @@ async function watchStreamSteps(page) {
     });
 }
 
+/** Stops `watchStreamSteps`; returns the steps and measured keys it timed. */
 async function stopWatchingStreamSteps(page) {
   return page.evaluate(() => {
     const watch = window.__CANOPY_STREAM_TYPING_STEPS__;
@@ -15906,6 +15850,16 @@ async function stopWatchingStreamSteps(page) {
   });
 }
 
+/**
+ * Types `interactionIterations` bursts into the visible chat's composer,
+ * each while `turnActive()` reports the turn running at its start and its
+ * end, so every measured key lands while output streams. The panel must
+ * show a new reply step while the composer is typed into: between the first
+ * measured key's keydown and the last one's paint confirmation, both as the
+ * typing probe records them, on the same renderer clock as the steps.
+ * Output that arrives only before the first key or after the last paint
+ * fails the sample.
+ */
 async function typeWhileStreaming({ page, config, tasks, turnActive, label }) {
   await watchStreamSteps(page);
   for (let index = 0; index < config.interactionIterations; index += 1) {
@@ -15963,6 +15917,7 @@ function preparePairedChatStreamTyping(userDataDir, config) {
   return {};
 }
 
+/** The scripted computer whose chat the paired scenario types in. */
 function pairedStreamTypingPeer(remoteControl) {
   const peer = remoteControl?.peers?.[0];
   if (!peer?.deviceId)
@@ -15970,8 +15925,10 @@ function pairedStreamTypingPeer(remoteControl) {
   return peer;
 }
 
+/** Whether the scripted computer's chat has a turn running. */
 async function pairedTurnActive(peer) {
   const { chat } = await peer.stats();
+  // A stopped turn never completes: no wait should keep polling for it.
   if (chat.turnsCancelled > 0)
     throw new FatalWaitError(
       "paired-chat-stream-typing: the paired computer's turn was stopped",
@@ -15979,9 +15936,11 @@ async function pairedTurnActive(peer) {
   return chat.turnActive;
 }
 
+/** Where the scripted computer's chat lives, as that computer knows it. */
 const PAIRED_STREAM_TYPING_TASK = 'perf-rc-task-1';
 const PAIRED_STREAM_TYPING_CHAT = 'perf-rc-chat-1';
 
+/** Polls the scripted computer until its chat's turn has ended. */
 async function waitForPairedTurnEnd(peer, config) {
   await waitUntil(async () => !(await pairedTurnActive(peer)), {
     timeoutMs: config.streamTypingReplyMs + 120_000,
@@ -16001,6 +15960,7 @@ async function runPairedChatStreamTyping({
   const qualify = (id) => `computer-${peer.deviceId}:${id}`;
   await openMainPage(page);
   const windowsBefore = electronApp.windows().length;
+  // A person opens the chat from its task in the sidebar, in this window.
   await recordTask(tasks, 'open_paired_chat', async () => {
     const row = page
       .locator(
@@ -16025,6 +15985,8 @@ async function runPairedChatStreamTyping({
     'data-panel-id',
     `panel-chat-${qualify(PAIRED_STREAM_TYPING_CHAT)}`,
   );
+  // The send goes to the paired computer (`chat:command`), which plays the
+  // streamed turn back through its pushes.
   await recordTask(tasks, 'start_streamed_reply', async () => {
     const composer = panel
       .locator('[data-chat-composer-root]')
@@ -16046,6 +16008,8 @@ async function runPairedChatStreamTyping({
   await recordTask(tasks, 'streamed_reply_complete', async () => {
     await waitForPairedTurnEnd(peer, config);
   });
+  // Judged by the paired computer's own transcript: the chat list is
+  // virtualized, so the completion text need not be mounted when it lands.
   const { chat } = await peer.stats();
   if (chat.turnsCompleted !== 1)
     throw new Error(
@@ -16068,15 +16032,6 @@ async function runChatStreamTyping({ page, app, config, tasks }) {
   await app.selectWorktree(WORKTREE_BRANCH);
   const panel = visibleChatPanel(page);
   await expect(panel).toBeVisible({ timeout: 30_000 });
-  if (config.chatDeviceMcpServers)
-    await expect(
-      panel,
-      'chat-stream-typing: the seeded MCP tab is not the open chat',
-    ).toHaveAttribute(
-      'data-panel-id',
-      `panel-chat-${STREAM_TYPING_DEVICE_MCP_TAB_ID}`,
-      { timeout: 30_000 },
-    );
   await recordTask(tasks, 'start_streamed_reply', async () => {
     const composer = panel
       .locator('[data-chat-composer-root]')
@@ -16101,6 +16056,8 @@ async function runChatStreamTyping({ page, app, config, tasks }) {
       label: 'the streamed reply to complete',
       intervalMs: 250,
     });
+    // Judged by the stored transcript, not the panel: the chat list is
+    // virtualized, so the completion text need not be mounted when it lands.
     const replies = await persistedAssistantReplyCount(
       page,
       STREAM_TYPING_COMPLETION_TEXT,
@@ -16110,46 +16067,11 @@ async function runChatStreamTyping({ page, app, config, tasks }) {
         `chat-stream-typing: the stored transcript holds ${replies} completed replies, not 1`,
       );
   });
-  const workloadVersion = chatStreamTypingWorkloadVersion(config);
   return {
-    ...(workloadVersion === undefined ? {} : { workloadVersion }),
     streamedSteps: config.streamTypingSteps,
     typingBursts: config.interactionIterations,
     visibleStepsWhileTyping: streamedWhileTyping,
   };
-}
-
-function verifyChatStreamTypingDeviceMcp(context) {
-  return verifyScenarioDeviceMcp('chat-stream-typing', context);
-}
-
-function verifyChatsDeviceMcp(context) {
-  return verifyScenarioDeviceMcp('chats', context);
-}
-
-async function verifyScenarioDeviceMcp(label, { counters, fixture }) {
-  if (!fixture?.deviceMcp) return;
-  const stored = storedDeviceMcpSelectionCount(
-    fixture.deviceMcpChatFilePath,
-    fixture.deviceMcpTabId,
-    fixture.deviceMcpServerRefs,
-  );
-  try {
-    counters.deviceMcpServers = await verifyChatDeviceMcpLaunches(
-      fixture.deviceMcp,
-      fixture.deviceMcpServerCount,
-      { label },
-    );
-  } catch (error) {
-    if (!(error instanceof Error)) throw error;
-    error.message += `; the seeded tab's stored index ${
-      stored === null
-        ? 'is missing beside the seeded chat file'
-        : `lists ${String(stored)} of ${String(fixture.deviceMcpServerRefs.length)} seeded MCP selections`
-    }`;
-    throw error;
-  }
-  counters.deviceMcpServers.storedSelections = stored ?? -1;
 }
 
 function buildNodeEvalCommand(source) {
@@ -16265,7 +16187,7 @@ export function buildPerformancePipelineYaml(config) {
       ],
     },
     {
-      id: 'ticket_context',
+      id: 'linear_context',
       needs: ['github_review_context'],
       steps: [
         { id: 'gather', run: buildPipelineMetadataCommand('ticket context') },
@@ -16397,6 +16319,10 @@ while (Date.now() < workerData.deadline) {
 for (let index = 0; index < ${config.scriptCpuWorkers}; index += 1) {
   new Worker(workerSource, { eval: true, workerData: { deadline } });
 }
+// npm install materializes dependencies inside the selected checkout. Keep
+// every file unique and under an ignored node_modules subtree so the setup
+// exercises worktree-local filesystem/Git/index reactions without turning the
+// fixture into an artificial untracked diff.
 const ioRoot = join(process.cwd(), 'node_modules', '.canopy-perf-install');
 mkdirSync(ioRoot, { recursive: true });
 const ioPayload = Buffer.alloc(${config.scriptFileBytes}, 97);
@@ -16483,6 +16409,12 @@ function pipelineHistoryStatus(index, count) {
 }
 
 function pipelineHistoryStateShapes(count, totalBytes) {
+  // Aggregate snapshot from the authorized internal-128 data directory:
+  // v2 291/424 files and 837,374 bytes; v3 14 and 429,511; v4 5 and
+  // 5,427,341; v5 10 and 7,534,222; v6 45 and 17,171,760; v7 59 and
+  // 30,570,836. Version matters because load-time migrations clone the parsed
+  // state at each boundary. Preserve both count and byte proportions without
+  // retaining any user pipeline content in the fixture.
   const observed = [
     { version: 2, count: 291, bytes: 837_374 },
     { version: 3, count: 14, bytes: 429_511 },
@@ -16557,6 +16489,9 @@ function seedPipelineHistoryState(
         ).toISOString(),
         stateOverrides: {
           version,
+          // Version 7 requires an explicit status-reason list. Keep the
+          // synthetic history states schema-valid even when their terminal
+          // status does not need a reason.
           status_reasons: [],
           performance_history_payload: syntheticText(
             `history-${index + 1}`,
@@ -16585,8 +16520,14 @@ function preparePipelineHistory(userDataDir, config) {
   return seedPipelineHistoryState(userDataDir, config);
 }
 
+/** A window's worker.pipeline.execution.list page size (CAN-9913 leg). */
 const WINDOW_WORKER_LIST_LIMIT = 100;
 
+/**
+ * Starts one full-history list: the legacy IPC, or with `worker` a window's
+ * `worker.pipeline.execution.list` page over the renderer relay, the read
+ * CAN-9913 serializes behind the daemon's page.
+ */
 async function startPipelineHistoryList(page, worker = false) {
   await page.evaluate(
     ({ worker, limit }) => {
@@ -16697,12 +16638,14 @@ async function runPipelineHistory({ page, app, config, tasks, fixture }) {
     index < 2 * config.pipelineHistoryListIterations;
     index += 1
   ) {
+    // The window's worker list legs follow the legacy IPC legs (CAN-9913).
     const worker = index >= config.pipelineHistoryListIterations;
     const leg = worker ? 'window_worker_' : '';
     await recordTask(tasks, `dispatch_${leg}pipeline_history_list`, () =>
       startPipelineHistoryList(page, worker),
     );
     await delay(10);
+    // Still pending 10 ms after dispatch, before the typing starts.
     if (!(await pipelineHistoryListSnapshot(page)).done) {
       if (worker) interactionsOverlappingWorkerList += 1;
       else interactionsOverlappingList += 1;
@@ -16763,6 +16706,7 @@ async function runPipelineHistory({ page, app, config, tasks, fixture }) {
     );
   }
 
+  // A window's worker list end to end, nothing overlapping: the read time.
   for (
     let index = 0;
     index < config.pipelineHistoryListIterations;
@@ -16870,14 +16814,23 @@ async function runPipelineHistory({ page, app, config, tasks, fixture }) {
   };
 }
 
+/** Run cards whose status reads running, from their text contents. */
 export function countRunningPipelineCards(texts) {
   return texts.filter((text) => text.toLowerCase().includes('running')).length;
 }
 
+/**
+ * How long a dispatched run may take to show running after its card appears:
+ * half the hold, so the earlier runs are still inside theirs, capped at 10 s.
+ */
 export function pipelineRunRunningDeadlineMs(config) {
   return Math.min(10_000, Math.floor(config.pipelineHoldMs / 2));
 }
 
+/**
+ * Waits until at least `expected` run cards read running, or the deadline.
+ * Never throws on timeout: the caller's concurrency assertion reports it.
+ */
 export async function waitForPipelineRunsRunning({
   cards,
   expected,
@@ -16896,6 +16849,12 @@ export async function waitForPipelineRunsRunning({
   }
 }
 
+/**
+ * Counts running cards when the new run's card appears, waits for the run to
+ * show running, and records both counts and the wait on its dispatch task.
+ * The wait is not a task of its own: a task kind adds timing and work metric
+ * keys, and older baselines without them could no longer be compared.
+ */
 export async function notePipelineRunRunning(
   dispatchTask,
   { cards, expected, deadlineMs },
@@ -17035,6 +16994,9 @@ async function dispatchConcurrentPipelines({ page, config, tasks, cards }) {
       },
       { pipeline: index + 1 },
     );
+    // CAN-6887: a daemon-run card can appear as pending and read running one
+    // event later (CAN-6988), so count after the new run shows running. The
+    // wait runs after the dispatch task, so its duration is unchanged.
     const dispatchTask = tasks.findLast(
       (task) =>
         task.kind === 'dispatch_pipeline' && task.pipeline === index + 1,
@@ -17162,6 +17124,8 @@ async function runPipelines({ page, app, config, tasks }) {
       { iteration: index + 1, activeRuns },
       config.responsivenessBudgetMs,
     );
+    // The Workflow runs tab opened above must survive the round-trip, or
+    // later samples measure a different layout.
     await expect(page.getByTestId(WORKFLOW_RUNS_SECTION_TEST_ID)).toBeVisible({
       timeout: 30_000,
     });
@@ -17325,6 +17289,14 @@ export function assertRequestedPipelineConcurrency(observed, requested) {
   }
 }
 
+/**
+ * Manual Code Graph overlap: every requested build has entered the
+ * generation queue, and running and queued builds coexist. Requests are not
+ * admitted together: each one's start fingerprint runs first, one at a time,
+ * so on a quiet host an early build can finish before the last request is
+ * queued. Requiring all of them in the queue at once made the wait depend on
+ * host load rather than on the overlap it confirms.
+ */
 export function codeGraphManualOverlapConfirmed({
   counts,
   admittedWorktreeIds,
@@ -17338,6 +17310,11 @@ export function codeGraphManualOverlapConfirmed({
   );
 }
 
+/**
+ * A desktop worktree build answers its caller when the graph is published;
+ * its worker keeps the queue slot until derived analysis finishes. Wait for
+ * that tail to drain, and still fail when an entry is never released.
+ */
 export async function waitForCodeGraphQueueDrain(
   readCounts,
   { timeoutMs = 5 * 60_000, intervalMs = 100 } = {},
@@ -17368,6 +17345,7 @@ export function codeGraphQueueCounts(snapshot) {
   };
 }
 
+/** Only writer hosts directly owned by this scenario's daemon, on macOS/Linux. */
 export function codeGraphDaemonWriterPids(table, daemonPid) {
   return table.split('\n').flatMap((line) => {
     const row = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
@@ -17383,6 +17361,7 @@ export function readDaemonCodeGraphWriters(dataRoot) {
   if (!['darwin', 'linux'].includes(process.platform)) return [];
   const descriptorPath = path.join(dataRoot, 'runtime', 'core.json');
   if (!existsSync(descriptorPath)) return [];
+  // Descriptor only: never read the connection token or open a session.
   const descriptor = JSON.parse(readFileSync(descriptorPath, 'utf8'));
   if (!Number.isSafeInteger(descriptor.pid) || descriptor.pid <= 0)
     throw new Error('Code Graph drain cannot identify the fixture daemon PID');
@@ -17418,6 +17397,9 @@ function startCodeGraphBuildRequests(page, worktrees) {
         completedAt: null,
         completed: 0,
         results: Array(requestedWorktreeIds.length).fill(null),
+        // Requested worktrees whose build has entered the generation queue.
+        // Each request's start fingerprint runs first, one at a time, so
+        // later requests can be admitted after an early build has finished.
         admitted: {},
       };
       const noteAdmitted = (snapshot) => {
@@ -17510,6 +17492,8 @@ function readCodeGraphBuildRuntime(page, worktrees, backgroundScheduler) {
       if (backgroundScheduler) {
         queue = await window.api.codeGraphGetGenerationQueue();
       } else {
+        // Queue view is intentionally local. Manual requests default to the
+        // daemon; summaries expose combined source state, not derived drains.
         const entries = await Promise.all(
           worktreeIds.map(async (worktreeId, index) => {
             const summary = await window.api.codeGraphGetWorktreeSummary({
@@ -17530,6 +17514,7 @@ function readCodeGraphBuildRuntime(page, worktrees, backgroundScheduler) {
                   result.value?.ok !== false &&
                   result.value?.state === 'ready'))
             ) {
+              // A fast completed build also proves admission between samples.
               builds.admitted[worktreeId] ??= performance.now();
             }
             return { worktreeId, status };
@@ -17671,6 +17656,7 @@ async function runCodeGraphConcurrencyMode(
           intervalMs: 25,
         },
       ).catch((error) => {
+        // [elapsed ms, running, queued, admitted, completed] at each change.
         throw new Error(
           `${error instanceof Error ? error.message : String(error)}; timeline=${JSON.stringify(overlapTimeline)}`,
         );
@@ -17767,6 +17753,10 @@ async function runCodeGraphConcurrencyMode(
   await recordTask(tasks, 'code_graph_queue_drained', () =>
     waitForCodeGraphQueueDrain(async () => {
       if (backgroundScheduler) return (await observeRuntime()).counts;
+      // Summary buildState deliberately ignores derived drains. No daemon
+      // queue/completion push reaches the app, and generation reports answer
+      // before derived analysis exits. Keep local queue drain unchanged and
+      // also wait for this fixture daemon's actual writers to exit.
       const local = codeGraphQueueCounts(await readCodeGraphQueue(page));
       const writers = readDaemonCodeGraphWriters(fixture.dataRoot);
       return {
@@ -17847,6 +17837,13 @@ async function runCodeGraphBackgroundConcurrency(context) {
   return runCodeGraphConcurrencyMode(context, { backgroundScheduler: true });
 }
 
+// ── Code-graph journeys: J7 and small edits ────────────────────────────────
+
+// Test-tooling exception to the centralized binary lookup: fixture Git runs
+// the host's PATH `git`, the same Git the seeders create fixture repositories
+// with. The app's lookup (src/main/lib/git-executable.ts) reads app
+// preferences in the main process and cannot load in this standalone harness;
+// the app under test still resolves its own Git.
 function gitQuiet(args, cwd) {
   execFileSync('git', args, { cwd, stdio: ['ignore', 'ignore', 'pipe'] });
 }
@@ -17884,6 +17881,10 @@ function commitGraphFixtureAt(worktreePath, fileCount, message) {
   }).trim();
 }
 
+/**
+ * Deterministic edits for the small-edit refreshes: round `round` appends one
+ * exported constant to each of the first `count` fixture modules.
+ */
 export function applyCodeGraphFixtureEdit(worktreePath, count, round) {
   const files = [];
   for (let index = 0; index < count; index += 1) {
@@ -17908,6 +17909,11 @@ function codeGraphDbPath(workspaceDir, worktreeId) {
   );
 }
 
+/**
+ * The last build's phase timings and counts from graph metadata (phase 04's
+ * `build_timing:*` keys) and the database's time to first graph, read-only
+ * from the harness process.
+ */
 export function readCodeGraphBuildMetadata(dbPath) {
   const database = new DatabaseSync(dbPath, { readOnly: true });
   try {
@@ -17929,7 +17935,9 @@ export function readCodeGraphBuildMetadata(dbPath) {
       }
     }
     return {
+      // The last build's timings and counts, without the key prefix.
       build,
+      // Written once, by the build that completed the database's first graph.
       timeToFirstGraphMs: values.time_to_first_graph_ms,
       completedBuildAt: values.completed_build_at,
       lastBuildAt: values.last_build_at,
@@ -17939,6 +17947,7 @@ export function readCodeGraphBuildMetadata(dbPath) {
   }
 }
 
+/** `code_graph_build` session diagnostics recorded for one worktree. */
 export function readCodeGraphBuildDiagnostics(userDataDir, worktreeId) {
   const directory = path.join(
     userDataDir,
@@ -17962,12 +17971,20 @@ export function readCodeGraphBuildDiagnostics(userDataDir, worktreeId) {
         ) {
           records.push(record);
         }
-      } catch {}
+      } catch {
+        // A partially written last line is read again on the next poll.
+      }
     }
   }
   return records;
 }
 
+/**
+ * Build work counts for the `codeGraph` work source: files scanned and
+ * parsed from the build diagnostic, rows written, resolver passes run, and
+ * whether FTS and derived analysis ran, plus the WAL and RSS high-water
+ * marks. Durations become `timings` instead.
+ */
 export function codeGraphBuildWork(metadata, diagnostic) {
   const timings = diagnostic?.codeGraphBuild?.timings;
   const resolverPasses = Object.keys(
@@ -17996,6 +18013,7 @@ export function codeGraphBuildWork(metadata, diagnostic) {
   );
 }
 
+/** Phase durations from build metadata, for the `timings` metrics. */
 export function codeGraphBuildTimings(metadata, extra = {}) {
   const timings = Object.fromEntries(
     Object.entries(metadata).filter(
@@ -18020,6 +18038,7 @@ async function readCodeGraphQueue(page) {
   return page.evaluate(() => window.api.codeGraphGetGenerationQueue());
 }
 
+/** Starts production-scheduler builds without awaiting them in the page. */
 function startScheduledCodeGraphBuilds(page, worktreeIds, key) {
   return page.evaluate(
     ({ workspaceId, targetWorktreeIds, stateKey }) => {
@@ -18049,6 +18068,12 @@ async function readScheduledCodeGraphBuilds(page, key) {
   return page.evaluate((stateKey) => window[stateKey] ?? null, key);
 }
 
+/**
+ * Every listed worktree has a completed graph and the generation queue is
+ * empty. Startup availability reconciliation builds each worktree through the
+ * production scheduler (this scenario opts into it); a worktree it has not
+ * reached once the queue drains is requested through the same scheduler.
+ */
 async function ensureCodeGraphsReady(page, worktreeIds, timeoutMs) {
   const requested = new Set();
   await waitUntil(
@@ -18106,6 +18131,8 @@ function prepareCodeGraphNewWorktree(userDataDir, config) {
   if (!repoPath || !mainWorktreePath) {
     throw new Error('Code Graph new-worktree fixture has no source checkout');
   }
+  // The fixture lives on main, so every worktree, including the one the run
+  // creates from the workspace base, checks it out without a branch diff.
   const fixtureCommit = commitGraphFixtureAt(
     repoPath,
     config.codeGraphNewWorktreeFiles,
@@ -18118,6 +18145,8 @@ function prepareCodeGraphNewWorktree(userDataDir, config) {
     config.codeGraphQueuedRefreshes + 1,
     seed,
   );
+  // Worktree creation runs the workspace setup script before its first graph;
+  // a no-op keeps that phase deterministic and offline.
   updateWorkspaceScripts(userDataDir, { setup: buildNodeEvalCommand('') });
   seedWorktreeChat({
     userDataDir,
@@ -18172,6 +18201,8 @@ async function runCodeGraphNewWorktree({ page, app, tasks, fixture }) {
     ),
   );
 
+  // K worktrees each edit one file and request a refresh, so the new
+  // worktree's first graph queues behind running and queued refreshes.
   await recordTask(
     tasks,
     'queue_code_graph_refreshes',
@@ -18199,6 +18230,7 @@ async function runCodeGraphNewWorktree({ page, app, tasks, fixture }) {
     { queuedRefreshes: fixture.refreshWorktrees.length },
   );
 
+  // J7: worktree created -> Code Graph usable, with the queue wait split out.
   const knownIds = new Set(await worktreeIds(page));
   const journey = {};
   const queueAtCreation = codeGraphQueueCounts(await readCodeGraphQueue(page));
@@ -18273,6 +18305,7 @@ async function runCodeGraphNewWorktree({ page, app, tasks, fixture }) {
     ),
   );
 
+  // A new worktree has no storage key: its storage is keyed by its UUID.
   const dbPath = codeGraphDbPath(fixture.workspaceDir, createdId);
   if (!existsSync(dbPath)) {
     throw new Error(`The new worktree ${createdId} has no graph.db`);
@@ -18337,6 +18370,8 @@ function prepareCodeGraphSmallEdit(userDataDir, config) {
   const workspaceDir = path.join(userDataDir, 'workspaces', WORKSPACE_ID);
   const worktreesFilePath = path.join(workspaceDir, 'worktrees.json');
   const persisted = JSON.parse(readFileSync(worktreesFilePath, 'utf8'));
+  // The large fixture is 13 times the small one in every profile, so the
+  // scaling ratio compares like with like even at smoke size.
   const fixtures = [
     { size: 'small', files: config.codeGraphSmallEditSmallFiles },
     { size: 'large', files: config.codeGraphSmallEditLargeFiles },
@@ -18362,6 +18397,8 @@ function prepareCodeGraphSmallEdit(userDataDir, config) {
       fixture.files,
       `Add the ${fixture.size} Code Graph fixture`,
     );
+    // A base branch at the fixture commit keeps the fixture out of the
+    // worktree's branch diff; only the timed edits differ from it.
     const baseBranch = `${id}-base`;
     gitQuiet(['branch', baseBranch, commit], worktreePath);
     const createdAt = new Date(
@@ -18429,6 +18466,7 @@ async function runCodeGraphSmallEdit({ page, app, tasks, fixture }) {
       ).length;
       applyCodeGraphFixtureEdit(entry.worktreePath, editCount, round);
       const label = `edit${editCount}.${entry.size}`;
+      // The production scheduler's core, awaited: fingerprint, queue, build.
       await recordTask(
         tasks,
         `refresh_after_${editCount}_file_edit_${entry.size}`,
@@ -18677,6 +18715,8 @@ async function runLargeTranscriptConcurrency({
     tasks,
     releaseLike: fixture.releaseLike === true,
   });
+  // Keep the large-transcript cold-open path as it is, then open the
+  // Workflow runs tab before dispatching runs from it.
   await openActivitySectionTab(page, WORKFLOW_RUNS_SECTION_ID);
   const cards = pipelineRunCards(page, PERFORMANCE_PIPELINE_NAME);
   const peakConcurrentRuns = await dispatchConcurrentPipelines({
@@ -18882,6 +18922,9 @@ function inflatePerformanceGitCheckout(seed, config) {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
+  // The synthetic files make checkout materialization expensive; they are not
+  // intended to simulate a giant branch diff. Advance the temporary fixture's
+  // baseline ref too so Changed Files stays empty when the new worktree opens.
   execFileSync('git', ['update-ref', 'refs/heads/main', fixtureCommit], {
     cwd: repoPath,
     stdio: ['ignore', 'ignore', 'pipe'],
@@ -18891,6 +18934,8 @@ function inflatePerformanceGitCheckout(seed, config) {
 function prepareWorktrees(userDataDir, config) {
   const seed = seedWorkspace(userDataDir);
   inflatePerformanceGitCheckout(seed, config);
+  // Hold each created worktree's checkout until its Git-pending probes ran,
+  // so the measurement no longer depends on how fast the disk is (CAN-3804).
   const repoPath = seed.workspaces[0].repoPath;
   const gitGate = installWorktreeGitGate(repoPath, {
     gateDir: path.join(userDataDir, 'performance-git-gate'),
@@ -18979,40 +19024,33 @@ async function runInnerPanelCollapse({ page, app, config, tasks }) {
     });
   });
 
-  const toggle = page
-    .getByTestId('workspace-layout-side-panel-toggle')
-    .filter({ visible: true });
-  const title = page.getByTestId('panel-group-title-group-extras');
-  const settle = () =>
-    page.waitForFunction(
-      () => !document.querySelector('[data-layout-animating]'),
-    );
-  await expect(toggle).toBeVisible();
-  if ((await toggle.getAttribute('aria-pressed')) === 'false') {
-    await toggle.click();
-  }
-  await expect(title).toBeVisible();
-  await settle();
+  const collapse = page.getByTestId('panel-group-collapse-inner-A');
+  const expand = page.getByTestId('panel-group-expand-inner-A');
+  await expect(collapse).toBeVisible();
 
-  const cycle = async () => {
-    await toggle.click();
-    await expect(title).toBeHidden();
-    await settle();
-    await toggle.click();
-    await expect(title).toBeVisible();
-    await settle();
-    await nextPaint(page);
-  };
   for (let index = 0; index < config.innerPanelCollapseWarmups; index += 1) {
-    await cycle();
+    await collapse.click();
+    await expect(expand).toBeVisible();
+    await expand.click();
+    await expect(collapse).toBeVisible();
+    await nextPaint(page);
   }
 
   const collapseCycleDurationsMs = [];
   for (let index = 0; index < config.innerPanelCollapseIterations; index += 1) {
     const startedAt = performance.now();
-    await recordTask(tasks, 'inner_panel_collapse_cycle', cycle, {
-      iteration: index + 1,
-    });
+    await recordTask(
+      tasks,
+      'inner_panel_collapse_cycle',
+      async () => {
+        await collapse.click();
+        await expect(expand).toBeVisible();
+        await expand.click();
+        await expect(collapse).toBeVisible();
+        await nextPaint(page);
+      },
+      { iteration: index + 1 },
+    );
     collapseCycleDurationsMs.push(performance.now() - startedAt);
   }
 
@@ -19028,6 +19066,11 @@ async function runInnerPanelCollapse({ page, app, config, tasks }) {
 
 const PLAN_OPEN_PLAN_ID = 'plan-open-large';
 
+/**
+ * `plan-open`: one large deterministic plan (ready sequence, logic, and data
+ * model diagrams plus comment threads) beside two small plans and a hidden
+ * one, all unshared so no cloud traffic is involved.
+ */
 export function preparePlanOpen(userDataDir, config) {
   const seed = seedWorkspace(userDataDir);
   const large = buildLargePlanFixture({
@@ -19074,17 +19117,34 @@ export function preparePlanOpen(userDataDir, config) {
   };
 }
 
+/** Deterministic id of a plan's document panel (`panelPlanId` in
+ * `../electron/planPanelHarness.mjs`, duplicated here rather than imported so
+ * this byte-pinned driver keeps no dependency on that unpinned harness). */
 function planOpenPanelId(fixture) {
   return `panel-plan-${fixture.planId}`;
 }
 
+/**
+ * `'panel'` once the phase 06 cutover has landed (the plan opens as a
+ * `panel-plan-<id>` document panel) or `'takeover'` on a tree that still
+ * mounts the full-window `PlanExploreModal`. Read once per open so the same
+ * driver bytes measure either build — phase 07 pairs a takeover build against
+ * a panel build under one harness via `--release-like-root`.
+ */
 async function planOpenSurface(page) {
   const takeoverCount = await page.getByTestId('plan-explore-modal').count();
   return takeoverCount > 0 ? 'takeover' : 'panel';
 }
 
+// The steps that differ across the phase 06 takeover-to-panel cutover. Both
+// surfaces render the same `PlanDocumentPanel`/`PlanVisualizerPanel`
+// (`plan-explore-plan-panel`, `plan-explore-visualizer-panel`), so only the
+// diagram tab switch and the close step vary; task names stay stable so
+// `perf:desktop:compare` compares like for like across surfaces.
 async function revealPlanDiagram(page, fixture, surface) {
   if (surface === 'panel') {
+    // The panel surface tabs Document/Diagram in one pane instead of the
+    // takeover's side-by-side layout; switch to the diagram tab first.
     await page.getByTestId('plan-panel-tab-diagram').click();
   }
   await page
@@ -19108,6 +19168,11 @@ async function closePlanView(page, fixture, surface) {
     });
     return;
   }
+  // The panel surface closes like any other content panel, through its tab
+  // strip's close button; bringing the Plans tab back happens outside this
+  // timed step
+  // (see the caller) since it is bookkeeping for the next iteration's row
+  // click, not part of closing the plan view.
   await closePanelTab(page, planOpenPanelId(fixture));
 }
 
@@ -19128,6 +19193,8 @@ async function runPlanOpen({ page, app, config, tasks, fixture }) {
     await app.selectWorktree(WORKTREE_BRANCH);
     await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
   });
+  // The plan list is the Plans section, opened as its own tab beside the
+  // chat outside the timed step.
   await openActivitySectionTab(page, 'plans');
   await expect(row).toBeVisible({ timeout: 30_000 });
 
@@ -19148,6 +19215,8 @@ async function runPlanOpen({ page, app, config, tasks, fixture }) {
       config.responsivenessBudgetMs,
     );
     openDurationsMs.push(tasks.at(-1).durationMs);
+    // The surface never changes mid-run (it is a property of the build under
+    // test); read it once after the first open, outside the timed step.
     if (surface === undefined) {
       surface = await planOpenSurface(page);
     }
@@ -19161,6 +19230,8 @@ async function runPlanOpen({ page, app, config, tasks, fixture }) {
     );
     diagramSwitchDurationsMs.push(tasks.at(-1).durationMs);
 
+    // Close between opens: clicking the row under an open view is not a
+    // fresh open.
     await recordTask(
       tasks,
       'plan_close',
@@ -19168,6 +19239,9 @@ async function runPlanOpen({ page, app, config, tasks, fixture }) {
       { iteration },
     );
     if (surface === 'panel') {
+      // The plan panel can open over the Plans tab that holds the row; bring
+      // the tab back so the next iteration can click the row again. Kept
+      // outside both the 'plan_close' and next 'plan_open' timed steps.
       await openActivitySectionTab(page, 'plans');
     }
   }
@@ -19251,24 +19325,20 @@ async function browserPanelBindings(page) {
 }
 
 async function openPanelAddMenu(page, groupId) {
+  // Classic rows have a separate Add panel control; standard filled rows
+  // open the same menu from their tab-strip + control.
   const classic = page.getByTestId(`panel-add-panel-${groupId}`);
-  if (await classic.isVisible()) {
-    await classic.click();
-    return;
-  }
-  const button = page.getByTestId(`panel-add-tab-${groupId}`);
-  await button.click({
-    button:
-      (await button.getAttribute('aria-haspopup')) === 'menu'
-        ? 'left'
-        : 'right',
-  });
+  if (await classic.isVisible()) await classic.click();
+  else await page.getByTestId(`panel-add-tab-${groupId}`).click();
 }
 
 async function addBrowserPanel(page, expectedCount) {
   await openPanelAddMenu(page, 'group-chat');
   await expect(page.getByTestId('panel-add-menu')).toBeVisible();
   await page.getByTestId('panel-add-menu-item-browser').click();
+  // A binding is inserted before async activation finishes. Match the durable
+  // browser-chrome flow: wait for the transaction's menu closure before another
+  // Add click, which would otherwise toggle the still-open menu closed.
   await expect(page.getByTestId('panel-add-menu')).toBeHidden({
     timeout: 15_000,
   });
@@ -19356,6 +19426,8 @@ async function runBrowserPanels({
         JSON.stringify(bindings),
     );
   }
+  // After a move, the source group falls back to the selected chat
+  // (05a5c368db9), so move the inactive Browser panel to keep both visible.
   const first = activeBindings[0];
   const second = bindings.find((binding) => !binding.active);
   await recordTask(tasks, 'browser_arrange_side_by_side', async () => {
@@ -19371,6 +19443,8 @@ async function runBrowserPanels({
     `${PERFORMANCE_MOCK_BASE_URL}/browser-fixture/two`,
   ];
   await recordTask(tasks, 'browser_both_usable', async () => {
+    // Tabs are placed before native creation finishes. Navigation requires the
+    // same live-session readiness that the user-facing Browser pane exposes.
     for (const binding of [first, second])
       await expect(
         page.getByTestId(`browser-pane-${binding.browserId}`),
@@ -19569,6 +19643,9 @@ async function runBrowserPanels({
   };
 }
 
+/** A single live Browser tab exercises the same automation IPC used by the
+ * App Advisor renderer dispatcher. Keep the action script byte-identical for
+ * E2E-relative and production-bundle measurements. */
 async function setupBrowserActions({ page, app, config, fixture }) {
   const lab = createBrowserLabServer();
   fixture.lab = lab;
@@ -19580,6 +19657,8 @@ async function setupBrowserActions({ page, app, config, fixture }) {
   await openMainPage(page);
   await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
+  // Read the rendered tab/pane rather than the E2E-only panel test API:
+  // production bundles intentionally do not install that automation seam.
   await openPanelAddMenu(page, 'group-chat');
   await expect(page.getByTestId('panel-add-menu')).toBeVisible();
   await page.getByTestId('panel-add-menu-item-browser').click();
@@ -19683,6 +19762,8 @@ async function setupBrowserActions({ page, app, config, fixture }) {
       samples ? latenciesMs.pressTab : null,
       tasks,
     );
+    // The Enter handler posts only to the isolated loopback lab. Give that
+    // fixed local response time to settle before the next navigation.
     await delay(50);
   };
 
@@ -19768,6 +19849,8 @@ async function runBrowserActions({
 }
 
 const BROWSER_AGENT_ACTIONS_PAGES = Object.freeze(['heavy', 'controls']);
+// One budget for a build and for the snapshot agents get from it: the
+// snapshot is a build plus its projection and one IPC round trip.
 const BROWSER_AGENT_ACTIONS_BUDGETS = Object.freeze({
   heavy: Object.freeze({ modelUncachedP95Ms: 300, modelCachedP95Ms: 10 }),
   controls: Object.freeze({ modelUncachedP95Ms: 60, modelCachedP95Ms: 10 }),
@@ -19896,6 +19979,8 @@ async function setupBrowserAgentActions({ page, app, electronApp, fixture }) {
   await openMainPage(page);
   await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
+  // Bind through the rendered live Browser tab, as the existing browser-actions
+  // scenario does, rather than relying on a test-only panel API.
   await openPanelAddMenu(page, 'group-chat');
   await expect(page.getByTestId('panel-add-menu')).toBeVisible();
   await page.getByTestId('panel-add-menu-item-browser').click();
@@ -19919,6 +20004,9 @@ async function setupBrowserAgentActions({ page, app, electronApp, fixture }) {
     throw new Error('Browser agent actions panel was not bound.');
   }
 
+  // The build hook reports stage timings and exists only in E2E bundles; it
+  // cannot change routing. Release-like bundles have none, and there the
+  // scenario measures the snapshot groups alone.
   const modelAvailable = await electronApp.evaluate(
     () => typeof globalThis.__CANOPY_E2E_BROWSER_PAGE_MODEL__ === 'function',
   );
@@ -20064,6 +20152,8 @@ async function runBrowserAgentActions({
         );
       let result = await measure();
       if (groupName === 'modelCached' && result.cached !== true) {
+        // The cache lives 500 ms, and a slow loop can outlast it. The miss
+        // rebuilt the cache, so drop that attempt and measure the hit.
         tasks.pop();
         result = await measure();
         if (result.cached !== true) {
@@ -20103,6 +20193,11 @@ async function runBrowserAgentActions({
     };
   };
 
+  // The snapshot agents get, through the same IPC they use. The response
+  // does not say whether its model was cached, so each group controls that
+  // itself: an agent action boundary before an uncached read (a load-state
+  // wait is one, and builds no model), and a priming read immediately before
+  // a cached one.
   const measureSnapshotGroup = async (
     pageName,
     groupName,
@@ -20344,6 +20439,7 @@ async function runArchiveResponsiveness({
     fixture.original.id,
     fixture.original.createdAt,
   );
+  // Startup backfill may have rewritten the seeded version 1 rows to version 2.
   const otherWorktree = worktrees.find(
     (worktree) => (worktree.displayName ?? worktree.id) === fixture.otherId,
   );
@@ -20604,6 +20700,12 @@ async function workspaceCreateButton(page) {
   return create;
 }
 
+/**
+ * The sidebar renders the project's worktrees after the main page opens. Take
+ * the snapshot of existing worktrees only once the fixture's own worktree row
+ * is present, so a row that renders late is never mistaken for the worktree
+ * the scenario creates.
+ */
 export async function readPreexistingWorktreeIds(
   readIds,
   { fixtureWorktreeId = WORKTREE_ID, timeoutMs = 30_000 } = {},
@@ -20622,6 +20724,12 @@ export async function readPreexistingWorktreeIds(
   return new Set(ids);
 }
 
+/**
+ * The worktree's row in the sidebar list. The sidebar also portals hidden
+ * pinned copies of the selected row (`worktree-row-pin-top`,
+ * `worktree-row-pin-bottom`) ahead of the list with the same worktree id, so
+ * an id-only locator can resolve to a copy that is never visible.
+ */
 export function sidebarWorktreeRow(page, worktreeId) {
   return page
     .getByTestId('app-sidebar')
@@ -20828,6 +20936,11 @@ export function worktreeGitPendingError(state, worktreeId, stage) {
   return null;
 }
 
+/**
+ * Whether the setup scripts of earlier worktrees still load the host. A
+ * creation is timed only once every one of them finished and no automatic
+ * setup is active, so each measurement runs under the same load.
+ */
 export function priorSetupDrainStatus(state, priorWorktreeIds) {
   const results = state?.completionResults ?? {};
   return {
@@ -20837,10 +20950,21 @@ export function priorSetupDrainStatus(state, priorWorktreeIds) {
   };
 }
 
+/** Whether a drain status allows the timed release to start. */
 export function priorSetupsDrained(status) {
   return status.pending.length === 0 && status.activeIds.length === 0;
 }
 
+/**
+ * Splits a released hold. `gateResumedAfterReleaseMs` is the gate's release
+ * poll, harness latency outside the timed task. `gitReadyAfterResumeMs`, the
+ * timed creation, splits into Git's file writes
+ * (`checkoutWrittenAfterResumeMs`) and the app's share until the renderer
+ * received Git ready (`gitReadyAfterCheckoutWrittenMs`, where a W5 writer
+ * change would show). The Git and app split is absent when parallel checkout
+ * writes the tail early. `gatePassThroughMs` and `tailPassThroughMs` are the
+ * filters' harness work inside the Git and app shares.
+ */
 export function gateHoldTimings(
   gitGate,
   worktreeId,
@@ -20869,6 +20993,13 @@ export function gateHoldTimings(
   };
 }
 
+/**
+ * The timed creation of a released hold: from the gate letting Git continue
+ * to the renderer receiving Git ready. Both ends are host wall-clock stamps
+ * (the resume marker's mtime and the tracker's `Date.now()`), so neither the
+ * gate's release poll nor the harness's ready detection is timed. Throws
+ * instead of returning a value that is not that interval.
+ */
 export function gitReadyAfterResumeMs(gitGate, worktreeId, gitReadyAtMs) {
   if (gitGate.holdExpired(worktreeId)) {
     throw new Error(
@@ -20895,6 +21026,14 @@ export function gitReadyAfterResumeMs(gitGate, worktreeId, gitReadyAtMs) {
   return elapsedMs;
 }
 
+/**
+ * Records `worktree_git_ready_after_release` for a held worktree. `release`
+ * runs inside the task, so its work and renderer brackets cover the whole
+ * checkout, but `durationMs` is `gitReadyAfterResumeMs` because the gate's
+ * release poll varied 40-229 ms on the baseline Mac. `harnessWallMs` keeps the
+ * harness-timed release-to-observed window, and `harnessTiming` receives the
+ * harness's ready detection. A failure records an error task and rethrows.
+ */
 export async function recordGitReadyAfterRelease(
   tasks,
   { gitGate, worktreeId, release, waitForGitReadyAt, harnessTiming, metadata },
@@ -20919,6 +21058,11 @@ export async function recordGitReadyAfterRelease(
   return durationMs;
 }
 
+/**
+ * Waits, untimed and while `worktreeId` stays held at the gate, for the
+ * setup scripts of `priorIds` to finish. Returns the time spent and the
+ * tracker state the release starts from.
+ */
 export async function waitForPriorSetupsToFinish(
   page,
   { worktreeId, priorIds, timeoutMs },
@@ -21086,6 +21230,8 @@ async function waitForGitAndScriptOverlap(page, worktreeId) {
     );
   } catch (error) {
     if (error instanceof FatalWaitError) throw error;
+    // The tracker's start and completion times show whether the earlier
+    // setup ended before this checkout reached the gate.
     const state = await readWorktreeSetupLoadState(page).catch(() => null);
     throw new Error(
       `${error instanceof Error ? error.message : String(error)}; at=${Date.now()} tracker=${JSON.stringify(state)}`,
@@ -21190,6 +21336,7 @@ async function runWorktrees({ page, config, tasks, fixture, electronApp }) {
       gitCheckoutConfig,
     });
   } finally {
+    // Never leave a checkout held, even when the scenario failed.
     gitGate.releaseAll();
     if (collectReservationTimings) {
       tasks.timings.reservation_phases_ms = await electronApp
@@ -21208,6 +21355,7 @@ async function runGatedWorktrees({
 }) {
   await openMainPage(page);
   await installWorktreeSetupLoadTracker(page);
+  // Expand the project first: its worktree rows render only when expanded.
   await workspaceCreateButton(page);
   const initialIds = await readPreexistingWorktreeIds(() => worktreeIds(page));
   const createdIds = [];
@@ -21217,9 +21365,11 @@ async function runGatedWorktrees({
   let gitTypingProbesOverlappingSetupScripts = 0;
   let sustainedTyping = null;
 
+  // Harness-side cost of each created worktree, kept out of every task.
   const harnessTimings = new Map();
   const gitGateKeys = new Map();
   const tailWrittenLast = checkoutWritesTailLast(gitCheckoutConfig);
+  // Read right after Git ready, before any later checkout can rewrite a marker.
   const recordGateHoldTimings = async (worktreeId) => {
     const state = await readWorktreeSetupLoadState(page);
     Object.assign(
@@ -21239,12 +21389,18 @@ async function runGatedWorktrees({
 
   for (let index = 0; index < config.worktreesToCreate; index += 1) {
     const known = new Set([...initialIds, ...createdIds]);
+    // Locating and hovering the hover-only control is harness work; time only
+    // the reservation from the click to the new row.
     const create = await workspaceCreateButton(page);
     const reserveLoad = await readWorktreeSetupLoadState(page);
     const id = await recordTask(
       tasks,
       'reserve_worktree',
       async () => {
+        // Sidebar status updates can replace the hovered workspace header
+        // between locating this hover-only control and Playwright's stability
+        // check. The click itself is not the responsiveness probe, so dispatch
+        // it directly and reserve measurement for the composer interactions.
         await create.dispatchEvent('click');
         return waitUntil(
           async () => {
@@ -21259,6 +21415,7 @@ async function runGatedWorktrees({
       },
       {
         worktree: index + 1,
+        // The previous worktree's setup, for every worktree but the first.
         activeSetupScripts: reserveLoad?.activeIds.length ?? 0,
       },
     );
@@ -21270,11 +21427,16 @@ async function runGatedWorktrees({
       throw new Error(`Worktree ${id} has no checkout storage name`);
     }
     gitGateKeys.set(id, gitGateKey);
+    // Git setup for this worktree is now held at the gate until its
+    // Git-pending probes ran. A checkout that never arrives fails explicitly.
     await gitGate.waitForEntered(gitGateKey, { timeoutMs: 60_000 });
     harnessTimings.set(id, {
+      // Negative when Git reached the gate before the row was observed.
       gateEnteredAfterReservedRowMs:
         gitGate.enteredAtMs(gitGateKey) - reservedRowAtMs,
       priorSetupDrainMs: null,
+      // Harness detection after the renderer's Git ready; null for the
+      // sustained-typing worktree, whose typing loop observes it.
       gitReadyObservedAfterReadyMs: null,
     });
 
@@ -21326,6 +21488,8 @@ async function runGatedWorktrees({
             worktreeId: id,
             intervalMs: config.sustainedTypingIntervalMs,
             timeoutMs: config.scriptHoldMs + 180_000,
+            // Release after a few Git-phase keys so the later keys overlap
+            // the real checkout and then the setup script.
             onGitPhaseKey: (gitKeys) => {
               if (gitKeys >= config.gitGateReleaseAfterKeys) {
                 releaseGitGate(id);
@@ -21343,9 +21507,14 @@ async function runGatedWorktrees({
       await recordGateHoldTimings(id);
       typedWorktreeIds.add(id);
     } else {
+      // Earlier worktrees' setup scripts share the checkout's utility QoS
+      // band on macOS, so how many still ran at release decided this time
+      // (1.8 s with none, 11-31 s with three). Release only once they all
+      // finished; the wait is harness cost, recorded beside the hold.
       const drained = await waitForPriorSetupsToFinish(page, {
         worktreeId: id,
         priorIds: createdIds.slice(0, -1),
+        // Every pending setup started within the last scriptHoldMs.
         timeoutMs: worktreeSetupSelectionTimeoutMs(config),
       });
       harnessTimings.get(id).priorSetupDrainMs = drained.drainMs;
@@ -21527,6 +21696,23 @@ async function runGatedWorktrees({
   };
 }
 
+/*
+ * Agent Ledger (phase 15). `ledger-panel` seeds the measured worktree's
+ * Ledger and 99 Cowork Work Entry Ledgers through the Ledger store, then
+ * measures the panel opening to its first page, searches typed into it, and
+ * the renderer's own round trips for the first page, search and a local
+ * commit, and for the Feed's first page, which reads every scope.
+ * `ledger-feed-overview` reuses those scopes with operation trees and measures
+ * navigation to the first painted Operations row and the work-list round trip.
+ * `ledger-disabled-idle` starts with the Ledger off and checks that startup
+ * and idle started no storage worker and created no database.
+ */
+
+/**
+ * Budgets for the Ledger's renderer round trips at fixture size, recorded
+ * in docs/desktop-app-performance.md before measuring. A release-like run
+ * fails when one is missed; other builds report the verdict.
+ */
 export const LEDGER_ROUND_TRIP_BUDGETS_MS = Object.freeze({
   firstPageP95: 200,
   searchP95: 200,
@@ -21534,13 +21720,19 @@ export const LEDGER_ROUND_TRIP_BUDGETS_MS = Object.freeze({
   feedFirstPageP95: 200,
 });
 
+/** The Feed overview's first visible Operations row, in release-like builds. */
 export const LEDGER_FEED_OPERATIONS_FIRST_PAINT_BUDGET_MS = 200;
 
+/** The Feed panel's first Operations row after opening, in release-like builds. */
 export const LEDGER_PANEL_OPERATIONS_READY_BUDGET_MS = 200;
 
 const LEDGER_PANEL_GROUP_ID = 'group-chat';
 const LEDGER_PAGE_SIZE = 30;
 
+/**
+ * The Feed's first page with no filters, read past its cache. The scenario
+ * runs signed out, so it merges every scope the fixture seeded.
+ */
 const LEDGER_FEED_FIRST_PAGE_REQUEST = Object.freeze({
   audience: 'mine',
   query: '',
@@ -21560,12 +21752,20 @@ const LEDGER_FEED_WORK_REQUEST = Object.freeze({
   refresh: true,
 });
 
+/** The Ledger flag each Ledger scenario launches with, whatever is pinned. */
 const LEDGER_SCENARIO_FLAGS = Object.freeze({
   'ledger-panel': true,
   'ledger-feed-overview': true,
   'ledger-disabled-idle': false,
 });
 
+/**
+ * The client flags a scenario launches with, over the suite's defaults: the
+ * flags the caller pinned for every scenario in
+ * `CANOPY_E2E_CLIENT_FEATURE_FLAGS`, such as the Ledger for a matched
+ * flag-off/flag-on comparison, then the scenario's own. Null when there are
+ * none, so the launch keeps the suite's defaults.
+ */
 export function scenarioClientFeatureFlags(name, env = process.env) {
   const raw = env.CANOPY_E2E_CLIENT_FEATURE_FLAGS;
   let pinned = {};
@@ -21573,7 +21773,9 @@ export function scenarioClientFeatureFlags(name, env = process.env) {
     let parsed = null;
     try {
       parsed = JSON.parse(raw);
-    } catch {}
+    } catch {
+      // Reported below, with every other value that is not an object.
+    }
     if (
       parsed === null ||
       typeof parsed !== 'object' ||
@@ -21588,6 +21790,9 @@ export function scenarioClientFeatureFlags(name, env = process.env) {
   const ledger = Object.hasOwn(LEDGER_SCENARIO_FLAGS, name)
     ? { ...pinned, 'canopy-ledger-enabled': LEDGER_SCENARIO_FLAGS[name] }
     : pinned;
+  // The cloud cowork scenario needs desktop cloud chats (CAN-6838); the
+  // publish and turn card scenarios need shared artifacts (CAN-8231,
+  // CAN-8249).
   const flags =
     name === 'cloud-cowork-first-open'
       ? { ...ledger, 'canopy-desktop-cloud-chats': true }
@@ -21600,6 +21805,12 @@ function ledgerP95(values) {
   return sorted[Math.max(0, Math.ceil(sorted.length * 0.95) - 1)] ?? 0;
 }
 
+/**
+ * The account the fixture's scopes were first used under: the one the app
+ * will hold, since the Feed shows only that account's scopes. An E2E build
+ * keeps guest mode off and stays signed out. A production build has guest mode
+ * on, so it mints the mock cloud's guest account at launch.
+ */
 export function ledgerFixtureAccountId(releaseLike) {
   return releaseLike ? MOCK_GUEST_ACCOUNT_ID : null;
 }
@@ -21644,6 +21855,12 @@ const LEDGER_FEED_USER_DETAILS = Object.freeze({
   unavailableReason: 'not_applicable',
 });
 
+/**
+ * Adds Feed work to every scope created by `seedLedgerFixture`, through the
+ * same repository path and with the same scope/account identities. The
+ * operation trees and unattached tasks give the Feed page a representative
+ * Operations table without changing the large-entry Ledger workload.
+ */
 async function seedLedgerFeedOverviewWork({ userDataDir, accountId }) {
   const startedAt = performance.now();
   const LedgerRepository = await loadLedgerRepository();
@@ -21745,6 +21962,8 @@ async function seedLedgerFeedOverviewWork({ userDataDir, accountId }) {
         operationCount += 1;
 
         for (let taskIndex = 0; taskIndex < 3; taskIndex += 1) {
+          // The first task gets a subtask, so it stays open: the store
+          // refuses a child under a closed parent (PARENT_CLOSED).
           const status =
             taskIndex === 0
               ? 'IN_PROGRESS'
@@ -21814,6 +22033,10 @@ async function seedLedgerFeedOverviewWork({ userDataDir, accountId }) {
   };
 }
 
+/**
+ * The Ledger scopes with operation trees in each: the Feed panel's
+ * Operations section and the Feed page's Operations table read the same work.
+ */
 async function prepareLedgerPanel(
   userDataDir,
   config,
@@ -21835,6 +22058,13 @@ async function prepareLedgerPanel(
 
 const prepareLedgerFeedOverview = prepareLedgerPanel;
 
+/**
+ * Why a first Ledger read shows the scenario cannot measure the Ledger, or
+ * null when it can. A release-like build ignores the E2E flag override and
+ * takes the Ledger flag from its bundled LaunchDarkly environment, or the
+ * not-configured default (on) without one, so a build whose environment
+ * leaves the Ledger off fails here instead of on a missing panel.
+ */
 export function ledgerUnavailableReason(result, releaseLike) {
   if (result?.status === 'ok') return null;
   if (result?.status === 'unavailable' && result.reason === 'disabled') {
@@ -21850,6 +22080,7 @@ export function ledgerUnavailableReason(result, releaseLike) {
     .trim()}`;
 }
 
+/** One Ledger API call from the renderer, timed there. */
 async function timedLedgerCall(page, method, request) {
   return page.evaluate(
     async ({ method: name, request: payload }) => {
@@ -21917,6 +22148,7 @@ async function runLedgerPanel({
   );
   if (unavailable !== null) throw new Error(unavailable);
 
+  // The panel, opened to its first page of entries.
   let panel;
   let openStartedAt = 0;
   let operationsReadyMs = null;
@@ -21937,6 +22169,8 @@ async function runLedgerPanel({
     config.responsivenessBudgetMs,
   );
 
+  // The sectioned panel (Phase 06): its Operations rows after opening, and
+  // one operation opened to its tree. A build without sections skips both.
   const sections = page.getByTestId('ledger-panel-sections');
   if ((await sections.count()) > 0) {
     const operationRow = sections.getByTestId('feed-operations-row').first();
@@ -21973,6 +22207,7 @@ async function runLedgerPanel({
     );
   }
 
+  // Searches typed into the panel, through its debounce to painted rows.
   const rows = panel.getByTestId('ledger-entry-row');
   for (const number of fixture.uniqueCases) {
     await recordResponsiveTask(
@@ -22002,6 +22237,8 @@ async function runLedgerPanel({
     config.responsivenessBudgetMs,
   );
 
+  // A production build's guest sign-in may still be landing: wait until the
+  // Feed holds a full first page of the fixture before timing it.
   await expect
     .poll(
       async () => {
@@ -22021,6 +22258,8 @@ async function runLedgerPanel({
     )
     .toBe(LEDGER_PAGE_SIZE);
 
+  // The renderer's own round trips: first page, search and a local commit,
+  // and the Feed's first page across every scope, read past its cache.
   const firstPage = [];
   const search = [];
   const commit = [];
@@ -22128,6 +22367,7 @@ async function runLedgerPanel({
   };
 }
 
+/** One Feed work-list IPC round trip, measured by the renderer that invokes it. */
 async function timedLedgerFeedWork(page) {
   return page.evaluate(async (request) => {
     const startedAt = performance.now();
@@ -22154,6 +22394,8 @@ async function runLedgerFeedOverview({
   await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 30_000 });
   if (releaseLike) {
+    // A production build mints its guest account at launch; wait for that
+    // identity without warming the Feed work-list cache before navigation.
     await expect
       .poll(
         async () =>
@@ -22185,6 +22427,8 @@ async function runLedgerFeedOverview({
         .getByTestId('page-feed')
         .getByTestId('feed-operations-row')
         .first();
+      // A cold baseline-sized Ledger can take minutes; measure it against the
+      // budget rather than abort the scenario.
       await expect(operationsRow).toBeVisible({ timeout: 180_000 });
       await nextPaint(page);
       const firstPaintMs = await page.evaluate(
@@ -22301,6 +22545,16 @@ async function runLedgerDisabledIdle({
   };
 }
 
+/*
+ * `cost-index-first-build` shows a worktree with a week of audit history and
+ * its chat, whose Activity card reads the worktree's cost before any summary
+ * exists, then idles past the cost index's 60-second startup delay
+ * while the composer is typed into. The audit files come from
+ * `cost-index-fixture.mjs`. A build without the cost index runs the same
+ * journey over the same files, so a matched comparison isolates its reading
+ * and indexing.
+ */
+
 function prepareCostIndexFirstBuild(userDataDir, config) {
   seedWorkspace(userDataDir);
   const audit = seedCostIndexAudit({
@@ -22317,6 +22571,11 @@ function prepareCostIndexFirstBuild(userDataDir, config) {
   };
 }
 
+/**
+ * What the cost index recorded, read from its checkpoint after the dwell:
+ * how many audit files it read to the end, and its last refresh. Null when
+ * the build has no cost index or never wrote one.
+ */
 export function costIndexCheckpointSummary(checkpointPath, auditFiles) {
   if (!existsSync(checkpointPath)) return null;
   const checkpoint = JSON.parse(readFileSync(checkpointPath, 'utf8'));
@@ -22381,6 +22640,18 @@ async function runCostIndexFirstBuild({ page, app, config, tasks, fixture }) {
   };
 }
 
+// ── Repeat-task skill suggestions: first-scan backfill (CAN-385) ───────────
+
+/**
+ * `skill-suggestions-backfill`: about 300 recent chats, three of them large,
+ * sit in a worktree the UI never opens. The control phase types into the
+ * foreground composer with the `skillSuggestionsEnabled` preference off, so
+ * no backfill runs. The measured phase turns it on and runs the first-scan
+ * backfill and clustering with the model step stubbed (E2E builds never
+ * schedule scans, so an E2E-only main seam starts them) while the composer is
+ * typed into. Budget: main event-loop delay p99 at most 50 ms and max at most
+ * 100 ms, with typing inside the responsiveness budget of its control.
+ */
 const SKILL_SUGGESTION_BACKFILL_PROBE_KEY =
   '__CANOPY_E2E_RUN_SKILL_SUGGESTION_BACKFILL__';
 const SKILL_SUGGESTION_HISTORY_WORKTREE_ID = 'skill-suggestions-history';
@@ -22408,6 +22679,7 @@ function skillSuggestionHistoryMessages(chatIndex, now, large) {
   const day = 24 * 60 * 60 * 1000;
   const startedAt = now - ((chatIndex % 25) + 1) * day;
   const messages = [];
+  // A row outside the 30-day window is skipped by timestamp.
   messages.push({
     id: `ssb-${chatIndex}-old`,
     role: 'user',
@@ -22515,6 +22787,8 @@ async function runSkillSuggestionsBackfill({
   await app.selectWorktree(WORKTREE_BRANCH);
   await expect(visibleChatPanel(page)).toBeVisible({ timeout: 60_000 });
 
+  // The seeded history is a legacy tabs file; its one-time migration to V2
+  // storage happens here, outside both measured phases.
   await recordTask(
     tasks,
     'migrate_skill_suggestion_history_fixture',
@@ -22530,6 +22804,7 @@ async function runSkillSuggestionsBackfill({
     { chats: fixture.chats },
   );
 
+  // Control: the same seed and build with the preference off, no backfill.
   await setSkillSuggestionsPreference(page, false);
   const controlBursts = 3;
   for (let iteration = 1; iteration <= controlBursts; iteration += 1) {
@@ -22618,6 +22893,10 @@ async function runSkillSuggestionsBackfill({
   };
 }
 
+// ── Startup journeys: J1 milestones, App Advisor opening, v8.compile ────────
+
+// Lab-only Chromium startup trace (`--startup-trace`): V8 compile and cache
+// events of every process for the first seconds after launch.
 const STARTUP_TRACE_CATEGORIES = 'v8,devtools.timeline';
 const STARTUP_TRACE_DURATION_S = 10;
 
@@ -22636,6 +22915,14 @@ function scriptFileName(url) {
   return withoutQuery.slice(withoutQuery.lastIndexOf('/') + 1) || withoutQuery;
 }
 
+/**
+ * V8 compile and code-cache events from a Chromium JSON trace, or the
+ * slices `perfettoTraceEvents` reads from a Perfetto one: per event
+ * name, how many ran and their summed duration, how many were streamed, the
+ * code-cache bytes consumed and produced, rejected caches, and the scripts
+ * that took longest to compile. Whether a launch consumed a code cache is
+ * the P4 question this answers.
+ */
 export function summarizeV8CompileTrace(trace) {
   const events = Array.isArray(trace) ? trace : (trace?.traceEvents ?? []);
   const byName = {};
@@ -22710,6 +22997,13 @@ async function readJsonTraceFile(tracePath, timeoutMs) {
   return JSON.parse(text);
 }
 
+/**
+ * `--warm-launches`: launch a startup scenario's own profile `count` times,
+ * unmeasured and untraced, waiting for the shell and opening App Advisor
+ * each time, so the measured launch that follows is a repeat-state startup.
+ * Chromium writes a script's code cache on its second load and reads it
+ * from the third.
+ */
 async function primeStartupWarmLaunches(count, launchOptions) {
   for (let launch = 0; launch < count; launch += 1) {
     const { electronApp } = await launchCanopy(launchOptions);
@@ -22725,6 +23019,12 @@ async function primeStartupWarmLaunches(count, launchOptions) {
   }
 }
 
+/**
+ * J1 milestones on main's clock (ms since the process started), measured
+ * after the monitored window from the E2E startup marks, renderer navigation
+ * timing, the React hook's first commit, and the harness's composer and
+ * shell observations.
+ */
 export function startupJourneyMilestones({
   includeStartupStages = false,
   launchEpochMs,
@@ -22839,6 +23139,10 @@ async function readStartupClocks(electronApp, page) {
   return { main, renderer };
 }
 
+/**
+ * Times the docked App Advisor workspace from the sidebar click until its
+ * surface is visible and its bootstrap has finished and painted.
+ */
 async function measureAppAdvisorOpening({ electronApp, page, traceDir }) {
   const tracePath = traceDir
     ? path.join(traceDir, 'app-advisor-trace.pftrace')
@@ -22924,6 +23228,7 @@ async function measureAppAdvisorOpening({ electronApp, page, traceDir }) {
         await contentTracing.stopRecording(destination);
       }, tracePath);
       tracingActive = false;
+      // Electron 45+ contentTracing writes Perfetto protobuf, not JSON.
       v8Compile = summarizeV8CompileTrace(
         perfettoTraceEvents(readFileSync(tracePath)),
       );
@@ -22944,6 +23249,12 @@ async function measureAppAdvisorOpening({ electronApp, page, traceDir }) {
   }
 }
 
+/**
+ * The startup journey measured after the monitored window closes, so neither
+ * the App Advisor window nor the reads move the window's timings or counts.
+ * A failure is recorded rather than thrown: these are additive milestones on
+ * scenarios whose other results still stand.
+ */
 async function measureStartupJourney({
   electronApp,
   page,
@@ -23007,6 +23318,10 @@ async function measureStartupJourney({
   return { journey, timings };
 }
 
+/**
+ * Final bytes of every file under a directory, or null when it is absent.
+ * For append-only logs this approximates the bytes written to them.
+ */
 export function directoryFileBytes(directory) {
   if (!existsSync(directory)) return null;
   let total = 0;
@@ -23017,11 +23332,20 @@ export function directoryFileBytes(directory) {
     if (!entry.isFile()) continue;
     try {
       total += statSync(path.join(entry.parentPath, entry.name)).size;
-    } catch {}
+    } catch {
+      // A file removed while listing adds nothing.
+    }
   }
   return total;
 }
 
+/**
+ * P0 test-plan accuracy check, advisory: the chat-storage bytes main says it
+ * wrote against the OS per-process write counter for main, and which file
+ * classes dominate those writes (the field pattern is journal and index
+ * bytes). `observabilityFileBytes`, the final size of the run's
+ * `agent-observability/` tree, estimates main's other large appender.
+ */
 export function diskAccuracyCheck(work, { observabilityFileBytes } = {}) {
   const chatStorage = work?.chatStorage;
   const osMainWrittenBytes = work?.disk?.['main.writtenBytes'];
@@ -23084,6 +23408,16 @@ export function diskAccuracyCheck(work, { observabilityFileBytes } = {}) {
   };
 }
 
+/**
+ * What a benchmark scenario collects besides its timings. Every benchmark
+ * scenario samples the app counters, the per-process disk bytes, and frame
+ * budgets through the same generic plumbing; only the hidden browser-profile
+ * study keeps its exact footprint. `ipcBytes` is the one exception to the
+ * generic plumbing: estimating main → renderer payload bytes serializes every
+ * send a second time, so it would add main-process CPU and transient memory to
+ * every timed metric. Only the counters profile, which judges counts in a
+ * single run and never compares timings, pays for it.
+ */
 export function scenarioWorkCollection(_name, options = {}) {
   const study = Boolean(options.studyWindowMode || options.studyViewportPreset);
   return {
@@ -23099,13 +23433,22 @@ const CLAUDE_GRAPH_ORIENTATION_MARKER = 'Canopy-CCLAUDEGRAPHORIENT';
 const CLAUDE_GRAPH_ORIENTATION_CHAT_ID = 'claude-graph-orientation-chat';
 const CLAUDE_GRAPH_STEERING_DENIAL = 'A code graph exists for this worktree';
 const CLAUDE_GRAPH_ARTIFACT_PATH = 'test-results/claude-graph-run.log';
+// Outside an artifact directory, so steering stats the literal `.log` target.
 const CLAUDE_GRAPH_ARTIFACT_FILE_PATH = 'claude-graph-notes.log';
+// A dot-less directory searched through a `.log` selector, so steering stats
+// it to confirm the selector filters what the search reads.
 const CLAUDE_GRAPH_ARTIFACT_SELECTOR_DIR = 'claude-graph-logs';
 
 function claudeGraphTurnText(tag) {
   return `Turn ${tag} finished.`;
 }
 
+/**
+ * The scripted turns, in order. Each source-search step issues the profile's
+ * shell searches in one assistant message, so every call crosses the Claude
+ * PreToolUse hook; graph calls cross PostToolUse. The bundled Claude CLI has
+ * no Grep tool, so searches run through Bash as agents run them.
+ */
 export function claudeGraphOrientationTurns(config) {
   const sourceSearches = {
     toolCalls: Array.from(
@@ -23170,6 +23513,8 @@ export function claudeGraphOrientationTurns(config) {
     ],
   });
   return [
+    // Unmeasured: a new worktree's first message triggers the automatic
+    // branch rename, which moves HEAD's ref and would end the orientation.
     turn('settle', 'settle_branch_turn', []),
     turn('fresh', 'fresh_source_search_turn', [sourceSearches]),
     turn('artifact', 'artifact_search_turn', [artifactSearch]),
@@ -23199,6 +23544,7 @@ export function claudeGraphOrientationTurns(config) {
 
 async function prepareClaudeGraphOrientation(userDataDir, config, options) {
   const seed = seedWorkspace(userDataDir);
+  // Post-turn suggestions carry the chat's marker but are outside its script.
   seedPromptSuggestionsOff(userDataDir);
   const worktreePath = seed.workspaces[0]?.worktreePath;
   if (!worktreePath) {
@@ -23236,7 +23582,11 @@ async function prepareClaudeGraphOrientation(userDataDir, config, options) {
       {
         id: CLAUDE_GRAPH_ORIENTATION_CHAT_ID,
         title: 'Claude Graph Orientation',
+        // Steering denies by policy; it must not wait on an approval prompt.
         approvalMode: 'full-access',
+        // A production bundle resolves an unpinned tab through its default
+        // model lanes (an AI Credits Codex model here); pin native Claude so
+        // the run measures the Claude hooks.
         ...(options?.releaseLike === true
           ? {
               model: 'opus[1m]',
@@ -23281,6 +23631,10 @@ function claudeGraphFileIdentity(dbPath) {
   return `${describe(dbPath)}/${describe(`${dbPath}-wal`)}`;
 }
 
+/**
+ * The non-build write is a valid fixture only when it changed graph.db or its
+ * WAL, which triggers the changed-graph probe, and left `last_build_at` equal.
+ */
 export function assertNonBuildGraphWrite({ before, after, rowsChanged }) {
   if (rowsChanged < 1) {
     throw new Error('The non-build graph write changed no metadata row');
@@ -23300,6 +23654,10 @@ export function assertNonBuildGraphWrite({ before, after, rowsChanged }) {
   }
 }
 
+/**
+ * A write that changes graph.db and its WAL without a build, as deferred
+ * derived analysis or a checkpoint does; `last_build_at` is unchanged.
+ */
 export function writeClaudeGraphNonBuildChange(dbPath) {
   const observe = () => ({
     identity: claudeGraphFileIdentity(dbPath),
@@ -23310,6 +23668,7 @@ export function writeClaudeGraphNonBuildChange(dbPath) {
   let rowsChanged = 0;
   try {
     database.exec('PRAGMA busy_timeout = 10000');
+    // SQLite skips rewriting identical cell content, so the value must change.
     rowsChanged = Number(
       database
         .prepare(
@@ -23335,6 +23694,11 @@ function scriptedSearchCount(entry) {
   );
 }
 
+/**
+ * Every scripted turn must record exactly its scripted searches: a missing,
+ * partial or duplicated result makes the sample invalid, whatever the
+ * allow/deny outcome.
+ */
 export function claudeGraphSearchResultCountErrors(turns, outcomes) {
   const errors = [];
   const scripted = new Set(turns.map((entry) => entry.tag));
@@ -23353,6 +23717,10 @@ export function claudeGraphSearchResultCountErrors(turns, outcomes) {
   return errors;
 }
 
+/**
+ * Expected Grep outcomes for a build with chat-scoped orientation. Kept out
+ * of the run itself: a baseline without it denies later turns by design.
+ */
 export function claudeGraphOrientationViolations(turns, outcomes) {
   const expectedKind = (tag) =>
     tag === 'fresh' || tag === 'rebuilt' ? 'denied' : 'allowed';
@@ -23370,6 +23738,10 @@ export function claudeGraphOrientationViolations(turns, outcomes) {
   return violations;
 }
 
+/**
+ * Production rejects the E2E-only performance scheduler IPC, so release-like
+ * runs build through the manual Code Graph build IPC the UI uses.
+ */
 async function buildClaudeGraphThroughManualIpc(page, fixture) {
   const result = await page.evaluate(
     ({ workspaceId, worktreeId }) =>
@@ -23465,6 +23837,8 @@ async function readClaudeGraphTranscript(page) {
         return transcriptPage;
       };
       const stickyHumanId = tab.transcriptWindow.latestHumanMessage?.id;
+      // loadTabs prepends a sticky prompt without a chronological ordinal.
+      // Recover it from history instead; all other rows must have ordinals.
       let overview = {
         ...tab.transcriptWindow,
         messages: tab.messages.filter(
@@ -23475,6 +23849,7 @@ async function readClaudeGraphTranscript(page) {
       };
       while (true) {
         mergeRows(overview);
+        // Completed turns retain a frame and tail, not every tool-use row.
         for (const turn of overview.turns ?? []) {
           let before = turn.before;
           while (before !== undefined) {
@@ -23516,6 +23891,7 @@ async function readClaudeGraphTranscript(page) {
       chatId: CLAUDE_GRAPH_ORIENTATION_CHAT_ID,
     },
   );
+  // Raw evidence: every block's kind and tool, with a short excerpt.
   const transcript = messages.map((message) => ({
     role: message.role,
     blocks: (message.blocks ?? []).map((block) => ({
@@ -23549,6 +23925,10 @@ function readWorktreeHeadRef(worktreePath) {
   return gitOutput(['symbolic-ref', '-q', 'HEAD'], worktreePath);
 }
 
+/**
+ * Waits for the automatic first-message branch rename so it lands before the
+ * measured turns; a build without the rename continues after the timeout.
+ */
 async function waitForClaudeGraphBranchRename(fixture) {
   const before = fixture.initialHeadRef;
   const after = await waitUntil(
@@ -23596,7 +23976,14 @@ async function runClaudeGraphOrientationTurn(page, panel, entry) {
   }
 }
 
+/**
+ * Search outcomes per scripted turn from the persisted transcript: allowed,
+ * denied by graph-first steering, or failed for another reason. Results are
+ * paired with their Bash calls by tool-use id.
+ */
 export function classifyClaudeGraphSearchOutcomes(messages) {
+  // Mock tool-use ids repeat across turns, so pair in transcript order. A
+  // repeated result for the same call is counted, so duplicates surface.
   const toolNameById = new Map();
   const outcomes = {};
   let tag = null;
@@ -23629,6 +24016,10 @@ export function classifyClaudeGraphSearchOutcomes(messages) {
   return outcomes;
 }
 
+/**
+ * Mock requests attributed to the measured chat, per turn, and helper
+ * requests that carried the chat's marker, counted apart.
+ */
 async function claudeGraphMockActivity() {
   const { activity = {} } = await getScenarioActivity(
     PERFORMANCE_MOCK_BASE_URL,
@@ -23645,6 +24036,10 @@ async function claudeGraphMockActivity() {
   return { chatRequestsByTurn, helperRequests };
 }
 
+/**
+ * Every scripted step is one chat request; a missing or extra request means
+ * the measured chat did not run the script alone.
+ */
 export function claudeGraphChatRequestErrors(turns, chatRequestsByTurn) {
   const errors = [];
   const scripted = new Set(turns.map((entry) => entry.tag));
@@ -23660,6 +24055,7 @@ export function claudeGraphChatRequestErrors(turns, chatRequestsByTurn) {
   return errors;
 }
 
+/** A release-like sample must name exactly one loaded main entry. */
 export function assertClaudeGraphMainEntry(mainEntryModules) {
   const entries = Array.isArray(mainEntryModules) ? mainEntryModules : [];
   if (
@@ -23679,6 +24075,8 @@ async function runClaudeGraphOrientation({
   tasks,
   fixture,
 }) {
+  // Release-like runs record whether Electron loaded the bytecode main entry
+  // or fell back to `_index.js`.
   const mainEntryModules = fixture.releaseLike
     ? await electronApp
         .evaluate(() =>
@@ -23746,6 +24144,8 @@ async function checkClaudeGraphOrientation({ page, counters, tasks, fixture }) {
       `Claude graph orientation chat requests did not match the script (${requestErrors.join('; ')}); activity: ${JSON.stringify(mockActivity)}`,
     );
   }
+  // Allow/deny outcomes are evidence, not assertions: the develop baseline
+  // gates every later turn by design.
   tasks.extraWork.claudeGraphOrientation = Object.fromEntries(
     Object.entries(outcomes).flatMap(([tag, outcome]) =>
       Object.entries(outcome).map(([kind, count]) => [`${tag}.${kind}`, count]),
@@ -23772,6 +24172,9 @@ const W5_STORE = w5StoreScenarios({
   waitUntil,
 });
 
+// Scenarios that sample the POSIX native process tree (two `ps` runs per
+// resource sample) so CAN-9870 baselines report the Electron shell and the B2
+// host separately for startup, loaded, and idle footprints.
 const NATIVE_TREE_SCENARIOS = new Set([
   'archive-responsiveness',
   'startup-settle',
@@ -23782,6 +24185,8 @@ const NATIVE_TREE_SCENARIOS = new Set([
 
 const SCENARIOS = {
   'sidebar-reorder': { prepare: prepareSidebarReorder, run: runSidebarReorder },
+  // CAN-8231: publish timing and main-thread blocking, with and without a
+  // poster capture, against a local hosted-service fake.
   'shared-artifact-publish': {
     prepare: (userDataDir, config, options) =>
       prepareSharedArtifactPublish(userDataDir, config, {
@@ -23812,10 +24217,8 @@ const SCENARIOS = {
     measureQuit: true,
   },
   'startup-realistic': {
-    prepare: prepareRealisticStartupScenario,
+    prepare: prepareRealisticStartup,
     run: runRealisticStartup,
-    verifyAfterMeasurement: verifyRealisticStartupMcpOAuth,
-    cleanup: cleanupMcpOAuthPerfFixture,
     monitorFromDomContentLoaded: true,
     startupJourney: true,
   },
@@ -23964,29 +24367,10 @@ const SCENARIOS = {
     prepare: preparePlanOpen,
     run: runPlanOpen,
   },
-  chats: {
-    prepare: prepareChats,
-    run: runChatsScenario,
-    workloadVersionFor: chatsWorkloadVersion,
-    verifyAfterMeasurement: verifyChatsDeviceMcp,
-    verifyAfterPaintTimeout: verifyChatsDeviceMcp,
-    cleanup: async (fixture) => {
-      try {
-        await fixture?.deviceMcp?.close();
-      } finally {
-        await cleanupMcpOAuthPerfFixture(fixture);
-      }
-    },
-  },
+  chats: { prepare: prepareChats, run: runChats },
   'chat-stream-typing': {
     prepare: prepareChatStreamTyping,
     run: runChatStreamTyping,
-    workloadVersionFor: chatStreamTypingWorkloadVersion,
-    verifyAfterMeasurement: verifyChatStreamTypingDeviceMcp,
-    verifyAfterPaintTimeout: verifyChatStreamTypingDeviceMcp,
-    cleanup: async (fixture) => {
-      await fixture?.deviceMcp?.close();
-    },
   },
   'paired-chat-stream-typing': {
     prepare: preparePairedChatStreamTyping,
@@ -24008,15 +24392,7 @@ const SCENARIOS = {
   'multi-chat-streaming': {
     prepare: (userDataDir, config) =>
       prepareMultiChatStreaming(userDataDir, config, { sequential: false }),
-    workloadVersion: MULTI_CHAT_STREAMING_WORKLOAD_VERSION,
-    watchMemory: watchProcessGroupMemory,
-    run: streamMultipleChats,
-    verifyAfterMeasurement: verifyMultiChatDelivery,
-    verifyAfterPaintTimeout() {
-      throw new Error(
-        'A paint timeout interrupted streaming before delivery could be verified',
-      );
-    },
+    run: runMultiChatStreaming,
     launchEnv: (fixture) => fixture.launchEnv,
     diskAccuracy: true,
   },
@@ -24186,11 +24562,13 @@ const SCENARIOS = {
     afterMeasurement: captureLabTranscriptDiagnostics,
     headlessOnly: true,
   },
+  // The probe and the fixture check (a first list) run before the window.
   'owned-automations-list': {
     prepare: prepareOwnedAutomations,
     beforeCapture: setupOwnedAutomations,
     run: runOwnedAutomations,
   },
+  // The probe and the fixture check (a first list and get) run before the window.
   'pipeline-definitions': {
     prepare: preparePipelineDefinitions,
     beforeCapture: setupPipelineDefinitions,
@@ -24205,11 +24583,13 @@ const SCENARIOS = {
     run: (context) => runCodeReviewRegistryCleanup(context, { trace: true }),
   },
   ...attachmentsScenarios({ recordTask, recordFrameWindow, openMainPage }),
+  // CAN-4224: the Designer's Tree and List views over a 4,000-step workflow.
   ...workflowDesignerScenarios({
     recordTask,
     recordFrameWindow,
     openPipelinesPage,
   }),
+  // CAN-8249: turn cards' per-file share state lookups with sharing on.
   ...turnCardsSharingScenarios({
     recordTask,
     recordFrameWindow,
@@ -24220,11 +24600,14 @@ const SCENARIOS = {
     worktreeStorageKey: WORKTREE_BRANCH,
     worktreeBranch: WORKTREE_BRANCH,
   }),
+  // CAN-5532 W5 store arms; run them with `--w5-store` or `--w5-store-arms`.
   'w5-store-startup': {
     prepare: W5_STORE.prepare,
     run: W5_STORE.runStartup,
     monitorFromDomContentLoaded: true,
   },
+  // Renderer reloads would end the monitor's renderer sampling, so they run
+  // and are timed before the measured window, which holds the IPC reloads.
   'w5-store-reload': {
     prepare: W5_STORE.prepare,
     beforeCapture: W5_STORE.reloadSidebar,
@@ -24236,6 +24619,16 @@ const SCENARIOS = {
   },
 };
 
+/**
+ * `code-graph-agent-reads` (CAN-7519): the graph-orientation journey with one
+ * source search per turn, so every model step carries a single tool call. Each
+ * turn still crosses the PreToolUse steering hook on its first search (the
+ * language check) and the orient turns call GetCodeGraphContext (the status
+ * read), while a step that asks for several tools at once never occurs. The
+ * journey's own keys are scoped to `claude-graph-orientation`, so this scenario
+ * maps its scoped keys onto them. The shared prepare turns prompt suggestions
+ * off for both scenarios and both sides of a pair.
+ */
 SCENARIOS['code-graph-agent-reads'] = {
   ...SCENARIOS['claude-graph-orientation'],
   prepare: (userDataDir, config, options) =>
@@ -24253,7 +24646,26 @@ SCENARIOS['code-graph-agent-reads'] = {
 };
 
 function seedPromptSuggestionsOff(userDataDir) {
-  mergeSeededPreferences(userDataDir, { promptSuggestionsEnabled: false });
+  const preferencesPath = path.join(userDataDir, 'preferences.json');
+  const stored = existsSync(preferencesPath)
+    ? JSON.parse(readFileSync(preferencesPath, 'utf8'))
+    : { version: 1, preferences: {} };
+  writeFileSync(
+    preferencesPath,
+    JSON.stringify(
+      {
+        ...stored,
+        version: stored.version ?? 1,
+        preferences: {
+          ...(stored.preferences ?? {}),
+          promptSuggestionsEnabled: false,
+        },
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
 }
 
 export function scenarioHasAfterMeasurement(name) {
@@ -24280,17 +24692,22 @@ const RELEASE_LIKE_E2E_PROVIDER_SCENARIOS = new Set([
   'lab-transcript-checkpoint',
   'many-chat-residency',
   'worktree-concurrency',
-  'linear-reference-transcripts',
 ]);
 
+// Production builds have no E2E chat-event ingress to commit seeded events.
 const RELEASE_LIKE_E2E_INGRESS_SCENARIOS = new Set(['chat-search-indexing']);
 
+// The production build never enables the Code Graph performance scheduler or
+// its build-scheduling IPC.
 const RELEASE_LIKE_E2E_SCHEDULER_SCENARIOS = new Set([
   'code-graph-new-worktree',
   'code-graph-small-edit',
   'code-graph-background-concurrency',
 ]);
 
+// The Ledger-off switch, the storage-worker probe, the skill suggestion
+// backfill seam, and the W5 store arms, marks and counters query exist only
+// in E2E builds.
 const RELEASE_LIKE_E2E_HOOK_SCENARIOS = new Set([
   'ledger-disabled-idle',
   'skill-suggestions-backfill',
@@ -24325,6 +24742,12 @@ export function assertReleaseLikeScenarioSupported(name, releaseLike) {
   }
 }
 
+/**
+ * A hidden native window on Windows draws about once a second, which pins
+ * frame and key-to-paint timings near 1 s and 2 s. Hidden Windows runs render
+ * offscreen, as hidden Linux automation always does. Headed runs and the
+ * native-window studies keep their native window.
+ */
 export function performanceWindowEnv(options, platform = process.platform) {
   return platform === 'win32' &&
     options.showWindow === false &&
@@ -24335,6 +24758,8 @@ export function performanceWindowEnv(options, platform = process.platform) {
 }
 
 function performanceNativeProfileDir(userDataDir) {
+  // Linux's launch guard requires Chromium state below the fixture root.
+  // App metadata remains in userDataDir through CANOPY_DATA_DIR.
   return process.platform === 'linux'
     ? path.join(userDataDir, 'electron-profile')
     : userDataDir;
@@ -24345,6 +24770,8 @@ export function performanceElectronArgs(
   userDataDir,
   diagnosticArgs = [],
 ) {
+  // Production takes its single-instance lock before ready. CANOPY_DATA_DIR
+  // isolates app metadata, but cannot redirect Chromium storage or that lock.
   return [
     ...(releaseLike
       ? [`--user-data-dir=${performanceNativeProfileDir(userDataDir)}`]
@@ -24358,14 +24785,24 @@ export function assertReleaseLikeRootSupported(releaseLike, releaseLikeRoot) {
   throw new Error('A release-like root requires release-like mode');
 }
 
+// The production main bundle keeps names (`esbuild.keepNames`), so its
+// build-time fold of `getBuildTimeBaseUrl` is a named function returning one
+// literal: `function x(){return"<origin>"}h(x,"getBuildTimeBaseUrl")`. Match
+// only that shape; other loopback literals in the bundle are unrelated.
 const BUILD_TIME_CLOUD_ORIGIN_PATTERN =
   /function ([\w$]+)\(\)\{return"([^"\\]*)"\}[\w$]+\(\1,"getBuildTimeBaseUrl"\)/g;
 
+/** Trim, then drop one trailing `/`, as `normalizeCanopyCloudBaseUrl` does. */
 function normalizeCloudOrigin(value) {
   const trimmed = String(value).trim();
   return trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed;
 }
 
+/**
+ * The cloud origin a production main bundle was built with, read from its
+ * folded `getBuildTimeBaseUrl`. Throws when the shape is missing, ambiguous,
+ * empty, or not an http(s) URL; never guesses from other literals.
+ */
 export function extractReleaseLikeCloudOrigin(mainEntrySource) {
   const values = new Set(
     Array.from(
@@ -24402,6 +24839,11 @@ export function extractReleaseLikeCloudOrigin(mainEntrySource) {
   return origin;
 }
 
+/**
+ * Release-like runs serve the cloud account and AI Credits gateway from the
+ * performance mock, and a production bundle ignores runtime origin
+ * overrides. Refuse a bundle built for another origin before any launch.
+ */
 export function assertReleaseLikeCloudOrigin(rootPath, mockBaseUrl) {
   const outDir = path.join(rootPath, 'out');
   const mainEntryPath = path.join(outDir, 'main', '_index.js');
@@ -24434,6 +24876,12 @@ export function assertE2eRootSupported(releaseLike, e2eRoot) {
   throw new Error('An E2E root cannot be used in release-like mode');
 }
 
+/**
+ * The checkout whose bundle a scenario launches, as `launchCanopy`'s
+ * `rootPath`: the release-like root for production bundles, the E2E root
+ * otherwise. Either way the launched app runs in that checkout, with that
+ * checkout as its working directory. Undefined selects this checkout.
+ */
 export function measuredBuildRootOption(options) {
   return (
     (options.releaseLike ? options.releaseLikeRoot : options.e2eRoot) ||
@@ -24441,30 +24889,9 @@ export function measuredBuildRootOption(options) {
   );
 }
 
-export function scenarioLaunchOptions(
-  options,
-  { userDataDir, showWindow, env },
-) {
-  return {
-    userDataDir,
-    buildKind: options.releaseLike ? 'production' : undefined,
-    rootPath: measuredBuildRootOption(options),
-    viewportSize: options.studyViewportPreset ? options.viewport : VIEWPORT,
-    showWindow,
-    env: Object.keys(env).length > 0 ? env : undefined,
-    disableCodexPlugins: CODEX_PLUGINS_DISABLED,
-  };
-}
-
-export function codexPluginStartupSyncError(userDataDir) {
-  if (!isolatedCodexPluginStartupSyncStarted(userDataDir)) return null;
-  return new Error(
-    'A Codex app-server entered its curated plugin sync (the path to git ls-remote https://github.com/openai/plugins.git): .tmp/plugins.sync.lock exists in the launch-local CODEX_HOME. Performance runs must keep Codex plugins off (CAN-7010)',
-  );
-}
-
 export { performanceDataRootParent };
 
+/** Whether a scenario times the app's quit after its measured window. */
 export function scenarioMeasuresQuit(name) {
   return SCENARIOS[name]?.measureQuit === true;
 }
@@ -24475,21 +24902,15 @@ export function runPerformanceScenario(name, config, options = {}) {
   );
 }
 
+/**
+ * Where a launch's retained crash dumps go: the run's per-sample diagnostics
+ * directory, or a diagnostic replay's own output directory.
+ */
 function crashDumpOutputDir(options) {
   if (options.crashDumpOutputDir) return options.crashDumpOutputDir;
   return options.diagnosticOutputDir
     ? path.join(options.diagnosticOutputDir, 'crash-dumps')
     : null;
-}
-
-async function paintTimeoutVerificationError(definition, args) {
-  if (!definition.verifyAfterPaintTimeout) return null;
-  try {
-    await definition.verifyAfterPaintTimeout(args);
-    return null;
-  } catch (error) {
-    return error instanceof Error ? error : new Error(String(error));
-  }
 }
 
 async function runPerformanceScenarioAttempt(
@@ -24534,7 +24955,6 @@ async function runPerformanceScenarioAttempt(
     mkdtempSync(path.join(dataRoot, `canopy-perf-${name}-`));
   let templateCache;
   let sampleRemoved = false;
-  let failedLaunchTeardownConfirmed = false;
   const unwatchExit = delegationHistory
     ? watchDelegationHistoryExit(
         () => [
@@ -24556,6 +24976,9 @@ async function runPerformanceScenarioAttempt(
     ? createLaunchWallClock()
     : undefined;
   const tasks = [];
+  // Side channels a scenario fills while it runs: the streamed-reply windows
+  // of the frame-budget report, journey and phase timings, and work counts it
+  // reads itself (such as code-graph build counts).
   Object.defineProperty(tasks, 'streamedReplies', { value: [] });
   Object.defineProperty(tasks, 'frameWindows', { value: [] });
   Object.defineProperty(tasks, 'timings', { value: {} });
@@ -24564,8 +24987,6 @@ async function runPerformanceScenarioAttempt(
   const launchObserver = createPerformanceLaunchObserver();
   let rendererCrashes;
   let monitoring;
-  let memory;
-  let counters;
   let diagnosticCapture;
   let renderReader;
   let gitAttributionCapture;
@@ -24575,6 +24996,8 @@ async function runPerformanceScenarioAttempt(
   let diskIo = null;
   let fixture;
   let launchCapture;
+  // `--remote-control` (CAN-7852), either role: set up between the shell and
+  // the measured window, verified after it, torn down before the app closes.
   let remoteControl = null;
   let remoteControlEvidence;
 
@@ -24613,6 +25036,8 @@ async function runPerformanceScenarioAttempt(
         chatTurn: definition.remoteControlChatTurn?.(config) ?? null,
       });
     }
+    // `--renderer-code-cache-scheme`: launchCanopy seeds the Experiments
+    // preference from its local env switch before every launch.
     const diagnosticLaunch = options.diagnosticOutputDir
       ? await prepareDiagnosticLaunch(options.diagnosticOutputDir)
       : null;
@@ -24621,6 +25046,10 @@ async function runPerformanceScenarioAttempt(
       : null;
     const clientFeatureFlags = scenarioClientFeatureFlags(name);
     const launchEnv = {
+      // Every install runs the Home/sidebar onboarding suggestions module.
+      // `launchCanopy` holds it back by default for UI specs; benchmarks
+      // measure what users get, so keep it live unless the caller pins the
+      // variable (e.g. `hidden` for a matched module-off comparison).
       CANOPY_E2E_ONBOARDING_SUGGESTIONS:
         process.env.CANOPY_E2E_ONBOARDING_SUGGESTIONS ?? '',
       CANOPY_E2E_MOCK_BASE_URL: PERFORMANCE_MOCK_BASE_URL,
@@ -24671,11 +25100,9 @@ async function runPerformanceScenarioAttempt(
         ? { [RENDERER_CODE_CACHE_SCHEME_ENV]: '1' }
         : {}),
       ...w5StoreLaunchEnv(options.w5Store),
-      ...(needsStagedDaemon([name], options.releaseLike)
-        ? stagedDaemonLaunchEnv(measuredBuildRootOption(options))
-        : {}),
       ...(definition.launchEnv?.(fixture, config) ?? {}),
     };
+    // Lab-only startup trace of V8 compile events (`--startup-trace`).
     const startupTracePath =
       definition.startupJourney && config.startupTraceMode === 'v8-compile'
         ? path.join(userDataDir, 'startup-trace.json')
@@ -24685,43 +25112,44 @@ async function runPerformanceScenarioAttempt(
       ...(startupTracePath ? startupTraceElectronArgs(startupTracePath) : []),
       ...(remoteControl ? REMOTE_CONTROL_ELECTRON_ARGS : []),
     ];
+    // Per-process disk bytes for the whole app tree; the hidden browser-profile
+    // study keeps its exact footprint. The reader, a native helper build on
+    // macOS, is created before launch, so a cold helper cache never delays the
+    // app or lands inside a measured window.
     const diskIoReader = collection.diskBytes
       ? await createDiskIoReader()
       : null;
-    const sharedLaunchOptions = scenarioLaunchOptions(options, {
-      userDataDir,
-      showWindow: scenarioShowWindow,
-      env: launchEnv,
-    });
-    if (fixture?.mcpOAuth) {
-      await primeMcpOAuthPerfLaunch(fixture.mcpOAuth, {
-        ...sharedLaunchOptions,
-        electronArgs: performanceElectronArgs(options.releaseLike, userDataDir),
-      });
-    }
+    // `--warm-launches`: unmeasured launches of this same profile first, so
+    // the measured launch starts in repeat state (storage already migrated,
+    // V8 code cache written for the scheme).
     const warmLaunches =
       definition.startupJourney && Number.isInteger(config.startupWarmLaunches)
         ? config.startupWarmLaunches
         : 0;
-    await primeStartupWarmLaunches(warmLaunches, sharedLaunchOptions);
-    if (fixture?.mcpOAuth) seedMcpOAuthPerfFiles(fixture.mcpOAuth);
+    await primeStartupWarmLaunches(warmLaunches, {
+      userDataDir,
+      buildKind: options.releaseLike ? 'production' : undefined,
+      rootPath: measuredBuildRootOption(options),
+      viewportSize: options.studyViewportPreset ? options.viewport : VIEWPORT,
+      showWindow: scenarioShowWindow,
+      env: Object.keys(launchEnv).length > 0 ? launchEnv : undefined,
+    });
     const launchStartedAt = performance.now();
     const launchEpochMs = performance.timeOrigin + launchStartedAt;
     launchWallClock?.start(launchStartedAt);
     const launched = await launchCanopy({
-      ...sharedLaunchOptions,
-      boundaryRecord(stage, details) {
-        if (stage === 'failed-launch-teardown-confirmed') {
-          failedLaunchTeardownConfirmed = true;
-        } else {
-          launchObserver.record(stage, details);
-        }
-      },
+      userDataDir,
+      boundaryRecord: launchObserver.record,
+      buildKind: options.releaseLike ? 'production' : undefined,
+      rootPath: measuredBuildRootOption(options),
+      viewportSize: options.studyViewportPreset ? options.viewport : VIEWPORT,
+      showWindow: scenarioShowWindow,
       electronArgs: performanceElectronArgs(
         options.releaseLike,
         userDataDir,
         electronArgs,
       ),
+      env: Object.keys(launchEnv).length > 0 ? launchEnv : undefined,
       ...(delegationHistory && {
         requirePosixTeardown: true,
         rendererInitScript: performanceRendererInitScript(
@@ -24744,6 +25172,8 @@ async function runPerformanceScenarioAttempt(
     });
     electronApp = launched.electronApp;
     rendererCrashes = await observeRendererCrashes(electronApp);
+    // Electron main's own PID: Playwright's child process is the process-tree
+    // supervisor, so attribution reads it from main to classify launchers.
     if (gitAttributionCapture) {
       gitAttributionMainPid = await electronApp
         .evaluate(() => process.pid)
@@ -24842,6 +25272,8 @@ async function runPerformanceScenarioAttempt(
             }, label),
         });
       }
+      // The disk window's baseline is read at the window boundary, just before
+      // the monitor opens its own window.
       if (diskIoReader) {
         const prepared = await prepareAppDiskIoSampler(electronApp, {
           reader: diskIoReader,
@@ -24888,6 +25320,7 @@ async function runPerformanceScenarioAttempt(
         await app.waitForShell({ timeout: 60_000 });
         shellReadyMs = performance.now() - launchStartedAt;
       };
+      let counters;
       if (definition.monitorFromDomContentLoaded) {
         await tasks.traceMark?.('workload:start')?.catch(() => undefined);
         [counters] = await Promise.all([
@@ -24918,27 +25351,26 @@ async function runPerformanceScenarioAttempt(
           electronApp,
           config,
           fixture,
+          // Tasks timed here are kept; no window samples bracket them.
           tasks,
           launchStartedAt,
         });
         if (definition.beforeCapture) measuredStartedAt = performance.now();
         await startCapture();
+        // The Remote Control window opens once the monitor is running.
         if (remoteControl) await markRemoteControlCaptureStart(remoteControl);
         await tasks.traceMark?.('workload:start')?.catch(() => undefined);
-        memory = definition.watchMemory?.(path.basename(userDataDir));
         counters = await definition.run({
           page,
           app,
           electronApp,
           config,
-          profile: options.profile,
           tasks,
           fixture,
           launchStartedAt,
           releaseLike: options.releaseLike,
           remoteControl,
         });
-        memory?.cancel();
       }
       if (
         [
@@ -24962,6 +25394,11 @@ async function runPerformanceScenarioAttempt(
         assertHeadlessWindowEvidence(windowEvidence);
       } else if (options.studyViewportPreset)
         foreground.atEnd = await measuredWindowState(electronApp, page);
+      // Start the closing disk read at the boundary in parallel with monitor
+      // stop, then await both before post-capture checks can issue any I/O.
+      // One cutoff for everything: the Remote Control window's end is taken
+      // as the monitor and disk sampler start stopping, and its evidence is
+      // gathered while they stop, not before.
       let remoteControlClosingError = null;
       const remoteControlClosing = remoteControl
         ? markRemoteControlCaptureEnd(remoteControl).catch((error) => {
@@ -24973,9 +25410,17 @@ async function runPerformanceScenarioAttempt(
       monitoring = await monitor.stop();
       const disk = await diskClosing;
       await remoteControlClosing;
+      // Reported once the collectors have stopped, through the sample's
+      // normal error path, so teardown still runs.
       if (remoteControlClosingError) throw remoteControlClosingError;
+      // Every hold must have stayed connected through the measured window;
+      // a throw fails the sample like one from `run`.
       if (remoteControl)
         remoteControlEvidence = await verifyRemoteControlCapture(remoteControl);
+      // Heavy checks (heap snapshots, transcript paging) stay outside capture;
+      // a throw fails the scenario like one from `run`.
+      // Graph verification still counts in wall_ms, like projects-retention's
+      // heap check, preserving the timing boundary for stored baselines.
       await definition.afterCapture?.({
         page,
         counters,
@@ -24999,14 +25444,12 @@ async function runPerformanceScenarioAttempt(
         livenessThresholds,
         tasks,
       );
+      // The scenario's own wall time; the startup journey below runs after
+      // the measured window and reports its own duration.
       const durationMs =
         launchWallTime?.durationMs ?? performance.now() - measuredStartedAt;
       if (launchWallTime)
         counters.fixturePrepareMs = launchWallTime.fixturePrepareMs;
-      if (memory) {
-        counters.processMemory = await memory.finish();
-        memory = undefined;
-      }
       if (definition.verifyAfterMeasurement)
         await definition.verifyAfterMeasurement({ page, counters, fixture });
       const labCapture = await runOptInAfterMeasurementHook(
@@ -25039,18 +25482,17 @@ async function runPerformanceScenarioAttempt(
           traceDir: startupTracePath ? userDataDir : null,
           warmLaunches,
         });
+        // Kept out of `timings`, and so out of the flat metrics: a new timing
+        // key would make every earlier startup baseline incomparable.
         startupJourney = {
           ...measured.journey,
           timings: measured.timings,
           durationMs: performance.now() - journeyStartedAt,
         };
       }
-      const syncError = codexPluginStartupSyncError(userDataDir);
-      if (syncError) throw syncError;
       const record = {
         name,
         status: performanceScenarioStatus(counters, responsiveness),
-        error: deliveryError(counters?.delivery),
         durationMs,
         launch: {
           firstWindowMs,
@@ -25071,6 +25513,8 @@ async function runPerformanceScenarioAttempt(
         tasks,
         counters,
         work,
+        // The flags this launch pinned over the suite's defaults, so each arm
+        // of a flag comparison records the flag it ran with.
         ...(clientFeatureFlags ? { clientFeatureFlags } : {}),
         ...(Object.keys(tasks.timings).length > 0
           ? { timings: tasks.timings }
@@ -25113,11 +25557,12 @@ async function runPerformanceScenarioAttempt(
         ...(options.keepData ? { userDataDir } : {}),
       };
       const completedRecord = attachLabCaptureReceipt(record, labCapture);
+      // After every app read: the app is gone afterwards, and the closing
+      // harness below finds it already exited.
       return definition.measureQuit
         ? scenarioWithQuit(completedRecord, await measureAppQuit(electronApp))
         : completedRecord;
     } catch (error) {
-      memory?.cancel();
       await diskIo?.stop();
       monitoring = await monitor?.stop().catch(() => undefined);
       await settleRendererCrashEvidence(rendererCrashes, error);
@@ -25139,25 +25584,7 @@ async function runPerformanceScenarioAttempt(
           }))
         : undefined;
       diagnosticCapture = null;
-      const durationMs = performance.now() - scenarioStartedAt;
-      if (error instanceof Error) {
-        const processMemory = memory
-          ? await memory.finish()
-          : counters?.processMemory;
-        if (processMemory) error.processMemory ??= processMemory;
-      }
       if (error instanceof RendererPaintTimeoutError && monitoring) {
-        const timeoutCounters = failedRunCounters(error);
-        const workloadVersion =
-          definition.workloadVersionFor?.(config) ?? definition.workloadVersion;
-        const unverified = await paintTimeoutVerificationError(definition, {
-          counters: timeoutCounters,
-          fixture,
-        });
-        const failures = [
-          unverified,
-          codexPluginStartupSyncError(userDataDir),
-        ].filter(Boolean);
         const responsiveness = assessResponsiveness(
           monitoring.summary,
           livenessThresholds,
@@ -25173,19 +25600,21 @@ async function runPerformanceScenarioAttempt(
         });
         return {
           name,
-          status: failures.length ? 'error' : 'unresponsive',
-          error: [error, ...failures]
-            .map((failure) => failure.message)
-            .join('; '),
-          ...(workloadVersion === undefined ? {} : { workloadVersion }),
-          durationMs,
+          status: 'unresponsive',
+          error: error.message,
+          // A sample that stopped early still says which workload it ran,
+          // so comparisons can check it (see comparison.mjs).
+          ...(definition.workloadVersion === undefined
+            ? {}
+            : { workloadVersion: definition.workloadVersion }),
+          durationMs: performance.now() - scenarioStartedAt,
           ...(windowEvidence ? { windowEvidence } : { foreground }),
           launch: { firstWindowMs, domContentLoadedMs, shellReadyMs },
           tasks,
           ...(Object.keys(tasks.timings).length > 0
             ? { timings: tasks.timings }
             : {}),
-          counters: timeoutCounters,
+          counters: {},
           ...(clientFeatureFlags ? { clientFeatureFlags } : {}),
           monitoring,
           responsiveness,
@@ -25262,6 +25691,8 @@ async function runPerformanceScenarioAttempt(
     }
     throw error;
   } finally {
+    // Before the app closes, whatever failed: release any holds and stop
+    // every scripted peer, so none outlives the sample.
     await launchCapture?.stop().catch((error) => {
       console.error(`[perf] Failed to stop launch capture for ${name}:`, error);
     });
@@ -25271,14 +25702,14 @@ async function runPerformanceScenarioAttempt(
         console.error(`[perf] Failed to clean up ${name}:`, error);
       });
     }
+    // A launch failure after entering Playwright may leave a stopping tree.
     let retain =
       delegationHistory &&
       (Boolean(electronApp) ||
-        (!failedLaunchTeardownConfirmed &&
-          launchObserver.evidence.events.some(
-            ({ stage, outcome }) =>
-              stage === 'electron-launch' && outcome === 'entered',
-          )));
+        launchObserver.evidence.events.some(
+          ({ stage, outcome }) =>
+            stage === 'electron-launch' && outcome === 'entered',
+        ));
     if (electronApp) {
       await closeScenario(async () => {
         await closeCanopy(electronApp, userDataDir, {

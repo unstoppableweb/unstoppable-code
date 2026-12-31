@@ -1,3 +1,7 @@
+/*
+ * What the Copilot provider runtime asks of the host process
+ * (CAN-9909, Lane 3 PR 6).
+ */
 import type {
   ChatTabPluginSelections,
   PluginSelectionTombstones,
@@ -124,7 +128,7 @@ export interface CopilotHostPort {
     buildLocalMemoryPromptNudge(
       enabled: boolean,
       privateMemory?: boolean,
-    ): string | undefined | Promise<string | undefined>;
+    ): string | undefined;
   };
   readonly plugins: {
     resolveEffectiveChatPluginContext(

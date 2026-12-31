@@ -12,12 +12,18 @@ export interface FileDiffSnapshot {
   identity: ReviewDiffIdentity;
 }
 
+/** A turn comparison reads only the turn's own trees. */
 export function isTurnDiffUnavailable(
   context: FileDiffContext | undefined,
 ): boolean {
   return context?.source === 'turn' && (!context.startTree || !context.endTree);
 }
 
+/**
+ * Cancel stale responses and fingerprint the actual displayed bytes, not a
+ * mutable Git label. A turn without both trees reads nothing:
+ * {@link isTurnDiffUnavailable}.
+ */
 export function useFileDiffSnapshot(
   projectId: string,
   worktreeId: string,
@@ -108,6 +114,7 @@ export function useFileDiffSnapshot(
     return (): void => {
       cancelled = true;
     };
+    // The serialized key includes every comparison field, while avoiding object-identity reloads.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, enabled, revision, changedFiles]);
   return result.key === key ? result : { snapshot: null, error: null };

@@ -25,7 +25,15 @@ import {
   resolveChatScopeRoute,
   type ChatScopeRouteOptions,
 } from './daemon-chat-scope-route';
-import { openChatCopySession } from './daemon-chat-session';
+
+/*
+ * CAN-9908: `core.chat.scope.split` and `core.chat.scope.split.undo` (plus
+ * `core.chat.scope.flush` for split callers), routed to core-daemon when
+ * Electron main composes no chat state service. Shares the chat scope route's
+ * proven-peer session (`core.chat.host` / `core.chat.flush`) and platform
+ * selection (`DAEMON_CHAT_SCOPE_PLATFORMS`, win32 enabled). Never falls back
+ * to Electron main.
+ */
 
 type ScopeDefs = typeof CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS;
 export type ChatScopeSplitParams = CanopySchemaInput<
@@ -62,14 +70,15 @@ export type DaemonChatScopeSplitFlush = (
   attempt: AgentHostWriteAttempt,
 ) => Promise<ChatScopeFlushResult>;
 
-async function openDaemonSplit(): Promise<DaemonChatScopeSplit> {
-  const client = await openChatCopySession(daemonSession);
-  return (params, attempt) => {
-    attempt.markReached();
-    attempt.markDispatched();
-    return client.instruction('core.chat.scope.split', params);
-  };
-}
+export const electronDaemonChatScopeSplit: DaemonChatScopeSplit = async (
+  params,
+  attempt,
+) => {
+  const client = await daemonSession();
+  attempt.markReached();
+  attempt.markDispatched();
+  return client.instruction('core.chat.scope.split', params);
+};
 
 export const electronDaemonChatScopeSplitUndo: DaemonChatScopeSplitUndo =
   async (params, attempt) => {
@@ -111,14 +120,24 @@ export interface ChatScopeSplitRoute {
   ): Promise<ChatScopeSplitUndoResult>;
 }
 
-async function sendKeyed<T>(send: () => Promise<T>): Promise<T> {
-  try {
-    return await send();
-  } catch (error) {
-    if (!(error instanceof CanopyOutcomeUnknownError))
+async function sendKeyed<T>(
+  operation: 'core.chat.scope.split' | 'core.chat.scope.split.undo',
+  daemon: (attempt: AgentHostWriteAttempt) => Promise<T>,
+): Promise<T> {
+  const send = async (): Promise<T> => {
+    try {
+      return await runAgentHostWrite({ operation, daemon });
+    } catch (error) {
+      if (error instanceof CanopyOutcomeUnknownError) throw error;
       throw error instanceof CanopyClientError
         ? new CanopyOperationError(error.payload, error)
         : error;
+    }
+  };
+  try {
+    return await send();
+  } catch (error) {
+    if (!(error instanceof CanopyOutcomeUnknownError)) throw error;
     try {
       return await send();
     } catch {
@@ -136,6 +155,7 @@ export function createChatScopeSplitRoute(
     options.registryComplete ?? hasCompleteWorkspaceRegistryIndex;
   const hasCodeReviewRow =
     options.hasCodeReviewRow ?? hasCodeReviewTargetRowSync;
+  const daemonSplit = options.split ?? electronDaemonChatScopeSplit;
   const daemonSplitUndo = options.splitUndo ?? electronDaemonChatScopeSplitUndo;
   const daemonFlush = options.flush ?? electronDaemonChatScopeSplitFlush;
 
@@ -190,13 +210,9 @@ export function createChatScopeSplitRoute(
         })),
         _meta: { idempotencyKey: idempotencyKey ?? randomUUID() },
       };
-      return sendKeyed(async () => {
-        const daemonSplit = options.split ?? (await openDaemonSplit());
-        return runAgentHostWrite({
-          operation: 'core.chat.scope.split',
-          daemon: (attempt) => daemonSplit(params, attempt),
-        });
-      });
+      return sendKeyed('core.chat.scope.split', (attempt) =>
+        daemonSplit(params, attempt),
+      );
     },
     undo: async ({ idempotencyKey, ...rest }) => {
       assertServed([
@@ -216,11 +232,8 @@ export function createChatScopeSplitRoute(
           : {}),
         _meta: { idempotencyKey: idempotencyKey ?? randomUUID() },
       };
-      return sendKeyed(() =>
-        runAgentHostWrite({
-          operation: 'core.chat.scope.split.undo',
-          daemon: (attempt) => daemonSplitUndo(params, attempt),
-        }),
+      return sendKeyed('core.chat.scope.split.undo', (attempt) =>
+        daemonSplitUndo(params, attempt),
       );
     },
   };

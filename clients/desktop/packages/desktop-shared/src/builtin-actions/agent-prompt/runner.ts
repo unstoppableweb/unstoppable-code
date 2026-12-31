@@ -92,6 +92,9 @@ function createSilentTranscriptCapture(
 ): TranscriptCapture {
   const lines: string[] = [];
   return {
+    // See `createTranscriptCapture`'s doc comment (`_lib/agent-transcript.ts`)
+    // for why this redacts BEFORE `JSON.stringify` rather than redacting the
+    // already-serialized text afterward.
     emitRecord(record: unknown): void {
       const redactedRecord =
         secretValues.length === 0
@@ -135,6 +138,8 @@ async function runClaudePath(
   const permissionPreset = parsePermissionPreset(env.INPUT_PERMISSION_PRESET);
   const resumeSessionId =
     actionMode === 'resume' ? parseSessionId(env.INPUT_SESSION_ID) : undefined;
+  // Global Instructions (Instructions settings), pipelines section: resolved per
+  // agent context and appended after the step's own system prompt.
   const effectiveSystemPrompt = resumeSessionId
     ? env.INPUT_SYSTEM_PROMPT
     : appendUserOverallPreferencesBlock(
@@ -177,7 +182,10 @@ async function runClaudePath(
           model:
             provider === 'ollama'
               ? stripOllamaModelPrefix(env.INPUT_MODEL ?? '')
-              : (getBrandEnv(env, 'AI_CREDITS_MODEL') ?? env.INPUT_MODEL),
+              : // AI Credits routing: prefer the exact gateway model ID injected by the
+                // main-process bridge. The `ANTHROPIC_*` proxy env flows in via
+                // process.env automatically, so only the model id must change here.
+                (getBrandEnv(env, 'AI_CREDITS_MODEL') ?? env.INPUT_MODEL),
           provider,
           permissionPreset,
           persistSession,
@@ -189,6 +197,7 @@ async function runClaudePath(
           plugins: parseClaudeSdkPluginsEnv(
             getBrandEnv(env, 'CLAUDE_SDK_PLUGINS'),
           ),
+          // Ollama routes have no tool support for the Ledger (LD07).
           ledgerTools:
             provider === 'claude' ? readPipelineLedgerTools(env) : undefined,
         }),
@@ -212,6 +221,9 @@ async function runClaudePath(
         );
       }
 
+      // The Claude SDK result event is terminal for pipeline purposes. In
+      // practice the underlying CLI can stay alive while background shell tasks
+      // linger, so do not wait for the async iterator to close after this point.
       if (readRecord(event)?.type === 'result') {
         break;
       }
@@ -239,7 +251,9 @@ async function runClaudePath(
     if (!sessionId) {
       try {
         sessionId = extractClaudeSessionId(events);
-      } catch {}
+      } catch {
+        // A provider rejection can occur before the system/session event.
+      }
     }
     throw new AgentRunFailure(
       provider,
@@ -278,6 +292,17 @@ function normalizeRequestedThinkingLevel(
   return normalized;
 }
 
+/**
+ * `result.transcript` reaches disk through stdout (`emitTranscript`/the
+ * streaming `TranscriptCapture`), which the parent pipeline executor already
+ * redacts as it pipes this subprocess's stdout into the step's log file — see
+ * `SecretValueRedactor` in `executor/spawned-process.ts`. `rawText`/
+ * `structured`/`proposedPlan` below are written directly to files by this
+ * process instead, bypassing that parent-side redaction entirely, so they are
+ * redacted here with the same value-based algorithm
+ * (`getSecretValues(runStepOptions.secretEnv)` on the host side, threaded to
+ * this subprocess via `AGENT_SECRET_VALUES`/`parseAgentSecretValuesEnv`).
+ */
 function writeAgentOutputs(
   env: NodeJS.ProcessEnv,
   result: CompletedAgentRun,
@@ -285,6 +310,13 @@ function writeAgentOutputs(
   const secretValues = parseAgentSecretValuesEnv(
     getBrandEnv(env, 'AGENT_SECRET_VALUES'),
   );
+  // File copies keep their formatting but must not get weaker matching than
+  // the inline field they copy: `redactNormalizedPreservingFormat` masks a
+  // reflowed value while leaving every unmatched character (newlines,
+  // indentation) exactly as written. `redactStructuredValue` had the same
+  // verbatim-only gap for `json_response`, so the structured walker now
+  // matches whitespace-insensitively too, substituting only leaves that
+  // actually matched.
   const rawText = redactNormalizedPreservingFormat(
     result.rawText,
     secretValues,
@@ -303,10 +335,33 @@ function writeAgentOutputs(
     'transcript_file',
     getBrandEnv(env, 'LOG_FILE'),
     'transcript.jsonl',
+    // When LOG_FILE is set (always in production), this only registers the
+    // path — the file's content already reached disk redacted, through the
+    // parent's stdout-level SecretValueRedactor (see the doc comment above).
+    // The fallback branch writes this transcript directly instead. Written
+    // as-is, NOT re-redacted here: `result.transcript` is
+    // `transcript.serialize()` from `buildTranscriptCapture`, which already
+    // redacts each record structurally (leaf-by-leaf, before
+    // `JSON.stringify`) — see `createTranscriptCapture`'s doc comment in
+    // `_lib/agent-transcript.ts`. A second raw substring pass over this
+    // already-serialized, already-clean JSON text is not just redundant: a
+    // configured secret value can coincidentally match part of the JSON's
+    // OWN escape sequences or structural delimiters (e.g. a secret
+    // containing `n` immediately followed by escaped text, or containing
+    // `","key":` literally), and replacing that coincidental match with
+    // `***` corrupts otherwise-valid JSON without the secret ever having
+    // been present in the original text.
     result.transcript,
   );
 
   writeOutputFile('text_response_file', 'text-response.txt', rawText);
+  // A multi-line secret (e.g. a PEM key) echoed verbatim only exact-matches
+  // before normalizing collapses its internal newlines, while a secret
+  // whose internal whitespace the agent reformatted (e.g. a newline where
+  // the secret has a plain space) only exact-matches after normalizing
+  // reconstitutes it. `redactNormalizedText` closes both in one pass instead
+  // of two sequential redact passes, which can leak when two configured
+  // values share a whitespace-differing prefix/suffix (see its doc comment).
   setOutput(
     'text_response',
     redactNormalizedText(result.rawText, secretValues),
@@ -373,6 +428,15 @@ function persistAgentRunFailure(
   const secretValues = parseAgentSecretValuesEnv(
     getBrandEnv(env, 'AGENT_SECRET_VALUES'),
   );
+  // Parse/classify from the original transcript (redaction must not affect
+  // activity detection or failure classification). `failure.transcript` is
+  // itself `transcript.serialize()` from `buildTranscriptCapture`, already
+  // redacted structurally record-by-record before serialization — written
+  // as-is, NOT re-redacted here, for the same reason as the success path's
+  // `transcript_file` above: a second raw substring pass over
+  // already-serialized JSON can corrupt its escape sequences or structural
+  // delimiters on a coincidental match, even though the secret was never
+  // present in the original text.
   const transcriptFile = writeOutputFile(
     'agent_failure_transcript_file',
     'agent-failure-transcript.jsonl',
@@ -391,12 +455,26 @@ function persistAgentRunFailure(
     error: failure.originalError,
   });
   const invariantFailure = hadAgentActivity && !failure.sessionId;
+  // Whitespace-insensitive, like every sibling action's provider/error text
+  // (git-commit-push, github-create-pr, parallel-agents, plan-with-review).
+  // Plain `redactValues` left a configured value in this durable file intact
+  // whenever the provider's error text reflowed its internal whitespace: the
+  // whole value reached agent-failure.json.
+  // Formatting preserved: this lands in agent-failure.json, where a provider's
+  // multi-line stack trace or lint report was being flattened to one line for
+  // every pipeline whether a secret matched or not.
   const message = redactNormalizedPreservingFormat(
     invariantFailure
       ? 'Agent recovery invariant failed: provider activity was captured without a resumable session ID'
       : failure.message,
     secretValues,
   );
+  // `classification.diagnostic_message` is derived from the same
+  // agent-authored error text as `message` above and reaches this same
+  // durable file; classifyAgentFailure only applies shape-based
+  // redactSecrets(), which by design cannot catch an arbitrary
+  // pipeline-configured secret value, so it needs the same value-based
+  // redaction applied here.
   const redactedClassification =
     !invariantFailure && classification
       ? {

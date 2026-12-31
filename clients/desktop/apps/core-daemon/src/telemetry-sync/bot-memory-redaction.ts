@@ -5,6 +5,24 @@ import {
   STANDALONE_CHAT_PROJECT_ID,
 } from '@canopy/protocol/chat-targets';
 
+/**
+ * Bot memory stays on this computer (CAN-8201, CAN-9905).
+ *
+ * Ported from `apps/desktop-app/src/main/memory/local/bot-memory-remote.ts` so
+ * core-daemon's single-writer Share Run transcript reader enforces the exact
+ * same structured Bot memory scrubber as Electron main:
+ * - Drops `<local_memory>...</local_memory>` spans (including unclosed spans).
+ * - Redacts inputs/results of SaveMemory, SearchMemory, and ReadMemory in any
+ *   provider naming form (`mcp__<ns>__SaveMemory`, `<ns>_save_memory`, bare).
+ * - Tracks call IDs across the transcript so unnamed `tool_result` parts and
+ *   structured result copies (`tool_use_result`, `toolUseResult`) linked to a
+ *   memory call or an unseen call ID are redacted.
+ * - Drops `local_memory` injected prompts and scrubs `<local_memory>` from
+ *   remaining injected prompts.
+ * - Treats `bot` and `unknown` origins as redacted; only positive `other`
+ *   origins bypass Bot memory redaction.
+ */
+
 export const BOT_MEMORY_REDACTED = 'Kept on this computer.';
 
 export type BotMemoryOrigin = 'bot' | 'other' | 'unknown';
@@ -12,6 +30,9 @@ export type BotMemoryOrigin = 'bot' | 'other' | 'unknown';
 export function botMemoryOriginForProject(projectId: unknown): BotMemoryOrigin {
   if (typeof projectId !== 'string' || projectId.length === 0) return 'unknown';
   if (isBotProjectId(projectId)) return 'bot';
+  // Sentinel routing project IDs can resolve to a Bot workspace; until resolved
+  // to a confirmed non-Bot workspace they fail closed as `unknown` so Bot
+  // memory is always scrubbed.
   if (
     projectId === PLAN_EXPLORE_CHAT_PROJECT_ID ||
     projectId === CODE_REVIEW_CHAT_PROJECT_ID ||
@@ -31,6 +52,10 @@ export function botMemoryOriginForAuditEntry(
     typeof entry.projectId === 'string' && entry.projectId.length > 0;
   const origin = botMemoryOriginForProject(entry.projectId);
   if (origin !== 'unknown') return origin;
+  // A non-empty projectId that classified as `unknown` is a routing sentinel
+  // (`plan-explore-chat`, `code-review-chat`, `standalone-chat`) that may
+  // target a Bot workspace. Never downgrade it to `other` on any eventType
+  // (e.g., `worktree_plan_chat`, `code_review_chat`).
   if (hasProjectId) return 'unknown';
   return entry.eventType === 'worktree_chat' ||
     entry.eventType === 'standalone_chat' ||
@@ -93,6 +118,7 @@ class CallLedger {
   }
 
   set(id: string, value: CallKind): void {
+    // A memory mark is never downgraded by a later sighting.
     if (this.entries.get(id) === 'memory') return;
     this.entries.delete(id);
     this.entries.set(id, value);

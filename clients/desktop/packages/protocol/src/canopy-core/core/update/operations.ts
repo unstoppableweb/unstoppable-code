@@ -33,6 +33,14 @@ export const UPDATE_GRANTS = {
   write: 'core.update.write',
 } as const;
 
+/**
+ * Operation error codes. `unsupported` is a host that cannot update the
+ * component itself (a source build, an unpackaged build, a Linux install the
+ * package manager owns); `channelMismatch` a request for another channel than
+ * the build's; `invalidState` a version that is not the current candidate or a
+ * step the state does not allow; `disabled` a host whose user turned remote
+ * updates off; `rateLimited` a caller asking again too soon.
+ */
 export const UPDATE_ERROR_CODES = [
   'core.update.unsupported',
   'core.update.channelMismatch',

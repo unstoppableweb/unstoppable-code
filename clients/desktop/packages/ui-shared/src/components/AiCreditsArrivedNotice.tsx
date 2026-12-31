@@ -15,6 +15,12 @@ export interface AiCreditsArrivedNoticeProps
   readonly 'data-testid'?: string;
 }
 
+/**
+ * The positive confirmation that replaces the usage-limit warning once
+ * credits bought from it are available (CAN-5160). The host keeps its
+ * continuation sentence, detail, and actions; only the title and treatment
+ * change. One polite status region carries the confirmation.
+ */
 export function AiCreditsArrivedNotice({
   addedCredits,
   balanceCredits,

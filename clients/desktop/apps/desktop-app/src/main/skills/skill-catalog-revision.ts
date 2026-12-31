@@ -7,6 +7,11 @@ import {
   type SkillLockSnapshot,
 } from './skill-lock-snapshot';
 
+/**
+ * The revision a materialization pins for a skill (CAN-4124 D13):
+ * catalogSha256({ version: 1, sourceId, skillName, lock, skillMdSha256 }).
+ * Null when SKILL.md cannot be read.
+ */
 export async function skillCatalogRevision(
   ref: { sourceId: string; skillName: string },
   skillMdPath: string,

@@ -1,3 +1,4 @@
+/** Offline operator entry; ordinary startup only prints this command, never runs it. */
 import { homedir } from 'node:os';
 import {
   repairCompletedInternalRootFileTabs,
@@ -94,6 +95,7 @@ async function main(): Promise<void> {
   const options = parseInternalRootMigrationOptions(process.argv.slice(2));
   let abandonArchives = options.abandonArchives;
   const brand = options.brandId === 'canopy' ? canopy : unstoppableCode;
+  // Only explicit source selection; ordinary startup never guesses a predecessor.
   const identity = internalRootIdentity(
     canonicalStoragePath(homedir()),
     brand,
@@ -289,6 +291,7 @@ async function main(): Promise<void> {
       ).records,
       options.abandonArchives,
     );
+  // Commit opt-ins consume pending rows before construction; never freeze/replay them.
   if (options.abandonCommits.length) {
     const { diagnoseW5State } =
       await import('../src/main/lib/w5-maintenance-diagnosis');
@@ -361,6 +364,7 @@ async function main(): Promise<void> {
     );
     process.stderr.write(formatInternalRootCleanupReport(cleanupCandidates));
   } catch (error: unknown) {
+    // Reporting failure cannot turn a durably completed migration into a refusal.
     cleanupReportError = `Migration returned ${result.kind}, but cleanup reporting failed: ${error instanceof Error ? error.message : 'Unknown report failure'}. Retain both roots and the journal; reporting did not roll back migration. Resolve the report issue and run --inventory, not --rebuild, to refresh the report. Removal is your choice; no cleanup candidates were changed.`;
     process.stderr.write(`Cleanup candidates\n${cleanupReportError}\n`);
     process.exitCode = 1;

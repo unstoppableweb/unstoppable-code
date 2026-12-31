@@ -14,8 +14,10 @@ import type {
   WindowsMigrationCapture,
 } from '@canopy/core-runtime/node/vault';
 
+/** Staged beside the daemon host; built from `packages/core-platform/native/owned-child`. */
 export const OWNED_CHILD_FILE = 'core-owned-child.node';
 
+/** The launcher's private byte channel; Windows connects rather than inheriting it. */
 export type OwnedChildChannel = ByteChannel;
 
 export interface OwnedChildLaunch {
@@ -24,6 +26,11 @@ export interface OwnedChildLaunch {
 }
 
 export interface OwnedChildServices extends PlatformOwnedChildServices {
+  /**
+   * As `spawn`, plus a private launcher channel. Darwin and Linux use fd 3; Windows
+   * delivers a channel locator header before the bounded stdin payload. This
+   * establishes process custody only, never migration admission.
+   */
   spawnWithChannel(request: SpawnRequest): Promise<OwnedChildLaunch>;
 }
 
@@ -34,6 +41,7 @@ type ChannelPeerRefusal =
   | 'pid_mismatch'
   | 'pidversion_changed';
 
+/** The spawned root as the last user of its channel end; host-only. */
 export type ChannelPeer =
   | {
       readonly state: 'peer';
@@ -49,8 +57,10 @@ export type OwnedChildErrorCode =
   | 'failed_precondition'
   | 'invalid_argument';
 
+/** Closed native-failure reason; `code` alone cannot tell a missing addon from a blocked one. */
 export type OwnedChildErrorReason = 'load_failed' | 'native_unknown';
 
+/** Fixed messages only: no paths, arguments, environment, or handoff content. */
 export class OwnedChildError extends Error {
   override readonly name = 'OwnedChildError';
   readonly code: OwnedChildErrorCode;
@@ -58,6 +68,7 @@ export class OwnedChildError extends Error {
   nativeDiagnostic?: { readonly stage: string; readonly win32: number };
   loadDiagnostic?: string;
   spawnErrno?: string;
+  /** win32: CreateProcessW's error, only from the closed launch set. */
   spawnWin32?: number;
 
   constructor(
@@ -78,6 +89,7 @@ type Observation =
   | { readonly state: 'lost' }
   | ({ readonly state: 'exited' } & Exit);
 
+/** The native addon. Results are `unknown` and validated here. */
 interface OwnedChildNative {
   spawn(
     executable: string,
@@ -95,6 +107,7 @@ interface OwnedChildNative {
   rollbackUndelivered(): unknown;
 }
 
+/** Launcher-channel calls; an addon without them still serves `spawn`. */
 interface OwnedChildChannelNative {
   spawnChannel(
     executable: string,
@@ -167,12 +180,15 @@ const NATIVE_ERRORS: Readonly<
   ],
   ERR_OWNED_CHILD_COMMITTED: ['failed_precondition', COMMITTED],
   ERR_OWNED_CHILD_EXITED: ['failed_precondition', EXITED],
+  // Windows: kill-on-close could not be cleared; the child stays owned.
   ERR_OWNED_CHILD_COMMIT: [
     'failed_precondition',
     'Owned child could not be committed.',
   ],
   ERR_OWNED_CHILD_LOST: ['unavailable', LOST],
   ERR_OWNED_CHILD_CLEANUP: ['unavailable', UNCONFIRMED],
+  // Windows (CAN-5865): a root's reduced handles or hardened descriptors did
+  // not read back; it was rolled back before it ran.
   ERR_OWNED_CHILD_CUSTODY: ['failed_precondition', CUSTODY],
 };
 
@@ -187,10 +203,14 @@ const fail = (
   reason?: OwnedChildErrorReason,
 ): OwnedChildError => new OwnedChildError(code, message, reason);
 
+// As paths.ts `isFullyQualified`: drive or UNC only. Kept import-free, because
+// native host-exit suites load this module directly under Node type stripping.
 const WIN32_FULLY_QUALIFIED =
   /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![?.][\\/])[^\\/]+[\\/]+[^\\/])/;
+/** Hosts with an owned-child backend. */
 const SPAWN_HOSTS: ReadonlySet<PlatformOperatingSystem> =
   new Set<PlatformOperatingSystem>(['darwin', 'linux', 'win32']);
+/** Package-internal: a drive/UNC path on win32, an absolute path on POSIX. */
 export const fullyQualified = (
   os: PlatformOperatingSystem,
   value: string,
@@ -204,6 +224,7 @@ function isNative(value: unknown): value is OwnedChildNative {
   return METHODS.every((method) => typeof field(value, method) === 'function');
 }
 
+/** Windows execution launch; an addon without it still serves `spawn`. */
 interface OwnedChildLaunchNative {
   launch(
     executable: string,
@@ -244,6 +265,7 @@ const PEER_REFUSALS: readonly ChannelPeerRefusal[] = [
 ];
 const AUDIT_TOKEN_BYTES = 32;
 
+/** Peer capture per channel; module-private so no other module can mint one. */
 const peers = new WeakMap<OwnedChildChannel, () => ChannelPeer>();
 
 function parsePeer(value: unknown): ChannelPeer {
@@ -267,6 +289,11 @@ function parsePeer(value: unknown): ChannelPeer {
   throw fail('unavailable', LOST);
 }
 
+/**
+ * The spawned root's identity as the last user of its channel end. Meaningful
+ * only after the root's first frame. Package-internal: peer identity checks
+ * its code; this is never exported from the package.
+ */
 export function channelPeer(channel: OwnedChildChannel): ChannelPeer {
   const capture = peers.get(channel);
   if (!capture) throw fail('invalid_argument', INVALID);
@@ -310,6 +337,7 @@ function createChannel(
       return parsePeer(native.channelPeer(handle));
     } catch (error) {
       const code = field(error, 'code');
+      // A closed channel or a reaped root has no peer to describe.
       if (code === 'ERR_OWNED_CHILD_CHANNEL')
         return { state: 'refused', reason: 'not_connected' };
       if (code === 'ERR_OWNED_CHILD_HANDLE')
@@ -322,6 +350,7 @@ function createChannel(
   return channel;
 }
 
+/** Linux sender-attributed byte custody, not executable or migration evidence. */
 export type LinuxChannelPeer =
   | {
       readonly state: 'connected';
@@ -384,6 +413,7 @@ const linuxImages = new WeakMap<
   () => LinuxMigrationCapture | null
 >();
 
+/** Host-only L2 observation. Forged/remote wrappers never enter this WeakMap. */
 export function captureLinuxMigrationPeer(
   channel: ByteChannel,
 ): LinuxMigrationCapture | null {
@@ -452,6 +482,7 @@ function captureLinuxImage(
     )
       return null;
     const text = command.toString('utf8');
+    // Refuse lossy argument decoding, never compare two replacement strings.
     if (!Buffer.from(text).equals(command)) return null;
     const argv = Object.freeze(text.slice(0, -1).split('\0'));
     const digest = linuxImageDigest(fd);
@@ -493,7 +524,9 @@ function captureLinuxImage(
         closed = true;
         try {
           native.linuxMigrationClose(handle);
-        } catch {}
+        } catch {
+          /* Channel already released its pins. */
+        }
       },
     });
   } finally {
@@ -501,6 +534,7 @@ function captureLinuxImage(
   }
 }
 
+/** L1 qualifier only, requiring Linux pidfs and stale-sender SCM_PIDFD. No production composition calls this. */
 export function connectLinuxLauncherChannel(
   nativePath: string,
   launcherPid: number,
@@ -526,6 +560,7 @@ export function connectLinuxLauncherChannel(
   return createChannel(native, handle, 'linux');
 }
 
+/** Native channel custody only; not a shared migration-evidence variant. */
 export type WindowsChannelPeer =
   | {
       readonly state: 'connected';
@@ -578,12 +613,14 @@ const windowsImages = new WeakMap<
   () => WindowsMigrationCapture | null
 >();
 
+/** Host-only W2 capture; a caller cannot manufacture a W1 channel wrapper. */
 export function captureWindowsMigrationPeer(
   channel: ByteChannel,
 ): WindowsMigrationCapture | null {
   try {
     return windowsImages.get(channel)?.() ?? null;
   } catch {
+    // W1 may already have released its launch record after the peer exited.
     return null;
   }
 }
@@ -694,6 +731,10 @@ const WINDOWS_CONNECT_STAGES: ReadonlySet<string> = new Set([
   'delivery',
 ]);
 
+/**
+ * Host-only W1 primitive. The header comes from the child's private stdin,
+ * not a control request. No production composition calls this on Windows.
+ */
 export function connectWindowsLauncherChannel(
   nativePath: string,
   header: string,
@@ -738,6 +779,13 @@ export function connectWindowsLauncherChannel(
   return createChannel(native, handle, 'win32');
 }
 
+/**
+ * CAN-5865 Unit A, host-only: hardens this launcher process's DACL so a fresh
+ * same-user open gets only waits, limited queries and termination, confirmed
+ * by readback. Process-wide and permanent. Handles opened before the call
+ * keep their rights, and one with PROCESS_DUP_HANDLE still yields full access
+ * (Stage 0b R6). No production composition calls this yet.
+ */
 export function hardenWindowsLauncher(nativePath: string): void {
   if (process.platform !== 'win32')
     throw fail('capability_unavailable', UNSUPPORTED);
@@ -765,6 +813,7 @@ export function hardenWindowsLauncher(nativePath: string): void {
   if (result !== true) throw fail('unavailable', LOST);
 }
 
+/** Loads the addon from an explicit path; anything else fails closed. */
 function loadNative(
   os: PlatformOperatingSystem,
   file: string,
@@ -783,6 +832,8 @@ function loadNative(
       while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
       mapped.loadDiagnostic = bytes.subarray(0, end).toString('utf8');
     }
+    // CAN-6986: a library-validation refusal of the daemon's socket peer
+    // addon names its reason here, with the path redacted as on Linux.
     if (os === 'darwin' && typeof message === 'string')
       mapped.loadDiagnostic = message
         .split(file)
@@ -797,6 +848,11 @@ function loadNative(
 
 const windowsHelperLauncherCache = new Map<string, OwnedChildNative>();
 
+/**
+ * Loads and caches the Windows `core-owned-child.node` addon strictly for the
+ * verified helper launcher path. Existing `loadNative` callers keep their own
+ * load isolation and are never shared with this cache.
+ */
 export function loadWindowsHelperLauncher(
   nativePath: string,
 ): OwnedChildNative {
@@ -815,6 +871,10 @@ export function loadWindowsHelperLauncher(
   return loaded;
 }
 
+/**
+ * The addon's `SetThreadExecutionState` call (win32 only), for power. The
+ * returned function reports whether Windows accepted the state.
+ */
 export function loadExecutionState(
   os: PlatformOperatingSystem,
   nativePath: string,
@@ -828,6 +888,10 @@ export function loadExecutionState(
     call((): unknown => Reflect.apply(set, native, [systemRequired])) === true;
 }
 
+/**
+ * The addon's default-owner adjustment (win32 only, CAN-10357). Its result is
+ * unvalidated; `default-owner.ts` checks it.
+ */
 export function loadUserDefaultOwner(
   os: PlatformOperatingSystem,
   nativePath: string,
@@ -840,21 +904,10 @@ export function loadUserDefaultOwner(
   return (): unknown => call((): unknown => Reflect.apply(ensure, native, []));
 }
 
-export function loadProcessGroups(
-  os: PlatformOperatingSystem,
-  nativePath: string,
-): (groups: readonly number[]) => unknown {
-  if (os === 'win32') throw fail('capability_unavailable', UNSUPPORTED);
-  const native = loadNative(os, nativePath);
-  const read = field(native, 'processGroups');
-  if (typeof read !== 'function')
-    throw fail('capability_unavailable', UNSUPPORTED);
-  return (groups): unknown => {
-    const result: unknown = Reflect.apply(read, native, [groups]);
-    return result;
-  };
-}
-
+/**
+ * The addon's handle-confined W5 capture read (win32 only, CAN-5202). Its
+ * results and errors are unvalidated; `w5-confined-read.ts` checks them.
+ */
 export function loadConfinedRead(
   os: PlatformOperatingSystem,
   nativePath: string,
@@ -874,6 +927,7 @@ export function loadConfinedRead(
   };
 }
 
+/** The addon's asynchronous handle-confined calls (win32 only, CAN-9905). */
 export interface ConfinedFsCalls {
   readonly window?: (
     root: string,
@@ -893,6 +947,12 @@ export interface ConfinedFsCalls {
   ) => Promise<unknown>;
 }
 
+/**
+ * The addon's `listConfinedDirectory` and `readConfinedFileAsync`, which run
+ * on a libuv pool thread. Both are required. Their results, errors and
+ * synchronous argument errors (as rejections) are unvalidated;
+ * `windows-confined-fs.ts` checks them.
+ */
 export function loadConfinedFs(
   os: PlatformOperatingSystem,
   nativePath: string,
@@ -928,6 +988,10 @@ export function loadConfinedFs(
   };
 }
 
+/**
+ * The addon's Recycle Bin move (win32 only, CAN-4726). Its result is
+ * unvalidated; `trash/windows.ts` checks it.
+ */
 export function loadRecycleItem(
   os: PlatformOperatingSystem,
   nativePath: string,
@@ -943,6 +1007,14 @@ export function loadRecycleItem(
     );
 }
 
+/**
+ * The addon's handle-relative calls for the daemon Claude worker's pinned
+ * transcript reader (CAN-9909). Darwin and Linux expose `openAt`, `statAt`,
+ * `fstat` and `lstat` (statx with STATX_BTIME on Linux); Windows exposes the
+ * root identity and the stamp-checked whole-file read. Every call resolves on
+ * a libuv pool thread. Results and errors are unvalidated;
+ * `apps/core-daemon/src/claude-worker-transcript-fs.ts` checks them.
+ */
 export type TranscriptFsCalls =
   | {
       readonly os: 'darwin' | 'linux';
@@ -1017,6 +1089,7 @@ export function loadTranscriptFs(
   };
 }
 
+/** Runs a native call, replacing its error with a fixed typed one. */
 function call(run: () => unknown): unknown {
   try {
     return run();
@@ -1042,6 +1115,8 @@ function call(run: () => unknown): unknown {
   }
 }
 
+// Paired with core-client's closed LAUNCH_ERRNOS. A runtime import here would
+// reverse the platform dependency.
 const LAUNCH_ERRNOS: ReadonlySet<string> = new Set([
   'ENOENT',
   'ENOTDIR',
@@ -1066,6 +1141,7 @@ const LAUNCH_ERRNOS: ReadonlySet<string> = new Set([
   'EINVAL',
 ]);
 
+// Paired with core-client's closed LAUNCH_WIN32_ERRORS, for the same reason.
 const LAUNCH_WIN32_ERRORS: ReadonlySet<number> = new Set([
   2, 3, 5, 193, 225, 226, 577, 1260, 4551,
 ]);
@@ -1091,6 +1167,8 @@ function parseObservation(value: unknown): Observation {
 
 const unsafe = (value: string): boolean => value.includes('\0');
 
+// stdin is the private launcher handoff (CAN-5771) on every host: POSIX and
+// Windows hand it over through a pipe whose write end never reaches the child.
 function nativeRequest(
   os: PlatformOperatingSystem,
   request: SpawnRequest,
@@ -1104,11 +1182,13 @@ function nativeRequest(
     typeof environment === 'object' && environment !== null
       ? Object.entries(environment)
       : [['', undefined]];
+  // An unusable entry becomes '\0', which fails the string check below.
   const pairs = entries.map(([key, value]) =>
     key === '' || key.includes('=') || typeof value !== 'string'
       ? '\0'
       : `${key}=${value}`,
   );
+  // Windows treats names that differ only in case as one variable.
   const names = entries.map(([key]) => (win32 ? key.toUpperCase() : key));
   const valid =
     typeof executable === 'string' &&
@@ -1127,6 +1207,7 @@ function nativeRequest(
 const delay = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Rejects with the signal's reason once aborted; the work itself continues. */
 export function bounded<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return work;
   let abort = (): void => undefined;
@@ -1142,12 +1223,20 @@ export function bounded<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   );
 }
 
+/**
+ * A launcher-channel end. The descriptor stays native; bytes only. Shared
+ * with peer identity's daemon end.
+ */
 export interface ByteChannel {
+  /** The next available bytes, or `null` once the peer has closed its end. */
   read(signal?: AbortSignal): Promise<Uint8Array | null>;
+  /** Resolves once every byte is written. Aborting after a partial write closes the channel. */
   write(bytes: Uint8Array, signal?: AbortSignal): Promise<void>;
+  /** Idempotent. */
   close(): void;
 }
 
+/** One nonblocking native end. Results are `unknown` and validated here. */
 interface NativeChannelEnd {
   readonly read: (max: number) => unknown;
   readonly write: (bytes: Uint8Array) => unknown;
@@ -1159,11 +1248,18 @@ interface ChannelErrors {
   readonly busy: () => Error;
 }
 
+/** Matches the addons' per-call bound. */
 const MAX_CHANNEL_CHUNK = 64 * 1024;
+// Idle polls back off to the cap, so a long-pending read costs about 20
+// wakeups a second; any progress resets the interval.
 const CHANNEL_POLL_MIN_MS = 2;
 const CHANNEL_POLL_MAX_MS = 50;
 const nextPoll = (ms: number): number => Math.min(ms * 2, CHANNEL_POLL_MAX_MS);
 
+/**
+ * Polls a nonblocking native end. One read and one write may be pending at a
+ * time; a second concurrent call of either kind is refused.
+ */
 export function createPolledChannel(
   end: NativeChannelEnd,
   errors: ChannelErrors,
@@ -1187,7 +1283,9 @@ export function createPolledChannel(
     closed = true;
     try {
       end.close();
-    } catch {}
+    } catch {
+      /* already released with its owner */
+    }
   }
 
   async function read(signal?: AbortSignal): Promise<Uint8Array | null> {
@@ -1240,6 +1338,7 @@ export function createPolledChannel(
           wait = nextPoll(wait);
         }
         if (signal?.aborted) {
+          // A partial frame leaves the stream unusable.
           if (offset > 0) close();
           signal.throwIfAborted();
         }
@@ -1252,7 +1351,15 @@ export function createPolledChannel(
   return Object.freeze({ read, write, close });
 }
 
+/**
+ * Synchronous rollbacks for owned trees the host could exit past.
+ * `process.exit()` skips addon teardown and every pending timer, so the
+ * `exit` listener is the last point at which a tree can still be stopped. It
+ * is installed only while something is held. Package-internal: execution
+ * processes hold their POSIX groups here too.
+ */
 export interface ExitCustody {
+  /** Holds `rollback` until the returned release runs; a second release is a no-op. */
   hold(rollback: () => void): () => void;
 }
 
@@ -1262,11 +1369,14 @@ export function createExitCustody(): ExitCustody {
     for (const rollback of Array.from(held)) {
       try {
         rollback();
-      } catch {}
+      } catch {
+        // One failed rollback must not skip the others.
+      }
     }
   };
   return {
     hold(rollback) {
+      // A distinct entry per hold, so one rollback may be held twice.
       const entry = (): void => rollback();
       if (held.size === 0) process.on('exit', onExit);
       held.add(entry);
@@ -1277,6 +1387,7 @@ export function createExitCustody(): ExitCustody {
   };
 }
 
+/** Undecided children are rolled back at host exit, through `custody`. */
 interface Owner {
   readonly native: OwnedChildNative;
   readonly custody: ExitCustody;
@@ -1293,11 +1404,18 @@ const releaseStoppedGroup = (
     try {
       return native.release(handle);
     } catch (error) {
+      // An incomplete group listing is not lost ownership. Retry within the
+      // cleanup deadline, retaining the unreaped root until absence is proven.
       if (field(error, 'code') === 'ERR_OWNED_CHILD_ENUMERATION') return false;
       throw error;
     }
   }) === true;
 
+/**
+ * The one stop path for held records, daemon roots and launched execution
+ * children alike: stops the group (or job) until the root is reaped and no
+ * member remains, within the cleanup deadline.
+ */
 async function stopRecord(
   native: OwnedChildNative,
   handle: object,
@@ -1307,6 +1425,7 @@ async function stopRecord(
   for (;;) {
     const observation = observe();
     if (observation.state === 'lost') throw fail('unavailable', LOST);
+    // Reaping is refused while any group member remains.
     if (observation.state === 'exited' && releaseStoppedGroup(native, handle))
       return;
     call(() => native.stopGroup(handle));
@@ -1331,6 +1450,7 @@ function createChild(
   const exited = new Promise<Exit>((resolve, reject) => {
     settle = { resolve, reject };
   });
+  // Consumers may never await `exited`; a lost root must not crash the host.
   exited.catch(() => undefined);
 
   const observe = (): Observation => {
@@ -1359,6 +1479,7 @@ function createChild(
   };
   const releaseCustody = owner.custody.hold(rollbackOnExit);
 
+  // A committed root is reaped once it exits; it no longer keeps the host alive.
   const releaseCommitted = (observation: Exit): void => {
     try {
       if (call(() => native.release(handle)) !== true)
@@ -1387,6 +1508,7 @@ function createChild(
     schedule();
   };
 
+  // Owned polling stays referenced: the host cannot exit past an undecided child.
   function schedule(): void {
     if (state === 'released') return;
     const committed = state === 'committed';
@@ -1410,6 +1532,7 @@ function createChild(
       if (state === 'committed') return;
       if (state === 'released' || stopRequested)
         throw fail('failed_precondition', STOPPING);
+      // A root that exited before commit leaves its group for terminate().
       if (exitObserved) throw fail('failed_precondition', EXITED);
       call(() => native.commit(handle));
       state = 'committed';
@@ -1422,6 +1545,8 @@ function createChild(
       if (state === 'committed')
         return Promise.reject(fail('failed_precondition', COMMITTED));
       if (state === 'released') return Promise.resolve();
+      // Once requested, commit is refused for good. Concurrent callers share
+      // one attempt; a failed attempt may be retried.
       stopRequested = true;
       stopping ??= stop().finally(() => {
         stopping = undefined;
@@ -1433,8 +1558,17 @@ function createChild(
   return Object.freeze(child);
 }
 
+/**
+ * A held record's tree: held until it is stopped, or its root has exited and
+ * no member remains. `observe` is the record's only observer.
+ */
 interface HeldTree {
+  /**
+   * Releases the record once the root has exited and the tree is empty, and
+   * reports whether it is released. Never signals.
+   */
   settle(): boolean;
+  /** As PlatformOwnedChild.terminate, through the same stop path as roots. */
   stop(signal?: AbortSignal): Promise<void>;
   readonly released: boolean;
 }
@@ -1451,7 +1585,9 @@ function heldTree(
     if (released) return;
     try {
       if (call(() => native.rollbackSync(handle)) === true) return;
-    } catch {}
+    } catch {
+      /* reported below */
+    }
     process.stderr.write(`${UNCONFIRMED}\n`);
   });
   const done = (): void => {
@@ -1461,6 +1597,7 @@ function heldTree(
   return {
     settle(): boolean {
       if (released) return true;
+      // A stop under way is the record's only releaser until it settles.
       if (stopping) return false;
       if (observe().state !== 'exited' || !releaseStoppedGroup(native, handle))
         return false;
@@ -1484,24 +1621,49 @@ function heldTree(
   };
 }
 
+/** An execution child for the launcher; executables and `cwd` fully qualified. */
 export interface LaunchRequest {
+  /** The file CreateProcessW starts. */
   readonly executable: string;
+  /** The child's argv, argv[0] included. */
   readonly argv: readonly string[];
   readonly cwd: string;
+  /** The complete child environment; nothing is inherited. */
   readonly environment: Readonly<Record<string, string>>;
+  /** A stdin pipe; NUL otherwise. */
   readonly stdin: boolean;
 }
 
+/**
+ * A Windows execution child created suspended inside its owned job, so no
+ * descendant can start outside it. Package-internal.
+ */
 export interface LaunchedTree {
   readonly pid: number;
+  /** Named pipes the caller connects to, as their only client, before `resume`. */
   readonly pipes: {
     readonly stdin: string | null;
     readonly stdout: string;
     readonly stderr: string;
   };
+  /**
+   * Runs the child. Throws `failed_precondition` unless this process is the
+   * client of every pipe; the caller then stops the tree, which ends the
+   * child before it ran.
+   */
   resume(): void;
+  /**
+   * The root's exit, polled from `resume`, or seen by a stop or settle.
+   * Rejects with `unavailable` when ownership is lost. A tree its owner
+   * stopped reports SIGKILL and no code.
+   */
   readonly exited: Promise<Exit>;
+  /**
+   * Releases the record once the root has exited and the tree is empty, and
+   * reports whether it is released. Never signals.
+   */
   settle(): boolean;
+  /** As PlatformOwnedChild.terminate, through the same stop path as roots. */
   stop(signal?: AbortSignal): Promise<void>;
 }
 
@@ -1529,6 +1691,7 @@ function launchedTree(
     return observation;
   };
   const tree = heldTree(owner, handle, observe);
+  // Referenced, as Node's own child handles are, until the exit is seen.
   const poll = (): void => {
     timer = undefined;
     if (exitSeen || tree.released) return;
@@ -1552,8 +1715,11 @@ function launchedTree(
   });
 }
 
+/** Package-internal: Windows execution children started inside owned jobs. */
 export interface JobLauncher {
+  /** Loads the addon; throws `capability_unavailable` when launching is unavailable. */
   ready(): void;
+  /** Creates the child suspended inside an owned job. */
   launch(request: LaunchRequest): LaunchedTree;
 }
 
@@ -1569,6 +1735,7 @@ function createOwnedChildHost(options: {
   let native: OwnedChildNative | undefined;
   const custody = createExitCustody();
   let undelivered = false;
+  // Native records survive a failed handle construction until host cleanup.
   const keepUndelivered = (error: unknown): void => {
     if (
       !(error instanceof OwnedChildError) ||
@@ -1582,10 +1749,13 @@ function createOwnedChildHost(options: {
     custody.hold(() => {
       try {
         if (call(() => loaded.rollbackUndelivered()) === true) return;
-      } catch {}
+      } catch {
+        /* reported below */
+      }
       process.stderr.write(`${UNCONFIRMED}\n`);
     });
   };
+  // Native calls are synchronous; a throw keeps undelivered records held.
   const retaining = (run: () => unknown): unknown => {
     try {
       return call(run);
@@ -1646,6 +1816,7 @@ function createOwnedChildHost(options: {
       try {
         stderr = new Socket({ fd: stderrFd, readable: true, writable: false });
       } catch {
+        // Capture is optional; never turn a successful spawn into a failure.
         close(stderrFd, () => undefined);
       }
     }
@@ -1655,6 +1826,7 @@ function createOwnedChildHost(options: {
       : { child };
   };
   const services: OwnedChildServices = {
+    // Native spawn is synchronous; any throw becomes the rejection.
     spawn: (request) =>
       new Promise((resolve) => resolve(spawnNow(request, false).child)),
     spawnWithChannel: (request) =>
@@ -1722,6 +1894,14 @@ function createOwnedChildHost(options: {
   };
 }
 
+/**
+ * Owned daemon roots for startup rollback, on Darwin and Linux (a process
+ * group held by its unreaped root) and Windows (a kill-on-close job held with
+ * the root's process handle). `spawnWithChannel` supports Darwin, Linux and Windows;
+ * other hosts reject it with `capability_unavailable`. Executables and the addon
+ * path must be fully qualified for `os`; ordinary Windows `spawn` refuses
+ * `stdin`. The addon loads on first spawn.
+ */
 export function createOwnedChildServices(options: {
   readonly os: PlatformOperatingSystem;
   readonly nativePath: string;
@@ -1729,6 +1909,13 @@ export function createOwnedChildServices(options: {
   return createOwnedChildHost(options).services;
 }
 
+/**
+ * Windows execution children, held and stopped exactly like daemon roots: one
+ * kill-on-close job per child that forbids breakaway, which the child is
+ * created suspended inside, so no descendant can start outside it. Other
+ * hosts and an addon without `launch` report `capability_unavailable`.
+ * Package-internal: execution processes use it.
+ */
 export function createJobLauncher(options: {
   readonly os: PlatformOperatingSystem;
   readonly nativePath: string;
@@ -1740,6 +1927,7 @@ export function createJobLauncher(options: {
   });
 }
 
+/** Host-injected offline filesystem custody; absent/stale addons fail closed. */
 export function loadMigrationFilesystem(
   nativePath: string,
 ): (
@@ -1766,12 +1954,23 @@ export function loadMigrationFilesystem(
     );
 }
 
+/**
+ * One entry of a folder commit: its components below the anchor folder, the
+ * entry name last, and the identities (`<dev>:<ino>`) the caller checked of
+ * its parent folder and of the entry, or `absent` for a target it found free.
+ */
 export interface FolderCommitEntry {
   readonly components: readonly string[];
   readonly folder: string;
   readonly entry: string;
 }
 
+/**
+ * A rename, hard link or removal relative to checked folder handles, or
+ * (CAN-9912) a private directory created (`mkdir`, entry `absent`) or an
+ * empty one removed (`rmdir`, entry its identity) relative to its checked
+ * parent folder.
+ */
 export type FolderEntryCommit = (
   operation: 'rename' | 'link' | 'unlink' | 'mkdir' | 'rmdir',
   anchor: string,
@@ -1779,6 +1978,20 @@ export type FolderEntryCommit = (
   to?: FolderCommitEntry,
 ) => void;
 
+/**
+ * The addon's handle-relative folder commit (Darwin, Linux, and Windows):
+ * each parent folder is opened from `anchor` without following a link and
+ * must be the one checked, and the operation runs through that handle. On
+ * macOS and Linux it supports `rename`, `link`, and `unlink` (`*at` calls);
+ * on Windows it supports `unlink` and `rename` via `NtCreateFile` relative to
+ * opened ancestor handles plus `FileDispositionInfo` / `FileRenameInfoEx`.
+ * A `rename` to an `absent` target never replaces a name created after the
+ * check (`EEXIST`). `mkdir` / `rmdir` (all platforms, CAN-9912) create a
+ * directory private to the current user (0700, or a protected owner-only
+ * DACL on Windows) or remove an empty one, relative to the checked parent.
+ * Errors keep the addon's code: an errno name, `ERR_MEMORY_FOLDER_CHANGED`
+ * for a folder or entry that is not the one checked.
+ */
 export function loadFolderEntryCommit(
   os: PlatformOperatingSystem,
   nativePath: string,
@@ -1797,11 +2010,19 @@ export function loadFolderEntryCommit(
   };
 }
 
+/** Removes one non-directory name relative to a checked folder handle. */
 export type FolderEntryUnlink = (
   anchor: string,
   entry: FolderCommitEntry,
 ) => void;
 
+/**
+ * The addon's handle-relative unlink of any name but a directory (Darwin,
+ * Linux, Windows; CAN-9912): `folderEntryCommit`'s no-follow walk from
+ * `anchor`, but the leaf may be a link, a FIFO or a file with other links,
+ * and a link leaf goes itself, never its target. A missing leaf is `ENOENT`;
+ * a missing or swapped folder is `ERR_MEMORY_FOLDER_CHANGED`.
+ */
 export function loadFolderEntryUnlink(
   os: PlatformOperatingSystem,
   nativePath: string,
@@ -1815,6 +2036,13 @@ export function loadFolderEntryUnlink(
   };
 }
 
+/**
+ * Full-lifecycle handle-relative atomic file write (Darwin, Linux, Windows):
+ * creates missing directories, writes and syncs a temporary file, publishes
+ * via atomic rename, and cleans up identity-verified temporary files and
+ * created empty directories
+ * on failure strictly relative to opened directory handles under `anchor`.
+ */
 export type ConfinedAtomicWrite = ((
   anchor: string,
   expectedRootIdentity: string,
@@ -1825,9 +2053,19 @@ export type ConfinedAtomicWrite = ((
   deadlineEpochMs: number,
   cancelFlag?: Uint8Array<SharedArrayBuffer>,
 ) => Promise<void>) & {
+  /**
+   * Optional handle-relative single-entry unlink from the same loaded native
+   * addon (`folderEntryUnlink`), carried on the writer so callers that already
+   * receive `confinedWriteAtomic` can also unlink confined files without
+   * opening a second native handle.
+   */
   readonly unlinkEntry?: FolderEntryUnlink;
 };
 
+/**
+ * Loads the addon's async libuv-backed full-lifecycle handle-relative atomic
+ * file writer (`confinedWriteAtomic`, Darwin, Linux, and Windows).
+ */
 export function loadConfinedAtomicWrite(
   os: PlatformOperatingSystem,
   nativePath: string,
@@ -1878,31 +2116,25 @@ export function loadConfinedAtomicWrite(
   );
 }
 
+/** The kernel's credentials for an accepted local socket's peer (CAN-6986). */
 export interface SocketPeer {
   readonly uid: number;
   readonly pid: number;
 }
 
+/**
+ * The addon's socket peer read (Darwin and Linux, CAN-6986): SO_PEERCRED on
+ * Linux, LOCAL_PEERCRED and LOCAL_PEERPID on Darwin, as the kernel recorded
+ * them at connect. Null when it reports no valid credentials.
+ */
 export function loadSocketPeer(
   os: PlatformOperatingSystem,
   nativePath: string,
 ): (fd: number) => SocketPeer | null {
   if (os !== 'darwin' && os !== 'linux')
     throw fail('capability_unavailable', UNSUPPORTED);
-  return socketPeerReader(loadNative(os, nativePath), 'socketPeer');
-}
-
-export function loadLivingSocketPeer(
-  nativePath: string,
-): (fd: number) => SocketPeer | null {
-  return socketPeerReader(loadNative('linux', nativePath), 'livingSocketPeer');
-}
-
-function socketPeerReader(
-  native: unknown,
-  operation: 'socketPeer' | 'livingSocketPeer',
-): (fd: number) => SocketPeer | null {
-  const read = field(native, operation);
+  const native = loadNative(os, nativePath);
+  const read = field(native, 'socketPeer');
   if (typeof read !== 'function')
     throw fail('capability_unavailable', UNSUPPORTED);
   return (fd): SocketPeer | null => {
@@ -1920,6 +2152,7 @@ function socketPeerReader(
   };
 }
 
+/** Linux directory publication has no safe plain-Node no-replace equivalent. */
 export function loadMigrationRenameNoReplace(
   nativePath: string,
 ): (from: string, to: string, identity: string) => void {

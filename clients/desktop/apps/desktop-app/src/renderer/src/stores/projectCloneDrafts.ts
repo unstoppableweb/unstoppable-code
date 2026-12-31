@@ -9,6 +9,8 @@ type ProjectCloneDraft = SidebarPendingProject & {
   readonly nativeJobId?: string;
 };
 
+// The modal host keeps the form state, including successful checkouts. Only
+// the sidebar presentation and the key to resume a draft live here.
 interface ProjectCloneDrafts {
   readonly currentId: string;
   readonly rows: readonly ProjectCloneDraft[];
@@ -41,6 +43,8 @@ export function updateProjectClone(
   }));
 }
 
+// The native job is visible over Remote Control. Only this renderer has
+// the form draft, which owns the desktop retry UI until it is discarded.
 export function jobsWithoutDrafts(
   jobs: readonly CloneJobSnapshot[],
   drafts: readonly ProjectCloneDraft[],
@@ -58,6 +62,8 @@ export function forgetRemovedCloneJobs(
     if (!draft.nativeJobId) continue;
     const job = previous.find((item) => item.id === draft.nativeJobId);
     const current = next.find((item) => item.id === draft.nativeJobId);
+    // Main only emits cancelling for accepted requests. A cleanup failure
+    // stays visible through the native job with its recovery instructions.
     if (
       (job?.status === 'cancelling' &&
         (!current || current.status === 'failed')) ||

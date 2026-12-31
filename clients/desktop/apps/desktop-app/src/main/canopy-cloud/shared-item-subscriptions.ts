@@ -1,3 +1,35 @@
+/**
+ * Install subscriptions for shared items (CAN-2334).
+ *
+ * Desktop tells the signed-in account which shared items it installed so web
+ * can email the user when the owner publishes an update. This module is the
+ * device-local ledger of those installs and the outbox that uploads them.
+ *
+ * Ledger, at `getSharedItemUpdateSubscriptionsFilePath()`:
+ *
+ * - `installs`: one entry per key (`kind:sourceKind:remoteId`) with the
+ *   content hash the install holds and every local copy (`localIds`) that
+ *   came from it. The entry exists while at least one local copy does.
+ * - `byAccount[accountId]`: which keys this device already uploaded to that
+ *   account with their current hash (`syncedKeys`), which keys the server
+ *   holds an install row for from this device, at any hash (`heldKeys`),
+ *   which removals it still owes it (`pendingRemovals`), and whether the
+ *   one-time backfill of installs that predate this module finished
+ *   (`backfillVersion`). A hash change unsyncs a key but leaves it held, so
+ *   an uninstall before the re-upload still owes the account a removal.
+ *
+ * A pending upsert is an install whose key is not in the account's
+ * `syncedKeys`. Uploads go only to a signed-in non-guest account; entries for
+ * one account are never sent under another's credential.
+ *
+ * The ledger is device-local and best effort. A missing, unreadable or
+ * unparseable file reads as empty and is rewritten on the next change. Every
+ * exported entry point resolves or returns without throwing, because callers
+ * fire and forget after their own local write already succeeded, except
+ * recordSharedItemLocalUninstallDurably, whose caller keeps a recovery record
+ * until it resolves.
+ */
+
 import {
   backgroundFailureCode,
   reportBackgroundFailure,
@@ -36,13 +68,20 @@ const BATCH_PATH = '/api/v1/shared-item-subscriptions/batch';
 const BATCH_TIMEOUT_MS = 15_000;
 const LOG_PREFIX = '[shared-item-subscriptions]';
 
+/**
+ * Bump to re-run the backfill for every account, for example when the
+ * collector learns a new source.
+ */
 const CURRENT_BACKFILL_VERSION = 1;
 
+/** One local copy of a shared item, as a call site reports it. */
 export interface SharedItemInstallRecord {
   kind: SharedItemKind;
   remoteId: string;
   sourceKind: SharedItemSourceKind;
+  /** The hash the install holds, or `null` when it is unknown. */
   contentHash: string | null;
+  /** Identifies the local copy, so a second copy keeps the subscription. */
   localId: string;
 }
 
@@ -51,6 +90,7 @@ export type SharedItemUninstallRecord = Omit<
   'contentHash'
 >;
 
+/** A removed local copy, named only by its kind and local id. */
 export type SharedItemLocalUninstallRecord = Pick<
   SharedItemInstallRecord,
   'kind' | 'localId'
@@ -135,6 +175,7 @@ function parseLedgerAccount(
 ): SharedItemSubscriptionLedgerAccount | null {
   if (!isRecord(value)) return null;
   const syncedKeys = parseStringList(value.syncedKeys);
+  // Files written before `heldKeys` existed held exactly what they synced.
   const heldKeys =
     value.heldKeys === undefined ? syncedKeys : parseStringList(value.heldKeys);
   const pendingRemovals = parseStringList(value.pendingRemovals);
@@ -157,8 +198,10 @@ function parseLedgerAccount(
   };
 }
 
+/** Ledgers read as empty because their file couldn't be parsed. */
 const unparsedLedgers = new WeakSet<SharedItemSubscriptionLedger>();
 
+/** Normalize a parsed file, dropping malformed entries instead of failing. */
 function normalizeLedger(value: unknown): SharedItemSubscriptionLedger {
   if (
     !isRecord(value) ||
@@ -202,7 +245,10 @@ async function readLedgerFile(
   try {
     raw = await readFile(getSharedItemUpdateSubscriptionsFilePath(), 'utf8');
   } catch (error) {
+    // A strict read fails on anything but a missing file, which a retry may
+    // then read in full.
     if (strict && !(isRecord(error) && error.code === 'ENOENT')) throw error;
+    // Missing or unreadable: start empty, rewritten on the next change.
     return emptyLedger();
   }
   try {
@@ -227,12 +273,20 @@ async function writeLedgerFile(
 
 let ledgerChain: Promise<unknown> = Promise.resolve();
 
+/**
+ * Run one ledger read-modify-write at a time, so concurrent fire-and-forget
+ * calls cannot overwrite each other's changes.
+ */
 function serializeLedger<T>(operation: () => Promise<T>): Promise<T> {
   const pending = ledgerChain.then(operation, operation);
   ledgerChain = pending.catch(() => undefined);
   return pending;
 }
 
+/**
+ * Apply `mutate` to the current ledger and persist it when it reports a
+ * change. Resolves with `mutate`'s result.
+ */
 function updateLedger<T>(
   mutate: (ledger: SharedItemSubscriptionLedger) => {
     changed: boolean;
@@ -243,6 +297,8 @@ function updateLedger<T>(
   return serializeLedger(async () => {
     const ledger = await readLedgerFile(durable);
     const { changed, result } = mutate(ledger);
+    // A durable update rewrites an unchanged ledger too: a write whose flush
+    // failed may not be on disk yet. One that can't be parsed stays as found.
     if (changed || (durable && !unparsedLedgers.has(ledger)))
       await writeLedgerFile(ledger, durable);
     return result;
@@ -260,6 +316,7 @@ export function readCommittedInstallSubscriptionVersion(
   });
 }
 
+/** Confirm the local outbox before a committed install discards its journal. */
 export async function recordCommittedSharedItemInstall(
   record: SharedItemInstallRecord,
   recovery: 'live' | 'replay',
@@ -269,6 +326,8 @@ export async function recordCommittedSharedItemInstall(
     throw new Error('Invalid workflow subscription.');
   await serializeLedger(async () => {
     const ledger = await readLedgerFile();
+    // An older intent can attach its local copy without replacing an
+    // intervening hash write. Intents without a version keep an existing hash.
     const key = sharedItemSubscriptionKey(record);
     const current =
       recovery === 'replay' ? findInstall(ledger, key) : undefined;
@@ -289,6 +348,7 @@ export async function recordCommittedSharedItemInstall(
   });
 }
 
+/** The current ledger, read after every change queued before this call. */
 export function readSharedItemSubscriptionLedger(): Promise<SharedItemSubscriptionLedger> {
   return serializeLedger(readLedgerFile).catch(() => emptyLedger());
 }
@@ -333,6 +393,7 @@ function accountState(
   return created;
 }
 
+/** Re-upload `key` to every account on the next flush. */
 function markUnsyncedEverywhere(
   ledger: SharedItemSubscriptionLedger,
   key: string,
@@ -342,6 +403,10 @@ function markUnsyncedEverywhere(
   }
 }
 
+/**
+ * A malformed hash would make the server reject the whole batch, so it is
+ * recorded as unknown instead and the server records the live hash.
+ */
 function normalizeContentHash(
   item: Omit<SharedItemInstallRecord, 'localId'>,
 ): string | null {
@@ -372,6 +437,11 @@ function isValidRecordIdentity(item: {
   );
 }
 
+/**
+ * Add one local copy to the ledger. A new key, or a known key with a
+ * different hash, becomes a pending upsert for every account, and any
+ * removal still owed for the key is cancelled.
+ */
 function applyInstall(
   ledger: SharedItemSubscriptionLedger,
   record: SharedItemInstallRecord,
@@ -411,6 +481,11 @@ function applyInstall(
   return changed;
 }
 
+/**
+ * Remove one local copy. When it was the last one the entry goes, which
+ * cancels any upsert not yet sent, and every account that already holds the
+ * key, at any hash, is owed a removal.
+ */
 function applyUninstall(
   ledger: SharedItemSubscriptionLedger,
   record: SharedItemUninstallRecord,
@@ -420,6 +495,10 @@ function applyUninstall(
   return removeLocalCopy(ledger, existing, record.localId);
 }
 
+/**
+ * Remove one local copy from every entry of `kind` that lists it, for call
+ * sites that can no longer tell which share the copy came from.
+ */
 function applyLocalUninstall(
   ledger: SharedItemSubscriptionLedger,
   record: SharedItemLocalUninstallRecord,
@@ -452,6 +531,10 @@ function removeLocalCopy(
   return true;
 }
 
+/**
+ * Merge backfilled installs. Known keys gain the backfilled local ids; a
+ * stored hash fills in an unknown one but never replaces a recorded hash.
+ */
 function applyBackfill(
   ledger: SharedItemSubscriptionLedger,
   records: readonly SharedItemInstallRecord[],
@@ -476,6 +559,10 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.name : typeof error;
 }
 
+/**
+ * Record that a local copy of a shared item was installed, then upload it in
+ * the background. Call after the local write succeeded. Never throws.
+ */
 export function recordSharedItemInstall(input: SharedItemInstallRecord): void {
   try {
     if (!isValidRecordIdentity(input)) {
@@ -506,6 +593,10 @@ export function recordSharedItemInstall(input: SharedItemInstallRecord): void {
   }
 }
 
+/**
+ * Record that a local copy of a shared item was removed, then upload any
+ * resulting removal in the background. Never throws.
+ */
 export function recordSharedItemUninstall(
   input: SharedItemUninstallRecord,
 ): void {
@@ -537,15 +628,27 @@ export function recordSharedItemUninstall(
   }
 }
 
+/**
+ * Record that a local copy was removed when the call site cannot name the
+ * share it came from: every recorded install of `kind` listing `localId`
+ * drops it, and any removal that leaves is uploaded in the background.
+ * Never throws.
+ */
 export function recordSharedItemLocalUninstall(
   input: SharedItemLocalUninstallRecord,
 ): void {
   void recordLocalUninstall(input, false).catch(logUninstallRecordFailure);
 }
 
+/**
+ * recordSharedItemLocalUninstall, but resolves once the ledger change is on
+ * disk and rejects when it can't be written. The upload stays in the
+ * background.
+ */
 export function recordSharedItemLocalUninstallDurably(
   input: SharedItemLocalUninstallRecord,
 ): Promise<void> {
+  // A ledger that can't be read must not pass as one with nothing to remove.
   return recordLocalUninstall(input, true);
 }
 
@@ -580,6 +683,12 @@ function logUninstallRecordFailure(error: unknown): void {
   });
 }
 
+/**
+ * Collect shared items installed before this module existed and merge them
+ * into the ledger. Rejects when the collector or any one of its sources
+ * failed, after merging what it found, so the flush uploads those but does
+ * not mark the backfill complete.
+ */
 export async function runSharedItemSubscriptionBackfill(): Promise<
   SharedItemInstallRecord[]
 > {
@@ -594,6 +703,7 @@ export async function runSharedItemSubscriptionBackfill(): Promise<
   return records;
 }
 
+/** The signed-in non-guest account id, or `null` for none or unknown. */
 async function readUploadAccountId(): Promise<string | null> {
   try {
     const result = await readCanopyCloudAccountWithStatus();
@@ -637,6 +747,10 @@ function removalFromKey(
   });
 }
 
+/**
+ * Collect what `accountId` is owed. Entries the server would reject as
+ * malformed are settled here, so one bad entry cannot fail every batch.
+ */
 function collectPendingWork(
   ledger: SharedItemSubscriptionLedger,
   accountId: string,
@@ -684,6 +798,12 @@ function isSettled(result: SharedItemSubscriptionItemResult): boolean {
   return result.ok || isPermanentSharedItemSubscriptionError(result.code);
 }
 
+/**
+ * Record one chunk's per-item results for `accountId`. Permanent failures
+ * settle like successes; transient ones stay pending. An upsert only counts
+ * when the ledger still holds the hash that was sent, and a successful upsert
+ * for an item uninstalled meanwhile is owed a removal.
+ */
 function applyChunkResults(
   ledger: SharedItemSubscriptionLedger,
   accountId: string,
@@ -728,6 +848,7 @@ function chunk<T>(items: readonly T[], size: number): T[][] {
   return chunks;
 }
 
+/** Send one chunk. Returns `false` when the whole request failed. */
 async function sendChunk(
   accountId: string,
   operations: readonly BatchOperation[],
@@ -806,6 +927,8 @@ async function flushOnce(): Promise<void> {
     collectPendingWork(ledger, accountId, sourceKey),
   );
   for (const operations of chunk(pending, MAX_SHARED_ITEM_BATCH_SIZE)) {
+    // `requestCanopyCloudJson` resolves credentials per request. Never send
+    // one account's entries under another account's key.
     if ((await readUploadAccountId()) !== accountId) return;
     if (!(await sendChunk(accountId, operations))) return;
   }
@@ -821,6 +944,12 @@ async function flushOnce(): Promise<void> {
 let flushInFlight: Promise<void> | null = null;
 let flushRequested = false;
 
+/**
+ * Upload pending upserts and removals for the signed-in non-guest account.
+ * Single-flight: a call while a flush runs joins it, and the flush runs once
+ * more afterwards so a change recorded mid-flight is not left waiting for the
+ * next trigger. There is no retry timer. Never rejects.
+ */
 export function flushSharedItemSubscriptions(): Promise<void> {
   if (flushInFlight !== null) {
     flushRequested = true;
@@ -848,7 +977,15 @@ export function flushSharedItemSubscriptions(): Promise<void> {
   return flushInFlight;
 }
 
+/**
+ * Flush whenever the signed-in non-guest account changes, which covers
+ * sign-in and account switches. Re-persisting the same account (capability
+ * re-probes, token refreshes) and guest sessions do not trigger a flush.
+ * Returns an unsubscribe closure.
+ */
 export function subscribeSharedItemSubscriptionFlush(): () => void {
+  // `undefined` is "not yet observed", so the first real account always
+  // flushes, including when that first event is the sign-in itself.
   let lastAccountId: string | null | undefined;
   return subscribeCanopyCloudAccountChanges((entry): void => {
     const id =

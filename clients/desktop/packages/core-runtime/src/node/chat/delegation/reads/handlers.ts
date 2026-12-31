@@ -33,7 +33,6 @@ import {
   MAX_MANAGED_DELEGATION_LIFETIME_LIMIT,
   managedDelegationEffectiveLifetimeLimit,
   normalizeManagedDelegationLifetimeLimit,
-  type DelegationModelDiscovery,
 } from '@canopy/protocol/delegation/discovery';
 import {
   defineRuntimeModule,
@@ -45,8 +44,6 @@ import {
 } from '../../../../runtime/errors';
 import type {
   CanopyDispatcherHandlerMap,
-  CanopyDispatcherQueryParams,
-  CanopyDispatcherQueryResult,
   CanopyDispatcherStreamHandlerMap,
   CanopyHandlerContext,
 } from '../../../../runtime/types';
@@ -57,8 +54,6 @@ import {
 } from '../../../w5/worktree-storage-keys';
 import { ChatDelegationLogs } from '../../storage/chat-delegation-log';
 import { ChatStorageV2 } from '../../storage/chat-storage-v2';
-import { confinementErrorIn } from '../../storage/confined-fs';
-import { ChatScopePathEscapeError } from '../../host/workspace/chat-scope-paths';
 import {
   DELEGATION_COMPATIBILITY_PAGE_LIMITS,
   type ChildStreamCompatibilityPageReply,
@@ -95,83 +90,86 @@ import {
   type DelegationLifetimeSnapshot,
 } from './lifetime-store';
 
+/** How long a change/summary git read may take before aborting. */
 const ISOLATED_READ_TIMEOUT_MS = 30_000;
 
+/**
+ * Scope-bound transcript reader opened once per delegation read request after
+ * host confinement checks succeed.
+ */
 export interface CoreDelegationScopedTranscriptReader {
-  readonly ownsChatStorage: boolean;
+  /** Resolves last-activity timestamp for a stream-backed delegation record. */
   readonly resolveActivity: (
     input: DelegationRecordReadInput,
   ) => Promise<number>;
+  /** Resolves all generations (legacy prefix + registry) for a stream-backed record. */
   readonly resolveGenerationList: (
     input: DelegationRecordReadInput,
   ) => Promise<readonly ResolvedDelegationGeneration[]>;
+  /** Resolves one generation header for a stream-backed record. */
   readonly resolveGenerationHeader: (
     input: DelegationRecordReadInput,
     runGeneration: number,
   ) => Promise<ResolvedDelegationGeneration>;
+  /** Reads one bounded compatibility transcript page for a stream-backed generation. */
   readonly readCompatibilityPage: (
     request: ChildStreamCompatibilityPageRequest,
   ) => Promise<ChildStreamCompatibilityPageReply>;
+  /**
+   * Verifies `params.chatId` exists in the format-v4 scope and refuses
+   * stream-backed runs before falling back to reading the legacy delegate log.
+   */
   readonly assertDelegationLogReadable: (
     params: DelegationTranscriptGetParams,
   ) => Promise<void>;
-  readonly readDelegationLog: (
-    params: DelegationTranscriptGetParams,
-  ) => Promise<DelegationTranscriptGetResult['items']>;
 }
 
+/**
+ * Optional read-only chat-host seam feeding format-v4 and stream-backed
+ * `core.managedDelegation.*` reads (`roots.list`, `tree.get`, `transcript.get`,
+ * `transcript.page`). When absent or unavailable, those four reads keep their
+ * `capability_unavailable` refusal so the host falls back in process.
+ */
 export interface CoreDelegationTranscriptReader {
+  /** Whether the backing chat repository is currently composed and ready. */
   readonly isAvailable: () => boolean;
+  /**
+   * Enforces host path confinement once for `scope` and returns a scope-bound
+   * reader reused across all record lookups in the request.
+   */
   readonly openScope: (
     scope: DelegationScopeParams,
   ) => Promise<CoreDelegationScopedTranscriptReader>;
-  readonly readArchivedContainer?: (
-    params: DelegationTranscriptGetParams,
-    context: CanopyHandlerContext,
-  ) => Promise<DelegationTranscriptGetResult>;
-}
-
-type TurnReadParams<
-  N extends keyof typeof CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS,
-> = CanopyDispatcherQueryParams<
-  typeof CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS,
-  N
->;
-
-export interface CoreDelegationTurnReads {
-  readonly models: (
-    params: TurnReadParams<'core.managedDelegation.models.list'>,
-    context: CanopyHandlerContext,
-  ) => Promise<DelegationModelDiscovery | null>;
-  readonly output: (
-    params: TurnReadParams<'core.managedDelegation.output.read'>,
-    context: CanopyHandlerContext,
-  ) => Promise<CanopyDispatcherQueryResult<
-    typeof CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS,
-    'core.managedDelegation.output.read'
-  > | null>;
 }
 
 export interface CoreDelegationReadHost {
-  readonly turnReads?: CoreDelegationTurnReads;
-  readonly readHistoryTranscript?: (
-    params: DelegationTranscriptGetParams,
-    context: CanopyHandlerContext,
-  ) => Promise<DelegationTranscriptGetResult>;
+  /** Resolves the delegation storage directory (`.../worktree-data/<key>/delegation`). */
   readonly delegationDirectory: (scope: DelegationScopeParams) => string;
+  /** Resolves the workspace root directory (`.../workspaces/<projectId>`). */
   readonly workspaceRoot: (projectId: string) => string;
+  /** Checks whether the worktree directory is currently available on disk. */
   readonly worktreeExists: (scope: DelegationScopeParams) => Promise<boolean>;
+  /**
+   * Reads the user's configured `managedDelegationLifetimeLimit` preference.
+   * Returning `{ readable: false }` reports `read_failed` (fail-closed).
+   */
   readonly readLifetimeLimitPreference: () => Promise<
     | { readonly readable: true; readonly value: unknown }
     | { readonly readable: false }
   >;
+  /** Builds the side-effect-free Allowed models catalog. */
   readonly getModelPolicyCatalog: () =>
     | ManagedDelegationPolicyCatalog
     | Promise<ManagedDelegationPolicyCatalog>;
+  /** Live activity tracker backing `activity.list` and `activity.events`. */
   readonly activityStore: DelegationActivityStore;
+  /** Lifetime status tracker backing `lifetime.status` and `lifetime.events`. */
   readonly lifetimeTracker?: DelegationLifetimeTracker;
+  /** Lifetime cap override for tests; defaults to `MAX_MANAGED_DELEGATION_LIFETIME_LIMIT`. */
   readonly lifetimeCap?: number;
+  /** Private local-worker boundary for isolated worktree inspection. */
   readonly worktreeReads: DelegationWorktreeReadWorker;
+  /** Optional chat-host transcript reader for format-v4 / stream-backed delegation reads. */
   readonly transcriptReader?: CoreDelegationTranscriptReader;
 }
 
@@ -221,24 +219,22 @@ function unavailable(message: string): CanopyOperationError {
   });
 }
 
-async function readingChatStorage<T>(read: () => Promise<T>): Promise<T> {
-  try {
-    return await read();
-  } catch (error) {
-    if (error instanceof CanopyOperationError) throw error;
-    const refusal = confinementErrorIn(error);
-    if (refusal === undefined) throw error;
-    throw refusal instanceof ChatScopePathEscapeError
-      ? invalidRequest('Invalid chat scope identifier.')
-      : unavailable('Delegation transcript read failed.');
-  }
-}
-
+/**
+ * Isolated worktree reads must open files only through confined primitives.
+ * macOS (`O_NOFOLLOW_ANY`) and Linux (descriptor-relative `O_NOFOLLOW` walk)
+ * refuse a link in any component. Windows has no no-follow open, so the
+ * worker takes file bytes only from the owned-child addon's handle-anchored
+ * walk, which refuses every reparse point and reads only a one-link file whose
+ * identity is unchanged across the read; its pathname checks only classify
+ * entries, and anything it cannot prove fails closed. Any other host has no
+ * confined reader, so the caller reads in process.
+ */
 function assertConfinedReadsSupported(): void {
   let os: ReturnType<typeof delegationHostOperatingSystem>;
   try {
     os = delegationHostOperatingSystem();
   } catch {
+    // Ports not installed yet: the read itself fails closed.
     return;
   }
   if (os === 'darwin' || os === 'linux' || os === 'win32' || os === null) {
@@ -300,13 +296,9 @@ function latestTranscript(
 ): AgentDelegationTranscript | undefined {
   return transcripts
     .filter((transcript) => transcript.delegationId === delegationId)
-    .reduce<AgentDelegationTranscript | undefined>(
-      (latest, transcript) =>
-        !latest || transcript.runGeneration > latest.runGeneration
-          ? transcript
-          : latest,
-      undefined,
-    );
+    .reduce<
+      AgentDelegationTranscript | undefined
+    >((latest, transcript) => (!latest || transcript.runGeneration > latest.runGeneration ? transcript : latest), undefined);
 }
 
 function readMetadataOrFailClosed(
@@ -330,20 +322,15 @@ function activeTranscriptReader(
     : undefined;
 }
 
-function assertJournalReadableBy(
-  reader: CoreDelegationScopedTranscriptReader,
-): void {
-  if (!reader.ownsChatStorage) {
-    throw canopyCapabilityUnavailableError(
-      'Uncheckpointed journal-backed chat storage requires the owning writer.',
-    );
-  }
-}
-
-async function assertFormat4RepositoryRead(
+/**
+ * Ensures repository-backed delegation reads only touch checkpointed format-v4
+ * scopes where `loadChildReadScope` takes the strictly read-only checkpoint path
+ * instead of falling through to `repository.load()` (which can open/checkpoint
+ * journals, run recovery mutations, or sweep staging).
+ */
+async function assertCheckpointedFormat4ForRepositoryRead(
   host: CoreDelegationReadHost,
   scope: DelegationScopeParams,
-  reader: CoreDelegationScopedTranscriptReader,
 ): Promise<void> {
   const store = new ChatStorageV2(
     host.workspaceRoot(scope.projectId),
@@ -356,7 +343,9 @@ async function assertFormat4RepositoryRead(
     );
   }
   if ((await store.journalFile()) !== undefined) {
-    assertJournalReadableBy(reader);
+    throw canopyCapabilityUnavailableError(
+      'Uncheckpointed journal-backed chat storage requires the owning writer.',
+    );
   }
 }
 
@@ -444,12 +433,10 @@ async function readRoots(
   const scopedReader = reader ? await reader.openScope(params) : undefined;
   const directory = host.delegationDirectory(params);
   const storage = new FileDelegationStorage(path.join(directory, 'runs'));
-  const { records, missing } = await storage.loadReadOnly({
-    skipInvalid: true,
-  });
-  if (missing) {
+  if (!(await storage.validateDirectoryReadOnly())) {
     return { entries: [] };
   }
+  const records = await storage.load();
   const grouped = new Map<
     string,
     { readonly records: StoredDelegation[]; lastActivityAt: number }
@@ -475,7 +462,7 @@ async function readRoots(
         );
       }
       if (!checkedFormat4Scope) {
-        await assertFormat4RepositoryRead(host, params, scopedReader);
+        await assertCheckpointedFormat4ForRepositoryRead(host, params);
         checkedFormat4Scope = true;
       }
       activity = await scopedReader.resolveActivity({ record, readMetadata });
@@ -524,12 +511,10 @@ async function readTree(
   const storage = new FileDelegationStorage(
     path.join(host.delegationDirectory(params), 'runs'),
   );
-  const { records, missing } = await storage.loadReadOnly({
-    skipInvalid: true,
-  });
-  if (missing) {
+  if (!(await storage.validateDirectoryReadOnly())) {
     return { entries: [] };
   }
+  const records = await storage.load();
   const retained = records.filter(
     (record) =>
       record.parent.projectId === params.projectId &&
@@ -560,15 +545,7 @@ async function readTree(
       : (legacyPrefixView(record).history?.[0]?.createdAt ?? record.createdAt);
   };
   const selected = [...retained]
-    .sort(
-      (left, right) =>
-        createdAtOf(left) - createdAtOf(right) ||
-        (left.state.delegationId < right.state.delegationId
-          ? -1
-          : left.state.delegationId > right.state.delegationId
-            ? 1
-            : 0),
-    )
+    .sort((left, right) => createdAtOf(left) - createdAtOf(right))
     .slice(-1000);
   const streamRuns = new Map<
     StoredDelegation,
@@ -584,7 +561,7 @@ async function readTree(
         );
       }
       if (!checkedFormat4Scope) {
-        await assertFormat4RepositoryRead(host, params, scopedReader);
+        await assertCheckpointedFormat4ForRepositoryRead(host, params);
         checkedFormat4Scope = true;
       }
       streamRuns.set(
@@ -695,7 +672,6 @@ async function readTree(
 async function readTranscript(
   host: CoreDelegationReadHost,
   params: DelegationTranscriptGetParams,
-  context: CanopyHandlerContext,
 ): Promise<DelegationTranscriptGetResult> {
   assertValidId(params.projectId, 'projectId');
   assertValidId(params.worktreeId, 'worktreeId');
@@ -704,9 +680,6 @@ async function readTranscript(
   if (params.archivedContainerId !== undefined) {
     assertValidId(params.archivedContainerId, 'archivedContainerId');
   }
-  const readArchived = host.transcriptReader?.readArchivedContainer;
-  if (params.archivedContainerId && !params.standaloneHistory && readArchived)
-    return readArchived(params, context);
   if (params.standaloneHistory || params.archivedContainerId) {
     throw canopyCapabilityUnavailableError(
       'Archived delegation transcripts require an archive store.',
@@ -727,14 +700,17 @@ async function readTranscript(
   const format = await store.format();
   if (format === 'v4') {
     if (!scopedReader) {
+      // Format v4 scopes keep delegate transcripts in registered child streams,
+      // including checkpointed ones whose journal is gone; only the chat host
+      // reads those, so Electron main serves them in process.
       throw canopyCapabilityUnavailableError(
         'Format v4 chat storage requires the chat host.',
       );
     }
     if ((await store.journalFile()) !== undefined) {
-      assertJournalReadableBy(scopedReader);
-      await scopedReader.assertDelegationLogReadable(params);
-      return { items: await scopedReader.readDelegationLog(params) };
+      throw canopyCapabilityUnavailableError(
+        'Uncheckpointed journal-backed chat storage requires the owning writer.',
+      );
     }
     await scopedReader.assertDelegationLogReadable(params);
     const logs = new ChatDelegationLogs(
@@ -811,6 +787,9 @@ async function readStreamTranscriptPage(
   if (encodedBudget <= 2) {
     throw unavailable('The delegation transcript is unavailable.');
   }
+  // Sequences are nonnegative, so beforeSequence 0 is an empty range. The
+  // protocol accepts 0 and the legacy path answers an empty page, but the
+  // repository rejects values below 1, so answer it here.
   if (!header.stream || unchangedHeader || params.beforeSequence === 0) {
     return envelope;
   }
@@ -884,7 +863,7 @@ async function readTranscriptPage(
         'Stream-backed delegation records require a transcript reader.',
       );
     }
-    await assertFormat4RepositoryRead(host, params, scopedReader);
+    await assertCheckpointedFormat4ForRepositoryRead(host, params);
     const header = await scopedReader.resolveGenerationHeader(
       { record, readMetadata },
       params.runGeneration ?? record.state.runGeneration,
@@ -1172,7 +1151,7 @@ async function readManagedDelegationGet(
         'Stream-backed delegation records require a transcript reader.',
       );
     }
-    await assertFormat4RepositoryRead(host, target, scopedReader);
+    await assertCheckpointedFormat4ForRepositoryRead(host, target);
     const header = await scopedReader.resolveGenerationHeader(
       { record, readMetadata },
       record.state.runGeneration,
@@ -1249,29 +1228,26 @@ async function readManagedDelegationList(
   };
 }
 
+/** Creates the query and stream handlers for `core.managedDelegation.*` reads. */
 export function createCoreDelegationReadHandlers(
   host: CoreDelegationReadHost,
 ): CoreDelegationReadHandlers {
+  // Delegation host ports are installed by the host's chat seam installer
+  // (core-daemon's installDaemonChatHostPorts), never by this module.
   const lifetimeTracker =
     host.lifetimeTracker ??
     new DelegationLifetimeTracker((scope) => readLifetimeSnapshot(host, scope));
 
   const queries: CoreDelegationReadQueryHandlers = {
-    'core.managedDelegation.roots.list': (params) =>
-      readingChatStorage(() => readRoots(host, params)),
-    'core.managedDelegation.tree.get': (params) =>
-      readingChatStorage(() => readTree(host, params)),
+    'core.managedDelegation.roots.list': (params) => readRoots(host, params),
+    'core.managedDelegation.tree.get': (params) => readTree(host, params),
     'core.managedDelegation.activity.list':
       (): Promise<DelegationActivityListResult> =>
         Promise.resolve({ items: host.activityStore.listChatActivity() }),
-    'core.managedDelegation.transcript.get': (params, context) =>
-      params.standaloneHistory &&
-      !params.archivedContainerId &&
-      host.readHistoryTranscript
-        ? host.readHistoryTranscript(params, context)
-        : readingChatStorage(() => readTranscript(host, params, context)),
+    'core.managedDelegation.transcript.get': (params) =>
+      readTranscript(host, params),
     'core.managedDelegation.transcript.page': (params) =>
-      readingChatStorage(() => readTranscriptPage(host, params)),
+      readTranscriptPage(host, params),
     'core.managedDelegation.worktree.summary': (params, context) =>
       readWorktreeSummary(host, params, context.signal),
     'core.managedDelegation.lifetime.status': async (
@@ -1304,11 +1280,9 @@ export function createCoreDelegationReadHandlers(
     'core.managedDelegation.changes.get': (params, context) =>
       readChanges(host, params, context.signal),
     'core.managedDelegation.get': (params, context) =>
-      readingChatStorage(() => readManagedDelegationGet(host, params, context)),
+      readManagedDelegationGet(host, params, context),
     'core.managedDelegation.list': (params, context) =>
-      readingChatStorage(() =>
-        readManagedDelegationList(host, params, context),
-      ),
+      readManagedDelegationList(host, params, context),
     'core.managedDelegation.lifetime.get': async (params, context) => {
       assertUserCaller(context);
       const target = assertChatScope(params);
@@ -1321,12 +1295,8 @@ export function createCoreDelegationReadHandlers(
       }
       return lifetimeOf(await lifetimeTracker.getLifetimeStatus(scope));
     },
-    'core.managedDelegation.models.list': async (params, context) =>
-      (await host.turnReads?.models(params, context)) ??
-      agentTurnOnly('Model discovery')(),
-    'core.managedDelegation.output.read': async (params, context) =>
-      (await host.turnReads?.output(params, context)) ??
-      agentTurnOnly('A result read')(),
+    'core.managedDelegation.models.list': agentTurnOnly('Model discovery'),
+    'core.managedDelegation.output.read': agentTurnOnly('A result read'),
   };
 
   const streams: CoreDelegationReadStreamHandlers = {
@@ -1362,6 +1332,7 @@ export function createCoreDelegationReadHandlers(
   return { queries, streams, lifetimeTracker };
 }
 
+/** Composes the `core.managedDelegation.reads` module for core-daemon or tests. */
 export function createCoreDelegationReadModule(
   host: CoreDelegationReadHost,
 ): RuntimeModule {

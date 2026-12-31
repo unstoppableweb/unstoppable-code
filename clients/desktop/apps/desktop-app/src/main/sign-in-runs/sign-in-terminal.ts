@@ -34,7 +34,9 @@ export interface SignInTerminalOptions {
   getEnhancedEnvFn?: typeof getEnhancedEnv;
   getClaudeBinaryPath?: () => string;
   getGhBinaryPath?: () => string;
+  /** Override for the working directory used when spawning login binaries. */
   homedirFn?: () => string;
+  /** Override for the SIGTERM → SIGKILL grace period (ms). */
   sigtermGraceMs?: number;
 }
 
@@ -44,6 +46,7 @@ export interface SignInTerminalInput {
   cols: number;
   rows: number;
   verifiedOpenCodeExecutable?: string;
+  /** See `SignInTerminalStartRequest.remote`. */
   remote?: boolean;
   emitter: SignInTerminalEmitter;
 }
@@ -72,7 +75,9 @@ function forceKillPtyTree(pty: IPty): void {
   }
   try {
     pty.kill();
-  } catch {}
+  } catch {
+    // best effort
+  }
 }
 
 function destroyPtyIfAvailable(pty: IPty): void {
@@ -85,15 +90,21 @@ function destroyPtyIfAvailable(pty: IPty): void {
   }
   try {
     destroy.call(pty);
-  } catch {}
+  } catch {
+    // best effort
+  }
 }
 
+// Programming errors stay defects; matches PROGRAMMING_ERROR_NAMES in the
+// renderer's inline-app-error.ts.
 const PROGRAMMING_ERROR_NAMES = new Set([
   'TypeError',
   'RangeError',
   'ReferenceError',
   'SyntaxError',
 ]);
+// node-pty's native module failing to load is a packaging defect, not
+// something security software did to the sign-in program.
 const NATIVE_MODULE_ERROR_CODES = new Set([
   'MODULE_NOT_FOUND',
   'ERR_DLOPEN_FAILED',
@@ -113,6 +124,7 @@ function errorCode(error: Error): string | undefined {
   return typeof code === 'string' ? code : undefined;
 }
 
+/** Picks the log reason only; never decides the classification. */
 function launchFailureReason(
   error: unknown,
   windowsErrorCode: number | undefined,
@@ -137,6 +149,7 @@ function launchFailureReason(
   return 'other';
 }
 
+/** node-pty's Windows launch errors end with `error code: N`. */
 function parseWindowsErrorCode(
   error: unknown,
   platform: string | null,
@@ -148,6 +161,12 @@ function parseWindowsErrorCode(
   return Number.isSafeInteger(value) ? value : undefined;
 }
 
+/**
+ * Marks a launch failure as `external.sign_in_launch_failed` (CAN-6895) in
+ * place; the caller rethrows the same object, so identity checks still hold.
+ * Non-errors, programming errors and native-module load failures stay
+ * defects. Logs one line without the path, message or environment.
+ */
 function classifySignInLaunchFailure(
   error: unknown,
   provider: SignInTerminalProvider,
@@ -166,10 +185,13 @@ function classifySignInLaunchFailure(
       windowsErrorCode,
       classified,
     });
-  } catch {}
+  } catch {
+    // Logging must never change the launch failure.
+  }
   if (classified) classifyError(error, 'external.sign_in_launch_failed');
 }
 
+/** The only commands a sign-in terminal may run (custody rule 4). */
 export function signInCommandFor(
   provider: SignInTerminalProvider,
   paths: { claude: () => string; gh: () => string },
@@ -201,6 +223,7 @@ export class SignInTerminal {
     signal: string | null;
   }) => void = () => undefined;
 
+  /** Resolves once with the exit, including forced cleanup. */
   readonly exit: Promise<{ exitCode: number | null; signal: string | null }>;
 
   constructor(input: SignInTerminalInput, options: SignInTerminalOptions = {}) {
@@ -229,6 +252,10 @@ export class SignInTerminal {
       },
       input.verifiedOpenCodeExecutable,
     );
+    // Auth login shells should not inherit user-configured Canopy
+    // environments. The github (`gh auth login`) flow also must not inject the
+    // Canopy-managed PAT as GH_TOKEN because gh refuses interactive login when
+    // a token is already present.
     const enhancedEnv = (options.getEnhancedEnvFn ?? getEnhancedEnv)({
       environment: false,
       ...(['github', 'opencode'].includes(provider)
@@ -240,12 +267,21 @@ export class SignInTerminal {
       TERM: 'xterm-256color',
       COLORTERM: 'truecolor',
       LANG: enhancedEnv.LANG ?? DEFAULT_LANG,
+      // Claude Code opens the system browser with its localhost callback URL,
+      // so sign-in finishes without pasting a code; overriding BROWSER would
+      // discard that URL. That only works at this computer: a sign-in another
+      // computer started through Remote Control gets BROWSER=echo, so Claude
+      // Code prints its link and paste-code prompt into the tunneled terminal
+      // instead of opening a browser here. E2E builds must never open an OS
+      // browser. GitHub's device flow also keeps its defaults.
       ...((provider === 'claude' && !__CANOPY_E2E__ && input.remote !== true) ||
       provider === 'github'
         ? {}
         : { BROWSER: 'echo' }),
     };
 
+    // Only a throw from the spawn itself is a launch failure; listener setup
+    // failures below keep their existing handling.
     const cwd = (options.homedirFn ?? homedir)();
     let spawned = false;
     try {
@@ -308,7 +344,9 @@ export class SignInTerminal {
     }
     try {
       this.pty.resize(cols, rows);
-    } catch {}
+    } catch {
+      // Resizing a dying PTY can throw on some platforms; ignore.
+    }
   }
 
   stop(): void {
@@ -317,7 +355,9 @@ export class SignInTerminal {
     }
     try {
       this.pty.kill('SIGTERM');
-    } catch {}
+    } catch {
+      // best effort
+    }
     if (this.done) {
       return;
     }
@@ -365,12 +405,16 @@ export class SignInTerminal {
 
     try {
       this.dataDisposable?.dispose();
-    } catch {}
+    } catch {
+      // best effort
+    }
     this.dataDisposable = null;
 
     try {
       this.exitDisposable?.dispose();
-    } catch {}
+    } catch {
+      // best effort
+    }
     this.exitDisposable = null;
 
     destroyPtyIfAvailable(this.pty);

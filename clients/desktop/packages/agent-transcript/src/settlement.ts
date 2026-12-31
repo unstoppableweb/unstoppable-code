@@ -5,6 +5,7 @@ import {
 import type { PersistedChatMessage, ToolInterruption } from './types';
 import { isRootUserTurnBoundary } from './lib/turn-boundary';
 
+/** A pure policy shared by persistence and restore projections. Times are epoch ms. */
 export function selectInterruptedSettlementTime(input: {
   detectedAt: number;
   startedAt?: number;
@@ -36,6 +37,7 @@ export function selectInterruptedSettlementTime(input: {
   );
 }
 
+/** Never infer synthetic origin from output text alone. */
 export function isSyntheticSettlementMessage(
   message: PersistedChatMessage,
 ): boolean {
@@ -120,6 +122,7 @@ export function persistedInterruptedSettlementTime(
   });
 }
 
+/** Blocks that mark time or context rather than carry the turn's work. */
 function isSettlementMarkerBlock(
   block: PersistedChatMessage['blocks'][number],
 ): boolean {
@@ -131,6 +134,7 @@ function isSettlementMarkerBlock(
   );
 }
 
+/** Whether the answer tracker must look past this row. */
 function isIgnoredAnswerRow(message: PersistedChatMessage): boolean {
   return (
     Boolean(message.parentBlockId) ||
@@ -141,6 +145,7 @@ function isIgnoredAnswerRow(message: PersistedChatMessage): boolean {
   );
 }
 
+/** A nonblank assistant text that reports no question or failure. */
 function isAnswerRow(message: PersistedChatMessage): boolean {
   if (message.role !== 'assistant') return false;
   const content = message.blocks.filter(
@@ -160,6 +165,13 @@ function isAnswerRow(message: PersistedChatMessage): boolean {
   );
 }
 
+/**
+ * Follows one root turn, row by row, and reports whether its last root row is
+ * a saved answer (CAN-7612). Retains only the boundary identity and flags,
+ * never message bodies, so legacy migration can stream through it. The
+ * result is a candidate: the caller still checks tool closure across the
+ * whole turn, children included.
+ */
 export class SettlementAnswerTracker {
   private state: 'before' | 'inside' | 'after' = 'before';
   private answered = false;
@@ -177,11 +189,13 @@ export class SettlementAnswerTracker {
     this.answered = isAnswerRow(message);
   }
 
+  /** Whether the tracked turn was found and its last root row answers it. */
   get endsInAnswer(): boolean {
     return this.state !== 'before' && this.answered;
   }
 }
 
+/** {@link SettlementAnswerTracker} over a full transcript. */
 export function persistedTurnEndsInAnswer(
   messages: Iterable<PersistedChatMessage>,
   userMessageId: string | undefined,
@@ -191,6 +205,7 @@ export function persistedTurnEndsInAnswer(
   return tracker.endsInAnswer;
 }
 
+/** Conservative legacy projection; original stored output remains untouched. */
 export function settledToolInterruption(
   message: PersistedChatMessage,
   block: PersistedChatMessage['blocks'][number],
@@ -205,6 +220,8 @@ export function settledToolInterruption(
   return undefined;
 }
 
+/** Accepted genuine outcomes win over settlement placeholders within their
+ * owning turn. Retain carrier ids/timestamps so transcript anchors stay stable. */
 export function supersedeToolInterruptions(
   messages: PersistedChatMessage[],
 ): PersistedChatMessage[];

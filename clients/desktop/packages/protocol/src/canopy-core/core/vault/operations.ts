@@ -27,6 +27,7 @@ export const VAULT_GRANTS = {
   write: 'core.vault.write',
 } as const;
 
+/** Status and list carry no operation codes; only the generic kinds apply. */
 const VaultUncodedQueryErrorSchema = vaultUncodedErrorSchema(
   CanopyQueryRetryDirectiveSchema,
 );
@@ -61,6 +62,10 @@ export const VaultEntryDeleteErrorSchema = vaultKeyedOperationErrorSchema([
   'core.vault.entry.idempotencyKeyReused',
 ]);
 
+// Daemon-only contracts: never composed into CORE_*, CANOPY_* or transport
+// defaults (Electron must not open the exclusive vault). V6-a registers both
+// registries; instructions require a grant AND a designated family writer.
+// Every field stays a literal so the census reads it without evaluation.
 export const CORE_VAULT_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   'core.vault.status.get': defineCanopyQuery({
     plane: 'core',

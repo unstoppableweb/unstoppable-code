@@ -10,11 +10,8 @@ import {
 } from '@/lib/navigation/page-availability';
 import { SettingsShortcutRow } from '@canopy/ui-shared/components';
 import { GlobalFocusShortcutSection } from './GlobalFocusShortcutSection';
-import { PromptStashShortcutRow } from './PromptStashShortcutRow';
 import { SHORTCUT_SECTIONS } from './keyboardShortcutSections';
 import { SettingsGroup, SettingsPage, SettingsSection } from './SettingsLayout';
-import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
-import { PROMPT_STASH_EXPERIMENT_ID } from '@canopy/desktop-shared/lib/labs-experiments';
 
 function findCommand(commandId: CommandId): CommandDefinition {
   const command = COMMAND_DEFINITIONS.find((entry) => entry.id === commandId);
@@ -30,6 +27,11 @@ function findCommand(commandId: CommandId): CommandDefinition {
   };
 }
 
+/**
+ * One command: its name on the leading side, its keys on the trailing side
+ * as one cap. A command with no keys of its own is reached from the command
+ * palette, and says so.
+ */
 function ShortcutRow({ command }: { command: CommandDefinition }): JSX.Element {
   return (
     <SettingsShortcutRow
@@ -41,12 +43,18 @@ function ShortcutRow({ command }: { command: CommandDefinition }): JSX.Element {
   );
 }
 
+/**
+ * Settings → Shortcuts: the system-wide shortcut, which can be
+ * changed, then every in-app shortcut, read only, in the groups people look
+ * for them in. A command that opens a page shows only while the page is
+ * available (a Labs page that is off, or the Feed before the Ledger is on,
+ * is left out, as in the command palette).
+ */
 export function KeyboardShortcutsTab(): JSX.Element {
+  // Subscribes to page availability, so the list follows Labs and flags.
   useAvailablePages();
-  const promptStashOn = useLabsExperimentEnabled(PROMPT_STASH_EXPERIMENT_ID);
   const shown = (command: CommandDefinition): boolean =>
-    (command.id !== 'stash-prompt' || promptStashOn) &&
-    (command.page === undefined || isPageAvailable(command.page));
+    command.page === undefined || isPageAvailable(command.page);
 
   return (
     <SettingsPage title="Shortcuts" dataTestId="settings-tab-shortcuts">
@@ -58,16 +66,9 @@ export function KeyboardShortcutsTab(): JSX.Element {
         return (
           <SettingsSection key={section.title} title={section.title}>
             <SettingsGroup>
-              {commands.map((command) =>
-                command.id === 'stash-prompt' ? (
-                  <PromptStashShortcutRow
-                    key={command.id}
-                    label={command.title}
-                  />
-                ) : (
-                  <ShortcutRow key={command.id} command={command} />
-                ),
-              )}
+              {commands.map((command) => (
+                <ShortcutRow key={command.id} command={command} />
+              ))}
             </SettingsGroup>
           </SettingsSection>
         );

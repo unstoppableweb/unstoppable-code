@@ -73,6 +73,11 @@ export interface OpenCodePipelineCapabilities extends Pick<
   commandHooks?: readonly OpenCodeCommandHook[];
   hookApproval?: OpenCodeApprovalPort;
   authorizeMcpTool?: OpenCodeRuntimeOptions['authorize'];
+  /**
+   * The app server among `mcpServers` that serves the step's Ledger tools.
+   * Its calls go to `authorizeMcpTool` under every permission preset; the
+   * host's route gates each with the attempt's approval session.
+   */
   ledger?: { readonly server: string };
   dispose(): void | Promise<void>;
 }
@@ -99,6 +104,7 @@ export interface OpenCodePromptHost {
       close(): Promise<void>;
     }
   >;
+  /** Apply shared approval policy and recheck live rollout/account authority. */
   authorize(
     input: OpenCodeToolInput,
     signal: AbortSignal,
@@ -140,6 +146,7 @@ function readBinding(value: unknown, sessionId: string, cwd: string): Binding {
   };
 }
 
+/** Shared desktop/CLI runner. The supplied host owns rollout and account authority. */
 export async function runOpenCodePipelinePrompt(
   request: OpenCodePromptRunnerRequest,
   host: OpenCodePromptHost,
@@ -184,6 +191,8 @@ export async function runOpenCodePipelinePrompt(
   };
   try {
     signal.throwIfAborted();
+    // The hosts drop these from the step's environment before every OpenCode
+    // launch; say so, as Cursor steps do, rather than drop them in silence.
     const withheld = stepStartupInjectionNames(request.environment);
     if (withheld.length > 0)
       emit({
@@ -227,6 +236,8 @@ export async function runOpenCodePipelinePrompt(
       throw new Error(
         'This OpenCode host cannot deliver the selected workflow capabilities.',
       );
+    // A host that can prepare capabilities also serves the step's Ledger
+    // tools through them; a host without one runs the step without them.
     const capabilitiesNeeded =
       hasSelections || request.ledgerAttemptKey !== undefined;
     const systemPrompt = [
@@ -250,6 +261,7 @@ export async function runOpenCodePipelinePrompt(
     for (let attempt = 0; attempt < attempts; attempt++) {
       signal.throwIfAborted();
       const opening = host.open(signal);
+      // Withdrawal can win during verification. A late runtime is still closed.
       void opening
         .then(async (value) => {
           if (signal.aborted) await value.close();
@@ -264,6 +276,8 @@ export async function runOpenCodePipelinePrompt(
       if (!rawModel) throw new Error('Choose an OpenCode model for this step.');
       if (capabilitiesNeeded && host.prepareCapabilities) {
         const preparing = host.prepareCapabilities(profile, signal);
+        // The resolver can settle after cancellation. Its routes still belong
+        // to this step and must be withdrawn even if no prompt was started.
         void preparing
           .then(async (value) => {
             if (signal.aborted) await value.dispose();
@@ -272,7 +286,12 @@ export async function runOpenCodePipelinePrompt(
         try {
           capabilities = await bounded(preparing);
         } catch (error) {
+          // A step that selected capabilities cannot run without them. A
+          // step that only needed its Feed tools still runs, without them,
+          // rather than failing on a route it did not ask for.
           if (hasSelections || signal.aborted) throw error;
+          // Every structured-output retry prepares again; the step hears
+          // about its missing Feed tools once.
           if (attempt === 0)
             emit({
               type: 'warning',
@@ -280,6 +299,8 @@ export async function runOpenCodePipelinePrompt(
             });
           capabilities = undefined;
         }
+        // Every retry prepares the same capabilities; their warnings (an
+        // unavailable Feed route among them) are reported once.
         if (attempt === 0)
           for (const message of capabilities?.warnings ?? [])
             emit({ type: 'warning', message });
@@ -443,6 +464,8 @@ export async function runOpenCodePipelinePrompt(
         messageCount: 1,
         assistantMessageCount: 1,
       });
+      // Transcript consumers replace their counters with the latest snapshot.
+      // Include every schema attempt without inventing unavailable token counts.
       const cumulativeUsage = {
         input_tokens: usage.inputTokens,
         output_tokens: usage.outputTokens,
@@ -456,6 +479,8 @@ export async function runOpenCodePipelinePrompt(
       capabilities = undefined;
       let closeFailed = true;
       try {
+        // Selected routes belong to this attempt's runtime and approval lease.
+        // A schema retry must prepare a fresh set before opening its next turn.
         try {
           await completedCapabilities?.dispose();
         } finally {
@@ -463,6 +488,8 @@ export async function runOpenCodePipelinePrompt(
         }
         closeFailed = false;
       } finally {
+        // Even a failed or withdrawn attempt can consume tokens. Cleanup may
+        // also withdraw the step after the driver has already returned success.
         emit({
           type: 'result',
           is_error:

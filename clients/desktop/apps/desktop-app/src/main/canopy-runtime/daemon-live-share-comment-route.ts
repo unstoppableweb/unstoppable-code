@@ -7,11 +7,22 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import { onLiveShareSession } from './daemon-live-share-route';
 
+/**
+ * Electron main's route to live share comments in core-daemon (CAN-10119):
+ * a viewer's list, create, delete and events, forwarded by the relay
+ * transport under the relay's attestation only, and the owner's list,
+ * delete and quote. Room mode (CAN-10563) adds the owner's own room
+ * messages, a viewer's `viewer.here` stream and the owner's `owner.here`.
+ * Every platform the live-share host runs on; no in-process fallback.
+ */
+
 export interface LiveShareOwnerChatRef {
   readonly projectId: string;
   readonly entryId: string;
   readonly chatId: string;
 }
+
+// Census senders: every core.liveShareComment operation is dispatched below.
 
 export type LiveShareViewerCommentCall =
   | { operation: 'core.liveShareComment.viewer.list'; chatId: string }
@@ -28,6 +39,7 @@ export type LiveShareViewerCommentCall =
       commentId: string;
     };
 
+/** One viewer comment call, under the relay's attestation only. */
 export function callLiveShareViewerCommentInDaemon(
   viewer: LiveShareViewerIdentity,
   call: LiveShareViewerCommentCall,
@@ -57,6 +69,7 @@ export function callLiveShareViewerCommentInDaemon(
   }, 'electron-main:live-share-comments');
 }
 
+/** A viewer's comment events for the whole share; returns the close function. */
 export function openLiveShareViewerCommentEventsInDaemon(params: {
   viewer: LiveShareViewerIdentity;
   onItem: (item: {
@@ -100,6 +113,10 @@ export function openLiveShareViewerCommentEventsInDaemon(params: {
   }, 'electron-main:live-share-comment-events');
 }
 
+/**
+ * A viewer's `viewer.here` for one chat (CAN-10563): while it is open the
+ * viewer is in that chat. Returns the close function.
+ */
 export function openLiveShareViewerHereInDaemon(params: {
   viewer: LiveShareViewerIdentity;
   chatId: string;
@@ -168,6 +185,10 @@ export async function deleteLiveShareOwnerCommentInDaemon(
   );
 }
 
+/**
+ * The attached comment as the untrusted, attributed hidden context the
+ * owner's Send adds (P6), resolved from the core store by id.
+ */
 export function quoteLiveShareCommentInDaemon(
   chat: LiveShareOwnerChatRef,
   commentId: string,
@@ -183,6 +204,10 @@ export function quoteLiveShareCommentInDaemon(
   );
 }
 
+/**
+ * The owner's own room message (CAN-10563), under the owner's name as this
+ * computer shows it. It never starts a turn.
+ */
 export async function createLiveShareOwnerCommentInDaemon(
   chat: LiveShareOwnerChatRef,
   comment: { commentId: string; body: string; authorName: string },
@@ -199,6 +224,7 @@ export async function createLiveShareOwnerCommentInDaemon(
   );
 }
 
+/** Who is in which of the entry's chats now (CAN-10563). */
 export function readLiveShareOwnerHereInDaemon(
   projectId: string,
   entryId: string,

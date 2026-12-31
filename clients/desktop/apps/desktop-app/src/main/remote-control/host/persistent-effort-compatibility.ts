@@ -3,6 +3,7 @@ import { isRecord } from '../../lib/type-guards';
 
 type Projection = (value: unknown) => unknown;
 
+/** Copy only documented chat metadata containers, never transcript or tool text. */
 function field(value: unknown, key: string, project: Projection): unknown {
   if (!isRecord(value) || !(key in value)) return value;
   const projected = project(value[key]);

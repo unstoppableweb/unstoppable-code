@@ -26,7 +26,7 @@ export interface AccountProxyPipelineInterruption {
 interface RecoveryDependencies {
   now: () => number;
   readInterrupted: () => Promise<UsageLimitedChatEntry[]>;
-  readPipelines: () => Promise<AccountProxyPipelineInterruption[]>;
+  readPipelines?: () => Promise<AccountProxyPipelineInterruption[]>;
   readStatus: (options: {
     refresh: boolean;
     maxAgeMs: number;
@@ -34,9 +34,18 @@ interface RecoveryDependencies {
   resolveItems: (
     entries: UsageLimitedChatEntry[],
   ) => Promise<ResumeQueueItem[]>;
-  pinnedAuthIndex: (entry: UsageLimitedChatEntry) => Promise<string | null>;
+  /**
+   * The account a chat is pinned to on the entry's connection, if any
+   * (CAN-10365); the chat resumes only when that account can serve.
+   */
+  pinnedAuthIndex?: (entry: UsageLimitedChatEntry) => Promise<string | null>;
 }
 
+/**
+ * A reset is a reason to refresh, never proof that an upstream accepts work.
+ * With `pinnedAuthIndex`, only that account's own state counts: a chat
+ * pinned to an account (CAN-10365) waits for it, not for any other.
+ */
 export function canResumeAccountProxyChat(
   entry: Pick<
     UsageLimitedChatEntry,
@@ -61,7 +70,12 @@ export function canResumeAccountProxyChat(
     if (account.provider !== entry.provider) return false;
     if (pinnedAuthIndex !== undefined && account.authIndex !== pinnedAuthIndex)
       return false;
+    // Quota percentages are passive response headers. An active account may
+    // have recovered externally even while those counters still say 100%.
     if (isAccountProxyAccountReady(account)) return true;
+    // CPA can retain its quota error until the next successful request.
+    // Only its actual cooldown is an admission limit; passive quota resets
+    // can change externally and cannot permanently prevent a bounded probe.
     const message = account.statusMessage ?? '';
     return (
       account.status === 'error' &&
@@ -72,6 +86,7 @@ export function canResumeAccountProxyChat(
   });
 }
 
+/** Uses the existing resume host timer and durable queue, without a new poller. */
 export class AccountProxyQuotaRecovery {
   private nextScanAt = 0;
 
@@ -107,7 +122,9 @@ export class AccountProxyQuotaRecovery {
     for (const entry of queue.snapshot().suppressedAutomaticResumes ?? []) {
       terminal.add(`${entry.targetKey}:${entry.interruptionId}`);
     }
-    const pipelineInterruptions = (await this.deps.readPipelines()).filter(
+    const pipelineInterruptions = (
+      (await this.deps.readPipelines?.()) ?? []
+    ).filter(
       (entry) =>
         !terminal.has(
           `${resumeTargetKey(entry.item.target)}:${entry.item.interruptionId}`,
@@ -171,6 +188,8 @@ export class AccountProxyQuotaRecovery {
       maxAgeMs: resetDue ? 5000 : 30_000,
     });
     if (queue.snapshot().paused || queue.isStopping()) return;
+    // Every recorded attempt, including Stop and failure, is an explicit outcome.
+    // Only a new interruption may automatically enroll this target again.
     const attempted = new Set(
       queue
         .snapshot()
@@ -186,7 +205,7 @@ export class AccountProxyQuotaRecovery {
         )
       )
         continue;
-      const pinned = (await this.deps.pinnedAuthIndex(entry)) ?? undefined;
+      const pinned = (await this.deps.pinnedAuthIndex?.(entry)) ?? undefined;
       if (canResumeAccountProxyChat(entry, status, now, pinned))
         eligible.push(entry);
     }

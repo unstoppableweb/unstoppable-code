@@ -79,60 +79,111 @@ import type { RequestInputRow } from './request-input-setup';
 import type { TriggerInputRowsDraft } from './trigger-input-setup';
 
 export interface AskAnAgentSetupProps {
+  /** The step's `with` inputs. */
   readonly inputs: WorkflowStepInputs;
+  /** Applies the step's new inputs. */
   readonly onInputsChange: (
     next: Record<string, WorkflowStepInputValue>,
   ) => void;
+  /** The harness a model runs on, as the host resolves it. */
   readonly harnessOf: (
     model: WorkflowStepInputValue | undefined,
   ) => AskAnAgentHarness;
+  /**
+   * The host's model picker, showing `model` (undefined for the default) and
+   * calling `select` with the model chosen.
+   */
   readonly renderModelPicker: (props: {
     readonly model: string | undefined;
     readonly select: (model: string | undefined) => void;
     readonly disabled: boolean;
   }) => ReactNode;
+  /** The thinking levels the step's model supports. */
   readonly thinkingLevels: readonly ThinkingLevel[];
+  /**
+   * The workflow's own model aliases, offered beside the picker so a step
+   * can name one, or keep the one it names.
+   */
   readonly modelAliases?: readonly string[];
+  /**
+   * Whether the picker knows `model`. A model it doesn't know is shown and
+   * edited as a model ID, as written.
+   */
   readonly isKnownModel?: (model: string) => boolean;
+  /** The host's editor for every input the layout doesn't edit. */
   readonly moreInputs: ReactNode;
+  /** How many inputs More inputs holds. */
   readonly moreInputsCount: number;
+  /**
+   * The layout's inputs More inputs held when the panel opened. They stay
+   * there, shown here as kept, while they're edited.
+   */
   readonly keptInMoreInputs?: ReadonlySet<string>;
+  /** More inputs holds a draft a save waits for: it stays open. */
   readonly moreInputsPending?: boolean;
+  /**
+   * The step these inputs belong to, as an object the host replaces on any
+   * edit: drafts typed but not yet used are kept for it across a card
+   * switch, and dropped once the step changes (an edit, a move, undo).
+   */
   readonly draftKey?: object;
+  /** The step's action and its other step fields, as the host edits them. */
   readonly action?: ReactNode;
   readonly readonly?: boolean;
+  /**
+   * `INPUT_*` names the step inherits from its workflow's, job's or own
+   * environment: one Setup sets locks it, since the runner may read it.
+   */
   readonly inheritedInputs?: readonly string[];
 }
 
+/** A Start chat place picked but not yet written (it waits for its task or chat). */
 export interface StartChatPlaceDraft {
   readonly target?: { readonly kind: 'project' | 'bot'; readonly id: string };
   readonly taskId?: string;
+  /** The task waits for a chat (Existing chat), not only for itself. */
   readonly waitsForChat?: true;
 }
 
+/** What Setup holds for a step that its inputs don't (yet). */
 export interface SetupDrafts {
   inline?: string;
   file?: string;
   schema?: string;
   rows?: readonly AskAnAgentField[];
   responseError?: string;
+  /** A Tools preset typed in More inputs, not yet one the action takes. */
   presetDraft?: string;
+  /** A model ID typed, not yet written (or refused). */
   modelId?: string;
+  /** A prompt file path typed over the stored one, not yet written. */
   fileText?: string;
   modelError?: string;
   moreError?: string;
+  /** Start chat: a message file typed for "Read it from a file", not yet used. */
   messageFile?: string;
+  /** Start chat: a place waiting for its task, or a task for its chat. */
   placeDraft?: StartChatPlaceDraft;
+  /** Start chat: Existing chat chosen, before a chat is picked. */
   choosingChat?: true;
+  /** Action Setup: text typed into a field that its action would refuse. */
   formDrafts?: Readonly<Record<string, string>>;
+  /** Action Setup: rows that can't be written yet (a blank or repeated name). */
   recordDrafts?: Readonly<
     Record<string, readonly (readonly [string, string])[]>
   >;
+  /** Ask for input: rows that can't be written yet (a blank key). */
   inputRowDrafts?: Readonly<Record<string, readonly RequestInputRow[]>>;
+  /**
+   * Split: path names the split refused, by path job ID, with the name the
+   * path had when typed over (`base`) and why.
+   */
   pathNames?: Readonly<Record<string, SplitPathNameDraft>>;
+  /** Trigger Asks for: rows that can't be written yet, by entry or `all`. */
   triggerInputRows?: Readonly<Record<string, TriggerInputRowsDraft>>;
 }
 
+/** A path name the split refused, kept until it's fixed or dropped. */
 export interface SplitPathNameDraft {
   readonly text: string;
   readonly base: string;
@@ -141,23 +192,45 @@ export interface SplitPathNameDraft {
 
 type SetupDraft<K extends keyof SetupDrafts> = NonNullable<SetupDrafts[K]>;
 
+/**
+ * Drafts typed but not yet used (a prompt, a prompt file, a schema, rows a
+ * rename was refused for), kept per step object, so a card switch and back
+ * shows them again. They always sit on the step as it is now: an edit made
+ * while Setup is open moves them to the step it makes. Nothing is written
+ * when a draft is left, and a step returned by undo, or never shown with
+ * the draft, has none.
+ */
 const setupDrafts = new WeakMap<object, SetupDrafts>();
 
+/**
+ * Where a step's drafts went when an edit replaced it, until Setup shows
+ * the new step: Setup closing first (Escape) parks them under that one.
+ */
 const movedDrafts = new WeakMap<object, object>();
 
 function latestDraftKey(draftKey: object): object {
   let key = draftKey;
-  for (let next = movedDrafts.get(key); next !== undefined;) {
+  for (let next = movedDrafts.get(key); next !== undefined; ) {
     key = next;
     next = movedDrafts.get(key);
   }
   return key;
 }
 
+/**
+ * Whether `step` is the step `origin` became through Setup's own edits: work
+ * started for `origin` (a chat being checked) still belongs to `step`. Any
+ * other edit, undo, or another card is a different step.
+ */
 export function isLatestSetupStep(origin: object, step: object): boolean {
   return latestDraftKey(origin) === step;
 }
 
+/**
+ * Moves a step's Setup drafts, and the pending save they hold, to the step
+ * an edit replaces it with, as the host builds that step: they're kept
+ * even if Setup closes before it shows the new one.
+ */
 export function moveSetupDrafts(from: object, to: object): void {
   if (from === to) return;
   const drafts = setupDrafts.get(from);
@@ -166,6 +239,8 @@ export function moveSetupDrafts(from: object, to: object): void {
     setupDrafts.delete(from);
   }
   movedDrafts.set(from, to);
+  // A save parked for the old step (its card isn't shown) waits for the
+  // new one instead, which still holds the drafts.
   if (parkedPendingWorkflowFieldKeys().includes(from)) {
     unparkPendingWorkflowField(from);
     parkPendingWorkflowField(to);
@@ -177,6 +252,7 @@ function rememberDraft<K extends keyof SetupDrafts>(
   slot: K,
   value: SetupDraft<K> | null,
 ): void {
+  // A draft set after an edit replaced its step belongs with the new one.
   const draftKey = latestDraftKey(key);
   const next: SetupDrafts = { ...setupDrafts.get(draftKey) };
   if (value === null) delete next[slot];
@@ -184,6 +260,11 @@ function rememberDraft<K extends keyof SetupDrafts>(
   setupDrafts.set(draftKey, next);
 }
 
+/**
+ * Drops a removed split path's refused name from its router step's drafts
+ * (the split's new router step, once a removal applied), and the save it
+ * held when no other path's name is still refused.
+ */
 export function dropSplitPathDraft(
   routerStep: object,
   pathJobId: string,
@@ -202,6 +283,12 @@ export function dropSplitPathDraft(
   if (next.pathNames === undefined) unparkPendingWorkflowField(key);
 }
 
+/**
+ * Keeps only what `keep` returns of a step's `slot` draft, from outside
+ * Setup: an edit made while its card is closed (undo) can leave part of a
+ * draft over fields that are gone. A step left with no draft no longer
+ * holds a save.
+ */
 export function pruneSetupDraft<K extends keyof SetupDrafts>(
   draftKey: object,
   slot: K,
@@ -221,11 +308,20 @@ export function pruneSetupDraft<K extends keyof SetupDrafts>(
   else setupDrafts.set(key, next);
 }
 
+/**
+ * Drops a step's Setup drafts, and the pending save they hold, once Setup
+ * no longer edits its inputs (its action changed): nothing could show them.
+ */
 export function discardSetupDrafts(draftKey: object): void {
   setupDrafts.delete(draftKey);
   unparkPendingWorkflowField(draftKey);
 }
 
+/**
+ * A draft still pending when Setup closes (another card is chosen) keeps a
+ * save and leaving the editor waiting, for this step, until it shows here
+ * again or the host releases it: `pending` says which drafts count.
+ */
 export function useParkedSetupDrafts(
   draftKey: object | undefined,
   pending: (drafts: Readonly<SetupDrafts>) => boolean,
@@ -238,6 +334,7 @@ export function useParkedSetupDrafts(
     return (): void => {
       const latest = leaving.current;
       if (latest.draftKey === undefined) return;
+      // An edit made as Setup closed moved the drafts to its new step.
       const key = latestDraftKey(latest.draftKey);
       const drafts = setupDrafts.get(key);
       if (drafts !== undefined && latest.pending(drafts))
@@ -246,6 +343,7 @@ export function useParkedSetupDrafts(
   }, [draftKey]);
 }
 
+/** Response fields compared by content, whatever order they were added. */
 function fieldsByName(fields: readonly AskAnAgentField[]): string {
   return JSON.stringify(
     [...fields].sort((a, b) =>
@@ -254,6 +352,7 @@ function fieldsByName(fields: readonly AskAnAgentField[]): string {
   );
 }
 
+/** Whether a step's drafts hold text its inputs don't, as the fields show. */
 function setupDraftsPending(
   drafts: SetupDrafts,
   setup: AskAnAgentSetupModel,
@@ -273,6 +372,7 @@ function setupDraftsPending(
     drafts.modelId !== (setup.model.kind === 'value' ? setup.model.value : '')
   )
     return true;
+  // A prompt draft shows only beside the source it replaces.
   if (
     setup.promptSource === 'file' &&
     drafts.inline !== undefined &&
@@ -299,6 +399,7 @@ function setupDraftsPending(
   );
 }
 
+/** The stored schema text for a response: none is the empty string. */
 function storedSchemaText(response: AskAnAgentResponse): string {
   return response.kind === 'schema'
     ? response.text
@@ -307,6 +408,11 @@ function storedSchemaText(response: AskAnAgentResponse): string {
       : '';
 }
 
+/**
+ * A Setup draft for a step, kept across a card switch and moved with each
+ * edit, as Setup's own fields keep theirs. Hosts use it for drafts they
+ * render beside the layout (More inputs).
+ */
 export const useSetupDraft = useStoredDraft;
 
 function useStoredDraft<K extends keyof SetupDrafts>(
@@ -316,6 +422,8 @@ function useStoredDraft<K extends keyof SetupDrafts>(
 ): [SetupDraft<K> | null, (next: SetupDraft<K> | null) => void] {
   const [value, setValue] = useState<SetupDraft<K> | null>(() => {
     if (draftKey === undefined) return initial;
+    // Setup shows this step now (undo may have brought it back): drafts set
+    // from here on are its own.
     movedDrafts.delete(draftKey);
     return setupDrafts.get(draftKey)?.[slot] ?? initial;
   });
@@ -327,6 +435,8 @@ function useStoredDraft<K extends keyof SetupDrafts>(
       rememberDraft(from, slot, null);
     if (draftKey !== undefined) rememberDraft(draftKey, slot, value);
   }, [draftKey, slot, value]);
+  // Kept as it's set, too: Setup can close (Escape, another card) before
+  // the effect above runs.
   const set = (next: SetupDraft<K> | null): void => {
     setValue(next);
     if (draftKey !== undefined) rememberDraft(draftKey, slot, next);
@@ -334,11 +444,19 @@ function useStoredDraft<K extends keyof SetupDrafts>(
   return [value, set];
 }
 
+/** Alias choices are `alias:<index>` in the aliases listed. */
 const MODEL_ALIAS_PREFIX = 'alias:';
 
+/** The alias choice that means a model from the picker instead. */
 const MODEL_FROM_PICKER = '__model__';
+/** The model choice that means a model ID typed as it is. */
 const MODEL_BY_ID = '__model_id__';
 
+/**
+ * A text draft that starts from `value` and starts again whenever `value`
+ * changes elsewhere (an edit applied, a source switched), so the box always
+ * shows what's stored unless the person is typing something it can't keep.
+ */
 function useSeededDraft(value: string): [string, (next: string) => void] {
   const [draft, setDraft] = useState(value);
   const seeded = useRef(value);
@@ -367,17 +485,26 @@ const FAST_MODE_OPTIONS: readonly SegmentedControlOption<
   { value: 'off', label: 'Off' },
 ];
 
+/** What a control shows for a value it can't: kept, and edited elsewhere. */
 function keptValue(text: string, expression: string): ReactNode {
   return text.includes('${{') ? (
     expression
   ) : (
     <>
+      {/* Authored: never recorded. */}
       Set to “<span className={REPLAY_BLOCK_CLASS}>{text}</span>”, which only
       More inputs can change.
     </>
   );
 }
 
+/**
+ * Setup for an Ask an agent step (`builtin/agent-prompt`, CAN-7836 phase
+ * 03): the prompt with its model and thinking, Tools, Response as Text or
+ * Fields, and disclosures for Instructions, Plugins, Limits and session and
+ * More inputs. Each control writes only its own inputs; a value no control
+ * can show stays as written, in More inputs.
+ */
 export function AskAnAgentSetup({
   inputs,
   onInputsChange,
@@ -400,6 +527,8 @@ export function AskAnAgentSetup({
     inputs,
     keptInMoreInputs ?? new Set<string>(),
   );
+  // Another input the runner reads under a name Setup sets may be the one
+  // it uses: Setup shows the step, not changeable, until it's resolved.
   const colliding = askAnAgentCollidingInputs(
     inputs,
     inheritedInputs,
@@ -408,6 +537,9 @@ export function AskAnAgentSetup({
   const readonly = hostReadonly || colliding.length > 0;
   const collisionId = useId();
   const harness = harnessOf(inputs.model);
+  // A draft still pending when Setup closes (another card is chosen) keeps
+  // a save and leaving the editor waiting, for this step, until it shows
+  // here again or the host releases it.
   const leaving = useRef({ inputs, draftKey });
   leaving.current = { inputs, draftKey };
   useEffect((): (() => void) | undefined => {
@@ -416,6 +548,7 @@ export function AskAnAgentSetup({
     return (): void => {
       const latest = leaving.current;
       if (latest.draftKey === undefined) return;
+      // An edit made as Setup closed moved the drafts to its new step.
       const key = latestDraftKey(latest.draftKey);
       const drafts = setupDrafts.get(key);
       if (
@@ -425,17 +558,26 @@ export function AskAnAgentSetup({
         parkPendingWorkflowField(key);
     };
   }, [draftKey]);
+  // A refused model keeps its reason, and a model ID typed keeps its text,
+  // across a card switch, as Setup's other drafts do.
   const [modelError, setModelError] = useStoredDraft(draftKey, 'modelError');
   const [modelIdDraft, setModelIdDraft] = useStoredDraft(draftKey, 'modelId');
   const [moreOpen, setMoreOpen] = useState(false);
   const [toolsError, setToolsError] = useState<string | null>(null);
+  // A refused response edit keeps its reason across a card switch, as its
+  // rows do.
   const [responseError, setResponseError] = useStoredDraft(
     draftKey,
     'responseError',
   );
 
+  // A refused edit of a field with no error of its own (a limit, the
+  // instructions) says why here.
   const [editError, setEditError] = useState<string | null>(null);
   const editErrorId = useId();
+  // An edit that changes nothing writes nothing, so the draft stays clean.
+  // One that removes an input the step sets, letting the runner read one it
+  // inherits under that name, is refused.
   const commit = (next: Record<string, WorkflowStepInputValue>): boolean => {
     if (askAnAgentExposesInherited(inputs, next, inheritedInputs, harnessOf))
       return false;
@@ -464,6 +606,8 @@ export function AskAnAgentSetup({
     return true;
   };
 
+  // A Codex model can't run a step with no tools: it says so until either
+  // changes.
   const noToolsConflict =
     setup.tools.kind === 'value' &&
     setup.tools.value === 'none' &&
@@ -479,7 +623,10 @@ export function AskAnAgentSetup({
       ),
       setModelError,
     );
+  // A model the workflow names by alias (its own, or a built-in `$` one)
+  // shows as that alias; the picker lists only models.
   const named = setup.model.kind === 'value' ? setup.model.value : null;
+  // Matched trimmed, as the resolver reads it; kept as written.
   const alias =
     named !== null &&
     (modelAliases.includes(named.trim()) || named.trim().startsWith('$'))
@@ -489,12 +636,18 @@ export function AskAnAgentSetup({
     alias !== null && !modelAliases.includes(alias)
       ? [...modelAliases, alias]
       : modelAliases;
+  // How the step names its model: an alias, a model from the picker, or a
+  // model ID typed as it is (one the picker doesn't list stays that way).
   const [modelSource, setModelSource] = useState<'picker' | 'id' | null>(null);
+  // A model changed from outside (or written here) drops the ID typed for
+  // the one before.
   const [syncedModel, setSyncedModel] = useState(named);
   if (syncedModel !== named) {
     setSyncedModel(named);
     setModelIdDraft(null);
   }
+  // The person's choice wins; until they make one, the stored model says.
+  // A model ID still being typed shows where it was typed.
   const source: 'alias' | 'picker' | 'id' =
     modelSource ??
     (modelIdDraft !== null
@@ -517,6 +670,7 @@ export function AskAnAgentSetup({
       ) : null}
       {colliding.length > 0 ? (
         <FieldError id={collisionId} data-testid="ask-an-agent-setup-collision">
+          {/* Input names are authored: never recorded. */}
           The agent also gets{' '}
           <span className={REPLAY_BLOCK_CLASS}>{colliding.join(', ')}</span>,
           under a name Setup sets, and may use it instead. Rename or remove it
@@ -533,6 +687,8 @@ export function AskAnAgentSetup({
         disabled={readonly}
         onPromptChange={(value): void => set('prompt', value)}
         onPromptFileChange={(value): void => {
+          // A file that always resolves blank reads the prompt here, which
+          // the step may not have: it's refused until there's one.
           if (
             askAnAgentPromptFileResolvesBlank(value) &&
             setup.prompt.trim() === ''
@@ -547,6 +703,8 @@ export function AskAnAgentSetup({
           apply(writeAskAnAgentPromptHere(inputs, text), setModelError)
         }
         onReadFromFile={(file): boolean => {
+          // Reading the file clears the prompt here, so a file that always
+          // resolves blank would leave the step none.
           if (askAnAgentPromptFileResolvesBlank(file)) {
             setModelError(ASK_AN_AGENT_REFUSALS.promptFileBlank);
             return false;
@@ -571,6 +729,7 @@ export function AskAnAgentSetup({
                     ? 'Model from inputs'
                     : 'Model in More inputs'
                 }
+                // The expression is authored: never recorded.
                 detail={setup.model.text}
                 testId="ask-an-agent-setup-model-kept"
               />
@@ -578,6 +737,8 @@ export function AskAnAgentSetup({
               <>
                 <Select
                   aria-label="How the model is named"
+                  // Alias IDs are authored: replay blocks the labels, and
+                  // each option's value is its place, not its ID.
                   blockLabelsInReplay
                   value={
                     source === 'alias' && alias !== null
@@ -598,12 +759,16 @@ export function AskAnAgentSetup({
                   ]}
                   onValueChange={(value): void => {
                     if (value === MODEL_BY_ID) {
+                      // Nothing changes until an ID is typed.
                       setModelSource('id');
                       return;
                     }
+                    // Leaving the ID box drops the ID typed there, and its
+                    // reason: nothing else shows them.
                     setModelIdDraft(null);
                     setModelError(null);
                     if (value === MODEL_FROM_PICKER) {
+                      // The step keeps its model until one is picked.
                       setModelSource('picker');
                       return;
                     }
@@ -616,11 +781,17 @@ export function AskAnAgentSetup({
                 />
                 {source === 'picker'
                   ? renderModelPicker({
+                      // Only a catalog model shows here: an alias or another
+                      // ID the step names is authored text, kept until a
+                      // model is picked.
                       model:
                         alias === null && named !== null && isKnownModel(named)
                           ? named
                           : undefined,
                       disabled: readonly,
+                      // A model the picker offers that no catalog here
+                      // confirms (a gateway model) shows in the ID box,
+                      // so the control shows what the step stores.
                       select: (model): void => {
                         if (
                           selectModel(model) &&
@@ -673,6 +844,7 @@ export function AskAnAgentSetup({
                     : undefined
                 }
                 supportedLevels={
+                  // A level set already stays offered, so it shows as set.
                   setup.thinking.kind === 'value' &&
                   !thinkingLevels.includes(setup.thinking.value)
                     ? [...thinkingLevels, setup.thinking.value]
@@ -702,7 +874,9 @@ export function AskAnAgentSetup({
           apply(
             tools === null
               ? clearAskAnAgentTools(inputs)
-              : setAskAnAgentTools(inputs, tools, harnessOf(inputs.model)),
+              : // Resolved again now: the catalog may have moved the
+                // model to another harness since this rendered.
+                setAskAnAgentTools(inputs, tools, harnessOf(inputs.model)),
             setToolsError,
           );
         }}
@@ -797,6 +971,7 @@ export function AskAnAgentSetup({
           />
         </Disclosure>
         <Disclosure
+          // A draft held here stays in view: a save that waits for it shows it.
           open={moreOpen || moreInputsPending}
           onOpenChange={setMoreOpen}
           keepMounted
@@ -820,6 +995,7 @@ export function AskAnAgentSetup({
   );
 }
 
+/** Why a Tools option can't be chosen for this step, or null. */
 function toolsUnavailable(
   value: AskAnAgentTools,
   harness: AskAnAgentHarness,
@@ -842,16 +1018,21 @@ function ToolsField({
   error,
   onChange,
 }: {
+  /** Another input reaches the runner as Tools too. */
   readonly collides: boolean;
   readonly tools: AskAnAgentChoice<AskAnAgentTools>;
   readonly harness: AskAnAgentHarness;
   readonly schemaSet: boolean;
   readonly disabled: boolean;
   readonly error: string | null;
+  /** Null for Default: no preset, so each harness uses its own. */
   readonly onChange: (tools: AskAnAgentTools | null) => void;
 }): JSX.Element {
+  // Each panel's choice is its own radio group.
   const group = `ask-an-agent-tools-${useId()}`;
   const errorId = useId();
+  // The runner may read the other input, so what's checked here may not be
+  // what runs: the choice is shown, not changeable, until it's resolved.
   const shownError =
     error ?? (collides ? ASK_AN_AGENT_REFUSALS.toolsCollision : null);
   const disabled = hostDisabled || collides;
@@ -897,6 +1078,7 @@ function ToolsField({
                 unavailable ?? askAnAgentToolsDescription(value, harness)
               }
               checked={checked}
+              // A choice the step already has stays shown as chosen.
               disabled={
                 disabled ||
                 tools.kind === 'other' ||
@@ -917,6 +1099,11 @@ function ToolsField({
   );
 }
 
+/**
+ * A model ID typed as it is, written when the person leaves the field or
+ * presses Enter: a partial ID (a lone `$`) is never stored. A blank one
+ * keeps the model the step has.
+ */
 function ModelIdField({
   model,
   draft: typed,
@@ -925,16 +1112,22 @@ function ModelIdField({
   onChange,
 }: {
   readonly model: string;
+  /** The ID typed, not yet written; null shows the stored model. */
   readonly draft: string | null;
   readonly onDraftChange: (draft: string | null) => void;
   readonly disabled: boolean;
+  /** Writes the model; false when it's refused. */
   readonly onChange: (model: string) => boolean;
 }): JSX.Element {
   const draft = typed ?? model;
   const setDraft = (next: string): void =>
     onDraftChange(next === model ? null : next);
+  // Changed only when the text differs from what's stored, exactly: an ID
+  // stored with spaces stays as it is until the person edits it.
   const edited = draft !== model;
   const dirty = edited && draft.trim() !== '';
+  // A save while it's typed in waits for it, as other commit-on-blur
+  // fields do (CAN-7836).
   usePendingWorkflowField(dirty);
   const commitId = (): void => {
     if (!edited) return;
@@ -966,6 +1159,7 @@ function ModelIdField({
   );
 }
 
+/** A value kept as written, which the layout shows but doesn't change. */
 function KeptValue({
   label,
   detail,
@@ -981,6 +1175,7 @@ function KeptValue({
       data-testid={testId}
     >
       <Badge tone="neutral">{label}</Badge>
+      {/* Authored: never recorded. */}
       <span
         className={`min-w-0 truncate font-mono fg-tertiary ${REPLAY_BLOCK_CLASS}`}
       >
@@ -1006,22 +1201,35 @@ function PromptField({
   onDismissError,
   draftKey,
 }: {
+  /** Another input reaches the runner as the prompt or its file. */
   readonly collides: boolean;
   readonly promptSource: 'inline' | 'file';
   readonly prompt: string;
   readonly promptFile: string;
+  /** The file is an expression; the inline prompt is its fallback. */
   readonly promptFileExpression: boolean;
   readonly disabled: boolean;
   readonly toolbar: ReactNode;
   readonly error: string | null;
   readonly onPromptChange: (value: string) => void;
   readonly onPromptFileChange: (value: string) => void;
+  /**
+   * Switches to the inline prompt, written as `text` (or the inline prompt
+   * the step has). False when there's no prompt to switch to yet.
+   */
   readonly onWriteHere: (text?: string) => boolean;
+  /** Reads the prompt from `file`; false when that's refused. */
   readonly onReadFromFile: (file: string) => boolean;
+  /** Clears a refusal shown for a draft that's been dismissed. */
   readonly onDismissError: () => void;
   readonly draftKey: object | undefined;
 }): JSX.Element {
+  // "Read it from a file" asks for the file first: nothing changes until
+  // there is one to read.
   const [fileDraft, setFileDraft] = useStoredDraft(draftKey, 'file');
+  // The file being read, as typed: written when the box is left, kept for
+  // the step across a card switch while it isn't (a refused path, with its
+  // reason), and started again from the stored file whenever that changes.
   const [fileTextDraft, setFileTextDraft] = useStoredDraft(
     draftKey,
     'fileText',
@@ -1034,11 +1242,18 @@ function PromptField({
   const fileText = fileTextDraft ?? promptFile;
   const setFileText = (text: string): void =>
     setFileTextDraft(text === promptFile ? null : text);
+  // "Write it here instead" on a step with no inline prompt opens one to
+  // write: the file stays until the prompt has text.
   const [inlineDraft, setInlineDraft] = useStoredDraft(draftKey, 'inline');
+  // A source changed from outside (More inputs, the assistant) leaves no
+  // place to show the other source's draft: it's dropped, with the reason
+  // it was opened, rather than held where it can't be used.
   if (promptSource === 'inline' && inlineDraft !== null) setInlineDraft(null);
   if (promptSource === 'file' && fileDraft !== null) setFileDraft(null);
   if (promptSource === 'inline' && fileTextDraft !== null)
     setFileTextDraft(null);
+  // A change to the inline prompt (not Setup opening on one) clears the
+  // reason a file-to-inline switch was refused.
   const dismissError = useRef(onDismissError);
   dismissError.current = onDismissError;
   const previousSource = useRef(promptSource);
@@ -1047,6 +1262,9 @@ function PromptField({
       dismissError.current();
     previousSource.current = promptSource;
   }, [promptSource]);
+  // The file is written when the person leaves the box or presses Enter,
+  // so deleting a path to retype it never stores a part of it; a blank box
+  // keeps the file the step has.
   const fileTextDirty = fileText !== promptFile;
   usePendingWorkflowField(fileTextDirty && fileText.trim() !== '');
   const commitFileText = (): void => {
@@ -1058,7 +1276,9 @@ function PromptField({
     onPromptFileChange(fileText);
   };
   const inlineDirty = inlineDraft !== null && inlineDraft.trim() !== '';
+  // A save while a prompt is written here waits for it.
   usePendingWorkflowField(inlineDirty);
+  // So does a file typed for "Read it from a file" until it's used.
   const fileDraftDirty = fileDraft !== null && fileDraft.trim() !== '';
   usePendingWorkflowField(fileDraftDirty);
   const applyInlineDraft = (): void => {
@@ -1071,6 +1291,8 @@ function PromptField({
     if (file === '') return;
     if (onReadFromFile(file)) setFileDraft(null);
   };
+  // The runner may read the other input: the prompt is shown, not
+  // changeable, until that's resolved.
   const shownError =
     error ?? (collides ? ASK_AN_AGENT_REFUSALS.promptCollision : null);
   const disabled = hostDisabled || collides;
@@ -1120,8 +1342,11 @@ function PromptField({
                   size="compact"
                   disabled={disabled}
                   data-testid="ask-an-agent-setup-prompt-file-discard"
+                  // The box keeps focus, so leaving it doesn't write the
+                  // path being thrown away.
                   onMouseDown={(event): void => event.preventDefault()}
                   onClick={(): void => {
+                    // The step keeps the file it reads.
                     setFileTextDraft(null);
                     onDismissError();
                   }}
@@ -1159,6 +1384,8 @@ function PromptField({
                 placeholder="Write the prompt. The step reads its file until you use it."
                 disabled={disabled}
                 data-testid="ask-an-agent-setup-prompt-draft"
+                // Used only with "Use this prompt": a save meanwhile waits
+                // for it, and "Keep reading the file" throws it away.
                 {...(inlineDirty ? { 'data-workflow-field-unsaved': '' } : {})}
                 onChange={(event): void => setInlineDraft(event.target.value)}
               />
@@ -1172,6 +1399,8 @@ function PromptField({
                   disabled={disabled}
                   data-testid="ask-an-agent-setup-write-here"
                   onClick={(): void => {
+                    // A step with an inline prompt switches at once; one
+                    // without opens it to write first.
                     if (!onWriteHere()) setInlineDraft('');
                   }}
                 >
@@ -1287,21 +1516,31 @@ function ResponseField({
   draftKey,
   requiredOnly,
 }: {
+  /** Clears the reason shown for a draft that's been discarded. */
   readonly onDismissError: () => void;
   readonly response: AskAnAgentResponse;
   readonly plan: boolean;
+  /** Every field must be required (a Codex model). */
   readonly requiredOnly: boolean;
   readonly disabled: boolean;
   readonly error: string | null;
+  /** Writes the response: the schema text stored then, or null if refused. */
   readonly onChange: (next: AskAnAgentResponse) => string | null;
   readonly draftKey: object | undefined;
 }): JSX.Element {
+  // Rows are edited here and written once they are whole: a name typed
+  // half-way, or used twice, waits with the reason.
   const [rows, setRows] = useStoredDraft(
     draftKey,
     'rows',
     response.kind === 'fields' ? response.fields : null,
   );
+  // A schema started here, before it's written: arrays, nested objects or
+  // an expression the rows can't show.
   const [schemaDraft, setSchemaDraft] = useStoredDraft(draftKey, 'schema');
+  // The schema as stored, and the one this field last wrote or showed: one
+  // changed from outside (the assistant, a YAML edit) starts the rows and
+  // the editor again from what's stored, so older rows never write over it.
   const storedSchema = storedSchemaText(response);
   const [synced, setSynced] = useState(storedSchema);
   if (synced !== storedSchema) {
@@ -1324,12 +1563,18 @@ function ResponseField({
     setRows(next);
     write({ kind: 'fields', fields: next });
   };
+  // Rows shown but refused (a blank or repeated name) aren't in the draft:
+  // a save waits for them, and says why, rather than dropping them.
   const stored = response.kind === 'fields' ? response.fields : [];
+  // Compared by content: the stored schema lists number-like names first,
+  // whatever order the rows were added in.
+  // Rows count only while they're shown: hidden ones never hold a save.
   const unsaved =
     shown === 'fields' &&
     rows !== null &&
     rows.length > 0 &&
     fieldsByName(rows) !== fieldsByName(stored);
+  // Whether the editor holds text the step doesn't.
   const schemaUnsaved =
     shown === 'schema' && schemaDraft !== null && schemaDraft !== storedSchema;
   usePendingWorkflowField(unsaved || schemaUnsaved);
@@ -1408,7 +1653,9 @@ function ResponseField({
               }
               if (next === 'schema') {
                 if (shown === 'schema') return;
+                // Row drafts not yet written are dropped, not kept hidden.
                 setRows(null);
+                // Starts from the fields the step has, if any.
                 setSchemaDraft(
                   response.kind === 'fields'
                     ? writeAskAnAgentFields(response.fields)
@@ -1420,6 +1667,8 @@ function ResponseField({
                 write({ kind: 'fields', fields: [] });
                 return;
               }
+              // Back from Schema, the rows start again from what's stored,
+              // so an edit made there is never overwritten by older rows.
               if (shown === 'schema')
                 setRows(response.kind === 'fields' ? response.fields : []);
               else setRows(rows ?? []);
@@ -1437,6 +1686,8 @@ function ResponseField({
               data-testid="ask-an-agent-setup-response-schema"
               {...(schemaUnsaved ? { 'data-workflow-field-unsaved': '' } : {})}
               onChange={(event): void => {
+                // Typed here first: blank text is kept as a draft (Text
+                // removes a schema), and the editor stays open.
                 const text = event.target.value;
                 setSchemaDraft(text);
                 if (text.trim() !== '') write({ kind: 'schema', text });
@@ -1451,6 +1702,8 @@ function ResponseField({
                 disabled={disabled}
                 data-testid="ask-an-agent-setup-response-schema-discard"
                 onClick={(): void => {
+                  // The step keeps the schema it has; the text typed here
+                  // and its reason go.
                   setSchemaDraft(null);
                   onDismissError();
                 }}
@@ -1474,6 +1727,11 @@ function ResponseField({
   );
 }
 
+/**
+ * A response field's name, written when the person leaves it or presses
+ * Enter, so a rename is checked whole and never stored half-typed. A name
+ * they changed is trimmed; one they only visited keeps its key exactly.
+ */
 function FieldNameInput({
   name,
   index,
@@ -1491,6 +1749,7 @@ function FieldNameInput({
   const commitName = (): void => {
     if (!dirty) return;
     const trimmed = draft.trim();
+    // Spaces alone don't rename a field: it keeps its name, and so its key.
     if (trimmed === name) {
       setDraft(name);
       return;
@@ -1527,7 +1786,9 @@ function FieldRows({
 }: {
   readonly rows: readonly AskAnAgentField[];
   readonly disabled: boolean;
+  /** Every field must be required (a Codex model). */
   readonly requiredOnly: boolean;
+  /** Rows shown that the draft doesn't hold yet. */
   readonly unsaved: boolean;
   readonly onChange: (next: readonly AskAnAgentField[]) => void;
 }): JSX.Element {
@@ -1543,6 +1804,7 @@ function FieldRows({
     >
       {rows.map((row, index) => (
         <div
+          // Rows have no identity of their own besides their place.
           key={index}
           className="flex flex-col gap-2"
           data-testid="ask-an-agent-setup-field"
@@ -1587,6 +1849,8 @@ function FieldRows({
               <ToggleSwitch
                 checked={row.required}
                 label={`Field ${String(index + 1)} required`}
+                // Codex can't return an optional field; one already
+                // optional can still be made required.
                 disabled={disabled || (requiredOnly && row.required)}
                 dataTestId="ask-an-agent-setup-field-required"
                 onChange={(required): void =>
@@ -1641,6 +1905,8 @@ function LimitsFields({
 }): JSX.Element {
   const kept = (text: string): ReactNode =>
     keptValue(text, 'Set by an expression, which only More inputs can change.');
+  // Only Claude steps take a turn limit: elsewhere the field keeps what's
+  // set and says so.
   const noTurnLimit = !askAnAgentMaxTurnsSettable(harness);
   return (
     <Stack gap="section">
@@ -1672,6 +1938,7 @@ function LimitsFields({
                 return;
               }
               const turns = Number(value);
+              // Only a whole number of turns the action runs.
               if (Number.isInteger(turns) && turns > 0)
                 onChange('max_turns', turns);
             }}
@@ -1724,7 +1991,9 @@ function LimitsFields({
             options={
               askAnAgentFastModeSettable(harness)
                 ? FAST_MODE_OPTIONS
-                : FAST_MODE_OPTIONS.map((option) =>
+                : // A Claude step follows the run's setting: only Default
+                  // can be chosen, so a stored value can still be cleared.
+                  FAST_MODE_OPTIONS.map((option) =>
                     option.value === 'default'
                       ? option
                       : {

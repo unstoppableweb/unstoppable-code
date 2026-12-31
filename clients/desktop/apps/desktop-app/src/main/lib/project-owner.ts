@@ -25,19 +25,29 @@ import {
   workflowScopePinnedOwner,
 } from '../pipeline-editor/workflow-scope-access';
 
+/**
+ * A project's saved owner as policy sees it. `none` is a Bot, which
+ * deliberately has no workspace owner; `unknown` means the owner could not be
+ * read and every caller must fail closed.
+ */
 export type ResolvedProjectOwner =
   | ProjectOwnerContext
   | { kind: 'none' }
-  | { kind: 'unknown'; cause?: unknown };
+  | { kind: 'unknown' };
 
 export interface ProjectOwnerTarget {
   projectId: string;
+  /**
+   * Needed for the legacy standalone sentinel and the code-review chat
+   * sentinel, which name their real project through the worktree id.
+   */
   worktreeId?: string;
 }
 
 async function resolveRealTarget(
   target: ProjectOwnerTarget,
 ): Promise<ProjectOwnerTarget | null> {
+  // A legacy plan chat borrows no worktree, so its owner is unknown.
   if (isRetiredPlanChatScope(target.projectId)) return null;
   if (target.projectId === CODE_REVIEW_CHAT_PROJECT_ID) {
     return target.worktreeId ? getCodeReviewTarget(target.worktreeId) : null;
@@ -45,6 +55,12 @@ async function resolveRealTarget(
   return target;
 }
 
+/**
+ * The Pipeline Editor has no project. It works in the selected owner, the
+ * one its workflow list shows, so its reads and writes stay in that owner
+ * like a project agent's stay in its project's (organization decision
+ * source: the selected navigation context).
+ */
 async function pipelineEditorOwner(): Promise<ResolvedProjectOwner> {
   if (!backgroundExecutionContextEnabled()) return { kind: 'personal' };
   const selected = await captureBackgroundExecutionContext();
@@ -56,12 +72,21 @@ async function pipelineEditorOwner(): Promise<ResolvedProjectOwner> {
     : { kind: 'personal' };
 }
 
+/**
+ * Resolve a project's saved owner: the owning organization of an org-owned
+ * workspace (including an organization's Chats project), otherwise Personal.
+ * A linked Personal code project is Personal. Session captures and
+ * membership order are never consulted, and the selected navigation context
+ * only for the projectless Pipeline Editor.
+ */
 export async function resolveProjectSavedOwner(
   target: ProjectOwnerTarget,
 ): Promise<ResolvedProjectOwner> {
   if (isBotProjectId(target.projectId)) return { kind: 'none' };
   try {
     if (target.projectId === PIPELINE_EDITOR_PROJECT_ID) {
+      // CAN-8244 phase 01f1: a workflow assistant scope's owner is the one
+      // pinned in the registry, never the selected navigation context.
       if (isWorkflowChatScope(target.projectId, target.worktreeId)) {
         const pinned = await workflowScopePinnedOwner(target.worktreeId);
         if (!pinned) return { kind: 'unknown' };
@@ -88,10 +113,11 @@ export async function resolveProjectSavedOwner(
       '[project-owner] saved owner resolution failed; treating it as unknown',
       error,
     );
-    return { kind: 'unknown', cause: error };
+    return { kind: 'unknown' };
   }
 }
 
+/** Whether two saved owners are the same Personal or organization owner. */
 export function isSameProjectOwner(
   left: ProjectOwnerContext,
   right: ProjectOwnerContext,
@@ -104,6 +130,7 @@ export function isSameProjectOwner(
   );
 }
 
+/** The workspace whose manifest a real target's saved owner is read from. */
 function manifestWorkspaceId(
   realTarget: ProjectOwnerTarget,
 ): string | undefined {
@@ -114,6 +141,11 @@ function manifestWorkspaceId(
     : undefined;
 }
 
+/**
+ * The workspace whose `workspace.json` {@link resolveProjectSavedOwner} reads
+ * this target's owner from, or undefined when no manifest supplies it (a Bot,
+ * the Pipeline Editor, a target that names no workspace) or the lookup fails.
+ */
 export async function resolveProjectOwnerManifestId(
   target: ProjectOwnerTarget,
 ): Promise<string | undefined> {
@@ -131,6 +163,10 @@ export async function resolveProjectOwnerManifestId(
   }
 }
 
+/**
+ * Whether a target names no workspace at all, as opposed to one whose owner
+ * cannot be read. A missing target must look exactly like another owner's.
+ */
 export async function isMissingProjectTarget(
   target: ProjectOwnerTarget,
 ): Promise<boolean> {
@@ -149,6 +185,13 @@ export async function isMissingProjectTarget(
   }
 }
 
+/**
+ * Same-owner rule outcome for a code or cowork caller reaching a target
+ * project. `hidden` means the target must look exactly like an unknown one:
+ * another owner, a Bot, or a project that does not exist.
+ * An owner that exists but cannot be read is reported as a typed context
+ * failure, for the caller or for the target.
+ */
 export type SameOwnerDecision =
   | { kind: 'allowed' }
   | { kind: 'hidden' }
@@ -167,6 +210,11 @@ const DEFAULT_SAME_OWNER_DEPENDENCIES: SameOwnerAccessDependencies = {
   isMissingTarget: isMissingProjectTarget,
 };
 
+/**
+ * Apply the same-owner rule. Resolve the caller once with
+ * {@link resolveProjectSavedOwner} and pass it in. Bots (owner `none`) are not
+ * owner-limited.
+ */
 export async function decideSameOwnerAccess(
   callerOwner: ResolvedProjectOwner,
   target: ProjectOwnerTarget,
@@ -186,6 +234,11 @@ export async function decideSameOwnerAccess(
     : { kind: 'hidden' };
 }
 
+/**
+ * The project an automation targets for the owner rule, with a legacy
+ * standalone chat project ID mapped to its current cowork workspace, the same
+ * mapping the automations service uses when it runs the action.
+ */
 export function resolveAutomationTargetProject(
   action: AutomationAction,
 ): AgentAutomationTargetProject {

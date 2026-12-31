@@ -21,17 +21,6 @@ import {
 import type { CopilotLocalExecution, CopilotLocalRuntime } from './local-host';
 import type { CopilotSessionPolicy } from './session-policy';
 import { runCopilotTurn, type CopilotTurnOptions } from './turn-driver';
-import { parseCopilotWire } from './failure';
-import {
-  COPILOT_WIRE_BOUNDS,
-  COPILOT_WIRE_BYTES,
-  COPILOT_WIRE_TEXT,
-  copilotWireId,
-  fitsCopilotWireText,
-  offeredCopilotChoices,
-  splitCopilotWireText,
-} from './wire-bounds';
-import { copilotToolOutput, cutText } from './shortened-text';
 import { isCopilotRecord } from './tool-input';
 import {
   CopilotObservationTextRedactor,
@@ -39,24 +28,12 @@ import {
   redactCopilotToolValue,
 } from './text-redaction';
 
+const PROJECTED_BYTES = COPILOT_RECIPIENT_LIMITS.frameBytes - 4096;
 function boundedToolText(value: string): string {
-  return fitsCopilotWireText(value) ? value : cutText(value, 16_384);
-}
-function withWireIds(event: SessionEvent): unknown {
-  const ids = (record: object, keys: readonly string[]): object => ({
-    ...record,
-    ...Object.fromEntries(
-      Object.entries(record).flatMap(([key, value]: [string, unknown]) =>
-        keys.includes(key) && typeof value === 'string'
-          ? [[key, copilotWireId(value)]]
-          : [],
-      ),
-    ),
-  });
-  return {
-    ...ids(event, ['id', 'parentId', 'agentId']),
-    data: ids(event.data, ['toolCallId', 'parentToolCallId']),
-  };
+  return value.length <= 65_536 &&
+    Buffer.byteLength(JSON.stringify(value), 'utf8') <= PROJECTED_BYTES
+    ? value
+    : value.slice(0, 16_384);
 }
 function toolObservation(
   event: SessionEvent,
@@ -68,7 +45,11 @@ function toolObservation(
   try {
     if (event.type === 'tool.execution_complete') {
       const result = event.data.result;
-      const output = copilotToolOutput(event.data);
+      const output =
+        result?.detailedContent ??
+        result?.content ??
+        event.data.error?.message ??
+        '';
       redactor.beginEvent();
       event = {
         ...event,
@@ -111,18 +92,23 @@ function toolObservation(
             : {}),
         },
       };
-      const maskedOutput = copilotToolOutput(event.data);
+      const maskedOutput =
+        event.data.result?.detailedContent ??
+        event.data.result?.content ??
+        event.data.error?.message ??
+        '';
       if (maskedOutput !== output)
         maskOutput(event.data.toolCallId, maskedOutput);
     }
-    let candidate: SessionEvent = event;
+    let candidate: unknown = event;
     if (event.type === 'tool.execution_complete' && event.data.result) {
       const result = event.data.result;
       const bounded = {
         ...event,
         data: {
           ...event.data,
-          result: { content: cutText(result.content, 16_384) },
+          // Omitted detail/blocks cannot acknowledge a truncated delivery receipt.
+          result: { content: result.content.slice(0, 16_384) },
         },
       };
       if (
@@ -148,83 +134,61 @@ function toolObservation(
           },
         };
         if (
-          Buffer.byteLength(JSON.stringify(candidate), 'utf8') >
-          COPILOT_WIRE_BYTES
+          Buffer.byteLength(JSON.stringify(candidate), 'utf8') > PROJECTED_BYTES
         )
           candidate = bounded;
       }
     }
-    const projected = CopilotToolObservationSchema.safeParse(
-      withWireIds(candidate),
-    );
+    const projected = CopilotToolObservationSchema.safeParse(candidate);
     if (
       !projected.success ||
       Buffer.byteLength(JSON.stringify(projected.data), 'utf8') >
-        COPILOT_WIRE_BYTES
+        PROJECTED_BYTES
     )
       return undefined;
     return projected.data;
   } catch {
+    // Observability is best effort; missing provenance still denies host approvals.
     return undefined;
   }
 }
-function wirePatches(
-  patch: unknown,
+function boundedToolPatch(
+  event: Record<string, unknown>,
   observedOutputs: ReadonlyMap<string, string>,
-): unknown[] {
-  if (!isCopilotRecord(patch)) return [patch];
-  const { index, block, appendText } = patch;
-  if (typeof appendText === 'string')
-    return splitCopilotWireText(appendText).map((part) => ({
-      index,
-      appendText: part,
-    }));
-  if (!isCopilotRecord(block)) return [patch];
-  if (
-    (block.type === 'text' || block.type === 'thinking') &&
-    typeof block.text === 'string'
-  ) {
-    const [first, ...rest] = splitCopilotWireText(block.text);
-    return [
-      { ...patch, block: { ...block, text: first } },
-      ...rest.map((part) => ({ index, appendText: part })),
-    ];
-  }
-  if (block.type === 'tool_use' && wireBytes(patch) > COPILOT_WIRE_BYTES)
-    return [{ ...patch, block: { ...block, display: undefined } }];
-  if (block.type !== 'tool_result' || typeof block.output !== 'string')
-    return [patch];
-  const output =
-    typeof block.toolUseId === 'string'
-      ? (observedOutputs.get(block.toolUseId) ?? block.output)
-      : block.output;
-  return [{ ...patch, block: { ...block, output: boundedToolText(output) } }];
-}
-function wireBytes(value: unknown): number {
-  return Buffer.byteLength(JSON.stringify(value), 'utf8');
-}
-function wirePatchGroups(
-  patches: readonly unknown[],
-  observedOutputs: ReadonlyMap<string, string>,
-): unknown[][] {
-  const groups: unknown[][] = [];
-  let bytes = 0;
-  for (const patch of patches.flatMap((entry) =>
-    wirePatches(entry, observedOutputs),
-  )) {
-    const added = wireBytes(patch);
-    const group = groups[groups.length - 1];
-    if (group && group.length < 256 && bytes + added <= COPILOT_WIRE_BYTES) {
-      group.push(patch);
-      bytes += added;
-    } else {
-      groups.push([patch]);
-      bytes = added;
-    }
-  }
-  return groups;
+): Record<string, unknown> {
+  const patches = event.patches;
+  if (!Array.isArray(patches)) return event;
+  const project = (compact: boolean): Record<string, unknown> => ({
+    ...event,
+    patches: patches.map((patch: unknown) => {
+      if (!isCopilotRecord(patch) || !isCopilotRecord(patch.block))
+        return patch;
+      const block = patch.block;
+      if (compact && block.type === 'tool_use')
+        return { ...patch, block: { ...block, display: undefined } };
+      if (block.type !== 'tool_result' || typeof block.output !== 'string')
+        return patch;
+      const output =
+        typeof block.toolUseId === 'string'
+          ? (observedOutputs.get(block.toolUseId) ?? block.output)
+          : block.output;
+      return {
+        ...patch,
+        block: {
+          ...block,
+          output: compact ? output.slice(0, 16_384) : boundedToolText(output),
+        },
+      };
+    }),
+  });
+  const projected = project(false);
+  // The final drain combines input, display and output into a single frame.
+  return Buffer.byteLength(JSON.stringify(projected), 'utf8') <= PROJECTED_BYTES
+    ? projected
+    : project(true);
 }
 
+/** These paths, server credentials and tool definitions are trusted host projections. */
 export interface CopilotLocalPolicy extends Pick<
   CopilotTurnOptions,
   | 'workingDirectory'
@@ -240,26 +204,6 @@ export interface CopilotLocalPolicy extends Pick<
 function unavailable(): never {
   throw new Error('Copilot recipient unavailable.');
 }
-const TURN_STEP_CALLBACKS: ReadonlySet<CopilotCallbackRequest['kind']> =
-  new Set(['history', 'notice', 'observation']);
-function callbackQueue(
-  callback: CopilotLocalExecution['callback'],
-): CopilotLocalExecution['callback'] {
-  let free = COPILOT_RECIPIENT_LIMITS.callbacks - 2;
-  const waiting: (() => void)[] = [];
-  return async (request) => {
-    if (TURN_STEP_CALLBACKS.has(request.kind)) return callback(request);
-    if (free > 0) free--;
-    else await new Promise<void>((resolve) => waiting.push(resolve));
-    try {
-      return await callback(request);
-    } finally {
-      const next = waiting.shift();
-      if (next) next();
-      else free++;
-    }
-  };
-}
 async function notice(
   callback: CopilotLocalExecution['callback'],
   request: Extract<CopilotCallbackRequest, { kind: 'notice' }>,
@@ -267,15 +211,11 @@ async function notice(
   const reply = await callback(request);
   if (reply.kind !== 'notice' || !reply.accepted) unavailable();
 }
-function boundedJson(value: unknown): string | undefined {
+function json(value: unknown): string {
   const encoded = JSON.stringify(value);
-  if (!encoded) unavailable();
-  return Buffer.byteLength(encoded, 'utf8') <= COPILOT_WIRE_TEXT
-    ? encoded
-    : undefined;
+  if (!encoded || Buffer.byteLength(encoded, 'utf8') > 65_536) unavailable();
+  return encoded;
 }
-const INPUT_TOO_LARGE =
-  'This tool input is too large (over 64 KB). Split it into smaller calls and try again.';
 function allowed(
   reply: CopilotCallbackReply,
   kind: 'approval' | 'permission',
@@ -283,6 +223,7 @@ function allowed(
   return reply.kind === kind && reply.allow;
 }
 
+/** Wraps the extracted P3 engine, without exposing its SDK client or callbacks. */
 type DriverRuntime = Pick<
   OwnedCopilotRuntime,
   'identity' | 'exited' | 'isClosed' | 'close'
@@ -393,9 +334,9 @@ export function bindCopilotLocalRuntime(
       const observationRedactor = new CopilotObservationTextRedactor(
         secretValues,
       );
+      // The transcript selects only one field; it cannot see fragments in other fields.
       const observedOutputs = new Map<string, string>();
       const callbackAbort = new AbortController();
-      const queued = callbackQueue((request) => context.callback(request));
       const callback: CopilotLocalExecution['callback'] = (request) => {
         const decoded: unknown =
           'argumentsJson' in request
@@ -404,17 +345,17 @@ export function bindCopilotLocalRuntime(
               ? JSON.parse(request.requestJson)
               : request;
         const payload = [request, decoded];
+        // Preserve P5's refusal of a different, redacted invocation.
         if (
           JSON.stringify(redactCopilotToolValue(payload, secretValues)) !==
           JSON.stringify(payload)
         ) {
+          // The SDK catches hook errors as denials; also stop this turn's admission.
           callbackAbort.abort();
           unavailable();
         }
-        return queued(request);
+        return context.callback(request);
       };
-      const turnId = copilotWireId(context.audience.operationId);
-      let revision = 0;
       let observations = Promise.resolve();
       const result = await runCopilotTurn({
         ...policy,
@@ -422,8 +363,7 @@ export function bindCopilotLocalRuntime(
         model: turn.model,
         reasoningEffort: turn.reasoningEffort,
         prompt: turn.prompt,
-        turnId,
-        bounds: COPILOT_WIRE_BOUNDS,
+        turnId: context.audience.operationId,
         sessionId:
           context.audience.kind === 'resume'
             ? context.audience.sessionId
@@ -433,8 +373,8 @@ export function bindCopilotLocalRuntime(
         runtime: {
           ...owned,
           failed: (error) => context.failed?.(error),
-          finished: () => context.finished?.(),
           tokenProviderForSession: (sessionId): GitHubTokenProvider => {
+            // A resume token must never authorize a silent create recovery.
             if (
               context.audience.kind === 'resume' &&
               sessionId !== context.audience.sessionId
@@ -456,17 +396,11 @@ export function bindCopilotLocalRuntime(
             args,
             invocation,
           ): Promise<string | ToolResultObject> => {
-            const argumentsJson = boundedJson(args);
-            if (argumentsJson === undefined)
-              return {
-                textResultForLlm: INPUT_TOO_LARGE,
-                resultType: 'failure',
-              };
             const reply = await callback({
               kind: 'tool',
-              toolCallId: copilotWireId(invocation.toolCallId),
+              toolCallId: invocation.toolCallId,
               toolName: tool.name,
-              argumentsJson,
+              argumentsJson: json(args),
             });
             if (reply.kind !== 'tool') unavailable();
             return reply.structured ?? reply.result;
@@ -484,7 +418,7 @@ export function bindCopilotLocalRuntime(
             observationRedactor,
             (toolCallId, output) => {
               observedOutputs.set(
-                `${turnId}:${copilotWireId(toolCallId)}`,
+                `${context.audience.operationId}:${toolCallId}`,
                 boundedToolText(output),
               );
             },
@@ -501,14 +435,11 @@ export function bindCopilotLocalRuntime(
         },
         authorize: async (input) => {
           await observations;
-          const argumentsJson = boundedJson(input.toolArgs);
-          if (argumentsJson === undefined)
-            return { decision: 'deny', message: INPUT_TOO_LARGE };
           const reply = await callback({
             kind: 'approval',
             toolCallId: randomUUID(),
             toolName: input.toolName,
-            argumentsJson,
+            argumentsJson: json(input.toolArgs),
           });
           if (reply.kind !== 'approval') return { decision: 'deny' };
           const message =
@@ -533,37 +464,28 @@ export function bindCopilotLocalRuntime(
             ...(modifiedArgs === undefined ? {} : { modifiedArgs }),
           };
         },
-        requestManagedPermission: async (request) => {
-          const requestJson = boundedJson(request);
-          return {
-            kind:
-              requestJson !== undefined &&
-              allowed(
-                await callback({ kind: 'permission', requestJson }),
-                'permission',
-              )
-                ? 'approved'
-                : 'reject',
-          };
-        },
+        requestManagedPermission: async (request) => ({
+          kind: allowed(
+            await callback({
+              kind: 'permission',
+              requestJson: json(request),
+            }),
+            'permission',
+          )
+            ? 'approved'
+            : 'reject',
+        }),
         onUserInputRequest: async (
           request,
         ): Promise<{ answer: string; wasFreeform: boolean }> => {
-          await observations;
-          const offered = offeredCopilotChoices(request.choices ?? []);
           const reply = await callback({
             kind: 'input',
             question: request.question,
-            choices: offered.labels,
-            allowFreeform: request.allowFreeform !== false || !offered.all,
+            choices: request.choices ?? [],
+            allowFreeform: request.allowFreeform !== false,
           });
           if (reply.kind !== 'input') unavailable();
-          return {
-            answer: reply.wasFreeform
-              ? reply.answer
-              : offered.answer(reply.answer),
-            wasFreeform: reply.wasFreeform,
-          };
+          return { answer: reply.answer, wasFreeform: reply.wasFreeform };
         },
         onSession: (sessionId) =>
           notice(callback, { kind: 'notice', name: 'session', sessionId }),
@@ -586,17 +508,9 @@ export function bindCopilotLocalRuntime(
         beforePrompt: () =>
           notice(callback, { kind: 'notice', name: 'before-prompt' }),
         preparePrompt: async (sessionId) => {
-          const parts: string[] = [];
-          for (;;) {
-            const reply = await callback({
-              kind: 'history',
-              sessionId,
-              ...(parts.length > 0 && { part: parts.length }),
-            });
-            if (reply.kind !== 'history') unavailable();
-            parts.push(reply.prompt);
-            if (reply.more !== true) return parts.join('');
-          }
+          const reply = await callback({ kind: 'history', sessionId });
+          if (reply.kind !== 'history') unavailable();
+          return reply.prompt;
         },
         onSessionUnavailable: turn.recoverMissingSession
           ? async (): Promise<never> => {
@@ -604,35 +518,28 @@ export function bindCopilotLocalRuntime(
                 kind: 'notice',
                 name: 'session-unavailable',
               });
+              // Recovery requires a new create audience/lease, not rebinding this one.
               unavailable();
             }
           : undefined,
         emit: (event): void => {
+          // A cancelled turn drains its projector after the lease has closed.
           if (context.signal.aborted) return;
-          if (!Array.isArray(event.patches)) unavailable();
-          for (const patches of wirePatchGroups(event.patches, observedOutputs))
-            context.emit({
-              kind: 'patch',
-              patch: parseCopilotWire(CopilotAssistantPatchSchema, {
-                ...event,
-                revision: ++revision,
-                patches,
-              }),
-            });
+          context.emit({
+            kind: 'patch',
+            patch: CopilotAssistantPatchSchema.parse(
+              boundedToolPatch(event, observedOutputs),
+            ),
+          });
         },
       });
       await observations;
-      return {
-        kind: 'turn',
-        ...result,
-        text: fitsCopilotWireText(result.text)
-          ? result.text
-          : splitCopilotWireText(result.text)[0],
-      };
+      return { kind: 'turn', ...result };
     },
   };
 }
 
+/** Unselected daemon composition helper; no launch until explicitly invoked. */
 export async function startCopilotLocalRuntime(
   options: CopilotRuntimeOptions,
   policy: CopilotLocalPolicy,

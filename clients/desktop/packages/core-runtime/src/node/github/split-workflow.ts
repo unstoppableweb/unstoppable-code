@@ -37,13 +37,54 @@ import {
 } from '../w5/worktree-storage-keys';
 import { decodeSplitMapFile, SPLIT_MAP_FILE_MAX_BYTES } from './split-map-read';
 
+/*
+ * `core.pullRequest.splitWorkflow.*` (CAN-9912 L6): daemon-side split workflow
+ * lock, execution coordination, cancellation, exit settlement and split-map
+ * discard operations for the launching desktop's proven peer.
+ *
+ * State model:
+ * - Active split locks and in-flight execution reservations live in memory for
+ *   the daemon's lifetime (intentionally not persisted across restarts;
+ *   persisted split maps govern resume).
+ * - Every mutating acquisition or discard (`start`, `approve`, `discard`)
+ *   resolves a canonical worktree key via `resolveKey` (production:
+ *   `worktreeFenceKey` backed by `lookupWorktreeRoot`) and requires a complete
+ *   live `SplitWorkflowHostCoordination` contract (blocker probe, host
+ *   reservation, and live execution handle probe). Missing/unwired coordination
+ *   or unresolved targets fail closed with
+ *   `core.pullRequest.splitWorkflow.unavailable` — never falling back to raw ID
+ *   pairs or synthetic data keys.
+ * - `start`, `approve`, `exit`, `settleExecution`, and `discard` are serialized
+ *   per canonical worktree key. `discard` establishes live host exclusion
+ *   (reusing the held split lock's host reservation when locked, or acquiring a
+ *   temporary host reservation when unlocked) through its `lstat` confinement
+ *   checks, split-map read, `unlink`, and projection cleanup.
+ * - `start` and `approve` accept a caller-owned `acquisitionId` exposed by
+ *   `lockState.get` alongside `runId` and `activeExecutions`. Replaying with
+ *   the same `acquisitionId` is idempotent (returning the same `runId`), and
+ *   `exit({ acquisitionId, settled: true })` performs acknowledged
+ *   ownership-scoped release for abandoned calls after a lost response.
+ * - In-flight executions retain an independent execution reservation keyed by
+ *   canonical worktree key until the matching `runId` or `acquisitionId`
+ *   explicitly settles (`exit` with `settled: true` or `settleExecution`).
+ * - Wire `_meta.deadlineAt` and `context.signal` are propagated as bounded
+ *   `AbortSignal` + deadline into every host coordination call, key resolution,
+ *   pipeline scan, and discard I/O. Late-resolving host acquisitions are
+ *   automatically released, and rejected or timed-out releases are never
+ *   swallowed: they report via `onCleanupError`, retain recoverable cleanup
+ *   state in `pendingReservationCleanups`, and retry before re-admitting the
+ *   worktree.
+ */
+
 export const CORE_PULL_REQUEST_SPLIT_WORKFLOW_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_PULL_REQUEST_SPLIT_WORKFLOW_QUERY_DEFINITIONS),
   ...Object.keys(CORE_PULL_REQUEST_SPLIT_WORKFLOW_INSTRUCTION_DEFINITIONS),
 ];
 
+/** Maximum size of a single pipeline execution state JSON read during start admission. */
 export const SPLIT_WORKFLOW_EXECUTION_FILE_MAX_BYTES = 10 * 1024 * 1024;
 
+/** Default bound for confirming a host reservation release before recording pending cleanup. */
 export const SPLIT_WORKFLOW_DEFAULT_CLEANUP_TIMEOUT_MS = 5_000;
 
 export interface SplitWorkflowCancelEvent {
@@ -65,11 +106,31 @@ export interface SplitWorkflowCallBounds {
   readonly deadlineAtMs?: number;
 }
 
+/**
+ * Host-side reservation acquired alongside a split lock or unlocked discard
+ * (e.g. Electron main's split-lock / Git-action exclusion + daemon mutation
+ * fence confirmation).
+ */
 export interface SplitWorkflowHostReservation {
+  /** Releases the host reservation and mutation fence. Must be idempotent. */
   release(): Promise<void> | void;
 }
 
+/**
+ * Explicit host coordination contract for split-workflow admission and
+ * destructive discard exclusion.
+ *
+ * When not wired (e.g. while `ipc/github.ts` and `mutation-fence.ts` are
+ * hands-off), `start`, `approve`, and `discard` fail closed with
+ * `core.pullRequest.splitWorkflow.unavailable`.
+ */
 export interface SplitWorkflowHostCoordination {
+  /**
+   * Live host blocker probe (active chat, active Git action). Called before
+   * acquiring the host reservation and AGAIN under the held reservation
+   * (matching `ipc/github.ts:4167-4200`). Receives call cancellation/deadline
+   * bounds so stalled probes can abort promptly.
+   */
   probeBlockers(
     projectId: string,
     worktreeId: string,
@@ -81,6 +142,14 @@ export interface SplitWorkflowHostCoordination {
     | null
     | undefined;
 
+  /**
+   * Atomically checks synchronous host exclusions (Git actions, workflow
+   * control holds, workspace deletion/retention/archive leases), takes the
+   * host reservation, and confirms the mutation fence on `canonicalKey`.
+   * Must leave no reservation held if it throws or rejects. Receives call
+   * cancellation/deadline bounds; if it resolves after abort, the coordinator
+   * automatically releases the late reservation.
+   */
   acquireReservation(params: {
     readonly workspaceId: string;
     readonly worktreeId: string;
@@ -90,11 +159,21 @@ export interface SplitWorkflowHostCoordination {
     readonly deadlineAtMs?: number;
   }): Promise<SplitWorkflowHostReservation> | SplitWorkflowHostReservation;
 
+  /**
+   * Required live pipeline execution handle check (matching
+   * `isExecutionRunningAnywhere(executionId)` in `ipc/github.ts:929`), so
+   * pending replays with an active handle block split starts before disk
+   * state transitions to `running`.
+   */
   isExecutionRunning(
     executionId: string,
     bounds?: SplitWorkflowCallBounds,
   ): Promise<boolean> | boolean;
 
+  /**
+   * Owner-fence orphan check for pending foreign-PID executions (matching
+   * `isKnownOrphanedExecution(state)` in `owner-fence.ts:328`).
+   */
   isKnownOrphanedExecution?(
     state: SplitWorkflowPipelineOwnerFields,
     bounds?: SplitWorkflowCallBounds,
@@ -175,33 +254,59 @@ interface PendingCleanupEntry {
 }
 
 export interface SplitWorkflowCoordinatorOptions {
+  /** Canonical data root served by this daemon. */
   readonly dataRoot: string;
+  /**
+   * Resolves a `(projectId, worktreeId)` pair to a canonical worktree key
+   * (production: `worktreeFenceKey` over `lookupWorktreeRoot`). Missing or
+   * failing resolution refuses acquisition, approval, and discard; raw ID
+   * pairs and synthetic keys are never used.
+   */
   readonly resolveKey?: (
     projectId: string,
     worktreeId: string,
   ) => Promise<string> | string;
+  /** Live host coordination contract (blocker probe + reservation + live handle probe). */
   readonly hostCoordination?: SplitWorkflowHostCoordination;
+  /** Dynamic host coordination lookup (used by daemon wiring). */
   readonly getHostCoordination?: () =>
     | SplitWorkflowHostCoordination
     | undefined;
+  /**
+   * Resolves the worktree's owned-storage key for `workspace_split_maps`.
+   * Defaults to the W5 worktree storage key lookup.
+   */
   readonly storageKey?: (projectId: string, worktreeId: string) => string;
+  /**
+   * Projects a saved worktree reference (UUID or legacy storage key) to its
+   * current worktree ID (matching `execution-state.ts:2267-2281`).
+   * Defaults to `worktreeIdForSavedReference`.
+   */
   readonly projectWorktreeId?: (
     projectId: string,
     savedWorktreeId: string,
   ) => string;
+  /** Optional hook to check whether an execution owner PID is still alive. */
   readonly isProcessAlive?: (pid: number) => boolean;
+  /** Optional override for live execution handle checks. */
   readonly isExecutionRunning?: (
     executionId: string,
     bounds?: SplitWorkflowCallBounds,
   ) => Promise<boolean> | boolean;
+  /** Optional override for owner-fence orphan checks on pending executions. */
   readonly isKnownOrphanedExecution?: (
     state: SplitWorkflowPipelineOwnerFields,
     bounds?: SplitWorkflowCallBounds,
   ) => Promise<boolean> | boolean;
+  /** Optional filesystem overrides (for deterministic interleaving tests). */
   readonly fs?: Partial<SplitWorkflowFileSystem>;
+  /** Optional clock override (epoch ms; defaults to `Date.now`). */
   readonly now?: () => number;
+  /** Optional ID generator for execution runs (deterministic override for tests). */
   readonly nextRunId?: () => string;
+  /** Optional bound (ms) for confirming host reservation release. */
   readonly cleanupTimeoutMs?: number;
+  /** Optional observer invoked whenever host reservation cleanup rejects or times out. */
   readonly onCleanupError?: (event: SplitWorkflowCleanupErrorEvent) => void;
 }
 
@@ -540,6 +645,9 @@ function executionTargetsWorktree(
   canonicalWorktreeId: string,
   projectWorktreeId: (projectId: string, savedWorktreeId: string) => string,
 ): boolean {
+  // Match `projectSavedWorktreeOwners` in `execution-state.ts:2267-2281`:
+  // project both top-level `(project_id, worktree_id)` and worktree-scoped
+  // `target` records from saved references (legacy storage keys or UUIDs).
   if (
     parsed.project_id === projectId &&
     typeof parsed.worktree_id === 'string' &&
@@ -656,6 +764,10 @@ async function hasActivePipelineExecutionForWorktree(params: {
         typeof parsed.id === 'string' && parsed.id.length > 0
           ? parsed.id
           : name.slice(0, -'.json'.length);
+      // Match `pendingExecutionBlocksSplit` (`ipc/github.ts:925-937`):
+      // a live handle blocks even before `persistStart` installs `running`
+      // on disk (including when owned by the current process). Fail closed if
+      // the live-handle probe errors rather than defaulting to false.
       let runningLive: boolean;
       try {
         runningLive = await scope.race(
@@ -704,6 +816,7 @@ async function hasActivePipelineExecutionForWorktree(params: {
           );
         } catch (error) {
           if (error instanceof CanopyOperationError) throw error;
+          // Fail closed when orphan classification throws.
           orphaned = false;
         }
         if (!orphaned) {
@@ -906,7 +1019,9 @@ export function createSplitWorkflowCoordinator(
         phase,
         error,
       });
-    } catch {}
+    } catch {
+      // Never let an observer failure mask primary or cleanup error handling.
+    }
   };
 
   const attemptReleaseEntry = async (
@@ -936,6 +1051,7 @@ export function createSplitWorkflowCoordinator(
           () => {
             clearTimeout(timer);
             if (settled) {
+              // Late release completion clears the pending cleanup entry.
               removeCleanupEntry(entry);
               return;
             }
@@ -1137,6 +1253,14 @@ export function createSplitWorkflowCoordinator(
     }
   };
 
+  /**
+   * Exclusive per-canonical-worktree async reservation. Every mutating
+   * operation (`start`, `approve`, `exit`, `settleExecution`, `discard`) runs
+   * inside this chain so `discard` cannot race `start`/`approve` across awaits.
+   *
+   * `tail` stays chained on `previous` even if a waiter times out early,
+   * preserving mutual exclusion for subsequent callers.
+   */
   const withWorktreeReservation = async <T>(
     key: string,
     scope: CallAbortScope,
@@ -1164,6 +1288,12 @@ export function createSplitWorkflowCoordinator(
     }
   };
 
+  /**
+   * Resolves a canonical worktree key via `options.resolveKey`. If the direct
+   * lookup fails and `projectWorktreeId` maps a legacy saved reference to a
+   * current worktree ID, retries once with the projected ID so both UUIDs and
+   * legacy references map to the same physical checkout key.
+   */
   const tryResolveCanonicalKey = async (
     projectId: string,
     worktreeId: string,
@@ -1185,6 +1315,7 @@ export function createSplitWorkflowCoordinator(
       if (direct !== undefined) return direct;
     } catch (error) {
       if (isAbortOrDeadlineError(error)) throw error;
+      // Retry with projected current ID below if this was a legacy saved reference.
     }
     const projected = projectWorktreeId(projectId, worktreeId);
     if (projected === worktreeId) return undefined;
@@ -1196,6 +1327,11 @@ export function createSplitWorkflowCoordinator(
     }
   };
 
+  /**
+   * Resolves a canonical worktree key for mutating operations (`start`,
+   * `approve`, `discard`). Refuses when no resolver is configured or when the
+   * worktree cannot be resolved.
+   */
   const resolveCanonicalKeyForMutation = async (
     projectId: string,
     worktreeId: string,
@@ -1356,6 +1492,7 @@ export function createSplitWorkflowCoordinator(
       const key = await findActiveKey(projectId, worktreeId, scope);
       scope.assertActive();
       if (key === undefined) {
+        // Retry any pending host reservation cleanup for this target on exit retry.
         const resolvedForCleanup = await tryResolveCanonicalKey(
           projectId,
           worktreeId,
@@ -1507,6 +1644,8 @@ export function createSplitWorkflowCoordinator(
           locks.delete(key);
           releasedLock = true;
           clearProjectionsFor(projectId, worktreeId, held);
+          // If an execution is still unwinding, it retains `hostReservation`
+          // until its matching `runId` or `acquisitionId` settles (`settled: true`).
           if (!exec) {
             reservationToRelease = {
               reservation: held.hostReservation,
@@ -1618,6 +1757,7 @@ export function createSplitWorkflowCoordinator(
       );
 
       try {
+        // Fail closed before any I/O when no complete live host coordination is wired.
         const { coordination: hostCoordination, isExecutionRunning } =
           requireHostCoordination(projectId, worktreeId, 'start');
         scope.assertActive();
@@ -1633,6 +1773,8 @@ export function createSplitWorkflowCoordinator(
         return await withWorktreeReservation(key, scope, async () => {
           scope.assertActive();
 
+          // Idempotent replay for the same caller-owned `acquisitionId` before
+          // rejecting as alreadyLocked / executionInProgress.
           if (acquisitionId !== undefined) {
             const existingHeld = locks.get(key);
             const existingExec = activeExecutions.get(key);
@@ -1686,6 +1828,8 @@ export function createSplitWorkflowCoordinator(
             );
           }
 
+          // Pre-reservation admission check: caller snapshot + live host probe +
+          // active pipeline executions (with identity projection & live handles).
           assertHostBlockersClear(projectId, worktreeId, hostBlockers);
           const firstProbe = await scope.race(
             Promise.resolve().then(() =>
@@ -1727,6 +1871,8 @@ export function createSplitWorkflowCoordinator(
 
           scope.assertActive();
 
+          // Acquire the host reservation & confirm the mutation fence (bounded,
+          // with automatic cleanup if the acquisition resolves after abort).
           const hostReservation = await acquireHostReservationBounded(
             hostCoordination,
             {
@@ -1738,6 +1884,9 @@ export function createSplitWorkflowCoordinator(
             scope,
           );
 
+          // Recheck ALL blockers under the held reservation (matching
+          // `ipc/github.ts:4189-4199`) and release the reservation (with
+          // recoverable cleanup tracking) on any refusal, error, or expiry.
           try {
             scope.assertActive();
             const secondProbe = await scope.race(
@@ -1777,6 +1926,7 @@ export function createSplitWorkflowCoordinator(
               );
             }
 
+            // Final synchronous check right before committing in-memory state.
             scope.assertActive();
             if (activeExecutions.has(key)) {
               throw splitWorkflowError(
@@ -1885,6 +2035,7 @@ export function createSplitWorkflowCoordinator(
       );
 
       try {
+        // Fail closed when no complete live host coordination is wired.
         requireHostCoordination(projectId, worktreeId, 'approve');
         scope.assertActive();
 
@@ -1901,6 +2052,7 @@ export function createSplitWorkflowCoordinator(
           const held = locks.get(key);
           const existingExec = activeExecutions.get(key);
 
+          // Idempotent replay for the same caller-owned `acquisitionId`.
           if (
             acquisitionId !== undefined &&
             held &&
@@ -1998,6 +2150,8 @@ export function createSplitWorkflowCoordinator(
       try {
         scope.assertActive();
         const key = await findActiveKey(projectId, worktreeId, scope);
+        // Recheck deadline/abort after async alias resolution before mutating
+        // state or emitting cancellation.
         scope.assertActive();
         const exec = key === undefined ? undefined : activeExecutions.get(key);
         if (
@@ -2063,6 +2217,8 @@ export function createSplitWorkflowCoordinator(
       );
 
       try {
+        // Fail closed before any I/O: discard requires live host exclusion AND
+        // successful canonical resolution (no synthetic data key fallback).
         const { coordination: hostCoordination } = requireHostCoordination(
           projectId,
           worktreeId,
@@ -2093,6 +2249,10 @@ export function createSplitWorkflowCoordinator(
             );
           }
 
+          // When no daemon split lock already holds the host reservation for
+          // `key`, acquire a temporary host reservation so live host exclusion
+          // (legacy split lock, Git action exclusion, mutation fence) is held
+          // across the filesystem check, read, and unlink.
           const temporaryHostReservation =
             held === undefined
               ? await acquireHostReservationBounded(
@@ -2215,6 +2375,7 @@ export function createSplitWorkflowCoordinator(
                 );
               } catch (error) {
                 if (error instanceof CanopyOperationError) throw error;
+                // Malformed or unreadable map still discards cleanly with empty summary.
               }
             }
 
@@ -2284,6 +2445,7 @@ function assertTargetIds(projectId: string, worktreeId: string): void {
   }
 }
 
+/** `core.pullRequest.splitWorkflow.*` for the launching desktop's proven peer. */
 export function createCorePullRequestSplitWorkflowModule(
   coordinator: SplitWorkflowCoordinator,
   planInputs?: (

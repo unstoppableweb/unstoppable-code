@@ -21,6 +21,10 @@ export function getCloneJobs(): CloneJobsHost {
   return cloneJobsHost;
 }
 
+/**
+ * Stop in-flight clones before quit. Clone jobs also remove their partial
+ * checkouts; clones without a job keep theirs for launch recovery.
+ */
 export async function shutdownCloneJobs(): Promise<void> {
   stopUntrackedWorkspaceClones();
   await shutdownDaemonCloneJobs();

@@ -4,8 +4,15 @@ import { logMainProcessError } from './main-process-logging';
 import { sendToAllWindows } from './window-send';
 import type { SessionStopCause } from '@canopy/core-runtime/node/agent/session';
 
+/**
+ * Canopy-owned `reason` on a synthetic terminal task notification. The Claude
+ * SDK only ever sends `worker_restart`, so this value plus `canopy_synthetic`
+ * identify a notification Canopy minted itself rather than one the provider
+ * reported.
+ */
 export const SESSION_ENDED_TASK_NOTIFICATION_REASON = 'session_ended';
 
+/** User-visible summary on the stopped background-process card. */
 export const SESSION_ENDED_TASK_NOTIFICATION_SUMMARY =
   'Stopped when the chat session ended';
 
@@ -44,6 +51,13 @@ function summaryForStopCause(cause: SessionStopCause): string {
   }
 }
 
+/**
+ * Build the `system`/`task_notification` event Canopy emits for a background
+ * task whose owning provider session went away without a terminal bookend.
+ * The shape is deliberately the one the renderer and the observability
+ * transcript sidecar already reduce for real SDK notifications; only `reason`
+ * and `canopy_synthetic` are additions.
+ */
 export function buildSessionEndedTaskNotification(
   task: SessionEndedBackgroundTask,
   copy?: SyntheticTerminalNotificationCopy,
@@ -67,6 +81,17 @@ export function buildSessionEndedTaskNotification(
   };
 }
 
+/**
+ * Deliver a synthetic terminal notification to the consumers a live provider
+ * event reaches: the observability transcript sidecar and every renderer
+ * window.
+ *
+ * It deliberately does not go through the per-turn session event route. That
+ * route drops any `system` event arriving after its turn settled — which is
+ * exactly when a background task outlives its turn — and would also offer the
+ * event to canonical chat state, which rejects appends to a settled turn. Each
+ * consumer is best effort: none of them may block the others or fail teardown.
+ */
 export function emitSessionEndedBackgroundTaskNotification(
   target: SessionEndedBackgroundTaskTarget,
   task: SessionEndedBackgroundTask,

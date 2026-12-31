@@ -18,6 +18,7 @@ interface RevertConfirmModalProps {
   worktreeId: string;
   reverting: boolean;
   error?: string | null;
+  /** Main already recorded the revert failure, so this dialog must not. */
   errorRecorded?: boolean;
   onConfirm: () => void;
   onCancel: () => void;

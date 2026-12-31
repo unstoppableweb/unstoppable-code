@@ -1,10 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
-  accountMcpPinnedRef,
-  accountMcpPinnedServerKey,
-  chatSurfaceUsesGlobalPluginDefaults,
-  effectiveChatPluginSelections,
   legacyAccountMcpConnectionId,
   projectDefaultsForChat,
   subtractPluginSelections,
@@ -15,22 +11,15 @@ import { pluginChoicesSaveFailureMessage } from '@canopy/desktop-shared/lib/pipe
 import type {
   ChatTabPluginSelections,
   PluginSelectionTombstones,
-  SidebarItem,
 } from '@canopy/desktop-shared/types';
 import type {
   Pipeline,
   PipelineInfo,
-  PipelineInputValue,
   PipelinePluginCollectionPreference,
   PipelinePluginDefaultPreviewItem,
   PipelinePreferenceLocator,
   ResolvePluginCollectionsRequest,
 } from '@canopy/execution-engine/types/pipeline';
-import type { McpServerRef } from '@canopy/protocol/mcp-servers';
-import {
-  PipelineInputValidationError,
-  resolvePipelineInputs,
-} from '@canopy/execution-engine/pipelines/input-values';
 import {
   withAutomationSendAs,
   type AutomationSendAsConnector,
@@ -38,10 +27,6 @@ import {
 import type { UsePipelineEditorReturn } from '@/hooks/usePipelineEditor';
 import { derivePipelinePreferenceLocator } from '@/lib/pipelinePluginCollections';
 import { useAutomationsStore } from '@/stores/automationsStore';
-import {
-  resolvePipelineTriggerInputs,
-  scheduleInputTrigger,
-} from '@/lib/pipelineTriggerInputs';
 import {
   emptyCollectionPreference,
   matchedDefaultPlugins,
@@ -58,25 +43,24 @@ import {
 } from '@/lib/pipelineStepSendAs';
 import type { PreparedPipelineDiscard } from '../../pipeline/usePipelineEditorSession';
 import { useProjectsStore } from '@/stores/projectsStore';
-import {
-  connectorScopeForOwner,
-  isClaudeTerminalBackedChatTab,
-} from '@/stores/chat/tab-utils';
-import { useGlobalPluginDefaultsStore } from '@/stores/globalPluginDefaultsStore';
+import { isClaudeTerminalBackedChatTab } from '@/stores/chat/tab-utils';
 import {
   useSendAsConnectorLists,
-  useScheduledBotPluginDefaults,
   type SendAsSelections,
 } from '../../automations/form/useAutomationSendAs';
 
+/** One send step's "Send as" field. */
 export interface WorkflowSendAsStep {
   readonly connectors: readonly AutomationSendAsConnector[];
   readonly onChange: (serverKey: string, configId: string) => void;
+  /** The choice can't be made here yet; `notes` say why. */
   readonly disabled: boolean;
+  /** What the person should know about where the choice applies. */
   readonly notes: readonly string[];
 }
 
 export type WorkflowSendAsSaveResult =
+  // `written`: whether it stored a changed choice.
   | { readonly ok: true; readonly written: boolean }
   | { readonly ok: false; readonly message: string };
 
@@ -85,21 +69,21 @@ interface SendStepLocation {
   readonly stepIndex: number;
 }
 
-const PACKAGE_PINNED_STEP_NOTE =
-  "This workflow came with its automation, and changing this step's plugin choices would stop its runs. Ask its publisher for a version whose step has a plugin collection.";
-
 export interface WorkflowSendAs {
   readonly step: (
     jobId: string,
     stepIndex: number,
   ) => WorkflowSendAsStep | undefined;
+  /** The send steps that still need a "Send as" choice. */
   readonly unchosenSteps: readonly SendStepLocation[];
-  readonly pinnedUnchosenSteps: readonly SendStepLocation[];
+  /** Still reading what the send steps use, so Save waits. */
   readonly checking: boolean;
+  /** Collection preferences could not be read for the current draft. */
   readonly resolutionFailed: boolean;
-  readonly discoveryIncomplete: boolean;
   readonly retryResolution: () => void;
+  /** Choices not yet written to this machine's preferences. */
   readonly dirty: boolean;
+  /** Writes the choices for the pipeline `info` names, once it is saved. */
   readonly save: (
     info: PipelineInfo | null,
   ) => Promise<WorkflowSendAsSaveResult>;
@@ -119,28 +103,37 @@ export interface WorkflowSendAs {
 interface SendStep extends SendStepLocation {
   readonly source: StepSendAsSource;
   readonly target: StepSendAsTarget;
-  readonly plugins: ReturnType<typeof stepSendAsPlugins>;
+  /** The synthetic collection that resolves its `plugins` input, if any. */
   readonly pluginsCollectionId?: string;
 }
 
 interface ChatTabState {
   readonly selections?: ChatTabPluginSelections;
   readonly disabled?: PluginSelectionTombstones;
+  /** Whether the chat inherits its project's defaults at all. */
   readonly inheritedPluginDefaultsVersion?: number;
+  /**
+   * The chat's turns run in its terminal, which refuses a turn that changes
+   * its plugins, so a choice there could only break the step.
+   */
   readonly terminal: boolean;
 }
 
 type Preferences = Record<string, PipelinePluginCollectionPreference>;
 
+/** One "Send as" choice, re-applied to whatever is stored when it saves. */
 interface SendAsChoice {
   readonly configId: string;
+  /** Every account of the connector, which the choice replaces. */
   readonly accounts: readonly string[];
+  /** Legacy `account:<id>` refs of the connector, which it replaces too. */
   readonly legacyServerIds: readonly string[];
-  readonly pin?: McpServerRef;
 }
 
+/** Choices by collection id, then by connector key. */
 type Choices = Record<string, Record<string, SendAsChoice>>;
 
+/** `selections` acting as `choice`'s account alone for `serverKey`. */
 function withChoice(
   selections: ChatTabPluginSelections,
   serverKey: string,
@@ -149,7 +142,7 @@ function withChoice(
   const legacy = new Set(choice.legacyServerIds);
   const refs = selections.mcpServerRefs ?? [];
   const kept = refs.filter((ref) => !legacy.has(ref.serverId));
-  const next = withAutomationSendAs(
+  return withAutomationSendAs(
     kept.length === refs.length
       ? selections
       : { ...selections, mcpServerRefs: kept },
@@ -157,20 +150,9 @@ function withChoice(
     choice.configId,
     choice.accounts,
   );
-  const { pin } = choice;
-  if (!pin) return next;
-  return {
-    ...next,
-    mcpServerRefs: (next.mcpServerRefs ?? []).map((ref) =>
-      !ref.owner &&
-      ref.serverId === serverKey &&
-      ref.configId === choice.configId
-        ? pin
-        : ref,
-    ),
-  };
 }
 
+/** A collection preference with its choices applied. */
 function withChoices(
   preference: PipelinePluginCollectionPreference | undefined,
   choices: Record<string, SendAsChoice> | undefined,
@@ -187,6 +169,7 @@ function withChoices(
   };
 }
 
+/** A synthetic collection id no declared collection takes. */
 const PLUGINS_COLLECTION_PREFIX = '__send_as_plugins_';
 
 const SAVE_FAILED = "The account this workflow sends as wasn't saved.";
@@ -197,23 +180,8 @@ const chatKey = (chat: StepSendAsChat): string =>
 function sendSteps(
   pipeline: Pipeline | null,
   inputValues: Readonly<Record<string, string>> | undefined,
-  scheduled: boolean,
-): { steps: SendStep[]; discoveryIncomplete: boolean } {
-  if (!pipeline) return { steps: [], discoveryIncomplete: false };
-  const { inputDefs } = resolvePipelineTriggerInputs(
-    pipeline,
-    scheduled ? scheduleInputTrigger(pipeline) : 'dispatch',
-  );
-  let resolvedInputs: Record<string, PipelineInputValue> = {};
-  let absentInputs: string[] = [];
-  try {
-    resolvedInputs = resolvePipelineInputs(inputDefs, inputValues);
-    absentInputs = Object.keys(inputDefs).filter(
-      (key) => !Object.prototype.hasOwnProperty.call(resolvedInputs, key),
-    );
-  } catch (error) {
-    if (!(error instanceof PipelineInputValidationError)) throw error;
-  }
+): SendStep[] {
+  if (!pipeline) return [];
   const declared = new Set(
     (pipeline.plugin_collections ?? []).map((collection) =>
       collection.id.trim(),
@@ -225,33 +193,18 @@ function sendSteps(
     while (declared.has(id)) id = `${PLUGINS_COLLECTION_PREFIX}${plugins++}`;
     return id;
   };
-  let discoveryIncomplete = false;
-  const steps = Object.entries(pipeline.jobs).flatMap(([jobId, job]) =>
+  return Object.entries(pipeline.jobs).flatMap(([jobId, job]) =>
     job.steps.flatMap((step, stepIndex): SendStep[] => {
-      const selectedPlugins = stepSendAsPlugins(
-        step,
-        resolvedInputs,
-        absentInputs,
-      );
-      const target = stepSendAsTarget(step, resolvedInputs, absentInputs);
-      discoveryIncomplete ||=
-        selectedPlugins.unresolved === true || target.unresolved === true;
-      const source = stepSendAsSource(
-        step,
-        pipeline,
-        resolvedInputs,
-        scheduled,
-        absentInputs,
-      );
+      const source = stepSendAsSource(step, pipeline);
       if (!source) return [];
+      const hasPlugins = stepSendAsPlugins(step, inputValues).length > 0;
       return [
         {
           jobId,
           stepIndex,
           source,
-          target,
-          plugins: selectedPlugins,
-          ...(selectedPlugins.portable.length > 0
+          target: stepSendAsTarget(step, inputValues),
+          ...(hasPlugins
             ? {
                 pluginsCollectionId: pluginsCollectionId(),
               }
@@ -260,36 +213,48 @@ function sendSteps(
       ];
     }),
   );
-  return { steps, discoveryIncomplete };
 }
 
+/**
+ * The pipeline to resolve: its own collections, and one synthetic collection
+ * per send step's `plugins` input, so main matches those plugins in the
+ * catalog the way it matches a collection's defaults.
+ */
 function collectionResolutionKey(
   pipeline: Pipeline | null,
   steps: readonly SendStep[],
   locator: PipelinePreferenceLocator | undefined,
+  inputValues: Readonly<Record<string, string>> | undefined,
 ): string {
   return JSON.stringify([
     locator ?? null,
     pipeline?.plugin_collections ?? [],
-    steps.map((entry) => [entry.pluginsCollectionId, entry.plugins.portable]),
+    steps.map((entry) => {
+      const written = pipeline?.jobs[entry.jobId]?.steps[entry.stepIndex];
+      return entry.pluginsCollectionId !== undefined && written
+        ? stepSendAsPlugins(written, inputValues)
+        : null;
+    }),
   ]);
 }
 
 function resolvablePipeline(
   pipeline: Pipeline,
   steps: readonly SendStep[],
+  inputValues: Readonly<Record<string, string>> | undefined,
 ): Pipeline {
-  const synthetic = steps.flatMap((step) =>
-    step.pluginsCollectionId !== undefined
+  const synthetic = steps.flatMap((step) => {
+    const written = pipeline.jobs[step.jobId]?.steps[step.stepIndex];
+    return step.pluginsCollectionId !== undefined && written
       ? [
           {
             id: step.pluginsCollectionId,
             name: step.pluginsCollectionId,
-            defaults: step.plugins.portable,
+            defaults: stepSendAsPlugins(written, inputValues),
           },
         ]
-      : [],
-  );
+      : [];
+  });
   return synthetic.length === 0
     ? pipeline
     : {
@@ -313,35 +278,28 @@ function tombstoneSelections(
   };
 }
 
+/**
+ * What a send step's message inherits, layered as its session layers it:
+ * the project's defaults (when its chat inherits them, as a new chat does),
+ * less those its chat turned off, under the chat's own selections, whose
+ * account picks stand in for the project's other account of a connector.
+ */
 function inheritedSelections(
   target: StepSendAsTarget,
-  project: SidebarItem | undefined,
+  projectDefaults: ReadonlyMap<string, ChatTabPluginSelections>,
   chats: ReadonlyMap<string, ChatTabState>,
-  global: ChatTabPluginSelections | undefined,
 ): ChatTabPluginSelections | undefined {
   const chat = target.chat ? chats.get(chatKey(target.chat)) : undefined;
-  const defaults = projectDefaultsForChat(
+  const project = projectDefaultsForChat(
     chat,
-    project?.defaultPluginSelections,
+    target.projectId !== undefined
+      ? projectDefaults.get(target.projectId)
+      : undefined,
   );
-  if (
-    global &&
-    target.projectId &&
-    chatSurfaceUsesGlobalPluginDefaults(target.projectId)
-  ) {
-    return effectiveChatPluginSelections({
-      local: chat?.selections,
-      projectDefaults: defaults,
-      global,
-      projectTombstones: project?.disabledGlobalPluginSelections,
-      chatTombstones: chat?.disabled,
-      connectorScope: connectorScopeForOwner(project?.owner),
-    });
-  }
   const layered =
-    defaults && chat?.disabled
-      ? subtractPluginSelections(defaults, tombstoneSelections(chat.disabled))
-      : defaults;
+    project && chat?.disabled
+      ? subtractPluginSelections(project, tombstoneSelections(chat.disabled))
+      : project;
   if (!chat?.selections) return layered;
   const under = withoutAccountsPickedOver(layered, chat.selections);
   return under
@@ -349,6 +307,17 @@ function inheritedSelections(
     : chat.selections;
 }
 
+/**
+ * "Send as" on a workflow's send steps (CAN-7186), as the scheduled-prompt
+ * editor asks it (CAN-6233): for each connector a send step uses, directly,
+ * through its plugins, or through what its chat inherits, that the person
+ * holds several accounts of. The choice is an exact account ref kept where
+ * the step's own selections are: its plugin collection's preferences on this
+ * machine (a converted automation's `chat_plugins`), written after the
+ * pipeline saves and only once they have been read, or its
+ * `plugin_selections`. A step with neither gets a collection. The host keeps
+ * Save unavailable while a step needs a choice or while this still reads.
+ */
 export function useWorkflowSendAs({
   editor,
   pipeline,
@@ -356,59 +325,57 @@ export function useWorkflowSendAs({
   inputValues,
   scheduleOverrides,
   agentGranted = false,
-  packagePinned = false,
-  scheduled = false,
-  skipCollections,
   active,
 }: {
-  readonly editor?: UsePipelineEditorReturn;
+  readonly editor: UsePipelineEditorReturn;
   readonly pipeline: Pipeline | null;
   readonly info: PipelineInfo | null;
   readonly inputValues?: Readonly<Record<string, string>>;
+  /**
+   * The schedules that keep their own preferences for a collection, by
+   * collection id; their runs use those, not the workflow's.
+   */
   readonly scheduleOverrides?: ReadonlyMap<string, readonly string[]>;
+  /**
+   * An agent's grant covers the workflow's local plugin choices as they
+   * are, so a choice kept on this machine would void its next run.
+   */
   readonly agentGranted?: boolean;
-  readonly packagePinned?: boolean;
-  readonly scheduled?: boolean;
-  readonly skipCollections?: ReadonlySet<string>;
   readonly active: boolean;
 }): WorkflowSendAs {
-  const { steps, discoveryIncomplete } = useMemo(
-    () => sendSteps(active ? pipeline : null, inputValues, scheduled),
-    [active, pipeline, inputValues, scheduled],
+  const steps = useMemo(
+    () => (active ? sendSteps(pipeline, inputValues) : []),
+    [active, pipeline, inputValues],
   );
   const live = steps.length > 0;
-  const newChatBots = useMemo(
-    () =>
-      scheduled
-        ? steps.flatMap(({ target }) =>
-            target.newBotChat === undefined ? [] : [target.newBotChat],
-          )
-        : [],
-    [scheduled, steps],
-  );
-  const {
-    defaults: botDefaults,
-    checking: advisorChecking,
-    failed: advisorReadFailed,
-    retry: retryAdvisorDefaults,
-  } = useScheduledBotPluginDefaults(newChatBots);
+  // A saved pipeline has a place to keep preferences on this machine.
   const locator = useMemo(
     (): PipelinePreferenceLocator | undefined =>
       info ? derivePipelinePreferenceLocator(info) : undefined,
     [info],
   );
 
+  // The collections' stored preferences and the defaults they (and the
+  // steps' plugins) matched, once read for this pipeline.
+  // A bare step reads them too, so its new collection never takes the id
+  // of a removed one whose preferences are still stored.
   const needsResolve = steps.some(
     (entry) =>
       entry.source.kind !== 'selections' ||
       entry.pluginsCollectionId !== undefined,
   );
-  const resolveKey = collectionResolutionKey(pipeline, steps, locator);
+  const resolveKey = collectionResolutionKey(
+    pipeline,
+    steps,
+    locator,
+    inputValues,
+  );
   const [resolveInput, setResolveInput] = useState({
     key: resolveKey,
     pipeline,
     steps,
     locator,
+    inputValues,
   });
   const [resolved, setResolved] = useState<{
     readonly input: typeof resolveInput;
@@ -417,12 +384,17 @@ export function useWorkflowSendAs({
     readonly previewItems: readonly PipelinePluginDefaultPreviewItem[];
   } | null>(null);
   const resolution = resolved?.input === resolveInput ? resolved : null;
+  // The resolver normalizes the entire workflow. Retry a failed read when
+  // the draft changes, even if the collections and plugins are the same.
   if (
     resolveInput.key !== resolveKey ||
     (resolution?.status === 'failed' && resolveInput.pipeline !== pipeline)
   ) {
-    setResolveInput({ key: resolveKey, pipeline, steps, locator });
+    setResolveInput({ key: resolveKey, pipeline, steps, locator, inputValues });
   }
+  const retryResolution = useCallback((): void => {
+    setResolveInput({ key: resolveKey, pipeline, steps, locator, inputValues });
+  }, [resolveKey, pipeline, steps, locator, inputValues]);
   useEffect(() => {
     if (!live || !needsResolve || !resolveInput.pipeline || resolution !== null)
       return;
@@ -438,12 +410,13 @@ export function useWorkflowSendAs({
     };
     window.pipelines
       .resolvePluginCollections({
-        pipeline: resolvablePipeline(resolveInput.pipeline, resolveInput.steps),
+        pipeline: resolvablePipeline(
+          resolveInput.pipeline,
+          resolveInput.steps,
+          resolveInput.inputValues,
+        ),
         ...(resolveInput.locator
-          ? {
-              pipelinePreferenceLocator: resolveInput.locator,
-              requireReadablePreferences: true,
-            }
+          ? { pipelinePreferenceLocator: resolveInput.locator }
           : {}),
       })
       .then((result): void => {
@@ -471,6 +444,7 @@ export function useWorkflowSendAs({
     };
   }, [live, needsResolve, resolveInput, resolution]);
   const resolving = needsResolve && resolution === null;
+  // Stored preferences are known only once read; a draft has none to read.
   const storedKnown = locator !== undefined && resolution?.status === 'ready';
   const stored = useMemo(
     (): Preferences => (storedKnown && resolution ? resolution.stored : {}),
@@ -482,59 +456,24 @@ export function useWorkflowSendAs({
   );
   const [draft, setDraft] = useState<Choices>({});
   const editRevision = useRef(0);
+  // A write in flight: a choice made meanwhile would race it.
   const [writing, setWriting] = useState(false);
 
+  // What the projects the steps send into have as defaults.
   const projects = useProjectsStore((state) => state.projects);
-  const projectsById = useMemo(
-    () => new Map(projects.map((project) => [project.id, project])),
+  const projectDefaults = useMemo(
+    () =>
+      new Map(
+        projects.flatMap((project): [string, ChatTabPluginSelections][] =>
+          project.defaultPluginSelections
+            ? [[project.id, project.defaultPluginSelections]]
+            : [],
+        ),
+      ),
     [projects],
   );
-  const projectInventoryStatus = useProjectsStore(
-    (state) => state.projectInventoryStatus,
-  );
-  const unlistedProject =
-    live &&
-    steps.some(
-      ({ target }) =>
-        target.newBotChat === undefined &&
-        target.projectId !== undefined &&
-        !projectsById.has(target.projectId),
-    );
-  const projectsPending =
-    unlistedProject &&
-    (projectInventoryStatus === 'unhydrated' ||
-      projectInventoryStatus === 'loading');
-  const projectsReadFailed =
-    unlistedProject && projectInventoryStatus === 'error';
-  const inheritsGlobal =
-    scheduled &&
-    steps.some(
-      ({ target }) =>
-        target.projectId !== undefined &&
-        chatSurfaceUsesGlobalPluginDefaults(target.projectId),
-    );
-  const global = useGlobalPluginDefaultsStore((state) =>
-    inheritsGlobal && state.hydrated ? state.selections : undefined,
-  );
-  const [failedGlobalRead, setFailedGlobalRead] = useState<
-    typeof resolveInput | null
-  >(null);
-  useEffect(() => {
-    if (!inheritsGlobal || global !== undefined) return;
-    let current = true;
-    void useGlobalPluginDefaultsStore
-      .getState()
-      .hydrate()
-      .then((ok) => {
-        if (current && !ok) setFailedGlobalRead(resolveInput);
-      });
-    return (): void => {
-      current = false;
-    };
-  }, [inheritsGlobal, global, resolveInput]);
-  const globalReadFailed =
-    inheritsGlobal && global === undefined && failedGlobalRead === resolveInput;
 
+  // What the existing chats the steps send to have selected.
   const chatKeys = JSON.stringify(
     Array.from(
       new Set(
@@ -544,16 +483,12 @@ export function useWorkflowSendAs({
       ),
     ).sort(),
   );
+  const [chats, setChats] = useState<{
+    readonly key: string;
+    readonly tabs: ReadonlyMap<string, ChatTabState>;
+  }>({ key: '[]', tabs: new Map() });
   const [chatsInput, setChatsInput] = useState({ key: chatKeys, steps });
   if (chatsInput.key !== chatKeys) setChatsInput({ key: chatKeys, steps });
-  const [chats, setChats] = useState<{
-    readonly input: typeof chatsInput;
-    readonly failed: boolean;
-    readonly tabs: ReadonlyMap<string, ChatTabState>;
-  }>();
-  const currentChats = chats?.input === chatsInput ? chats : undefined;
-  const chatReadFailed = currentChats?.failed === true;
-  const chatTabs = currentChats?.tabs;
   useEffect(() => {
     const worktrees = new Map<string, StepSendAsChat>();
     for (const entry of chatsInput.steps)
@@ -562,7 +497,7 @@ export function useWorkflowSendAs({
           `${entry.target.chat.projectId}/${entry.target.chat.worktreeId}`,
           entry.target.chat,
         );
-    if (worktrees.size === 0) return;
+    if (worktrees.size === 0 || !window.api?.chat?.loadTabs) return;
     let isCurrent = true;
     void Promise.all(
       Array.from(worktrees.values(), (chat) =>
@@ -594,28 +529,26 @@ export function useWorkflowSendAs({
                 : [],
             ),
           )
-          .catch((error: unknown): undefined => {
+          .catch((error: unknown): [string, ChatTabState][] => {
             reportClientAppError(error);
-            return undefined;
+            return [];
           }),
       ),
     ).then((loaded): void => {
       if (isCurrent)
-        setChats({
-          input: chatsInput,
-          failed: loaded.includes(undefined),
-          tabs: new Map(loaded.flatMap((tabs) => tabs ?? [])),
-        });
+        setChats({ key: chatsInput.key, tabs: new Map(loaded.flat()) });
     });
     return (): void => {
       isCurrent = false;
     };
   }, [chatsInput]);
+  const chatsRead = chats.key === chatKeys;
+  /** A step whose existing chat can't take a turn that changes its plugins. */
   const refusesChoice = useCallback(
     (entry: SendStep): boolean =>
       entry.target.chat !== undefined &&
-      chatTabs?.get(chatKey(entry.target.chat))?.terminal === true,
-    [chatTabs],
+      chats.tabs.get(chatKey(entry.target.chat))?.terminal === true,
+    [chats],
   );
 
   const preferenceOf = useCallback(
@@ -634,71 +567,39 @@ export function useWorkflowSendAs({
             : undefined,
           previewItems,
         );
-        const own = {
-          ...base,
-          pluginRefs: [
-            ...base.pluginRefs,
-            ...entry.plugins.installed,
-            ...(entry.pluginsCollectionId !== undefined
-              ? matchedDefaultPlugins(entry.pluginsCollectionId, previewItems)
-              : []),
-          ],
-        };
-        const inherited = entry.target.newBotChat
-          ? botDefaults.get(entry.target.newBotChat)
-          : inheritedSelections(
-              entry.target,
-              entry.target.projectId === undefined
-                ? undefined
-                : projectsById.get(entry.target.projectId),
-              chatTabs ?? new Map(),
-              global,
-            );
+        const own =
+          entry.pluginsCollectionId !== undefined
+            ? {
+                ...base,
+                pluginRefs: [
+                  ...base.pluginRefs,
+                  ...matchedDefaultPlugins(
+                    entry.pluginsCollectionId,
+                    previewItems,
+                  ),
+                ],
+              }
+            : base;
+        const inherited = inheritedSelections(
+          entry.target,
+          projectDefaults,
+          chatsRead ? chats.tabs : new Map(),
+        );
         return { own, ...(inherited ? { inherited } : {}) };
       }),
-    [
-      steps,
-      preferenceOf,
-      previewItems,
-      projectsById,
-      global,
-      chatTabs,
-      botDefaults,
-    ],
+    [steps, preferenceOf, previewItems, projectDefaults, chats, chatsRead],
   );
   const {
     lists: connectorLists,
     ready,
     connections,
-    accountsFailed,
-    discoveryFailed,
-    retryAccounts,
   } = useSendAsConnectorLists(entries, live, {
     canonicalizeLegacyRefs: true,
-    requireUsableAccounts: true,
-    requireUsableImplicitAccounts: scheduled,
   });
-  const retryResolution = useCallback((): void => {
-    if (advisorReadFailed) retryAdvisorDefaults();
-    if (accountsFailed || discoveryFailed) retryAccounts();
-    if (chatReadFailed) setChatsInput({ key: chatKeys, steps });
-    if (projectsReadFailed) void useProjectsStore.getState().loadProjects();
-    setResolveInput({ key: resolveKey, pipeline, steps, locator });
-  }, [
-    projectsReadFailed,
-    advisorReadFailed,
-    retryAdvisorDefaults,
-    accountsFailed,
-    discoveryFailed,
-    retryAccounts,
-    chatReadFailed,
-    chatKeys,
-    resolveKey,
-    pipeline,
-    steps,
-    locator,
-  ]);
 
+  // A step's own legacy `account:<connectionId>` refs whose connection is
+  // gone: the run stops on them, and a legacy ref doesn't say which connector
+  // it was, so the editor never drops one; it says so instead.
   const goneLegacyRefs = useMemo((): string[][] => {
     if (!ready) return entries.map(() => []);
     const ids = new Set(connections.map((row) => row.id));
@@ -710,14 +611,15 @@ export function useWorkflowSendAs({
     );
   }, [entries, connections, ready]);
 
+  /** Why a step's choice can't be made here yet, if it can't. */
   const unavailable = useCallback(
     (entry: SendStep): string | undefined => {
       if (writing) return 'Saving the account this step sends as…';
-      if (packagePinned && entry.source.kind !== 'collection')
-        return PACKAGE_PINNED_STEP_NOTE;
       if (entry.source.kind === 'selections') return undefined;
       if (agentGranted)
         return 'An agent set up this workflow, so its account can’t be changed here. Duplicate it to choose another account.';
+      // A collection's choice, or a new collection's, is kept on this
+      // machine for the saved pipeline, so a new workflow is saved first.
       if (!locator)
         return 'Save this workflow first to choose the account this step sends as.';
       if (resolution?.status === 'failed')
@@ -725,7 +627,7 @@ export function useWorkflowSendAs({
       if (!storedKnown) return 'Reading this step’s plugin choices…';
       return undefined;
     },
-    [writing, packagePinned, agentGranted, locator, resolution, storedKnown],
+    [writing, agentGranted, locator, resolution, storedKnown],
   );
 
   const choose = useCallback(
@@ -734,21 +636,14 @@ export function useWorkflowSendAs({
       connector: AutomationSendAsConnector,
       configId: string,
     ): void => {
-      if (!editor || unavailable(entry) !== undefined) return;
+      if (unavailable(entry) !== undefined) return;
       const ids = new Set(
         connections.flatMap((row) =>
           row.serverKey === connector.serverKey ? [row.id] : [],
         ),
       );
-      const chosen = connections.find(
-        (row) =>
-          row.kind === 'CURATED' &&
-          row.serverKey === connector.serverKey &&
-          row.configId === configId,
-      );
       const choice: SendAsChoice = {
         configId,
-        ...(chosen ? { pin: accountMcpPinnedRef(chosen) } : {}),
         accounts: connector.accounts.map((account) => account.configId),
         legacyServerIds: Array.from(
           new Set([
@@ -762,12 +657,7 @@ export function useWorkflowSendAs({
                 : undefined) ?? []),
             ].flatMap((ref) => {
               const id = legacyAccountMcpConnectionId(ref.serverId);
-              return !ref.owner &&
-                (accountMcpPinnedServerKey(ref.serverId) ===
-                  connector.serverKey ||
-                  (id !== undefined && ids.has(id)))
-                ? [ref.serverId]
-                : [];
+              return id !== undefined && ids.has(id) ? [ref.serverId] : [];
             }),
           ]),
         ),
@@ -801,6 +691,8 @@ export function useWorkflowSendAs({
         );
         return;
       }
+      // A new collection never takes an id a pending choice still names,
+      // which an undo can leave behind.
       const given = withStepSendAsCollection(
         editor.pipeline,
         entry.jobId,
@@ -854,6 +746,8 @@ export function useWorkflowSendAs({
       return {
         connectors,
         disabled: reason !== undefined,
+        // With no connector to choose for, only the gone account is worth
+        // saying: it stops every run, whatever the step selects otherwise.
         notes: connectors.length > 0 ? notes : goneNote ? [goneNote] : [],
         onChange: (serverKey, configId): void => {
           const connector = connectors.find(
@@ -875,56 +769,27 @@ export function useWorkflowSendAs({
     ],
   );
 
-  const resolutionFailed =
-    advisorReadFailed ||
-    globalReadFailed ||
-    accountsFailed ||
-    discoveryFailed ||
-    chatReadFailed ||
-    projectsReadFailed ||
-    (needsResolve && resolution?.status === 'failed');
-  const needsChoice = useCallback(
-    (entry: SendStep, index: number): boolean =>
-      !refusesChoice(entry) &&
-      (entry.source.kind !== 'collection' ||
-        !skipCollections?.has(entry.source.collectionId)) &&
-      (connectorLists[index] ?? []).some(
-        (connector) => connector.value === null && connector.optional !== true,
-      ),
-    [refusesChoice, skipCollections, connectorLists],
-  );
+  // Only a choice that can be made holds Save up; a new workflow's
+  // collection-kept choice waits for its first save instead.
   const unchosenSteps = useMemo(
     () =>
-      ready && !resolutionFailed
-        ? steps.filter(
-            (entry, index) =>
-              unavailable(entry) === undefined && needsChoice(entry, index),
-          )
-        : [],
-    [ready, resolutionFailed, steps, unavailable, needsChoice],
-  );
-  const pinnedUnchosenSteps = useMemo(
-    () =>
-      ready && !resolutionFailed
-        ? steps.filter(
-            (entry, index) =>
-              unavailable(entry) === PACKAGE_PINNED_STEP_NOTE &&
-              needsChoice(entry, index),
-          )
-        : [],
-    [ready, resolutionFailed, steps, unavailable, needsChoice],
+      steps.filter(
+        (entry, index) =>
+          unavailable(entry) === undefined &&
+          !refusesChoice(entry) &&
+          (connectorLists[index] ?? []).some(
+            (connector) => connector.value === null,
+          ),
+      ),
+    [steps, connectorLists, unavailable, refusesChoice],
   );
   const checking =
-    live &&
-    (resolving ||
-      projectsPending ||
-      (!ready && !accountsFailed && !discoveryFailed) ||
-      (inheritsGlobal && global === undefined && !globalReadFailed) ||
-      advisorChecking ||
-      (chatKeys !== '[]' && currentChats === undefined));
+    live && (resolving || !ready || (chatKeys !== '[]' && !chatsRead));
 
   const save = useCallback(
     async (saved: PipelineInfo | null): Promise<WorkflowSendAsSaveResult> => {
+      // Only collections a send step still uses keep a choice: one an undo
+      // took out of the workflow, or whose send step was removed, is dropped.
       const used = new Set(
         steps.flatMap((entry) =>
           entry.source.kind === 'collection' ? [entry.source.collectionId] : [],
@@ -933,6 +798,7 @@ export function useWorkflowSendAs({
       const changed = Object.fromEntries(
         Object.entries(draft).filter(([id]) => used.has(id)),
       );
+      // What this save carried is clean afterwards; a newer choice stays.
       const unwritten = (drafts: Choices): Choices =>
         Object.fromEntries(
           Object.entries(drafts).filter(
@@ -946,6 +812,8 @@ export function useWorkflowSendAs({
       if (!saved || !pipeline) return { ok: false, message: SAVE_FAILED };
       setWriting(true);
       try {
+        // The choices go onto what is stored now, read again here, so a
+        // collection another dialog changed since keeps those changes.
         const pipelinePreferenceLocator =
           derivePipelinePreferenceLocator(saved);
         const read = await window.pipelines.resolvePluginCollections({
@@ -965,6 +833,8 @@ export function useWorkflowSendAs({
           preferences: { ...fresh, ...next },
           basePreferences: fresh,
         });
+        // A save main couldn't confirm may have been written: show its
+        // message, which asks the user to check before saving again.
         if (!result.success || !result.data || !result.data.ok)
           return {
             ok: false,
@@ -1002,7 +872,7 @@ export function useWorkflowSendAs({
       schedules,
       retainedScheduleInputs,
     ) => {
-      const { steps: savedSteps } = sendSteps(saved, savedInputs, scheduled);
+      const savedSteps = sendSteps(saved, savedInputs);
       const resolveSendAs = savedSteps.some(
         (entry) =>
           entry.source.kind !== 'selections' ||
@@ -1012,7 +882,7 @@ export function useWorkflowSendAs({
         return { apply: (): void => undefined };
       const savedLocator = derivePipelinePreferenceLocator(savedInfo);
       const result = await window.pipelines.resolvePluginCollections({
-        pipeline: resolvablePipeline(saved, savedSteps),
+        pipeline: resolvablePipeline(saved, savedSteps, savedInputs),
         pipelinePreferenceLocator: savedLocator,
         requireReadablePreferences: true,
         expectedSavedWorkflow: {
@@ -1042,10 +912,16 @@ export function useWorkflowSendAs({
       if (!resolveSendAs)
         return { verifiedDefinition: true, apply: (): void => undefined };
       const input = {
-        key: collectionResolutionKey(saved, savedSteps, savedLocator),
+        key: collectionResolutionKey(
+          saved,
+          savedSteps,
+          savedLocator,
+          savedInputs,
+        ),
         pipeline: saved,
         steps: savedSteps,
         locator: savedLocator,
+        inputValues: savedInputs,
       };
       const { effectivePreferences, previewItems } = result.data;
       return {
@@ -1061,16 +937,14 @@ export function useWorkflowSendAs({
         },
       };
     },
-    [scheduled],
+    [],
   );
 
   return {
     step,
     unchosenSteps,
-    pinnedUnchosenSteps,
     checking,
-    resolutionFailed,
-    discoveryIncomplete,
+    resolutionFailed: needsResolve && resolution?.status === 'failed',
     retryResolution,
     dirty: Object.keys(draft).length > 0,
     save,

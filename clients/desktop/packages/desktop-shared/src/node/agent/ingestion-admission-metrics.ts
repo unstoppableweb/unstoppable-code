@@ -4,6 +4,10 @@ const UPPER_BUCKET_RATIO = 1.01;
 const UPPER_BUCKET_LOG_RATIO = Math.log(UPPER_BUCKET_RATIO);
 const MAX_HISTOGRAM_VALUE_MS = Number.MAX_SAFE_INTEGER;
 
+/**
+ * Flush-time values for one concrete ingestion session. Percentiles are
+ * omitted when no latency samples were recorded in the window.
+ */
 export interface IngestionAdmissionMetricsSnapshot {
   admissionLatencyP50Ms?: number;
   admissionLatencyP95Ms?: number;
@@ -33,6 +37,15 @@ export interface IngestionAdmissionMetricsOptions {
   ) => ReturnType<typeof setTimeout>;
 }
 
+/**
+ * Bounded histogram for one session's receipt-or-admission-to-release latency.
+ * Buckets are exact to integer milliseconds through 1,000ms. Above that they
+ * use 1% logarithmic upper bounds (less than 1ms of error in exact buckets,
+ * at most 1% overestimation in logarithmic buckets). Values beyond
+ * Number.MAX_SAFE_INTEGER milliseconds saturate at that representable limit.
+ * The number of buckets is bounded independently of the number of events; no
+ * raw latency samples are retained.
+ */
 export class IngestionAdmissionMetrics {
   private readonly cancelTimer: (handle: ReturnType<typeof setTimeout>) => void;
   private readonly cadenceMs: number;
@@ -83,10 +96,15 @@ export class IngestionAdmissionMetrics {
     this.windowStartedAt = this.readNow();
   }
 
+  /** Number of populated histogram buckets; storage is bounded by design. */
   public get storedHistogramBucketCount(): number {
     return this.histogram.size;
   }
 
+  /**
+   * Adds exactly one sample for a settled event. Receipt time is preferred;
+   * admission time is the fallback when the event had no valid receipt time.
+   */
   public recordSettled(
     admittedAt: number,
     receiptAt?: number,
@@ -120,6 +138,7 @@ export class IngestionAdmissionMetrics {
     this.ensureTimer();
   }
 
+  /** Samples the current backlog without changing admission or release order. */
   public observeBacklog(): void {
     if (this.disposed) {
       return;
@@ -129,6 +148,10 @@ export class IngestionAdmissionMetrics {
     this.ensureTimer();
   }
 
+  /**
+   * Transfers and consumes another accumulator's pending window metrics.
+   * The receiving session's window start and pending cadence are unchanged.
+   */
   public merge(other: IngestionAdmissionMetrics): void {
     if (this === other || this.disposed || other.disposed) {
       return;
@@ -162,6 +185,7 @@ export class IngestionAdmissionMetrics {
     this.ensureTimer();
   }
 
+  /** Flushes one due window; early calls leave its window and samples intact. */
   public flushDue(): boolean {
     if (this.disposed || this.dormant) {
       return false;
@@ -185,11 +209,17 @@ export class IngestionAdmissionMetrics {
     this.clearWindowMetrics(false);
     try {
       this.onFlush(snapshot);
-    } catch {}
+    } catch {
+      // Diagnostics are best-effort and must never affect ingestion behavior.
+    }
     this.ensureTimer();
     return true;
   }
 
+  /**
+   * Flushes the pending window once, before cadence, when its session ends,
+   * so the last partial window is not lost. A no-op without activity.
+   */
   public flushFinal(): void {
     if (this.disposed || this.dormant) {
       return;
@@ -209,9 +239,12 @@ export class IngestionAdmissionMetrics {
     this.clearWindowMetrics(false);
     try {
       this.onFlush(snapshot);
-    } catch {}
+    } catch {
+      // Diagnostics are best-effort and must never affect ingestion behavior.
+    }
   }
 
+  /** Stops the timer and releases retained metrics without flushing. */
   public dispose(): void {
     if (this.disposed) {
       return;
@@ -256,7 +289,9 @@ export class IngestionAdmissionMetrics {
     }
     try {
       this.cancelTimer(handle);
-    } catch {}
+    } catch {
+      // Timer cleanup is also best-effort; disposed callbacks check state.
+    }
   }
 
   private clearWindowMetrics(clearBacklogState: boolean): void {
@@ -314,7 +349,9 @@ export class IngestionAdmissionMetrics {
         this.flushDue();
         this.ensureTimer();
       }, remainingMs);
-    } catch {}
+    } catch {
+      // A failed diagnostic timer must not change admission behavior.
+    }
   }
 
   private getBucketKey(latencyMs: number): number {
@@ -344,7 +381,9 @@ export class IngestionAdmissionMetrics {
         this.lastKnownNow = now;
         return now;
       }
-    } catch {}
+    } catch {
+      // A clock failure omits precision but never affects ingestion.
+    }
     return this.lastKnownNow;
   }
 

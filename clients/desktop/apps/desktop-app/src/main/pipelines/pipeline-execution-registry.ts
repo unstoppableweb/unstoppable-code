@@ -1,8 +1,4 @@
-import {
-  ExecutionAdmissionError,
-  type ExecutionLease,
-  type ExecutionReservation,
-} from '@canopy/core-runtime';
+import type { ExecutionLease } from '@canopy/core-runtime';
 import type { ExecutionHandle } from '@canopy/execution-engine/node/pipelines/executor';
 import { getExecutionAccounting } from '../execution-accounting';
 import {
@@ -13,7 +9,6 @@ import {
 interface ReservedExecution {
   kind: 'reserved';
   owner: 'pipeline-start' | 'matrix-variant-cancellation';
-  slotId?: string;
 }
 
 interface RunningExecution {
@@ -26,6 +21,8 @@ type ActiveExecution = ReservedExecution | RunningExecution;
 let shutdownStarted = false;
 
 const activeExecutions = new Map<string, ActiveExecution>();
+// Every reserved or running execution holds a core accounting lease, so core
+// counts it against the pipeline limit until the entry leaves the registry.
 const executionLeases = new Map<string, ExecutionLease>();
 const activeCountListeners = new Set<(count: number) => void>();
 const shutdownPauseTasks = new Map<string, Promise<void>>();
@@ -33,17 +30,14 @@ const timedOutShutdownReservations = new Set<string>();
 const DEFAULT_CANCEL_TIMEOUT_MS = 8_000;
 const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS = 10_000;
 
+/**
+ * Daemon runs main follows (CAN-5086) are active work too: they count, take
+ * a lease and keep their worktree busy. Shutdown never pauses or cancels them.
+ */
 function followedDaemonRuns(): ExecutionHandle[] {
   return getFollowedDaemonPipelineExecutionHandles().filter(
     (handle) => !activeExecutions.has(handle.id),
   );
-}
-
-function slotIdOf(executionId: string): string {
-  const active = activeExecutions.get(executionId);
-  return active?.kind === 'reserved'
-    ? (active.slotId ?? executionId)
-    : executionId;
 }
 
 function syncExecutionLeases(): void {
@@ -55,7 +49,7 @@ function syncExecutionLeases(): void {
     if (!executionLeases.has(executionId)) {
       executionLeases.set(
         executionId,
-        getExecutionAccounting().track('pipeline', slotIdOf(executionId)),
+        getExecutionAccounting().track('pipeline', executionId),
       );
     }
   });
@@ -135,7 +129,6 @@ export function trackExecution(
 export function tryReserveExecution(
   executionId: string,
   owner: ReservedExecution['owner'] = 'pipeline-start',
-  slotId?: string,
 ): boolean {
   if (shutdownStarted && owner === 'pipeline-start') return false;
   let reserved = false;
@@ -143,31 +136,10 @@ export function tryReserveExecution(
     if (activeExecutions.has(executionId)) {
       return;
     }
-    activeExecutions.set(executionId, {
-      kind: 'reserved',
-      owner,
-      ...(slotId === undefined ? {} : { slotId }),
-    });
+    activeExecutions.set(executionId, { kind: 'reserved', owner });
     reserved = true;
   });
   return reserved;
-}
-
-export function tryHoldExecutionSlot(
-  slotId: string,
-): ExecutionReservation | null {
-  try {
-    return getExecutionAccounting().admit('pipeline', slotId);
-  } catch (error) {
-    if (error instanceof ExecutionAdmissionError) return null;
-    throw error;
-  }
-}
-
-export function hasFreeExecutionSlot(): boolean {
-  const { active, pending, maxActive } =
-    getExecutionAccounting().familyStatus().pipeline;
-  return maxActive === null || active + pending < maxActive;
 }
 
 export function reserveExecution(executionId: string): void {
@@ -196,6 +168,7 @@ export function hasActiveExecution(executionId: string): boolean {
   return activeExecutions.has(executionId);
 }
 
+/** Whether this execution runs now, here or in a daemon run main follows. */
 export function isExecutionRunningAnywhere(executionId: string): boolean {
   return (
     activeExecutions.has(executionId) ||
@@ -283,6 +256,7 @@ export function getActivePipelineExecutionCount(): number {
   return activeExecutions.size + followedDaemonRuns().length;
 }
 
+/** The executions a shutdown checkpoint pauses: the in-process ones. */
 export function getInProcessPipelineExecutionCount(): number {
   return activeExecutions.size;
 }
@@ -296,9 +270,14 @@ export function subscribeToActiveCountChange(
   };
 }
 
-export async function pauseAllActivePipelineExecutions(): Promise<void> {
+/** Close admission before stopping handles, including starts already holding a reservation. */
+export async function pauseAllActivePipelineExecutions(
+  options: { reservationDrainTimeoutMs?: number } = {},
+): Promise<void> {
   shutdownStarted = true;
   if (activeExecutions.size === 0) return;
+  const timeoutMs =
+    options.reservationDrainTimeoutMs ?? DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS;
   const drained = new Promise<void>((resolve, reject) => {
     let finished = false;
     let unsubscribe = (): void => undefined;
@@ -333,7 +312,7 @@ export async function pauseAllActivePipelineExecutions(): Promise<void> {
       } else {
         finish();
       }
-    }, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS);
+    }, timeoutMs);
   });
   inProcessExecutionHandles().forEach((handle) =>
     pauseExecutionForShutdown(handle),

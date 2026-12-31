@@ -1,5 +1,3 @@
-import { ProjectIssueTrackerSetting } from '../settings/issue-tracker/ProjectIssueTrackerSetting';
-import { useProjectIssueTrackerDraft } from '../settings/issue-tracker/useProjectIssueTrackerDraft';
 import {
   useCallback,
   useEffect,
@@ -16,14 +14,7 @@ import {
   Notice,
   NoticeButton,
 } from '@canopy/ui-shared/components';
-import { PROJECT_DELETION_ARCHIVES } from '@canopy/ui-shared/lib/project-deletion-discard-copy';
 import { offerLifecycleJournalQuarantine } from '@canopy/app-state';
-import {
-  useProjectRepositoryReview,
-  type ProjectRepositoryReviewOutcome,
-} from '@canopy/ui-app/worktree-discard';
-import type { ConfirmedRepositories } from '@canopy/protocol/remote-control/shell/project-deletion-discard';
-import { ipcCanopyClient } from '@/client/ipc-canopy-client';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import { toAppError, type AppError } from '@canopy/protocol/app-errors';
 import {
@@ -99,6 +90,16 @@ interface RemovalCopy {
   confirmButtonLabel: string;
 }
 
+/**
+ * Removal copy branches on whether the cowork workspace is external
+ * (`externalPath` set): removal there is a detach that never touches the
+ * user's folder, so the wording must not read like a delete. Extracted from
+ * the component body to keep its cyclomatic/cognitive complexity down.
+ *
+ * There is exactly one delete behavior now: the backend has no merge-into-
+ * default disposition, so this copy must never promise that chats can be
+ * preserved by moving them elsewhere.
+ */
 function getRemovalCopy(
   isExternalWorkspace: boolean,
   isDeleting: boolean,
@@ -108,7 +109,8 @@ function getRemovalCopy(
       title: 'Delete project',
       description:
         'Deletes the project and all of its chat data permanently. This cannot be undone.',
-      deletePermanentlyDescription: `Removes the project folder and all chat data stored in it. ${PROJECT_DELETION_ARCHIVES}`,
+      deletePermanentlyDescription:
+        'Removes the project folder and all chat data stored in it.',
       triggerButtonLabel: 'Delete project…',
       confirmButtonLabel: isDeleting ? 'Deleting…' : 'Confirm delete',
     };
@@ -117,12 +119,20 @@ function getRemovalCopy(
   return {
     title: 'Detach project',
     description: `Detaching removes this project from ${brandText.appName} — your folder and its files are never touched.`,
-    deletePermanentlyDescription: `Removes chat data ${brandText.appName} stored for this project. ${PROJECT_DELETION_ARCHIVES} Your folder itself, and anything inside it, is left exactly as it is.`,
+    deletePermanentlyDescription: `Removes chat data ${brandText.appName} stored for this project. Your folder itself, and anything inside it, is left exactly as it is.`,
     triggerButtonLabel: 'Detach project…',
     confirmButtonLabel: isDeleting ? 'Detaching…' : 'Confirm detach',
   };
 }
 
+/**
+ * A caught failure by its code (CAN-10254): a background-service outage gets
+ * its catalog copy and Restart app, "may have been saved" its refresh-first
+ * copy. Only an unrecorded operational Error leads with `copy`; one main
+ * already recorded (an unclassified handler failure arrives as
+ * `app.unexpected`) stays a defect, so Report this carries its reference.
+ * `null` for a cancellation, which has nothing to show.
+ */
 function caughtFailure(
   appError: AppError | undefined,
   copy: string,
@@ -130,11 +140,17 @@ function caughtFailure(
   return appError ? inlineFailure(appError, copy) : null;
 }
 
+/** A refused or incomplete instructions save; the folder must be reloaded. */
 type InstructionsSaveIssue = Exclude<
   SaveChatProjectClaudeMdResult,
   { status: 'saved' }
 >;
 
+/**
+ * What Save does to the folder's instruction files, when that goes beyond
+ * editing the one file shown. Equal files are treated as mirrors by the
+ * shared layout policy, which is a content match, not proof of who made them.
+ */
 function InstructionsLayoutNotice({
   instructions,
 }: {
@@ -189,14 +205,17 @@ function InstructionsLayoutNotice({
 interface ChatProjectSettingsModalProps {
   isOpen: boolean;
   project: ChatProjectData | null;
+  /**
+   * Set when the cowork workspace is attached to an external folder rather
+   * than a Canopy-managed one. Drives the removal copy: removal of an
+   * external workspace is a detach (the folder and its `.{brand}/` managed
+   * subfolder are left untouched), not a delete.
+   */
   externalPath?: string;
   initialTab?: 'general' | 'environment' | 'share';
   onClose: () => void;
   onSave: (req: UpdateChatProjectRequest) => Promise<void>;
-  onDelete: (
-    projectId: string,
-    confirmedRepositories?: ConfirmedRepositories,
-  ) => Promise<void>;
+  onDelete: (projectId: string) => Promise<void>;
 }
 
 export function ChatProjectSettingsModal({
@@ -224,13 +243,18 @@ export function ChatProjectSettingsModal({
   const [description, setDescription] = useState('');
   const [color, setColor] = useState('');
   const [claudeMd, setClaudeMd] = useState('');
+  // The loaded file, its layout, and the revision Save must present. `null`
+  // while loading or after a failed load, when instructions are never saved.
   const [instructions, setInstructions] =
     useState<ChatProjectClaudeMdResponse | null>(null);
   const [claudeMdLoading, setClaudeMdLoading] = useState(false);
   const [instructionsLoadFailed, setInstructionsLoadFailed] = useState(false);
   const [instructionsSaveIssue, setInstructionsSaveIssue] =
     useState<InstructionsSaveIssue | null>(null);
+  // Only the latest load may apply; closing, reopening, or switching
+  // projects advances it so a slower earlier response is dropped.
   const instructionsLoadToken = useRef(0);
+  // Saves belong to an open project, independently of an in-place reload.
   const instructionsSessionToken = useRef(0);
   const [plugins, setPlugins] =
     useState<ChatTabPluginSelections>(EMPTY_SELECTIONS);
@@ -250,13 +274,11 @@ export function ChatProjectSettingsModal({
   const [failure, setFailure] = useState<InlineFailure | null>(null);
   const privateMemory = usePrivateMemoryDraft(project);
   const resetPrivateMemory = privateMemory.reset;
-  const issueTracker = useProjectIssueTrackerDraft(project);
-  const resetIssueTracker = issueTracker.reset;
+  // Only opening the dialog drops the draft. The effect below also re-runs
+  // when a save reloads `project`, which must not clear a refusal's reason.
   useEffect(() => {
-    if (!isOpen) return;
-    resetPrivateMemory();
-    resetIssueTracker();
-  }, [isOpen, resetPrivateMemory, resetIssueTracker]);
+    if (isOpen) resetPrivateMemory();
+  }, [isOpen, resetPrivateMemory]);
   const templateDraft = useMemo<ChatProjectTemplateDraft>(
     () => ({
       name: name.trim(),
@@ -285,6 +307,7 @@ export function ChatProjectSettingsModal({
         setClaudeMd(loaded.content);
       } catch (cause) {
         if (token !== instructionsLoadToken.current) return;
+        // Keep any text on screen; without a loaded revision it is never saved.
         setInstructions(null);
         setInstructionsLoadFailed(true);
         setFailure(
@@ -310,6 +333,8 @@ export function ChatProjectSettingsModal({
     setDescription(project.description ?? '');
     setColor(project.color ?? '');
     setPlugins(project.defaultPluginSelections ?? EMPTY_SELECTIONS);
+    // Shared retention semantics: never-set, legacy `null`, and legacy `0`
+    // all render as the 7-day default (deletion retention is always on).
     setRetentionDays(
       toArchiveRetentionDraft('cowork', project.archiveRetentionDays).days,
     );
@@ -329,6 +354,8 @@ export function ChatProjectSettingsModal({
     setFailure(null);
   }, [initialTab, isOpen, project]);
 
+  // Keyed on the project's id, not the row: saving other settings reloads
+  // the row, which must not replace unsaved instruction edits or a notice.
   const openProjectId = isOpen ? project?.id : undefined;
   useEffect(() => {
     if (openProjectId === undefined) return;
@@ -344,10 +371,6 @@ export function ChatProjectSettingsModal({
     };
   }, [loadInstructions, openProjectId]);
 
-  const repositoryReview = useProjectRepositoryReview(
-    ipcCanopyClient,
-    openProjectId ?? null,
-  );
   if (!isOpen || !project) return null;
   const currentProject = project;
 
@@ -357,6 +380,7 @@ export function ChatProjectSettingsModal({
   const nameDirty = name.trim() !== currentProject.name;
   const descriptionDirty = description !== (currentProject.description ?? '');
   const colorDirty = color !== (currentProject.color ?? '');
+  // Edits to the loaded text, whether or not they can be saved right now.
   const claudeMdEdited =
     instructions !== null && claudeMd !== instructions.content;
   const claudeMdDirty =
@@ -366,6 +390,10 @@ export function ChatProjectSettingsModal({
     normalizeSelections(
       currentProject.defaultPluginSelections ?? EMPTY_SELECTIONS,
     );
+  // Persist-on-save compares EFFECTIVE retention (resolved days) AND forces a
+  // write while the persisted value is still a legacy `null`/absent/`0`, so
+  // the first Save arms the per-chat archive sweep to match the 7-day default
+  // this modal displays.
   const retentionDraft = { days: retentionDays };
   const retentionDirty = shouldPersistArchiveRetention(
     'cowork',
@@ -391,8 +419,7 @@ export function ChatProjectSettingsModal({
     autoArchiveDirty ||
     alwaysShowDirty ||
     startPageDirty ||
-    privateMemory.dirty ||
-    issueTracker.dirty;
+    privateMemory.dirty;
 
   async function handleSave(): Promise<void> {
     if (!startPageValid || !name.trim()) return;
@@ -438,19 +465,24 @@ export function ChatProjectSettingsModal({
         });
         if (!isCurrentSave()) return;
         if (result.status !== 'saved') {
+          // Keep the dialog and the text; the notice explains what was saved.
           setInstructionsSaveIssue(result);
           setActiveTab('instructions');
           return;
         }
         savedInstructions = true;
       } else if (instructionsSaveIssue !== null) {
+        // The other settings are saved, but unsaved instruction edits stay
+        // on screen until the folder is reloaded.
         setActiveTab('instructions');
         return;
       }
-      const issueTrackerSaved = await issueTracker.save();
-      if (!(await privateMemory.save()) || !issueTrackerSaved) {
+      // Last, so a refusal (the value became organization-managed) keeps
+      // the dialog open on the reloaded value with everything else saved.
+      if (!(await privateMemory.save())) {
         if (!isCurrentSave()) return;
         setActiveTab('general');
+        // The save used up the loaded revision; load the current one.
         if (savedInstructions) void loadInstructions(currentProject.id);
         return;
       }
@@ -458,6 +490,8 @@ export function ChatProjectSettingsModal({
       onClose();
     } catch (cause) {
       if (!isCurrentSave()) return;
+      // The edits stay on screen; the banner's copy, not a generic Try
+      // again, says what to do next.
       setFailure(
         caughtFailure(
           toAppError(resolveClientAppError(cause)),
@@ -469,55 +503,31 @@ export function ChatProjectSettingsModal({
     }
   }
 
-  async function findRemovalBlocker(): Promise<string | undefined> {
-    const standaloneState = useStandaloneChatStore.getState();
-    let worktreeIds = getSidebarProjectEntries(
-      standaloneState,
-      currentProject.id,
-    ).map((entry) => entry.id);
-    if (
-      worktreeIds.length === 0 &&
-      standaloneState.activeChatProjectId !== currentProject.id
-    ) {
-      await useStandaloneChatStore
-        .getState()
-        .loadSidebarProjectEntries(currentProject.id);
-      worktreeIds = getSidebarProjectEntries(
-        useStandaloneChatStore.getState(),
-        currentProject.id,
-      ).map((entry) => entry.id);
-    }
-    return recheckWorkspaceRemovalBlockedReason(currentProject.id, worktreeIds);
-  }
-
-  async function reviewRepositories(
-    afterFailedDelete = false,
-  ): Promise<ProjectRepositoryReviewOutcome> {
-    if (isExternalWorkspace) return 'clear';
-    return repositoryReview.review({
-      afterFailedDelete,
-      workspaceId: currentProject.id,
-      projectName: currentProject.name,
-      remove: async (confirmedRepositories) => {
-        const removalReason = await findRemovalBlocker();
-        if (removalReason !== undefined) throw new Error(removalReason);
-        await onDelete(currentProject.id, confirmedRepositories);
-        clearProjectAppearance(currentProject.id);
-        onClose();
-      },
-    });
-  }
-
-  async function startDelete(): Promise<void> {
-    setFailure(null);
-    if ((await reviewRepositories()) === 'clear') setConfirmingDelete(true);
-  }
-
   async function handleDelete(): Promise<void> {
     setIsDeleting(true);
     setFailure(null);
     try {
-      const removalReason = await findRemovalBlocker();
+      const standaloneState = useStandaloneChatStore.getState();
+      let worktreeIds = getSidebarProjectEntries(
+        standaloneState,
+        currentProject.id,
+      ).map((entry) => entry.id);
+      if (
+        worktreeIds.length === 0 &&
+        standaloneState.activeChatProjectId !== currentProject.id
+      ) {
+        await useStandaloneChatStore
+          .getState()
+          .loadSidebarProjectEntries(currentProject.id);
+        worktreeIds = getSidebarProjectEntries(
+          useStandaloneChatStore.getState(),
+          currentProject.id,
+        ).map((entry) => entry.id);
+      }
+      const removalReason = await recheckWorkspaceRemovalBlockedReason(
+        currentProject.id,
+        worktreeIds,
+      );
       if (removalReason !== undefined) {
         setFailure({ error: removalReason });
         return;
@@ -527,7 +537,6 @@ export function ChatProjectSettingsModal({
       onClose();
     } catch (cause) {
       offerLifecycleJournalQuarantine(cause);
-      if ((await reviewRepositories(true)) !== 'clear') return;
       setFailure(
         caughtFailure(
           toAppError(resolveClientAppError(cause)),
@@ -660,11 +669,6 @@ export function ChatProjectSettingsModal({
                     />
                   }
                 />
-                <ProjectIssueTrackerSetting
-                  project={currentProject}
-                  surface="row"
-                  draft={issueTracker}
-                />
                 <PrivateMemoryCard
                   surface="inline"
                   checked={privateMemory.checked}
@@ -740,7 +744,7 @@ export function ChatProjectSettingsModal({
                           className="self-start"
                           variant="ghost-destructive"
                           size="compact"
-                          onClick={() => void startDelete()}
+                          onClick={() => setConfirmingDelete(true)}
                         >
                           {removalCopy.triggerButtonLabel}
                         </Button>
@@ -895,7 +899,6 @@ export function ChatProjectSettingsModal({
             />
           ))}
       </SettingsPage>
-      {repositoryReview.dialog}
     </ProjectSettingsFrame>
   );
 }

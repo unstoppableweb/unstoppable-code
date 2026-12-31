@@ -40,13 +40,17 @@ function options(
   cancellation?: GitWriteCancellation,
 ): {
   caller: CanopyCallerDescriptor;
+  signal?: AbortSignal;
   metadata: { idempotencyKey: string; dispatchId?: string };
 } {
   return {
     caller: { ...caller, grants: [WORKER_GIT_GRANTS.write] },
+    ...(cancellation?.signal !== undefined
+      ? { signal: cancellation.signal }
+      : {}),
     metadata: {
       idempotencyKey: randomUUID(),
-      ...(cancellation !== undefined
+      ...(cancellation?.operationId !== undefined
         ? {
             dispatchId: formatGitActionDispatchId(
               cancellation.operationId,
@@ -59,6 +63,7 @@ function options(
 }
 type Request = { readonly projectId: string; readonly worktreeId: string };
 
+/** Unrepresentable legacy inputs retain their exact commands until CAN-4731. */
 export async function commitWorktreeRepository(
   dispatcher: WorkerGitCommitPushDispatcher,
   caller: CanopyCallerDescriptor,
@@ -88,6 +93,12 @@ export async function commitWorktreeRepository(
   }
 }
 
+/**
+ * Pushes exactly the commit a person confirmed for a task's cloud run
+ * (CAN-6869) over `worker.git.push`: the worker refuses unless the local
+ * branch is still at it. A scope the worker can't name is refused, never
+ * pushed some other way.
+ */
 export async function pushConfirmedWorktreeHead(
   dispatcher: WorkerGitCommitPushDispatcher,
   caller: CanopyCallerDescriptor,
@@ -125,7 +136,7 @@ export async function pushWorktreeRepository(
   caller: CanopyCallerDescriptor,
   request: Request,
   entry: GitSyncRepository,
-  cancellation: GitWriteCancellation,
+  cancellation?: GitWriteCancellation,
 ): Promise<void> {
   const scope = syncScope(request, entry);
   const expectedLocalHeadSha = await getHeadCommitSha(entry.repoPath);
@@ -139,6 +150,8 @@ export async function pushWorktreeRepository(
     branch,
   );
   try {
+    // CAN-4731: a daemon push answers an auth failure as a typed gitFailure
+    // only, so it is classified here; an in-process one keeps its own cause.
     await withGitHubPushAuthFailure(entry.repoPath, () =>
       dispatcher.instruction(
         'worker.git.push',

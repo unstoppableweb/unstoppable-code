@@ -30,8 +30,11 @@ import {
 } from './working-root';
 
 interface CarriedLinks {
+  /** Read-only inventory uses source bytes with destination path semantics. */
   readonly source?: boolean;
+  /** Only pre-repair proof may project source-root absolute link text. */
   readonly projectSourceTargets?: boolean;
+  /** Final checkout roots whose payload link bytes must preserve frozen Git status. */
   readonly preserveSourceTargetsWithin?: readonly string[];
 }
 
@@ -84,12 +87,14 @@ function projectedLinkText(
     !isWithin(source, text)
   )
     return text;
+  // Normalizing before checking components could hide a symlink/.. traversal.
   if (!project) throw new RelocationRefusedError('stale-owned-link');
   if (resolve(text) !== text)
     throw new RelocationRefusedError('noncanonical-owned-link-target');
   return movedOwnedPath(transition, text);
 }
 
+/** Prove carried payload links using virtual destination targets, never external traversal. */
 async function isCarriedLink(
   transition: RelocationTransition,
   workingRoot: string,
@@ -121,6 +126,7 @@ async function isCarriedLink(
     if (isAbsolute(target)) {
       const projected = target;
       if (!projected.startsWith(`${root}${sep}`) && projected !== root) {
+        // External absolute pointers are opaque payload, never a traversal grant.
         return pending.every(
           (part) => typeof part !== 'string' || !part || part === '.',
         );
@@ -163,9 +169,11 @@ async function isCarriedLink(
     });
     onProgress?.('checked carried link component');
     if (!state) {
+      // Dangling links are payload, not repair targets. Still check lexical escapes.
       continue;
     }
     if (state.isSymbolicLink()) {
+      // A cycle cannot consume the remaining suffix; carry it without dereferencing.
       if (active.has(current)) return true;
       active.add(current);
       pending.unshift(projectTarget(current, await readlink(actual)), {
@@ -215,6 +223,7 @@ async function checkedLinkTarget(
     if (!prefixes.has(target))
       throw new RelocationRefusedError('unproven-owned-link-target');
     if (index !== parts.length - 1 && part !== '..') {
+      // Check before consuming ..: lexical normalization can hide a link traversal.
       const actual = physicalPath(
         transition,
         workingRoot,
@@ -237,6 +246,7 @@ async function checkedLinkTarget(
   return target;
 }
 
+/** Read inventoried paths; carried payload links grant no metadata repair authority. */
 async function inspectOwnedPaths(
   transition: RelocationTransition,
   ownedPaths: readonly string[],
@@ -287,6 +297,8 @@ async function inspectOwnedPaths(
       }
     }
   };
+  // Enumerate link payload only, including opaque folders and legacy frozen plans.
+  // This does not grant Git discovery or W5 metadata ownership.
   if (carried) await visit(root);
   const prefixes = new Set<string>();
   for (const path of paths) {
@@ -326,6 +338,7 @@ async function inspectOwnedPaths(
         throw error;
       });
       onProgress?.('checked relocated owner path');
+      // Archived owner paths may already be absent.
       if (!state) {
         if ((await realpath(dirname(actual))) !== dirname(actual))
           throw new RelocationRefusedError('noncanonical-owned-path');
@@ -397,6 +410,7 @@ async function inspectOwnedPaths(
   return projections;
 }
 
+/** Read-only proof; source inventory models the pending destination-only projection. */
 export async function assertRelocationOwnedPathsSafe(
   transition: RelocationTransition,
   ownedPaths: readonly string[],
@@ -415,6 +429,7 @@ export async function assertRelocationOwnedPathsSafe(
   );
 }
 
+/** Repair only private-copy link objects, after proving every link and owner parent. */
 export async function repairRelocationCarriedLinks(
   transition: RelocationTransition,
   ownedPaths: readonly string[],

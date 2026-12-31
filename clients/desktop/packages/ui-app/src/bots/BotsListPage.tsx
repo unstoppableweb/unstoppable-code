@@ -43,6 +43,7 @@ import { NOTHING_STARTS_BOT } from './bot-starts-when';
 import { BotsTable, type BotFactsSlot } from './BotsTable';
 import { BOTS_COPY, NEW_BOT_COPY } from './bots-copy';
 
+/** A project the Bots list can name where a Bot works and filter by. */
 export interface BotsListProject {
   readonly id: string;
   readonly name: string;
@@ -50,24 +51,72 @@ export interface BotsListProject {
 
 export interface BotsListPageProps {
   readonly snapshot: BotsSnapshot;
+  /**
+   * The projects in the current context (decision D7): the project filter
+   * offers them, and without the host's facts a row names only these.
+   */
   readonly projects: readonly BotsListProject[];
+  /** Opens a Bot. Omitted for a Bot `canOpenBot` refuses. */
   readonly onOpenBot: (botId: string) => void;
+  /** Whether a Bot opens from this list yet; its row isn't a target if not. */
   readonly canOpenBot: (botId: string) => boolean;
+  /** A Bot to scroll to and mark, as when its sidebar row opened the list. */
   readonly focusBotId?: string | null;
+  /**
+   * Changes with every request to show `focusBotId` (a sidebar row's focus
+   * or Archive), a repeat for the same Bot included. Each one brings the
+   * list back; without it, only a new `focusBotId` does.
+   */
   readonly focusRequest?: number;
+  /**
+   * Unarchive in the Archived Bots view, and the confirm for an Archive a
+   * sidebar row asked for (BOTS-56). Omitted, or not `available`, neither
+   * shows; archived Bots still list in their view.
+   */
   readonly archive?: BotArchiveControls;
+  /** CAN-9525: the archive's "stop sharing too" choice for a shared Bot. */
   readonly archiveStopSharing?: BotArchiveStopSharing;
+  /**
+   * How many workflows run in each Bot (BOTS-15), by Bot ID, from the
+   * host's workflows-by-Bot feed. Omitted or `null`, no row shows a count.
+   */
   readonly workflowCounts?: ReadonlyMap<string, number> | null;
+  /**
+   * Opens the Library filtered to a Bot. Given, a row's count is a button
+   * that calls it; omitted, the count is plain text.
+   */
   readonly onOpenBotWorkflows?: (botId: string) => void;
+  /**
+   * New Bot (BOTS-26): the header's primary action, which opens the host's
+   * New Bot setup. Omitted where the host offers no New Bot.
+   */
   readonly onNewBot?: () => void;
+  /**
+   * The templates this host offers and what picking one does (opens New
+   * Bot with it chosen). Omitted, the page shows no templates.
+   */
   readonly templates?: readonly BotTemplate[];
   readonly onPickTemplate?: (templateId: BotTemplateId) => void;
+  /**
+   * A Bot's setup facts from the host's reads of that Bot (how it starts,
+   * where it works), handed to its table row. Omitted, a row shows what the
+   * registry alone says, and the table has no Starts when column.
+   */
   readonly withFacts?: BotFactsSlot;
+  /**
+   * False while the host keeps the page mounted but hidden (under another
+   * page): the in-page views' Escape is off.
+   */
   readonly active?: boolean;
+  /**
+   * CAN-10683: only the Bots listed in the selected Personal/organization
+   * context, archived ones included, with an organization the person left
+   * marked Unavailable. Omitted, every Bot is listed.
+   */
   readonly scope?: BotsScopeFilter;
-  readonly headingInset?: 'page' | 'none';
 }
 
+/** The New Bot split button: blank setup, plus its menu's other ways in. */
 function NewBotButton({
   onNewBot,
   items,
@@ -133,6 +182,13 @@ function NewBotButton({
   );
 }
 
+/**
+ * The Bots list page (BOTS-08): every active Bot in one table, a search on
+ * name and description and a project filter. New Bot opens the host's New
+ * Bot setup (BOTS-26); its menu opens the Templates and Archived Bots views
+ * inside the page, each with "← Bots" and Escape back to the list.
+ * Changing and deleting Bots come with Bot settings.
+ */
 export function BotsListPage({
   snapshot,
   projects,
@@ -150,9 +206,11 @@ export function BotsListPage({
   withFacts,
   active = true,
   scope,
-  headingInset,
 }: BotsListPageProps): JSX.Element {
   const [query, setQuery] = useState('');
+  // A view inside the page. The host keeps the page mounted under the New
+  // Bot setup, so after a template pick the setup's Back returns to the
+  // Templates view.
   const [view, setView] = useState<'list' | 'templates' | 'archived'>('list');
   const backToList = useCallback((): void => setView('list'), []);
   const [projectId, setProjectId] = useState<string | null>(null);
@@ -167,6 +225,8 @@ export function BotsListPage({
     projectId: filterProjectId,
     ...(scope === undefined ? {} : { inScope: scope.shows }),
   });
+  // Each request to show a Bot (a sidebar row's focus or Archive) brings the
+  // list back, without a filter that hides it.
   const request = `${String(focusRequest ?? 0)}:${focusBotId ?? ''}`;
   const [seenRequest, setSeenRequest] = useState(request);
   if (request !== seenRequest) {
@@ -184,6 +244,8 @@ export function BotsListPage({
       }
     }
   }
+  // Every archived Bot, whatever the search: the Archived view has no
+  // search of its own.
   const archived =
     scope === undefined
       ? deriveBotsArchived(snapshot)
@@ -197,7 +259,7 @@ export function BotsListPage({
     <PageHeader
       title={BOTS_COPY.pageTitle}
       description={BOTS_COPY.pageDescription}
-      inset={headingInset}
+      inset="none"
       actions={
         model === null ? undefined : onNewBot !== undefined ? (
           <NewBotButton
@@ -224,6 +286,7 @@ export function BotsListPage({
             ]}
           />
         ) : archived.length > 0 ? (
+          // A host without New Bot (the web) still reaches archived Bots.
           <Button
             variant="secondary"
             size="compact"
@@ -236,6 +299,7 @@ export function BotsListPage({
       }
     />
   );
+  // A sidebar row's Archive asks here whatever the view shows.
   const archiveDialog =
     archive === undefined ? null : (
       <BotArchiveDialog
@@ -268,11 +332,11 @@ export function BotsListPage({
           onBack={backToList}
           backLabel={BOT_TEMPLATE_GALLERY_COPY.backToBots}
           active={active}
-          headingInset={headingInset}
         />
         {archiveDialog}
       </Stack>
     );
+  // What the registry alone says: where a Bot works, from its pins.
   const registryFacts: BotFactsSlot = (bot, isDefault, render) => {
     const names = bot.pins.flatMap((pin) => {
       const name = projectById.get(pin.projectId)?.name;
@@ -283,6 +347,7 @@ export function BotsListPage({
       pinCount: bot.pins.length,
       pinNames: names.length === bot.pins.length ? names : null,
       startsWhen: NOTHING_STARTS_BOT,
+      triggersTab: false,
     });
   };
   const table = {
@@ -304,7 +369,6 @@ export function BotsListPage({
           onBack={backToList}
           testId="bots-list-archived-back"
           active={active}
-          headingInset={headingInset}
         />
         {archiveNote}
         {archived.length === 0 ? (
@@ -315,6 +379,7 @@ export function BotsListPage({
             {BOTS_COPY.noArchivedBots}
           </p>
         ) : (
+          // An archived Bot starts on nothing, so no Starts when.
           <BotsTable
             {...table}
             testId="bots-list-archived"
@@ -346,6 +411,8 @@ export function BotsListPage({
       setProjectId(filterProjectId === value ? null : value),
     onClear: (): void => setProjectId(null),
     testId: 'bots-list-filter-project',
+    // Project names are user-authored: mask the option labels and the
+    // trigger, and key option test ids by position, as Workflows does.
     replayPrivacy: { maskClassName: REPLAY_MASK_CLASS },
   });
   const clearFilters = (): void => {
@@ -407,6 +474,7 @@ export function BotsListPage({
   );
 }
 
+/** The result of the last archive or unarchive, until dismissed. */
 function BotArchiveNoteNotice({
   note,
   archive,
@@ -433,6 +501,7 @@ function BotArchiveNoteNotice({
       ) : note.kind === 'unarchived' ? (
         BOTS_COPY.unarchivedNote
       ) : note.message !== null ? (
+        // Main's sentence may name the Bot.
         <span className={REPLAY_MASK_CLASS}>{note.message}</span>
       ) : (
         botsWriteFailureCopy(note.reason)

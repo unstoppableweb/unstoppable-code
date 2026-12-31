@@ -22,6 +22,9 @@ export function githubPreviewAccountIdentity(
     : '';
 }
 
+// `undefined` until an account event or successful read proves an identity:
+// the store's peek is `null` both on a cold cache and after sign-out, so the
+// first proof is adopted rather than fenced as a replacement.
 let cloudIdentity: string | null | undefined;
 let cloudIdentityGeneration = 0;
 function observeCloudIdentity(entry: CanopyCloudAccountEntry | null): void {
@@ -37,6 +40,11 @@ export function getCloudAccountIdentityGeneration(): number {
   return cloudIdentityGeneration;
 }
 
+/**
+ * The account identity that scopes GitHub previews; `''` when confirmed signed
+ * out. Throws when the account cannot be read, which is unknown rather than a
+ * sign-out, so callers keep what they show and change no generation.
+ */
 export async function readGitHubPreviewAccountIdentity(): Promise<string> {
   const read = await readCanopyCloudAccountWithStatus();
   if (read.status !== 'ok') {
@@ -46,6 +54,7 @@ export async function readGitHubPreviewAccountIdentity(): Promise<string> {
   return githubPreviewAccountIdentity(read.entry);
 }
 
+/** Tracking needs GitHub authentication; preview provenance is optional. */
 export async function readGitHubTrackingCredential(): Promise<{
   credential: GitHubBrokerCredentialLease;
   authenticationScope: string;

@@ -1,6 +1,18 @@
 import type { PublisherSkillSummary } from '@canopy/protocol';
 import { CATALOG_SKILL_PUBLISHER_MAX_ROWS } from '@canopy/protocol/canopy-core';
 
+/*
+ * CAN-9911: the public publisher skill catalog (`GET
+ * /api/v1/marketplace/skills`) as core-daemon reads it for
+ * `core.catalog.skill.publisher.list`. The row checks are Electron main's
+ * `listPublisherSkills` (canopy-cloud/publisher-skill-catalog.ts) unchanged;
+ * where main throws `invalid-response`, this answers null so the daemon
+ * declines and main reads the catalog itself and fails as it always has.
+ * A catalog over the wire's bounds is null for the same reason: main has no
+ * bound, so only main can answer it in full.
+ */
+
+/** The most bytes the daemon reads of the catalog response. */
 export const PUBLISHER_SKILL_CATALOG_MAX_BYTES = 8 * 1024 * 1024;
 
 const WIRE_NAME_MAX = 512;

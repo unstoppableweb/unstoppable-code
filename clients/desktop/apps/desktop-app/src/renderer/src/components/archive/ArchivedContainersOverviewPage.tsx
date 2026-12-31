@@ -1,11 +1,22 @@
-import { ActionFailureBanner } from '@/components/shared/ActionFailureBanner';
-import {
-  archiveFailurePlace,
-  raiseActionFailure,
-} from '@/stores/actionFailureStore';
 import { Tooltip } from '@canopy/ui-shared/components';
 
 import { Stack } from '@canopy/ui-shared/components';
+/**
+ * Full-page "Archived and deleted" overview for one workspace.
+ *
+ * Hosted in the same overlay slot as the archived-container viewer
+ * (`WorktreeManager` for code workspaces, `CoworkArchiveOverlay` for cowork
+ * and the App Advisor popout) so the left nav stays visible. Lists every
+ * retained container in the workspace — "Deleted" items the retention sweep
+ * will remove at their expiry and "Archived" items kept until the user
+ * deletes them — plus, for cowork / App Advisor, the read-only legacy
+ * archived chats. Rows open the per-container viewer, whose Back returns
+ * here. "Empty trash" permanently deletes every Deleted item after a preview
+ * of what goes and how much disk space comes back.
+ *
+ * All reads and mutations go through `useArchivedContainersStore`; this page
+ * never touches archive files or re-implements retention rules.
+ */
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { useEffect, useMemo, useState, type JSX, type ReactNode } from 'react';
 import type {
@@ -73,21 +84,23 @@ export type ArchivedContainersOverviewSurface =
 export interface ArchivedContainersOverviewPageProps {
   workspaceId: string;
   surface: ArchivedContainersOverviewSurface;
-  leading?: ReactNode;
+  /** Back: leave the overview and return to the live surface beneath it. */
   onClose: () => void;
 }
 
+/** Stable empty legacy list so selectors never allocate per snapshot. */
 const EMPTY_LEGACY_CHATS: readonly StandaloneChatMeta[] = Object.freeze([]);
 
 export function ArchivedContainersOverviewPage({
   workspaceId,
   surface,
-  leading,
   onClose,
 }: ArchivedContainersOverviewPageProps): JSX.Element {
   const summaries = useArchivedContainersStore(
     (s) => s.byWorkspace[workspaceId] ?? EMPTY_ARCHIVED_CONTAINERS,
   );
+  // Removals confirmed in the UI whose container main has not committed
+  // yet. They render as placeholder rows so the list reacts instantly.
   const pendingContainers = useArchivedContainersStore(
     (s) =>
       s.pendingByWorkspace[workspaceId] ?? EMPTY_PENDING_ARCHIVED_CONTAINERS,
@@ -112,6 +125,8 @@ export function ArchivedContainersOverviewPage({
   const confirmingEmptyTrash = useArchivedContainersStore(
     (s) => s.emptyTrashConfirmationWorkspaceId === workspaceId,
   );
+  // The in-flight Empty trash run for THIS workspace (a run elsewhere leaves
+  // this page's button idle but blocked from starting a second run).
   const emptyTrashRun = useArchivedContainersStore((s) =>
     s.emptyTrashRun?.workspaceId === workspaceId ? s.emptyTrashRun : null,
   );
@@ -129,6 +144,7 @@ export function ArchivedContainersOverviewPage({
     }
   }, [loaded, loadForWorkspace, workspaceId]);
 
+  // Workspace name for the header, from whichever store owns the surface.
   const codeWorkspaceName = useProjectsStore((s) =>
     surface === 'code'
       ? s.projects.find((project) => project.id === workspaceId)?.name
@@ -139,6 +155,8 @@ export function ArchivedContainersOverviewPage({
       ? s.chatProjects.find((project) => project.id === workspaceId)?.name
       : undefined,
   );
+  // The Bot page names the Bot it shows: a custom Bot by its own name
+  // (CAN-9797), the default Bot as the Orchestrator.
   const customBotName = useCustomBotForProject(workspaceId)?.name;
   const workspaceName =
     surface === 'app-advisor'
@@ -146,6 +164,9 @@ export function ArchivedContainersOverviewPage({
         (workspaceId === APP_ADVISOR_PROJECT_ID ? ORCHESTRATOR_LABEL : ''))
       : (codeWorkspaceName ?? coworkWorkspaceName ?? workspaceId);
 
+  // Legacy (pre-entry) archived chats: cowork and App Advisor only. They are
+  // read-only and open the legacy archive overlay; retention prunes them on
+  // its own schedule, so they list under a separate heading.
   const usesLegacyChats = surface !== 'code';
   const legacyChats = useStandaloneChatStore((s) =>
     usesLegacyChats
@@ -161,7 +182,9 @@ export function ArchivedContainersOverviewPage({
   );
   useEffect(() => {
     if (usesLegacyChats && !legacyLoaded) {
-      void loadLegacyArchivedChats(workspaceId).catch(() => {});
+      void loadLegacyArchivedChats(workspaceId).catch(() => {
+        // Best-effort: the legacy section simply stays empty.
+      });
     }
   }, [usesLegacyChats, legacyLoaded, loadLegacyArchivedChats, workspaceId]);
 
@@ -237,6 +260,7 @@ export function ArchivedContainersOverviewPage({
       ),
     [pendingContainers, pendingDisplayNames, normalizedQuery, hiddenStateSet],
   );
+  // Legacy chats are always "Archived" items.
   const visibleLegacyChats = useMemo(
     () =>
       hiddenStateSet.has('archived')
@@ -275,6 +299,7 @@ export function ArchivedContainersOverviewPage({
 
   const openLegacyChat = (chatId: string): void => {
     const standalone = useStandaloneChatStore.getState();
+    // Default Bot only: legacy chats use the Orchestrator archive.
     if (workspaceId === APP_ADVISOR_PROJECT_ID) {
       void standalone.selectArchive(chatId);
       return;
@@ -282,6 +307,9 @@ export function ArchivedContainersOverviewPage({
     void standalone.openArchivedChatFromSidebar(workspaceId, chatId);
   };
 
+  // Confirm closes the preview at once; the run continues in the store and
+  // the Empty trash button becomes its cancel control (git-action pattern:
+  // same label, spinner in the icon slot, hover ✕, click to cancel).
   const startEmptyTrash = (): void => {
     dismissEmptyTrashConfirmation();
     startArchivedEmptyTrash(workspaceId, emptyTrash, addToast);
@@ -313,18 +341,16 @@ export function ArchivedContainersOverviewPage({
         onHiddenStatesChange={setHiddenStates}
         onClose={onClose}
         renderHeader={(content) => (
-          <>
-            <ArchivedOverviewHeaderShell surface={surface} leading={leading}>
-              {content}
-            </ArchivedOverviewHeaderShell>
-            <ActionFailureBanner
-              place={archiveFailurePlace(workspaceId)}
-              inset="page"
-            />
-          </>
+          <ArchivedOverviewHeaderShell surface={surface}>
+            {content}
+          </ArchivedOverviewHeaderShell>
         )}
         headerActions={
           <div className="ml-auto flex shrink-0 items-center gap-2">
+            {/* Mirrors the worktree top bar's git actions: while the run is
+              active the button keeps its label, swaps its icon for a
+              spinner, and IS the cancel control (with a hover ✕ in the icon
+              slot). Cancel is honored between items only. */}
             <div
               className="group/gitaction relative inline-flex items-center"
               data-testid="archived-overview-empty-trash-group"
@@ -335,6 +361,8 @@ export function ArchivedContainersOverviewPage({
             >
               <HeaderActionButton
                 tone="destructive"
+                // Same group-hover parity as the git actions so the pill stays
+                // lit while the pointer is on the ✕ overlay beside it.
                 groupHover
                 onClick={() => {
                   if (emptyTrashCancellable) {
@@ -468,6 +496,11 @@ export function ArchivedContainersOverviewPage({
   );
 }
 
+/**
+ * Runs Empty trash for a workspace and reports how it went: stopped early,
+ * items that failed, or items that became Archived and were kept. Shared by
+ * the More page and the cowork overview.
+ */
 export function startArchivedEmptyTrash(
   workspaceId: string,
   emptyTrash: ReturnType<
@@ -488,18 +521,12 @@ export function startArchivedEmptyTrash(
         );
       }
       if (result.failedIds.length > 0) {
-        raiseActionFailure(archiveFailurePlace(workspaceId), {
-          source: 'archive-empty-trash',
-          message: `Couldn't delete ${result.failedIds.length} ${itemWord(
+        addToast(
+          `Couldn't delete ${result.failedIds.length} ${itemWord(
             result.failedIds.length,
-          )}.`,
-          retry: (): Promise<void> => {
-            const archive = useArchivedContainersStore.getState();
-            archive.openOverview(workspaceId);
-            archive.requestEmptyTrashConfirmation(workspaceId);
-            return Promise.resolve();
-          },
-        });
+          )}. Try again.`,
+          'error',
+        );
       }
       if (!result.cancelled && result.remainingIds.length > 0) {
         const keptVerb = result.remainingIds.length === 1 ? 'was' : 'were';
@@ -512,36 +539,57 @@ export function startArchivedEmptyTrash(
       }
     })
     .catch((error: unknown) => {
-      raiseActionFailure(archiveFailurePlace(workspaceId), {
-        source: 'archive-empty-trash-refresh',
-        message:
-          "Trash was emptied, but this list couldn't refresh. Reopen it to see what's left.",
-        caught: error,
-      });
+      addToast(
+        "Trash was emptied, but the latest archive state couldn't be loaded. Refresh and check the remaining items.",
+        'error',
+        undefined,
+        { caught: error },
+      );
     });
 }
 
 interface ArchivedOverviewHeaderShellProps {
   surface: ArchivedContainersOverviewSurface;
-  leading?: ReactNode;
   children: ReactNode;
 }
 
+/**
+ * Top-bar shell for the overview header (CAN-3054).
+ *
+ * Only the code surface needs the reservation. There `WorktreeManager` mounts
+ * this page as an `absolute inset-0` overlay on its own root, so the overlay
+ * covers `WorktreeTopBar` and owns the window's top row itself — and the page
+ * header shares an origin with the persistent titlebar corner (the app-wide
+ * sidebar toggle plus, on macOS, the traffic-light reserve) the moment the
+ * sidebar is hidden. Without a reservation "Archived and deleted" and Back
+ * paint underneath it. `PageTitlebar` contributes the same animated leading
+ * inset every other page uses, and it is zero-width while the sidebar is
+ * docked, so the docked layout is untouched.
+ *
+ * The other two surfaces already sit below something that owns the top row, so
+ * an inline reservation there would only indent the header for no reason:
+ * - cowork: `StandaloneChatPage` keeps `CoworkTopBar` (which carries its own
+ *   `CollapsedTitlebarToggle`) mounted while the overview is open — it unmounts
+ *   only for the container viewer — and the overlay's containing block is the
+ *   grid section beneath that bar.
+ * - app-advisor: `CoworkArchiveOverlay` pushes this page below a full-width
+ *   drag strip that reserves the popout's titlebar row.
+ */
 function ArchivedOverviewHeaderShell({
   surface,
-  leading,
   children,
 }: ArchivedOverviewHeaderShellProps): JSX.Element {
   if (surface !== 'code') {
     return (
       <Surface variant="section" boundary="bottom" className="shrink-0">
-        <div className="flex" data-testid="archived-overview-titlebar">
-          {leading}
-          <div className="min-w-0 flex-1">{children}</div>
+        <div className="shrink-0" data-testid="archived-overview-titlebar">
+          {children}
         </div>
       </Surface>
     );
   }
+  // Sized by its header row rather than the shared 40px strip, and kept out
+  // of the window drag region like its cowork-surface twin above.
   return (
     <PageTitlebar
       height="content"
@@ -559,6 +607,11 @@ interface PendingArchivedRowProps {
   displayName: string;
 }
 
+/**
+ * Placeholder for a removal main is still capturing. Same shape as a real
+ * row, but a spinner stands in for the state icon and there is nothing to
+ * open, size, or act on yet.
+ */
 function PendingArchivedRow({
   pending,
   displayName,
@@ -611,10 +664,14 @@ function ArchivedOverviewRow({
 }: ArchivedOverviewRowProps): JSX.Element {
   const state = getArchivedContainerState(container);
   const stateLabel = getArchivedContainerStateLabel(state);
+  // Immutable aggregates from the archive manifest — rendering the row never
+  // triggers Git, GitHub, or changed-file list work.
   const changesBadge = getArchivedGitChangesBadge(container);
   const pullRequestIndicator = getArchivedPullRequestIndicator(container);
   const diskUsageBytes = getArchivedContainerDiskUsageBytes(container);
   const diskUsageComplete = isArchivedContainerDiskUsageComplete(container);
+  // The shared row formats every supplied number, including zero, as a
+  // dollar amount, so absent and zero totals both stay omitted here.
   const observedCostUsd =
     Number.isFinite(container.observedCostUsd) &&
     container.observedCostUsd !== undefined &&
@@ -727,6 +784,11 @@ interface DesktopEmptyTrashDialogProps {
   onConfirm: () => void;
 }
 
+/**
+ * Scrollable preview of every Deleted item that Empty trash removes, with the
+ * total count and a conservative lower bound for disk space that comes back.
+ * Git bytes are excluded because other refs or archives may retain them.
+ */
 function DesktopEmptyTrashDialog({
   items,
   displayNames,

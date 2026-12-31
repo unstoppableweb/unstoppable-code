@@ -1,3 +1,18 @@
+/**
+ * Main-side guard that asks the main-window renderer before a window close or
+ * app quit would drop unsaved workflow edits.
+ *
+ * The renderer reports a dirty flag. While it is set, a close or quit is
+ * prevented and the renderer is asked to show its unsaved-changes dialog. The
+ * renderer answers in two steps: an acknowledgement once the dialog is shown,
+ * then the user's decision. The acknowledgement timeout only covers a dead or
+ * hung renderer; once the dialog is shown the guard waits for the user, so a
+ * slow reader never loses their edits to a timer.
+ *
+ * With nothing reported dirty the guard never intercepts, so close and quit
+ * stay immediate.
+ */
+
 export type UnsavedCloseReason = 'close' | 'quit';
 
 export interface UnsavedCloseRequest {
@@ -12,6 +27,10 @@ export interface ShouldInterceptUnsavedCloseInput {
   hidingToTray: boolean;
 }
 
+/**
+ * Close-to-tray keeps the renderer alive, and a quit already in progress has
+ * passed its own check, so neither is intercepted.
+ */
 export function shouldInterceptUnsavedClose(
   input: ShouldInterceptUnsavedCloseInput,
 ): boolean {
@@ -27,9 +46,19 @@ export interface PreventableEvent {
 }
 
 export interface UnsavedCloseGuardDeps {
+  /**
+   * Shows and focuses the main window if it is hidden or minimized, so the
+   * dialog is not raised into an invisible window. Called before asking.
+   */
   revealWindow: () => void;
+  /**
+   * Sends the request to the main-window renderer. Returns false when there is
+   * no live renderer to ask.
+   */
   sendRequest: (request: UnsavedCloseRequest) => boolean;
   ackTimeoutMs?: number;
+  createRequestId?: () => string;
+  /** Every actual dirty-state transition, including renderer disappearance. */
   onDirtyChange?: (dirty: boolean) => void;
 }
 
@@ -41,6 +70,12 @@ export interface InterceptOptions {
 export interface UnsavedCloseGuard {
   setDirty(dirty: boolean): void;
   isDirty(): boolean;
+  isPending(): boolean;
+  /**
+   * Prevents `event` and asks the renderer when the close or quit would drop
+   * unsaved edits. `resume` repeats the close or quit once the user proceeds.
+   * Returns true when the event was intercepted.
+   */
   intercept(
     event: PreventableEvent,
     reason: UnsavedCloseReason,
@@ -49,6 +84,7 @@ export interface UnsavedCloseGuard {
   ): boolean;
   handleShown(requestId: string): void;
   handleDecision(requestId: string, proceed: boolean): void;
+  /** The renderer was destroyed, crashed or navigated away. */
   handleRendererGone(): void;
 }
 
@@ -64,7 +100,7 @@ interface PendingPrompt {
 
 let requestCounter = 0;
 
-function createRequestId(): string {
+function defaultRequestId(): string {
   requestCounter += 1;
   return `unsaved-close-${Date.now()}-${requestCounter}`;
 }
@@ -73,8 +109,12 @@ export function createUnsavedCloseGuard(
   deps: UnsavedCloseGuardDeps,
 ): UnsavedCloseGuard {
   const ackTimeoutMs = deps.ackTimeoutMs ?? UNSAVED_CLOSE_ACK_TIMEOUT_MS;
+  const createRequestId = deps.createRequestId ?? defaultRequestId;
 
   let dirty = false;
+  // One-shot: set when the user chose to proceed and consumed by the next
+  // close or quit check. If the resumed close is cancelled before it reaches
+  // the guard, the flag expires so a later close asks again.
   let confirmed = false;
   let confirmedTimer: ReturnType<typeof setTimeout> | null = null;
   let pending: PendingPrompt | null = null;
@@ -108,8 +148,13 @@ export function createUnsavedCloseGuard(
     isDirty(): boolean {
       return dirty;
     },
+    isPending(): boolean {
+      return pending !== null;
+    },
     intercept(event, reason, options, resume): boolean {
       if (pending) {
+        // A prompt is already open: hold this close or quit without asking
+        // again. A quit outranks a close, so proceeding then quits.
         event.preventDefault();
         if (reason === 'quit' && pending.reason === 'close') {
           pending.reason = 'quit';

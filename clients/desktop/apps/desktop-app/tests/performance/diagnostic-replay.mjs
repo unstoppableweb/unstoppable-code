@@ -4,17 +4,10 @@ function errorDetails(error) {
     : String(error);
 }
 
+/** Preserve an attempted replay even when its foreground admission fails before capture. */
 export function failedDiagnosticReplay(error) {
   return diagnosticReplayOutcome({
     ...error?.performanceDetails,
-    ...(error?.processMemory
-      ? {
-          counters: {
-            ...error.performanceDetails?.counters,
-            processMemory: error.processMemory,
-          },
-        }
-      : {}),
     status: 'error',
     error: errorDetails(error),
   });
@@ -38,6 +31,7 @@ export function diagnosticReplayErrors(diagnostics) {
   return failures;
 }
 
+/** Capture success and scenario outcome are independent; retain all available evidence. */
 export function diagnosticReplayOutcome(result) {
   const { diagnostics, reactRenderActions, ...replay } = result;
   const outcome = { ...(diagnostics ?? { status: 'not-started' }), replay };

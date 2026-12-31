@@ -2,23 +2,33 @@ import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
 
 import { CanopyOperationError } from '../../runtime/errors';
 
+// Observes each worktree checkout's Git HEAD through one `worker.filesystem.watch`
+// `gitHead` stream and records branch changes through the host's writer. Paths
+// stay inside the host's ports; this module sees ids only.
+
 export interface BranchObserverWorktree {
   workspaceId: string;
   worktreeId: string;
 }
 
 export interface BranchCheckout extends BranchObserverWorktree {
+  /** The repository of a multi-repo worktree; absent for single-repo. */
   repoId?: string;
+  /** The `worker.filesystem.watch` root that serves this checkout. */
   fileRootId: string;
+  /** The branch last recorded for it; null when it keeps none of its own. */
   persistedBranchName: string | null;
 }
 
 export interface BranchCheckoutListing<Checkout extends BranchCheckout> {
   checkouts: readonly Checkout[];
+  /** Worktrees still being created: git-ready starts their watches. */
   pendingWorktrees: readonly BranchObserverWorktree[];
+  /** Workspaces that failed to load keep the watches they have. */
   preservedWorkspaceIds: ReadonlySet<string>;
 }
 
+/** A worktree whose checkout just became ready. */
 export interface BranchReadyWorktree extends BranchObserverWorktree {
   workspaceKind: 'single-repo' | 'multi-repo';
   branchName: string;
@@ -34,7 +44,9 @@ export interface GitHeadWatchHandle {
 }
 
 export interface GitHeadWatchListener {
+  /** A HEAD notification or an `overflow`: reread the branch. */
   onChange(): void;
+  /** The stream ended without `close()`; `null` for a clean end. */
   onEnd(error: CanopyErrorPayload | null): void;
 }
 
@@ -45,11 +57,18 @@ export interface BranchObserverLog {
 }
 
 export interface BranchObserverPorts<Checkout extends BranchCheckout> {
+  /** Persisted membership, read through the worktree list projection. */
   listCheckouts(): Promise<BranchCheckoutListing<Checkout>>;
   listReadyWorktreeCheckouts(target: BranchReadyWorktree): Promise<Checkout[]>;
+  /** HEAD's branch when a watch starts; Git reports a detached HEAD as `HEAD`. */
   readStartBranch(checkout: Checkout): Promise<string | null>;
   readBranch(checkout: Checkout): Promise<string | null>;
+  /** The host's writer (`internal.worktree.git.observe`) and push. */
   record(observation: BranchObservation): Promise<void>;
+  /**
+   * Opens one `gitHead` stream. Resolves once its native handle is attached;
+   * rejects with a `CanopyOperationError` when the stream ends first.
+   */
   watchHead(
     checkout: Checkout,
     listener: GitHeadWatchListener,
@@ -58,10 +77,15 @@ export interface BranchObserverPorts<Checkout extends BranchCheckout> {
 }
 
 export interface BranchObserverOptions {
+  /** Coalesces a HEAD rewrite's notifications before rereading. */
   refreshDelayMs?: number;
+  /** Coalesces lifecycle signals before rereading membership. */
   syncDebounceMs?: number;
+  /** Rereads a checkout whose watch cannot attach. */
   pollIntervalMs?: number;
+  /** Retries the watch of a polled checkout. */
   watchRetryMs?: number;
+  /** First reopen delay after a stream ends; doubles while reopens fail. */
   reopenDelayMs?: number;
 }
 
@@ -71,16 +95,22 @@ export interface BranchObserverSnapshot {
 }
 
 export interface BranchObserver {
+  /** Rereads persisted membership, starting and retiring watches. */
   sync(): Promise<void>;
+  /** A debounced `sync()` for lifecycle signals. */
   requestSync(): void;
+  /** Starts a ready worktree's watches without retiring others. */
   ensureWorktree(target: BranchReadyWorktree): Promise<void>;
+  /** Another writer recorded this branch; its HEAD event is then a no-op. */
   noteRecorded(observation: BranchObservation): void;
+  /** Closes every stream; later calls may start again. */
   stop(): void;
   snapshot(): BranchObserverSnapshot;
 }
 
 export const BRANCH_OBSERVER_REFRESH_DELAY_MS = 100;
 export const BRANCH_OBSERVER_SYNC_DEBOUNCE_MS = 250;
+// CAN-3190's bounded poll and native retry for worktree observers.
 export const BRANCH_OBSERVER_POLL_INTERVAL_MS = 2_000;
 export const BRANCH_OBSERVER_WATCH_RETRY_MS = 30_000;
 export const BRANCH_OBSERVER_REOPEN_DELAY_MS = 100;
@@ -93,7 +123,9 @@ interface Entry<Checkout extends BranchCheckout> {
   state: 'starting' | 'active' | 'disposed';
   branchName: string | null;
   watch: GitHeadWatchHandle | null;
+  /** Bumped per open and on dispose, so a replaced stream's end is ignored. */
   watchToken: number;
+  /** The stream ended before the start registered this entry. */
   endedWhileStarting: boolean;
   refreshTimer: Timer | null;
   refreshInFlight: Promise<void> | null;
@@ -120,6 +152,7 @@ function worktreeKey(ref: BranchObserverWorktree): string {
   return `${ref.workspaceId}/${ref.worktreeId}`;
 }
 
+/** Git reports a detached HEAD as the literal `HEAD`, which names no branch. */
 function isBranchName(branchName: string | null): branchName is string {
   return branchName !== null && branchName !== '' && branchName !== 'HEAD';
 }
@@ -128,6 +161,11 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * A watch that cannot attach because of the native watcher (an `internal`
+ * attach failure, such as a watch or open-file limit) is polled. A missing or
+ * non-Git root, or a runtime that stopped accepting, waits for the next sync.
+ */
 function pollsAfterFailure(error: unknown): boolean {
   if (!(error instanceof CanopyOperationError)) return false;
   return (
@@ -171,6 +209,7 @@ export function createBranchObserver<Checkout extends BranchCheckout>(
     entry.retryTimer = null;
   };
 
+  /** Closes the stream; its HEAD handle stays dormant in the registry. */
   const dispose = (entry: Entry<Checkout>): void => {
     entry.state = 'disposed';
     entry.watchToken += 1;
@@ -179,7 +218,9 @@ export function createBranchObserver<Checkout extends BranchCheckout>(
     entry.watch = null;
     try {
       watch?.close();
-    } catch {}
+    } catch {
+      // The stream may already have ended.
+    }
     if (entries.get(entry.key) === entry) entries.delete(entry.key);
   };
 
@@ -202,6 +243,7 @@ export function createBranchObserver<Checkout extends BranchCheckout>(
 
   const refresh = (entry: Entry<Checkout>): Promise<void> => {
     if (entry.state === 'starting') {
+      // The start rereads once it registers the entry.
       entry.refreshQueued = true;
       return Promise.resolve();
     }
@@ -245,8 +287,10 @@ export function createBranchObserver<Checkout extends BranchCheckout>(
     entry.retryTimer = null;
   };
 
+  /** Opens this entry's stream; a stream that loses the race is closed. */
   const attach = async (entry: Entry<Checkout>): Promise<void> => {
     const token = ++entry.watchToken;
+    // The end frame can arrive before `watchHead` resolves.
     const opened: { attached: boolean; end?: CanopyErrorPayload | null } = {
       attached: false,
     };
@@ -278,6 +322,7 @@ export function createBranchObserver<Checkout extends BranchCheckout>(
     entry.watch = watch;
   };
 
+  /** Polls until a watch retry attaches; idempotent while polling. */
   function startPolling(entry: Entry<Checkout>, error: unknown): void {
     if (!current(entry)) return;
     if (!entry.pollTimer) {
@@ -305,6 +350,7 @@ export function createBranchObserver<Checkout extends BranchCheckout>(
     entry.retryTimer = timer;
   }
 
+  /** Reopens the stream and rereads HEAD for what it missed meanwhile. */
   function reopen(entry: Entry<Checkout>): void {
     attach(entry).then(
       () => {
@@ -344,6 +390,7 @@ export function createBranchObserver<Checkout extends BranchCheckout>(
       error: error?.kind ?? null,
     });
     const delayMs = entry.reopenDelayMs;
+    // An end without a HEAD notification since the last one backs off.
     entry.reopenDelayMs = Math.min(delayMs * 2, watchRetryMs);
     if (entry.reopenTimer) clearTimeout(entry.reopenTimer);
     entry.reopenTimer = setTimeout(() => {
@@ -353,6 +400,11 @@ export function createBranchObserver<Checkout extends BranchCheckout>(
     entry.reopenTimer.unref?.();
   }
 
+  /**
+   * Starts one checkout's watch and catches up on a branch change it missed:
+   * a rename made while nothing watched it is recorded now. Returns whether
+   * an entry was installed.
+   */
   const start = async (
     checkout: Checkout,
     isStale: () => boolean,
@@ -374,6 +426,8 @@ export function createBranchObserver<Checkout extends BranchCheckout>(
       pollTimer: null,
       retryTimer: null,
     };
+    // Attached before HEAD is read, so a rewrite during the read still
+    // notifies.
     let attachFailure: { error: unknown } | null = null;
     try {
       await attach(entry);
@@ -394,6 +448,9 @@ export function createBranchObserver<Checkout extends BranchCheckout>(
       dispose(entry);
       return false;
     }
+    // Seed with the recorded branch so a checkout that moved while unwatched
+    // is compared with what was recorded, not with what HEAD holds now. A
+    // detached HEAD or a failed read has nothing to catch up on.
     entry.branchName = isBranchName(branchName)
       ? (checkout.persistedBranchName ?? branchName)
       : branchName;
@@ -414,6 +471,7 @@ export function createBranchObserver<Checkout extends BranchCheckout>(
 
   type StartResult = 'started' | 'present' | 'stale';
 
+  /** One start per key: a caller that finds a start in flight waits for it. */
   const startOnce = async (
     checkout: Checkout,
     isStale: () => boolean,
@@ -423,6 +481,7 @@ export function createBranchObserver<Checkout extends BranchCheckout>(
       if (entries.has(key)) return 'present';
       const pending = pendingStarts.get(key);
       if (!pending) break;
+      // A start from a superseded sync may install nothing, so check again.
       await pending.catch(() => false);
     }
     if (isStale()) return 'stale';
@@ -442,6 +501,7 @@ export function createBranchObserver<Checkout extends BranchCheckout>(
     try {
       listing = await ports.listCheckouts();
     } catch (error) {
+      // Without a membership read every watch stays as it is.
       log.warn('Worktree branch watchers not synced', {
         error: describeError(error),
       });
@@ -468,6 +528,7 @@ export function createBranchObserver<Checkout extends BranchCheckout>(
       if (
         !nextKeys.has(key) &&
         !listing.preservedWorkspaceIds.has(entry.checkout.workspaceId) &&
+        // A listing read before git-ready keeps the watch git-ready started.
         !pendingWorktreeKeys.has(worktreeKey(entry.checkout))
       ) {
         dispose(entry);

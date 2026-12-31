@@ -3,8 +3,21 @@ import type {
   AppAdvisorJson,
 } from '@canopy/desktop-shared/types';
 
+/**
+ * CAN-8148: the `pipeline.save` command reaches the open workflow editor as
+ * this event and waits for what its save did, so the agent that asked is
+ * told the editor's own outcome instead of "sent".
+ */
 export const PIPELINE_SAVE_COMMAND_EVENT = 'canopy:pipeline-save-active';
 
+/**
+ * How long the command waits for the editor's save. A save that needs the
+ * person's confirmation answers as soon as the dialog opens, so this bounds
+ * only the writes themselves (the definition, a shared workflow's upload and
+ * its "Send as" choices), which take well under a second locally. It stays
+ * below the 30-second deadline of the interface tool that carries the
+ * command, so the editor, not the transport, reports an unfinished save.
+ */
 export const PIPELINE_SAVE_COMMAND_BOUND_MS = 20_000;
 
 export type PipelineSaveCommandOutcome =
@@ -17,6 +30,13 @@ export type PipelineSaveCommandOutcome =
   | { readonly status: 'refused'; readonly reason: string }
   | { readonly status: 'awaiting_confirmation' };
 
+/**
+ * What a host's save for the command came to. `changes` says whether it
+ * wrote anything, such as the Workflow page's "Send as" choices when the
+ * definition itself was clean; without it the command counts the editor's
+ * own unsaved changes. `definitionSaved` marks a failure after that save
+ * stored the workflow definition, so the command does not say nothing saved.
+ */
 export type PipelineHostSaveResult =
   | { readonly ok: true; readonly changes?: boolean }
   | {
@@ -25,9 +45,13 @@ export type PipelineHostSaveResult =
       readonly definitionSaved?: true;
     };
 
+/**
+ * The command an editor claims with `preventDefault`. Only its first report
+ * answers it, and only within the bound; anything the save does later shows
+ * in the editor alone, never as an answer to another request.
+ */
 export class PipelineSaveCommandEvent extends Event {
   constructor(
-    readonly requestId: string,
     private readonly onOutcome: (outcome: PipelineSaveCommandOutcome) => void,
   ) {
     super(PIPELINE_SAVE_COMMAND_EVENT, { cancelable: true });
@@ -44,6 +68,8 @@ export interface PipelineSaveCommandResult {
   readonly error?: AppAdvisorActionError;
 }
 
+// The command's save writes the definition and its "Send as" choices only
+// (CAN-7186), so it never claims a schedule edit on the page was saved.
 const NO_SCHEDULE_EDITS = 'This save never writes schedule edits.';
 
 const CHECK_THE_EDITOR =
@@ -103,8 +129,12 @@ function resultFor(
   }
 }
 
+/**
+ * Hands the command to the open editor and resolves with what its save did:
+ * saved, refused with the editor's reason, waiting for the person, no open
+ * workflow (nothing sent), or not known within the bound.
+ */
 export function requestOpenPipelineSave(
-  requestId: string,
   boundMs: number = PIPELINE_SAVE_COMMAND_BOUND_MS,
 ): Promise<PipelineSaveCommandResult> {
   return new Promise((resolve) => {
@@ -116,9 +146,10 @@ export function requestOpenPipelineSave(
       if (bound.timer !== undefined) clearTimeout(bound.timer);
       resolve(result);
     };
-    const command = new PipelineSaveCommandEvent(requestId, (outcome) => {
+    const command = new PipelineSaveCommandEvent((outcome) => {
       settle(resultFor(outcome));
     });
+    // No editor claimed it: nothing was sent to save.
     if (window.dispatchEvent(command)) {
       settle({
         ok: false,

@@ -18,6 +18,11 @@ type RecoveryStore = Pick<
   'createTab' | 'saveTabDraft' | 'worktreeChats'
 >;
 
+/**
+ * Whether this computer can start the new chat: it writes the summary and
+ * owns the chats. Another computer's chat and a cloud chat refuse handoff
+ * summaries, so their notice keeps only the copy.
+ */
 export function canStartChatFromSummary(target: {
   readonly projectId: string;
 }): boolean {
@@ -26,6 +31,7 @@ export function canStartChatFromSummary(target: {
   );
 }
 
+/** A chat's summary request, as every mounted notice for it shows it. */
 export interface StartChatFromSummaryState {
   readonly starting: boolean;
   readonly error: string | null;
@@ -33,6 +39,8 @@ export interface StartChatFromSummaryState {
 
 const IDLE: StartChatFromSummaryState = { starting: false, error: null };
 
+// Module-level so a notice that remounts mid-request still sees the request
+// and its outcome.
 const summaryStates = new Map<string, StartChatFromSummaryState>();
 const listeners = new Set<() => void>();
 
@@ -59,6 +67,20 @@ export function readStartChatFromSummary(
   return summaryStates.get(chatId) ?? IDLE;
 }
 
+/**
+ * Recovery for a chat whose history passed a model gateway's size limit
+ * (CAN-10317). Every retry would resend the same history, so this opens a new
+ * chat whose draft is a summary of the old one, for the user to review and
+ * send. The source chat is left as it is.
+ *
+ * The summary input is the chat's text alone: no images, file bodies or tool
+ * output, and at most its most recent 24,000 characters. Main rebuilds it from
+ * the stored transcript the same way. So the summary request can't pass the
+ * limit the chat did.
+ *
+ * At most one request runs per chat. A failure is kept as the chat's `error`
+ * until the next attempt, and is rethrown for the caller to report.
+ */
 export async function startChatFromSummary(
   getState: () => RecoveryStore,
   target: OversizedChatTarget,

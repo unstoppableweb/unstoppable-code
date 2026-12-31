@@ -1,5 +1,4 @@
 import { AgentModelSelectionError } from '@canopy/execution-engine/lib/agent-model-selection';
-import { PipelineCreditsRefusalError } from '@canopy/execution-engine/pipelines/credits-refusal';
 import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import * as path from 'node:path';
@@ -7,13 +6,11 @@ import type { PipelineOwnerSettlement } from '@canopy/core-runtime/node/pipeline
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   WorkerPipelineOwnerResultSchema,
-  WorkerPipelineOwnerValuesSchema,
   canopyJsonValueSchemaWithin,
   isWorkerPipelineOwnerAction,
   WORKER_PIPELINE_OWNER_TOOL_JSON_MAX_BYTES,
   WORKER_PIPELINE_OWNER_LEDGER_JSON_MAX_BYTES,
   WORKER_PIPELINE_OWNER_AGENT_ACTION_NOT_SENT_TEXT,
-  WORKER_PIPELINE_ERROR_MAX_LENGTH,
   LedgerErrorDetailsSchema,
   type CanopyJsonValue,
   type WorkerPipelineHostRequest,
@@ -25,6 +22,10 @@ import {
   parsePermissionPreset,
   type PermissionPreset,
 } from '@canopy/execution-engine/builtin-actions/agent-prompt/logic';
+import {
+  isDynamicToolCallParams,
+  type CodexHostToolPolicy,
+} from '@canopy/execution-engine/node/codex-runtime/thread-handle';
 import {
   pipelineLedgerAttemptOutcome,
   resolvePipelineLedgerTarget,
@@ -49,42 +50,21 @@ import {
 } from '../plugins/plugin-resolver';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
-  DisplacedClaudeLaunchRefusedError,
-  type DisplacedClaudeStepLaunch,
-} from '@canopy/execution-engine/node/lib/displaced-claude-launch';
-import { readLaunchSecretValues } from '@canopy/execution-engine/node/pipelines/executor/launch-secrets';
-import {
-  effectiveClaudeConfigDir,
-  withEntryHooksDecided,
-} from '@canopy/execution-engine/node/plugins/claude-mod-admission';
-import {
   PipelineOwnerMcpCredentials,
   type PipelineOwnerMcpDeps,
 } from './pipeline-owner-mcp';
 import { daemonPipelineOwnerGeneration } from './daemon-pipeline-owner';
-import {
-  AgentStepGitHubPatUnavailableError,
-  readGitHubPatEnvironmentForAgentStep,
-} from './agent-step-github-pat';
 import { answerBotModeStep } from './bot-mode-step-port';
-import { PipelineOwnerCodexPlugins } from './pipeline-owner-codex-plugins';
-import { PipelineOwnerChildren } from './pipeline-owner-children';
-import { fireNestedDaemonCommitHook } from './daemon-pipeline-commit-hooks';
-import {
-  PipelineOwnerTurns,
-  type PipelineOwnerTurnSource,
-  type PipelineOwnerTurnStart,
-} from './pipeline-owner-turns';
-import { getGlobalExecutionWorkspaceDir } from '@canopy/execution-engine/node/pipelines/executor';
 import {
   createDesktopPipelineLedgerPort,
   isPipelineLedgerAttemptOpen,
   openPipelineAgentActionsForAttempt,
+  openPipelineLedgerCodexTools,
   operatePipelineLedgerAttempt,
   type PipelineAgentActionTools,
+  type PipelineLedgerCodexTools,
 } from './pipeline-ledger';
 import {
-  checkDesktopPipelineNativeGatewayRoute,
   isDesktopPipelineModelBlocked,
   isDesktopPipelineOrgPolicyActive,
   recordDesktopPipelineModelPolicyRefusal,
@@ -93,23 +73,36 @@ import {
   resolveDesktopPipelineHarnessInvocation,
 } from './pipeline-model-invocation';
 
+/*
+ * Electron main's answers to pipeline owner requests (CAN-5095 D11, D12, D14):
+ * a daemon run's model step asks for its route, the organization model policy
+ * and its Agent Ledger tools while it runs. Each answer uses the run's own
+ * stored scope, never the request's, and the functions in-process runs use.
+ * Route URLs and Ledger route tokens return host-locally in the settlement's
+ * values; nothing here logs a value.
+ */
+
+/** The scope and folder Electron main started a daemon run with (CAN-5095 D14). */
 export interface PipelineOwnerRunScope {
   readonly projectId?: string;
   readonly worktreeId?: string;
   readonly executionContext?: ExecutionState['execution_context'];
+  /** The run's checkout root, or its working directory. */
   readonly folder: string;
+  /** The tracked plan the run started from, which its plan writes may revise (CAN-6327). */
   readonly planId?: string;
 }
 
+/** A daemon run Electron main admitted and follows (CAN-5095 D14). */
 export interface PipelineOwnerRun {
   readonly executionId: string;
+  /** The run's own scope, read on every request; never the request's. */
   scope(): PipelineOwnerRunScope;
+  /** The run's redeemed secret values, for Ledger masking. Memory only. */
   readonly secretValues: readonly string[];
-  readonly claudeWorkerStrictMcp?: boolean;
-  readonly executionsDir?: string;
-  readonly appTurns?: PipelineOwnerTurnSource;
 }
 
+/** Redacted failure for an owner request (no detail, no value). */
 export function pipelineOwnerFailure(
   message: string,
 ): WorkerPipelineHostResult {
@@ -121,8 +114,6 @@ const RUN_ENDED = 'This workflow run has ended.';
 const UNANSWERED = 'The app could not answer this workflow step.';
 const FOREIGN_ROUTE = 'This route session belongs to another workflow run.';
 const FOREIGN_PLAN = 'This plan belongs to another workflow run.';
-const FOREIGN_LAUNCH = 'This Claude launch belongs to another workflow step.';
-const OUTSIDE_RUN = 'This step folder is outside the workflow run.';
 
 const toolJson = canopyJsonValueSchemaWithin(
   WORKER_PIPELINE_OWNER_TOOL_JSON_MAX_BYTES,
@@ -132,15 +123,21 @@ const ledgerJson = canopyJsonValueSchemaWithin(
   WORKER_PIPELINE_OWNER_LEDGER_JSON_MAX_BYTES,
 );
 
+/** One module-level port, so Codex tool lookups find its attempts. */
 const desktopLedgerPort = createDesktopPipelineLedgerPort();
 
 interface OpenAttempt {
   readonly attempt: PipelineLedgerAttempt;
-  readonly childExecutionId: string | null;
   readonly physicalJobId: string;
   readonly stepId: string;
 }
 
+interface OpenCodexTools {
+  readonly tools: PipelineLedgerCodexTools;
+  readonly policies: Map<string, CodexHostToolPolicy>;
+}
+
+/** An attempt's agent action tools a daemon step holds by `toolsKey` (CAN-7742). */
 interface OpenAgentActions {
   readonly attemptKey: string;
   readonly tools: PipelineAgentActionTools;
@@ -151,18 +148,7 @@ interface OpenAgentActions {
   }[];
 }
 
-interface AdmittedDisplacedLaunch extends Pick<
-  DisplacedClaudeStepLaunch,
-  | 'home'
-  | 'admissionSessionId'
-  | 'readLaunchSecretEnv'
-  | 'terminalSecretValues'
-  | 'openAgentActionTools'
-> {
-  readonly cwd: string;
-  readonly claudeConfigDir: string;
-}
-
+/** An agent action call refused before it ran: nothing was posted. */
 const AGENT_ACTION_NOT_SENT: WorkerPipelineOwnerResult = {
   kind: 'agentActions.call',
   text: WORKER_PIPELINE_OWNER_AGENT_ACTION_NOT_SENT_TEXT,
@@ -184,6 +170,7 @@ function failed(message: string): PipelineOwnerSettlement {
   return { result: pipelineOwnerFailure(message) };
 }
 
+/** Host-local values with only the members that are present. */
 function ownerValues(
   requestId: string,
   env: Record<string, string> | undefined,
@@ -217,6 +204,10 @@ function isJsonRecord(
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Whether `cwd` lies at or under the run's folder, both resolved. A missing
+ * path refuses.
+ */
 async function insideRunFolder(
   cwd: string,
   run: PipelineOwnerRunScope,
@@ -233,14 +224,21 @@ async function insideRunFolder(
   }
 }
 
+/**
+ * Whether a step may have its Mods read from `dir`: a folder in the run, or
+ * the user's own Claude config folder, which an in-process step reads too.
+ */
 async function isRunClaudeConfigDir(
   dir: string,
   run: PipelineOwnerRunScope,
 ): Promise<boolean> {
+  // Main's own default, from its own environment and home; never the request's.
+  // Without user variables, as a workflow step's child env is built.
   const own = resolveClaudeModConfigDirectory({
     cwd: run.folder,
     environment: false,
   });
+  // Canonical, so a folder not created yet still counts as in the run.
   const [requested, root, canonicalOwn] = await Promise.all([
     canonicalPath(dir),
     canonicalPath(run.folder),
@@ -253,6 +251,10 @@ async function isRunClaudeConfigDir(
   );
 }
 
+/**
+ * `target` with every symlink resolved; a missing tail keeps its names under
+ * its nearest existing ancestor, so a link or `..` cannot stand in for it.
+ */
 async function canonicalPath(target: string): Promise<string> {
   const absolute = path.resolve(target);
   try {
@@ -272,22 +274,17 @@ const DESKTOP_MCP_DEPS: PipelineOwnerMcpDeps = {
   resolve: resolvePluginMcpOAuthRoute,
 };
 
+/** One daemon run's owner-held resources: routes, Ledger attempts, Codex tool sessions, MCP credentials. */
 export class PipelineOwnerRunContext {
   private readonly routes = new Set<string>();
   private readonly mcp: PipelineOwnerMcpCredentials;
   private readonly attempts = new Map<string, OpenAttempt>();
-  private readonly codexPlugins: PipelineOwnerCodexPlugins;
+  private readonly codexTools = new Map<string, OpenCodexTools>();
+  /** Agent action tools by `toolsKey`, and each attempt's key (CAN-7742). */
   private readonly agentActions = new Map<string, OpenAgentActions>();
   private readonly agentActionsByAttempt = new Map<string, string>();
-  private readonly displacedLaunches = new Map<
-    string,
-    AdmittedDisplacedLaunch
-  >();
-  private readonly displacedRoutes = new Map<string, () => void>();
-  private readonly launchSecretValues = new Set<string>();
+  /** The tracked plans this run kept (CAN-6327), which its writes may revise. */
   private readonly plans = new Set<string>();
-  private readonly children: PipelineOwnerChildren;
-  private readonly turns: PipelineOwnerTurns | undefined;
   private readonly inFlight = new Set<Promise<PipelineOwnerSettlement>>();
   private readonly ended = new AbortController();
   private closed = false;
@@ -298,17 +295,11 @@ export class PipelineOwnerRunContext {
     private readonly planWriter: ExecutionPlanPersistenceHooks = pipelineOwnerPlanWriter(
       run.executionId,
     ),
-    children: PipelineOwnerChildren = new PipelineOwnerChildren(
-      run.executionId,
-    ),
   ) {
-    this.children = children;
     this.mcp = new PipelineOwnerMcpCredentials(mcpDeps);
-    this.codexPlugins = new PipelineOwnerCodexPlugins(run);
-    this.turns =
-      run.appTurns && new PipelineOwnerTurns(run.executionId, run.appTurns);
   }
 
+  /** Settle one owner request for this run. Never throws: failures settle redacted. */
   async apply(
     request: WorkerPipelineHostRequest,
     signal: AbortSignal,
@@ -319,11 +310,7 @@ export class PipelineOwnerRunContext {
     )
       return failed(NOT_THIS_RUN);
     if (this.closed) return failed(RUN_ENDED);
-    if (
-      request.childExecutionId !== null &&
-      !this.children.has(request.childExecutionId)
-    )
-      return failed(NOT_THIS_RUN);
+    // close() waits for this request, so whatever it creates is released.
     const settling = this.settle(
       request,
       AbortSignal.any([signal, this.ended.signal]),
@@ -336,15 +323,6 @@ export class PipelineOwnerRunContext {
       if (this.closed) return failed(RUN_ENDED);
       if (error instanceof AgentModelSelectionError)
         return failed(error.message);
-      if (error instanceof PipelineCreditsRefusalError)
-        return {
-          result: {
-            status: 'failure',
-            failureReason: 'no_credits',
-            message: error.message,
-            outputs: { billing_owner: error.creditsRefusal.billing_owner },
-          },
-        };
       logMainProcessWarn('Pipeline owner request failed', {
         action: request.request.action,
         executionId: request.executionId,
@@ -355,16 +333,16 @@ export class PipelineOwnerRunContext {
     }
   }
 
+  /**
+   * The route session a request routes under, recorded before routing
+   * creates it so close() releases it: the step's own, or one this run
+   * mints when the step names none. A session of another run is refused:
+   * releasing it would end that run's routes.
+   */
   private ownRoute(routeSessionId: string | undefined): string | undefined {
-    const session =
-      routeSessionId ??
-      `pipeline:${this.run.executionId}:owner:${randomUUID()}`;
-    const named = /^pipeline:([^:]+):/.exec(session)?.[1];
-    if (
-      named === undefined ||
-      (named !== this.run.executionId && !this.children.has(named))
-    )
-      return undefined;
+    const prefix = `pipeline:${this.run.executionId}:`;
+    const session = routeSessionId ?? `${prefix}owner:${randomUUID()}`;
+    if (!session.startsWith(prefix)) return undefined;
     this.routes.add(session);
     return session;
   }
@@ -373,8 +351,7 @@ export class PipelineOwnerRunContext {
     request: WorkerPipelineHostRequest,
     signal: AbortSignal,
   ): Promise<PipelineOwnerSettlement> {
-    const state =
-      this.children.scopeOf(request.childExecutionId) ?? this.run.scope();
+    const state = this.run.scope();
     const { projectId, worktreeId, executionContext } = state;
     const scope = {
       ...(projectId !== undefined ? { projectId } : {}),
@@ -387,7 +364,6 @@ export class PipelineOwnerRunContext {
       ...(executionContext !== undefined ? { executionContext } : {}),
       signal,
     };
-    const executionId = request.childExecutionId ?? this.run.executionId;
     const action = request.request;
     switch (action.action) {
       case 'owner.model.invocation': {
@@ -413,6 +389,7 @@ export class PipelineOwnerRunContext {
             ...routingScope,
           },
         );
+        // Ollama answers with its local server's route (CAN-5831).
         if (invocation.harness !== 'claude' && invocation.harness !== 'codex')
           return failed('This model does not run in the background service.');
         return settled(
@@ -481,7 +458,7 @@ export class PipelineOwnerRunContext {
         );
       }
       case 'owner.model.release': {
-        this.codexPlugins.release(action.routeSessionId);
+        // A peer cannot release a route this run did not issue.
         if (this.routes.delete(action.routeSessionId))
           getCodexGatewayProxyService().unregisterRoutesForSession(
             action.routeSessionId,
@@ -501,56 +478,9 @@ export class PipelineOwnerRunContext {
           );
         }
       }
-      case 'owner.model.gatewayRoute': {
-        const route = await checkDesktopPipelineNativeGatewayRoute(
-          action.modelId,
-          scope,
-        );
-        return settled({
-          kind: 'model.gatewayRoute',
-          refusal: route.ok ? null : route.message,
-        });
-      }
-      case 'owner.turn.preflight': {
-        if (this.turns === undefined) return failed(NOT_THIS_RUN);
-        return settled({
-          kind: 'turn.preflight',
-          refusal: await this.turns.preflight(signal),
-        });
-      }
-      case 'owner.turn.start': {
-        if (this.turns === undefined || request.childExecutionId !== null)
-          return failed(NOT_THIS_RUN);
-        const refusal = await this.turns.start(
-          action,
-          {
-            jobId: request.jobId,
-            stepId: request.stepId,
-            attempt: request.attempt,
-          },
-          scope,
-          () => this.turnRefusal(action, request, state),
-        );
-        return settled({ kind: 'turn.start', refusal });
-      }
-      case 'owner.turn.read': {
-        if (this.turns === undefined) return failed(NOT_THIS_RUN);
-        const piece = await this.turns.read(
-          action.turnId,
-          action.offset,
-          signal,
-        );
-        return 'refusal' in piece
-          ? failed(piece.refusal)
-          : settled({ kind: 'turn.read', ...piece });
-      }
-      case 'owner.turn.stop': {
-        this.turns?.stop(action.turnId);
-        return settled({ kind: 'turn.stop' });
-      }
       case 'owner.model.policyRefusal': {
         recordDesktopPipelineModelPolicyRefusal({
-          executionId,
+          executionId: this.run.executionId,
           jobId: request.jobId,
           stepId: request.stepId,
           ...(projectId !== undefined ? { projectId } : {}),
@@ -571,7 +501,7 @@ export class PipelineOwnerRunContext {
         if (permissionPreset === undefined)
           return failed("This step's permission preset is not valid.");
         const attempt = await desktopLedgerPort.openAttempt({
-          executionId,
+          executionId: this.run.executionId,
           ...(action.pipelineId !== undefined
             ? { pipelineId: action.pipelineId }
             : {}),
@@ -604,13 +534,11 @@ export class PipelineOwnerRunContext {
             : {}),
           permissionPreset,
           secretValues: this.run.secretValues,
-          launchSecrets: { values: this.launchSecretValues, unread: false },
         });
         if (attempt === null)
           return settled({ kind: 'ledger.open', attempt: null });
         this.attempts.set(attempt.attemptKey, {
           attempt,
-          childExecutionId: request.childExecutionId,
           physicalJobId: action.physicalJobId,
           stepId: action.stepId,
         });
@@ -623,12 +551,40 @@ export class PipelineOwnerRunContext {
           },
         });
       }
+      case 'owner.ledger.subprocessTools': {
+        const open = this.attempts.get(action.attemptKey);
+        if (open === undefined)
+          return failed('This Ledger attempt is not open.');
+        // The app is a local owner: its host always sends the step's folder.
+        if (
+          action.cwd === undefined ||
+          !(await insideRunFolder(action.cwd, state))
+        )
+          return failed('This step folder is outside the workflow run.');
+        const tools = await open.attempt.openSubprocessTools(action.cwd);
+        const mcpServers = toolJson.safeParse(tools.mcpServers).data;
+        if (mcpServers === undefined || !isJsonRecord(mcpServers))
+          return failed(UNANSWERED);
+        return settled(
+          { kind: 'ledger.subprocessTools' },
+          {
+            requestId: request.requestId,
+            ledgerSubprocessTools: {
+              mcpServers,
+              allowedTools: [...tools.allowedTools],
+              secretValues: [...tools.secretValues],
+            },
+          },
+        );
+      }
       case 'owner.ledger.close': {
         const open = this.attempts.get(action.attemptKey);
         if (open !== undefined) {
           this.attempts.delete(action.attemptKey);
           open.attempt.close(action.outcome);
         }
+        // The attempt's agent action tools end with it; a later call is
+        // refused before it runs.
         this.releaseAgentActions(action.attemptKey);
         return settled({ kind: 'ledger.close' });
       }
@@ -646,6 +602,8 @@ export class PipelineOwnerRunContext {
             kind: 'agentActions.open',
             tools: { toolsKey: existing, definitions: [...held.definitions] },
           });
+        // Only a `dangerous_all` Claude or Codex step in a real project gets
+        // them; the execution, project and worktree are the attempt's own.
         const tools = openPipelineAgentActionsForAttempt(
           action.attemptKey,
           cwd,
@@ -686,6 +644,8 @@ export class PipelineOwnerRunContext {
           return settled(AGENT_ACTION_NOT_SENT);
         if (!(await open.tools.authorize(action.key, action.invocationId)))
           return settled(AGENT_ACTION_NOT_SENT);
+        // Runs with the attempt's own scope; nothing the daemon or the
+        // arguments name is used as scope.
         const result = await open.tools.execute(action.key, action.arguments, {
           toolUseId: action.invocationId,
           signal,
@@ -733,178 +693,107 @@ export class PipelineOwnerRunContext {
           });
         }
       }
+      case 'owner.ledger.codexTools': {
+        if (!this.attempts.has(action.attemptKey))
+          return failed('This Ledger attempt is not open.');
+        if (
+          action.cwd === undefined ||
+          !(await insideRunFolder(action.cwd, state))
+        )
+          return failed('This step folder is outside the workflow run.');
+        const tools = openPipelineLedgerCodexTools(
+          action.attemptKey,
+          action.cwd,
+        );
+        if (tools === undefined)
+          return settled({ kind: 'ledger.codexTools', tools: null });
+        const specs: CanopyJsonValue[] = [];
+        for (const spec of tools.specs) {
+          const json = toolSpecJson.safeParse(spec).data;
+          if (json === undefined) {
+            tools.dispose();
+            return failed(UNANSWERED);
+          }
+          specs.push(json);
+        }
+        const toolsKey = randomUUID();
+        this.codexTools.set(toolsKey, { tools, policies: new Map() });
+        return settled({
+          kind: 'ledger.codexTools',
+          tools: {
+            toolsKey,
+            instructions: tools.instructions,
+            specs,
+            allowedTools: tools.specs.map(({ name }) => ({
+              namespace: null,
+              tool: name,
+            })),
+          },
+        });
+      }
+      case 'owner.ledger.codexToolAuthorize': {
+        const policy = this.codexPolicy(action.toolsKey, action.threadId);
+        if (policy === undefined || !isDynamicToolCallParams(action.call))
+          return settled({
+            kind: 'ledger.codexToolAuthorize',
+            authorized: false,
+          });
+        const authorized = await policy.authorize(action.call, signal);
+        return settled({ kind: 'ledger.codexToolAuthorize', authorized });
+      }
+      case 'owner.ledger.codexToolExecute': {
+        const refused = settled({
+          kind: 'ledger.codexToolExecute',
+          response: { success: false, contentItems: [] },
+        });
+        const policy = this.codexPolicy(action.toolsKey, action.threadId);
+        if (policy === undefined || !isDynamicToolCallParams(action.call))
+          return refused;
+        const response = toolJson.safeParse(
+          await policy.execute(action.call, signal),
+        ).data;
+        if (response === undefined) return failed(UNANSWERED);
+        return settled({ kind: 'ledger.codexToolExecute', response });
+      }
+      case 'owner.ledger.codexToolsDispose': {
+        const open = this.codexTools.get(action.toolsKey);
+        if (open !== undefined) {
+          this.codexTools.delete(action.toolsKey);
+          open.tools.dispose();
+        }
+        return settled({ kind: 'ledger.codexToolsDispose' });
+      }
       case 'owner.claude.modAdmission': {
-        const displaced = this.isAdmittedDisplacedLaunch(action);
-        const namesDisplaced =
-          action.home !== undefined || action.sessionId !== undefined;
+        // The run's own folder bounds what is read, as for Ledger requests.
         if (
           !(await insideRunFolder(action.cwd, state)) ||
-          (!displaced &&
-            (namesDisplaced ||
-              (action.claudeConfigDir !== undefined &&
-                !(await isRunClaudeConfigDir(action.claudeConfigDir, state)))))
+          (action.claudeConfigDir !== undefined &&
+            !(await isRunClaudeConfigDir(action.claudeConfigDir, state)))
         )
-          return failed(OUTSIDE_RUN);
+          return failed('This step folder is outside the workflow run.');
         const context = await resolveClaudeModAdmissionContext({
           cwd: action.cwd,
           settingSources: action.settingSources,
           ...(action.claudeConfigDir !== undefined && {
             claudeConfigDir: action.claudeConfigDir,
           }),
-          ...(action.home !== undefined && { home: action.home }),
-          ...(action.sessionId !== undefined && {
-            sessionId: action.sessionId,
-          }),
         });
         const answer = WorkerPipelineOwnerResultSchema.safeParse(
           JSON.parse(
             JSON.stringify({
               kind: 'claude.modAdmission',
-              context: context ? withEntryHooksDecided(context) : null,
+              context: context ?? null,
             }),
           ),
         );
         return answer.success ? settled(answer.data) : failed(UNANSWERED);
       }
-      case 'owner.claude.displacedLaunch.admit': {
-        if (this.run.claudeWorkerStrictMcp !== true)
-          return settled({
-            kind: 'claude.displacedLaunch.admit',
-            outcome: { kind: 'refused', reason: 'host_gate_unavailable' },
-          });
-        if (!(await insideRunFolder(action.cwd, state)))
-          return failed(OUTSIDE_RUN);
-        let launch: DisplacedClaudeStepLaunch;
-        try {
-          launch = await (
-            await import('../integration/displaced-claude-launch-gate')
-          ).admitDisplacedClaudeLaunch(
-            {
-              site: action.site,
-              ...(projectId !== undefined ? { projectId } : {}),
-              ...(worktreeId !== undefined ? { worktreeId } : {}),
-              cwd: action.cwd,
-              fullAccess: action.fullAccess,
-              planMode: action.planMode,
-              inProcessToolGuard: false,
-              ...(action.sessionId !== undefined
-                ? { sessionId: action.sessionId }
-                : {}),
-              executionId: this.run.executionId,
-            },
-            readGitHubPatEnvironmentForAgentStep,
-          );
-        } catch (error) {
-          if (!(error instanceof DisplacedClaudeLaunchRefusedError))
-            throw error;
-          return settled({
-            kind: 'claude.displacedLaunch.admit',
-            outcome: { kind: 'refused', reason: error.reason },
-          });
-        }
-        const { hostPreferences } = launch;
-        const values = WorkerPipelineOwnerValuesSchema.safeParse({
-          requestId: request.requestId,
-          displacedLaunch: {
-            env: launch.env,
-            terminalSecretValues: [...launch.terminalSecretValues],
-            ...(hostPreferences.pipelinesGlobalInstructions !== undefined && {
-              pipelinesGlobalInstructions:
-                hostPreferences.pipelinesGlobalInstructions,
-            }),
-          },
-        });
-        if (!values.success) return failed(UNANSWERED);
-        const launchKey = randomUUID();
-        this.displacedLaunches.set(launchKey, {
-          home: launch.home,
-          admissionSessionId: launch.admissionSessionId,
-          readLaunchSecretEnv: launch.readLaunchSecretEnv,
-          terminalSecretValues: launch.terminalSecretValues,
-          openAgentActionTools: launch.openAgentActionTools,
-          cwd: action.cwd,
-          claudeConfigDir: effectiveClaudeConfigDir(
-            launch.claudeConfigDir,
-            action.cwd,
-            launch.home,
-          ),
-        });
-        return settled(
-          {
-            kind: 'claude.displacedLaunch.admit',
-            outcome: {
-              kind: 'admitted',
-              launchKey,
-              localMemoryEnabled: hostPreferences.localMemoryEnabled,
-              agentActions: launch.openAgentActionTools !== undefined,
-            },
-          },
-          values.data,
-        );
-      }
-      case 'owner.claude.displacedLaunch.secrets': {
-        const admitted = this.displacedLaunches.get(action.launchKey);
-        if (admitted === undefined) return failed(FOREIGN_LAUNCH);
-        try {
-          const { env, values } = await readLaunchSecretValues(admitted);
-          for (const value of values) this.launchSecretValues.add(value);
-          return settled(
-            { kind: 'claude.displacedLaunch.secrets' },
-            { requestId: request.requestId, env: { ...env } },
-          );
-        } catch (error) {
-          if (error instanceof AgentStepGitHubPatUnavailableError)
-            return failed(error.message);
-          throw error;
-        }
-      }
-      case 'owner.claude.displacedLaunch.openTools': {
-        const admitted = this.displacedLaunches.get(action.launchKey);
-        if (admitted?.openAgentActionTools === undefined)
-          return failed(FOREIGN_LAUNCH);
-        if (!(await insideRunFolder(action.cwd, state)))
-          return failed(OUTSIDE_RUN);
-        const route = await admitted.openAgentActionTools(action.cwd, () => [
-          ...this.run.secretValues,
-          ...this.launchSecretValues,
-        ]);
-        const mcpServers = toolJson.safeParse(route.mcpServers).data;
-        if (mcpServers === undefined || !isJsonRecord(mcpServers)) {
-          route.close();
-          return failed(UNANSWERED);
-        }
-        const toolsKey = randomUUID();
-        this.displacedRoutes.set(toolsKey, () => route.close());
-        return settled(
-          { kind: 'claude.displacedLaunch.openTools', toolsKey },
-          {
-            requestId: request.requestId,
-            ledgerSubprocessTools: {
-              mcpServers,
-              allowedTools: [...route.allowedTools],
-              secretValues: [...route.secretValues],
-            },
-          },
-        );
-      }
-      case 'owner.claude.displacedLaunch.closeTools': {
-        const close = this.displacedRoutes.get(action.toolsKey);
-        this.displacedRoutes.delete(action.toolsKey);
-        close?.();
-        return settled({ kind: 'claude.displacedLaunch.closeTools' });
-      }
       case 'owner.model.agentAlias': {
+        // The run's own workspace decides an inheriting Agent's base (CAN-5832).
         const resolution = await resolveDesktopPipelineAgentModelAlias(
           action.agentId,
-          action.projectId === undefined
-            ? scope
-            : {
-                projectId: action.projectId,
-                ...(executionContext !== undefined && { executionContext }),
-              },
+          scope,
         );
-        if (resolution && action.projectId === undefined)
-          this.turns?.noteAliasModel(resolution.base);
         const answer = WorkerPipelineOwnerResultSchema.safeParse(
           JSON.parse(
             JSON.stringify({ kind: 'model.agentAlias', alias: resolution }),
@@ -913,8 +802,10 @@ export class PipelineOwnerRunContext {
         return answer.success ? settled(answer.data) : failed(UNANSWERED);
       }
       case 'owner.plan.create': {
+        // A run outside a worktree keeps no tracked plan, as in process.
         if (projectId === undefined || worktreeId === undefined)
           return settled({ kind: 'plan.create', planId: null });
+        // A start-time create that lands after the run's end kept its plan.
         const kept = this.plans.values().next();
         if (action.initial === true && !kept.done)
           return settled({ kind: 'plan.create', planId: kept.value });
@@ -936,14 +827,15 @@ export class PipelineOwnerRunContext {
           (action.planId !== state.planId && !this.plans.has(action.planId))
         )
           return failed(FOREIGN_PLAN);
-        const approve = action.approve && action.content !== undefined;
+        // As the in-process upsert writes it: a link while the run runs, an
+        // approval with any changed content once it ends.
         await this.planWriter.updateTrackedPlan({
           projectId,
           worktreeId,
           planId: action.planId,
           linkedExecutionId: this.run.executionId,
           ...(action.content !== undefined && { content: action.content }),
-          ...(approve && {
+          ...(action.approve && {
             source: 'pipeline',
             reviewStatus: 'approved',
             approvedAt: new Date().toISOString(),
@@ -982,6 +874,9 @@ export class PipelineOwnerRunContext {
         return settled({ kind: 'mcp.rejected' });
       }
       case 'owner.codex.pluginRefs': {
+        // A daemon Codex step loads only what this app's own policy lets it,
+        // as Electron main's resolver applies it in process (CAN-6168): a
+        // skill whose context check fails fails the step here too.
         const selections = normalizePluginSelections(action.selections);
         const warnings: string[] = [];
         const refs = await resolveEffectivePluginSelectionRefs(
@@ -1005,76 +900,11 @@ export class PipelineOwnerRunContext {
         );
         return answer.success ? settled(answer.data) : failed(UNANSWERED);
       }
-      case 'owner.precommit.failure': {
-        const { executionsDir, executionId } = this.run;
-        if (
-          action.nested !== true ||
-          request.childExecutionId !== null ||
-          executionsDir === undefined ||
-          projectId === undefined ||
-          worktreeId === undefined
-        )
-          return settled({ kind: 'precommit.failure', recorded: false });
-        for (const { repoPath } of action.repositories)
-          if (
-            repoPath === undefined ||
-            !(await insideRunFolder(repoPath, state))
-          )
-            return failed('This step folder is outside the workflow run.');
-        const { getMainWindow } = await import('../lib/main-window-focus');
-        const recorded = await fireNestedDaemonCommitHook({
-          executionsDir,
-          executionId,
-          requestId: request.requestId,
-          scope: { projectId, worktreeId },
-          results: action.repositories.map((repository) => ({
-            ...repository,
-            status: 'failed',
-            failurePhase: 'commit',
-          })),
-          getWindow: getMainWindow,
-        });
-        return settled({ kind: 'precommit.failure', recorded });
-      }
-      case 'owner.codex.plugins': {
-        const routeSessionId = this.ownRoute(action.routeSessionId);
-        if (routeSessionId === undefined) return failed(FOREIGN_ROUTE);
-        try {
-          const { result, mcpServers } = await this.codexPlugins.open(
-            action,
-            routeSessionId,
-            {
-              executionId: request.childExecutionId ?? this.run.executionId,
-              ...(projectId !== undefined && { projectId }),
-              ...(worktreeId !== undefined && { worktreeId }),
-            },
-            signal,
-          );
-          const answer = WorkerPipelineOwnerResultSchema.safeParse(result);
-          const servers = toolJson.safeParse(
-            JSON.parse(JSON.stringify(mcpServers)),
-          ).data;
-          if (
-            !answer.success ||
-            servers === undefined ||
-            !isJsonRecord(servers)
-          ) {
-            this.codexPlugins.release(routeSessionId);
-            return failed(UNANSWERED);
-          }
-          return settled(answer.data, {
-            requestId: request.requestId,
-            codexPlugins: { mcpServers: servers },
-          });
-        } catch (error) {
-          return failed(
-            error instanceof Error && error.message
-              ? error.message.slice(0, WORKER_PIPELINE_ERROR_MAX_LENGTH)
-              : UNANSWERED,
-          );
-        }
-      }
       case 'owner.pipeline.botModeStep': {
+        // The owner context is this app's record of the run, never the
+        // request's. The set is the request's: the daemon is the executor
+        // (it could skip asking at all), and its set is the step's own, with
+        // each parent's and a child workflow's author joined.
         const answer = await answerBotModeStep(
           action.step,
           action.origins,
@@ -1088,79 +918,25 @@ export class PipelineOwnerRunContext {
             answer.block !== undefined && { block: answer.block }),
         });
       }
-      case 'owner.pipeline.childWorkflow': {
-        try {
-          return settled(
-            await this.children.answer(action.question, request, state),
-          );
-        } catch (error) {
-          return failed(
-            (error instanceof Error && error.message
-              ? error.message
-              : UNANSWERED
-            ).slice(0, WORKER_PIPELINE_ERROR_MAX_LENGTH),
-          );
-        }
-      }
       default:
         return failed(NOT_THIS_RUN);
     }
   }
 
-  private async turnRefusal(
-    action: PipelineOwnerTurnStart,
-    request: Pick<WorkerPipelineHostRequest, 'jobId' | 'stepId'>,
-    state: PipelineOwnerRunScope,
-  ): Promise<string | null> {
-    const folders = [
-      state.folder,
-      ...(this.run.appTurns
-        ? [
-            getGlobalExecutionWorkspaceDir(
-              this.run.appTurns.runtime.executionsDir,
-              this.run.executionId,
-            ),
-          ]
-        : []),
-    ];
-    const inside = await Promise.all(
-      folders.map((folder) =>
-        insideRunFolder(action.cwd, { ...state, folder }),
-      ),
-    );
-    if (
-      !inside.includes(true) ||
-      (typeof action.policyRoot === 'string' &&
-        !(await insideRunFolder(action.policyRoot, state)))
-    )
-      return OUTSIDE_RUN;
-    if (action.ledgerAttemptKey === undefined) return null;
-    const open = this.attempts.get(action.ledgerAttemptKey);
-    const physicalJobId =
-      action.childId === undefined
-        ? request.jobId
-        : `${request.jobId}:${action.childId}`;
-    return open?.stepId === request.stepId &&
-      open.physicalJobId === physicalJobId
-      ? null
-      : 'This Ledger attempt is not open.';
+  private codexPolicy(
+    toolsKey: string,
+    threadId: string,
+  ): CodexHostToolPolicy | undefined {
+    const open = this.codexTools.get(toolsKey);
+    if (open === undefined) return undefined;
+    const kept = open.policies.get(threadId);
+    if (kept !== undefined) return kept;
+    const policy = open.tools.policy(threadId);
+    open.policies.set(threadId, policy);
+    return policy;
   }
 
-  private isAdmittedDisplacedLaunch(asked: {
-    readonly cwd: string;
-    readonly claudeConfigDir?: string;
-    readonly home?: string;
-    readonly sessionId?: string;
-  }): boolean {
-    return [...this.displacedLaunches.values()].some(
-      ({ cwd, claudeConfigDir, home, admissionSessionId }) =>
-        cwd === asked.cwd &&
-        claudeConfigDir === asked.claudeConfigDir &&
-        home === asked.home &&
-        admissionSessionId === asked.sessionId,
-    );
-  }
-
+  /** Releases an attempt's agent action tools (CAN-7742). */
   private releaseAgentActions(attemptKey: string): void {
     const toolsKey = this.agentActionsByAttempt.get(attemptKey);
     if (toolsKey === undefined) return;
@@ -1168,26 +944,28 @@ export class PipelineOwnerRunContext {
     this.agentActions.delete(toolsKey);
   }
 
+  /**
+   * Release every route the run's steps still hold, close its open Ledger
+   * attempts (`paused` with the state's checkpoint when the run is paused,
+   * else `settled`) and dispose its Codex tool sessions. Idempotent; later
+   * requests settle `This workflow run has ended.`.
+   */
   async close(finalState: ExecutionState | null): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     this.ended.abort();
-    await Promise.allSettled([this.turns?.close(), ...this.inFlight]);
+    await Promise.allSettled([...this.inFlight]);
     this.mcp.close();
-    this.codexPlugins.close();
     for (const routeSessionId of this.routes)
       getCodexGatewayProxyService().unregisterRoutesForSession(routeSessionId);
     this.routes.clear();
+    for (const open of this.codexTools.values()) open.tools.dispose();
+    this.codexTools.clear();
     this.agentActions.clear();
     this.agentActionsByAttempt.clear();
-    for (const close of this.displacedRoutes.values()) close();
-    this.displacedRoutes.clear();
-    this.displacedLaunches.clear();
-    this.launchSecretValues.clear();
     for (const open of this.attempts.values())
       open.attempt.close(attemptOutcome(open, finalState));
     this.attempts.clear();
-    this.children.close();
   }
 }
 
@@ -1195,8 +973,7 @@ function attemptOutcome(
   open: OpenAttempt,
   finalState: ExecutionState | null,
 ): PipelineLedgerAttemptOutcome {
-  if (finalState?.status !== 'paused' || open.childExecutionId !== null)
-    return { kind: 'settled' };
+  if (finalState?.status !== 'paused') return { kind: 'settled' };
   return pipelineLedgerAttemptOutcome(
     finalState.jobs[open.physicalJobId]?.steps[open.stepId],
   );

@@ -5,16 +5,28 @@ import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 import { SparkleIcon } from '../../icons/AppIcons';
 
 export interface BotDecisionLineProps {
+  /** What the Bot decided, as plain text. */
   readonly what: string;
+  /** Why, as plain text. */
   readonly reason: string;
+  /** The mode icon; a neutral mark until the mode icons ship. */
   readonly icon?: ReactNode;
+  /** Set once overridden: what the Override asked for. */
   readonly overriddenLabel: string | null;
+  /** An Override is on its way. */
   readonly pending: boolean;
+  /** A one-line problem to show after the row. */
   readonly problem: string | null;
+  /** Absent when the row offers no Override. */
   readonly onOverride?: () => void;
   readonly testId?: string;
 }
 
+/**
+ * The compact row for a decision a Bot made on its own (CAN-10156):
+ * "Decided: …", its reason, and Override until it is overridden. Pure
+ * display: the Bot's words render as text only, never Markdown or HTML.
+ */
 function BotDecisionLineComponent({
   what,
   reason,

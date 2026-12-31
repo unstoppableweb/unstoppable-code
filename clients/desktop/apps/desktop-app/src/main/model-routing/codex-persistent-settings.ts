@@ -40,6 +40,8 @@ export function assertPersistentSelection(selection: Selection): void {
     );
 }
 
+/** Do provider I/O outside the chat serializer. Only the synchronous check
+ * runs against the actual transaction and again at durable publication. */
 export async function preparePersistentSettings(
   scope: { projectId: string; worktreeId: string },
   chatId: string | undefined,
@@ -87,6 +89,8 @@ export async function preparePersistentSettings(
   )
     throw new PersistentSettingsRefusal();
   const verify = (current: Selection = selection): void => {
+    // The pin can materialize an implicit Codex provider or harness.
+    // Both representations must still resolve to the native Codex pair.
     assertPersistentSelection(current);
     const catalog = getCodexSpeedCatalogSnapshot();
     if (

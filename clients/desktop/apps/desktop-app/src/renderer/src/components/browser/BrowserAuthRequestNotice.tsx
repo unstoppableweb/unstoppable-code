@@ -6,7 +6,9 @@ import { BrowserServerOrigin } from './BrowserServerOrigin';
 
 interface BrowserAuthRequestNoticeProps {
   browserId: string;
+  /** Opens the credentials dialog for the pending sign-in. */
   onSignIn: () => void;
+  /** Masks the server's host in session replay (a paired computer's). */
   maskServer?: boolean;
 }
 
@@ -18,6 +20,12 @@ function authRequestHost(origin: string): string {
   }
 }
 
+/**
+ * An HTTP sign-in the page waits on. Only the user answers it: **Sign in…**
+ * opens the app's credentials dialog, and **Cancel** gives up, so the page
+ * shows its sign-in error. It sits under the browser bar like the chooser and
+ * print notices.
+ */
 export function BrowserAuthRequestNotice({
   browserId,
   onSignIn,

@@ -35,6 +35,7 @@ export const LearningBudgetSchema = z.object({
 const BUDGET_FILE = 'budget.json';
 const SKIPPED: ChatLearningResult = { status: 'skipped', notes: 0 };
 
+/** Reserve the entire daily allowance before dispatch. Unknown/error usage stays spent. */
 export async function reserveLearningBudget(
   dir: string,
   now: number,
@@ -52,6 +53,7 @@ export async function reserveLearningBudget(
     ) {
       return false;
     }
+    // One bounded extraction a day across all scopes. Do not refund unknown usage.
     await storage.writeMemoryFileAtomically(
       dir,
       join(dir, BUDGET_FILE),
@@ -172,6 +174,7 @@ export interface ChatLearningPorts {
     scope: ChatLearningTargetScope,
     notes: number,
   ) => Promise<void> | void;
+  /** Optional host subscriptions that abort the active run on activity/opt-out/account change. */
   readonly subscribeAbort?: (
     input: {
       readonly scope: ChatLearningTargetScope;
@@ -180,6 +183,7 @@ export interface ChatLearningPorts {
     },
     abort: () => void,
   ) => () => void;
+  /** Optional synchronous fast-path check used between awaits. */
   readonly isSyncReady?: () => boolean;
   readonly now?: () => number;
 }
@@ -199,6 +203,12 @@ export interface ChatLearningCoordinator {
   ): Promise<ChatLearningResult>;
 }
 
+/**
+ * Core-owned two-stage transcript learning coordinator (CAN-9910 M2c).
+ * Serializes active runs per coordinator instance, enforces gate/policy/account
+ * fences, interval/daily admission budget under the cross-process write lock,
+ * at-most-once turn checkpointing, and grounded note publication.
+ */
 export function createChatLearningCoordinator(
   ports: ChatLearningPorts,
 ): ChatLearningCoordinator {
@@ -386,6 +396,8 @@ export function createChatLearningCoordinator(
           seen.add(id);
           return true;
         });
+        // A removed/expired cursor starts at the first remaining candidate.
+        // Turn insertion order stays intact, so the 200-turn cap drops oldest IDs.
         const start = after
           ? candidates.findIndex((turn) => sameChat(turn, after)) + 1
           : 0;
@@ -476,8 +488,10 @@ export function createChatLearningCoordinator(
         if (!selected || !(await mayContinue())) return SKIPPED;
         const { first, turns, evidence, prompt } = selected;
 
+        // Ownership/policy can change while reading the pinned transcript prefix.
         if (!(await allTurnsAllowed(turns))) return SKIPPED;
 
+        // Persist the interval and global spending reservation BEFORE model dispatch.
         let claimed = false;
         await mutateState((latest) => {
           if (coolingDown(latest.lastAttemptAt)) return;
@@ -526,6 +540,8 @@ export function createChatLearningCoordinator(
           runSignal,
         );
 
+        // At-most-once publication: crash after this checkpoint may lose a derived
+        // note, but must never reintroduce a note the user deleted or corrected.
         const ids = new Set(evidence.map((entry) => entry.turnId));
         await mutateState((latest) => {
           latest.turns = latest.turns.filter(

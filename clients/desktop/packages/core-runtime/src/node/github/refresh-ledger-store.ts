@@ -38,6 +38,14 @@ import {
   worktreeSavedReferences,
 } from '../w5/worktree-storage-keys';
 
+/*
+ * The pull request watcher's refresh ledger (`github_refresh_ledger`,
+ * CAN-9912), owned by core-daemon: its only reader and writer. One entry per
+ * worktree records when the poller last tried, last succeeded and should
+ * next look at GitHub. The ledger is advisory: a missing or damaged file
+ * reads as empty and the poller falls back to its steady interval.
+ */
+
 export const GITHUB_REFRESH_LEDGER_FILE_NAME = 'github-refresh-ledger.json';
 
 const LEDGER_VERSION = 1;
@@ -55,6 +63,13 @@ export interface RefreshLedgerTarget {
 
 export interface RefreshLedgerStore {
   read(target: RefreshLedgerTarget): Promise<Entry | null>;
+  /**
+   * With `options.stands`, the write is decided when its turn comes and
+   * rechecked before each rename attempt: once it falls nothing is written
+   * and the stored entry answers unchanged. A guard that falls while an
+   * admitted rename is in flight restores the prior entry before the next
+   * read or write.
+   */
   record(
     target: RefreshLedgerTarget,
     outcome: CorePullRequestWatchLedgerOutcome,
@@ -65,12 +80,16 @@ export interface RefreshLedgerStore {
 
 export interface RefreshLedgerStoreOptions {
   readonly dataRoot: string;
+  /** The compiled rows by default; writes refuse unless they name the daemon. */
   readonly ownership?: readonly StorageOwnershipRow[];
+  /** The host operating system, for Windows rename retries. */
   readonly platform: string | null;
+  /** Rename and backoff seams for tests; default to `node:fs` and timers. */
   readonly rename?: RenameReplacingOptions['rename'];
   readonly sleep?: RenameReplacingOptions['sleep'];
 }
 
+/** A `beforeRename` recheck refused a rename attempt; nothing was replaced. */
 class RemovalRecheckRefused extends Error {}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -128,6 +147,7 @@ function parseLedger(text: string): Record<string, Entry> {
   return entries;
 }
 
+/** Keeps the newest entries by last attempt (or success). */
 function pruneEntries(entries: Record<string, Entry>): void {
   const keys = Object.keys(entries);
   if (keys.length <= MAX_LEDGER_ENTRIES) return;
@@ -145,6 +165,7 @@ function ledgerKey(projectId: string, worktreeId: string): string {
   return `${projectId}/${worktreeId}`;
 }
 
+/** The stored key for a worktree, in any saved form of its id. */
 function findKey(
   entries: Record<string, Entry>,
   projectId: string,
@@ -153,6 +174,11 @@ function findKey(
   return savedKeys(entries, projectId, worktreeId)[0];
 }
 
+/**
+ * Every stored key for a worktree, in the order of its saved forms, for read
+ * and record. A legacy key that is another listed worktree's own ID names
+ * that worktree's entry.
+ */
 function savedKeys(
   entries: Record<string, Entry>,
   projectId: string,
@@ -168,6 +194,12 @@ function savedKeys(
     .map(({ key }) => key);
 }
 
+/**
+ * Saved worktree references eligible for removal: checked together against a
+ * single fresh, fully decoded `worktrees.json` snapshot. Any `/` segment is
+ * refused so a removal can never cross the `${projectId}/${worktreeId}` key
+ * boundary into another workspace.
+ */
 function removableSavedReferences(
   entries: Record<string, Entry>,
   projectId: string,
@@ -186,6 +218,7 @@ function iso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
+/** The entry after one poll outcome; a failure backs off exponentially. */
 export function applyRefreshOutcome(
   entry: Entry,
   outcome: CorePullRequestWatchLedgerOutcome,
@@ -230,17 +263,21 @@ export function createRefreshLedgerStore(
   let loaded: Record<string, Entry> | null = null;
   let queue: Promise<unknown> = Promise.resolve();
 
+  // The daemon is the only writer, so the file is read once per process.
   const load = async (): Promise<Record<string, Entry>> => {
     if (loaded) return loaded;
     try {
       const info = await lstat(file);
       loaded = info.isFile() ? parseLedger(await readFile(file, 'utf8')) : {};
     } catch {
+      // A missing or corrupt advisory ledger is a cold-cache miss.
       loaded = {};
     }
     return loaded;
   };
 
+  // Reads and writes run one at a time, so retiring a worktree never loses
+  // a neighbor's record.
   const serial = <T>(run: () => Promise<T>): Promise<T> => {
     const next = queue.then(run, run);
     queue = next.catch(() => undefined);
@@ -275,6 +312,8 @@ export function createRefreshLedgerStore(
       );
       const { beforeRename } = persistOptions;
       const rename = options.rename ?? fsRename;
+      // The guard runs before every attempt, Windows sharing-violation
+      // retries included, so a worktree restored during backoff still wins.
       await renameReplacing(temp, file, {
         platform: options.platform,
         ...(options.sleep && { sleep: options.sleep }),
@@ -312,6 +351,7 @@ export function createRefreshLedgerStore(
         const stands = recordOptions?.stands;
         const entries = await load();
         const found = findKey(entries, target.projectId, target.worktreeId);
+        // A found key keeps its saved form.
         const key = found ?? ledgerKey(target.projectId, target.worktreeId);
         const stored = found ? entries[found] : undefined;
         const current: Entry =
@@ -328,6 +368,8 @@ export function createRefreshLedgerStore(
           },
           outcome,
         );
+        // A queued outcome whose read no longer stands is never written:
+        // hydration would restore it under whatever identity is current.
         if (stands && !stands()) return { ...current };
         const updated = { ...entries, [key]: next };
         const committed = await persist(updated, {
@@ -336,6 +378,13 @@ export function createRefreshLedgerStore(
         });
         if (!committed) return { ...current };
         if (stands && !stands()) {
+          // The read fell while its admitted rename was in flight. Restore
+          // the prior entry before any later read or write takes its turn:
+          // in memory first, which every hydration in this process reads,
+          // then on disk for the next process. The restore is best effort;
+          // the ledger is advisory and a stale disk entry is only cadence.
+          // The pre-write map, untouched by the candidate's pruning, so a
+          // discarded insert into a full ledger evicts no other entry.
           const restored = { ...entries };
           loaded = restored;
           await persist({ ...restored }, { prune: false }).catch(
@@ -349,6 +398,8 @@ export function createRefreshLedgerStore(
     remove: (projectId, worktreeId) =>
       serial(async () => {
         const entries = await load();
+        // Every saved form goes only when a fresh, complete W5 list confirms
+        // no live worktree owns it; re-checked right before the atomic rename.
         const removable = removableSavedReferences(
           entries,
           projectId,
@@ -370,6 +421,7 @@ export function createRefreshLedgerStore(
   };
 }
 
+/** The operations the module serves, for the daemon's composition. */
 export const CORE_PULL_REQUEST_WATCH_LEDGER_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_PULL_REQUEST_WATCH_LEDGER_QUERY_DEFINITIONS),
   ...Object.keys(CORE_PULL_REQUEST_WATCH_LEDGER_INSTRUCTION_DEFINITIONS),
@@ -399,6 +451,7 @@ function unavailable(cause: unknown): CanopyOperationError {
   );
 }
 
+/** `core.pullRequest.watchLedger.*` for the launching desktop's proven peer. */
 export function createCorePullRequestWatchLedgerModule(
   store: RefreshLedgerStore,
 ): RuntimeModule {
@@ -421,6 +474,8 @@ export function createCorePullRequestWatchLedgerModule(
       instructions: {
         'core.pullRequest.watchLedger.record': async (params, context) => {
           refuseUnlessDesktopPeer(context.caller);
+          // The write is one atomic rename: an ended call never starts it,
+          // and a started one finishes whole.
           if (context.signal.aborted) throw canopyCancelledError();
           try {
             return { entry: await store.record(params, params.outcome) };

@@ -41,6 +41,7 @@ function isFile(file) {
   }
 }
 
+// Read the managed tree, following valid symlinks to required regular files.
 function missingPieces(distRoot, relativePath, platform, version) {
   const missing = [];
   if (!isFile(path.join(distRoot, relativePath))) missing.push(relativePath);
@@ -49,7 +50,9 @@ function missingPieces(distRoot, relativePath, platform, version) {
     installedVersion = readFileSync(path.join(distRoot, 'version'), 'utf8')
       .trim()
       .replace(/^v/, '');
-  } catch {}
+  } catch {
+    // Missing, unreadable and non-file version markers all require repair.
+  }
   if (installedVersion !== version)
     missing.push(`version (expected ${version})`);
   if (
@@ -71,9 +74,17 @@ function run(spawn, command, args, options) {
   return result;
 }
 
+// Budget: 3 attempts of at most 5 minutes each, plus 15s and 30s waits
+// between them (under 16 minutes in total). Only download failures are
+// retried; install.js verifies the archive checksum before it extracts.
 const ELECTRON_INSTALL_RETRY_DELAYS_MS = [15_000, 30_000];
 const ELECTRON_INSTALL_ATTEMPT_TIMEOUT_MS = 5 * 60_000;
 
+// install.js prints only the @electron/get error stack, without its cause.
+// Retry HTTP statuses that GitHub's CDN returns transiently, and undici's
+// "terminated", which means the response body dropped mid-download. Do not
+// retry "fetch failed": TLS, DNS, proxy and refused connections print it
+// identically, so it cannot be told apart from a permanent failure.
 const TRANSIENT_DOWNLOAD_FAILURE =
   /\bHTTPError: Response code (?:408|429|500|502|503|504)\b|\bTypeError: terminated\b/;
 
@@ -93,8 +104,11 @@ function runElectronInstaller(
   const attempts = retryDelaysMs.length + 1;
   for (let attempt = 1; ; attempt += 1) {
     resetDist();
+    // stderr is captured to classify the failure, then echoed unchanged.
     const result = runAttempt();
     if (result.stderr) process.stderr.write(result.stderr);
+    // A stalled download is killed by our own timeout and retried; any
+    // other spawn error or signal fails immediately.
     const timedOut = result.error?.code === 'ETIMEDOUT';
 
     if (result.error && !timedOut) {
@@ -129,6 +143,7 @@ function runElectronInstaller(
   }
 }
 
+// The optional dependencies isolate tests; production callers remain synchronous.
 export function ensureElectronBinaryInstalled({
   electronPackageJsonPath = require.resolve(
     ['electron', 'package.json'].join('/'),
@@ -172,6 +187,7 @@ export function ensureElectronBinaryInstalled({
       );
     }
 
+    // A stale path.txt must never advertise success after a failed repair.
     rmSync(pathFile, { force: true });
     let stage = 'download';
     let mutatedDist = false;
@@ -237,6 +253,7 @@ export function ensureElectronBinaryInstalled({
       stage = 'validation';
       const remaining = inspect();
       if (remaining.length) throw new Error(`missing: ${remaining.join(', ')}`);
+      // Preserve install.js's handling of archives that include type definitions.
       const typeDefinitions = path.join(distRoot, 'electron.d.ts');
       if (isFile(typeDefinitions)) {
         renameSync(

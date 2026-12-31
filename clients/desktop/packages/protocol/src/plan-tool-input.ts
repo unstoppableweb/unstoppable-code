@@ -1,4 +1,5 @@
 const WIRE_TRUNCATION_MARKER = /\[truncated \d+ chars\]$/;
+/** Claude Code's default plans directory, `~/.claude/plans`. */
 const DEFAULT_PLANS_DIRECTORY_FILE =
   /(?:^|[\\/])\.claude[\\/]plans[\\/][^\\/]+\.md$/i;
 
@@ -24,10 +25,16 @@ export function parseToolInput(input: unknown): ParsedToolInput {
   return { kind: 'record', record: { ...input } };
 }
 
+/** Matches the established artifact path convention, without filesystem access. */
 export function isDefaultPlanFilePath(path: string): boolean {
   return DEFAULT_PLANS_DIRECTORY_FILE.test(path);
 }
 
+/**
+ * Recognizes Claude Code plan-file Write calls, independently of mode or result.
+ * This convention identifies an artifact, not proof of plan mode or success.
+ * Unknown, malformed and truncated inputs cannot establish plan-file identity.
+ */
 export function isPlanFileWrite(toolName: string, input: unknown): boolean {
   if (toolName !== 'Write') return false;
   const parsed = parseToolInput(input);

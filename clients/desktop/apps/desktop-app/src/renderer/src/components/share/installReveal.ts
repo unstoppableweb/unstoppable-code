@@ -21,15 +21,33 @@ import {
   type ProjectRevealNotice,
 } from './installRevealNotice';
 
+/**
+ * Where a finished install of a shared resource lands (CAN-3710): the install
+ * review closes, the result opens with it marked, and a short notice says
+ * what happened. Automations keep their own Library notice, which follows the
+ * copy's enabled state.
+ */
+
+/**
+ * Same literal the Plugins page listens for, so a collection installed while
+ * it is mounted is listed before its detail opens.
+ */
 export const COLLECTIONS_CHANGED_EVENT = 'canopy:collections-changed';
 
 export interface InstallReveal {
   target: PublicShareInstalledTarget;
   outcome: InstallRevealOutcome;
+  /** The install's own terminal status, when it has one. */
   status?: string;
+  /** Part of the share did not land, so the notice warns. */
   partial?: boolean;
 }
 
+/**
+ * Opens an installed item where it lives, with it marked where the page can
+ * mark it. Every page change goes through the store's guarded navigation, so
+ * a dirty editor may still keep the user where they are.
+ */
 export function openInstalledResult(target: PublicShareInstalledTarget): void {
   const navigation = useNavigationStore.getState();
   switch (target.entity) {
@@ -66,11 +84,14 @@ export function openInstalledResult(target: PublicShareInstalledTarget): void {
       });
       break;
     case 'workspace':
+      // An existing copy: announce only a context switch, open in place
+      // silently.
       void revealInstalledProject({ projectId: target.projectId });
       break;
   }
 }
 
+/** A fresh install's own facts, for the reveal that follows it. */
 interface ProjectInstallFacts {
   readonly status: string;
   readonly partial: boolean;
@@ -78,9 +99,15 @@ interface ProjectInstallFacts {
 
 interface ProjectRevealRequest {
   readonly projectId: string;
+  /** Set when the reveal follows a fresh install of this copy. */
   readonly install?: ProjectInstallFacts;
 }
 
+/**
+ * The project's name and owner as the current listing knows them, for a
+ * notice that did not go through a reveal. An unresolved owner names no
+ * context; the Personal creation default never stands in for it.
+ */
 function listedProjectFacts(projectId: string): {
   projectName: string;
   destination: ReturnType<typeof projectInstallDestination>;
@@ -113,6 +140,12 @@ function showProjectNotice(
     });
 }
 
+/**
+ * Opens a project copy in the context that owns it (CAN-9810) and owns the
+ * reveal's single notice. A superseded reveal stays silent: it neither moved
+ * the user nor failed. A genuine open failure warns once and offers to retry
+ * opening the same copy; it never installs again.
+ */
 export async function revealInstalledProject({
   projectId,
   install,
@@ -142,11 +175,14 @@ export async function revealInstalledProject({
       return;
     }
     if (error instanceof RevealSupersededError) {
+      // The user moved on. A fresh install is still news, so say it landed
+      // without switching or claiming that anything opened.
       if (install !== undefined) {
         announceProjectInstall(projectId, install);
       }
       return;
     }
+    // The copy exists but could not be opened: record why, then warn once.
     reportClientAppError(error);
     const facts = listedProjectFacts(projectId);
     showProjectNotice(
@@ -160,6 +196,7 @@ export async function revealInstalledProject({
         action: {
           label: shareInstallActionLabel('workspace', 'open'),
           onClick: (): unknown => {
+            // A retry never crosses into another account.
             if (
               useWorkspaceContextStore.getState().accountEpoch !== accountEpoch
             ) {
@@ -188,6 +225,12 @@ function announceProjectInstall(
   }
 }
 
+/**
+ * Lands on a finished install: the result opens, then a short notice says
+ * what happened. The item is installed whether or not a guarded navigation
+ * lets the page change, so the notice shows either way. An automation lands
+ * on its Library row, whose own notice follows the copy's enabled state.
+ */
 export function openInstallReveal({
   target,
   outcome,
@@ -201,6 +244,8 @@ export function openInstallReveal({
     return;
   }
   if (target.entity === 'workspace') {
+    // The reveal owns the project's one notice, so the generic one below
+    // would duplicate it.
     void revealInstalledProject({
       projectId: target.projectId,
       install: { status, partial },
@@ -211,6 +256,10 @@ export function openInstallReveal({
   announceInstall({ target, outcome, status, partial });
 }
 
+/**
+ * The finished install's notice alone, for a landing that must not move the
+ * user: they left for other work while it installed (CAN-5219).
+ */
 export function announceInstall({
   target,
   outcome,

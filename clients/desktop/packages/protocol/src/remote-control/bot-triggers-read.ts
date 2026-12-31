@@ -8,6 +8,23 @@ import {
 import { GmailTriggerStatusSchema } from '../bots/gmail-trigger-status';
 import { BotIdSchema } from '../canopy-core/core/bots/record';
 
+/**
+ * A custom Bot's triggers as web Remote Control's read-only Bot settings
+ * show them (CAN-10466): `bots:triggers:read`, served to a browser the
+ * computer announced `features.botTriggers` to.
+ *
+ * The webhook is only whether its URL is set: its URL, token and id stay on
+ * the computer. `off` while Bots or Bot triggers are off there; `unreadable`
+ * for anything else, with no error text. `answersTelegram` (CAN-10499) is the
+ * Bot's Answer Telegram messages switch; an older computer leaves it out,
+ * which the web shows as unknown, never as off.
+ *
+ * CAN-10506: `triggers.gmail` is the Bot's Gmail events and filter (its
+ * From addresses, Subject words and Label, never `since`), and
+ * `gmailStatus` the computer's Gmail poller status, sent only while this
+ * Bot listens for new mail. An older computer leaves both out: unknown,
+ * never "not set up". Nothing here checks Gmail; the browser only reads.
+ */
 export const RemoteBotTriggersReadRequestSchema = z.strictObject({
   botId: BotIdSchema,
 });
@@ -18,6 +35,10 @@ export type RemoteBotTriggersReadRequest = z.output<
 const { linear, gmail } = BotTriggerSettingsSchema.shape;
 const gmailShape = gmail.unwrap().shape;
 
+/**
+ * Only what the tab shows, at every level: unknown keys (a newer computer's
+ * event or field) are dropped, never a failed read.
+ */
 export const RemoteBotTriggerSettingsSchema = z.object({
   linear: z
     .object({
@@ -53,6 +74,8 @@ export const RemoteBotTriggerSettingsSchema = z.object({
     })
     .nullable()
     .optional()
+    // A newer computer's Gmail entry this browser can't read is unknown,
+    // never a failed read of every other source.
     .catch(undefined),
 });
 export type RemoteBotTriggerSettings = z.output<
@@ -64,6 +87,8 @@ export const RemoteBotTriggersReadReplySchema = z.discriminatedUnion('status', [
     status: z.literal('ok'),
     triggers: RemoteBotTriggerSettingsSchema,
     answersTelegram: z.boolean().optional(),
+    // Closed and strict, so a newer computer's kind or field reads as
+    // unknown here instead of failing the whole reply.
     gmailStatus: GmailTriggerStatusSchema.optional().catch(undefined),
   }),
   z.object({ status: z.literal('off') }),
@@ -73,6 +98,10 @@ export type RemoteBotTriggersReadReply = z.output<
   typeof RemoteBotTriggersReadReplySchema
 >;
 
+/**
+ * The computer's stored triggers as the browser may see them, key by key:
+ * the webhook's id becomes only whether it is set.
+ */
 export function remoteBotTriggerSettings(
   triggers: BotTriggerSettings,
 ): RemoteBotTriggerSettings {
@@ -96,6 +125,11 @@ export function remoteBotTriggerSettings(
   };
 }
 
+/**
+ * The browser's read as the shared Triggers tab takes it: no webhook id and
+ * no Gmail `since`. A computer that sends no Gmail entry (older, or one this
+ * browser can't read) leaves Gmail unknown, never "not set up" (CAN-10507).
+ */
 export function botTriggerSettingsFromRemote(
   triggers: RemoteBotTriggerSettings,
 ): BotTriggersShown {

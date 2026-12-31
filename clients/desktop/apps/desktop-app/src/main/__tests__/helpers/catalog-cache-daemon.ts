@@ -1,9 +1,6 @@
 import { closeSync, fsyncSync, openSync } from 'node:fs';
 import type { CanopyHandlerContext } from '@canopy/core-runtime';
-import {
-  environmentPluginCacheRoots,
-  type PluginCacheRootPaths,
-} from '@canopy/core-runtime/node/catalog/plugin-cache-paths';
+import { environmentPluginCacheRoots } from '@canopy/core-runtime/node/catalog/plugin-cache-paths';
 import {
   createPluginCacheDiskDigest,
   createPluginCacheDiskInstall,
@@ -17,9 +14,15 @@ import type { DaemonCatalogCacheClient } from '../../lib/daemon-catalog-cache-ro
 import { getDataDir } from '../../lib/paths';
 import { getBundledPluginsDir } from '../../pipelines/config-paths';
 
-export function inProcessCatalogCacheSession(
-  serviceRoots?: PluginCacheRootPaths,
-): () => Promise<DaemonCatalogCacheClient> {
+/**
+ * Test harness for goldens that drive the real plugin service without a
+ * daemon process (CAN-9911 T03): a daemon session whose
+ * `worker.catalog.cache.*` calls run the daemon's own handler, normalizers
+ * and admitted install over the data root the test selected. It validates
+ * every request against the operation's schema, as the daemon does, so the
+ * main facade is exercised unchanged.
+ */
+export function inProcessCatalogCacheSession(): () => Promise<DaemonCatalogCacheClient> {
   const flushDirectorySync = (directory: string): void => {
     try {
       const fd = openSync(directory, 'r');
@@ -28,12 +31,15 @@ export function inProcessCatalogCacheSession(
       } finally {
         closeSync(fd);
       }
-    } catch {}
+    } catch {
+      // Directory flushes are best effort on hosts without them.
+    }
   };
   const module = createWorkerCatalogCacheModule(
     {
-      roots: serviceRoots ?? {
+      roots: {
         ...environmentPluginCacheRoots(),
+        // Read per call, as the daemon reads its environment.
         get codexHome(): string | undefined {
           return resolveCodexHomeFromEnvironment() ?? undefined;
         },

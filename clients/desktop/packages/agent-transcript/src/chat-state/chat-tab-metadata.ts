@@ -8,6 +8,7 @@ export function isSafeChatTabMetadataKey(key: string): boolean {
   return !UNSAFE_CHAT_TAB_METADATA_KEYS.has(key);
 }
 
+/** Define an enumerable own data property without invoking prototype setters. */
 export function defineChatTabMetadataProperty(
   target: object,
   key: string,

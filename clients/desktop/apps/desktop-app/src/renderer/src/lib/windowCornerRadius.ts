@@ -1,3 +1,22 @@
+/**
+ * The OS window's corner radius, so content nested inside the window can keep
+ * its corners concentric with it (inner radius = window radius - inset).
+ *
+ * No OS exposes this through Electron. The values come from the platform:
+ * - macOS 26 and later: 16pt, read from AppKit's `NSWindow._cornerRadius`
+ *   for a titled, full-size-content window on macOS 27.2.
+ * - macOS 11-15: 10pt.
+ * - Windows 11: 8px, the fixed DWM rounding. Windows 10 windows are square.
+ * - Anything else (Linux window managers): unknown.
+ *
+ * Chromium reports the real OS version through `navigator.userAgentData`
+ * (the user agent string itself is frozen), and Windows 11 reports a
+ * platform version of 13 or later.
+ *
+ * Published as `--window-corner-radius` on `<html>` in window points (DIPs).
+ * CSS divides it by `--ui-zoom` to get CSS px at the current interface scale.
+ */
+
 const WINDOW_CORNER_RADIUS_PROPERTY = '--window-corner-radius';
 
 export interface PlatformVersionInfo {
@@ -5,6 +24,7 @@ export interface PlatformVersionInfo {
   readonly platformVersion: string;
 }
 
+/** The window corner radius in window points, or `null` when unknown. */
 export function windowCornerRadiusPoints({
   platform,
   platformVersion,
@@ -55,6 +75,10 @@ function readUserAgentData(): HighEntropyUserAgentData | null {
   };
 }
 
+/**
+ * Reads the OS version once and publishes the window corner radius. Leaves
+ * the property unset when the radius is unknown, so CSS keeps its fallback.
+ */
 export async function installWindowCornerRadius(): Promise<void> {
   const userAgentData = readUserAgentData();
   if (!userAgentData || typeof document === 'undefined') return;
@@ -70,5 +94,7 @@ export async function installWindowCornerRadius(): Promise<void> {
       WINDOW_CORNER_RADIUS_PROPERTY,
       `${radius}px`,
     );
-  } catch {}
+  } catch {
+    // The CSS fallback radius stays in place.
+  }
 }

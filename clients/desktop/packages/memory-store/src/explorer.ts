@@ -41,6 +41,8 @@ import {
 import type { ParsedMemoryDocument } from './document-parser';
 
 export { excerptFromProbeHead, titleFromProbeHead };
+// Re-exported for callers (e.g. the daemon's explorer module) that compose
+// this module and need to map scope errors at their boundary.
 export { LocalMemoryScopeReadOnlyError } from './scope-manifest';
 export {
   LocalMemoryScopeLockTimeoutError,
@@ -57,43 +59,46 @@ const FRONT_MATTER = /^\uFEFF?---\r?\n(?:[\s\S]*?\r?\n)?---(?:\r?\n|$)/;
 const CHANGED_SINCE_OPENED =
   'Memory changed since you opened it. Refresh before saving.';
 
-function fileRevision(content: string, accountId: string | null): string {
-  const revision = createHash('sha256').update(content).digest('hex');
-  return accountId === null
-    ? revision
-    : createHash('sha256').update(`${accountId}\n${revision}`).digest('hex');
+function fileRevision(content: string): string {
+  return createHash('sha256').update(content).digest('hex');
 }
 
+/** Thrown when a fileKey is structurally invalid or names an un-editable link. */
 export class ExcludedMemoryFileError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'ExcludedMemoryFileError';
   }
 }
+/** Thrown when a file exceeds the 512 KiB read or write limit. */
 export class MemoryFileTooLargeError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'MemoryFileTooLargeError';
   }
 }
+/** Thrown when the caller's revision does not match the current file content. */
 export class MemoryRevisionConflictError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'MemoryRevisionConflictError';
   }
 }
+/** Thrown when the caller attempts to delete a file type that cannot be deleted. */
 export class MemoryDeleteNotAllowedError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'MemoryDeleteNotAllowedError';
   }
 }
+/** Thrown when a scope contains more files than the Explorer browse limit. */
 export class MemoryTooManyFilesError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'MemoryTooManyFilesError';
   }
 }
+/** Thrown when an edit request fails semantic validation (empty title, blank body, oversized item text). */
 export class MemoryEditInvalidError extends Error {
   constructor(message: string) {
     super(message);
@@ -220,6 +225,7 @@ function hasErrorCode(error: unknown, code: string): boolean {
   );
 }
 
+/** Unquotes a front matter scalar written as JSON (`yamlString`) or bare. */
 function frontMatterScalar(raw: string): string | undefined {
   const value = raw.trim();
   if (value.startsWith('"')) {
@@ -233,6 +239,7 @@ function frontMatterScalar(raw: string): string | undefined {
   return value || undefined;
 }
 
+/** The `source` block an inbox note's front matter records, when present. */
 export function sourceFromProbeHead(
   probeHead: string,
 ): { provider: string; chatId: string } | undefined {
@@ -258,6 +265,7 @@ export function sourceFromProbeHead(
   return provider && chatId ? { provider, chatId } : undefined;
 }
 
+/** The device a synced note was saved on, from its front matter. */
 export function deviceLabelFromProbeHead(
   probeHead: string,
 ): string | undefined {
@@ -274,6 +282,7 @@ export function deviceLabelFromProbeHead(
   return undefined;
 }
 
+/** Reads at most the first 4 KiB of a memory file. */
 async function readProbeHead(scopeDir: string, path: string): Promise<string> {
   const handle = await openContainedMemoryFile(scopeDir, path);
   try {
@@ -354,6 +363,7 @@ export async function listLocalMemoryFiles(
   return files;
 }
 
+/** The Markdown after a file's front matter and byte order mark. */
 function bodyMarkdown(content: string): string {
   return content
     .replace(/^\uFEFF/, '')
@@ -362,10 +372,7 @@ function bodyMarkdown(content: string): string {
 }
 
 export async function readLocalMemoryDocument(
-  {
-    dir: scopeDir,
-    accountId,
-  }: Pick<LocalMemoryWriteTarget, 'dir' | 'accountId'>,
+  scopeDir: string,
   fileKey: string,
   parseDocument: (
     fileKey: string,
@@ -380,11 +387,14 @@ export async function readLocalMemoryDocument(
   );
   return {
     ...(await parseDocument(fileKey, content)),
-    revision: fileRevision(content, accountId),
     markdown: bodyMarkdown(content),
   };
 }
 
+/**
+ * A note change to queue for sync. Defined here to avoid a circular dep with
+ * replica-hooks.ts (which stays in desktop-app). M3 wires the real hooks.
+ */
 export type LocalMemoryNoteChange =
   | { kind: 'put'; fileKey: string; content: string }
   | {
@@ -406,6 +416,7 @@ export interface MemoryReplicaHooks {
   noteChanged(scopeDir: string): void;
 }
 
+/** A writer found its folder no longer a synced replica. */
 export class LocalMemoryReplicaUnavailableError extends Error {
   constructor() {
     super('Memory changed since you opened it. Refresh and try again.');
@@ -413,6 +424,10 @@ export class LocalMemoryReplicaUnavailableError extends Error {
   }
 }
 
+/**
+ * Where an explorer write goes: the folder, and the account whose synced
+ * replica it was resolved as (null for device-local memory).
+ */
 export interface LocalMemoryWriteTarget {
   dir: string;
   accountId: string | null;
@@ -477,8 +492,7 @@ async function replaceAtRevision(
     const assertRevisionCurrent = async (): Promise<void> => {
       if (
         (await safePath(scopeDir, request.fileKey)) !== path ||
-        fileRevision(await readBounded(scopeDir, path), target.accountId) !==
-          request.revision
+        fileRevision(await readBounded(scopeDir, path)) !== request.revision
       )
         throw new MemoryRevisionConflictError(CHANGED_SINCE_OPENED);
     };
@@ -492,6 +506,11 @@ async function replaceAtRevision(
       if (hooks !== null) await hooks.queueNoteChange(scopeDir, change);
     }
     await recordMemoryEdit(scopeDir);
+    // Synced inbox note edits (`change !== undefined`) already persisted their
+    // outbox and localDeletes entry above, so retrying after backoff could
+    // conflict or lose the lock after queueing; propagate transient rename
+    // errors immediately so `settleNoteChanges` finishes or reconciles them
+    // durably through `replaceMemoryFileDurablyIfUnchanged`.
     await renameMemoryEntry(scopeDir, temporaryPath, path, {
       ...(change === undefined ? {} : { maxRetries: 0 }),
       beforeAttempt: async (attempt) => {
@@ -555,7 +574,7 @@ export async function mutateLocalMemoryItem(
   return withMemoryWriteLock(scopeDir, async () => {
     const path = await safePath(scopeDir, request.fileKey);
     const content = await readBounded(scopeDir, path);
-    if (fileRevision(content, target.accountId) !== request.revision)
+    if (fileRevision(content) !== request.revision)
       throw new MemoryRevisionConflictError(CHANGED_SINCE_OPENED);
     const find = (
       items: ParsedMemoryDocument['items'],
@@ -604,11 +623,7 @@ export async function mutateLocalMemoryItem(
     const updatedDocument = await parseDocument(request.fileKey, result);
     await replaceAtRevision(target, request, path, result, change);
     notifySyncedChange(target);
-    return {
-      ...updatedDocument,
-      revision: fileRevision(result, target.accountId),
-      markdown: bodyMarkdown(result),
-    };
+    return { ...updatedDocument, markdown: bodyMarkdown(result) };
   });
 }
 
@@ -629,7 +644,7 @@ export async function updateLocalMemoryFile(
   return withMemoryWriteLock(scopeDir, async () => {
     const path = await safePath(scopeDir, request.fileKey);
     const content = await readBounded(scopeDir, path);
-    if (fileRevision(content, target.accountId) !== request.revision)
+    if (fileRevision(content) !== request.revision)
       throw new MemoryRevisionConflictError(CHANGED_SINCE_OPENED);
     const normalize = (text: string): string =>
       text.replace(/\r\n?/g, '\n').replace(/\0/g, '');
@@ -673,11 +688,7 @@ export async function updateLocalMemoryFile(
     const updatedDocument = await parseDocument(request.fileKey, result);
     await replaceAtRevision(target, request, path, result, change);
     notifySyncedChange(target);
-    return {
-      ...updatedDocument,
-      revision: fileRevision(result, target.accountId),
-      markdown: bodyMarkdown(result),
-    };
+    return { ...updatedDocument, markdown: bodyMarkdown(result) };
   });
 }
 
@@ -699,7 +710,7 @@ export async function deleteLocalMemoryFile(
     const synced = syncedNoteFields(target, request.fileKey) !== null;
     if (synced) await target.replicaHooks?.settleNoteChanges(scopeDir);
     const content = await readBounded(scopeDir, path);
-    if (fileRevision(content, target.accountId) !== request.revision)
+    if (fileRevision(content) !== request.revision)
       throw new MemoryRevisionConflictError(
         'Memory changed since you opened it. Refresh before deleting.',
       );

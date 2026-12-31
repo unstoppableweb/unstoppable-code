@@ -1,12 +1,28 @@
+/**
+ * Wire contract for account-level notification preferences that cross the
+ * desktop/web boundary.
+ *
+ * Every parser here is strict: a missing, extra or wrong-typed field returns
+ * `null`. A parser never substitutes a default, because a caller that saved a
+ * substituted default would silently overwrite the user's real choice.
+ */
+
+/** The single "Updates to things I've installed" email preference. */
 export interface InstallUpdateEmailPreference {
   enabled: boolean;
 }
 
+/**
+ * Account notification preferences served by
+ * `/api/account/notification-preferences` and
+ * `/api/v1/account/notification-preferences`.
+ */
 export interface AccountNotificationPreferences {
   pushEnabled: boolean;
   installUpdateEmailsEnabled: boolean;
 }
 
+/** A partial PATCH body. At least one field is present. */
 export type AccountNotificationPreferencesPatch =
   Partial<AccountNotificationPreferences>;
 
@@ -34,6 +50,13 @@ export function parseInstallUpdateEmailPreference(
   return { enabled: value.enabled };
 }
 
+/**
+ * The "Artifacts shared with me" email preference, served by its own resource
+ * (`/api/account/notification-preferences/artifact-share-emails` and
+ * `/api/v1/account/notification-preferences/artifact-share-emails`). It is
+ * kept out of {@link AccountNotificationPreferences} on purpose: shipped
+ * desktops parse that response strictly, so an extra field would break them.
+ */
 export interface ArtifactShareEmailPreference {
   enabled: boolean;
 }
@@ -46,18 +69,11 @@ export function parseArtifactShareEmailPreference(
   return { enabled: value.enabled };
 }
 
-export interface DecisionAlertsPreference {
-  enabled: boolean;
-}
-
-export function parseDecisionAlertsPreference(
-  value: unknown,
-): DecisionAlertsPreference | null {
-  if (!isPlainRecord(value) || !hasOnlyKeys(value, ['enabled'])) return null;
-  if (typeof value.enabled !== 'boolean') return null;
-  return { enabled: value.enabled };
-}
-
+/**
+ * What a client read of the preference answers. `available: false` covers
+ * shared artifacts being off for the caller, a signed-out or guest caller, and
+ * a web deployment that predates the resource (all answer 404 or refuse).
+ */
 export type ArtifactShareEmailPreferenceState =
   | { available: false }
   | { available: true; enabled: boolean };
@@ -102,6 +118,10 @@ export function parseAccountNotificationPreferences(
   };
 }
 
+/**
+ * Parse a partial PATCH body. Returns `null` for an empty object, an unknown
+ * key, or a present field that is not a boolean.
+ */
 export function parseAccountNotificationPreferencesPatch(
   value: unknown,
 ): AccountNotificationPreferencesPatch | null {

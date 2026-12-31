@@ -4,10 +4,7 @@ import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
 import { readNodeW5File } from '../w5/file-store';
 import { createW5RecordImageReaders } from '../w5/record-image-repositories';
 import { normalizeCoreWorkspaceActivitySectionOrder } from '../workspace/core-workspace-projection';
-import {
-  pullRequestRepositoryUnavailable,
-  type CorePullRequestHost,
-} from './core-pull-request';
+import type { CorePullRequestHost } from './core-pull-request';
 import { isGitHubRepositoryRef } from './pull-request-ids';
 import type {
   GitHubRepositoryRef,
@@ -17,6 +14,7 @@ import type {
 const GITHUB_REMOTE =
   /^(?:https?:\/\/(?:[^@/]+@)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([^/]+)\/([^/]+?)(?:\.git)?\/?$/i;
 
+/** The GitHub repository an `origin` URL names, or `null` for any other remote. */
 export function githubRepositoryOfRemote(
   url: string,
 ): GitHubRepositoryRef | null {
@@ -36,6 +34,10 @@ function text(value: unknown): string | null {
   return typeof value === 'string' && value !== '' ? value : null;
 }
 
+/**
+ * The desktop's `normalizeWorkspaceType`: a manifest without a known type is
+ * a single-repo workspace when it records `repoPath`, else multi-repo.
+ */
 export function recordedWorkspaceType(
   document: Record<string, unknown>,
 ): 'single-repo' | 'multi-repo' | 'cowork' {
@@ -45,6 +47,7 @@ export function recordedWorkspaceType(
   return typeof document.repoPath === 'string' ? 'single-repo' : 'multi-repo';
 }
 
+/** The repository location a workspace manifest records for `repoId`. */
 function recordedLocation(
   document: Record<string, unknown>,
   repoId: string | undefined,
@@ -67,14 +70,19 @@ function recordedLocation(
 
 export interface DaemonPullRequestHostOptions {
   readonly github: GitHubRequestHandle;
+  /** The canonical data root; workspace manifests live under `workspaces/`. */
   readonly dataRoot: string;
+  /** `git remote get-url origin` in the repository, through the daemon's Git reader. */
   readonly readOriginUrl: (repoPath: string) => Promise<string>;
-  readonly searchTitles: (
-    repository: GitHubRepositoryRef,
-    query: string,
-  ) => Promise<readonly { readonly number: number }[]>;
 }
 
+/**
+ * The daemon's `core.pullRequest` host (CAN-4109): a recorded repository's
+ * workspace manifest names its checkout, and that checkout's `origin` names
+ * the GitHub repository at call time. Write access resolves the same way,
+ * except that the shared-container viewer's read-only scope resolves nothing
+ * for a write, as the desktop refuses it.
+ */
 export function createDaemonPullRequestHost(
   options: DaemonPullRequestHostOptions,
 ): CorePullRequestHost {
@@ -82,24 +90,8 @@ export function createDaemonPullRequestHost(
     root: () => join(options.dataRoot, 'workspaces'),
     store: { read: readNodeW5File },
   }).manifest();
-  const host: CorePullRequestHost = {
+  return {
     github: options.github,
-    async searchPullRequests(repository, query, limit, signal) {
-      const github = await host.resolveRepository(repository, 'read');
-      if (github === null) throw pullRequestRepositoryUnavailable();
-      const found = await options.searchTitles(github, query);
-      const records = await Promise.all(
-        found
-          .slice(0, limit)
-          .map(({ number }) =>
-            options.github.getPullRequest(
-              { ...github, number },
-              { refresh: false, signal },
-            ),
-          ),
-      );
-      return { github, records };
-    },
     async resolveRepository({ workspaceId, repoId }, access) {
       if (
         access === 'write' &&
@@ -117,9 +109,9 @@ export function createDaemonPullRequestHost(
       }
     },
   };
-  return host;
 }
 
+/** Every repository location a workspace manifest records. */
 function recordedLocations(document: Record<string, unknown>): string[] {
   const own = recordedLocation(document, undefined);
   const members: unknown[] =
@@ -139,6 +131,12 @@ function recordedLocations(document: Record<string, unknown>): string[] {
 const repositoryKey = ({ owner, repo }: GitHubRepositoryRef): string =>
   `${owner}/${repo.replace(/\.git$/i, '')}`.toLowerCase();
 
+/**
+ * Whether a recorded workspace's checkout names `ref` as its GitHub `origin`
+ * (CAN-4109), compared as the pull request reads compare an origin: case
+ * aside and without a `.git` suffix. A workspace or checkout that can't be
+ * read names nothing.
+ */
 export function createRecordedGitHubRepositories(options: {
   readonly dataRoot: string;
   readonly readOriginUrl: (repoPath: string) => Promise<string>;

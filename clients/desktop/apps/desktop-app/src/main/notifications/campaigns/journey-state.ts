@@ -16,6 +16,19 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { getActivationJourneyFilePath } from '../../lib/paths';
 
+/**
+ * Durable state for the activation notification journey (CAN-1967).
+ *
+ * Send latches exist so a campaign fires at most once per install: without
+ * them every relaunch would re-evaluate a past-due campaign and notify again.
+ * A latched send is terminal — a later suppression must not overwrite it, or
+ * the funnel would report a delivered campaign as suppressed.
+ *
+ * This module is the only writer of the file; the in-memory cache is therefore
+ * authoritative for the process lifetime and disk writes are best-effort. All
+ * mutators take an explicit ISO `now` so the scheduler's injected clock (and
+ * tests) fully control time.
+ */
 const ACTIVATION_JOURNEY_FILE_VERSION = 1;
 const LEGACY_SEND_IDS = [
   'start-chat',
@@ -102,6 +115,8 @@ function normalizeCampaignRecord(value: unknown): ActivationCampaignRecord {
   if (typeof value.suppressedAt === 'string') {
     record.suppressedAt = value.suppressedAt;
   }
+  // An unrecognized reason is dropped rather than preserved: a persisted
+  // reason outside the union would flow straight into instrumentation.
   if (isSuppressionReason(value.suppressedReason)) {
     record.suppressedReason = value.suppressedReason;
   }
@@ -109,6 +124,7 @@ function normalizeCampaignRecord(value: unknown): ActivationCampaignRecord {
   return record;
 }
 
+/** Drop all sequence machinery; only valid historic sends affect the daily cap. */
 function normalizeLegacySendHistory(
   value: unknown,
 ): LegacyPromotionalSendHistory {
@@ -164,6 +180,8 @@ async function readStateFile(): Promise<ActivationJourneyPersistedState> {
     const parsed: unknown = JSON.parse(raw);
     return normalizeState(parsed);
   } catch {
+    // Missing or corrupt state means "journey not started". Re-anchoring is
+    // safe: a fresh anchor simply restarts the offsets from now.
     return emptyState();
   }
 }
@@ -185,8 +203,17 @@ function enqueueWrite(state: ActivationJourneyPersistedState): void {
   const attempt = async (): Promise<void> => {
     const filePath = getActivationJourneyFilePath();
     await mkdir(dirname(filePath), { recursive: true });
+    // Write-and-rename, not write-in-place. A torn write makes
+    // `normalizeState` fall back to `emptyState()`, which would discard every
+    // `sentAt` latch and re-anchor the journey -- turning a crash into "send
+    // all four campaigns again". Re-anchoring alone is harmless; losing the
+    // latches breaks the at-most-once contract this module exists to keep.
     const tempPath = `${filePath}.${process.pid}.tmp`;
     try {
+      // fsync before rename: without it the rename can land while the temp
+      // file's contents are still buffered, so power loss exposes a
+      // zero-length file -- which reads back as empty state and discards
+      // every send latch, the exact failure the rename is here to prevent.
       const handle = await open(tempPath, 'w');
       try {
         await handle.writeFile(
@@ -203,9 +230,17 @@ function enqueueWrite(state: ActivationJourneyPersistedState): void {
       throw error;
     }
   };
+  // A failed write must not poison later writes; the in-memory state stays
+  // authoritative and the next mutation retries persistence.
   writeChain = writeChain.then(attempt, attempt).catch(() => undefined);
 }
 
+/**
+ * Mutations serialize on this chain: `mutateState` suspends at `await
+ * loadState()`, so two concurrent callers would otherwise clone the same base
+ * state and overwrite each other's `stateCache` assignment, silently dropping
+ * all but the last latch.
+ */
 let mutationChain: Promise<unknown> = Promise.resolve();
 
 function mutateState(
@@ -231,6 +266,10 @@ export async function readActivationJourneyState(): Promise<ActivationJourneyPer
   return cloneState(await loadState());
 }
 
+/**
+ * Anchor the journey. Idempotent: the first recorded open wins forever, so a
+ * relaunch cannot slide every first-open-anchored campaign forward.
+ */
 export function recordFirstOpen(
   now: string,
 ): Promise<ActivationJourneyMutationResult> {
@@ -241,8 +280,24 @@ export function recordFirstOpen(
   });
 }
 
+/**
+ * Minimum spacing between persisted activity samples.
+ *
+ * The anchor is read by campaigns whose shortest offset is ten minutes, so
+ * minute-level resolution is ample. Without this every window focus would
+ * clone state, serialize JSON, and write a file — alt-tabbing between apps
+ * would hit the disk each time. The cost is that the anchor can lag true
+ * activity by up to a minute, which at worst fires an abandonment campaign a
+ * minute early.
+ */
 const ACTIVITY_RESOLUTION_MS = 60_000;
 
+/**
+ * Advance the abandonment anchor. Monotonic — a stale or clock-skewed sample
+ * must never pull `lastActiveAt` backwards, which would make an
+ * abandonment-anchored campaign appear due earlier than it is — and throttled
+ * to {@link ACTIVITY_RESOLUTION_MS}.
+ */
 export function recordActivity(
   now: string,
 ): Promise<ActivationJourneyMutationResult> {
@@ -264,6 +319,17 @@ export function recordActivity(
   });
 }
 
+/** Assign the holdout cohort once; re-rolling would corrupt the experiment. */
+export function assignHoldout(
+  holdout: boolean,
+): Promise<ActivationJourneyMutationResult> {
+  return mutateState((state) => {
+    if (state.holdout !== null) return false;
+    state.holdout = holdout;
+    return true;
+  });
+}
+
 export function latchCampaignSent(
   id: ActivationCampaignId,
   now: string,
@@ -276,6 +342,10 @@ export function latchCampaignSent(
   });
 }
 
+/**
+ * Record why a campaign did not fire. A campaign that already sent is
+ * terminal: suppressing it afterwards would misreport a delivered campaign.
+ */
 export function latchCampaignSuppressed(
   id: ActivationCampaignId,
   reason: CampaignSuppressionReason,
@@ -306,6 +376,14 @@ export function latchCampaignClicked(
   });
 }
 
+/**
+ * Undo a send latch after the OS refused to present the notification, leaving
+ * a suppression record in its place so the campaign is retried.
+ *
+ * No-ops when the campaign is not currently latched as sent: the failure
+ * callback is async and a later evaluation may already have moved the record
+ * on, and re-clearing then would resurrect a campaign that genuinely sent.
+ */
 export function unlatchCampaignDeliveryFailure(
   campaignId: ActivationCampaignId,
   now: string,
@@ -323,6 +401,21 @@ export function unlatchCampaignDeliveryFailure(
   });
 }
 
+/**
+ * Release `delivery-failed` holds that are at least `minAgeMs` old so the
+ * next evaluation retries them. Called only from the event-driven recompute
+ * path: a denied OS does not change on a timer, so the scheduler's own
+ * heartbeat must never call this, or a permanently refused banner would be
+ * re-presented daily for the life of the window.
+ *
+ * The age bound exists because "event" includes the window-focus anchor
+ * write, which fires as often as once a minute of active use. Without it a
+ * refused banner would be re-asked every minute -- a notification, two
+ * fsynced writes, and a delivered/failed telemetry pair per cycle -- for
+ * exactly the users who denied authorization. A hold younger than the bound
+ * is left alone; launch, resume, and preference changes still retry once a
+ * day has passed, which is as often as any promotional send may happen.
+ */
 export function releaseDeliveryFailures(
   now: string,
   minAgeMs: number,
@@ -336,6 +429,9 @@ export function releaseDeliveryFailures(
         record.suppressedAt === undefined
           ? NaN
           : Date.parse(record.suppressedAt);
+      // An unparseable stamp releases: holding forever on corrupt data would
+      // silently retire the banner, which is the failure mode latches exist
+      // to prevent.
       if (!Number.isNaN(failedAtMs) && nowMs - failedAtMs < minAgeMs) return;
       delete record.suppressedAt;
       delete record.suppressedReason;
@@ -346,6 +442,7 @@ export function releaseDeliveryFailures(
   });
 }
 
+/** Merge legacy signals and the processing marker in the existing atomic snapshot. */
 export function mergeLegacyChecklistSignals(
   signals: Partial<Record<ActivationSignalName, string>>,
 ): Promise<ActivationJourneyMutationResult> {
@@ -361,6 +458,11 @@ export function mergeLegacyChecklistSignals(
   });
 }
 
+/**
+ * Record the first observation of an activation signal. Idempotent: the
+ * earliest observation wins, so a later re-observation cannot move the stamp
+ * forward and make a long-active user look freshly activated.
+ */
 export function latchActivationSignal(
   name: ActivationSignalName,
   now: string,
@@ -372,7 +474,23 @@ export function latchActivationSignal(
   });
 }
 
+/**
+ * Await every queued write. Called on quit so a latch recorded moments before
+ * shutdown is not lost -- an un-drained `latchCampaignSent` would re-fire that
+ * campaign on the next launch.
+ */
 export async function drainActivationJourneyWrites(): Promise<void> {
+  // Drain mutations FIRST: a mutation still in flight has not reached
+  // `enqueueWrite` yet, so awaiting only `writeChain` would resolve without
+  // it. That is the "banner shown, send latch lost, campaign re-fires next
+  // launch" case this whole module exists to prevent.
   await mutationChain.catch(() => undefined);
   await writeChain.catch(() => undefined);
+}
+
+export function resetActivationJourneyStateForTests(): void {
+  stateCache = null;
+  stateLoad = null;
+  writeChain = Promise.resolve();
+  mutationChain = Promise.resolve();
 }

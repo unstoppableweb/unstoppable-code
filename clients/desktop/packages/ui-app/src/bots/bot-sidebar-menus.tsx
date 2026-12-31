@@ -17,25 +17,22 @@ import {
 } from '@canopy/ui-shared/components';
 import {
   ArchiveIcon,
-  BulletListIcon,
   CheckIcon,
   EyeIcon,
   EyeOffIcon,
   FolderIcon,
   MoreHorizontalIcon,
   PinIcon,
-  SearchIcon,
   SettingsIcon,
   ShareIcon,
-  TaskIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
-import { BOT_WORK_COPY } from './work/bot-work-copy';
 import {
   BOT_SHARE_COPY,
   BOTS_COPY,
   BOTS_WRITE_FAILURE_COPY,
 } from './bots-copy';
 
+/** A project a Bot can be pinned to: the host's projects in context. */
 export interface BotsMenuProject {
   readonly id: string;
   readonly name: string;
@@ -43,8 +40,6 @@ export interface BotsMenuProject {
 
 type BotRowMenuKey =
   | 'settings'
-  | 'open-work'
-  | 'search-history'
   | 'share'
   | 'pin-to-top'
   | 'pin-to-project'
@@ -58,14 +53,34 @@ export interface BotRowMenuInput {
   readonly bot: BotRecord;
   readonly actions: BotsSidebarActions;
   readonly projects: readonly BotsMenuProject[];
+  /** Set on a row pinned under this project: its menu unpins it there. */
   readonly pinnedProjectId?: string;
+  /** The row's automation id for a menu suffix (`testIdFor`). */
   readonly testIdFor: (suffix: string) => string;
+  /**
+   * Opens this Bot's settings. Omitted, the menu has no Settings item. It
+   * stays enabled while a placement write is in flight: it writes nothing.
+   */
   readonly onOpenSettings?: () => void;
-  readonly onOpenWork?: () => void;
-  readonly onSearchHistory?: () => void;
+  /** CAN-9525: opens Share. Omitted, or for the default Bot, no Share item. */
   readonly onShare?: () => void;
 }
 
+/**
+ * The placement menu of a Bot row (BOTS-08), led by Settings when the host
+ * passes `onOpenSettings`. In the Bots section: Pin to
+ * top, Pin to project and Hide from sidebar, which hides the section row
+ * only: the Bot keeps running, and it never deletes the Bot or archives its
+ * primary chat. Then Archive (BOTS-56) for a custom Bot when the host offers
+ * it, which stops all the Bot's activity first; the default Bot has none.
+ * Under a project: Unpin from this project. Pinning never changes
+ * the Bots section row; Hide from sidebar and the header's Hidden Bots are
+ * its only controls. No row offers Delete (BOTS-27), so the default Bot
+ * never does. Every row is disabled while the Bot has a write in flight.
+ * Where the host serves no placement writes (`placementWritable` false), the
+ * placement items are left out rather than disabled, so the menu holds only
+ * what the host can do; it may then be empty.
+ */
 export function botRowMenuItems({
   bot,
   actions,
@@ -73,8 +88,6 @@ export function botRowMenuItems({
   pinnedProjectId,
   testIdFor,
   onOpenSettings,
-  onOpenWork,
-  onSearchHistory,
   onShare,
 }: BotRowMenuInput): ActionMenuItem<BotRowMenuKey>[] {
   const pending = actions.pendingBotIds.has(bot.botId);
@@ -94,22 +107,7 @@ export function botRowMenuItems({
             onSelect: onOpenSettings,
           },
         ];
-  if (onOpenWork !== undefined)
-    settingsItems.unshift({
-      key: 'open-work',
-      label: BOT_WORK_COPY.openWork,
-      icon: <TaskIcon />,
-      testId: testIdFor('-open-work'),
-      onSelect: onOpenWork,
-    });
-  if (onSearchHistory !== undefined)
-    settingsItems.push({
-      key: 'search-history',
-      label: BOTS_COPY.searchHistory,
-      icon: <SearchIcon />,
-      testId: testIdFor('-search-history'),
-      onSelect: onSearchHistory,
-    });
+  // Share opens the dialog only; it writes nothing, so it stays enabled.
   if (onShare !== undefined && bot.kind === 'custom')
     settingsItems.push({
       key: 'share',
@@ -160,6 +158,7 @@ export function botRowMenuItems({
       : projects.map((project) => ({
           key: `project-${project.id}`,
           label: project.name,
+          // A project name is the person's own text.
           replayBlockLabel: true,
           icon: pinned.has(project.id) ? <CheckIcon /> : <FolderIcon />,
           disabled,
@@ -207,6 +206,13 @@ export interface BotsProjectUnpinMenuInput {
   readonly actions: BotsSidebarActions;
 }
 
+/**
+ * A project's own menu rows for the Bots pinned to it (CAN-8938): "Unpin
+ * <name> Bot" for each, in pin order, as their own group. Each removes only
+ * that Bot's pin to this project and keeps its other pins. Empty when no Bot
+ * is pinned here. Rows are disabled while their Bot has a write in flight or
+ * the host offers no placement writes.
+ */
 export function botsProjectUnpinMenuItems({
   snapshot,
   projectId,
@@ -217,6 +223,7 @@ export function botsProjectUnpinMenuItems({
     return {
       key: `unpin-bot-${bot.botId}`,
       label: BOTS_COPY.unpinBotFromProject(bot.name),
+      // A Bot's name is the person's own text.
       userAuthoredLabel: true,
       icon: <PinIcon />,
       separatorBefore: index === 0,
@@ -228,64 +235,42 @@ export function botsProjectUnpinMenuItems({
   });
 }
 
+/**
+ * The Bots section header's ••• menu (BOTS-08): the hidden Bots, each of
+ * which it lists in the section again.
+ */
 export function BotsSectionMenu({
   hidden,
   actions,
   touch,
-  onOpenList,
 }: {
   readonly hidden: readonly BotRecord[];
-  readonly actions?: BotsSidebarActions;
+  readonly actions: BotsSidebarActions;
   readonly touch: boolean;
-  readonly onOpenList?: () => void;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLButtonElement>(null);
-  const listItems: ActionMenuItem[] =
-    onOpenList === undefined
-      ? []
-      : [
+  const items: ActionMenuItem[] =
+    hidden.length === 0
+      ? [
           {
-            key: 'open-list',
-            label: BOTS_COPY.openList,
-            icon: <BulletListIcon />,
-            testId: 'sidebar-bots-list',
-            onSelect: (): void => {
-              anchorRef.current?.focus();
-              onOpenList();
-            },
+            key: 'no-hidden',
+            kind: 'label',
+            label: BOTS_COPY.noHiddenBots,
+            icon: null,
           },
-        ];
-  const afterList = listItems.length > 0;
-  const hiddenItems: ActionMenuItem[] =
-    actions === undefined
-      ? []
-      : hidden.length === 0
-        ? [
-            {
-              key: 'no-hidden',
-              kind: 'label',
-              label: BOTS_COPY.noHiddenBots,
-              icon: null,
-              separatorBefore: afterList,
-            },
-          ]
-        : hidden.map((bot, index) => ({
-            key: bot.botId,
-            label: bot.name,
-            replayBlockLabel: true,
-            icon: <EyeIcon />,
-            ...(index === 0
-              ? {
-                  sectionLabel: BOTS_COPY.hiddenBotsSection,
-                  separatorBefore: afterList,
-                }
-              : {}),
-            disabled: actions.pendingBotIds.has(bot.botId),
-            testId: `sidebar-bots-hidden-${bot.botId}`,
-            onSelect: (): void => actions.showInSidebar(bot, true),
-          }));
-  const items = [...listItems, ...hiddenItems];
+        ]
+      : hidden.map((bot, index) => ({
+          key: bot.botId,
+          label: bot.name,
+          // A Bot name is the person's own text.
+          replayBlockLabel: true,
+          icon: <EyeIcon />,
+          ...(index === 0 ? { sectionLabel: BOTS_COPY.hiddenBotsSection } : {}),
+          disabled: actions.pendingBotIds.has(bot.botId),
+          testId: `sidebar-bots-hidden-${bot.botId}`,
+          onSelect: (): void => actions.showInSidebar(bot, true),
+        }));
   return (
     <span className="relative inline-flex">
       <RailIconButton
@@ -296,6 +281,8 @@ export function BotsSectionMenu({
         aria-haspopup="menu"
         aria-expanded={open}
         data-testid="sidebar-bots-menu"
+        tone="section"
+        hoverSurface
         revealOnItemHover={!touch}
         coarsePointerTarget
         onClick={(): void => setOpen(!open)}
@@ -323,6 +310,7 @@ export function BotsSectionMenu({
   );
 }
 
+/** One sentence for a failed placement write. */
 export function botsWriteFailureCopy(reason: BotsWriteFailureReason): string {
   switch (reason) {
     case 'revision_conflict':

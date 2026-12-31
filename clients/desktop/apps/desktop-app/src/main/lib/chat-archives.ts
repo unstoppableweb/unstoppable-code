@@ -47,6 +47,7 @@ export async function readChatArchivesFile(
   worktreeId: string,
   selection: ChatReadSelection = {},
 ): Promise<ArchivedChatsFile> {
+  // Lazy import breaks the compatibility archive/state projection cycle.
   const { getChatStateService } =
     await import('../services/chat-state-service');
   return getChatStateService().getCompatibilityArchives(
@@ -58,6 +59,7 @@ export async function readChatArchivesFile(
   );
 }
 
+/** Commit only the scopes returned to the legacy chat owner by settings.load. */
 export async function expireAppAdvisorArchives(
   worktreeId: string,
   beforeMs: number,
@@ -67,6 +69,7 @@ export async function expireAppAdvisorArchives(
   await getChatStateService().expireAppAdvisorArchives(worktreeId, beforeMs);
 }
 
+/** Metadata-only archive read without migration, recovery or checkpoint writes. */
 export async function readChatArchiveMetadata(
   projectId: string,
   worktreeId: string,
@@ -78,6 +81,7 @@ export async function readChatArchiveMetadata(
   });
   if ((await storage.authority()) === 'v1') {
     const legacy = await readChatArchivesFileUnlocked(projectId, worktreeId);
+    // Migration can publish authority and remove the legacy file during the read.
     if ((await storage.authority()) === 'v1') return legacy;
   }
   const { archive } = await storage.indexes();
@@ -90,6 +94,11 @@ export async function readChatArchiveMetadata(
   };
 }
 
+/**
+ * Compatibility index reader. Only a missing file projects as an empty index;
+ * malformed content fails closed so destructive callers cannot mistake
+ * corruption for an authoritative empty store.
+ */
 export async function readChatArchivesFileForIndex(
   projectId: string,
   worktreeId: string,
@@ -136,12 +145,14 @@ async function readChatArchivesFileStrict(
 
 class ChatArchiveFileCorruptionError extends Error {}
 
+/** Deprecated compatibility adapter; canonical persistence is service-owned. */
 export async function writeChatArchivesFile(
   projectId: string,
   worktreeId: string,
   data: ArchivedChatsFile,
   options: { authoritative?: boolean } = {},
 ): Promise<void> {
+  // Lazy import breaks the compatibility archive/state projection cycle.
   const { getChatStateService } =
     await import('../services/chat-state-service');
   await getChatStateService().replaceCompatibilityArchives(
@@ -151,11 +162,34 @@ export async function writeChatArchivesFile(
   );
 }
 
+/** Deprecated compatibility adapter; canonical persistence is service-owned. */
+export async function removeChatArchive(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+): Promise<ArchivedChatEntry | null> {
+  // Lazy import breaks the compatibility archive/state projection cycle.
+  const { getChatStateService } =
+    await import('../services/chat-state-service');
+  return getChatStateService().removeCompatibilityArchive(
+    { projectId, worktreeId },
+    chatId,
+  );
+}
+
+/**
+ * Millisecond timestamp of the tab's most recent activity: the last message's
+ * timestamp when present, else `createdAt`. Session resumability tracks when
+ * the chat was last USED — a months-old chat that talked to its provider
+ * yesterday resumes fine, while `createdAt` would wrongly mark it stale.
+ */
 export function getPersistedTabLastActivityAt(tab: PersistedChatTab): number {
   const createdAt = Date.parse(tab.createdAt);
   let latest = Number.isFinite(createdAt) ? createdAt : 0;
   if (tab.transcript)
     return Math.max(latest, tab.transcript.lastMessageAt ?? 0);
+  // Messages are appended chronologically; walk from the end until a usable
+  // timestamp appears so long transcripts stay O(1) in practice.
   for (let index = tab.messages.length - 1; index >= 0; index -= 1) {
     const timestamp = tab.messages[index]?.timestamp;
     if (typeof timestamp === 'number' && Number.isFinite(timestamp)) {
@@ -166,6 +200,7 @@ export function getPersistedTabLastActivityAt(tab: PersistedChatTab): number {
   return latest;
 }
 
+/** Whether the tab's provider session is young enough to attempt a resume. */
 export function isTabWithinRestoreWindow(
   tab: PersistedChatTab,
   now: number,

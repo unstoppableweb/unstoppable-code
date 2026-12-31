@@ -66,12 +66,21 @@ function reply(text: string, isError = false): CallToolResult {
 const STALE_CURSOR =
   'The tool list or query changed since this search began. Search again without a cursor.';
 
+/**
+ * A continuation position, bound to the query and the catalog revision it
+ * was issued for. `kind` is `d` for a declaration and `m` for matches.
+ */
 interface Position {
   readonly kind: 'd' | 'm';
   readonly offset: number;
   readonly chunk: number;
 }
 
+/**
+ * An unkeyed digest that ties a position to its query and catalog revision.
+ * It detects stale or reused cursors, not forgery: a forged cursor can only
+ * reach positions in the same catalog and query.
+ */
 function cursorBinding(revision: string, query: string, at: Position): string {
   return createHash('sha256')
     .update(JSON.stringify([revision, query, at.kind, at.offset, at.chunk]))
@@ -83,6 +92,7 @@ function issueCursor(revision: string, query: string, at: Position): string {
   return `${at.kind}.${at.offset}.${at.chunk}.${cursorBinding(revision, query, at)}`;
 }
 
+/** Parses a cursor this revision issued for this query, else undefined. */
 function readCursor(
   cursor: string,
   revision: string,
@@ -106,6 +116,7 @@ function splitsCharacter(text: string, index: number): boolean {
   );
 }
 
+/** Measure the final JSON text, including escaped quotes inside a chunk. */
 function textPage(
   text: string,
   offset: number,
@@ -137,6 +148,11 @@ function preview(description: string | undefined): string | undefined {
   return description.slice(0, end) + '…';
 }
 
+/**
+ * Searches one server's catalog. `revision` identifies that catalog's
+ * content: a cursor issued under another revision or query is refused, so a
+ * reply never joins pages of two catalogs.
+ */
 export function searchDeferredMcpTools(
   tools: readonly CatalogTool[],
   args: unknown,

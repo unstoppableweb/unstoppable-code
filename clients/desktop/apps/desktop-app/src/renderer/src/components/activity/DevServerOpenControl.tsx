@@ -12,9 +12,20 @@ import {
 
 interface DevServerOpenControlProps {
   hits: DevServerHit[];
+  /** Worktree context used to route `in-app` opens to the Browser tab. */
   context: DevServerOpenContext;
 }
 
+/**
+ * "Open dev server URL" affordance rendered inside the live script ribbon and
+ * the enlarged run modal. A single hit renders as a direct button; two or
+ * more hits render as an `Open (N)` trigger that opens a small menu of
+ * deduped URLs.
+ *
+ * Only hits already validated by detection (http/https) are rendered, but
+ * each open click defensively re-checks the protocol; non-http(s) URLs are
+ * ignored.
+ */
 export function DevServerOpenControl({
   hits,
   context,

@@ -1,28 +1,20 @@
-import { parseSteeringCapabilities } from '@canopy/protocol/remote-control/shell/input-delivery';
+import { lstat, readdir, realpath } from 'node:fs/promises';
 import {
-  servesHistoryScope,
-  createHistoryTranscriptReader,
-  type AdmitHistoryWrite,
-} from './chat-host-history-transcript';
-import type { CanopyHandlerContext } from '@canopy/core-runtime';
-import { lstat, realpath } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import {
   CanopyOperationError,
   canopyInvalidArgumentError,
   defineRuntimeModule,
-  isDesktopPeerCaller,
   type RuntimeModule,
 } from '@canopy/core-runtime';
 import { ChatScopePathEscapeError } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
-import {
-  assertFolderHoldsNoLinks,
-  assertNoSymlinkChain,
-  DerivedChatStorageConfinementTransientError,
-  errorCodeOf,
-  isStrictlyInside,
-  isTransientConfinementFsError,
-} from '@canopy/core-runtime/node/chat/storage/confined-fs';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 import {
   projectChatRuntimeEvidence,
@@ -30,7 +22,6 @@ import {
   projectChatTabFacts,
 } from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
 import { ChatStateRepositoryLoadError } from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
-import { projectUndeliveredInputs } from '@canopy/core-runtime/node/chat/state/services/chat-input-delivery-state';
 import { ChildPageRowTooLargeError } from '@canopy/core-runtime/node/chat/state/lib/child-page-budget';
 import { fitDaemonBoundedBlockPage } from './chat-host-bounded-block-page';
 import {
@@ -40,48 +31,30 @@ import {
   portableDaemonTranscriptBlocks,
 } from './chat-host-transcript-projection';
 import { isDaemonWorkflowChatScope } from './chat-host-events';
-import { createFileLookups } from '@canopy/core-runtime/node';
-import {
-  confinedChatFileRefs,
-  type DaemonChatFileRef,
-  type DaemonChatFileRoots,
-} from './chat-host-file-roots';
-import { keepPageFiles } from './chat-host-page-files';
-import { projectSavedTab } from './chat-host-saved-tab';
-import { workflowScopeOpen } from './chat-host-workflow-scopes';
 import {
   IdentifierValidationError,
   isValidId,
 } from '@canopy/core-runtime/node/identifiers';
-import {
-  STORAGE_OWNERSHIP,
-  StorageWriteRefusedError,
-  type StorageOwnershipRow,
-} from '@canopy/core-runtime/storage';
+import { StorageWriteRefusedError } from '@canopy/core-runtime/storage';
 import { getProviderForModel } from './chat-repository-port';
-import { chatDisplayLabel, chatTabLabel } from '@canopy/protocol';
+import { chatDisplayLabel } from '@canopy/protocol';
 import { classifyChatScopeProject } from '@canopy/protocol/chat-targets';
 import {
   CORE_CHAT_SCOPE_GRANTS,
-  CORE_CHAT_SECRET_REQUEST_MAX_SECRETS,
   CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION,
   CORE_QUERY_DEFINITIONS,
   CoreChatSnapshotGetResultSchema,
   CoreChatTranscriptBlocksPageResultSchema,
   type CanopyQueryParams,
   type CanopyQueryResult,
-  type CoreChatUndeliveredInput,
   type CanopyStreamCursor,
   type CoreChatNoBillingSource,
-  type CoreChatRefusedInput,
-  type CoreChatTabFacts,
   type CoreChatTabSettings,
   type CoreChatTabUsage,
   type CoreChatTodoItem,
   type CoreChatTranscriptSearchResult,
   type CoreChatUsageLimit,
 } from '@canopy/protocol/canopy-core';
-import { isAgentSecretName } from '@canopy/protocol/agent-secrets';
 import {
   daemonToArchivedChatSummary,
   isChatScopeWriterLockError,
@@ -104,13 +77,7 @@ import {
   type DaemonWorkspaceS2ScopeUnservedCode,
 } from './chat-workspace-port-s2';
 
-export {
-  assertNoSymlinkChain,
-  DerivedChatStorageConfinementTransientError,
-  errorCodeOf,
-  isTransientConfinementFsError,
-};
-
+/** The `core.chat.*` queries this module registers on the daemon chat host. */
 export const DAEMON_CHAT_READ_OPERATIONS = [
   'core.chat.list',
   'core.chat.snapshot.get',
@@ -156,6 +123,10 @@ const UNSERVED_SCOPE_MESSAGES: Record<UnservedScopeCode, string> = {
 
 const MAX_TODO_ID_LENGTH = 512;
 
+/**
+ * Canonical filenames inside `chat-storage-v2/<scopeId>` reached by load,
+ * journal replay/recovery, and checkpointing.
+ */
 const DERIVED_STORAGE_ENTRY_FILES = [
   'live-index.json',
   'archive-index.json',
@@ -175,16 +146,187 @@ const DERIVED_STORAGE_SUBDIRECTORIES = [
   'transcripts',
 ] as const;
 
-const LEGACY_FILE_SUFFIXES = ['', '.bak', '.previous', '.interrupted'] as const;
+const TRANSIENT_CONFINEMENT_FS_ERROR_CODES = new Set([
+  'EACCES',
+  'EAGAIN',
+  'EBUSY',
+  'EIO',
+  'EMFILE',
+  'ENFILE',
+  'EPERM',
+]);
 
-function legacyFileNames(fileName: string): string[] {
-  return LEGACY_FILE_SUFFIXES.map((suffix) => `${fileName}${suffix}`);
+function errorCodeOf(error: unknown): unknown {
+  return typeof error === 'object' && error !== null
+    ? Reflect.get(error, 'code')
+    : undefined;
 }
 
-async function assertSiblingFilesConfined(
+function isTransientConfinementFsError(error: unknown): boolean {
+  const code = errorCodeOf(error);
+  return (
+    typeof code === 'string' && TRANSIENT_CONFINEMENT_FS_ERROR_CODES.has(code)
+  );
+}
+
+/**
+ * Thrown when derived chat storage confinement cannot be established due to a
+ * transient filesystem error (for example `EACCES`/`EAGAIN`/`EBUSY`/`EIO`/
+ * `EMFILE`/`ENFILE`/`EPERM` or a concurrent vanish race) rather than a real
+ * symlink or path-escape violation. Callers still fail closed for the read,
+ * while background indexers may schedule a guarded retry.
+ */
+export class DerivedChatStorageConfinementTransientError extends Error {
+  readonly fsCause: unknown;
+  constructor(cause: unknown) {
+    super(
+      'Transient filesystem error while verifying chat storage confinement.',
+    );
+    this.name = 'DerivedChatStorageConfinementTransientError';
+    this.fsCause = cause;
+  }
+}
+
+function isStrictlyInside(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return !(
+    rel === '' ||
+    rel === '.' ||
+    rel === '..' ||
+    rel.startsWith(`..${sep}`) ||
+    rel.startsWith('../') ||
+    rel.startsWith('..\\') ||
+    isAbsolute(rel)
+  );
+}
+
+async function resolveRealPathConfined(
+  entryPath: string,
+  realScopeRoot: string,
+): Promise<'ok' | 'vanished'> {
+  let resolved: string;
+  try {
+    resolved = await realpath(entryPath);
+  } catch (error) {
+    if (errorCodeOf(error) === 'ENOENT') {
+      // Confirm the entry genuinely vanished (for example, an atomic
+      // checkpoint temp file renamed away) rather than being replaced by a
+      // dangling symlink.
+      try {
+        const rechecked = await lstat(entryPath);
+        if (rechecked.isSymbolicLink()) throw new ChatScopePathEscapeError();
+      } catch (recheckError) {
+        if (errorCodeOf(recheckError) === 'ENOENT') return 'vanished';
+        if (recheckError instanceof ChatScopePathEscapeError)
+          throw recheckError;
+        if (isTransientConfinementFsError(recheckError)) {
+          throw new DerivedChatStorageConfinementTransientError(recheckError);
+        }
+        throw new ChatScopePathEscapeError();
+      }
+      return 'vanished';
+    }
+    if (isTransientConfinementFsError(error)) {
+      throw new DerivedChatStorageConfinementTransientError(error);
+    }
+    throw new ChatScopePathEscapeError();
+  }
+  if (!isStrictlyInside(realScopeRoot, resolved)) {
+    throw new ChatScopePathEscapeError();
+  }
+  return 'ok';
+}
+
+export async function assertNoSymlinkChain(
+  baseDir: string,
+  segments: readonly string[],
+  finalKind: 'directory' | 'file',
+  realScopeRoot: string,
+): Promise<boolean> {
+  let current = baseDir;
+  for (let index = 0; index < segments.length; index += 1) {
+    current = join(current, segments[index]);
+    let stats: Awaited<ReturnType<typeof lstat>>;
+    try {
+      stats = await lstat(current);
+    } catch (error) {
+      if (errorCodeOf(error) === 'ENOENT') return false;
+      if (isTransientConfinementFsError(error)) {
+        throw new DerivedChatStorageConfinementTransientError(error);
+      }
+      throw new ChatScopePathEscapeError();
+    }
+    const expectDir = index < segments.length - 1 || finalKind === 'directory';
+    if (
+      stats.isSymbolicLink() ||
+      (expectDir ? !stats.isDirectory() : !stats.isFile())
+    ) {
+      throw new ChatScopePathEscapeError();
+    }
+    const status = await resolveRealPathConfined(current, realScopeRoot);
+    if (status === 'vanished') return false;
+  }
+  return true;
+}
+
+/**
+ * Traversal cap for symlink confinement under a scope's `chat-storage-v2/<scope>`
+ * tree. Every symlink is rejected before descending, so directory cycles are
+ * impossible; 32 accommodates the deepest supported storage layouts (such as
+ * `transcripts/delegations/<chatId>/registry/<ownerDigest>/index/<category>/<key>.json`
+ * at 7 nested directories) with generous headroom while bounding pathological trees.
+ */
+const MAX_DERIVED_STORAGE_CONFINEMENT_DEPTH = 32;
+
+async function assertDirectoryEntriesConfined(
+  directory: string,
+  realScopeRoot: string,
+  remainingDepth: number,
+): Promise<void> {
+  let names: string[];
+  try {
+    names = await readdir(directory);
+  } catch (error) {
+    if (errorCodeOf(error) === 'ENOENT') return;
+    if (isTransientConfinementFsError(error)) {
+      throw new DerivedChatStorageConfinementTransientError(error);
+    }
+    throw new ChatScopePathEscapeError();
+  }
+  for (const name of names) {
+    const entryPath = join(directory, name);
+    let stats: Awaited<ReturnType<typeof lstat>>;
+    try {
+      stats = await lstat(entryPath);
+    } catch (error) {
+      if (errorCodeOf(error) === 'ENOENT') continue;
+      if (isTransientConfinementFsError(error)) {
+        throw new DerivedChatStorageConfinementTransientError(error);
+      }
+      throw new ChatScopePathEscapeError();
+    }
+    if (stats.isSymbolicLink()) {
+      throw new ChatScopePathEscapeError();
+    }
+    const status = await resolveRealPathConfined(entryPath, realScopeRoot);
+    if (status === 'vanished') continue;
+    if (stats.isDirectory()) {
+      if (remainingDepth <= 0) {
+        throw new ChatScopePathEscapeError();
+      }
+      await assertDirectoryEntriesConfined(
+        entryPath,
+        realScopeRoot,
+        remainingDepth - 1,
+      );
+    }
+  }
+}
+
+async function assertScopeSiblingFilesConfined(
   workspaceRoot: string,
   directoryName: string,
-  fileNames: readonly string[],
+  scopeId: string,
   realWorkspaceRoot: string,
 ): Promise<void> {
   const dirExists = await assertNoSymlinkChain(
@@ -194,20 +336,48 @@ async function assertSiblingFilesConfined(
     realWorkspaceRoot,
   );
   if (!dirExists) return;
-  const directory = join(workspaceRoot, directoryName);
-  await Promise.all(
-    fileNames.map((fileName) =>
-      assertNoSymlinkChain(directory, [fileName], 'file', realWorkspaceRoot),
-    ),
-  );
+  const dirPath = join(workspaceRoot, directoryName);
+  let names: string[];
+  try {
+    names = await readdir(dirPath);
+  } catch (error) {
+    if (errorCodeOf(error) === 'ENOENT') return;
+    if (isTransientConfinementFsError(error)) {
+      throw new DerivedChatStorageConfinementTransientError(error);
+    }
+    throw new ChatScopePathEscapeError();
+  }
+  const prefix = `${scopeId}.`;
+  for (const name of names) {
+    if (name !== scopeId && !name.startsWith(prefix)) continue;
+    const entryPath = join(dirPath, name);
+    let stats: Awaited<ReturnType<typeof lstat>>;
+    try {
+      stats = await lstat(entryPath);
+    } catch (error) {
+      if (errorCodeOf(error) === 'ENOENT') continue;
+      if (isTransientConfinementFsError(error)) {
+        throw new DerivedChatStorageConfinementTransientError(error);
+      }
+      throw new ChatScopePathEscapeError();
+    }
+    if (stats.isSymbolicLink() || !stats.isFile()) {
+      throw new ChatScopePathEscapeError();
+    }
+    await resolveRealPathConfined(entryPath, realWorkspaceRoot);
+  }
 }
 
-type CheckedStorage = 'opened files' | 'whole folder';
-
+/**
+ * Re-verifies symlink confinement on the workspace ancestors and the sibling
+ * `chat-storage-v2` and `chat-storage-manifests` paths that
+ * `ChatStorageV2.fromLegacyPaths` derives from `resolveChatTabsFilePath`,
+ * preventing an in-workspace symlink from escaping `dataRoot` or redirecting
+ * into an unserved scope before repository I/O runs.
+ */
 export async function assertDerivedChatStorageConfined(
   dataRoot: string,
   scope: { readonly workspaceId: string; readonly worktreeId: string },
-  checked: CheckedStorage = 'opened files',
 ): Promise<void> {
   if (!isAbsolute(dataRoot)) throw new ChatScopePathEscapeError();
   const canonicalDataRoot = resolve(dataRoot);
@@ -215,43 +385,28 @@ export async function assertDerivedChatStorageConfined(
     scope.workspaceId,
     scope.worktreeId,
   );
-  if (
-    workflowScopeOpen({
-      projectId: scope.workspaceId,
-      worktreeId: scope.worktreeId,
-    })
-  )
-    return confineChatIndexPaths(
-      canonicalDataRoot,
-      'workflow-assistant-chats-v1',
-      '',
-      tabsPath,
-      checked,
-    );
+  // CAN-9908 G7: a plan explore scope's tabs and store sit in the data root.
   if (classifyChatScopeProject(scope.workspaceId) === 'plan_explore') {
-    await confinePlanExploreChatPaths(canonicalDataRoot, tabsPath, checked);
+    await confinePlanExploreChatPaths(canonicalDataRoot, tabsPath);
     return;
   }
   await confineChatIndexPaths(
     canonicalDataRoot,
+    // A Bot's and code review's chats live in their app-managed folder
+    // (CAN-9909 8a-H SC-1, SC-5a).
     ['bot', 'code_review'].includes(classifyChatScopeProject(scope.workspaceId))
       ? 'app-workspaces'
       : 'workspaces',
     scope.workspaceId,
     tabsPath,
-    checked,
   );
 }
 
 export async function confineChatIndexPaths(
   canonicalDataRoot: string,
-  namespaceRoot:
-    | 'workspaces'
-    | 'app-workspaces'
-    | 'workflow-assistant-chats-v1',
+  namespaceRoot: 'workspaces' | 'app-workspaces',
   workspaceId: string,
   tabsPath: string,
-  checked: CheckedStorage = 'opened files',
 ): Promise<void> {
   const tabsParent = dirname(tabsPath);
   const namespace = basename(tabsParent);
@@ -326,13 +481,18 @@ export async function confineChatIndexPaths(
   if (!isStrictlyInside(realDataRoot, realWorkspaceRoot)) {
     throw new ChatScopePathEscapeError();
   }
-  await confineScopeStorage(workspaceRoot, scopeId, realWorkspaceRoot, checked);
+  await confineScopeStorage(workspaceRoot, scopeId, realWorkspaceRoot);
 }
 
+/**
+ * CAN-9908 G7: a plan explore scope's legacy tabs file is
+ * `<data>/plan-explore-chats/{planId}.json` and its store
+ * `<data>/chat-storage-v2/plan-explore-chats-{planId}`
+ * (ChatStorageV2.fromLegacyPaths), all confined to the real data root.
+ */
 async function confinePlanExploreChatPaths(
   canonicalDataRoot: string,
   tabsPath: string,
-  checked: CheckedStorage,
 ): Promise<void> {
   const folder = resolve(canonicalDataRoot, 'plan-explore-chats');
   const planId = basename(tabsPath, '.json');
@@ -354,23 +514,16 @@ async function confinePlanExploreChatPaths(
     }
     throw new ChatScopePathEscapeError();
   }
-  await assertSiblingFilesConfined(
+  await assertNoSymlinkChain(
     canonicalDataRoot,
-    'plan-explore-chats',
-    legacyFileNames(`${planId}.json`),
-    realDataRoot,
-  );
-  await assertSiblingFilesConfined(
-    canonicalDataRoot,
-    'chat-journals',
-    legacyFileNames(`${planId}.jsonl`),
+    ['plan-explore-chats', `${planId}.json`],
+    'file',
     realDataRoot,
   );
   await confineScopeStorage(
     canonicalDataRoot,
     `plan-explore-chats-${planId}`,
     realDataRoot,
-    checked,
   );
 }
 
@@ -378,7 +531,6 @@ async function confineScopeStorage(
   workspaceRoot: string,
   scopeId: string,
   realWorkspaceRoot: string,
-  checked: CheckedStorage,
 ): Promise<void> {
   const storageDirExists = await assertNoSymlinkChain(
     workspaceRoot,
@@ -388,34 +540,41 @@ async function confineScopeStorage(
   );
   if (storageDirExists) {
     const storageDir = join(workspaceRoot, 'chat-storage-v2', scopeId);
-    await Promise.all([
-      ...DERIVED_STORAGE_ENTRY_FILES.map((fileName) =>
-        assertNoSymlinkChain(storageDir, [fileName], 'file', realWorkspaceRoot),
-      ),
-      ...DERIVED_STORAGE_SUBDIRECTORIES.map((directoryName) =>
-        assertNoSymlinkChain(
-          storageDir,
-          [directoryName],
-          'directory',
-          realWorkspaceRoot,
-        ),
-      ),
-    ]);
-    if (checked === 'whole folder') await assertFolderHoldsNoLinks(storageDir);
+    for (const fileName of DERIVED_STORAGE_ENTRY_FILES) {
+      await assertNoSymlinkChain(
+        workspaceRoot,
+        ['chat-storage-v2', scopeId, fileName],
+        'file',
+        realWorkspaceRoot,
+      );
+    }
+    for (const dirName of DERIVED_STORAGE_SUBDIRECTORIES) {
+      await assertNoSymlinkChain(
+        workspaceRoot,
+        ['chat-storage-v2', scopeId, dirName],
+        'directory',
+        realWorkspaceRoot,
+      );
+    }
+    await assertDirectoryEntriesConfined(
+      storageDir,
+      realWorkspaceRoot,
+      MAX_DERIVED_STORAGE_CONFINEMENT_DEPTH,
+    );
   }
-  const siblings: ReadonlyArray<readonly [string, readonly string[]]> = [
-    ['chat-storage-manifests', [`${scopeId}.json`]],
-    ['chats', legacyFileNames(`${scopeId}.json`)],
-    ['chat-archives', legacyFileNames(`${scopeId}.json`)],
-    ['chat-journals', legacyFileNames(`${scopeId}.jsonl`)],
-  ];
-  for (const [directoryName, fileNames] of siblings)
-    await assertSiblingFilesConfined(
+  for (const siblingDir of [
+    'chat-storage-manifests',
+    'chats',
+    'chat-archives',
+    'chat-journals',
+  ] as const) {
+    await assertScopeSiblingFilesConfined(
       workspaceRoot,
-      directoryName,
-      fileNames,
+      siblingDir,
+      scopeId,
       realWorkspaceRoot,
     );
+  }
 }
 
 function unservedRevision(): CanopyOperationError {
@@ -431,20 +590,11 @@ export function unservedScope(
   code: UnservedScopeCode,
   cause: unknown,
 ): CanopyOperationError {
-  const refusal = unwrapCauseChain(cause).find(
-    (
-      error,
-    ): error is
-      | DaemonWorkspaceScopeUnservedError
-      | DaemonWorkspaceS2ScopeUnservedError =>
-      error instanceof DaemonWorkspaceScopeUnservedError ||
-      error instanceof DaemonWorkspaceS2ScopeUnservedError,
-  );
   return new CanopyOperationError(
     {
       kind: 'capability_unavailable',
       message: UNSERVED_SCOPE_MESSAGES[code],
-      details: { reason: refusal?.code === code ? refusal.reason : code },
+      details: { reason: code },
       retry: { kind: 'never' },
     },
     cause,
@@ -462,6 +612,11 @@ export function unwrapCauseChain(error: unknown): unknown[] {
   return chain;
 }
 
+/**
+ * Translates repository, port, and storage errors into fixed-message typed
+ * operation errors. Never copies raw filesystem or storage messages across the
+ * portable wire boundary.
+ */
 export function translateChatReadError(
   error: unknown,
   operation:
@@ -595,6 +750,7 @@ type TranscriptOperation =
 
 type ArchiveGetOperation = 'core.chat.archive.get';
 
+/** Repository failures have fixed messages so host paths never reach the wire. */
 function translateTranscriptRepositoryError(
   error: unknown,
   operation: TranscriptOperation | ArchiveGetOperation,
@@ -604,6 +760,7 @@ function translateTranscriptRepositoryError(
     if (candidate instanceof CanopyOperationError) throw candidate;
     if (!(candidate instanceof Error)) continue;
     const message = candidate.message;
+    // search and archive.get have no staleCursor code; only pages carry it.
     const stale =
       operation !== 'core.chat.transcript.search' &&
       operation !== 'core.chat.archive.get' &&
@@ -663,18 +820,14 @@ function translateTranscriptRepositoryError(
   }
 }
 
-export function assertTranscriptSourceServed(
-  params: {
-    archivedContainerId?: string;
-    standaloneHistory?: true;
-    scope: { workspaceId: string; worktreeId: string };
-  },
-  context: CanopyHandlerContext,
-): void {
+/** Archive containers require a host adapter; never read the live store in their place. */
+export function assertTranscriptSourceServed(params: {
+  archivedContainerId?: string;
+  standaloneHistory?: true;
+}): void {
   if (
     params.archivedContainerId !== undefined ||
-    (params.standaloneHistory !== undefined &&
-      !servesHistoryScope(params.scope, context))
+    params.standaloneHistory !== undefined
   ) {
     throw new CanopyOperationError({
       kind: 'capability_unavailable',
@@ -694,40 +847,8 @@ function isInternalQueuedRequest(request: {
   );
 }
 
-function projectLiveTurn(
-  runtime: PersistedRuntime,
-  liveMessageId: string | undefined,
-): Pick<
-  CoreChatSnapshotGetResult['runtimeByChatId'][string],
-  'activeTurnId' | 'steeringCapabilities' | 'activeTurnStartedAt'
-> {
-  const id = runtime.activeTurn?.userMessageId;
-  if (
-    id === undefined ||
-    id !== liveMessageId ||
-    !LIVE_TURN_STATUSES.has(runtime.status)
-  )
-    return {};
-  const caps = parseSteeringCapabilities(runtime.steeringCapabilities);
-  const startedAt = runtime.activeTurn?.startedAt;
-  return {
-    activeTurnId: id,
-    ...(typeof startedAt === 'number' &&
-      Number.isFinite(startedAt) && { activeTurnStartedAt: startedAt }),
-    ...(caps && caps.generation.length > 0 && { steeringCapabilities: caps }),
-  };
-}
-
-const LIVE_TURN_STATUSES: ReadonlySet<string> = new Set([
-  'starting',
-  'streaming',
-  'awaiting_input',
-  'completing',
-]);
-
 function projectRuntime(
   runtime: PersistedRuntime,
-  liveMessageId?: string,
 ): CoreChatSnapshotGetResult['runtimeByChatId'][string] {
   const internalIds = new Set(
     (runtime.queuedMessages ?? [])
@@ -740,40 +861,10 @@ function projectRuntime(
       (id) => !internalIds.has(id),
     ),
     queuedInputs: chatQueuedInputs(runtime),
-    ...(runtime.transientRetry && { transientRetry: runtime.transientRetry }),
     ...(runtime.lastActivityAt === undefined
       ? {}
       : { lastActivityAt: runtime.lastActivityAt }),
     evidence: projectChatRuntimeEvidence(runtime),
-    ...projectRuntimeTurn(runtime.turn),
-    ...projectLiveTurn(runtime, liveMessageId),
-  };
-}
-
-function projectRuntimeTurn(
-  turn: PersistedRuntime['turn'],
-): Pick<CoreChatSnapshotGetResult['runtimeByChatId'][string], 'turn'> {
-  if (!turn) return {};
-  const started = turn.current?.startedAtMs;
-  const nonnegative = (value: number): number =>
-    Number.isSafeInteger(value) && value > 0 ? value : 0;
-  return {
-    turn: {
-      phase: turn.phase,
-      ...(turn.phase === 'foreground' &&
-      typeof started === 'number' &&
-      Number.isSafeInteger(started) &&
-      started >= 0
-        ? { startedAtMs: started }
-        : {}),
-      background: {
-        delegations: {
-          live: nonnegative(turn.background.managed.live),
-          queued: nonnegative(turn.background.managed.queued),
-        },
-        tasks: turn.background.native.length,
-      },
-    },
   };
 }
 
@@ -878,57 +969,7 @@ function projectNoBillingSource(
 ): CoreChatNoBillingSource | undefined {
   const state = tab.aiCreditsNoBillingSource;
   if (!state || !isUsageProvider(state.provider)) return undefined;
-  return {
-    provider: state.provider,
-    detectedAt: usageCount(state.detectedAt),
-    ...(typeof state.userMessageId === 'string' && state.userMessageId !== ''
-      ? { userMessageId: state.userMessageId }
-      : {}),
-    ...(state.signInResolves === true ? { signInResolves: true } : {}),
-    ...ownerOf(state.billingOwner),
-    ...(state.stamped === true ? { stamped: true } : {}),
-  };
-}
-
-function projectRefusedInputs(
-  tab: PersistedTab,
-): CoreChatRefusedInput[] | undefined {
-  const entries = (tab.aiCreditsRefusedInputs ?? []).flatMap((entry) =>
-    typeof entry.userMessageId === 'string' &&
-    entry.userMessageId !== '' &&
-    typeof entry.detectedAt === 'number' &&
-    isUsageProvider(entry.provider)
-      ? [
-          {
-            userMessageId: entry.userMessageId,
-            provider: entry.provider,
-            detectedAt: usageCount(entry.detectedAt),
-            ...(entry.signInResolves === true
-              ? { signInResolves: true as const }
-              : {}),
-            ...ownerOf(entry.billingOwner),
-          },
-        ]
-      : [],
-  );
-  return entries.length === 0 ? undefined : entries.slice(-16);
-}
-
-function projectReloadFacts(
-  tab: PersistedTab,
-): Pick<
-  CoreChatTabFacts,
-  'hasProviderSession' | 'selectedRepoId' | 'deferredToolsAllowed'
-> {
-  return {
-    hasProviderSession: tab.sdkSessionId !== undefined,
-    ...(tab.selectedRepoId === undefined
-      ? {}
-      : { selectedRepoId: tab.selectedRepoId }),
-    ...(tab.deferredToolsAllowed === undefined
-      ? {}
-      : { deferredToolsAllowed: tab.deferredToolsAllowed }),
-  };
+  return { provider: state.provider, detectedAt: usageCount(state.detectedAt) };
 }
 
 function projectTabExtras(
@@ -941,17 +982,14 @@ function projectTabExtras(
   | 'usage'
   | 'usageLimit'
   | 'noBillingSource'
-  | 'refusedInputs'
   | 'facts'
-> & { undeliveredInputs?: CoreChatUndeliveredInput[] } {
+> {
   if ((tab.kind ?? 'chat') !== 'chat') return {};
   const todos = projectTodos(tab.transcript?.todos);
   const taskTodos = projectTodos(tab.transcript?.taskTodos);
   const usage = projectTabUsage(tab.usage);
   const usageLimit = projectUsageLimit(tab);
   const noBillingSource = projectNoBillingSource(tab);
-  const refusedInputs = projectRefusedInputs(tab);
-  const undeliveredInputs = projectUndeliveredInputs(tab.inputDelivery);
   return {
     settings: projectTabSettings(tab),
     ...(todos === undefined ? {} : { todos }),
@@ -959,9 +997,7 @@ function projectTabExtras(
     ...(usage === undefined ? {} : { usage }),
     ...(usageLimit === undefined ? {} : { usageLimit }),
     ...(noBillingSource === undefined ? {} : { noBillingSource }),
-    ...(refusedInputs === undefined ? {} : { refusedInputs }),
-    ...(undeliveredInputs.length === 0 ? {} : { undeliveredInputs }),
-    facts: { ...projectChatTabFacts(tab), ...projectReloadFacts(tab) },
+    facts: projectChatTabFacts(tab),
   };
 }
 
@@ -989,169 +1025,12 @@ export function listState(
 const PENDING_QUESTION =
   CoreChatSnapshotGetResultSchema.shape.pendingQuestions.unwrap().element;
 
-const ANSWERED_QUESTION =
-  CoreChatSnapshotGetResultSchema.shape.answeredQuestions.unwrap().element;
-
-const isString = (value: unknown): boolean => typeof value === 'string';
-const isBoolean = (value: unknown): boolean => typeof value === 'boolean';
-const isStringList = (value: unknown): boolean =>
-  Array.isArray(value) && value.every(isString);
-const isPlainObject = (value: unknown): boolean =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-const QUESTION_CONTROLS = new Set([
-  'buttons',
-  'select',
-  'text',
-  'textarea',
-  'number',
-  'date',
-]);
-
-function isStoredRecord(
-  value: unknown,
-  members: Readonly<Record<string, (member: unknown) => boolean>>,
-  required: readonly string[],
-): boolean {
-  if (
-    typeof value !== 'object' ||
-    value === null ||
-    Array.isArray(value) ||
-    !isPlainObject(value)
-  )
-    return false;
-  if (!required.every((key) => Reflect.get(value, key) !== undefined))
-    return false;
-  return Object.entries(value).every(([key, member]) => {
-    const check = Object.prototype.hasOwnProperty.call(members, key)
-      ? members[key]
-      : undefined;
-    return (
-      check !== undefined && (member === undefined || check(member) === true)
-    );
-  });
-}
-
-const isNonEmptyString = (value: unknown): boolean =>
-  typeof value === 'string' && value.length > 0;
-
-const STORED_SECRET_ITEM_MEMBERS: Readonly<
-  Record<string, (value: unknown) => boolean>
-> = {
-  name: isNonEmptyString,
-  label: isString,
-  description: isString,
-  kind: (value) =>
-    value === 'password' || value === 'token' || value === 'multiline',
-  required: isBoolean,
-  hint: (value) =>
-    isStoredRecord(
-      value,
-      {
-        prefix: isString,
-        minLength: (length) =>
-          typeof length === 'number' && Number.isFinite(length),
-      },
-      [],
-    ),
-  held: isBoolean,
-};
-
-function isStoredSecretList(secrets: unknown): boolean {
-  if (
-    !Array.isArray(secrets) ||
-    secrets.length === 0 ||
-    secrets.length > CORE_CHAT_SECRET_REQUEST_MAX_SECRETS
-  )
-    return false;
-  const list: readonly unknown[] = secrets;
-  const names = new Set<string>();
-  for (const item of list) {
-    if (!isStoredRecord(item, STORED_SECRET_ITEM_MEMBERS, ['name']))
-      return false;
-    const name: unknown = Reflect.get(Object(item), 'name');
-    if (typeof name !== 'string' || !isAgentSecretName(name) || names.has(name))
-      return false;
-    names.add(name);
-  }
-  return true;
-}
-
-function isStoredSecretRequest(value: unknown): boolean {
-  return isStoredRecord(
-    value,
-    {
-      reason: isString,
-      agentName: isString,
-      accessMode: (mode) =>
-        mode === 'ask' || mode === 'full' || mode === 'cloud',
-      storage: (mode) => mode === 'encrypted' || mode === 'session',
-      secrets: isStoredSecretList,
-    },
-    ['reason', 'agentName', 'accessMode', 'storage', 'secrets'],
-  );
-}
-
-const STORED_QUESTION_MEMBERS: Readonly<
-  Record<string, (value: unknown) => boolean>
-> = {
-  id: isString,
-  header: isString,
-  question: (value) => typeof value === 'string' && value.length > 0,
-  options: isStringList,
-  multiSelect: isBoolean,
-  optionDescriptions: isStringList,
-  allowOther: isBoolean,
-  secret: isBoolean,
-  keepTextOnPick: isBoolean,
-  control: (value) => typeof value === 'string' && QUESTION_CONTROLS.has(value),
-  required: isBoolean,
-  placeholder: isString,
-  secretRequest: isStoredSecretRequest,
-};
-
-export function isStoredQuestionList(items: unknown): boolean {
-  if (!Array.isArray(items) || items.length < 1) return false;
-  return items.every((item: unknown) => {
-    if (typeof item !== 'object' || item === null || Array.isArray(item))
-      return false;
-    if (
-      STORED_QUESTION_MEMBERS.question?.(Reflect.get(item, 'question')) !==
-        true ||
-      STORED_QUESTION_MEMBERS.options?.(Reflect.get(item, 'options')) !== true
-    )
-      return false;
-    return Object.entries(item).every(([key, value]) => {
-      const check = Object.prototype.hasOwnProperty.call(
-        STORED_QUESTION_MEMBERS,
-        key,
-      )
-        ? STORED_QUESTION_MEMBERS[key]
-        : undefined;
-      return (
-        check !== undefined && (value === undefined || check(value) === true)
-      );
-    });
-  });
-}
-
-function unreadablePendingQuestion(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'internal',
-    code: 'core.chat.snapshot.invalidState',
-    message: "This chat's questions could not be read.",
-    retry: { kind: 'never' },
-  });
-}
-
 function projectSnapshot(
   scope: { workspaceId: string; worktreeId: string },
   state: CanonicalChatState,
   now: number,
   chatId?: string,
   eventsCursor?: CanopyStreamCursor,
-  liveTurn?: (chatId: string) => string | undefined,
-  forDesktop = false,
-  fileRefs?: ReadonlyMap<string, DaemonChatFileRef>,
 ): CoreChatSnapshotGetResult {
   const revision = state.tabsFile.revision ?? 0;
   const selectedTabs = chatId
@@ -1167,7 +1046,7 @@ function projectSnapshot(
   const queue: CoreChatSnapshotGetResult['queue'] = [];
   for (const [id, runtime] of Object.entries(state.runtimeByChatId)) {
     if (chatId && id !== chatId) continue;
-    const projected = projectRuntime(runtime, liveTurn?.(id));
+    const projected = projectRuntime(runtime);
     runtimeByChatId[id] = projected;
     const visibleQueuedIds = new Set(projected.queuedMessageIds);
     const visibleEntries = (runtime.queuedMessages ?? []).filter(
@@ -1194,8 +1073,9 @@ function projectSnapshot(
       });
     }
   }
+  // Unanswered questions of the selected live chats in the wire shape, less
+  // the host-only fact; a routed answer looks its question up by request id.
   const selectedIds = new Set(selectedTabs.map((tab) => tab.id));
-  const unreadQuestionChatIds = new Set<string>();
   const pendingQuestions = (state.tabsFile.pendingQuestions ?? []).flatMap(
     (pending) => {
       if (
@@ -1204,57 +1084,21 @@ function projectSnapshot(
         pending.dismissedAt !== undefined
       )
         return [];
-      let plain: unknown;
-      try {
-        plain = JSON.parse(
-          JSON.stringify({
-            ...pending,
-            remoteAnswerTurnId: undefined,
-            agentAnswered: undefined,
-          }),
-        );
-      } catch {
-        plain = undefined;
-      }
-      const parsed = PENDING_QUESTION.safeParse(plain);
-      if (parsed.success && isStoredQuestionList(parsed.data.questions))
-        return [parsed.data];
-      if (chatId) throw unreadablePendingQuestion();
-      unreadQuestionChatIds.add(pending.chatId);
-      return [];
+      // Plain JSON first: stored rows may be structured clones.
+      const parsed = PENDING_QUESTION.safeParse(
+        JSON.parse(
+          JSON.stringify({ ...pending, remoteAnswerTurnId: undefined }),
+        ),
+      );
+      return parsed.success ? [parsed.data] : [];
     },
-  );
-  const answeredQuestions = (state.tabsFile.pendingQuestions ?? []).flatMap(
-    (question) => {
-      if (
-        !selectedIds.has(question.chatId) ||
-        question.answeredAt === undefined ||
-        !isStoredQuestionList(question.questions)
-      )
-        return [];
-      try {
-        const plain: unknown = JSON.parse(
-          JSON.stringify({ ...question, answers: question.answers ?? [] }),
-        );
-        const parsed = ANSWERED_QUESTION.safeParse(plain);
-        return parsed.success ? [parsed.data] : [];
-      } catch {
-        return [];
-      }
-    },
-  );
-  const unread = [...unreadQuestionChatIds];
-  const readable = pendingQuestions.filter(
-    (question) => !unreadQuestionChatIds.has(question.chatId),
   );
   return {
     workspaceId: scope.workspaceId,
     worktreeId: scope.worktreeId,
     revision,
     ...(eventsCursor ? { eventsCursor } : {}),
-    ...(readable.length > 0 && { pendingQuestions: readable }),
-    ...(answeredQuestions.length > 0 && { answeredQuestions }),
-    ...(unread.length > 0 && { unreadQuestionChatIds: unread }),
+    ...(pendingQuestions.length > 0 && { pendingQuestions }),
     tabs: {
       activeTabId: state.tabsFile.activeTabId,
       items: selectedTabs.map((tab) => ({
@@ -1273,11 +1117,6 @@ function projectSnapshot(
           ? {}
           : { providerId: tab.providerType }),
         ...projectTabExtras(tab),
-        saved: projectSavedTab(
-          tab,
-          forDesktop,
-          fileRefs?.get(tab.filePath ?? ''),
-        ),
         ...(tab.transcript?.transcriptRevision === undefined
           ? {}
           : { transcriptRevision: tab.transcript.transcriptRevision }),
@@ -1353,7 +1192,6 @@ function projectChatList(
           customTitle: tab.customTitle,
           fallback: tab.title,
         }),
-        tabLabel: chatTabLabel(tab),
         state: listState(state.runtimeByChatId[tab.id]?.status),
         revision,
         createdAt: tab.createdAt,
@@ -1383,9 +1221,31 @@ function projectChatList(
   };
 }
 
+/**
+ * Live searches one caller session may run at once (CAN-9199). A search
+ * leaves the count when it ends or its signal aborts, so a cancelled search
+ * still waiting for its scope never blocks the next one; this bounds only
+ * live scans, each of which holds its scope's serial queue.
+ */
 export const DAEMON_TRANSCRIPT_SEARCHES_PER_CALLER = 2;
+/**
+ * The launching desktop's proven peer forwards every window's and main
+ * feature's search on one session, after its own admission, so it has its
+ * own larger allowance that no other caller can take.
+ */
 export const DAEMON_TRANSCRIPT_SEARCHES_PER_PEER = 8;
 
+/**
+ * Who may read which chat scope (CAN-9199: search under the Ruling 13:04
+ * Dec 12 park conditions, every other scoped chat read under Ruling 17:46
+ * Dec 13). A worker target or another authority is refused like
+ * `core.search.query` refuses it; a workflow assistant chat only for the
+ * launching desktop's proven peer, whose own workflow guard runs before it
+ * forwards. Every other unserved scope is refused by the repository's
+ * served-scope checks. The authority is compared with the caller's own; the
+ * composed daemon's `guardChatReadScope` (daemon.ts) checks the scope against
+ * the daemon's authority first, so this is the module's own floor beneath it.
+ */
 export function admitChatReadScope(
   scope: {
     workspaceId: string;
@@ -1417,35 +1277,40 @@ export function admitChatReadScope(
 }
 
 export interface DaemonChatReadsModuleOptions {
+  /** Supplies the composed chat repository once the chat host starts. */
   readonly getRepository: () => ChatStateV2Repository | undefined;
+  /** Canonical daemon data root for derived storage path confinement. */
   readonly dataRoot: string;
-  readonly ownershipRows?: readonly StorageOwnershipRow[];
-  readonly fileRoots?: DaemonChatFileRoots;
-  readonly admitScopeWrite?: AdmitHistoryWrite;
+  /**
+   * The chat host's `core.chat.events` replay (CAN-9199 S26): called before
+   * the snapshot's read, its result takes the read's revision and returns the
+   * cursor that resumes the scope's events right after it.
+   */
   readonly beginEventsSnapshot?: (scope: {
     projectId: string;
     worktreeId: string;
   }) => ((revision: number) => CanopyStreamCursor) | undefined;
+  /** Clock for archive restore-window projection; defaults to `Date.now`. */
   readonly now?: () => number;
-  readonly liveTurnMessageId?: (
-    scope: { projectId: string; worktreeId: string },
-    chatId: string,
-  ) => string | undefined;
+  /**
+   * CAN-9199 CQ-2a: the host's admission around the composed module (scope
+   * deletion fences, scope-load recovery), as the queue module takes it.
+   */
   readonly admit?: (module: RuntimeModule) => RuntimeModule;
 }
 
+/**
+ * The daemon chat host's state and transcript read module
+ * (CAN-9199 S11b/S12, design C6/C7). Reads committed chat state
+ * from the daemon's `ChatStateV2Repository` and translates unserved scope
+ * refusals into typed `capability_unavailable` errors.
+ */
 export function createDaemonChatReadsModule(
   options: DaemonChatReadsModuleOptions,
 ): RuntimeModule {
   const now = options.now ?? Date.now;
+  // In-flight searches by caller session; an entry leaves at zero.
   const searches = new Map<string, number>();
-  const fileLookups = createFileLookups();
-  const openHistoryTranscript = createHistoryTranscriptReader(
-    options.dataRoot,
-    assertNoSymlinkChain,
-    options.ownershipRows ?? STORAGE_OWNERSHIP,
-    options.admitScopeWrite,
-  );
   const requireRepository = (): ChatStateV2Repository => {
     const repository = options.getRepository();
     if (!repository) {
@@ -1487,16 +1352,13 @@ export function createDaemonChatReadsModule(
         ): Promise<CanopyQueryResult<'core.chat.transcript.page'>> => {
           admitChatReadScope(params.scope, context.caller);
           if (params.revision !== undefined) throw unservedRevision();
-          assertTranscriptSourceServed(params, context);
+          assertTranscriptSourceServed(params);
+          const repository = requireRepository();
           try {
-            const repository = params.standaloneHistory
-              ? await openHistoryTranscript(params.scope)
-              : requireRepository();
-            if (!params.standaloneHistory)
-              await assertDerivedChatStorageConfined(
-                options.dataRoot,
-                params.scope,
-              );
+            await assertDerivedChatStorageConfined(
+              options.dataRoot,
+              params.scope,
+            );
             const page = await repository.page(
               {
                 projectId: params.scope.workspaceId,
@@ -1512,23 +1374,9 @@ export function createDaemonChatReadsModule(
                 chatId: params.scope.chatId,
               },
             );
-            if (
-              !params.standaloneHistory &&
-              params.target?.kind !== 'delegation'
-            )
-              keepPageFiles(
-                repository,
-                {
-                  projectId: params.scope.workspaceId,
-                  worktreeId: params.scope.worktreeId,
-                },
-                params.scope.chatId,
-                page,
-              );
             const portable = portableDaemonTranscriptPage(
               page,
               params.view === undefined && params.target?.kind !== 'delegation',
-              isDesktopPeerCaller(context.caller),
             );
             if (
               params.target?.kind === 'delegation' &&
@@ -1555,16 +1403,13 @@ export function createDaemonChatReadsModule(
           context,
         ): Promise<CanopyQueryResult<'core.chat.transcript.blocks.page'>> => {
           admitChatReadScope(params.scope, context.caller);
-          assertTranscriptSourceServed(params, context);
+          assertTranscriptSourceServed(params);
+          const repository = requireRepository();
           try {
-            const repository = params.standaloneHistory
-              ? await openHistoryTranscript(params.scope)
-              : requireRepository();
-            if (!params.standaloneHistory)
-              await assertDerivedChatStorageConfined(
-                options.dataRoot,
-                params.scope,
-              );
+            await assertDerivedChatStorageConfined(
+              options.dataRoot,
+              params.scope,
+            );
             const request = {
               ...params,
               projectId: params.scope.workspaceId,
@@ -1615,43 +1460,12 @@ export function createDaemonChatReadsModule(
               { chatIds: [] },
               { initializeIfMissing: false },
             );
-            const eventsCursor = finishCursor?.(state.tabsFile.revision ?? 0);
-            const forDesktop = context.caller.grants.includes(
-              CORE_CHAT_SCOPE_GRANTS.host,
-            );
-            const fileRefs = forDesktop
-              ? await confinedChatFileRefs(
-                  options.dataRoot,
-                  options.fileRoots,
-                  {
-                    projectId: params.scope.workspaceId,
-                    worktreeId: params.scope.worktreeId,
-                  },
-                  state.tabsFile.tabs.flatMap(({ id, kind, filePath }) =>
-                    kind === 'file' &&
-                    (params.chatId === undefined || id === params.chatId)
-                      ? [filePath]
-                      : [],
-                  ),
-                  fileLookups,
-                )
-              : undefined;
             return projectSnapshot(
               params.scope,
               state,
               now(),
               params.chatId,
-              eventsCursor,
-              (id) =>
-                options.liveTurnMessageId?.(
-                  {
-                    projectId: params.scope.workspaceId,
-                    worktreeId: params.scope.worktreeId,
-                  },
-                  id,
-                ),
-              forDesktop,
-              fileRefs,
+              finishCursor?.(state.tabsFile.revision ?? 0),
             );
           } catch (error) {
             translateChatReadError(error, 'snapshot');
@@ -1682,10 +1496,7 @@ export function createDaemonChatReadsModule(
           }
         },
         'core.chat.archives.list': async (params) => {
-          if (
-            isDaemonWorkflowChatScope(params.projectId, params.worktreeId) &&
-            !workflowScopeOpen(params)
-          )
+          if (isDaemonWorkflowChatScope(params.projectId, params.worktreeId))
             throw new CanopyOperationError({
               kind: 'permission_denied',
               message: 'Workflow assistant chats are not read here.',
@@ -1711,18 +1522,19 @@ export function createDaemonChatReadsModule(
             return translateChatReadError(error, 'list');
           }
         },
+        // CAN-9199 S39: the desktop `chat:read-archive` read. Omitted
+        // `fullTranscript` reads the newest page only, as that channel does.
         'core.chat.archive.get': async (
           params,
         ): Promise<CanopyQueryResult<'core.chat.archive.get'>> => {
-          if (
-            isDaemonWorkflowChatScope(params.projectId, params.worktreeId) &&
-            !workflowScopeOpen(params)
-          )
+          if (isDaemonWorkflowChatScope(params.projectId, params.worktreeId))
             throw new CanopyOperationError({
               kind: 'permission_denied',
               message: 'Workflow assistant chats are not read here.',
               retry: { kind: 'never' },
             });
+          // The desktop channel's chat ID check, before any storage access:
+          // a cold load can migrate the scope.
           if (!isValidId(params.chatId))
             throw canopyInvalidArgumentError('Invalid chat identifier.');
           const repository = requireRepository();
@@ -1778,6 +1590,7 @@ export function createDaemonChatReadsModule(
         ): Promise<CoreChatTranscriptSearchResult> => {
           admitChatReadScope(params.scope, context.caller);
           const repository = requireRepository();
+          // The peer's grant is daemon-issued, so no caller can pose as it.
           const peer = context.caller.grants.includes(
             CORE_CHAT_SCOPE_GRANTS.host,
           );
@@ -1816,6 +1629,8 @@ export function createDaemonChatReadsModule(
               projectId: params.scope.workspaceId,
               worktreeId: params.scope.worktreeId,
             };
+            // Only a registered child stream is searched; a legacy child read
+            // would expand the whole parent transcript before it can stop.
             if (
               params.target?.kind === 'delegation' &&
               !(await repository.hasRegisteredChildStream(
@@ -1862,16 +1677,11 @@ export function createDaemonChatReadsModule(
       instructions: {},
       streams: {},
     },
+    // CAN-9199: revision 2 honors `core.chat.transcript.search.cancel`.
     schemaRevisions: {
       'core.chat.transcript.search':
         CORE_CHAT_TRANSCRIPT_SEARCH_SCHEMA_REVISION,
     },
   });
   return options.admit ? options.admit(built) : built;
-}
-
-function ownerOf(owner: unknown): { billingOwner?: string } {
-  return typeof owner === 'string' && owner.length > 0 && owner.length <= 80
-    ? { billingOwner: owner }
-    : {};
 }

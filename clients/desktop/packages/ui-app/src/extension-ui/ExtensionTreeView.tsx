@@ -38,8 +38,11 @@ import {
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
 export interface ExtensionTreeViewProps {
+  /** A tree `validateExtensionUiTree` returned; never an unvalidated one. */
   readonly tree: ExtensionUiNode;
+  /** A press, an edit or a pick, for the host to send back to its plugin. */
   readonly onCommand: (command: ExtensionUiCommand) => void;
+  /** Opens an allowed link through the host's external-link path. */
   readonly onOpenLink: (url: string) => void;
 }
 
@@ -48,6 +51,7 @@ interface TreeHost {
   readonly onOpenLink: ExtensionTreeViewProps['onOpenLink'];
 }
 
+/** A Button, Input or Select a plugin drew, as a focus ring names it. */
 export interface ExtensionUiControlName {
   readonly plugin: string;
   readonly key: string;
@@ -62,6 +66,7 @@ const CONTROL_FOCUSABLE_SELECTOR = FOCUSABLE.map(
   (focusable) => `${CONTROL_SELECTOR} ${focusable}`,
 ).join(', ');
 
+/** Names a control for a host that follows the focus ring. */
 function Control({
   plugin,
   name,
@@ -82,6 +87,7 @@ function Control({
   );
 }
 
+/** The control an element of a drawn tree belongs to, if any. */
 export function findExtensionUiControl(
   element: Element | null,
 ): ExtensionUiControlName | null {
@@ -91,6 +97,7 @@ export function findExtensionUiControl(
   return plugin === undefined || key === undefined ? null : { plugin, key };
 }
 
+/** Focuses the first control drawn under `container`; `false` without one. */
 export function focusFirstExtensionUiControl(container: HTMLElement): boolean {
   const target = container.querySelector<HTMLElement>(
     CONTROL_FOCUSABLE_SELECTOR,
@@ -99,6 +106,10 @@ export function focusFirstExtensionUiControl(container: HTMLElement): boolean {
   return target !== null;
 }
 
+/**
+ * Focuses a control drawn under `container`; `false` when it draws no such
+ * control, or the control can't take the keyboard.
+ */
 export function focusExtensionUiControl(
   container: HTMLElement,
   name: ExtensionUiControlName,
@@ -120,6 +131,8 @@ export function focusExtensionUiControl(
   return false;
 }
 
+// One table per prop, onto the shared spacing, ink and line tokens. A Mod
+// names steps and theme keys only; the validator dropped everything else.
 const SPACE_GAP_X: Readonly<Record<ExtensionUiSpace, string>> = {
   xs: 'gap-x-1',
   sm: 'gap-x-2',
@@ -199,6 +212,7 @@ const HEADING_TONE: Partial<Record<ExtensionUiTone, HeadingTone>> = {
   destructive: 'destructive',
 };
 
+// A button keeps its own width where a column Box would stretch it.
 const TREE_BUTTON_PLACEMENT = 'w-fit';
 
 function classes(...names: readonly (string | false | undefined)[]): string {
@@ -228,6 +242,7 @@ function boxClass(box: ExtensionUiBox): string {
 function textClass(text: ExtensionUiText, outermost: boolean): string {
   return classes(
     outermost && REPLAY_BLOCK_CLASS,
+    // Truncation sets its own white-space; a wrap class would override it.
     outermost && !text.truncate && 'whitespace-pre-wrap break-words',
     (text.size === 'caption' || text.size === 'footnote') && 'text-xs',
     text.weight === 'medium' && 'font-medium',
@@ -317,6 +332,9 @@ function renderLink(
   const children = link.children.map((child, index) =>
     typeof child === 'string' ? child : renderText(child, host, index, false),
   );
+  // The host validated the tree, but a directly controlled computer's trees
+  // reach the browser unparsed: a link the allow rule refuses is plain text,
+  // as in markdown.
   if (!isExtensionUiLinkAllowed(link.href)) {
     return <span key={key}>{children}</span>;
   }
@@ -326,6 +344,7 @@ function renderLink(
       variant="link"
       className={TREE_BUTTON_PLACEMENT}
       onClick={(event): void => {
+        // Only the link pressed opens, never one around it.
         event.stopPropagation();
         host.onOpenLink(link.href);
       }}
@@ -352,6 +371,7 @@ function renderNode(
     case 'Link':
       return renderLink(node, host, key);
     case 'Button':
+      // The site's own close control is the host's to draw.
       if (node.dismiss) return null;
       return (
         <Control key={key} plugin={node.press.plugin} name={node.key}>
@@ -370,6 +390,8 @@ function renderNode(
           </Button>
         </Control>
       );
+    // A field keeps its unsent text across redraws by its own key, not by
+    // where it sits (the CLI refuses two fields of one key in a tree).
     case 'Input':
       return (
         <Control
@@ -395,6 +417,7 @@ function renderNode(
     case 'Markdown':
       return <TreeMarkdown key={key} node={node} host={host} />;
     case 'engine':
+      // The engine's own drawing of the site: nothing to draw here.
       return null;
   }
 }
@@ -407,6 +430,7 @@ function TreeInput({
   readonly host: TreeHost;
 }): JSX.Element {
   const [value, setValue] = useState(node.value ?? '');
+  // The plugin's value wins when it draws a new one.
   useEffect(() => setValue(node.value ?? ''), [node.value]);
   const send = (event: 'change' | 'submit', next: string): void =>
     host.onCommand({
@@ -417,10 +441,13 @@ function TreeInput({
       value: next,
     });
   const change = (typed: string): void => {
+    // The CLI takes no longer value; maxLength holds typing, this a paste.
     const next = typed.slice(0, EXTENSION_UI_LIMITS.text);
     setValue(next);
     send('change', next);
   };
+  // As Claude Code's own field: Enter submits, Shift+Enter types a newline,
+  // and the Enter that confirms an IME composition only confirms it.
   const submitOnEnter = (
     event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>,
   ): void => {
@@ -500,6 +527,7 @@ function TreeSelect({
   );
 }
 
+/** A fence longer than any run of backticks in the source. */
 function fenced(code: ExtensionUiCode): string {
   const longest = Math.max(
     0,
@@ -511,6 +539,8 @@ function fenced(code: ExtensionUiCode): string {
 }
 
 function TreeCode({ node }: { readonly node: ExtensionUiCode }): JSX.Element {
+  // Built on first draw, not on import: a module that imports this view
+  // never needs the Markdown renderer until a Mod draws code.
   const options = useMemo(() => markdownOptions(), []);
   return (
     <div className={REPLAY_BLOCK_CLASS}>
@@ -526,11 +556,16 @@ function TreeMarkdown({
   readonly node: ExtensionUiMarkdown;
   readonly host: TreeHost;
 }): JSX.Element {
+  // The CLI sends fresh handles on every redraw. The link override reads them
+  // here instead of closing over them, so it stays one component type and a
+  // pressed link keeps its focus across the redraw its press brings.
   const latest = useRef(node);
   latest.current = node;
   const answersLinks = node.key !== undefined && node.press !== undefined;
   const linksKey = node.pressableLinks?.join('\u0000') ?? null;
   const options = useMemo(() => {
+    // The plugin's own targets reach it as written (`mod:run` too): the
+    // shared Markdown would otherwise strip a scheme it can't navigate to.
     const links = linksKey === null ? null : linksKey.split('\u0000');
     const isPressable = (href: string): boolean =>
       links === null || links.includes(href);
@@ -562,6 +597,7 @@ function TreeMarkdown({
             <span>{children}</span>
           );
         },
+        // A Mod's markdown never loads an image: its text stands in.
         img({ alt }: ComponentPropsWithoutRef<'img'>): JSX.Element {
           return <span>{alt}</span>;
         },
@@ -576,11 +612,19 @@ function TreeMarkdown({
   );
 }
 
+/**
+ * Draws a validated Mod or extension element tree with the shared
+ * components and tokens. Text content carries the session-replay block
+ * class; controls do not. Nothing in the tree reaches a style, and a link
+ * opens only through `onOpenLink`.
+ */
 export function ExtensionTreeView({
   tree,
   onCommand,
   onOpenLink,
 }: ExtensionTreeViewProps): JSX.Element {
+  // One host for the view's life, calling the latest callbacks, so inline
+  // callbacks from the host page never remount the tree's links.
   const callbacks = useRef({ onCommand, onOpenLink });
   callbacks.current = { onCommand, onOpenLink };
   const host = useMemo(

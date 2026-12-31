@@ -1,5 +1,14 @@
+/**
+ * Discrete vertical density steps for the chat composer's Slate editor. As the
+ * containing panel gets shorter the composer selects a smaller step, from a
+ * comfortable ~4-row default down to a single scrolling row (`minimal`). The
+ * top inset stays fixed so density changes never pull text toward the edge;
+ * container height, bottom padding, and editable min-height vary by step.
+ */
 export type ComposerDensity = 'comfortable' | 'cozy' | 'compact' | 'minimal';
 
+// Touch screens get 16px text: iOS Safari zooms the page into a focused
+// editor set smaller than 16px.
 const EDITABLE_TEXT_CLASS_NAME =
   'whitespace-pre-wrap break-words bg-transparent text-s pointer-coarse:text-m leading-5 fg-primary outline-none';
 

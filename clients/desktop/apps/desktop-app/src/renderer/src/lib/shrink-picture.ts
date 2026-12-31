@@ -1,5 +1,6 @@
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 
+/** The bytes of a base64 data URL, or `null` for anything else. */
 function dataUrlBlob(src: string): Blob | null {
   const comma = src.indexOf(',');
   if (!src.startsWith('data:') || comma < 0) return null;
@@ -23,6 +24,11 @@ function blobDataUrl(blob: Blob): Promise<string | null> {
   });
 }
 
+/**
+ * Decodes, crops and scales through `createImageBitmap` and encodes through
+ * an offscreen canvas: all of it runs off the page's main thread, so large
+ * pictures loading into the viewer's strip do not hold up a frame.
+ */
 async function shrinkOffThread(
   blob: Blob,
   edgePx: number,
@@ -31,6 +37,7 @@ async function shrinkOffThread(
   try {
     const side = Math.min(full.width, full.height);
     if (side === 0) return null;
+    // Never enlarge: a picture smaller than the copy keeps its own size.
     const edge = Math.min(edgePx, side);
     const small = await createImageBitmap(
       full,
@@ -55,6 +62,7 @@ async function shrinkOffThread(
   }
 }
 
+/** The same copy through an image element, for what a bitmap cannot read. */
 async function shrinkThroughElement(
   src: string,
   edgePx: number,
@@ -84,12 +92,21 @@ async function shrinkThroughElement(
   return canvas.toDataURL('image/webp', 0.8);
 }
 
+/**
+ * A picture cut down to a square of `edgePx`, as a small WebP data URL. The
+ * preview read returns the whole image (up to its 5 MB cap); the media
+ * viewer's strip keeps this copy instead and lets the full one go. The copy
+ * is the centre square, which is what a square tile shows of the picture
+ * anyway.
+ * `null` when the picture cannot be decoded.
+ */
 export async function shrinkPicture(
   src: string,
   edgePx: number,
 ): Promise<string | null> {
   try {
     const blob = dataUrlBlob(src);
+    // An SVG has no bitmap decoder; an image element still draws it.
     return blob === null || blob.type === 'image/svg+xml'
       ? await shrinkThroughElement(src, edgePx)
       : await shrinkOffThread(blob, edgePx);

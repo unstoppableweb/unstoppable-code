@@ -1,3 +1,4 @@
+/** Product caps on agent-started work. */
 export const AGENT_ACTION_LIMITS = {
   perParentTurn: 5,
   perUserPerHour: 20,
@@ -10,6 +11,7 @@ export interface AgentActionLimitValues {
   maxDepth: number;
 }
 
+/** Work that counts against the limits. Spawning kinds also check depth. */
 export type AgentActionLimitKind =
   | 'installed_items.set_status'
   | 'installed_items.uninstall'
@@ -18,11 +20,15 @@ export type AgentActionLimitKind =
   | 'fork'
   | 'experiments.set_enabled'
   | 'inventory_sync.set_enabled'
+  /** Keys pipeline.run receipts; its family takes no limits reservation. */
   | 'pipeline.run'
+  /** Key chat control receipts; stopping work takes no reservation. */
   | 'chat.interrupt'
   | 'chat.cancel'
   | 'chat.archive'
+  /** A ScheduleWakeup, which wakes the calling chat for another turn. */
   | 'schedule_wakeup'
+  /** Keys SaveMemory receipts; a saved note takes no reservation. */
   | 'save_memory';
 
 export type AgentActionLimitReason = 'per_turn' | 'per_hour' | 'depth';
@@ -31,22 +37,76 @@ export interface AgentActionLimitRequest {
   kind: AgentActionLimitKind;
   turnKey: string;
   actorKey: string;
+  /** The calling chat; a turn counts per chat. */
   parentChatId: string;
+  /** Spawn depth of the calling chat; user-started chats are depth 0. */
   parentDepth: number;
+  /**
+   * The idempotency key of the write the reservation covers. A port that
+   * already holds a reservation for this actor and key returns it without
+   * counting it again, so a retried tool call never takes a second slot.
+   * The same key from another actor is a new reservation.
+   */
   idempotencyKey: string;
+  /** The attempt asking; a new reservation is owned by this attempt. */
   attemptId: string;
 }
 
 export type AgentActionLimitReservation =
   | {
       ok: true;
+      /**
+       * The attempt that owns the reservation: the requesting attempt, which
+       * takes over a reservation an earlier attempt of the same key held.
+       */
       ownerAttemptId: string;
+      /**
+       * Records that the write happened, from any attempt and in any order:
+       * the reservation becomes permanent and counts. A reservation already
+       * released (by the attempt that took it over) is counted again under
+       * its key, turn, actor, and original time, even past a cap: caps are
+       * enforced at reserve time. Idempotent per key.
+       */
       commit(): Promise<void>;
+      /**
+       * Records that the write may have happened (its outcome is unknown),
+       * from any attempt and in any order: the reservation becomes
+       * uncertain. An uncertain reservation keeps counting through every
+       * later takeover and release, and the mark moves with the
+       * reservation when another attempt takes it over. A reservation
+       * already released is counted again under its key, turn, actor, and
+       * original time, as `commit` does. Only `commit` settles it, counting
+       * it once; otherwise it counts until the port's retention for the key
+       * ends. Idempotent per key.
+       */
       markUncertain(): Promise<void>;
+      /**
+       * Frees the reservation when its write did not happen: only when the
+       * requesting attempt still owns it, no attempt has committed it, and
+       * no attempt has marked it uncertain. A superseded attempt's release
+       * frees nothing.
+       */
       release(): Promise<void>;
     }
   | { ok: false; reason: AgentActionLimitReason; limit: number };
 
+/**
+ * Reserves capacity before an action writes. Reservations are held per
+ * actor and idempotency key and owned by the attempt that took them. A
+ * reservation counts until its owner releases it, which it does only when
+ * its write did not happen; once committed or marked uncertain it is never
+ * released, and a commit or uncertain mark after a release counts the write
+ * again. Reserving
+ * a key the port already holds for the same actor returns the held
+ * reservation without counting it again or applying any limit, even after
+ * the parent chat started another turn; an uncommitted one passes to the
+ * requesting attempt, and from then on only that attempt's release frees it. A port holds a key at least for
+ * the hourly window. Each turn of a parent chat (`parentChatId`, `turnKey`)
+ * keeps its own count: a reservation for one turn never changes another
+ * turn's count, whatever order turns reserve in. A port keeps a turn's
+ * count at least {@link AGENT_ACTION_TURN_RETENTION_MS} after its last
+ * reservation, independent of the hourly window.
+ */
 export interface AgentActionLimitsPort {
   reserve(
     request: AgentActionLimitRequest,
@@ -55,8 +115,14 @@ export interface AgentActionLimitsPort {
 
 const HOUR_MS = 60 * 60 * 1000;
 
+/**
+ * How long a turn's per-turn count is kept after its last reservation. Much
+ * longer than the hourly window, so a late call from an older turn finds
+ * that turn's own count.
+ */
 export const AGENT_ACTION_TURN_RETENTION_MS = 24 * HOUR_MS;
 
+/** The most turns an in-memory port keeps per parent chat. */
 export const AGENT_ACTION_TURNS_KEPT_PER_CHAT = 200;
 
 export function isAgentSpawnKind(kind: AgentActionLimitKind): boolean {
@@ -66,8 +132,13 @@ export function isAgentSpawnKind(kind: AgentActionLimitKind): boolean {
 interface InMemoryClaim {
   owner: string;
   committed: boolean;
+  /** Its write may have happened; no release frees it. */
   uncertain: boolean;
   free(): void;
+  /**
+   * Applies a settlement to the reservation that counts its key, counting
+   * the write once more if it was released.
+   */
   settle(mark: (claim: InMemoryClaim) => void): void;
 }
 
@@ -78,12 +149,15 @@ interface InMemoryHourlyEntry {
   claim: InMemoryClaim;
 }
 
+/** A held reservation belongs to one actor: another actor's key is new. */
 function heldReservationKey(request: AgentActionLimitRequest): string {
   return JSON.stringify([request.actorKey, request.idempotencyKey]);
 }
 
+/** The reservations of one turn of a chat, by actor and idempotency key. */
 interface InMemoryTurn {
   keys: Map<string, InMemoryClaim>;
+  /** When the turn last took a reservation. */
   lastAt: number;
 }
 
@@ -115,6 +189,19 @@ function reservationOf(
   };
 }
 
+/**
+ * Process-local limits. Suitable for a single host process; hosts that run
+ * several processes need a shared store. Each (parent chat, turn key) keeps
+ * its own count, and a reservation only ever touches its own turn's count,
+ * so a call from any earlier turn that lands late never changes another
+ * turn's count. A turn's count is kept for {@link AGENT_ACTION_TURN_RETENTION_MS}
+ * after its last reservation, and a chat keeps at most
+ * {@link AGENT_ACTION_TURNS_KEPT_PER_CHAT} turns, forgetting the least
+ * recently used first. Hourly entries expire after an hour without touching
+ * the turn counts. A key stays held while its turn is kept or it is in the
+ * hourly window, so a call replayed from an earlier turn is not counted
+ * again.
+ */
 export function createInMemoryAgentActionLimits(
   options: {
     limits?: AgentActionLimitValues;
@@ -189,6 +276,10 @@ export function createInMemoryAgentActionLimits(
           hourly = hourly.filter((candidate) => candidate.claim !== claim);
         },
         settle: (mark): void => {
+          // A write committed or left uncertain after its reservation was
+          // released may have happened: count it again under its original
+          // turn and time. A later reservation of the same key already
+          // counts it, so the mark lands there.
           mark(claim);
           const live = turn.keys.get(heldKey);
           if (live && live !== claim) {

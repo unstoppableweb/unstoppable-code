@@ -35,7 +35,7 @@ import {
   DEFAULT_BYPASS_CODEX_APP_SERVER_IDLE_TIMEOUT_UNDER_CRITICAL_PRESSURE,
   DEFAULT_MEMORY_DIAGNOSTICS_ENABLED,
   DEFAULT_MEMORY_PRESSURE_CRITICAL_THRESHOLD_BYTES,
-  DEFAULT_MEMORY_HOLD_ENABLED,
+  DEFAULT_MEMORY_PRESSURE_GUARD_ENABLED,
   DEFAULT_MEMORY_PRESSURE_WARNING_THRESHOLD_BYTES,
   DEFAULT_MAX_ACTIVE_CHAT_TURNS,
   DEFAULT_MAX_ACTIVE_PIPELINE_EXECUTIONS,
@@ -59,6 +59,13 @@ import type {
   DomainPreferencesData,
 } from '../domain-preferences';
 
+/**
+ * Windows close-to-tray defaults ON, matching Slack/Discord/Teams. Defaulting
+ * it off would leave Windows with a settings toggle nobody discovers and no
+ * background presence at all — the same failure mode as OS notifications
+ * being off by default. The one-time tray disclosure plus the Settings toggle
+ * keep it discoverable and reversible.
+ */
 export const DEFAULT_CLOSE_TO_TRAY = true;
 
 export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
@@ -77,11 +84,14 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
   defaultChatModelByProvider: createDefaultModelDefaultsByProvider(),
   defaultWorktreeProvider: 'claude',
   defaultWorktreeModelByProvider: createDefaultModelDefaultsByProvider(),
+  // Settings, Models (2026-11-23): every row on Automatic (each job's
+  // built-in model and thinking).
   taskModels: createDefaultTaskModelChoices(),
   approvalDefaults: createDefaultApprovalDefaults(),
   claudeModAdmissions: [],
   claudeModsDisabled: false,
   globalApprovalRules: [],
+  // Every onboarding tip shows once on a fresh profile (CAN-4904).
   onboardingTipsDismissed: {},
   summaryModel: DEFAULT_SUMMARY_MODEL,
   summaryModelSetByUser: false,
@@ -112,6 +122,8 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
   slackOrchestratorRequestsEnabled: false,
   messagingChannelRequestsEnabled: {},
   orgMemoryInjectionEnabled: true,
+  // Local memory is enabled by default (CAN-2657); an explicit opt-out is
+  // persisted normally and keeps provider-native memory on harness defaults.
   localMemoryEnabled: true,
   localMemoryLearnFromChats: false,
   localMemoryEnabledSetByUser: false,
@@ -171,7 +183,7 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
   canopyBackgroundProcessesMode: 'canopy',
   pipelinesMode: 'canopy',
   workerConcurrencyLimit: 5,
-  memoryHoldEnabled: DEFAULT_MEMORY_HOLD_ENABLED,
+  memoryPressureGuardEnabled: DEFAULT_MEMORY_PRESSURE_GUARD_ENABLED,
   bypassCodexAppServerIdleTimeoutUnderCriticalPressure:
     DEFAULT_BYPASS_CODEX_APP_SERVER_IDLE_TIMEOUT_UNDER_CRITICAL_PRESSURE,
   memoryPressureWarningThresholdBytes:
@@ -180,7 +192,6 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
     DEFAULT_MEMORY_PRESSURE_CRITICAL_THRESHOLD_BYTES,
   memoryDiagnosticsEnabled: DEFAULT_MEMORY_DIAGNOSTICS_ENABLED,
   keepSystemAwakeWhileAgentsActive: true,
-  runInBackground: false,
   managedDelegationMaxConcurrent: 5,
   managedDelegationMaxDepth: 1,
   managedDelegationLifetimeLimit: defaultManagedDelegationLifetimeLimit(),
@@ -207,14 +218,20 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
   promptSuggestionsEnabled: true,
   linearChatEnrichmentMode: DEFAULT_LINEAR_CHAT_ENRICHMENT_MODE,
   githubChatEnrichmentMode: DEFAULT_GITHUB_CHAT_ENRICHMENT_MODE,
-  issueTrackerChatEnrichmentModes: {},
+  // "Agents add to the Feed" (LD09) is on by default.
   ledgerAgentRecordingEnabled: true,
+  // The master suggestion switch (CAN-4343) is on for fresh profiles.
   suggestions: { enabled: true, dismissed: {} },
+  // "Suggest skills for repeated requests" (CAN-385) is on by default.
   skillSuggestionsEnabled: true,
   rendererCodeCacheSchemeEnabled: false,
   chatDetail: DEFAULT_CHAT_DETAIL,
   ollamaServerPort: DEFAULT_OLLAMA_SERVER_PORT,
   googleSubscriptionDisconnected: false,
+  // Transport contract: the shared `PreferencesData.ollamaConnectionMode` /
+  // `ollamaExecutablePath` fields default to `managed` / '' (not yet resolved).
+  // Final default placement and the load-time normalization/migration remain
+  // owned by the backend plan.
   ollamaConnectionMode: 'managed',
   ollamaExecutablePath: '',
   mcpProxyPort: DEFAULT_MCP_PROXY_PORT,
@@ -237,8 +254,6 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
       pipeline: true,
       terminal: true,
       runComment: true,
-      botLogin: true,
-      botDecision: true,
       activation: true,
     },
   },
@@ -260,8 +275,6 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
       pipeline: true,
       terminal: true,
       runComment: true,
-      botLogin: true,
-      botDecision: true,
       activation: true,
     },
     categorySounds: {
@@ -274,8 +287,6 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
       pipeline: 'Default',
       terminal: 'Default',
       runComment: 'Default',
-      botLogin: 'Default',
-      botDecision: 'Default',
       activation: 'Default',
     },
   },
@@ -298,7 +309,10 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
   guestSessionCount: 0,
   guestUpgradeNudgeLastShownSessionCount: 0,
   planModeHint: { version: 1, generation: 0 },
+  // A default on every brand, not a count: it is written with any
+  // preference save, but brands without a source repository never count.
   githubStarPrompt: { version: 1, promptsSent: 0 },
+  // Main sets this only in the commit that first records legal consent.
   usageAnalyticsDeclinedAtOnboarding: false,
   usageData: {
     productAnalytics: true,
@@ -318,6 +332,9 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
   personalCatalogOfferSeen: false,
   personalCatalogNotice: null,
   telemetrySharingPromptSeen: false,
+  // Transport contract: the shared `PreferencesData.gitExecutablePath` field
+  // defaults to '' (not yet resolved). Final default placement and the
+  // load-time normalization remain owned by the backend plan.
   gitExecutablePath: '',
   appAdvisorProjectAgentAccess:
     normalizeAppAdvisorProjectAgentAccess(undefined),
@@ -328,6 +345,7 @@ export const DEFAULT_DOMAIN_PREFERENCES: DomainPreferencesData = {
   },
 };
 
+/** Defaults of the client-local document (CAN-4472). */
 export const DEFAULT_CLIENT_LOCAL_PREFERENCES: ClientLocalPreferences = {
   windowBounds: null,
   windowMaximized: false,

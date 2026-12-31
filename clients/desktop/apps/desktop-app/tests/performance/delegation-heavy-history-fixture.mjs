@@ -19,6 +19,10 @@ import { require as tsRequire } from 'tsx/cjs/api';
 import { validateDelegationHistoryTemplateCache } from './delegation-history-template-cache.mjs';
 
 const CHAT_STORAGE_MODULES = '../../../../packages/core-runtime/src/node/chat';
+const { startupRepairCheckpointPath } = tsRequire(
+  '../../src/main/lib/startup-repair-checkpoint-path.ts',
+  import.meta.url,
+);
 const { delegationBlockId, delegationTranscriptMessages } = tsRequire(
   '../../../../packages/agent-transcript/src/lib/delegation-transcript.ts',
   import.meta.url,
@@ -69,6 +73,7 @@ function loadFormat4Writers() {
   };
 }
 
+// 5 adds canonical anchors and task text for the format-4 parent cards.
 export const DELEGATION_HEAVY_HISTORY_GENERATOR_VERSION = 5;
 
 const MIB = 1024 * 1024;
@@ -76,6 +81,7 @@ const KIB = 1024;
 
 export const DELEGATION_HEAVY_HISTORY_DEFAULTS = Object.freeze({
   seed: 'can-7166',
+  // 17 scopes, 1,024 MiB in total; the largest mirrors the reported 491 MiB.
   scopeSizesMiB: Object.freeze([
     500, 96, 80, 64, 56, 48, 40, 32, 28, 24, 20, 12, 8, 6, 4, 4, 2,
   ]),
@@ -84,11 +90,14 @@ export const DELEGATION_HEAVY_HISTORY_DEFAULTS = Object.freeze({
   chatsPerScope: 24,
 });
 
+// Record bodies: about 84% small, 15% medium, 1% large, a mean near
+// 260 KiB, so the 500 MiB scope holds about 2,000 records (CAN-7166 plan 3.2).
 const SIZE_CLASSES = Object.freeze([
   { share: 0.84, min: 8 * KIB, max: 64 * KIB },
   { share: 0.15, min: 128 * KIB, max: 1 * MIB },
   { share: 0.01, min: 4 * MIB, max: 24 * MIB },
 ]);
+// Stays under DELEGATION_STORAGE_RECORD_MAX_BYTES (32 MiB) with its envelope.
 const MAX_RECORD_BYTES = 24 * MIB + 64 * KIB;
 const MIN_RECORD_BYTES = 8 * KIB;
 const TRANSCRIPT_ITEM_TEXT_BYTES = 4 * KIB;
@@ -146,6 +155,7 @@ function textCorpus(seed) {
   return words.join(' ').slice(0, CORPUS_BYTES);
 }
 
+/** Size and distribution overrides are for local generator checks. */
 export function delegationHeavyHistoryOptions(overrides = {}) {
   const defaults = DELEGATION_HEAVY_HISTORY_DEFAULTS;
   const options = {
@@ -210,6 +220,8 @@ export function planDelegationHeavyHistory(options, scopes) {
       records.push({
         delegationId: uuid(options.seed, 'delegation', scopeIndex, index),
         version,
+        // Version 3 records keep no transcript; their bodies live in the
+        // chat stream (CAN-7166 plan 3.2), so they stay small.
         bodyBytes: version === 3 ? 0 : bytes,
         chatId: `perf-delegation-chat-${String(
           Math.floor(random() * options.chatsPerScope),
@@ -438,6 +450,7 @@ function parentMessage(record) {
   return message;
 }
 
+/** Seed format 4 with the production transcript, registry, and checkpoint writers. */
 export async function seedDelegationHistoryFormat4(root, scope, tabs) {
   assertSegment(scope.projectId, 'project id');
   assertSegment(scope.worktreeId, 'worktree id');
@@ -499,6 +512,7 @@ export async function seedDelegationHistoryFormat4(root, scope, tabs) {
     }
     chatDigests.set(metadata.id, chatDigest.digest('hex'));
   }
+  // Same reconstruction digest as ChatStorageV2.migrate at the base revision.
   const digest = createHash('sha256').update(
     JSON.stringify({
       recovery,
@@ -647,6 +661,11 @@ const SAFE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const RECORD_FILE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.json$/;
 
+/**
+ * Resolve a strict descendant of the root with no symlinks below it.
+ * Use the default lexical form for paths joined to `root` and canonical
+ * form for paths previously returned here. A missing tail is allowed.
+ */
 export function assertInsideRoot(root, target, form = 'lexical') {
   const canonical = realpathSync(root);
   const base = form === 'canonical' ? canonical : path.resolve(root);
@@ -689,6 +708,7 @@ function assertSegment(value, label) {
     throw new Error(`Delegation history ${label} is not a safe id: ${value}`);
 }
 
+/** Check manifest scope IDs and paths before installing any files. */
 export function resolveDelegationHistoryPaths(root, manifest, scopes) {
   if (manifest.scopes.length !== scopes.length)
     throw new Error('Delegation history manifest scopes differ from the run');
@@ -732,9 +752,7 @@ export function resolveDelegationHistoryPaths(root, manifest, scopes) {
   return {
     runsDirectories,
     chatFile,
-    checkpoint: freshFile(
-      path.join(root, 'delegation-startup-stream-repair.json'),
-    ),
+    checkpoint: freshFile(startupRepairCheckpointPath(root)),
   };
 }
 
@@ -757,6 +775,7 @@ function sortedEntries(object) {
   );
 }
 
+/** Seal every manifest field that drives the workload, including file digests. */
 function templateSeal(manifest) {
   return hex(
     'canopy-perf-delegation-history-seal',
@@ -791,6 +810,7 @@ function scopeFiles(directory) {
   return { records, bytes };
 }
 
+/** Require matching inputs, scope files and digests, and manifest seal. */
 function cachedTemplateMatches(directory, manifest, options, scopes) {
   if (
     manifest?.generatorVersion !== DELEGATION_HEAVY_HISTORY_GENERATOR_VERSION ||
@@ -851,6 +871,7 @@ export function ensureDelegationHeavyHistoryTemplate(cache, options, scopes) {
     try {
       matches = cachedTemplateMatches(directory, manifest, options, scopes);
     } catch {
+      // Invalid metadata is a cache miss.
       matches = false;
     }
     if (matches) return { directory, manifest };
@@ -900,6 +921,7 @@ export function ensureDelegationHeavyHistoryTemplate(cache, options, scopes) {
 
 export const DELEGATION_HISTORY_FS_WRITER = Object.freeze({
   mkdir: (target) => mkdirSync(target, { recursive: true, mode: 0o700 }),
+  // Exclusive: never follows or replaces an existing entry.
   copyFile: (source, target) =>
     copyFileSync(source, target, fsConstants.COPYFILE_EXCL),
   writeFile: (target, data) =>
@@ -939,6 +961,7 @@ export function installDelegationHeavyHistory(
     const source = path.join(template.directory, `scope-${scope.scopeIndex}`);
     assertInsideRoot(root, runsDirectory);
     writer.mkdir(runsDirectory);
+    // Check both chmod targets because earlier seeds can leave wider modes.
     for (const directory of [runsDirectory, path.dirname(runsDirectory)]) {
       assertInsideRoot(root, directory);
       writer.chmod(directory, 0o700);
@@ -946,6 +969,7 @@ export function installDelegationHeavyHistory(
     for (const name of readdirSync(source)) {
       if (!RECORD_FILE.test(name))
         throw new Error(`Delegation history record name is not safe: ${name}`);
+      // Validate the destination before copying or changing metadata.
       const target = path.join(runsDirectory, name);
       assertInsideRoot(root, target);
       if (lexists(target))

@@ -30,10 +30,8 @@ export {
 } from './shortcut-validation';
 export {
   scriptActionsFoundMessage,
-  scriptActionsReviewWorktree,
   scriptCountLabel,
   type RepositoryNameResolver,
-  type ScriptReviewWorktreeOption,
 } from './review-model';
 export {
   SCRIPT_ACTIONS_RECEIPT_DEADLINE_MS,

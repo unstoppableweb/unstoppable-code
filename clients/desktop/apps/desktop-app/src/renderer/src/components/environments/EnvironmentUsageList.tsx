@@ -29,14 +29,32 @@ export interface EnvironmentUsageWorkspace {
 }
 
 interface EnvironmentUsageListProps {
+  /** Environment id whose usage we want to render. */
   environmentId: string | null;
+  /** Latest config used to compute global + workspace assignments. */
   config: EnvironmentConfigView;
+  /** Workspaces the renderer currently knows about, used for display names. */
   workspaces: ReadonlyArray<EnvironmentUsageWorkspace>;
+  /**
+   * Invoked when the user clicks a usage row that points at another
+   * environment (currently the `parent` rows). Settings → Environments
+   * passes a handler that opens that environment's detail.
+   */
   onSelectEnvironment?: (environmentId: string) => void;
+  /**
+   * Invoked when the user clicks a `workspace-runtime` usage row. Expected
+   * to navigate to the workspace and open the workspace settings modal on
+   * the Environment tab.
+   */
   onOpenWorkspaceSettings?: (workspaceId: string) => void;
+  /**
+   * Invoked when the user clicks a `global-runtime` usage row. Expected to
+   * open the global runtime defaults modal in Settings → Environments.
+   */
   onOpenGlobalDefaults?: () => void;
 }
 
+/** The environment has no runtime assignment, only perhaps child environments. */
 const NOT_ASSIGNED_TEXT = 'Not assigned to any runtime.';
 
 const RUNTIME_LABEL: Record<EnvironmentRuntime, string> = {
@@ -77,6 +95,11 @@ interface ParentRow {
 
 type UsageRow = RuntimeRow | ParentRow;
 
+/**
+ * Renders a flat list of usage rows for the selected environment. Used in
+ * the Settings → Environments detail. Empty state copy matches the plan
+ * exactly so test selectors are stable.
+ */
 export function EnvironmentUsageList({
   environmentId,
   config,
@@ -149,6 +172,7 @@ export function EnvironmentUsageList({
     return { hasRuntimeAssignment, rows };
   }, [config, environmentId, workspaces]);
 
+  // Nothing uses it: one quiet line under the field's label, with no box.
   if (rows.length === 0) {
     return (
       <p className="text-s text-pretty" data-testid="environment-usage-empty">
@@ -157,6 +181,8 @@ export function EnvironmentUsageList({
     );
   }
 
+  // One row per usage in the section's group; a row that leads somewhere
+  // (a project's settings, the global defaults, a child environment) opens it.
   return (
     <SettingsGroup dataTestId="environment-usage-list">
       {!hasRuntimeAssignment && (
@@ -180,6 +206,7 @@ export function EnvironmentUsageList({
   );
 }
 
+/** A usage's icons and text, on one line that truncates. */
 function UsageLabel({ children }: { children: ReactNode }): JSX.Element {
   return <span className="flex min-w-0 items-center gap-2">{children}</span>;
 }

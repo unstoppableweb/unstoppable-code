@@ -33,9 +33,8 @@ import {
   withArchivedWorkspaceOperationLock,
 } from './archived-containers';
 import { readWorkEntryMeta, removeWorkEntryRow } from './cowork-work-entries';
-import { errorKindForLog } from './error-properties';
-import { logMainProcessWarn } from './main-process-logging';
 import { cleanupPersistedWorktreeData } from './worktree-data-cleanup';
+import { validateId } from './validation';
 import { WorkspaceTargetAutoArchiveExcludedError } from './workspace-target-exclusion';
 import { scheduleDesktopStructureChanged } from '../services/desktop-structure-signal';
 import { runWithWorkspaceTargetActivityDeletion } from './workspace-activity';
@@ -45,6 +44,10 @@ import type { getAppAdvisorWatcherService } from '../app-advisor/watchers';
 export interface ArchiveWorkEntryOptions {
   workspaceId: string;
   entryId: string;
+  /**
+   * Kept for callers. Retention always resolves to a number of days, so
+   * there is nothing left for it to refuse.
+   */
   requireArchivedContainer?: boolean;
   lockAfterArchive?: boolean;
   expectedCreatedAt?: string;
@@ -52,6 +55,13 @@ export interface ArchiveWorkEntryOptions {
   revalidateAutoArchivePolicy?: () => Promise<{
     deleteBranch?: boolean;
   }>;
+  /**
+   * The caller's admission check, run under the drains and the archive lock
+   * twice: before the first teardown, where a throw aborts with nothing
+   * changed, and again after the session teardown, just before the capture,
+   * where a throw keeps the entry and its data (only
+   * its ephemeral sessions have stopped).
+   */
   admit?: () => void | Promise<void>;
 }
 
@@ -64,6 +74,45 @@ async function waitForE2eWorkEntryDeletionFenceCheckpoint(): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
 }
 
+async function injectE2eProviderEventDuringWorkEntryTeardown(
+  workspaceId: string,
+  entryId: string,
+): Promise<void> {
+  if (!__CANOPY_E2E__) return;
+  const chatId =
+    process.env.CANOPY_E2E_WORK_ENTRY_DELETION_LATE_PROVIDER_CHAT_ID;
+  if (!chatId) return;
+  validateId(chatId, 'chatId');
+  await getChatStateService().ingestProviderEvent({
+    projectId: workspaceId,
+    worktreeId: entryId,
+    chatId,
+    mutationId: `e2e-work-entry-delete-late-provider:${entryId}:${chatId}`,
+    data: {
+      type: 'claude_terminal_transcript_sync',
+      messages: [
+        {
+          id: `${chatId}-late-provider-message`,
+          role: 'assistant',
+          blocks: [
+            {
+              type: 'text',
+              text: 'Late provider output before deletion',
+            },
+          ],
+          timestamp: Date.now(),
+        },
+      ],
+    },
+  });
+}
+
+/**
+ * Tells the Ledger that a Bot or Cowork Work Entry was archived with
+ * retention or permanently deleted, so its scope becomes read-only or retires.
+ * Call only after the entry row is irreversibly removed. The participant
+ * returns at once, so no deletion lock is held while it waits on storage.
+ */
 function notifyLedgerOfWorkEntryArchive(
   workspaceId: string,
   entry: { readonly id: string; readonly createdAt: string },
@@ -74,7 +123,10 @@ function notifyLedgerOfWorkEntryArchive(
       workEntryLedgerIncarnation(workspaceId, entry),
       { retained },
     );
-  } catch {}
+  } catch {
+    // The participant never throws. A defect in it must not fail a deletion
+    // past its commit point; startup reconciliation settles the scope.
+  }
 }
 
 interface WorkEntryArchiveHostTypes {
@@ -84,6 +136,10 @@ interface WorkEntryArchiveHostTypes {
 
 type WorkEntryArchiveHost = WorkEntryArchiveHostPort<WorkEntryArchiveHostTypes>;
 
+/**
+ * The archive host's members that touch no watcher fence. The fence members
+ * are bound in `archiveWorkEntryWithoutOperationLock`, inside its holder.
+ */
 const WORK_ENTRY_ARCHIVE_HOST: Omit<
   WorkEntryArchiveHost,
   'commitWatcherCancellation' | 'releaseWatcherFence'
@@ -119,7 +175,10 @@ const WORK_ENTRY_ARCHIVE_HOST: Omit<
       projectId: workspaceId,
       worktreeId: entryId,
     }),
-  teardownCheckpoint: waitForE2eWorkEntryDeletionFenceCheckpoint,
+  async teardownCheckpoint({ workspaceId, entryId }) {
+    await waitForE2eWorkEntryDeletionFenceCheckpoint();
+    await injectE2eProviderEventDuringWorkEntryTeardown(workspaceId, entryId);
+  },
   markTeardownCause({ workspaceId, entryId }) {
     for (const session of getActiveSessionInfos(workspaceId, entryId)) {
       try {
@@ -127,7 +186,9 @@ const WORK_ENTRY_ARCHIVE_HOST: Omit<
           buildSessionKey(workspaceId, entryId, session.chatId),
           'archive',
         );
-      } catch {}
+      } catch {
+        // Cause bookkeeping is best-effort and cannot block archival.
+      }
     }
   },
   destroySessions: ({ workspaceId, entryId }) =>
@@ -150,6 +211,8 @@ const WORK_ENTRY_ARCHIVE_HOST: Omit<
       retentionDays,
       lockAfterArchive,
     }),
+  // Not async: a synchronous throw from the service lookup still fails the
+  // archive, as it did before the move; only the drain's rejection is ignored.
   drainTelemetry: ({ workspaceId, entryId }) =>
     getTelemetrySyncService().drainWorktreeForDeletion(workspaceId, entryId),
   async holdDataForCleanup({ workspaceId, entryId }) {
@@ -177,6 +240,8 @@ const WORK_ENTRY_ARCHIVE_HOST: Omit<
   structureChanged: () =>
     scheduleDesktopStructureChanged('structural.work-entry-archive'),
   async emitStandaloneRemovals() {
+    // Keep the large standalone-chat service graph off Electron startup;
+    // work-entry archival does not need it until cowork removal runs.
     const { emitStandaloneChatRemovals } =
       await import('../services/standalone-chat-service');
     emitStandaloneChatRemovals();
@@ -185,6 +250,7 @@ const WORK_ENTRY_ARCHIVE_HOST: Omit<
     broadcastArchivedContainersChanged(workspaceId),
 };
 
+/** A watcher fence call that loads the scheduler only when core reaches it. */
 function withAppAdvisorWatchers(
   call: (
     watchers: ReturnType<typeof getAppAdvisorWatcherService>,
@@ -214,21 +280,17 @@ async function archiveWorkEntryWithoutOperationLock(
     revalidateAutoArchivePolicy,
     admit,
   } = options;
+  // The fence members stay in this body, so the lifecycle-port-callers
+  // ratchet keeps them inside archiveWorkEntry's fence holder.
   const host: WorkEntryArchiveHost = {
     ...WORK_ENTRY_ARCHIVE_HOST,
+    // Core commits scheduler-backed watcher cancellation only after deletion
+    // reaches its irreversible row-removal point.
     commitWatcherCancellation: withAppAdvisorWatchers((watchers, target) =>
       watchers.commitLocalScopeCancellation(target.workspaceId, target.entryId),
     ),
     releaseWatcherFence: withAppAdvisorWatchers((watchers, target) =>
-      watchers
-        .releaseLocalScopeFence(target.workspaceId, target.entryId)
-        .catch((error: unknown) => {
-          logMainProcessWarn(
-            'Could not release the watcher fence or rescan after a failed archive.',
-            errorKindForLog(error),
-          );
-          throw error;
-        }),
+      watchers.releaseLocalScopeFence(target.workspaceId, target.entryId),
     ),
   };
   return archiveWorkEntryInCore(host, chats, {
@@ -242,6 +304,7 @@ async function archiveWorkEntryWithoutOperationLock(
   });
 }
 
+/** Automatic Work Entry archive operation. */
 export async function archiveWorkEntry(
   options: ArchiveWorkEntryOptions,
 ): Promise<{ retained: boolean; warnings: string[] }> {

@@ -12,6 +12,7 @@ import {
 import { withDaemonWorkspaceInstructions } from '../lib/daemon-workspace-instructions-route';
 import { recordWorkspaceCrudTelemetry } from '../lib/desktop-telemetry';
 
+/** Existing update-telemetry sources: Portal saves, and every other editor. */
 export function workspaceInstructionsTelemetrySource(
   caller: Pick<CanopyCallerDescriptor, 'interfaceKind'>,
 ): string {
@@ -29,9 +30,13 @@ export const desktopWorkspaceInstructionsHost: CoreWorkspaceInstructionsHost = {
   isInvalidWorkspaceId: (error) => error instanceof IdentifierValidationError,
 };
 
+/** `core.workspace.instructions.*` handlers over the desktop host modules. */
 export function createCoreWorkspaceInstructionsAdapter(
   host: CoreWorkspaceInstructionsHost = desktopWorkspaceInstructionsHost,
 ): CoreWorkspaceInstructionsHandlers {
+  // CAN-8801 / CAN-9912: the desktop host's read and update are routed to the
+  // daemon where selected; main keeps only its post-commit telemetry effect
+  // for routed updates.
   if (host === desktopWorkspaceInstructionsHost)
     return withDaemonWorkspaceInstructions(
       createCoreWorkspaceInstructionsHandlers(host),

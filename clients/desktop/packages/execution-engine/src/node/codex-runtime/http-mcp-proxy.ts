@@ -1,4 +1,3 @@
-import { TURN_MCP_GRANT_HEADER } from '@canopy/protocol/canopy-core';
 import { randomBytes } from 'node:crypto';
 import {
   createServer,
@@ -16,21 +15,7 @@ import type {
   McpUpstreamAuthorizer,
 } from '@canopy/core-runtime/node/mcp-auth';
 import { isRecord } from '../lib/type-guards';
-import type {
-  CodexStdioMcpToolCallGate,
-  CodexStdioMcpToolListTransform,
-} from './mcp-stdio-gate';
-import {
-  prepareTranslatedToolCall,
-  type CodexStdioMcpToolCallTransform,
-} from './mcp-tool-call-transform';
-import {
-  notifyToolListFailure,
-  PendingToolLists,
-  relayToolList,
-  toolListRequest,
-  type ToolListRequest,
-} from './tool-list-relay';
+import type { CodexStdioMcpToolCallGate } from './mcp-stdio-gate';
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -45,15 +30,14 @@ const HOP_BY_HOP_HEADERS = new Set([
   'upgrade',
 ]);
 
+/**
+ * A route's upstream credential (CAN-6168): authorized once per upstream
+ * request, its header written into that request's own headers only.
+ */
 export interface CodexHttpMcpRouteAuthorizer {
   readonly credentials: McpUpstreamAuthorizer;
   readonly credential: McpCredentialRef;
 }
-
-type ReadTurnGrant = (signal: AbortSignal) => Promise<number>;
-type HttpToolCallTransform = (
-  call: Parameters<CodexStdioMcpToolCallTransform>[0] & { grant?: number },
-) => ReturnType<CodexStdioMcpToolCallTransform>;
 
 interface HttpMcpRoute {
   ownerId: string;
@@ -62,12 +46,6 @@ interface HttpMcpRoute {
   authorizer?: CodexHttpMcpRouteAuthorizer;
   activeRequests: Set<ClientRequest>;
   toolCallGate?: CodexStdioMcpToolCallGate;
-  readTurnGrant?: ReadTurnGrant;
-  toolCallTransform?: HttpToolCallTransform;
-  toolLists?: {
-    readonly pending: PendingToolLists;
-    readonly transform: CodexStdioMcpToolListTransform;
-  };
   pendingGates: Set<AbortController>;
 }
 
@@ -86,8 +64,7 @@ function normalizedHeaders(
     if (
       value !== undefined &&
       !HOP_BY_HOP_HEADERS.has(normalized) &&
-      normalized !== 'authorization' &&
-      normalized !== TURN_MCP_GRANT_HEADER
+      normalized !== 'authorization'
     ) {
       headers[normalized] = value;
     }
@@ -109,68 +86,6 @@ function responseHeaders(
   ) as Record<string, string | string[]>;
 }
 
-type RpcId = string | number | null;
-
-function answerJson(response: ServerResponse, body: string): void {
-  response.writeHead(200, { 'content-type': 'application/json' });
-  response.end(body);
-}
-
-function rpcError(id: RpcId, code: number, message: string): string {
-  return JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } });
-}
-
-async function translatedToolCall(
-  request: Record<string, unknown>,
-  gate: CodexStdioMcpToolCallGate,
-  transform: HttpToolCallTransform,
-  signal: AbortSignal,
-  grant?: number,
-  readGrant?: ReadTurnGrant,
-): Promise<{ readonly forward: string } | { readonly answer: string }> {
-  const id =
-    typeof request.id === 'string' || typeof request.id === 'number'
-      ? request.id
-      : null;
-  const prepared = await prepareTranslatedToolCall(
-    request,
-    (call) => transform({ ...call, ...(grant !== undefined && { grant }) }),
-    true,
-  );
-  if (prepared.kind === 'invalid')
-    return {
-      answer: rpcError(id, -32600, 'This tool call is not accepted here.'),
-    };
-  if (prepared.kind === 'failed')
-    return {
-      answer: rpcError(
-        id,
-        -32603,
-        'The MCP tool call could not be prepared for this session.',
-      ),
-    };
-  if (prepared.kind === 'local')
-    return {
-      answer:
-        (readGrant &&
-          (await readGrant(signal).catch(() => undefined)) !== grant) ||
-        prepared.current?.() === false
-          ? rpcError(id, -32000, 'Selected MCP route is unavailable.')
-          : prepared.body,
-    };
-  const { name, arguments: args } = prepared.target;
-  const allowed = await gate({ toolName: name, arguments: args, signal });
-  if (allowed === true) return { forward: prepared.body };
-  const text = allowed === false ? `${name} was denied.` : allowed.refusal;
-  return {
-    answer: JSON.stringify({
-      jsonrpc: '2.0',
-      id,
-      result: { content: [{ type: 'text', text }], isError: true },
-    }),
-  };
-}
-
 export class CodexHttpMcpProxyService {
   private readonly routes = new Map<string, HttpMcpRoute>();
   private server: Server | null = null;
@@ -182,39 +97,13 @@ export class CodexHttpMcpProxyService {
     upstreamUrl: string;
     headers?: Record<string, string>;
     toolCallGate?: CodexStdioMcpToolCallGate;
-    readTurnGrant?: ReadTurnGrant;
-    toolCallTransform?: HttpToolCallTransform;
-    toolListTransform?: CodexStdioMcpToolListTransform;
     authorizer?: CodexHttpMcpRouteAuthorizer;
   }): Promise<CodexHttpMcpProxyLease> {
-    const { toolListTransform } = options;
-    if (
-      (options.toolCallTransform || toolListTransform) &&
-      !options.toolCallGate
-    )
-      throw new Error('An MCP route that rewrites tools needs a gate.');
     await this.ensureStarted();
     const routeId = randomBytes(24).toString('hex');
     this.routes.set(routeId, {
       ownerId: options.ownerId,
       toolCallGate: options.toolCallGate,
-      toolCallTransform: options.toolCallTransform,
-      readTurnGrant: options.readTurnGrant,
-      ...(toolListTransform && {
-        toolLists: {
-          transform: toolListTransform,
-          pending: new PendingToolLists(undefined, (session, request) => {
-            void notifyToolListFailure(
-              (page) =>
-                toolListTransform({
-                  ...page,
-                  ...(session && { reader: session }),
-                }),
-              request,
-            );
-          }),
-        },
-      }),
       pendingGates: new Set(),
       upstreamUrl: new URL(options.upstreamUrl),
       headers: { ...(options.headers ?? {}) },
@@ -231,7 +120,6 @@ export class CodexHttpMcpProxyService {
     for (const [routeId, route] of Array.from(this.routes.entries())) {
       if (route.ownerId !== ownerId) continue;
       this.routes.delete(routeId);
-      route.toolLists?.pending.close();
       for (const gate of route.pendingGates) gate.abort();
       for (const request of Array.from(route.activeRequests)) {
         request.destroy();
@@ -241,7 +129,6 @@ export class CodexHttpMcpProxyService {
 
   async shutdown(): Promise<void> {
     for (const route of Array.from(this.routes.values())) {
-      route.toolLists?.pending.close();
       for (const gate of route.pendingGates) gate.abort();
       for (const request of Array.from(route.activeRequests)) {
         request.destroy();
@@ -298,8 +185,6 @@ export class CodexHttpMcpProxyService {
       return;
     }
     let body: Buffer | undefined;
-    let listed: ToolListRequest | undefined;
-    let grant: number | undefined;
     if (route.toolCallGate) {
       const cancellation = new AbortController();
       route.pendingGates.add(cancellation);
@@ -323,52 +208,19 @@ export class CodexHttpMcpProxyService {
               throw new Error('MCP body exceeds limit.');
             parts.push(part);
           }
-          clearTimeout(bodyDeadline);
           body = Buffer.concat(parts);
-          const text = body.toString('utf8');
-          const message: unknown = JSON.parse(text);
+          const message: unknown = JSON.parse(body.toString('utf8'));
           if (!isRecord(message) || message.jsonrpc !== '2.0')
             throw new Error('Invalid MCP message.');
-          if (message.method === 'tools/list' && route.toolLists) {
-            const list = toolListRequest(text);
-            if (list === undefined || list === 'refuse') {
-              answerJson(
-                response,
-                rpcError(null, -32600, 'This tool list is not accepted here.'),
-              );
-              return;
-            }
-            grant = await route.readTurnGrant?.(cancellation.signal);
-            listed = grant === undefined ? list : { ...list, grant };
-          } else if (
-            message.method === 'tools/call' &&
-            route.toolCallTransform
-          ) {
-            grant = await route.readTurnGrant?.(cancellation.signal);
-            const checked = await translatedToolCall(
-              message,
-              route.toolCallGate,
-              route.toolCallTransform,
-              cancellation.signal,
-              grant,
-              route.readTurnGrant,
-            );
-            if (cancellation.signal.aborted || !this.isLive(route))
-              throw new Error('MCP route revoked.');
-            if ('answer' in checked) {
-              answerJson(response, checked.answer);
-              return;
-            }
-            body = Buffer.from(checked.forward);
-          } else if (message.method === 'tools/call') {
+          if (message.method === 'tools/call') {
             if (
               !isRecord(message.params) ||
               typeof message.params.name !== 'string' ||
-              (await route.toolCallGate({
+              !(await route.toolCallGate({
                 toolName: message.params.name,
                 arguments: message.params.arguments ?? {},
                 signal: cancellation.signal,
-              })) !== true
+              }))
             )
               throw new Error('MCP tool denied.');
           } else if (
@@ -399,28 +251,23 @@ export class CodexHttpMcpProxyService {
       }
     }
     if (!route.authorizer) {
-      this.forward(
-        request,
-        response,
-        route,
-        grant === undefined
-          ? route.headers
-          : { ...route.headers, [TURN_MCP_GRANT_HEADER]: String(grant) },
-        undefined,
-        body,
-        listed,
-      );
+      this.forward(request, response, route, route.headers, undefined, body);
       return;
     }
+    // Held until the upstream request opens, then piped as is.
     request.pause();
     void authorizeUpstream(route.upstreamUrl, route.authorizer).then(
       (granted): void => {
+        // The client went away while the owner decided: an unused
+        // authorization goes stale on its own.
         if (response.destroyed) return;
         if (granted.kind !== 'authorized') {
           request.resume();
           writeAuthorizationFailure(response, granted.kind);
           return;
         }
+        // The header lives only in this request's own map: never on the
+        // route, never logged.
         const headers: Record<string, string> = { ...route.headers };
         if (granted.authorization.apply(headers) !== 'applied') {
           request.resume();
@@ -434,7 +281,6 @@ export class CodexHttpMcpProxyService {
           headers,
           granted.authorization,
           body,
-          listed,
         );
       },
     );
@@ -447,7 +293,6 @@ export class CodexHttpMcpProxyService {
     fixedHeaders: Record<string, string>,
     authorization?: McpUpstreamAuthorization,
     body?: Buffer,
-    listed?: ToolListRequest,
   ): void {
     if (!this.isLive(route)) {
       request.resume();
@@ -455,31 +300,19 @@ export class CodexHttpMcpProxyService {
       response.end('{"error":"MCP proxy route unavailable"}');
       return;
     }
-    const lists = this.openToolLists(request, response, route, listed);
-    if (lists === 'answered') return;
-    const headers = normalizedHeaders(request.headers, fixedHeaders);
-    if (lists?.relays) headers['accept-encoding'] = 'identity';
     const requestImpl =
       route.upstreamUrl.protocol === 'https:' ? httpsRequest : httpRequest;
     const upstream = requestImpl(
       route.upstreamUrl,
       {
         method: request.method,
-        headers,
+        headers: normalizedHeaders(request.headers, fixedHeaders),
       },
       (upstreamResponse) => {
+        // The upstream refused the token this request carried: the owner
+        // invalidates exactly that one. As in process, no retry.
         if (upstreamResponse.statusCode === 401 && authorization)
           void authorization.rejected();
-        if (lists?.relays) {
-          void lists
-            .relay(upstreamResponse, responseHeaders(upstreamResponse.headers))
-            .catch(() => {
-              upstreamResponse.destroy();
-              response.destroy();
-            });
-          return;
-        }
-        lists?.ended(upstreamResponse.statusCode);
         response.writeHead(
           upstreamResponse.statusCode ?? 502,
           responseHeaders(upstreamResponse.headers),
@@ -494,7 +327,6 @@ export class CodexHttpMcpProxyService {
     upstream.once('close', cleanup);
     upstream.once('error', () => {
       cleanup();
-      lists?.settle(undefined);
       if (!response.headersSent) {
         response.writeHead(502, { 'content-type': 'application/json' });
         response.end('{"error":"MCP upstream request failed"}');
@@ -511,91 +343,7 @@ export class CodexHttpMcpProxyService {
     request.resume();
   }
 
-  private openToolLists(
-    request: IncomingMessage,
-    response: ServerResponse,
-    route: HttpMcpRoute,
-    listed: ToolListRequest | undefined,
-  ):
-    | {
-        readonly relays: boolean;
-        relay(
-          upstream: IncomingMessage,
-          headers: Record<string, string | string[]>,
-        ): Promise<void>;
-        settle(status: number | undefined): void;
-        ended(status: number | undefined): void;
-      }
-    | 'answered'
-    | undefined {
-    if (!route.toolLists) return undefined;
-    const { pending, transform } = route.toolLists;
-    const header = request.headers['mcp-session-id'];
-    const session = typeof header === 'string' ? header : '';
-    const rewrite = (
-      page: Parameters<CodexStdioMcpToolListTransform>[0],
-    ): unknown => transform({ ...page, ...(session && { reader: session }) });
-    let own = listed;
-    if (own) {
-      const admitted = pending.add(session, own);
-      if (admitted !== 'added') {
-        request.resume();
-        answerJson(
-          response,
-          rpcError(
-            own.id,
-            -32000,
-            admitted === 'duplicate'
-              ? 'A tool list request with this id is still waiting for its answer.'
-              : 'Too many tool list requests are waiting on this route.',
-          ),
-        );
-        return 'answered';
-      }
-      let ticket: unknown;
-      try {
-        ticket = rewrite({
-          ...(own.cursor !== undefined && { cursor: own.cursor }),
-          result: undefined,
-          requested: true,
-          ...(own.grant !== undefined && { grant: own.grant }),
-        });
-      } catch {
-        ticket = undefined;
-      }
-      own = { ...own, ticket };
-      pending.attach(session, own);
-    }
-    const settle = (status: number | undefined): void => {
-      if (!own || status === 202) return;
-      if (status === undefined || (status >= 200 && status < 300))
-        pending.retire(session, own);
-      else pending.drop(session, own);
-      if (status === undefined) void notifyToolListFailure(rewrite, own);
-    };
-    return {
-      relays: own !== undefined || request.method === 'GET',
-      relay: (upstream, headers) =>
-        relayToolList(
-          upstream,
-          response,
-          headers,
-          { lists: pending, session },
-          rewrite,
-          own,
-        ).finally(() => settle(upstream.statusCode)),
-      settle,
-      ended: (status = 502) => {
-        if (request.method !== 'DELETE' || !session) return;
-        if (status < 200 || status >= 300) return;
-        pending.endSession(session);
-        try {
-          void rewrite({ result: undefined, failed: true, closed: true });
-        } catch {}
-      },
-    };
-  }
-
+  /** False once the route was revoked, as while its request was authorized. */
   private isLive(route: HttpMcpRoute): boolean {
     for (const candidate of this.routes.values())
       if (candidate === route) return true;
@@ -625,6 +373,7 @@ async function authorizeUpstream(
   }
 }
 
+/** As in process: no credential asks the client to sign in; an owner that can't decide is unavailable. */
 function writeAuthorizationFailure(
   response: ServerResponse,
   kind: 'none' | 'unavailable',

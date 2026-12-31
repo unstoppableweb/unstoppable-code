@@ -61,6 +61,7 @@ const agentLinks = createShareLinkResolver(
   'agent',
 );
 
+/** A preset's link to its cloud share, as main's agent store records it. */
 type AgentRemoteLink = Pick<
   AgentModelDefinition,
   'remoteId' | 'remoteAccountId' | 'remoteContentHash'
@@ -83,9 +84,11 @@ interface ShareAgentModalProps {
   onClose: () => void;
   onOpenAccountSettings: () => void;
   onShared: (detail: SharedAgentDetail) => void;
+  /** The public link was removed; the Shared list should drop the row. */
   onPublicLinkRemoved?: () => void;
 }
 
+/** Agent-specific payload and package binding around the common share dialog. */
 export function ShareAgentModal({
   agent,
   onClose,
@@ -106,6 +109,10 @@ export function ShareAgentModal({
     copied: false,
   });
   const pendingShared = useRef<SharedAgentDetail | null>(null);
+  // The preset as main stored it at the last read (CAN-10117): the daemon
+  // publishes main's definition, so the dialog hashes and sends that one, not
+  // the snapshot it opened with. Every preset edit broadcasts a change, and
+  // the reload it starts reads this again.
   const [definition, setDefinition] = useState<AgentModelDefinition>(agent);
   const { rows, loading: catalogLoading } = useUnifiedTableData({
     includeCollections: false,
@@ -119,6 +126,10 @@ export function ShareAgentModal({
     [definition.pluginSelections, rows],
   );
 
+  // CAN-10113: the share this dialog reads and updates is the preset's cloud
+  // link as main stores it now. `agent` is the snapshot the dialog opened
+  // with: after a first share, or a share recreated under a new id, its link
+  // is missing or stale, while main links the preset before the share replies.
   const currentDefinition =
     useCallback(async (): Promise<AgentModelDefinition> => {
       const current = await window.agents.get(agent.id);
@@ -132,6 +143,7 @@ export function ShareAgentModal({
       setRemoteDetail(null);
       assertCurrent?.();
       setRemoteLink(null);
+      // A failed read rejects, and the dialog shows its blocked state.
       const current = await currentDefinition();
       assertCurrent?.();
       setDefinition(current);
@@ -164,6 +176,7 @@ export function ShareAgentModal({
       setRemoteLoadRevision((revision) => revision + 1);
     };
     window.addEventListener(AGENT_PUBLIC_SHARE_CHANGED_EVENT, reload);
+    // Main announces a public link it published or revoked (CAN-6003).
     const unsubscribe = window.agents.onChanged(reload);
     return (): void => {
       window.removeEventListener(AGENT_PUBLIC_SHARE_CHANGED_EVENT, reload);
@@ -183,6 +196,9 @@ export function ShareAgentModal({
               : {}),
           })
           .catch((error: unknown) => {
+            // Keeps the typed failure so a background service outage shows
+            // its standard failure and repair step (CAN-10577). No message:
+            // other failures keep the generic copy alone.
             const appError = toAppError(resolveClientAppError(error));
             throw new CapabilityPackageAnalysisError(
               '',
@@ -211,7 +227,10 @@ export function ShareAgentModal({
       shareablePlugins.plugins,
     ],
   );
+  // The cloud's hash of the document a share would send (CAN-8242). Only
+  // known once the plugin catalog has loaded, since it decides the plugins.
   const [localContentHash, setLocalContentHash] = useState<string | null>(null);
+  // A string, so a re-derived but equal document doesn't hash again.
   const hashInput = useMemo(
     () => serializeSharedAgentForHash(document),
     [document],
@@ -233,8 +252,11 @@ export function ShareAgentModal({
 
   const share = useCallback(
     async (input: ShareResourceShareInput): Promise<ShareResourceOutcome> => {
+      // Read before the package commit, so a failed read uploads nothing.
       const link = remoteLinkOf(await currentDefinition());
       input.assertAllowed?.();
+      // The hash of the share this write updates: the detail this dialog
+      // holds only while it is that share.
       const expectedContentHash =
         remoteDetail !== null && remoteDetail.id === link.remoteId
           ? remoteDetail.contentHash

@@ -9,11 +9,19 @@ import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 let pending: Promise<void> = Promise.resolve();
 
+/** Returns true only when the event reached a live window. */
 export type OrgProjectDeepLinkSender = (
   event: OrgProjectDeepLinkOpenEvent,
 ) => boolean;
 
 let sender: OrgProjectDeepLinkSender | null = null;
+/**
+ * Authorization runs for as long as a forced catalog refresh takes, so the
+ * window that was alive when the link arrived may be gone by the time there is
+ * a result. The deep-link service has already dropped the link by then (its
+ * sender contract is synchronous), so the RESULT is what gets buffered here,
+ * and it is delivered to whatever window is current when one is ready.
+ */
 let undelivered: OrgProjectDeepLinkOpenEvent | null = null;
 
 function flush(): void {
@@ -22,6 +30,7 @@ function flush(): void {
   if (sender(event) && undelivered === event) undelivered = null;
 }
 
+/** Injects delivery. The sender must resolve the current window per call. */
 export function setOrgProjectDeepLinkSender(
   next: OrgProjectDeepLinkSender,
 ): void {
@@ -29,8 +38,16 @@ export function setOrgProjectDeepLinkSender(
   flush();
 }
 
+/** Wired to the renderer's startup-unlocked signal, like buffered links. */
 export function flushPendingOrgProjectDeepLink(): void {
   flush();
+}
+
+/** Test-only: resets module state between Jest cases. */
+export function resetOrgProjectDeepLinkHostForTests(): void {
+  sender = null;
+  undelivered = null;
+  pending = Promise.resolve();
 }
 
 function send(event: OrgProjectDeepLinkOpenEvent): void {
@@ -38,6 +55,7 @@ function send(event: OrgProjectDeepLinkOpenEvent): void {
   flush();
 }
 
+/** Main owns the whole serialized operation, independently of renderer mounts. */
 export function handleOrgProjectDeepLink(
   link: DesktopOrgProjectDeepLink,
 ): void {

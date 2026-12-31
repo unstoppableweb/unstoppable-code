@@ -1,3 +1,15 @@
+/**
+ * Output redaction for agent secret requests is a contract with Agentic
+ * Core: desktop redacts RunWithSecrets output with SecretValueRedactor, and
+ * Core redacts the same tools' output in cloud sandboxes with its own copy
+ * of the rules, so a value never reaches the model on either side. Both are
+ * pinned to one case table (../fixtures/redaction-cases.json), copied
+ * unchanged into Core; the digest below moves with every change to it.
+ *
+ * Every case must give its expected text and count for the whole text and
+ * for every way of splitting it into chunks, and no case may leave a held
+ * value of 4 or more characters in the output.
+ */
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -35,6 +47,7 @@ function streamed(
   return { text, redactions: redactor.redactions };
 }
 
+/** Every fixed chunk size, and every single cut point. */
 function chunkings(input: string): string[][] {
   const result: string[][] = [];
   for (let size = 1; size <= input.length; size += 1) {

@@ -1,11 +1,9 @@
 import { createHash } from 'node:crypto';
+import { getNextCronRun } from '@canopy/pipeline-interop/cron-schedule';
 import {
   AUTOMATION_HOST_UNAVAILABLE_SKIP_MESSAGE,
   type CoreAutomationRunRecord,
 } from '@canopy/protocol/canopy-core';
-import { creditsHoldIsCurrent } from '@canopy/protocol/automations/credits-hold';
-import { isUsageResumeCheck } from '@canopy/protocol/automations';
-import { advanceOccurrence, type OccurrenceActivity } from './occurrences';
 import type { AutomationStore } from './store';
 import {
   commitStoredState,
@@ -14,62 +12,87 @@ import {
   type StoredActivity,
   type StoredState,
 } from './scheduler';
-import { unsupportedRunHolds } from './supported-kind';
 
+/*
+ * CAN-9910 A1, Q2 (provisional, product-visible): a schedule due while no
+ * desktop is attached to core-daemon is not held for later. Its occurrence
+ * gets a skipped run, `skipReason: 'host_unavailable'`, in its run history,
+ * and the schedule moves on. This file, the skip reason and the scheduler's
+ * one call to it are the whole of that behavior: without them a due
+ * schedule waits for a desktop.
+ */
+
+/**
+ * A usage check (resume when provider usage clears, CAN-10174) is held, not
+ * skipped: its gate needs the desktop, and skipping a one-time check would
+ * turn it off for good. It stays due and runs once a desktop is back.
+ */
 function isUsageCheck(activity: StoredActivity): boolean {
-  const { action } = activity;
+  const action = activity.action as
+    | { type?: unknown; resumeWhen?: unknown }
+    | undefined;
   return (
-    typeof action === 'object' &&
-    action !== null &&
-    isUsageResumeCheck({
-      type: Reflect.get(action, 'type'),
-      resumeWhen: Reflect.get(action, 'resumeWhen'),
-    })
+    action?.type === 'worktree_session_prompt' &&
+    action.resumeWhen === 'provider_usage_clear'
   );
 }
 
+/** One row per occurrence, so a pass repeated after a restart adds none. */
 function skippedRunId(activityId: string, scheduledFor: string): string {
   return `unavailable-${createHash('sha256')
     .update(JSON.stringify([activityId, scheduledFor]))
     .digest('hex')}`;
 }
 
-function occurrenceOf(activity: StoredActivity): OccurrenceActivity {
-  const { schedule } = activity;
-  const kind: unknown = isRecord(schedule) ? schedule.kind : undefined;
-  return {
-    schedule: {
-      kind: typeof kind === 'string' ? kind : '',
-      expression: isRecord(schedule) ? schedule.expression : undefined,
-    },
-  };
+function advanced(
+  activity: StoredActivity,
+  scheduledFor: string,
+  now: number,
+): StoredActivity {
+  const next: StoredActivity = { ...activity, lastScheduledFor: scheduledFor };
+  delete next.usageLimitWait;
+  const schedule = activity.schedule as
+    | { kind?: unknown; expression?: unknown }
+    | undefined;
+  const after =
+    schedule?.kind === 'cron' && typeof schedule.expression === 'string'
+      ? getNextCronRun(
+          schedule.expression,
+          new Date(Math.max(Date.parse(scheduledFor), now)),
+        )
+      : null;
+  if (after) next.nextRunAt = after.toISOString();
+  else {
+    // A one-time schedule (or one with no next time) is spent.
+    next.enabled = false;
+    delete next.nextRunAt;
+  }
+  return next;
 }
 
-export function hostUnavailableSkip(
-  activity: StoredActivity,
-  recentRuns: readonly unknown[],
+export async function skipWhileHostUnavailable(
+  store: AutomationStore,
+  revision: string | null,
+  state: StoredState,
   now: number,
-  error?: string,
-): { activity: StoredActivity; run?: CoreAutomationRunRecord } | undefined {
-  const next = savedNextRun(activity);
-  const scheduledFor = activity.nextRunAt;
-  if (
-    next === undefined ||
-    next > now ||
-    typeof scheduledFor !== 'string' ||
-    isUsageCheck(activity)
-  )
-    return undefined;
-  const moved: StoredActivity = { ...activity };
-  advanceOccurrence(moved, occurrenceOf(activity), scheduledFor, new Date(now));
-  if (creditsHoldIsCurrent(activity)) return { activity: moved };
-  const id = skippedRunId(activity.id, scheduledFor);
-  if (recentRuns.some((row) => isRecord(row) && row.id === id))
-    return { activity: moved };
+  signal: AbortSignal,
+): Promise<void> {
   const at = new Date(now).toISOString();
-  return {
-    activity: moved,
-    run: {
+  const runs: CoreAutomationRunRecord[] = [];
+  const byId = new Map<string, StoredActivity>();
+  for (const activity of storedActivities(state)) {
+    const next = savedNextRun(activity);
+    if (next === undefined || next > now || isUsageCheck(activity)) continue;
+    const scheduledFor = activity.nextRunAt as string;
+    const id = skippedRunId(activity.id, scheduledFor);
+    byId.set(activity.id, advanced(activity, scheduledFor, now));
+    if (
+      state.recentRuns.some(
+        (row) => (row as { id?: unknown } | null)?.id === id,
+      )
+    )
+      continue;
+    runs.push({
       id,
       activityId: activity.id,
       activityName:
@@ -79,33 +102,15 @@ export function hostUnavailableSkip(
       trigger: 'scheduled',
       executionLocation: 'local',
       status: 'skipped',
-      ...(error === undefined && { skipReason: 'host_unavailable' as const }),
-      error: error ?? AUTOMATION_HOST_UNAVAILABLE_SKIP_MESSAGE,
+      skipReason: 'host_unavailable',
+      error: AUTOMATION_HOST_UNAVAILABLE_SKIP_MESSAGE,
       startedAt: at,
       completedAt: at,
-    },
-  };
-}
-
-export async function skipWhileHostUnavailable(
-  store: AutomationStore,
-  revision: string | null,
-  state: StoredState,
-  now: number,
-  stillDetached: () => boolean,
-  signal: AbortSignal,
-): Promise<'done' | 'attached'> {
-  const runs: CoreAutomationRunRecord[] = [];
-  const byId = new Map<string, StoredActivity>();
-  for (const activity of storedActivities(state)) {
-    if (unsupportedRunHolds(activity)) continue;
-    const skip = hostUnavailableSkip(activity, state.recentRuns, now);
-    if (!skip) continue;
-    byId.set(activity.id, skip.activity);
-    if (skip.run) runs.push(skip.run);
+    });
   }
-  if (byId.size === 0) return 'done';
-  if (!stillDetached()) return 'attached';
+  if (byId.size === 0) return;
+  // History first: a save that then fails leaves the schedule due, and the
+  // next pass finds its row by id instead of adding another.
   for (const run of runs) await store.append(run, signal);
   await commitStoredState(
     store,
@@ -113,16 +118,11 @@ export async function skipWhileHostUnavailable(
     state,
     {
       activities: state.activities.map((row) => {
-        const id = isRecord(row) ? row.id : undefined;
+        const id = (row as { id?: unknown } | null)?.id;
         return (typeof id === 'string' && byId.get(id)) || row;
       }),
       recentRuns: [...runs, ...state.recentRuns],
     },
     signal,
   );
-  return 'done';
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
 }

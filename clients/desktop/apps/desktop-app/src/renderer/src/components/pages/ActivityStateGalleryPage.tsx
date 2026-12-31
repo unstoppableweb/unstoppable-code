@@ -111,6 +111,10 @@ const TONE_CLASS_NAMES: Record<ActivityGalleryTone, string> = {
   destructive: 'fg-destructive',
 };
 
+/**
+ * A row's tone as the shared dot: in-progress rows ("Creating pull
+ * request…", "Refreshing…") are running work, so they take `working`.
+ */
 const DOT_TONES: Record<ActivityGalleryTone, DotTone> = {
   neutral: 'filter',
   accent: 'working',
@@ -267,7 +271,7 @@ function HiddenStatePreview({
           <WarningIcon size={16} />
         </GalleryHiddenSectionMark>
         <div className="min-w-0">
-          <p className="text-s font-medium fg-primary">Section hidden</p>
+          <p className="text-s font-semibold fg-primary">Section hidden</p>
           <p className="mt-0.5 text-2xs leading-relaxed fg-secondary">
             {state.note}
           </p>
@@ -364,6 +368,12 @@ const GALLERY_VIEW_OPTIONS: readonly SegmentedControlOption<GalleryView>[] = [
   },
 ];
 
+/**
+ * Dev/E2E reference for every Activity card and state. It renders the real
+ * shared card/action primitives; only the deterministic fixture bodies are
+ * synthetic. The machine view is interactive, while Catalog shows all states
+ * simultaneously for visual comparison.
+ */
 export function ActivityStateGalleryPage(): JSX.Element {
   const [machine, dispatch] = useReducer(
     reduceActivityGalleryMachine,

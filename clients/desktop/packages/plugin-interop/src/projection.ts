@@ -187,6 +187,10 @@ function buildProjectionPlan(source: ProjectionSource): ProjectionPlan {
   return { generatedCommandNames, generatedAgentNames };
 }
 
+/**
+ * Deterministic naming-only projection for stored member inventories. Web
+ * catalog/invocable reads use this instead of re-reading plugin file trees.
+ */
 export function buildPluginMemberCodexNames(
   inventory: PluginMemberInventory,
 ): PluginMemberCodexNames {
@@ -800,6 +804,12 @@ function extractPluginMcpServers(
   return result;
 }
 
+/**
+ * A plugin's MCP server definitions by name, as the desktop runtime merges
+ * them (plugin-resolver.ts `readPluginMcpConfigObjects`): config files in
+ * manifest order, a later definition of a name replacing an earlier one.
+ * Entries that are not objects are dropped.
+ */
 export function readPluginMcpServerMap(
   files: ReadonlyMap<string, PluginFileContent>,
   manifest: ClaudePluginManifest | null,
@@ -1049,6 +1059,7 @@ function buildCompatibilityReadme(options: {
   return lines.join('\n');
 }
 
+/** The notice a Codex chat shows for a Claude plugin that contains a Mod. */
 export function claudeModCodexWarning(pluginName: string): string {
   return `Plugin "${pluginName}" contains a Claude Mod. Its mod runs in Claude chats only.`;
 }

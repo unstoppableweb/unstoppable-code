@@ -20,7 +20,6 @@ import {
   annotationKindIcon,
 } from './code-review-icons';
 import { Button, TextArea } from '@canopy/ui-shared/components';
-import { OpenEdit } from '@/components/shared/openEdits';
 
 function toReviewAuthor(author: ReviewCommentAuthor): PlanReviewAuthor {
   if (author === 'agent') {
@@ -37,6 +36,7 @@ export interface ReviewAnnotationCardProps {
   onClear?: () => void;
 }
 
+/** An agent-authored annotation: title + body + a "Discuss" action. */
 export function ReviewAnnotationCard({
   annotation,
   onDiscuss,
@@ -53,7 +53,7 @@ export function ReviewAnnotationCard({
         <span className={ANNOTATION_KIND_TEXT_CLASS[annotation.kind]}>
           {annotationKindIcon(annotation.kind)}
         </span>
-        <span className="text-xs font-medium fg-primary">
+        <span className="text-xs font-semibold fg-primary">
           {annotation.title}
         </span>
       </div>
@@ -88,14 +88,27 @@ export interface ReviewThreadCardProps {
   readOnly?: boolean;
   onReply: (body: string) => void;
   onToggleResolved: () => void;
+  /** Edit an unsubmitted (staged) draft comment in this thread. */
   onEditStagedComment: (commentId: string, body: string) => void;
+  /** Delete an unsubmitted (staged) draft comment from this thread. */
   onDeleteStagedComment: (commentId: string) => void;
+  /** Anchored reference line (file:line / diagram node). Only the bottom
+   * tray passes this — the diff-gutter popovers are already anchored at the
+   * line, so they omit it (matches the original popover-only behavior). */
   reference?: PlanReviewThreadReference;
+  /** Tighter spacing for the bottom tray; the popover stays regular size. */
   compact?: boolean;
   dataTestId?: string;
-  editScope?: string;
 }
 
+/**
+ * One comment thread with its comments, staged-draft edit/delete affordances,
+ * and a reply/resolve composer footer. Owns its own reply + inline-edit state
+ * so multiple cards can be stacked (in the line popover) independently. Also
+ * backs the bottom comments tray (`CodeChangesPanel.tsx`'s `renderThread`) via
+ * the optional `reference`/`compact` props, so the tray and diff-gutter
+ * popovers share one card implementation instead of two divergent ones.
+ */
 export function ReviewThreadCard({
   thread,
   readOnly = false,
@@ -106,7 +119,6 @@ export function ReviewThreadCard({
   reference,
   compact = false,
   dataTestId,
-  editScope,
 }: ReviewThreadCardProps): JSX.Element {
   const [replyBody, setReplyBody] = useState('');
   const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
@@ -186,7 +198,6 @@ export function ReviewThreadCard({
               pending={pending}
             >
               <Stack gap="tight">
-                {editScope && <OpenEdit scope={editScope} />}
                 <TextArea
                   aria-label="Comment"
                   value={editingBody}
@@ -230,6 +241,8 @@ export function ReviewThreadCard({
           );
         }
 
+        // Only unsubmitted (staged) drafts get edit/delete affordances; once a
+        // comment has been submitted to the agent it is immutable.
         const actions =
           pending && !readOnly ? (
             <PlanReviewCommentActions

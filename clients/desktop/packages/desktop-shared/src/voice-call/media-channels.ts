@@ -3,9 +3,17 @@ import type {
   VoiceIceServer,
 } from '@canopy/protocol/remote-control';
 
+/**
+ * Private channels between main and a voice call's hidden media window,
+ * which holds the call's peer connection. Never exposed to app renderers,
+ * and never tunneled.
+ */
 export const VOICE_MEDIA_CHANNELS = {
+  /** Main → media window. */
   command: 'voice-call-media:command',
+  /** Main → media window, once: the recognition and synthesis ports. */
   ports: 'voice-call-media:ports',
+  /** Media window → main. */
   event: 'voice-call-media:event',
 } as const;
 
@@ -17,11 +25,23 @@ export type VoiceMediaCommand =
       relayOnly: boolean;
     }
   | { type: 'remote-ice'; candidates: VoiceIceCandidate[] }
+  /** Drops queued and playing speech older than `epoch`. */
   | { type: 'flush'; epoch: number }
+  /** Stops sending the microphone's audio to recognition (mute). */
   | { type: 'listen'; on: boolean }
+  /**
+   * Holds speech that arrives from now on instead of playing it, reporting
+   * `held` as each phrase is complete, until `release` plays it all in
+   * order. A phone's greeting waits here until the phone answers.
+   */
   | { type: 'hold' }
   | { type: 'release' }
+  /**
+   * Desktop voice mode: open this computer's microphone (echo cancellation
+   * on) and play speech on its speakers, with no peer connection.
+   */
   | { type: 'local-start' }
+  /** Desktop voice mode: stop playback and release the microphone now. */
   | { type: 'local-stop' };
 
 export type VoiceMediaEvent =
@@ -32,7 +52,9 @@ export type VoiceMediaEvent =
       state: 'connected' | 'disconnected' | 'failed' | 'closed';
     }
   | { type: 'utterance-done'; id: string }
+  /** A held phrase's audio is all here, ready to play on `release`. */
   | { type: 'held'; id: string }
+  /** Desktop voice mode: the microphone is open and speech can play. */
   | { type: 'local-started' }
   | { type: 'failed'; stage: 'negotiation' | 'media' | 'microphone' };
 
@@ -123,6 +145,7 @@ export function isVoiceMediaCommand(
   }
 }
 
+/** Synthesized speech on the audio port (speech worker → media window). */
 export type VoiceSpeechAudio =
   | {
       type: 'audio';
@@ -133,6 +156,10 @@ export type VoiceSpeechAudio =
     }
   | { type: 'end'; id: string; epoch: number };
 
+/**
+ * Window → synthesis worker on a paced output (read aloud, CAN-8467): the
+ * phrase `id` finished playing, so the worker may synthesize another.
+ */
 export interface VoiceSpeechPlayed {
   readonly type: 'played';
   readonly id: string;

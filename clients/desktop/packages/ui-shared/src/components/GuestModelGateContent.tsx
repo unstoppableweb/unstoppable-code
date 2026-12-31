@@ -8,6 +8,7 @@ import { Button } from '../primitives/Button';
 import { LoadingSpinner } from '../primitives/LoadingSpinner';
 import { ErrorBanner } from '../primitives/StatusBlocks';
 
+/** Refusals without a display label retain their existing generic copy. */
 export type GuestModelGateSubject =
   | Omit<GuestModelGateCopyInput, 'fallbackLabel'>
   | { readonly copy: Omit<GuestModelGateCopy, 'fallbackAction'> };
@@ -18,14 +19,23 @@ export interface GuestModelGateContentProps {
     readonly label: string;
     readonly onActivate: () => void;
   };
+  /**
+   * Hosts retain sign-in navigation and authentication, including its ref.
+   */
   readonly renderSignIn: (label: string) => ReactNode;
   readonly busy?: boolean;
   readonly error?: string | null;
+  /** Neutral progress, announced, and kept when the fallback is withdrawn. */
   readonly status?: string | null;
   readonly dataTestId: string;
   readonly bodyTestId?: string;
 }
 
+/**
+ * The same guest gate body and ordered actions on every supported host. It
+ * offers only the ways forward; the dialog's close button and a click
+ * outside it dismiss the gate.
+ */
 export function GuestModelGateContent({
   subject,
   fallback,

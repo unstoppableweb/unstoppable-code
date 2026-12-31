@@ -1,6 +1,26 @@
 import { create } from 'zustand';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 
+/**
+ * Personal checkouts linked to the selected organization's catalog
+ * (CAN-3448). The sidebar derives these ids and publishes them here so
+ * surfaces outside the sidebar (Automations, the command palette, App
+ * Advisor) apply the same scoping rule. Until the sidebar publishes, the list
+ * is empty and scoping falls back to the owner-only rule, which only means a
+ * linked checkout shows under Personal until the ids arrive.
+ *
+ * `projectIds` are the catalog projects those checkouts link to (CAN-3469).
+ * A linked project is on this computer, so the Add project dialog offers no
+ * Add for it. Every linked project is listed, including one whose checkout
+ * the sidebar skipped because another checkout already stands for it.
+ *
+ * `resolvedOrganizationId` names the organization whose links have been
+ * answered for the current account, or is `null` while they are still
+ * unknown. Links arrive asynchronously, so until then an empty `projectIds`
+ * means "not known yet", not "nothing is linked": the dialog keeps Add
+ * unavailable so it cannot set up a second checkout of a repository that is
+ * already here.
+ */
 export interface LinkedPersonalWorkspacesState {
   ids: readonly string[];
   organizationId: string | null;

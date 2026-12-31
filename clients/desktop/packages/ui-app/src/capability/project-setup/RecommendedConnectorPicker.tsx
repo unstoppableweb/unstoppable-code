@@ -39,7 +39,9 @@ interface ConnectorAddPickerProps {
   readonly excluded: readonly CapabilitySetupRecommendedConnectorRef[];
   readonly atLimit: boolean;
   readonly disabled: boolean;
+  /** A save from this picker is in flight. */
   readonly busy?: boolean;
+  /** Absent where connections are not added here. */
   readonly onAddConnection?: (item: CapabilitySetupConnectorItem) => void;
   readonly onAddRecommendation: (
     item: CapabilitySetupRecommendedConnectorItem,
@@ -146,6 +148,7 @@ export function RecommendedConnectorPicker({
     query,
     cursor,
     attempt,
+    // Each opening reads the catalog again, so a retired server drops out.
     open,
   ]);
 
@@ -155,6 +158,8 @@ export function RecommendedConnectorPicker({
     personal && (!canEditConnections || choice === 'person');
   const noConnections = !canEditConnections || connections.length === 0;
   const nothingToAdd = noConnections && (!personal || atLimit);
+  // No navigation from here: the panel opens in desktop project settings
+  // too, where the organization's pages are elsewhere.
   const addNote = !personal
     ? connections.length === 0
       ? 'No other connections to add. Connect one in the organization’s Connectors settings.'

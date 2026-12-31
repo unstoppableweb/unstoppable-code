@@ -9,6 +9,7 @@ import {
   ModelPickerMenu,
   modelLibraryRowLock,
   modelPickerHarnessSetupReason,
+  Notice,
   preferredGatewayTabId,
   resolveModelPickerRowCue,
   type ModelCatalog,
@@ -23,6 +24,7 @@ import {
   type ModelPickerSelectionContext,
   UNAVAILABLE_MODEL_PRESET_REASON,
 } from '@canopy/ui-shared';
+import { Button } from '@canopy/ui-shared/components';
 import { parseAgentRouteModelId } from '@canopy/protocol/agents';
 import {
   resolveModelSelectionMetadata,
@@ -35,19 +37,22 @@ import {
   ORG_GATEWAY_VENDOR_PREFIX,
   isOrgGatewayVendor,
 } from '@canopy/protocol/model-gateway/vendor';
-import {
-  ModelGatewayNotice,
-  type ModelGatewayNoticeContent,
-} from './ModelGatewayNotice';
 
 export interface RemoteControlModelPickerProps {
+  /** Custom Agents run only in local and paired-desktop scopes. */
   readonly hideAgents?: boolean;
+  /** Opt in only in the shared composer status row; other consumers keep their current trigger. */
   readonly statusRow?: boolean;
   readonly compact?: boolean;
   readonly menuAlignRef?: RefObject<HTMLElement | null>;
   readonly triggerTooltip?: string | null;
   readonly disabled?: boolean;
+  /**
+   * Keeps the picker menu openable for browsing while disabling every model
+   * selection row with this explanation (e.g. paired-computer read-only mode).
+   */
   readonly readOnlyReason?: string;
+  /** Opens the menu whenever it changes, as a host keyboard shortcut does. */
   readonly openSignal?: number;
   readonly catalog: ModelCatalog;
   readonly currentModel?: string;
@@ -56,38 +61,89 @@ export interface RemoteControlModelPickerProps {
   readonly providerAvailability?: RemoteControlChatProviderAvailability;
   readonly capturedHarness?: AgentExecutionHarness;
   readonly selectedHarness?: AgentExecutionHarness;
+  /**
+   * Display name of the running brand, used to label gateway rows that carry
+   * no vendor of their own. Injected by the host: the brand runtime is an
+   * app-level concern, and this component is shared.
+   */
   readonly brandDisplayName?: string;
+  /**
+   * Per-turn Auto routing row. Omitted entirely when the rollout flag is off,
+   * the server lacks `model-routing-v1`, or the paired desktop projects no
+   * Auto support — the shared menu then renders exactly as it does today.
+   */
   readonly autoOption?: ModelPickerAutoOption;
+  /**
+   * Model-library access for the chat's work owner, from the host. Rows the
+   * host marked `libraryEligibility: 'locked'` stay reachable and start
+   * `onUnlock` instead of selecting; Auto needs unlocked access too. Omitted
+   * (or `unlocked`) renders the picker exactly as before.
+   */
   readonly modelLibrary?: {
     readonly access: ModelLibraryAccess;
+    /** Start recovery. `modelId` is absent when the locked row was Auto. */
     readonly onUnlock: (
       modelId?: string,
       harness?: AgentExecutionHarness,
     ) => void;
   };
+  /**
+   * The work owner's model-library access, forwarded to the shared menu.
+   * It no longer changes the credits tag, which always reads `AI Credits`
+   * (CAN-4769). Hosts pass it only for Personal work.
+   */
   readonly libraryAccess?: ModelLibraryAccess;
+  /** See `ModelPickerMenuProps.hideBilling`: a signed-out visitor's picker. */
   readonly hideBilling?: boolean;
+  /**
+   * CAN-5213 — settled facts for the shared availability cues, shown only to
+   * a library-locked viewer (`modelLibrary.access`). Omitted, every row keeps
+   * its current presentation: the picker never infers Available from
+   * `libraryEligibility`, which grants permission, not readiness.
+   */
   readonly rowReadiness?: {
+    /** Whether the row runs a new turn now; `unknown` until settled. */
     readonly usableNow: (modelId: string) => ModelPickerRowFact;
+    /** Spendable AI Credits cover a credits-route row. */
     readonly creditsSufficient: ModelPickerRowFact;
   };
   readonly onSelect: (modelId: string, harness?: AgentExecutionHarness) => void;
+  /**
+   * Asks the paired desktop to re-check its providers, after a provider was
+   * set up there. Offered beside a provider's setup reason.
+   */
   readonly onRefreshModels?: () => void;
+  /**
+   * What to say in place of a list with nothing to pick, such as while the
+   * catalog is still on its way or failed to load, with a way to retry.
+   */
   readonly emptyCatalog?: NonNullable<
     ModelPickerMenuProps['harnessTabs']
   >['emptyCatalog'];
-  readonly gatewayNotice?: ModelGatewayNoticeContent;
+  /** Why the work owner's AI gateway models are missing, with where to fix it. */
+  readonly gatewayNotice?: {
+    /** The state in a few words, shown ahead of the message. */
+    readonly title: string;
+    readonly message: string;
+    /** Omitted when the viewer can't open the settings page. */
+    readonly href?: string;
+    readonly linkLabel?: string;
+  };
 }
 
 const CLAUDE_SORT_ORDER = 100;
 const CODEX_SORT_ORDER = 200;
+/** An own gateway follows native Claude and Codex, before AI Credits. */
 const OWN_GATEWAY_SORT_ORDER = 250;
+/** Section for rows served by the user's or organization's own gateway. */
 const OWN_GATEWAY_VENDOR = 'org-gateway';
 
+/** A row served by the owner's or an organization's own AI gateway. */
 function isOwnGatewayRow(option: ModelCatalogOption): boolean {
   return option.funding === 'org-gateway' || isOrgGatewayVendor(option.vendor);
 }
 const OWN_GATEWAY_LABEL = 'AI gateway';
+/** The person's own API key rows follow an own gateway, before AI Credits. */
 const PROVIDER_KEY_SORT_ORDER = 260;
 const PROVIDER_KEY_VENDOR = 'provider-key';
 const ZAI_SORT_ORDER = 300;
@@ -157,6 +213,11 @@ function isManagedHarness(id: string): id is ModelPickerManagedHarness {
   );
 }
 
+/**
+ * The reason a managed provider can't run on the paired desktop, from its
+ * projected setup state; undefined when it is ready, unreleased, or the
+ * desktop predates the setup states.
+ */
 function managedSetupReason(
   availability: RemoteControlChatProviderAvailability | undefined,
   harness: ModelPickerManagedHarness,
@@ -166,6 +227,7 @@ function managedSetupReason(
   return modelPickerHarnessSetupReason(harness, state, { kind: 'paired' });
 }
 
+/** Portal wiring for the browser-safe shared model picker. */
 export function RemoteControlModelPicker({
   openSignal,
   disabled,
@@ -214,6 +276,7 @@ export function RemoteControlModelPicker({
     const agent = selectedMetadata.agentRow;
     const runtime = selectedMetadata.metadataRow;
     if (!route || !agent) return undefined;
+    // Older peers omit alias identity, so a missing exact ID is inconclusive.
     if (!runtime && !catalog.some((row) => row.aliases !== undefined))
       return undefined;
     const support = agent.agentSelection?.supportedModels;
@@ -225,6 +288,7 @@ export function RemoteControlModelPicker({
           (selectedMetadata.executionHarness === undefined ||
             choice.harnesses.includes(selectedMetadata.executionHarness)),
       );
+    // Runtime facts follow the stored route, but its identity never exposes it.
     return {
       ...runtime,
       id: agent.id,
@@ -255,6 +319,8 @@ export function RemoteControlModelPicker({
   const rowLock = modelLibraryRowLock(modelLibrary?.access);
   const unlockHint = rowLock?.hint;
   const onUnlock = modelLibrary?.onUnlock;
+  // Only the desktop can establish model equivalence. Never merge by label:
+  // two similarly named models or parameter variants may execute differently.
   const modelRoutes = useMemo(() => {
     const optionsById = new Map(catalog.map((option) => [option.id, option]));
     const routes = new Map<string, ModelCatalogOption[]>();
@@ -292,6 +358,7 @@ export function RemoteControlModelPicker({
           route.canonicalModelId &&
           !modelRoutes.has(route.canonicalModelId)
         ) {
+          // Keep the host's identity link when only the account row remains.
           aliases.set(route.id, route.canonicalModelId);
         }
       }
@@ -312,12 +379,20 @@ export function RemoteControlModelPicker({
         const harness = optionHarness(route);
         if (harness) (supported[harness] ??= []).push(id);
         else if (optionSource(route) === 'ai-gateway') {
+          // Missing cloud curation metadata needs a display group, not a harness.
           (supported.other ??= []).push(id);
         }
       }
     }
     return supported;
   }, [modelRoutes, storedAgentOption]);
+  /**
+   * One rail tab per connected AI gateway (CAN-6444), keyed by its desktop
+   * organization when the row says so, else by its name: cloud rows carry
+   * only the gateway's name, and a cloud chat has at most one gateway. An
+   * owner's gateway other than its default gets its own tab, keyed by its
+   * gateway id (CAN-10012); rows arrive in settings order, the default first.
+   */
   const gatewayTabs = useMemo<readonly ModelPickerGatewayTab[]>(() => {
     const tabs = new Map<
       string,
@@ -354,6 +429,8 @@ export function RemoteControlModelPicker({
     [...modelRoutes].find(([, routes]) =>
       routes.some((route) => route.id === rawSelectedModelId),
     )?.[0] ?? rawSelectedModelId;
+  // A chat locked to OpenCode keeps its billing source: whether it runs on
+  // a native OpenCode entry or a hosted route (CAN-8352).
   const openCodeNative = useMemo(() => {
     if (capturedHarness !== 'opencode' || !currentModel) return undefined;
     const current =
@@ -429,6 +506,9 @@ export function RemoteControlModelPicker({
           : identity;
         const source = optionSource(option);
         if (option.funding === 'provider-key') {
+          // The person's own API key bills these, not AI Credits: a section
+          // per key, headed by the row's family label ("Your Claude key"),
+          // never the hosted vendor's section beside the credits rows.
           const section = option.family ?? PROVIDER_KEY_VENDOR;
           return {
             ...option,
@@ -438,6 +518,8 @@ export function RemoteControlModelPicker({
           };
         }
         if (option.funding === 'org-gateway') {
+          // An own gateway is not AI Credits: its rows get their own section,
+          // never the brand's, even when a model shares a hosted vendor.
           return {
             ...option,
             family: OWN_GATEWAY_VENDOR,
@@ -447,6 +529,10 @@ export function RemoteControlModelPicker({
           };
         }
         if (source === 'ai-gateway') {
+          // Preserve the projected vendor metadata so gateway rows land in the
+          // same per-vendor sections desktop shows; the branded fallback vendor
+          // is only for rows whose host projected no vendor at all, and its
+          // heading comes from the `vendorLabels` override built below.
           return {
             ...option,
             family: option.family ?? 'ai-gateway',
@@ -469,7 +555,13 @@ export function RemoteControlModelPicker({
       }),
     [brandDisplayName, modelRoutes, storedAgentOption],
   );
+  /*
+   * The one vendor whose heading the shared picker cannot name: gateway rows
+   * with no vendor of their own belong under the brand, and the brand runtime
+   * lives here, not in `@canopy/ui-shared` (CAN-2701).
+   */
   const vendorLabels = useMemo<Readonly<Record<string, string>>>(() => {
+    // One gateway's rows carry its name; several keep the generic heading.
     const gatewayNames = new Set(
       catalog.flatMap((option) =>
         option.funding === 'org-gateway' && option.familyLabel
@@ -512,6 +604,7 @@ export function RemoteControlModelPicker({
         : resolveRoute(option, selection),
     [storedAgentOption, resolveRoute],
   );
+  // Explicit setters are advertised by the host, not inferred from a route.
   const supportsChoices = catalog.some(
     (option) => option.harnessChoices?.length,
   );
@@ -536,6 +629,15 @@ export function RemoteControlModelPicker({
               'Start a new chat to change the OpenCode billing selection.',
           };
       }
+      // Cursor runs on the paired desktop's managed runtime. The desktop
+      // projects whether that runtime is connected on `providerAvailability.
+      // cursor`; anything but an explicit `true` (including a cold "unknown")
+      // keeps the row disabled with connect guidance. This branch must stay
+      // ahead of the generic provider check below, whose "not signed in"
+      // wording does not describe a runtime that is simply not connected.
+      // A paired desktop that reports why a managed provider isn't ready
+      // (`providerAvailability.setup`) gets that reason; an older one keeps
+      // the generic connect guidance.
       if (
         (option.provider === 'antigravity' ||
           option.harness === 'antigravity') &&
@@ -615,6 +717,8 @@ export function RemoteControlModelPicker({
           unavailableReason: `${getModelCatalogProviderLabel(option.provider)} is not signed in on the desktop app.`,
         };
       }
+      // Last on purpose: a provider or harness restriction is not something a
+      // sign-in or purchase can clear, so it keeps its own reason.
       if (
         rowLock !== undefined &&
         onUnlock &&
@@ -710,6 +814,8 @@ export function RemoteControlModelPicker({
     },
     [getRouteState, presentRoute, readOnlyReason, selectRoute],
   );
+  // Whether anything outside the user's own gateways can run here; when not,
+  // the picker opens on the gateway (CAN-6444).
   const builtInRunnable = useMemo(
     () =>
       menuCatalog.some((option) => {
@@ -738,6 +844,8 @@ export function RemoteControlModelPicker({
       'opencode'
     ) {
       const reason = managedOpenCodeAutoUnavailableReason(
+        // A display row can merge a native account with a hosted model. Auto
+        // eligibility follows the saved route, never the merged row's funding.
         selectedMetadata.metadataRow ??
           catalog.find((option) => option.id === rawSelectedModelId),
         catalog.filter((option) => {
@@ -753,6 +861,7 @@ export function RemoteControlModelPicker({
         unavailableAction: undefined,
       };
     }
+    // Auto can route to any model, so it needs unlocked access.
     if (unlockHint !== undefined && onUnlock) {
       return {
         selected: autoOption.selected,
@@ -767,6 +876,8 @@ export function RemoteControlModelPicker({
     const selectedSource = selectedOption
       ? optionSource(presentRoute(selectedOption))
       : undefined;
+    // Auto executes raw Claude/Codex routes. A merged display row may borrow
+    // their description while manual selection uses a managed account route.
     const eligibleCount = catalog.filter((option) => {
       if (
         option.kind === 'agent' ||
@@ -792,6 +903,7 @@ export function RemoteControlModelPicker({
       : {
           selected: autoOption.selected,
           onSelect: autoOption.onSelect,
+          // Nothing to open for a candidate-count reason, so no action.
           unavailableReason: MODEL_PICKER_AUTO_REASONS.tooFewCandidates,
           ...(autoOption.hideWhenUnavailable
             ? { hideWhenUnavailable: true }
@@ -832,6 +944,7 @@ export function RemoteControlModelPicker({
             option.provider === id ||
             option.harnessChoices?.some((choice) => choice.harness === id),
         ) ||
+        // A managed provider with no rows still gets its tab, showing why.
         (isManagedHarness(id) &&
           managedSetupReason(providerAvailability, id) !== undefined),
     )
@@ -872,6 +985,8 @@ export function RemoteControlModelPicker({
         ...COMPOSER_MODEL_PICKER_LAYOUT.tabs,
         brandIcon: null,
         brandLabel: brandDisplayName ?? 'AI Credits',
+        // The user's own gateway leads when it holds the only runnable
+        // models; otherwise the chat's harness, else All.
         initialTab:
           preferredGatewayTab ??
           (selectedHarness === 'claude' ||
@@ -880,6 +995,8 @@ export function RemoteControlModelPicker({
             ? selectedHarness
             : 'all'),
         ...(gatewayTabs.length > 0 ? { gatewayTabs } : {}),
+        // A provider with a setup reason and no rows exists only in this
+        // list, so it is passed whenever one does, not only with choices.
         ...(supportsChoices ||
         runnable.some((harness) => harness.unavailableReason !== undefined)
           ? { runnableHarnesses: runnable }
@@ -909,7 +1026,28 @@ export function RemoteControlModelPicker({
       {...(gatewayNotice
         ? {
             footer: (): JSX.Element => (
-              <ModelGatewayNotice notice={gatewayNotice} inPicker />
+              <Notice
+                intent="neutral"
+                role="none"
+                data-testid="remote-control-chat-model-gateway-notice"
+                title={gatewayNotice.title}
+                actions={
+                  gatewayNotice.href && gatewayNotice.linkLabel ? (
+                    <Button
+                      target={undefined}
+                      rel={undefined}
+                      href={gatewayNotice.href}
+                      variant="secondary"
+                      size="sm"
+                      className="max-w-full whitespace-nowrap"
+                    >
+                      {gatewayNotice.linkLabel}
+                    </Button>
+                  ) : undefined
+                }
+              >
+                {gatewayNotice.message}
+              </Notice>
             ),
           }
         : {})}

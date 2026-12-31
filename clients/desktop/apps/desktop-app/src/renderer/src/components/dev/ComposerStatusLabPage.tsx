@@ -85,6 +85,18 @@ import {
   useFakeSpeechLevel,
 } from './ComposerVoiceOptionsLab';
 
+/**
+ * Dev-only lab for polishing the composer status row (model, effort, context
+ * usage under the composer box). Renders the same shared primitives
+ * `ChatInput` uses, fed with mock state, so geometry and popovers can be
+ * iterated on without launching Electron.
+ *
+ * Run: npx vite --config apps/desktop-app/src/renderer/composer-status-lab.vite.mts
+ */
+
+// Includes Off, like the app's Claude models: cycling past Max turns
+// thinking off and shows the control's resting glyph. Taken from the shared
+// list so the lab never carries its own copy of the vocabulary.
 const THINKING_LEVELS: readonly ThinkingLevel[] =
   CANONICAL_THINKING_LEVELS.filter(
     (level) => level !== 'low' && level !== 'ultra',
@@ -109,6 +121,10 @@ function labUsage(
   };
 }
 
+/**
+ * A Claude session's /context categories scaled to the lab's context slider,
+ * in the proportions of a long real session.
+ */
 function labContextBreakdown(
   usage: UsageIndicatorUsage,
 ): UsageIndicatorContextBreakdown {
@@ -145,6 +161,7 @@ const PANEL_MIN_WIDTH = 320;
 const PANEL_MAX_WIDTH = 1000;
 const PANEL_WIDTH_STEP = 10;
 
+/** Drag the panel's right edge to resize it; it grows on both sides. */
 function PanelResizeHandle({
   panelRef,
   onResize,
@@ -153,6 +170,8 @@ function PanelResizeHandle({
   readonly onResize: (width: number) => void;
 }): JSX.Element {
   const resizeTo = (clientX: number): void => {
+    // The panel stays centered, so the edge sits half its width from the
+    // center: the width is twice the pointer's distance from it.
     const rect = panelRef.current?.getBoundingClientRect();
     if (!rect) return;
     onResize(Math.round(2 * (clientX - (rect.left + rect.width / 2))));
@@ -186,6 +205,7 @@ function LabField({
   readonly children: JSX.Element;
 }): JSX.Element {
   return (
+    // The control carries its own accessible name; the caption is visual.
     <div className="flex items-center gap-2 text-xs fg-secondary">
       <span aria-hidden="true">{label}</span>
       {children}
@@ -193,6 +213,7 @@ function LabField({
   );
 }
 
+/** Sample skills and commands for the / menu (the app discovers these). */
 const LAB_SLASH_COMMANDS: SlashCommandData[] = [
   {
     name: 'review',
@@ -227,6 +248,7 @@ function labFile(relativePath: string): FileIndexEntry {
   };
 }
 
+/** A sample worktree for the @ menu's file search. */
 const LAB_FILE_REPOS: RepoFileIndex[] = [
   {
     repoId: 'lab-repo',
@@ -246,6 +268,11 @@ const LAB_FILE_REPOS: RepoFileIndex[] = [
   },
 ];
 
+/**
+ * Design iterations the lab can switch between. 1 is the committed composer;
+ * later ones answer review feedback. Kept in the URL (`?iteration=2`) so a
+ * reload or a shared link opens the same one.
+ */
 const LAB_ITERATIONS = [
   { id: 1, label: 'Iteration 1 (committed)' },
   { id: 2, label: 'Iteration 2 (effort panel)' },
@@ -263,6 +290,10 @@ function readIterationFromUrl(): LabIteration {
   return LAB_ITERATIONS.find((option) => option.id === value)?.id ?? 1;
 }
 
+/**
+ * `level` when the model declares it, else the nearest lower level it does
+ * declare, else its first level.
+ */
 function nearestSupportedLevel(
   level: ThinkingLevel | undefined,
   supported: readonly ThinkingLevel[],
@@ -289,24 +320,31 @@ export function ComposerStatusLabPage(): JSX.Element {
   const [contextPercent, setContextPercent] = useState(12);
   const [showLimits, setShowLimits] = useState(true);
   const [modelId, setModelId] = useState('opus[1m]');
+  // How the picked model runs, as the composer tracks it per chat: its
+  // billing and harness decide which effort levels it declares.
   const [modelRoute, setModelRoute] = useState<{
     billing?: BillingFramework;
     harness?: ModelHarness;
   }>({});
+  // Auto routing picks the model per turn, as a chat's model selection mode.
   const [autoModel, setAutoModel] = useState(false);
   const [thinking, setThinking] = useState<ThinkingLevel | undefined>('medium');
   const [approvalMode, setApprovalMode] = useState<ApprovalMode>('auto');
   const [planMode, setPlanMode] = useState(false);
   const [fastMode, setFastMode] = useState(false);
+  // Debug switch: lets a review hide fast mode even where the model has it.
   const [fastOffered, setFastOffered] = useState(true);
   const [fiveHourPercent, setFiveHourPercent] = useState(5);
   const [weeklyPercent, setWeeklyPercent] = useState(2);
   const [streaming, setStreaming] = useState(false);
   const [showVoiceOptions, setShowVoiceOptions] = useState(false);
+  // The same one-line behaviour ChatInput uses.
   const editor = useMemo(() => createChatEditor(), []);
   const [draftValue, setDraftValue] = useState<Descendant[]>(() =>
     buildEditorValueFromMessage('', []),
   );
+  // Dictation runs through the composer's own voice code; only the provider
+  // is a stand-in (the real microphone helper needs the app).
   const [voiceProvider] = useState(() => new ScriptedVoiceProvider());
   const voiceTarget = useMemo(() => createSlateVoiceTarget(editor), [editor]);
   const voice = useVoiceTranscription({
@@ -318,6 +356,7 @@ export function ComposerStatusLabPage(): JSX.Element {
   });
   const voiceRecording =
     voice.state === 'connecting' || voice.state === 'listening';
+  // The waveform reads a stand-in level: the scripted provider has no audio.
   const readFakeLevel = useFakeSpeechLevel();
   const voiceButton = (): JSX.Element => (
     <VoiceInputButton
@@ -325,12 +364,15 @@ export function ComposerStatusLabPage(): JSX.Element {
       error={null}
       onStart={(): void => void voice.start()}
       onStop={(): void => void voice.stop()}
+      capsule
       shortcut={DICTATION_SHORTCUT_LABEL}
     />
   );
 
   const boxRef = useRef<HTMLDivElement>(null);
   const hasDraftText = serializeEditorValue(draftValue).text.length > 0;
+  // Selection moves re-render so the menu controller re-reads the caret,
+  // as ChatInput does.
   const [, setSelectionRevision] = useState(0);
   const composerMenu = useComposerMenu(editor, {
     enabled: true,
@@ -338,6 +380,8 @@ export function ComposerStatusLabPage(): JSX.Element {
     scopeKey: 'lab',
     onChange: () => setDraftValue(structuredClone(editor.children)),
   });
+  // Fast mode follows the model as the composer's does: only models on the
+  // ChatGPT (Codex) harness have it.
   const fastAvailable =
     fastOffered &&
     modelConfigForProviderSupportsFastMode(
@@ -393,12 +437,15 @@ export function ComposerStatusLabPage(): JSX.Element {
   const isCodex = getProviderForModel(modelId) === 'codex';
   const modelLabel = getModelDisplayName(modelId);
   const contextWindow = getModelContextWindow(modelId) ?? 200_000;
+  // The chosen model's own effort levels, as the composer resolves them: a
+  // hosted model (or one billed to AI Credits) takes the catalog's set.
   const modelLevels = getEffectiveSupportedThinkingLevelsForModel(
     modelId,
     modelRoute.billing === 'ai-credits' || isGatewayOnlyModel(modelId),
     isCodex ? 'codex' : 'claude',
     modelRoute.harness,
   );
+  // Simulate a native catalog that advertises Persistent for one model.
   const thinkingLevels: readonly ThinkingLevel[] =
     iteration >= 2 &&
     modelId === 'gpt-6.3-astra' &&
@@ -407,17 +454,28 @@ export function ComposerStatusLabPage(): JSX.Element {
     (modelRoute.harness ?? 'codex') === 'codex'
       ? [...modelLevels, 'persistent']
       : modelLevels;
+  // A level the new model lacks shows as its nearest lower one, as the
+  // composer displays it, or the model's first level.
   const shownThinking = nearestSupportedLevel(thinking, thinkingLevels);
   const usage = labUsage(
     Math.round((contextWindow * contextPercent) / 100),
     contextWindow,
     modelId,
   );
+  // The panel renders in one frame, so it tracks the slider directly; a
+  // deferred render made it trail the thumb.
   const panelWidth = width;
   const panelRef = useRef<HTMLElement | null>(null);
   const widthSliderRef = useRef<HTMLInputElement | null>(null);
   const pendingWidthRef = useRef(width);
   const widthFrameRef = useRef<number | null>(null);
+  // The slider and the edge handle resize the panel straight away and commit
+  // React state at most once a frame. A controlled slider re-rendered behind
+  // the trackpad and wrote older values back, so the panel slid backwards.
+  //
+  // A trackpad wiggles a few pixels back and forth even while held still, so
+  // the panel moves in 10px steps and only once the pointer has travelled a
+  // full step from the current width: a wiggle inside that band is ignored.
   const resizePanel = (raw: number): void => {
     if (Math.abs(raw - pendingWidthRef.current) < PANEL_WIDTH_STEP) return;
     const next = Math.min(
@@ -465,7 +523,10 @@ export function ComposerStatusLabPage(): JSX.Element {
     />
   ) : undefined;
 
+  // Iteration 5: model and effort lead the row, the permission level trails
+  // it, and nothing collapses as the row narrows: the names truncate instead.
   const modelFirst = iteration >= 5;
+  // Iteration 6: the row's selectors drop their chevrons.
   const noChevrons = iteration >= 6;
   const rowCompact = modelFirst ? false : statusRowCompact;
   const approvalPicker = (
@@ -474,6 +535,7 @@ export function ComposerStatusLabPage(): JSX.Element {
       onChange={setApprovalMode}
       compact={rowCompact}
       compactStyle="label"
+      // Iteration 2 on: the trigger drops the mode glyph.
       hideTriggerIcon={iteration >= 2}
       menuAlignRef={boxRef}
       menuAlignEdge={modelFirst ? 'right' : 'left'}
@@ -484,6 +546,8 @@ export function ComposerStatusLabPage(): JSX.Element {
     <div
       className={`flex items-center ${rowCompact || modelFirst ? 'min-w-0' : 'shrink-0'}`}
     >
+      {/* The app's own picker, over the app's model registries (see
+          composerLabModels). */}
       <ModelPicker
         browserLayout="harnesses"
         currentModel={modelId}
@@ -493,6 +557,7 @@ export function ComposerStatusLabPage(): JSX.Element {
           setModelRoute({ billing, harness });
           setAutoModel(false);
         }}
+        // The app's Auto row, offered as it is to an interactive chat.
         auto={{
           selected: autoModel,
           onSelect: (): void => setAutoModel(true),
@@ -501,6 +566,7 @@ export function ComposerStatusLabPage(): JSX.Element {
         capsule
         allowTriggerShrink
         foldTriggerIconWhenTight
+        // Iteration 5: the icon goes as soon as the names truncate.
         foldTriggerIconOnTruncate={modelFirst}
         hideTriggerChevron={noChevrons}
         menuAlignRef={boxRef}
@@ -509,17 +575,30 @@ export function ComposerStatusLabPage(): JSX.Element {
       />
     </div>
   );
+  // A model that declares no effort levels shows no effort control.
   const effortPicker =
     thinkingLevels.length === 0 ? null : iteration >= 2 ? (
+      // Iteration 2: effort opens a panel with a faster-to-smarter slider
+      // and the fast mode switch.
       <ThinkingLevelPanelPicker
         testId="chat-input-thinking-level-button"
         value={shownThinking}
         supportedLevels={thinkingLevels}
         onChange={setThinking}
-        {...(modelFirst ? { menuAlignOffset: -8 } : { menuAlignRef: boxRef })}
+        // Iteration 5: the panel opens over its own trigger, left edges
+        // aligned, rather than spanning to the composer's edge.
+        {...(modelFirst
+          ? // 8px left of its trigger's edge.
+            { menuAlignOffset: -8 }
+          : { menuAlignRef: boxRef })}
         menuAlignEdge={modelFirst ? 'left' : 'right'}
         allowTriggerShrink={modelFirst}
         hideTriggerChevron={noChevrons}
+        // The panel heads with the level and carries fast mode as a corner
+        // toggle in every iteration; the earlier slider-first and
+        // slider-last panels were retired. Iterations 4 and 5 start the
+        // scale at Low, not None; iteration 6 offers every level the model
+        // declares, None and Low included.
         lowestLevel={iteration >= 4 && iteration < 6 ? 'low' : 'off'}
         includeLow={iteration >= 6}
         {...(fastAvailable
@@ -593,6 +672,8 @@ export function ComposerStatusLabPage(): JSX.Element {
             />
             <ChoiceField
               label="Full-width chat"
+              // The app's Settings option: the transcript and composer fill the
+              // panel instead of capping at the reading width.
               onChange={(event): void =>
                 applyChatWidth(event.target.checked ? 'full' : 'default')
               }
@@ -604,10 +685,13 @@ export function ComposerStatusLabPage(): JSX.Element {
                 max={PANEL_MAX_WIDTH}
                 ref={widthSliderRef}
                 defaultValue={width}
+                // Long enough that a trackpad moves about 2px of panel per pixel
+                // instead of skipping values.
                 className="w-80"
                 onInput={(event): void =>
                   resizePanel(Number(event.currentTarget.value))
                 }
+                // Settle the thumb on the width the panel actually took.
                 onPointerUp={(event): void => {
                   event.currentTarget.value = String(pendingWidthRef.current);
                 }}
@@ -671,10 +755,13 @@ export function ComposerStatusLabPage(): JSX.Element {
           </div>
         </Surface>
 
+        {/* The chats screen: a chat panel with its transcript, and the small
+          composer docked at the bottom, not the New task composer. */}
         {showVoiceOptions ? (
           <ComposerVoiceOptionsLab width={width} />
         ) : (
           <>
+            {/* Centered in the page; the edge handle grows it on both sides. */}
             <Surface
               variant="well"
               padding="compact"

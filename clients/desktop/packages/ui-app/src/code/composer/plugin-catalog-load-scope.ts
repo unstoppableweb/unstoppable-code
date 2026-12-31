@@ -1,3 +1,7 @@
+/**
+ * Where a Remote Control plugin catalog load ran: the computer's client, the
+ * chat, the workspace and the worktree (CAN-7473).
+ */
 export interface PluginCatalogLoadScope {
   client: unknown;
   sessionId: string | undefined;
@@ -17,6 +21,12 @@ export function isSamePluginCatalogLoadScope(
   );
 }
 
+/**
+ * The failure to show once a load for `load.scope` settles while the composer
+ * shows `current`. Only the latest load for a scope decides its outcome: a
+ * superseded load changes nothing, whether it failed or succeeded. A failure
+ * for a scope the composer has left changes nothing either.
+ */
 export function pluginCatalogFailureAfterLoad<
   Scope extends PluginCatalogLoadScope,
 >(
@@ -36,11 +46,13 @@ export function pluginCatalogFailureAfterLoad<
     : shown;
 }
 
+/** The catalog loads still running for one scope (CAN-7506). */
 export interface PluginCatalogScopeLoads<Scope extends PluginCatalogLoadScope> {
   scope: Scope;
   count: number;
 }
 
+/** The running loads once a load for `scope` starts. */
 export function pluginCatalogLoadsAfterStart<
   Scope extends PluginCatalogLoadScope,
 >(
@@ -59,6 +71,7 @@ export function pluginCatalogLoadsAfterStart<
     : [...loads, { scope, count: 1 }];
 }
 
+/** The running loads once a load for `scope` settles, however it ended. */
 export function pluginCatalogLoadsAfterSettle<
   Scope extends PluginCatalogLoadScope,
 >(
@@ -78,6 +91,11 @@ export function pluginCatalogLoadsAfterSettle<
   return loads.filter((candidate) => candidate !== entry);
 }
 
+/**
+ * Whether the composer shows the picker's catalog as loading for `current`:
+ * only a load for that scope counts, so a scope the composer has left never
+ * ends or starts its spinner.
+ */
 export function isPluginCatalogLoading<Scope extends PluginCatalogLoadScope>(
   loads: readonly PluginCatalogScopeLoads<Scope>[],
   current: Scope,

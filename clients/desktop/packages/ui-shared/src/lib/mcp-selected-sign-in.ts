@@ -21,7 +21,14 @@ export interface SelectedMcpSignInStatus {
   readonly source?: string;
 }
 
+/**
+ * The row already shows the service name, so the status names only the state.
+ * Operational errors and explicit no-auth/provider labels keep their own
+ * vocabulary.
+ */
 export function mcpSignInStatusLabel(server: SelectedMcpSignInStatus): string {
+  // A shared connection is signed in by a project admin, not the person, so
+  // its label names the connection's state rather than asking for a sign-in.
   if (server.source === 'shared') return server.authStatusLabel;
   if (server.connectActionLabel !== undefined) return server.authStatusLabel;
   if (server.authStatus === 'connected') return 'Connected';

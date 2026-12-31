@@ -51,6 +51,7 @@ import { pendingPairedUnread } from '../paired-unread-holds';
 import type { PairedReadStateCommandType } from '../paired-computer/translate';
 import type { ChatTab } from '../types';
 
+/** The user's own read, unread or card dismissal: a refusal says so. */
 const READ_STATE_FAILURE_OPTIONS = {
   failureNotice: { title: CHAT_READ_STATE_FAILED_TITLE, scope: 'worktree' },
 } as const;
@@ -60,6 +61,7 @@ const READ_AND_ATTENTION: readonly PairedReadStateCommandType[] = [
   'chat.dismiss_attention',
 ];
 
+/** A landed attention marker stays: its chat is acknowledged read only. */
 function acknowledgementsFor(
   key: string,
   chatId: string,
@@ -69,6 +71,10 @@ function acknowledgementsFor(
     : READ_AND_ATTENTION;
 }
 
+/**
+ * Whether this window shows a chat's transcript as its computer committed
+ * it: loaded, and not left behind by pushes that omitted its rows.
+ */
 function showsCommittedTranscript(tab: ChatTab): boolean {
   return tab.transcriptLoaded !== false && tab.transcriptStale !== true;
 }
@@ -78,6 +84,7 @@ type ChatStoreAccess = {
   readonly set: (update: (state: ChatState) => Partial<ChatState>) => void;
 };
 
+/** Records, or with `only` set forgets, a paired chat's acknowledged pair. */
 function recordPairedAcknowledgement(
   store: ChatStoreAccess,
   key: string,
@@ -103,10 +110,18 @@ function recordPairedAcknowledgement(
   });
 }
 
+/** A revision from the other computer: a whole number, never negative. */
 function isWholeRevision(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+/**
+ * Sends one acknowledgement pair under `fence`. The same pair goes once with
+ * the same commands, so a landed view's read alone doesn't stand in for a
+ * later dismissal: it is kept while out, and after an answer, applied or
+ * stale (a stale one's raise arrives as a push with a new pair). One
+ * dropped, refused or failed is forgotten, so the next read sends it again.
+ */
 function sendPairedAcknowledgement(
   store: ChatStoreAccess,
   scope: { readonly projectId: string; readonly worktreeId: string },
@@ -116,6 +131,7 @@ function sendPairedAcknowledgement(
   attentionVersion: number,
   transcriptRevision: number,
 ): void {
+  // Both come from the other computer: anything else acknowledges nothing.
   if (
     !isWholeRevision(attentionVersion) ||
     !isWholeRevision(transcriptRevision)
@@ -157,6 +173,15 @@ function sendPairedAcknowledgement(
   );
 }
 
+/**
+ * Acknowledges a paired computer's chat there (CAN-7866), naming the marker
+ * and transcript revisions this window saw, so that computer clears nothing
+ * raised or written since. The one path every paired read takes (CAN-8362).
+ * A view is `implicit`: it names only a transcript shown as committed. The
+ * person's own Mark as read or card dismissal is `explicit`: on a chat not
+ * loaded here it names that computer's transcript head, read first, since
+ * its read-state command must carry a revision.
+ */
 function acknowledgePairedChatRead(
   store: ChatStoreAccess,
   scope: { readonly projectId: string; readonly worktreeId: string },
@@ -166,9 +191,9 @@ function acknowledgePairedChatRead(
 ): void {
   const tab = store
     .get()
-    .worktreeChats[worktreeKey(scope)]?.tabs.find(
-      (entry) => entry.id === chatId,
-    );
+    .worktreeChats[
+      worktreeKey(scope)
+    ]?.tabs.find((entry) => entry.id === chatId);
   if (tab === undefined) return;
   const committed = showsCommittedTranscript(tab);
   if (!committed && mode === 'implicit') return;
@@ -234,6 +259,11 @@ export function awaitsPairedUnreadCommit(
   return false;
 }
 
+/**
+ * The person's Mark as unread of a paired chat, sent to its computer under
+ * the fence of the click (CAN-8515). One its computer doesn't apply says so,
+ * as a refused local mark does, and the chat is read back as it holds it.
+ */
 function markUnreadOnPairedComputer(
   store: ChatStoreAccess,
   scope: { readonly projectId: string; readonly worktreeId: string },
@@ -262,6 +292,9 @@ function markUnreadOnPairedComputer(
   pendingPairedUnread.set(key, { projectId });
   void dispatchPairedMarkUnread(fence, { ...scope, chatId }).then(
     ({ outcome, revision }) => {
+      // Only that computer's answer says it wasn't applied: refused, not
+      // served, or dropped while the account was being checked. One from
+      // before a sign-out, account switch or unpair says nothing.
       if (outcome !== 'applied') {
         pendingPairedUnread.delete(key);
         if (fence.isCurrent()) refused();
@@ -272,6 +305,12 @@ function markUnreadOnPairedComputer(
       reportClientAppError(error, { source: 'chat_attention.paired_unread' });
       if (!pendingPairedUnread.has(key)) return;
       pendingPairedUnread.set(key, { projectId, lost: true });
+      // It may still have been applied there: unanswered in time, a lost
+      // session, or an error on that computer, which this window can't
+      // tell apart. The chat is read again either way; only one unanswered
+      // in time says so (CAN-8536). The hold waits for that read, and one
+      // that fails, as on a lost session, keeps it for the reconnect's
+      // (CAN-8662).
       const reread = isPairedCallTimeout(error)
         ? showUnconfirmedPairedChange
         : rereadPairedChat;
@@ -280,6 +319,7 @@ function markUnreadOnPairedComputer(
         if (outcome === 'reading')
           pendingPairedUnread.set(key, { projectId, resyncing: true });
         else if (outcome === 'gone') pendingPairedUnread.delete(key);
+        // Not yet confirmed: the confirmation, or the next resync, reads it.
         else
           pendingPairedUnread.set(key, {
             projectId,
@@ -291,6 +331,10 @@ function markUnreadOnPairedComputer(
   );
 }
 
+/**
+ * The task on screen, a paired computer's included (CAN-8042), while its
+ * chat panel is in view: no archive page covers it.
+ */
 function shownChatSelection(
   state: ChatState,
 ): ReturnType<typeof activeChatSelection> {
@@ -308,6 +352,14 @@ function shownChatSelection(
   return selected;
 }
 
+/**
+ * The paired chat this window's panels show, as `<task>/<chat>`: the task in
+ * view is a paired computer's, and its active chat is focused in the task's
+ * panel layout. Null otherwise. Each time it changes to a chat, that chat is
+ * acknowledged (`acknowledgeShownPairedChat`): on a first open the panels
+ * are laid out after the chat loads, and a maximized or collapsed group can
+ * hide the chat and show it again. A transcript commit doesn't change it.
+ */
 export function shownPairedPanelChatKey(state: ChatState): string | null {
   const selected = activeChatSelection(state);
   if (!selected || !isPairedComputerId(selected.projectId)) return null;
@@ -334,6 +386,7 @@ export const createAttentionSlice: StateCreator<
       let nextBadges: ChatState['persistedWorktreeBadges'] | null = null;
       let nextUnread: Set<string> | null = null;
       for (const [key, summary] of Object.entries(byKey)) {
+        // Hydrated worktrees carry authoritative live tab state.
         if (state.worktreeChats[key] !== undefined) {
           continue;
         }
@@ -376,6 +429,7 @@ export const createAttentionSlice: StateCreator<
         activeTab !== undefined && !state.hiddenChatTabIds.has(activeTab.id);
       const needsTabClear =
         activeTabVisible && tabNeedsVisibleAcknowledgement(activeTab);
+      // What this window saw of it, before it clears.
       if (needsTabClear) acknowledgedTab = activeTab;
 
       const dismissedAt = Date.now();
@@ -423,6 +477,8 @@ export const createAttentionSlice: StateCreator<
         acknowledgedChatId,
       );
     }
+    // A paired chat in view is acknowledged there whether or not it is
+    // marked here, which an earlier view may already have cleared.
     if (isPairedComputerId(selected.projectId)) {
       get().acknowledgeShownPairedChat();
     } else if (
@@ -447,6 +503,7 @@ export const createAttentionSlice: StateCreator<
   },
 
   acknowledgeShownPairedChat: (target): void => {
+    // A minimized or hidden window shows nothing: its next view sends it.
     if (document.visibilityState !== 'visible') return;
     const selected = shownChatSelection(get());
     if (!selected || !isPairedComputerId(selected.projectId)) return;
@@ -454,12 +511,16 @@ export const createAttentionSlice: StateCreator<
     const chats = get().worktreeChats[key];
     const tab = chats?.tabs.find((entry) => entry.id === chats.activeTabId);
     if (!tab || get().hiddenChatTabIds.has(tab.id)) return;
+    // A tab selection names its chat: only that chat, shown here, is read,
+    // never another one this window happens to show.
     if (
       target !== undefined &&
       (worktreeKey(target) !== key || target.chatId !== tab.id)
     )
       return;
     if (hasPendingAttentionLanding(key)) return;
+    // Only a chat its panel shows: a maximized group, or a collapsed one,
+    // can hide it while it stays the task's active chat.
     const layout = usePanelLayoutStore.getState().layouts[key];
     if (!layout || !layoutFocusedChatIds(layout.viewModel).includes(tab.id))
       return;
@@ -555,6 +616,8 @@ export const createAttentionSlice: StateCreator<
       isScopeRevisionedLive(get(), projectId, worktreeId)
     ) {
       const scope = { projectId, worktreeId };
+      // Reads from focus or selection are background; the user's own mark
+      // says so when it is refused.
       const readOptions =
         options?.manual === true ? READ_STATE_FAILURE_OPTIONS : undefined;
       void Promise.all(
@@ -579,6 +642,7 @@ export const createAttentionSlice: StateCreator<
     const tab = get().worktreeChats[key]?.tabs.find((t) => t.id === chatId);
     if (!tab || (tab.unread === true) === unread) return;
     if (!unread) {
+      // A mark queued during a refresh must not re-unread the chat later.
       dropPendingUnread(projectId, worktreeId, chatId);
       get().markTargetRead(projectId, worktreeId, {
         tabId: chatId,
@@ -586,6 +650,8 @@ export const createAttentionSlice: StateCreator<
       });
       return;
     }
+    // The viewed chat stays unread: no read path runs on this action, so
+    // only a later re-acknowledgement (leaving and returning) clears it.
     set((state) => {
       const wc = state.worktreeChats[key];
       if (!wc) return state;
@@ -595,6 +661,8 @@ export const createAttentionSlice: StateCreator<
               ...t,
               unread: true,
               unreadMarkedManually: true,
+              // The user's mark, not a question, now owns the unread, so
+              // answering an earlier question must not clear it.
               unreadRaisedByQuestion: undefined,
               attentionDismissedAt: undefined,
             }

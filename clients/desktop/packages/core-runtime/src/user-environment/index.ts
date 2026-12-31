@@ -1,21 +1,58 @@
-export * from './turn-variables';
+// ---------------------------------------------------------------------------
+// The user's environment config: its shapes, normalization and runtime
+// resolution (moved from desktop-shared, CAN-10295). Pure and browser-safe:
+// no Node, Electron or brand imports. Desktop-shared re-exports it with the
+// brand's default environment names bound; the daemon passes its own.
+// ---------------------------------------------------------------------------
 
+/**
+ * Which editor the renderer presents by default for user-configured
+ * environment variables. Both modes operate on the same persisted list of
+ * `variables`; the mode only controls which UI is mounted first.
+ */
 export type UserEnvironmentUiMode = 'key-value' | 'bulk';
 
+/**
+ * Discriminates the three runtimes that can receive an environment
+ * assignment. The renderer surfaces a separate slot for each runtime; the
+ * backend resolves an effective environment per runtime at spawn time.
+ */
 export type EnvironmentRuntime = 'canopy' | 'agent' | 'pipeline';
 
+/**
+ * Classifies one of the four protected default environments. The `'overall'`
+ * kind is the root default that the three runtime-scoped defaults inherit
+ * from. These kinds are preserved verbatim by the backend and must not be
+ * stripped or repurposed by a save payload.
+ */
 export type DefaultEnvironmentKind =
   | 'overall'
   | 'canopy'
   | 'agent'
   | 'pipeline';
 
+/** A single user-configured environment variable. */
 export interface UserEnvironmentEntry<V = string> {
   key: string;
   value: V;
+  /**
+   * When true, pipeline runtime resolution exposes this variable through
+   * spawn-only secretEnv instead of persisted execution env. Other runtimes
+   * still receive the variable as a normal process environment value.
+   */
   secret?: boolean;
 }
 
+/**
+ * A user-configurable environment. Environments form a tree: each has at
+ * most one parent and inherits its parent's variables, with the child's own
+ * variables overriding inherited ones at runtime resolution.
+ *
+ * `isDefault` marks the four protected seed environments
+ * (see {@link DEFAULT_ENVIRONMENT_IDS}). Protected defaults may have their
+ * `variables` and `uiMode` edited but their `id`, `name`, `parentId`,
+ * `isDefault`, and `defaultKind` are kept at the canonical seed values.
+ */
 export interface EnvironmentDefinition<V = string> {
   id: string;
   name: string;
@@ -28,18 +65,41 @@ export interface EnvironmentDefinition<V = string> {
   updatedAt: string;
 }
 
+/**
+ * Per-runtime environment id triple. Each slot points to the environment id
+ * the runtime should resolve to, or `null` when no environment is assigned
+ * for that runtime. The backend's resolver follows parent chains starting
+ * from this id.
+ */
 export interface EnvironmentRuntimeAssignments {
   canopy: string | null;
   agent: string | null;
   pipeline: string | null;
 }
 
+/**
+ * Override assignment for a specific workspace. The `workspaceId` is whatever
+ * single identifier the renderer surfaces — `projectId` for single-repo
+ * projects and `workspaceId` for multi-repo workspaces. The contract stores
+ * it verbatim; runtime resolution compares it to whatever the spawning code
+ * forwards.
+ *
+ * `runtimes` is `Partial` because a workspace may only override one runtime
+ * slot and inherit the rest from {@link EnvironmentConfigData.globalRuntimes}.
+ */
 export interface WorkspaceEnvironmentAssignment {
   workspaceId: string;
   runtimes: Partial<EnvironmentRuntimeAssignments>;
   updatedAt: string;
 }
 
+/**
+ * The full environment config: the tree of environments, the global runtime
+ * assignment triple, and the list of per-workspace overrides. Main works on
+ * the plaintext form; the wire carries `EnvironmentConfigView`, where
+ * values marked secret are stored-secret values. Persisted file shapes (see
+ * `PersistedEnvironmentConfigFile`) keep variables encrypted at rest.
+ */
 export interface EnvironmentConfigData<V = string> {
   version: 2;
   environments: EnvironmentDefinition<V>[];
@@ -47,12 +107,32 @@ export interface EnvironmentConfigData<V = string> {
   workspaceAssignments: WorkspaceEnvironmentAssignment[];
 }
 
+/**
+ * Request shape for the backend's runtime environment resolver. Callers
+ * supply the runtime slot to look up; the optional `workspaceId` matches the
+ * key the renderer used when saving a workspace assignment.
+ */
 export interface ResolveEnvironmentRequest {
   values?: 'all' | 'public';
   workspaceId?: string;
   runtime: EnvironmentRuntime;
 }
 
+/**
+ * Result of resolving an effective environment for a runtime slot. The
+ * resolver walks the parent chain from the assigned environment up to the
+ * root, merging variables with child-overrides-parent precedence, and
+ * returns:
+ *
+ *  - `environmentId` / `environmentName`: the leaf environment that drives
+ *    the resolution, or `null` when no environment is assigned for the slot.
+ *  - `variables`: the leaf environment's own (unmerged) variables, useful
+ *    for UI display.
+ *  - `applied`: the merged key/value map ready to be spread into
+ *    `process.env`. Reserved keys (see PATH) are excluded.
+ *  - `inheritedEnvironmentIds`: ids walked above the leaf, leaf-most first.
+ *    Empty when the leaf has no parent.
+ */
 export interface ResolvedEnvironment<V = string> {
   environmentId: string | null;
   environmentName: string | null;
@@ -63,12 +143,32 @@ export interface ResolvedEnvironment<V = string> {
   inheritedEnvironmentIds: string[];
 }
 
+/** The display name of each protected default environment. */
 export type DefaultEnvironmentNames = Readonly<
   Record<DefaultEnvironmentKind, string>
 >;
 
 const VALID_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+/**
+ * Stable ids the backend uses for the four protected default environments:
+ * a single root (`overall`) and one child per runtime slot. The renderer
+ * relies on these to identify default rows for the protected-name/protected-
+ * delete guards; the backend seeds environments with these exact ids on
+ * first run so saved {@link WorkspaceEnvironmentAssignment.runtimes} entries
+ * survive across upgrades.
+ *
+ * The seed shape these constants drive:
+ *  - `Overall`:   `parentId: null`,              `defaultKind: 'overall'`
+ *  - `Canopy`:    `parentId: 'default-overall'`, `defaultKind: 'canopy'`
+ *  - `Agents`:    `parentId: 'default-overall'`, `defaultKind: 'agent'`
+ *  - `Pipelines`: `parentId: 'default-overall'`, `defaultKind: 'pipeline'`
+ *
+ * Seed `globalRuntimes` use these ids too:
+ *  - `canopy:   'default-canopy'`
+ *  - `agent:    'default-agent'`
+ *  - `pipeline: 'default-pipeline'`
+ */
 export const DEFAULT_ENVIRONMENT_IDS = {
   overall: 'default-overall',
   canopy: 'default-canopy',
@@ -79,6 +179,12 @@ export const DEFAULT_ENVIRONMENT_IDS = {
 export const DEFAULT_ENVIRONMENT_KIND_ORDER: readonly DefaultEnvironmentKind[] =
   ['overall', 'canopy', 'agent', 'pipeline'];
 
+/**
+ * Set of seeded default-environment ids, indexed by id for `has()` checks.
+ * Exposed as a `ReadonlySet<string>` so renderer guards can ask
+ * `DEFAULT_ENVIRONMENT_ID_SET.has(id)` without depending on the literal
+ * union shape.
+ */
 export const DEFAULT_ENVIRONMENT_ID_SET: ReadonlySet<string> = new Set(
   Object.values(DEFAULT_ENVIRONMENT_IDS),
 );
@@ -104,8 +210,15 @@ const DEFAULT_GLOBAL_RUNTIMES: EnvironmentRuntimeAssignments = {
   pipeline: DEFAULT_ENVIRONMENT_IDS.pipeline,
 };
 
+/**
+ * Environment variables that the user cannot override through this UI. PATH is
+ * recomputed by `getEnhancedEnv()` to prepend Canopy's bundled bin directory,
+ * so any user-supplied PATH would be silently lost — surface that as a hard
+ * skip instead of letting users think it took effect.
+ */
 const RESERVED_KEYS: ReadonlySet<string> = new Set(['PATH']);
 
+/** The default environment names, with the product's name for its own runtime. */
 export function defaultEnvironmentNames(
   productShortName: string,
 ): DefaultEnvironmentNames {
@@ -125,39 +238,45 @@ function isUiMode(value: unknown): value is UserEnvironmentUiMode {
   return value === 'key-value' || value === 'bulk';
 }
 
+/**
+ * Returns the seeded default environment id for a runtime slot. Used by the
+ * backend to fall back to the seed when a saved global assignment points at
+ * a stale id, and by the renderer to render runtime defaults.
+ */
 export function getDefaultEnvironmentIdForRuntime(
   runtime: EnvironmentRuntime,
 ): string {
   return DEFAULT_ENVIRONMENT_IDS[runtime];
 }
 
+/**
+ * Returns the seeded default environment id for a default-environment
+ * "kind" classifier. Symmetrical helper to
+ * {@link getDefaultEnvironmentIdForRuntime} so the four protected defaults
+ * can be looked up by either coordinate.
+ */
 export function getDefaultEnvironmentIdForKind(
   kind: DefaultEnvironmentKind,
 ): string {
   return DEFAULT_ENVIRONMENT_IDS[kind];
 }
 
+/** True if `key` is a syntactically valid env var name (POSIX-ish). */
 export function isValidUserEnvironmentKey(key: string): boolean {
   return VALID_KEY_PATTERN.test(key);
 }
 
-const SENSITIVE_ENV_SUFFIXES = [
-  '_KEY',
-  '_TOKEN',
-  '_SECRET',
-  '_PASSWORD',
-  '_CREDENTIALS',
-];
-
-export function hasSensitiveEnvSuffix(key: string): boolean {
-  const upper = key.toUpperCase();
-  return SENSITIVE_ENV_SUFFIXES.some((suffix) => upper.endsWith(suffix));
-}
-
+/** True if `key` is reserved and must not be applied to spawned subprocesses. */
 export function isReservedUserEnvironmentKey(key: string): boolean {
   return RESERVED_KEYS.has(key);
 }
 
+/**
+ * Normalize structured entries: trim keys, drop invalid/empty/reserved keys,
+ * and collapse duplicates with last-occurrence-wins semantics. Empty values
+ * are preserved (users may want to clear a variable that exists in the parent
+ * environment).
+ */
 export function normalizeUserEnvironmentEntries(
   entries: ReadonlyArray<{ key: unknown; value: unknown; secret?: unknown }>,
 ): UserEnvironmentEntry[] {
@@ -562,6 +681,7 @@ export function resolveEnvironmentForRuntime<V>(
   return resolveEnvironmentVariables(config, environmentId);
 }
 
+/** Secret entries the runtime applies, with the environment that supplies each. */
 export function resolveEnvironmentSecretSlots(
   config: EnvironmentConfigData,
   request: ResolveEnvironmentRequest,
@@ -601,39 +721,4 @@ export function resolveEnvironmentSecretSlots(
       ? [{ key: entry.key, environmentId: entry.environmentId }]
       : [],
   );
-}
-
-export function stripActionEnvironment(
-  env: Record<string, string | undefined>,
-  prefixes: readonly string[],
-): void {
-  for (const prefix of prefixes) {
-    delete env[`${prefix}_AGENT_SECRET_VALUES`];
-    delete env[`${prefix}_PIPELINE_LEDGER_TOOLS`];
-  }
-}
-
-export function stripHostChildEnvironment(
-  env: Record<string, string | undefined>,
-  prefixes: readonly string[],
-  modAdmissionEnabled: boolean,
-  windows: boolean,
-): void {
-  stripActionEnvironment(env, prefixes);
-  delete env.CHROME_CRASHPAD_PIPE_NAME;
-  if (modAdmissionEnabled) delete env.CLAUDE_CODE_PLUGIN_DIRS;
-  if (!windows) return;
-  for (const key of Object.keys(env)) {
-    const name = key.toUpperCase();
-    if (
-      name === 'CHROME_CRASHPAD_PIPE_NAME' ||
-      (modAdmissionEnabled && name === 'CLAUDE_CODE_PLUGIN_DIRS') ||
-      prefixes.some(
-        (prefix) =>
-          name === `${prefix}_AGENT_SECRET_VALUES` ||
-          name === `${prefix}_PIPELINE_LEDGER_TOOLS`,
-      )
-    )
-      delete env[key];
-  }
 }

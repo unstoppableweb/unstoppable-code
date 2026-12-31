@@ -1,3 +1,4 @@
+// Activity-store dispatch for chat events and turn diffs.
 import type {
   ChatTurnDiffEvent,
   TurnDiffData,
@@ -11,6 +12,12 @@ import { useActivityStore } from '../activityStore';
 import type { WorktreeChatState } from './types';
 import { isRecord } from './utils';
 
+/**
+ * Apply a `turn_diff` chat event to a single chat tab, returning the next
+ * worktree-chat state (or `null` to signal the caller should leave state
+ * unchanged). Pulled out of {@link handleChatEvent} so the event-id matching
+ * and turn-diff write semantics can be tested without spinning up the store.
+ */
 export function applyTurnDiffEventToWorktree(
   wc: WorktreeChatState,
   chatId: string,
@@ -47,6 +54,16 @@ export function applyTurnDiffEventToWorktree(
   return { ...wc, tabs: updatedTabs };
 }
 
+/**
+ * Dispatches a Codex provider event onto the activity timeline. Handles the
+ * four supported item shapes — `command_execution` and `file_change` (mapped
+ * onto the generic `tool_use` + `tool_result` activity blocks via the
+ * synthetic `codex-<itemId>` id), `mcp_tool_call` (canonical
+ * `mcp__<server>__<tool>` name + shared result flattening), and
+ * `dynamic_tool_call` (provider-accurate tool name + flattened content).
+ * Returns true when an event was matched and dispatched, otherwise false so
+ * the caller can keep walking.
+ */
 export function dispatchCodexActivityEvent(
   projectId: string,
   worktreeId: string,
@@ -91,6 +108,13 @@ export function dispatchCodexActivityEvent(
     return true;
   }
   if (itemType === 'mcp_tool_call') {
+    // Frontend plan Phase 1: mirror the shared transcript contract for Codex
+    // MCP calls. `item.started` registers one pending activity entry under the
+    // synthetic `codex-<itemId>` id with the canonical `mcp__<server>__<tool>`
+    // name and the serialized arguments; `item.completed` resolves it through
+    // the shared `previewCodexMcpToolResult()` mapping: persisted chat's error
+    // semantics with a bounded preview of its output. `item.updated` is
+    // filtered out above and never creates a second activity or a result.
     const codexToolId = `codex-${item.id}`;
     const server = typeof item.server === 'string' ? item.server : '';
     const tool = typeof item.tool === 'string' ? item.tool : '';
@@ -121,6 +145,11 @@ export function dispatchCodexActivityEvent(
     return true;
   }
   if (itemType === 'dynamic_tool_call') {
+    // Frontend plan §F5.1: route Codex dynamic tool calls (and the
+    // synthetic `request_user_input` items) into the activity timeline
+    // using the raw provider-accurate tool name, the synthetic
+    // `codex-<itemId>` tool-use id, and the same flattened content
+    // representation the transcript parser uses.
     const codexToolId = `codex-${item.id}`;
     const rawToolName = typeof item.tool === 'string' ? item.tool : '';
     if (innerType === 'item.started') {

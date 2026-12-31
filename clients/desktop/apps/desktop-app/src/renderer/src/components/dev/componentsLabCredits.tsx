@@ -11,6 +11,7 @@ import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
 const noop = (): void => undefined;
 
+/** The in-chat out-of-credits recovery notice in each arm a host chooses. */
 export function CreditsNoticesSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

@@ -57,24 +57,28 @@ import {
   type LedgerCloseIntentChoice,
 } from './ledger-close-intent';
 import { Surface } from '@canopy/ui-shared/components';
-import { trackProductEvent } from '../product-events';
 
 type ActionResult =
+  /** `needsChoice`: nothing was written yet; the close waits on `closeIntent`. */
   | { readonly ok: true; readonly needsChoice?: true }
   | { readonly ok: false; readonly message: string };
 
 export interface LedgerFeedNeedsYouProps {
   readonly items: readonly LedgerNeedsYouItem[];
   readonly actors: Readonly<Record<string, LedgerActorLabel>>;
+  /** `panel` in a Feed panel, `page` on the Feed page (the default). */
   readonly layout?: LedgerDensity;
+  /** Draw nothing while nothing needs the person, as the Feed panel does. */
   readonly hideWhenEmpty?: boolean;
   readonly scopeNames: LedgerScopeNamesFor;
   readonly onOpenScope?: (scope: LedgerViewScope) => void;
+  /** The scope already shown by a panel, which makes its work path start below it. */
   readonly pathRoot?: LedgerViewScope;
   readonly answers: LedgerFeedAnswerActions | null;
   readonly onMarkCompleted: (item: LedgerNeedsYouItem) => Promise<ActionResult>;
   readonly onOpenReview: (item: LedgerNeedsYouItem) => void;
   readonly reviewsStatus: 'idle' | 'loading' | 'ready' | 'problem';
+  /** A pending close of a review that still has open tasks (L05). */
   readonly closeIntent?: LedgerFeedWorkCloseIntent | null;
   readonly onResolveCloseIntent?: (
     choice: LedgerCloseIntentChoice,
@@ -107,16 +111,24 @@ function hasTypedAnswerField(question: LedgerLiveQuestion): boolean {
     question.control === 'number' ||
     question.control === 'date' ||
     question.allowOther ||
+    // A secret with nothing to choose is answered only by typing it.
     (question.secret && question.options.length === 0)
   );
 }
 
+/**
+ * A plan to read in place, rendered as the chat renders it, at the row's full
+ * width; images stay text and links stay safe, as in any Feed entry. A long
+ * plan shows its start; Show more opens a taller view that scrolls, so the
+ * row never grows without bound.
+ */
 function PlanPreview({ text }: { readonly text: string }): JSX.Element {
   const bodyRef = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [overflows, setOverflows] = useState(false);
   useLayoutEffect(() => {
     const node = bodyRef.current;
+    // Measured while collapsed, so a short plan offers no Show more.
     if (node === null || expanded) return;
     setOverflows(node.scrollHeight > node.clientHeight + 1);
   }, [expanded, text]);
@@ -178,6 +190,8 @@ function NeedsYouRow({
   onResolveCloseIntent,
   now,
 }: LedgerFeedNeedsYouRowProps): JSX.Element {
+  // A plan is answered in place (L17), once opened from its title: its text,
+  // approval and reply show without Open chat, which leaves the Feed.
   const [expanded, setExpanded] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -204,7 +218,6 @@ function NeedsYouRow({
     action: () => Promise<ActionResult>,
     success?: string,
     failure?: string,
-    onDone?: () => void,
   ): Promise<void> => {
     setPending(true);
     setError(null);
@@ -212,7 +225,6 @@ function NeedsYouRow({
     try {
       const result = await action();
       if (result.ok) {
-        if (result.needsChoice !== true) onDone?.();
         setOutcome(result.needsChoice === true ? null : (success ?? null));
       } else {
         setError(failure ?? result.message);
@@ -285,12 +297,6 @@ function NeedsYouRow({
     return runAction(
       () => answers.answerQuestion(wait, questionAnswers),
       'Answer sent.',
-      undefined,
-      (): void =>
-        trackProductEvent('Question answered from the Feed', {
-          answer_type: 'question',
-          question_count: questions.length,
-        }),
     );
   };
 
@@ -379,6 +385,9 @@ function NeedsYouRow({
                         checked={chosen}
                         disabled={pending || outcome !== null}
                         onChange={choose}
+                        // Pressing the chosen answer again (click, Space or
+                        // Enter) clears it, so an answer typed under Other can
+                        // go alone. A radio fires no change for that press.
                         onClick={
                           chosen && !question.multiSelect ? choose : undefined
                         }
@@ -489,15 +498,7 @@ function NeedsYouRow({
     if (wait === undefined || answers === null) return;
     const reply = planReply.trim();
     if (reply.length === 0 || pending) return;
-    void runAction(
-      () => answers.rejectPlan(wait, reply),
-      'Reply sent.',
-      undefined,
-      (): void =>
-        trackProductEvent('Question answered from the Feed', {
-          answer_type: 'plan_reply',
-        }),
-    );
+    void runAction(() => answers.rejectPlan(wait, reply), 'Reply sent.');
   };
 
   const onPlanReplyKeyDown = (
@@ -513,6 +514,7 @@ function NeedsYouRow({
     sendPlanReply();
   };
 
+  // The plan's answers are its chat's: the same prompt, options and text row.
   const renderPlanDetails = (): JSX.Element | null => {
     if (wait === undefined || answers === null) return null;
     const offered = answers.planAnswers?.(wait) ?? {
@@ -647,6 +649,7 @@ function NeedsYouRow({
           <span className="text-xs fg-tertiary">Plan details unavailable</span>
         ) : (
           <>
+            {/* A plan opens in place to its text and answers. */}
             <Button
               type="button"
               data-testid="feed-needs-you-plan-toggle"
@@ -726,11 +729,6 @@ function NeedsYouRow({
                     () => onMarkCompleted(item),
                     'Marked completed.',
                     "Couldn't mark this entry as completed. Try again.",
-                    (): void =>
-                      trackProductEvent('Feed item marked completed', {
-                        item_kind: item.kind,
-                        close_choice: 'direct',
-                      }),
                   )
                 }
               >
@@ -762,16 +760,7 @@ function NeedsYouRow({
                   kind={
                     review.entry.type === 'OPERATION' ? 'OPERATION' : 'TASK'
                   }
-                  onChoose={async (choice): Promise<ActionResult> => {
-                    const result = await onResolveCloseIntent(choice);
-                    if (result === undefined) return { ok: true };
-                    if (choice !== 'cancel' && result.ok)
-                      trackProductEvent('Feed item marked completed', {
-                        item_kind: item.kind,
-                        close_choice: choice,
-                      });
-                    return result;
-                  }}
+                  onChoose={onResolveCloseIntent}
                 />
               </div>
             ) : null}

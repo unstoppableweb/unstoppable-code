@@ -6,16 +6,38 @@ import {
 import type { RegisteredFrame } from '../frames/frame-registry';
 import type { HostSend } from '../frames/host-cdp';
 
+/**
+ * Page-initiated `window.print()` interception (CAN-1570 phase 09b, spike S5):
+ * a main-world wrapper installed through `Page.addScriptToEvaluateOnNewDocument`
+ * on the root session and on every child session, reporting each call through
+ * a `Runtime.addBinding` binding. Main decides what the call becomes: a pending
+ * print request during an agent's action, the native print dialog otherwise.
+ */
+
+/** The binding the wrapper calls; removed from the page once captured. */
 export const PRINT_BINDING = '__canopyPrintRequested';
 
+/** A pending print request ends then, or sooner when its frame navigates. */
 export const PRINT_REQUEST_LIFETIME_MS = 10 * 60_000;
 
+/**
+ * The isolated world where main replays Blink's own `print()` for a call
+ * outside an agent's action: the page's override is not visible there.
+ */
 export const NATIVE_PRINT_WORLD = '__canopy_native_print';
 
+/**
+ * Blink's own `print()`, with its sandbox, throttling, and frame rules. The
+ * comment marks the call for E2E stubs.
+ */
 export const NATIVE_PRINT_EXPRESSION = '/* canopy native print */ print()';
 
 const MARK = '__canopyPrintIntercepted';
 
+/**
+ * Idempotent: a document that already has the wrapper keeps it, so the script
+ * can also run on a session's current document after it attaches.
+ */
 export function printBridgeScript(): string {
   const binding = JSON.stringify(PRINT_BINDING);
   const mark = JSON.stringify(MARK);
@@ -33,6 +55,14 @@ export function printBridgeScript(): string {
 
 const MAX_FRAME_DEPTH = 32;
 
+/**
+ * Whether Blink would ignore this frame's `print()`: it, or a frame it sits
+ * in, is an iframe sandboxed without `allow-modals`. The wrapper replaces
+ * Blink's `print`, so main applies that rule itself. A frame it cannot
+ * resolve counts as blocked. shortcut: reads each owner's `sandbox`
+ * attribute, not a CSP `sandbox` header or flags that changed after load;
+ * read Blink's frame policy if CDP exposes it.
+ */
 export async function printBlockedBySandbox(
   deps: {
     getFrame: (frameId: string) => RegisteredFrame | undefined;

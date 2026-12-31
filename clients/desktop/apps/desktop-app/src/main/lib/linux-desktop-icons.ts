@@ -5,6 +5,8 @@ import { hasDesktopControlCharacters } from './linux-desktop-exec';
 import { readDesktopBytes, readDesktopText } from './linux-desktop-files';
 
 const MAX_ICON_BYTES = 1024 * 1024;
+// Enough for the supported 256x256, four-characters-per-pixel subset and its
+// color table, with a smaller synchronous scan budget than native PNG decoding.
 const MAX_XPM_BYTES = 384 * 1024;
 const MAX_THEMES = 16;
 const MAX_LOCATIONS = 256;
@@ -19,6 +21,8 @@ const FALLBACK_DIRECTORIES = [
   '256x256/apps',
 ];
 
+/** NativeImage does not decode XPM on every Electron host. Decode a deliberately
+ * small, non-executable XPM subset to BGRA; unsupported colors use neutral UI. */
 function xpmPng(bytes: Buffer): string {
   const rows = Array.from(
     bytes.toString('utf8').matchAll(/^[ \t]*"([^"\\\r\n]*)"/gm),
@@ -87,6 +91,8 @@ function xpmPng(bytes: Buffer): string {
 
 async function imageData(file: string): Promise<string> {
   const extension = posix.extname(file).toLowerCase();
+  // Never forward or parse untrusted SVG markup. The renderer already has a
+  // neutral category icon for empty artwork, including SVG-only themes.
   if (!['.png', '.xpm'].includes(extension)) return '';
   const bytes = await readDesktopBytes(
     file,
@@ -95,6 +101,7 @@ async function imageData(file: string): Promise<string> {
   if (!bytes) return '';
   try {
     if (extension === '.xpm') return xpmPng(bytes);
+    // Check IHDR before native decoding to bound decompressed image dimensions.
     if (
       bytes.length < 24 ||
       !bytes
@@ -129,6 +136,8 @@ function safePart(value: string): boolean {
   );
 }
 
+/** Per-scan resolver: theme metadata and repeated icons are shared, never stale
+ * across a Refresh. All filesystem access is async and strictly bounded. */
 export function createLinuxIconResolver(
   roots: readonly string[],
 ): (name: string) => Promise<string> {
@@ -189,6 +198,8 @@ export function createLinuxIconResolver(
             result.push(posix.join(directory, sub));
         }
       }
+      // Depth-first inheritance; hicolor is always the final fallback, never
+      // ahead of a selected theme's parent. Cycles and huge chains are bounded.
       for (const parent of inherited)
         if (parent !== 'hicolor') await visit(parent);
     };
@@ -210,6 +221,8 @@ export function createLinuxIconResolver(
     for (const parent of parents(defaults))
       if (parent !== 'hicolor') await visit(parent);
     await visit('Adwaita');
+    // Reserve a bounded tail for hicolor even when a hostile theme fills the
+    // location budget. Real fallback artwork must remain available.
     result.splice(MAX_LOCATIONS - 32);
     await visit('hicolor');
     return result;

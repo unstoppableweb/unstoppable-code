@@ -32,6 +32,25 @@ import {
   scrollToHeading,
 } from './componentsLabPageSheet';
 
+/**
+ * Localhost components library (`components-lab.vite.mts`, port 5188). The
+ * shell is a sidebar on the page's rail fill beside one floating content
+ * card: the sidebar holds the search, the pages by section, and the theme
+ * switch; the card holds one page in a 760px column with an "On this page"
+ * list beside it. Specimens mount only the real shared
+ * components; nothing here restyles them.
+ *
+ * With no `?component` the lab opens on the introduction. `?component=<id>`
+ * opens a page, or the page that holds that sheet, scrolled to it; each page
+ * opened is a history step, so Back returns to the last one.
+ * `?component=all` shows every unified sheet in one page-length scroll (the
+ * capture view). `?theme=dark` or `?theme=light` pins the color mode (with no
+ * theme, it follows the system). `?frame=1` draws the page alone, with no
+ * sidebar or card: open it in a 390px viewport to see or capture a page at a
+ * phone's width, with 16px gutters around the 358px column stageshow designs
+ * its compact layouts for.
+ */
+
 const DARK_SCHEME_QUERY = '(prefers-color-scheme: dark)';
 const PREVIEW_ID = 'components-lab-preview';
 
@@ -79,6 +98,7 @@ const UNIFIED_ENTRIES = COMPONENTS_LAB_ENTRIES.filter(
   (entry) => entry.group === 'Unified',
 );
 
+/** The sheets of a view, in the 760px column. */
 function Sheets({ view }: { readonly view: LabView }): JSX.Element | null {
   if (view.kind === 'page') return <PageSheet page={view.page} />;
   if (view.kind === 'all') {
@@ -109,6 +129,8 @@ export function ComponentsLabPage(): JSX.Element {
     applyTheme('default', colorMode);
   }, [colorMode]);
 
+  // The theme describes how the page is shown, so it updates the current
+  // history entry; only opening a page adds one.
   useEffect(() => {
     const url = new URL(window.location.href);
     if (theme === 'system') url.searchParams.delete('theme');
@@ -117,6 +139,7 @@ export function ComponentsLabPage(): JSX.Element {
   }, [theme]);
 
   useEffect(() => {
+    // Back and Forward restore the entry's page and the theme its URL pins.
     const onPopState = (): void => {
       setView(readView());
       setTheme(readTheme());
@@ -136,6 +159,8 @@ export function ComponentsLabPage(): JSX.Element {
     setSelection((count) => count + 1);
   }, []);
 
+  // A link that names a sheet inside a page lands on that sheet; any other
+  // page opens at its top.
   const entryId = view.kind === 'page' ? view.entryId : undefined;
   const openId = viewId(view);
   useEffect(() => {
@@ -148,6 +173,7 @@ export function ComponentsLabPage(): JSX.Element {
     if (target) scrollToHeading(target);
     else preview?.scrollTo({ top: 0 });
     if (!target) window.scrollTo({ top: 0 });
+    // `selection` re-runs this when the open page is chosen again.
   }, [openId, entryId, selection]);
 
   if (framed) {
@@ -159,6 +185,8 @@ export function ComponentsLabPage(): JSX.Element {
             data-view="frame"
             className="min-h-screen px-4 py-6 fg-primary"
           >
+            {/* A framed link with no component, or one the catalog does not
+                have, opens the introduction, as the full lab does. */}
             {view.kind === 'overview' ? (
               <ComponentsLabIntro onOpen={open} />
             ) : (
@@ -173,6 +201,12 @@ export function ComponentsLabPage(): JSX.Element {
   const all = view.kind === 'all';
 
   return (
+    // The capture view grows with its sheets, so a full-page capture holds
+    // them all; every other view keeps the shell at the viewport and scrolls
+    // inside the content card. Each scroll region is an `OverlayScrollArea`:
+    // its scrollbar floats over the content, so the card keeps its 4px from
+    // the shell's edge and the column stays centred whether or not a
+    // scrollbar shows (docs/design/layout.md, Overflow and scroll).
     <Surface variant="rail" extent={all ? 'content' : 'viewport'}>
       <div
         className={

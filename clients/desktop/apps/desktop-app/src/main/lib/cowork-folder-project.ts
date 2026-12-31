@@ -5,6 +5,7 @@ import { resolveProjectSavedOwner } from './project-owner';
 import { isOrgCoworkOperationEligible } from './org-cowork-binding-deps';
 import { validateId } from './validation';
 
+/** New folder capabilities use saved ownership and live membership, never list order. */
 export async function requireCoworkFolderProject(
   projectId: string,
 ): Promise<string> {

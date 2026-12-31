@@ -10,6 +10,15 @@ type Props = Omit<
   'displayPolicy' | 'reportAction'
 >;
 
+/**
+ * The shared `ErrorBanner` with the renderer's raw-detail policy and the
+ * desktop `Report this` gate. The banner renders the report action only
+ * beside a defect, with the error whose reference it shows; the gate's own
+ * boundary keeps a report failure from hiding the original error.
+ *
+ * A background-service refusal (CAN-7137) gets Restart app, the only step
+ * that reconnects the service, unless the caller passed its own action.
+ */
 export function DesktopErrorBanner(props: Props): JSX.Element | null {
   const { error, secondaryAction, primaryAction } = props;
   const restart =

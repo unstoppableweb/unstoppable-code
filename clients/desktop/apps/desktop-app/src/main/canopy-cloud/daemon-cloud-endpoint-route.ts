@@ -14,18 +14,34 @@ import {
 } from '../canopy-runtime/electron-daemon-runtime-client';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
+/**
+ * `settings:get-canopy-cloud-base-url` (CAN-9905) answers main's configured
+ * Cloud, the build constant, at once, and verifies it on core-daemon
+ * (`core.integration.cloudAccount.endpoint.get`, every host) in the
+ * background: another Cloud's daemon, or one that is latched, unreachable,
+ * refusing or past the deadline, is logged. No click waits on the daemon.
+ *
+ * `settings:canopy-cloud-sign-in-methods` is core-daemon's answer
+ * (`core.integration.cloudAccount.signInMethods.get`) whenever the daemon's
+ * Cloud is main's own. Main keeps its own read only for a daemon built for
+ * another Cloud; a daemon that cannot answer in time reads `legacy`, as an
+ * unreachable server always has.
+ */
 export const DAEMON_CLOUD_ENDPOINT_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
 const owner = new AbortController();
 const OP = 'core.integration.cloudAccount.endpoint.get';
+/** Bounds the whole verification, session included. */
 export const DAEMON_CLOUD_ENDPOINT_DEADLINE_MS = 10_000;
 let verifying: Promise<void> | null = null;
 
+// One spelling of an origin: no trailing slashes, as the daemon reads it.
 const origin = (url: string | null): string | null =>
   url === null ? null : url.replace(/\/+$/, '');
 
+/** Whether a daemon Cloud endpoint is main's own Cloud, `expected`. */
 export function isSameCloudOrigin(
   daemon: string | null,
   expected: string | null,
@@ -33,6 +49,7 @@ export function isSameCloudOrigin(
   return origin(daemon) === origin(expected);
 }
 
+/** Whether the daemon's Cloud account routes are selected on this host. */
 export function isDaemonCloudRouteSelected(): boolean {
   return selected();
 }
@@ -52,6 +69,7 @@ function warn(code: string, reason: string): void {
   logMainProcessWarn('Cloud endpoint daemon read', { code, reason });
 }
 
+/** A `core.integration.read` session; throws when unreachable or aborted. */
 async function attach(signal: AbortSignal): Promise<ElectronDaemonClient> {
   const { authorityId } = await getElectronDaemonFilesContext();
   signal.throwIfAborted();
@@ -74,6 +92,7 @@ async function attach(signal: AbortSignal): Promise<ElectronDaemonClient> {
 const failure = (error: unknown): string =>
   daemonUnreachableReason(error) ?? 'declined';
 
+/** The daemon's endpoint, null when it does not offer it, or a failure. */
 async function readDaemon(
   signal: AbortSignal,
 ): Promise<{ readonly baseUrl: string | null } | null | string> {
@@ -87,12 +106,15 @@ async function readDaemon(
   }
 }
 
+/** One bounded verification at a time; exported for the golden. */
 export function verifyCloudEndpointInDaemon(
   expected: string | null,
 ): Promise<void> {
   if (verifying) return verifying;
   const deadline = new AbortController();
   const read = readDaemon(deadline.signal);
+  // The guard holds until the daemon read itself settles, past the deadline
+  // too, so a wedged attach never queues another admission.
   void read.finally(() => {
     verifying = null;
   });
@@ -115,6 +137,7 @@ export function verifyCloudEndpointInDaemon(
   return verifying;
 }
 
+/** `configured` is main's own Cloud (null when none); any data root. */
 export function getCanopyCloudBaseUrlInDaemon(
   configured: () => string | null,
 ): string | null {
@@ -124,10 +147,17 @@ export function getCanopyCloudBaseUrlInDaemon(
 }
 
 const SIGN_IN_OP = 'core.integration.cloudAccount.signInMethods.get';
+/** Covers attach and both reads: the daemon tries its Cloud twice, 10 s each. */
 export const DAEMON_CLOUD_SIGN_IN_METHODS_DEADLINE_MS = 25_000;
 let signInRead: Promise<CanopyCloudSignInMethods> | null = null;
 const DEADLINE = Symbol('deadline');
 
+/**
+ * The daemon's sign-in methods when its Cloud is `expected`, `mismatch` when
+ * it is another one (its methods are never asked), or a failure. The deadline
+ * bounds the attach; the queries run until the daemon answers or the
+ * connection drops, so the guard below never outlives the daemon's own work.
+ */
 async function readDaemonSignIn(
   expected: string | null,
   signal: AbortSignal,
@@ -141,6 +171,7 @@ async function readDaemonSignIn(
     const session = await attach(signal);
     if (!session.manifest.has('operations', OP)) return 'not_offered';
     const { baseUrl } = await session.query(OP, {});
+    // Another Cloud's daemon takes main's read, whatever else it offers.
     if (origin(baseUrl) !== origin(expected)) return { mismatch: baseUrl };
     if (!session.manifest.has('operations', SIGN_IN_OP)) return 'not_offered';
     signal.throwIfAborted();
@@ -150,6 +181,12 @@ async function readDaemonSignIn(
   }
 }
 
+/**
+ * The account screen's sign-in methods. `configured` is main's own Cloud
+ * (null when none); `mainRead` is main's own read of it, used only when the
+ * route is off or the daemon's Cloud is another one. Concurrent calls share
+ * one read until the daemon's read and the answer both settle.
+ */
 export function getCanopyCloudSignInMethodsInDaemon(
   configured: () => string | null,
   mainRead: () => Promise<CanopyCloudSignInMethods>,
@@ -159,6 +196,9 @@ export function getCanopyCloudSignInMethodsInDaemon(
   const expected = configured();
   const deadline = new AbortController();
   const read = readDaemonSignIn(expected, deadline.signal);
+  // The guard holds until the daemon read and the answer both settle, so a
+  // wedged attach never queues another admission; it is released before the
+  // answer resolves, so the next call after it reads afresh.
   const pending = { read: true, answer: true };
   const release = (): void => {
     if (!pending.read && !pending.answer && signInRead === answer)
@@ -190,6 +230,7 @@ export function getCanopyCloudSignInMethodsInDaemon(
           'endpoint_mismatch',
           settled.mismatch ? 'other_cloud' : 'no_cloud',
         );
+        // Main without a Cloud has nothing of its own to ask.
         return expected === null ? { kind: 'legacy' } : await mainRead();
       }
       return settled.methods;
@@ -206,6 +247,7 @@ export function getCanopyCloudSignInMethodsInDaemon(
   return answer;
 }
 
+/** `work`'s result, or a rejection as soon as `signal` aborts. */
 export async function untilAborted<T>(
   work: Promise<T>,
   signal: AbortSignal,

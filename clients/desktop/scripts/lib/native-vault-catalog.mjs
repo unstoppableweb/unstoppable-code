@@ -1,3 +1,4 @@
+/** Exact final-byte pins relative to the trusted daemon, not adjacent receipts. */
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -86,6 +87,7 @@ function* nativeVaultCatalogValues(bytes) {
 }
 
 function matchingCatalog(prior, value) {
+  // V8's code cache can repeat the same string; conflicting anchors always refuse.
   if (prior && JSON.stringify(prior) !== JSON.stringify(value))
     throw new Error('Missing or contradictory compiled native vault catalog.');
   return value;
@@ -104,6 +106,7 @@ export function readNativeVaultCatalogBytes(bytes) {
   return requireCatalog(catalog);
 }
 
+/** Archive streams avoid whole-file/range limits, including for large SEAs. */
 export async function readNativeVaultCatalogEntry(entry) {
   let catalog;
   let tail = Buffer.alloc(0);
@@ -115,6 +118,7 @@ export async function readNativeVaultCatalogEntry(entry) {
     const bytes = Buffer.concat([tail, chunk]);
     for (const value of nativeVaultCatalogValues(bytes))
       catalog = matchingCatalog(catalog, value);
+    // Keep every possible bounded anchor, even across chunk boundaries.
     tail = Buffer.from(
       bytes.subarray(
         -(MAX_CATALOG_BYTES + Buffer.byteLength(NATIVE_CATALOG_SUFFIX)),

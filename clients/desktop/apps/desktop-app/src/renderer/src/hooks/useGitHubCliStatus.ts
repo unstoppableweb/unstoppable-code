@@ -11,6 +11,11 @@ export function invalidateGitHubCliStatusCache(): void {
   pending = null;
 }
 
+/**
+ * The bundled GitHub CLI's status, shared through a module cache. With
+ * `enabled` false it reads only an already-cached status and never spawns
+ * `gh`, so hot mounts (every chat composer) can defer the check.
+ */
 export function useGitHubCliStatus(
   refreshKey: number = 0,
   enabled: boolean = true,
@@ -43,15 +48,19 @@ export function useGitHubCliStatus(
           }
           return s;
         })
-        .catch((): GitHubCliStatus => ({
-          authenticated: false,
-          username: null,
-          error: 'Failed to check status.',
-          tokenSource: null,
-          envOverride: false,
-          envOverrideName: null,
-          hasCredentialStoreLogin: false,
-        }))
+        // A failed read (core-daemon briefly unavailable, CAN-9912) shows the
+        // fallback but is never cached: the next mount or refresh reads again.
+        .catch(
+          (): GitHubCliStatus => ({
+            authenticated: false,
+            username: null,
+            error: 'Failed to check status.',
+            tokenSource: null,
+            envOverride: false,
+            envOverrideName: null,
+            hasCredentialStoreLogin: false,
+          }),
+        )
         .finally(() => {
           if (pending === promise) {
             pending = null;

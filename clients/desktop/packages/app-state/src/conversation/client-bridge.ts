@@ -9,6 +9,10 @@ import type {
 
 export interface ConversationHostBridgeTarget {
   emitChatMessage(payload: RemoteControlChatEventPayload): void;
+  /**
+   * Open the turn's timer under its local user message id; the canonical id
+   * lets the target match Auto-routing attribution recorded from the receipt.
+   */
   startTurn(
     chatId: string,
     userMessageId: string,
@@ -16,6 +20,7 @@ export interface ConversationHostBridgeTarget {
     startedAtMs?: number,
     hostOwnsTimer?: boolean,
   ): void;
+  /** `turnId` is Core's id for the turn that stopped running. */
   settleTurn(
     chatId: string,
     status: 'complete' | 'failed',
@@ -139,6 +144,8 @@ export function createConversationHostClientBridge(
         chatId = null;
         return;
       }
+      // A binding that has read nothing yet (a rebind's interim view) neither
+      // replaces the transcript nor ends or starts a turn.
       if (view.stateVersion === null && view.transcript.length === 0) return;
       const nextChatId = binding.localChatId;
       if (chatId !== null && nextChatId !== chatId) {

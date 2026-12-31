@@ -71,7 +71,6 @@ export {
   findPendingInput,
   getGlobalExecutionWorkspaceDir,
   isTopLevelGlobalRun,
-  loadSharedPipelineSnapshotFromCache,
   MatrixExecutorInactiveError,
   PipelineExecutionNotFoundError,
   groupJobsByTier,
@@ -80,7 +79,6 @@ export {
   resumePipeline,
   retryMatrixJobExecution,
   retryPipelineExecution,
-  sharedRetrySource,
 } from './pipeline-executor';
 export {
   configurePipelineOwnerFence,

@@ -14,14 +14,14 @@ import type {
   DeferredToolsReloadAdditions,
   LoadDeferredToolRejection,
 } from '@canopy/desktop-shared/types';
-import {
-  rankDeferredText,
-  type DeferredMatchRank,
-} from '@canopy/core-runtime/node/agent/deferred-tools';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
-import { resolveDeferredToolSelections } from './selections';
+import { resolveEffectivePluginSelectionRefs } from '../plugins/plugin-resolver';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 
+/**
+ * Search reads the catalog as the deferred tools' own principal, with only
+ * the catalog read grant (CAN-6034).
+ */
 const DEFERRED_TOOLS_CATALOG_CALLER: CanopyCallerDescriptor = {
   principalId: 'desktop-agent-deferred-tools',
   clientInstanceId: 'desktop-main',
@@ -46,6 +46,7 @@ export interface DeferredCatalogItem {
   status: DeferredCatalogItemStatus;
   reason?: string;
   selection: DeferredResourceSummary;
+  /** Search-only capability metadata; the parent plugin remains loadable. */
   pluginMembers?: DeferredPluginMember[];
 }
 
@@ -73,6 +74,8 @@ export interface LoadClassification {
 export interface BuildDeferredToolsCatalogOptions {
   provider: DeferredToolProvider;
   pluginSelections?: ChatTabPluginSelections;
+  /** The catalog snapshot's entries; the desktop dispatcher's by default. */
+  readSnapshot?: () => Promise<readonly CatalogEntry[]>;
 }
 
 export function encodeDeferredCatalogRef(identityRef: string): string {
@@ -120,6 +123,7 @@ function itemSummary(item: DeferredCatalogItem): DeferredResourceSummary {
   };
 }
 
+/** The entry fields every item reads; content is passed narrowed. */
 type EntryLabels = Pick<CatalogEntry, 'name' | 'description' | 'sourceLabel'>;
 
 function skillItem(
@@ -160,6 +164,7 @@ function pluginItem(
   const deferredRef = encodeDeferredCatalogRef(identityRef);
   const enabled = enabledKeys.has(pluginKey(ref));
   const sourceLabel = entry.sourceLabel ?? '';
+  // Copilot projects installed content; native hooks/agents/apps are not capabilities.
   const supported =
     harness.supported && (provider === 'copilot' || harness.enabled);
   const unsupportedReason =
@@ -193,10 +198,13 @@ function pluginItem(
   };
 }
 
+/** Whether search lists the plugin for this provider at all. */
 function pluginListed(
   harness: CatalogPluginHarness,
   provider: DeferredToolProvider,
 ): boolean {
+  // Copilot lists only installed content; the others leave out a plugin
+  // they support but have no installed facet for.
   return provider === 'copilot'
     ? harness.installed
     : !harness.supported || harness.installed;
@@ -238,6 +246,10 @@ function mcpItem(
   };
 }
 
+/**
+ * The skills, plugins and MCP servers of `core.catalog.snapshot.get`, read
+ * through the desktop dispatcher with only the catalog read grant.
+ */
 async function readCatalogSnapshotEntries(): Promise<readonly CatalogEntry[]> {
   const { getActiveDesktopRuntime } =
     await import('../canopy-runtime/desktop-runtime');
@@ -256,17 +268,22 @@ async function readCatalogSnapshotEntries(): Promise<readonly CatalogEntry[]> {
 export async function buildDeferredToolsCatalog(
   options: BuildDeferredToolsCatalogOptions,
 ): Promise<DeferredCatalog> {
-  const effective = await resolveDeferredToolSelections(
-    normalizePluginSelections(options.pluginSelections),
+  const normalizedSelections = normalizePluginSelections(
+    options.pluginSelections,
   );
+  const effective =
+    await resolveEffectivePluginSelectionRefs(normalizedSelections);
   const enabledSkillKeys = new Set(effective.skillRefs.map(skillKey));
   const enabledPluginKeys = new Set(effective.pluginRefs.map(pluginKey));
   const enabledMcpKeys = new Set(effective.mcpServerRefs.map(mcpKey));
 
   const items: DeferredCatalogItem[] = [];
-  for (const entry of await readCatalogSnapshotEntries()) {
+  for (const entry of await (
+    options.readSnapshot ?? readCatalogSnapshotEntries
+  )()) {
     const content = entry.content;
     if (content.kind === 'skill') {
+      // A skill or plugin the installed-item policy turned off is left out.
       if (entry.availability === 'disabled' || !content.selectionRef) continue;
       items.push(skillItem(entry, content.selectionRef, enabledSkillKeys));
     } else if (content.kind === 'plugin') {
@@ -288,6 +305,8 @@ export async function buildDeferredToolsCatalog(
         ),
       );
     } else if (content.kind === 'mcp_server') {
+      // The snapshot lists enabled configurations only; search has never
+      // applied the installed-item policy or the account connection to them.
       if (!content.selectionRef) continue;
       items.push(
         mcpItem(
@@ -295,6 +314,7 @@ export async function buildDeferredToolsCatalog(
           content.configName,
           content.selectionRef,
           enabledMcpKeys,
+          // Antigravity admits only proxied HTTP and brokered stdio servers.
           options.provider === 'antigravity' && content.transport === 'sse'
             ? 'Antigravity does not support SSE MCP servers.'
             : undefined,
@@ -353,11 +373,33 @@ function compareCatalogItems(
   );
 }
 
-function rankItem(
-  item: DeferredCatalogItem,
+type MatchRank = 0 | 1 | 2 | 3;
+
+function rankText(
+  names: readonly string[],
+  fields: readonly (string | undefined)[],
   query: string,
-): DeferredMatchRank | null {
-  return rankDeferredText(
+): MatchRank | null {
+  const needle = query.trim().toLowerCase();
+  if (!needle) {
+    return null;
+  }
+  const normalizedNames = names.map((name) => name.toLowerCase());
+  if (normalizedNames.some((name) => name === needle)) return 0;
+  if (normalizedNames.some((name) => name.startsWith(needle))) return 1;
+  const haystack = [...names, ...fields]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  const tokens = haystack.split(/[^a-z0-9]+/).filter(Boolean);
+  if (tokens.some((token) => token === needle || token.startsWith(needle))) {
+    return 2;
+  }
+  return haystack.includes(needle) ? 3 : null;
+}
+
+function rankItem(item: DeferredCatalogItem, query: string): MatchRank | null {
+  return rankText(
     [item.name],
     [item.description, item.sourceLabel, item.kind],
     query,
@@ -384,7 +426,7 @@ function rankPluginMember(
   plugin: DeferredCatalogItem,
   member: DeferredPluginMember,
   query: string,
-): DeferredMatchRank | null {
+): MatchRank | null {
   const trimmed = query.trim();
   const names = trimmed.includes(' ')
     ? [
@@ -393,12 +435,12 @@ function rankPluginMember(
         `${plugin.name} ${member.name}`,
       ]
     : [member.name];
-  return rankDeferredText(names, [member.description], trimmed);
+  return rankText(names, [member.description], trimmed);
 }
 
 interface RankedPluginMember {
   member: DeferredPluginMember;
-  rank: DeferredMatchRank;
+  rank: MatchRank;
 }
 
 function comparePluginMembers(
@@ -501,31 +543,46 @@ export function searchDeferredCatalogResult(
       ({ item }) => item.status !== 'unsupported' && item.status !== 'disabled',
     )
     .slice(0, options.limit ?? 10)
-    .map(({ item, matchedMembers }): DeferredToolMatch => ({
-      ref: item.ref,
-      kind: item.kind,
-      name: item.name,
-      description: item.description,
-      ...(item.sourceLabel ? { sourceLabel: item.sourceLabel } : {}),
-      status:
-        item.status === 'already_enabled' ? 'already_enabled' : 'available',
-      ...(item.reason ? { reason: item.reason } : {}),
-      ...(matchedMembers
-        ? {
-            matchedMembers: matchedMembers.slice(0, 10).map(({ member }) => ({
-              kind: member.kind,
-              name: `${item.name}:${member.name}`,
-              description: member.description,
-            })),
-          }
-        : {}),
-    }));
+    .map(
+      ({ item, matchedMembers }): DeferredToolMatch => ({
+        ref: item.ref,
+        kind: item.kind,
+        name: item.name,
+        description: item.description,
+        ...(item.sourceLabel ? { sourceLabel: item.sourceLabel } : {}),
+        status:
+          item.status === 'already_enabled' ? 'already_enabled' : 'available',
+        ...(item.reason ? { reason: item.reason } : {}),
+        ...(matchedMembers
+          ? {
+              matchedMembers: matchedMembers.slice(0, 10).map(({ member }) => ({
+                kind: member.kind,
+                name: `${item.name}:${member.name}`,
+                description: member.description,
+              })),
+            }
+          : {}),
+      }),
+    );
   return { matches, unsupportedMatches };
+}
+
+export function searchDeferredCatalog(
+  catalog: DeferredCatalog,
+  query: string,
+  options: { kinds?: DeferredResourceKind[]; limit?: number } = {},
+): DeferredToolMatch[] {
+  return searchDeferredCatalogResult(catalog, query, options).matches;
 }
 
 export const DEFERRED_REF_NOT_ISSUED_MESSAGE =
   'This chat has not been given that ref. Search with SearchDeferredTools in this chat, then load a ref it returned.';
 
+/**
+ * Classifies a Load request against the live catalog. `issued` says whether
+ * search returned a ref to this chat (CAN-5995); any other ref is refused
+ * before the catalog is consulted.
+ */
 export function classifyLoadItems(
   catalog: DeferredCatalog,
   refs: readonly string[],

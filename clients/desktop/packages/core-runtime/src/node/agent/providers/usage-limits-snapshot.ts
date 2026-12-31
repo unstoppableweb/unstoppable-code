@@ -13,17 +13,24 @@ import {
 import { CanopyOperationError } from '../../../runtime/errors';
 import { createWorkerAgentUsageLimitsHandlers } from './worker-agent-usage-limits';
 
+/**
+ * Most desktop app runs whose passive usage-limits snapshots one daemon keeps.
+ * Only the launching desktop's proven peer publishes, so more than one is a
+ * handover; the least recently used publisher is forgotten first.
+ */
 export const USAGE_LIMITS_MAX_PUBLISHERS = 4;
 
 interface HeldUsageLimitsSnapshot {
   readonly revision: number;
   readonly state: WorkerAgentUsageLimitsSnapshotState;
+  /** The state as published, to accept an identical republish. */
   readonly fingerprint: string;
 }
 
 export interface WorkerAgentUsageLimitsModuleOptions {
   readonly authorityId: string;
   readonly targetId?: string;
+  /** Same passive observation as usageLimits.get. No new cache or refresh. */
   readonly attachSnapshot?: (
     read: () =>
       | Extract<
@@ -34,6 +41,16 @@ export interface WorkerAgentUsageLimitsModuleOptions {
   ) => void;
 }
 
+/**
+ * The daemon's passive usage-limits snapshot owner (CAN-9909): holds the
+ * newest sanitized `UsageLimitsSnapshot` Electron main's proven peer
+ * published, and answers `worker.agent.usageLimits.get` through
+ * {@link createWorkerAgentUsageLimitsHandlers}. Read-only host facts
+ * (CR 805): nothing here reads a provider, a credential, or the account
+ * proxy, and nothing calls back into the publisher. The snapshot lives in
+ * memory only, so a restarted daemon answers `unavailable` until main
+ * publishes again.
+ */
 export function createWorkerAgentUsageLimitsModule(
   options: WorkerAgentUsageLimitsModuleOptions,
 ): RuntimeModule {
@@ -61,9 +78,12 @@ export function createWorkerAgentUsageLimitsModule(
           retry: { kind: 'never' },
         });
       }
+      // Identical replay: accepted without letting a stale publisher hijack
+      // a newer active publisher's slot.
       if (params.revision === current.revision) {
         return { publisherId: params.publisherId, revision: params.revision };
       }
+      // Re-inserted below, so this publisher becomes the most recent.
       held.delete(params.publisherId);
     }
     held.set(params.publisherId, {

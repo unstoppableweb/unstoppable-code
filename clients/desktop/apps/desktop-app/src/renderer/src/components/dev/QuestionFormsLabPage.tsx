@@ -31,6 +31,16 @@ import { ChoiceOptionsLab } from './ChoiceOptionsLab';
 import { LabComposerReplicaInput } from './LabComposerReplicaInput';
 import { FieldOptionsLab } from './FieldOptionsLab';
 
+/**
+ * Localhost lab for iterating on the interactive question forms outside
+ * Electron (`question-forms-lab.vite.mts`, port 5181). It mounts the same
+ * shared `AskUserQuestionCard` and `AnsweredQuestionsBlock` the desktop chat
+ * and web portal render, docked above a static replica of the compact
+ * composer. Requests settle through the playground reducer; nothing leaves
+ * the page.
+ */
+
+// Compact composer classes from `ChatInput.tsx` while a question is docked.
 const COMPACT_COMPOSER_CLASS = 'relative flex flex-wrap items-center';
 const COMPACT_EDITOR_CLASS =
   'min-w-0 flex-1 max-h-20 overflow-y-auto cursor-text pl-12 pr-1 py-3';

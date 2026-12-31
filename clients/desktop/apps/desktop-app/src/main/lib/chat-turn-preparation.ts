@@ -2,8 +2,7 @@ import type { ChatCancelRequest } from '@canopy/desktop-shared/types';
 
 export interface PendingChatTurnPreparation {
   cancelled: boolean;
-  handedOff?: boolean;
-  waitForWithdrawal?: () => Promise<void>;
+  /** The send this preparation owns; links the queue hand-off to its turn. */
   readonly userMessageId?: string;
   finish: () => void;
 }
@@ -13,11 +12,13 @@ interface RegisteredPreparation extends PendingChatTurnPreparation {
 }
 
 const pendingPreparations = new Map<string, Set<RegisteredPreparation>>();
+/** The target of each key in `pendingPreparations`. */
 const preparationTargets = new Map<string, ChatCancelRequest>();
 function preparationKey(target: ChatCancelRequest): string {
   return JSON.stringify([target.projectId, target.worktreeId, target.chatId]);
 }
 
+/** Own cancellation from host dispatch until the provider accepts the message. */
 export function beginChatTurnPreparation(
   target: ChatCancelRequest & {
     readonly userMessageId?: string;
@@ -29,6 +30,10 @@ export function beginChatTurnPreparation(
     pendingPreparations.get(key) ?? new Set<RegisteredPreparation>();
   const { userMessageId, onCancel } = target;
   const preparation: RegisteredPreparation = {
+    // The host queue owns a send from acceptance until its provider hand-off
+    // returns. A Stop that reached that hand-off before this turn's own
+    // preparation began still applies — but only to the same send, never to
+    // an independent newer one.
     cancelled:
       userMessageId !== undefined &&
       Array.from(pending).some(
@@ -55,6 +60,7 @@ export function beginChatTurnPreparation(
   return preparation;
 }
 
+/** Each target with a send of this chat preparing now. */
 export function chatTurnPreparationTargets(
   chatId: string,
 ): ChatCancelRequest[] {
@@ -63,33 +69,27 @@ export function chatTurnPreparationTargets(
   );
 }
 
+/** The chat's preparations in flight now, for a Stop to own later. */
 export function snapshotChatTurnPreparations(
   target: ChatCancelRequest,
 ): ReadonlySet<PendingChatTurnPreparation> {
   return new Set(pendingPreparations.get(preparationKey(target)));
 }
 
+/** Cancel the chat's preparations that `owns` selects (all by default). */
 export async function cancelChatTurnPreparations(
   target: ChatCancelRequest,
   owns: (preparation: PendingChatTurnPreparation) => boolean = () => true,
-  awaitWithdrawal = false,
 ): Promise<void> {
   const settlements: Promise<void>[] = [];
-  const withdrawals: Promise<void>[] = [];
   for (const preparation of Array.from(
     pendingPreparations.get(preparationKey(target)) ?? [],
   )) {
     if (!owns(preparation)) continue;
     const firstCancel = !preparation.cancelled;
     preparation.cancelled = true;
-    if (
-      awaitWithdrawal &&
-      !preparation.handedOff &&
-      preparation.waitForWithdrawal
-    )
-      withdrawals.push(preparation.waitForWithdrawal());
     if (firstCancel && preparation.onCancel)
       settlements.push(preparation.onCancel());
   }
-  await Promise.all([Promise.allSettled(settlements), ...withdrawals]);
+  await Promise.allSettled(settlements);
 }

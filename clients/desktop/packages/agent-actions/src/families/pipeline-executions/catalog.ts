@@ -5,13 +5,16 @@ import type {
 import type { AgentActionHostCapabilities } from '../../surface/capabilities';
 import type { AgentActionFamilyJsonSchema } from '../../surface/family';
 import { pipelineRunsCloudOnly } from '../pipelines/catalog';
-import { PIPELINE_INPUTS_TYPE } from '../pipelines/inputs';
 import { WORKTREE_LABEL } from '@canopy/protocol/ui-labels';
 import type {
   PipelineExecutionAction,
   PipelineExecutionsActionType,
 } from './actions';
 
+/**
+ * An execution action as a catalog example shows it. Orchestrator names a
+ * task with `projectId` and `worktreeId`; chat surfaces hide both.
+ */
 export type PipelineExecutionCatalogExample =
   | Exclude<
       PipelineExecutionAction,
@@ -65,6 +68,13 @@ const WORKTREE_FIELD: AgentActionField = {
   description: 'Worktree id from current UI state.',
 };
 
+/**
+ * The execution actions' rows before Orchestrator's report and plan actions,
+ * in its order, which its search ranking ties depend on. Orchestrator names a
+ * task with `projectId` and `worktreeId`; chat surfaces hide both, since the
+ * calling chat is the task. Named arrays, so the backend surface census
+ * inventories the rows Orchestrator spreads.
+ */
 export const PIPELINE_EXECUTION_ACTION_CATALOG: readonly PipelineExecutionCatalogEntry[] =
   [
     {
@@ -260,6 +270,7 @@ export const PIPELINE_EXECUTION_ACTION_CATALOG: readonly PipelineExecutionCatalo
     },
   ];
 
+/** The follow-up chain row, after Orchestrator's report and plan actions. */
 export const PIPELINE_EXECUTION_CHAIN_ACTION_CATALOG: readonly PipelineExecutionCatalogEntry[] =
   [
     {
@@ -272,7 +283,7 @@ export const PIPELINE_EXECUTION_CHAIN_ACTION_CATALOG: readonly PipelineExecution
         field('pipelineId', 'string', true, 'Follow-up pipeline id to run.'),
         field(
           'inputs',
-          PIPELINE_INPUTS_TYPE,
+          'Record<string,string>',
           false,
           'Follow-up pipeline input values.',
         ),
@@ -292,6 +303,7 @@ export const PIPELINE_EXECUTION_CHAIN_ACTION_CATALOG: readonly PipelineExecution
     },
   ];
 
+/** Every execution row, as chat surfaces list them. */
 export function pipelineExecutionsActionCatalog(): readonly PipelineExecutionCatalogEntry[] {
   return [
     ...PIPELINE_EXECUTION_ACTION_CATALOG,
@@ -299,6 +311,10 @@ export function pipelineExecutionsActionCatalog(): readonly PipelineExecutionCat
   ];
 }
 
+/**
+ * The execution actions as a cloud chat dispatches them: on the cloud runs
+ * the calling chat started, which run with no project.
+ */
 function cloudPipelineExecutionsActionCatalog(): readonly PipelineExecutionCatalogEntry[] {
   const listFields = [
     field('query', 'string', false, 'Fuzzy workflow name or id filter.'),
@@ -372,6 +388,7 @@ function cloudPipelineExecutionsActionCatalog(): readonly PipelineExecutionCatal
   ];
 }
 
+/** The execution rows for where a host's runs go. */
 export function pipelineExecutionsActionCatalogFor(
   capabilities: Pick<AgentActionHostCapabilities, 'pipelineRunLocations'>,
 ): readonly PipelineExecutionCatalogEntry[] {
@@ -380,5 +397,9 @@ export function pipelineExecutionsActionCatalogFor(
     : pipelineExecutionsActionCatalog();
 }
 
+/**
+ * The execution actions' fields come from SearchActions, as desktop's
+ * legacy actions' always have; nothing more is advertised.
+ */
 export const pipelineExecutionsDispatchJsonSchema: AgentActionFamilyJsonSchema =
   { properties: {} };

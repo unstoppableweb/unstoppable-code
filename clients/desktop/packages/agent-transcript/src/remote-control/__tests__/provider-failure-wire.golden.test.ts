@@ -7,6 +7,8 @@ import {
 } from '../../lib/transcript-parser';
 import { persistedMessageToRemoteControlMessage } from '../persisted-chat-projection';
 
+// These are provider envelopes on the existing chat:event wire. A missing item
+// must not erase the failure from the paired Portal transcript.
 describe('Portal routed provider failure wire contract', () => {
   it('keeps a Google verification action across live delivery and private history', () => {
     const url = 'https://accounts.google.com/v3/signin/continue?plt=fixture';

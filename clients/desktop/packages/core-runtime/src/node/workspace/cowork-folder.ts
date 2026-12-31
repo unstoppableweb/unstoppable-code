@@ -5,12 +5,6 @@ import {
   type CoworkFolderMissing,
   type CoworkFolderStatus,
 } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '../../runtime/errors';
-
-export const COWORK_CREATE_FOLDER_LIMIT_MS = 30_000;
-export const COWORK_FOLDER_NOT_ANSWERING_REASON = 'cowork_folder_not_answering';
-export const COWORK_FOLDER_NOT_ANSWERING_MESSAGE =
-  "The project folder isn't answering, so the task wasn't created.";
 
 export function filesystemErrorCode(error: unknown): unknown {
   return typeof error === 'object' && error !== null && 'code' in error
@@ -38,6 +32,11 @@ export class CoworkFolderMissingError
     this.folderName = folderName;
   }
 
+  /**
+   * Reconstructs a `CoworkFolderMissingError` instance from validated wire
+   * details returned by `core-daemon` so callers using `instanceof` keep exact
+   * fidelity without re-deriving `folderName` from a local filesystem path.
+   */
   static fromPayload(payload: CoworkFolderMissing): CoworkFolderMissingError {
     return new CoworkFolderMissingError(
       payload.workspaceId,
@@ -50,6 +49,7 @@ export class CoworkFolderMissingError
   }
 }
 
+/** Worker filesystem inspection. Permission and I/O errors propagate unchanged. */
 export async function checkExternalCoworkRoot(
   workspaceId: string,
   root: string,
@@ -84,70 +84,7 @@ export async function assertExternalCoworkRoot(
     throw new CoworkFolderMissingError(workspaceId, root);
 }
 
-const runningLooks = new Map<string, Promise<void>>();
-
-async function lookAlone<T>(
-  root: string,
-  look: () => Promise<T>,
-  expired?: Promise<never>,
-): Promise<T> {
-  const inTime = <V>(work: Promise<V>): Promise<V> =>
-    expired ? Promise.race([work, expired]) : work;
-  for (
-    let ahead = runningLooks.get(root);
-    ahead;
-    ahead = runningLooks.get(root)
-  )
-    await inTime(ahead);
-  const looking = look();
-  const ended = (): void => {
-    runningLooks.delete(root);
-  };
-  runningLooks.set(root, looking.then(ended, ended));
-  return inTime(looking);
-}
-
-export function checkExternalCoworkRootAlone(
-  workspaceId: string,
-  root: string,
-): Promise<CoworkFolderStatus> {
-  return lookAlone(root, () => checkExternalCoworkRoot(workspaceId, root));
-}
-
-export async function assertExternalCoworkRootForCreate(
-  workspaceId: string,
-  root: string,
-): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(
-      () =>
-        reject(
-          new CanopyOperationError({
-            kind: 'unavailable',
-            code: 'core.workEntry.workspaceUnavailable',
-            message: COWORK_FOLDER_NOT_ANSWERING_MESSAGE,
-            details: {
-              reason: COWORK_FOLDER_NOT_ANSWERING_REASON,
-              effects: 'none',
-            },
-            retry: { kind: 'same_idempotency_key' },
-          }),
-        ),
-      COWORK_CREATE_FOLDER_LIMIT_MS,
-    );
-  });
-  try {
-    await lookAlone(
-      root,
-      () => assertExternalCoworkRoot(workspaceId, root),
-      expired,
-    );
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
+/** Never mkdir the root or its parents, even if it disappears after inspection. */
 export async function prepareExternalCoworkDirectory(
   workspaceId: string,
   root: string,
@@ -170,6 +107,7 @@ export async function prepareExternalCoworkDirectory(
       }
     }
   } catch (error) {
+    // Only the root's fresh observation may classify a disappearance.
     if (!['ENOENT', 'ENOTDIR'].includes(String(filesystemErrorCode(error))))
       throw error;
     await assertExternalCoworkRoot(workspaceId, root);

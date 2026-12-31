@@ -102,6 +102,11 @@ function asyncQuestionRequestId(itemId: string): string {
   return `codex-async-${hex}`;
 }
 
+/**
+ * Canonical provider-neutral projection of one Codex thread item. Host-only
+ * prepared bodies and preview policy are applied by the primary reducer via
+ * the internal options-bearing variant below.
+ */
 export function codexNeutralItemBlocks(
   item: Record<string, unknown>,
   eventType: CodexNeutralItemEventType,
@@ -111,6 +116,7 @@ export function codexNeutralItemBlocks(
   });
 }
 
+/** Shared conversion core used by both the primary reducer and neutral API. */
 export function normalizeCodexNeutralItem(
   item: Record<string, unknown>,
   eventType: CodexNeutralItemEventType,
@@ -120,6 +126,8 @@ export function normalizeCodexNeutralItem(
   const itemType = asString(item.type);
   if (!itemId || !itemType) return undefined;
 
+  // These items are handled as structured orchestration state by the primary
+  // reducer, not as transcript rows.
   if (
     itemType === 'collab_agent_tool_call' ||
     itemType === 'subagent_activity' ||

@@ -1,3 +1,10 @@
+/**
+ * CAN-9912 desktop daemon-access and local-projection golden suite for
+ * Path C core.workspace operations:
+ * - `core.workspace.sharedMultiRepo.{getCreation,listCreations}`
+ * - `core.workspace.splitTemporary.{preview,approveDestructive,consumeDestructiveApproval}`
+ * - `core.workspace.existingWorktreeJoinOptions.list`
+ */
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
@@ -297,6 +304,7 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
       ]);
       expect(projected.previewRevision).toBe('b'.repeat(64));
 
+      // Flush failure aborts before querying the daemon.
       const abortedCalls: string[] = [];
       await expect(
         previewDaemonSplitTemporaryWorkspaceWorktree(
@@ -423,6 +431,7 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
         path.resolve(__dirname, '../../ipc/workspaces.ts'),
         'utf8',
       );
+      // workspace:split-temporary-preview -> core.workspace.splitTemporary.preview
       expect(workspacesIpcSource).toContain(
         'IPC_CHANNELS.workspaceSplitTemporaryPreview',
       );
@@ -432,12 +441,14 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
       expect(workspacesIpcSource).not.toContain(
         'previewSplitTemporaryWorkspaceWorktree',
       );
+      // workspace:split-temporary-approve-destructive -> core.workspace.splitTemporary.approveDestructive
       expect(workspacesIpcSource).toContain(
         'IPC_CHANNELS.workspaceSplitTemporaryApproveDestructive',
       );
       expect(workspacesIpcSource).toContain(
         'approveDaemonSplitTemporaryWorkspaceDestructive(request)',
       );
+      // workspace:split-temporary -> core.workspace.splitTemporary.consumeDestructiveApproval
       expect(workspacesIpcSource).toContain(
         'IPC_CHANNELS.workspaceSplitTemporary',
       );
@@ -573,6 +584,7 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
                   repoCount: 1,
                   temporary: false,
                   candidates: [
+                    // Non-busy candidate with active chat -> becomes active-chat, clears overlaps & addsNewRepo.
                     {
                       workspaceId: 'ws-single-alpha',
                       worktreeId: 'wt-active-chat',
@@ -580,6 +592,7 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
                       repoOverlaps: [sampleOverlap],
                       addsNewRepo: true,
                     },
+                    // Running-pipeline candidate with active chat -> active-chat takes precedence over running-pipeline.
                     {
                       workspaceId: 'ws-single-alpha',
                       worktreeId: 'wt-pipeline-and-chat',
@@ -588,6 +601,7 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
                       repoOverlaps: [],
                       addsNewRepo: false,
                     },
+                    // Setup-pending candidate with active chat -> setup-pending stays (higher precedence).
                     {
                       workspaceId: 'ws-single-alpha',
                       worktreeId: 'wt-pending-and-chat',
@@ -596,6 +610,7 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
                       repoOverlaps: [],
                       addsNewRepo: false,
                     },
+                    // Health-issue candidate with active chat -> health-issue stays (higher precedence).
                     {
                       workspaceId: 'ws-single-alpha',
                       worktreeId: 'wt-health-and-chat',
@@ -604,6 +619,7 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
                       repoOverlaps: [],
                       addsNewRepo: false,
                     },
+                    // Idle candidate without active chat -> unchanged.
                     {
                       workspaceId: 'ws-single-alpha',
                       worktreeId: 'wt-idle',
@@ -826,6 +842,8 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
         );
         await mkdir(alphaCheckoutDir, { recursive: true });
 
+        // Attachments: one referenced from a V2 chat transcript tab (must land
+        // in repo-alpha), one unreferenced (must land in root).
         const attachmentsDir = path.join(
           wsRoot,
           'ws-temp-split',
@@ -844,6 +862,8 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
           'utf8',
         );
 
+        // Seed V1 chats & archives, then let legacy ChatStateService migrate
+        // them to canonical V2 storage on disk.
         await writeJsonFile(
           path.join(wsRoot, 'ws-temp-split', 'chats', `${STORAGE_KEY}.json`),
           {
@@ -899,6 +919,8 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
           },
         );
 
+        // Real version-10 pipeline execution matching worktreeId + another
+        // worktree's execution (must NOT be included).
         const OTHER_WT = '22222222-2222-4222-8222-222222222222';
         await mkdir(executionsDir, { recursive: true });
         await writeFile(
@@ -928,6 +950,8 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
           'utf8',
         );
 
+        // Tracked plan without sourceRepoId linked to exec-alpha-1 (attributed
+        // to repo-alpha via execution cwd) + root plan.
         await writeJsonFile(
           path.join(wsRoot, 'ws-temp-split', 'plans', `${STORAGE_KEY}.json`),
           {
@@ -975,6 +999,10 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
           .catch(() => undefined);
         process.env.CANOPY_DATA_DIR = dataRoot;
         if (previousChatService) {
+          // Suppress fire-and-forget observability diagnostics emitted during
+          // V1->V2 format-4 promotion so ObservabilityService's debounced
+          // flush timer cannot concurrently recreate dataRoot/runtime or
+          // dataRoot/agent-observability while teardown removes root.
           resetChatStateServiceForTests(
             new ChatStateService({ recordDiagnostic: (): void => undefined }),
           );
@@ -982,11 +1010,14 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
           resetChatStateServiceForTests();
         }
 
+        // 1. Run legacy main preview (which migrates the worktree chat scope
+        // to canonical V2 storage on disk and computes legacy previewRevision).
         const legacyPreview = await previewSplitTemporaryWorkspaceWorktree({
           workspaceId: 'ws-temp-split',
           worktreeId: WT_PARITY,
         });
 
+        // Prove the chat scope on disk is now canonical V2 (with transcripts).
         const storage = ChatStorageV2.fromLegacyPaths(
           {
             tabs: path.join(
@@ -1012,6 +1043,8 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
         );
         expect(await storage.authority()).toBe('v2');
 
+        // 2. Run the daemon preview module over the exact same dataRoot using
+        // the exact same readers as apps/core-daemon/src/split-temporary-preview.ts.
         const chatReaders = createSplitPreviewChatStoreReaders(wsRoot);
         const normalizer = createWorkspaceConfigNormalizer({
           normalizePluginSelections,
@@ -1096,11 +1129,14 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
               ),
           );
 
+        // Exact revision and payload parity with legacy main.
         expect(daemonProjected.previewRevision).toBe(
           legacyPreview.previewRevision,
         );
         expect(daemonProjected).toEqual(legacyPreview);
 
+        // Verify V2 transcript attachment stayed out of root, and only the
+        // target worktree's execution matched.
         expect(daemonProjected.root.attachments).toEqual({
           count: 1,
           entries: [{ title: 'root-only.txt' }],
@@ -1113,6 +1149,8 @@ export function registerWorkspaceWscoreDesktopRouteSuite(): void {
           plans: { count: 1, entries: [{ title: 'Linked Alpha Plan' }] },
         });
 
+        // Destructive approval on core-daemon mints and consumes against the
+        // matching legacy preview revision.
         const approvalCaller: CanopyCallerDescriptor = {
           ...DESKTOP_CALLER,
           grants: [

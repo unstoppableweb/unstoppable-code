@@ -22,6 +22,11 @@ export function legacyOrganizationCombineAllowed(
   );
 }
 
+/**
+ * Updates must refuse shared sources before conversion, worktree or tab effects.
+ * Temporary composition leaves the source project definition unchanged; its
+ * destination creation and organization auto-conversion still have effects.
+ */
 export async function assertLegacyCombineAllowed(
   workspaceIds: readonly string[],
   mode: AdhocMultiRepoMode,
@@ -32,6 +37,7 @@ export async function assertLegacyCombineAllowed(
   const context = getWorkspaceContextService().getState().context;
   for (const id of workspaceIds) {
     const item = snapshot.file.items.find((entry) => entry.id === id);
+    // Missing sources retain the legacy missing-project refusal, with no effects.
     if (!item) continue;
     const ownership = await readWorkspaceOwnership(id);
     if (ownership.authority !== 'ok')

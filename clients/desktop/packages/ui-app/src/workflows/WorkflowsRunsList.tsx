@@ -26,30 +26,52 @@ import {
 import { WorkflowsRunsSections } from './WorkflowsRunsSections';
 
 export interface WorkflowsRunsListProps {
+  /** Every row the host lists, before the search and filters apply. */
   readonly rows: readonly WorkflowRunRow[];
+  /** The first load has not finished; shown while there are no rows yet. */
   readonly loading: boolean;
   readonly query: string;
   readonly onQueryChange: (query: string) => void;
   readonly filters: WorkflowRunFilters;
   readonly onFiltersChange: (filters: WorkflowRunFilters) => void;
+  /** Status filter values. Defaults to every status. */
   readonly statuses?: readonly WorkflowRunStatus[];
+  /** Kind filter values; the Kind menu shows only with two or more. */
   readonly kinds: readonly WorkflowRunKind[];
+  /** Started-by filter values: what this host's runs can record. */
   readonly starters: readonly WorkflowRunStarter[];
   readonly onOpen: (row: WorkflowRunRow) => void;
   readonly onAction: (row: WorkflowRunRow, action: WorkflowRunAction) => void;
   readonly busyKeys?: ReadonlySet<string>;
+  /** An older page might hold more matching runs. */
   readonly hasMore: boolean;
   readonly loadingMore: boolean;
   readonly onLoadMore: () => void;
+  /**
+   * Shown instead of `No runs yet` when there are no rows at all. A search or
+   * filter that hides every row still shows `No runs match`.
+   */
   readonly emptyState?: ReactNode;
   readonly onRunWorkflow?: () => void;
   readonly onNewWorkflow?: () => void;
   readonly onBrowseMarketplace?: () => void;
+  /** Library workflows `No runs yet` previews; omit to preview none. */
   readonly libraryPreview?: WorkflowsRunsLibraryPreview;
+  /** A row to mark as selected. */
   readonly highlightKey?: string | null;
+  /**
+   * `flat` (the default) is one table, for a single workflow's history.
+   * `sectioned` is the page-level Runs list: Active, then a section per day
+   * that folds repeated runs of one workflow into one row.
+   */
   readonly layout?: 'flat' | 'sectioned';
 }
 
+/**
+ * A searchable, filterable runs list: toolbar, table and empty state. It is
+ * controlled, so the host owns the rows, query, filters and actions, and
+ * renders any dialogs its actions open.
+ */
 export function WorkflowsRunsList({
   rows,
   loading,
@@ -74,6 +96,7 @@ export function WorkflowsRunsList({
   highlightKey,
   layout = 'flat',
 }: WorkflowsRunsListProps): JSX.Element {
+  // One clock for the table, advancing each minute.
   const now = useMinuteClock();
 
   const visible = useMemo(
@@ -122,6 +145,8 @@ export function WorkflowsRunsList({
               libraryPreview={libraryPreview}
             />
           )}
+          {/* No loaded run matches, but an older one still might, also
+              when the rows are narrowed to one workflow. */}
           {hasMore && (
             <div className="flex justify-center">
               <Button

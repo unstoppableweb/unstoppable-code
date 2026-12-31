@@ -1,36 +1,54 @@
 import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { codexProfileDigest } from './profile-digest-key';
 
+/**
+ * Locate existing Codex state before a runtime has reported its canonical home.
+ * This read-only fallback never creates a spawn profile or starts a process.
+ */
+export function resolveCodexHomeFromEnvironment(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  return env.CODEX_HOME?.trim() || join(env.HOME ?? homedir(), '.codex');
+}
+
+/**
+ * `agent`: the worker's env is the supplied one and the host's home values,
+ * nothing else of the process env (CAN-9909 G0-3a: a core daemon's agent
+ * host passes its filtered agent env, never the daemon's own).
+ */
 export type CodexSpawnEnvironmentPolicy = 'inherit' | 'restricted' | 'agent';
 
 export interface CodexSpawnProfileRequest {
+  /** Restricted workers capture a fixed allowlist instead of the enhanced host environment. */
   environmentPolicy?: CodexSpawnEnvironmentPolicy;
+  /** Thread-scoped command directories; never applied to the worker process. */
   commandDirectories?: readonly string[];
   binaryVersion?: string;
   environment?: Record<string, string>;
   logicalWorkspaceEnvironmentId?: string;
   secretVersionFingerprint?: string;
-  signedInAccount?: string;
-  commandSecrets?: {
-    readonly signal: AbortSignal;
-    readonly read: () => Readonly<Record<string, string>>;
-  };
   mockProviderId?: string;
   experimentalSwitches?: Record<string, boolean | number | string>;
   configArgs?: string[];
   includeCanopySecrets?: boolean;
+  /**
+   * Keeps the selected provider's base URL off the app-server's command line
+   * (CAN-9909). The thread config, sent over the app-server's stdin, still
+   * carries it. Set for routes whose URL path is a route capability, such as
+   * an AI Credits or account-proxy loopback route.
+   */
   threadOnlyProviderBaseUrl?: boolean;
 }
 
 export interface CodexResolvedSpawnProfile {
   environmentPolicy: CodexSpawnEnvironmentPolicy;
-  commandLifetime?: AbortSignal;
   id: string;
   label: string;
   environment: Record<string, string>;
   configArgs: string[];
   includeCanopySecrets: boolean;
-  oneAccount: boolean;
 }
 
 function stableRecord(
@@ -79,6 +97,7 @@ const RESTRICTED_RUNTIME_ENVIRONMENT_KEYS = new Set([
   'WINDIR',
 ]);
 
+/** The host's home values; a profile never overrides them. */
 function hostHomeEnvironment(): Record<string, string> {
   return Object.fromEntries(
     Object.entries(process.env).filter(
@@ -102,6 +121,8 @@ function restrictedEnvironment(
       );
     }
   }
+  // Home values come only from the host. The earlier validation prohibits
+  // overriding them; canonical state verification still applies at initialize.
   return {
     ...Object.fromEntries(
       Object.entries(process.env).filter(
@@ -139,13 +160,6 @@ export function resolveCodexSpawnProfile(
   ) {
     throw new Error('Restricted Codex workers cannot inherit managed secrets');
   }
-  const commands = request.commandSecrets;
-  commands?.signal.throwIfAborted();
-  if (
-    commands &&
-    (environmentPolicy !== 'agent' || !request.secretVersionFingerprint)
-  )
-    throw new Error('Saved secrets need a private chat worker.');
   const includeCanopySecrets =
     environmentPolicy === 'inherit' && request.includeCanopySecrets !== false;
   const environment = Object.fromEntries(
@@ -153,29 +167,23 @@ export function resolveCodexSpawnProfile(
       environmentPolicy === 'restricted'
         ? restrictedEnvironment(request.environment ?? {})
         : environmentPolicy === 'agent'
-          ? {
-              ...hostHomeEnvironment(),
-              ...request.environment,
-              ...commands?.read(),
-            }
+          ? { ...hostHomeEnvironment(), ...request.environment }
           : (request.environment ?? {}),
     ).sort(([left], [right]) => left.localeCompare(right)),
   );
   const environmentDigest = codexProfileDigest(JSON.stringify(environment));
   const identity = {
     ...(environmentPolicy !== 'inherit' ? { environmentPolicy } : {}),
-    ...(commands && { privateCommands: true }),
     binaryVersion: request.binaryVersion ?? 'bundled',
     logicalWorkspaceEnvironmentId:
       request.logicalWorkspaceEnvironmentId ?? 'default',
     environmentDigest,
     secretVersionFingerprint: request.secretVersionFingerprint ?? 'none',
-    ...(request.signedInAccount !== undefined && {
-      signedInAccount: request.signedInAccount,
-    }),
     mockProviderId: request.mockProviderId ?? 'none',
     experimentalSwitches: stableRecord(request.experimentalSwitches),
     configArgsDigest: createHash('sha256')
+      // Command-line override ordering is semantic when the same config key
+      // appears more than once; never collapse differently ordered profiles.
       .update(JSON.stringify(request.configArgs ?? []))
       .digest('hex'),
     includeCanopySecrets,
@@ -186,12 +194,10 @@ export function resolveCodexSpawnProfile(
 
   return {
     id,
-    ...(commands && { commandLifetime: commands.signal }),
     environmentPolicy,
     label: `Codex profile ${id.slice(0, 8)}`,
     environment,
     configArgs: [...(request.configArgs ?? [])],
     includeCanopySecrets,
-    oneAccount: request.signedInAccount !== undefined,
   };
 }

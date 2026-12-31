@@ -197,7 +197,7 @@ export const desktopMcpSignIn = createMcpSignInSessions<DesktopMcpInstall>(
           configurationRevision: result.configurationRevision,
           rejectedRevision: result.rejectedOAuthTokenRevision,
         };
-      return { kind: result.status };
+      return { kind: 'failed' };
     },
   },
   { createKey: () => crypto.randomUUID() },

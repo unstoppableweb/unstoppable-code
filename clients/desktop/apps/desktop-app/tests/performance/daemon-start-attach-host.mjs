@@ -1,3 +1,6 @@
+// Forked host for `daemon-start-attach-run.mjs`, bundled at run time: the
+// production CLI daemon host composition with spawns counted at the
+// supervisor. Inputs arrive in CANOPY_DAEMON_POPULATION_HOST; commands over IPC.
 import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { BRAND } from '@canopy/brand/current';
@@ -38,6 +41,7 @@ async function publishedDescriptor(dataRoot) {
 
 const commands = {
   brand: async () => BRAND.id,
+  /** The root's existence and publication and, by pid or publication, its owner's state. */
   async inspect({ dataRoot, pid }) {
     const rootPresent = await lstat(dataRoot).then(
       () => true,
@@ -60,10 +64,12 @@ const commands = {
       ownerStartIdentity: state?.startIdentity ?? null,
     };
   },
+  /** Composes the host without launching, so its endpoint rules run early. */
   async endpoint({ dataRoot }) {
     createCliDaemonHost({ ...inputs, dataRoot });
     return true;
   },
+  /** Cold time runs from the supervisor spawn to authenticated `ready` health. */
   async attach({ dataRoot, hold }) {
     const host = createCliDaemonHost({ ...inputs, dataRoot });
     const supervisor = host.launch.ports.supervisor;
@@ -113,6 +119,7 @@ const commands = {
       await result.value.close();
       return trial;
     }
+    // The holder keeps the daemon retained; it never reconnects.
     const lease = createCanopyClientLease({
       client: result.value,
       attach: async () => {

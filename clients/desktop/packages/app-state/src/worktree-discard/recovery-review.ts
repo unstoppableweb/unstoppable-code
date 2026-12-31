@@ -8,6 +8,8 @@ interface RecoveryReviews {
   readonly requestToken: number;
 }
 
+// Page-scoped, as for lifecycle quarantine: the sidebar may hold a composite
+// client while the mounted recovery host holds its narrower Portal client.
 const recoveryReviews = create<RecoveryReviews>()(() => ({
   sources: new Map(),
   workspaceIds: new Set(),
@@ -21,6 +23,7 @@ function listedWorkspaces(
   return new Set(Array.from(sources.values()).flatMap((ids) => [...ids]));
 }
 
+/** Publishes existing list results only; registration never reads recovery evidence. */
 export function registerArchiveRecoveryReview(
   client: CanopyClient,
   workspaceIds: readonly string[],
@@ -48,6 +51,7 @@ export function useArchiveRecoveryWorkspaceIds(): ReadonlySet<string> {
   return recoveryReviews((state) => state.workspaceIds);
 }
 
+/** Opens the already mounted host without a query or undoing notice dismissal. */
 export function requestArchiveRecoveryReview(workspaceId: string): void {
   const source = Array.from(recoveryReviews.getState().sources).find(
     ([, ids]) => ids.has(workspaceId),

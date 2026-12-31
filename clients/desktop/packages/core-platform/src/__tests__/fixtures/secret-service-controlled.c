@@ -1,3 +1,6 @@
+/* Controlled Secret Service for the gated Linux golden. Never ship this fixture.
+ * All bytes are synthetic; only method names and booleans leave this process.
+ */
 #include <gio/gio.h>
 #include <stdio.h>
 #include <string.h>
@@ -21,6 +24,7 @@ static void event(const char *name) {
     printf("{\"event\":\"%s\",\"at_us\":%" G_GINT64_FORMAT "}\n", name, g_get_monotonic_time()); fflush(stdout);
 }
 static void fail(const char *stage, GError *error) {
+    /* Don't print GError messages: providers may put attributes in them. */
     fprintf(stderr, "fixture failure at %s (domain=%u code=%d)\n", stage,
             error ? error->domain : 0, error ? error->code : 0);
     if (error) g_error_free(error);
@@ -68,7 +72,7 @@ static void commit_pending(void) {
     present = strcmp(pending_method, "Delete") != 0;
     mutations++;
     event("mutation-landed");
-    if (g_dbus_connection_is_closed(bus)) {  }
+    if (g_dbus_connection_is_closed(bus)) { /* Still processed despite transport loss. */ }
     else if (!strcmp(pending_method, "CreateItem"))
         g_dbus_method_invocation_return_value(pending, g_variant_new("(oo)", ITEM, "/"));
     else if (!strcmp(pending_method, "Delete"))
@@ -124,6 +128,7 @@ static void method(GDBusConnection *connection, const char *sender, const char *
             pending = g_object_ref(call);
             pending_method = g_strdup(name);
             event("mutation-submitted");
+            /* Deliberately no reply until the controller says release. */
         }
     } else if (!strcmp(name, "Close")) {
         g_dbus_method_invocation_return_value(call, g_variant_new("()"));

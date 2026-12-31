@@ -22,16 +22,33 @@ import {
   TrashIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 
+/**
+ * The bulk selection's menu items (CAN-3975), shared by every selectable row
+ * kind: the selection's own menu once two or more rows are selected, Pin N
+ * then Archive N and Delete N. Rows join a selection by modifier clicks and
+ * keys, not a menu item.
+ */
+
+/** One selected row's removal inputs, as the single-row menu reads them. */
 export interface SidebarBatchAvailabilityRow {
+  /** The row's own removal capability. */
   readonly removal: false | 'archive' | 'delete' | undefined;
+  /** The row's own retention capability. */
   readonly retention?: 'archive-or-delete';
+  /** The row's workspace cannot accept commands right now. */
   readonly commandsDisabled?: boolean;
 }
 
 export interface SidebarBatchActionState {
   readonly enabled: boolean;
+  /**
+   * `false` when no selected row's own menu offers the action: the
+   * selection's menu leaves it out rather than showing it disabled.
+   */
   readonly offered?: boolean;
+  /** Why the action is disabled, for the control's `title`. */
   readonly disabledReason?: string;
+  /** How many selected rows the action applies to, for its label. */
   readonly count?: number;
 }
 
@@ -47,6 +64,7 @@ export interface SidebarSelectionMenuTestIds {
   readonly bulkDelete?: string;
 }
 
+/** The removal items a row's own menu offers, ignoring transient blocks. */
 function rowRemovalActions(
   row: SidebarBatchAvailabilityRow,
 ): ReadonlySet<'archive' | 'delete'> {
@@ -58,6 +76,12 @@ function rowRemovalActions(
   return new Set([row.removal]);
 }
 
+/**
+ * Bulk Archive and Delete enablement. An action is enabled only when every
+ * selected row's own menu offers it, so bulk never offers what the single
+ * row wouldn't. A row that is only blocked right now (an active session, a
+ * Split PR, setup) still counts: the confirm lists it under Not included.
+ */
 export function batchActionAvailability(
   rows: readonly SidebarBatchAvailabilityRow[],
   unitLabel: SidebarBatchUnitLabel,
@@ -92,14 +116,25 @@ export function batchActionAvailability(
   return { archive: stateFor('archive'), delete: stateFor('delete') };
 }
 
+/**
+ * One selected row's state, as its own menu offers it. A field is present
+ * only when that row's menu shows the action, so bulk never offers what the
+ * single row wouldn't.
+ */
 export interface SidebarBulkRowState {
+  /** Pin to top / Unpin is in the row's menu; whether the row is pinned. */
   readonly pinned?: boolean;
+  /** Mark done / Mark active is in the row's menu; whether the row is done. */
   readonly done?: boolean;
+  /** Hide is in the row's menu. */
   readonly hideable?: boolean;
+  /** Stop running scripts is in the row's menu: its scripts are running. */
   readonly scriptsRunning?: boolean;
+  /** The row's notification choices, when its menu shows them. */
   readonly notifications?: SpaceNotificationMenuState;
 }
 
+/** One state action, run on each selected row that needs it. */
 export type SidebarBulkStateAction =
   | { readonly kind: 'pin'; readonly pinned: boolean }
   | { readonly kind: 'done'; readonly done: boolean }
@@ -111,16 +146,30 @@ export type SidebarBulkStateAction =
     };
 
 export interface SidebarBulkNotificationState {
+  /** The level every row shares, or `mixed`. Never claimed for an unknown choice. */
   readonly level: SpaceNotificationMenuLevel | 'mixed';
+  /** Some row's saved choice is still being read. */
   readonly loading: boolean;
+  /** A failed save remains visible while keeping the last known choice. */
   readonly failure?: string;
+  /** Why the choices can't change right now: a row is read-only or saving. */
   readonly disabledReason?: string;
 }
 
+/** The selection's state actions; an absent field is not offered. */
 export interface SidebarBulkStateActions {
+  /**
+   * The state Pin/Unpin sets: pinned while any row is unpinned. `count` is
+   * how many selected rows it changes.
+   */
   readonly pin?: { readonly pinned: boolean; readonly count: number };
+  /** The state Mark sets: done while any row is active. */
   readonly done?: { readonly done: boolean };
   readonly hide?: boolean;
+  /**
+   * Stop running scripts, offered while any selected row's menu offers it.
+   * `count` is how many selected rows have scripts running.
+   */
   readonly stopScripts?: { readonly count: number };
   readonly notifications?: SidebarBulkNotificationState;
 }
@@ -130,6 +179,7 @@ const NOTIFICATION_SAVING_REASON = 'A change is still saving';
 function notificationLevel(
   state: SpaceNotificationMenuState,
 ): SpaceNotificationMenuLevel {
+  // No override gets every notification, the same as All activity.
   return state.override ?? 'all';
 }
 
@@ -140,8 +190,12 @@ function notificationKnown(state: SpaceNotificationMenuState): boolean {
 function bulkNotificationState(
   states: readonly SpaceNotificationMenuState[],
 ): SidebarBulkNotificationState | undefined {
+  // A row whose choice can never load has no group of its own, so the
+  // selection has none either.
   if (states.some(spaceNotificationMenuUnavailable)) return undefined;
   const unknown = states.some((state) => !notificationKnown(state));
+  // Only a read in flight is loading. A row read with no choice to show (a
+  // space the server doesn't know) gives its own reason, as its row does.
   const loading = states.some(
     (state) => !notificationKnown(state) && state.status === 'loading',
   );
@@ -167,6 +221,7 @@ function bulkNotificationState(
   };
 }
 
+/** Pin while any row is unpinned, counting those; else Unpin them all. */
 function bulkPinAction(rows: readonly SidebarBulkRowState[]): {
   readonly pinned: boolean;
   readonly count: number;
@@ -177,6 +232,7 @@ function bulkPinAction(rows: readonly SidebarBulkRowState[]): {
     : { pinned: false, count: rows.length };
 }
 
+/** The state actions every selected row's own menu offers. */
 export function bulkStateActions(
   rows: readonly SidebarBulkRowState[],
 ): SidebarBulkStateActions {
@@ -190,6 +246,8 @@ export function bulkStateActions(
     notificationStates.length === rows.length
       ? bulkNotificationState(notificationStates)
       : undefined;
+  // Unlike Pin or Hide, a row offers Stop only while its scripts run, so the
+  // selection offers it when any row does and stops only those.
   const scriptsRunning = rows.filter(
     (row) => row.scriptsRunning === true,
   ).length;
@@ -204,6 +262,7 @@ export function bulkStateActions(
   };
 }
 
+/** Whether one row changes under an action; rows already there are skipped. */
 export function rowNeedsStateAction(
   state: SidebarBulkRowState,
   action: SidebarBulkStateAction,
@@ -225,6 +284,7 @@ export function rowNeedsStateAction(
   }
 }
 
+/** Selection items that open a group whenever an item precedes them. */
 const SEPARATED_KEYS: ReadonlySet<string> = new Set([
   'bulk-hide',
   'bulk-archive',
@@ -232,6 +292,10 @@ const SEPARATED_KEYS: ReadonlySet<string> = new Set([
   'clear-selection',
 ]);
 
+/**
+ * Puts the selection's group items after its Pin row, or first, where a
+ * row's own menu puts its group items.
+ */
 export function withSelectionGroupItems(
   items: readonly WorktreeMenuItem[],
   groupItems: readonly WorktreeMenuItem[],
@@ -239,6 +303,8 @@ export function withSelectionGroupItems(
   if (groupItems.length === 0) return [...items];
   const pinIndex = items.findIndex((item) => item.key === 'bulk-pin');
   const [next, ...rest] = items.slice(pinIndex + 1);
+  // With no Pin row, the item that led the menu now follows the group items:
+  // Hide, Archive/Delete and Clear selection start their own group there.
   const nextItem =
     pinIndex < 0 && next !== undefined && SEPARATED_KEYS.has(next.key)
       ? { ...next, separatorBefore: true }
@@ -251,9 +317,16 @@ export function withSelectionGroupItems(
   ];
 }
 
+/**
+ * A selection's menu, from any selected row's right-click: Pin N (or Unpin N
+ * once every row is pinned), then Archive N and Delete N. Each label counts
+ * the selected rows the action changes, and an action is present only when
+ * a selected row's own menu offers it.
+ */
 export function deriveSelectionMenuItems(input: {
   readonly availability: SidebarBatchActionAvailability;
   readonly onBulkRemoval: (mode: 'archive' | 'delete') => void;
+  /** Offered only together with `onStateAction`. */
   readonly stateActions?: SidebarBulkStateActions;
   readonly onStateAction?: (action: SidebarBulkStateAction) => void;
   readonly testIds?: SidebarSelectionMenuTestIds;
@@ -337,6 +410,7 @@ export function deriveSelectionMenuItems(input: {
       onSelect: () => onStateAction({ kind: 'hide' }),
     });
   }
+  // Archive and Delete start their own group.
   const removalSeparator = items.length > 0;
   const archiveOffered = availability.archive.offered !== false;
   if (archiveOffered) {

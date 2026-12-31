@@ -6,6 +6,11 @@ import {
 } from '@canopy/ui-app/sharing';
 import type { LiveShareRoomComposerState } from './useLiveShareRoomComposerState';
 
+/**
+ * The owner's "To everyone ▾" / "To agent ▾" chip in room mode (CAN-10563),
+ * beside send, led by the avatars of the people in the chat (CAN-10560). It
+ * opens the same list `@` does: Agent first, then the share's people.
+ */
 export function RoomRecipientControl({
   roomComposer,
 }: {
@@ -18,6 +23,7 @@ export function RoomRecipientControl({
     () => people.filter((person) => person.where === 'here'),
     [people],
   );
+  // The list draws its groups in the order given: the people here first.
   const ordered = useMemo(
     () =>
       [...people].sort(

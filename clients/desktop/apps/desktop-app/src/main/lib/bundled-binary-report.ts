@@ -11,6 +11,7 @@ function getMissingBinaryHint(expectedPath: string): string {
   return `Run \`node scripts/stage-host-binaries.mjs\`, then \`node scripts/verify-staged-binaries.mjs --target ${target}\`.`;
 }
 
+/** Logs one warning per promised bundle member that is not staged. */
 export function warnAboutMissingBundledBinaries(): void {
   for (const missing of listMissingDesktopBundledBinaries()) {
     logMainProcessWarn(`Bundled ${missing.member} binary is missing.`, {
@@ -21,6 +22,12 @@ export function warnAboutMissingBundledBinaries(): void {
   }
 }
 
+/**
+ * Reports missing bundled binaries once `startupSettled` resolves. Startup
+ * passes the login-shell PATH prewarm, so a macOS development host fallback is
+ * classified against the full user PATH; the synchronous existence checks then
+ * run on a later macrotask, off the first-window path.
+ */
 export function scheduleMissingBundledBinaryReport(
   startupSettled: Promise<unknown>,
 ): void {

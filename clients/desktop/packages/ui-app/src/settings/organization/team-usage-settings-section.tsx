@@ -68,6 +68,11 @@ import {
 
 const USAGE_SETTINGS_ERROR_SCOPE = 'settings.organization.usage-settings';
 
+/**
+ * Every scope unset — the member's own choice — which is what an org that has
+ * never opened this card has. `null`, not `false`: `false` is a prohibition, so
+ * defaulting to it would render four locked-off rows for an org with no policy.
+ */
 const NO_ENFORCED_SYNC: EnforcedSyncScopes = {
   transcripts: null,
   plans: null,
@@ -75,6 +80,7 @@ const NO_ENFORCED_SYNC: EnforcedSyncScopes = {
   summaries: null,
 };
 
+/** Which confirmation is currently open, if any. */
 type PendingConfirm = 'enable-enforcement' | 'prohibit-metadata';
 
 interface TeamUsageSettingsSectionProps {
@@ -88,6 +94,12 @@ const ROLE_LABELS: Record<OrganizationRole, string> = {
   MEMBER: 'All members',
 };
 
+/**
+ * Join scope labels the way a sentence needs them ("a and b", "a, b, and c"),
+ * not the way `Array.join` does. Only one scope is reachable in today's
+ * catalog, but the list is derived from coverage rather than hardcoded, so a
+ * tier that withholds two would otherwise read "plans, transcripts".
+ */
 function formatScopeList(labels: readonly string[]): string {
   if (labels.length <= 1) {
     return labels[0] ?? '';
@@ -98,6 +110,11 @@ function formatScopeList(labels: readonly string[]): string {
   return `${labels.slice(0, -1).join(', ')}, and ${labels[labels.length - 1]}`;
 }
 
+/**
+ * Statistics visibility card, self-gated on `canEditUsageStatsConfig`.
+ * Rendered independently by `team-page` so the settings tab can order it next
+ * to the pricing card that feeds the same dashboard.
+ */
 export function TeamStatisticsVisibilitySection({
   detail,
   onDetailChange,
@@ -109,6 +126,11 @@ export function TeamStatisticsVisibilitySection({
   return <UsageStatsCard detail={detail} onDetailChange={onDetailChange} />;
 }
 
+/**
+ * Data sharing card, self-gated on `canEditOrgEnforcedSettings`. Rendered
+ * independently by `team-page` so it can sit next to the memory participation
+ * card it shares a governance story with.
+ */
 export function TeamDataSharingSection({
   detail,
   onDetailChange,
@@ -122,6 +144,11 @@ export function TeamDataSharingSection({
   );
 }
 
+/**
+ * Owner/admin control for the minimum role required to view the team usage &
+ * cost dashboard. Persists `OrganizationConfig.usageStatsMinRole` and updates
+ * the in-memory detail so the Statistics tab's visibility re-gates immediately.
+ */
 function UsageStatsCard({
   detail,
   onDetailChange,
@@ -208,6 +235,14 @@ function UsageStatsCard({
   );
 }
 
+/**
+ * Owner/admin home for the org's data-sharing policy: which categories of agent
+ * activity members may send to the cloud, and which never leave their machines.
+ *
+ * The master checkbox and the per-scope switches are independent columns on the
+ * same config row, so the scopes survive the master being turned off and the
+ * admin's configuration comes back intact when it is turned on again.
+ */
 function EnforcedSettingsCard({
   detail,
   onDetailChange,
@@ -219,20 +254,54 @@ function EnforcedSettingsCard({
   const [savingMaster, setSavingMaster] = useState(false);
   const [savingPublicArtifacts, setSavingPublicArtifacts] = useState(false);
   const [error, setError] = useState<SettingsFailure | null>(null);
+  // Shared artifacts (CAN-8018): offered only where the host can read them,
+  // never for a Personal organization. The card itself is Owners and Admins.
   const artifactsHost = useSharedArtifactsHost();
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(
     null,
   );
+  /**
+   * `null` until the billing read resolves, and permanently `null` if it
+   * fails — NOT the optimistic default dressed up as an answer.
+   *
+   * Coverage stopped being a purely cosmetic "is this row editable" input when
+   * an uncovered scope started force-enabling: it now decides where the switch
+   * SITS and which scopes the enable-enforcement dialog must disclose. An
+   * unknown coverage rendered as full coverage is therefore a claim, and it is
+   * the claim most likely to be wrong in the under-reporting direction.
+   */
   const [coverage, setCoverage] = useState<EnforcementScopeCoverage | null>(
     null,
   );
+  /**
+   * Held apart from `error` on purpose. A failed plan read is a PERSISTENT
+   * condition, and both save paths clear `error` on entry — so sharing one slot
+   * means the first toggle silently erases a warning nothing has resolved.
+   */
   const [coverageError, setCoverageError] = useState<SettingsFailure | null>(
     null,
   );
 
+  /**
+   * Still fail OPEN for editability: the PATCH route rejects a change to an
+   * uncovered scope with a 403 either way, so a transient billing read must not
+   * lock an entitled admin out of controls they are paying for. What no longer
+   * fails silently is the DISCLOSURE — see `coverageError` and the dialog copy.
+   */
   const effectiveCoverage = coverage ?? FULL_ENFORCEMENT_COVERAGE;
 
+  /**
+   * Whether the billing read has finished, either way. Distinguishes the
+   * in-flight window from a failure, which `coverage === null` alone does not.
+   *
+   * Nothing that states a POSITION renders before this is true. Painting the
+   * optimistic fallback while the request is still running would flash a
+   * Business org's metadata row as an interactive off switch — "your org is not
+   * sharing usage metadata" — which is the precise claim this change exists to
+   * remove, and it would be wrong for as long as the request takes.
+   */
   const coverageResolved = coverage !== null || coverageError !== null;
+  // Bumped by Retry to read the plan again.
   const [coverageAttempt, setCoverageAttempt] = useState(0);
 
   const orgId = detail.id;
@@ -243,8 +312,19 @@ function EnforcedSettingsCard({
     artifactsHost.capabilities.view &&
     detail.isPersonal !== true;
   const enforcedSync = detail.enforcedSync ?? NO_ENFORCED_SYNC;
+  // ANY in-flight save freezes the whole card. A per-scope PATCH is a full
+  // four-scope replacement, so a second toggle started mid-flight would send the
+  // first scope's PRE-toggle value back and silently revert it. The public
+  // artifacts save is included too: each save spreads the render-time `detail`
+  // into `onDetailChange`, so two overlapping saves would revert each other.
   const saving = savingMaster || savingKey !== null || savingPublicArtifacts;
 
+  /**
+   * The configuration the SERVER last confirmed, which is what the next PATCH
+   * body is built from. Rebasing on the render-time `enforcedSync` instead would
+   * reintroduce the same lost update whenever a response lands before its
+   * `onDetailChange` has propagated back down as new props.
+   */
   const latestConfigRef = useRef<{
     enforceMemberDataSharing: boolean;
     enforcedSync: EnforcedSyncScopes;
@@ -266,9 +346,15 @@ function EnforcedSettingsCard({
           setCoverage(
             enforcementCoverageFromCapabilities(summary.capabilities),
           );
+          // The latest read wins: a failure kept from an earlier one (a
+          // desktop Settings page reads again each time it is shown) ends
+          // with it, and the dialog stops saying the plan is unknown.
           setCoverageError(null);
         }
       } catch (err) {
+        // Leaves `coverage` null — unknown, not "covered". Failing closed would
+        // just move the same wrong claim to a different tier, so the honest
+        // state is that we don't know, said out loud.
         if (!cancelled) setCoverageError(errorCopy.loadFailure(err));
       }
     })();
@@ -277,6 +363,7 @@ function EnforcedSettingsCard({
     };
   }, [client, orgId, errorCopy, coverageAttempt]);
 
+  /** Retry clears the error, so the card waits on the plan read again. */
   const retryCoverage = (): void => {
     setCoverageError(null);
     setCoverageAttempt((attempt) => attempt + 1);
@@ -302,12 +389,18 @@ function EnforcedSettingsCard({
       onDetailChange({
         ...detail,
         enforceMemberDataSharing: config.enforceMemberDataSharing,
+        // Adopt the scopes the server actually persisted rather than assuming
+        // they are unchanged. A switch-only PATCH deliberately does NOT
+        // materialize unset scopes, so they stay `null` here; echoing the
+        // response keeps the rows honest either way.
         enforcedSync: config.enforcedSync,
       });
     } catch (err) {
       reportError(err, 'update data sharing');
     } finally {
       setSavingMaster(false);
+      // Held open through the save so the confirm button carries the busy state;
+      // the error banner behind it is what reports a failure.
       setPendingConfirm(null);
     }
   };
@@ -368,6 +461,8 @@ function EnforcedSettingsCard({
   };
 
   const handleMasterChange = (next: boolean): void => {
+    // Turning enforcement ON overrides every member's own choice on their own
+    // machine, so it confirms. Turning it off only hands the choice back.
     if (next) {
       setPendingConfirm('enable-enforcement');
       return;
@@ -376,6 +471,10 @@ function EnforcedSettingsCard({
   };
 
   const handleScopeChange = (key: DataSharingScopeKey, next: boolean): void => {
+    // Usage metadata is the prerequisite scope: prohibiting it also silences
+    // every scope that depends on it. The other three are the intended privacy
+    // actions with a bounded, stated cost, and confirming those too would train
+    // admins to click straight through the one dialog that matters.
     if (key === DATA_SHARING_PREREQUISITE_SCOPE && !next) {
       setPendingConfirm('prohibit-metadata');
       return;
@@ -386,12 +485,30 @@ function EnforcedSettingsCard({
   const metadataProhibited =
     enforcedSync[DATA_SHARING_PREREQUISITE_SCOPE] === false;
 
+  // Scopes that turning enforcement ON would force-enable: uncovered, not
+  // already blocked, and only when the plan force-enables at all. Empty for an
+  // org whose plan covers everything, and for one that enforces nothing.
   const forcedScopes = DATA_SHARING_SCOPE_ORDER.filter(
     (key) =>
       !effectiveCoverage[key] &&
       isScopeRequired(enforcedSync[key], key, effectiveCoverage),
   ).map((key) => DATA_SHARING_SCOPE_LABELS[key].toLowerCase());
 
+  /**
+   * The disclosure the enable-enforcement dialog owes the admin.
+   *
+   * A FAILED read is its own branch rather than folding into "nothing forced".
+   * An unread plan produces an EMPTY forced list, so without this the dialog
+   * would quietly drop the sentence in exactly the case where the admin has the
+   * least idea what they are agreeing to — and the server will still
+   * force-enable on save.
+   *
+   * Keyed on `coverageError`, not on `coverage === null`, because `null` also
+   * covers the in-flight window — and telling an admin the plan couldn't be
+   * read while the request is still running is its own false statement. The
+   * checkbox is disabled until coverage resolves, so that window cannot reach
+   * this dialog at all.
+   */
   const forcedScopeDisclosure =
     coverageError !== null
       ? " We couldn't load these settings, so some categories may be turned on for everyone."
@@ -422,6 +539,7 @@ function EnforcedSettingsCard({
                 error={error?.copy}
                 details={error?.details}
               />
+              {/* Keep plan-read failures visible when a save clears its own error. */}
               <ErrorBanner
                 errorSource="enforced-settings-card-coverage"
                 className=""
@@ -438,6 +556,11 @@ function EnforcedSettingsCard({
               <ToggleSwitch
                 label="Enforce member data sharing policy"
                 checked={enforcing}
+                /*
+                 * Also held until coverage resolves, so the confirm dialog
+                 * can never be opened in the one state where it cannot say
+                 * which scopes turning this on would force on.
+                 */
                 disabled={saving || !coverageResolved}
                 dataTestId="enforce-member-data-sharing-checkbox"
                 onChange={handleMasterChange}
@@ -479,6 +602,7 @@ function EnforcedSettingsCard({
                 busy={saving}
                 onChange={(next) => void savePublicArtifacts(next)}
               />
+              {/* Scoped to the organization selected in settings. */}
               <OrganizationPublicArtifactsList
                 client={artifactsHost.client}
                 organizationId={orgId}
@@ -492,6 +616,14 @@ function EnforcedSettingsCard({
       {pendingConfirm === 'enable-enforcement' ? (
         <ConfirmDialog
           title="Enforce data sharing policy for all members?"
+          /*
+           * The second sentence is the disclosure this dialog owes the admin.
+           * Enabling enforcement does not only apply the policy they can see -
+           * on a plan that doesn't cover every category, the ones it doesn't
+           * cover turn ON for every member. Someone enabling this specifically
+           * to block transcripts would otherwise force-share usage metadata
+           * without ever being told.
+           */
           message={`Each member follows the data sharing policy defined by your organization. They can see the policy but not change it.${forcedScopeDisclosure}`}
           confirmLabel="Enforce"
           busyLabel="Saving…"

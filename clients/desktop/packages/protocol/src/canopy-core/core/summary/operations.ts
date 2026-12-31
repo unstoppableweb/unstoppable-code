@@ -47,6 +47,7 @@ export const CoreSummaryGetResultSchema = z
     revision: z.number().int().min(0),
     generatedAt: z.iso.datetime({ offset: true }).nullable(),
   })
+  // Results may gain additive fields, as the catalog page allows.
   .catchall(CanopyJsonValueSchema);
 
 export const CoreSummaryRegenerateParamsSchema = z.strictObject({
@@ -67,6 +68,7 @@ export const CoreSummaryOperationRefSchema = z
     runtimeDelegationId: z.string().max(512).nullable().optional(),
     parentOperationId: z.string().max(512).nullable().optional(),
   })
+  // Results may gain additive fields, as the catalog page allows.
   .catchall(CanopyJsonValueSchema);
 
 export const CoreSummaryErrorSchema = CanopyErrorPayloadSchema.extend({

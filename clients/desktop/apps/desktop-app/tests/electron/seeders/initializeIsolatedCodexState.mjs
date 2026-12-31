@@ -24,7 +24,9 @@ function getStagedCodexBinaryPath() {
   }
 }
 
+/** Initialize fresh fixture schemas before foreground/background clients race. */
 export function initializeIsolatedCodexState(userDataDir) {
+  // No thread or turn is started, and the real provider state is never used.
   const providerDir = path.join(userDataDir, 'provider-state', 'codex');
   mkdirSync(providerDir, { recursive: true });
   const binary = getStagedCodexBinaryPath();

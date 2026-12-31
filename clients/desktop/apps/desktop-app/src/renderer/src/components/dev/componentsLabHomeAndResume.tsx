@@ -74,6 +74,11 @@ function SignInLink(label: string): JSX.Element {
   );
 }
 
+/**
+ * Below-composer Home sections, the resume list rows and the guest model
+ * gate. Hover a section to reveal its ⋯ menu; Hide section and Show hidden
+ * sections are live.
+ */
 export function HomeAndResumeSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

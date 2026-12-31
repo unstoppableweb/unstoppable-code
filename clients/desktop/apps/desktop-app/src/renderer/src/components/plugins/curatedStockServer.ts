@@ -7,6 +7,7 @@ import {
   validateOAuthForm,
 } from '../pages/McpServersTab';
 
+/** Stable serialization: sorted keys, `undefined` members dropped. */
 function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
   if (value !== null && typeof value === 'object')
@@ -18,6 +19,7 @@ function stableJson(value: unknown): string {
   return JSON.stringify(value) ?? 'null';
 }
 
+/** The device server Add creates for a catalog entry. */
 export function stockCuratedServerData(
   entry: CuratedMcpServerEntry,
   options: { now?: string; configId?: string } = {},
@@ -71,6 +73,8 @@ function comparableUrl(url: unknown): unknown {
   }
 }
 
+// Identity, bookkeeping, and display text. Everything else, including any
+// field this list does not know, has to match the stock server.
 const IGNORED_DEFINITION_FIELDS = new Set([
   'id',
   'name',
@@ -114,6 +118,11 @@ function connectionProjection(server: McpServerDataView): string {
   });
 }
 
+/**
+ * Whether a device server is what Add would create for this entry, so the
+ * account connection can stand in for it without losing anything the user
+ * set up. Only identity, timestamps, and display text may differ.
+ */
 export function matchesStockCuratedServer(
   entry: CuratedMcpServerEntry,
   server: McpServerDataView,

@@ -25,6 +25,7 @@ import {
   type CoreHookRunSnapshot,
   type CoreHookRunTarget,
 } from '@canopy/protocol/canopy-core';
+import { inspectHookChatPluginDependencies } from '../lib/hook-chat-plugin-dependencies';
 import { validateId } from '../lib/validation';
 import { cancelHook } from '../services/hooks-service';
 import {
@@ -35,13 +36,27 @@ import {
   runHookInDaemon,
   stopHookInDaemon,
   stopWorktreeHooksInDaemon,
+  type DaemonHookRouteDependencies,
   type DaemonHookRunCallbacks,
 } from './daemon-hooks-route';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
 import { preserveRuntimeCauseError } from './runtime-cause-error';
 
+/*
+ * CAN-3166: Universal dispatcher adapter and compatibility projections for
+ * `core.initiatedWork.hookRun.*`. IPC handlers in `ipc/hooks.ts` project
+ * through `DesktopCanopyDispatcher`, whose handlers route every admitted
+ * caller to `core-daemon` via `daemon-hooks-route.ts` (R1 DEBT, CAN-9913).
+ * core-daemon is the only host that runs hooks and writes or reads their run
+ * logs (CAN-9909): runs, run lists and run history never fall back to
+ * Electron main.
+ */
+
 interface HookRunProjectionContext {
   readonly callbacks?: DaemonHookRunCallbacks;
+  readonly inProcessStop?: () => Promise<HookRunResponse | null>;
+  readonly inProcessInspect?: () => Promise<InspectHookChatPluginDependenciesResponse>;
+  readonly deps?: DaemonHookRouteDependencies;
   legacySnapshots?: HookRunSnapshot[];
 }
 
@@ -172,35 +187,46 @@ function callerWithGrants(
   };
 }
 
-export function createCoreInitiatedWorkHookRunAdapter(): CoreInitiatedWorkHookRunHandlers {
+/** `core.initiatedWork.hookRun.*` handlers mounted on the desktop universal dispatcher. */
+export function createCoreInitiatedWorkHookRunAdapter(
+  defaultDeps: DaemonHookRouteDependencies = {},
+): CoreInitiatedWorkHookRunHandlers {
   ensureDaemonHookRunBindings();
   return {
     queries: {
-      'core.initiatedWork.hookRun.list': async (params) => {
+      'core.initiatedWork.hookRun.list': async (params, context) => {
         const projection = projectionContext.getStore();
-        const snapshots = await loadWorktreeHookRunsInDaemon({
-          projectId: params.workspaceId,
-          worktreeId: params.worktreeId,
-          ...(params.maxLines !== undefined
-            ? { maxLines: params.maxLines }
-            : {}),
-        });
+        const snapshots = await loadWorktreeHookRunsInDaemon(
+          {
+            projectId: params.workspaceId,
+            worktreeId: params.worktreeId,
+            ...(params.maxLines !== undefined
+              ? { maxLines: params.maxLines }
+              : {}),
+          },
+          context.caller,
+          projection?.deps ?? defaultDeps,
+        );
         if (projection) projection.legacySnapshots = snapshots;
         return { runs: snapshots.map(toCoreHookRunSnapshot) };
       },
 
       'core.initiatedWork.hookRun.history': async (params) => {
-        const runs = await readHookRunHistoryInDaemon({
-          projectId: params.workspaceId,
-          worktreeId: params.worktreeId,
-          ...(params.runId !== undefined ? { runId: params.runId } : {}),
-          ...(params.operationId !== undefined
-            ? { operationId: params.operationId }
-            : {}),
-          ...(params.maxLines !== undefined
-            ? { maxLines: params.maxLines }
-            : {}),
-        });
+        const projection = projectionContext.getStore();
+        const runs = await readHookRunHistoryInDaemon(
+          {
+            projectId: params.workspaceId,
+            worktreeId: params.worktreeId,
+            ...(params.runId !== undefined ? { runId: params.runId } : {}),
+            ...(params.operationId !== undefined
+              ? { operationId: params.operationId }
+              : {}),
+            ...(params.maxLines !== undefined
+              ? { maxLines: params.maxLines }
+              : {}),
+          },
+          projection?.deps ?? defaultDeps,
+        );
         return {
           runs: runs.map((run) => ({
             ...toCoreHookRunSnapshot(run),
@@ -216,11 +242,26 @@ export function createCoreInitiatedWorkHookRunAdapter(): CoreInitiatedWorkHookRu
         };
       },
 
-      'core.initiatedWork.hookRun.inspectChatPluginDependencies': (params) =>
-        inspectHookChatPluginDependenciesInDaemon({
-          projectId: params.workspaceId,
-          worktreeId: params.worktreeId,
-        }),
+      'core.initiatedWork.hookRun.inspectChatPluginDependencies': async (
+        params,
+        context,
+      ) => {
+        const projection = projectionContext.getStore();
+        return inspectHookChatPluginDependenciesInDaemon(
+          {
+            projectId: params.workspaceId,
+            worktreeId: params.worktreeId,
+          },
+          context.caller,
+          projection?.inProcessInspect ??
+            ((): Promise<InspectHookChatPluginDependenciesResponse> =>
+              inspectHookChatPluginDependencies({
+                projectId: params.workspaceId,
+                worktreeId: params.worktreeId,
+              })),
+          projection?.deps ?? defaultDeps,
+        );
+      },
     },
 
     instructions: {
@@ -234,6 +275,7 @@ export function createCoreInitiatedWorkHookRunAdapter(): CoreInitiatedWorkHookRu
           request,
           context.caller,
           projection?.callbacks ?? {},
+          projection?.deps ?? defaultDeps,
         );
         return {
           runId: params.runId ?? null,
@@ -242,12 +284,16 @@ export function createCoreInitiatedWorkHookRunAdapter(): CoreInitiatedWorkHookRu
       },
 
       'core.initiatedWork.hookRun.stop': async (params, context) => {
+        const projection = projectionContext.getStore();
         if (params.hookKey === undefined) {
-          await stopWorktreeHooksInDaemon({
-            projectId: params.workspaceId,
-            worktreeId: params.worktreeId,
-            ...(params.repoId !== undefined ? { repoId: params.repoId } : {}),
-          });
+          await stopWorktreeHooksInDaemon(
+            {
+              projectId: params.workspaceId,
+              worktreeId: params.worktreeId,
+              ...(params.repoId !== undefined ? { repoId: params.repoId } : {}),
+            },
+            projection?.deps ?? defaultDeps,
+          );
           return { result: null };
         }
         const request: HookStopRequest = {
@@ -255,8 +301,12 @@ export function createCoreInitiatedWorkHookRunAdapter(): CoreInitiatedWorkHookRu
           worktreeId: params.worktreeId,
           hookKey: params.hookKey,
         };
-        const result = await stopHookInDaemon(request, context.caller, () =>
-          cancelHook(request),
+        const result = await stopHookInDaemon(
+          request,
+          context.caller,
+          projection?.inProcessStop ??
+            ((): Promise<HookRunResponse | null> => cancelHook(request)),
+          projection?.deps ?? defaultDeps,
         );
         return { result };
       },
@@ -276,15 +326,18 @@ export type HookRunDispatcher = Pick<
   'query' | 'instruction'
 >;
 
+/** `hook:run` compatibility projection through `core.initiatedWork.hookRun.start`. */
 export async function runHookThroughCore(
   dispatcher: HookRunDispatcher,
   caller: CanopyCallerDescriptor,
   request: HookRunRequest,
   callbacks: DaemonHookRunCallbacks,
+  deps?: DaemonHookRouteDependencies,
 ): Promise<HookRunResponse> {
   const target = toCoreHookRunTarget(request);
   const projection: HookRunProjectionContext = {
     callbacks,
+    ...(deps ? { deps } : {}),
   };
   const idempotencyKey = randomUUID();
   const answer = await projectionContext.run(projection, () =>
@@ -309,40 +362,53 @@ export async function runHookThroughCore(
   return answer.result;
 }
 
+/** `hook:stop` compatibility projection through `core.initiatedWork.hookRun.stop`. */
 export async function stopHookThroughCore(
   dispatcher: HookRunDispatcher,
   caller: CanopyCallerDescriptor,
   request: HookStopRequest,
+  inProcess: () => Promise<HookRunResponse | null>,
+  deps?: DaemonHookRouteDependencies,
 ): Promise<HookRunResponse | null> {
   validateId(request.projectId, 'projectId');
   validateId(request.worktreeId, 'worktreeId');
+  const projection: HookRunProjectionContext = {
+    inProcessStop: inProcess,
+    ...(deps ? { deps } : {}),
+  };
   const idempotencyKey = randomUUID();
-  const answer = await preserveRuntimeCauseError(
-    dispatcher.instruction(
-      'core.initiatedWork.hookRun.stop',
-      {
-        workspaceId: request.projectId,
-        worktreeId: request.worktreeId,
-        hookKey: request.hookKey,
-        _meta: { idempotencyKey },
-      },
-      {
-        caller: callerWithGrants(caller, [CORE_HOOK_RUN_GRANTS.execute]),
-        metadata: { idempotencyKey },
-      },
+  const answer = await projectionContext.run(projection, () =>
+    preserveRuntimeCauseError(
+      dispatcher.instruction(
+        'core.initiatedWork.hookRun.stop',
+        {
+          workspaceId: request.projectId,
+          worktreeId: request.worktreeId,
+          hookKey: request.hookKey,
+          _meta: { idempotencyKey },
+        },
+        {
+          caller: callerWithGrants(caller, [CORE_HOOK_RUN_GRANTS.execute]),
+          metadata: { idempotencyKey },
+        },
+      ),
     ),
   );
   return answer.result;
 }
 
+/** `hook:load-worktree-runs` compatibility projection through `core.initiatedWork.hookRun.list`. */
 export async function loadWorktreeHookRunsThroughCore(
   dispatcher: HookRunDispatcher,
   caller: CanopyCallerDescriptor,
   request: LoadWorktreeHookRunsRequest,
+  deps?: DaemonHookRouteDependencies,
 ): Promise<HookRunSnapshot[]> {
   validateId(request.projectId, 'projectId');
   validateId(request.worktreeId, 'worktreeId');
-  const projection: HookRunProjectionContext = {};
+  const projection: HookRunProjectionContext = {
+    ...(deps ? { deps } : {}),
+  };
   await projectionContext.run(projection, () =>
     preserveRuntimeCauseError(
       dispatcher.query(
@@ -363,23 +429,32 @@ export async function loadWorktreeHookRunsThroughCore(
   return projection.legacySnapshots ?? [];
 }
 
+/** `hook:chat-plugin-dependencies-inspect` compatibility projection through `core.initiatedWork.hookRun.inspectChatPluginDependencies`. */
 export async function inspectHookChatPluginDependenciesThroughCore(
   dispatcher: HookRunDispatcher,
   caller: CanopyCallerDescriptor,
   request: InspectHookChatPluginDependenciesRequest,
+  inProcess: () => Promise<InspectHookChatPluginDependenciesResponse>,
+  deps?: DaemonHookRouteDependencies,
 ): Promise<InspectHookChatPluginDependenciesResponse> {
   validateId(request.projectId, 'projectId');
   validateId(request.worktreeId, 'worktreeId');
-  return preserveRuntimeCauseError(
-    dispatcher.query(
-      'core.initiatedWork.hookRun.inspectChatPluginDependencies',
-      {
-        workspaceId: request.projectId,
-        worktreeId: request.worktreeId,
-      },
-      {
-        caller: callerWithGrants(caller, [CORE_HOOK_RUN_GRANTS.read]),
-      },
+  const projection: HookRunProjectionContext = {
+    inProcessInspect: inProcess,
+    ...(deps ? { deps } : {}),
+  };
+  return projectionContext.run(projection, () =>
+    preserveRuntimeCauseError(
+      dispatcher.query(
+        'core.initiatedWork.hookRun.inspectChatPluginDependencies',
+        {
+          workspaceId: request.projectId,
+          worktreeId: request.worktreeId,
+        },
+        {
+          caller: callerWithGrants(caller, [CORE_HOOK_RUN_GRANTS.read]),
+        },
+      ),
     ),
   );
 }

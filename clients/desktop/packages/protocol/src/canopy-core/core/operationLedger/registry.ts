@@ -71,6 +71,11 @@ import {
   CoreOperationLedgerWithdrawCancelIntentResultSchema,
 } from './schemas';
 
+/**
+ * Held only by the ledger owner's caller: the proven owner connection where
+ * the daemon holds the ledger. Owner proof alone grants it, an interim
+ * exception until E1 (CAN-4729) designates trusted connections.
+ */
 export const OPERATION_LEDGER_GRANTS = {
   owner: 'core.operationLedger.owner',
 } as const;
@@ -79,6 +84,7 @@ export const OPERATION_LEDGER_OWNER_GRANTS = [
   OPERATION_LEDGER_GRANTS.owner,
 ] as const;
 
+/** The ledger refusals, as `OperationLedgerRefusedError` names them. */
 export const OPERATION_LEDGER_REFUSALS = [
   'not-found',
   'key-reused',
@@ -103,6 +109,10 @@ export const OPERATION_LEDGER_FAILURES = [
 ] as const;
 export type OperationLedgerFailure = (typeof OPERATION_LEDGER_FAILURES)[number];
 
+/**
+ * A refusal changed nothing; `details.refusal` names it, so the owner
+ * raises the same refusal the in-process ledger would.
+ */
 export const OperationLedgerErrorDetailsSchema = z.strictObject({
   refusal: z.enum(OPERATION_LEDGER_REFUSALS),
   operationId: z.string().min(1).max(512).optional(),
@@ -133,6 +143,11 @@ export const OperationLedgerErrorSchema = CanopyErrorPayloadSchema.extend({
   retry: CanopyQueryRetryDirectiveSchema,
 });
 
+/**
+ * The ledger's internal reads (CAN-6986 L3). Owner only: no interface
+ * profile installs them, and only the ledger owner's caller holds the
+ * grant.
+ */
 export const CORE_OPERATION_LEDGER_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.operationLedger.get': defineCanopyQuery({
@@ -225,6 +240,10 @@ export const CORE_OPERATION_LEDGER_QUERY_DEFINITIONS =
     }),
   });
 
+/**
+ * The ledger's internal writes (CAN-6986 L3), each one `OperationService`
+ * method. Owner only, as the reads are.
+ */
 export const CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.operationLedger.registerDomains': defineCanopyInstruction({
@@ -431,6 +450,11 @@ export const CoreOperationLedgerEventsEndSchema = CanopyStreamEndSchema.extend({
   error: OperationLedgerErrorSchema.nullable(),
 });
 
+/**
+ * The ledger's durable events for its owner (CAN-6986 L3), at the ledger's
+ * own cursors. Owner only, as the reads are; clients observe operations
+ * through `core.operation.events`.
+ */
 export const CORE_OPERATION_LEDGER_STREAM_DEFINITIONS =
   defineCanopyStreamRegistry('core', {
     'core.operationLedger.events': defineCanopyStream({

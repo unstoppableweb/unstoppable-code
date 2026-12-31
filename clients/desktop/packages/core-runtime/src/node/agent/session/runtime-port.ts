@@ -1,3 +1,13 @@
+/*
+ * Session runtime port (CAN-9909, Lane 3 PR 3).
+ *
+ * The session core implementation lives in
+ * `@canopy/desktop-shared/node/agent/session/*`, and only the composing host
+ * (`canopy-runtime/desktop-runtime.ts` on Electron main, or the core daemon's
+ * agent host) loads it at runtime and installs it here. Every other Electron
+ * main module reaches the session core through this core-runtime port, keeping
+ * the implementation-imports baseline shrinking toward empty.
+ */
 import type { ChildToolLiveness } from '@canopy/agent-transcript';
 import type { AssistantMode } from '@canopy/agent-transcript/chat-state/assistant-mode';
 import type { AgentModelConfig } from '@canopy/protocol/agent-model-config';
@@ -14,7 +24,6 @@ import type {
   ChatTurnFrame,
   ChatTurnFrameIngestResult,
 } from '../../chat/host/turn-frames';
-import { hasExternalChatWork } from '../session-events/external-chat-work';
 import {
   createSingleHostSlot,
   type SessionChatDispatchParkedOutcome,
@@ -80,6 +89,7 @@ export interface ProviderContractGuardScope {
 }
 
 export interface AgentSessionRuntimePort {
+  // session-manager
   readonly subscribeChatSessionActivity: (
     listener: ChatSessionActivityListener,
   ) => () => void;
@@ -92,11 +102,6 @@ export interface AgentSessionRuntimePort {
     projectId: string,
     worktreeId: string,
   ) => boolean;
-  readonly getChatSessionLiveness: (
-    projectId: string,
-    worktreeId: string,
-    chatId: string,
-  ) => { foreground: boolean; background: boolean };
   readonly getChatTurnConcurrencySnapshot: () => ChatTurnConcurrencySnapshot;
   readonly hasActiveChatTurnsForProject: (projectId: string) => boolean;
   readonly hasActiveChatTurnsForWorktree: (
@@ -161,11 +166,6 @@ export interface AgentSessionRuntimePort {
     worktreeId: string,
     chatId: string,
   ) => boolean;
-  readonly isSessionNativeLogin: (
-    projectId: string,
-    worktreeId: string,
-    chatId: string,
-  ) => boolean;
   readonly getActiveChatIds: (
     projectId: string,
     worktreeId: string,
@@ -175,21 +175,6 @@ export interface AgentSessionRuntimePort {
     worktreeId: string,
   ) => ChatActiveSessionInfo[];
   readonly getAllActiveSessionInfos: () => ChatActiveSessionInfo[];
-  readonly hasLiveChatProviderSession: (
-    projectId: string,
-    worktreeId: string,
-    chatId: string,
-  ) => boolean;
-  readonly getUnsettledChatSessions: (
-    projectId: string,
-  ) => { worktreeId: string; chatId: string; starting: boolean }[];
-  readonly forceEndSessionTeardowns: (
-    projectId: string,
-    worktreeId: string,
-    chatId: string,
-    endProcesses: (sessionInstanceId: string) => Promise<void>,
-    settleMs: number,
-  ) => Promise<boolean>;
   readonly refreshCodexSessionsAfterMcpOAuth: (input: {
     serverId: string;
     configId: string;
@@ -201,8 +186,6 @@ export interface AgentSessionRuntimePort {
     options?: {
       suppressObservabilityInterrupt?: boolean;
       retainDelegations?: boolean;
-      closesChat?: boolean;
-      isStillMeant?: () => boolean;
     },
   ) => Promise<void>;
   readonly destroyWorktreeSessions: (
@@ -214,7 +197,7 @@ export interface AgentSessionRuntimePort {
   }) => Promise<void>;
   readonly suppressCodexAuthenticationRecovery: (
     target: AgentChatTarget,
-  ) => Promise<boolean>;
+  ) => void;
   readonly getCodexAuthenticationActiveWorkCount: () => number;
   readonly pauseCodexSessionsForAuthentication: (attemptId: string) => {
     paused: Promise<number>;
@@ -386,6 +369,7 @@ export interface AgentSessionRuntimePort {
     data: unknown,
   ) => void;
 
+  // session-event-router
   readonly getTurnRootAcceptance: (
     data: unknown,
   ) => ChatTurnRootAcceptance | undefined;
@@ -420,11 +404,13 @@ export interface AgentSessionRuntimePort {
     target: AgentChatTarget,
   ) => RoutedSessionPressureSnapshot;
 
+  // typed-steer-turn-model-config
   readonly captureTypedSteerTurnModelConfig: (
     session: AgentSession,
     turnId: string,
     modelConfig: ResolvedAgentModelConfig,
     request?: ChatSendMessageRequest,
+    /** The dispatching host's own checks a follow-up must still pass. */
     admitsFollowUp?: (followUp: ChatSendMessageRequest) => Promise<boolean>,
   ) => void;
   readonly typedSteerMatchesTurn: (
@@ -436,10 +422,12 @@ export interface AgentSessionRuntimePort {
     { target: SteeringTarget; stillMatches: () => boolean } | undefined
   >;
 
+  // child-tools-settlement
   readonly startChildToolsSettlement: (
     injectedDependencies?: Partial<ChildToolsSettlementDependencies>,
   ) => ChildToolsSettlementHandle;
 
+  // utils
   readonly generateChatSummary: (
     userMessage: string,
     options?: {
@@ -521,18 +509,16 @@ function sub<A extends readonly unknown[]>(
   };
 }
 
+// --- Thin forwarding exports bound to the configured AgentSessionRuntimePort ---
+
 export const subscribeChatSessionActivity: AgentSessionRuntimePort['subscribeChatSessionActivity'] =
   /* @__PURE__ */ sub((r) => r.subscribeChatSessionActivity);
 export const subscribeLiveBackgroundTasks: AgentSessionRuntimePort['subscribeLiveBackgroundTasks'] =
   /* @__PURE__ */ sub((r) => r.subscribeLiveBackgroundTasks);
 export const hasActiveChatTurns: AgentSessionRuntimePort['hasActiveChatTurns'] =
   /* @__PURE__ */ fwd((r) => r.hasActiveChatTurns);
-const hasOwnChatWork: AgentSessionRuntimePort['hasActiveChatWork'] =
-  /* @__PURE__ */ fwd((r) => r.hasActiveChatWork);
 export const hasActiveChatWork: AgentSessionRuntimePort['hasActiveChatWork'] =
-  () => hasOwnChatWork() || hasExternalChatWork();
-export const getChatSessionLiveness: AgentSessionRuntimePort['getChatSessionLiveness'] =
-  /* @__PURE__ */ fwd((r) => r.getChatSessionLiveness);
+  /* @__PURE__ */ fwd((r) => r.hasActiveChatWork);
 export const getChatTurnConcurrencySnapshot: AgentSessionRuntimePort['getChatTurnConcurrencySnapshot'] =
   /* @__PURE__ */ fwd((r) => r.getChatTurnConcurrencySnapshot);
 export const hasActiveChatTurnsForWorktree: AgentSessionRuntimePort['hasActiveChatTurnsForWorktree'] =
@@ -561,20 +547,12 @@ export const getSessionAiCreditsRoutedState: AgentSessionRuntimePort['getSession
   /* @__PURE__ */ fwd((r) => r.getSessionAiCreditsRoutedState);
 export const isSessionAccountProxyRouted: AgentSessionRuntimePort['isSessionAccountProxyRouted'] =
   /* @__PURE__ */ fwd((r) => r.isSessionAccountProxyRouted);
-export const isSessionNativeLogin: AgentSessionRuntimePort['isSessionNativeLogin'] =
-  /* @__PURE__ */ fwd((r) => r.isSessionNativeLogin);
 export const getActiveChatIds: AgentSessionRuntimePort['getActiveChatIds'] =
   /* @__PURE__ */ fwd((r) => r.getActiveChatIds);
 export const getActiveSessionInfos: AgentSessionRuntimePort['getActiveSessionInfos'] =
   /* @__PURE__ */ fwd((r) => r.getActiveSessionInfos);
 export const getAllActiveSessionInfos: AgentSessionRuntimePort['getAllActiveSessionInfos'] =
   /* @__PURE__ */ fwd((r) => r.getAllActiveSessionInfos);
-export const hasLiveChatProviderSession: AgentSessionRuntimePort['hasLiveChatProviderSession'] =
-  /* @__PURE__ */ fwd((r) => r.hasLiveChatProviderSession);
-export const getUnsettledChatSessions: AgentSessionRuntimePort['getUnsettledChatSessions'] =
-  /* @__PURE__ */ fwd((r) => r.getUnsettledChatSessions);
-export const forceEndSessionTeardowns: AgentSessionRuntimePort['forceEndSessionTeardowns'] =
-  /* @__PURE__ */ fwd((r) => r.forceEndSessionTeardowns);
 export const refreshCodexSessionsAfterMcpOAuth: AgentSessionRuntimePort['refreshCodexSessionsAfterMcpOAuth'] =
   /* @__PURE__ */ fwd((r) => r.refreshCodexSessionsAfterMcpOAuth);
 export const destroySession: AgentSessionRuntimePort['destroySession'] =

@@ -7,6 +7,20 @@ import type {
   WorkerCodeGraphBuildQueueUpdateParams,
 } from '@canopy/protocol/canopy-core';
 
+/*
+ * The daemon's queue stream for Electron main's generation queue (CAN-5628).
+ * It rides the code-graph session Electron main already holds and never
+ * opens, leases or starts one, so it never keeps a daemon alive (CAN-5690's
+ * rule); the queue read opens the session (CAN-9905). While it is live it follows
+ * `worker.codeGraph.buildQueue.events` on its connection. A daemon that does
+ * not serve the stream (an older build) refuses it, and that connection is
+ * not asked again. A stream that ended (the daemon stops a lease's streams
+ * when the lease ends) is not reopened on that connection until a lease is
+ * next active, when `reattach()` runs (CAN-9281). With no stream the queue
+ * read asks the daemon on the session instead.
+ */
+
+/** The stream and queue controls the source uses, on a daemon session's connection. */
 interface QueueClient {
   readonly signal: AbortSignal;
   openStream(
@@ -31,20 +45,29 @@ export interface DaemonCodeGraphQueueSession {
   readonly lease: { readonly state: string };
 }
 export interface DaemonCodeGraphQueueSource {
+  /** Notes a live session; never opens one. */
   observe(session: DaemonCodeGraphQueueSession): void;
+  /** The daemon's last queue while its stream is open, otherwise null. */
   current(): WorkerCodeGraphBuildQueue | null;
+  /** The attached connection, for reorder and cancel; null while detached. */
   client(): QueueClient | null;
+  /** Takes a queue an instruction answered with, ahead of the stream. */
   note(queue: WorkerCodeGraphBuildQueue): void;
   subscribe(listener: () => void): () => void;
+  /** Opens again once a lease is active: forgets ended streams, then ensures. */
   reattach(): void;
+  /** Calls `reattach()` on each lease activation until `close()`; once only. */
   followLeases(subscribe: (listener: () => void) => () => void): void;
+  /** Stops following leases first, then detaches for good. */
   close(): void;
 }
 
 export function createDaemonCodeGraphQueueSource(): DaemonCodeGraphQueueSource {
   const sessions = new Set<DaemonCodeGraphQueueSession>();
   const listeners = new Set<() => void>();
+  // Connections whose daemon refused the stream, for the connection's life.
   const refused = new WeakSet<QueueClient>();
+  // Connections whose stream ended, until a lease is next active.
   let ended = new WeakSet<QueueClient>();
   let attached: { client: QueueClient; close(): void } | null = null;
   let opening: QueueClient | null = null;
@@ -56,7 +79,9 @@ export function createDaemonCodeGraphQueueSource(): DaemonCodeGraphQueueSource {
     for (const listener of Array.from(listeners)) {
       try {
         listener();
-      } catch {}
+      } catch {
+        // A failing listener never stops delivery to the others.
+      }
     }
   };
 
@@ -66,6 +91,7 @@ export function createDaemonCodeGraphQueueSource(): DaemonCodeGraphQueueSource {
     notify();
   };
 
+  /** The session's live connection, or null; forgets an ended session. */
   const liveClient = (
     session: DaemonCodeGraphQueueSession,
   ): QueueClient | null => {
@@ -108,6 +134,7 @@ export function createDaemonCodeGraphQueueSource(): DaemonCodeGraphQueueSource {
             if (!closed) ensure();
             return;
           }
+          // A dropped connection ends the stream without an end frame.
           const lost = (): void => detach(client);
           client.signal.addEventListener('abort', lost, { once: true });
           let unsubscribe = (): void => undefined;
@@ -119,6 +146,8 @@ export function createDaemonCodeGraphQueueSource(): DaemonCodeGraphQueueSource {
               handle.close();
             },
           };
+          // A new connection may be a restarted daemon whose revisions
+          // start again, so its first queue replaces whatever came before.
           queue = null;
           unsubscribe = handle.onFrame((frame) => {
             if (attached?.client !== client) return;
@@ -197,6 +226,7 @@ export function createDaemonCodeGraphQueueSource(): DaemonCodeGraphQueueSource {
 
 let source: DaemonCodeGraphQueueSource | undefined;
 
+/** Electron main's one source. */
 export function getDaemonCodeGraphQueue(): DaemonCodeGraphQueueSource {
   source ??= createDaemonCodeGraphQueueSource();
   return source;

@@ -4,6 +4,11 @@ import { CanopyOperationError } from '../../../../runtime/errors';
 
 const DEFAULT_MAX_KEYS = 4096;
 
+/**
+ * The sha256 of an operation and its canonical params, `_meta` excluded
+ * (CAN-4110 D8). The operation keeps same-shaped commands, such as a queue
+ * entry cancel and force, from sharing a fingerprint.
+ */
 export function chatCommandFingerprint(
   operation: string,
   params: unknown,
@@ -21,14 +26,26 @@ export function chatCommandFingerprint(
 
 interface KeyBinding {
   fingerprint: string;
+  /** Claims that have not released; a successful attempt never releases. */
   holders: number;
 }
 
+/**
+ * Binds each chat command key (scope and command id) to the operation and
+ * params it was first dispatched with, for the process lifetime. Bounded;
+ * oldest evicted.
+ */
 export class ChatCommandKeyFingerprints {
   private readonly bindings = new Map<string, KeyBinding>();
 
   public constructor(private readonly max = DEFAULT_MAX_KEYS) {}
 
+  /**
+   * Records the key's operation and params, or throws `conflict` when the key
+   * already holds others. Returns a release the caller runs when the attempt
+   * throws; the key is unbound once every attempt holding it has released, so
+   * a failed attempt never unbinds one that succeeded or is still running.
+   */
   public claim(
     scope: { projectId: string; worktreeId: string },
     commandId: string,

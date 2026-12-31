@@ -7,6 +7,7 @@ import { observeStoragePathSync } from './storage-path-observation';
 import { hostOperatingSystem } from './host-platform';
 import { flushDirectory } from './directory-flush';
 import type { W5ProcessFileLock } from '@canopy/core-runtime/node/w5/commit-log/apply';
+/** Shared with legacy cohort admission; no brand, app or host-registration imports. */
 export async function ensureW5PrivateRuntimeDirectory(
   path: string,
 ): Promise<void> {
@@ -25,6 +26,8 @@ export async function ensureW5PrivateRuntimeDirectory(
       Object.assign(error, { reason: 'runtime-unavailable' });
       throw error;
     }
+    // Windows inherits the canonical data root's user ACL. Reparse directory
+    // aliases refuse above; POSIX additionally enforces owner and mode.
     if (os !== 'win32' && (stat.mode & 0o077) !== 0) await chmod(path, 0o700);
   } catch (underlying) {
     const error = new Error(
@@ -54,9 +57,18 @@ function sqliteBusy(error: unknown): boolean {
 
 function identity(path: string): string {
   const os = hostOperatingSystem();
+  // Conservative on case-sensitive macOS volumes: extra exclusion is safe.
   return os === 'win32' || os === 'darwin' ? path.toLowerCase() : path;
 }
 
+/**
+ * Local filesystems with SQLite byte-range locking only (POSIX and Windows).
+ * The permanent database inode is NEVER renamed or removed. BEGIN EXCLUSIVE
+ * belongs to this connection; close/crash releases it through the OS. No PID,
+ * age, heartbeat or stale-owner inference, and no inherited async reentrancy.
+ * Callers must not recursively acquire these locks or delete runtime/locks
+ * while a participating host lives. Other users cannot replace private files.
+ */
 export async function withW5ProcessFileLocks<T>(
   paths: readonly string[],
   options: { dataRoot: string; timeoutMs?: number },
@@ -87,6 +99,9 @@ export async function withW5ProcessFileLocks<T>(
         directory,
         `${createHash('sha256').update(key).digest('hex')}.sqlite`,
       );
+      // Private parents prevent replacement by other users. Validate existing
+      // files without opening a raw descriptor: closing one would release any
+      // active POSIX SQLite locks held by this process, including other threads.
       const stat = await lstat(lockPath).catch((error: unknown) => {
         if (code(error) !== 'ENOENT') throw error;
         return undefined;
@@ -111,10 +126,12 @@ export async function withW5ProcessFileLocks<T>(
     }
     return await work();
   } finally {
+    // A connection that failed acquisition is also closed. Never unlink files.
     for (const db of held.reverse()) db.close();
   }
 }
 
+/** One acquisition layer at the worker that actually decides and applies. */
 export function worktreeListProcessLock(dataRoot: string): W5ProcessFileLock {
   return async (paths, work) => {
     const root = observeStoragePathSync(resolve(dataRoot)).canonicalPath;
@@ -142,6 +159,12 @@ export class W5DesktopDeleteAdmissionError extends Error {
   }
 }
 
+/**
+ * W6h3's chosen admission mechanism, not an A20 policy approval. Rollback
+ * journal SHARED readers are desktop presence; EXCLUSIVE is one whole delete.
+ * Never use WAL, rename this inode, or infer safety from a released lock:
+ * the commit log's durable reservation bridges process death and live children.
+ */
 export interface W5DesktopDeleteGate {
   close(): void;
   protectReservation(id: string): void;
@@ -161,6 +184,7 @@ async function initializeDesktopDeleteGate(
         throw new Error('Unsafe admission journal mode');
       db.exec('PRAGMA synchronous = FULL');
       if (db.prepare('PRAGMA user_version').get()?.user_version === 0) {
+        // Only initialize virgin evidence, rechecked under first-opener exclusion.
         db.exec('BEGIN EXCLUSIVE');
         if (
           db.prepare('PRAGMA user_version').get()?.user_version === 0 &&
@@ -182,6 +206,7 @@ async function initializeDesktopDeleteGate(
       const remaining = deadline - performance.now();
       if (kind !== 'desktop' || !sqliteBusy(error) || remaining <= 0)
         throw error;
+      // A rival initializer can block even PRAGMA reads, then hold lifetime SHARED.
       await delay(Math.min(25, remaining));
     }
   }
@@ -213,6 +238,8 @@ export async function acquireW5DesktopDeleteGate(
         await flushDirectory(parent);
     if (kind === 'delete') db.exec('PRAGMA locking_mode = EXCLUSIVE');
     db.exec(kind === 'delete' ? 'BEGIN EXCLUSIVE' : 'BEGIN');
+    // Unlike the exclusively held canonical log, this latch is readable at
+    // startup after owner death. It references the log, never replaces it.
     if (db.prepare('SELECT reservation_id FROM deletion_hold').get())
       throw new W5DesktopDeleteAdmissionError(
         'An interrupted CLI deletion needs manual recovery. Keep the existing files, commit log and idempotency key. Do not rerun deletion or start the desktop until recovery is complete.',
@@ -220,6 +247,7 @@ export async function acquireW5DesktopDeleteGate(
     const change = (id: string, finish: boolean): void => {
       if (kind !== 'delete' || !id)
         throw new Error('Invalid deletion admission');
+      // EXCLUSIVE locking mode retains exclusion across these durable commits.
       if (!db.isTransaction) db.exec('BEGIN EXCLUSIVE');
       if (finish) {
         const result = db
@@ -243,7 +271,7 @@ export async function acquireW5DesktopDeleteGate(
       throw new W5DesktopDeleteAdmissionError(
         kind === 'delete'
           ? 'A desktop app or another worktree operation is using this data folder. Delete the worktree in the desktop app, or quit it and try again. Nothing was deleted.'
-          : 'A worktree in this data folder is still being created or removed. Wait for it to finish, then open the app again.',
+          : 'A CLI worktree deletion is using this data folder. Wait for it to finish before starting the app.',
       );
     throw error;
   }

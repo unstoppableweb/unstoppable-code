@@ -15,13 +15,16 @@ import { BotApprovalRowLine } from './BotApprovalRowLine';
 import { useBotApprovalRowsEnabled } from './bot-approval-rows';
 
 interface MessageScan {
+  /** Each tool call's name, by call id. */
   readonly calls: readonly (readonly [toolUseId: string, toolName: string])[];
+  /** Each refusal result's approval id, by call id, in order. */
   readonly refusals: readonly (readonly [
     toolUseId: string,
     approvalId: string,
   ])[];
 }
 
+// One scan per message object: a streamed delta replaces only its message.
 const scans = new WeakMap<ChatMessage, MessageScan>();
 
 function scanMessage(message: ChatMessage): MessageScan {
@@ -42,6 +45,10 @@ function scanMessage(message: ChatMessage): MessageScan {
   return scan;
 }
 
+/**
+ * U10: the first loaded tool call each row sits on, in transcript order: a
+ * refusal result of a call to one of Canopy's own tools.
+ */
 function chatAnchors(
   messages: readonly ChatMessage[],
 ): ReadonlyMap<string, string> {
@@ -63,6 +70,13 @@ function chatAnchors(
 
 const STRIP_LABEL = 'Waiting for you';
 
+/**
+ * Bot modes S7b (CAN-10159): keeps a Bot chat's "Waiting for you" rows read
+ * while the chat is shown, and draws, at the end of the chat, the rows with
+ * no tool call among the loaded messages to sit on (U10): waiting rows, and
+ * rows answered in this window until the chat closes. Nothing shows unless
+ * Labs Bots and Bot modes are on and the chat is this computer's (U11).
+ */
 export const BotApprovalWaitingStrip = memo(function BotApprovalWaitingStrip({
   chat,
   messages,

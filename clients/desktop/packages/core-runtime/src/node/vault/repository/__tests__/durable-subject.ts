@@ -7,6 +7,14 @@ import { openVaultReadRepository } from '../read-repository';
 import type { VaultStore, VaultStoreFaults } from '../store';
 import { storeFolder, storeFixtureClock } from './store-fixtures';
 
+/*
+ * The V0 conformance subject on the durable store: a new vault through the
+ * production init path, a real SQLite file and the fake key-slot backend. A
+ * held commit settles at the put or delete hold point, and its outcome becomes
+ * a store fault on that write alone: `unavailable` fails it before it writes,
+ * and `outcome_unknown` fails its sync, after the commit when applied.
+ */
+
 interface Gate {
   readonly settled: Promise<VaultTestCommit>;
   release(outcome: VaultTestCommit): void;
@@ -20,6 +28,7 @@ function gate(): Gate {
   return { settled, release };
 }
 
+/** Delegates to `store`; each commit runs under the outcome its hold settled. */
 function routedStore(
   store: VaultStore,
   outcomes: Map<number, VaultTestCommit>,
@@ -87,6 +96,7 @@ export async function createDurableVaultSubject(): Promise<VaultRepositoryTestSu
     throw new Error(`Store did not open: ${opened.step}`);
   const outcomes = new Map<number, VaultTestCommit>();
   let next: Gate | null = null;
+  // Holds the next accepted write, then routes its outcome to its own commit.
   const hold = (sequence: number): Promise<void> => {
     const held = next;
     next = null;
@@ -105,6 +115,7 @@ export async function createDurableVaultSubject(): Promise<VaultRepositoryTestSu
     signal: new AbortController().signal,
     holdPut: hold,
     holdDelete: hold,
+    // The store's own clock: retention is measured from its commit times.
     clock: storeFixtureClock,
   });
   if (vault.kind !== 'opened')
@@ -118,6 +129,7 @@ export async function createDurableVaultSubject(): Promise<VaultRepositoryTestSu
       next = held;
       return { release: (outcome) => held.release(outcome) };
     },
+    // Reconciles every entry; the kit names the one it expects to change.
     reconcile: () => vault.vault.reconcile(),
     dispose(): Promise<void> {
       vault.vault.dispose();

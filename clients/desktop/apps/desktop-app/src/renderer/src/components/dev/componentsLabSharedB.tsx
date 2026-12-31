@@ -36,6 +36,7 @@ import {
 
 const noop = (): void => undefined;
 
+/** Presses the first button inside once on mount, so a busy or failed state shows without a pointer. */
 function PressOnMount({
   children,
 }: {
@@ -59,6 +60,10 @@ function delay(ms: number): Promise<void> {
     setTimeout(resolve, ms);
   });
 }
+
+// ---------------------------------------------------------------------------
+// Background work cap notice
+// ---------------------------------------------------------------------------
 
 const NOW_MS = 1_760_000_000_000;
 
@@ -123,6 +128,10 @@ export function BackgroundWorkCapSheet(): JSX.Element {
     </SpecimenPanel>
   );
 }
+
+// ---------------------------------------------------------------------------
+// Billing history table
+// ---------------------------------------------------------------------------
 
 const CHARGES: BillingHistoryCharge[] = [
   {
@@ -229,6 +238,10 @@ export function BillingHistorySheet(): JSX.Element {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Bubble copy badge
+// ---------------------------------------------------------------------------
+
 export function BubbleCopySheet(): JSX.Element {
   return (
     <SpecimenPanel title="BubbleCopyBadge">
@@ -257,6 +270,10 @@ export function BubbleCopySheet(): JSX.Element {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Catching up notice
+// ---------------------------------------------------------------------------
+
 export function CatchingUpSheet(): JSX.Element {
   return (
     <SpecimenPanel title="CatchingUpNotice">
@@ -279,6 +296,10 @@ export function CatchingUpSheet(): JSX.Element {
     </SpecimenPanel>
   );
 }
+
+// ---------------------------------------------------------------------------
+// Chat detail control
+// ---------------------------------------------------------------------------
 
 function ChatDetailPicker({
   initial,
@@ -306,6 +327,10 @@ export function ChatDetailSheet(): JSX.Element {
     </SpecimenPanel>
   );
 }
+
+// ---------------------------------------------------------------------------
+// When a turn is running (Steer / Queue)
+// ---------------------------------------------------------------------------
 
 function SendWhileRunningPicker({
   initial,
@@ -347,6 +372,10 @@ export function SendWhileRunningSheet(): JSX.Element {
     </SpecimenPanel>
   );
 }
+
+// ---------------------------------------------------------------------------
+// Composer overflow menu
+// ---------------------------------------------------------------------------
 
 const THINKING_LEVELS = ['Low', 'Medium', 'High'] as const;
 
@@ -427,6 +456,10 @@ export function OverflowMenuSheet(): JSX.Element {
     </SpecimenPanel>
   );
 }
+
+// ---------------------------------------------------------------------------
+// Chat message context menu
+// ---------------------------------------------------------------------------
 
 interface OpenAt {
   readonly x: number;
@@ -567,6 +600,10 @@ export function MessageContextMenuSheet(): JSX.Element {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Checklist controls
+// ---------------------------------------------------------------------------
+
 function ChecklistRowDemo({
   title,
   retry = false,
@@ -645,6 +682,10 @@ export function ChecklistSheet(): JSX.Element {
     </SpecimenPanel>
   );
 }
+
+// ---------------------------------------------------------------------------
+// Claude AI credits fallback error
+// ---------------------------------------------------------------------------
 
 export function ClaudeFallbackSheet(): JSX.Element {
   return (

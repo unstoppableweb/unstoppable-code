@@ -21,6 +21,9 @@ import { CanopyOperationError } from '../../../runtime/errors';
 import { isRecord } from '../../type-guards';
 import { worktreePublishedId } from '../../w5/worktree-publication';
 
+// Hashes and payloads for a tracked plan's cloud share (CAN-9910 B2 S1). The
+// host computes repository refs and passes them in: no git or sidebar reads.
+
 export interface SharedPlanPayloadParts {
   repositories: SharedPlanRepositoryRef[];
   snapshotHash: string;
@@ -64,6 +67,12 @@ export function buildPayloadParts(
   };
 }
 
+/**
+ * Map a local comment to its wire shape, dropping the renderer-only `staged` /
+ * `submittedToChat` flags. Posted comments sync regardless of whether they have
+ * been submitted to the chat agent yet, so the two humans can converse on the
+ * shared plan before any LLM hand-off (CAN-393).
+ */
 function toWireComment(comment: PlanComment): WirePlanComment {
   const wire: WirePlanComment = {
     id: comment.id,
@@ -77,6 +86,7 @@ function toWireComment(comment: PlanComment): WirePlanComment {
   return wire;
 }
 
+/** Map local comment threads to the wire shape for an outbound sync payload. */
 export function toWireCommentThreads(
   threads: PlanCommentThread[] | undefined,
 ): WirePlanCommentThread[] {
@@ -182,6 +192,8 @@ export function shareFromRemote(
   };
 }
 
+// Main stops on these account/configuration/auth refusals without an HTTP status
+// (cloud-not-configured, missing-api-key, unsupported-capability, unauthenticated).
 const STOP_KINDS: ReadonlySet<CanopyErrorKind> = new Set<CanopyErrorKind>([
   'failed_precondition',
   'capability_unavailable',
@@ -190,6 +202,12 @@ const STOP_KINDS: ReadonlySet<CanopyErrorKind> = new Set<CanopyErrorKind>([
   'conflict',
 ]);
 
+/**
+ * Whether a daemon cloud-plans failure stops sync retries, as main's
+ * `shouldStopRetryingSyncError` decides: an HTTP 4xx stops except 404, which
+ * stops only with `includeNotFound`; without a numeric HTTP status, account
+ * and capability refusals stop. Network failures, 5xx and the rest retry.
+ */
 export function shouldStopRetryingShareError(
   error: unknown,
   options: { includeNotFound?: boolean } = {},

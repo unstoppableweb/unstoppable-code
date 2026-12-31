@@ -13,6 +13,10 @@ export interface ChatToolResultPartProps {
   readonly visual?: ChatVisualOwner;
 }
 
+/**
+ * The visual a tool-result part's `data` carries, owned by the part's own
+ * `messageId` when the projection supplied one.
+ */
 export function readChatToolResultVisual(
   data: unknown,
   fallbackMessageId?: string,
@@ -49,6 +53,7 @@ function VisualToolResult({
   return content ? <ToolResultRow content={content} /> : null;
 }
 
+/** A tool result on its own: a tool row that opens to the result's box. */
 function ToolResultRow({ content }: { content: string }): JSX.Element {
   return (
     <ToolCallCard
@@ -60,6 +65,7 @@ function ToolResultRow({ content }: { content: string }): JSX.Element {
   );
 }
 
+/** A tool-result part: its visual where the host shows one, else its row. */
 export function ChatToolResultPart({
   content,
   visual,

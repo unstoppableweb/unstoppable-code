@@ -1,4 +1,33 @@
 /** @jest-environment jsdom */
+/**
+ * Settings → Connections → Webhooks, shared by desktop and web: message
+ * webhooks (CAN-9006, design review mockups A1, A2, C1–C3, D4 and E3) and
+ * workflow webhooks (personal webhook workflows, approved UX of December 5,
+ * 2026), and the workflow page's Trigger tab that shares them.
+ *
+ * Message webhooks pin what a person can do with their webhook tokens: they
+ * live in their own Webhooks section, never Messaging apps, and stay there
+ * when workflow webhooks aren't offered; Add opens Create even when tokens
+ * exist; Create names the token and picks one computer, starting on this
+ * computer on a desktop; the value shows once, with an example that never
+ * repeats it, and is gone once the dialog closes; each token is a compact
+ * row with Manage, which lists each token with its computer and last use;
+ * Revoke asks first and revokes only the token it names; on a desktop a
+ * token here turns listening on, its last revoke turns it off, and Turn on
+ * is offered while it's off.
+ *
+ * Workflow webhooks pin the one shared dialog and controller: Add opens the
+ * four-step setup over the page; Cancel writes nothing; Enable sends the
+ * person's explicit consent with a publication key that a retry reuses, so
+ * an interrupted setup never makes a second binding; the token shows once
+ * with a request example for this binding; the Trigger tab lists only its
+ * exact workflow's bindings and opens setup with the workflow fixed; a write
+ * in one entry point refreshes the other; a changed workflow is reviewed
+ * and approved as a new revision that keeps its fixed values on the
+ * computer; Disable asks first. A break makes a binding without consent,
+ * duplicates one on retry, leaves a token's value on screen, or lets the
+ * two entry points disagree.
+ */
 import { act, type JSX, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AccountWebhookTokens } from '@canopy/protocol/settings/account-webhook-tokens';
@@ -25,8 +54,6 @@ import type {
   BackgroundTaskFullOutput,
   BackgroundTaskHostActions,
 } from '../../../code/activity/background-tasks-section';
-import { registerIssueReferencePreviewsSuite } from '../../../code/__tests__/issue-reference-previews-suite';
-import { registerIssueTrackerChoiceSuite } from '../../organization/settings/__tests__/issue-tracker-choice-suite';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -89,7 +116,6 @@ const CATALOG: WorkflowWebhookCatalog = {
         },
         { jobId: 'fan', jobName: 'Fan out', output: 'part', matrix: true },
       ],
-      browserSites: ['https://example.com'],
       eligible: true,
     },
   ],
@@ -147,6 +173,7 @@ interface Harness {
   readonly reads: Write[];
   readonly host: SettingsUiHost;
   setWorkflows(next: AccountWorkflowWebhooks): void;
+  /** The next publish answers this refusal instead. */
   refuseNextPublish(): void;
 }
 
@@ -369,6 +396,7 @@ async function type(testId: string, value: string): Promise<void> {
   const input = byTestId(testId);
   if (!(input instanceof HTMLInputElement)) throw new Error(`no ${testId}`);
   await act(async () => {
+    // React tracks the value through the prototype's setter.
     Reflect.set(HTMLInputElement.prototype, 'value', value, input);
     input.dispatchEvent(new Event('input', { bubbles: true }));
     await Promise.resolve();
@@ -401,6 +429,7 @@ describe('the Webhooks section', () => {
       </>,
       desktopWrap(host),
     );
+    // Messaging apps never lists the personal webhook.
     expect(
       byTestId('messaging-apps-section')?.querySelector(
         '[data-testid="message-webhooks-row"]',
@@ -455,8 +484,10 @@ describe('message webhooks: create and shown once', () => {
       computers: [STUDIO, THIS_COMPUTER],
     });
     await render(connections, desktopWrap(host));
+    // Add opens Create even when tokens exist.
     await click('webhook-create');
     expect(byTestId('webhook-create-dialog')).not.toBeNull();
+    // A desktop starts on this computer.
     expect(byTestId('webhook-create-computer')?.textContent).toContain(
       'This computer (MacBook Pro)',
     );
@@ -516,6 +547,7 @@ describe('message webhooks: manage and revoke', () => {
     );
     expect(writes).toEqual([]);
 
+    // Cancel goes back to the list and revokes nothing.
     const cancel = byTestId('confirm-dialog-cancel');
     await act(async () => {
       cancel?.click();
@@ -540,6 +572,7 @@ describe('message webhooks: manage and revoke', () => {
 });
 
 describe('message webhooks: listening on this computer', () => {
+  /** This desktop, listening for the webhook or not; the rest unknown. */
   function here(webhook: boolean): MessagingThisComputerState & {
     setListening: jest.Mock;
   } {
@@ -635,6 +668,7 @@ describe('workflow webhooks: setup', () => {
       </WorkflowWebhooks>,
       desktopWrap(host),
     );
+    // The Trigger tab reads only its exact workflow's bindings.
     expect(
       reads.find((read) => read.operation === 'account.webhook.workflows.read')
         ?.input,
@@ -643,6 +677,7 @@ describe('workflow webhooks: setup', () => {
       'No webhooks yet.',
     );
     await click('trigger-workflow-webhooks-add');
+    // The workflow is fixed; the computer defaults to this one, read live.
     expect(byTestId('workflow-webhook-fixed-workflow')?.textContent).toContain(
       'Investigate incident',
     );
@@ -654,9 +689,6 @@ describe('workflow webhooks: setup', () => {
     await walkToReview();
     expect(byTestId('workflow-webhook-review')?.textContent).toContain(
       'incidentUrl supplied by request',
-    );
-    expect(byTestId('workflow-webhook-browser-use')?.textContent).toMatch(
-      /Anyone with a token.*https:\/\/example\.com.*accounts logged in.*Inputs they send can change/,
     );
     const enable = byTestId('workflow-webhook-enable');
     expect(enable?.hasAttribute('disabled')).toBe(true);
@@ -703,6 +735,7 @@ describe('workflow webhooks: setup', () => {
     expect(example).not.toContain(SECRET);
     await click('workflow-webhook-token-done');
     expect(document.body.innerHTML).not.toContain(SECRET);
+    // The new binding is listed under its workflow with its state.
     expect(
       byTestId(`workflow-webhook-binding-${BINDING}-state`)?.textContent,
     ).toBe('Enabled');
@@ -713,6 +746,7 @@ describe('workflow webhooks: setup', () => {
     h.refuseNextPublish();
     await render(connections, desktopWrap(h.host));
     await click('workflow-webhooks-add');
+    // Connections picks the workflow; this computer's catalog has one.
     const select = byTestId('workflow-webhook-workflow');
     await act(async () => {
       select?.click();
@@ -788,6 +822,7 @@ describe('workflow webhooks: manage from either entry point', () => {
       </>,
       desktopWrap(h.host),
     );
+    // Connections lists both; the Trigger tab only its exact workflow's.
     expect(
       byTestId('workflow-webhooks-items')?.querySelectorAll(
         '[data-testid^="workflow-webhook-binding-"][data-testid$="-manage"]',
@@ -822,6 +857,7 @@ describe('workflow webhooks: manage from either entry point', () => {
         input: { bindingId: BINDING },
       },
     ]);
+    // Both views read again, and both show the disabled state.
     expect(
       h.reads.filter(
         (read) => read.operation === 'account.webhook.workflows.read',
@@ -860,9 +896,6 @@ describe('workflow webhooks: manage from either entry point', () => {
     await click(`workflow-webhook-binding-${BINDING}-manage`);
     await click('workflow-webhook-review-changes');
     expect(byTestId('workflow-webhook-changes')).not.toBeNull();
-    expect(byTestId('workflow-webhook-browser-use')?.textContent).toContain(
-      'https://example.com',
-    );
     await click('workflow-webhook-approve-revision');
     expect(publishes(h.writes)).toEqual([]);
     await check('workflow-webhook-changes-consent');
@@ -898,6 +931,7 @@ describe('workflow webhooks: manage from either entry point', () => {
 describe('this computer is set up first, the same way for every channel (CAN-9002)', () => {
   const SET_UP_REMOTE = '44444444-4444-4444-8444-444444444444';
 
+  /** A promise the test settles, to see what waits on it. */
   function deferred<T>(): {
     readonly promise: Promise<T>;
     readonly resolve: (value: T) => void;
@@ -909,6 +943,7 @@ describe('this computer is set up first, the same way for every channel (CAN-900
     return { promise, resolve };
   }
 
+  /** A fresh desktop: no relay device yet, nothing listening, a setup port. */
   function freshDesktop(
     prepare: MessagingThisComputerState['prepare'],
   ): MessagingThisComputerState & { setListening: jest.Mock } {
@@ -928,6 +963,7 @@ describe('this computer is set up first, the same way for every channel (CAN-900
       unavailableReason: null,
       botUsername: 'CanopyBot',
       links: [],
+      // Not set up for agents anywhere yet.
       computers: [],
     };
     const client = {
@@ -965,6 +1001,7 @@ describe('this computer is set up first, the same way for every channel (CAN-900
     const computer = freshDesktop(prepare);
     await render(connections, desktopWrap(host, computer));
     await click('webhook-create');
+    // Not set up for agents yet, and still the choice, first.
     expect(byTestId('webhook-create-no-computer')).toBeNull();
     expect(byTestId('webhook-create-computer')?.textContent).toContain(
       'This computer',
@@ -972,6 +1009,7 @@ describe('this computer is set up first, the same way for every channel (CAN-900
     await type('webhook-create-name', 'Shortcuts');
     await click('webhook-create-submit');
     expect(prepare.mock.calls).toEqual([['webhook']]);
+    // Nothing is created while the setup runs.
     expect(writes).toEqual([]);
     await act(async () => {
       ready.resolve({ ok: true, remoteId: SET_UP_REMOTE });
@@ -985,6 +1023,7 @@ describe('this computer is set up first, the same way for every channel (CAN-900
       },
     ]);
     expect(byTestId('webhook-created-token')?.textContent).toBe(SECRET);
+    // The setup turned listening on for the webhook; nothing else does.
     expect(computer.setListening).not.toHaveBeenCalled();
   });
 
@@ -1023,6 +1062,7 @@ describe('this computer is set up first, the same way for every channel (CAN-900
       }),
     );
     await click('webhook-create');
+    // Listed once, by name, not twice.
     expect(
       byTestId('webhook-create-computer')?.textContent?.match(/This computer/g),
     ).toHaveLength(1);
@@ -1144,6 +1184,10 @@ describe('this computer is set up first, the same way for every channel (CAN-900
   });
 });
 
+// The shared background output dialog (CAN-8752 part 2b). It lives in this
+// file because this is @canopy/ui-app's DOM golden; it pins how the dialog
+// treats a host's output read, which a paired desktop window makes on
+// another computer.
 describe('the background output dialog drops output its host withholds (CAN-8752)', () => {
   const task: BackgroundTask = {
     id: 'row-1',
@@ -1232,6 +1276,7 @@ describe('the background output dialog drops output its host withholds (CAN-8752
     await render(modal(actions), (children) => <>{children}</>);
     expect(shown()).not.toContain('0zzz');
     for (const index of [1, 2, 3, 4]) expect(shown()).toContain(`${index}zzz`);
+    // A newest line over the cap alone keeps the end a row shows whole.
     await render(
       modal({
         getDetail: () => ({
@@ -1264,8 +1309,10 @@ describe('the background output dialog drops output its host withholds (CAN-8752
         }),
     };
     await render(modal(actions), (children) => <>{children}</>);
+    // A link whose closer never comes, and ESC with one character after it.
     expect(shown()).not.toContain('a.test');
     expect(shown()).not.toContain('\u001b(');
+    // The colour a cut line set ends with it.
     expect(shown()).toContain('\u2026\u001b[0m');
     expect(shown()).toContain('after all');
   });
@@ -1300,6 +1347,3 @@ describe('the background output dialog drops output its host withholds (CAN-8752
     expect(shown()).toContain('No output available');
   });
 });
-
-registerIssueReferencePreviewsSuite();
-registerIssueTrackerChoiceSuite();

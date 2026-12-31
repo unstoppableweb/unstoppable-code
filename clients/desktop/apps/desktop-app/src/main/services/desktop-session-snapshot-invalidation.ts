@@ -4,6 +4,12 @@ import type { ChatTurnStateChange } from './chat-turn-state-handoff';
 
 const INVALIDATION_DELAY_MS = 50;
 
+/**
+ * Every source that may ask for a session-stale broadcast (CAN-6970), with
+ * the counter key its requests are recorded under. The table is the closed
+ * set of sources, so a new emitter must be named here, and the keys are
+ * built once, never per request.
+ */
 const STALE_REQUEST_KEYS = {
   'structural.workspace-persistence.worktrees':
     'request.structural.workspace-persistence.worktrees',
@@ -29,7 +35,6 @@ const STALE_REQUEST_KEYS = {
   'chat.running-turn': 'request.chat.running-turn',
   'chat.input-delivery': 'request.chat.input-delivery',
   'chat.plan-revision-ready': 'request.chat.plan-revision-ready',
-  'chat.plan-review': 'request.chat.plan-review',
   'pipeline.lifecycle': 'request.pipeline.lifecycle',
   'runtime-status.session-refresh': 'request.runtime-status.session-refresh',
   'runtime-status.chat-badges': 'request.runtime-status.chat-badges',
@@ -58,6 +63,7 @@ const STALE_REQUEST_KEYS = {
 
 export type StaleSignalSource = keyof typeof STALE_REQUEST_KEYS;
 
+/** The structural writers, which stale the snapshot through the desktop structural signal. */
 export type StructuralStaleSource = Extract<
   StaleSignalSource,
   `structural.${string}`
@@ -68,6 +74,7 @@ let staleTimer: ReturnType<typeof setTimeout> | null = null;
 
 let retryScheduled = false;
 
+// Reuse the burst timer so a new producer can always preempt a delayed retry.
 export function cancelDesktopSessionSnapshotRetry(): void {
   if (retryScheduled && staleTimer !== null) {
     clearTimeout(staleTimer);
@@ -96,6 +103,12 @@ export function requestDesktopSessionSnapshotInvalidation(
   }, delayMs);
 }
 
+/**
+ * The sidebar item groups' request, under its source. Sidebar groups are
+ * maintained outside this change, so their call keeps this argument-free
+ * name; every other emitter names its source through
+ * {@link requestDesktopSessionSnapshotInvalidation}.
+ */
 export function scheduleDesktopSessionSnapshotInvalidation(): void {
   requestDesktopSessionSnapshotInvalidation('sidebar-item-groups');
 }
@@ -118,6 +131,12 @@ export function cancelDesktopSessionSnapshotInvalidation(): void {
   staleListeners.clear();
 }
 
+/**
+ * Stales the snapshot when a chat's foreground turn starts, gets its user
+ * message bound, or ends (CAN-10289). A Cowork chat's summary names that
+ * message so another device's typed send can steer the turn, and session
+ * activity alone can rebuild the snapshot before the turn state names it.
+ */
 export function staleSnapshotOnRunningTurnChange(chatState: {
   onTurnStateChange(
     listener: (change: ChatTurnStateChange) => void,

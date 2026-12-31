@@ -14,17 +14,32 @@ import { open, rm, type FileHandle } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep, win32 } from 'node:path';
 import type { BrowserTransferErrorCode } from '@canopy/execution-engine/types/browser';
 
+/**
+ * Files an agent names for `browser.upload_files`: checked to be inside the
+ * task's workspace, then staged as private copies whose bytes are hashed, so
+ * an approval covers exactly what reaches the page. Node can only clone a
+ * file by its path, which a folder swapped after the check could redirect, so
+ * staging streams from a handle checked to be the file that passed.
+ */
+
 interface FileIdentity {
   dev: number;
   ino: number;
 }
 
 export interface UploadSource {
+  /** Where the file comes from, for diagnostics. */
   kind: 'workspace' | 'download' | 'attachment';
+  /** The name the page sees. */
   name: string;
+  /**
+   * Workspace-relative path of the file itself, after links: what the card
+   * shows and what approval rules match.
+   */
   displayPath: string;
-  fullName?: string;
+  /** The path as asked for, when a link inside the workspace makes it differ. */
   requestedPath?: string;
+  /** Real path of the file to read. */
   path: string;
   identity: FileIdentity;
   sizeBytes: number;
@@ -50,14 +65,21 @@ const GIT = "Files in a .git folder can't be uploaded.";
 export const SOURCE_CHANGED = 'The file changed. Try the upload again.';
 const WINDOWS = "Uploading workspace files isn't available on Windows yet.";
 
+// Opens refuse a link anywhere in the path on macOS (O_NOFOLLOW_ANY, which
+// can't be combined with O_NOFOLLOW), and in the last name elsewhere, where
+// Linux then checks the open file's own path. Windows can't check the open
+// file, so it refuses workspace files and stages only task downloads, which
+// live in app data. O_NONBLOCK keeps a named pipe from blocking the open.
 const O_NOFOLLOW_ANY = 0x20000000;
 const READ_FLAGS =
   constants.O_RDONLY |
   constants.O_NONBLOCK |
   (hostOperatingSystem() === 'darwin' ? O_NOFOLLOW_ANY : constants.O_NOFOLLOW);
+/** Staged copies live in app data, whose path may hold a link (`/var` on macOS). */
 const STAGED_READ_FLAGS =
   constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
 
+/** Whether an open file is the one at `path`, where the platform can tell. */
 function openedAt(fd: number, path: string): boolean {
   return (
     hostOperatingSystem() !== 'linux' ||
@@ -83,10 +105,17 @@ function underGit(root: string, path: string): boolean {
     .some((segment) => segment.toLowerCase() === '.git');
 }
 
+/**
+ * Resolves a workspace-relative path to a regular file whose real path is
+ * inside the workspace's real path and not under any `.git` folder. A link is
+ * followed only while it stays inside.
+ */
 export function workspaceUploadSource(
   root: string,
   relativePath: string,
 ): UploadSourceResult {
+  // shortcut: no handle-based containment check on Windows; add one
+  // (GetFinalPathNameByHandle) when Windows uploads are verified.
   if (hostOperatingSystem() === 'win32') return refused(WINDOWS);
   if (
     typeof relativePath !== 'string' ||
@@ -104,6 +133,9 @@ export function workspaceUploadSource(
     const path = realpathSync(requested);
     if (!inside(rootReal, path)) return refused(OUTSIDE);
     if (underGit(rootReal, path)) return refused(GIT);
+    // The file opened must be the one at the checked path, with no link in
+    // it, so a folder swapped after the path resolved cannot hand over a file
+    // from outside. Staging opens it the same way.
     const fd = openSync(path, READ_FLAGS);
     let opened: Stats;
     let at: boolean;
@@ -144,6 +176,12 @@ export function workspaceUploadSource(
 
 const NOT_ATTACHED = "That isn't a file the user attached to this chat.";
 
+/**
+ * Resolves a file the user attached to the calling chat, named by its file
+ * name in the chat's attachments folder. The chat's own messages must name
+ * it (`referenced`), so another chat's attachment is refused, and the name
+ * must be a regular file there, not a link.
+ */
 export function attachmentUploadSource(
   folder: string,
   attachmentId: string,
@@ -204,7 +242,8 @@ async function writeAll(
   buffer: Buffer,
   length: number,
 ): Promise<void> {
-  for (let written = 0; written < length;) {
+  // A write may take less than it is given; the rest is written next.
+  for (let written = 0; written < length; ) {
     const { bytesWritten } = await target.write(
       buffer,
       written,
@@ -215,6 +254,7 @@ async function writeAll(
   }
 }
 
+/** Streams an open file through SHA-256. */
 async function hashOpenFile(file: FileHandle): Promise<string> {
   const hash = createHash('sha256');
   const buffer = Buffer.alloc(1024 * 1024);
@@ -225,6 +265,12 @@ async function hashOpenFile(file: FileHandle): Promise<string> {
   }
 }
 
+/**
+ * Copies the checked source to `destination`, created exclusively, hashing
+ * the bytes it writes. The copy is read-only once complete and removed on any
+ * failure or cancel. The hash and size describe the staged bytes, whatever
+ * the source does meanwhile.
+ */
 export async function stageUploadFile(input: {
   source: UploadSource;
   destination: string;
@@ -282,6 +328,7 @@ export async function stageUploadFile(input: {
   }
 }
 
+/** Whether a staged file still holds exactly the approved bytes. */
 export async function stagedFileMatches(
   path: string,
   expected: { sha256: string; sizeBytes: number },

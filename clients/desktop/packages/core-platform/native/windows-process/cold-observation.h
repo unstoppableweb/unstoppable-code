@@ -17,6 +17,7 @@ typedef struct {
   ULONG_PTR count, reserved;
   HANDLE_ROW rows[1];
 } HANDLE_TABLE;
+/* RTL_USER_PROCESS_PARAMETERS up to (but not including) DllPath. */
 typedef struct {
   ULONG maximum, length, flags, debug;
   HANDLE console;
@@ -76,6 +77,8 @@ static int read_exact(HANDLE process, const void *remote, void *local, SIZE_T si
   SIZE_T got = 0;
   return !ReadProcessMemory(process, remote, local, size, &got) || got != size;
 }
+/* Only a kernel name immediately under the reserved NTFS metafile directory
+ * proves a nameless mapped object. Never infer deletion from a DOS path/error. */
 static int cold_ntfs_deleted_mapping(const WCHAR *name) {
   const WCHAR prefix[] = L"\\Device\\";
   const WCHAR marker[] = L"\\$Extend\\$Deleted\\";
@@ -93,6 +96,7 @@ static int cold_ntfs_deleted_mapping(const WCHAR *name) {
   for (p = volume; p < tail; ++p) if (*p == L'/' || *p == L':') return 0;
   for (p = component; *p; ++p) if (*p == L'\\' || *p == L'/' || *p == L':') return 0;
   if (swprintf(root, 32769, L"\\\\?\\GLOBALROOT%.*ls\\", (int)(tail - name), name) < 0) return 0;
+  /* In particular, an SMB server claiming NTFS is not a local metafile proof. */
   drive = GetDriveTypeW(root);
   if (drive != DRIVE_FIXED && drive != DRIVE_REMOVABLE) return 0;
   handle = CreateFileW(root, FILE_READ_ATTRIBUTES,
@@ -105,6 +109,7 @@ static int cold_ntfs_deleted_mapping(const WCHAR *name) {
   if (!CloseHandle(handle)) result = 0;
   return result;
 }
+/* Convert mapped NT device paths to DOS paths; unknown device aliases refuse. */
 static int cold_mapped_path(const WCHAR *name) {
   WCHAR device[32769], path[32769];
   WCHAR drive[] = L"A:";
@@ -124,6 +129,7 @@ static int cold_mapped_path(const WCHAR *name) {
   }
   return 1;
 }
+/* Use Win32's documented Flags, not native section allocation attributes. */
 static int cold_pagefile_mapping(HANDLE process, PVOID base, DWORD type) {
   typedef BOOL (WINAPI *REGION_QUERY)(HANDLE, LPCVOID, int, PVOID, SIZE_T, PSIZE_T);
   struct { PVOID base; ULONG protect, flags; SIZE_T size, committed; } region;
@@ -137,6 +143,7 @@ static int cold_pagefile_mapping(HANDLE process, PVOID base, DWORD type) {
   if (queried && (region.flags & 8) && !(region.flags & 6)) return 1;
   return 0;
 }
+/* One shared denial window per process, including image and mapping queries. */
 typedef struct {
   ULONGLONG started, elapsed;
   unsigned waits, attempts;
@@ -162,6 +169,7 @@ static int cold_retry_denial(HANDLE process, const FILETIME *created, COLD_DENIA
   if (delay > remaining) delay = (DWORD)remaining;
   Sleep(delay);
   if (denial->waits == 6) {
+    /* Sleep may return before a tick boundary; finish the last backoff once. */
     while ((now = GetTickCount64()) - denial->started < 1000)
       Sleep((DWORD)(1000 - (now - denial->started)));
   }
@@ -296,6 +304,9 @@ static int cold_add_device_targets(COLD_FILE_HOSTS *hosts, const WCHAR *device, 
 static int cold_host_order(const void *left, const void *right) {
   return _wcsicmp(*(WCHAR *const *)left, *(WCHAR *const *)right);
 }
+/* Volume GUIDs include mounted-folder and unlettered volumes. Drive aliases
+ * additionally cover network/substituted drives. Ambiguity never yields a set.
+ */
 static int cold_read_file_hosts(COLD_FILE_HOSTS *hosts) {
   WCHAR volume[32769], device[32769], drive[] = L"A:";
   HANDLE search = FindFirstVolumeW(volume, 32768);
@@ -337,12 +348,31 @@ static int cold_same_file_hosts(const COLD_FILE_HOSTS *a, const COLD_FILE_HOSTS 
   for (i = 0; i < a->count; ++i) if (_wcsicmp(a->names[i], b->names[i])) return 0;
   return 1;
 }
+/* CAN-10259: a query on a foreign File object waits on that object's lock, which a
+ * pending synchronous read can hold for seconds (OneDrive's sync service: ~1.2 s
+ * typical, 13.7 s seen) or indefinitely. Those queries run on one worker. Each
+ * waits only for what is left of one budget for the whole observation, so a
+ * single process can't run the helper into the caller's 30 s deadline. Budget
+ * arithmetic: the TS caller kills the helper 30 s after spawn; the budget starts
+ * at the first cold entry, just after spawn, and ends 24 s later. A query still
+ * waiting then is abandoned and the helper writes a typed receipt naming the
+ * process (a kernel image lookup, no File query) and exits, which ends the
+ * blocked thread. That leaves ~6 s for spawn, the receipt and exit; the TS side
+ * also maps a complete receipt read before its deadline to the typed refusal.
+ * A long wait that answers inside the budget is not a refusal. Nothing is ever
+ * skipped as cold. */
 #ifndef COLD_QUERY_BUDGET_MS
 #define COLD_QUERY_BUDGET_MS 24000
 #endif
+/* A wait entered at or past the budget still gets this long, so a query that
+ * answers at once is never refused for arriving late. */
 #define COLD_QUERY_FLOOR_MS 250
 typedef NTSTATUS (NTAPI *COLD_OBJECT_QUERY)(HANDLE, ULONG, PVOID, ULONG, PULONG);
 enum { COLD_FILE_TYPE, COLD_FINAL_PATH, COLD_FILE_INFO, COLD_OBJECT_NAME };
+/* Results live here, never on a caller's stack: an abandoned worker may still
+ * write when its query returns. The helper exits right after a blocked query,
+ * and process exit (not TerminateThread) ends that worker, so nothing reads
+ * these buffers again and no lock or heap state is left half-held. */
 static struct {
   HANDLE request, reply, thread;
   int op, blocked;
@@ -378,6 +408,7 @@ static DWORD WINAPI cold_query_main(LPVOID unused) {
   }
   return 1;
 }
+/* 0: answered (last error restored); 1: refused, blocked or worker unavailable. */
 static void cold_budget_start(void) {
   if (!cold_query.started) cold_query.started = GetTickCount64();
 }
@@ -403,6 +434,7 @@ static int cold_query_run(int op, HANDLE handle, const char *stage) {
   if (waited == WAIT_OBJECT_0) { SetLastError(cold_query.error); return 0; }
   if (waited == WAIT_TIMEOUT) {
     cold_query.waited_ms = GetTickCount64() - asked;
+    /* Best effort only: a wait for a File object's lock is usually not cancellable. */
     (void)CancelSynchronousIo(cold_query.thread);
     cold_query.blocked = 1;
     cold_query.stage = stage;
@@ -443,6 +475,7 @@ static int cold_nonfilesystem_disk(HANDLE handle, DWORD access, const COLD_FILE_
   if (cold_query_run(COLD_OBJECT_NAME, handle, "object-name")) return 0;
   status = cold_query.status;
   needed = cold_query.needed;
+  /* The worker answered, so it no longer touches the buffer it filled. */
   {
     const UNICODE_STRING *object = &cold_query.object.name;
     const ULONG_PTR limit = sizeof cold_query.object;
@@ -466,11 +499,15 @@ static int cold_same_instance_alive(HANDLE process, const FILETIME *expected) {
          !CompareFileTime(expected, &created) &&
          WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
 }
+/* FileIdInfo (18) is available on the qualified Windows hosts, but SDK headers
+ * hide FILE_ID_INFO at our existing Vista compile target. Keep its documented ABI. */
 typedef struct { ULONGLONG volume; BYTE file_id[16]; } COLD_FILE_ID;
 static int cold_file_path(HANDLE duplicate, const WCHAR *path, DWORD length) {
   FILE_STANDARD_INFO standard;
   COLD_FILE_ID identity;
   size_t i;
+  /* NTFS can retain the original final name after POSIX unlink. The pinned
+   * object's zero-link/DeletePending evidence, not that spelling, is decisive. */
   if (cold_file_info(duplicate, FileStandardInfo, &standard, sizeof standard) &&
       standard.DeletePending && !standard.NumberOfLinks && !standard.Directory &&
       cold_file_info(duplicate, (FILE_INFO_BY_HANDLE_CLASS)18, &identity, sizeof identity)) {
@@ -479,9 +516,11 @@ static int cold_file_path(HANDLE duplicate, const WCHAR *path, DWORD length) {
       if (printf("%02x", (unsigned)identity.file_id[i]) < 0) return 1;
     return puts("") < 0;
   }
+  /* A blocked query leaves the deletion evidence unknown; never fall back to a path. */
   if (cold_query.blocked) return 1;
   return hex_path("f", path, length);
 }
+/* Arrivals after T are outside the proof; keep cheap, readable paths as extra evidence. */
 static int cold_arrival_file_path(HANDLE duplicate) {
   WCHAR text[32769];
   DWORD type, length;
@@ -492,6 +531,7 @@ static int cold_arrival_file_path(HANDLE duplicate) {
     length = cold_final_path(duplicate, text, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     if (length && length < 32768) result = cold_file_path(duplicate, text, length);
   }
+  /* Best effort only while the queries answer; a blocked one still refuses. */
   return cold_query.blocked ? 1 : result;
 }
 static int cold_arrival_path(HANDLE process, const HANDLE_ROW *row) {
@@ -500,6 +540,7 @@ static int cold_arrival_path(HANDLE process, const HANDLE_ROW *row) {
   if (!DuplicateHandle(process, row->value, GetCurrentProcess(), &duplicate,
                        0, FALSE, DUPLICATE_SAME_ACCESS)) return 0;
   result = cold_arrival_file_path(duplicate);
+  /* The abandoned worker may still hold it; the exiting helper reclaims it. */
   if (!cold_query.blocked && !CloseHandle(duplicate)) result = 1;
   return result;
 }
@@ -560,6 +601,9 @@ static int cold_inspect_with_hosts(DWORD pid, DWORD exempt, ULONGLONG *identity,
     goto done;
   }
   {
+    /* On ARM64 Windows, IsWow64Process2 reports IMAGE_FILE_MACHINE_UNKNOWN for
+     * both native ARM64 and emulated x64 (Prism) / ARM64EC processes. Confirm
+     * the actual process architecture via ProcessMachineTypeInfo (class 9). */
     typedef BOOL (WINAPI *PROCESS_INFO_QUERY)(HANDLE, ULONG, PVOID, DWORD);
     PROCESS_INFO_QUERY process_info;
     struct { USHORT process_machine, reserved; ULONG attributes; } machine_info = {0};
@@ -653,6 +697,8 @@ static int cold_inspect_with_hosts(DWORD pid, DWORD exempt, ULONGLONG *identity,
         DWORD error = GetLastError();
         if (error == ERROR_INVALID_HANDLE) goto closed_observed_handle;
         if (error == ERROR_NOT_SUPPORTED && cold_same_instance_alive(process, &created)) {
+          /* File type is already known: error 50 cannot exclude a kernel endpoint.
+           * Only a later, fully observable pass can discharge this uncertainty. */
           churn = "DuplicateHandle ERROR_NOT_SUPPORTED";
           churn_error = error;
           goto retry_handles;
@@ -684,6 +730,7 @@ closed_observed_handle: {
           SetLastError(error);
           goto done;
         }
+        /* A missing retained object still needs absent/non-File continuity. */
       }
     }
     stage = "handle-table continuity";
@@ -691,6 +738,8 @@ closed_observed_handle: {
     if (status < 0 || needed > size ||
         after_table->count > (size - offsetof(HANDLE_TABLE, rows)) / sizeof(HANDLE_ROW)) goto done;
     qsort(after_table->rows, after_table->count, sizeof(HANDLE_ROW), cold_handle_order);
+    /* T is the initial enumeration, not a whole-set fixed point. Validate every
+     * surviving File slot from T; absent/non-File slots confirm closure. */
     for (i = 0; i < after_table->count; i++) {
       ULONG_PTR j;
       const HANDLE_ROW *b = &after_table->rows[i];
@@ -734,6 +783,8 @@ closed_observed_handle: {
         int same = cold_same_object(retained[j], duplicate);
         if (same < 0) goto done;
         if (!same) {
+          /* A different object proves closure of the T handle, not a gap in T.
+           * Preserve the pinned replacement's readable path as arrival evidence. */
           stage = "best-effort reused-slot path";
           if (cold_arrival_file_path(duplicate)) goto done;
         } else if (table->rows[j].access != b->access ||
@@ -783,6 +834,9 @@ continuity:
   result = 0;
 done: {
     DWORD error = GetLastError();
+    /* The opened handle pins this instance even if the PID is subsequently reused.
+     * Defer diagnostics until exit confirmation: successful receipts need empty stderr. */
+    /* Blocked wins: an exit seen now must not let the snapshot reuse the worker. */
     if (result == 1 && cold_query.blocked) result = 4;
     if (result == 1 && !ferror(stdout) && process && WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
       result = 2;
@@ -792,6 +846,8 @@ done: {
     if ((result == 1 || result == 3 || result == 4) && !optional) fprintf(stderr, "refused pid=%lu stage=%s access=0x%08lx win32=%lu ntstatus=0x%08lx last-file handle=0x%llx handle-type=%lu file-type=%lu handle-access=0x%08lx handle-attributes=0x%08lx\n", (unsigned long)pid, stage, (unsigned long)(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE | SYNCHRONIZE), (unsigned long)error, (unsigned long)status, (unsigned long long)(ULONG_PTR)candidate_handle.value, (unsigned long)candidate_handle.type, (unsigned long)file_type, (unsigned long)candidate_handle.access, (unsigned long)candidate_handle.attributes);
   }
   if (known && !CloseHandle(known)) result = 1;
+  /* After a blocked query the helper exits: never close a handle the abandoned
+   * worker may still be waiting on, and never downgrade the blocked result. */
   if (!cold_query.blocked) {
     if (duplicate && !CloseHandle(duplicate)) result = 1;
     if (retained) {
@@ -806,6 +862,7 @@ done: {
 
 
 static int cold_kernel_image(DWORD pid, WCHAR **image);
+/* Only emit the typed receipt after cleanup succeeds. It never completes a snapshot. */
 static int cold_write_denial(DWORD pid, ULONGLONG identity, const WCHAR *image, const COLD_DENIAL *denial) {
   size_t i;
   ULONGLONG observed = 0;
@@ -822,6 +879,7 @@ static int cold_write_denial(DWORD pid, ULONGLONG identity, const WCHAR *image, 
   for (i = 0; image[i]; ++i) if (fprintf(stderr, "%04x", (unsigned)image[i]) < 0) return 1;
   return fprintf(stderr, "\nclose %ls (pid %lu) and retry\n", image, (unsigned long)pid) < 0;
 }
+/* One typed receipt per helper, after the same identity and image rechecks as a denial. */
 static int cold_write_blocked(DWORD pid, ULONGLONG identity, const WCHAR *image) {
   static int written;
   size_t i;
@@ -867,6 +925,10 @@ typedef struct {
   const char *classification;
 } COLD_OWNER;
 
+/* Approved CAN-5879 scope: owner-rights inference, not omniscient token inspection.
+ * Residuals: OWNER RIGHTS ACE overriding implicit READ_CONTROL; same-SID elevated
+ * non-product processes owned by Administrators. Kernel image checks still apply.
+ */
 static int cold_classify_unknown(DWORD pid, PSID self, int *foreign, const char **why) {
   HANDLE process = OpenProcess(READ_CONTROL, FALSE, pid);
   PSECURITY_DESCRIPTOR descriptor = NULL;
@@ -941,6 +1003,10 @@ static int cold_kernel_image(DWORD pid, WCHAR **image) {
   FARPROC address = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
   WCHAR text[32768];
   NTSTATUS status;
+  /* These two reserved PIDs are kernel identities, not reusable user PIDs.
+   * ProcessIdInformation rejects System on some Windows 11 builds, and WTS may
+   * omit its name. Do not treat an arbitrary unnamed process as a kernel row.
+   */
   if (pid == 0 || pid == 4) {
     *image = _wcsdup(pid == 0 ? L"System Idle Process" : L"System");
     return *image ? 0 : 1;
@@ -957,6 +1023,9 @@ static int cold_kernel_image(DWORD pid, WCHAR **image) {
     text[request.image.Length / 2] = 0;
     *image = _wcsdup(text);
   } else {
+    /* Protected/kernel-backed rows may succeed with an empty full path. The
+     * system snapshot still supplies their executable basename for policy.
+     */
     int fallback = cold_system_image(pid, image);
     if (fallback != 1) return fallback;
     fprintf(stderr, "kernel image unavailable pid=%lu ntstatus=0x%08lx length=%u\n", (unsigned long)pid, (unsigned long)status, (unsigned)request.image.Length);
@@ -1047,6 +1116,9 @@ static int cold_owners(COLD_OWNER **owners, DWORD *count, const COLD_OWNER *init
       row->foreign = !EqualSid(sid, self->User.Sid);
       row->classification = row->foreign ? "foreign-token" : "same-token";
       if (!row->foreign) {
+        /* Same-SID elevation can have Administrators as the process owner.
+         * A same-owner sandbox still requires complete inspection below.
+         */
         stage = "same-user owner-rights classification";
         if (cold_classify_unknown(pid, self->User.Sid, &row->foreign, &row->classification)) {
           if (cold_pid_absent(pid)) goto row_exited;
@@ -1075,6 +1147,7 @@ done:
   if (result) { cold_free_owners(*owners, *count); *owners = NULL; *count = 0; }
   return result;
 }
+/* Also terminates a partial process frame; the enumerated image still applies. */
 static int cold_write_exited(const COLD_OWNER *row) {
   char prefix[64];
   int size = snprintf(prefix, sizeof prefix, "exited %lu", (unsigned long)row->pid);
@@ -1085,9 +1158,12 @@ static int cold_observe_row(COLD_OWNER *row, DWORD exempt, const COLD_FILE_HOSTS
   int inspection;
   COLD_DENIAL denial = {0};
   if (row->post_t) {
+    /* Image policy is mandatory after T; cwd/file use is a conservative union.
+     * CAN-5786's startup guard must block product launches after the snapshot. */
     if (printf("a %lu\n", (unsigned long)row->pid) < 0 ||
         hex_path("e", row->image, wcslen(row->image))) return 1;
     if (!row->exited) (void)cold_inspect_with_hosts(row->pid, exempt, &row->identity, hosts, 1, &denial);
+    /* Extra evidence is best effort, but an abandoned worker ends the snapshot. */
     if (cold_query.blocked) {
       (void)cold_write_blocked(row->pid, row->identity, row->image);
       return 1;
@@ -1110,6 +1186,7 @@ static int cold_observe_row(COLD_OWNER *row, DWORD exempt, const COLD_FILE_HOSTS
                           row->classification, row->image);
   return inspection;
 }
+/* Only two distinct native observations qualify this diagnostic; it never admits. */
 static void cold_write_pid_reuse(const COLD_OWNER *before, const COLD_OWNER *after,
                                  ULONGLONG after_identity) {
   size_t i;
@@ -1181,6 +1258,8 @@ static int cold_snapshot(DWORD exempt) {
       if (before[i].exited && j < later) goto done;
       if (j == later || after[j].exited || before[i].exited) {
         stage = "process continuity: exit absence unconfirmed";
+        /* A confirmed exit plus this complete absent-after enumeration suffices.
+         * Do not replace it with a third, potentially stale PID snapshot. */
         if (!before[i].exited && !cold_pid_absent(before[i].pid)) goto done;
         if (!before[i].exited) {
           stage = "process continuity: exit receipt write";
@@ -1190,6 +1269,8 @@ static int cold_snapshot(DWORD exempt) {
         continue;
       }
       stage = "process continuity: principal changed";
+      /* A later OWNER RIGHTS denial does not undo a complete T inspection.
+       * Keep its creation-identity check below. Never skip newly required inspection. */
       if (before[i].foreign && !after[j].foreign) goto done;
       stage = "process continuity: T image changed";
       if (wcscmp(before[i].image, after[j].image)) { pid_reuse = 1; goto done; }
@@ -1223,6 +1304,7 @@ static int cold_snapshot(DWORD exempt) {
     cold_free_owners(after, later); after = NULL; later = 0;
     if (count == inspected) break;
   }
+  /* The final enumeration may add more post-T rows; it need not stabilize. */
   stage = "final post-T process observation";
   for (i = inspected; i < count; ++i) {
     candidate = before[i].pid;
@@ -1259,6 +1341,7 @@ done: {
   cold_free_file_hosts(&hosts); cold_free_file_hosts(&later_hosts);
   return result;
 }
+/* Native qualification of the scope discriminator, never full maintenance admission. */
 static int cold_classification(DWORD pid) {
   COLD_OWNER *rows = NULL;
   DWORD count = 0, i;

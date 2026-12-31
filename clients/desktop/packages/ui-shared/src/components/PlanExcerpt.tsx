@@ -5,6 +5,7 @@ const excerptClasses = {
   diagram: 'text-2xs',
 } as const;
 
+/** A short excerpt of plan text shown outside the document body. */
 export function PlanExcerpt({
   variant,
   children,

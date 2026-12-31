@@ -1,11 +1,27 @@
+/**
+ * Desktop main's `send-agent-message` host step.
+ *
+ * Sends one message to a project or Orchestrator chat through the admitted
+ * send path (`dispatchPipelineProjectBotAction`): the same orchestrations,
+ * owner checks, approval admission and sender attribution agents use. It can
+ * create the chat, queue behind a running turn, steer into it, or wait for a
+ * code task's setup, and it applies per-turn settings (D2). It never writes a
+ * chat itself.
+ *
+ * No double sends. Every ID the send uses is chosen and journaled before the
+ * first dispatch, and a created chat is journaled before its first message is
+ * sent, so a resumed attempt dispatches again with the same IDs and the chat
+ * answers with the original receipt. Once the first dispatch may start, the
+ * operation runs to completion whatever its callers do. Concurrent calls with
+ * one idempotency key share a live operation. A job retry is a new attempt (a
+ * new key) and sends a new message.
+ *
+ * Message text, file paths, pipeline names and chat titles are user data:
+ * never logged, never echoed in errors and never journaled.
+ */
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
-import {
-  modelDefaultsScope,
-  readModelDefaults,
-  type ModelDefaultsScope,
-} from '@canopy/core-runtime/node/preferences/domain';
 import type {
   PipelineHostActionCaller,
   PipelineHostActionControls,
@@ -69,8 +85,6 @@ import type {
   PipelinePackageCapabilityOverlay,
 } from '@canopy/execution-engine/types/pipeline';
 import { z } from 'zod';
-import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
-import type { ConcreteModelCreditsRefusal } from '../lib/default-model-lane-resolver';
 import { dispatchPipelineProjectBotAction } from '../agent-actions/desktop-project-bot-port';
 import {
   pipelineTrustedCaller,
@@ -86,10 +100,7 @@ import {
 } from '../automations/chat-automation-native-grant';
 import type { PipelineNativeGrant } from './pipeline-local-metadata-store';
 import type { ExistingTabDispatchOptions } from '../agent-messaging/turn-override';
-import { MessageSavedWithoutTurnError } from '../agent-messaging/message-saved-error';
 import type { PipelineSenderSource } from '../agent-messaging/sender-context';
-import type { WorkOwner } from '@canopy/protocol/llm-gateway';
-import type { ServedChatReadOptions } from '../services/served-chat-dispatch';
 import { ADVISOR_ACCESS_DISABLED_MESSAGE } from '../lib/app-advisor-project-agent-access';
 import {
   logMainProcessError,
@@ -114,8 +125,8 @@ import {
   resolveTask,
   type PipelineHostOwnerCheck,
 } from './host-task-resolution';
-import { runLiveSendStep } from './live-send-steps';
 
+/** A resolved Bot target's ID; resolution only admits well-formed IDs. */
 function botIdOf(id: string): BotId {
   if (!isBotId(id)) throw new Error('A Bot target holds a malformed Bot ID');
   return id;
@@ -123,38 +134,61 @@ function botIdOf(id: string): BotId {
 
 const LABEL = 'send-agent-message';
 
+/** How long decision C waits before it looks for the message a second time. */
 const TRANSCRIPT_RECHECK_MS = 250;
 
 export interface SendAgentMessageHostDeps {
   assertTargetOwner: PipelineHostOwnerCheck;
+  /** Injected in tests; production reads the Labs gate and the Bot registry. */
   resolveBot?: Parameters<typeof resolveTask>[2];
+  /** Injected in tests; defaults to `dispatchPipelineProjectBotAction`. */
   dispatch?: typeof dispatchPipelineProjectBotAction;
+  /** Injected in tests; defaults to the chat-state service's transcript lookup. */
   hasTranscriptMessage?: (
     scope: { projectId: string; worktreeId: string },
     chatId: string,
     messageId: string,
   ) => Promise<boolean>;
+  /** Injected in tests; the decision C re-check delay. */
   transcriptRecheckMs?: number;
+  /** Injected in tests; defaults to the owned pipeline's verified grant. */
   resolveNativeGrant?: (
     caller: PipelineHostActionCaller,
   ) => Promise<PipelineNativeGrant | undefined>;
+  /** Injected in tests; defaults to the automation's Primary tab rule (CAN-9022). */
   primaryTab?: typeof automationPrimaryTabForStep;
+  /** Injected in tests; remembers the tab a run created for its automation. */
   rememberPrimaryTab?: typeof rememberAutomationPrimaryTabForStep;
 }
 
+/** The resolved target: where its tabs live, and how it is named. */
 interface SendTarget {
   kind: 'project' | 'bot';
+  /** The project or bot id. */
   id: string;
   taskId: string;
+  /** Where the task's tabs and transcripts live. */
   tabsProjectId: string;
   workspaceType?: WorkspaceType;
   chatId?: string;
+  /**
+   * CAN-9022: the automation's own tab in the Orchestrator's Primary scope,
+   * as resolved before the journal was read; `runOperation` settles it.
+   */
   primaryTab?: AutomationPrimaryTab;
+  /** CAN-9022: creates the automation's new tab beside the Primary. */
   primaryScopeTab?: true;
+  /**
+   * CAN-10645: `chatId` is the Bot's Primary, resolved from `primary` or from
+   * `home` with no chat (`defaulted`). A resumed attempt keeps its journaled
+   * chat instead.
+   */
   primary?: { defaulted: boolean };
+  /** Empty outputs with the target's ids set. */
   baseOutputs: Record<string, string>;
 }
 
+/** The port's response, read the way step 4 reads it. */
 const portResponseSchema = z.union([
   z.object({ ok: z.literal(true), result: z.unknown() }),
   z.object({
@@ -192,11 +226,6 @@ const CHAT_UNREADABLE_MESSAGE =
 const TIMED_OUT_MESSAGE =
   'Timed out before the chat confirmed the message. Check the chat before retrying: a retry sends it again.';
 
-const TIMED_OUT_UNSENT_MESSAGE =
-  'Timed out before the message could be sent. Nothing was sent.';
-
-const TIMEOUT_SETTLE_MS = 3_000;
-
 const STEER_TIMED_OUT_MESSAGE =
   'Timed out while steering the message. The chat had already queued it.';
 
@@ -231,6 +260,7 @@ function chatNotInTask(chatId: string, taskId: string): string {
   return `Chat \`${chatId}\` isn't in task \`${taskId}\``;
 }
 
+/** A port refusal as a typed failure; anything unmapped throws. */
 function mapRefusal(
   target: SendTarget,
   error: PortError,
@@ -247,6 +277,7 @@ function mapRefusal(
       return fail('not_found', error.message);
     case 'unknown_bot':
     case 'not_found':
+      // Worded like a missing target, so an owner boundary reveals nothing.
       if (target.chatId !== undefined) {
         return fail('not_found', chatNotInTask(target.chatId, target.taskId));
       }
@@ -288,6 +319,10 @@ function mapRefusal(
   }
 }
 
+/**
+ * The target and the owner check, before any type-specific refusal, journal
+ * read or dispatch. A cross-owner project reads like a missing one.
+ */
 async function resolveSendTarget(
   inputs: ResolvedSendAgentMessageInputs,
   caller: PipelineHostActionCaller,
@@ -295,6 +330,9 @@ async function resolveSendTarget(
   source: PipelineSenderSource,
 ): Promise<SendTarget> {
   const requested = inputs.target;
+  // CAN-9022: the Orchestrator entry step of an automation's own workflow
+  // routed the run to the Primary scope; this run's tab is found or opened
+  // there. Any other `home` target is refused as before.
   const primaryTab =
     requested.kind === 'bot' &&
     requested.taskId === BOT_PRIMARY_SCOPE_ID &&
@@ -373,6 +411,8 @@ async function resolveSendTarget(
     );
   }
   if (chatId !== undefined) {
+    // An unreadable task is an error, never proof the chat is missing.
+    // CAN-10128: route-following, so a daemon-served task reads the daemon.
     const { readTaskTabs } = await import('../project-discovery/runtime-state');
     const tabs = await readTaskTabs(resolved.tabsProjectId, resolved.taskId);
     const tab = tabs.find(
@@ -395,6 +435,12 @@ async function resolveSendTarget(
   return resolved;
 }
 
+/**
+ * CAN-10645: a Bot send's chat by the agent action's rule
+ * (`resolveBotPrimaryAddress`). `primary` with any admitted task names the
+ * current Primary; `home` with no chat does too, so a routine posts into the
+ * Primary instead of a new tab. Undefined keeps the requested address.
+ */
 async function primarySendChat(
   botId: string,
   taskId: string,
@@ -449,6 +495,7 @@ async function checkMissingTargetAuthor(
   }
 }
 
+/** The sender title's source: the execution's trusted fields, never step inputs. */
 function senderSource(
   caller: PipelineHostActionCaller,
   trusted: PipelineTrustedCaller,
@@ -489,9 +536,15 @@ const AUTHORITY_SETTINGS: Record<
   plan_mode: (settings) => settings.planMode !== undefined,
   plugins: (settings) => (settings.plugins?.length ?? 0) > 0,
   plugin_selections: (settings) => settings.pluginSelections !== undefined,
+  // The runner sends a plugin collection as its selections.
   plugin_collection_id: (settings) => settings.pluginSelections !== undefined,
 };
 
+/**
+ * The turn's model config. A `speed` sets both fields, as a stored speed does;
+ * on a provider without Codex speeds it is Regular, as the native send
+ * resolves it. An existing chat's override resolves the provider itself.
+ */
 function modelConfigOf(
   settings: SendAgentMessageSettings,
   providerType?: AgentProviderType,
@@ -520,6 +573,7 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** What main resolves from the request before anything is sent. */
 interface ResolvedSend {
   text: string;
   composition?: {
@@ -530,30 +584,40 @@ interface ResolvedSend {
   };
   turnOverride?: ChatSendTurnOverride;
   newChatSeed?: PipelineNewChatSeed;
+  /** `replace_empty_chat` in a run an automation started. */
   reuseStarterChat?: true;
+  /** `new_chat`: never the task's empty chat. */
   newChat?: true;
+  /** The banner, usage source and presentation of a run an automation started. */
   automationDispatch?: ChatSendAutomationDispatch;
+  /** The seed settings the run's native grant covers (CAN-5479). */
   nativeGrant?: PipelineNativeGrantSeed;
 }
 
 interface ResolvedSettings {
   turnOverride?: ChatSendTurnOverride;
   newChatSeed?: PipelineNewChatSeed;
+  /** What the owner must be allowed to use. */
   selections?: ChatTabPluginSelections;
   model?: string;
 }
 
+/** An existing chat's settings and the override the request resolves to. */
 interface ExistingChatOverride {
   tab: ExistingTabDispatchOptions;
   override: ChatSendTurnOverride;
 }
 
+/**
+ * An existing chat's per-turn override, before the prompt's references bind
+ * against the runtime it selects; refusals are worded for automations, so
+ * they read as validation.
+ */
 async function resolveExistingChatOverride(
   target: SendTarget,
   chatId: string,
   settings: SendAgentMessageSettings,
   unattended: boolean,
-  read: ServedChatReadOptions,
 ): Promise<ExistingChatOverride> {
   const [chatService, turn] = await Promise.all([
     import('../services/chat-service'),
@@ -565,7 +629,6 @@ async function resolveExistingChatOverride(
       target.tabsProjectId,
       target.taskId,
       chatId,
-      read,
     );
   } catch (error) {
     if (error instanceof chatService.ExistingTabDispatchTargetNotFoundError) {
@@ -603,6 +666,10 @@ async function resolveExistingChatOverride(
   }
 }
 
+/**
+ * CAN-10128: a daemon-served chat's settings refusal as a typed not-ready
+ * refusal; undefined for any other error.
+ */
 async function settingsUnservedRefusal(
   error: unknown,
 ): Promise<PipelineHostRefusal | undefined> {
@@ -613,6 +680,7 @@ async function settingsUnservedRefusal(
     : undefined;
 }
 
+/** The runtime an existing chat's turn runs on, for its prompt's references. */
 function existingChatRuntime({ tab, override }: ExistingChatOverride): {
   providerType?: AgentProviderType;
   executionHarness?: ModelHarness;
@@ -632,12 +700,17 @@ function existingChatRuntime({ tab, override }: ExistingChatOverride): {
   };
 }
 
+/**
+ * The override with the prompt's plugins joined after it, as the native
+ * session send joins them; then a terminal chat refuses settings it would not
+ * apply. The port commits the override before delivery, so this must run
+ * first (CAN-4549 parity).
+ */
 async function finishExistingChat(
   target: SendTarget,
   chatId: string,
   { tab, override: resolved }: ExistingChatOverride,
   referencedPluginSelections: ChatTabPluginSelections | undefined,
-  read: ServedChatReadOptions,
 ): Promise<ResolvedSettings> {
   let override = resolved;
   if (referencedPluginSelections) {
@@ -672,7 +745,6 @@ async function finishExistingChat(
           ? { pluginSelections: override.pluginSelections }
           : {}),
       },
-      read,
     );
   } catch (error) {
     throw (
@@ -680,6 +752,7 @@ async function finishExistingChat(
     );
   }
   return {
+    // An empty override (`{ version: 1 }`) leaves the chat's own settings.
     ...(Object.keys(override).some((key) => key !== 'version')
       ? { turnOverride: override }
       : {}),
@@ -690,12 +763,12 @@ async function finishExistingChat(
   };
 }
 
-function projectDefaultsScope(target: SendTarget): ModelDefaultsScope {
-  return modelDefaultsScope({
-    coworkProject: target.workspaceType === 'cowork',
-  });
-}
-
+/**
+ * A run an automation started gives a new chat that names a model, but no
+ * thinking level, the level its native send took (CAN-4551): the
+ * Orchestrator's own level, else the target surface's default for that
+ * model's provider. Otherwise the new chat takes the provider's generic one.
+ */
 async function withAutomationThinking(
   settings: SendAgentMessageSettings,
   caller: PipelineHostActionCaller,
@@ -714,19 +787,24 @@ async function withAutomationThinking(
   if (providerType === undefined) return settings;
   const { readPreferencesFile } = await import('../lib/preferences-store');
   const preferences = await readPreferencesFile();
-  const savedLevel = readModelDefaults(
-    preferences,
-    target.kind === 'bot' ? 'chat' : projectDefaultsScope(target),
-  ).byProvider?.[providerType]?.thinkingLevel;
   const thinkingLevel =
     target.kind === 'bot'
-      ? (preferences.appAdvisorThinkingLevel ?? savedLevel)
-      : savedLevel;
+      ? (preferences.appAdvisorThinkingLevel ??
+        preferences.defaultChatModelByProvider?.[providerType]?.thinkingLevel)
+      : (target.workspaceType === 'cowork'
+          ? preferences.defaultChatModelByProvider
+          : preferences.defaultWorktreeModelByProvider)?.[providerType]
+          ?.thinkingLevel;
   return thinkingLevel === undefined
     ? settings
     : { ...settings, thinkingEffort: thinkingLevel };
 }
 
+/**
+ * A run an automation started opens an Orchestrator chat with the
+ * Orchestrator's default plugins under any it chooses, as its native send did
+ * (CAN-4551); a chosen selection otherwise replaces the defaults.
+ */
 async function automationPluginDefaults(
   caller: PipelineHostActionCaller,
   target: SendTarget,
@@ -742,6 +820,7 @@ async function automationPluginDefaults(
       import('../lib/preferences-store'),
       import('../bots/bot-settings'),
     ]);
+  // The Orchestrator's defaults for the default Bot, a custom Bot's own.
   const defaults = await readBotTurnPluginSelections(
     botIdOf(target.id),
     await readPreferencesFile(),
@@ -749,33 +828,21 @@ async function automationPluginDefaults(
   return defaults && hasAnySelections(defaults) ? defaults : undefined;
 }
 
+/** A new chat's named model, validated, with the provider it runs on. */
 interface NewChatModel {
   model?: string;
   providerType?: AgentProviderType;
   executionHarness?: ModelHarness;
 }
 
-async function runWorkOwner(
-  target: SendTarget,
-  { owner }: PipelineSenderSource,
-): Promise<WorkOwner | undefined> {
-  if (
-    target.kind !== 'project' ||
-    (owner.kind !== 'organization' && owner.kind !== 'personal')
-  )
-    return undefined;
-  const { resolveRunWorkOwner, RUN_OWNER_NOT_BILLABLE } =
-    await import('../agents/work-owner');
-  const workOwner = await resolveRunWorkOwner(target.id, owner);
-  if (workOwner === undefined)
-    throw new PipelineHostRefusal('target_not_ready', RUN_OWNER_NOT_BILLABLE);
-  return workOwner;
-}
-
+/**
+ * The new chat's model: a known model with an available provider. An Agent
+ * that inherits the default model is pinned to the destination's default to
+ * find that provider, as the native send pins it (CAN-5479).
+ */
 async function resolveNewChatModel(
   settings: SendAgentMessageSettings,
   target: SendTarget,
-  source: PipelineSenderSource,
   unattended: boolean,
 ): Promise<NewChatModel> {
   if (settings.model === undefined) return {};
@@ -787,44 +854,51 @@ async function resolveNewChatModel(
   if (isInheritingAgentModel(known)) {
     const { pinInheritingAgentToDestination } =
       await import('../agents/agent-default-model');
-    const workOwner = await runWorkOwner(target, source);
     try {
       model = await pinInheritingAgentToDestination(
         known,
         target.kind === 'bot' ? target.tabsProjectId : target.id,
-        {
-          ...(unattended && { approvalCompatibleDefault: true }),
-          ...(workOwner && { workOwner }),
-        },
+        unattended ? { approvalCompatibleDefault: true } : undefined,
       );
     } catch (error) {
       throw validation(messageOf(error));
     }
   }
+  // A known Agent whose base model is unavailable has no provider.
   const providerType = getProviderForModel(model);
   if (providerType === undefined) {
     throw validation(`${LABEL} "model" isn't available right now`);
   }
   const executionHarness = getExecutionHarnessForModel(model);
   return {
+    // Project chat creation takes the Agent itself, never a route, and pins
+    // it to the project's default itself; an Orchestrator chat takes it as
+    // pinned here.
     model: target.kind === 'bot' ? model : known,
     providerType,
     ...(executionHarness !== undefined ? { executionHarness } : {}),
   };
 }
 
+/**
+ * The runtime the destination's default model gives a new chat that names no
+ * model: the Orchestrator's default, else the surface's lane default. Only a
+ * send that needs it resolves it; lane resolution can be slow. `undefined`
+ * when no default is dispatchable.
+ */
 async function resolveDefaultRuntime(
   target: SendTarget,
-  source: PipelineSenderSource,
   unattended: boolean,
 ): Promise<NewChatModel | undefined> {
-  const workOwner = await runWorkOwner(target, source);
   const [{ readPreferencesFile }, lanes] = await Promise.all([
     import('../lib/preferences-store'),
     import('../lib/default-model-lane-resolver'),
   ]);
   const preferences = await readPreferencesFile();
-  const scope = projectDefaultsScope(target);
+  const scope =
+    target.kind === 'project' && target.workspaceType === 'cowork'
+      ? 'chat'
+      : 'worktree';
   const model =
     target.kind === 'bot'
       ? (
@@ -836,7 +910,7 @@ async function resolveDefaultRuntime(
           await lanes.resolveOptionalLaneAwareDefaultSelection(
             preferences,
             scope,
-            { workspaceId: target.id, ...(workOwner && { workOwner }) },
+            { workspaceId: target.id },
             unattended
               ? lanes.approvalCompatibleDefaultProvider(preferences, scope)
               : undefined,
@@ -852,6 +926,11 @@ async function resolveDefaultRuntime(
   };
 }
 
+/**
+ * The interface mode a new chat starts in. A run an automation started keeps
+ * it only for a Claude chat, as the native send did, in the form a Claude chat
+ * persists; others refuse it for a model that isn't Claude.
+ */
 async function newChatInterfaceMode(
   settings: SendAgentMessageSettings,
   named: NewChatModel,
@@ -875,9 +954,11 @@ async function newChatInterfaceMode(
   return getPersistedClaudeChatInterfaceMode(mode);
 }
 
+/** A new chat's seed; the orchestration applies the agent-originated and bot seed rules. */
 async function resolveNewChat(
   settings: SendAgentMessageSettings,
   named: NewChatModel,
+  /** The default model's runtime, when the send resolved it. */
   defaults: NewChatModel | undefined,
   automation: boolean,
   referencedPluginSelections: ChatTabPluginSelections | undefined,
@@ -931,12 +1012,21 @@ async function resolveNewChat(
     ...(interfaceMode !== undefined ? { interfaceMode } : {}),
   };
   return {
+    // Any seed setting forces a new chat; without one an empty chat is reused.
     ...(Object.keys(seed).length > 0 ? { newChatSeed: seed } : {}),
     ...(selections ? { selections } : {}),
     ...(model !== undefined ? { model } : {}),
   };
 }
 
+/**
+ * The package for the chat a send step in an automation's run creates,
+ * resolved again for each send so no package path is kept: a converted
+ * capability package install's (CAN-5479), else the part of the run's own
+ * package bound to the step, as a shared workflow's packaged skills and
+ * plugins are. A package that isn't intact fails the step, as it failed the
+ * native prompt.
+ */
 async function automationPackageOverlay(
   caller: PipelineHostActionCaller,
   target: SendTarget,
@@ -957,6 +1047,13 @@ async function automationPackageOverlay(
   }
 }
 
+/**
+ * A run an automation started sends as the automation's own chat actions did
+ * (CAN-4551): the `automation_info` banner, the automation usage source, the
+ * run's owner, a scheduled run's chat staying behind the current tab, the
+ * writes a converted chat automation allowed on shared connections (CAN-6252)
+ * and, for a converted install, its package.
+ */
 async function automationRunDispatch(
   caller: PipelineHostActionCaller,
   target: SendTarget,
@@ -972,6 +1069,8 @@ async function automationRunDispatch(
   } = await import('../automations/owned-pipeline-writes');
   const sharedConnectionWrites =
     await ownedPipelineSendSharedConnectionWrites(caller);
+  // CAN-8019: the same conditions hand the step's turn the trusted
+  // republish context.
   const artifactRepublishAutomationId =
     await ownedPipelineSendArtifactRepublishAutomationId(caller);
   return {
@@ -989,6 +1088,13 @@ async function automationRunDispatch(
   };
 }
 
+/**
+ * In a run an automation started, its gate command's output goes into the
+ * text's gate tokens, as the native chat actions do (CAN-4551). The text and
+ * references map together, so a token inside a reference is left alone and
+ * every reference moves with the text. The output is inserted as written,
+ * never evaluated. Without a recorded output the tokens stay.
+ */
 function withGateOutput(
   inputs: ResolvedSendAgentMessageInputs,
   caller: PipelineHostActionCaller,
@@ -1014,17 +1120,28 @@ function withGateOutput(
   };
 }
 
+/**
+ * `attachment_paths`, each an existing file inside the target task's
+ * attachments folder by realpath: no `..`, no symlink out, never the folder
+ * itself. The paths are sent as written, so attachment prompt contexts still
+ * name them. Messages never echo a path.
+ */
 async function containAttachmentPaths(
   target: SendTarget,
   paths: readonly string[],
 ): Promise<string[]> {
+  // No files to contain: a task need not have an attachments folder yet.
   if (paths.length === 0) return [];
+  // The folder chat delivery reads: the Orchestrator's and Cowork's managed
+  // folders, else the worktree's.
   const { resolveAgentAttachmentsDir } =
     await import('../lib/agent-attachments');
   const folder = resolveAgentAttachmentsDir(
     target.tabsProjectId,
     target.taskId,
   );
+  // A custom Bot's folder sits in its own home (CAN-7410): its entry guard
+  // runs first.
   const { guardBotEntry } = await import('../bots/bot-entry-guard');
   await guardBotEntry(target.tabsProjectId, [folder]);
   let root: string;
@@ -1059,27 +1176,6 @@ async function containAttachmentPaths(
   return [...paths];
 }
 
-const ATTACHMENT_MISSING_MESSAGE = `${LABEL} "attachments" names a file that can't be found in the step's working folder`;
-
-const ATTACHMENT_MOVED_MESSAGE = `${LABEL} "attachments" must name a file inside the step's working folder`;
-
-export async function unmovedAttachments(
-  paths: readonly string[],
-  resuming: boolean,
-): Promise<string[]> {
-  for (const value of paths) {
-    let real: string;
-    try {
-      real = await realpath(value);
-    } catch {
-      if (resuming) continue;
-      throw validation(ATTACHMENT_MISSING_MESSAGE);
-    }
-    if (real !== value) throw validation(ATTACHMENT_MOVED_MESSAGE);
-  }
-  return [...paths];
-}
-
 function hasPluginReference(inputs: ResolvedSendAgentMessageInputs): boolean {
   return (
     inputs.textReferences?.some((reference) => reference.kind === 'plugin') ??
@@ -1087,6 +1183,7 @@ function hasPluginReference(inputs: ResolvedSendAgentMessageInputs): boolean {
   );
 }
 
+/** The text with its references bound against the runtime the turn runs on. */
 async function resolvePromptText(
   inputs: ResolvedSendAgentMessageInputs,
   workspace: { projectId: string; worktreeId: string },
@@ -1104,6 +1201,8 @@ async function resolvePromptText(
   const { resolveConfiguredPrompt } =
     await import('../lib/configured-prompt-resolution');
   try {
+    // A plugin reference binds to the provider and harness, as the native
+    // send binds it (CAN-5479).
     const resolved = await resolveConfiguredPrompt({
       ...workspace,
       ...runtime,
@@ -1120,6 +1219,7 @@ async function resolvePromptText(
         : {}),
     };
   } catch (error) {
+    // Its messages can carry reference paths; log the type only.
     logMainProcessWarn(`[pipeline-host] ${LABEL} references unresolved`, {
       errorType: errorType(error),
     });
@@ -1129,6 +1229,12 @@ async function resolvePromptText(
   }
 }
 
+/**
+ * The new chat's seed settings a native grant covers (CAN-5479): only when
+ * the step asks for exactly the grant's authority, which the generated step
+ * does, and brings no plugin through its references. Anything else is left
+ * to D11.
+ */
 function grantedSeed(
   inputs: ResolvedSendAgentMessageInputs,
   target: SendTarget,
@@ -1149,6 +1255,7 @@ function grantedSeed(
         ...(settings.plugins !== undefined
           ? { plugins: settings.plugins }
           : {}),
+        // A project chat's model isn't D11 authority.
         ...(target.kind === 'bot' && settings.model !== undefined
           ? { model: settings.model }
           : {}),
@@ -1174,16 +1281,19 @@ function grantedSeed(
   return Object.keys(covered).length > 0 ? covered : undefined;
 }
 
+/** Settings, references and plugin authorization; no effects. */
 async function resolveSend(
   inputs: ResolvedSendAgentMessageInputs,
   caller: PipelineHostActionCaller,
   target: SendTarget,
-  source: PipelineSenderSource,
   agentOriginated: boolean,
   grant: PipelineNativeGrant | undefined,
+  /** A resumed attempt whose message may already be in (past `creating`). */
   resuming = false,
 ): Promise<ResolvedSend> {
   const { settings } = inputs;
+  // D11: the orchestration's `changesAuthority` is the backstop, and also
+  // catches plugins that `text_references` bring.
   if (
     agentOriginated &&
     target.chatId !== undefined &&
@@ -1196,6 +1306,8 @@ async function resolveSend(
       AGENT_AUTHORITY_MESSAGE,
     );
   }
+  // Legacy file references name absolute paths no step contains; an agent's
+  // run binds files through `text_references`, which stay in the workspace.
   if (agentOriginated && inputs.fileReferences !== undefined) {
     throw new PipelineHostRefusal(
       'authorization_conflict',
@@ -1205,9 +1317,9 @@ async function resolveSend(
   const attachmentPaths =
     inputs.attachmentPaths !== undefined
       ? await containAttachmentPaths(target, inputs.attachmentPaths)
-      : inputs.attachments
-        ? await unmovedAttachments(inputs.attachments, resuming)
-        : undefined;
+      : inputs.attachments;
+  // Default-Bot prompts resolve against the Orchestrator workspace, as
+  // automations do; a custom Bot's against the task it sends to.
   const workspace =
     target.kind === 'project'
       ? { projectId: target.id, worktreeId: target.taskId }
@@ -1220,17 +1332,16 @@ async function resolveSend(
   const automation = caller.initiator?.kind === 'automation';
   let prompt: Awaited<ReturnType<typeof resolvePromptText>>;
   let resolvedSettings: ResolvedSettings;
+  // What the run's accounts are checked against (CAN-6233): an existing
+  // chat's turn runs on its own selections (or the override) and the project
+  // defaults it inherits, even when the step names no plugins.
   let accountSelections: () => Promise<ChatTabPluginSelections | undefined>;
   if (target.chatId !== undefined) {
-    const { workflowBotChatRead } =
-      await import('../agent-messaging/workflow-bot-chat-read');
-    const read = target.kind === 'bot' ? workflowBotChatRead(source) : {};
     const existing = await resolveExistingChatOverride(
       target,
       target.chatId,
       settings,
       automation,
-      read,
     );
     prompt = await resolvePromptText(
       inputs,
@@ -1242,7 +1353,6 @@ async function resolveSend(
       target.chatId,
       existing,
       prompt.referencedPluginSelections,
-      read,
     );
     const chatId = target.chatId;
     const chatSelections =
@@ -1252,6 +1362,8 @@ async function resolveSend(
     > => {
       const { resolveBackgroundChatPluginSelections } =
         await import('../plugins/global-plugin-overlay');
+      // Only an automation's run reads it, and loads none of the accounts
+      // an "All projects" fill put in the project (CAN-10104).
       return resolveBackgroundChatPluginSelections(chatSelections, {
         projectId: target.tabsProjectId,
         worktreeId: target.taskId,
@@ -1260,19 +1372,17 @@ async function resolveSend(
       });
     };
   } else {
-    const named = await resolveNewChatModel(
-      settings,
-      target,
-      source,
-      automation,
-    );
+    const named = await resolveNewChatModel(settings, target, automation);
+    // With no model, the default model decides what a plugin reference binds
+    // to and, in a run an automation started, whether a Claude interface mode
+    // and Ultra fast apply (CAN-5479).
     const defaults =
       named.providerType === undefined &&
       (hasPluginReference(inputs) ||
         (automation &&
           (settings.interfaceMode !== undefined ||
             settings.speed === 'ultrafast')))
-        ? await resolveDefaultRuntime(target, source, automation)
+        ? await resolveDefaultRuntime(target, automation)
         : undefined;
     const runtime = named.providerType !== undefined ? named : defaults;
     prompt = await resolvePromptText(inputs, workspace, {
@@ -1297,6 +1407,8 @@ async function resolveSend(
       prompt.referencedPluginSelections,
       await automationPluginDefaults(caller, target),
     );
+    // A new project chat also inherits the project's defaults, as the
+    // native prompt's check merges them.
     const newChatSelections = resolvedSettings.selections;
     const projectId = target.kind === 'project' ? target.id : undefined;
     accountSelections = async (): Promise<
@@ -1305,19 +1417,26 @@ async function resolveSend(
       if (projectId === undefined) return newChatSelections;
       const [
         { readAutomationProjectDefaults },
-        { resolveAutomationPromptPlugins },
+        { mergePluginSelections },
+        { withoutAccountsPickedOver },
       ] = await Promise.all([
         import('../plugins/global-plugin-overlay'),
-        import('../agent-messaging/turn-override'),
+        import('../lib/plugin-selection-utils'),
+        import('@canopy/desktop-shared/lib/effective-plugin-selections'),
       ]);
+      // As the new chat's session inherits them (CAN-10104); a layer that
+      // can't be read gives the session none either.
       const inherited = await readAutomationProjectDefaults(projectId).catch(
         () => undefined,
       );
-      return resolveAutomationPromptPlugins(
-        inherited,
-        undefined,
-        newChatSelections,
-      );
+      // The chat's own account pick stands in for the project's other
+      // account of that connector, as its session layers them.
+      return newChatSelections
+        ? mergePluginSelections(
+            withoutAccountsPickedOver(inherited, newChatSelections),
+            newChatSelections,
+          )
+        : inherited;
     };
   }
 
@@ -1354,6 +1473,9 @@ async function resolveSend(
       );
     }
   }
+  // A run an automation started sends as the accounts its automation names,
+  // or as a connector's only account; anything else stops the step before
+  // anything is sent, as the automation's own send does (CAN-6233).
   if (automation) {
     const { assertAutomationAccountsReady } =
       await import('../automations/automation-account-preflight');
@@ -1368,6 +1490,8 @@ async function resolveSend(
         ...(target.kind === 'project' && target.taskId !== undefined
           ? { scope: { projectId: target.id, worktreeId: target.taskId } }
           : {}),
+        // The chat's session layers (the person's global defaults
+        // included), as the dispatched turn loads them.
         target: {
           projectId: target.tabsProjectId,
           worktreeId: target.taskId,
@@ -1378,6 +1502,11 @@ async function resolveSend(
       throw new PipelineHostRefusal('target_not_ready', messageOf(error));
     }
   } else if (!resuming) {
+    // A run a person started keeps the attended rule, but an account the
+    // step names ("Send as") that is gone or not connected stops it rather
+    // than leaving the connector out of the turn (CAN-7186). A resumed
+    // attempt replays its journaled IDs instead: its message may already
+    // be accepted, so it is never reported as unsent.
     const { assertWorkflowStepAccountsReady } =
       await import('../automations/automation-account-preflight');
     try {
@@ -1387,6 +1516,7 @@ async function resolveSend(
     }
   }
 
+  // Resolved file references win over legacy ones, as in the native send.
   const fileReferences = prompt.fileReferences ?? inputs.fileReferences;
   const composition = {
     ...(fileReferences?.length ? { fileReferences } : {}),
@@ -1414,12 +1544,14 @@ async function resolveSend(
   };
 }
 
+/** The accepted send: what both the outputs and the record are built from. */
 interface Acceptance {
   chatId: string;
   chatCreated: boolean;
   input: AcceptedInput;
 }
 
+/** The receipt names the planned target, or the step fails loudly. */
 function assertAddressed(
   target: SendTarget,
   address: { taskId: string; projectId?: string; botId?: string },
@@ -1528,20 +1660,24 @@ async function defaultHasTranscriptMessage(
   return isWorktreeChatMessageCommitted({ ...scope, chatId }, messageId);
 }
 
+/** The operation's accepted result, held while its `done` write lands. */
 interface Settled {
   result?: PipelineHostActionResult;
+  /** The queued send while its steer is in flight (decision E). */
   queued?: {
     outputs: Record<string, string>;
     chatSend: PipelineChatSendRecord;
   };
 }
 
+/** Records the terminal result; a failed write is logged and changes nothing. */
 async function finalize(
   artifactsDir: string,
   record: SendJournalRecord,
   settled: Settled,
   result: PipelineHostActionResult,
 ): Promise<PipelineHostActionResult> {
+  // A malformed record is never journaled; the executor refuses it as well.
   if (
     result.chatSend !== undefined &&
     parsePipelineChatSendRecord(result.chatSend) === undefined
@@ -1561,6 +1697,7 @@ async function finalize(
   return result;
 }
 
+/** The chat the journal names, for a result that never reached acceptance. */
 function recordedChatOutputs(
   record: SendJournalRecord,
 ): Record<string, string> {
@@ -1572,6 +1709,11 @@ function recordedChatOutputs(
     : {};
 }
 
+/**
+ * CAN-9022: the automation's tab for this attempt. A resumed attempt keeps
+ * the journaled choice: a create replays its fixed tab ID, a reuse sends to
+ * the same chat. A new attempt reuses the automation's open tab or opens one.
+ */
 function settlePrimaryTab(
   target: SendTarget,
   read: Awaited<ReturnType<typeof readSendJournal>>,
@@ -1592,6 +1734,12 @@ function settlePrimaryTab(
   }
 }
 
+/**
+ * CAN-10645: a routine defaulted into a Bot's Primary keeps its plugins and
+ * accounts for its turn, but not the new chat's model, thinking, speed, modes
+ * or interface: an automation's model change resets the chat's session, and
+ * the Primary keeps its own runtime and modes.
+ */
 function withPrimaryTurnSettings(
   inputs: ResolvedSendAgentMessageInputs,
 ): ResolvedSendAgentMessageInputs {
@@ -1617,6 +1765,7 @@ function newRecord(
     fingerprint,
     phase: creating ? 'creating' : 'sending',
     ids: {
+      // UUIDs: OpenCode needs them.
       commandId: randomUUID(),
       userMessageId: randomUUID(),
       ...(creating
@@ -1632,13 +1781,9 @@ function newRecord(
 
 type SendOutcome =
   | { kind: 'accepted'; acceptance: Acceptance }
-  | {
-      kind: 'refused';
-      result: PipelineHostActionResult;
-      transient: boolean;
-      unsure?: true;
-    };
+  | { kind: 'refused'; result: PipelineHostActionResult; transient: boolean };
 
+/** Refusals that can clear by themselves: not journaled, so a resume sends again. */
 const TRANSIENT_REFUSALS: ReadonlySet<string> = new Set([
   'owner_context_unavailable',
   'stale_ui_state',
@@ -1650,81 +1795,11 @@ function refused(target: SendTarget, error: PortError): SendOutcome {
     kind: 'refused',
     result: mapRefusal(target, error),
     transient: TRANSIENT_REFUSALS.has(error.code),
-    ...(UNSURE_REFUSALS.has(error.code) && { unsure: true as const }),
   };
 }
 
-const UNSURE_REFUSALS: ReadonlySet<string> = new Set([
-  'in_progress',
-  'idempotency_conflict',
-]);
-
-const OUT_OF_CREDITS_MESSAGE =
-  "Couldn't send this message because it ran out of credits.";
-
+/** Creates the chat with its first message, or sends to the given chat. */
 async function dispatchSend(
-  target: SendTarget,
-  record: SendJournalRecord,
-  resolved: ResolvedSend,
-  source: PipelineSenderSource,
-  deps: SendAgentMessageHostDeps,
-  artifactsDir: string,
-  hostCaller: PipelineHostActionCaller,
-): Promise<SendOutcome> {
-  const { SendCreditsRefusedError, takeSendCreditsRefusal } =
-    await import('../lib/send-billing-refusal');
-  const outOfCredits = (): SendOutcome | undefined => {
-    const credits = takeSendCreditsRefusal(record.ids.userMessageId);
-    return credits === undefined
-      ? undefined
-      : refusedForCredits(target, credits);
-  };
-  let sent: SendOutcome;
-  try {
-    sent = await dispatchSendUnchecked(
-      target,
-      record,
-      resolved,
-      source,
-      deps,
-      artifactsDir,
-      hostCaller,
-    );
-  } catch (error) {
-    if (error instanceof SendCreditsRefusedError) {
-      takeSendCreditsRefusal(record.ids.userMessageId);
-      return refusedForCredits(target, error.credits);
-    }
-    throw error;
-  }
-  return sent.kind === 'refused' ? (outOfCredits() ?? sent) : sent;
-}
-
-function refusedForCredits(
-  target: SendTarget,
-  credits: ConcreteModelCreditsRefusal,
-): SendOutcome {
-  const { billingOwner, signInProvider } = credits;
-  return {
-    kind: 'refused',
-    result: {
-      status: 'failure',
-      failureReason: 'no_credits',
-      error: OUT_OF_CREDITS_MESSAGE,
-      outputs: { ...target.baseOutputs },
-      creditsRefusal: {
-        billingOwner:
-          billingOwner === undefined
-            ? ''
-            : serializeWorkspaceContext(billingOwner),
-        ...(signInProvider === undefined ? {} : { signInProvider }),
-      },
-    },
-    transient: false,
-  };
-}
-
-async function dispatchSendUnchecked(
   target: SendTarget,
   record: SendJournalRecord,
   resolved: ResolvedSend,
@@ -1782,6 +1857,9 @@ async function dispatchSendUnchecked(
               ? { createTabCommandId: ids.createTabCommandId }
               : {}),
           },
+          // The orchestration awaits this before it sends the message, so a
+          // replay always finds the chat it chose. A failed write stops the send
+          // rather than open a window for a second message.
           onChatResolved: async ({ chatId, created }) => {
             record.ids.tabId = chatId;
             if (created) delete record.ids.reusedTab;
@@ -1790,6 +1868,8 @@ async function dispatchSendUnchecked(
             record.chatCreated = created;
             record.phase = 'sending';
             await writeSendJournal(artifactsDir, record);
+            // CAN-9022: the automation's tab from now on, before the message
+            // is sent, so a failed send never leaves a second tab next run.
             if (target.primaryScopeTab)
               await (
                 deps.rememberPrimaryTab ?? rememberAutomationPrimaryTabForStep
@@ -1830,6 +1910,7 @@ async function dispatchSendUnchecked(
             taskId: target.taskId,
             chatId,
             text: resolved.text,
+            // A pipeline's message waits for a code task's setup.
             ...(target.workspaceType !== 'cowork'
               ? { queueForSetup: true }
               : {}),
@@ -1873,11 +1954,13 @@ async function dispatchSendUnchecked(
   };
 }
 
+/** A steer's result; a transient refusal isn't journaled (see `TRANSIENT_REFUSALS`). */
 interface SteerOutcome {
   result: PipelineHostActionResult;
   transient?: boolean;
 }
 
+/** Steers a queued message into the running turn; the state table's steer rows. */
 async function steerQueued(
   target: SendTarget,
   record: SendJournalRecord,
@@ -1892,6 +1975,7 @@ async function steerQueued(
   try {
     await writeSendJournal(artifactsDir, record);
   } catch (error) {
+    // The replay redoes the send and the steer with the same IDs either way.
     logMainProcessWarn(
       `[pipeline-host] ${LABEL} could not record its queued message`,
       { errorType: errorType(error) },
@@ -1923,6 +2007,7 @@ async function steerQueued(
     return { result: success(target, record, acceptance, 'steered') };
   }
   if (steer.error.code === 'missing_capability') {
+    // D7: the message stays queued; that is not a failure.
     return {
       result: success(
         target,
@@ -1938,6 +2023,8 @@ async function steerQueued(
     steer.error.code === 'agent_origin_unavailable' ||
     steer.error.code === 'owner_context_unavailable'
   ) {
+    // Decision C: the turn may have taken the row between the send and the
+    // steer, and its transcript write may still be landing.
     const hasMessage = deps.hasTranscriptMessage ?? defaultHasTranscriptMessage;
     const scope = {
       projectId: target.tabsProjectId,
@@ -1954,6 +2041,8 @@ async function steerQueued(
       return { result: success(target, record, acceptance, 'sent') };
     }
   }
+  // The message was accepted before the steer failed: keep it on the result
+  // so a delivered message is never hidden (decision E).
   const { outputs, chatSend } = sendOutcome(
     target,
     record,
@@ -1961,6 +2050,7 @@ async function steerQueued(
     'queued',
   );
   if (steer.error.code === 'not_found') {
+    // The chat exists; the queued row is gone and the turn didn't take it.
     return {
       result: failure(
         target,
@@ -1977,77 +2067,6 @@ async function steerQueued(
   };
 }
 
-interface SendProgress {
-  target?: SendTarget;
-  record?: SendJournalRecord;
-  mayHoldEarlier?: boolean;
-  sending?: Promise<unknown>;
-  unsent?: boolean;
-}
-
-function mayHoldEarlier(
-  read: Awaited<ReturnType<typeof readSendJournal>>,
-): boolean {
-  return (
-    read.kind !== 'absent' &&
-    !(read.kind === 'present' && read.record.unsent === true)
-  );
-}
-
-function undeliveredOutputs(
-  unsent: boolean,
-  record: SendJournalRecord | undefined,
-): Record<string, string> {
-  return unsent
-    ? { state: 'not_sent' }
-    : {
-        state: 'unconfirmed',
-        ...(record && { message_id: record.ids.userMessageId }),
-      };
-}
-
-function savedWithoutTurn(
-  target: SendTarget,
-  record: SendJournalRecord,
-  error: MessageSavedWithoutTurnError,
-): PipelineHostActionResult {
-  const chatId = target.chatId ?? record.chatId;
-  if (chatId === undefined) throw error;
-  const { outputs, chatSend } = sendOutcome(
-    target,
-    record,
-    {
-      chatId,
-      chatCreated: record.chatCreated ?? false,
-      input: {
-        address:
-          target.kind === 'project'
-            ? { projectId: target.id, taskId: target.taskId, chatId }
-            : { botId: target.id, taskId: target.taskId, chatId },
-        acceptedAt: error.acceptedAt,
-        disposition: 'started',
-        messageId: record.ids.userMessageId,
-        watcherReceipts: [],
-      },
-    },
-    'sent',
-  );
-  return failure(target, 'target_not_ready', error.message, outputs, chatSend);
-}
-
-async function keepUnsent(
-  artifactsDir: string,
-  record: SendJournalRecord,
-): Promise<void> {
-  record.unsent = true;
-  await writeSendJournal(artifactsDir, record).catch((error: unknown) =>
-    logMainProcessWarn(
-      `[pipeline-host] ${LABEL} could not record that nothing was sent`,
-      { errorType: errorType(error) },
-    ),
-  );
-}
-
 async function runOperation(
   inputs: ResolvedSendAgentMessageInputs,
   caller: PipelineHostActionCaller,
@@ -2057,64 +2076,12 @@ async function runOperation(
   fingerprint: string,
   grant: PipelineNativeGrant | undefined,
 ): Promise<PipelineHostActionResult> {
-  const progress: SendProgress = {};
-  try {
-    return await sendOnce(
-      inputs,
-      caller,
-      deps,
-      signal,
-      controls,
-      fingerprint,
-      grant,
-      progress,
-    );
-  } catch (error) {
-    if (signal.aborted || caller.initiator?.kind !== 'automation') throw error;
-    const { target, record, sending } = progress;
-    const earlier =
-      progress.mayHoldEarlier ??
-      (await readSendJournal(controls.artifactsDir, caller.idempotencyKey).then(
-        mayHoldEarlier,
-        () => true,
-      ));
-    const { isUnsentRefusal } =
-      await import('../agent-messaging/send-orchestration');
-    const unsent = !earlier && (!sending || isUnsentRefusal(error));
-    const refusal = error instanceof PipelineHostRefusal ? error : undefined;
-    if (!refusal) logMainProcessError(`[pipeline-host] ${LABEL} failed`, error);
-    return {
-      status: 'failure',
-      failureReason: refusal?.failureReason ?? 'target_not_ready',
-      error: messageOf(error),
-      outputs: {
-        ...(target?.baseOutputs ?? emptySendAgentMessageOutputs()),
-        ...(record && recordedChatOutputs(record)),
-        ...undeliveredOutputs(unsent, record),
-      },
-    };
-  }
-}
-
-async function sendOnce(
-  inputs: ResolvedSendAgentMessageInputs,
-  caller: PipelineHostActionCaller,
-  deps: SendAgentMessageHostDeps,
-  signal: AbortSignal,
-  controls: PipelineHostActionControls,
-  fingerprint: string,
-  grant: PipelineNativeGrant | undefined,
-  progress: SendProgress,
-): Promise<PipelineHostActionResult> {
   const { artifactsDir } = controls;
   const trusted = pipelineTrustedCaller(caller);
   const source = senderSource(caller, trusted);
   const target = await resolveSendTarget(inputs, caller, deps, source);
-  progress.target = target;
 
   const read = await readSendJournal(artifactsDir, caller.idempotencyKey);
-  const earlier = mayHoldEarlier(read);
-  progress.mayHoldEarlier = earlier;
   if (read.kind === 'corrupt') {
     throw new PipelineHostRefusal('target_not_ready', CHAT_UNREADABLE_MESSAGE);
   }
@@ -2126,6 +2093,7 @@ async function sendOnce(
       );
     }
     if (read.record.phase === 'done') {
+      // A journaled failure is not retried under the same key.
       if (read.record.result) return read.record.result;
       throw new PipelineHostRefusal(
         'target_not_ready',
@@ -2134,6 +2102,8 @@ async function sendOnce(
     }
   }
   if (target.primaryTab) settlePrimaryTab(target, read);
+  // CAN-10645: a resumed attempt sends to the chat its first attempt chose,
+  // even after the Bot's Primary moved, so it never sends a second copy.
   if (
     target.primary &&
     read.kind === 'present' &&
@@ -2142,11 +2112,11 @@ async function sendOnce(
     target.chatId = read.record.chatId;
     target.baseOutputs = { ...target.baseOutputs, chat_id: read.record.chatId };
   }
+  // A resumed attempt keeps its IDs, so every dispatch below replays.
   const record =
     read.kind === 'present'
       ? read.record
       : newRecord(caller, fingerprint, target);
-  progress.record = record;
 
   const resolved = await resolveSend(
     withGateOutput(
@@ -2155,16 +2125,20 @@ async function sendOnce(
     ),
     caller,
     target,
-    source,
     trusted.agentOrigin !== undefined,
     grant,
+    // From `sending` on, the message may already be in: replay recovers it
+    // by its journaled IDs. Before that nothing was sent, so it is checked.
+    // Accepted trade-off (CAN-7186): an attempt that stopped after writing
+    // `sending` but before acceptance resumes unchecked, since neither the
+    // transcript (a queued message isn't in it) nor the chat port can prove
+    // the message was never accepted, and a refusal then could hide one that
+    // was.
     read.kind === 'present' && read.record.phase !== 'creating',
   );
 
   const settled: Settled = {};
   controls.registerTimeoutFinalizer(async () => {
-    if (progress.sending && !settled.result)
-      await Promise.race([progress.sending, delay(TIMEOUT_SETTLE_MS)]);
     if (settled.result) return settled.result;
     const journaled = await readSendJournal(
       artifactsDir,
@@ -2183,23 +2157,24 @@ async function sendOnce(
         chatSend,
       );
     }
-    const unsent = progress.unsent ?? (!earlier && !progress.sending);
     return failure(
       target,
       'target_not_ready',
-      unsent ? TIMED_OUT_UNSENT_MESSAGE : TIMED_OUT_MESSAGE,
-      { ...recordedChatOutputs(record), ...undeliveredOutputs(unsent, record) },
+      TIMED_OUT_MESSAGE,
+      recordedChatOutputs(record),
     );
   });
 
-  if (read.kind === 'absent' || record.unsent) {
+  if (read.kind === 'absent') {
+    // The last signal check, against the caller that started the operation;
+    // a caller that joins it shares that outcome. Once the IDs are on disk,
+    // dispatch may start and the operation runs to completion whatever its
+    // callers do.
     signal.throwIfAborted();
-    delete record.unsent;
     await writeSendJournal(artifactsDir, record);
   }
 
-  const creating = target.chatId === undefined;
-  const sending = dispatchSend(
+  const sent = await dispatchSend(
     target,
     record,
     resolved,
@@ -2207,47 +2182,20 @@ async function sendOnce(
     deps,
     artifactsDir,
     caller,
-  ).then(
-    (outcome) => {
-      if (outcome.kind === 'refused')
-        progress.unsent =
-          !earlier &&
-          !outcome.unsure &&
-          !(creating && record.chatId !== undefined);
-      return outcome;
-    },
-    (error: unknown) => {
-      if (error instanceof MessageSavedWithoutTurnError) return error;
-      throw error;
-    },
   );
-  progress.sending = sending.catch(() => undefined);
-  const sent = await sending;
-  if (sent instanceof MessageSavedWithoutTurnError)
-    return finalize(
-      artifactsDir,
-      record,
-      settled,
-      savedWithoutTurn(target, record, sent),
-    );
   if (sent.kind === 'refused') {
-    const unsent = progress.unsent === true;
+    // A chat the creation made before its message was refused is reported.
     const result: PipelineHostActionResult = {
       ...sent.result,
-      outputs: {
-        ...sent.result.outputs,
-        ...recordedChatOutputs(record),
-        ...undeliveredOutputs(unsent, record),
-      },
+      outputs: { ...sent.result.outputs, ...recordedChatOutputs(record) },
     };
-    if (sent.transient || (unsent && signal.aborted)) {
-      if (unsent) await keepUnsent(artifactsDir, record);
-      return result;
-    }
+    // Nothing was sent; the journal keeps its IDs, so a resume replays them.
+    if (sent.transient) return result;
     return finalize(artifactsDir, record, settled, result);
   }
   const { acceptance } = sent;
   const { input } = acceptance;
+  // A chat that went idle before the send started the turn: no steer needed.
   if (input.disposition === 'started') {
     return finalize(
       artifactsDir,
@@ -2264,6 +2212,7 @@ async function sendOnce(
       success(target, record, acceptance, 'queued'),
     );
   }
+  // The steer can outlast the deadline; the message is already queued.
   settled.queued = sendOutcome(target, record, acceptance, 'queued');
   let steered: SteerOutcome;
   try {
@@ -2277,6 +2226,8 @@ async function sendOnce(
       artifactsDir,
     );
   } catch (error) {
+    // An unexpected steer error still reports the queued message (decision
+    // E). The journal stays `steering`, so a resume steers again.
     logMainProcessWarn(`[pipeline-host] ${LABEL} steer failed`, {
       errorType: errorType(error),
     });
@@ -2289,6 +2240,7 @@ async function sendOnce(
       chatSend,
     );
   }
+  // A transient refusal leaves the journal `steering`: a resume steers again.
   if (steered.transient) return steered.result;
   return finalize(artifactsDir, record, settled, steered.result);
 }
@@ -2296,43 +2248,39 @@ async function sendOnce(
 interface LiveOperation {
   fingerprint: string;
   result: Promise<PipelineHostActionResult>;
+  /** The operation's timeout finalizer once registered; joiners share it. */
   shared: {
     finalizer?: () => Promise<PipelineHostActionResult | undefined>;
   };
 }
 
+/** One live operation per idempotency key: concurrent callers share it. */
 const liveOperations = new Map<string, LiveOperation>();
 
-export function runSendAgentMessageHostAction(
+export async function runSendAgentMessageHostAction(
   inputs: ResolvedSendAgentMessageInputs,
   caller: PipelineHostActionCaller,
   deps: SendAgentMessageHostDeps,
   signal: AbortSignal,
   controls: PipelineHostActionControls | undefined,
 ): Promise<PipelineHostActionResult> {
-  return runLiveSendStep(caller, signal, () =>
-    runSendStep(inputs, caller, deps, signal, controls),
-  );
-}
-
-async function runSendStep(
-  inputs: ResolvedSendAgentMessageInputs,
-  caller: PipelineHostActionCaller,
-  deps: SendAgentMessageHostDeps,
-  signal: AbortSignal,
-  controls: PipelineHostActionControls | undefined,
-): Promise<PipelineHostActionResult> {
+  // Internal contract errors: no effects, not typed refusals.
   if (!controls) throw new Error(`${LABEL} needs host controls`);
   if (!caller.idempotencyKey) {
     throw new Error(`${LABEL} needs an idempotency key`);
   }
   if (signal.aborted) throw abortError();
   const key = caller.idempotencyKey;
+  // CAN-5479: what a converted agent automation's native action set, when
+  // it holds for this very run. Only an agent's automation has one to read.
   const grant =
     caller.agentOrigin !== undefined && caller.initiator?.kind === 'automation'
       ? await (deps.resolveNativeGrant ?? resolvePipelineNativeGrant)(caller)
       : undefined;
   if (signal.aborted) throw abortError();
+  // The raised request (`text_file` already read), the run's owner and
+  // agent origin, and its grant, before any main-side resolution: a replay
+  // after the grant stopped holding is a different request.
   const fingerprint = createSendFingerprint({
     inputs,
     owner: caller.executionContext ?? 'personal',
@@ -2347,6 +2295,8 @@ async function runSendStep(
     );
   }
   if (operation) {
+    // A joiner's own deadline reports what the operation would. Before the
+    // operation registers its finalizer, the runner's generic timeout stands.
     const { shared } = operation;
     controls.registerTimeoutFinalizer(() =>
       shared.finalizer

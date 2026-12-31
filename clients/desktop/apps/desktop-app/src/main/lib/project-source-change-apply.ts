@@ -219,6 +219,8 @@ async function removeCreatedProjectCheckout(
     await git.removeWorktree(context.referenceRepoPath, context.worktreePath);
   } catch (error) {
     if (!(error instanceof WorktreePruneRequired)) {
+      // The daemon may already have removed the folder. Never retry a
+      // refused or unconfirmed removal locally, but still undo the row.
       logMainProcessWarn(
         'Could not roll back a source change checkout.',
         error,
@@ -232,6 +234,11 @@ async function removeCreatedProjectCheckout(
   }
 }
 
+/**
+ * Records a target worktree created for a source change: one row appended to
+ * the list read under its lock, so rows written while the checkout was made
+ * are kept as they are (CAN-3819). An id taken in the meantime is refused.
+ */
 async function appendTargetWorktree(
   projectId: string,
   row: WorktreeData,

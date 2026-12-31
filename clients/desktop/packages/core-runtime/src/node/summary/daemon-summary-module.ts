@@ -181,13 +181,30 @@ export interface CoreSummaryWriteModuleOptions {
     CoreSummarySchedule,
     'regenerate' | 'schedule' | 'cancel'
   >;
+  /**
+   * Verified synchronously at the ledger commit boundary before admitting a
+   * fresh regeneration, refresh, or automatic schedule (after receipt lookup
+   * so replayed keys still return their record).
+   */
   readonly assertOwnerReady: () => void;
+  /**
+   * Optional revocable authorization check (CAN-8903) invoked under the scope
+   * lock before admitting a paired-computer manual refresh.
+   */
   readonly verifyRefreshAdmission?: (
     authorizationCheckId: string,
     signal?: AbortSignal,
   ) => Promise<void>;
 }
 
+/**
+ * Core-daemon summary write module (CAN-9910): serves
+ * `core.summary.regenerate` (CAS on `expectedSourceRevision`),
+ * `core.worktree.summary.refresh` (unconditional manual refresh with optional
+ * revocable admission check), `core.worktree.summary.schedule` (automatic
+ * turn-triggered scheduling), and `core.worktree.summary.cancel` (worktree
+ * cleanup cancellation) over the daemon's single `CoreSummarySchedule`.
+ */
 export function createCoreSummaryWriteModule(
   options: CoreSummaryWriteModuleOptions,
 ): RuntimeModule {
@@ -289,6 +306,9 @@ export function createCoreSummaryWriteModule(
                 }
               },
               () => {
+                // Synchronous commit boundary: recheck cancellation and live
+                // owner capability after the async CAS read, then mark the
+                // keyed call dispatched before the first durable mutation.
                 assertNotAborted(context.signal);
                 assertOwnerReady();
                 context.markDispatched?.();

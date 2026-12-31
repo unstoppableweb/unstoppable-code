@@ -1,3 +1,8 @@
+/**
+ * A chat's launched workflow run as a Subagents tree input, shared by the
+ * desktop and web Remote Control. The run state is the host's projection:
+ * the desktop's own read, or the `workflowRuns` reply by the chat's ids.
+ */
 import type {
   WorkflowAgentInputState,
   WorkflowRunSubagentInput,
@@ -7,6 +12,7 @@ export const WORKFLOW_RUN_RECENT_ACTIVITY_MS = 30 * 60_000;
 
 export type WorkflowRunInputStatus = WorkflowRunSubagentInput['status'];
 
+/** One agent of a run, as the host's run projection reports it. */
 export interface WorkflowRunAgentStateInput {
   readonly agentId: string;
   readonly label: string;
@@ -22,6 +28,7 @@ export interface WorkflowRunAgentStateInput {
   readonly error?: string;
 }
 
+/** A run as the host's run projection reports it. */
 export interface WorkflowRunStateInput {
   readonly status: string;
   readonly workflowName?: string;
@@ -32,6 +39,7 @@ export interface WorkflowRunStateInput {
   readonly agents: readonly WorkflowRunAgentStateInput[];
 }
 
+/** A background process that may be running a launched run. */
 export interface WorkflowRunProcessInput {
   readonly status: string;
   readonly runId?: string;
@@ -40,6 +48,7 @@ export interface WorkflowRunProcessInput {
   readonly toolUseId?: string;
 }
 
+/** Terminal mapping of a run-state status string, or null when not terminal. */
 export function terminalWorkflowRunStatus(
   status: string | undefined,
 ): Exclude<WorkflowRunInputStatus, 'running'> | null {
@@ -59,6 +68,7 @@ export function terminalWorkflowRunStatus(
   }
 }
 
+/** Whether a matching background process for this run is queued or running. */
 export function hasLiveWorkflowProcess(
   processes: readonly WorkflowRunProcessInput[],
   run: {
@@ -78,6 +88,7 @@ export function hasLiveWorkflowProcess(
   );
 }
 
+/** Derive tree status from final run state, host liveness, and recent activity. */
 export function workflowRunStatus(
   state: WorkflowRunStateInput | null,
   options: { readonly liveProcess: boolean; readonly now: number },
@@ -94,6 +105,7 @@ export function workflowRunStatus(
   return 'interrupted';
 }
 
+/** Map the workflow journal's free-form agent state to the tree lifecycle. */
 export function workflowAgentInputState(
   state: string,
 ): WorkflowAgentInputState {
@@ -131,6 +143,10 @@ export function workflowAgentInputState(
   }
 }
 
+/**
+ * Map a host run projection to the portable subagent tree input.
+ * `modelLabel` names an agent's model as the caller displays it.
+ */
 export function workflowRunSubagentInput(
   location: {
     readonly runId: string;
@@ -148,6 +164,8 @@ export function workflowRunSubagentInput(
       : (state?.agents.flatMap((agent) =>
           agent.settledAt === undefined ? [] : [agent.settledAt],
         ) ?? []);
+  // The recorded run duration wins: a run can keep working after its last
+  // agent settles. Agent times are the fallback when none was recorded.
   const settledAt =
     status === 'running'
       ? undefined

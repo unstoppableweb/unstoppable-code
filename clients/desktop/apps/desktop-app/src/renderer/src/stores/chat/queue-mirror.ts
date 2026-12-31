@@ -5,13 +5,10 @@ import type {
   HostQueuedMessageView,
 } from '@canopy/desktop-shared/types';
 import { isInternalChatRequest } from '@canopy/desktop-shared/lib/internal-chat-row';
-import {
-  queuedMessageForceKind,
-  waitsForCreditsOnly,
-  type QueuedMessageForceKind,
-} from '@canopy/ui-shared/lib/queued-message-force';
+import { queuedMessageForceKind } from '@canopy/ui-shared/lib/queued-message-force';
 
 import {
+  reconcilePendingQueueMessages,
   restoreDispatchedQueueRow,
   withdrawQueuedSends,
 } from './optimistic-presentation';
@@ -36,6 +33,11 @@ export const EMPTY_WAITING_DELEGATION_IDS: readonly string[] = Object.freeze(
   [],
 );
 
+/**
+ * Normalizes the host's parent-delegation queue summary without changing its
+ * queue order. Empty snapshots share one immutable array to keep selectors
+ * stable when the host has nothing waiting.
+ */
 export function normalizeWaitingDelegationIds(
   delegationIds: readonly string[] | undefined,
 ): readonly string[] {
@@ -56,6 +58,7 @@ export function normalizeWaitingDelegationIds(
     seen.add(delegationId);
     normalized.push(delegationId);
   }
+  // An already-normalized list keeps its identity so rebuilt tabs stay stable.
   if (normalized.length === delegationIds.length) return delegationIds;
   return normalized.length > 0 ? normalized : EMPTY_WAITING_DELEGATION_IDS;
 }
@@ -70,6 +73,7 @@ function sameWaitingDelegationIds(
   );
 }
 
+/** Set one tab's transient host-reported queue summary. */
 export function withHostQueueSummary(
   tab: ChatTab,
   summary: HostQueueSummary | undefined,
@@ -98,6 +102,10 @@ export function withHostQueueSummary(
   return updatedTab;
 }
 
+/**
+ * Apply full host queue summaries to their tabs. Tabs omitted by the snapshot
+ * are cleared because it is authoritative for the hydrated scope.
+ */
 export function attachHostQueueSummariesFromQueueSnapshots(
   tabs: ChatTab[],
   snapshots: readonly HostQueueSummarySnapshot[],
@@ -110,6 +118,7 @@ export function attachHostQueueSummariesFromQueueSnapshots(
   );
 }
 
+/** Keep one tab's transient host queue summary when a renderer event rebuilds it. */
 export function preserveHostQueueSummaryForTab(
   previous: ChatTab | undefined,
   next: ChatTab,
@@ -118,6 +127,7 @@ export function preserveHostQueueSummaryForTab(
   return withHostQueueSummary(next, previous);
 }
 
+/** Keep transient host queue summaries when canonical changes rebuild tabs. */
 export function preserveHostQueueSummaries(
   previousTabs: readonly ChatTab[],
   nextTabs: ChatTab[],
@@ -128,6 +138,7 @@ export function preserveHostQueueSummaries(
   );
 }
 
+/** Select whether the host currently holds this chat for a settings restart. */
 export function selectRestartHeldByBackgroundWork(
   state: Pick<ChatState, 'worktreeChats'>,
   projectId: string,
@@ -141,6 +152,14 @@ export function selectRestartHeldByBackgroundWork(
   );
 }
 
+/**
+ * Convert the host-owned queue view rows (broadcast over `chatQueueUpdated` or
+ * pulled via `getChatQueueSnapshot`) into renderer `QueuedChatMessage` mirror
+ * rows. Mirror rows carry `hostQueueEntryId` so the store can distinguish them
+ * from renderer-local rows (hook placeholders, git-pending) that main does not
+ * own. Single source of truth for the mapping so the live-event path and the
+ * hydration path stay identical.
+ */
 export function hostQueueViewsToQueuedMessages(
   queue: readonly HostQueueMirrorInput[],
 ): QueuedChatMessage[] {
@@ -167,6 +186,7 @@ export function hostQueueViewsToQueuedMessages(
         : {}),
       origin: message.origin,
       enqueuedAtMs: message.enqueuedAtMs,
+      // Transient: main republishes rows when only the phase changes.
       ...(message.turnPhase ? { turnPhase: message.turnPhase } : {}),
       ...(message.waitingReason
         ? { waitingReason: message.waitingReason }
@@ -178,12 +198,10 @@ export function hostQueueViewsToQueuedMessages(
       ...(message.waitingReason === 'steer_unavailable' && message.steerRefusal
         ? { steerRefusal: message.steerRefusal }
         : {}),
-      ...(message.queueStall ? { queueStall: message.queueStall } : {}),
       ...(message.retryable === true ? { retryable: true } : {}),
       ...(message.retryBlockedReason
         ? { retryBlockedReason: message.retryBlockedReason }
         : {}),
-      ...(message.heldUntilRetry ? { heldUntilRetry: true as const } : {}),
       ...(message.blockedByBackgroundWork === true
         ? { blockedByBackgroundWork: true }
         : {}),
@@ -209,12 +227,15 @@ export function attachHostQueueMirror(
 
   return tabs.map((tab) => {
     const mirrored = queuedByChatId.get(tab.id);
+    // Unknown leaves the rows; an empty queue drops only the host's rows.
     if (!mirrored) return tab;
     const previous = tab;
     tab = withdrawQueuedSends(
       restoreDispatchedQueueRow(tab, mirrored),
       mirrored,
     );
+    // Preserve renderer-local rows (hook placeholders, git-pending) that main
+    // does not own, then append the host-owned mirror rows.
     const localRows = tab.queuedMessages.filter(
       (message) => message.hostQueueEntryId === undefined,
     );
@@ -222,11 +243,19 @@ export function attachHostQueueMirror(
     const next: ChatTab = {
       ...tab,
       queuedMessages,
+      pendingQueueMessages: reconcilePendingQueueMessages(
+        tab.pendingQueueMessages,
+        mirrored,
+      ),
     };
     return followEditedRow(previous, next);
   });
 }
 
+/**
+ * `next` with the editor open in `previous` still on its own row: one whose
+ * row left closes and keeps its text (CAN-6799), never landing on another.
+ */
 export function followEditedRow(previous: ChatTab, next: ChatTab): ChatTab {
   const index = previous.editingQueuedMessageIndex;
   const editedId =
@@ -243,23 +272,11 @@ export function followEditedRow(previous: ChatTab, next: ChatTab): ChatTab {
   return closed;
 }
 
-const firstVersions = new WeakMap<QueuedChatMessage, QueuedChatMessage>();
-
-export function firstVersionOfQueuedRow(
-  row: QueuedChatMessage,
-): QueuedChatMessage {
-  return firstVersions.get(row) ?? row;
-}
-
-export function changedQueuedRow(
-  row: QueuedChatMessage,
-  change: Partial<QueuedChatMessage>,
-): QueuedChatMessage {
-  const changed = { ...row, ...change };
-  firstVersions.set(changed, firstVersionOfQueuedRow(row));
-  return changed;
-}
-
+/**
+ * Keep the host-owned queue mirror when a renderer event rebuilds a tab from
+ * persisted data. The caller remains responsible for deciding which
+ * renderer-local rows survive that rebuild.
+ */
 export function preserveHostQueueMirror(
   previousRows: QueuedChatMessage[] | undefined,
   localRows: QueuedChatMessage[],
@@ -270,46 +287,49 @@ export function preserveHostQueueMirror(
   return [...localRows, ...mirroredRows];
 }
 
-export type QueuedRowForceAction = QueuedMessageForceKind;
+/** What the head row's force action means for a queued row. */
+export type QueuedRowForceAction = 'interrupt' | 'retry' | 'run-now';
 
+/**
+ * Chooses the force action's meaning by row. A background-work-held host row
+ * runs now so the settings-triggered restart can be bypassed; otherwise a
+ * host-accepted row interrupts in the foreground and retries outside it. A
+ * hook placeholder runs now without waiting for a concurrency slot. Any other
+ * renderer-local row interrupts a streaming turn and retries a failed or
+ * uncertain dispatch. While its turn is dispatching, or the tab is idle with
+ * nothing to recover, it offers no force action (CAN-5031).
+ */
 export function queuedRowForceAction(
   message: Pick<
     QueuedChatMessage,
     | 'hostQueueEntryId'
     | 'queuedHookQueueId'
-    | 'leftByCancelledHook'
     | 'turnPhase'
     | 'waitingReason'
     | 'retryBlockedReason'
-    | 'heldUntilRetry'
     | 'retryable'
-    | 'reason'
-    | 'dispatchOptions'
   >,
   localTurn: LocalTurnActivity,
 ): QueuedRowForceAction | undefined {
   if (message.hostQueueEntryId !== undefined) {
-    if (waitsForCreditsOnly(message)) return undefined;
     return queuedMessageForceKind({
       turnPhase: message.turnPhase,
       waitingReason: message.waitingReason,
       retryBlockedReason: message.retryBlockedReason,
-      heldUntilRetry: message.heldUntilRetry,
       retryable: message.retryable,
     });
   }
   if (message.queuedHookQueueId !== undefined) return 'run-now';
   if (localTurn === 'streaming') return 'interrupt';
-  if (
-    localTurn === 'idle' &&
-    (message.leftByCancelledHook ||
-      (message.reason !== undefined &&
-        message.dispatchOptions?.acceptedInputId !== undefined))
-  )
-    return 'run-now';
   return localTurn === 'recoverable' ? 'retry' : undefined;
 }
 
+/**
+ * The phase the action strip gates Steer and Interrupt by. Host rows carry
+ * the host's phase. A renderer-local row reports none, so its phase is the
+ * tab's own turn, in the foreground from dispatch on, rather than the
+ * pre-phase rule for older hosts.
+ */
 export function queuedRowTurnPhase(
   message: Pick<QueuedChatMessage, 'hostQueueEntryId' | 'turnPhase'>,
   localTurn: LocalTurnActivity,

@@ -5,11 +5,24 @@ import { devNull } from 'node:os';
 import { isNonPublicIpAddress } from '../non-public-address';
 import { validateId } from '../identifiers';
 
+/**
+ * Canonical managed marketplace ids matching `@canopy/protocol/plugins/catalog`
+ * (`BUILTIN_PLUGIN_MARKETPLACE_ID`, `CURATED_PLUGIN_MARKETPLACE_ID`). Kept
+ * local here so the daemon bundle does not shift `canopy-json`'s pinned
+ * `@canopy/protocol` closure ratchet in `daemon-desktop-shared-closure.test.ts`;
+ * `apps/core-daemon/src/__tests__/daemon.test.ts` pins these constants in exact
+ * equality with `@canopy/protocol/plugins/catalog`.
+ */
 export const BUILTIN_PLUGIN_MARKETPLACE_ID = 'builtin/app';
 export const CURATED_PLUGIN_MARKETPLACE_ID = 'curated/cloud';
 
+/** Matches `WORKSPACE_ROOT_REPO_ID` from `@canopy/protocol/ui-labels`. */
 export const WORKSPACE_ROOT_REPO_ID = '__workspace_root__';
 
+/**
+ * Fixed remote-install refusal messages matching
+ * `@canopy/protocol/plugins/remote-install`, pinned in `daemon.test.ts`.
+ */
 export const REMOTE_PLUGIN_SOURCE_REFUSAL =
   'Remote control can only install plugins from public https sources. Install it on this computer to use a private or local source.';
 
@@ -37,6 +50,15 @@ export function isManagedPluginMarketplaceId(id: string): boolean {
   return isBuiltInPluginMarketplaceId(id) || isCuratedPluginMarketplaceId(id);
 }
 
+/**
+ * Why a write may not touch a managed marketplace, or undefined: the one rule
+ * for the daemon's plugin writes and Electron main's in-process path
+ * (CAN-9911). The curated marketplace refuses removal and manual updates; the
+ * built-in marketplace refuses removal. `productName` is the build's display
+ * name (main passes `BRAND.displayName`, the daemon its compiled brand name);
+ * a composition without one gets the same refusal without the name. Callers
+ * normalize `id` first: an untrimmed id is not a managed id here.
+ */
 export function protectedPluginMarketplaceRefusal(
   id: string,
   write: 'remove' | 'update',
@@ -57,6 +79,13 @@ export function protectedPluginMarketplaceRefusal(
 
 export { isNonPublicIpAddress };
 
+/**
+ * Thrown when an external-plugin clone URL fails the SSRF / local-access
+ * allowlist. This module is the one implementation of the plugin source
+ * rules: Electron main's in-process plugin writes re-export it through
+ * `apps/desktop-app/src/main/plugins/external-plugin-url.ts` and
+ * `remote-install-source-gate.ts` (CAN-9911).
+ */
 export class UnsafePluginCloneUrlError extends Error {
   readonly code = 'invalid_payload';
   constructor(message: string) {
@@ -65,6 +94,7 @@ export class UnsafePluginCloneUrlError extends Error {
   }
 }
 
+/** The host's name didn't resolve: offline, perhaps. Not a verdict on it. */
 export const UNRESOLVED_PLUGIN_HOST_MESSAGE =
   'External plugin source host could not be resolved.';
 
@@ -75,6 +105,15 @@ export type PluginDnsLookup = (
 const defaultDnsLookup: PluginDnsLookup = (hostname) =>
   lookup(hostname, { all: true, verbatim: true });
 
+/**
+ * Validates a git clone URL for a remote-principal external plugin install:
+ * - https: scheme only (blocks file://, ssh://, git://, http://, SCP syntax)
+ * - no embedded userinfo credentials
+ * - no IPv6 literals; IPv4 literals must be public
+ * - hostnames must be dotted FQDNs (blocks localhost, *.localhost, bare names)
+ * - DNS must resolve to at least one address, and every resolved address must
+ *   be a public IP.
+ */
 export async function assertSafeExternalPluginCloneUrl(
   rawUrl: string,
   dnsLookup: PluginDnsLookup = defaultDnsLookup,
@@ -181,6 +220,16 @@ export function remoteInstallFailureReason(error: string): string {
   );
 }
 
+/**
+ * CAN-9968: the settings under which a strict clone, fetch or checkout
+ * (`followRedirects: false`) lets nothing in the repository name another
+ * host: redirects (and dumb-http alternates with them), submodules and a
+ * template's hooks are off, and bundle and promisor addresses a server
+ * advertises are ignored. Git can still follow a packfile address a hostile
+ * server sends unasked, so plain http is refused; https is not. Filters need
+ * a checkout with filters off (`* -filter`) as well. The person's own `url.insteadOf`,
+ * proxy and credential settings still apply.
+ */
 export const STRICT_REMOTE_CONFIG: readonly string[] = [
   'http.followRedirects=false',
   `core.hooksPath=${devNull}`,
@@ -192,6 +241,7 @@ export const STRICT_REMOTE_CONFIG: readonly string[] = [
   'promisor.acceptFromServer=none',
 ].flatMap((setting) => ['-c', setting]);
 
+/** Strips userinfo, query, and fragment from a URL for safe remote display. */
 export function stripUrlCredentialsForRemote(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
@@ -223,6 +273,7 @@ function hasControlCharacters(value: string): boolean {
   return false;
 }
 
+/** Validates a marketplace repository argument before provider CLI / git execution. */
 export function validateMarketplaceRepoInput(repo: string): string {
   const trimmed = repo.trim();
   if (trimmed === '') {
@@ -239,6 +290,7 @@ export function validateMarketplaceRepoInput(repo: string): string {
   return trimmed;
 }
 
+/** Validates a non-empty catalog name/id without control characters. */
 export function validateCatalogTextInput(value: string, label: string): string {
   const trimmed = value.trim();
   if (trimmed === '') {
@@ -250,6 +302,11 @@ export function validateCatalogTextInput(value: string, label: string): string {
   return trimmed;
 }
 
+/**
+ * Validates a ChatGPT-app stand-in MCP server candidate (CAN-6818):
+ * only plugins may supply a stand-in, and the endpoint must be a valid
+ * https:// URL with no embedded credentials.
+ */
 export function validateStandInCandidateInput(
   standIn: {
     readonly endpoint: string;
@@ -300,6 +357,7 @@ export function validateStandInCandidateInput(
   };
 }
 
+/** Validates recommended-plugins scope IDs identically to desktop `validation.ts`. */
 export function validateRecommendedPluginsScope(request: {
   readonly workspaceId: string;
   readonly worktreeId: string;
@@ -329,10 +387,19 @@ export function normalizeRecommendationKeys(
   return result;
 }
 
+// The scan and installation must resolve repository names, paths and pins identically.
+// GitHub's own rules. An owner is letters, digits and single hyphens inside,
+// 39 at most; a managed user's name adds `_shortcode`. A repository can't be
+// `.` or `..`, nor end in `.git` or `.wiki`.
 const GITHUB_OWNER =
   /^(?=[a-z\d-]{1,39}(?:_|$))[a-z\d]+(?:-[a-z\d]+)*(?:_[a-z\d]{1,20})?$/i;
 const GITHUB_REPOSITORY = /^(?!\.{1,2}$)(?!.*\.(?:git|wiki)$)[\w.-]{1,100}$/i;
 
+/**
+ * The address a marketplace entry's source names: its own `url`, or, for a
+ * plugin listed by GitHub repository (`{source: 'github', repo: 'owner/name'}`),
+ * that repository's (CAN-9966). None for any other source.
+ */
 export function manifestSourceUrl(source: unknown): string | undefined {
   if (typeof source !== 'object' || source === null) return undefined;
   if ('url' in source && typeof source.url === 'string') return source.url;
@@ -351,6 +418,7 @@ export function manifestSourceUrl(source: unknown): string | undefined {
 
 export interface Revision {
   url: string;
+  /** `/`-joined segments; empty means the repository root. */
   path: string;
   ref?: string;
   sha?: string;
@@ -371,10 +439,15 @@ function validRef(ref: string): boolean {
   );
 }
 
+/**
+ * Allow-list for a git-subdir `path`: relative, `/`-separated, no `..`, no
+ * `.git`, no backslash or NUL. `.` and empty segments drop.
+ */
 function normalizeSubdirPath(raw: string): string | undefined {
   if (raw.length > 512 || /[\\\0]/.test(raw)) return undefined;
   if (raw.startsWith('/') || /^[A-Za-z]:/.test(raw)) return undefined;
   const segments = raw.split('/').filter((part) => part !== '' && part !== '.');
+  // `..x` too: containment below reads any `..`-led relative path as outside.
   if (
     segments.some(
       (part) => part.startsWith('..') || part.toLowerCase() === '.git',
@@ -384,6 +457,10 @@ function normalizeSubdirPath(raw: string): string | undefined {
   return segments.join('/');
 }
 
+/**
+ * `undefined` for any other source kind; `'invalid'` for a git-subdir entry
+ * that fails the allow-list, which never installs.
+ */
 function parseGitSubdirSource(
   source: unknown,
 ): Revision | 'invalid' | undefined {
@@ -414,6 +491,14 @@ function parseGitSubdirSource(
   };
 }
 
+/**
+ * CAN-10002: the pin of a whole-repository entry (`{"source":"url"}`,
+ * `{"source":"github"}`), as a root git-subdir source of `url`, so it installs
+ * through the same verified checkout. `undefined` when the entry pins
+ * nothing (`ref` and `sha` absent or null, as the catalog and the preview read
+ * them) or is not such an entry; `'invalid'` for a pin that fails the
+ * allow-list, which never installs.
+ */
 function parsePinnedRepositorySource(
   source: unknown,
   url: string | undefined,

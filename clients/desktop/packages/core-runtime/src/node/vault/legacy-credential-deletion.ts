@@ -8,24 +8,57 @@ import type { LegacyDeletionJournal } from './repository/read-repository';
 
 export type { LegacyDeletionJournal };
 
+/*
+ * CAN-10610: deletes an owned family's legacy credential files once the vault
+ * holds the credential. Every existing path is hashed against the generation
+ * its record names, and all of them are deleted only when every one matches.
+ * The record follows ADR 7's `MigrationDeletion` (authorized, submitted,
+ * completed) with a terminal `abandoned`; ENOENT counts as deleted. No backup
+ * is kept (q-8, q-16 b). The record carries no MAC: it can only delete files
+ * whose hashes it already names, and a writer of the vault database can
+ * delete them directly. Triggers are each caller's own.
+ *
+ * Callers trigger a deletion only once no legacy writer still writes these
+ * paths: the family's owned custody is active and main no longer writes them.
+ * The re-hash catches only a rewrite that landed before it; the window
+ * between it and the unlink is accepted (plan § 7).
+ */
+
 export type LegacyCredentialDeletionTrigger =
+  /**
+   * An import: the first existing path, main's primary, must still be the
+   * imported generation. A later existing path is a shadow main never read
+   * while the primary existed, so it may hold older bytes: it is checked
+   * against its own recorded hash and deleted with the rest.
+   */
   | { readonly kind: 'import'; readonly generation: string }
-  | { readonly kind: 'supersede'; readonly generation?: string | null };
+  /** A committed save superseded the files: their hashes now are the generation. */
+  | { readonly kind: 'supersede' };
 
 export interface LegacyCredentialDeletionOptions {
+  /** The family's deletion journal, `DaemonVault.legacyDeletionJournal`. */
   readonly journal: () => Promise<LegacyDeletionJournal>;
+  /** Absolute paths in main's read order; equal paths count once. */
   readonly paths: readonly string[];
+  /** `platform.secureFiles.syncDirectory`. */
   readonly syncDirectory: (
     directory: string,
   ) => Promise<'flushed' | 'unsupported'>;
+  /** Test seam. */
   readonly readFile?: (path: string) => Promise<Uint8Array>;
+  /** Test seam. */
   readonly unlink?: (path: string) => Promise<void>;
 }
 
 export interface LegacyCredentialDeletion {
+  /** Finishes any unfinished record first; one queue per family. */
   remove(
     trigger: LegacyCredentialDeletionTrigger,
   ): Promise<MigrationDeletionResult>;
+  /**
+   * Finishes an unfinished record once, at startup; null when there is none.
+   * Later calls return the first call's result.
+   */
   reconcile(): Promise<MigrationDeletionResult | null>;
 }
 
@@ -38,10 +71,13 @@ export interface LegacyDeletionRecord extends Pick<
   readonly version: 1;
   readonly trigger: LegacyCredentialDeletionTrigger['kind'];
   readonly phase: LegacyDeletionPhase;
+  /** SHA-256 of the ordered normalized paths, so recovery hashes the same files. */
   readonly pathsDigest: string;
+  /** Each path's hash when authorized, null where it was absent. */
   readonly generations: readonly (string | null)[];
 }
 
+/** The family's deletion slot; a dash, not a dot, so `x.owned` stays one suffix. */
 export function legacyCredentialDeletionSlot(family: string): string {
   return `${family}-deletion`;
 }
@@ -177,7 +213,9 @@ type JournalRead =
 
 type Advance =
   | { readonly kind: 'written'; readonly stored: string }
+  /** Known not to have landed. */
   | { readonly kind: 'refused' }
+  /** May have landed. */
   | { readonly kind: 'unknown' };
 
 export function createLegacyCredentialDeletion(
@@ -227,6 +265,7 @@ export function createLegacyCredentialDeletion(
         record: stored === null ? null : decodeLegacyDeletionRecord(stored),
       };
     } catch {
+      // A malformed or newer record stays as it is: nothing is deleted.
       return { kind: 'unavailable' };
     }
   }
@@ -244,6 +283,7 @@ export function createLegacyCredentialDeletion(
       landed = false;
     }
     if (landed) return { kind: 'written', stored: next };
+    // A failed commit may still have landed; the rows say which.
     try {
       const now = target.readStored();
       if (now === next) return { kind: 'written', stored: next };
@@ -253,6 +293,7 @@ export function createLegacyCredentialDeletion(
     }
   }
 
+  /** Each path's generation, null for ENOENT; null for any other read error. */
   async function hashAll(): Promise<(string | null)[] | null> {
     const hashes: (string | null)[] = [];
     for (const path of paths) {
@@ -284,6 +325,7 @@ export function createLegacyCredentialDeletion(
       : UNAVAILABLE;
   }
 
+  /** Steps 4 and 5 for an `authorized` record; the reconcile of a `submitted` one. */
   async function settle(
     target: LegacyDeletionJournal,
     stored: string,
@@ -295,16 +337,20 @@ export function createLegacyCredentialDeletion(
     )
       return terminal(target, stored, record, result('changed'));
     const current = await hashAll();
+    // A `submitted` record may be part-unlinked, so it stays for a later try.
     if (current === null)
       return record.phase === 'submitted'
         ? OUTCOME_UNKNOWN
         : terminal(target, stored, record, result('unreadable'));
+    // A path is deletable when it still holds its recorded bytes; one gone
+    // since counts as deleted, and one absent when authorized must stay so.
     const matches = record.generations.map(
       (generation, index) =>
         current[index] === null || current[index] === generation,
     );
     let submitted = stored;
     if (record.phase === 'authorized') {
+      // Verify every path before unlinking any.
       if (!matches.every(Boolean))
         return terminal(target, stored, record, result('changed'));
       const written = advance(target, stored, {
@@ -315,6 +361,8 @@ export function createLegacyCredentialDeletion(
         return written.kind === 'unknown' ? OUTCOME_UNKNOWN : UNAVAILABLE;
       submitted = written.stored;
     }
+    // A `submitted` record already passed verify-all, so recovery finishes
+    // the paths still holding their recorded bytes and leaves a rewritten one.
     try {
       for (const [index, path] of paths.entries())
         if (matches[index] && current[index] !== null)
@@ -326,13 +374,17 @@ export function createLegacyCredentialDeletion(
           .filter((_path, index) => record.generations[index] !== null)
           .map((path) => dirname(path)),
       );
+      // A directory gone since holds none of the files; otherwise the record
+      // would stay `submitted` and block every later deletion of the family.
       for (const directory of directories)
         await options.syncDirectory(directory).catch((error: unknown) => {
           if (!isMissing(error)) throw error;
         });
     } catch {
+      // Left `submitted`: the next reconcile or remove finishes it.
       return OUTCOME_UNKNOWN;
     }
+    // Reconcile only: abandoned as `changed` once the rest are gone.
     if (!matches.every(Boolean))
       return terminal(target, submitted, record, result('changed'), true);
     const completionId = randomUUID();
@@ -367,15 +419,17 @@ export function createLegacyCredentialDeletion(
     if (state.stored !== null && unfinished(state.record)) {
       const finished = await settle(target, state.stored, state.record);
       state = readRecord(target);
+      // Files may already be gone; `unavailable` would hide that.
       if (state.kind === 'unavailable')
         return finished.kind === 'outcome_unknown' ? finished : UNAVAILABLE;
+      // Still unfinished: its own outcome, never a second record over it.
       if (unfinished(state.record)) return finished;
     }
     const current = await hashAll();
     if (current === null) return result('unreadable');
     const first = current.find((generation) => generation !== null);
     if (first === undefined) return result('absent');
-    if (trigger.generation !== undefined && first !== trigger.generation)
+    if (trigger.kind === 'import' && first !== trigger.generation)
       return result('changed');
     const record: LegacyDeletionRecord = {
       version: 1,

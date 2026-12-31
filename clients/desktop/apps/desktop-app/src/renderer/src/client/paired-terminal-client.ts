@@ -9,10 +9,7 @@ import type {
   TerminalQueryName,
   Unsubscribe,
 } from '@canopy/app-core';
-import {
-  beforePasteMark,
-  createScopedTerminalClient,
-} from '@canopy/app-state/core-cowork';
+import { createScopedTerminalClient } from '@canopy/app-state/core-cowork';
 import {
   reportClientAppError,
   resolveClientAppError,
@@ -46,10 +43,13 @@ import {
   type PairedTerminalEntry,
 } from '@/stores/chat/paired-computer/terminal-reads';
 
+/** As the desktop PTY host keeps for a terminal's first mount. */
 const RING_MAX_BYTES = 256 * 1024;
+/** One write's most: the host's limit, in UTF-8 bytes (`MAX_TERMINAL_WRITE_BYTES`). */
 const WRITE_MAX_BYTES = 64 * 1024;
 const BACKOFF_MS = [250, 5_000] as const;
 const LIST_POLL_MS = 10_000;
+/** What a pane shows where output left the host's window before it was read. */
 const SKIPPED = new TextEncoder().encode(
   '\x1b[0m\r\n\x1b[2mOutput skipped\x1b[0m\r\n',
 );
@@ -63,15 +63,18 @@ const EMPTY_LAYOUT: WorktreeTerminalLayoutState = {
   groupCustomNames: {},
 };
 
+/** One `terminal` call on a paired computer, with that computer's own ids. */
 export type PairedTerminalInvoke = (
   deviceId: string,
   channel: string,
   request: Readonly<Record<string, unknown>>,
+  /** A change's fence: it goes out only while this holds. */
   fence?: PairedFenceToken,
 ) => Promise<unknown>;
 
 let transport: PairedTerminalInvoke | null = null;
 
+/** The paired chat backend's terminal calls, a seam as its readers are. */
 export function setPairedTerminalTransport(
   invoke: PairedTerminalInvoke | null,
 ): void {
@@ -79,13 +82,17 @@ export function setPairedTerminalTransport(
 }
 
 export interface PairedTerminalClient extends TerminalClient {
+  /** Whether `terminalId` names a paired computer's terminal. */
   owns(terminalId: string): boolean;
+  /** A view shows it, or stops: output is read only while one does. */
   setVisible(terminalId: string, visible: boolean): void;
   interest(terminalId: string): number;
+  /** A task's terminal list is shown: it is read again every 10 s. */
   setListVisible(
     scope: { projectId: string; worktreeId: string },
     visible: boolean,
   ): void;
+  /** Why it takes no input now, for the view to say; null when it does. */
   inputBlocked(terminalId: string): PairedTerminalInputBlock | null;
   dispose(): void;
 }
@@ -98,8 +105,10 @@ export type PairedTerminalInputBlock =
 
 interface Scope {
   readonly deviceId: string;
+  /** That computer's own ids. */
   readonly projectId: string;
   readonly worktreeId: string;
+  /** This window's: qualified, and their `projectId/worktreeId` key. */
   readonly qualified: { projectId: string; worktreeId: string };
   readonly key: string;
 }
@@ -109,25 +118,24 @@ type Listener<K extends TerminalEventName> = {
   readonly filter?: SubscriptionFilter;
 };
 
-interface PendingWrite {
-  rest: string;
-  readonly fence: PairedFenceToken;
-  readonly resolve: (result: CommandMap['terminal.write']['result']) => void;
-  readonly reject: (error: unknown) => void;
-}
-
+/** One of the task's shells there, read into a ring here. */
 class Entry {
   readonly ring: Uint8Array[] = [];
   ringBytes = 0;
   seq = 0;
+  /** The position the host gave last; echoed exactly (CAN-9253). */
   hostNextSeq = 0;
   exited = false;
   reading = false;
   backoffMs = 0;
   timer: ReturnType<typeof setTimeout> | undefined;
+  /** Bumped when the entry is retired: a reply still out writes nothing. */
   generation = 0;
+  /** Ended without an exit: that computer no longer lists it. */
   gone = false;
-  readonly writes: PendingWrite[] = [];
+  /** Typed while a write is out, sent next under the fence it was typed in. */
+  pending = '';
+  pendingFence: PairedFenceToken | null = null;
   writing = false;
   size: { cols: number; rows: number } | null = null;
   resizing = false;
@@ -135,7 +143,6 @@ class Entry {
     readonly session: TerminalSession,
     readonly scope: Scope,
     readonly hostId: string,
-    public knownAt: number,
   ) {}
 }
 
@@ -167,8 +174,10 @@ function scopeOf(projectId: string, worktreeId: string): Scope | null {
   };
 }
 
+// Preload rebuilds an IPC rejection as a plain Error; its code is resolved.
 const isNotAccepted = (error: unknown): boolean =>
   toAppError(resolveClientAppError(error))?.code === 'input.not_accepted';
+/** The head of `text` within one write, in whole characters. */
 function nextBatch(text: string): string {
   let bytes = 0;
   let end = 0;
@@ -178,11 +187,19 @@ function nextBatch(text: string): string {
     if (bytes > WRITE_MAX_BYTES) break;
     end += char.length;
   }
-  return text.slice(0, beforePasteMark(text, end));
+  return text.slice(0, end);
 }
 const clamp = (value: number): number =>
   Math.min(1000, Math.max(1, Math.round(value)));
 
+/**
+ * The terminal client for a task on a paired computer (CAN-7779): its shells
+ * run there and are listed over the task-scoped `terminal` channels. Ids are
+ * qualified here and plain there. A shell a view shows is read one long-poll
+ * at a time into a 256 KiB ring that answers this window's attaches. The
+ * terminal panel shows one while its pane is shown (`paired-terminal-views`);
+ * a paired task offers no terminal panel until its kind is supported.
+ */
 export function createPairedTerminalClient(
   options: {
     readonly invoke?: PairedTerminalInvoke;
@@ -197,6 +214,7 @@ export function createPairedTerminalClient(
     options.nextFrame ?? ((run): void => void requestAnimationFrame(run));
   const randomUUID = options.randomUUID ?? ((): string => crypto.randomUUID());
   const entries = new Map<string, Entry>();
+  /** Views showing each terminal, by id: held before it is listed. */
   const interest = new Map<string, number>();
   const shown = ({ session }: Entry): boolean =>
     (interest.get(session.id) ?? 0) > 0;
@@ -206,6 +224,7 @@ export function createPairedTerminalClient(
   const listeners: { [K in TerminalEventName]: Set<Listener<K>> } = {
     'terminal.output': new Set(),
     'terminal.exit': new Set(),
+    // No command tracking: never emitted.
     'terminal.running-changed': new Set(),
   };
   for (const [deviceId, entry] of Object.entries(
@@ -213,8 +232,8 @@ export function createPairedTerminalClient(
   ))
     epochs.set(deviceId, entry.connectionEpoch);
   let disposed = false;
-  let clock = 0;
 
+  /** Whether the computer is connected and announces `terminal`. */
   const serves = (deviceId: string): boolean => {
     const state =
       usePairedComputerConnectionStore.getState().byDevice[deviceId]?.state;
@@ -222,6 +241,7 @@ export function createPairedTerminalClient(
       state?.status === 'connected' && state.capabilities.includes('terminal')
     );
   };
+  /** The account and pairing a reply must still be under when it lands. */
   const fences = (deviceId: string): (() => boolean) => {
     const read = pairedReadFence();
     const device = pairedDeviceReadFence(deviceId);
@@ -255,14 +275,10 @@ export function createPairedTerminalClient(
     clearTimeout(entry.timer);
     entry.timer = undefined;
   };
-  const dropWrites = (entry: Entry): void => {
-    for (const write of entry.writes.splice(0)) write.resolve('written');
-  };
   const end = (entry: Entry, signal: string | null = null): void => {
     if (entry.exited) return;
     entry.exited = true;
     stop(entry);
-    dropWrites(entry);
     emit('terminal.exit', entry, {
       ...ref(entry),
       exitCode: null,
@@ -293,6 +309,7 @@ export function createPairedTerminalClient(
   const current = (entry: Entry): boolean =>
     !disposed && entries.get(entry.session.id) === entry && !entry.exited;
 
+  /** One read at a time while shown; an ended shell to `exited` (CAN-9224). */
   const pump = (entry: Entry): void => {
     if (
       !current(entry) ||
@@ -305,6 +322,8 @@ export function createPairedTerminalClient(
     entry.reading = true;
     const { generation, hostNextSeq: fromSeq } = entry;
     const held = fences(entry.scope.deviceId);
+    // Retired, or read under another account or pairing: nothing lands,
+    // and a still-current terminal reads again under the new fences.
     const settled = (): boolean => {
       entry.reading = false;
       if (generation !== entry.generation || !current(entry)) return false;
@@ -334,6 +353,7 @@ export function createPairedTerminalClient(
             : reply.data,
         );
         if (reply.exited) return end(entry);
+        // A full reply waits a frame, so a flood can't starve this window.
         if (reply.data.byteLength >= READ_MAX) nextFrame(() => pump(entry));
         else pump(entry);
       },
@@ -344,11 +364,7 @@ export function createPairedTerminalClient(
       },
     );
   };
-  const entryFor = (
-    scope: Scope,
-    listed: PairedTerminalEntry,
-    knownAt: number,
-  ): Entry => {
+  const entryFor = (scope: Scope, listed: PairedTerminalEntry): Entry => {
     const id = qualifyId(
       { kind: 'paired-computer', deviceId: scope.deviceId },
       listed.id,
@@ -362,12 +378,10 @@ export function createPairedTerminalClient(
       createdAt: listed.createdAt,
     };
     const known = entries.get(id);
-    if (known) {
-      known.knownAt = Math.max(known.knownAt, knownAt);
-      return known;
-    }
-    const entry = new Entry(session, scope, listed.id, knownAt);
+    if (known) return known;
+    const entry = new Entry(session, scope, listed.id);
     entries.set(id, entry);
+    // A view that showed it before it was listed reads it now.
     pump(entry);
     return entry;
   };
@@ -375,14 +389,16 @@ export function createPairedTerminalClient(
   const forget = (entry: Entry): void => {
     entry.generation += 1;
     stop(entry);
-    dropWrites(entry);
     entries.delete(entry.session.id);
   };
 
+  /**
+   * The task's shells there now. An unlisted shell is forgotten once no view
+   * shows it, so an ended one is read to its end. A bad read changes nothing.
+   */
   const list = async (scope: Scope): Promise<Set<string> | null> => {
     if (!serves(scope.deviceId)) return null;
     const held = fences(scope.deviceId);
-    const sentAt = (clock += 1);
     const listed = await invoke(scope.deviceId, 'terminal:task-list', {
       projectId: scope.projectId,
       worktreeId: scope.worktreeId,
@@ -395,20 +411,26 @@ export function createPairedTerminalClient(
     for (const entry of [...entries.values()])
       if (
         entry.scope.key === scope.key &&
-        entry.knownAt < sentAt &&
         !open.has(entry.hostId) &&
         !shown(entry)
       )
         forget(entry);
-    for (const shell of listed) entryFor(scope, shell, sentAt);
+    for (const shell of listed) entryFor(scope, shell);
     return open;
   };
 
+  /**
+   * Refused (`input.not_accepted`, which also names a malformed call): ended
+   * quietly after its exit, gone when that computer no longer lists it, and
+   * tried again later when it still does.
+   */
   const recheck = async (entry: Entry): Promise<void> => {
     if (entry.exited) return;
     const listed = await list(entry.scope);
     if (!current(entry)) return;
     if (listed === null || listed.has(entry.hostId)) return retry(entry);
+    // Gone there: a shown one reads what it left first (CAN-9224), and a
+    // refused read ends it.
     if (!entry.gone && shown(entry)) {
       entry.gone = true;
       return pump(entry);
@@ -434,6 +456,12 @@ export function createPairedTerminalClient(
     worktreeId: entry.scope.worktreeId,
     terminalId: entry.hostId,
   });
+  /**
+   * Kills a shell there, then lists the task again. A refusal counts as
+   * closed only when that computer no longer lists the shell (CAN-9478):
+   * one it still lists, or a list it can't give, keeps the refusal, so the
+   * close keeps its tab to retry.
+   */
   const killThere = async (scope: Scope, hostId: string): Promise<void> => {
     try {
       await invoke(
@@ -454,82 +482,62 @@ export function createPairedTerminalClient(
     }
     void list(scope);
   };
+  /** One change in flight; a refusal lists the task again. Never retried. */
   const send = (
     entry: Entry,
     channel: string,
     request: Record<string, unknown>,
     fence: PairedFenceToken,
-  ): Promise<void> =>
-    invoke(
-      entry.scope.deviceId,
-      channel,
-      { ...ids(entry), ...request },
-      fence,
-    ).then(
-      () => undefined,
-      (error: unknown) => {
+    then: () => void,
+  ): void => {
+    invoke(entry.scope.deviceId, channel, { ...ids(entry), ...request }, fence)
+      .catch((error: unknown) => {
         if (isNotAccepted(error)) void recheck(entry);
         else reportClientAppError(error);
-        throw error;
-      },
-    );
+      })
+      .finally(then);
+  };
+  /** One write in flight; what was typed meanwhile goes next, in order. */
   const flushWrites = (entry: Entry): void => {
-    if (entry.writing) return;
-    let first = entry.writes[0];
-    while (first && !first.fence.isCurrent()) {
-      first.reject(new Error('This input was typed under an earlier pairing.'));
-      entry.writes.shift();
-      first = entry.writes[0];
+    const fence = entry.pendingFence;
+    if (entry.writing || fence === null) return;
+    const batch = nextBatch(entry.pending);
+    entry.pending = entry.pending.slice(batch.length);
+    entry.pendingFence = entry.pending === '' ? null : fence;
+    // Typed under another account or pairing: it never goes out.
+    if (!fence.isCurrent() || !current(entry)) {
+      entry.pending = '';
+      entry.pendingFence = null;
+      return;
     }
-    if (!first) return;
-    const batch = nextBatch(entry.writes.map(({ rest }) => rest).join(''));
-    const held: PendingWrite[] = [];
-    let left = batch.length;
-    for (const write of entry.writes) {
-      if (held.length > 0 && left === 0) break;
-      const length = Math.min(left, write.rest.length);
-      write.rest = write.rest.slice(length);
-      left -= length;
-      held.push(write);
-    }
-    const next = (settled: number): void => {
-      entry.writes.splice(0, settled);
-      entry.writing = false;
-      flushWrites(entry);
-    };
     entry.writing = true;
     send(
       entry,
       'terminal:task-write',
       { data: batch, idempotencyKey: randomUUID() },
-      first.fence,
-    ).then(
+      fence,
       () => {
-        const whole = held.filter(({ rest }) => rest === '');
-        for (const write of whole) write.resolve('written');
-        next(whole.length);
-      },
-      (error: unknown) => {
-        for (const write of held) write.reject(error);
-        next(held.length);
+        entry.writing = false;
+        flushWrites(entry);
       },
     );
   };
+  /** The latest size only, one at a time: the last one sent wins there. */
   const flushResize = (entry: Entry): void => {
     const size = entry.size;
     if (entry.resizing || size === null || !current(entry)) return;
     entry.size = null;
     entry.resizing = true;
-    const next = (): void => {
-      entry.resizing = false;
-      flushResize(entry);
-    };
     send(
       entry,
       'terminal:task-resize',
       size,
       mintPairedFenceToken(entry.scope.deviceId),
-    ).then(next, next);
+      () => {
+        entry.resizing = false;
+        flushResize(entry);
+      },
+    );
   };
 
   const queries: {
@@ -543,6 +551,8 @@ export function createPairedTerminalClient(
           ? null
           : scopeOf(projectId, worktreeId);
       if (scope) await list(scope);
+      // Each filter given applies on its own: a project's list holds only
+      // that project's paired shells, and none for a local project.
       return [...entries.values()]
         .filter(
           ({ scope: { qualified }, exited }) =>
@@ -602,9 +612,8 @@ export function createPairedTerminalClient(
       const spawned = pairedTerminalEntry(raw, scope);
       if (spawned === null || disposed)
         throw new Error('Unexpected terminal from paired computer.');
-      const { session } = entryFor(scope, spawned, (clock += 1));
       void list(scope);
-      return session;
+      return entryFor(scope, spawned).session;
     },
     'terminal.attach': ({ terminalId }) =>
       Promise.resolve().then(() => {
@@ -616,21 +625,15 @@ export function createPairedTerminalClient(
           seq: entry.seq,
         };
       }),
+    // Dropped while blocked: the view disables its input and says why.
     'terminal.write': ({ terminalId, data }) =>
       Promise.resolve().then(() => {
         const entry = known(terminalId);
         if (blocked(entry) !== null) return 'written';
-        return new Promise<CommandMap['terminal.write']['result']>(
-          (resolve, reject) => {
-            entry.writes.push({
-              rest: data,
-              fence: mintPairedFenceToken(entry.scope.deviceId),
-              resolve,
-              reject,
-            });
-            flushWrites(entry);
-          },
-        );
+        entry.pending += data;
+        entry.pendingFence ??= mintPairedFenceToken(entry.scope.deviceId);
+        flushWrites(entry);
+        return 'written';
       }),
     'terminal.resize': ({ terminalId, cols, rows }) =>
       Promise.resolve().then(() => {
@@ -641,6 +644,8 @@ export function createPairedTerminalClient(
     'terminal.kill': async ({ terminalId, scope: asked }) => {
       const entry = entries.get(terminalId);
       if (!entry) {
+        // Not read here yet (CAN-9478): it is killed there by the ids the
+        // close gives, or refused, so the close keeps its tab to retry.
         const scope = asked ? scopeOf(asked.projectId, asked.worktreeId) : null;
         const shell = pairedComputerAddress(terminalId);
         if (scope === null || shell?.deviceId !== scope.deviceId)
@@ -651,6 +656,7 @@ export function createPairedTerminalClient(
       end(entry, TERMINAL_USER_CLOSE_SIGNAL);
       forget(entry);
     },
+    // No restart for now (CAN-9045): an ended one stays read-only.
     'terminal.restore': () =>
       Promise.reject(
         new Error("A terminal on another computer can't be restarted."),
@@ -667,6 +673,7 @@ export function createPairedTerminalClient(
     },
   };
 
+  // A new connection: read on from where the host left off, and list again.
   const stopWatching = usePairedComputerConnectionStore.subscribe((state) => {
     const scopes = new Map<string, Scope>();
     for (const entry of entries.values()) {
@@ -692,6 +699,7 @@ export function createPairedTerminalClient(
       for (const entry of [...entries.values()])
         if (drops(entry.scope.key)) forget(entry);
       for (const key of [...listPolls.keys()]) if (drops(key)) stopPoll(key);
+      // A layout's names go with its terminals.
       for (const key of [...layouts.keys()])
         if (drops(key)) layouts.delete(key);
     },
@@ -731,6 +739,7 @@ export function createPairedTerminalClient(
       if (count > 0) interest.set(terminalId, count);
       else interest.delete(terminalId);
       const entry = entries.get(terminalId);
+      // Nobody shows it: a read still out lands, and none follows.
       if (entry && count > 0) pump(entry);
       else if (entry) stop(entry);
     },
@@ -740,28 +749,29 @@ export function createPairedTerminalClient(
       const scope = scopeOf(projectId, worktreeId);
       if (scope === null) return;
       stopPoll(scope.key);
-      if (!visible) return;
-      void list(scope);
-      listPolls.set(
-        scope.key,
-        setInterval(() => void list(scope), LIST_POLL_MS),
-      );
+      if (visible)
+        listPolls.set(
+          scope.key,
+          setInterval(() => void list(scope), LIST_POLL_MS),
+        );
     },
     dispose: () => {
       disposed = true;
       live.delete(self);
       stopWatching();
       for (const key of [...listPolls.keys()]) stopPoll(key);
-      for (const entry of [...entries.values()]) {
-        for (const write of entry.writes.splice(0))
-          write.reject(new Error('This terminal was connected again.'));
-        forget(entry);
-      }
+      for (const entry of [...entries.values()]) forget(entry);
       layouts.clear();
     },
   };
 }
 
+/**
+ * Routes a paired computer's terminals, by their qualified ids and scopes,
+ * to `paired`, and every other terminal to `base`: no paired id reaches
+ * this computer's own terminal IPC. The scoped client routes a cloud chat's
+ * the same way.
+ */
 export function routePairedTerminals(
   base: TerminalClient,
   paired: PairedTerminalClient,
@@ -773,6 +783,8 @@ export function routePairedTerminals(
   });
   return {
     ...scoped,
+    // One paired terminal's events are the paired client's alone: the local
+    // window router would route, then release, a paired id over IPC.
     subscribe: (name, handler, filter) =>
       filter?.terminalId !== undefined && paired.owns(filter.terminalId)
         ? paired.subscribe(name, handler, filter)

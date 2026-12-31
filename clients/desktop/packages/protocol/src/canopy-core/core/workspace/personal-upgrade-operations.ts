@@ -8,6 +8,11 @@ import {
 } from '../../definitions';
 import { inherentOperationErrorSchema } from '../shared';
 
+/**
+ * Launching desktop proven peer only (CAN-9912 L6): personal-to-organization
+ * project conversion and terminal status acknowledgement write
+ * `<data>/personal-organization-upgrade.json`.
+ */
 export const CORE_WORKSPACE_PERSONAL_UPGRADE_CONVERSION_GRANTS = {
   write: 'core.workspace.personalUpgrade.write',
 } as const;
@@ -154,6 +159,12 @@ const BASE = {
   requiredGrants: [CORE_WORKSPACE_PERSONAL_UPGRADE_CONVERSION_GRANTS.write],
 } as const;
 
+/**
+ * Served by core-daemon to the launching desktop's proven peer once
+ * `personal_organization_upgrade` flips to daemon ownership (CAN-9912 L6):
+ * status inspection (with optional terminal-record acknowledgement) and
+ * durable personal-to-organization project conversion.
+ */
 export const CORE_WORKSPACE_PERSONAL_UPGRADE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.workspace.personalUpgrade.status': defineCanopyInstruction({
@@ -170,6 +181,14 @@ export const CORE_WORKSPACE_PERSONAL_UPGRADE_INSTRUCTION_DEFINITIONS =
     }),
   });
 
+/**
+ * Peer-only host callback schemas for `core.workspace.personalUpgrade.convert`
+ * (CAN-9912 L6): core-daemon owns `<data>/personal-organization-upgrade.json`
+ * and conversion orchestration, and delegates legacy local project
+ * materialization (`createSingle`, `createMulti`) and desktop renderer context
+ * switch notification (`notifyContextSwitched`) to Electron main's proven peer
+ * with zero host paths on the wire.
+ */
 export const CoreWorkspacePersonalUpgradeCreateOutcomeSchema =
   z.discriminatedUnion('ok', [
     z.strictObject({

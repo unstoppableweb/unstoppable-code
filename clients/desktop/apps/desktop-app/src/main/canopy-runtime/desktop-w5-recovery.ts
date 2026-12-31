@@ -44,9 +44,17 @@ interface DesktopW5RecoveryController extends W5RecoveryController {
 }
 
 let controller: DesktopW5RecoveryController | undefined;
+// Any read's start, so a polling local window spares the remote refresh.
 let liveReadAt: number | undefined;
+// The local window's own polling interval.
 const REMOTE_REFRESH_INTERVAL_MS = 10_000;
 
+/**
+ * The status a Portal or direct Remote Control snapshot projects (CAN-7061).
+ * A remote session can run with no local window polling, so it starts a
+ * refresh when no read ran within that window's interval; a change it finds
+ * schedules the next snapshot push.
+ */
 export function peekDesktopW5RecoveryForRemote(): W5RecoveryStatus {
   const recovery = getDesktopW5RecoveryController();
   if (
@@ -71,6 +79,7 @@ function retainedEvidenceReason(
   return undefined;
 }
 
+/** Native interface intent; the cold writer is never callable from this process. */
 export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
   if (controller) return controller;
   let lease: ElectronW5RecordPortLease | undefined;
@@ -78,6 +87,7 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
   let journalsRemain = true;
   let knownCommitIds: readonly number[] = [];
   let releasableReservation = false;
+  // The startup launch resolves the same spelling (w5-recovery-desktop.ts).
   const recoveryRoot = (): Promise<string> =>
     w5RecoveryDataRoot(getCanopyDataDir());
   const snapshot = (
@@ -89,6 +99,8 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
     const applicable =
       electronW5RecoveryObservations.hasRecoverableCommit(knownCommitIds) ||
       (isW5ReservationReleaseQualified() && releasableReservation);
+    // Startup's support guidance stays beside the retained log or file issue it
+    // describes; a live target or an unanswered query supersedes it.
     const reason =
       available && !applicable
         ? retainedEvidenceReason(lastResult?.reason, retained)
@@ -119,6 +131,8 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
             entry.id.startsWith('file:'),
         ) ?? [];
       const handoff = getW5FlipHandoffStatus();
+      // A degraded handoff is the background service notice's Restart app
+      // (CAN-7061), not a recovery target.
       if (handoff?.state === 'pending' || handoff?.state === 'degraded')
         return { entries: retained, applicability: 'none' };
       lease ??= leaseElectronW5RecordPort();
@@ -167,6 +181,7 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
           'current',
         );
       } catch {
+        // An unavailable query cannot undo a completion proved by a write.
         const cached = controller?.peek().entries ?? [];
         const stillBlocked = electronW5RecoveryObservations
           .withoutCompleted(cached)
@@ -176,6 +191,8 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
           ...retained,
           ...electronW5RecoveryObservations.entries(),
         ]);
+        // A failed query is not fresh evidence. Only recognized targets survive;
+        // an arbitrary cached warning or historical result cannot grant recovery.
         return snapshot(
           [...new Map(entries.map((entry) => [entry.id, entry])).values()],
           retained,
@@ -202,6 +219,7 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
         dataRoot: getCanopyDataDir(),
         inspect: (pid) => platform.supervision.inspectProcess({ pid }),
       });
+      // Quiesce releases our daemon lease; cold maintenance checks its exit.
       return [
         ...new Set([
           ...legacy,
@@ -209,6 +227,8 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
         ]),
       ];
     },
+    // win32 only, so POSIX outcomes stay unchanged; the writer still checks on
+    // every platform. Revisit once a Linux run can verify the POSIX change.
     preflight: async (): Promise<void> => {
       if (hostPlatformOperatingSystem() === 'win32')
         await requirePrivateW5RecoveryRuntime(await recoveryRoot());
@@ -219,13 +239,18 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
       cancelPendingW5FlipHandoff();
       lease?.close();
       try {
+        // The owner session has its own service. As at quit, its subscription
+        // closes and its lease is released before the shared sessions (CAN-9912).
         const owner = await import('../pipelines/daemon-pipeline-owner');
         await owner.disposeDaemonPipelineOwnerSettlement();
       } finally {
+        // Stops W5e's recheck and owed-recovery timers, every poller and lease reconnect.
         await disposeElectronDaemonConnections();
       }
     },
     request: async () => {
+      // The ordinary daemon sessions are already closed. Use the private
+      // launch even for a retained target whose record port is unreachable.
       const { prepareElectronW5Recovery } =
         await import('./electron-w5-recovery');
       await prepareElectronW5Recovery(await recoveryRoot());
@@ -234,6 +259,7 @@ export function getDesktopW5RecoveryController(): DesktopW5RecoveryController {
   controller = {
     ...recovery,
     async refreshJournals(): Promise<W5RecoveryStatus> {
+      // Only an explicit recovery operation scans disk, never startup/status polling.
       journalsRemain = await withSharedLifecycleJournalAccess(async () => {
         const evidence = await inspectDestructiveJournals(getCanopyDataDir());
         return countDestructiveJournalsNeedingAttention(evidence) !== 0;

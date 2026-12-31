@@ -1,5 +1,15 @@
+/**
+ * Copying rendered Markdown math (CAN-5012). KaTeX renders each formula as
+ * visible HTML plus hidden MathML, so a native copy of `\(R(3,3)\)` would
+ * paste "R ( 3 , 3 ) R(3,3)". These helpers swap each formula a selection
+ * touches for its original delimited TeX source.
+ *
+ */
+
+/** The class every rendered formula container carries. */
 export const MATH_CONTAINER_CLASS = 'canopy-markdown-math-container';
 
+/** The container attribute that holds the formula's delimited TeX source. */
 export const MATH_SOURCE_ATTRIBUTE = 'data-math-source';
 
 const MATH_CONTAINER_SELECTOR = `.${MATH_CONTAINER_CLASS}`;
@@ -199,6 +209,11 @@ function restoreSelection(
   for (const range of ranges) selection.addRange(range);
 }
 
+/**
+ * The selection's text with every formula container it intersects replaced
+ * by that formula's `data-math-source`. Returns `selection.toString()`
+ * unchanged when no formula is selected.
+ */
 export function selectionTextWithMathSource(selection: Selection): string {
   const originalText = selection.toString();
   if (selection.isCollapsed || selection.rangeCount === 0) return originalText;
@@ -312,6 +327,10 @@ function activeElementIsEditable(doc: Document): boolean {
   return isEditableContent(activeElement);
 }
 
+/**
+ * Installs one bubble-phase `copy` listener on `doc` (idempotent per
+ * document) that puts formula sources on the clipboard.
+ */
 export function ensureMathCopyListener(doc: Document): void {
   if (documentsWithCopyListener.has(doc)) return;
   documentsWithCopyListener.add(doc);

@@ -42,6 +42,7 @@ import {
 } from './DrawerRow';
 import { DrawerRowPresentationContext } from './drawer-presentation';
 
+/** A background task's glyph. Workflows fan out into agents (D9). */
 export const TASK_KIND_GLYPHS: Readonly<
   Record<BackgroundTask['kind'], JSX.Element>
 > = {
@@ -66,8 +67,10 @@ function lastOutputLine(task: BackgroundTask): string | null {
   return null;
 }
 
+/** A leading terminal marker: prompts, Vitest's ❯ and pass/fail ticks. */
 const TERMINAL_MARKER = /^[\s❯›>$#✓✔✗✘×]+/u;
 
+/** What the task is doing now, for its row; nothing that repeats its name. */
 function taskDetail(task: BackgroundTask): string | null {
   const detail =
     task.kind === 'bash'
@@ -141,6 +144,7 @@ function WorkflowInspector({
   subscribe,
 }: {
   readonly task: BackgroundTask;
+  /** The host's run id, once known: a new run is read afresh. */
   readonly runId: string | null;
   readonly subscribe?: BackgroundTaskHostActions['subscribeWorkflowProgress'];
 }): JSX.Element {
@@ -149,11 +153,15 @@ function WorkflowInspector({
   const [progress, setProgress] = useState<BackgroundWorkflowProgress | null>(
     null,
   );
+  // Hosts rebuild the task and their actions on every update (another
+  // task's output, a progress line); the subscription follows the run, not
+  // those references, so it keeps its own poll.
   const latest = useRef({ task, subscribe });
   useEffect(() => {
     latest.current = { task, subscribe };
   });
   const canSubscribe = subscribe !== undefined;
+  // Read only while this inspector is open; unmounting unsubscribes.
   useEffect(
     () => latest.current.subscribe?.(latest.current.task, setProgress),
     [task.id, runId, canSubscribe],
@@ -186,6 +194,7 @@ function WorkflowInspector({
                       size={14}
                     />
                   </span>
+                  {/* The activity follows the name, as on the drawer rows. */}
                   <span className="min-w-0 max-w-1/2 shrink-0 truncate fg-primary">
                     {agent.label}
                   </span>
@@ -236,11 +245,13 @@ export interface TaskRowProps {
   readonly now: number;
   readonly open: boolean;
   readonly onToggle: () => void;
+  /** Opens the task's detail modal; absent, the inspector offers no Open. */
   readonly onOpenDetail?: (task: BackgroundTask) => void;
   readonly listRef: RefObject<HTMLDivElement | null>;
   readonly topInset: number;
 }
 
+/** A background task's row and inspector: shell, workflow or task (D6). */
 export function TaskRow({
   task,
   actions,
@@ -292,11 +303,15 @@ export function TaskRow({
     <DrawerRow
       rowKey={`task:${task.id}`}
       testId="background-tray-row"
+      // A live task is running: its kind's glyph, and the name shimmers.
       glyph={TASK_KIND_GLYPHS[task.kind]}
       running={task.status !== 'queued'}
+      // Descriptions fall back to the command or prompt.
       name={<span className={REPLAY_BLOCK_CLASS}>{task.title}</span>}
       detail={
         detail === null ? undefined : task.kind === 'bash' ? (
+          // Output, under the app's code glyph instead of the terminal's own
+          // marker; the open row shows the raw tail.
           <span className="flex min-w-0 items-center gap-1.5">
             <CodeIcon size={14} aria-hidden="true" className="shrink-0" />
             <span className={`${REPLAY_BLOCK_CLASS} truncate`}>{detail}</span>

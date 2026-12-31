@@ -4,19 +4,26 @@ import { ChevronRightIcon } from '../icons/ChevronRightIcon';
 import { FileTreeRow } from './FileTreeRow';
 
 export interface FileRootGroupRowProps {
+  /** Host-supplied brand display name for the app-owned group. */
   label: string;
   expanded: boolean;
   onToggle: () => void;
+  /** Roving-focus id; must not collide with any file tree node id. */
   nodeId: string;
   depth?: number;
   selected?: boolean;
   tabIndex?: number;
   onKeyDown?: (event: KeyboardEvent<HTMLButtonElement>) => void;
   dataTestId?: string;
+  /** Preserve the host's tree or root-switcher presentation. */
   presentation?: 'tree' | 'switcher';
   controlsId?: string;
 }
 
+/**
+ * Tree row for the group of app-owned roots. It is a presentation control,
+ * not a directory: it has no path, context menu, drag source, or drop target.
+ */
 export function FileRootGroupRow({
   label,
   expanded,

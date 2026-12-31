@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+// Side-effect-free. The only installer is inside index.ts's build-time E2E gate.
 type Fields = Record<string, unknown>;
 type Method = (...args: unknown[]) => unknown;
 type Surface = Record<string, Method>;
@@ -55,6 +56,8 @@ function errorFields(error: unknown): Fields {
     if (typeof value === 'string' && result[key] !== value) truncated = true;
   }
   result.truncated = truncated;
+  // JSON escaping can expand raw control characters sixfold; cap serialized
+  // error records too, while retaining the first original error per operation.
   while (bytes(result) > 11 * 1024) {
     const field =
       typeof result.stack === 'string' && result.stack.length
@@ -118,6 +121,7 @@ function metadata(value: unknown): Fields {
   return result;
 }
 
+/** Fixed instance boundaries only: never accepts arbitrary methods from the E2E caller. */
 function observeOperations(
   input: unknown,
   profileId: string,
@@ -689,6 +693,7 @@ export function observeProfileOperations(
   return observeOperations(input, profileId, generation, clear);
 }
 
+/** The same bounded recorder and descriptor restoration as profile operations. */
 export function observeBrowserCreate(
   input: unknown,
   scope: BrowserDiagnosticScope,
@@ -712,6 +717,8 @@ interface LoadedTaskDiagnosticScope {
   write: (event: Fields) => void;
 }
 
+/** Fixed methods, asynchronous owner context, and the existing bounded recorder.
+ * Startup activation is only in index.ts's pruned E2E gate; no product hooks. */
 export function observeLoadedTaskReset(
   input: unknown,
   authority: unknown,
@@ -758,6 +765,7 @@ interface NativeWindow {
   contentView: { children: NativeView[] };
 }
 
+/** Fixed cached service seam; no service methods, disk reads, URLs or contents emitted. */
 export function captureBrowserBoundary(
   input: unknown,
   windows: NativeWindow[],
@@ -826,6 +834,7 @@ export function captureBrowserBoundary(
     attempt(() => {
       let childIndex = -1;
       for (const view of win.contentView.children) {
+        // A Browser page sits two views down, in its frame's rounded clip.
         const page = view.webContents
           ? view
           : (view.children[0]?.children[0] ?? view);

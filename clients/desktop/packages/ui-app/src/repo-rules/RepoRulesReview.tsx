@@ -41,19 +41,45 @@ import { CapabilityGate } from '../capability/CapabilityGate';
 import { ruleCountLabel } from './repoRulesCopy';
 import { Surface } from '@canopy/ui-shared/components';
 
+/**
+ * Review flow for using a project's Cursor rules in chats (CAN-2053): choose a
+ * workspace when the entry point has none, then scan it and review each rule.
+ * The scan starts as soon as a workspace is known (CAN-4675); it is read-only,
+ * leaving repository files and the saved policy unchanged. Rules turn on only
+ * through an explicit `repoRules.apply`. Hosts supply the flow through the
+ * `repoRules.*` client operations and the `repoRulesImport` capability; a host
+ * without it renders the unsupported state and makes no client calls.
+ */
 export interface RepoRulesReviewWorkspace {
   readonly id: string;
   readonly name: string;
 }
 
+/**
+ * An offered project's latest decision (CAN-4980): a save that left rules on
+ * or off, or an explicit Skip.
+ */
 export type RepoRulesProjectDecision = 'on' | 'off' | 'skipped';
 
+/** Whether a multi-project offer keeps choosing or closes after a decision. */
 export type RepoRulesOfferOutcome = 'continue' | 'close';
 
+/**
+ * A multi-project offer (CAN-4980). The host owns the members, their
+ * decisions, and what resolving them completes; the review lists only the
+ * offered projects, returns to the chooser after each save, and lets the user
+ * skip an undecided one.
+ */
 export interface RepoRulesReviewOffer {
+  /** The one authoritative decision for each offered project. */
   readonly decisions: Readonly<
     Partial<Record<string, RepoRulesProjectDecision>>
   >;
+  /**
+   * Records a decision and says whether projects remain. Called for a save
+   * before `onApplied`, and for Skip; opening, cancelling, and failures are
+   * not decisions.
+   */
   readonly onDecide: (
     workspaceId: string,
     decision: RepoRulesProjectDecision,
@@ -61,14 +87,26 @@ export interface RepoRulesReviewOffer {
 }
 
 export interface RepoRulesReviewProps {
+  /** Product name for copy, from the host's brand helper. */
   readonly appName: string;
+  /** Code workspaces the user can choose from. */
   readonly workspaces: readonly RepoRulesReviewWorkspace[];
+  /**
+   * The workspace to review. Without it the user chooses one; the flow never
+   * picks one from collection order.
+   */
   readonly initialWorkspaceId?: string;
   readonly onClose: () => void;
+  /** Runs the multi-project offer flow instead of closing after a save. */
   readonly offer?: RepoRulesReviewOffer;
+  /**
+   * Called after a successful save, before `onClose` or, in an offer with
+   * projects left, before returning to the chooser.
+   */
   readonly onApplied?: (result: {
     readonly workspaceId: string;
     readonly status: RepoRulesStatus;
+    /** Selected rules submitted by this save; zero when rules are off. */
     readonly ruleCount: number;
   }) => void;
 }
@@ -94,6 +132,7 @@ type PreviewState =
   | { readonly kind: 'ready'; readonly body: string }
   | { readonly kind: 'error'; readonly message: string };
 
+/** Previews are for reading, not archiving: keep the DOM bounded. */
 const PREVIEW_CHAR_LIMIT = 20_000;
 
 const KIND_LABELS: Record<RepoRuleKind, string> = {
@@ -166,6 +205,7 @@ function needsRescan(message: string): boolean {
   return /scan again/i.test(message);
 }
 
+/** Unsupported state shown where the host can't read local repositories. */
 function RepoRulesUnsupported({
   onClose,
 }: {
@@ -198,6 +238,11 @@ export function RepoRulesReview(props: RepoRulesReviewProps): JSX.Element {
   );
 }
 
+/**
+ * The automatic scan and saved-status request for one workspace session. It
+ * outlives a Strict Mode effect replay so the replayed effect subscribes to
+ * the same requests instead of issuing duplicates.
+ */
 interface AutoScanRequest {
   readonly client: CanopyClient;
   readonly workspaceId: string;
@@ -219,19 +264,25 @@ function RepoRulesReviewFlow({
   const [workspaceId, setWorkspaceId] = useState<string | null>(
     initialWorkspaceId ?? null,
   );
+  // Bumps on every project choice, so returning to the same project still
+  // starts a fresh scan and ignores responses from the earlier visit.
   const [session, setSession] = useState(0);
   const [scanState, setScanState] = useState<ScanState>({ kind: 'loading' });
   const [statusState, setStatusState] = useState<StatusState>({
     kind: 'loading',
   });
+  // Local selection edits, keyed by rule id. They survive a failed save and
+  // a rescan so the user doesn't lose their choices.
   const [overrides, setOverrides] = useState<Record<string, boolean>>({});
   const [applying, setApplying] = useState(false);
   const [applyError, setApplyError] = useState<string | null>(null);
   const [previews, setPreviews] = useState<Record<string, PreviewState>>({});
+  // The offer decision just made, announced on the chooser.
   const [decided, setDecided] = useState<{
     readonly workspaceId: string;
     readonly decision: RepoRulesProjectDecision;
   } | null>(null);
+  // Bumps on workspace change and unmount so late responses are ignored.
   const generation = useRef(0);
   const applyingRef = useRef(false);
   const decidingRef = useRef(false);
@@ -240,6 +291,7 @@ function RepoRulesReviewFlow({
     callbacks.current = { offer, onApplied, onClose };
     decidingRef.current = false;
   }, [offer, onApplied, onClose]);
+  // Bumps on every scan attempt so only the newest one is shown.
   const scanAttempt = useRef(0);
   const autoScan = useRef<AutoScanRequest | null>(null);
   const previewRequests = useRef<Record<string, number>>({});
@@ -307,6 +359,8 @@ function RepoRulesReviewFlow({
     };
   }, [client, workspaceId, session]);
 
+  // A finished scan waits for the saved status so the primary action never
+  // flips from "Turn on" to "Save"; a failed scan shows right away.
   const phase: Phase = !workspaceId
     ? { kind: 'choose' }
     : scanState.kind === 'error'
@@ -373,6 +427,8 @@ function RepoRulesReviewFlow({
     applyingRef.current = true;
     setApplying(true);
     setApplyError(null);
+    // The result reports what this request submitted, not the selection or
+    // workspace when the response arrives.
     const selectedRuleCount = request.enabled
       ? request.scan.proposals.filter(
           (rule) => overrides[rule.id] ?? rule.selected,
@@ -433,6 +489,7 @@ function RepoRulesReviewFlow({
       return;
     }
     setDecided({ workspaceId: skippedId, decision: 'skipped' });
+    // Focus moves to the next remaining Skip after its new row renders.
   };
 
   const togglePreview = (ruleId: string, scanId: string): void => {
@@ -863,7 +920,9 @@ function ReviewStep({
   readonly scan: RepoRulesScanResponse;
   readonly appName: string;
   readonly workspaceName: string;
+  /** Saved-status summary, shown under the reassurance. */
   readonly status: ReactNode;
+  /** Saved-status diagnostic message, so a matching scan one shows once. */
   readonly statusDiagnostic: string | null;
   readonly overrides: Readonly<Record<string, boolean>>;
   readonly previews: Readonly<Record<string, PreviewState>>;
@@ -987,6 +1046,7 @@ function ReviewStep({
   );
 }
 
+/** Plain rules the scan's skeleton measures. */
 const SAMPLE_RULES: readonly RepoRuleProposal[] = [
   {
     id: 'repo-rules-skeleton-1',
@@ -1016,6 +1076,7 @@ const SAMPLE_RULES: readonly RepoRuleProposal[] = [
   },
 ];
 
+/** A short rule file the preview's skeleton measures. */
 const SAMPLE_RULE_BODY = [
   'Run the affected tests before each commit.',
   'Keep test names short and plain.',
@@ -1024,6 +1085,7 @@ const SAMPLE_RULE_BODY = [
 
 const noop = (): void => undefined;
 
+/** A rule file's text, cut at the preview limit. */
 function RulePreviewText({ body }: { readonly body: string }): JSX.Element {
   return (
     <Surface variant="subtle" corner="8" className="overflow-hidden">

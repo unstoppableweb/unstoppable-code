@@ -67,6 +67,7 @@ async function readLegacySignals(): Promise<
 
 let migration: Promise<void> | null = null;
 
+/** Lazy and read-only. Rejections stay retryable through the existing campaign lifecycle. */
 export async function migrateLegacyChecklistSignals(): Promise<void> {
   if (
     (await readActivationJourneyState()).legacyChecklistMigrationVersion === 1

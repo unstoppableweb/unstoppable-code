@@ -34,6 +34,7 @@ function targetKey(target: VisualToolTarget): string {
   return JSON.stringify([target.projectId, target.worktreeId, target.chatId]);
 }
 
+/** Open one Cursor turn's trusted invocation ledger. Close after its final drain. */
 export function openTurnLedger(target: VisualToolTarget): TurnVisualLedger {
   const id = ++nextLedgerId;
   const entry: LedgerEntry = {
@@ -65,6 +66,7 @@ export function openTurnLedger(target: VisualToolTarget): TurnVisualLedger {
   };
 }
 
+/** Admit only a UUID recorded by an open turn for this exact chat scope. */
 export function hasTrustedVisualToolUse(
   target: VisualToolTarget,
   toolUseId: string,
@@ -79,6 +81,7 @@ export function hasTrustedVisualToolUse(
   return found;
 }
 
+/** Admit only a structured call to this turn's configured main app server. */
 export function isTrustedCursorShowVisualInvocation(
   invocation: CursorToolInvocation,
   context: {

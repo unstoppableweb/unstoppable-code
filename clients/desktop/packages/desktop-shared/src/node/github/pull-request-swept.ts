@@ -15,6 +15,7 @@ export interface PullRequestSweptEvent {
 
 const sweptListeners = new Set<(event: PullRequestSweptEvent) => void>();
 
+/** Observe every pull request a sweep resolves, for the shared read model. */
 export function onPullRequestSwept(
   listener: (event: PullRequestSweptEvent) => void,
 ): () => void {
@@ -28,6 +29,8 @@ export function emitPullRequestSwept(event: PullRequestSweptEvent): void {
   for (const listener of Array.from(sweptListeners)) {
     try {
       listener(event);
-    } catch {}
+    } catch {
+      // A failing observer must not break the sweep.
+    }
   }
 }

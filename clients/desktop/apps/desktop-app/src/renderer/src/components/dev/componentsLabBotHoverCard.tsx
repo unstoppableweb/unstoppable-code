@@ -12,6 +12,7 @@ import {
 } from './componentsLabParts';
 
 const MINUTE = 60_000;
+// Ages are relative to when the lab loads.
 const now = Date.now();
 
 const IDLE: BotHoverCardFacts = {
@@ -88,6 +89,8 @@ const STATES: readonly {
     facts: { ...IDLE, working: true, unreadCount: 1, tasks: null },
   },
   {
+    // CAN-10656: web Remote Control before its chat read answers, or after
+    // it fails; the Status line is left out rather than guessed.
     label: 'Status not known (web read pending or failed), a schedule',
     name: 'Morning digest',
     facts: {
@@ -104,6 +107,7 @@ const STATES: readonly {
   },
 ];
 
+/** BotHoverCardBody in each state a sidebar Bot row's card can show. */
 export function BotHoverCardSpecimen(): JSX.Element {
   return (
     <SpecimenPanel

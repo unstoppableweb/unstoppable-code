@@ -21,10 +21,13 @@ interface TrackedTurn {
   binding: TurnBinding;
   startedAtMs: number;
   closed: boolean;
+  /** A restart execution: the native turn's timing spans the ended one too. */
   restart?: boolean;
+  /** Start order across this tracker's executions. */
   sequence: number;
 }
 
+/** Root-only source evidence. This callback is never an admission/control path. */
 export type CodexTurnLifecycleObservation =
   | (NativeTurn &
       InputBinding & {
@@ -48,6 +51,7 @@ export type CodexTurnLifecycleObservation =
       state: SessionState['state'];
     };
 
+/** The client's evidence plus the session's own terminal for an execution's input. */
 export type CodexTurnTrackerObservation =
   | CodexTurnLifecycleObservation
   | {
@@ -56,15 +60,18 @@ export type CodexTurnTrackerObservation =
       status: 'completed' | 'failed' | 'interrupted';
     };
 
+/** Observational translation only; native authority stays with the client. */
 export class CodexTurnLifecycleTracker {
   private readonly turns = new Map<string, TrackedTurn>();
 
   private readonly bindingViolations = new Set<TurnBinding>();
 
+  /** Lifecycle ids this tracker issued, so a restart id is never reused. */
   private readonly issuedTurnIds = new Set<string>();
 
   private startSequence = 0;
 
+  /** `hasEnded` answers whether the canonical state already ended a turn id. */
   constructor(
     private readonly producer: TurnLifecycleProducer,
     private readonly hasEnded: (turnId: string) => boolean = (): boolean =>
@@ -75,6 +82,7 @@ export class CodexTurnLifecycleTracker {
     this.observeWithPublishedBinding(observation);
   }
 
+  /** Routing evidence only when this observation published a normalized binding. */
   observeWithPublishedBinding(
     observation: CodexTurnTrackerObservation,
   ): TurnBinding | undefined {
@@ -93,6 +101,8 @@ export class CodexTurnLifecycleTracker {
       return;
     }
     if (observation.type === 'execution-ended') {
+      // A turn whose native turn/completed never arrived (a lost transport)
+      // still ends with the session's terminal for its input.
       for (const turn of Array.from(this.turns.values()))
         if (
           !turn.closed &&
@@ -110,6 +120,10 @@ export class CodexTurnLifecycleTracker {
     let turn = this.turns.get(key);
     let publishedBinding: TurnBinding | undefined;
     if (observation.type === 'turn-started') {
+      // A native start that names an execution that already ended is a fresh
+      // execution, never a revival of the ended one (contracts §2): a reused
+      // id here, or a destroyed session's resumed turn. A late merge into a
+      // turn this session completed stays ignored.
       const restart = turn
         ? turn.closed && !observation.merged
         : this.hasEnded(observation.turnId);
@@ -128,6 +142,7 @@ export class CodexTurnLifecycleTracker {
             submissionIds: [],
             userMessageIds: [],
             providerUserMessageUuids: [],
+            // The provider started this turn; Codex doesn't name what woke it.
             ...(observation.origin === 'autonomous' ? { spawnedBy: {} } : {}),
           },
           startedAtMs: restart
@@ -165,6 +180,8 @@ export class CodexTurnLifecycleTracker {
             ? 'cancelled'
             : observation.status,
         endedAtMs,
+        // Codex's own duration when it reports one for this execution; else
+        // the reducer derives it net of the turn's approval pauses.
         ...(!turn.restart && typeof observation.durationMs === 'number'
           ? { durationMs: observation.durationMs }
           : {}),
@@ -184,11 +201,13 @@ export class CodexTurnLifecycleTracker {
     return undefined;
   }
 
+  /** The lifecycle id a native root turn currently maps to. */
   executionTurnId(threadId: string, nativeTurnId: string): string | undefined {
     return this.turns.get(JSON.stringify([threadId, nativeTurnId]))?.binding
       .turnId;
   }
 
+  /** The lifecycle id of the newest execution bound to an input. */
   latestExecutionTurnIdFor(userMessageId: string): string | undefined {
     let latest: TrackedTurn | undefined;
     for (const turn of Array.from(this.turns.values()))
@@ -208,6 +227,7 @@ export class CodexTurnLifecycleTracker {
     }
   }
 
+  /** A destroyed transport ends every turn it never saw complete. */
   closeOpenTurns(): void {
     for (const turn of Array.from(this.turns.values()))
       if (!turn.closed) this.closeUncompleted(turn, 'cancelled');

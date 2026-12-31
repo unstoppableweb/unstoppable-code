@@ -13,7 +13,6 @@ import {
   type CollapsedIconColor as SharedCollapsedIconColor,
   Divider,
   HeaderActionButton,
-  HeaderActionIconStyleContext,
   type HeaderActionButtonTone,
   PanelSection as SharedPanelSection,
   PanelSectionHeaderActionSlotContext,
@@ -34,11 +33,24 @@ interface PanelSectionProps {
   headerAction?: ReactNode;
   collapsedIconColor?: CollapsedIconColor;
   defaultCollapsed?: boolean;
+  /** Whether the body contains meaningful content beneath the header. */
   hasExpandableContent?: boolean;
+  /** Visible secondary-button label used for an action-only body-only card. */
   actionOnlyLabel?: string;
+  /** Render an empty body-only section as one full-card action button. */
   actionOnlyCard?: boolean;
+  /** Keep secondary content, such as hidden history, beneath an action card. */
   showBodyWithActionCard?: boolean;
+  /** Extra DOM handlers for the full-card action (for example file drops). */
   actionOnlyCardProps?: ButtonHTMLAttributes<HTMLButtonElement>;
+  /**
+   * Body layout when rendered frameless (standalone `activity-card` panel).
+   * - `'scroll'` (default): one `flex-1` scrolling body — unbounded sections
+   *   fill and scroll under the pinned header with no section-level change.
+   * - `'flex'`: a `flex-1` flex-column body with no overflow — the section
+   *   manages its own internal scroll regions (hybrid multi-scroll sections).
+   * Ignored in card mode.
+   */
   framelessBody?: 'scroll' | 'flex';
 }
 
@@ -76,6 +88,22 @@ function getBodyOnlyActionButtonProps(
   return buttonProps;
 }
 
+/**
+ * Desktop wrapper around the shared `PanelSection`. Reads the
+ * dnd-kit-driven drag-handle context so the section header can act as
+ * the sortable handle when wrapped in a `SortablePanelSection`.
+ *
+ * Also reads {@link useActivitySectionChrome}: under a `'frameless'`
+ * provider (the standalone `activity-card` panel), the card chrome and the
+ * expand/collapse UX are dropped. The icon and title are surfaced by the
+ * panel's own tab (see `renderPanelTabIcon`/`renderPanelTabLabel`), so the
+ * frameless header row omits them and carries only the subtitle and any
+ * header actions in a single compact row — rendered directly above the
+ * always-expanded content with no border, background, or rounded box, and it
+ * is not a collapse target or a sortable drag handle. When a section has
+ * neither a subtitle nor an action, the header row is dropped entirely and
+ * the body owns the top padding.
+ */
 export function PanelSection({
   icon,
   title,
@@ -113,6 +141,8 @@ export function PanelSection({
       } = forwardedActionProps;
       void _tone;
       void _tooltipLabel;
+      // In the Activity card this body stays hidden; More runs its action
+      // through the button, so it needs no box.
       if (inActivityCard) {
         return (
           <>
@@ -122,6 +152,8 @@ export function PanelSection({
               icon={icon}
               label={actionOnlyLabel}
             />
+            {/* Mounted but never shown, as in the boxed card: a section's
+                dialogs (Add note) live in its body. */}
             <div data-testid="action-card-body" className="hidden">
               {children}
             </div>
@@ -134,12 +166,7 @@ export function PanelSection({
           className={showBodyWithActionCard ? 'overflow-hidden' : undefined}
           data-testid="action-card-container"
         >
-          <div
-            className={
-              showBodyWithActionCard ? 'w-full focus-rings-inset' : 'w-full'
-            }
-            data-testid="body-only-section-action-card"
-          >
+          <div className="w-full" data-testid="body-only-section-action-card">
             <ActivityActionCardButton
               {...actionButtonProps}
               {...actionOnlyCardProps}
@@ -172,16 +199,16 @@ export function PanelSection({
         </HeaderActionButton>
       );
     }
-    if (inActivityCard) {
-      return (
-        <>
-          {!actionOnly && children}
-          <HeaderActionIconStyleContext.Provider value="row">
-            {resolvedHeaderAction}
-          </HeaderActionIconStyleContext.Provider>
-        </>
-      );
-    }
+    // The section's action handlers (create modal, file picker, import
+    // modal) live in this body, so the button is lifted into the shared
+    // header's controls cell through a portal. That cell is a zero-height,
+    // self-centered row-1 grid item, so the button centers on the title row
+    // exactly like a `headerAction` prop (the Changed Files card) rather than
+    // on the two-line title+subtitle block. The stopPropagation wrappers mirror
+    // the shared component's own headerAction wrapper. Without a shared header
+    // above (no slot), fall back to an in-card overlay aligned to the title
+    // row: the card inset is `p-3` and a 28px control centered on the 20px
+    // title row lands 8px from the top.
     const stopPropagation = (event: { stopPropagation: () => void }): void => {
       event.stopPropagation();
     };
@@ -219,6 +246,9 @@ export function PanelSection({
   }
 
   if (chrome === 'frameless') {
+    // The icon + title now live on the panel tab, so the frameless header is a
+    // single compact row of just the subtitle and any header action. With
+    // neither, the row is dropped and the body carries the top padding instead.
     const showHeader = subtitle != null || headerAction != null;
     const bodyBase =
       framelessBody === 'flex'

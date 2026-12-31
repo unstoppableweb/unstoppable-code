@@ -23,15 +23,27 @@ import { addToast } from '@/stores/toastStore';
 import { readRemoteControlContext } from '@/stores/remoteControlStore';
 import { RemotePreviewCertificateDialog } from './RemotePreviewCertificateDialog';
 
+/** Width of the dock, which App's root gives up while it shows. */
 const DOCK_WIDTH = 'min(50vw, 720px)';
 const DOCK_WIDTH_VARIABLE = '--remote-preview-dock-width';
 
+/** A tab's label: its page title, else its address without the scheme. */
 function tabLabel(title: string | undefined, url: string | undefined): string {
   if (title) return title;
   if (url) return url.replace(/^https?:\/\//, '');
   return 'Loading';
 }
 
+/**
+ * A paired computer's preview tabs (CAN-8744), docked at the right of the
+ * window that shows that computer. Its localhost links open here, loaded
+ * from that computer through Remote Control; main makes each tab and closes
+ * them all when the computer stops offering web preview. Renders nothing in
+ * this computer's own windows or while no tab is open.
+ *
+ * Desktop only: the web's Remote Control has no in-app browser and can't
+ * reach a paired computer's localhost (docs/parity/registry.yaml).
+ */
 export function RemotePreviewDock(): JSX.Element | null {
   const context = readRemoteControlContext();
   const headingId = useId();
@@ -65,6 +77,7 @@ export function RemotePreviewDock(): JSX.Element | null {
   useEffect(() => {
     if (deviceId === null) return;
     ensureBrowserEventSubscription();
+    // The window reloads when it reconnects, usually right after the notice.
     return whenInAppNotificationPrefsLoaded(() =>
       replayPreviewEndedNotice((message) => addToast(message, 'info')),
     );
@@ -82,6 +95,7 @@ export function RemotePreviewDock(): JSX.Element | null {
   const items: TabBarItem<string>[] = tabs.map((browserId, index) => ({
     id: browserId,
     label: labels[index] ?? 'Loading',
+    // Labels are the paired computer's page titles and addresses.
     replay: 'mask',
     dataTestId: 'remote-preview-dock-tab',
   }));
@@ -105,6 +119,7 @@ export function RemotePreviewDock(): JSX.Element | null {
       paneWidth={`var(${DOCK_WIDTH_VARIABLE})`}
     >
       <div className="flex items-center justify-between gap-2 px-3">
+        {/* A computer's name is often its owner's. */}
         <Heading id={headingId} level={3} variant="title" truncate>
           <span className={POSTHOG_REPLAY_MASK_CLASS}>
             {`${context.name} preview`}

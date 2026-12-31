@@ -12,7 +12,6 @@ import {
 import { FieldError, TextInput } from '../../primitives/Field';
 import { FormField } from '../../primitives/FormField';
 import { Slider } from '../../primitives/Slider';
-import { ColorSwatchPreview } from '../ColorSwatchPicker';
 
 export interface BotCustomColorProps {
   readonly color: BotColor;
@@ -50,46 +49,39 @@ export function BotCustomColor({
   };
   const clamp = (value: number): number => Math.max(0, Math.min(1, value));
   return (
-    <div className="flex flex-col gap-4 p-4">
-      <FormField
-        label="Hex"
-        id={`${id}-hex`}
-        labelMeta={
-          <span
-            id={`${id}-hint`}
-            className="text-xs fg-tertiary"
-            aria-live="polite"
-          >
-            {colors?.adjusted ? 'Adjusted for contrast' : '3 or 6 hex digits'}
-          </span>
-        }
-      >
-        <TextInput
-          id={`${id}-hex`}
-          density="compact"
-          mono
-          leading={
-            <ColorSwatchPreview
-              color={colors?.swatch ?? 'var(--bg-tertiary)'}
-            />
-          }
-          value={draft}
-          disabled={disabled}
-          aria-invalid={!valid}
-          aria-describedby={!valid ? `${id}-error` : `${id}-hint`}
-          spellCheck={false}
-          autoComplete="off"
-          onChange={(event): void => {
-            const next = event.target.value;
-            setDraft(next);
-            const normalized = normalizeBotHex(next);
-            if (normalized) {
-              setHsv(botHsvFromHex(normalized));
-              onChange({ kind: 'custom', hex: normalized });
-            }
-          }}
-        />
-      </FormField>
+    <div className="flex flex-col gap-2 border-b px-3 py-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <FormField label="Hex" id={`${id}-hex`}>
+          <TextInput
+            id={`${id}-hex`}
+            density="compact"
+            mono
+            className="w-28"
+            value={draft}
+            disabled={disabled}
+            aria-invalid={!valid}
+            aria-describedby={!valid ? `${id}-error` : `${id}-hint`}
+            spellCheck={false}
+            autoComplete="off"
+            onChange={(event): void => {
+              const next = event.target.value;
+              setDraft(next);
+              const normalized = normalizeBotHex(next);
+              if (normalized) {
+                setHsv(botHsvFromHex(normalized));
+                onChange({ kind: 'custom', hex: normalized });
+              }
+            }}
+          />
+        </FormField>
+        <span
+          id={`${id}-hint`}
+          className="text-pretty text-xs fg-tertiary"
+          aria-live="polite"
+        >
+          {colors?.adjusted ? 'Adjusted for contrast' : '3 or 6 hex digits'}
+        </span>
+      </div>
       {!valid ? (
         <FieldError id={`${id}-error`}>
           Enter a 3- or 6-digit hex color.

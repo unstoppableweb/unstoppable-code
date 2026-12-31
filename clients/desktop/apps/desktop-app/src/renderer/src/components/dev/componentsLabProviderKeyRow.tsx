@@ -29,6 +29,7 @@ function status(
   };
 }
 
+// The lab has no server: a key ending in "bad" is refused, any other saves.
 const save = (apiKey: string): Promise<ProviderKeyRowOutcome> =>
   Promise.resolve(
     apiKey.endsWith('bad')
@@ -79,6 +80,7 @@ const STATES: readonly {
   },
 ];
 
+/** ProviderKeyRow in each stored state; Connect opens its masked editor. */
 export function ProviderKeyRowSpecimen(): JSX.Element {
   return (
     <SpecimenPanel

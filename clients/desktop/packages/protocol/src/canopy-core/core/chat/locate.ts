@@ -14,7 +14,9 @@ export const CoreChatLocateParamsSchema = z.strictObject({
 export type CoreChatLocateParams = z.output<typeof CoreChatLocateParamsSchema>;
 
 export const CoreChatLocateResultSchema = z.strictObject({
+  /** The chat scope's worktree (a Cowork or App Advisor Work Entry) whose live tabs hold the chat. */
   worktreeId: id.nullable(),
+  /** The chat scope whose archive holds the chat. */
   archivedInWorktreeId: id.nullable(),
 });
 export type CoreChatLocateResult = z.output<typeof CoreChatLocateResultSchema>;

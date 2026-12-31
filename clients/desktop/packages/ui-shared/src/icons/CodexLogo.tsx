@@ -1,5 +1,11 @@
 import type { JSX, SVGProps } from 'react';
 
+/**
+ * OpenAI Codex logo.
+ * Filled shape — uses fill="currentColor" to inherit text color.
+ * The viewBox pads the full-bleed mark by 1 unit on a 24 grid, so its
+ * painted extent matches a 2px-stroke Lucide glyph.
+ */
 export function CodexLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   return (
     <svg

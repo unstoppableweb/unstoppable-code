@@ -11,7 +11,6 @@ import {
   PageSearchField,
   PageSearchRow,
   SearchEmptyState,
-  SettingsRowsGroup,
 } from '@canopy/ui-shared/components';
 import {
   SETTINGS_CARD_ROW_CLASS,
@@ -27,15 +26,13 @@ import {
   organizationRecommendationRows,
   recommendationListFull,
 } from '../../../capability/project-setup/recommended-connectors-model';
-import type { IssueTrackerConnection } from '@canopy/protocol/canopy-core/core/integration/issue-tracker-provider-id';
-import { IssueTrackerChoiceRow } from '../../../issue-trackers/IssueTrackerChoiceRow';
 import type { OrganizationDetail } from '@canopy/protocol/settings/organization';
 import { canEditOrg } from '@canopy/protocol/settings/organization-permissions';
 import {
   CAPABILITY_SETUP_INVALID_ITEM_CODE,
   CAPABILITY_SETUP_REVISION_CONFLICT_CODE,
 } from '@canopy/protocol/settings/operations-organization';
-import { useSettingsClient, useSettingsIssueTrackerOffers } from '../../host';
+import { useSettingsClient } from '../../host';
 import {
   SuggestedBotsCard,
   suggestedBotRows,
@@ -83,9 +80,9 @@ import {
   ScrollableProjectDefaultsCard,
 } from './project-defaults-skeleton';
 
-const ISSUE_TRACKER_KEY = 'issue-tracker';
 const PROJECT_DEFAULTS_ERROR_SCOPE = 'settings.organization.project-defaults';
 
+/** A server that predates the page (desktop against an older web). */
 const LOAD_KNOWN: readonly KnownSettingsError[] = [
   {
     code: 'unsupported_server',
@@ -93,6 +90,11 @@ const LOAD_KNOWN: readonly KnownSettingsError[] = [
   },
 ];
 
+/**
+ * A refused save the page answers by reading the defaults again: they
+ * changed since this page read them, or an item stopped being the
+ * organization's. Both say what is shown now, since the reload replaces it.
+ */
 const SAVE_KNOWN: readonly KnownSettingsError[] = [
   {
     status: 409,
@@ -108,6 +110,13 @@ const SAVE_KNOWN: readonly KnownSettingsError[] = [
 
 interface ProjectDefaultsSectionProps {
   detail: OrganizationDetail;
+  /**
+   * The organization's Agents (CAN-6237, phase 10a) and pipelines (phase
+   * 10b) can be defaults while organization projects are on, the switch
+   * that keeps a desktop's organization resources to the organization's
+   * workspaces. Off, the page lists neither, and saves keep their defaults
+   * as stored.
+   */
   agentsAndPipelinesEnabled?: boolean;
 }
 
@@ -127,25 +136,38 @@ function readOnlyRecommendationsFromDefaults(
   }));
 }
 
+/**
+ * The organization's project defaults (CAN-6237, spec FR-4.2): the skills
+ * and plugins the organization owns, each with a switch that makes it a
+ * default for every project in the organization, new ones included. Owners
+ * and admins change them; members read them. The server decides `canEdit`
+ * and re-checks every save. A page search row narrows every card at once by
+ * name, description or sharer, as the organization's other searched lists do.
+ */
 export function ProjectDefaultsSection({
   detail,
   agentsAndPipelinesEnabled = false,
 }: ProjectDefaultsSectionProps): JSX.Element {
   const client = useSettingsClient();
   const orgId = detail.id;
-  const issueTrackerOffers = useSettingsIssueTrackerOffers();
   const loadFailure = useSettingsLoadFailure(PROJECT_DEFAULTS_ERROR_SCOPE);
   const errorCopy = useSettingsErrorCopy(PROJECT_DEFAULTS_ERROR_SCOPE);
   const [state, setState] = useState<ProjectDefaultsState | null>(null);
   const [loadError, setLoadError] = useState<SettingsFailure | null>(null);
   const [saveError, setSaveError] = useState<SettingsFailure | null>(null);
+  /** The row being saved and the value it was switched to. */
   const [pending, setPending] = useState<{
     readonly key: string;
     readonly on: boolean;
   } | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
+  /**
+   * Set when a save found the shown defaults out of date: the switches stay
+   * off until a read replaces them, so no save goes out at the old revision.
+   */
   const [stale, setStale] = useState(false);
   const [query, setQuery] = useState('');
+  // A read started for an older attempt or organization never lands.
   const generation = useRef(0);
 
   const reload = useCallback((): void => {
@@ -172,7 +194,6 @@ export function ProjectDefaultsSection({
           connectors: result.connectors ?? null,
           recommendedConnectors: result.recommendedConnectors,
           suggestedBots: result.suggestedBots,
-          issueTracker: result.issueTracker,
         });
         setLoadError(null);
         setStale(false);
@@ -186,6 +207,10 @@ export function ProjectDefaultsSection({
     };
   }, [client, orgId, loadFailure, loadAttempt]);
 
+  /**
+   * Saves one switch: the items to store, and the default connections when
+   * a connection's switch changed (left out otherwise, which keeps them).
+   */
   const save = async (
     key: string,
     on: boolean,
@@ -194,7 +219,6 @@ export function ProjectDefaultsSection({
       readonly connectors?: CapabilitySetupConnectorRef[];
       readonly recommendedConnectors?: CapabilitySetupRecommendedConnectorRef[];
       readonly suggestedBots?: CapabilitySetupSuggestedBotRef[];
-      readonly issueTracker?: IssueTrackerConnection | null;
     },
   ): Promise<void> => {
     if (state === null || pending !== null || stale || !state.canEdit) return;
@@ -228,13 +252,14 @@ export function ProjectDefaultsSection({
                         items: saved.suggestedBots.items,
                       },
                 items: saved.items,
-                issueTracker: saved.issueTracker,
                 connectors:
                   previous.connectors === null || !saved.connectors
                     ? previous.connectors
                     : { ...previous.connectors, items: saved.connectors.items },
               },
         );
+        // Refresh candidates and attribution from the read endpoint after a
+        // successful save; update outcomes intentionally omit attribution.
         reload();
       }
     } catch (error) {
@@ -294,6 +319,7 @@ export function ProjectDefaultsSection({
       <DelayedLoadingPlaceholder>
         <ProjectDefaultsSkeleton
           agentsAndPipelinesEnabled={agentsAndPipelinesEnabled}
+          // The server decides `canEdit`; until it answers, the role says.
           canEdit={canEditOrg(detail.viewerRole)}
         />
       </DelayedLoadingPlaceholder>
@@ -305,6 +331,10 @@ export function ProjectDefaultsSection({
     (kind) => [kind, projectDefaultRows(state, kind)] as const,
   );
   const total = rowsByKind.reduce((sum, [, rows]) => sum + rows.length, 0);
+  // While searching, a card keeps only its matching rows, and a card with
+  // none is left out rather than saying it has nothing shared. With nothing
+  // shared the search field is off, so a query kept from before a reload
+  // applies to nothing and every empty card stays.
   const searching = total > 0 && query.trim() !== '';
   const matchedByKind = rowsByKind
     .map(
@@ -337,14 +367,6 @@ export function ProjectDefaultsSection({
     </div>
   );
 
-  const changeIssueTracker = (
-    issueTracker: IssueTrackerConnection | null,
-  ): void =>
-    void save(ISSUE_TRACKER_KEY, true, {
-      items: availableDefaultRefs(state.items),
-      issueTracker,
-    });
-
   const showRecommendedCard = state.recommendedConnectors !== undefined;
   const readOnlyRecommendations =
     state.recommendedConnectors === undefined
@@ -361,6 +383,8 @@ export function ProjectDefaultsSection({
           {PROJECT_DEFAULTS_READ_ONLY_NOTE}
         </Notice>
       )}
+      {/* A reload that failed after a save conflict: the list shown is out of
+          date, and stays read-only until a retry reads it again. */}
       {stale && loadError !== null && (
         <ErrorBanner
           errorSource="organization-project-defaults-load"
@@ -381,21 +405,11 @@ export function ProjectDefaultsSection({
         error={saveError?.copy}
         details={saveError?.details}
       />
-      {state.issueTracker !== undefined && issueTrackerOffers.length > 0 && (
-        <SettingsRowsGroup dataTestId="organization-project-defaults-issue-tracker">
-          <IssueTrackerChoiceRow
-            id="organization-issue-tracker"
-            value={state.issueTracker}
-            offers={issueTrackerOffers}
-            defaultLabel="Automatic"
-            description="Where projects look up issues, unless a project chooses its own. Automatic uses the trackers each person has connected."
-            onChange={changeIssueTracker}
-            busy={pending?.key === ISSUE_TRACKER_KEY}
-            disabled={pending !== null}
-            readOnly={!state.canEdit || stale}
-          />
-        </SettingsRowsGroup>
-      )}
+      {/* With nothing shared, the page is only empty when it has no
+          connectors either. Beside the Connectors card, each card keeps its
+          place with an empty row, as it looks once something is shared. The
+          search row keeps its place too, switched off, so the page matches
+          its loading state (`ProjectDefaultsSkeleton`) and nothing moves. */}
       {total === 0 && state.connectors === null && !showRecommendedCard ? (
         agentsAndPipelinesEnabled ? (
           <EmptyState
@@ -539,6 +553,10 @@ export function ProjectDefaultsSection({
   );
 }
 
+/**
+ * The organization's shared connections (CAN-6246): a connection that is on
+ * is a default for every project, so people on each project can use it.
+ */
 function ProjectDefaultConnectorsCard({
   rows,
   disabled,
@@ -575,6 +593,8 @@ function ProjectDefaultConnectorsCard({
                 >
                   {row.name}
                 </p>
+                {/* Who the service sees acting. A person is the usual case, so
+                    only a bot is marked. */}
                 {row.available && row.identityKind === 'bot' && (
                   <Badge>Bot</Badge>
                 )}

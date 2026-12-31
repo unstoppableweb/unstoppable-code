@@ -120,6 +120,7 @@ export function MemoryJobStatusLabel({
 export function MemoryTimelineMark({
   gatePassed,
 }: {
+  /** Omit for the neutral supersession timeline dot. */
   readonly gatePassed?: boolean;
 }): JSX.Element {
   return (

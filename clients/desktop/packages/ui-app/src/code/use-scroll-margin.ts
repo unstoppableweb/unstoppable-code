@@ -1,5 +1,11 @@
 import { useCallback, useLayoutEffect, useState } from 'react';
 
+/**
+ * How far a list nested inside `scrollElement` starts from the top of the
+ * scrolled content, for a virtualizer's `scrollMargin`. Remeasured when the
+ * scroller, its direct children or the list resize, and when the window
+ * does, since content above the list can grow or shrink.
+ */
 export function useScrollMargin(
   listRef: { readonly current: HTMLElement | null },
   scrollElement: HTMLElement | null,

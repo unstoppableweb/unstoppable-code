@@ -34,7 +34,9 @@ import {
   offlineListNote,
 } from './workflow-webhook-copy';
 
+/** What workflow webhooks contribute to the surface that shows them. */
 export interface WorkflowWebhooksPart {
+  /** False where workflow webhooks aren't offered to this account. */
   readonly available: boolean;
   readonly loading: boolean;
   readonly rows: ReactNode;
@@ -43,7 +45,12 @@ export interface WorkflowWebhooksPart {
 
 export interface WorkflowWebhooksProps {
   readonly userId: string;
+  /**
+   * The Trigger tab's workflow: only its exact identity's bindings are
+   * listed, and Add opens setup with it fixed. Absent in Connections.
+   */
   readonly workflow?: { readonly key: string; readonly name: string };
+  /** Opens a request's run in Runs, where the host can. */
   readonly onOpenRun?: (run: WorkflowWebhookRecentRun) => void;
   readonly children: (part: WorkflowWebhooksPart) => ReactNode;
 }
@@ -66,6 +73,12 @@ function bindingMeta(
   return parts.filter((part) => part !== '').join(' · ');
 }
 
+/**
+ * Workflow webhooks: the type row with Add and one compact row per binding
+ * with its state and Manage. Connections lists every binding; a workflow's
+ * Trigger tab lists that workflow's on every computer. Both open the one
+ * shared dialog through the one shared controller.
+ */
 export function WorkflowWebhooks({
   userId,
   workflow,
@@ -107,6 +120,8 @@ function WorkflowWebhooksView({
   );
   const { data } = controller;
   const inWorkflow = workflow !== undefined;
+  // A run's app link (`?workflowWebhook=<bindingId>&run=<runId>`) opens that
+  // binding's Manage in Connections, under the person's own sign-in.
   const linkedBinding = useSettingsSearchParams().get('workflowWebhook');
   const openedLink = useRef<string | null>(null);
   useEffect(() => {

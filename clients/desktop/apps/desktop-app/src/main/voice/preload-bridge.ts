@@ -25,6 +25,12 @@ import { registerIpcHandler } from '../ipc/register';
 import { openExternalGuarded } from '../lib/open-external';
 import { getVoiceService } from './service';
 
+/**
+ * Single source of truth for the unsupported-voice user-facing message. The
+ * renderer relies on this exact string to display the disabled-state copy on
+ * hosts without dictation (Windows); do not localize or paraphrase it without
+ * also updating the renderer.
+ */
 const UNSUPPORTED_VOICE_MESSAGE = UNSUPPORTED_VOICE_DICTATION_MESSAGE;
 const UNSUPPORTED_VOICE_RESPONSE: VoiceIsSupportedResponse =
   UNSUPPORTED_VOICE_DICTATION_RESPONSE;
@@ -32,6 +38,11 @@ const UNAVAILABLE_SYSTEM_ACCESS: VoiceSystemAccessResponse = {
   microphone: 'unavailable',
 };
 
+/**
+ * Linux has no operating-system microphone permission: the app's permission
+ * handler grants audio-only capture, and getUserMedia reports a missing or
+ * busy device, which the renderer maps to its own errors.
+ */
 const LINUX_SYSTEM_ACCESS: VoiceSystemAccessResponse = {
   microphone: 'granted',
 };
@@ -47,6 +58,11 @@ function getMicrophoneAccess(): VoiceMicrophoneAccess {
   }
 }
 
+/**
+ * This computer's microphone permission, asking the person once while it is
+ * undecided (macOS TCC; always granted on Linux). Also used by desktop voice
+ * mode before it opens the microphone.
+ */
 export async function requestMicrophoneAccess(): Promise<VoiceMicrophoneAccess> {
   const current = getMicrophoneAccess();
   if (current !== 'not-determined') {
@@ -63,6 +79,11 @@ export async function requestMicrophoneAccess(): Promise<VoiceMicrophoneAccess> 
   }
 }
 
+/**
+ * Deterministic microphone-permission outcomes for UI automation. macOS TCC
+ * cannot be driven from a test, so the E2E build substitutes a fixed answer
+ * for the real privacy query. Only active in E2E builds.
+ */
 type E2eVoiceAccessFlow = 'grant-after-request' | 'deny-microphone';
 type E2eVoiceCapability = E2eVoiceAccessFlow | 'unsupported';
 
@@ -86,6 +107,11 @@ function e2eVoiceAccessFlow(): E2eVoiceCapability | null {
   return null;
 }
 
+/**
+ * Whether an E2E access-flow substitution may answer a privacy query. Both
+ * flows stay platform-gated so a host without voice dictation cannot report
+ * "unsupported" and a concrete access status at the same time.
+ */
 function e2eAccessFlowApplies(
   flow: E2eVoiceAccessFlow,
   voiceSupportedPlatform: boolean,
@@ -104,6 +130,12 @@ export function registerVoiceHandlers(): void {
   );
   let e2eMicrophoneRequested = false;
 
+  // A take belongs to the page that started it. If that page reloads,
+  // navigates or goes away mid-take, nothing is left to stop it, and the
+  // still-running helper would refuse every later start ("Voice session
+  // already active") until the app restarts. So each take ends with its page.
+  // Its events go only to that page, which may be App Advisor's own window
+  // rather than the main window, so dictated text never reaches another one.
   const takeOwners = new Map<
     string,
     { readonly owner: WebContents; readonly release: () => void }
@@ -152,6 +184,8 @@ export function registerVoiceHandlers(): void {
         return E2E_UNSUPPORTED_VOICE_RESPONSE;
       }
       if (e2eFlow) {
+        // Still platform-gated: an E2E run on a host without voice dictation
+        // must not render a mic button whose start() throws.
         return voiceSupportedPlatform
           ? { supported: true }
           : UNSUPPORTED_VOICE_RESPONSE;
@@ -283,6 +317,9 @@ export function registerVoiceHandlers(): void {
       if (!voiceSupportedPlatform) {
         return;
       }
+      // Only allow the macOS System Settings deep-link scheme. Any other
+      // scheme is rejected to keep this a narrow privilege surface even if
+      // the renderer is compromised.
       if (!request.url.startsWith('x-apple.systempreferences:')) {
         return;
       }

@@ -1,17 +1,28 @@
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
-import { isUsageResumeCheck } from '@canopy/protocol/automations';
 import {
   USAGE_RESUME_EXPIRED,
   USAGE_RESUME_REFUSAL_MESSAGES,
   USAGE_RESUME_UNCHECKABLE,
 } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
 
+/**
+ * Exact chat identity a usage-limit resume automation targets. `workspaceId`
+ * is the automation action's workspace, which is the chat's project id.
+ */
 export interface ScheduledResumeChatKey {
   readonly workspaceId: string;
   readonly worktreeId: string;
   readonly chatId: string;
 }
 
+/**
+ * Whether `activity` is an enabled usage-limit resume for exactly this chat
+ * that has not fired yet: its `nextRunAt` parses to a finite time strictly
+ * after `now`. Missing, invalid, past, and exactly-current times do not
+ * count, so a still-listed chat becomes resumable again once its scheduled
+ * time passes or the schedule is cleared. Ordinary scheduled sends never
+ * match.
+ */
 export function isPendingUsageLimitResume(
   activity: ScheduledActivity,
   target: ScheduledResumeChatKey,
@@ -28,18 +39,36 @@ export function isPendingUsageLimitResume(
   ) {
     return false;
   }
+  // A usage check stays pending while enabled, even once its check time
+  // passes: the scheduler re-arms or stops it, and it never fires as an
+  // ordinary timed resume (CAN-7483).
   if (action.resumeWhen === 'provider_usage_clear') return true;
   if (!activity.nextRunAt) return false;
   const next = new Date(activity.nextRunAt).getTime();
   return Number.isFinite(next) && next > now;
 }
 
+/** Whether `activity` waits for provider usage to clear (CAN-7483). */
 export function isUsageLimitResumeCheck(activity: ScheduledActivity): boolean {
-  return isUsageResumeCheck(activity.action);
+  return (
+    activity.action.type === 'worktree_session_prompt' &&
+    activity.action.resumeWhen === 'provider_usage_clear'
+  );
 }
 
-export type StoppedUsageLimitCheckReason = 'expired' | 'unreadable' | 'refused';
+/** Why a usage check for this chat stopped without resuming it. */
+export type StoppedUsageLimitCheckReason =
+  | 'expired'
+  | 'unreadable'
+  /** A Bot or Orchestrator chat's resume was refused at dispatch (CAN-9878). */
+  | 'refused';
 
+/**
+ * The newest usage check for exactly this chat and interruption that the
+ * scheduler stopped with a failure, and why. A check bound to an earlier
+ * interruption never matches, so an old failure can't reappear on a later
+ * limit. Ineligible stops (the interruption moved on) are not reported.
+ */
 export function findStoppedUsageLimitCheck(
   activities: readonly ScheduledActivity[],
   target: ScheduledResumeChatKey,
@@ -83,6 +112,7 @@ export function findStoppedUsageLimitCheck(
   return newest?.reason ?? null;
 }
 
+/** The first pending usage-limit resume for the chat, in list order. */
 export function findPendingUsageLimitResume(
   activities: readonly ScheduledActivity[],
   target: ScheduledResumeChatKey,

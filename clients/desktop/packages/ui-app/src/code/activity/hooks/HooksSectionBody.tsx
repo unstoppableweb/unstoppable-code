@@ -90,6 +90,7 @@ export interface HooksSectionRun {
   readonly timedOut: boolean;
   readonly durationMs: number;
   readonly startedAt: number;
+  /** Zero-based index of the action currently executing, when known. */
   readonly activeActionIndex?: number;
 }
 
@@ -115,12 +116,7 @@ export interface HooksSectionBodyProps {
   readonly renderOutputModal?: (
     run: HooksSectionRun,
     onClose: () => void,
-    onStop: (() => void) | undefined,
-    hookKey: string,
-  ) => ReactNode;
-  readonly renderLiveOutput?: (
-    hookKey: string,
-    renderLines: (lines: readonly string[]) => ReactNode,
+    onStop?: () => void,
   ) => ReactNode;
 }
 
@@ -198,26 +194,13 @@ export function PauseToggleButton({
   );
 }
 
-function renderOutputTail(lines: readonly string[]): JSX.Element {
-  return (
-    <AnsiOutput
-      lines={lines}
-      variant="tail"
-      maxRenderLines={12}
-      truncateLines
-    />
-  );
-}
-
 function HookLiveOutput({
   run,
-  output,
   interactive,
   onStop,
   onEnlarge,
 }: {
   readonly run: HooksSectionRun;
-  readonly output: ReactNode;
   readonly interactive: boolean;
   readonly onStop?: () => void;
   readonly onEnlarge?: () => void;
@@ -249,7 +232,16 @@ function HookLiveOutput({
           </Button>
         ) : undefined
       }
-      body={interactive ? undefined : output}
+      body={
+        interactive ? undefined : (
+          <AnsiOutput
+            lines={run.outputLines}
+            variant="tail"
+            maxRenderLines={12}
+            truncateLines
+          />
+        )
+      }
     />
   );
 }
@@ -288,6 +280,8 @@ function HookCompletedRunCard({
               iconOnly
               onClick={onEnlarge}
               aria-label="Enlarge output"
+              // The 28px control overhangs the card's text line rather than
+              // growing it.
               className="-my-1.5"
             >
               <ExternalIcon size={14} />
@@ -363,7 +357,6 @@ export function HooksSectionBody({
   renderSourceInfoButton,
   sourceInfoModal,
   renderOutputModal,
-  renderLiveOutput,
 }: HooksSectionBodyProps): JSX.Element {
   const compact = useActivityItemDensity() === 'compact';
   const inCard = useInActivityCard();
@@ -381,6 +374,7 @@ export function HooksSectionBody({
     setEnlargedKey(null);
   }, [identityKey]);
 
+  // Cancel unmounts the card, so focus goes back to the Run that opened it.
   const runButtons = useRef(new Map<string, HTMLButtonElement>());
   const [returnFocusKey, setReturnFocusKey] = useState<string | null>(null);
   useEffect((): void => {
@@ -414,10 +408,11 @@ export function HooksSectionBody({
       runs[enlargedKey].status === 'running' && onStop
         ? (): void => onStop(enlargedKey)
         : undefined,
-      enlargedKey,
     );
 
   if (inCard) {
+    // The Activity card's form: one row per hook, its state on the left
+    // (the hook icon while idle) and Run, Stop or Resume on the right.
     const cardRow = (entry: HooksSectionEntry, label: string): JSX.Element => {
       const key = entry.hook.hookKey;
       const run = runs[key];
@@ -599,11 +594,6 @@ export function HooksSectionBody({
         <HookLiveOutput
           key={key}
           run={run}
-          output={
-            renderLiveOutput
-              ? renderLiveOutput(key, renderOutputTail)
-              : renderOutputTail(run.outputLines)
-          }
           interactive={interactive}
           onStop={onStop ? (): void => onStop(key) : undefined}
           onEnlarge={
@@ -626,6 +616,8 @@ export function HooksSectionBody({
             details={
               <div className="flex flex-col gap-1">
                 {entry.hook.actions.map((action, index) => (
+                  // Command and chat labels quote the command or prompt;
+                  // pipeline labels name the pipeline and stay recorded.
                   <Surface
                     key={`${action.type}-${index}`}
                     variant="sunken"
@@ -731,8 +723,11 @@ export function HooksSectionBody({
                   )
                 }
                 aria-expanded={expanded}
-                presentation="disclosure-inline"
-                appearance={{ extent: 'fill' }}
+                presentation={
+                  compact
+                    ? 'activity-group-disclosure-compact'
+                    : 'activity-group-disclosure'
+                }
               >
                 <ChevronIcon open={expanded} />
                 <span className="flex-1">{row.group.repoName}</span>
@@ -808,6 +803,7 @@ export function HooksSectionBody({
   );
 }
 
+/** The grouped box a row sits in, except in the compact list, which has none. */
 function BoxUnlessCompact({
   compact,
   children,

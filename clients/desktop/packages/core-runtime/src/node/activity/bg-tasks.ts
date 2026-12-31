@@ -3,16 +3,12 @@ import type { FileHandle } from 'node:fs/promises';
 import {
   CORE_ACTIVITY_GRANTS,
   CORE_ACTIVITY_INSTRUCTION_DEFINITIONS,
-  CORE_ACTIVITY_LIVE_BG_TASKS_PER_CHAT_MAX,
   CORE_ACTIVITY_QUERY_DEFINITIONS,
   CORE_ACTIVITY_STREAM_DEFINITIONS,
   type CanopyGrantName,
   type CoreActivityBgProcessStopOutcome,
   type CoreActivityBgProcessStopParams,
   type CoreActivityBgTasksHostRequestRespondParams,
-  type CoreActivityLiveBgTask,
-  type CoreActivityLiveBgTasksChangesItem,
-  type CoreActivityLiveBgTasksChatState,
   type CoreActivityLiveBgTasksListParams,
   type CoreActivityTaskOutputReadParams,
   type CoreActivityTaskOutputReadResult,
@@ -40,72 +36,23 @@ const DELTA_BYTES = 64 * 1024;
 const DELTA_LINES = 500;
 const SAFE_TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+/** Grants issued exclusively to the launching desktop's proven peer. */
 export const CORE_ACTIVITY_CALLER_GRANTS = [
   CORE_ACTIVITY_GRANTS.read,
   CORE_ACTIVITY_GRANTS.write,
 ] as const;
 
+/**
+ * The daemon's live background-task host operations (CAN-9912): the three
+ * activity-panel controls and the reverse bridge to the agent session host.
+ */
 export const CORE_ACTIVITY_BG_TASKS_OPERATIONS = [
   'core.activity.bgProcess.stop',
   'core.activity.liveBgTasks.list',
-  'core.activity.liveBgTasks.changes',
   'core.activity.taskOutput.read',
   'core.activity.bgTasks.hostRequests',
   'core.activity.bgTasks.hostRequest.respond',
 ] as const;
-
-export const CORE_ACTIVITY_LIVE_BG_TASKS_MORE_ID = 'canopy-more-tasks';
-const MORE_COUNT = /^(\d+) more background tasks are running\./;
-
-const isMoreRow = (task: CoreActivityLiveBgTask): boolean =>
-  task.taskId === CORE_ACTIVITY_LIVE_BG_TASKS_MORE_ID &&
-  task.stoppable === false;
-const moreCountOf = (task: CoreActivityLiveBgTask): number =>
-  Number(MORE_COUNT.exec(task.description ?? '')?.[1] ?? 0);
-
-export function capLiveBgTasks(
-  tasks: readonly CoreActivityLiveBgTask[],
-  alsoHidden = 0,
-): CoreActivityLiveBgTask[] {
-  const max = CORE_ACTIVITY_LIVE_BG_TASKS_PER_CHAT_MAX;
-  if (tasks.length < max && alsoHidden === 0) return [...tasks];
-  const shown = tasks.slice(0, max - 1);
-  const more = tasks.length - shown.length + alsoHidden;
-  if (more === 0) return shown;
-  return [
-    ...shown,
-    {
-      taskId: CORE_ACTIVITY_LIVE_BG_TASKS_MORE_ID,
-      description: `${String(more)} more background tasks are running. Only the first ${String(shown.length)} are listed.`,
-      status: 'running',
-      stoppable: false,
-    },
-  ];
-}
-
-export function joinLiveBgTaskChatStates(
-  first: CoreActivityLiveBgTasksChatState | undefined,
-  second: CoreActivityLiveBgTasksChatState | undefined,
-): CoreActivityLiveBgTasksChatState {
-  if (!first) return second ?? { sessionActive: false, liveTasks: [] };
-  if (!second) return first;
-  const seen = new Set<string>();
-  const rows: CoreActivityLiveBgTask[] = [];
-  let hidden = 0;
-  for (const task of [...first.liveTasks, ...second.liveTasks]) {
-    if (isMoreRow(task)) {
-      hidden += moreCountOf(task);
-      continue;
-    }
-    if (seen.has(task.taskId)) continue;
-    seen.add(task.taskId);
-    rows.push(task);
-  }
-  return {
-    sessionActive: first.sessionActive || second.sessionActive,
-    liveTasks: capLiveBgTasks(rows, hidden),
-  };
-}
 
 export interface DaemonTaskOutputSlice {
   lines: string[];
@@ -122,6 +69,11 @@ export interface CoreActivityRecordedTaskOutput {
   readonly live: boolean;
 }
 
+/**
+ * The agent session host the daemon's activity host asks for live-task state
+ * and the stop effect: Electron main over the reverse bridge today, the
+ * daemon's own session runtime once #12932 moves agent sessions.
+ */
 export type CoreActivityBgTasksHost = CoreActivityBgTasksHostPort;
 
 function generationOf(path: string, dev: number, ino: number): string {
@@ -165,6 +117,10 @@ function cutAtEnd(data: Buffer, consumed: number, more: boolean): boolean {
   return more && consumed === data.length && data[data.length - 1] !== 0x0a;
 }
 
+/**
+ * Portable confined by-id task output reader (CAN-8752 / CAN-9912), shared
+ * with `openConfinedOutputFile`.
+ */
 export async function readDaemonTaskOutputFile(
   outputFile: string,
   fromOffset: number | undefined,
@@ -281,15 +237,13 @@ function assertDesktopPeer(
 }
 
 export interface CoreActivityBgTasksModuleOptions {
+  /**
+   * An in-process agent session host. When it answers `undefined`, the
+   * module serves through its reverse host-request bridge.
+   */
   readonly getHost: () => CoreActivityBgTasksHost | undefined;
   readonly os: PlatformOperatingSystem | null;
   readonly hostBridge?: CoreActivityBgTasksHostBridge;
-  readonly liveChanges?: {
-    subscribe(
-      listener: (item: CoreActivityLiveBgTasksChangesItem) => void,
-    ): () => void;
-    current?(): readonly CoreActivityLiveBgTasksChangesItem[];
-  };
 }
 
 function stopKeyOf(params: CoreActivityBgProcessStopParams): string {
@@ -301,6 +255,14 @@ function stopKeyOf(params: CoreActivityBgProcessStopParams): string {
   ]);
 }
 
+/**
+ * RuntimeModule for the daemon's live background-task host (CAN-9912):
+ * `core.activity.bgProcess.stop`, `core.activity.liveBgTasks.list`,
+ * `core.activity.taskOutput.read`, and the peer-bound
+ * `core.activity.bgTasks.hostRequests` / `.hostRequest.respond` bridge to the
+ * agent session host. The daemon owns admission, ids, the confined output
+ * read and paging, and coalesces concurrent stops of one task.
+ */
 export function createCoreActivityBgTasksModule(
   options: CoreActivityBgTasksModuleOptions,
 ): RuntimeModule {
@@ -332,8 +294,6 @@ export function createCoreActivityBgTasksModule(
           ],
       },
       streams: {
-        'core.activity.liveBgTasks.changes':
-          CORE_ACTIVITY_STREAM_DEFINITIONS['core.activity.liveBgTasks.changes'],
         'core.activity.bgTasks.hostRequests':
           CORE_ACTIVITY_STREAM_DEFINITIONS[
             'core.activity.bgTasks.hostRequests'
@@ -425,6 +385,8 @@ export function createCoreActivityBgTasksModule(
           if (!SAFE_TASK_ID_RE.test(params.taskId))
             throw invalidArgument('Invalid taskId');
           const host = resolveHost();
+          // A second stop of the same task while the first is in flight
+          // shares its outcome instead of stopping the process twice.
           const key = stopKeyOf(params);
           let stopping = stopsInFlight.get(key);
           if (!stopping) {
@@ -459,16 +421,6 @@ export function createCoreActivityBgTasksModule(
         },
       },
       streams: {
-        'core.activity.liveBgTasks.changes': (_params, context, sink) => {
-          assertDesktopPeer(context, CORE_ACTIVITY_GRANTS.read);
-          const unsubscribe =
-            options.liveChanges?.subscribe((item) => {
-              sink.emit(item);
-            }) ?? ((): void => undefined);
-          for (const item of options.liveChanges?.current?.() ?? [])
-            sink.emit(item);
-          return Promise.resolve(unsubscribe);
-        },
         'core.activity.bgTasks.hostRequests': (_params, context, sink) => {
           assertDesktopPeer(context, CORE_ACTIVITY_GRANTS.write);
           return Promise.resolve(

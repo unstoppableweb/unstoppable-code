@@ -24,9 +24,16 @@ function send(context: GuardRecoveryLabels): void {
     );
     startDesktopOperation(OPERATION, { operationKey, context });
     succeedDesktopOperation(OPERATION, { operationKey, context });
-  } catch {}
+  } catch {
+    // Telemetry never affects startup.
+  }
 }
 
+/**
+ * Recoveries before the capture gate's first decision: launch's W5 handoff
+ * starts the daemon before the gate is installed. Reclaims are rare, so a few
+ * cover a launch; the cap only bounds a pathological restart loop.
+ */
 const MAX_HELD_RECOVERIES = 8;
 const held: GuardRecoveryLabels[] = [];
 let unsubscribe: (() => void) | undefined;
@@ -40,6 +47,14 @@ function flushHeld(): void {
   if (state.enabled) for (const labels of recoveries) send(labels);
 }
 
+/**
+ * CAN-8679: main removed a startup guard whose holder was proven gone. Closed
+ * codes only, so PostHog can tell a stranded guard from real contention
+ * (`stale_guard` still counts live holders too). A recovery before the
+ * capture gate first decides is held until it does, and sent only if that
+ * decision allows capture. On Windows only the daemon takes the guard, so its
+ * reclaims never reach this report.
+ */
 export function reportStartupGuardRecovered(
   recovery: CanopyStartupGuardRecovery,
 ): void {
@@ -60,5 +75,14 @@ export function reportStartupGuardRecovered(
       return;
     }
     if (state.enabled) send(labels);
-  } catch {}
+  } catch {
+    // Telemetry never affects startup.
+  }
+}
+
+/** Test seam: forget held recoveries. */
+export function resetStartupGuardTelemetryForTests(): void {
+  held.length = 0;
+  unsubscribe?.();
+  unsubscribe = undefined;
 }

@@ -23,6 +23,11 @@ const getService = async (): Promise<AccountOrganizationSettingsService> =>
 const accountIdSchema = z.string().min(1).max(256);
 const subscriptionIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 
+/**
+ * The whole renderer request. Strict, so a renderer cannot add a URL, method,
+ * header, identity or upload target; `input` is validated by main against
+ * the named table entry.
+ */
 const operationRequestSchema = z.strictObject({
   accountId: accountIdSchema,
   operation: z.string().min(1).max(128),
@@ -52,6 +57,14 @@ const INVALID_REQUEST: AccountOrganizationSettingsResponse = {
   error: { code: 'failed', message: 'Invalid settings request' },
 };
 
+/**
+ * Hosted account and organization settings over the main bridge session.
+ * Compatibility IPC for a main-owned hosted session: no `core.*` or
+ * `worker.*` operation exists for these calls.
+ *
+ * Returns a teardown that closes every window subscription and removes the
+ * bridge lifecycle hooks.
+ */
 export function registerAccountOrganizationSettingsHandlers(): () => void {
   registerIpcHandler(
     IPC_CHANNELS.accountOrganizationSettingsRead,
@@ -118,6 +131,8 @@ export function registerAccountOrganizationSettingsHandlers(): () => void {
       );
     },
   );
+  // Organization transcript downloads (owners only): main asks where to save,
+  // then fetches with the signed-in account's own credential and origin.
   registerIpcHandler(
     IPC_CHANNELS.accountOrganizationSettingsDownloadTranscript,
     async (
@@ -155,6 +170,8 @@ export function registerAccountOrganizationSettingsHandlers(): () => void {
 
   let closed = false;
   let uninstallLifecycle: (() => void) | null = null;
+  // Loaded off the startup path; sessions are created only by these handlers,
+  // which load the same module after this import was requested.
   void import('../canopy-cloud/settings-session')
     .then(({ installSettingsBridgeLifecycle }) => {
       if (!closed) uninstallLifecycle = installSettingsBridgeLifecycle();

@@ -4,6 +4,15 @@ import { maybeFireOsNotification } from '@/lib/osNotifications';
 import { useChatStore } from '@/stores/chatStore';
 import { openRunComments } from '@/stores/runCommentsStore';
 
+/**
+ * Bridges the main-process shared-run comment poller (CAN-397) into the
+ * renderer: folds the new revision + unread count onto the tab's
+ * `SharedRunMetadata` (which drives the unread badge on the share affordances)
+ * and fires one OS notification per batch.
+ *
+ * The poller — not SSE — is the actual delivery mechanism in production today;
+ * the `run.detail` realtime signal ships dark until CAN-486.
+ */
 export function useRunCommentUpdates(): void {
   useEffect(() => {
     const api = window.api?.runs;
@@ -18,6 +27,7 @@ export function useRunCommentUpdates(): void {
       );
       const sharedRun = tab && tab.kind !== 'file' ? tab.sharedRun : undefined;
       if (!tab || !sharedRun) {
+        // The chat is no longer shared (or is not loaded); nothing to badge.
         return;
       }
       const chatTitle = tab.title;
@@ -28,6 +38,8 @@ export function useRunCommentUpdates(): void {
         unreadCommentCount: event.unreadCommentCount,
       });
 
+      // Never notify a user about their own comment (e.g. a reply they just
+      // posted from the web viewer), and never for an empty batch.
       if (event.ownCommentsOnly || event.unreadCommentCount <= 0) {
         return;
       }

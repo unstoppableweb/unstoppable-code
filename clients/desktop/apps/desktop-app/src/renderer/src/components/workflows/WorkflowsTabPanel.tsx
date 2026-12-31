@@ -7,9 +7,15 @@ import { WorkflowsTabContext } from './workflowsTabContext';
 
 export interface WorkflowsTabPanelProps {
   readonly children: ReactNode;
+  /** Layout classes for the panel body. */
   readonly className?: string;
 }
 
+/**
+ * The body a Workflows tab controls, rendered after `WorkflowsPageHeader` so
+ * the tab list and its panel are siblings. Panels without the header (the
+ * pipeline editor) leave it out, so no tab points at a missing panel.
+ */
 export function WorkflowsTabPanel({
   children,
   className,

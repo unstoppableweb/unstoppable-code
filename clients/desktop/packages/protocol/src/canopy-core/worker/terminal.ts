@@ -25,6 +25,11 @@ import {
 } from '../errors';
 
 const ID = z.string().min(1).max(512);
+/**
+ * Legacy files never bounded IDs; capping references would strand readable
+ * history. These are opaque record lookups, never path components. New IDs
+ * still use ID; transport admission and frame limits remain host-owned.
+ */
 const STORED_TERMINAL_ID = z.string();
 
 export const WORKER_TERMINAL_GRANTS = {
@@ -63,12 +68,31 @@ export type WorkerTerminalErrorCode =
 const PROFILE_ID = z.enum(WORKER_TERMINAL_PROFILE_IDS).nullable();
 const INITIAL_COMMAND = z.string().min(1).max(4000).nullable();
 
+/**
+ * The minor schema revision (protocol rule 5) of `create`, `restore`, `kill`
+ * and `release` that carries the terminal record's attribution and exit
+ * reasons (CAN-7051). A client sends `revision: 2` and the added fields only
+ * when the runtime advertises it; a runtime that predates it rejects them.
+ */
 export const WORKER_TERMINAL_RECORD_SCHEMA_REVISION = 2;
 
+/**
+ * The minor schema revision of `record.apply` whose `session.upsert` may name
+ * an ID past the new-ID bound, as only imported legacy records hold
+ * (CAN-8025). A client sends `revision: 2` only when the runtime advertises
+ * it; a runtime that predates it rejects the field.
+ */
 export const WORKER_TERMINAL_RECORD_APPLY_SCHEMA_REVISION = 2;
 
+/**
+ * The minor schema revision of `record.apply` that also takes
+ * `presentation.replace` (CAN-9905): the drawer layout is the record's, so
+ * the daemon is its only writer. A client sends `revision: 3` only when the
+ * runtime advertises it; a runtime that predates it keeps no layout.
+ */
 export const WORKER_TERMINAL_RECORD_PRESENTATION_SCHEMA_REVISION = 3;
 
+/** Revision metadata for a binding that integrates records, not an advertisement. */
 export const WORKER_TERMINAL_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
 > = {
@@ -80,16 +104,23 @@ export const WORKER_TERMINAL_SCHEMA_REVISIONS: Readonly<
     WORKER_TERMINAL_RECORD_PRESENTATION_SCHEMA_REVISION,
 };
 
+/** Whether an ID fits the bound new terminal IDs and live operations take. */
 export function fitsWorkerTerminalId(terminalId: string): boolean {
   return ID.safeParse(terminalId).success;
 }
 
 const REVISION = z.literal(WORKER_TERMINAL_RECORD_SCHEMA_REVISION).optional();
 
+/**
+ * Why a terminal ended, as its client names it (`app-quit`, `user-close`,
+ * `worktree-cleanup`): separate from the OS `signal`, and a bounded token
+ * rather than a closed list, so a newer reason never fails an older runtime.
+ */
 export const WorkerTerminalExitSignalSchema = z
   .string()
   .regex(/^[a-z][a-z0-9-]{0,63}$/);
 
+/** Where main's legacy terminal state lives for a worktree (CAN-7051). */
 export const WORKER_TERMINAL_RECORD_LEGACY_LAYOUTS = [
   'workspaces',
   'app-workspaces',
@@ -98,12 +129,25 @@ export const WORKER_TERMINAL_RECORD_LEGACY_LAYOUTS = [
 export type WorkerTerminalRecordLegacyLayout =
   (typeof WORKER_TERMINAL_RECORD_LEGACY_LAYOUTS)[number];
 
+/**
+ * The client's worktree a terminal record belongs to (CAN-7051): its own
+ * ids, which can differ from the worker scope after alias resolution, the
+ * trusted layout of its legacy state, and the worktree's incarnation (its
+ * creation time), so a reused worktree id never inherits an older record.
+ * The incarnation only tells a reused worktree apart; `generation` orders
+ * lifetimes.
+ */
 export const WorkerTerminalRecordClientSchema = z.strictObject({
   projectId: ID,
   worktreeId: ID,
   legacyLayout: z.enum(WORKER_TERMINAL_RECORD_LEGACY_LAYOUTS),
+  /** Producer scope identity, allocated before its first record request. */
   lifetimeId: z.string().min(1).max(512).optional(),
   incarnation: z.string().min(1).max(512).nullable(),
+  /**
+   * The record generation this client last saw. A request of an older
+   * generation is stale: its reads are empty and its writes are dropped.
+   */
   generation: z.number().int().min(1).optional(),
 });
 
@@ -119,8 +163,20 @@ const TERMINAL_KINDS = [
 ] as const;
 const HOST_PATH = z.string().min(1).max(4096);
 
+/**
+ * The longest initial command or title a record session carries: the 64 KiB
+ * a terminal's creation accepts, which no string of it exceeds in chars.
+ */
 export const WORKER_TERMINAL_RECORD_COMMAND_MAX_CHARS = 64 * 1024;
 
+/**
+ * A terminal session as its record keeps it. `shell` and `cwd` are trusted
+ * host-local paths of the machine the daemon runs on, accepted only on these
+ * daemon-only record operations, as the restore snapshot's launch inputs are.
+ * This is the host-path exception recorded in the protocol README's
+ * `worker.terminal` section (CAN-7051 plan §13 risk 7): it follows the
+ * restore snapshot precedent, under the same grant as those launch inputs.
+ */
 export const WorkerTerminalRecordSessionSchema = z.strictObject({
   id: ID,
   projectId: ID,
@@ -142,6 +198,11 @@ export const WorkerTerminalRecordSessionSchema = z.strictObject({
   sessionKey: ID.optional(),
 });
 
+/**
+ * A session as `open` reads it back. A record imported from main's legacy
+ * state holds it as main wrote it, so reads take any lengths, and drop
+ * fields this schema does not know, to keep every record readable.
+ */
 export const WorkerTerminalRecordStoredSessionSchema = z.object({
   id: STORED_TERMINAL_ID,
   projectId: z.string(),
@@ -168,6 +229,17 @@ export type WorkerTerminalRecordSession = z.output<
   typeof WorkerTerminalRecordSessionSchema
 >;
 
+/**
+ * The client-side session fields a revision 2 `create` or `restore` carries,
+ * so the record attributes the terminal before it is observable. The worker
+ * assigns the id; `client` supplies the ids.
+ *
+ * A recorded exception to host-path-free DTOs: `shell` and `cwd` are the
+ * same host-local paths the call's own `shell` and the restore snapshot's
+ * launch inputs already carry under the same grant. They are kept as the
+ * client resolved them, so a later restore projects `cwd` against the same
+ * worktree root it was computed from.
+ */
 export const WorkerTerminalRecordAttributionSchema =
   WorkerTerminalRecordSessionSchema.omit({
     id: true,
@@ -181,6 +253,7 @@ export type WorkerTerminalRecordAttribution = z.output<
   typeof WorkerTerminalRecordAttributionSchema
 >;
 
+/** A terminal as `get`, `list`, `kill` and `resize` describe it. */
 const TerminalFields = {
   terminalId: ID,
   scope: CanopyWorkspaceScopeSchema,
@@ -200,11 +273,14 @@ export const WorkerTerminalSchema = z
 
 export type WorkerTerminal = z.output<typeof WorkerTerminalSchema>;
 
+/** The most arguments one terminal launch may pass (CAN-9223). */
 export const WORKER_TERMINAL_MAX_ARGS = 4096;
+/** The most terminals or worktrees one terminal record request may name (CAN-9223). */
 export const WORKER_TERMINAL_RECORD_MAX_TERMINALS = 4096;
 
 export const WorkerTerminalCreateParamsSchema = z.strictObject({
   scope: CanopyWorkspaceScopeSchema,
+  /** Optional only when `wake` is true: see {@link namesRootUnlessWaking}. */
   cwdRootId: ID.optional(),
   cwdRelativePath: z.string(),
   shell: z.string().nullable().optional(),
@@ -216,7 +292,9 @@ export const WorkerTerminalCreateParamsSchema = z.strictObject({
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: ID }),
   profileId: PROFILE_ID.optional(),
   initialCommand: INITIAL_COMMAND.optional(),
+  /** Wakes a sleeping cloud sandbox (CAN-6924); a local terminal is always awake. */
   wake: z.boolean().optional(),
+  /** Revision 2 (CAN-7051): the record's attribution; ignored without it. */
   revision: REVISION,
   client: WorkerTerminalRecordClientSchema.optional(),
   session: WorkerTerminalRecordAttributionSchema.optional(),
@@ -226,6 +304,11 @@ export type WorkerTerminalCreateParams = z.output<
   typeof WorkerTerminalCreateParamsSchema
 >;
 
+/**
+ * A create names its root unless it wakes (CAN-6924): the web core starts a
+ * waking shell in the chat's first root once the wake has placed the chat,
+ * and the daemon refuses a create without a root.
+ */
 function namesRootUnlessWaking(params: {
   readonly cwdRootId?: string;
   readonly wake?: boolean;
@@ -238,6 +321,7 @@ const ROOT_UNLESS_WAKING = {
   message: 'A create names its root unless it wakes',
 };
 
+// Zod refinements do not emit JSON Schema; publish the same wire rule.
 const ROOT_UNLESS_WAKING_SCHEMA = {
   if: {
     not: { properties: { wake: { const: true } }, required: ['wake'] },
@@ -257,6 +341,7 @@ export type WorkerTerminalCreateResult = z.output<
   typeof WorkerTerminalCreateResultSchema
 >;
 
+/** The params of the operations that name one terminal. */
 const TerminalTarget = {
   scope: CanopyWorkspaceScopeSchema.optional(),
   terminalId: ID,
@@ -300,6 +385,7 @@ export const WorkerTerminalKillParamsSchema = z.strictObject({
     .regex(/^SIG[A-Z0-9]+$/)
     .optional(),
   graceMs: z.number().int().min(0).max(60_000).optional(),
+  /** Revision 2 (CAN-7051): the exit reason the terminal reports. */
   revision: REVISION,
   exitSignal: WorkerTerminalExitSignalSchema.optional(),
 });
@@ -310,6 +396,10 @@ export type WorkerTerminalKillParams = z.output<
 
 export const WorkerTerminalReleaseParamsSchema = z.strictObject({
   ...TerminalTarget,
+  /**
+   * Revision 2 (CAN-7051): the exit reason, unless one was already set;
+   * `worktree-cleanup` otherwise.
+   */
   revision: REVISION,
   exitSignal: WorkerTerminalExitSignalSchema.optional(),
 });
@@ -330,8 +420,16 @@ export const WORKER_TERMINAL_ENCODINGS = ['utf8', 'base64'] as const;
 
 export type WorkerTerminalEncoding = (typeof WORKER_TERMINAL_ENCODINGS)[number];
 
+/**
+ * The exit signal a terminal reports when the process hosting it ended
+ * under it (CAN-5088). The terminal is gone; restoring it recreates its
+ * shell from its persisted record. It is the shared `connection-lost`
+ * signal (`TERMINAL_CONNECTION_LOST_SIGNAL`), so every client already
+ * explains it and offers a restart.
+ */
 export const WORKER_TERMINAL_LOST_SIGNAL = 'connection-lost';
 
+/** The largest input one `worker.terminal.write` carries, before encoding. */
 export const WORKER_TERMINAL_WRITE_MAX_BYTES = 1024 * 1024;
 
 export const WorkerTerminalAttachParamsSchema = z.strictObject({
@@ -362,6 +460,11 @@ export const WorkerTerminalExitSchema = z
 
 export type WorkerTerminalExit = z.output<typeof WorkerTerminalExitSchema>;
 
+/**
+ * One delivery: output bytes from `fromOffset` to `toOffset`, a change of
+ * the foreground process (`running`, with no output; local workers only), or,
+ * last and on its own, the terminal's `exit` after every byte it wrote.
+ */
 export const WorkerTerminalAttachItemSchema = z
   .object({
     terminalId: ID,
@@ -375,6 +478,7 @@ export const WorkerTerminalAttachItemSchema = z
       .strictObject({
         running: z.boolean(),
         processName: z.string().max(4096).nullable(),
+        /** The command became idle because its user interrupted it. */
         interruptedByUser: z.boolean().optional(),
       })
       .optional(),
@@ -427,13 +531,31 @@ export type WorkerTerminalResizeParams = z.output<
   typeof WorkerTerminalResizeParamsSchema
 >;
 
+/**
+ * The persisted record a client supplies to recreate a terminal that is no
+ * longer live on this worker. The worker resolves `cwdRootId` and
+ * `cwdRelativePath` itself and falls back to the root when the directory is
+ * gone. Under revision 2 with `historyFrom: 'record'`, `scrollback` is empty
+ * and the daemon replays the newest 1 MiB of the terminal's own record
+ * (CAN-7051), so the client never carries its output.
+ */
 export const WorkerTerminalRestoreSnapshotSchema = z.strictObject({
   cwdRootId: ID,
   cwdRelativePath: z.string().max(4096),
+  /**
+   * The launch inputs `worker.terminal.create` already takes from its client:
+   * the shell executable, its arguments and the whole environment, resolved
+   * by the trusted host adapter for the machine this worker runs on (the
+   * user's shell setting lives with the client). They are launch inputs for
+   * this one start, never stored by the worker or returned by it; the
+   * directory, the only path the worker uses as state, is resolved by the
+   * worker from `cwdRootId`.
+   */
   shell: z.string().min(1).max(4096),
   args: z.array(z.string().max(4096)).max(64),
   initialCommand: INITIAL_COMMAND.optional(),
   env: z.object({}).catchall(CanopyJsonValueSchema),
+  /** The terminal's persisted output, replayed before the restore marker. */
   scrollback: z.string().max(WORKER_TERMINAL_WRITE_MAX_BYTES),
 });
 
@@ -448,6 +570,7 @@ export const WorkerTerminalRestoreParamsSchema = z.strictObject({
   rows: z.number().int().min(1).max(1000),
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: ID }),
   snapshot: WorkerTerminalRestoreSnapshotSchema.optional(),
+  /** Revision 2 (CAN-7051): the record's attribution and history source. */
   revision: REVISION,
   client: WorkerTerminalRecordClientSchema.optional(),
   session: WorkerTerminalRecordAttributionSchema.optional(),
@@ -479,6 +602,9 @@ export const WorkerTerminalErrorSchema = CanopyErrorPayloadSchema.extend({
   retry: CanopyQueryRetryDirectiveSchema,
 });
 
+// Write is idempotency `none`: an unknown outcome is never replayed blindly.
+// A refusal before the write ran, such as a busy connection, may be sent again
+// as is (CAN-9237).
 export const WorkerTerminalWriteErrorSchema = CanopyErrorPayloadSchema.extend({
   code: CODE,
   retry: z.discriminatedUnion('kind', [
@@ -500,6 +626,11 @@ const BASE = {
   placement: 'target-selectable',
 } as const;
 
+// Served by the web core (CAN-4160) over a cloud chat's durable sandbox
+// terminals, and by the daemon's terminal module (CAN-5088) on macOS and
+// Linux. Kept out of the composed worker registries: the desktop dispatcher
+// does not serve them, and the daemon composes them only with its terminal
+// module.
 export const WORKER_TERMINAL_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'worker',
   {
@@ -526,6 +657,7 @@ export const WORKER_TERMINAL_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.terminal.create': defineCanopyInstruction({
       ...BASE,
+      // Slice 1 is inert: bindings opt into the full schema only with record integration.
       params: WorkerTerminalCreateParamsSchema.omit({
         revision: true,
         client: true,
@@ -578,6 +710,12 @@ export const WORKER_TERMINAL_INSTRUCTION_DEFINITIONS =
     }),
   });
 
+/**
+ * Recreates a terminal that is no longer live on this worker (CAN-5088).
+ * The daemon serves it whole; the web core serves only its reattach
+ * (CAN-5708), since Core cannot restart a shell under the same id, so it
+ * stays out of the shared definitions above.
+ */
 export const WORKER_TERMINAL_SESSION_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.terminal.restore': defineCanopyInstruction({
@@ -595,6 +733,16 @@ export const WORKER_TERMINAL_SESSION_INSTRUCTION_DEFINITIONS =
     }),
   });
 
+// ---------------------------------------------------------------------------
+// The worktree terminal record (CAN-7051)
+// ---------------------------------------------------------------------------
+
+/**
+ * Opt-in lifecycle schemas for bindings that integrate the terminal record.
+ * Non-integrating bindings keep the strict revision-1 definitions above.
+ * Record-only fields require explicit revision 2; legacy calls omit both.
+ * Strict branches keep that dependency representable in JSON Schema.
+ */
 export const WORKER_TERMINAL_RECORD_LIFECYCLE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.terminal.create': defineCanopyInstruction({
@@ -659,6 +807,7 @@ export const WORKER_TERMINAL_RECORD_LIFECYCLE_INSTRUCTION_DEFINITIONS =
               message: 'Record history requires empty snapshot scrollback',
             },
           )
+          // Zod refinements do not emit JSON Schema; publish the same wire rule.
           .meta({
             if: {
               properties: { historyFrom: { const: 'record' } },
@@ -679,12 +828,17 @@ export const WORKER_TERMINAL_RECORD_LIFECYCLE_INSTRUCTION_DEFINITIONS =
     }),
   });
 
+/** The most output one `history.read` page returns. */
 export const WORKER_TERMINAL_RECORD_HISTORY_MAX_BYTES = 4 * 1024 * 1024;
+/** The most output one `output.append` op carries. */
 export const WORKER_TERMINAL_RECORD_TEXT_MAX_CHARS = 1024 * 1024;
+/** The most ops one `apply` carries; a producer splits larger batches. */
 export const WORKER_TERMINAL_RECORD_MAX_OPS = 512;
+/** The response key `<producerId>/<runId>`; each component escapes `%` and `/`. */
 export const WORKER_TERMINAL_RECORD_WATERMARK_KEY_MAX_LENGTH = 1024;
 const SCROLLBACK_MAX_LINES = 5000;
 const CUSTOM_NAME_MAX_LENGTH = 64;
+/** Zod's record parser omits __proto__; terminal IDs are opaque dictionary keys. */
 function hasMoreKeysThan(value: object, limit: number): boolean {
   let keys = 0;
   for (const key in value) {
@@ -695,6 +849,10 @@ function hasMoreKeysThan(value: object, limit: number): boolean {
   return false;
 }
 
+/**
+ * Terminal names by stored id. With `maxEntries`, a dictionary past it is
+ * refused before any entry is read (CAN-9223).
+ */
 function terminalNames(
   valueSchema: z.ZodString,
   maxEntries?: number,
@@ -765,6 +923,7 @@ const EXISTING_TERMINAL_OPS = [
     terminalId: STORED_TERMINAL_ID,
     text: z.string().max(WORKER_TERMINAL_RECORD_TEXT_MAX_CHARS),
   }),
+  /** The terminal's whole retained output, newest last. */
   z.strictObject({
     op: z.literal('output.replace'),
     terminalId: STORED_TERMINAL_ID,
@@ -784,6 +943,10 @@ const EXISTING_TERMINAL_OPS = [
     terminalId: STORED_TERMINAL_ID,
     name: z.string().max(CUSTOM_NAME_MAX_LENGTH).nullable(),
   }),
+  /**
+   * A drawer layout save. The record forgets only terminals the client was
+   * served and no longer references; terminals created since are kept.
+   */
   z.strictObject({
     op: z.literal('layout.save'),
     servedIds: z
@@ -799,6 +962,7 @@ const EXISTING_TERMINAL_OPS = [
   }),
 ] as const;
 
+/** One change to a worktree's record, as an in-process producer reports it. */
 export const WorkerTerminalRecordOpSchema = z.discriminatedUnion('op', [
   z.strictObject({
     op: z.literal('session.upsert'),
@@ -807,6 +971,11 @@ export const WorkerTerminalRecordOpSchema = z.discriminatedUnion('op', [
   ...EXISTING_TERMINAL_OPS,
 ]);
 
+/**
+ * Revision 2 of `record.apply` (CAN-8025): `session.upsert` may also name an
+ * ID past the new-ID bound. The record applies such an upsert only to a
+ * terminal it already stores, so it never creates one.
+ */
 const WorkerTerminalRecordStoredIdOpSchema = z.discriminatedUnion('op', [
   z.strictObject({
     op: z.literal('session.upsert'),
@@ -817,6 +986,12 @@ const WorkerTerminalRecordStoredIdOpSchema = z.discriminatedUnion('op', [
   ...EXISTING_TERMINAL_OPS,
 ]);
 
+/**
+ * A worktree's drawer presentation (CAN-9905): group order, panes, focus,
+ * split sizes, ordinals and group names, keyed to the record's lineage. It
+ * was main's `terminal-presentation.json`; the record now holds it. Read
+ * back as stored: legacy layouts hold any lengths.
+ */
 export const WorkerTerminalRecordPresentationSchema = z.object({
   version: z.literal(1),
   lineage: z.string().min(1).max(512),
@@ -835,6 +1010,7 @@ export const WorkerTerminalRecordPresentationSchema = z.object({
   groupCustomNames: z.record(z.string(), z.string()),
 });
 
+/** A layout as `presentation.replace` writes it: every list and map bounded. */
 const WorkerTerminalRecordPresentationWriteSchema = z.object({
   version: z.literal(1),
   lineage: z.string().min(1).max(512),
@@ -869,6 +1045,13 @@ export type WorkerTerminalRecordPresentation = z.output<
   typeof WorkerTerminalRecordPresentationSchema
 >;
 
+/**
+ * Revision 3 of `record.apply` (CAN-9905): revision 2's ops, and the drawer
+ * layout's: `presentation.replace` replaces the record's whole layout;
+ * `presentation.collapse` sets only whether the drawer is collapsed on the
+ * layout the record holds (none: nothing changes), for a client that has
+ * not read the record's layout yet, as while the daemon was unreachable.
+ */
 const WorkerTerminalRecordPresentationOpSchema = z.discriminatedUnion('op', [
   z.strictObject({
     op: z.literal('session.upsert'),
@@ -922,11 +1105,13 @@ export type WorkerTerminalRecordEntry = z.output<
   typeof WorkerTerminalRecordEntrySchema
 >;
 
+/** The record without output; `history.read` pages each terminal's output. */
 export const WorkerTerminalRecordOpenResultSchema = z
   .object({
     generation: z.number().int().min(1),
     lineage: ID,
     revision: z.number().int().min(0),
+    // Read back as stored, as sessions are: legacy imports hold any lengths.
     bindings: z.array(
       z.object({
         key: z.string(),
@@ -938,20 +1123,38 @@ export const WorkerTerminalRecordOpenResultSchema = z
     ),
     terminalCustomNames: terminalNames(z.string()),
     terminals: z.array(WorkerTerminalRecordEntrySchema),
+    /** The record's drawer layout, when one was saved (CAN-9905). */
     presentation: WorkerTerminalRecordPresentationSchema.optional(),
     import: z
       .object({
         from: z.enum(WORKER_TERMINAL_RECORD_IMPORT_SOURCES),
         sourceSha256: z.string().max(128).nullable(),
+        /**
+         * Import is incomplete, recovery durability is unconfirmed, or the
+         * open was stale and confirmed nothing. A reader shows the visible
+         * record but never fences legacy state until a later current open
+         * confirms the import's durability.
+         */
         pending: z.boolean().optional(),
       })
       .catchall(CanopyJsonValueSchema),
+    /**
+     * The last batch the record holds from each producer run
+     * (`<producerId>/<runId>`, escaping `%` as `%25` and `/` as `%2F` within
+     * each component). Only durable batches appear here: this map permits
+     * replay-copy release, not overlay selection for an unconfirmed snapshot.
+     */
     producerWatermarks: z
       .record(
         z.string().min(1).max(WORKER_TERMINAL_RECORD_WATERMARK_KEY_MAX_LENGTH),
         z.number().int().min(0),
       )
       .optional(),
+    /**
+     * Batches reflected in the served snapshot, even before durability is
+     * confirmed. Overlay only later batches; never release replay copies
+     * using this map. Keys use the same escaping as producerWatermarks.
+     */
     snapshotProducerWatermarks: z
       .record(
         z.string().min(1).max(WORKER_TERMINAL_RECORD_WATERMARK_KEY_MAX_LENGTH),
@@ -968,7 +1171,12 @@ export type WorkerTerminalRecordOpenResult = z.output<
 export const WorkerTerminalRecordHistoryReadParamsSchema = z.strictObject({
   client: WorkerTerminalRecordClientSchema,
   terminalId: STORED_TERMINAL_ID,
+  /**
+   * Which of the terminal's entries, in record order, when an imported
+   * legacy record holds its id more than once; the first when omitted.
+   */
   occurrence: z.number().int().min(0).max(4096).optional(),
+  /** Restarts from the first page when the history changed since. */
   historyRevision: z.number().int().min(0).optional(),
   cursor: z.string().min(1).max(64).optional(),
   maxBytes: z
@@ -989,13 +1197,19 @@ export const WorkerTerminalRecordHistoryReadResultSchema = z
     text: z.string(),
     nextCursor: z.string().max(64).nullable(),
     historyRevision: z.number().int().min(0),
+    /** The page restarted at the beginning: the history changed meanwhile. */
     restarted: z.boolean(),
+    /** Durably published batches; permits replay-copy release only. */
     producerWatermarks: z
       .record(
         z.string().min(1).max(WORKER_TERMINAL_RECORD_WATERMARK_KEY_MAX_LENGTH),
         z.number().int().min(0),
       )
       .optional(),
+    /**
+     * Batches reflected in this page's snapshot, including unconfirmed effects.
+     * Suppress their overlays but retain replay copies until acknowledged.
+     */
     snapshotProducerWatermarks: z
       .record(
         z.string().min(1).max(WORKER_TERMINAL_RECORD_WATERMARK_KEY_MAX_LENGTH),
@@ -1012,11 +1226,18 @@ export type WorkerTerminalRecordHistoryReadResult = z.output<
 const RecordApplyFields = {
   client: WorkerTerminalRecordClientSchema,
   producer: z.strictObject({ id: ID, runId: ID }),
+  /** Per producer run, increasing; at most once under the record's watermark. */
   seq: z.number().int().min(1),
+  /** The record generation the producer last saw; older ones are dropped. */
   generation: z.number().int().min(1).optional(),
+  /** The producer run ended under this reason: its terminals have exited. */
   sealed: z.strictObject({ reason: WorkerTerminalExitSignalSchema }).optional(),
 };
 
+/**
+ * Revision 1 exactly, revision 2 with its stored-ID session upserts, or
+ * revision 3 with its layout replacements.
+ */
 export const WorkerTerminalRecordApplyParamsSchema = z.union([
   z.strictObject({
     ...RecordApplyFields,
@@ -1071,18 +1292,39 @@ export const WorkerTerminalRecordShutdownResultSchema = z
 export const WorkerTerminalRecordRetireParamsSchema = z
   .strictObject({
     projectId: ID,
+    /** Producer lifetimes being retired, including requests not yet admitted. */
     lifetimeIds: z
       .array(z.string().min(1).max(512))
       .max(WORKER_TERMINAL_RECORD_MAX_TERMINALS)
       .optional(),
+    /** Worktrees to retire, including those whose first write is still pending. */
     worktreeIds: z
       .array(ID)
       .max(WORKER_TERMINAL_RECORD_MAX_TERMINALS)
       .optional(),
+    /**
+     * A worktree to retire, alongside any `worktreeIds`. A cutoff request
+     * naming no worktree retires the project's worktree records on disk that
+     * started before `requestedAt` (CAN-7704).
+     */
     worktreeId: ID.optional(),
+    /**
+     * Also retires the project's worktree records on disk that started before
+     * `requestedAt`, as a request naming no worktree does; named `worktreeIds`
+     * stay retired as named. Without it, named worktrees are the whole set.
+     */
     projectWide: z.literal(true).optional(),
+    /** Narrows a retirement selector to this incarnation, when both are known. */
     incarnation: z.string().min(1).max(512).nullable().optional(),
+    /**
+     * Retires only a record of this generation or older: one a reused
+     * worktree id started since is left alone.
+     */
     generation: z.number().int().min(1).optional(),
+    /**
+     * Legacy fallback when identities or generation cannot identify the record:
+     * a record started after this request is left alone.
+     */
     requestedAt: z.number().int().min(0).optional(),
   })
   .refine(
@@ -1113,6 +1355,9 @@ export const WorkerTerminalRecordRetireResultSchema = z
   .object({ retired: z.number().int().min(0) })
   .catchall(CanopyJsonValueSchema);
 
+// Daemon only, composed only by its terminal module: the record is the local
+// daemon's custody, never a selectable target, and the web core and the
+// desktop dispatcher serve none of it.
 const RECORD = { ...BASE, placement: 'worker-only' } as const;
 
 export const WORKER_TERMINAL_RECORD_QUERY_DEFINITIONS =
@@ -1179,17 +1424,25 @@ export const WORKER_TERMINAL_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
   },
 );
 
+// ---------------------------------------------------------------------------
+// The terminal events stream (CAN-8038)
+// ---------------------------------------------------------------------------
+
+/** The newest exits a worker keeps for reattaching clients and the snapshot. */
 export const WORKER_TERMINAL_EVENTS_MAX_RECENT_EXITS = 256;
 
+/** The most live terminals one snapshot lists, above any host's own cap. */
 export const WORKER_TERMINAL_EVENTS_MAX_TERMINALS = 256;
 
 export const WorkerTerminalEventsParamsSchema = z.strictObject({
+  /** Only terminals of this workspace or worktree; absent, every terminal. */
   scope: z
     .strictObject({
       workspaceId: CanopyWorkspaceScopeSchema.shape.workspaceId,
       worktreeId: CanopyWorkspaceScopeSchema.shape.worktreeId,
     })
     .optional(),
+  /** Continues numbering only: every open starts with a fresh snapshot. */
   cursor: CanopyStreamCursorSchema.nullable().optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
@@ -1205,6 +1458,7 @@ export const WorkerTerminalEventsOpenResultSchema = z
   })
   .catchall(CanopyJsonValueSchema);
 
+/** The worker's view of a terminal's kind; a restore always reads `interactive`. */
 const EVENTS_KIND = z.enum(['interactive', 'managed']);
 const PROCESS_NAME = z.string().max(4096).nullable();
 const OFFSET = z.number().int().min(0);
@@ -1216,6 +1470,7 @@ const EventsExitFields = {
   exitCode: z.number().int().nullable(),
   signal: z.string().max(256).nullable(),
   outputOffset: OFFSET,
+  /** The host's own PTY exit confirmed `outputOffset` as final. */
   confirmed: z.boolean(),
 };
 
@@ -1240,6 +1495,12 @@ export type WorkerTerminalEventsExit = z.output<
   typeof WorkerTerminalEventsExitSchema
 >;
 
+/**
+ * One terminal event. Each stream opens with a `snapshot` of the live
+ * terminals and recent exits, then reports changes after it. No item carries
+ * output bytes or host paths. An `exit` here can overtake the last bytes on
+ * that terminal's attach stream; a pane completes on its own stream's exit.
+ */
 export const WorkerTerminalEventsItemSchema = z.discriminatedUnion('type', [
   z
     .object({
@@ -1247,9 +1508,11 @@ export const WorkerTerminalEventsItemSchema = z.discriminatedUnion('type', [
       terminals: z
         .array(WorkerTerminalEventsTerminalSchema)
         .max(WORKER_TERMINAL_EVENTS_MAX_TERMINALS),
+      /** Recent exits, oldest first, without ids that are live again. */
       recentExits: z
         .array(WorkerTerminalEventsExitSchema)
         .max(WORKER_TERMINAL_EVENTS_MAX_RECENT_EXITS),
+      /** The `worker.terminal.list` revision this snapshot matches. */
       revision: z.number().int().min(0),
     })
     .catchall(CanopyJsonValueSchema),
@@ -1268,24 +1531,26 @@ export const WorkerTerminalEventsItemSchema = z.discriminatedUnion('type', [
       terminalId: ID,
       running: z.boolean(),
       processName: PROCESS_NAME,
+      /** The command became idle because its user interrupted it. */
       interruptedByUser: z.boolean().optional(),
     })
     .catchall(CanopyJsonValueSchema),
   z
     .object({ type: z.literal('firstOutput'), terminalId: ID, at: AT })
     .catchall(CanopyJsonValueSchema),
+  /** Output progress, at most about once a second per terminal. */
   z
     .object({ type: z.literal('output'), terminalId: ID, outputOffset: OFFSET })
     .catchall(CanopyJsonValueSchema),
   z
     .object({ type: z.literal('exit'), ...EventsExitFields })
     .catchall(CanopyJsonValueSchema),
+  /**
+   * A Claude terminal printed its user-interrupted status line. A hint: it
+   * fires once per match, including a repaint, whatever the turn's state.
+   */
   z
-    .object({
-      type: z.literal('interruptHint'),
-      terminalId: ID,
-      repeated: z.boolean().optional(),
-    })
+    .object({ type: z.literal('interruptHint'), terminalId: ID })
     .catchall(CanopyJsonValueSchema),
 ]);
 
@@ -1302,6 +1567,11 @@ export const WorkerTerminalEventsEndSchema = CanopyStreamEndSchema.extend({
   error: WorkerTerminalEventsErrorSchema.nullable(),
 });
 
+/**
+ * Served by the daemon's terminal module only (CAN-8038). Kept out of
+ * {@link WORKER_TERMINAL_STREAM_DEFINITIONS}, which the web core and its
+ * relay also compose.
+ */
 export const WORKER_TERMINAL_EVENTS_STREAM_DEFINITIONS =
   defineCanopyStreamRegistry('worker', {
     'worker.terminal.events': defineCanopyStream({
@@ -1316,8 +1586,11 @@ export const WORKER_TERMINAL_EVENTS_STREAM_DEFINITIONS =
     }),
   });
 
+// ---------------------------------------------------------------------------
+
 export const WorkerTerminalKeepaliveParamsSchema = z.strictObject({
   scope: CanopyWorkspaceScopeSchema,
+  /** How long the page has been idle; at most a day, as the REST route takes. */
   idleMs: z.number().int().min(0).max(86_400_000),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
@@ -1326,6 +1599,7 @@ export type WorkerTerminalKeepaliveParams = z.output<
   typeof WorkerTerminalKeepaliveParamsSchema
 >;
 
+/** Core's keepalive answer, as `POST …/terminal/keepalive` returns it. */
 export const WorkerTerminalKeepaliveResultSchema = z.strictObject({
   sandboxId: z.string(),
   sandboxKey: z.string(),
@@ -1350,6 +1624,9 @@ export type WorkerTerminalKeepaliveResult = z.output<
   typeof WorkerTerminalKeepaliveResultSchema
 >;
 
+// Served by the web core only (CAN-6924): it keeps a cloud chat's sandbox up
+// while its terminals are in use. The daemon and the desktop dispatcher do
+// not register it, so they answer `capability_unavailable`.
 export const WORKER_TERMINAL_KEEPALIVE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.terminal.keepalive': defineCanopyInstruction({
@@ -1361,6 +1638,8 @@ export const WORKER_TERMINAL_KEEPALIVE_INSTRUCTION_DEFINITIONS =
       requiredGrants: [WORKER_TERMINAL_GRANTS.write],
     }),
   });
+
+// ---------------------------------------------------------------------------
 
 export const WORKER_TERMINAL_PROFILE_SHELL_KINDS = [
   'bash',
@@ -1407,6 +1686,10 @@ export type WorkerTerminalProfileListResult = z.output<
   typeof WorkerTerminalProfileListResultSchema
 >;
 
+// Served by core-daemon on macOS, Linux, and Windows (CAN-9905): lists
+// supported shell profiles and the worker-selected default without exposing
+// host executable paths. Kept separate from `WORKER_TERMINAL_QUERY_DEFINITIONS`
+// so profile discovery works independently of daemon PTY hosting.
 export const WORKER_TERMINAL_PROFILE_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('worker', {
     'worker.terminal.profile.list': defineCanopyQuery({

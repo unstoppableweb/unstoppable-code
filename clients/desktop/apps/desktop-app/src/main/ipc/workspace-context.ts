@@ -40,6 +40,17 @@ function parseSetRequest(value: unknown): SetWorkspaceContextRequest {
   return { context: value.context, expectedRevision };
 }
 
+/**
+ * Read the workspace context snapshot for `workspace-context:get`, serialized
+ * against context mutations and always returning Electron main's authority
+ * `accountEpoch` so hydrated windows stay in the same epoch space as
+ * `workspace-context:set` responses and `workspace-context:changed` broadcasts.
+ *
+ * Note: if `getFromDaemon` triggers a lazy `ensureWorkspaceContextSynced`,
+ * `onDaemonSynced` may emit a `workspace-context:changed` broadcast before
+ * this IPC reply resolves. That ordering is safe because both carry Electron
+ * main's `accountEpoch` (serialized by `withSelectionLock`).
+ */
 export function readWorkspaceContextSnapshotForIpc(
   service: WorkspaceContextService,
   getFromDaemon: (
@@ -69,7 +80,6 @@ export function readWorkspaceContextSnapshotForIpc(
       revision: daemon.revision,
       organizations: [...daemon.organizations],
       accountEpoch: service.accountEpoch(),
-      ...service.adoptedIdentity(),
     };
   });
 }
@@ -79,7 +89,6 @@ export function registerWorkspaceContextHandlers(): void {
   const snapshot = (): WorkspaceContextSnapshot => ({
     ...service.getState(),
     accountEpoch: service.accountEpoch(),
-    ...service.adoptedIdentity(),
   });
 
   service.subscribe((state) => {

@@ -1,3 +1,5 @@
+// Private cold-recovery startup status, not ordinary daemon exit semantics.
+// Keep these below signal exits (128+) and distinct from usage (64) / custody (70).
 const REFUSAL_EXITS = [
   { code: 80, reason: 'platform-unsupported' },
   { code: 81, reason: 'invalid-request' },

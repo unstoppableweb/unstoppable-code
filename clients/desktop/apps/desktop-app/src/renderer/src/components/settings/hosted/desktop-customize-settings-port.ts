@@ -24,6 +24,7 @@ function openCustomize(target: CustomizeSettingsTarget): void {
   });
 }
 
+/** Desktop's Customize port: main's snapshot, and closing Settings to leave. */
 export const DESKTOP_CUSTOMIZE_SETTINGS_PORT: CustomizeSettingsPort = {
   useInstalledItemSnapshotState: useDesktopSnapshotState,
   openCustomize,

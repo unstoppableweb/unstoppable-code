@@ -12,6 +12,18 @@ import { cloudCoworkStore } from './cloud-cowork-store';
 import { retryCloudTask } from './useCloudCoworkSidebar';
 import { markCloudTaskShown } from './task-creation-timing';
 
+/**
+ * A cloud task this window opened, which the web core refused to create
+ * (CAN-6098): the composer says why and offers Try again, under the same
+ * task id. The draft stays in the composer, and Copy draft puts its text on
+ * the clipboard, so a task that can never be created, such as one whose
+ * project is gone, never strands it (CAN-6614). A task whose create's
+ * answer never came may exist: it says so, never that it wasn't created, and
+ * the listing settles it (CAN-7196). Nothing shows otherwise.
+ * The composer supplies its text as it holds it, since typing reaches the
+ * store's drafts only after a pause or a save.
+ */
+/** What a task whose create's answer never came says (CAN-7196). */
 export const CLOUD_TASK_CREATION_UNKNOWN = "It'll show in the list if it was.";
 
 export function CloudTaskCreationNotice({
@@ -22,7 +34,9 @@ export function CloudTaskCreationNotice({
 }: {
   readonly projectId: string;
   readonly worktreeId: string;
+  /** The composer's text now, trimmed; empty hides Copy draft. */
   readonly draftText: string;
+  /** Reads the composer's text at the moment Copy draft is clicked. */
   readonly readDraftText: () => string;
 }): JSX.Element | null {
   const workspaceId = webCoreLocalId(projectId);
@@ -35,7 +49,9 @@ export function CloudTaskCreationNotice({
         ),
   );
   const creation = task?.creation;
+  // The web core's reason goes behind Copy details, never in the copy.
   const details = creation === 'failed' ? task?.creationError : undefined;
+  // The composer of a task just opened is usable from its first render.
   useEffect(() => {
     if (taskId !== null) markCloudTaskShown(taskId, 'composerUsable');
   }, [taskId]);

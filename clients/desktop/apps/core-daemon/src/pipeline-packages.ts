@@ -46,6 +46,20 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { PipelinePackageEnvironmentRequirement } from '@canopy/protocol/pipelines';
 
+/*
+ * Daemon module for pipeline package installs, readiness, and dismissals
+ * (CAN-9910 S6).
+ * - `core.pipeline.package.dismissal.{list,set}`: daemon is the sole writer of
+ *   `<data>/pipeline-package-dismissals.json`.
+ * - `core.pipeline.package.readiness.review`: pre-install template review over device observations.
+ * - `core.pipeline.package.installs.list` and `.readiness.get`: read-only views
+ *   over `<data>/pipeline-package-installs.json`, `<data>/pipelines/`, and
+ *   `<data>/pipeline-packages/v1/packages/`.
+ * - `core.pipeline.packageInstalls.{upsert,remove,insertIfAbsent,
+ *   repinLocalContent,restore,releasePackage}` run on core-daemon, the only
+ *   writer of the install ledger and its lock.
+ */
+
 export const CORE_PIPELINE_PACKAGE_CALLER_GRANTS = [
   PIPELINE_PACKAGE_GRANTS.read,
   PIPELINE_PACKAGE_GRANTS.write,
@@ -55,9 +69,14 @@ export interface DaemonPipelinePackagesOptions {
   readonly dataRoot: string;
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly warn?: (message: string) => void;
+  /** Shared package-install writer instance (CAN-9911 L5); one is made otherwise. */
   readonly installWriter?: PipelinePackageInstallWriter;
 }
 
+/**
+ * The daemon's single `<data>/pipeline-package-installs.json` writer and lock.
+ * Shared by `core.pipeline.packageInstalls.*` and Collection package installs.
+ */
 export function createDaemonPipelinePackageInstallWriter(
   dataRoot: string,
 ): PipelinePackageInstallWriter {
@@ -85,6 +104,7 @@ const UNKNOWN_REQUIREMENT: PackageRequirementAvailability = {
   detail: 'Availability could not be verified automatically.',
 };
 
+/** Canonical definition lookup, with every write port refused by this composition. */
 function readStoredPipelineTextReadOnly(
   store: PipelineDefinitionStore,
   pipelineId: string,

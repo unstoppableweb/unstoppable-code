@@ -19,12 +19,19 @@ import {
 
 interface McpMoveToCloudDialogProps {
   serverName: string;
+  /** Why the server can't move; the confirmation says so and can't confirm. */
   blockedReason?: string;
+  /** Whether an access token goes to the cloud account with the server. */
   tokenMoves: boolean;
+  /** The access token field, when this confirmation is where it is chosen. */
   token?: {
     value: string;
     loading: boolean;
     onChange: (value: string) => void;
+    /**
+     * The device's saved token, which the renderer never sees. It moves
+     * unless the user types another or chooses not to move it.
+     */
     saved?: { kept: boolean; onDrop: () => void };
   };
   dataTestId: string;
@@ -34,6 +41,8 @@ interface McpMoveToCloudDialogProps {
   onClose: () => void;
 }
 
+// A move carries the server's own configuration, token included, so the
+// confirmation says so before anything is sent.
 export function McpMoveToCloudDialog({
   serverName,
   blockedReason,
@@ -139,6 +148,7 @@ interface McpPromoteDialogProps {
   onClose: () => void;
 }
 
+/** Moving a device row to the cloud account from its row button. */
 export function McpPromoteDialog({
   serverId,
   serverName,
@@ -203,7 +213,9 @@ interface McpMoveToDeviceDialogProps {
   confirmDisabled?: boolean;
   serverName: string;
   signInAgain: boolean;
+  /** Present when the move would leave the cloud's stored headers behind. */
   storedHeadersChoice?: {
+    /** False when the cloud didn't say whether it stores any. */
     known: boolean;
     confirmed: boolean;
     onChange: (confirmed: boolean) => void;

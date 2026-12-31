@@ -14,6 +14,7 @@ export interface OrchestratorNavFrameProps {
   readonly testId: string;
 }
 
+/** The persistent frame is shared; each host supplies its existing row commands. */
 export function OrchestratorNavFrame({
   presentation,
   collapsed = false,

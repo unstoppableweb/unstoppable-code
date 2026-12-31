@@ -29,15 +29,22 @@ export function isUsableTerminalResizeCandidate(
   );
 }
 
+/** A source of proposed sizes, such as xterm's FitAddon. */
 export interface TerminalFitProposer {
   proposeDimensions(): { cols: number; rows: number } | undefined;
 }
 
+/** The part of a pane host the guard reads. */
 export interface TerminalFitHost {
   readonly isConnected: boolean;
   getBoundingClientRect(): { width: number; height: number };
 }
 
+/**
+ * The fit's proposed size for `host`, or null when the host is missing,
+ * detached, hidden or too small, the proposal is missing or not a usable size,
+ * or the fit throws (for example before xterm has opened).
+ */
 export function proposeUsableTerminalSize(
   fit: TerminalFitProposer,
   host: TerminalFitHost | null | undefined,

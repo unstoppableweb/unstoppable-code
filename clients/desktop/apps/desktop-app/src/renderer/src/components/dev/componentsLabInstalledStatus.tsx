@@ -177,6 +177,11 @@ function InteractivePicker(): JSX.Element {
   );
 }
 
+/**
+ * The Active / Available / Disabled picker, the card control and detail Status
+ * row built on it. Hover and focus are real
+ * pointer and keyboard states; menus open on click.
+ */
 export function InstalledStatusSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

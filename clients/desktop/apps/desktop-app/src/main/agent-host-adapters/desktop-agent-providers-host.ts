@@ -1,3 +1,12 @@
+/*
+ * Electron main's composition of the Antigravity, Copilot, Cursor, and OpenCode
+ * provider host ports (CAN-9909, Lane 3 PR 6).
+ *
+ * Only the composition root (`canopy-runtime/desktop-runtime.ts`) constructs
+ * and installs these ports. This module imports ONLY `@canopy/core-runtime`
+ * ports and type-only augmentations — never runtime code from
+ * `@canopy/desktop-shared/node/agent/*`.
+ */
 import type { AgentProviderHostTypeAugmentationsLoaded } from '@canopy/desktop-shared/node/agent/providers/host-type-augmentations';
 import type { AntigravityHostPort } from '@canopy/core-runtime/node/agent/providers/antigravity';
 import type { CopilotHostPort } from '@canopy/core-runtime/node/agent/providers/copilot';
@@ -58,15 +67,12 @@ import {
 } from '../copilot/connection';
 import { authorizeCopilotNativeTool } from '../copilot/tool-approval';
 import { getManagedCursorRuntime } from '../cursor/connection';
-import { authorizeCursorMcpTool } from '@canopy/desktop-shared/node/cursor/tool-approval';
+import { authorizeCursorMcpTool } from '../cursor/tool-approval';
 import { deferredToolsReloadCoordinator } from '../deferred-tools/reload-coordinator';
 import { resolveAgentAttachmentsDirCandidates } from '../lib/agent-attachments';
-import {
-  readChatTabsFile,
-  readTurnChatTranscript,
-} from '../lib/chat-tabs-reader';
-import { canopyMemoryPromptNudge } from '../lib/canopy-memory-setting';
+import { readChatTabsFile, readChatTranscript } from '../lib/chat-tabs-reader';
 import { chatVisualsPromptEligible } from '../lib/chat-visuals-feature-flag';
+import { buildLocalMemoryPromptNudge } from '../lib/cowork-chat-system-prompt';
 import {
   logMainProcessError,
   logMainProcessInfo,
@@ -91,8 +97,10 @@ import {
 import { resolveEffectiveChatPluginContext } from '../plugins/global-plugin-overlay';
 import { discoverHomeCapabilities } from '../plugins/home-capabilities';
 import { refreshInvocableInventoryAfterMutation } from '../plugins/invocable-inventory-service';
-import { buildCursorCapabilityProjection } from '@canopy/desktop-shared/node/cursor/capability-projection';
-import { resolvePlugins } from '../plugins/plugin-resolver';
+import {
+  buildCursorCapabilityProjection,
+  resolvePlugins,
+} from '../plugins/plugin-resolver';
 import { requestChatTombstones } from '../plugins/request-chat-tombstones';
 import { getAttentionTracker } from '../services/attention-tracker';
 import {
@@ -233,7 +241,7 @@ export function createDesktopAgentProviderHostPorts(): DesktopAgentProviderHostP
     tools: {
       buildCoworkInjectedToolPrompt,
       buildWorktreeInjectedToolPrompt,
-      buildLocalMemoryPromptNudge: canopyMemoryPromptNudge,
+      buildLocalMemoryPromptNudge,
     },
     plugins: {
       resolveEffectiveChatPluginContext,
@@ -252,9 +260,13 @@ export function createDesktopAgentProviderHostPorts(): DesktopAgentProviderHostP
       createTranscriptForkContext: (scope, providerLabel, markerName) =>
         new TranscriptForkContext(scope, providerLabel, markerName),
       hasTranscriptMessage: async (scope, chatId, messageId) => {
-        const { isWorktreeChatMessageCommitted } =
-          await import('../services/chat-service');
-        return isWorktreeChatMessageCommitted({ ...scope, chatId }, messageId);
+        const { getChatStateService } =
+          await import('../services/chat-state-service');
+        return getChatStateService().hasTranscriptMessage(
+          scope,
+          chatId,
+          messageId,
+        );
       },
     },
   };
@@ -334,18 +346,12 @@ export function createDesktopAgentProviderHostPorts(): DesktopAgentProviderHostP
       buildWorktreeInjectedToolPrompt,
       buildDeferredToolsGuidance,
       buildLedgerPlanModeInstruction,
-      buildLocalMemoryPromptNudge: canopyMemoryPromptNudge,
+      buildLocalMemoryPromptNudge,
       chatVisualsPromptEligible,
       openTurnLedger,
     },
     plugins: {
-      resolveEffectiveChatPluginContext: (selections, target, overlay) =>
-        resolveEffectiveChatPluginContext(
-          selections,
-          target,
-          overlay,
-          'opencode',
-        ),
+      resolveEffectiveChatPluginContext,
       requestChatTombstones,
       discoverHomeCapabilities,
       refreshInvocableInventoryAfterMutation,
@@ -359,7 +365,7 @@ export function createDesktopAgentProviderHostPorts(): DesktopAgentProviderHostP
       readPreferencesFile,
       resolveLocalMemoryPolicy,
       readChatTabsFile,
-      readChatTranscript: readTurnChatTranscript,
+      readChatTranscript,
       publishOpenCodePlanProposal,
       recordSessionDiagnostic: (record) =>
         getObservabilityService().recordSessionDiagnostic(record),

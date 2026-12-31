@@ -14,6 +14,7 @@ const OPERATIONS = new Set([
   'canopy.remote_control_session_start',
   'canopy.remote_control_session_end',
   'canopy.remote_control_device_remove',
+  // Every key is a `_count`: a non-negative safe integer or nothing.
   'canopy.chat_automation_migration',
 ]);
 const ENUMS: Readonly<Record<string, readonly string[]>> = {
@@ -56,6 +57,7 @@ const BOOLEANS = new Set([
   'is_delegated',
 ]);
 
+/** Additional bounded-value validation for CAN-4635's exact key allowlists. */
 export function validateAcquisitionContextValue(
   name: string,
   key: string,

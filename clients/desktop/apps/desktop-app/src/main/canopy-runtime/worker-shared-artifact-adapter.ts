@@ -24,6 +24,10 @@ type WorkspaceSource = Extract<
   { type: 'workspaceFile' | 'workspaceFolder' }
 >;
 
+/**
+ * Test seam for `worker.sharedArtifact.source.*`. In production the adapter
+ * routes fail-closed to `core-daemon` (`daemon-shared-artifact-source-route.ts`).
+ */
 export interface WorkerSharedArtifactSourceHost {
   readonly resolve: (
     source: WorkspaceSource,
@@ -40,6 +44,7 @@ export interface WorkerSharedArtifactSourceHost {
   readonly pageTitle: (source: WorkspaceSource) => Promise<string | null>;
 }
 
+/** The locator preparation reads, with the scope's workspace and worktree. */
 function locator(
   scope: CanopyWorkspaceScope,
   source: WorkerSharedArtifactSource,
@@ -64,6 +69,11 @@ const WORKER_CODES = {
     WORKER_SHARED_ARTIFACT_SOURCE_ERROR_CODES.unsupportedContent,
 } as const;
 
+/**
+ * A preparation refusal as the operation's typed error: its kind, its
+ * worker code and a site refusal's reason and page. Anything else is an
+ * unexpected failure the dispatcher answers as `internal`.
+ */
 function toOperationError(error: unknown): unknown {
   if (!(error instanceof SharedArtifactHostedError)) return error;
   const failure = error.toFailure();
@@ -96,6 +106,12 @@ async function translated<T>(read: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * Validates the local desktop authority/target contract (`requireDesktopScope`)
+ * before forwarding a query to `core-daemon`, and strips the desktop-only
+ * `authorityId` (`LOCAL_DESKTOP_AUTHORITY_ID`) that does not match the
+ * daemon's own authority id.
+ */
 function validatedDaemonScope(
   scope: CanopyWorkspaceScope,
 ): CanopyWorkspaceScope {
@@ -109,6 +125,11 @@ function validatedDaemonScope(
   };
 }
 
+/**
+ * `worker.sharedArtifact.source.*` on the desktop dispatcher (CAN-9907):
+ * validates the local desktop authority/target contract and routes fail-closed
+ * to `core-daemon` on macOS, Linux, and Windows when no test host is injected.
+ */
 export function createWorkerSharedArtifactAdapter(
   host?: WorkerSharedArtifactSourceHost,
 ): DesktopDomainAdapter {

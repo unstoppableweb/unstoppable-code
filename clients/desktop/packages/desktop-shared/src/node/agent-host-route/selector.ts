@@ -3,16 +3,20 @@ import {
   STORAGE_OWNERSHIP,
   type StorageOwnershipRow,
 } from '@canopy/core-runtime/storage';
-import { MAIN_MAY_HOST_CHATS } from './main-chat-hosting';
+
+/*
+ * CAN-6995 S7a: where a desktop, Portal or CLI chat command runs. It reads the
+ * same compiled ownership table as the daemon's agent host selection, so the
+ * two sides never disagree: the daemon composes the chat host only when every
+ * agent host namespace admits the daemon, and clients route there only then.
+ * A partial flip stays in process, where admission refuses each daemon-owned
+ * row before writing. Never a runtime opt-in.
+ */
 
 export type AgentHostRoute = 'daemon' | 'in_process';
-
-function routeFromRows(rows: readonly StorageOwnershipRow[]): AgentHostRoute {
-  return isAgentDaemonHostingRequired(rows) ? 'daemon' : 'in_process';
-}
 
 export function selectAgentHostRoute(
   rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP,
 ): AgentHostRoute {
-  return MAIN_MAY_HOST_CHATS ? routeFromRows(rows) : 'daemon';
+  return isAgentDaemonHostingRequired(rows) ? 'daemon' : 'in_process';
 }

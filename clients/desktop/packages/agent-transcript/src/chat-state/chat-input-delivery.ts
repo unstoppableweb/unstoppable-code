@@ -2,7 +2,6 @@ import {
   parseChatAgentSentInfo,
   type ChatInputDeliveryLedger,
 } from '@canopy/protocol/remote-control/shell';
-import { isChatAttachmentPromptKind } from '../types';
 import type { ChatSendMessageRequest } from './types';
 
 export type InputLedger = ChatInputDeliveryLedger<ChatSendMessageRequest>;
@@ -24,6 +23,7 @@ function optionalStrings(
   );
 }
 
+/** Stored provenance is evidence, not authority; unsupported facts stay inert. */
 function isAgentSenderProvenance(value: unknown): boolean {
   if (
     !record(value) ||
@@ -42,6 +42,7 @@ function isAgentSenderProvenance(value: unknown): boolean {
   })?.sender;
   if (sender?.kind === 'bot') return value.owner.kind === 'none';
   if (sender?.kind === 'pipeline') {
+    // A run's owner, and the agent chat that started it when one did.
     const origin = value.agentOrigin;
     if (
       origin !== undefined &&
@@ -99,11 +100,14 @@ function isChatSendMessagePayload(
           (context: unknown) =>
             record(context) &&
             typeof context.attachmentPath === 'string' &&
-            isChatAttachmentPromptKind(context.promptKind),
+            ['in-app-browser-resource', 'linear-ticket'].includes(
+              String(context.promptKind),
+            ),
         )))
   );
 }
 
+/** Unknown versions and malformed identities survive storage but remain inert. */
 export function isInputLedger(value: unknown): value is InputLedger {
   if (
     !record(value) ||

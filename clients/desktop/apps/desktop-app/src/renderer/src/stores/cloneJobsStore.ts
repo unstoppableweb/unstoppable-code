@@ -2,8 +2,14 @@ import { create } from 'zustand';
 import type { CloneJobSnapshot } from '@canopy/desktop-shared/types';
 import { backgroundCloneJobs } from '@canopy/protocol/clone-jobs';
 
+/**
+ * Renderer projection of main's Add project clone jobs. Main owns the jobs;
+ * this store only mirrors the latest broadcast and the progress dialog's
+ * open state.
+ */
 interface CloneJobsState {
   jobs: CloneJobSnapshot[];
+  /** True once a broadcast arrived, so a slower initial list cannot win. */
   received: boolean;
   isOpen: boolean;
   apply: (jobs: CloneJobSnapshot[]) => void;
@@ -30,6 +36,7 @@ export const useCloneJobsStore = create<CloneJobsState>((set, get) => ({
 
 export interface CloneJobsSummary {
   label: string;
+  /** Aggregate percent across active clones, or null when none are active. */
   percent: number | null;
   failed: number;
   running: number;
@@ -69,6 +76,7 @@ export function summarizeCloneJobs(
   return { label, percent, failed: failed.length, running: active.length };
 }
 
+/** One-line status for a single clone. */
 export function cloneJobHeadline(job: CloneJobSnapshot): string {
   if (job.status === 'failed') return `Couldn't clone ${job.repoName}`;
   if (job.status === 'cancelling') return `Cancelling ${job.repoName}…`;

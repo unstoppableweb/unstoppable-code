@@ -7,6 +7,14 @@ import { AppAdvisorIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { OrchestratorGlyph } from '@canopy/ui-app/orchestrator/OrchestratorGlyph';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 
+/**
+ * Early access: the floating App Advisor panel, minimized. A round bubble
+ * in this window's bottom-right corner, where the panel's corner was (16px
+ * from the edges). Clicking it opens the panel again as it was. The main
+ * process only reports `minimized` with early access, for a floating panel.
+ * While the Orchestrator works, its orbit turns in the running ink, as on its
+ * sidebar row.
+ */
 export function AppAdvisorMinimizedBubble({
   running,
 }: {
@@ -18,6 +26,9 @@ export function AppAdvisorMinimizedBubble({
   return (
     <div
       className="fixed bottom-4 right-4 z-drawer flex"
+      // The bubble stays up for as long as the advisor is minimized. Counted
+      // as an overlay it would hold any Browser page under this corner on its
+      // still frame the whole time, so it opts out of the layer default.
       data-canopy-browser-native-overlay="false"
     >
       <Tooltip label={`Open ${ORCHESTRATOR_LABEL}`} placement="left">

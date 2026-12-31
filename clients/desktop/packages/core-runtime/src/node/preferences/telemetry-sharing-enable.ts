@@ -29,6 +29,11 @@ import { DEFAULT_PREFERENCES, DESKTOP_PREFERENCES_CODEC } from './domain';
 import type { DomainPreferencesData } from './domain-preferences';
 import { PreferencesRecoveryRequiredError } from './errors';
 
+/**
+ * Credential-free snapshot of the daemon's held Cloud account and enforced
+ * telemetry policies (CAN-6997 / CAN-9905). Never carries `apiKey` or any
+ * secret material.
+ */
 export type TelemetrySharingAccountUnavailableReason =
   | 'inactive'
   | 'no_cloud'
@@ -46,8 +51,11 @@ export type TelemetrySharingAccountPolicyRead =
       readonly kind: 'ready';
       readonly accountId: string;
       readonly credentialGeneration: number;
+      /** Lowercase normalized organization UUIDs the account belongs to. */
       readonly organizationIds: readonly string[];
+      /** False when the account snapshot carries no `enforcedSettings` field. */
       readonly enforcedSettingsPresent: boolean;
+      /** True when normalization or probing marked telemetry enforcement degraded. */
       readonly telemetryEnforcementUnavailable: boolean;
       readonly enforcedSettings: readonly CanopyOrgEnforcedSettings[];
     }
@@ -56,6 +64,11 @@ export type TelemetrySharingAccountPolicyRead =
       readonly reason: TelemetrySharingAccountUnavailableReason;
     };
 
+/**
+ * Exhaustive mapping from CAN-6997 `CloudAccountRequestRefusal['reason']` to
+ * this port's closed unavailable reasons. Compile-time `never` guard ensures
+ * any newly added custody refusal reason is handled explicitly and fails closed.
+ */
 function mapRequestRefusalReason(
   reason: CloudAccountRequestRefusal['reason'],
 ): TelemetrySharingAccountUnavailableReason {
@@ -93,6 +106,12 @@ function mapRequestRefusalReason(
   }
 }
 
+/**
+ * Small dependency seam over CAN-6997 daemon cloud-account custody.
+ * Production wiring adapts `DaemonCloudAccountServices` (`requests` + `authority`),
+ * enforcing generation and account pinning, 401 eviction, and fail-closed
+ * refusals with zero raw tokens exposed to the handler.
+ */
 export interface TelemetrySharingCloudAccountPort {
   readAccountPolicy(options?: {
     readonly expectedCredentialGeneration?: number;
@@ -100,6 +119,7 @@ export interface TelemetrySharingCloudAccountPort {
   }): Promise<TelemetrySharingAccountPolicyRead>;
 }
 
+/** Fail-closed port used when daemon cloud-account custody is not composed. */
 export function createInactiveTelemetrySharingCloudAccountPort(): TelemetrySharingCloudAccountPort {
   return {
     readAccountPolicy: () =>
@@ -107,6 +127,17 @@ export function createInactiveTelemetrySharingCloudAccountPort(): TelemetryShari
   };
 }
 
+/**
+ * Adapts CAN-6997 daemon cloud-account custody (`requests` + `authority`) to
+ * the credential-free `TelemetrySharingCloudAccountPort` seam.
+ *
+ * - Checks `requests.current()` first so unprovisioned (`inactive`), local-only
+ *   (`no_cloud`), signed-out, 401-evicted (`session_expired`), revoked, and
+ *   unreadable custody all fail closed.
+ * - Re-reads `authority.read()` and fences `credentialGeneration` against both
+ *   `requests.current()` and any caller-pinned `expectedCredentialGeneration`.
+ * - Never exposes `apiKey` or any secret material outside cloud-account custody.
+ */
 export function createCloudAccountTelemetrySharingPort(services: {
   readonly authority: CloudAccountAuthority;
   readonly requests: CloudAccountRequestPort;
@@ -197,7 +228,9 @@ export function createCloudAccountTelemetrySharingPort(services: {
 export interface CoreConfigTelemetrySharingHandlersOptions {
   readonly preferences: DaemonPreferences;
   readonly cloudAccount: TelemetrySharingCloudAccountPort;
+  /** Write latch admission check run before committing a preference patch. */
   readonly admitWrite?: () => void;
+  /** Invoked after a committed preference update (e.g. publish `core.config.committed`). */
   readonly onCommitted?: (change: {
     readonly previous: DaemonStoredPreferences;
     readonly next: DaemonStoredPreferences;
@@ -410,6 +443,8 @@ export function createCoreConfigTelemetrySharingHandlers(
               feature
             ]) {
               if (verified.prohibited === null) {
+                // Personal: raise Off to Just me only; never lower a broader
+                // audience the user already chose.
                 if (nextSharing[scope] === 'off') {
                   changedScopes.push(scope);
                   nextSharing[scope] = 'private';

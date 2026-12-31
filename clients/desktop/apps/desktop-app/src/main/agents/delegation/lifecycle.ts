@@ -1,6 +1,5 @@
 import type { ChatQueueTarget } from '@canopy/desktop-shared/types';
 import type { DelegationLifecycle as CoreDelegationLifecycle } from '@canopy/core-runtime/node/agent/session';
-import { ManagedDelegationScopeCloseResultSchema } from '@canopy/protocol/canopy-core';
 import type { ManagedDelegationMode } from '@canopy/protocol/delegation/discovery';
 import {
   closeDelegationScopeInDaemon,
@@ -8,11 +7,11 @@ import {
   selectDaemonDelegationControl,
 } from '../../canopy-runtime/daemon-delegation-control-route';
 import {
-  DaemonControlNotOfferedError,
   isDelegationControlHarness,
   tryDaemonControl,
 } from '../../canopy-runtime/core-managed-delegation-adapter';
 
+/** A committed delegation preference change, field by field. */
 export interface DelegationPolicyIntent {
   readonly mode?: ManagedDelegationMode;
   readonly maxDepth?: number;
@@ -29,12 +28,15 @@ interface DelegationLifecycle {
   retireDelivery(target: ChatQueueTarget, deliveryId: string): void;
 }
 let installed: DelegationLifecycle | undefined;
+/** The newest committed value per policy field, recorded even before the delegation service loads. */
 let committedPolicy: DelegationPolicyIntent = {};
 
+/** The disabled developer feature does not load its runtime on normal app paths. */
 export function installDelegationLifecycle(
   lifecycle: DelegationLifecycle,
 ): void {
   installed = lifecycle;
+  // A policy committed while the service was loading still fences it at once.
   if (Object.keys(committedPolicy).length > 0)
     lifecycle.commitPolicyIntent?.(committedPolicy);
 }
@@ -42,11 +44,21 @@ export function hasDelegationLifecycle(): boolean {
   return installed !== undefined;
 }
 
+/**
+ * Whether teardown of a scope must close delegation state. Routed to
+ * core-daemon, every teardown closes: the daemon may hold a cold scope's
+ * broker actor, startup repair or stored work (CAN-9909 S4 R1).
+ */
 export const needsDelegationScopeClose: (scope: {
   readonly projectId: string;
   readonly worktreeId: string;
 }) => boolean = () =>
   installed !== undefined || selectDaemonDelegationControl();
+/**
+ * Synchronously applies a committed policy change on the execution host before
+ * the asynchronous daemon policy update runs, so switching mode to `off` fails
+ * closed and new limits hold even if daemon delivery is delayed or fails.
+ */
 export function commitDelegationPolicyIntent(
   intent: DelegationPolicyIntent,
 ): void {
@@ -54,6 +66,12 @@ export function commitDelegationPolicyIntent(
   installed?.commitPolicyIntent?.(intent);
 }
 
+/**
+ * Resolves a (possibly delayed or replayed) daemon `policy.update` against the
+ * newest committed intent: every field the request names takes the committed
+ * value when one exists, so a stale request can neither reopen admission after
+ * Off nor restore an older limit. Fields the request omits stay omitted.
+ */
 export function resolveDelegationPolicyAgainstCommitted(
   requested: DelegationPolicyIntent,
 ): DelegationPolicyIntent {
@@ -73,18 +91,19 @@ export function resolveDelegationPolicyAgainstCommitted(
       : {}),
   };
 }
-function claimDelegationDelivery(
+export function claimDelegationDelivery(
   target: ChatQueueTarget,
   deliveryId: string,
 ): boolean {
   return installed?.claimDelivery(target, deliveryId) ?? false;
 }
-function releaseDelegationDelivery(
+export function releaseDelegationDelivery(
   target: ChatQueueTarget,
   deliveryId: string,
 ): void {
   installed?.releaseDelivery(target, deliveryId);
 }
+/** Permanently prevents an ambiguous or abandoned delivery from being replayed. */
 export function retireDelegationDelivery(
   target: ChatQueueTarget,
   deliveryId: string,
@@ -92,13 +111,16 @@ export function retireDelegationDelivery(
   installed?.retireDelivery(target, deliveryId);
 }
 export function shutdownDelegationLifecycle(): Promise<void> {
+  // Pending revocation retries never reach the daemon during teardown.
   revocationsStopped = true;
   for (const key of Array.from(revocationRetries.keys()))
     cancelRevocationRetry(key);
   return installed?.shutdown() ?? Promise.resolve();
 }
 const REVOCATION_RETRY_MAX_ATTEMPTS = 12;
+/** Pending revocation retries by harness ('' = every harness). */
 const revocationRetries = new Map<string, ReturnType<typeof setTimeout>>();
+/** Latest revocation attempt per harness; older failures never rearm. */
 const revocationGenerations = new Map<string, number>();
 let revocationsStopped = false;
 
@@ -108,6 +130,11 @@ function cancelRevocationRetry(key: string): void {
   revocationRetries.delete(key);
 }
 
+/**
+ * Retains a revocation the daemon could not take (provider auth, account or
+ * environment change) and retries it with bounded backoff, so a transient
+ * daemon failure cannot leave delegates running under revoked credentials.
+ */
 function retainDaemonRevocation(
   harnessId: string | undefined,
   attempt = 1,
@@ -120,11 +147,15 @@ function retainDaemonRevocation(
   const timer = setTimeout(() => {
     revocationRetries.delete(key);
     if (revocationGenerations.get(key) !== generation) return;
+    // The retry settles in process too when the daemon or owner is gone, so
+    // a revocation is never left only to a daemon that stays down.
     void tryDaemonControl(() => revokeDelegationsInDaemon(harnessId), {
       repeatable: true,
     })
       .then(async (daemon) => {
         if (daemon) return;
+        // The daemon call can outlast a newer revocation or shutdown; never
+        // revoke work started under newer credentials in process.
         if (revocationsStopped || revocationGenerations.get(key) !== generation)
           return;
         const { revokeManagedDelegations } = await import('./service');
@@ -158,9 +189,13 @@ export async function revokeDelegationLifecycle(
         (await tryDaemonControl(() => revokeDelegationsInDaemon(harnessId), {
           repeatable: true,
         })) !== null;
+      // A newer successful revocation supersedes any pending retry, which
+      // would otherwise revoke work started under the new credentials. An
+      // in-process revocation below settles it as well.
       if (revocationGenerations.get(key) === generation)
         cancelRevocationRetry(key);
     } catch (error) {
+      // An unknown harness is refused, not retried.
       if (
         options.retainOnFailure !== false &&
         revocationGenerations.get(key) === generation &&
@@ -171,27 +206,17 @@ export async function revokeDelegationLifecycle(
     }
     if (settledByDaemon) return;
   }
+  // Not selected, or no daemon/owner to reach the runners: revoke in process.
   const { revokeManagedDelegations } = await import('./service');
   await revokeManagedDelegations(harnessId);
 }
-
-export async function closeDelegationScopeForDaemonChat(
-  target: ChatQueueTarget,
-  signal?: AbortSignal,
-): Promise<void> {
-  if (!selectDaemonDelegationControl())
-    throw new DaemonControlNotOfferedError();
-  ManagedDelegationScopeCloseResultSchema.parse(
-    signal
-      ? await closeDelegationScopeInDaemon(target, signal)
-      : await closeDelegationScopeInDaemon(target),
-  );
-}
-
 export async function closeDelegationScope(
   target: Omit<ChatQueueTarget, 'chatId'> & { chatId?: string },
 ): Promise<void> {
   if (selectDaemonDelegationControl()) {
+    // core-daemon may hold this scope's work even when the in-process
+    // service never loaded. No daemon/owner to reach: close the in-process
+    // roots instead, so teardown never fails on a daemon hiccup.
     if (
       await tryDaemonControl(() => closeDelegationScopeInDaemon(target), {
         repeatable: true,
@@ -200,6 +225,7 @@ export async function closeDelegationScope(
       return;
   }
   if (!installed) return;
+  // Not selected, or no daemon/owner to reach: close in process.
   const { closeManagedDelegationScopeForLifecycle } = await import('./service');
   await closeManagedDelegationScopeForLifecycle(target);
 }
@@ -211,6 +237,13 @@ export function isDelegationDeliveryActive(
   return installed?.isDeliveryActive(target, deliveryId) ?? false;
 }
 
+/**
+ * This lifecycle as the core-runtime session port's delegation lifecycle
+ * (CAN-9909): the moved session manager and main's callers reach the
+ * functions above through `@canopy/core-runtime/node/agent/session`, which
+ * Electron main installs this facade into at startup. Every member keeps its
+ * own semantics, including the no-ops before the delegation service loads.
+ */
 export const desktopDelegationLifecycle: CoreDelegationLifecycle = {
   isInstalled: hasDelegationLifecycle,
   needsScopeClose: needsDelegationScopeClose,

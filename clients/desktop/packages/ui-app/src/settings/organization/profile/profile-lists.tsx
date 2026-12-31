@@ -26,8 +26,20 @@ import { joinClassNames } from '../join-class-names';
 import { MostExpensiveRuns } from '../statistics/MostExpensiveRuns';
 import { UsageRangeSelect } from './UsageRangeSelect';
 
+/*
+ * The member profile tabs' lists and their loading states, without data
+ * reads, kept apart from the tab sections so the route's loading body draws
+ * the same lists with the same sample rows without loading the sections.
+ * Each `*Skeleton` is the real list with plain sample rows inside `Skeleton`.
+ */
+
 const SAMPLE_TIME = '2026-01-01T12:00:00.000Z';
 
+// ---------------------------------------------------------------------------
+// Shared sessions.
+// ---------------------------------------------------------------------------
+
+/** Plain sample rows the loading skeleton measures. */
 const SAMPLE_RUNS: readonly SharedRunSummary[] = [
   {
     id: 'sample-run-1',
@@ -59,6 +71,7 @@ const SAMPLE_RUNS: readonly SharedRunSummary[] = [
   },
 ];
 
+/** The shared sessions, each linking to the run viewer. */
 export function SharedRunList({
   runs,
 }: {
@@ -109,6 +122,11 @@ export function SharedRunsSkeleton(): JSX.Element {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Most expensive sessions.
+// ---------------------------------------------------------------------------
+
+/** A plain sample run: a short label, no tokens and no pull request. */
 function sampleExpensiveRun(
   sessionId: string,
   label: string,
@@ -133,11 +151,13 @@ function sampleExpensiveRun(
   };
 }
 
+/** Plain sample rows the loading skeleton measures. */
 const SAMPLE_EXPENSIVE_RUNS: readonly TelemetryExpensiveRun[] = [
   sampleExpensiveRun('sample-run-1', 'Fix the checkout test'),
   sampleExpensiveRun('sample-run-2', 'Clean up billing'),
 ];
 
+/** The most expensive sessions' heading, with the range it covers. */
 export function ProfileRunsHeading({
   rangeMs,
   onRangeChange,
@@ -159,6 +179,7 @@ export function ProfileRunsHeading({
   );
 }
 
+/** What the Sessions tab shows for runs when the viewer can't see usage. */
 export function ProfileRunsRestricted({
   memberName,
 }: {
@@ -191,11 +212,17 @@ export function ExpensiveRunsSkeleton(): JSX.Element {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Shared plans.
+// ---------------------------------------------------------------------------
+
+/** The fields a plan row shows. */
 export type PlanRowItem = Pick<
   SharedPlanSummary,
   'id' | 'title' | 'updatedAt' | 'repositories'
 >;
 
+/** Plain sample rows the loading skeleton measures. */
 const SAMPLE_PLANS: readonly PlanRowItem[] = [
   {
     id: 'sample-plan-1',
@@ -211,6 +238,7 @@ const SAMPLE_PLANS: readonly PlanRowItem[] = [
   },
 ];
 
+/** The shared plans, each linking to its plan page. */
 export function PlanList({
   plans,
 }: {
@@ -260,6 +288,11 @@ export function SharedPlansSkeleton(): JSX.Element {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Implemented plans.
+// ---------------------------------------------------------------------------
+
+/** Plain sample rows the loading skeleton measures. */
 const SAMPLE_APPROVED_PLANS: readonly ApprovedPlanSummary[] = [
   {
     id: 'sample-approved-plan-1',
@@ -279,6 +312,7 @@ const SAMPLE_APPROVED_PLANS: readonly ApprovedPlanSummary[] = [
   },
 ];
 
+/** The approved plans, each linking to its read-only viewer. */
 export function ApprovedPlanList({
   plans,
 }: {
@@ -331,12 +365,21 @@ export function ApprovedPlansSkeleton(): JSX.Element {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Workflows.
+// ---------------------------------------------------------------------------
+
+/**
+ * What a workflow row shows: its name, and its description already reduced
+ * to plain text by the caller, so this module never loads a Markdown parser.
+ */
 export interface PipelineRowItem {
   readonly id: string;
   readonly name: string;
   readonly description: string | undefined;
 }
 
+/** Plain sample rows the loading skeleton measures. */
 const SAMPLE_PIPELINES: readonly PipelineRowItem[] = [
   {
     id: 'sample-pipeline-1',
@@ -346,6 +389,7 @@ const SAMPLE_PIPELINES: readonly PipelineRowItem[] = [
   { id: 'sample-pipeline-2', name: 'Triage', description: 'Labels new issues' },
 ];
 
+/** The shared pipelines as read-only info cards. */
 export function PipelineList({
   pipelines,
 }: {
@@ -391,13 +435,24 @@ export function PipelinesSkeleton(): JSX.Element {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Digests.
+// ---------------------------------------------------------------------------
+
 export interface ProfileDigestsViewProps {
   readonly orgId: string;
   readonly userId: string;
+  /** Display name of the subject, used in the other-viewer empty copy. */
   readonly memberName: string;
+  /**
+   * The viewer IS the subject. Changes the heading, the empty copy, and — most
+   * importantly — where rows link: the owner goes to their own canonical
+   * archive, everyone else to the member-scoped protected route.
+   */
   readonly isOwnProfile: boolean;
 }
 
+/** Plain sample rows the loading skeleton measures. */
 const SAMPLE_DIGESTS: readonly DigestArchiveItem[] = [
   {
     externalId: 'sample-digest-1',
@@ -423,6 +478,7 @@ const SAMPLE_DIGESTS: readonly DigestArchiveItem[] = [
   },
 ];
 
+/** The loaded tab: the heading, the archive link, and the digest rows. */
 export function ProfileDigestsView({
   digests,
   orgId,
@@ -450,6 +506,9 @@ export function ProfileDigestsView({
       </div>
       <DigestList
         digests={digests}
+        // The owner's rows go to the canonical personal permalink; another
+        // member's go to the member-scoped route, which is the only one that
+        // applies the share-safe projection.
         basePath={
           isOwnProfile
             ? '/account/digests'
@@ -458,7 +517,9 @@ export function ProfileDigestsView({
         emptyMessage={
           isOwnProfile
             ? 'No work digests yet. Generated and requested digests will appear here.'
-            : `${memberName} hasn't shared any work digests with this organization.`
+            : // Reachable as a race: the tab was rendered because a feature
+              // existed, and it was removed before this fetch resolved.
+              `${memberName} hasn't shared any work digests with this organization.`
         }
       />
     </div>

@@ -1,15 +1,18 @@
 import type { FeedActor } from '@canopy/protocol';
 import { formatRelativeTime as formatSharedRelativeTime } from '@canopy/ui-shared/lib';
 
+/** Compact "Ns/Nm/Nh/Nd ago" relative time, falling back to the raw ISO. */
 export function formatRelativeTime(iso: string): string {
   return Number.isNaN(Date.parse(iso)) ? iso : formatSharedRelativeTime(iso);
 }
 
+/** Human display name for a feed actor, with a stable fallback. */
 export function formatActor(actor: FeedActor): string {
   const name = actor.displayName?.trim();
   return name && name.length > 0 ? name : 'A teammate';
 }
 
+/** Format a USD cost, choosing precision so small amounts stay readable. */
 export function formatCostUsd(value: number | null): string | null {
   if (value === null || !Number.isFinite(value)) {
     return null;
@@ -21,6 +24,7 @@ export function formatCostUsd(value: number | null): string | null {
   return `$${value.toFixed(digits)}`;
 }
 
+/** Compact token count, e.g. 1234 → "1.2k". */
 export function formatTokens(value: number | null): string | null {
   if (value === null || !Number.isFinite(value)) {
     return null;
@@ -34,6 +38,7 @@ export function formatTokens(value: number | null): string | null {
   return `${(value / 1_000_000).toFixed(1)}M`;
 }
 
+/** Format a duration in milliseconds, e.g. 65000 → "1m 5s". */
 export function formatDurationMs(value: number | null): string | null {
   if (value === null || !Number.isFinite(value) || value < 0) {
     return null;

@@ -1,4 +1,11 @@
 import type { InvocableInventoryKind } from '@canopy/agent-transcript/chat-state/invocable-inventory';
+/*
+ * Internal bridge from moved Codex provider modules to `CodexProviderHostPort`
+ * (CAN-9909, Lane 3 PR 5).
+ *
+ * Every function resolves `codexProviderHostPort()` lazily at call time so no
+ * host service is captured at module load time and test resets work cleanly.
+ */
 import type {
   AgentChatTarget,
   AgentSessionInterfacePort,
@@ -126,6 +133,11 @@ export interface ApprovalSessionHandle {
     previousMode?: ApprovalMode,
   ): Promise<void>;
   invalidatePending?(): void;
+  /**
+   * The Bot mode refusal for one tool call of this session's chat, or null
+   * to proceed (CAN-10173); absent where no Bot mode binds the session.
+   * With a `toolUseId`, a call the mode holds becomes an approval request.
+   */
   botModeToolRefusal?(
     tool: string,
     input: unknown,
@@ -153,8 +165,7 @@ interface AgentInterfacePortFallback extends AgentSessionInterfacePort {
   publishPromptSuggestion(
     target: AgentChatTarget,
     data: PromptSuggestionEventData,
-    isCurrent?: () => boolean,
-  ): void | Promise<void>;
+  ): void;
   publishIngestionLag(
     target: AgentChatTarget,
     data: ChatIngestionLagEventData,
@@ -269,6 +280,14 @@ interface CanopyInjectedToolRuntimeFallback {
     body: string;
     resolve?: boolean;
   }) => Promise<unknown>;
+  respondToReviewComment?: (input: {
+    threadId: string;
+    body: string;
+    resolve: boolean;
+  }) => Promise<{ ok: boolean; resolved?: boolean; error?: string }>;
+  getReviewCommentThread?: (input: {
+    threadId?: string;
+  }) => Promise<{ ok: boolean; text: string; error?: string }>;
   deferredToolsRuntime?: {
     readonly scope?: AgentChatTarget;
     readonly providerType?: AgentProviderType;
@@ -278,7 +297,9 @@ interface CanopyInjectedToolRuntimeFallback {
     readonly allowed?: boolean;
   };
   worktreeActionRuntime?: Record<string, unknown>;
+  /** `chatTurn`: the session's declaration (CAN-10162 C4), never stored. */
   worktreeWatcherRuntime?: AgentChatTarget & { readonly chatTurn: boolean };
+  /** The chat whose turn runs every call, for the Bot mode gate (C4). */
   botModeChat?: AgentChatTarget & { readonly chatTurn: boolean };
   codeGraphRuntime?: { projectId: string; worktreeId: string };
   autoArchiveChat?: AgentChatTarget;
@@ -317,7 +338,7 @@ export interface DelegationNativePolicy {
   readonly readRoots?: readonly string[];
   readonly gitAccess: DelegationGitAccess;
   writable(): boolean;
-  instructions(harness?: 'claude' | 'codex', shellWrites?: boolean): string;
+  instructions(harness?: 'claude' | 'codex'): string;
   authorizeMcp(
     server: string,
     tool: string,
@@ -333,6 +354,11 @@ export interface DelegationNativePolicy {
     signal?: AbortSignal,
   ): Promise<boolean>;
   codexSandboxWritesRevoked(): Promise<boolean>;
+  /**
+   * Whether the parent's policy denies network access to every host, as it
+   * would a parent's own search. Hosted search runs outside app approvals, so
+   * a Codex child then opens its thread with `web_search` off.
+   */
   codexWebSearchDenied(): Promise<boolean>;
   policyContextKey(): string | undefined;
   codexSandboxWritesNarrowing(): boolean;
@@ -355,6 +381,10 @@ interface ChildLedgerToolsFallback {
   systemPrompt(): string;
   dispose(): void;
 }
+
+// ---------------------------------------------------------------------------
+// Lazy host-port forwarding functions
+// ---------------------------------------------------------------------------
 
 export function getApprovalRequestResolvedMessage(): string {
   return codexProviderHostPort().approvalsAndMcp.approvalRequestResolvedMessage;
@@ -923,10 +953,9 @@ export const resolveEffectiveChatPluginContext = (
     target,
     options,
   );
-export const loadCachedInventory = (
-  ...args: Parameters<Port['plugins']['loadCachedInventory']>
-): ReturnType<Port['plugins']['loadCachedInventory']> =>
-  codexProviderHostPort().plugins.loadCachedInventory(...args);
+export const loadCachedInventory = (): ReturnType<
+  Port['plugins']['loadCachedInventory']
+> => codexProviderHostPort().plugins.loadCachedInventory();
 export const matchInvocationEntry = <T extends InvocationTokenInventoryEntry>(
   token: string,
   entries: readonly T[],
@@ -1092,6 +1121,7 @@ export const markOrgGatewayCredentialRejected = (
     expectedAccountId,
   );
 
+// Delegation bridge helpers
 export const createCodexDelegateTools = (options: {
   readonly delegation?: DelegationParent;
   readonly appTools?: DelegateCanopyTools;

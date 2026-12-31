@@ -48,12 +48,32 @@ import {
   LOCAL_DESKTOP_AUTHORITY_ID,
 } from './desktop-runtime-identity';
 
+/** The stores behind `core.config.*`, one per served namespace; tests inject them. */
 export interface CoreConfigHost {
   readGit(): Promise<ConfigGitValue>;
   readPreferences(): Promise<PreferencesData>;
+  /**
+   * Whether the last preferences read served defaults or a recovered copy
+   * because the stored file could not be read. Checked after a read, which is
+   * what records the failure.
+   */
   preferencesLoadFailed(): Promise<boolean>;
+  /**
+   * Whether Electron main holds queued preference saves in its outbox that
+   * have not yet drained to the daemon. While true, preference-backed reads
+   * stay on main's effective outbox overlay.
+   */
   hasPendingPreferenceOutbox(): Promise<boolean>;
+  /**
+   * Whether the daemon owns the preferences document (and therefore its
+   * authoritative loadError and recovery latch).
+   */
   isPreferencesDaemonOwned(): Promise<boolean>;
+  /**
+   * The window's preferences save. `precondition` runs inside its commit with
+   * the stored preferences, projected as reads see them, and throws to refuse
+   * the patch before anything is written.
+   */
   savePreferences(
     patch: Partial<PreferencesData>,
     precondition: (latest: PreferencesData) => void,
@@ -61,6 +81,7 @@ export interface CoreConfigHost {
     PreferencesData & { __managedDelegationRevocationIncomplete?: boolean }
   >;
   readAppAdvisorSettings(): Promise<ConfigAppAdvisorValue>;
+  /** Saves under the settings lock; `precondition` or `expectedRevision` guards it. */
   saveAppAdvisorSettings(
     patch: Partial<ConfigAppAdvisorValue>,
     precondition: (current: ConfigAppAdvisorValue) => void,
@@ -69,6 +90,7 @@ export interface CoreConfigHost {
   ): Promise<ConfigAppAdvisorValue>;
 }
 
+/** The `git` namespace over Electron main's preferences and the GitHub CLI login. */
 export function projectGitPreferences(
   preferences: PreferencesData,
   githubUsername: () => Promise<string | null>,
@@ -96,6 +118,8 @@ const desktopConfigHost: CoreConfigHost = {
   },
   readPreferences: async () =>
     (await import('../lib/preferences-store')).readPreferencesFile(),
+  // The load error clears once the app shell acknowledges it; a failed
+  // recovery stays latched until restart and reads still serve defaults.
   preferencesLoadFailed: async () => {
     const store = await import('../lib/preferences-store');
     return (
@@ -154,6 +178,7 @@ const desktopConfigHost: CoreConfigHost = {
       }
       throw error;
     });
+    // Both windows hear it, as after the settings modal's save.
     for (const window of BrowserWindow.getAllWindows())
       sendToWindow(window, IPC_CHANNELS.appAdvisorSettingsChanged, saved);
     return appAdvisorValue(saved);
@@ -182,6 +207,7 @@ const ownedElsewhere = (error: StorageRowOwnerError): CanopyOperationError =>
 
 type ConfigValue = ConfigGetResult['value'];
 
+/** A model the Settings row offers, by id or alias; refused otherwise. */
 function offeredModel(model: string, setting: string): string {
   const facts = preferencesNormalizationEnvironment();
   const resolved = facts.resolveModelAlias(model);
@@ -192,6 +218,7 @@ function offeredModel(model: string, setting: string): string {
   return resolved;
 }
 
+/** The preferences a patch writes, checked as Settings checks them. */
 function preferencePatch(
   params: Exclude<ConfigUpdateParams, { namespace: 'appAdvisor' }>,
   current: PreferencesData,
@@ -251,6 +278,7 @@ function preferencePatch(
               : `${modelForLevel} supports these thinking levels: ${supported.join(', ')}.`,
           );
       } else if (model !== undefined) {
+        // As the Memory model row does on a model change.
         thinkingLevel = thinkingLevelForChosenModel(
           model,
           current.localMemoryThinkingLevel,
@@ -279,6 +307,8 @@ function preferencePatch(
       const { patch } = params;
       if (patch.roleDetail !== undefined && patch.role === undefined)
         throw invalid('Set roleDetail together with the role it describes.');
+      // The detail belongs to `other` only, as in Settings and onboarding:
+      // another role clears it; an omitted detail keeps the stored text.
       const detail: Partial<PreferencesData> =
         patch.role === undefined
           ? {}
@@ -318,6 +348,7 @@ function preferencePatch(
   }
 }
 
+/** Thrown inside a commit when the stored namespace no longer has the read revision. */
 class StaleNamespaceError extends Error {}
 
 type ConfigDocument = ConfigGetResult;
@@ -349,11 +380,25 @@ async function readNamespace(
   return readConfigNamespaceDocument(host, params);
 }
 
+/**
+ * Namespaces whose runtime projection depends on Electron main's live model
+ * registry (Ollama, Cursor, gateway models, sign-in state). While
+ * `core.config.update` still compares `expectedRevision` in Electron main
+ * against main's live projection, reading these from the pin-based daemon can
+ * produce a `core.config.revisionConflict` mismatch. Keep them in process until
+ * writes and live model-registry facts move to the daemon.
+ */
 const MAIN_LIVE_MODEL_NAMESPACES: ReadonlySet<string> = new Set([
   'agent',
   'memory',
 ]);
 
+/**
+ * The local App Advisor settings actions (`advisor-settings-actions-host.ts`):
+ * the local desktop user acting through an agent action, with no Remote
+ * Control bridge. Other agent-action hosts share this shape, so routes gate on
+ * the namespace too.
+ */
 function isLocalAgentActionCaller(caller: CanopyCallerDescriptor): boolean {
   return (
     caller.principalId === 'local-desktop-user' &&
@@ -364,6 +409,7 @@ function isLocalAgentActionCaller(caller: CanopyCallerDescriptor): boolean {
   );
 }
 
+/** Main's own preferences reader, under `clientInstanceId`. */
 function isMainPreferencesCaller(
   caller: CanopyCallerDescriptor,
   clientInstanceId: string,
@@ -377,6 +423,12 @@ function isMainPreferencesCaller(
   );
 }
 
+/**
+ * The `ipc/preferences.ts` read-only namespace caller, main's own window and
+ * relay callers, and local agent-action reads of a namespace whose updates
+ * commit in the daemon, so the read revision and the update's
+ * `expectedRevision` come from one authority.
+ */
 function isRoutableConfigCaller(
   caller: CanopyCallerDescriptor | undefined,
   namespace: string,
@@ -392,6 +444,13 @@ function isRoutableConfigCaller(
   return isFailClosedConfigCaller(caller);
 }
 
+/**
+ * A caller only this computer's own windows reach (CAN-9913 PR 7.11n): their
+ * window IPC and relay callers, and main's preferences reads for a window
+ * that is not a Remote Control bridge. Its read fails closed on an outage.
+ * Local agent-action callers (`interfaceKind: 'mcp'`) are never matched here;
+ * they keep the in-process outage fallback (CAN-9905).
+ */
 function isFailClosedConfigCaller(
   caller: CanopyCallerDescriptor | undefined,
 ): boolean {
@@ -454,6 +513,20 @@ async function updateNamespace(
   }
 }
 
+/**
+ * Whether a `core.config.update` call can run directly in the daemon:
+ * - `appAdvisor` writes `app-advisor/settings.json` under Electron main's lock;
+ * - `agent` and `memory` values carry model and thinking-level fields that
+ *   Electron main normalizes with its live model registry (Ollama discovery,
+ *   feature-flagged models, per-model levels). The daemon's static pins can
+ *   project them differently, so even an update that leaves those fields
+ *   alone could meet a revision the daemon never matches. Both namespaces,
+ *   with `agent.managedDelegationMode`'s live delegate revocation, stay here
+ *   until the daemon discovers models itself (CAN-6995).
+ * `ledger`, `profile`, `navigation` and `accountProxy` updates go directly to
+ * `core.config.update` on the daemon for every caller main admits, and fail
+ * closed on an outage (CAN-9913 L7 S5).
+ */
 export function isDaemonRoutableConfigUpdate(
   params: ConfigUpdateParams,
 ): boolean {
@@ -472,9 +545,17 @@ function isDaemonRoutableConfigNamespace(namespace: string): boolean {
   }
 }
 
+/** How long a daemon update waits for Electron main's preferences cache to apply it. */
 const DAEMON_UPDATE_CATCH_UP_ATTEMPTS = 40;
 const DAEMON_UPDATE_CATCH_UP_INTERVAL_MS = 25;
 
+/**
+ * Waits, bounded, until this process no longer reads the namespace at the
+ * revision the caller read, normally because it reads the one the daemon
+ * committed. Electron main applies the daemon's commit from its
+ * `core.config.committed` event, so without this a `core.config.get` served
+ * in process right after the update could still read the previous revision.
+ */
 async function awaitLocalCatchUp(
   host: CoreConfigHost,
   committed: ConfigDocument,
@@ -485,12 +566,15 @@ async function awaitLocalCatchUp(
       const local = await readNamespace(host, {
         namespace: committed.namespace,
       });
+      // Caught up, or moved past the revision the caller read (a later
+      // commit landed first): either way the previous value is gone.
       if (
         local.revision === committed.revision ||
         local.revision !== readRevision
       )
         return;
     } catch {
+      // The update's own answer stands; the local read is best effort.
       return;
     }
     await new Promise((resolve) =>
@@ -499,6 +583,7 @@ async function awaitLocalCatchUp(
   }
 }
 
+/** Sends one update to the daemon, or answers it with `inProcess`. */
 export type DaemonConfigUpdate = (
   params: ConfigUpdateParams,
   context: CanopyHandlerContext,
@@ -506,7 +591,13 @@ export type DaemonConfigUpdate = (
 ) => Promise<ConfigDocument>;
 
 export interface CoreConfigAdapterOptions {
+  /**
+   * The daemon route for eligible updates; `null` keeps every update in
+   * process. Defaults to the daemon route, or to `null` when a test replaces
+   * stores.
+   */
   readonly daemonRoute?: DaemonConfigUpdate | null;
+  /** Whether routable local desktop reads go to the core daemon. */
   readonly routeToDaemon?: boolean;
 }
 
@@ -516,13 +607,30 @@ const updateInDaemon: DaemonConfigUpdate = (params, context, inProcess) =>
       updateConfigNamespaceInDaemon(params, context, inProcess),
   );
 
+/**
+ * `core.config.get` and `core.config.update` on the desktop dispatcher, global
+ * scope only: the read-only `git` namespace (CAN-5992), the read-only
+ * `onboardingTips` and `suggestions` namespaces (CAN-7434), and the writable
+ * namespaces (CAN-6004). On macOS, Linux, and Windows, routable local desktop
+ * reads go to the core daemon via `daemon-config-read-route.ts` unless a test
+ * injects `overrides` or the namespace depends on main's live model registry
+ * (`agent`, `memory`); local agent-action reads (App Advisor) route only for
+ * the namespaces whose updates commit in the daemon. An update names the revision it read and is checked
+ * against the stored settings inside the commit that writes them. Eligible
+ * preference updates from every caller main admits route to
+ * `core.config.update` on the core daemon (macOS, Linux, and Windows when main
+ * is the daemon's proven peer) unless a test injects `overrides`.
+ */
 export function createCoreConfigAdapter(
   overrides: Partial<CoreConfigHost> = {},
   options: CoreConfigAdapterOptions = {},
 ): DesktopDomainAdapter {
+  // A test replaces the stores it exercises; the rest stay the desktop's.
   const host: CoreConfigHost = { ...desktopConfigHost, ...overrides };
   const routeToDaemon =
     options.routeToDaemon ?? Object.keys(overrides).length === 0;
+  // Stores a test replaced are not the daemon's, so their updates stay here
+  // unless the test injects a route of its own.
   const daemonRoute =
     options.daemonRoute === undefined
       ? Object.keys(overrides).length === 0
@@ -550,6 +658,13 @@ export function createCoreConfigAdapter(
         ) {
           return inProcess();
         }
+        // While main owns preferences, main holds the load-error / recovery
+        // latch; keep onboardingTips/suggestions in process if latched so
+        // dismissed items never reappear from a recovered file. Under
+        // daemon-owned preferences, the daemon enforces loadError and recovery
+        // latching on `core.config.get`, whereas main's
+        // `arePreferencesUnconfirmed()` starts true on cold start before
+        // `readPreferencesFile()` runs.
         if (
           isConfigReadOnlyPreferenceNamespace(params.namespace) &&
           !(await host.isPreferencesDaemonOwned()) &&
@@ -557,6 +672,10 @@ export function createCoreConfigAdapter(
         ) {
           return inProcess();
         }
+        // When main holds queued preference saves in its outbox (for example
+        // while daemon writes are deferred during activation), keep
+        // preference-backed reads on main's outbox overlay so queued changes
+        // never disappear until they drain.
         if (
           params.namespace !== 'appAdvisor' &&
           (await host.hasPendingPreferenceOutbox())
@@ -582,6 +701,10 @@ export function createCoreConfigAdapter(
           );
         if (daemonRoute === null || !isDaemonRoutableConfigUpdate(params))
           return inProcess();
+        // Window IPC and local agent-action callers take this route as their
+        // own; relay surfaces take it too (Ruling 15:41 Q3).
+        // DEBT(CAN-9913 R1): interim main-forward on proven-peer session; remove when caller binds its own daemon identity
+        // (Remote Control bridge, wire and main callers main already admits).
         return (async (): Promise<ConfigDocument> => {
           let servedInProcess = false;
           const committed = await daemonRoute(params, context, () => {

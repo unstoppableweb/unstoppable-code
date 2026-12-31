@@ -131,6 +131,10 @@ async function terminateTrackedProcessGroups(
 }
 
 function handleMessage(source: ExecutionHostProcess, message: unknown): void {
+  // Execution hosts emit the posted payload directly. Test doubles and some
+  // MessageEvent-shaped adapters wrap it in `{ data }`. Check the protocol
+  // object first because an output response itself intentionally has a `data`
+  // field; blindly unwrapping that field drops every live stdout/stderr event.
   const payload = isResponse(message)
     ? message
     : isRecord(message) && 'data' in message
@@ -295,7 +299,9 @@ export async function shutdownPipelineProcessHost(): Promise<void> {
   }
   try {
     post(child, { type: 'shutdown' });
-  } catch {}
+  } catch {
+    // The exit path below rejects pending runs and completes cleanup.
+  }
   const exit =
     exitState?.child === child ? exitState.promise : Promise.resolve();
   let gracefulTimer: NodeJS.Timeout | undefined;
@@ -311,7 +317,9 @@ export async function shutdownPipelineProcessHost(): Promise<void> {
 
   try {
     child.kill();
-  } catch {}
+  } catch {
+    // Best-effort bounded shutdown.
+  }
   let cleanupTimer: NodeJS.Timeout | undefined;
   await Promise.race([
     exit,

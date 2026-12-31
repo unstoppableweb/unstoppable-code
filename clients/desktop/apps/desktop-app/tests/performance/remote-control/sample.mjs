@@ -1,3 +1,15 @@
+/**
+ * One sample of the Remote Control workload (CAN-7754): a fresh process with
+ * a host, a controller and the controller's window, each on its own thread,
+ * joined by an in-memory relay pair. Runs one unmeasured warm-up pass of the
+ * scenario, then the measured pass, and prints the result as one JSON line.
+ *
+ * The runner starts it under Electron's own Node (`ELECTRON_RUN_AS_NODE=1`)
+ * so zlib, V8 and BoringSSL are the ones the app ships; see `workload.mjs`.
+ *
+ * Usage: sample.mjs <json config>
+ *   { computerBundle, scenario, seed, warmupScale, drainTimeoutMs }
+ */
 import { MessageChannel, Worker } from 'node:worker_threads';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +19,7 @@ export const SAMPLE_RESULT_PREFIX = 'REMOTE-CONTROL-SAMPLE ';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
+/** A worker with request/reply over its parent port. */
 function startWorker(file, workerData) {
   const worker = new Worker(file, { workerData });
   let nextId = 1;
@@ -23,6 +36,8 @@ function startWorker(file, workerData) {
     });
   });
   failure.catch(() => undefined);
+  // The handshake runs after `attach` replies, so its failure has its own
+  // message; the sample fails with that error instead of a timeout.
   const connected = Promise.race([
     new Promise((resolve, reject) => {
       worker.once('connected', resolve);
@@ -82,6 +97,7 @@ function withTimeout(promise, ms, label) {
   ]).finally(() => clearTimeout(timer));
 }
 
+/** Waits until the window has every push the host sent, or the timeout. */
 async function drain(windowWorker, { pushes, results, echoes }, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -105,6 +121,7 @@ async function pass(computers, windowWorker, scenario, scale, drainTimeoutMs) {
     controller.call('run', { scale }),
   ]);
   const { probesSent } = await controller.call('stop-probes');
+  // A push the session refused never arrives, so the sample is not valid.
   if (hostRan.rejected > 0) {
     throw new Error(
       `The host's session refused ${String(hostRan.rejected)} of ${String(hostRan.sent + hostRan.rejected)} pushes.`,
@@ -114,6 +131,7 @@ async function pass(computers, windowWorker, scenario, scale, drainTimeoutMs) {
     scenario.pages === undefined
       ? 0
       : Math.max(1, Math.round(scenario.pages * scale));
+  // A pass that sent nothing measured nothing.
   if (hostRan.sent + expectedResults + probesSent === 0) {
     throw new Error('The pass sent no pushes, pages or probes.');
   }

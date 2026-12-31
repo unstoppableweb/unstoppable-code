@@ -1,3 +1,29 @@
+// Chat tab transcript residency: a tab's transcript stays in renderer memory
+// only while a view shows it, plus a small recently-shown allowance per
+// worktree. Hidden tabs beyond that drop back to the shape main sends for a
+// hidden tab at hydration (`messages: []`, `transcriptLoaded: false`, no
+// window), so `ChatContent` reloads them through `loadChatTranscriptPage` on
+// open exactly as it does after a worktree reload.
+//
+// Design (see the slice report):
+// - Visible = this renderer's chat interest (`focused` and `warm` refs,
+//   `lib/chat-interest`: the panel layouts' visible chat panels, aux windows,
+//   App Advisor and the Pipeline Assistant), the scope's `activeTabId`, and
+//   every mounted `ChatContent` (`retainChatTranscriptView`).
+// - Pinned by state = anything that would make a reload unsafe or lose live
+//   presentation: a live or pending turn, optimistic sends, queue dispatch or
+//   queue rows, queued-message editing, pending questions, approvals and plan
+//   exits, unread replies, hook placeholders, setup queueing, stale catch-up
+//   reads and provisional creation. See `isChatTranscriptPinnedByState`.
+// - Of the remaining resident hidden tabs (`messages.length > 0`), the
+//   `CHAT_TRANSCRIPT_HIDDEN_TAB_ALLOWANCE` most recently shown are kept; the
+//   rest are evicted.
+// - Sweeps run for the selected worktree only, throttled after a change to
+//   its chat state, the pending records or the chat interest (tab switches
+//   and eligibility changes such as a turn completing).
+// - Eviction never writes main, never changes revisioned sync ownership, the
+//   queue, settings or metadata, and adds no persisted field.
+
 import { loadedSubagentSummary } from '@canopy/agent-transcript/lib/subagent-tree/native-inputs';
 import {
   collectWorkflowRunLocations,
@@ -13,25 +39,35 @@ import { tryChatStoreApi } from './store-ref';
 import type { ChatState } from './state';
 import type { ChatTab, WorktreeChatState } from './types';
 
+/** The Subagents picker summary an evicted tab keeps. */
 export type EvictedSubagentRoot = NonNullable<ChatTab['evictedSubagentRoot']>;
 
+/** Recently shown hidden tabs per worktree that keep their transcript. */
 export const CHAT_TRANSCRIPT_HIDDEN_TAB_ALLOWANCE = 4;
 
+/** Delay between a residency-relevant change and the sweep it schedules. */
 export const CHAT_TRANSCRIPT_RESIDENCY_SWEEP_DELAY_MS = 500;
 
+/** One chat a view shows. */
 export type ChatTranscriptViewRef = ChatInterestChatRef;
 
+/** The chat interest fields residency reads (`lib/chat-interest`). */
 export interface ChatTranscriptResidencyInterest {
   readonly focused: readonly ChatInterestChatRef[];
   readonly warm: readonly ChatInterestChatRef[];
 }
 
+/** Host ports, so the policy has no store-of-stores or IPC imports. */
 export interface ChatTranscriptResidencyHost {
+  /** This renderer's chat interest, or `null` before tracking starts. */
   currentInterest(): ChatTranscriptResidencyInterest | null;
+  /** Called whenever the chat interest changes. Returns an unsubscribe. */
   subscribeInterest(listener: () => void): () => void;
+  /** Wall-clock milliseconds; injectable for tests. */
   now(): number;
 }
 
+/** The chat state a residency decision reads. */
 export type ChatTranscriptResidencyState = Pick<
   ChatState,
   | 'selectedWorktree'
@@ -190,6 +226,10 @@ function scheduleSweep(): void {
   if (isUnrefableTimeout(pendingSweepTimer)) pendingSweepTimer.unref();
 }
 
+/**
+ * Mark `ref` as shown by a mounted view until the returned release runs.
+ * Reference counted: two views of one chat keep it until both release.
+ */
 export function retainChatTranscriptView(
   ref: ChatTranscriptViewRef,
 ): () => void {
@@ -207,12 +247,17 @@ export function retainChatTranscriptView(
   };
 }
 
+/** Whether a mounted view currently retains `ref`. */
 export function isChatTranscriptViewRetained(
   ref: ChatTranscriptViewRef,
 ): boolean {
   return (retainedViews.get(viewKey(ref)) ?? 0) > 0;
 }
 
+/**
+ * Whether `tab`'s own state, or a pending record for it, forbids evicting its
+ * transcript.
+ */
 export function isChatTranscriptPinnedByState(
   state: ChatTranscriptResidencyState,
   scopeKey: string,
@@ -272,6 +317,15 @@ export function isChatTranscriptPinnedByState(
   );
 }
 
+/**
+ * What the Subagents picker lists a tab by: its loaded rows, plus, while the
+ * tab is unloaded, the summary an eviction kept. The two cover disjoint rows,
+ * so counts add and workflow runs union.
+ */
+/**
+ * A chat's own delegate cards' newest runs, with what an eviction of this
+ * still-unloaded tab kept (CAN-7133).
+ */
 export function ownDelegationRunsOf(
   tab: ChatTab,
 ): Readonly<Record<string, number>> {
@@ -323,6 +377,10 @@ export function subagentRootSummary(
   };
 }
 
+/**
+ * The evicted projection of one tab: main's hidden-tab shape. Keeps every
+ * other field.
+ */
 export function evictChatTabTranscript(tab: ChatTab): ChatTab {
   const evicted: ChatTab = {
     ...tab,
@@ -337,6 +395,8 @@ export function evictChatTabTranscript(tab: ChatTab): ChatTab {
     delete evicted.currentTodos;
     delete evicted.currentTaskTodos;
   }
+  // Keep what the Subagents picker lists this root by, including what an
+  // earlier eviction of this still-unloaded tab kept.
   delete evicted.evictedSubagentRoot;
   const summary = subagentRootSummary(tab);
   const ownDelegationRuns = ownDelegationRunsOf(tab);
@@ -354,6 +414,9 @@ export function evictChatTabTranscript(tab: ChatTab): ChatTab {
   return evicted;
 }
 
+/**
+ * Run one sweep of the selected worktree now. Returns the evicted chat ids.
+ */
 export function sweepChatTranscriptResidency(
   host?: ChatTranscriptResidencyHost,
 ): string[] {
@@ -463,9 +526,15 @@ export function sweepChatTranscriptResidency(
   return evictedIds;
 }
 
+/**
+ * Start sweeping on residency-relevant changes. Reference counted per host
+ * caller; returns a disposer.
+ */
 export function startChatTranscriptResidency(
   host: ChatTranscriptResidencyHost,
 ): () => void {
+  // A view mounted without the assembled chat store (tests, isolated
+  // surfaces) has no transcripts to bound.
   const api = tryChatStoreApi();
   if (!api) return (): void => undefined;
   runningReferences += 1;

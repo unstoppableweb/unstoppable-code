@@ -9,10 +9,23 @@ import type {
   BotUpdateUndo,
 } from '@canopy/protocol/canopy-core';
 
+/**
+ * CAN-9953: how the person takes back a Bot change that applied without a
+ * card. The proposal store keeps what the change replaced, in its own
+ * owner-only file; that text never reaches the card, the agent or a log.
+ * Undo restores it only while nothing else changed the same fields.
+ */
 export const BOT_CHANGE_UNDO_FILE = 'bot-change-undo.json';
+/** Undo is offered this long after the change applied. */
 export const BOT_CHANGE_UNDO_MS = 24 * 60 * 60 * 1000;
+/** Changes that can be undone at once, newest kept. */
 export const BOT_CHANGE_UNDO_MAX = 50;
+/**
+ * Undone routine changes remembered, newest kept. No proposal record ends
+ * with them, and without its mark a line would say "Applied" again.
+ */
 const ROUTINE_UNDONE_MARKS_MAX = 500;
+/** Characters of replaced content kept, so long instructions stay bounded. */
 export const BOT_CHANGE_UNDO_MAX_CHARS = 2_000_000;
 
 const UNDO_FIELDS = [
@@ -27,7 +40,9 @@ function same(left: unknown, right: unknown): boolean {
   return stableStringify(left) === stableStringify(right);
 }
 
+/** What an update replaced; null when it left the Bot as it was. */
 export function botUpdateUndo(change: {
+  /** The fields the change set; their values come from the two records. */
   patch: BotUndoFields;
   before: BotRecord;
   after: BotRecord;
@@ -56,6 +71,12 @@ export function botUpdateUndo(change: {
     : { kind: 'update', before, after: pick(change.after), pinned, unpinned };
 }
 
+/**
+ * Whether the person may take back what a proposal saved: a change nobody
+ * was asked about (CAN-9953), or the saved part of one they then answered
+ * Not now or let lapse (CAN-9969). Never while it waits: Apply would replay
+ * the part that was undone as if it were still saved.
+ */
 export function botProposalOffersUndo(
   record: Pick<BotProposalRecord, 'state' | 'acceptedBy' | 'saved'>,
 ): boolean {
@@ -64,6 +85,7 @@ export function botProposalOffersUndo(
     : record.state !== 'open' && (record.saved?.length ?? 0) > 0;
 }
 
+/** One undo for an update saved in two tries: the first old values count. */
 export function mergeBotUndo(
   first: BotChangeUndo | null | undefined,
   next: BotChangeUndo,
@@ -77,6 +99,13 @@ export function mergeBotUndo(
     : next;
 }
 
+/**
+ * What undoing an update writes over the Bot as it is now: the whole pins
+ * list and the fields, each null when there is nothing left to restore.
+ * `changed` when a field holds neither what the change saved nor what undo
+ * restores: someone edited it since, and undo would lose that. A project is
+ * only ever pinned or not, so other pins never stand in the way.
+ */
 export function planBotUndo(
   undo: BotUpdateUndo,
   bot: BotRecord,
@@ -97,6 +126,11 @@ export function planBotUndo(
   };
 }
 
+/**
+ * Whether a newer change that can still be undone touched the same fields.
+ * The older one then waits for it: undone first, it could find its own old
+ * value and look finished, and undoing the newer one would bring it back.
+ */
 export function newerBotChangeOverlaps(
   entries: readonly BotChangeUndoEntry[],
   entry: BotChangeUndoEntry,
@@ -122,6 +156,10 @@ export function newerBotChangeOverlaps(
     );
 }
 
+/**
+ * The entries still worth keeping, newest last: those `keeps` allows, and of
+ * the changes that can be undone only a day's and within the limits.
+ */
 function liveEntries<T extends { appliedAt: string; undo: object | null }>(
   entries: readonly T[],
   keeps: (entry: T) => boolean,
@@ -143,6 +181,7 @@ function liveEntries<T extends { appliedAt: string; undo: object | null }>(
     .reverse();
 }
 
+/** Bot changes: an undone mark lives as long as its proposal's record. */
 export function liveBotUndoEntries(
   entries: readonly BotChangeUndoEntry[],
   proposalIds: ReadonlySet<string>,
@@ -155,10 +194,12 @@ export function liveBotUndoEntries(
   );
 }
 
+/** Routine changes, counted apart from Bot changes. */
 export function liveRoutineUndoEntries(
   entries: readonly BotRoutineUndoEntry[],
   now: Date,
 ): BotRoutineUndoEntry[] {
+  // Asked newest first.
   let marks = 0;
   const keeps = ({ undo }: BotRoutineUndoEntry): boolean => {
     if (undo === null) marks += 1;

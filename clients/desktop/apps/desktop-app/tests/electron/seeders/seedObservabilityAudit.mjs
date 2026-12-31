@@ -2,6 +2,44 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isoDay, writeJson, writeJsonl } from './fsHelpers.mjs';
 
+/**
+ * Seed the agent-observability audit trail. Factored out of the inline
+ * `seedObservabilityData` helper in
+ * `apps/desktop-app/tests/electron/observability.spec.mjs`.
+ *
+ * On-disk paths (`apps/desktop-app/src/main/lib/paths.ts`):
+ *   - `agent-observability/audit/<day>.jsonl`  (one `AgentAuditEntry` per line)
+ *   - `agent-observability/snapshot.json`      (optional read-cache snapshot)
+ *   - `agent-observability/transcripts/<day>/<key>.jsonl` (per-entry sidecars
+ *     for entries with `hasTranscript: true`)
+ *
+ * The service buckets audit entries by `entry.startedAt`'s UTC ISO day prefix.
+ * `<day>` defaults to the latest entry's `startedAt` day. The transcript
+ * sidecar storage key is derived exactly as the service does:
+ * `sha256(eventType\nstartedAt\nid).slice(0,12)` joined with sanitized
+ * `eventType` + `startedAt` segments (mirrors the spec helper).
+ *
+ * `AgentAuditEntry` shape lives in
+ * `packages/execution-engine/src/types/observability.ts`.
+ *
+ * @param {object} options
+ * @param {string} options.userDataDir absolute CANOPY_DATA_DIR
+ * @param {import('@canopy/execution-engine/types/observability').AgentAuditEntry[]} options.entries
+ * @param {string} [options.day] override the `YYYY-MM-DD` bucket filename
+ * @param {boolean | object} [options.snapshot] write `snapshot.json`. `true`
+ *   (the default) writes a minimal snapshot embedding `entries` as
+ *   `recentEntries`; pass a full snapshot object to control it, or `false` to
+ *   skip. Mirrors the snapshot the spec writes.
+ * @param {Record<string, unknown[]>} [options.transcripts] map of entry id →
+ *   transcript lines. Entries listed here are written as JSONL sidecars under
+ *   the transcripts dir; the entry should also carry `hasTranscript: true`.
+ * @returns {{
+ *   auditFilePath: string,
+ *   day: string,
+ *   snapshotFilePath?: string,
+ *   transcriptFilePaths: Record<string, string>,
+ * }}
+ */
 export function seedObservabilityAudit(options) {
   const {
     userDataDir,
@@ -41,6 +79,7 @@ export function seedObservabilityAudit(options) {
     writeJson(snapshotFilePath, snapshotValue);
   }
 
+  /** @type {Record<string, string>} */
   const transcriptFilePaths = {};
   for (const entry of entries) {
     const lines = transcripts[entry.id];

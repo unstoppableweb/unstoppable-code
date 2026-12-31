@@ -1,4 +1,4 @@
-import { isWatchDelegatesCompatibilityName } from '@canopy/core-runtime/node/chat/delegation/watch-delegates-tombstone';
+import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
 import {
   artifactRepublishRuntimeFields,
   buildSessionKey,
@@ -76,6 +76,12 @@ import { getCopilotWorkerRuntime } from './copilot-worker-runtime';
 import { buildCopilotMcpServers } from './mcp-servers';
 import { CursorEventBuffer } from '@canopy/desktop-shared/node/agent/cursor-event-buffer';
 
+/**
+ * Fingerprint of the user's home-folder skills and commands the last Copilot
+ * turn saw. A changed set rebuilds the slash-menu inventory, so a skill added
+ * to a home folder appears in the menu after the next message rather than
+ * the next app start. Copilot reads the same roots a Cursor chat does.
+ */
 let lastInheritedFingerprint: string | undefined;
 
 function hasToolKey<T extends object>(
@@ -85,7 +91,9 @@ function hasToolKey<T extends object>(
   return Object.prototype.hasOwnProperty.call(registry, key);
 }
 
+// An SDK setup timeout can leave its readiness callback finishing after the next turn starts.
 const noticeHistoryLock = new KeyedAsyncLock();
+// A previously announced outage ended, but the transcript never confirmed its recovery.
 const unconfirmedRecovery = 'recovery-not-delivered';
 type PendingNoticeHistory = {
   snapshot: {
@@ -96,6 +104,7 @@ type PendingNoticeHistory = {
   historyReadable: boolean;
   liveMcpStatus: boolean;
 };
+// Keep unsaved receipts across provider replacement during a storage outage.
 const pendingNoticeHistory = new Map<string, PendingNoticeHistory>();
 
 function noticeDigest(value: string): string {
@@ -163,6 +172,8 @@ function readCapabilityDigests(
     throw new Error(
       'This Copilot conversation has invalid capability metadata. Start a new chat.',
     );
+  // Interactive version-1 bindings can be upgraded after complete native verification.
+  // Unlike unattended execution, an interactive turn explicitly permits capability changes.
   if (!('version' in binding) || binding.version === 1)
     return { host: host?.digest };
   if (
@@ -178,23 +189,27 @@ function readCapabilityDigests(
   return { host: host.digest, native: binding.nativeToolSnapshot.digest };
 }
 
+/** "Linear and Slack", "Linear, Slack, and Gmail": names in a notice. */
 function listNames(names: readonly string[]): string {
   if (names.length <= 1) return names[0] ?? '';
   if (names.length === 2) return `${names[0]} and ${names[1]}`;
   return `${names.slice(0, -1).join(', ')}, and ${names[names.length - 1]}`;
 }
 
+/** Copilot's reply to its user-input question: one string for the answer. */
 export function copilotUserInputAnswer(answer: McpQuestionAnswer | undefined): {
   answer: string;
   wasFreeform: boolean;
 } {
   const selected = answer?.selectedOptions ?? [];
+  // A picked option keeps the text typed beside it (REG-3133).
   return {
     answer: [...selected, answer?.freeformText].filter(Boolean).join(', '),
     wasFreeform: selected.length === 0 && !!answer?.freeformText,
   };
 }
 
+/** SDK-backed desktop provider; canonical transcript ownership remains in chat state. */
 export class CopilotProvider implements AgentProvider {
   createSession(
     opts: AgentSessionOptions,
@@ -330,11 +345,7 @@ export class CopilotProvider implements AgentProvider {
       inheritedCapabilityOverlay = undefined;
       const turnModel = model;
       const rawModel = getRawCopilotModelId(turnModel ?? '');
-      if (opts.aiCreditsRouting?.active)
-        throw new Error(
-          "This chat is set to AI Credits, and Copilot can't use them. Turn AI Credits off for this chat or choose another model, then send again.",
-        );
-      if (!rawModel)
+      if (!rawModel || opts.aiCreditsRouting?.active)
         throw new Error(
           'Choose a GitHub Copilot model to use Copilot account billing.',
         );
@@ -357,7 +368,6 @@ export class CopilotProvider implements AgentProvider {
       const turnEmit = (event: Record<string, unknown>): void | Promise<void> =>
         emit(event, userMessageId);
       let turnFailed = false;
-      let promptFailure: unknown;
       try {
         const availableModel =
           await host.connection.assertCopilotModelAvailable(
@@ -403,7 +413,9 @@ export class CopilotProvider implements AgentProvider {
           kind: string,
           text: string,
         ): Promise<boolean> => {
+          // A retry can reuse the turn id with different notices.
           const messageId = await notice(`${kind}:${noticeDigest(text)}`, text);
+          // The event router can log a failed transcript write and still drain.
           try {
             const committed = await host.workspace.hasTranscriptMessage(
               lifecycleScope,
@@ -452,6 +464,7 @@ export class CopilotProvider implements AgentProvider {
           }
         }
 
+        // A chat can deliver notices before the SDK creates or verifies its session.
         const noticeFile = join(
           profile,
           `notices-${noticeDigest(JSON.stringify(runtime.account))}.json`,
@@ -465,6 +478,8 @@ export class CopilotProvider implements AgentProvider {
           historyReadable = false;
           liveMcpStatus = false;
         }
+        // Earlier saves can fail after their turn ends. Read their result in
+        // queue order before deciding whether this turn needs to retry.
         const needsRetry = await noticeHistoryLock.run(
           noticeFile,
           async () => {
@@ -509,6 +524,8 @@ export class CopilotProvider implements AgentProvider {
           abort.signal,
         );
         abort.signal.throwIfAborted();
+        // Admit only current turns. Once a notice is delivered, keep its
+        // confirmation and save ahead of the replacement provider's read.
         const withNoticeHistory = <T>(action: () => Promise<T>): Promise<T> =>
           noticeHistoryLock.run(
             noticeFile,
@@ -556,6 +573,7 @@ export class CopilotProvider implements AgentProvider {
           }
           pendingNoticeHistory.delete(noticeFile);
           pendingNoticeHistory.set(noticeFile, pending);
+          // Bound retained chat state during a prolonged filesystem outage.
           if (pendingNoticeHistory.size > 128) {
             const oldest = pendingNoticeHistory.keys().next();
             if (!oldest.done) pendingNoticeHistory.delete(oldest.value);
@@ -570,6 +588,7 @@ export class CopilotProvider implements AgentProvider {
             projectId: opts.projectId,
             worktreeId: opts.worktreeId,
             chatId: opts.chatId,
+            // As its route declares (CAN-10162 C4).
             chatTurn: opts.assistantMode !== 'pipeline-editor',
             provider: 'copilot',
             workspaceRoot: opts.cwd,
@@ -579,6 +598,8 @@ export class CopilotProvider implements AgentProvider {
           },
         );
         approval = currentApproval;
+        // Copilot layers Claude Code's plugins on top of the selection, so it
+        // needs the chat's opt-outs even when no default layer applies.
         const context = await host.plugins.resolveEffectiveChatPluginContext(
           opts.pluginSelections,
           opts,
@@ -586,6 +607,10 @@ export class CopilotProvider implements AgentProvider {
         );
         const preferences =
           context.preferences ?? (await host.workspace.readPreferencesFile());
+        // The user's own home-folder skills and commands, and the plugins
+        // enabled in Claude Code, read the way a Cursor chat reads them
+        // (design: 2026-10-05-cursor-inherited-capabilities). A broken home
+        // folder must not stop the chat: a failed discovery inherits nothing.
         const { inherited, inheritedPluginRefs } =
           await host.plugins.discoverHomeCapabilities({
             cwd: opts.cwd,
@@ -613,6 +638,9 @@ export class CopilotProvider implements AgentProvider {
             'copilot-inherited-capabilities',
           );
         }
+        // Plugins enabled in Claude Code join resolution as inherited refs,
+        // each read from the folder Claude Code installed, so their MCP
+        // servers keep going through the proxy and approvals.
         const hasInherited =
           inherited.skills.length > 0 ||
           inherited.commands.length > 0 ||
@@ -664,6 +692,7 @@ export class CopilotProvider implements AgentProvider {
             const text = `Some home capabilities could not be passed to delegates: ${Array.from(new Set(captured.skipped)).join(', ')}.`;
             const digest = noticeDigest(text);
             if (!loggedDelegationNotices.has(digest)) {
+              // Child inheritance diagnostics do not belong in the parent chat.
               copilotHostPort().logging.warn(
                 '[copilot-delegation-capabilities]',
                 text,
@@ -672,6 +701,9 @@ export class CopilotProvider implements AgentProvider {
             }
           }
         }
+        // Resolver warnings go to the log, as a Cursor chat's do; the notices
+        // meant for the user show once per session, since an inherited plugin
+        // that adds nothing would otherwise repeat on every turn.
         for (const warning of resolved?.warnings ?? []) {
           // eslint-disable-next-line no-console
           console.warn('[copilot-plugin-resolver]', warning);
@@ -698,6 +730,10 @@ export class CopilotProvider implements AgentProvider {
         }
         const deferredToolsAllowed = opts.deferredToolsAllowed !== false;
         const names = cursorCanopyMcpServerNames(serverMode);
+        // The app's own tool servers carry the injected tools the prompt
+        // relies on, so losing them fails the turn. Any other selected server
+        // sits out with a notice naming it, as it would in a Claude, Codex or
+        // Cursor chat, and rejoins on the next turn once it connects.
         const reportMcpReadiness = async (
           readiness: readonly CopilotMcpServerReadiness[],
           transition: string | undefined,
@@ -705,6 +741,8 @@ export class CopilotProvider implements AgentProvider {
           const unavailable = readiness.filter(
             (server) => server.status !== 'connected',
           );
+          // Checked before anything is compared or remembered, so failing
+          // closed never depends on what an earlier turn committed.
           if (
             unavailable.some(
               (server) =>
@@ -725,6 +763,8 @@ export class CopilotProvider implements AgentProvider {
             Array.from(current).some(
               ([name, status]) => previous.get(name) !== status,
             );
+          // The sat-out set is unchanged, so it explains no digest change and
+          // there is nothing new to say.
           if (!changed) {
             if (!historyReadable && !liveMcpStatus) {
               liveMcpStatus = true;
@@ -734,6 +774,8 @@ export class CopilotProvider implements AgentProvider {
               transition !== undefined && transition === explainedTransition
             );
           }
+          // A bound connection carries its display name; a managed name from
+          // the resolver shows its friendly part, never its prefix or digest.
           const label = (name: string): string => {
             const binding = resolved?.mcpServerBindings[name];
             return (
@@ -754,6 +796,8 @@ export class CopilotProvider implements AgentProvider {
           );
           for (const server of unavailable) {
             const reason = reasons.get(server.name);
+            // The log keeps the raw server id for diagnostics; only the
+            // notice uses the friendly label.
             // eslint-disable-next-line no-console
             console.warn(
               '[copilot-mcp]',
@@ -771,6 +815,8 @@ export class CopilotProvider implements AgentProvider {
           const needsSignIn = unavailable
             .filter((server) => server.status === 'needs-auth')
             .map((server) => label(server.name));
+          // Statuses with a line of their own; anything else reads as a
+          // connection the user can retry.
           const explained = new Set<string>([
             'needs-auth',
             'disabled',
@@ -824,6 +870,8 @@ export class CopilotProvider implements AgentProvider {
             !(await commitNotice('mcp-unavailable', lines.join('\n')))
           ) {
             if (recoveredServers.length && activeNoticeFile === noticeFile) {
+              // Keep these entries until delivery so a still-connected server
+              // retries its recovery and a fresh outage gets a fresh reminder.
               for (const server of recoveredServers)
                 previous.set(noticeDigest(server.name), unconfirmedRecovery);
               liveMcpStatus = true;
@@ -832,8 +880,13 @@ export class CopilotProvider implements AgentProvider {
             }
             return false;
           }
+          // Committed only once the notice is out, so an aborted turn
+          // announces again on retry.
           liveMcpStatus = true;
           previousUnavailableMcp = current;
+          // Only a server joining or leaving the sat-out set moves the bound
+          // tool set; a status change between two sat-out states, or a
+          // deselected server, does not explain a digest change.
           const joined = Array.from(current.keys()).some(
             (name) =>
               !previous.has(name) || previous.get(name) === unconfirmedRecovery,
@@ -844,6 +897,7 @@ export class CopilotProvider implements AgentProvider {
           await saveNoticeHistory();
           return explainsChange;
         };
+        // Reuse the existing full interactive MCP tool allowlist and policy.
         const toolSurface = cowork
           ? ('copilot-sdk-standalone' as const)
           : ('copilot-sdk' as const);
@@ -898,6 +952,7 @@ export class CopilotProvider implements AgentProvider {
             }
             return true;
           }
+          // A load without native provenance cannot authorize a restart.
           return !receiptRequired && checkMcp(server, tool, args, callId);
         };
         const token = randomBytes(32).toString('base64url');
@@ -907,7 +962,10 @@ export class CopilotProvider implements AgentProvider {
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
+          // A chat tab's own turns: the Bot mode gate reads them
+          // (CAN-10162 C4). The pipeline editor's assistant has no chat tab.
           chatTurn: opts.assistantMode !== 'pipeline-editor',
+          // CAN-8019: the automation turn's republish context.
           ...artifactRepublishRuntimeFields(opts),
           interfaceTools: opts.interfaceTools ?? [],
           assistantMode: opts.assistantMode,
@@ -918,6 +976,10 @@ export class CopilotProvider implements AgentProvider {
           repoId: opts.selectedRepoId,
           sdkSessionId: sessionId ?? key,
           providerType: 'copilot',
+          // RequestSecrets on the `_ui` server: interactive root chats only.
+          // Tools only: this
+          // provider has no live environment for ambient secrets
+          // (agent-secrets/ambient-env.ts).
           ...(serverMode === 'default' && opts.executionContext === undefined
             ? {
                 secretRequests: true,
@@ -1030,12 +1092,11 @@ export class CopilotProvider implements AgentProvider {
               : Promise.resolve(false);
           },
         });
-        const access = proxy.getCanopyWorktreeRouteAccess?.(key);
         const servers = buildCopilotMcpServers({
           mode: serverMode,
           mainUrl: proxy.getCanopyWorktreeMcpUrl(key),
           uiUrl: proxy.getCanopyWorktreeUiMcpUrl(key),
-          authToken: access?.mainAuthorization.replace(/^Bearer /, '') ?? token,
+          authToken: token,
           definitions: resolved?.mcpServers ?? {},
           cwd: opts.cwd,
         });
@@ -1077,22 +1138,18 @@ export class CopilotProvider implements AgentProvider {
           sessionId,
           onSessionUnavailable: recoverSession,
           signal: abort.signal,
+          // The pinned SDK accepts low through max, but not off or ultra.
           reasoningEffort:
             level === 'off' || level === 'ultra' || level === 'persistent'
               ? undefined
               : level,
           prompt: userPrompt,
           preparePrompt: async (id) => {
-            try {
-              inheritedContext = await forkContext.prompt(
-                profile,
-                id,
-                userMessageId,
-              );
-            } catch (error) {
-              promptFailure = error;
-              throw error;
-            }
+            inheritedContext = await forkContext.prompt(
+              profile,
+              id,
+              userMessageId,
+            );
             abort.signal.throwIfAborted();
             host.connection.assertCopilotConnectionGeneration(
               runtime.generation,
@@ -1103,7 +1160,6 @@ export class CopilotProvider implements AgentProvider {
           },
           onPromptAccepted: async (id) => {
             if (inheritedContext) await forkContext.delivered(profile, id);
-            forkContext.promptAccepted?.();
           },
           systemPrompt: [
             managedDelegation?.systemPromptGuidance,
@@ -1125,7 +1181,7 @@ export class CopilotProvider implements AgentProvider {
                     deferredToolsAllowed,
                   ),
             serverMode === 'default'
-              ? await host.tools.buildLocalMemoryPromptNudge(
+              ? host.tools.buildLocalMemoryPromptNudge(
                   preferences.localMemoryEnabled === true,
                   memoryPolicy.kind === 'scoped' && memoryPolicy.privateMemory,
                 )
@@ -1160,6 +1216,8 @@ export class CopilotProvider implements AgentProvider {
                 toolUseId,
               )
             ) {
+              // The SDK observer cannot backpressure native execution. Stop
+              // this turn now; the existing coordinator owns the continuation.
               abort.abort(
                 new DOMException(
                   'Copilot capabilities are reloading.',
@@ -1188,6 +1246,9 @@ export class CopilotProvider implements AgentProvider {
               previousCapabilityDigests.host &&
               previousCapabilityDigests.host !== capabilitySnapshot.digest,
             );
+            // The bound tool set shrinks or grows with the servers that
+            // connected; the MCP notice already explains that, so the generic
+            // notice is for everything else.
             const nativeChanged = Boolean(
               previousCapabilityDigests.native &&
               previousCapabilityDigests.native !== snapshot.digest,
@@ -1414,7 +1475,7 @@ export class CopilotProvider implements AgentProvider {
         };
       } catch (error) {
         turnFailed = true;
-        throw promptFailure ?? error;
+        throw error;
       } finally {
         receipts.close();
         approval?.invalidatePending?.();
@@ -1524,6 +1585,7 @@ export class CopilotProvider implements AgentProvider {
               ...lifecycleBinding,
               ...(sessionId ? { providerSessionId: sessionId } : {}),
               endedAtMs,
+              // The reducer derives the duration net of requires_action pauses.
               outcome:
                 abort.signal.aborted || result.subtype === 'cancelled'
                   ? 'cancelled'

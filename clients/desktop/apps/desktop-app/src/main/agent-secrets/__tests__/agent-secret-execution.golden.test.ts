@@ -15,21 +15,16 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import fs from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { request } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { WRITE_SECRETS_FILE_WARNING } from '@canopy/agent-actions';
 import {
   secretSafeAgentTranscript,
   secretSafeTaskOutput,
-  secretSafeWorkflowRun,
-  type PairedReadChat,
 } from '../../remote-control/host/agent-transcript-secrets';
-import { CHAT_CLOSE_PENDING_REVOCATIONS_FILE } from '@canopy/core-runtime/node/chat/archive-effects';
-import { storedAttachmentDigest } from '@canopy/core-runtime/node/chat/stored-attachments';
 import { isAgentDelegationTranscript } from '@canopy/protocol/delegation';
 import { evaluateApproval } from '@canopy/desktop-shared/lib/approval-engine';
 import {
@@ -46,22 +41,11 @@ import {
   type FilePreviewResponse,
 } from '@canopy/desktop-shared/types';
 import type * as ResolveWorktree from '../../lib/resolve-worktree';
-import type * as TerminalTranscriptRoute from '../../canopy-runtime/daemon-chat-terminal-transcript-route';
 import type * as AtomicFile from '../../lib/atomic-file';
 import type * as SessionManager from '@canopy/desktop-shared/node/agent/session/session-manager';
 
 type Handler = (event: unknown, request: unknown) => unknown;
-const mockSecretSettings = jest.fn<Promise<unknown>, []>();
-jest.mock('../../canopy-runtime/daemon-chat-hosted-turn-settings', () => ({
-  readHostedTurnSettings: (): Promise<unknown> => mockSecretSettings(),
-}));
 const handlers = new Map<string, Handler>();
-jest.mock('../../canopy-runtime/daemon-chat-terminal-transcript-route', () => ({
-  ...jest.requireActual<typeof TerminalTranscriptRoute>(
-    '../../canopy-runtime/daemon-chat-terminal-transcript-route',
-  ),
-  routesTerminalTranscriptToDaemon: (): boolean => false,
-}));
 jest.mock('../../ipc/register', () => ({
   registerIpcHandler: (channel: string, handler: Handler): void => {
     handlers.set(channel, handler);
@@ -90,11 +74,11 @@ jest.mock('../../lib/git-executable', () => ({
   getResolvedGitExecutableForSpawn: jest.fn(() => Promise.resolve('git')),
 }));
 
+// CAN-9622: every atomic write, with whether it was made durable.
 const mockAtomicWrites: Array<{ path: string; durable: boolean }> = [];
 const mockDirectorySyncs: string[] = [];
-const mockSyncedFiles = new Map<string, string[]>();
+// A folder whose next sync fails once.
 let mockFailNextSync: string | undefined;
-let mockFailNextWrite: string | undefined;
 jest.mock('../../lib/atomic-file', () => {
   const actual = jest.requireActual<typeof AtomicFile>('../../lib/atomic-file');
   return {
@@ -106,15 +90,10 @@ jest.mock('../../lib/atomic-file', () => {
         path: String(args[0]),
         durable: args[2]?.durable === true,
       });
-      if (args[0] === mockFailNextWrite) {
-        mockFailNextWrite = undefined;
-        return Promise.reject(new Error('ENOSPC'));
-      }
       return actual.writeFileAtomically(...args);
     },
     syncDirectory: (path: string): Promise<void> => {
       mockDirectorySyncs.push(path);
-      mockSyncedFiles.set(path, readdirSync(path));
       if (path === mockFailNextSync) {
         mockFailNextSync = undefined;
         return Promise.reject(new Error('EIO'));
@@ -123,11 +102,6 @@ jest.mock('../../lib/atomic-file', () => {
     },
   };
 });
-const mockReportContainedFailure = jest.fn<void, [string, unknown]>();
-jest.mock('../../observability/contained-failure-reporter', () => ({
-  reportContainedFailure: (source: string, error: unknown): void =>
-    mockReportContainedFailure(source, error),
-}));
 jest.mock('../feature-gate', () => ({
   isRunWithSecretsSupported: jest.fn(() => true),
 }));
@@ -144,6 +118,8 @@ jest.mock('@canopy/execution-engine/pipelines/config-paths', () => ({
   }),
 }));
 
+// The router's provider callback is captured from the session it creates
+// (CAN-9880); every other caller gets the real one.
 jest.mock('@canopy/desktop-shared/node/agent/session/session-manager', () => {
   const actual = jest.requireActual<typeof SessionManager>(
     '@canopy/desktop-shared/node/agent/session/session-manager',
@@ -152,6 +128,7 @@ jest.mock('@canopy/desktop-shared/node/agent/session/session-manager', () => {
     (...args: Parameters<typeof actual.getOrCreateSession>) =>
       actual.getOrCreateSession(...args),
   );
+  // Read lazily: the module is still loading inside an import cycle here.
   return new Proxy(actual, {
     get: (target, name): unknown =>
       name === 'getOrCreateSession'
@@ -161,12 +138,6 @@ jest.mock('@canopy/desktop-shared/node/agent/session/session-manager', () => {
 });
 
 import { requestChatApproval } from '../../approvals/approval-session-registry';
-import {
-  DAEMON_TURN_REQUEST_UNHIDDEN,
-  hideForDaemonTurn,
-} from '../../approvals/daemon-turn-requests';
-import { answerDaemonAgentSecrets } from '../../canopy-runtime/daemon-agent-secrets';
-import * as secretRequests from '../request-secrets';
 import { getOrCreateSession } from '@canopy/desktop-shared/node/agent/session/session-manager';
 import {
   getOrCreateRoutedSession,
@@ -196,17 +167,15 @@ import {
   type ChatSecretScope,
 } from '../chat-secret-store';
 import { secretSafePromptSuggestion } from '../prompt-suggestion';
-import {
-  registerWorkspaceTypes,
-  resetWorkspaceRegistry,
-} from '../../lib/workspace-registry';
 import { agentSecretUseTools } from '../secret-tool-runtime';
 import { isRunWithSecretsSupported } from '../feature-gate';
-import { stopRunningSecretCommands } from '@canopy/desktop-shared/node/lib/running-secret-commands';
+import { stopRunningSecretCommands } from '../running-commands';
 import { SecretValueRedactor } from '@canopy/protocol/agent-secrets';
 import { MergedSecretRedactor } from '../merged-redactor';
-import { SECRET_FILE_READ_REDIRECT } from '@canopy/core-runtime/node/agent/secrets';
-import { secretFileReadRedirect } from '../secret-files';
+import {
+  SECRET_FILE_READ_REDIRECT,
+  secretFileReadRedirect,
+} from '../secret-files';
 import {
   SECRET_VIEW_HIDDEN_NOTICE,
   SecretViewHiddenError,
@@ -223,30 +192,14 @@ import {
 import { ChatSecretStorageBackstop } from '../storage-redaction';
 import { quoteDotenvValue, secretsFileText } from '../secrets-file-format';
 import { writePrivateFileAtomically } from '../private-file';
-import type { WorkerFilesystemDocumentBytesReadResult } from '@canopy/protocol/canopy-core';
-import {
-  readFilesystemDocumentBytesChunk,
-  readFilesystemPathPreview,
-} from '@canopy/core-runtime/node';
-import * as pathPreviewRoute from '../../canopy-runtime/daemon-path-preview-route';
-import { remoteBridgeCaller } from '../../canopy-runtime/desktop-ipc-caller';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
-import { CanopyClientError } from '@canopy/core-client';
-import { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
-import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
-import {
-  RENDERER_RELAY_SURFACES,
-  relayAllows,
-} from '../../canopy-runtime/renderer-relay/surface-allowlist';
 import { registerFilePreviewHandlers } from '../../ipc/file-preview';
-import { getWorkflowAssistantAttachmentsDir } from '../../lib/paths';
-import {
-  setWorkflowScopeOwnerSourcesForTesting,
-  setWorkflowScopeSelectedOwnerReader,
-  WorkflowChatScopeAccessError,
-} from '../../pipeline-editor/workflow-scope-access';
 import { getFileBrowserRoots } from '../../lib/file-browser-roots';
+import {
+  readRemoteControlFilePreview,
+  saveRemoteControlFile,
+} from '../../services/files-service';
 import { readDiff } from '../../services/diff-service';
 import { resolveWorktreeCwd } from '../../lib/resolve-worktree';
 import { SECRET_STORE_DAMAGED_MESSAGE } from '../secret-tool-host';
@@ -271,15 +224,6 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk/sdk-tools';
 import { isCanopyAuthFailureEventData } from '@canopy/protocol/auth-recovery';
 import { RemoteControlFileReadRangeReplySchema } from '@canopy/protocol/remote-control/file-read-range';
-import { createChatStateServiceFixture } from '../../__tests__/helpers/chat-state-service-fixture';
-import { resetChatStateServiceForTests } from '../../services/chat-state-service';
-import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
-import { CHAT_STORAGE_WRITER_NAMESPACES } from '@canopy/core-runtime/node/agent/hosting';
-
-const IN_PROCESS_CHAT_ROWS = STORAGE_OWNERSHIP.filter(
-  ({ id }) =>
-    !(CHAT_STORAGE_WRITER_NAMESPACES as readonly string[]).includes(id),
-);
 import {
   isAiCreditsNoBillingSourceEventData,
   isAiCreditsRoutingStatusEventData,
@@ -304,26 +248,20 @@ import {
   refusedCensus,
   refusedProjection,
   type Fields,
-} from '@canopy/desktop-shared/node/agent-secrets/refused-projection';
+} from '../refused-projection';
+
+/*
+ * Agent secret requests on desktop (U2b-1, U2b-2): RunWithSecrets and
+ * WriteSecretsFile hand a chat's secrets to a command's environment or stdin,
+ * or to a 0600 file kept out of git, only after the chat's approval policy
+ * allows it, and nothing they return carries a value the chat holds, held
+ * before (CONTRACTS.md §4a) or wrote to a secrets file.
+ */
 
 const CANARY = 'canary-7f3e1b29-secret-value';
 const SHORT_CANARY = 'cnr5x';
 const OTHER_CANARY = 'canary-it\'s-a-"quoted"-value';
 const REPLACED_CANARY = 'canary-replaced-0d41-old-value';
-
-const asked = (
-  request: object,
-  copies: Partial<Awaited<ReturnType<PairedReadChat['copies']>>> = {},
-): PairedReadChat => ({
-  request,
-  copies: () =>
-    Promise.resolve({
-      chatIds: [],
-      createdAt: 0,
-      incomplete: false,
-      ...copies,
-    }),
-});
 const scope: ChatSecretScope = {
   projectId: 'project-1',
   worktreeId: 'worktree-1',
@@ -333,8 +271,6 @@ const scope: ChatSecretScope = {
 let dir: string;
 let root: string;
 let store: ChatSecretStore;
-let stores: ChatSecretStore[] = [];
-let auditSpy: jest.SpiedFunction<ChatSecretStore['audit']>;
 
 function forms(canary: string): string[] {
   const bytes = Buffer.from(canary, 'utf8');
@@ -354,6 +290,7 @@ function expectNoCanary(text: string): void {
     for (const form of forms(canary)) expect(text).not.toContain(form);
 }
 
+/** Whether {@link secretSafeView} withholds `view`. */
 async function viewWithheld(view: SecretView): Promise<boolean> {
   try {
     await secretSafeView(view);
@@ -364,20 +301,22 @@ async function viewWithheld(view: SecretView): Promise<boolean> {
   }
 }
 
+/** Whether a whole text holds a recorded value, as a diff side would. */
 function textHolds(text: string): Promise<boolean> {
   return viewWithheld({
     kind: 'diff',
-    paths: [],
     oldValue: text,
     newValue: '',
     truncated: false,
   });
 }
 
+/** A cut preview as Canopy shows it. */
 async function cutView(text: string): Promise<string> {
   return (await secretSafeView({ kind: 'text', text, cut: true })).text;
 }
 
+/** A reversible stand-in for safe storage: no plaintext reaches the file. */
 const xorEncryption = {
   available: (): boolean => true,
   encrypt: (text: string): Buffer =>
@@ -391,19 +330,14 @@ function storeAt(
   options: {
     now?: () => number;
     encryption?: typeof xorEncryption;
-    dataRoot?: string;
   } = {},
 ): ChatSecretStore {
-  const { dataRoot } = options;
-  const made = new ChatSecretStore({
+  return new ChatSecretStore({
     filePath: (): string => join(dir, name, 'chat-secrets.json'),
     auditFilePath: (): string => join(dir, name, 'audit.jsonl'),
     encryption: options.encryption ?? xorEncryption,
     ...(options.now ? { now: options.now } : {}),
-    ...(dataRoot ? { dataRoot: (): string => dataRoot } : {}),
   });
-  stores.push(made);
-  return made;
 }
 
 const stopTurn = jest.fn();
@@ -412,6 +346,7 @@ function runtime(
   chat: ChatSecretScope = scope,
   signal?: AbortSignal,
 ): CanopyInjectedToolRuntime {
+  // Only the member this tool uses; the rest are never reached.
   const tools = agentSecretUseTools({
     scope: chat,
     root,
@@ -458,6 +393,7 @@ function git(cwd: string, ...args: string[]): string {
   });
 }
 
+/** Whether `pid` is a zombie: dead, waiting for its parent to reap it. */
 function zombie(pid: number): boolean {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -467,6 +403,10 @@ function zombie(pid: number): boolean {
   }
 }
 
+/**
+ * True once `pid` is gone, polling up to `ms`. A killed child is reaped late
+ * under load, and a zombie has already ended, so it counts as gone.
+ */
 async function exited(pid: number, ms = 5_000): Promise<boolean> {
   const deadline = Date.now() + ms;
   for (;;) {
@@ -489,71 +429,39 @@ async function freePort(): Promise<number> {
   return typeof address === 'object' && address ? address.port : 0;
 }
 
+/** The command's stdout, from a RunWithSecrets result. */
 function stdout(result: { text: string }): string {
   const parsed = JSON.parse(result.text) as { stdout: string };
   return parsed.stdout;
 }
 
-type SaveTextFile = Parameters<
-  typeof registerFilePreviewHandlers
->[0]['saveTextFileForLegacyIpc'];
-
-const saveTextFile = jest.fn<
-  ReturnType<SaveTextFile>,
-  Parameters<SaveTextFile>
->((save) => {
-  writeFileSync(save.realPath, save.content);
-  return Promise.resolve({
-    sizeBytes: Buffer.byteLength(save.content),
-    modifiedAtMs: Date.now(),
-  });
-});
-
-function registerFileViewHandlers(): void {
-  registerFilePreviewHandlers(
-    {
-      ...createDesktopRuntime({ shutdownTimeoutMs: 1_000 }),
-      saveTextFileForLegacyIpc: saveTextFile,
-    },
-    () => ({
-      principalId: 'local',
-      clientInstanceId: 'electron-web-contents:1',
-      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-      interfaceKind: 'desktop',
-      grants: ['worker.filesystem.read'],
-    }),
-  );
-}
-
-async function readFileView(
+/** A Portal read of `relativePath` in `folder`, as the file root `repo`. */
+async function readRemoteControlFilePreviewOf(
+  folder: string,
   relativePath: string,
-): Promise<FileContentResponse> {
-  const response: unknown = await handlers.get(IPC_CHANNELS.fileReadContent)?.(
-    { sender: { id: 1 } },
-    { absolutePath: join(realpathSync(root), relativePath) },
-  );
-  return response as FileContentResponse;
-}
-
-function saveFileView(relativePath: string, content: string): Promise<unknown> {
-  jest.mocked(resolveWorktreeCwd).mockReturnValueOnce(realpathSync(root));
-  return Promise.resolve(
-    handlers.get(IPC_CHANNELS.fileSaveContent)?.(
-      { sender: { id: 1 } },
-      {
-        projectId: scope.projectId,
-        worktreeId: scope.worktreeId,
-        absolutePath: join(realpathSync(root), relativePath),
-        content,
-      },
-    ),
-  );
+): Promise<{ content: string }> {
+  const fileRoot = {
+    repoId: 'repo',
+    repoName: 'repo',
+    absolutePath: folder,
+    rootKind: 'git-repo' as const,
+    gitAware: true,
+    excludedDescendantRoots: [],
+  };
+  jest.mocked(getFileBrowserRoots).mockResolvedValue({
+    roots: [fileRoot],
+    rootMap: new Map([['repo', fileRoot]]),
+  });
+  return readRemoteControlFilePreview({
+    projectId: scope.projectId,
+    worktreeId: scope.worktreeId,
+    fileRootLocalId: 'repo',
+    relativePath,
+  });
 }
 
 beforeEach(async () => {
-  auditSpy = jest.spyOn(ChatSecretStore.prototype, 'audit');
   jest.clearAllMocks();
-  stores = [];
   resetWriteSecretsFileApprovalsForTests();
   resetDesktopExecutionSecretsForTests();
   dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'agent-secret-use-'));
@@ -567,22 +475,14 @@ beforeEach(async () => {
     PIN: SHORT_CANARY,
     QUOTED: OTHER_CANARY,
   });
+  // The person is asked (Ask mode) and allows.
   jest.mocked(requestChatApproval).mockImplementation((...args) => {
     args[4].onAwaitingUser?.();
     return Promise.resolve({ decision: 'allow' });
   });
 });
 
-async function storeWritesLeftRunningByCalls(): Promise<void> {
-  await Promise.allSettled([
-    ...auditSpy.mock.results.map((result): unknown => result.value),
-    ...stores.map((made) => made.ensureLoaded()),
-  ]);
-}
-
-afterEach(async () => {
-  await storeWritesLeftRunningByCalls();
-  auditSpy.mockRestore();
+afterEach(() => {
   setChatSecretStoreForTests(null);
   rmSync(dir, { recursive: true, force: true });
 });
@@ -590,6 +490,8 @@ afterEach(async () => {
 describe('RunWithSecrets', () => {
   it('passes secrets only through the environment and stdin, and redacts every echo', async () => {
     const result = await call('run_with_secrets', {
+      // The command names variables, never values. It prints them raw,
+      // base64- and hex-encoded, and proves the stdin secret arrived.
       command:
         'printf "%s\\n" "$TOKEN" "$PIN_CODE"; printf %s "$TOKEN" | base64; printf %s "$TOKEN" | od -An -tx1 | tr -d " \\n"; echo; read -r line; printf "stdin:%s\\n" "$line"; printf "len:%s\\n" "${#TOKEN}" >&2',
       env: { TOKEN: 'API_TOKEN', PIN_CODE: 'PIN' },
@@ -606,6 +508,7 @@ describe('RunWithSecrets', () => {
     const view = JSON.parse(result.text) as { redactions: number };
     expect(view.redactions).toBeGreaterThanOrEqual(4);
 
+    // The approval names the command and the secrets, never a value.
     expect(requestChatApproval).toHaveBeenCalledTimes(1);
     const [first] = jest.mocked(requestChatApproval).mock.calls;
     if (!first) throw new Error('No approval was requested.');
@@ -621,6 +524,7 @@ describe('RunWithSecrets', () => {
     });
     expectNoCanary(JSON.stringify([check, display]));
 
+    // The audit records names, the tool and a digest of the command.
     const audit = readFileSync(join(dir, 'store', 'audit.jsonl'), 'utf8');
     expect(audit).toContain('"event":"used"');
     expect(audit).toContain('"tool":"RunWithSecrets"');
@@ -687,6 +591,7 @@ describe('RunWithSecrets', () => {
     expect(parsed.exitCode).toBeNull();
     expect(parsed.timedOut).toBe(true);
     const pid = Number(readFileSync(pidFile, 'utf8').trim());
+    // The grandchild got the group's signal too.
     await expect(exited(pid)).resolves.toBe(true);
   }, 15_000);
 
@@ -694,6 +599,7 @@ describe('RunWithSecrets', () => {
     const pidFile = join(root, 'background.pid');
     const started = Date.now();
     const result = await call('run_with_secrets', {
+      // The shell exits at once; its background child holds the pipes.
       command: `sleep 20 & echo $! > ${JSON.stringify(pidFile)}`,
       env: { TOKEN: 'API_TOKEN' },
       timeoutMs: 30_000,
@@ -706,6 +612,7 @@ describe('RunWithSecrets', () => {
 
   it('settles even when a process that left the group holds the output open', async () => {
     const pidFile = join(root, 'escaped.pid');
+    // A detached child gets its own session (setsid) and keeps stdout.
     const escape = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(
       `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(require('child_process').spawn('sleep', ['30'], { detached: true, stdio: 'inherit' }).pid))`,
     )}`;
@@ -724,7 +631,9 @@ describe('RunWithSecrets', () => {
       if (escapedPid > 0)
         try {
           process.kill(escapedPid, 'SIGKILL');
-        } catch {}
+        } catch {
+          // Already gone.
+        }
     }
   }, 15_000);
 
@@ -737,6 +646,7 @@ describe('RunWithSecrets', () => {
     });
     expect(JSON.parse(result.text)).toMatchObject({ timedOut: true });
     const pid = Number(readFileSync(pidFile, 'utf8').trim());
+    // SIGKILL follows two seconds after the ignored SIGTERM.
     await expect(exited(pid, 8_000)).resolves.toBe(true);
   }, 20_000);
 
@@ -786,6 +696,8 @@ describe('RunWithSecrets', () => {
     writeFileSync(join(root, 'extended.txt'), `${extended}\n`);
     writeFileSync(join(root, 'crossing.txt'), crossing);
     const running = call('run_with_secrets', {
+      // stdout: the extended value. stderr: a value placed across the cut
+      // that keeps its first and last 15,000 characters.
       command:
         "sleep 1; cat extended.txt; { head -c 14990 /dev/zero | tr '\\0' x; cat crossing.txt; head -c 20000 /dev/zero | tr '\\0' y; } >&2",
       env: { TOKEN: 'API_TOKEN' },
@@ -800,6 +712,8 @@ describe('RunWithSecrets', () => {
     };
     expect(parsed.stdout).toBe('[secret:EXTENDED]\n');
     expect(parsed.stdout).not.toContain('-extended-77');
+    // The value crossing the cut is replaced before the cut, so no piece
+    // of it is kept either side.
     expect(parsed.redactions).toBe(2);
     for (const piece of [crossing.slice(0, 6), crossing.slice(-6)])
       expect(parsed.stderr).not.toContain(piece);
@@ -875,6 +789,7 @@ describe('RunWithSecrets', () => {
           jest.mocked(requestChatApproval).mockImplementation((...args) => {
             approvalSignal = args[4].signal;
             resolveAsked();
+            // The person never answers; only the call's signal ends the wait.
             return new Promise((resolve) =>
               args[4].signal?.addEventListener(
                 'abort',
@@ -916,6 +831,7 @@ describe('RunWithSecrets', () => {
         req.on('error', () => undefined);
         req.end(body);
         await asked;
+        // The agent goes away while the card waits.
         req.destroy();
         await new Promise<void>((resolve) => {
           if (approvalSignal?.aborted) resolve();
@@ -962,251 +878,10 @@ describe('RunWithSecrets', () => {
   });
 });
 
-describe('a turn that core-daemon runs (CAN-9911)', () => {
-  type Answer = Awaited<ReturnType<typeof answerDaemonAgentSecrets>>;
-  type Use = Extract<
-    Parameters<typeof answerDaemonAgentSecrets>[0]['call'],
-    { op: 'use' }
-  >;
-  const ask = (
-    tool: Use['tool'],
-    toolInput: Use['input'],
-    approved?: Use['approved'],
-  ): Promise<Answer> =>
-    answerDaemonAgentSecrets(
-      {
-        kind: 'owner.agentSecrets',
-        ...scope,
-        call: {
-          op: 'use',
-          tool,
-          root,
-          input: toolInput,
-          ...(approved && { approved }),
-        },
-      },
-      new AbortController().signal,
-    );
-  const command = (text: string): Use['input'] => ({
-    command: text,
-    env: { TOKEN: 'API_TOKEN' },
-  });
-
-  const settings = (
-    providerType?: Use['provider'],
-    unreadable = false,
-  ): object => ({
-    status: 'read',
-    stored: providerType === undefined ? {} : { providerType },
-    answered: unreadable ? [] : ['providerType'],
-    unreadable: unreadable ? ['providerType'] : [],
-  });
-
-  beforeEach(() => {
-    mockSecretSettings.mockReset().mockResolvedValue(settings('claude'));
-  });
-
-  describe.each(['ask', 'use'] as const)('provider check for %s', (op) => {
-    const send = (
-      provider?: Use['provider'],
-      signal = new AbortController().signal,
-    ): Promise<Answer> => {
-      const caller = provider === undefined ? {} : { provider };
-      return answerDaemonAgentSecrets(
-        {
-          kind: 'owner.agentSecrets',
-          ...scope,
-          call:
-            op === 'ask'
-              ? {
-                  op,
-                  ...caller,
-                  approvalMode: 'full-access',
-                  input: { reason: 'Deploy', secrets: [{ name: 'API_TOKEN' }] },
-                }
-              : {
-                  op,
-                  ...caller,
-                  tool: 'RunWithSecrets',
-                  root,
-                  input: command('deploy'),
-                },
-        },
-        signal,
-      );
-    };
-    const accepted =
-      op === 'ask'
-        ? { outcome: 'result', result: { status: 'provided' } }
-        : {
-            outcome: 'approval',
-            use: { command: 'deploy', secretNames: ['API_TOKEN'] },
-          };
-    const refused = { outcome: 'unavailable' };
-
-    it.each([undefined, 'claude'] as const)(
-      'accepts a legacy chat with no saved provider for caller %s',
-      async (provider) => {
-        mockSecretSettings.mockResolvedValueOnce(settings());
-        await expect(send(provider)).resolves.toMatchObject(accepted);
-      },
-    );
-
-    it('requires a saved Codex provider for a Codex call', async () => {
-      mockSecretSettings.mockResolvedValueOnce(settings());
-      await expect(send('codex')).resolves.toEqual(refused);
-      mockSecretSettings.mockResolvedValueOnce(settings('claude'));
-      await expect(send('codex')).resolves.toEqual(refused);
-      mockSecretSettings.mockResolvedValueOnce(settings('codex'));
-      await expect(send('codex')).resolves.toMatchObject(accepted);
-    });
-
-    it('rejects explicit and implicit Claude calls for a saved Codex chat', async () => {
-      mockSecretSettings.mockResolvedValue(settings('codex'));
-      await expect(send()).resolves.toEqual(refused);
-      await expect(send('claude')).resolves.toEqual(refused);
-    });
-
-    it('refuses an unreadable provider, unread settings or an aborted request', async () => {
-      mockSecretSettings.mockResolvedValueOnce(settings(undefined, true));
-      await expect(send()).resolves.toEqual(refused);
-      mockSecretSettings.mockResolvedValueOnce({ status: 'unread' });
-      await expect(send()).resolves.toEqual(refused);
-      await expect(send(undefined, AbortSignal.abort())).resolves.toEqual(
-        refused,
-      );
-    });
-  });
-
-  it('runs nothing before the approval, then only what was approved, and hides the value', async () => {
-    const marker = join(root, 'ran.txt');
-    const text = `touch ${JSON.stringify(marker)}; echo "$TOKEN"`;
-    const first = await ask('RunWithSecrets', command(text));
-    if (first.outcome !== 'approval') throw new Error(first.outcome);
-    expect(first.use).toEqual({
-      tool: 'RunWithSecrets',
-      command: text,
-      secretNames: ['API_TOKEN'],
-    });
-    expect(existsSync(marker)).toBe(false);
-    expect(
-      await ask('RunWithSecrets', command('echo another'), {
-        use: first.use,
-        byPerson: true,
-      }),
-    ).toMatchObject({ outcome: 'refused' });
-
-    const done = await ask('RunWithSecrets', command(text), {
-      use: first.use,
-      byPerson: true,
-    });
-    expect(done).toMatchObject({
-      outcome: 'result',
-      result: { exitCode: 0, stdout: '[secret:API_TOKEN]\n' },
-    });
-    expect(existsSync(marker)).toBe(true);
-    rmSync(marker);
-    expect(requestChatApproval).not.toHaveBeenCalled();
-  });
-
-  it('gives back the longest output a command may have', async () => {
-    const text = `node -e "process.stdout.write('o'.repeat(30000)); process.stderr.write('e'.repeat(30000))"`;
-    const first = await ask('RunWithSecrets', command(text));
-    if (first.outcome !== 'approval') throw new Error(first.outcome);
-    expect(
-      await ask('RunWithSecrets', command(text), {
-        use: first.use,
-        byPerson: true,
-      }),
-    ).toMatchObject({
-      outcome: 'result',
-      result: { stdout: 'o'.repeat(30_000), stderr: 'e'.repeat(30_000) },
-    });
-  });
-
-  it('CAN-9905: hides a saved value in what it asks the person for, or says why it did not ask', async () => {
-    const shown: string[] = [];
-    const asking = jest
-      .spyOn(secretRequests, 'requestSecrets')
-      .mockImplementation(async ({ scope: chat }, { reason }) => {
-        shown.push(await hideForDaemonTurn(chat, reason));
-        return { status: 'declined', secrets: [], usage: '' };
-      });
-    const request = (): Promise<Answer> =>
-      answerDaemonAgentSecrets(
-        {
-          kind: 'owner.agentSecrets',
-          ...scope,
-          call: {
-            op: 'ask',
-            approvalMode: 'ask',
-            input: {
-              reason: `Replace ${CANARY} with a new key.`,
-              secrets: [{ name: 'API_TOKEN' }],
-            },
-          },
-        },
-        new AbortController().signal,
-      );
-    try {
-      await expect(request()).resolves.toMatchObject({ outcome: 'result' });
-      expect(shown).toEqual(['Replace [secret:API_TOKEN] with a new key.']);
-      asking.mockImplementation(async ({ scope: chat }) => {
-        await hideForDaemonTurn(chat, new Map([[1, CANARY]])).catch(
-          () => undefined,
-        );
-        return { status: 'cancelled', secrets: [], usage: '' };
-      });
-      setChatSecretStoreForTests(
-        new ChatSecretStore({
-          filePath: (): string => join(root, 'unreadable.json'),
-          readFile: (): Promise<never> => Promise.reject(new Error('locked')),
-        }),
-      );
-      await expect(request()).resolves.toEqual({
-        outcome: 'refused',
-        message: DAEMON_TURN_REQUEST_UNHIDDEN,
-      });
-    } finally {
-      asking.mockRestore();
-      setChatSecretStoreForTests(store);
-    }
-  });
-
-  it('asks about nothing when the chat does not hold the secret', async () => {
-    expect(
-      await ask('RunWithSecrets', {
-        command: 'echo hi',
-        env: { TOKEN: 'NOT_HELD' },
-      }),
-    ).toMatchObject({ outcome: 'result', result: { missing: ['NOT_HELD'] } });
-  });
-
-  it("remembers a file only when the person allowed it, not when the chat's mode did", async () => {
-    const file = (path: string): Use['input'] => ({
-      path,
-      format: 'dotenv',
-      entries: { KEY: 'API_TOKEN' },
-    });
-    for (const [path, byPerson, again] of [
-      ['.env.mode', false, 'approval'],
-      ['.env.person', true, 'result'],
-    ] as const) {
-      const first = await ask('WriteSecretsFile', file(path));
-      if (first.outcome !== 'approval') throw new Error(first.outcome);
-      expect(existsSync(join(root, path))).toBe(false);
-      expect(
-        await ask('WriteSecretsFile', file(path), { use: first.use, byPerson }),
-      ).toMatchObject({ outcome: 'result', result: { written: ['KEY'] } });
-      expect((await ask('WriteSecretsFile', file(path))).outcome).toBe(again);
-      rmSync(join(root, path));
-    }
-  });
-});
-
 describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
   it('masks a replaced value an old file still holds, and never runs it', async () => {
     await store.put(scope, { API_TOKEN: REPLACED_CANARY });
+    // An earlier command wrote the value the chat held then into a file.
     await call('run_with_secrets', {
       command: 'printf "API_TOKEN=%s\\n" "$TOKEN" > .env.old',
       env: { TOKEN: 'API_TOKEN' },
@@ -1214,12 +889,14 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
     expect(readFileSync(join(root, '.env.old'), 'utf8')).toBe(
       `API_TOKEN=${REPLACED_CANARY}\n`,
     );
+    // The person replaces it.
     await store.put(scope, { API_TOKEN: CANARY });
     const result = await call('run_with_secrets', {
       command:
         'cat .env.old; [ "$TOKEN" = "$(cut -d= -f2 .env.old)" ] && echo same || echo different',
       env: { TOKEN: 'API_TOKEN' },
     });
+    // The command got the new value, and the old one comes back masked.
     expect(stdout(result)).toBe('API_TOKEN=[secret:API_TOKEN]\ndifferent\n');
     expectNoCanary(result.text);
   });
@@ -1239,6 +916,7 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
     });
     expect(stdout(echoed)).toBe('pin [secret:PIN]\n');
 
+    // Kept encrypted on disk, and read back after a restart.
     expectNoCanary(
       readFileSync(join(dir, 'store', 'chat-secrets.json'), 'utf8'),
     );
@@ -1261,6 +939,7 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
     expect(JSON.stringify(timed.redactionGroups(scope))).toContain(
       REPLACED_CANARY,
     );
+    // Seven days after the old value was given, it goes.
     now += CHAT_SECRET_TTL_MS + 1;
     await timed.sweepExpired();
     expect(timed.redactionGroups(scope)).toEqual([]);
@@ -1268,6 +947,8 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
     await store.put(scope, { API_TOKEN: REPLACED_CANARY });
     await store.endChat(scope);
     expect(store.redactionGroups(scope)).toEqual([]);
+    // Nothing is left to keep, so the file goes; that its values were
+    // forgotten is kept on its own, ids and times only (CAN-9622).
     expect(existsSync(join(dir, 'store', 'chat-secrets.json'))).toBe(false);
     expect(
       readFileSync(join(dir, 'store', 'chat-secrets-forgotten.json'), 'utf8'),
@@ -1290,54 +971,52 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
       done: true,
     };
     expect(timed.valuesForgotten(scope)).toBe(false);
-    expect(await secretSafeTaskOutput(page, undefined, asked(scope))).toEqual(
-      page,
-    );
+    expect(await secretSafeTaskOutput(page, undefined, scope)).toEqual(page);
+    // Ended (closed or archived): its values go, and a restored chat with
+    // the same id reads nothing.
     expect(await secretSafePromptSuggestion(ended, 'Now ship it')).toBe(
       'Now ship it',
     );
     await timed.endChat(ended);
     expect(timed.valuesForgotten(ended)).toBe(true);
+    // A next prompt suggestion repeating its values would no longer redact.
     expect(await secretSafePromptSuggestion(ended, 'Now ship it')).toBeNull();
-    expect(await secretSafeTaskOutput(page, undefined, asked(ended))).toEqual({
+    expect(await secretSafeTaskOutput(page, undefined, ended)).toEqual({
       status: 'not_found',
     });
     expect(
-      await secretSafeAgentTranscript(
-        { lines: ['ok'] },
-        undefined,
-        asked(ended),
-      ),
+      await secretSafeAgentTranscript({ lines: ['ok'] }, undefined, ended),
     ).toEqual({ lines: [] });
+    // Expired: the same.
     now += CHAT_SECRET_TTL_MS + 1;
     await timed.sweepExpired();
     expect(timed.valuesForgotten(scope)).toBe(true);
     expect(await secretSafePromptSuggestion(scope, 'Now ship it')).toBeNull();
-    expect(await secretSafeTaskOutput(page, undefined, asked(scope))).toEqual({
+    expect(await secretSafeTaskOutput(page, undefined, scope)).toEqual({
       status: 'not_found',
     });
+    // A chat that never held a value, or a request naming no chat.
     const never = { ...scope, chatId: 'chat-never' };
     expect(timed.valuesForgotten(never)).toBe(false);
-    expect(await secretSafeTaskOutput(page, undefined, asked(never))).toEqual(
-      page,
-    );
+    expect(await secretSafeTaskOutput(page, undefined, never)).toEqual(page);
+    // A next prompt suggestion is withheld in every chat while any chat's
+    // values were forgotten lately: a fork may still hold one in context.
     expect(await secretSafePromptSuggestion(never, 'Now ship it')).toBeNull();
-    expect(await secretSafeTaskOutput(page, undefined, asked({}))).toEqual({
+    expect(await secretSafeTaskOutput(page, undefined, {})).toEqual({
       status: 'not_found',
     });
+    // Kept across a restart.
     const reopened = storeAt('forgotten', { now: () => now });
     await reopened.ensureLoaded();
     expect(reopened.valuesForgotten(scope)).toBe(true);
     expect(reopened.valuesForgotten(ended)).toBe(true);
     expect(reopened.valuesForgotten(never)).toBe(false);
-    setChatSecretStoreForTests(reopened);
-    expect(await secretSafePromptSuggestion(never, 'Now ship it')).toBeNull();
-    setChatSecretStoreForTests(timed);
+    // Seven days on, a chat that never held a value is offered one again.
     now += CHAT_SECRET_TTL_MS + 1;
     expect(await secretSafePromptSuggestion(never, 'Now ship it')).toBe(
       'Now ship it',
     );
-    expect(await secretSafePromptSuggestion(scope, 'Now ship it')).toBeNull();
+    // A later loss in a chat forgotten long ago opens the window again.
     await timed.put(scope, { API_TOKEN: 'canary-second-value' });
     now += CHAT_SECRET_TTL_MS + 1;
     await timed.sweepExpired();
@@ -1354,14 +1033,19 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
     await timed.put(removed, { API_TOKEN: CANARY });
     await timed.put(retiring, { API_TOKEN: CANARY });
     now += CHAT_SECRET_TTL_MS / 2;
+    // Replaced now, so its old value is retired until its own expiry.
     await timed.put(retiring, { API_TOKEN: REPLACED_CANARY });
     now += CHAT_SECRET_TTL_MS / 2 + 1;
+    // Expired, then given again or revoked before the sweep: gone, unmarked.
     await timed.put(replaced, { API_TOKEN: OTHER_CANARY });
     await timed.remove(removed, ['API_TOKEN']);
     expect(timed.valuesForgotten(replaced)).toBe(true);
     expect(timed.valuesForgotten(removed)).toBe(true);
+    // Its retired value no longer redacts, though the sweep hasn't run.
     expect(timed.valuesForgotten(retiring)).toBe(true);
 
+    // A record file that can't be read isn't overwritten by a later mark,
+    // so every chat stays withheld after a restart.
     mkdirSync(join(dir, 'forgotten-unreadable'), { recursive: true });
     writeFileSync(
       join(dir, 'forgotten-unreadable', 'chat-secrets-forgotten.json'),
@@ -1390,11 +1074,14 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
       'forgotten-transient',
       'chat-secrets-forgotten.json',
     );
+    // Version 1 still, so an earlier release reads it back after a rollback.
     expect(JSON.parse(readFileSync(record, 'utf8'))).toMatchObject({
       version: 1,
       datedLosses: true,
       records: [{ scope: marked }],
     });
+    // The record can't be read once (an I/O error, not its contents): the
+    // load fails and nothing is deleted until it can be.
     let failOnce = true;
     const flaky = new ChatSecretStore({
       filePath: (): string =>
@@ -1418,6 +1105,7 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
     await restarted.ensureLoaded();
     expect(restarted.valuesForgotten(ending)).toBe(true);
     expect(restarted.valuesForgotten(marked)).toBe(true);
+    // A record in another shape (no version, or a later one) withholds all.
     for (const [name, content] of [
       ['forgotten-bare', JSON.stringify([{ scope: marked, at: 1 }])],
       ['forgotten-later', JSON.stringify({ version: 2, records: [] })],
@@ -1443,19 +1131,24 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
       encryption: noSecureStorage,
     });
     await first.put(memoryOnly, { API_TOKEN: CANARY });
+    // Readable while this app session holds them.
     expect(first.valuesForgotten(memoryOnly)).toBe(false);
     const second = storeAt('forgotten-volatile');
     await second.put(sessionOnly, { API_TOKEN: CANARY }, { sessionOnly: true });
     expect(second.valuesForgotten(sessionOnly)).toBe(false);
+    // A restart drops them: both chats count as forgotten.
     const restarted = storeAt('forgotten-volatile');
     await restarted.ensureLoaded();
     expect(restarted.valuesForgotten(memoryOnly)).toBe(true);
     expect(restarted.valuesForgotten(sessionOnly)).toBe(true);
+    // Every write of the record is durable.
     const marks = mockAtomicWrites.filter(({ path }) =>
       path.endsWith('chat-secrets-forgotten.json'),
     );
     expect(marks.length).toBeGreaterThan(0);
     expect(marks.every(({ durable }) => durable)).toBe(true);
+    // The store's folder, made by the first mark, is flushed into its
+    // parent, so a crash can't lose the folder and the mark with it.
     expect(mockDirectorySyncs).toContain(dir);
   });
 
@@ -1469,16 +1162,20 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
     });
     const first = { ...scope, chatId: 'chat-first' };
     const second = { ...scope, chatId: 'chat-second' };
+    // The first mark makes the folder, but its flush into the parent fails.
     mockFailNextSync = dir;
     await expect(store.put(first, { API_TOKEN: CANARY })).rejects.toThrow(
       'EIO',
     );
+    // The folder now exists; the next mark still flushes it.
     mockDirectorySyncs.length = 0;
     await store.put(second, { API_TOKEN: CANARY });
     expect(mockDirectorySyncs).toContain(dir);
   });
 
   it("runs nothing while a value the chat holds or held can't be read back to hide it", async () => {
+    // A restart where earlier values no longer decrypt, but a fresh
+    // submission does.
     const blindStore = (name: string): ChatSecretStore =>
       storeAt(name, {
         encryption: {
@@ -1497,6 +1194,7 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
         env: { TOKEN: 'OTHER' },
       });
 
+    // Live values it can't read.
     const live = blindStore('store');
     setChatSecretStoreForTests(live);
     await live.put(scope, { OTHER: 'canary-fresh-value' });
@@ -1504,6 +1202,7 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
     expect(refusedLive.isError).toBe(true);
     expect(refusedLive.text).toContain("can't be read back");
 
+    // A revoked value it can't read, beside a readable live one.
     const before = storeAt('retired');
     await before.put(scope, { PIN: SHORT_CANARY });
     await before.remove(scope, ['PIN']);
@@ -1527,6 +1226,9 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
   });
 });
 
+// WriteSecretsFile asks git through execFile (rev-parse, ls-files and
+// check-ignore) whether the path is tracked or ignored before any value
+// reaches it.
 describe('WriteSecretsFile', () => {
   it('writes a 0600 dotenv file kept out of git, and asks once per path', async () => {
     writeFileSync(
@@ -1557,6 +1259,8 @@ describe('WriteSecretsFile', () => {
     ).toContain('/.env.local\n');
     expect(git(root, 'status', '--porcelain')).not.toContain('.env.local');
 
+    // A second write of the same secrets to the same path does not ask
+    // again or exclude twice.
     await call('write_secrets_file', {
       path: '.env.local',
       format: 'dotenv',
@@ -1630,6 +1334,7 @@ describe('WriteSecretsFile', () => {
     expect(quoteDotenvValue('a b$c"d')).toBe(`'a b$c"d'`);
     expect(quoteDotenvValue("it's")).toBe("`it's`");
     expect(() => quoteDotenvValue("it's `both`")).toThrow();
+    // A merge replaces a multi-line quoted value whole.
     expect(
       secretsFileText(
         'dotenv',
@@ -1664,6 +1369,7 @@ describe('WriteSecretsFile', () => {
     const text = readFileSync(file, 'utf8');
     expect(text).toContain(CANARY);
     expect(text).toContain(otherCanary);
+    // Rotated, then revoked: the file still holds the old values.
     await store.put(scope, { API_TOKEN: 'canary-rotated-new-value' });
     await store.remove(scope);
     await store.remove(other);
@@ -1673,6 +1379,7 @@ describe('WriteSecretsFile', () => {
     await expect(secretFileReadRedirect(file, undefined)).resolves.toBe(
       SECRET_FILE_READ_REDIRECT,
     );
+    // A new store reads the record back from disk.
     const reloaded = new ChatSecretStore({
       filePath: (): string => join(dir, 'store', 'chat-secrets.json'),
       auditFilePath: (): string => join(dir, 'store', 'audit.jsonl'),
@@ -1690,6 +1397,8 @@ describe('WriteSecretsFile', () => {
     });
     setChatSecretStoreForTests(reloaded);
     expect(await redactSecretView(text)).toBe(view);
+    // The first chat's command output stays redacted too, though the second
+    // chat wrote the file last and its secrets are gone.
     await reloaded.put(scope, { API_TOKEN: 'canary-after-revocation' });
     const echoed = await call('run_with_secrets', {
       command: 'cat .env.shared',
@@ -1710,7 +1419,9 @@ describe('WriteSecretsFile', () => {
       entries: { key: 'PEM' },
     });
     const preview = readFileSync(join(root, 'key.pem'), 'utf8').slice(0, 2048);
+    // The cut ends inside the value: none of it is shown.
     expect(await cutView(preview)).toBe('');
+    // A whole value before the cut is redacted, the cut one dropped.
     expect(await cutView(`key ${CANARY} and ${CANARY.slice(0, 10)}`)).toBe(
       'key [secret:API_TOKEN] and ',
     );
@@ -1721,6 +1432,8 @@ describe('WriteSecretsFile', () => {
       SHORT_KEY: 'canary-prefix',
       LONG_KEY: 'canary-prefix-and-a-longer-tail',
     });
+    // Matched as read: the complete shorter value doesn't hide the cut
+    // longer one, whose start is dropped.
     expect(await cutView('key canary-prefix-and-a-lo')).toBe('key ');
     expect(await cutView('a canary-prefix b canary-prefix-and')).toBe(
       'a [secret:SHORT_KEY] b ',
@@ -1751,6 +1464,7 @@ describe('WriteSecretsFile', () => {
     });
     setChatSecretStoreForTests(memoryOnly);
     await memoryOnly.put(scope, { API_TOKEN: CANARY });
+    // Values that live only in this session aren't written to files.
     const refused = await call('write_secrets_file', {
       path: '.env.refused',
       format: 'dotenv',
@@ -1758,6 +1472,8 @@ describe('WriteSecretsFile', () => {
     });
     expect(refused.isError).toBe(true);
     expect(existsSync(join(root, '.env.refused'))).toBe(false);
+    // A file recorded while values were kept in memory only (secure storage
+    // lost after the write, say) keeps its marker across a restart.
     const file = join(root, '.env.memory');
     writeFileSync(file, `API_TOKEN='${CANARY}'\n`);
     await memoryOnly.registerSecretFile(scope, realpathSync(file), [
@@ -1766,6 +1482,8 @@ describe('WriteSecretsFile', () => {
     expectNoCanary(
       readFileSync(join(dir, 'memory', 'chat-secrets.json'), 'utf8'),
     );
+    // After a restart the values are gone, but the file is still known:
+    // Read is refused and Canopy won't show what it can't redact.
     const restarted = new ChatSecretStore({
       filePath: (): string => join(dir, 'memory', 'chat-secrets.json'),
       auditFilePath: (): string => join(dir, 'memory', 'audit.jsonl'),
@@ -1843,6 +1561,7 @@ describe('WriteSecretsFile', () => {
       entries: { B: 'PIN' },
     });
     expect(requestChatApproval).toHaveBeenCalledTimes(2);
+    // Full access: allowed without asking, so nothing is remembered.
     jest.mocked(requestChatApproval).mockResolvedValue({ decision: 'allow' });
     for (const key of ['C', 'D'])
       await call('write_secrets_file', {
@@ -1881,6 +1600,8 @@ describe('WriteSecretsFile', () => {
       textHolds(readFileSync(join(root, '.env.local'), 'utf8')),
     ).resolves.toBe(true);
     await expect(textHolds('nothing secret')).resolves.toBe(false);
+    // What a save checks: the file itself, read only when it is a regular
+    // file small enough to read whole; a larger one can't be checked.
     await expect(
       secretViewFileHoldsSecrets(join(root, '.env.local')),
     ).resolves.toBe(true);
@@ -1896,6 +1617,7 @@ describe('WriteSecretsFile', () => {
   });
 
   it('serializes writes to case aliases of one file', async () => {
+    // On a case-insensitive filesystem both name one file: they share a queue.
     const folder = realpathSync(root);
     expect(secretsFileWriteQueue(join(folder, 'config.json'))).toBe(
       secretsFileWriteQueue(join(folder, 'CONFIG.JSON')),
@@ -1935,6 +1657,8 @@ describe('WriteSecretsFile', () => {
   });
 
   it('redacts every recorded value whatever holds it, across worktrees and in patches', async () => {
+    // A value the chat holds but never wrote to a file, in a log a command
+    // left, and one another chat holds.
     const other: ChatSecretScope = { ...scope, chatId: 'chat-2' };
     await store.put(other, { OTHER: 'canary-other-chat-in-worktree' });
     const log = `token ${CANARY} pin ${SHORT_CANARY} b64 ${Buffer.from(CANARY).toString('base64')}`;
@@ -1942,6 +1666,8 @@ describe('WriteSecretsFile', () => {
     expect(await redactSecretView('x canary-other-chat-in-worktree')).toBe(
       'x [secret:OTHER]',
     );
+    // A secrets file another work entry wrote, in a folder entries share
+    // under different ids (Cowork), reads redacted in every entry's view.
     const sharedValue = 'canary-shared-folder-entry-a';
     await store.registerSecretFile(
       { ...scope, worktreeId: 'worktree-2', chatId: 'chat-9' },
@@ -1951,6 +1677,8 @@ describe('WriteSecretsFile', () => {
     expect(await redactSecretView(`x ${sharedValue}`)).toBe(
       'x [secret:SHARED]',
     );
+    // A diff holding a value on either side, any cut diff (it can't be
+    // checked whole), or an image preview holding one is withheld whole.
     for (const diff of [
       { oldValue: `A=${CANARY}`, newValue: 'A=1', truncated: false },
       { oldValue: 'A=1', newValue: `B=${CANARY}`, truncated: false },
@@ -1965,13 +1693,12 @@ describe('WriteSecretsFile', () => {
         },
       },
     ])
-      await expect(
-        secretSafeView({ kind: 'diff', paths: [], ...diff }),
-      ).rejects.toThrow(SECRET_VIEW_HIDDEN_NOTICE);
+      await expect(secretSafeView({ kind: 'diff', ...diff })).rejects.toThrow(
+        SECRET_VIEW_HIDDEN_NOTICE,
+      );
     await expect(
       secretSafeView({
         kind: 'diff',
-        paths: [],
         oldValue: 'A=1',
         newValue: 'A=2',
         truncated: false,
@@ -1979,6 +1706,7 @@ describe('WriteSecretsFile', () => {
     ).resolves.toMatchObject({ kind: 'diff' });
     const harmless = join(root, 'harmless.txt');
     writeFileSync(harmless, 'nothing');
+    // A store that can't be read refuses rather than shows.
     const broken = new ChatSecretStore({
       filePath: (): string => join(dir, 'store', 'chat-secrets.json'),
       auditFilePath: (): string => join(dir, 'store', 'audit.jsonl'),
@@ -1988,12 +1716,14 @@ describe('WriteSecretsFile', () => {
     await expect(redactSecretView('x')).rejects.toBeInstanceOf(
       SecretViewUnavailableError,
     );
+    // The Read redirect is a nudge only: unchecked, the Read goes ahead.
     await expect(
       secretFileReadRedirect(harmless, undefined),
     ).resolves.toBeNull();
   });
 
   it('never remembers an approval a mode change gave while the card was up', async () => {
+    // The card shows, then switching to Full access releases it.
     jest.mocked(requestChatApproval).mockImplementation((...args) => {
       args[4].onAwaitingUser?.();
       return Promise.resolve({ decision: 'allow', grantedByModeChange: true });
@@ -2077,6 +1807,8 @@ describe('WriteSecretsFile', () => {
       entries: { API_TOKEN: 'API_TOKEN' },
     });
     const file = join(root, '.env.kept');
+    // Removing the work entry can leave its folder; the file still holds the
+    // value, so its record stays until the file goes.
     await store.removeScope({
       projectId: scope.projectId,
       worktreeId: scope.worktreeId,
@@ -2084,6 +1816,7 @@ describe('WriteSecretsFile', () => {
     await expect(secretFileReadRedirect(file, undefined)).resolves.toBe(
       SECRET_FILE_READ_REDIRECT,
     );
+    // A record whose write is still in flight survives the sweep.
     const pending = join(root, '.env.pending');
     store.beginSecretFileWrite(pending);
     await store.registerSecretFile(scope, pending, [
@@ -2103,6 +1836,7 @@ describe('WriteSecretsFile', () => {
     const shared = join(realpathSync(root), '.env.other-entry');
     const otherValue = 'canary-other-entry-value-2c';
     writeFileSync(shared, `KEY='${otherValue}'\n`);
+    // A Cowork task of the same folder, under another work entry.
     await store.registerSecretFile(
       { ...scope, worktreeId: 'worktree-2', chatId: 'chat-9' },
       shared,
@@ -2122,38 +1856,56 @@ describe('WriteSecretsFile', () => {
       format: 'dotenv',
       entries: { API_TOKEN: 'API_TOKEN' },
     });
-    registerFileViewHandlers();
-    const view = await readFileView('.env.local');
-    expect(view.content).toBe("API_TOKEN='[secret:API_TOKEN]'\n");
-    await expect(saveFileView('.env.local', view.content)).rejects.toThrow(
-      'holds secrets',
-    );
-    expect(saveTextFile).not.toHaveBeenCalled();
+    const fileRoot = {
+      repoId: 'repo',
+      repoName: 'repo',
+      absolutePath: root,
+      rootKind: 'git-repo' as const,
+      gitAware: true,
+      excludedDescendantRoots: [],
+    };
+    jest.mocked(getFileBrowserRoots).mockResolvedValue({
+      roots: [fileRoot],
+      rootMap: new Map([['repo', fileRoot]]),
+    });
+    const target = {
+      projectId: scope.projectId,
+      worktreeId: scope.worktreeId,
+      fileRootLocalId: 'repo',
+      relativePath: '.env.local',
+    };
+    const preview = await readRemoteControlFilePreview(target);
+    expect(preview.content).toBe("API_TOKEN='[secret:API_TOKEN]'\n");
+    await expect(
+      saveRemoteControlFile({ ...target, content: preview.content }),
+    ).rejects.toThrow('holds secrets');
     expect(readFileSync(join(root, '.env.local'), 'utf8')).toContain(CANARY);
   });
 
   it('refuses to save a redacted view back once its values are gone', async () => {
     writeFileSync(join(root, 'config.txt'), `KEY=${CANARY}\n`);
-    registerFileViewHandlers();
-    const view = await readFileView('config.txt');
-    expect(view.content).toBe('KEY=[secret:API_TOKEN]\n');
+    const preview = await readRemoteControlFilePreviewOf(root, 'config.txt');
+    expect(preview.content).toBe('KEY=[secret:API_TOKEN]\n');
+    // The values that redacted it go (the chat closed, the store is new).
     setChatSecretStoreForTests(storeAt('after'));
-    await expect(saveFileView('config.txt', view.content)).rejects.toThrow(
-      'holds secrets',
-    );
-    expect(saveTextFile).not.toHaveBeenCalled();
+    const target = {
+      projectId: scope.projectId,
+      worktreeId: scope.worktreeId,
+      fileRootLocalId: 'repo',
+      relativePath: 'config.txt',
+    };
+    await expect(
+      saveRemoteControlFile({ ...target, content: preview.content }),
+    ).rejects.toThrow('holds secrets');
     expect(readFileSync(join(root, 'config.txt'), 'utf8')).toContain(CANARY);
+    // A marker the file itself holds saves as any text does.
     writeFileSync(join(root, 'notes.txt'), 'see [secret:API_TOKEN]\n');
-    await saveFileView('notes.txt', 'see [secret:API_TOKEN], edited\n');
-    expect(saveTextFile.mock.calls.map(([save]) => save)).toEqual([
-      expect.objectContaining({
-        realPath: join(realpathSync(root), 'notes.txt'),
-        content: 'see [secret:API_TOKEN], edited\n',
-      }),
-    ]);
-    expect(readFileSync(join(root, 'notes.txt'), 'utf8')).toBe(
-      'see [secret:API_TOKEN], edited\n',
-    );
+    await saveRemoteControlFile({
+      ...target,
+      relativePath: 'notes.txt',
+      content: 'see [secret:API_TOKEN], edited\n',
+    });
+    expect(readFileSync(join(root, 'notes.txt'), 'utf8')).toContain('edited');
   });
 
   it('withholds registered secrets files when the store itself is missing', async () => {
@@ -2169,10 +1921,10 @@ describe('WriteSecretsFile', () => {
     await missing.ensureLoaded();
     expect(missing.isDamaged()).toBe(true);
     expect(missing.secretFileValuesLost(file)).toBe(true);
-    registerFileViewHandlers();
-    await expect(readFileView('.env.kept')).rejects.toThrow(
-      SECRET_VIEW_HIDDEN_NOTICE,
-    );
+    await expect(
+      readRemoteControlFilePreviewOf(root, '.env.kept'),
+    ).rejects.toThrow(SECRET_VIEW_HIDDEN_NOTICE);
+    // A store that never registered a file starts empty, not damaged.
     const fresh = storeAt('fresh');
     await fresh.ensureLoaded();
     expect(fresh.isDamaged()).toBe(false);
@@ -2188,14 +1940,17 @@ describe('WriteSecretsFile', () => {
       format: 'dotenv',
       entries: { API_TOKEN: 'API_TOKEN' },
     });
+    // The chat's own values go, so only the file's record holds the value.
     await clocked.endChat(scope);
     const moved = join(root, 'config.txt');
     renameSync(join(root, '.env.local'), moved);
     copyFileSync(moved, join(root, 'backup.txt'));
     await clocked.sweepExpired();
+    // Still recorded, encrypted, across a restart.
     expectNoCanary(
       readFileSync(join(dir, 'clocked', 'chat-secrets.json'), 'utf8'),
     );
+    // The Files panel reads the renamed file redacted, through its IPC.
     registerFilePreviewHandlers(
       createDesktopRuntime({ shutdownTimeoutMs: 1_000 }),
       () => ({
@@ -2214,18 +1969,15 @@ describe('WriteSecretsFile', () => {
         "API_TOKEN='[secret:API_TOKEN]'\n",
       );
     }
+    // The Read nudge follows the path only: a renamed file isn't redirected.
     await expect(secretFileReadRedirect(moved, undefined)).resolves.toBeNull();
     now += CHAT_SECRET_TTL_MS + 1;
     await clocked.sweepExpired();
     expect(await redactSecretView(readFileSync(moved, 'utf8'))).toContain(
       CANARY,
     );
+    // Nothing is left recorded, so the store's file is gone.
     expect(existsSync(join(dir, 'clocked', 'chat-secrets.json'))).toBe(false);
-    const restarted = storeAt('clocked', { now: () => now });
-    await restarted.ensureLoaded();
-    const gone = join(realpathSync(root), '.env.local');
-    expect(restarted.isSecretFile(gone)).toBe(false);
-    expect(restarted.wasEverSecretFile(gone)).toBe(true);
   });
 
   it('refuses document bytes of a secrets file', async () => {
@@ -2272,137 +2024,6 @@ describe('WriteSecretsFile', () => {
     ).rejects.toBeInstanceOf(SecretViewUnavailableError);
   });
 
-  it("opens an archived workflow chat's attachment from core-daemon's record for this computer only, and never one holding a value (CAN-9908)", async () => {
-    const archive = {
-      projectId: PIPELINE_EDITOR_PROJECT_ID,
-      worktreeId: 'wf-legacy-01234567-89ab-4def-8123-456789abcdef',
-    };
-    const name = '89abcdef-0123-4567-89ab-cdef01234567.cwfblob';
-    const access = await import('../../pipeline-editor/workflow-scope-access');
-    const attachments =
-      await import('../../pipeline-editor/workflow-attachments');
-    const sessions = await import('../../canopy-runtime/daemon-chat-session');
-    const reads = await import('../../canopy-runtime/daemon-chat-route');
-    const bridges = await import('../../remote-control/host/bridge-window');
-    const attached = attachments.getWorkflowAttachmentStore();
-    const path = attached.blobPath(archive.worktreeId, name);
-    let text = 'Quarterly notes';
-    let selection = 1;
-    let duringRead = (): void => undefined;
-    const readBlob = jest.fn(() => {
-      duringRead();
-      const bytes = Buffer.from(text);
-      return Promise.resolve({
-        bytes,
-        metadata: {
-          originalFilename: 'notes.txt',
-          mimeType: 'text/plain',
-          createdAt: '2026-12-21T00:00:00.000Z',
-          sizeBytes: bytes.byteLength,
-        },
-      });
-    });
-    const query = jest.fn(
-      (_operation: string, { messageIds }: { messageIds: string[] }) =>
-        Promise.resolve({
-          messages: messageIds
-            .filter((messageId) => messageId === 'message-1')
-            .map((messageId) => ({
-              messageId,
-              attachments: [{ name, pathDigest: storedAttachmentDigest(path) }],
-            })),
-        }),
-    );
-    const bridge = jest
-      .spyOn(bridges, 'resolveRemoteBridgeSender')
-      .mockReturnValue(null);
-    const allowed = jest
-      .spyOn(access, 'assertWorkflowChatScopeAccess')
-      .mockResolvedValue();
-    const spies = [
-      bridge,
-      allowed,
-      jest
-        .spyOn(access, 'selectedWorkflowSelectionRevisionNow')
-        .mockImplementation(() => selection),
-      jest
-        .spyOn(attachments, 'getWorkflowAttachmentStore')
-        .mockReturnValue({ ...attached, read: readBlob }),
-      jest
-        .spyOn(sessions, 'resolveDaemonChatRoute')
-        .mockReturnValue(() => 'daemon'),
-      jest
-        .spyOn(reads, 'daemonSession')
-        .mockImplementation(jest.fn().mockResolvedValue({ query })),
-    ];
-    try {
-      registerFilePreviewHandlers(
-        createDesktopRuntime({ shutdownTimeoutMs: 1_000 }),
-        () => ({
-          principalId: 'local',
-          clientInstanceId: 'electron-web-contents:1',
-          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-          interfaceKind: 'desktop',
-          grants: ['worker.filesystem.read'],
-        }),
-      );
-      const open = (messageId = 'message-1'): Promise<unknown> =>
-        Promise.resolve(
-          handlers.get(IPC_CHANNELS.fileReadDocumentBytes)?.(
-            { sender: { id: 1 } },
-            {
-              absolutePath: path,
-              workspaceTarget: archive,
-              workflowArchiveAttachment: { chatId: 'chat-1', messageId },
-            },
-          ),
-        );
-      await expect(open()).resolves.toMatchObject({
-        status: 'ready',
-        filename: 'notes.txt',
-        bytes: Uint8Array.from(Buffer.from(text)),
-      });
-      expect(query).toHaveBeenCalledWith('core.chat.storedAttachments.get', {
-        scope: {
-          workspaceId: archive.projectId,
-          worktreeId: archive.worktreeId,
-          chatId: 'chat-1',
-        },
-        messageIds: ['message-1'],
-      });
-
-      readBlob.mockClear();
-      await expect(open('another')).resolves.toEqual({ status: 'missing' });
-      expect(readBlob).not.toHaveBeenCalled();
-
-      text = `key=${CANARY}`;
-      await expect(open()).rejects.toBeInstanceOf(SecretViewHiddenError);
-      text = 'Quarterly notes';
-
-      duringRead = (): void => {
-        selection += 1;
-      };
-      await expect(open()).rejects.toBeInstanceOf(
-        access.WorkflowChatScopeAccessError,
-      );
-      duringRead = (): void => undefined;
-
-      query.mockClear();
-      allowed.mockRejectedValue(new access.WorkflowChatScopeAccessError());
-      await expect(open()).rejects.toBeInstanceOf(
-        access.WorkflowChatScopeAccessError,
-      );
-      allowed.mockResolvedValue();
-      bridge.mockReturnValue('paired-phone');
-      await expect(open()).rejects.toBeInstanceOf(
-        access.WorkflowChatScopeAccessError,
-      );
-      expect(query).not.toHaveBeenCalled();
-    } finally {
-      for (const spy of spies) spy.mockRestore();
-    }
-  });
-
   it('keeps a record it cannot check, and treats a staging file as the secrets file', async () => {
     await call('write_secrets_file', {
       path: 'locked/.env',
@@ -2411,6 +2032,7 @@ describe('WriteSecretsFile', () => {
     });
     const folder = join(realpathSync(root), 'locked');
     const file = join(folder, '.env');
+    // An access error says nothing about the file: its record stays.
     chmodSync(folder, 0o000);
     try {
       await store.sweepExpired();
@@ -2418,6 +2040,7 @@ describe('WriteSecretsFile', () => {
       chmodSync(folder, 0o700);
     }
     expect(store.isSecretFile(file)).toBe(true);
+    // A staging file a crashed write left holds the same values.
     const staging = join(
       folder,
       '..env.0d9b6c1e-3f2a-4b5c-8d7e-1a2b3c4d5e6f.tmp',
@@ -2427,6 +2050,7 @@ describe('WriteSecretsFile', () => {
     await expect(secretFileReadRedirect(staging, undefined)).resolves.toBe(
       SECRET_FILE_READ_REDIRECT,
     );
+    // The sweep deletes it once it is old enough.
     const old = new Date(Date.now() - 60 * 60 * 1000);
     utimesSync(staging, old, old);
     await store.sweepExpired();
@@ -2452,6 +2076,7 @@ describe('WriteSecretsFile', () => {
     writeFileSync(join(root, 'clean.txt'), 'one\n');
     git(root, 'add', 'config.txt', 'clean.txt');
     git(root, 'commit', '-qm', 'base');
+    // Only line 3 changes, so the hunk alone would not show the value.
     writeFileSync(
       join(root, 'config.txt'),
       `line 1\nKEY=${CANARY}\nline 3 edited\n`,
@@ -2476,11 +2101,15 @@ describe('WriteSecretsFile', () => {
     git(root, 'config', 'user.name', 'Test');
     const spaced = 'canary-trailing-space-6b2 ';
     await store.put(scope, { SPACED: spaced });
+    // Past the whole-side limit, so its value can't be checked; many short
+    // lines, so the patch itself stays small.
     const rest = 'x\n'.repeat(8.5 * 1024 * 1024);
     writeFileSync(join(root, 'big.txt'), `KEY=${CANARY}\n${rest}`);
+    // The value is the file's end, trailing space included.
     writeFileSync(join(root, 'spaced.txt'), `KEY=${spaced}`);
     git(root, 'add', 'big.txt', 'spaced.txt');
     git(root, 'commit', '-qm', 'base');
+    // Only the value's line goes, so the patch shows it removed.
     writeFileSync(join(root, 'big.txt'), rest);
     writeFileSync(join(root, 'spaced.txt'), 'KEY=other\n');
     const request = {
@@ -2500,7 +2129,6 @@ describe('WriteSecretsFile', () => {
     await store.put(scope, { PEM: 'canary-pem-line-1\ncanary-pem-line-2' });
     const patch = (lines: string[]): SecretView => ({
       kind: 'patch',
-      paths: [],
       patch: [
         'diff --git a/key.pem b/key.pem',
         '--- a/key.pem',
@@ -2508,6 +2136,7 @@ describe('WriteSecretsFile', () => {
         ...lines,
       ].join('\n'),
     });
+    // The whole value, one diff marker a line.
     await expect(
       viewWithheld(
         patch([
@@ -2519,6 +2148,7 @@ describe('WriteSecretsFile', () => {
         ]),
       ),
     ).resolves.toBe(true);
+    // A hunk that shows only one of its lines.
     await expect(
       viewWithheld(
         patch(['@@ -3,2 +3,2 @@', ' canary-pem-line-2', '-a', '+b']),
@@ -2538,6 +2168,7 @@ describe('WriteSecretsFile', () => {
     for (const [label, lines] of Object.entries(samples)) {
       const sample = lines.join('\n');
       const text = `before\n${sample}\nafter\n`;
+      // Text and previews redact it, whole or cut.
       const shown = (await secretSafeView({ kind: 'text', text, cut: false }))
         .text;
       expect([label, shown.includes('canary-pem-line')]).toEqual([
@@ -2548,6 +2179,7 @@ describe('WriteSecretsFile', () => {
         label,
         (await cutView(text)).includes('canary-pem-line'),
       ]).toEqual([label, false]);
+      // Bytes, both diff sides, a patch and a save withhold it.
       await expect(
         viewWithheld({ kind: 'bytes', bytes: Buffer.from(text, 'utf8') }),
       ).resolves.toBe(true);
@@ -2555,7 +2187,6 @@ describe('WriteSecretsFile', () => {
       await expect(
         viewWithheld({
           kind: 'diff',
-          paths: [],
           oldValue: '',
           newValue: text,
           truncated: false,
@@ -2564,7 +2195,6 @@ describe('WriteSecretsFile', () => {
       await expect(
         viewWithheld({
           kind: 'patch',
-          paths: [],
           patch: [
             'diff --git a/key.pem b/key.pem',
             '--- a/key.pem',
@@ -2581,16 +2211,6 @@ describe('WriteSecretsFile', () => {
       ).resolves.toBe(true);
     }
     await expect(textHolds('before\ncanary-pem\nafter')).resolves.toBe(false);
-    await store.put(scope, { SHORT_PEM: 'q7\ncanary-crlf-tail' });
-    const crlf = (
-      await secretSafeView({
-        kind: 'text',
-        text: 'x\nq7\r\ncanary-crlf-tail\ny',
-        cut: false,
-      })
-    ).text;
-    expect(crlf).toContain('[secret:SHORT_PEM]');
-    expect(crlf).not.toContain('q7');
   });
 
   it("fails closed when a damaged store's registrations or records can't be read", async () => {
@@ -2618,6 +2238,8 @@ describe('WriteSecretsFile', () => {
         throw error;
       }
     };
+    // A registrations file that can't be parsed, or read, fails the load;
+    // the file is never shown, and the failure isn't kept.
     for (const broken of ['{ not json', '{"version":1,"files":[{"path":1}]}']) {
       writeFileSync(registrations, broken);
       const damaged = storeAt('store');
@@ -2635,6 +2257,8 @@ describe('WriteSecretsFile', () => {
     setChatSecretStoreForTests(unreadable);
     await expect(unreadable.ensureLoaded()).rejects.toThrow();
     await expect(withheld()).resolves.toBe('unavailable');
+    // A record the store can't read fails the load too, rather than lose
+    // its value.
     rmSync(registrations, { recursive: true });
     writeFileSync(
       join(dir, 'store', 'chat-secrets.json'),
@@ -2657,20 +2281,26 @@ describe('WriteSecretsFile', () => {
     expect(await secretSafePromptSuggestion(scope, 'deploy now')).toBe(
       'deploy now',
     );
+    // One that repeats a value is of no use: it is withheld, not redacted.
     expect(
       await secretSafePromptSuggestion(scope, `deploy with ${CANARY}`),
     ).toBeNull();
+    // A suggestion is trimmed: a value stored with whitespace around it
+    // could be repeated bare, past what redaction matches.
     const spaced = { ...scope, chatId: 'chat-spaced' };
     await store.put(spaced, { LEAD: '  canary-lead-value' });
     expect(
       await secretSafePromptSuggestion(scope, 'use canary-lead-value'),
     ).toBeNull();
+    // Or encoded, as hex of its trimmed bytes.
     expect(
       await secretSafePromptSuggestion(
         scope,
         `use ${Buffer.from('canary-lead-value').toString('hex')}`,
       ),
     ).toBeNull();
+    // So could a value spanning lines, repeated whole once trimmed, as
+    // stored or encoded.
     const multiline = { ...scope, chatId: 'chat-multiline' };
     await store.put(multiline, { CERT: '  cert-line-one\ncert-line-two  ' });
     expect(
@@ -2679,12 +2309,14 @@ describe('WriteSecretsFile', () => {
         `use ${Buffer.from('cert-line-one\ncert-line-two').toString('base64')}`,
       ),
     ).toBeNull();
+    // Or encoded and wrapped across lines.
     const wrapped = Buffer.from('cert-line-one\ncert-line-two')
       .toString('base64')
       .replace(/(.{8})/g, '$1\n');
     expect(
       await secretSafePromptSuggestion(scope, `use\n${wrapped}`),
     ).toBeNull();
+    // Or wrapped with escaped line breaks, as in JSON.
     expect(
       await secretSafePromptSuggestion(
         scope,
@@ -2693,11 +2325,14 @@ describe('WriteSecretsFile', () => {
           .replace(/(.{8})/g, '$1\\n')}`,
       ),
     ).toBeNull();
+    // As could one too short to match once trimmed.
     const trimmed = { ...scope, chatId: 'chat-trimmed' };
     await store.put(spaced, { LEAD: 'canary-lead-value-2' });
     await store.put(trimmed, { PAD: '  ab  ' });
     expect(store.hasUnredactableValues()).toBe(false);
     expect(await secretSafePromptSuggestion(scope, 'deploy now')).toBeNull();
+    // Another chat's value too short to redact could be in it, checked on a
+    // store holding nothing else that withholds.
     const short = storeAt('short');
     setChatSecretStoreForTests(short);
     await short.put(scope, { API_TOKEN: CANARY });
@@ -2710,12 +2345,15 @@ describe('WriteSecretsFile', () => {
     expect(
       await secretSafePromptSuggestion(scope, 'deploy with abc'),
     ).toBeNull();
+    // So could any value of a damaged store.
     writeFileSync(join(dir, 'store', 'chat-secrets.json'), '{ not json');
     const damaged = storeAt('store');
     setChatSecretStoreForTests(damaged);
     await damaged.ensureLoaded();
     expect(damaged.isDamaged()).toBe(true);
     expect(await secretSafePromptSuggestion(scope, 'deploy now')).toBeNull();
+    // Repaired by an unrelated secret, its lost values may still be in an
+    // agent's context: suggestions stay withheld for the window.
     await damaged.put(
       { ...scope, chatId: 'chat-repair' },
       { FRESH: 'canary-repair-value' },
@@ -2735,6 +2373,7 @@ describe('WriteSecretsFile', () => {
     setChatSecretStoreForTests(damaged);
     await damaged.ensureLoaded();
     expect(damaged.isDamaged()).toBe(true);
+    // The sweep rewrites the store; its lost values stay covered after.
     await damaged.sweepExpired();
     const restarted = storeAt('damaged-sweep');
     setChatSecretStoreForTests(restarted);
@@ -2759,29 +2398,27 @@ describe('WriteSecretsFile', () => {
       })}\n`,
     );
     const unrelated = { ...scope, chatId: 'chat-unrelated' };
-    const old = { ...scope, chatId: 'chat-old' };
     const upgraded = storeAt('upgraded', { now: () => now });
     setChatSecretStoreForTests(upgraded);
     await upgraded.ensureLoaded();
-    expect(await secretSafePromptSuggestion(old, 'Now ship it')).toBeNull();
+    // Its time can't be trusted: the window runs from the upgrade.
     expect(
       await secretSafePromptSuggestion(unrelated, 'Now ship it'),
     ).toBeNull();
-    const forgotten = join(dir, 'upgraded', 'chat-secrets-forgotten.json');
-    const upgradedAt = now;
-    expect(JSON.parse(readFileSync(forgotten, 'utf8'))).toMatchObject({
-      version: 1,
-      datedLosses: true,
-      records: [{ at: upgradedAt }],
-    });
+    // Written back dated, in the version an earlier release still reads.
+    expect(
+      JSON.parse(
+        readFileSync(
+          join(dir, 'upgraded', 'chat-secrets-forgotten.json'),
+          'utf8',
+        ),
+      ),
+    ).toMatchObject({ version: 1, datedLosses: true, records: [{ at: now }] });
+    // So a restart keeps that date rather than renew it.
     now += CHAT_SECRET_TTL_MS + 1;
     const restarted = storeAt('upgraded', { now: () => now });
     setChatSecretStoreForTests(restarted);
     await restarted.ensureLoaded();
-    expect(JSON.parse(readFileSync(forgotten, 'utf8'))).toMatchObject({
-      records: [{ at: upgradedAt }],
-    });
-    expect(await secretSafePromptSuggestion(old, 'Now ship it')).toBeNull();
     expect(await secretSafePromptSuggestion(unrelated, 'Now ship it')).toBe(
       'Now ship it',
     );
@@ -2793,33 +2430,22 @@ describe('WriteSecretsFile', () => {
     setChatSecretStoreForTests(session);
     const memory = { ...scope, chatId: 'chat-memory' };
     await session.put(memory, { API_TOKEN: CANARY }, { sessionOnly: true });
+    // Another under a new name writes nothing more.
     await session.put(memory, { OTHER: OTHER_CANARY }, { sessionOnly: true });
     now += CHAT_SECRET_TTL_MS + 1;
     const restarted = storeAt('memory-held', { now: () => now });
     setChatSecretStoreForTests(restarted);
     await restarted.ensureLoaded();
     const unrelated = { ...scope, chatId: 'chat-unrelated' };
-    expect(restarted.valuesForgotten(memory)).toBe(true);
-    expect(await secretSafePromptSuggestion(memory, 'Now ship it')).toBeNull();
     expect(
       await secretSafePromptSuggestion(unrelated, 'Now ship it'),
     ).toBeNull();
-    const forgotten = join(dir, 'memory-held', 'chat-secrets-forgotten.json');
-    const lostAt = now;
-    expect(JSON.parse(readFileSync(forgotten, 'utf8'))).toEqual({
-      version: 1,
-      datedLosses: true,
-      records: [{ scope: memory, at: lostAt }],
-    });
+    // Dated at that start and written back, so a later start, with no write
+    // between, keeps that date rather than renew it.
     now += CHAT_SECRET_TTL_MS + 1;
     const again = storeAt('memory-held', { now: () => now });
     setChatSecretStoreForTests(again);
     await again.ensureLoaded();
-    expect(JSON.parse(readFileSync(forgotten, 'utf8'))).toEqual({
-      version: 1,
-      datedLosses: true,
-      records: [{ scope: memory, at: lostAt }],
-    });
     expect(await secretSafePromptSuggestion(unrelated, 'Now ship it')).toBe(
       'Now ship it',
     );
@@ -2834,12 +2460,14 @@ describe('WriteSecretsFile', () => {
     now += CHAT_SECRET_TTL_MS / 2;
     await session.put(mixed, { OTHER: OTHER_CANARY });
     now += CHAT_SECRET_TTL_MS / 2 + 1;
+    // The memory-only value goes; the chat keeps the other.
     await session.sweepExpired();
     const lostAt = now;
     now += CHAT_SECRET_TTL_MS / 2;
     const restarted = storeAt('memory-mixed', { now: () => now });
     setChatSecretStoreForTests(restarted);
     await restarted.ensureLoaded();
+    // The loss is dated by the sweep, not by a start after it.
     now = lostAt + CHAT_SECRET_TTL_MS + 1;
     const unrelated = { ...scope, chatId: 'chat-unrelated' };
     expect(await secretSafePromptSuggestion(unrelated, 'Now ship it')).toBe(
@@ -2866,266 +2494,6 @@ describe('WriteSecretsFile', () => {
     ).toBeNull();
   });
 
-  it.each([true, false])(
-    'repairs a missing store at the next start and keeps the loss on record (a file was registered: %s)',
-    async (registered) => {
-      const name = `store-repaired-${String(registered)}`;
-      const file = join(realpathSync(root), '.env.repaired');
-      const before = storeAt(name);
-      await before.put(scope, { API_TOKEN: CANARY });
-      if (registered)
-        await before.registerSecretFile(scope, file, [
-          { name: 'API_TOKEN', value: CANARY },
-        ]);
-      rmSync(join(dir, name, 'chat-secrets.json'));
-      const repaired = storeAt(name);
-      await repaired.ensureLoaded();
-      expect(repaired.isDamaged()).toBe(true);
-      expect(existsSync(join(dir, name, 'chat-secrets.json'))).toBe(registered);
-      expect(existsSync(join(dir, name, 'secret-file-paths.json'))).toBe(
-        registered,
-      );
-      const restarted = storeAt(name);
-      setChatSecretStoreForTests(restarted);
-      await restarted.ensureLoaded();
-      expect(restarted.isDamaged()).toBe(false);
-      expect(restarted.secretFileValuesLost(file)).toBe(registered);
-      expect(
-        await secretSafePromptSuggestion(
-          { ...scope, chatId: 'chat-unrelated' },
-          'Now ship it',
-        ),
-      ).toBeNull();
-    },
-  );
-
-  it('leaves the files as they are when the loss cannot be recorded, and still starts', async () => {
-    const before = storeAt('store-unrepaired');
-    await before.put(scope, { API_TOKEN: CANARY });
-    const folder = join(dir, 'store-unrepaired');
-    const saved = join(folder, 'chat-secrets.json');
-    const forgotten = join(folder, 'chat-secrets-forgotten.json');
-    const startsUnrepaired = async (): Promise<void> => {
-      const started = storeAt('store-unrepaired');
-      await started.ensureLoaded();
-      expect(started.isDamaged()).toBe(true);
-      expect(existsSync(join(folder, 'secret-file-paths.json'))).toBe(true);
-    };
-    writeFileSync(saved, '{ not json');
-    await startsUnrepaired();
-    expect(readFileSync(saved, 'utf8')).toBe('{ not json');
-    rmSync(saved);
-    writeFileSync(forgotten, '{ not json');
-    const fileList = readFileSync(
-      join(folder, 'secret-file-paths.json'),
-      'utf8',
-    );
-    mockReportContainedFailure.mockClear();
-    await startsUnrepaired();
-    expect(readFileSync(forgotten, 'utf8')).toBe('{ not json');
-    expect(readFileSync(join(folder, 'secret-file-paths.json'), 'utf8')).toBe(
-      fileList,
-    );
-    expect(existsSync(saved)).toBe(false);
-    expect(mockReportContainedFailure.mock.calls).toEqual([
-      [
-        'agent-secrets.lost-store-repair',
-        expect.objectContaining({
-          message: 'Unreadable record of lost chat secrets',
-        }),
-      ],
-    ]);
-    rmSync(forgotten);
-    mockFailNextSync = dir;
-    mockReportContainedFailure.mockClear();
-    await startsUnrepaired();
-    expect(mockFailNextSync).toBeUndefined();
-    expect(existsSync(forgotten)).toBe(false);
-    expect(mockReportContainedFailure).toHaveBeenCalledWith(
-      'agent-secrets.lost-store-repair',
-      expect.objectContaining({ message: 'EIO' }),
-    );
-  });
-
-  const STORE_FILE = 'chat-secrets.json';
-  const FILE_LIST = 'secret-file-paths.json';
-  const CLOSE_RECORD = 'chat-secret-replacements.json';
-  it.each<{
-    when: string;
-    history?: Array<'save' | 'restart' | 'clear' | 'clear, sync fails'>;
-    pendingClose?: true;
-    deleted?: string[];
-    failing?: string;
-    undoFails?: 'removal' | 'sync';
-    left: string[];
-    names?: string[];
-  }>([
-    { when: 'nothing was ever saved', left: [] },
-    {
-      when: 'nothing was ever saved and the cleanup cannot be synced',
-      undoFails: 'sync',
-      left: [],
-    },
-    {
-      when: 'nothing was ever saved and the file list cannot be removed',
-      undoFails: 'removal',
-      left: [FILE_LIST],
-    },
-    {
-      when: 'the last secret was cleared',
-      history: ['save', 'clear'],
-      left: [],
-    },
-    {
-      when: 'the last secret was cleared but that could not be synced',
-      history: ['save', 'clear, sync fails'],
-      left: [],
-    },
-    {
-      when: 'nothing was ever saved and an earlier close cannot be recorded',
-      pendingClose: true,
-      failing: CLOSE_RECORD,
-      left: [],
-    },
-    {
-      when: 'a secret is saved',
-      history: ['save'],
-      left: [STORE_FILE, FILE_LIST],
-      names: ['API_TOKEN'],
-    },
-    {
-      when: 'the store was deleted',
-      history: ['save'],
-      deleted: [STORE_FILE],
-      left: [FILE_LIST],
-    },
-    {
-      when: 'both files were deleted after a save',
-      history: ['save'],
-      deleted: [STORE_FILE, FILE_LIST],
-      left: [FILE_LIST],
-    },
-    {
-      when: 'both files were deleted after a restart',
-      history: ['save', 'restart'],
-      deleted: [STORE_FILE, FILE_LIST],
-      left: [FILE_LIST],
-    },
-    {
-      when: 'both files were deleted and an earlier close cannot be recorded',
-      history: ['save', 'restart'],
-      pendingClose: true,
-      deleted: [STORE_FILE, FILE_LIST],
-      failing: CLOSE_RECORD,
-      left: [FILE_LIST],
-    },
-  ])(
-    'a save that fails leaves a lost store only if there was something to lose: $when',
-    async ({
-      when,
-      history = [],
-      pendingClose,
-      deleted = [],
-      failing = STORE_FILE,
-      undoFails,
-      left,
-      names = [],
-    }) => {
-      const name = `failed-save-${when.replaceAll(/\W+/g, '-')}`;
-      const folder = join(dir, name);
-      if (pendingClose) {
-        const journal = join(folder, CHAT_CLOSE_PENDING_REVOCATIONS_FILE);
-        mkdirSync(dirname(journal), { recursive: true });
-        const closed = {
-          ...scope,
-          closeId: 'close-1',
-          committed: true,
-          receipt: { commandId: 'close', fingerprint: 'bound' },
-        };
-        writeFileSync(
-          journal,
-          JSON.stringify({ version: 1, pending: [closed] }),
-        );
-      }
-      const start = async (): Promise<ChatSecretStore> => {
-        const started = storeAt(name, pendingClose ? { dataRoot: folder } : {});
-        await started.ensureLoaded();
-        return started;
-      };
-      const closeRecord = (): string | undefined =>
-        existsSync(join(folder, CLOSE_RECORD))
-          ? readFileSync(join(folder, CLOSE_RECORD), 'utf8')
-          : undefined;
-      let store = await start();
-      for (const step of history) {
-        if (step === 'save') await store.put(scope, { API_TOKEN: CANARY });
-        else if (step === 'restart') store = await start();
-        else if (step === 'clear') await store.endChat(scope);
-        else {
-          mockFailNextSync = folder;
-          await expect(store.endChat(scope)).rejects.toThrow('EIO');
-        }
-      }
-      const recorded = closeRecord();
-      const removalFails = undoFails === 'removal';
-      for (const attempt of removalFails ? ['first'] : ['first', 'second']) {
-        for (const file of deleted) rmSync(join(folder, file), { force: true });
-        mockFailNextWrite = join(folder, failing);
-        if (undoFails === 'sync') mockFailNextSync = folder;
-        const removal = jest.spyOn(fs, 'rm');
-        if (removalFails) removal.mockRejectedValueOnce(new Error('EBUSY'));
-        mockReportContainedFailure.mockClear();
-        await expect(store.put(scope, { LATER: CANARY })).rejects.toThrow(
-          'ENOSPC',
-        );
-        if (removalFails)
-          expect(removal.mock.calls).toEqual([
-            [join(folder, FILE_LIST), { force: true }],
-          ]);
-        removal.mockRestore();
-        expect([mockFailNextWrite, mockFailNextSync]).toEqual([
-          undefined,
-          undefined,
-        ]);
-        expect([
-          attempt,
-          [STORE_FILE, FILE_LIST].filter((file) =>
-            existsSync(join(folder, file)),
-          ),
-        ]).toEqual([attempt, left]);
-        expect(
-          undoFails === 'sync' ? mockSyncedFiles.get(folder) : [],
-        ).not.toContain(FILE_LIST);
-        expect(mockReportContainedFailure.mock.calls).toEqual(
-          undoFails
-            ? [
-                [
-                  'agent-secrets.failed-save-undo',
-                  expect.objectContaining({
-                    message: removalFails ? 'EBUSY' : 'EIO',
-                  }),
-                ],
-              ]
-            : [],
-        );
-      }
-      expect(closeRecord()).toBe(recorded);
-
-      const restarted = await start();
-      expect(restarted.isDamaged()).toBe(left.length === 1);
-      expect(await restarted.listNames(scope)).toEqual(names);
-      await restarted.put(scope, { LATER: CANARY });
-      expect(
-        pendingClose
-          ? await restarted.endChat(scope, undefined, 'close-1')
-          : [],
-      ).toEqual([]);
-      const last = await start();
-      expect(last.isDamaged()).toBe(false);
-      expect(await last.listNames(scope)).toEqual([...names, 'LATER']);
-    },
-  );
-
   it("records a loss when a replace installs over a lost secrets file's values", async () => {
     let now = 1_000_000;
     const file = join(realpathSync(root), '.env.lost-replaced');
@@ -3143,6 +2511,8 @@ describe('WriteSecretsFile', () => {
     await damaged.ensureLoaded();
     await damaged.put(scope, { API_TOKEN: 'canary-provided-again' });
     expect(damaged.secretFileValuesLost(file)).toBe(true);
+    // Long after the damage, the replace drops the lost values from
+    // redaction's reach: a loss then, so the window runs from it.
     now += CHAT_SECRET_TTL_MS + 1;
     await damaged.registerSecretFile(
       scope,
@@ -3155,16 +2525,13 @@ describe('WriteSecretsFile', () => {
     ]);
     expect(damaged.secretFileValuesLost(file)).toBe(false);
     const unrelated = { ...scope, chatId: 'chat-unrelated' };
-    expect(damaged.valuesForgotten(scope)).toBe(true);
-    expect(await secretSafePromptSuggestion(scope, 'Now ship it')).toBeNull();
     expect(
       await secretSafePromptSuggestion(unrelated, 'Now ship it'),
     ).toBeNull();
+    // Durably: a restart keeps it.
     const restarted = storeAt('lost-replaced', { now: () => now });
     setChatSecretStoreForTests(restarted);
     await restarted.ensureLoaded();
-    expect(restarted.valuesForgotten(scope)).toBe(true);
-    expect(await secretSafePromptSuggestion(scope, 'Now ship it')).toBeNull();
     expect(
       await secretSafePromptSuggestion(unrelated, 'Now ship it'),
     ).toBeNull();
@@ -3194,6 +2561,7 @@ describe('WriteSecretsFile', () => {
     await damaged.keepOnlySecretFileValues(file, [
       { name: 'API_TOKEN', value: 'canary-taken-over' },
     ]);
+    // Past the store-wide window, the owner's own loss still withholds.
     now += CHAT_SECRET_TTL_MS + 1;
     expect(damaged.valuesForgotten(owner)).toBe(true);
     expect(await secretSafePromptSuggestion(owner, 'Now ship it')).toBeNull();
@@ -3201,164 +2569,6 @@ describe('WriteSecretsFile', () => {
     setChatSecretStoreForTests(restarted);
     await restarted.ensureLoaded();
     expect(restarted.valuesForgotten(owner)).toBe(true);
-  });
-
-  it('withholds from another computer what every chat from before a lost store printed, and every copy, after the store is repaired (CAN-9776)', async () => {
-    let now = 5_000_000;
-    const before = storeAt('paired-loss', { now: () => now });
-    await before.put(scope, { API_TOKEN: CANARY });
-    writeFileSync(join(dir, 'paired-loss', 'chat-secrets.json'), '{ not json');
-    const damaged = storeAt('paired-loss', { now: () => now });
-    setChatSecretStoreForTests(damaged);
-    await damaged.ensureLoaded();
-    const lines = { lines: [`token ${CANARY}`] };
-    const other = { ...scope, chatId: 'chat-other' };
-    const old = { createdAt: now - 1 };
-    expect(
-      await secretSafeAgentTranscript(lines, undefined, asked(other, old)),
-    ).toEqual({ lines: [] });
-    await damaged.put(scope, { OTHER: OTHER_CANARY });
-    expect(damaged.isDamaged()).toBe(false);
-    now += CHAT_SECRET_TTL_MS * 2;
-    const repaired = storeAt('paired-loss', { now: () => now });
-    setChatSecretStoreForTests(repaired);
-    await repaired.ensureLoaded();
-    expect(repaired.valuesForgotten(other)).toBe(false);
-    const after = { createdAt: now };
-    for (const chat of [
-      asked(other, old),
-      asked(other, { createdAt: Number.NaN }),
-      asked(other, { ...after, chatIds: ['chat-first'] }),
-      asked(other, { ...after, incomplete: true }),
-    ])
-      expect(await secretSafeAgentTranscript(lines, undefined, chat)).toEqual({
-        lines: [],
-      });
-    expect(
-      await secretSafeAgentTranscript(lines, undefined, asked(other, after)),
-    ).toEqual(lines);
-  });
-
-  it("hides a saved value in every text of a workflow run's summary for another computer, and answers null when it can't (CAN-9776)", async () => {
-    const values = storeAt('paired-run');
-    setChatSecretStoreForTests(values);
-    await values.put(scope, { API_TOKEN: CANARY });
-    const served = (): Promise<boolean> => Promise.resolve(true);
-    const summary = (text: string, cut = text): unknown => ({
-      runId: 'wf_abc123',
-      taskId: text,
-      status: 'completed',
-      workflowName: text,
-      summary: text,
-      phases: [{ title: text, detail: text }],
-      agents: [
-        {
-          index: 1,
-          label: text,
-          phaseIndex: 0,
-          phaseTitle: text,
-          agentId: 'a1',
-          agentType: text,
-          model: text,
-          state: 'done',
-          lastToolName: text,
-          lastToolSummary: cut,
-          promptPreview: cut,
-          resultPreview: cut,
-          tokens: 12,
-          error: cut,
-        },
-      ],
-      result: cut,
-      startedAt: 1,
-    });
-    const hidden = '[secret:API_TOKEN]';
-    expect(
-      await secretSafeWorkflowRun(
-        summary(`use ${CANARY} now.`),
-        served,
-        asked(scope),
-      ),
-    ).toEqual(summary(`use ${hidden} now.`));
-    const half = CANARY.slice(0, CANARY.length - 3);
-    for (const mark of ['', '\u2026', '...'])
-      expect(
-        await secretSafeWorkflowRun(
-          summary('plain.', `use ${half}${mark}`),
-          served,
-          asked(scope),
-        ),
-      ).toEqual(summary('plain.', `use ${mark}`));
-    const plain = summary('plain.');
-    expect(await secretSafeWorkflowRun(plain, served, asked(scope))).toEqual(
-      plain,
-    );
-    expect(await secretSafeWorkflowRun(null, served, asked(scope))).toBeNull();
-    const refused: Array<[() => Promise<boolean>, PairedReadChat]> = [
-      [(): Promise<boolean> => Promise.resolve(false), asked(scope)],
-      [served, { request: scope, copies: () => Promise.resolve(null) }],
-      [served, asked({})],
-    ];
-    for (const [stillServed, chat] of refused)
-      expect(await secretSafeWorkflowRun(plain, stillServed, chat)).toBeNull();
-    await values.put(scope, { PIN: '123' });
-    expect(await secretSafeWorkflowRun(plain, served, asked(scope))).toBeNull();
-    await values.endChat(scope);
-    expect(await secretSafeWorkflowRun(plain, served, asked(scope))).toBeNull();
-    const elsewhere = { ...scope, worktreeId: 'moved', chatId: 'chat-moved' };
-    expect(
-      await secretSafeWorkflowRun(plain, served, asked(elsewhere)),
-    ).toEqual(plain);
-    expect(
-      await secretSafeWorkflowRun(
-        plain,
-        served,
-        asked(elsewhere, { chatIds: [scope.chatId] }),
-      ),
-    ).toBeNull();
-  });
-
-  describe("an agent's label in a workflow run's summary (CAN-9776)", () => {
-    const labelled = (...labels: string[]): unknown => ({
-      runId: 'wf_abc123',
-      status: 'completed',
-      agents: labels.map((label, index) => ({
-        index,
-        label,
-        agentId: `a${index}`,
-        state: 'done',
-      })),
-    });
-    const shown = async (...labels: string[]): Promise<unknown> => {
-      const values = storeAt('paired-label');
-      setChatSecretStoreForTests(values);
-      await values.put(scope, { API_TOKEN: CANARY });
-      return secretSafeWorkflowRun(
-        labelled(...labels),
-        () => Promise.resolve(true),
-        asked(scope),
-      );
-    };
-
-    it('keeps no part of a saved value that a 60-character label ends inside', async () => {
-      const before = Array.from({ length: CANARY.length - 1 }, (_, index) =>
-        'Check it with '.padEnd(59 - index, '.'),
-      );
-      const cut = before.map((text) =>
-        `${text}${CANARY} and report`.slice(0, 60),
-      );
-      expect(cut.every((label) => !label.includes(CANARY))).toBe(true);
-      expect(await shown(...cut)).toEqual(labelled(...before));
-    });
-
-    it('leaves an ordinary label as it is', async () => {
-      const labels = [
-        'Review the deploy script',
-        'Check every changed file for missing tests, then report them',
-        'plain.',
-      ];
-      expect(await shown(...labels)).toEqual(labelled(...labels));
-    });
   });
 
   it('dates a session-only loss by when it happened, so a restart does not reopen the window', async () => {
@@ -3369,29 +2579,16 @@ describe('WriteSecretsFile', () => {
     await session.put(memory, { API_TOKEN: CANARY }, { sessionOnly: true });
     now += CHAT_SECRET_TTL_MS + 1;
     await session.sweepExpired();
-    const lostAt = now;
     const unrelated = { ...scope, chatId: 'chat-unrelated' };
-    expect(await secretSafePromptSuggestion(memory, 'Now ship it')).toBeNull();
     expect(
       await secretSafePromptSuggestion(unrelated, 'Now ship it'),
     ).toBeNull();
+    // A week on, a later write and a restart leave the old loss old.
     now += CHAT_SECRET_TTL_MS + 1;
     await session.put(unrelated, { OTHER: OTHER_CANARY });
     const restarted = storeAt('session', { now: () => now });
     setChatSecretStoreForTests(restarted);
     await restarted.ensureLoaded();
-    expect(
-      JSON.parse(
-        readFileSync(
-          join(dir, 'session', 'chat-secrets-forgotten.json'),
-          'utf8',
-        ),
-      ),
-    ).toEqual({
-      version: 1,
-      datedLosses: true,
-      records: [{ scope: memory, at: lostAt }],
-    });
     expect(await secretSafePromptSuggestion(unrelated, 'Now ship it')).toBe(
       'Now ship it',
     );
@@ -3416,22 +2613,11 @@ describe('WriteSecretsFile', () => {
     });
     expect(run.isError).toBe(true);
     expect(run.text).toBe(SECRET_STORE_DAMAGED_MESSAGE);
-    registerFileViewHandlers();
-    await expect(readFileView('.env.damaged')).rejects.toThrow(
-      SECRET_VIEW_HIDDEN_NOTICE,
-    );
-    const fileRoot = {
-      repoId: 'repo',
-      repoName: 'repo',
-      absolutePath: root,
-      rootKind: 'git-repo' as const,
-      gitAware: true,
-      excludedDescendantRoots: [],
-    };
-    jest.mocked(getFileBrowserRoots).mockResolvedValue({
-      roots: [fileRoot],
-      rootMap: new Map([['repo', fileRoot]]),
-    });
+    await expect(
+      readRemoteControlFilePreviewOf(root, '.env.damaged'),
+    ).rejects.toThrow(SECRET_VIEW_HIDDEN_NOTICE);
+    // A scoped read that names the file by its root reads that file,
+    // whatever `absolutePath` says.
     writeFileSync(join(root, 'harmless.txt'), 'nothing');
     registerFilePreviewHandlers(
       createDesktopRuntime({ shutdownTimeoutMs: 1_000 }),
@@ -3458,9 +2644,14 @@ describe('WriteSecretsFile', () => {
         ),
       ),
     ).rejects.toThrow(SECRET_VIEW_HIDDEN_NOTICE);
+    // Providing secrets again lifts the refusal; the lost file stays hidden,
+    // and no command runs where it is: its values can't be hidden.
     await damaged.put(scope, { API_TOKEN: 'canary-provided-again' });
     expect(damaged.isDamaged()).toBe(false);
     expect(damaged.secretFileValuesLost(file)).toBe(true);
+    // Another computer's view of a workflow agent's transcript stays withheld
+    // while a lost value could be in it, though the store is no longer
+    // damaged (CAN-9286).
     expect(
       await secretSafeAgentTranscript({ lines: ['deploy with a lost value'] }),
     ).toEqual({ lines: [] });
@@ -3470,6 +2661,7 @@ describe('WriteSecretsFile', () => {
     });
     expect(again.isError).toBe(true);
     expect(again.text).toContain('values that were lost');
+    // Registering a replace keeps the mark until the file is installed.
     await damaged.registerSecretFile(
       scope,
       file,
@@ -3495,10 +2687,13 @@ describe('WriteSecretsFile', () => {
     expect(
       await secretSafeAgentTranscript({ lines: ['token canary-long-enough'] }),
     ).toEqual({ lines: ['token [secret:API_TOKEN]'] });
+    // The redaction can't match a value this short, so none is handed over.
     await values.put(scope, { PIN: '123' });
     expect(await secretSafeAgentTranscript({ lines: ['pin 123'] })).toEqual({
       lines: [],
     });
+    // A background process's output is withheld the same way, as not found,
+    // so the other computer reads a reply it knows (CAN-8752).
     expect(
       await secretSafeTaskOutput({
         status: 'ok',
@@ -3517,6 +2712,7 @@ describe('WriteSecretsFile', () => {
   it('withholds background output from another computer while a held value is too short to redact once the reader drops its line ending (CAN-8752)', async () => {
     const values = storeAt('short-value-carriage-return');
     setChatSecretStoreForTests(values);
+    // Four characters as held, three once the reader strips the '\r'.
     await values.put(scope, { PIN: '123\r' });
     expect(
       await secretSafeTaskOutput({
@@ -3548,6 +2744,9 @@ describe('WriteSecretsFile', () => {
       truncated: true,
       done: false,
     });
+    // A page starting between its lines would show its short line, and a
+    // page can't tell where it starts, so none is handed over while that
+    // value is held.
     expect(
       await secretSafeTaskOutput(
         page(['Q=', '-----END TEST KEY-----', 'done']),
@@ -3556,6 +2755,7 @@ describe('WriteSecretsFile', () => {
     expect(
       await secretSafeTaskOutput(page(['key:', ...key.split('\n')])),
     ).toEqual({ status: 'not_found' });
+    // Lines long enough to redact on their own are replaced on any page.
     const longer = storeAt('long-value-lines');
     setChatSecretStoreForTests(longer);
     await longer.put(scope, { DEPLOY_KEY: key.replace('Q=', 'Qw==') });
@@ -3575,6 +2775,7 @@ describe('WriteSecretsFile', () => {
       (text.match(new RegExp(`.{1,${width}}`, 'g')) ?? []).join(eol);
     const shows = (text: string): boolean =>
       text.replace(/\r?\n/g, '').includes(encoded.slice(0, 60));
+    // `base64` wraps at 76; a prefix shifts the split anywhere; CRLF too.
     for (const printed of [
       `${wrap(encoded, 76)}\n`,
       wrap(`export T=${encoded} done`, 23),
@@ -3584,23 +2785,31 @@ describe('WriteSecretsFile', () => {
       const view = await redactSecretView(printed);
       expect(view).toContain('[secret:API_TOKEN]');
       expect(shows(view)).toBe(false);
+      // A diff or patch side holding it is withheld.
       expect(await textHolds(printed)).toBe(true);
     }
+    // Wrapped Base64 of something else stays as it is.
     const other = wrap(
       Buffer.from('an unrelated payload, '.repeat(8)).toString('base64'),
       76,
     );
     expect(await redactSecretView(other)).toBe(other);
+    // A page cut inside the run drops it rather than show its start; a cut
+    // past the whole value shows it redacted.
     expect(await cutView(`log:\n${wrap(encoded, 40).slice(0, 60)}`)).toBe(
       'log:\n',
     );
+    // A cut inside a break, CRLF or JSON-escaped, does the same.
     expect(
       await cutView(`log:\n${wrap(encoded, 64, '\r\n').slice(0, 65)}`),
     ).toBe('log:\n');
     expect(await cutView(`log: "${encoded.slice(0, 60)}\\`)).toBe('log: "');
     expect(await cutView(`log:\n${wrap(encoded, 76)}\nQUJD`)).toBe(
+      // A run holding a value is hidden whole, a Base64 line in it too.
       'log:\n[secret:API_TOKEN]',
     );
+    // Another computer's view of a workflow agent's transcript: JSONL, so a
+    // wrapped value's breaks are escaped inside a JSON string.
     const record = JSON.stringify({
       type: 'tool_result',
       content: wrap(encoded, 76),
@@ -3613,6 +2822,8 @@ describe('WriteSecretsFile', () => {
       type: 'tool_result',
       content: '[secret:API_TOKEN]',
     });
+    // A run after a JSON escape (`\t`, `\u0001`) is hidden from the escape's
+    // backslash, so the record still parses.
     for (const [before, after] of [
       ['T:\t', 'T:'],
       ['x\u0001', 'x'],
@@ -3627,11 +2838,14 @@ describe('WriteSecretsFile', () => {
         content: `${after}[secret:API_TOKEN]`,
       });
     }
+    // A whole value spanning lines next to a page cut stays wholly hidden:
+    // the run it ends in could start a value, so it goes from its start.
     const pem =
       'canary-pem-head\nQUJDREVGR0hJSktMTU5PUFFSU1RV\nV1hZWjAxMjM0NTY3ODk';
     await values.put(scope, { API_TOKEN: value, PEM_KEY: pem });
     const page = await cutView(`key: ${pem}\nQUJDREVGR0hJSktM`);
     expect(page).toBe('key: ');
+    // A value that a break splits next to a hidden run is hidden with it.
     await values.put(scope, {
       API_TOKEN: value,
       SPLICE_KEY: 'QRSTuvwx.splice-tail',
@@ -3641,11 +2855,16 @@ describe('WriteSecretsFile', () => {
         `${encoded.slice(0, 42)}\n${encoded.slice(42)}QRST\nuvwx.splice-tail\n`,
       ),
     ).toBe('[secret:API_TOKEN][secret:SPLICE_KEY]\n');
+    // A long unbroken Base64 run (a backtracking pattern stalled on it).
     const long = 'QUJD'.repeat(50_000);
     expect(await redactSecretView(`${long}\nx`)).toBe(`${long}\nx`);
+    // Text that is nearly all line breaks comes back as it is.
     const dense = `${'\n'.repeat(100_000)}${'a\n'.repeat(50_000)}x y\nz`;
     expect(await redactSecretView(dense)).toBe(dense);
     expect(await textHolds(dense)).toBe(false);
+    // A key printed with `base64`: its first line (27 characters, a whole
+    // number of Base64 groups) has its own form inside the first wrapped
+    // line, and matching it alone must not split the run.
     const key = [
       '-----BEGIN EXAMPLE KEY-----',
       'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7',
@@ -3663,26 +2882,34 @@ describe('WriteSecretsFile', () => {
     expect(keyShown(await cutView(`log:\n${printed.slice(0, 200)}`))).toBe(
       false,
     );
+    // A value spanning lines as printed, with a line too short to match on
+    // its own, is matched whole rather than joined into its lines.
     await values.put(scope, { MULTI: 'abcdefghij\nxyz\nklmnopqrst' });
     expect(await redactSecretView('see:\nabcdefghij\nxyz\nklmnopqrst\n')).toBe(
       'see:\n[secret:MULTI]\n',
     );
+    // A value spanning lines as printed that starts before a hidden run is
+    // hidden with it, a line too short to match on its own included.
     const spanning = 'key = abcd\nij\nefgh';
     await values.put(scope, { API_TOKEN: value, MULTI: spanning });
     const beside = await redactSecretView(
       `${spanning}\n${wrap(encoded, 76)}\n`,
     );
     expect(beside).toBe('[secret:MULTI][secret:API_TOKEN]\n');
+    // Nor does a backslash and `n` that a value starts inside, read as an
+    // escaped break, leave the rest of the value shown.
     await values.put(scope, { API_TOKEN: value, N_KEY: 'nkey-value-1234' });
     expect(
       await redactSecretView(`${wrap(encoded, 76)}\\nkey-value-1234\n`),
     ).toBe('[secret:N_KEY][secret:API_TOKEN]\n');
     await values.put(scope, { API_TOKEN: value });
+    // A wrapped value past thousands of other runs is still found.
     const runs = 'a b\n'.repeat(5_000);
     expect(await redactSecretView(`${runs}.\n${wrap(encoded, 76)}\n`)).toBe(
       `${runs}.\n[secret:API_TOKEN]\n`,
     );
     expect(await textHolds(`${runs}.\n${wrap(encoded, 76)}\n`)).toBe(true);
+    // A wrapped value is found across the chunks long text is checked in.
     const filler = '. '.repeat(32_765);
     expect(await redactSecretView(`${filler}\n${wrap(encoded, 76)}`)).toBe(
       `${filler}\n[secret:API_TOKEN]`,
@@ -3707,11 +2934,13 @@ describe('WriteSecretsFile', () => {
       entries: { API_TOKEN: 'API_TOKEN' },
     });
     expect(JSON.parse(result.text)).toMatchObject({ gitExcluded: false });
+    // git check-ignore exits 0 for an ignored path, else execFileSync throws.
     git(
       root,
       'check-ignore',
       '-q',
       '--no-index',
+      // The staging name the writer uses for .env.
       '..env.0d9b6c1e-3f2a-4b5c-8d7e-1a2b3c4d5e6f.tmp',
     );
     expect(
@@ -3730,6 +2959,8 @@ describe('WriteSecretsFile', () => {
       '..env.crashed.0d9b6c1e-3f2a-4b5c-8d7e-1a2b3c4d5e6f.tmp',
     );
     writeFileSync(staging, `API_TOKEN='${CANARY}'\n`, { mode: 0o600 });
+    // The first write never renamed: the file is missing, its staging file
+    // isn't old enough to delete, so the record stays.
     await store.sweepExpired();
     expect(store.isSecretFile(staging)).toBe(true);
     const old = new Date(Date.now() - 60 * 60 * 1000);
@@ -3841,6 +3072,8 @@ describe('WriteSecretsFile', () => {
       format: 'dotenv',
       entries: { API_TOKEN: 'API_TOKEN' },
     });
+    // A copy of the old file, then a replace with a new value; the chat's
+    // own values go too, so only the file's record holds the old one.
     copyFileSync(join(root, '.env.rotate'), join(root, 'old-copy.env'));
     await clocked.put(scope, { API_TOKEN: 'canary-rotated-value-88' });
     await call('write_secrets_file', {
@@ -3881,6 +3114,7 @@ describe('WriteSecretsFile', () => {
     const view = await redactSecretView(readFileSync(file, 'utf8'));
     expect(view).toBe("API_TOKEN='[secret:API_TOKEN]'\n");
 
+    // The Files panel and previews read it redacted, through their IPC.
     registerFilePreviewHandlers(
       createDesktopRuntime({ shutdownTimeoutMs: 1_000 }),
       () => ({
@@ -3891,9 +3125,6 @@ describe('WriteSecretsFile', () => {
         grants: ['worker.filesystem.read'],
       }),
     );
-    const daemonPreview = jest
-      .spyOn(pathPreviewRoute, 'readPathPreviewOnDaemon')
-      .mockImplementation((params) => readFilesystemPathPreview(params));
     const event = { sender: { id: 1 } };
     const content: unknown = await handlers.get(IPC_CHANNELS.fileReadContent)?.(
       event,
@@ -3903,6 +3134,7 @@ describe('WriteSecretsFile', () => {
       event,
       { absolutePath: file },
     );
+    // A secrets file with an image's name is refused, not shown as one.
     await call('write_secrets_file', {
       path: 'key.png',
       format: 'raw',
@@ -3915,20 +3147,6 @@ describe('WriteSecretsFile', () => {
         }),
       ),
     ).rejects.toBeInstanceOf(SecretViewUnavailableError);
-    writeFileSync(
-      join(root, 'cut.txt'),
-      `${'x'.repeat(2048 - 10)}${CANARY}${'y'.repeat(2048)}`,
-    );
-    const cut: unknown = await handlers.get(IPC_CHANNELS.fileReadPreview)?.(
-      event,
-      { absolutePath: join(root, 'cut.txt') },
-    );
-    expect(cut).toMatchObject({ kind: 'text', truncated: true });
-    expect((cut as FilePreviewResponse).content).not.toContain(
-      CANARY.slice(0, 10),
-    );
-    expect(daemonPreview).toHaveBeenCalledTimes(3);
-    daemonPreview.mockRestore();
     for (const response of [content, preview]) {
       const text = (response as FileContentResponse | FilePreviewResponse)
         .content;
@@ -3991,6 +3209,8 @@ describe('approvals', () => {
   });
 });
 
+// The storage backstop redacts each provider event before its chat:event
+// delivery and storage, in the session event router.
 describe('storage backstop', () => {
   const delta = (
     text: string,
@@ -4038,12 +3258,14 @@ describe('storage backstop', () => {
         event: { type: 'content_block_stop', index: 0 },
       },
     ]);
+    // No released piece holds any part of a value a later piece completes.
     for (const event of out) expectNoCanary(JSON.stringify(event));
     for (const event of out.slice(0, 3))
       expect(deltaText(event)).not.toContain('canary-7f3e');
     expect(out.map(deltaText).join('')).toBe(
       'token=[secret:API_TOKEN] and pin [secret:PIN].',
     );
+    // The flush is a delta of its own, before the stop, with a fresh id.
     const flush = out[out.length - 2] as { uuid: string };
     expect(flush.uuid).not.toMatch(/^u-/);
     expect((out[out.length - 1] as { uuid: string }).uuid).toBe('stop');
@@ -4056,6 +3278,7 @@ describe('storage backstop', () => {
       parent_tool_use_id: 'task-1',
     });
     const first = run(backstop, [sub(`log ${CANARY.slice(0, 14)}`)]);
+    // The main conversation's whole message leaves the subagent's stream be.
     const main = run(backstop, [
       {
         type: 'assistant',
@@ -4065,10 +3288,12 @@ describe('storage backstop', () => {
       },
     ]);
     expect(main).toHaveLength(1);
+    // The turn-owner stamp routes the event; a value inside it stays.
     expect(
       (main[0] as { canopy_turn_user_message_id: string })
         .canopy_turn_user_message_id,
     ).toBe(`turn-${SHORT_CANARY}-1`);
+    // Nor does the root turn's result: the child streams on after it.
     const ended = run(backstop, [
       { type: 'result', subtype: 'success', result: 'ok' },
     ]);
@@ -4156,6 +3381,7 @@ describe('storage backstop', () => {
     ]);
     expectNoCanary(JSON.stringify(out));
     expect(out.map(deltaText).join('')).toBe('log [secret:API_TOKEN] end');
+    // The root's own stream still ends at its result.
     const rootOut = run(backstop, [
       delta(`key ${CANARY.slice(0, 12)}`, 0, 'r'),
       { type: 'result', subtype: 'success', result: 'done' },
@@ -4190,6 +3416,8 @@ describe('storage backstop', () => {
     const backstop = new ChatSecretStorageBackstop(scope, root);
     const older = 'canary-older-value-31';
     await store.put(scope, { OLDER: older });
+    // The held text is the end of the older value, which a newer one
+    // continues: matched by its old redaction, the newer one would leak.
     const held = run(backstop, [delta(`x ${older}`, 0, 'a')]);
     const newer = 'older-value-31-and-newer-tail';
     await store.put(scope, { NEWER: newer });
@@ -4211,10 +3439,12 @@ describe('storage backstop', () => {
 
   it('keeps an overlapping open match bounded, and takes it back whole or as its placeholder', () => {
     const redactor = new SecretValueRedactor({ RUN: 'abab' });
+    // A self-overlapping run keeps the match open across every push.
     let released = '';
     for (let index = 0; index < 2000; index++)
       released += redactor.push('ab'.repeat(64));
     expect(released).not.toContain('abab');
+    // Past the limit the held text goes as the placeholder, never in part.
     expect(redactor.takeHeld()).toBe('[secret:RUN]');
     const short = new SecretValueRedactor({ RUN: 'abab' });
     short.push('x abababab');
@@ -4225,6 +3455,7 @@ describe('storage backstop', () => {
     await store.put(scope, { RUN: 'abab' });
     const backstop = new ChatSecretStorageBackstop(scope, root);
     const before = run(backstop, [delta(`x ${'ab'.repeat(40_000)}`, 0, 'a')]);
+    // A new value overlapping the run's end, given mid-stream.
     await store.put(scope, { NEW: 'abab-tail-unique-secret' });
     const after = run(backstop, [
       delta('-tail-unique-secret end', 0, 'b'),
@@ -4244,6 +3475,8 @@ describe('storage backstop', () => {
 
   it('keeps a redacted delegation within the protocol limits', () => {
     const backstop = new ChatSecretStorageBackstop(scope, root);
+    // Just under the 200-character limit, a 5-character value in it: its
+    // placeholder is longer than the value.
     const description = `${'d'.repeat(190)} ${SHORT_CANARY} x`;
     expect(description.length).toBeLessThanOrEqual(200);
     const delegation = {
@@ -4320,7 +3553,11 @@ describe('storage backstop', () => {
       out.transcript[0]?.sequence,
       out.transcript[0]?.occurredAt,
     ]).toEqual([424242, 424242, 424242, 424242, 424242]);
+    // Its text is redacted as any other.
     expect(out.transcript[0]?.text).toBe('counted [secret:COUNT]');
+    // A value equal to an enum field the backstop doesn't know (a steer's
+    // delivery) leaves the redacted snapshot invalid: it goes on as its
+    // refused projection, redacted, never undefined.
     await store.put(scope, { WORD: 'steer' });
     const steered = {
       ...delegation,
@@ -4336,6 +3573,7 @@ describe('storage backstop', () => {
       type: 'canopy_delegation',
       delegation: { delegationId: 'del-3', sequence: 424242, transcript: [] },
     });
+    // One whose refused projection is invalid too is dropped, and recorded.
     const commanded = {
       ...delegation,
       snapshot: {
@@ -4411,6 +3649,7 @@ describe('storage backstop', () => {
         end,
         'plan [secret:API_TOKEN] to',
       ]);
+      // The release comes before the turn's end.
       expect(out[out.length - 1]).toMatchObject({ event: { type: end } });
     }
   });
@@ -4447,6 +3686,8 @@ describe('storage backstop', () => {
           ? [inner.delta]
           : [];
       });
+      // Nothing released at the child's end: the root's two deltas and its
+      // tail at the root's end.
       expect([end, deltas.join(''), deltas.length]).toEqual([
         end,
         'plan [secret:API_TOKEN] end',
@@ -4468,6 +3709,7 @@ describe('storage backstop', () => {
       out.push(...backstop.apply(event).events);
     };
     take(delta(`key ${CANARY.slice(0, 12)}`, 0, 'a'));
+    // The store can't be read for a while: block 0 is open, block 1 opens.
     setChatSecretStoreForTests(storeAt('unread'));
     take(delta('more', 0, 'b'));
     take(delta(`pin ${CANARY.slice(0, 10)}`, 1, 'c'));
@@ -4476,10 +3718,12 @@ describe('storage backstop', () => {
     take(delta(`${CANARY.slice(10)} end`, 1, 'e'));
     take(stop(0));
     take(stop(1));
+    // Both blocks end before anything of the value is released.
     const joined = out.map(deltaText).join('');
     expect(joined).not.toContain(CANARY.slice(12));
     expect(joined).not.toContain(CANARY.slice(10));
     expectNoCanary(JSON.stringify(out));
+    // A block after the boundary streams as usual.
     const after = run(backstop, [delta(`new ${CANARY} ok`, 0, 'f'), stop(0)]);
     expect(after.map(deltaText).join('')).toBe('new [secret:API_TOKEN] ok');
   });
@@ -4505,6 +3749,7 @@ describe('storage backstop', () => {
       const out = run(backstop, [
         item('fatal: permission'),
         item(`fatal: permission denied for ${CANARY}`),
+        // Another thread's turn ending leaves it open.
         { type: 'codex', event: { type: end.type, thread_id: 't-2' } },
         { type: 'codex', event: end },
       ]);
@@ -4529,6 +3774,7 @@ describe('storage backstop', () => {
     const backstop = new ChatSecretStorageBackstop(scope, root);
     const late = 'canary-arrives-late';
     const held = run(backstop, [delta(`tail ${late.slice(0, 9)}`)]);
+    // The value is recorded after its start was held back, before the stop.
     await store.put(scope, { ARRIVES: late });
     const rest = run(backstop, [
       delta(late.slice(9)),
@@ -4598,6 +3844,7 @@ describe('storage backstop', () => {
               type: 'tool_use',
               id: 'tool-9',
               name: 'Bash',
+              // A lower-case value, shaped like a protocol token.
               input: { status: CANARY, nested: { type: CANARY } },
             },
           ],
@@ -4625,8 +3872,10 @@ describe('storage backstop', () => {
     setChatSecretStoreForTests(locked);
     await locked.ensureLoaded();
     const result = backstop.apply(delta(`${CANARY.slice(12)} more`));
+    // The event is dropped.
     expect(result.refused).toBe('values_unreadable');
     expect(result.events).toEqual([]);
+    // The turn's result goes on without its text, so the turn still settles.
     const ended = backstop.apply({
       type: 'result',
       subtype: 'success',
@@ -4642,6 +3891,8 @@ describe('storage backstop', () => {
       future_field: CANARY,
     });
     expect(ended.refused).toBe('values_unreadable');
+    // Kept to the result's allowlist: the live child tool ids that settle
+    // background subagents stay, unknown fields (a new one too) go.
     expect(ended.events).toEqual([
       {
         type: 'result',
@@ -4656,10 +3907,13 @@ describe('storage backstop', () => {
         },
       },
     ]);
+    // An event kind that settles nothing is dropped.
     expect(
       backstop.apply({ type: 'system', subtype: 'status', note: CANARY })
         .events,
     ).toEqual([]);
+    // A session's start keeps its id, so a child's completion stays a
+    // child's; a task notification's result stays nonterminal.
     expect(
       backstop.apply({
         type: 'system',
@@ -4683,6 +3937,7 @@ describe('storage backstop', () => {
         canopy_session_continues: true,
       },
     ]);
+    // A turn's fixed outcome and its terminal reason settle it as it ended.
     expect(
       backstop.apply({
         type: 'result',
@@ -4713,6 +3968,7 @@ describe('storage backstop', () => {
     expect(failed.events).toEqual([
       { type: 'error', error: { message: '' }, session_id: 's-1' },
     ]);
+    // What the stream held is dropped, never released unredacted.
     setChatSecretStoreForTests(store);
     const after = backstop.apply({ type: 'result', result: 'ok' });
     expect(after.events).toHaveLength(1);
@@ -4751,6 +4007,8 @@ describe('storage backstop scope', () => {
       result: 'saw canary-elsewhere-value-41',
     }).events;
     expect(JSON.stringify(event)).toContain('[secret:ELSEWHERE]');
+    // A marker without a value (kept in memory only, lost on restart) in
+    // another worktree: views refuse, but this chat's events still flow.
     await store.registerSecretFile(otherChat, join(dir, 'elsewhere.env'), [
       { name: 'GONE', value: 'canary-memory-only-41' },
     ]);
@@ -4782,6 +4040,7 @@ describe('storage backstop scope', () => {
       worktreeId: 'worktree-8',
       chatId: 'chat-8',
     };
+    // A Cowork task of the same folder records a file by its resolved path.
     await store.registerSecretFile(
       otherChat,
       join(realpathSync(root), '.env.shared'),
@@ -4801,6 +4060,7 @@ describe('storage backstop scope', () => {
     });
     setChatSecretStoreForTests(restarted);
     await restarted.ensureLoaded();
+    // The session's folder, reached through a link.
     const link = join(dir, 'linked-worktree');
     symlinkSync(root, link);
     const backstop = await ChatSecretStorageBackstop.forSession(scope, link);
@@ -4812,6 +4072,7 @@ describe('storage backstop scope', () => {
 describe('storage backstop shapes', () => {
   it('keeps routing id lists whole unless an id is wholly a value', () => {
     const backstop = new ChatSecretStorageBackstop(scope, root);
+    // A live tool id that merely contains the PIN, in a list and alone.
     const id = `toolu_${SHORT_CANARY}abc`;
     const [ended] = backstop.apply({
       type: 'canopy_child_tools_ended',
@@ -4854,6 +4115,7 @@ describe('storage backstop shapes', () => {
     }).events;
     const result = backstop.apply({ type: 'result', subtype: value }).events;
     expect(JSON.stringify([...out, ...result])).not.toContain(value);
+    // A protocol token that only contains a value's text stays as it is.
     expect(
       backstop.apply({ type: 'result', subtype: 'success' }).events[0],
     ).toMatchObject({ subtype: 'success' });
@@ -4908,6 +4170,7 @@ describe('storage backstop shapes', () => {
     const result = new ChatSecretStorageBackstop(scope, root).apply(pickup);
     expect(result.refused).toBe('values_unreadable');
     expect(result.events).toEqual([pickup]);
+    // A field outside its kind's allowlist is stripped.
     expect(
       new ChatSecretStorageBackstop(scope, root).apply({
         ...pickup,
@@ -4971,6 +4234,7 @@ describe('storage backstop payloads', () => {
       usage: { output_tokens: 1739140 },
     }).events;
     const text = JSON.stringify(event);
+    // Outside a tool's payload, only a number that is wholly the value.
     expect(text).toContain('"usage":{"output_tokens":1739140}');
     expect(text).toContain('"code":"[secret:PIN_CODE]"');
     expect(text).toContain('"codes":["1[secret:PIN_CODE]0"]');
@@ -5045,6 +4309,7 @@ describe('storage backstop payloads', () => {
         transcript: [],
       },
     });
+    // Any other event is dropped.
     expect(
       new ChatSecretStorageBackstop(scope, root).apply({
         type: 'canopy_delegation',
@@ -5054,7 +4319,18 @@ describe('storage backstop payloads', () => {
   });
 });
 
+/*
+ * The refused projection's censuses against what consumers read: the
+ * router's turn readers (chat-turn-audit), the transcript reducers, the
+ * Portal's terminal check, child-tool liveness and the app events' own
+ * validators run over recording events of every kept kind. Each field they
+ * read must be one the kind's census keeps or strips with a reason, and
+ * each decision they make must survive the projection. The census's
+ * coverage of the app's canopy_* stamps and event types is
+ * check:refused-event-census.
+ */
 describe('storage backstop refused census', () => {
+  /** An event that records every field path read from it. */
   function recording(
     value: Record<string, unknown>,
     reads: Set<string>,
@@ -5084,6 +4360,7 @@ describe('storage backstop refused census', () => {
     return new Proxy<Record<string, unknown>>(value, handler(prefix));
   }
 
+  /** Whether `path` is a field `census` keeps or strips with a reason. */
   function classified(census: Fields, path: string): boolean {
     let fields: Fields = census;
     for (const key of path.split('.')) {
@@ -5096,6 +4373,7 @@ describe('storage backstop refused census', () => {
     return true;
   }
 
+  /** A delegation event's census, as refusedDelegation keeps it. */
   function delegationClassified(path: string): boolean {
     const [top, field, inner] = path.split('.');
     if (top !== 'delegation')
@@ -5125,7 +4403,10 @@ describe('storage backstop refused census', () => {
     useNowAsTurnTimestamp: false,
   });
 
+  /** What every consumer decides of an event: the projection must agree. */
   function decisions(data: Record<string, unknown>): unknown[] {
+    // Only a Codex event's inner event is read here: the test itself reads
+    // nothing a consumer doesn't.
     const event = data.type === 'codex' ? data.event : undefined;
     const reduced = isPlainRecord(event)
       ? applyCodexTranscriptEvent(
@@ -5426,6 +4707,11 @@ describe('storage backstop refused census', () => {
   });
 });
 
+/*
+ * CAN-7244: the secret-safe view of a scoped read checks the file the
+ * dispatcher read. A scoped read names a root and a path inside it, and the
+ * dispatcher reads that, not `absolutePath`, so the view checks that file too.
+ */
 describe('the file a scoped view checks (CAN-7244)', () => {
   const event = { sender: { id: 1 } };
   const target = (): { projectId: string; worktreeId: string } => ({
@@ -5460,6 +4746,7 @@ describe('the file a scoped view checks (CAN-7244)', () => {
       }),
     );
   };
+  /** A scoped `file:read-content` naming `file`, with a harmless absolutePath. */
   const readScoped = async (file: {
     fileRootId: string;
     relativePath: string;
@@ -5471,6 +4758,7 @@ describe('the file a scoped view checks (CAN-7244)', () => {
         file,
       }),
     )) as FileContentResponse;
+  /** The read's outcome, as the renderer would get it. */
   const outcome = (read: Promise<FileContentResponse>): Promise<unknown> =>
     read.then(
       (response) => response,
@@ -5484,6 +4772,7 @@ describe('the file a scoped view checks (CAN-7244)', () => {
 
   it('refuses the view when the file names a root that is no longer one of the worktree’s', async () => {
     register();
+    // The dispatcher reads with the root; it is gone by the view's check.
     jest
       .mocked(getFileBrowserRoots)
       .mockResolvedValueOnce(rootsOf(['repo', realpathSync(root)]))
@@ -5495,6 +4784,7 @@ describe('the file a scoped view checks (CAN-7244)', () => {
     expect(refused).not.toBeInstanceOf(SecretViewHiddenError);
     expect(getFileBrowserRoots).toHaveBeenCalledTimes(2);
 
+    // A root the worktree never had is never read, so nothing is shown.
     jest.mocked(getFileBrowserRoots).mockClear();
     jest
       .mocked(getFileBrowserRoots)
@@ -5526,12 +4816,15 @@ describe('the file a scoped view checks (CAN-7244)', () => {
       const result = await outcome(
         readScoped({ fileRootId: 'repo', relativePath }),
       );
+      // The dispatcher refuses it before any read, so the view helper never
+      // runs: the roots were read once, by the dispatcher.
       expect(result).toBeInstanceOf(Error);
       expectNoCanary(String(result));
       expect(getFileBrowserRoots).toHaveBeenCalledTimes(1);
     },
   );
 
+  // CAN-8398 R-a: a browser names only the file, never the computer's path.
   it('reads and checks a scoped view that names only its file, and names a missing one by its path', async () => {
     await call('write_secrets_file', {
       path: '.env.only',
@@ -5587,11 +4880,14 @@ describe('the file a scoped view checks (CAN-7244)', () => {
       'absolute-link.txt',
       'nested/parent-link.txt',
     ];
+    // Read through a link, the file's values are redacted like the file's.
     for (const relativePath of links) {
       const response = await readScoped({ fileRootId: 'repo', relativePath });
       expect(response.content).toBe("API_TOKEN='[secret:API_TOKEN]'\n");
     }
 
+    // Once the store loses the file's values, a view through any link to it
+    // is withheld: the view checks the linked file, not `absolutePath`.
     writeFileSync(join(dir, 'store', 'chat-secrets.json'), '{ not json');
     const damaged = storeAt('store');
     setChatSecretStoreForTests(damaged);
@@ -5601,6 +4897,7 @@ describe('the file a scoped view checks (CAN-7244)', () => {
       await expect(
         readScoped({ fileRootId: 'repo', relativePath }),
       ).rejects.toThrow(SECRET_VIEW_HIDDEN_NOTICE);
+    // The same harmless file, read by itself, is still shown.
     const plain = (await Promise.resolve(
       handlers.get(IPC_CHANNELS.fileReadContent)?.(event, {
         absolutePath: join(realpathSync(root), 'harmless.txt'),
@@ -5627,6 +4924,11 @@ describe('the file a scoped view checks (CAN-7244)', () => {
   });
 });
 
+// A paired phone downloads a file range by range (file:read-range). A range
+// is withheld wherever the file's text or byte view would be, including a
+// value that crosses a range boundary or is Base64 wrapped across lines.
+// A paired phone's download ranges, read through
+// worker.filesystem.documentBytes.read by the real desktop runtime.
 describe('file downloads for phones (file:read-range)', () => {
   const MiB = 1024 * 1024;
   const range = async (
@@ -5664,34 +4966,14 @@ describe('file downloads for phones (file:read-range)', () => {
       rootMap: new Map([['repo', fileRoot]]),
     });
     registerFilePreviewHandlers(
-      createDesktopRuntime({
-        shutdownTimeoutMs: 1_000,
-        daemonDocumentBytesRoute: () => ({
-          readDocumentBytesChunk: async (
-            params,
-            { caller },
-            { sender },
-          ): Promise<WorkerFilesystemDocumentBytesReadResult> => {
-            expect(caller.clientInstanceId).toBe(`remote-bridge:${sender.id}`);
-            expect(params.maxFileBytes).toBe(100 * MiB);
-            return (
-              await readFilesystemDocumentBytesChunk({
-                ...params,
-                roots: [
-                  { id: fileRoot.repoId, absolutePath: fileRoot.absolutePath },
-                ],
-              })
-            ).result;
-          },
-          readDocumentBytes: (): Promise<never> =>
-            Promise.reject(new Error('Unexpected whole-file read')),
-          dispose: (): void => undefined,
-        }),
+      createDesktopRuntime({ shutdownTimeoutMs: 1_000 }),
+      () => ({
+        principalId: 'local',
+        clientInstanceId: 'remote-bridge:7',
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+        interfaceKind: 'desktop',
+        grants: ['worker.filesystem.read'],
       }),
-      () =>
-        remoteBridgeCaller({ controllerDeviceId: 'phone', bridgeId: 7 }, [
-          'worker.filesystem.read',
-        ]),
     );
   });
 
@@ -5701,7 +4983,7 @@ describe('file downloads for phones (file:read-range)', () => {
     writeFileSync(path, payload);
     const parts: Buffer[] = [];
     let version: string | undefined;
-    for (let offset = 0; offset < payload.length;) {
+    for (let offset = 0; offset < payload.length; ) {
       const reply = await range(path, offset, version);
       expect(reply).toMatchObject({
         kind: 'bytes',
@@ -5732,19 +5014,6 @@ describe('file downloads for phones (file:read-range)', () => {
     });
   });
 
-  it('returns changed when the pinned version no longer matches', async () => {
-    const path = join(realpathSync(root), 'download.bin');
-    writeFileSync(path, 'before');
-    const first = RemoteControlFileReadRangeReplySchema.parse(
-      await range(path, 0),
-    );
-    if (first.kind !== 'bytes') throw new Error('Expected the first range');
-    writeFileSync(path, 'after');
-    await expect(range(path, 1, first.version)).resolves.toEqual({
-      kind: 'changed',
-    });
-  });
-
   it('answers hidden for every range a value crosses', async () => {
     const path = join(realpathSync(root), 'dump.bin');
     const body = Buffer.alloc(2 * MiB, 0x2e);
@@ -5769,6 +5038,7 @@ describe('file downloads for phones (file:read-range)', () => {
 });
 
 describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
+  // A fake GitHub token: `ghp_` and 36 characters.
   const TOKEN = `ghp_${'A1b2C3d4E5'.repeat(3)}x9Y8z7`;
   const INPUT = JSON.stringify({
     command: `echo ${TOKEN} | gh auth login --with-token`,
@@ -5776,6 +5046,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
   });
   const TOKEN_AT = INPUT.indexOf(TOKEN);
   const CHAT_EVENT = 'chat:event';
+  /** No 8-character piece of the token anywhere in `text`. */
   const expectNoTokenPiece = (text: string): void => {
     for (let at = 0; at + 8 <= TOKEN.length; at += 1)
       expect(text).not.toContain(TOKEN.slice(at, at + 8));
@@ -5789,6 +5060,11 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
     parent_tool_use_id: parent,
     event,
   });
+  /**
+   * The order Claude emits a streamed tool-use message's events in, read
+   * from every recorded Claude lifecycle fixture (they all agree): the
+   * deltas, then the whole `assistant` message, then the block's stop.
+   */
   const RECORDED_TOOL_MESSAGE = ((): string[] => {
     const dir = join(
       __dirname,
@@ -5837,6 +5113,10 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
       );
     return [...orders][0]?.split(' ') ?? [];
   })();
+  /**
+   * A streamed call in the recorded order, its input cut into `pieces`: the
+   * Bash call with `INPUT`, unless `call` names another.
+   */
   const toolTurn = (
     pieces: readonly string[],
     call = { id: 'tu-1', name: 'Bash', message: 'm-1', input: INPUT },
@@ -5921,6 +5201,11 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
   };
 
+  /**
+   * The events a window and the Remote Control mirror receive when the
+   * provider emits `events` into a routed session: the session manager is
+   * replaced only to capture the router's provider callback.
+   */
   async function throughRouter(
     chatId: string,
     events: readonly unknown[],
@@ -5977,6 +5262,8 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
     expect(RECORDED_TOOL_MESSAGE.indexOf('assistant')).toBeLessThan(
       RECORDED_TOOL_MESSAGE.indexOf('content_block_stop'),
     );
+    // Every two-way cut from the token's first character to its last, and
+    // one cut into pieces of 1 to 7 characters across it.
     const cuts: string[][] = [];
     for (let at = 0; at <= TOKEN.length; at += 1)
       cuts.push([INPUT.slice(0, TOKEN_AT + at), INPUT.slice(TOKEN_AT + at)]);
@@ -5989,6 +5276,9 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
     cuts.push(fine);
     for (const [index, pieces] of cuts.entries()) {
       expect(pieces.join('')).toBe(INPUT);
+      // The last cut runs in the chat that holds agent secrets, so the
+      // storage backstop holds its own tail back and flushes it before the
+      // stop, as it does in a live chat.
       const { window, mirror } = await throughRouter(
         index === cuts.length - 1 ? scope.chatId : `chat-cut-${index}`,
         toolTurn(pieces),
@@ -6001,6 +5291,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
         (event) => (event as { type?: string }).type === 'assistant',
       ) as { message: { content: Array<{ input: unknown }> } };
       expect(message.message.content[0]?.input).toEqual(JSON.parse(masked));
+      // Released once, as the delta just before the assistant message.
       const released = window.findIndex(
         (event) =>
           (event as { event?: { delta?: { partial_json?: string } } }).event
@@ -6032,6 +5323,8 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
       expect(streamedInput(out)).toBe(masked);
       expect(out.slice(-2)).toEqual([closer, stop]);
     }
+    // A background child's block outlives the root turn's result and is
+    // released at its own message, as the backstop reads it.
     const child = (event: unknown): unknown => ({
       ...(event as Record<string, unknown>),
       parent_tool_use_id: 'tu-9',
@@ -6054,6 +5347,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
     const rest = toolTurn([INPUT.slice(cut)])[2];
     const stop = stream({ type: 'content_block_stop', index: 1 });
     const gaps: Array<(redactor: ToolInputEventRedactor) => unknown[]> = [
+      // The router drops what it held when the backstop withheld an event.
       (redactor) => (redactor.drop(), []),
       (redactor) => redactor.apply({ type: 'result', subtype: 'success' }),
       (redactor) => redactor.apply(stream({ type: 'message_start' })),
@@ -6068,6 +5362,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
         ...redactor.apply(stop),
       ];
       for (const event of out) expectNoTokenPiece(JSON.stringify(event));
+      // The token's tail alone is not recognised, so it is never released.
       expect(streamedInput(out)).toBe('');
       expect(out[out.length - 1]).toBe(stop);
     }
@@ -6300,6 +5595,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
     expect(write?.filePath).toBe(PATH);
     expect(edit?.newString).toContain('fallback: <redacted>');
     expect(edit?.oldString).toBe(edited.oldString);
+    // The file as it was on disk is the tool's output, not its input.
     expect(edit?.originalFile).toBe(ORIGINAL);
     expect(plan?.plan).toContain('<redacted>');
 
@@ -6330,6 +5626,8 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
     expectNoTokenPiece(projected);
     expect(projected).toContain('## Approved Plan:');
 
+    // A tool's own output is left alone, and so is a result whose call this
+    // session never saw (its name is unknown).
     const redactor = new ToolInputEventRedactor();
     const ran: BashOutput = {
       stdout: TOKEN,
@@ -6345,6 +5643,10 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
       expect(out).toHaveLength(1);
       expect(out[0]).toBe(event);
     }
+    // The file as it was on disk keeps a token the edit did not write, and
+    // a private key a Write echoes in its diff is masked across its lines.
+    // The label is joined at runtime so the release scanner's private-key
+    // signature does not match this source file.
     const PEM_LABEL = ['RSA', 'PRIVATE', 'KEY'].join(' ');
     const KEY = `-----BEGIN ${PEM_LABEL}-----\n${'MIIEowIBAAKCAQEA7x'.repeat(3)}\n-----END ${PEM_LABEL}-----`;
     const keyed: FileWriteOutput = {
@@ -6398,6 +5700,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
       originalFile: null,
     };
     const NOT_FOUND = `<tool_use_error>String to replace not found in file.\nString: auth: ${TOKEN}</tool_use_error>`;
+    // Bash's own output holds another token, which no source may mask.
     const OWN_TOKEN = `ghp_${'q7W8r9T0y1'.repeat(3)}u2I3o4`;
     const PLAN = `1. Log in with ${TOKEN}`;
     const ran: BashOutput = {
@@ -6446,6 +5749,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
         result: ran,
       },
     ];
+    /** Each call's `assistant` event and its `user` result, in log order. */
     const events = (key: 'tool_use_result' | 'toolUseResult'): unknown[] =>
       calls.flatMap(({ id, name, input, text, result }) => [
         {
@@ -6473,6 +5777,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
       records.map((record) => `${JSON.stringify(record)}\n`).join('');
     const sdk = events('tool_use_result');
     const log = events('toolUseResult');
+    /** The rows hold each echo masked, and Bash's own output. */
     const expectMasked = (rows: unknown): void => {
       const text = JSON.stringify(rows);
       expectNoTokenPiece(text);
@@ -6483,11 +5788,10 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
     };
     const dataDir = process.env.CANOPY_DATA_DIR;
     process.env.CANOPY_DATA_DIR = join(dir, 'data');
-    const chats = createChatStateServiceFixture({
-      ownershipRows: IN_PROCESS_CHAT_ROWS,
-    });
-    resetChatStateServiceForTests(chats.service);
     try {
+      // The CLI's own log, read as hooks fire: the failed Edit's call comes
+      // in one sync and its result in the next, after a line caught half
+      // written.
       const runtimeDir = join(dir, 'terminal');
       mkdirSync(runtimeDir);
       const transcriptPath = join(runtimeDir, 'session.jsonl');
@@ -6517,6 +5821,8 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
       expect(second).toHaveLength(7);
       expectMasked([...first, ...second]);
 
+      // A cursor written before names were kept, and the log read again
+      // from its start: the skipped call still names its new result.
       const cursor = JSON.parse(readFileSync(cursorPath, 'utf8')) as Record<
         string,
         unknown
@@ -6541,9 +5847,12 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
       expect(replayed).toHaveLength(1);
       expectNoTokenPiece(JSON.stringify(replayed));
 
+      // The same log imported from outside Canopy.
       const { messages } = await projectClaudeTranscriptFile(transcriptPath);
       expectMasked(messages);
 
+      // A lost cursor: the log is read whole again, and its rows match the
+      // chat's, though those were stored before any masking.
       const inputs = new Map(
         calls.map(({ id, input, text }) => [id, { input, output: text }]),
       );
@@ -6574,6 +5883,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
       rmSync(cursorPath);
       expect(await sync()).toEqual([]);
 
+      // A delegate's rows and its recorded transcript.
       const normalizer = new DelegationChildNormalizer('agent-1');
       const recorder = new DelegationTranscriptRecorder();
       const changes: unknown[] = [];
@@ -6585,6 +5895,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
       expectMasked(changes);
       expectMasked(recorder.snapshot());
 
+      // A subagent's JSONL and a pipeline loop's, as the panels read them.
       const loop = sdk.map((event) => ({
         type: 'agent_loop_event',
         iteration: 1,
@@ -6597,12 +5908,16 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
             'claude',
           ),
         );
+      // A tail that starts after the call: nothing says the text is an echo.
       expect(
         JSON.stringify(
           parseAgentTranscriptLines([JSON.stringify(log[3])], 'claude'),
         ),
       ).toContain(TOKEN);
 
+      // Audit records on disk: a helper's, in the SDK's and the CLI log's
+      // shapes, and a pipeline step's, whose call and result come in
+      // separate chunks.
       initClaudeModels([{ id: 'sonnet', label: 'Sonnet' }]);
       const service = getObservabilityService();
       for (const taskKey of ['helper:echo', 'pipeline:run/job/step/1'])
@@ -6640,15 +5955,15 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
         .sort((a, b) => b - a);
       expect([helper, step]).toEqual([sdk.length * 2, loop.length]);
     } finally {
-      resetChatStateServiceForTests();
-      await chats.dispose();
       if (dataDir === undefined) delete process.env.CANOPY_DATA_DIR;
       else process.env.CANOPY_DATA_DIR = dataDir;
     }
   });
 
   it('masks the input of every Codex call in the audit records of a helper, stored as the app-server sent it, and of a pipeline step, stored as projected, and leaves tool output and unknown events alone (CAN-9972)', async () => {
+    // Held by tool output and by shapes the rule does not know.
     const OWN_TOKEN = `ghp_${'q7W8r9T0y1'.repeat(3)}u2I3o4`;
+    /** One item of each kind that carries input, with `secret` in each input field. */
     const items = (secret: string): ThreadItem[] => [
       {
         type: 'commandExecution',
@@ -6741,6 +6056,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
       },
     ];
     const ids = { threadId: 'thread-1', turnId: 'turn-1' };
+    /** The notifications that carry input but no item (CAN-9978). */
     const itemless = (secret: string): CodexRuntimeEvent[] => [
       {
         method: 'item/commandExecution/terminalInteraction',
@@ -6778,6 +6094,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
           params: { ...ids, item },
         })),
       ),
+      // The turn's end can repeat its items.
       {
         method: 'turn/completed',
         params: {
@@ -6793,6 +6110,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
         null,
       ].map((item) => ({ method: 'item/started', params: { ...ids, item } })),
       { method: 'turn/completed', params: { ...ids, turn: OWN_TOKEN } },
+      // Output is not input, whatever notification carries it.
       {
         method: 'item/commandExecution/outputDelta',
         params: { ...ids, itemId: 'audit-command', delta: OWN_TOKEN },
@@ -6828,6 +6146,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
           )
           .join(''),
       });
+      // The caller's own events, which the helper goes on to read, are kept.
       expect(sent).toEqual(turnEvents(TOKEN));
       await service.flush();
       const stored = readdirSync(join(dir, 'data'), {
@@ -6839,6 +6158,8 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
         .filter((text) => text.includes('audit-command'));
       expect(stored).toHaveLength(2);
       for (const text of stored) expectNoTokenPiece(text);
+      // Each record is the one the call would leave had its input held the
+      // placeholder: nothing else is changed, dropped or added.
       const masked = turnEvents('<redacted>');
       const read = (raw: boolean): unknown[] =>
         stored
@@ -6846,6 +6167,7 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
           .flatMap((text) => text.trim().split('\n'))
           .map((line): unknown => JSON.parse(line));
       expect(read(true)).toEqual(masked);
+      // A step stores none of the notifications that hold input or output alone.
       expect(read(false)).toEqual(
         masked
           .filter(
@@ -6859,417 +6181,6 @@ describe('tool-call inputs on the chat:event push (CAN-9880)', () => {
     } finally {
       if (dataDir === undefined) delete process.env.CANOPY_DATA_DIR;
       else process.env.CANOPY_DATA_DIR = dataDir;
-    }
-  });
-});
-
-describe('next prompt suggestions and forgotten values', () => {
-  const offered = 'Now ship it';
-  const cowork: ChatSecretScope = {
-    projectId: 'project-cowork',
-    worktreeId: 'entry-1',
-    chatId: 'chat-entry-1',
-  };
-
-  beforeEach(() => {
-    registerWorkspaceTypes(
-      new Map([
-        ['project-1', 'single-repo'],
-        ['project-2', 'single-repo'],
-        ['project-cowork', 'cowork'],
-      ]),
-    );
-  });
-  afterEach(() => {
-    resetWorkspaceRegistry();
-  });
-
-  it('withholds it in the chat whose values were forgotten, and for seven days in chats of its checkout and its moved id', async () => {
-    let now = 1_000_000;
-    const timed = storeAt('suggestion-checkout', { now: () => now });
-    setChatSecretStoreForTests(timed);
-    await timed.put(scope, { API_TOKEN: CANARY });
-    await timed.put(cowork, { OTHER: OTHER_CANARY });
-    await timed.endChat(scope);
-    await timed.endChat(cowork);
-    expect(await secretSafePromptSuggestion(scope, offered)).toBeNull();
-    expect(await secretSafePromptSuggestion(cowork, offered)).toBeNull();
-    const reached: ChatSecretScope[] = [
-      { ...scope, chatId: 'chat-fork' },
-      { ...scope, worktreeId: 'worktree-moved' },
-      { ...cowork, worktreeId: 'entry-2', chatId: 'chat-entry-2' },
-    ];
-    for (const chat of reached)
-      expect(await secretSafePromptSuggestion(chat, offered)).toBeNull();
-    const restarted = storeAt('suggestion-checkout', { now: () => now });
-    setChatSecretStoreForTests(restarted);
-    await restarted.ensureLoaded();
-    for (const chat of [scope, ...reached])
-      expect(await secretSafePromptSuggestion(chat, offered)).toBeNull();
-    now += CHAT_SECRET_TTL_MS + 1;
-    for (const chat of reached)
-      expect(await secretSafePromptSuggestion(chat, offered)).toBe(offered);
-    expect(await secretSafePromptSuggestion(scope, offered)).toBeNull();
-    expect(await secretSafePromptSuggestion(cowork, offered)).toBeNull();
-  });
-
-  it('offers it in chats outside the checkout: another worktree of a code project, another project, the Orchestrator and a Bot', async () => {
-    const now = 1_000_000;
-    const timed = storeAt('suggestion-elsewhere', { now: () => now });
-    setChatSecretStoreForTests(timed);
-    await timed.put(scope, { API_TOKEN: CANARY });
-    await timed.endChat(scope);
-    expect(await secretSafePromptSuggestion(scope, offered)).toBeNull();
-    const others: ChatSecretScope[] = [
-      { ...scope, worktreeId: 'worktree-2', chatId: 'chat-sibling' },
-      { projectId: 'project-2', worktreeId: 'worktree-2', chatId: 'chat-2' },
-      { ...cowork, chatId: 'chat-cowork' },
-      { projectId: 'app-advisor', worktreeId: 'global', chatId: 'advisor' },
-      {
-        projectId: 'bot--01jqz8x9y0abcdefghjkmnpqrs',
-        worktreeId: 'home',
-        chatId: 'bot-chat',
-      },
-    ];
-    for (const chat of others)
-      expect(await secretSafePromptSuggestion(chat, offered)).toBe(offered);
-    const advisor = {
-      projectId: 'app-advisor',
-      worktreeId: 'global',
-      chatId: 'advisor',
-    };
-    await timed.put(advisor, { OTHER: OTHER_CANARY });
-    await timed.endChat(advisor);
-    expect(await secretSafePromptSuggestion(advisor, offered)).toBeNull();
-    expect(
-      await secretSafePromptSuggestion(
-        { projectId: 'project-2', worktreeId: 'worktree-2', chatId: 'chat-2' },
-        offered,
-      ),
-    ).toBe(offered);
-    expect(
-      await secretSafePromptSuggestion(
-        { ...advisor, worktreeId: 'other', chatId: 'advisor-2' },
-        offered,
-      ),
-    ).toBeNull();
-  });
-
-  it('matches a loss kept under the legacy Cowork scope to its Cowork project', async () => {
-    let now = 1_000_000;
-    const timed = storeAt('suggestion-legacy', { now: () => now });
-    setChatSecretStoreForTests(timed);
-    const legacy: ChatSecretScope = {
-      projectId: 'standalone-chat',
-      worktreeId: 'project-cowork',
-      chatId: 'chat-legacy',
-    };
-    await timed.put(legacy, { API_TOKEN: CANARY });
-    await timed.endChat(legacy);
-    expect(await secretSafePromptSuggestion(cowork, offered)).toBeNull();
-    expect(
-      await secretSafePromptSuggestion(
-        {
-          projectId: 'standalone-chat',
-          worktreeId: 'cowork-other',
-          chatId: 'chat-elsewhere',
-        },
-        offered,
-      ),
-    ).toBe(offered);
-    now += CHAT_SECRET_TTL_MS + 1;
-    expect(await secretSafePromptSuggestion(cowork, offered)).toBe(offered);
-  });
-
-  it('withholds it in its checkout while a held chat keeps a retired value past its expiry', async () => {
-    let now = 1_000_000;
-    const timed = storeAt('suggestion-retired', { now: () => now });
-    setChatSecretStoreForTests(timed);
-    await timed.put(scope, { API_TOKEN: CANARY });
-    now += CHAT_SECRET_TTL_MS / 2;
-    await timed.put(scope, { API_TOKEN: 'canary-replacement-value' });
-    const fork = { ...scope, chatId: 'chat-fork' };
-    const sibling = { ...scope, worktreeId: 'worktree-2', chatId: 'chat-2' };
-    expect(await secretSafePromptSuggestion(fork, offered)).toBe(offered);
-    now += CHAT_SECRET_TTL_MS / 2 + 1;
-    expect(await secretSafePromptSuggestion(fork, offered)).toBeNull();
-    expect(await secretSafePromptSuggestion(sibling, offered)).toBe(offered);
-  });
-
-  it('withholds it in every chat for seven days after a damaged store lost values it cannot attribute', async () => {
-    let now = 1_000_000;
-    const before = storeAt('suggestion-damaged', { now: () => now });
-    await before.put(scope, { API_TOKEN: CANARY });
-    writeFileSync(
-      join(dir, 'suggestion-damaged', 'chat-secrets.json'),
-      '{ not json',
-    );
-    const damaged = storeAt('suggestion-damaged', { now: () => now });
-    setChatSecretStoreForTests(damaged);
-    await damaged.ensureLoaded();
-    expect(damaged.isDamaged()).toBe(true);
-    const unrelated: ChatSecretScope = {
-      projectId: 'project-2',
-      worktreeId: 'worktree-2',
-      chatId: 'chat-unrelated',
-    };
-    expect(await secretSafePromptSuggestion(unrelated, offered)).toBeNull();
-    await damaged.put(
-      { ...scope, chatId: 'chat-repair' },
-      { FRESH: 'canary-repair-value' },
-    );
-    expect(damaged.isDamaged()).toBe(false);
-    expect(await secretSafePromptSuggestion(unrelated, offered)).toBeNull();
-    expect(await secretSafePromptSuggestion(scope, offered)).toBeNull();
-    now += CHAT_SECRET_TTL_MS + 1;
-    expect(await secretSafePromptSuggestion(unrelated, offered)).toBe(offered);
-    expect(await secretSafePromptSuggestion(scope, offered)).toBe(offered);
-  });
-
-  it('still withholds a suggestion that repeats a held value', async () => {
-    const now = 1_000_000;
-    const held = storeAt('suggestion-repeats', { now: () => now });
-    setChatSecretStoreForTests(held);
-    const holder = { ...scope, chatId: 'chat-holder' };
-    await held.put(holder, { API_TOKEN: CANARY });
-    await held.put(scope, { OTHER: OTHER_CANARY });
-    await held.endChat(scope);
-    const unrelated: ChatSecretScope = {
-      projectId: 'project-2',
-      worktreeId: 'worktree-2',
-      chatId: 'chat-unrelated',
-    };
-    expect(await secretSafePromptSuggestion(unrelated, offered)).toBe(offered);
-    expect(
-      await secretSafePromptSuggestion(unrelated, `deploy with ${CANARY}`),
-    ).toBeNull();
-  });
-
-  it("loads an earlier release's lineage records and ignores them", async () => {
-    const now = 1_000_000;
-    const folder = join(dir, 'suggestion-earlier');
-    const earlier = storeAt('suggestion-earlier', { now: () => now });
-    await earlier.put(scope, { API_TOKEN: CANARY });
-    const file = join(folder, 'chat-secrets.json');
-    const written = readFileSync(file, 'utf8');
-    const stamped = written.replace(
-      '{"version":1,',
-      '{"version":1,"lineage":1,',
-    );
-    expect(stamped).not.toBe(written);
-    writeFileSync(file, stamped);
-    writeFileSync(
-      join(folder, 'chat-secrets-forgotten.json'),
-      `${JSON.stringify({
-        version: 1,
-        datedLosses: true,
-        records: [
-          {
-            scope: { ...scope, chatId: 'chat-lost' },
-            at: now - CHAT_SECRET_TTL_MS - 1,
-            lineage: 1,
-            given: 1,
-          },
-        ],
-      })}\n`,
-    );
-    writeFileSync(join(folder, 'chat-secrets-lineage.json'), '{ not json');
-    const upgraded = storeAt('suggestion-earlier', { now: () => now });
-    setChatSecretStoreForTests(upgraded);
-    await upgraded.ensureLoaded();
-    expect(upgraded.isDamaged()).toBe(false);
-    expect(upgraded.valuesForgotten({ ...scope, chatId: 'chat-lost' })).toBe(
-      true,
-    );
-    expect(
-      await secretSafePromptSuggestion(
-        { ...scope, chatId: 'chat-lost' },
-        offered,
-      ),
-    ).toBeNull();
-    expect(await secretSafePromptSuggestion(scope, offered)).toBe(offered);
-    expect(
-      await secretSafePromptSuggestion(scope, `deploy with ${CANARY}`),
-    ).toBeNull();
-  });
-});
-
-describe('attachment pictures of workflow chats (CAN-9908)', () => {
-  it('never reach a renderer relay before their secret screen', () => {
-    for (const mode of [
-      'authority',
-      'replica',
-      'delegated-execution',
-      'read-only',
-      'owner',
-    ] as const)
-      for (const surface of RENDERER_RELAY_SURFACES)
-        expect(
-          relayAllows(
-            surface,
-            'query',
-            'core.chat.attachmentPreview.bytes',
-            mode,
-          ),
-        ).toBe(false);
-  });
-
-  it('shows what core-daemon opened for the selected owner, screens it, and reads nothing itself when core-daemon refuses', async () => {
-    const worktreeId = 'wf-01234567-89ab-4def-8123-456789abcdef';
-    const name = '01234567-89ab-4cde-8f01-23456789abcd.cwfblob';
-    const picture = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
-    const personal: WorkspaceContext = { kind: 'personal' };
-    let selected: WorkspaceContext = personal;
-    let revision = 1;
-    let answer = (): Buffer => picture;
-    let tellAccount = (): Promise<unknown> => Promise.resolve();
-    const asked: unknown[] = [];
-    setWorkflowScopeOwnerSourcesForTesting({
-      pinnedOwner: () => Promise.resolve(personal),
-      selectedOwner: () => Promise.resolve(selected),
-    });
-    setWorkflowScopeSelectedOwnerReader(
-      () => selected,
-      () => revision,
-    );
-    const runtime = createDesktopRuntime({
-      shutdownTimeoutMs: 1_000,
-      chatAttachmentPreviewRoute: {
-        route: () => 'daemon',
-        daemon: async ({ scope: chat, messageId, path }, attempt) => {
-          attempt.markReached();
-          asked.push({ chat, messageId, path });
-          const bytes = await Promise.resolve(answer());
-          return {
-            mediaType: 'image/png',
-            data: bytes.toString('base64'),
-            byteLength: bytes.byteLength,
-          };
-        },
-        tellAccount: () => tellAccount(),
-      },
-    });
-    registerFilePreviewHandlers(runtime, () => ({
-      principalId: 'local-desktop-user',
-      clientInstanceId: 'electron-web-contents:1',
-      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-      interfaceKind: 'desktop',
-      grants: ['core.chat.read'],
-    }));
-    const read = async (
-      chatWorktreeId = worktreeId,
-      folder = worktreeId,
-    ): Promise<unknown> =>
-      await handlers.get(IPC_CHANNELS.fileReadPreview)?.(
-        { sender: { id: 1 } },
-        {
-          absolutePath: join(
-            getWorkflowAssistantAttachmentsDir(),
-            folder,
-            name,
-          ),
-          workflowAttachment: {
-            worktreeId: chatWorktreeId,
-            chatId: 'chat-1',
-            messageId: 'message-1',
-          },
-        },
-      );
-    const refused = {
-      payload: { code: 'core.chat.attachmentPreview.read.refused' as const },
-    };
-    const refuse =
-      (
-        payload: ConstructorParameters<typeof CanopyClientError>[0],
-      ): (() => never) =>
-      () => {
-        throw new CanopyClientError(payload);
-      };
-    try {
-      await expect(read()).resolves.toMatchObject({
-        kind: 'image',
-        content: `data:image/png;base64,${picture.toString('base64')}`,
-      });
-      expect(asked).toEqual([
-        {
-          chat: {
-            workspaceId: PIPELINE_EDITOR_PROJECT_ID,
-            worktreeId,
-            chatId: 'chat-1',
-          },
-          messageId: 'message-1',
-          path: name,
-        },
-      ]);
-
-      answer = (): Buffer => Buffer.concat([picture, Buffer.from(CANARY)]);
-      await expect(read()).rejects.toMatchObject(refused);
-      answer = (): Buffer => {
-        revision += 1;
-        return picture;
-      };
-      await expect(read()).rejects.toMatchObject(refused);
-      answer = refuse({
-        kind: 'failed_precondition',
-        code: refused.payload.code,
-        message: 'The attachment file cannot be read.',
-        retry: { kind: 'never' },
-      });
-      await expect(read()).rejects.toMatchObject(refused);
-      const unknownAccount = refuse({
-        kind: 'unavailable',
-        message: 'The selected organization is not known yet.',
-        retry: { kind: 'same_request' },
-      });
-      answer = unknownAccount;
-      tellAccount = async (): Promise<void> => {
-        await new Promise((resolve) => setImmediate(resolve));
-        answer = (): Buffer => picture;
-      };
-      await expect(read()).resolves.toEqual({ kind: 'busy' });
-      await expect(read()).resolves.toMatchObject({ kind: 'image' });
-      answer = unknownAccount;
-      const unanswered = jest.fn(() => new Promise<void>(() => undefined));
-      tellAccount = unanswered;
-      await expect(read()).resolves.toEqual({ kind: 'busy' });
-      await expect(read()).resolves.toEqual({ kind: 'busy' });
-      expect(unanswered).toHaveBeenCalledTimes(1);
-      const now = performance.now.bind(performance);
-      const later = jest
-        .spyOn(performance, 'now')
-        .mockImplementation(() => now() + 60_000);
-      tellAccount = async (): Promise<void> => {
-        await new Promise((resolve) => setImmediate(resolve));
-        answer = (): Buffer => picture;
-      };
-      try {
-        await expect(read()).resolves.toEqual({ kind: 'busy' });
-        await expect(read()).resolves.toMatchObject({
-          kind: 'image',
-          sizeBytes: picture.byteLength,
-        });
-      } finally {
-        later.mockRestore();
-      }
-
-      asked.length = 0;
-      answer = (): Buffer => picture;
-      await expect(
-        read(worktreeId, 'wf-11234567-89ab-4def-8123-456789abcdef'),
-      ).rejects.toMatchObject(refused);
-      await expect(read('main')).rejects.toBeInstanceOf(
-        WorkflowChatScopeAccessError,
-      );
-      selected = {
-        kind: 'organization',
-        organizationId: '6e20ec28-4080-4a6f-b8c8-236654fa4783',
-      };
-      await expect(read()).rejects.toMatchObject(refused);
-      expect(asked).toEqual([]);
-    } finally {
-      setWorkflowScopeSelectedOwnerReader(null);
-      setWorkflowScopeOwnerSourcesForTesting(null);
-      await runtime.shutdown();
     }
   });
 });

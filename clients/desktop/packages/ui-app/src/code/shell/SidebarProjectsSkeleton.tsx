@@ -12,14 +12,17 @@ import {
   WorktreeRow,
 } from '@canopy/ui-shared/components';
 
+/** Plain chat titles, as a first load lists them. */
 const SAMPLE_CHATS: readonly string[] = [
   'Plan the release notes',
   'Fix the login redirect',
   'Review pricing copy',
 ];
 
+/** Short project names: the first expanded with its worktrees, the rest collapsed. */
 const SAMPLE_PROJECTS: readonly string[] = ['canopy', 'website'];
 
+/** Worktree rows under the expanded project: a branch over its worktree. */
 const SAMPLE_WORKTREES: readonly (readonly [string, string])[] = [
   ['fix/login-redirect', 'brave-otter'],
   ['docs/onboarding', 'quiet-heron'],
@@ -27,8 +30,18 @@ const SAMPLE_WORKTREES: readonly (readonly [string, string])[] = [
 
 const noop = (): void => undefined;
 
+/**
+ * Where the rows show their status, as the sidebar's own rows do: `leading`
+ * is the compact sidebar style (a dot in each row's leading slot, chats and
+ * worktrees alike), `trailing` the default.
+ */
 export type SidebarSkeletonRowStatus = 'trailing' | 'leading';
 
+/**
+ * The Chats section before the rail's first snapshot: its header as itself
+ * and a few chat rows, the shared rows rendered from sample chats inside the
+ * measured `Skeleton`.
+ */
 export function SidebarChatsSkeleton({
   rowStatusPlacement = 'trailing',
 }: {
@@ -57,6 +70,13 @@ export function SidebarChatsSkeleton({
   );
 }
 
+/**
+ * The Projects list before its first snapshot: the sidebar's own project
+ * headers and worktree rows, rendered from sample projects inside the
+ * measured `Skeleton`, so the bars sit where the rows will. `header` also
+ * draws the Projects header as itself, for a host that has not mounted its
+ * own yet. "Loading projects" is announced to assistive technology only.
+ */
 export function SidebarProjectsSkeleton({
   testId,
   header = false,
@@ -111,6 +131,10 @@ export function SidebarProjectsSkeleton({
   );
 }
 
+/**
+ * The whole rail list before a host has a snapshot to mount the sidebar
+ * with: the Chats skeleton, then Projects with its header as itself.
+ */
 export function SidebarRailSkeleton({
   testId,
   rowStatusPlacement = 'trailing',
@@ -131,11 +155,11 @@ export function SidebarRailSkeleton({
   );
 }
 
-export function SidebarActivitySkeleton({
-  rowStatusPlacement = 'trailing',
-}: {
-  readonly rowStatusPlacement?: SidebarSkeletonRowStatus;
-}): JSX.Element {
+/**
+ * Activity mode before its first read: chat rows only, with no section
+ * header, since the view's own headings arrive with the entries.
+ */
+export function SidebarActivitySkeleton(): JSX.Element {
   return (
     <Skeleton loading label="Loading activity">
       <div className="flex flex-col gap-px">
@@ -145,7 +169,6 @@ export function SidebarActivitySkeleton({
             title={title}
             entryId={title}
             testId={`sidebar-skeleton-activity-${title}`}
-            statusPlacement={rowStatusPlacement}
           />
         ))}
       </div>

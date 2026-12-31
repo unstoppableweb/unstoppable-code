@@ -141,6 +141,7 @@ export function classifyResidue(
       claims.add('archive-attributed');
   }
   if (slot?.lifecycle === 'retired') claims.add('retired');
+  // Deletion removes the row before it commits the slot's retirement.
   if (slot?.lifecycle === 'retirement_pending') claims.add('pending');
   const ordered = precedence.filter((claim) => claims.has(claim));
   const first = ordered[0];
@@ -164,18 +165,22 @@ export function classifyResidue(
     ].every((owner) => sourceComplete(owner.source))
   )
     return unclassified('owner-source-incomplete');
+  // A version-1 archive keeps only a name, which may differ from its storage key.
   if (
     !slot &&
     parsed.keyKind !== 'uuid' &&
     owners.archives.values.some((archive) => archive.legacyName !== undefined)
   )
     return unclassified('owner-source-incomplete');
+  // Creation and restore reserve exactly this empty directory before their row.
   if (
     root.id === 'worktree-data' &&
     disk.kind === 'directory' &&
     entry.empty !== false
   )
     return unclassified('possible-reservation');
+  // Without a modification time (Windows confined listings) an entry is
+  // never shown old enough to be an orphan.
   if (disk.mtimeMs === undefined || disk.mtimeMs >= scanStart - 10 * 60 * 1000)
     return unclassified('recent');
   return {

@@ -20,8 +20,16 @@ import {
 } from './electron-daemon-access';
 import { getElectronDaemonHealth } from './electron-daemon-health';
 
+/*
+ * CAN-9912 L6: `settings:github-cli-status` reads core-daemon's bundled
+ * `gh auth status --json hosts`. Main runs no GitHub CLI for it and reads
+ * nothing in process when the daemon cannot answer: the failure passes
+ * through, as `github:list-user-repos` does.
+ */
+
 const QUERY = 'core.integration.githubCli.status.read';
 
+/** Where core-daemon answers the status: every desktop platform. */
 export const DAEMON_GITHUB_CLI_STATUS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -31,8 +39,25 @@ export interface GitHubCliStatusClient {
   readonly manifest: Pick<ElectronDaemonClient['manifest'], 'has'>;
 }
 
+export interface GitHubCliStatusRoute {
+  /** Main's session to core-daemon; its own peer session by default. */
+  readonly client?: () => Promise<GitHubCliStatusClient>;
+  /** Whether main has latched the daemon as unusable; the shared health by default. */
+  readonly isLatched?: () => boolean;
+  readonly platform?: () => PlatformOperatingSystem | null;
+  /** Main's own environment; `process.env` by default. */
+  readonly environment?: () => Readonly<Record<string, string | undefined>>;
+}
+
+/** The longest token variable the protocol carries; longer ones are left out. */
 const MAX_TOKEN_LENGTH = 16_384;
 
+/**
+ * The github.com token variables Electron main was started with, which the
+ * in-process check let `gh` read and the daemon's launch environment drops.
+ * Read per call, so a later daemon (an attach or an owner handover) gets the
+ * same view. Values cross only main's own proven peer session.
+ */
 export function githubCliEnvironmentTokens(
   environment: Readonly<Record<string, string | undefined>>,
 ): CoreIntegrationGitHubCliStatusReadParams['environmentTokens'] {
@@ -46,6 +71,7 @@ export function githubCliEnvironmentTokens(
 
 const owner = new AbortController();
 
+/** Main's own session: the launching desktop's proven peer. */
 async function session(): Promise<GitHubCliStatusClient> {
   const { authorityId } = await getElectronDaemonFilesContext();
   const caller: CanopyCallerDescriptor = {
@@ -75,8 +101,10 @@ function unavailable(): CanopyOperationError {
   });
 }
 
+/** How long main waits for the whole read: `gh` itself stops after 10 s. */
 export const GITHUB_CLI_STATUS_REPLY_DEADLINE_MS = 20_000;
 
+/** Settles with `step`, or rejects as soon as `signal` ends. */
 function untilAborted<T>(step: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(unavailable());
   return new Promise<T>((resolve, reject) => {
@@ -88,12 +116,25 @@ function untilAborted<T>(step: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-export async function readGitHubCliStatusInDaemon(): Promise<CoreIntegrationGitHubCliStatusReadResult> {
-  const platform = hostPlatform();
+/**
+ * core-daemon's status. A latched, unreachable, unadvertising or silent
+ * daemon is `unavailable`; the daemon's own failure is rethrown as it
+ * answered. The caller's cancel or the deadline ends the wait.
+ */
+export async function readGitHubCliStatusInDaemon(
+  route: GitHubCliStatusRoute = {},
+  signal?: AbortSignal,
+): Promise<CoreIntegrationGitHubCliStatusReadResult> {
+  const platform = (route.platform ?? hostPlatform)();
   if (platform === null || !DAEMON_GITHUB_CLI_STATUS_PLATFORMS[platform])
     throw unavailable();
-  if (getElectronDaemonHealth().isLatched()) throw unavailable();
+  const latched =
+    route.isLatched ?? ((): boolean => getElectronDaemonHealth().isLatched());
+  if (latched()) throw unavailable();
   const reply = new AbortController();
+  const cancel = (): void => reply.abort(signal?.reason);
+  signal?.addEventListener('abort', cancel, { once: true });
+  if (signal?.aborted) cancel();
   const deadline = setTimeout(() => {
     reply.abort(new Error('The daemon did not answer in time.'));
   }, GITHUB_CLI_STATUS_REPLY_DEADLINE_MS);
@@ -101,22 +142,33 @@ export async function readGitHubCliStatusInDaemon(): Promise<CoreIntegrationGitH
   try {
     let connected: GitHubCliStatusClient;
     try {
-      connected = await untilAborted(session(), reply.signal);
+      connected = await untilAborted((route.client ?? session)(), reply.signal);
     } catch {
       throw unavailable();
     }
     if (!connected.manifest.has('operations', QUERY)) throw unavailable();
     return await untilAborted(
-      connected.query(QUERY, githubCliStatusHandoff(process.env), {
-        signal: reply.signal,
-      }),
+      connected.query(
+        QUERY,
+        githubCliStatusHandoff(
+          (route.environment ?? ((): NodeJS.ProcessEnv => process.env))(),
+        ),
+        { signal: reply.signal },
+      ),
       reply.signal,
     );
   } finally {
     clearTimeout(deadline);
+    signal?.removeEventListener('abort', cancel);
   }
 }
 
+/**
+ * What main hands the daemon for one status read: its github.com token
+ * variables and its own GH_CONFIG_DIR, the profile its sign-in terminal and
+ * token lookup use (Audit #434). A config directory that is not an absolute
+ * path here, or is too long, is left out, so gh reads its default profile.
+ */
 export function githubCliStatusHandoff(
   environment: Readonly<Record<string, string | undefined>>,
 ): CoreIntegrationGitHubCliStatusReadParams {
@@ -133,6 +185,13 @@ export function githubCliStatusHandoff(
 
 const NOT_AUTHENTICATED = 'GitHub CLI is not authenticated.';
 
+/**
+ * The legacy `settings:github-cli-status` response for the daemon's status,
+ * with Electron main's old messages. `tokenSource` was the CLI's raw string,
+ * which can name a host path and never crosses: an environment source keeps
+ * its variable name and the keyring stays `keyring`, as before; a config file
+ * or other source reads as its kind. No renderer reads `tokenSource`.
+ */
 export function legacyGitHubCliStatusFromDaemon({
   state,
   githubCli,

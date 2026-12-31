@@ -1,7 +1,4 @@
-import type {
-  W5RecoveryEntry,
-  W5RecoveryReason,
-} from '@canopy/protocol/remote-control/shell';
+import type { W5RecoveryReason } from '@canopy/protocol/remote-control/shell';
 
 const SUPPORT =
   'Keep the data folder intact and contact support with the recovery diagnosis. Do not edit the workspace records or remove recovery files.';
@@ -9,6 +6,7 @@ const SUPPORT =
 export const W5_RECOVERY_QUIT_ALL_GUIDANCE =
   'Quit every other app and command-line process using this data folder, including older installations, even if you skipped updates. Then restart the app on the computer that holds these records for recovery.';
 
+/** Shared by the running notice and native pre-admission recovery dialogs. */
 export function w5RecoveryGuidance(reason?: W5RecoveryReason): string {
   switch (reason) {
     case 'platform-unsupported':
@@ -52,16 +50,4 @@ export function w5RecoveryGuidance(reason?: W5RecoveryReason): string {
     default:
       return `Recovery could not safely continue (${reason}). ${SUPPORT}`;
   }
-}
-
-export function w5RecoveryDetailsCount(count: number): string {
-  return count === 1
-    ? 'Copy details lists 1 item.'
-    : `Copy details lists ${String(count)} items.`;
-}
-
-export function w5RecoveryDetails(entries: readonly W5RecoveryEntry[]): string {
-  return entries
-    .map((entry) => `${entry.operation}: ${entry.detail}`)
-    .join('\n');
 }

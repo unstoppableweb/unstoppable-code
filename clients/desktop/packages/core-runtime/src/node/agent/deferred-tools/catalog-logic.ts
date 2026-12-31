@@ -6,7 +6,6 @@ import {
 } from '@canopy/protocol/plugins';
 import { isTryItCapabilityArray } from '@canopy/protocol/try-it';
 import {
-  type CatalogEntry,
   DeferredToolsLoadToolInputSchema,
   DeferredToolsSearchToolInputSchema,
   type DeferredToolsCatalogSnapshotEntry,
@@ -23,7 +22,6 @@ import {
   type DeferredToolsSession,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../../runtime/errors';
-import { rankDeferredText, type DeferredMatchRank } from './match-rank';
 
 export const searchDeferredToolsSchema = DeferredToolsSearchToolInputSchema;
 export const loadDeferredToolsSchema = DeferredToolsLoadToolInputSchema;
@@ -263,6 +261,10 @@ function invalidSelectionsError(): CanopyOperationError {
   });
 }
 
+/**
+ * Mirrors `isChatTabPluginSelections` + `normalizePluginSelections` for
+ * `core.agent.deferredTools.*` without depending on `@canopy/execution-engine`.
+ */
 export function validateAndNormalizeDeferredToolsSelections(
   input: unknown,
   brandInternalName = 'canopy',
@@ -634,74 +636,31 @@ export function buildDeferredToolsCatalogFromSnapshot(options: {
   };
 }
 
-export function deferredToolsCatalogEntry(
-  entry: CatalogEntry,
-  provider: DeferredToolsProvider,
-): DeferredToolsCatalogSnapshotEntry | null {
-  const content = entry.content;
-  if (content.kind === 'skill') {
-    if (!content.selectionRef) return null;
-    return {
-      kind: 'skill',
-      name: entry.name,
-      description: entry.description,
-      ...(entry.sourceLabel !== undefined
-        ? { sourceLabel: entry.sourceLabel }
-        : {}),
-      availability: entry.availability,
-      selectionRef: content.selectionRef,
-    };
+type MatchRank = 0 | 1 | 2 | 3;
+
+function rankText(
+  names: readonly string[],
+  fields: readonly (string | undefined)[],
+  query: string,
+): MatchRank | null {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return null;
+  const normalizedNames = names.map((name) => name.toLowerCase());
+  if (normalizedNames.some((name) => name === needle)) return 0;
+  if (normalizedNames.some((name) => name.startsWith(needle))) return 1;
+  const haystack = [...names, ...fields]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  const tokens = haystack.split(/[^a-z0-9]+/).filter(Boolean);
+  if (tokens.some((token) => token === needle || token.startsWith(needle))) {
+    return 2;
   }
-  if (content.kind === 'plugin') {
-    const harness = content.harnesses?.[provider];
-    if (!content.selectionRef || !harness) return null;
-    return {
-      kind: 'plugin',
-      name: entry.name,
-      description: entry.description,
-      ...(entry.sourceLabel !== undefined
-        ? { sourceLabel: entry.sourceLabel }
-        : {}),
-      availability: entry.availability,
-      selectionRef: content.selectionRef,
-      harness: {
-        supported: harness.supported,
-        enabled: harness.enabled,
-        installed: harness.installed,
-        members: harness.members.map((member) => ({
-          kind: member.kind,
-          name: member.name,
-          description: member.description,
-        })),
-      },
-    };
-  }
-  if (content.kind === 'mcp_server') {
-    if (!content.selectionRef) return null;
-    return {
-      kind: 'mcp_server',
-      name: entry.name,
-      description: entry.description,
-      ...(entry.sourceLabel !== undefined
-        ? { sourceLabel: entry.sourceLabel }
-        : {}),
-      ...(content.configName !== undefined
-        ? { configName: content.configName }
-        : {}),
-      ...(content.transport !== undefined
-        ? { transport: content.transport }
-        : {}),
-      selectionRef: content.selectionRef,
-    };
-  }
-  return null;
+  return haystack.includes(needle) ? 3 : null;
 }
 
-function rankItem(
-  item: DeferredCatalogItem,
-  query: string,
-): DeferredMatchRank | null {
-  return rankDeferredText(
+function rankItem(item: DeferredCatalogItem, query: string): MatchRank | null {
+  return rankText(
     [item.name],
     [item.description, item.sourceLabel, item.kind],
     query,
@@ -728,7 +687,7 @@ function rankPluginMember(
   plugin: DeferredCatalogItem,
   member: DeferredToolsPluginMember,
   query: string,
-): DeferredMatchRank | null {
+): MatchRank | null {
   const trimmed = query.trim();
   const names = trimmed.includes(' ')
     ? [
@@ -737,12 +696,12 @@ function rankPluginMember(
         `${plugin.name} ${member.name}`,
       ]
     : [member.name];
-  return rankDeferredText(names, [member.description], trimmed);
+  return rankText(names, [member.description], trimmed);
 }
 
 interface RankedPluginMember {
   member: DeferredToolsPluginMember;
-  rank: DeferredMatchRank;
+  rank: MatchRank;
 }
 
 function comparePluginMembers(
@@ -840,25 +799,27 @@ export function searchDeferredCatalogResult(
       ({ item }) => item.status !== 'unsupported' && item.status !== 'disabled',
     )
     .slice(0, options.limit ?? 10)
-    .map(({ item, matchedMembers }): DeferredToolMatch => ({
-      ref: item.ref,
-      kind: item.kind,
-      name: item.name,
-      description: item.description,
-      ...(item.sourceLabel ? { sourceLabel: item.sourceLabel } : {}),
-      status:
-        item.status === 'already_enabled' ? 'already_enabled' : 'available',
-      ...(item.reason ? { reason: item.reason } : {}),
-      ...(matchedMembers
-        ? {
-            matchedMembers: matchedMembers.slice(0, 10).map(({ member }) => ({
-              kind: member.kind,
-              name: `${item.name}:${member.name}`,
-              description: member.description,
-            })),
-          }
-        : {}),
-    }));
+    .map(
+      ({ item, matchedMembers }): DeferredToolMatch => ({
+        ref: item.ref,
+        kind: item.kind,
+        name: item.name,
+        description: item.description,
+        ...(item.sourceLabel ? { sourceLabel: item.sourceLabel } : {}),
+        status:
+          item.status === 'already_enabled' ? 'already_enabled' : 'available',
+        ...(item.reason ? { reason: item.reason } : {}),
+        ...(matchedMembers
+          ? {
+              matchedMembers: matchedMembers.slice(0, 10).map(({ member }) => ({
+                kind: member.kind,
+                name: `${item.name}:${member.name}`,
+                description: member.description,
+              })),
+            }
+          : {}),
+      }),
+    );
   return { matches, unsupportedMatches };
 }
 
@@ -937,9 +898,16 @@ export function classifyLoadItems(
   };
 }
 
+/** Chats whose search results Load remembers; the oldest is forgotten first. */
 export const MAX_ISSUED_DEFERRED_SCOPES = 256;
+/** Refs remembered per chat; the oldest is forgotten first. */
 export const MAX_ISSUED_DEFERRED_REFS_PER_SCOPE = 2_000;
 
+/**
+ * Process-scoped LRU registry of deferred-tool refs issued by `search` to
+ * each chat (CAN-5995 / CAN-9909). Lives in `core-daemon` so `.load` accepts
+ * only refs that `.search` returned to the same chat in this daemon epoch.
+ */
 export class IssuedDeferredRefs {
   private readonly issued = new Map<string, Set<string>>();
 

@@ -76,6 +76,7 @@ function fitCanonicalMessage(value: string): string {
   return value.slice(0, low);
 }
 
+/** Derive display only after the accepted answer reference has been bound. */
 export function canonicalCardState(
   input: Pick<
     DelegationTranscriptSettleRequest,
@@ -157,6 +158,7 @@ function failure<T>(
   return { ok: false, error: { code, message, retryable: false } };
 }
 
+/** The causal counter, whole-draft presence and settled freeze shared by both hosts. */
 export function prepareCardStateUpdate(
   stored: CardState | null | undefined,
   settled: boolean,
@@ -217,6 +219,7 @@ export function prepareCardStateUpdate(
       );
 }
 
+/** Validate even stale inputs, but ignore well-formed inadmissible drafts at first settle. */
 export function chooseSettlementCardDraft(
   stored: CardState | null | undefined,
   input: Pick<DelegationTranscriptSettleRequest, 'cardDraft' | 'cardRevision'>,

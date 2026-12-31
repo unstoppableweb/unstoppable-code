@@ -44,10 +44,7 @@ import type { CoreCatalogPluginWriteHost } from '@canopy/core-runtime/node/catal
 import type { CoreCatalogHost } from '@canopy/core-runtime/node/catalog';
 import { createCatalogSourceDeleteHost } from '@canopy/core-runtime/node/catalog/catalog-source-delete-host';
 import type { MarketplaceUpdateFacts } from '@canopy/core-runtime/node/catalog/marketplace-removal';
-import {
-  isBuiltInPluginMarketplaceId,
-  isCuratedPluginMarketplaceId,
-} from '@canopy/core-runtime/node/catalog/plugin-write-security';
+import { isBuiltInPluginMarketplaceId } from '@canopy/core-runtime/node/catalog/plugin-write-security';
 import {
   PROVIDER_CLI_TIMEOUT_MS,
   type MarketplaceProviderName,
@@ -70,7 +67,6 @@ import {
   normalizeMarketplaceSourceUrl,
   priorClaudeInstallationOwners,
   providerStatus,
-  nextPluginScanTurn,
   readClaudePluginFacet,
 } from '@canopy/execution-engine/node/plugins/marketplace-facets';
 import { createMarketplaceDiskScan } from '@canopy/execution-engine/node/plugins/marketplace-scan';
@@ -129,14 +125,33 @@ export {
   defaultProviderStateRoots,
 } from '@canopy/core-platform/marketplace-lock';
 
+/*
+ * CAN-9911 S1/S2: marketplace add and refresh, including the effects of
+ * source upsert and refresh, run through the bundled CLIs and publish through
+ * the plugins-cache store this daemon owns. A source a share may name, or a
+ * host that cannot run a bundled CLI, is declined before any effect.
+ */
+
+/**
+ * CAN-9911 L5: the catalog source writes' host. Add and delete take the same
+ * admission as a marketplace add and remove: a host that cannot run the CLIs
+ * or a source a share may name is declined before any effect.
+ */
 export type DaemonCatalogSourceHost = Pick<
   CoreCatalogHost,
   'listSources' | 'addGitSource' | 'deleteSource' | 'refreshSources'
 > & {
+  /** Throws `hostUnattached` when the bundled CLIs cannot run here. */
   readonly assertRuns: () => void;
+  /** Live refresh status for `core.catalog.source.list`. */
   readonly refreshState: MarketplaceService['refreshState'];
 };
 
+/**
+ * On everywhere (CAN-9911 BF1). A credential refusal before any write hands
+ * that one request back to main (TRANSITIONAL, Ruling 20:30 Q1). Windows
+ * without a job object declines every add, refresh and update to main.
+ */
 export const DAEMON_MARKETPLACE_ADD_SELECTION: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -144,10 +159,12 @@ export const DAEMON_MARKETPLACE_ADD_SELECTION: Readonly<
 export interface MarketplaceAddLauncher extends ProviderLaunchPort {
   sourceRevision?(target: string, remote: boolean): Promise<string | null>;
   assertAvailable(providers: readonly MarketplaceProviderName[]): void;
+  /** The selected Git; without it external installs stay in main (CAN-9911 I1). */
   git?: DaemonPluginGit;
 }
 
 type KnownEntry = Extract<MarketplaceScanRow['knownEntry'], object>;
+/** The `plugin/list` fields the scan reads. */
 interface CodexListing {
   readonly name: string;
   readonly path: string | null;
@@ -166,6 +183,7 @@ const notServed = (): never => {
   throw new Error('Not served by the background service yet.');
 };
 
+/** Official Codex catalogs: main merges `plugin/installed` into their update. */
 const OFFICIAL_CODEX_CATALOGS: ReadonlySet<string> = new Set([
   'openai-curated',
   'openai-api-curated',
@@ -175,6 +193,10 @@ const throwIf = (decline: CanopyOperationError | null): void => {
   if (decline) throw decline;
 };
 
+/**
+ * An update main runs, declined before any effect. The update error schema
+ * declares hostDeclined: the decline is that request's alone (CAN-9911 S3).
+ */
 const updateDeclined = (): CanopyOperationError =>
   new CanopyOperationError({
     kind: 'capability_unavailable',
@@ -189,6 +211,7 @@ async function text(stream?: NodeJS.ReadableStream): Promise<string> {
   return out;
 }
 
+/** Claude's registrations (`known_marketplaces.json`), as the scan reads them. */
 async function claudeKnown(environment: Environment): Promise<KnownEntry[]> {
   const dir =
     environment.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), '.claude');
@@ -263,6 +286,7 @@ function isListing(value: unknown): value is CodexListing {
   );
 }
 
+// Decode the host document at the disk boundary, retaining extension fields.
 function scannedRows(value: unknown): MarketplaceRecord[] {
   const decoded = decodePluginCatalog(value);
   if (decoded.state !== 'valid') return notServed();
@@ -275,6 +299,7 @@ function scannedRows(value: unknown): MarketplaceRecord[] {
   }));
 }
 
+// Only rows from the catalog decoder and the normalized cache store reach here.
 function plugins(row: MarketplaceRecord): readonly PluginInfo[] {
   const values: unknown[] = Array.isArray(row.plugins) ? row.plugins : [];
   return values.filter(
@@ -318,6 +343,9 @@ function mergePreserved(
   });
   if (!keepPriorManaged) return merged;
   const scannedIds = new Set(merged.map((row) => row.id));
+  // Enablement debt (CAN-9911): pluginMarketplace.refresh carries managed rows
+  // forward unscanned; core.catalog.source.refresh passes keepPriorManaged=false
+  // and scans built-in and curated trees freshly.
   return [
     ...merged,
     ...previous.marketplaces.filter(
@@ -365,6 +393,7 @@ function decorate(
   };
 }
 
+/** The `skills/list` fields the provider carry-over summary reads (CAN-9909). */
 export interface CodexSkillsList {
   readonly skills: readonly {
     readonly name: string;
@@ -378,6 +407,7 @@ export interface CodexSkillsList {
   }[];
 }
 
+/** Codex's `skills/list` answer, flattened; an unexpected entry is skipped. */
 function codexSkillsList(value: unknown): CodexSkillsList {
   const skills: CodexSkillsList['skills'][number][] = [];
   const errors: CodexSkillsList['errors'][number][] = [];
@@ -412,9 +442,14 @@ function codexSkillsList(value: unknown): CodexSkillsList {
   return { skills, errors };
 }
 
+/** Main's words for a share whose ref names no plugin of the marketplace. */
 const SHARED_MARKETPLACE_NOT_NAMED =
   "This marketplace isn't added. The share doesn't name a plugin from it.";
 
+// Every admin app-server syncs each unpinned Git marketplace on startup,
+// even for account/read (CAN-10040). The marketplace client pins only the
+// marketplaces a share names; `pinAll` pins every one, as the passive reads
+// do, so a passive account read never fetches a remote.
 function daemonCodexAdminOptions(
   options: {
     readonly environment: Environment;
@@ -436,6 +471,7 @@ function daemonCodexAdminOptions(
   };
 }
 
+/** The passive Settings account read (CAN-9909): every Git marketplace pinned. */
 export function daemonCodexAccountReadOptions(
   options: {
     readonly environment: Environment;
@@ -454,25 +490,31 @@ export function createDaemonMarketplaceAddHost(options: {
   readonly store: PluginCacheStore;
   readonly launcher: MarketplaceAddLauncher;
   readonly lock: MarketplaceMutationLock;
+  /** The gate the peer's index publications wait on (catalog-cache-writes). */
   readonly shareGate: ShareAdmissionGate;
+  /** The daemon's plugin write host: update and remove attach themselves (CAN-9911 S3, S4). */
   readonly writeHost?: Partial<CoreCatalogPluginWriteHost>;
+  /** Where add and refresh frames go, keyed by the write's key (CAN-9911 S1b). */
   readonly progress?: MarketplaceProgressHub;
+  /** Bundled built-in plugins folder for fresh managed source scans. */
   readonly bundledPluginsDir?: string;
 }): Pick<
   CoreCatalogPluginWriteHost,
   'addMarketplace' | 'refreshMarketplaces' | 'updateMarketplace'
 > & {
+  /** CAN-9911 I2: the provider calls a built-in install makes. */
   readonly builtIn: Omit<DaemonPluginBuiltIn, 'bundledPluginsDir'>;
   readonly sourceHost: DaemonCatalogSourceHost;
+  /** CAN-9909: Codex's home skills, for the provider carry-over summary. */
   readonly listCodexSkills: () => Promise<CodexSkillsList>;
-  readonly scanManagedMarketplace: (
-    marketplaceId: string,
-  ) => Promise<MarketplaceRecord | null>;
 } {
   const { dataRoot, launcher } = options;
   const codex = createCodexAdminClient(
     daemonCodexAdminOptions(options, launcher, false),
   );
+  // Codex's startup sync refreshes every unpinned Git marketplace. A listing
+  // pins them all, an upgrade all but its target and a registration all but
+  // its source's, so none refreshes ahead of the providerUpdates decision.
   const pinnedCodex = (target?: string, repo?: string): CodexAdminClient =>
     createCodexAdminClient({
       launch: launcher,
@@ -486,6 +528,8 @@ export function createDaemonMarketplaceAddHost(options: {
           readConfig: async (file) => (config = await readFile(file, 'utf8')),
         });
         const url = normalizeMarketplaceSourceUrl(repo);
+        // The add sends only the source: a same-remote table with a ref or
+        // sparse set is another registration, and two plain ones are ambiguous.
         const matches = configuredGitMarketplaces(config).filter(
           ({ name, source, selects }) =>
             name === target ||
@@ -493,6 +537,9 @@ export function createDaemonMarketplaceAddHost(options: {
               !selects &&
               normalizeMarketplaceSourceUrl(source) === url),
         );
+        // Never unpin a registration whose actual Codex alias or source is
+        // share-named or cannot be verified plain, whether unpinning by
+        // target name or by registration source URL (CAN-10103).
         const safeMatches =
           matches.length === 1 &&
           matches[0].source !== undefined &&
@@ -508,9 +555,11 @@ export function createDaemonMarketplaceAddHost(options: {
         );
       },
     });
+  // Main's addClaudeMarketplace: an "already added" refusal is a success.
   const claudeCommand = async (
     command: 'add' | 'update',
     repo: string,
+    /** CAN-9985: a share-named source is fetched with Git LFS smudging off. */
     skipLfsSmudge = false,
   ): Promise<MarketplaceProviderOutcome> => {
     validateMarketplaceRepoInput(repo);
@@ -538,15 +587,20 @@ export function createDaemonMarketplaceAddHost(options: {
       error,
     };
   };
+  // CAN-9911 A1: the share verdict of the add running now, read under the
+  // marketplace lock and share gate before any provider effect.
   let sharedAdd:
     | {
         readonly repo: string;
         readonly verdict: 'named' | 'unknown';
+        /** Set when named: refused as main, or a fresh checkout to clone. */
         readonly codex?: { readonly source: string; readonly clone: boolean };
       }
     | undefined;
   const sharedFor = (repo: string): typeof sharedAdd =>
     sharedAdd?.repo === repo ? sharedAdd : undefined;
+  // CAN-10103: Codex never fetches a share-named source; it adds Canopy's
+  // own checkout. An unknown record keeps the CAN-9985 refusal.
   const codexRegister = async (
     repo: string,
   ): Promise<MarketplaceProviderOutcome> => {
@@ -619,6 +673,9 @@ export function createDaemonMarketplaceAddHost(options: {
       };
     }
   };
+  // Main's resolveCodexPluginInstallRoots (CAN-9911 BF1, Ruling 22:25 Q2): a
+  // registration `plugin/list` omits is read from `plugin/installed`; only a
+  // local plugin inside its marketplace root with a Codex manifest counts.
   const withInstalled = async (
     listing: Awaited<ReturnType<typeof list>>,
     names: readonly (string | undefined)[],
@@ -665,6 +722,7 @@ export function createDaemonMarketplaceAddHost(options: {
     );
     return { ...listing, entries: [...listing.entries, ...added] };
   };
+  // The service serializes discovery through assembly under one mutation lock.
   let snapshot: Awaited<ReturnType<typeof list>>;
   let discovered: Map<string, MarketplaceScanSource>;
   const listingFacts = (
@@ -696,8 +754,14 @@ export function createDaemonMarketplaceAddHost(options: {
     };
   };
   const disk = createMarketplaceDiskScan(dataRoot);
+  // CAN-9911 S3: explicit update. Share-named sources and structurally
+  // invalid Codex retries (which need the source revision) stay with main.
   const updateScan = createMarketplaceUpdateScan({
     known: () => claudeKnown(options.environment),
+    // Local kinds only, as main lists: omitted kinds add the remote catalog,
+    // whose fetch can stall while the update holds both gates. During
+    // core.catalog.source.refresh, pin every Git marketplace so Codex's
+    // startup sync never fetches unrelated remotes.
     codexList: async () =>
       (
         (await (sourceRefreshActive ? pinnedCodex() : codex).request(
@@ -751,6 +815,9 @@ export function createDaemonMarketplaceAddHost(options: {
         : { state: 'error' };
     }
   };
+  // CAN-9911 L5: true only while sourceHost.refreshSources holds both
+  // `options.lock` and `options.shareGate`, so daemon-owned refreshes never
+  // fall back to main and never affect concurrent explicit marketplace writes.
   let sourceRefreshActive = false;
   let activeUpdateFacts:
     | { readonly id: string; readonly facts: MarketplaceUpdateFacts }
@@ -1051,16 +1118,15 @@ export function createDaemonMarketplaceAddHost(options: {
           ),
         )
       ).filter((facet): facet is Facet => facet !== null);
-      const codexFacets: Facet[] = [];
-      for (const pluginEntry of codexEntries) {
-        await nextPluginScanTurn();
-        const facet = managedScanner.readCodexLocalPluginFacet({
-          marketplaceRoot: curatedMarketplaceRoot,
-          marketplacePath: codexManifestPath,
-          pluginEntry,
-        });
-        if (facet) codexFacets.push(facet);
-      }
+      const codexFacets = codexEntries
+        .map((pluginEntry) =>
+          managedScanner.readCodexLocalPluginFacet({
+            marketplaceRoot: curatedMarketplaceRoot,
+            marketplacePath: codexManifestPath,
+            pluginEntry,
+          }),
+        )
+        .filter((facet): facet is Facet => facet !== null);
       const merged = mergeProviderPluginFacets({
         marketplaceId: CURATED_PLUGIN_MARKETPLACE_ID,
         claudePlugins: claudeFacets,
@@ -1346,6 +1412,7 @@ export function createDaemonMarketplaceAddHost(options: {
         sourceUrl: normalizeMarketplaceSourceUrl(repo),
       }),
       assemble: async ({ id, sourceUrl, outcomes }) => {
+        // TRANSITIONAL (S1 Q1/Q3): before the catalog publish.
         throwIf(declineBeforeWrite([outcomes]));
         const known = await claudeKnown(options.environment);
         const knownEntry = known.find((entry) => entry.sourceUrl === sourceUrl);
@@ -1763,6 +1830,7 @@ export function createDaemonMarketplaceAddHost(options: {
     for (const id of extraCatalogIds) add(id, repo);
     return { listed, configHealthy: config.state !== 'error' };
   };
+  // A share may name it (CAN-9985): main fetches those without Git LFS.
   const shareMayName = async (repo?: string): Promise<boolean> => {
     const index = await readPluginCacheIndexAsync(
       join(dataRoot, 'plugin-cache-index.json'),
@@ -1782,6 +1850,8 @@ export function createDaemonMarketplaceAddHost(options: {
           sharedKeysNameMarketplace(shared, repo, listed)))
     );
   };
+  // Main's marketplaceShareVerdict for an add of `repo` (CAN-9985): a local
+  // folder is never fetched; a record that can't say reads as unknown.
   const shareVerdict = async (
     repo: string,
     extraCatalogIds: readonly string[] = [],
@@ -1821,6 +1891,12 @@ export function createDaemonMarketplaceAddHost(options: {
       message: 'This marketplace change is handled by the desktop app.',
       retry: { kind: 'never' },
     });
+  // CAN-9911 A2, main's recordMarketplaceShare: a share's add records the
+  // plugin its ref names before the verdict below reads it, so the add and
+  // every later update fetch with Git LFS off. Only adds. A ref that doesn't
+  // name `repo` is refused in main's words, without the address, before any
+  // fetch. A damaged index goes back to main, which refills it from the
+  // catalog; a publication that fails rejects the add, so nothing is fetched.
   const recordShare = async (
     fromShare: unknown,
     repo: string,
@@ -1849,6 +1925,8 @@ export function createDaemonMarketplaceAddHost(options: {
         index: { ...index, shared: { ...index.shared, [key]: {} } },
       });
     } catch (error) {
+      // A catalog publish moved the token, so nothing was written: main
+      // records and adds, serialised by its own mutation queue.
       if (
         error instanceof CanopyOperationError &&
         error.payload.code === WORKER_CATALOG_CACHE_CODES.stale
@@ -1858,6 +1936,7 @@ export function createDaemonMarketplaceAddHost(options: {
     }
     return undefined;
   };
+  // A host that cannot run the CLIs is hostless for every add, refresh, update.
   const assertRuns = (): void => {
     try {
       launcher.assertAvailable(['claude', 'codex']);
@@ -1865,6 +1944,10 @@ export function createDaemonMarketplaceAddHost(options: {
       throw declined(CORE_CATALOG_PLUGIN_WRITE_CODES.hostUnattached);
     }
   };
+  // Shares are checked under the marketplace lock and the share gate peer
+  // index publications wait on, until the work settles. A share decline is
+  // that add's or refresh's alone (hostDeclined): main runs it with Git LFS
+  // off and never marks the session hostless.
   const admitted = <T>(
     repo: string | undefined,
     work: () => Promise<T>,
@@ -1891,12 +1974,17 @@ export function createDaemonMarketplaceAddHost(options: {
     CoreCatalogPluginWriteHost,
     'addMarketplace' | 'refreshMarketplaces' | 'updateMarketplace'
   > = {
+    // Check shares after queued mutations finish. The service re-enters this lock.
     refreshMarketplaces: async (request) => {
       assertRuns();
       return admitted(undefined, () =>
         service.pluginWriteHost().refreshMarketplaces(request),
       );
     },
+    // CAN-9911 A1: a share-named add is served too, as main runs it: Claude
+    // fetches with Git LFS off, Codex adds Canopy's first strict checkout.
+    // A checkout main already holds, or a launcher with no Git port, goes back
+    // to main; a Git that can't run fails the checkout (Codex's refusal).
     addMarketplace: async ({ repo, fromShare, operation }) => {
       assertRuns();
       return options.lock.run(() =>
@@ -1933,8 +2021,10 @@ export function createDaemonMarketplaceAddHost(options: {
       );
     },
     updateMarketplace: async ({ id, operation }) => {
+      // TRANSITIONAL (S1 Q3): main merges `plugin/installed` for these.
       if (OFFICIAL_CODEX_CATALOGS.has(id))
         throw handBack('codexOfficialCatalog');
+      // Main scans the bundled built-in marketplace.
       const runs =
         !isBuiltInPluginMarketplaceId(id) &&
         (await Promise.resolve()
@@ -1945,6 +2035,8 @@ export function createDaemonMarketplaceAddHost(options: {
           ));
       if (!runs && !isBuiltInPluginMarketplaceId(id)) assertRuns();
       if (!runs) throw updateDeclined();
+      // As add: the share check in updateFacts runs under the share gate
+      // every peer index publication waits on, until the update settles.
       return options.lock.run(() =>
         options.shareGate.run(() =>
           service.update(id, {
@@ -1959,12 +2051,8 @@ export function createDaemonMarketplaceAddHost(options: {
     options.writeHost.updateMarketplace = host.updateMarketplace;
   return {
     ...host,
-    scanManagedMarketplace: (marketplaceId) =>
-      isBuiltInPluginMarketplaceId(marketplaceId)
-        ? scanBuiltInMarketplaceFresh()
-        : isCuratedPluginMarketplaceId(marketplaceId)
-          ? scanCuratedMarketplaceFresh()
-          : Promise.resolve(null),
+    // CAN-9911 L5: the source op's add and delete under add's and remove's
+    // admission; the delete's guard runs in the lock before the remove.
     sourceHost: {
       assertRuns,
       refreshState: (id) => service.refreshState(id),
@@ -2003,6 +2091,8 @@ export function createDaemonMarketplaceAddHost(options: {
           removeMarketplace({ id, providers: [...providers] }),
       }),
     },
+    // Main's carry-over `skills/list` over the user's home; pinned, so a
+    // listing refreshes no marketplace.
     listCodexSkills: async () =>
       codexSkillsList(
         await pinnedCodex().request('skills/list', {
@@ -2011,6 +2101,7 @@ export function createDaemonMarketplaceAddHost(options: {
         }),
       ),
     builtIn: {
+      // Main's execPluginCli: Claude's own words, bounded.
       claude: async (args) => {
         const child = await launcher.launch({
           provider: 'claude',
@@ -2025,6 +2116,7 @@ export function createDaemonMarketplaceAddHost(options: {
         ]);
         return { code: exit.code, stdout, stderr };
       },
+      // Main's listCodexPlugins: local kinds only.
       listCodexPlugins: async () =>
         (await pinnedCodex().request('plugin/list', {
           cwds: null,

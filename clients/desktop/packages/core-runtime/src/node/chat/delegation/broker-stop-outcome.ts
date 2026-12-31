@@ -180,6 +180,10 @@ function preserveFenceWithoutActiveStop(
   };
 }
 
+/**
+ * Persist a stop's terminal outcome before publishing its immutable receipt;
+ * only then may the matching active slot be cleared.
+ */
 export async function handoffV3StopOutcome(
   identity: V3StopOutcomeIdentity,
   outcome: V3StopOutcomeEntry,
@@ -361,6 +365,7 @@ export async function handoffV3StopOutcome(
   return { ok: true, value: { cleared: true } };
 }
 
+/** Resolve a stop alias from the active record first, then its durable receipt. */
 export async function readV3StopOutcome(
   identity: V3StopOutcomeIdentity,
   alias: V3StopReceiptEntry,
@@ -425,6 +430,10 @@ export async function readV3StopOutcome(
         'The pending outcome has a different stop identity.',
         false,
       );
+    // The pending outcome is committed before its fence advances. A crash in
+    // that interval leaves a valid accepted fence; only a conflicting
+    // terminal fence indicates corrupt state. Validate the pending identity
+    // above before trusting its status here.
     if (fence.status !== 'accepted' && fence.status !== pending.reply.status)
       return failure(
         'corruption',

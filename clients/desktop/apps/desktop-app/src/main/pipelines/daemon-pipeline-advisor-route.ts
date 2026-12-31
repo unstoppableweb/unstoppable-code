@@ -11,17 +11,47 @@ import {
   getPipelineAdvisorService,
 } from './pipeline-advisor';
 
+/*
+ * Electron main's side of Workflow Advisor's on-demand turn (CAN-9910
+ * run-advisor S1). core-daemon owns the run's advisor snapshot and writes
+ * every state of the turn. Main resolves the run's work owner from its stored
+ * execution context, as its own watcher does, sends the request over its
+ * owner session, then reads the snapshot back while the daemon still
+ * reviews or monitors the run (a busy snapshot, or one with its next review
+ * scheduled) and sends each new state to the window, as its own advisor's
+ * events did.
+ * Main writes nothing. A run main watches keeps its turn in main until the
+ * watcher handover (S2); the IPC handler decides that.
+ */
+
+/** No daemon can take the turn: main never writes the snapshot itself. */
 export const PIPELINE_ADVISOR_DAEMON_UNAVAILABLE_MESSAGE =
   'Workflow Advisor needs the background service, which is not available right now. Try again in a moment.';
+/** The run's owner could not be read: the turn is never bound to navigation. */
 export const PIPELINE_ADVISOR_OWNER_UNAVAILABLE_MESSAGE =
   'Workflow Advisor could not confirm which account this run belongs to. Try again in a moment.';
+/** Main stopped reading the turn before it settled; the daemon may still finish it. */
 export const PIPELINE_ADVISOR_FOLLOW_ENDED_MESSAGE =
   'Workflow Advisor stopped receiving updates for this review. Run it again to refresh.';
 
+/** How often a running turn's snapshot is read back. */
 export const DAEMON_ADVISOR_FOLLOW_INTERVAL_MS = 2_000;
+/** How often a snapshot waiting for its next review is read back. */
 export const DAEMON_ADVISOR_FOLLOW_WAITING_INTERVAL_MS = 15_000;
+/** Maximum wait for one daemon snapshot read before treating it as stalled. */
 export const DAEMON_ADVISOR_FOLLOW_READ_TIMEOUT_MS = 15_000;
+/**
+ * A follow gives up when the snapshot has not changed for this long while
+ * busy (one review's deadline plus a margin), or this long past its next
+ * scheduled review. Each new state restarts it, so a final review after an
+ * interim one gets its own.
+ */
 export const DAEMON_ADVISOR_FOLLOW_LIMIT_MS = 11 * 60_000;
+/**
+ * Consecutive empty reads before a hand-over follow concludes core-daemon has
+ * no snapshot for the run. Retrying rides out a read that overlapped the
+ * daemon's atomic snapshot replacement.
+ */
 const DAEMON_ADVISOR_HANDOVER_NULL_LIMIT = 3;
 
 type Project = (
@@ -32,10 +62,12 @@ function busy(snapshot: PipelineAdvisorSnapshot): boolean {
   return snapshot.status === 'starting' || snapshot.status === 'running';
 }
 
+/** The daemon neither reviews the run now nor has a review scheduled. */
 function settled(snapshot: PipelineAdvisorSnapshot): boolean {
   return !busy(snapshot) && snapshot.nextUpdateAt === undefined;
 }
 
+/** When the follow gives up if the snapshot stays as it is. */
 function deadlineFor(snapshot: PipelineAdvisorSnapshot): number {
   const scheduled = Date.parse(snapshot.nextUpdateAt ?? '');
   const from =
@@ -52,6 +84,21 @@ interface Follow {
 
 const follows = new Map<string, Follow>();
 
+/** Stops every follow, as at app quit. */
+export function stopDaemonPipelineAdvisorFollows(): void {
+  for (const { stop } of [...follows.values()]) stop();
+}
+
+/**
+ * Reads the daemon's snapshot back until it settles, sending each new state
+ * to the window once. One follow per run: a new one stops the one before.
+ * Failed reads keep it going until the deadline; a follow that ends
+ * unsettled after seeing a snapshot tells the window so, so the view never
+ * stays busy. When `initial` is omitted (a hand-over follow), the first read
+ * runs at once inside the follow registry so teardown, concurrent hand-overs,
+ * main's own writes, transient errors, and atomic-replace misses are all
+ * handled uniformly.
+ */
 function startFollow(
   executionId: string,
   initial: PipelineAdvisorSnapshot | undefined,
@@ -89,12 +136,20 @@ function startFollow(
     hasSnapshot: (): boolean => latest !== undefined,
   };
   follows.set(executionId, entry);
+  // A retry or resume handed the run to main's live watcher. Once main begins
+  // writing the snapshot, even if its watcher ends before an in-flight read
+  // settles or rejects at the deadline, this follow stops at once so no
+  // daemon read or synthetic timeout ever replaces main's newer state. Until
+  // then (a failed-runs-only or disabled watch writes nothing) this keeps
+  // relaying the daemon's snapshot, which the daemon settles when the
+  // hand-over fences its turn.
   unsubWrite = getPipelineAdvisorService().onWriteStart(executionId, () => {
     entry.stop();
   });
   const expire = (): void => {
     entry.stop();
     if (latest) {
+      // Shown, never written: the daemon owns the stored snapshot.
       emitAdvisorEvent(getWindow, {
         ...latest,
         status: 'failed',
@@ -163,6 +218,7 @@ function startFollow(
   };
   const schedule = (): void => {
     if (stopped) return;
+    // Busy or probing: read often. Waiting: read again by the next review's time.
     const untilNext = latest
       ? Date.parse(latest.nextUpdateAt ?? '') - Date.now()
       : Number.NaN;
@@ -186,6 +242,7 @@ function startFollow(
     }
     try {
       const { snapshot } = await readSnapshot();
+      // Checked again after the read: main may have written or stopped it.
       if (stopped) return;
       if (snapshot?.executionId === executionId) {
         nullReads = 0;
@@ -207,6 +264,8 @@ function startFollow(
         }
       }
     } catch {
+      // A read outage breaks any empty-read streak and is retried until the
+      // deadline.
       nullReads = 0;
     }
     if (stopped) return;
@@ -223,6 +282,14 @@ function startFollow(
   return tick();
 }
 
+/**
+ * Follows core-daemon's snapshot of a run main's watcher took over without
+ * writing it (CAN-9910): a failed-runs-only or disabled watch. Reads only
+ * the daemon's redacted snapshot; sends its state to the window once and
+ * follows it until it settles, so a review the daemon ran before the
+ * hand-over, even one this app never followed (it reopened meanwhile),
+ * never stays busy in view. A follow already running keeps going.
+ */
 export async function followPipelineAdvisorInDaemon(args: {
   readonly executionId: string;
   readonly project: Project;
@@ -232,6 +299,11 @@ export async function followPipelineAdvisorInDaemon(args: {
   await startFollow(args.executionId, undefined, args.project, args.getWindow);
 }
 
+/**
+ * Runs one Workflow Advisor turn on core-daemon and answers with the
+ * snapshot it wrote. Refuses when no daemon serves the turn or the run's
+ * owner cannot be read.
+ */
 export async function runPipelineAdvisorThroughDaemon(args: {
   readonly executionId: string;
   readonly executionsDir: string;
@@ -254,6 +326,7 @@ export async function runPipelineAdvisorThroughDaemon(args: {
       args.executionsDir,
     );
     if (!state) throw new Error(`Execution "${args.executionId}" not found`);
+    // The owner the run was started for, as main's watcher binds it.
     const workOwner = await resolveHelperWorkOwner({
       workspaceId: state.project_id,
       executionContext: state.execution_context,
@@ -268,6 +341,8 @@ export async function runPipelineAdvisorThroughDaemon(args: {
   if (!outcome.served)
     throw new Error(PIPELINE_ADVISOR_DAEMON_UNAVAILABLE_MESSAGE);
   const snapshot = args.project(outcome.data.snapshot);
+  // A request that joined a turn main already follows changes nothing: the
+  // follow sends each new state once, in order.
   if (
     !outcome.data.started &&
     !settled(snapshot) &&

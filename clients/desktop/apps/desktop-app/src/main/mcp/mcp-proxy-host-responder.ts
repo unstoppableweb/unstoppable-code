@@ -3,7 +3,28 @@ import {
   McpProxyHostReplySchema,
   type McpProxyHostReply,
   type McpProxyHostRequest,
+  type McpProxyState,
 } from '@canopy/protocol/canopy-core';
+
+/*
+ * CAN-9911: Electron main's responder for
+ * `core.catalog.mcpServer.proxyHost.requests`. core-daemon owns the MCP proxy
+ * port preference and decides each change; main keeps the loopback listener
+ * (McpHttpProxyService) and only runs the four closed listener methods the
+ * daemon asks for. Each reply carries the listener state or a bounded,
+ * screened error message; route ids, headers, tokens and OAuth codes never
+ * leave main. A request already past its deadline does not run, and a reply
+ * that is late once the method ran is not sent: the daemon has settled it.
+ */
+
+/** What the responder needs from main's listener. */
+export interface McpProxyListener {
+  getState(): McpProxyState;
+  setPreferredPort(port: number): void;
+  isRunning(): boolean;
+  assertPortAvailable(port: number): Promise<void>;
+  updatePort(port: number): Promise<void>;
+}
 
 export interface McpProxyHostResponder {
   handle(
@@ -15,21 +36,33 @@ export interface McpProxyHostResponder {
 
 const FALLBACK_MESSAGE = 'Could not apply MCP proxy port.';
 
+/** The listener's own text when it may cross, else a fixed one. */
 function messageOf(error: unknown): string {
   const text = error instanceof Error ? error.message : '';
   const parsed = McpProxyHostMessageSchema.safeParse(text);
   return parsed.success ? parsed.data : FALLBACK_MESSAGE;
 }
 
-export function createMcpProxyHostResponder(): McpProxyHostResponder {
+async function defaultListener(): Promise<McpProxyListener> {
+  const { getMcpHttpProxyService } = await import('./http-proxy-service');
+  return getMcpHttpProxyService();
+}
+
+export function createMcpProxyHostResponder(
+  deps: {
+    readonly now?: () => number;
+    readonly listener?: () => Promise<McpProxyListener>;
+  } = {},
+): McpProxyHostResponder {
+  const now = deps.now ?? Date.now;
+  const listenerOf = deps.listener ?? defaultListener;
   let stopped = false;
 
   const run = async (
     request: McpProxyHostRequest,
   ): Promise<McpProxyHostReply> => {
     const head = { parentId: request.parentId, requestId: request.requestId };
-    const { getMcpHttpProxyService } = await import('./http-proxy-service');
-    const listener = getMcpHttpProxyService();
+    const listener = await listenerOf();
     const { port } = request.params;
     switch (request.method) {
       case 'checkPort':
@@ -73,6 +106,7 @@ export function createMcpProxyHostResponder(): McpProxyHostResponder {
           result: listener.getState(),
         };
       case 'restorePreferredPort':
+        // A running listener already moved back when its rebind failed.
         if (!listener.isRunning()) listener.setPreferredPort(port);
         return {
           ...head,
@@ -96,7 +130,7 @@ export function createMcpProxyHostResponder(): McpProxyHostResponder {
         reason,
       });
       let reply: McpProxyHostReply;
-      if (Date.now() >= request.deadlineAtMs) {
+      if (now() >= request.deadlineAtMs) {
         reply = refusal('expired');
       } else {
         try {
@@ -104,7 +138,8 @@ export function createMcpProxyHostResponder(): McpProxyHostResponder {
         } catch {
           reply = refusal('unavailable');
         }
-        if (stopped || Date.now() >= request.deadlineAtMs) return;
+        // Late: the daemon has already settled this request.
+        if (stopped || now() >= request.deadlineAtMs) return;
       }
       const checked = McpProxyHostReplySchema.safeParse(reply);
       try {
@@ -112,7 +147,9 @@ export function createMcpProxyHostResponder(): McpProxyHostResponder {
           checked.success ? checked.data : refusal('unavailable'),
           request.deadlineAtMs,
         );
-      } catch {}
+      } catch {
+        // The daemon settles a lost reply as outcome-unknown itself.
+      }
     },
     stop() {
       stopped = true;

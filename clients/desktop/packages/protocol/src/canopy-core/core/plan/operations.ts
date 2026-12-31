@@ -64,6 +64,7 @@ export const PLAN_GRANTS = {
   write: 'core.plan.write',
 } as const;
 
+/** The resource a conflicting caller refreshes before it retries. */
 export const PLAN_RESOURCE = 'core.plan';
 
 export const PLAN_ERROR_REASONS = [
@@ -77,14 +78,22 @@ export type PlanErrorReason = (typeof PLAN_ERROR_REASONS)[number];
 
 export const PLAN_ERROR_CODES = {
   REVISION_CONFLICT: 'core.plan.revisionConflict',
+  /** A shared-container recipient scope, which is read-only. */
   READ_ONLY_SCOPE: 'core.plan.readOnlyScope',
+  /** A cowork, plan-explore, code-review or standalone chat scope has no plans. */
   UNSUPPORTED_SCOPE: 'core.plan.unsupportedScope',
+  /** An import path outside the worktree, unreadable, or not a plan document. */
   IMPORT_PATH: 'core.plan.importPath',
+  /**
+   * The scope's stored plans cannot be read, so a write is refused rather
+   * than replacing them (the CAN-5833 rule).
+   */
   DAMAGED_STATE: 'core.plan.damagedState',
 } as const satisfies Record<PlanErrorReason, string>;
 
 export const PlanOperationErrorDetailsSchema = z.strictObject({
   reason: z.enum(PLAN_ERROR_REASONS),
+  /** The stored revision a conflicting write was compared with. */
   currentRevision: z.number().int().min(1).optional(),
 });
 export type PlanOperationErrorDetails = z.output<
@@ -136,6 +145,10 @@ export const PlanShareErrorSchema = CanopyErrorPayloadSchema.extend({
   retry: CanopyKeyedRetryDirectiveSchema,
 });
 
+/**
+ * `core.plan.diagram.generate` (CAN-4167) adds one reason to the plan
+ * failures: no execution harness serves the configured diagram model.
+ */
 export const PLAN_DIAGRAM_ERROR_REASONS = [
   ...PLAN_ERROR_REASONS,
   'DIAGRAM_MODEL_UNAVAILABLE',
@@ -185,6 +198,11 @@ const plan = {
   placement: 'core-only',
 } as const;
 
+// The desktop dispatcher serves list, get, import (CAN-4165 PR 5a) and
+// diagram.generate (CAN-4167); the daemon, the tracked-plans file's only
+// writer, serves create, update and delete, and import creates its plan there
+// (CAN-9910). The detected-plan operations (PR 5b) are the daemon's too. No
+// binding serves core.plan.events yet; it answers `capability_unavailable`.
 export const CORE_PLAN_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   'core.plan.list': defineCanopyQuery({
     ...plan,
@@ -212,6 +230,8 @@ export const CORE_PLAN_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   }),
 });
 
+// The daemon alone schedules visible-file checks and decides whether a
+// sampled working copy can become a revision. No renderer relay surface.
 export const CORE_PLAN_FILE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -302,6 +322,11 @@ export const CORE_PLAN_INSTRUCTION_DEFINITIONS =
     }),
   });
 
+/**
+ * The tracked-plans file's writes beside the lifecycle (CAN-9910). The daemon
+ * is the file's only writer and grants `core.plan.write` only to the
+ * launching desktop's proven peer, whose plan persistence sends these.
+ */
 export const CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.plan.record.write': defineCanopyInstruction({
@@ -314,6 +339,10 @@ export const CORE_PLAN_STORE_INSTRUCTION_DEFINITIONS =
     }),
   });
 
+/**
+ * Comment merges (CAN-9910): the daemon serves them, and Electron main sends
+ * them on its plan write session, like the other tracked-plans writes.
+ */
 export const CORE_PLAN_COMMENT_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.plan.comments.save': defineCanopyInstruction({
@@ -334,6 +363,12 @@ export const CORE_PLAN_COMMENT_INSTRUCTION_DEFINITIONS =
     }),
   });
 
+/**
+ * The detected-plans file's whole-file clear for a deleted worktree
+ * (CAN-4494). Only the bundled daemon serves it, and only while desktop holds
+ * the worktree's data for deletion. A registry of its own, so it never joins
+ * the desktop dispatcher's in-process definitions.
+ */
 export const CORE_PLAN_DETECTED_STORE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.plan.detected.clear': defineCanopyInstruction({
@@ -359,6 +394,13 @@ export const CORE_PLAN_STREAM_DEFINITIONS = defineCanopyStreamRegistry('core', {
   }),
 });
 
+/**
+ * Shared-plan publication, unshare, and debounced background sync (CAN-9910).
+ * Only the bundled daemon serves these, and only to the launching desktop's
+ * proven peer (excluded from the renderer relay; main's `tracked-plans:share`
+ * and `tracked-plans:unshare` IPC channels preserve their existing Remote
+ * Control dispositions).
+ */
 export const CORE_PLAN_SHARE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.plan.share': defineCanopyInstruction({

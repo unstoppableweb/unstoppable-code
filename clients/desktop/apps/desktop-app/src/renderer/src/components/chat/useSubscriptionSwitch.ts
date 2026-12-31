@@ -14,16 +14,24 @@ import {
 import type { SubscriptionSwitchOutcome } from './AiCreditsRoutingStatusBanner';
 
 interface UseSubscriptionSwitchInput {
+  /** The composer's chat. */
   target: ChatBannerTarget | null;
+  /** The provider the chat bills, when it is a native-account provider. */
   provider: NativeAccountProvider | undefined;
+  /** Effective billing framework from the shared resolver. */
   framework: 'subscription' | 'ai-credits' | null;
+  /** True while a turn runs; a new turn retires the availability notice. */
   turnActive: boolean;
+  /** The existing per-chat subscription transition. */
   selectSubscription: (target: ChatBannerTarget) => void;
+  /** Focus the composer, if it is still showing. */
   focusComposer: () => void;
 }
 
 interface UseSubscriptionSwitchResult {
+  /** Stable handler for the routing card's switch. */
   switchToSubscription: (outcome: SubscriptionSwitchOutcome) => void;
+  /** The provider whose limit could not be confirmed, while its notice shows. */
   availabilityNoticeProvider: NativeAccountProvider | null;
   dismissAvailabilityNotice: () => void;
 }
@@ -33,6 +41,15 @@ interface PendingSwitch {
   outcome: SubscriptionSwitchOutcome;
 }
 
+/**
+ * Carries an accepted "Switch to subscription" through to its outcome
+ * (CAN-4759). The billing transition is optimistic, so the outcome follows the
+ * effective framework: once this chat resolves to the subscription, a confirmed
+ * limit is restored as the usage-limit banner (clearing its dismissal), an
+ * unconfirmed one shows a smaller availability notice, and the composer takes
+ * focus. A switch that does not take effect, or whose chat changes first,
+ * restores nothing.
+ */
 export function useSubscriptionSwitch({
   target,
   provider,
@@ -50,6 +67,9 @@ export function useSubscriptionSwitch({
   const focusComposerRef = useRef(focusComposer);
   focusComposerRef.current = focusComposer;
 
+  // Held in state so the outcome effect runs in the same commit as the
+  // billing change; mirrored in a ref so a second accept in the same event is
+  // ignored.
   const [pending, setPending] = useState<PendingSwitch | null>(null);
   const pendingRef = useRef<PendingSwitch | null>(null);
   const [notice, setNotice] = useState<{
@@ -69,6 +89,8 @@ export function useSubscriptionSwitch({
         current.framework !== 'ai-credits'
       )
         return;
+      // The card resets on a provider change, but a stale outcome must still
+      // never restore another provider's limit.
       if (outcome.provider !== current.provider) return;
       if (
         outcome.kind === 'limited' &&
@@ -83,6 +105,7 @@ export function useSubscriptionSwitch({
       try {
         selectSubscription(current.target);
       } catch {
+        // A rejected optimistic action must leave the credits card retryable.
         pendingRef.current = null;
         setPending(null);
       }
@@ -90,6 +113,8 @@ export function useSubscriptionSwitch({
     [selectSubscription],
   );
 
+  // Layout effect so a restored warning paints with the switch, not a frame
+  // after the card disappears.
   useLayoutEffect(() => {
     if (!pending) return;
     pendingRef.current = null;
@@ -127,6 +152,7 @@ export function useSubscriptionSwitch({
     });
   }, [framework, pending, provider, restoreUsageLimit, target, targetKey]);
 
+  // A scheduled focus never outlives its chat or the composer.
   useEffect(
     () => (): void => {
       if (focusFrameRef.current !== null) {

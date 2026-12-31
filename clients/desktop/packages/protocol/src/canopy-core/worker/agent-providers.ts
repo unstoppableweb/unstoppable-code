@@ -9,6 +9,12 @@ import {
 } from '../errors';
 import { WORKER_AGENT_GRANTS } from './agent-helpers';
 
+/*
+ * `worker.agent.provider.list` (CAN-4121): the selected worker's providers,
+ * their models, sign-in readiness, plan usage limits and billing sources.
+ * Codes and facts only: credentials, account identity, gateway URLs, paths
+ * and raw provider text stay on the host.
+ */
 export const WORKER_AGENT_PROVIDER_IDS = [
   'claude',
   'codex',
@@ -30,6 +36,7 @@ export const WORKER_AGENT_PROVIDER_NAMES: Readonly<
   antigravity: 'Google',
   opencode: 'OpenCode',
 };
+/** `expired` is part of the catalog contract; the desktop host never reports it. `error` means not determined. */
 export const WORKER_AGENT_PROVIDER_AUTH_STATES = [
   'ready',
   'missing',
@@ -71,6 +78,7 @@ export const WORKER_AGENT_USAGE_ACCOUNT_STATUSES = [
   'pending',
 ] as const;
 export const WORKER_AGENT_USAGE_ACCOUNT_SOURCES = ['live', 'passive'] as const;
+/** Kept from the catalog page; the desktop host emits none of them. */
 export const WORKER_AGENT_PROVIDER_ERROR_CODES = [
   'worker.agent.provider.invalidState',
   'worker.agent.provider.revisionConflict',
@@ -87,6 +95,7 @@ const amount = z.number();
 
 export const WorkerAgentProviderListParamsSchema = z.strictObject({
   scope: CanopyWorkspaceScopeSchema,
+  /** Refresh provider status through the host's cached probes; false reads observations only. */
   probe: z.boolean(),
 });
 export type WorkerAgentProviderListParams = z.output<
@@ -97,13 +106,16 @@ export const WorkerAgentModelSchema = z.strictObject({
   modelId: id,
   name: z.string().min(1).max(256),
   contextWindow: z.number().int().min(1).nullable(),
+  /** The registry reports no output limit; always null on the desktop host. */
   outputLimit: z.number().int().min(1).nullable(),
   billingSources: z.array(z.enum(WORKER_AGENT_MODEL_BILLING_SOURCES)).max(3),
   gatewayOrigin: z.enum(WORKER_AGENT_MODEL_GATEWAY_ORIGINS).nullable(),
+  /** Exact supported thinking levels; null when the registry does not say. */
   thinkingLevels: z
     .array(z.enum(THINKING_LEVELS))
     .max(THINKING_LEVELS.length)
     .nullable(),
+  /** The organization's model policy blocks this model for the scope's owner. */
   blockedByOrganization: z.boolean(),
 });
 export type WorkerAgentModel = z.output<typeof WorkerAgentModelSchema>;
@@ -131,6 +143,7 @@ export const WorkerAgentUsageWindowSchema = z.strictObject({
     .strictObject({
       currency: z.string().min(1).max(16).optional(),
       used: amount.optional(),
+      /** Absent when no reliable cap is reported; null only for a known uncapped cap. */
       limit: amount.nullable().optional(),
       isEnabled: z.boolean().optional(),
     })
@@ -157,6 +170,7 @@ export const WorkerAgentProviderUsageLimitSchema = z.strictObject({
   windows: z
     .array(WorkerAgentUsageWindowSchema)
     .max(WORKER_AGENT_PROVIDER_MAX_USAGE_WINDOWS),
+  /** Present while the multi-account proxy serves the provider; its accounts without identity. */
   accountProxy: z
     .strictObject({
       accounts: z
@@ -173,6 +187,7 @@ export const WorkerAgentProviderSchema = z.strictObject({
   providerId: z.enum(WORKER_AGENT_PROVIDER_IDS),
   name: z.string().min(1).max(64),
   authState: z.enum(WORKER_AGENT_PROVIDER_AUTH_STATES),
+  /** When this call read the provider's status. */
   checkedAt: at,
   models: z.array(WorkerAgentModelSchema).max(WORKER_AGENT_PROVIDER_MAX_MODELS),
   usageLimit: WorkerAgentProviderUsageLimitSchema.nullable(),
@@ -182,6 +197,7 @@ export type WorkerAgentProvider = z.output<typeof WorkerAgentProviderSchema>;
 export const WorkerAgentProviderListResultSchema = z.strictObject({
   authorityId: id,
   targetId: id,
+  /** Echoes params.probe. */
   probed: z.boolean(),
   providers: z
     .array(WorkerAgentProviderSchema)
@@ -197,6 +213,12 @@ export const WorkerAgentProviderListErrorSchema =
     retry: CanopyQueryRetryDirectiveSchema,
   });
 
+/*
+ * `worker.agent.provider.platform.get` (CAN-6718): which providers the
+ * selected worker's platform can run, from its pinned runtime artifacts and
+ * platform checks alone. It resolves no executable, hashes nothing, reads no
+ * status and applies no rollout flag, so a picker can ask it on every window.
+ */
 export const WorkerAgentProviderPlatformGetParamsSchema = z.strictObject({
   scope: CanopyWorkspaceScopeSchema,
 });
@@ -207,6 +229,7 @@ export type WorkerAgentProviderPlatformGetParams = z.output<
 export const WorkerAgentProviderPlatformGetResultSchema = z.strictObject({
   authorityId: id,
   targetId: id,
+  /** In the fixed provider order; providers the platform can't run are omitted. */
   providerIds: z
     .array(z.enum(WORKER_AGENT_PROVIDER_IDS))
     .max(WORKER_AGENT_PROVIDER_IDS.length),
@@ -217,6 +240,7 @@ export type WorkerAgentProviderPlatformGetResult = z.output<
 
 export const WorkerAgentProviderPlatformGetErrorSchema =
   CanopyErrorPayloadSchema.extend({
+    // This query has no operation-specific error codes; callers branch on kind.
     code: z.never().optional(),
     retry: CanopyQueryRetryDirectiveSchema,
   });

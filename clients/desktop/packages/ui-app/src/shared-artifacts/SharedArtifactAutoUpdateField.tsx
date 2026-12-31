@@ -26,10 +26,12 @@ import {
 import { isSharedArtifactEffectivelyPublic } from './shared-artifact-view-model';
 import { useSharedArtifactsHost } from './shared-artifacts-host';
 
+/** The option's value: off, on with nothing chosen yet, or on with an artifact. */
 export type SharedArtifactAutoUpdateValue =
   | { readonly enabled: false }
   | { readonly enabled: true; readonly artifactId: string | null };
 
+/** Why the last save's grant call failed, as main reported it. */
 export interface SharedArtifactAutoUpdateSaveFailure {
   readonly kind: string;
   readonly code?: string;
@@ -38,18 +40,31 @@ export interface SharedArtifactAutoUpdateSaveFailure {
 export interface SharedArtifactAutoUpdateFieldProps {
   readonly value: SharedArtifactAutoUpdateValue;
   readonly onChange: (value: SharedArtifactAutoUpdateValue) => void;
+  /** The title main stored with the binding, shown when a read fails. */
   readonly storedTitle?: string;
+  /** The server last refused this automation's grant. */
   readonly refused?: boolean;
+  /** Replacement was interrupted and the previous grant may still work. */
   readonly reselectionRequired?: boolean;
+  /** The binding belongs to an account other than the signed-in one. */
   readonly otherAccount?: boolean;
+  /**
+   * Why the host form can't offer the option for this automation (a cloud
+   * schedule, an Orchestrator automation). Renders it disabled with this.
+   */
   readonly unavailableReason?: string;
   readonly disabled?: boolean;
 }
 
+/** An artifact the picker offers: one the person can edit, not taken down. */
 function isPickable(artifact: SharedArtifact): boolean {
   return artifact.permissions.canEdit && artifact.takedown === null;
 }
 
+/**
+ * The sentence a host form shows when an automation saved but its grant call
+ * failed (CAN-8019). Never server text.
+ */
 export function sharedArtifactAutoUpdateSaveFailureCopy(
   failure: SharedArtifactAutoUpdateSaveFailure,
   reselectionRequired = false,
@@ -65,6 +80,15 @@ export function sharedArtifactAutoUpdateSaveFailureCopy(
   return SHARED_ARTIFACT_COPY.autoUpdateSaveFailed;
 }
 
+/**
+ * "Keep an artifact updated" on an automation (CAN-8019,
+ * docs/shared-artifacts.md#scheduled-republish-can-8019): the person picks
+ * one artifact they can edit, and saving gives the automation a standing
+ * grant to republish it. It reads the host port's capability, never the
+ * host's identity: no port or no `view` hides it, `view` without `create`
+ * (or a host form's reason) shows it disabled. Artifact titles are masked in
+ * session replay.
+ */
 export function SharedArtifactAutoUpdateField({
   value,
   onChange,
@@ -136,6 +160,7 @@ export function SharedArtifactAutoUpdateField({
   );
 }
 
+/** The person's own editable artifacts, one to choose, paged. */
 function SharedArtifactAutoUpdatePicker({
   client,
   disabled,
@@ -231,6 +256,11 @@ function SharedArtifactAutoUpdatePicker({
   );
 }
 
+/**
+ * The chosen artifact, read again on open: its title, kind and a link to
+ * open it, the public-link notice when its link is on, and the stopped and
+ * other-account states with their two ways out.
+ */
 function SharedArtifactAutoUpdateChosen({
   client,
   artifactId,
@@ -256,6 +286,8 @@ function SharedArtifactAutoUpdateChosen({
 }): JSX.Element {
   const { load } = useSharedArtifact(client, artifactId);
   const artifact = load.status === 'ready' ? load.result.artifact : null;
+  // A read that fails for access means updates stopped; any other failure
+  // (offline, for one) keeps the stored title and says it couldn't check.
   const lostAccess =
     load.status === 'failed' &&
     (load.failure.kind === 'not_found' ||

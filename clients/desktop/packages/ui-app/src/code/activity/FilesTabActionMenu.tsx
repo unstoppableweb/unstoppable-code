@@ -30,6 +30,7 @@ export interface FilesTabActionMenuProps {
   ) => void;
   readonly onClose: () => void;
 }
+/** The Files tab's adapter onto the shared file tree right-click menu. */
 export function FilesTabActionMenu({
   target,
   canMutate,

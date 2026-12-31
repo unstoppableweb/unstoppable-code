@@ -1,8 +1,10 @@
 import { z } from 'zod';
 import type { AgentJsonSchema } from './definition';
 
+/** The shortest and longest delay a wakeup may be scheduled after. */
 export const SCHEDULE_WAKEUP_MIN_DELAY_SECONDS = 60;
 export const SCHEDULE_WAKEUP_MAX_DELAY_SECONDS = 3600;
+/** The longest follow-up instruction a wakeup carries. */
 export const SCHEDULE_WAKEUP_FOLLOW_UP_MAX_LENGTH = 8000;
 
 export const scheduleWakeupInputSchema = z
@@ -38,6 +40,13 @@ export const SCHEDULE_WAKEUP_JSON_SCHEMA: AgentJsonSchema = {
   additionalProperties: false,
 };
 
+/**
+ * The ScheduleWakeup description. Desktop keeps its deadline in the app, so
+ * delivery waits for the app to run, and offers WatchCommand beside it; a
+ * cloud chat's wakeup is kept and delivered by the server whether or not the
+ * app is open, and is dropped for a chat archived or deleted before it is
+ * due.
+ */
 export function scheduleWakeupDescription(
   options:
     | { delivery: 'app'; watchCommandName: string }

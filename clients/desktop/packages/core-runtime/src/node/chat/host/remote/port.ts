@@ -18,46 +18,60 @@ import type { AssertTrue, PortMembersAreExhaustive } from '../port-assertions';
 import { installIntoChatSlot } from '../../install-slot';
 import { remotePortState } from './port-state';
 
+// from apps/desktop-app/src/main/services/chat-state-reducer.ts:CanonicalChatState
 export interface CanonicalChatState {
   tabsFile: ChatTabsFile;
   archivesFile: ArchivedChatsFile;
   runtimeByChatId: Record<string, ChatRuntimeState>;
 }
 
+// from apps/desktop-app/src/main/services/chat-turn-ownership.ts:ChatTurnOwnershipSnapshot
 export interface ChatTurnOwnershipSnapshot extends Omit<
   TurnAdmissionInputs,
   'callerToken'
 > {
   readonly scope: ChatTurnStateScope;
+  /** Changes when the state service is replaced; generations are local to it. */
   readonly serviceEpoch: symbol;
+  /** Monotonic within this aggregate/scope, including after reset and rebind. */
   readonly operationEpoch: number;
+  /** Disk background is not proof that a runtime survived a cold restart. */
   readonly backgroundFreshness: 'unknown' | 'reconciling' | 'fresh';
+  /** A known live background owner is retained across reconciliation. */
   readonly backgroundWorkRetained?: boolean;
+  /** Latest active-runtime background observation, distinct from persistence. */
   readonly runtimeBackground?: ChatTurnBackground;
   readonly hostQueuedInputCount: number;
   readonly removalAwaitingSettle: boolean;
 }
 
+// from apps/desktop-app/src/main/services/chat-turn-state-handoff.ts:ChatTurnStateHandoffScope
 export type ChatTurnStateHandoffScope = ChatTurnStateScope;
 
+// from apps/desktop-app/src/main/services/chat-turn-state-handoff.ts:ChatTurnStateHandoffSnapshot
 export interface ChatTurnStateHandoffSnapshot {
   readonly key: string;
   readonly identity: number;
   readonly generation: number;
   readonly scope: ChatTurnStateHandoffScope;
   readonly turn: PersistedChatTurnState;
+  /** Ordered, unacknowledged effects through this snapshot's generation. */
   readonly effects?: readonly ChatTurnEffect[];
   readonly lifecycle?: readonly TurnLifecycleOwnership[];
+  /** Latest retained record per T, including intermediate executions. */
   readonly turnRecords?: readonly ChatTurnRecord[];
+  /** Set on a staged Stop's snapshot; only that exact stage may adopt it. */
   readonly stageToken?: number;
 }
 
+// from apps/desktop-app/src/main/services/chat-turn-state-handoff.ts:ChatTurnStateScope
 export interface ChatTurnStateScope {
   projectId: string;
   worktreeId: string;
   chatId: string;
 }
 
+// from apps/desktop-app/src/main/services/chat-turn-phase.ts:TurnAdmissionInputs
 export interface TurnAdmissionInputs {
   readonly knowledge: 'unknown' | 'loading' | 'known';
   readonly receipt?: TurnCanonicalView;
@@ -65,14 +79,17 @@ export interface TurnAdmissionInputs {
   readonly unacknowledgedLifecycle: readonly TurnLifecycleOwnership[];
   readonly dispatchOwners: readonly TurnOwnershipRecord[];
   readonly stopOwners: readonly TurnOwnershipRecord[];
+  /** Exempts only this host reservation, never canonical or lifecycle ownership. */
   readonly callerToken?: symbol;
 }
 
+// from apps/desktop-app/src/main/services/chat-turn-phase.ts:TurnCanonicalView
 export interface TurnCanonicalView {
   readonly generation: number;
   readonly state: PersistedChatTurnState;
 }
 
+// from apps/desktop-app/src/main/services/chat-turn-phase.ts:TurnLifecycleOwnership
 export interface TurnLifecycleOwnership {
   readonly turnId: string;
   readonly generation: number;
@@ -80,6 +97,7 @@ export interface TurnLifecycleOwnership {
   readonly inputIds: readonly string[];
 }
 
+// from apps/desktop-app/src/main/services/chat-turn-phase.ts:TurnOwnershipRecord
 export interface TurnOwnershipRecord {
   readonly kind: 'dispatch' | 'stop';
   readonly token: symbol;
@@ -158,6 +176,7 @@ export class RemotePortConflictError extends Error {
   }
 }
 
+/** Installs the host's port once, as `installIntoChatSlot` does; returns its uninstall handle. */
 export function installRemotePort(port: RemotePort): () => void {
   return installIntoChatSlot(remotePortState, port, {
     conflict: () => new RemotePortConflictError(),

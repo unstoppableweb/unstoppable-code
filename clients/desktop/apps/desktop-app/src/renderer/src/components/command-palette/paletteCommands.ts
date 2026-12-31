@@ -46,12 +46,6 @@ import { isPageAvailable } from '@/lib/navigation/page-availability';
 import { useProjectsStore } from '@/stores/projectsStore';
 import type { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { makeWorktreePanelKey } from '@/stores/panelLayoutStore';
-import { requestPromptStash } from '@/lib/composerShortcutRequests';
-import { currentPromptStashShortcut } from '@/lib/promptStashShortcut';
-import { rendererShortcutPlatform } from '@/lib/globalFocusShortcut';
-import { formatAcceleratorForDisplay } from '@canopy/protocol/shortcuts';
-import { getLabsFeatureEnabled } from '@/stores/labsExperimentsStore';
-import { PROMPT_STASH_EXPERIMENT_ID } from '@canopy/desktop-shared/lib/labs-experiments';
 
 export interface CommandExecutionResult {
   closePalette: boolean;
@@ -61,6 +55,7 @@ export interface CommandExecutionResult {
 export interface PaletteCommand extends CommandDefinition {
   commandKey: string;
   priority: number;
+  /** The title and subtitle name a project, so session replay masks them. */
   namesProject?: boolean;
   execute: () => Promise<CommandExecutionResult> | CommandExecutionResult;
 }
@@ -71,7 +66,6 @@ const PALETTE_COMMAND_IDS: CommandId[] = [
   'new-worktree-current-context',
   'new-chat-tab',
   'close-chat-tab',
-  'stash-prompt',
   'open-app-advisor',
   'open-app-advisor-quick-prompt',
   'open-settings',
@@ -96,19 +90,6 @@ const PALETTE_COMMAND_IDS: CommandId[] = [
   'open-worktree-scripts',
   'open-worktree-hooks',
 ];
-
-function withLiveShortcut(definition: CommandDefinition): CommandDefinition {
-  if (definition.id !== 'stash-prompt') return definition;
-  const chord = currentPromptStashShortcut();
-  const shown = { ...definition };
-  if (chord === null) delete shown.shortcut;
-  else
-    shown.shortcut = formatAcceleratorForDisplay(
-      chord,
-      rendererShortcutPlatform(),
-    );
-  return shown;
-}
 
 function getCommandPriority(commandKey: string): number {
   if (
@@ -202,6 +183,13 @@ export function buildProjectCommands(
   }));
 }
 
+/**
+ * Panel-grid operations for the selected worktree's layout (doc 12 §1). The
+ * op/availability layer is `lib/panels/commands.ts`; this adapter surfaces
+ * the currently-available subset as palette commands. `panelViewModel` is the
+ * palette's reactive layout snapshot so the listing tracks grid changes;
+ * execution re-validates against fresh store state via `runPanelCommand`.
+ */
 export function buildPanelCommands(
   selectedWorktree: { projectId: string; worktreeId: string } | null,
   panelViewModel: PanelLayoutViewModel | null,
@@ -221,6 +209,7 @@ export function buildPanelCommands(
   return PANEL_COMMANDS.filter(
     (command) =>
       command.isAvailable(panelViewModel, worktreeKey) &&
+      // Not listed where the runner would refuse it (CAN-8568).
       !(command.id === 'panel-close-group' && closesPairedChat(worktreeKey)),
   ).flatMap((command) => {
     const definition = COMMAND_DEFINITIONS.find(
@@ -237,6 +226,7 @@ export function buildPanelCommands(
         priority: getCommandPriority(definition.id),
         execute: (): CommandExecutionResult => {
           const navigation = useNavigationStore.getState();
+          // The task the window shows, on any computer (CAN-8568).
           const latestSelection = activeChatSelection(useChatStore.getState());
           if (
             !latestSelection ||
@@ -248,6 +238,9 @@ export function buildPanelCommands(
             };
           }
 
+          // Panel ops act on the grid inside the always-mounted MainPage;
+          // navigate there so the result is visible (same pattern as the
+          // worktree scripts/hooks commands).
           navigation.navigate('main');
           const ran = runPanelCommand(
             command.id,
@@ -269,6 +262,12 @@ export function buildPanelCommands(
   });
 }
 
+/**
+ * Personal/organization context switches (CAN-2953). One command per
+ * membership, minted from the main-owned context state; none while the
+ * org-projects flag is off or the account has no organizations, matching the
+ * sidebar picker's visibility rule.
+ */
 export function buildContextSwitchCommands(
   enabled: boolean,
   {
@@ -292,10 +291,12 @@ export function buildContextSwitchCommands(
   ): Promise<CommandExecutionResult> =>
     setContext(target)
       .then((): CommandExecutionResult => ({ closePalette: true }))
-      .catch((): CommandExecutionResult => ({
-        closePalette: false,
-        error: "Couldn't switch context. Try again.",
-      }));
+      .catch(
+        (): CommandExecutionResult => ({
+          closePalette: false,
+          error: "Couldn't switch context. Try again.",
+        }),
+      );
   const personal: PaletteCommand = {
     id: 'switch-context-personal',
     commandKey: 'switch-context-personal',
@@ -328,6 +329,14 @@ export function buildContextSwitchCommands(
   ];
 }
 
+/**
+ * The selected context's pages, as on the context switcher: Personal gets
+ * its Timeline, Statistics and your own Digests; an organization gets its
+ * Timeline, Statistics (owners and admins), Digests, Members and Settings.
+ * Timeline, Statistics and Digests open in the main window, the rest in
+ * Settings. Digests follow `digestsEnabled`. None while hosted settings are
+ * unavailable or the context is not known yet.
+ */
 export function buildOrganizationPageCommands(
   enabled: boolean,
   {
@@ -357,6 +366,7 @@ export function buildOrganizationPageCommands(
     page: OrganizationPage,
     namesOrganization: boolean,
   ): PaletteCommand => {
+    // Personal's digests are your own, under your account.
     const route: SettingsRoute =
       page === 'digests' && !namesOrganization
         ? { scope: 'account', page: 'digests' }
@@ -371,6 +381,7 @@ export function buildOrganizationPageCommands(
       title: `Open ${name} ${PAGE_LABELS[page]}`,
       namesProject: namesOrganization,
       category: 'navigation',
+      // The Timeline was called Feed, so that word still finds it.
       keywords: [
         'organization',
         name,
@@ -408,12 +419,18 @@ export function buildOrganizationPageCommands(
   );
 }
 
+/** Commands that open a page owned by a Labs page experiment (CAN-3678). */
 const LABS_PAGE_COMMAND_IDS: ReadonlySet<string> = new Set([
   'navigate-audit',
   'navigate-statistics',
+  // The Bots list (BOTS-08) follows the Bots Labs experiment.
   'navigate-bots',
 ]);
 
+/**
+ * The Labs page commands read the page availability policy directly; a
+ * mounted palette rebuilds when their availability changes.
+ */
 export function buildBaseCommands(
   selectedWorktree: { projectId: string; worktreeId: string } | null,
   shownProjectId: string | null = shownTaskProjectId(useChatStore.getState()),
@@ -433,16 +450,12 @@ export function buildBaseCommands(
       ) {
         return false;
       }
+      // The Ledger panel and Feed follow the Feed page's availability: both
+      // need the Ledger on.
       if (
         (definition.id === 'open-ledger-panel' ||
           definition.id === 'navigate-feed') &&
         !isPageAvailable('feed')
-      ) {
-        return false;
-      }
-      if (
-        definition.id === 'stash-prompt' &&
-        !getLabsFeatureEnabled(PROMPT_STASH_EXPERIMENT_ID)
       ) {
         return false;
       }
@@ -453,7 +466,7 @@ export function buildBaseCommands(
       );
     },
   ).map((definition) => ({
-    ...withLiveShortcut(definition),
+    ...definition,
     commandKey: definition.id,
     priority: getCommandPriority(definition.id),
     execute: async (): Promise<CommandExecutionResult> => {
@@ -468,6 +481,8 @@ export function buildBaseCommands(
       const latestActiveTabId = selectedWorktreeKey
         ? chat.worktreeChats[selectedWorktreeKey]?.activeTabId
         : undefined;
+      // The task shown may have changed to one on another computer since the
+      // list was built (CAN-7769).
       if (shownTaskBlocksCommand(definition.id, chat)) {
         return {
           closePalette: false,
@@ -497,6 +512,8 @@ export function buildBaseCommands(
               error: getPaletteCommandUnavailableMessage(definition.id),
             };
           }
+          // Cowork work entries have the same indexed-file search as code
+          // worktrees; they just live on the chat page.
           navigation.navigate(
             isCoworkChatTarget(latestSelectedWorktree.projectId)
               ? 'chat'
@@ -596,6 +613,7 @@ export function buildBaseCommands(
               };
         }
         case 'open-current-pr': {
+          // The task shown, which may be on another computer (CAN-7778).
           const shown = activeChatSelection(chat);
           if (!shown || isCoworkChatTarget(shown.projectId)) {
             return {
@@ -616,6 +634,8 @@ export function buildBaseCommands(
           navigation.navigate('home');
           return { closePalette: true };
         case 'new-chat-tab': {
+          // The task shown, on any computer: a task on another computer is
+          // created there (CAN-8567).
           const shown = activeChatSelection(chat);
           if (!shown || isCoworkChatTarget(shown.projectId)) {
             return {
@@ -650,29 +670,6 @@ export function buildBaseCommands(
               close();
           }
           return { closePalette: true };
-        case 'stash-prompt': {
-          const shown = activeChatSelection(chat);
-          const shownTabId = shown
-            ? chat.worktreeChats[`${shown.projectId}/${shown.worktreeId}`]
-                ?.activeTabId
-            : undefined;
-          if (
-            !shown ||
-            !shownTabId ||
-            !requestPromptStash({
-              scope: 'chat',
-              projectId: shown.projectId,
-              worktreeId: shown.worktreeId,
-              chatId: shownTabId,
-            })
-          ) {
-            return {
-              closePalette: false,
-              error: "Stashing isn't available in this chat.",
-            };
-          }
-          return { closePalette: true };
-        }
         case 'open-app-advisor':
           useAppAdvisorStore.getState().openDialog();
           return { closePalette: true };
@@ -718,6 +715,8 @@ export function buildBaseCommands(
               error: getPaletteCommandUnavailableMessage(definition.id),
             };
           }
+          // Navigate to main first so the worktree settings modal (rendered
+          // inside the always-mounted MainPage subtree) becomes visible.
           navigation.navigate('main');
           dispatchOpenWorktreeSettingsEvent('scripts');
           return { closePalette: true };
@@ -731,6 +730,8 @@ export function buildBaseCommands(
               error: getPaletteCommandUnavailableMessage(definition.id),
             };
           }
+          // Navigate to main first so the worktree settings modal (rendered
+          // inside the always-mounted MainPage subtree) becomes visible.
           navigation.navigate('main');
           dispatchOpenWorktreeSettingsEvent('hooks');
           return { closePalette: true };

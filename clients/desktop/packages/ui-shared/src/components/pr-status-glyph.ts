@@ -12,6 +12,12 @@ import {
 } from '../icons/AppIcons';
 import { OPERATIONAL_STATUS_COLORS } from '../lib/operational-status-colors';
 
+/*
+ * A pull request's status as the sidebar draws it: one glyph and one ink per
+ * state. Shared by the worktree row, its hover card, and the GitHub reference
+ * hover card, so every PR reads the same wherever it appears.
+ */
+
 export type WorktreePrBadgeCheckStatus =
   | 'passing'
   | 'failing'
@@ -19,6 +25,7 @@ export type WorktreePrBadgeCheckStatus =
   | 'neutral'
   | 'none';
 
+/** Normalized GitHub merge queue entry phase for a queued PR. */
 export type WorktreeRowMergeQueuePhase =
   | 'queued'
   | 'awaiting_checks'
@@ -29,25 +36,38 @@ export type WorktreeRowMergeQueuePhase =
 
 export interface WorktreeRowPrStatus {
   state: 'open' | 'merged' | 'closed' | 'draft';
+  /** Collapsed status driving the badge color (pending treated as none). */
   checkStatus?: WorktreePrBadgeCheckStatus;
   reviewStatus?: 'approved' | 'changes_requested' | 'pending' | 'none';
   isMergeReady?: boolean;
   url?: string;
+  /** Optional pre-formatted label (e.g. `"PR #1234"` or `"3 PRs"`). */
   label?: string;
+  // ---- Rich tooltip fields ----
+  /** PR title (single-repo) or summary label (multi-repo). */
   title?: string;
+  /** PR description/body (single-repo only). */
   description?: string;
+  /** Real aggregated CI status for the tooltip (keeps `pending`). */
   ciStatus?: WorktreePrBadgeCheckStatus;
+  /** Unresolved review-thread count; drives the yellow checkmark when > 0. */
   unresolvedCommentCount?: number;
+  /** Whether GitHub reports merge conflicts on the PR(s). */
   hasConflicts?: boolean;
+  /** Whether the open PR is in its base branch's merge queue. */
   inMergeQueue?: boolean;
+  /** 1-based merge queue position, when GitHub reports one. */
   mergeQueuePosition?: number;
+  /** Merge queue entry phase, when GitHub reports one for the queued PR. */
   mergeQueuePhase?: WorktreeRowMergeQueuePhase;
 }
 
+/** An open PR in its base branch's merge queue. */
 export function isPrStatusInMergeQueue(status: WorktreeRowPrStatus): boolean {
   return status.state === 'open' && status.inMergeQueue === true;
 }
 
+/** Shared success rule for the sidebar and its PR preview. */
 export function prHasSuccessIndicator(
   pr: WorktreeRowPrStatus | undefined,
 ): boolean {
@@ -73,6 +93,8 @@ export function prStatusColorClass(
   if (status.state === 'closed' || status.hasConflicts === true) {
     return 'fg-destructive';
   }
+  // Queued: GitHub is running the queue's checks, the same pending tint as
+  // classic checks-pending.
   if (isPrStatusInMergeQueue(status)) return 'fg-warning';
   if (
     status.checkStatus === 'failing' ||
@@ -122,6 +144,10 @@ export const PR_STATUS_ICONS = {
   'merge-queue': GitMergeQueueIcon,
 } satisfies Record<WorktreePrIconKind, typeof GitPullRequestIcon>;
 
+/**
+ * The one state a PR card's status line names, most pressing first. Unlike
+ * the sidebar glyph it tells every state apart, so the line needs no badge.
+ */
 export type PrStatusLineKind =
   | 'merge-conflict'
   | 'merge-queue'
@@ -151,6 +177,10 @@ export function prStatusLineKind(
 
 const PENDING_INK = 'fg-warning-strong';
 
+/**
+ * Each state's label, glyph and ink. Small text takes the intent's strong
+ * ink; `null` glyph is drawn as the running spinner by the caller.
+ */
 export const PR_STATUS_LINES = {
   'merge-conflict': {
     label: 'Merge conflicts',

@@ -1,6 +1,33 @@
+/**
+ * Built-in file-label (classification) definitions shared by:
+ *
+ * - **backend** preference normalization (validates persisted bucket shapes),
+ * - **frontend** settings UI (renders the seeded buckets and matchers), and
+ * - **frontend** changed-file filtering (classifies repo-relative paths).
+ *
+ * Buckets are evaluated in array order — the persisted order is the priority
+ * order. Within a bucket, matchers are evaluated in array order and the first
+ * enabled match assigns the bucket's label. By default classification then
+ * continues with the next bucket, so a file can end up with several labels; a
+ * bucket's `stopFurtherLabels` or a matcher's `stopMatching` ("do not keep
+ * matching") ends classification for that file. Files matching no enabled
+ * bucket belong to the synthetic {@link OTHER_FILE_LABEL_ID} catch-all.
+ *
+ * Persistence mirrors branch display mappings: the full ordered array
+ * (built-ins included) is stored in preferences, and
+ * {@link mergeFileLabelsWithBuiltins} re-imposes seeded names/patterns on
+ * read so shipped tweaks propagate while user state (order, enabled flags,
+ * stop flags, custom buckets/matchers) survives.
+ *
+ * Matching uses `picomatch/posix` (browser-safe, no `node:path`), which is
+ * correct because git emits `/`-separated repo-relative paths on every
+ * platform. Ids are stable kebab-case strings and must never change once
+ * shipped.
+ */
 import picomatch from 'picomatch/posix';
 import type { FileLabelBucket, FileLabelMatcher } from './types';
 
+/** Synthetic catch-all label for files no enabled bucket matched. */
 export const OTHER_FILE_LABEL_ID = 'other';
 export const OTHER_FILE_LABEL_NAME = 'Other';
 
@@ -119,10 +146,23 @@ export const BUILTIN_FILE_LABELS: readonly FileLabelBucket[] = [
   ]),
 ];
 
+/** Set of every built-in bucket id. */
+export const BUILTIN_FILE_LABEL_IDS: ReadonlySet<string> = new Set(
+  BUILTIN_FILE_LABELS.map((bucket) => bucket.id),
+);
+
 function cloneBucket(bucket: FileLabelBucket): FileLabelBucket {
   return { ...bucket, matchers: bucket.matchers.map((m) => ({ ...m })) };
 }
 
+/**
+ * Re-impose seeded definitions over a persisted bucket array. Persisted
+ * built-in buckets keep their order, `enabled`, `stopFurtherLabels`, matcher
+ * order/flags, and any user-added matchers, while seeded names and matcher
+ * patterns come from source so shipped tweaks propagate. Built-in buckets
+ * (or built-in matchers within a bucket) missing from the persisted state
+ * are appended in seed order with their default state.
+ */
 export function mergeFileLabelsWithBuiltins(
   persisted: FileLabelBucket[],
 ): FileLabelBucket[] {
@@ -184,6 +224,7 @@ export function mergeFileLabelsWithBuiltins(
   return result;
 }
 
+/** True when a glob pattern is non-empty and compiles. */
 export function isValidFileLabelPattern(pattern: string): boolean {
   const trimmed = pattern.trim();
   if (!trimmed) return false;
@@ -211,6 +252,12 @@ function normalizeMatchPath(path: string): string {
   return path.replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
+/**
+ * Compile enabled buckets into a classifier over repo-relative paths.
+ * Returns the matching bucket ids in bucket priority order; an empty array
+ * means the file belongs to the {@link OTHER_FILE_LABEL_ID} catch-all.
+ * Invalid patterns are skipped rather than failing the whole classifier.
+ */
 export function buildFileLabelClassifier(
   buckets: readonly FileLabelBucket[],
 ): FileLabelClassifier {
@@ -226,7 +273,10 @@ export function buildFileLabelClassifier(
           isMatch: picomatch(pattern, { dot: true, nocase: true }),
           stop: matcher.stopMatching || bucket.stopFurtherLabels,
         });
-      } catch {}
+      } catch {
+        // Skip patterns that fail to compile; the settings UI validates new
+        // patterns, but persisted state may predate validation.
+      }
     }
     if (matchers.length > 0) {
       compiled.push({ id: bucket.id, matchers });
@@ -249,6 +299,11 @@ export function buildFileLabelClassifier(
   };
 }
 
+/**
+ * Multi-select filter semantics for the changed-file surfaces: a file stays
+ * visible while at least one of its labels is not hidden; unlabeled files
+ * follow the synthetic {@link OTHER_FILE_LABEL_ID} entry.
+ */
 export function isFileVisibleWithHiddenLabels(
   labelIds: readonly string[],
   hiddenLabelIds: ReadonlySet<string>,

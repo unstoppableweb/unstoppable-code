@@ -86,11 +86,13 @@ interface CapabilityTooltipProps {
     | AutomationRunArtifactReceiptV1
     | AgentDefinitionArtifactReceiptV1
     | CapabilityReferenceArtifactReceiptV1;
+  /** The card's live-resolved model; without it the receipt snapshot. */
   model?: CapabilityTileModel;
 }
 
 interface AgentArtifactTooltipProps {
   receipt: CapabilityTileReceipt;
+  /** The card's live-resolved model, so the card and its tile agree. */
   model?: CapabilityTileModel;
 }
 
@@ -290,6 +292,7 @@ const RUN_TRIGGER_LABELS: Record<
   catch_up: 'Catch-up',
 };
 
+/** Runs, agents and capability references reuse the tile's own wording. */
 function CapabilityTooltip({
   receipt,
   model: liveModel,
@@ -341,6 +344,12 @@ function CapabilityTooltip({
   );
 }
 
+/**
+ * Hover detail for an agent-activity artifact card. The card itself is the
+ * affordance for opening the artifact, so this surface stays purely
+ * informational — badges and glyphs mirror the pipelines / automations
+ * surfaces the artifact links to.
+ */
 export const AgentArtifactTooltip = memo(function AgentArtifactTooltip({
   receipt,
   model,

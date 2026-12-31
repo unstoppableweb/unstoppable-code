@@ -21,6 +21,7 @@ const RULE_SCOPE = z.enum(['project', 'global']);
 const RULE_BEHAVIOR = z.enum(['allow', 'deny']);
 const KEYED_META = CanopyRequestMetadataSchema.extend({ idempotencyKey: ID });
 
+/** Grants for the approval policy rules and mode operations. */
 export const CORE_APPROVAL_GRANTS = {
   read: 'core.approval.read',
   write: 'core.approval.write',
@@ -52,6 +53,10 @@ export const CoreApprovalRuleOriginSchema = z.enum([
   'canopy-json',
 ]);
 
+/**
+ * A worktree-relative path or glob: never absolute (POSIX root, drive letter,
+ * UNC or home-relative) and never escaping upward through a `..` segment.
+ */
 export const CoreApprovalRelativePathSchema = z
   .string()
   .min(1)
@@ -63,12 +68,25 @@ export const CoreApprovalRelativePathSchema = z
     { message: 'Expected a worktree-relative path' },
   );
 
+/**
+ * An opaque reference to a host-local path. Only the trusted host adapter
+ * (`@canopy/core-runtime/node/agent/approvals`) mints or resolves it; portable
+ * consumers must treat it as an uninterpreted token.
+ */
 export const CORE_APPROVAL_HOST_PATH_REF_PREFIX = 'hostpath:v1:';
 export const CoreApprovalHostPathRefSchema = z
   .string()
   .max(8192)
   .regex(/^hostpath:v1:[A-Za-z0-9_-]+$/);
 
+/**
+ * Portable rule target shape carried by the approval rules operations. Host
+ * paths never cross the boundary: a `file-write` or `browser-upload` path is
+ * either worktree-relative (`relativePath`) or an opaque host reference
+ * (`hostPathRef`) that the trusted host adapter projects to and from the path
+ * persisted in workspace `approvals.json`, repo `canopy.json` and global
+ * preferences.
+ */
 export const CoreApprovalStoredRuleTargetSchema = z.union([
   z.strictObject({
     kind: z.literal('command'),
@@ -147,6 +165,11 @@ export type CoreApprovalRulesListResult = z.output<
 export const CoreApprovalResolvedDefaultParamsSchema = z.strictObject({
   projectId: ID,
   worktreeId: ID.optional(),
+  /**
+   * Resolved owning workspace id when the caller mapped a sentinel chat target
+   * (code-review, plan-explore, or legacy cowork). Ignored when `projectId` is
+   * already a non-sentinel workspace id.
+   */
   resolvedProjectId: ID.optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
@@ -230,6 +253,10 @@ const INHERENT_ERROR = inherentOperationErrorSchema(
 );
 const KEYED_ERROR = keyedOperationErrorSchema(CORE_APPROVAL_RULE_ERROR_CODES);
 
+/**
+ * Approval rule reads and default-mode resolution served by the core daemon to
+ * the launching desktop's proven peer (CAN-3166).
+ */
 export const CORE_APPROVAL_RULES_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -252,6 +279,10 @@ export const CORE_APPROVAL_RULES_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   },
 );
 
+/**
+ * Approval rule mutations and chat approval mode transitions served by the
+ * core daemon to the launching desktop's proven peer (CAN-3166).
+ */
 export const CORE_APPROVAL_RULES_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.approval.rule.add': defineCanopyInstruction({

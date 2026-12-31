@@ -11,17 +11,30 @@ export interface StatusCountItem<TStatus extends string> {
 }
 
 export interface StatusCountsProps<TStatus extends string> {
+  /** In display order; items with count 0 are left out unless selected. */
   readonly items: readonly StatusCountItem<TStatus>[];
+  /** The All count. */
   readonly total: number;
+  /** `null` is All. */
   readonly selected: TStatus | null;
   readonly onSelect: (status: TStatus | null) => void;
+  /** Label for the All filter. Defaults to `All`. */
   readonly allLabel?: string;
+  /** Accessible name for the filter group. Defaults to `Filter by status`. */
   readonly ariaLabel?: string;
+  /** Applied to the filter group. */
   readonly testId?: string;
 }
 
+/** The All filter's segment value; a status never takes it. */
 const ALL_VALUE = 'all';
 
+/**
+ * A row of status filters, one at a time: All, then each status with its
+ * count. Pure display: the caller owns the selected status and decides how it
+ * filters the list. Each segment's test id is the group's, then its status
+ * (`…-all` for All).
+ */
 export function StatusCounts<TStatus extends string>({
   items,
   total,

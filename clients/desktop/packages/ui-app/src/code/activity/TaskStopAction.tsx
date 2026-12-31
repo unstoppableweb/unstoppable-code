@@ -5,6 +5,7 @@ import { useBackgroundTaskStop, useCapabilities } from '@canopy/app-state';
 import { TaskStopButton } from '@canopy/ui-shared/components';
 import type { JSX } from 'react';
 
+/** Lead for a host error notice when a background task could not be stopped. */
 export const TASK_STOP_FAILED_LABEL = "Couldn't stop the task.";
 
 export interface TaskStopActionProps {
@@ -14,7 +15,9 @@ export interface TaskStopActionProps {
   readonly title?: string;
   readonly dataTestId: string;
   readonly onError?: (error: unknown) => void;
+  /** Passed to `TaskStopButton`: `false` lets an ancestor see key presses. */
   readonly stopKeyDownPropagation?: boolean;
+  /** Passed to `TaskStopButton`: the drawer row's capsule, or the chip. */
   readonly appearance?: 'chip' | 'row' | 'drawer';
 }
 

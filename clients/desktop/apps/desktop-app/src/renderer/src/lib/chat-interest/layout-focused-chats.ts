@@ -1,5 +1,10 @@
 import type { PanelLayoutViewModel } from '@canopy/ui-shared/panels';
 
+/**
+ * The chat panels a layout shows: each visible group's active tab when it is
+ * a chat panel. A maximized group hides every other group; a collapsed group
+ * shows an icon bar, not its content.
+ */
 export function layoutFocusedChatIds(
   viewModel: PanelLayoutViewModel,
 ): string[] {

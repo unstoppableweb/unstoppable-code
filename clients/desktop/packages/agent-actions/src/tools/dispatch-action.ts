@@ -4,6 +4,10 @@ import type { AgentJson } from '../response';
 import { agentActionCodexToolName } from '../tool-keys';
 import type { AgentJsonSchema } from './definition';
 
+/**
+ * UI-state fields a generic agent action never accepts: the trusted runtime,
+ * not the model, decides what the user is looking at.
+ */
 export const GENERIC_UI_ONLY_ACTION_FIELDS: ReadonlySet<string> = new Set([
   'route',
   'page',
@@ -23,6 +27,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * The first generic UI-only field of `value`, prefixed with `path`, or null.
+ * `isExempt` lets a family accept a field that is not UI state for one of
+ * its actions.
+ */
 export function findUiOnlyActionField(
   value: Record<string, unknown>,
   path = '',
@@ -38,6 +47,11 @@ export function uiOnlyActionFieldMessage(field: string): string {
   return `UI-only field "${field}" is not accepted by generic actions.`;
 }
 
+/**
+ * Remove the scope ids a caller may echo back. They are the only fields that
+ * are dropped rather than rejected: the runtime applies its trusted scope.
+ * `keep` names the ones the action's family takes as explicit targets.
+ */
 export function stripAgentActionScopeFields(
   value: unknown,
   keep: readonly string[] = [],
@@ -55,10 +69,16 @@ export function stripAgentActionScopeFields(
   };
 }
 
+/**
+ * The DispatchAction input envelope: `{ action }`, with the caller's scope
+ * ids stripped and, when `findUiOnlyField` is given, UI-only fields rejected
+ * before `actionSchema` runs.
+ */
 export function createDispatchActionInputSchema<TAction>(
   actionSchema: z.ZodType<TAction>,
   options: {
     findUiOnlyField?: (value: unknown) => string | null;
+    /** The scope fields this action keeps as explicit targets. */
     keepScopeFields?: (value: unknown) => readonly string[];
   } = {},
 ): z.ZodType<{ action: TAction }> {
@@ -85,13 +105,19 @@ export function createDispatchActionInputSchema<TAction>(
 }
 
 export interface DispatchActionJsonSchemaOptions {
+  /** Advertised action types, in enum order. */
   actionTypes: readonly string[];
+  /** Action payload properties beside `type`. */
   properties?: AgentJsonSchema;
+  /** Per-type conditional requirements. */
   allOf?: readonly AgentJson[];
+  /** Scope-named fields some advertised actions take as explicit targets. */
   targetFields?: readonly string[];
 }
 
+/** One family's share of the advertised DispatchAction payload. */
 export interface DispatchActionJsonSchemaPart {
+  /** Advertised action types, in enum order. */
   actionTypes: readonly string[];
   properties?: AgentJsonSchema;
   allOf?: readonly AgentJson[];
@@ -119,6 +145,12 @@ function isJsonSchemaObject(value: AgentJson): value is AgentJsonSchema {
   return isRecord(value);
 }
 
+/**
+ * Reconcile two families' schemas for one payload property, in family order:
+ * identical schemas are kept, schemas that differ only in their description
+ * keep one schema with both descriptions, and any other pair is advertised as
+ * `anyOf` so neither family's constraint is lost.
+ */
 export function mergeDispatchActionProperty(
   existing: AgentJson,
   next: AgentJson,
@@ -148,6 +180,13 @@ export function mergeDispatchActionProperty(
   return { anyOf: [...branches, next] };
 }
 
+/**
+ * The DispatchAction input schema of several families: their action types in
+ * family order, their properties reconciled by
+ * {@link mergeDispatchActionProperty}, and their conditionals concatenated.
+ * A shared property is listed where the last family declares it, so adding a
+ * family in front leaves the later families' layout unchanged.
+ */
 export function composeDispatchActionJsonSchema(
   brand: AgentActionBrand,
   parts: readonly DispatchActionJsonSchemaPart[],

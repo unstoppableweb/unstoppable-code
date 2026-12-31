@@ -20,7 +20,9 @@ import { Tooltip } from '../primitives/Tooltip';
 import { useItemStateMarks } from './ItemStateMark';
 
 interface MarketplaceTypeLabelProps {
+  /** The Customize kind, which picks the mark. Omit with `glyph`. */
   readonly kind?: UnifiedEntryKind;
+  /** A mark for a part a kind has none for (a command, a hook). */
   readonly glyph?: ReactNode;
   readonly label: string;
   readonly dataTestId?: string;
@@ -32,12 +34,14 @@ const MARKETPLACE_TYPE_GLYPHS: Readonly<Record<UnifiedEntryKind, JSX.Element>> =
     app: <McpServerIcon size="xs" ariaHidden />,
     skill: <SkillIcon size="xs" ariaHidden />,
     pipeline: <PipelineIcon size="xs" ariaHidden />,
+    // Automations are workflows in the UX (CAN-4651), so they share its mark.
     automation: <PipelineIcon size="xs" ariaHidden />,
     collection: <BundleIcon size="xs" ariaHidden />,
     agent: <AgentIcon size="xs" ariaHidden />,
     blueprint: <SingleRepoWorkspaceIcon size="xs" ariaHidden />,
   };
 
+/** The kind a detail page is showing, so every header labels it the same way. */
 export const DetailEntityTypeContext = createContext<{
   readonly kind: UnifiedEntryKind;
   readonly label: string;
@@ -52,11 +56,16 @@ const DETAIL_ENTITY_TYPE_LABELS: Partial<Record<UnifiedEntryKind, string>> = {
   blueprint: 'Template',
 };
 
+/**
+ * Kinds that carry a type label only on New Customize's shared detail page,
+ * so other pages keep their headers.
+ */
 const NEW_CUSTOMIZE_TYPE_LABELS: Partial<Record<UnifiedEntryKind, string>> = {
   pipeline: WORKFLOW_ITEM_LABEL,
   automation: WORKFLOW_ITEM_LABEL,
 };
 
+/** Labels every header on a detail page with the kind it shows. */
 export function DetailEntityTypeProvider({
   kind,
   children,
@@ -76,6 +85,7 @@ export function DetailEntityTypeProvider({
   );
 }
 
+/** The detail page's type label, beside its title. Nothing outside a page. */
 export function DetailEntityType(): JSX.Element | null {
   const type = useContext(DetailEntityTypeContext);
   if (!type) return null;
@@ -88,6 +98,7 @@ export function DetailEntityType(): JSX.Element | null {
   );
 }
 
+/** A quiet icon-and-text label for a Customize resource kind. */
 export function MarketplaceTypeLabel({
   kind,
   glyph,
@@ -105,6 +116,7 @@ export function MarketplaceTypeLabel({
   );
 }
 
+/** A marketplace page's type label, in the same quiet style. */
 export function MarketplaceKindLabel(): JSX.Element {
   return (
     <span
@@ -124,6 +136,7 @@ interface CuratedSourceLabelProps {
   readonly dataTestId: string;
 }
 
+/** The quiet Curated source label and its attributed brand mark. */
 export function CuratedSourceLabel({
   entryId,
   dataTestId,

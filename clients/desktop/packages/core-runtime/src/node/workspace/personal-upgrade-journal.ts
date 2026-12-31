@@ -15,6 +15,17 @@ import {
   type RenameReplacingOptions,
 } from '../rename-replacing';
 
+/*
+ * CAN-9912 L6: portable Node journal for `<dataRoot>/personal-organization-upgrade.json`
+ * (`personal_organization_upgrade`).
+ *
+ * Parity with `apps/desktop-app/src/main/lib/personal-organization-upgrade-journal.ts`:
+ * strips non-refusal `project.reason` strings, serializes per-path edits,
+ * prunes completed records older than 30 days while keeping active/refused and
+ * terminal records, writes atomically with mode 0o600, and gates every write
+ * on `evaluateStorageWrite('personal_organization_upgrade', 'daemon', ownership)`.
+ */
+
 export const PERSONAL_UPGRADE_JOURNAL_FILENAME =
   'personal-organization-upgrade.json';
 const PRUNE_WINDOW_MS = 30 * 24 * 60 * 60_000;
@@ -47,6 +58,8 @@ function sanitizeOperation(
       ) {
         return project;
       }
+      // Only repository refusal names are needed for replay. Earlier builds
+      // also stored arbitrary error messages, including repository excerpts.
       const safe = { ...project };
       delete safe.reason;
       return safe;
@@ -182,6 +195,7 @@ export function createPersonalUpgradeJournal(
               entry.operationId === key.operationId
             ),
         );
+        // Keep every active/refused recovery record; prune only old completed work.
         const cutoff = nowMs() - PRUNE_WINDOW_MS;
         const operations = replacement
           ? retained.filter(

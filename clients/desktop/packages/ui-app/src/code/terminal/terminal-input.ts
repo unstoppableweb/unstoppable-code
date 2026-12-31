@@ -1,23 +1,6 @@
-import { create } from 'zustand';
-
 const inputListeners = new Map<string, Set<() => void>>();
 
-export const useTerminalInputFailures = create<
-  Readonly<Record<string, 'partial' | 'too-large' | false>>
->(() => ({}));
-
-const MAX_INPUT_BYTES = 4 * 1024 * 1024;
-
-export function exceedsTerminalInputLimit(data: string): boolean {
-  if (data.length * 3 <= MAX_INPUT_BYTES) return false;
-  if (data.length > MAX_INPUT_BYTES) return true;
-  const { read } = new TextEncoder().encodeInto(
-    data,
-    new Uint8Array(MAX_INPUT_BYTES),
-  );
-  return read < data.length;
-}
-
+/** Observes user input intent without exposing terminal data. */
 export function subscribeTerminalInput(
   terminalId: string,
   listener: () => void,

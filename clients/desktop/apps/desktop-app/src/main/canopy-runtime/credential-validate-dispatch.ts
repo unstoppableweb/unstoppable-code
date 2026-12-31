@@ -18,6 +18,15 @@ import { getDesktopCanopyRuntime } from './desktop-runtime-access';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import type { LazyCaller } from './github-pull-request-dispatch';
 
+/*
+ * The `core.integration.credential.validate` projections behind
+ * `settings:validate-canopy-cloud-api-key` and
+ * `model-gateway:validate-credential` (CAN-8608). Each call holds only the
+ * write grant and returns the legacy value its probe captured, byte for byte.
+ * Only Cloud retains a compatibility path for an oversized key.
+ */
+
+/** Where a projection dispatches, resolved only once it dispatches. */
 export interface CredentialValidateRoute {
   readonly dispatcher: () => CoreIntegrationDispatcher;
   readonly caller: LazyCaller;
@@ -31,6 +40,7 @@ const DESKTOP_MAIN_CALLER: CanopyCallerDescriptor = {
   grants: [CORE_INTEGRATION_GRANTS.write],
 };
 
+/** The desktop main process's own route, for callers without an IPC event. */
 export function desktopCredentialValidateRoute(): CredentialValidateRoute {
   return {
     dispatcher: getDesktopCanopyRuntime,
@@ -38,6 +48,8 @@ export function desktopCredentialValidateRoute(): CredentialValidateRoute {
   };
 }
 
+// The in-process binding keeps the host's error as the runtime cause; the
+// legacy channels surfaced that error itself.
 function legacyError(error: unknown): unknown {
   return error instanceof CanopyOperationError &&
     error.runtimeCause !== undefined
@@ -66,6 +78,11 @@ async function dispatchForLegacy<Legacy>(
   }
 }
 
+/**
+ * `settings:validate-canopy-cloud-api-key` and App Advisor's key check:
+ * `secret` is the trimmed candidate, and without one the stored key is
+ * probed. A candidate over the operation's cap keeps `legacy`.
+ */
 export async function validateCanopyCloudApiKeyThroughCore(
   route: CredentialValidateRoute,
   secret: string | undefined,
@@ -81,12 +98,17 @@ export async function validateCanopyCloudApiKeyThroughCore(
   );
 }
 
+// IPC input is unvalidated: project only the allowlisted fields.
 function field(input: unknown, name: string): unknown {
   return typeof input === 'object' && input !== null
     ? Reflect.get(input, name)
     : undefined;
 }
 
+/**
+ * Reject malformed gateway requests before dispatch. core-daemon answers every
+ * gateway key check; main never probes the gateway here.
+ */
 export async function validateModelGatewayCredentialForIpc(
   route: CredentialValidateRoute,
   input: ModelGatewayCredentialInput,
@@ -96,6 +118,7 @@ export async function validateModelGatewayCredentialForIpc(
     organizationId: field(input, 'organizationId'),
     baseUrl: field(input, 'baseUrl'),
     secret: field(input, 'apiKey'),
+    // The gateway in the owner's list, when the renderer names one.
     ...(field(input, 'gatewayId') === undefined
       ? {}
       : { gatewayId: field(input, 'gatewayId') }),

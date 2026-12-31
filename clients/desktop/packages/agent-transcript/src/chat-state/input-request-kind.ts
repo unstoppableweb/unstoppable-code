@@ -35,10 +35,12 @@ export function classifyInputRequest(
   return 'ordinary';
 }
 
+/** Watcher, async-answer, automation and delegation input: not typed by the user. */
 export function isGeneratedInputRequest(request: InputMarkers): boolean {
   return classifyInputRequest(request) !== 'ordinary';
 }
 
+/** True for a direct interactive send that can authorize a single Cursor continuation. */
 export function isDirectChatTurn(
   request: InputMarkers &
     Pick<
@@ -86,6 +88,17 @@ type TurnSourceMarkers = Pick<
   | 'managedDelegationDeliveryId'
 >;
 
+/**
+ * Who started a dispatched chat turn (see `AgentTurnSource`). A new automated
+ * sender must carry one of the agent markers below (or set `turnSource`);
+ * otherwise a bare `initiationSource: 'automation'` reads as a retry and rides
+ * the chat's chain. Something sent
+ * from outside the chat (another agent, a Bot, an automation, a hook) is
+ * `agent`; the chat's own work picking up again (a watcher or wakeup it
+ * armed, a delegate reporting back, a resume or automatic retry) is
+ * `continuation`; everything else, including phone and web sends, is
+ * `person`. `trigger` is the dispatcher's own turn trigger, when it set one.
+ */
 export function classifyTurnSource(
   request: TurnSourceMarkers,
   trigger?: UsageInitiationSource,
@@ -100,6 +113,7 @@ export function classifyTurnSource(
     request.automationDispatch !== undefined ||
     request.nativeAutomationRunInputId !== undefined ||
     request.internalRow !== undefined ||
+    // Reads managedDelegationDeliveryId: a managed delegate's own delivery.
     isInternalChatRequest(request) ||
     request.initiationSource === 'hook' ||
     request.initiationSource === 'app_advisor' ||
@@ -114,6 +128,8 @@ export function classifyTurnSource(
     request.delegationNoticeBatchId !== undefined ||
     request.autoResume !== undefined ||
     request.resumesInterruptedTurn === true ||
+    // An automatic retry carries no other marker; every other automated
+    // sender is caught above.
     request.initiationSource === 'automation'
   )
     return 'continuation';

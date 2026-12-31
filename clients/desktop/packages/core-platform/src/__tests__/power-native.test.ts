@@ -11,6 +11,14 @@ import {
   type PowerHelper,
 } from '../power/helper';
 
+// Native power evidence (CAN-5066) on the host OS. darwin reads the
+// assertion from pmset; linux reads systemd-logind's inhibitor list, where a
+// runner without polkit authority sees the helper refused and reports it as
+// lost; win32 needs the prebuilt owned-child addon (CANOPY_OWNED_CHILD_ADDON,
+// required when CANOPY_OWNED_CHILD_ACCEPTANCE=1) and checks that Windows
+// accepted and cleared the execution state.
+
+/** stdout of a short read-only command. */
 function run(file: string, args: readonly string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
@@ -38,6 +46,7 @@ function evidence(line: string): void {
 const delay = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Polls `check` until it returns true, for at most `ms`. */
 async function eventually(
   check: () => Promise<boolean>,
   ms = 5_000,
@@ -47,6 +56,8 @@ async function eventually(
   return check();
 }
 
+// A host that starts the helper exactly as the adapter does, holds its stdin,
+// prints the helper's PID, then idles until it is killed.
 const HOST = `
 const { spawn } = require('node:child_process');
 const [file, ...args] = JSON.parse(process.argv[1]);
@@ -59,6 +70,10 @@ process.stdout.write(child.pid + '\\n');
 setInterval(() => {}, 1000);
 `;
 
+/**
+ * Kills a host holding the helper and reports whether the assertion ended:
+ * the crash case, where no release runs. `null` when the helper never held.
+ */
 async function assertionEndsWithCrashedHost(
   helper: PowerHelper,
   present: () => Promise<boolean>,
@@ -91,7 +106,9 @@ async function assertionEndsWithCrashedHost(
     host.kill('SIGKILL');
     try {
       if (helperPid > 0) process.kill(-helperPid, 'SIGKILL');
-    } catch {}
+    } catch {
+      // Already gone.
+    }
   }
 }
 
@@ -105,6 +122,7 @@ function acquire(
 }
 
 forOs('darwin')('darwin power assertions', () => {
+  /** PIDs of caffeinate processes holding an idle-sleep assertion. */
   async function caffeinatePids(): Promise<Set<string>> {
     const stdout = await run('/usr/bin/pmset', ['-g', 'assertions']);
     const pids = new Set<string>();
@@ -126,6 +144,7 @@ forOs('darwin')('darwin power assertions', () => {
     const assertion = acquire(createPowerServices('darwin'));
     await expect(assertion.held).resolves.toBe(true);
 
+    // caffeinate asserts from a forked child as it execs the command.
     let added: string[] = [];
     for (let attempt = 0; attempt < 30 && added.length === 0; attempt += 1) {
       if (attempt > 0) await delay(100);

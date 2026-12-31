@@ -2,12 +2,35 @@ import type { VoiceChoice, VoiceModel } from '@canopy/protocol/canopy-core';
 import { DEFAULT_VOICE_ID } from '@canopy/protocol/preferences';
 import type { SpeechModelFile, StoredSpeechModel } from '../dictation/ports';
 
+/*
+ * The synthesis model voice features speak with (CAN-8467): Moonshine
+ * Voice's Kokoro model, its English pronunciation data (the heteronym
+ * dictionary and the model for words the dictionary does not list) and the
+ * voices Settings offers. Every file is pinned by size and sha256, like the
+ * recognition model. A new version is a new id.
+ *
+ * Paths follow Moonshine's `tts/` layout under its download location
+ * (`https://download.moonshine.ai/tts/<path>`), and the installed directory
+ * keeps them, because the speech engine reads `kokoro/…` and `en_us/…`.
+ * Moonshine's `tts/` paths carry no version, so a change upstream fails
+ * the checksum instead of installing something unpinned. The sizes and
+ * checksums were taken from that location on 2026-11-30, and for the
+ * voices added in `kokoro-en-us-26_12_01` on 2026-12-01.
+ */
+
 const file = (
   path: string,
   sizeBytes: number,
   sha256: string,
 ): SpeechModelFile => ({ path, sizeBytes, sha256 });
 
+/**
+ * The voices Settings offers, the default first, then by the grade Kokoro's
+ * voice list (`VOICES.md` in hexgrad/Kokoro-82M) gives each: Heart A,
+ * Bella A-, Nicole B-, the C+ voices, then Adam (F+) and Liam (D), which
+ * stay so a saved choice keeps working. British voices need the `en_gb`
+ * pronunciation data, which this model doesn't install.
+ */
 export const VOICE_CHOICES: readonly VoiceChoice[] = [
   { id: 'af_heart', label: 'Heart' },
   { id: 'af_bella', label: 'Bella' },
@@ -130,6 +153,7 @@ const ENGINE_FILES: readonly SpeechModelFile[] = [
   ),
 ];
 
+/** The synthesis model as the host stores it and Settings describes it. */
 export type VoiceModelManifestEntry = Omit<VoiceModel, 'voices'> &
   StoredSpeechModel & {
     readonly source: 'synthesis';
@@ -148,6 +172,10 @@ export const KOKORO_EN_US_VOICES: VoiceModelManifestEntry = {
   id: 'kokoro-en-us-26_12_01',
   displayName: 'English voices',
   language: 'en-US',
+  // Kokoro-82M and its voices are Apache-2.0; the pronunciation dictionary
+  // derives from the CMU Pronouncing Dictionary (BSD-2-Clause); Moonshine
+  // trained the model for unlisted words (MIT). See
+  // core/moonshine-tts/data/ in Moonshine Voice v0.1.6.
   license: 'Apache-2.0 AND BSD-2-Clause AND MIT',
   source: 'synthesis',
   voices: VOICE_CHOICES,
@@ -155,12 +183,15 @@ export const KOKORO_EN_US_VOICES: VoiceModelManifestEntry = {
   sizeBytes: files.reduce((total, f) => total + f.sizeBytes, 0),
 };
 
+/** The synthesis model this version installs. */
 export const DEFAULT_VOICE_MODEL = KOKORO_EN_US_VOICES;
 
+/** Whether a stored model id is a synthesis model's (any version). */
 export function isVoiceModelId(id: string): boolean {
   return id.startsWith('kokoro-');
 }
 
+/** `voice` when the model installs it, otherwise the default voice. */
 export function resolveVoiceId(voice: string | undefined): string {
   return (
     VOICE_CHOICES.find((choice) => choice.id === voice)?.id ?? DEFAULT_VOICE_ID

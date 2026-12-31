@@ -1,32 +1,17 @@
 import type { Session } from 'electron';
 import { BrowserProfileError } from '@canopy/desktop-shared/browser-profile-error';
 
-export type FrameLimit = (url: string, frame: 'main' | 'sub') => boolean;
-
+/** The sole onBeforeRequest owner for each browser Session. Other policy checks compose here. */
 export class BrowserProfileNetworkPolicy {
   private paused = false;
   private readonly controls = new Set<number>();
-  private readonly frameLimits = new Map<number, FrameLimit>();
   constructor(native: Session) {
     native.webRequest.onBeforeRequest((details, callback) => {
-      const contentsId = details.webContentsId;
-      const frame =
-        details.resourceType === 'mainFrame'
-          ? 'main'
-          : details.resourceType === 'subFrame'
-            ? 'sub'
-            : undefined;
-      const limit =
-        contentsId === undefined || frame === undefined
-          ? undefined
-          : this.frameLimits.get(contentsId);
       callback({
         cancel:
-          (this.paused &&
-            (contentsId === undefined || !this.controls.has(contentsId))) ||
-          (limit !== undefined &&
-            frame !== undefined &&
-            !limit(details.url, frame)),
+          this.paused &&
+          (details.webContentsId === undefined ||
+            !this.controls.has(details.webContentsId)),
       });
     });
   }
@@ -45,13 +30,6 @@ export class BrowserProfileNetworkPolicy {
     this.controls.add(contentsId);
     return () => {
       this.controls.delete(contentsId);
-    };
-  }
-  limitFrames(contentsId: number, allows: FrameLimit): () => void {
-    this.frameLimits.set(contentsId, allows);
-    return () => {
-      if (this.frameLimits.get(contentsId) === allows)
-        this.frameLimits.delete(contentsId);
     };
   }
   resume(): void {

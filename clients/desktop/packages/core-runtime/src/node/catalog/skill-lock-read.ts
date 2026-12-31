@@ -1,7 +1,19 @@
+/**
+ * A read-only parse of `skills-lock.json` for the daemon's skill list
+ * (CAN-4483). It reads text it is handed and never touches a file, so it
+ * never writes, migrates or copies anything aside. Only an absent lock or a
+ * clean version 2 lock is current; any other version (1 included), damaged
+ * JSON or a non-object `skills` is not current, and the daemon refuses
+ * instead of reading it, so Electron main reads, and migrates, in process.
+ */
+
+/** The `skills-lock.json` version this build reads and writes. */
 export const SKILL_LOCK_VERSION = 2;
 
+/** The source types Electron main's lock reader keeps an entry for. */
 const ENTRY_SOURCE_TYPES: readonly string[] = ['github', 'local', 'url'];
 
+/** A lock entry Electron main's `readLockFile` keeps, by its key. */
 export interface SkillLockRow {
   readonly key: string;
   readonly sourceId: string;
@@ -10,13 +22,19 @@ export interface SkillLockRow {
   readonly sourceType: string;
   readonly installedAt: unknown;
   readonly updatedAt: unknown;
+  /**
+   * The source id main's reader gives the entry: the key's, unless the stored
+   * entry carries its own, which its spread keeps.
+   */
   readonly entrySourceId: unknown;
 }
 
 export type SkillLockRead =
   | {
       readonly state: 'current';
+      /** Every stored entry, unvalidated, for its version fields. */
       readonly entries: ReadonlyMap<string, unknown>;
+      /** The entries `readLockFile` keeps, in stored order. */
       readonly rows: readonly SkillLockRow[];
     }
   | { readonly state: 'not-current' };
@@ -24,6 +42,7 @@ export type SkillLockRead =
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** A lock entry field when it is a string, else null. */
 export function skillLockEntryString(
   entry: unknown,
   field: 'skillFolderHash' | 'skillPath' | 'updatedAt',
@@ -33,6 +52,7 @@ export function skillLockEntryString(
   return typeof value === 'string' ? value : null;
 }
 
+/** `text` is the lock's UTF-8 text, or null when the lock is absent. */
 export function parseSkillLock(text: string | null): SkillLockRead {
   if (text === null) return { state: 'current', entries: new Map(), rows: [] };
   let parsed: unknown;

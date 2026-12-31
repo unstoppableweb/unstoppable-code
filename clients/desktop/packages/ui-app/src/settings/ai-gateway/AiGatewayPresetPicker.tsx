@@ -15,12 +15,22 @@ import {
 } from '@canopy/protocol/model-gateway/presets';
 
 export interface AiGatewayPresetPickerProps {
+  /**
+   * `page` sits inside the editor's settings box, so the rows take over the
+   * box's vertical inset. `dialog` sits on the dialog's own surface.
+   */
   readonly layout: 'page' | 'dialog';
+  /** One click opens that provider's key step. */
   readonly onChoose: (preset: AiGatewayPreset) => void;
   readonly onCustom: () => void;
+  /**
+   * Presets the owner already has (CAN-10012). They say Added and stay
+   * selectable: a second LiteLLM is fine.
+   */
   readonly addedPresetIds?: ReadonlySet<AiGatewayPresetId>;
 }
 
+/** The gateway's own brand mark, beside its name. */
 export function AiGatewayPresetMark({
   preset,
 }: {
@@ -36,6 +46,11 @@ export function AiGatewayPresetMark({
   );
 }
 
+/**
+ * A row per well-known gateway, then a row for the custom URL form, the way
+ * in for any other gateway. Each row opens that gateway's setup. The marks
+ * share the settings mark column: 16px, monochrome in the row's ink.
+ */
 export function AiGatewayPresetPicker({
   layout,
   onChoose,
@@ -45,6 +60,9 @@ export function AiGatewayPresetPicker({
   return (
     <div
       data-testid="ai-gateway-preset-picker"
+      // In the editor's box the rows set the box's vertical rhythm, as its
+      // own rows do. Either way the list is plain rows, never a box of its
+      // own inside the box or the dialog (docs/design/forms.md).
       data-settings-card-rows={layout === 'page' ? '' : undefined}
     >
       <SettingsRowsGroup surface="plain">

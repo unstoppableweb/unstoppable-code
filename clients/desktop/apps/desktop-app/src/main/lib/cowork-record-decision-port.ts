@@ -25,10 +25,13 @@ import {
   updateWorkspaceConfig,
   WorkspaceConfigUnreadableError,
 } from './workspace-persistence';
+import { refuseCoworkProvisionWhileW5Degraded } from './cowork-w5-write-refusal';
 import {
   admitCoworkIndex,
   admitCoworkMetadataEntry,
   admitCoworkMetadataManifest,
+  admitCoworkProvisionEntry,
+  admitCoworkProvisionManifest,
   admitCoworkPublishEntry,
   admitCoworkPublishManifest,
   admitCoworkStageEntry,
@@ -39,6 +42,9 @@ import {
   applyCoworkMetadataIndexTo,
   applyCoworkMetadataTo,
   applyCoworkMigrationManifestTo,
+  applyCoworkProvisionIndexTo,
+  applyCoworkProvisionManifestCreateTo,
+  applyCoworkProvisionManifestTo,
   applyCoworkPublishIndexTo,
   applyCoworkPublishManifestTo,
   applyCoworkStageManifestTo,
@@ -59,19 +65,27 @@ import type {
   CoworkDiscardStatus,
   CoworkIndexDecision,
   CoworkIndexDecisionOutcome,
+  CoworkManifestDecision,
   CoworkMetadataDecision,
   CoworkMigrationDecision,
-  CoworkMigrationManifestDecision,
   CoworkMigrationOutcome,
+  CoworkProvisionDecision,
+  CoworkProvisionManifestPass,
+  CoworkProvisionOutcome,
   CoworkPublishDecision,
   CoworkPublishOutcome,
   CoworkStageDecision,
 } from './worktree-record-decisions';
 
+// The designated Cowork members of `W5RecordDecisionPort` (W5c2, W6a2),
+// applied by the writers the records used. Kept apart so the ownership,
+// private memory and seed records do not load the Cowork scaffold.
+
 function paletteColor(count: number): string {
   return PROJECT_COLORS[count % PROJECT_COLORS.length];
 }
 
+/** Restores the raw file's unknown Cowork fields on `config`. */
 async function preserveCoworkFields(
   workspaceId: string,
   config: WorkspaceConfigFile,
@@ -83,6 +97,12 @@ async function preserveCoworkFields(
   );
 }
 
+/**
+ * Applies one Cowork index decision through the index repository, which
+ * admits the index storage and schedules the Portal sync after its commit.
+ * The caller holds the workspace mutation queue; a migration's manifest is
+ * read, not written, there.
+ */
 export async function applyCoworkIndexDecision(
   decision: CoworkMigrationDecision,
 ): Promise<CoworkMigrationOutcome>;
@@ -107,6 +127,7 @@ export async function applyCoworkIndexDecision(
           );
           if (!allocated.entries)
             return { result: { id: allocated.id, created: false } };
+          // Refuse unreadable state before publication; the initial write still follows the index.
           const manifest = await readWorkspaceConfigDetailed(allocated.id);
           if (manifest.authority === 'unreadable')
             throw new WorkspaceConfigUnreadableError(manifest.unserved);
@@ -117,6 +138,7 @@ export async function applyCoworkIndexDecision(
         },
       );
     case 'cowork.default-name':
+      // The rename writer keeps its condition and its degraded-read decline.
       return renameWorkspaceIndexEntry(
         decision.workspaceId,
         decision.name,
@@ -125,16 +147,79 @@ export async function applyCoworkIndexDecision(
   }
 }
 
-export async function applyCoworkManifestDecision(
-  workspaceId: string,
-  decision: CoworkMigrationManifestDecision,
-): Promise<void> {
-  await updateWorkspaceConfig(workspaceId, async (config): Promise<void> => {
-    const current = await preserveCoworkFields(workspaceId, config);
-    applyCoworkMigrationManifestTo(config, current, decision);
+/**
+ * Applies a default Cowork provision from the index and manifest read under
+ * their queues, never a caller's projection: the manifest decision applies
+ * inside the index update, and a new home is scaffolded before the index is
+ * published. The caller holds the workspace mutation queue.
+ */
+export function applyCoworkProvisionDecision(
+  decision: CoworkProvisionDecision,
+): Promise<CoworkProvisionOutcome> {
+  return getWorkspaceIndexRepository().update(async (snapshot) => {
+    admitCoworkIndex(snapshot.authority, snapshot.unserved);
+    refuseCoworkProvisionWhileW5Degraded();
+    const entry = admitCoworkProvisionEntry(snapshot.entries, decision);
+    const pass = await updateWorkspaceConfig(
+      decision.workspaceId,
+      async (config, read): Promise<CoworkProvisionManifestPass> => {
+        if (read.authority !== 'absent') {
+          admitCoworkProvisionManifest(config, read, decision);
+          await preserveCoworkFields(decision.workspaceId, config);
+        }
+        return applyCoworkProvisionManifestTo(
+          config,
+          read,
+          {
+            entry,
+            count: snapshot.entries.length,
+            color: paletteColor(snapshot.entries.length),
+          },
+          decision,
+        );
+      },
+      {
+        ownership: decision.owner ? 'replace' : 'preserve',
+        shouldWrite: (result) => result.changed && !result.deferManifest,
+      },
+    );
+    if (pass.scaffold) await ensureCoworkHomeScaffold(decision.workspaceId);
+    return applyCoworkProvisionIndexTo(snapshot.entries, entry, pass, decision);
   });
 }
 
+/** Applies one Cowork manifest decision in the manifest queue. */
+export async function applyCoworkManifestDecision(
+  workspaceId: string,
+  decision: CoworkManifestDecision,
+): Promise<void> {
+  switch (decision.kind) {
+    case 'cowork.provision.manifest':
+      await updateWorkspaceConfig(workspaceId, (config, read): void =>
+        applyCoworkProvisionManifestCreateTo(config, read, decision),
+      );
+      return;
+    case 'cowork.migration.manifest':
+      await updateWorkspaceConfig(
+        workspaceId,
+        async (config): Promise<void> => {
+          const current = await preserveCoworkFields(workspaceId, config);
+          applyCoworkMigrationManifestTo(config, current, decision);
+        },
+      );
+      return;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// W6a2 (CAN-4814): create, stage, publish, metadata and discard. Each index
+// member runs in the caller's workspace mutation queue.
+// ---------------------------------------------------------------------------
+
+/**
+ * Selects a new identity under the index queue, past every indexed, pending
+ * and occupied one; `admit` is the host's id admission. Commits nothing.
+ */
 export function applyCoworkCreationAllocation(
   decision: CoworkCreationAllocationDecision,
   admit: (workspaceId: string) => void,
@@ -161,6 +246,11 @@ export function applyCoworkCreationAllocation(
   });
 }
 
+/**
+ * Publishes an allocated identity in the caller's creation boundary step: a
+ * bound manifest inside the index update, then a managed home, marked by
+ * `beforeScaffold` before it starts, then the index entry.
+ */
 export function applyCoworkCreationDecision(
   decision: CoworkCreationDecision,
   beforeScaffold: () => void,
@@ -188,6 +278,10 @@ export function applyCoworkCreationDecision(
   });
 }
 
+/**
+ * Creates a new identity's absent manifest: a bound one inside the index
+ * update, replacing ownership; an unbound one after the index entry.
+ */
 export function applyCoworkCreationManifestDecision(
   workspaceId: string,
   decision: CoworkCreationManifestDecision,
@@ -200,6 +294,10 @@ export function applyCoworkCreationManifestDecision(
   );
 }
 
+/**
+ * Stores or refreshes a staged workspace's manifest from the manifest read
+ * under the index queue; the index is read, never written.
+ */
 export function applyCoworkStageDecision(
   decision: CoworkStageDecision,
 ): Promise<boolean> {
@@ -225,6 +323,10 @@ export function applyCoworkStageDecision(
   });
 }
 
+/**
+ * Publishes a staged manifest under the index queue: the host `precheck`
+ * runs on the admitted read, then the manifest, then the index entry.
+ */
 export function applyCoworkPublishDecision(
   decision: CoworkPublishDecision,
   precheck?: () => Promise<void>,
@@ -255,6 +357,7 @@ export function applyCoworkPublishDecision(
   });
 }
 
+/** Applies a metadata change to the manifest, then an import's name or color to the index. */
 export function applyCoworkMetadataDecision(
   decision: CoworkMetadataDecision,
 ): Promise<void> {
@@ -281,6 +384,11 @@ export function applyCoworkMetadataDecision(
   });
 }
 
+/**
+ * Removes an unpublished staging's metadata directory: the index read under
+ * its queue proves it unpublished, then the manifest proves it this project's.
+ * Both proofs and record removals share one decision; attached folders stay.
+ */
 export function applyCoworkDiscardDecision(
   decision: CoworkDiscardDecision,
 ): Promise<CoworkDiscardStatus> {
@@ -315,6 +423,7 @@ export function applyCoworkDiscardDecision(
         },
       );
     if (status !== 'removed') return status;
+    // Outer reservations keep both proofs locked without reentering their updaters.
     await outsideW5CommitScope(() =>
       getWorktreeItemStore().purge({
         scope: 'workspace',

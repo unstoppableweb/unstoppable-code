@@ -1,1 +1,5 @@
-export { readWindowWorkflowHistory } from './workflow-provenance-reads';
+export {
+  readWindowWorkflowHistory,
+  type WindowHistoryBot,
+  type WindowWorkflowHistoryDeps,
+} from './workflow-provenance-reads';

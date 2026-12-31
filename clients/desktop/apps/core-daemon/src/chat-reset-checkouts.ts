@@ -1,6 +1,4 @@
 import { execFile } from 'node:child_process';
-import { devNull } from 'node:os';
-import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   CanopyOperationError,
@@ -10,32 +8,36 @@ import {
 import {
   captureWorkingTreeSha,
   diffTreeObjects,
-  isolatedResetGitEnv,
-  type ChatResetCheckout,
+  type ChatResetCheckouts,
   type ResetGitRunner,
   type ResetTreeSnapshotOptions,
 } from '@canopy/core-runtime/node/chat/reset-to-point';
-import { readGitHeadState } from '@canopy/core-runtime/node/git';
-import type { GitCheckoutDirectories } from '@canopy/core-runtime/node/git/git-common-dir-key';
-import {
-  recordedSnapshotDirectories,
-  type RecordedGitCheckoutTarget,
-  type RecordedWorkerGitHosts,
-} from '@canopy/core-runtime/node/git/recorded-worker-git-hosts';
+import type { RecordedWorkerGitHosts } from '@canopy/core-runtime/node/git/recorded-worker-git-hosts';
 import { readNodeW5File } from '@canopy/core-runtime/node/w5/file-store';
 import { createW5RecordImageReaders } from '@canopy/core-runtime/node/w5/record-image-repositories';
 import type { WorkspaceConfigNormalizer } from '@canopy/core-runtime/node/workspace/workspace-config-normalizer';
 import { WORKER_GIT_GRANTS } from '@canopy/protocol/canopy-core';
-import type { DaemonChatTurnDiffCheckouts } from './chat-turn-diffs';
 import { createDaemonWorktreeRepoEntriesLister } from './worktree-repo-entries';
 
+/**
+ * CAN-9909 8-C D5c-R: the worktree checkouts and Git steps a daemon
+ * `core.chat.resetToPoint` runs through (Ruling 17:38 OQ3/OQ4).
+ *
+ * - `list`: the workspace kind from its W5 manifest; a single-repo worktree's
+ *   checkout through the recorded Git hosts (the checkout the restore
+ *   resolves), a multi-repo worktree's through the repo-entries lister.
+ * - `captureTree` / `diff`: the K tree reads, run with the daemon-selected
+ *   Git in an isolated environment.
+ * - `restore`: only the fenced `worker.git.checkout.snapshot.restore`
+ *   instruction on the daemon's own dispatcher, so the mutation fence, the
+ *   per-repository Git chain and the grant check apply as for any caller.
+ *   It runs as the reset's caller with no grant beyond Git write, and once
+ *   started it is not aborted.
+ *
+ * Paths stay on the host: the K reset never puts one in a refusal.
+ */
+
 const MAX_GIT_OUTPUT_BYTES = 64 * 1024 * 1024;
-const NO_HOOKS = [
-  '-c',
-  `core.hooksPath=${devNull}`,
-  '-c',
-  'core.fsmonitor=false',
-];
 
 export interface DaemonChatResetCheckoutsOptions {
   readonly dataRoot: string;
@@ -62,135 +64,49 @@ function unavailable(message: string): CanopyOperationError {
   });
 }
 
-const errorCode = (error: unknown): unknown =>
-  typeof error === 'object' && error !== null
-    ? Reflect.get(error, 'code')
-    : undefined;
-
-async function exists(path: string): Promise<boolean> {
-  try {
-    await stat(path);
-    return true;
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return false;
-    throw error;
-  }
-}
-
+/** The checkouts, bound to one reset's handler context. */
 export function createDaemonChatResetCheckouts(
   options: DaemonChatResetCheckoutsOptions,
-): (context: CanopyHandlerContext) => DaemonChatTurnDiffCheckouts {
+): (context: CanopyHandlerContext) => ChatResetCheckouts {
   const manifests = createW5RecordImageReaders({
     root: () => join(options.dataRoot, 'workspaces'),
     store: { read: readNodeW5File },
   }).manifest();
   const listRepoEntries = createDaemonWorktreeRepoEntriesLister(options);
 
-  const targets = new WeakMap<
-    ChatResetCheckout,
-    (context: CanopyHandlerContext) => Promise<RecordedGitCheckoutTarget>
-  >();
-
   return (context) => {
-    const spawnGit = async (
-      cwd: string,
-      args: readonly string[],
-      env: Readonly<Record<string, string | undefined>>,
-      input?: string,
-    ): Promise<string> => {
+    const run: ResetGitRunner = async ({ cwd, args, env, input }) => {
       const select = options.gitExecutable();
       if (!select) throw unavailable('Git is not ready on this daemon.');
       const git = await select(context.signal);
       return new Promise((resolveRun, reject) => {
         const child = execFile(
           git,
-          [...NO_HOOKS, ...args],
+          [...args],
           {
             cwd,
-            env: { ...env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+            env,
             signal: context.signal,
-            killSignal: 'SIGKILL',
             maxBuffer: MAX_GIT_OUTPUT_BYTES,
             windowsHide: true,
           },
           (error, stdout) => {
-            if (error)
-              reject(Object.assign(new Error(error.message), { cause: error }));
+            if (error) reject(new Error(error.message));
             else resolveRun(String(stdout).trim());
           },
         );
-        child.stdin?.on('error', () => undefined);
         child.stdin?.end(input);
       });
     };
-    const checked = new Map<
-      ChatResetCheckout,
-      Promise<GitCheckoutDirectories>
-    >();
-    const check = async (
-      checkout: ChatResetCheckout,
-    ): Promise<GitCheckoutDirectories> => {
-      const target = await targets.get(checkout)?.(context);
-      if (!target) throw unavailable('The checkout is not recorded.');
-      const directories = await recordedSnapshotDirectories(target);
-      await spawnGit(
-        directories.workTree,
-        ['rev-parse', '--git-dir'],
-        isolatedResetGitEnv(options.environment),
-      );
-      return directories;
-    };
-    const directoriesOf = (
-      checkout: ChatResetCheckout,
-    ): Promise<GitCheckoutDirectories> => {
-      const earlier = checked.get(checkout);
-      if (earlier) return earlier;
-      const checking = check(checkout);
-      checked.set(checkout, checking);
-      return checking;
-    };
-    const runIn =
-      (checkout: ChatResetCheckout): ResetGitRunner =>
-      async ({ args, env, input }) => {
-        const { workTree, gitDir, commonDir } = await directoriesOf(checkout);
-        return spawnGit(
-          workTree,
-          args,
-          {
-            ...env,
-            GIT_DIR: gitDir,
-            GIT_COMMON_DIR: commonDir,
-            GIT_WORK_TREE: workTree,
-          },
-          input,
-        );
-      };
-    const treesOf = (
-      checkout: ChatResetCheckout,
-    ): ResetTreeSnapshotOptions => ({
-      run: runIn(checkout),
+    const trees: ResetTreeSnapshotOptions = {
+      run,
       env: options.environment,
       platform: options.platform,
-    });
-    const commitOf = async (
-      checkout: ChatResetCheckout,
-      ref: 'HEAD' | 'MERGE_AUTOSTASH',
-    ): Promise<string | undefined> => {
-      try {
-        return await runIn(checkout)({
-          cwd: checkout.path,
-          args: ['rev-parse', '--verify', '--quiet', '--end-of-options', ref],
-          env: isolatedResetGitEnv(options.environment),
-        });
-      } catch (error) {
-        const cause: unknown =
-          error instanceof Error ? Reflect.get(error, 'cause') : undefined;
-        if (errorCode(cause) === 1) return undefined;
-        throw error;
-      }
     };
     return {
       list: async ({ projectId, worktreeId }) => {
+        // As the repo-entries lister: an unreadable manifest is an empty
+        // multi-repo one, which refuses as having no repos.
         const type = await manifests
           .read(projectId)
           .then(
@@ -206,67 +122,22 @@ export function createDaemonChatResetCheckouts(
             { workspaceId: projectId, worktreeId },
             context,
           );
-          const listed = { path: checkout.path };
-          targets.set(listed, () => Promise.resolve(checkout));
-          return { kind: 'single-repo', checkouts: [listed] };
+          return { kind: 'single-repo', checkouts: [{ path: checkout.path }] };
         }
         const entries = await listRepoEntries(projectId, worktreeId);
         return {
           kind: 'multi-repo',
-          checkouts: entries.map(({ repoId, repoName, repoPath }) => {
-            const listed = { path: repoPath, repoId, repoName };
-            targets.set(listed, async (readContext) => {
-              const hosts = options.gitHosts();
-              if (!hosts) throw unavailable('Git is not ready on this daemon.');
-              const target = await hosts.checkoutWrite.resolveCheckout(
-                { workspaceId: projectId, worktreeId, repoId },
-                readContext,
-              );
-              if (target.path !== repoPath)
-                throw unavailable('The checkout changed.');
-              return target;
-            });
-            return listed;
-          }),
+          checkouts: entries.map(({ repoId, repoName, repoPath }) => ({
+            path: repoPath,
+            repoId,
+            repoName,
+          })),
         };
       },
-      captureTree: (checkout) =>
-        captureWorkingTreeSha(checkout.path, treesOf(checkout)),
-      headCommit: async (checkout) => {
-        const { workTree, gitDir, commonDir } = await directoriesOf(checkout);
-        const [refTable, ...setAside] = await Promise.all([
-          exists(join(commonDir, 'reftable')),
-          exists(join(gitDir, 'MERGE_AUTOSTASH')),
-          exists(join(gitDir, 'rebase-merge', 'autostash')),
-          exists(join(gitDir, 'rebase-apply', 'autostash')),
-        ]);
-        if (
-          setAside.includes(true) ||
-          (refTable && (await commitOf(checkout, 'MERGE_AUTOSTASH')))
-        )
-          throw unavailable('Git has set aside uncommitted changes.');
-        const head = await commitOf(checkout, 'HEAD');
-        if (
-          head === undefined &&
-          !(await readGitHeadState(workTree)).headUnborn
-        )
-          throw unavailable('The current commit could not be read.');
-        return head;
-      },
-      identity: async (checkout) => {
-        const { workTree, gitDir, commonDir } = await directoriesOf(checkout);
-        const places = await Promise.all(
-          [workTree, gitDir, commonDir].map(async (path) => {
-            const { dev, ino } = await stat(path, { bigint: true });
-            return [path, String(dev), String(ino)];
-          }),
-        );
-        return JSON.stringify(places);
-      },
+      captureTree: (checkout) => captureWorkingTreeSha(checkout.path, trees),
       diff: (checkout, fromTree, toTree) =>
-        diffTreeObjects(checkout.path, fromTree, toTree, treesOf(checkout)),
+        diffTreeObjects(checkout.path, fromTree, toTree, trees),
       restore: async ({ projectId, worktreeId }, checkout, ref) => {
-        await Promise.all(checked.values());
         const dispatcher = options.dispatcher();
         if (!dispatcher)
           throw unavailable('The daemon runtime is not initialized.');

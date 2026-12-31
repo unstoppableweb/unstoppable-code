@@ -1,3 +1,9 @@
+/**
+ * The GitHub client the shared pull request writes and merge send with
+ * (CAN-4109): only the calls they make. Electron main passes its Octokit
+ * client; the daemon passes one that sends each call as one allow-listed
+ * request.
+ */
 export interface GitHubPullRequestOctokit {
   repos: {
     get(params: { owner: string; repo: string }): Promise<{
@@ -72,9 +78,11 @@ export interface GitHubPullRequestOctokit {
       labels?: string[];
     }): Promise<{ data: unknown }>;
   };
+  /** GitHub's `data` member; each caller reads what it needs from it. */
   graphql(query: string, variables: Record<string, unknown>): Promise<unknown>;
 }
 
+/** Electron main's `GitHubClient` facade, as the shared calls use it. */
 export interface GitHubClient {
   enqueue<T>(
     fn: (octokit: GitHubPullRequestOctokit) => Promise<T>,

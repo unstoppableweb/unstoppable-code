@@ -5,6 +5,11 @@ import type {
   PipelinePreferenceLocator,
 } from '@canopy/execution-engine/types/pipeline';
 
+/**
+ * How this process saw a saved definition go: `undone` when an install's
+ * rollback removed a definition it had added (CAN-7308), `deleted` when it
+ * was deleted (CAN-7347).
+ */
 export type DefinitionRemoval = 'undone' | 'deleted';
 
 const removedDefinitions = new Map<string, DefinitionRemoval>();
@@ -20,6 +25,10 @@ function isStoredDefinitionAbsent(definitionId: string): boolean {
   return inspectStoredPipelineDocument(definitionId).kind === 'absent';
 }
 
+/**
+ * How the definition was removed, while the store still lacks it. The mark
+ * drops once the store holds the id again, as after a reinstall.
+ */
 export function definitionRemoval(
   definitionId: string,
 ): DefinitionRemoval | undefined {
@@ -30,6 +39,13 @@ export function definitionRemoval(
   return undefined;
 }
 
+/**
+ * Whether a start names a saved user workflow that's gone, so it must not
+ * run from the copy its caller holds. Either this process saw it removed,
+ * or the caller's locator says it's a stored user workflow and the store
+ * lacks it. A definition that was never saved carries neither and runs as
+ * given. The locator only ever refuses a start, never admits one.
+ */
 export function isRemovedSavedDefinition(
   definitionId: string,
   locator: PipelinePreferenceLocator | undefined,
@@ -43,6 +59,13 @@ export function isRemovedSavedDefinition(
   );
 }
 
+/**
+ * Whether a saved run is a run of a user workflow that's gone, so replaying
+ * it would run old steps against files that went with the workflow. Its
+ * record says so even after a restart: a stored user locator, or a data
+ * folder keyed by the workflow's own id, which only a local user workflow
+ * has (every other source keys it by a hash of the source).
+ */
 export function isRunOfRemovedSavedDefinition(
   run: Pick<
     ExecutionState,

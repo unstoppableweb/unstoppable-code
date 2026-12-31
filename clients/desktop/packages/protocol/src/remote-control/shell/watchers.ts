@@ -5,6 +5,7 @@ import {
   GITHUB_WORKFLOW_JOB_CONCLUSIONS,
 } from '../../github-workflows';
 
+/** Sanitized progress is additive to the chat_watchers projection. */
 export const REMOTE_CONTROL_CAPABILITY_WATCHED_GITHUB_ITEMS =
   'watched_github_items' as const;
 
@@ -35,6 +36,7 @@ const state = z.discriminatedUnion('kind', [
   }),
 ]);
 
+/** Only display fields, never workflow source paths, cursors or delivery state. */
 export const RemoteControlGitHubRunProgressSchema = z.object({
   repository,
   runId: z.string().regex(/^[1-9][0-9]*$/),
@@ -62,6 +64,7 @@ export const RemoteControlGitHubRunProgressSchema = z.object({
     )
     .max(1000)
     .optional(),
+  // Display names and dependency edges preserve tiers and pending jobs on every client.
   definition: z
     .object({
       jobs: z
@@ -110,10 +113,12 @@ export type RemoteControlGitHubPullRequestProgress = z.infer<
   typeof RemoteControlGitHubPullRequestProgressSchema
 >;
 
+/** Additive Portal support. Clients hide watcher controls when absent. */
 export const REMOTE_CONTROL_CAPABILITY_CHAT_WATCHERS = 'chat_watchers' as const;
 
 const detailSchema = z.object({ label: z.string(), value: z.string() });
 
+/** Display projection only. Target records and host execution state stay local. */
 export const RemoteControlWatcherEntitySchema = z.object({
   id: z.string().min(1),
   projectId: z.string().min(1),

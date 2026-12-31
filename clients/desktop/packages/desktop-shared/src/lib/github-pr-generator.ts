@@ -29,6 +29,7 @@ import {
   type PrContent,
 } from '@canopy/protocol/pull-requests';
 
+// The content policy is shared with the cloud server (REG-3025).
 export {
   DEFAULT_PR_CONTENT_INSTRUCTIONS,
   resolvePrContentInstructions,
@@ -53,10 +54,13 @@ export interface GeneratePrContentOptions {
   commitLog: string;
   model: string;
   claudeEnvOverride?: Record<string, string>;
+  /** AI Credits nested Codex provider config (routed Codex helper path). */
   codexConfigOverride?: CodexConfig;
+  /** AI Credits gateway bearer-token env (routed Codex helper path). */
   thinkingLevel?: ThinkingLevel;
   modelConfig?: AgentModelConfig;
   workspaceId?: string;
+  /** Resolved opt-in local memory preference (CAN-1969). */
   localMemoryEnabled: boolean;
   instructions: string;
   instructionMode: string;
@@ -148,6 +152,11 @@ function buildFallbackPr(options: GeneratePrContentOptions): PrContent {
   return { title, body };
 }
 
+/**
+ * The PR-content model request, built once for every caller: the in-process
+ * Claude and Codex paths, and a workflow step whose turn runs on its host
+ * runner (CAN-6702).
+ */
 export async function buildPrContentModelRequest(
   options: Pick<
     GeneratePrContentOptions,
@@ -191,6 +200,7 @@ export async function buildPrContentModelRequest(
   return { systemPrompt, userMessage, schema: PR_CONTENT_SCHEMA };
 }
 
+/** The title and body from a structured model result, or null. */
 export function parsePrContentModelResult(value: unknown): PrContent | null {
   return isPrContent(value) ? value : null;
 }

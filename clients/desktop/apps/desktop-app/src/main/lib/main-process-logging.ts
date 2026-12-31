@@ -27,14 +27,16 @@ const forwardedConsoleMethods: readonly ForwardedConsoleMethod[] = [
 
 let initialized = false;
 let mainLogSink: AsyncMainLogSink | null = null;
-const originalConsoleMethods: Partial<
+let originalConsoleMethods: Partial<
   Record<ForwardedConsoleMethod, (...args: unknown[]) => void>
 > = {};
 
 export function logMainProcessError(message: string, error: unknown): void {
   try {
     log.error(message, error);
-  } catch {}
+  } catch {
+    // Logging must never break the main-process operation being diagnosed.
+  }
 }
 
 export function logMainProcessInfo(message: string, context?: unknown): void {
@@ -44,9 +46,12 @@ export function logMainProcessInfo(message: string, context?: unknown): void {
     } else {
       log.info(message, context);
     }
-  } catch {}
+  } catch {
+    // Logging must never break the main-process operation being diagnosed.
+  }
 }
 
+/** High-volume traces; the file transport keeps them only in development. */
 export function logMainProcessDebug(message: string, context?: unknown): void {
   try {
     if (context === undefined) {
@@ -54,7 +59,9 @@ export function logMainProcessDebug(message: string, context?: unknown): void {
     } else {
       log.debug(message, context);
     }
-  } catch {}
+  } catch {
+    // Logging must never break the main-process operation being diagnosed.
+  }
 }
 
 export function logMainProcessWarn(message: string, context?: unknown): void {
@@ -64,7 +71,9 @@ export function logMainProcessWarn(message: string, context?: unknown): void {
     } else {
       log.warn(message, context);
     }
-  } catch {}
+  } catch {
+    // Logging must never break the main-process operation being diagnosed.
+  }
 }
 
 export function getMainLogPath(
@@ -110,12 +119,25 @@ function forwardConsoleToFile(): void {
       original(...args);
       try {
         fileLogger(...args);
-      } catch {}
+      } catch {
+        // Persistent logging must never break the call site using console.
+      }
     };
   }
 }
 
+/**
+ * Installs persistent main-process logging before the desktop app starts any
+ * asynchronous work. Existing console calls keep their original terminal
+ * output and are also written to main.log.
+ */
 export function initializeMainProcessLogging(): string {
+  // E2E launches provide a unique CANOPY_DATA_DIR for every app process. Keep
+  // their diagnostics with that disposable test state instead of mixing them
+  // into the retained user log. Standard E2E bundles use the build-time gate;
+  // the harness explicitly marks its production-bundle launches so release-like
+  // specs get the same isolation. Packaged production launches ignore that
+  // marker and therefore cannot redirect logging with CANOPY_DATA_DIR alone.
   const isolateE2eLogging =
     isE2eBuild() ||
     (!app.isPackaged && process.env.CANOPY_E2E_ISOLATED_LOGGING === '1');
@@ -160,6 +182,7 @@ export function initializeMainProcessLogging(): string {
   };
   const transport: Transport = Object.assign((message: LogMessage): void => {
     try {
+      // Use the installed library's public formatting pipeline, not its writer.
       let data: unknown = message.data;
       for (const transform of log.transports.file.transforms) {
         if (!Array.isArray(data))
@@ -177,14 +200,21 @@ export function initializeMainProcessLogging(): string {
     } catch (error) {
       try {
         originalError('Main log formatting failed', error);
-      } catch {}
+      } catch {
+        /* Best effort. */
+      }
+      // Count a lost record with a gap; no recursive logger call.
       sink.rejectRecord();
     }
   }, transportOptions);
   log.transports.mainFileAsync = transport;
 
+  // The wrapper above preserves the original console output. Disable the
+  // logger's console transport so each message is not printed twice.
   log.transports.console.level = false;
 
+  // Renderer errors are already filtered and relayed by index.ts. Avoid the
+  // library's second console-message listener, which would duplicate them.
   log.initialize({ preload: false, spyRendererConsole: false });
   forwardConsoleToFile();
   initialized = true;
@@ -210,6 +240,7 @@ export function drainMainProcessLogging(): Promise<MainLogFlushResult> {
   return mainLogSink?.drain() ?? flushMainProcessLogging();
 }
 
+/** Ancillary failure-exit tail only; required runtime/storage drains are separate. */
 export async function drainMainProcessLoggingBestEffort(
   timeoutMs: number,
 ): Promise<MainLogFlushResult | null> {
@@ -218,7 +249,9 @@ export async function drainMainProcessLoggingBestEffort(
     const timer = setTimeout(() => {
       try {
         originalConsoleMethods.error?.('Main log terminal drain timed out');
-      } catch {}
+      } catch {
+        /* Best effort. */
+      }
       resolve(null);
     }, timeoutMs);
     cancel = (): void => clearTimeout(timer);
@@ -228,4 +261,18 @@ export async function drainMainProcessLoggingBestEffort(
   } finally {
     cancel();
   }
+}
+
+export function resetMainProcessLoggingForTests(): void {
+  // Tests must await the drain before resetting an initialized real sink.
+  log.transports.mainFileAsync = null;
+  mainLogSink = null;
+  for (const method of forwardedConsoleMethods) {
+    const original = originalConsoleMethods[method];
+    if (original) {
+      console[method] = original;
+    }
+  }
+  originalConsoleMethods = {};
+  initialized = false;
 }

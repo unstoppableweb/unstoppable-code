@@ -29,6 +29,10 @@ export interface GitCommitPushPort {
   trackingHead(this: void, branch: string): Promise<string | null>;
   stageAll(this: void): Promise<void>;
   commit(this: void, message: string): Promise<string>;
+  /**
+   * Pushes exactly `headSha` to `branch` on origin and tracks it there:
+   * never whatever HEAD is by the time the push runs.
+   */
   push(
     this: void,
     target: { readonly branch: string; readonly headSha: string },
@@ -59,6 +63,11 @@ export interface WorkerGitCommitPushHandlers {
 type Kind = 'worker.git.commit' | 'worker.git.push';
 
 export interface WorkerGitCommitPushOptions {
+  /**
+   * The `worker.git.commit` revision this runtime advertises on its manifest
+   * (CAN-4731: the daemon's 2, so a routed commit returns its new head).
+   * Absent, a request for any revision is refused as unserved.
+   */
   readonly commitRevision?: typeof WORKER_GIT_COMMIT_SCHEMA_REVISION;
 }
 
@@ -85,6 +94,7 @@ function refuse(
   );
 }
 
+/** The synchronous desktop/daemon handle is not retained (CAN-4733). */
 export function createWorkerGitCommitPushHandlers<Checkout>(
   host: WorkerGitCommitPushHost<Checkout>,
   options: WorkerGitCommitPushOptions = {},
@@ -132,6 +142,8 @@ export function createWorkerGitCommitPushHandlers<Checkout>(
     'worker.git.commit': (params, context) =>
       run('worker.git.commit', params.scope, context, async (port) => {
         const { message } = params;
+        // Revision 2 adds the new head (CAN-6093). A runtime serves only the
+        // revision it advertises; the desktop's in-process one advertises none.
         if (
           params.revision !== undefined &&
           params.revision !== options.commitRevision
@@ -155,6 +167,9 @@ export function createWorkerGitCommitPushHandlers<Checkout>(
             message: 'This worker commits every change as a new commit.',
             retry: { kind: 'never' },
           });
+        // Only the web core writes a message for an absent one. An empty one
+        // stays invalid_argument, as the schema answered it before CAN-6115,
+        // and a blank one still fails at the commit, after staging.
         if (message === undefined)
           throw canopyCapabilityUnavailableError(
             "This worker commits with the caller's message only.",
@@ -178,6 +193,7 @@ export function createWorkerGitCommitPushHandlers<Checkout>(
           );
         if (context.signal.aborted) throw canopyCancelledError();
         await port.stageAll();
+        // Staging may run a filter. Recheck before the commit as well.
         if (
           (await port.currentBranch()) !== branch ||
           (await port.head()) !== params.expectedHeadSha
@@ -192,6 +208,10 @@ export function createWorkerGitCommitPushHandlers<Checkout>(
           const headSha = await port.commit(message);
           return params.revision === undefined ? undefined : headSha;
         } catch (error) {
+          // Revision 1 callers stay strictly value-free (CAN-7113); only
+          // revision 2 (CAN-4731) carries bounded details.commitOutput.
+          // Omit `cause` intentionally so the unstripped commitOutput cannot
+          // survive in-process on a cause chain walked by loggers.
           if (
             params.revision === undefined &&
             error instanceof GitRepositoryWriteError &&
@@ -222,6 +242,7 @@ export function createWorkerGitCommitPushHandlers<Checkout>(
             'worker.git.push.headChanged',
             'The branch changed. Start a new push.',
           );
+        // Unpinned, the remote branch is not checked.
         if (
           params.expectedRemoteHeadSha !== undefined &&
           (await port.trackingHead(params.branch)) !==
@@ -233,6 +254,7 @@ export function createWorkerGitCommitPushHandlers<Checkout>(
             'The remote branch changed. Start a new push.',
           );
         if (context.signal.aborted) throw canopyCancelledError();
+        // The commit just checked, not HEAD as it may stand by then.
         await port.push({
           branch: params.branch,
           headSha: params.expectedLocalHeadSha,

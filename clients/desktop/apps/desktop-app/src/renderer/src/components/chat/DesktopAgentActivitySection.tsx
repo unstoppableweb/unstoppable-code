@@ -27,9 +27,15 @@ interface DesktopAgentActivitySectionProps {
   artifacts: readonly AgentArtifactReceiptV1[];
   defaultExpanded?: boolean;
   chatTarget?: AgentActivityChatTarget;
+  /** The user turn these artifacts belong to; lets cards refresh their carry. */
   ownerUserMessageId?: string;
 }
 
+/**
+ * Desktop host for the shared Agent activity section: renders the desktop
+ * artifact and run cards. Background agents, tasks and live runs are the
+ * composer's background drawer's (background drawer D2).
+ */
 export const DesktopAgentActivitySection = memo(
   function DesktopAgentActivitySection({
     artifacts,
@@ -37,6 +43,9 @@ export const DesktopAgentActivitySection = memo(
     chatTarget,
     ownerUserMessageId,
   }: DesktopAgentActivitySectionProps): JSX.Element | null {
+    // A chat on another computer mounts a tile host (CAN-9383): its receipts
+    // render as the shared snapshot tiles and run cards web Remote Control
+    // shows, never this computer's live cards for that computer's items.
     const pairedTileHost = useAgentArtifactTileHost();
     if (pairedTileHost !== null) {
       return (
@@ -47,14 +56,13 @@ export const DesktopAgentActivitySection = memo(
         />
       );
     }
+    // Created and changed items and watched GitHub workflow runs are rows
+    // under the section's header. Pipeline runs keep the presentation of the
+    // Pipeline Runs panel.
     const artifactItems = artifacts
       .filter(isCapabilityTileReceipt)
       .map((receipt) => (
-        <AgentArtifactCard
-          key={receipt.dedupeKey}
-          receipt={receipt}
-          chatTarget={chatTarget}
-        />
+        <AgentArtifactCard key={receipt.dedupeKey} receipt={receipt} />
       ));
     const pipelineRunItems = artifacts
       .filter(

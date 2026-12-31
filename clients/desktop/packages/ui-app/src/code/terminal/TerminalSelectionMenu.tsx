@@ -5,7 +5,9 @@ import { ChatIcon } from '@canopy/ui-shared/icons';
 import { SelectionActionPill } from '@canopy/ui-shared/components';
 
 interface TerminalSelectionMenuProps {
+  /** Pixel offset from the host container's top edge. */
   top: number;
+  /** Pixel offset from the host container's left edge. */
   left: number;
   onCopy: () => boolean | Promise<boolean>;
   onAddToChat?: () => void;

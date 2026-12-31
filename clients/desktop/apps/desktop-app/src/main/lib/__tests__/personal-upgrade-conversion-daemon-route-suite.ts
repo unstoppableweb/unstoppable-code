@@ -4,7 +4,6 @@ import {
   DAEMON_LEASE_REQUIRED_MESSAGE,
 } from '@canopy/core-runtime';
 import { CORE_WORKSPACE_PERSONAL_UPGRADE_CONVERSION_GRANTS } from '@canopy/protocol/canopy-core';
-import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 import {
   STORAGE_OWNERSHIP,
   type StorageOwnershipRow,
@@ -26,7 +25,6 @@ import {
 } from '../daemon-personal-upgrade-conversion-route';
 import { createPersonalUpgradeHostResponder } from '../../services/personal-upgrade-host-responder';
 import * as paths from '../paths';
-import * as windowSend from '../window-send';
 
 const OP_ID = '11111111-1111-4111-8111-111111111111';
 const ORG_ID = '33333333-3333-4333-8333-333333333333';
@@ -219,6 +217,7 @@ export function registerPersonalUpgradeConversionDaemonRouteSuite(): void {
         expect.any(AbortSignal),
       );
 
+      // Unadvertised operations return null.
       advertised.clear();
       expect(
         await getPersonalUpgradeStatusOnDaemon({
@@ -319,6 +318,7 @@ export function registerPersonalUpgradeConversionDaemonRouteSuite(): void {
         'connect_timeout',
       );
 
+      // Mismatched canonicalDataRoot fails closed without contacting daemon.
       jest
         .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
         .mockResolvedValue({
@@ -341,6 +341,7 @@ export function registerPersonalUpgradeConversionDaemonRouteSuite(): void {
       });
       expect(wrongRootGet).not.toHaveBeenCalled();
 
+      // Another-build daemon fails closed without issuing the instruction.
       jest
         .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
         .mockResolvedValue({
@@ -379,6 +380,7 @@ export function registerPersonalUpgradeConversionDaemonRouteSuite(): void {
       });
       expect(otherBuildInstruction).not.toHaveBeenCalled();
 
+      // Malformed wire result wraps into typed CanopyOperationError (not raw ZodError).
       jest
         .spyOn(daemonAccess, 'isAdmittedAnotherBuildDaemon')
         .mockReturnValue(false);
@@ -407,36 +409,6 @@ export function registerPersonalUpgradeConversionDaemonRouteSuite(): void {
       ).rejects.toMatchObject({
         payload: { kind: 'internal' },
       });
-    });
-
-    test('a daemon context switch sends the account notice to every window', async () => {
-      const send = jest
-        .spyOn(windowSend, 'sendToAllWindows')
-        .mockImplementation(() => undefined);
-      const replies: unknown[] = [];
-
-      await createPersonalUpgradeHostResponder().handle(
-        {
-          requestId: 'req-window-notice',
-          deadlineAtMs: Date.now() + 30_000,
-          method: 'notifyContextSwitched',
-          organizationId: ORG_ID,
-        },
-        (reply) => {
-          replies.push(reply);
-          return Promise.resolve({ ok: true });
-        },
-      );
-
-      expect(send.mock.calls).toEqual([
-        [
-          CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT,
-          { requestId: expect.any(String) as unknown },
-        ],
-      ]);
-      expect(replies).toEqual([
-        { requestId: 'req-window-notice', kind: 'notified' },
-      ]);
     });
 
     test('peer host responder enforces account/policy authorization fences and forwards member-created checkpoints', async () => {
@@ -523,6 +495,7 @@ export function registerPersonalUpgradeConversionDaemonRouteSuite(): void {
         },
       ]);
 
+      // Account mismatch fails closed before invoking materialization.
       replies.length = 0;
       await responder.handle(
         {

@@ -6,6 +6,11 @@ interface DetailBackButtonProps {
   onNavigateBack: () => void;
 }
 
+/**
+ * Small "back to previous detail" affordance rendered at the top of a detail
+ * modal body when the surface was opened from another detail (related-item
+ * navigation, CAN-2382).
+ */
 export function DetailBackButton({
   onNavigateBack,
 }: DetailBackButtonProps): JSX.Element {

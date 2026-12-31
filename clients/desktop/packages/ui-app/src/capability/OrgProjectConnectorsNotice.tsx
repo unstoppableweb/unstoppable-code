@@ -4,19 +4,27 @@ import { McpServerIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { Notice, NoticeButton } from '@canopy/ui-shared/components';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
+/** The tip id that keeps this notice's one-time dismissal. */
 const TIP_ID = 'org-project-connectors';
 
+/** A global connector that no longer loads in this project. */
 export interface OrgProjectConnector {
+  /** Stable identity: the connector's server and configuration. */
   readonly key: string;
+  /** The connector's name (`Slack`). */
   readonly connector: string;
+  /** The account, when the person holds several of the connector. */
   readonly account?: string;
 }
 
 export interface OrgProjectConnectorsNoticeProps {
+  /** The person's global connectors this organization project leaves out. */
   readonly connectors: readonly OrgProjectConnector[];
+  /** Adds one to this project's own defaults; rejects when it couldn't. */
   readonly onAdd: (key: string) => Promise<void>;
 }
 
+/** One connector's name; an account name is blocked from session replay. */
 function ConnectorName({
   connector,
 }: {
@@ -32,6 +40,7 @@ function ConnectorName({
   );
 }
 
+/** `Slack`, `Slack and Linear`, `Slack, Linear and GitHub`. */
 function ConnectorList({
   connectors,
 }: {
@@ -51,9 +60,15 @@ function ConnectorList({
 }
 
 export interface OrgProjectConnectorsNoticeViewProps extends OrgProjectConnectorsNoticeProps {
+  /** Hides the notice for good. */
   readonly onDismiss: () => void;
 }
 
+/**
+ * The notice's surface (CAN-6230): names the global connectors that no
+ * longer load in this organization project, with a button to add each back
+ * to the project. {@link OrgProjectConnectorsNotice} decides when it shows.
+ */
 export function OrgProjectConnectorsNoticeView({
   connectors,
   onAdd,
@@ -105,6 +120,13 @@ export function OrgProjectConnectorsNoticeView({
   );
 }
 
+/**
+ * The one-time notice that a person's "load everywhere" connectors stay out
+ * of organization projects (CAN-6230). Shown until the person dismisses it,
+ * on any project, through the shared onboarding-tip dismissals, so the
+ * desktop and a Portal tab agree. Renders nothing on a host that keeps no
+ * dismissals, or when nothing stopped loading.
+ */
 export function OrgProjectConnectorsNotice({
   connectors,
   onAdd,

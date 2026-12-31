@@ -25,9 +25,8 @@ import { applyWorkspaceManifestDecision } from './workspace-record-decision-port
 import { WORKSPACE_MANIFEST_STORAGE, withStorageAdmission } from './w5-storage';
 import { pipelineHookBindingsEnabled } from './workspace-source-record-policy';
 import { w5LifecycleReceiptCaller, type W5WireCall } from './w5-wire-call';
-import { mkdir, stat } from 'node:fs/promises';
+import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { getDefaultWorkspaceClaudeMd } from '@canopy/desktop-shared/constants/workspace-templates';
 import { restoreWorkspaceRootInstructions } from '@canopy/core-runtime/node/workspace/workspace-instructions';
 import {
   repairWorkspaceRoot,
@@ -66,7 +65,6 @@ import {
 } from './paths';
 import {
   getCanopyJsonPath,
-  getProjectConfigFileCandidates,
   readCanopyJson,
   writeCanopyJson,
   validateCanopyJson,
@@ -93,22 +91,15 @@ import {
   WorkspaceConfigUnreadableError,
 } from './workspace-persistence';
 import { resolveWorkspaceReferenceRepoPath } from './workspace-reference-repo';
-import { logMainProcessWarn } from './main-process-logging';
-import {
-  createWorkspaceRootShelf,
-  type DefaultInstructions,
-} from '@canopy/core-runtime/node/workspace/root-shelf';
+import { safeRemoveWorktree } from './safe-remove-worktree';
 
-const { recoverShelvedFiles, returnShelvedFiles, shelvePlainRoot } =
-  createWorkspaceRootShelf({
-    configFileNames: (root) =>
-      getProjectConfigFileCandidates(root).map((path) => basename(path)),
-    onKept: (files) =>
-      logMainProcessWarn(
-        '[project-root] Kept files that differ from the ones in the project root',
-        files,
-      ),
-  });
+const WORKSPACE_ROOT_RESTORE_SKIP = new Set<string>([
+  '.git',
+  '.gitignore',
+  'AGENTS.md',
+  'canopy.json',
+  'CLAUDE.md',
+]);
 
 interface BuiltWorkspaceManifest {
   manifest: CanopyJsonFile;
@@ -116,16 +107,27 @@ interface BuiltWorkspaceManifest {
   warnings: WorkspaceSourceWarning[];
 }
 
+/** The caller of a source repository initialization (CAN-3819). */
 export type WorkspaceSourceRepoInitializeSource =
+  /** `workspace:init-git` from the project settings. */
   | 'workspace_settings'
+  /** A new multi-repo project, in its create commit (D2). */
   | 'workspace_create'
+  /** A temporary project being promoted to a regular one. */
   | 'temporary_promote';
 
+/** `core.workspace.sourceRepo.initialize`. */
 export interface WorkspaceSourceRepoInitializeRequest extends W5BoundaryOptions {
   workspaceId: string;
+  /** The repository folder name; the project name when omitted. */
   repoName?: string;
+  /**
+   * The project name, which the create and promote callers already hold.
+   * Project settings omit it and the project's index entry supplies it.
+   */
   workspaceName?: string;
   source: WorkspaceSourceRepoInitializeSource;
+  /** A registered wire call's receipt scope and admission (W7b-4). */
   wireCall?: W5WireCall;
 }
 
@@ -168,6 +170,13 @@ function refuseSourceRepo(
   return new WorkspaceSourceRepoRefusedError(reason, message);
 }
 
+/**
+ * Applies what the source repository took over to the configuration read in
+ * the write queue: each repository the manifest was built from becomes a
+ * manifest or local repository as the build decided, repositories added
+ * since are left as they are, workspace scripts move into `canopy.json` and
+ * hooks keep their local overlays.
+ */
 function recordSourceRepo(
   config: WorkspaceConfigFile,
   built: BuiltWorkspaceManifest,
@@ -184,6 +193,25 @@ function recordSourceRepo(
   );
 }
 
+/**
+ * The typed in-process `core.workspace.sourceRepo.initialize` boundary
+ * (CAN-3819): creates and commits a multi-repo project's source repository
+ * under the managed repos directory, from the project settings
+ * (`workspace:init-git`), a new multi-repo project and a temporary project's
+ * promotion.
+ *
+ * A missing project and, from the settings, a temporary project are refused
+ * before anything is created, as is a project that already has a source
+ * repository. The source repository path, the repositories the manifest took
+ * over and the moved scripts are recorded on the configuration read inside
+ * its write queue, so a repository or setting changed while the repository
+ * was being committed is kept. A source repository recorded in the meantime
+ * is refused and the new repository folder is left in place; nothing is
+ * deleted. Standalone keyed attempts reserve before Git, keep recovery state
+ * after uncertain effects, and save their historical result only after root
+ * worktree repair. Parent composition retains its own binding and receipt.
+ * The operation stays unregistered.
+ */
 export async function initializeWorkspaceSourceRepo(
   request: WorkspaceSourceRepoInitializeRequest,
   transition?: { commit: W5CommitOptions; beforeEffects?: () => void },
@@ -321,6 +349,7 @@ async function initializeWorkspaceSourceRepoAdmitted(
   };
 }
 
+/** Provisions source control before a new workspace enters its W5 write scope. */
 export async function prepareNewWorkspaceSourceRepo(
   workspaceId: string,
   workspaceName: string,
@@ -356,6 +385,7 @@ async function prepareWorkspaceSourceRepo(
       preferredName,
     ));
 
+  // Validate and prepare the portable manifest before creating a repository.
   const built = await buildWorkspaceManifest(localConfig);
 
   await mkdir(sourceRepoPath, {
@@ -386,6 +416,8 @@ export async function repairExistingWorkspaceRootWorktrees(
   workspaceId: string,
   options?: { persistRemovalCleanup: false },
 ): Promise<void> {
+  // Startup project loading can overlap automatic archival. Re-read targets
+  // only after acquiring the same operation lock used by capture and deletion.
   const { withArchivedWorkspaceOperationLock } =
     await import('./archived-containers');
   return withArchivedWorkspaceOperationLock(workspaceId, () =>
@@ -412,35 +444,25 @@ async function repairExistingWorkspaceRootWorktreesWithoutOperationLock(
     ? await readWorkspaceWorktrees(workspaceId, options)
     : await readWorkspaceWorktrees(workspaceId);
   const failures: string[] = [];
-  const defaultInstructions = async (): Promise<string> =>
-    getDefaultWorkspaceClaudeMd(
-      (await readWorkspaceIndexEntry(workspaceId))?.name ?? workspaceId,
-    );
 
   for (const worktree of worktrees) {
     const worktreeRoot = getWorkspaceWorktreeRootRepoDir(
       workspaceId,
       worktree.uuid,
     );
+    if (!(await pathExists(worktreeRoot))) {
+      continue;
+    }
 
     try {
-      await recoverShelvedFiles(worktreeRoot, defaultInstructions);
-      if (!(await pathExists(worktreeRoot))) {
-        continue;
-      }
       await repairExistingWorkspaceRootWorktree(
         workspaceId,
         worktree.uuid,
         worktree.branchName.trim() || worktreeNameOf(worktree),
         referenceRepoPath,
-        defaultInstructions,
       );
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      logMainProcessWarn('[project-root] Could not repair a project root', {
-        root: worktreeRoot,
-        detail,
-      });
       failures.push(`${worktreeNameOf(worktree)}: ${detail}`);
     }
   }
@@ -452,6 +474,8 @@ async function repairExistingWorkspaceRootWorktreesWithoutOperationLock(
   }
 }
 
+// The desktop's root-file reads and writes, for core-runtime's validation
+// and repair (CAN-10303), which the daemon binds over its own ports.
 const electronRootReadPorts: WorkspaceRootReadPorts = {
   gitignoreContainsReposEntry: (root) => gitignoreContainsReposEntry(root),
   gitignoreExists: (root) => pathExists(join(root, '.gitignore')),
@@ -616,44 +640,136 @@ async function repairExistingWorkspaceRootWorktree(
   worktreeId: string,
   branchName: string,
   referenceRepoPath: string,
-  defaultInstructions: DefaultInstructions,
 ): Promise<void> {
   const worktreeRoot = getWorkspaceWorktreeRootRepoDir(workspaceId, worktreeId);
 
-  if (!(await isGitRepo(worktreeRoot))) {
-    await shelvePlainRoot(worktreeRoot);
-    try {
-      await createWorktree(referenceRepoPath, worktreeRoot, branchName);
-    } catch (error) {
-      await returnShelvedFiles(worktreeRoot, defaultInstructions).catch(
-        (returnError: unknown) =>
-          logMainProcessWarn(
-            '[project-root] Could not move files back to a project root',
-            returnError,
-          ),
-      );
-      throw error instanceof Error ? error : new Error(String(error));
+  if (await isGitRepo(worktreeRoot)) {
+    const existingIssues = await validateWorkspaceRootWorktree(
+      workspaceId,
+      worktreeId,
+    );
+    if (!existingIssues.some((issue) => issue.blocking)) {
+      return;
     }
-    await returnShelvedFiles(worktreeRoot, defaultInstructions);
-  }
 
-  const existingIssues = await validateWorkspaceRootWorktree(
-    workspaceId,
-    worktreeId,
-  );
-  if (!existingIssues.some((issue) => issue.blocking)) {
+    const issues = await repairWorkspaceRootWorktree(
+      workspaceId,
+      worktreeId,
+      true,
+    );
+    const blockingIssues = issues.filter((issue) => issue.blocking);
+    if (blockingIssues.length > 0) {
+      throw new Error(formatRepairIssues(blockingIssues));
+    }
     return;
   }
 
-  const issues = await repairWorkspaceRootWorktree(
-    workspaceId,
-    worktreeId,
-    true,
-  );
-  const blockingIssues = issues.filter((issue) => issue.blocking);
-  if (blockingIssues.length > 0) {
-    throw new Error(formatRepairIssues(blockingIssues));
+  const shelvedDir = await shelveWorkspaceRootEntries(worktreeRoot);
+  try {
+    await createWorktree(referenceRepoPath, worktreeRoot, branchName);
+    await restoreShelvedWorkspaceRootEntries(worktreeRoot, shelvedDir);
+    const existingIssues = await validateWorkspaceRootWorktree(
+      workspaceId,
+      worktreeId,
+    );
+    const issues = existingIssues.some((issue) => issue.blocking)
+      ? await repairWorkspaceRootWorktree(workspaceId, worktreeId, true)
+      : existingIssues;
+    const blockingIssues = issues.filter((issue) => issue.blocking);
+    if (blockingIssues.length > 0) {
+      throw new Error(formatRepairIssues(blockingIssues));
+    }
+  } catch (error) {
+    await rollbackShelvedWorkspaceRootEntries(
+      referenceRepoPath,
+      worktreeRoot,
+      shelvedDir,
+    );
+    throw error instanceof Error ? error : new Error(String(error));
   }
+}
+
+async function shelveWorkspaceRootEntries(
+  worktreeRoot: string,
+): Promise<string | null> {
+  if (!(await pathExists(worktreeRoot))) {
+    return null;
+  }
+
+  const entries = await readdir(worktreeRoot, { withFileTypes: true });
+  if (entries.length === 0) {
+    await rm(worktreeRoot, { recursive: true, force: true });
+    return null;
+  }
+
+  // A sibling of the checkout, named after it.
+  const shelvedDir = join(
+    dirname(worktreeRoot),
+    `.${basename(worktreeRoot)}-root-repair`,
+  );
+  await rm(shelvedDir, { recursive: true, force: true });
+  await mkdir(shelvedDir, { recursive: true });
+
+  for (const entry of entries) {
+    await rename(join(worktreeRoot, entry.name), join(shelvedDir, entry.name));
+  }
+
+  await rm(worktreeRoot, { recursive: true, force: true });
+  return shelvedDir;
+}
+
+async function restoreShelvedWorkspaceRootEntries(
+  worktreeRoot: string,
+  shelvedDir: string | null,
+): Promise<void> {
+  if (!shelvedDir || !(await pathExists(shelvedDir))) {
+    return;
+  }
+
+  const entries = await readdir(shelvedDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (WORKSPACE_ROOT_RESTORE_SKIP.has(entry.name)) {
+      continue;
+    }
+
+    const targetPath = join(worktreeRoot, entry.name);
+    if (await pathExists(targetPath)) {
+      continue;
+    }
+
+    await rename(join(shelvedDir, entry.name), targetPath);
+  }
+
+  await rm(shelvedDir, { recursive: true, force: true });
+}
+
+async function rollbackShelvedWorkspaceRootEntries(
+  referenceRepoPath: string,
+  worktreeRoot: string,
+  shelvedDir: string | null,
+): Promise<void> {
+  if (await pathExists(worktreeRoot)) {
+    try {
+      await safeRemoveWorktree(
+        referenceRepoPath,
+        worktreeRoot,
+        'workspace-source-control safeRemoveWorktree',
+      );
+    } catch {
+      await rm(worktreeRoot, { recursive: true, force: true });
+    }
+  }
+
+  if (!shelvedDir || !(await pathExists(shelvedDir))) {
+    return;
+  }
+
+  await mkdir(worktreeRoot, { recursive: true });
+  const entries = await readdir(shelvedDir, { withFileTypes: true });
+  for (const entry of entries) {
+    await rename(join(shelvedDir, entry.name), join(worktreeRoot, entry.name));
+  }
+  await rm(shelvedDir, { recursive: true, force: true });
 }
 
 function filterManifestScripts(

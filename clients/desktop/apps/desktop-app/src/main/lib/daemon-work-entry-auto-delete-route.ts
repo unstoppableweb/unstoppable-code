@@ -7,18 +7,13 @@ import {
 } from '@canopy/core-runtime';
 import {
   CORE_WORK_ENTRY_AUTO_DELETE_ERROR_CODES,
-  CORE_WORK_ENTRY_AUTO_DELETE_EXPECTED_MARK_REVISION,
   CORE_WORK_ENTRY_AUTO_DELETE_GRANTS,
   type CORE_WORK_ENTRY_AUTO_DELETE_INSTRUCTION_DEFINITIONS,
   type CORE_WORK_ENTRY_AUTO_DELETE_QUERY_DEFINITIONS,
   WorkEntryAutoDeleteArmSchema,
-  type CoreWorkEntryAutoDeleteArchiveOnMergeArmParams,
-  type CoreWorkEntryAutoDeleteArchiveOnMergeArmResult,
-  type CoreWorkEntryAutoDeleteArchiveOnMergeListArmedResult,
   type CoreWorkEntryAutoDeleteArchiveOnMergeRecords,
   type CoreWorkEntryAutoDeleteArm,
   type CoreWorkEntryAutoDeleteDisarmResult,
-  type CoreWorkEntryAutoDeleteExpectedMark,
   type CoreWorkEntryAutoDeleteRecordMergeAndArmParams,
   type CoreWorkEntryAutoDeleteRecordMergeAndArmResult,
   type CoreWorkEntryAutoDeleteResolveBranchParams,
@@ -41,6 +36,24 @@ import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-hos
 import { getDaemonOwnerSession } from '../canopy-runtime/electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/*
+ * Electron main's route for work entry auto-delete arm and archive-on-merge
+ * persistence on core-daemon (CAN-9905):
+ * - `core.workEntry.autoDelete.list`
+ * - `core.workEntry.autoDelete.set`
+ * - `core.workEntry.autoDelete.disarm`
+ * - `core.workEntry.autoDelete.resolveBranch`
+ * - `core.workEntry.autoDelete.cancel`
+ * - `core.workEntry.autoDelete.archiveOnMerge.get`
+ * - `core.workEntry.autoDelete.archiveOnMerge.set`
+ * - `core.workEntry.autoDelete.recordMergeAndArm`
+ *
+ * core-daemon is the sole writer of `work-entry-auto-delete.json` and
+ * `archive-on-merge.json` on every desktop platform. Calls fail closed when
+ * the daemon is unavailable, unoffered, or bound to another data root; main
+ * keeps no in-process file writer.
+ */
+
 const LIST = 'core.workEntry.autoDelete.list' as const;
 const SET = 'core.workEntry.autoDelete.set' as const;
 const DISARM = 'core.workEntry.autoDelete.disarm' as const;
@@ -52,9 +65,6 @@ const ARCHIVE_ON_MERGE_SET =
   'core.workEntry.autoDelete.archiveOnMerge.set' as const;
 const RECORD_MERGE_AND_ARM =
   'core.workEntry.autoDelete.recordMergeAndArm' as const;
-const ARM_ON_MERGE = 'core.workEntry.autoDelete.archiveOnMerge.arm' as const;
-const LIST_ARMED_ON_MERGE =
-  'core.workEntry.autoDelete.archiveOnMerge.listArmed' as const;
 
 type WorkEntryAutoDeleteOperation =
   | typeof LIST
@@ -71,6 +81,7 @@ type CancellableMutationOperation =
   | typeof DISARM
   | typeof RESOLVE_BRANCH;
 
+/** Every desktop platform routes; Windows main is its daemon's proven peer. */
 export const DAEMON_WORK_ENTRY_AUTO_DELETE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -134,6 +145,10 @@ type WorkEntryAutoDeleteRouteClient = Pick<
 >;
 
 function isWireCancelledError(error: unknown): boolean {
+  // Only a daemon-confirmed pre-rename cancellation carries the dedicated
+  // `cancelledBeforeCommit` code. Local connection teardown produces an
+  // uncoded `cancelled` / `outcomeUnknown` error and must never be translated
+  // into `AbortError`, because the rename may already have committed.
   return (
     (error instanceof CanopyClientError ||
       error instanceof CanopyOperationError) &&
@@ -248,6 +263,16 @@ async function runOnSessions<T, C extends WorkEntryAutoDeleteRouteClient>(
   }
 }
 
+/**
+ * Runs a mutating auto-delete instruction with wire-level cancellation.
+ *
+ * When `callerSignal` aborts after the RPC has been dispatched, this sends
+ * `core.workEntry.autoDelete.cancel` for the request's `requestId` and waits
+ * for the daemon's real outcome instead of abandoning early. Only when the
+ * daemon confirms cancellation before rename does the call reject with
+ * `AbortError`; if the rename had already committed, the committed result is
+ * returned rather than hiding a persisted arm behind a local abort.
+ */
 async function runCancellableMutation<
   T,
   C extends WorkEntryAutoDeleteRouteClient,
@@ -321,13 +346,6 @@ async function runCancellableMutation<
   }
 }
 
-interface ExpectedMarkRequest {
-  readonly workspaceId: string;
-  readonly targetId: string;
-  readonly expected: CoreWorkEntryAutoDeleteExpectedMark;
-  readonly arm?: CoreWorkEntryAutoDeleteArm;
-}
-
 export interface DaemonWorkEntryAutoDeleteSender {
   list(
     workspaceId: string,
@@ -335,6 +353,11 @@ export interface DaemonWorkEntryAutoDeleteSender {
       readonly checkBotStorage?: boolean;
       readonly signal?: AbortSignal;
     },
+  ): Promise<CoreWorkEntryAutoDeleteArm[]>;
+  replaceWorkspace(
+    workspaceId: string,
+    arms: readonly CoreWorkEntryAutoDeleteArm[],
+    signal?: AbortSignal,
   ): Promise<CoreWorkEntryAutoDeleteArm[]>;
   upsert(
     workspaceId: string,
@@ -347,10 +370,6 @@ export interface DaemonWorkEntryAutoDeleteSender {
     targetId: string,
     signal?: AbortSignal,
   ): Promise<CoreWorkEntryAutoDeleteDisarmResult>;
-  replaceExpected?(
-    request: ExpectedMarkRequest,
-    signal?: AbortSignal,
-  ): Promise<{ readonly storedMarkDiffers?: true }>;
   resolveBranch(
     request: CoreWorkEntryAutoDeleteResolveBranchParams,
     signal?: AbortSignal,
@@ -363,10 +382,141 @@ export interface DaemonWorkEntryAutoDeleteSender {
   recordMergeAndArm(
     request: CoreWorkEntryAutoDeleteRecordMergeAndArmParams,
   ): Promise<CoreWorkEntryAutoDeleteRecordMergeAndArmResult>;
-  armOnMerge?(
-    request: CoreWorkEntryAutoDeleteArchiveOnMergeArmParams,
-  ): Promise<CoreWorkEntryAutoDeleteArchiveOnMergeArmResult>;
-  listArmedOnMerge?(): Promise<CoreWorkEntryAutoDeleteArchiveOnMergeListArmedResult>;
+}
+
+export function workEntryAutoDeleteSender<
+  C extends WorkEntryAutoDeleteRouteClient = ElectronDaemonClient,
+>(host: RouteHostOptions<C>): DaemonWorkEntryAutoDeleteSender {
+  const sessions = createRouteSessions(host);
+  return {
+    list: async (workspaceId, opts) =>
+      (
+        await runOnSessions(
+          sessions,
+          host,
+          LIST,
+          opts?.signal,
+          (session, options) =>
+            session.query(
+              LIST,
+              {
+                workspaceId,
+                ...(opts?.checkBotStorage ? { checkBotStorage: true } : {}),
+              },
+              options,
+            ),
+        )
+      ).arms,
+    replaceWorkspace: async (workspaceId, arms, signal) =>
+      (
+        await runCancellableMutation(
+          sessions,
+          host,
+          SET,
+          signal,
+          (session, options, requestId) =>
+            session.instruction(
+              SET,
+              {
+                mode: 'replace-workspace',
+                workspaceId,
+                arms: [...arms],
+                ...(requestId !== undefined ? { requestId } : {}),
+              },
+              options,
+            ),
+        )
+      ).arms,
+    upsert: async (workspaceId, targetId, arm, signal) =>
+      (
+        await runCancellableMutation(
+          sessions,
+          host,
+          SET,
+          signal,
+          (session, options, requestId) =>
+            session.instruction(
+              SET,
+              {
+                mode: 'upsert',
+                workspaceId,
+                targetId,
+                arm,
+                ...(requestId !== undefined ? { requestId } : {}),
+              },
+              options,
+            ),
+        )
+      ).arms,
+    disarm: (workspaceId, targetId, signal) =>
+      runCancellableMutation(
+        sessions,
+        host,
+        DISARM,
+        signal,
+        (session, options, requestId) =>
+          session.instruction(
+            DISARM,
+            {
+              workspaceId,
+              targetId,
+              ...(requestId !== undefined ? { requestId } : {}),
+            },
+            options,
+          ),
+      ),
+    resolveBranch: (request, signal) =>
+      runCancellableMutation(
+        sessions,
+        host,
+        RESOLVE_BRANCH,
+        signal,
+        (session, options, requestId) =>
+          session.instruction(
+            RESOLVE_BRANCH,
+            {
+              ...request,
+              ...(requestId !== undefined ? { requestId } : {}),
+            },
+            options,
+          ),
+      ),
+    getArchiveOnMerge: async () =>
+      (
+        await runOnSessions(
+          sessions,
+          host,
+          ARCHIVE_ON_MERGE_GET,
+          undefined,
+          (session, options) =>
+            session.query(ARCHIVE_ON_MERGE_GET, {}, options),
+        )
+      ).records,
+    setArchiveOnMerge: async (since, handled) =>
+      (
+        await runOnSessions(
+          sessions,
+          host,
+          ARCHIVE_ON_MERGE_SET,
+          undefined,
+          (session, options) =>
+            session.instruction(
+              ARCHIVE_ON_MERGE_SET,
+              { since, handled: [...handled] },
+              options,
+            ),
+        )
+      ).records,
+    recordMergeAndArm: (request) =>
+      runOnSessions(
+        sessions,
+        host,
+        RECORD_MERGE_AND_ARM,
+        undefined,
+        (session, options) =>
+          session.instruction(RECORD_MERGE_AND_ARM, request, options),
+      ),
+  };
 }
 
 const productionHost: RouteHostOptions = {
@@ -392,12 +542,11 @@ const defaultSessions = (): ElectronDaemonRouteSessions<ElectronDaemonClient> =>
 
 let testSender: DaemonWorkEntryAutoDeleteSender | undefined;
 
+/** Tests only: replaces the daemon sender, or undefined to restore production's. */
 export function setDaemonWorkEntryAutoDeleteSenderForTests(
   next: DaemonWorkEntryAutoDeleteSender | undefined,
-): DaemonWorkEntryAutoDeleteSender | undefined {
-  const previous = testSender;
+): void {
   testSender = next;
-  return previous;
 }
 
 export async function listWorkEntryAutoDeleteArmsInDaemon(
@@ -420,6 +569,35 @@ export async function listWorkEntryAutoDeleteArmsInDaemon(
           {
             workspaceId,
             ...(options?.checkBotStorage ? { checkBotStorage: true } : {}),
+          },
+          callOptions,
+        ),
+    )
+  ).arms;
+}
+
+export async function setWorkEntryAutoDeleteArmsInDaemon(
+  workspaceId: string,
+  arms: readonly WorkEntryAutoDeleteArm[],
+  signal?: AbortSignal,
+): Promise<WorkEntryAutoDeleteArm[]> {
+  const wireArms = arms.map(toWireArm);
+  if (testSender)
+    return testSender.replaceWorkspace(workspaceId, wireArms, signal);
+  return (
+    await runCancellableMutation(
+      defaultSessions(),
+      productionHost,
+      SET,
+      signal,
+      (session, callOptions, requestId) =>
+        session.instruction(
+          SET,
+          {
+            mode: 'replace-workspace',
+            workspaceId,
+            arms: wireArms,
+            ...(requestId !== undefined ? { requestId } : {}),
           },
           callOptions,
         ),
@@ -482,53 +660,6 @@ export async function disarmWorkEntryAutoDeleteArmInDaemon(
   );
 }
 
-export async function replaceExpectedArmInDaemon(
-  workspaceId: string,
-  targetId: string,
-  arm: WorkEntryAutoDeleteArm | undefined,
-  { armedAt, mergedHead }: WorkEntryAutoDeleteArm,
-  signal?: AbortSignal,
-): Promise<{ readonly storedMarkDiffers?: true } | null> {
-  const target = {
-    workspaceId,
-    targetId,
-    expected: { armedAt, ...(mergedHead !== undefined && { mergedHead }) },
-  };
-  const wireArm = arm && toWireArm(arm);
-  if (testSender)
-    return (
-      (await testSender.replaceExpected?.(
-        { ...target, ...(wireArm && { arm: wireArm }) },
-        signal,
-      )) ?? null
-    );
-  const operation = wireArm ? SET : DISARM;
-  return runCancellableMutation(
-    defaultSessions(),
-    productionHost,
-    operation,
-    signal,
-    async (session, callOptions, requestId) => {
-      if (
-        (session.manifest.schemaRevisions?.get(operation) ?? 1) <
-        CORE_WORK_ENTRY_AUTO_DELETE_EXPECTED_MARK_REVISION
-      )
-        return null;
-      const request = {
-        ...target,
-        ...(requestId !== undefined && { requestId }),
-      };
-      return wireArm
-        ? session.instruction(
-            SET,
-            { ...request, mode: 'upsert', arm: wireArm },
-            callOptions,
-          )
-        : session.instruction(DISARM, request, callOptions);
-    },
-  );
-}
-
 export async function resolveWorkEntryAutoDeleteBranchInDaemon(
   request: CoreWorkEntryAutoDeleteResolveBranchParams,
   signal?: AbortSignal,
@@ -586,6 +717,11 @@ export async function writeArchiveOnMergeInDaemon(
   ).records;
 }
 
+/**
+ * Records one "Archive on merge" decision and, with `arm`, its arm in one
+ * daemon mutation. Idempotent by `mergeKey`: after a lost reply, repeat the
+ * same request rather than reading state back.
+ */
 export async function recordMergeAndArmInDaemon(
   request: Omit<CoreWorkEntryAutoDeleteRecordMergeAndArmParams, 'arm'> & {
     readonly arm?: WorkEntryAutoDeleteArm;
@@ -605,37 +741,5 @@ export async function recordMergeAndArmInDaemon(
     undefined,
     (session, callOptions) =>
       session.instruction(RECORD_MERGE_AND_ARM, wire, callOptions),
-  );
-}
-
-export async function armArchiveOnMergeInDaemon(
-  request: CoreWorkEntryAutoDeleteArchiveOnMergeArmParams,
-): Promise<CoreWorkEntryAutoDeleteArchiveOnMergeArmResult | null> {
-  if (testSender) return (await testSender.armOnMerge?.(request)) ?? null;
-  return runOnSessions(
-    defaultSessions(),
-    productionHost,
-    RECORD_MERGE_AND_ARM,
-    undefined,
-    async (session, callOptions) =>
-      session.manifest.has('operations', ARM_ON_MERGE)
-        ? await session.instruction(ARM_ON_MERGE, request, callOptions)
-        : null,
-  );
-}
-
-export async function listArmedOnMergeInDaemon(): Promise<
-  CoreWorkEntryAutoDeleteArchiveOnMergeListArmedResult['armed']
-> {
-  if (testSender) return (await testSender.listArmedOnMerge?.())?.armed ?? [];
-  return runOnSessions(
-    defaultSessions(),
-    productionHost,
-    LIST,
-    undefined,
-    async (session, callOptions) =>
-      session.manifest.has('operations', LIST_ARMED_ON_MERGE)
-        ? (await session.query(LIST_ARMED_ON_MERGE, {}, callOptions)).armed
-        : [],
   );
 }

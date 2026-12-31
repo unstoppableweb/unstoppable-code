@@ -18,6 +18,7 @@ export type WorkerGitRepositoryCreationDispatcher = Pick<
   DesktopCanopyDispatcher,
   'instruction'
 >;
+/** An IPC projection's dispatcher and resolved caller; main's own callers omit it. */
 export interface RepositoryCreationRoute {
   dispatcher: WorkerGitRepositoryCreationDispatcher;
   caller: CanopyCallerDescriptor;
@@ -43,6 +44,10 @@ async function dispatch(
       dispatcher.instruction(staged.operation, { bindingId }, { caller }),
     );
   } catch (error) {
+    // Callers keep the projection's rebuilt error: the daemon's fixed
+    // per-class message (details.gitFailure) with Git's exit code, or the
+    // invalid-remote-default-branch refusal and its cleanupError. No Git
+    // stderr reaches it.
     if (
       error instanceof CanopyOperationError &&
       (error.runtimeCause instanceof Error ||

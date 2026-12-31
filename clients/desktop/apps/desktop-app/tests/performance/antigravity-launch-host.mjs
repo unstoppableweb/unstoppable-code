@@ -1,3 +1,8 @@
+// Forked host for `antigravity-launch-run.mjs`, bundled at run time against one
+// checkout. `./antigravity-launch-runtime.mjs` is replaced with that checkout's
+// Antigravity runtime, so the same host bytes measure the baseline and the
+// candidate. One process measures one sample, so every first launch starts
+// with an empty verdict cache. Commands arrive over IPC.
 import {
   assertAntigravityExecutableUnchanged,
   openAntigravityRuntime,
@@ -7,9 +12,15 @@ import {
 
 const owner = { kind: 'discovery', id: 'antigravity-launch-perf' };
 
+/**
+ * Aborted when the driver stops this host: an open in progress stops its CLI,
+ * and an open runtime is closed, so no CLI outlives its sample.
+ */
 const stopping = new AbortController();
+/** Each open runtime with its one close, shared by the sample and SIGTERM. */
 const openRuntimes = new Map();
 const opening = new Set();
+/** Inside the driver's 5 s before it kills this host. */
 const STOP_WAIT_MS = 4_000;
 
 function closeOnce(runtime) {
@@ -24,6 +35,9 @@ function closeOnce(runtime) {
 process.once('SIGTERM', () => {
   stopping.abort();
   const timer = setTimeout(() => process.exit(0), STOP_WAIT_MS);
+  // An open in progress settles once its abort has stopped its CLI. A
+  // runtime it returned is registered before it settles, so the second
+  // sweep closes it too. Ends within the wait either way.
   void Promise.allSettled([...opening])
     .then(() =>
       Promise.allSettled(
@@ -36,6 +50,7 @@ process.once('SIGTERM', () => {
     });
 });
 
+/** Tracks an open and registers its runtime before the open settles. */
 function track(promise) {
   const registered = promise.then((runtime) => {
     if (!openRuntimes.has(runtime)) openRuntimes.set(runtime, undefined);
@@ -54,7 +69,9 @@ async function timed(work) {
   return { ms: performance.now() - started, value };
 }
 
+/** Opens the runtime through ACP initialization, as every surface does. */
 async function openAndClose({ executable, cwd, profile }) {
+  // Once the driver stops this host, no new CLI starts.
   stopping.signal.throwIfAborted();
   process.env.ANTIGRAVITY_EXECUTABLE = executable;
   const opened = await timed(() =>
@@ -86,10 +103,16 @@ async function openAndClose({ executable, cwd, profile }) {
 }
 
 const commands = {
+  /** Refuses an executable that this checkout's launch check would refuse. */
   async qualify({ executable }) {
     await verifyAntigravityExecutable(executable);
     return true;
   },
+  /**
+   * `launch` and `probe` are distinct APFS clones of the same release, so each
+   * is a new file identity to this process. `launch` is opened twice: cold,
+   * then with its verdict cached. `probe` isolates the launch check itself.
+   */
   async sample({ launch, probe, cwd, profile, cachedSamples }) {
     const cold = await openAndClose({ executable: launch, cwd, profile });
     const warm = await openAndClose({ executable: launch, cwd, profile });

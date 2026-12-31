@@ -4,6 +4,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { useProjectsStore } from '@/stores/projectsStore';
 
+/** Read the checkout after Git has answered, including after a partial failure. */
 export async function refreshCheckoutBranches(
   request: ListBranchesRequest,
 ): Promise<ListBranchesResponse & { branchName: string }> {
@@ -17,9 +18,6 @@ export async function refreshCheckoutBranches(
     branchName,
     request.repoId,
   );
-  void projects.refreshWorktreeDiffStatsFromRemote(
-    request.projectId,
-    request.worktreeId,
-  );
+  void projects.refreshDiffStats();
   return { ...response, branchName };
 }

@@ -10,6 +10,24 @@ import {
 } from '../installed-items';
 
 export const PIPELINE_PACKAGE_VERSION = 1 as const;
+/**
+ * Lowest desktop build that can read every field this repo can publish.
+ *
+ * The wire format stays at {@link PIPELINE_PACKAGE_VERSION} 1 forever — the
+ * manifest validator rejects any other value, so a bump would strand every
+ * package already uploaded. Additive fields are negotiated through this
+ * separate client version instead: a publisher's manifest declares the oldest
+ * client that understands it (`requiredCapabilityPackageClientVersion`), and
+ * an older desktop is served the projection it does understand.
+ *
+ * 1 — resources, step bindings, environment requirements.
+ * 2 — publisher notes.
+ * 3 — whole-share (subject) bindings.
+ * 4 — packaged project actions and child pipelines.
+ * 5 — portable pipeline, automation, Agent and hook definition resources;
+ *     original installed-item refs for enforcing Disabled on pinned resources.
+ * 6 — automation pipelines and pipeline file assets.
+ */
 export const PIPELINE_PACKAGE_CLIENT_VERSION = 6 as const;
 export const PIPELINE_PACKAGE_VERSION_HEADER = 'X-Pipeline-Package-Version';
 
@@ -17,11 +35,20 @@ export const PIPELINE_PACKAGE_MAX_FILES = 1_024;
 export const PIPELINE_PACKAGE_MAX_FILE_BYTES = 4 * 1024 * 1024;
 export const PIPELINE_PACKAGE_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 export const PIPELINE_PACKAGE_MAX_MANIFEST_BYTES = 8 * 1024 * 1024;
+/**
+ * Most "not a command" dismissals one share scope keeps. The desktop store
+ * rejects a larger set, so the share dialog never queues more than this.
+ */
 export const PIPELINE_PACKAGE_MAX_INVOCATION_DISMISSALS = 50;
 
 const DISMISSIBLE_INVOCATION_TOKEN =
   /^[/$][A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*$/;
 
+/**
+ * Whether the desktop dismissal store accepts this token. The analyzer can
+ * report tokens it would reject (a bare `/`), and one such token in a set
+ * fails the whole save, so the dialog only offers dismissal for these.
+ */
 export function isDismissibleInvocationToken(token: string): boolean {
   return token.length <= 128 && DISMISSIBLE_INVOCATION_TOKEN.test(token);
 }
@@ -43,6 +70,11 @@ export interface PipelinePackageFileEntry {
 
 export interface PipelinePackageTree {
   provider: 'claude' | 'codex';
+  /**
+   * `automation_pipeline` trees carry one `pipeline.yaml` entry and belong only
+   * to `automation_pipeline` resources; `pipeline_asset` trees belong only to
+   * `file_asset` resources.
+   */
   runtimeKind:
     | 'plugin_fragment'
     | 'standalone_skill'
@@ -52,6 +84,7 @@ export interface PipelinePackageTree {
   entries: PipelinePackageFileEntry[];
 }
 
+/** Definition documents are provider-neutral payloads in one existing read tree. */
 export const CAPABILITY_PACKAGE_DEFINITION_KINDS = [
   'pipeline_definition',
   'automation_definition',
@@ -60,6 +93,7 @@ export const CAPABILITY_PACKAGE_DEFINITION_KINDS = [
 ] as const;
 
 export interface PipelinePackageResource {
+  /** Original selection identity, retained so pinning cannot bypass Disabled. */
   installedItemRef?: Extract<InstalledItemRef, { kind: 'plugin' | 'skill' }>;
   id: string;
   kind:
@@ -81,10 +115,19 @@ export interface PipelinePackageResource {
   invocationKeys: string[];
   dependencyResourceIds: string[];
   trees: PipelinePackageTree[];
+  /**
+   * Portable key of the pipeline this resource is or belongs to. Required on
+   * `automation_pipeline` (unique per manifest) and `file_asset` (names an
+   * `automation_pipeline` resource in the same manifest); absent otherwise.
+   */
   pipelineKey?: string;
+  /** Hash of the packaged pipeline YAML. Required on `automation_pipeline`. */
   pipelineContentHash?: string;
+  /** Asset id declared by the pipeline. Required on `file_asset`. */
   assetId?: string;
+  /** How install writes the asset. Required on `file_asset`. */
   installMode?: PipelineAssetInstallMode;
+  /** Whether the pipeline needs the asset to run. Required on `file_asset`. */
   required?: boolean;
 }
 
@@ -96,6 +139,14 @@ export interface PipelinePackageStepBinding {
   resourceIds: string[];
 }
 
+/**
+ * Binds resources to the share as a whole.
+ *
+ * Pipelines bind per step because a step is the unit that runs. Every other
+ * shareable subject — a skill, an Agent, a Collection, a Blueprint — has no
+ * steps, so it binds once to itself rather than inventing a synthetic step to
+ * hang resources from.
+ */
 export interface PipelinePackageSubjectBinding {
   target: 'subject';
   resourceIds: string[];
@@ -108,9 +159,17 @@ export type PipelinePackageBinding =
 export function isPipelinePackageSubjectBinding(
   binding: PipelinePackageBinding,
 ): binding is PipelinePackageSubjectBinding {
+  // `in` narrows without a cast, which the repo's strict rules require.
   return 'target' in binding && binding.target === 'subject';
 }
 
+/**
+ * The files in a resource that run as programs, each listed once. A resource
+ * carries one tree per provider with the same relative paths, so a path is
+ * deduplicated across trees. Share and install surfaces name these on their
+ * own line rather than folding them into a file count, because whether to
+ * accept code that runs is the recipient's call.
+ */
 export function listCapabilityPackageExecutablePaths(
   resource: Pick<PipelinePackageResource, 'trees'>,
 ): string[] {
@@ -151,6 +210,20 @@ function providerTwinKey(resource: ProviderTwinCandidate): string | null {
   ].join('\0');
 }
 
+/**
+ * Group the resources a reader should show as one item.
+ *
+ * The analyzer keys resources by provider, so a skill packaged for both Claude
+ * and Codex arrives as two resources over the same folder, differing only in
+ * provider and invocation name (the Codex one is often generated, like
+ * `$builtin-app-plugin:<name>`). Listing both tells a publisher or recipient
+ * that the skill travels twice. Two standalone skills are twins when they
+ * share a kind, source, and root folder name and come from different
+ * providers. Each group lists its Claude resource first, so its invocation
+ * name is the one shown; groups keep the order of their first member.
+ *
+ * Display only: the manifest, its bindings, and its digest are unchanged.
+ */
 export function groupCapabilityPackageProviderTwins<
   T extends ProviderTwinCandidate,
 >(resources: readonly T[]): T[][] {
@@ -184,6 +257,12 @@ export function groupCapabilityPackageProviderTwins<
   );
 }
 
+/**
+ * Files and bytes across `resources`, counting a file once when several
+ * provider copies carry the same path with the same content. This is the
+ * number a person means by "how many files arrive"; the manifest's own
+ * totals count every copy, which the format needs and a reader does not.
+ */
 export function countCapabilityPackageDistinctFiles(
   resources: ReadonlyArray<Pick<PipelinePackageResource, 'trees'>>,
 ): { files: number; bytes: number } {
@@ -198,6 +277,8 @@ export function countCapabilityPackageDistinctFiles(
       }
     }
   }
+  // `Array.from`, not `for…of`: the web typecheck targets an ES level that
+  // cannot iterate a Map directly.
   const bytes = Array.from(seen.values()).reduce(
     (total, size) => total + size,
     0,
@@ -205,6 +286,12 @@ export function countCapabilityPackageDistinctFiles(
   return { files: seen.size, bytes };
 }
 
+/**
+ * Key a binding by what it binds to.
+ *
+ * A step binding's job id is required to be non-empty, so no step key can
+ * begin with NUL and the subject key can never collide with one.
+ */
 export const PIPELINE_PACKAGE_SUBJECT_BINDING_KEY = '\0subject';
 
 export function pipelinePackageBindingKey(
@@ -222,6 +309,7 @@ export function pipelinePackageStepBindingKey(
   return `${jobId}\0${stepId}`;
 }
 
+/** Inverse of {@link pipelinePackageBindingKey}, for key-grouped rebuilds. */
 export function pipelinePackageBindingFromKey(
   key: string,
   resourceIds: string[],
@@ -282,6 +370,11 @@ export interface PipelinePackageSummary {
     fileCount: number;
     totalBytes: number;
     affectedSteps: Array<{ jobId: string; stepId: string }>;
+    /**
+     * Files that run as programs, from
+     * {@link listCapabilityPackageExecutablePaths}. Absent when there are none,
+     * and on a summary from a server that predates the field.
+     */
     executableFiles?: string[];
   }>;
   environmentRequirements: PipelinePackageEnvironmentRequirement[];
@@ -296,9 +389,15 @@ export type PipelinePackageValidationResult =
 
 const PACKAGE_DIGEST_PATTERN = /^pp:v1:[A-Za-z0-9_-]{43}$/;
 const IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
+/** Pipeline YAML `assets[].id`: lower-case, starts with a letter, 32 max. */
 const PIPELINE_ASSET_ID_PATTERN = /^[a-z][a-z0-9_]{0,31}$/;
+/** The single entry of an `automation_pipeline` tree. */
 export const AUTOMATION_PIPELINE_TREE_ENTRY_PATH = 'pipeline.yaml';
 
+/**
+ * Portable key shape shared by package resource ids, `automation_pipeline`
+ * pipeline keys and shared automation `pipelineDependencies[].key`.
+ */
 export function isPipelinePackageIdentifier(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -357,6 +456,7 @@ export function detectPipelinePackageNativeExecutable(
     : null;
 }
 
+/** Executable package entries must be strict UTF-8 scripts with a shebang. */
 export function isPipelinePackageExecutableScript(bytes: Uint8Array): boolean {
   if (detectPipelinePackageNativeExecutable(bytes) !== null) return false;
   try {
@@ -371,8 +471,22 @@ function compareStrings(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
+/**
+ * Reserving the NUL prefix for the subject binding keeps the relative order of
+ * every step binding byte-for-byte identical to the pre-subject canonical
+ * form, which is what stops an already-published package's digest from moving.
+ */
 const bindingSortKey = pipelinePackageBindingKey;
 
+/**
+ * The server re-hashes a stored manifest after a Postgres `jsonb` round trip,
+ * which reorders object keys (shortest first), so the ref is rebuilt in the
+ * order clients have always produced rather than copied as received. This only
+ * orders keys; unlike `canonicalInstalledItemRef` in `installed-items` it must
+ * not normalize values. A field added to an `InstalledItemRefSchema` variant
+ * has to be added here too, and reordering these keys moves the digest of
+ * every published package.
+ */
 function installedItemRefInDigestOrder(
   ref: NonNullable<PipelinePackageResource['installedItemRef']>,
 ): NonNullable<PipelinePackageResource['installedItemRef']> {
@@ -429,6 +543,8 @@ function canonicalManifestObject(
               `${right.provider}\0${right.rootName}\0${right.runtimeKind}`,
             ),
           ),
+        // Version 6 fields, emitted only when present so every earlier
+        // manifest keeps its canonical form and digest.
         ...(resource.pipelineKey !== undefined
           ? { pipelineKey: resource.pipelineKey }
           : {}),
@@ -447,17 +563,18 @@ function canonicalManifestObject(
       }))
       .sort((left, right) => compareStrings(left.id, right.id)),
     bindings: manifest.bindings
-      .map((binding): PipelinePackageBinding =>
-        isPipelinePackageSubjectBinding(binding)
-          ? {
-              target: 'subject',
-              resourceIds: [...binding.resourceIds].sort(compareStrings),
-            }
-          : {
-              jobId: binding.jobId,
-              stepId: binding.stepId,
-              resourceIds: [...binding.resourceIds].sort(compareStrings),
-            },
+      .map(
+        (binding): PipelinePackageBinding =>
+          isPipelinePackageSubjectBinding(binding)
+            ? {
+                target: 'subject',
+                resourceIds: [...binding.resourceIds].sort(compareStrings),
+              }
+            : {
+                jobId: binding.jobId,
+                stepId: binding.stepId,
+                resourceIds: [...binding.resourceIds].sort(compareStrings),
+              },
       )
       .sort((left, right) =>
         compareStrings(bindingSortKey(left), bindingSortKey(right)),
@@ -509,6 +626,14 @@ export function canonicalizePipelinePackageManifest(
   return JSON.stringify(canonicalManifestObject(manifest));
 }
 
+/**
+ * CAN-9911: a verified package's cache folder under the cache root
+ * (`<data>/pipeline-packages/v1`), as path segments: `packages/<digest
+ * body>`. Its writer (execution-engine's package cache) and its readers (the
+ * daemon's skill materializer) share this one layout. Rejects any digest that
+ * fails {@link isPipelinePackageDigest} so unvalidated input cannot escape
+ * the `packages/` directory.
+ */
 export function pipelinePackageCacheSegments(
   digest: string,
 ): readonly [string, string] {
@@ -764,6 +889,8 @@ export function validatePipelinePackageManifest(
         ].includes(String(tree.runtimeKind))
       )
         errors.push(`${treeLabel}.runtimeKind is invalid`);
+      // Pipeline YAML and asset trees belong only to their own resource kind,
+      // and those kinds carry nothing else.
       if (
         isAutomationPipeline !== (tree.runtimeKind === 'automation_pipeline') ||
         isFileAsset !== (tree.runtimeKind === 'pipeline_asset')
@@ -875,6 +1002,9 @@ export function validatePipelinePackageManifest(
       errors.push(`${label} must be an object`);
       continue;
     }
+    // The presence of `target` selects the whole-share shape, so a binding
+    // carrying both a target and a step identity is rejected as malformed
+    // rather than silently read as one of the two.
     const isSubject = Object.prototype.hasOwnProperty.call(binding, 'target');
     let key: string;
     if (isSubject) {
@@ -1027,6 +1157,14 @@ export function validatePipelinePackageManifest(
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
 }
 
+/**
+ * Oldest desktop build that can read this manifest without losing a field.
+ *
+ * Derived from the manifest's content rather than declared by the publisher,
+ * so a share only demands a newer client when it actually uses a newer field.
+ * Accepts `unknown` because the server derives this from a stored payload it
+ * has not re-parsed into the manifest type.
+ */
 export function requiredPipelinePackageClientVersion(
   value: unknown,
 ): 1 | 2 | 3 | 4 | 5 | typeof PIPELINE_PACKAGE_CLIENT_VERSION {
@@ -1087,6 +1225,27 @@ export function requiredPipelinePackageClientVersion(
   return Object.prototype.hasOwnProperty.call(value, 'publisherNotes') ? 2 : 1;
 }
 
+/*
+ * Neutral aliases.
+ *
+ * The package stopped being pipeline-shaped once skills, Agents, Collections,
+ * and Blueprints started using it. The module path and the `Pipeline*` names
+ * stay exported so the pipeline slice needs no churn, but new callers should
+ * reach for the `Capability*` names.
+ */
+export const CAPABILITY_PACKAGE_VERSION = PIPELINE_PACKAGE_VERSION;
+export const CAPABILITY_PACKAGE_CLIENT_VERSION =
+  PIPELINE_PACKAGE_CLIENT_VERSION;
+export const CAPABILITY_PACKAGE_VERSION_HEADER =
+  PIPELINE_PACKAGE_VERSION_HEADER;
+export const CAPABILITY_PACKAGE_MAX_FILES = PIPELINE_PACKAGE_MAX_FILES;
+export const CAPABILITY_PACKAGE_MAX_FILE_BYTES =
+  PIPELINE_PACKAGE_MAX_FILE_BYTES;
+export const CAPABILITY_PACKAGE_MAX_TOTAL_BYTES =
+  PIPELINE_PACKAGE_MAX_TOTAL_BYTES;
+export const CAPABILITY_PACKAGE_MAX_MANIFEST_BYTES =
+  PIPELINE_PACKAGE_MAX_MANIFEST_BYTES;
+
 export type CapabilityDistributionMode = PipelineDistributionMode;
 export type CapabilityShareInstallPin = PipelineShareInstallPin;
 export type CapabilityPackageFileEntry = PipelinePackageFileEntry;
@@ -1099,6 +1258,7 @@ export type CapabilityPackageEnvironmentRequirement =
   PipelinePackageEnvironmentRequirement;
 export type CapabilityPackagePublisherNote = PipelinePackagePublisherNote;
 export type CapabilityPackageManifestV1 = PipelinePackageManifestV1;
+export type CapabilityPackageRef = PipelinePackageRef;
 export type CapabilityPackageSummary = PipelinePackageSummary;
 export type CapabilityPackageValidationResult = PipelinePackageValidationResult;
 
@@ -1115,11 +1275,32 @@ export const CAPABILITY_PACKAGE_SUBJECT_BINDING_KEY =
 export const capabilityPackageBindingKey = pipelinePackageBindingKey;
 export const capabilityPackageStepBindingKey = pipelinePackageStepBindingKey;
 export const capabilityPackageBindingFromKey = pipelinePackageBindingFromKey;
+export const isCapabilityContentHash = isPipelineContentHash;
 export const isCapabilityPackageDigest = isPipelinePackageDigest;
 export const isSafeCapabilityPackagePath = isSafePipelinePackagePath;
+export const detectCapabilityPackageNativeExecutable =
+  detectPipelinePackageNativeExecutable;
+export const isCapabilityPackageExecutableScript =
+  isPipelinePackageExecutableScript;
+export const canonicalizeCapabilityPackageManifest =
+  canonicalizePipelinePackageManifest;
+export const computeCapabilityPackageDigest = computePipelinePackageDigest;
 export const validateCapabilityPackageManifest =
   validatePipelinePackageManifest;
+export const requiredCapabilityPackageClientVersion =
+  requiredPipelinePackageClientVersion;
 
+// ---------------------------------------------------------------------------
+// Publisher-side analysis summary (moved from desktop-shared so the shared
+// share dialog can render the dependency review in every host).
+// ---------------------------------------------------------------------------
+
+/**
+ * The two states the analyzer can actually produce. `analyzing`/`error` are
+ * renderer-local concerns (request in flight, request failed), and
+ * staleness/expiry are post-hoc main-side facts surfaced as submit-time
+ * errors rather than as an analysis state.
+ */
 export type PipelinePackageAnalysisState = 'ready' | 'blocked';
 
 export type PipelinePackageBlockerCode =
@@ -1130,23 +1311,43 @@ export type PipelinePackageBlockerCode =
   | 'NATIVE_EXECUTABLE_BLOCKED'
   | 'OPAQUE_EXECUTABLE_BLOCKED'
   | 'MISSING_DEPENDENCY_SOURCE'
+  /** A dependency source exists but could not be read (permissions, I/O). */
   | 'DEPENDENCY_SOURCE_UNREADABLE'
   | 'UNRESOLVED_INVOCATION'
   | 'AMBIGUOUS_INVOCATION'
   | 'PACKAGE_LIMIT_EXCEEDED'
   | 'INVALID_PACKAGE'
+  /** A child `with.pipeline` ref depends on inputs, steps or runtime env. Dismissable. */
   | 'UNRESOLVED_CHILD_PIPELINE_REF'
+  /**
+   * A shared or packaged pipeline (the root, a child or an automation's)
+   * declares `workflow`, which can't leave this machine yet (CAN-5782).
+   */
   | 'LOCAL_ONLY_PIPELINE_TRIGGER'
+  /** A prompt names more than one pipeline. Dismissable. */
   | 'AMBIGUOUS_PIPELINE_REFERENCE'
+  /** A dependency pipeline has its own installed package (its children are not on disk). */
   | 'DEPENDENCY_HAS_INSTALLED_PACKAGE'
+  /** Two packaged pipelines produce the same portable key. */
   | 'DUPLICATE_PIPELINE_KEY'
+  /** A plain pipeline share whose pipeline declares `assets`. */
   | 'ASSETS_REQUIRE_AUTOMATION_SHARE'
+  /** A packaged child pipeline declares its own `assets`. */
   | 'ASSETS_ON_PACKAGED_CHILD'
+  /** File assets cannot go to a Public audience. */
   | 'ASSETS_NOT_ALLOWED_FOR_PUBLIC'
+  /** An asset path and a `local_state` entry overlap. */
   | 'ASSET_OVERLAPS_LOCAL_STATE'
+  /** An asset path resolves outside the home directory. */
   | 'ASSET_PATH_OUTSIDE_HOME'
+  /** A `required` asset path does not exist. */
   | 'MISSING_REQUIRED_ASSET';
 
+/**
+ * Which package cap a `PACKAGE_LIMIT_EXCEEDED` blocker hit. The blocker's
+ * subject is the file to leave out: the oversized file, the file that went
+ * past the count, or the largest file when the total is too big.
+ */
 export type PipelinePackageLimit = 'file_size' | 'file_count' | 'total_size';
 
 export interface PipelinePackageInvocationDismissal {
@@ -1154,44 +1355,63 @@ export interface PipelinePackageInvocationDismissal {
   token: string;
 }
 
+/**
+ * Dismissal of a non-invocation reference blocker. `pipeline_reference`
+ * tokens are the pipeline name a prompt matched; `child_pipeline_ref` tokens
+ * are the raw `with.pipeline` string.
+ */
 export interface PipelinePackageReferenceDismissal {
   kind: 'pipeline_reference' | 'child_pipeline_ref';
   token: string;
 }
 
+/** Why a file under a declared asset, or a cloud copy's member, was left out. */
 export type PipelinePackageWithheldReason =
   | 'denied_name'
   | 'git_directory'
   | 'symlink'
   | 'suspected_secret'
   | 'missing_optional_asset'
+  /** Ignored by the folder's git repository; cloud copies only (CAN-6176). */
   | 'git_ignored';
 
 export interface PipelinePackageWithheldFile {
   pipelineKey: string;
   assetId: string;
+  /** Relative to the asset root; empty for a missing optional asset. */
   relativePath: string;
   reason: PipelinePackageWithheldReason;
 }
 
+/**
+ * A skill's or plugin's file left out of its cloud copy (CAN-6176). Cloud
+ * copies withhold what a share would block on, so the rest still goes; the
+ * consent dialog lists each one with its reason, never as a choice.
+ */
 export interface CapabilityPackageWithheldMemberFile {
+  /** The skill or plugin the file belongs to. */
   rootName: string;
+  /** Relative to that skill's or plugin's folder. */
   relativePath: string;
   reason: Exclude<PipelinePackageWithheldReason, 'missing_optional_asset'>;
 }
 
+/** UTF-16 code-unit span of a pipeline UUID in the canonical prompt. */
 export interface PipelinePackagePromptSpan {
   textStart: number;
   text: string;
 }
 
+/** A pipeline the automation analysis packaged as `automation_pipeline`. */
 export interface PipelinePackagePackagedPipeline {
   key: string;
   resourceId: string;
   name: string;
   pipelineContentHash: string;
   source: 'user' | 'project';
+  /** True for the `worktree_pipeline` action's own pipeline (key `action`). */
   isActionPipeline: boolean;
+  /** Optional (name-matched) pipelines ship only when selected. */
   optional: boolean;
   promptSpans: PipelinePackagePromptSpan[];
 }
@@ -1202,7 +1422,9 @@ export interface PipelinePackageAnalysisBlocker {
   origin?: 'direct' | 'transitive';
   message: string;
   relativePath?: string;
+  /** Set only on `PACKAGE_LIMIT_EXCEEDED`. */
   limit?: PipelinePackageLimit;
+  /** Set only on `DEPENDENCY_SOURCE_UNREADABLE`. */
   errno?: string;
   jobId?: string;
   stepId?: string;
@@ -1220,16 +1442,30 @@ export interface PipelinePackageAnalysisSummary {
   blockers: PipelinePackageAnalysisBlocker[];
   dismissedInvocations?: PipelinePackageInvocationDismissal[];
   dismissedReferences?: PipelinePackageReferenceDismissal[];
+  /** Pipelines packaged for an automation share, in key order. */
   packagedPipelines?: PipelinePackagePackagedPipeline[];
+  /** Asset files left out of the package, with reasons. */
   withheldFiles?: PipelinePackageWithheldFile[];
+  /** A cloud copy's skill or plugin files left out, with reasons (CAN-6176). */
   withheldMemberFiles?: CapabilityPackageWithheldMemberFile[];
+  /**
+   * Whether a cloud copy could ask git which files are ignored. `unavailable`
+   * when git can't run or the folder isn't in a repository: the copy still
+   * works, without that check. Absent for shares.
+   */
   gitIgnoreCheck?: 'checked' | 'unavailable';
+  /** Selected capabilities that analysis cannot include in the package. */
   unpackageableSelectionLabels?: string[];
   repoLocalScope?: { entryCount: number; scannedDirectoryCount: number };
   expiresAt: string;
 }
 
 export interface PipelinePackageProgressEvent {
+  /**
+   * The first three literals are retained for older renderers; current
+   * producers emit the file-oriented stages. Consumers must fall back to a
+   * generic caption for strings they do not recognize.
+   */
   stage:
     | 'Preparing package…'
     | 'Uploading dependencies…'

@@ -16,6 +16,14 @@ interface MountedStore<TStore> {
   readonly store: TStore;
 }
 
+/**
+ * A store owned by one mount: created and loaded when the effect runs and
+ * disposed in its cleanup. A disposed store drops every later result, so it
+ * must not outlive the effect that disposed it. React runs effects twice in
+ * development, and a store kept in state from the first render would stay
+ * disposed and never finish loading. Returns `null` until the effect for the
+ * current client and key has run.
+ */
 export function useMountedStore<TStore extends DisposableStore>(
   client: ExternalAgentsClient,
   key: string,
@@ -28,6 +36,7 @@ export function useMountedStore<TStore extends DisposableStore>(
     setMounted({ client, key, store });
     void store.getState().load();
     return (): void => store.getState().dispose();
+    // `create` is a module-level factory; the client and key are the inputs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, key]);
 

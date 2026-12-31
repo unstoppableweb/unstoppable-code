@@ -3,22 +3,73 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import { useScrollbarBehavior } from './useAlwaysVisibleScrollbars';
 
+/**
+ * Wheel panning + overflow feedback for a horizontally scrollable strip (tab
+ * bars, session-tab lists). Returns a ref for the scroll container, two
+ * booleans for edge fade/shadow overlays, a ref for a custom overlay
+ * scrollbar thumb, and whether the strip currently overflows.
+ *
+ * - Vertical wheel deltas pan the strip horizontally (a plain mouse wheel can
+ *   scroll it); attached imperatively with `{ passive: false }` since React's
+ *   synthetic `onWheel` is passive. Native horizontal deltas are left alone.
+ * - `showStartFade`/`showEndFade` drive the edge shadow overlays: state, so
+ *   they only flip at an edge (`setState` bails otherwise).
+ * - `thumbRef`/`hasOverflow` drive a VS-Code-style overlay scrollbar: the
+ *   thumb's width/position track the visible fraction and scroll offset and
+ *   are written IMPERATIVELY on every scroll frame (no re-render); the caller
+ *   renders the thumb absolutely-positioned at the strip's bottom edge and
+ *   reveals it on hover via CSS. `hasOverflow` (state) gates whether the
+ *   thumb is shown at all.
+ * - Everything updates on scroll, element resize, and content mutation using
+ *   observers from the element's own window (so it works in pulled-out panel
+ *   windows). Content observation catches tab add/remove/title changes that
+ *   alter `scrollWidth` without resizing the element.
+ * - Listeners follow the element across conditional (re)mounts: they are bound
+ *   whenever the referenced node's identity changes, not once at mount. A strip
+ *   that only renders after the first commit — e.g. the pinned-tabs strip that
+ *   appears when the first tab is pinned — still gets wired up. `ref` stays a
+ *   stable `RefObject` so consumers can also read `ref.current` imperatively.
+ */
 export interface HorizontalOverflowScroll<T extends HTMLElement> {
   readonly ref: RefObject<T | null>;
+  /** Last observer/listener measurement; null until the strip is measured. */
   readonly overflowRef: RefObject<boolean | null>;
   readonly showStartFade: boolean;
   readonly showEndFade: boolean;
   readonly thumbRef: RefObject<HTMLDivElement | null>;
   readonly hasOverflow: boolean;
+  /**
+   * Whether the overlay scrollbar is currently revealed. Mirrors the sidebar's
+   * convention (see `OverlayScrollArea`): direct wheel/trackpad input reveals
+   * it, hovering the thumb or dragging pins it, and it fades after the idle
+   * delay. Programmatic scrolls (scrollIntoView) stay silent.
+   */
   readonly isScrollbarRevealed: boolean;
+  /**
+   * Optional hit zone along the strip's bottom edge, for a strip whose thumb
+   * is a thin line (fill tab rows). While the pointer is over it the bar
+   * stays revealed and `isScrollbarActive` is true (the caller grows the
+   * line); pressing the thumb drags it from the grab point, pressing the
+   * track beside it jumps there and keeps dragging. Callers that render no
+   * track keep the thumb's own pointer handling.
+   */
   readonly trackRef: RefObject<HTMLDivElement | null>;
+  /** The track is hovered or the thumb is being dragged. */
   readonly isScrollbarActive: boolean;
 }
 
+// Sub-pixel rounding slack so a fully-scrolled edge reports no overflow.
 const EDGE_TOLERANCE_PX = 1;
+// Smallest thumb so it stays visible/grabbable under heavy overflow.
 const MIN_THUMB_WIDTH_PX = 24;
+/** Idle delay before the revealed scrollbar fades (sidebar parity). */
 const SCROLLBAR_HIDE_DELAY_MS = 600;
+/** Matches the thumb's CSS `left`/`bottom` inset from the strip's edges. */
 const THUMB_EDGE_INSET_PX = 2;
+/**
+ * How long the pointer must rest on the thin-line track before the line
+ * shows, so moving across the tabs never makes it blink.
+ */
 export const SCROLL_TRACK_HOVER_DELAY_MS = 250;
 
 export function useHorizontalOverflowScroll<
@@ -82,13 +133,20 @@ export function useHorizontalOverflowScroll<
     setShowEndFade(el.scrollLeft < maxScrollLeft - EDGE_TOLERANCE_PX);
     setHasOverflow(overflow);
     if (!overflow) {
+      // Retire a lingering reveal (and its timer) so the bar cannot resurrect
+      // without new input if overflow returns within the hide delay.
       clearHideTimer();
       revealedRef.current = false;
       setIsScrollbarRevealed(false);
     }
 
+    // Position the overlay scrollbar thumb imperatively (no re-render): width
+    // = visible fraction of the content, offset = scroll position along the
+    // track. `left: 0` + translateX keeps min-width clamping correct.
     const thumb = thumbRef.current;
     if (thumb && overflow) {
+      // The track is inset by the thumb's 2px edge offset on BOTH ends so the
+      // bar never runs flush into the strip's corners.
       const trackWidth = el.clientWidth - THUMB_EDGE_INSET_PX * 2;
       const thumbWidth = Math.max(
         MIN_THUMB_WIDTH_PX,
@@ -102,6 +160,9 @@ export function useHorizontalOverflowScroll<
     }
   };
 
+  // The node the listeners are currently bound to, plus their teardown. Tracked
+  // in refs (not derived from a one-shot mount effect) so binding can follow the
+  // element across conditional (re)mounts.
   const boundNodeRef = useRef<T | null>(null);
   const detachRef = useRef<(() => void) | null>(null);
 
@@ -127,12 +188,17 @@ export function useHorizontalOverflowScroll<
       el.scrollLeft = nextScrollLeft;
     };
 
+    // Only direct user input reveals the bar (sidebar parity): wheel/trackpad
+    // over the strip, or a pointer interaction with the thumb itself.
     const handleWheelReveal = (): void => {
       if (el.scrollWidth - el.clientWidth > EDGE_TOLERANCE_PX) reveal();
     };
 
     const handleScrollAreaEnter = (): void => setIsScrollAreaHovered(true);
     const handleScrollAreaLeave = (): void => setIsScrollAreaHovered(false);
+    // The custom thumb is an absolutely positioned sibling of the native
+    // scrolling strip. Observe their shared wrapper so moving from the strip
+    // onto the thumb remains inside one hover boundary.
     const hoverTarget = el.parentElement ?? el;
 
     const thumb = thumbRef.current;
@@ -156,6 +222,8 @@ export function useHorizontalOverflowScroll<
       };
       reveal();
     };
+    // Scroll distance per pixel of thumb travel: the scroll range over the
+    // room the thumb can move in (the inset track less the thumb).
     const scrollPerPixel = (): number => {
       if (!thumb) return 0;
       const travel =
@@ -166,6 +234,8 @@ export function useHorizontalOverflowScroll<
       const drag = dragRef.current;
       if (!drag || drag.pointerId !== event.pointerId) return;
       const maxScrollLeft = el.scrollWidth - el.clientWidth;
+      // Instant (no smooth-scroll easing) and clamped at both ends, so the
+      // thumb stays under the grab point.
       el.style.scrollBehavior = 'auto';
       el.scrollLeft = Math.min(
         maxScrollLeft,
@@ -194,6 +264,8 @@ export function useHorizontalOverflowScroll<
       scheduleHide();
     };
 
+    // The thin-line track: hover reveals and holds the bar; a press on the
+    // thumb drags from the grab point, a press beside it jumps there first.
     const track = trackRef.current;
     let trackHoverTimer: number | null = null;
     const clearTrackHoverTimer = (): void => {
@@ -205,6 +277,7 @@ export function useHorizontalOverflowScroll<
     const handleTrackEnter = (): void => {
       if (el.scrollWidth - el.clientWidth <= EDGE_TOLERANCE_PX) return;
       clearTrackHoverTimer();
+      // Only a pointer that rests on the line shows it.
       trackHoverTimer = window.setTimeout(() => {
         trackHoverTimer = null;
         thumbHoverRef.current = true;
@@ -221,9 +294,11 @@ export function useHorizontalOverflowScroll<
     const handleTrackPointerDown = (event: PointerEvent): void => {
       if (!track || !thumb || event.button !== 0) return;
       if (el.scrollWidth - el.clientWidth <= EDGE_TOLERANCE_PX) return;
+      // No text selection while dragging.
       event.preventDefault();
       const rect = thumb.getBoundingClientRect();
       if (event.clientX < rect.left || event.clientX > rect.right) {
+        // Centre the thumb on the press, then drag on from there.
         el.style.scrollBehavior = 'auto';
         el.scrollLeft = Math.min(
           el.scrollWidth - el.clientWidth,
@@ -269,6 +344,9 @@ export function useHorizontalOverflowScroll<
     const resizeObserver =
       view && 'ResizeObserver' in view ? new view.ResizeObserver(update) : null;
     resizeObserver?.observe(el);
+    // Content changes land in bursts (a tab switch, a streaming title), and
+    // each measurement makes the browser lay the page out, so they share one
+    // measurement on the next frame.
     let mutationFrame: number | null = null;
     const updateOnNextFrame = (): void => {
       if (!view || typeof view.requestAnimationFrame !== 'function') {
@@ -322,6 +400,10 @@ export function useHorizontalOverflowScroll<
     };
   };
 
+  // Runs after every commit, but only performs work when the referenced node's
+  // identity changes (mount/unmount/replace). Observers handle later content
+  // and size measurements without forcing layout reads after every unrelated
+  // React commit.
   useEffect(() => {
     const el = ref.current;
     if (el !== boundNodeRef.current) {
@@ -335,6 +417,7 @@ export function useHorizontalOverflowScroll<
     }
   });
 
+  // Tear listeners down when the consuming component unmounts.
   useEffect(() => {
     return (): void => {
       detachRef.current?.();

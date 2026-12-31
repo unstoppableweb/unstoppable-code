@@ -1,3 +1,16 @@
+// WebSocket transport for the OpenAI Responses API (`responses_websockets`
+// beta). Bundled Codex (0.138+) no longer speaks the Chat Completions wire and
+// drives the Responses API over a WebSocket: it dials `ws://<base>/responses`,
+// sends a `response.create` frame, and consumes streamed `response.*` events.
+// The HTTP-only `/v1/responses` route therefore never sees Codex traffic, so
+// the Codex-backed helper/pipeline flows (e.g. branch naming) need this socket.
+//
+// The frames reuse the exact `response.*` event objects the SSE renderer emits
+// (`buildResponsesEvents` in ./llm.mjs); only the framing differs. Each event is
+// sent as its own top-level JSON text frame, and the terminal
+// `response.completed` (carrying the final `output` items + usage) ends the
+// turn — verified against the bundled Codex 0.138 client, which surfaces the
+// streamed message as an `item.completed` / `agent_message` SDK event.
 import { randomUUID } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
@@ -9,7 +22,6 @@ import {
   buildResponsesEvents,
   classifyResponsesStepError,
   resolveResponsesReply,
-  waitAfterFirstText,
 } from './llm.mjs';
 
 const RESPONSES_WS_PATHS = new Set(['/responses', '/v1/responses']);
@@ -18,6 +30,8 @@ const DEFAULT_BARRIER_TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_HISTORY_BYTES = 16 * 1024 * 1024;
 const MAX_RESPONSE_HISTORY_ENTRIES = 32;
 
+// Native OpenAI sends only new input after previous_response_id. Keep that
+// protocol state per socket, not in the global scenario/cursor namespace.
 export function createResponsesHistory() {
   const responses = new Map();
   let retainedBytes = 0;
@@ -86,9 +100,15 @@ function markObservationError(observation, errorClass) {
   if (!observation || typeof observation !== 'object' || !errorClass) {
     return;
   }
+  // Observation objects are shared with the control plane. Keep a transport
+  // failure from masking the original response if a future observer chooses a
+  // read-only projection.
   try {
     observation.errorClass = errorClass;
-  } catch {}
+  } catch {
+    // The server response/close remains authoritative if the observer is not
+    // writable.
+  }
 }
 
 function isMockErrorCode(code) {
@@ -139,6 +159,15 @@ function sendFailed(ws, error, step, observation) {
   });
 }
 
+/**
+ * Wait for an operation or for the socket to close. The losing promise keeps
+ * both fulfillment and rejection handlers, so a barrier reset after the peer
+ * disconnects cannot become an unhandled rejection.
+ *
+ * @param {WebSocket} ws
+ * @param {Promise<unknown>} operation
+ * @returns {Promise<{ open: false } | { open: true, value: unknown } | { open: true, error: unknown }>}
+ */
 function waitWhileOpen(ws, operation) {
   if (!isOpen(ws)) {
     return Promise.resolve({ open: false });
@@ -167,6 +196,14 @@ function waitWhileOpen(ws, operation) {
   });
 }
 
+/**
+ * Delay before the first frame, but do not leave a timer behind when the
+ * request's socket closes while delayed.
+ *
+ * @param {WebSocket} ws
+ * @param {number} delayMs
+ * @returns {Promise<boolean>} whether the socket remained open through delay
+ */
 function delayWhileOpen(ws, delayMs) {
   if (!isOpen(ws)) {
     return Promise.resolve(false);
@@ -241,6 +278,7 @@ async function handleResponseCreate(ws, body, key, history) {
   try {
     body = history.expand(body);
     if (body.generate === false) {
+      // A connection prewarm is not an inference or a scripted-step attempt.
       const events = buildResponsesEvents({}, {}, body.model);
       history.remember(body, events.at(-1).data.response);
       for (const entry of events) send(ws, entry.data);
@@ -299,8 +337,11 @@ async function handleResponseCreate(ws, body, key, history) {
     const perChunkMs = totalMs > 0 && pacedCount > 0 ? totalMs / pacedCount : 0;
     const afterFrames = isMidstream ? stepMidstreamAfterFrames(step) : -1;
     let sentFrames = 0;
-    let held = step.waitAfterText === undefined;
 
+    // Stream the `response.*` events as top-level frames, exactly as the SSE
+    // transport emits them. The terminal `response.completed` (last entry)
+    // carries the final `output` items + usage and signals end-of-turn for
+    // this `response.create`.
     for (const entry of events) {
       if (!isOpen(ws)) return;
       if (entry.event === 'response.completed')
@@ -313,21 +354,13 @@ async function handleResponseCreate(ws, body, key, history) {
         return;
       }
 
-      if (entry.paced && !held) {
-        held = true;
-        const result = await waitWhileOpen(
-          ws,
-          waitAfterFirstText(step, resolved.scenarioKey ?? key),
-        );
-        if (!result.open) return;
-        if ('error' in result) throw result.error;
-      }
-
       if (entry.paced && perChunkMs > 0) {
         if (!(await delayWhileOpen(ws, perChunkMs))) return;
       }
     }
   } catch (error) {
+    // `response.create` messages are intentionally independent, so one failed
+    // barrier or render must not reject a detached message-handler promise.
     sendFailed(ws, error, step, observation);
   }
 }
@@ -343,6 +376,7 @@ export function attachResponsesWebSocket(httpServer) {
       pathname = request.url ?? '/';
     }
     if (!RESPONSES_WS_PATHS.has(pathname)) {
+      // Not ours — let any other upgrade handler (or the default) deal with it.
       return;
     }
 
@@ -363,11 +397,17 @@ export function attachResponsesWebSocket(httpServer) {
           return;
         }
 
+        // Every response.create gets its own promise/cursor and error handler;
+        // overlapping requests on one socket remain independent.
         void handleResponseCreate(ws, body, key, history).catch((error) => {
+          // The handler's internal catch is defensive, but keep the detached
+          // promise boundary rejection-safe if that catch ever fails itself.
           sendFailed(ws, error);
         });
       });
-      ws.on('error', () => {});
+      ws.on('error', () => {
+        // Swallow — a dropped Codex prewarm/turn socket is not a mock failure.
+      });
     });
   });
 

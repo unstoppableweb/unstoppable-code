@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { basename, join, resolve, sep } from 'node:path';
 
+// Host-private native watch handles for `worker.filesystem.watch`. Absolute
+// paths stay inside this module and its host adapters.
+
 export type FilesystemNativeWatchListener = (
   eventType: string,
   filename: string | Buffer | null | undefined,
@@ -16,6 +19,7 @@ export interface FilesystemNativeWatchOptions {
   persistent?: false;
 }
 
+/** Injected `fs.watch`; the registry never selects a platform backend. */
 export type FilesystemNativeWatch = (
   path: string,
   options: FilesystemNativeWatchOptions,
@@ -25,10 +29,20 @@ export type FilesystemNativeWatch = (
 export interface FilesystemWatchAnchor {
   path: string;
   recursive: boolean;
+  /** `false` lets the process exit while the handle is attached. */
   persistent?: boolean;
+  /**
+   * `close` closes the native handle with its last subscriber. `retain` keeps
+   * it dormant for reuse, because `FSWatcher.close()` can block the host's
+   * main thread on macOS.
+   */
   release: 'close' | 'retain';
+  /**
+   * While an unavailable error keeps the handle detached, deliver one
+   * `overflow` this often, so subscribers of a small anchor reread it as a
+   * bounded poll. Absent: only the re-attach `overflow`s.
+   */
   rescanWhileUnavailableMs?: number;
-  keepWhileUnavailable?: boolean;
 }
 
 export type FilesystemWatchChangeKind =
@@ -39,10 +53,10 @@ export type FilesystemWatchChangeKind =
 
 export interface FilesystemWatchChange {
   kind: FilesystemWatchChangeKind;
+  /** Anchor-relative and `/`-separated; `''` names the anchor or an overflow. */
   path: string;
   eventCount: number;
   sequence: number;
-  unavailableReason?: string | null;
 }
 
 export interface FilesystemWatchBatch {
@@ -56,6 +70,7 @@ export interface FilesystemWatchPosition {
 }
 
 export interface FilesystemWatchSubscription {
+  /** The handle's live position when this subscription attached. */
   readonly position: FilesystemWatchPosition;
   release(): void;
 }
@@ -78,9 +93,17 @@ export type FilesystemWatchDiagnostic =
     }
   | { kind: 'reattached'; path: string; recursive: boolean };
 
+/**
+ * Host policy for native errors that a retry cannot fix quickly, such as
+ * watch or open-file limits and denied access. The registry never names
+ * error codes itself; each host supplies its own classification.
+ */
 export interface FilesystemWatchUnavailablePolicy {
   matches(error: unknown): boolean;
-  reason?(error: unknown): string;
+  /**
+   * Called for a matching initial attach failure, and once per detachment
+   * for a matching native error or re-attach failure, with the anchor it hit.
+   */
   report(
     error: unknown,
     anchor: Pick<FilesystemWatchAnchor, 'path' | 'recursive'>,
@@ -89,14 +112,18 @@ export interface FilesystemWatchUnavailablePolicy {
 
 export interface FilesystemWatchRegistryOptions {
   watch: FilesystemNativeWatch;
+  /** Classifies `rename` notifications; a rejection means the path is gone. */
   lstat: (path: string) => Promise<unknown>;
+  /** Defers a burst until the next check phase; defaults to `setImmediate`. */
   scheduleBurst?: (flush: () => void) => void;
   createEpoch?: () => string;
+  /** Distinct paths in one burst above which it becomes one `overflow`. */
   overflowPathLimit?: number;
   retryMinMs?: number;
   retryMaxMs?: number;
-  availableAfterMs?: number;
+  /** The single hook for native errors, re-attach, and platform limits. */
   onDiagnostic?: (diagnostic: FilesystemWatchDiagnostic) => void;
+  /** A matching error retries every `retryMaxMs` after the first attempt. */
   unavailable?: FilesystemWatchUnavailablePolicy;
 }
 
@@ -108,10 +135,12 @@ export interface FilesystemWatchRegistrySnapshot {
 }
 
 export interface FilesystemWatchRegistry {
+  /** Attaches synchronously; throws when the native handle cannot attach. */
   acquire(
     anchor: FilesystemWatchAnchor,
     listener: (batch: FilesystemWatchBatch) => void,
   ): FilesystemWatchSubscription;
+  /** The live position of a subscribed handle, or null when none serves it. */
   position(
     anchor: Pick<FilesystemWatchAnchor, 'path' | 'recursive'>,
   ): FilesystemWatchPosition | null;
@@ -121,7 +150,6 @@ export interface FilesystemWatchRegistry {
 export const FILESYSTEM_WATCH_OVERFLOW_PATH_LIMIT = 256;
 export const FILESYSTEM_WATCH_RETRY_MIN_MS = 1_000;
 export const FILESYSTEM_WATCH_RETRY_MAX_MS = 30_000;
-export const FILESYSTEM_WATCH_AVAILABLE_AFTER_MS = 5_000;
 
 interface Burst {
   paths: Map<string, { rename: boolean; count: number }>;
@@ -146,11 +174,10 @@ interface HandleEntry {
   burst: Burst | null;
   tail: Promise<void>;
   retry: { timer: ReturnType<typeof setTimeout>; delayMs: number } | null;
+  /** A failed re-attach already sent this detachment's `overflow`. */
   lossReported: boolean;
+  /** This detachment was already reported to the unavailable policy. */
   unavailableReported: boolean;
-  keepWhileUnavailable: boolean;
-  unavailableReason: string | null;
-  availableTimer: ReturnType<typeof setTimeout> | null;
   rescanWhileUnavailableMs: number | null;
   rescanTimer: ReturnType<typeof setInterval> | null;
 }
@@ -176,14 +203,14 @@ export function createFilesystemWatchRegistry(
     options.overflowPathLimit ?? FILESYSTEM_WATCH_OVERFLOW_PATH_LIMIT;
   const retryMinMs = options.retryMinMs ?? FILESYSTEM_WATCH_RETRY_MIN_MS;
   const retryMaxMs = options.retryMaxMs ?? FILESYSTEM_WATCH_RETRY_MAX_MS;
-  const availableAfterMs =
-    options.availableAfterMs ?? FILESYSTEM_WATCH_AVAILABLE_AFTER_MS;
   const handles = new Map<string, HandleEntry>();
 
   const diagnose = (diagnostic: FilesystemWatchDiagnostic): void => {
     try {
       options.onDiagnostic?.(diagnostic);
-    } catch {}
+    } catch {
+      // Diagnostics must never disturb native delivery.
+    }
   };
 
   const isUnavailable = (error: unknown): boolean => {
@@ -200,17 +227,12 @@ export function createFilesystemWatchRegistry(
   ): void => {
     try {
       options.unavailable?.report(error, anchor);
-    } catch {}
-  };
-
-  const unavailableReason = (error: unknown): string => {
-    try {
-      return options.unavailable?.reason?.(error) ?? 'unavailable';
     } catch {
-      return 'unavailable';
+      // Like diagnostics, the host's report must not disturb recovery.
     }
   };
 
+  // Once per detachment, so a long outage does not repeat the host's report.
   const noteUnavailable = (entry: HandleEntry, error: unknown): boolean => {
     if (!isUnavailable(error)) return false;
     if (!entry.unavailableReported) {
@@ -221,13 +243,6 @@ export function createFilesystemWatchRegistry(
       });
     }
     startRescan(entry);
-    if (entry.keepWhileUnavailable) {
-      const reason = unavailableReason(error);
-      if (entry.unavailableReason !== reason) {
-        entry.unavailableReason = reason;
-        announceAvailability(entry);
-      }
-    }
     return true;
   };
 
@@ -249,7 +264,9 @@ export function createFilesystemWatchRegistry(
     for (const subscriber of Array.from(entry.subscribers)) {
       try {
         subscriber.listener(batch);
-      } catch {}
+      } catch {
+        // One failing subscriber must not starve the others.
+      }
     }
   };
 
@@ -265,6 +282,8 @@ export function createFilesystemWatchRegistry(
   ): Promise<Array<Omit<FilesystemWatchChange, 'sequence'>>> => {
     if (burst.overflow || burst.paths.size > overflowPathLimit)
       return [{ kind: 'overflow', path: '', eventCount: burst.count }];
+    // A deleted anchor can surface as a `rename` of its own basename (macOS),
+    // which would otherwise read as a missing child.
     if (
       Array.from(burst.paths.values()).some((record) => record.rename) &&
       !(await exists(entry.path))
@@ -273,6 +292,8 @@ export function createFilesystemWatchRegistry(
     const anchorName = basename(entry.path);
     return Promise.all(
       Array.from(burst.paths, async ([path, record]) => {
+        // macOS also names a re-created anchor by its basename; without a
+        // child of that name, the notification is for the anchor itself.
         if (path === anchorName && !(await exists(join(entry.path, path))))
           return {
             kind: record.rename ? ('created' as const) : ('modified' as const),
@@ -291,6 +312,7 @@ export function createFilesystemWatchRegistry(
     );
   };
 
+  // Bursts are delivered in arrival order even when `lstat` latency differs.
   const enqueue = (
     entry: HandleEntry,
     produce: () => Promise<Array<Omit<FilesystemWatchChange, 'sequence'>>>,
@@ -342,44 +364,11 @@ export function createFilesystemWatchRegistry(
     burst.paths.set(path, { rename: eventType === 'rename', count: 1 });
   };
 
+  // Notifications were lost while detached: subscribers must rescan.
   const reportLoss = (entry: HandleEntry): void => {
     enqueue(entry, () =>
       Promise.resolve([{ kind: 'overflow' as const, path: '', eventCount: 1 }]),
     );
-  };
-
-  function announceAvailability(entry: HandleEntry): void {
-    scheduleBurst(() =>
-      enqueue(entry, () =>
-        Promise.resolve([
-          {
-            kind: 'overflow' as const,
-            path: '',
-            eventCount: 1,
-            unavailableReason: entry.unavailableReason,
-          },
-        ]),
-      ),
-    );
-  }
-
-  const clearAvailableTimer = (entry: HandleEntry): void => {
-    if (!entry.availableTimer) return;
-    clearTimeout(entry.availableTimer);
-    entry.availableTimer = null;
-  };
-
-  const settleAvailable = (entry: HandleEntry): void => {
-    if (entry.unavailableReason === null) return;
-    clearAvailableTimer(entry);
-    const timer = setTimeout(() => {
-      entry.availableTimer = null;
-      if (!current(entry) || !entry.native) return;
-      entry.unavailableReason = null;
-      announceAvailability(entry);
-    }, availableAfterMs);
-    timer.unref?.();
-    entry.availableTimer = timer;
   };
 
   function startRescan(entry: HandleEntry): void {
@@ -411,7 +400,9 @@ export function createFilesystemWatchRegistry(
   const closeNative = (native: FilesystemNativeWatchHandle | null): void => {
     try {
       native?.close();
-    } catch {}
+    } catch {
+      // Already stopped by the runtime; nothing left to release.
+    }
   };
 
   const attach = (entry: HandleEntry): void => {
@@ -427,10 +418,12 @@ export function createFilesystemWatchRegistry(
     );
     const onError = (error: unknown): void => {
       if (entry.native !== native) return;
+      // Closed under either release policy: Node's recursive Linux watcher
+      // can keep its watches after an error, while a native `FSWatcher` has
+      // already released its handle, so this `close()` cannot block.
       entry.native = null;
       closeNative(native);
       entry.burst = null;
-      clearAvailableTimer(entry);
       const live = current(entry) && entry.subscribers.size > 0;
       const unavailable = live
         ? noteUnavailable(entry, error)
@@ -463,6 +456,7 @@ export function createFilesystemWatchRegistry(
     previousDelayMs: number | null,
     unavailable: boolean,
   ): number => {
+    // The first retry stays quick so a failed re-attach signals the rescan.
     if (previousDelayMs === null) return retryMinMs;
     return unavailable ? retryMaxMs : Math.min(previousDelayMs * 2, retryMaxMs);
   };
@@ -490,6 +484,7 @@ export function createFilesystemWatchRegistry(
           unavailable: stillUnavailable,
           nextDelayMs: nextRetryDelay(delayMs, stillUnavailable),
         });
+        // The anchor may be gone (a deleted root): report once, keep retrying.
         if (!entry.lossReported) {
           entry.lossReported = true;
           reportLoss(entry);
@@ -506,8 +501,8 @@ export function createFilesystemWatchRegistry(
       entry.unavailableReported = false;
       stopRescan(entry);
       reportLoss(entry);
-      settleAvailable(entry);
     }, delayMs);
+    // A pending re-attach never keeps the process alive.
     timer.unref?.();
     entry.retry = { timer, delayMs };
   }
@@ -515,7 +510,6 @@ export function createFilesystemWatchRegistry(
   const idle = (entry: HandleEntry): void => {
     clearRetry(entry);
     stopRescan(entry);
-    clearAvailableTimer(entry);
     entry.burst = null;
     if (entry.retain && entry.native) return;
     const native = entry.native;
@@ -531,8 +525,8 @@ export function createFilesystemWatchRegistry(
     const path = resolve(anchor.path);
     const key = anchorKey(path, anchor.recursive);
     let entry = handles.get(key);
-    const attachFailures: unknown[] = [];
     if (entry && entry.subscribers.size === 0) {
+      // A dormant handle ignored its notifications: start a new source.
       entry.epoch = createEpoch();
       entry.sequence = 0;
     }
@@ -552,25 +546,18 @@ export function createFilesystemWatchRegistry(
         retry: null,
         lossReported: false,
         unavailableReported: false,
-        keepWhileUnavailable: anchor.keepWhileUnavailable === true,
-        unavailableReason: null,
-        availableTimer: null,
         rescanWhileUnavailableMs: null,
         rescanTimer: null,
       };
       try {
         attach(entry);
       } catch (error) {
-        const unavailable = isUnavailable(error);
-        if (!unavailable || !entry.keepWhileUnavailable) {
-          if (unavailable)
-            reportUnavailable(error, {
-              path: entry.path,
-              recursive: entry.recursive,
-            });
-          throw error;
-        }
-        attachFailures.push(error);
+        if (isUnavailable(error))
+          reportUnavailable(error, {
+            path: entry.path,
+            recursive: entry.recursive,
+          });
+        throw error;
       }
       handles.set(key, entry);
     }
@@ -585,12 +572,6 @@ export function createFilesystemWatchRegistry(
     const owner = entry;
     const subscriber: Subscriber = { listener };
     owner.subscribers.add(subscriber);
-    if (owner.unavailableReason !== null) announceAvailability(owner);
-    for (const error of attachFailures) {
-      owner.lossReported = true;
-      noteUnavailable(owner, error);
-      scheduleRetry(owner, null);
-    }
     let released = false;
     return {
       position: { epoch: owner.epoch, sequence: owner.sequence },

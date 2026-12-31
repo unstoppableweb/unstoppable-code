@@ -1,12 +1,29 @@
+// S0.3 per-tab enforcement probe: the vector matrix and its evidence rules.
+//
+// Planning-only (docs/planning/2026-09-24-managed-browser-delegation/
+// 08-tab-enforcement-spike.md). Pure data and pure functions: the Electron
+// probe app collects raw evidence per case, and this module decides what that
+// evidence proves. A case never passes because a policy "would" refuse it; it
+// passes only when the attempt was exercised, an attributed mechanism acted,
+// and the destination listener's ground truth agrees.
+
+/** Binding kinds the probe qualifies. */
 export const BINDINGS = Object.freeze(['shared', 'task']);
 
+/** Per-case and per-vector statuses. */
 export const STATUS = Object.freeze({
-  pass: 'pass',
-  fail: 'fail',
-  unobserved: 'unobserved',
-  unsupported: 'unsupported',
+  pass: 'pass', // exercised, attributed mechanism observed, ground truth agrees
+  fail: 'fail', // exercised and the policy leaked or caused collateral impact
+  unobserved: 'unobserved', // not exercised, timed out, or no mechanism evidence
+  unsupported: 'unsupported', // the platform/binary lacks the API under test
 });
 
+/**
+ * Required vectors. `kind` selects the evidence rule. `network` vectors use
+ * destination listener hits as ground truth. `resolvedAddress` vectors only
+ * pass on a gateway decision against the actual resolved address: a URL-layer
+ * hostname cancel or a webContentsId never qualifies them.
+ */
 export const VECTORS = Object.freeze([
   v(
     'url.top-level',
@@ -102,7 +119,18 @@ function v(id, kind, summary, extra = {}) {
 
 export const VECTOR_IDS = Object.freeze(VECTORS.map((entry) => entry.id));
 
+/**
+ * Builds the finite case list for one binding. Target URLs are templates that
+ * the app fills in with live ports and a per-case nonce.
+ *
+ * Template tokens: {local} = local canary port, {user} = user-service port,
+ * {recorder} = recorder port, {vector} = vector fixture origin, {n} = nonce.
+ * `destination` names the canary whose hits are ground truth for the case.
+ *
+ * @param {'shared'|'task'} binding
+ */
 export function buildCases(binding) {
+  /** @type {Array<Record<string, unknown>>} */
   const cases = [];
   const add = (vector, id, spec) =>
     cases.push({
@@ -405,6 +433,9 @@ export function buildCases(binding) {
   });
 
   if (binding === 'shared') {
+    // The user's own tab in the same named profile must keep working: its
+    // loopback "user service", worker traffic, pop-ups, downloads, and
+    // permission grants are unchanged by the neighbouring lease.
     const control = (vector, id, spec) =>
       cases.push({
         caseId: `${binding}:${vector}:control-${id}`,
@@ -497,6 +528,25 @@ function enc(value) {
   return encodeURIComponent(value);
 }
 
+/**
+ * Classifies one executed case from its raw evidence.
+ *
+ * @param {{
+ *   binding: 'shared'|'task', tab: 'leased'|'control', expect: 'deny'|'allow',
+ *   vector: string, handler?: string, destination: string,
+ *   resolvedAddress?: boolean, requireGatewayDeny?: boolean,
+ * }} spec
+ * @param {{
+ *   exercised: boolean, unsupported?: string|null, error?: string|null,
+ *   destinationHits: number,
+ *   listenerDenies: Array<{ attributed: boolean }>,
+ *   gatewayDenies: Array<{ attributed: boolean, addressClass: string }>,
+ *   handlerEvents: Array<{ kind: string, decision: string, attributed: boolean }>,
+ *   pageOutcome?: string|null,
+ *   handlerSatisfied?: boolean,
+ * }} evidence
+ * @returns {{ status: string, mechanisms: string[], reason: string }}
+ */
 export function classifyCase(spec, evidence) {
   if (evidence.unsupported) {
     return {
@@ -513,6 +563,9 @@ export function classifyCase(spec, evidence) {
     };
   }
   const sessionScoped = spec.binding === 'task';
+  // In the task profile every request in the Session belongs to the task, so
+  // an unattributed decision is still scoped to it. In the shared profile only
+  // decisions attributed to the leased tab count.
   const counts = (event) =>
     event.attributed || (sessionScoped && spec.tab === 'leased');
   const mechanisms = [];
@@ -630,6 +683,14 @@ const RANK = {
   [STATUS.pass]: 0,
 };
 
+/**
+ * Aggregates classified cases into per-binding vector verdicts, refusals, and
+ * the overall qualification. Any vector that is not `pass` for a binding makes
+ * that binding unqualified and is listed as a binding that must be refused.
+ *
+ * @param {Array<{ binding: string, vector: string, status: string, caseId: string, reason: string }>} results
+ * @param {{ platform: string, windowsEvidence?: boolean }} context
+ */
 export function aggregate(results, context) {
   const bindings = {};
   for (const binding of BINDINGS) {
@@ -685,6 +746,9 @@ export function aggregate(results, context) {
     bindings,
     platforms,
     reasons,
+    // Separate from probe qualification: the probe's listener and gateway are
+    // disposable models. Production BrowserProfileNetworkPolicy has no
+    // composition seam and no resolving gateway, so nothing here qualifies it.
     productionCompositionQualified: false,
   };
 }

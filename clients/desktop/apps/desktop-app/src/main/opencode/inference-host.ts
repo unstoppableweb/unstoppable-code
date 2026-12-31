@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
-import type { GatewayModelEntry } from '@canopy/protocol/llm-gateway';
+import {
+  AI_CREDITS_PROXY_ERROR_MARKER,
+  parseCanopyProxyError,
+  type GatewayModelEntry,
+} from '@canopy/protocol/llm-gateway';
 import {
   resolveGatewayModelEntry,
   resolveOwnerGatewayModelId,
@@ -8,7 +12,6 @@ import { getRawOpenCodeModelId } from '@canopy/execution-engine/lib/opencode-mod
 import { normalizeModelGatewayBaseUrl } from '@canopy/protocol/canopy-server';
 import { isOpenCodeGatewayRouteSupported } from '@canopy/desktop-shared/lib/opencode-gateway-models';
 import {
-  openCodeInferenceFailure,
   prepareOpenCodeInferenceRoute,
   type OpenCodeInferenceRoute,
 } from '@canopy/desktop-shared/node/opencode/inference-route';
@@ -32,11 +35,11 @@ import {
   type CanopyCloudAccountEntry,
 } from '../lib/canopy-cloud-account-store';
 import { checkModelGatewayRoute } from '../lib/model-gateway-state';
-import { LOCAL_MODEL_GATEWAY_ACCOUNT_ID } from '../lib/local-model-gateway-store';
 import {
-  isModelGatewayDeviceRoute,
-  subscribeModelGatewayDeviceChanges,
-} from '../canopy-runtime/model-gateway-custody-callers';
+  isLocalModelGatewayOrganizationId,
+  LOCAL_MODEL_GATEWAY_ACCOUNT_ID,
+  subscribeLocalModelGatewayChanges,
+} from '../lib/local-model-gateway-store';
 import { accountUsesDeviceModelGateway } from '@canopy/desktop-shared/lib/org-model-gateway';
 import { getCanopyCloudBaseUrl } from '../canopy-cloud/config';
 import { getMockLlmOrigin } from '../lib/e2e-mock-control-plane';
@@ -46,6 +49,11 @@ export interface OpenCodeInferenceLease {
   funding: 'ai-credits' | 'org-gateway';
   signal: AbortSignal;
   dispose: () => void;
+  /**
+   * Only use for a failed managed turn; preserve api_error_status on events.
+   * requestRejected is the trusted worker's explicit pre-prompt refusal flag,
+   * never inferred from an arbitrary provider message or a missing broker error.
+   */
   failureError: (
     fallback?: unknown,
     requestRejected?: boolean,
@@ -79,10 +87,12 @@ function routeFingerprint(entry: GatewayModelEntry): string {
   ]);
 }
 
+/** Explicit app inference only. Native OpenCode selections never fall back to credits. */
 export async function openOpenCodeInferenceLease(options: {
   model: string;
   sessionId: string;
   attribution: AiCreditsAttribution;
+  /** App response budget, not a claim about a provider's maximum output. */
   outputLimit: number;
   signal: AbortSignal;
 }): Promise<OpenCodeInferenceLease | null> {
@@ -126,9 +136,11 @@ export async function openOpenCodeInferenceLease(options: {
       ? 'anthropic-messages'
       : 'openai-responses';
   const funding = entry.origin === 'org-gateway' ? 'org-gateway' : 'ai-credits';
+  // The device gateway has no account behind it: the lease binds to the
+  // device gateway instead, and ends once an account names a Personal org.
   const deviceGateway =
     funding === 'org-gateway' &&
-    (await isModelGatewayDeviceRoute(entry.organizationId));
+    (await isLocalModelGatewayOrganizationId(entry.organizationId));
   const leaseIdentity = (
     account: CanopyCloudAccountEntry | null,
   ): string | undefined =>
@@ -161,9 +173,12 @@ export async function openOpenCodeInferenceLease(options: {
     if (!expectedAccount) initialAccountChanged = true;
     else if (leaseIdentity(account) !== expectedAccount) dispose();
   });
+  // Only a device change that ends this route ends the lease: removing or
+  // disabling the gateway, or moving its endpoint. Renames and model edits
+  // are checked per token read by `assertRoute`, as for hosted gateways.
   const deviceRoute = `${entry.organizationId ?? ''}|${normalizeModelGatewayBaseUrl(entry.baseUrl) ?? ''}`;
   if (deviceGateway)
-    unsubscribeDevice = subscribeModelGatewayDeviceChanges((config) => {
+    unsubscribeDevice = subscribeLocalModelGatewayChanges((config) => {
       if (
         config?.enabled &&
         `${config.organizationId}|${normalizeModelGatewayBaseUrl(config.baseUrl) ?? ''}` ===
@@ -238,6 +253,7 @@ export async function openOpenCodeInferenceLease(options: {
         throw new Error('Check your account balance before sending again.');
       return { token: credential.cskToken };
     };
+    // Resolve authority before opening a local route; no credential enters the worker contract.
     await readToken();
     const endpoint = funding === 'org-gateway' ? entry.baseUrl : cloudBaseUrl;
     if (!endpoint)
@@ -345,13 +361,64 @@ export async function openOpenCodeInferenceLease(options: {
       funding,
       signal: abort.signal,
       dispose,
-      failureError: (fallback, requestRejected) =>
-        openCodeInferenceFailure({
-          fallback,
-          ...(requestRejected !== undefined && { requestRejected }),
-          authorityUnavailable,
-          failure: capturedLease.readInferenceFailure?.(),
-        }),
+      failureError: (
+        fallback?: unknown,
+        requestRejected?: boolean,
+      ): Error & { api_error_status?: number } => {
+        const originalMessage =
+          fallback instanceof Error
+            ? fallback.message
+            : typeof fallback === 'string'
+              ? fallback
+              : undefined;
+        const fallbackMessage = originalMessage
+          ? (parseCanopyProxyError(originalMessage)?.message ?? originalMessage)
+          : undefined;
+        const failure = capturedLease.readInferenceFailure?.();
+        // Only the worker's explicit pre-prompt admission refusals bypass proxy
+        // presentation. Keep a terminal status so stale transport events cannot
+        // turn an actionable local refusal into an automatic retry.
+        if (
+          requestRejected &&
+          !authorityUnavailable &&
+          !failure &&
+          originalMessage
+        ) {
+          return Object.assign(new Error(originalMessage), {
+            api_error_status: 400,
+          });
+        }
+        const observed = failure?.proxyFailure;
+        const status = authorityUnavailable ? undefined : failure?.status;
+        const code = authorityUnavailable
+          ? 'invalid_request'
+          : observed && observed.code !== 'upstream_unavailable'
+            ? observed.code
+            : status === 401
+              ? 'credentials_unavailable'
+              : 'invalid_request';
+        const error = new Error(
+          JSON.stringify({
+            error: {
+              canopy_proxy: AI_CREDITS_PROXY_ERROR_MARKER,
+              code,
+              message: authorityUnavailable
+                ? 'The selected account or model is unavailable. Select the model again.'
+                : observed?.message ||
+                  fallbackMessage ||
+                  'OpenCode stopped this request. Send a new message to continue.',
+              ...(observed?.reason ? { reason: observed.reason } : {}),
+              ...(observed?.correlationId
+                ? { correlation_id: observed.correlationId }
+                : {}),
+            },
+          }),
+        );
+        return Object.assign(
+          error,
+          status === undefined ? {} : { api_error_status: status },
+        );
+      },
     };
   } catch (error) {
     dispose();

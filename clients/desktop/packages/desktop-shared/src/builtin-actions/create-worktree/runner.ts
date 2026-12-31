@@ -40,6 +40,7 @@ function writeOutputs(outputs: Record<string, string>): void {
   }
 }
 
+/** Writes every output empty with the typed reason, then fails the step. */
 function refuse(
   failureReason: PipelineHostFailureReason,
   message: string,
@@ -51,6 +52,11 @@ function refuse(
   throw new Error(message);
 }
 
+/**
+ * The first input only the desktop app supports, in documented order. The
+ * shared CLI service has no existing-branch option, never stacks on a base
+ * worktree, and can't reach sidebar groups or desktop setup.
+ */
 function firstDesktopOnlyInput(
   parsed: CreateWorktreeInputs,
   inputs: Record<string, string | undefined>,

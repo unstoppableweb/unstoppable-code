@@ -36,6 +36,12 @@ function shouldCoalesceExecutionEvent(event: ExecutionEvent): boolean {
   );
 }
 
+/**
+ * Bounds full execution-state IPC broadcasts while keeping durable executor
+ * persistence and main-process observers synchronous. Each execution gets at
+ * most one trailing renderer update per interval, and lifecycle boundaries
+ * supersede any queued update so stale state can never arrive after them.
+ */
 export class PipelineExecutionEventBroadcaster {
   private readonly pendingUpdates = new Map<string, PendingExecutionUpdate>();
 
@@ -89,6 +95,7 @@ export class PipelineExecutionEventBroadcaster {
 
 const rendererEventBroadcaster = new PipelineExecutionEventBroadcaster(
   (event) => {
+    // Read the live deadline after coalescing, once per actual broadcast.
     const state = withPipelineTransientRetryState(event.state);
     sendToAllWindows(
       PIPELINE_CHANNELS.EXECUTION_EVENT,
@@ -161,6 +168,11 @@ function pruneDescendantsForClearedOrTerminalExecution(
   }
 }
 
+/**
+ * Subscribes to discrete pipeline status transitions (start, pause, resume,
+ * completion, failure, cancellation) without firing on steady-state step
+ * updates.
+ */
 export function subscribePipelineLifecycleTransitions(
   listener: (event: ExecutionEvent) => void,
 ): () => void {
@@ -177,6 +189,10 @@ export function listBroadcastPausedPipelineTargets(): PipelineExecutionTarget[] 
   );
 }
 
+/**
+ * Clears cached broadcast tracking for executions removed from or restored
+ * back into the durable executions directory outside live transitions.
+ */
 export function clearBroadcastPipelineExecutionTracking(
   executionIds: readonly string[],
 ): void {
@@ -189,12 +205,13 @@ export function clearBroadcastPipelineExecutionTracking(
 }
 
 export function broadcastPipelineExecutionEvent(event: ExecutionEvent): void {
+  // Main-process seam shared by interactive runs, retries, and replayed events.
+  // The attention tracker owns the 15-second self-suppression timer. A native
+  // usage-limit status reason sets the account-wide quota latch, so on-quota
+  // AI Credits routing applies when the paused step resumes (CAN-7256).
   publishForeignPipelineActivity(event);
   syncPipelineAttention(event);
-  latchNativeQuotaFromPipelineReasons(
-    event.state.status_reasons,
-    event.state.project_id,
-  );
+  latchNativeQuotaFromPipelineReasons(event.state.status_reasons);
   rendererEventBroadcaster.publish(event);
   const previousStatus = lastBroadcastStatusByExecutionId.get(
     event.executionId,
@@ -251,4 +268,11 @@ export function broadcastPipelineExecutionEvent(event: ExecutionEvent): void {
       listener(event);
     }
   }
+}
+
+export function resetPipelineExecutionEventBroadcasterForTests(): void {
+  rendererEventBroadcaster.dispose();
+  lastBroadcastStatusByExecutionId.clear();
+  liveParentExecutionIdByExecutionId.clear();
+  pausedPipelineTargetsByExecutionId.clear();
 }

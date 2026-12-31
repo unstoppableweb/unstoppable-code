@@ -1,3 +1,9 @@
+/**
+ * The workflow designer's split edits (CAN-4224 phase 03). Each one writes
+ * the split shape `readWorkflowSplit` reads, and changes the router's routes
+ * and its paths' guards together. Step edits go through the designer's step
+ * check, so a step that reads the router refuses the edit.
+ */
 import { normalizeNeeds, type Job, type Pipeline, type Step } from './document';
 import { assignStepIds } from './normalize-pipeline';
 import {
@@ -33,6 +39,11 @@ const NOT_EDITABLE: WorkflowDesignerEditResult = {
   refusal: { kind: 'not-editable' },
 };
 
+/**
+ * `edited`, if the stack still draws the split at `jobId` as paths. A split
+ * or a new path can take the workflow past the sizes the stack projects,
+ * which would leave the split with no controls right after it applied.
+ */
 function drawn(
   edited: Pipeline,
   jobId: string,
@@ -47,6 +58,7 @@ function drawn(
   };
 }
 
+/** `base`, or `base_2`, `base_3`…: the first that `taken` doesn't hold. */
 function freeName(base: string, taken: (name: string) => boolean): string {
   if (!taken(base)) return base;
   for (let n = 2; ; n += 1) {
@@ -59,6 +71,7 @@ function hasJob(pipeline: Pipeline, jobId: string): boolean {
   return Object.prototype.hasOwnProperty.call(pipeline.jobs, jobId);
 }
 
+/** `Path N` for the first N from `from` that no label holds. */
 function freeLabel(labels: readonly string[], from: number): string {
   for (let n = from; ; n += 1) {
     const label = `Path ${String(n)}`;
@@ -75,6 +88,11 @@ function pathJob(jobId: string, key: string, label: string): Job {
   };
 }
 
+/**
+ * The jobs a split may end, from one projection: shown as cards, ending
+ * the stack (nothing needs them, so no job or step moves), and not a path,
+ * since the stack can't draw a split inside a path.
+ */
 export function splittableWorkflowJobs(
   pipeline: Pipeline,
   stack: WorkflowStack = projectWorkflowStack(pipeline),
@@ -83,6 +101,7 @@ export function splittableWorkflowJobs(
   for (const job of Object.values(pipeline.jobs))
     for (const need of normalizeNeeds(job.needs)) needed.add(need);
   const paths = workflowStackPathJobs(stack);
+  // A group job's split couldn't be drawn as paths, so it isn't offered.
   const grouped = workflowStackGroupJobs(stack);
   const splittable = new Set<string>();
   for (const key of workflowStackEditableKeys(stack)) {
@@ -106,6 +125,10 @@ export function canSplitWorkflowJob(
   return splittableWorkflowJobs(pipeline).has(jobId);
 }
 
+/**
+ * Adds a router as the last step of `jobId` and two empty paths after it.
+ * The router's step is selected, to choose what it decides on.
+ */
 export function splitWorkflowJob(
   pipeline: Pipeline,
   jobId: string,
@@ -149,6 +172,10 @@ export function splitWorkflowJob(
   return drawn({ ...inserted.pipeline, jobs }, jobId, inserted.stepIndex);
 }
 
+/**
+ * The split at `jobId` and its router step, when the stack draws it as
+ * paths: a split whose jobs the stack shows read-only is never edited.
+ */
 function editableSplit(
   pipeline: Pipeline,
   jobId: string,
@@ -162,6 +189,7 @@ function editableSplit(
   return split && router ? { split, router } : null;
 }
 
+/** `pipeline` with the router's routes set to `labels`. */
 function withRoutes(
   pipeline: Pipeline,
   split: WorkflowSplit,
@@ -178,6 +206,7 @@ function withRoutes(
   return { ...pipeline.jobs, [split.jobId]: { ...job, steps } };
 }
 
+/** Adds a path, named `Path N`, after the split's last path. */
 export function addWorkflowPath(
   pipeline: Pipeline,
   jobId: string,
@@ -198,12 +227,23 @@ export function addWorkflowPath(
 const NEEDS = /(?<![A-Za-z0-9_])needs(?![A-Za-z0-9_])/;
 const STEPS = /(?<![A-Za-z0-9_])steps(?![A-Za-z0-9_])/;
 
+/**
+ * Whether a kept path reads `needs`, in a step's `if` or any `${{ }}`: its
+ * only need is the router's job, whose route output Remove split removes.
+ */
 function readsNeeds(job: Job): boolean {
   const unguarded: Job = { ...job };
   delete unguarded.if;
   return reads(unguarded, NEEDS);
 }
 
+/**
+ * The texts a template in `text` could read, as pieces: from each `${{` to
+ * the next `${{` or the first `}}` after it, on one line or across lines.
+ * A read holds no `${{`, so every read a template could make lies whole in
+ * one piece, whatever opener the executor starts from, and the pieces never
+ * overlap, so the scan and the pieces are linear in the text's length.
+ */
 function templateBodies(text: string): readonly string[] {
   const bodies: string[] = [];
   let close = text.indexOf('}}');
@@ -220,19 +260,29 @@ function templateBodies(text: string): readonly string[] {
   return bodies;
 }
 
+/**
+ * Whether `value` (a job, a step, or one value) reads `context`, in the
+ * job's or a step's `if`, which the executor evaluates as an expression, or
+ * in any `${{ }}`. Another field named `if`, such as an environment
+ * variable, is text like any other. `context` is a pattern, or a test given
+ * each expression's text.
+ */
 export function reads(
   value: unknown,
   context: RegExp | ((expression: string, condition: boolean) => boolean),
 ): boolean {
+  // `condition` marks a whole `if` expression, rather than a template piece.
   const test = (text: string, condition = false): boolean =>
     typeof context === 'function'
       ? context(text, condition)
       : context.test(text);
+  // `holder` marks a job or a step, whose own `if` is an expression.
   const visit = (item: unknown, holder: boolean): boolean => {
     if (typeof item === 'string')
       return templateBodies(item).some((body) => test(body));
     if (Array.isArray(item)) return item.some((entry) => visit(entry, false));
     if (typeof item === 'object' && item !== null) {
+      // A send step's literal text is passed on as written, never read.
       const literal = holder ? literalWithKeys(item) : new Set<string>();
       return Object.entries(item).some(([field, entry]: [string, unknown]) => {
         if (holder && field === 'if' && typeof entry === 'string')
@@ -257,6 +307,12 @@ export function reads(
   return visit(value, true);
 }
 
+/**
+ * Who reads what the split chose, by a label that renaming or removing a
+ * path changes: a step after the router or another of its job's outputs
+ * that reads `steps`, or a kept path that reads `needs`. `removing` names a
+ * path whose own reads go with it.
+ */
 function routeReader(
   pipeline: Pipeline,
   split: WorkflowSplit,
@@ -279,6 +335,7 @@ function routeReader(
           : {}),
       };
   }
+  // Published to a caller when another workflow runs this one.
   for (const [key, value] of Object.entries(
     pipeline.jobs[split.jobId]?.outputs ?? {},
   ))
@@ -292,6 +349,7 @@ function routeReader(
   return null;
 }
 
+/** Renames a path: its route, its guard, and its job's name if it showed it. */
 export function renameWorkflowPath(
   pipeline: Pipeline,
   jobId: string,
@@ -312,6 +370,8 @@ export function renameWorkflowPath(
   const problem = workflowPathLabelProblem(label, others);
   if (problem !== null)
     return { ok: false, refusal: { kind: 'path-label', problem } };
+  // The designer never rewrites an expression: one that compares the
+  // route with the old label would stop matching.
   const reader = routeReader(pipeline, split);
   if (reader !== null) return { ok: false, refusal: { kind: 'reads', reader } };
   const labels = split.paths.map((path) =>
@@ -327,6 +387,10 @@ export function renameWorkflowPath(
   return { ok: true, pipeline: { ...pipeline, jobs } };
 }
 
+/**
+ * A manifest dependency that names a step of a job `removed` holds, which
+ * would no longer resolve; null when none does.
+ */
 function removedDependency(
   pipeline: Pipeline,
   removed: ReadonlySet<string>,
@@ -340,6 +404,7 @@ function removedDependency(
     try {
       for (const step of assignStepIds(job.steps, jobId)) gone.add(step.id);
     } catch {
+      // Steps the executor can't number: count every name as gone.
       return named[0]?.dependency ?? null;
     }
   }
@@ -355,6 +420,7 @@ function withoutJobs(
   );
 }
 
+/** Removes a path's job and its route. A split keeps two paths or more. */
 export function removeWorkflowPath(
   pipeline: Pipeline,
   jobId: string,
@@ -367,6 +433,7 @@ export function removeWorkflowPath(
     return NOT_EDITABLE;
   if (split.paths.length <= 2)
     return { ok: false, refusal: { kind: 'too-few-paths' } };
+  // A step that compares the route with the removed label would never run.
   const reader = routeReader(pipeline, split, pathJobId);
   if (reader !== null) return { ok: false, refusal: { kind: 'reads', reader } };
   const dependency = removedDependency(pipeline, new Set([pathJobId]));
@@ -388,6 +455,10 @@ export function removeWorkflowPath(
   return { ok: true, pipeline: { ...pipeline, jobs } };
 }
 
+/**
+ * Removes the router, its output and its paths. `keep` names a path whose
+ * job stays, without its guard, to run after `jobId` as before the split.
+ */
 export function removeWorkflowSplit(
   pipeline: Pipeline,
   jobId: string,
@@ -400,6 +471,7 @@ export function removeWorkflowSplit(
   const kept = split.paths.find((path) => path.jobId === keep);
   if (keep !== undefined && kept === undefined) return NOT_EDITABLE;
   const keptJob = kept ? pipeline.jobs[kept.jobId] : undefined;
+  // The kept path's only need is this job, whose route output goes.
   if (kept && keptJob && readsNeeds(keptJob))
     return {
       ok: false,
@@ -417,12 +489,15 @@ export function removeWorkflowSplit(
         reader: { kind: 'dependency', id: dependency },
       },
     };
+  // The output goes first: it reads the router, which the step check would
+  // otherwise refuse to remove.
   const outputs = Object.fromEntries(
     Object.entries(job.outputs ?? {}).filter(
       ([key]) => key !== split.outputKey,
     ),
   );
   const edited: Job = { ...job, outputs };
+  // A job the split gave its only output goes back to having none.
   if (Object.keys(outputs).length === 0) delete edited.outputs;
   const withoutOutput: Pipeline = {
     ...pipeline,

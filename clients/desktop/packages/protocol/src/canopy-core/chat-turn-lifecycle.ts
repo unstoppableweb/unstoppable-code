@@ -5,9 +5,27 @@ export type TurnOrigin = 'user' | 'steer' | 'autonomous' | 'restart';
 export interface SpawnedBy {
   taskId?: string;
   toolUseId?: string;
+  /**
+   * The task reported an event and keeps running (a Monitor's output line),
+   * rather than finishing.
+   */
   event?: true;
+  /**
+   * A scheduled prompt fired (a Claude `CronCreate` job); `toolUseId` names
+   * the call that scheduled it when only one job could have.
+   */
   scheduled?: true;
+  /**
+   * Canopy restarted the session to load tools and continued the prompt's
+   * work; `toolUseId` names the load call. Unlike the other causes, this one
+   * stays when the turn binds to its prompt.
+   */
   toolsLoaded?: true;
+  /**
+   * Another agent session sent this one a message (Claude Code's
+   * cross-session messaging). Names neither the sender nor the message: the
+   * cause is built before the chat secret backstop runs.
+   */
   peerMessage?: true;
 }
 
@@ -54,6 +72,11 @@ export interface TurnEnded extends ProducerBase, TurnBinding {
   endedAtMs: number;
   outcome: 'completed' | 'cancelled' | 'failed';
   terminalReason?: string;
+  /**
+   * The provider's elapsed wall time for the turn, including any time spent
+   * waiting on host approvals or questions. The reducer subtracts the turn's
+   * host-owned pauses, so the recorded duration is active time only.
+   */
   durationMs?: number;
   source: 'result' | 'abort-fallback' | 'turn-completed';
 }
@@ -84,6 +107,7 @@ export type ChatTurnLifecycleEvent =
   | SessionState
   | BackgroundSet;
 
+/** @deprecated Use ChatTurnLifecycleEvent. */
 export type ClaudeLifecycleEvent = ChatTurnLifecycleEvent;
 
 const identifierSchema = z.string().min(1).max(512);
@@ -241,3 +265,15 @@ export const ChatTurnLifecycleEventSchema = z.discriminatedUnion('type', [
   SessionStateSchema,
   BackgroundSetSchema,
 ]);
+
+export function isChatTurnLifecycleEvent(
+  value: unknown,
+): value is ChatTurnLifecycleEvent {
+  return ChatTurnLifecycleEventSchema.safeParse(value).success;
+}
+
+/** @deprecated Use ChatTurnLifecycleEventSchema. */
+export const ClaudeLifecycleEventSchema = ChatTurnLifecycleEventSchema;
+
+/** @deprecated Use isChatTurnLifecycleEvent. */
+export const isClaudeLifecycleEvent = isChatTurnLifecycleEvent;

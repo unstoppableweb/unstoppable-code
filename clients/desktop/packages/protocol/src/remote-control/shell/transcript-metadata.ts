@@ -1,3 +1,4 @@
+/** Durable application-generated transcript provenance; never inferred from text. */
 export type AutoResumeReason =
   | 'app_shutdown'
   | 'usage_limit'
@@ -7,6 +8,7 @@ export type AutoResumeReason =
 
 export interface AutoResumeMetadata {
   reason: AutoResumeReason;
+  /** Trusted display name captured at resume time, independent of later model changes. */
   providerName?: string;
   resumesUserMessageId?: string;
   resendsUserMessage: boolean;
@@ -82,6 +84,7 @@ export function readToolInterruption(
   return { reason, at: value.at };
 }
 
+/** Historical output is retained. Only known synthetic carriers may use this compatibility mapping. */
 export const TOOL_SETTLEMENT_OUTPUT = {
   app_restart: 'Interrupted by app restart',
   fork: 'Interrupted by fork',
@@ -89,6 +92,7 @@ export const TOOL_SETTLEMENT_OUTPUT = {
   unknown: 'Interrupted',
 } as const;
 
+/** Resume metadata may live in cached prompt_source parts on older relays. */
 export function readChatAutoResume(message: {
   autoResume?: unknown;
   parts?: readonly { kind: string; data?: unknown }[];

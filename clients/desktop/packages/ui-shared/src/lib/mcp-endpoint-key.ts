@@ -1,3 +1,9 @@
+/**
+ * The endpoint an MCP server points at: `http:<host>` for http servers and the
+ * constant `command` for command servers; `null` when an http server names no
+ * parseable host. Index rows expose only their host, so two http servers on
+ * one host are one endpoint here; callers also require a matching name.
+ */
 export function mcpEndpointKey(server: {
   type: 'command' | 'http';
   url?: string;

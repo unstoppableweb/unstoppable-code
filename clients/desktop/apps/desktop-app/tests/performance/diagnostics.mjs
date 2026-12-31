@@ -79,6 +79,8 @@ export async function stopDiagnosticTrace({
       await contentTracing.stopRecording(destination);
     }, tracePath),
   );
+  // A native stop can reject after our deadline. Observe that rejection even
+  // after this function has returned a bounded timeout.
   stopping.catch(() => undefined);
   try {
     return await Promise.race([
@@ -145,6 +147,9 @@ async function stopDiagnosticComponents({
   let mainProfile;
   let rendererProfile;
 
+  // Start the native trace stop before waiting for any optional profiler or
+  // session cleanup. Every underlying operation is invoked exactly once; a
+  // timeout reports unknown completion and only stops awaiting it.
   const traceStop = traceStarted
     ? stopDiagnosticTrace({
         electronApp,
@@ -273,6 +278,7 @@ export async function startDiagnosticCapture({
         errors: rollback.errors,
       };
     } catch {
+      // Evidence attachment must not replace the profiler start error.
       throw primary;
     }
     throw primary;

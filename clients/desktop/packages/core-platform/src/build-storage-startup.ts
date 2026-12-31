@@ -35,6 +35,7 @@ import {
   type BrandBuildIdentity,
 } from '@canopy/core-runtime/node/build-storage-startup';
 
+/** Compatibility projections; directory and alias policy require the observation. */
 export function canonicalStoragePath(path: string): string {
   return observeStoragePathSync(path).canonicalPath;
 }
@@ -43,6 +44,7 @@ export function storagePathPresent(path: string): boolean {
   return observeStoragePathSync(path).kind !== 'missing';
 }
 
+/** Trusted HOME is normalized first; owned directories beneath it cannot alias. */
 export function assertOwnedStorageDirectory(
   path: string,
 ): StoragePathObservation {
@@ -58,20 +60,25 @@ export function assertOwnedStorageDirectory(
   return observation;
 }
 
+/** Trusted host facts only; POSIX ownership never substitutes for a Windows ACL. */
 export interface InternalRootStartupObservation {
   readonly os: PlatformOperatingSystem | null;
   readonly getuid: () => number | undefined;
   readonly readWindowsAcl: (path: string) => string;
 }
 
+/** A node admitted with other accounts' allow entries (CAN-7915). */
 export interface InternalRootAcceptedTrustees {
+  /** Local log only, like the SIDs. */
   readonly path: string;
+  /** The migration folder or one of its files, or the published data root. */
   readonly role: 'internal_migration' | 'data_root';
   readonly acceptance: PlatformPermissionAcceptance;
 }
 
 type AcceptedTrusteesSink = (accepted: InternalRootAcceptedTrustees) => void;
 
+// The check runs at import time, before a host can log: hold a few until then.
 const PENDING_ACCEPTED_LIMIT = 16;
 const pendingAccepted: InternalRootAcceptedTrustees[] = [];
 let acceptedSink: AcceptedTrusteesSink | undefined;
@@ -82,6 +89,10 @@ function reportAcceptedTrustees(accepted: InternalRootAcceptedTrustees): void {
     pendingAccepted.push(accepted);
 }
 
+/**
+ * Receives every accepted node, starting with those checked before it was
+ * installed. Returns a remover; nodes checked without a sink are held again.
+ */
 export function onInternalRootTrusteesAccepted(
   sink: AcceptedTrusteesSink,
 ): () => void {
@@ -95,12 +106,14 @@ export function onInternalRootTrusteesAccepted(
 interface StartupNodeCheck {
   readonly observation: InternalRootStartupObservation;
   readonly onRefused?: (cause: PlatformPermissionCause) => void;
+  /** Set only for the migration folder, its files and the data root. */
   readonly accept?: {
     readonly role: InternalRootAcceptedTrustees['role'];
     readonly report: AcceptedTrusteesSink;
   };
 }
 
+/** Why a node is not private to this user, or `null` when it is. */
 function startupNodeRefusal(
   path: string,
   stat: BigIntStats,
@@ -151,6 +164,7 @@ function privateStartupNode(
   try {
     refusal = startupNodeRefusal(path, stat, kind, check);
   } catch (error) {
+    // The caller still refuses on the throw; only the cause is added.
     check.onRefused?.('unverifiable');
     throw error;
   }
@@ -158,6 +172,7 @@ function privateStartupNode(
   return refusal === null;
 }
 
+/** B supplies this only after strict journal and secure-completion validation. */
 export type InternalRootStartupReader = (options: {
   readonly home: string;
   readonly identity: BrandBuildIdentity;
@@ -169,24 +184,30 @@ export type InternalRootStartupReader = (options: {
     transactionId: string;
     completedAtMs: number;
   }) => void;
+  /** Closed cause only, for diagnostics; the state alone decides admission. */
   readonly onPrivacyRefused?: (cause: PlatformPermissionCause) => void;
+  /** Defaults to the process-wide sink `onInternalRootTrusteesAccepted` installs. */
   readonly onTrusteesAccepted?: (
     accepted: InternalRootAcceptedTrustees,
   ) => void;
 }) => InternalRootStartupState;
 
+/** The validator belongs to B; this adapter supplies only synchronous filesystem facts. */
 export const readInternalRootStartup: InternalRootStartupReader = (options) => {
   const accepted: InternalRootAcceptedTrustees[] = [];
   const state = readInternalRootStartupState({
     ...options,
     onTrusteesAccepted: (node) => accepted.push(node),
   });
+  // Only an admitted startup reports: a later refusal is the outcome to log.
   if (state !== 'unsupported') {
     const report = options.onTrusteesAccepted ?? reportAcceptedTrustees;
     for (const node of accepted) {
       try {
         report(node);
-      } catch {}
+      } catch {
+        // A warning never decides admission.
+      }
     }
   }
   return state;
@@ -207,6 +228,7 @@ function readInternalRootStartupState({
 }: Parameters<InternalRootStartupReader>[0] & {
   readonly onTrusteesAccepted: AcceptedTrusteesSink;
 }): InternalRootStartupState {
+  // The startup disposition record beside these stays strict.
   const strict: StartupNodeCheck = {
     observation,
     ...(onPrivacyRefused && { onRefused: onPrivacyRefused }),
@@ -273,10 +295,13 @@ function readInternalRootStartupState({
           journal.secureRelocation !== 'complete'
         )
           return 'incomplete';
+        // Do not inspect the retained predecessor or a payload fingerprint: normal
+        // writes are allowed after completion. Only the published root is authoritative.
         if (!storagePathPresent(destination)) return 'incomplete';
         const published = assertOwnedStorageDirectory(destination).stat;
         if (!published) return 'incomplete';
         const root = lstatSync(destination, { bigint: true });
+        // B's POSIX identity remains numeric; NTFS file IDs must never round.
         const publicationIdentity =
           observation.os === 'win32'
             ? `${root.dev}:${root.ino}`
@@ -300,6 +325,8 @@ function readInternalRootStartupState({
             source: journal.identity.source,
             destination: journal.identity.destination,
             transactionId: journal.transactionId,
+            // Completion is the journal's last write; ordinary root/chat writes
+            // do not advance this cutoff. Rebuild requires a stopped host.
             completedAtMs: Number(stat.mtimeMs),
           });
         }
@@ -349,6 +376,8 @@ function readInternalRootStartupState({
       return 'unsupported';
     }
   }
+  // B refuses unjournaled staging too: absence of the predecessor is not a
+  // fresh-install signal when a discarded/missing journal left a migration tree.
   if (
     assertOwnedStorageDirectory(`${destination}.migration-staging`).kind !==
     'missing'
@@ -406,6 +435,10 @@ function readInternalRootStartupState({
       return 'unsupported';
     }
   }
+  // A standalone destination is an independently created internal installation.
+  // Only an absent or truly empty predecessor has no history to migrate. Check
+  // this after migration/startup-choice evidence, without creating either root.
+  // If predecessor history also exists, neither is automatically merged/adopted.
   if (
     assertOwnedStorageDirectory(source).kind === 'missing' ||
     readdirSync(source).length === 0
@@ -428,6 +461,7 @@ export function installInternalRootStartupReader(
   readInternalRoot = reader;
 }
 
+/** Read-only, synchronous guard so import-time writers cannot precede admission. */
 export function assertHostBuildStorageStartup(options: {
   readonly home: string;
   readonly identity: BrandBuildIdentity;
@@ -474,6 +508,7 @@ export function assertHostBuildStorageStartup(options: {
     });
   } catch (error) {
     if (!(error instanceof BuildStorageStartupRefused)) throw error;
+    // Every refused node ends the read, so a recorded cause decided the state.
     const cause =
       internalState === 'unsupported' || internalState === 'incomplete'
         ? privacy
@@ -490,6 +525,7 @@ export function assertHostBuildStorageStartup(options: {
   }
 }
 
+/** Any accepting daemon or unqualified probe refuses a cold relocation. */
 export async function assertSecureStorageDaemonStopped(
   address: string,
 ): Promise<void> {

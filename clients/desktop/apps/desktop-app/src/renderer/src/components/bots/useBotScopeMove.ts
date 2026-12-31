@@ -14,6 +14,7 @@ import {
 } from '@/lib/workspaceContextSelection';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
+/** Resolves once a context switch has restored the window's selection. */
 function selectionRestored(): Promise<void> {
   if (!isWorkspaceContextSelectionRestoring()) return Promise.resolve();
   return new Promise((resolve) => {
@@ -25,6 +26,14 @@ function selectionRestored(): Promise<void> {
   });
 }
 
+/**
+ * CAN-10684: after a move, the window follows the Bot to its scope. Main
+ * owns the switch and broadcasts it to every window; it clears the main
+ * window's worktree or task selection, so a caller opens the Bot after
+ * this resolves. `target` carries the organization ID as the organization
+ * list has it, which main's membership check compares. A refused switch is
+ * reported and the Bot still opens.
+ */
 async function followBotScope(target: WorkspaceContext): Promise<void> {
   if (!organizationProjectsAvailable()) return;
   const store = useWorkspaceContextStore.getState();
@@ -44,6 +53,14 @@ async function followBotScope(target: WorkspaceContext): Promise<void> {
   await selectionRestored();
 }
 
+/**
+ * CAN-10684 rules H and J: moves a custom Bot to `target` through main (one
+ * keyed write of its scope and the unpins outside it, at the revision the
+ * person saw), then switches the window to `target`. A retry of the same
+ * choice for the same Bot and revision reuses its idempotency key, so an
+ * answer lost after the move landed replays it. Resolves whether the move
+ * landed. `null` when this host can't edit the Bot.
+ */
 export function useBotScopeMove(
   bots: BotsClient | undefined,
 ): ((bot: BotRecord, target: WorkspaceContext) => Promise<boolean>) | null {

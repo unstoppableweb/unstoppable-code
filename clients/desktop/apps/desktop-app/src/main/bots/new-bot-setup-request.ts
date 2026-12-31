@@ -1,3 +1,11 @@
+/**
+ * CAN-10626 (R-B6a): a Bot proposal card's Set up, checked again in main
+ * before the main window opens the New Bot setup. The request names the
+ * proposal; a bad name refuses it. Each prefill field is read on its own, and
+ * one that doesn't pass is dropped, so the setup opens with the rest. Only
+ * the four fields are read: nothing else the request carries reaches the
+ * setup, and nothing in it turns anything on (R-B6c).
+ */
 import { BotProposalIdSchema } from '@canopy/core-runtime/node/bots/proposal-store';
 import {
   BOT_DESCRIPTION_MAX_LENGTH,
@@ -14,6 +22,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { validateId } from '../lib/validation';
 
+/** An own field of a plain request object; nothing from its prototype. */
 function field(value: unknown, key: string): unknown {
   if (
     typeof value !== 'object' ||
@@ -35,12 +44,14 @@ function isValidId(value: unknown, label: string): value is string {
   }
 }
 
+/** One line, at most `max` characters; empty is none. */
 function oneLine(value: unknown, max: number): string | null {
   if (typeof value !== 'string') return null;
   const line = value.replace(/\s+/g, ' ').trim().slice(0, max).trimEnd();
   return line === '' ? null : line;
 }
 
+/** A proposal's avatar: an icon or one emoji, never image bytes. */
 function readGlyph(value: unknown): BotGlyph | null {
   const parsed = BotGlyphWriteSchema.safeParse(value);
   return parsed.success &&
@@ -49,6 +60,7 @@ function readGlyph(value: unknown): BotGlyph | null {
     : null;
 }
 
+/** Saved projects only, in order, once each; one that can't be checked is dropped. */
 async function readPins(
   value: unknown,
   projectExists?: (projectId: string) => Promise<boolean>,
@@ -66,6 +78,8 @@ async function readPins(
   ].slice(0, BOT_PLACEMENT_MAX_PINS);
   if (candidates.length === 0) return [];
   if (!projectExists) {
+    // One owner query for the entire prefill. As with an unreadable index,
+    // a daemon outage leaves the rest of the proposal usable.
     try {
       const { readBotSetupPinsInDaemon } =
         await import('../lib/daemon-bot-setup-route');
@@ -80,6 +94,7 @@ async function readPins(
   return candidates.filter((_pin, index) => saved[index] === true);
 }
 
+/** The checked request, or null when it doesn't name a proposal. */
 export async function readNewBotSetupRequest(
   value: unknown,
   projectExists?: (projectId: string) => Promise<boolean>,

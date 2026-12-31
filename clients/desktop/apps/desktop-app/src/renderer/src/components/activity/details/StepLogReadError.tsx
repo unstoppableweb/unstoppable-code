@@ -2,6 +2,7 @@ import type { JSX } from 'react';
 import { ErrorBanner } from '@canopy/ui-shared/components';
 import type { StepLogReadFailure } from '@/stores/pipelineStepLogStore';
 
+/** A live step log that never loaded, above whatever output arrived since. */
 export function StepLogReadError({
   failure,
 }: {

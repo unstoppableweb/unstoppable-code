@@ -1,3 +1,5 @@
+// Narrow entry: the rail model and renderer only. Importing it never loads a
+// settings page, payment editors, Stripe, charts or the memory graph.
 export {
   ACCOUNT_NAV_ITEMS,
   accountNavItem,

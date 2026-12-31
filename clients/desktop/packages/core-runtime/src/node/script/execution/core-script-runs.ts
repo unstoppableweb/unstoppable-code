@@ -18,8 +18,10 @@ import type { LocalWorkerExecution } from '../../operations/local-worker';
 import type { OperationServicePort } from '../../operations/service';
 import type { ScriptExecutionObserver } from './worker-scripts';
 
+/** The parent operation of one script run; its child is the dispatch. */
 export const CORE_SCRIPT_RUN_KIND = 'core.script.run';
 const WORKER_SCRIPT_EXECUTE = 'worker.script.execute';
+/** Whose receipts a keyed run's operation records. */
 const RUN_RECEIPT_CALLER = 'core.script.run';
 
 function digest(value: unknown): string {
@@ -28,6 +30,7 @@ function digest(value: unknown): string {
     .digest('hex')}`;
 }
 
+/** What a keyed run's execution id is bound to. */
 interface ScriptRunIdentity {
   workspaceId: string | undefined;
   worktreeId: string | undefined;
@@ -84,6 +87,7 @@ function isPlaneQualifiedCode(
   return /^(core|worker)\.[^.]+\..+$/.test(code);
 }
 
+/** A recorded failure as an error payload, keeping a plane-qualified code. */
 function toErrorPayload(failure: OperationFailure): CanopyErrorPayload {
   const { code, ...rest } = failure;
   return code !== undefined && isPlaneQualifiedCode(code)
@@ -95,14 +99,23 @@ export interface CoreScriptRunRequest {
   params: Omit<WorkerScriptExecuteParams, 'executionId'> & {
     executionId?: string;
   };
+  /** What started the run: a client, a hook, an automation or the system. */
   origin: OperationOrigin;
   owner: OperationOwner;
+  /**
+   * Admit the run under a receipt keyed by its execution id and bound to its
+   * workspace, worktree and script key. A key already held starts nothing:
+   * the run fails as already started, or as reused for another script.
+   */
   keyed?: boolean;
 }
 
 export interface CoreScriptRunOptions {
+  /** Cancels the run through its operation, from any caller. */
   signal?: AbortSignal;
+  /** In-process observation of the run; see {@link ScriptExecutionObserver}. */
   observer?: ScriptExecutionObserver;
+  /** The principal recorded on a cancellation the signal requests. */
   cancelledBy?: string;
 }
 
@@ -122,16 +135,35 @@ export type CoreScriptRunResult =
   | {
       status: 'failed';
       executionId: string;
+      /** Null when nothing was admitted, as for a refused keyed run. */
       operationId: string | null;
       error: CanopyErrorPayload | null;
     };
 
+/**
+ * A keyed run already started under an execution id: still in this process,
+ * or recorded by its receipt in the operation ledger, whose `core.script.run`
+ * rows are kept. `conflict` is the key held for another script.
+ */
 export type CoreScriptRunLookup =
   | { status: 'in_flight' }
   | { status: 'conflict' }
   | { status: 'completed'; result: WorkerScriptExecuteResult }
   | { status: Exclude<OperationRecord['status'], 'completed'> };
 
+/**
+ * Core-side script runs (CAN-4143). Each run is a `core.script.run`
+ * operation whose child is the `worker.script.execute` dispatch to the local
+ * worker, recorded with its target, lease and secret fingerprints before the
+ * process starts (CAN-4132):
+ *
+ * - Any client cancels a run through `core.operation.cancel`; the
+ *   cancellation reaches the dispatch and stops that process.
+ * - Runs are `lost` across a restart: neither the parent nor the dispatch
+ *   is run again, and the run log reports the run as lost.
+ * - A script that exits non-zero is a completed run with a `failed` result;
+ *   the operation fails only when the worker could not run it.
+ */
 interface InFlightScriptRun extends ScriptRunIdentity {
   stop: AbortController;
   settled: Promise<CoreScriptRunResult>;
@@ -142,6 +174,7 @@ export class CoreScriptRuns {
     private readonly options: {
       operations: OperationServicePort;
       localWorker: LocalWorkerExecution;
+      /** The worker's in-process observation, until CAN-5087's stream. */
       observe: (
         executionId: string,
         observer: ScriptExecutionObserver,
@@ -152,12 +185,18 @@ export class CoreScriptRuns {
       domain: 'core.script',
       kinds: [CORE_SCRIPT_RUN_KIND],
       restartClass: 'lost',
+      // The dispatch is cancelled with its parent and stops the process;
+      // the run then finishes this operation.
       cancel: () => Promise.resolve('requested'),
     });
   }
 
   private readonly inFlight = new Map<string, InFlightScriptRun>();
 
+  /**
+   * Runs a script. Until the run settles, {@link cancelInFlight} stops it by
+   * scope and script key, including before the worker has seen it.
+   */
   run(
     request: CoreScriptRunRequest,
     runOptions: CoreScriptRunOptions = {},
@@ -194,6 +233,13 @@ export class CoreScriptRuns {
     return settled;
   }
 
+  /**
+   * The keyed run a caller already started with this execution id, if any. A
+   * caller that derives the id from its own request uses it so a retry
+   * never starts a second run, including after a restart or when the first
+   * answer was lost. The id held for another script, workspace or worktree
+   * is a conflict.
+   */
   async find(target: {
     workspaceId: string;
     worktreeId: string;
@@ -213,12 +259,18 @@ export class CoreScriptRuns {
     if (recorded.status === 'key-reused') return { status: 'conflict' };
     const { operation } = recorded;
     if (operation.status !== 'completed') return { status: operation.status };
+    // A completed run always records the worker's result as its outcome.
     const result = WorkerScriptExecuteResultSchema.safeParse(operation.outcome);
     return result.success
       ? { status: 'completed', result: result.data }
       : { status: 'failed' };
   }
 
+  /**
+   * Stops the in-flight runs of a script key, or one of them, wherever they
+   * are: waiting for admission, dispatching, or running on the worker. Resolves
+   * with each stopped run's result once it has settled.
+   */
   async cancelInFlight(target: {
     workspaceId: string;
     worktreeId: string;
@@ -322,6 +374,7 @@ export class CoreScriptRuns {
         result: dispatched.result,
       });
     } catch (error) {
+      // A run cancelled before its dispatch was admitted ran nothing.
       const current = await operations
         .get(parent.operationId)
         .catch(() => null);

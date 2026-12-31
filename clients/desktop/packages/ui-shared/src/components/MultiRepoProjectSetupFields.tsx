@@ -32,6 +32,7 @@ export interface MultiRepoProjectSetupFieldsProps {
   readonly error?: string | null;
 }
 
+/** A list this long is easier to search than to scan. */
 const SEARCH_MIN_OPTIONS = 7;
 const LOADING_ROW_SAMPLES = [
   'organization/repository',
@@ -40,6 +41,7 @@ const LOADING_ROW_SAMPLES = [
   'organization/longer-repository-name',
 ];
 
+/** Controlled fields: eligibility, expansion, persistence and cloning stay outside. */
 export function MultiRepoProjectSetupFields({
   name,
   onNameChange,
@@ -62,6 +64,7 @@ export function MultiRepoProjectSetupFields({
         .includes(normalized),
     );
   }, [options, searchQuery]);
+  // An active query keeps its field: a refresh can shorten the list under it.
   const showSearch = options.length >= SEARCH_MIN_OPTIONS || searchQuery !== '';
   return (
     <div
@@ -76,6 +79,7 @@ export function MultiRepoProjectSetupFields({
             maxLength={256}
             onChange={(event) => onNameChange(event.target.value)}
             disabled={disabled}
+            // The setup error is about the whole form, not this field.
             aria-describedby={error ? `${id}-error` : undefined}
           />
         )}
@@ -122,6 +126,7 @@ export function MultiRepoProjectSetupFields({
             actionTestId="multi-repo-setup-clear-search"
           />
         ) : (
+          // The inset keeps each control's focus ring inside the scroller.
           <div
             className="flex max-h-[40vh] min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-x-hidden overflow-y-auto p-1"
             data-testid="multi-repo-setup-options"

@@ -22,6 +22,7 @@ import {
 
 const noop = (): void => undefined;
 
+/** A card-width frame, so rows show at the width the Activity card gives them. */
 function CardFrame({
   children,
 }: {
@@ -30,6 +31,11 @@ function CardFrame({
   return <div className="flex w-68 flex-col">{children}</div>;
 }
 
+/**
+ * The parts of an Activity card section: items (plain, clickable, disabled,
+ * long text, with quiet facts and actions), group labels, notes, the quiet
+ * Show more row and a block of text.
+ */
 export function ActivityCardSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

@@ -1,3 +1,10 @@
+/**
+ * Fits a Slack thread image (CAN-7749) to what one tool result may carry.
+ * Pure over a decoded image, so tests drive it without Electron; the port
+ * decodes with `nativeImage`.
+ */
+
+/** The parts of Electron's `NativeImage` the fitter uses. */
 export interface FitImageSource {
   isEmpty(): boolean;
   getSize(): { width: number; height: number };
@@ -21,10 +28,14 @@ export interface FittedImage {
 
 export type FitImageOutcome =
   | { readonly ok: true; readonly image: FittedImage }
+  /** Decoded, but no encode within the step limit fit the budget. */
   | { readonly ok: false; readonly reason: 'over_budget' }
+  /** Not decodable, and the original is over the budget. */
   | { readonly ok: false; readonly reason: 'undecodable' };
 
+/** The longest edge a provider reads at full detail. */
 export const SLACK_IMAGE_MAX_EDGE_PX = 1_568;
+/** At most this many encodes per image. */
 export const SLACK_IMAGE_MAX_ENCODES = 6;
 const QUALITY_STEPS = [85, 75, 65] as const;
 const MIN_EDGE_PX = 160;
@@ -57,6 +68,14 @@ function scaledToEdge(image: FitImageSource, edge: number): FitImageSource {
     : image.resize({ height: edge, quality: 'good' });
 }
 
+/**
+ * Scales the longest edge to at most 1,568 px and re-encodes as JPEG,
+ * stepping quality and then size down until the bytes fit `budgetBytes`, in
+ * at most six encodes. A PNG or JPEG that already fits unchanged passes
+ * through. An image that can't be decoded passes through only when it fits;
+ * GIF and WebP that decode are always re-encoded, so an animation becomes
+ * its first frame.
+ */
 export function fitSlackImage(
   bytes: Buffer,
   mimeType: string,
@@ -90,12 +109,15 @@ export function fitSlackImage(
     if (encoded.byteLength > 0 && encoded.byteLength <= budgetBytes)
       return passThrough(encoded, 'image/jpeg', image.getSize());
     if (qualityIndex < QUALITY_STEPS.length - 1 && encode === 0) {
+      // One quality step first: small overshoots fit without losing pixels.
       qualityIndex += 1;
       continue;
     }
     const { width, height } = image.getSize();
     const edge = Math.max(width, height);
     if (edge <= MIN_EDGE_PX) break;
+    // JPEG size scales roughly with pixel count, so shrink each edge by the
+    // square root of the overshoot, with a margin.
     const ratio = Math.sqrt(budgetBytes / Math.max(1, encoded.byteLength));
     const nextEdge = Math.max(
       MIN_EDGE_PX,

@@ -17,6 +17,10 @@ type SelectionTab = Pick<
   | 'executionHarnessExplicitlyChosen'
 >;
 
+/**
+ * The harness a model change names or keeps from the tab, without the model's
+ * assignment: keeps an explicit OpenCode chat on its captured runtime.
+ */
 export function resolveChatModelChangeKeptHarness(
   tab: SelectionTab | undefined,
   model: string,
@@ -32,6 +36,7 @@ export function resolveChatModelChangeKeptHarness(
   );
 }
 
+/** The kept harness, else the model's assignment. */
 export function resolveChatModelChangeHarness(
   tab: SelectionTab | undefined,
   model: string,
@@ -43,6 +48,7 @@ export function resolveChatModelChangeHarness(
   );
 }
 
+/** Native IDs name their runtime; additional choices need the host catalog. */
 export function supportsChatHarnessChoice(
   model: string,
   harness: ModelHarness,
@@ -53,10 +59,12 @@ export function supportsChatHarnessChoice(
   );
 }
 
+/** Native provider configuration and host-managed billing use distinct histories. */
 export function isNativeOpenCodeSelection(model: string | undefined): boolean {
   return Boolean(model && isOpenCodeModel(resolveRuntimeModel(model) ?? model));
 }
 
+/** Terminal chats reserve an ID before their first turn; native IDs retain history. */
 export function hasChatContinuationSession(
   tab: Pick<
     PersistedChatTab,

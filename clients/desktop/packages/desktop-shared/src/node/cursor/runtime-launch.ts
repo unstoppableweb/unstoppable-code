@@ -6,6 +6,7 @@ export interface CursorLaunch {
   readonly prefix: readonly string[];
 }
 
+/** Launcher argv for an installed pinned version; does not check the files. */
 export function resolveCursorLaunch(
   root: string,
   version: string,

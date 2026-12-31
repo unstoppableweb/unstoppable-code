@@ -25,6 +25,7 @@ interface LinuxSecureStorageOptions {
   readonly passwordStoreOverride?: string;
 }
 
+/** Configure Chromium before app readiness; production always uses libsecret. */
 export function configureLinuxSecureStorage(
   commandLine: Pick<CommandLine, 'appendSwitch'>,
   options: LinuxSecureStorageOptions,
@@ -67,6 +68,7 @@ const failureMessages: Record<SecureStorageFailureCode, string> = {
   SECURE_STORAGE_DECRYPT_FAILED: 'Secure storage decryption failed',
 };
 
+/** An operation failure with only safe, portable diagnostic metadata. */
 export class SecureStorageOperationError extends Error {
   readonly secureStorageFailure: SecureStorageFailure;
   readonly code: SecureStorageFailureCode;
@@ -77,6 +79,7 @@ export class SecureStorageOperationError extends Error {
   constructor(failure: SecureStorageFailure) {
     super(failureMessages[failure.code]);
     this.name = 'SecureStorageOperationError';
+    // Explicit projection prevents extra domain/native fields from escaping.
     this.secureStorageFailure = Object.freeze({
       version: 1,
       code: failure.code,
@@ -129,6 +132,7 @@ function isBackendState(value: unknown): value is SecureStorageBackendState {
   );
 }
 
+/** Validate attached domain metadata and return only the contract fields. */
 export function getSecureStorageFailure(
   error: unknown,
 ): SecureStorageFailure | null {
@@ -165,6 +169,7 @@ function operationError(
   operation: SecureStorageFailure['operation'],
   options: SafeStorageReadOptions = {},
 ): SecureStorageOperationError {
+  // Diagnostics report the remembered provider state, re-checked after failures.
   return new SecureStorageOperationError(
     failureDescriptor(code, operation, getSafeStorageStatus(options)),
   );
@@ -180,6 +185,7 @@ function nativeAvailability(
     if (typeof available === 'boolean') return available;
   } catch (error) {
     if (error instanceof SafeStorageWriteError) throw error;
+    // Native diagnostics must not become a cause or serialized descriptor.
   }
   throw operationError('SECURE_STORAGE_PROBE_FAILED', 'probe', options);
 }
@@ -209,11 +215,13 @@ function encrypt(text: string): Buffer {
     throw new SafeStorageWriteError({ state: 'unavailable', backend: null });
   }
   try {
+    // The lower facade classifies again using the very instance it encrypts.
     return storage.encryptString(text);
   } catch (error) {
     if (error instanceof SafeStorageWriteError) throw error;
     const failure = getSecureStorageFailure(error);
     if (failure) throw new SecureStorageOperationError(failure);
+    // The remembered provider state may be stale; classify against a fresh one.
     recheckSafeStorageAfterFailure();
     throw operationError('SECURE_STORAGE_ENCRYPT_FAILED', 'write');
   }
@@ -228,19 +236,34 @@ function decrypt(ciphertext: Buffer, options: SafeStorageReadOptions): string {
   try {
     return storage.decryptString(ciphertext);
   } catch (error) {
+    // Preserve the operation's validated classification before any fresh probe:
+    // a subsequently healthy helper cannot turn a timeout into corrupt data.
     const failure = getSecureStorageFailure(error);
     if (failure) throw new SecureStorageOperationError(failure);
+    // The remembered provider state may be stale; classify against a fresh one.
     recheckSafeStorageAfterFailure();
     throw operationError('SECURE_STORAGE_DECRYPT_FAILED', 'read', options);
   }
 }
 
+/**
+ * Re-check the Linux provider for a secure storage notice: `retry` is the
+ * person's explicit recovery and goes through helper recovery when the
+ * parent's native initialization failed; `shown` keeps a displayed notice
+ * current, throttled. Resolves whether the state changed; always false on
+ * macOS and Windows.
+ */
 export function recheckSecretStorage(
   trigger: SafeStorageRecheckTrigger,
 ): Promise<boolean> {
   return recheckSafeStorage(trigger);
 }
 
+/**
+ * Reads, status and writes use the remembered Linux provider state; see
+ * safe-storage.ts for when it is checked again. Spawn reads also reuse
+ * recovery outcomes.
+ */
 export function getSecretStoragePolicy(
   options: SafeStorageReadOptions = {},
 ): SecretStoragePolicy {
@@ -257,10 +280,19 @@ export function getSecretStoragePolicy(
   });
 }
 
+/**
+ * Historical plaintext exception for environment values only, never tokens.
+ *
+ * The exception still applies when an Electron `safeStorage` provider exists
+ * and reports encryption unavailable. When there is no Electron `safeStorage`
+ * context at all (e.g. before app readiness or outside Electron), `encode()`
+ * throws `SafeStorageWriteError` instead of writing plaintext.
+ */
 export function getEnvironmentValueWritePolicy(): EnvironmentValueWritePolicy {
   const availability = (): boolean => {
     const storage = getReadableSafeStorage({ requireSecureProvider: true });
     if (storage === null) {
+      // Refuse the plaintext exception when no Electron safeStorage context exists.
       throw new SafeStorageWriteError({ state: 'unavailable', backend: null });
     }
     return nativeAvailability(storage);
@@ -270,6 +302,7 @@ export function getEnvironmentValueWritePolicy(): EnvironmentValueWritePolicy {
   try {
     encryptionAvailable = availability();
   } catch (error) {
+    // Display availability must not throw or turn a failed write attempt into plaintext.
     availabilityFailure =
       error instanceof Error
         ? error
@@ -281,6 +314,8 @@ export function getEnvironmentValueWritePolicy(): EnvironmentValueWritePolicy {
       text: string,
     ): ReturnType<EnvironmentValueWritePolicy['encode']> => {
       if (availabilityFailure !== undefined) throw availabilityFailure;
+      // Encrypt revalidates independently; only plaintext needs a fresh availability check.
+      // Never downgrade an encrypted decision, even if native availability changes.
       return encryptionAvailable || availability()
         ? { kind: 'encrypted', value: encrypt(text) }
         : { kind: 'plain-text', value: text };

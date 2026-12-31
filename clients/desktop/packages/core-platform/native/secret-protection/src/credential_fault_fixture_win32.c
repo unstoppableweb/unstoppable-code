@@ -1,3 +1,4 @@
+/* Test-only build of the production entrypoint with deterministic failure/entry hooks. */
 #include "credential_context_win32.h"
 #include <node_api.h>
 #include <stdbool.h>
@@ -82,6 +83,7 @@ static napi_status fault_resolve(napi_env env, napi_deferred deferred, napi_valu
   napi_status status;
   if (consume(4)) return napi_generic_failure;
   status = napi_resolve_deferred(env, deferred, value);
+  /* A successfully returned copy belongs to JS, not the native cleanup path. */
   if (status == napi_ok) copied_secret = NULL;
   return status;
 }
@@ -90,6 +92,7 @@ static napi_status fault_queue(napi_env env, napi_async_work work) {
 }
 static BOOL observe_write(volatile LONG *cancellation, PCREDENTIALW credential, DWORD flags) {
   BOOL result = CredWriteW(credential, flags);
+  /* Cancellation after submission cannot turn a landed write into a no-effect rejection. */
   if (consume(5)) InterlockedExchange(cancellation, 1);
   return result;
 }
@@ -121,6 +124,7 @@ static napi_value audit(napi_env env, napi_callback_info info) {
 static napi_value wait_entry(napi_env env, napi_callback_info info) {
   napi_value value;
   (void)info;
+  /* Only the fixture blocks JS, to observe the production worker's actual lock-wait entry. */
   napi_get_boolean(env, WaitForSingleObject(waiting, 2000) == WAIT_OBJECT_0, &value);
   return value;
 }

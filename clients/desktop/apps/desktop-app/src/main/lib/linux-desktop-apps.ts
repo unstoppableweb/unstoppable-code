@@ -129,6 +129,7 @@ async function readEntry(
     if (!decodedTryExec || !(await linuxExecutable(decodedTryExec)))
       return undefined;
   }
+  // Executable identity takes precedence over untrusted category labels.
   const kind = terminalCommand ? 'terminal' : category(values, parsed.command);
   if (
     !kind ||
@@ -153,6 +154,7 @@ export async function detectLinuxDesktopApps(): Promise<DetectedApp[]> {
   const index = await desktopFileIndex(roots);
   const icon = createLinuxIconResolver(roots);
   const result: DetectedApp[] = [];
+  // Serial async reads bound both descriptor pressure and main-thread parsing.
   for (const [id, file] of Array.from(index.entries())) {
     const entry = await readEntry(`linux:${id}`, file);
     if (entry)
@@ -178,6 +180,8 @@ export async function linuxDesktopLaunchSpec(
     hasUnsafeDesktopArgument(cwd)
   )
     return undefined;
+  // Do not trust cached descriptors or paths: repeat precedence and availability
+  // checks at launch, including newly added higher-priority tombstones.
   const file = (await desktopFileIndex(linuxDataRoots())).get(
     appId.slice('linux:'.length),
   );

@@ -1,3 +1,13 @@
+// CAN-9815: a due Bot or Orchestrator routine waits while the usage limit of
+// the provider it runs on is on, then runs once when the CAN-9814 lock
+// releases. The scheduler (`runDueCheck`) keeps the routine due at the held
+// occurrence; this module decides whether to hold (rule P) and keeps the
+// persisted waiting record (rule V). It makes no usage read of its own.
+//
+// Rule P is a heuristic over what the run is expected to start on: a native
+// Claude or Codex subscription model, not routed through AI Credits. Anything
+// it can't read is not held, so the routine runs as it did before.
+
 import type {
   AiCreditsRoutingState,
   ScheduledActivity,
@@ -12,24 +22,36 @@ import {
   usageWaitIsCurrent,
 } from '@canopy/desktop-shared/lib/automation-usage-wait';
 
+// Rule V's predicate and the provider allow-list live in desktop-shared, so
+// the views that show the waiting record read it the same way (slice 3).
 export {
   USAGE_HOLD_PROVIDERS,
   type UsageHoldProvider,
+  usageWaitIsCurrent,
 } from '@canopy/desktop-shared/lib/automation-usage-wait';
 
+/** What a due Bot routine's run starts on, as the scheduler read it. */
 export interface BotRoutineRun {
   model: string | undefined;
+  /** The destination chat's AI Credits routing, for a send to a chat. */
   aiCreditsRouting?: AiCreditsRoutingState;
 }
 
 export interface UsageHoldDependencies {
   isLocked: (provider: UsageHoldProvider) => boolean;
+  /** Whether a send on `provider` would route through AI Credits now. */
   routesThroughAiCredits: (
     provider: UsageHoldProvider,
     tabRouting: AiCreditsRoutingState | undefined,
   ) => boolean;
 }
 
+/**
+ * The native subscription a model is billed to: a Claude- or Codex-managed
+ * model (an Agent route by its base model). AI gateway, Ollama, other
+ * harnesses and unknown models are not, so they never wait. A model the host
+ * catalog doesn't list is read as automation dispatch reads it.
+ */
 export function nativeUsageProvider(
   model: string | undefined,
 ): UsageHoldProvider | undefined {
@@ -48,6 +70,7 @@ export function nativeUsageProvider(
   return provider === 'claude' || provider === 'codex' ? provider : undefined;
 }
 
+/** Rule P: the locked provider a Bot routine's run waits for, if any. */
 export function usageHoldProvider(
   run: BotRoutineRun,
   deps: UsageHoldDependencies,
@@ -59,12 +82,18 @@ export function usageHoldProvider(
   return provider;
 }
 
+/** Drops a record that no longer counts. Returns whether it changed. */
 export function dropStaleUsageWait(activity: ScheduledActivity): boolean {
   if (!activity.usageLimitWait || usageWaitIsCurrent(activity)) return false;
   delete activity.usageLimitWait;
   return true;
 }
 
+/**
+ * Sets the waiting record for a held occurrence, or drops it when the
+ * routine is not held. Writes only on a change, so a routine that keeps
+ * waiting doesn't rewrite the file every tick. Returns whether it changed.
+ */
 export function recordUsageWait(
   activity: ScheduledActivity,
   provider: UsageHoldProvider | undefined,

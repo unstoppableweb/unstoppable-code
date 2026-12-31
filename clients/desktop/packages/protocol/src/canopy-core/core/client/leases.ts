@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+// Nested core modules use ../../ for common canopy-core contracts.
+
 import {
   CANOPY_INTERFACE_KINDS,
   CanopyRequestMetadataSchema,
@@ -18,6 +20,7 @@ const LEASE_ERROR_CODES = [
   'core.client.lease.notFound',
 ] as const;
 
+// The lease is bound to the authenticated connection, never named in params.
 export const CoreClientLeaseAcquireParamsSchema = z.strictObject({
   clientInstanceId: id,
   interfaceKind: z.enum(CANOPY_INTERFACE_KINDS).exclude(['worker']),

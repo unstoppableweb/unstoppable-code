@@ -1,10 +1,12 @@
-import { dirname } from 'node:path';
-import { confinedFsFor, type ConfinedFs } from './confined-fs';
+import { open } from 'node:fs/promises';
 import {
   recordChatStorageFileSync,
   recordChatStorageFileWrite,
 } from '../chat-storage-activity';
 
+/** Explicit adapter for the desktop ES5 compilation target. It keeps sync
+ * iterables lazy and closes upstream generators when consumers stop early.
+ */
 export async function* iterateAsync<T>(
   values: Iterable<T> | AsyncIterable<T>,
 ): AsyncGenerator<T> {
@@ -107,10 +109,29 @@ function serializeJsonPrimitive(
   return null;
 }
 
+/**
+ * A value whose serialized form is at most about this many characters is
+ * written with one native `JSON.stringify` call. Escaping can expand a string
+ * up to six times, so one call stays bounded at a few hundred KB of output,
+ * well under a millisecond; larger values keep the yielding walker.
+ */
 export const NATIVE_JSON_MAX_CHARS = 64 * 1024;
+/** Deeper values take the walker, which has no recursion limit. */
 const NATIVE_JSON_MAX_DEPTH = 64;
+/** The longest JSON form of a number, as in `-2.2250738585072014e-308`. */
 const NUMBER_JSON_CHARS = 24;
 
+/**
+ * Whether `value` is plain JSON data whose serialized form fits `maxChars`:
+ * strings, numbers, booleans, `null`, `undefined` and symbols, in arrays and
+ * in objects with the `Object` or `null` prototype, none with a `toJSON`.
+ * Only for those does native `JSON.stringify` write exactly the bytes of the
+ * walker below; for example it unwraps a boxed `Number`, which the walker
+ * writes as `{}`. The walk stops as soon as the budget or the depth limit is
+ * exceeded, so it costs at most about `maxChars` of work, and a cycle ends at
+ * the depth limit. Enumerable getters are read here and again when
+ * serializing, as they are by any two serializations.
+ */
 function isSmallPlainJsonValue(
   value: unknown,
   pretty: boolean,
@@ -120,6 +141,7 @@ function isSmallPlainJsonValue(
   const stack: Array<{ value: unknown; depth: number }> = [{ value, depth: 0 }];
   for (let frame = stack.pop(); frame !== undefined; frame = stack.pop()) {
     const current = frame.value;
+    // Pretty output adds a newline and indentation before each member.
     if (pretty) budget -= 2 * frame.depth + 1;
     if (typeof current === 'string') {
       budget -= current.length + 2;
@@ -133,6 +155,7 @@ function isSmallPlainJsonValue(
     ) {
       budget -= 5;
     } else if (typeof current !== 'object') {
+      // Functions can carry `toJSON`; BigInt can inherit one.
       return false;
     } else {
       if (frame.depth >= NATIVE_JSON_MAX_DEPTH) return false;
@@ -162,6 +185,11 @@ function isSmallPlainJsonValue(
   return true;
 }
 
+/**
+ * The native serialization of a small plain value, exactly as the cooperative
+ * walker would write it, or `undefined` when the value must take the walker.
+ * A top-level value JSON cannot represent writes nothing, as in the walker.
+ */
 export function nativeJsonText(
   value: unknown,
   pretty: boolean,
@@ -174,13 +202,21 @@ export function nativeJsonText(
 }
 
 export interface CooperativeJsonWriteOptions {
-  files?: ConfinedFs;
   pretty: boolean;
+  /**
+   * Values are already serialized, bounded JSON text. Writes them verbatim
+   * rather than serializing again; callers own JSON validity and row limits.
+   * This mode retains the same durability and instrumentation seam.
+   */
   serializedValues?: boolean;
   separator?: string;
   trailingSeparator?: boolean;
   append?: boolean;
   shouldAbort?: () => boolean;
+  /**
+   * Overrides {@link NATIVE_JSON_MAX_CHARS}. `0` writes every value with the
+   * walker; tests use it to compare both paths.
+   */
   nativeMaxChars?: number;
 }
 
@@ -198,13 +234,17 @@ export function isCooperativeJsonWriteAbortedError(
   );
 }
 
+/**
+ * Serialize one or more JSON values without letting a large transcript keep
+ * Electron main on one synchronous `JSON.stringify()` call. Compact mode is
+ * suitable for JSONL because each value remains on exactly one logical line.
+ */
 export async function writeJsonValuesCooperatively(
   filePath: string,
   values: Iterable<unknown> | AsyncIterable<unknown>,
   options: CooperativeJsonWriteOptions,
 ): Promise<number> {
-  const files = options.files ?? confinedFsFor(dirname(filePath));
-  const handle = await files.open(filePath, options.append ? 'a' : 'w');
+  const handle = await open(filePath, options.append ? 'a' : 'w');
   let buffer = '';
   let bytesWritten = 0;
   let charsSinceYield = 0;
@@ -290,6 +330,7 @@ export async function writeJsonValuesCooperatively(
         options.nativeMaxChars ?? NATIVE_JSON_MAX_CHARS,
       );
       if (native !== undefined) {
+        // Same buffering, yielding and abort checks as the walker's frames.
         append(native);
         if (buffer.length >= JSON_WRITE_CHUNK_CHARS) {
           await flush();
@@ -455,6 +496,7 @@ export async function writeJsonValuesCooperatively(
     }
     await flush();
     await handle.sync();
+    // Work counters: a no-op unless the file belongs to chat storage.
     recordChatStorageFileWrite(filePath, bytesWritten, true);
     recordChatStorageFileSync(filePath);
   } finally {
@@ -463,6 +505,7 @@ export async function writeJsonValuesCooperatively(
   return bytesWritten;
 }
 
+/** Write bounded, already serialized values without another JSON walk. */
 export function writeSerializedJsonValuesCooperatively(
   filePath: string,
   values: Iterable<string> | AsyncIterable<string>,

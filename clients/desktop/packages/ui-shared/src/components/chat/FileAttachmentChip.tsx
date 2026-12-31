@@ -1,4 +1,4 @@
-import { Button, ControlButton } from '../../primitives/Button';
+import { ControlButton } from '../../primitives/Button';
 import {
   memo,
   useId,
@@ -18,6 +18,7 @@ export interface FileAttachmentChipProps {
   readonly onOpen?: () => void;
 }
 
+/** Compact file chip shared by message attachment surfaces. */
 export const FileAttachmentChip = memo(function FileAttachmentChip({
   filename,
   icon,
@@ -26,10 +27,13 @@ export const FileAttachmentChip = memo(function FileAttachmentChip({
   onMouseLeave,
   onOpen,
 }: FileAttachmentChipProps): JSX.Element {
+  // Session replay records attributes, so the name lives only in blocked
+  // text and the controls name it through aria-describedby.
   const nameId = useId();
   const label = (
     <>
       {icon ?? (
+        // The type comes from the name, so it is blocked with it.
         <FileTypeIcon filename={filename} className={REPLAY_BLOCK_CLASS} />
       )}
       <span
@@ -43,7 +47,7 @@ export const FileAttachmentChip = memo(function FileAttachmentChip({
   );
   return (
     <span
-      className="inline-flex max-w-full items-center gap-1 pointer-coarse:gap-3 rounded-md border bg-fg-primary/[0.04] px-2 py-1 text-xs fg-secondary"
+      className="inline-flex max-w-full items-center gap-1 rounded-md border bg-fg-primary/[0.04] px-2 py-1 text-xs fg-secondary"
       data-testid="file-attachment-chip"
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
@@ -56,24 +60,21 @@ export const FileAttachmentChip = memo(function FileAttachmentChip({
           onClick={onOpen}
           aria-label="Open attached file"
           aria-describedby={nameId}
-          presentation="agent-block-output"
-          appearance={{ layout: 'icon', touch: 'contained' }}
+          presentation="attachment-open"
         >
           {label}
         </ControlButton>
       )}
       {onDownload !== undefined && (
-        <Button
-          variant="ghost"
-          size="2xs"
-          iconOnly
-          className="-my-0.5"
+        <ControlButton
+          type="button"
           onClick={onDownload}
           aria-label="Download attached file"
           aria-describedby={nameId}
+          presentation="attachment-download"
         >
           <DownloadIcon size="sm" aria-hidden="true" />
-        </Button>
+        </ControlButton>
       )}
     </span>
   );

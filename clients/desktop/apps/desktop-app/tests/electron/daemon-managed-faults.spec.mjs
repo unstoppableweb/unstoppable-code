@@ -1,8 +1,8 @@
+// Isolated fault qualification complements daemon-survival-leases.spec.mjs's single
+// production-length lease proof per composition. Never combine account faults:
+// one revocation pauses every paid route and could mask another fault's result.
 import { test } from '@playwright/test';
-import {
-  GATEWAY_FAULTS,
-  runNativeSurvivalBatch,
-} from './nativeSurvivalFixture.mjs';
+import { runNativeSurvivalBatch } from './nativeSurvivalFixture.mjs';
 
 test.skip(
   !['darwin', 'linux'].includes(process.platform),
@@ -19,29 +19,6 @@ for (const mode of ['governed-native', 'ai-credits']) {
       'disconnected',
     ]) {
       test(`${mode} ${provider} isolates ${condition} after quit without billing fallback`, async ({}, testInfo) => {
-        test.setTimeout(360_000);
-        await runNativeSurvivalBatch(
-          {
-            mode,
-            provider,
-            adverseConditions: [condition],
-            qualifyLease: false,
-          },
-          testInfo,
-        );
-      });
-    }
-  }
-}
-
-for (const [mode, conditions] of Object.entries(GATEWAY_FAULTS)) {
-  for (const provider of ['claude', 'codex']) {
-    for (const condition of conditions) {
-      const title =
-        condition === 'key-rotated'
-          ? `${mode} ${provider} finishes on a key rotated after quit`
-          : `${mode} ${provider} isolates ${condition} after quit without a fallback route`;
-      test(title, async ({}, testInfo) => {
         test.setTimeout(360_000);
         await runNativeSurvivalBatch(
           {

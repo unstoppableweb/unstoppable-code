@@ -11,6 +11,12 @@ import {
 } from './actions';
 import { conversationActionCatalog } from './catalog';
 
+/**
+ * Host-owned reads of the conversation behind the current messaging channel
+ * tab's request (CAN-9004). The host takes the tab and its channel from the
+ * call's runtime, never from the model, and refuses outside a channel tab
+ * or for a channel with no earlier messages to read.
+ */
 export interface ConversationPort<H> {
   read(
     input: { cursor?: string },

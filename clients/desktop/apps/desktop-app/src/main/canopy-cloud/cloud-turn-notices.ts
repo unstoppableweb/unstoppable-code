@@ -2,13 +2,22 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+/**
+ * A note this desktop keeps on a turn it sent to a cloud chat (CAN-6176, D9
+ * revised): the turn used the last published copy of a skill because its
+ * republish failed or timed out. Names only, never content. CAN-6267 moves
+ * these onto the message itself.
+ */
 export interface CloudTurnNotice {
   kind: 'capability_copy_stale';
   name: string;
 }
 
+/** Turns kept per chat; the oldest go first. */
 export const MAX_NOTED_TURNS_PER_CHAT = 20;
+/** Notes kept per turn. */
 export const MAX_NOTICES_PER_TURN = 5;
+/** Chats kept per file; the least recently noted go first. */
 export const MAX_NOTED_CHATS = 500;
 const MAX_NAME_LENGTH = 256;
 
@@ -19,8 +28,13 @@ interface NotedChat {
 
 const FILE_NAME = 'cloud-turn-notices.json';
 
+/** The file's format: entries in an envelope. A bare map is version 0. */
 const FILE_VERSION = 1;
 
+/**
+ * The file's entries, or 'newer' when a later version of the app wrote it:
+ * this one then reads nothing and never overwrites it.
+ */
 function readEntries(filePath: string): Record<string, unknown> | 'newer' {
   let parsed: unknown;
   try {
@@ -74,13 +88,21 @@ function parseChat(value: unknown): NotedChat | null {
   return { updatedAt: record.updatedAt, turns };
 }
 
+/**
+ * Notes on cloud chat turns, keyed by account, chat and message (CAN-6176).
+ * Bounded per turn, per chat and per file, and pruned with the chat.
+ */
 export class CloudTurnNoticeStore {
-  constructor(private readonly filePath: string) {}
+  constructor(
+    private readonly filePath: string,
+    private readonly now: () => string = (): string => new Date().toISOString(),
+  ) {}
 
   static inDataDir(dataDir: string): CloudTurnNoticeStore {
     return new CloudTurnNoticeStore(path.join(dataDir, FILE_NAME));
   }
 
+  /** An unreadable file, or one a newer app wrote, reads as no notes. */
   private read(): Record<string, NotedChat> {
     const entries = readEntries(this.filePath);
     if (entries === 'newer') return {};
@@ -92,6 +114,7 @@ export class CloudTurnNoticeStore {
     return chats;
   }
 
+  /** The notes on each noted turn of one chat, by message id. */
   list(accountId: string, chatId: string): Record<string, CloudTurnNotice[]> {
     const chat = this.read()[chatKey(accountId, chatId)];
     return Object.fromEntries(
@@ -119,7 +142,7 @@ export class CloudTurnNoticeStore {
       })),
     });
     chats[key] = {
-      updatedAt: new Date().toISOString(),
+      updatedAt: this.now(),
       turns: turns.slice(-MAX_NOTED_TURNS_PER_CHAT),
     };
     const kept = Object.entries(chats)
@@ -128,6 +151,7 @@ export class CloudTurnNoticeStore {
     this.write(Object.fromEntries(kept));
   }
 
+  /** Forgets a chat's notes, as deleting or archiving the chat does. */
   prune(accountId: string, chatId: string): void {
     const chats = this.read();
     const key = chatKey(accountId, chatId);

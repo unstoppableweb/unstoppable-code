@@ -28,6 +28,7 @@ interface PostHogScreenTrackerOptions {
   allowsCapture: () => boolean;
   onAdopted: (listener: (sessionId: string) => void) => () => void;
   onCaptureAvailable: (listener: () => void) => () => void;
+  /** Runs with the route being left, before its leave and the next view. */
   onRouteLeave?: (route: PostHogRoute) => void;
   pageLifecycle?: PageLifecycleTarget;
 }
@@ -38,6 +39,14 @@ export interface PostHogScreenTracker {
   dispose(): void;
 }
 
+/**
+ * Owns one renderer window's manual PostHog screen lifecycle.
+ *
+ * The four state variables are deliberately explicit: the latest route, the
+ * route with an admitted page view, the capture gate, and the closed state.
+ * Session super properties help SDK consumers, while `before_send` remains
+ * the authoritative outbound route stamp.
+ */
 export function createPostHogScreenTracker({
   sdk,
   source,
@@ -58,7 +67,9 @@ export function createPostHogScreenTracker({
   const safely = (action: () => void): void => {
     try {
       action();
-    } catch {}
+    } catch {
+      // Product instrumentation must never perturb renderer state changes.
+    }
   };
 
   const registerRoute = (): void => {
@@ -114,6 +125,8 @@ export function createPostHogScreenTracker({
     if (closed || pageExited || enabled === captureEnabled) return;
     captureEnabled = enabled;
     if (!enabled) {
+      // The runtime controller has already closed the gate. Clear the admitted
+      // interval without trying to force a leave through that closed gate.
       admittedRoute = null;
       unsubscribeSource?.();
       unsubscribeSource = undefined;

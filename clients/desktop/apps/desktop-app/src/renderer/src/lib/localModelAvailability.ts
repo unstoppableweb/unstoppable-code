@@ -1,5 +1,4 @@
 import { useSyncExternalStore } from 'react';
-import { sameJsonValue } from '@canopy/app-state';
 import { isOllamaSupportedOnPlatform } from '@canopy/desktop-shared/platform-capabilities';
 import {
   getModelDisplayName,
@@ -17,21 +16,15 @@ let reading: OllamaReading;
 const listeners = new Set<() => void>();
 let stopWatching: (() => void) | undefined;
 
-function sameAvailability(left: OllamaReading, right: OllamaReading): boolean {
-  if (left === undefined || right === undefined) return left === right;
-  return (
-    left.ok === right.ok &&
-    left.port === right.port &&
-    sameJsonValue(left.installedModelIds, right.installedModelIds)
-  );
-}
-
 function publish(next: OllamaReading): void {
-  if (sameAvailability(reading, next)) return;
   reading = next;
   for (const listener of listeners) listener();
 }
 
+/**
+ * One window-wide watch, started by the first composer on a local model and
+ * stopped with the last: a member who never uses Ollama never reads it.
+ */
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   if (!stopWatching) {
@@ -117,12 +110,17 @@ function noSubscription(): () => void {
 }
 
 export type LocalModelAvailability =
+  /** No completed answer yet, or the server is starting: no warning. */
   | 'unknown'
   | 'available'
+  /** A completed read found no running server. */
   | 'unreachable'
+  /** A running server that doesn't have this model. */
   | 'not-installed'
+  /** Ollama is off in this build: waiting or starting it can't help. */
   | 'disabled';
 
+/** Exported for scratch tests. */
 export function classifyLocalModelAvailability(
   model: ChatModel,
   current: OllamaReading,
@@ -142,8 +140,10 @@ export interface LocalModelUnavailable {
     LocalModelAvailability,
     'unknown' | 'available'
   >;
+  /** Readable even when the catalog has no row for the stored ID. */
   readonly modelLabel: string;
   readonly reason: string;
+  /** Whether Settings › Ollama can fix it. */
   readonly actionable: boolean;
 }
 
@@ -153,6 +153,7 @@ function readableLocalModelLabel(model: ChatModel): string {
 }
 
 const REASONS: Record<LocalModelUnavailable['availability'], string> = {
+  // The chat keeps its local model: nothing is sent anywhere else.
   unreachable:
     'Ollama isn’t reachable. Check its connection in settings. This chat stays on its local model.',
   'not-installed':
@@ -160,6 +161,13 @@ const REASONS: Record<LocalModelUnavailable['availability'], string> = {
   disabled: 'Local models aren’t available in this app.',
 };
 
+/**
+ * Whether the composer's local Ollama model can run right now (CAN-8293),
+ * from Ollama's own reads, never from the registry snapshot alone. `null`
+ * for a model that isn't local, and while availability is unknown or fine.
+ * The warning clears as soon as a read finds the model, without reopening
+ * the chat.
+ */
 export function useLocalModelUnavailable(
   model: ChatModel | undefined,
 ): LocalModelUnavailable | null {

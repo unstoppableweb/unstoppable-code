@@ -12,11 +12,23 @@ import { pluginDisplayAuthor } from '../lib/official-marketplace-products';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 import { Heading } from '../primitives/Heading';
 
+// ---------------------------------------------------------------------------
+// Narrow structural prop types
+//
+// These are deliberately minimal shapes covering only the fields the sections
+// render. Desktop passes its richer `@canopy/desktop-shared` types
+// (`DetectedMcpServerInfo`, `MarketplaceInfo`, `PluginInfo`,
+// `McpServerData`) via structural compatibility — do NOT import
+// `@canopy/desktop-shared` here; ui-shared must stay pure.
+// ---------------------------------------------------------------------------
+
+/** Fallback display fields read off the detected server row. */
 export interface McpPluginSectionServer {
   readonly pluginName?: string;
   readonly marketplaceId?: string;
 }
 
+/** Plugin display fields rendered by {@link PluginSection}. */
 export interface McpPluginSectionPlugin {
   readonly name: string;
   readonly version?: string;
@@ -30,6 +42,7 @@ export interface McpPluginSectionPlugin {
   };
 }
 
+/** Marketplace display fields rendered by {@link PluginSection}. */
 export interface McpPluginSectionMarketplace {
   readonly name: string;
   readonly description?: string;
@@ -37,26 +50,36 @@ export interface McpPluginSectionMarketplace {
   readonly sourceUrl?: string;
 }
 
+/** Resolved plugin + marketplace context for a plugin-sourced MCP server. */
 export interface McpPluginSectionContext {
   readonly marketplace: McpPluginSectionMarketplace | null;
   readonly plugin: McpPluginSectionPlugin | null;
 }
 
+/** One configuration variant rendered by {@link StandaloneConfigsSection}. */
 export interface McpStandaloneConfig {
   readonly id: string;
   readonly name: string;
   readonly description?: string;
   readonly enabled: boolean;
+  // Only names and whether a token is set are shown; values may be
+  // stored-secret references rather than text.
   readonly envVars: Readonly<Record<string, unknown>>;
   readonly extraArgs: readonly string[];
   readonly extraHeaders: Readonly<Record<string, unknown>>;
   readonly authToken?: unknown;
 }
 
+/** Standalone server payload rendered by {@link StandaloneConfigsSection}. */
 export interface McpStandaloneConfigsData {
   readonly configs: readonly McpStandaloneConfig[];
 }
 
+/**
+ * The author the section credits: the product's vendor for an official listing
+ * OpenAI maintains on another vendor's behalf, as every plugin surface credits
+ * it, and otherwise the plugin's own declared author.
+ */
 function pluginSectionAuthor(
   server: McpPluginSectionServer,
   plugin: McpPluginSectionPlugin | null | undefined,
@@ -79,6 +102,7 @@ const SAMPLE_PLUGIN_CONTEXT: McpPluginSectionContext = {
   },
 };
 
+/** The plugin and marketplace facts. */
 function PluginSectionCard({
   server,
   context,
@@ -89,6 +113,7 @@ function PluginSectionCard({
   const author = pluginSectionAuthor(server, context.plugin);
   return (
     <Surface variant="subtle" padding="default" gap="inline">
+      {/* One label width for both lists, so their values line up. */}
       <FactList labelWidth="6rem" rowGap="2" labelTone="secondary">
         <Fact label="Plugin">
           {context.plugin?.name ?? server.pluginName ?? '—'}
@@ -156,6 +181,10 @@ function PluginSectionCard({
   );
 }
 
+/**
+ * "Plugin & Marketplace" section of the MCP server details view: the plugin's
+ * facts, then the marketplace's under a rule.
+ */
 export function PluginSection({
   server,
   loading,
@@ -201,6 +230,7 @@ export function PluginSection({
   );
 }
 
+/** One configuration's settings: names only, never secret values. */
 export function McpConfigFacts({
   config,
 }: {
@@ -213,6 +243,7 @@ export function McpConfigFacts({
       )}
       {config.extraArgs.length > 0 && (
         <Fact label="Extra args" mono fit="break-all">
+          {/* Args often carry API keys inline. */}
           <span className={REPLAY_BLOCK_CLASS}>
             {config.extraArgs.join(' ')}
           </span>
@@ -230,15 +261,26 @@ export function McpConfigFacts({
   );
 }
 
+/** A local MCP server's connection: how it runs and where it points. */
 export interface McpConnectionFactsProps {
+  /** Where the server comes from, for a detected server. */
   readonly source?: string | undefined;
+  /** The server's name inside its plugin, for a plugin server. */
   readonly pluginServerName?: string | undefined;
   readonly type: 'command' | 'http';
+  /** Shown for an HTTP server. */
   readonly url?: string | undefined;
+  /** The full command line; rendered replay-blocked (args carry keys). */
   readonly commandLine?: string | undefined;
+  /** Whether OAuth is configured; omitted hides the fact. */
   readonly oauth?: boolean | undefined;
 }
 
+/**
+ * The connection facts of a local MCP server, in the fact list the web MCP
+ * detail uses (design call 4A, 2026-10-31). The desktop MCP page and the MCP
+ * details dialog both render it.
+ */
 export function McpConnectionFacts({
   source,
   pluginServerName,
@@ -298,6 +340,7 @@ const SAMPLE_CONFIGS: readonly McpStandaloneConfig[] = [
   },
 ];
 
+/** One card per configuration: its name, state, description and keys. */
 function StandaloneConfigCards({
   configs,
 }: {
@@ -323,6 +366,10 @@ function StandaloneConfigCards({
   );
 }
 
+/**
+ * "Configurations" section of a standalone MCP server: one card per
+ * configuration. The MCP details dialog and the desktop MCP page render it.
+ */
 export function StandaloneConfigsSection({
   loading,
   error,

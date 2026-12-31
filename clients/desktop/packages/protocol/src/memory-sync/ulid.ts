@@ -85,6 +85,11 @@ export interface MemoryUlidFactoryOptions {
   randomBytes?: (length: number) => Uint8Array;
 }
 
+/**
+ * Within one millisecond, and when the clock steps back, the factory keeps the
+ * last timestamp and increments the random part, so each ID sorts after the
+ * previous one even when the wall clock does not move forward.
+ */
 export function createMemoryUlidFactory(
   options: MemoryUlidFactoryOptions = {},
 ): () => string {

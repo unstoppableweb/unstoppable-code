@@ -1,3 +1,11 @@
+/*
+ * Native evidence for ADR 7 migration admission (CAN-4504 VA-2). Inert: no
+ * production migration host serves this yet (CAN-4933 lands disabled). Evidence lives only in the
+ * host's WeakMap, keyed by an opaque handle; it is never serialized and never
+ * crosses remote control. Each capture happens once, after the peer's frame
+ * 1, and is never repeated (R-7). There is no LOCAL_PEERPID field.
+ */
+
 import type {
   MigrationLaunchChannel,
   MigrationLinuxArtifact,
@@ -18,10 +26,14 @@ export interface MigrationProcessToken {
   readonly pidversion: number;
 }
 
+/** Signing facts the native code check read for the peer. */
 export interface MigrationCodeSigning {
+  /** Leaf certificate OU; null when unsigned or ad hoc. */
   readonly teamId: string | null;
   readonly identifier: string;
+  /** `info[CanopyBuildId]`, when the bundle has one. */
   readonly buildId: string | null;
+  /** Dynamic `kSecCodeInfoStatus`, including `CS_RUNTIME`. */
   readonly codeFlags: number;
   readonly cdhash: string;
 }
@@ -29,34 +41,47 @@ export interface MigrationCodeSigning {
 export type MigrationPeerCapture =
   | {
       readonly kind: 'captured';
+      /** The peer's audit token, captured once after its frame 1. */
       readonly token: MigrationProcessToken;
+      /** The audit token the code check resolved; differs after an exec. */
       readonly codeToken: MigrationProcessToken;
       readonly signing: MigrationCodeSigning;
+      /** The requirement text the native check evaluated, and its verdict. */
       readonly requirement: {
         readonly text: string;
         readonly satisfied: boolean;
       };
+      /** §3.2.6 static validity check: raises the bar only when it runs. */
       readonly staticCheck: 'passed' | 'failed' | 'not-run';
     }
+  /** The peer exited or outlived its end; never retried another way (R-13). */
   | { readonly kind: 'peer-gone'; readonly errno: 'EINVAL' | 'ENOTCONN' }
   | { readonly kind: 'capture-failed' };
 
+/** What the daemon captured about the process on its fd 3. */
 export interface MigrationDarwinLauncherEvidence {
   readonly os: 'darwin';
+  /** Started with the fixed `--migration-channel`, not attached later. */
   readonly launched: boolean;
+  /** fd 3's socket family and type; null when fd 3 is not a socket. */
   readonly fd3: { readonly family: string; readonly type: string } | null;
+  /** CLOEXEC was set on fd 3 before the daemon spawned anything. */
   readonly fd3CloexecAtStartup: boolean;
+  /** `getppid()` at daemon startup. */
   readonly startupParentPid: number;
+  /** `getppid()` at capture. */
   readonly captureParentPid: number;
   readonly peer: MigrationPeerCapture;
 }
 
+/** What Electron main captured about the daemon it spawned (R-12). */
 export interface MigrationDarwinDestinationEvidence {
   readonly os: 'darwin';
   readonly spawned: MigrationProcessToken & { readonly unreaped: boolean };
   readonly peer: MigrationPeerCapture;
 }
 
+/** Legacy unavailable capture, retained for disabled host adapters. */
 export interface MigrationUnsupportedOsEvidence {
   readonly os: 'win32' | 'linux';
 }
@@ -73,6 +98,7 @@ export type MigrationDestinationEvidence =
   | MigrationLinuxDestinationEvidence
   | MigrationUnsupportedOsEvidence;
 
+/** Code-signing value shapes; none admits a quote, so requirements stay literal. */
 export const MIGRATION_SIGNING_PATTERNS = Object.freeze({
   cdhash: /^[0-9a-f]{40}$/,
   teamId: /^[A-Z0-9]{10}$/,
@@ -95,12 +121,17 @@ class MalformedEvidence extends Error {}
 
 type Fields = Readonly<Record<string, unknown>>;
 
+/**
+ * Copies an object's own fields once, so a getter or proxy cannot answer
+ * differently on a later read. Everything after reads only the copy.
+ */
 function plain(value: unknown): Fields {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     throw new MalformedEvidence();
   return Object.fromEntries(Object.entries(value));
 }
 
+/** Exactly `keys`: an unknown field (say, a peer pid) is malformed. */
 function exact(copy: Fields, keys: readonly string[]): Fields {
   const present = Object.keys(copy);
   if (
@@ -233,6 +264,7 @@ function socket(
   });
 }
 
+/** Unsupported-OS variants carry exactly `os`. */
 function unsupportedOs(copy: Fields): MigrationUnsupportedOsEvidence | null {
   const os = copy.os;
   if ((os !== 'win32' && os !== 'linux') || Object.keys(copy).length !== 1)
@@ -241,6 +273,7 @@ function unsupportedOs(copy: Fields): MigrationUnsupportedOsEvidence | null {
   return Object.freeze({ os });
 }
 
+/** Any throw, including a getter's or a proxy trap's, is malformed. */
 function parse<T>(read: () => T): T | null {
   try {
     return read();
@@ -249,6 +282,7 @@ function parse<T>(read: () => T): T | null {
   }
 }
 
+/** A deep-frozen copy of launcher evidence, or null when malformed. */
 export function readMigrationLauncherEvidence(
   value: unknown,
 ): MigrationLauncherEvidence | null {
@@ -280,6 +314,7 @@ export function readMigrationLauncherEvidence(
   });
 }
 
+/** A deep-frozen copy of destination evidence, or null when malformed. */
 export function readMigrationDestinationEvidence(
   value: unknown,
 ): MigrationDestinationEvidence | null {
@@ -362,6 +397,7 @@ function linuxIdentity(value: unknown): MigrationLinuxProcessIdentity {
   });
 }
 
+/** Host-only deep copy. Never converts a timestamp/start identity to a number. */
 export function readMigrationProcessIdentity(
   value: unknown,
 ): MigrationProcessIdentity | null {
@@ -560,11 +596,18 @@ function linuxDestination(copy: Fields): MigrationLinuxDestinationEvidence {
 }
 
 export interface MigrationEvidenceEntry {
+  /** Null when the native capture was malformed. */
   readonly evidence: MigrationLauncherEvidence | null;
 }
 
+/** Host-only. The native transport attaches; admission looks up. */
 export interface MigrationEvidenceStore {
+  /**
+   * Copies the capture once and returns the opaque handle frames on this
+   * channel arrive with. The handle carries nothing and serializes to `{}`.
+   */
   attach(capture: unknown): object;
+  /** Null for any value `attach` did not return, and for retired handles. */
   lookup(handle: object): MigrationEvidenceEntry | null;
   retire(handle: object): void;
 }

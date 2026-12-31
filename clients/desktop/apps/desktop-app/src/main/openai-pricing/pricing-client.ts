@@ -159,3 +159,10 @@ export function getOpenAiPricingForCostingSync(): OpenAiPricingCacheState {
 export function prewarmOpenAiPricingCache(): void {
   void getOpenAiPricingForCosting();
 }
+
+export function resetOpenAiPricingCacheForTest(): void {
+  memoryCache = undefined;
+  diskLoadAttempted = false;
+  refreshPromise = null;
+  failedRefreshCount = 0;
+}

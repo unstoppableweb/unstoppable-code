@@ -14,6 +14,14 @@ import {
   type NoticeGalleryEntry,
 } from './noticeStateGalleryData';
 
+/**
+ * Reference page for every inline notice the app can raise, reachable from
+ * the sidebar More menu in dev and E2E builds. Each row is the shared
+ * `Notice` with the props the shipping component hands it (copy, intent,
+ * actions, dismissal), so the family can be swept in one place with hot
+ * reload while iterating. Buttons are inert.
+ */
+
 const INTENTS = ['neutral', 'attention', 'destructive', 'positive'] as const;
 
 function GalleryNotice({ entry }: { entry: NoticeGalleryEntry }): JSX.Element {
@@ -55,6 +63,11 @@ function GalleryNotice({ entry }: { entry: NoticeGalleryEntry }): JSX.Element {
   );
 }
 
+/**
+ * Flag gate at the PAGE as well as the menu entry: `notice-states` stays in
+ * the App Advisor navigation allowlist, so a packaged build could still be
+ * navigated here by name. With the flag off the page renders a placeholder.
+ */
 export function NoticeStateGalleryPage(): JSX.Element {
   if (!isNoticeStatesPageEnabled()) {
     return (
@@ -76,6 +89,8 @@ export function NoticeStateGalleryPage(): JSX.Element {
 
 function NoticeStateGalleryContent(): JSX.Element {
   return (
+    // The page sits inside `<main>`, which already scrolls; one constrained
+    // scroller owns the overflow, as on the other state galleries.
     <Surface
       variant="pane"
       extent="parent"

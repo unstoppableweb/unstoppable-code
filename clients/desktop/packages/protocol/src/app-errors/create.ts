@@ -144,12 +144,15 @@ function classify(
   });
 }
 
+/** The shape main recorded for a restored IPC rejection, under its reference.
+ * An invalid or unreadable value falls back to ordinary classification. */
 function restoredIpcAppError(value: unknown): AppError | undefined {
   const carried = safeErrorProperty(value, IPC_RESTORED_APP_ERROR);
   if (carried === undefined) return undefined;
   try {
     const parsed = AppErrorSchema.safeParse(carried);
     if (!parsed.success) return undefined;
+    // The re-parse drops advice a host attached to the shape it restored.
     attachOperationRetryAdvice(parsed.data, operationRetryAdviceFor(carried));
     return parsed.data;
   } catch {
@@ -157,6 +160,7 @@ function restoredIpcAppError(value: unknown): AppError | undefined {
   }
 }
 
+/** A system code only when it matches the allowlist; the getter may throw. */
 function errnoDetail(value: Error): { errno?: string } {
   try {
     const errno = AppErrorErrnoSchema.safeParse(Reflect.get(value, 'code'));
@@ -176,8 +180,10 @@ export function toAppError(
   value: unknown,
   options: ToAppErrorOptions = {},
 ): AppError | undefined {
+  // Only inspection is untrusted. Invalid configuration/clock/crypto may throw.
   try {
     const error = classify(value, options);
+    // Lets shared UI read the operation's retry advice from the error itself.
     if (error)
       attachOperationRetryAdvice(error, readOperationRetryAdvice(value));
     return error;

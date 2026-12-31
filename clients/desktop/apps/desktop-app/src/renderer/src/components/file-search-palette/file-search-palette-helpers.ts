@@ -1,5 +1,8 @@
 import type { FileSearchResult } from '@/lib/fuzzySearch';
 
+// `MatchSegment` + `splitMatchSegments` now live with the shared highlight
+// component so every search surface renders matches identically. Re-exported
+// here for existing importers (file-search palette, import-plan modal).
 export { splitMatchSegments, type MatchSegment } from '@canopy/ui-shared';
 
 export function getFilenameMatchedIndices(result: FileSearchResult): number[] {

@@ -36,6 +36,12 @@ function useDocumentVisible(): boolean {
   );
 }
 
+/**
+ * Offers one event-driven suggestion to the shared corner (CAN-4343). While
+ * `model` is non-null and a corner is mounted, the producer claims the slot;
+ * the corner renders the model only while the claim is active and the model
+ * is presentable. Without a claim API or a corner, nothing is offered.
+ */
 export function useSuggestionCornerOffer(
   suggestionId: SuggestionId,
   model: SuggestionCornerModel | null,
@@ -71,6 +77,11 @@ export function useSuggestionCornerOffer(
   return claim;
 }
 
+/**
+ * The one suggestion corner. Renders the active corner claim's card while it
+ * is presentable, confirms its display once per activation (which stamps the
+ * 24-hour cap), and owns the single shared Don't show again call.
+ */
 export function SuggestionCorner(): JSX.Element | null {
   const api = useSuggestionsClaimApi();
   const documentVisible = useDocumentVisible();

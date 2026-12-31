@@ -1,3 +1,12 @@
+/*
+ * CAN-10162 R5: the kind each workflow step runs as, for the Bot mode gate.
+ * The executor asks the gate with `botModeStepOfAction` at the moment a
+ * step would run; the schedule preflight reads the same kinds from the
+ * definition with `pipelineBotModeStepKinds`, so the two never disagree on
+ * what a step is. Only the run decides a step whose action resolves when it
+ * starts (an expression, a missing action, a nested workflow, whose author
+ * can add Bots): the preflight names it `checkedAtRun`.
+ */
 import type { WorkerPipelineBotModeStep } from '@canopy/protocol/canopy-core';
 import type {
   ActionRuns,
@@ -20,6 +29,10 @@ type StepKindRuntime = Pick<
   | 'getProjectActionsDirCandidates'
 >;
 
+/**
+ * How `action` runs on this host: a host action a port doesn't take runs
+ * its Node fallback, as a process.
+ */
 export function effectiveRunsUsing(
   action: ResolvedActionRuntime,
   runtime: Pick<ExecutionRuntime, 'pipelineHostActions' | 'bundledActionsDir'>,
@@ -35,6 +48,7 @@ export function effectiveRunsUsing(
   return runs.using;
 }
 
+/** The gate's kind for a step that runs `action` on this host. */
 export function botModeStepOfAction(
   action: ResolvedActionRuntime,
   runtime: Pick<ExecutionRuntime, 'pipelineHostActions' | 'bundledActionsDir'>,
@@ -53,6 +67,11 @@ export type PipelineBotModeStepKind =
   | { readonly name: string; readonly step: WorkerPipelineBotModeStep }
   | { readonly name: string; readonly checkedAtRun: true };
 
+/**
+ * Every step a run of `jobs` could ask the gate about, in order: a
+ * composite's own steps in its place. A composite asks as `read` and each
+ * of its steps asks again, as at run time.
+ */
 export function pipelineBotModeStepKinds(
   jobs: Readonly<Record<string, { readonly steps: readonly Step[] }>>,
   runtime: StepKindRuntime,
@@ -72,6 +91,7 @@ export function pipelineBotModeStepKinds(
         return;
       }
       const uses = step.uses ?? '';
+      // An expression resolves only when the run reaches the step.
       if (uses.length === 0 || uses.includes('${{')) {
         kinds.push({ name, checkedAtRun: true });
         return;

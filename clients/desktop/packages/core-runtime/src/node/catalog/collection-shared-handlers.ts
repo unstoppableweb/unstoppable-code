@@ -29,14 +29,29 @@ import { assertExpectedCloudAccount } from '../cloud-account/expected-account';
 import { hasCloudAccountCredential } from '../cloud-account/record';
 import type { CollectionStore } from './collection-store';
 
+/*
+ * CAN-9911 T04: hosted Collection sharing on the core. Each op makes its
+ * hosted call with the core's own cloud account credential; create, update
+ * and delete then change the source Collection's author-side link through
+ * the core's one Collection store queue (T02) in the same call, so a reply
+ * the caller never receives still leaves the link matching the share.
+ * Electron main decides authorization before it sends.
+ */
+
 export interface CollectionSharedCloudResponse {
   readonly status: number;
   readonly body: unknown;
   readonly requestId?: string;
   readonly retryAfterMs?: number;
   readonly etag?: string;
+  /** The server's `Date` header, for matching a landed create in a list. */
   readonly serverTimeMs?: number;
+  /**
+   * `landed` only: a 2xx whose body could not be read (dropped mid-body,
+   * timed out, not JSON). The write has still happened.
+   */
   readonly unreadable?: true;
+  /** `landed` or `compact` only: the body's large top-level members were left out. */
   readonly compacted?: true;
 }
 
@@ -51,11 +66,22 @@ export interface CollectionSharedCloudPort {
     signal?: AbortSignal;
     ifNoneMatch?: string;
     headers?: Readonly<Record<string, string>>;
+    /**
+     * A write whose 2xx means it has happened: its reply is never refused for
+     * its size (oversize keeps only the small top-level members) and an
+     * unreadable one comes back `unreadable` instead of throwing.
+     */
     landed?: boolean;
+    /**
+     * A detail read: a reply past the memory bound keeps only its small
+     * top-level members and the Collection document (`compacted`) instead of
+     * being refused; one that cannot be compacted is still refused.
+     */
     compact?: boolean;
   }): Promise<CollectionSharedCloudResponse>;
 }
 
+/** The store members the share ops use: the same queue T02's ops write through. */
 export type CollectionSharedLinkStore = Pick<
   CollectionStore,
   'setRemote' | 'clearRemoteByRemoteId'
@@ -68,9 +94,13 @@ const MAX_MESSAGE = 400;
 const MAX_TOKEN = 128;
 const ENTITY_TAG = /^[!-~](?:[ -~]*[!-~])?$/;
 const LINK_FAILED = 'Failed to store Collection share link.';
+/** Bounds the removal of a share whose link failed (it ignores the caller's signal). */
 const CLEANUP_TIMEOUT_MS = 30_000;
+/** How many of the account's newest matching shares a recovery reads. */
 const RECOVERY_PAGE = 100;
+/** Clock slack around a landed create when matching it in a list. */
 const RECOVERY_SLACK_MS = 2_000;
+/** The same without the server's clock (`Date` header missing). */
 const RECOVERY_LOCAL_SLACK_MS = 5 * 60_000;
 
 function fail(
@@ -112,6 +142,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+/** The cloud's error envelope, bounded; a body without a message is not one. */
 function cloudError(
   response: CollectionSharedCloudResponse,
 ): CanopyOperationError {
@@ -144,6 +175,8 @@ function cloudError(
   };
   const client =
     status >= 400 && status < 500 && status !== 408 && status !== 429;
+  // A 4xx without the cloud's envelope (a gateway, a captive portal) is not an
+  // authoritative refusal: a connection failure, never retried.
   if (!validated && client)
     return fail(
       'unavailable',
@@ -209,6 +242,7 @@ export function createCoreCatalogCollectionSharedModule(
   port: CollectionSharedCloudPort,
   links: CollectionSharedLinkStore,
 ): RuntimeModule {
+  /** One signed request: a 2xx (or a 304 for a sent ETag); anything else throws. */
   async function send(
     context: CanopyHandlerContext,
     read: boolean,
@@ -218,6 +252,7 @@ export function createCoreCatalogCollectionSharedModule(
       body?: unknown;
       ifNoneMatch?: string;
       headers?: Readonly<Record<string, string>>;
+      /** Replaces the caller's signal (a cleanup that must outlive the caller). */
       signal?: AbortSignal;
       landed?: boolean;
       compact?: boolean;
@@ -245,6 +280,7 @@ export function createCoreCatalogCollectionSharedModule(
         'core.catalog.collection.shared.capabilityUnavailable',
         'Cloud account session has expired for shared Collections.',
       );
+    // Before any cloud call: never act under an account the caller did not expect.
     assertExpectedCloudAccount(
       context.metadata,
       auth.record.accountId,
@@ -261,6 +297,8 @@ export function createCoreCatalogCollectionSharedModule(
     } catch (cause) {
       if (cause instanceof CanopyOperationError) throw cause;
       const code = 'core.catalog.collection.shared.cloudUnavailable';
+      // A cleanup on its own signal fails as a timeout or outage, never as
+      // the caller's cancellation.
       if (signal === context.signal && signal.aborted)
         throw fail('cancelled', code, 'Cloud request was cancelled.', {
           cause,
@@ -293,6 +331,7 @@ export function createCoreCatalogCollectionSharedModule(
             probe,
           )
           .catch(() => undefined);
+      // Reads retry what main's in-process reads retry: 408, 429 and 5xx.
       const { status } = response;
       if (read && (status >= 500 || status === 408 || status === 429))
         throw new CanopyOperationError(
@@ -310,6 +349,7 @@ export function createCoreCatalogCollectionSharedModule(
   ): T {
     const parsed = schema.safeParse(response.body);
     if (parsed.success) return parsed.data;
+    // A 2xx body that breaks the contract is a typed failure, never passed on.
     throw fail(
       'internal',
       'core.catalog.collection.shared.failed',
@@ -327,11 +367,13 @@ export function createCoreCatalogCollectionSharedModule(
   }
 
   const base = `${port.apiPrefix}/collections`;
+  // The protocol pins the id to [A-Za-z0-9-]; encoding keeps the path whole anyway.
   const sharePath = (id: string): string => `${base}/${encodeURIComponent(id)}`;
 
   function writeBody(
     params: CatalogCollectionSharedCreateParams,
   ): Record<string, unknown> {
+    // The same body the in-process client sends: the local source never leaves.
     return {
       rawCollection: params.rawCollection,
       ...(params.customSkills ? { customSkills: params.customSkills } : {}),
@@ -350,6 +392,7 @@ export function createCoreCatalogCollectionSharedModule(
       ...(params.committedPackageUploadId !== undefined
         ? { committedPackageUploadId: params.committedPackageUploadId }
         : {}),
+      // CAN-10044 rule C2: main's reviewed pins, verbatim; the cloud checks them.
       ...(params.pluginPins !== undefined
         ? { pluginPins: params.pluginPins }
         : {}),
@@ -382,6 +425,12 @@ export function createCoreCatalogCollectionSharedModule(
     };
   }
 
+  /**
+   * A landed create whose reply could not be read: the account's one share
+   * with the document's name created inside the request's window, from a
+   * bounded list read on its own signal, or `undefined` when no single share
+   * matches.
+   */
   async function recoverCreated(
     context: CanopyHandlerContext,
     rawCollection: string,
@@ -437,6 +486,12 @@ export function createCoreCatalogCollectionSharedModule(
     return matches.length === 1 ? matches[0] : undefined;
   }
 
+  /**
+   * A landed write's result: one without the canonical `collection` document
+   * (a reply compacted past it, or a create recovered from a list row, which
+   * never carries it) is marked a receipt, never handed back as a detail
+   * callers would hydrate from.
+   */
   function written(
     detail: Detail,
     inventoryChanged: boolean,
@@ -450,6 +505,7 @@ export function createCoreCatalogCollectionSharedModule(
     };
   }
 
+  /** Link the source to the landed share; `false` when it could not be stored. */
   async function storeShareLink(
     sourceCollectionId: string,
     detail: Detail,
@@ -462,6 +518,8 @@ export function createCoreCatalogCollectionSharedModule(
       sharedAt: detail.updatedAt,
     };
     try {
+      // No caller signal: the share has landed, so its link is stored even
+      // when the caller has gone (a lost reply).
       const set = await links.setRemote(sourceCollectionId, remote);
       return { stored: set.found, inventoryChanged: set.inventoryChanged };
     } catch {
@@ -477,6 +535,7 @@ export function createCoreCatalogCollectionSharedModule(
       instructions: CORE_CATALOG_COLLECTION_SHARED_INSTRUCTION_DEFINITIONS,
       streams: {},
     },
+    // CAN-10044: create and update take `pluginPins` from revision 2.
     schemaRevisions: CORE_CATALOG_COLLECTION_SHARED_SCHEMA_REVISIONS,
     handlers: {
       queries: {
@@ -514,6 +573,8 @@ export function createCoreCatalogCollectionSharedModule(
           { collectionId }: { collectionId: string },
           context: CanopyHandlerContext,
         ) => {
+          // The detail read speaks the newest package version and steps down
+          // once when the server asks, as main's in-process read does.
           const read = (
             version: number,
           ): Promise<CollectionSharedCloudResponse> =>
@@ -542,6 +603,10 @@ export function createCoreCatalogCollectionSharedModule(
           }
           const detail = parse(response, CatalogCollectionSharedSummarySchema);
           if (response.compacted !== true) return detail;
+          // A detail past the memory bound opens from its canonical document
+          // and the bytes its hash covers; without either it is refused,
+          // never a detail missing them. The skill texts left out are marked,
+          // so no caller takes the detail as complete.
           const document = asRecord(detail['collection']);
           if (
             document === undefined ||
@@ -577,6 +642,9 @@ export function createCoreCatalogCollectionSharedModule(
             body: writeBody(params),
             landed: true,
           });
+          // The share exists from here on: a reply too large to keep whole
+          // still carries its identity, and one that cannot be read at all is
+          // found again by a bounded list read, then linked (or removed).
           const read = reply.unreadable
             ? undefined
             : CatalogCollectionSharedSummarySchema.safeParse(reply.body);
@@ -611,6 +679,10 @@ export function createCoreCatalogCollectionSharedModule(
             detail,
           );
           if (linked.stored) return written(detail, linked.inventoryChanged);
+          // The share is removed again so nothing stays published unlinked. A
+          // failed removal reports the removal's own failure, as main did.
+          // The removal runs on its own bounded signal, never the caller's: a
+          // caller that has gone must not leave the share published unlinked.
           await send(context, false, sharePath(detail.id), {
             method: 'DELETE',
             signal: AbortSignal.timeout(CLEANUP_TIMEOUT_MS),
@@ -641,6 +713,7 @@ export function createCoreCatalogCollectionSharedModule(
               landed: true,
             },
           );
+          // A source-less update has no link to keep: a bad reply is typed.
           if (!params.sourceCollectionId)
             return written(
               parse(reply, CatalogCollectionSharedSummarySchema),
@@ -649,6 +722,8 @@ export function createCoreCatalogCollectionSharedModule(
           const read = reply.unreadable
             ? undefined
             : CatalogCollectionSharedSummarySchema.safeParse(reply.body);
+          // The update has landed; a reply that names no share leaves the
+          // existing link (same share id) for the next refresh to correct.
           if (read?.success !== true)
             throw fail(
               'internal',
@@ -668,6 +743,7 @@ export function createCoreCatalogCollectionSharedModule(
             detail,
           );
           if (linked.stored) return written(detail, linked.inventoryChanged);
+          // The update has landed; only its local link failed.
           throw fail(
             'internal',
             'core.catalog.collection.shared.linkFailed',
@@ -682,10 +758,13 @@ export function createCoreCatalogCollectionSharedModule(
           await send(context, false, sharePath(collectionId), {
             method: 'DELETE',
           });
+          // The share is gone: clear every local link to it, even when the
+          // caller has gone.
           let cleared: { count: number; inventoryChanged: boolean };
           try {
             cleared = await links.clearRemoteByRemoteId(collectionId);
           } catch (cause) {
+            // Reported without the store's message, which can carry a host path.
             throw fail(
               'internal',
               'core.catalog.collection.shared.linkFailed',

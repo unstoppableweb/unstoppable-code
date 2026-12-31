@@ -34,6 +34,7 @@ function hasContent(value: string | undefined): value is string {
   return value !== undefined && value.length > 0;
 }
 
+/** A fenced code block for the shared Markdown renderer, safe for any source. */
 export function codeFenceMarkdown(
   source: string,
   language: string | null,
@@ -48,6 +49,7 @@ export function codeFenceMarkdown(
   return `${fence}${safeLanguage}\n${source}\n${fence}`;
 }
 
+/** text/latex output as display math for the shared Markdown renderer. */
 export function latexOutputMarkdown(latex: string): string {
   let source = latex.trim();
   if (source.startsWith('$$') && source.endsWith('$$') && source.length >= 4) {
@@ -71,6 +73,7 @@ export function latexOutputMarkdown(latex: string): string {
   return `${fence}math\n${source}\n${fence}`;
 }
 
+/** Picks what to show for a MIME bundle; null when nothing is displayable. */
 export function selectNotebookOutputRendering(
   data: NotebookMimeBundle,
 ): NotebookOutputRendering | null {
@@ -107,6 +110,7 @@ export function selectNotebookOutputRendering(
   return null;
 }
 
+/** Returns a data URL for validated base64 PNG or JPEG image content. */
 export function base64ImageDataUrl(
   mime: 'image/png' | 'image/jpeg',
   base64: string,
@@ -123,6 +127,7 @@ export function base64ImageDataUrl(
   return `data:${mime};base64,${normalized}`;
 }
 
+/** Encodes SVG XML as a base64 data URL without placing SVG markup in the DOM. */
 export function svgImageDataUrl(svg: string): string | null {
   if (svg.trim().length === 0) return null;
 

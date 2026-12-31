@@ -1,38 +1,60 @@
+/**
+ * Shared copy for worktree removal: action labels, confirmation titles, and
+ * retention outcomes for Archive and Delete, plus the branch-choice hint.
+ * Desktop and web confirmations both read these so batch and single-row
+ * removal describe retention the same way.
+ */
+
+/** Which retained state a worktree removal lands in. */
 export type WorktreeRemovalMode = 'delete' | 'archive';
 
-export const IGNORED_FILES_NOTICE =
-  "Files Git ignores, such as .env, won't be kept.";
-
 export interface WorktreeDeleteLabels {
+  /** Hover-revealed destructive action label for non-done worktrees. */
   archiveActionLabel: string;
+  /**
+   * Label for the always-visible done-worktree action and the standalone
+   * delete shortcut (both bypass or precede the confirmation dialog).
+   */
   standaloneActionLabel: string;
+  /** Confirmation dialog heading without a name, for batch and generic copy. */
   dialogTitle: string;
+  /**
+   * Confirmation dialog action, a verb and noun. The dialog's title repeats
+   * it as a question naming the worktree: `Delete worktree “owl”?`.
+   */
   dialogConfirmLabel: string;
+  /**
+   * The action takes the destructive role: Delete can end in losing the work
+   * for good, while Archive keeps it until the archive is deleted.
+   */
   dialogDestructive: boolean;
-  dialogSummary: string;
+  /** One-line retention outcome shown in the confirmation dialog. */
   retentionSummary: string;
+  /** Full retention explanation behind the dialog's info button. */
   retentionDetail: string;
+  /** {@link retentionDetail} for a worktree with local changes. */
   localWorkRetentionDetail: string;
 }
 
+/**
+ * Label and confirmation-dialog copy for the two worktree removal actions.
+ * Delete retains a restorable archive for `retentionDays` when one can be
+ * created; a missing-worktree delete may be permanent. Archive always keeps
+ * the available retained state until the user deletes the archive.
+ */
 export function getWorktreeDeleteLabels(
   mode: WorktreeRemovalMode,
   retentionDays: number,
   branchName: string,
-  isFolderMissing = false,
 ): WorktreeDeleteLabels {
   if (mode === 'archive') {
-    const retentionSummary = 'Kept until you delete the archive.';
     return {
       archiveActionLabel: `Archive ${branchName}`,
       standaloneActionLabel: `Archive ${branchName}`,
       dialogTitle: 'Archive worktree?',
       dialogConfirmLabel: 'Archive worktree',
       dialogDestructive: false,
-      dialogSummary: isFolderMissing
-        ? retentionSummary
-        : `${retentionSummary} ${IGNORED_FILES_NOTICE}`,
-      retentionSummary,
+      retentionSummary: 'Kept until you delete the archive.',
       retentionDetail:
         `Archiving removes the worktree from disk and keeps its chats and ` +
         `eligible workflow history until you delete the archive. When a ` +
@@ -48,36 +70,22 @@ export function getWorktreeDeleteLabels(
 
   const retentionWindow =
     retentionDays === 1 ? '1 day' : `${retentionDays} days`;
-  const missing = `Its folder is missing, so its files can't be saved. If its disk is not connected, connect it first. Its chats, plans and attachments are kept for ${retentionWindow}.`;
-  const missingDetail =
-    `Deleting removes the worktree and its chat from the sidebar. Its chats, ` +
-    `plans and attachments are kept for ${retentionWindow}. Its files and ` +
-    `local changes can't be saved, because its folder is missing. If its ` +
-    `disk is not connected, connect it first.`;
-  const retentionSummary = isFolderMissing
-    ? missing
-    : `Restorable for ${retentionWindow} when an archive can be created.`;
   return {
     archiveActionLabel: `Delete ${branchName}`,
     standaloneActionLabel: `Delete ${branchName}`,
     dialogTitle: 'Delete worktree?',
     dialogConfirmLabel: 'Delete worktree',
     dialogDestructive: true,
-    dialogSummary: isFolderMissing
-      ? retentionSummary
-      : `${retentionSummary} ${IGNORED_FILES_NOTICE}`,
-    retentionSummary,
-    retentionDetail: isFolderMissing
-      ? missingDetail
-      : `Deleting removes the worktree from disk and its chat from the sidebar. ` +
-        `When a restorable archive can be created, its Git state, chats, and ` +
-        `eligible workflow history are kept for ${retentionWindow}. Otherwise, ` +
-        `deletion is permanent.`,
-    localWorkRetentionDetail: isFolderMissing
-      ? missingDetail
-      : `Deleting removes the worktree from disk and its chat from the ` +
-        `sidebar. When a restorable archive can be created, its commits, local ` +
-        `changes, chats, and eligible workflow history are kept for ` +
-        `${retentionWindow}. Otherwise, deletion is permanent.`,
+    retentionSummary: `Restorable for ${retentionWindow} when an archive can be created.`,
+    retentionDetail:
+      `Deleting removes the worktree from disk and its chat from the sidebar. ` +
+      `When a restorable archive can be created, its Git state, chats, and ` +
+      `eligible workflow history are kept for ${retentionWindow}. Otherwise, ` +
+      `deletion is permanent.`,
+    localWorkRetentionDetail:
+      `Deleting removes the worktree from disk and its chat from the ` +
+      `sidebar. When a restorable archive can be created, its commits, local ` +
+      `changes, chats, and eligible workflow history are kept for ` +
+      `${retentionWindow}. Otherwise, deletion is permanent.`,
   };
 }

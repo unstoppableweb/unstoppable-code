@@ -38,6 +38,19 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 
+/**
+ * Electron main's `core.operation.get` and `core.operation.events` reads on
+ * the daemon (CAN-3166). Where the daemon holds the operation ledger (macOS
+ * and Linux), Electron main's desktop dispatcher sends `core.operation.get`
+ * and `core.operation.events` on main's own read-only peer session instead of
+ * reading them through main's owner connection. A host that isn't selected,
+ * or a daemon that doesn't advertise the operation, falls back to the
+ * adapter's handler. A daemon latched or found unreachable before the send, or
+ * a read refused for a lapsed lease, fails closed as `unavailable` (CAN-9913
+ * PR 7.11d). Once a call is sent, its failure is the answer: nothing is read
+ * again in process.
+ */
+
 const GET = 'core.operation.get';
 const EVENTS = 'core.operation.events';
 
@@ -67,7 +80,13 @@ export interface DaemonOperationReadClient {
 }
 
 export interface DaemonOperationReadRouteOptions {
+  /** The host's platform; defaults to this host's. */
+  readonly platform?: PlatformOperatingSystem | null;
+  /** Where the daemon holds the operation ledger; defaults to the compiled table. */
+  readonly platforms?: Readonly<Record<PlatformOperatingSystem, boolean>>;
+  /** False while the daemon is latched unreachable: no attach is tried and the read fails closed. */
   readonly reachable?: () => boolean;
+  /** Main's own read-only peer session; throws an unreachable daemon as such. */
   readonly session: () => Promise<DaemonOperationReadClient>;
   readonly unreachableReason: (
     error: unknown,
@@ -113,6 +132,7 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
+/** A selected read the daemon can't serve now; nothing runs in process. */
 function operationReadUnavailable(): CanopyOperationError {
   return canopyUnavailableError('Operation records are unavailable.');
 }
@@ -126,6 +146,7 @@ function toOperationError(error: unknown): unknown {
 const LEASE_REQUIRED_MESSAGE =
   'This operation requires a live client lease on this connection.';
 
+/** A lapsed lease, which no operation read answers on its own. */
 function isLeaseRefusal(error: unknown): boolean {
   const payload =
     error instanceof CanopyClientError || error instanceof CanopyOperationError
@@ -138,12 +159,14 @@ function isLeaseRefusal(error: unknown): boolean {
   );
 }
 
+/** Constructing the route makes no daemon contact. */
 export function createDaemonOperationReadRoute(
   options: DaemonOperationReadRouteOptions,
 ): DaemonOperationReadRoute {
-  const platform = hostPlatform();
-  const selected =
-    platform !== null && DAEMON_OPERATION_LEDGER_PLATFORMS[platform] === true;
+  const platform =
+    options.platform === undefined ? hostPlatform() : options.platform;
+  const platforms = options.platforms ?? DAEMON_OPERATION_LEDGER_PLATFORMS;
+  const selected = platform !== null && platforms[platform] === true;
 
   async function acquire(
     section: 'operations' | 'streams',
@@ -249,12 +272,14 @@ export function createDaemonOperationReadRoute(
 
 const owner = new AbortController();
 
+/** Main's own read-only peer session for operation get and events. */
 async function defaultSession(): Promise<DaemonOperationReadClient> {
   getElectronDaemonHealth().setConsumerEnabled('operation_reads', true);
   let authorityId: string;
   try {
     ({ authorityId } = await getElectronDaemonFilesContext());
   } catch (error) {
+    // Without a trusted host no daemon can start.
     throw markUnreachable(error, 'host_unavailable');
   }
   const caller: CanopyCallerDescriptor = {
@@ -268,10 +293,17 @@ async function defaultSession(): Promise<DaemonOperationReadClient> {
     .client;
 }
 
+/**
+ * Wraps the desktop operation adapter's `core.operation.get` and
+ * `core.operation.events` handlers so they route to the daemon on macOS and
+ * Linux where the daemon holds the operation ledger.
+ */
 export function daemonOperationReads(
   handlers: DaemonOperationReadHandlers,
+  options: Pick<DaemonOperationReadRouteOptions, 'platform' | 'platforms'> = {},
 ): DaemonOperationReadHandlers {
   const route = createDaemonOperationReadRoute({
+    ...options,
     reachable: () => !getElectronDaemonHealth().isLatched(),
     session: defaultSession,
     unreachableReason: daemonUnreachableReason,

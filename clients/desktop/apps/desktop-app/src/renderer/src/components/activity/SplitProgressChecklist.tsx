@@ -5,6 +5,7 @@ import {
 } from '@canopy/ui-shared/components';
 import type { SplitProgressView } from '@/lib/split-progress';
 
+/** Renders a `SplitProgressView` as a badged progress checklist. */
 export function SplitProgressChecklist({
   view,
 }: {

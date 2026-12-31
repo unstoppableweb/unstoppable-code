@@ -9,6 +9,8 @@ import type {
 
 export const MAX_RETAINED_ACCOUNTS_PER_PROVIDER = 10;
 
+// Typed as readonly string[] so `.includes(value)` type-checks without
+// a cast; the `value is AgentProviderType` predicate is the declared narrowing.
 const KNOWN_PROVIDERS: readonly string[] = [
   'claude',
   'codex',
@@ -207,6 +209,7 @@ function normalizeRateLimit(
     secondary: isRecord(entry.secondary)
       ? normalizeWindow(entry.secondary)
       : undefined,
+    // Old Claude overage credits had ambiguous units and no currency metadata.
     credits:
       !(provider === 'claude' && entry.limitId === 'extra_usage') &&
       isRecord(entry.credits)

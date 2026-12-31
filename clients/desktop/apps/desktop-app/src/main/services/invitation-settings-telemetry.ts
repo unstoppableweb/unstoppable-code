@@ -7,13 +7,34 @@ import {
   recordOrganizationCreateTelemetry,
 } from '../lib/desktop-telemetry';
 
-export function createInvitationSettingsWriteObserver(): SettingsWriteObserver {
+interface InvitationSettingsTelemetryDeps {
+  accept: typeof recordInviteAcceptTelemetry;
+  report: typeof recordInviteSendTelemetry;
+  create: typeof recordOrganizationCreateTelemetry;
+  enabled: () => boolean;
+  now?: () => number;
+}
+
+/** The server acknowledges acceptance but exposes no transition flag.
+ * Suppression covers 500 account/invite pairs for 24 hours in this process.
+ * Restart, expiry or eviction can duplicate an idempotent server success;
+ * different accounts are independent. No persistent invitation ledger.
+ */
+export function createInvitationSettingsWriteObserver(
+  deps: InvitationSettingsTelemetryDeps = {
+    accept: recordInviteAcceptTelemetry,
+    report: recordInviteSendTelemetry,
+    create: recordOrganizationCreateTelemetry,
+    enabled: isDesktopPostHogOperationCaptureEnabled,
+  },
+): SettingsWriteObserver {
   const accepted = new Map<string, number>();
+  const now = deps.now ?? Date.now;
   return (name, input, result, accountId): void => {
     try {
-      if (!isDesktopPostHogOperationCaptureEnabled()) return;
+      if (!deps.enabled()) return;
       if (name === 'organization.create') {
-        recordOrganizationCreateTelemetry({
+        deps.create({
           creationMethod: 'create',
           inviteIncluded: false,
           projectCount: 0,
@@ -30,7 +51,7 @@ export function createInvitationSettingsWriteObserver(): SettingsWriteObserver {
             : invite.emailSuppressed
               ? 'email-suppressed'
               : undefined);
-        recordInviteSendTelemetry({
+        deps.report({
           inviteType: 'organization',
           inviteId: invite.id,
           recipientKind: 'email',
@@ -41,7 +62,7 @@ export function createInvitationSettingsWriteObserver(): SettingsWriteObserver {
         const parsed =
           ORGANIZATION_SETTINGS_OPERATIONS[name].input.safeParse(input);
         if (!parsed.success || parsed.data.action !== 'accept') return;
-        const time = Date.now();
+        const time = now();
         for (const [key, expiresAt] of Array.from(accepted))
           if (expiresAt <= time) accepted.delete(key);
         const key = JSON.stringify([accountId, parsed.data.inviteId]);
@@ -51,12 +72,14 @@ export function createInvitationSettingsWriteObserver(): SettingsWriteObserver {
           const first = accepted.keys().next();
           if (!first.done) accepted.delete(first.value);
         }
-        recordInviteAcceptTelemetry({
+        deps.accept({
           inviteType: 'organization',
           inviteId: parsed.data.inviteId,
           acceptSurface: 'desktop_switcher',
         });
       }
-    } catch {}
+    } catch {
+      /* Validated write outcomes survive every observer failure. */
+    }
   };
 }

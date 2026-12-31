@@ -10,6 +10,7 @@ import {
 type Signal = Parameters<Ops['kill']>[1];
 type Request = Partial<Record<keyof Runtime.PlatformKillTreeRequest, unknown>>;
 type Outcome = [result: unknown, kills: [number, Signal][], runs: unknown[][]];
+/** `group` fails kill(-pid), `probe` fails kill(pid, 0), `run` replaces taskkill. */
 interface Faults {
   group?: Error | null;
   probe?: Error | null;
@@ -21,6 +22,7 @@ const SELF = 7;
 const err = (code: string | number): Error =>
   Object.assign(new Error(String(code)), { code });
 
+/** Stops PID 42 against recording fakes; a rejection settles to its message. */
 async function stop(
   os: Runtime.PlatformOperatingSystem,
   overrides: Request = {},
@@ -42,6 +44,7 @@ async function stop(
   const request: Runtime.PlatformKillTreeRequest = { pid: 42, mode: 'force' };
   Object.assign(request, overrides);
   const result = await killProcessTree(os, request, ops).catch(
+    // Structural: AbortSignal's DOMException is not a Jest-realm Error.
     (error: unknown): unknown => Reflect.get(Object(error), 'message') ?? error,
   );
   return [result, kills, runs];
@@ -140,6 +143,7 @@ posixIt('natively kills an owned child and grandchild group', async () => {
     detached: true,
     stdio: ['ignore', 'pipe', 'ignore'],
   });
+  // 'close' waits for every stdout writer, so it also proves the grandchild exited.
   let closed = false;
   const close = new Promise<NodeJS.Signals | null>((resolve) =>
     child.once('close', (_code, signal) => ((closed = true), resolve(signal))),
@@ -162,10 +166,13 @@ posixIt('natively kills an owned child and grandchild group', async () => {
     expect(await close).toBe('SIGKILL');
     await expect(inspect({ pid })).resolves.toEqual({ state: 'absent' });
   } finally {
+    // An open stdout pipe means a group member still holds the group ID.
     if (!closed && pid > 1) {
       try {
         process.kill(-pid, 'SIGKILL');
-      } catch {}
+      } catch {
+        // Already gone.
+      }
     }
   }
 });

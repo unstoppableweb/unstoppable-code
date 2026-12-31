@@ -1,8 +1,5 @@
 import { DELEGATION_APPLY_FILE_BOUND } from './apply-limits';
-import {
-  DELEGATION_STORAGE_RECORD_MAX_BYTES,
-  InvalidRetainedDelegationRecordError,
-} from './storage';
+import { DELEGATION_STORAGE_RECORD_MAX_BYTES } from './storage';
 import {
   prepareCardPublication,
   classifyCardDescriptor,
@@ -11,6 +8,7 @@ import {
 } from './card-publication';
 import { CardPublicationQueue } from './card-publication-queue';
 export { DELEGATION_APPLY_FILE_BOUND };
+/** Internal retained-generation reader; not a watch request or public DTO. */
 interface CapturedDelegationGeneration {
   readonly delegationId: string;
   readonly runGeneration: number;
@@ -186,34 +184,6 @@ import {
 
 const MAX_RETAINED_STOP_REQUESTS = 64;
 const SESSION_END_ADMISSION_TIMEOUT_MS = 3_000;
-
-export async function admitDelegateSessionEnd(
-  current: number,
-  runGeneration: number,
-  apply: (signal: AbortSignal) => Promise<void>,
-): Promise<'applied' | 'superseded' | 'unknown'> {
-  if (!Number.isSafeInteger(runGeneration) || runGeneration < 1)
-    return 'unknown';
-  if (current > runGeneration) return 'superseded';
-  if (current !== runGeneration) return 'unknown';
-
-  const controller = new AbortController();
-  let timedOut = false;
-  const timeout = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, SESSION_END_ADMISSION_TIMEOUT_MS);
-  timeout.unref?.();
-  try {
-    await apply(controller.signal);
-    return timedOut ? 'unknown' : 'applied';
-  } catch {
-    return 'unknown';
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
 const TRANSCRIPT_MUTATION_METHODS = new Set([
   'appendReceipt',
   'open',
@@ -227,6 +197,7 @@ export interface StoredDelegationControl {
   readonly operationId: string;
   readonly key: string;
   readonly requestHash: string;
+  /** When this control was durably admitted; used for viewer activity ordering. */
   readonly occurredAt?: number;
   readonly operation:
     | 'follow_up'
@@ -235,7 +206,9 @@ export interface StoredDelegationControl {
     | 'interrupt'
     | 'apply'
     | 'discard';
+  /** Trusted actor identity. Older controls predate authored messages. */
   readonly sender?: DelegationMessageAuthor;
+  /** First accepted user-operation result, retained across broker restarts. */
   readonly firstOutcome?: AgentDelegationSnapshot;
   readonly firstError?: AgentDelegationError;
   readonly message?: string;
@@ -243,9 +216,11 @@ export interface StoredDelegationControl {
   readonly status: 'accepted' | 'completed' | 'failed';
   readonly steeringDelivery?: ChatInputAdmission;
   readonly error?: string;
+  /** Why a failed apply changed nothing, and how to recover. */
   readonly applyFailure?: DelegationApplyFailure;
 }
 
+/** Failed user-message admission receipts, which have no accepted control. */
 export interface StoredDelegationMessageReceipt {
   readonly operationId: string;
   readonly key: string;
@@ -255,61 +230,67 @@ export interface StoredDelegationMessageReceipt {
   readonly error: AgentDelegationError;
 }
 
+/** One parent file an apply may change, with both exact images. */
 export type DelegationApplyJournalFile =
   | {
+      /** `/`-separated, relative to the journal root. */
       readonly path: string;
+      /** sha256 of the parent content before the apply, stored in the
+       * journal's `store`; null when the file did not exist. */
       readonly beforeBlob: string | null;
+      /** sha256 of the content the apply writes; null deletes the file. */
       readonly afterBlob: string | null;
     }
   | {
+      /** Written by earlier versions, which kept the text in the record. */
       readonly path: string;
       readonly before: string | null;
       readonly after: string | null;
     };
 
+/** Write-ahead record of an apply, durable before its first parent write and
+ * cleared only once every write is recorded or every written file restored. */
 export interface DelegationApplyJournal {
   readonly operationId: string;
+  /** Canonical parent checkout the paths are relative to. */
   readonly root: string;
+  /** Private directory holding the journal's content blobs by sha256. */
   readonly store?: string;
   readonly files: readonly DelegationApplyJournalFile[];
 }
 
+/** Requests one native file-helper session serves (`file-broker.c`). */
+export const DELEGATION_FILE_SESSION_REQUESTS = 8192;
+
+/** The version a receipt or lease records for file content: the sha256 of
+ * its JSON form, so a missing file (null) has a version too. */
 export function delegationContentVersion(content: string | null): string {
   return createHash('sha256').update(JSON.stringify(content)).digest('hex');
 }
 
+/** A delegate version of a file an apply wrote to the parent. */
 export interface DelegationAppliedFile {
   readonly path: string;
+  /** sha256 of the delegate content that was applied. */
   readonly delegate: string;
 }
 
+/** Parent content a failed apply reported. A later apply may replace exactly
+ * that content once the delegate has changed its own version of the file. */
 export interface DelegationApplyLease {
   readonly path: string;
+  /** sha256 of the reported parent content state. */
   readonly parent: string;
+  /** sha256 of the delegate's version when the conflict was reported. */
   readonly delegate: string;
 }
 
-export class UnreadableDelegationRecordError extends Error {
-  readonly code: string;
-
-  constructor(
-    readonly delegationId: string,
-    cause: unknown,
-  ) {
-    super('Skipped an unreadable delegation record');
-    this.name = 'UnreadableDelegationRecordError';
-    this.code = cause instanceof Error ? cause.name : 'unknown';
-  }
-}
-
-export function isUnreadableRecordError(error: unknown): boolean {
-  return error instanceof InvalidRetainedDelegationRecordError;
-}
-
+/** Thrown by a workspace host when an apply changed nothing. */
 export class DelegationApplyError extends Error {
   constructor(
     message: string,
     readonly failure: DelegationApplyFailure,
+    /** Replaces the retained leases when present. */
     readonly leases?: readonly DelegationApplyLease[],
   ) {
     super(message);
@@ -317,28 +298,30 @@ export class DelegationApplyError extends Error {
   }
 }
 
-export class DelegationPreparationError extends Error {
-  constructor(
-    message: string,
-    readonly retryable: boolean,
-  ) {
-    super(message);
-    this.name = 'DelegationPreparationError';
-  }
-}
-
+/** Durable callbacks a workspace host uses while applying or discarding. */
 export interface DelegationWorkspaceHooks {
   approvalPending(pending: boolean): Promise<void>;
+  /** An approval now waits on the user; the caller need not wait further. */
   awaitingUser(): void;
+  /** Persists the journal before the first write; undefined clears it. */
   journal(
     journal: Omit<DelegationApplyJournal, 'operationId'> | undefined,
   ): Promise<void>;
+  /** Atomically replaces the applied-file receipts with `files`, the
+   * delegate version of every file the parent now holds from it, and clears
+   * journal and leases. */
   applied(files: readonly DelegationAppliedFile[]): Promise<void>;
 }
 
+/**
+ * Admission of one run generation that had to wait for a slot. Written only
+ * when the generation waited; absent (legacy or an immediate grant) means the
+ * generation held a slot as soon as it was admitted.
+ */
 export interface StoredDelegationAdmission {
   readonly runGeneration: number;
   readonly state: 'waiting' | 'granted';
+  /** When the work was accepted (ms); FIFO order within its bucket. */
   readonly queuedAt: number;
   readonly grantedAt?: number;
 }
@@ -360,6 +343,7 @@ export interface StoredDelegationLegacy {
   readonly userMessageReceipts?: readonly StoredDelegationMessageReceipt[];
   readonly spawnIdentity?: { readonly key: string; readonly hash: string };
   readonly workspaceDiscarded?: boolean;
+  /** Provider revocation permanently retires this retained native lineage. */
   readonly authorityRevoked?: boolean;
   readonly interruptedGeneration?: number;
   readonly stopRequested?: {
@@ -374,23 +358,31 @@ export interface StoredDelegationLegacy {
     readonly runGeneration?: number;
     readonly status: 'accepted' | 'completed' | 'failed';
   }[];
+  /** The delegate version of each file an apply last wrote to the parent. */
   readonly appliedFiles?: readonly DelegationAppliedFile[];
+  /** Present only while an apply may have changed parent files. */
   readonly applyJournal?: DelegationApplyJournal;
   readonly applyLeases?: readonly DelegationApplyLease[];
   readonly executionCwd?: string;
+  /** Shared nested checkout retained independently of later command ownership. */
   readonly inheritedCwd?: string;
+  /** Parent checkout an isolated worktree was created from. */
   readonly isolationBaseCwd?: string;
   readonly isolationRevision?: string;
+  /** False while a durable isolated-worktree creation journal is incomplete. */
   readonly isolationReady?: boolean;
   readonly workspaceObservation?: AgentDelegationWorkspaceObservation;
   readonly parent: DelegationParentContext;
   readonly task: AgentDelegationSpawnRequest;
   readonly route?: ResolvedAgentRouteSnapshot;
+  /** Present only when the delegation has a capability grant. */
   readonly capabilityGrant?: DelegationCapabilityGrant;
+  /** Present only when a run generation waited for a slot. */
   readonly admission?: StoredDelegationAdmission;
   readonly callKey: string;
   readonly requestHash: string;
   readonly createdAt: number;
+  /** Historical records may retain the former task deadline; it is never enforced. */
   readonly deadlineAt?: number;
   readonly state: DelegationRunState;
   readonly launch: DelegationLaunchRecord;
@@ -399,12 +391,14 @@ export interface StoredDelegationLegacy {
 
 export type StoredDelegation = StoredDelegationLegacy | StoredDelegationV3;
 
+/** Mutable legacy arrays never become current stream state. */
 function legacyArrays(
   record: StoredDelegation | undefined,
 ): StoredDelegationLegacy | undefined {
   return record?.version === 3 ? undefined : record;
 }
 
+/** A queue/outbox view: never retains immutable legacy transcript bodies. */
 function withoutLegacyTranscriptBodies(
   record: StoredDelegationV3,
 ): StoredDelegationV3 {
@@ -425,6 +419,7 @@ function withoutLegacyTranscriptBodies(
   return { ...record, legacyPrefix };
 }
 
+/** Historical and stream command metadata for keyed replay only. */
 export function controlsForReplay(
   record: StoredDelegation,
 ): readonly StoredDelegationControl[] {
@@ -489,9 +484,14 @@ function stopRequest(
 
 export type StoredDelegateOutput = DelegateOutput & {
   readonly settledAt: number;
+  /** Why this run stopped; host-only, for content-free watch exit reasons. */
   readonly stopReason?: DelegationStopReason;
 };
 
+/**
+ * Older builds read stored records with a strict schema, so the refusal and
+ * failure codes stay out of storage.
+ */
 function storedSteeringDelivery(
   admission: ChatInputAdmission,
 ): ChatInputAdmission {
@@ -523,6 +523,11 @@ function isSettledStatus(
   );
 }
 
+/**
+ * Record-local repair work. This deliberately does not decide whether a
+ * terminal card is current: repairStreams audits that separately through the
+ * read-only transcript descriptor and its optional terminal-audit predicate.
+ */
 export function isUnconvergedStreamDelegation(
   record: StoredDelegation,
 ): boolean {
@@ -531,6 +536,7 @@ export function isUnconvergedStreamDelegation(
     record.state.status === 'interrupted' &&
     (record.interruptedGeneration === record.state.runGeneration ||
       record.control?.operation === 'interrupt');
+  // A restart interruption is settled once its generation's result is recorded.
   const unsettled =
     !isSettledStatus(record.state.status) ||
     (record.state.status === 'interrupted' &&
@@ -599,6 +605,41 @@ function publicDelegateOutput(result: StoredDelegateOutput): DelegateOutput {
   return output;
 }
 
+/**
+ * The stop reason one settled run generation recorded: a content-free code
+ * for watch events. Older results fall back to the retained run snapshot.
+ */
+export function delegationExitReason(
+  record: StoredDelegation,
+  runGeneration: number,
+): DelegationStopReason | undefined {
+  if (isTerminalDelegationSummary(record)) {
+    const result = record.summaryIndex.resultMetadata.find(
+      (candidate) => candidate.runGeneration === runGeneration,
+    );
+    if (result?.stopReason) return result.stopReason;
+    if (record.state.runGeneration === runGeneration)
+      return isSettledStatus(record.state.status)
+        ? record.state.stopReason
+        : undefined;
+    return record.summaryIndex.historicalStopReasons.find(
+      (candidate) => candidate.runGeneration === runGeneration,
+    )?.stopReason;
+  }
+  const result = legacyPrefixView(record).results?.find(
+    (candidate) => candidate.runGeneration === runGeneration,
+  );
+  if (result?.stopReason) return result.stopReason;
+  if (record.state.runGeneration === runGeneration)
+    return isSettledStatus(record.state.status)
+      ? record.state.stopReason
+      : undefined;
+  return legacyPrefixView(record).history?.find(
+    (transcript) => transcript.runGeneration === runGeneration,
+  )?.snapshot.stopReason;
+}
+
+/** The digest of the bytes `FileDelegationStorage` writes for a record. */
 function streamRecordFileDigest(record: StoredDelegationV3): string {
   return createHash('sha256')
     .update(
@@ -609,6 +650,7 @@ function streamRecordFileDigest(record: StoredDelegationV3): string {
     .digest('hex');
 }
 
+/** V1 is normalized in memory and upgraded only on the next owned write. */
 export function normalizeStoredDelegationRecord(
   record: StoredDelegation,
 ): StoredDelegation {
@@ -690,16 +732,28 @@ function withSettledResult(record: StoredDelegation): StoredDelegation {
 
 export interface DelegationStorage {
   load(): Promise<readonly StoredDelegation[]>;
+  /** Observation-only load for maintenance jobs; never creates missing storage. */
   loadReadOnly?(): Promise<{
     readonly records: readonly StoredDelegation[];
     readonly missing: boolean;
   }>;
+  /**
+   * loadReadOnly restricted to version 3 records, for stream repair. Storage
+   * that can skip other records without parsing them provides it. A record
+   * it cannot read or validate is skipped and counted in `damaged`.
+   */
   loadStreamRecordsReadOnly?(): Promise<{
     readonly records: readonly StoredDelegation[];
     readonly missing: boolean;
     readonly damaged: number;
+    /** Record files present at their open, damaged ones included. */
     readonly present?: number;
   }>;
+  /**
+   * Required private-file/schema/identity-checked point read of durable bytes.
+   * Hydration normalizes this raw form before generation/revision validation;
+   * observation-only storage callers retain their existing decoded shape.
+   */
   loadOne(delegationId: string): Promise<StoredDelegation | undefined>;
   commit(record: StoredDelegation): Promise<void>;
 }
@@ -723,34 +777,27 @@ export type GenerationStoreDecision =
 
 class GenerationStoreRefused extends Error {}
 
-export interface DelegationContinuationTarget {
-  readonly delegationId: string;
-  readonly task: AgentDelegationSpawnRequest;
-  readonly route: ResolvedAgentRouteSnapshot;
-  readonly resumeSessionId: string;
-  readonly cwd: string;
-  readonly capabilityGrant?: DelegationCapabilityGrant;
-  readonly startedByDelegate: boolean;
-  readonly parentDelegationId?: string;
-}
-
 export interface AgentDelegationBrokerOptions {
-  readonly checkContinuation?: (
-    parent: DelegationParentContext,
-    target: DelegationContinuationTarget,
-  ) => Promise<AgentDelegationResult<void>>;
   readonly asyncAdmission?: boolean;
+  /**
+   * Best-effort host hand-off after a task-ID spawn is durably admitted and
+   * installed, but before its runner is created. Not called for replays or
+   * spawns without `taskIds`.
+   */
   readonly onAdmitted?: (
     parent: DelegationParentContext,
     task: AgentDelegationSpawnRequest,
     delegationId: string,
   ) => Promise<void>;
+  /** Chosen once, before the generation is durably admitted or launched. */
   readonly generationStore?: (context: {
     readonly record: StoredDelegation;
     readonly kind: 'launch' | 'follow_up' | 'resume' | 'continuation';
   }) => Promise<GenerationStoreDecision>;
+  /** Trusted fixture-only seam. No production caller supplies this option. */
   readonly testOnlyStreamGeneration?: boolean;
   readonly transcriptPort?: DelegationTranscriptPort;
+  /** Throws DelegationApplyError when an apply changed nothing. */
   readonly manageWorkspace?: (
     parent: DelegationParentContext,
     record: StoredDelegation,
@@ -758,14 +805,19 @@ export interface AgentDelegationBrokerOptions {
     signal: AbortSignal,
     hooks: DelegationWorkspaceHooks,
   ) => Promise<void>;
+  /** Restores the files an interrupted apply wrote, reporting any it left. */
   readonly rollbackWorkspaceApply?: (
     record: StoredDelegation,
     journal: DelegationApplyJournal,
   ) => Promise<{
     readonly message: string;
     readonly failure: DelegationApplyFailure;
+    /** Files whose restore was refused; kept for a later restore. */
     readonly pendingJournal?: DelegationApplyJournal;
   }>;
+  /** How long an apply call waits for its outcome before returning a receipt
+   * (`DELEGATION_APPLY_RESPONSE_WAIT_MS` in the app). It stops waiting as soon
+   * as an approval needs the user. */
   readonly applyResponseWaitMs?: number;
   readonly reconcileWorkspaceJournal?: (
     record: StoredDelegation,
@@ -792,8 +844,10 @@ export interface AgentDelegationBrokerOptions {
   readonly cwd: string;
   readonly resolveCwd?: (parent: DelegationParentContext) => string | undefined;
   readonly capacity?: number;
+  /** Live per-parent admission limit; reductions do not cancel admitted children. */
   readonly capacityForParent?: (parent: DelegationParentContext) => number;
   readonly maxDepthForParent?: (parent: DelegationParentContext) => number;
+  /** One live synchronous snapshot, consulted only for a new identity. */
   readonly lifetimePolicy?: () => DelegationLifetimePolicy;
   readonly onLifetimeRefusal?: (
     parent: DelegationParentContext,
@@ -807,19 +861,47 @@ export interface AgentDelegationBrokerOptions {
     signal: AbortSignal,
     inheritedCwd?: string,
   ) => Promise<AgentDelegationWorkspaceObservation>;
+  /** Host cap for the private admission controller used when admission is omitted. Default 64. */
   readonly totalCapacity?: number;
+  /**
+   * App-wide admission controller shared by every worktree broker; buckets are
+   * root chats (project, worktree, chat). When omitted the broker composes a
+   * private controller whose bucket limit is capacityForParent/capacity and
+   * whose host cap is totalCapacity.
+   */
   readonly admission?: DelegationAdmissionController;
+  /**
+   * Cheap advisory checks before a spawn is admitted (model exists and is
+   * enabled, not policy-blocked, Agent resolves, platform, fast_mode harness).
+   * Captures nothing; launch still revalidates everything.
+   */
   readonly preflight?: (
     parent: DelegationParentContext,
     task: AgentDelegationSpawnRequest,
     signal: AbortSignal,
   ) => Promise<AgentDelegationResult<void>>;
   readonly isParentActive?: (parent: DelegationParentContext) => boolean;
+  /**
+   * Host admission fence for launches already inside the broker (preflight,
+   * capacity admission, route resolution, continuations). False stops them at
+   * their next admission checkpoint, without touching reads or stops: the
+   * host closes it synchronously when policy turns Off or authority changes.
+   */
   readonly admissionOpen?: () => boolean;
+  /**
+   * CAN-9909 B4-0: `admissionOpen` also gates follow-ups, resumes and steers
+   * (a parent's, a user's, or a host delivery), after their replays. Set by
+   * the core daemon's actor; Electron main's broker does not.
+   */
   readonly admissionGatesMessages?: boolean;
+  /** Resolve a persisted host-delivery parent against the current live session. */
   readonly resolveHostParent?: (
     saved: DelegationParentContext,
   ) => DelegationParentContext | undefined;
+  /**
+   * `count` is slot holders only (runs, granted preparations and slot
+   * handoffs) for the parent's root chat; `queued` is waiting work there.
+   */
   readonly onActivity?: (
     parent: DelegationParentContext,
     count: number,
@@ -827,9 +909,11 @@ export interface AgentDelegationBrokerOptions {
   ) => void;
   readonly onError?: (error: unknown) => void;
   readonly releaseRoute?: (route: ResolvedAgentRouteSnapshot) => void;
+  /** True only for a route the host holds past its normal expiry; others keep base stop timing. */
   readonly retainsRoute?: (target: {
     readonly route: ResolvedAgentRouteSnapshot;
   }) => boolean;
+  /** Withdraws a route the host holds for this preparation; the preparation is still aborted later as before. */
   readonly withdrawPreparation?: (preparation: AbortSignal) => void;
   readonly reconcileNative?: (
     record: StoredDelegation,
@@ -849,7 +933,6 @@ export interface AgentDelegationBrokerOptions {
     message: string,
     attemptId: string,
   ) => Promise<ChatInputAdmission>;
-  readonly steersLiveParentsOnly?: boolean;
   readonly deliverChildMessage?: (
     delegationId: string,
     message: string,
@@ -878,7 +961,9 @@ export interface AgentDelegationRepairOnlyBrokerOptions {
 }
 
 export interface AgentDelegationStreamRepairOptions {
+  /** Return false or throw when the caller's captured scope was removed. */
   readonly revalidateScope?: () => boolean | Promise<boolean>;
+  /** Gates only terminal records with no record-local repair flags. */
   readonly shouldAuditTerminal?: (
     record: StoredDelegationV3,
   ) => boolean | Promise<boolean>;
@@ -887,13 +972,31 @@ export interface AgentDelegationStreamRepairOptions {
 export interface AgentDelegationStreamRepairResult {
   readonly repaired: number;
   readonly failed: number;
+  /**
+   * Record files that the repair read observed (damaged ones included), so
+   * the caller can see a scope that emptied after its discovery count.
+   * Absent when the read did not complete.
+   */
   readonly observedRecords?: number;
+  /**
+   * The version 3 records that the repair read observed, so the caller can
+   * see a version 3 record that disappeared after its discovery count.
+   * Absent when the read did not complete.
+   */
   readonly observedStreamRecords?: number;
 }
 
+/**
+ * One ticket/lease for a single run generation's admission. `granted`
+ * resolves to the lease once admitted, or to `undefined` once withdrawn
+ * before any grant. `lease()`/`position()` are live peeks; `withdraw()` is
+ * idempotent and safe whether the slot is still waiting, already granted, or
+ * already consumed.
+ */
 class AdmissionSlot {
   readonly ticketId: string;
   readonly queuedAt: number;
+  /** True when the admission decision was 'waiting' rather than an immediate grant. */
   readonly waited: boolean;
   readonly granted: Promise<DelegationAdmissionLease | undefined>;
   private currentLease: DelegationAdmissionLease | undefined;
@@ -911,12 +1014,14 @@ class AdmissionSlot {
     });
   }
 
+  /** Used only for an immediate grant: the lease is already held. */
   grantImmediately(lease: DelegationAdmissionLease): void {
     this.currentLease = lease;
     this.settled = true;
     this.settleGranted(lease);
   }
 
+  /** Used only for a waiting decision: the ticket to cancel or poll. */
   attachTicket(ticket: DelegationAdmissionTicket): void {
     if (this.withdrawn) {
       ticket.cancel();
@@ -925,6 +1030,7 @@ class AdmissionSlot {
     this.currentTicket = ticket;
   }
 
+  /** The controller's onGranted callback for a ticket that was waiting. */
   handleGranted(lease: DelegationAdmissionLease): void {
     if (this.withdrawn) {
       lease.release();
@@ -944,6 +1050,7 @@ class AdmissionSlot {
     return this.currentTicket?.position();
   }
 
+  /** Cancels a waiting ticket, or releases a granted lease. Idempotent. */
   withdraw(): void {
     if (this.withdrawn) return;
     this.withdrawn = true;
@@ -964,13 +1071,16 @@ interface RuntimeRun {
   readonly controller: AbortController;
   readonly lease: AgentRunnerLease;
   readonly started: Promise<NativeRunHandle>;
+  /** The run generation this native run executes. */
   readonly runGeneration: number;
   handle?: NativeRunHandle;
   stopping?: Promise<void>;
   cleanup?: Promise<void>;
   stopReason?: DelegationStopReason;
+  /** Set with stopReason when a subtree stop reached this run first. */
   stopCause?: DelegationStopCause;
   interrupted?: boolean;
+  /** Held while this run is active; released or handed off in cleanup(). */
   admission?: AdmissionSlot;
 }
 
@@ -1008,6 +1118,8 @@ function durableUserMessageKey(
   parent: DelegationParentContext,
   operationId: string,
 ): string {
+  // A caller UUID names an operation in a root chat, not in one provider
+  // turn, harness, runtime epoch, or broker instance.
   return createHash('sha256')
     .update(
       JSON.stringify([
@@ -1054,6 +1166,13 @@ function isAuthoredTextItem(
   return item.type === 'text' && item.author !== undefined;
 }
 
+/**
+ * Merges broker-authored chat messages back into each cumulative provider
+ * snapshot. Providers do not know about these items, so a native snapshot
+ * must never erase them. Authored items take priority within the recorder's
+ * existing bound; if the provider side reaches the bound, its newest items
+ * are omitted and the transcript remains marked truncated.
+ */
 function mergeAuthoredTranscriptItems(
   providerItems: readonly AgentDelegationTranscriptItem[],
   authoredItems: readonly AgentDelegationTranscriptItem[],
@@ -1104,6 +1223,7 @@ function mergeAuthoredTranscriptItems(
   };
 }
 
+/** How stale a running stream record's activity may get between item writes. */
 const STREAM_TRANSCRIPT_ACTIVITY_MS = 1_000;
 
 function retainAuthoredTranscriptItems(
@@ -1272,7 +1392,9 @@ function lifetimePolicySnapshot(
       )
         return { kind: 'unavailable', reason: policy.reason };
     }
-  } catch {}
+  } catch {
+    // A broken host policy must not throw past the typed admission boundary.
+  }
   return { kind: 'unavailable', reason: 'unreadable' };
 }
 
@@ -1286,6 +1408,7 @@ function lifetimeRefusalMessage(policy: DelegationLifetimePolicy): string {
     : 'This worktree has reached its lifetime subagent limit. This is the most this build allows.';
 }
 
+/** Records never hold a spawn-only refusal; settlement keeps the stored domain. */
 function settledError(
   error: AgentDelegationError,
 ): AgentDelegationError & { readonly code: SettledDelegationErrorCode } {
@@ -1302,13 +1425,16 @@ function failure(
   return { ok: false, error: { code, message, retryable: false } };
 }
 
+/** The one denial for a delegation outside the caller's subtree. */
 function notDescendant(): AgentDelegationResult<never> {
   return { ok: false, error: { ...DELEGATION_NOT_DESCENDANT_ERROR } };
 }
 
+/** Why, and by whom, one subtree stop reached a delegation. */
 interface DelegationStopCause {
   readonly reason: DelegationStopReason;
   readonly stoppedBy?: DelegationStoppedBy;
+  /** Replaces any runner error when the run settles. */
   readonly error?: AgentDelegationError;
 }
 
@@ -1316,11 +1442,17 @@ function terminatedByParent(message: string): AgentDelegationError {
   return { code: 'terminated_by_parent', message, retryable: false };
 }
 
+/** A delegation's task description, falling back to its ID. */
 function delegationName(record: StoredDelegation): string {
   const description = record.task.description.trim();
   return description.length > 0 ? description : record.state.delegationId;
 }
 
+/**
+ * The target records `reason`; every descendant records `ancestor_stopped`.
+ * Only user and agent stops are attributed. A host lifecycle reason passed to
+ * stop() keeps its former behavior: the whole subtree records that reason.
+ */
 function subtreeStopCauses(
   parent: DelegationParentContext,
   target: StoredDelegation,
@@ -1373,6 +1505,7 @@ function subtreeStopCauses(
   };
 }
 
+/** The first stop to reach a run or preparation wins; later ones never override it. */
 function claimStop(
   target: {
     stopReason?: DelegationStopReason;
@@ -1385,6 +1518,10 @@ function claimStop(
   target.stopCause = cause;
 }
 
+/**
+ * A stop reason that carries a specific user or agent attribution, as
+ * opposed to a bare host lifecycle reason or the deadline itself.
+ */
 function isAttributedStopReason(reason: DelegationStopReason): boolean {
   return (
     reason === 'user_cancelled' ||
@@ -1393,6 +1530,16 @@ function isAttributedStopReason(reason: DelegationStopReason): boolean {
   );
 }
 
+/**
+ * Applies a stop to a terminal run state. An attributed stop always settles
+ * cancelled — even when the incoming terminal state is `deadline_exceeded`
+ * (a user or parent stop can still win a race with the runner's own deadline
+ * report) — and its outcome never depends on whether the runner reported
+ * first: an agent stop or cascade replaces any runner error with
+ * `terminated_by_parent`, and a user stop of the target clears it. A bare
+ * `deadline_exceeded` stop reason with no attributed user/parent stop still
+ * settles `deadline_exceeded`.
+ */
 function withStop(
   state: DelegationRunState,
   stopReason: DelegationStopReason,
@@ -1421,6 +1568,7 @@ function withStop(
   };
 }
 
+/** A refused capability extension; the record is not written. */
 class CapabilityExtensionRefused extends Error {
   constructor(readonly reason: DelegationCapabilityExtensionRefusal) {
     super('Capability extension refused');
@@ -1428,30 +1576,10 @@ class CapabilityExtensionRefused extends Error {
   }
 }
 
-function wasStopped(record: StoredDelegation): boolean {
-  const { stopReason } = record.state;
-  return (
-    stopRequest(record) !== undefined ||
-    (stopReason !== undefined && isAttributedStopReason(stopReason))
-  );
-}
-
-class ContinuationRefused extends Error {}
-
-const DELEGATE_STOPPED =
-  "This delegate was stopped, so the message wasn't sent. Start a new delegate to go on.";
-const MESSAGE_STOPPED =
-  "This delegate was stopped before the message reached it, so it wasn't sent. Send it again if you still want it.";
-
-interface DeliberateStop {
-  readonly times: number;
-  readonly runGeneration: number;
-  readonly cause: DelegationStopCause;
-}
-
 const GENERIC_CONTROL_FAILURE =
   'The child command could not complete. Retained work is available for inspection.';
 
+/** Retained control errors are display text with a 512-character bound. */
 function controlError(message: string): string {
   return message.length <= 512 ? message : `${message.slice(0, 511)}…`;
 }
@@ -1470,15 +1598,20 @@ function applyFailedError(
   return {
     code: 'apply_failed',
     message: control.error ?? 'Nothing was applied.',
+    // A fresh apply can succeed without changes only after a failed write.
     retryable: apply.reason === 'write_failed',
     apply,
   };
 }
 
+/** How long an isolated apply waits to report its outcome in the same tool
+ * response. The parent's tool response budget for an apply allows for it. */
 export const DELEGATION_APPLY_RESPONSE_WAIT_MS = 30_000;
 
+/** Historical generations a delegation retains before refusing continuation. */
 const MAX_RETAINED_HISTORY = 16;
 
+/** Same-process only: no answer bytes or extra repair ledger is persisted. */
 interface StreamSettlementOutbox {
   record: StoredDelegationV3;
   readonly target: DelegationTranscriptTarget;
@@ -1486,7 +1619,9 @@ interface StreamSettlementOutbox {
   readonly digest: string;
   readonly outcome: DelegationTranscriptResultEntry['outcome'];
   readonly resultIndex: number;
+  /** Exact answer remains transient only until registry settlement commits. */
   input?: V3SettlementContractInput;
+  /** Registry success releases input before the local locator commit. */
   registrySettled?: boolean;
   locator?: NonNullable<StoredDelegationV3['latestResult']>;
   stage: string;
@@ -1497,6 +1632,7 @@ interface StreamSettlementOutbox {
 interface DelegationCallEntry {
   readonly hash: string;
   readonly owner: string;
+  /** Only retained while admission is in flight; never a settled snapshot. */
   result?: Promise<AgentDelegationResult<AgentDelegationSnapshot>>;
   delegationId?: string;
   failure?: AgentDelegationError;
@@ -1505,14 +1641,19 @@ interface DelegationCallEntry {
 class OutboxFenceConflict extends Error {}
 class RolloverPublicationAdvanced extends Error {}
 
+/** A retained delegation that could accept an explicit follow-up now. */
 export interface DelegationContinuationCandidate {
   readonly delegationId: string;
+  /** Its current run generation; a continuation starts the next one. */
   readonly runGeneration: number;
   readonly description: string;
+  /** The root chat the delegation belongs to. */
   readonly chatId: string;
+  /** When the delegation was first created, in epoch milliseconds. */
   readonly createdAt: number;
 }
 
+/** Retained identity and original lineage for Ledger ownership resolution. */
 export interface RetainedLedgerDelegation {
   readonly delegationId: string;
   readonly rootChatId: string;
@@ -1522,8 +1663,11 @@ export interface RetainedLedgerDelegation {
   readonly createdAt: number;
 }
 
+/** Who spawned a delegation, as its record retains it. */
 export interface DelegationLineage {
+  /** The delegate one level up; absent for a top-level delegation. */
   readonly parentDelegationId?: string;
+  /** That delegate's task description when it spawned this one. */
   readonly parentDescription?: string;
 }
 
@@ -1539,6 +1683,7 @@ interface PreparedRecordTransaction {
   bytes?: string;
 }
 
+/** Unwinds a failed receipt transaction without inventing a failure receipt. */
 class ReceiptAdmissionFailure extends Error {
   constructor(
     readonly result: ReceiptNotAdmitted | { readonly kind: 'capacity' },
@@ -1549,25 +1694,38 @@ class ReceiptAdmissionFailure extends Error {
   }
 }
 
+/** One host instance owns a private worktree registry. No restart path launches work. */
+/** A terminal summary's canonical record is missing or no longer matches it. */
 class TerminalSummaryHydrationError extends Error {}
 
 export class AgentDelegationBroker {
   private readonly options: AgentDelegationBrokerOptions;
-  private readonly reportedUnreadable = new Set<string>();
   private readonly repairOnly: boolean;
   private readonly cardPublications: CardPublicationQueue;
   private readonly excludedCardGenerations = new Set<string>();
   private readonly validatedCardRecords = new WeakSet<StoredDelegationV3>();
+  /**
+   * During initialization only: the digest of each stream record's file as
+   * loaded or last written. Startup repair rewrites a settled record even
+   * when nothing changed; a write of identical bytes is skipped.
+   */
   private readonly startupFileDigests = new Map<string, string>();
+  /**
+   * The newest transcript receipt of each stream record's current
+   * generation. A receipt confirms rows the transcript port already made
+   * durable, so it costs no record write of its own: the record's next write
+   * carries it (`prepareV3Update`).
+   */
   private readonly latestReceipts = new Map<
     string,
     NonNullable<StoredDelegationV3['latestReceipt']>
   >();
   private readonly stoppedGenerations = new Set<string>();
-  private readonly deliberateStops = new Map<string, DeliberateStop>();
+  /** Immediate fence while durable revocation writes are still pending. */
   private readonly revokedDelegations = new Set<string>();
   private readonly records = new Map<string, StoredDelegation>();
   private readonly calls = new Map<string, DelegationCallEntry>();
+  /** New identities not yet represented in records; never continuations. */
   private readonly newIdentityReservations = new Set<string>();
   private readonly pending = new Map<
     string,
@@ -1606,6 +1764,7 @@ export class AgentDelegationBroker {
     {
       hash: string;
       result?: Promise<AgentDelegationResult<AgentDelegationSnapshot>>;
+      /** Plain replay projection; unlike `result`, it retains no promise chain. */
       replay?: AgentDelegationSnapshot;
       delegationId?: string;
       settled?: boolean;
@@ -1620,6 +1779,7 @@ export class AgentDelegationBroker {
   private readonly revoked = new Set<string>();
   private readonly harnessRevisions = new Map<string, number>();
   private readonly runs = new Map<string, RuntimeRun>();
+  /** In-run capability extensions per delegation, for the current generation. */
   private readonly capabilityExtensions = new Map<
     string,
     { readonly runGeneration: number; readonly count: number }
@@ -1627,12 +1787,16 @@ export class AgentDelegationBroker {
   private readonly journals = new Map<string, DelegationLaunchJournal>();
   private readonly writes = new Map<string, Promise<void>>();
   private readonly listeners = new Set<() => void>();
+  /** Slot handed off from a just-ended run to its accepted continuation. */
   private readonly handoffs = new Map<string, DelegationAdmissionLease>();
+  /** Delegation ids whose performControl() is waiting to inherit a slot. */
   private readonly continuationWaiters = new Set<string>();
+  /** Latest root-chat parent seen per admission bucket key. */
   private readonly bucketParents = new Map<string, DelegationParentContext>();
   private readonly admission: DelegationAdmissionController;
   private initialized = false;
   private closed = false;
+  /** Admission-fence refusals: retryable, so never receipted or replayed. */
   private readonly admissionRefusals = new WeakSet<object>();
   private streamRepairStarted = false;
 
@@ -1688,6 +1852,7 @@ export class AgentDelegationBroker {
       });
   }
 
+  /** Retain only metadata after the full terminal record has been committed. */
   private retainRecord(record: StoredDelegation): StoredDelegation {
     const retained = isSettledStatus(record.state.status)
       ? summarizeTerminalDelegation(record)
@@ -1700,6 +1865,11 @@ export class AgentDelegationBroker {
     return retained;
   }
 
+  /**
+   * Writers own the per-id chain before calling this helper. A summary is
+   * hydrated only from canonical single-record storage, then checked against
+   * the exact summary revision before the caller may mutate it.
+   */
   private async recordForMutation(
     id: string,
     retained: StoredDelegation,
@@ -1724,6 +1894,7 @@ export class AgentDelegationBroker {
     return record;
   }
 
+  /** Public body reads are ephemeral and retry if a writer won the race. */
   private async recordForRead(
     id: string,
     initial?: StoredDelegation,
@@ -1745,6 +1916,8 @@ export class AgentDelegationBroker {
         continue;
       }
 
+      // Read the last committed body even when a write has been queued. A
+      // queued or failed mutation must not hide the prior readable output.
       const writeTokenBeforeLoad = this.writes.get(id);
       const loaded = await this.options.storage.loadOne(id);
       if (!loaded) {
@@ -1774,6 +1947,11 @@ export class AgentDelegationBroker {
     }
   }
 
+  /**
+   * Repairs only v3 stream records. This is intentionally independent from
+   * initialize(): legacy recovery, workspace reconciliation and runner
+   * lifecycle are not part of this maintenance entry point.
+   */
   async repairStreams(
     options: AgentDelegationStreamRepairOptions = {},
   ): Promise<AgentDelegationStreamRepairResult> {
@@ -1802,6 +1980,7 @@ export class AgentDelegationBroker {
       readonly present?: number;
     };
     try {
+      // Repair reads only version 3 records; skip parsing the others.
       snapshot = storage.loadStreamRecordsReadOnly
         ? await storage.loadStreamRecordsReadOnly()
         : await storage.loadReadOnly();
@@ -1812,6 +1991,7 @@ export class AgentDelegationBroker {
     if (snapshot.missing)
       return { ...empty, observedRecords: 0, observedStreamRecords: 0 };
 
+    // A damaged record fails the scope; its healthy records still repair.
     const result = {
       ...empty,
       failed: snapshot.damaged ?? 0,
@@ -1859,6 +2039,7 @@ export class AgentDelegationBroker {
     return capacity;
   }
 
+  /** Records the requesting parent for this bucket, then returns it. */
   private admissionBucket(
     parent: DelegationParentContext,
   ): DelegationAdmissionBucket {
@@ -1867,6 +2048,11 @@ export class AgentDelegationBroker {
     return bucket;
   }
 
+  /**
+   * Requests one admission ticket for a run generation. Never persists
+   * anything; callers decide whether a busy/queue_full rejection should
+   * abandon the attempt or whether a grant/wait should be durably recorded.
+   */
   private requestAdmission(
     parent: DelegationParentContext,
     ticketId: string,
@@ -1896,6 +2082,11 @@ export class AgentDelegationBroker {
     return { kind: 'waiting', slot };
   }
 
+  /**
+   * Hands a just-ended run's lease to its accepted continuation, keyed by
+   * the continuation's own acceptance time. Mirrors requestAdmission()'s
+   * wrapping so callers only ever deal in AdmissionSlot.
+   */
   private transferAdmission(
     lease: DelegationAdmissionLease,
     ticketId: string,
@@ -1980,6 +2171,8 @@ export class AgentDelegationBroker {
       }
       if (record.applyJournal)
         await this.restoreInterruptedApply(id, record.applyJournal);
+      // No approval survives a restart. A stream record that already says
+      // none is pending is not rewritten to drop the flag.
       if (
         record.state.approvalPending === true ||
         (record.version !== 3 && record.state.approvalPending !== undefined)
@@ -1999,11 +2192,18 @@ export class AgentDelegationBroker {
         const stillQueued =
           record.admission?.runGeneration === record.state.runGeneration &&
           record.admission.state === 'waiting';
+        // The previous host no longer owns a live handle. Native identity is
+        // retained for read-only inspection, never used to respawn or resume.
         const native = await journal.reconcile(
           () =>
             this.options.reconcileNative?.(record) ??
             Promise.resolve({ status: 'unknown' }),
         );
+        // A record that was still queued, or whose launch was never even
+        // attempted (the journal never left 'reserved'), never held a native
+        // process. Restart never resumes it, so it settles cancelled rather
+        // than the uncertain interrupted/launch_uncertain a dispatched
+        // record gets.
         const neverDispatched =
           stillQueued || native.status === 'not_dispatched';
         if (neverDispatched) {
@@ -2046,6 +2246,7 @@ export class AgentDelegationBroker {
           }));
         }
       }
+      // An interrupted apply may already have recorded its restoration.
       const retainedControl = this.records.get(id)?.control;
       if (retainedControl?.status === 'accepted')
         await this.update(id, (current) => ({
@@ -2075,6 +2276,9 @@ export class AgentDelegationBroker {
       if (record.version === 3) this.cardPublications.enqueue(record, true);
   }
 
+  /** Restores parent files an apply wrote before the previous host stopped.
+   * A journal that cannot be restored now is kept; the next apply restores it
+   * before doing anything else. */
   private async restoreInterruptedApply(
     id: string,
     journal: DelegationApplyJournal,
@@ -2112,6 +2316,7 @@ export class AgentDelegationBroker {
     }));
   }
 
+  /** Every retained run of the chat's delegations, or of one delegation. */
   async transcripts(
     parent: DelegationParentContext,
     delegationId?: string,
@@ -2126,21 +2331,10 @@ export class AgentDelegationBroker {
     const transcripts: AgentDelegationTranscript[] = [];
     for (const retained of retainedRecords) {
       if (!sameChat(retained.parent, parent)) continue;
-      const id = retained.state.delegationId;
-      let record: StoredDelegation;
-      try {
-        record = await this.recordForRead(id, retained);
-      } catch (error) {
-        if (delegationId !== undefined || !isUnreadableRecordError(error))
-          throw error;
-        if (!this.reportedUnreadable.has(id)) {
-          this.reportedUnreadable.add(id);
-          this.options.onError?.(
-            new UnreadableDelegationRecordError(id, error),
-          );
-        }
-        continue;
-      }
+      const record = await this.recordForRead(
+        retained.state.delegationId,
+        retained,
+      );
       transcripts.push(
         ...(legacyPrefixView(record).history ?? []),
         this.projectTranscript(record),
@@ -2283,6 +2477,8 @@ export class AgentDelegationBroker {
         failure('lifetime_limit_reached', lifetimeRefusalMessage(policy)),
       );
     }
+    // Keep this reservation synchronous with the one policy read above. The
+    // lifecycle pending map also contains retained follow-ups and is not a count.
     this.newIdentityReservations.add(callKey);
     const context = Object.freeze({ ...parent });
     const controller = new AbortController();
@@ -2312,6 +2508,11 @@ export class AgentDelegationBroker {
     return result;
   }
 
+  /**
+   * Runs the spawn preflight and the admission decision, then either takes
+   * the durable queued path (always, on 'waiting') or today's granted paths
+   * (async admit() or sync create(), on an immediate grant).
+   */
   private async spawnAdmit(
     parent: DelegationParentContext,
     task: AgentDelegationSpawnRequest,
@@ -2357,6 +2558,8 @@ export class AgentDelegationBroker {
     }
     const pendingEntry = this.pending.get(callKey);
     if (pendingEntry) pendingEntry.slot = decision.slot;
+    // The slot assignment can move this entry from "active" (no slot yet)
+    // to "queued" (waiting); tell observers before any further await.
     this.notify(parent);
     if (decision.kind === 'waiting')
       return this.admit(
@@ -2393,6 +2596,7 @@ export class AgentDelegationBroker {
         });
   }
 
+  /** Mint a caller only for the live opted-in run; never accept model lineage. */
   childContext(
     request: AgentRunRequest,
     toolCallId: string,
@@ -2489,18 +2693,6 @@ export class AgentDelegationBroker {
       );
       return { ok: true, value: { attemptId, admission } };
     }
-    if (this.options.steersLiveParentsOnly)
-      return {
-        ok: true,
-        value: {
-          attemptId,
-          admission: await this.steerLiveRun(
-            child.parentDelegationId,
-            wrapped,
-            attemptId,
-          ),
-        },
-      };
     const failureMessage =
       'The upward steering request could not be delivered.';
     return this.options.deliverChildMessage
@@ -2516,41 +2708,6 @@ export class AgentDelegationBroker {
           attemptId,
           failureMessage,
         );
-  }
-
-  private async steerLiveRun(
-    delegationId: string,
-    message: string,
-    attemptId: string,
-  ): Promise<ChatInputAdmission> {
-    const rejected: ChatInputAdmission = {
-      kind: 'rejected',
-      attemptId,
-      reason: 'The direct parent cannot take a message now',
-    };
-    const run = this.runs.get(delegationId);
-    const record = this.records.get(delegationId);
-    if (!run || !record || this.hasRevokedAuthority(record)) return rejected;
-    const { runGeneration } = record.state;
-    try {
-      const handle = run.handle ?? (await run.started);
-      if (this.runs.get(delegationId) !== run || !run.lease.adapter.steer)
-        return rejected;
-      return await run.lease.adapter.steer(handle, {
-        delegationId,
-        runGeneration,
-        attemptId,
-        message,
-      });
-    } catch (error) {
-      this.options.onError?.(error);
-      return {
-        kind: 'unknown',
-        attemptId,
-        reason:
-          'Delivery was not confirmed. This message will not be resent automatically.',
-      };
-    }
   }
 
   async deliverHostMessage(
@@ -2585,6 +2742,7 @@ export class AgentDelegationBroker {
     );
   }
 
+  /** Host delivery is trusted, but its retained owning session must still be live. */
   private hostReceiptAuthorized(target: StoredDelegation): boolean {
     let rootParent = target.parent;
     let ancestorId = target.parent.parentDelegationId;
@@ -2688,6 +2846,8 @@ export class AgentDelegationBroker {
       .update(`host:coalesce:${attemptId}`)
       .digest('hex');
     const requestHash = createHash('sha256').update(message).digest('hex');
+    // Either key replays (a legacy fold records `host:coalesce`), before
+    // the admission gate and before either write path below.
     const previous = controlsForReplay(target).find(
       (entry) => entry.key === steerKey || entry.key === coalesceKey,
     );
@@ -2700,6 +2860,9 @@ export class AgentDelegationBroker {
           );
     const gated = this.messageAdmissionRefusal('steer');
     if (gated) return gated;
+    // A second host message to a delegate whose continuation is still
+    // queued folds into that generation's prompt instead of requesting a
+    // second ticket or failing the one-pending-command rule.
     if (isQueuedContinuation(target)) {
       const coalesced = await this.coalesceHostMessage(
         target,
@@ -2707,6 +2870,10 @@ export class AgentDelegationBroker {
         attemptId,
       );
       if (coalesced) return coalesced;
+      // Over the 32 KiB prompt bound or the 64-control bound, or granted
+      // before the write landed: fall back to the normal path below, which
+      // finds the target busy (pending) and queues this message as an
+      // ordinary accepted-while-busy continuation.
     }
     const harnessRevisions = new Map(this.harnessRevisions);
     const control: StoredDelegationControl = {
@@ -2789,6 +2956,8 @@ export class AgentDelegationBroker {
     let duplicate = false;
     let conflict = false;
     let unavailable = false;
+    // A write that rejects (a failed commit, a vanished record) must not keep
+    // the slot this delivery reserved for an idle target.
     let controlPersisted = false;
     try {
       await this.updateAdmission(
@@ -2843,6 +3012,12 @@ export class AgentDelegationBroker {
     if (idleAdmission) {
       const slot = idleAdmission.slot;
       const materialize = async (): Promise<AgentDelegationResult<unknown>> => {
+        // Materialize directly (skipping performControl's wait-loop, which
+        // would resolve immediately anyway for a genuinely idle target) and
+        // await it before returning, so the record's generation has already
+        // rotated by the time this call returns. Without this, a second host
+        // message arriving before materialization committed would recompute
+        // the same next-generation ticket id and collide with the first.
         let materialized: Awaited<
           ReturnType<typeof this.materializeContinuation>
         >;
@@ -2948,6 +3123,12 @@ export class AgentDelegationBroker {
     return dispatch();
   }
 
+  /**
+   * Folds a host message into a still-queued continuation's prompt. Returns
+   * undefined (never a rejection) when over the 32 KiB prompt bound or the
+   * 64-control bound, or when the continuation was granted before this write
+   * ran, so the caller falls back to the normal path.
+   */
   private async coalesceHostMessage(
     target: StoredDelegation,
     message: string,
@@ -2974,6 +3155,8 @@ export class AgentDelegationBroker {
           );
     let coalesced = false;
     await this.updateAdmission(id, attemptId, (current) => {
+      // create() reads the task it launches as soon as the grant commits, so
+      // a write queued behind the grant would change a prompt already read.
       if (!isQueuedContinuation(current)) return current;
       const coalescedPrompt = `${current.task.prompt}\n\n${message}`;
       if (
@@ -3033,12 +3216,17 @@ export class AgentDelegationBroker {
       throw new Error('The host message did not complete.');
   }
 
+  /** Rollover archives stream receipts chat-wide, beyond any one record. */
   private chatHasStreamRecord(parent: DelegationParentContext): boolean {
     for (const record of Array.from(this.records.values()))
       if (record.version === 3 && sameChat(parent, record.parent)) return true;
     return false;
   }
 
+  /**
+   * A legacy target never owns a stream receipt, so an archived stream
+   * receipt for its key is a call that changed its target or arguments.
+   */
   private async archivedStreamReceipt(
     parent: DelegationParentContext,
     receiptKind: 'command' | 'stop',
@@ -3063,6 +3251,7 @@ export class AgentDelegationBroker {
       : failure('invalid_request', 'A stop call cannot change its target.');
   }
 
+  /** A completed host delivery may have rolled over to the chat registry. */
   private async archivedHostMessageStatus(
     record: StoredDelegationV3,
     attemptId: string,
@@ -3087,6 +3276,7 @@ export class AgentDelegationBroker {
     return undefined;
   }
 
+  /** Shared children inherit the closest enclosing isolated workspace. */
   parentCwd(parent: DelegationParentContext): string {
     let current = parent;
     for (let depth = 0; depth < 10 && current.parentDelegationId; depth++) {
@@ -3217,6 +3407,13 @@ export class AgentDelegationBroker {
     });
   }
 
+  /**
+   * Authorizes with the exact canAccess predicate: unknown or inaccessible ids
+   * return undefined. Version 3 returns 'stream'; all other records return 'legacy'.
+   * Pure in-memory classification, outside the I/O trace: no snapshot, child
+   * index, clone, await, write barrier, port/source call or I/O. Never returns
+   * the record itself.
+   */
   recordStore(
     parent: DelegationParentContext,
     id: string,
@@ -3270,6 +3467,7 @@ export class AgentDelegationBroker {
       pinnedIndex !== null &&
       (prefixLatest === undefined || pinnedIndex > prefixLatest.resultIndex)
     ) {
+      // Pin all outer metadata and the locator before the first await.
       const context: RegistryOutputContext = {
         requestedResultIndex: pinnedIndex,
         delivery:
@@ -3419,6 +3617,10 @@ export class AgentDelegationBroker {
     };
   }
 
+  /**
+   * Every delegation the caller can access. `underDelegationId` narrows it to
+   * that delegation's descendants; it never widens access.
+   */
   list(
     parent: DelegationParentContext,
     filter: DelegationListFilter = {},
@@ -3434,6 +3636,15 @@ export class AgentDelegationBroker {
       .map((record) => this.projectLive(record, children));
   }
 
+  /**
+   * Retained delegations in one worktree that could accept an explicit
+   * follow-up: a resumable route with a native session to continue, history
+   * and command capacity below their bounds, no stop request or retired
+   * authority, and a workspace that was not discarded. The root chat can
+   * continue any of them, nested ones included. Read-only: listing never
+   * launches, resumes or reserves anything, and the host adds its own policy
+   * and parent-scope checks.
+   */
   continuationCandidates(scope: {
     readonly projectId: string;
     readonly worktreeId: string;
@@ -3446,19 +3657,26 @@ export class AgentDelegationBroker {
           record.parent.worktreeId === scope.worktreeId &&
           this.acceptsContinuation(record),
       )
-      .map((record): DelegationContinuationCandidate => ({
-        delegationId: record.state.delegationId,
-        runGeneration: record.state.runGeneration,
-        description: record.task.description,
-        chatId: record.parent.chatId,
-        createdAt: isTerminalDelegationSummary(record)
-          ? record.summaryIndex.firstHistoricalTimestamp
-          : record.version === 3
-            ? record.readMetadata.originAt
-            : (record.history?.[0]?.createdAt ?? record.createdAt),
-      }));
+      .map(
+        (record): DelegationContinuationCandidate => ({
+          delegationId: record.state.delegationId,
+          runGeneration: record.state.runGeneration,
+          description: record.task.description,
+          chatId: record.parent.chatId,
+          createdAt: isTerminalDelegationSummary(record)
+            ? record.summaryIndex.firstHistoricalTimestamp
+            : record.version === 3
+              ? record.readMetadata.originAt
+              : (record.history?.[0]?.createdAt ?? record.createdAt),
+        }),
+      );
   }
 
+  /**
+   * Every persisted delegation retained by this broker, including records
+   * that cannot accept another continuation. Hosts use this source to resolve
+   * original lineage independently of execution eligibility.
+   */
   retainedLedgerDelegations(): readonly RetainedLedgerDelegation[] {
     return Array.from(this.records.values(), (record) => {
       const parentDelegationId =
@@ -3477,28 +3695,38 @@ export class AgentDelegationBroker {
     });
   }
 
-  delegatesTakingOverTasks(): readonly RetainedLedgerDelegation[] {
-    return this.retainedLedgerDelegations().filter(({ delegationId }) => {
-      const record = this.records.get(delegationId);
-      return (
-        !!record?.task.taskIds?.length &&
-        !isDelegationTerminal(record.state.status) &&
-        stopRequest(record) === undefined
-      );
-    });
-  }
-
+  /**
+   * Reads the retained generation, including a settled run. Unlike
+   * continuationCandidates(), this deliberately does not require the record
+   * to remain eligible for a continuation.
+   */
   currentRunGeneration(delegationId: string): number | null {
     if (!this.initialized || this.closed) return null;
     return this.records.get(delegationId)?.state.runGeneration ?? null;
   }
 
+  /**
+   * Reads the retained generation for Ledger replay, distinguishing an
+   * authoritatively missing record from a broker that is not yet readable.
+   */
   sessionEndRunGeneration(delegationId: string): number | null | 'gone' {
     if (!this.initialized || this.closed) return null;
     const record = this.records.get(delegationId);
     return record === undefined ? 'gone' : record.state.runGeneration;
   }
 
+  /**
+   * Admits one Ledger session-end sweep against this record's current
+   * generation. The per-record write queue is also used by continuations, so
+   * a continuation admitted after this callback cannot update the record
+   * until the sweep callback settles. Its timeout aborts the callback, while
+   * the Ledger storage deadline bounds any already-submitted store operation.
+   *
+   * This callback must not call back into the broker for this delegation:
+   * doing so would queue behind itself. The core callback is cancellable; after
+   * timeout this method waits for its already-submitted work to settle before
+   * releasing the shared queue, so the callback must honor its storage deadline.
+   */
   withSessionEndAdmission(
     delegationId: string,
     runGeneration: number,
@@ -3518,11 +3746,30 @@ export class AgentDelegationBroker {
         if (!this.initialized || this.closed) return 'unknown';
         const record = this.records.get(delegationId);
         if (!record) return 'unknown';
-        return admitDelegateSessionEnd(
-          record.state.runGeneration,
-          runGeneration,
-          apply,
-        );
+        if (record.state.runGeneration > runGeneration) return 'superseded';
+        if (record.state.runGeneration !== runGeneration) return 'unknown';
+
+        const controller = new AbortController();
+        let timedOut = false;
+        const timeout = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, SESSION_END_ADMISSION_TIMEOUT_MS);
+        timeout.unref?.();
+        const work = Promise.resolve()
+          .then(() => apply(controller.signal))
+          .then(
+            (): 'applied' | 'failed' => 'applied',
+            (): 'applied' | 'failed' => 'failed',
+          );
+
+        try {
+          const outcome = await work;
+          if (timedOut || outcome === 'failed') return 'unknown';
+          return 'applied';
+        } finally {
+          clearTimeout(timeout);
+        }
       },
     );
     this.writes.set(
@@ -3535,6 +3782,13 @@ export class AgentDelegationBroker {
     return next;
   }
 
+  /**
+   * The lineage a delegation was spawned with: the delegate one level up, or
+   * none for a top-level delegation. A continuation's run request names the
+   * caller that continued it, such as the root chat or a root session
+   * recreated since, but the record keeps the immediate parent. Undefined
+   * for an unknown delegation. Read-only.
+   */
   delegationLineage(delegationId: string): DelegationLineage | undefined {
     const record = this.records.get(delegationId);
     if (record === undefined) return undefined;
@@ -3547,6 +3801,7 @@ export class AgentDelegationBroker {
     };
   }
 
+  /** The structural conditions `performControl` checks before continuing. */
   private acceptsContinuation(record: StoredDelegation): boolean {
     return (
       record.route?.capabilities.includes('resume') === true &&
@@ -3565,10 +3820,12 @@ export class AgentDelegationBroker {
     );
   }
 
+  /** Retained identities only; preparation reservations never add to this count. */
   retainedCount(): number {
     return this.records.size;
   }
 
+  /** One policy read and the same retained-plus-reservation predicate as admission. */
   lifetimeSnapshot():
     | {
         readonly kind: 'available';
@@ -3596,6 +3853,14 @@ export class AgentDelegationBroker {
     };
   }
 
+  /**
+   * Slot holders in the parent's root chat: running delegations, pending
+   * entries holding a granted slot (or no slot at all yet — legacy or the
+   * brief preflight window), and delegations whose slot is stashed in
+   * handoffs awaiting their accepted continuation. Waiting (queued) pending
+   * entries are excluded. Iterates runs/pending/handoffs only, never every
+   * retained record.
+   */
   activeCount(parent: DelegationParentContext): number {
     const active = new Set<string>();
     for (const id of Array.from(this.runs.keys())) {
@@ -3614,6 +3879,7 @@ export class AgentDelegationBroker {
     return active.size;
   }
 
+  /** Waiting (queued) pending entries in the parent's root chat. */
   queuedCount(parent: DelegationParentContext): number {
     let count = 0;
     for (const entry of Array.from(this.pending.values()))
@@ -3803,6 +4069,7 @@ export class AgentDelegationBroker {
       receiptKind: 'command',
       key,
     });
+    // Rollover can archive a historical host:coalesce receipt from the window.
     if (found.kind === 'absent' && alternateKey !== undefined)
       found = await this.registryReceipt({
         chatId: parent.chatId,
@@ -3833,7 +4100,6 @@ export class AgentDelegationBroker {
       isRecord(input) && typeof input.delegationId === 'string'
         ? this.records.get(input.delegationId)
         : undefined;
-    const stopsBefore = this.stopsSoFar(target?.state.delegationId);
     if (target?.version !== 3)
       return this.manageLegacy(parent, input, userOperationId);
     if (!this.validParent(parent))
@@ -3884,7 +4150,6 @@ export class AgentDelegationBroker {
           input,
           key,
           hash,
-          stopsBefore,
           userOperationId,
           owned,
         );
@@ -3896,6 +4161,9 @@ export class AgentDelegationBroker {
             AgentDelegationResult<AgentDelegationSnapshot>
           > => {
             const dispatched = await dispatch();
+            // An apply waits for its outcome to report it in this reply,
+            // details included; the durable acknowledgement predates the
+            // outcome, so only a replay answers from the bounded receipt.
             if (applying) return dispatched;
             const latest = this.records.get(current.state.delegationId);
             const receipt =
@@ -3941,12 +4209,10 @@ export class AgentDelegationBroker {
     input: unknown,
     userOperationId?: string,
   ): Promise<AgentDelegationResult<AgentDelegationSnapshot>> {
-    const stopsBefore = this.stopsSoFar(
-      isRecord(input) ? input.delegationId : undefined,
-    );
     const key = userOperationId
       ? durableUserMessageKey(parent, userOperationId)
       : durableParentCallKey(parent);
+    // An uncertain stream commit reserves its key chat-wide, legacy targets too.
     if (
       this.receiptReserved({
         chatId: parent.chatId,
@@ -4023,6 +4289,9 @@ export class AgentDelegationBroker {
           failure('runtime_error', 'The delegation result is unavailable.'),
       );
     }
+    // The in-memory replay table is intentionally bounded. User operations
+    // therefore consult the durable receipt before applying that admission
+    // ceiling, so a prior UUID keeps its first result after many later calls.
     if (userOperationId && isRecord(input)) {
       const previous = this.priorUserMessageResult(
         parent,
@@ -4041,8 +4310,7 @@ export class AgentDelegationBroker {
       );
     const admit = (): Promise<
       AgentDelegationResult<AgentDelegationSnapshot> | ReceiptNotAdmitted
-    > =>
-      this.admitControl(parent, input, key, hash, stopsBefore, userOperationId);
+    > => this.admitControl(parent, input, key, hash, userOperationId);
     const admitted = this.chatHasStreamRecord(parent)
       ? this.archivedStreamReceipt(parent, 'command', key).then(
           (archived) => archived ?? admit(),
@@ -4086,6 +4354,8 @@ export class AgentDelegationBroker {
             outcome,
           );
         } catch (error) {
+          // The accepted control (and its initial receipt) is already
+          // durable. Keep an update failure from changing its first reply.
           this.options.onError?.(error);
         }
         return outcome;
@@ -4112,6 +4382,7 @@ export class AgentDelegationBroker {
       (outcome) => {
         if (this.controlCalls.get(key) !== call) return;
         call.settled = true;
+        // A retryable admission refusal is not this call's answer.
         if (this.admissionRefusals.has(outcome)) {
           this.controlCalls.delete(key);
           return;
@@ -4309,10 +4580,8 @@ export class AgentDelegationBroker {
     input: unknown,
     key: string,
     requestHash: string,
-    stopsBefore: number,
     userOperationId?: string,
     owned?: ReceiptAdmissionContext<AgentDelegationSnapshot>,
-    continuationChecked = false,
   ): Promise<
     AgentDelegationResult<AgentDelegationSnapshot> | ReceiptNotAdmitted
   > {
@@ -4511,12 +4780,8 @@ export class AgentDelegationBroker {
         'policy_blocked',
         'This delegate was retired. Start a new delegate to continue.',
       );
-    if (
-      this.options.checkContinuation &&
-      (operation === 'follow_up' || operation === 'steer') &&
-      wasStopped(record)
-    )
-      return failure('policy_blocked', DELEGATE_STOPPED);
+    // A child still preparing has no route recorded yet; a follow-up queued
+    // behind that launch is checked when it continues.
     if (
       continuesInactive &&
       (record.route !== undefined || !targetActive) &&
@@ -4551,30 +4816,6 @@ export class AgentDelegationBroker {
         'capability_unavailable',
         'This child has no owned isolated workspace.',
       );
-    if (
-      isIdleContinuation &&
-      this.options.checkContinuation &&
-      !continuationChecked
-    ) {
-      const refused = await this.continuationRefusal(
-        parent,
-        delegationId,
-        permissionUpdate?.ok ? permissionUpdate.value.permissions : undefined,
-        stopsBefore,
-      );
-      return refused
-        ? { ok: false, error: refused }
-        : this.admitControl(
-            parent,
-            input,
-            key,
-            requestHash,
-            stopsBefore,
-            userOperationId,
-            owned,
-            true,
-          );
-    }
     let idleAdmission:
       | { readonly kind: 'granted' | 'waiting'; readonly slot: AdmissionSlot }
       | undefined;
@@ -4616,6 +4857,9 @@ export class AgentDelegationBroker {
     let activeStopWon = false;
     try {
       await this.updateAdmission(args.delegationId, operationId, (current) => {
+        // The stop can commit after the optimistic admission checks above.
+        // Refuse before accepting a command; in particular a resume cannot
+        // clear the fence until the active operation's outcome is durable.
         if (current.version === 3 && current.receipts.activeStop) {
           activeStopWon = true;
           return current;
@@ -4703,20 +4947,15 @@ export class AgentDelegationBroker {
             admitted.control ?? control,
             harnessRevisions,
             slot,
-            stopsBefore,
           );
         } catch (error) {
           slot.withdraw();
-          const stopped = error instanceof ContinuationRefused;
-          const reason =
-            error instanceof ContinuationRefused ||
-            error instanceof GenerationStoreRefused
-              ? error.message
-              : undefined;
           const materializationError: AgentDelegationError = {
-            code: stopped ? 'policy_blocked' : 'runtime_error',
+            code: 'runtime_error',
             message:
-              reason ?? 'The continuation could not be durably materialized.',
+              error instanceof GenerationStoreRefused
+                ? error.message
+                : 'The continuation could not be durably materialized.',
             retryable:
               error instanceof RolloverPublicationAdvanced ||
               error instanceof GenerationStoreRefused,
@@ -4729,7 +4968,10 @@ export class AgentDelegationBroker {
                     control: {
                       ...current.control,
                       status: 'failed',
-                      error: reason ?? GENERIC_CONTROL_FAILURE,
+                      error:
+                        error instanceof GenerationStoreRefused
+                          ? error.message
+                          : GENERIC_CONTROL_FAILURE,
                       ...(userOperationId
                         ? {
                             firstOutcome: undefined,
@@ -4743,7 +4985,7 @@ export class AgentDelegationBroker {
           } catch (updateError) {
             this.options.onError?.(updateError);
           }
-          if (!stopped) this.options.onError?.(error);
+          this.options.onError?.(error);
           return { ok: false, error: materializationError };
         }
         const dispatch = (): Promise<
@@ -4773,6 +5015,8 @@ export class AgentDelegationBroker {
     const dispatch = async (): Promise<
       AgentDelegationResult<AgentDelegationSnapshot>
     > => {
+      // An apply of a settled child reports its outcome in this response when
+      // it finishes within the wait and before any approval needs the user.
       const responseWaitMs =
         operation === 'apply' &&
         !this.runs.has(id) &&
@@ -4790,8 +5034,6 @@ export class AgentDelegationBroker {
         harnessRevisions,
         false,
         () => userDecisionPending(),
-        undefined,
-        stopsBefore,
       )
         .then(
           () =>
@@ -4823,12 +5065,7 @@ export class AgentDelegationBroker {
                             error: controlError(error.message),
                             applyFailure: error.failure,
                           }
-                        : {
-                            error:
-                              error instanceof ContinuationRefused
-                                ? controlError(error.message)
-                                : GENERIC_CONTROL_FAILURE,
-                          }),
+                        : { error: GENERIC_CONTROL_FAILURE }),
                     },
                   }
                 : current,
@@ -4880,127 +5117,27 @@ export class AgentDelegationBroker {
     return dispatch();
   }
 
-  private stopsSoFar(id: unknown): number {
-    return typeof id === 'string'
-      ? (this.deliberateStops.get(id)?.times ?? 0)
-      : 0;
-  }
-
-  private noteStop(
-    id: string,
-    cause: DelegationStopCause,
-    runGeneration: number,
-  ): void {
-    this.deliberateStops.set(id, {
-      times: this.stopsSoFar(id) + 1,
-      cause,
-      runGeneration,
-    });
-  }
-
-  withdrawMessages(parent: DelegationParentContext): void {
-    for (const { parent: owner, state } of Array.from(this.records.values()))
-      if (sameChat(parent, owner))
-        this.noteStop(
-          state.delegationId,
-          { reason: 'user_cancelled', stoppedBy: { kind: 'user' } },
-          state.runGeneration,
-        );
-  }
-
-  private stopRefusal(
-    parent: DelegationParentContext,
-    record: StoredDelegation,
-    stopsBefore: number,
-  ): string | undefined {
-    if (!this.options.checkContinuation) return undefined;
-    if (wasStopped(record)) return DELEGATE_STOPPED;
-    const { delegationId, runGeneration } = record.state;
-    const stop = this.deliberateStops.get(delegationId);
-    if (!stop) return undefined;
-    if (messageAuthor(parent).kind === 'user')
-      return stop.times > stopsBefore ? MESSAGE_STOPPED : undefined;
-    return stop.times > stopsBefore || stop.runGeneration === runGeneration
-      ? DELEGATE_STOPPED
-      : undefined;
-  }
-
-  private async continuationRefusal(
-    parent: DelegationParentContext,
-    id: string,
-    permissions: AgentDelegationSpawnRequest['permissions'],
-    stopsBefore: number,
-  ): Promise<AgentDelegationError | undefined> {
-    const { checkContinuation } = this.options;
-    const record = this.records.get(id);
-    if (!checkContinuation || !record) return undefined;
-    const refused = (message: string): AgentDelegationError => ({
-      code: 'capability_unavailable',
-      message,
-      retryable: false,
-    });
-    const stopped = this.stopRefusal(parent, record, stopsBefore);
-    if (stopped) return refused(stopped);
-    const resumeSessionId =
-      record.state.nativeSessionId ?? record.resumeSessionId;
-    if (!record.route || !resumeSessionId)
-      return refused(
-        'This delegate left no session to continue. Start a new delegate.',
-      );
-    const runs = isTerminalDelegationSummary(record)
-      ? record.summaryIndex.historyCount
-      : (legacyArrays(record)?.history?.length ?? 0);
-    if (record.version !== 3 && runs >= MAX_RETAINED_HISTORY)
-      return refused(
-        'This delegate has been continued as often as possible. Start a new delegate.',
-      );
-    const parentDelegationId =
-      record.parentDelegationId ?? record.parent.parentDelegationId;
-    try {
-      const checked = await checkContinuation(parent, {
-        delegationId: id,
-        task: { ...record.task, ...(permissions && { permissions }) },
-        route: record.route,
-        resumeSessionId,
-        cwd:
-          record.executionCwd ?? record.inheritedCwd ?? this.parentCwd(parent),
-        ...(record.capabilityGrant && {
-          capabilityGrant: record.capabilityGrant,
-        }),
-        startedByDelegate:
-          parentDelegationId !== undefined || record.inheritedCwd !== undefined,
-        ...(parentDelegationId !== undefined && { parentDelegationId }),
-      });
-      const stoppedSince = this.stopRefusal(
-        parent,
-        this.records.get(id) ?? record,
-        stopsBefore,
-      );
-      if (stoppedSince) return refused(stoppedSince);
-      return checked.ok ? undefined : checked.error;
-    } catch (error) {
-      this.options.onError?.(error);
-      return {
-        code: 'runtime_error',
-        message:
-          'This delegate could not be checked, so it did not continue. Try again.',
-        retryable: true,
-      };
-    }
-  }
-
+  /**
+   * Builds and durably commits the next run generation for an accepted
+   * continuation, with its control already marked completed — materializing
+   * a durable next run is the whole of the control's job; whether that run
+   * later succeeds is the new generation's own concern. Resolves its
+   * admission slot from (in order) a caller-provided slot (an idle target,
+   * decided before the control was even persisted), a stashed handoff from
+   * the run that just ended, or a fresh request. Never launches.
+   */
   private materializeContinuation(
     parent: DelegationParentContext,
     id: string,
     command: StoredDelegationControl,
     harnessRevisions: ReadonlyMap<string, number>,
     providedSlot?: AdmissionSlot,
-    stopsBefore = this.stopsSoFar(id),
   ): Promise<{
     readonly next: StoredDelegation;
     readonly controller: AbortController;
     readonly slot: AdmissionSlot;
   }> {
+    // Legacy keeps its original path; only stream generations have obligations.
     if (this.records.get(id)?.version !== 3)
       return this.materializeContinuationAttempt(
         parent,
@@ -5008,7 +5145,6 @@ export class AgentDelegationBroker {
         command,
         harnessRevisions,
         providedSlot,
-        stopsBefore,
       );
     return this.materializeStreamContinuation(
       parent,
@@ -5016,7 +5152,6 @@ export class AgentDelegationBroker {
       command,
       harnessRevisions,
       providedSlot,
-      stopsBefore,
     );
   }
 
@@ -5025,8 +5160,7 @@ export class AgentDelegationBroker {
     id: string,
     command: StoredDelegationControl,
     harnessRevisions: ReadonlyMap<string, number>,
-    providedSlot: AdmissionSlot | undefined,
-    stopsBefore: number,
+    providedSlot?: AdmissionSlot,
   ): Promise<{
     readonly next: StoredDelegation;
     readonly controller: AbortController;
@@ -5042,7 +5176,6 @@ export class AgentDelegationBroker {
           command,
           harnessRevisions,
           attempt === 0 ? providedSlot : undefined,
-          stopsBefore,
         );
       } catch (error) {
         if (!(error instanceof RolloverPublicationAdvanced)) throw error;
@@ -5062,6 +5195,7 @@ export class AgentDelegationBroker {
     );
   }
 
+  /** One ten-second budget covers both obligations, entirely outside writes. */
   private async waitForStreamRollover(
     record: StoredDelegationV3,
   ): Promise<void> {
@@ -5113,8 +5247,7 @@ export class AgentDelegationBroker {
     id: string,
     command: StoredDelegationControl,
     harnessRevisions: ReadonlyMap<string, number>,
-    providedSlot: AdmissionSlot | undefined,
-    stopsBefore: number,
+    providedSlot?: AdmissionSlot,
   ): Promise<{
     readonly next: StoredDelegation;
     readonly controller: AbortController;
@@ -5123,6 +5256,8 @@ export class AgentDelegationBroker {
     const record = await this.recordForRead(id);
     if (record.version === 3 && record.settling)
       throw new Error('Previous settlement is unresolved');
+    // The command retains the authority present before its acceptance commit.
+    // A revocation during that commit must never authorize its continuation.
     const authorityHarnessIds = new Set<string>();
     let authority = record;
     for (let depth = 0; ; depth += 1) {
@@ -5144,6 +5279,10 @@ export class AgentDelegationBroker {
         throw new Error('Continuation authority unavailable');
       authority = ancestor;
     }
+    // A stop request (even a settled one; requestStop never clears it) or a
+    // superseded/mismatched control means this exact accepted command is no
+    // longer live. Only an explicit 'resume' clears stopRequested, so a
+    // follow-up never silently restarts a cancelled child.
     if (
       stopRequest(record) ||
       record.control?.operationId !== command.operationId ||
@@ -5212,6 +5351,8 @@ export class AgentDelegationBroker {
           )
         : undefined;
     const archivedTranscript = this.projectTranscript(record);
+    // Moving the message changes a generation viewers already received, so
+    // the archived copy needs a later sequence to replace theirs.
     const historyTranscript = continuedUserMessage
       ? {
           ...archivedTranscript,
@@ -5226,11 +5367,14 @@ export class AgentDelegationBroker {
     void _controlAuthor;
     const nextBase = {
       ...record,
+      // A new generation must not inherit a historical task deadline.
       deadlineAt: undefined,
       spawnIdentity: record.spawnIdentity ?? {
         key: record.callKey,
         hash: record.requestHash,
       },
+      // Trusted user context is request-scoped authority, not durable parent
+      // identity. Sender provenance is already carried by command.sender.
       parent: retainedParent,
       parentRunGeneration:
         parent.parentDelegationId === record.parentDelegationId
@@ -5239,6 +5383,9 @@ export class AgentDelegationBroker {
       task,
       control: { ...command, status: 'completed' as const },
       createdAt,
+      // A follow-up starts the latest transcript generation with its authored
+      // user message. Keep that item out of the archived generation so there
+      // is one durable copy, and provider cumulative updates retain it below.
       history: [...(legacyPrefixView(record).history ?? []), historyTranscript],
       state: continuedUserMessage
         ? appendAuthoredMessage(nextState, {
@@ -5304,6 +5451,7 @@ export class AgentDelegationBroker {
             origin: {
               kind: command.operation === 'resume' ? 'resume' : 'follow_up',
               authoredItemId: command.operationId,
+              // Keep in sync with agent-transcript/lib/delegation-transcript.ts.
               anchorMessageId: `delegated-agent-${id}-run-${runGeneration}`,
             },
             executionMode: task.executionMode,
@@ -5342,8 +5490,8 @@ export class AgentDelegationBroker {
       )
         throw new Error('Continuation cancelled during store selection');
       await this.update(id, (current) => {
-        const stopped = this.stopRefusal(parent, current, stopsBefore);
-        if (stopped) throw new ContinuationRefused(stopped);
+        // A stop can commit while the generation lookup is pending; never
+        // overwrite it with the continuation built before that wait.
         if (
           stopRequest(current) ||
           current.control?.operationId !== command.operationId ||
@@ -5395,6 +5543,9 @@ export class AgentDelegationBroker {
       slot,
       harnessRevisions,
     });
+    // The next generation's commit can also span an ancestor's revocation.
+    // Publish its preparation already cancelled so normal launch settlement
+    // records policy_revoked without resuming the retained native session.
     if (
       Array.from(authorityHarnessIds).some(
         (harnessId) =>
@@ -5406,16 +5557,12 @@ export class AgentDelegationBroker {
       if (pending) claimStop(pending, { reason: 'policy_revoked' });
       controller.abort();
     }
-    const stop = this.deliberateStops.get(id);
-    if (this.options.checkContinuation && stop && stop.times > stopsBefore) {
-      const pending = this.pending.get(retainedNext.callKey);
-      if (pending) claimStop(pending, stop.cause);
-      controller.abort();
-    }
     this.notify(parent);
     return { next: retainedNext, controller, slot };
   }
 
+  /** Awaits the slot grant then runs create(); a launch failure settles the
+   * new generation but never reopens its already-completed control. */
   private launchContinuation(
     parent: DelegationParentContext,
     id: string,
@@ -5471,7 +5618,6 @@ export class AgentDelegationBroker {
     trustedOwnership = false,
     awaitingUser?: () => void,
     providedSlot?: AdmissionSlot,
-    stopsBefore = this.stopsSoFar(id),
   ): Promise<void> {
     this.checkReceiptQuarantine(id);
     if (command.operation === 'interrupt') {
@@ -5631,8 +5777,6 @@ export class AgentDelegationBroker {
         }
         return;
       }
-      const stopped = this.stopRefusal(parent, record, stopsBefore);
-      if (stopped) throw new ContinuationRefused(stopped);
       const currentControl = this.records.get(id)?.control;
       if (
         (!trustedOwnership && !this.validParent(parent)) ||
@@ -5641,21 +5785,16 @@ export class AgentDelegationBroker {
         currentControl.status !== 'accepted'
       )
         throw new Error('Continuation cancelled');
-      const refused = await this.continuationRefusal(
-        parent,
-        id,
-        command.permissions,
-        stopsBefore,
-      );
-      if (refused) throw new ContinuationRefused(refused.message);
       const materialized = await this.materializeContinuation(
         parent,
         id,
         command,
         harnessRevisions,
         providedSlot,
-        stopsBefore,
       );
+      // Resolves on durable admission (materialization), not on launch: a
+      // caller waiting for this control (or a host delivery) must not pin a
+      // resource on a queued generation's eventual launch.
       this.launchContinuation(
         parent,
         id,
@@ -5665,6 +5804,8 @@ export class AgentDelegationBroker {
       ).catch((error: unknown) => this.options.onError?.(error));
     } finally {
       this.continuationWaiters.delete(id);
+      // A slot handed to this continuation but never consumed (revoked,
+      // cancelled or unable to continue) returns to the queue.
       const stray = this.handoffs.get(id);
       if (stray) {
         this.handoffs.delete(id);
@@ -5674,6 +5815,11 @@ export class AgentDelegationBroker {
     }
   }
 
+  /**
+   * Accepts a durable stop receipt and stops the subtree in the background.
+   * The Stop Delegate tool passes `stopped_by_parent`; host and user callers
+   * keep the `user_cancelled` default.
+   */
   async requestStop(
     parent: DelegationParentContext,
     id: string,
@@ -5707,6 +5853,7 @@ export class AgentDelegationBroker {
         },
       );
     const key = durableParentCallKey(parent);
+    // An uncertain stream stop reserves its key chat-wide, legacy targets too.
     if (
       this.receiptReserved({ chatId: parent.chatId, receiptKind: 'stop', key })
     )
@@ -5944,6 +6091,15 @@ export class AgentDelegationBroker {
       : failure('runtime_error', 'The cancellation record is unavailable.');
   }
 
+  /**
+   * Stops a delegation and its whole subtree. The target records `reason`
+   * and its descendants `ancestor_stopped`, each with who stopped it.
+   * With `expectedRunGeneration`, the stop is bound to that generation of the
+   * target and to each descendant's generation when the stop began: a
+   * delegation already on another generation is left as it is and the stop
+   * answers its snapshot, and every effect after a wait is skipped once that
+   * delegation's generation has moved (CAN-5867).
+   */
   async stop(
     parent: DelegationParentContext,
     id: string,
@@ -5980,13 +6136,6 @@ export class AgentDelegationBroker {
       this.stoppedGenerations.add(
         `${child.state.delegationId}:${child.state.runGeneration}`,
       );
-      const cause = child === record ? causes.target : causes.descendant;
-      if (isAttributedStopReason(cause.reason))
-        this.noteStop(
-          child.state.delegationId,
-          cause,
-          child.state.runGeneration,
-        );
       this.withdrawRouteAdmission(child);
     }
     const pendingCalls: Promise<unknown>[] = [];
@@ -6095,6 +6244,7 @@ export class AgentDelegationBroker {
     }
   }
 
+  /** Retires only runs authorized by this provider, including their subtree. */
   async revokeHarness(harnessId: string): Promise<void> {
     this.harnessRevisions.set(
       harnessId,
@@ -6128,6 +6278,8 @@ export class AgentDelegationBroker {
         pending.controller.abort();
       }
     }
+    // Persist retirement even for completed records, preserving their output.
+    // Both writes and stops are attempted if either operation fails.
     const retirement = Promise.allSettled(
       affected.map((record) =>
         this.update(record.state.delegationId, (current) => ({
@@ -6183,6 +6335,7 @@ export class AgentDelegationBroker {
     );
   }
 
+  /** False once the harness was revoked after this preparation's admission; unknown signals fail closed. */
   admissionCurrent(signal: AbortSignal, harnessId: string): boolean {
     for (const pending of Array.from(this.pending.values()))
       if (pending.controller.signal === signal)
@@ -6193,6 +6346,7 @@ export class AgentDelegationBroker {
     return false;
   }
 
+  /** An accepted launch may not cross a provider credential transition. */
   private retainHarnessAuthority(callKey: string, harnessId: string): boolean {
     const pending = this.pending.get(callKey);
     if (!pending) return false;
@@ -6318,6 +6472,8 @@ export class AgentDelegationBroker {
       Array.from(this.records.keys(), (id) =>
         this.suppressLegacyDelivery(id, 'parent_gone').catch(
           (error: unknown): void => {
+            // A terminal summary whose canonical record is gone or was
+            // replaced by another writer has no delivery of ours to suppress.
             if (!(error instanceof TerminalSummaryHydrationError)) throw error;
           },
         ),
@@ -6478,6 +6634,9 @@ export class AgentDelegationBroker {
           'parent_unavailable',
           'The delegation parent stopped while waiting to be admitted.',
         );
+      // A coalesced host message may have appended to this generation's
+      // prompt while it waited; launch the record's current task, not the
+      // copy captured before admission.
       if (admitted) {
         const latest = this.records.get(id);
         if (latest) task = latest.task;
@@ -6526,6 +6685,8 @@ export class AgentDelegationBroker {
         resolved.value,
       );
       if (!validated.ok) return validated;
+      // A continuation keeps its record's grant; only a new delegation takes
+      // one. The retained route never carries the grant.
       const capabilityGrant = admitted?.resumeSessionId
         ? undefined
         : resolved.value.capabilityGrant;
@@ -6694,6 +6855,7 @@ export class AgentDelegationBroker {
         },
       };
       if (admitted?.version === 3)
+        // The admission predates preparation: carry the prepared workspace.
         record = {
           ...admitted,
           route,
@@ -6877,18 +7039,6 @@ export class AgentDelegationBroker {
             retryable: true,
           },
         };
-      if (!controller.signal.aborted) {
-        this.options.onError?.(error);
-        if (error instanceof DelegationPreparationError)
-          return {
-            ok: false,
-            error: {
-              code: 'runtime_error',
-              message: error.message,
-              retryable: error.retryable,
-            },
-          };
-      }
       return failure(
         controller.signal.aborted ? 'parent_unavailable' : 'runtime_error',
         'The delegation could not be prepared and durably reserved.',
@@ -6900,6 +7050,10 @@ export class AgentDelegationBroker {
     }
   }
 
+  /**
+   * A task-ID hand-off is an optional host effect. The durable delegation must
+   * keep launching even when assignment or diagnostic reporting is unavailable.
+   */
   private async notifyAdmitted(
     parent: DelegationParentContext,
     task: AgentDelegationSpawnRequest,
@@ -6913,7 +7067,9 @@ export class AgentDelegationBroker {
         this.options.onError?.(
           new Error('Delegation Feed assignment unavailable'),
         );
-      } catch {}
+      } catch {
+        // A diagnostic failure must not prevent the admitted runner from starting.
+      }
     }
   }
 
@@ -6936,6 +7092,8 @@ export class AgentDelegationBroker {
     }
   }
 
+  // Keep runner-owned callbacks outside launch's lexical scope: that scope
+  // contains the full hydrated record and its historical bodies.
   private runEventSink(
     id: string,
   ): (event: AgentDelegationEvent) => Promise<void> {
@@ -6979,6 +7137,8 @@ export class AgentDelegationBroker {
         items: event.event.items,
         replayed: event.event.replayed,
       };
+      // A receipt the record could not store is never folded into a later
+      // write; the rows it confirms are already durable either way.
       if (
         isLatestReceipt(
           latest,
@@ -7013,6 +7173,9 @@ export class AgentDelegationBroker {
         }
       : reducedState;
     if (receivedState === record.state) return;
+    // A stream record stores no transcript (its rows are in the stream), so a
+    // legacy transcript event only advances the sequence and activity. Write
+    // that at most once a second; the next write carries the latest sequence.
     if (
       record.version === 3 &&
       event.event.type === 'transcript' &&
@@ -7024,6 +7187,8 @@ export class AgentDelegationBroker {
       return;
     if (event.event.type === 'started' && event.event.nativeSessionId) {
       const journal = this.journals.get(id);
+      // A running child can move to a new native session mid-run (a Codex
+      // capability reload re-seeds a fresh thread); the journal follows it.
       if (
         record.state.status === 'running' &&
         record.state.nativeSessionId !== undefined
@@ -7051,6 +7216,8 @@ export class AgentDelegationBroker {
               stoppedBy: undefined,
             }
           : reduced;
+        // A runner that reports first cannot change a stop's outcome: an
+        // attributed stop settles cancelled even when the runner says failed.
         return {
           ...current,
           state:
@@ -7110,6 +7277,8 @@ export class AgentDelegationBroker {
     else run.stopReason ??= reason;
     const effectiveReason = run.stopReason ?? reason;
     run.controller.abort();
+    // A bound stop settles only its generation: a continuation that started
+    // while the native stop was pending keeps its own state (CAN-5867).
     const settle = async (): Promise<void> => {
       if (interrupted) await this.finishInterrupted(id, expectedRunGeneration);
       else
@@ -7137,6 +7306,7 @@ export class AgentDelegationBroker {
       this.checkReceiptQuarantine(id);
       const stopped = await run.lease.adapter.stop(handle, effectiveReason);
       if (!stopped.stopped) {
+        // A bound stop leaves a generation that has moved on untouched.
         await this.markUncertain(id, expectedRunGeneration);
         throw new Error('Native child stop was not confirmed');
       }
@@ -7149,6 +7319,11 @@ export class AgentDelegationBroker {
     return run.stopping;
   }
 
+  /**
+   * Settles a generation that never started a run: interrupted when asked
+   * to, cancelled (or deadline-exceeded) when its launch was stopped, and
+   * failed only otherwise.
+   */
   private async finishFailedLaunch(
     id: string,
     callKey: string,
@@ -7187,6 +7362,7 @@ export class AgentDelegationBroker {
     const record = this.records.get(id);
     if (!record || isDelegationTerminal(record.state.status)) return;
     let settled = true;
+    // An attributed stop always settles cancelled.
     const status =
       stopReason &&
       stopCause?.reason === stopReason &&
@@ -7194,6 +7370,7 @@ export class AgentDelegationBroker {
         ? 'cancelled'
         : requestedStatus;
     await this.update(id, (current) => {
+      // Compared in the write itself, after any queued continuation commits.
       if (
         runGeneration !== undefined &&
         current.state.runGeneration !== runGeneration
@@ -7280,6 +7457,11 @@ export class AgentDelegationBroker {
         captureError(error);
       }
       try {
+        // A continuation waiting on this exact run inherits its slot
+        // instead of releasing it back to the general queue, so activity
+        // never drops to zero between runs. cleanup() is the only writer of
+        // handoffs for this id, so there is no race with materializeContinuation()
+        // reading it.
         const lease = run.admission?.lease();
         if (lease) {
           if (this.continuationWaiters.has(id)) this.handoffs.set(id, lease);
@@ -7331,6 +7513,7 @@ export class AgentDelegationBroker {
     });
   }
 
+  /** With `runGeneration`, a record that has moved to another one is left as it is. */
   private async markUncertain(
     id: string,
     runGeneration?: number,
@@ -7376,6 +7559,8 @@ export class AgentDelegationBroker {
     >['reason'],
   ): Promise<void> {
     if (this.receiptQuarantine.isQuarantined(id)) return Promise.resolve();
+    // A stream record already past delivery needs no update, so its retained
+    // summary is not hydrated from disk to find that out.
     const retained = this.records.get(id);
     if (
       retained?.version === 3 &&
@@ -7467,6 +7652,7 @@ export class AgentDelegationBroker {
     return undefined;
   }
 
+  /** Re-projects settled legacy commands after their promise body is evicted. */
   private legacyRecordCommandReplay(
     parent: DelegationParentContext,
     key: string,
@@ -7650,6 +7836,7 @@ export class AgentDelegationBroker {
       this.receiptReserved({ chatId: parent.chatId, receiptKind: 'stop', key })
     )
       return receiptNotAdmitted('uncertain_commit');
+    // Immutable legacy keys retain target-only legacy replay semantics.
     for (const candidate of Array.from(this.records.values())) {
       if (!sameChat(parent, candidate.parent)) continue;
       const prefix = legacyPrefixView(candidate);
@@ -7912,6 +8099,7 @@ export class AgentDelegationBroker {
     };
   }
 
+  /** P11 runs before interruption and never launches a recovered generation. */
   private async repairStreamRecord(record: StoredDelegationV3): Promise<void> {
     const port = this.streamPort();
     const target = record.readMetadata.current.target;
@@ -8019,6 +8207,8 @@ export class AgentDelegationBroker {
         ...record.state,
         ...result.outcome,
         finishedAt: result.outcome.finishedAt,
+        // The canonical outcome keeps only the stop reason; a stopped state
+        // pairs it with the flag its record validation requires.
         ...(result.outcome.stopReason === undefined
           ? {}
           : {
@@ -8215,6 +8405,8 @@ export class AgentDelegationBroker {
     } = record;
     const { transcript, ...state } = originalState;
     void transcript;
+    // Promotion alone freezes legacy material; load and generic updates never
+    // invoke this seam. Existing prefix objects keep their exact bytes.
     const legacyPrefix = legacyPrefixView(record);
     const times = [
       record.createdAt,
@@ -8248,7 +8440,10 @@ export class AgentDelegationBroker {
         store: 'stream',
         origin: {
           kind,
+          // Keep in sync with agent-transcript/lib/delegation-transcript.ts;
+          // avoid its schema-heavy barrel in the broker runtime.
           anchorMessageId: `delegated-agent-${state.delegationId}${state.runGeneration > 1 ? `-run-${state.runGeneration}` : ''}`,
+          // As on an existing stream follow-up; the text is the new task.
           ...(authoredItemId ? { authoredItemId } : {}),
         },
         executionMode: record.task.executionMode,
@@ -8256,10 +8451,13 @@ export class AgentDelegationBroker {
       receipts: { commandReceipts: [], stopReceipts: [] },
       ...(Object.keys(legacyPrefix).length ? { legacyPrefix } : {}),
     };
+    // A command admitted by the legacy generation belongs to the frozen
+    // prefix. Never reinterpret it as a newly fitted stream receipt.
     void control;
     return selected;
   }
 
+  /** Fit current acknowledgements without retaining legacy arrays or bodies. */
   private prepareV3Update(
     prior: StoredDelegationV3,
     candidate: StoredDelegation,
@@ -8413,6 +8611,7 @@ export class AgentDelegationBroker {
         };
       }
     }
+    // Receipts are kept in memory and ride on the record's next write.
     const observedReceipt = this.latestReceipts.get(prior.state.delegationId);
     const operationalControl: StoredDelegationControl | undefined = control;
     const operational = operationalControl
@@ -8460,6 +8659,7 @@ export class AgentDelegationBroker {
             prior.readMetadata.lastActivityAt,
             state.finishedAt ?? 0,
             state.startedAt ?? 0,
+            // Only execution changes are activity; receipt-only writes are not.
             state.runGeneration !== prior.state.runGeneration ||
               state.status !== prior.state.status ||
               state.sequence !== prior.state.sequence
@@ -8473,6 +8673,7 @@ export class AgentDelegationBroker {
     return this.prepareCardRecord(prior, prepared);
   }
 
+  /** Startup failures retain only the durable canonical result and locator. */
   private async notifyRepairedStreamResult(
     record: StoredDelegationV3,
     locator: NonNullable<StoredDelegationV3['latestResult']>,
@@ -8514,6 +8715,9 @@ export class AgentDelegationBroker {
       if (current.version !== 3)
         throw new OutboxFenceConflict('Expected stream record');
       this.fenceStreamOutbox(entry, current);
+      // This is a locator marker, not an execution/receipt reduction. Preserve
+      // it through the serialized full-record seam without prepareV3Update
+      // restoring the previous locator's unmarked value.
       return Promise.resolve(
         this.rememberPreparedCandidate(current, {
           ...current,
@@ -8535,6 +8739,7 @@ export class AgentDelegationBroker {
     ]);
   }
 
+  /** Every mutation/continuation validates the captured identity, not just g. */
   private fenceStreamOutbox(
     entry: StreamSettlementOutbox,
     record: StoredDelegation,
@@ -8584,6 +8789,7 @@ export class AgentDelegationBroker {
     for (const wake of Array.from(this.outboxWaiters)) wake();
   }
 
+  /** Timers never retain a transaction context or wait on their own chain. */
   private scheduleStreamOutbox(entry: StreamSettlementOutbox): void {
     if (
       this.closed ||
@@ -8603,6 +8809,7 @@ export class AgentDelegationBroker {
     });
   }
 
+  /** B2b is the sole exception to the write quarantine; native work stays aborted. */
   private async reopenStreamOutbox(
     entry: StreamSettlementOutbox,
   ): Promise<void> {
@@ -8625,6 +8832,7 @@ export class AgentDelegationBroker {
               settling: { runGeneration: entry.target.runGeneration },
             },
           };
+    // Validate without card reads/reallocation; reaffirm exactly what load proved.
     this.validateCardRecord(next);
     await this.revalidateStreamRepair();
     if (isTerminalDelegationSummary(next))
@@ -8664,6 +8872,7 @@ export class AgentDelegationBroker {
         entry.input = undefined;
         await this.notifyStreamResult(current, locator, entry.outcome);
         this.completeStreamOutbox(entry);
+        // Marker touches only the locator that was actually notified.
         if (
           current.version === 3 &&
           current.latestResult?.runGeneration === entry.target.runGeneration &&
@@ -8714,6 +8923,8 @@ export class AgentDelegationBroker {
     const target = record.readMetadata.current.target;
     const status = record.state.status;
     if (!isSettledStatus(status) && !record.settling) return;
+    // Startup may replay a pre-publication intent. Allocate its pair before
+    // capturing the immutable settle request, not later in commitIntent.
     if (!this.validatedCardRecords.has(record)) {
       const baseline = await this.cardBaseline(record);
       record = this.prepareCardRecord(baseline, record);
@@ -8865,6 +9076,8 @@ export class AgentDelegationBroker {
             settling: { runGeneration: target.runGeneration },
           },
         };
+        // Intent metadata does not change the fitted draft. Preserve the
+        // prepared request pair through this full-byte admission exactly.
         this.validateCardRecord(next);
         await commit(next);
       },
@@ -8950,6 +9163,8 @@ export class AgentDelegationBroker {
           },
         });
       },
+      // The queue reads and classifies the descriptor; settlement never
+      // waits on card state, so a card read failure cannot hold the locator.
       reconcileCardPublication: () => {
         const latest = current();
         if (this.initialized)
@@ -8961,6 +9176,8 @@ export class AgentDelegationBroker {
       notify: async (locator) => {
         const latest = current();
         entry.locator = locator;
+        // The body-free durable locator is now authoritative; retries only
+        // re-notify it and no longer need the transient exact answer bytes.
         entry.input = undefined;
         entry.stage = 'notify';
         await this.notifyStreamResult(latest, locator, stableIntent.outcome);
@@ -8993,6 +9210,8 @@ export class AgentDelegationBroker {
       else this.scheduleStreamOutbox(entry);
     } else if (settled.kind === 'conflict')
       this.failStreamOutbox(entry, new OutboxFenceConflict(settled.reason));
+    // The frozen handoff catches dependency errors. Preserve the initiating
+    // write rejection, but let receive drop events queued behind its barrier.
     if (uncertainWrite)
       throw new ReceiptAdmissionFailure(
         receiptNotAdmitted('uncertain_commit'),
@@ -9002,6 +9221,8 @@ export class AgentDelegationBroker {
           : 'Receipt admission did not commit',
       );
     this.checkReceiptQuarantine(id);
+    // The locator is durable and replays after restart: like a legacy
+    // onSettled failure, report it and let terminal cleanup run.
     if (settled.kind === 'retry' && settled.stage === 'notify') {
       this.options.onError?.(new Error('Settlement notification failed'));
       if (this.streamRepairContext.getStore())
@@ -9036,6 +9257,7 @@ export class AgentDelegationBroker {
     );
   }
 
+  /** Captures the committed revision now; never await this within a record transaction. */
   flushCardPublication(target: DelegationTranscriptTarget): Promise<void> {
     const record = this.records.get(target.delegationId);
     if (
@@ -9066,6 +9288,8 @@ export class AgentDelegationBroker {
     const descriptor = await this.streamPort().generation(
       record.readMetadata.current.target,
     );
+    // A failed read never fails record admission; without a rebase, a higher
+    // descriptor later classifies as a reported conflict, never a false barrier.
     if (!descriptor.ok) return record;
     if (
       descriptor.value.result !== null &&
@@ -9125,6 +9349,7 @@ export class AgentDelegationBroker {
     this.validatedCardRecords.add(record);
   }
 
+  /** Fresh chain entry, never called recursively by preparation or settlement. */
   private rebaseCardPublication(
     record: StoredDelegationV3,
     publication: StoredCardPublication,
@@ -9163,6 +9388,7 @@ export class AgentDelegationBroker {
     return next;
   }
 
+  /** E1/B9: storage has no definite pre-write rejection contract. */
   private commitStorageRecord(
     record: StoredDelegationV3,
     baseline?: StoredDelegationV3,
@@ -9196,11 +9422,15 @@ export class AgentDelegationBroker {
       : streamRecordFileDigest(record);
     try {
       await this.revalidateStreamRepair();
+      // The file already holds these bytes, durably: loaded, or written by
+      // this initialization.
       if (digest === undefined || this.startupFileDigests.get(id) !== digest)
         await this.options.storage.commit(record);
       if (digest !== undefined) this.startupFileDigests.set(id, digest);
     } catch {
       this.startupFileDigests.delete(id);
+      // Install both barriers synchronously, inside the write chain and before
+      // the outer chat-key lock can release. Never infer absence from rejection.
       this.receiptQuarantine.quarantine(id);
       const prior = this.records.get(id);
       for (const entry of [
@@ -9223,6 +9453,7 @@ export class AgentDelegationBroker {
       );
     }
     this.retainRecord(record);
+    // The record now stores the kept receipt; a newer one stays in memory.
     if (this.latestReceipts.get(id) === record.latestReceipt)
       this.latestReceipts.delete(id);
     const committed = record;
@@ -9233,6 +9464,7 @@ export class AgentDelegationBroker {
     return committed;
   }
 
+  /** No settlement or record cleanup is used to retire uncertain native work. */
   private abortQuarantinedWork(id: string): void {
     this.continuationWaiters.delete(id);
     this.handoffs.get(id)?.release();
@@ -9254,6 +9486,7 @@ export class AgentDelegationBroker {
     }
   }
 
+  /** Hydrates a retained summary only after reserving its per-id write turn. */
   private settleStreamRecordForId(
     id: string,
     runGeneration: number,
@@ -9320,6 +9553,7 @@ export class AgentDelegationBroker {
     return updated;
   }
 
+  /** E4 intent is local to this admission, never later materialization. */
   private async updateAdmission(
     id: string,
     operationId: string,
@@ -9333,6 +9567,7 @@ export class AgentDelegationBroker {
     );
   }
 
+  /** Prepare once, validate the bounded projection, then archive prior bytes. */
   private async prepareReceiptCandidate(
     current: StoredDelegation,
     candidate: StoredDelegation,
@@ -9380,6 +9615,7 @@ export class AgentDelegationBroker {
     try {
       this.rememberPreparedCandidate(current, projected);
     } catch (error) {
+      // Only a codec rejection is a definite pre-write failure; defects throw.
       if (!(error instanceof DelegationReadMetadataError)) throw error;
       throw new ReceiptAdmissionFailure(receiptNotAdmitted('pre_write'));
     }
@@ -9422,6 +9658,7 @@ export class AgentDelegationBroker {
     return prepared;
   }
 
+  /** Pure preparation and validation, before a callback's irreversible append. */
   private prepareAsyncCandidate(
     current: StoredDelegation,
     candidate: StoredDelegation,
@@ -9604,6 +9841,15 @@ export class AgentDelegationBroker {
     return this.validOwnership(parent) && this.validLineage(parent);
   }
 
+  /**
+   * CAN-9909 B4-0: with `admissionGatesMessages`, the retryable refusal for a
+   * follow-up, resume or steer while the host's admission fence is closed.
+   * Callers check it after their replay lookups and before any record write,
+   * and the refusal is never receipted, so the same call replays or is
+   * admitted afresh once admission reopens. Interrupts, applies and discards
+   * pass. Like launches, the admitted continuation rechecks the fence at its
+   * next checkpoint (`validAdmittedParent`) before its generation commits.
+   */
   private messageAdmissionRefusal(
     operation: string,
   ): AgentDelegationResult<never> | undefined {
@@ -9627,6 +9873,14 @@ export class AgentDelegationBroker {
     return refusal;
   }
 
+  /**
+   * Grant-time validation for a possibly-queued parent. Same ownership and
+   * structural checks as validParent, but for a nested parent it never
+   * requires the parent delegate's OWN current run generation to still equal
+   * what this child captured at admission time, so a queued nested child
+   * survives its parent moving to a new run generation. Write grants are
+   * rechecked separately by callers via grantsAllowed().
+   */
   private validAdmittedParent(parent: DelegationParentContext): boolean {
     if (this.options.admissionOpen?.() === false) return false;
     if (!this.validOwnership(parent) || !hasValidDelegationLineage(parent))
@@ -9651,6 +9905,7 @@ export class AgentDelegationBroker {
     );
   }
 
+  /** Host-only: a delegation's grant and retained route, for nested inheritance. */
   capabilityContext(
     delegationId: string,
   ): DelegationCapabilityContext | undefined {
@@ -9666,6 +9921,14 @@ export class AgentDelegationBroker {
     });
   }
 
+  /**
+   * Records a mid-run capability extension in ONE durable write: appends
+   * `loaded`, replaces the route's capability overlay, the grant's overlay
+   * hash and summary, and bumps the transcript revision. Refused unless the
+   * caller's run generation is the current running one, and after
+   * MAX_CAPABILITY_EXTENSIONS_PER_RUN extensions in that generation. Never
+   * publishes a result, consumes a run generation, or fires a watch.
+   */
   async extendCapabilityGrant(
     request: DelegationCapabilityExtensionRequest,
   ): Promise<DelegationCapabilityExtensionResult> {
@@ -9764,6 +10027,11 @@ export class AgentDelegationBroker {
     });
   }
 
+  /**
+   * Whether a running delegate may start its own delegates, and if not, why,
+   * under the live maximum depth: the reason a child's delegation tools are
+   * withheld.
+   */
   nestingState(request: AgentRunRequest): DelegationNestingState | undefined {
     const record = this.records.get(request.delegationId);
     return record
@@ -9773,6 +10041,9 @@ export class AgentDelegationBroker {
       : undefined;
   }
 
+  /** Live queue state for one record: static identity plus current counts,
+   * and (only while queued) this generation's live position. Never used for
+   * transcripts — those carry only the static queue identity and phase. */
   private liveQueueState(record: StoredDelegation): AgentDelegationQueueState {
     const bucket = admissionBucketOf(record.parent);
     const counts = this.admission.bucketState(bucket);
@@ -9791,6 +10062,9 @@ export class AgentDelegationBroker {
     };
   }
 
+  /** Tool-response projection: the static snapshot plus live queue fields
+   * and direct children. Transcripts must never see these live fields — use
+   * project() there. */
   private projectLive(
     record: StoredDelegation,
     children: ReadonlyMap<string, readonly string[]> = this.childIndex(
@@ -9807,6 +10081,11 @@ export class AgentDelegationBroker {
     };
   }
 
+  /**
+   * Direct child IDs by parent delegation, oldest first by original creation
+   * (a continuation moves `createdAt`, so the first retained run wins).
+   * `parentId` limits the index to one parent's children.
+   */
   private childIndex(parentId?: string): ReadonlyMap<string, string[]> {
     const createdAt = (record: StoredDelegation): number =>
       isTerminalDelegationSummary(record)
@@ -9864,13 +10143,17 @@ export class AgentDelegationBroker {
     for (const listener of Array.from(this.listeners)) {
       try {
         listener();
-      } catch {}
+      } catch {
+        /* An observer cannot block lifecycle progress. */
+      }
     }
   }
 }
 
+/** The only queue in this release. Names are public; ids are stable. */
 export const DEFAULT_DELEGATION_QUEUE_NAME = 'Default';
 
+/** Persistable queue identity: never carries live position or counts. */
 export function delegationQueueIdentity(): AgentDelegationQueueState {
   return {
     id: DEFAULT_DELEGATION_QUEUE_ID,
@@ -9878,6 +10161,10 @@ export function delegationQueueIdentity(): AgentDelegationQueueState {
   };
 }
 
+/**
+ * queued = pending and waiting for a slot; starting = pending and granted (or
+ * legacy); running; idle = any settled status (status carries the outcome).
+ */
 export function delegationPhase(
   record: StoredDelegation,
 ): AgentDelegationPhase {
@@ -9890,10 +10177,15 @@ export function delegationPhase(
     : 'starting';
 }
 
+/** A continuation generation that is still waiting for an admission slot. */
 function isQueuedContinuation(record: StoredDelegation): boolean {
   return record.state.runGeneration > 1 && delegationPhase(record) === 'queued';
 }
 
+/**
+ * Whether a delegation may start its own delegates, and if not, why. With the
+ * live maximum depth unknown, one with nesting enabled reports nothing.
+ */
 export function delegationNestingState(
   record: StoredDelegation,
   limits?: { readonly maxDepth: number | undefined },
@@ -10009,6 +10301,7 @@ export function projectStoredDelegationSnapshot(
     ...(stopReason
       ? { stopReason, cancelledByUser, ...(stoppedBy ? { stoppedBy } : {}) }
       : {}),
+    // Names only; grant IDs and the overlay hash stay private.
     ...(record.capabilityGrant
       ? { capabilities: record.capabilityGrant.summary }
       : {}),

@@ -1,3 +1,15 @@
+/**
+ * Prompt builders for the Split PR Phase A planner — the feature's single LLM
+ * step. The copy is transcribed from
+ * `docs/planning/2026-06-30-pr-splits/03-executor-prompts.md` §"Phase A —
+ * Planner prompt" (itself adapted from the stack-changes reference skill).
+ *
+ * Everything in this module is pure so tests can assert prompt content without
+ * an LLM: the system prompt is a constant builder, the user prompt is derived
+ * from the gathered PR/diff/repo-context inputs, and the retry addendum renders
+ * deterministic-validation issues back to the model.
+ */
+
 import type {
   DiffFileEntry,
   PrDiffSnapshot,
@@ -9,6 +21,7 @@ export interface SplitPlannerPromptPr {
   title: string;
   body: string;
   headBranch: string;
+  /** Detected from the PR itself (`pulls.get().base.ref`), never assumed. */
   baseBranch: string;
   headSha: string;
 }
@@ -27,6 +40,11 @@ export interface SplitPlannerUserPromptInput {
   repoContext: SplitPlannerRepoContext;
 }
 
+/**
+ * JSON schema for the structured Split Plan output. Mirrors the `SplitPlan`
+ * type in `@canopy/desktop-shared/types/github`; `isSplitPlan` is the runtime
+ * validator counterpart.
+ */
 export const SPLIT_PLAN_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
   additionalProperties: false,
@@ -158,6 +176,7 @@ export const SPLIT_PLAN_JSON_SCHEMA: Record<string, unknown> = {
 };
 
 const SYSTEM_PROMPT = [
+  // System/role framing (adapted from SKILL.md Overview + One-Thing Rule).
   'You are splitting one large, already-open pull request into a stack of small, single-thesis pull requests. One diff, one thesis: each child change must make exactly one argument, and that argument must be buildable and testable by itself. "One thing" is a communication rule, not a size rule — if a reviewer can\'t state a child\'s thesis in one sentence, it carries more than one.',
   '',
   'You will NOT touch git in this phase. You will produce a Split Plan for the user to approve.',
@@ -188,6 +207,19 @@ const SYSTEM_PROMPT = [
   'Return exactly one structured Split Plan object matching the provided schema. Child titles include a refactor:/feat: type prefix. Each `rationale` must be standalone with no forward references. `buildTestCommand` is the detected build/test command; it runs AFTER the worktree setup script has finished, so it may assume a set-up worktree (dependencies installed, build performed) and can be the plain test command (for example `npm test`). Still keep it reasonably self-contained when the repo has no setup script configured — including the install step (for example `npm ci && npm test`) is safe and harmless when setup already ran. Use an empty string when no meaningful verify command exists. `unassignedHunks` MUST be an empty array.',
 ].join('\n');
 
+/**
+ * Explicit OUTPUT SCHEMA section appended to the system prompt for BOTH
+ * providers. For Claude this is redundant with the real JSON-schema param
+ * passed via `runStructuredHelper` (harmless — Claude's structured output is
+ * already schema-enforced). For Codex it is load-bearing: the Codex path only
+ * conveys the schema as prose via `combinedPrompt` /
+ * `runCodexStructuredHelperQuery`, so this section is the only thing standing
+ * between the model and the observed dogfood failure mode (2026-07-02): a
+ * top-level `pr` wrapper object, per-child `files` instead of `changes`,
+ * 0-based indices, a per-child `buildTestCommand`, and missing top-level keys
+ * such as `finalGoal`/`concerns`/`unassignedHunks`. Keep this compact — it
+ * rides on every planning call.
+ */
 const OUTPUT_SCHEMA_SECTION = [
   '## Output schema (required — read carefully)',
   '',
@@ -372,6 +404,14 @@ export function buildSplitPlanValidationRetryAddendum(
   ].join('\n');
 }
 
+/**
+ * Retry addendum for a STRUCTURAL failure (the previous response did not even
+ * parse into the required `SplitPlan` shape — `isSplitPlan` rejected it), as
+ * opposed to `buildSplitPlanValidationRetryAddendum` which is for a
+ * structurally-valid plan that failed deterministic hunk/topology validation.
+ * Names the required top-level keys and repeats the specific mistakes seen in
+ * the 2026-07-02 dogfood failure so the model self-corrects on the retry.
+ */
 export function buildSplitPlanStructuralRetryAddendum(): string {
   return [
     '## Your previous response was not valid',

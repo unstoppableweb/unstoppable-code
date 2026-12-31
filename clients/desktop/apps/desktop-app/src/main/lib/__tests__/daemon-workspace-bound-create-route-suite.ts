@@ -66,6 +66,9 @@ async function refusalOf(run: () => Promise<unknown>): Promise<unknown> {
 }
 
 export function registerWorkspaceBoundCreateRouteSuite(): void {
+  // The organization setups behind org-projects:setup-start (a clone) and
+  // org-projects:setup-from-folder (an adopted checkout) index their bound
+  // workspace through this route.
   describe('daemon-workspace-bound-create-route: core.workspace.bound.create for org-projects:setup-start and org-projects:setup-from-folder (CAN-9907 L0 D1)', () => {
     test('is enabled on darwin, linux and win32 and never relayed to a renderer', () => {
       expect(DAEMON_WORKSPACE_BOUND_CREATE_PLATFORMS).toEqual({

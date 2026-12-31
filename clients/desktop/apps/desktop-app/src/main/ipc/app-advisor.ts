@@ -2,15 +2,13 @@ import { isReplayableAppAdvisorResponse } from '@canopy/desktop-shared/lib/app-a
 import { isSidebarItemGroupId } from '@canopy/protocol/sidebar';
 import type { BrowserWindow, WebContents } from 'electron';
 import { randomUUID, createHash } from 'node:crypto';
-import { validateQuestionControlAnswers } from '@canopy/protocol/remote-control/shell';
-import { notifyBotWorkWritten } from '../bots/registry-change-events';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { readNewBotSetupRequest } from '../bots/new-bot-setup-request';
 import { BRAND } from '@canopy/brand/current';
 import {
   APP_ADVISOR_WORKTREE_ID,
   IPC_CHANNELS,
-  type AppNavigationRequest,
+  type AgentArtifactNavigationRequest,
   type AppAdvisorWorkflowDraftRequest,
   type NewBotSetupRequest,
   type AgentArtifactNavigationResponse,
@@ -49,7 +47,7 @@ import {
 } from '@canopy/protocol/chat-targets';
 import {
   normalizeAgentArtifactNavigationError,
-  normalizeAppNavigationRequest,
+  normalizeAgentArtifactNavigationRequest,
 } from '@canopy/desktop-shared/lib/agent-artifacts';
 import { OPENCODE_CONNECTION_TIMEOUT_MS } from '@canopy/desktop-shared/types/opencode-connection';
 import { ASK_USER_TIMEOUT_MS } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
@@ -89,10 +87,6 @@ import {
 import { isRecord } from '../lib/type-guards';
 import { creatingBot } from '../lib/creating-bot';
 import { holdRelayedLinkPrompt } from '../app-advisor/held-link-prompt';
-import {
-  endRelayedMerge,
-  noteRelayedMerge,
-} from '../app-advisor/relayed-merges';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import type {
   InterfaceToolOutcome,
@@ -114,21 +108,29 @@ const BROWSER_WAIT_FOR_TIMEOUT_MAX_MS = 120_000;
 const BROWSER_BRIDGE_TIMEOUT_PADDING_MS = 15_000;
 const COMPLETED_RESPONSE_CACHE_LIMIT = 100;
 
-export type ResumeBotWork = () => Promise<(() => Promise<void>) | null>;
-
 type PendingRequest = {
-  resumeWork?: ResumeBotWork;
-  answering?: boolean;
   request: AppAdvisorRendererToolRequest;
   resolve: (response: AppAdvisorRendererToolResponse) => void;
   timer: ReturnType<typeof setTimeout> | null;
+  /** Assigned just before attempting to send to this renderer window. */
   target: BrowserWindow | null;
+  /**
+   * The windows that answer it: this computer's, or a controlling computer's.
+   * A controller reconnecting gets new windows, so this follows `routeKey`.
+   */
   surfaces: AppAdvisorRendererToolSurfaces;
+  /** The controlling computer that answers it, or null for this one. */
   routeKey: string | null;
 };
 
+/**
+ * App Advisor window operations for a controlling computer's windows (remote
+ * access). The same calls this computer's own App Advisor window answers.
+ */
 export interface RemoteAppAdvisorWindowHost extends AppAdvisorRendererToolSurfaces {
+  /** The controlling computer; the same across its reconnects. */
   readonly routeKey: string;
+  /** Brings forward the controller's window that shows this computer. */
   focusMainWindow: () => Promise<void>;
   closeAppAdvisorWindow: () => Promise<AppAdvisorWindowState>;
   toggleAppAdvisorWindow: (
@@ -148,12 +150,21 @@ let rendererToolRouter:
     ) => RemoteAppAdvisorWindowHost | null)
   | null = null;
 
+/**
+ * Remote access: App Advisor window calls from a controlling computer's
+ * window are answered by that controller's App Advisor window, not this
+ * computer's.
+ */
 export function setRemoteAppAdvisorWindowHostResolver(
   resolver: ((sender: WebContents) => RemoteAppAdvisorWindowHost | null) | null,
 ): void {
   remoteWindowHostForSender = resolver;
 }
 
+/**
+ * Remote access: picks the windows that answer a renderer tool request when
+ * they are not this computer's own, for a chat driven from another computer.
+ */
 export function setRendererToolSurfaceRouter(
   router:
     | ((
@@ -182,6 +193,7 @@ function isRendererToolResponse(
   );
 }
 
+/** CAN-4131: today's response shapes for a lease-bound call's outcome. */
 export function interfaceToolOutcomeToRendererResponse(
   outcome: InterfaceToolOutcome,
   request: AppAdvisorRendererToolRequest,
@@ -219,19 +231,24 @@ let interfaceToolReplyHandler:
       response: unknown,
     ) => 'claimed' | 'not_claimed')
   | null = null;
+/** CAN-4131: replies to lease-delivered calls are claimed before the legacy settle. */
 export function setInterfaceToolReplyHandler(
   handler: typeof interfaceToolReplyHandler,
 ): void {
   interfaceToolReplyHandler = handler;
 }
+/** CAN-4131: deliver one lease-bound call to its renderer. */
 export function sendInterfaceToolRequest(
   webContents: WebContents,
   request: AppAdvisorRendererToolRequest,
 ): boolean {
   if (webContents.isDestroyed()) return false;
+  // Through the send interceptors, so a remote-control bridge forwards the
+  // call to its controller's window (CAN-5823).
   sendToWebContents(webContents, IPC_CHANNELS.appAdvisorToolRequest, request);
   return true;
 }
+/** CAN-4131: tell a renderer a lease-bound call ended without its reply. */
 export function sendInterfaceToolCancellation(
   webContents: WebContents,
   cancellation: AppAdvisorRendererToolCancellation,
@@ -245,26 +262,37 @@ export function sendInterfaceToolCancellation(
   return true;
 }
 
+/**
+ * An action that timed out may still be running in its renderer, so a retry
+ * with its request id waits for it instead of running it again. The fence
+ * ends with the late result, when that renderer navigates, crashes, or
+ * closes (so the action can no longer report), or after a bounded time.
+ */
 type TimedOutRequest = {
   waiters: Set<(response: AppAdvisorRendererToolResponse) => void>;
   release: () => void;
   workflowTabCreation: boolean;
   onLateResponse?: (response: AppAdvisorRendererToolResponse) => Promise<void>;
   senderId?: number;
+  /** The fenced relay, for `relayedActionCreator` (CAN-10087). */
   request?: AppAdvisorRendererToolRequest;
 };
 
 const TIMED_OUT_FENCE_MS = 10 * 60_000;
 const CREATE_ONLY_CANCEL_WAIT_MS = 2_000;
 
+// Keyed by origin chat plus request ID: request IDs are only unique within a
+// chat, so another chat's response must never settle or replay this one.
 const pending = new Map<string, PendingRequest>();
 const timedOut = new Map<string, TimedOutRequest>();
 const completed = new Map<string, AppAdvisorRendererToolResponse>();
+// Workflow recovery cannot read the shared cache of unsolicited renderer replies.
 const verifiedWorkflowTabReplies = new Map<
   string,
   AppAdvisorRendererToolResponse
 >();
 
+/** Read a sender-verified workflow tab reply without redelivering the action. */
 export function readCompletedAppAdvisorRendererTool(
   requestId: string,
   originChatId: string,
@@ -296,10 +324,29 @@ function responseKey(response: AppAdvisorRendererToolResponse): string {
   );
 }
 
-function relayedRequest(
+/** CAN-10087: relayed actions whose renderer create records the calling Bot. */
+const BOT_ATTRIBUTED_RELAY_ACTIONS: ReadonlySet<string> = new Set([
+  'worktree.create_from_link',
+  'worktree.create_from',
+]);
+/** Relays that already stamped a creator: each stamps at most one create. */
+const creatorClaimedRelays = new WeakSet<AppAdvisorRendererToolRequest>();
+
+/**
+ * CAN-10087: the creator of a worktree that `senderId`'s renderer creates
+ * while running the relay `reference` names. Main's own record of that relay
+ * is the only authority: it must still be pending (or fenced after a timeout,
+ * as it may still be running), be a Bot-attributed create delivered to that
+ * same window, and not have stamped a creator yet. Anything else gives none.
+ * CAN-10290 S2a/S2b: every such create is `botHoldable`: at the Bot's work
+ * limit it waits instead of being refused. A held `create_from_link`'s
+ * prompt is held by main from this record ({@link holdRelayedLinkPrompt}),
+ * never sent by the window.
+ */
+export function relayedActionCreator(
   reference: unknown,
   senderId: number,
-): AppAdvisorRendererToolRequest | undefined {
+): { createdBy: TaskCreator; botHoldable: true } | undefined {
   if (
     !isRecord(reference) ||
     typeof reference.requestId !== 'string' ||
@@ -319,33 +366,10 @@ function relayedRequest(
       ? target.webContents.id
       : undefined
     : fence?.senderId;
-  return deliveredTo === senderId ? request : undefined;
-}
-
-export function relayedActionIsBackground(
-  reference: unknown,
-  senderId: number,
-): boolean {
-  const request = relayedRequest(reference, senderId);
-  return (
-    request?.kind === 'dispatch_action' && request.presentation === 'background'
-  );
-}
-
-const BOT_ATTRIBUTED_RELAY_ACTIONS: ReadonlySet<string> = new Set([
-  'worktree.create_from_link',
-  'worktree.create_from',
-]);
-const creatorClaimedRelays = new WeakSet<AppAdvisorRendererToolRequest>();
-
-export function relayedActionCreator(
-  reference: unknown,
-  senderId: number,
-): { createdBy: TaskCreator; botHoldable: true } | undefined {
-  const request = relayedRequest(reference, senderId);
   if (
     request?.kind !== 'dispatch_action' ||
     !BOT_ATTRIBUTED_RELAY_ACTIONS.has(request.action.type) ||
+    deliveredTo !== senderId ||
     creatorClaimedRelays.has(request)
   )
     return undefined;
@@ -357,6 +381,11 @@ export function relayedActionCreator(
 
 let latestUiState: AppAdvisorUiStateEnvelope | null = null;
 
+/**
+ * Backend operations consumed by the typed App Advisor IPC adapter. Keeping
+ * these injected prevents the transport module from owning filesystem,
+ * persistence, retention, or scaffold behavior.
+ */
 export interface AppAdvisorWorkspaceOperations {
   settingsLoad(): Promise<AppAdvisorSettingsLoadResponse>;
   settingsSave(
@@ -380,14 +409,17 @@ export interface AppAdvisorRendererToolSurfaces {
 }
 
 export interface AppAdvisorWindowAccessors extends AppAdvisorRendererToolSurfaces {
+  /** Opens a new workflow draft for one Bot in the main window (CAN-7371). */
   openAppAdvisorWorkflowDraft: (
     sender: WebContents,
     botId: BotId,
   ) => Promise<void>;
+  /** Opens the New Bot setup for a create proposal in the main window (CAN-10626). */
   openNewBotSetup: (
     sender: WebContents,
     request: NewBotSetupRequest,
   ) => Promise<void>;
+  /** `options` is untrusted renderer input (`AppAdvisorWindowCloseOptions`). */
   closeAppAdvisorWindow: (
     options?: unknown,
   ) => Promise<AppAdvisorWindowCloseResult>;
@@ -398,25 +430,42 @@ export interface AppAdvisorWindowAccessors extends AppAdvisorRendererToolSurface
   markAppAdvisorWindowRendererReady: (
     sender?: WebContents,
   ) => AppAdvisorWindowState;
+  /** Resizes the floating panel; the size is untrusted renderer input. */
   setAppAdvisorFloatingSize: (size: unknown) => AppAdvisorWindowState;
+  /**
+   * Places the docked Orchestrator page; the request is untrusted renderer
+   * input, accepted only from the main window's page.
+   */
   setAppAdvisorDock: (
     sender: WebContents,
     request: unknown,
   ) => Promise<AppAdvisorDockResult>;
+  /**
+   * Optional test/host override for applying one allowlisted artifact
+   * destination. Production uses the built-in main-window focus + typed-action
+   * router when this is absent.
+   */
   openAgentArtifact?: (
-    request: AppNavigationRequest,
+    request: AgentArtifactNavigationRequest,
   ) => Promise<AgentArtifactNavigationResponse>;
 }
 
+/** Every artifact destination that opens inside the main window. */
 type InAppArtifactNavigationRequest = Exclude<
-  AppNavigationRequest,
+  AgentArtifactNavigationRequest,
   { kind: 'github_workflow_run' | 'external_url' }
 >;
 
+/**
+ * The main-window actions that open one in-app destination, dispatched in
+ * order. Every destination but a Task without a named chat is one action.
+ */
 function artifactNavigationActions(
   request: InAppArtifactNavigationRequest,
 ): readonly AppAdvisorAction[] {
   if (request.kind === 'worktree_chat') {
+    // A project Task a Bot started (CAN-8874): its chat when the receipt
+    // named one, otherwise the Task itself on the main page.
     if (request.chatId !== undefined) {
       return [
         {
@@ -455,6 +504,8 @@ function artifactNavigationAction(
           : {}),
       };
     case 'pipeline_execution':
+      // Carries the run's owner and job: the main window's opener checks the
+      // owner against the run and opens the run's own panel there.
       return {
         type: 'pipeline.open_run',
         executionId: request.executionId,
@@ -487,16 +538,12 @@ function artifactNavigationAction(
       };
     case 'capability_entry':
       return { type: 'capabilities.open_entry', entry: request.entry };
-    case 'bot_decision':
-      return {
-        type: 'navigation.go_to_page',
-        page: 'decisions',
-        decisionId: request.decisionId,
-      };
   }
 }
 
-function validateArtifactNavigationIds(request: AppNavigationRequest): void {
+function validateArtifactNavigationIds(
+  request: AgentArtifactNavigationRequest,
+): void {
   switch (request.kind) {
     case 'pipeline_editor':
       if (request.source !== 'project' && request.source !== 'shared') {
@@ -538,24 +585,28 @@ function validateArtifactNavigationIds(request: AppNavigationRequest): void {
       validateId(request.activityId, 'activity id');
       return;
     case 'installed_skill':
+      // Installed skill locators intentionally use source-qualified names such
+      // as `custom:app`; their shared normalizer owns that format contract.
       return;
     case 'github_workflow_run':
-      return;
-    case 'bot_decision':
-      validateId(request.decisionId, 'decision id');
+      // The shared normalizer already restricted the repository, run id, and
+      // GitHub.com `https` URL; there is no local id to validate.
       return;
   }
 }
 
 function focusMainWindow(window: BrowserWindow | null): void {
   if (!window || window.isDestroyed()) return;
+  // A renderer request is not the person asking for the app from outside
+  // it, so it does not let other raises through for a few seconds. While
+  // they are in another app the main window waits for them to come back.
   presentWhenForegroundAllowed(window, (): void => {
     focusWindow(window, { moveTop: true, countsAsUserActivation: false });
   });
 }
 
 async function openAgentArtifactInMainWindow(
-  request: AppNavigationRequest,
+  request: AgentArtifactNavigationRequest,
   accessors: AppAdvisorWindowAccessors,
   remote: RemoteAppAdvisorWindowHost | null = null,
 ): Promise<AgentArtifactNavigationResponse> {
@@ -564,6 +615,7 @@ async function openAgentArtifactInMainWindow(
     return { ok: true };
   }
   if (request.kind === 'github_workflow_run') {
+    // The window showing this computer opens the page on its own computer.
     if (remote) {
       return {
         ok: false,
@@ -574,9 +626,13 @@ async function openAgentArtifactInMainWindow(
         },
       };
     }
+    // A workflow run has no in-app destination: open GitHub's own page in the
+    // user's browser without touching main-window focus.
     await openExternalGuarded(request.htmlUrl);
     return { ok: true };
   }
+  // Opens where it was clicked: a controlling computer's window opens it
+  // there, whoever drives the chat.
   if (remote) void remote.focusMainWindow().catch(() => undefined);
   else focusMainWindow(accessors.getMainWindow());
   for (const action of artifactNavigationActions(request)) {
@@ -590,6 +646,7 @@ async function openAgentArtifactInMainWindow(
       remote ?? accessors,
       { followChatDriver: false },
     );
+    // A later step never runs after an earlier one failed.
     if (!response.ok) {
       return {
         ok: false,
@@ -600,6 +657,8 @@ async function openAgentArtifactInMainWindow(
   return { ok: true };
 }
 
+// Ready paired views observe the existing registry independently of which
+// computer started a turn. Their bridge sender owns the subscription lifetime.
 const questionViews = new Map<number, RemoteAppAdvisorWindowHost>();
 
 function publishQuestionToControllers(
@@ -608,7 +667,6 @@ function publishQuestionToControllers(
   originalRouteKey: string | null,
 ): void {
   if (request.kind !== 'ask_user_question' || !request.chatId) return;
-  if (request.question.id?.startsWith('work:')) notifyBotWorkWritten();
   const windows = new Set<BrowserWindow>();
   for (const view of questionViews.values()) {
     if (view.routeKey === originalRouteKey) continue;
@@ -657,6 +715,12 @@ function rememberBoundedResponse(
   if (firstKey !== undefined) cache.delete(firstKey);
 }
 
+/**
+ * First settlement wins for responses that arrive with no pending record. A
+ * request can be settled from two sides (the renderer round-trip and the
+ * portal answer/dismiss commands, CAN-2565); a late loser must not replace
+ * the cached settlement duplicate lookups will replay.
+ */
 function rememberCompletedResponseIfAbsent(
   key: string,
   response: AppAdvisorRendererToolResponse,
@@ -745,6 +809,11 @@ function serializeSettingsSaveRequest(
   };
 }
 
+/**
+ * The popout nav's open batch removal dialog, reduced to its mode, count,
+ * and phase; `null` when closed and `undefined` when not reported. Throws on
+ * a malformed one.
+ */
 function serializeBatchRemovalDialog(
   value: unknown,
 ): AppAdvisorWindowBatchRemovalDialog | null | undefined {
@@ -806,6 +875,7 @@ function serializeWindowUiState(
       state.hasUnsentDraft === undefined ||
       typeof state.hasUnsentDraft === 'boolean'
     ) ||
+    // BOTS-09: only a custom Bot is reported; the default Bot reads as null.
     !(
       state.botId === undefined ||
       state.botId === null ||
@@ -957,6 +1027,7 @@ function timeoutMsForRequest(request: AppAdvisorRendererToolRequest): number {
     request.action.type === 'opencode.connection' &&
     request.action.operation === 'connect'
   ) {
+    // Let the owned setup deadline abort and settle before the bridge expires.
     return OPENCODE_CONNECTION_TIMEOUT_MS + TOOL_REQUEST_TIMEOUT_MS;
   }
   if (request.kind === 'ask_user_question') {
@@ -1006,6 +1077,7 @@ function timeoutMsForRequest(request: AppAdvisorRendererToolRequest): number {
         actionTimeoutMs + BROWSER_BRIDGE_TIMEOUT_PADDING_MS,
       );
     }
+    // These wait for the user to answer this chat's approval prompt.
     case 'browser.upload_files':
     case 'browser.request_files':
     case 'browser.drop_files':
@@ -1061,13 +1133,28 @@ async function sendRendererToolRequest(
           (request.kind === 'show_files' &&
             request.payload.intent === 'agent' &&
             request.payload.presentation === 'background');
+        // CAN-9517: a question's renderer decides whether its card is
+        // brought into view (`questionWindowOpen`); a question waits in its
+        // chat unless its Bot and chat are already on screen (CAN-10675). An open here names no layout, so it would show
+        // the floating panel while the docked page is hidden.
         const hiddenSafe =
           backgroundPresentation || request.kind === 'ask_user_question';
         const prepareSurface = hiddenSafe
           ? surfaces.ensureAppAdvisorWindow
           : surfaces.openAppAdvisorWindow;
         await prepareSurface({
+          // Browser tools and background file presentation use the hidden-safe
+          // create path so neither show() nor focus() can interrupt another window. Other
+          // agent-driven open is `background`: the window is revealed, but it
+          // only takes OS focus when this app is already frontmost (CAN-1993).
           ...(hiddenSafe ? {} : { focus: true, background: true }),
+          // CAN-10531: only ShowFiles names its entry, and the window selects
+          // it. Its presentation is decided from the turn that asked, so it
+          // is foreground only for a person's own turn or click. A browser
+          // action, from any turn, selects nothing: the renderer runs it on
+          // the chat that asked (`AppAdvisorRuntimeBridge`) and loads that
+          // entry's layout for it, so a watcher's or another Bot's turn never
+          // moves the person to its Bot or entry.
           ...(request.kind === 'show_files'
             ? { workEntryId: request.payload.target.worktreeId }
             : {}),
@@ -1143,6 +1230,7 @@ function settleTimedOutRequest(
   fence.waiters.forEach((waiter) => waiter(response));
 }
 
+/** Wait for a verified late reply up to the caller's deadline. */
 function joinTimedOutRequest(
   fence: TimedOutRequest,
   request: AppAdvisorRendererToolRequest,
@@ -1188,18 +1276,26 @@ function settlePendingRequest(
   if (cacheResponse) rememberCompletedResponse(key, response);
   request.resolve(response);
   if (request.request.kind === 'ask_user_question') {
+    // An answer on another view also retires the original renderer card.
     notifyRendererToolCancellation(request.request, request.surfaces);
     publishQuestionToControllers(request.request, true, request.routeKey);
   }
 }
 
 const askUserAnswerProvenance = new Map<string, 'person' | 'agent'>();
+/** Questions another computer's window answered (CAN-8335). */
 const askUserRemoteAnswers = new Set<string>();
 
+/** Whether another computer's window answered this question, read once. */
 export function takeAppAdvisorRemoteAnswer(requestId: string): boolean {
   return askUserRemoteAnswers.delete(requestId);
 }
 
+/**
+ * Who answered this question, read once. Only a window's answer or a Portal
+ * session of the signed-in user is a person's; anything else, or no record,
+ * is an agent's.
+ */
 export function takeAppAdvisorAnswerProvenance(
   requestId: string,
 ): 'person' | 'agent' {
@@ -1213,8 +1309,11 @@ export async function requestAppAdvisorRendererTool(
   surfaces: AppAdvisorRendererToolSurfaces,
   options?: {
     signal?: AbortSignal;
-    resumeWork?: ResumeBotWork;
     onLateResponse?: TimedOutRequest['onLateResponse'];
+    /**
+     * False for a user's own action in a known window: it runs in `surfaces`
+     * even when the chat is driven from another computer.
+     */
     followChatDriver?: boolean;
   },
 ): Promise<AppAdvisorRendererToolResponse> {
@@ -1239,6 +1338,8 @@ export async function requestAppAdvisorRendererTool(
   if (existing) {
     return new Promise((resolve) => {
       const previousResolve = existing.resolve;
+      // Fan out duplicate requestIds: every observer resolves when the
+      // renderer produces the single in-flight response.
       existing.resolve = (response): void => {
         previousResolve(response);
         resolve(response);
@@ -1249,17 +1350,6 @@ export async function requestAppAdvisorRendererTool(
   if (options?.signal?.aborted) {
     cancelBrowserAutomationForRequest(request);
     return cancelledResponse(request.requestId, workflowTabCreation);
-  }
-
-  if (options?.resumeWork && request.kind === 'ask_user_question') {
-    for (const other of pending.values()) {
-      if (
-        other.resumeWork &&
-        other.request.kind === 'ask_user_question' &&
-        other.request.question.id === request.question.id
-      )
-        throw new Error('A question is already waiting for this work item.');
-    }
   }
 
   const routed =
@@ -1293,6 +1383,7 @@ export async function requestAppAdvisorRendererTool(
           true,
           options?.onLateResponse,
         );
+        // The create may already be committed even though its reply is pending.
         if (!request.action.initialMessage?.trim()) {
           const caller = takePendingRequest(key);
           if (caller)
@@ -1316,6 +1407,7 @@ export async function requestAppAdvisorRendererTool(
       }
       cancelBrowserAutomationForRequest(request);
       notifyRendererToolCancellation(request, currentSurfaces());
+      // Actions can change state and may not stop on cancellation.
       if (request.kind === 'dispatch_action') {
         fenceTimedOutRequest(
           key,
@@ -1337,7 +1429,6 @@ export async function requestAppAdvisorRendererTool(
     };
     pending.set(key, {
       request,
-      ...(options?.resumeWork ? { resumeWork: options.resumeWork } : {}),
       resolve: resolveAndCleanup,
       timer,
       target: null,
@@ -1353,7 +1444,6 @@ export async function requestAppAdvisorRendererTool(
       return;
     }
     const notDelivered = (): void => {
-      endRelayedMerge(key);
       if (pending.has(key) || timedOut.has(key)) {
         settlePendingRequest(key, surfaceUnavailableResponse(request));
       }
@@ -1366,7 +1456,6 @@ export async function requestAppAdvisorRendererTool(
       (target) => {
         const entry = pending.get(key);
         if (entry) entry.target = target;
-        if (target) noteRelayedMerge(key, request, target);
       },
     )
       .then((delivery) => {
@@ -1376,6 +1465,11 @@ export async function requestAppAdvisorRendererTool(
   });
 }
 
+/**
+ * The cached UI state a chat may target implicitly. The cache describes this
+ * computer's screen, so a chat driven from a controlling computer gets none
+ * and asks that computer instead.
+ */
 export function getCachedAppAdvisorUiStateForChat(
   originChatTabId: string | undefined,
 ): AppAdvisorUiStateEnvelope | null {
@@ -1389,6 +1483,35 @@ export function getCachedAppAdvisorUiStateForChat(
   return routed ? null : getLatestAppAdvisorUiState();
 }
 
+export async function requestCurrentAppAdvisorUiState(
+  surfaces: AppAdvisorRendererToolSurfaces,
+  originChatTabId?: string,
+): Promise<AppAdvisorUiStateEnvelope> {
+  const request: AppAdvisorRendererToolRequest = {
+    kind: 'get_current_ui_state',
+    requestId: randomUUID(),
+    ...(originChatTabId ? { originChatTabId } : {}),
+  };
+  const routedToController = rendererToolRouter?.(request) != null;
+  const response = await requestAppAdvisorRendererTool(request, surfaces);
+  if (response.ok && response.uiState) {
+    // A controlling computer's window describes that window, not this
+    // computer's screen.
+    if (!routedToController) setLatestAppAdvisorUiState(response.uiState);
+    return response.uiState;
+  }
+  // Cached state remains useful to retained consumers, but a fresh request
+  // must not advertise cached availability when the renderer cannot refresh.
+  return createFallbackUiState();
+}
+
+/**
+ * CAN-4131: GetCurrentUiState for an App Advisor session. Served by the main
+ * window's interface lease, or for a chat driven from another computer by
+ * that computer's window lease (CAN-5823); an unbound session gets the
+ * fallback state without a call.
+ */
+/** A locator is decoded by the workflow scope resolver before use. */
 export interface AppAdvisorPipelineAssistantContext {
   locator: unknown;
   ownerKey: string;
@@ -1428,6 +1551,8 @@ export async function requestCurrentAppAdvisorUiStateThroughLease(input: {
   });
   const response = interfaceToolOutcomeToRendererResponse(outcome, request);
   if (response.ok && response.uiState) {
+    // A controlling computer's window describes that window, not this
+    // computer's screen.
     if (audience.audience === undefined)
       setLatestAppAdvisorUiState(response.uiState);
     const context = isRecord(response.result)
@@ -1457,6 +1582,11 @@ export async function requestCurrentAppAdvisorUiStateThroughLease(input: {
   return createFallbackUiState();
 }
 
+/**
+ * Sends pending questions again to an App Advisor window whose page just
+ * (re)loaded: this computer's own, or, given `remote`, a controlling
+ * computer's paired view. Paired views can answer any chat's pending question.
+ */
 export function redeliverPendingAppAdvisorAskUserRequests(
   getAppAdvisorWindow: () => BrowserWindow | null,
   remote?: RemoteAppAdvisorWindowHost,
@@ -1469,6 +1599,8 @@ export function redeliverPendingAppAdvisorAskUserRequests(
     if (!remote && entry.routeKey !== null) continue;
     if (remote && entry.routeKey !== remote.routeKey && !entry.request.chatId)
       continue;
+    // Replaying another computer's question must not change its execution or
+    // presentation owner. Only its original controller replaces stale windows.
     if (remote && entry.routeKey === remote.routeKey) entry.surfaces = remote;
     sendToWindowDetailed(
       win,
@@ -1481,6 +1613,8 @@ export function redeliverPendingAppAdvisorAskUserRequests(
 export function registerAppAdvisorHandlers(
   accessors: AppAdvisorWindowAccessors,
   workspaceOperations?: AppAdvisorWorkspaceOperations,
+  /** The chat port's in-memory list of Bot scopes in a turn (CAN-9962). */
+  listWorkingBotScopes?: () => string[] | undefined,
 ): void {
   registerIpcHandler<[AppAdvisorWorkflowDraftRequest], void>(
     IPC_CHANNELS.appAdvisorOpenWorkflowDraft,
@@ -1494,6 +1628,8 @@ export function registerAppAdvisorHandlers(
       return accessors.openAppAdvisorWorkflowDraft(event.sender, botId);
     },
   );
+  // CAN-10626 (R-B6a): the prefill is checked again here; the refusals say
+  // nothing of what the request carried.
   registerIpcHandler<[unknown], void>(
     IPC_CHANNELS.appAdvisorOpenNewBotSetup,
     async (event, request) => {
@@ -1525,6 +1661,8 @@ export function registerAppAdvisorHandlers(
         validateId(request.focusReturnId, 'focusReturnId');
       if (request.reuseBrowserId !== undefined)
         validateId(request.reuseBrowserId, 'browserId');
+      // Opens where it was clicked: a controlling computer's window opens it
+      // there, whoever drives the chat.
       const remote = remoteWindowHostForSender?.(event.sender) ?? null;
       if (!isBotProjectId(request.target.projectId)) {
         if (remote) void remote.focusMainWindow().catch(() => undefined);
@@ -1554,6 +1692,8 @@ export function registerAppAdvisorHandlers(
     IPC_CHANNELS.appAdvisorTurnFileClosed,
     (event, focusReturnId) => {
       validateId(focusReturnId, 'focusReturnId');
+      // A file a controller's App Advisor opened closes in that controller's
+      // main window, and its App Advisor window takes focus back.
       const surfaces = remoteWindowHostForSender?.(event.sender) ?? accessors;
       const mainWindow = surfaces.getMainWindow();
       if (!mainWindow || event.sender !== mainWindow.webContents)
@@ -1567,125 +1707,86 @@ export function registerAppAdvisorHandlers(
       );
     },
   );
-  registerIpcHandler<[AppNavigationRequest], AgentArtifactNavigationResponse>(
-    IPC_CHANNELS.appAdvisorOpenAgentArtifact,
-    async (event, request) => {
-      const normalized = normalizeAppNavigationRequest(request);
-      if (!normalized) {
-        return {
-          ok: false,
-          error: {
-            code: 'validation_failed',
-            message: 'Invalid agent artifact navigation request.',
-            retryable: false,
-          },
-        };
-      }
-      try {
-        validateArtifactNavigationIds(normalized);
-      } catch {
-        return {
-          ok: false,
-          error: {
-            code: 'validation_failed',
-            message: 'Invalid agent artifact navigation request.',
-            retryable: false,
-          },
-        };
-      }
-      try {
-        const remote = event
-          ? (remoteWindowHostForSender?.(event.sender) ?? null)
-          : null;
-        const response =
-          accessors.openAgentArtifact && !remote
-            ? await accessors.openAgentArtifact(normalized)
-            : await openAgentArtifactInMainWindow(
-                normalized,
-                accessors,
-                remote,
-              );
-        return response.ok
-          ? { ok: true }
-          : {
-              ok: false,
-              error: normalizeAgentArtifactNavigationError(response.error),
-            };
-      } catch (error) {
-        return {
-          ok: false,
-          error: normalizeAgentArtifactNavigationError({
-            code: 'navigation_failed',
-            message:
-              error instanceof Error
-                ? error.message
-                : 'Agent artifact navigation failed.',
-            retryable: false,
-          }),
-        };
-      }
-    },
-  );
+  registerIpcHandler<
+    [AgentArtifactNavigationRequest],
+    AgentArtifactNavigationResponse
+  >(IPC_CHANNELS.appAdvisorOpenAgentArtifact, async (event, request) => {
+    const normalized = normalizeAgentArtifactNavigationRequest(request);
+    if (!normalized) {
+      return {
+        ok: false,
+        error: {
+          code: 'validation_failed',
+          message: 'Invalid agent artifact navigation request.',
+          retryable: false,
+        },
+      };
+    }
+    try {
+      validateArtifactNavigationIds(normalized);
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: 'validation_failed',
+          message: 'Invalid agent artifact navigation request.',
+          retryable: false,
+        },
+      };
+    }
+    try {
+      const remote = event
+        ? (remoteWindowHostForSender?.(event.sender) ?? null)
+        : null;
+      const response =
+        accessors.openAgentArtifact && !remote
+          ? await accessors.openAgentArtifact(normalized)
+          : await openAgentArtifactInMainWindow(normalized, accessors, remote);
+      return response.ok
+        ? { ok: true }
+        : {
+            ok: false,
+            error: normalizeAgentArtifactNavigationError(response.error),
+          };
+    } catch (error) {
+      return {
+        ok: false,
+        error: normalizeAgentArtifactNavigationError({
+          code: 'navigation_failed',
+          message:
+            error instanceof Error
+              ? error.message
+              : 'Agent artifact navigation failed.',
+          retryable: false,
+        }),
+      };
+    }
+  });
 
   registerIpcHandler<[AppAdvisorRendererToolResponse], void>(
     IPC_CHANNELS.appAdvisorToolResponse,
-    async (event, response) => {
+    (event, response) => {
+      // A controlling computer's window describes that window, not this
+      // computer's screen.
       if (!remoteWindowHostForSender?.(event.sender)) {
         setLatestAppAdvisorUiState(response.uiState);
       }
       if (interfaceToolReplyHandler?.(event.sender.id, response) === 'claimed')
         return;
+      // Late/unknown responses must not replace an existing settlement: a
+      // renderer dismissal racing a portal answer (CAN-2565) would otherwise
+      // overwrite the answer duplicate lookups replay. A late response still
+      // settles a timed-out request's fence.
+      // The question card in a window (this computer's or the controlling
+      // computer's) is where a person answers.
       const key = responseKey(response);
-      const waiting = pending.get(key);
-      if (waiting?.answering) throw new Error('A reply is already being sent.');
-      if (
-        response.ok &&
-        (waiting?.resumeWork ||
-          response.answer?.questionId?.startsWith('work:'))
-      ) {
-        const request = waiting?.request;
-        const answer = response.answer;
-        if (
-          !waiting?.resumeWork ||
-          request?.kind !== 'ask_user_question' ||
-          !answer ||
-          request.question.id !== answer.questionId ||
-          request.question.question !== answer.question ||
-          validateQuestionControlAnswers([request.question], [answer]) ||
-          (!request.question.multiSelect &&
-            answer.selectedOptions.length > 1) ||
-          answer.selectedOptions.some(
-            (option) => !request.question.options.includes(option),
-          )
-        )
-          throw new Error('This reply does not match the waiting question.');
-        waiting.answering = true;
-        try {
-          const pauseIfWithdrawn = await waiting.resumeWork();
-          if (pending.get(key) !== waiting) {
-            await pauseIfWithdrawn?.();
-            throw new Error('The question was withdrawn.');
-          }
-          if (!pauseIfWithdrawn) {
-            const message = 'This work question is no longer active.';
-            settlePendingRequest(key, {
-              requestId: request.requestId,
-              ok: false,
-              error: { code: 'execution_failed', message, retryable: false },
-            });
-            throw new Error(message);
-          }
-        } finally {
-          waiting.answering = false;
-        }
-      }
-      endRelayedMerge(key, event.sender.id);
       if (
         response.ok &&
         response.answer &&
         pending.get(key)?.request.kind === 'ask_user_question'
       ) {
         askUserAnswerProvenance.set(response.requestId, 'person');
+        // Its turn is then that computer's (CAN-8335).
         if (
           remoteWindowHostForSender?.(event.sender) ||
           resolveRemoteBridgeSender(event.sender) !== null
@@ -1715,6 +1816,8 @@ export function registerAppAdvisorHandlers(
         settlePendingRequest(key, response, false);
         return;
       }
+      // CAN-10290 S2b R20: a held link create's prompt is held by main from
+      // its own record of the relay, pending or timed out, before it settles.
       if (isRecord(response.result) && 'heldPrompt' in response.result) {
         const target = active?.target;
         const deliveredTo = active
@@ -1778,6 +1881,11 @@ export function registerAppAdvisorHandlers(
       });
   });
 
+  // The settings Portal's Orchestrator settings get and save serve, for
+  // browser Remote Control (CAN-5985); the desktop modal keeps its own
+  // channels above.
+  // Loaded on first use: the settings view reaches the model catalog, whose
+  // imports lead back to this module.
   registerIpcHandler<[], AppAdvisorSettingsViewResponse>(
     IPC_CHANNELS.appAdvisorSettingsView,
     async () => {
@@ -1837,6 +1945,7 @@ export function registerAppAdvisorHandlers(
       }
       setLatestAppAdvisorWindowUiState(latestWindowUiState);
       forwardLatestWindowUiState();
+      // CAN-9868: a reloaded Bot page has no selection until it reports again.
       if (!reloadWatchedSenders.has(event.sender)) {
         reloadWatchedSenders.add(event.sender);
         event.sender.on('did-navigate', () => {
@@ -1870,6 +1979,10 @@ export function registerAppAdvisorHandlers(
     async (event, options) => {
       const remote = remoteWindowHostForSender?.(event.sender);
       if (!remote) return accessors.closeAppAdvisorWindow(options);
+      // CAN-9059: a dock-only close (Back) never hides a controlled
+      // computer's window unless its mirrored state says it is docked. The
+      // mirror carries no placement (CAN-9261), so anything else is the
+      // separate window: refused, never `already_hidden`.
       const remoteState = remote.getAppAdvisorWindowState();
       const refusal = appAdvisorDockOnlyCloseRefusal({
         options,
@@ -1901,7 +2014,16 @@ export function registerAppAdvisorHandlers(
     IPC_CHANNELS.appAdvisorWindowGetState,
     (event) => {
       const remote = remoteWindowHostForSender?.(event.sender);
-      return (remote ?? accessors).getAppAdvisorWindowState();
+      if (remote) return remote.getAppAdvisorWindowState();
+      const state = accessors.getAppAdvisorWindowState();
+      try {
+        const workingBotScopes = listWorkingBotScopes?.();
+        return workingBotScopes ? { ...state, workingBotScopes } : state;
+      } catch (error) {
+        // The window still needs its own state.
+        logMainProcessWarn('[app-advisor] working Bot chats not listed', error);
+        return state;
+      }
     },
   );
 

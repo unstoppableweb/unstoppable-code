@@ -3,17 +3,35 @@ import { isRecord } from '../../lib/type-guards';
 import { observeWebContentsSends } from '../../lib/web-contents-send';
 import { observeMissingWindowSends } from '../../lib/window-send';
 
+/**
+ * Observes what main sends to this computer's app window so remote sessions
+ * see main-window-only events (for example the streaming chat events of a
+ * turn started here). It watches only while a session listens, and sees
+ * each message as main published it, before any per-page encoding.
+ */
 export interface MainWindowPushSource {
   subscribe(
     listener: (channel: string, args: ReadonlyArray<unknown>) => void,
+    /** Whether the listener forwards `terminal:output` (CAN-9033). */
     options: { terminalOutput: boolean },
   ): () => void;
 }
 
+/**
+ * Channels main addresses to each subscribed page separately. Bridge windows
+ * are among those pages (`ipc/index.ts`) and declare their controller's
+ * subscriptions, so the app window's copy, cut to that window's own, is not
+ * mirrored.
+ */
 const PER_PAGE_CHANNELS: ReadonlySet<string> = new Set([
   IPC_CHANNELS.chatStateChanged,
 ]);
 
+/**
+ * Channels main addresses to one App Advisor window. A copy meant for this
+ * computer's own window must not run in the controller's too; main reaches
+ * the controller's windows through its bridges instead.
+ */
 const ADDRESSED_CHANNELS: ReadonlySet<string> = new Set([
   IPC_CHANNELS.appAdvisorToolRequest,
   IPC_CHANNELS.appAdvisorToolRequestCancelled,
@@ -22,17 +40,33 @@ const ADDRESSED_CHANNELS: ReadonlySet<string> = new Set([
   IPC_CHANNELS.appAdvisorWindowUiStateChanged,
 ]);
 
+/**
+ * Sign-in channels main addresses to the window that owns the attempt
+ * (`ipc/codex-login.ts`, `ipc/auth-terminal.ts`). They carry device codes,
+ * sign-in links and the session id that input is typed into, so a copy for
+ * this computer's own window must never reach a controller; a bridge that
+ * owns an attempt hears it through its own window.
+ */
 const SIGN_IN_CHANNELS: ReadonlySet<string> = new Set([
   IPC_CHANNELS.codexLoginState,
   IPC_CHANNELS.authTerminalOutput,
   IPC_CHANNELS.authTerminalExit,
 ]);
 
+/**
+ * A controller receives install progress through its own bridge. The host
+ * window also receives the installed CLI status after sign-in repairs it.
+ * Neither update should reach other controllers.
+ */
 const INSTALL_PROGRESS_CHANNELS: ReadonlySet<string> = new Set([
   IPC_CHANNELS.antigravityRuntimeProgress,
+  // Copilot's progress goes to the window running its setup
+  // (`ipc/copilot-connection.ts`) and carries its device code; a controller
+  // that runs it hears it through its own bridge (CAN-6718).
   IPC_CHANNELS.copilotConnectionProgress,
 ]);
 
+/** Whether a push main sends to this computer's app window reaches controllers. */
 export function isMirrored(channel: string): boolean {
   return (
     !PER_PAGE_CHANNELS.has(channel) &&
@@ -42,6 +76,10 @@ export function isMirrored(channel: string): boolean {
   );
 }
 
+/**
+ * A Bot memory change event: a Bot's memory belongs to the computer the Bot
+ * runs on, so its change events never reach a controller.
+ */
 function isBotMemoryChanged(
   channel: string,
   args: ReadonlyArray<unknown>,
@@ -60,6 +98,8 @@ function isMirroredPush(
   channel: string,
   args: ReadonlyArray<unknown>,
 ): boolean {
+  // An ordinary registry update is shared. A Connect receipt goes only to
+  // its initiating window, including a controller's own bridge.
   if (
     channel === IPC_CHANNELS.modelRegistryUpdated &&
     isRecord(args[0]) &&
@@ -69,13 +109,21 @@ function isMirroredPush(
   return isMirrored(channel) && !isBotMemoryChanged(channel, args);
 }
 
+/** Listeners that forward `terminal:output` to a remote session. */
 let terminalOutputListeners = 0;
 const terminalOutputListeningChanged = new Set<() => void>();
 
+/**
+ * Whether a remote session hears this computer's app window's terminal
+ * output, so main must read every daemon terminal's bytes (CAN-8072). Only a
+ * classic session does: a one-window session never gets `terminal:output`,
+ * so it must not keep main reading them (CAN-9033).
+ */
 export function terminalOutputListening(): boolean {
   return terminalOutputListeners > 0;
 }
 
+/** Calls `listener` when {@link terminalOutputListening} changes; returns its removal. */
 export function onTerminalOutputListeningChanged(
   listener: () => void,
 ): () => void {
@@ -90,19 +138,6 @@ function countTerminalOutputListener(delta: 1 | -1): void {
   terminalOutputListeners += delta;
   if (was === terminalOutputListeners > 0) return;
   for (const listener of Array.from(terminalOutputListeningChanged)) listener();
-}
-
-export function openMainWebContents(
-  window: {
-    isDestroyed(): boolean;
-    readonly webContents: { isDestroyed(): boolean };
-  } | null,
-): object | null {
-  return window === null ||
-    window.isDestroyed() ||
-    window.webContents.isDestroyed()
-    ? null
-    : window.webContents;
 }
 
 export function createMainWindowPushSource(
@@ -126,6 +161,10 @@ export function createMainWindowPushSource(
       listener(channel, args);
   };
 
+  // While the app window is closed (macOS keeps the app running), main's
+  // sends to it fail before any page sees them; the controller still needs
+  // them. Sends to a missing window while the app window is open were meant
+  // for another window and are not mirrored.
   const observeMissing = (channel: string, args: readonly unknown[]): void => {
     if (!isMirroredPush(channel, args) || getMainWebContents() !== null) return;
     for (const listener of Array.from(listeners.values()))

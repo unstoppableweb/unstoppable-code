@@ -18,6 +18,7 @@ function mergeByKey<T>(
   return Array.from(byKey.values());
 }
 
+/** Explicit selection adds this capability while retaining unrelated host fields. */
 export function mergeTryItCapabilitySelections<T extends Selections>(
   existing: T,
   incoming: Selections,

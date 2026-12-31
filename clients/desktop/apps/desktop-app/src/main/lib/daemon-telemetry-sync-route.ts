@@ -2,7 +2,6 @@ import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
   CORE_CONFIG_TELEMETRY_SYNC_GRANTS,
-  CORE_TELEMETRY_SYNC_SHARE_INGEST_SCHEMA_REVISION,
   type CanopyCallerDescriptor,
   type CoreConfigTelemetrySyncIngestEventParams,
   type CoreConfigTelemetrySyncIngestSessionResult,
@@ -30,6 +29,15 @@ import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-hos
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/**
+ * Electron main's daemon route for `telemetry-sync:*` via
+ * `core.config.telemetrySync.*` (CAN-9905).
+ *
+ * Selected on macOS, Linux, and Windows (`win32: true`) over main's proven
+ * launching desktop peer. Core-daemon is the sole writer of `sync-map.json`
+ * and `queue.jsonl`; there is no in-process fallback writer. Any daemon
+ * outage, data-root mismatch, or refusal fails closed.
+ */
 export const DAEMON_TELEMETRY_SYNC_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -66,10 +74,13 @@ export interface TelemetryHostContextPayload {
   readonly notificationProducerId: string | null;
 }
 
-const owner = new AbortController();
+let owner = new AbortController();
 let refreshedHandoverDaemonKey: string | null = null;
 let inFlightAcquire: Promise<ElectronDaemonClient | null> | null = null;
+let lastAcquiredClientKey: string | null = null;
 let lastAcquiredClient: ElectronDaemonClient | null = null;
+let clientGeneration = 0;
+const clientGenerations = new WeakMap<ElectronDaemonClient, number>();
 let hostContextProvider: (() => Promise<TelemetryHostContextPayload>) | null =
   null;
 const syncedHostContextByClient = new WeakMap<ElectronDaemonClient, string>();
@@ -78,6 +89,12 @@ const hostContextSyncChainByClient = new WeakMap<
   Promise<void>
 >();
 
+/**
+ * Register a volatile host-context provider so dependent daemon RPCs
+ * (`ingest.event`, `attention.record`, `syncNow`, `worktree.flush`,
+ * `worktree.refreshMetadata`) guarantee `hostContext` is acknowledged on the
+ * EXACT `ElectronDaemonClient` instance before sending the dependent RPC.
+ */
 export function setTelemetryHostContextProvider(
   provider: (() => Promise<TelemetryHostContextPayload>) | null,
 ): void {
@@ -97,6 +114,8 @@ async function ensureHostContextForClient(
 ): Promise<void> {
   const provider = hostContextProvider;
   if (provider === null) {
+    // No same-client ACK is possible without a provider; the dependent
+    // operation must not upload without host context, so refuse it.
     throw new Error('Telemetry host context is not available yet');
   }
   const previous =
@@ -119,6 +138,8 @@ async function ensureHostContextForClient(
       { signal: owner.signal },
     );
     if (!result.accepted) {
+      // The dependent operation must not upload without this client's host
+      // context (relay and notification provenance), so refuse it instead.
       throw new Error('Telemetry host context was not accepted by core-daemon');
     }
     syncedHostContextByClient.set(client, digest);
@@ -129,6 +150,17 @@ async function ensureHostContextForClient(
   );
   hostContextSyncChainByClient.set(client, settled);
   await run;
+}
+
+function noteAcquiredClient(client: ElectronDaemonClient): number {
+  const key = daemonIdentityKey(client);
+  if (client !== lastAcquiredClient || key !== lastAcquiredClientKey) {
+    lastAcquiredClient = client;
+    lastAcquiredClientKey = key;
+    clientGeneration += 1;
+  }
+  clientGenerations.set(client, clientGeneration);
+  return clientGeneration;
 }
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -148,7 +180,9 @@ async function claimDaemonOwnership(): Promise<void> {
     const { getDaemonPipelineOwnerClient } =
       await import('../canopy-runtime/electron-daemon-owner');
     await getDaemonPipelineOwnerClient();
-  } catch {}
+  } catch {
+    // Caller rechecks `isVerifiedLaunchingPeer()` and fails closed when unproven.
+  }
 }
 
 function daemonIdentityKey(client: ElectronDaemonClient): string {
@@ -185,6 +219,11 @@ async function acquireSessionOnce(): Promise<ElectronDaemonClient | null> {
   if (health.isLatched() || owner.signal.aborted) {
     return null;
   }
+  // Never enable the `preferences` consumer here: the preferences store
+  // enables it once its first daemon attempt settles (CAN-5541). This runs
+  // at startup, before the W5 handoff, so enabling it early turns the
+  // store's expected pre-handoff disk fallback into a health latch that
+  // refuses the handoff and blocks launch (CAN-9905).
 
   let context: { authorityId: string; canonicalDataRoot: string };
   try {
@@ -245,7 +284,7 @@ async function acquireClient(): Promise<ElectronDaemonClient> {
       if (client === null) {
         throw new Error('Core daemon telemetry sync is unavailable.');
       }
-      lastAcquiredClient = client;
+      noteAcquiredClient(client);
       return client;
     } catch (error) {
       const reason = daemonUnreachableReason(error);
@@ -309,15 +348,18 @@ export function syncTelemetryNowInDaemon(
 }
 
 export async function recordTelemetryUserActivityInDaemon(
-  projectId?: string,
-  worktreeId?: string,
+  projectId: string,
+  worktreeId: string,
+  at?: string,
 ): Promise<boolean> {
   const result = await runWithClient((client) =>
     client.instruction(
       OP_ACTIVITY_RECORD,
-      projectId === undefined || worktreeId === undefined
-        ? {}
-        : { projectId, worktreeId },
+      {
+        projectId,
+        worktreeId,
+        ...(at !== undefined ? { at } : {}),
+      },
       { signal: owner.signal },
     ),
   );
@@ -328,6 +370,10 @@ export async function flushTelemetryWorktreeNowInDaemon(
   projectId: string,
   worktreeId: string,
 ): Promise<void> {
+  // A flush only skips core-daemon's debounce for events this process already
+  // sent, which needed a client. Session removal calls this on every chat
+  // close, so never connect to (or launch) core-daemon just to flush: with no
+  // live client, the daemon's own debounce still uploads its durable queue.
   if (
     inFlightAcquire === null &&
     (lastAcquiredClient === null || lastAcquiredClient.signal.aborted)
@@ -370,6 +416,8 @@ export async function drainTelemetryWorktreeForDeletionInDaemon(
   options: { readonly fenceOnly?: boolean } = {},
 ): Promise<void> {
   await runWithClient(async (client) => {
+    // A full drain uploads immediately, so it needs this client's host
+    // context first; a fence-only drain never uploads.
     if (options.fenceOnly !== true) {
       await ensureHostContextForClient(client);
     }
@@ -425,14 +473,9 @@ export function ingestTelemetrySessionForShareInDaemon(input: {
   readonly chatId: string;
   readonly useSelectedContext?: boolean;
   readonly selectedOrganizationId?: string | null;
-  readonly skipUploadedTurns?: boolean;
-  readonly expectedAccountId?: string;
 }): Promise<CoreConfigTelemetrySyncIngestSessionResult> {
   return runWithClient(async (client) => {
     await ensureHostContextForClient(client);
-    const acceptsShareOptions =
-      (client.manifest?.schemaRevisions?.get(OP_SESSION_INGEST_SHARE) ?? 1) >=
-      CORE_TELEMETRY_SYNC_SHARE_INGEST_SCHEMA_REVISION;
     return client.instruction(
       OP_SESSION_INGEST_SHARE,
       {
@@ -445,18 +488,20 @@ export function ingestTelemetrySessionForShareInDaemon(input: {
         ...(input.selectedOrganizationId !== undefined
           ? { selectedOrganizationId: input.selectedOrganizationId }
           : {}),
-        ...(acceptsShareOptions && input.skipUploadedTurns
-          ? { skipUploadedTurns: true }
-          : {}),
-        ...(acceptsShareOptions && input.expectedAccountId !== undefined
-          ? { expectedAccountId: input.expectedAccountId }
-          : {}),
       },
       { signal: owner.signal },
     );
   });
 }
 
+/**
+ * `runs:share-eligibility` on core-daemon (CAN-9910): whether a chat's run can
+ * be shared, judged by the daemon's org policy and audit history. A read, so
+ * it needs no host context. `selectedOrganizationId` is main's selected
+ * workspace context (null for Personal), always sent so the daemon judges the
+ * owner the share itself will be judged by. A daemon main cannot reach, or a
+ * refusal, rejects: there is no in-process answer.
+ */
 export function getShareRunEligibilityInDaemon(input: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -498,7 +543,47 @@ export async function ensureTelemetryHostContextInDaemon(): Promise<void> {
   });
 }
 
-export function getTelemetryReconcileStateInDaemon(): Promise<{
+/**
+ * Push volatile host context and return the exact daemon client generation
+ * that acknowledged the RPC (CAN-9905), rather than sampling a global counter.
+ */
+export async function ingestTelemetryHostContextInDaemon(params: {
+  readonly relayDeviceId?: string | null;
+  readonly notificationProducerId?: string | null;
+}): Promise<{ readonly accepted: boolean; readonly generation: number }> {
+  return runWithClient(async (client) => {
+    const generation =
+      clientGenerations.get(client) ?? noteAcquiredClient(client);
+    const result = await client.instruction(
+      OP_INGEST_EVENT,
+      {
+        kind: 'hostContext',
+        ...(params.relayDeviceId !== undefined
+          ? { relayDeviceId: params.relayDeviceId }
+          : {}),
+        ...(params.notificationProducerId !== undefined
+          ? { notificationProducerId: params.notificationProducerId }
+          : {}),
+      },
+      { signal: owner.signal },
+    );
+    if (
+      result.accepted &&
+      params.relayDeviceId !== undefined &&
+      params.notificationProducerId !== undefined
+    ) {
+      syncedHostContextByClient.set(
+        client,
+        JSON.stringify([params.relayDeviceId, params.notificationProducerId]),
+      );
+    }
+    return { accepted: result.accepted, generation };
+  });
+}
+
+export function getTelemetryReconcileStateInDaemon(
+  projectId?: string,
+): Promise<{
   readonly syncedKeysByProject: Readonly<Record<string, readonly string[]>>;
   readonly syncedUrls: readonly string[];
   readonly syncedStates: ReadonlyArray<{
@@ -507,7 +592,11 @@ export function getTelemetryReconcileStateInDaemon(): Promise<{
   }>;
 }> {
   return runWithClient((client) =>
-    client.query(OP_RECONCILE_GET_STATE, {}, { signal: owner.signal }),
+    client.query(
+      OP_RECONCILE_GET_STATE,
+      { ...(projectId !== undefined ? { projectId } : {}) },
+      { signal: owner.signal },
+    ),
   );
 }
 
@@ -572,7 +661,9 @@ function notifySnapshotListeners(
   for (const listener of Array.from(snapshotListeners)) {
     try {
       listener(snapshot);
-    } catch {}
+    } catch {
+      // Isolate subscriber errors.
+    }
   }
 }
 
@@ -580,7 +671,9 @@ function notifyReconnectListeners(generation: number): void {
   for (const listener of Array.from(reconnectListeners)) {
     try {
       listener(generation);
-    } catch {}
+    } catch {
+      // Isolate subscriber errors.
+    }
   }
 }
 
@@ -687,6 +780,9 @@ function ensureSharedSnapshotStream(sessionOwner: AbortController): void {
         },
       );
 
+      // If the stream delivered an early terminal `end` or client aborted
+      // before `openStream()` resolved, close this handle immediately and do
+      // NOT install it as the active shared stream.
       if (
         endedEarly ||
         client.signal.aborted ||
@@ -707,10 +803,16 @@ function ensureSharedSnapshotStream(sessionOwner: AbortController): void {
       attemptClose = (): void => handle.close();
       activeStreamAttemptId = attemptId;
       sharedStreamClose = (): void => terminateAttempt(false);
+      // Clear `sharedStreamConnecting` as soon as the stream handle is
+      // installed so an independent catch-up query can never consume a
+      // reconnect timer if the stream ends immediately afterward.
       sharedStreamConnecting = false;
       connectionGeneration += 1;
       notifyReconnectListeners(connectionGeneration);
 
+      // Run catch-up independently with attempt-scoped cancellation and
+      // discard its snapshot if any live frame has already arrived on this
+      // attempt so a slow query can never regress status.
       if (!receivedLiveItem) {
         const catchUpSignal = AbortSignal.any([
           sessionOwner.signal,
@@ -741,6 +843,15 @@ function ensureSharedSnapshotStream(sessionOwner: AbortController): void {
   })();
 }
 
+/** Current daemon client generation (increments whenever a new daemon client/epoch connects). */
+export function getDaemonTelemetrySyncConnectionGeneration(): number {
+  return clientGeneration;
+}
+
+/**
+ * Subscribe to daemon stream connect/reconnect notifications so callers can
+ * re-sync volatile host context and replay in-memory retry buffers.
+ */
 export function subscribeDaemonTelemetrySyncReconnected(
   onReconnect: (generation: number) => void,
 ): () => void {
@@ -750,6 +861,10 @@ export function subscribeDaemonTelemetrySyncReconnected(
   };
 }
 
+/**
+ * Register a pre-teardown flush hook invoked by `disposeElectronDaemonFiles()`
+ * BEFORE daemon connections are torn down on desktop quit (CAN-9905).
+ */
 export function registerTelemetrySyncBeforeTeardownFlush(
   flush: () => Promise<void>,
 ): () => void {
@@ -759,6 +874,10 @@ export function registerTelemetrySyncBeforeTeardownFlush(
   };
 }
 
+/**
+ * Run registered telemetry-sync pre-teardown flushes while daemon connections
+ * are still open, bounded by `PRE_TEARDOWN_FLUSH_TIMEOUT_MS`.
+ */
 export async function flushTelemetrySyncBeforeDaemonTeardown(): Promise<void> {
   if (beforeTeardownFlushHooks.size === 0) return;
   const hooks = Array.from(beforeTeardownFlushHooks);
@@ -776,6 +895,12 @@ export async function flushTelemetrySyncBeforeDaemonTeardown(): Promise<void> {
   }
 }
 
+/**
+ * Subscribe to the daemon's `core.config.telemetrySync.status.events` stream
+ * over one shared reconnectable subscription. Automatically reopens with
+ * bounded backoff after terminal `end` frames or daemon restarts and queries a
+ * fresh snapshot upon each connection.
+ */
 export function subscribeTelemetrySyncSnapshotsInDaemon(
   onSnapshot: (snapshot: CoreConfigTelemetrySyncStatusSnapshot) => void,
 ): () => void {
@@ -787,4 +912,25 @@ export function subscribeTelemetrySyncSnapshotsInDaemon(
       closeSharedStream();
     }
   };
+}
+
+/** Tests only: abort and reset the shared main-process telemetry-sync session. */
+export function resetDaemonTelemetrySyncSessionForTests(): void {
+  closeSharedStream();
+  snapshotListeners.clear();
+  reconnectListeners.clear();
+  beforeTeardownFlushHooks.clear();
+  sharedStreamConnecting = false;
+  sharedStreamBackoffIndex = 0;
+  connectionGeneration = 0;
+  streamAttemptSeq = 0;
+  activeStreamAttemptId = 0;
+  lastAcquiredClient = null;
+  lastAcquiredClientKey = null;
+  clientGeneration = 0;
+  hostContextProvider = null;
+  owner.abort();
+  owner = new AbortController();
+  refreshedHandoverDaemonKey = null;
+  inFlightAcquire = null;
 }

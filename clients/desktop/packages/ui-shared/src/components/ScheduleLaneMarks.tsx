@@ -1,5 +1,11 @@
 import type { FocusEventHandler, JSX, MouseEventHandler, Ref } from 'react';
 
+/**
+ * How a Schedule lane mark looks: a run's outcome, or a predicted fire. A
+ * past fire with no run loaded is `no-record`, never a success; a future
+ * one is `upcoming` (hollow), and one of a schedule that is off is
+ * `paused` (hollow, dashed, faint).
+ */
 export type ScheduleLaneMarkTone =
   | 'success'
   | 'failure'
@@ -11,6 +17,8 @@ export type ScheduleLaneMarkTone =
   | 'paused';
 
 const TONE_CLASS: Readonly<Record<ScheduleLaneMarkTone, string>> = {
+  // The common outcome sits back at half strength; a failure stands out at
+  // full strength and taller.
   success: 'bg-current fg-success opacity-50',
   failure: 'bg-current fg-destructive',
   running: 'bg-current fg-info',
@@ -23,13 +31,18 @@ const TONE_CLASS: Readonly<Record<ScheduleLaneMarkTone, string>> = {
 
 export interface ScheduleLaneMarkProps {
   readonly tone: ScheduleLaneMarkTone;
+  /** A Day track draws 3px marks, a Week track 2px. */
   readonly density: 'day' | 'week';
+  /** Several fires in one bucket: the mark fills its placed width. */
   readonly band?: boolean;
+  /** What a click does; a pointer target only, never a Tab stop. */
   readonly onClick?: () => void;
+  /** The calendar's `data-*` hooks. */
   readonly attributes?: Readonly<
     Record<`data-${string}`, string | number | boolean | undefined>
   >;
   readonly ref?: Ref<HTMLSpanElement>;
+  // A hover card trigger's handlers, passed through.
   readonly 'aria-controls'?: string;
   readonly 'aria-describedby'?: string;
   readonly 'aria-expanded'?: boolean;
@@ -39,6 +52,11 @@ export interface ScheduleLaneMarkProps {
   readonly onMouseLeave?: MouseEventHandler<HTMLElement>;
 }
 
+/**
+ * One fire, or one bucket of fires, on a Schedule lane's track. The lane
+ * places it; its keyboard route is the lane's name button, so a week of
+ * marks is never hundreds of Tab stops.
+ */
 export function ScheduleLaneMark({
   tone,
   density,
@@ -69,6 +87,7 @@ export function ScheduleLaneMark({
   );
 }
 
+/** A legend entry's swatch: a mark's look, or the red now line. */
 export function ScheduleLaneLegendSwatch({
   tone,
 }: {

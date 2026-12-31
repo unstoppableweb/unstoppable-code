@@ -1,12 +1,12 @@
+import { createReadStream } from 'node:fs';
 import { mkdir, open, rm, type FileHandle } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { JSONParser } from '@streamparser/json';
 import type { ChatJournalRecord } from '@canopy/agent-transcript/chat-state/types';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import { isPersistedChatMessage } from '../../storage/persisted-chat-message-validation';
 import { isChatJournalRecord } from './chat-state-journal';
-import { confinedFsFor } from '../../storage/confined-fs';
 import { writeBufferFully } from '../../storage/cooperative-json';
 
 export interface LegacyInputLocation {
@@ -15,6 +15,7 @@ export interface LegacyInputLocation {
 }
 type Location = LegacyInputLocation;
 
+/** An in-memory id/position index, never an in-memory transcript body. */
 export class LegacyMessageList {
   private readonly rows = new Map<string, Location>();
   public duplicateIds = false;
@@ -52,11 +53,12 @@ const MESSAGE_PATHS = [
   '$.mutations.*.messages.*',
 ];
 
-export type LegacyMessageObserver = (
-  list: readonly unknown[],
-  message: unknown,
-) => void;
-
+/**
+ * Input-only v1 parser. Complete message values are spilled before parsing the
+ * next input chunk; parent arrays are cleared as each row is emitted. Remaining
+ * objects carry metadata and stable, private array identities for replay.
+ * Scratch files are never an authority and source files are never modified.
+ */
 export class LegacyChatInput {
   private readonly lists = new WeakMap<object, LegacyMessageList>();
   private readonly digests = new WeakMap<object, string>();
@@ -65,44 +67,17 @@ export class LegacyChatInput {
   private readCache?: { offset: number; bytes: Buffer };
   private readonly decoder = new TextDecoder('utf-8', { fatal: true });
   private constructor(
-    private readonly handle: FileHandle | undefined,
-    private readonly path: string | undefined,
-    private readonly metadataOnly = false,
-    private readonly rows?: Map<number, Buffer>,
-    private readonly maxBytes = Number.POSITIVE_INFINITY,
-    private readonly observe?: LegacyMessageObserver,
+    private readonly handle: FileHandle,
+    private readonly path: string,
   ) {}
   public static async create(
     scratchDirectory: string,
   ): Promise<LegacyChatInput> {
     await mkdir(scratchDirectory, { recursive: true });
     const path = join(scratchDirectory, `${randomUUID()}.rows`);
-    return new LegacyChatInput(await open(path, 'wx+', 0o600), path, false);
-  }
-  public static createMetadataOnly(
-    observe?: LegacyMessageObserver,
-  ): LegacyChatInput {
-    return new LegacyChatInput(
-      undefined,
-      undefined,
-      true,
-      undefined,
-      undefined,
-      observe,
-    );
-  }
-  public static createInMemory(maxBytes: number): LegacyChatInput {
-    return new LegacyChatInput(
-      undefined,
-      undefined,
-      false,
-      new Map(),
-      maxBytes,
-    );
+    return new LegacyChatInput(await open(path, 'wx+', 0o600), path);
   }
   public async close(): Promise<void> {
-    this.rows?.clear();
-    if (!this.handle || !this.path) return;
     await this.handle.close();
     await rm(this.path, { force: true });
   }
@@ -127,22 +102,12 @@ export class LegacyChatInput {
     return location;
   }
   public async spill(message: PersistedChatMessage): Promise<Location> {
-    const { handle, rows } = this;
-    if (!handle && !rows)
-      throw new Error('Metadata-only legacy input cannot spill messages');
     if (!isPersistedChatMessage(message) || !message.id)
       throw new Error('Invalid legacy transcript message');
     const bytes = Buffer.from(JSON.stringify(message) + '\n');
     const location = { offset: this.offset, length: bytes.length };
-    if (!handle) {
-      if (this.offset + bytes.length > this.maxBytes)
-        throw new Error('Legacy chats are too large to read in memory');
-      rows?.set(this.offset, bytes);
-      this.offset += bytes.length;
-      return location;
-    }
     await writeBufferFully(bytes, async (buffer, start, length) => {
-      const { bytesWritten } = await handle.write(
+      const { bytesWritten } = await this.handle.write(
         buffer,
         start,
         length,
@@ -154,15 +119,6 @@ export class LegacyChatInput {
     return location;
   }
   public async read(location: Location): Promise<PersistedChatMessage> {
-    const { handle } = this;
-    if (!handle) {
-      const row = this.rows?.get(location.offset);
-      if (!row)
-        throw new Error(
-          'Metadata-only legacy input cannot read spilled messages',
-        );
-      return this.message(row);
-    }
     const cached = this.readCache;
     let bytes: Buffer;
     if (
@@ -175,10 +131,13 @@ export class LegacyChatInput {
         location.offset - cached.offset + location.length,
       );
     } else {
+      // The scratch file is append-only and private to this migration. Read
+      // adjacent small rows together instead of issuing one filesystem request
+      // per message; retain at most 64 KiB regardless of transcript size.
       const buffer = Buffer.alloc(Math.max(64 * 1024, location.length));
       let offset = 0;
       while (offset < location.length) {
-        const { bytesRead } = await handle.read(
+        const { bytesRead } = await this.handle.read(
           buffer,
           offset,
           buffer.length - offset,
@@ -194,17 +153,13 @@ export class LegacyChatInput {
           ? { offset: location.offset, bytes: buffer.subarray(0, offset) }
           : undefined;
     }
-    return this.message(bytes);
-  }
-
-  private message(bytes: Buffer): PersistedChatMessage {
     const value: unknown = JSON.parse(this.decoder.decode(bytes));
     if (!isPersistedChatMessage(value))
       throw new Error('Invalid legacy migration scratch row');
     return value;
   }
 
-  private parser(metadataOnly = this.metadataOnly): {
+  private parser(metadataOnly = false): {
     write(bytes: Uint8Array): Promise<void>;
     finish(): Promise<unknown>;
     hasDuplicates(): boolean;
@@ -228,16 +183,6 @@ export class LegacyChatInput {
         complete = true;
         return;
       }
-      if (this.observe) {
-        messageDigest
-          .update(JSON.stringify(stack.map((entry) => entry.key)))
-          .update(JSON.stringify(value))
-          .update('\n');
-        if (!Array.isArray(parent)) return;
-        this.observe(parent, value);
-        parent.length = 0;
-        return;
-      }
       if (!Array.isArray(parent) || !isPersistedChatMessage(value))
         throw new Error('Invalid legacy transcript message');
       messageDigest
@@ -251,6 +196,8 @@ export class LegacyChatInput {
       }
       documentLists.add(list);
       if (!metadataOnly) pending.push({ list, message: value });
+      // The tokenizer owns the ordinal independently of array.length. Clearing
+      // it also prevents a sparse array's length from growing with the file.
       parent.length = 0;
     };
     const drain = async (): Promise<void> => {
@@ -259,6 +206,7 @@ export class LegacyChatInput {
     };
     return {
       write: async (bytes): Promise<void> => {
+        // Validate original bytes before any decoder can insert U+FFFD.
         utf8.decode(bytes, { stream: true });
         parser.write(bytes);
         await drain();
@@ -285,7 +233,6 @@ export class LegacyChatInput {
 
   public async snapshot(path: string, location?: Location): Promise<unknown> {
     const parser = this.parser();
-    const { createReadStream } = confinedFsFor(dirname(path));
     for await (const chunk of createReadStream(path, {
       highWaterMark: 64 * 1024,
       ...(location
@@ -301,13 +248,12 @@ export class LegacyChatInput {
 
   public async *journal(
     path: string,
-    metadataOnly = this.metadataOnly,
+    metadataOnly = false,
   ): AsyncGenerator<ChatJournalRecord> {
     let parser = this.parser(metadataOnly);
     let hasInput = false;
     let lineStart = 0;
     let consumed = 0;
-    const { createReadStream } = confinedFsFor(dirname(path));
     for await (const chunk of createReadStream(path, {
       highWaterMark: 64 * 1024,
     })) {

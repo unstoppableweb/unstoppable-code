@@ -1,3 +1,4 @@
+// Predicates over chat events, turn lifecycle, and terminal-event payloads.
 import type { WorktreeDiscovery } from '@canopy/desktop-shared/types';
 import { CODEX_MISSING_ROLLOUT_ERROR_RE } from './constants';
 import { isRecord } from './utils';
@@ -16,6 +17,9 @@ export function getLeadingSlashCommandName(
   options?: SlashCommandParsingOptions,
 ): string | null {
   const trimmed = text.trim();
+  // `$` is a Codex-only skill trigger. This parser also feeds stale-session
+  // detection for non-Codex tabs, where `$PATH` and `$100` are ordinary prose,
+  // so dollar parsing must remain an explicit provider-aware opt-in.
   const match = options?.allowDollarTrigger
     ? trimmed.match(/^[/$](\S+)/)
     : trimmed.match(/^\/(\S+)/);
@@ -59,6 +63,12 @@ export function shouldSuppressImplicitStaleSessionDetection(
   return isKnownSlashCommand(droppedMessageText, discovery, options) === false;
 }
 
+/**
+ * True for chat events that represent a *new* agent/user turn producing content
+ * (as opposed to terminal result/error, layout-only, or sync events). Used to
+ * decide whether an archived chat should be un-archived because it received a
+ * fresh response after its turn ended.
+ */
 export function isNewResponseTurnEventData(
   data: Record<string, unknown>,
 ): boolean {
@@ -100,6 +110,12 @@ export function getTerminalMessage(data: Record<string, unknown>): string {
   return '';
 }
 
+// SDK `terminal_reason` values that mean the user aborted the turn (e.g. hit Stop
+// mid-stream). The Claude SDK can deliver these on a gracefully-yielded result with
+// `is_error: true`, so recognize them as a clean cancellation rather than an error.
+// NOTE: keep this list in sync with the duplicate in the main process
+// (`USER_ABORT_TERMINAL_REASONS` in main/lib/chat-turn-audit.ts). They live in
+// separate process bundles so a shared import isn't appropriate here.
 export const USER_ABORT_TERMINAL_REASONS = [
   'aborted_streaming',
   'aborted_tools',
@@ -108,6 +124,8 @@ export const USER_ABORT_TERMINAL_REASONS = [
 export function isUserCancellationTerminal(
   data: Record<string, unknown>,
 ): boolean {
+  // Abort reasons only ever arrive on `result` events; guard on the type so a
+  // future non-result event carrying a matching string can't be misclassified.
   if (
     data.type === 'result' &&
     typeof data.terminal_reason === 'string' &&
@@ -234,6 +252,10 @@ export function isForcedQueuedMessageCleanupTerminal(
     return true;
   }
 
+  // Claude's SDK can settle an aborted query by closing the stream without a
+  // cancellation-shaped result. The provider safety net then emits
+  // "Session ended"; when a forced queued message already started the next turn,
+  // that stale cleanup marker must not close the new turn timer.
   return (
     data.type === 'result' &&
     data.canopy_session_continues !== true &&
@@ -259,18 +281,6 @@ export function shouldIgnoreForcedQueuedMessageCleanupTerminal(
     openTurnUserMessageId === undefined ||
     eventTurnUserMessageId !== openTurnUserMessageId
   );
-}
-
-export function hasSessionRestartAfterLastUser(
-  messages: ChatMessage[],
-): boolean {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (message.role === 'user') return false;
-    if (message.blocks.some((block) => block.type === 'session_restart_info'))
-      return true;
-  }
-  return false;
 }
 
 export function hasAssistantMessageAfterLastUser(

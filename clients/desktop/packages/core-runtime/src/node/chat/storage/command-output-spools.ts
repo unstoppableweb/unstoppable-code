@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   evaluateStorageWrite,
@@ -8,8 +9,8 @@ import {
 } from '../../../storage';
 import type { ChatStorageWriterPrincipal } from '../../agent/hosting';
 import { FieldSpool } from './chat-transcript-field-spool';
-import { confinedFsAt, type ConfinedFs } from './confined-fs';
 
+/** A spool operation, named for the test fault hook. */
 export type CommandSpoolOperation =
   | 'create'
   | 'append'
@@ -19,24 +20,32 @@ export type CommandSpoolOperation =
   | 'remove';
 
 export interface CommandSpoolFaultHook {
+  /** Runs before each operation; a rejection fails that operation. */
   before(operation: CommandSpoolOperation, key: string): Promise<void>;
 }
 
 export interface CommandOutputSpoolsOptions {
+  /** Directory that holds every run's spool directory. */
   readonly root: () => string | Promise<string>;
+  /** The process that writes; its `delegation_transcript_spools` row must admit it. */
   readonly principal: ChatStorageWriterPrincipal;
+  /** The compiled rows by default. */
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly faults?: CommandSpoolFaultHook;
 }
 
+/** Exact output of one Codex command while it runs. */
 export interface CommandSpool {
   append(text: string): Promise<void>;
+  /** Finish the spool and return its whole content, read once. */
   read(): Promise<string>;
   discard(): Promise<void>;
 }
 
+/** One owner per run generation; it touches only its own directory. */
 export interface DelegationCommandSpools {
   acquire(key: string): Promise<CommandSpool>;
+  /** Close every spool and remove the run directory; idempotent. */
   close(): Promise<void>;
 }
 
@@ -50,6 +59,13 @@ interface OwnedSpool {
   readPromise?: Promise<string>;
 }
 
+/**
+ * Throws `StorageWriteRefusedError` unless `principal` may stage command
+ * output under `rows`. As with the chat rows (`assertChatStorageWriteAllowed`),
+ * Electron main, today's only writer, keeps writing while the row is absent
+ * from the compiled table; the daemon writes only under a row that names it,
+ * and such a row refuses Electron main with `daemon_owned`.
+ */
 function admitSpoolWriter(
   principal: ChatStorageWriterPrincipal,
   rows: readonly StorageOwnershipRow[],
@@ -69,15 +85,17 @@ function admitSpoolWriter(
   );
 }
 
+/** Private, lazy run directory; no sweeps or cancellation-sensitive I/O. */
 export function createCommandOutputSpools(
   options: CommandOutputSpoolsOptions,
 ): DelegationCommandSpools {
   const live = new Map<string, OwnedSpool>();
   const handles = new Set<OwnedSpool>();
-  let folder: { path: string; files: ConfinedFs } | undefined;
+  let directory: string | undefined;
   let tail: Promise<void> = Promise.resolve();
   let closePromise: Promise<void> | undefined;
 
+  // One lane also fences acquisitions and reads against owner teardown.
   function enqueue<T>(operation: () => Promise<T>): Promise<T> {
     if (closePromise)
       return Promise.reject(new Error('Command spools are closed'));
@@ -97,6 +115,7 @@ export function createCommandOutputSpools(
       } catch (error) {
         errors.push(error);
       }
+      // A hook failure must never prevent the actual handle-close attempt.
       try {
         await state.field.close();
       } catch (error) {
@@ -116,6 +135,8 @@ export function createCommandOutputSpools(
     try {
       return await operation();
     } catch (error) {
+      // The caller must latch this error before any fallible teardown runs.
+      // Explicit discard/owner close retain ownership of this handle.
       state.failed = true;
       throw error;
     }
@@ -134,7 +155,7 @@ export function createCommandOutputSpools(
     }
     try {
       await options.faults?.before('remove', state.key);
-      await folder?.files.rm(state.field.path, { force: true });
+      await rm(state.field.path, { force: true });
     } catch (error) {
       errors.push(error);
     }
@@ -147,20 +168,15 @@ export function createCommandOutputSpools(
       return enqueue(async (): Promise<CommandSpool> => {
         const existing = live.get(key);
         if (existing) return existing.spool;
+        // Refuse typed before the root resolves, so no host root is made.
         admitSpoolWriter(
           options.principal,
           options.ownership ?? STORAGE_OWNERSHIP,
         );
         await options.faults?.before('create', key);
-        if (!folder) {
-          const root = await options.root();
-          folder = {
-            path: join(root, randomUUID()),
-            files: confinedFsAt(root),
-          };
-        }
-        await folder.files.mkdir(folder.path, { recursive: true });
-        const field = await FieldSpool.create(folder.path, folder.files);
+        directory ??= join(await options.root(), randomUUID());
+        await mkdir(directory, { recursive: true });
+        const field = await FieldSpool.create(directory);
         const state: OwnedSpool = {
           key,
           field,
@@ -216,13 +232,11 @@ export function createCommandOutputSpools(
         }
         handles.clear();
         live.clear();
-        if (folder !== undefined) {
+        if (directory !== undefined) {
           try {
+            // The empty key denotes the owner directory, never a file key.
             await options.faults?.before('remove', '');
-            await folder.files.rm(folder.path, {
-              recursive: true,
-              force: true,
-            });
+            await rm(directory, { recursive: true, force: true });
           } catch (error) {
             errors.push(error);
           }

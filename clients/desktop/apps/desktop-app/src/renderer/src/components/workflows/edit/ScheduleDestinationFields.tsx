@@ -1,3 +1,9 @@
+/**
+ * CAN-5782: where one of a workflow's schedules runs. Every user workflow
+ * takes schedules, so a schedule picks its project (or none, when the
+ * workflow can run without one) and, on a project, what it runs in. The rest
+ * of the schedule (its pipeline, inputs and time) is untouched.
+ */
 import { useId, type JSX } from 'react';
 import type { PipelineExecutionScope } from '@canopy/protocol/pipelines';
 import {
@@ -27,11 +33,16 @@ type Project = ReturnType<typeof useProjectsStore.getState>['projects'][number];
 export interface ScheduleDestinationFieldsProps {
   readonly state: FormState;
   readonly projects: readonly Project[];
+  /** Where the workflow declares it can run. */
   readonly scopes: readonly PipelineExecutionScope[];
   readonly disabled: boolean;
   readonly onChange: (next: FormState) => void;
 }
 
+/**
+ * The schedule moved onto `project`, in what the workflow can run in there:
+ * a new worktree each run when it runs in worktrees, else the project folder.
+ */
 function scheduleOnProject(
   state: FormState,
   project: Project,
@@ -41,6 +52,8 @@ function scheduleOnProject(
     project.type !== 'cowork' && scopes.includes('worktree')
       ? 'new_worktree'
       : 'project';
+  // A multi-repo project with no source root runs in one of its
+  // repositories: the first until the person picks another.
   const repoId =
     project.type === 'multi-repo' && !project.sourceRepoPath
       ? (project.repos[0]?.id ?? '')
@@ -68,6 +81,9 @@ export function ScheduleDestinationFields({
   disabled,
   onChange: onDestinationChange,
 }: ScheduleDestinationFieldsProps): JSX.Element {
+  // A schedule on this page runs this user workflow: a destination edit
+  // names its source, so an older sourceless record moved onto a project
+  // keeps running it, not that project's workflow of the same ID.
   const onChange = (next: FormState): void =>
     onDestinationChange({ ...next, pipelineSource: 'user' });
   const runsWithoutProject = scopes.includes('global');
@@ -81,6 +97,8 @@ export function ScheduleDestinationFields({
     project !== undefined && runIn === 'task' ? project.id : undefined,
   );
   const repoLabelId = useId();
+  // A project-folder run on a multi-repo project runs in its source root or
+  // one of its repositories, as the automation editor offers.
   const repoOptions =
     project?.type === 'multi-repo' && runIn === 'project'
       ? [

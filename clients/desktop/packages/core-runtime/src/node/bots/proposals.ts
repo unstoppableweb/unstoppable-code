@@ -8,7 +8,6 @@ import {
   botProposalPartsOf,
   botProposalSavedPart,
   definedBotChangeKeys,
-  type BotBrowserProfileSetting,
   type BotChangeUndo,
   type BotChangeUndoEntry,
   type BotCreateParams,
@@ -56,7 +55,6 @@ import {
   BOT_PROPOSAL_REFUSAL_REASONS,
   BotProposalError,
   type BotAlwaysAllowWriter,
-  type BotProposalBrowserProfileMark,
   type BotProposalChange,
   type BotProposalChangeRequest,
   type BotProposalFailure,
@@ -69,22 +67,20 @@ import {
 } from './proposal-store';
 import { botArchiveLifecycle } from './registry-store';
 import {
-  BotBrowserProfileAgentAccessOffError,
-  BotBrowserProfileCreateRefusedError,
-  BotBrowserProfileUnknownError,
-  botBrowserProfileCreateOperationId,
-  type BotBrowserProfileHost,
-  type BotNamedBrowserProfile,
-} from './browser-profile-setting';
-import {
   wakeCheckCommandSha256,
   wakeCheckWriteOutcome,
   type BotWakeCheckIo,
   type BotWakeCheckRoutine,
 } from './wake-check';
 
+/** A proposal lapses this long after it was made. */
 export const BOT_PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000;
+/**
+ * Open proposals one chat may hold. A person answers a handful of cards in a
+ * conversation; more is an agent looping, and each one is a card to answer.
+ */
 export const BOT_PROPOSAL_MAX_OPEN_PER_CHAT = 5;
+/** Open proposals across every chat, so many chats cannot fill the file. */
 export const BOT_PROPOSAL_MAX_OPEN = 100;
 
 const DEFAULT_LOCAL_AUTHORITY_ID = 'local-desktop';
@@ -99,6 +95,7 @@ function personCaller(authorityId: string): CanopyCallerDescriptor {
   };
 }
 
+/** Narrow dispatcher surface a Bot proposal accept needs from core.bots.*. */
 export interface BotProposalRuntime {
   query(
     method: 'core.bots.get',
@@ -131,6 +128,7 @@ export interface BotProposalRuntime {
   ): Promise<BotResult>;
 }
 
+/** Registry refusals an accept passes on as they are. */
 const REGISTRY_REASONS: readonly BotProposalFailure[] = [
   'unknown_bot',
   'name_conflict',
@@ -145,28 +143,59 @@ export interface BotProposalServiceDependencies {
   store: BotProposalStore;
   isEnabled: () => boolean;
   newProposalId: () => string;
+  /** Every live Bot while Bots are on (the registry's visibility read). */
   readVisibleBots: () => Promise<BotRecord[]>;
+  /** Projects the proposer may discover; pins may name only these. */
   proposerProjectIds: (proposer: BotProposer) => Promise<ReadonlySet<string>>;
+  /** Whether the proposing chat is archived; null when it can't be read. */
   readChatArchived: (proposer: BotProposer) => Promise<boolean | null>;
   runtime: () => BotProposalRuntime;
+  /** Authority ID used on person-caller metadata; defaults to local-desktop. */
   authorityId?: string;
+  /** IDs for outcome notices owed to the chat (CAN-8133). */
+  newNoticeId?: () => string;
+  /**
+   * CAN-10626: the Bot the registry saved under this proposal's New Bot
+   * setup key (`botProposalSetUpRegistryKey`), or null. Absent, a set-up
+   * answer is refused.
+   */
   botCreatedForSetUp?: (
     proposalId: string,
   ) => Promise<BotRecord['botId'] | null>;
+  /**
+   * The Bot instructions I/O of the settings editor (CAN-8696). Absent,
+   * proposals that change instructions are refused.
+   */
   instructions?: BotInstructionsIo;
+  /**
+   * Routines, for a Bot's wake check proposals (CAN-9816). Absent,
+   * wake check proposals are refused.
+   */
   wakeChecks?: BotWakeCheckIo;
-  browserProfiles?: {
-    host: BotBrowserProfileHost;
-    save: (
-      botId: BotRecord['botId'],
-      setting: BotBrowserProfileSetting,
-    ) => Promise<BotBrowserProfileSetting>;
-  };
+  /**
+   * Notified after an instructions proposal (or create with instructions)
+   * completes, including interrupted-write recovery, so live sessions refresh.
+   */
   onInstructionsChanged?: (botId: BotRecord['botId']) => void | Promise<void>;
+  /**
+   * CAN-9953: whether the proposing turn is a routine run or a watcher
+   * follow-up. Nothing such a turn proposes applies without a card. Absent,
+   * Always allow fails closed and asks.
+   */
   isUnattendedTurn?: (proposer: BotProposer) => Promise<boolean>;
+  /**
+   * CAN-9953: whether the Bot owns a routine whose action a card-free change
+   * may not steer; null when it can't be read. Absent, instructions ask.
+   */
   botRunsElevatedRoutine?: (
     botId: BotRecord['botId'],
   ) => Promise<boolean | null>;
+  /**
+   * CAN-9960: runs `save` only while the Bot owns no such routine, and lets
+   * no routine change in until it has ended. A host that holds the routines
+   * from another process passes `stillHeld`, asked as the write is handed
+   * over. Absent, instructions ask.
+   */
   whileNoElevatedRoutine?: <T>(
     botId: string,
     save: (stillHeld?: () => boolean) => Promise<T>,
@@ -179,6 +208,13 @@ export interface BotProposalAcceptResult {
   revision: number;
 }
 
+/**
+ * Whether a change only moves an existing Bot: its pins or its sidebar
+ * placement (CAN-8702). Such a change applies over the Bot as it is when
+ * the person clicks Apply, may apply without a card once the person chose
+ * so, and needs no revision match. Any other field, including one added
+ * later, keeps the revision check and the card.
+ */
 export function isBotPlacementChange(change: BotProposalChange): boolean {
   if (change.kind !== 'update') return false;
   const { pins, showInSidebar, pinnedToTop, ...others } = change.patch;
@@ -190,6 +226,7 @@ export function isBotPlacementChange(change: BotProposalChange): boolean {
   );
 }
 
+/** Always allow no longer covers this proposal; its card waits. */
 class StandingChoiceUnavailable extends Error {
   constructor() {
     super('standing_choice_unavailable');
@@ -197,6 +234,11 @@ class StandingChoiceUnavailable extends Error {
   }
 }
 
+/**
+ * CAN-9960: a card-free change was not handed over to be saved, because its
+ * turn was stopped, its caller lost access or the permission it relied on no
+ * longer holds. Thrown only before its first write: nothing was saved.
+ */
 class SaveNotAdmitted extends Error {
   constructor() {
     super('save_not_admitted');
@@ -204,10 +246,22 @@ class SaveNotAdmitted extends Error {
   }
 }
 
+/** Hands a change's write over; see `acceptInTx`. */
 type HandOver = <T>(write: () => Promise<T>) => Promise<T>;
 
+/** How an accept was asked for. */
 type AcceptMode =
+  /**
+   * The person's Apply; `alwaysAllow` only for a change the rule allows
+   * (CAN-9953).
+   */
   | { by: 'person'; alwaysAllow: boolean }
+  /**
+   * At once, under the person's Always allow (CAN-9953).
+   * `covered` is asked again just before the accept starts, and
+   * `assertTurnCurrent` (CAN-9960: not stopped, access kept) as the change
+   * is handed over to be saved.
+   */
   | {
       by: 'standing_choice';
       covered: () => Promise<boolean>;
@@ -216,29 +270,75 @@ type AcceptMode =
 
 export interface BotProposalProposeResult {
   proposalId: string;
+  /**
+   * Set when the proposal applied at once under the person's Always allow
+   * (CAN-9953); null when its card waits for them.
+   */
   applied: BotProposalAcceptResult | null;
+  /** CAN-9969: what was saved when only part of it could be applied so. */
   savedPart?: BotProposalSavedPart;
 }
 
 export interface BotProposalService {
+  /** Records a proposal; changes no Bot. */
   propose(input: {
     proposer: BotProposer;
     change: BotProposalChangeRequest;
+    /** The host's tool call id: a retry of the same call returns its proposal. */
     requestKey?: string;
+    /** The caller's Bot-effect admission, re-checked just before the write. */
     assertCurrent?: () => true | Promise<true>;
+    /**
+     * CAN-9960: aborted once the proposing turn is stopped. A stopped turn
+     * records no proposal and saves no change: `turn_stopped`. A change
+     * already handed over to be saved is finished and reported.
+     */
     signal?: AbortSignal;
   }): Promise<BotProposalProposeResult>;
   get(proposalId: string): Promise<BotProposalRecord | undefined>;
+  /**
+   * The person's Create or Apply. Never reachable by an agent.
+   * `alwaysAllow` (CAN-9953): the card's Always allow, refused for a change
+   * the rule doesn't allow; once the change applied, the switch is on.
+   */
   accept(
     proposalId: string,
     options?: { alwaysAllow?: boolean },
   ): Promise<BotProposalAcceptResult>;
+  /** The person's Not now. Never reachable by an agent. */
   decline(proposalId: string): Promise<void>;
+  /**
+   * CAN-10626: the person set an open create proposal up in the New Bot
+   * setup. Closes it as accepted by the person with the Bot the registry
+   * saved under the proposal's own create key (`botCreatedForSetUp`), never
+   * one the caller names, writing nothing else: no Bot write, notice or
+   * brief. A proposal closed already does nothing; one with no Bot under its
+   * key is refused `unknown_bot` and stays open. Never reachable by an agent.
+   */
   setUp(proposalId: string): Promise<void>;
+  /**
+   * CAN-9953: the person's Undo on a change that applied without a card, or
+   * on the saved part of one they then closed (CAN-9969).
+   * Restores what it replaced, or refuses and writes nothing: `undo_changed`
+   * when something it changed was edited since, `undo_gone` when it can no
+   * longer be undone. Undone already, it does nothing. Never reachable by an
+   * agent.
+   */
   undo(proposalId: string): Promise<void>;
+  /** Whether Undo is offered for a change, or already done; null for none. */
   undoState(proposalId: string): Promise<'available' | 'undone' | null>;
+  /**
+   * CAN-9953: whether the card of an open proposal offers Always allow: the
+   * rule allows its change, and the switch is off and can be turned on.
+   */
   offersAlwaysAllow(proposalId: string): Promise<boolean>;
+  /** CAN-9953: the person's Always allow Bot changes switch. */
   alwaysAllowBotChanges(): Promise<boolean>;
+  /**
+   * CAN-9953: sets the switch, by Settings unless a card is named. Takes
+   * effect for the next decision; open cards stay cards. Never reachable by
+   * an agent.
+   */
   setAlwaysAllowBotChanges(
     enabled: boolean,
     by?: BotAlwaysAllowWriter,
@@ -255,6 +355,11 @@ function refusalReason(
   );
 }
 
+/**
+ * A proposal with one more outcome owed to its chat. A refusal repeating the
+ * one before it is not told twice, unless it saved part of the change
+ * (CAN-9969), and a proposal owes at most a few.
+ */
 function withNotice(
   record: BotProposalRecord,
   notice: BotProposalNotice,
@@ -294,6 +399,7 @@ function replaced(
   );
 }
 
+/** An instructions edit that can't apply as written is a definite refusal. */
 function instructionsFailure(
   error: BotInstructionsChangeError,
 ): BotProposalError {
@@ -306,17 +412,7 @@ function instructionsFailure(
   );
 }
 
-function markBrowserProfile(
-  record: BotProposalRecord,
-  mark: BotProposalBrowserProfileMark | null,
-): BotProposalRecord {
-  const { browserProfileMade, ...rest } = record;
-  if (mark === 'made' && browserProfileMade !== true)
-    return { ...rest, browserProfileMade: true };
-  if (mark === 'gone' && browserProfileMade !== undefined) return rest;
-  return record;
-}
-
+/** A core refusal is definite; anything else may have written. */
 function coreFailure(error: unknown): BotProposalError {
   if (error instanceof BotProposalError) return error;
   if (error instanceof BotInstructionsChangeError)
@@ -338,6 +434,7 @@ function coreFailure(error: unknown): BotProposalError {
 export function createBotProposalService(
   dependencies: BotProposalServiceDependencies,
 ): BotProposalService {
+  const newNoticeId = dependencies.newNoticeId ?? newBotProposalNoticeId;
   const caller = personCaller(
     dependencies.authorityId ?? DEFAULT_LOCAL_AUTHORITY_ID,
   );
@@ -352,7 +449,7 @@ export function createBotProposalService(
     now: Date,
   ): BotProposalNotice {
     return {
-      noticeId: `bot-proposal-notice-${randomUUID()}`,
+      noticeId: newNoticeId(),
       outcome,
       reason,
       createdAt: now.toISOString(),
@@ -360,10 +457,15 @@ export function createBotProposalService(
     };
   }
 
+  /**
+   * The proposal after a definite refusal: open, with the reason kept for
+   * its card and told to its chat. Other failures leave it as it was.
+   */
   function refused(
     record: BotProposalRecord,
     failure: BotProposalError,
     now: Date,
+    /** False when no person answered: the agent hears it from its call. */
     tell = true,
     savedMore = false,
   ): BotProposalRecord {
@@ -384,6 +486,7 @@ export function createBotProposalService(
       : kept;
   }
 
+  /** CAN-9953: an unreadable turn counts as nobody watching. */
   async function unattended(proposer: BotProposer): Promise<boolean> {
     if (dependencies.isUnattendedTurn === undefined) return true;
     try {
@@ -393,6 +496,7 @@ export function createBotProposalService(
     }
   }
 
+  /** CAN-9953: what the Always allow rule sees of a stored change. */
   async function governedChange(
     change: BotProposalChange,
   ): Promise<BotProposalGovernedChange> {
@@ -432,33 +536,18 @@ export function createBotProposalService(
     return dependencies.instructions;
   }
 
-  function requireBrowserProfiles(): NonNullable<
-    BotProposalServiceDependencies['browserProfiles']
-  > {
-    if (dependencies.browserProfiles === undefined)
-      throw new BotProposalError('browser_profiles_unavailable');
-    return dependencies.browserProfiles;
-  }
-
-  async function checkNamedBrowserProfile(profileId: string): Promise<void> {
-    let profile: BotNamedBrowserProfile | null;
-    try {
-      profile = await requireBrowserProfiles().host.readNamed(profileId);
-    } catch (error) {
-      if (error instanceof BotProposalError) throw error;
-      throw new BotProposalError('browser_profiles_unavailable');
-    }
-    if (profile === null) throw new BotProposalError('unknown_browser_profile');
-    if (!profile.allowEnable)
-      throw new BotProposalError('browser_profile_agent_access_off');
-  }
-
   function requireWakeChecks(): BotWakeCheckIo {
     if (dependencies.wakeChecks === undefined)
       throw new BotProposalError('invalid_input');
     return dependencies.wakeChecks;
   }
 
+  /**
+   * CAN-9816: a wake check is proposed by the Bot's own chat, for a routine
+   * this computer runs that is the Bot's, with no secret in the command.
+   * A fresh proposal must change the check; an accept also needs the routine
+   * as the proposal read it.
+   */
   async function checkWakeCheck(
     change: Extract<
       BotProposalChangeRequest | BotProposalChange,
@@ -468,6 +557,9 @@ export function createBotProposalService(
   ): Promise<BotWakeCheckRoutine> {
     if (botIdForProjectId(proposer.projectId) !== change.botId)
       throw new BotProposalError('not_own_routine');
+    // Rules S‴ and D at propose: the one screen, before the routine is
+    // read. An accept screens inside `wakeCheckWriteOutcome` (rule W), so
+    // a check that already landed still finishes.
     const screen =
       'base' in change || change.ifCommand === null
         ? null
@@ -502,11 +594,18 @@ export function createBotProposalService(
     return routine;
   }
 
+  /**
+   * Checks a change against the registry now, as its proposer sees it, and
+   * returns the Bot it changes (undefined for a create). It reads live Bot
+   * state, so it runs only for fresh work: a retried propose or accept is
+   * decided from what was stored first (CAN-8702).
+   */
   async function validate(
     change: BotProposalChangeRequest | BotProposalChange,
     proposer: BotProposer,
   ): Promise<{
     target: BotRecord | undefined;
+    /** The routine a wake check changes, as read now (CAN-9816). */
     routine?: BotWakeCheckRoutine;
   }> {
     const bots = await dependencies.readVisibleBots();
@@ -518,13 +617,8 @@ export function createBotProposalService(
       throw new BotProposalError('unknown_bot');
     if (change.kind === 'wake_check')
       return { target, routine: await checkWakeCheck(change, proposer) };
-    if (change.kind === 'browser_profile') {
-      requireBrowserProfiles();
-      if (change.browserProfile.kind === 'named')
-        await checkNamedBrowserProfile(change.browserProfile.profileId);
-      return { target };
-    }
     if (change.kind === 'instructions') {
+      // The edit must apply to the instructions as they are now.
       let current: string;
       try {
         current = (await requireInstructions().read(change.botId)).content;
@@ -549,6 +643,7 @@ export function createBotProposalService(
     if (name !== undefined) {
       if (target?.botId === APP_ADVISOR_BOT_ID)
         throw new BotProposalError('default_bot_protected');
+      // The registry's rule (CAN-10062), so "Orchestrator" is refused here.
       if (botNameTaken(name, target?.botId, bots))
         throw new BotProposalError('name_conflict');
     }
@@ -577,6 +672,17 @@ export function createBotProposalService(
     return { target };
   }
 
+  /**
+   * The person's save, keyed by the proposal so a retry finds its Bot.
+   * `resumed`: an earlier accept of this proposal may have saved already.
+   * `keepWrite` stores an instructions write's plan before it is made, so a
+   * resumed accept compares the saved text with that plan.
+   * `handOver` makes every Bot write, each with nothing to wait for between
+   * its check and the write (CAN-9960). `landed` hears of each saved part
+   * before the next write starts (CAN-9969), with what the change has
+   * replaced so far on `target`, the Bot as it was read for the first write
+   * (CAN-9953).
+   */
   async function apply(
     record: BotProposalRecord,
     resumed: boolean,
@@ -599,6 +705,15 @@ export function createBotProposalService(
     });
     const change = record.change;
     if (change.kind === 'wake_check') {
+      // Never card-free, so there is nothing to hand over (CAN-9960).
+      // Rule A′ (CAN-9816): the write's own queue admits the Apply, on the
+      // first attempt and every retry, before the routine is read, with the
+      // full Bots gate every answer uses: Bots still on (`requireEnabled`,
+      // which core.bots.get alone doesn't check: with Bots off it still
+      // returns App Advisor), the Bot still there and active. The result
+      // names the revision that admission saw. The routine and the command
+      // (rule W: screened again, retries included) are checked again.
+      // A holder: the admission below sets it inside the write's queue.
       const admitted: { bot: BotRecord | null } = { bot: null };
       const outcome = await requireWakeChecks().write(change, async () => {
         requireEnabled();
@@ -616,73 +731,6 @@ export function createBotProposalService(
       const { bot } = admitted;
       if (bot === null)
         throw new BotProposalError('storage_failed', { outcomeUnknown: true });
-      return {
-        proposalId: record.proposalId,
-        botId: bot.botId,
-        revision: bot.revision,
-      };
-    }
-    if (change.kind === 'browser_profile') {
-      const io = requireBrowserProfiles();
-      const activeBot = async (): Promise<BotRecord> => {
-        requireEnabled();
-        const { bot: current } = await runtime.query(
-          'core.bots.get',
-          { botId: change.botId },
-          { caller },
-        );
-        if (botArchiveLifecycle(current) !== 'active')
-          throw new BotProposalError('unknown_bot');
-        return current;
-      };
-      let bot = await activeBot();
-      const choice = change.browserProfile;
-      let setting: BotBrowserProfileSetting;
-      let made = false;
-      try {
-        if (choice.kind === 'new') {
-          let created: BotNamedBrowserProfile;
-          try {
-            created = await io.host.createNamed(
-              botBrowserProfileCreateOperationId(record.proposalId),
-              choice.displayName,
-            );
-          } catch (error) {
-            if (error instanceof BotBrowserProfileCreateRefusedError)
-              throw new BotProposalError('browser_profile_not_created');
-            throw new BotProposalError('storage_failed', {
-              outcomeUnknown: true,
-            });
-          }
-          made = true;
-          setting = { kind: 'named', profileId: created.profileId };
-          bot = await activeBot();
-        } else {
-          setting = choice;
-        }
-        try {
-          await io.save(change.botId, setting);
-        } catch (error) {
-          if (error instanceof BotBrowserProfileUnknownError)
-            throw error.unreadable
-              ? new BotProposalError('browser_profiles_unavailable')
-              : new BotProposalError(
-                  'unknown_browser_profile',
-                  choice.kind === 'new' ? { browserProfile: 'gone' } : {},
-                );
-          if (error instanceof BotBrowserProfileAgentAccessOffError)
-            throw new BotProposalError('browser_profile_agent_access_off');
-          throw coreFailure(error);
-        }
-      } catch (error) {
-        if (!made) throw error;
-        const failure = coreFailure(error);
-        if (failure.browserProfile === 'gone') throw failure;
-        throw new BotProposalError(failure.reason, {
-          outcomeUnknown: failure.outcomeUnknown,
-          browserProfile: 'made',
-        });
-      }
       return {
         proposalId: record.proposalId,
         botId: bot.botId,
@@ -727,6 +775,8 @@ export function createBotProposalService(
       };
     }
     if (change.kind === 'create') {
+      // CAN-9952: the brief is sent after the accept, never to the registry,
+      // so the create and its key stay what they were without one.
       const { instructions, ...withBrief } = change.draft;
       const draft: Omit<typeof withBrief, 'brief'> & { brief?: string } = {
         ...withBrief,
@@ -769,6 +819,7 @@ export function createBotProposalService(
         : null;
     const baseRevision = acceptBase ?? change.expectedRevision;
     let bot: BotRecord | undefined;
+    /** What the change replaced, once `after` is saved. */
     const undoOf = (
       after: BotRecord,
       pinsBefore: string[] = [],
@@ -830,6 +881,9 @@ export function createBotProposalService(
           { caller, metadata },
         ),
       ));
+      // CAN-10694: the registry drops pins outside the Bot's scope. Undo
+      // records what it kept, and brings back only what this proposal
+      // removed, never a pin the registry dropped.
       const kept = bot.pins.map((pin) => pin.projectId);
       await landed(
         ['pins'],
@@ -852,6 +906,12 @@ export function createBotProposalService(
     };
   }
 
+  /**
+   * Restores what an update replaced (CAN-9953), as the person. Pins go
+   * first: only that write can be refused for a project that is gone, and a
+   * refusal must leave the Bot as it is. Each write's key covers every
+   * parameter, so none meets an earlier attempt's receipt.
+   */
   async function undoUpdate(
     proposalId: string,
     undo: BotUpdateUndo,
@@ -894,12 +954,14 @@ export function createBotProposalService(
         { caller, metadata: meta },
       );
     } catch (error) {
+      // The pins are back already, so this is never "can't be undone".
       if (plan.projectIds !== null)
         throw new BotProposalError('storage_failed');
       throw error;
     }
   }
 
+  /** What a failed undo tells the person; anything unclear is tried again. */
   function undoFailure(error: unknown): BotProposalError {
     if (error instanceof BotInstructionsChangeError)
       return new BotProposalError(
@@ -934,6 +996,13 @@ export function createBotProposalService(
     return record;
   }
 
+  /**
+   * CAN-9960: the one check a card-free change passes to be saved. It hands
+   * `write` over only while the turn is current, with no wait in between.
+   * `plainRoutinesOf` names the Bot that must own no elevated routine until
+   * the write ends. The check never repeats the Always allow decision: the
+   * routines' queue must not wait for this store, whose holder waits for it.
+   */
   async function admitSave<T>(
     write: () => Promise<T>,
     assertTurnCurrent: () => void | Promise<void>,
@@ -957,11 +1026,16 @@ export function createBotProposalService(
       );
       if (held?.saved === true) return held.value;
     } catch (error) {
+      // The write's own failure is passed on; its outcome may be unknown.
       if (handed.over) throw error;
     }
     throw new SaveNotAdmitted();
   }
 
+  /**
+   * Accepts one open proposal inside the store's transaction, so no other
+   * answer, accept or change to the Always allow switch interleaves.
+   */
   async function acceptInTx(
     tx: BotProposalTransaction,
     initial: BotProposalRecord,
@@ -970,6 +1044,8 @@ export function createBotProposalService(
     let record = initial;
     const resumed = record.acceptStartedAt !== null;
     const placement = isBotPlacementChange(record.change);
+    // CAN-9953: Always allow only for a change the rule allows; refused
+    // before anything is written.
     if (
       mode.by === 'person' &&
       mode.alwaysAllow &&
@@ -979,8 +1055,11 @@ export function createBotProposalService(
     if (mode.by === 'standing_choice' && resumed)
       throw new StandingChoiceUnavailable();
     const tell = mode.by === 'person';
+    // Set when only Always allow's rule covers a change it allows because
+    // the Bot owns no elevated routine (CAN-9960).
     let plainRoutinesOf: string | null = null;
     let target: BotRecord | undefined;
+    // A started accept skips admission: it only finishes that attempt.
     if (!resumed) {
       const archived = await dependencies.readChatArchived(record.proposer);
       if (archived === null)
@@ -1007,6 +1086,8 @@ export function createBotProposalService(
         throw error;
       }
       if (mode.by === 'standing_choice') {
+        // CAN-9953: checked again just before the first write, inside the
+        // transaction the Always allow switch is also written in.
         if (!(await mode.covered())) throw new StandingChoiceUnavailable();
         if (record.change.kind === 'instructions')
           plainRoutinesOf = record.change.botId;
@@ -1018,6 +1099,9 @@ export function createBotProposalService(
       };
       await tx.write(replaced(tx.records, record));
     }
+    // CAN-9960: a card-free change is admitted at its first write. Once one
+    // has landed the rest follow, so a Stop never leaves half a change; a
+    // save that lost a race wrote nothing, so its retry is admitted again.
     let landed = false;
     const handOver: HandOver = async (write) => {
       if (mode.by === 'person' || landed) return write();
@@ -1031,6 +1115,7 @@ export function createBotProposalService(
     };
     let result: BotProposalAcceptResult;
     const change: { undo: BotChangeUndo | null } = { undo: null };
+    /** Keeps what the person can take back; without it there is no Undo. */
     const keepUndo = async (): Promise<void> => {
       const { undo } = change;
       if (target === undefined || undo === null) return;
@@ -1052,6 +1137,7 @@ export function createBotProposalService(
         ])
         .catch(() => undefined);
     };
+    /** CAN-9969: the parts that landed so far, in this try or an earlier one. */
     const rest = (): number | undefined =>
       botProposalSavedPart(record)?.rest.length;
     try {
@@ -1071,6 +1157,8 @@ export function createBotProposalService(
             saved: [...new Set([...(record.saved ?? []), ...parts])],
           };
           if (rest() === 0) return;
+          // Kept before the next write, so whatever stops that one, the
+          // record says this one landed.
           await tx.write(replaced(tx.records, record)).catch(() => {
             throw new BotProposalError('storage_failed', {
               outcomeUnknown: true,
@@ -1080,13 +1168,15 @@ export function createBotProposalService(
       );
     } catch (error) {
       if (error instanceof SaveNotAdmitted) {
+        // Nothing was saved: the proposal is as it was before this attempt.
         await tx.write(replaced(tx.records, initial)).catch(() => undefined);
         throw error;
       }
       const savedMore =
         (record.saved?.length ?? 0) > (initial.saved?.length ?? 0);
-      const first = coreFailure(error);
-      let failure = first;
+      let failure = coreFailure(error);
+      // CAN-9969: not a refusal when everything landed, nor when a resumed
+      // accept failed for a reason that says nothing about its first try.
       if (
         (savedMore && rest() === 0) ||
         (resumed && refusalReason(failure) === null)
@@ -1094,12 +1184,10 @@ export function createBotProposalService(
         failure = new BotProposalError('storage_failed', {
           outcomeUnknown: true,
         });
+      // Refused before any write answered: the first try may have landed.
       if (resumed && !failure.outcomeUnknown)
         record = { ...record, saved: record.saved ?? [] };
-      const marked = markBrowserProfile(record, first.browserProfile);
-      const markChanged = marked !== record;
-      record = marked;
-      if (!failure.outcomeUnknown || savedMore || markChanged)
+      if (!failure.outcomeUnknown || savedMore)
         await tx
           .write(
             replaced(
@@ -1110,6 +1198,8 @@ export function createBotProposalService(
             ),
           )
           .catch(() => undefined);
+      // A later try of a name, description or avatar only replays the first
+      // one's receipt, so it replaced nothing.
       if (savedMore || placement) await keepUndo();
       throw failure;
     }
@@ -1125,6 +1215,8 @@ export function createBotProposalService(
       acceptedBy: mode.by,
     };
     const wakesChat = tell && record.change.kind === 'create';
+    // CAN-9952: a new Bot's brief is owed to its Primary chat in the same
+    // write; the follow-up flush sends it before the notice tells the chat.
     const owesBrief =
       wakesChat &&
       record.change.kind === 'create' &&
@@ -1140,8 +1232,12 @@ export function createBotProposalService(
           : answered,
       ),
     );
+    // CAN-9953: a change nobody was asked about can be undone from its line.
+    // The change stays applied, without Undo, if this write fails (the store
+    // logs it).
     if (mode.by === 'standing_choice') await keepUndo();
     else if (initial.saved !== undefined)
+      // The person applied all of it, so its saved part has no Undo left.
       await tx
         .writeUndoEntries(
           tx.undoEntries.filter(
@@ -1149,6 +1245,10 @@ export function createBotProposalService(
           ),
         )
         .catch(() => undefined);
+    // CAN-9953: the person's Always allow on an offered card turns the
+    // switch on once its change applied. The change stays applied if that
+    // write fails (the store logs it); the switch stays off, so the next
+    // change asks again.
     if (mode.by === 'person' && mode.alwaysAllow && !tx.alwaysAllow)
       await tx.setAlwaysAllow(true, 'card').catch(() => undefined);
     return result;
@@ -1188,6 +1288,7 @@ export function createBotProposalService(
               `${proposer.projectId}\0${proposer.worktreeId}\0${proposer.chatId}\0${requestKey}`,
             );
       return dependencies.store.run(async (tx) => {
+        /** CAN-9969: what its record says was saved, for the agent's result. */
         const savedPartOf = (
           proposalId: string,
         ): Pick<BotProposalProposeResult, 'savedPart'> => {
@@ -1274,12 +1375,18 @@ export function createBotProposalService(
           result: null,
         };
         await tx.write([...tx.records, record]);
+        // CAN-9953: a change the person chose not to be asked about applies
+        // now, through the same accept and admission as their Apply; anything
+        // that stops it leaves the card for them.
         const covered = async (): Promise<boolean> =>
           tx.alwaysAllow &&
           botProposalChangeDecision(await governedChange(stored), {
             alwaysAllow: tx.alwaysAllow,
             unattended: await unattended(proposer),
           }) === 'apply';
+        // Nothing was saved, so the card waits for the person. A stopped
+        // turn (CAN-9960) leaves no card either, unless it can't be removed:
+        // then the chat hears of it, so the person can still answer it.
         let checkedSinceCovered = false;
         const assertTurnCurrentForAccept = (): void | Promise<void> => {
           checkedSinceCovered = true;
@@ -1295,7 +1402,17 @@ export function createBotProposalService(
           ) {
             try {
               await assertTurnCurrent();
-            } catch {}
+            } catch (error) {
+              if (
+                !(
+                  error instanceof BotProposalError &&
+                  error.reason === 'turn_stopped'
+                )
+              ) {
+                // Non-stop admission errors (e.g. advisor_access_disabled)
+                // keep the recorded card open for the person.
+              }
+            }
           }
           if (!stopped()) return card;
           try {
@@ -1376,6 +1493,8 @@ export function createBotProposalService(
         const earlier = tx.records.find(
           (candidate) => candidate.proposalId === proposalId,
         );
+        // Closed already (a retry after a lost reply, or Apply): the view
+        // names its Bot.
         if (earlier?.change.kind === 'create' && earlier.state === 'accepted')
           return;
         const record = requireOpen(tx.records, proposalId);
@@ -1383,6 +1502,8 @@ export function createBotProposalService(
           throw new BotProposalError('invalid_input');
         if (record.acceptStartedAt !== null)
           throw new BotProposalError('accept_in_progress');
+        // The one Bot of this proposal is what the registry saved under its
+        // key (R-B6b), never what a caller remembers.
         const botId =
           (await dependencies.botCreatedForSetUp?.(proposalId)) ?? null;
         if (botId === null) throw new BotProposalError('unknown_bot');
@@ -1409,6 +1530,7 @@ export function createBotProposalService(
 
     async undo(proposalId) {
       requireEnabled();
+      // Serialized with every accept, so none interleaves with its writes.
       await dependencies.store.run(async (tx) => {
         const record = tx.records.find(
           (candidate) => candidate.proposalId === proposalId,
@@ -1427,16 +1549,19 @@ export function createBotProposalService(
           throw new BotProposalError('undo_changed');
         try {
           const bots = await dependencies.readVisibleBots();
+          // Bots turned off during the read hide every Bot.
           requireEnabled();
           const bot = bots.find(
             (candidate) =>
               candidate.botId === entry.botId &&
               candidate.createdAt === entry.botCreatedAt,
           );
+          // There is always a default Bot, so an empty list is a failed read.
           if (bot === undefined)
             throw new BotProposalError(
               bots.length === 0 ? 'storage_failed' : 'undo_gone',
             );
+          // An archived Bot's home isn't written.
           if (
             entry.undo.kind === 'instructions' &&
             botArchiveLifecycle(bot) !== 'active'
@@ -1453,6 +1578,8 @@ export function createBotProposalService(
         } catch (error) {
           throw undoFailure(error);
         }
+        // If this write fails the next Undo finds everything restored and
+        // only marks it.
         await tx.writeUndoEntries(
           tx.undoEntries.map((candidate) =>
             candidate.proposalId === proposalId
@@ -1504,6 +1631,7 @@ export function createBotProposalService(
   };
 }
 
+/** Sets the switch; one already set that way is not written again. */
 export function writeBotAlwaysAllow(
   store: BotProposalStore,
   enabled: boolean,
@@ -1519,6 +1647,15 @@ export function newBotProposalId(): string {
   return `bot_proposal_${randomUUID()}`;
 }
 
+export function newBotProposalNoticeId(): string {
+  return `bot-proposal-notice-${randomUUID()}`;
+}
+
+/**
+ * Runs the person's answer and returns its failure as the card shows it;
+ * null when it went through or the proposal's own view says why it didn't.
+ * The daemon and Electron's fallback both answer through this.
+ */
 export async function runBotProposalAnswer(
   service: Pick<BotProposalService, 'accept' | 'decline' | 'setUp' | 'undo'>,
   params: Exclude<BotProposalAnswerParams, { answer: 'set_always_allow' }>,
@@ -1553,9 +1690,10 @@ export async function runBotProposalAnswer(
         return 'unavailable';
       case 'storage_failed':
       case 'chat_state_unavailable':
-      case 'browser_profiles_unavailable':
         return 'try_again';
       case 'invalid_input':
+        // The rule no longer allows the change, so nothing was saved and the
+        // card read again offers only Apply.
         return params.answer === 'accept' && params.alwaysAllow === true
           ? 'try_again'
           : null;

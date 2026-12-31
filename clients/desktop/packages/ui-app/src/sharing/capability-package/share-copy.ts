@@ -1,13 +1,32 @@
 import { CUSTOMIZE_LABEL } from '@canopy/protocol/ui-labels';
 
+/**
+ * Copy the share dialog uses to disclose what leaves the machine and who can
+ * then read it. One module for every resource, parameterized by the noun.
+ */
+
+/**
+ * Where a team or organization share shows up for the people it is shared
+ * with. Skills, pipelines, automations, agents, collections, plugins and
+ * project templates all land in Customize. The `'marketplace'` value is the
+ * stable internal identifier.
+ */
 export type ShareLanding = 'marketplace';
 
 export interface ShareAudienceHelperOptions {
+  /** The share carries dependency files (Public only). */
   readonly includesDependencies?: boolean;
+  /** Where a team or organization share lands (Team and Organization only). */
   readonly landing?: ShareLanding;
+  /** The picked team or organization, named once it is known. */
   readonly targetName?: string;
 }
 
+/**
+ * Helper under the audience selector: who can see the share and where it
+ * appears for them. One sentence per audience, so every share dialog answers
+ * the same question in the same words.
+ */
 export function shareAudienceHelper(
   noun: string,
   audience: 'public',
@@ -39,6 +58,11 @@ export function shareAudienceHelper(
     : `Everyone in the organization can find this ${noun} in ${CUSTOMIZE_LABEL}.`;
 }
 
+/**
+ * The General access line for a resource that lands in Customize (CAN-8228):
+ * where each audience finds it, in the panel's one-line style. Who can open
+ * the link is the footer's status line.
+ */
 export function shareLandingDescription(
   noun: string,
   access:
@@ -57,6 +81,11 @@ export function shareLandingDescription(
     : `Everyone in the organization can find this ${noun} in ${CUSTOMIZE_LABEL}`;
 }
 
+/**
+ * Result when the cloud copy landed but its public link did not. Nobody else
+ * can see the resource yet, so the sentence says so without naming a
+ * "private" audience the author never picked.
+ */
 export function publicShareDegradedLabel(noun: string): string {
   return `The public link could not be created. Only you can see this ${noun} until you retry.`;
 }

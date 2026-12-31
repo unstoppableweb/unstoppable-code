@@ -33,6 +33,7 @@ function targetName(target: W5RecordRecoveryTarget): string {
   }
 }
 
+/** Live refusals fill the gap in recovery.get's immutable launch-time report. */
 export function createW5RecoveryObservations(): W5RecoveryObservations {
   const observed = new Map<
     number,
@@ -55,6 +56,7 @@ export function createW5RecoveryObservations(): W5RecoveryObservations {
     targets: readonly W5RecordRecoveryTarget[],
   ): void => {
     const previous = observed.get(commitId);
+    // Commit IDs never repeat; late replies cannot undo proven completion.
     if (isCompleted(commitId)) return;
     if (
       targets.some(
@@ -84,6 +86,7 @@ export function createW5RecoveryObservations(): W5RecoveryObservations {
     }
   };
   const complete = (id: number): void => {
+    // Healthy traffic must not evict proof for previously displayed blockers.
     if (observed.delete(id)) remember(resolved, id);
     remember(completed, id);
   };
@@ -120,6 +123,7 @@ export function createW5RecoveryObservations(): W5RecoveryObservations {
         return;
       complete(result.commitId);
       if (result.status !== 'applied') return;
+      // Only a newer applied write proves an older fence ended; replay writes nothing.
       const written = new Set(call.recoveryTargets?.map(targetKey));
       for (const target of written) {
         appliedByTarget.set(
@@ -152,6 +156,8 @@ export function createW5RecoveryObservations(): W5RecoveryObservations {
       note(details.commitId, target.success ? [target.data] : []);
     },
     entries: () => [...observed.values()].map(({ entry }) => ({ ...entry })),
+    // Every observation is a recovery-required or unapplied commit, which launch
+    // recovery applies or cold recovery retries.
     hasRecoverableCommit: (commitIds): boolean =>
       [...observed.keys(), ...commitIds].some(
         (id) => validId(id) && !isCompleted(id),

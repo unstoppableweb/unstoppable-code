@@ -5,6 +5,8 @@ import type {
 } from '@canopy/execution-engine/types/pipeline';
 import { getToastType } from './get-toast-type';
 
+/** Typed pause reasons that need the user: input, sign-in or credentials,
+ * a usage limit, or an action holding the run until someone resumes it. */
 const ATTENTION_PAUSE_REASONS: ReadonlySet<PipelineStatusReasonKind> =
   new Set<PipelineStatusReasonKind>([
     'provider_sign_in',
@@ -14,6 +16,12 @@ const ATTENTION_PAUSE_REASONS: ReadonlySet<PipelineStatusReasonKind> =
     'provider_usage_limit',
   ]);
 
+/**
+ * The typed meaning of a root run's toast for per-space notification choices
+ * (CAN-3615). Failures are failures; a pause is attention only when a typed
+ * reason or input request says the user is needed (an app shutdown or a
+ * transient provider outage is routine); completion is routine.
+ */
 export function getPipelineNotificationClass(
   event: ExecutionEvent,
 ): SpaceNotificationClass | null {
@@ -21,6 +29,8 @@ export function getPipelineNotificationClass(
   if (toastType === null) return null;
   if (toastType === 'error') return 'failure';
   if (toastType === 'success') return 'routine';
+  // An event state that skipped load-time migration can lack these fields, so
+  // read them the way the main-process projections do.
   const needsUser =
     (event.state.status_reasons ?? []).some((reason) =>
       ATTENTION_PAUSE_REASONS.has(reason.kind),

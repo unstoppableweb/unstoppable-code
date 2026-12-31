@@ -7,6 +7,12 @@ import {
 import type { InstallReceipt } from '@canopy/protocol/install-receipt';
 import { SkillRemoveAdmissionChangedError } from './skill-remove-admissions';
 
+/*
+ * CAN-9911 (S2b/S3a-1a): Shared wire-protocol helpers for Electron main's skill
+ * host responder: refusal classification, proxy-safe descriptor-only receipt
+ * narrowing and wire-safe uninstall projection, strict snapshot tuple
+ * validation, and `SkillHostReplySchema` reply parsing.
+ */
 export type SkillHostRefusalReason = Extract<
   SkillHostReply,
   { ok: false }
@@ -133,6 +139,7 @@ function cloneRec<V extends string>(
   );
 }
 
+/** Wire-safe projection: picks receipt fields, drops display/extra keys, clones nested data. */
 export function narrowSkillReceipt(receipt: unknown): WireUninstallReceipt {
   if (
     !isPlainObject(receipt) ||
@@ -163,12 +170,14 @@ export function narrowSkillReceipt(receipt: unknown): WireUninstallReceipt {
   };
 }
 
+/** Trusted responder callers only; parentId/requestId come from the daemon stream. */
 export function parseWireReply(reply: SkillHostReply): SkillHostReply {
   const checked = SkillHostReplySchema.safeParse(reply);
   if (!checked.success) throw new ResponderRefusedError('invalid');
   return checked.data;
 }
 
+/** Projects a stored skill receipt onto wire-safe removal fields and validates it. */
 export function projectUninstallReceipt(
   receipt: InstallReceipt,
   localId: string,

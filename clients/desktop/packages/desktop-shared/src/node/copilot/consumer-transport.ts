@@ -1,18 +1,10 @@
-import { AsyncResource } from 'node:async_hooks';
+import type { CopilotHandoffPhase } from '@canopy/protocol/copilot-handoff';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import {
-  CopilotLaunchProjectionSchema,
-  CopilotPolicyProjectionSchema,
-  type CopilotLaunchProjection,
-  type CopilotPolicyProjection,
-  type CoreAgentCopilotRecipientFrameItem,
-} from '@canopy/protocol/canopy-core';
 import {
   COPILOT_RECIPIENT_LIMITS,
   CopilotLocalFrameSchema,
   CopilotToolReplyResultSchema,
-  type CopilotAssistantPatch,
   type CopilotCallbackRequest,
   type CopilotCallbackReply,
   type CopilotRecipientAudience,
@@ -25,15 +17,7 @@ import {
 } from '@canopy/protocol/copilot-recipient';
 import type { CopilotProcessOwner } from '@canopy/copilot-recipient/runtime';
 import type { CopilotTurnRequest } from '@canopy/copilot-recipient/turn-driver';
-import { CUT_MARK, cutText } from '@canopy/copilot-recipient/shortened-text';
 import { redactCopilotTextParts } from '@canopy/copilot-recipient/text-redaction';
-import {
-  COPILOT_WIRE_TEXT,
-  copilotPromptParts,
-  copilotWireId,
-  fitsCopilotWireText,
-  splitCopilotWireText,
-} from '@canopy/copilot-recipient/wire-bounds';
 import type { CopilotRecipientHandle } from './recipient-handle';
 import { copilotModelsFromSdk } from '@canopy/execution-engine/lib/copilot-models';
 
@@ -51,6 +35,7 @@ export interface CopilotConsumerLaunchOptions {
   environment?: Record<string, string>;
 }
 export interface CopilotConsumerPort {
+  /** Trusted projection retains paths, secretValues and timeoutMs; only its opaque key travels. */
   projectPolicy(
     request: CopilotTurnRequest | undefined,
     launch?: CopilotConsumerLaunchOptions,
@@ -67,6 +52,7 @@ export interface CopilotConsumerPort {
 type Refused = Extract<CopilotRecipientOutcome, { kind: 'refused' }>;
 class CopilotConsumerUnavailableError extends Error {
   readonly code = 'unavailable';
+  /** The recipient's closed refusal, when one was received; never its message. */
   readonly reason?: CopilotRecipientRefusal;
   readonly errorType?: CopilotSdkErrorType;
   constructor(refusal?: Refused) {
@@ -80,86 +66,6 @@ class CopilotConsumerUnavailableError extends Error {
 }
 const failed = (refusal?: Refused): CopilotConsumerUnavailableError =>
   new CopilotConsumerUnavailableError(refusal);
-
-type CopilotNoticeName = Extract<
-  CopilotCallbackRequest,
-  { kind: 'notice' }
->['name'];
-export interface CopilotTurnFailure {
-  readonly stage:
-    | Exclude<CopilotCallbackRequest['kind'], 'notice'>
-    | `notice:${CopilotNoticeName}`
-    | 'frame'
-    | 'renew'
-    | 'run';
-  readonly name: string;
-  readonly code?: string;
-}
-
-const ERROR_NAME = /^(?:[A-Z][A-Za-z0-9]{0,63})?(?:Error|Exception|Failure)$/;
-const ERROR_CODE =
-  /^(?:-?\d{1,5}|E[A-Z0-9]{1,20}|ERR_[A-Z0-9_]{1,60}|[A-Z]{1,20}(?:_[A-Z]{1,20}){0,5}|[a-z]{1,20}(?:[A-Z][a-z]{1,20}){0,5}(?:[_.-][a-z]{1,20}(?:[A-Z][a-z]{1,20}){0,5}){0,7})$/;
-
-const field = (value: unknown, key: string): unknown =>
-  typeof value === 'object' && value !== null
-    ? Reflect.get(value, key)
-    : undefined;
-
-function describeTurnError(
-  error: unknown,
-  secrets: readonly string[],
-): Pick<CopilotTurnFailure, 'name' | 'code'> {
-  const listed = (value: unknown, shape: RegExp): string => {
-    const text = typeof value === 'number' ? String(value) : value;
-    return typeof text === 'string' &&
-      shape.test(text) &&
-      !secrets.some((secret) => secret.length > 0 && text.includes(secret))
-      ? text
-      : 'other';
-  };
-  if (typeof error !== 'object' || error === null) return { name: 'other' };
-  try {
-    const payload = field(error, 'payload');
-    const code =
-      field(error, 'code') ??
-      field(payload, 'code') ??
-      field(payload, 'kind') ??
-      field(error, 'reason');
-    return {
-      name: listed(field(error, 'name'), ERROR_NAME),
-      ...(code === undefined ? {} : { code: listed(code, ERROR_CODE) }),
-    };
-  } catch {
-    return { name: 'unreadable' };
-  }
-}
-
-function collectAnswer(
-  answers: Map<string, string>,
-  { messageId, patches }: CopilotAssistantPatch,
-): void {
-  for (const patch of patches) {
-    const prior = answers.get(messageId);
-    if ('appendText' in patch) {
-      if (prior !== undefined) answers.set(messageId, prior + patch.appendText);
-    } else if (patch.block.type === 'text')
-      answers.set(messageId, patch.block.text);
-  }
-}
-
-function wholeAnswer(
-  text: string,
-  answers: ReadonlyMap<string, string>,
-): string {
-  const whole = Array.from(answers.values()).join('');
-  return text && whole.startsWith(text) ? whole : text;
-}
-
-function boundedToolResult(text: string): string {
-  return fitsCopilotWireText(text)
-    ? text
-    : `${splitCopilotWireText(text)[0]}${CUT_MARK}\n[Shortened: this result has ${text.length} characters. Ask for a smaller part.]`;
-}
 
 export type CopilotVaultRenewalCase =
   | 'slow-open'
@@ -177,6 +83,7 @@ export interface CopilotVaultFieldCoverage {
   accepts?(value: unknown): boolean;
 }
 
+/** Adding a legacy field requires a disposition and paired golden evidence. */
 export const COPILOT_VAULT_TURN_FIELDS = {
   workingDirectory: { importAdmission: 'published', disposition: 'parity' },
   configDirectory: { importAdmission: 'published', disposition: 'parity' },
@@ -220,8 +127,14 @@ export const COPILOT_VAULT_TURN_FIELDS = {
 export function copilotVaultFieldsCovered(
   input: object,
   fields: Readonly<Record<string, CopilotVaultFieldCoverage>>,
+  importPhase: CopilotHandoffPhase = 'published',
 ): boolean {
   if (typeof input !== 'object' || input === null) return false;
+  if (
+    importPhase !== 'published' &&
+    Object.values(fields).some((row) => row.importAdmission)
+  )
+    return false;
   const prototype: unknown = Object.getPrototypeOf(input);
   if (prototype !== null && prototype !== Object.prototype) return false;
   return Reflect.ownKeys(input).every((key) => {
@@ -231,8 +144,11 @@ export function copilotVaultFieldsCovered(
     )
       return false;
     const descriptor = Object.getOwnPropertyDescriptor(input, key);
+    // Validate before callers spread: accessors and hidden/inherited fields can be lost or change.
     if (!descriptor?.enumerable || !('value' in descriptor)) return false;
     const row = fields[key];
+    if (row?.importAdmission && row.importAdmission !== importPhase)
+      return false;
     const value: unknown = descriptor.value;
     return (
       value === undefined ||
@@ -252,6 +168,7 @@ const serverStatus = z.enum([
   'not_configured',
 ]);
 
+/** Function callbacks never cross the channel; only one correlated reply can satisfy each ask. */
 export function createCopilotConsumerHandle(options: {
   port: CopilotConsumerPort;
   account: CopilotRecipientHandle['account'];
@@ -260,7 +177,6 @@ export function createCopilotConsumerHandle(options: {
   purpose?: 'session' | 'models' | 'quota';
   launch?: CopilotConsumerLaunchOptions;
   current(): boolean;
-  reportTurnFailure(failure: CopilotTurnFailure): void;
 }): CopilotRecipientHandle {
   let closed = false;
   let turnUsed = false;
@@ -292,13 +208,10 @@ export function createCopilotConsumerHandle(options: {
     const audience: CopilotRecipientAudience = request?.sessionId
       ? {
           kind: 'resume',
-          operationId: copilotWireId(request.turnId),
+          operationId: request.turnId,
           sessionId: request.sessionId,
         }
-      : {
-          kind: 'create',
-          operationId: copilotWireId(request?.turnId ?? randomUUID()),
-        };
+      : { kind: 'create', operationId: request?.turnId ?? randomUUID() };
     let policyKey: string | undefined;
     let channel: CopilotConsumerChannel | undefined;
     let envelope: Omit<CopilotRecipientCommand, 'kind'> | undefined;
@@ -317,8 +230,6 @@ export function createCopilotConsumerHandle(options: {
     let renewalTimer: ReturnType<typeof setTimeout> | undefined;
     let sessionId = request?.sessionId;
     let recovered = false;
-    const answers = new Map<string, string>();
-    let promptParts: readonly string[] = [];
     let refusal: Refused | undefined;
     let open = true;
     const acquisitionSignal = AbortSignal.any([
@@ -332,17 +243,6 @@ export function createCopilotConsumerHandle(options: {
       clearTimeout(renewalTimer);
       cancelAcquisition();
       channel?.disconnect();
-    };
-    const report = (
-      stage: CopilotTurnFailure['stage'],
-      error: unknown,
-    ): void => {
-      if (!request || !open || acquisitionSignal.aborted || !options.current())
-        return;
-      options.reportTurnFailure({
-        stage,
-        ...describeTurnError(error, request.secretValues ?? []),
-      });
     };
     const check = (): void => {
       admit();
@@ -364,6 +264,7 @@ export function createCopilotConsumerHandle(options: {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const boundAcknowledgement = (): void => {
         timer = setTimeout(() => {
+          // Only a known ancillary reply may lose to a received completion.
           if (command.kind === 'run' || !completionReceived) cancel();
         }, COPILOT_RECIPIENT_LIMITS.callbackMs);
         timer.unref();
@@ -372,6 +273,7 @@ export function createCopilotConsumerHandle(options: {
         pending.set(id, {
           kind: command.kind,
           resolve(outcome): void {
+            // The completion frame is not yet an acknowledged delivery.
             if (command.kind === 'run') boundAcknowledgement();
             resolve(outcome);
           },
@@ -408,12 +310,10 @@ export function createCopilotConsumerHandle(options: {
       await send({ ...envelope, kind: 'renew' });
       if (runResponseReceived || !open) return;
       check();
+      // Schedule from local send, never compare monotonic clocks across hosts.
       renewalTimer = setTimeout(
         () => {
-          void renew().catch((error: unknown) => {
-            report('renew', error);
-            cancel();
-          });
+          void renew().catch(cancel);
         },
         Math.max(
           0,
@@ -444,41 +344,31 @@ export function createCopilotConsumerHandle(options: {
               timestamp: new Date(),
             });
             check();
-            const modified =
-              decision.decision === 'allow' &&
-              decision.modifiedArgs !== undefined
-                ? JSON.stringify(decision.modifiedArgs)
-                : undefined;
-            if (modified !== undefined && !fitsCopilotWireText(modified))
-              return {
-                kind: 'approval',
-                allow: false,
-                message: 'The approved tool input is too large. Split it up.',
-              };
             return {
               kind: 'approval',
               allow: decision.decision === 'allow',
               ...(decision.message === undefined
                 ? {}
                 : {
-                    message: cutText(
-                      redactCopilotTextParts(
-                        [decision.message],
-                        [
-                          ...(request.secretValues ?? []),
-                          request.workingDirectory,
-                          request.configDirectory,
-                        ],
-                      )[0],
-                      COPILOT_WIRE_TEXT,
-                    ),
+                    message: redactCopilotTextParts(
+                      [decision.message],
+                      [
+                        ...(request.secretValues ?? []),
+                        request.workingDirectory,
+                        request.configDirectory,
+                      ],
+                    )[0],
                   }),
-              ...(modified === undefined
-                ? {}
-                : { modifiedArgumentsJson: modified }),
+              ...(decision.decision === 'allow' &&
+              decision.modifiedArgs !== undefined
+                ? {
+                    modifiedArgumentsJson: JSON.stringify(
+                      decision.modifiedArgs,
+                    ),
+                  }
+                : {}),
             };
-          } catch (error) {
-            report('approval', error);
+          } catch {
             return { kind: 'approval', allow: false };
           }
         }
@@ -490,45 +380,22 @@ export function createCopilotConsumerHandle(options: {
           );
           const handler = tool?.handler;
           if (!handler || !sessionId) throw failed();
-          try {
-            const args: unknown = JSON.parse(ask.argumentsJson);
-            const result: unknown = await handler(args, {
-              sessionId,
-              toolCallId: ask.toolCallId,
-              toolName: ask.toolName,
-              arguments: args,
-              signal,
-            });
-            check();
-            if (typeof result === 'string')
-              return { kind: 'tool', result: boundedToolResult(result) };
-            const text = field(result, 'textResultForLlm');
-            return {
-              kind: 'tool',
-              result: '',
-              structured: CopilotToolReplyResultSchema.parse(
-                typeof result === 'object' && typeof text === 'string'
-                  ? { ...result, textResultForLlm: boundedToolResult(text) }
-                  : result,
-              ),
-            };
-          } catch (error) {
-            check();
-            report('tool', error);
-            return {
-              kind: 'tool',
-              result: '',
-              structured: {
-                textResultForLlm: boundedToolResult(
-                  redactCopilotTextParts(
-                    [error instanceof Error ? error.message : 'Tool failed.'],
-                    request.secretValues ?? [],
-                  )[0],
-                ),
-                resultType: 'failure',
-              },
-            };
-          }
+          const args: unknown = JSON.parse(ask.argumentsJson);
+          const result: unknown = await handler(args, {
+            sessionId,
+            toolCallId: ask.toolCallId,
+            toolName: ask.toolName,
+            arguments: args,
+            signal,
+          });
+          check();
+          return typeof result === 'string'
+            ? { kind: 'tool', result }
+            : {
+                kind: 'tool',
+                result: '',
+                structured: CopilotToolReplyResultSchema.parse(result),
+              };
         }
         case 'input': {
           if (!request.onUserInputRequest || !sessionId) throw failed();
@@ -541,26 +408,14 @@ export function createCopilotConsumerHandle(options: {
             { sessionId },
           );
           check();
-          return {
-            kind: 'input',
-            ...answer,
-            answer: boundedToolResult(answer.answer),
-          };
+          return { kind: 'input', ...answer };
         }
-        case 'history': {
-          const part = ask.part ?? 0;
-          if (part === 0)
-            promptParts = copilotPromptParts(
-              (await request.preparePrompt?.(ask.sessionId)) ?? request.prompt,
-            );
-          const prompt = promptParts[part];
-          if (prompt === undefined) throw failed();
+        case 'history':
           return {
             kind: 'history',
-            prompt,
-            ...(part + 1 < promptParts.length && { more: true as const }),
+            prompt:
+              (await request.preparePrompt?.(ask.sessionId)) ?? request.prompt,
           };
-        }
         case 'observation':
           request.onEvent?.(ask.event);
           return { kind: 'observation', accepted: true };
@@ -597,6 +452,8 @@ export function createCopilotConsumerHandle(options: {
           return { kind: 'notice', accepted: true };
       }
     }
+    // The fresh-create retry runs after the finally below, so this attempt's
+    // channel, renewal and policy projection are torn down before it starts.
     let retry: CopilotTurnRequest | undefined;
     try {
       if (request || options.launch)
@@ -609,7 +466,7 @@ export function createCopilotConsumerHandle(options: {
         purpose,
         audience,
         policyKey,
-        AsyncResource.bind(async (encoded: string): Promise<void> => {
+        async (encoded) => {
           try {
             if (
               Buffer.byteLength(encoded, 'utf8') >
@@ -622,6 +479,7 @@ export function createCopilotConsumerHandle(options: {
                 if (!open) return;
                 check();
                 const waiting = pending.get(frame.requestId);
+                // Completion can outrun a pending acknowledgement, not admit a replay.
                 if (
                   !waiting ||
                   waiting.kind === 'run' ||
@@ -661,11 +519,11 @@ export function createCopilotConsumerHandle(options: {
               throw failed();
             if (message.kind === 'event') {
               if (!request || message.event.kind !== 'patch') throw failed();
-              collectAnswer(answers, message.event.patch);
               await request.emit(message.event.patch);
               check();
               return;
             }
+            // The writer must acknowledge before a reply's own acknowledged write can run.
             void Promise.resolve()
               .then(async () => {
                 const reply = await callback(message.request);
@@ -679,21 +537,14 @@ export function createCopilotConsumerHandle(options: {
                   reply,
                 });
               })
-              .catch((error: unknown) => {
-                if (completionReceived) return;
-                const { request: ask } = message;
-                report(
-                  ask.kind === 'notice' ? `notice:${ask.name}` : ask.kind,
-                  error,
-                );
-                cancel();
+              .catch(() => {
+                if (!completionReceived) cancel();
               });
           } catch (error) {
-            report('frame', error);
             cancel();
             throw error;
           }
-        }),
+        },
         acquisitionSignal,
       );
       const acquired = opening.then((candidate) => {
@@ -726,7 +577,7 @@ export function createCopilotConsumerHandle(options: {
         ...(request
           ? {
               turn: {
-                prompt: request.prompt.slice(0, COPILOT_WIRE_TEXT),
+                prompt: request.prompt,
                 model: request.model,
                 reasoningEffort: request.reasoningEffort,
                 recoverMissingSession: !!request.onSessionUnavailable,
@@ -739,13 +590,9 @@ export function createCopilotConsumerHandle(options: {
       check();
       if (outcome.kind !== 'completed' || outcome.result.kind !== purpose)
         throw failed();
-      return outcome.result.kind === 'turn'
-        ? {
-            ...outcome.result,
-            text: wholeAnswer(outcome.result.text, answers),
-          }
-        : outcome.result;
-    } catch (error) {
+      return outcome.result;
+    } catch {
+      // Missing resume is notified to its owner, then retried only under a fresh create audience.
       if (
         recovered &&
         request?.onSessionUnavailable &&
@@ -760,10 +607,6 @@ export function createCopilotConsumerHandle(options: {
       } else {
         signal.throwIfAborted();
         options.signal.throwIfAborted();
-        report(
-          'run',
-          refusal ? { name: failed().name, code: refusal.reason } : error,
-        );
         throw failed(refusal);
       }
     } finally {
@@ -837,175 +680,4 @@ export function createCopilotConsumerHandle(options: {
     },
   };
   return Object.freeze(handle);
-}
-
-const PROJECTED_TOOL_FIELDS = new Set([
-  'name',
-  'description',
-  'parameters',
-  'handler',
-  'overridesBuiltInTool',
-  'skipPermission',
-  'defer',
-]);
-
-function plainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value))
-    return false;
-  const prototype: unknown = Object.getPrototypeOf(value);
-  return prototype === null || prototype === Object.prototype;
-}
-
-function jsonCopy(value: unknown): unknown {
-  const text = JSON.stringify(value);
-  return text === undefined ? undefined : JSON.parse(text);
-}
-
-export function copilotPolicyProjection(
-  request: CopilotTurnRequest | undefined,
-  launch: CopilotConsumerLaunchOptions,
-): {
-  readonly policy?: CopilotPolicyProjection;
-  readonly launch: CopilotLaunchProjection;
-} {
-  const projectedLaunch = CopilotLaunchProjectionSchema.parse({
-    owner: { kind: launch.owner.kind, id: launch.owner.id },
-    ...(launch.cwd === undefined ? {} : { cwd: launch.cwd }),
-    ...(launch.workspaceId === undefined
-      ? {}
-      : { workspaceId: launch.workspaceId }),
-    ...(launch.executionKind === undefined
-      ? {}
-      : { executionKind: launch.executionKind }),
-    ...(launch.restrictedEnvironment === undefined
-      ? {}
-      : { restrictedEnvironment: launch.restrictedEnvironment }),
-    ...(launch.environment === undefined
-      ? {}
-      : { environment: { ...launch.environment } }),
-  });
-  if (!request) return { launch: projectedLaunch };
-  const tools = request.tools?.map((tool) => {
-    if (
-      !plainRecord(tool) ||
-      Object.keys(tool).some((key) => !PROJECTED_TOOL_FIELDS.has(key)) ||
-      (tool.parameters !== undefined && !plainRecord(tool.parameters))
-    )
-      throw failed();
-    return {
-      name: tool.name,
-      ...(tool.description === undefined
-        ? {}
-        : { description: tool.description }),
-      ...(tool.parameters === undefined
-        ? {}
-        : { parameters: jsonCopy(tool.parameters) }),
-      ...(tool.overridesBuiltInTool === undefined
-        ? {}
-        : { overridesBuiltInTool: tool.overridesBuiltInTool }),
-      ...(tool.skipPermission === undefined
-        ? {}
-        : { skipPermission: tool.skipPermission }),
-      ...(tool.defer === undefined ? {} : { defer: tool.defer }),
-    };
-  });
-  const policy = CopilotPolicyProjectionSchema.parse({
-    workingDirectory: request.workingDirectory,
-    configDirectory: request.configDirectory,
-    ...(request.systemPrompt === undefined
-      ? {}
-      : { systemPrompt: request.systemPrompt }),
-    ...(request.mcpServers === undefined
-      ? {}
-      : { mcpServers: jsonCopy(request.mcpServers) }),
-    ...(request.skillDirectories === undefined
-      ? {}
-      : { skillDirectories: [...request.skillDirectories] }),
-    ...(request.secretValues === undefined
-      ? {}
-      : {
-          secretValues: request.secretValues.filter(
-            (value) => value.length > 0,
-          ),
-        }),
-    ...(request.timeoutMs === undefined
-      ? {}
-      : { timeoutMs: request.timeoutMs }),
-    ...(tools === undefined ? {} : { tools }),
-  });
-  return { policy, launch: projectedLaunch };
-}
-
-export interface CopilotFrameChannelSink {
-  write(encoded: string): Promise<void>;
-  received(token: string, ok: boolean): void;
-  closed(): void;
-}
-
-export interface CopilotFrameDemux {
-  register(channelId: string, sink: CopilotFrameChannelSink): void;
-  unregister(channelId: string): void;
-  dispatch(item: CoreAgentCopilotRecipientFrameItem): void;
-  closeAll(): void;
-}
-
-export function createCopilotFrameDemux(options: {
-  ack(channelId: string, seq: number, ok: boolean): Promise<void>;
-}): CopilotFrameDemux {
-  const channels = new Map<
-    string,
-    { sink: CopilotFrameChannelSink; tail: Promise<void>; open: boolean }
-  >();
-  const ack = (channelId: string, seq: number, ok: boolean): Promise<void> =>
-    options.ack(channelId, seq, ok).catch(() => undefined);
-  function close(channelId: string): void {
-    const channel = channels.get(channelId);
-    if (!channel) return;
-    channels.delete(channelId);
-    channel.open = false;
-    channel.sink.closed();
-  }
-  return {
-    register(channelId, sink) {
-      if (channels.has(channelId)) throw failed();
-      channels.set(channelId, { sink, tail: Promise.resolve(), open: true });
-    },
-    unregister: close,
-    dispatch(item) {
-      const channel = channels.get(item.channelId);
-      if (!channel) {
-        if (item.kind === 'frame') void ack(item.channelId, item.seq, false);
-        return;
-      }
-      channel.tail = channel.tail.then(async (): Promise<void> => {
-        if (item.kind === 'closed') {
-          close(item.channelId);
-          return;
-        }
-        if (item.kind === 'received') {
-          if (channel.open) channel.sink.received(item.token, item.ok);
-          return;
-        }
-        let ok = false;
-        if (channel.open) {
-          const bytes = Buffer.from(item.encoded, 'base64');
-          try {
-            if (bytes.byteLength <= COPILOT_RECIPIENT_LIMITS.frameBytes) {
-              await channel.sink.write(bytes.toString('utf8'));
-              ok = true;
-            }
-          } catch {
-            ok = false;
-          } finally {
-            bytes.fill(0);
-          }
-        }
-        await ack(item.channelId, item.seq, ok);
-        if (!ok) close(item.channelId);
-      });
-    },
-    closeAll() {
-      for (const channelId of [...channels.keys()]) close(channelId);
-    },
-  };
 }

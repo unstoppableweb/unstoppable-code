@@ -24,6 +24,11 @@ import {
 } from './WorkflowTriggerPanel';
 import { usePendingWorkflowField } from './WorkflowStepSettings';
 
+/**
+ * What a workflow's manual entries ask for, as the host reads `on:`: one
+ * list while every entry asks the same thing, a list per entry once they
+ * differ, or held when the inputs live elsewhere (top-level `inputs`).
+ */
 export type TriggerAsksForModel =
   | { readonly kind: 'held'; readonly reason: string }
   | {
@@ -39,20 +44,31 @@ export type TriggerAsksForModel =
       }[];
     };
 
+/** Every enabled entry, or one of them. */
 export type TriggerAsksForTarget = 'all' | WorkflowDesignerEntry;
 
 export interface TriggerAsksForProps {
   readonly model: TriggerAsksForModel;
+  /** Writes the inputs `target` asks for (`undefined` asks for none). */
   readonly onChange: (
     target: TriggerAsksForTarget,
     inputs: Readonly<Record<string, unknown>> | undefined,
   ) => void;
+  /** Kept per workflow: rows that can't be written yet survive a card switch. */
   readonly draftKey?: object;
   readonly readonly?: boolean;
+  /** Opens the workflow's YAML, where held inputs are changed. */
   readonly onEditInYaml?: () => void;
+  /** Reads a `model` input's choices as the workflow does (aliases). */
   readonly resolveModelChoice?: ModelChoiceResolver;
 }
 
+/**
+ * The drafts typed over a list `model` still has, as it has it now: one
+ * whose list changed under it (undo, another editor) or went is dropped,
+ * never written back. The same object when none is, `null` when none is
+ * left.
+ */
 export function liveTriggerInputDrafts(
   kept: Readonly<Record<string, TriggerInputRowsDraft>> | null,
   model: TriggerAsksForModel,
@@ -77,6 +93,9 @@ export function liveTriggerInputDrafts(
     return current !== null && draft.base === triggerInputsKey(current.inputs);
   };
   const entries = all.filter(([target, draft]) => matches(target, draft));
+  // The shared list's draft once the entries' lists differ (another entry
+  // turned on): it stays with each entry whose list it was typed over, so
+  // toggling an entry never drops what was typed.
   const shared = kept.all;
   if (
     model.kind === 'per-entry' &&
@@ -100,6 +119,10 @@ export function liveTriggerInputDrafts(
   return entries.length > 0 ? Object.fromEntries(entries) : null;
 }
 
+/**
+ * Drops the trigger's Asks for drafts whose list changed while its panel
+ * was closed (undo), and the save they held once none is left.
+ */
 export function dropStaleTriggerAsksForDrafts(
   draftKey: object,
   model: TriggerAsksForModel,
@@ -109,6 +132,7 @@ export function dropStaleTriggerAsksForDrafts(
   );
 }
 
+/** Where each entry asks, and what later steps get. */
 const OFFERED: Readonly<Record<WorkflowDesignerEntry, string>> = {
   run: 'Asked when someone runs it; a schedule fills them in.',
   'approved-plan': 'Asked when a plan is approved.',
@@ -117,6 +141,13 @@ const OFFERED: Readonly<Record<WorkflowDesignerEntry, string>> = {
 
 const LATER_STEPS = 'Later steps read each one as ${{ inputs.<name> }}.';
 
+/**
+ * Manual's Asks for (CAN-7836 phase 07): the inputs a person gives when
+ * they start the workflow. One list while every entry asks the same thing,
+ * written to each entry alike; "Ask differently for each" gives every entry
+ * its own. Rows that can't be written yet wait with the reason and hold a
+ * save.
+ */
 export function TriggerAsksFor({
   model,
   onChange,
@@ -131,11 +162,13 @@ export function TriggerAsksFor({
   ): Readonly<Record<string, TriggerInputRowsDraft>> | null =>
     liveTriggerInputDrafts(kept ?? null, model);
   const drafts = live(stored);
+  // Dropped for good once their list changed, so redo can't bring them back.
   const stale = stored !== null && drafts !== stored;
   useEffect(() => {
     if (stale) setDrafts(drafts);
   }, [stale, drafts, setDrafts]);
   const [splitChosen, setSplit] = useState(false);
+  // An entry's own draft, kept across a card switch, keeps its list shown.
   const entryDraft =
     model.kind === 'shared' &&
     drafts !== null &&
@@ -143,6 +176,8 @@ export function TriggerAsksFor({
       Object.prototype.hasOwnProperty.call(drafts, entry),
     );
   const split = splitChosen || entryDraft;
+  // Rows as last typed, shown while they still write the stored list, so
+  // `1.` or a choice's new line isn't read back away mid-typing.
   const [rowView, setRowView] = useState<
     Readonly<Record<string, readonly TriggerInputRow[]>>
   >({});
@@ -151,6 +186,9 @@ export function TriggerAsksFor({
     readonly inputs: Readonly<Record<string, unknown>> | undefined;
     readonly entries: readonly WorkflowDesignerEntry[];
   };
+  // A list is shown while it has a draft, whatever the entries now are:
+  // an entry's own once it's the only one left, or the shared one once
+  // the entries' lists differ.
   const perEntry: readonly ShownList[] =
     model.kind === 'held'
       ? []
@@ -173,6 +211,7 @@ export function TriggerAsksFor({
           !entryDraft
         ? [{ target: 'all', inputs: model.inputs, entries: model.entries }]
         : [...perEntry];
+  // Only a draft for a list still shown holds a save.
   const shown = (stored: object | null | undefined): boolean =>
     stored !== null &&
     stored !== undefined &&
@@ -265,6 +304,9 @@ export function TriggerAsksFor({
                   ? { resolveModel: resolveModelChoice }
                   : {})}
                 onRowsChange={(next): void => {
+                  // Editing one entry's list keeps the lists apart for as
+                  // long as Setup is open, even once this edit makes them
+                  // equal: the next keystroke stays in this entry's list.
                   if (list.target !== 'all' && !splitChosen) setSplit(true);
                   if (
                     triggerInputRowProblems(next, resolveModelChoice).some(
@@ -295,6 +337,7 @@ export function TriggerAsksFor({
           variant="ghost"
           size="compact"
           data-testid="workflow-trigger-ask-differently"
+          // A shared list's rows that can't be written yet are fixed first.
           disabled={
             drafts !== null &&
             Object.prototype.hasOwnProperty.call(drafts, 'all')

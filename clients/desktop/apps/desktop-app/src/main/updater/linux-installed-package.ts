@@ -20,6 +20,7 @@ export interface InstalledPackageBackend {
   isRelevantEvent(dir: string, name: string | null): boolean;
   read(): Promise<{ raw: string; settled: boolean } | null>;
   toAppVersion(raw: string): string;
+  /** Unknown package formats may be displayed, but cannot prove a running match. */
   isVersionRecognized?(raw: string): boolean;
   readonly transactionProcessNames: readonly string[];
 }
@@ -33,6 +34,7 @@ export type InstalledPackageReadResult =
 export interface InstalledPackageWatch {
   dispose(): void;
   readNow(): Promise<InstalledPackageReadResult>;
+  /** Cached authorization only; an outstanding read invalidates the old result. */
   isRelaunchReady(): boolean;
 }
 
@@ -41,10 +43,15 @@ interface InstalledPackageWatchOptions {
   runningVersion: string;
   onInstalledChange: (rawVersion: string) => void;
   onBaselineRestored: () => void;
+  /** Runs after observation completes, including unsettled/unreadable reads. */
   onReadinessChange?: (result: InstalledPackageReadResult) => void;
+  /** Deferred relaunch backstop, even when the package database is unchanged. */
   onPoll?: () => void;
+  pollMs?: number;
+  debounceMs?: number;
 }
 
+/** Observe ownership gaps independently of network update-check preferences. */
 export function watchPacmanRegistration(
   pacmanDir: string,
   onRetry: () => Promise<void>,
@@ -72,7 +79,9 @@ export function watchPacmanRegistration(
       watcher?.close();
       watcher = null;
     });
-  } catch {}
+  } catch {
+    // An unavailable directory or inotify watch keeps the 60-second fallback.
+  }
   return (): void => {
     disposed = true;
     clearInterval(registrationPoll);
@@ -81,6 +90,7 @@ export function watchPacmanRegistration(
   };
 }
 
+/** Local observation only: independent of network update-check preferences. */
 export function watchInstalledPackage(
   options: InstalledPackageWatchOptions,
 ): InstalledPackageWatch {
@@ -101,6 +111,7 @@ export function watchInstalledPackage(
     try {
       installed = await backend.read();
     } catch {
+      // An unreadable database is not proof of an installed change.
       return null;
     }
     if (disposed || installed === null) return null;
@@ -138,6 +149,7 @@ export function watchInstalledPackage(
       }
       return 'baseline';
     }
+    // A conservative first pacman anchor cannot undo a later proven change.
     if (backend.isVersionRecognized) baseline = null;
     if (
       installedRaw !== installed.raw ||
@@ -150,6 +162,8 @@ export function watchInstalledPackage(
   }
 
   function readNow(): Promise<InstalledPackageReadResult> {
+    // Serialize startup, manual and watch reads so only the first settled
+    // observation can establish the baseline, even across slow filesystem I/O.
     pendingReads += 1;
     const next = pendingRead.then(
       async (): Promise<InstalledPackageReadResult> => {
@@ -176,7 +190,7 @@ export function watchInstalledPackage(
       void readNow().catch((error: unknown) => {
         logMainProcessWarn('Installed package observation failed', error);
       });
-    }, PACKAGE_DEBOUNCE_MS);
+    }, options.debounceMs ?? PACKAGE_DEBOUNCE_MS);
   }
 
   async function statSignature(): Promise<string> {
@@ -217,7 +231,7 @@ export function watchInstalledPackage(
       .finally(() => {
         polling = false;
       });
-  }, PACKAGE_POLL_MS);
+  }, options.pollMs ?? PACKAGE_POLL_MS);
 
   for (const dir of backend.watchPaths.dirs) {
     try {
@@ -228,7 +242,9 @@ export function watchInstalledPackage(
         watcher.close();
       });
       watchers.push(watcher);
-    } catch {}
+    } catch {
+      // Missing directories and exhausted inotify limits keep the stat fallback.
+    }
   }
   void readNow().catch((error: unknown) => {
     logMainProcessWarn('Installed package baseline read failed', error);
@@ -247,6 +263,7 @@ export function watchInstalledPackage(
   };
 }
 
+/** Mirrors scripts/release/linux-apt-contract.mjs (apt-v1 and legacy mapping). */
 export function appVersionFromDebianVersion(debVersion: string): string {
   const internal = /^0\.0\.0~internal\.([1-9]\d*)$/.exec(debVersion);
   return internal
@@ -257,6 +274,7 @@ export function appVersionFromDebianVersion(debVersion: string): string {
 const PACMAN_APP_VERSION =
   /^(\d+\.\d+\.\d+)(?:(rc|internal|verify)(\d+))?-\d+(?:\.\d+)?$/;
 
+/** Mirrors archPackageVersion in scripts/release/arch/render-pkgbuild.mjs. */
 export function appVersionFromPacmanVersion(raw: string): string {
   const version = PACMAN_APP_VERSION.exec(raw);
   return version
@@ -315,6 +333,11 @@ export function createPacmanBackend({
       );
     },
     async read(): Promise<{ raw: string; settled: boolean } | null> {
+      // pacman v7.1.0 lib/libalpm/add.c:485 removes the old package;
+      // :493 prepares the new entry before extraction (:526-560), then
+      // :599 writes desc/files. Settlement requires lock probes and
+      // complete ownership and stable database metadata across the scan.
+      // https://gitlab.archlinux.org/pacman/pacman/-/blob/v7.1.0/lib/libalpm/add.c
       try {
         if (await lockPresent()) return { raw: '', settled: false };
         const localBefore = await signature(localDir);
@@ -337,6 +360,8 @@ export function createPacmanBackend({
           ownedPath,
         );
         if (await lockPresent()) return { raw: '', settled: false };
+        // A whole transaction may fit between the lock probes. Include file
+        // metadata because rewriting desc/files need not change the directory.
         for (const [path, before] of entriesBefore) {
           if ((await signature(path)) !== before)
             return { raw: '', settled: false };
@@ -354,6 +379,8 @@ export function createPacmanBackend({
           }
           return null;
         }
+        // The check-then-act window before app.relaunch() is inherent; this
+        // final probe only narrows it. No filesystem reads follow it.
         if (await lockPresent()) return { raw: '', settled: false };
         return { raw: observed.versions[0], settled: true };
       } catch {
@@ -369,6 +396,7 @@ export function createPacmanBackend({
 
 const MAX_DPKG_STATUS_BYTES = 64 * 1024 * 1024;
 
+/** Bounded streaming stanza reader: no subprocess, elevation or database writes. */
 async function readDpkgStatus(
   statusPath: string,
   packageName: string,
@@ -380,6 +408,7 @@ async function readDpkgStatus(
   }
   const input = createReadStream(statusPath, {
     encoding: 'utf8',
+    // Bound the read even if the database grows after stat.
     end: MAX_DPKG_STATUS_BYTES,
   });
   const lines = createInterface({ input, crlfDelay: Infinity });

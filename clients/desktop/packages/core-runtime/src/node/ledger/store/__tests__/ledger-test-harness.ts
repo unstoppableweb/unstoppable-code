@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import type {
   LedgerActorKind,
@@ -14,7 +15,9 @@ import type {
   LedgerUpdateEntryParams,
 } from '@canopy/protocol/canopy-core';
 
+import { LedgerStoreError } from '../errors';
 import { LedgerRepository } from '../repository';
+import { LEDGER_PURGE_SCOPE_SQL } from '../statements';
 import type {
   LedgerAddEntryInput,
   LedgerCommitHookContext,
@@ -26,6 +29,7 @@ import type {
 
 export const AUTHORITY_ID = 'desktop-authority-1';
 export const START_TIME_MS = Date.parse('2026-09-28T12:00:00.000Z');
+/** A worktree container tuple in the test workspace. */
 export function worktreeContainer(
   worktreeId: string,
   workspaceId = 'workspace-1',
@@ -43,6 +47,18 @@ export function organizationOwner(organizationId: string): LedgerGlobalOwner {
   return { kind: 'organization', organizationId };
 }
 
+export const ORGANIZATION_OWNER = organizationOwner(
+  '00000000-0000-4000-8000-00000000a001',
+);
+export const OTHER_ORGANIZATION_OWNER = organizationOwner(
+  '00000000-0000-4000-8000-00000000a002',
+);
+
+export function globalContainer(owner: LedgerGlobalOwner): LedgerContainer {
+  return { kind: 'global', owner };
+}
+
+/** Binds the global Ledger of one owner and account under the test authority. */
 export function bindGlobal(
   repository: LedgerRepository,
   owner: LedgerGlobalOwner,
@@ -53,6 +69,24 @@ export function bindGlobal(
     owner,
     accountId,
   }).scope;
+}
+
+/** The rows of `ledger_global_bindings`, ordered by owner and account key. */
+export function readGlobalBindings(
+  databasePath: string,
+): { ownerKey: string; accountKey: string; ledgerId: string }[] {
+  return readLedgerDatabase(databasePath, (raw) =>
+    raw
+      .prepare(
+        'SELECT owner_key, account_key, ledger_id FROM ledger_global_bindings ORDER BY owner_key, account_key',
+      )
+      .all()
+      .map((row) => ({
+        ownerKey: String(row.owner_key),
+        accountKey: String(row.account_key),
+        ledgerId: String(row.ledger_id),
+      })),
+  );
 }
 
 export const NO_DETAILS: LedgerAuthorDetails = {
@@ -75,6 +109,7 @@ export const CHAT_DETAILS: LedgerAuthorDetails = {
   unavailableReason: null,
 };
 
+/** A controllable clock for deterministic entry, receipt and cursor times. */
 export class TestClock {
   private currentMs: number;
 
@@ -97,6 +132,7 @@ export class TestClock {
   }
 }
 
+/** Deterministic version-4 UUIDs that sort in creation order. */
 export function sequentialUuids(): () => string {
   let counter = 0;
   return (): string => {
@@ -105,6 +141,10 @@ export function sequentialUuids(): () => string {
   };
 }
 
+/**
+ * Drives the repository's test-only `beforeCommit` hook: runs a callback, or
+ * throws, inside the next command of one kind, just before it commits.
+ */
 export class CommitHooks {
   private pending: {
     readonly operation: LedgerStoreOperation;
@@ -129,8 +169,71 @@ export class CommitHooks {
   };
 }
 
+/**
+ * Simulates an untyped caller, such as a message crossing the storage worker
+ * boundary, sending field values that the TypeScript types forbid.
+ */
+export function withUncheckedFields<Value extends object>(
+  value: Value,
+  fields: object,
+): Value {
+  return Object.assign({}, value, fields);
+}
+
 export function createTempDirectory(): string {
   return mkdtempSync(join(tmpdir(), 'canopy-ledger-'));
+}
+
+/**
+ * Reads a database directly, read-only. Its repository must be closed first:
+ * no other connection can open the file while one holds it.
+ */
+export function readLedgerDatabase<Result>(
+  databasePath: string,
+  read: (database: DatabaseSync) => Result,
+): Result {
+  const raw = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    return read(raw);
+  } finally {
+    raw.close();
+  }
+}
+
+/**
+ * The query-plan steps of a scope purge that read a table without an index,
+ * including the foreign key checks its deletes trigger, as
+ * `<statement> → <step>`. Empty when the purge reaches every row it reads or
+ * checks through an index; full-text rows count only when found by rowid.
+ */
+export function unindexedPurgeSteps(
+  databasePath: string,
+  ledgerId: string,
+): string[] {
+  return readLedgerDatabase(databasePath, (raw) => {
+    // An older database lacks the tables later versions added.
+    const tables = new Set(
+      raw
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((row): string => String(row.name)),
+    );
+    const statements = LEDGER_PURGE_SCOPE_SQL.filter((sql: string): boolean =>
+      tables.has(/^DELETE FROM (\w+)/.exec(sql)?.[1] ?? ''),
+    );
+    return statements.flatMap((sql: string): string[] =>
+      raw
+        .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+        .all(ledgerId)
+        .map((row): string => String(row.detail))
+        .filter((detail: string): boolean =>
+          detail.includes('VIRTUAL TABLE')
+            ? !/INDEX \d+:=/.test(detail)
+            : detail.startsWith('SCAN '),
+        )
+        .map((detail: string): string => `${sql} → ${detail}`),
+    );
+  });
 }
 
 export function removeTempDirectory(directory: string): void {
@@ -149,6 +252,7 @@ export interface LedgerTestContext {
   readonly otherChat: LedgerActorRef;
   readonly helper: LedgerActorRef;
   readonly sidecar: LedgerActorRef;
+  /** Opens another repository on the same file with the same clock. */
   reopen(options?: Partial<LedgerRepositoryOptions>): LedgerRepository;
   dispose(): void;
 }
@@ -169,6 +273,10 @@ export function registerTestActor(
   }).actor.actor;
 }
 
+/**
+ * A repository on a real SQLite file in a fresh temporary directory, with one
+ * bound worktree scope and a user, two chats, a Summary helper and a sidecar.
+ */
 export function setUpLedger(): LedgerTestContext {
   const directory = createTempDirectory();
   const databasePath = join(directory, 'ledger', 'ledger.sqlite');
@@ -300,4 +408,15 @@ export function updateInput(
     idempotencyKey,
     ...overrides,
   };
+}
+
+/** Captures the `LedgerStoreError` a call throws, failing if it does not. */
+export function captureLedgerError(run: () => unknown): LedgerStoreError {
+  try {
+    run();
+  } catch (error) {
+    if (error instanceof LedgerStoreError) return error;
+    throw error;
+  }
+  throw new Error('Expected a LedgerStoreError');
 }

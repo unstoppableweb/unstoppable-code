@@ -19,9 +19,14 @@ export interface GitHubWorkflowRunActivityRowProps extends Omit<
   GitHubWorkflowRunRowProps,
   'renderJobs'
 > {
+  /** Opens one job on GitHub from the row's job list. */
   onJobClick: (job: GitHubWorkflowRunRowJob) => void;
 }
 
+/**
+ * The open job list. Mounted only while the row's jobs are shown, so its
+ * clock runs only then, and only while a job is still in progress.
+ */
 function GitHubWorkflowRunJobs({
   run,
   dag,
@@ -38,6 +43,7 @@ function GitHubWorkflowRunJobs({
   );
   const now = useDrawerClock(running);
   return (
+    // The list alone, without a drawer row's action column.
     <DrawerRowPresentationContext.Provider value="modal">
       <RunJobRows
         run={run}
@@ -50,6 +56,11 @@ function GitHubWorkflowRunJobs({
   );
 }
 
+/**
+ * The Agent activity row for a watched GitHub run, with its jobs behind the
+ * row's dots: the same job list the composer's background drawer shows for
+ * the run, each job with its state and time, opening its page on GitHub.
+ */
 export function GitHubWorkflowRunActivityRow({
   run,
   onJobClick,
@@ -57,6 +68,8 @@ export function GitHubWorkflowRunActivityRow({
 }: GitHubWorkflowRunActivityRowProps): JSX.Element {
   const trayRun = useMemo(() => githubBackgroundTrayRun(run.runId, run), [run]);
   const { dag } = trayRun;
+  // Jobs GitHub has created, by id: only these have a page to open. A job
+  // the workflow declares but GitHub has not created yet is a plain row.
   const observed = useMemo(
     () => new Map((run.jobs ?? []).map((job) => [job.jobId, job])),
     [run.jobs],

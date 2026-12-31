@@ -30,18 +30,16 @@ import {
   PIPELINE_SHARED_LINK_REVISION,
   PipelineSharedListResultSchema,
   PipelineSharedPublishToPublicResultSchema,
-  type CanopyCallerDescriptor,
   type CanopyErrorKind,
 } from '@canopy/protocol/canopy-core';
 import {
   canonicalizePipelinePackageManifest,
   PIPELINE_PACKAGE_CLIENT_VERSION,
   PIPELINE_PACKAGE_VERSION_HEADER,
-  isCapabilityPackageManifest,
+  validatePipelinePackageManifest,
+  type PipelinePackageManifestV1,
 } from '@canopy/protocol/pipelines';
 import { readCuratedPipelineListResponse } from '@canopy/protocol/pipeline-catalog';
-import { isCuratedCatalogKey } from '@canopy/protocol/plugin-catalog';
-import type { ConfirmLivePipelinePackage } from './pipeline-package-admission';
 
 const CURATED_SUMMARY_FIELDS = PipelineCuratedSummarySchema.keyof().options;
 
@@ -49,21 +47,26 @@ export interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
   body?: object;
   version?: number;
+  /** The caller's validator; a 304 answers `not-modified`. */
   ifNoneMatch?: string;
+  /** A write's precondition; the cloud answers 412 when it fails. */
   ifMatch?: string;
 }
 export type SendResult =
   | { status: 'fresh'; body: unknown; etag: string | null }
   | { status: 'not-modified' };
 
+/** A hosted share family: its cloud resource, codes and service name. */
 export interface DaemonCloudShareFamily {
   resource: 'pipelines' | 'automations';
   code: 'core.pipeline.shared' | 'core.automation.shared';
   service: 'workflow' | 'automation';
-  catalog?:
-    | 'curated-automations'
-    | 'curated-bot-templates'
-    | 'curated-pipelines';
+  /** An unbranded catalog under `/api/v1/`, read in place of the resource. */
+  catalog?: 'curated-automations' | 'curated-bot-templates';
+  /**
+   * CAN-9910: the resource's package API, unbranded under `/api/v1/`
+   * (`/api/v1/pipelines/{id}/package`), with the resource's own semantics.
+   */
   packageApi?: true;
 }
 const PIPELINES: DaemonCloudShareFamily = {
@@ -92,15 +95,18 @@ function unavailable(
   return new CanopyOperationError({
     kind: 'unavailable',
     code: `${family.code}.cloudUnavailable`,
-    message: 'The Cloud request did not complete.',
+    message: `The ${family.service} service is unavailable.`,
     ...(networkFailure && { details: { networkFailure: true } }),
     retry: { kind: 'never' },
   });
 }
 
+/** A failure main would answer from a cached page: no answer, or a 5xx. */
 function outage(error: unknown): boolean {
   if (!(error instanceof CanopyOperationError)) return false;
   const { kind, details } = error.payload;
+  // A hosted status decides first, as main's classifier reads it (a 429 is
+  // `unavailable` here but never an outage there).
   if (
     details !== null &&
     typeof details === 'object' &&
@@ -113,6 +119,8 @@ function outage(error: unknown): boolean {
 
 async function readJson(response: Response): Promise<unknown> {
   if (!response.body) return null;
+  // A 10 MiB workflow grows several times once JSON escapes it, and a list
+  // page carries up to its page of rows with package summaries.
   const limit = response.ok ? 256 * 1024 * 1024 : 16 * 1024;
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -149,6 +157,7 @@ function errorKind(status: number, validated: boolean): CanopyErrorKind {
   return 'invalid_argument';
 }
 
+// A Cloud credential (csk_...) never crosses into a reply, even unlabeled.
 const CREDENTIAL = /csk_[\w-]{8,}/i;
 
 function token(value: unknown): string | undefined {
@@ -163,6 +172,7 @@ function failure(
   family: DaemonCloudShareFamily,
   response: Response,
   body: unknown,
+  /** Keep only the kind and status: the account could not be fenced. */
   statusOnly = false,
 ): CanopyOperationError {
   const json =
@@ -228,7 +238,7 @@ function failure(
       !/bearer\s|authorization:|api[_-]?key\s*[=:]/i.test(message) &&
       !CREDENTIAL.test(message)
         ? message.trim().slice(0, 1024)
-        : 'Cloud declined the request.',
+        : `The ${family.service} service declined the request.`,
     retry: { kind: 'never' },
     details: {
       httpStatus: status,
@@ -253,6 +263,7 @@ interface ResultSchema<T> {
   safeParse(body: unknown): { success: true; data: T } | { success: false };
 }
 
+/** A share family's signed cloud requests (createDaemonCloudShareTransport). */
 export interface DaemonCloudShareTransport {
   send: (
     ctx: CanopyHandlerContext,
@@ -260,6 +271,7 @@ export interface DaemonCloudShareTransport {
     path: string,
     opts?: RequestOptions,
   ) => Promise<SendResult>;
+  /** A 2xx body; a conditional read never comes here. */
   fresh: (
     ctx: CanopyHandlerContext,
     generation: number,
@@ -279,13 +291,18 @@ function parseWith<T>(
     throw new CanopyOperationError({
       kind: 'internal',
       code: `${family.code}.failed`,
-      message: 'Cloud sent a reply this version cannot read.',
+      message: `The ${family.service} service returned an invalid response.`,
       retry: { kind: 'never' },
       details: { invalidCloudResult: true },
     });
   return parsed.data;
 }
 
+/**
+ * One signed request at a time to a hosted share family, under the daemon's
+ * cloud account: the generation lease, account fence and failure mapping the
+ * shared workflow ops proved (CAN-9910).
+ */
 export function createDaemonCloudShareTransport(
   { authority }: DaemonCloudAccountServices,
   cloud: DaemonCloudEndpoint,
@@ -297,6 +314,9 @@ export function createDaemonCloudShareTransport(
     '/api/v1/' +
     (family.catalog ??
       (family.packageApi ? '' : cloud.apiNamespace + '/') + family.resource);
+  // The daemon keeps no pages. Electron main keeps each lane's page and ETag
+  // keyed by account and context, and sends the ETag back as `ifNoneMatch`;
+  // a 304 is only trusted after the server authorized this generation.
 
   async function send(
     ctx: CanopyHandlerContext,
@@ -305,6 +325,9 @@ export function createDaemonCloudShareTransport(
     opts: RequestOptions = {},
   ): Promise<SendResult> {
     if (!family.catalog) return retrying(ctx, generation, path, opts);
+    // CAN-9910: main answers a catalog outage from its cached page, so a
+    // catalog result, and every failure main would treat as an outage,
+    // first passes one snapshot of the credential it was read under.
     let result: SendResult;
     try {
       result = await retrying(ctx, generation, path, opts);
@@ -316,11 +339,18 @@ export function createDaemonCloudShareTransport(
     return result;
   }
 
+  /**
+   * One authority snapshot (its pending refusal included, as bot sharing
+   * reads it): a refused, expired, moved or rotated credential is the typed
+   * refusal. Unreadable custody fails a result as an outage and
+   * leaves a failure as it was.
+   */
   async function fence(
     ctx: CanopyHandlerContext,
     generation: number,
     stage: 'before' | 'result' | 'failure',
   ): Promise<void> {
+    // The authorization port's epoch-checked snapshot first.
     const current = await auth.current().catch((error: unknown) => {
       if (
         error instanceof CloudAccountAuthorizationError &&
@@ -343,6 +373,9 @@ export function createDaemonCloudShareTransport(
       current.accountId !== ctx.metadata.expectedCloudAccountId
     )
       throw mismatch(family);
+    // Then the refusal the authority holds but has not made durable yet,
+    // which must describe the same credential: a snapshot that moved in
+    // between is refused too.
     const held = await authority.read();
     if (
       held.kind !== 'ok' ||
@@ -359,6 +392,8 @@ export function createDaemonCloudShareTransport(
     path: string,
     opts: RequestOptions = {},
   ): Promise<SendResult> {
+    // Match the desktop Cloud GET retry budget. Every attempt re-leases
+    // the same generation. Mutations never enter this loop.
     for (const wait of opts.method && opts.method !== 'GET'
       ? []
       : [400, 1500]) {
@@ -382,6 +417,7 @@ export function createDaemonCloudShareTransport(
           typeof details.retryAfterMs === 'number'
             ? Math.min(5000, details.retryAfterMs)
             : wait;
+        // A caller that leaves mid-wait gets the attempt's own failure.
         await delay(ms, undefined, { signal: ctx.signal }).catch(() => {
           throw error;
         });
@@ -424,10 +460,15 @@ export function createDaemonCloudShareTransport(
     const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(15000)]);
     try {
       if (lease.accountId !== expected) throw mismatch(family);
+      // CAN-9910: a catalog read sends nothing while the authority holds a
+      // refusal of this credential, one not yet durable included (as bot
+      // sharing reads it), or has moved off it.
       if (family.catalog) await fence(ctx, generation, 'before');
       try {
         lease.apply(headers);
       } catch (error) {
+        // Only a superseded lease means the account moved; a credential the
+        // daemon cannot apply is an outage, never a revoked account.
         if (
           error instanceof CloudAccountAuthorizationError &&
           error.reason === 'stale-lease'
@@ -456,10 +497,19 @@ export function createDaemonCloudShareTransport(
       try {
         body = await readJson(response);
       } catch {
+        // CAN-9910: a refusal whose body failed to read keeps its status,
+        // with the generic message; only a success body is a network failure.
         if (response.ok) throw unavailable(family, true);
         body = undefined;
       }
+      // CAN-9910: a received refusal re-reads once past a concurrent 401's
+      // stale-lease. One 401 notifies twice, so a second superseded read
+      // keeps the refusal's kind and status only: no server text or details
+      // are tied to an account the checks below could not fence.
       const superseded = (error: unknown): null => {
+        // CAN-9910: a catalog success whose credential was refused while
+        // this check ran is that refusal, never an outage main's cached
+        // page would answer.
         if (
           response.ok &&
           family.catalog &&
@@ -481,8 +531,12 @@ export function createDaemonCloudShareTransport(
         (await auth.current().catch(superseded)) ??
         (await auth.current().catch(superseded));
       if (current === null) {
+        // A 401 is still recorded below; the authority fences its generation.
         if (response.status === 304) throw unavailable(family);
       } else {
+        // Unreadable custody is an outage. A catalog read's received 4xx
+        // keeps its kind and status only, since the account could not be
+        // fenced, and a 401 is still recorded for its generation.
         if (current.kind !== 'ok') {
           if (
             family.catalog &&
@@ -502,14 +556,23 @@ export function createDaemonCloudShareTransport(
           current.credentialGeneration !== generation ||
           current.accountId !== expected
         )
+          // A catalog read's credential moved under it: refused, not an
+          // outage (CAN-9910).
           throw family.catalog ? mismatch(family) : unavailable(family);
+        // CAN-9910: a refusal received for this same account and credential
+        // stays a refusal even if another request just marked the session
+        // expired; only a success needs the session still live.
         if (current.sessionExpired) {
+          // A catalog read's known expiry wins over a server failure, which
+          // main would answer from its cached page.
           if (
             !response.ok &&
             response.status !== 304 &&
             !(family.catalog && response.status >= 500)
           )
             throw failure(family, response, body);
+          // A catalog read is never answered from main's cached page once
+          // its session expired: main sees the expiry, not an outage.
           if (family.catalog) throw mismatch(family, 'session-expired');
           throw unavailable(family);
         }
@@ -541,6 +604,7 @@ export function createDaemonCloudShareTransport(
     opts: RequestOptions = {},
   ): Promise<unknown> {
     const result = await send(ctx, generation, path, opts);
+    // Only a conditional read can answer 304, and it never comes here.
     if (result.status !== 'fresh') throw unavailable(family);
     return result.body;
   }
@@ -552,6 +616,7 @@ export function createDaemonCloudShareTransport(
   };
 }
 
+/** One package read under the current client version, stepping down once on 426. */
 export async function readPackageVersioned(
   read: (version: number) => Promise<unknown>,
 ): Promise<unknown> {
@@ -579,6 +644,7 @@ export async function readPackageVersioned(
   }
 }
 
+/** Unauthenticated GET transport to a hosted public-shares resource (no credentials). */
 export interface DaemonPublicCloudTransport {
   fresh: (
     ctx: CanopyHandlerContext,
@@ -587,6 +653,11 @@ export interface DaemonPublicCloudTransport {
   ) => Promise<unknown>;
 }
 
+/**
+ * Unauthenticated GET requests to `/api/v1/public-shares/<resource>` on the
+ * build's Cloud origin. Never reads or attaches any Cloud account credential
+ * and never follows cross-origin redirects.
+ */
 export function createDaemonPublicCloudTransport(
   cloud: DaemonCloudEndpoint,
   family: DaemonCloudShareFamily,
@@ -661,6 +732,8 @@ export function createDaemonPublicCloudTransport(
   return { fresh };
 }
 
+// Only the inner definition operation is keyed. Honor its replay directive
+// with one key and one time budget, even if the outer caller disconnects.
 export async function settleDefinitionLink(
   write: (
     metadata: { idempotencyKey: string },
@@ -679,6 +752,7 @@ export async function settleDefinitionLink(
       if (isUnknownKeyedWriteOutcome(error.payload)) uncertain ??= error;
       const retry = error.payload.retry;
       if (retry.kind !== 'same_idempotency_key') throw uncertain ?? error;
+      // A later refusal cannot disprove an earlier possible commit.
       await delay(Math.max(backoff, retry.delayMs ?? 0), undefined, {
         signal,
       }).catch(() => {
@@ -699,107 +773,6 @@ function requireLinkGrant(
       message: 'Workflow share links are unavailable.',
       retry: { kind: 'never' },
     });
-}
-
-function packageMatches(
-  body: unknown,
-  packageDigest: string,
-  pipelineContentHash: string,
-): boolean {
-  if (
-    typeof body !== 'object' ||
-    body === null ||
-    !('digest' in body) ||
-    !('manifest' in body)
-  )
-    return false;
-  const { digest, manifest } = body;
-  if (digest !== packageDigest || !isCapabilityPackageManifest(manifest))
-    return false;
-  const computed =
-    'pp:v1:' +
-    createHash('sha256')
-      .update(canonicalizePipelinePackageManifest(manifest))
-      .digest('base64url');
-  return (
-    computed === packageDigest &&
-    manifest.pipelineContentHash === pipelineContentHash
-  );
-}
-
-const PACKAGE_CONFIRM_CALLER: CanopyCallerDescriptor = {
-  principalId: 'core',
-  clientInstanceId: 'core-daemon:pipeline-package-confirm',
-  authorityId: 'core.daemon.pipeline-packages',
-  interfaceKind: 'daemon',
-  grants: [],
-};
-
-const PACKAGE_NOT_OFFERED: ReadonlySet<CanopyErrorKind> = new Set([
-  'not_found',
-  'conflict',
-  'permission_denied',
-  'invalid_argument',
-]);
-
-export function createLivePipelinePackageConfirmation(
-  services: DaemonCloudAccountServices,
-  cloud: DaemonCloudEndpoint,
-): ConfirmLivePipelinePackage {
-  const shared = createDaemonCloudShareTransport(services, cloud, {
-    ...PIPELINES,
-    packageApi: true,
-  });
-  const curated = createDaemonCloudShareTransport(services, cloud, {
-    ...PIPELINES,
-    catalog: 'curated-pipelines',
-  });
-  return async (source, expected, signal) => {
-    const id = source.kind === 'shared' ? source.remoteId : source.key;
-    if (
-      source.kind === 'shared'
-        ? !PipelineSharedGetParamsSchema.shape.remoteId.safeParse(id).success
-        : !isCuratedCatalogKey(id)
-    )
-      return false;
-    const account = await services.authority.read();
-    if (account.kind !== 'ok' || account.sessionExpired)
-      throw unavailable(PIPELINES);
-    const accountId = account.record?.accountId ?? null;
-    if (accountId === null) throw unavailable(PIPELINES);
-    const ctx: CanopyHandlerContext = {
-      requestId: randomUUID(),
-      caller: PACKAGE_CONFIRM_CALLER,
-      metadata: { expectedCloudAccountId: accountId },
-      signal,
-    };
-    const query = new URLSearchParams({
-      expectedPackageDigest: expected.digest,
-    });
-    const transport = source.kind === 'shared' ? shared : curated;
-    try {
-      const body = await readPackageVersioned((version) =>
-        transport.fresh(
-          ctx,
-          account.credentialGeneration,
-          '/' + encodeURIComponent(id) + '/package?' + query.toString(),
-          { version },
-        ),
-      );
-      return packageMatches(
-        body,
-        expected.digest,
-        expected.pipelineContentHash,
-      );
-    } catch (error) {
-      if (
-        error instanceof CanopyOperationError &&
-        PACKAGE_NOT_OFFERED.has(error.payload.kind)
-      )
-        return false;
-      throw error;
-    }
-  };
 }
 
 export function createDaemonPipelineSharedModule(
@@ -825,7 +798,14 @@ export function createDaemonPipelineSharedModule(
       fresh(ctx, credentialGeneration, '/' + remoteId, { version }),
     );
   }
+  /** One read under the package client version, or the older one it names. */
   const readVersioned = readPackageVersioned;
+  /*
+   * CAN-9910: a schedule's pin of a shared workflow. The detail decides the
+   * pin; a package pin is checked against the manifest the cloud serves for
+   * it (its digest recomputed, its workflow hash compared). The blobs are not
+   * read here: the run that uses the package downloads and checks them.
+   */
   async function readPinTarget(
     ctx: CanopyHandlerContext,
     credentialGeneration: number,
@@ -840,11 +820,13 @@ export function createDaemonPipelineSharedModule(
       PipelineSharedDetailSchema,
       await readDetail(ctx, credentialGeneration, remoteId),
     );
+    // A pin names this workflow only: another workflow's detail is invalid.
+    // Cloud answers a UUID in its canonical lowercase form.
     if (detail.id.toLowerCase() !== remoteId.toLowerCase())
       throw new CanopyOperationError({
         kind: 'internal',
         code: 'core.pipeline.shared.failed',
-        message: 'Cloud sent a reply this version cannot read.',
+        message: 'The workflow service returned an invalid response.',
         retry: { kind: 'never' },
         details: { invalidCloudResult: true },
       });
@@ -876,7 +858,20 @@ export function createDaemonPipelineSharedModule(
         { version },
       ),
     );
-    return packageMatches(body, packageDigest, pipelineContentHash);
+    if (typeof body !== 'object' || body === null) return false;
+    const { digest, manifest } = body as Record<string, unknown>;
+    if (digest !== packageDigest) return false;
+    if (!validatePipelinePackageManifest(manifest).ok) return false;
+    const valid = manifest as PipelinePackageManifestV1;
+    const computed =
+      'pp:v1:' +
+      createHash('sha256')
+        .update(canonicalizePipelinePackageManifest(valid))
+        .digest('base64url');
+    return (
+      computed === packageDigest &&
+      valid.pipelineContentHash === pipelineContentHash
+    );
   }
   return defineRuntimeModule({
     name: 'core.pipeline.shared',
@@ -917,6 +912,8 @@ export function createDaemonPipelineSharedModule(
               : null;
           return { status: 'fresh' as const, ...page, etag };
         },
+        // CAN-9910: one curated catalog page. Unknown trigger types are
+        // dropped and each row is cut to its summary fields, as main read it.
         'core.pipeline.curated.list': async (
           { credentialGeneration, limit = 25, ...filters },
           ctx,
@@ -938,6 +935,7 @@ export function createDaemonPipelineSharedModule(
             '/curated?' + query.toString(),
           );
           const list = readCuratedPipelineListResponse(body);
+          // An invalid page is the typed invalid-response failure.
           return parse(
             PipelineCuratedListResultSchema,
             list && {
@@ -1034,6 +1032,7 @@ export function createDaemonPipelineSharedModule(
             }),
           );
           if (link) {
+            // Validate the hosted id before it can become a DELETE path.
             const remoteId = parse(
               PipelineSharedGetParamsSchema.shape.remoteId,
               created.id,
@@ -1124,6 +1123,7 @@ export function createDaemonPipelineSharedModule(
               throw error;
           }
           if (clearLinks) {
+            // Once Cloud has answered, settle both stores even on disconnect.
             const { caller, lease } = ctx;
             const results = await Promise.allSettled([
               settleDefinitionLink((metadata, signal) =>

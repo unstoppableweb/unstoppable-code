@@ -11,6 +11,16 @@ function isWindowsReservedDeviceName(value: string): boolean {
   return WINDOWS_RESERVED_DEVICE_NAME.test(value);
 }
 
+/**
+ * Validate a skill-directory-relative file path for a multi-file skill
+ * (e.g. `references/api.md`). Shared by protocol, core-daemon, main, and
+ * renderer so every layer rejects the same inputs.
+ *
+ * The rule is deliberately platform-neutral so a skill authored on macOS can
+ * be copied to or recreated on Windows without renaming files. `SKILL.md` at
+ * the root is reserved (compared case-insensitively because macOS and Windows
+ * filesystems are case-insensitive).
+ */
 export function getSkillFilePathValidationError(
   filePath: string,
 ): string | null {
@@ -53,6 +63,12 @@ export function getSkillFilePathValidationError(
   return null;
 }
 
+/**
+ * Validate the directory-safe name used by user-authored custom skills.
+ *
+ * The rule is deliberately platform-neutral so a skill created on macOS can
+ * be copied to or recreated on Windows without changing its name.
+ */
 export function getCustomSkillNameValidationError(name: string): string | null {
   if (!name) {
     return 'Skill name is required.';

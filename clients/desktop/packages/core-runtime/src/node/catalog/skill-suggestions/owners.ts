@@ -5,6 +5,7 @@ import {
 } from '@canopy/protocol/ui-labels';
 import type { SkillSuggestionPartition } from './partition-key';
 
+/** Organization id to name, for the organizations the user belongs to now. */
 export type MemberOrganizations = ReadonlyMap<string, string>;
 
 export function isOwnerAvailable(
@@ -14,6 +15,7 @@ export function isOwnerAvailable(
   return owner.kind === 'personal' || organizations.has(owner.organizationId);
 }
 
+/** The owner's default Chats workspace: model resolution and drafting use it. */
 export function defaultCoworkWorkspaceIdFor(owner: WorkOwner): string {
   return owner.kind === 'organization'
     ? orgDefaultCoworkWorkspaceId(owner.organizationId)

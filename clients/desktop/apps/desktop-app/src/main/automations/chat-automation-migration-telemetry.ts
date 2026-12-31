@@ -1,3 +1,10 @@
+/**
+ * Field evidence for the chat automation migration (CAN-5479): one
+ * `automation:chat_migration_end` event per run with candidates, so we can
+ * see when every install has finished migrating and why an automation
+ * didn't convert. Counts only: never an automation's name, prompt or ID, or
+ * an error's text.
+ */
 import { createDesktopInstrumentationOperationKey } from '@canopy/desktop-instrumentation';
 import {
   startDesktopOperation,
@@ -15,6 +22,7 @@ import type {
 
 const OPERATION = 'canopy.chat_automation_migration';
 
+/** Every key the event carries, each a non-negative count. */
 export type ChatAutomationMigrationLabels = {
   readonly converted_count: number;
   readonly failed_count: number;
@@ -43,6 +51,7 @@ function sum(counts: Readonly<Record<string, number>>): number {
   return Object.values(counts).reduce((total, count) => total + count, 0);
 }
 
+/** The labels a run sends: exactly the declared keys, each a count. */
 export function chatAutomationMigrationLabels(
   result: ChatAutomationMigrationResult,
 ): ChatAutomationMigrationLabels {
@@ -82,9 +91,12 @@ function send(context: ChatAutomationMigrationLabels): void {
     );
     startDesktopOperation(OPERATION, { operationKey, context });
     succeedDesktopOperation(OPERATION, { operationKey, context });
-  } catch {}
+  } catch {
+    // Telemetry never affects the migration.
+  }
 }
 
+/** A run that finished before the capture gate's first decision. */
 let pending: ChatAutomationMigrationLabels | undefined;
 let unsubscribe: (() => void) | undefined;
 
@@ -98,6 +110,11 @@ function flushPending(): void {
     send(labels);
 }
 
+/**
+ * Records a finished run, after its conversions. A run that ends before the
+ * capture gate first decides is held until it does; one run a launch keeps
+ * this to a single held event.
+ */
 export function recordChatAutomationMigration(
   result: ChatAutomationMigrationResult,
 ): void {
@@ -110,5 +127,14 @@ export function recordChatAutomationMigration(
       return;
     }
     if (state.enabled) send(labels);
-  } catch {}
+  } catch {
+    // Telemetry never affects the migration.
+  }
+}
+
+/** Test seam: forget a held run. */
+export function resetChatAutomationMigrationTelemetryForTests(): void {
+  pending = undefined;
+  unsubscribe?.();
+  unsubscribe = undefined;
 }

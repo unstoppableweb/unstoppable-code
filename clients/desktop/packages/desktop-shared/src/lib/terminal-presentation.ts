@@ -1,3 +1,4 @@
+/** Internal submission identity; stripped when importing terminal user text. */
 const TERMINAL_TURN_MARKER = /^<!-- canopy-terminal-turn:([^\s<>]+) -->\r?\n/;
 
 export function terminalPresentationPrompt(

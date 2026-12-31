@@ -18,6 +18,7 @@ const LOCALE_TAGS: Readonly<Record<string, UserLocaleKey>> = {
   A: 'LC_ALL',
   C: 'LC_CTYPE',
 };
+/** Shells that accept `-l -i -c` and print through an external printf. */
 const KNOWN_SHELLS = new Set([
   'zsh',
   'bash',
@@ -28,6 +29,12 @@ const KNOWN_SHELLS = new Set([
   'mksh',
 ]);
 
+/**
+ * [SEC] The `-c` command: `exec` an absolute printf so an rc-defined
+ * `printf` function or alias cannot forge output and no logout file runs
+ * after it. It names PATH, LANG, LC_ALL and LC_CTYPE only, never `env`, so
+ * secrets an rc exports never reach the daemon.
+ */
 export function loginShellCommand(nonce: string): string {
   if (!NONCE.test(nonce)) throw new Error('Invalid capture nonce');
   return `exec /usr/bin/printf '\\n%s:P:%s\\n%s:L:%s\\n%s:A:%s\\n%s:C:%s\\n' ${nonce} "$PATH" ${nonce} "$LANG" ${nonce} "$LC_ALL" ${nonce} "$LC_CTYPE"`;
@@ -37,6 +44,12 @@ export type LoginShellCapture =
   | { readonly path: string; readonly locale: UserLocale }
   | { readonly failure: 'no_marker' | 'invalid' };
 
+/**
+ * The last `<nonce>:P:` line is PATH. Banner, motd and rc noise, and lines
+ * without this capture's nonce, are ignored. A value with NUL or CR, or
+ * longer than 32 KiB, fails the capture; a locale value outside
+ * `[A-Za-z0-9_.@-]{1,64}` is dropped.
+ */
 export function parseLoginShellCapture(
   stdout: string,
   nonce: string,
@@ -78,6 +91,12 @@ function parseShells(listed: string | null): Set<string> | null {
   );
 }
 
+/**
+ * [SEC] The account's login shell, or the OS default, when it is absolute,
+ * control-free, a known shell, listed in /etc/shells (when present) and an
+ * executable regular file. Null when neither qualifies. No env or IPC input
+ * chooses the binary run with `-l -i`.
+ */
 export async function selectLoginShell(
   os: PlatformOperatingSystem,
   accountShell: string | null,
@@ -111,6 +130,7 @@ export function safeUsername(value: string | undefined): string | undefined {
     : undefined;
 }
 
+/** The capture's home directory: the account's, else the daemon's HOME. */
 export function captureHome(
   account: UserAccount | null,
   daemonEnv: Readonly<Record<string, string | undefined>>,
@@ -121,6 +141,12 @@ export function captureHome(
   return absoluteSafe(home) ? home : undefined;
 }
 
+/**
+ * [SEC] The capture's env, built from scratch: HOME, USER, LOGNAME, SHELL,
+ * TMPDIR, TERM=dumb, the system PATH and CANOPY_RESOLVING_SHELL_ENV=1 (so an
+ * rc can skip heavy blocks). No NODE_OPTIONS, ELECTRON_*, CANOPY_DAEMON_*,
+ * storage overrides, LD_* or DYLD_* or BASH_ENV/ENV from the daemon.
+ */
 export function loginShellProbeEnvironment(options: {
   readonly shell: string;
   readonly home: string | undefined;

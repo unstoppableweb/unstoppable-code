@@ -11,11 +11,19 @@ const isReachBack = (event: ApprovalRequestEvent): boolean =>
   event.surface === 'non-chat' &&
   event.projectId === CLOUD_REACH_BACK_APPROVAL_PROJECT_ID;
 
+/**
+ * Shows main's reach-back prompts in this window (CAN-6176 Q3), oldest
+ * first. Only once or deny: the card offers no rule. A prompt main takes
+ * down (an answer from another window, a withdrawal, the 120 s timeout)
+ * leaves at once; one whose answer was refused as stale stays.
+ */
 export function CloudReachBackApprovalHost(): JSX.Element | null {
   const [pending, setPending] = useState<readonly ApprovalRequestEvent[]>([]);
 
   useEffect(() => {
     let mounted = true;
+    // Withdrawn before the first snapshot answered: that snapshot, taken
+    // earlier, must not bring them back.
     const withdrawn = new Set<string>();
     const add = (event: ApprovalRequestEvent): void =>
       setPending((current) =>
@@ -38,6 +46,7 @@ export function CloudReachBackApprovalHost(): JSX.Element | null {
       .pendingRequests()
       .then((events) => {
         if (!mounted) return;
+        // Only what isn't queued already: a live event is newer than this.
         setPending((current) => [
           ...current,
           ...events.filter(
@@ -63,6 +72,7 @@ export function CloudReachBackApprovalHost(): JSX.Element | null {
       decision: ApprovalPromptDecision,
     ): Promise<void> => {
       if (current?.requestId !== requestId) return;
+      // Never a rule: whatever the card sends, this answers once.
       const once: ApprovalPromptDecision = {
         behavior: decision.behavior,
         scope: 'once',
@@ -82,6 +92,8 @@ export function CloudReachBackApprovalHost(): JSX.Element | null {
       } catch (caught) {
         reportClientAppError(caught);
       }
+      // A refused answer may only be stale (the policy moved on): keep the
+      // prompt, at main's current revision, while main still holds it.
       let live: ApprovalRequestEvent | undefined;
       if (!accepted) {
         try {

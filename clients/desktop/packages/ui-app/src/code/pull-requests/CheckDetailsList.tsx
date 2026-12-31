@@ -8,10 +8,22 @@ import type {
 
 interface CheckDetailsListProps {
   readonly checkDetails: readonly CheckDetail[];
+  /**
+   * When true, the list is capped in height and scrolls its overflow. Used by
+   * the top-bar CI hover popover and the framed activity card; the popped-out
+   * (frameless) activity card renders the full list without a scroll cap.
+   */
   readonly scrollable?: boolean;
+  /** Tailwind max-height class for the scroll container. */
   readonly scrollMaxHeightClassName?: string;
 }
 
+/**
+ * Shared "Checks (X/Y passing)" header plus the per-check list, ordered by
+ * status priority (pending → failing → passing → neutral → none). Rendered both
+ * inside the Pull Request activity card (`SingleRepoDetail`) and the worktree
+ * top-bar CI hover popover so the two surfaces stay in sync.
+ */
 export function CheckDetailsList({
   checkDetails,
   scrollable = false,
@@ -44,7 +56,7 @@ export function CheckDetailsList({
 
   return (
     <Stack gap="tight">
-      <p className="text-3xs font-medium fg-secondary">
+      <p className="text-3xs font-semibold fg-secondary">
         Checks ({passingCount}/{checkDetails.length} passing)
       </p>
       <div
@@ -55,6 +67,8 @@ export function CheckDetailsList({
         }
       >
         {sortedChecks.map((check, index) => (
+          // A flattened multi-repo list can repeat check names, so key by
+          // name+position rather than name alone.
           <div
             key={`${check.name}::${index}`}
             className="flex items-center justify-between gap-2 text-xs"

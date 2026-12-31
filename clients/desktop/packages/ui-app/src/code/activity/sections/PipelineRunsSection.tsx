@@ -74,6 +74,15 @@ function isStepComplete(status: string): boolean {
   ].includes(status);
 }
 
+/**
+ * Lay the run's jobs out in dependency tiers so the preview shows the same
+ * concurrency grouping the desktop does — parallel jobs share a dot group,
+ * dependent jobs start a new one (CAN-2511).
+ *
+ * Falls back to a single tier when the desktop projected no `needs` at all
+ * (older host): with no dependency data, claiming everything runs in parallel
+ * would be a guess, and one group is what this rendered before.
+ */
 function buildTiers(
   jobsList: readonly RemoteControlPipelineRunJob[],
 ): string[][] {
@@ -84,6 +93,9 @@ function buildTiers(
   const graph: Record<string, { needs: string[] }> = {};
   for (const job of jobsList) {
     graph[job.jobId] = {
+      // Drop dependencies on jobs absent from this run (e.g. a job that never
+      // expanded); `computeDagTiers` would otherwise treat the missing id as a
+      // depth-0 node and inflate every dependent's tier.
       needs: (job.needs ?? []).filter(
         (id) => known.has(id) && id !== job.jobId,
       ),
@@ -158,6 +170,16 @@ function PipelineRunRow({
   );
 }
 
+/**
+ * Display-only pipeline runs, for hosts whose `pipelines` capability is not
+ * `execute`.
+ *
+ * This deliberately renders NO run controls. It previously drew permanently
+ * disabled Retry / Start over chips with no-op handlers, which promised an
+ * action that could never happen (CAN-2865). A host that can drive runs
+ * supplies the shared `PipelineRunsSectionBody` rows through the panel's
+ * `sectionOverrides` seam instead.
+ */
 export interface PipelineRunsSectionProps {
   readonly runs: readonly RemoteControlPipelineRunProjection[];
 }

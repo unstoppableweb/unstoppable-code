@@ -56,6 +56,9 @@ export function PlanReadyPipelineModal({
     worktreeId,
   );
 
+  // A resolved worktree cwd means this surface runs in a worktree context, so
+  // it should also list `directory`/legacy pipelines (via the capability
+  // relation). Without a worktree cwd, fall back to `directory`.
   const executionScope =
     persistedExecutionScope ?? (cwd ? 'worktree' : 'directory');
   const resolvedCwd =

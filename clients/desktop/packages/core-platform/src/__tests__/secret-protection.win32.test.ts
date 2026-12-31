@@ -200,6 +200,7 @@ windows(
   () => {
     beforeAll(async () => {
       directory = mkdtempSync(join(tmpdir(), 'credential-native-'));
+      // Windows keeps loaded addons mapped until Jest exits; keep only that build in the ignored native cache.
       addon = join(
         root,
         '.cache/native-secret-protection',
@@ -278,6 +279,7 @@ windows(
         { windowsHide: true, timeout: 15000 },
       );
       principal = stdout.trim();
+      // Unsupported sessions fail qualification; they must not become an all-skipped pass.
       expect(await port().status(call())).toEqual({ state: 'unknown' });
     }, 300_000);
     afterAll(async () => {
@@ -315,6 +317,7 @@ windows(
             return service.deleteKeySlot(slot, options);
           },
         };
+        // Prompt absence is source-reviewed; this kit does not observe OS UI.
         return { port: wrapped, prompts: (): number => 0 };
       },
       { withFaults: false, slotPrefix: prefix },
@@ -499,6 +502,7 @@ windows(
           signal: controller.signal,
           mode: 'create',
         });
+        // The native worker sees an atomic cancellation flag even while waiting for another process.
         setImmediate(() => controller.abort(new Error('waiting')));
         await expect(pending).rejects.toThrow('waiting');
         const began = Date.now();
@@ -711,6 +715,7 @@ windows(
         const closed = once(hold.child, 'close');
         hold.child.kill();
         await closed;
+        // The independent native handle preserves the abandoned object, even before a waiter enters.
         expect(await port().readKeySlot({ name }, call())).toEqual({
           kind: 'present',
           material: new Uint8Array([37]),
@@ -732,6 +737,7 @@ windows(
       const files = ['credential-child.ts', 'credential-profile-child.ps1'];
       for (const file of files)
         copyFileSync(join(fixtures, file), join(directory, file));
+      // The runner's node.exe may live under an owner-only TEMP ancestor.
       const profileNode = join(directory, 'node.exe');
       copyFileSync(process.execPath, profileNode);
       const profileAddon = join(directory, 'profile.node');
@@ -807,6 +813,7 @@ windows(
         const diagnostics = [
           typeof stderr === 'string' ? stderr : profileStderr,
         ];
+        // A persists the report before deleting staging; timeout may bypass that finally.
         if (existsSync(diagnosticReport))
           diagnostics.push(
             readCredentialProfileDiagnostic(diagnosticReport, 16384),
@@ -819,6 +826,7 @@ windows(
           ])
             diagnostics.push(readCredentialProfileDiagnostic(join(stage, log)));
         else diagnostics.push('credential-profile staging-not-created');
+        // Jest reporters retain the thrown message even when stderr is buffered or omitted.
         throw new Error(
           `Independent credential profile failed.\n${diagnostics.join('\n')}`,
           { cause: error },
@@ -828,6 +836,8 @@ windows(
           `credential-profile launch:finished elapsedMs=${Math.round(performance.now() - profileStarted)}\n`,
         );
         releaseNative(retained);
+        // execFile's timeout can kill PowerShell before its finally runs.
+        // The marker is A-only and written only after exclusive protected creation.
         if (existsSync(stageCreated))
           rmSync(stage, {
             recursive: true,
@@ -845,6 +855,7 @@ windows(
     test.each(['missing', 'wrong', 'short', 'corrupt'])(
       'recovery with %s KEK preserves the database and never creates a replacement',
       async (failure) => {
+        // Real SQLite + native slots. ACLs/flush are independently qualified, not this recording store fixture.
         const folder = storeFolder();
         const store = await folder.opened();
         const service = port();
@@ -864,6 +875,7 @@ windows(
           });
           const header = store.header;
           if (!header) throw new Error('no vault header');
+          // Cached keys are not an immediate-revocation mechanism.
           if (failure === 'missing')
             await service.deleteKeySlot({ name }, call());
           else if (failure === 'corrupt') {

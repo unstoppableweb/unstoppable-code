@@ -13,19 +13,32 @@ import {
 } from './pipelineAssistantScope';
 
 export interface WorkflowChatScopeRequest {
+  /** The shown item (`workflowEditAssistantItemKey` or the Library's). */
   readonly itemKey: string;
+  /** The item's locator, or null for an item with no assistant. */
   readonly locator: () => Promise<WorkflowChatLocator | null>;
 }
 
 export interface WorkflowChatScopeState {
+  /** The resolved `wf-<uuid>` scope, or null while it resolves or failed. */
   readonly scopeId: string | null;
+  /** Main refused the scope: another owner, or the item has none. */
   readonly failed: boolean;
 }
 
+/**
+ * Resolves the assistant scope of the shown item (phase 01g2), and again
+ * whenever the item or the selected owner changes, and publishes it as the
+ * Pipeline Assistant's scope for that item. Until it resolves nothing is
+ * shown, except during an explicit draft-to-saved promotion handoff under the
+ * same owner where the active `wf-<uuid>` scope stays mounted while main
+ * confirms the promoted locator (phase 02b).
+ */
 export function useWorkflowChatScope(
   request: WorkflowChatScopeRequest | null,
 ): WorkflowChatScopeState {
   const itemKey = request?.itemKey ?? null;
+  // The effect runs per item; this is that item's locator.
   const locatorRef = useRef(request?.locator);
   locatorRef.current = request?.locator;
   const latestItemKeyRef = useRef<string | null>(itemKey);
@@ -99,6 +112,8 @@ export function useWorkflowChatScope(
       clearPromotedWorkflowScopeHandoff();
       usePipelineAssistantScopeStore.getState().setScope(null, null);
     }
+    // The owner this request is for: main refuses it once another is
+    // selected, even if this window hasn't seen the switch yet.
     const selection = captureWorkflowOwnerSelection();
     void (async (): Promise<{
       scopeId: string;
@@ -106,6 +121,7 @@ export function useWorkflowChatScope(
     }> => {
       const locator = await locate();
       if (locator === null) throw new Error('This item has no assistant.');
+      // A request superseded while its locator was read never reaches main.
       if (cancelled || !selection.isCurrent()) throw new Error('Superseded.');
       const scopeId = await resolvePipelineAssistantScope(
         locator,

@@ -1,4 +1,4 @@
-import { isAbsolute, join, relative, sep } from 'node:path';
+import * as nodePath from 'node:path';
 import type { IpcMainInvokeEvent } from 'electron';
 import { CanopyClientError } from '@canopy/core-client';
 import { CanopyOperationError } from '@canopy/core-runtime';
@@ -48,9 +48,37 @@ import {
   isAppManagedChatWorkspace,
 } from './paths';
 
+/*
+ * CAN-9910 s20v2: the four archived-containers execution IPC reads (list,
+ * one execution, a report, a step log) are served by the daemon only. There
+ * is no in-process read left to fall back to (Ruling 17:00): a daemon that
+ * is latched, unreachable, closes the session under the read, lapsed the
+ * lease, ran past the read's deadline or doesn't advertise version 2 of the
+ * read is refused as unavailable. Remote Control's tunnelled senders reach
+ * these handlers too and take the same route.
+ *
+ * Every read passes ONE admission gate: at most two on the daemon at once,
+ * four waiting per caller and sixteen in all, refused as busy past that. A
+ * read holds its slot from admission until the daemon answers it (a reply,
+ * an error or the isolated session closing at its 30 s deadline), even when its
+ * caller went away first. A local timeout cannot cancel daemon work, so freeing
+ * the slot early would put more than two there. A caller that goes away
+ * gets `cancelled` at once, and a read whose caller left before it was sent
+ * is never sent.
+ *
+ * The wire names a container by ids and a layout, never a folder. Replies
+ * name files relative to their execution's folder; main rebuilds the paths
+ * the renderer always got under its own archive folder, by path arithmetic,
+ * and checks them with the executor's own state parser.
+ */
+
+/** Sends main has on the daemon at once. */
 export const ARCHIVED_EXECUTION_SENDS_IN_FLIGHT = 2;
+/** Reads one caller (a window, or a Remote Control bridge) may have waiting. */
 export const ARCHIVED_EXECUTION_WAITING_PER_CALLER = 4;
+/** Reads every caller may have waiting together. */
 export const ARCHIVED_EXECUTION_WAITING_TOTAL = 16;
+/** Each read's deadline on the daemon. */
 export const ARCHIVED_EXECUTION_READ_DEADLINE_MS = 30_000;
 
 export type ArchivedExecutionOperation =
@@ -65,7 +93,12 @@ type Session = Awaited<
   ReturnType<typeof acquireDaemonArchiveReadSession>
 >['client'];
 type Sender = IpcMainInvokeEvent['sender'];
+type PathApi = Pick<
+  typeof nodePath,
+  'join' | 'relative' | 'isAbsolute' | 'sep'
+>;
 
+/** This route's own refusals, passed to the caller as they are. */
 const ownRefusals = new WeakSet<object>();
 
 function own(error: CanopyOperationError): CanopyOperationError {
@@ -115,6 +148,7 @@ function internalError(message: string): CanopyOperationError {
   );
 }
 
+/** Who a read is for, and a signal that aborts when it goes away. */
 export interface ArchivedExecutionReadCaller {
   readonly key: object;
   readonly signal: AbortSignal;
@@ -122,6 +156,11 @@ export interface ArchivedExecutionReadCaller {
 
 const callers = new WeakMap<Sender, ArchivedExecutionReadCaller>();
 
+/**
+ * One caller per renderer (an app window, or a Remote Control bridge's),
+ * whose signal aborts when it is destroyed, so its waiting reads leave the
+ * line and its sent reads answer `cancelled` at once.
+ */
 export function archivedExecutionReadCallerOf(
   sender: Sender,
 ): ArchivedExecutionReadCaller {
@@ -135,6 +174,7 @@ export function archivedExecutionReadCallerOf(
   return caller;
 }
 
+/** `promise`, or `cancelled` as soon as `signal` aborts. */
 function untilAborted<R>(
   promise: Promise<R>,
   signal: AbortSignal,
@@ -164,12 +204,14 @@ const availableSlots = Array.from(
 );
 const waiting: Waiter[] = [];
 
+/** A slot goes to the next read waiting, else back to the pool. */
 function releaseSlot(slot: number): void {
   const next = waiting.shift();
   if (next) next.admit(slot);
   else availableSlots.push(slot);
 }
 
+/** A slot, now or in arrival order; busy past the waiting bounds. */
 async function admit(caller: ArchivedExecutionReadCaller): Promise<number> {
   const available = availableSlots.pop();
   if (available !== undefined) return available;
@@ -198,6 +240,7 @@ async function admit(caller: ArchivedExecutionReadCaller): Promise<number> {
   });
 }
 
+/** Whether the daemon serves this read's version 2 (an attached older build may not). */
 function serves(
   session: Session,
   operation: ArchivedExecutionOperation,
@@ -218,6 +261,7 @@ function errorPayload(
     : undefined;
 }
 
+/** One table: what the caller gets for each outcome. */
 function callerError(error: unknown): unknown {
   if (typeof error === 'object' && error !== null && ownRefusals.has(error))
     return error;
@@ -228,6 +272,8 @@ function callerError(error: unknown): unknown {
   }
   const payload = errorPayload(error);
   if (payload === undefined) return error;
+  // A not_found with no code is the lapsed lease, not a missing file; a
+  // deadline or outage is retried as the same request.
   if (
     (payload.kind === 'not_found' && payload.code === undefined) ||
     payload.kind === 'deadline_exceeded' ||
@@ -235,8 +281,11 @@ function callerError(error: unknown): unknown {
     payload.kind === 'capability_unavailable'
   )
     return unavailableError();
+  // Too large stays typed (resource_exhausted), so IPC presents it as one.
   if (payload.code === 'core.archive.execution.tooLarge')
     return new CanopyOperationError(payload, error);
+  // The archive's other refusals keep the message main always threw, which
+  // the renderer shows as it is.
   if (payload.code?.startsWith('core.archive.'))
     return new Error(payload.message);
   return new CanopyOperationError(payload, error);
@@ -247,6 +296,7 @@ interface ReadOptions {
   signal: AbortSignal;
 }
 
+/** One read through the gate, on the daemon only. */
 async function readOnDaemon<R>(
   caller: ArchivedExecutionReadCaller,
   projectId: string,
@@ -255,6 +305,8 @@ async function readOnDaemon<R>(
 ): Promise<R> {
   try {
     if (caller.signal.aborted) throw cancelledError();
+    // The archive list's host table (all hosts today); an unselected host
+    // refuses, never reads in process.
     if (!selectDaemonArchiveListRead()) throw unavailableError();
     if (getElectronDaemonHealth().isLatched()) throw unavailableError();
     const slot = await admit(caller);
@@ -263,7 +315,9 @@ async function readOnDaemon<R>(
     let reusable = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      // The daemon may have been latched while this read waited.
       if (getElectronDaemonHealth().isLatched()) throw unavailableError();
+      // An archive or restore main is committing lands before the daemon reads.
       await untilAborted(
         import('./archived-containers').then((archives) =>
           archives.waitForArchivedContainerWrites(projectId),
@@ -274,12 +328,18 @@ async function readOnDaemon<R>(
         acquireDaemonArchiveReadSession(slot),
         caller.signal,
       );
+      // The caller may have left, or the daemon latched, while the session
+      // was acquired.
       if (caller.signal.aborted) throw cancelledError();
       if (getElectronDaemonHealth().isLatched()) throw unavailableError();
       const session = connection.client;
+      // Capture the original transport before the lease can reconnect. A
+      // binding without a physical close notification cannot enforce the cap.
       const transportClosed = session.connection.transportClosed;
       if (!transportClosed || !serves(session, operation))
         throw unavailableError();
+      // Only the daemon deadline can abandon a sent read. Caller cancellation
+      // ends its own wait but leaves this slot occupied until settlement.
       const wire = new AbortController();
       const deadlineAt = new Date(
         Date.now() + ARCHIVED_EXECUTION_READ_DEADLINE_MS,
@@ -295,6 +355,9 @@ async function readOnDaemon<R>(
       });
       sent = untilAborted(query, deadline.signal, unavailableError).catch(
         async (error: unknown) => {
+          // core-client can time out first and abandon its response id.
+          // Both close methods can settle as soon as the local receive loop
+          // ends. Keep the slot fenced until the original duplex closes.
           if (
             deadline.signal.aborted ||
             session.signal.aborted ||
@@ -302,6 +365,7 @@ async function readOnDaemon<R>(
           ) {
             reusable = false;
             deadline.abort();
+            // The lifetime fence may already reject a method synchronously.
             await Promise.allSettled([
               Promise.resolve().then(() => session.close()),
               Promise.resolve().then(() => connection.close()),
@@ -332,6 +396,11 @@ async function readOnDaemon<R>(
   }
 }
 
+/**
+ * The wire parameters, checked against the operation's own schema before the
+ * read takes a slot: an oversized id never waits in the queue. The message
+ * echoes nothing of the request.
+ */
 function checked<P>(operation: ArchivedExecutionOperation, params: P): P {
   if (
     !CORE_ARCHIVE_EXECUTION_QUERY_DEFINITIONS[operation].params.safeParse(
@@ -358,47 +427,69 @@ function containerParams(request: ArchivedContainerIdentityRequest): {
   };
 }
 
-function isInside(root: string, path: string): boolean {
-  const fromRoot = relative(root, path);
+function isInside(root: string, path: string, pathApi: PathApi): boolean {
+  const relative = pathApi.relative(root, path);
   return (
-    fromRoot !== '' &&
-    fromRoot !== '..' &&
-    !fromRoot.startsWith(`..${sep}`) &&
-    !isAbsolute(fromRoot)
+    relative !== '' &&
+    relative !== '..' &&
+    !relative.startsWith(`..${pathApi.sep}`) &&
+    !pathApi.isAbsolute(relative)
   );
 }
 
+/** An archive-relative path under the execution's folder; null when it isn't one. */
 export function archivedExecutionFilePath(
   executionsDir: string,
   executionId: string,
   relativePath: string,
+  pathApi: PathApi = nodePath,
 ): string | null {
   if (!isArchiveRelativePath(relativePath)) return null;
-  const path = join(executionsDir, executionId, ...relativePath.split('/'));
-  return isInside(join(executionsDir, executionId), path) ? path : null;
+  const path = pathApi.join(
+    executionsDir,
+    executionId,
+    ...relativePath.split('/'),
+  );
+  return isInside(pathApi.join(executionsDir, executionId), path, pathApi)
+    ? path
+    : null;
 }
 
+/**
+ * A served state as the renderer always got it: origin paths back in place
+ * and each artifact path under this container's executions folder. One that
+ * doesn't resolve there is left out. Pure path arithmetic.
+ */
 export function rehydrateArchivedExecutionRecord(
   served: ArchiveExecutionState,
   executionsDir: string,
+  pathApi: PathApi = nodePath,
 ): Record<string, unknown> {
   const record: Record<string, unknown> = { ...served };
   delete record.pathForm;
   delete record.origin;
+  // Artifacts first: the origin's paths are put back as recorded. The
+  // executor's output-dir env names the run's own (archived) folder.
   return restoreArchiveExecutionOrigin(
     mapArchiveExecutionOutputDirEnv(
       mapArchiveExecutionArtifactPaths(
         record,
-        (relativePath) =>
-          archivedExecutionFilePath(executionsDir, served.id, relativePath) ??
-          undefined,
+        (relative) =>
+          archivedExecutionFilePath(
+            executionsDir,
+            served.id,
+            relative,
+            pathApi,
+          ) ?? undefined,
       ),
-      (entry) => (entry === '' ? join(executionsDir, served.id) : entry),
+      (entry) =>
+        entry === '' ? pathApi.join(executionsDir, served.id) : entry,
     ),
     served.origin,
   );
 }
 
+/** The served state, rebuilt and checked by the executor's own state parser. */
 function rehydrateArchivedExecution(
   served: ArchiveExecutionState,
   executionId: string,
@@ -416,20 +507,26 @@ function rehydrateArchivedExecution(
   } catch {
     throw internalError('The daemon answered with an invalid execution.');
   }
+  // The daemon's parse already backfilled a legacy run's inputs; this second
+  // parse sees them and would call them persisted.
   const persisted: unknown = served.inputs_persisted;
   if (typeof persisted === 'boolean') state.inputs_persisted = persisted;
   return state;
 }
 
+/** The step log's locator: its recorded path inside the execution, else the step. */
 export function archivedStepLogLocator(
   request: ArchivedContainerReadExecutionStepLogRequest,
+  pathApi: Pick<PathApi, 'sep'> = nodePath,
 ): ArchiveExecutionLogLocator {
   if (request.logFilePath) {
     const relativePath = archiveRelativeOutputPath(
       request.logFilePath,
       request.executionId,
-      sep === '\\' ? '\\' : '/',
+      pathApi.sep === '\\' ? '\\' : '/',
     );
+    // A recorded path that doesn't resolve inside its execution is refused,
+    // as main always refused it.
     if (relativePath === null) throw new Error('Invalid archived output path');
     return { kind: 'relativePath', relativePath };
   }
@@ -445,6 +542,7 @@ export function archivedStepLogLocator(
   };
 }
 
+/** `archived-containers:list-executions`, validated by the IPC handler. */
 export async function listArchivedExecutionsOnDaemon(
   sender: Sender,
   request: ArchivedContainerIdentityRequest,
@@ -479,6 +577,7 @@ export async function listArchivedExecutionsOnDaemon(
   };
 }
 
+/** `archived-containers:read-execution`, validated by the IPC handler. */
 export async function readArchivedExecutionOnDaemon(
   sender: Sender,
   request: ArchivedContainerReadExecutionRequest,
@@ -505,6 +604,7 @@ export async function readArchivedExecutionOnDaemon(
   );
 }
 
+/** `archived-containers:read-execution-report`, validated by the IPC handler. */
 export async function readArchivedExecutionReportOnDaemon(
   sender: Sender,
   request: ArchivedContainerReadExecutionReportRequest,
@@ -540,10 +640,13 @@ export async function readArchivedExecutionReportOnDaemon(
   };
 }
 
+/** `archived-containers:read-execution-step-log`, validated by the IPC handler. */
 export async function readArchivedExecutionStepLogOnDaemon(
   sender: Sender,
   request: ArchivedContainerReadExecutionStepLogRequest,
 ): Promise<ArchivedContainerReadExecutionStepLogResponse> {
+  // Ruling 11:50 applies the same bounded prefix to every sender.
+  // Refused before it takes a slot.
   const params = checked('core.archive.execution.log.read', {
     ...containerParams(request),
     executionId: request.executionId,
@@ -564,15 +667,18 @@ export async function readArchivedExecutionStepLogOnDaemon(
   };
 }
 
+/** An attachment file path under the container's attachments folder; null when invalid. */
 export function archivedAttachmentFilePath(
   attachmentsDir: string,
   filename: string,
+  pathApi: PathApi = nodePath,
 ): string | null {
   if (!isArchiveAttachmentFilename(filename)) return null;
-  const path = join(attachmentsDir, filename);
-  return isInside(attachmentsDir, path) ? path : null;
+  const path = pathApi.join(attachmentsDir, filename);
+  return isInside(attachmentsDir, path, pathApi) ? path : null;
 }
 
+/** `archived-containers:list-attachments` (CAN-9908), validated by the IPC handler. */
 export async function listArchivedAttachmentsOnDaemon(
   sender: Sender,
   request: ArchivedContainerIdentityRequest,
@@ -628,6 +734,7 @@ export async function listArchivedAttachmentsOnDaemon(
   return { attachments };
 }
 
+/** `archived-containers:list-plans` (CAN-9910 S-AP), validated by the IPC handler. */
 export async function listArchivedPlansOnDaemon(
   sender: Sender,
   request: ArchivedContainerIdentityRequest,

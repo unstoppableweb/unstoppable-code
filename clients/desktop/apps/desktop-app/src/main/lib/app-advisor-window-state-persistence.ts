@@ -32,7 +32,9 @@ export async function writeAppAdvisorWindowStateToPreferences(
 ): Promise<void> {
   try {
     await writePreferences({ appAdvisorDialogBounds: bounds });
-  } catch {}
+  } catch {
+    // Window state is opportunistic; a later preference save can recreate it.
+  }
 }
 
 export function saveAppAdvisorWindowStateWithWriter(

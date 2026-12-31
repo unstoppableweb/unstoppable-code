@@ -1,3 +1,7 @@
+// The IBM Bob inference adapter, shared by the desktop loopback broker and the
+// cloud gateway forward: one request in a client protocol becomes one Bob
+// Chat Completions request, and Bob's answer becomes that protocol's answer.
+
 import {
   AnthropicStreamTranslator,
   anthropicMessageFromChat,
@@ -22,14 +26,24 @@ import {
   stringField,
 } from './shared';
 
+/** The client protocol a harness speaks to the adapter. */
 export type BobClientApi = 'anthropic-messages' | 'responses';
 
+/** Bob's Chat Completions path under the stored `/inference` base URL. */
 export const IBM_BOB_CHAT_COMPLETIONS_PATH = '/v1/chat/completions';
 
+/** Largest non-streamed Bob body the adapter reads. */
 const MAX_BOB_RESPONSE_BYTES = 16 * 1024 * 1024;
+/** Largest error body read for its message. */
 const MAX_BOB_ERROR_BYTES = 64 * 1024;
+/** Longest wait for an error body; past it the status alone is reported. */
 const BOB_ERROR_BODY_TIMEOUT_MS = 10_000;
 
+/**
+ * The client path a broker route received, as the client protocol. The
+ * Claude route serves `/v1/messages` (and `/count_tokens`) under the gateway
+ * root; the Codex route serves `/responses` under `{root}/v1`.
+ */
 export function bobClientRequestForPath(
   apiPath: string,
 ): { readonly api: BobClientApi; readonly countTokens: boolean } | undefined {
@@ -41,6 +55,7 @@ export function bobClientRequestForPath(
   return undefined;
 }
 
+/** Where a broker sends a translated request, relative to the route root. */
 export function bobUpstreamPathForClientPath(apiPath: string): string {
   return apiPath === '/responses'
     ? '/chat/completions'
@@ -55,10 +70,12 @@ export type BobPreparedRequest =
       readonly translation: TranslatedRequest | TranslatedResponsesRequest;
     }
   | {
+      /** Answered here without contacting Bob. */
       readonly kind: 'respond';
       readonly response: Response;
     };
 
+/** A client error in the client's own error shape. */
 export function bobClientError(
   api: BobClientApi,
   status: number,
@@ -111,6 +128,10 @@ function openAiErrorType(status: number): string {
   return 'invalid_request_error';
 }
 
+/**
+ * Translate one client request. Token counting has no Bob counterpart, so it
+ * is refused rather than estimated: Claude Code falls back to its own count.
+ */
 export function prepareBobRequest(
   api: BobClientApi,
   body: Uint8Array,
@@ -146,10 +167,13 @@ export function prepareBobRequest(
   }
 }
 
+/** Headers for every Bob request: the key only as `x-api-key`. */
 export function ibmBobRequestHeaders(
   apiKey: string,
   userAgent: string,
 ): Record<string, string> {
+  // Bob reads `Authorization` first when present and refuses an Inference
+  // key there, so it is never sent beside the key.
   return {
     'content-type': 'application/json',
     accept: 'application/json, text/event-stream',
@@ -158,6 +182,11 @@ export function ibmBobRequestHeaders(
   };
 }
 
+/**
+ * Move a bearer credential a host applied into Bob's `x-api-key` header. The
+ * desktop broker's credential lease writes `Authorization`; Bob must never
+ * see it.
+ */
 export function moveBearerToApiKeyHeader(headers: Headers): void {
   const authorization = headers.get('authorization');
   headers.delete('authorization');
@@ -166,8 +195,23 @@ export function moveBearerToApiKeyHeader(headers: Headers): void {
   if (key) headers.set('x-api-key', key);
 }
 
+/**
+ * The `User-Agent` every Bob request carries. Bob's Cloudflare edge answers
+ * other agents, including one naming this app, with an HTML 403 before the
+ * key is checked (live, 2026-12-03 and 2026-12-04). IBM's own open-source
+ * Bob integration, IBM/VIBE `backend/src/services/llm-config-service.ts`
+ * (`callBob`), sends this same value. It is a product decision to match it
+ * until IBM names a supported client identity; replace it when IBM does.
+ */
 export const IBM_BOB_CLIENT_USER_AGENT = 'bob-ide/2.0.1';
 
+/**
+ * The `User-Agent` a host sends: the Bob client identity the edge admits,
+ * then this app's own name as a `compatible` comment (for example
+ * `bob-ide/2.0.1 (compatible; canopy-desktop/1.2.3)`). Hosts pass a client
+ * token built from the brand helpers, never a literal product name. The edge
+ * admitted this form for both brands in a live check on 2026-12-04.
+ */
 export function ibmBobUserAgent(client: string): string {
   const token = client
     .replace(/[^A-Za-z0-9._/-]+/g, '-')
@@ -224,7 +268,15 @@ async function readLimited(
   return new TextDecoder().decode(joined);
 }
 
-export type BobFailureKind = 'perimeter' | 'credential' | 'refused' | 'other';
+/** How a failed Bob response reads, before it is translated. */
+export type BobFailureKind =
+  /** Bob's network edge (an HTML page) refused it; the key was never checked. */
+  | 'perimeter'
+  /** Bob refused the key. */
+  | 'credential'
+  /** Bob refused this request or account (model or route access). */
+  | 'refused'
+  | 'other';
 
 export function classifyBobFailure(
   status: number,
@@ -234,12 +286,16 @@ export function classifyBobFailure(
   const html =
     contentType?.toLowerCase().includes('text/html') === true ||
     /^\s*<(!doctype|html)/i.test(bodyText);
+  // Only an access refusal reads as the edge's. An HTML 429 or 5xx (for
+  // example Cloudflare's rate-limit or origin-error pages) keeps its status
+  // so the harness retries it.
   if (html && (status === 401 || status === 403)) return 'perimeter';
   if (status === 401) return 'credential';
   if (status === 402 || status === 403) return 'refused';
   return 'other';
 }
 
+/** Bob's own error message, bounded and with the key removed. */
 export function bobErrorMessage(
   bodyText: string,
   redact: readonly string[] = [],
@@ -266,9 +322,15 @@ export const IBM_BOB_PERIMETER_MESSAGE =
 export interface BobAdaptedResponse {
   readonly response: Response;
   readonly failure?: BobFailureKind;
+  /** The cleaned message an error response carries, for hosts that reword it. */
   readonly message?: string;
 }
 
+/**
+ * Bob's answer in the client protocol. Errors keep their status with the
+ * client's error shape; a perimeter refusal keeps 403 and says the key was
+ * not checked, so no host marks it rejected.
+ */
 export async function adaptBobResponse(
   prepared: Extract<BobPreparedRequest, { kind: 'forward' }>,
   upstream: Response,
@@ -289,6 +351,7 @@ export async function adaptBobResponse(
         ? IBM_BOB_PERIMETER_MESSAGE
         : (bobErrorMessage(text, options.redact) ??
           `IBM Bob returned HTTP ${String(upstream.status)}.`);
+    // An edge refusal never answers 401: no host may read it as a bad key.
     const response = bobClientError(
       api,
       failure === 'perimeter' ? 403 : upstream.status,
@@ -377,6 +440,11 @@ interface StreamTranslator {
   readonly done: boolean;
 }
 
+/**
+ * Pull-driven, so a slow client slows the read from Bob. Cancelling the
+ * result (a client that left) cancels Bob's body. An upstream that breaks
+ * mid-stream ends with the protocol's error event, never a made-up finish.
+ */
 function translateEventStream(
   body: ReadableStream<Uint8Array>,
   translator: StreamTranslator,
@@ -399,6 +467,8 @@ function translateEventStream(
             return;
           }
           const out: Uint8Array[] = [];
+          // Bob's `: ping` comments are relayed as keepalives, so a long wait
+          // for the first token doesn't trip an idle timeout downstream.
           const relay = (event: SseEvent): void => {
             if (event.comment) {
               if (!translator.done) out.push(SSE_KEEPALIVE);

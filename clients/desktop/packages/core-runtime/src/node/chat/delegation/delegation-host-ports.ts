@@ -5,11 +5,17 @@ import {
   type ChatInstallSlot,
 } from '../install-slot';
 
+/** What the delegation store reads from its host: the OS and the brand's tool namespace. */
 export interface DelegationHostPorts {
   readonly operatingSystem: () => PlatformOperatingSystem | null;
   readonly toolsNamespace: string;
 }
 
+/**
+ * The delegation store reads its host only through the ports its host
+ * installed. With none installed every read refuses, so no permission or
+ * rename rule is ever chosen without the host's answer.
+ */
 export class DelegationHostPortsUnavailableError extends Error {
   readonly code = 'delegation_host_ports_unavailable';
 
@@ -31,6 +37,10 @@ export class DelegationHostPortsConflictError extends Error {
 const portsSlot: ChatInstallSlot<DelegationHostPorts> =
   emptyChatInstallSlot<DelegationHostPorts>();
 
+/**
+ * Installs the host's ports once, as `installIntoChatSlot` does; ports with the
+ * same members join the live installation. Returns the uninstall handle.
+ */
 export function installDelegationHostPorts(
   ports: DelegationHostPorts,
 ): () => void {

@@ -1,16 +1,22 @@
 import { Fragment, useState, type JSX } from 'react';
 import { Notice, NoticeButton } from '@canopy/ui-shared/components';
 
+/** An organization skill or plugin a chat picked that its project no longer shares. */
 export interface OrganizationItemLeftOut {
+  /** Stable identity of the picked ref. */
   readonly key: string;
+  /** The item's name. */
   readonly name: string;
 }
 
 export interface OrganizationItemsLeftOutNoticeProps {
+  /** The chat's organization picks that no longer load (CAN-6240). */
   readonly items: readonly OrganizationItemLeftOut[];
+  /** Takes them out of the chat's picks; rejects when it couldn't. */
   readonly onRemove: () => Promise<void>;
 }
 
+/** `Review`, `Review and Lint`, `Review, Lint and Deploy`. */
 function ItemList({
   items,
 }: {
@@ -29,6 +35,11 @@ function ItemList({
   );
 }
 
+/**
+ * Names the organization skills and plugins this chat picked that its
+ * project no longer shares, so they stopped loading (CAN-6240), with a
+ * button to take them out of the chat. Hidden for this view once dismissed.
+ */
 export function OrganizationItemsLeftOutNotice({
   items,
   onRemove,

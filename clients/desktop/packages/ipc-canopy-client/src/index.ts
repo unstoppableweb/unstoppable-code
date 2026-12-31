@@ -1,6 +1,9 @@
 export { createIpcCanopyClient } from './client';
+// A paired chat's plan approval in the desktop main window (CAN-8569).
 export {
   createChatRecoveryHandlers,
+  // The desktop composer's gateway failure notice reads the same event
+  // (CAN-9268).
   decodeGatewayTurnFailure,
 } from './chat-recovery';
 export type {
@@ -34,7 +37,9 @@ export {
   intersectCanopyCapabilities,
   type CapabilityLimit,
 } from './capabilities';
+// A paired chat's delegate pages read through that computer (CAN-9185).
 export { createChannelTranscriptReadClient } from './transcript-reads';
 export type { WireFileTreeRoot } from './wire';
 export { languageForPath } from './projections';
+// The Bots rail's hover card on web reads Bot chat lists (CAN-10656).
 export { APP_ADVISOR_CHATS_MAX_ENTRIES } from './orchestrator';

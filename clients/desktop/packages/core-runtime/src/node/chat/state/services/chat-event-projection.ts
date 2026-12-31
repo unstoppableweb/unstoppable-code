@@ -1,8 +1,6 @@
 import type { TranscriptTurnSummary } from '@canopy/agent-transcript/transcript-storage';
 import { readMcpActivationRecord } from '@canopy/protocol/mcp-servers';
 import { isInternalChatRequest } from '@canopy/agent-transcript/chat-state/internal-chat-row';
-import { isInputLedger } from '@canopy/agent-transcript/chat-state/chat-input-delivery';
-import { inputRowsHoldEgress } from '@canopy/agent-transcript/chat-state/input-egress';
 import type {
   ArchivedChatEntry,
   ArchivedChatSummary,
@@ -22,11 +20,23 @@ import type {
   CoreChatTabFacts,
   CoreChatWatcherInputs,
 } from '@canopy/protocol/canopy-core';
-import { projectUndeliveredInputs } from './chat-input-delivery-state';
 import { isVisibleOutputRow } from './chat-markers';
 import type { ChatStateCommit } from './chat-state-contracts';
 import type { CanonicalChatState } from './chat-state-reducer';
 
+/*
+ * CAN-9199 S26: the chat event projections Electron main's ChatStateService
+ * and `core.chat.events`, and the daemon chat host's `core.chat.events`,
+ * share. Pure: no Electron, no I/O. A committed batch becomes a
+ * `ChatStateChangedEvent` (`chatStateChangedEventFromCommit`), and that event
+ * becomes a portable stream item (`projectPortableChatEvent`).
+ */
+
+/**
+ * The host's archive summary (restore window, provider): Electron main's
+ * `lib/chat-archives`, the daemon's chat host ports. Injected, so this module
+ * reaches no host port.
+ */
 export type ArchivedChatSummarizer = (
   entry: ArchivedChatEntry,
   now: number,
@@ -36,12 +46,15 @@ type ChatStateProjectionOptions =
   | number
   | {
       now?: number;
+      /** Needed only for `archive.upserted`; without it that mutation throws. */
       toArchivedSummary?: ArchivedChatSummarizer;
       snapshot?: Pick<CanonicalChatState, 'runtimeByChatId'> &
         Partial<Pick<CanonicalChatState, 'tabsFile'>>;
+      /** Chats the commit raised; others get no marker-only patch. */
       markerRaisedChatIds?: readonly string[];
     };
 
+/** Project private queue rows out of runtime state sent to outward consumers. */
 export function projectChatRuntime(
   runtime: ChatRuntimeState,
 ): ChatRuntimeState {
@@ -66,6 +79,10 @@ export function projectChatRuntime(
   };
 }
 
+/**
+ * CAN-10128: a chat tab's stored message count, the one count both chat
+ * hosts and Electron main's empty-chat reuse read.
+ */
 export function chatTabMessageCount(tab: PersistedChatTab): number {
   return (
     tab.transcript?.messageCount ??
@@ -74,27 +91,21 @@ export function chatTabMessageCount(tab: PersistedChatTab): number {
   );
 }
 
-export function chatTabUserMessageCount(
-  tab: PersistedChatTab,
-): number | undefined {
-  if (!tab.transcript)
-    return tab.messages.filter((message) => message.role === 'user').length;
-  const { messageCount, userMessageCount } = tab.transcript;
-  return userMessageCount ?? (messageCount === 0 ? 0 : undefined);
-}
-
+/**
+ * CAN-10126: the chat row facts `core.chat.snapshot.get` carries on a chat
+ * tab, from the one reduction Electron main's adapter, the daemon chat host
+ * and the legacy chat row share. Counts, flags and model ids only.
+ */
 export function projectChatTabFacts(tab: PersistedChatTab): CoreChatTabFacts {
   const selections = tab.pluginSelections;
   const stale = tab.staleSessionDetected;
-  const userMessageCount = chatTabUserMessageCount(tab);
   return {
+    // CAN-10128: what an agent creation reads to reuse an empty chat.
     messageCount: chatTabMessageCount(tab),
-    ...(userMessageCount === undefined ? {} : { userMessageCount }),
+    // CAN-10128: what the last agent response reports as its disposition.
     turnOutcomes: chatTurnOutcomes(tab),
+    // CAN-10128: what App Advisor chat watchers recover from.
     watcherInputs: chatWatcherInputs(tab),
-    ...(tab.inputDelivery === undefined || isInputLedger(tab.inputDelivery)
-      ? { inputsHoldEgress: inputRowsHoldEgress(tab) }
-      : {}),
     ...(tab.defaultStampModel === undefined
       ? {}
       : { defaultStampModel: tab.defaultStampModel }),
@@ -117,6 +128,8 @@ export function projectChatTabFacts(tab: PersistedChatTab): CoreChatTabFacts {
     ...(stale
       ? {
           staleSession: {
+            // Every snapshot read projects this, so a stale record written
+            // without its text must not fail the scope's read.
             droppedMessageLength:
               typeof stale.droppedMessageText === 'string'
                 ? stale.droppedMessageText.length
@@ -131,6 +144,7 @@ export function projectChatTabFacts(tab: PersistedChatTab): CoreChatTabFacts {
   };
 }
 
+/** CAN-10126: the evidence behind a chat's runtime status, as flags. */
 export function projectChatRuntimeEvidence(
   runtime: ChatRuntimeState,
 ): CoreChatRuntimeEvidence {
@@ -168,6 +182,9 @@ export function projectChatStateChanges(
       : options.snapshot?.tabsFile?.tabs.find(
           (candidate) => candidate.id === chatId,
         );
+  // The reducer raises a chat's marker revision (CAN-7866) beyond what the
+  // mutation names, so every push carries the committed one: other windows
+  // and controllers acknowledge with it.
   const withMarkerRevision = (change: ChatStateChange): ChatStateChange[] => {
     const chatId =
       change.type === 'tab.upserted'
@@ -176,14 +193,17 @@ export function projectChatStateChanges(
           ? change.tabId
           : change.type === 'pending_question.upserted'
             ? change.question.chatId
-            : change.type === 'message.upserted' &&
+            : // Only a visible assistant row raises the marker.
+              change.type === 'message.upserted' &&
                 change.message.role === 'assistant' &&
                 change.message.hidden !== true
               ? change.chatId
-              : change.type === 'messages.replaced' &&
+              : // So does one a transcript replacement commits.
+                change.type === 'messages.replaced' &&
                   change.messages.some(isVisibleOutputRow)
                 ? change.chatId
-                : change.type === 'runtime.patched' &&
+                : // A turn's end raises it where the runtime records the end.
+                  change.type === 'runtime.patched' &&
                     (change.runtime.turn?.endedTurnIds.length ?? 0) > 0
                   ? change.chatId
                   : undefined;
@@ -198,6 +218,7 @@ export function projectChatStateChanges(
       return change.patch.markerRevision === markerRevision
         ? [change]
         : [{ ...change, patch: { ...change.patch, markerRevision } }];
+    // With the commit's raised chats known, they get the patch below.
     return chatId === undefined || markerRaised !== undefined
       ? [change]
       : [
@@ -241,6 +262,8 @@ export function projectChatStateChanges(
           'trackedPlanId' in patch ||
           'turnEnds' in patch;
         if (!projectsPlan && !('modelConfig' in patch)) return mutation;
+        // The reducer merges sparse writes. Paired phones replace the entire
+        // modelConfig on a push, so send this commit's value or a clear.
         return {
           ...mutation,
           patch: {
@@ -295,6 +318,8 @@ export function projectChatStateChanges(
   const changes = mutations.flatMap((mutation): ChatStateChange[] =>
     withMarkerRevision(projectChange(mutation)),
   );
+  // Each chat the commit raised gets its revision once, whichever mutation
+  // raised it; a tab change that already carries it needs no patch.
   for (const chatId of markerRaised ?? []) {
     const markerRevision = snapshotTab(chatId)?.markerRevision;
     if (
@@ -318,6 +343,7 @@ export function projectChatStateChanges(
   return changes;
 }
 
+/** The chats a commit changed or removed, as its mutations name them. */
 export function chatStateCommitTabDelta(commit: ChatStateCommit): {
   changedTabIds: Set<string>;
   removedTabIds: Set<string>;
@@ -355,6 +381,13 @@ export function chatStateCommitTabDelta(commit: ChatStateCommit): {
   return { changedTabIds, removedTabIds };
 }
 
+/**
+ * The `ChatStateChangedEvent` a committed batch publishes: the projected
+ * mutations, the commit's card and initiated changes, and a
+ * `transcript.updated` for each changed chat with a transcript. An advance
+ * that changed nothing a window shows still carries its chat's unchanged
+ * transcript descriptor, so subscribers' revision chain has no gap.
+ */
 export function chatStateChangedEventFromCommit(
   commit: ChatStateCommit,
   eventId: string,
@@ -417,8 +450,15 @@ export function chatStateChangedEventFromCommit(
   return event;
 }
 
+/** CAN-10128: how many turn outcomes a chat tab's facts carry. */
 export const CHAT_TURN_OUTCOME_LIMIT = 8;
 
+/**
+ * CAN-10128: the one reduction of a chat tab's turn outcomes. Rows, then each
+ * row's attempts, in stored order; per root user message the attempt with the
+ * greatest `turnSettledAt ?? createdAt` wins, a tie going to the later one.
+ * Newest first, at most {@link CHAT_TURN_OUTCOME_LIMIT}.
+ */
 export function chatTurnOutcomes(
   tab: PersistedChatTab,
 ): NonNullable<CoreChatTabFacts['turnOutcomes']> {
@@ -442,8 +482,22 @@ export function chatTurnOutcomes(
     .slice(0, CHAT_TURN_OUTCOME_LIMIT);
 }
 
+/** CAN-10128: how many ledger inputs a chat tab's watcher facts carry. */
 export const CHAT_WATCHER_INPUT_LIMIT = 32;
 
+/**
+ * CAN-10128: the one reduction of the input ledger evidence App Advisor chat
+ * watchers recover from, the same on every host and route.
+ *
+ * - `start`: the first row by `createdAt`, then stored index; on it, the
+ *   first attempt in stored order rooted at that row and admitted or picked
+ *   up. Its time is the stored chat-start marker when it parses, else the
+ *   attempt's admission, else the row's acceptance. A first row without such
+ *   an attempt (a steer) means no start.
+ * - `rows`: newest `createdAt` first (ties: later stored index first), at
+ *   most `limit` ({@link CHAT_WATCHER_INPUT_LIMIT} on the wire); `settled` holds the row's own
+ *   rooted attempts that carry an outcome and a settle time, in stored order.
+ */
 export function chatWatcherInputs(
   tab: PersistedChatTab,
   limit = CHAT_WATCHER_INPUT_LIMIT,
@@ -488,6 +542,11 @@ export function chatWatcherInputs(
   return { start, rows, truncated: ordered.length > limit };
 }
 
+/**
+ * CAN-10128: each queued user message's queue id and user message id, the
+ * one reduction both chat hosts send on a runtime record. Internal requests
+ * are left out, as {@link projectChatRuntime} leaves them out.
+ */
 export function chatQueuedInputs(
   runtime: Pick<ChatRuntimeState, 'queuedMessages'>,
 ): Array<{ queueId: string; inputId: string }> {
@@ -499,68 +558,22 @@ export function chatQueuedInputs(
   );
 }
 
-const HOST_ATTACHMENT_FIELDS = [
-  'attachmentPaths',
-  'attachmentPromptContexts',
-] as const;
-
-function namesHostFiles(message: object): boolean {
-  const filled = (value: unknown): boolean =>
-    Array.isArray(value) && value.length > 0;
-  const blocks: unknown = Reflect.get(message, 'blocks');
-  return (
-    HOST_ATTACHMENT_FIELDS.some((field) =>
-      filled(Reflect.get(message, field)),
-    ) ||
-    (Array.isArray(blocks) &&
-      blocks.some(
-        (block: unknown) =>
-          typeof block === 'object' &&
-          block !== null &&
-          Reflect.get(block, 'type') === 'file_references' &&
-          filled(Reflect.get(block, 'references')),
-      ))
-  );
-}
-
+/**
+ * CAN-10128: the one hidden-row rule of a portable transcript page, shared
+ * by Electron main's read adapter and the daemon. Hidden rows stay on the
+ * host. A primary raw page (no view, no delegation target) that dropped one
+ * names every row's raw ordinal, so a reader can tell the gap from a short
+ * page; the turn view already keeps its ordinals.
+ */
 export function portableTranscriptRows<
-  Message extends {
-    id: string;
-    role: string;
-    timestamp: number;
-    hidden?: boolean;
-  },
+  Message extends { id: string; hidden?: boolean },
 >(
-  page: {
-    messages: Message[];
-    before?: number;
-    view?: 'turns';
-    messageOrdinals?: Record<string, number>;
-  },
+  page: { messages: Message[]; before?: number },
   primaryRaw: boolean,
-): {
-  messages: Array<Message & { hasAttachments?: true }>;
-  messageOrdinals?: Record<string, number>;
-  hiddenUserMessages?: { ordinal: number; timestamp: number }[];
-} {
-  const messages = page.messages
-    .filter((message) => !message.hidden)
-    .map((message): Message & { hasAttachments?: true } =>
-      namesHostFiles(message) ? { ...message, hasAttachments: true } : message,
-    );
-  if (messages.length === page.messages.length) return { messages };
-  if (page.view === 'turns') {
-    const hiddenUserMessages = page.messages.flatMap((message) => {
-      const ordinal = page.messageOrdinals?.[message.id];
-      return message.hidden && message.role === 'user' && ordinal !== undefined
-        ? [{ ordinal, timestamp: message.timestamp }]
-        : [];
-    });
-    return hiddenUserMessages.length > 0
-      ? { messages, hiddenUserMessages }
-      : { messages };
-  }
-  if (!primaryRaw) return { messages };
+): { messages: Message[]; messageOrdinals?: Record<string, number> } {
+  const messages = page.messages.filter((message) => !message.hidden);
+  if (!primaryRaw || messages.length === page.messages.length)
+    return { messages };
   const start = page.before ?? 0;
   return {
     messages,
@@ -570,6 +583,8 @@ export function portableTranscriptRows<
   };
 }
 
+// The legacy desktop capture retains the original summaries. Copy both
+// levels before dropping file paths, aliases and ordered file evidence.
 export function withoutTurnFiles(
   summary: TranscriptTurnSummary,
 ): TranscriptTurnSummary {
@@ -595,6 +610,7 @@ function withoutField<T extends object, K extends keyof T>(
   return portable;
 }
 
+// Host-specific projections used by the daemon's transcript reads and events.
 interface TranscriptProjection {
   imageParts(
     block: Extract<PersistedChatBlock, { type: 'image' }>,
@@ -611,9 +627,9 @@ function projectBlock(
     const record = readMcpActivationRecord(block.record);
     return record ? { type: 'mcp_activation', record } : null;
   }
-  if (block.type === 'session_restart_info') return null;
   if (block.type === 'image') {
     const image = withoutField(block, 'path');
+    // Only the publishing host can establish a generated image reference.
     Reflect.deleteProperty(image, 'generatedImageParts');
     const parts = transcript?.imageParts(block);
     return parts ? { ...image, generatedImageParts: parts } : image;
@@ -637,13 +653,14 @@ function projectBlock(
   return block;
 }
 
+// Allowlist: host-neutral scalar tab metadata. Other tab fields can carry host
+// paths or host-only state (approval rules, stale-session file references).
 const PORTABLE_TAB_FIELDS = [
   'title',
   'customTitle',
   'description',
   'fileViewMode',
   'pinned',
-  'readOnly',
   'planMode',
   'approvalMode',
   'thinkingLevel',
@@ -652,8 +669,6 @@ const PORTABLE_TAB_FIELDS = [
   'modelSelectionMode',
   'modelExplicitlyChosen',
   'providerType',
-  'executionHarness',
-  'executionHarnessExplicitlyChosen',
   'codexFastModeEnabled',
   'modelConfig',
   'interfaceMode',
@@ -668,60 +683,26 @@ const PORTABLE_TAB_FIELDS = [
 ] as const satisfies readonly (keyof ChatTabMetadataPatch)[];
 
 function pickPortableTabFields(
-  value: Partial<Record<(typeof PORTABLE_TAB_FIELDS)[number], unknown>> &
-    Pick<ChatTabMetadataPatch, 'staleSessionDetected'> & {
-      readonly inputDelivery?: unknown;
-    },
+  value: Partial<Record<(typeof PORTABLE_TAB_FIELDS)[number], unknown>>,
 ): Record<string, unknown> {
   const portable: Record<string, unknown> = {};
-  const stale = value.staleSessionDetected;
-  if (stale !== undefined)
-    portable.staleSessionDetected = stale && {
-      droppedMessageText: stale.droppedMessageText,
-      ...(stale.droppedInputMode && {
-        droppedInputMode: stale.droppedInputMode,
-      }),
-    };
-  if (Object.prototype.hasOwnProperty.call(value, 'inputDelivery'))
-    portable.undeliveredInputs = projectUndeliveredInputs(value.inputDelivery);
   for (const key of PORTABLE_TAB_FIELDS)
     if (Object.prototype.hasOwnProperty.call(value, key))
       portable[key] = value[key];
   return portable;
 }
 
-function shownFileFields(
-  value: Pick<ChatTabMetadataPatch, 'filePath' | 'fileDiffContext'>,
-): Record<string, unknown> {
-  return {
-    ...(value.filePath === undefined ? {} : { filePath: value.filePath }),
-    ...(value.fileDiffContext === undefined
-      ? {}
-      : { fileDiffContext: value.fileDiffContext }),
-  };
-}
-
 function projectMessage(
   message: PersistedChatMessage,
   transcript?: TranscriptProjection,
-  forDesktop = false,
-): Omit<PersistedChatMessage, 'blocks'> & {
-  blocks: object[];
-  sessionRestart?: object;
-} {
+): Omit<PersistedChatMessage, 'blocks'> & { blocks: object[] } {
   const projected = { ...message };
   delete projected.attachmentPaths;
   delete projected.attachmentPromptContexts;
-  if (!forDesktop) delete projected.scopedCaller;
-  delete projected.voiceHandoff;
-  delete projected.continuesAutomated;
+  // Hidden messages are host-only orchestration input; keep identity, drop content.
   if (message.hidden) return { ...projected, blocks: [] };
-  const restart = message.blocks.find(
-    (block) => block.type === 'session_restart_info',
-  );
   return {
     ...projected,
-    ...(restart && { sessionRestart: withoutField(restart, 'type') }),
     blocks: message.blocks.flatMap((block) => {
       const portable = projectBlock(block, transcript);
       return portable ? [portable] : [];
@@ -729,12 +710,21 @@ function projectMessage(
   };
 }
 
+// Revision 4's `chat.initiated` (CAN-4174). A subscription that didn't ask for
+// revision 4 gets the change that stands in for it, as revision 3 does for
+// `sandbox.changed`: an empty patch that changes nothing and keeps the batch,
+// and its revision, whole.
 function initiatedStandIn(
   change: Extract<ChatStateChange, { type: 'chat.initiated' }>,
 ): Extract<ChatStateChange, { type: 'tab.metadata_patched' }> {
   return { type: 'tab.metadata_patched', tabId: change.chatId, patch: {} };
 }
 
+/**
+ * The event for the legacy `chat:state-changed` push, which remote
+ * controllers also receive, with the revision 4 stand-in in place of every
+ * `chat.initiated`. An event without one is returned as is.
+ */
 export function legacyChatStateEvent(
   event: ChatStateChangedEvent,
 ): ChatStateChangedEvent {
@@ -748,17 +738,23 @@ export function legacyChatStateEvent(
   };
 }
 
+/**
+ * The portable `core.chat.events` item body for a committed batch: host paths,
+ * hidden content, host-only tab fields, queued bodies and turn state left
+ * out. With `initiated`, `chat.initiated` changes stay (revision 4); without,
+ * each becomes its stand-in. Validate against the stream item schema.
+ */
 export function projectPortableChatEvent(
   event: ChatStateChangedEvent,
   initiated: boolean,
   transcript?: TranscriptProjection,
-  fileTabs = false,
 ): object {
   const project = (message: PersistedChatMessage): object =>
-    projectMessage(message, transcript, fileTabs);
+    projectMessage(message, transcript);
   return {
     ...event,
     changes: event.changes.map((change) => {
+      // Already portable; no host-path projection or synthetic message.
       if (change.type === 'delegation.card_state_updated') return change;
       if (change.type === 'tab.upserted')
         return {
@@ -769,7 +765,6 @@ export function projectPortableChatEvent(
             title: change.tab.title,
             createdAt: change.tab.createdAt,
             ...(change.tab.kind === undefined ? {} : { kind: change.tab.kind }),
-            ...(change.tab.filePath === '' ? { filePath: '' } : {}),
             ...(transcript && change.tab.transcriptWindow
               ? {
                   transcriptLoaded: change.tab.transcriptLoaded,
@@ -779,19 +774,10 @@ export function projectPortableChatEvent(
                 }
               : {}),
             messages: change.tab.messages.map(project),
-            ...(fileTabs && change.tab.kind === 'file'
-              ? shownFileFields(change.tab)
-              : {}),
           },
         };
       if (change.type === 'tab.metadata_patched')
-        return {
-          ...change,
-          patch: {
-            ...pickPortableTabFields(change.patch),
-            ...(fileTabs ? shownFileFields(change.patch) : {}),
-          },
-        };
+        return { ...change, patch: pickPortableTabFields(change.patch) };
       if (change.type === 'message.upserted')
         return { ...change, message: project(change.message) };
       if (change.type === 'messages.replaced')
@@ -807,11 +793,6 @@ export function projectPortableChatEvent(
         delete runtime.turn;
         return { ...change, runtime };
       }
-      if (change.type === 'pending_question.upserted')
-        return {
-          ...change,
-          question: withoutField(change.question, 'remoteAnswerTurnId'),
-        };
       return change;
     }),
   };

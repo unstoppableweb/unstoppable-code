@@ -36,6 +36,7 @@ async function readProcessRss(pid, signal) {
   return { rssKib: Number(stdout.trim()) };
 }
 
+/** Poll the supervised Electron PID without sending work to Electron main. */
 export function startDelegationHistoryRssSampler(
   pid,
   {
@@ -84,6 +85,7 @@ export function startDelegationHistoryRssSampler(
       });
     }
   })();
+  // Cleanup can be the first observer if launch or shell setup fails.
   void loop.catch(() => {});
   return {
     async stop({ finalSample = false, signal } = {}) {
@@ -112,6 +114,8 @@ export function summarizeDelegationHistoryRss(
   { repairStartedAtMs, repairEndedAtMs, observedAt },
 ) {
   const { pid, samplerStartedAt, finalSample, samples, lastError } = capture;
+  // A periodic read can span the producer's repair boundaries. Its full
+  // interval must fit inside the window to establish in-repair coverage.
   const throughRepair = samples.filter(({ atMs }) => atMs <= repairEndedAtMs);
   if (
     samplerStartedAt > repairStartedAtMs ||

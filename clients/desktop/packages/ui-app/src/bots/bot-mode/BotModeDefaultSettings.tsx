@@ -15,23 +15,34 @@ import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { botModeLabel } from './bot-mode-copy';
 import { BotModeChoices, BotModeChoicesSkeleton } from './BotModeChoices';
 
+/** The organization's Bot mode settings as a member sees them. */
 export interface BotModeOrgValues {
   readonly name: string;
+  /** False when they couldn't be read: the window assumes the safe limit. */
   readonly known: boolean;
   readonly defaultMode: BotMode | null;
   readonly maxMode: BotMode | null;
 }
 
 export interface BotModeDefaultSettingsProps {
+  /** The saved default; `null` while it is read or when it couldn't be. */
   readonly value: BotMode | null;
   readonly loadFailed: boolean;
   readonly onRetry: () => void;
   readonly saving: boolean;
   readonly saveFailed: boolean;
   readonly onChange: (mode: BotMode) => void;
+  /** The organization you work in; `null` in Personal. */
   readonly org: BotModeOrgValues | null;
 }
 
+/**
+ * Settings › Permissions › Bot modes: your default mode for your Bots, and,
+ * while you work in an organization, the organization's values (read-only
+ * here; owners and admins change them in Organization settings › Policies).
+ * Your default applies in every workspace, so the organization's limit
+ * doesn't disable its choices; it caps it where you work.
+ */
 export function BotModeDefaultSettings({
   value,
   loadFailed,
@@ -44,7 +55,7 @@ export function BotModeDefaultSettings({
   return (
     <SettingsRowsSection
       title="Bot modes"
-      description="How much your Bots do on their own. A Bot can have its own mode: choose it in that Bot’s settings."
+      description="How much your Bots do on their own. A Bot can have its own mode: click the mode next to its name."
       dataTestId="bot-mode-settings"
     >
       <div className="flex flex-col gap-5">

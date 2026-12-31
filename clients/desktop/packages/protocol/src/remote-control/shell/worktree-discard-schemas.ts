@@ -103,6 +103,7 @@ export const WorktreeRecoveryDescriptionSchema: z.ZodType<WorktreeRecoveryDescri
         finishArchive: action,
         discard: action,
         keepWorktree: action,
+        // Optional: an older desktop never sends it.
         setAside: action.optional(),
       }),
       destination: z.discriminatedUnion('kind', [
@@ -131,6 +132,12 @@ export const WorktreeRecoveryDescriptionSchema: z.ZodType<WorktreeRecoveryDescri
           description.actions.setAside?.eligible !== true),
       { message: 'Unreadable journal review cannot authorize removal actions' },
     );
+
+/**
+ * CAN-5336: parses the paired desktop's discard answers on the web. Loaded
+ * with the first discard offer, never with a route. Unknown fields are
+ * dropped so a newer desktop's additions don't fail an older browser.
+ */
 
 const causeSchema = z.enum([
   'stranded-removal-journal',
@@ -169,23 +176,15 @@ const targetKindSchema = z.enum([
 
 const displayPathSchema = z.string().max(4096);
 
-function discardSchemas(hostReply: boolean): {
-  description: z.ZodType<WorktreeDiscardDescription>;
-  result: z.ZodType<WorktreeDiscardResult>;
-} {
-  function list<T extends z.ZodType>(item: T): z.ZodArray<T> {
-    const array = z.array(item);
-    return hostReply ? array.max(4096) : array;
-  }
-
-  const descriptionWithRecovery = z.object({
+export const WorktreeDiscardDescriptionSchema: z.ZodType<WorktreeDiscardDescription> =
+  z.object({
     version: z.literal(1),
     recovery: WorktreeRecoveryDescriptionSchema.optional(),
     workspaceId: z.string(),
     worktreeId: z.string(),
     createdAt: z.string(),
     status: z.enum(['discardable', 'refused']),
-    causes: list(causeSchema),
+    causes: z.array(causeSchema),
     refusal: z
       .object({
         reason: refusalSchema,
@@ -194,7 +193,7 @@ function discardSchemas(hostReply: boolean): {
           .optional(),
       })
       .optional(),
-    sources: list(
+    sources: z.array(
       z.object({
         repoId: z.string(),
         path: displayPathSchema,
@@ -206,25 +205,27 @@ function discardSchemas(hostReply: boolean): {
         ]),
       }),
     ),
-    targets: list(
+    targets: z.array(
       z.object({
         kind: targetKindSchema,
         path: displayPathSchema,
         identity: z.string(),
         identityVerified: z.boolean(),
         reason: causeSchema,
-        repositories: list(
-          z.object({
-            repoId: z.string(),
-            relativePath: z.string(),
-            uncommittedChanges: z
-              .union([z.boolean(), z.literal('unknown')])
-              .optional(),
-          }),
-        ).optional(),
+        repositories: z
+          .array(
+            z.object({
+              repoId: z.string(),
+              relativePath: z.string(),
+              uncommittedChanges: z
+                .union([z.boolean(), z.literal('unknown')])
+                .optional(),
+            }),
+          )
+          .optional(),
       }),
     ),
-    alsoDeleted: list(
+    alsoDeleted: z.array(
       z.enum([
         'chats',
         'plans',
@@ -233,8 +234,8 @@ function discardSchemas(hostReply: boolean): {
         'retained-payload-copy',
       ]),
     ),
-    preserved: list(z.enum(['source-working-files', 'branches'])),
-    mayRemain: list(
+    preserved: z.array(z.enum(['source-working-files', 'branches'])),
+    mayRemain: z.array(
       z.object({
         kind: z.enum(['git-registration', 'git-ref']),
         repoId: z.string(),
@@ -243,43 +244,27 @@ function discardSchemas(hostReply: boolean): {
     verifyAtDiscard: z.literal('quarantine-against-snapshots').optional(),
     confirmation: z.string().min(1),
   });
-  const description: z.ZodType<WorktreeDiscardDescription> = hostReply
-    ? descriptionWithRecovery.omit({ recovery: true })
-    : descriptionWithRecovery;
 
-  const result: z.ZodType<WorktreeDiscardResult> = z.discriminatedUnion(
-    'status',
-    [
-      z.object({
-        status: z.literal('discarded'),
-        removed: list(targetKindSchema),
-        gitCleanup: list(
-          z.object({
-            repoId: z.string(),
-            status: z.enum(['cleaned', 'skipped', 'failed']),
-          }),
-        ),
-        warnings: list(z.string()),
-        removedTemporaryWorkspaceId: z.string().optional(),
-      }),
-      z.object({
-        status: z.literal('refused'),
-        reason: z.union([refusalSchema, z.literal('changed')]),
-        description,
-      }),
-    ],
-  );
-
-  return { description, result };
-}
-
-export const {
-  description: WorktreeDiscardDescriptionSchema,
-  result: WorktreeDiscardResultSchema,
-} = discardSchemas(false);
-
-export const WorktreeDiscardHostReplySchema: z.ZodType<WorktreeDiscardResult> =
-  discardSchemas(true).result;
+export const WorktreeDiscardResultSchema: z.ZodType<WorktreeDiscardResult> =
+  z.discriminatedUnion('status', [
+    z.object({
+      status: z.literal('discarded'),
+      removed: z.array(targetKindSchema),
+      gitCleanup: z.array(
+        z.object({
+          repoId: z.string(),
+          status: z.enum(['cleaned', 'skipped', 'failed']),
+        }),
+      ),
+      warnings: z.array(z.string()),
+      removedTemporaryWorkspaceId: z.string().optional(),
+    }),
+    z.object({
+      status: z.literal('refused'),
+      reason: z.union([refusalSchema, z.literal('changed')]),
+      description: WorktreeDiscardDescriptionSchema,
+    }),
+  ]);
 
 export const WorktreeArchiveResultSchema: z.ZodType<WorktreeArchiveResult> =
   z.union([

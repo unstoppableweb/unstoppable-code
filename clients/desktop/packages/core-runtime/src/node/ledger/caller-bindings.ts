@@ -21,6 +21,7 @@ export type {
   LedgerCallerRole,
 };
 
+/** A registered binding: a frozen snapshot of what the host registered. */
 export interface LedgerCallerBinding {
   readonly bindingId: string;
   readonly container: Readonly<LedgerContainer>;
@@ -29,13 +30,18 @@ export interface LedgerCallerBinding {
   readonly role: LedgerCallerRole;
   readonly authorDetails: Readonly<LedgerAuthorDetails>;
   readonly runtimeGeneration: number;
+  /** Present only when the host registered one. */
   readonly origin?: Readonly<LedgerCallerOrigin>;
+  /** Exact values masked out of every write; present only when registered. */
   readonly secretValues?: readonly string[];
+  /** Clock time of registration, in epoch milliseconds. */
   readonly registeredAt: number;
+  /** Clock time from which the binding no longer resolves; null if never. */
   readonly expiresAt: number | null;
 }
 
 export interface LedgerCallerBindingRegistryOptions {
+  /** Epoch-millisecond clock. */
   now?: () => number;
 }
 
@@ -70,6 +76,13 @@ function sameContainer(left: LedgerContainer, right: LedgerContainer): boolean {
   }
 }
 
+/**
+ * In-memory registry of trusted Ledger caller bindings. Host code registers
+ * who is calling and receives an unguessable opaque ID, which it passes as
+ * `caller.principalId` on `core.ledger.*` calls; handlers resolve it and
+ * reject IDs that are unknown, revoked or expired. Bindings are never
+ * persisted, so none survive a restart.
+ */
 export class LedgerCallerBindingRegistry {
   private readonly bindings = new Map<string, LedgerCallerBinding>();
   private readonly now: () => number;
@@ -78,6 +91,7 @@ export class LedgerCallerBindingRegistry {
     this.now = options.now ?? ((): number => Date.now());
   }
 
+  /** Registers a binding and returns its opaque ID. */
   register(registration: LedgerCallerBindingRegistration): string {
     const { runtimeGeneration, ttlMs } = registration;
     if (!Number.isSafeInteger(runtimeGeneration) || runtimeGeneration < 0) {
@@ -115,6 +129,7 @@ export class LedgerCallerBindingRegistry {
     return bindingId;
   }
 
+  /** The live binding for an ID, or undefined if unknown, revoked or expired. */
   resolve(bindingId: string): LedgerCallerBinding | undefined {
     const binding = this.bindings.get(bindingId);
     if (!binding) return undefined;
@@ -125,6 +140,11 @@ export class LedgerCallerBindingRegistry {
     return binding;
   }
 
+  /**
+   * Live caller bindings for one container incarnation. This is a read-only
+   * view of the trusted host registrations, used to resolve running pipeline
+   * and delegate actors that are not owner-picker candidates.
+   */
   listForScope(
     container: LedgerContainer,
     containerCreatedAt: string,
@@ -138,12 +158,14 @@ export class LedgerCallerBindingRegistry {
     );
   }
 
+  /** Revokes one binding. Returns whether it was live. */
   revoke(bindingId: string): boolean {
     const live = this.resolve(bindingId) !== undefined;
     this.bindings.delete(bindingId);
     return live;
   }
 
+  /** Revokes every live binding the predicate matches and returns the count. */
   revokeWhere(predicate: (binding: LedgerCallerBinding) => boolean): number {
     const now = this.now();
     let revoked = 0;
@@ -184,6 +206,7 @@ function freezeCallerOrigin(
 
 let defaultRegistry: LedgerCallerBindingRegistry | undefined;
 
+/** The app's caller-binding registry. */
 export function getLedgerCallerBindingRegistry(): LedgerCallerBindingRegistry {
   defaultRegistry ??= new LedgerCallerBindingRegistry();
   return defaultRegistry;

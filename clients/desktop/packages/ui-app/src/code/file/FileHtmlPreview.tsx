@@ -21,12 +21,23 @@ import {
 
 export { HTML_FILE_PREVIEW_CSP, buildSandboxedHtmlSrcDoc };
 
+/**
+ * Sandboxed read-only preview for `.html` files — a direct port of the desktop
+ * `HtmlFilePreview`.
+ *
+ * The sandbox and injected CSP block file scripts, network access, navigation,
+ * forms, nested frames, workers, and plugins. Omitting `allow-same-origin`
+ * keeps the frame at an opaque origin.
+ */
 export interface FileHtmlPreviewProps {
   readonly content: string;
+  /** Accessible title for the frame (usually the file name). */
   readonly title: string;
+  /** Host-authorized relative images, returned as image data URLs. */
   readonly resolveAssetSrc?: (
     src: string,
   ) => string | Promise<string | null> | null;
+  /** Resolve an authorized identity before reading bytes, so aliases share a read. */
   readonly resolveHtmlAsset?: (src: string) => Promise<{
     readonly identity: string;
     readonly read: () => Promise<string | null>;
@@ -36,6 +47,7 @@ export interface FileHtmlPreviewProps {
 type AssetResolver = NonNullable<FileHtmlPreviewProps['resolveAssetSrc']>;
 type HtmlAssetResolver = NonNullable<FileHtmlPreviewProps['resolveHtmlAsset']>;
 const MAX_EMBEDDED_IMAGES = 64;
+// Count encoded data URL bytes, including each copy in the serialized HTML.
 const MAX_EMBEDDED_IMAGE_BYTES = 16 * 1024 * 1024;
 
 function relativeImageSource(source: string): boolean {
@@ -52,6 +64,8 @@ async function embedRelativeImages(
   resolveHtmlAsset: HtmlAssetResolver | undefined,
   cancelled: () => boolean,
 ): Promise<string> {
+  // Parse with the restrictive CSP already in place. Use authored attributes,
+  // never DOM-resolved URLs or an authored <base>, for host authorization.
   const document = new DOMParser().parseFromString(
     buildSandboxedHtmlSrcDoc(content),
     'text/html',
@@ -98,11 +112,14 @@ async function embedRelativeImages(
     return pending;
   };
   let next = 0;
+  // Bound concurrent IPC/file reads, and resolve repeated gallery images once.
   await Promise.all(
     Array.from({ length: Math.min(4, sources.length) }, async () => {
       while (!cancelled() && !budgetExhausted && next < sources.length) {
         const source = sources[next++];
         try {
+          // The shared host resolver also understands Markdown repo prefixes.
+          // HTML sources always use document-relative URL semantics.
           const relativeSource = source.startsWith('.')
             ? source
             : `./${source}`;
@@ -115,7 +132,9 @@ async function embedRelativeImages(
               };
           const result = await readAsset(asset);
           if (result && !cancelled()) resolved.set(source, result);
-        } catch {}
+        } catch {
+          // A missing or disallowed asset leaves the passive preview available.
+        }
       }
     }),
   );
@@ -126,6 +145,8 @@ async function embedRelativeImages(
       continue;
     embeddedBytes += result.length;
     image.setAttribute('src', result);
+    // Responsive candidates would override the authorized fallback with URLs
+    // the opaque frame cannot read. Keep its local fallback for this preview.
     image.removeAttribute('srcset');
     if (image.parentElement?.tagName === 'PICTURE') {
       for (const source of image.parentElement.querySelectorAll('source'))
@@ -263,12 +284,17 @@ function FileHtmlPreviewImpl({
   }, [postSearch, searchable, search?.query, search?.index]);
   return (
     <FileHtmlPreviewFrame
+      // Replace the browsing context when async assets produce a new document.
+      // Updating srcdoc in place can leave Chromium's opaque frame unpainted.
       key={previewDocument.frameKey}
       ref={frameRef}
       title={title}
       srcDoc={srcDoc}
+      // Search grants execution only to the nonce-bearing app bridge. The
+      // frame remains opaque and file-authored scripts are blocked by CSP.
       sandbox={searchable ? 'allow-scripts' : ''}
       referrerPolicy="no-referrer"
+      // File content: session replay keeps a same-size placeholder.
       data-testid="html-file-preview-frame"
     />
   );

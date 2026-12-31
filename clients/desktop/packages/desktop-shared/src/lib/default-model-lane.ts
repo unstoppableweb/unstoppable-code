@@ -4,12 +4,9 @@ import {
   CLAUDE_MODELS,
   CODEX_MODELS,
   getExecutionHarnessForModel,
-  clampThinkingLevelForModel,
   getProviderForModel,
   isSelectableOllamaModel,
   type ChatModel,
-  type ModelDefaultsByProvider,
-  type ProviderModelSelection,
 } from '../types';
 import {
   decideDefaultModelLane,
@@ -69,6 +66,12 @@ export function listCreditsLaneModels(): ChatModel[] {
   return [...candidates];
 }
 
+/**
+ * Whether every turn this account can run bills to AI Credits: credits are
+ * eligible and neither Claude nor Codex has native access (subscription,
+ * Environments credential or ready account proxy). Unknown facts never count
+ * as credits-only, so a subscriber keeps cost while a probe is in flight.
+ */
 export function isAiCreditsOnlyBilling(a: BillingLaneAvailability): boolean {
   return (
     a.creditsEligible === true &&
@@ -77,6 +80,14 @@ export function isAiCreditsOnlyBilling(a: BillingLaneAvailability): boolean {
   );
 }
 
+/**
+ * The built-in harness `model` needs when this account can't bill it at all:
+ * its Claude or Codex sign-in is confirmed missing and AI Credits are
+ * confirmed unavailable (CAN-6444), or unknown while both sign-ins are
+ * confirmed missing (the Personal gateway's stand-in rule,
+ * `personalGatewayStandsIn`). `undefined` when it can bill, isn't a built-in
+ * model, or the facts can't tell, so nothing is refused or flagged on a guess.
+ */
 export function unbillableBuiltInProvider(
   model: ChatModel,
   lanes: BillingLaneAvailability,
@@ -97,6 +108,13 @@ export function unbillableBuiltInProvider(
   return undefined;
 }
 
+/**
+ * The installed Ollama models this app can select, in the fixed order both
+ * hosts use to pick an Ollama-only default: registry members that pass
+ * `isSelectableOllamaModel`, sorted by id. One predicate serves readiness and
+ * the default candidate, so an install holding only a non-selectable model
+ * never passes the billing gate onto a default it cannot run.
+ */
 export function selectableOllamaModels(
   installed: readonly { id: string }[],
   isModelInRegistry: (model: ChatModel) => boolean,
@@ -107,6 +125,13 @@ export function selectableOllamaModels(
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
+/**
+ * May a guest run this model on the AI Credits lane, where Canopy pays?
+ *
+ * Tests the model id and its gateway id, the same two spellings the picker's
+ * guest gate tests, so the default and the picker agree. The LLM proxy stays
+ * authoritative and re-judges the gateway id.
+ */
 export function isGuestAllowedCreditsModel(model: ChatModel): boolean {
   return (
     isGuestAllowedModelId(model) ||
@@ -114,6 +139,14 @@ export function isGuestAllowedCreditsModel(model: ChatModel): boolean {
   );
 }
 
+/**
+ * The same model as `model` on the Personal gateway, or `undefined`. A built-in
+ * Claude or Codex default and the gateway's route for it are one model under
+ * two ids (`gpt-6.1-sol` and `gpt-6.1-sol@<organization>`), so a user whose
+ * only route is their own gateway keeps the model they chose and pays for it
+ * with their own key. Ambiguous or near-miss matches return nothing; see
+ * `findEquivalentModel`.
+ */
 export function personalGatewayEquivalentModel(
   model: ChatModel,
   personalGateway: PersonalGatewayLane | undefined,
@@ -126,23 +159,6 @@ export function personalGatewayEquivalentModel(
     personalGateway.models.map((id) => ({ id })),
     options,
   )?.id;
-}
-
-export function botStartThinkingLevel(
-  configured: ProviderModelSelection,
-  model: ChatModel,
-  savedForBots: ModelDefaultsByProvider | undefined,
-): ProviderModelSelection['thinkingLevel'] {
-  if (model === configured.model) return configured.thinkingLevel;
-  const provider = getProviderForModel(model);
-  const ownDefault =
-    provider === undefined || provider === getProviderForModel(configured.model)
-      ? undefined
-      : savedForBots?.[provider];
-  return clampThinkingLevelForModel(
-    ownDefault?.thinkingLevel ?? configured.thinkingLevel,
-    model,
-  );
 }
 
 export function resolveDefaultModelLane(

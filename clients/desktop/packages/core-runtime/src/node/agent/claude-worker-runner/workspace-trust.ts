@@ -13,17 +13,47 @@ import {
 import { dirname, join, resolve, win32 } from 'node:path';
 import type { ClaudeLaunchPlatform } from '../claude-worker-launch';
 
+/*
+ * Portable Claude workspace trust helper for the daemon Claude worker runner
+ * (CAN-9909 B4 Batch 2).
+ *
+ * Updates the external `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`)
+ * `hasCompletedOnboarding` / `projects[cwd].hasTrustDialogAccepted` entries so
+ * unattended Claude PTY workers do not hang on the interactive workspace trust
+ * dialog.
+ *
+ * Zero `process.platform` or `process.env` reads: callers supply explicit
+ * `platform` and config/home directory paths. Never follows symlinks at the
+ * config file path, writes mode 0600 atomically with Windows sharing-violation
+ * retries, and serializes writes per resolved config path.
+ *
+ * Single writer protocol across processes: the daemon runner and the retained
+ * Electron worker paths both call this helper, and every read-modify-rename
+ * runs under an exclusive `<config>.canopy-lock` file so concurrent launches in
+ * different processes cannot drop each other's trust entries.
+ */
+
 export interface EnsureClaudeWorkspaceTrustOptions {
   readonly platform: ClaudeLaunchPlatform;
   readonly configPath?: string;
   readonly claudeConfigDir?: string;
   readonly homeDir?: string;
+  /**
+   * The launch's cancellation: once aborted (worker Stop/cancel/timeout) the
+   * helper refuses before acquiring the lock and again before writing, so a
+   * cancelled worker never persists trust.
+   */
   readonly signal?: AbortSignal;
 }
 
 export interface EnsureClaudeWorkspaceTrustResult {
   readonly trustedPath: string;
   readonly updated: boolean;
+  /**
+   * Project keys this call created (absent before). Pass them to
+   * `removeClaudeWorkspaceTrust` to undo exactly this write, e.g. for a
+   * per-run scratch folder that is deleted when the run ends.
+   */
   readonly addedPaths: readonly string[];
 }
 
@@ -148,6 +178,7 @@ async function renameWithPlatformRetry(
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
       await assertSafeConfigTarget(targetPath);
+      // Last cancellation point: nothing is published once this passes.
       signal?.throwIfAborted();
       await rename(tempPath, targetPath);
       return;
@@ -187,6 +218,7 @@ async function writeClaudeConfig(
     signal?.throwIfAborted();
     await renameWithPlatformRetry(tempPath, configPath, platform, signal);
   } catch (error) {
+    // Includes aborts: the temp file never outlives a cancelled write.
     await unlink(tempPath).catch(() => undefined);
     throw error;
   }
@@ -198,6 +230,11 @@ function delay(ms: number): Promise<void> {
   });
 }
 
+/**
+ * Cross-process exclusive lock next to the Claude config file. A lock older
+ * than LOCK_STALE_MS (a crashed holder) is broken; the holder only keeps it for
+ * one read-modify-rename.
+ */
 async function withConfigFileLock<T>(
   configPath: string,
   work: () => Promise<T>,
@@ -335,6 +372,11 @@ export async function ensureClaudeWorkspaceTrust(
   );
 }
 
+/**
+ * Removes project entries a previous `ensureClaudeWorkspaceTrust` added
+ * (`addedPaths`), under the same per-process queue and cross-process lock.
+ * Other entries and keys are left untouched; a missing config is a no-op.
+ */
 export async function removeClaudeWorkspaceTrust(
   addedPaths: readonly string[],
   options: Omit<EnsureClaudeWorkspaceTrustOptions, 'signal'>,

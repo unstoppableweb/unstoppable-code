@@ -30,10 +30,7 @@ import {
   getRemoteDefaultBranch,
   getUncommittedDiff,
 } from './git';
-import {
-  readSummaryChatPage,
-  readSummaryChats,
-} from './worktree-summary-chats';
+import { readChatTabsFile } from './chat-tabs-reader';
 import {
   resolveWorktreeCwd,
   resolveWorktreeSummaryFilePath,
@@ -94,6 +91,8 @@ import {
   isCustomBotProject,
 } from '../bots/bot-entry-guard';
 
+const NO_WINDOW = (): BrowserWindow | null => null;
+
 export function isWorktreeSummaryGenerating(
   projectId: string,
   worktreeId: string,
@@ -110,6 +109,14 @@ export function isWorktreeSummaryGenerating(
   );
 }
 
+/**
+ * The summary helper ships chat transcript excerpts and the branch diff to the
+ * explicitly configured `worktreeSummaryModel`, so an organization model policy
+ * applies here as it does to an interactive chat turn. There is no non-AI
+ * summary to fall back to, so the run is refused: the previously persisted
+ * summary is left untouched (exactly the existing generation-failure behavior)
+ * and the refusal is recorded on the Audit Trail entry.
+ */
 const WORKTREE_SUMMARY_MODEL_POLICY_REFUSAL =
   'Summary generation was skipped: this model is blocked by your organization policy.';
 
@@ -172,6 +179,7 @@ export async function triggerManualRefresh(
   projectId: string,
   worktreeId: string,
   getWindow: () => BrowserWindow | null,
+  /** Checked again as the run is admitted; a throw admits nothing (CAN-8903). */
   beforeAdmit?: () => void,
 ): Promise<void> {
   void getWindow;
@@ -237,6 +245,11 @@ export async function cancelScheduledGeneration(
   }
 }
 
+/**
+ * One worktree summary generation (CAN-4114). The core summary schedule owns
+ * when it runs; this body is the pre-CAN-4114 runSummaryGeneration moved
+ * verbatim apart from the substitutions in the CAN-4114 spec.
+ */
 export async function generateDesktopWorktreeSummary(
   projectId: string,
   worktreeId: string,
@@ -250,6 +263,10 @@ export async function generateDesktopWorktreeSummary(
     if (!preferences.worktreeSummaryEnabled) {
       return { result: 'skipped' };
     }
+    // A local (Ollama) summary model that cannot run right now is kept as
+    // chosen, never swapped for a hosted one. Skip before any audit entry, so
+    // repeated runs add none; the stored summary stays as it was and the next
+    // run after the model is back generates it.
     if (isUnavailableLocalModel(preferences.worktreeSummaryModel)) {
       return { result: 'skipped' };
     }
@@ -259,12 +276,13 @@ export async function generateDesktopWorktreeSummary(
         resolveWorktreeSummaryFilePath(projectId, worktreeId),
       ]);
     }
-    const chatTabs = await readSummaryChats(projectId, worktreeId);
+    const chatTabs = await readChatTabsFile(projectId, worktreeId);
     const currentTurnCount = countUserTurns(chatTabs);
     if (currentTurnCount === 0) {
       return { result: 'skipped' };
     }
 
+    // Skips the model call for a summary the write would discard.
     const abortReason = await readWorktreeSummaryWriteAbortReason(
       projectId,
       worktreeId,
@@ -289,7 +307,7 @@ export async function generateDesktopWorktreeSummary(
       previousSummary?.turnCountAtGeneration ?? 0,
     );
 
-    emitGenerating(projectId, worktreeId, true);
+    emitGenerating(projectId, worktreeId, true, NO_WINDOW);
     emittedGenerating = true;
 
     const cwd = resolveWorktreeCwd(projectId, worktreeId);
@@ -337,6 +355,7 @@ export async function generateDesktopWorktreeSummary(
       chatTabs.tabs.find((tab) => tab.kind !== 'file')?.id ??
       chatTabs.activeTabId;
     const linkTarget =
+      // Default Bot only: the summary destination is its singleton Orchestrator page.
       projectId === APP_ADVISOR_PROJECT_ID
         ? {
             page: 'main' as const,
@@ -410,6 +429,9 @@ export async function generateDesktopWorktreeSummary(
         worktreeId,
         linkTarget,
       });
+    // Placed after `startObservation` is defined so the refusal is visible on
+    // the Audit Trail, and before the helper is enqueued so no transcript or
+    // diff content reaches a blocked model.
     const workOwner = await resolveHelperWorkOwner({ workspaceId: projectId });
     if (
       await isModelBlockedByStoredPolicy(
@@ -425,6 +447,10 @@ export async function generateDesktopWorktreeSummary(
       );
       return { result: 'skipped' };
     }
+    // A provider known (from caches) to be signed out with no billing source
+    // would refuse the helper (CAN-7062). Skip before opening an audit entry,
+    // so repeated runs add none; the stored summary stays as it was and the
+    // next run after sign-in generates it.
     const { isHelperNoBillingSourceRefusalCached } =
       await import('../agents/no-billing-source-refusal');
     if (
@@ -436,6 +462,8 @@ export async function generateDesktopWorktreeSummary(
       return { result: 'skipped' };
     }
 
+    // Captured before the provider is invoked (LD06), so a model or setting
+    // change during generation cannot misattribute the snapshot.
     const provenance: WorktreeSummaryProvenance = {
       generationId: randomUUID(),
       harness: worktreeSummaryHarness,
@@ -484,6 +512,9 @@ export async function generateDesktopWorktreeSummary(
                     ? worktreeSummaryModelConfig
                     : undefined,
                 isFullRefresh,
+                // The ENTRY mode, not `isFullRefresh` — an automatic run gets
+                // promoted to a full refresh on turn thresholds, so only the
+                // requested mode says whether a user asked for this.
                 userInitiated: mode === 'full',
                 previousSummary,
                 chatExcerpts,
@@ -523,6 +554,9 @@ export async function generateDesktopWorktreeSummary(
         return { result: 'cancelled' };
       }
       if (isHelperNoBillingSourceError(error)) {
+        // Refused before any spawn on a cold auth cache (CAN-7062). The probe
+        // that refused it warms the cache, so later runs skip above without
+        // an audit entry. The stored summary is left untouched.
         observability.finalizeObservedTask(taskKey, 'cancelled', error.message);
         return { result: 'skipped' };
       }
@@ -543,6 +577,8 @@ export async function generateDesktopWorktreeSummary(
     if (signal.aborted) return { result: 'cancelled' };
     if (!nextSummary) return { result: 'skipped' };
 
+    // The label is the sidebar's name for the work; a failed write leaves the
+    // row as it was and must not cost the summary.
     await applyGeneratedDisplayLabel({
       projectId,
       worktreeId,
@@ -570,17 +606,19 @@ export async function generateDesktopWorktreeSummary(
       reportAbortedSummaryWrite({ projectId, worktreeId }, written.reason);
       return { result: 'skipped' };
     }
+    // The snapshot is in the journal now, so it publishes even if the run was
+    // cancelled meanwhile, as startup reconciliation would publish it.
     publishWrittenSnapshot(projectId, worktreeId, written);
     if (signal.aborted) return { result: 'cancelled' };
 
-    emitUpdated(projectId, worktreeId, nextSummary);
+    emitUpdated(projectId, worktreeId, nextSummary, NO_WINDOW);
     return {
       result: written.isNewSnapshot ? 'written' : 'unchanged',
       sourceRevision: `turns:${written.snapshot.summary.turnCountAtGeneration}`,
     };
   } finally {
     if (emittedGenerating) {
-      emitGenerating(projectId, worktreeId, false);
+      emitGenerating(projectId, worktreeId, false, NO_WINDOW);
     }
   }
 }
@@ -596,6 +634,8 @@ async function buildSummaryDiffInput(
   isMultiRepo: boolean;
   repoDiffs?: Array<{ name: string; diff: string }>;
 }> {
+  // Cowork workspaces are not git-backed: skip every git call and summarize
+  // recent folder activity (mtime-ordered file listing) instead of a diff.
   if (isWorkEntryWorkspace(projectId)) {
     const folderActivity = await buildCoworkFolderActivity(cwd, diffLimit);
     return {
@@ -675,6 +715,12 @@ const FOLDER_ACTIVITY_MAX_FILES = 100;
 const FOLDER_ACTIVITY_SCAN_MAX_FILES = 1_000;
 const FOLDER_ACTIVITY_MAX_DEPTH = 4;
 
+/**
+ * Recently-modified-files listing for a cowork workspace folder: relative
+ * path + mtime, newest first, bounded in count/depth/chars. Dot-prefixed
+ * entries (including the brand-managed `.{brand}/` dir) and node_modules are
+ * skipped.
+ */
 async function buildCoworkFolderActivity(
   rootDir: string,
   maxChars: number,
@@ -717,7 +763,9 @@ async function buildCoworkFolderActivity(
           path: relative(rootDir, absolutePath),
           mtimeMs: info.mtimeMs,
         });
-      } catch {}
+      } catch {
+        // Skip unreadable entries.
+      }
     }
   }
 
@@ -772,6 +820,10 @@ async function readRepoDiffForSummary(
   return truncateText(sections.join('\n\n').trim(), maxChars);
 }
 
+/** Background summaries consume bounded text windows, never hydrate sibling
+ * transcript histories or full tool artifacts. Text truncation here affects
+ * only the derived helper prompt, not durable messages.
+ */
 async function buildStoredChatExcerpts(
   projectId: string,
   worktreeId: string,
@@ -779,13 +831,19 @@ async function buildStoredChatExcerpts(
   isFullRefresh: boolean,
   sinceTurnCount: number,
 ): Promise<string> {
+  if (!tabs.tabs.some((tab) => tab.transcript))
+    return buildChatExcerpts(tabs, isFullRefresh, sinceTurnCount);
   const maxChars = isFullRefresh
     ? FULL_CHAT_MAX_CHARS
     : INCREMENTAL_CHAT_MAX_CHARS;
   const windows: ChatTabsFile = { ...tabs, tabs: [] };
   for (const metadata of tabs.tabs) {
     if (metadata.kind === 'file') continue;
-    const tab = await readSummaryChatPage(projectId, worktreeId, metadata);
+    const selected = await readChatTabsFile(projectId, worktreeId, {
+      chatIds: [metadata.id],
+      pageOnly: true,
+    });
+    const tab = selected.tabs.find((candidate) => candidate.id === metadata.id);
     if (!tab) continue;
     const messages: PersistedChatMessage[] = [];
     let remaining = maxChars;
@@ -797,7 +855,7 @@ async function buildStoredChatExcerpts(
       const message = tab.messages[index];
       if (message.role !== 'user' && message.role !== 'assistant') continue;
       const text = truncateText(extractBlockText(message.blocks), remaining);
-      if (!text && message.role !== 'user') continue;
+      if (!text) continue;
       remaining -= text.length;
       messages.unshift({ ...message, blocks: [{ type: 'text', text }] });
     }
@@ -819,7 +877,7 @@ function buildChatExcerpts(
   chatTabs: ChatTabsFile,
   isFullRefresh: boolean,
   sinceTurnCount: number,
-  priorUserTurns: number,
+  priorUserTurns = 0,
 ): string {
   const maxChars = isFullRefresh
     ? FULL_CHAT_MAX_CHARS
@@ -974,12 +1032,14 @@ function emitUpdated(
   projectId: string,
   worktreeId: string,
   summary: WorktreeSummaryData,
+  getWindow: () => BrowserWindow | null,
 ): void {
   const event: WorktreeSummaryUpdatedEvent = {
     projectId,
     worktreeId,
     summary,
   };
+  void getWindow;
   sendToAllWindows(IPC_CHANNELS.worktreeSummaryUpdated, event);
 }
 
@@ -987,15 +1047,24 @@ function emitGenerating(
   projectId: string,
   worktreeId: string,
   generating: boolean,
+  getWindow: () => BrowserWindow | null,
 ): void {
   const event: WorktreeSummaryGeneratingEvent = {
     projectId,
     worktreeId,
     generating,
   };
+  void getWindow;
   sendToAllWindows(IPC_CHANNELS.worktreeSummaryGenerating, event);
 }
 
+/**
+ * Publishes a new snapshot (with any earlier one still pending, in order) and
+ * reports what the write discarded: publishable snapshots the history cap
+ * dropped, publishable provenance that did not validate, history entries that
+ * did not validate, or a corrupt file. Never blocks the Summary panel; what
+ * does not publish now waits for startup reconciliation.
+ */
 function publishWrittenSnapshot(
   projectId: string,
   worktreeId: string,

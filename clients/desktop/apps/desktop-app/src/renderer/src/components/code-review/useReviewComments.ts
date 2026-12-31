@@ -14,6 +14,14 @@ import type { AddNodeCommentInput } from '@/components/plan-explore/usePlanComme
 import type { CodeReviewTarget } from '@/stores/codeReviewStore';
 import { extractIpcErrorMessage } from '@/lib/errors';
 
+/**
+ * Single source of truth for a code review's comment threads. Owns the
+ * `threads` state, persistence (`window.api.codeReview.saveComments`), and
+ * every mutation (code-line comments, diagram-node comments, replies,
+ * deletes, resolve toggles, submit-to-chat). Modeled directly on
+ * `usePlanComments.ts` — read that file side-by-side when changing this one.
+ */
+
 export type ReviewCommentSubmitHiddenContext = Extract<
   NonNullable<ChatSendMessageRequest['hiddenContext']>,
   { kind: 'file-comment-instructions' }
@@ -30,6 +38,7 @@ export interface UseReviewComments {
   hasUnsavedChanges: boolean;
   addCodeComment: (anchor: ReviewCommentAnchor, body: string) => void;
   addDiagramComment: (input: AddNodeCommentInput) => void;
+  /** A general note not attached to any code line or diagram node. */
   addGeneralComment: (body: string) => void;
   addReply: (threadId: string, body: string) => void;
   editStagedComment: (
@@ -47,6 +56,12 @@ export interface UseReviewComments {
   ) => Promise<void>;
 }
 
+/**
+ * A comment is pending submission to the chat agent when it is still an
+ * un-submitted draft. Unlike plan comments, review comments have no
+ * `'remote'` author/`submittedToChat` handoff concept — only the owner's own
+ * staged drafts are ever pending.
+ */
 export function isPendingSubmission(comment: ReviewComment): boolean {
   return comment.staged === true;
 }
@@ -92,6 +107,14 @@ export function composeReviewCommentSubmitHiddenContext(): ReviewCommentSubmitHi
   };
 }
 
+/**
+ * Compose the chat-handoff message for all open threads with staged drafts.
+ * Each section carries a stable thread id (so the agent can use
+ * RespondToFileComment / GetFileComments) plus enough anchor context — the
+ * repo/file/line locator and, for code anchors, the exact quoted source lines
+ * in a fenced block — for the agent to locate the passage. Returns an empty
+ * string when nothing is pending.
+ */
 export function composeReviewCommentSubmitMessage(
   threads: ReviewCommentThread[],
 ): string {
@@ -198,11 +221,15 @@ export function useReviewComments(
     };
   }, [session]);
 
+  // Re-derive threads from the persisted review whenever its comment threads
+  // change (live reload from the codeReviewUpdated event).
   useEffect(() => {
     session.projectionRevision += 1;
     session.refused = mutationFailure !== undefined;
     setRefreshError(null);
     if (session.failure) return;
+    // A refused empty projection is not evidence of deletion, including
+    // lossy state with missing/malformed commentThreads.
     if (
       mutationFailure &&
       (mutationFailure.reason !== 'lossy_state' ||
@@ -214,6 +241,7 @@ export function useReviewComments(
     session.hasReadableProjection =
       review?.commentThreads !== undefined &&
       (!mutationFailure || mutationFailure.reason === 'lossy_state');
+    // Buffer live projections without replacing input that may still fail.
     if (session.pending.size > 0) {
       session.projection = review?.commentThreads ?? [];
       return;
@@ -231,6 +259,7 @@ export function useReviewComments(
       const nextThreads = update(current);
       session.threads = nextThreads;
       setThreads(nextThreads);
+      // Persist outside React's updater: replay must not issue another write.
       const save = (async (): Promise<void> => {
         try {
           const saved = await window.api.codeReview.saveComments({
@@ -275,12 +304,16 @@ export function useReviewComments(
         session.projection = null;
         const acknowledged = session.threads;
         const projectionRevision = session.projectionRevision;
+        // The save handler broadcasts its captured snapshot after fingerprint
+        // awaits, possibly after a newer agent event. Its broadcast precedes
+        // its IPC reply: read current state only after the batch settles.
         try {
           const latest = await window.api.codeReview.get(session.scope);
           if (
             session.active &&
             !session.failure &&
             session.pending.size === 0 &&
+            // Refused live updates retain thread identity but supersede reads.
             session.projectionRevision === projectionRevision &&
             session.threads === acknowledged
           ) {
@@ -298,6 +331,8 @@ export function useReviewComments(
           }
         } catch (error) {
           reportClientAppError(error);
+          // A refresh failure cannot undo an acknowledged save. Retain its
+          // threads until the next live update.
         }
       });
     },
@@ -461,6 +496,9 @@ export function useReviewComments(
     [updateThreads],
   );
 
+  // Fully remove a staged (not-yet-submitted) comment. When it was the
+  // thread's only comment, the thread — and its anchor marker — is removed
+  // too.
   const deleteStagedComment = useCallback(
     (threadId: string, commentId: string): void => {
       updateThreads((current) => {
@@ -476,6 +514,7 @@ export function useReviewComments(
           if (comments.length > 0) {
             next.push({ ...thread, comments });
           }
+          // else: drop the now-empty thread entirely.
         }
         return next;
       });
@@ -527,6 +566,9 @@ export function useReviewComments(
       if (!message) {
         return;
       }
+      // Snapshot exactly which comments this submission carried so the
+      // post-send flip only touches those. Comments added while `send` is in
+      // flight keep `staged: true`; the update reads the latest session.
       const submittedCommentIds = new Map<string, string>();
       for (const thread of submitting) {
         if (thread.status !== 'open') {

@@ -73,6 +73,8 @@ function readDismissed(): Set<string> {
   }
 }
 
+// Origin-local UI memory on both hosts, not recovery evidence. Store identities
+// only; rechecking or revising the same operation must not undo a dismissal.
 const dismissed = new WeakMap<CanopyClient, Set<string>>();
 
 function dismissedFor(client: CanopyClient): Set<string> {
@@ -103,5 +105,7 @@ export function dismissRecovery(
   for (const key of attentionKeys(projects, error)) keys.add(key);
   try {
     globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify([...keys]));
-  } catch {}
+  } catch {
+    // Storage denied or full: keep the dismissal for this client session.
+  }
 }

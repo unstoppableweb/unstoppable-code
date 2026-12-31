@@ -20,6 +20,10 @@ function toPosix(value: string): string {
   return value.split(sep).join('/');
 }
 
+/**
+ * Normalize a candidate path to repo-relative POSIX for the given repo, or null
+ * if the candidate escapes the repo root.
+ */
 function toRepoRelative(candidate: string, repoPath: string): string | null {
   const abs = isAbsolute(candidate) ? candidate : resolve(repoPath, candidate);
   const rel = toPosix(relative(repoPath, abs));
@@ -83,7 +87,7 @@ export function matchCandidatePaths(args: {
       }
       seen.add(key);
       matches.push({ sourceRepoId: repo.repoId, sourceFilePath: rel });
-      break;
+      break; // most specific containing repo wins
     }
   }
   return matches;

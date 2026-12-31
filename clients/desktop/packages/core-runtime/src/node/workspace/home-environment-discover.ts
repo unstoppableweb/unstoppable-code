@@ -34,16 +34,27 @@ export interface HomeProviderDiscoveryRequest {
   readonly worktreeId: string;
   readonly chatId: string;
   readonly pluginSelections?: CoreWorkspaceHomeEnvironmentDiscoverParams['pluginSelections'];
+  /**
+   * How the effective selections layer over `pluginSelections`: a Home
+   * `draft` for a chat not created yet, an existing `chat`'s own tombstones
+   * and stamp, or a worktree-level `scope` naming no chat.
+   */
   readonly selectionMode: 'draft' | 'chat' | 'scope';
   readonly strictEmptyMcpConfig: boolean;
   readonly safeProjectDiscovery: boolean;
+  /** The request's own lifetime, linked to worktree removal. */
   readonly signal: AbortSignal;
+  /**
+   * The admitted request's context (caller, forwarded environment): a
+   * provider preparation runs under it, never under a minted caller.
+   */
   readonly context: CanopyHandlerContext;
   readonly canDiscover: () => Promise<boolean>;
 }
 
 export interface HomeEnvironmentDiscoveryPorts {
   readonly guardBotEntry: (workspaceId: string) => Promise<void>;
+  /** Runs only after the request's desktop-peer admission, under its context. */
   readonly ensureAppAdvisorHomeScaffold: (
     context: CanopyHandlerContext,
   ) => Promise<void>;
@@ -173,6 +184,16 @@ export interface HomeEnvironmentDiscoveryHandlers {
   ) => Promise<CoreWorkspaceWorktreeEnvironmentDiscoverResult>;
 }
 
+/**
+ * Core-daemon handlers for `core.workspace.homeEnvironment.discover` and
+ * `core.workspace.worktreeEnvironment.discover` (CAN-9912).
+ *
+ * Resolves working directories solely from the daemon's own W5 records (or
+ * managed Bot/App Advisor homes), owns the 5-minute TTL Home discovery cache,
+ * dispatches `worker.git.checkout.repoShadow.ensure` with purpose `discovery`
+ * for remote-backed baselines, and runs Claude/Codex/Ollama provider discovery
+ * inside the daemon with zero Electron-main process spawning.
+ */
 export function createHomeEnvironmentDiscoveryHandlers(
   ports: HomeEnvironmentDiscoveryPorts,
 ): HomeEnvironmentDiscoveryHandlers {
@@ -284,6 +305,7 @@ export function createHomeEnvironmentDiscoveryHandlers(
         return ports.checkWorkingDirectory(cwd);
       };
 
+      // Refusals must neither read nor populate the discovery cache.
       if (!(await canDiscover())) return { discovery: null };
 
       const providerType = params.providerType ?? 'claude';
@@ -291,6 +313,8 @@ export function createHomeEnvironmentDiscoveryHandlers(
         params.workspaceId,
         context.signal,
       );
+      // Scoped to the workspace and target too: two targets resolving to one
+      // folder still read different layers and admissions.
       const cacheKey = JSON.stringify([
         params.workspaceId,
         target,
@@ -421,6 +445,9 @@ export function createHomeEnvironmentDiscoveryHandlers(
       if (!discovery || controller.signal.aborted || !(await canDiscover())) {
         return { discovery: null };
       }
+      // The worktree's saved discovery stays with its list writer, which
+      // keeps it in the worktree's sidecar file: the caller records the
+      // result there, so nothing here writes `worktrees.json`.
       return { discovery };
     },
   };

@@ -5,16 +5,35 @@ import {
   retainedTreeRows,
 } from './process-tree-supervisor.mjs';
 
+/**
+ * Bounds on a perf runner that keeps running after its result (CAN-9584).
+ *
+ * The interleaved compare driver gives each runner a fixed exit timeout and
+ * keeps a sample whose runner was killed at it after writing its result, with
+ * a note. The runner arms its own exit watchdog at the end of `main()`: when
+ * the event loop has not drained by then, it prints the handles and child
+ * processes that held it, ends those children by PID and exits nonzero.
+ */
+
+/** Per-sample runner timeout: far above the longest sample seen (~200 s). */
 export const RUNNER_EXIT_TIMEOUT_MS = 15 * 60_000;
+/** A runner past its timeout is already stuck; it gets no grace. */
 export const RUNNER_KILL_SIGNAL = 'SIGKILL';
+/** How long the runner waits for its event loop to drain after its result. */
 const RUNNER_EXIT_WATCHDOG_MS = 30_000;
+/** How long the watchdog waits after SIGTERM before it sends SIGKILL. */
 const WATCHDOG_TERM_GRACE_MS = 2_000;
 const PROCESS_LIST_TIMEOUT_MS = 5_000;
 
+/**
+ * The runner writes the descendants alive when it armed its watchdog next to
+ * its result, keyed by its own PID, so the driver can check them after a kill.
+ */
 function runnerProcessRecordPath(outputPath) {
   return `${outputPath}.runner-processes.json`;
 }
 
+/** Every process as `{ pid, parentPid, pgid, startTime }`, or null on Windows. */
 function listProcesses() {
   if (process.platform === 'win32') return null;
   return parsePosixProcessList(
@@ -35,6 +54,11 @@ function isAlive(pid) {
   }
 }
 
+/**
+ * This process's descendants (not itself), with any process recorded in
+ * `known` by PID and start time that has since been reparented. The `ps`
+ * child that produced the listing has exited and is dropped.
+ */
 function ownDescendants(known) {
   const rows = listProcesses();
   if (!rows) return null;
@@ -48,6 +72,11 @@ function describePids(rows) {
   return rows.map((row) => `${row.pid} (parent ${row.parentPid})`).join(', ');
 }
 
+/**
+ * Arms the runner's exit watchdog. Call it last in `main()`, after the result
+ * and its verdict are printed. The timer is unref'd, so a runner whose event
+ * loop drains exits as before and the watchdog never fires.
+ */
 export function armRunnerExitWatchdog({
   outputPath,
   delayMs = RUNNER_EXIT_WATCHDOG_MS,
@@ -94,6 +123,8 @@ function fireRunnerExitWatchdog(delayMs, known) {
   );
   if (!process.exitCode) process.exitCode = 1;
   const owned = descendants ?? [];
+  // By PID only. The whole tree was listed before any signal, so a child
+  // reparented to init when its parent exits is still signalled.
   for (const row of owned) signal(row.pid, 'SIGTERM');
   setTimeout(
     () => {
@@ -117,14 +148,22 @@ function fireRunnerExitWatchdog(delayMs, known) {
 function signal(pid, name) {
   try {
     process.kill(pid, name);
-  } catch {}
+  } catch {
+    // Already gone.
+  }
 }
 
+/**
+ * The recorded descendants of a killed runner that are still alive, matched
+ * by PID and start time, plus their own children. `survivors` is null when
+ * this platform cannot list processes.
+ */
 function survivingDescendants(outputPath, runnerPid) {
   const recordPath = runnerProcessRecordPath(outputPath);
   if (!existsSync(recordPath)) return { recorded: false, survivors: [] };
   const record = JSON.parse(readFileSync(recordPath, 'utf8'));
   rmSync(recordPath, { force: true });
+  // A record left by an earlier run of the same sample name is not this one.
   if (record.runnerPid !== runnerPid) return { recorded: false, survivors: [] };
   const rows = listProcesses();
   if (!rows) return { recorded: true, survivors: null };
@@ -139,6 +178,12 @@ function survivingDescendants(outputPath, runnerPid) {
   };
 }
 
+/**
+ * For a runner killed at its timeout after it wrote its result: adds a
+ * `runnerExit` note to the result file (and to each scenario record, so it
+ * reaches the combined side artifact) and returns it. The driver then reads
+ * the file back as usual.
+ */
 export function noteRunnerKilledAfterResult(
   outputPath,
   child,
@@ -178,7 +223,11 @@ export function noteRunnerKilledAfterResult(
   return runnerExit;
 }
 
-export function formatRunnerExitLines(runs) {
+/** Summary lines naming the samples whose runner was killed, per side. */
+export function formatRunnerExitLines(
+  runs,
+  timeoutMs = RUNNER_EXIT_TIMEOUT_MS,
+) {
   const killed = Object.fromEntries(
     Object.entries(runs).map(([side, entries]) => [
       side,
@@ -190,7 +239,7 @@ export function formatRunnerExitLines(runs) {
     .join(', ');
   const total = Object.values(killed).flat();
   return [
-    `${total.length > 0 ? 'WARNING: ' : ''}Runners killed at their sample timeout: ${counts}`,
+    `${total.length > 0 ? 'WARNING: ' : ''}Runners killed at the ${Math.round(timeoutMs / 1000)} s exit timeout: ${counts}`,
     ...total.map(
       (run) =>
         `  ${run.side} ${run.scenario} sample ${run.sample + 1}: ${run.artifact.runnerExit.note}`,

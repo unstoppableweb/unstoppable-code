@@ -12,7 +12,6 @@ const DEFAULT_DAYS = 7;
 
 export interface OrchestratorSettingsDraft<Failure> {
   readonly instructions: string;
-  readonly savedInstructions: string;
   readonly setInstructions: (value: string) => void;
   readonly instructionsLoading: boolean;
   readonly instructionsLoadError: boolean;
@@ -26,10 +25,13 @@ export interface OrchestratorSettingsDraft<Failure> {
   readonly isDirty: boolean;
   readonly saving: boolean;
   readonly saveError: Failure | null;
-  readonly clearSaveError: () => void;
   readonly save: () => Promise<void>;
 }
 
+/**
+ * Acknowledges instructions before retention, preserving partial-save recovery.
+ * The host owns transport, error presentation and the settings-saved broadcast.
+ */
 export function useOrchestratorSettingsDraft<Failure>(
   client: OrchestratorSettingsDraftClient,
   failureFor: (error: unknown) => Failure | null,
@@ -158,7 +160,6 @@ export function useOrchestratorSettingsDraft<Failure>(
   };
   return {
     instructions,
-    savedInstructions: savedInstructions?.content ?? '',
     setInstructions,
     instructionsLoading,
     instructionsLoadError,
@@ -175,7 +176,6 @@ export function useOrchestratorSettingsDraft<Failure>(
     isDirty,
     saving,
     saveError,
-    clearSaveError: (): void => setSaveError(null),
     save,
   };
 }

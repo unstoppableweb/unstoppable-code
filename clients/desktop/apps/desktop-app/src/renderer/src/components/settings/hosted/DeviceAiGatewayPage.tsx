@@ -17,6 +17,12 @@ import {
 import type { LocalModelGatewayState } from '@canopy/desktop-shared/types';
 import { useDesktopStandaloneSettingsHost } from './DesktopSettingsHost';
 
+/**
+ * The AI gateway page while the account names no Personal organization
+ * (signed out or a guest): the same shared editor as the account page, over
+ * this device's gateway. Its config and key stay on this computer; signing in
+ * moves them to an account that has no gateway yet.
+ */
 export function DeviceAiGatewayPage(): JSX.Element {
   const device = useLocalModelGateway();
   if (device === undefined) return <CenteredLoadingSpinner />;
@@ -28,6 +34,8 @@ export function DeviceAiGatewayPage(): JSX.Element {
         onRetry={refreshLocalModelGateway}
       />
     );
+  // The editor reads its config once. Remount when the gateway is set up or
+  // removed elsewhere (first run, the agent), not on its own saves.
   const configured = device.gateway?.baseUrl ? 'configured' : 'empty';
   return (
     <DeviceAiGatewayEditor

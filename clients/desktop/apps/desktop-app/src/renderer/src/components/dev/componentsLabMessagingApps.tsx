@@ -23,7 +23,14 @@ import { Button } from '@canopy/ui-shared/components';
 import { SpecimenPanel } from './componentsLabParts';
 import type { ComponentsLabEntry } from './componentsLabCatalog';
 
-function noop(): void {}
+// The Messaging apps section's rows and dialogs (CAN-9004, its lab sheet
+// CAN-9039): every row state the design review approved, rendered with the
+// shared components over a stand-in settings host that reads and writes
+// nothing. Copy mirrors the shared and per-channel copy modules.
+
+function noop(): void {
+  // A specimen changes nothing.
+}
 
 const LAB_CLIENT: AccountOrganizationSettingsClient = {
   read: () => Promise.reject(new SettingsOperationError({ code: 'offline' })),
@@ -333,6 +340,7 @@ function MessagingAppsSpecimen(): JSX.Element {
   );
 }
 
+/** Settings → Connections → Messaging apps, shared by desktop and web. */
 export const MESSAGING_APPS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   {
     id: 'messaging-apps',

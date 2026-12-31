@@ -43,13 +43,17 @@ import {
   resolveArchiveRetentionDays,
   resolveAutoArchiveDays,
 } from '@canopy/desktop-shared/lib/archive-retention';
-import type { BranchDisplayMapping } from '@canopy/desktop-shared/types';
+import type {
+  BranchDisplayMapping,
+  WorktreeStatsRequestSource,
+} from '@canopy/desktop-shared/types';
 import type {
   RemoteControlSessionShellState,
   RemoteControlTarget,
   SidebarItem,
   WorktreeData,
 } from '@canopy/desktop-shared/types';
+import { performance } from 'node:perf_hooks';
 import {
   getWorktreeRuntimeStatuses,
   type WorktreeRuntimeStatus,
@@ -61,6 +65,7 @@ interface WorktreeDiffStats {
 }
 
 function diffStatsMapKey(workspaceId: string, worktreeId: string): string {
+  // Both ids match /^[a-z0-9][a-z0-9-]*$/, so a ':' separator is collision-free.
   return `${workspaceId}:${worktreeId}`;
 }
 
@@ -68,6 +73,11 @@ function runtimeStatusMapKey(workspaceId: string, worktreeId: string): string {
   return `${workspaceId}\0${worktreeId}`;
 }
 
+/**
+ * Project only process-lifetime cached diff stats. A miss stays absent rather
+ * than becoming a misleading zero; population is scheduled separately and is
+ * never awaited by snapshot construction.
+ */
 function readCachedWorktreeDiffStats(
   items: SidebarItem[],
   target?: RemoteControlTarget,
@@ -84,6 +94,8 @@ function readCachedWorktreeDiffStats(
       }
       const stats = getCachedWorktreeDiffStats(item.id, worktree.uuid);
       if (stats) {
+        // Strip cache metadata (refreshedAt/generation) so only the two
+        // protocol-contract integers reach the serialized diffStats payload.
         map.set(diffStatsMapKey(item.id, worktree.uuid), {
           insertions: stats.insertions,
           deletions: stats.deletions,
@@ -108,6 +120,15 @@ function readString(
   return undefined;
 }
 
+/**
+ * Map the persisted `WorktreeData.setupPhase` (which is two-state:
+ * `'git-pending' | 'git-ready'` or absent) plus the post-create setup
+ * runtime projection to the portal's four-state vocabulary. The persisted
+ * `git-pending` covers reservation through Git readiness; the runtime
+ * projection covers Git readiness until the post-create setup settles, so a
+ * desktop-created worktree projects `running-setup` with no idle gap.
+ * `running-teardown` is not projected here.
+ */
 function projectSetupPhase(
   setupPhase: WorktreeData['setupPhase'],
   postCreateSetupActive: boolean,
@@ -155,6 +176,8 @@ function projectWorktreeActivityAt(
   return latest;
 }
 
+/** The server id web and mobile use to read and change this space's
+ * notification choice (CAN-3615); omitted until the space is registered. */
 export function notificationSpaceProjection(scope: {
   projectId: string;
   worktreeId: string;
@@ -168,15 +191,25 @@ export function projectWorktreeSnapshot(input: {
   worktree: WorktreeData;
   siblingWorktrees: WorktreeData[];
   projectType: 'single-repo' | 'multi-repo';
+  /** Sidebar position of this worktree within its workspace. */
   order?: number;
+  /**
+   * Merged branch-display mappings (user preference + builtins). When set,
+   * the entity label carries the same human-friendly branch name the desktop
+   * sidebar renders, so the portal does not show raw branch names.
+   */
   branchDisplayMappings?: BranchDisplayMapping[];
+  /** Latest aggregate diff stats for this worktree, when computed. */
   diffStats?: WorktreeDiffStats;
+  /** Main-process chat runtime state for this worktree. */
   runtimeStatus?: WorktreeRuntimeStatus;
 }): RemoteControlSessionShellState['worktrees'][number] {
   const worktreeRecord = input.worktree as unknown as Record<string, unknown>;
   const worktreeName = worktreeNameOf(input.worktree);
   const branch =
     readString(worktreeRecord, ['branchName', 'branch']) ?? worktreeName;
+  // displayName is the worktree's name, never a label; reading it would hide
+  // the user's label and the default-branch and branch-mapping fallbacks.
   const explicitLabel = readString(worktreeRecord, ['name', 'label', 'title']);
   const mappedLabel =
     input.branchDisplayMappings && branch !== worktreeName
@@ -189,6 +222,9 @@ export function projectWorktreeSnapshot(input: {
       : mappedLabel !== branch
         ? mappedLabel
         : undefined);
+  // Resolved once and used twice: the grouping parent needs it, and clients
+  // that render a `branch › base` summary need it projected (CAN-2521) —
+  // otherwise the base half only appears once a PR exists.
   const trackedBaseBranch = resolveTrackedBaseBranchFallback(
     input.projectType,
     input.worktree,
@@ -220,6 +256,8 @@ export function projectWorktreeSnapshot(input: {
       projectId: input.workspaceLocalId,
       worktreeId: input.worktree.uuid,
     }),
+    // Portal exposes membership only; preserve unknown membership by omitting
+    // its badge state rather than projecting it as a negative answer.
     lastKnownPrStatus: input.worktree.lastKnownPrStatus
       ? {
           ...input.worktree.lastKnownPrStatus,
@@ -266,6 +304,8 @@ export function projectWorktreeSnapshot(input: {
         ),
       ),
     ),
+    // TODO: wire isDiscovering when discovery activity becomes observable
+    // outside the renderer.
   };
 }
 
@@ -275,6 +315,11 @@ interface RemoteControlSidebarPreferences {
   groupChildBranchesWithBase: boolean;
 }
 
+/**
+ * A worktree whose removal has started is already gone from the surface that
+ * started it. Every projection drops it here, before order and grouping are
+ * derived, so the remaining rows stay contiguous and never nest under it.
+ */
 function withoutPendingRemovals(
   workspaceId: string,
   worktrees: WorktreeData[],
@@ -287,13 +332,14 @@ function withoutPendingRemovals(
 function withoutPendingRemovalRows(
   items: readonly SidebarItem[],
 ): SidebarItem[] {
-  return items.map((item): SidebarItem =>
-    item.type === 'cowork'
-      ? item
-      : {
-          ...item,
-          worktrees: withoutPendingRemovals(item.id, item.worktrees),
-        },
+  return items.map(
+    (item): SidebarItem =>
+      item.type === 'cowork'
+        ? item
+        : {
+            ...item,
+            worktrees: withoutPendingRemovals(item.id, item.worktrees),
+          },
   );
 }
 
@@ -318,10 +364,15 @@ async function loadRemoteControlSidebarPreferences(): Promise<RemoteControlSideb
   }
 }
 
+/** Projects each workspace and worktree row through `onWorkspace`/`onWorktree`. */
 export async function listWorkspaceRemoteControlEntities(
   target?: RemoteControlTarget,
   options?: {
+    /** Discovery already captured by the enclosing session snapshot. */
     sidebarSnapshot?: SidebarItemsSnapshot;
+    includeDiffStats?: boolean;
+    statsSource?: WorktreeStatsRequestSource;
+    onTiming?: (section: 'workspaces_list' | 'worktrees', ms: number) => void;
     onWorkspace?: (
       workspace: RemoteControlSessionShellState['workspaces'][number],
     ) => void;
@@ -330,6 +381,7 @@ export async function listWorkspaceRemoteControlEntities(
     ) => void;
   },
 ): Promise<void> {
+  const workspaceListStartedAt = performance.now();
   const sidebarSnapshot =
     options?.sidebarSnapshot ??
     (await runDesktopW5CachedReadView(W5_DISCOVER_REQUEST, (view) => {
@@ -339,6 +391,8 @@ export async function listWorkspaceRemoteControlEntities(
   if (sidebarSnapshot.indexAuthority === 'unreadable')
     throw workspaceStorageUnavailable(sidebarSnapshot.indexUnserved);
   const { items: persistedItems } = sidebarSnapshot.file;
+  // Decided on the persisted rows: a temporary workspace whose last worktree
+  // is still being removed is not retired yet.
   const retiredWorkspaceIds = new Set(
     persistedItems.filter(isRetiredTemporaryWorkspace).map((item) => item.id),
   );
@@ -348,10 +402,15 @@ export async function listWorkspaceRemoteControlEntities(
     hiddenWorkspaceIds,
     groupChildBranchesWithBase,
   } = await loadRemoteControlSidebarPreferences();
-  const diffStatsByWorktree = readCachedWorktreeDiffStats(
-    requestedItems,
-    target,
+  options?.onTiming?.(
+    'workspaces_list',
+    performance.now() - workspaceListStartedAt,
   );
+  const worktreesStartedAt = performance.now();
+  const diffStatsByWorktree =
+    options?.includeDiffStats === false
+      ? new Map<string, WorktreeDiffStats>()
+      : readCachedWorktreeDiffStats(requestedItems, target);
   const runtimeStatuses = await getWorktreeRuntimeStatuses(
     requestedItems.flatMap((item) =>
       item.type === 'single-repo' || item.type === 'multi-repo'
@@ -363,8 +422,13 @@ export async function listWorkspaceRemoteControlEntities(
     ),
     target,
   );
+  // A removal can start during the reads above. Nothing below awaits, so
+  // filtering again here projects every row, its order, and its grouping from
+  // one reading of the marks.
   const items = withoutPendingRemovalRows(requestedItems);
 
+  // Every single-repo project this pass projects; an unscoped pass prunes
+  // the avatar and repository identity caches to exactly these after the loop.
   const avatarRepoPaths = new Set<string>();
   const repositoryIdentityRepoPaths = new Set<string>();
 
@@ -372,10 +436,14 @@ export async function listWorkspaceRemoteControlEntities(
     if (target?.workspaceLocalId && target.workspaceLocalId !== item.id) {
       continue;
     }
+    // Same rule as the projects IPC: a temporary workspace with no worktree
+    // and no retained container is gone from every sidebar list.
     if (retiredWorkspaceIds.has(item.id)) {
       continue;
     }
 
+    // Grouped against the persisted registry rows, as registry writers do,
+    // including a worktree whose removal is still pending.
     const persistedItem = persistedItems.find(
       (candidate) => candidate.id === item.id,
     );
@@ -394,6 +462,9 @@ export async function listWorkspaceRemoteControlEntities(
         ...(itemGroups === undefined ? {} : { itemGroups }),
         name: item.name,
         type: 'cowork',
+        // Desktop cowork is repoless AND flat: its chats live in
+        // `standaloneChats`, not `worktrees`. Cloud is the repoless-but-tree
+        // case, and it is projected in the browser (REG-2819).
         layout: 'flat',
         color: item.color,
         order: item.order,
@@ -434,6 +505,8 @@ export async function listWorkspaceRemoteControlEntities(
     }
 
     if (item.type === 'single-repo') {
+      // Cached and never awaited: a miss projects no avatar and republishes
+      // the snapshot once the origin remote has been read.
       const avatarUrl = readProjectAvatarUrl(item.repoPath);
       const repositoryIdentity = readProjectRepositoryIdentity(
         item.id,
@@ -448,6 +521,7 @@ export async function listWorkspaceRemoteControlEntities(
         rootPath: item.repoPath,
         type: 'single-repo',
         layout: 'tree',
+        // Present, even as '', means this host honors claimed worktree ids.
         worktreeIdClaimPrefix: getWorktreeIdClaimPrefix(),
         color: item.color,
         ...(avatarUrl === undefined ? {} : { avatarUrl }),
@@ -526,6 +600,7 @@ export async function listWorkspaceRemoteControlEntities(
             : undefined,
         type: 'multi-repo',
         layout: 'tree',
+        // Present, even as '', means this host honors claimed worktree ids.
         worktreeIdClaimPrefix: getWorktreeIdClaimPrefix(),
         color: item.color,
         ...(repositoryIdentity === undefined ? {} : { repositoryIdentity }),
@@ -592,8 +667,11 @@ export async function listWorkspaceRemoteControlEntities(
     }
   }
 
+  // Only a pass over every workspace names every live project; a scoped one
+  // would prune the projects it skipped.
   if (!target?.workspaceLocalId) {
     retainProjectAvatarRepoPaths(avatarRepoPaths);
     retainProjectRepositoryRepoPaths(repositoryIdentityRepoPaths);
   }
+  options?.onTiming?.('worktrees', performance.now() - worktreesStartedAt);
 }

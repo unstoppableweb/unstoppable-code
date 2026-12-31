@@ -142,6 +142,7 @@ function start(
         else waiter.resolve(undefined);
       }
     } finally {
+      // An explicit bypass can replace this batch while its IPC is in flight.
       if (state.current === batch) {
         state.current = undefined;
         schedule(projectId, worktreeId, state);
@@ -162,9 +163,13 @@ function requestChangedFilesRefreshInternal(
       state.deadline = performance.now() + AUTOMATIC_REFRESH_WINDOW_MS;
     state.pending.push({ ...options, onlyIfLoaded, resolve, reject });
     if (options.kind === 'explicit') {
+      // The new sample covers these older requests too. Transfer ownership so
+      // they need not wait for a superseded read, and keep hydration requirements.
       if (state.current) state.pending.push(...state.current.waiters.splice(0));
       start(projectId, worktreeId, state);
     } else {
+      // Even without a mutation event, a request during a read may follow an
+      // external edit. Keep it pending for a read that starts after the request.
       if (options.kind === 'mutation') {
         ++state.generation;
         if (state.current)
@@ -179,6 +184,7 @@ function requestChangedFilesRefreshInternal(
   });
 }
 
+/** Refresh a worktree even before its Changed Files slot has been hydrated. */
 export function requestChangedFilesRefresh(
   projectId: string,
   worktreeId: string,
@@ -192,6 +198,7 @@ export function requestChangedFilesRefresh(
   );
 }
 
+/** Refresh only when a consumer has already loaded this worktree's list. */
 export function requestLoadedChangedFilesRefresh(
   projectId: string,
   worktreeId: string,
@@ -205,6 +212,7 @@ export function requestLoadedChangedFilesRefresh(
   );
 }
 
+/** Retire an observation identity, including when these IDs will be reused. */
 export function invalidateChangedFilesRefresh(
   projectId: string,
   worktreeId: string,
@@ -221,6 +229,7 @@ export function invalidateChangedFilesRefresh(
   state.current = undefined;
 }
 
+/** One owner for targeted stats and its dependent list reconciliation. */
 export async function reconcileChangedFilesAfterStats<T>(
   targets: ReadonlyArray<{ projectId: string; worktreeId: string }>,
   refreshStats: () => Promise<T>,
@@ -235,6 +244,7 @@ export async function reconcileChangedFilesAfterStats<T>(
             kind: 'mutation',
           })
         : Promise.resolve(undefined);
+    // Match the activity handler's existing three-second network head start.
     let early: Promise<RefreshResult> | undefined;
     const timer = setTimeout(() => {
       state.reconciliationTimers.delete(timer);
@@ -265,6 +275,7 @@ let cleanupWorktreeActivity: (
   worktreeId: string,
 ) => void = () => undefined;
 
+/** Activity owns its state; the project store must not import it in reverse. */
 export function registerWorktreeActivityCleanup(
   cleanup: typeof cleanupWorktreeActivity,
 ): void {

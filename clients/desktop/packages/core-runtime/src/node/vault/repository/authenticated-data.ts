@@ -17,6 +17,11 @@ const { version, domains } = VAULT_RECORD_FORMAT;
 const ExpiresAtSchema = VaultEntryMetadataSchema.shape.expiresAt;
 const EntryIdSchema = VaultSecretRefSchema.shape.entryId;
 
+/**
+ * Authenticated data for one sealed revision (Q5 O2′): the record format
+ * version plus every field whose tampering could grant access (vault, entry,
+ * family, revision, expiry), and the label. Timestamps stay cosmetic.
+ */
 export interface VaultSealedFields {
   readonly vaultId: string;
   readonly entryId: string;
@@ -26,6 +31,10 @@ export interface VaultSealedFields {
   readonly label: string;
 }
 
+/**
+ * A plain snapshot of in-bounds fields, else null. Reads each property once,
+ * so callers check and encode exactly the same values.
+ */
 export function readVaultSealedFields(
   fields: unknown,
 ): VaultSealedFields | null {
@@ -55,6 +64,7 @@ export function readVaultSealedFields(
   return { vaultId, entryId, family, revision, expiresAt, label };
 }
 
+/** Null for fields outside their wire bounds. */
 export function tryEncodeVaultAuthenticatedData(
   fields: VaultSealedFields,
 ): Uint8Array | null {
@@ -81,6 +91,7 @@ function encodeSnapshot({
   ]);
 }
 
+/** Rejects fields outside their wire bounds with a TypeError. */
 export function encodeVaultAuthenticatedData(
   fields: VaultSealedFields,
 ): Uint8Array {
@@ -89,6 +100,7 @@ export function encodeVaultAuthenticatedData(
   return aad;
 }
 
+/** Null for anything `encodeVaultAuthenticatedData` would not produce. */
 export function decodeVaultAuthenticatedData(
   bytes: Uint8Array,
 ): VaultSealedFields | null {

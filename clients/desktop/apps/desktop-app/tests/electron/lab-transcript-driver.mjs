@@ -13,6 +13,7 @@ export const LAB_TRANSCRIPT_CHECKPOINT_SAMPLE_INTERVAL_MS = 100;
 export const LAB_TRANSCRIPT_CHECKPOINT_MARKER_SAMPLE_INTERVAL_MS = 25;
 export const LAB_TRANSCRIPT_CHECKPOINT_PAYLOAD_CHARACTERS = 512 * 1024;
 export const LAB_TRANSCRIPT_CHECKPOINT_MAX_MUTATIONS = 12;
+// Longest wait for a startup checkpoint of the seed to finish before probing.
 export const LAB_TRANSCRIPT_CHECKPOINT_SETTLE_MS = 30_000;
 
 function finiteNumber(value) {
@@ -78,6 +79,7 @@ export function labTranscriptDimensions(fixture, expected = {}) {
   return { fixtureDigest, messageCount, transcriptBytes };
 }
 
+/** A stable digest over fixture identity and the dimensions that were seeded. */
 export function labTranscriptDimensionsDigest(fixture, expected = {}) {
   const dimensions = labTranscriptDimensions(fixture, expected);
   return createHash('sha256')
@@ -91,9 +93,10 @@ export function labTranscriptDimensionsDigest(fixture, expected = {}) {
     .digest('hex');
 }
 
+/** Leave the format flag inherited from the parent's resolved launch environment. */
 export function labTranscriptLaunchEnvironment(streamFixtureSpecPath) {
   requiredString(streamFixtureSpecPath, 'stream fixture spec path');
-  return {};
+  return { CANOPY_E2E_SEED_STREAM_FIXTURE: streamFixtureSpecPath };
 }
 
 export function normalizeLabTranscriptReceipt(receipt) {
@@ -177,6 +180,10 @@ export function labTranscriptProvenance(fixture, inspection) {
   };
 }
 
+/**
+ * Run production-card updates on one serialized cadence. Callers pass the
+ * production hook as `update`; this helper never mutates fixture state itself.
+ */
 export async function runSerializedLabTranscriptUpdates({
   update,
   count = LAB_TRANSCRIPT_UPDATE_COUNT,
@@ -208,6 +215,8 @@ export async function runSerializedLabTranscriptUpdates({
     if (waitMs > 0) await pause(waitMs);
     const updateStartedAtMs = now();
     const label = `${prefix}-${String(index + 1).padStart(2, '0')}`;
+    // Await each hook call before starting the next one. Overlapping mutations
+    // would make a cadence receipt ambiguous and can reorder production writes.
     const receipt = await update(label);
     const updateEndedAtMs = now();
     updates.push({
@@ -318,6 +327,7 @@ export function assertLabTranscriptUpdateProgress({
   };
 }
 
+/** Validate the driver-side sampler and on-disk checkpoint evidence. */
 export function summarizeLabTranscriptCheckpoint(receipt) {
   if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
     throw new Error('Lab transcript checkpoint returned a non-object receipt');
@@ -463,9 +473,7 @@ export async function callLabTranscriptHook(electronApp, request) {
   const receipt = await electronApp.evaluate((_electron, input) => {
     const hook = globalThis.__CANOPY_E2E_LAB_TRANSCRIPT__;
     if (typeof hook !== 'function') {
-      throw new Error(
-        'The E2E lab transcript hook is not installed (retired with delegation-stream-fixture under CAN-9909)',
-      );
+      throw new Error('The E2E lab transcript hook is not installed');
     }
     return hook(input);
   }, request);
@@ -535,6 +543,7 @@ function labTranscriptCheckpointPaths(fixture) {
     manifestPath,
     journalPath: path.join(storageDirectory, 'delta-journal-v2.log'),
     markerPath: path.join(storageDirectory, 'delta-checkpoint.json'),
+    // The stream catalog lives under the scope's transcripts directory.
     catalogPath: path.join(
       storageDirectory,
       'transcripts',
@@ -581,6 +590,7 @@ async function readLabTranscriptCheckpointMarkers(paths) {
 
 async function sampleLabTranscriptMainHeap(electronApp) {
   const startedAtMs = performance.now();
+  // Main is an ES module, so `require` is absent; Electron reports kilobytes.
   const heap = await electronApp.evaluate(() => {
     const statistics = process.getHeapStatistics();
     return {
@@ -604,6 +614,11 @@ async function sampleLabTranscriptMainHeap(electronApp) {
   };
 }
 
+/**
+ * Drive the real automatic size checkpoint through bounded child-row writes.
+ * The 100 ms main-process sampler is intentionally a lower bound: synchronous
+ * peaks may occur between samples. File markers are read only from this seed.
+ */
 export async function runLabTranscriptCheckpointProbe({
   electronApp,
   fixture,
@@ -625,6 +640,7 @@ export async function runLabTranscriptCheckpointProbe({
   }
   const dimensions = labTranscriptDimensions(fixture);
   const triggerBytes = LAB_TRANSCRIPT_CHECKPOINT_TRIGGER_MIN_BYTES;
+  // Startup promotion can still be checkpointing the seed; let it finish.
   let beforeMarkers = await readMarkers(paths);
   const settleStartedAtMs = performance.now();
   while (beforeMarkers.checkpointMarker) {
@@ -716,6 +732,8 @@ export async function runLabTranscriptCheckpointProbe({
   };
 
   observeMarkers(beforeMarkers);
+  // A sampler failure stops sampling and is rethrown below; left unobserved
+  // while an update is awaited, it would end the runner before cleanup.
   let samplerError;
   const sampleUntilStopped = async (intervalMs, sample) => {
     try {
@@ -878,6 +896,7 @@ export async function readLabTranscriptChatVisibility(page, fixture) {
   };
 }
 
+/** Read identity/state only; the lab never shows or native-focuses a window. */
 export async function readLabTranscriptNativeWindowIdentity(electronApp) {
   return electronApp.evaluate(({ BrowserWindow }) => {
     const nativeWindows = BrowserWindow.getAllWindows();
@@ -896,6 +915,11 @@ export async function readLabTranscriptNativeWindowIdentity(electronApp) {
   });
 }
 
+/**
+ * Reread after a reopen: the parent page through the renderer's transcript
+ * IPC, and the child stream in main through the production chat-state read
+ * (the renderer exposes no child-stream page read).
+ */
 export async function readPersistedLabTranscriptPage(
   page,
   electronApp,

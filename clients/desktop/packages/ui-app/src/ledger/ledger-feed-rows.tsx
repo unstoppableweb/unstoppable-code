@@ -32,12 +32,14 @@ const AUDIENCE_LABELS: { readonly [Audience in LedgerFeedAudience]: string } = {
   this_device: 'This device',
 };
 
+/** Every audience, in tab order; a host without a device of its own drops one. */
 export const LEDGER_FEED_ALL_AUDIENCES: readonly LedgerFeedAudience[] = [
   'mine',
   'teammates',
   'this_device',
 ];
 
+/** The Feed's audience, filters and search; typing stays in this toolbar. */
 export function FeedControls({
   store,
   audiences = LEDGER_FEED_ALL_AUDIENCES,
@@ -48,6 +50,7 @@ export function FeedControls({
   onOnlyThisDeviceChange,
 }: {
   readonly store: LedgerFeedStore;
+  /** The tabs offered, in order. */
   readonly audiences?: readonly LedgerFeedAudience[];
   readonly onAudienceChange: (audience: LedgerFeedAudience) => void;
   readonly onSearchChange: (text: string) => void;
@@ -82,6 +85,8 @@ export function FeedControls({
           density="compact"
         />
       )}
+      {/* The page search row: the search fills it, the filters follow as
+          one Filter dropdown. No hairline under it; the list follows. */}
       <PageSearchRow>
         <PageSearchField
           data-testid="ledger-feed-search"
@@ -111,6 +116,7 @@ export function FeedControls({
   );
 }
 
+/** The Add entry control/form in its one row above the Feed's entries. */
 export function FeedComposerRow({
   store,
   client,

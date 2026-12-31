@@ -27,17 +27,38 @@ import { isValidId } from '../identifiers';
 import { W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID } from '../w5/workspace-metadata/daemon-binding';
 import type { StructuredHelperService } from '../agent/helpers';
 
+/*
+ * `core.pullRequest.commitMessages.generate` (CAN-9912 L6): generates commit
+ * messages for uncommitted repositories in a worktree
+ * (`github:generate-commit-messages`) on core-daemon.
+ *
+ * Restricted to the launching desktop's proven peer. The daemon resolves the
+ * worktree's repository checkouts, inspects Git remote/tracking/status/diff
+ * state, and walks the ordered candidate models through the daemon's
+ * structured helper service (`commit_message_generation`), falling back to a
+ * branch-derived title when every candidate fails or is policy-blocked.
+ *
+ * A candidate only the desktop owner can route (account proxy, model gateway,
+ * AI Credits) runs on the owner's ticket from `proxyTickets`, as the in-process
+ * path ran it. When no candidate can be routed at all, the repository fails
+ * with `core.pullRequest.commitMessages.routeUnavailable` instead of returning
+ * the branch title as if a model had written it.
+ */
+
 export const CORE_PULL_REQUEST_COMMIT_MESSAGES_OPERATIONS: readonly string[] = [
   'core.pullRequest.commitMessages.generate',
 ];
 
+/** Default instructions matching `@canopy/desktop-shared/lib/commit-message-generator`. */
 export const DEFAULT_COMMIT_MESSAGE_INSTRUCTIONS =
   'Write a concise conventional-commit style commit message. ' +
   'Subject line under 72 characters. ' +
   'Include a body only when the changes are complex enough to warrant explanation.';
 
+/** Per-attempt timeout when fallback candidates remain (matches Electron main). */
 export const COMMIT_MESSAGE_ATTEMPT_TIMEOUT_MS = 30_000;
 
+/** Maximum diff characters included in the helper prompt. */
 export const MAX_UNCOMMITTED_DIFF_CHARS = 120_000;
 
 const COMMIT_MESSAGE_SCHEMA: Readonly<Record<string, unknown>> = {
@@ -49,6 +70,7 @@ const COMMIT_MESSAGE_SCHEMA: Readonly<Record<string, unknown>> = {
   required: ['message'],
 };
 
+/** Shown in `failedRepos` when no candidate could be routed on this device. */
 export const COMMIT_MESSAGE_ROUTE_UNAVAILABLE_MESSAGE =
   "Couldn't generate a commit message: none of the selected models can run right now.";
 
@@ -61,8 +83,15 @@ function commitMessageRouteUnavailableError(): CanopyOperationError {
   });
 }
 
+/** Refused after a model ran: the run's quota wait outlived its route. */
 const ROUTE_RELEASED_MESSAGE = 'The helper route was released.';
 
+/**
+ * Errors that mean the candidate never reached a model on this device: no
+ * route, no helper worker, or no desktop owner answering the route lookup. On
+ * a ticketed attempt the owner answers a refused ticket (revoked, mismatched
+ * or not leasable) with a plain refusal, which also means no model ran.
+ */
 function isRouteRefusal(error: Error, ticketed: boolean): boolean {
   return (
     error.name === 'HelperWorkerUnavailableError' ||
@@ -97,20 +126,27 @@ export interface CommitMessageRepoInspection {
 
 export interface CorePullRequestCommitMessagesHost {
   isOnDeviceModel(model: string): boolean;
+  /** Resolves the target worktree's repository entries (filtered by `repoIds` when provided). */
   resolveRepoEntries(
     workspaceId: string,
     worktreeId: string,
     repoIds: readonly string[] | undefined,
     signal: AbortSignal,
   ): Promise<CommitMessageWorktreeEntries>;
+  /** Inspects remote, tracking branch, and dirty state for one checkout. */
   inspectRepo(
     repoPath: string,
     signal: AbortSignal,
   ): Promise<CommitMessageRepoInspection>;
+  /** Reads the current branch name (or `'HEAD'` when detached/unborn). */
   readCurrentBranch(repoPath: string, signal: AbortSignal): Promise<string>;
+  /** Reads the bounded uncommitted diff for one checkout. */
   readUncommittedDiff(repoPath: string, signal: AbortSignal): Promise<string>;
+  /** Returns the daemon's structured helper service, or `undefined` if unavailable. */
   helperService(): StructuredHelperService | undefined;
+  /** The daemon's canonical data root used as the isolated helper cwd. */
   readonly dataRoot: string;
+  /** Optional per-attempt timeout override for tests. */
   readonly attemptTimeoutMs?: number;
 }
 
@@ -134,6 +170,7 @@ function isAllowedRepoId(repoId: string): boolean {
   );
 }
 
+/** Formats a Git branch name into a fallback commit subject (reuses shared protocol helper). */
 export function formatBranchNameAsCommitTitle(branchName: string): string {
   const title = formatBranchAsTitle(branchName);
   return title.length > 0 ? title : 'Update changes';
@@ -227,6 +264,7 @@ async function generateOneRepoMessage(options: {
   readonly branchName: string;
   readonly diff: string;
   readonly candidates: readonly string[];
+  /** Owner route tickets by candidate model. */
   readonly proxyTickets: ReadonlyMap<string, string>;
   readonly thinkingLevel: ThinkingLevel | undefined;
   readonly instructions: string;
@@ -248,11 +286,13 @@ async function generateOneRepoMessage(options: {
   const timeoutMs =
     options.host.attemptTimeoutMs ?? COMMIT_MESSAGE_ATTEMPT_TIMEOUT_MS;
   let totalUsage: WorkerAgentHelperUsage = {};
+  // Stays true only while every candidate was refused a route.
   let everyCandidateRouteRefused = true;
 
   for (const model of options.candidates) {
     if (options.signal.aborted) throw canopyCancelledError();
     const onDeviceOnly = options.host.isOnDeviceModel(model);
+    // An on-device candidate never takes an owner route (the wire refuses it).
     const proxyTicket = onDeviceOnly
       ? undefined
       : options.proxyTickets.get(model);
@@ -310,6 +350,7 @@ async function generateOneRepoMessage(options: {
           }
         } catch (error) {
           if (options.signal.aborted) throw canopyCancelledError();
+          // Policy refusal or helper/route unavailability advances to the next candidate.
           if (
             error instanceof Error &&
             isRouteRefusal(error, proxyTicket !== undefined)
@@ -324,6 +365,7 @@ async function generateOneRepoMessage(options: {
           ) {
             break;
           }
+          // Retry once on the same candidate unless the per-attempt deadline fired.
           if (attemptController.signal.aborted) break;
         }
       }
@@ -335,6 +377,7 @@ async function generateOneRepoMessage(options: {
   }
 
   if (options.signal.aborted) throw canopyCancelledError();
+  // No model ran: a branch title here would read as a generated message.
   if (everyCandidateRouteRefused) throw commitMessageRouteUnavailableError();
   return {
     message: formatBranchNameAsCommitTitle(options.branchName),
@@ -349,6 +392,7 @@ function errorMessage(error: unknown): string {
   return 'Unknown error';
 }
 
+/** Core logic for `core.pullRequest.commitMessages.generate`. */
 export async function generateWorktreeCommitMessages(
   host: CorePullRequestCommitMessagesHost,
   params: CorePullRequestCommitMessagesGenerateParams,
@@ -417,6 +461,8 @@ export async function generateWorktreeCommitMessages(
     );
   }
 
+  // A local primary keeps the diff on this device even if a caller sends
+  // hosted fallbacks or the owner would normally substitute a gateway.
   const candidates = host.isOnDeviceModel(params.model)
     ? [params.model]
     : [
@@ -430,6 +476,8 @@ export async function generateWorktreeCommitMessages(
         'Each proxy ticket must name a distinct candidate model.',
       );
     }
+    // A ticket for a model this request will not run (a local primary drops
+    // its fallbacks) is never redeemed.
     if (candidates.includes(model)) proxyTickets.set(model, ticket);
   }
   const instructions = params.instructions ?? '';
@@ -553,6 +601,7 @@ export async function generateWorktreeCommitMessages(
   };
 }
 
+/** `core.pullRequest.commitMessages.generate` module for the launching desktop's proven peer. */
 export function createCorePullRequestCommitMessagesModule(
   host: CorePullRequestCommitMessagesHost,
 ): RuntimeModule {

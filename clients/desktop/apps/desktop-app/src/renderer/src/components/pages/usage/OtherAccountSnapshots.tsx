@@ -1,4 +1,7 @@
-/* eslint-disable react-refresh/only-export-components -- also exports `computeRelevantAccountSnapshots`, which the account change modal reuses */
+/* eslint-disable react-refresh/only-export-components -- exports the shared
+   `computeRelevantAccountSnapshots` helper (reused by the account change modal)
+   alongside the display components; splitting them would fragment a single
+   cohesive snapshot module. */
 import { type JSX, useEffect, useMemo, useState } from 'react';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import type {
@@ -27,6 +30,12 @@ interface OtherAccountSnapshotsProps {
   nowMs: number;
 }
 
+/**
+ * Filters retained snapshots to the "other accounts" set worth surfacing for a
+ * provider: same provider, not the currently-active account, and still within a
+ * future reset window. Shared by the inline usage-card section and the account
+ * change modal so both compute an identical relevant set.
+ */
 export function computeRelevantAccountSnapshots(
   provider: AgentProviderType,
   activeEmail: string | undefined,
@@ -56,6 +65,7 @@ function accountEmailLabel(snapshot: RetainedAccountUsageSnapshot): string {
   return snapshot.accountEmail ?? snapshot.accountKey;
 }
 
+/** Single-line label for the account dropdown / picker options. */
 function accountOptionLabel(snapshot: RetainedAccountUsageSnapshot): string {
   const type = accountTypeLabel(snapshot);
   return snapshot.accountEmail ? `${type} · ${snapshot.accountEmail}` : type;
@@ -63,11 +73,20 @@ function accountOptionLabel(snapshot: RetainedAccountUsageSnapshot): string {
 
 interface OtherAccountSnapshotsPanelProps {
   provider: AgentProviderType;
+  /** Snapshots already narrowed via {@link computeRelevantAccountSnapshots}. */
   snapshots: RetainedAccountUsageSnapshot[];
   nowMs: number;
+  /** Extra classes on the panel root (e.g. spacing when embedded). */
   className?: string;
 }
 
+/**
+ * The snapshot UI — a static label for one account or an account picker for
+ * several accounts, remaining-limit sub-cards for the selected account, and a
+ * collection timestamp. Assumes `snapshots` is the already-relevant set;
+ * renders nothing when empty. Reused by the inline usage-card section and the
+ * account change modal's expandable panel.
+ */
 export function OtherAccountSnapshotsPanel({
   provider,
   snapshots,
@@ -109,6 +128,9 @@ export function OtherAccountSnapshotsPanel({
           width="fill"
           aria-label="Select account snapshot"
           data-testid={`other-account-select-${provider}`}
+          // Option values are list positions, not account keys: a key holds
+          // the account's email, and replay records each value's
+          // `data-value` attribute.
           options={snapshots.map((snapshot, index) => ({
             value: String(index),
             label: accountOptionLabel(snapshot),
@@ -118,6 +140,8 @@ export function OtherAccountSnapshotsPanel({
             const chosen = snapshots[Number(value)];
             if (chosen) setSelectedAccountKey(chosen.accountKey);
           }}
+          // Each option names an account's email: session replay blocks the
+          // label text on the trigger and in the menu.
           replayPrivacy={{ blockClassName: POSTHOG_REPLAY_BLOCK_CLASS }}
         />
       ) : (
@@ -128,6 +152,7 @@ export function OtherAccountSnapshotsPanel({
           <div className="truncate text-xs font-medium fg-primary">
             {capitalizeFirstLetter(accountTypeLabel(selected))}
           </div>
+          {/* Session replay blocks the other account's email. */}
           <div
             className={`truncate text-2xs fg-secondary ${POSTHOG_REPLAY_BLOCK_CLASS}`}
           >

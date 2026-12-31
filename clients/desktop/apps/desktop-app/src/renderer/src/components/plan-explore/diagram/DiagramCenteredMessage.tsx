@@ -1,5 +1,9 @@
 import type { JSX, ReactNode } from 'react';
 
+/**
+ * A plan diagram's empty, generating and failed states: the message centered
+ * in the diagram's frame. Shared by the sequence, logic and data model views.
+ */
 export function DiagramCenteredMessage({
   children,
 }: {

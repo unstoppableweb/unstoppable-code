@@ -22,6 +22,11 @@ function deliveryKey(command: WatcherDeliveryIdentity): string {
   return `${command.watcherId}:${command.deliveryId}`;
 }
 
+/**
+ * Coordinates the two-stage watcher delivery handshake inside one renderer.
+ * Receipt is acknowledged before serialized work begins, while completion is
+ * replayable so a main-process retry cannot enqueue the same follow-up twice.
+ */
 export class WatcherDeliveryDeduplicator {
   private readonly deliveries = new Map<string, DeliveryEntry>();
 
@@ -84,7 +89,9 @@ export class WatcherDeliveryDeduplicator {
   ): Promise<void> {
     try {
       await this.acknowledge(request);
-    } catch {}
+    } catch {
+      // Main falls back to its delivery timeout if this best-effort IPC fails.
+    }
   }
 
   private pruneCompleted(): void {

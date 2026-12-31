@@ -1,3 +1,7 @@
+// Browser Lab interaction case `popups-permissions` (CAN-1570): exercise
+// same-origin popups, browser permission prompts, notifications, and the file
+// picker using synthetic content only.
+
 const ENTRY_PATH = '/browser-lab/popups-permissions';
 const POPUP_PATH = `${ENTRY_PATH}/popup`;
 

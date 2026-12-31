@@ -26,6 +26,7 @@ import type { ChatTab } from './types';
 import { chatStoreApi } from './store-ref';
 import { worktreeKey } from './utils';
 
+/** How long a created chat may take to come in the paired computer's push. */
 export const PAIRED_CREATED_CHAT_ARRIVAL_MS = 10_000;
 
 interface PairedChatScope {
@@ -34,11 +35,19 @@ interface PairedChatScope {
 }
 
 interface ChatArrivalWatch {
+  /** Whether the chat came; it waits until `startGrace`'s window ends. */
   readonly arrived: Promise<boolean>;
+  /** The create's answer came: gives the push its window from now. */
   readonly startGrace: () => void;
   readonly stop: () => void;
 }
 
+/**
+ * Calls `onArrived` in the store commit that brings the chat, before the
+ * panel bridge's sweep, so a caller can place its panel. It watches for as
+ * long as the create is pending, and for {@link PAIRED_CREATED_CHAT_ARRIVAL_MS}
+ * after its answer.
+ */
 function watchForChat(
   scope: PairedChatScope,
   chatId: string,
@@ -79,13 +88,19 @@ function watchForChat(
   };
 }
 
+/**
+ * The "Chat not created" notices this module wrote, by identity, so a later
+ * New chat's arrival clears only one of them (CAN-8567).
+ */
 const refusalNotices = new WeakSet<ChatStateNotice>();
 
+/** A refused New chat, under the worktree's notice, for the account that asked. */
 async function showRefusedPairedCreate(
   fence: PairedFenceToken,
   scope: PairedChatScope,
   reason: string | undefined,
 ): Promise<void> {
+  // Rechecked in the turn that writes: the account can change after the check.
   if (!(await pairedNoticeFenceHolds(fence)) || !fence.isCurrent()) return;
   const notice: ChatStateNotice = {
     kind: 'command_failed',
@@ -102,6 +117,7 @@ async function showRefusedPairedCreate(
   );
 }
 
+/** Drops the task's notice if it is a refusal this module wrote. */
 function clearRefusalNotice(scope: PairedChatScope): void {
   const key = chatScopeKey(scope.projectId, scope.worktreeId);
   chatStoreApi().setState((state) => {
@@ -113,6 +129,15 @@ function clearRefusalNotice(scope: PairedChatScope): void {
   });
 }
 
+/**
+ * A New chat for a task on another computer (CAN-8567). The computer that
+ * runs the task creates it, with its own defaults, so nothing is drafted
+ * here: the chat opens when that computer's push brings it. The fence is
+ * minted at the person's press, so the create goes only to the pairing it
+ * was made under. A refusal shows under the task; a create that may have
+ * happened (no answer in time, or accepted without the chat coming) shows
+ * the unconfirmed notice and reads the view again (CAN-8536).
+ */
 export async function createPairedChat(
   scope: PairedChatScope,
   onArrived?: (tab: ChatTab) => void,
@@ -124,6 +149,9 @@ export async function createPairedChat(
     if (!fence.isCurrent()) return;
     clearRefusalNotice(scope);
     onArrived?.(tab);
+    // The chat may come in a whole read, which installs its tabs before its
+    // revision, and an activation in between conflicts: open it once the
+    // commit that brought it has finished, if it is still there.
     queueMicrotask(() => {
       const chats = chatStoreApi().getState().worktreeChats[worktreeKey(scope)];
       if (fence.isCurrent() && chats?.tabs.some((open) => open.id === chatId))
@@ -143,6 +171,8 @@ export async function createPairedChat(
     }
   } catch (error) {
     reportClientAppError(error, { source: 'chat_create.paired' });
+    // Refused here before anything went out. Any other failure, such as a
+    // timeout or a closed session, may have reached that computer.
     if (
       isCapabilityUnavailable(error) ||
       error instanceof PairedAccountCheckTimeoutError
@@ -152,10 +182,16 @@ export async function createPairedChat(
       return;
     }
   }
+  // Accepted, or it may have been: the chat may still come in a push.
   watch.startGrace();
   if (!(await watch.arrived)) void showUnconfirmedPairedChange(fence, scope);
 }
 
+/**
+ * New chat from the person's press (+, Cmd/Ctrl+T, the palette): a task on
+ * another computer has it created there. `createTab`, which other code calls
+ * without a press, creates nothing for such a task.
+ */
 export function createChatFromPress(target: PairedChatScope): void {
   if (isPairedComputerId(target.projectId)) {
     void createPairedChat(target);

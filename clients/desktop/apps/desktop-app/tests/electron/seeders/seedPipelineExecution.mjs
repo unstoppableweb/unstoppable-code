@@ -2,6 +2,92 @@ import path from 'node:path';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { writeJson } from './fsHelpers.mjs';
 
+/**
+ * Harness primitive H4 — seed a persisted pipeline execution so the Pipeline
+ * Execution Detail modal and the Pipeline Runs section render from seeded
+ * state (no live pipeline run required).
+ *
+ * On-disk paths (all under `{userDataDir}/pipeline-executions/`):
+ *   - `{executionId}.json`         — the `ExecutionState` file
+ *   - `{executionId}/pipeline-advisor.json` — optional advisor snapshot
+ *   - `{executionId}/logs/{job}--{step}.log` — optional per-step log/transcript
+ *
+ * Path sources:
+ *   - executions dir: `apps/desktop-app/src/main/services/pipelines-service.ts`
+ *     `getPipelineExecutionsDir()` → `join(getDataDir(), 'pipeline-executions')`.
+ *   - state file: `packages/execution-engine/src/node/pipelines/executor/execution-state.ts`
+ *     `getExecutionStatePath` → `{executionsDir}/{executionId}.json`. The reader
+ *     `loadExecutionState` only hard-requires `version` ∈ {1..5}; it backfills
+ *     `inputs`, normalizes a few optional fields, and migrates to v5.
+ *     `listExecutionSummaries` reads every `*.json` in the dir (it is what
+ *     `window.pipelines.listExecutions()` → the runs section consumes), and the
+ *     detail modal consumes the full state via `window.pipelines.getExecution`.
+ *   - advisor snapshot: `apps/desktop-app/src/main/pipelines/pipeline-advisor-store.ts`
+ *     `getPipelineAdvisorSnapshotPath` →
+ *     `{executionsDir}/{executionId}/pipeline-advisor.json`. The reader
+ *     `readPipelineAdvisorSnapshot` → `normalizeSnapshot` requires
+ *     `version === 1` plus non-empty `executionId`, `executionDataDir`,
+ *     `stateFilePath`, `provider` ('claude'|'codex'), `model`, valid
+ *     `thinkingLevel`, valid `status`, and `lastUpdatedAt`.
+ *   - step log: `packages/execution-engine/src/node/pipelines/executor/step-runner.ts`
+ *     `getStepLogFilePath` →
+ *     `{executionsDir}/{executionId}/logs/{sanitize(jobId)}--{sanitize(stepId)}[--attemptN][--iterN].log`
+ *     (sanitize collapses `[^A-Za-z0-9._-]+` to `_`). This is the "transcript
+ *     sidecar" the detail modal's step output panel reads.
+ *
+ * Shapes (`packages/execution-engine/src/types/pipeline.ts`):
+ *   - `ExecutionState` { version: 5, id, pipeline_id, pipeline_snapshot
+ *       (NormalizedPipeline), status, jobs (Record<string, JobResult>),
+ *       started_at, cwd, env, inputs, ... } — the detail modal reads
+ *     `pipeline_snapshot.jobs[jobId].steps[]` and `jobs[jobId].steps[stepId]`,
+ *     so the normalized snapshot and the job results must agree on job/step ids.
+ *   - `JobResult` / `StepResult` / `PauseInputRequest` / `RetryAttempt`.
+ *   - `PipelineAdvisorSnapshot` / `PipelineAdvisorReport`.
+ *
+ * The state-shape variants requested by the harness are produced from
+ * `options.execution`:
+ *   - `status: 'success'` with terminal steps         → completed run
+ *   - `status: 'paused'` + `pendingInput` with no fields  → paused-formless
+ *   - `status: 'paused'` + `pendingInput.request.fields` → paused-structured
+ *     (a `request-input` pause; the modal renders the input form)
+ *   - `retryActiveAdvisor: true`                       → a running job carrying
+ *     `retry_history` plus a running advisor snapshot (retry-active-advisor)
+ *
+ * @param {object} options
+ * @param {string} options.userDataDir absolute CANOPY_DATA_DIR
+ * @param {string} [options.workspaceId] workspace id, persisted as `project_id`
+ * @param {string} [options.worktreeId] worktree id, persisted as `worktree_id`
+ * @param {object} [options.execution] execution overrides
+ * @param {string} [options.execution.id] execution id; defaults to a seeded id
+ * @param {string} [options.execution.pipelineId]
+ * @param {string} [options.execution.pipelineName]
+ * @param {import('@canopy/execution-engine/types/pipeline').ExecutionState['status']} [options.execution.status]
+ *   defaults to `'success'`.
+ * @param {string} [options.execution.startedAt] ISO timestamp
+ * @param {string} [options.execution.completedAt] ISO timestamp
+ * @param {string} [options.execution.cwd]
+ * @param {Array<{ id?: string, name?: string, steps?: Array<{ id?: string, name?: string, run?: string }> }>} [options.execution.jobs]
+ *   job/step skeleton; defaults to a single `build` job with one step.
+ * @param {Record<string, Partial<import('@canopy/execution-engine/types/pipeline').StepResult>>} [options.execution.stepResults]
+ *   per-step result overrides keyed by `"{jobId}.{stepId}"` (timestamps, status,
+ *   exit codes, etc.). Merged over the status-derived defaults.
+ * @param {{ jobId?: string, stepId?: string, title?: string, message?: string, fields?: import('@canopy/execution-engine/types/pipeline').PauseInputField[] }} [options.execution.pendingInput]
+ *   when set, persists `state.pending_input` and marks the target step/job
+ *   `paused`. Omit `fields` (or pass `[]`) for a formless pause.
+ * @param {boolean} [options.execution.retryActiveAdvisor]
+ *   convenience flag: produces a running job with one `retry_history` attempt
+ *   and a default running advisor snapshot.
+ * @param {Partial<import('@canopy/execution-engine/types/pipeline').ExecutionState>} [options.execution.stateOverrides]
+ *   shallow overrides merged last onto the built `ExecutionState`.
+ * @param {Partial<import('@canopy/execution-engine/types/pipeline').PipelineAdvisorSnapshot> | true} [options.advisorSnapshot]
+ *   when truthy, writes `pipeline-advisor.json`. Pass `true` for defaults or an
+ *   object to override fields.
+ * @param {Array<{ jobId: string, stepId: string, attempt?: number, iteration?: number, lines: string[] }>} [options.stepLogs]
+ *   optional per-step log/transcript sidecars to write.
+ * @returns {{ executionsDir: string, stateFilePath: string, state: object,
+ *   advisorSnapshotPath?: string, advisorSnapshot?: object,
+ *   stepLogPaths: string[] }}
+ */
 export function seedPipelineExecution(options) {
   const {
     userDataDir,
@@ -38,6 +124,8 @@ export function seedPipelineExecution(options) {
   const executionsDir = path.join(userDataDir, 'pipeline-executions');
   const stateFilePath = path.join(executionsDir, `${executionId}.json`);
 
+  // Build the normalized pipeline snapshot and the per-job results in lockstep
+  // so job/step ids agree (the detail modal indexes both by the same ids).
   const snapshotJobs = {};
   const jobResults = {};
 
@@ -94,11 +182,13 @@ export function seedPipelineExecution(options) {
     });
   }
 
+  /** @type {import('@canopy/execution-engine/types/pipeline').NormalizedPipeline} */
   const pipelineSnapshot = {
     name: pipelineName,
     jobs: snapshotJobs,
   };
 
+  /** @type {import('@canopy/execution-engine/types/pipeline').ExecutionState} */
   const state = {
     version: 5,
     id: executionId,
@@ -106,6 +196,8 @@ export function seedPipelineExecution(options) {
     pipeline_snapshot: pipelineSnapshot,
     status,
     status_reasons: [],
+    // Loading migrates a v5 state and rebuilds its pause checkpoints, but
+    // injected events carry this state as written, so mirror that checkpoint.
     pending_pauses: pendingInput
       ? [
           buildPauseCheckpoint(
@@ -148,6 +240,7 @@ export function seedPipelineExecution(options) {
     stepLogPaths: [],
   };
 
+  // Optional advisor snapshot.
   if (advisorSnapshot || retryActiveAdvisor) {
     const overrides =
       advisorSnapshot && advisorSnapshot !== true ? advisorSnapshot : {};
@@ -169,6 +262,7 @@ export function seedPipelineExecution(options) {
     result.advisorSnapshot = snapshot;
   }
 
+  // Optional per-step log/transcript sidecars.
   for (const stepLog of stepLogs) {
     const logPath = buildStepLogPath(
       executionsDir,
@@ -258,6 +352,7 @@ function buildStepResult({
     };
   }
 
+  // pending / cancelled / paused-without-pending-step fall through as pending.
   return { ...base, ...(override ?? {}) };
 }
 
@@ -345,6 +440,10 @@ function buildPauseRequest(pendingInput) {
   };
 }
 
+/**
+ * The `input` checkpoint the v7 → v8 load migration derives from a paused
+ * step that carries an input request.
+ */
 function buildPauseCheckpoint(
   executionId,
   jobSkeletons,
@@ -419,6 +518,19 @@ function buildAdvisorSnapshot({
   };
 }
 
+/**
+ * Replicates `getStepLogFilePath` (step-runner.ts) including
+ * `sanitizePathSegment` (`[^A-Za-z0-9._-]+` → `_`) and the attempt/iteration
+ * suffixes.
+ *
+ * @param {string} executionsDir
+ * @param {string} executionId
+ * @param {string} jobId
+ * @param {string} stepId
+ * @param {number} attempt
+ * @param {number} iteration
+ * @returns {string}
+ */
 function buildStepLogPath(
   executionsDir,
   executionId,

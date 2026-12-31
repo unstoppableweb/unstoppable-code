@@ -10,6 +10,7 @@ import { isTerminalTarget } from '../../code/terminal/terminal-dom';
 import { hasClosestMethod, isDialogTarget } from '../../find/shortcut-target';
 import { scriptActionRunBlock } from './script-action-eligibility';
 
+/** A chord another owner already claims, named the way the user knows it. */
 export interface ReservedScriptActionChord {
   readonly accelerator: string;
   readonly title: string;
@@ -17,6 +18,11 @@ export interface ReservedScriptActionChord {
 
 const MODIFIER_ORDER = ['Command', 'Control', 'Alt', 'Shift', 'Super'] as const;
 
+/**
+ * Platform-resolved identity of a chord: `CommandOrControl` becomes the
+ * platform's real modifier and macOS `Super` becomes `Command`, so `⌘K`
+ * spelled either way compares equal. Null when the accelerator does not parse.
+ */
 export function scriptActionChordKey(
   accelerator: string,
   platform: ShortcutPlatform,
@@ -37,6 +43,11 @@ export function scriptActionChordKey(
   ].join('+');
 }
 
+/**
+ * Whether a chord may dispatch a script at all on `platform`: it must parse
+ * and carry Command/Control or Alt, so plain typing (and Shift-only chords)
+ * never runs anything. `Command` exists only on macOS.
+ */
 export function isScriptActionDispatchChord(
   accelerator: string,
   platform: ShortcutPlatform,
@@ -51,6 +62,11 @@ export function isScriptActionDispatchChord(
   );
 }
 
+/**
+ * Chords the executing host already owns: desktop command and panel bindings
+ * from {@link SCRIPT_ACTION_RESERVED_SHORTCUTS}, plus host extras such as the
+ * global-focus shortcut. Keyed by {@link scriptActionChordKey}.
+ */
 export function reservedScriptActionChords(
   platform: ShortcutPlatform,
   extra: readonly ReservedScriptActionChord[] = [],
@@ -70,6 +86,12 @@ export function reservedScriptActionChords(
   return reserved;
 }
 
+/**
+ * The bindings that may dispatch, keyed by chord. Only approved, available
+ * actions without a service-reported conflict qualify, and a chord must be a
+ * dispatch chord that no host binding reserves. Two actions sharing one chord
+ * both drop out, so one chord never runs two actions.
+ */
 export function buildScriptActionShortcutBindings(
   actions: readonly ScriptAction[],
   platform: ShortcutPlatform,
@@ -92,6 +114,7 @@ export function buildScriptActionShortcutBindings(
   return bindings;
 }
 
+/** The keyboard-event surface the dispatcher reads. */
 export interface ScriptActionShortcutEvent extends AcceleratorKeyboardEventLike {
   readonly defaultPrevented: boolean;
   readonly repeat: boolean;
@@ -100,9 +123,16 @@ export interface ScriptActionShortcutEvent extends AcceleratorKeyboardEventLike 
   readonly target: EventTarget | null;
 }
 
+/** Opt-out marker for surfaces that own every chord (recorders, editors). */
 export const SCRIPT_ACTION_SHORTCUTS_OFF_ATTRIBUTE =
   'data-script-action-shortcuts';
 
+/**
+ * Events the dispatcher must leave alone: already handled, auto-repeat, IME
+ * composition, terminal input (the shell owns its chords), dialogs including
+ * command palettes, and surfaces that opt out. The composer is NOT excluded:
+ * a Command/Control/Alt chord there is an intended script shortcut.
+ */
 export function isScriptActionShortcutEventIgnored(
   event: ScriptActionShortcutEvent,
 ): boolean {
@@ -118,6 +148,7 @@ export function isScriptActionShortcutEventIgnored(
   return false;
 }
 
+/** The single action bound to the event's chord, or null. */
 export function matchScriptActionShortcut(
   event: ScriptActionShortcutEvent,
   bindings: ReadonlyMap<string, ScriptAction>,

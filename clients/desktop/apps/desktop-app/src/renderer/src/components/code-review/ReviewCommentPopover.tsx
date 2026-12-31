@@ -17,7 +17,9 @@ export interface ReviewCommentPopoverProps {
   onSubmitComment?: (body: string) => void;
   onReply?: (body: string) => void;
   onToggleResolved?: () => void;
+  /** Edit an unsubmitted (staged) draft comment in the active thread. */
   onEditStagedComment?: (commentId: string, body: string) => void;
+  /** Delete an unsubmitted (staged) draft comment from the active thread. */
   onDeleteStagedComment?: (commentId: string) => void;
   onDiscussAnnotation?: () => void;
   annotationSourceLabel?: string;
@@ -26,6 +28,13 @@ export interface ReviewCommentPopoverProps {
   onClose: () => void;
 }
 
+/**
+ * A single-item floating popover anchored to a diff gutter marker: composing a
+ * new code comment, viewing/replying to one comment thread, or reading one
+ * agent annotation. For lines with multiple items, `ReviewLinePopover` stacks
+ * the same cards instead. Shell (portal/position/dismiss) is shared via
+ * `ReviewPopoverShell`; the thread/annotation bodies via `reviewPopoverCards`.
+ */
 export function ReviewCommentPopover({
   mode,
   anchorRect,
@@ -43,6 +52,9 @@ export function ReviewCommentPopover({
   onClearAnnotation,
   onClose,
 }: ReviewCommentPopoverProps): JSX.Element {
+  // Compose mode seeds an initial quoted line when opened from the annotation
+  // popover's "Discuss" action (which passes `annotation` even though `mode`
+  // is `'compose'`).
   const [draftBody, setDraftBody] = useState<string>(() =>
     mode === 'compose' && annotation ? `> ${annotation.title}\n\n` : '',
   );

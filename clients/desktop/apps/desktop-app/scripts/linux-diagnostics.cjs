@@ -48,6 +48,7 @@ function finish(evidence, code) {
   } catch {
     code = 1;
   }
+  // The external watchdog owns descendant teardown before deleting this state.
   app.exit(code);
 }
 
@@ -65,6 +66,10 @@ async function main() {
     throw new Error('Packaged diagnostic admission refused');
   if (resources !== path.join(path.dirname(process.execPath), 'resources'))
     throw new Error('Diagnostic package identity mismatch');
+  // Fixed probes create no windows and must also run on display-less builders.
+  // Chromium selects its platform and sandbox before this script runs, so the
+  // trusted launcher (runNativeCommand) passes the switch and disables the
+  // sandbox. Confirm Chromium parsed the switch as admitted.
   if (app.commandLine.getSwitchValue('ozone-platform') !== 'headless')
     throw new Error('Packaged diagnostic admission refused');
   isolated = fs.mkdtempSync(path.join(tmpdir(), 'canopy-diagnostic-'));
@@ -176,7 +181,9 @@ async function main() {
   try {
     fs.accessSync(fileBroker, fs.constants.X_OK);
     executable = true;
-  } catch {}
+  } catch {
+    /* reported below */
+  }
   finish(
     {
       mode: 'packaged',

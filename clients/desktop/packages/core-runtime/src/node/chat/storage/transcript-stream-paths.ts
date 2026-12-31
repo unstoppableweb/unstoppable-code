@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { assertTranscriptIdentity } from './chat-transcript-artifacts';
 import type { TranscriptTarget } from '@canopy/protocol/canopy-core';
 
+/** Target-owned layout for independently serialized transcript streams. */
 export interface TranscriptStreamPaths {
   assertKey(key: string): void;
   directory(key: string): string;
@@ -15,6 +16,7 @@ export interface TranscriptStreamPaths {
   owner(key: string): string;
 }
 
+/** Byte-for-byte compatible layout for the primary chat transcript. */
 export function primaryTranscriptPaths(root: string): TranscriptStreamPaths {
   const assertKey = (key: string): void => assertTranscriptIdentity(key);
   const directory = (key: string): string => {
@@ -54,6 +56,7 @@ export function primaryTranscriptPaths(root: string): TranscriptStreamPaths {
   };
 }
 
+/** Digest of the complete identity tuple; opaque IDs are never path segments. */
 export function delegationStreamKey(
   target: Extract<TranscriptTarget, { kind: 'delegation' }>,
 ): string {
@@ -69,6 +72,7 @@ export function delegationStreamKey(
     .digest('hex');
 }
 
+/** Parent-owned child stream layout, separate from primary transcript bytes. */
 export function delegationTranscriptPaths(
   root: string,
   target: Extract<TranscriptTarget, { kind: 'delegation' }>,

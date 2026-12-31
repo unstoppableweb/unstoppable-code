@@ -10,6 +10,7 @@ interface DevPagesShellProps {
   readonly children: ReactNode;
 }
 
+/** One tabbed surface over every dev reference page. */
 export function DevPagesShell({
   page,
   onNavigate,
@@ -41,6 +42,9 @@ export function DevPagesShell({
             scrollable
           />
         </div>
+        {/* Opens split-step onboarding again from its first step, over the
+            app, whatever first run's own state says and whether or not its
+            flag is on. Dev pages exist only in development and E2E builds. */}
         <Button
           size="compact"
           variant="secondary"

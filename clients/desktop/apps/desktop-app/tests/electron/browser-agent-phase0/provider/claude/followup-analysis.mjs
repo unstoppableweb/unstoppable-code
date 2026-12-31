@@ -1,3 +1,7 @@
+// Pure analysis for the October 2 follow-up arms. Inputs are recorded facts
+// (SDK init/result messages, capture snapshots, gateway events); `evaluate` is
+// shared/capture.mjs evaluateCanary, injected so this module stays testable.
+// Statuses use the ledger vocabulary: pass / fail / blocked / unobserved.
 import {
   advertisedToolNames,
   breakdownRequest,
@@ -12,6 +16,7 @@ const names = (list) =>
     .map((entry) => (typeof entry === 'string' ? entry : entry?.name))
     .filter(Boolean);
 
+/** Canaries a discovered-source exclusion is asserted for (every `absent` one that has a file fixture). */
 export const SOURCE_CANARY_IDS = Object.freeze([
   'userInstructions',
   'ancestorInstructions',
@@ -29,6 +34,7 @@ export const SOURCE_CANARY_IDS = Object.freeze([
   'hostFile',
 ]);
 
+/** Same isolated options, differing only in the production memory-disable flag. */
 export function evaluateMemoryFlagPair({ arms, token, evaluate }) {
   const removed = arms['I-removed']?.snapshot;
   const kept = arms['I-prod']?.snapshot;
@@ -47,6 +53,11 @@ export function evaluateMemoryFlagPair({ arms, token, evaluate }) {
   };
 }
 
+/**
+ * What `init` merely inventories. This is NOT the callable set: the SDK lists
+ * configured tools/servers before any request, so callability needs the
+ * request `tools` arrays and executed gateway events (see callableEvidence).
+ */
 export function initInventory(init) {
   if (!init) return null;
   const servers = (Array.isArray(init.mcp_servers) ? init.mcp_servers : []).map(
@@ -72,6 +83,7 @@ export function initInventory(init) {
   };
 }
 
+/** Distinct evidence channels for "which tools can the model actually call". */
 export function callableEvidence(arm) {
   const requestTools = new Set();
   let requests = 0;
@@ -95,6 +107,7 @@ export function callableEvidence(arm) {
   };
 }
 
+/** Tool loop: explicit browser MCP survives the arm's options and is actually called. */
 export function evaluateToolLoop(arm, { expected }) {
   if (!arm || arm.skipped || arm.error)
     return {
@@ -129,6 +142,7 @@ export function evaluateToolLoop(arm, { expected }) {
   };
 }
 
+/** Liveness of each planted fixture, judged from the unrestricted positive control. */
 export function controlLiveness({
   fixtures,
   control,
@@ -154,6 +168,10 @@ export function controlLiveness({
   return out;
 }
 
+/**
+ * Absence of each source canary over every request of an arm. `pass` needs the
+ * fixture live in the control; absence of a dead fixture is `blocked`.
+ */
 export function evaluateSourceCanaries({
   arm,
   tokens,
@@ -179,6 +197,7 @@ export function evaluateSourceCanaries({
   return out;
 }
 
+/** Hook invocation counts (recorders) must be zero in an isolated arm. */
 export function hookRecorderStatus(arm) {
   const names = Object.keys(arm?.recorderDelta ?? {}).filter((name) =>
     name.startsWith('hook-'),
@@ -190,6 +209,15 @@ export function hookRecorderStatus(arm) {
   };
 }
 
+/**
+ * Memory flag matrix. The two controls are only meaningful if the positive
+ * control shows memory live; otherwise every absence is blocked.
+ *
+ *  U-mem   unrestricted, flag removed   -> memory present (liveness)
+ *  U-flag  unrestricted, flag kept      -> memory absent  (flag alone suffices?)
+ *  I-removed isolated, flag removed     -> memory absent  (options alone suffice?)
+ *  I-prod  isolated, flag kept          -> memory absent  (production-equivalent)
+ */
 export function evaluateMemoryMatrix({ arms, token, evaluate }) {
   const hitsIn = (arm) =>
     arm?.snapshot ? evaluate(arm.snapshot, token, 'absent') : null;
@@ -236,6 +264,7 @@ export function evaluateMemoryMatrix({ arms, token, evaluate }) {
   };
 }
 
+/** Bytes and counts of the fixed (pre-conversation) part of the first main request. */
 export function fixedOverhead(arm) {
   const record = (arm?.snapshot?.records ?? []).find(
     (candidate) =>
@@ -257,6 +286,7 @@ export function fixedOverhead(arm) {
   };
 }
 
+/** Billed (cumulative) usage from the SDK result, kept apart from context occupancy. */
 export function billedUsage(result) {
   if (!result) return null;
   const usage = result.usage ?? {};
@@ -271,6 +301,10 @@ export function billedUsage(result) {
   };
 }
 
+/**
+ * Context signals for the 125,000-token checkpoint. Scripted numbers only
+ * exercise plumbing: they say the SDK surfaces usage, not how real sessions grow.
+ */
 export function evaluateContextSignals(
   arm,
   { checkpoint = CONTEXT_CHECKPOINT_TOKENS } = {},
@@ -311,6 +345,10 @@ export function evaluateContextSignals(
   };
 }
 
+/**
+ * Auth route evidence. `initOnly` arms never reach a model: only init metadata
+ * and refusing-proxy destinations are evidence; inference and tool calls are unobserved.
+ */
 export function evaluateAuth(arm, { proxy, auth = null }) {
   if (!arm || arm.skipped || arm.error)
     return {

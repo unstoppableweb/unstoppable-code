@@ -2,9 +2,11 @@ import type { WorkerScriptDescriptor } from '@canopy/protocol/canopy-core';
 
 import type { ScriptRunInvocation, ScriptRunLogRef } from './script-run-log';
 
+/** How a script process ended. `exitCode` is null for a stop or abort. */
 export interface ScriptProcessResult {
   success: boolean;
   exitCode: number | null;
+  /** Combined stdout and stderr, at most 256 KiB, then the failure text. */
   output: string;
   timedOut: boolean;
   durationMs: number;
@@ -15,14 +17,17 @@ export interface ScriptRunTracking {
   worktreeId: string;
   scriptKey: string;
   runId?: string;
+  /** Registry namespace. Omitted entries are ordinary scripts. */
   kind?: 'script' | 'hook';
   script?: WorkerScriptDescriptor;
   invocation?: ScriptRunInvocation;
   logRef?: ScriptRunLogRef;
 }
 
+/** A running script process, or a host-run one (an interactive PTY). */
 export interface ActiveScriptRun {
   stop: () => void;
+  /** End the whole process group, then settle. */
   drain: () => Promise<void>;
   waitForExit: Promise<ScriptProcessResult>;
   tracking?: ScriptRunTracking;
@@ -46,6 +51,11 @@ function isTrackedScriptMatch(
   );
 }
 
+/**
+ * The worker's running script processes (CAN-4143). Hooks register under the
+ * `hook` kind and are hidden from the script views; every run of a worktree,
+ * hooks included, is drained when the worktree is removed.
+ */
 export class ScriptRunRegistry {
   private readonly runs = new Set<ActiveScriptRun>();
   private readonly listeners = new Set<() => void>();
@@ -65,9 +75,13 @@ export class ScriptRunRegistry {
 
   private notify(): void {
     this.listeners.forEach((listener): void => {
+      // A throwing subscriber must not disturb script execution or other
+      // listeners; this registry is observational only.
       try {
         listener();
-      } catch {}
+      } catch {
+        // Ignore listener failures.
+      }
     });
   }
 
@@ -78,6 +92,7 @@ export class ScriptRunRegistry {
     };
   }
 
+  /** Every running script's tracking, hooks excluded. */
   list(): ScriptRunTracking[] {
     return Array.from(this.runs)
       .map((run) => run.tracking)
@@ -87,6 +102,10 @@ export class ScriptRunRegistry {
       );
   }
 
+  /**
+   * The tracking of each running script key in a worktree, hooks excluded;
+   * a key with several runs is listed once.
+   */
   listForWorktree(target: {
     projectId: string;
     worktreeId: string;
@@ -124,11 +143,13 @@ export class ScriptRunRegistry {
     });
   }
 
+  /** Stop every run of a script key; resolves with the first to settle. */
   async stop(target: ScriptRunTracking): Promise<StoppedScriptRun | null> {
     const stopped = await this.stopEach(target);
     return stopped[0] ?? null;
   }
 
+  /** Stop every run of a script key and wait for each to settle. */
   async stopEach(target: ScriptRunTracking): Promise<StoppedScriptRun[]> {
     const active = Array.from(this.runs).filter((run) =>
       isTrackedScriptMatch(run.tracking, target),
@@ -147,6 +168,7 @@ export class ScriptRunRegistry {
     );
   }
 
+  /** Stop one concrete run without affecting other runs of its script. */
   async stopRun(
     target: ScriptRunTracking & { runId: string },
   ): Promise<StoppedScriptRun | null> {
@@ -165,6 +187,14 @@ export class ScriptRunRegistry {
     }
   }
 
+  /**
+   * Drain the worktree's runs that match, each judged as its own concrete
+   * run: a run is not hidden behind another with the same script key, as it
+   * is in listForWorktree. Draining rather than stopping ends the whole
+   * process group: a shell that exits on the stop signal would drop its
+   * tracking while a child that ignores the signal kept running, out of
+   * reach of drainWorktree.
+   */
   async drainMatching(
     target: { projectId: string; worktreeId: string },
     shouldDrain: (tracking: ScriptRunTracking) => boolean,
@@ -175,6 +205,11 @@ export class ScriptRunRegistry {
     );
   }
 
+  /**
+   * {@link drainMatching} for a caller that must know each tree exited
+   * (CAN-5839): once every drain settles, rejects with the first drain that
+   * could not confirm its tree ended.
+   */
   async drainMatchingConfirmed(
     target: { projectId: string; worktreeId: string },
     shouldDrain: (tracking: ScriptRunTracking) => boolean,
@@ -207,6 +242,7 @@ export class ScriptRunRegistry {
     );
   }
 
+  /** Includes hooks, automatic setup, and duplicate keys absent from views. */
   async drainWorktree(projectId: string, worktreeId: string): Promise<void> {
     const runs = Array.from(this.runs).filter(
       ({ tracking }) =>
@@ -217,6 +253,7 @@ export class ScriptRunRegistry {
     if (failed?.status === 'rejected') throw failed.reason;
   }
 
+  /** Drain every run, scripts and hooks, and resolve once each has settled. */
   async drainAll(): Promise<void> {
     await Promise.all(
       [...this.runs].map((run) => run.drain().catch(() => undefined)),

@@ -26,6 +26,12 @@ export interface BuildUsageLimitedEntryInput {
   workspaceType?: WorkspaceType;
 }
 
+/**
+ * Thin, pure snapshot builder for a usage-limited-chats registry entry.
+ * Kept separate from the registry's read/write persistence (Task 3) so the
+ * detection-site call sites and this shaping logic can be unit-tested
+ * without touching the filesystem.
+ */
 export function buildUsageLimitedEntry(
   input: BuildUsageLimitedEntryInput,
 ): UsageLimitedChatEntry {
@@ -52,23 +58,10 @@ export function buildUsageLimitedEntry(
   };
 }
 
-export function withPausedAccount<T extends UsageLimitedChatEntry>(
-  entry: T,
-  accountOf: (provider: 'claude' | 'codex') => string | undefined,
-): T {
-  const { provider } = entry;
-  if (
-    entry.resumeReason !== 'provider_sign_in' ||
-    entry.usageResumeAccountEmail !== undefined ||
-    (provider !== 'claude' && provider !== 'codex')
-  )
-    return entry;
-  const account = accountOf(provider);
-  return account === undefined
-    ? entry
-    : { ...entry, usageResumeAccountEmail: account };
-}
-
+/**
+ * Classify a raw provider event for inclusion in account-change resume, with
+ * the classifier's usage-limit reset time (ms since epoch) when it has one.
+ */
 export function classifyAccountChangeResume(
   provider: AgentProviderType,
   event: unknown,
@@ -99,6 +92,7 @@ export function classifyAccountChangeResume(
   return null;
 }
 
+/** Classify a raw provider event for inclusion in account-change resume. */
 export function classifyAccountChangeResumeReason(
   provider: AgentProviderType,
   event: unknown,
@@ -109,6 +103,7 @@ export function classifyAccountChangeResumeReason(
   );
 }
 
+/** Proxy limits have their own recovery scope and never change native quota. */
 export function buildAccountProxyUsageLimitedEntry(
   input: BuildUsageLimitedEntryInput,
   event: unknown,

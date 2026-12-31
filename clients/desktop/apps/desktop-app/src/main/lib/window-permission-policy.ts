@@ -41,6 +41,7 @@ export interface MainWindowPermissionPolicyDeps {
   isMicrophoneAccessGranted: () => boolean;
 }
 
+/** The app's own renderer pages, which the permission checks below trust. */
 export function buildTrustedRendererPages(
   basePageUrls: readonly string[],
   devUrl: string | undefined,
@@ -68,6 +69,8 @@ export function decideMainWindowPermissionRequest(
       deps.isPanelClipboardWriter(),
     );
   }
+  // Voice dictation is the only renderer feature that requests media.
+  // Grant microphone-only access, deny everything else (including video).
   if (permission !== 'media' || !('mediaTypes' in details)) {
     return false;
   }
@@ -82,8 +85,13 @@ export function decideMainWindowPermissionRequest(
     return false;
   }
   if (deps.isVoiceSystemAccessPlatform(hostOs)) {
+    // macOS defers to its TCC decision.
     return deps.isMicrophoneAccessGranted();
   }
+  // Linux has no system microphone permission (and no
+  // getMediaAccessStatus), so the app is the only gate: allow audio-only
+  // capture to the app's own renderer pages (the check the clipboard uses
+  // too), and getUserMedia reports a missing or busy device.
   const { pages, devUrl } = deps.getTrustedRendererPages();
   return deps.isTrustedRendererPageRequest(webContents, details, pages, devUrl);
 }

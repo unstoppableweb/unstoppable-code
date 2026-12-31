@@ -7,21 +7,16 @@ import {
   type BotId,
 } from '@canopy/protocol/chat-targets';
 import type { BotRecord } from '@canopy/protocol/canopy-core';
-import { CanopyOperationError } from '@canopy/core-runtime';
-import { isAgentDaemonHostingRequired } from '@canopy/core-runtime/node/agent/hosting';
 import { writeFileAtomically } from '../lib/atomic-file';
 import {
   createWorkEntry,
-  notifyWorkEntryListChanged,
   probeWorkEntryRegistryInstalled,
-  workEntryRegistryExists,
 } from '../lib/cowork-work-entries';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getBotFirstTaskRecordFilePath } from '../lib/paths';
 import { isErrnoException } from '../lib/type-guards';
 import { validateId } from '../lib/validation';
 import { DiscoveryError } from '../project-discovery/errors';
-import { assertChatStateConstructionAllowed } from '../services/chat-state-construction-gate';
 import {
   admitBotEffect,
   captureLocalBotEffectAdmission,
@@ -31,17 +26,16 @@ import { isBotsExperimentEnabled } from './gate';
 import { writeBotPrimary } from './primary-writer';
 import { getBotRegistryStore, type BotRegistryStore } from './store-runtime';
 
-const provisioningByBot = new Map<BotId, Promise<number | null>>();
+const provisioningByBot = new Map<BotId, Promise<void>>();
 const readyByBotRevision = new Map<BotId, Map<number, Promise<void>>>();
-const chatReadyWithoutTask = new Map<BotId, number>();
 
 function queueProvisioning(
   botId: BotId,
-  operation: () => Promise<number | null>,
-): Promise<number | null> {
+  operation: () => Promise<void>,
+): Promise<void> {
   const previous = provisioningByBot.get(botId) ?? Promise.resolve();
   const run = previous.catch((): void => undefined).then(operation);
-  let settled = Promise.resolve<number | null>(null);
+  let settled = Promise.resolve();
   settled = run.finally((): void => {
     if (provisioningByBot.get(botId) === settled)
       provisioningByBot.delete(botId);
@@ -50,6 +44,10 @@ function queueProvisioning(
   return settled;
 }
 
+/**
+ * The Bot's record while the Bots experiment is on: a live custom Bot, or the
+ * default Bot (BOTS-20, owner decisions D15 and N1), else null.
+ */
 async function readCurrentBot(
   store: BotRegistryStore,
   botId: BotId,
@@ -66,6 +64,11 @@ async function readCurrentBot(
     : null;
 }
 
+/**
+ * Admission checks plus the Bots gate before every write. A custom Bot's
+ * admission already refuses while Bots are off; the default Bot's does not,
+ * so its Primary is never written once Bots turn off mid-way.
+ */
 function gated(assertCurrent: () => true): () => true {
   return (): true => {
     assertCurrent();
@@ -93,6 +96,7 @@ async function readyPrimaryRevision(
 ): Promise<number | null> {
   const record = await readCurrentBot(store, botId);
   if (record === null || record.primaryChatId === null) return null;
+  // Chat state imports Bot discovery; defer this edge to break that cycle.
   const { getChatStateService } =
     await import('../services/chat-state-service');
   const { tabs } = await getChatStateService().getCompatibilityTabs({
@@ -123,102 +127,89 @@ async function readyPrimaryRevision(
     : null;
 }
 
-async function wasFirstTaskCommitted(projectId: string): Promise<boolean> {
-  try {
-    if (await workEntryRegistryExists(projectId)) return true;
-    await stat(getBotFirstTaskRecordFilePath(projectId));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function provision(
   botId: BotId,
   options: { createFirstTask: boolean },
   admission: BotEffectAdmission,
-): Promise<number | null> {
-  if (botId === APP_ADVISOR_BOT_ID && options.createFirstTask) return null;
+): Promise<void> {
+  // The default Bot's Tasks are the Orchestrator's existing Work Entries
+  // (D15): its Primary is repaired here, and it never gets a first Task.
+  if (botId === APP_ADVISOR_BOT_ID && options.createFirstTask) return;
 
-  const incomplete = (): null => {
+  const incomplete = (): void => {
     if (options.createFirstTask)
       throw new DiscoveryError('not_found', 'Bot was not found.');
-    return null;
   };
 
   const store = getBotRegistryStore();
   const initial = await readCurrentBot(store, botId);
   if (initial === null) return incomplete();
 
-  const { getAdmittedChatStateService } =
-    await import('../services/chat-state-service');
-  const chatState = getAdmittedChatStateService();
-  if (!chatState && !isAgentDaemonHostingRequired())
-    assertChatStateConstructionAllowed();
-  const projectId = projectIdForBotId(botId);
-  const primaryChatId = initial.primaryChatId ?? randomUUID();
-  const primaryRevision =
-    initial.primaryChatId === null
-      ? initial.primaryRevision + 1
-      : initial.primaryRevision;
-
-  if (initial.primaryChatId === null || !chatState) {
-    const assignment = admission.withBot(botId, {
-      chatId: initial.primaryChatId,
-      revision: initial.primaryRevision,
-    });
-    const assigned = await admitBotEffect(assignment, (assertCurrent) =>
-      writeBotPrimary(
-        botId,
-        primaryRevision - 1,
-        primaryChatId,
-        gated(assertCurrent),
-      ),
-    );
-    if (!hasCurrentPrimary(assigned, primaryRevision, primaryChatId))
+  let primaryRevision = initial.primaryRevision;
+  let primaryChatId = initial.primaryChatId;
+  if (primaryChatId === null) {
+    const beforeSet = await readCurrentBot(store, botId);
+    if (
+      beforeSet === null ||
+      beforeSet.primaryRevision !== primaryRevision ||
+      beforeSet.primaryChatId !== null
+    )
       return incomplete();
+
+    primaryChatId = randomUUID();
+    const assignedChatId = primaryChatId;
+    const assignment = admission.withBot(botId, {
+      chatId: null,
+      revision: primaryRevision,
+    });
+    // CAN-9910: through core-daemon, the Bot registry's one writer.
+    await admitBotEffect(assignment, (assertCurrent) =>
+      writeBotPrimary(botId, 0, assignedChatId, gated(assertCurrent)),
+    );
+
+    const afterSet = await readCurrentBot(store, botId);
+    if (
+      afterSet === null ||
+      afterSet.primaryRevision !== primaryRevision + 1 ||
+      afterSet.primaryChatId !== primaryChatId
+    )
+      return incomplete();
+    primaryRevision = afterSet.primaryRevision;
   }
 
+  const projectId = projectIdForBotId(botId);
+  const scope = { projectId, worktreeId: BOT_PRIMARY_SCOPE_ID };
+  // Chat state imports Bot discovery; defer this edge to break that cycle.
+  const { getChatStateService } =
+    await import('../services/chat-state-service');
+  const chatState = getChatStateService();
   const beforeEnsure = await readCurrentBot(store, botId);
   if (!hasCurrentPrimary(beforeEnsure, primaryRevision, primaryChatId))
     return incomplete();
+  const expectedChatId = primaryChatId;
   const primaryAdmission = admission.withBot(botId, {
-    chatId: primaryChatId,
+    chatId: expectedChatId,
     revision: primaryRevision,
   });
-  if (chatState) {
-    const scope = { projectId, worktreeId: BOT_PRIMARY_SCOPE_ID };
-    await admitBotEffect(primaryAdmission, (assertCurrent) =>
-      chatState.ensurePrimaryTab(scope, primaryChatId, gated(assertCurrent)),
-    );
+  await admitBotEffect(primaryAdmission, (assertCurrent) =>
+    chatState.ensurePrimaryTab(scope, expectedChatId, gated(assertCurrent)),
+  );
 
-    const beforeReadTabs = await readCurrentBot(store, botId);
-    if (!hasCurrentPrimary(beforeReadTabs, primaryRevision, primaryChatId))
+  const beforeReadTabs = await readCurrentBot(store, botId);
+  if (!hasCurrentPrimary(beforeReadTabs, primaryRevision, primaryChatId))
+    return incomplete();
+  const { tabs } = await chatState.getCompatibilityTabs(scope);
+  for (const tab of tabs) {
+    if (tab.id === primaryChatId || tab.role !== 'primary') continue;
+    const beforeClear = await readCurrentBot(store, botId);
+    if (!hasCurrentPrimary(beforeClear, primaryRevision, primaryChatId))
       return incomplete();
-    const { tabs } = await chatState.getCompatibilityTabs(scope);
-    for (const tab of tabs) {
-      if (tab.id === primaryChatId || tab.role !== 'primary') continue;
-      const beforeClear = await readCurrentBot(store, botId);
-      if (!hasCurrentPrimary(beforeClear, primaryRevision, primaryChatId))
-        return incomplete();
-      await admitBotEffect(primaryAdmission, (assertCurrent) =>
-        chatState.clearPrimaryRole(scope, tab.id, gated(assertCurrent)),
-      );
-    }
+    await admitBotEffect(primaryAdmission, (assertCurrent) =>
+      chatState.clearPrimaryRole(scope, tab.id, gated(assertCurrent)),
+    );
+  }
 
-    if (!options.createFirstTask) return readyPrimaryRevision(store, botId);
-  }
-  if (!chatState) {
-    if (botId === APP_ADVISOR_BOT_ID) return primaryRevision;
-    if (!(await wasFirstTaskCommitted(projectId))) {
-      chatReadyWithoutTask.set(botId, primaryRevision);
-      return null;
-    }
-    chatReadyWithoutTask.delete(botId);
-    notifyWorkEntryListChanged(projectId);
-    return primaryRevision;
-  }
-  if (!options.createFirstTask) return primaryRevision;
+  if (!options.createFirstTask) return;
   primaryAdmission.assertCurrent();
   const recordPath = getBotFirstTaskRecordFilePath(projectId);
   let recordExists = false;
@@ -231,14 +222,13 @@ async function provision(
   primaryAdmission.assertCurrent();
   if (recordExists) {
     const installed = await probeWorkEntryRegistryInstalled(projectId);
-    await admitBotEffect(primaryAdmission, () => {
+    return admitBotEffect(primaryAdmission, () => {
       if (!installed)
         logMainProcessWarn(
           'Bot Work Entry registry is missing after the first Task committed.',
           { botId, projectId },
         );
     });
-    return primaryRevision;
   }
   const taskId = `task-${botId.slice('bot_'.length)}`;
   validateId(taskId, 'work entry id');
@@ -260,55 +250,38 @@ async function provision(
       },
     }),
   );
-  return primaryRevision;
 }
 
 function queueProvision(
   botId: BotId,
   options: { createFirstTask: boolean },
   admission: BotEffectAdmission,
-): Promise<number | null> {
+): Promise<void> {
   return queueProvisioning(botId, () =>
     admitBotEffect(admission, () => provision(botId, options, admission)),
   );
 }
 
-export async function provisionBotPrimary(
+/**
+ * Creation's step: the registry-named Primary tab, its role mirror and the
+ * Bot's first Task. Each export passes its own literal option, because main's
+ * bundle reaches this one only through a dynamic import. Rollup does not count
+ * that call, so a caller-supplied option was folded to the repair path's
+ * `false` and the first Task was dropped from the built app.
+ */
+export function provisionBotPrimary(
   botId: BotId,
   admission: BotEffectAdmission = captureLocalBotEffectAdmission(),
 ): Promise<void> {
-  await queueProvision(botId, { createFirstTask: true }, admission);
+  return queueProvision(botId, { createFirstTask: true }, admission);
 }
 
-function isRefusal(error: unknown): boolean {
-  if (error instanceof DiscoveryError) return true;
-  return (
-    error instanceof CanopyOperationError &&
-    (error.payload.kind === 'not_found' || error.payload.kind === 'conflict')
-  );
-}
-
-async function openReadyChatAnyway(
-  checked: BotRecord,
-  admission: BotEffectAdmission,
-  error: unknown,
-): Promise<void> {
-  const { botId, primaryChatId, primaryRevision } = checked;
-  if (chatReadyWithoutTask.get(botId) !== primaryRevision || isRefusal(error))
-    throw error;
-  await readCurrentBot(getBotRegistryStore(), botId);
-  const same = { chatId: primaryChatId, revision: primaryRevision };
-  await admitBotEffect(admission.withBot(botId, same), () => {
-    logMainProcessWarn(
-      "A Bot's chat opened without another check; its first Task is still missing.",
-      {
-        botId,
-        error: error instanceof Error ? error.message : String(error),
-      },
-    );
-  });
-}
-
+/**
+ * Repairs a Bot's Primary chat without creating or changing its Tasks. For
+ * the default Bot this creates the Orchestrator's Primary once, while Bots
+ * are on (BOTS-20); its Work Entries, chats, watchers and automations are
+ * never read or written here.
+ */
 export async function ensureBotPrimaryReady(
   botId: BotId,
   admission: BotEffectAdmission,
@@ -333,21 +306,19 @@ export async function ensureBotPrimaryReady(
   ready = admitBotEffect(admission, () =>
     queueProvision(botId, { createFirstTask: false }, admission),
   )
-    .then((provisionedRevision): void => {
+    .then(async (): Promise<void> => {
+      const provisionedRevision = await readyPrimaryRevision(store, botId);
       for (const revision of revisions) {
         if (byRevision.get(revision) === ready) byRevision.delete(revision);
       }
       if (provisionedRevision !== null)
         byRevision.set(provisionedRevision, ready);
     })
-    .catch(async (error: unknown): Promise<void> => {
-      try {
-        await openReadyChatAnyway(current, admission, error);
-      } finally {
-        for (const revision of revisions) {
-          if (byRevision.get(revision) === ready) byRevision.delete(revision);
-        }
+    .catch((error: unknown): never => {
+      for (const revision of revisions) {
+        if (byRevision.get(revision) === ready) byRevision.delete(revision);
       }
+      throw error;
     });
   for (const revision of revisions) byRevision.set(revision, ready);
   return ready;

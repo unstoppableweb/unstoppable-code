@@ -44,6 +44,7 @@ export interface ChatLearningTurnRecorder {
   onDisabled(listener: () => void): () => void;
 }
 
+/** Records IDs, never prompt/stream contents. No pipelines, CLI or synthetic turns. */
 export function createChatLearningTurnRecorder(
   ports: ChatLearningRecorderPorts,
 ): ChatLearningTurnRecorder {

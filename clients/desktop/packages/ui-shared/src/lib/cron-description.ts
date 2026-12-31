@@ -1,3 +1,10 @@
+/**
+ * Plain-English description of the common shapes of the locked five-field
+ * cron grammar used by automations (minute hour day-of-month month
+ * day-of-week; numeric tokens only). Returns `null` for anything it cannot
+ * describe confidently so callers show the raw expression instead of a
+ * wrong sentence. Pure; safe for web and desktop.
+ */
 const DAY_NAMES = [
   'Sunday',
   'Monday',
@@ -29,6 +36,7 @@ function parseDayList(token: string): number[] | null {
   return days;
 }
 
+/** An hour step (`*` then `/N`) with a fixed interval: N divides 24. */
 function hourStep(match: RegExpExecArray): number | null {
   const step = Number(match[1]);
   return step < 1 || 24 % step !== 0 ? null : step;
@@ -40,6 +48,10 @@ function joinNames(names: readonly string[]): string {
 }
 
 export interface DescribeFiveFieldCronOptions {
+  /**
+   * Formats a clock time, such as the viewer's locale clock (`9:00 AM`).
+   * Without it a time reads as 24-hour `09:00`.
+   */
   readonly formatTime?: (hour: number, minute: number) => string;
 }
 
@@ -72,6 +84,7 @@ export function describeFiveFieldCron(
   const everyMinutes = /^\*\/(\d{1,2})$/.exec(minute);
   if (everyMinutes && hour === '*' && dayOfMonth === '*' && dayOfWeek === '*') {
     const step = Number(everyMinutes[1]);
+    // Cron steps restart each hour; only divisors give a fixed interval.
     if (step < 1 || 60 % step !== 0) return null;
     return step === 1 ? 'Every minute' : `Every ${step} minutes`;
   }
@@ -92,6 +105,7 @@ export function describeFiveFieldCron(
 
   const minuteValue = parseNumber(minute, 59);
   if (minuteValue === null) return null;
+  // `45 * * * *` and `15 */6 * * *`: a fixed minute past the hour.
   if (dayOfMonth === '*' && dayOfWeek === '*') {
     const past = `:${pad(minuteValue)}`;
     if (hour === '*') return `Every hour at ${past}`;

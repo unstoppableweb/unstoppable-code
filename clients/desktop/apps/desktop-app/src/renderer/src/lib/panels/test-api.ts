@@ -1,3 +1,23 @@
+/**
+ * `window.__canopyPanelTestApi` — the UI-automation hook for the panel grid
+ * (doc 09). Installed by `WorktreePart` for the currently hosted worktree
+ * layout, gated HARD on the build-time `__CANOPY_E2E__` constant (same
+ * posture as `window.__CANOPY_E2E_WORKERS__` in WorkersPage): production
+ * builds inline `__CANOPY_E2E__` to `false` and dead-code-eliminate the
+ * installer body, so the API can never exist outside an E2E build.
+ *
+ * Layout ops dispatch through the panel layout store — the same imperative
+ * API the real buttons/DnD call — never the grid directly. The browser-create
+ * fixture forwards the full request to preload and registers only its real
+ * returned snapshot in the renderer store before panel placement. The
+ * pipeline-run fixture (`addPipelineExecutionPanel`) is the only way to create
+ * a `pipeline-execution` tab until a user entry point exists; it drives the
+ * real identity, placement, and restore rules, read back through the
+ * serialized-layout getters or `findPipelineExecutionPanel`.
+ * `openPipelineExecution` drives the real user-facing opener (owner
+ * resolution, navigation, placement or reveal, explicit targets) and returns
+ * its typed result.
+ */
 import {
   clearRenderFault,
   failRender,
@@ -70,6 +90,7 @@ interface TerminalMaterializationTestState extends LegacyTerminalPanelMaterializ
 
 interface TerminalPlacementTestState {
   readonly sessionIds: string[];
+  /** One entry per bound tab, duplicates included, across main and aux layouts. */
   readonly bindings: { layoutKey: string; terminalId: string }[];
 }
 
@@ -78,13 +99,23 @@ interface TerminalMaterializationTestProbe {
   touchStores(): void;
 }
 
+/**
+ * The imperative test API installed by the desktop renderer test-harness layer.
+ * The protocol package owns only the serializable layout projection consumed by
+ * this API.
+ */
 interface CanopyPanelTestApi {
+  /** Retains a read-only observer probe after archive removes its scope. */
   captureTerminalMaterializationProbe(): TerminalMaterializationTestProbe;
+  /** Renderer terminal sessions, and their panel bindings in the layout family. */
   getTerminalPlacementState(): TerminalPlacementTestState;
   getSerializedLayout(): SerializedPanelLayout;
+  /** Throws during render at `panel:<panelId>`, `chart`, `lazy-load` or `window`. */
   failRender(target: RenderFaultTarget): void;
+  /** Stops the fault at `target`, or every fault when omitted. */
   clearRenderFault(target?: RenderFaultTarget): void;
   getActiveGroupId(): string | null;
+  /** Returns the new group's id. */
   splitPanel(groupId: string, direction: PanelSplitDirection): string;
   focusPanel(groupId: string, panelId?: string): void;
   movePanel(panelId: string, targetGroupId: string, edge: PanelDropEdge): void;
@@ -94,19 +125,32 @@ interface CanopyPanelTestApi {
   setFixedTopology(fixed: boolean): void;
   getCollapsedBranchCount(): number;
   getCollapseAffordance(groupId: string): PanelCollapseAffordance;
+  /**
+   * Every distinct collapse state one group has had in this layout since the
+   * API was installed, oldest first. The surface installs the API before it
+   * ensures the layout, so the history starts at the layout's first state
+   * and keeps a collapse that is undone within the same frame.
+   */
   getGroupCollapseHistory(groupId: string): GroupCollapseRecord[];
   arrangeGroups(arrangement: PanelArrangement, targetGroupId?: string): void;
+  /** Resolves with the auxiliary window id. */
   popOutPanel(groupId: string): Promise<string>;
   getAuxSerializedLayout(auxWindowId: string): SerializablePanelLayoutFile;
   failNextWorkspaceLayoutModeSave(): void;
   mergeBackWindow(auxWindowId: string): Promise<void>;
+  /** Test-only: simulate the selected worktree's chat tabs still hydrating. */
   simulateChatHydrationPending(): void;
+  /** Test-only: deliver one contiguous prior chat-activation commit. */
   simulateDelayedChatActivation(activeTabId: string): void;
+  /** Test-only: hold matching renderer commands, then settle them as rejected. */
   holdChatCommandsAsRejected(commandType: ChatCommand['type']): void;
   releaseRejectedChatCommands(): void;
+  /** Test-only: hold renderer chat sends until released, then send them. */
   holdChatSends(afterDispatch?: boolean): void;
   releaseHeldChatSends(): void;
+  /** Creates through preload and registers its real result for this worktree. */
   createBrowser(request: BrowserCreateRequest): Promise<BrowserSessionSnapshot>;
+  /** Reads a fixed, owner-bound projection of one browser's lifecycle state. */
   getBrowserLifecycle(browserId: string): {
     hydrated: boolean;
     hydrationErrorPresent: boolean;
@@ -117,31 +161,50 @@ interface CanopyPanelTestApi {
     loading: boolean;
     lastErrorPresent: boolean;
   };
+  /** Routes through browser placement, optionally forcing both insertions to fail. */
   requestBrowserPanel(
     browserId: string,
     originChatTabId: string,
     failInsertion?: boolean,
   ): Promise<boolean>;
+  /** Dispatches the renderer half of an agent Show File request. */
   showFiles(
     request: ShowFilesRendererRequest,
   ): Promise<ShowFilesRendererResult>;
+  /** Returns the in-memory durability boundary for explorer remount restore. */
   getFileTreeScrollPosition(
     projectId: string,
     worktreeId: string,
   ): number | null;
+  /**
+   * Opens (or reveals) an execution-bound `pipeline-execution` tab through
+   * the real store. With `groupId` the tab is added straight to that group of
+   * `layoutKey` (default: the owner layout) via `addTab`; without it the
+   * shared content placement runs (family search, layout wait, file/chat
+   * origin, Minimal/MRU fallback). Bypasses owner resolution and navigation;
+   * use `openPipelineExecution` for the user-facing path.
+   */
   addPipelineExecutionPanel(
     request: PipelineExecutionPanelTestRequest,
   ): Promise<ContentPanelPlacementResult>;
+  /**
+   * Runs the real opener every live entry point uses (reads the run, checks
+   * the owner hint, navigates to the owner, places or reveals the tab, and
+   * applies the target) and returns its typed result.
+   */
   openPipelineExecution(
     request: OpenPipelineExecutionRequest,
   ): Promise<OpenPipelineExecutionResult>;
+  /** Opens or reveals the installed worktree's Subagents panel. */
   openSubagentsPanel(
     options?: OpenSubagentPanelOptions,
   ): Promise<ContentPanelOpenResult>;
+  /** Opens or reveals one subagent chat in the installed worktree. */
   openSubagentChatPanel(
     target: SubagentChatPanelTestTarget,
     options?: OpenSubagentPanelOptions,
   ): Promise<ContentPanelOpenResult>;
+  /** Where a run's tab lives anywhere in the owner's layout family, or null. */
   findPipelineExecutionPanel(
     executionId: string,
     worktreeKey?: string,
@@ -150,13 +213,17 @@ interface CanopyPanelTestApi {
 
 interface PipelineExecutionPanelTestRequest {
   readonly executionId: string;
+  /** Owner worktree key; defaults to the installed host's worktree. */
   readonly worktreeKey?: string;
+  /** Direct-add target layout (main or `#aux:`); defaults to the owner. */
   readonly layoutKey?: string;
+  /** Direct-add target group; omit to use the shared placement helper. */
   readonly groupId?: string;
   readonly originChatTabId?: string;
   readonly originFileTabId?: string;
 }
 
+/** One recorded collapse state: the edge (`null` when open) and its `auto` flag. */
 interface GroupCollapseRecord {
   readonly collapsed: PanelCollapseEdge | null;
   readonly auto: boolean;
@@ -173,6 +240,13 @@ declare global {
   }
 }
 
+/**
+ * Projects one node of the persisted-schema tree into the doc-09 test
+ * projection: defaults are flattened into required fields (`visible`,
+ * `maximized`) and branch orientation becomes an explicit string. Branch
+ * children alternate orientation with their parent (engine invariant), so
+ * each recursion flips the orientation it passes down.
+ */
 function toSerializedNode(
   node: ISerializedPanelNode,
   orientation: 'horizontal' | 'vertical',
@@ -184,7 +258,9 @@ function toSerializedNode(
       panels: node.panels.map((panel) => ({
         panelId: panel.panelId,
         kind: panel.kind,
+        // Per-instance binding passthrough (additive test-projection field).
         ...(panel.instance !== undefined ? { instance: panel.instance } : {}),
+        // Pinned-state passthrough (additive test-projection field).
         ...(panel.pinned === true ? { pinned: true } : {}),
       })),
       activePanelId: node.activePanelId,
@@ -192,6 +268,8 @@ function toSerializedNode(
       visible: node.visible ?? true,
       maximized: node.maximized ?? false,
       collapsed: node.collapsed?.edge ?? null,
+      // Additive provenance probe: `collapsed` above is flattened to an edge
+      // string, so `auto` is otherwise unobservable from a spec.
       ...(node.collapsed?.auto === true ? { collapsedAuto: true } : {}),
     };
   }
@@ -208,6 +286,7 @@ function toSerializedNode(
   };
 }
 
+/** Resolves the worktree owner of a main- or auxiliary-layout test API. */
 function subagentPanelScopeForWorktreeKey(
   worktreeKey: string,
 ): SubagentPanelScope | null {
@@ -220,6 +299,12 @@ function subagentPanelScopeForWorktreeKey(
   };
 }
 
+/**
+ * LIFO stack of installed APIs. Two grid hosts can be mounted at once (the
+ * always-mounted WorktreePart plus the Cowork page's grid); the most recently
+ * mounted host owns `window.__canopyPanelTestApi`, and unmounting it restores
+ * the previous host's API instead of deleting the global.
+ */
 const installedApis: CanopyPanelTestApi[] = [];
 
 function syncWindowPanelTestApi(): void {
@@ -231,6 +316,12 @@ function syncWindowPanelTestApi(): void {
   }
 }
 
+/**
+ * Installs the test API for one worktree layout. Returns an uninstaller (for
+ * the hosting effect's cleanup), or `undefined` outside E2E builds where
+ * nothing was installed. Re-invoke on worktree change so the API always
+ * addresses the visible layout.
+ */
 export function installPanelTestApi(
   worktreeKey: string,
 ): (() => void) | undefined {
@@ -296,17 +387,18 @@ export function installPanelTestApi(
       sessionIds: Object.keys(
         useTerminalStore.getState().worktrees[worktreeKey]?.sessions ?? {},
       ),
-      bindings: Object.entries(store().layouts).flatMap(([layoutKey, layout]) =>
-        layoutKey === worktreeKey ||
-        getAuxPanelLayoutOwnerKey(layoutKey) === worktreeKey
-          ? Object.values(layout.groups).flatMap((group) =>
-              (group.tabs ?? []).flatMap((tab) =>
-                tab.kind === 'terminal' && tab.instance?.terminalId
-                  ? [{ layoutKey, terminalId: tab.instance.terminalId }]
-                  : [],
-              ),
-            )
-          : [],
+      bindings: Object.entries(store().layouts).flatMap(
+        ([layoutKey, layout]) =>
+          layoutKey === worktreeKey ||
+          getAuxPanelLayoutOwnerKey(layoutKey) === worktreeKey
+            ? Object.values(layout.groups).flatMap((group) =>
+                (group.tabs ?? []).flatMap((tab) =>
+                  tab.kind === 'terminal' && tab.instance?.terminalId
+                    ? [{ layoutKey, terminalId: tab.instance.terminalId }]
+                    : [],
+                ),
+              )
+            : [],
       ),
     }),
     failRender,
@@ -316,6 +408,8 @@ export function installPanelTestApi(
       if (!file) {
         throw new Error(`No panel layout for worktree ${worktreeKey}`);
       }
+      // Protocol orientation is numeric for engine parity: 0 = vertical,
+      // 1 = horizontal.
       const rootOrientation =
         file.grid.orientation === 1 ? 'horizontal' : 'vertical';
       return {
@@ -383,6 +477,8 @@ export function installPanelTestApi(
       }
       throw new Error(`arrangeGroups '${arrangement}' not implemented`);
     },
+    // Phase 8 auxiliary windows — dispatch through the panel-windows store
+    // (the same path as the chrome pop-out button / merge-back header).
     popOutPanel: (groupId): Promise<string> => {
       const auxWindowId = usePanelWindowsStore
         .getState()
@@ -487,6 +583,7 @@ export function installPanelTestApi(
             });
           });
         },
+        // Linked plan implementations send through the canonical command.
         dispatchChatCommand: (target, command, options) => {
           if (command.type !== 'chat.send_message') {
             return originalDispatchChatCommand(target, command, options);
@@ -627,7 +724,10 @@ export function installPanelTestApi(
       subagentScope === null
         ? Promise.resolve(failedPanelOpen)
         : openSubagentsPanel(subagentScope, options),
-    openSubagentChatPanel: (target, options): Promise<ContentPanelOpenResult> =>
+    openSubagentChatPanel: (
+      target,
+      options,
+    ): Promise<ContentPanelOpenResult> =>
       subagentScope === null
         ? Promise.resolve(failedPanelOpen)
         : openSubagentChatPanel(subagentScope, target, options),

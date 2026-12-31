@@ -3,7 +3,7 @@ import { cp, lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
 import type { Dirent } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { isErrnoException } from './type-guards';
-import type { ArchivePayloadCopyEntry } from '@canopy/core-runtime/node/archive/io/archive-io-protocol';
+import type { ArchivePayloadCopyEntry } from '../archive/archive-io-protocol';
 
 export type ArchivedWorkspaceRootCopyExecutor = (args: {
   sourceRoots: readonly string[];
@@ -181,6 +181,10 @@ export async function captureArchivedWorkspaceRootPayload(args: {
       await copyArchivedWorkspaceRootEntries({
         source,
         destination: stagedDestination,
+        // Child Git worktrees have their own archival lifecycle. The root .git
+        // entry is also host-specific and must never be installed into a
+        // restored checkout; unmanaged entries under repos/ remain
+        // user-visible payload.
         exclude: new Set(['repos', '.git']),
       });
       await copyArchivedWorkspaceRootEntries({

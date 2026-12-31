@@ -30,34 +30,39 @@ import {
 import {
   CommandIcon,
   FileIcon,
-  LabelIcon,
+  LinearIcon,
   SkillIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
-import { IssueTrackerIcon } from '@canopy/ui-shared/icons';
-import type { IssueTrackerProviderDescriptor } from '@canopy/protocol/issue-trackers';
-import { issueTrackerCopy } from '../../issue-trackers/issue-tracker-copy';
 
+/** A load the menu lists from that failed, with the retry that reloads it. */
 export interface ComposerMenuLoadError {
   message: string;
   onRetry: () => void;
   retrying: boolean;
 }
 
+/** One host action row in the Add, Current settings or View section. */
 export interface ComposerMenuItem {
   id: string;
   label: string;
   description?: string;
+  /**
+   * The section the row sits in: `settings` (Current settings) for modes
+   * like Workflow, `view` (View) for the chat's interface modes, otherwise
+   * Add (Plan mode sits there, as a row the composer adds to the chat).
+   */
   group?: 'settings' | 'view';
   value?: string;
-  shortcut?: string;
+  /** The row opens a submenu (`menu`); see also {@link popupRole}. */
   opensMenu?: boolean;
+  /** The surface the row opens, announced on the row. Wins over `opensMenu`. */
   popupRole?: 'dialog' | 'menu';
   icon: ReactNode;
   onSelect: () => void;
-  keepsDraft?: boolean;
   disabled?: boolean;
   selected?: boolean;
   ariaChecked?: boolean;
+  /** One of a set of exclusive choices: the chosen row shows a check. */
   checked?: boolean;
   dataTestId?: string;
   disabledTooltip?: {
@@ -66,93 +71,186 @@ export interface ComposerMenuItem {
   };
 }
 
+/**
+ * A row of the host's command catalog. `composerAction` names a composer
+ * action the row runs in place of inserting its text: `plan` toggles the
+ * host's `plan-mode` item, `help` and `commands` browse the whole catalog,
+ * and any other action is handed to `onSelectCommand`.
+ */
 export interface ComposerMenuCommand extends SlashCommandOption {
   composerAction?: string;
 }
 
+/**
+ * How a command pick the host finished asynchronously ended. `done` closes
+ * the menu. The others keep it open and say what happened: `failed` with a
+ * way to try again, `unavailable` (enabling cannot work in this composer)
+ * without one, and `skipped` when the command was enabled but not added
+ * because the text it was picked from changed meanwhile.
+ */
 export type ComposerMenuCommandOutcome =
   | 'done'
   | 'failed'
   | 'unavailable'
   | 'skipped';
 
+/**
+ * One command pick handed to the host. `signal` aborts when the person
+ * dismisses the menu (or its session ends) before the pick settles: the host
+ * then inserts nothing, however the work it started ends.
+ */
 export interface ComposerMenuPick {
   signal: AbortSignal;
 }
 
+/** A plugin this chat can use now; the host omits any it cannot load. */
 export interface ComposerMenuPlugin {
   marketplaceId: string;
   pluginName: string;
   label: string;
   description?: string;
   icon: ReactNode;
+  /** Already selected for this chat. */
   enabled: boolean;
 }
 
-export interface ComposerMenuIssueTracker {
+/** A connected Linear account; `null` or omitted hides the row. */
+export interface ComposerMenuLinear {
   available: boolean;
+  /** What the row says: what it does, or why it is unavailable. */
   description: string;
-  providers: readonly IssueTrackerProviderDescriptor[];
 }
 
 export interface ComposerMenuProps<
   TCommand extends ComposerMenuCommand = ComposerMenuCommand,
 > {
   controller?: ComposerMenuController;
+  /**
+   * The composer box the menu attaches to: the menu spans the box's width
+   * and opens against its edge. Without one, a `controller` anchors it.
+   */
   composerAnchorRef?: RefObject<HTMLElement | null>;
+  /** Space between the composer box and the menu. */
   gap?: number;
   placement?: 'top-left' | 'bottom-left';
   allowFlip?: boolean;
   searchFiles?: (query: string) => FileMentionOption[];
   onSelectFile?: (file: FileMentionOption) => void;
+  /**
+   * Files come from more than one repository (the condition under which a
+   * picked file's pill carries its repository name): each file row names
+   * its repository before its path. Rows that span several repositories
+   * name it either way.
+   */
   multiRepo?: boolean;
+  /** Opens the host's file picker / attaches a file. */
   onPickAttachment?: () => void;
-  onPickIssue?: () => void;
-  issueTracker?: ComposerMenuIssueTracker | null;
+  /** Opens the Linear ticket picker. Only invoked when Linear is available. */
+  onPickLinear?: () => void;
+  linear?: ComposerMenuLinear | null;
+  /** Disables the trigger button entirely (e.g. terminal mode). */
   disabled?: boolean;
+  /** Prefix for every `data-testid` this component renders. */
   dataTestIdPrefix: string;
   onOpenChange?: (open: boolean) => void;
+  /** Optional composer-specific actions rendered after attachment actions. */
   additionalItems?: ComposerMenuItem[];
   commands?: readonly TCommand[];
+  /** Whether a command row shows the skill glyph rather than the command one. */
   isSkillCommand?: (command: TCommand) => boolean;
+  /** Home lets a new task browse capabilities from both + and /. */
   includeCommandsInAddMenu?: boolean;
+  /**
+   * Plugin rows for the Add menu. Hosts load them lazily: the menu reports
+   * through `onPluginsNeededChange` while it shows them.
+   */
   plugins?: readonly ComposerMenuPlugin[];
   onPluginsNeededChange?: (needed: boolean) => void;
+  /**
+   * A whole-plugin row was picked. `enabled` reports whether the plugin was
+   * already selected for this chat so the host can skip re-enabling it; the
+   * host inserts the `@` mention pill (`label`) either way.
+   */
   onSelectPlugin?: (
     ref: { marketplaceId: string; pluginName: string },
     meta: { label: string; enabled: boolean },
   ) => void;
+  /**
+   * A command row was picked. A host that must do work first (enable an
+   * "Available · enable" skill or plugin, then insert its resolved text)
+   * returns a promise: until it settles the row shows it is enabling and the
+   * menu stays open, holding the session (`holdSelection`), and a `failed`
+   * outcome keeps the menu open with an error. A host that inserts at once
+   * returns nothing and the menu closes. Escape or a press outside abandons
+   * a running pick and aborts `pick.signal`.
+   */
   onSelectCommand?: (
     command: TCommand,
     pick: ComposerMenuPick,
   ) => void | Promise<ComposerMenuCommandOutcome>;
+  /**
+   * A command's identity across catalog loads, so a running or failed pick
+   * still finds its row when the host reloads the catalog. Defaults to its
+   * name, namespace and section.
+   */
   commandKey?: (command: TCommand) => string;
+  /**
+   * Renders the menu without its `+`, for a composer that hides its toolbar
+   * while `/` and `@` in the draft still open the menu.
+   */
   hideTrigger?: boolean;
+  /**
+   * Hide the `+` while the Add menu has nothing it could list: no action
+   * rows, plugins, files or commands. Rows the host supplies later bring it
+   * back.
+   */
   hideTriggerWhenEmpty?: boolean;
   isRefreshing?: boolean;
+  /**
+   * A command catalog or file search that failed to load, shown above the
+   * rows (a failed pick wins). The host has already recorded it.
+   */
   loadError?: ComposerMenuLoadError | null;
+  /**
+   * The chat and Home composers' 32px capsule: a flat subtle fill with a
+   * one-device-pixel inset rim, the same in every composer.
+   */
   capsuleTrigger?: boolean;
+  /** 44px trigger below `lg` for touch hosts. */
   tapTarget?: 'compact' | 'touch';
+  /** Highlights the trigger when an active action has collapsed into the menu. */
   active?: boolean;
+  /** Accessible description appended while `active`. */
   activeLabel?: string;
+  /**
+   * Receives the trigger element. Consumers that open their own floating
+   * surface from a menu row need it as a `returnFocusRef`, so dismissing that
+   * surface restores focus to the `+` rather than dropping it on `<body>`.
+   */
   triggerRef?: RefObject<HTMLButtonElement | null>;
 }
 
+/** Hover tooltip and accessible name for the `+` trigger. */
 const COMPOSER_PLUS_MENU_LABEL = 'More actions';
+/** What the menu is for, shown on hover beside its @ shortcut. */
 const COMPOSER_PLUS_MENU_TOOLTIP = 'Add files and more';
 const NO_COMMANDS: readonly never[] = [];
 const NO_ITEMS: ComposerMenuItem[] = [];
 const NO_PLUGINS: readonly ComposerMenuPlugin[] = [];
+/** A command row's description while the host enables it. */
 const ENABLING_DESCRIPTION = 'Turning on…';
 
+/** The menu's error when the host could not enable a picked command. */
 function enableErrorMessage(label: string): string {
   return `Couldn't turn on ${label}. You can also turn it on in Plugins.`;
 }
 
+/** The menu's error when enabling cannot work in this composer. */
 function enableUnavailableMessage(label: string): string {
   return `Couldn't turn on ${label} in this chat. Turn it on in Plugins instead.`;
 }
 
+/** The menu's notice when a command was enabled but not added. */
 const SKIPPED_MESSAGE =
   "The text it was picked from changed, so it wasn't added.";
 
@@ -162,6 +260,7 @@ function defaultCommandKey(command: SlashCommandOption): string {
   );
 }
 
+/** A pick that did not run: the menu's rows ignore activation meanwhile. */
 function ignorePick(): void {}
 const ROW_DESCRIPTIONS: Record<string, string> = {
   plugins: 'Choose capabilities for this chat',
@@ -170,6 +269,17 @@ const ROW_DESCRIPTIONS: Record<string, string> = {
   schedule: 'Send this message later',
 };
 
+/**
+ * The composer's `+` menu, which typing `@` (Add) or `/` and `$` (commands)
+ * in the draft also opens, pre-filtered by what follows the trigger. One
+ * session of {@link ComposerMenuController} drives it; without a controller
+ * the `+` opens it with its own search state.
+ *
+ * Rows: the host's attachment, Linear and composer actions, the plugins this
+ * chat can use, the command catalog (ranked, capped on a typed search with
+ * Show all), and matching files. Every source is a host prop, so a host that
+ * cannot supply one simply omits its rows.
+ */
 export function ComposerMenu<TCommand extends ComposerMenuCommand>({
   controller,
   composerAnchorRef,
@@ -180,8 +290,8 @@ export function ComposerMenu<TCommand extends ComposerMenuCommand>({
   onSelectFile,
   multiRepo = false,
   onPickAttachment,
-  onPickIssue,
-  issueTracker = null,
+  onPickLinear,
+  linear = null,
   disabled = false,
   dataTestIdPrefix,
   onOpenChange,
@@ -215,6 +325,8 @@ export function ComposerMenu<TCommand extends ComposerMenuCommand>({
   const [localQuery, setLocalQuery] = useState('');
   const query = controller?.query ?? localQuery;
   const setQuery = controller?.setQuery ?? setLocalQuery;
+  // The plugin catalog is only needed once the Add menu is open; the
+  // composer is mounted on every chat surface, so keep the load off startup.
   const pluginsNeeded = isOpen && isAddMenu && !!onSelectPlugin;
   useLayoutEffect(() => {
     onPluginsNeededChange?.(pluginsNeeded);
@@ -226,10 +338,14 @@ export function ComposerMenu<TCommand extends ComposerMenuCommand>({
     }
   }, [isOpen, controller]);
 
+  // The key of a command pick the host is still finishing (enabling it
+  // first), and how the last unfinished one ended. Only one pick runs at a
+  // time. Keys, not row objects, so a catalog reload keeps both on their row.
   const [pendingKey, setPendingKey] = useState<string | null>(null);
   const pendingRef = useRef<{
     token: symbol;
     abort: AbortController;
+    /** Ends the session's hold on the pick; safe to call more than once. */
     release: () => void;
   } | null>(null);
   const [failure, setFailure] = useState<{
@@ -239,6 +355,9 @@ export function ComposerMenu<TCommand extends ComposerMenuCommand>({
     query: string;
     outcome: Exclude<ComposerMenuCommandOutcome, 'done'>;
   } | null>(null);
+  // The menu closed (Escape, a press outside, a new scope): a running pick
+  // is abandoned, and a late outcome must not close or annotate a later
+  // session.
   useEffect(() => {
     if (isOpen) return;
     pendingRef.current?.release();
@@ -247,6 +366,9 @@ export function ComposerMenu<TCommand extends ComposerMenuCommand>({
     setPendingKey(null);
     setFailure(null);
   }, [isOpen]);
+  // The editor's session outlives this menu (a host can move the menu,
+  // remounting it): an unmount mid-pick abandons the pick and releases the
+  // session's hold, or the session would keep holding Enter and the arrows.
   useEffect(
     () => (): void => {
       pendingRef.current?.release();
@@ -263,7 +385,11 @@ export function ComposerMenu<TCommand extends ComposerMenuCommand>({
     [triggerRef],
   );
 
-  const issueTrackerAvailable = issueTracker?.available ?? false;
+  const linearAvailable = linear?.available ?? false;
+  // CAN-2706: one purpose-shaped name for both the tooltip and the accessible
+  // name. Naming the contents ("Attach a file or Linear ticket") goes stale
+  // every time the menu changes, and CAN-2710 is actively reconsidering what
+  // belongs in here.
   const triggerAriaLabel = active
     ? `${COMPOSER_PLUS_MENU_LABEL}, ${activeLabel}`
     : COMPOSER_PLUS_MENU_LABEL;
@@ -278,39 +404,16 @@ export function ComposerMenu<TCommand extends ComposerMenuCommand>({
     onPickAttachment?.();
   }
 
-  function handlePickIssue(): void {
-    if (!issueTrackerAvailable) return;
+  function handlePickLinear(): void {
+    if (!linearAvailable) return;
     controller?.prepareAction();
     setIsOpen(false);
-    onPickIssue?.();
-  }
-
-  function issueTrackerRow(
-    tracker: ComposerMenuIssueTracker,
-  ): ComposerActionRow {
-    const [only] = tracker.providers;
-    const single = tracker.providers.length === 1 ? only : undefined;
-    const rowId = single ? single.id : 'issues';
-    return {
-      id: rowId,
-      label: issueTrackerCopy(tracker.providers).rowLabel,
-      description: tracker.description,
-      icon: single ? (
-        <IssueTrackerIcon providerId={single.id} size="md" />
-      ) : (
-        <LabelIcon size="md" />
-      ),
-      group: 'Add',
-      disabled: !issueTrackerAvailable,
-      popupRole: 'dialog',
-      onSelect: handlePickIssue,
-      dataTestId: `${dataTestIdPrefix}-plus-${rowId}`,
-    };
+    onPickLinear?.();
   }
 
   function handleAdditionalItem(item: ComposerMenuItem): void {
     if (item.disabled) return;
-    if (!item.keepsDraft) controller?.prepareAction();
+    controller?.prepareAction();
     setIsOpen(false);
     item.onSelect();
   }
@@ -330,7 +433,24 @@ export function ComposerMenu<TCommand extends ComposerMenuCommand>({
           },
         ]
       : []),
-    ...(onPickIssue && issueTracker ? [issueTrackerRow(issueTracker)] : []),
+    // CAN-2709: connecting Linear is account-level and lives in Account
+    // settings. Only the per-message action (attaching a ticket) belongs
+    // beside the input, and only once the host reports a connection.
+    ...(onPickLinear && linear
+      ? [
+          {
+            id: 'linear',
+            label: 'Linear',
+            description: linear.description,
+            icon: <LinearIcon size="md" />,
+            group: 'Add',
+            disabled: !linearAvailable,
+            popupRole: 'dialog' as const,
+            onSelect: handlePickLinear,
+            dataTestId: `${dataTestIdPrefix}-plus-linear`,
+          },
+        ]
+      : []),
     ...additionalItems
       .filter((item) => item.id !== 'commands')
       .map((item) => ({
@@ -374,6 +494,8 @@ export function ComposerMenu<TCommand extends ComposerMenuCommand>({
       ),
     [commands],
   );
+  // Home also exposes capability members from +. Composer actions remain in
+  // the Add menu's existing action rows rather than appearing a second time.
   const catalog = useMemo((): TCommand[] => {
     const listed: readonly TCommand[] = isOpen ? commands : NO_COMMANDS;
     return listed.filter((command) => {
@@ -404,6 +526,8 @@ export function ComposerMenu<TCommand extends ComposerMenuCommand>({
     () => searchSlashCommands(catalog, query),
     [catalog, query],
   );
+  // Typed searches show a capped first view; Show all expands it for this
+  // query only, so editing the query or closing the menu collapses it.
   const isTypedSearch = normalizeSearchText(query).length > 0;
   const [expandedQuery, setExpandedQuery] = useState<string | null>(null);
   useEffect(() => {
@@ -495,6 +619,8 @@ export function ComposerMenu<TCommand extends ComposerMenuCommand>({
     () => (isOpen && isAddMenu ? (searchFiles?.(query) ?? []) : []),
     [isOpen, isAddMenu, searchFiles, query],
   );
+  // The same path can exist in several repositories: name the repository
+  // whenever the files can come from more than one.
   const filesSpanRepos =
     multiRepo || new Set(files.map((file) => file.repoId)).size > 1;
   const fileRows: ComposerActionRow[] = files.map((file) => ({
@@ -540,6 +666,8 @@ export function ComposerMenu<TCommand extends ComposerMenuCommand>({
             dataTestId: `${dataTestIdPrefix}-plugin-${plugin.marketplaceId}-${plugin.pluginName}`,
             completion: true,
             onSelect: (): void => {
+              // No `prepareAction()` here: like file rows, the host's pill
+              // insertion consumes the trigger when it drops the pill.
               onSelectPlugin(
                 {
                   marketplaceId: plugin.marketplaceId,
@@ -561,6 +689,8 @@ export function ComposerMenu<TCommand extends ComposerMenuCommand>({
       : undefined;
   const pendingHighlightRef = useRef<string | null>(null);
   useEffect(() => {
+    // After Show all, highlight the first previously hidden row; focus stays
+    // in the composer.
     const rowId = pendingHighlightRef.current;
     if (rowId === null || expandedQuery !== query) return;
     pendingHighlightRef.current = null;
@@ -590,12 +720,14 @@ export function ComposerMenu<TCommand extends ComposerMenuCommand>({
     ...commandRows,
     ...fileRows,
   ];
+  // While a pick runs, no other row (or Show all) may start another.
   const picking = pendingKey !== null;
   const rows = picking
     ? listedRows.map((row) => ({ ...row, onSelect: ignorePick }))
     : listedRows;
   const shownFailure =
     failure !== null && failure.query === query ? failure : null;
+  // Try again picks the row as the catalog lists it now, when it still does.
   const retryCommand = (shown: NonNullable<typeof failure>): TCommand =>
     commands.find((command) => commandKey(command) === shown.key) ??
     shown.command;

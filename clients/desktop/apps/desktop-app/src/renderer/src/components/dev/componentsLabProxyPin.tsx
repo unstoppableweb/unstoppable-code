@@ -15,6 +15,10 @@ const LIMITS = [
   { id: 'weekly', label: '7-day window', usedPercent: 28, resetsAt: undefined },
 ];
 
+/**
+ * The usage popover's per-chat account pin (CAN-10365): Automatic, each
+ * Pin state on an account card, and the line under the cards.
+ */
 export function ProxyPinSpecimen(): JSX.Element {
   const appName = useContext(LabBrandDisplayNameContext);
   return (

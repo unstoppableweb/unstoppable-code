@@ -58,7 +58,6 @@ import {
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { validateId } from '../lib/validation';
 import { assertWritableScope } from '../lib/read-only-scope';
-import { refuseForOtherProject } from '../lib/other-project-refusal';
 import { SIDEBAR_GROUP_LIST_DEADLINE } from '../canopy-runtime/daemon-sidebar-group-route';
 import { markIpcOperationPayload } from '@canopy/desktop-shared/ipc/operation-failure';
 import { getWorkspaceWorkEntriesFilePath } from '../lib/paths';
@@ -72,7 +71,6 @@ import {
   orderedRows,
   requireAppliedWorktreeInventory as requireAppliedW5WorktreeInventory,
   sidebarGroupItemId,
-  sidebarGroupPinnedIds,
   sidebarGroupRegistryItems,
   type SidebarGroupWorkEntryRow,
 } from '@canopy/core-runtime/node/sidebar-groups/registry-reconcile';
@@ -89,7 +87,10 @@ import {
   type ChatPairingCheck,
 } from './chat-dispatch-authorization';
 
-export { SidebarItemGroupRefusalError } from '@canopy/core-runtime/node/sidebar-groups/operations';
+export {
+  SidebarItemGroupRefusalError,
+  type SidebarItemGroupRefusalCode,
+} from '@canopy/core-runtime/node/sidebar-groups/operations';
 
 const id = z.string().transform((value) => {
   validateId(value, 'sidebar id');
@@ -175,12 +176,28 @@ async function resolveScope(scope: SidebarItemGroupScope): Promise<{
   };
 }
 
+/**
+ * A remote caller's live pairing (CAN-8093): a paired main window's group
+ * edit commits only while the session that sent it still holds the
+ * pairing, checked inside the registry lock before anything is written.
+ */
 export interface SidebarItemGroupCommitOptions {
   readonly canCommit?: ChatPairingCheck;
 }
 
+/**
+ * Pure list snapshot read: does not wait behind `serializeWorkspaceMutation`,
+ * take a registry write lock, reconcile the sidecar, or quarantine corrupt
+ * files. Wraps W5 reads in `runW5ReadView` so permitted outage fallbacks can
+ * use disk projection while preserving explicit authority refusals, and streams
+ * Work Entry registries chunk-by-chunk without buffering summaries (CAN-9905).
+ */
 export interface SidebarItemGroupListOptions {
   readonly signal?: AbortSignal;
+  /**
+   * A paired remote window's read: after a failed startup W5 handoff it
+   * refuses instead of reading the files directly (CAN-8398, CAN-9905).
+   */
   readonly paired?: boolean;
 }
 
@@ -274,6 +291,7 @@ async function readGroupListSnapshot(
       const groupChildBranchesWithBase =
         await readGroupChildBranchesWithBaseReadOnly(signal);
       signal?.throwIfAborted();
+      // Match sidebar visibility without taking a write lock or persisting cleanup.
       const worktrees = worktreesRead.worktrees.filter(
         (item) =>
           !isWorkspaceWorktreeRecentlyRemoved(
@@ -300,10 +318,13 @@ async function readGroupListSnapshot(
   return navOrderedGroups({
     groups: views.groups,
     order: items.map(sidebarGroupItemId),
-    pinnedIds: sidebarGroupPinnedIds(items),
   });
 }
 
+/**
+ * Pure snapshot read: does not wait behind `serializeWorkspaceMutation`, take a
+ * registry write lock, reconcile the sidecar, or quarantine corrupt files.
+ */
 async function readSnapshot<T>(
   scope: SidebarItemGroupScope,
   operation: (state: RegistryState) => T,
@@ -330,6 +351,7 @@ async function readSnapshot<T>(
         'Worktree registry is unavailable',
       );
     }
+    // Match sidebar visibility without taking a write lock or persisting cleanup.
     const worktrees = worktreesRead.worktrees.filter(
       (item) =>
         !isWorkspaceWorktreeRecentlyRemoved(
@@ -363,10 +385,7 @@ async function readSnapshot<T>(
     order: items.map(sidebarGroupItemId),
     sortMode: resolved.sortMode,
   };
-  state.groups = navOrderedGroups({
-    ...state,
-    pinnedIds: sidebarGroupPinnedIds(items),
-  });
+  state.groups = navOrderedGroups(state);
   return operation(state);
 }
 
@@ -391,8 +410,9 @@ async function registryTransaction<T>(
   canCommit: ChatPairingCheck | undefined,
   collapse: boolean,
 ): Promise<T> {
-  if (scope.appAdvisor !== true) refuseForOtherProject(scope.workspaceLocalId);
   const resolved = await resolveScope(scope);
+  // Recheck the residual under the queue. An unreadable or migrated scope
+  // at route selection cannot later turn into a local code-project write.
   if (
     !resolved.workEntries &&
     !canCommit &&
@@ -431,6 +451,10 @@ async function registryTransaction<T>(
       decide: async (worktrees) => {
         await requireAppliedWorktreeInventory(resolved.workspaceId);
         const preferences = await readPreferencesFile();
+        // The group file is this edit's first write, and the worktree list
+        // is written only after it: the pairing is checked again once the
+        // file is staged, just before it is installed, so a session that
+        // loses it meanwhile changes neither file.
         return decideSidebarGroupWorktrees(
           transaction,
           worktrees,
@@ -444,25 +468,20 @@ async function registryTransaction<T>(
   return transaction.result();
 }
 
+/** The same group objects, sorted into left-nav order. */
 function navOrderedGroups(
-  state: Pick<RegistryState, 'groups' | 'order'> & {
-    items?: readonly SidebarGroupItemRow[];
-    pinnedIds?: ReadonlySet<string>;
-  },
+  state: Pick<RegistryState, 'groups' | 'order'>,
 ): SidebarItemGroup[] {
-  const pinnedIds =
-    state.pinnedIds ??
-    (state.items ? sidebarGroupPinnedIds(state.items) : undefined);
-  const navOrder = orderedSidebarItemGroups(
-    state.groups,
-    state.order,
-    pinnedIds,
-  ).map((group) => group.id);
+  const navOrder = orderedSidebarItemGroups(state.groups, state.order).map(
+    (group) => group.id,
+  );
   return [...state.groups].sort(
     (left, right) => navOrder.indexOf(left.id) - navOrder.indexOf(right.id),
   );
 }
 
+// Pipeline, automation and tool callers enter here without window IPC.
+// Preserve the refusal codes their best-effort steps use (D12).
 async function routeServiceWrite(
   scope: SidebarItemGroupScope,
   canCommit: ChatPairingCheck | undefined,
@@ -507,11 +526,7 @@ export const sidebarItemGroupsService = {
     scope: SidebarItemGroupScope,
   ): Promise<Array<SidebarItemGroup & { order: number }>> =>
     readSnapshot(scopeSchema.parse(scope), (state) =>
-      orderedSidebarItemGroups(
-        state.groups,
-        state.order,
-        sidebarGroupPinnedIds(state.items),
-      ),
+      orderedSidebarItemGroups(state.groups, state.order),
     ),
   listItems: async (
     input: unknown,
@@ -548,6 +563,7 @@ export const sidebarItemGroupsService = {
       };
     });
   },
+  /** Left-nav order, so pickers list groups where the sidebar shows them. */
   list: async (
     scope: SidebarItemGroupScope,
     options?: SidebarItemGroupListOptions,
@@ -555,6 +571,7 @@ export const sidebarItemGroupsService = {
     try {
       return await readGroupListSnapshot(scopeSchema.parse(scope), options);
     } catch (error) {
+      // The same typed refusal the daemon route reconstructs (CAN-9905).
       if (error instanceof SidebarItemGroupsFileTooLargeError)
         throw markIpcOperationPayload(error, {
           kind: 'resource_exhausted',
@@ -715,6 +732,11 @@ export const sidebarItemGroupsService = {
   },
 };
 
+/**
+ * Whether a local window's group write for `workspaceId` may go to core-daemon
+ * (CAN-9912 B-1): a code project only. Cowork, Bot and migrated Cowork ids
+ * keep their writes in process.
+ */
 export async function isDaemonSidebarGroupProject(
   workspaceId: string,
 ): Promise<boolean> {
@@ -727,6 +749,7 @@ export async function isDaemonSidebarGroupProject(
   return detailed.authority === 'ok' && detailed.config.type !== 'cowork';
 }
 
+/** Install before host writers run; observers never own registry persistence. */
 export function initializeSidebarItemGroups(): void {
   const reconcilers = createSidebarGroupRegistryReconcilers<
     WorktreeData,
@@ -758,11 +781,17 @@ export function initializeSidebarItemGroups(): void {
   setWorkEntryRegistryReconciler(reconcilers.workEntries);
 }
 
+/** Worktree rows a snapshot already read; without them the Work Entry registry is read. */
 export interface SidebarItemGroupProjectionRows {
   worktrees: readonly WorktreeData[];
   groupChildBranchesWithBase: boolean;
 }
 
+/**
+ * Snapshot projection: no workspace mutation queue, registry lock or repair
+ * write. Registry writers keep reconciling the sidecar. An unsupported or
+ * unreadable sidecar must never hide its workspace.
+ */
 export async function projectSidebarItemGroups(
   scope: SidebarItemGroupScope,
   rows?: SidebarItemGroupProjectionRows,

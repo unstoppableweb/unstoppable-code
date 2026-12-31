@@ -1,4 +1,13 @@
+/**
+ * Applies journal records to transcript files through `ChatTranscriptLog`,
+ * the same operations a version 2 scope transaction performs, so a
+ * checkpoint writes the bytes the version 2 path would have written.
+ *
+ * Used in place by the checkpoint writer and on a private scratch copy by the
+ * read-only replay helper.
+ */
 import { randomUUID } from 'node:crypto';
+import { mkdir, rm, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import type { TranscriptDescriptor } from '@canopy/agent-transcript/transcript-storage';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
@@ -11,7 +20,6 @@ import {
   type TranscriptFieldMode,
 } from '../chat-transcript-log';
 import { chatStagedTranscriptRowCodec } from '../chat-scope-file-codec';
-import { confinedFsFor } from '../confined-fs';
 import { writeJsonValuesCooperatively } from '../cooperative-json';
 import { isErrnoException } from '../../../type-guards';
 import {
@@ -22,6 +30,7 @@ import {
 import { primaryEffects, type JournalCommit } from './replay';
 import { upsertActiveMessages } from './transcript-overlay';
 
+/** The rewrite revision a version 2 transaction assigns a replaced log. */
 function rewriteRevision(toRevision: number, prior: number): number {
   return Math.max(toRevision, prior + 1);
 }
@@ -32,9 +41,7 @@ async function ensureTranscript(
   effect: Exclude<DeltaJournalTranscriptEffect, { kind: 'delete' }>,
 ): Promise<void> {
   try {
-    await confinedFsFor(transcriptsRoot).stat(
-      join(transcriptsRoot, `${effect.chatId}.jsonl`),
-    );
+    await stat(join(transcriptsRoot, `${effect.chatId}.jsonl`));
   } catch (error) {
     const create = effect.kind === 'patch' ? false : effect.create;
     if (!(isErrnoException(error) && error.code === 'ENOENT')) throw error;
@@ -66,6 +73,7 @@ async function replaceWithSuffix(
   const suffixAnchors = new Map(
     Array.from(anchors).filter(([id]) => mutableIds.has(id)),
   );
+  // The log derives finality: replaced rows are final, the suffix open.
   await log.replace(chatId, committed, revision, fields);
   if (mutable.length)
     await log.writeActive(chatId, mutable, suffixAnchors, fields);
@@ -89,6 +97,8 @@ async function applyPatch(
   );
   const split = effect.tail.length - effect.activeTailCount;
   const tail = effect.tail;
+  // The record's rows were prepared by its format 4 writer; the rows kept
+  // from the log may predate promotion and hold a whole field inline.
   let rewriteFields = fields;
   if (fields === 'format4-verify') {
     await log.verifyPrepared(
@@ -121,9 +131,12 @@ async function applyPatch(
     )
       return;
   }
-  const files = confinedFsFor(workDirectory);
-  await files.mkdir(workDirectory, { recursive: true });
+  await mkdir(workDirectory, { recursive: true });
+  // Stage the surviving rows first: the replacement must not read the log it
+  // is rewriting, and a long history must not be held in memory.
   const staged = join(workDirectory, `${effect.chatId}.${randomUUID()}.jsonl`);
+  // A sealed scope stages its surviving rows sealed, under an AAD naming the
+  // staged file and each row's offset in it.
   const codec = chatStagedTranscriptRowCodec(
     log.sealing,
     effect.chatId,
@@ -169,10 +182,15 @@ async function applyPatch(
       capturedAnchors,
     );
   } finally {
-    await files.rm(staged, { force: true });
+    await rm(staged, { force: true });
   }
 }
 
+/**
+ * Apply one effect through the log, as a version 2 transaction would.
+ * `fields`: the scope's field mode for re-applying prepared rows; a format 4
+ * scope passes `format4-verify`, so materialization never publishes.
+ */
 export async function applyTranscriptEffect(
   log: ChatTranscriptLog,
   transcriptsRoot: string,
@@ -240,6 +258,12 @@ export async function applyTranscriptEffect(
   }
 }
 
+/**
+ * Apply one record's transcript effects in order. Re-applying a record over
+ * a partial application of the same record converges, as recovery of a
+ * version 2 transaction does; records are therefore applied strictly in
+ * order and progress is recorded per record.
+ */
 export async function applyRecordTranscripts(
   log: ChatTranscriptLog,
   transcriptsRoot: string,
@@ -252,6 +276,8 @@ export async function applyRecordTranscripts(
     effectIndex: number,
   ) => Promise<ReadonlyMap<string, ActiveRowAnchor> | undefined>,
 ): Promise<void> {
+  // Anchor captures are keyed by the effect's index among the primary
+  // effects, as the writer that captured them iterates.
   const effects = primaryEffects(record);
   for (let effectIndex = 0; effectIndex < effects.length; effectIndex += 1) {
     const effect = effects[effectIndex];
@@ -268,6 +294,11 @@ export async function applyRecordTranscripts(
   }
 }
 
+/**
+ * Set each touched chat's descriptor from its transcript files, as a version
+ * 2 transaction does after writing them. `turnCountFromDescriptor` names the
+ * archived chats whose turn count was last set by a transcript write.
+ */
 export function withTranscriptDescriptors(
   indexes: ChatStorageIndexes,
   descriptors: ReadonlyMap<string, TranscriptDescriptor>,

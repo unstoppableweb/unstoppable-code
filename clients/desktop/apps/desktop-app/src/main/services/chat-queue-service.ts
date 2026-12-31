@@ -3,10 +3,13 @@ import {
   type ChatQueueServiceDependencies,
   type ChatQueuePersistenceMutation,
   type ChatQueuePersistenceWrite,
+  type ChatQueueDispatchOptions,
 } from '@canopy/core-runtime/node/chat/queue/chat-queue-service';
-import { isMemoryHoldActive, subscribeMemoryHold } from '../lib/memory-hold';
 import {
+  ChatDispatchOutcomeError,
   ChatSendCommitRefusedError,
+  type AuthorizedChatDispatch,
+  type ChatDispatchOutcome,
   type ChatSendBeforeCommitCheck,
 } from '@canopy/core-runtime/node/chat/queue/chat-dispatch-authorization';
 import {
@@ -14,7 +17,6 @@ import {
   SCHEDULE_FAIL_CLOSED_RUN_MESSAGE,
   whenRollbackDisabledLoaded,
 } from '../automations/schedule-fail-closed-hold';
-import { canopyCapabilityUnavailableError } from '@canopy/core-runtime/runtime/errors';
 import { StorageWriteRefusedError } from '@canopy/core-runtime/storage';
 import { selectAgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
 import { BrowserWindow } from 'electron';
@@ -27,6 +29,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import type {
   ChatSendMessageRequest,
+  ChatQueueOrigin,
   ChatQueueTarget,
   ChatQueueUpdatedEvent,
   PersistedHostQueuedMessage,
@@ -45,6 +48,7 @@ import {
   getSessionPluginSelections,
   getSessionTurnSettings,
   getSessionDeferredToolsAllowed,
+  getSession,
   chatHasNativeBackgroundWork,
   subscribeChatSessionActivity,
   subscribeLiveBackgroundTasks,
@@ -97,10 +101,10 @@ import { randomUUID } from 'node:crypto';
 import { getChatTurnOwnership } from './chat-turn-ownership';
 import { registerDesktopAuthPauseBridge } from '../lib/auth-pause-bridge';
 import type * as chatStateModule from './chat-state-service';
-import type { MemoryComponentReading } from '@canopy/core-runtime/node/heap-guard';
 
 export * from '@canopy/core-runtime/node/chat/queue/chat-queue-service';
 
+/** Lazily loads the chat state service, which imports this module back. */
 async function chatStateService(): Promise<
   ReturnType<typeof chatStateModule.getChatStateService>
 > {
@@ -113,6 +117,13 @@ type CommittedPluginSelections = Pick<
   'pluginSelections' | 'deferredToolsAllowed'
 >;
 
+/**
+ * The chat's committed plugins (CAN-8630), read behind the s2f route gate
+ * (CAN-10147): a daemon-served chat's plugins are not main's to read, so it
+ * refuses with `TaskChatSettingsUnservedError`, which the queue parks rather
+ * than retries. A served chat that is missing or archived answers no tab, as
+ * main's own store does for a missing one; the send's own checks refuse it.
+ */
 export async function readCommittedPluginSelections(
   target: ChatQueueTarget,
 ): Promise<CommittedPluginSelections | undefined> {
@@ -122,13 +133,13 @@ export async function readCommittedPluginSelections(
     target.projectId,
     target.worktreeId,
     target.chatId,
-    { askOnce: true },
   );
   if (route.kind === 'settings_unserved')
     throw new TaskChatSettingsUnservedError();
   if (route.kind !== 'main') return undefined;
   const { readChatTabsFile } = await import('../lib/chat-tabs-reader');
   const { tabs } = await readChatTabsFile(target.projectId, target.worktreeId);
+  // The route may have moved while main's file was read.
   if (!taskChatSettingsReadByMain(target.projectId, target.worktreeId))
     throw new TaskChatSettingsUnservedError();
   const tab = tabs.find((candidate) => candidate.id === target.chatId);
@@ -140,6 +151,7 @@ export async function readCommittedPluginSelections(
   );
 }
 
+/** A queue error that means the chat's settings are served elsewhere. */
 function isTaskChatSettingsUnserved(error: unknown): boolean {
   return error instanceof TaskChatSettingsUnservedError;
 }
@@ -148,6 +160,7 @@ async function readExistingTabComposerOptions(
   target: ChatQueueTarget,
 ): Promise<Partial<ChatSendMessageRequest>> {
   const { readExistingTabDispatch } = await import('./chat-service');
+  // One gated read answers both the options and the tab (CAN-10147).
   const { tab, options: persistedOptions } = await readExistingTabDispatch(
     target.projectId,
     target.worktreeId,
@@ -201,6 +214,11 @@ async function readExistingTabComposerOptions(
   };
 }
 
+/**
+ * Whether the chat's provider session allows deferred tools: the registered
+ * session's own setting, which a revived session keeps without a turn-settings
+ * overlay, else the overlay's (CAN-8830).
+ */
 export function activeProviderDeferredToolsAllowed(
   target: ChatQueueTarget,
 ): boolean | undefined {
@@ -228,6 +246,7 @@ async function defaultCancel(
 }
 
 function defaultBroadcast(event: ChatQueueUpdatedEvent): void {
+  // Before the window guard: controllers re-read with no window open.
   staleCoworkChatQueue(event.projectId);
   if (typeof BrowserWindow.getAllWindows !== 'function') return;
   for (const window of BrowserWindow.getAllWindows()) {
@@ -314,19 +333,6 @@ function defaultHasPendingProviderContinuation(
   );
 }
 
-function defaultPendingUserDecisionKind(
-  target: ChatQueueTarget,
-): 'question' | 'approval' | undefined {
-  const sessionKey = buildChatSessionKey(
-    target.projectId,
-    target.worktreeId,
-    target.chatId,
-  );
-  if (hasPendingRequestForSession(sessionKey)) return 'question';
-  if (hasPendingApprovalForSession(sessionKey)) return 'approval';
-  return undefined;
-}
-
 function defaultHasPendingUserDecision(target: ChatQueueTarget): boolean {
   const sessionKey = buildChatSessionKey(
     target.projectId,
@@ -355,22 +361,37 @@ async function defaultSettleCancelledTurn(
   await emitHostQueueForcedCancellation(target, turnUserMessageId);
 }
 
-function refuseQueuedSend(): Promise<never> {
-  return Promise.reject(
-    canopyCapabilityUnavailableError(
-      'Queued chat messages run on the background service.',
-    ),
-  );
+/** The production dispatch dependency: host dispatch, refusals as outcomes. */
+export async function dispatchQueuedChatMessage(
+  request: ChatSendMessageRequest,
+  origin: ChatQueueOrigin,
+  fromQueue: boolean,
+  authorization?: AuthorizedChatDispatch,
+  options?: ChatQueueDispatchOptions,
+): Promise<void | ChatDispatchOutcome> {
+  const { dispatchHostQueuedWorktreeChatMessage } =
+    await import('./chat-service');
+  try {
+    await dispatchHostQueuedWorktreeChatMessage(
+      request,
+      origin,
+      fromQueue,
+      authorization,
+      options,
+    );
+  } catch (error) {
+    if (error instanceof ChatDispatchOutcomeError) return error.outcome;
+    throw error;
+  }
 }
 
-function mainQueueRefusal(): StorageWriteRefusedError {
-  return new StorageWriteRefusedError(
-    'chat_storage_v2',
-    'electron_main',
-    'daemon_owned',
-  );
-}
-
+/**
+ * Desktop helpers that previously lived as direct module imports inside
+ * `chat-queue-service.ts` before it moved to `@canopy/core-runtime`.
+ * Provided as defaults whenever a caller passes custom dependencies, without
+ * leaking optional host ports (such as `isCanonicalTurnOpen` or
+ * `steerGenerated`) that isolated tests deliberately omit.
+ */
 const IMPLICIT_DESKTOP_DEPENDENCIES: Partial<ChatQueueServiceDependencies> = {
   pluginSelectionsEqual,
   normalizePluginSelections,
@@ -378,6 +399,7 @@ const IMPLICIT_DESKTOP_DEPENDENCIES: Partial<ChatQueueServiceDependencies> = {
   isDelegationDeliveryActive,
   checkTypedSteerWorkspace: isTypedSteerWorkspace,
   readCommittedPluginSelections,
+  // Error classifiers injected so core-runtime stays Electron-free.
   retiredChatScopeReason,
   isRetiredChatScopeError: (error: unknown) =>
     error instanceof RetiredChatScopeError,
@@ -420,14 +442,18 @@ const IMPLICIT_DESKTOP_DEPENDENCIES: Partial<ChatQueueServiceDependencies> = {
   isAutoModelRoutingApplyError,
   isAutoModelRoutingInProgressError,
   logWarn: logMainProcessWarn,
+  // Observability.
   recordSessionDiagnostic: (record) =>
     getObservabilityService().recordSessionDiagnostic(record as never),
+  // ChatWaitOptions.record uses SessionDiagnosticRecord (desktop), dep type uses
+  // Record<string,unknown> (portable). The parameter types are compatible at runtime.
   startChatWaitOperation: startChatWaitOperation as never,
   isTerminalBackedChatMode: (request) =>
     isTerminalBackedInterfaceMode(request.interfaceMode),
   getCodexTurnEvidence,
   observeCodexTurnTerminal,
   withdrawRetainedTerminalAgentInput,
+  // Lazy-imported to break init cycles.
   releaseWatcherAuthority: (deliveryId) => {
     void import('../app-advisor/watchers')
       .then(({ getAppAdvisorWatcherService }) =>
@@ -466,7 +492,30 @@ const IMPLICIT_DESKTOP_DEPENDENCIES: Partial<ChatQueueServiceDependencies> = {
       canCommit,
     );
   },
-  steerQueued: () => Promise.reject(mainQueueRefusal()),
+  steerQueued: async (
+    request,
+    getQueuedIds,
+    receipt,
+    claim,
+    origin,
+    deliveryType,
+    pairingChecks,
+    messageId,
+    typed,
+  ) => {
+    return (await chatStateService()).inputDelivery.steerQueued(
+      request,
+      getQueuedIds,
+      // receipt always has outcome:'applied' and entityId at this call site
+      receipt as never,
+      claim,
+      origin,
+      deliveryType,
+      pairingChecks,
+      messageId,
+      typed ? typed : undefined,
+    );
+  },
   recoverHostRuntime: async (target) => {
     await (await chatStateService()).recoverHostRuntime(target);
   },
@@ -478,6 +527,7 @@ const IMPLICIT_DESKTOP_DEPENDENCIES: Partial<ChatQueueServiceDependencies> = {
 function persistedAutomationHoldTarget(
   request: ChatSendMessageRequest,
 ): { scheduleId?: string; pipelineId?: string } | undefined {
+  // A native automation send names its schedule (CAN-9910).
   if (request.nativeAutomationScheduleId !== undefined)
     return { scheduleId: request.nativeAutomationScheduleId };
   const sender = request.agentSenderProvenance?.sender;
@@ -488,6 +538,7 @@ function persistedAutomationHoldTarget(
   return { scheduleId, pipelineId };
 }
 
+/** Exported for the chat-state golden (CAN-9910). */
 export function hasPersistedAutomationHoldGuard(
   request: ChatSendMessageRequest,
 ): boolean {
@@ -497,6 +548,11 @@ export function hasPersistedAutomationHoldGuard(
   );
 }
 
+/**
+ * The rollback hold check a recovered queued automation row is delivered
+ * under. A native automation row whose hold scope wasn't kept, such as one an
+ * older build queued, can't be checked, so it is refused (CAN-9910).
+ */
 export async function resolvePersistedAutomationHoldGuard(
   request: ChatSendMessageRequest,
 ): Promise<ChatSendBeforeCommitCheck | undefined> {
@@ -521,36 +577,87 @@ export async function resolvePersistedAutomationHoldGuard(
 
 const DEFAULT_DEPENDENCIES: ChatQueueServiceDependencies = {
   ...IMPLICIT_DESKTOP_DEPENDENCIES,
-  memoryHold: { isHeld: isMemoryHoldActive, subscribe: subscribeMemoryHold },
   hasBeforeCommitGuard: hasPersistedAutomationHoldGuard,
   resolveBeforeCommit: resolvePersistedAutomationHoldGuard,
   checkWatcherIngress: checkWatcherDeliveryIngress,
-  steerGenerated: () => Promise.resolve({ status: 'fallback' }),
+  steerGenerated: async (
+    request,
+    origin,
+    queuedIds,
+    allowSteering,
+    canSteerNow,
+    claimed,
+  ) => {
+    return (await chatStateService()).inputDelivery.steerGenerated(
+      request,
+      queuedIds,
+      origin,
+      allowSteering,
+      canSteerNow,
+      claimed,
+    );
+  },
+  releaseSteerRestoration: async (target, rowId) => {
+    (await chatStateService()).inputDelivery.releaseSteerRestoration(
+      target,
+      rowId,
+    );
+  },
+  retryHeldSteerRestores: async (target) => {
+    await (
+      await chatStateService()
+    ).inputDelivery.retryHeldSteerRestores(target);
+  },
+  // Steering is always on in main's chat host (CAN-10532); core-daemon's
+  // host passes nothing and queues.
+  typedSteeringEnabled: () => true,
+  readSteerBlockedReason: (target) =>
+    getSession(
+      target.projectId,
+      target.worktreeId,
+      target.chatId,
+    )?.getSteeringCapabilities?.().steerBlockedReason,
+  publishSteerBlockedReason: async (target) => {
+    await (await chatStateService()).refreshSteerBlockedReason(target);
+  },
+  steerQueuedGenerated: async (
+    request,
+    origin,
+    queuedIds,
+    canSteerNow,
+    claimed,
+  ) => {
+    return (await chatStateService()).inputDelivery.steerQueuedGenerated(
+      request,
+      queuedIds,
+      origin,
+      canSteerNow,
+      claimed,
+    );
+  },
   readCreditFunding: async (target): Promise<boolean> => {
     const [{ getAiCreditsRoutingContext }, { resolveAiCreditsScopeOwner }] =
       await Promise.all([
         import('../agents/ai-credits-routing'),
         import('../agents/work-owner'),
       ]);
-    const readOwner = (): ReturnType<typeof resolveAiCreditsScopeOwner> =>
-      resolveAiCreditsScopeOwner(
-        { kind: 'work', ...target },
-        { askOnce: true },
-      );
-    const owner = await readOwner();
+    const owner = await resolveAiCreditsScopeOwner({ kind: 'work', ...target });
     if (!owner) return false;
     const context = await getAiCreditsRoutingContext({
       owner,
       forceRefresh: true,
     });
-    const currentOwner = await readOwner();
+    const currentOwner = await resolveAiCreditsScopeOwner({
+      kind: 'work',
+      ...target,
+    });
     return (
       JSON.stringify(owner) === JSON.stringify(currentOwner) &&
       context?.creditsEligibilityKnown === true &&
       context.creditsEligible
     );
   },
-  dispatch: refuseQueuedSend,
+  dispatch: dispatchQueuedChatMessage,
   beginTurnPreparation: beginChatTurnPreparation,
   cancel: defaultCancel,
   settleCancelledTurn: defaultSettleCancelledTurn,
@@ -600,7 +707,6 @@ const DEFAULT_DEPENDENCIES: ChatQueueServiceDependencies = {
     turnSessionReuse.holdsForBackgroundWork(target, decision),
   readPersistedTabOptions: readExistingTabComposerOptions,
   hasPendingUserDecision: defaultHasPendingUserDecision,
-  pendingUserDecisionKind: defaultPendingUserDecisionKind,
   persistRuntime: defaultPersistRuntime,
   hasCommittedMessage: defaultHasCommittedMessage,
   isCanonicalTurnOpen: defaultIsCanonicalTurnOpen,
@@ -610,6 +716,7 @@ const DEFAULT_DEPENDENCIES: ChatQueueServiceDependencies = {
   schedule: defaultSchedule,
 };
 
+/** Desktop-aware ChatQueueService with Electron deps wired by default. */
 export class ChatQueueService extends CoreChatQueueService {
   constructor(dependencies?: ChatQueueServiceDependencies) {
     super(
@@ -621,27 +728,30 @@ export class ChatQueueService extends CoreChatQueueService {
 }
 
 let chatQueueService: ChatQueueService | undefined;
-export function chatQueuesMemoryReading(): MemoryComponentReading {
-  const counts = chatQueueService?.queueCounts();
-  return {
-    bytes: 0,
-    items: counts?.queuedMessages ?? 0,
-    chats: counts?.chats ?? 0,
-  };
-}
 
+/**
+ * CAN-9199 CQ-1: whether Electron main may run its own chat queue. Once the
+ * compiled agent host rows hand chats to core-daemon, the daemon queue is the
+ * only one: main never builds this queue, never subscribes it to session
+ * events and never schedules a drain, so no second queue writer exists.
+ * Compiled rows only, never a runtime opt-in; production stays in process.
+ */
 export function isMainChatQueueAdmitted(): boolean {
   return selectAgentHostRoute() !== 'daemon';
 }
 
 export function getChatQueueService(): ChatQueueService {
   if (!chatQueueService) {
-    if (!isMainChatQueueAdmitted()) throw mainQueueRefusal();
-    const service = new ChatQueueService({
+    if (!isMainChatQueueAdmitted())
+      throw new StorageWriteRefusedError(
+        'chat_storage_v2',
+        'electron_main',
+        'daemon_owned',
+      );
+    chatQueueService = new ChatQueueService({
       ...DEFAULT_DEPENDENCIES,
       ownership: getChatTurnOwnership(),
     });
-    chatQueueService = service;
     subscribeChatSessionActivity(() => {
       chatQueueService?.reconcileSessionActivity();
     });
@@ -658,16 +768,25 @@ export function getChatQueueService(): ChatQueueService {
       chatQueueService?.notifySteeringEligibility(sessionKey);
     });
     registerDesktopAuthPauseBridge({
-      releaseAuthenticationPauseForStop: (target, attemptId) => {
-        if (attemptId === undefined)
-          return chatQueueService?.releaseAuthenticationPauseForStop(target);
-        chatQueueService?.releaseAuthenticationPause(target, attemptId);
-        return attemptId;
-      },
+      releaseAuthenticationPauseForStop: (target) =>
+        chatQueueService?.releaseAuthenticationPauseForStop(target),
       releaseAuthenticationPause: (target, attemptId): void => {
         chatQueueService?.releaseAuthenticationPause(target, attemptId);
       },
     });
   }
   return chatQueueService;
+}
+
+/**
+ * Run a host dispatch that has no queue row under ordinary admission
+ * (contracts §6): its D precedes the first prompt effect, and is released
+ * unless `run` reports that its dispatch started.
+ */
+export function runAdmittedDirectDispatch(
+  target: ChatQueueTarget,
+  userMessageId: string,
+  run: (authorization: AuthorizedChatDispatch | undefined) => Promise<boolean>,
+): Promise<void> {
+  return getChatQueueService().runDirectDispatch(target, userMessageId, run);
 }

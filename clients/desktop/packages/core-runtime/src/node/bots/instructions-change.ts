@@ -12,18 +12,33 @@ import {
   BotInstructionsConflictError,
 } from './bot-home';
 
+/**
+ * Changes to a Bot's instructions asked for in chat (CAN-8696). An edit is
+ * applied to the text as it is when it is saved, through the same revision
+ * check as the Bot settings editor (CAN-7410), so neither side silently
+ * overwrites the other.
+ */
+
 export type BotInstructionsChangeFailure =
+  /** The text to replace or remove isn't in the instructions. */
   | 'text_not_found'
+  /** The text to replace or remove appears more than once. */
   | 'text_ambiguous'
+  /** The result would pass the instructions limit. */
   | 'too_long'
+  /** The instructions changed meanwhile, or can't be edited as one text. */
   | 'changed'
+  /** No saved change with that ID for this Bot and chat. */
   | 'unknown_change'
+  /** The Bot was deleted, or Bots are off. */
   | 'unknown_bot'
+  /** The same tool call already asked for something else. */
   | 'idempotency_conflict';
 
 export class BotInstructionsChangeError extends Error {
   constructor(
     readonly reason: BotInstructionsChangeFailure,
+    /** For too_long: the length the change would have made. */
     readonly length?: number,
   ) {
     super(reason);
@@ -41,6 +56,7 @@ export interface BotInstructionsSaveRequest {
   readonly revision: string;
 }
 
+/** The Bot instructions I/O the settings editor uses. */
 export interface BotInstructionsIo {
   read(botId: BotId): Promise<BotInstructionsLoadResponse>;
   save(botId: BotId, request: BotInstructionsSaveRequest): Promise<string>;
@@ -54,6 +70,7 @@ function onlyIndexOf(content: string, find: string): number {
   return first;
 }
 
+/** The instructions after `edit`; pure. */
 export function applyBotInstructionsEdit(
   content: string,
   edit: BotInstructionsEdit,
@@ -67,11 +84,17 @@ export function applyBotInstructionsEdit(
   const before = content.slice(0, at);
   const after = content.slice(at + edit.find.length);
   if (edit.op === 'replace') return `${before}${edit.replaceWith}${after}`;
+  // A removed line or paragraph leaves no run of blank lines behind it.
   return before === '' || before.endsWith('\n')
     ? `${before}${after.replace(/^(?:[ \t]*\n)+/, '')}`
     : `${before}${after}`;
 }
 
+/**
+ * What a save is about to write, by content digest: kept before the write so
+ * an accept interrupted after it can tell whether its save landed without
+ * re-reading the edit against text that may already hold it.
+ */
 export interface BotInstructionsWritePlan {
   beforeSha256: string;
   afterSha256: string;
@@ -94,6 +117,13 @@ function isConflict(error: unknown): boolean {
   );
 }
 
+/**
+ * Saves `next(current)` against the revision just read. A save that lost a
+ * race with another writer reads again once; a second loss, or a layout the
+ * editor can't save (AGENTS.md and CLAUDE.md differ), is `changed`.
+ * `beforeWrite` re-checks the caller's admission just before each write and
+ * gets the text it is about to replace and write.
+ */
 async function saveAgainstCurrent(
   io: BotInstructionsIo,
   botId: BotId,
@@ -123,6 +153,15 @@ async function saveAgainstCurrent(
   }
 }
 
+/**
+ * Applies `edit` to the Bot's current instructions and saves them.
+ * `beforeWrite` gets the plan of each write just before it, so the caller can
+ * keep it. `interrupted` is the plan an earlier, interrupted attempt kept:
+ * instructions that hold what it wrote are left as they are, instructions
+ * that still hold what it read get the edit, and anything else is `changed`.
+ * The edit is never matched against text that may already hold it, so a
+ * replacement containing the text it replaces is not applied twice.
+ */
 export async function saveBotInstructionsEdit(
   io: BotInstructionsIo,
   botId: BotId,
@@ -151,6 +190,10 @@ export async function saveBotInstructionsEdit(
   ).catch(refuseForGood);
 }
 
+/**
+ * Saves a new Bot's starting instructions (CAN-9969), left alone when they
+ * are there already.
+ */
 export async function saveNewBotInstructions(
   io: BotInstructionsIo,
   botId: BotId,
@@ -164,6 +207,10 @@ export async function saveNewBotInstructions(
   ).catch(refuseForGood);
 }
 
+/**
+ * CAN-9969: a Bot that is gone, or files the app can't edit, is a definite
+ * refusal. Trying again can't get past it, so a card must not wait on it.
+ */
 function refuseForGood(error: unknown): never {
   if (error instanceof UnsupportedInstructionLayoutError)
     throw new BotInstructionsChangeError('changed');
@@ -177,6 +224,10 @@ function refuseForGood(error: unknown): never {
   throw error;
 }
 
+/**
+ * Puts back the instructions a change replaced (CAN-9953), only while they
+ * still hold exactly what it saved; already restored ones are left alone.
+ */
 export async function restoreBotInstructions(
   io: BotInstructionsIo,
   botId: BotId,
@@ -195,6 +246,7 @@ export async function restoreBotInstructions(
   );
 }
 
+/** The calling chat, from the trusted host. */
 export interface BotInstructionsChat {
   projectId: string;
   worktreeId: string;
@@ -202,6 +254,7 @@ export interface BotInstructionsChat {
 }
 
 export interface BotInstructionsChatChanges {
+  /** Saves a change the person asked for; returns its ID for undo. */
   save(input: {
     chat: BotInstructionsChat;
     botId: BotId;
@@ -209,6 +262,10 @@ export interface BotInstructionsChatChanges {
     requestKey?: string;
     beforeWrite: () => void | Promise<void>;
   }): Promise<{ changeId: string }>;
+  /**
+   * Restores the instructions from before a change this chat saved, only
+   * while they still hold exactly what that change saved.
+   */
   undo(input: {
     chat: BotInstructionsChat;
     botId: BotId;
@@ -218,7 +275,9 @@ export interface BotInstructionsChatChanges {
   }): Promise<void>;
 }
 
+/** Undoable changes kept per process; an older one can't be undone. */
 const MAX_CHANGES = 50;
+/** Tool calls remembered so a retried call doesn't apply its edit twice. */
 const MAX_REQUESTS = 200;
 
 interface ChangeRecord {
@@ -247,8 +306,10 @@ function remember<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
   }
 }
 
+/** Tool calls already run, by chat and call: their fingerprint and outcome. */
 type RequestMemo<T> = Map<string, { fingerprint: string; result: Promise<T> }>;
 
+/** A retried tool call gets its first call's outcome, never a second write. */
 function once<T>(
   memo: RequestMemo<T>,
   chat: BotInstructionsChat,
@@ -268,10 +329,19 @@ function once<T>(
   return result;
 }
 
+/**
+ * Direct instructions changes and their undo (CAN-8696). Held in process
+ * memory: undo is for the conversation at hand, and after a restart a
+ * change is undone in Bot settings. Each tool call applies at most once.
+ */
 export function createBotInstructionsChatChanges(dependencies: {
   io: BotInstructionsIo;
+  /** Whether the Bot is live and visible now; checked before each write. */
   isBotLive: (botId: BotId) => Promise<boolean>;
+  newChangeId?: () => string;
 }): BotInstructionsChatChanges {
+  const newChangeId = dependencies.newChangeId ?? newBotInstructionsChangeId;
+  /** A deleted Bot's home is never written again (it would be recreated). */
   const admitted =
     (botId: BotId, beforeWrite: () => void | Promise<void>) =>
     async (): Promise<void> => {
@@ -295,7 +365,7 @@ export function createBotInstructionsChatChanges(dependencies: {
           edit,
           { beforeWrite: admitted(botId, beforeWrite) },
         );
-        const changeId = `bot_instructions_change_${randomUUID()}`;
+        const changeId = newChangeId();
         remember(
           changes,
           changeId,
@@ -323,6 +393,7 @@ export function createBotInstructionsChatChanges(dependencies: {
           dependencies.io,
           botId,
           (current) => {
+            // Anything else changed them since: undo would lose that edit.
             if (current.content !== record.after)
               throw new BotInstructionsChangeError('changed');
             return record.before;
@@ -333,4 +404,8 @@ export function createBotInstructionsChatChanges(dependencies: {
       });
     },
   };
+}
+
+export function newBotInstructionsChangeId(): string {
+  return `bot_instructions_change_${randomUUID()}`;
 }

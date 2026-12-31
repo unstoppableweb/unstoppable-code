@@ -19,6 +19,13 @@ import {
   type StoredOrganizationLossRecord,
 } from './organization-loss';
 
+/**
+ * The whole Cloud account entry as one custody record (CAN-6997): identity,
+ * organizations, enforced settings, billing, personal-gateway and loss-handoff
+ * state travel together with the credential, as the Electron store encrypts
+ * them together. Unknown fields are preserved, so a newer writer's additions
+ * survive a daemon refresh. The record is never projected to a client.
+ */
 export { cloudModelPolicySnapshotUnavailable } from '@canopy/protocol/canopy-server/org-enforced-parsing';
 
 export type CloudAccountEntryJson = Readonly<Record<string, unknown>>;
@@ -27,12 +34,14 @@ export type CloudAccountAuthMode = 'oauth' | 'api_key' | 'guest';
 export type CloudAccountCredentialSource = 'oauth_desktop' | 'manual' | 'guest';
 
 export interface CloudAccountRecord {
+  /** The entry exactly as stored, deep-cloned and frozen. */
   readonly entry: CloudAccountEntryJson;
   readonly apiKey: string;
   readonly authMode: CloudAccountAuthMode;
   readonly credentialSource: CloudAccountCredentialSource;
   readonly serverApiKeyId: string | null;
   readonly accountId: string | null;
+  /** The pending organization-loss handoff for this account, if any. */
   readonly organizationAccessLossState: OrganizationLossState<StoredOrganizationLossRecord> | null;
   readonly personalOrganizationId: string | null;
   readonly organizationIds: readonly string[];
@@ -60,6 +69,7 @@ function trimmed(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
+/** Same defaults as the Electron normalizer: unknown sources read as manual. */
 function credentialSourceOf(value: unknown): CloudAccountCredentialSource {
   return value === 'oauth_desktop' || value === 'guest' ? value : 'manual';
 }
@@ -72,6 +82,11 @@ function authModeOf(
   return value === 'oauth' || value === 'guest' ? value : 'api_key';
 }
 
+/**
+ * The account id custody fences on, or null. The app drops an account it
+ * cannot normalize, and its identity then falls back to the credential; use
+ * the same rule so both fences agree.
+ */
 export function cloudAccountIdOf(account: unknown): string | null {
   return isRecord(account) &&
     typeof account.id === 'string' &&
@@ -84,6 +99,11 @@ export function cloudAccountIdOf(account: unknown): string | null {
     : null;
 }
 
+/**
+ * Validates and indexes an entry. Null for anything that is not a usable
+ * entry: missing credential or timestamps, non-JSON values or an oversized
+ * record. The returned entry is a frozen JSON clone, never the input.
+ */
 export function readCloudAccountRecord(
   value: unknown,
 ): CloudAccountRecord | null {
@@ -134,6 +154,8 @@ export function readCloudAccountRecord(
     enforcedSettings: enforcement.settings,
     modelPolicyEnforcementUnavailable:
       entry.modelPolicyEnforcementUnavailable === true ||
+      // Older clients preserve only this broad structural-degradation marker
+      // after tolerant normalization; it cannot prove model policy absent.
       entry.telemetryEnforcementUnavailable === true ||
       cloudModelPolicySnapshotUnavailable(entry.enforcedSettings),
     modelGatewayEnforcementUnavailable:
@@ -145,41 +167,22 @@ export function readCloudAccountRecord(
   });
 }
 
-export const CLOUD_ACCOUNT_DAEMON_ISSUER = {
-  field: 'issuedBy',
-  value: 'core-daemon',
-} as const;
-
-export function withoutCloudAccountDaemonIssuer(
-  entry: CloudAccountEntryJson,
-): CloudAccountEntryJson {
-  const { field } = CLOUD_ACCOUNT_DAEMON_ISSUER;
-  if (!(field in entry)) return entry;
-  return Object.fromEntries(
-    Object.entries(entry).filter(([name]) => name !== field),
-  );
-}
-
-export function isDaemonIssuedCloudAccount(
-  record: CloudAccountRecord,
-): boolean {
-  return (
-    record.credentialSource === 'oauth_desktop' &&
-    record.entry[CLOUD_ACCOUNT_DAEMON_ISSUER.field] ===
-      CLOUD_ACCOUNT_DAEMON_ISSUER.value
-  );
-}
-
 export function isGuestCloudAccount(record: CloudAccountRecord): boolean {
   return record.credentialSource === 'guest' || record.authMode === 'guest';
 }
 
+/** Whether the record can be probed: a non-empty credential. */
 export function hasCloudAccountCredential(
   record: CloudAccountRecord | null,
 ): record is CloudAccountRecord {
   return record !== null && record.apiKey.trim().length > 0;
 }
 
+/**
+ * Same rule as the Electron store's `hasCanopyCloudIdentityChanged`: the server
+ * account id is the stable identity; without one on both sides the credential
+ * decides, so an ambiguous replacement fails closed.
+ */
 export function hasCloudAccountIdentityChanged(
   previous: CloudAccountRecord | null,
   next: CloudAccountRecord,
@@ -190,27 +193,12 @@ export function hasCloudAccountIdentityChanged(
   return previous.apiKey !== next.apiKey;
 }
 
-export function swapsCloudAccount(
-  held: CloudAccountRecord | null,
-  apiKey: string,
-  account: unknown,
-): boolean {
-  if (!hasCloudAccountCredential(held) || isGuestCloudAccount(held))
-    return false;
-  const next = cloudAccountIdOf(account);
-  if (held.accountId && next) return held.accountId !== next;
-  return held.apiKey.trim() !== apiKey.trim();
-}
-
-export function swapsUnidentifiedCloudAccount(
-  held: CloudAccountRecord | null,
-  apiKey: string | null,
-): boolean {
-  return (
-    held?.accountId === null && swapsCloudAccount(held, apiKey ?? '', undefined)
-  );
-}
-
+/**
+ * The non-secret identity a brokered route is bound to, as the app's AI
+ * Credits routing context derives it: account id, then server key id, then a
+ * digest of the credential. A legacy entry without an account id therefore
+ * never lets a replacement key for an unknown account inherit the route.
+ */
 export function cloudAccountRouteIdentity(record: CloudAccountRecord): string {
   return (
     record.accountId ??
@@ -219,6 +207,7 @@ export function cloudAccountRouteIdentity(record: CloudAccountRecord): string {
   );
 }
 
+/** Same fence as the Electron store's `matchesExpectedAccountTransition`. */
 export function matchesCloudAccountTransition(
   current: CloudAccountRecord | null,
   expected: CloudAccountRecord | null,
@@ -234,6 +223,11 @@ export function matchesCloudAccountTransition(
   );
 }
 
+/**
+ * Whether two entries differ in anything other than their save time and loss
+ * handoff. Conservative: key-order differences read as a change and only cost
+ * an extra notification.
+ */
 export function cloudAccountDiffersBeyondUpdatedAt(
   next: CloudAccountRecord,
   previous: CloudAccountRecord | null,
@@ -246,4 +240,25 @@ export function cloudAccountDiffersBeyondUpdatedAt(
       organizationAccessLossState: undefined,
     });
   return comparable(next) !== comparable(previous);
+}
+
+/** Redacted identity for diagnostics: never the credential. */
+export function cloudAccountDiagnosticIdentity(
+  record: CloudAccountRecord | null,
+): {
+  readonly signedIn: boolean;
+  readonly kind: 'guest' | 'oauth' | 'apiKey' | 'none';
+  readonly accountId: string | null;
+} {
+  if (!hasCloudAccountCredential(record))
+    return { signedIn: false, kind: 'none', accountId: null };
+  return {
+    signedIn: true,
+    kind: isGuestCloudAccount(record)
+      ? 'guest'
+      : record.authMode === 'oauth'
+        ? 'oauth'
+        : 'apiKey',
+    accountId: record.accountId,
+  };
 }

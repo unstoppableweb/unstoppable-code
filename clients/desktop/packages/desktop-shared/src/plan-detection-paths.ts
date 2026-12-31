@@ -8,6 +8,7 @@ const TOOL_PATH_KEYS = [
   'notebookPath',
 ] as const;
 
+/** Token must contain a "/" and end in a filename (optionally extensioned). */
 const PATH_TOKEN = /[\w./-]*\/[\w.-]+\.[\w]+|[\w./-]*\/[\w.-]+/g;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -21,6 +22,11 @@ function cleanToken(raw: string): string {
     .trim();
 }
 
+/**
+ * Extract candidate file path strings from a chat turn's blocks. Pure; the
+ * caller matches these against plan-detection rules. Conservative on free text
+ * (requires a "/" and a filename tail) — the rule match is the real filter.
+ */
 export function extractCandidatePaths(blocks: PersistedChatBlock[]): string[] {
   const out = new Set<string>();
   for (const block of blocks) {

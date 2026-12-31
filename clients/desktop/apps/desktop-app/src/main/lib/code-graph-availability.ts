@@ -95,6 +95,9 @@ export function getCodeGraphGenerationTimeoutMs(): number {
 
 export function reconcileCodeGraphAvailability(): Promise<void> {
   const reconciliation = reconciliationQueue.then(async () => {
+    // Defer these heavy lifecycle modules and break their intentional cycle
+    // back to this availability cache; Electron main resolves the local chunks
+    // through the normal packaged main bundle path.
     const [{ reconcileCodeGraphBuildAvailability }, scheduler, baseManager] =
       await Promise.all([
         import('../code-graph/build-runner'),
@@ -108,6 +111,8 @@ export function reconcileCodeGraphAvailability(): Promise<void> {
     await Promise.all([
       scheduler.reconcileCodeGraphSchedulerAvailability(),
       baseManager.reconcileCodeGraphBaseMaintenance(),
+      // The daemon never sees the preference, so its builds stop here
+      // (CAN-5840).
       codeGraphRoute.cancelUnavailableDaemonCodeGraphBuilds(
         isCodeGraphAvailableForWorkspace,
       ),
@@ -115,4 +120,12 @@ export function reconcileCodeGraphAvailability(): Promise<void> {
   });
   reconciliationQueue = reconciliation.catch(() => undefined);
   return reconciliation;
+}
+
+export function resetCodeGraphAvailabilityForTests(): void {
+  currentPreferences = {
+    ...DEFAULT_CODE_GRAPH_PREFERENCES,
+    selectedWorkspaceIds: [],
+  };
+  reconciliationQueue = Promise.resolve();
 }

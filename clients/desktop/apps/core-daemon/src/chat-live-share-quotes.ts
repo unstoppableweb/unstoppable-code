@@ -9,8 +9,27 @@ import {
   parseLiveShareQuoteMarker,
 } from '@canopy/protocol/untrusted-quote';
 
+/*
+ * Attach to prompt on core-daemon's send route (CAN-10119, CAN-10172, D26).
+ * The owner's sent text leads with a marker naming only a comment id. The
+ * daemon checks that comment in this chat's own `live_share_comments` store
+ * before `core.chat.message.send` writes anything, and `core.chat.turn.launch`
+ * reads it again by id for the turn's handoff, wrapped as attributed,
+ * untrusted data. No client supplies quote text: the send params are strict
+ * and carry no hidden context. Only a standard send from the proven desktop
+ * peer reaches either, and Electron main routes only a person's own composer
+ * send there (agent, hook, automation and Remote Control sends stay in
+ * process, where main resolves no marker for them).
+ *
+ * Room mode (CAN-10563): an `@agent` send also names the room messages it
+ * attached, one `room_message` marker each. Every one is checked at send
+ * and resolved at launch the same way, within the attach budget.
+ */
+
+/** This daemon's live share comments, quoted by id. */
 export type DaemonLiveShareQuotes = LiveShareQuotes;
 
+/** How long a send or a launch waits on the comment store. */
 export const LIVE_SHARE_QUOTE_TIMEOUT_MS = 5_000;
 
 interface QuoteTarget {
@@ -38,6 +57,7 @@ function quoteIn(
     },
     commentId,
   );
+  // A store that answers after the timeout won must not reject unhandled.
   quoted.catch(() => undefined);
   return Promise.race([
     quoted,
@@ -51,6 +71,11 @@ function quoteIn(
   ]).finally(() => clearTimeout(timer));
 }
 
+/**
+ * At send: a marked text is admitted only when its comment is in this
+ * chat's own store. Without a store composed the send is refused, never
+ * admitted without its quote.
+ */
 export async function assertSendLiveShareQuote(
   quotes: DaemonLiveShareQuotes | undefined,
   target: QuoteTarget,
@@ -90,6 +115,11 @@ export async function assertSendLiveShareQuote(
   }
 }
 
+/**
+ * At launch: the attached message for the turn's handoff, or null without
+ * one. A comment deleted since the send, or one the store can't return in
+ * time, reads as a notice that it isn't available, never as the owner's text.
+ */
 export async function resolveLaunchLiveShareQuote(
   quotes: DaemonLiveShareQuotes | undefined,
   target: QuoteTarget,

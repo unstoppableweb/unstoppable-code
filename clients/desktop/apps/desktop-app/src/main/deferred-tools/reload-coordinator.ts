@@ -1,11 +1,9 @@
-import { randomUUID } from 'node:crypto';
 import type {
   CoreDeferredToolReloads,
   DeferredToolReloadEvent,
   DeferredToolReloadScope,
 } from '@canopy/core-runtime/node/agent/deferred-tools';
 import {
-  isPipelineEditorChatScope,
   isTerminalDeferredToolsReloadLifecycle,
   type AgentProviderType,
   type AssistantMode,
@@ -25,20 +23,9 @@ import {
   pluginEntryId,
   skillEntryId,
 } from '@canopy/protocol/canopy-core';
-import {
-  getSessionExecutionHarness,
-  setTurnLifecycleHostRestartLookup,
-} from '@canopy/core-runtime/node/agent/session';
+import { setTurnLifecycleHostRestartLookup } from '@canopy/core-runtime/node/agent/session';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
-import {
-  runningMainHostedTurn,
-  type MainHostedTurn,
-} from '../canopy-runtime/daemon-chat-provider-event-route';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import {
-  canReloadMainHostedTools,
-  takesMoreMainHostedTools,
-} from './main-hosted-reload-tab';
 import type { DesktopDeferredToolReloadPayload } from './reload-host';
 
 export interface DeferredToolsResumeRequest {
@@ -64,16 +51,7 @@ type DesktopReloads = CoreDeferredToolReloads<DesktopDeferredToolReloadPayload>;
 
 let reloads: DesktopReloads | null = null;
 let unsubscribeReloads: (() => void) | null = null;
-export interface ReloadTurn {
-  readonly userMessageId: string;
-  readonly settleRun: () => void;
-  readonly endOrigin?: () => void;
-}
-
-const resumeHandlers = new Map<
-  string,
-  { handler: DeferredToolsResumeHandler; turn?: ReloadTurn }
->();
+const resumeHandlers = new Map<string, DeferredToolsResumeHandler>();
 const listeners = new Set<Listener>();
 
 function scopeKey(scope: DeferredToolsReloadScopeKey): string {
@@ -119,10 +97,7 @@ function toDesktopEvent(
 function publish(
   event: DeferredToolReloadEvent<DesktopDeferredToolReloadPayload>,
 ): void {
-  notify(toDesktopEvent(event));
-}
-
-function notify(desktopEvent: DeferredToolsReloadEvent): void {
+  const desktopEvent = toDesktopEvent(event);
   for (const listener of Array.from(listeners)) {
     try {
       listener(desktopEvent);
@@ -132,6 +107,7 @@ function notify(desktopEvent: DeferredToolsReloadEvent): void {
   }
 }
 
+/** Installed by the desktop runtime (CAN-4127) and cleared at shutdown. */
 export function setDeferredToolReloads(next: DesktopReloads | null): void {
   unsubscribeReloads?.();
   unsubscribeReloads = null;
@@ -139,10 +115,11 @@ export function setDeferredToolReloads(next: DesktopReloads | null): void {
   if (next) unsubscribeReloads = next.subscribe(publish);
 }
 
+/** For the reload host: the resume handler a turn registered for this chat. */
 export function getRegisteredResumeHandler(
   scope: DeferredToolsReloadScopeKey,
 ): DeferredToolsResumeHandler | undefined {
-  return resumeHandlers.get(scopeKey(scope))?.handler;
+  return resumeHandlers.get(scopeKey(scope));
 }
 
 function rejectedAck(
@@ -158,6 +135,7 @@ function rejectedAck(
   };
 }
 
+/** Begin and finish are read-only compatibility: they report and never drive. */
 function readOnlyAck(request: {
   scope: DeferredToolsReloadScopeKey;
   toolCallId: string;
@@ -199,154 +177,6 @@ function readOnlyAck(request: {
   );
 }
 
-export const ARCHIVE_RELOAD_REASON =
-  'Deferred-tools reload was cancelled because the chat was archived.';
-function reloadStartsNewThread({
-  scope: { projectId, worktreeId, chatId },
-  providerType,
-}: Pick<ReloadRequest, 'scope' | 'providerType'>): boolean {
-  if (!isPipelineEditorChatScope(projectId, worktreeId)) return false;
-  return (
-    (getSessionExecutionHarness(projectId, worktreeId, chatId) ??
-      providerType) !== 'claude'
-  );
-}
-
-const callKey = (
-  scope: DeferredToolsReloadScopeKey,
-  toolCallId: string,
-): string => JSON.stringify([scopeKey(scope), toolCallId]);
-
-const loadingTurns = new Map<string, MainHostedTurn>();
-const savedCalls = new WeakMap<MainHostedTurn, Set<string>>();
-
-export async function withLoadingTurn<T>(
-  scope: DeferredToolsReloadScopeKey,
-  toolCallId: string | undefined,
-  run: () => Promise<T>,
-): Promise<{ readonly result: T; readonly savedForNextMessage: boolean }> {
-  const turn = runningMainHostedTurn(scope);
-  if (toolCallId === undefined || !turn)
-    return { result: await run(), savedForNextMessage: false };
-  const key = callKey(scope, toolCallId);
-  loadingTurns.set(key, turn);
-  try {
-    const result = await run();
-    return {
-      result,
-      savedForNextMessage: savedCalls.get(turn)?.has(toolCallId) === true,
-    };
-  } finally {
-    if (loadingTurns.get(key) === turn) loadingTurns.delete(key);
-  }
-}
-
-interface ReloadRequest {
-  scope: DeferredToolsReloadScopeKey;
-  toolCallId: string;
-  providerType?: AgentProviderType;
-  assistantMode?: AssistantMode;
-  interfaceMode?: ChatInterfaceMode;
-  additions: DeferredToolsReloadAdditions;
-  enabledResources: DeferredResourceSummary[];
-}
-
-type ReloadAdmission =
-  | { accepted: true; requestId: string }
-  | { accepted: false; reason: 'reload_in_progress' | 'unavailable' };
-
-const savingForNextMessage = new Set<string>();
-
-async function saveForNextMessage(
-  input: ReloadRequest,
-  turn: MainHostedTurn,
-): Promise<ReloadAdmission> {
-  const { scope, toolCallId, additions, enabledResources } = input;
-  const key = scopeKey(scope);
-  if (savingForNextMessage.has(key))
-    return { accepted: false, reason: 'reload_in_progress' };
-  savingForNextMessage.add(key);
-  try {
-    const { saveToolsForNextMessage } = await import('./reload-host');
-    if (!(await saveToolsForNextMessage(scope, turn, input)))
-      return { accepted: false, reason: 'unavailable' };
-  } catch (error) {
-    logMainProcessWarn(
-      '[deferred-tools] tools were not saved for the next message',
-      error,
-    );
-    return { accepted: false, reason: 'unavailable' };
-  } finally {
-    savingForNextMessage.delete(key);
-  }
-  savedCalls.set(
-    turn,
-    (savedCalls.get(turn) ?? new Set<string>()).add(toolCallId),
-  );
-  const requestId = randomUUID();
-  for (const state of ['resuming', 'completed'] as const)
-    notify({
-      scope,
-      requestId,
-      toolCallId,
-      lifecycle: { kind: 'state', state },
-      enabledResources: [...enabledResources],
-      ...(state === 'resuming' && { additions }),
-    });
-  return { accepted: true, requestId };
-}
-
-async function requestReload(
-  current: DesktopReloads,
-  input: ReloadRequest,
-  originatingTurn: ReloadTurn | undefined,
-  hostedTurn?: MainHostedTurn,
-): Promise<ReloadAdmission> {
-  const admission = await current.request({
-    originatingUserMessageId: originatingTurn?.userMessageId,
-    scope: toCore(input.scope),
-    toolCallId: input.toolCallId,
-    payload: {
-      turn: originatingTurn,
-      providerType: input.providerType,
-      assistantMode: input.assistantMode,
-      interfaceMode: input.interfaceMode,
-      additions: input.additions,
-      enabledResources: input.enabledResources,
-      ...(hostedTurn && { hostedTurn }),
-    },
-    origin: {
-      kind: 'system',
-      sourceId: `deferred-tools:${input.providerType ?? 'unknown'}`,
-    },
-    owner: { kind: 'system', id: LOCAL_DESKTOP_AUTHORITY_ID },
-    enabledEntryIds: [
-      ...input.additions.skillRefs.map(skillEntryId),
-      ...input.additions.pluginRefs.map(pluginEntryId),
-      ...input.additions.mcpServerRefs.map(mcpServerEntryId),
-    ],
-  });
-  return admission.accepted
-    ? { accepted: true, requestId: admission.requestId }
-    : { accepted: false, reason: admission.reason };
-}
-
-async function requestNewThread(
-  current: DesktopReloads,
-  input: ReloadRequest,
-  originatingTurn: ReloadTurn | undefined,
-): Promise<ReloadAdmission> {
-  const { scope, toolCallId } = input;
-  const turn = loadingTurns.get(callKey(scope, toolCallId));
-  const runs = (): boolean => runningMainHostedTurn(scope) === turn;
-  if (!turn || !runs() || !(await takesMoreMainHostedTools(scope)) || !runs())
-    return { accepted: false, reason: 'unavailable' };
-  const admission = await requestReload(current, input, originatingTurn, turn);
-  return admission.accepted || admission.reason === 'reload_in_progress'
-    ? admission
-    : saveForNextMessage(input, turn);
-}
-
 export const deferredToolsReloadCoordinator = {
   subscribe(listener: Listener): () => void {
     listeners.add(listener);
@@ -358,13 +188,11 @@ export const deferredToolsReloadCoordinator = {
   registerResumeHandler(
     scope: DeferredToolsReloadScopeKey,
     handler: DeferredToolsResumeHandler,
-    turn?: ReloadTurn,
   ): () => void {
     const key = scopeKey(scope);
-    const registration = { handler, turn };
-    resumeHandlers.set(key, registration);
+    resumeHandlers.set(key, handler);
     return (): void => {
-      if (resumeHandlers.get(key) === registration) resumeHandlers.delete(key);
+      if (resumeHandlers.get(key) === handler) resumeHandlers.delete(key);
     };
   },
 
@@ -372,25 +200,53 @@ export const deferredToolsReloadCoordinator = {
     resumeHandlers.delete(scopeKey(scope));
   },
 
-  async request(input: ReloadRequest): Promise<ReloadAdmission> {
+  async request(input: {
+    scope: DeferredToolsReloadScopeKey;
+    toolCallId: string;
+    providerType?: AgentProviderType;
+    assistantMode?: AssistantMode;
+    interfaceMode?: ChatInterfaceMode;
+    additions: DeferredToolsReloadAdditions;
+    enabledResources: DeferredResourceSummary[];
+  }): Promise<
+    | { accepted: true; requestId: string }
+    | { accepted: false; reason: 'reload_in_progress' | 'unavailable' }
+  > {
     if (!reloads) return { accepted: false, reason: 'unavailable' };
-    if (runningMainHostedTurn(input.scope)?.isWake)
-      return { accepted: false, reason: 'unavailable' };
-    const turn = resumeHandlers.get(scopeKey(input.scope))?.turn;
-    if (reloadStartsNewThread(input))
-      return requestNewThread(reloads, input, turn);
-    if (
-      runningMainHostedTurn(input.scope) &&
-      !(await canReloadMainHostedTools(input.scope))
-    )
-      return { accepted: false, reason: 'unavailable' };
-    return requestReload(reloads, input, turn);
+    const admission = await reloads.request({
+      scope: toCore(input.scope),
+      toolCallId: input.toolCallId,
+      payload: {
+        providerType: input.providerType,
+        assistantMode: input.assistantMode,
+        interfaceMode: input.interfaceMode,
+        additions: input.additions,
+        enabledResources: input.enabledResources,
+      },
+      origin: {
+        kind: 'system',
+        sourceId: `deferred-tools:${input.providerType ?? 'unknown'}`,
+      },
+      owner: { kind: 'system', id: LOCAL_DESKTOP_AUTHORITY_ID },
+      enabledEntryIds: [
+        ...input.additions.skillRefs.map(skillEntryId),
+        ...input.additions.pluginRefs.map(pluginEntryId),
+        ...input.additions.mcpServerRefs.map(mcpServerEntryId),
+      ],
+    });
+    return admission.accepted
+      ? { accepted: true, requestId: admission.requestId }
+      : { accepted: false, reason: admission.reason };
   },
 
   hasActiveReload(scope: DeferredToolsReloadScopeKey): boolean {
     return (reloads?.active(toCore(scope)) ?? null) !== null;
   },
 
+  /**
+   * Call `onSettled` once when the scope's active reload ends, however it
+   * ends. Returns false, registering nothing, when no reload is active.
+   */
   whenActiveReloadSettles(
     scope: DeferredToolsReloadScopeKey,
     onSettled: () => void,
@@ -398,32 +254,15 @@ export const deferredToolsReloadCoordinator = {
     return reloads?.whenSettled(toCore(scope), onSettled) ?? false;
   },
 
-  shouldSuppressProviderTerminal(
-    scope: DeferredToolsReloadScopeKey,
-    terminal?: {
-      userMessageId: string;
-      deliver: () => void | Promise<void>;
-      current?: () => boolean;
-    },
-  ): boolean {
-    const active = reloads?.active(toCore(scope));
-    if (!active || active.state === 'resuming') return false;
-    if (
-      terminal &&
-      active.payload.turn &&
-      active.payload.turn.userMessageId !== terminal.userMessageId
-    )
-      return false;
-    if (terminal && active.payload.providerType === 'claude')
-      reloads?.retainSuppressedTerminal(
-        active.scope,
-        terminal.userMessageId,
-        terminal.deliver,
-        terminal.current,
-      );
-    return true;
+  shouldSuppressProviderTerminal(scope: DeferredToolsReloadScopeKey): boolean {
+    const active = reloads?.active(toCore(scope)) ?? null;
+    return active !== null && active.state !== 'resuming';
   },
 
+  /**
+   * Whether the reload is restarting the scope's provider session. A turn
+   * that session ends there was ended by the reload, not cancelled.
+   */
   isRestartingSession(scope: DeferredToolsReloadScopeKey): boolean {
     const state = reloads?.active(toCore(scope))?.state;
     return (
@@ -433,42 +272,11 @@ export const deferredToolsReloadCoordinator = {
     );
   },
 
-  captureCancellation(
-    scope: DeferredToolsReloadScopeKey,
-    reason: string,
-  ): () => void {
-    const owner = reloads;
-    const target = toCore(scope);
-    const id = owner?.active(target)?.requestId;
-    const key = scopeKey(scope);
-    const handler = resumeHandlers.get(key);
-    return () => {
-      const active = owner === reloads ? owner?.active(target) : undefined;
-      if (id && active?.requestId === id) {
-        const { turn } = active.payload;
-        turn?.endOrigin?.();
-        turn?.settleRun();
-        owner?.cancel(target, reason, { removed: true });
-      }
-      if (handler && resumeHandlers.get(key) === handler)
-        resumeHandlers.delete(key);
-    };
-  },
-
   cancelActiveReload(
     scope: DeferredToolsReloadScopeKey,
     reason = 'Deferred-tools reload was cancelled.',
   ): boolean {
     return reloads?.cancel(toCore(scope), reason) ?? false;
-  },
-
-  removeChat(scope: DeferredToolsReloadScopeKey): void {
-    const core = toCore(scope);
-    const turn = reloads?.active(core)?.payload.turn;
-    turn?.endOrigin?.();
-    turn?.settleRun();
-    reloads?.cancel(core, 'Chat removed.', { removed: true });
-    resumeHandlers.delete(scopeKey(scope));
   },
 
   cancelPendingToolResult(
@@ -481,6 +289,7 @@ export const deferredToolsReloadCoordinator = {
     );
   },
 
+  /** The provider accepted the Load result for this tool call. True once; the caller may then stop its own turn. */
   markToolResultDelivered(
     scope: DeferredToolsReloadScopeKey,
     toolCallId: string,
@@ -488,6 +297,7 @@ export const deferredToolsReloadCoordinator = {
     return reloads?.acknowledge({ scope: toCore(scope), toolCallId }) ?? false;
   },
 
+  /** OpenCode: the persisted ACP result carries the reload's request id. True once; only for an OpenCode reload in result_pending. */
   markOpenCodeResultDelivered(
     scope: DeferredToolsReloadScopeKey,
     requestId: string,
@@ -504,6 +314,7 @@ export const deferredToolsReloadCoordinator = {
     return reloads.acknowledge({ scope: coreScope, requestId });
   },
 
+  /** MCP proxy providers: acknowledge, then wait at most timeoutMs for the reload to reach resuming or settle. */
   markToolResultDeliveredAndWaitForResume(
     scope: DeferredToolsReloadScopeKey,
     toolCallId: string,
@@ -535,6 +346,10 @@ export const deferredToolsReloadCoordinator = {
     });
   },
 
+  /**
+   * The read-only begin/finish answer for a reload named only by its ids,
+   * as core-daemon's `core.agent.deferredTools.reload.{begin,finish}` ask.
+   */
   status(request: {
     scope: DeferredToolsReloadScopeKey;
     toolCallId: string;

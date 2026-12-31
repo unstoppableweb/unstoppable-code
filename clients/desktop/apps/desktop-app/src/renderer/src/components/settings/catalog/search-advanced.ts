@@ -1,6 +1,11 @@
 import { labsListed } from './search-facts';
 import type { DesktopSettingsSearchEntry } from './types';
 
+/**
+ * Search entries for the advanced, labs tabs. Rows on the Diagnostics page
+ * scroll to their own controls: the Advanced tab opens Diagnostics for them
+ * (`advanced/diagnostics-targets.ts`).
+ */
 export const ADVANCED_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   {
     id: 'advanced-max-turns',
@@ -28,27 +33,27 @@ export const ADVANCED_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     label: 'Pause new work when memory is low',
     tabId: 'advanced',
     keywords:
-      'Limits memory pressure hold pause new work queued messages scheduled runs wait heap',
-    scrollTo: 'settings-memory-hold-enabled',
+      'Limits memory pressure guard block new work critical warning threshold',
+    scrollTo: 'settings-memory-pressure-guard-enabled',
   },
   {
     id: 'advanced-memory-warning-threshold',
     label: 'Warn at',
     tabId: 'advanced',
-    keywords: 'System resource monitor memory pressure warning threshold GiB',
+    keywords: 'Limits memory pressure warning threshold GiB high memory',
     scrollTo: 'settings-memory-pressure-warning-gib',
   },
   {
     id: 'advanced-memory-critical-threshold',
-    label: 'High at',
+    label: 'Pause at',
     tabId: 'advanced',
     keywords:
-      'System resource monitor memory pressure critical threshold GiB high memory Codex',
+      'Limits memory pressure critical threshold GiB high memory block new work',
     scrollTo: 'settings-memory-pressure-critical-gib',
   },
   {
     id: 'advanced-memory-bypass-idle-timeout',
-    label: 'Close idle Codex servers early when memory is high',
+    label: 'Close idle Codex servers early at the pause point',
     tabId: 'advanced',
     keywords:
       'Limits memory pressure bypass app server idle timeout critical Codex',
@@ -183,14 +188,6 @@ export const ADVANCED_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     keywords: 'Experiments usage charts analytics',
     scrollTo: 'labs-experiment-toggle-statistics-page',
     shown: labsListed('statistics-page'),
-  },
-  {
-    id: 'labs-prompt-stash',
-    label: 'Prompt stash',
-    tabId: 'labs',
-    keywords: 'Experiments draft stash park restore composer',
-    scrollTo: 'labs-experiment-toggle-prompt-stash',
-    shown: labsListed('prompt-stash'),
   },
   {
     id: 'labs-audit-trail',

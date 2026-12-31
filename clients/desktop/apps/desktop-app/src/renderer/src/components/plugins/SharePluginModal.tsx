@@ -42,6 +42,10 @@ const pluginLinks = createShareLinkResolver(
   'plugin',
 );
 
+/**
+ * Whether a share the server returned already has the requested audience. A
+ * response without a scope is a personal share, as the catalog path reads it.
+ */
 function hasRequestedOwner(
   detail: SharedPluginDetail,
   owner: ReturnType<typeof shareOwnerFields>,
@@ -59,14 +63,25 @@ function hasRequestedOwner(
 
 interface SharePluginModalProps {
   pluginRef: ShareablePluginRef;
+  /**
+   * Every key an earlier share of this plugin may carry, `pluginRef`'s
+   * included (CAN-10032): an older share named it by its own name, and a
+   * re-share updates that one rather than making a second.
+   */
   refKeys?: readonly string[];
   name: string;
   description?: string | null;
   onClose: () => void;
+  /**
+   * Called after a share actually succeeded, before the dialog closes.
+   * Closing, a failed share and removing the public link never call it.
+   */
   onShared?: (detail: SharedPluginDetail) => void;
+  /** Document the dialog opens in; a popped-out chat passes its own. */
   ownerDocument?: Document;
 }
 
+/** Plugin-reference binding around the common three-audience share dialog. */
 export function SharePluginModal({
   pluginRef,
   refKeys,
@@ -111,6 +126,7 @@ export function SharePluginModal({
         }
         return result.data;
       },
+      // A reference review has no package selection to commit.
       hasContent: () => false,
     }),
     [pluginRef],
@@ -225,6 +241,8 @@ export function SharePluginModal({
             })
           : await window.plugins.createShared(request);
         if (!result.success || !result.data) {
+          // Keep the structured cause so the dialog explains it and offers
+          // the right recovery; older handlers send only the string.
           const failure = classifyShareFailure(result);
           if (failure) throw new ShareFailureError(failure);
           throw new Error(result.error ?? 'The plugin could not be shared.');
@@ -232,7 +250,11 @@ export function SharePluginModal({
         let detail = result.data;
         let revokedReusedLink = false;
         if (!remoteDetail) {
+          // The server returns this creator's existing share for the same
+          // plugin, even from a lane this dialog did not list, without applying
+          // the requested audience. Apply it, as the catalog share path does.
           input.assertAllowed?.();
+          // A new share already owned as requested needs no reconciliation.
           if (
             (!hasRequestedOwner(detail, owner) || detail.publicShare) &&
             (policy.context !== undefined || !policy.ready) &&
@@ -241,6 +263,8 @@ export function SharePluginModal({
               policy.personalOrganizationId,
             )
           ) {
+            // The create endpoint can return a share omitted by the list.
+            // Adopt its ownership before any revoke, move, or publication.
             setRemoteDetail(detail);
             const link = await linkFromDetail(detail);
             input.assertAllowed?.();
@@ -399,6 +423,8 @@ export function SharePluginModal({
     [remoteDetail, pluginRef],
   );
 
+  // `pendingDetail` is written only by a successful share, so the dialog's
+  // completion can report it without mistaking a close or a link removal.
   const handleCompleted = useCallback((): void => {
     const detail = pendingDetail.current;
     if (detail) onShared?.(detail);

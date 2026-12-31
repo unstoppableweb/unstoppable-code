@@ -1,28 +1,19 @@
+/**
+ * Golden: `window.canopyClientTransport`, the preload transport the desktop
+ * CanopyClient runs over. It must reach exactly the portable adapter's
+ * channels through the preload IPC router, never arbitrary IPC; strip the
+ * Electron event from pushes; unsubscribe cleanly; and serve `chat:event`
+ * from the page's one decoding listener so the output reset stays local.
+ */
 import { IPC_CHANNELS, type ChatEvent } from '@canopy/desktop-shared/types';
 import {
   REMOTE_IPC_CHANNELS,
   deriveRemoteIpcChannels,
 } from '@canopy/protocol/remote-control/channels';
-import { registerDaemonChatDraftCopilotRouteSuite } from '../../main/canopy-runtime/__tests__/daemon-chat-draft-copilot-route-suite';
-import { registerDaemonChatUpdatesRouteSuite } from '../../main/canopy-runtime/__tests__/daemon-chat-updates-route-suite';
-import { registerEmptiedTaskWindowSuite } from '../../main/canopy-runtime/__tests__/emptied-task-window-suite';
-import { registerFileTabWindowSuite } from '../../main/canopy-runtime/__tests__/file-tab-window-suite';
-import { registerPlanPerSourceWindowSuite } from '../../main/canopy-runtime/__tests__/plan-per-source-window-suite';
-import { registerScheduledSendTimeWindowSuite } from '../../main/canopy-runtime/__tests__/scheduled-send-time-window-suite';
-import { registerClientChannelCallersSuite } from '../../renderer/src/stores/__tests__/client-channel-callers-suite';
-import { registerCanonicalTabPushSuite } from '../../renderer/src/stores/chat/__tests__/canonical-tab-push-suite';
-import { registerFailedModePickSuite } from '../../renderer/src/stores/chat/__tests__/failed-mode-pick-suite';
-import { registerWorkflowEditorNewChatSuite } from '../../renderer/src/stores/chat/__tests__/workflow-editor-new-chat-suite';
-import { registerTerminalInputOrderGolden } from '../../main/terminal/__tests__/terminal-input-order-suite';
-import { registerTerminalPaneInputGolden } from '../../main/terminal/__tests__/terminal-pane-input-suite';
 import {
   createCanopyClientTransport,
   type CanopyClientTransportIpc,
 } from '../api/canopy-client-transport-api';
-
-jest.mock('../../main/services/files-service', () => ({
-  listFileTreeRoots: jest.fn(),
-}));
 
 type Listener = (event: unknown, ...payload: unknown[]) => void;
 
@@ -161,16 +152,3 @@ describe('preload canopyClientTransport (golden)', () => {
     expect(subscribers.size).toBe(0);
   });
 });
-
-registerDaemonChatUpdatesRouteSuite();
-registerDaemonChatDraftCopilotRouteSuite();
-registerScheduledSendTimeWindowSuite();
-registerFileTabWindowSuite();
-registerEmptiedTaskWindowSuite();
-registerPlanPerSourceWindowSuite();
-registerCanonicalTabPushSuite();
-registerFailedModePickSuite();
-registerWorkflowEditorNewChatSuite();
-registerClientChannelCallersSuite();
-registerTerminalInputOrderGolden();
-registerTerminalPaneInputGolden();

@@ -40,14 +40,38 @@ function isBrowserAction(
   return action.type.startsWith('browser.');
 }
 
+/**
+ * Bridge mounted in the main renderer. Handles only renderer-tool
+ * variants whose answers are sourced from the main window:
+ *  - `get_current_ui_state`: returns the latest envelope.
+ *  - `dispatch_action`: routes through {@link dispatchAppAction}.
+ *
+ * `ask_user_question` requests must reach the App Advisor renderer's
+ * bridge (the question card mounts there). If one arrives here it is
+ * treated as a soft routing error: respond with `surface_unavailable`
+ * (retryable: true) so the main-process tool runtime can retry against
+ * the correct surface once the App Advisor renderer is ready.
+ */
 export function AppAdvisorMainRuntimeBridge(): JSX.Element | null {
   return <RuntimeBridge surface="main" />;
 }
 
+/**
+ * Bridge mounted in the standalone App Advisor renderer. In addition to
+ * questions, it owns file and browser actions scoped to the Work Entry that
+ * originated the running turn. Explicit target-workspace actions continue to
+ * use the main renderer.
+ */
 export function AppAdvisorWindowRuntimeBridge(): JSX.Element | null {
   return <RuntimeBridge surface="app-advisor" />;
 }
 
+/**
+ * Backwards-compatible export so legacy mount points can keep importing
+ * `AppAdvisorRuntimeBridge` while the split rolls out. Defaults to the
+ * main-surface bridge — the main window is the only place the old name
+ * was mounted.
+ */
 export const AppAdvisorRuntimeBridge = AppAdvisorMainRuntimeBridge;
 
 function RuntimeBridge({
@@ -58,6 +82,8 @@ function RuntimeBridge({
   const responseCacheRef = useRef<Map<string, AppAdvisorRendererToolResponse>>(
     new Map(),
   );
+  // Response cache, controllers and early cancellations are all keyed by
+  // `getRendererToolRequestScopeKey`: request IDs are unique only per chat.
   const requestControllersRef = useRef<Map<string, AbortController>>(new Map());
   const inFlightRef = useRef<
     Map<string, Promise<AppAdvisorRendererToolResponse>>
@@ -83,6 +109,9 @@ function RuntimeBridge({
           } else {
             cancelledRequestKeysRef.current.add(requestKey);
           }
+          // Ask-user request IDs are minted per question by main
+          // (`randomUUID()`), never from a provider or JSON-RPC ID, so the
+          // question store's bare-ID keys cannot collide across chats.
           useAppAdvisorStore.getState().dismissQuestion(requestId);
         },
       ) ?? ((): undefined => undefined);
@@ -98,6 +127,8 @@ function RuntimeBridge({
       closeDisposers.forEach((dispose) => dispose());
       closeDisposers.clear();
     };
+    // `handleRequest` captures only refs/stable module functions; listing it
+    // in deps would force a re-subscription on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -116,6 +147,8 @@ function RuntimeBridge({
       await window.api.appAdvisor.completeToolRequest(cached);
       return;
     }
+    // A retry main sends after a timeout joins the run still in progress, so
+    // an action is never run twice for one request id.
     const inFlight = inFlightRef.current.get(cacheKey);
     if (inFlight) {
       await window.api.appAdvisor.completeToolRequest(await inFlight);
@@ -184,6 +217,7 @@ function RuntimeBridge({
       const inEditor =
         activePage === 'workflows-library' && target?.kind === 'pipeline';
       const binding = inEditor ? mountedWorkflowAssistantBinding(target) : null;
+      // Re-read mounted controls before handing their transient ids to an agent.
       useCurrentUiStateStore.getState().recomputeEnvelope();
       return {
         requestId: request.requestId,
@@ -208,9 +242,11 @@ function RuntimeBridge({
       if (
         request.interfaceToolCall === true &&
         !APP_ADVISOR_PRESENTATION_ACTION_TYPES.has(request.action.type) &&
+        // CAN-5999 D3: main hands these over only when their core guard fails.
         !APP_ADVISOR_GUARDED_PRESENTATION_ACTION_TYPES.has(
           request.action.type,
         ) &&
+        // CAN-6008 B1: main hands these to their mounted Settings surface.
         !APP_ADVISOR_SURFACE_REQUEST_ACTION_TYPES.has(request.action.type) &&
         !(
           request.action.type === 'worktree-chat.open_tab' &&
@@ -257,6 +293,7 @@ function RuntimeBridge({
             `The originating ${ORCHESTRATOR_LABEL} Work Entry is unavailable.`,
           );
         }
+        // The browser belongs to the calling Bot's Work Entry (BOTS-09).
         const advisorBrowserAction: AppAdvisorBrowserAction = {
           ...request.action,
           projectId:
@@ -284,11 +321,9 @@ function RuntimeBridge({
             }
           : {}),
         ...(request.hostSend ? { hostSend: request.hostSend } : {}),
+        // CAN-10162 C1c: main's set for a send this call makes, as it came.
         ...(request.botModeOrigins
           ? { botModeOrigins: request.botModeOrigins }
-          : {}),
-        ...(request.presentation === 'background'
-          ? { presentation: 'background' as const }
           : {}),
         ...(request.originChatTabId && request.originWorktreeId
           ? {
@@ -436,6 +471,7 @@ function RuntimeBridge({
           : {}),
       };
     }
+    // Exhaustiveness: unreachable for the current union shape.
     const _exhaustive: never = request;
     void _exhaustive;
     throw new Error('Unsupported App Advisor renderer-tool request');
@@ -459,6 +495,16 @@ function RuntimeBridge({
   }
 }
 
+/**
+ * Best-effort envelope used in error / surface_unavailable responses.
+ *
+ * Main surface: the local `useCurrentUiStateStore` IS the canonical
+ * envelope, so read it directly to avoid a self-IPC round trip.
+ *
+ * App Advisor surface: the App Advisor renderer does not own the main
+ * UI state, so request it through IPC; fall back to the local (empty)
+ * envelope only when the IPC rejects.
+ */
 async function getBestEffortEnvelope(
   surface: 'main' | 'app-advisor',
 ): Promise<AppAdvisorUiStateEnvelope> {

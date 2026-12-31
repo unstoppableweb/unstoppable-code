@@ -1,4 +1,16 @@
+// Owned daemon root for startup rollback (Darwin and Linux).
+//
+// The root is spawned with posix_spawn as a new session and process-group
+// leader. Its exit is observed with waitid(WNOWAIT), which leaves it
+// unreaped, so its PID, and with it the group ID, cannot be reused until this
+// addon reaps it. Group signals are sent only through a validated, owned,
+// unreaped handle. Errors carry fixed text: no paths, arguments, or input.
+//
+// A launcher-channel spawn (Darwin and Linux) also hands the child one end of a
+// socketpair as fd 3. The parent end stays in the record and never reaches JS
+// as a descriptor.
 #if defined(__linux__)
+// POSIX_SPAWN_SETSID and posix_spawn_file_actions_addclosefrom_np.
 #define _GNU_SOURCE
 #elif !defined(__APPLE__)
 #error "core-owned-child supports Darwin and Linux only"
@@ -26,9 +38,7 @@
 #include <bsm/libbsm.h>
 #include <libproc.h>
 #include <mach/mach.h>
-#include <sys/proc.h>
 #include <sys/socket.h>
-#include <sys/sysctl.h>
 #include <sys/ucred.h>
 #include <sys/un.h>
 #else
@@ -37,11 +47,10 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
+// UAPI constants may be newer than the build host headers. The kernel must
+// implement these options and pidfs; channel setup refuses otherwise.
 #ifndef SO_PASSPIDFD
 #define SO_PASSPIDFD 76
-#endif
-#ifndef SO_PEERPIDFD
-#define SO_PEERPIDFD 77
 #endif
 #ifndef SCM_PIDFD
 #define SCM_PIDFD 4
@@ -59,7 +68,6 @@
 #define DEADLINE_MS 2000
 #define CHANNEL_FD 3
 #define MAX_CHANNEL_BYTES (64 * 1024)
-#define MAX_READ_GROUPS 256
 
 typedef enum { OWNED, COMMITTED } handle_state;
 
@@ -68,7 +76,9 @@ typedef struct record {
   pid_t pid;
   handle_state state;
   bool delivered;
+  // Parent end of the launcher channel, or -1.
   int channel;
+  // Darwin only: the root's spawn-time pidversion; an exec changes it.
   int pidversion;
 #ifdef __linux__
   int pidfd;
@@ -79,10 +89,12 @@ typedef struct record {
   bool launcher_end;
   bool channel_eof;
 #endif
+  // Bytes read from the channel: peer evidence waits for the peer's frame.
   uint64_t received;
   struct record *next;
 } record;
 
+// One list per load: a handle from another load or env is unrelated.
 typedef struct {
   record *head;
 #ifdef __linux__
@@ -90,8 +102,11 @@ typedef struct {
 #endif
 } instance;
 
+// Process-wide, so a serial never resolves in a load that did not issue it.
 static uint64_t next_serial = 0;
 
+// The wrapped JS object names its issuing load and serial; records live in
+// that load's instance.
 typedef struct {
   const instance *owner;
   uint64_t serial;
@@ -122,6 +137,8 @@ static void sleep_ms(long ms) {
   }
 }
 
+// Leaves the root waitable. ROOT_LOST means it is no longer this process's
+// unreaped child (reaped elsewhere), so its PID must never be signaled.
 static root_state inspect_root(pid_t pid, siginfo_t *info) {
   siginfo_t local;
   siginfo_t *out = info ? info : &local;
@@ -133,7 +150,13 @@ static root_state inspect_root(pid_t pid, siginfo_t *info) {
   }
 }
 
+// Members of the root's group other than the root. -1 when the bounded
+// enumeration fails or may be truncated. Callers hold the root unreaped, so a
+// valid listing always contains the root: one without it (including an empty
+// one) is a failure, never an empty group.
 #ifdef __APPLE__
+// Zombies included. proc_listpids returns bytes; proc_listpgrppids returns a
+// PID count, so it is not used.
 static int group_members(pid_t pid) {
   pid_t pids[GROUP_CAPACITY];
   errno = 0;
@@ -154,30 +177,29 @@ static int group_members(pid_t pid) {
 #else
 typedef enum { PROC_FAILED = -1, PROC_OTHER, PROC_EXITED, PROC_LIVE } proc_kind;
 
-static ssize_t read_stat(const char *entry, char *text, size_t capacity) {
-  char file[64];
+// Classifies /proc/<entry>/stat against `group`. PROC_OTHER covers another
+// group and a process already gone; PROC_EXITED a zombie whose last thread is
+// gone (a zombie leader still counts its live threads).
+static proc_kind classify(const char *entry, pid_t group) {
+  char file[64], text[512];
   if (snprintf(file, sizeof file, "/proc/%s/stat", entry) >= (int)sizeof file)
-    return -1;
+    return PROC_FAILED;
   int fd;
   do {
     fd = open(file, O_RDONLY | O_CLOEXEC);
   } while (fd < 0 && errno == EINTR);
-  if (fd < 0) return errno == ENOENT || errno == ESRCH ? 0 : -1;
+  if (fd < 0) return errno == ENOENT || errno == ESRCH ? PROC_OTHER : PROC_FAILED;
   ssize_t size;
   do {
-    size = read(fd, text, capacity - 1);
+    size = read(fd, text, sizeof text - 1);
   } while (size < 0 && errno == EINTR);
   int failure = errno;
   close(fd);
-  if (size < 0) return failure == ESRCH ? 0 : -1;
+  if (size < 0) return failure == ESRCH ? PROC_OTHER : PROC_FAILED;
+  if (size == 0) return PROC_OTHER;
   text[size] = '\0';
-  return size;
-}
-
-static proc_kind classify(const char *entry, pid_t group) {
-  char text[512];
-  ssize_t size = read_stat(entry, text, sizeof text);
-  if (size <= 0) return size < 0 ? PROC_FAILED : PROC_OTHER;
+  // The command name may contain ')' and spaces. After the last ')' come
+  // state, ppid and pgrp; num_threads is the 18th field, after 14 skipped.
   const char *rest = strrchr(text, ')');
   char state;
   int parent, pgrp;
@@ -199,6 +221,10 @@ static bool numeric(const char *name) {
   return true;
 }
 
+// A bounded scan of /proc. Exited members are not counted: they hold nothing
+// and cannot fork, and they may never be reaped (a container's PID 1, or a
+// CLI running as PID 1, need not reap orphans). The scan is not a snapshot,
+// so callers trust an empty result only after a group signal.
 static int group_members(pid_t pid) {
   DIR *proc = opendir("/proc");
   if (!proc) return -1;
@@ -231,10 +257,17 @@ static int group_members(pid_t pid) {
 }
 #endif
 
+// SIGKILL to the root's group. Darwin answers EPERM, not ESRCH, while a member
+// is exiting or once only the exited root remains; Linux signals the zombie
+// root and answers 0. Callers confirm the stop by enumeration and reaping, so
+// a lasting EPERM runs into their deadline.
 static bool signal_group(pid_t pid) {
   return kill(-pid, SIGKILL) == 0 || errno == ESRCH || errno == EPERM;
 }
 
+// Members left before an uncommitted exited root is reaped. Linux signals the
+// group first: once it is signaled no member can fork, so the scan that
+// follows misses none.
 static int settled_members(pid_t pid) {
 #ifdef __linux__
   if (!signal_group(pid)) return -1;
@@ -276,12 +309,17 @@ static void unlink_record(instance *inst, record *target) {
     }
 }
 
+// Synchronous rollback for paths that cannot wait on the event loop: host
+// exit, env teardown, and a failed handle construction. Returns true once root and group are gone
+// and the root is reaped.
 static bool rollback_blocking(pid_t pid) {
   int64_t deadline = now_ms() + DEADLINE_MS;
   for (;;) {
+    // The unreaped root reserves the group ID; never signal without it.
     root_state root = inspect_root(pid, NULL);
     if (root == ROOT_LOST) return false;
     if (root == ROOT_EXITED && settled_members(pid) == 0) return reap(pid);
+    // Repeated: a member forked after the previous signal is caught next.
     if (!signal_group(pid)) return false;
     if (now_ms() >= deadline) return false;
     sleep_ms(10);
@@ -294,6 +332,8 @@ static void report_teardown_failure(void) {
   (void)ignored;
 }
 
+// Env teardown: an uncommitted handle is a startup that never committed, so
+// its group is rolled back; committed daemons are left running.
 static void env_cleanup(void *data) {
   instance *inst = data;
   record *item = inst->head;
@@ -313,6 +353,9 @@ static void finalize_token(napi_env env, void *data, void *hint) {
   free(data);
 }
 
+// Resolves a handle issued by this load's spawn and not yet released. The
+// instance arrives as callback data: env instance data is shared by every
+// addon in the env, so it cannot identify this load.
 static record *resolve_handle(napi_env env, instance *inst, napi_value value) {
   napi_valuetype type;
   bool tagged = false;
@@ -371,6 +414,8 @@ static napi_value make_state(napi_env env, const char *state) {
   return out;
 }
 
+// Copies a JS string without embedded NULs. Returns NULL with no exception
+// pending; the caller throws one fixed error.
 static char *copy_string(napi_env env, napi_value value) {
   napi_valuetype type;
   size_t size = 0;
@@ -416,6 +461,11 @@ static char **copy_vector(napi_env env, napi_value value, size_t minimum) {
   return items;
 }
 
+// channel_fd, when >= 0, is above fd 3 (raise_fd), so no stdio action
+// replaces it before its dup2; stdin's dup2 runs first in case it is fd 3.
+// A channel root starts suspended until its pidversion is read. Only fds 0-2
+// (and the channel's fd 3) reach the child: Darwin closes the rest with
+// CLOEXEC_DEFAULT, Linux with a closefrom action after the dup2 actions.
 static int prepare_spawn(posix_spawnattr_t *attrs,
                          posix_spawn_file_actions_t *actions, int stdin_fd,
                          int channel_fd, int stderr_fd) {
@@ -438,6 +488,7 @@ static int prepare_spawn(posix_spawnattr_t *attrs,
                 ? posix_spawn_file_actions_adddup2(actions, stdin_fd, 0)
                 : posix_spawn_file_actions_addopen(actions, 0, "/dev/null",
                                                    O_RDONLY, 0));
+  // dup2 clears CLOEXEC on fd 3 only; the daemon sets it again at startup.
   failed = failed ||
            (channel_fd >= 0 &&
             posix_spawn_file_actions_adddup2(actions, channel_fd, CHANNEL_FD));
@@ -455,6 +506,8 @@ static int prepare_spawn(posix_spawnattr_t *attrs,
   return failed;
 }
 
+// Bounded private handoff. A failure leaves the child to fail its own
+// bounded read; the handle is still returned because the child exists.
 static void write_all(int fd, const char *data, size_t size) {
   int64_t deadline = now_ms() + DEADLINE_MS;
   size_t written = 0;
@@ -478,6 +531,9 @@ static void write_stdin(int fd, const char *data, size_t size) {
   write_all(fd, data, size);
 }
 #else
+// Linux has no per-descriptor SIGPIPE opt-out: a write to a pipe the child
+// closed raises SIGPIPE on this thread, whose disposition the host owns. It
+// stays blocked for the write, and one raised by the write is consumed.
 static void write_stdin(int fd, const char *data, size_t size) {
   sigset_t pipe_signal, pending, previous;
   sigemptyset(&pipe_signal);
@@ -516,6 +572,7 @@ static bool open_pipe(int fds[2]) {
   return ok;
 }
 
+// Moves a CLOEXEC descriptor above CHANNEL_FD.
 static bool raise_fd(int *fd) {
   if (*fd > CHANNEL_FD) return true;
   int moved = fcntl(*fd, F_DUPFD_CLOEXEC, CHANNEL_FD + 1);
@@ -525,11 +582,15 @@ static bool raise_fd(int *fd) {
   return true;
 }
 
+// A capture failure is optional: the caller falls back to /dev/null.
 static bool open_stderr_capture(int fds[2]) {
 #ifdef __linux__
   if (pipe2(fds, O_CLOEXEC) != 0) return false;
   bool ok = true;
 #else
+  // Darwin has no pipe2; open_pipe marks its ends the same way. A spawn on
+  // another thread between pipe() and fcntl() can inherit the write end and
+  // delay EOF; the host's 500 ms post-exit drain deadline bounds that.
   if (pipe(fds) != 0) return false;
   bool ok = fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 &&
             fcntl(fds[1], F_SETFD, FD_CLOEXEC) == 0;
@@ -543,6 +604,8 @@ static bool open_stderr_capture(int fds[2]) {
   return true;
 }
 
+// fds[0] stays with the parent, nonblocking; fds[1] becomes the child's fd 3.
+// Both ends are CLOEXEC, so no other spawn in this process inherits either.
 static bool open_channel(int fds[2]) {
 #ifdef __linux__
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0) return false;
@@ -572,6 +635,8 @@ static bool open_channel(int fds[2]) {
 #ifdef __linux__
 static bool linux_probe_channel(void);
 
+// Cache success per load: the fork/reap probe is not part of each channel poll.
+// Ordinary spawn needs none of these facilities.
 static bool require_linux_channel(napi_env env, instance *inst) {
   if (!inst->linux_channel_ready) inst->linux_channel_ready = linux_probe_channel();
   if (!inst->linux_channel_ready)
@@ -582,6 +647,7 @@ static bool require_linux_channel(napi_env env, instance *inst) {
 #endif
 
 #ifdef __APPLE__
+// The audit token of a live task names its pid and pidversion.
 static bool task_pidversion(pid_t pid, int *version) {
   mach_port_t name = MACH_PORT_NULL;
   if (task_name_for_pid(mach_task_self(), pid, &name) != KERN_SUCCESS)
@@ -597,6 +663,7 @@ static bool task_pidversion(pid_t pid, int *version) {
 }
 #endif
 
+// A record whose handle cannot be delivered: roll the child back here.
 static napi_value fail_undelivered(napi_env env, instance *inst,
                                    record *item) {
 #ifdef __linux__
@@ -615,6 +682,8 @@ static napi_value fail_undelivered(napi_env env, instance *inst,
   return NULL;
 }
 
+// Wraps a fresh record; on failure the child is rolled back here, since no
+// handle can be returned for it.
 static napi_value make_handle(napi_env env, instance *inst, record *item,
                               int stderr_fd) {
   napi_value handle, result;
@@ -691,6 +760,8 @@ static napi_value spawn_record(napi_env env, napi_callback_info info,
 #endif
   bool started = false;
   if (item && (!input || open_pipe(fds)) && (!channel || open_channel(pair))) {
+    // Diagnostics must not consume descriptors needed for the handoff. A
+    // capture failure leaves both ends absent and fd 2 mapped to /dev/null.
     if (capture_stderr) open_stderr_capture(stderr_pipe);
     posix_spawnattr_t attrs;
     posix_spawn_file_actions_t actions;
@@ -703,18 +774,24 @@ static napi_value spawn_record(napi_env env, napi_callback_info info,
       }
       posix_spawnattr_destroy(&attrs);
     }
+    // The child end lives only in the child.
     if (pair[1] >= 0) close(pair[1]);
     if (stderr_pipe[1] >= 0) {
       close(stderr_pipe[1]);
       stderr_pipe[1] = -1;
     }
     if (fds[0] >= 0) close(fds[0]);
+    // A channel root is read while still suspended, so even an immediate
+    // exec changes its pidversion; peer evidence must match this one. It is
+    // resumed before stdin is written and before any rollback, because
+    // waitid(WEXITED) reports a stopped root as if it had exited.
     started = spawn_error == 0;
     if (started && channel) {
 #ifdef __APPLE__
       bool captured = task_pidversion(pid, &version);
       started = kill(pid, SIGCONT) == 0 && captured;
 #else
+      // The unreaped child reserves the numeric PID while pidfd_open runs.
       pidfd = syscall(SYS_pidfd_open, pid, 0);
       struct stat identity;
       started = linux_pidfs(pidfd, &identity);
@@ -736,6 +813,7 @@ static napi_value spawn_record(napi_env env, napi_callback_info info,
     if (pair[0] >= 0) close(pair[0]);
     if (stderr_pipe[0] >= 0) close(stderr_pipe[0]);
     free(item);
+    // macOS too: an Endpoint Security exec denial surfaces only as EPERM.
     if (valid && spawn_error > 0) {
       napi_value message, error, number;
       napi_create_string_utf8(env, "Owned child could not be started.",
@@ -773,14 +851,18 @@ static napi_value spawn_record(napi_env env, napi_callback_info info,
   return make_handle(env, inst, item, stderr_pipe[0]);
 }
 
+// spawn(executable, argv, envPairs, stdin | null) -> { handle, pid }
 static napi_value spawn_child(napi_env env, napi_callback_info info) {
   return spawn_record(env, info, false);
 }
 
+// spawnChannel(executable, argv, envPairs, stdin | null) -> { handle, pid }
+// As spawn, plus the launcher channel on the child's fd 3.
 static napi_value spawn_channel(napi_env env, napi_callback_info info) {
   return spawn_record(env, info, true);
 }
 
+// observe(handle) -> { state: 'running' | 'lost' } | { state: 'exited', code, signal }
 static napi_value observe(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
@@ -820,6 +902,7 @@ static bool require_waitable(napi_env env, record *item, root_state *state) {
   return false;
 }
 
+// stopGroup(handle): SIGKILL to the owned group of an unreaped root.
 static napi_value stop_group(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
@@ -833,6 +916,7 @@ static napi_value stop_group(napi_env env, napi_callback_info info) {
   return make_bool(env, true);
 }
 
+// members(handle) -> live group members other than the root.
 static napi_value members(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
@@ -847,6 +931,9 @@ static napi_value members(napi_env env, napi_callback_info info) {
   return make_int(env, count);
 }
 
+// release(handle) -> true once reaped; false while the root runs or, for an
+// uncommitted handle, while its group has members. Only a stop releases an
+// uncommitted handle, so Linux may signal its group here.
 static napi_value release(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
@@ -870,6 +957,8 @@ static napi_value release(napi_env env, napi_callback_info info) {
   return make_bool(env, true);
 }
 
+// commit(handle): drops kill authority; the root stays reapable. An exited
+// root is refused: its surviving group must be rolled back, not disowned.
 static napi_value commit(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
@@ -884,6 +973,8 @@ static napi_value commit(napi_env env, napi_callback_info info) {
   return make_bool(env, true);
 }
 
+// rollbackSync(handle) -> true once the group is gone and the root reaped.
+// Blocks up to the deadline; for host exit, where no timer can run.
 static napi_value rollback_sync(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
@@ -893,6 +984,7 @@ static napi_value rollback_sync(napi_env env, napi_callback_info info) {
   return make_bool(env, true);
 }
 
+// Only failed handle constructions: never touches another caller's delivered child.
 static napi_value rollback_undelivered(napi_env env, napi_callback_info info) {
   size_t argc = 0;
   void *data = NULL;
@@ -911,6 +1003,7 @@ static napi_value rollback_undelivered(napi_env env, napi_callback_info info) {
   return make_bool(env, complete);
 }
 
+// Resolves (handle, ...) for a channel call; `extra` arguments follow.
 static record *channel_args(napi_env env, napi_callback_info info,
                             napi_value *extra, size_t count) {
   size_t argc = 3;
@@ -940,6 +1033,9 @@ static void channel_failed(napi_env env, record *item) {
 }
 
 #ifdef __linux__
+// pidfs (Linux 6.9+) gives every process instance a stable inode shared by
+// independently opened pidfds, including SCM_PIDFD. Anonymous pidfd inodes on
+// older kernels cannot prove equality, so the channel has no fallback there.
 static bool linux_pidfs(int fd, struct stat *identity) {
   struct statfs fs;
   return fd >= 0 && fstatfs(fd, &fs) == 0 && fs.f_type == PID_FS_MAGIC &&
@@ -952,6 +1048,7 @@ static bool linux_sender(record *item, int sender) {
          expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino;
 }
 
+// pidfd is instance/liveness custody, not an exec generation or code identity.
 static bool linux_live(record *item) {
   struct pollfd fd = {item->pidfd, POLLIN, 0};
   int result;
@@ -959,6 +1056,9 @@ static bool linux_live(record *item) {
   return item->pidfd >= 0 && result == 0;
 }
 
+// SO_PEERCRED on a socketpair identifies its creator, not its writers. Every
+// returned byte instead passes recvmsg's SCM_CREDENTIALS check. Linux splits
+// stream receives at credential boundaries, even when payloads coalesce.
 static ssize_t linux_receive(record *item, void *bytes, size_t size) {
   union {
     struct cmsghdr align;
@@ -982,6 +1082,7 @@ static ssize_t linux_receive(record *item, void *bytes, size_t size) {
       break;
     }
     if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+      // Even refused ancillary messages transfer descriptors: close all of them.
       size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
       int *fds = (int *)CMSG_DATA(c);
       for (size_t i = 0; i < count; i++) close(fds[i]);
@@ -999,6 +1100,12 @@ static ssize_t linux_receive(record *item, void *bytes, size_t size) {
       struct ucred cred;
       memcpy(&cred, CMSG_DATA(c), sizeof cred);
       credentials++;
+      // Linux translates values into the receiver's PID/user namespaces.
+      // Defaults are sender tgid and real uid/gid; explicit creds may use its
+      // own pid and real/effective/saved ids. CAP_SYS_ADMIN in the active PID
+      // namespace's owning user ns / CAP_SETUID or CAP_SETGID in the sender's
+      // user ns permit overrides; SCM_PIDFD follows that credential pid.
+      // Such capable impersonation is outside L1, not prevented by pidfd.
       valid = valid && cred.pid == item->pid && cred.uid == item->uid &&
               cred.gid == item->gid;
     } else {
@@ -1012,11 +1119,14 @@ static ssize_t linux_receive(record *item, void *bytes, size_t size) {
   return n;
 }
 
+// SCM_PIDFD must survive reaping, not just exit (upstream Linux 6.17+).
+// Hold the expected pidfd before waitpid releases the numeric PID reservation.
 static bool linux_probe_channel(void) {
   int pair[2] = {-1, -1};
   if (!open_channel(pair)) return false;
   pid_t child = fork();
   if (child == 0) {
+    // Only async-signal-safe calls after fork in the multithreaded Node host.
     close(pair[0]);
     ssize_t n;
     do { n = write(pair[1], "!", 1); } while (n < 0 && errno == EINTR);
@@ -1059,6 +1169,8 @@ static napi_value channel_peer(napi_env env, napi_callback_info info) {
 }
 
 
+// L2 pins the observed ELF inode, not a pathname later reopened for hashing.
+// procfs and pidfd are bracketed to bind /proc observations to L1's instance.
 typedef struct linux_image {
   int proc;
   int executable;
@@ -1100,6 +1212,7 @@ static ssize_t linux_read_at(int directory, const char *name, char *out, size_t 
 static bool linux_process_stat(int proc, pid_t *parent, char start[32]) {
   char bytes[8192];
   if (linux_read_at(proc, "stat", bytes, sizeof bytes) <= 0) return false;
+  // comm may contain spaces and ')'; fields start after its final ')'.
   char *end = strrchr(bytes, ')');
   if (!end || end[1] != ' ') return false;
   char *save = NULL, *part = strtok_r(end + 2, " ", &save);
@@ -1129,6 +1242,8 @@ static bool linux_file_same(const struct stat *a, const struct stat *b) {
     a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
 
+// Detect disconnects even when no reader has observed EOF yet. Do not consume
+// queued bytes here: L1 still owns sender attribution and final-byte draining.
 static bool linux_image_channel_live(record *item) {
   if (item->channel < 0 || item->channel_eof) return false;
   struct pollfd fd = {item->channel, POLLRDHUP, 0};
@@ -1152,6 +1267,7 @@ static bool linux_image_current(record *item) {
     fstat(image->executable, &held) == 0 &&
     fstatat(image->proc, "exe", &observed, 0) == 0 &&
     linux_file_same(&image->file, &held) && linux_file_same(&held, &observed);
+  // starttime/pidfd survives exec: an away-and-back exec is NOT detected.
   return valid && linux_live(item) && linux_image_channel_live(item);
 }
 
@@ -1223,6 +1339,9 @@ static napi_value linux_migration_close(napi_env env, napi_callback_info info) {
   return make_bool(env, true);
 }
 
+// Only a directly spawned child may adopt fd 3. The endpoint remains native,
+// nonblocking and CLOEXEC; descendants writing an explicitly passed copy fail
+// the receiver's per-receive credential comparison, including after bootstrap.
 static napi_value connect_linux_launcher(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1];
@@ -1280,6 +1399,8 @@ static napi_value connect_linux_launcher(napi_env env, napi_callback_info info) 
 }
 #endif
 
+// channelRead(handle, max) -> Buffer (empty while nothing is ready) | null at
+// end of stream. A read error closes the channel.
 static napi_value channel_read(napi_env env, napi_callback_info info) {
   napi_value extra[1];
   record *item = channel_args(env, info, extra, 1);
@@ -1303,7 +1424,11 @@ static napi_value channel_read(napi_env env, napi_callback_info info) {
 #endif
   } while (n < 0 && errno == EINTR);
 #ifdef __linux__
+  // A co-holder cannot keep a dead peer's channel pending forever. Queued
+  // attributed bytes are drained first, even after a custody query refuses.
   if (n < 0 && errno == EAGAIN && !linux_live(item)) {
+    // The peer may have sent its last bytes between recvmsg and the death check.
+    // Once dead it cannot send again: only a second empty receive proves EOF.
     do { n = linux_receive(item, bytes, (size_t)max); } while (n < 0 && errno == EINTR);
     if (n < 0 && errno == EAGAIN) n = 0;
   }
@@ -1326,6 +1451,8 @@ static napi_value channel_read(napi_env env, napi_callback_info info) {
   return out;
 }
 
+// channelWrite(handle, Uint8Array) -> bytes written; 0 while the peer is not
+// reading. A write error, such as a closed peer, closes the channel.
 static napi_value channel_write(napi_env env, napi_callback_info info) {
   napi_value extra[1];
   record *item = channel_args(env, info, extra, 1);
@@ -1370,6 +1497,10 @@ static napi_value refused(napi_env env, const char *reason) {
   return out;
 }
 
+// channelPeer(handle) -> { state: 'peer', pid, pidversion, token } |
+// { state: 'refused', reason }. The kernel reports the last process to use
+// the peer end, so this is meaningful only after the peer's first frame. The
+// unreaped root reserves its pid; the spawn-time pidversion refuses an exec.
 static napi_value channel_peer(napi_env env, napi_callback_info info) {
   record *item = channel_args(env, info, NULL, 0);
   if (!item) return NULL;
@@ -1399,6 +1530,7 @@ static napi_value channel_peer(napi_env env, napi_callback_info info) {
 
 #endif
 
+// channelClose(handle) -> true; idempotent. Reaping the root also closes it.
 static napi_value channel_close(napi_env env, napi_callback_info info) {
   instance *inst;
   record *item = handle_arg(env, info, &inst);
@@ -1408,6 +1540,8 @@ static napi_value channel_close(napi_env env, napi_callback_info info) {
 }
 
 #ifdef __linux__
+// Node's rename() can replace an independent empty directory. Linux publication
+// needs renameat2(RENAME_NOREPLACE); never emulate it with a stat/rename pair.
 static int migration_parent(char *path, char **leaf) {
   if (!path || path[0] != '/' || !path[1]) return -1;
   int parent = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1450,6 +1584,7 @@ static napi_value migration_rename(napi_env env, napi_callback_info info) {
   snprintf(observed, sizeof observed, "%llu:%llu",
     (unsigned long long)source.st_dev, (unsigned long long)source.st_ino);
   if (strcmp(observed, identity)) goto done;
+  // RENAME_NOREPLACE = 1. ENOSYS/EINVAL/unsupported filesystem fail closed.
   ok = syscall(SYS_renameat2, from_parent, from_name, to_parent, to_name, 1) == 0;
 done:
   if (from_parent >= 0) close(from_parent);
@@ -1463,6 +1598,21 @@ done:
 }
 #endif
 
+// Bot memory folder commit (Darwin and Linux, CAN-7392). Node has no
+// renameat, linkat or unlinkat, so a rename, hard link or removal by absolute
+// path resolves the parent folder again after the caller checked it. Here
+// each parent folder is reached from the anchor (the real `<data>/bots`)
+// through O_NOFOLLOW directory handles, the handle must be the folder the
+// caller checked (device and inode), each entry must still be the regular
+// file the caller checked (or absent where it expected none), and the
+// operation runs relative to that handle. A folder swapped or relinked after
+// the check is refused; one moved after the open keeps the handle, so the
+// operation never lands in another folder. What stays between the entry
+// check and the call is an entry swapped inside that same checked folder: a
+// rename or link never follows the names it is given, and the result stays
+// in the checked folder. Errors carry fixed text, no paths: an errno code
+// for a failed call, ERR_MEMORY_FOLDER_CHANGED for a folder or entry that is
+// not the one checked, ERR_MEMORY_FOLDER_COMMIT for malformed arguments.
 #define MEMORY_FOLDER_CHANGED "ERR_MEMORY_FOLDER_CHANGED"
 #define MEMORY_FOLDER_ABSENT "absent"
 
@@ -1496,6 +1646,10 @@ static bool memory_identity(const struct stat *info, const char *expected) {
   return !strcmp(observed, expected);
 }
 
+// Opens the folder that all but the last of `components` name below
+// `anchor`, never following a link, and checks it is the folder `identity`
+// names. Returns its handle and the last component in *leaf, or -1 with
+// *code set.
 static int memory_folder(const char *anchor, char **components,
                          const char *identity, const char **leaf,
                          const char **code) {
@@ -1532,6 +1686,10 @@ static int memory_folder(const char *anchor, char **components,
   return folder;
 }
 
+// NULL when `name` in `folder` is the regular file `identity` names, or is
+// absent where `identity` is "absent"; otherwise the error code. A missing
+// source is ENOENT, as for rename; a missing target that was checked
+// present is a changed entry.
 static const char *memory_entry(int folder, const char *name,
                                 const char *identity, bool source) {
   struct stat info;
@@ -1547,6 +1705,14 @@ static const char *memory_entry(int folder, const char *name,
              : MEMORY_FOLDER_CHANGED;
 }
 
+// A rename that never replaces an entry at the target (CAN-9912): the
+// "absent" target the caller checked stays free until the rename lands, so a
+// file created there after the check is refused with EEXIST, not
+// overwritten. Linux renameat2(RENAME_NOREPLACE), Darwin
+// renameatx_np(RENAME_EXCL); where the file system has neither, linkat (which
+// never replaces a name) and then unlinkat of the source. If that unlinkat
+// fails the file keeps both names and the call fails: no name is removed
+// that the call did not create.
 static int memory_rename_noreplace(int from_fd, const char *from_name,
                                    int to_fd, const char *to_name) {
 #if defined(__APPLE__)
@@ -1565,6 +1731,12 @@ static int memory_rename_noreplace(int from_fd, const char *from_name,
   return unlinkat(from_fd, from_name, 0);
 }
 
+// folderEntryCommit("mkdir" | "rmdir", anchor, dir, parentFolder, dirEntry)
+// (CAN-9912): creates a private (0700) directory, or removes an empty one,
+// relative to the parent folder handle memory_folder reaches and checks.
+// "mkdir" takes dirEntry "absent" and never replaces a name (EEXIST);
+// "rmdir" takes the directory's "<dev>:<ino>" and removes it only while the
+// name is still that directory (never a link), and only when empty.
 static const char *memory_directory(const char *anchor, char **components,
                                     const char *folder_id,
                                     const char *entry_id, bool making) {
@@ -1588,6 +1760,13 @@ static const char *memory_directory(const char *anchor, char **components,
   return code;
 }
 
+// folderEntryCommit("unlink", anchor, from, fromFolder, fromEntry)
+// folderEntryCommit("rename" | "link", anchor, from, fromFolder, fromEntry,
+//                   to, toFolder, toEntry)
+// `from` and `to` are the components below `anchor`, the entry name last;
+// the folder and entry identities are "<dev>:<ino>", or "absent" for a
+// target the caller found free. A rename to an "absent" target never
+// replaces a name created after the check (memory_rename_noreplace).
 static napi_value folder_entry_commit(napi_env env, napi_callback_info info) {
   size_t argc = 8;
   napi_value args[8];
@@ -1652,6 +1831,11 @@ done:
   return make_bool(env, true);
 }
 
+// folderEntryUnlink(anchor, components, folder, entry) (CAN-9912): removes
+// one name of any kind but a directory (a file, link, FIFO or socket) from
+// the folder memory_folder reaches, after checking the entry is still the
+// one `entry` names. unlinkat never follows the name, so a link removes the
+// link itself. Errors are folderEntryCommit's.
 static napi_value folder_entry_unlink(napi_env env, napi_callback_info info) {
   size_t argc = 4;
   napi_value args[4];
@@ -1672,6 +1856,7 @@ static napi_value folder_entry_unlink(napi_env env, napi_callback_info info) {
     goto done;
   folder = memory_folder(anchor, components, folder_id, &name, &code);
   if (folder < 0) {
+    // Only the leaf may be gone; a missing folder is a changed one.
     if (!strcmp(code, "ENOENT")) code = MEMORY_FOLDER_CHANGED;
     goto done;
   }
@@ -1694,6 +1879,7 @@ done:
 }
 
 #define CONFINED_WRITE_MAX_SEGMENTS 64
+// 32 MiB: the largest store a caller persists (script-actions, CAN-9910).
 #define CONFINED_WRITE_MAX_BYTES (32u * 1024u * 1024u)
 
 static bool write_all_fd(int fd, const uint8_t *data, size_t length,
@@ -1812,6 +1998,11 @@ static int renameat_noreplace(int dirfd, const char *from, const char *to) {
 #endif
 }
 
+// Creates a new directory with atomically proven creator identity by staging
+// a private 0700 directory, capturing its fd + (st_dev, st_ino) while private,
+// and installing it with no-replace semantics (renameatx_np RENAME_EXCL on
+// Darwin, renameat2 RENAME_NOREPLACE on Linux). Only directories installed via
+// this no-replace path set `*out_created = true` for rollback reclamation.
 static int create_or_open_dir_confined(const char *anchor,
                                        const char *expected_root, char **dirs,
                                        size_t seg_idx, const int *opened_fds,
@@ -1835,6 +2026,9 @@ static int create_or_open_dir_confined(const char *anchor,
     int stage_fd = openat(parent_fd, stage_name,
                           O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     struct stat stage_st;
+    // Empty directories report st_nlink == 1 on Btrfs/APFS/FUSE and 2 on
+    // ext4/XFS; require st_nlink > 0 so unlinked directories are refused while
+    // every POSIX filesystem is supported.
     bool stage_ok = stage_fd >= 0 && fstat(stage_fd, &stage_st) == 0 &&
                     S_ISDIR(stage_st.st_mode) &&
                     (stage_st.st_mode & S_IWOTH) == 0 &&
@@ -1880,6 +2074,8 @@ static int create_or_open_dir_confined(const char *anchor,
       return -2;
     }
   }
+  // Fallback when staging name could not be formed or filesystem lacks
+  // no-replace directory rename: create/open without claiming rollback ownership.
   if (!revalidate_confined_chain(anchor, expected_root, dirs, seg_idx,
                                  opened_fds, dir_dev, dir_ino)) {
     return -2;
@@ -1990,6 +2186,9 @@ static void confined_write_execute(napi_env env, void *data) {
     goto done;
   }
 
+  // Revalidate anchor and every ancestor directory identity BEFORE creating the
+  // temp file so a parent directory already moved outside dataRoot never even
+  // receives a staged payload.
   if (!revalidate_confined_chain(job->anchor, job->expected_root, job->dirs,
                                  job->dir_count, fds, dir_dev, dir_ino)) {
     code = MEMORY_FOLDER_CHANGED;
@@ -2049,12 +2248,21 @@ static void confined_write_execute(napi_env env, void *data) {
     goto done;
   }
 
+  // Revalidate anchor and every ancestor directory identity after fsync() so
+  // a concurrent move of the opened directory out of dataRoot is refused
+  // before publication. Newly created directories are 0700 (owner-only) and
+  // world-writable directories are refused; POSIX has no atomic kernel lock
+  // against a same-UID process renaming an already-opened directory after this
+  // check, so revalidating immediately before the cancel/deadline boundary and
+  // renameat() is the tightest confinement boundary POSIX permits.
   if (!revalidate_confined_chain(job->anchor, job->expected_root, job->dirs,
                                  job->dir_count, fds, dir_dev, dir_ino)) {
     code = MEMORY_FOLDER_CHANGED;
     goto done;
   }
 
+  // Final publish boundary: check cancellation and deadline immediately before
+  // renameat() with no intervening filesystem syscalls.
   if (confined_write_cancelled(job)) {
     code = "ERR_OPERATION_CANCELLED";
     goto done;
@@ -2075,6 +2283,10 @@ static void confined_write_execute(napi_env env, void *data) {
 done:
   if (temp_fd >= 0) close(temp_fd);
   if (!committed) {
+    // Only unlink the atomically created temp file and any directory installed
+    // via no-replace staging when the parent chain is still confined under the
+    // pinned dataRoot AND the named entry still matches the exact (st_dev,
+    // st_ino) captured from the descriptor this job created.
     if (temp_created && temp_identity_valid && fds[job->dir_count] >= 0 &&
         revalidate_confined_chain(job->anchor, job->expected_root, job->dirs,
                                   job->dir_count, fds, dir_dev, dir_ino)) {
@@ -2128,6 +2340,11 @@ static void confined_write_complete(napi_env env, napi_status status,
   confined_write_free(job);
 }
 
+// confinedWriteAtomic(anchor, expectedRootIdentity, directorySegments,
+//                     filename, tempName, content, deadlineEpochMs[, cancelFlag]):
+// executes the entire atomic file write lifecycle on the libuv worker pool so
+// blocking disk I/O and fsync never stall the daemon event loop, checking
+// cancellation and deadline immediately before renameat().
 static napi_value confined_write_atomic(napi_env env, napi_callback_info info) {
   size_t argc = 8;
   napi_value args[8];
@@ -2202,6 +2419,8 @@ static napi_value confined_write_atomic(napi_env env, napi_callback_info info) {
       void *array_data = NULL;
       napi_value backing = NULL;
       bool is_arraybuffer = true;
+      // Require SharedArrayBuffer-backed Uint8Array (non-detachable) so the
+      // libuv worker never dereferences a detached ArrayBuffer pointer.
       if (napi_get_typedarray_info(env, args[7], &array_type, &array_len,
                                    &array_data, &backing, NULL) != napi_ok ||
           array_type != napi_uint8_array || array_len < 1 ||
@@ -2248,6 +2467,9 @@ static napi_value confined_write_atomic(napi_env env, napi_callback_info info) {
   return promise;
 }
 
+// socketPeer(fd) -> { uid, pid } | null: the credentials the kernel recorded
+// when the peer connected an accepted local stream socket (CAN-6986). Null when
+// the kernel reports none, so callers refuse.
 static napi_value socket_peer(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value argv[1];
@@ -2282,170 +2504,6 @@ static napi_value socket_peer(napi_env env, napi_callback_info info) {
   if (napi_create_object(env, &out) != napi_ok) return NULL;
   napi_set_named_property(env, out, "uid", make_int(env, uid));
   napi_set_named_property(env, out, "pid", make_int(env, pid));
-  return out;
-}
-
-#ifdef __linux__
-static napi_value living_socket_peer(napi_env env, napi_callback_info info) {
-  napi_value peer = socket_peer(env, info);
-  size_t argc = 1;
-  napi_value argv[1];
-  int32_t fd;
-  napi_valuetype type;
-  if (!peer || napi_typeof(env, peer, &type) != napi_ok ||
-      type != napi_object)
-    return peer;
-  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok ||
-      argc != 1 || napi_get_value_int32(env, argv[0], &fd) != napi_ok)
-    return make_null(env);
-  int pidfd = -1;
-  socklen_t size = sizeof pidfd;
-  if (getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &size) != 0 ||
-      pidfd < 0)
-    return make_null(env);
-  struct pollfd exited = {pidfd, POLLIN, 0};
-  int result;
-  do result = poll(&exited, 1, 0);
-  while (result < 0 && errno == EINTR);
-  close(pidfd);
-  return result == 0 ? peer : make_null(env);
-}
-#endif
-
-typedef struct {
-  pid_t id;
-  napi_value members;
-  uint32_t length;
-} read_group;
-
-static bool add_member(napi_env env, read_group *group, pid_t pid,
-                       const char *start) {
-  napi_value id, text;
-  return napi_create_int32(env, pid, &id) == napi_ok &&
-         napi_create_string_utf8(env, start, NAPI_AUTO_LENGTH, &text) ==
-             napi_ok &&
-         napi_set_element(env, group->members, group->length++, id) ==
-             napi_ok &&
-         napi_set_element(env, group->members, group->length++, text) ==
-             napi_ok;
-}
-
-#ifdef __APPLE__
-static struct kinfo_proc *group_rows(pid_t group, size_t *count) {
-  int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PGRP, group};
-  for (size_t capacity = 64; capacity <= 65536; capacity *= 4) {
-    size_t size = capacity * sizeof(struct kinfo_proc);
-    struct kinfo_proc *rows = malloc(size);
-    if (!rows) return NULL;
-    int status = sysctl(mib, 4, rows, &size, NULL, 0);
-    int failure = status == 0 ? 0 : errno;
-    if (status == 0 && size % sizeof *rows == 0 &&
-        size / sizeof *rows < capacity) {
-      *count = size / sizeof *rows;
-      return rows;
-    }
-    free(rows);
-    if (failure != 0 && failure != ENOMEM) return NULL;
-  }
-  return NULL;
-}
-
-static bool read_groups(napi_env env, read_group *groups, uint32_t count) {
-  for (uint32_t index = 0; index < count; index++) {
-    size_t found = 0;
-    struct kinfo_proc *rows = group_rows(groups[index].id, &found);
-    if (!rows) return false;
-    bool ok = true;
-    for (size_t at = 0; ok && at < found; at++) {
-      const struct kinfo_proc *row = &rows[at];
-      if (row->kp_proc.p_stat == SZOMB ||
-          row->kp_eproc.e_pgid != groups[index].id)
-        continue;
-      long long seconds = (long long)row->kp_proc.p_starttime.tv_sec;
-      char start[32];
-      snprintf(start, sizeof start, "%lld", seconds);
-      ok = seconds > 0 &&
-           add_member(env, &groups[index], row->kp_proc.p_pid, start);
-    }
-    free(rows);
-    if (!ok) return false;
-  }
-  return true;
-}
-#else
-static read_group *find_group(read_group *groups, uint32_t count, pid_t id) {
-  for (uint32_t index = 0; index < count; index++)
-    if (groups[index].id == id) return &groups[index];
-  return NULL;
-}
-
-static bool read_groups(napi_env env, read_group *groups, uint32_t count) {
-  DIR *proc = opendir("/proc");
-  if (!proc) return false;
-  bool ok = true;
-  while (ok) {
-    errno = 0;
-    struct dirent *entry = readdir(proc);
-    if (!entry) {
-      ok = errno == 0;
-      break;
-    }
-    if (!numeric(entry->d_name)) continue;
-    pid_t pid = (pid_t)strtol(entry->d_name, NULL, 10);
-    pid_t id = getpgid(pid);
-    if (id >= 0 ? !find_group(groups, count, id) : errno == ESRCH) continue;
-    char text[512];
-    ssize_t size = read_stat(entry->d_name, text, sizeof text);
-    if (size == 0) continue;
-    const char *rest = size > 0 ? strrchr(text, ')') : NULL;
-    char state, start[24];
-    int group;
-    if (!rest || sscanf(rest + 1,
-                        " %c %*s %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s "
-                        "%*s %*s %*s %*s %*s %*s %23[0-9]",
-                        &state, &group, start) != 3) {
-      ok = false;
-      break;
-    }
-    if (state == 'Z' || state == 'X' || state == 'x') continue;
-    read_group *owner = find_group(groups, count, group);
-    if (owner) ok = add_member(env, owner, pid, start);
-  }
-  closedir(proc);
-  return ok;
-}
-#endif
-
-static napi_value process_groups(napi_env env, napi_callback_info info) {
-  size_t argc = 1;
-  napi_value argv[1], out;
-  bool array = false;
-  uint32_t count = 0;
-  read_group groups[MAX_READ_GROUPS];
-  bool ok = napi_get_cb_info(env, info, &argc, argv, NULL, NULL) == napi_ok &&
-            argc == 1 && napi_is_array(env, argv[0], &array) == napi_ok &&
-            array && napi_get_array_length(env, argv[0], &count) == napi_ok &&
-            count <= MAX_READ_GROUPS &&
-            napi_create_array_with_length(env, count, &out) == napi_ok;
-  for (uint32_t index = 0; ok && index < count; index++) {
-    napi_value value;
-    int32_t id = 0;
-    ok = napi_get_element(env, argv[0], index, &value) == napi_ok &&
-         napi_get_value_int32(env, value, &id) == napi_ok && id > 1 &&
-         napi_create_array(env, &groups[index].members) == napi_ok &&
-         napi_set_element(env, out, index, groups[index].members) == napi_ok;
-    groups[index].id = id;
-    groups[index].length = 0;
-  }
-  if (!ok) {
-    throw_code(env, "ERR_OWNED_CHILD_ARGUMENT", "Process groups are invalid.");
-    return NULL;
-  }
-  if (!read_groups(env, groups, count)) {
-    throw_code(env, "ERR_OWNED_CHILD_ENUMERATION",
-               "Process groups could not be read.");
-    return NULL;
-  }
   return out;
 }
 
@@ -2487,8 +2545,6 @@ NAPI_MODULE_INIT() {
        napi_enumerable, inst},
       {"socketPeer", NULL, socket_peer, NULL, NULL, NULL, napi_enumerable,
        inst},
-      {"processGroups", NULL, process_groups, NULL, NULL, NULL,
-       napi_enumerable, inst},
       {"transcriptOpenAt", NULL, transcript_open_at, NULL, NULL, NULL,
        napi_enumerable, inst},
       {"transcriptStatAt", NULL, transcript_stat_at, NULL, NULL, NULL,
@@ -2498,8 +2554,6 @@ NAPI_MODULE_INIT() {
       {"transcriptLstat", NULL, transcript_lstat, NULL, NULL, NULL,
        napi_enumerable, inst},
 #ifdef __linux__
-      {"livingSocketPeer", NULL, living_socket_peer, NULL, NULL, NULL,
-       napi_enumerable, inst},
       {"linuxMigrationImage", NULL, linux_migration_image, NULL, NULL, NULL, napi_enumerable, inst},
       {"linuxMigrationCurrent", NULL, linux_migration_current, NULL, NULL, NULL, napi_enumerable, inst},
       {"linuxMigrationClose", NULL, linux_migration_close, NULL, NULL, NULL, napi_enumerable, inst},
@@ -2509,6 +2563,7 @@ NAPI_MODULE_INIT() {
        napi_enumerable, inst},
 #endif
   };
+  // On failure the hook stays: it frees the empty instance at teardown.
   if (napi_define_properties(env, exports, sizeof methods / sizeof *methods,
                              methods) != napi_ok)
     return NULL;

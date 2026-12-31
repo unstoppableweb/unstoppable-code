@@ -6,6 +6,12 @@ import type {
 import { stableStringify } from '@canopy/protocol/plans';
 import type { StructuredHelperUsage } from '@canopy/core-runtime/node/agent/helpers';
 
+/*
+ * What a `worker.agent.helper.run` result carries about a helper's output:
+ * bounded usage counts and a digest of the value. The value itself, and the
+ * prompt that produced it, never reach the operation record.
+ */
+
 const USAGE_COUNTS = [
   'inputTokens',
   'outputTokens',

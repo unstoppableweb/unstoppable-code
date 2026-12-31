@@ -41,6 +41,11 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { WriteLatch } from './write-latch';
 
+/**
+ * Grant added to the proven peer connection (Electron main) when the daemon
+ * serves terminal settings (CAN-9905). `core.config.read` is already in
+ * `DAEMON_PREFERENCE_CALLER_GRANTS`; this adds the write grant for updates.
+ */
 export const DAEMON_TERMINAL_SETTINGS_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [CORE_TERMINAL_SETTINGS_GRANTS.write];
@@ -131,11 +136,13 @@ function toStored(
   };
 }
 
+/** Callback invoked after a committed terminal-settings update on the preferences repository. */
 export type TerminalSettingsCommittedCallback = (change: {
   readonly previous: DaemonStoredPreferences;
   readonly next: DaemonStoredPreferences;
 }) => void;
 
+/** Implements `TerminalSettingsStore` over the daemon's preferences repository. */
 export function createDaemonTerminalSettingsStore(
   preferences: DaemonPreferences,
   latch: Pick<WriteLatch, 'admit'>,
@@ -183,6 +190,7 @@ export function createDaemonTerminalSettingsStore(
               conflict = true;
               return null;
             }
+            // Build image map from existing stored presets.
             const images = new Map<string, string>();
             for (const preset of data.terminalPresets) {
               if (preset.icon?.kind !== 'image') continue;
@@ -193,6 +201,7 @@ export function createDaemonTerminalSettingsStore(
                 if (url) images.set(terminalPresetImageArtifactId(url), url);
               }
             }
+            // Validate and overlay caller-supplied images for new presets.
             if (presetImages) {
               for (const [id, url] of presetImages) {
                 if (
@@ -264,6 +273,7 @@ export function createDaemonTerminalSettingsStore(
   };
 }
 
+/** `core.terminal.settings.get` and `.update` on the daemon (CAN-9905). */
 export function createDaemonTerminalSettingsModule(
   preferences: DaemonPreferences,
   latch: Pick<WriteLatch, 'admit'>,

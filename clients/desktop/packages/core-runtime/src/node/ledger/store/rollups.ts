@@ -30,6 +30,10 @@ import {
 
 export interface LedgerRollupsScopeRequest {
   readonly ledgerId: string;
+  /**
+   * Resolved by the host for this scope; never taken from agent input. Null
+   * when the person has no actor in the scope yet, so nothing there is theirs.
+   */
   readonly callerActorId: string | null;
 }
 
@@ -39,6 +43,7 @@ export interface LedgerRollupsInput {
 }
 
 export interface LedgerRollupsQueryContext {
+  /** Repository-owned prepare callback, which caches each SQL statement. */
   readonly prepare: (sql: string) => StatementSync;
   readonly cursorSecret: Buffer;
   readonly schemaVersion: number;
@@ -544,6 +549,7 @@ function leafRef(json: string | null, field: string): unknown {
   return value;
 }
 
+/** Counts by status, with every status present. */
 function statusCounts(
   json: string,
   field: 'leafCounts' | 'childCounts',
@@ -707,6 +713,11 @@ function itemCursor(
   );
 }
 
+/**
+ * Reads a stable, cross-scope page of operation/top-level task rollups in one
+ * cached SQLite statement. Scope watermarks and root memberships keep later
+ * pages pinned to the same view while writes continue.
+ */
 export function listLedgerRollups(
   input: LedgerRollupsInput,
   context: LedgerRollupsQueryContext,

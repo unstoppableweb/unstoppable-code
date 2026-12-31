@@ -2,14 +2,12 @@
 
 import {
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
   type JSX,
   type ReactNode,
   type RefObject,
 } from 'react';
-import { flushSync } from 'react-dom';
 import { COMPOSER_STOPPING_WAITING_FOR_WAKE_LABEL } from './composer-send-button-copy';
 
 export type ComposerPresentationDensity =
@@ -18,11 +16,19 @@ export type ComposerPresentationDensity =
   | 'compact'
   | 'minimal';
 
+// The one-line class names and capsule style live in their own module so
+// `ChatComposerShell` can use them without pulling this module (and its hooks
+// and status row) into every route that renders a shell.
 export {
   ONE_LINE_COMPOSER_BOX_STYLE,
   ONE_LINE_COMPOSER_CLASS_NAMES,
 } from './composerLayoutClasses';
 
+/**
+ * The expanded editor sizes to its text, as the one-line composer grows: no
+ * reserved empty lines, only a cap that keeps a short panel's transcript in
+ * view (the density step still picks the cap from the panel height).
+ */
 const EXPANDED_EDITOR_MAX_HEIGHT_CLASS_NAMES: Record<
   ComposerPresentationDensity,
   string
@@ -46,8 +52,20 @@ export function expandedComposerEditorContainerClassName(
 }
 
 const COMPOSER_RESIZE_DURATION_MS = 200;
+// Decelerate into the new size (DESIGN.md: entering motion decelerates).
 const COMPOSER_RESIZE_EASING = 'cubic-bezier(0.2, 0, 0, 1)';
 
+/**
+ * Eases the composer box between the one-line capsule and the full layout,
+ * both ways. Growth or shrinking within the full layout (a third line and
+ * beyond) is instant, so typing never waits on the box; the corner radius,
+ * which only changes between the two layouts, tells the cases apart.
+ * The box's own layout already changed when this runs (a ResizeObserver
+ * callback fires after layout and before paint), so the animation starts
+ * from the previous height and corner radius and settles on the new ones.
+ * A change that lands mid-resize is picked up when it finishes. Reduced
+ * motion skips it. `resetKey` re-attaches when the host remounts the box.
+ */
 export function useAnimatedComposerBox(
   boxRef: RefObject<HTMLElement | null>,
   resetKey?: unknown,
@@ -65,6 +83,8 @@ export function useAnimatedComposerBox(
     const measure = (
       entry?: ResizeObserverEntry,
     ): { height: number; radius: string } => ({
+      // ResizeObserver already measured the untransformed border box. Reuse
+      // that height instead of asking layout for the same geometry again.
       height:
         entry?.borderBoxSize?.[0]?.blockSize ??
         box.getBoundingClientRect().height,
@@ -73,6 +93,7 @@ export function useAnimatedComposerBox(
 
     lastRef.current = measure();
     const observer = new ResizeObserver((entries) => {
+      // A running resize reports its own in-between heights; ignore them.
       if (animationRef.current?.playState === 'running') return;
       const previous = lastRef.current;
       const next = measure(entries.find((entry) => entry.target === box));
@@ -107,6 +128,7 @@ export function useAnimatedComposerBox(
       animationRef.current = animation;
       animation.onfinish = (): void => {
         animationRef.current = null;
+        // Content may have changed while the resize ran; settle on it.
         lastRef.current = measure();
       };
     });
@@ -124,25 +146,55 @@ export function useAnimatedComposerBox(
   }, [boxRef, resetKey]);
 }
 
+/** Same 20px line, centered alongside the touch controls below lg. */
 export const TOUCH_ONE_LINE_EDITOR_CONTAINER_CLASS =
   'max-h-11 min-h-11 cursor-text overflow-hidden px-1 py-3 lg:max-h-8 lg:min-h-8 lg:py-1.5 [&_[data-slate-placeholder]]:truncate';
 
 export interface UseOneLineComposerOptions {
+  /** Opt-in for a staged textarea/Slate editor. Desktop retains its DOM range path. */
   measurementText?: string;
+  /** The composer shell; its editable is measured for a second line. */
   boxRef: RefObject<HTMLElement | null>;
+  /** Whether the draft has any text. An empty draft always returns to one line. */
   hasDraftText: boolean;
+  /**
+   * Whether the box holds only the editor and its controls. Attachments,
+   * selections, notices and similar content need the full layout.
+   */
   allowed: boolean;
+  /** Changes whenever the draft changes, so the wrap check runs again. */
   draftRevision: unknown;
+  /**
+   * The least room the text keeps beside the chips and labels that share its
+   * line (Plan, a scheduled send, watchers, the terminal mode label). When
+   * they leave less, the box takes two rows: text on top, chips under it.
+   * Omit to keep the one line whatever the room.
+   */
   minTextWidth?: number;
+  /**
+   * Changes whenever those chips and labels change, so a box that went to
+   * two rows for them tries the one line again.
+   */
   sideContentKey?: string;
 }
 
+/** Room kept free in the one-line slot before the draft may return to it. */
 const ONE_LINE_RETURN_SLACK_PX = 8;
 
+/**
+ * How much wider a box that went to two rows for its chips must grow before
+ * it tries the one line again, so a resize does not flip it back and forth.
+ */
 const CRAMPED_RETURN_SLACK_PX = 24;
 
+/** The text's least room beside the chips on the chat composer's one line. */
 export const CHAT_COMPOSER_MIN_TEXT_WIDTH_PX = 160;
 
+/**
+ * Whether the editable holds one paragraph that renders on one line, and how
+ * wide that line is. Slate renders each paragraph as a block child, so a
+ * hard line break is a second child; a soft wrap is a second line box.
+ */
 function measureSingleLine(editable: HTMLElement): number | null {
   if (editable.children.length !== 1) return null;
   const block = editable.firstElementChild;
@@ -160,6 +212,14 @@ function measureSingleLine(editable: HTMLElement): number | null {
   return right - left;
 }
 
+/**
+ * One line by default: +, the text and send share a row. The composer opens
+ * to the full layout once the draft needs a second line, and returns to one
+ * line once the draft fits the one-line text slot again. The slot is
+ * narrower than the full editor, so its width is remembered while inline and
+ * the draft must fit it with room to spare; text that only fits the wider
+ * editor keeps the full layout instead of flipping back and forth.
+ */
 export function useOneLineComposer({
   boxRef,
   hasDraftText,
@@ -170,11 +230,13 @@ export function useOneLineComposer({
   measurementText,
 }: UseOneLineComposerOptions): boolean {
   const [expanded, setExpanded] = useState(false);
+  // The chips beside the text left it too little room.
   const [cramped, setCramped] = useState(false);
   const crampedAtWidthRef = useRef<number | null>(null);
   const inline = allowed && !expanded && !cramped;
   const inlineSlotWidthRef = useRef<number | null>(null);
 
+  // Other chips: try the one line again (the check below re-measures).
   useLayoutEffect(() => {
     crampedAtWidthRef.current = null;
     setCramped(false);
@@ -195,6 +257,8 @@ export function useOneLineComposer({
     if (!box || !editable) return undefined;
     const check = (): void => {
       if (!cramped) {
+        // Chips can squeeze the text to nothing, so only an unlaid-out box
+        // (no width yet) is skipped, not an empty text slot.
         if (box.clientWidth === 0) return;
         if (editable.clientWidth < minTextWidth) {
           crampedAtWidthRef.current = box.clientWidth;
@@ -301,6 +365,7 @@ export function useOneLineComposer({
         : [];
       const spacing =
         parseFloat(view.getComputedStyle(doc.documentElement).fontSize) / 2;
+      // p-2 on the shell, px-1 around the editor, gap-2 around each fixed item.
       const chrome =
         fixed.reduce((sum, width) => sum + width, 0) +
         railItems.reduce((sum, width) => sum + width, 0) +
@@ -406,6 +471,12 @@ export function useOneLineComposer({
   return inline;
 }
 
+/**
+ * Whether the row's content needs more room than it has. The trailing group
+ * packs against the right edge, so when it is too narrow its content spills
+ * off its LEFT side, which `scrollWidth` does not count; measure the group's
+ * items against its width instead.
+ */
 function statusRowOverflows(row: HTMLElement): boolean {
   if (row.scrollWidth - row.clientWidth > 1) return true;
   const group = row.querySelector<HTMLElement>('[data-status-row-fill]');
@@ -421,58 +492,37 @@ function statusRowOverflows(row: HTMLElement): boolean {
   return needed - group.clientWidth > 1;
 }
 
+/** Below this box width the chips beside + draw small (icons, a time). */
 export const COMPACT_CHIPS_BREAKPOINT_REM = 30;
+/** Width a compact box must regain past the breakpoint before chips grow. */
 export const COMPACT_CHIPS_HYSTERESIS_REM = 4;
 
-const COMPACT_CHIPS_BREAKPOINTS_REM: readonly number[] = [
-  COMPACT_CHIPS_BREAKPOINT_REM,
-];
-
-export function useComposerWidthCompact(
-  boxRef: RefObject<HTMLElement | null>,
-  breakpointsRem: readonly number[],
-  resetKey?: unknown,
-): readonly boolean[] {
-  const [flags, setFlags] = useState<readonly boolean[]>(() =>
-    breakpointsRem.map(() => false),
-  );
+/**
+ * Whether the chips beside + should draw small in `element`'s box, with the
+ * chat composer's breakpoint and hysteresis. Follows resizes and UI scale.
+ * Pass the element through state (a callback ref) so a remount re-measures.
+ */
+export function useComposerChipsCompact(element: HTMLElement | null): boolean {
+  const [compact, setCompact] = useState(false);
   useLayoutEffect(() => {
-    const box = boxRef.current;
-    const view = box?.ownerDocument.defaultView;
-    if (!box || !view || typeof view.ResizeObserver === 'undefined')
-      return undefined;
-    const root = box.ownerDocument.documentElement;
+    if (!element || typeof ResizeObserver === 'undefined') return undefined;
     const update = (width: number): void => {
       if (width <= 0) return;
       const rootFontSize = Number.parseFloat(
-        view.getComputedStyle(root).fontSize,
+        getComputedStyle(document.documentElement).fontSize,
       );
+      const breakpoint = COMPACT_CHIPS_BREAKPOINT_REM * rootFontSize;
       const hysteresis = COMPACT_CHIPS_HYSTERESIS_REM * rootFontSize;
-      setFlags((prev) => {
-        const next = breakpointsRem.map((rem, index) => {
-          const breakpoint = rem * rootFontSize;
-          return prev[index] === true
-            ? width < breakpoint + hysteresis
-            : width < breakpoint;
-        });
-        return next.every((flag, index) => flag === prev[index]) ? prev : next;
-      });
+      setCompact((prev) =>
+        prev ? width < breakpoint + hysteresis : width < breakpoint,
+      );
     };
-    let presented = false;
-    const measure = (): void => {
-      const width = box.getBoundingClientRect().width;
-      if (width <= 0) return;
-      if (presented) {
-        update(width);
-        return;
-      }
-      presented = true;
-      flushSync(() => update(width));
-    };
-    const observer = new view.ResizeObserver(measure);
-    observer.observe(box);
-    const scaleObserver = new view.MutationObserver(measure);
-    scaleObserver.observe(root, {
+    const measure = (): void => update(element.getBoundingClientRect().width);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    const scaleObserver = new MutationObserver(measure);
+    scaleObserver.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ['data-ui-scale'],
     });
@@ -480,21 +530,21 @@ export function useComposerWidthCompact(
       observer.disconnect();
       scaleObserver.disconnect();
     };
-  }, [boxRef, breakpointsRem, resetKey]);
-  return flags;
-}
-
-export function useComposerChipsCompact(element: HTMLElement | null): boolean {
-  const boxRef = useMemo(() => ({ current: element }), [element]);
-  const [compact = false] = useComposerWidthCompact(
-    boxRef,
-    COMPACT_CHIPS_BREAKPOINTS_REM,
-  );
+  }, [element]);
   return compact;
 }
 
+/** Width the row must regain past where it overflowed before labels return. */
 const STATUS_ROW_EXPAND_SLACK_PX = 24;
 
+/**
+ * Whether the status row's selectors should drop their labels. They keep
+ * them until the row actually runs out of room (its content overflows), and
+ * get them back once the row is wider than where that happened by a margin,
+ * so it never flickers at the boundary. Hosts keep the model name at full
+ * width until the row is compact, so compacting the other selectors comes
+ * first and the model name is the last thing to give way.
+ */
 export function useStatusRowCompact(
   rowRef: RefObject<HTMLElement | null>,
 ): boolean {
@@ -529,6 +579,7 @@ export function useStatusRowCompact(
   return compact;
 }
 
+/** Covers the compact composer controls while the current send owns the footer. */
 export function ComposerFooterStatusOverlay({
   children,
   testId,
@@ -547,13 +598,29 @@ export function ComposerFooterStatusOverlay({
 }
 
 export interface ComposerStatusRowProps {
+  /** Leading settings: the permission level. */
   start: ReactNode;
+  /** Trailing settings: model, effort and context usage. */
   end: ReactNode;
+  /**
+   * The side that takes the row's free width: `end` (the default) packs its
+   * selectors against the right edge; `start` packs the leading ones against
+   * the left, and the trailing ones hold their width.
+   */
   fill?: 'start' | 'end';
+  /** The row element, for `useStatusRowCompact`. */
   rowRef?: RefObject<HTMLDivElement | null>;
+  /**
+   * A sent stop waits for the turn's project to wake: the row says so in
+   * text at its trailing edge, under Stop, as its tooltip does (CAN-6721).
+   */
   stopWaitsForWake?: boolean;
 }
 
+/**
+ * Why Stop still reads Stopping…, as visible text: the wait can last half
+ * a minute, longer than anyone hovers for a tooltip (CAN-6721).
+ */
 function ComposerStopStatus(): JSX.Element {
   return (
     <span
@@ -566,6 +633,11 @@ function ComposerStopStatus(): JSX.Element {
   );
 }
 
+/**
+ * The session settings under the composer box. Kept outside the box so the
+ * input stays focused on the message itself, and so every setting stays
+ * visible at every composer width.
+ */
 export function ComposerStatusRow({
   start,
   end,
@@ -581,6 +653,8 @@ export function ComposerStatusRow({
         data-testid="chat-composer-status-row"
         className="flex min-w-0 select-none items-center justify-between gap-2 pt-2 pl-1.5 pr-2"
       >
+        {/* Fills the rest of the row, so its selectors truncate when space
+            runs out rather than pushing the trailing group off the row. */}
         <div
           data-status-row-fill
           data-fit-container
@@ -596,15 +670,24 @@ export function ComposerStatusRow({
     );
   }
   return (
+    // Insets line the row's first and last glyphs up with the composer's:
+    // the permission shield under the + glyph, the context ring centred under
+    // the send glyph (each control carries its own padding inside these).
     <div
       ref={rowRef}
       data-testid="chat-composer-status-row"
+      // Controls, not copy: a drag across the row must not select labels.
       className="flex min-w-0 select-none items-center justify-between gap-2 pt-2 pl-1.5 pr-2"
     >
       <div className="shrink-0">{start}</div>
+      {/* Fills the rest of the row and packs its selectors against the
+          right edge, so they hold their positions whatever the permission
+          label's width; the model name gives way when space runs out. */}
       <div
         data-status-row-fill
         data-fit-container
+        // No gap: the controls sit edge to edge, their own padding spacing
+        // the labels and glyphs.
         className="flex min-w-0 flex-1 items-center justify-end gap-0"
       >
         {end}
@@ -614,9 +697,21 @@ export function ComposerStatusRow({
   );
 }
 
+/**
+ * While the usage meter shows its weekly % (hover, keyboard focus or its
+ * open popover), the access control before it keeps its original 37px slide,
+ * on the meter's curve: 180 ms in, 120 ms out. A
+ * transform, so the row never relayouts; hover counts only for a fine
+ * pointer, so a tap on touch cannot leave it slid. The meter is the next
+ * sibling, so the access wrapper watches it with `:has(+ …)`. The wrapper's
+ * 37px leading padding keeps the slide clear of the controls before it: free
+ * row width absorbs it, and a full row truncates the model name that much
+ * earlier.
+ */
 const ACCESS_WEEKLY_SLIDE_CLASS =
   'flex min-w-0 has-[+*_[data-weekly-trigger]]:pl-9.25 transition-[translate] duration-120 ease-drawer motion-reduce:transition-none pointer-fine:has-[+*_[data-weekly-trigger]:hover]:duration-180 has-[+*_[data-weekly-trigger]:focus-visible]:duration-180 has-[+*_[data-weekly-trigger][aria-expanded=true]]:duration-180 has-[+*_[data-weekly-trigger][data-open=true]]:duration-180 pointer-fine:has-[+*_[data-weekly-trigger]:hover]:-translate-x-9.25 has-[+*_[data-weekly-trigger]:focus-visible]:-translate-x-9.25 has-[+*_[data-weekly-trigger][aria-expanded=true]]:-translate-x-9.25 has-[+*_[data-weekly-trigger][data-open=true]]:-translate-x-9.25';
 
+/** Access precedes supplied usage without adding a flex item around the pair. */
 export function ComposerAccessUsage({
   access,
   usage,

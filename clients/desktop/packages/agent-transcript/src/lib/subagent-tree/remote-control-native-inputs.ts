@@ -6,10 +6,14 @@ import {
 } from './agent-task-status';
 import type { ClaudeNativeSubagentInput, CodexNativeCallInput } from './index';
 
+/** Nesting bound for untrusted Portal part trees; deeper parts are ignored. */
 const REMOTE_CONTROL_AGENT_PART_MAX_DEPTH = 32;
 
+/** One Portal or cloud chat message as the native-agent reader needs it. */
 export interface RemoteControlNativeSubagentSource {
+  /** The message's `parts` (`RemoteControlChatPart[]` on the wire), unvalidated. */
   readonly parts: unknown;
+  /** The message time in epoch ms, when known. */
   readonly occurredAtMs?: number;
 }
 
@@ -31,6 +35,7 @@ function stringOr(value: unknown, fallback: string): string {
   return typeof value === 'string' ? value : fallback;
 }
 
+/** Status, approval and error from a known agent task's part fields. */
 function taskStateFields(
   data: Record<string, unknown>,
 ): Pick<
@@ -60,6 +65,7 @@ function taskStateFields(
   };
 }
 
+/** Start time: an explicit null means not started, absent means unknown. */
 function startedAtOf(
   data: Record<string, unknown>,
   fallback: number | undefined,
@@ -68,8 +74,10 @@ function startedAtOf(
   return finiteNumber(data['startedAt']);
 }
 
+/** The parent a nested Portal agent part hangs from in the native tree. */
 interface RemoteControlAgentParent {
   readonly kind: 'managed' | 'claude-native' | 'codex-native';
+  /** Delegation id, Claude tool-use id, or the Codex receiver thread. */
   readonly id: string | null;
 }
 
@@ -147,6 +155,12 @@ function codexTimes(value: unknown): CodexNativeCallInput['receiverTimes'] {
   return Object.keys(times).length > 0 ? times : undefined;
 }
 
+/**
+ * One Codex card's tree input, read like desktop's `codex_agent_call`
+ * collector reads the persisted block. The card's display description is
+ * never a tree title. A Codex card inside a Claude or managed parent takes
+ * that parent as its sender, as desktop does.
+ */
 function codexInputOf(
   data: Record<string, unknown>,
   parent: RemoteControlAgentParent | null,
@@ -197,6 +211,10 @@ function codexInputOf(
   };
 }
 
+/**
+ * A multi-receiver card as one receiver's own card: its child parts are the
+ * ones the host attributed to that receiver.
+ */
 function codexReceiverPart(
   part: Record<string, unknown>,
   data: Record<string, unknown>,
@@ -218,19 +236,32 @@ function codexReceiverPart(
   };
 }
 
+/**
+ * Native tree inputs from Portal `agent` parts at any nesting depth: Claude
+ * parts (the shape of desktop's `agent` display block) and Codex parts (the
+ * shape of its `codex_agent` block plus the raw collab metadata). Shared by
+ * the web Portal and cloud chats so both build the same `SubagentTreeInput`
+ * as desktop.
+ */
 export function collectRemoteControlNativeSubagentInputs(
   messages: readonly RemoteControlNativeSubagentSource[],
 ): {
   readonly claudeNative: readonly ClaudeNativeSubagentInput[];
+  /** The latest observed `agent` part of each Claude agent, by tool-use id. */
   readonly claudeNativeParts: ReadonlyMap<
     string,
     Readonly<Record<string, unknown>>
   >;
   readonly codexNative: readonly CodexNativeCallInput[];
+  /**
+   * The latest Codex card of each receiver thread: a single-receiver card,
+   * or a multi-receiver card narrowed to that receiver's own child parts.
+   */
   readonly codexNativeParts: ReadonlyMap<
     string,
     Readonly<Record<string, unknown>>
   >;
+  /** The session's root Codex thread, when the parts agree on one. */
   readonly codexRootThreadId?: string;
 } {
   const claudeNative: ClaudeNativeSubagentInput[] = [];
@@ -270,6 +301,8 @@ export function collectRemoteControlNativeSubagentInputs(
         continue;
       }
       if (data['provider'] === 'codex') {
+        // A cloud card carries its spawn's task creation time; desktop times
+        // a Codex node from its spawn block, not the message around it.
         const input = codexInputOf(
           data,
           parent,
@@ -296,6 +329,9 @@ export function collectRemoteControlNativeSubagentInputs(
             if (receiverPart !== undefined)
               codexNativeParts.set(thread, receiverPart);
           }
+        // Children of a multi-receiver card belong to the receiver the host
+        // attributed them to; without that, their parentage stays
+        // unresolved rather than taking receiver 0.
         const byReceiver = data['receiverSubBlocks'];
         if (single === undefined && isRecord(byReceiver))
           for (const thread of input.receiverThreadIds)
@@ -356,6 +392,7 @@ export function collectRemoteControlNativeSubagentInputs(
   for (const message of messages) {
     visit(message.parts, null, message.occurredAtMs, 0);
   }
+  // Conflicting roots are malformed session evidence: no root is chosen.
   const roots = explicitRoots.size > 0 ? explicitRoots : rootSenders;
   const codexRootThreadId =
     !malformedRoot && roots.size === 1

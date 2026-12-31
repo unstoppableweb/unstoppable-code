@@ -1,27 +1,51 @@
 import type { OverlapRegion } from './three-way-conflicts';
 
+/** Longest base or side text, in characters, summarized edit by edit. */
 export const OVERLAP_SUMMARY_MAX_CHARS = 4_000;
+/**
+ * Largest token-comparison table (base tokens × side tokens, after trimming
+ * the shared start and end) built for one summary. Bounds memory and time
+ * for short texts with many tokens as well as long ones.
+ */
 export const OVERLAP_SUMMARY_MAX_CELLS = 250_000;
+/** Most edit spans shown for one side. */
 export const OVERLAP_SUMMARY_MAX_SPANS = 4;
+/** Longest span text, in characters, shown as an exact edit. */
 export const OVERLAP_SUMMARY_MAX_SPAN_CHARS = 80;
+/** Longest passage excerpt quoted in a follow-up draft. */
 export const OVERLAP_PROMPT_MAX_EXCERPT_CHARS = 600;
+/** Longest follow-up draft. */
 export const OVERLAP_PROMPT_MAX_CHARS = 3_000;
 
+/**
+ * One short base→side edit, trimmed for display. An empty `before` is an
+ * addition; an empty `after` is a removal.
+ */
 export interface OverlapEditSpan {
   readonly before: string;
   readonly after: string;
 }
 
+/** What one side changed in a passage, relative to the base. */
 export type OverlapSideEdits =
   | { readonly kind: 'none' }
+  /** Only spacing or line breaks changed. */
   | { readonly kind: 'formatting' }
+  /** Short edits, at most {@link OVERLAP_SUMMARY_MAX_SPANS}; `more` counts the rest. */
   | {
       readonly kind: 'spans';
       readonly spans: readonly OverlapEditSpan[];
       readonly more: number;
     }
+  /** Edits too large or too many to show exactly. */
   | { readonly kind: 'added' | 'removed' | 'rewritten' };
 
+/**
+ * What choosing the other side's wording does to one side's edits. `removes`
+ * means every affected edit is confirmed absent; `may-remove` means analysis
+ * cannot establish whether at least one survives. `spans` lists shown
+ * affected edits; `more` counts affected edits not shown.
+ */
 export type OverlapEditConsequence =
   | { readonly kind: 'kept' }
   | {
@@ -30,6 +54,12 @@ export type OverlapEditConsequence =
       readonly more: number;
     };
 
+/**
+ * Exact text of one side, split so changed spans can be marked. A `removed`
+ * segment is base text the side deleted, shown struck through; it is not
+ * part of the side's text, so the side's text is the concatenation of the
+ * other segments.
+ */
 export interface OverlapQuoteSegment {
   readonly text: string;
   readonly changed: boolean;
@@ -37,14 +67,24 @@ export interface OverlapQuoteSegment {
 }
 
 export interface OverlapEditSummary {
+  /** The user's edits to this passage. */
   readonly ours: OverlapSideEdits;
+  /** The newer version's edits to this passage. */
   readonly theirs: OverlapSideEdits;
+  /**
+   * The user's wording, split into segments whose concatenation is exactly
+   * `region.ours`. Only short exact edits are marked changed.
+   */
   readonly oursSegments: readonly OverlapQuoteSegment[];
+  /** The newer wording, split the same way, with its own edits marked. */
   readonly theirsSegments: readonly OverlapQuoteSegment[];
+  /** Choosing the newer wording, for the user's edits. */
   readonly choosingTheirs: OverlapEditConsequence;
+  /** Choosing the user's wording, for the newer version's edits. */
   readonly choosingOurs: OverlapEditConsequence;
 }
 
+/** Base token range `[baseStart, baseEnd)` replaced by side `[sideStart, sideEnd)`. */
 interface Hunk {
   readonly baseStart: number;
   readonly baseEnd: number;
@@ -54,9 +94,15 @@ interface Hunk {
 
 interface SideDiff {
   readonly tokens: readonly string[];
+  /** `null` when the comparison exceeded its bounds. */
   readonly hunks: readonly Hunk[] | null;
 }
 
+/**
+ * Lossless word tokens: line breaks, other whitespace runs, numbers with
+ * their separators and a trailing percent (`1,200`, `80%`), words (with
+ * apostrophes), then any other single character.
+ */
 const TOKEN = new RegExp(
   String.raw`\r\n|\r|\n|[^\S\r\n]+|\d+(?:[.,]\d+)*%?|[\p{L}\p{M}\p{N}_'’]+|[\s\S]`,
   'gu',
@@ -68,6 +114,7 @@ function tokens(text: string): string[] {
 
 const isBlank = (token: string): boolean => token.trim().length === 0;
 
+/** Tokens `[start, baseEnd)` / `[start, sideEnd)` left after trimming the shared ends. */
 interface ChangedWindow {
   readonly start: number;
   readonly baseEnd: number;
@@ -99,6 +146,10 @@ function changedWindow(
   return { start, baseEnd, sideEnd };
 }
 
+/**
+ * Suffix LCS lengths for the window, row-major with `columns + 1` per row:
+ * cell `[i][j]` covers base[start+i..] × side[start+j..].
+ */
 function lcsTable(
   base: readonly string[],
   side: readonly string[],
@@ -122,6 +173,7 @@ function lcsTable(
   return table;
 }
 
+/** Walks the table, emitting each maximal run of unmatched tokens. */
 function walkHunks(
   base: readonly string[],
   side: readonly string[],
@@ -159,6 +211,7 @@ function walkHunks(
   return hunks;
 }
 
+/** Joins hunks separated only by a single whitespace token of the base. */
 function coalesce(base: readonly string[], hunks: readonly Hunk[]): Hunk[] {
   const merged: Hunk[] = [];
   for (const hunk of hunks) {
@@ -181,6 +234,10 @@ function coalesce(base: readonly string[], hunks: readonly Hunk[]): Hunk[] {
   return merged;
 }
 
+/**
+ * Token-level edits from `base` to `side`, coalescing edits separated by a
+ * single whitespace token. Returns `null` past {@link OVERLAP_SUMMARY_MAX_CELLS}.
+ */
 function diffTokens(
   base: readonly string[],
   side: readonly string[],
@@ -219,6 +276,7 @@ const isShortSpan = (span: OverlapEditSpan): boolean =>
   !span.before.includes('\n') &&
   !span.after.includes('\n');
 
+/** Content hunks (not spacing only), with their display spans. */
 function contentEdits(
   base: readonly string[],
   diff: SideDiff,
@@ -257,6 +315,7 @@ function sideEdits(
   };
 }
 
+/** Whether a hunk of one side overlaps a hunk of the other, by base range. */
 function touches(left: Hunk, right: Hunk): boolean {
   if (left.baseStart === left.baseEnd || right.baseStart === right.baseEnd) {
     return left.baseStart <= right.baseEnd && right.baseStart <= left.baseEnd;
@@ -266,6 +325,13 @@ function touches(left: Hunk, right: Hunk): boolean {
 
 type EditFate = 'kept' | 'removed' | 'uncertain';
 
+/**
+ * Whether the `other` wording keeps one edit of `side`. An edit the other
+ * left untouched is removed (the other keeps the base text there). The same
+ * replacement of the same base range is kept. Added text absent from the
+ * other wording is removed; anything else is uncertain — the presence of the
+ * same words elsewhere does not prove the edit survived.
+ */
 function fateOf(
   edit: { readonly hunk: Hunk; readonly span: OverlapEditSpan },
   side: SideDiff,
@@ -291,6 +357,8 @@ function fateOf(
   if (edit.span.after.length > 0) {
     return otherText.includes(edit.span.after) ? 'uncertain' : 'removed';
   }
+  // Replacing the deleted words is not the same as preserving their removal.
+  // Only the identical base-anchored edit above proves that intent survived.
   return 'uncertain';
 }
 
@@ -357,6 +425,7 @@ function quoteSegments(
     const part = sideText(hunk.sideStart, hunk.sideEnd);
     const deleted = base.slice(hunk.baseStart, hunk.baseEnd).join('');
     if (part.length === 0 && deleted.trim().length > 0) {
+      // A pure deletion: show the deleted words, struck, where they were.
       push(deleted, true, true);
     } else {
       push(part, part.trim().length > 0);
@@ -422,6 +491,11 @@ function computeSummary(region: SummaryInput): OverlapEditSummary {
   };
 }
 
+/**
+ * Bounded, browser-safe summary of a passage's edits: what each side
+ * changed relative to the base, which of those edits each choice keeps, and
+ * each side's wording split for marking. Memoized per region object.
+ */
 export function summarizeOverlapEdits(
   region: OverlapRegion,
 ): OverlapEditSummary {
@@ -432,6 +506,7 @@ export function summarizeOverlapEdits(
   return summary;
 }
 
+/** `80% → 85%`, `added “x”`, or `removed “x”`. */
 export function formatOverlapEditSpan(span: OverlapEditSpan): string {
   if (span.before.length === 0) return `added “${span.after}”`;
   if (span.after.length === 0) return `removed “${span.before}”`;
@@ -450,12 +525,19 @@ function quoted(label: string, text: string, limit: number): string {
 }
 
 export interface KeepEditsPromptInput {
+  /** The file's path relative to its root. */
   readonly path: string;
   readonly region: OverlapRegion;
+  /** 1-based passage number and the passage total, for orientation only. */
   readonly passageNumber: number;
   readonly passageCount: number;
 }
 
+/**
+ * A follow-up draft asking the agent to combine the user's edits to one
+ * passage with the newer wording. Quotes are bounded and labeled as
+ * document data; the draft never claims to list every edit when it doesn't.
+ */
 export function buildKeepEditsPrompt({
   path,
   region,
@@ -502,6 +584,9 @@ export function buildKeepEditsPrompt({
       : []),
     { label: 'The newer wording', text: region.theirs },
   ];
+  // Reserve the instructions and complete short corrections first. Share the
+  // remaining budget among labeled excerpts, including their delimiters and
+  // truncation markers, rather than slicing through edits or closing copy.
   const framing = [
     ...parts,
     ...contexts.map(({ label }) => quoted(label, '', 0)),

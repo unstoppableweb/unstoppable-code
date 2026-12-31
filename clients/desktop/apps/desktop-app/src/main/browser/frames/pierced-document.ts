@@ -1,5 +1,11 @@
 import { isCDPRecord } from './cdp-decode';
 
+/**
+ * DOM levels requested in one nested `DOM.getDocument`. Chromium's CBOR
+ * encoder fails on responses nested about 200 deep (about 100 DOM levels in
+ * Electron 42), and the failure detaches the debugger, so deeper documents
+ * are read flat instead.
+ */
 export const PIERCED_DOCUMENT_DEPTH = 48;
 
 type Send = (
@@ -7,6 +13,10 @@ type Send = (
   params: Record<string, unknown>,
 ) => Promise<unknown>;
 
+/**
+ * The whole pierced document in `DOM.getDocument({ depth: -1, pierce: true })`
+ * form, without ever requesting an unbounded nested response.
+ */
 export async function requestPiercedDocument(send: Send): Promise<unknown> {
   const response = await send('DOM.getDocument', {
     depth: PIERCED_DOCUMENT_DEPTH,
@@ -24,6 +34,7 @@ export async function requestPiercedDocument(send: Send): Promise<unknown> {
   return nested;
 }
 
+/** A node at the depth limit has children but no `children` list. */
 function hasTruncatedNode(root: unknown): boolean {
   const pending: unknown[] = [root];
   while (pending.length > 0) {
@@ -45,6 +56,11 @@ function hasTruncatedNode(root: unknown): boolean {
   return false;
 }
 
+/**
+ * Rebuilds the nested tree from `DOM.getFlattenedDocument`. Its list is in
+ * document order and each entry names its parent; shadow roots and frame
+ * documents stay nested in their host, with their own children listed flat.
+ */
 export function nestFlattenedDocument(
   value: unknown,
 ): { root: Record<string, unknown> } | undefined {

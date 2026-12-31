@@ -39,6 +39,7 @@ interface FileEntry {
   source: FileDiffSource;
 }
 
+/** Per-file annotation/open-comment counts for the review file-tree badges. */
 export interface FileBadgeCounts {
   annotations: number;
   comments: number;
@@ -48,11 +49,30 @@ function fileBadgeKey(file: ChangedFileInfo): string {
   return `${normalizeRepoKey(file.repoId)}:${file.path}`;
 }
 
+/**
+ * Row test id, disambiguated by group only where it has to be.
+ *
+ * A path can appear in both groups — a file committed on the branch and then
+ * modified again in the working tree. Keying on `repoId:path` alone
+ * produced two DOM nodes with the same id, which is a Playwright strict-mode
+ * failure (CAN-2551). The React key and the selection check already include the
+ * source.
+ *
+ * Only the committed row takes the suffix. Every existing selector across the
+ * archived viewer, code review, and the file viewer addresses an uncommitted
+ * row, so leaving that shape alone fixes the collision without a rename sweep
+ * through specs this change has nothing to do with.
+ */
 function fileRowTestId(file: ChangedFileInfo, source: FileDiffSource): string {
   const key = fileBadgeKey(file);
   return source === 'committed' ? `${key}:committed` : key;
 }
 
+/**
+ * Full status/path/rename/count description, so a row truncated by the tree's
+ * folder indentation still exposes its whole meaning on hover and to assistive
+ * technology.
+ */
 function fileRowTitle(file: ChangedFileInfo): string {
   const pathText =
     file.previousPath !== undefined
@@ -116,6 +136,7 @@ function buildTree(
     addFile(file, 'committed');
   }
 
+  // Sort children and entries alphabetically
   const sortNode = (node: TreeNode): void => {
     node.children.sort((a, b) => a.name.localeCompare(b.name));
     node.entries.sort((a, b) => a.file.path.localeCompare(b.file.path));
@@ -157,8 +178,7 @@ function FolderRow({
       type="button"
       onClick={onToggle}
       aria-expanded={expanded}
-      presentation="diff-file"
-      appearance={{ width: 'content', tone: 'secondary' }}
+      presentation="diff-folder"
       style={{ paddingLeft: `${depth * 16 + 8}px` }}
     >
       {expanded ? (
@@ -347,12 +367,30 @@ interface DiffFileTreeProps {
   onFileContextMenu?: FileContextMenu;
   collapsed: boolean;
   onToggleCollapsed: () => void;
+  /** Current expanded width of the tree, in pixels. */
   width: number;
+  /** Clamp a raw dragged width to the caller's allowed range. */
   clampWidth: (value: number) => number;
+  /** Fires once on drag mouseup with the final (already clamped) width. */
   onWidthCommit: (width: number) => void;
+  /**
+   * Optional per-file annotation/open-comment counts, keyed
+   * `${normalizeRepoKey(file.repoId)}:${file.path}` (see
+   * `@/components/code-review/codeReviewLayout`). Renders small count chips
+   * in each file row when present; no behavior change when absent.
+   */
   fileBadges?: Map<string, FileBadgeCounts>;
+  /**
+   * Unfiltered file count for the header when the passed lists are already
+   * label-filtered. Defaults to the passed lists' length.
+   */
   totalFileCount?: number;
+  /**
+   * Rows still shown under an active label filter. When it is below
+   * `totalFileCount` the header reads `N Files (S)`.
+   */
   visibleFileCount?: number;
+  /** Filter control rendered to the right of the header counter. */
   headerAccessory?: ReactNode;
   resizable?: boolean;
   hideHeader?: boolean;
@@ -421,6 +459,10 @@ export function DiffFileTree({
     });
   }, []);
 
+  // Horizontal resize. Mirrors the smoothing approach in `CommentsTray`:
+  // dragging the right-edge handle writes the panel's `width` directly to the
+  // DOM (rAF-batched) instead of re-rendering the whole tree on every move,
+  // and `onWidthCommit` fires once on mouseup so the caller can persist it.
   const panelRef = useRef<HTMLDivElement>(null);
   const lastCollapseRequest = useRef(collapseAllRequest);
   useEffect(() => {
@@ -494,6 +536,8 @@ export function DiffFileTree({
       }
       const rect = el.getBoundingClientRect();
       isResizingRef.current = true;
+      // The handle sits at the panel's right edge, so the width is the
+      // distance from its left edge to the pointer.
       scheduleWidthPaint(clampWidth(clientX - rect.left));
     },
     [clampWidth, scheduleWidthPaint],
@@ -571,6 +615,9 @@ export function DiffFileTree({
             </div>
           </Surface>
         )}
+        {/* `overflow-auto` (both axes): deeply nested paths are never
+            truncated — the rows size to `w-max` and scroll horizontally
+            instead. */}
         <div className="min-h-0 flex-1 overflow-auto px-1 py-1">
           {listView ? (
             [

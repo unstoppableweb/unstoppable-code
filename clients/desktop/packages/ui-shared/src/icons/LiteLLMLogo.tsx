@@ -1,11 +1,14 @@
-/**
- * Path data from https://github.com/BerriAI/litellm
- * Original source: MIT License
- * ui/litellm-dashboard/public/assets/logos/litellm_monogram.svg
- */
-
 import type { JSX, SVGProps } from 'react';
 
+/**
+ * LiteLLM's train, from the monogram in BerriAI/litellm (MIT)
+ * `ui/litellm-dashboard/public/assets/logos/litellm_monogram.svg`, optimized
+ * with svgo. The monogram is a tile with the train cut out of it; this draws
+ * the train alone, monochrome in `currentColor`, as the other gateway marks
+ * are: the tile's outline, traced through the edge points of its pieces, with
+ * the pieces cut out of it (`evenodd`). The viewBox pads the full-bleed tile
+ * by 2 units on a 24 grid, as OpenRouter's mark is.
+ */
 export function LiteLLMLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   return (
     <svg

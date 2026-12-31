@@ -12,17 +12,6 @@ import {
   HelperWorkerUnavailableError,
 } from '@canopy/core-runtime/node/agent/helpers';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
-import {
-  CODE_REVIEW_CHAT_PROJECT_ID,
-  PIPELINE_EDITOR_PROJECT_ID,
-  PLAN_EXPLORE_CHAT_PROJECT_ID,
-  STANDALONE_CHAT_PROJECT_ID,
-  isBotProjectId,
-} from '@canopy/protocol/chat-targets';
-import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
-import { normalizeUuid } from '@canopy/protocol/workspace-owner';
-import type { W5DaemonMetadataBinding } from '@canopy/core-runtime/node/w5/workspace-metadata/daemon-binding';
-import type { WorkspaceConfigNormalizer } from '@canopy/core-runtime/node/workspace/workspace-config-normalizer';
 import type { StructuredHelperService } from '@canopy/core-runtime/node/agent/helpers';
 import {
   PIPELINE_ADVISOR_MODEL_BLOCKED_MESSAGE,
@@ -62,29 +51,64 @@ import type {
   PreferencesModelFacts,
 } from '@canopy/protocol/preferences';
 import { createDaemonPreferenceModelFacts } from './preference-model-facts';
-import type { PersonalOrgLinkResolver } from './telemetry-sync/data-root-readers';
 
+/*
+ * Workflow Advisor's on-demand turn on core-daemon (CAN-9910 run-advisor S1).
+ * The daemon owns and writes the run's `pipeline-advisor.json`: it loads the
+ * stored run, writes `starting`, then `running`, then the report or the
+ * failure. The turn runs on the daemon's structured helper host. Its route
+ * comes over the owner channel, which answers proxy, gateway and AI Credits
+ * routes `unavailable` (CAN-9909 QR-4), so no account credential reaches
+ * the helper run. Such a turn ends `failed` with ROUTE_UNAVAILABLE_MESSAGE.
+ *
+ * Live runs' watchers stay in Electron main until the watcher handover (S2).
+ * Main keeps a manual turn for a run it watches; every other run's turn
+ * comes here. As main's one-shot turn did, a turn on a run still going keeps
+ * monitoring it with periodic reviews (unless automatic reviews cover failed
+ * runs only) and ends with its final review.
+ *
+ * Write authority is fenced to the run attempt the turn was admitted for:
+ * every write, `starting` included, first checks that the stored run is
+ * still that attempt (same start, owner lease and, for a paused run, the
+ * same pause) and that the snapshot on disk is still the one this turn last
+ * wrote, then checks both again just before its atomic rename. A retry,
+ * resume or a write by main's watcher fences the turn, also while a review
+ * runs. A turn fenced by a retry or resume releases the run: once, and only
+ * while the stored snapshot is still its own, it clears a busy or scheduled
+ * state, so no view waits on a review nobody runs. A cancel straight from a
+ * pause is the same attempt and gets its final review. A run whose state or
+ * folder was removed (worktree cleanup) is never written or recreated.
+ */
+
+/*
+ * The advisor failure text core-daemon passes on (CAN-9910 run-advisor S1).
+ * Electron main's watcher may store a provider's own error text in a run's
+ * `pipeline-advisor.json`, which can quote a request, a host path or a
+ * credential-bearing URL. Every snapshot the daemon returns or rewrites
+ * carries one of these fixed messages instead: the daemon's turn and its
+ * reads (`core.pipeline.execution.advisor.get` and `.list`) alike.
+ */
+
+/** A turn on a model route only the app can run (CAN-9909 QR-4). */
 export const PIPELINE_ADVISOR_ROUTE_UNAVAILABLE_MESSAGE =
   'Workflow Advisor could not run this model in the background. AI Credits, account proxy and model gateway models run only while the app watches the run.';
+/** The provider failed: no provider or error text is kept. */
 export const PIPELINE_ADVISOR_TURN_FAILED_MESSAGE =
   'Workflow Advisor could not finish this review.';
+/** The model's answer was not a report. */
 export const PIPELINE_ADVISOR_NO_REPORT_MESSAGE =
   'Workflow Advisor did not return a report.';
+/** The run asks for Ultra fast, which only the app can confirm. */
 export const PIPELINE_ADVISOR_SPEED_UNAVAILABLE_MESSAGE =
   'Workflow Advisor could not confirm Ultra fast in the background. Choose Regular or Fast for this workflow, or review it while the app watches the run.';
+/** The previous review failed; its stored text is not shown again. */
 export const PIPELINE_ADVISOR_PREVIOUS_FAILURE_MESSAGE =
   "Workflow Advisor's previous review did not finish.";
+/** The daemon stopped during the turn; the turn can be run again. */
 export const PIPELINE_ADVISOR_INTERRUPTED_MESSAGE =
   'Workflow Advisor was interrupted when the background service stopped. Run it again.';
-export const PIPELINE_ADVISOR_OWNER_UNAVAILABLE_MESSAGE =
-  'Workflow Advisor could not confirm which account this run belongs to. Try again in a moment.';
-export const PIPELINE_ADVISOR_OWNER_MISSING_MESSAGE =
-  "Workflow Advisor can't tell which account this run belongs to because its project's saved settings are missing or damaged. Trying again won't help.";
-export const PIPELINE_ADVISOR_OWNER_UNSUPPORTED_MESSAGE =
-  "Workflow Advisor can't review this run because the account saved with it isn't valid. Trying again won't help.";
-export const PIPELINE_ADVISOR_OWNER_MISMATCH_MESSAGE =
-  'This run belongs to a different account than the one this review was requested for. If its project just moved, try again.';
 
+/** The fixed messages passed on as they are; any other text is replaced. */
 export const PIPELINE_ADVISOR_FIXED_MESSAGES: ReadonlySet<string> = new Set([
   PIPELINE_ADVISOR_ROUTE_UNAVAILABLE_MESSAGE,
   PIPELINE_ADVISOR_TURN_FAILED_MESSAGE,
@@ -93,21 +117,13 @@ export const PIPELINE_ADVISOR_FIXED_MESSAGES: ReadonlySet<string> = new Set([
   PIPELINE_ADVISOR_INTERRUPTED_MESSAGE,
   PIPELINE_ADVISOR_MODEL_BLOCKED_MESSAGE,
   PIPELINE_ADVISOR_SPEED_UNAVAILABLE_MESSAGE,
-  PIPELINE_ADVISOR_OWNER_UNAVAILABLE_MESSAGE,
-  PIPELINE_ADVISOR_OWNER_MISSING_MESSAGE,
-  PIPELINE_ADVISOR_OWNER_UNSUPPORTED_MESSAGE,
-  PIPELINE_ADVISOR_OWNER_MISMATCH_MESSAGE,
 ]);
 
-const OWNER_STOP_MESSAGES: ReadonlySet<string> = new Set([
-  PIPELINE_ADVISOR_OWNER_MISSING_MESSAGE,
-  PIPELINE_ADVISOR_OWNER_UNSUPPORTED_MESSAGE,
-  PIPELINE_ADVISOR_OWNER_MISMATCH_MESSAGE,
-]);
-
+/** The context-window refusal, which names only a token count. */
 const CONTEXT_TOO_SMALL =
   /^Workflow Advisor was skipped: the monitor model's \d{1,3}(?:,\d{3})*-token context window can't fit the run details with room for a reply\. Choose a model with a larger context window\.$/;
 
+/** Whether a stored failure text may cross the daemon boundary as it is. */
 export function isPublicAdvisorErrorMessage(message: string): boolean {
   return (
     PIPELINE_ADVISOR_FIXED_MESSAGES.has(message) ||
@@ -115,6 +131,10 @@ export function isPublicAdvisorErrorMessage(message: string): boolean {
   );
 }
 
+/**
+ * The snapshot with its stored failure text replaced by a fixed message
+ * unless it is already one; everything else is unchanged.
+ */
 export function withPublicAdvisorError<
   T extends { readonly lastError?: { readonly message: string } | undefined },
 >(snapshot: T): T {
@@ -130,62 +150,46 @@ export function withPublicAdvisorError<
   };
 }
 
+/** How long shutdown waits for aborted turns before recording them itself. */
 export const PIPELINE_ADVISOR_CLOSE_GRACE_MS = 2_000;
+/** A turn ends within this, whatever the provider does. */
 export const PIPELINE_ADVISOR_TURN_TIMEOUT_MS = 10 * 60_000;
+/** Periodic reviews back off as main's watcher does. */
 export const PIPELINE_ADVISOR_BACKOFF_MS: readonly number[] = [
   2 * 60_000,
   5 * 60_000,
   10 * 60_000,
   15 * 60_000,
 ];
+/** While waiting for the next review, how often the run is checked. */
 export const PIPELINE_ADVISOR_STATE_POLL_MS = 30_000;
+/** The snapshot file never grows past this, as its reader bounds it. */
 const SNAPSHOT_BYTES = 4 * 1024 * 1024 - 4096;
 const FILE_NAME = 'pipeline-advisor.json';
 const EXECUTION_ID = /^[A-Za-z0-9_-]+$/;
 
-export type AdvisorWorkspaceOwnerRead =
-  | {
-      readonly authority: 'ok';
-      readonly owner: WorkOwner;
-      readonly linkedPersonalCandidate: boolean;
-    }
-  | { readonly authority: 'missing' | 'unavailable' };
-
-export function createAdvisorWorkspaceOwnerReader(
-  records: Pick<W5DaemonMetadataBinding, 'readManifest'>,
-  normalizer: Pick<WorkspaceConfigNormalizer, 'normalizeWorkspaceConfig'>,
-): (workspaceId: string) => Promise<AdvisorWorkspaceOwnerRead> {
-  return async (workspaceId) => {
-    const read = await records.readManifest(workspaceId);
-    if (read.authority === 'absent') return { authority: 'missing' };
-    const { authority, ownerMalformed, config } =
-      normalizer.normalizeWorkspaceConfig(read);
-    if (authority !== 'ok') return { authority: 'unavailable' };
-    if (ownerMalformed) return { authority: 'missing' };
-    return {
-      authority: 'ok',
-      owner: config.owner
-        ? { kind: 'organization', organizationId: config.owner.organizationId }
-        : { kind: 'personal' },
-      linkedPersonalCandidate: config.type === 'single-repo',
-    };
-  };
-}
-
 export interface DaemonPipelineAdvisorOptions {
+  /** The daemon's canonical data root. */
   readonly dataRoot: string;
+  /**
+   * The daemon's helper host, read at each turn. Production composes it
+   * wherever the operation ledger is (`composeDaemonHelperRequests`), with
+   * or without the agent host; absent, a turn fails on the route message.
+   */
   readonly helpers: () =>
     | { readonly service: StructuredHelperService }
     | undefined;
+  /** The daemon's typed preferences; absent where none are composed. */
   readonly preferences: () => Promise<PreferencesData | undefined>;
-  readonly readWorkspaceOwner?: (
-    workspaceId: string,
-  ) => Promise<AdvisorWorkspaceOwnerRead>;
-  readonly resolvePersonalOrgLink?: PersonalOrgLinkResolver;
+  /**
+   * The daemon's own model facts (its package pins): the daemon process
+   * hydrates no model catalog, so harness and thinking levels come from here.
+   */
   readonly modelFacts?: Pick<
     PreferencesModelFacts,
     'executionHarness' | 'clampThinkingLevel'
   >;
+  /** Tests only: the periodic backoff and the state check while waiting. */
   readonly timing?: {
     readonly backoffMs?: readonly number[];
     readonly statePollMs?: number;
@@ -193,17 +197,29 @@ export interface DaemonPipelineAdvisorOptions {
 }
 
 interface ActiveTurn {
+  /** The snapshot as last written. */
   snapshot: PipelineAdvisorSnapshot;
+  /**
+   * The normalized text this turn last wrote, or that was stored when it
+   * was admitted (null: none). Any other stored text means another writer.
+   */
   written: string | null;
+  /** The turn has written its snapshot once (its run folder exists). */
   started: boolean;
+  /** The stored run when the turn was admitted. */
   readonly state: ExecutionState;
   readonly attempt: RunAttempt;
   readonly workOwner: WorkOwner;
   readonly abort: AbortController;
+  /** Set while waiting for the next periodic review: ends the wait. */
   wake?: () => void;
+  /** A request asked for the next review now. */
   wakeRequested: boolean;
+  /** Why the turn stopped early: the daemon closed, or the run moved on. */
   stop?: 'closed' | 'fenced';
+  /** The interruption was recorded. */
   interrupted?: boolean;
+  /** The confined executions directory the turn writes in. */
   readonly root: string;
   readonly done: Promise<void>;
 }
@@ -217,20 +233,7 @@ function advisorUnavailable(message: string): CanopyOperationError {
   });
 }
 
-function advisorOwnerRefused(message: string): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'permission_denied',
-    message,
-    retry: { kind: 'never' },
-  });
-}
-
-function sameWorkOwner(a: WorkOwner, b: WorkOwner): boolean {
-  return a.kind === 'personal'
-    ? b.kind === 'personal'
-    : b.kind === 'organization' && a.organizationId === b.organizationId;
-}
-
+/** The confined `pipeline-executions` directory, or null. */
 async function executionsRoot(dataRoot: string): Promise<string | null> {
   const canonical = await realpath(dataRoot).catch(() => null);
   if (!canonical) return null;
@@ -248,6 +251,10 @@ function errorCode(error: unknown): unknown {
     : undefined;
 }
 
+/**
+ * The run's own data directory; never a link. Only a turn's first write
+ * creates it: a later write to a folder cleanup removed fails instead.
+ */
 async function runDirectory(
   root: string,
   executionId: string,
@@ -264,6 +271,7 @@ async function runDirectory(
   return dir;
 }
 
+/** Reads the stored snapshot, refusing links and oversized files. */
 async function readStoredSnapshot(
   root: string,
   executionId: string,
@@ -271,6 +279,7 @@ async function readStoredSnapshot(
   const dir = path.join(root, executionId);
   const file = path.join(dir, FILE_NAME);
   try {
+    // The run folder itself is never a link or junction.
     if (
       !(await lstat(dir)).isDirectory() ||
       (await realpath(dir)) !== dir ||
@@ -295,6 +304,7 @@ async function readStoredSnapshot(
   }
 }
 
+/** The snapshot's stored text: normalized, as both hosts write it. */
 function snapshotText(snapshot: PipelineAdvisorSnapshot): string {
   const normalized = normalizePipelineAdvisorSnapshot(
     snapshot,
@@ -308,6 +318,7 @@ function snapshotText(snapshot: PipelineAdvisorSnapshot): string {
   return text;
 }
 
+/** The stored snapshot's text as {@link snapshotText} gives it, or null. */
 async function storedText(
   root: string,
   executionId: string,
@@ -316,6 +327,7 @@ async function storedText(
   return stored ? snapshotText(stored) : null;
 }
 
+/** The write lost its authority: the run moved on or another host wrote. */
 class AdvisorFencedError extends Error {
   constructor() {
     super('The advisor turn no longer owns this run.');
@@ -323,6 +335,11 @@ class AdvisorFencedError extends Error {
   }
 }
 
+/**
+ * Atomically replaces the run's snapshot inside the confined run folder.
+ * `authorized` runs before the temp file is created and again right before
+ * the rename; a false answer abandons the write.
+ */
 async function writeSnapshot(
   root: string,
   snapshot: PipelineAdvisorSnapshot,
@@ -360,19 +377,24 @@ async function writeSnapshot(
   }
 }
 
+/** The portable projection the protocol returns: no host paths. */
 function portable(
   snapshot: PipelineAdvisorSnapshot,
 ): CorePipelineAdvisorSnapshot {
   return CorePipelineAdvisorSnapshotSchema.parse(snapshot);
 }
 
+/** Maps a helper failure to a fixed message: no route or provider text. */
 function turnFailure(error: unknown): Error {
   if (error instanceof PipelineAdvisorContextTooSmallError) return error;
   if (error instanceof Error) {
+    // This module's own fixed messages.
     if (PIPELINE_ADVISOR_FIXED_MESSAGES.has(error.message))
       return new Error(error.message);
     if (error instanceof HelperPolicyBlockedError)
       return new Error(PIPELINE_ADVISOR_MODEL_BLOCKED_MESSAGE);
+    // The owner keeps proxy, gateway and AI Credits routes (CAN-9909 QR-4),
+    // and any other owner refusal, to itself.
     if (
       error instanceof AgentHostRequestRefusedError ||
       error instanceof HelperWorkerUnavailableError ||
@@ -389,15 +411,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * The run attempt a turn reviews, from durable fields of the stored run: a
+ * retry restarts `started_at`, a new owner takes another lease epoch, and a
+ * resume (or any end) of a paused run closes its pause window.
+ */
 interface RunAttempt {
   readonly startedAt: string;
   readonly terminal: boolean;
   readonly leaseEpoch: number | undefined;
+  /** The run was paused when the turn was admitted, in this pause. */
   readonly paused: boolean;
   readonly pausedAt: string | undefined;
+  /** The run's banked pause time when the turn was admitted. */
   readonly pausedMs: number;
-  readonly executionContext: string;
-  readonly projectId: string | undefined;
 }
 
 function attemptOf(state: ExecutionState): RunAttempt {
@@ -408,15 +435,23 @@ function attemptOf(state: ExecutionState): RunAttempt {
     paused: state.status === 'paused',
     pausedAt: state.paused_at,
     pausedMs: state.paused_ms ?? 0,
-    executionContext: state.execution_context ?? 'personal',
-    projectId: state.project_id,
   };
 }
 
+/**
+ * Whether a run admitted while paused ended straight from that pause (a
+ * cancel): an end closes the pause window at `completed_at`, banking all of
+ * it, while a resume closes it earlier, before the run works again. Such a
+ * run is still the turn's attempt and gets its final review.
+ */
 function endedFromPause(attempt: RunAttempt, state: ExecutionState): boolean {
   if (!isTerminalPipelineStatus(state.status) || state.paused_at !== undefined)
     return false;
   const pausedAt = Date.parse(attempt.pausedAt ?? '');
+  // An older run saved its pause without `paused_at`, so neither a cancel
+  // nor a resume banks it. Only a cancel ends a run straight from its
+  // pause, so only a cancel with the pause clock unchanged counts; a resume
+  // that ends any other way stays fenced, however quickly it ends.
   if (Number.isNaN(pausedAt))
     return (
       state.status === 'cancelled' &&
@@ -430,12 +465,11 @@ function endedFromPause(attempt: RunAttempt, state: ExecutionState): boolean {
   );
 }
 
+/** Whether the stored run is no longer the attempt the turn reviews. */
 function attemptChanged(attempt: RunAttempt, state: ExecutionState): boolean {
   return (
     state.started_at !== attempt.startedAt ||
     state.owner_lease_epoch !== attempt.leaseEpoch ||
-    (state.execution_context ?? 'personal') !== attempt.executionContext ||
-    state.project_id !== attempt.projectId ||
     (attempt.terminal && !isTerminalPipelineStatus(state.status)) ||
     (attempt.paused &&
       (state.status !== 'paused' || state.paused_at !== attempt.pausedAt) &&
@@ -447,9 +481,11 @@ export interface DaemonPipelineAdvisor {
   run(
     params: WorkerPipelineAdvisorRunParams,
   ): Promise<WorkerPipelineAdvisorRunResult>;
+  /** Aborts every turn, records each as interrupted, and waits for the writes. */
   close(): Promise<void>;
 }
 
+/** Waits `ms`, or less once the signal aborts or the armed wake is called. */
 function pause(
   ms: number,
   signal: AbortSignal,
@@ -475,12 +511,14 @@ export function createDaemonPipelineAdvisor(
     options.modelFacts ??
     createDaemonPreferenceModelFacts({ platform: process.platform });
   const active = new Map<string, ActiveTurn>();
+  // One write at a time per run, in order.
   const writes = new Map<string, Promise<void>>();
   let closed = false;
   const backoffMs = options.timing?.backoffMs ?? PIPELINE_ADVISOR_BACKOFF_MS;
   const statePollMs =
     options.timing?.statePollMs ?? PIPELINE_ADVISOR_STATE_POLL_MS;
 
+  /** The stored run; null once it is removed or unreadable. */
   const storedState = (
     root: string,
     executionId: string,
@@ -489,75 +527,11 @@ export function createDaemonPipelineAdvisor(
       .then((state) => (state?.id === executionId ? state : null))
       .catch(() => null);
 
-  const resolveRunWorkOwner = async (
-    state: ExecutionState,
-  ): Promise<WorkOwner | 'unsupported' | 'missing' | 'unavailable'> => {
-    const recorded = parseWorkspaceContext(
-      state.execution_context ?? 'personal',
-    );
-    const workspaceId = state.project_id;
-    if (
-      !recorded ||
-      workspaceId === PLAN_EXPLORE_CHAT_PROJECT_ID ||
-      workspaceId === CODE_REVIEW_CHAT_PROJECT_ID
-    )
-      return 'unsupported';
-    if (
-      !workspaceId ||
-      isBotProjectId(workspaceId) ||
-      workspaceId === PIPELINE_EDITOR_PROJECT_ID ||
-      workspaceId === STANDALONE_CHAT_PROJECT_ID
-    )
-      return { kind: 'personal' };
-    const workspace = await options
-      .readWorkspaceOwner?.(workspaceId)
-      .catch(() => undefined);
-    if (!workspace) return 'unavailable';
-    if (workspace.authority !== 'ok') return workspace.authority;
-    if (workspace.owner.kind === 'organization') {
-      const organizationId = normalizeUuid(workspace.owner.organizationId);
-      return organizationId === null
-        ? 'missing'
-        : { kind: 'organization', organizationId };
-    }
-    if (recorded.kind !== 'organization' || !workspace.linkedPersonalCandidate)
-      return { kind: 'personal' };
-    const { organizationId } = recorded;
-    const link = await options
-      .resolvePersonalOrgLink?.(workspaceId, organizationId)
-      .catch(() => undefined);
-    if (link === 'linked') return { kind: 'organization', organizationId };
-    return link === 'unlinked' ? { kind: 'personal' } : 'unavailable';
-  };
-
-  const ownerProblem = async (turn: ActiveTurn): Promise<string | null> => {
-    const owner = await resolveRunWorkOwner(turn.state);
-    if (owner === 'unavailable')
-      return PIPELINE_ADVISOR_OWNER_UNAVAILABLE_MESSAGE;
-    if (owner === 'missing') return PIPELINE_ADVISOR_OWNER_MISSING_MESSAGE;
-    if (owner === 'unsupported')
-      return PIPELINE_ADVISOR_OWNER_UNSUPPORTED_MESSAGE;
-    return sameWorkOwner(turn.workOwner, owner)
-      ? null
-      : PIPELINE_ADVISOR_OWNER_MISMATCH_MESSAGE;
-  };
-
-  const verifyWorkOwner = async (
-    state: ExecutionState,
-    requested: WorkOwner,
-  ): Promise<WorkOwner> => {
-    const owner = await resolveRunWorkOwner(state);
-    if (owner === 'unavailable')
-      throw advisorUnavailable(PIPELINE_ADVISOR_OWNER_UNAVAILABLE_MESSAGE);
-    if (owner === 'missing')
-      throw advisorUnavailable(PIPELINE_ADVISOR_OWNER_MISSING_MESSAGE);
-    if (owner === 'unsupported')
-      throw advisorOwnerRefused(PIPELINE_ADVISOR_OWNER_UNSUPPORTED_MESSAGE);
-    if (!sameWorkOwner(requested, owner))
-      throw advisorOwnerRefused(PIPELINE_ADVISOR_OWNER_MISMATCH_MESSAGE);
-    return owner;
-  };
-
+  /**
+   * Whether the turn may still write: its run still exists, is the attempt
+   * it was admitted for, and the stored snapshot is the one it last wrote,
+   * so no other host wrote since.
+   */
   const authorized = async (turn: ActiveTurn): Promise<boolean> => {
     const state = await storedState(turn.root, turn.state.id);
     if (!state || attemptChanged(turn.attempt, state)) return false;
@@ -572,6 +546,11 @@ export function createDaemonPipelineAdvisor(
     turn.abort.abort();
   };
 
+  /** Writes the turn's snapshot under its fence, in order per run. */
+  /**
+   * The release of a fenced turn: no other host wrote since this turn's
+   * last write, and the run still exists. The run attempt may have moved on.
+   */
   const unchangedSince = async (turn: ActiveTurn): Promise<boolean> => {
     if (!(await storedState(turn.root, turn.state.id))) return false;
     const stored = await storedText(turn.root, turn.state.id).catch(
@@ -607,6 +586,10 @@ export function createDaemonPipelineAdvisor(
     return next;
   };
 
+  /**
+   * A turn's write. A fenced write, or one into a run folder cleanup
+   * removed, stops the turn: it never writes for that run again.
+   */
   const save = async (
     turn: ActiveTurn,
     snapshot: PipelineAdvisorSnapshot,
@@ -621,6 +604,12 @@ export function createDaemonPipelineAdvisor(
     }
   };
 
+  /**
+   * What follows a non-final review, decided before its result is written
+   * so the stored snapshot never reads settled while a review is still due:
+   * the final review once the run ended, else periodic reviews while
+   * automatic reviews cover every run, as main's one-shot turn did.
+   */
   async function followUp(
     turn: ActiveTurn,
     next: PipelineAdvisorSnapshot,
@@ -637,6 +626,7 @@ export function createDaemonPipelineAdvisor(
       : null;
   }
 
+  /** One review. Answers which review follows it, if any. */
   async function reviewOnce(
     turn: ActiveTurn,
     requested: PipelineAdvisorTurnKind,
@@ -649,9 +639,9 @@ export function createDaemonPipelineAdvisor(
       fence(turn);
       return null;
     }
-    const problem = await ownerProblem(turn);
     const preferences =
       (await options.preferences().catch(() => undefined)) ?? admitted;
+    // A run that ended since the request gets its final review.
     const kind: PipelineAdvisorTurnKind =
       requested !== 'final' && isTerminalPipelineStatus(state.status)
         ? 'final'
@@ -665,8 +655,8 @@ export function createDaemonPipelineAdvisor(
         lastUpdatedAt: new Date().toISOString(),
       });
       if (signal.aborted) return null;
-      if (problem !== null) throw new Error(problem);
       const { snapshot } = turn;
+      // Ultra fast is admitted only against the app's model catalog.
       if (
         snapshot.provider === 'codex' &&
         readCodexSpeedRecord(state.model_config) === 'ultrafast'
@@ -680,6 +670,9 @@ export function createDaemonPipelineAdvisor(
           pipelineStatus: state.status,
           digest,
         });
+      // The route is resolved inside the helper host and the daemon hydrates
+      // no model catalog, so the digest is cut to the input's conservative
+      // fallback window: smaller, never too large for the route.
       const budget = resolvePipelineAdvisorInputBudget({
         contextWindow: undefined,
         instructions: `${PIPELINE_ADVISOR_SYSTEM_PROMPT}\n${JSON.stringify(
@@ -700,14 +693,21 @@ export function createDaemonPipelineAdvisor(
         label: 'Workflow Advisor',
         model: snapshot.model,
         thinkingLevel: snapshot.thinkingLevel,
+        // The run's speed, as main's advisor turn applied it.
         ...(state.model_config !== undefined && {
           modelConfig: state.model_config,
         }),
+        // As main's advisor turn: no saved Claude session, and a retry
+        // starts a new one with the whole bounded digest.
         ephemeralSession: true,
+        // As main's advisor turn: a Codex answer that is not a schema-valid
+        // JSON report is asked for again on a new thread.
         retryMalformedOutput: true,
         ...(state.project_id !== undefined && {
           workspaceId: state.project_id,
         }),
+        // The run's own owner, never live navigation: policy and route both
+        // bind to it.
         workOwner: turn.workOwner,
         cwd: executionDataDir,
         systemPrompt: PIPELINE_ADVISOR_SYSTEM_PROMPT,
@@ -716,12 +716,14 @@ export function createDaemonPipelineAdvisor(
         maxTurns: 2,
         timeoutMs: PIPELINE_ADVISOR_TURN_TIMEOUT_MS,
         localMemoryEnabled: preferences.localMemoryEnabled === true,
+        // Unattended: never spends AI Credits on its own.
         routing: {
           onDeviceOnly: false,
           allowNoNativeAuthFallback: false,
         },
         policyRefusalMessage: PIPELINE_ADVISOR_MODEL_BLOCKED_MESSAGE,
         signal,
+        // The digest is workflow output: no settings, plugin, MCP or tool.
         isolated: true,
         isResult: (value): value is Record<string, unknown> => {
           if (!isRecord(value)) return false;
@@ -731,6 +733,7 @@ export function createDaemonPipelineAdvisor(
       });
       if (signal.aborted) return null;
       if (report === null) throw new Error(PIPELINE_ADVISOR_NO_REPORT_MESSAGE);
+      // A removed run fails the write below; its report is never stored.
       const latest = (await storedState(root, state.id)) ?? state;
       next = applyAdvisorSuccess(
         turn.snapshot,
@@ -748,14 +751,12 @@ export function createDaemonPipelineAdvisor(
       if (signal.aborted) return null;
       const failure = turnFailure(error);
       const unrecoverable =
-        failure instanceof PipelineAdvisorContextTooSmallError ||
-        OWNER_STOP_MESSAGES.has(failure.message);
+        failure instanceof PipelineAdvisorContextTooSmallError;
       next = applyAdvisorFailure(
         turn.snapshot,
         failure,
         kind === 'final' || unrecoverable,
-        !unrecoverable ||
-          failure.message === PIPELINE_ADVISOR_OWNER_MISMATCH_MESSAGE,
+        !unrecoverable,
       );
       if (unrecoverable) {
         await save(turn, next).catch(() => undefined);
@@ -780,6 +781,11 @@ export function createDaemonPipelineAdvisor(
     return signal.aborted ? null : follows;
   }
 
+  /**
+   * Waits for the next periodic review, checking the run meanwhile: one that
+   * ended gets its final review now, and one that moved on (retry, resume,
+   * removal) fences the turn. A request for a review runs it now.
+   */
   async function waitForNext(
     turn: ActiveTurn,
   ): Promise<'final' | 'periodic' | null> {
@@ -811,11 +817,15 @@ export function createDaemonPipelineAdvisor(
     }
   }
 
+  /** The turn's reviews: the requested one, then any that follow it. */
   async function monitor(
     turn: ActiveTurn,
     kind: PipelineAdvisorTurnKind,
     preferences: PreferencesData,
   ): Promise<void> {
+    // A retry, resume or removal fences the turn while a review runs too,
+    // not only once the review ends, and a moved-on run is released at once:
+    // never after a provider that may not see the abort.
     const check = setInterval(() => {
       void storedState(turn.root, turn.state.id).then((state) => {
         if (state && !attemptChanged(turn.attempt, state)) return;
@@ -838,6 +848,12 @@ export function createDaemonPipelineAdvisor(
     }
   }
 
+  /**
+   * A fenced turn hands the run on without a busy or scheduled snapshot,
+   * so no view waits on a review nobody runs. Written once, and only while
+   * the stored snapshot is still this turn's own: a write by main's watcher
+   * (or any other host) wins, and a removed run is never recreated.
+   */
   async function release(turn: ActiveTurn): Promise<void> {
     const busy =
       turn.snapshot.status === 'starting' || turn.snapshot.status === 'running';
@@ -851,6 +867,7 @@ export function createDaemonPipelineAdvisor(
     await releaseUnchecked(turn, busy);
   }
 
+  /** {@link release}'s write, once its caller has claimed the turn's end. */
   async function releaseUnchecked(
     turn: ActiveTurn,
     busy: boolean,
@@ -867,6 +884,11 @@ export function createDaemonPipelineAdvisor(
     ).catch(() => undefined);
   }
 
+  /**
+   * A stopping daemon leaves no busy or scheduled snapshot behind: a busy
+   * one reads as interrupted and can run again, a scheduled one loses its
+   * next review time. Written once, under the turn's fence.
+   */
   async function interrupt(turn: ActiveTurn): Promise<void> {
     const busy =
       turn.snapshot.status === 'starting' || turn.snapshot.status === 'running';
@@ -879,6 +901,7 @@ export function createDaemonPipelineAdvisor(
     turn.interrupted = true;
     const state = await storedState(turn.root, turn.state.id);
     if (!state) return;
+    // The run moved on while the daemon stopped: released, not interrupted.
     if (attemptChanged(turn.attempt, state)) {
       await releaseUnchecked(turn, busy);
       return;
@@ -899,6 +922,7 @@ export function createDaemonPipelineAdvisor(
     ).catch(() => undefined);
   }
 
+  /** The turn's starting snapshot, and the stored text it was built from. */
   async function prepare(
     root: string,
     state: ExecutionState,
@@ -910,6 +934,7 @@ export function createDaemonPipelineAdvisor(
     const existing = await readStoredSnapshot(root, state.id);
     if (existing) {
       const stored = snapshotText(existing);
+      // Stored paths are re-derived here: they never select files.
       const located = withPublicAdvisorError({
         ...existing,
         executionDataDir: path.join(root, state.id),
@@ -954,6 +979,10 @@ export function createDaemonPipelineAdvisor(
   const stopping = (): CanopyOperationError =>
     advisorUnavailable('The background service is stopping.');
 
+  /**
+   * A request for a run whose turn is active joins it; one waiting for its
+   * next periodic review runs that review now.
+   */
   const join = (turn: ActiveTurn): WorkerPipelineAdvisorRunResult => {
     const wake = turn.wake;
     if (!wake || turn.abort.signal.aborted)
@@ -970,28 +999,17 @@ export function createDaemonPipelineAdvisor(
     };
   };
 
-  const joinAs = (
-    turn: ActiveTurn,
-    owner: WorkOwner,
-  ): WorkerPipelineAdvisorRunResult => {
-    if (!sameWorkOwner(turn.workOwner, owner))
-      throw advisorOwnerRefused(PIPELINE_ADVISOR_OWNER_MISMATCH_MESSAGE);
-    return join(turn);
-  };
-
   return {
     async run({ executionId, workOwner }) {
       if (closed) throw stopping();
       if (!EXECUTION_ID.test(executionId) || isWindowsDeviceName(executionId))
         throw pipelineExecutionNotFoundError();
+      const running = active.get(executionId);
+      if (running) return join(running);
       const root = await executionsRoot(options.dataRoot);
       if (!root) throw pipelineExecutionNotFoundError();
       const state = await storedState(root, executionId);
       if (!state) throw pipelineExecutionNotFoundError();
-      const verifiedOwner = await verifyWorkOwner(state, workOwner);
-      if (closed) throw stopping();
-      const running = active.get(executionId);
-      if (running) return joinAs(running, verifiedOwner);
       const preferences = await options.preferences();
       if (!preferences)
         throw advisorUnavailable('Workflow Advisor settings are unavailable.');
@@ -1006,9 +1024,11 @@ export function createDaemonPipelineAdvisor(
           : 'periodic';
       if (kind === 'final' && shouldSkipFinalTurn(snapshot, state))
         return { snapshot: portable(snapshot), started: false };
+      // Rechecked after every wait: a closing daemon admits no turn, and a
+      // turn that started while this request loaded wins.
       if (closed) throw stopping();
       const winner = active.get(executionId);
-      if (winner) return joinAs(winner, verifiedOwner);
+      if (winner) return join(winner);
       snapshot = {
         ...snapshot,
         status: 'starting',
@@ -1024,7 +1044,7 @@ export function createDaemonPipelineAdvisor(
         wakeRequested: false,
         state,
         attempt: attemptOf(state),
-        workOwner: verifiedOwner,
+        workOwner,
         abort: new AbortController(),
         done: new Promise<void>((resolve) => {
           finish = resolve;
@@ -1032,6 +1052,8 @@ export function createDaemonPipelineAdvisor(
       };
       active.set(executionId, turn);
       try {
+        // Fenced as every write: the run must still be the admitted attempt
+        // and its snapshot the one read above.
         await persist(turn, snapshot);
       } catch (error) {
         active.delete(executionId);
@@ -1058,6 +1080,8 @@ export function createDaemonPipelineAdvisor(
         turn.stop ??= 'closed';
         turn.abort.abort();
       }
+      // A turn waiting on its owner (a policy or route answer) may not see
+      // the abort: shutdown never waits on it past a short grace.
       let grace: ReturnType<typeof setTimeout> | undefined;
       await Promise.race([
         Promise.all(turns.map((turn) => turn.done)),
@@ -1077,5 +1101,6 @@ export function createDaemonPipelineAdvisor(
   };
 }
 
+/** The instruction this advisor serves on the daemon's pipelines module. */
 export const DAEMON_PIPELINE_ADVISOR_DEFINITIONS =
   WORKER_PIPELINE_ADVISOR_INSTRUCTION_DEFINITIONS;

@@ -27,6 +27,7 @@ import { FormField } from '../primitives/FormField';
 import { ListRow } from '../primitives/ListRow';
 import { Inline, Stack } from '../primitives/Stack';
 
+/** Each action opens a dedicated step in the same project dialog. */
 export interface ProjectSource {
   readonly label: string;
   readonly icon: AppIcon;
@@ -116,6 +117,8 @@ export function ProjectSources({
   readonly sources: readonly ProjectSource[];
   readonly autoFocus?: boolean;
 }): JSX.Element | null {
+  // The host keeps this component mounted with an empty list while a step
+  // is open. Back returns keyboard focus to the action that opened it.
   const [lastAction, setLastAction] = useState<string>();
   if (sources.length === 0) return null;
   const first = sources.find((source) => !source.disabled);
@@ -174,6 +177,8 @@ export interface ProjectNameInputProps {
   readonly onAppearanceChange?: (choice: ProjectAppearance) => void;
 }
 
+// Several settings colors share a badge hue. Keep the first representative
+// so the purple swatch also selects purple in project settings.
 const palette = WORKSPACE_COLOR_PALETTE.map((value) => ({
   value,
   label: value,

@@ -32,13 +32,28 @@ import {
 } from '@canopy/protocol/skills';
 import { CanopyOperationError } from '../../../runtime/errors';
 
+/** Maximum number of live package analyses retained in memory at once. */
 export const PACKAGE_ANALYSIS_REGISTRY_LIMIT = 8;
 
+/**
+ * Once `prepareCommit` returns `ready`, keep the analysis record readable for
+ * at least this long so multi-blob uploads do not lose blobs mid-flight. It
+ * covers the desktop's ten-minute package upload deadline with margin.
+ */
 export const PACKAGE_ANALYSIS_COMMIT_READ_GRACE_MS = 15 * 60 * 1000;
 
+/**
+ * Records inside their commit read grace do not count toward the ordinary
+ * limit, but never more than this many records are retained in total.
+ */
 export const PACKAGE_ANALYSIS_REGISTRY_HARD_LIMIT =
   PACKAGE_ANALYSIS_REGISTRY_LIMIT * 2;
 
+/**
+ * Bounded, order-independent digest of one directory's sorted
+ * `name\0type` entries. Producers send this instead of the raw listing so a
+ * huge directory never makes a registration exceed protocol bounds.
+ */
 export function packageAnalysisDirectoryEntriesDigest(
   entries: readonly string[],
 ): { readonly entriesSha256: string; readonly entryCount: number } {
@@ -52,14 +67,18 @@ export function packageAnalysisDirectoryEntriesDigest(
 }
 
 function base64CharValue(code: number): number {
-  if (code >= 65 && code <= 90) return code - 65;
-  if (code >= 97 && code <= 122) return code - 71;
-  if (code >= 48 && code <= 57) return code + 4;
-  if (code === 43) return 62;
-  if (code === 47) return 63;
+  if (code >= 65 && code <= 90) return code - 65; // A-Z
+  if (code >= 97 && code <= 122) return code - 71; // a-z
+  if (code >= 48 && code <= 57) return code + 4; // 0-9
+  if (code === 43) return 62; // +
+  if (code === 47) return 63; // /
   return -1;
 }
 
+/**
+ * Stack-safe O(n) RFC 4648 strict base64 validator. Avoids recursive regex
+ * backtracking that throws `RangeError` on multi-megabyte payloads.
+ */
 export function isValidStrictBase64(value: string): boolean {
   const len = value.length;
   if (len === 0) return true;
@@ -77,6 +96,7 @@ export function isValidStrictBase64(value: string): boolean {
       return false;
     }
   }
+  // Enforce canonical zero trailing bits on padded base64 encodings.
   if (pad === 2) {
     return (base64CharValue(value.charCodeAt(len - 3)) & 0x0f) === 0;
   }
@@ -131,6 +151,17 @@ interface StoredPackageAnalysisRecord extends StoredRegistrationFields {
   cloudCopyAccountId?: string;
   cloudCopyAudience?: CatalogPackageAnalysisCloudCopyAudience;
   preparedUntilMs?: number;
+}
+
+export interface PackageAnalysisRegistryOptions {
+  readonly now?: () => number;
+  readonly limit?: number;
+  readonly hardLimit?: number;
+  readonly commitReadGraceMs?: number;
+  readonly checkStaleness?: (input: {
+    readonly sourceDirectories: readonly StoredSourceDirectory[];
+    readonly sourceStats: readonly StoredSourceStat[];
+  }) => Promise<boolean>;
 }
 
 export interface PackageAnalysisRegistry {
@@ -195,6 +226,10 @@ function registrationFieldsEqual(
   );
 }
 
+/**
+ * Selects the manifest resources and bindings for the required closure plus
+ * any caller-selected optional resources. Pure over protocol DTOs.
+ */
 export function selectPackageManifestForAnalysis(
   manifest: CatalogPackageManifestV1,
   selectedOptionalResourceIds: readonly string[],
@@ -289,6 +324,10 @@ export function selectPackageManifestForAnalysis(
   };
 }
 
+/**
+ * Computes deterministic consent facts for an analysis summary and selected
+ * optional resources.
+ */
 export function consentFactsForSummary(
   summary: CatalogPackageAnalysisSummary,
   selectedOptionalResourceIds: readonly string[],
@@ -323,6 +362,11 @@ export function consentFactsForSummary(
   };
 }
 
+/**
+ * Verifies whether any recorded source directory or file changed on disk since
+ * the package was analyzed. Returns only a boolean; never surfaces filesystem
+ * contents or OS errors over the protocol.
+ */
 export async function defaultCheckPackageAnalysisStaleness(input: {
   readonly sourceDirectories: readonly StoredSourceDirectory[];
   readonly sourceStats: readonly StoredSourceStat[];
@@ -374,10 +418,16 @@ export async function defaultCheckPackageAnalysisStaleness(input: {
   return false;
 }
 
+/** Non-blocking open so a FIFO swapped in for a source never stalls open(). */
 const SOURCE_OPEN_FLAGS =
   fsConstants.O_RDONLY |
   ('O_NONBLOCK' in fsConstants ? fsConstants.O_NONBLOCK : 0);
 
+/**
+ * Verifies and hashes one source through a single open handle, so the
+ * regular-file, size and mtime checks apply to the exact bytes read, and the
+ * read itself never exceeds the recorded size (plus one byte to detect growth).
+ */
 async function sourceFileChanged(source: StoredSourceStat): Promise<boolean> {
   if (source.size > PIPELINE_PACKAGE_MAX_FILE_BYTES) return true;
   const handle = await fs.open(source.path, SOURCE_OPEN_FLAGS);
@@ -462,32 +512,58 @@ function decodeAndVerifyBlobs(
   return blobs;
 }
 
-export function createPackageAnalysisRegistry(): PackageAnalysisRegistry {
+/**
+ * Creates the sole-owner in-memory registry for capability and pipeline package
+ * analyses (CAN-9911).
+ */
+export function createPackageAnalysisRegistry(
+  options: PackageAnalysisRegistryOptions = {},
+): PackageAnalysisRegistry {
+  const now = options.now ?? ((): number => Date.now());
+  const limit = options.limit ?? PACKAGE_ANALYSIS_REGISTRY_LIMIT;
+  const hardLimit = Math.max(
+    limit,
+    options.hardLimit ?? PACKAGE_ANALYSIS_REGISTRY_HARD_LIMIT,
+  );
+  const commitReadGraceMs =
+    options.commitReadGraceMs ?? PACKAGE_ANALYSIS_COMMIT_READ_GRACE_MS;
+  const checkStaleness =
+    options.checkStaleness ?? defaultCheckPackageAnalysisStaleness;
   const records = new Map<string, StoredPackageAnalysisRecord>();
   let nextGeneration = 1;
 
   const effectiveExpiresAtMs = (record: StoredPackageAnalysisRecord): number =>
     Math.max(Date.parse(record.summary.expiresAt), record.preparedUntilMs ?? 0);
 
+  /**
+   * `admitted` is a record registered in this same call: it is never evicted,
+   * so a successful registration is always inspectable afterwards.
+   */
   const prune = (admitted?: string): void => {
-    const current = Date.now();
+    const current = now();
     for (const [id, record] of Array.from(records.entries())) {
       if (effectiveExpiresAtMs(record) <= current) {
         records.delete(id);
       }
     }
+    // Evict the oldest records outside their commit read grace first, so a
+    // prepared upload keeps its blobs while new reviews arrive.
+    // The ordinary limit counts only records outside their commit read grace,
+    // so prepared uploads never crowd out new reviews (or get evicted by them).
     const unprepared = Array.from(records.entries())
       .filter(([, record]) => (record.preparedUntilMs ?? 0) <= current)
       .map(([id]) => id);
-    let excess = unprepared.length - PACKAGE_ANALYSIS_REGISTRY_LIMIT;
+    let excess = unprepared.length - limit;
     for (const id of unprepared) {
       if (excess <= 0) break;
       if (id === admitted) continue;
       records.delete(id);
       excess -= 1;
     }
+    // Prepared records fill the headroom up to the hard cap; past it the
+    // oldest go, never the record just admitted.
     for (const id of Array.from(records.keys())) {
-      if (records.size <= PACKAGE_ANALYSIS_REGISTRY_HARD_LIMIT) break;
+      if (records.size <= hardLimit) break;
       if (id === admitted) continue;
       records.delete(id);
     }
@@ -498,7 +574,7 @@ export function createPackageAnalysisRegistry(): PackageAnalysisRegistry {
   ): StoredPackageAnalysisRecord | undefined => {
     prune();
     const record = records.get(analysisId);
-    if (!record || effectiveExpiresAtMs(record) <= Date.now()) {
+    if (!record || effectiveExpiresAtMs(record) <= now()) {
       records.delete(analysisId);
       return undefined;
     }
@@ -545,10 +621,9 @@ export function createPackageAnalysisRegistry(): PackageAnalysisRegistry {
         ...(params.skill !== undefined ? { skill: params.skill } : {}),
       };
       const existing = records.get(params.summary.analysisId);
-      if (
-        existing !== undefined &&
-        effectiveExpiresAtMs(existing) > Date.now()
-      ) {
+      if (existing !== undefined && effectiveExpiresAtMs(existing) > now()) {
+        // Idempotent registration retries keep the existing generation and any
+        // already-recorded cloud-copy consent binding intact.
         if (registrationFieldsEqual(existing, candidate)) {
           return {
             analysisId: existing.summary.analysisId,
@@ -586,6 +661,8 @@ export function createPackageAnalysisRegistry(): PackageAnalysisRegistry {
       if (!record || (!record.cloudCopy && record.skill?.cloudCopy !== true)) {
         return false;
       }
+      // Once bound, an identical retry is idempotent while any change to either
+      // the consented account or audience is refused.
       if (
         record.cloudCopyAccountId !== undefined ||
         record.cloudCopyAudience !== undefined
@@ -691,6 +768,7 @@ export function createPackageAnalysisRegistry(): PackageAnalysisRegistry {
           return { status: 'share_source_mismatch' };
         }
       }
+      // Load-bearing even when blocked analyses retain a partial manifest.
       if (record.summary.state !== 'ready' || !record.summary.manifest) {
         return {
           status: 'blocked',
@@ -700,10 +778,12 @@ export function createPackageAnalysisRegistry(): PackageAnalysisRegistry {
         };
       }
       const expectedGeneration = record.generation;
-      const stale = await defaultCheckPackageAnalysisStaleness({
+      const stale = await checkStaleness({
         sourceDirectories: record.sourceDirectories,
         sourceStats: record.sourceStats,
       });
+      // Re-verify the exact generation is still live; never delete a newer
+      // replacement record registered while staleness ran.
       const current = records.get(params.analysisId);
       if (current === undefined || current.generation !== expectedGeneration) {
         return { status: 'missing' };
@@ -712,7 +792,7 @@ export function createPackageAnalysisRegistry(): PackageAnalysisRegistry {
         records.delete(params.analysisId);
         return { status: 'stale' };
       }
-      if (effectiveExpiresAtMs(current) <= Date.now()) {
+      if (effectiveExpiresAtMs(current) <= now()) {
         records.delete(params.analysisId);
         return { status: 'missing' };
       }
@@ -731,9 +811,11 @@ export function createPackageAnalysisRegistry(): PackageAnalysisRegistry {
       if (!current.summary.manifest) {
         return { status: 'blocked' };
       }
+      // Keep the prepared record readable across its multi-blob upload window
+      // and move it to the newest slot so concurrent analyses evict older ones.
       current.preparedUntilMs = Math.max(
         current.preparedUntilMs ?? 0,
-        Date.now() + PACKAGE_ANALYSIS_COMMIT_READ_GRACE_MS,
+        now() + commitReadGraceMs,
       );
       records.delete(params.analysisId);
       records.set(params.analysisId, current);

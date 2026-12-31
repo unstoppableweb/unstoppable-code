@@ -3,7 +3,6 @@ import { createRequire } from 'node:module';
 import { constants, setPriority } from 'node:os';
 import { join } from 'node:path';
 import { connectExecutionHostChannel } from '@canopy/core-platform/execution-host/channel';
-import { createProcessGroupReader } from '@canopy/core-platform/execution-host/process-group-reader';
 import type {
   TerminalProcessPort,
   TerminalPtyPort,
@@ -15,6 +14,12 @@ import {
   createWindowsDrainOwned,
   windowsTaskkillPath,
 } from '../terminal-host-processes';
+
+// The daemon's terminal host (CAN-5088): the terminal engine over the
+// daemon's own Node-ABI node-pty, staged beside the executable as node-pty/
+// (CAN-5068), so a native PTY fault ends this process and its terminals only.
+// On Windows node-pty runs ConPTY, and this host starts suspended inside its
+// own kill-on-close job object, so its terminals end with it (CAN-5091).
 
 function isPtyModule(value: unknown): value is TerminalPtyPort {
   return (
@@ -48,7 +53,9 @@ function assertPid(pid: number): void {
 function lowerPriority(pid: number): void {
   try {
     setPriority(pid, constants.priority.PRIORITY_BELOW_NORMAL);
-  } catch {}
+  } catch {
+    // Priority is advisory.
+  }
 }
 
 function createPosixProcesses(
@@ -73,17 +80,21 @@ function createPosixProcesses(
         try {
           return exists(-pid);
         } catch (error) {
+          // An unsignalable group member leaves nothing waitable by this host.
           if (errnoCode(error) === 'EPERM') return false;
           throw error;
         }
       };
       while (true) {
+        // Root exit can precede descendant exit. Stop probing the reusable root
+        // PID once ownership is released, but keep waiting for its process group.
         ownershipReleased ||= !isOwned();
         if ((ownershipReleased || !exists(pid)) && !groupExists()) {
           releaseDrained(pid);
           break;
         }
         if (Date.now() >= deadline) {
+          // Unreaped zombies can retain the group ID after the root has exited.
           if (ownershipReleased) return;
           throw new Error('An owned terminal process did not exit.');
         }
@@ -91,10 +102,13 @@ function createPosixProcesses(
       }
     },
     lowerPriority,
+    // Only Windows probes a terminal's foreground process.
     probe: () => Promise.resolve(null),
   };
 }
 
+// taskkill /t without /f fails on hidden-console children, so Windows always
+// forces, as the in-process engine and core-platform's kill-tree do.
 const windowsProcesses: TerminalProcessPort = {
   killWindowsTree: (pid, onFailure) => {
     let failed = false;
@@ -147,19 +161,11 @@ if (platform !== 'darwin' && platform !== 'linux' && platform !== 'win32')
 const directory = join(__dirname, '..', 'node-pty');
 const pty: unknown = createRequire(join(directory, 'package.json'))(directory);
 if (!isPtyModule(pty)) throw new Error('The staged node-pty is unusable.');
-const warn = (message: string): void => {
-  process.stderr.write(`${JSON.stringify({ level: 'warn', message })}\n`);
-};
 const tracker = createTerminalHostProcessGroupTracker({
   platform,
-  ...(platform !== 'win32' && {
-    read: createProcessGroupReader({
-      os: platform,
-      addonDirectory: join(__dirname, '..'),
-      log: warn,
-    }),
-  }),
-  log: warn,
+  log: (message) => {
+    process.stderr.write(`${JSON.stringify({ level: 'warn', message })}\n`);
+  },
 });
 armTerminalHostStopHandshake(tracker, { platform });
 serveTerminalHost({

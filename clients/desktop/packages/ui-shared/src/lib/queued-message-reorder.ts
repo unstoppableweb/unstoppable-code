@@ -1,3 +1,9 @@
+/**
+ * Computes destination `beforeEntryId` anchors for single-step queued message
+ * moves among movable entries. `null` appends to the tail; `undefined` disables
+ * that direction (at a boundary, fewer than two movable rows, or when this row
+ * itself cannot move).
+ */
 export interface QueuedEntryMoves {
   readonly moveUpBeforeId: string | undefined;
   readonly moveDownBeforeId: string | null | undefined;

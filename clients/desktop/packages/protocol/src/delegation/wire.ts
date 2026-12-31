@@ -19,6 +19,14 @@ import {
 import { AGENT_DELEGATION_PHASES, DELEGATION_IF_BUSY_VALUES } from './queues';
 import { DELEGATION_NESTING_STATES } from './transcript';
 
+/*
+ * Wire schemas for the delegation shapes the `core.managedDelegation.*`
+ * operations carry (CAN-6291). They describe the TypeScript contracts in this
+ * folder; hosts produce those types, so a host whose values stop matching a
+ * schema fails to compile where it returns them. Results are open objects
+ * (unknown fields are dropped, not refused); params are closed.
+ */
+
 const text = z.string();
 const count = z.number().int().nonnegative();
 const timestampMs = z.number().int().nonnegative();
@@ -187,6 +195,11 @@ export const PersistedAgentRouteSnapshotSchema = z.object({
     .optional(),
 });
 
+/**
+ * A steer's delivery outcome, as the parent's provider reported it. Only the
+ * outcome and attempt are described; the refusal and failure details pass
+ * through as the host built them.
+ */
 export const DelegationSteeringDeliverySchema = z.looseObject({
   kind: z.enum(['accepted', 'rejected', 'unknown']),
   attemptId: text,
@@ -357,16 +370,23 @@ const boundedText = (limit: number): z.ZodString =>
     .max(limit)
     .refine((value) => value.trim().length > 0 && !value.includes('\0'));
 
+/** A delegation or model identity, as the tools accept it. */
 export const DelegationIdentifierSchema = z
   .string()
   .min(1)
   .max(AGENT_DELEGATION_INPUT_LIMITS.idCharacters)
   .regex(/^\S(?:[^\r\n]*\S)?$/);
 
+/** A message or prompt to a delegate. */
 export const DelegationMessageTextSchema = boundedText(
   AGENT_DELEGATION_INPUT_LIMITS.promptCharacters,
 );
 
+/**
+ * `AgentDelegationSpawnRequest` as params. `parseAgentDelegationSpawnRequest`
+ * stays the authority: a host parses these fields with it again, so the path
+ * and default rules it applies are not repeated here.
+ */
 export const AgentDelegationSpawnRequestShape = {
   modelId: DelegationIdentifierSchema,
   description: boundedText(AGENT_DELEGATION_INPUT_LIMITS.descriptionCharacters),

@@ -29,7 +29,9 @@ export interface WorkerGitFactsHost<Checkout> extends WorkerGitServedSelection {
     read: GitRepositoryRead,
     context: CanopyHandlerContext,
   ): Promise<string>;
+  /** False on a host that does not run the fact commands; refused before resolution. */
   readonly servesFacts?: boolean;
+  /** Retained desktop helper preserves its legacy environment and error semantics. */
   publication?(
     checkout: Checkout,
     context: CanopyHandlerContext,
@@ -40,6 +42,7 @@ export type WorkerGitFactsHandlers = CanopyDispatcherHandlerMap<
   typeof WORKER_GIT_FACT_QUERY_DEFINITIONS
 >;
 
+/** Missing facts are exit 1 only; cancellation, selection and transport failures propagate. */
 async function optionalFact(read: Promise<string>): Promise<string | null> {
   try {
     return (await read).trim() || null;
@@ -132,6 +135,7 @@ export function createWorkerGitFactsHandlers<Checkout>(
         return { published };
       }
       try {
+        // An unborn branch reads its origin ref, as the desktop helper does.
         const head = await optionalFact(
           read(repository, context, { kind: 'symbolic-head' }),
         );

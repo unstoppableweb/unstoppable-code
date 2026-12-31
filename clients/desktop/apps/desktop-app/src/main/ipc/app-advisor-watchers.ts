@@ -11,10 +11,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import { sendToWindow } from '../lib/window-send';
 import { validateId, validateOptionalRepoId } from '../lib/validation';
-import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { registerIpcHandler } from './register';
-import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
-import { pairedTaskPushOpen } from '../remote-control/host/paired-chat-access';
 import type { WindowAccessors } from './index';
 import {
   canonicalizeChatFiringHoldRequest,
@@ -209,22 +206,6 @@ export function registerAppAdvisorWatcherHandlers(
     { deferStartupRecovery: true },
   );
 
-  const shownTo = (
-    sender: { readonly id: number },
-    watchers: AppAdvisorWatcherSummary[],
-  ): AppAdvisorWatcherSummary[] =>
-    isRemoteBridgeSender(sender)
-      ? watchers.filter(pairedTaskPushOpen)
-      : watchers;
-  const closedToSender = async (
-    sender: { readonly id: number },
-    watcherId: string,
-  ): Promise<boolean> =>
-    isRemoteBridgeSender(sender) &&
-    (await service.list()).some(
-      (watcher) => watcher.id === watcherId && !pairedTaskPushOpen(watcher),
-    );
-
   registerIpcHandler<
     [
       | {
@@ -234,38 +215,27 @@ export function registerAppAdvisorWatcherHandlers(
       | undefined,
     ],
     AppAdvisorWatcherSummary[]
-  >(IPC_CHANNELS.appAdvisorWatchersList, async (event, request) =>
-    shownTo(
-      event.sender,
-      await service.list(request?.destination ?? request?.destinationChatId),
-    ),
+  >(IPC_CHANNELS.appAdvisorWatchersList, (_event, request) =>
+    service.list(request?.destination ?? request?.destinationChatId),
   );
 
   registerIpcHandler<[], AppAdvisorWatcherSummary[]>(
     IPC_CHANNELS.appAdvisorWatchersCompletedList,
-    async (event) => shownTo(event.sender, await service.listCompleted()),
+    () => service.listCompleted(),
   );
 
   registerIpcHandler<
     [AppAdvisorWatcherDeleteRequest | { watcherId: string }],
     { ok: true } | { ok: false; error: string }
-  >(IPC_CHANNELS.appAdvisorWatcherDelete, async (event, request) => {
-    const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+  >(IPC_CHANNELS.appAdvisorWatcherDelete, async (_event, request) => {
     try {
-      assertCanRemove?.();
       if (!request || typeof request !== 'object') {
         return { ok: false, error: 'Watcher delete request is required.' };
       }
       validateId(request.watcherId, 'watcherId');
-      if (await closedToSender(event.sender, request.watcherId))
-        return {
-          ok: false,
-          error: 'Watcher not found or currently firing.',
-        };
       const deleted = await service.deleteWatcher(request.watcherId, {
         notifySubscriber:
           'notifySubscriber' in request && request.notifySubscriber === true,
-        ...(assertCanRemove && { assertCanRemove }),
       });
       return deleted
         ? { ok: true }
@@ -304,6 +274,8 @@ export function registerAppAdvisorWatcherHandlers(
         error: error instanceof Error ? error.message : String(error),
       };
     }
+    // A delegate recipient is captured only from a delegate's own tool
+    // runtime; watchers created from the UI always notify the chat.
     return service.setup(
       { watchers: [watcher] },
       {
@@ -320,7 +292,7 @@ export function registerAppAdvisorWatcherHandlers(
   registerIpcHandler<
     [AppAdvisorWatcherUpdateRequest],
     { ok: true } | { ok: false; error: string }
-  >(IPC_CHANNELS.appAdvisorWatcherUpdate, async (event, request) => {
+  >(IPC_CHANNELS.appAdvisorWatcherUpdate, async (_event, request) => {
     try {
       if (!request || typeof request !== 'object') {
         return { ok: false, error: 'Watcher update request is required.' };
@@ -335,8 +307,6 @@ export function registerAppAdvisorWatcherHandlers(
           error: 'Invalid followUpInstruction: must be a string',
         };
       }
-      if (await closedToSender(event.sender, request.watcherId))
-        return { ok: false, error: 'Watcher not found.' };
       return await service.updateWatcherFollowUp(
         request.watcherId,
         request.followUpInstruction,

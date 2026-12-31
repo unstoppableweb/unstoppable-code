@@ -13,10 +13,12 @@ import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
 export interface LedgerScopeNaming {
   readonly sources: LedgerFeedScopeSources;
+  /** "Project · Task", or null when this device doesn't list the scope. */
   readonly describeScope: (scope: LedgerViewScope) => string | null;
   readonly scopeNames: (scope: LedgerViewScope) => LedgerScopeNames | null;
 }
 
+/** This device's project and task names for Feed scopes, page and panel. */
 export function useLedgerScopeNames(): LedgerScopeNaming {
   const projects = useProjectsStore((state) => state.projects);
   const organizations = useWorkspaceContextStore(
@@ -30,6 +32,7 @@ export function useLedgerScopeNames(): LedgerScopeNaming {
         sidebarEntriesByProject: state.sidebarEntriesByProject,
       })),
     );
+  // Names archived worktrees from summaries already loaded; never loads them.
   const archivedWorktrees = useArchivedWorktreeNameSources();
   const sources = useMemo(
     (): LedgerFeedScopeSources => ({

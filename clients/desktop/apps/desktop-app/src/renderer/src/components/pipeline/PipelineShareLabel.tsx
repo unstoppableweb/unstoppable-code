@@ -12,6 +12,12 @@ export interface PipelineShareLabelProps {
   owner?: PipelineShareOwner;
 }
 
+/**
+ * Who a cloud pipeline is shared with, as quiet text beside its name:
+ * `Team: Platform` or `Organization`, the same label every shared resource
+ * uses. A row with neither audience (a personal cloud copy, or an older row
+ * with no scope) reads `Shared`, in the same ink.
+ */
 export function PipelineShareLabel({
   shareScope,
   owner,

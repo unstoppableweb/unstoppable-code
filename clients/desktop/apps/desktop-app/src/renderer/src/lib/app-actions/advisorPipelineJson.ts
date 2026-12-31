@@ -4,6 +4,9 @@ import type {
   StepResult,
 } from '@canopy/execution-engine/types/pipeline';
 
+/** Advisor-facing JSON projections for physical pipeline job results. */
+
+/** Project one step result into the advisor's JSON shape. */
 export function advisorStepJson(
   stepId: string,
   step: StepResult,
@@ -21,6 +24,7 @@ export function advisorStepJson(
   };
 }
 
+/** Project one physical job result into the advisor's JSON shape. */
 export function advisorJobJson(
   jobId: string,
   jobName: string,

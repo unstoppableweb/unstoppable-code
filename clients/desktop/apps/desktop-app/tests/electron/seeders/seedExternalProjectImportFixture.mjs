@@ -10,6 +10,32 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 
+/**
+ * Seeds a Claude store for the bulk project import flow (CAN-2439,
+ * CAN-3076) under the harness's isolated `CLAUDE_CONFIG_DIR`
+ * (`<userDataDir>/provider-state/claude`): a `.claude.json` project registry
+ * plus one transcript per project, exactly the records the adapter reads.
+ *
+ * Three kinds of source are seeded:
+ *
+ * - a git root (`can2439-git-app`) with one chat, which imports as a Code
+ *   project;
+ * - a plain folder (`can2439-plain-notes`) with one chat, which imports as
+ *   a Cowork project;
+ * - `scratchSessions`: Claude Desktop Cowork sessions run without a chosen
+ *   folder. Claude Desktop runs those in a per-session `outputs` directory
+ *   under its own data root, so their only recognizable name is the session
+ *   title the desktop record carries (CAN-3076). The desktop root is a
+ *   fixture directory the spec must hand to the app through
+ *   `CANOPY_CLAUDE_DESKTOP_DATA_DIR` (see `env` in the result).
+ *
+ * Every fixture folder lives under the OS temp dir, which production
+ * discovery excludes on purpose; the E2E build lifts that rule through
+ * `CANOPY_E2E_ALLOW_TEMP_PROJECT_IMPORT` (also in `env`). The app's own
+ * `userDataDir` is cleaned by `closeCanopy`; the fixture folders are not,
+ * so call the returned `cleanup()` in the spec's `finally`.
+ */
+
 export const IMPORT_FIXTURE_GIT_PROJECT = 'can2439-git-app';
 export const IMPORT_FIXTURE_FOLDER_PROJECT = 'can2439-plain-notes';
 export const IMPORT_FIXTURE_GIT_SESSION_ID =
@@ -21,6 +47,7 @@ export function claudeProjectSlug(dir) {
   return path.resolve(dir).replace(/[^A-Za-z0-9-]/g, '-');
 }
 
+/** Candidate id the app derives for a folder: `ext-<sha256(realpath)[:24]>`. */
 export function externalProjectCandidateIdFor(dir) {
   return `ext-${createHash('sha256')
     .update(realpathSync(dir))
@@ -43,6 +70,8 @@ function transcript(cwd, sessionId, title, prompt, timestamp) {
       entrypoint: 'cli',
       userType: 'external',
     },
+    // A scratch session carries no provider title record: its title must
+    // come from the Claude Desktop session record instead.
     ...(title ? [{ type: 'ai-title', aiTitle: title, sessionId }] : []),
     {
       parentUuid: `${sessionId}-u1`,
@@ -61,6 +90,21 @@ function transcript(cwd, sessionId, title, prompt, timestamp) {
   return records.map((record) => JSON.stringify(record)).join('\n') + '\n';
 }
 
+/**
+ * Adds one Claude Code chat to a seeded store, e.g. between two scans.
+ * `title` is the transcript's `ai-title`; pass null for none.
+ */
+export function writeImportFixtureTranscript(
+  claudeDir,
+  cwd,
+  sessionId,
+  title,
+  prompt,
+  timestamp,
+) {
+  writeTranscript(claudeDir, cwd, sessionId, title, prompt, timestamp);
+}
+
 function writeTranscript(claudeDir, cwd, sessionId, title, prompt, timestamp) {
   const projectDir = path.join(claudeDir, 'projects', claudeProjectSlug(cwd));
   mkdirSync(projectDir, { recursive: true });
@@ -70,6 +114,19 @@ function writeTranscript(claudeDir, cwd, sessionId, title, prompt, timestamp) {
   );
 }
 
+/**
+ * @param {object} options
+ * @param {string} [options.userDataDir]
+ * @param {string} [options.claudeDir] The Claude store to seed; defaults to
+ *   `<userDataDir>/provider-state/claude`. Pass the launch's own
+ *   `CLAUDE_CONFIG_DIR` when it is elsewhere.
+ * @param {string} [options.fixturesParent] Parent of the generated fixture
+ *   directory; defaults to the OS temp directory.
+ * @param {{ gitApp?: string; notes?: string }} [options.activityTimestamps]
+ * @param {Array<{ name: string; lastActivityAt: string; rules?: string }>} [options.extraGitProjects]
+ * @param {Array<{ id: string; title: string; prompt: string; lastActivityAt: string }>} [options.scratchSessions]
+ *   Folder-less Cowork sessions, newest first as listed.
+ */
 export function seedExternalProjectImportFixture({
   userDataDir,
   claudeDir: claudeDirOption,
@@ -109,6 +166,8 @@ export function seedExternalProjectImportFixture({
   mkdirSync(notes, { recursive: true });
   writeFileSync(path.join(notes, 'notes.md'), '# Notes\n');
 
+  // Opt-in committed repositories let import flows distinguish recency from
+  // a rules offer without changing the original fixture's two projects.
   const extraProjects = extraGitProjects.map((project, index) => {
     const dir = path.join(fixturesRoot, project.name);
     mkdirSync(dir, { recursive: true });
@@ -178,6 +237,9 @@ export function seedExternalProjectImportFixture({
     );
   }
 
+  // Claude Desktop's data root: `local-agent-mode-sessions/<account>/<org>/`
+  // holds one `local_<id>.json` record per Cowork session and, for a
+  // folder-less session, its `local_<id>/outputs` working directory.
   const desktopDataDir = path.join(fixturesRoot, 'claude-desktop');
   const coworkSessionsDir = path.join(
     desktopDataDir,

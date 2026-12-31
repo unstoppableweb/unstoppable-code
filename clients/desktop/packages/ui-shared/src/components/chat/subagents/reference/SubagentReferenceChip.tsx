@@ -11,6 +11,7 @@ export interface SubagentReferenceChipProps {
   readonly className?: string;
 }
 
+/** The small, accessible robot chip attached to a message about a subagent. */
 export function SubagentReferenceChip({
   title,
   className,

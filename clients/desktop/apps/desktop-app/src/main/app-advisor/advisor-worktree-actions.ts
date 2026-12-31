@@ -20,6 +20,15 @@ import type { TaskMonitoringReceipt } from '@canopy/agent-actions/families/proje
 import type { AgentChatWorktreeResult } from '../lib/agent-chat-worktree';
 import { applyAgentWorktreeTitle } from './agent-worktree-title';
 
+/*
+ * CAN-5997: App Advisor's worktree settings reads and writes, worktree
+ * creation and the three fix-chat starts, in Electron main. Each answers as
+ * the renderer dispatcher did, from main's own owners: the sidebar items,
+ * the keyed core.worktree.update and core.worktree.hooks.setPaused writers,
+ * the keyed core.worktree.create writer, the Split lock and the fix-chat
+ * launchers. Selecting a worktree is a best-effort presentation.
+ */
+
 export const ADVISOR_WORKTREE_ACTION_TYPES = [
   'worktree.get_settings',
   'worktree.update_settings',
@@ -52,8 +61,10 @@ export function isAdvisorWorktreeAction(action: {
   return ADVISOR_WORKTREE_ACTION_TYPES.some((type) => type === action.type);
 }
 
+/** The main owners these actions use; tests replace them. */
 export interface AdvisorWorktreeActionHost {
   readItems(): Promise<SidebarItem[]>;
+  /** One worktree's own scripts and hooks, resolved on demand (CAN-6933). */
   readWorktreeEffective(
     projectId: string,
     worktreeId: string,
@@ -64,6 +75,7 @@ export interface AdvisorWorktreeActionHost {
     patch:
       | { hidden: boolean }
       | { branchGroupingOverride: 'group' | 'ungroup' | null }
+      // CAN-10391: an agent's asked title for the worktree it created.
       | { label: string };
     idempotencyKey: string;
   }): Promise<WorktreeData>;
@@ -73,11 +85,13 @@ export interface AdvisorWorktreeActionHost {
     pausedHookKeys: readonly string[];
     idempotencyKey: string;
   }): Promise<WorktreeData>;
+  /** The worktree's fresh Git status could be read. */
   verifySourceStatus(projectId: string, worktreeId: string): Promise<boolean>;
   createWorktree(request: {
     workspaceId: string;
     baseWorktreeId?: string;
     baseBranch?: string;
+    /** CAN-10391: the asked title, for a Bot's creation monitor. */
     title?: string;
     idempotencyKey: string;
   }): Promise<
@@ -89,6 +103,7 @@ export interface AdvisorWorktreeActionHost {
       }
   >;
   isSplitLocked(projectId: string, worktreeId: string): boolean;
+  /** The fix-chat launchers show the new chat in the main window and need it. */
   hasMainWindow(): boolean;
   launchFixChat(
     type: FixChatAction['type'],
@@ -100,11 +115,13 @@ export interface AdvisorWorktreeActionHost {
       branchName?: string;
     },
   ): Promise<{ chatId: string }>;
+  /** Selects the worktree in the main window when a lease serves it; never throws. */
   selectWorktree(projectId: string, worktreeId: string): Promise<void>;
 }
 
 export interface AdvisorWorktreeActionCall {
   requestId: string;
+  /** A per-step idempotency key derived from the tool call. */
   keyFor(step: string): string;
 }
 
@@ -216,6 +233,8 @@ async function updateSettings(
     action.worktreeId,
   );
   if ('error' in target) return failure(target.error);
+  // Paused hooks first: an unknown key is refused before any other setting
+  // is written.
   if (action.pausedHookKeys !== undefined)
     await host.setPausedHookKeys({
       projectId: action.projectId,
@@ -294,6 +313,8 @@ async function createWorktree(
       message: created.message,
       retryable: true,
     });
+  // CAN-9531: an agent's new worktree only joins the list; the person's view
+  // moves only when the agent asks for it with select: true.
   if (action.select === true)
     await host.selectWorktree(action.workspaceId, created.worktreeId);
   return {
@@ -303,6 +324,7 @@ async function createWorktree(
       {
         workspaceId: action.workspaceId,
         worktreeId: created.worktreeId,
+        // CAN-8697: a Bot's worktree carries its creator mark and monitor.
         ...('monitoring' in created ? { monitoring: created.monitoring } : {}),
       },
       (request) => host.updateWorktree(request),
@@ -344,6 +366,7 @@ async function startFixChat(
   };
 }
 
+/** One of {@link ADVISOR_WORKTREE_ACTION_TYPES}, in main. Never throws. */
 export async function dispatchAdvisorWorktreeAction(
   action: AdvisorWorktreeAction,
   host: AdvisorWorktreeActionHost,

@@ -2,6 +2,12 @@ import { ControlButton } from '../primitives/Button';
 import type { JSX } from 'react';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 
+/**
+ * Name + optional one-line description rendered as a click target, used by the
+ * plugin detail component lists. Ported from the desktop `PluginDetailView`
+ * internal — class names match it exactly so tests/selectors and visual diffs
+ * are unchanged.
+ */
 export function ClickableName({
   name,
   description,
@@ -11,7 +17,12 @@ export function ClickableName({
 }: {
   name: string;
   description?: string;
+  /** For identifiers people type, like a command. */
   mono?: boolean;
+  /**
+   * A name read from someone's files: session replay keeps a placeholder for
+   * the text, never for the button itself.
+   */
   privateName?: boolean;
   onClick: () => void;
 }): JSX.Element {
@@ -19,21 +30,21 @@ export function ClickableName({
     <ControlButton
       type="button"
       onClick={onClick}
-      presentation="mcp-card-title"
-      appearance={{ text: 'medium', touch: 'tall' }}
+      presentation="clickable-name"
     >
       <span
-        className={`${mono ? 'font-mono text-xs' : ''}${
-          privateName ? ` ${REPLAY_BLOCK_CLASS}` : ''
-        }`}
+        className={`fg-primary font-medium group-hover:fg-accent transition-colors${
+          mono ? ' font-mono text-xs' : ''
+        }${privateName ? ` ${REPLAY_BLOCK_CLASS}` : ''}`}
       >
         {name}
       </span>
       {description && (
-        <span className="mt-0.5 inline-block w-full align-top text-xs font-normal fg-secondary">
-          <span className="line-clamp-1" title={description}>
-            {description}
-          </span>
+        <span
+          className="block text-xs fg-secondary mt-0.5 line-clamp-1"
+          title={description}
+        >
+          {description}
         </span>
       )}
     </ControlButton>

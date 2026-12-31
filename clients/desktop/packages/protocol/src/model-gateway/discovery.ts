@@ -8,8 +8,10 @@ import {
 } from '../canopy-server';
 import { resolveAiGatewayPreset, type AiGatewayKind } from './presets';
 
+/** First credential.validate revision serving a gateway on the daemon. */
 export const GATEWAY_VALIDATE_REVISION = 3;
 
+/** Gateway validation carries no account snapshot, model list or server text. */
 export const gatewayValidationVerdictSchema = z.discriminatedUnion('valid', [
   z.strictObject({ valid: z.literal(true) }),
   z.strictObject({
@@ -21,12 +23,24 @@ export type GatewayValidationVerdict = z.output<
   typeof gatewayValidationVerdictSchema
 >;
 
+/** Largest `/v1/models` body either probe reads; large catalogs exceed 1 MiB. */
 export const MODEL_GATEWAY_DISCOVERY_MAX_BYTES = 4 * 1024 * 1024;
 
+/**
+ * The discovery request for a normalized base URL: `GET {base}/v1/models`
+ * with the key as both bearer and `x-api-key`, except IBM Bob, which lists
+ * models at `/v1/model/info` and refuses a request that also carries
+ * `Authorization`. Anthropic-format endpoints require `anthropic-version`;
+ * OpenAI-format gateways such as OpenRouter answer it with a truncated
+ * Anthropic page, so it is omitted for them. `requestBaseUrl` is where the
+ * request goes when it differs from the configured URL (an e2e mock); the
+ * headers are still chosen by `baseUrl` and `kind`.
+ */
 export function gatewayDiscoveryRequest(
   baseUrl: string,
   apiKey: string,
   options: {
+    /** The saved or chosen gateway kind; a custom Bob URL needs it. */
     readonly kind?: AiGatewayKind | null;
     readonly requestBaseUrl?: string;
     readonly userAgent?: string;
@@ -51,6 +65,11 @@ export function gatewayDiscoveryRequest(
   return { url: `${root}/v1/models`, headers };
 }
 
+/**
+ * How a non-2xx discovery answer reads. A gateway's network edge refusing
+ * the request with an HTML page (IBM Bob's Cloudflare) never checked the
+ * key, so it is unreachable rather than unauthorized.
+ */
 export function gatewayDiscoveryFailureStatus(
   baseUrl: string,
   kind: AiGatewayKind | null | undefined,
@@ -75,6 +94,7 @@ export const discoveredGatewayModelSchema = z.strictObject({
     .max(Number.MAX_SAFE_INTEGER)
     .optional(),
   anthropic: z.boolean(),
+  /** Absent when the gateway doesn't say whether the weights are published. */
   openWeights: z.boolean().optional(),
 });
 export type DiscoveredGatewayModel = z.output<
@@ -103,6 +123,11 @@ export type AiGatewayConnectionResult = z.output<
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+/**
+ * Whether the gateway says the model's weights are published: Requesty's
+ * `open_weights`, Vercel's `open-weights` tag, or OpenRouter's Hugging Face
+ * ID. Undefined when the row carries none of them (LiteLLM, custom).
+ */
 function openWeightsOf(row: Record<string, unknown>): boolean | undefined {
   if (typeof row.open_weights === 'boolean') return row.open_weights;
   if (Array.isArray(row.tags)) return row.tags.includes('open-weights');
@@ -119,6 +144,7 @@ function bounded(value: unknown, max: number): value is string {
   );
 }
 
+// The non-chat types Vercel AI Gateway lists in `/v1/models`.
 const NON_CHAT_MODEL_TYPES: ReadonlySet<string> = new Set([
   'embedding',
   'evaluation',
@@ -130,6 +156,7 @@ const NON_CHAT_MODEL_TYPES: ReadonlySet<string> = new Set([
   'video',
 ]);
 
+/** Provider metadata is untrusted data, never markup or agent instructions. */
 export function parseGatewayModelList(
   value: unknown,
 ): DiscoveredGatewayModel[] {
@@ -143,6 +170,7 @@ export function parseGatewayModelList(
   const ids = new Set<string>();
   for (const row of rows) {
     if (!record(row)) continue;
+    // Drop only types known not to chat; other gateways use their own type names for chat models.
     if (typeof row.type === 'string' && NON_CHAT_MODEL_TYPES.has(row.type))
       continue;
     const info = record(row.model_info) ? row.model_info : {};
@@ -172,17 +200,23 @@ export function parseGatewayModelList(
         /(^|[/.-])claude/i.test(id),
       ...(openWeights === undefined ? {} : { openWeights }),
     });
+    // A sanity bound well past any catalog seen (Requesty lists ~755); the
+    // 4 MiB body cap binds first. Rows past it are dropped silently.
     if (models.length === MODEL_GATEWAY_MAX_DISCOVERED_MODELS) break;
   }
   return models;
 }
 
 export interface GatewayModelSuggestionOptions {
+  /** The gateway's base URL; a preset can narrow what its models declare. */
   readonly baseUrl?: string | null;
+  /** The saved or chosen gateway kind, which outranks the URL. */
   readonly kind?: AiGatewayKind | null;
+  /** Model IDs the owner's other gateways already use. */
   readonly reservedIds?: Iterable<string>;
 }
 
+/** Preserve a configured model's ID and overrides when rediscovered. */
 export function suggestGatewayModel(
   discovered: DiscoveredGatewayModel,
   existing: readonly ModelGatewayModel[],
@@ -205,6 +239,11 @@ export function suggestGatewayModel(
   );
 }
 
+/**
+ * Suggested settings for each discovered model `existing` doesn't have yet,
+ * with IDs and labels unique among themselves as well as `existing`. Linear
+ * in the list, so a whole discovered catalog stays cheap.
+ */
 export function suggestNewGatewayModels(
   discovered: readonly DiscoveredGatewayModel[],
   existing: readonly ModelGatewayModel[],
@@ -212,6 +251,8 @@ export function suggestNewGatewayModels(
   options: GatewayModelSuggestionOptions = {},
 ): ModelGatewayModel[] {
   const configured = new Set(existing.map((model) => model.gatewayId));
+  // IDs stay unique across every gateway of the owner (CAN-10010), while
+  // "already configured" and labels are this gateway's own.
   const ids = new Set([
     ...existing.map((model) => model.id),
     ...(options.reservedIds ?? []),
@@ -266,6 +307,7 @@ function suggestNewGatewayModel(
   const bob =
     resolveAiGatewayPreset(options.baseUrl, options.kind)?.inferenceAdapter ===
     'ibm-bob';
+  // Bob's aliases name no vendor, so none is inferred from an alias name.
   const harness =
     !bob && (discovered.anthropic || /claude/i.test(discovered.id))
       ? 'claude'
@@ -281,6 +323,8 @@ function suggestNewGatewayModel(
       discovered.contextWindow > 0
         ? discovered.contextWindow
         : 200_000,
+    // The IBM Bob adapter sends no reasoning control, and Bob's aliases name
+    // no vendor, so nothing beyond off is offered for them.
     supportedThinkingLevels: bob
       ? ['off']
       : harness === 'claude'

@@ -8,6 +8,7 @@ export type CopilotPreToolInput = Parameters<
   NonNullable<NonNullable<SessionConfig['hooks']>['onPreToolUse']>
 >[0];
 
+/** Native subagents, schedulers, remote control and installers are host-owned. */
 export const COPILOT_NATIVE_TOOLS = [
   'view',
   'create',
@@ -27,11 +28,19 @@ export const COPILOT_NATIVE_TOOLS = [
   'ask_user',
 ] as const;
 
+/**
+ * Built-in servers the runtime configures from the session's GitHub identity
+ * even when started with `--disable-builtin-mcps`, so each session disables
+ * them by name. `github-mcp-server` is the name the runtime and its bundled
+ * agent definitions use (`github-mcp-server/<tool>`). Hosts leave out any
+ * selected server that shares one of these names.
+ */
 export const COPILOT_BUILTIN_MCP_SERVERS = ['github-mcp-server'] as const;
 
 export interface CopilotToolDecision {
   decision: 'allow' | 'deny';
   message?: string;
+  /** Host-authorized command rewriting, e.g. the shared RTK wrapper. */
   modifiedArgs?: unknown;
 }
 
@@ -42,6 +51,7 @@ export interface CopilotSessionPolicy {
   reasoningEffort?: SessionConfig['reasoningEffort'];
   signal: AbortSignal;
   authorize(input: CopilotPreToolInput): Promise<CopilotToolDecision>;
+  /** Enterprise asks must use an explicit approval; absent means deny. */
   requestManagedPermission?: PermissionHandler;
   systemPrompt?: string;
   tools?: SessionConfig['tools'];
@@ -49,6 +59,7 @@ export interface CopilotSessionPolicy {
   skillDirectories?: string[];
   onUserInputRequest?: SessionConfig['onUserInputRequest'];
   onEvent?: SessionConfig['onEvent'];
+  /** Host-held GitHub identity for this session; never an ambient login. */
   gitHubTokenProvider?: GitHubTokenProvider;
 }
 
@@ -69,6 +80,7 @@ async function untilCancelled<T>(
   }
 }
 
+/** The same complete authority selection must be supplied on create and resume. */
 export function createCopilotSessionConfig(
   policy: CopilotSessionPolicy,
 ): SessionConfig {
@@ -107,6 +119,7 @@ export function createCopilotSessionConfig(
     availableTools: [
       ...COPILOT_NATIVE_TOOLS.map((name) => `builtin:${name}`),
       ...(policy.tools ?? []).map((tool) => `custom:${tool.name}`),
+      // Only the complete host-supplied server set can contribute MCP tools.
       ...(Object.keys(mcpServers).length > 0 ? ['mcp:*'] : []),
     ],
     tools: policy.tools ?? [],
@@ -168,6 +181,7 @@ export function createCopilotSessionConfig(
               : {}),
           };
         } catch {
+          // The SDK catches thrown hooks and treats them as no decision.
           return denied;
         }
       },

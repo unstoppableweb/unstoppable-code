@@ -4,16 +4,24 @@ import type {
   DiscordLinkStartRefusal,
 } from '@canopy/protocol/settings/account-discord-link';
 
+// Discord's copy in Settings → Connections → Messaging apps (CAN-9007), as
+// the design review approved the mockups (B1, A2, D1–D4, E1–E3) on
+// 2026-12-03. The copy every channel shares is in `../messaging`.
+
 export const DISCORD_CARD_TITLE = 'Discord';
 
+/** Discord's Available row. */
 export const DISCORD_CONNECT_ROW_TEXT =
   'Mention the bot or use /ask in a server or DM';
 
+/** A linked Discord account's row title: "aquirk · Discord". */
 export function discordLinkTitle(username: string): string {
   return `${username} · ${DISCORD_CARD_TITLE}`;
 }
 
+/** The title when Discord couldn't say the account's name. */
 export const DISCORD_UNNAMED_ACCOUNT_LABEL = 'Your Discord account';
+/** The same, inside a sentence. */
 export const DISCORD_UNNAMED_ACCOUNT_PHRASE = 'your Discord account';
 
 export const DISCORD_CONNECT_DIALOG_TITLE = 'Connect Discord';
@@ -24,6 +32,7 @@ export const DISCORD_ADD_TO_SERVER_TEXT =
 export const DISCORD_ADD_TO_DISCORD_LABEL = 'Add to Discord';
 export const DISCORD_LOG_IN_LABEL = 'Log in with Discord';
 
+/** Desktop, with no computer set up for agents to pick. */
 export const DISCORD_NO_COMPUTER_TEXT =
   'Connect a computer for agents in Settings → External agents first';
 
@@ -32,6 +41,7 @@ export const DISCORD_CONTINUE_IN_BROWSER_TEXT =
 
 export const DISCORD_CONNECTED_ANNOUNCEMENT = 'Discord connected.';
 
+/** An active link whose computer is offline (mockup A2). */
 export function discordOfflineText(computerName: string): string {
   return `${computerName} is offline, so messages can't start work until it's back`;
 }
@@ -53,6 +63,7 @@ export function discordAttentionText(
   }
 }
 
+/** Change computer's message. */
 export function discordChangeComputerText(username: string): string {
   return `Messages from ${username} on Discord will start work on the computer you choose.`;
 }
@@ -78,6 +89,7 @@ export function discordMoveRefusalText(
     : "Couldn't change computer. Try again.";
 }
 
+/** What the callback's `?discord=` outcome says; `linked` is announced. */
 export function discordCallbackOutcomeText(
   outcome: Exclude<DiscordLinkOutcome, 'linked'>,
 ): string {

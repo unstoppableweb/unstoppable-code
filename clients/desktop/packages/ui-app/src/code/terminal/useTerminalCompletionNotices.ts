@@ -32,6 +32,10 @@ interface RunningTerminalSnapshot {
   processStartedAt: number;
 }
 
+/**
+ * Copy for an eligible command end. `exitCode` is the reported status, or
+ * undefined for legacy producers (desktop), which keep the completion copy.
+ */
 function describeCommandEnd(
   processName: string | null,
   exitCode: number | undefined,
@@ -46,6 +50,7 @@ function describeCommandEnd(
   return { type: 'success', message: `${subject} completed` };
 }
 
+/** Completion eligibility and copy, independent of host notification/navigation UI. */
 export function useTerminalCompletionNotices(
   options: TerminalCompletionNoticesOptions,
 ): void {
@@ -93,9 +98,14 @@ export function useTerminalCompletionNotices(
                 return;
               }
 
+              // Forget the snapshot before any suppression so the next command
+              // always starts a fresh timer.
               const previousEntry = runningTerminals.get(event.terminalId);
               runningTerminals.delete(event.terminalId);
 
+              // User-initiated close suppression: skip the toast if the terminal id
+              // was marked as a UI-driven close. (The store also clears this marker
+              // in handleExit, but we read it here to keep both code paths defensive.)
               const activity = useTerminalActivityStore.getState();
               if (
                 activity.userInitiatedCloseTerminalIds.has(event.terminalId)
@@ -107,6 +117,8 @@ export function useTerminalCompletionNotices(
                 return;
               }
 
+              // Use the hook-local running snapshot so completion toasts do not
+              // depend on the activity-store listener registration order.
               if (!previousEntry) {
                 return;
               }
@@ -114,6 +126,8 @@ export function useTerminalCompletionNotices(
               if (ranMs < TOAST_THRESHOLD_MS) return;
 
               const processName = previousEntry.processName;
+              // Explicit commands can have shell names; only legacy foreground
+              // observations need the idle-shell filter.
               if (
                 event.exitCode === undefined &&
                 isShellProcessName(processName)
@@ -121,6 +135,8 @@ export function useTerminalCompletionNotices(
                 return;
               }
 
+              // An explicit null status is an unknown outcome (for example a
+              // command that ended without a status mark), never a success.
               if (event.exitCode === null) {
                 return;
               }
@@ -137,10 +153,16 @@ export function useTerminalCompletionNotices(
           releases.push(
             client.subscribe('terminal.exit', (event): void => {
               if (!isCurrent()) return;
+              // The shell is gone: forget its command snapshot before any
+              // suppression, so a restart under the same id cannot inherit the
+              // old timer and a late idle event cannot report a command too.
               runningTerminals.delete(event.terminalId);
               if (event.kind === 'script') return;
               const signal = normalizeTerminalExitSignal(event.signal);
+              // Intentional cleanup signals are filtered everywhere as defense-in-depth.
               if (isIntentionalTerminalShutdown(signal)) return;
+              // Environment shutdowns (connection lost, project asleep) are
+              // explained in the terminal panel, never notified.
               if (isEnvironmentTerminalShutdown(signal)) return;
 
               if (
@@ -151,6 +173,11 @@ export function useTerminalCompletionNotices(
                 return;
               }
 
+              // User-initiated close suppression. We have to check this BEFORE the
+              // store's handleExit clears the marker. Both this hook and the store
+              // hook subscribe to the same event independently, so the order is not
+              // guaranteed; we additionally guard via "missing entry plus signal" as
+              // a fallback proxy for "already cleaned up by the close path".
               const activity = useTerminalActivityStore.getState();
               if (
                 activity.userInitiatedCloseTerminalIds.has(event.terminalId)
@@ -176,6 +203,7 @@ export function useTerminalCompletionNotices(
                 message = `Terminal exited with code ${String(event.exitCode)}`;
                 type = 'error';
               } else {
+                // Fall through: ambiguous (no signal, null exit code) — skip.
                 return;
               }
 
@@ -191,7 +219,9 @@ export function useTerminalCompletionNotices(
         } catch (error: unknown) {
           try {
             release();
-          } catch {}
+          } catch {
+            /* Preserve the acquisition failure. */
+          }
           throw error;
         }
         return release;

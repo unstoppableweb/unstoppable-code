@@ -91,6 +91,8 @@ async function loadPipelineContent(filePath: string): Promise<Pipeline | null> {
       return cached.content;
     }
     const raw = await readFile(filePath, 'utf8');
+    // Keep a large catalog cooperative on first load; subsequent calls use the
+    // mtime/size cache and avoid both I/O and YAML parsing.
     await new Promise<void>((resolve) => setImmediate(resolve));
     const content = parsePipelineText(raw);
     parsedPipelineCache.set(filePath, {
@@ -128,6 +130,11 @@ async function loadSource(
   return loaded.filter((entry): entry is PipelineData => entry !== null);
 }
 
+/**
+ * Read the stored pipeline definitions used by capability summaries without
+ * synchronous main-thread filesystem calls. Parsed definitions are cached by
+ * mtime and size so repeated detail-page navigation only stats the files.
+ */
 export async function listPipelineCapabilityData(): Promise<
   IPCResult<PipelineData[]>
 > {

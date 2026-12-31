@@ -4,6 +4,12 @@ import type * as MutationHost from '../../canopy-runtime/core-catalog-mutation-h
 import type * as DaemonAccess from '../../canopy-runtime/electron-daemon-access';
 import { CORE_CATALOG_PLUGIN_WRITE_CODES } from '@canopy/protocol/canopy-core';
 
+// Bot sharing exercises the real local install and its source checks. Its
+// fixture peer admits mutations but has no external install host. The route
+// cases below use requireActual and supply their own session.
+// The stub is assigned, not spied: this factory runs in every module set the
+// file relaunches, and a spy nothing restores keeps its target, and so that
+// whole set, until the file ends, which ran the worker out of heap.
 jest.mock('../../plugins/plugin-import-install', () => {
   const { daemonPluginWriteRoute } = jest.requireActual<typeof Writes>(
     '../../lib/daemon-plugin-write-route',
@@ -21,6 +27,7 @@ jest.mock('../../plugins/plugin-import-install', () => {
   );
 });
 
+/** Standalone suite registered by the Bot sharing golden, without a new Jest slot. */
 export function registerPluginImportInstallSuite(): void {
   describe('CAN-9911 I4: main plugin imports', () => {
     const target = { marketplaceId: 'market', pluginName: 'demo' };
@@ -144,6 +151,7 @@ export function registerPluginImportInstallSuite(): void {
           caller === 'backfill' || caller === 'advisor'
             ? 'core.catalog.plugin.installBuiltIn'
             : 'core.catalog.plugin.installExternal';
+        // Backfill refreshes inventory once at the end of the provider batch.
         const post =
           caller === 'backfill' || caller === 'advisor'
             ? caller === 'advisor'
@@ -164,6 +172,8 @@ export function registerPluginImportInstallSuite(): void {
   });
 
   describe('CAN-9913: window source writes refuse a daemon outage before the send', () => {
+    // Another spelling of main's data dir stays the untagged hand-back it is
+    // on develop; only a daemon on another folder is tagged (tested below).
     const KEY_REASONS = [
       'latched',
       'host_unavailable',
@@ -173,6 +183,7 @@ export function registerPluginImportInstallSuite(): void {
       | 'hostDeclined'
       | 'hostUnattached'];
 
+    /** The route's plugin writes over a fake session in one pre-send state. */
     async function routeIn(
       state:
         | (typeof KEY_REASONS)[number]
@@ -180,6 +191,8 @@ export function registerPluginImportInstallSuite(): void {
         | 'hostUnattached'
         | 'unadvertised',
     ): Promise<Writes.DaemonPluginWriteRoute> {
+      // Loaded as the suite above loads them, so the route's instanceof
+      // checks see these errors.
       const { CanopyOperationError, DAEMON_LEASE_REQUIRED_MESSAGE } =
         await import('@canopy/core-runtime/runtime/errors');
       const { createDaemonPluginWriteRoute } = jest.requireActual<
@@ -224,6 +237,7 @@ export function registerPluginImportInstallSuite(): void {
       });
     }
 
+    /** The fallback the route hands `inProcess` for one pre-send state. */
     async function fallbackFor(
       state: Parameters<typeof routeIn>[0],
     ): Promise<unknown[]> {
@@ -269,6 +283,7 @@ export function registerPluginImportInstallSuite(): void {
     const SOURCE = 'acme/plugins';
     const BOTH = ['claude', 'codex'] as const;
 
+    /** Main's mutation host over a route that hands back `fallback`, or a real route. */
     async function mutationHost(
       fallback: Writes.InProcessFallback | Writes.DaemonPluginWriteRoute,
       events: string[],
@@ -300,13 +315,18 @@ export function registerPluginImportInstallSuite(): void {
           },
         },
       };
+      const refreshed = { success: true, data: { marketplaces: [] } };
       return createDesktopCatalogMutationHost(
         { listSources: () => Promise.resolve([record]) } as never,
         {
           route:
             'addMarketplace' in fallback
               ? fallback
-              : { addMarketplace: handBack },
+              : {
+                  addMarketplace: handBack,
+                  refreshMarketplaces: handBack,
+                  updateMarketplace: handBack,
+                },
           removeRoute:
             'addMarketplace' in fallback
               ? fallback
@@ -319,6 +339,8 @@ export function registerPluginImportInstallSuite(): void {
           service: {
             codexPinnedRemoveRefusal: () => Promise.resolve(undefined),
             removeMarketplace: main('main:remove', removed),
+            refreshMarketplaces: main('main:refresh', refreshed),
+            updateMarketplace: main('main:update', refreshed),
           } as never,
           handlers: {
             refreshAfterSuccess: (_reason: string, run: () => unknown) => run(),
@@ -329,6 +351,7 @@ export function registerPluginImportInstallSuite(): void {
       );
     }
 
+    /** Upsert, delete and an update-then-scan refresh, each fail-closed or not. */
     async function writeAll(host: Host, failClosed?: boolean): Promise<void> {
       await host.addGitSource(SOURCE, {
         idempotencyKey: 'upsert',
@@ -340,10 +363,18 @@ export function registerPluginImportInstallSuite(): void {
         guard: () => 'proceed',
         ...(failClosed !== undefined && { failClosed }),
       });
+      await host.refreshSources({
+        operationId: 'refresh',
+        mode: 'update_then_scan',
+        all: false,
+        updateSourceIds: [SOURCE],
+        scanOnlySourceIds: ['other'],
+        ...(failClosed !== undefined && { failClosed }),
+      });
     }
 
     it.each(KEY_REASONS)(
-      'a fail-closed upsert and delete refuse a %s outage with nothing run in main',
+      'a fail-closed upsert, delete and refresh refuse a %s outage with nothing run in main',
       async (reason) => {
         const events: string[] = [];
         const host = await mutationHost(
@@ -368,11 +399,37 @@ export function registerPluginImportInstallSuite(): void {
             failClosed: true,
           }),
         ).rejects.toMatchObject(refused);
+        await expect(
+          host.refreshSources({
+            operationId: 'refresh',
+            mode: 'update_then_scan',
+            all: false,
+            updateSourceIds: [SOURCE],
+            scanOnlySourceIds: [],
+            failClosed: true,
+          }),
+        ).rejects.toMatchObject(refused);
+        await expect(
+          host.refreshSources({
+            operationId: 'scan',
+            mode: 'scan',
+            all: true,
+            updateSourceIds: [],
+            scanOnlySourceIds: [SOURCE],
+            failClosed: true,
+          }),
+        ).rejects.toMatchObject(refused);
         expect(events).toEqual([]);
+        // Remote Control and agent callers (no flag) still run in main.
         await writeAll(host);
         await writeAll(host, false);
         expect(events).toEqual(
-          Array.from({ length: 2 }, () => ['main:add', 'main:remove']).flat(),
+          Array.from({ length: 2 }, () => [
+            'main:add',
+            'main:remove',
+            'main:update',
+            'main:refresh',
+          ]).flat(),
         );
       },
     );
@@ -384,7 +441,12 @@ export function registerPluginImportInstallSuite(): void {
       ]) {
         const events: string[] = [];
         await writeAll(await mutationHost(fallback, events), true);
-        expect(events).toEqual(['main:add', 'main:remove']);
+        expect(events).toEqual([
+          'main:add',
+          'main:remove',
+          'main:update',
+          'main:refresh',
+        ]);
       }
     });
 
@@ -407,6 +469,16 @@ export function registerPluginImportInstallSuite(): void {
             failClosed: true,
           }),
         ).rejects.toMatchObject(refused);
+        await expect(
+          host.refreshSources({
+            operationId: 'refresh',
+            mode: 'update_then_scan',
+            all: true,
+            updateSourceIds: [SOURCE],
+            scanOnlySourceIds: [],
+            failClosed: true,
+          }),
+        ).rejects.toMatchObject(refused);
         expect(events).toEqual([]);
         if (reason !== 'latched') {
           await expect(writeAll(host)).rejects.toMatchObject(refused);
@@ -414,7 +486,12 @@ export function registerPluginImportInstallSuite(): void {
           return;
         }
         await writeAll(host);
-        expect(events).toEqual(['main:add', 'main:remove']);
+        expect(events).toEqual([
+          'main:add',
+          'main:remove',
+          'main:update',
+          'main:refresh',
+        ]);
       },
     );
 
@@ -422,6 +499,8 @@ export function registerPluginImportInstallSuite(): void {
       const fs = await import('node:fs');
       const os = await import('node:os');
       const path = await import('node:path');
+      // The runner mocks this module with a plain object, so `await import`
+      // would hand back a copy: spy on the object the route itself requires.
       const access = jest.requireMock<typeof DaemonAccess>(
         '../../canopy-runtime/electron-daemon-access',
       );
@@ -432,6 +511,7 @@ export function registerPluginImportInstallSuite(): void {
       const dataDir = getDataDir();
       fs.mkdirSync(dataDir, { recursive: true });
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'can9913-data-root-'));
+      // A spelling of main's own data dir, and a different folder.
       const alias = path.join(tmp, 'alias');
       fs.symlinkSync(dataDir, alias, 'junction');
       const other = path.join(tmp, 'other');
@@ -439,6 +519,7 @@ export function registerPluginImportInstallSuite(): void {
       const filesContext = jest.spyOn(access, 'getElectronDaemonFilesContext');
       const connections = jest.spyOn(access, 'getElectronDaemonConnections');
       const sent = jest.fn(() => Promise.resolve({ success: true }));
+      /** The default session's route for a daemon at `root`, up or not. */
       const routeAt = (
         root: string,
         up: boolean,
@@ -482,6 +563,8 @@ export function registerPluginImportInstallSuite(): void {
         return seen;
       };
       try {
+        // Another spelling of this folder hands back untagged and sends
+        // nothing, as on develop, whether the daemon is up or not.
         expect(await fallbackAt(alias, false)).toEqual([
           { daemonDeclined: false },
         ]);
@@ -489,6 +572,7 @@ export function registerPluginImportInstallSuite(): void {
           { daemonDeclined: false },
         ]);
         expect(sent).not.toHaveBeenCalled();
+        // Only another folder is a data-root outage.
         await expect(fallbackAt(other, true)).rejects.toMatchObject({
           payload: {
             kind: 'unavailable',
@@ -496,16 +580,20 @@ export function registerPluginImportInstallSuite(): void {
             retry: { kind: 'never' },
           },
         });
-        const remove = (host: Host): Promise<unknown> =>
-          host.deleteSource({
-            sourceId: SOURCE,
-            providers: BOTH,
-            guard: () => 'proceed',
+        const refresh = (host: Host): Promise<unknown> =>
+          host.refreshSources({
+            operationId: 'root',
+            mode: 'update_then_scan',
+            all: false,
+            updateSourceIds: [SOURCE],
+            scanOnlySourceIds: ['other'],
             failClosed: true,
           });
+        // A window refresh against another folder writes nothing in main and
+        // says a retry can't help.
         const events: string[] = [];
         await expect(
-          remove(await mutationHost(routeAt(other, true), events)),
+          refresh(await mutationHost(routeAt(other, true), events)),
         ).rejects.toMatchObject({
           payload: {
             kind: 'unavailable',
@@ -514,8 +602,9 @@ export function registerPluginImportInstallSuite(): void {
           },
         });
         expect(events).toEqual([]);
-        await remove(await mutationHost(routeAt(alias, false), events));
-        expect(events).toEqual(['main:remove']);
+        // Behind the symlinked spelling the window refresh runs in main.
+        await refresh(await mutationHost(routeAt(alias, false), events));
+        expect(events).toEqual(['main:update', 'main:refresh']);
         expect(sent).not.toHaveBeenCalled();
       } finally {
         filesContext.mockRestore();
@@ -645,6 +734,8 @@ export function registerPluginImportInstallSuite(): void {
             },
             context,
           )) as { operationId: string };
+          // A refresh that never reaches the host fails here, not at the
+          // Jest timeout.
           let timer: ReturnType<typeof setTimeout> | undefined;
           await Promise.race([
             ran,
@@ -655,6 +746,7 @@ export function registerPluginImportInstallSuite(): void {
               );
             }),
           ]).finally(() => clearTimeout(timer));
+          // The detached refresh records its outcome before the ledger closes.
           await operations.waitForTerminal(ack.operationId);
         }
         const expected = [true, true, false, false];
@@ -663,6 +755,8 @@ export function registerPluginImportInstallSuite(): void {
           delete: expected,
           refresh: expected,
         });
+        // A window's upsert answers the host's outage refusal with its retry;
+        // another caller's keeps the generic never-retry failure.
         const { CanopyOperationError } =
           await import('@canopy/core-runtime/runtime/errors');
         host.addGitSource = (): Promise<never> =>
@@ -707,6 +801,7 @@ export function registerPluginImportInstallSuite(): void {
           },
         });
       } finally {
+        // Windows can't remove the folder while the SQLite ledger is open.
         operations.close();
         rmSync(dir, { recursive: true, force: true });
       }
@@ -753,6 +848,7 @@ export function registerPluginImportInstallSuite(): void {
           signal: new AbortController().signal,
         }) as unknown as Context;
 
+      // The adapter's predicate (core-catalog-adapter.ts failClosed).
       const { isDaemonRoutableCaller } =
         await import('../../canopy-runtime/daemon-routable-caller');
       const failClosed = (context: Context): boolean =>
@@ -763,6 +859,11 @@ export function registerPluginImportInstallSuite(): void {
         ),
       ).toEqual([true, true, false, false]);
 
+      // The adapter's alias end to end, over main's real handler and a real
+      // ledger, with a host whose first lookup misses and whose next lookups
+      // find an installable entry. A window's miss answers the typed not found
+      // with that one lookup and no install, even though main's handler would
+      // have found it on its own lookup; a key main already recorded replays.
       const { mkdtempSync, rmSync } = await import('node:fs');
       const { tmpdir } = await import('node:os');
       const path = await import('node:path');
@@ -808,6 +909,7 @@ export function registerPluginImportInstallSuite(): void {
           host,
           runs,
           failClosed,
+          // A latched daemon: every send hands back with the outage tag.
           route: {
             catalogInstall: (async (
               _input: unknown,
@@ -841,6 +943,8 @@ export function registerPluginImportInstallSuite(): void {
         });
         expect(calls).toEqual({ find: 1, install: 0, send: 0 });
 
+        // A found entry under a latched daemon: the window is refused with
+        // nothing installed, a Remote Control bridge installs in main.
         await expect(run('window', 'window:found')).rejects.toMatchObject({
           payload: { kind: 'unavailable', details: { reason: 'latched' } },
         });
@@ -850,6 +954,7 @@ export function registerPluginImportInstallSuite(): void {
         ).resolves.toMatchObject({ installedProviders: ['claude'] });
         expect(calls).toEqual({ find: 4, install: 1, send: 2 });
 
+        // A key main's handler already recorded replays through the miss.
         const recorded = await Promise.resolve(
           normal(request('window:recorded'), contextOf('window', 'recorded')),
         );
@@ -860,6 +965,7 @@ export function registerPluginImportInstallSuite(): void {
         );
         expect(calls).toEqual({ find: 6, install: 2, send: 2 });
       } finally {
+        // Windows can't remove the folder while the SQLite ledger is open.
         operations.close();
         rmSync(dir, { recursive: true, force: true });
       }
@@ -938,6 +1044,7 @@ export function registerPluginImportInstallSuite(): void {
           details: { reason: outage },
           retry: { kind: retry },
         });
+        // The dispatcher keeps it only if the operation's schema accepts it.
         expect(errorSchema.safeParse(payload).success).toBe(true);
       };
 
@@ -956,6 +1063,7 @@ export function registerPluginImportInstallSuite(): void {
           ).resolves.toEqual({ installed: true });
         }
       }
+      // Another data folder doesn't clear on its own: never retry.
       for (const name of ['window', 'relay'] as const) {
         await refusal(
           call(
@@ -967,6 +1075,7 @@ export function registerPluginImportInstallSuite(): void {
           'never',
         );
       }
+      // A daemon hand-back still installs in main, for a window too.
       for (const fallback of [
         { daemonDeclined: true },
         { daemonDeclined: false },
@@ -979,6 +1088,9 @@ export function registerPluginImportInstallSuite(): void {
           ),
         ).resolves.toEqual({ installed: true });
       }
+      // An entry main's catalog doesn't list, or can't read: a window runs
+      // the miss handler (no second lookup can install it in main), with no
+      // send; other callers keep main's handler as before.
       for (const find of [
         (): Promise<null> => Promise.resolve(null),
         (): Promise<never> => Promise.reject(new Error('cache unreadable')),
@@ -1021,6 +1133,8 @@ export function registerPluginImportInstallSuite(): void {
         'remoteControl:miss',
       ]);
 
+      // Over the real plugin write route: a latched daemon refuses a window
+      // with the full retry, and a hostUnattached hand-back installs in main.
       const realRoute = async (
         state: Parameters<typeof routeIn>[0],
       ): Promise<Install> =>
@@ -1058,6 +1172,9 @@ export function registerPluginImportInstallSuite(): void {
       ).resolves.toEqual({ installed: true });
       expect(ran).toEqual(['window:real-unattached']);
 
+      // Overlapping identical installs, in both start orders: a window and a
+      // Remote Control bridge never share a run, so each gets its own answer;
+      // two windows still share one send.
       for (const order of [
         ['window', 'remoteControl'],
         ['remoteControl', 'window'],
@@ -1076,172 +1193,18 @@ export function registerPluginImportInstallSuite(): void {
           order.map((name) => [name, call(handler, name, `${name}:overlap`)]),
         ) as Record<(typeof order)[number], Promise<unknown>>;
         const secondWindow = call(handler, 'window', 'window:overlap-2');
+        // Every answer is awaited together, so no rejection goes unhandled.
         const answers = Promise.all([
           refusal(pending.window, 'latched', 'after_refresh'),
           refusal(secondWindow, 'latched', 'after_refresh'),
           expect(pending.remoteControl).resolves.toEqual({ installed: true }),
         ]);
+        // Let every call reach its in-flight lookup before releasing.
         await new Promise((resolve) => setImmediate(resolve));
         release();
         await answers;
         expect(ran).toEqual(['remoteControl:overlap']);
         expect(sends).toBe(2);
-      }
-    });
-  });
-
-  describe('CAN-9913: a desktop skill is added to the cloud from main', () => {
-    it("checks the skill against core-daemon's catalog, then publishes it", async () => {
-      const { mkdtempSync, rmSync } = await import('node:fs');
-      const { tmpdir } = await import('node:os');
-      const path = await import('node:path');
-      const { CatalogSnapshotGetResultSchema } =
-        await import('@canopy/protocol/canopy-core');
-      const { OperationService } =
-        await import('@canopy/core-runtime/node/operations');
-      const { OperationLedger } =
-        await import('@canopy/core-runtime/node/operations/ledger');
-      const { getDataDir } = await import('../../lib/paths');
-      const access = jest.requireMock<typeof DaemonAccess>(
-        '../../canopy-runtime/electron-daemon-access',
-      );
-      const health =
-        await import('../../canopy-runtime/electron-daemon-health');
-      const owner = await import('../../pipelines/daemon-pipeline-owner');
-      const skillPublish = await import('../../skills/publish-skill-to-cloud');
-      const { createCoreCatalogAdapter } =
-        await import('../../canopy-runtime/core-catalog-adapter');
-
-      const at = '2026-12-25T00:00:00.000Z';
-      const entryId = 'skill:custom/release-notes';
-      const snapshot = CatalogSnapshotGetResultSchema.parse({
-        revision: 1,
-        generatedAt: at,
-        entries: [
-          {
-            entryId,
-            kind: 'skill',
-            name: 'release-notes',
-            description: 'Writes the release notes.',
-            source: 'user',
-            content: {
-              kind: 'skill',
-              entrypoint: null,
-              selectionRef: { sourceId: 'custom', skillName: 'release-notes' },
-            },
-            availability: 'available',
-            revision: 3,
-            createdAt: at,
-            updatedAt: at,
-          },
-        ],
-      });
-      const query = jest.fn((operation: string) =>
-        operation === 'core.catalog.snapshot.get'
-          ? Promise.resolve(snapshot)
-          : Promise.reject(new Error(`Unexpected query: ${operation}`)),
-      );
-      const publication = {
-        publicationId: 'cloud-skill',
-        remoteEntryId: 'skill:cloud-custom/cloud-skill',
-        revision: 'content-hash',
-      };
-      const dir = mkdtempSync(path.join(tmpdir(), 'can9913-skill-publish-'));
-      const operations = new OperationService({
-        openLedger: (): ReturnType<typeof OperationLedger.open> =>
-          OperationLedger.open(path.join(dir, 'operations.sqlite')),
-      });
-      const filesContext = jest
-        .spyOn(access, 'getElectronDaemonFilesContext')
-        .mockResolvedValue({
-          authorityId: 'local',
-          canonicalDataRoot: getDataDir(),
-        });
-      const connections = jest
-        .spyOn(access, 'getElectronDaemonConnections')
-        .mockReturnValue({
-          get: () =>
-            Promise.resolve({
-              client: { signal: new AbortController().signal, query },
-            }),
-        } as never);
-      const reachable = jest
-        .spyOn(health, 'getElectronDaemonHealth')
-        .mockReturnValue({
-          isLatched: () => false,
-          setConsumerEnabled: () => undefined,
-          noteFallback: () => undefined,
-        } as never);
-      const settlement = jest
-        .spyOn(owner, 'ensureDaemonPipelineOwnerSettlement')
-        .mockResolvedValue(undefined);
-      const publishSkill = jest
-        .spyOn(skillPublish, 'publishSkillToCloud')
-        .mockResolvedValue(publication);
-      try {
-        const instructions = createCoreCatalogAdapter({ operations })
-          .instructions as Record<
-          string,
-          (params: unknown, context: unknown) => Promise<unknown>
-        >;
-        const pkg = {
-          analysisId: 'analysis-1',
-          selectedOptionalResourceIds: [],
-          keepInStep: false,
-        };
-        const publish = (
-          key: string,
-          expectedRevision: number,
-        ): Promise<unknown> =>
-          Promise.resolve(
-            instructions['core.catalog.entry.publish']?.(
-              {
-                entryId,
-                kind: 'skill',
-                expectedRevision,
-                visibility: 'private',
-                teamId: null,
-                organizationId: null,
-                package: pkg,
-                expectedAccountId: 'account-1',
-                _meta: { idempotencyKey: key },
-              },
-              {
-                requestId: key,
-                caller: {
-                  principalId: 'local-desktop-user',
-                  clientInstanceId: 'electron-web-contents:1',
-                  authorityId: 'local-desktop',
-                  interfaceKind: 'desktop',
-                  grants: [],
-                },
-                metadata: {},
-                signal: new AbortController().signal,
-              },
-            ),
-          );
-
-        await expect(publish('add', 3)).resolves.toEqual(publication);
-        expect(query).toHaveBeenCalledTimes(1);
-        expect(publishSkill.mock.calls).toEqual([
-          [entryId, pkg, undefined, { expectedAccountId: 'account-1' }],
-        ]);
-
-        await expect(publish('stale', 2)).rejects.toMatchObject({
-          payload: { code: 'core.catalog.revisionConflict' },
-        });
-        expect(publishSkill).toHaveBeenCalledTimes(1);
-      } finally {
-        operations.close();
-        for (const spy of [
-          filesContext,
-          connections,
-          reachable,
-          settlement,
-          publishSkill,
-        ])
-          spy.mockRestore();
-        rmSync(dir, { recursive: true, force: true });
       }
     });
   });

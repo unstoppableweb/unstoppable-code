@@ -22,6 +22,8 @@ const contract = {
   error: inherentOperationErrorSchema(['core.agent.codexSpeed.unavailable']),
 } as const;
 
+// Only cache clocks cross the wire. The interactive runtime keeps its model
+// arrays, account generation, proxy connection and revocation signal together.
 const time = z.int().nonnegative().nullable();
 const clock = z.strictObject({
   expiresAt: time,
@@ -37,6 +39,8 @@ const read = z.strictObject({
 const action = z.enum(['reuse', 'join', 'refresh']);
 const readResult = z.strictObject({ native: action, proxy: action.optional() });
 
+// The host reduces the environment and thread config to flags before a
+// request can be constructed. No model names, paths or account data.
 const route = z.strictObject({
   cursor: z.boolean(),
   ollama: z.boolean(),
@@ -71,6 +75,8 @@ const consumer = z
   .regex(/^[A-Za-z0-9][A-Za-z0-9:_-]*$/);
 export const CODEX_SPEED_MAX_CONSUMERS = 64;
 const consumers = z.array(consumer).max(CODEX_SPEED_MAX_CONSUMERS);
+// The sender page owns the lifetime of this continuation. It disappears
+// on navigation and survives daemon reconnection without orphaned timers.
 const setActive = z.strictObject({
   previous: consumers,
   consumerId: consumer,

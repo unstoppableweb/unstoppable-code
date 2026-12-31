@@ -10,12 +10,14 @@ import { LifetimeLimitNoticeDisplay } from '@canopy/ui-shared/components/chat/su
 
 export type LifetimeLimitNoticeProps = {
   readonly projectId: string;
+  /** Target local worktree id, also used for capabilitiesFor routing. */
   readonly worktreeId: string;
 } & (
   | { readonly placement: 'panel' }
   | { readonly placement: 'chat'; readonly chatId: string }
 );
 
+/** Aligns the panel notice with the panel header's padding; the composer column spaces its own notices. */
 function PanelInset({
   children,
 }: {
@@ -68,6 +70,7 @@ function StatusLifetimeLimitNotice(
   );
 }
 
+/** Shared panel/composer notice; worktreeId is the target local id used by the client router. */
 export function LifetimeLimitNotice(
   props: LifetimeLimitNoticeProps,
 ): JSX.Element | null {

@@ -8,7 +8,7 @@ import {
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
 import type { OpenCodeSchemaValidator } from './schema-validation';
-import type { McpServer } from '@agentclientprotocol/sdk/unstable';
+import type { McpServer } from '@agentclientprotocol/sdk';
 import {
   canonicalOpenCodeCapability,
   openCodeCapabilityDigest,
@@ -22,6 +22,7 @@ import {
 
 const MAX_CATALOG_BYTES = 8 * 1024 * 1024;
 
+/** Only host-brokered stdio routes may be inspected; the broker owns the process tree. */
 export async function readOpenCodeMcpSnapshot(
   servers: readonly McpServer[],
   identities: Readonly<Record<string, unknown>>,
@@ -29,6 +30,7 @@ export async function readOpenCodeMcpSnapshot(
   brokerStdio: (
     server: Extract<McpServer, { command: string }>,
   ) => Promise<Extract<McpServer, { command: string }>>,
+  /** The harness named in errors; Antigravity reuses this discovery. */
   label: 'OpenCode' | 'Antigravity' = 'OpenCode',
 ): Promise<OpenCodeCapabilitySnapshot['mcp']> {
   const snapshots: {
@@ -96,6 +98,8 @@ export async function readOpenCodeMcpSnapshot(
       }
       if (!transport) throw new Error(`${label} MCP transport is unavailable.`);
       deadline.throwIfAborted();
+      // The SDK does not pass connect's signal to transport.start(). In
+      // particular, closing silent SSE never settles its endpoint handshake.
       let abortHandshake: (() => void) | undefined;
       try {
         const aborted = new Promise<never>((_resolve, reject) => {
@@ -123,6 +127,9 @@ export async function readOpenCodeMcpSnapshot(
       const cursors = new Set<string>();
       let cursor: string | undefined;
       do {
+        // This client only discovers metadata; it never calls tools. listTools()
+        // also compiles output schemas synchronously for later calls. Keep the
+        // SDK's result validation without entering that untrusted compiler path.
         const page = await client.request(
           { method: 'tools/list', params: cursor ? { cursor } : {} },
           ListToolsResultSchema,
@@ -160,6 +167,7 @@ export async function readOpenCodeMcpSnapshot(
         },
         tools,
       });
+      // Also include host identities and catalog structure in the final bound.
       openCodeCapabilityDigest(snapshots);
     } catch {
       signal.throwIfAborted();
@@ -175,6 +183,7 @@ export async function readOpenCodeMcpSnapshot(
   return snapshots;
 }
 
+/** An unlisted tool or a call outside the captured input contract is denied. */
 export async function openCodeMcpCallMatchesSnapshot(
   snapshot: OpenCodeCapabilitySnapshot['mcp'],
   server: string,
@@ -186,6 +195,7 @@ export async function openCodeMcpCallMatchesSnapshot(
     snapshot,
     openCodeMcpNativeKey(server, name),
   );
+  // The host/proxy must use the original catalog identity, not an unlisted alias.
   return (
     !!match &&
     match.server === server &&

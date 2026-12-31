@@ -8,6 +8,12 @@ interface AntigravityAccountCardProps {
   readonly snapshot: AntigravityAccountSnapshot;
 }
 
+/**
+ * The Google plan label that Antigravity reports, shared by the desktop
+ * Usage page and the Portal usage panel. The runtime reports no limits,
+ * usage period or account identity, so none are shown. A failed read is
+ * "couldn't check", never a sign-out, and offers no sign-out action.
+ */
 export function AntigravityAccountCard({
   snapshot,
 }: AntigravityAccountCardProps): JSX.Element {

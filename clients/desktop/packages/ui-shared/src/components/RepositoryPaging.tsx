@@ -5,13 +5,33 @@ import { Button } from '../primitives/Button';
 import { LoadingSpinner } from '../primitives/LoadingSpinner';
 import { ErrorBanner } from '../primitives/StatusBlocks';
 
+/**
+ * Paging for a host whose listing arrives in pages. The host owns the cursor,
+ * the request and the rows it has so far; the picker only asks for more.
+ */
 export interface GitHubRepositoryPickerPaging {
+  /** A further page can be requested. Offered even when no row matches yet. */
   readonly hasMore: boolean;
+  /**
+   * A requested page is in flight. Must be true for the whole request: the
+   * picker keeps the rows it has, disables a second request, and restores
+   * keyboard focus once the request settles.
+   */
   readonly loadingMore: boolean;
+  /** Why the last request for a page failed. The button becomes Try again. */
   readonly error?: string;
   readonly onLoadMore: () => void;
 }
 
+/**
+ * Keeps keyboard focus from being lost when a page the user asked for settles.
+ *
+ * Load more stays mounted while more pages remain, so focus stays on it. When
+ * the last page removes it, focus would drop to the document; this continues at
+ * the first row the page added, else the row before it, else the search field.
+ * Focus the user already moved elsewhere is never taken, and a request the host
+ * never reflects as `loadingMore` cannot move focus later.
+ */
 export function useLoadMoreFocus<T extends HTMLElement>(
   searchRef: RefObject<HTMLInputElement | null>,
   loadingMore: boolean,
@@ -21,6 +41,8 @@ export function useLoadMoreFocus<T extends HTMLElement>(
   readonly beginLoad: (from: number) => void;
 } {
   const rowRefs = useRef<(T | null)[]>([]);
+  // The page this component asked for: where its rows start, and whether the
+  // host has shown it in flight yet.
   const pendingLoad = useRef<{ from: number; started: boolean } | null>(null);
 
   useEffect(() => {
@@ -54,6 +76,10 @@ interface PagingFooterProps {
   readonly onLoadMore: () => void;
 }
 
+/**
+ * Pinned to the bottom of the scrolling list, so a long page never scrolls the
+ * way to the next one out of reach.
+ */
 export function PagingFooter({
   sheet = false,
   paging,

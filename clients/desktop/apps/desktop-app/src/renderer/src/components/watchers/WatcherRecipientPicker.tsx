@@ -1,3 +1,16 @@
+// Grouped recipient picker for choosing the chat a watcher posts to when it
+// fires (the watcher's `destination`). Shared by the chat-surface watcher
+// modal's "Add" action (App Advisor recipients only) and the pipeline-run
+// modal's watcher toggle (App Advisor recipients plus the current worktree's
+// chats). Renders a rich dropdown with inline group headers and a separator
+// between groups; each group header (and the selected recipient on the trigger)
+// is prefixed with its group icon — the App Advisor glyph for App Advisor chats
+// and a chat bubble for the current worktree's chats.
+//
+// The open menu is the shared `Picker`, which portals itself, so
+// an ancestor's `overflow-hidden` (e.g. the pipeline-run dialog modal) never
+// clips it.
+
 import { useCallback, useMemo, useRef, useState } from 'react';
 import type { JSX } from 'react';
 import type { AppAdvisorWatcherDestination } from '@canopy/desktop-shared/types';
@@ -19,6 +32,13 @@ import {
 
 type RecipientGroupKey = 'app-advisor' | 'worktree';
 
+/**
+ * Icon for a recipient group, keyed by group: the App Advisor glyph for App
+ * Advisor chats and a chat bubble for the current worktree's chats. Reused for
+ * both the group headers and the selected-recipient display on the trigger so
+ * the picker reads consistently in the pipeline-run modal and the chat watcher
+ * management modal.
+ */
 const RECIPIENT_GROUP_ICONS: Readonly<
   Record<RecipientGroupKey, (props: AppIconProps) => JSX.Element>
 > = {
@@ -27,13 +47,21 @@ const RECIPIENT_GROUP_ICONS: Readonly<
 };
 
 export interface WatcherRecipientOption {
+  /** Destination chat the fired watcher posts to. */
   destination: AppAdvisorWatcherDestination;
+  /** Display label (chat title). */
   label: string;
+  /**
+   * When true this option is the preferred default selection (e.g. the active
+   * chat in the relevant worktree). Consumers that auto-select a recipient
+   * should prefer it over list order.
+   */
   preferredDefault?: boolean;
 }
 
 export interface WatcherRecipientGroup {
   key: RecipientGroupKey;
+  /** Inline header label for this group. */
   label: string;
   options: WatcherRecipientOption[];
 }
@@ -44,6 +72,7 @@ export interface WatcherRecipientPickerProps {
   onChange: (destination: AppAdvisorWatcherDestination) => void;
   placeholder?: string;
   disabled?: boolean;
+  /** Open above (`top`) or below (`bottom`) the trigger. Defaults to bottom. */
   placement?: 'top' | 'bottom';
   dataTestId?: string;
 }
@@ -109,6 +138,8 @@ export function WatcherRecipientPicker({
 
   return (
     <div className="electron-no-drag relative">
+      {/* A dropdown is a field: the 28px rounded rectangle, like
+          `SettingsSelect`, not the capsule of the actions beside it. */}
       <Button
         ref={triggerRef}
         size="field"
@@ -145,6 +176,7 @@ export function WatcherRecipientPicker({
         open={open}
         onOpenChange={setOpen}
         anchorRef={triggerRef}
+        // Right edges line up with the trigger.
         placement={placement === 'top' ? 'top-right' : 'bottom-right'}
         interaction="listbox"
         role="listbox"
@@ -153,6 +185,7 @@ export function WatcherRecipientPicker({
         heightLimit={256}
         data-testid={`${dataTestId}-menu`}
       >
+        {/* Portaled over window drag regions; app-region ignores z-order. */}
         <div className="electron-no-drag">
           {groups
             .filter((group) => group.options.length > 0)
@@ -193,6 +226,7 @@ export function WatcherRecipientPicker({
                   })}
                 </>
               );
+              // Each group after the first opens with the section rule.
               return groupIndex === 0 ? (
                 <div key={group.key}>{rows}</div>
               ) : (

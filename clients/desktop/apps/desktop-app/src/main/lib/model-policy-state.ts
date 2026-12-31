@@ -19,7 +19,6 @@ import {
 } from './canopy-cloud-account-store';
 import { getModelPolicyMarkerFilePath } from './paths';
 import { writeFileAtomically } from './atomic-file';
-import { persistedMarkerMatches } from './persisted-marker';
 import {
   resolveEnforcementOwner,
   shouldRecordUnknownEnforcementOwner,
@@ -143,6 +142,7 @@ function markerForAccount(
   };
 }
 
+/** Admission observes the persisted projection after its effective route read. */
 export function settleModelPolicyMarkerWrites(): Promise<void> {
   return markerWriteQueue;
 }
@@ -160,7 +160,6 @@ function writeMarker(marker: ModelPolicyMarkerFile): void {
   )}\n`;
   markerWriteQueue = markerWriteQueue
     .then(async () => {
-      if (await persistedMarkerMatches(path, marker)) return;
       await mkdir(dirname(path), { recursive: true });
       await writeFileAtomically(path, contents, {
         encoding: 'utf8',
@@ -187,7 +186,9 @@ function recordReadFailure(reason: string, error?: unknown): void {
       reason,
       ...(errorMessage === undefined ? {} : { error: errorMessage }),
     });
-  } catch {}
+  } catch {
+    // Diagnostics are best effort and must not weaken enforcement.
+  }
 }
 
 function recordUnknownOwner(
@@ -211,7 +212,9 @@ function recordUnknownOwner(
       kind: 'model_enforcement_owner_unknown',
       reason: callSite,
     });
-  } catch {}
+  } catch {
+    // Diagnostics are best effort and must not weaken enforcement.
+  }
 }
 
 function degradedBlocked(
@@ -279,6 +282,7 @@ export async function isModelBlockedByStoredPolicy(
 
 export interface OrgModelPolicyActivity {
   readonly active: boolean;
+  /** This probe's own read failed, whatever later reads report. */
   readonly degraded: boolean;
 }
 

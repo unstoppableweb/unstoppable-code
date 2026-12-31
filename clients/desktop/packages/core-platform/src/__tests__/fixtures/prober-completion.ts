@@ -44,6 +44,7 @@ export function ownProber(
         error instanceof Error ? error : new Error(String(error));
       release.failed = true;
     }
+    // A failed termination attempt still owns a live process until close.
     return done.promise;
   });
   const timer = setTimeout(() => {
@@ -59,6 +60,7 @@ export function ownProber(
       stderr: redact(`${stderr}${operationError?.message ?? ''}`.trim()),
     });
   });
+  // Spawn/kill failure does not confirm process exit or stdio closure.
   child.on('error', (error) => {
     operationError ??= error;
     release.failed = true;

@@ -2,6 +2,7 @@ import type { JSX } from 'react';
 import { BotSilentTurnNote } from '@canopy/ui-shared/components';
 import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
+/** The quiet line a silent Bot turn shows, for each thing that can start it. */
 export function BotSilentTurnNoteSpecimen(): JSX.Element {
   return (
     <SpecimenPanel

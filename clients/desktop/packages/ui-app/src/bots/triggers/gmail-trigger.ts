@@ -1,5 +1,11 @@
 'use client';
 
+/**
+ * Gmail on a custom Bot's Triggers tab (CAN-10507): the computer's Gmail
+ * poller status (CAN-10506) as one line, with Check again and Connect Gmail
+ * in Claude where the host can do them. One poller serves every Bot on a
+ * computer, so the status is the computer's.
+ */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { GmailTriggerStatusReply } from '@canopy/protocol/bots/gmail-trigger-status';
 import { formatRelativeTime } from '@canopy/ui-shared/lib/format-relative-time';
@@ -7,15 +13,24 @@ import { BOT_TRIGGERS_COPY } from '../bots-copy';
 
 const COPY = BOT_TRIGGERS_COPY.gmail;
 
+/** What a host gives the Gmail tab. */
 export interface BotGmailTrigger {
+  /** The computer's poller status; `undefined` while read or unknown. */
   readonly status: GmailTriggerStatusReply | undefined;
+  /** Check again (check now); absent where the host can't (the web). */
   readonly check?: BotGmailCheck;
+  /** Opens claude.ai's connectors page; absent where the host can't. */
   readonly onConnect?: () => void;
 }
 
 export interface BotGmailCheck {
   readonly run: () => void;
   readonly busy: boolean;
+  /**
+   * The last Check again's result when it isn't the status itself:
+   * `unchanged` when the poller had just checked (its cooldown), `failed`
+   * when no status came back.
+   */
   readonly note: 'unchanged' | 'failed' | null;
 }
 
@@ -28,6 +43,7 @@ function checkedAt(status: GmailTriggerStatusReply | undefined): string | null {
   return status?.state === 'checked' ? status.checkedAt : null;
 }
 
+/** Both are polls' outcomes and `reply`'s poll ran before `shown`'s. */
 function isOlderPoll(
   reply: GmailTriggerStatusReply,
   shown: GmailTriggerStatusReply | undefined,
@@ -41,6 +57,14 @@ function isOlderPoll(
   );
 }
 
+/**
+ * This computer's Gmail status: read on mount, when `revision` changes (the
+ * Bot's Gmail settings), on focus, and by Check again. Mount it keyed by the
+ * Bot. The newest request's answer wins, except that a poll's outcome never
+ * replaces a later poll's: a read sent while Check again polls can't hide
+ * the poll it ran. Answers after unmount are dropped. Check again's note
+ * lasts until a read shows another poll or the Bot's Gmail changes.
+ */
 export function useBotGmailStatus(
   host: BotGmailStatusHost,
   revision: string,
@@ -104,6 +128,8 @@ export function useBotGmailStatus(
         setNote('failed');
         return;
       }
+      // A read sent since may have answered first: the poll still wins over
+      // an earlier poll's outcome, never over the switches as they are now.
       const current = shown.current?.state;
       if (
         request === latest.current ||
@@ -119,14 +145,22 @@ export function useBotGmailStatus(
   return { status, check: { run, busy, note } };
 }
 
+/** The status as the tab shows it. */
 export interface BotGmailStatusLine {
   readonly attention: boolean;
   readonly line: string;
   readonly details: readonly string[];
+  /** Offer Connect Gmail in Claude. */
   readonly connect: boolean;
+  /** A check now could change it. */
   readonly checkable: boolean;
 }
 
+/**
+ * The one line for a status, or `null` when there is nothing to say
+ * (unread, unavailable, or triggers off, where the tab isn't offered). Only
+ * fixed copy and the check's relative time.
+ */
 export function gmailStatusLine(
   status: GmailTriggerStatusReply | undefined,
   now: number = Date.now(),
@@ -155,6 +189,7 @@ export function gmailStatusLine(
       break;
   }
   const details: string[] = [];
+  // "just now" for the first minute, never "0s ago".
   const ago =
     now - Date.parse(status.checkedAt) < 60_000
       ? COPY.justNow

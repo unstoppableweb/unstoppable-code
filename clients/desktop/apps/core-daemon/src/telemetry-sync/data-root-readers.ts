@@ -64,22 +64,6 @@ function errorCode(error: unknown): string | undefined {
   return typeof code === 'string' ? code : undefined;
 }
 
-const PATH_SHAPE_CODES = new Set([
-  'ENOENT',
-  'ENOTDIR',
-  'ELOOP',
-  'ENAMETOOLONG',
-]);
-
-export function isReadFailure(error: unknown): boolean {
-  const code = errorCode(error);
-  return (
-    code !== undefined &&
-    /^E[A-Z0-9]+$/.test(code) &&
-    !PATH_SHAPE_CODES.has(code)
-  );
-}
-
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
@@ -87,6 +71,13 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
+/**
+ * Verify that `targetPath` lies strictly inside `dataRoot` and that NO
+ * existing path component between `dataRoot` and `targetPath` is a symlink.
+ * When `allowMissingLeaf` is true, missing trailing directory components are
+ * allowed (e.g., before `mkdir`), while every existing ancestor must be a real
+ * non-symlink directory.
+ */
 export async function assertConfinedNoSymlinkPath(
   dataRoot: string,
   targetPath: string,
@@ -128,6 +119,11 @@ export async function assertConfinedNoSymlinkPath(
   return cursor;
 }
 
+/**
+ * Open a regular file strictly confined under `dataRoot` without following
+ * symlinks on any ancestor or the leaf (`O_NOFOLLOW` where supported).
+ * Caller is responsible for closing the returned handle.
+ */
 export async function openConfinedRegularFile(
   dataRoot: string,
   filePath: string,
@@ -147,6 +143,8 @@ export async function openConfinedRegularFile(
     fsConstants.O_RDONLY | noFollow | nonBlock,
   );
   try {
+    // Re-verify parent containment after open so an ancestor swap immediately
+    // around open() fails closed before any read or fchmod.
     const parentReal = await realpath(dirname(confinedPath));
     const parentRel = relative(canonicalRoot, parentReal);
     if (parentRel.startsWith('..') || isAbsolute(parentRel)) {
@@ -207,6 +205,13 @@ export async function readConfinedFileUtf8(
   }
 }
 
+/**
+ * Atomic file write via same-directory temp file + rename, confined to
+ * `dataRoot` (when provided) with no symlink ancestors, and with Windows
+ * transient lock retries (`EPERM` / `EBUSY` / `EACCES`). With `durable`, the
+ * temp file is flushed before the rename and the directory after it, so the
+ * replacement survives a power loss once this resolves.
+ */
 export async function atomicWriteFile(
   filePath: string,
   content: string,
@@ -354,7 +359,6 @@ export interface WorkspaceConfigDetails {
   readonly privateMemory: boolean;
   readonly memoryMalformed: boolean;
   readonly type?: TelemetryWorkspaceType;
-  readonly sourceBacked?: true;
 }
 
 export interface WorktreeSummaryRow {
@@ -389,7 +393,6 @@ export interface SpaceNotificationScope {
 async function findWorkspaceDir(
   dataRoot: string,
   projectId: string,
-  onReadFailure?: () => void,
 ): Promise<string | null> {
   if (!isSafeId(projectId)) return null;
   for (const container of ['workspaces', 'app-workspaces'] as const) {
@@ -398,8 +401,8 @@ async function findWorkspaceDir(
       const confined = await assertConfinedNoSymlinkPath(dataRoot, candidate);
       const info = await lstat(confined);
       if (!info.isSymbolicLink() && info.isDirectory()) return confined;
-    } catch (error) {
-      if (isReadFailure(error)) onReadFailure?.();
+    } catch {
+      // Try next container.
     }
   }
   return null;
@@ -431,8 +434,11 @@ export async function readWorkspaceIndexEntryFromDataRoot(
           return { id: projectId, name, type };
         }
       }
-    } catch {}
+    } catch {
+      // Missing or unreadable index file; try fallback.
+    }
   }
+  // Fallback to workspace.json directly when the workspace directory exists.
   const dir = await findWorkspaceDir(dataRoot, projectId);
   if (!dir) return null;
   try {
@@ -443,14 +449,15 @@ export async function readWorkspaceIndexEntryFromDataRoot(
     if (typeof name === 'string' && isTelemetryWorkspaceType(type)) {
       return { id: projectId, name, type };
     }
-  } catch {}
+  } catch {
+    // Unreadable manifest.
+  }
   return null;
 }
 
 export async function readWorkspaceConfigDetailedFromDataRoot(
   dataRoot: string,
   projectId: string,
-  onReadFailure?: () => void,
 ): Promise<WorkspaceConfigDetails> {
   if (!isSafeId(projectId)) {
     return {
@@ -460,7 +467,7 @@ export async function readWorkspaceConfigDetailedFromDataRoot(
       memoryMalformed: false,
     };
   }
-  const dir = await findWorkspaceDir(dataRoot, projectId, onReadFailure);
+  const dir = await findWorkspaceDir(dataRoot, projectId);
   if (!dir) {
     return {
       authority: 'missing',
@@ -474,6 +481,8 @@ export async function readWorkspaceConfigDetailedFromDataRoot(
     if (
       !isPlainRecord(parsed) ||
       parsed['version'] !== 1 ||
+      // No writer saves an id: the folder names the workspace. One that is
+      // there and names another is a misplaced manifest.
       (parsed['id'] !== undefined && parsed['id'] !== projectId) ||
       !isTelemetryWorkspaceType(parsed['type'])
     ) {
@@ -497,6 +506,7 @@ export async function readWorkspaceConfigDetailedFromDataRoot(
         : undefined;
     const rawPrivateMemory = parsed['privateMemory'];
     const managedBy = parsed['privateMemoryManagedBy'];
+    // The desktop reader's rule (workspace-config-normalizer.ts).
     const memoryMalformed =
       (rawPrivateMemory !== undefined &&
         typeof rawPrivateMemory !== 'boolean') ||
@@ -509,10 +519,6 @@ export async function readWorkspaceConfigDetailedFromDataRoot(
       privateMemory: rawPrivateMemory === true,
       memoryMalformed,
       type: parsed['type'],
-      ...(parsed['type'] === 'multi-repo' &&
-        typeof parsed['sourceRepoPath'] === 'string' && {
-          sourceBacked: true as const,
-        }),
     };
   } catch (error) {
     if (errorCode(error) === 'ENOENT') {
@@ -523,7 +529,6 @@ export async function readWorkspaceConfigDetailedFromDataRoot(
         memoryMalformed: false,
       };
     }
-    if (isReadFailure(error)) onReadFailure?.();
     return {
       authority: 'unreadable',
       ownerMalformed: true,
@@ -614,6 +619,8 @@ async function scanWorkEntriesRegistryFile(
         if (bytesRead === 0) break;
         total += bytesRead;
         if (total > MAX_JSON_FILE_BYTES) {
+          // Grew past small-file threshold while reading; treat as uncertain
+          // rather than dropping queued work.
           return { state: 'uncertain' };
         }
         chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
@@ -655,6 +662,9 @@ async function scanWorkEntriesRegistryFile(
       };
     }
 
+    // Large Cowork `work-entries.json` (> 4 MiB, e.g. embedded chat summaries):
+    // scan in bounded 64 KiB chunks with the canonical streaming scanner so
+    // valid multi-megabyte registries never look empty or deleted.
     const collectEntries = targetId.length === 0;
     const scanner = new WorkEntriesRegistryScanner(targetId, {
       collectEntries,
@@ -729,32 +739,11 @@ export async function readWorkEntriesFromDataRoot(
   return scanned.entries ?? [];
 }
 
-export async function findWorkEntryInDataRoot(
-  dataRoot: string,
-  projectId: string,
-  entryId: string,
-): Promise<WorkEntrySummaryRow | 'missing' | 'unreadable'> {
-  let unreadable = false;
-  const dir = await findWorkspaceDir(dataRoot, projectId, () => {
-    unreadable = true;
-  });
-  if (unreadable) return 'unreadable';
-  if (!dir) return 'missing';
-  const { state, entries } = await scanWorkEntriesRegistryFile(
-    dataRoot,
-    join(dir, 'work-entries.json'),
-    '',
-  );
-  if (state === 'uncertain' || !entries) return 'unreadable';
-  return entries.find(({ id }) => id === entryId) ?? 'missing';
-}
-
 export type PersonalOrgLinkResolution = 'linked' | 'unlinked' | 'unknown';
 
 export type PersonalOrgLinkResolver = (
   projectId: string,
   organizationId: string,
-  onReadFailure?: () => void,
 ) => Promise<PersonalOrgLinkResolution>;
 
 async function readAuxRegistryTarget(
@@ -769,8 +758,11 @@ async function readAuxRegistryTarget(
       parsed = await readJsonFile(dataRoot, join(dataRoot, relFile));
     } catch (error) {
       if (errorCode(error) === 'ENOENT') {
+        // Canonical path absent; try next candidate path.
         continue;
       }
+      // Unreadable/corrupt/symlinked canonical registry must fail closed
+      // instead of falling through to a stale alternate copy.
       return null;
     }
     if (!isPlainRecord(parsed) || parsed['version'] !== 1) return null;
@@ -808,6 +800,7 @@ async function readCoworkMigrationWorkspaceId(
   | { readonly kind: 'unavailable' }
 > {
   try {
+    // Canonical filename written by main/lib/paths.ts:getCoworkMigrationMapFilePath().
     const parsed = await readJsonFile(
       dataRoot,
       join(dataRoot, 'cowork-migration.json'),
@@ -947,6 +940,14 @@ export type ResolvedWorkspaceOwnerBinding =
   | { readonly kind: 'organization'; readonly binding: WorkspaceOwnerBinding }
   | { readonly kind: 'unknown' };
 
+/**
+ * Resolve the canonical workspace owner binding (`personal`, `organization`
+ * with `{ organizationId, projectId }`, or fail-closed `unknown`) for a work
+ * target under `dataRoot`. Resolves `plan-explore-chat`, `code-review-chat`,
+ * and `standalone-chat` targets to their real underlying workspace before
+ * checking ownership so org-owned auxiliary/migrated chats never downgrade to
+ * `personal` or lose `sourceOrganizationId`/`sourceProjectId` provenance.
+ */
 export async function resolveWorkspaceOwnerBindingFromDataRoot(
   dataRoot: string,
   target: { readonly projectId: string; readonly worktreeId: string },
@@ -984,6 +985,14 @@ export async function resolveWorkspaceOwnerBindingFromDataRoot(
   }
 }
 
+/**
+ * Resolve the governing organization for a work target under `dataRoot`.
+ * Follows `main/lib/work-owner.ts` invariants: Bots and pipeline-editor
+ * sentinels have no owner (`none`), org-owned workspaces return
+ * `{ kind: 'organization', organizationId }`, positive Personal workspaces
+ * (`authority === 'ok'` with no owner) return `none`, and missing, unreadable,
+ * or malformed configs fail closed (`unknown`).
+ */
 export async function resolveWorkOwnerOrganizationFromDataRoot(
   dataRoot: string,
   target: { readonly projectId: string; readonly worktreeId: string },
@@ -1001,14 +1010,22 @@ export async function resolveWorkOwnerOrganizationFromDataRoot(
   return resolved.kind === 'personal' ? { kind: 'none' } : { kind: 'unknown' };
 }
 
+/**
+ * Resolve governing organization for Share Run (`ingestSessionForShare`),
+ * matching `main/lib/work-owner.ts`:
+ * - Org-owned workspaces always use their saved owner.
+ * - Personal Cowork and multi-repo workspaces NEVER consult
+ *   `selectedOrganizationId`.
+ * - Personal `single-repo` workspaces consult `selectedOrganizationId` only
+ *   when `resolvePersonalOrgLink` confirms the workspace is linked to that org;
+ *   if link resolution is unavailable or unknown, fail closed (`unknown`).
+ */
 export async function resolveShareRunWorkOwnerFromDataRoot(
   dataRoot: string,
   target: { readonly projectId: string; readonly worktreeId: string },
   options: {
-    readonly onSelectionUsed?: () => void;
     readonly selectedOrganizationId?: string | null;
     readonly resolvePersonalOrgLink?: PersonalOrgLinkResolver;
-    readonly onReadFailure?: () => void;
   } = {},
 ): Promise<WorkOwnerOrganization> {
   try {
@@ -1032,7 +1049,6 @@ export async function resolveShareRunWorkOwnerFromDataRoot(
     const detail = await readWorkspaceConfigDetailedFromDataRoot(
       dataRoot,
       resolvedTarget.projectId,
-      options.onReadFailure,
     );
     if (detail.authority !== 'ok' || detail.ownerMalformed) {
       return { kind: 'unknown' };
@@ -1046,7 +1062,6 @@ export async function resolveShareRunWorkOwnerFromDataRoot(
     if (detail.type === 'cowork' || detail.type !== 'single-repo') {
       return { kind: 'none' };
     }
-    options.onSelectionUsed?.();
     const selectedOrg = options.selectedOrganizationId ?? null;
     if (!selectedOrg) {
       return { kind: 'none' };
@@ -1057,7 +1072,6 @@ export async function resolveShareRunWorkOwnerFromDataRoot(
     const link = await options.resolvePersonalOrgLink(
       resolvedTarget.projectId,
       selectedOrg,
-      options.onReadFailure,
     );
     if (link === 'linked') {
       return { kind: 'organization', organizationId: selectedOrg };
@@ -1066,8 +1080,7 @@ export async function resolveShareRunWorkOwnerFromDataRoot(
       return { kind: 'none' };
     }
     return { kind: 'unknown' };
-  } catch (error) {
-    if (isReadFailure(error)) options.onReadFailure?.();
+  } catch {
     return { kind: 'unknown' };
   }
 }
@@ -1145,6 +1158,11 @@ async function checkBotWorktreePresenceInDataRoot(
 
 export type WorktreePresence = 'exists' | 'missing' | 'unknown';
 
+/**
+ * Distinguishes a confirmed missing worktree/work-entry (`'missing'`) from a
+ * live one (`'exists'`) and an unreadable or oversized registry (`'unknown'`),
+ * so flushing never deletes queued telemetry when a registry cannot be read.
+ */
 export async function checkWorktreePresenceInDataRoot(
   dataRoot: string,
   projectId: string,
@@ -1363,6 +1381,7 @@ export async function listTrackedPlansDetailedFromDataRoot(
       content !== null &&
       typeof content !== 'string'
     ) {
+      // A present but unreadable body would otherwise be shared without it.
       return {
         plans: [],
         truncated: true,
@@ -1406,6 +1425,7 @@ export async function listTrackedPlansDetailedFromDataRoot(
       },
     });
   }
+  // Match canonical PlanEngine.list(): newest first before upload capping.
   indexedPlans.sort((a, b) => b.sortKey.localeCompare(a.sortKey));
   return {
     plans: indexedPlans.map((item) => item.plan),
@@ -1432,6 +1452,13 @@ export interface ShareAuditScanResult {
   readonly reason?: string;
 }
 
+/**
+ * The saved audit-retention window in days, as main's observability service
+ * applies it (`normalizeRuntimeLimits`: rounded, clamped to 1..90, else the
+ * 7-day default). `preferences.json` is the `{ version, preferences }`
+ * envelope the preferences document writes, so the value is read from its
+ * `preferences` section.
+ */
 export async function readAuditRetentionDaysFromDataRoot(
   dataRoot: string,
 ): Promise<number> {
@@ -1468,6 +1495,13 @@ function auditRecordStringField(
   return typeof raw === 'string' ? raw : undefined;
 }
 
+/**
+ * Confined, bounded, cancellable streaming audit scan for Share Run.
+ * Reads `<dataRoot>/agent-observability/audit/<YYYY-MM-DD>.jsonl` in 64 KiB
+ * chunks via `openConfinedRegularFile` (`O_NOFOLLOW | O_NONBLOCK`), filtering
+ * by `(projectId, worktreeSavedReferences, chatId)` while streaming so
+ * unrelated sessions are never retained in memory.
+ */
 export async function loadFinishedChatEntriesFromDataRoot(
   dataRoot: string,
   projectId: string,
@@ -1478,6 +1512,12 @@ export async function loadFinishedChatEntriesFromDataRoot(
     readonly maxEntries?: number;
     readonly maxFileBytes?: number;
     readonly maxTotalScanBytes?: number;
+    /**
+     * Stop after the first day file (newest first) that leaves a finished
+     * entry: enough for the eligibility probe, which only asks whether any
+     * exists. A whole day file is still read, so a later line for the same
+     * entry still wins.
+     */
     readonly stopAtFirstFinished?: boolean;
   } = {},
 ): Promise<ShareAuditScanResult> {
@@ -1518,11 +1558,15 @@ export async function loadFinishedChatEntriesFromDataRoot(
   const retentionDays = await readAuditRetentionDaysFromDataRoot(dataRoot);
   const cutoffMs = getRetentionCutoffTime(retentionDays);
   const dayWindow = buildAuditDayWindow(undefined, undefined);
+  // Scan newest day files first so newer updates to an entry win without
+  // holding unrelated rows across days.
   const sortedFiles = filenames
     .filter((name) => isAuditFileInsideWindow(name, dayWindow))
     .sort((left, right) => right.localeCompare(left));
 
   const savedRefs = new Set(worktreeSavedReferences(projectId, worktreeId));
+  // Preserve latest entry per ID across days; within one day file, later lines
+  // overwrite earlier lines for the same ID.
   const latestById = new Map<string, AgentAuditEntry>();
   let totalScannedBytes = 0;
 
@@ -1541,6 +1585,7 @@ export async function loadFinishedChatEntriesFromDataRoot(
       fileSize = opened.size;
     } catch (error) {
       if (errorCode(error) === 'ENOENT') {
+        // Day file rotated/deleted concurrently during scan.
         continue;
       }
       const msg = error instanceof Error ? error.message : String(error);
@@ -1577,7 +1622,13 @@ export async function loadFinishedChatEntriesFromDataRoot(
       const parsed = safeJsonParse(trimmed);
       const entry = parsed ? normalizeAuditEntry(parsed) : null;
       if (!entry) {
+        // A final line without its newline is an append still in progress
+        // by the audit writer, not a lost record.
         if (unterminated) return true;
+        // A record that parses but does not normalize (for example a
+        // provider or event type this build does not map) only blocks the
+        // share when it names the shared chat, or when it cannot be
+        // attributed at all.
         const rawProjectId = auditRecordStringField(parsed, 'projectId');
         const rawChatId = auditRecordStringField(parsed, 'chatId');
         if (
@@ -1763,6 +1814,8 @@ export async function loadTranscriptBodyDetailedFromDataRoot(
       ),
     };
   }
+  // Resolve auxiliary/migrated sentinel project IDs to their real target so
+  // Bot targets are always scrubbed and unresolved sentinels fail closed.
   let effectiveProjectId = entry.projectId;
   if (
     effectiveProjectId === PLAN_EXPLORE_CHAT_PROJECT_ID ||
@@ -1776,6 +1829,8 @@ export async function loadTranscriptBodyDetailedFromDataRoot(
             worktreeId: entry.worktreeId,
           }).catch(() => null)
         : null;
+    // An unresolved sentinel keeps its sentinel id, which classifies as
+    // `unknown` and therefore stays on the fail-closed Bot memory scrub.
     effectiveProjectId = resolved?.projectId ?? effectiveProjectId;
   }
   return {

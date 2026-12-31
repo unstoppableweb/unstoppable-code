@@ -1,5 +1,3 @@
-import { reportContainedFailure } from '../observability/contained-failure-reporter';
-import { leftoverHarnessOf } from '@canopy/agent-transcript/lib/leftover-harness';
 import { workEntryReuseFingerprint } from '@canopy/core-runtime/node/work-entries';
 import type {
   CoreWorkEntryCreateParams,
@@ -16,6 +14,21 @@ import { DiscoveryError } from '../project-discovery/errors';
 import { chatLastMessageRole } from './chat-last-message-role';
 import { publishSidebarItemGroupsChanged } from './sidebar-item-groups';
 import { ChatStorageV2 } from './chat-storage-v2';
+/**
+ * Work Entry registry — the worktree-like multi-chat containers a Work Entry
+ * workspace's left-nav lists. Each entry occupies the `worktreeId`
+ * slot in every per-worktree store (`chats/{entryId}.json`,
+ * `chat-archives/{entryId}.json`, `summaries/{entryId}.json`,
+ * `worktree-data/{entryId}/`) while sharing the workspace's backing
+ * directory (the agent cwd is always the workspace root — entries are
+ * application-layer isolation only). This is shared by cowork workspaces and
+ * App Advisor; path and cwd routing distinguish those workspace kinds.
+ *
+ * The registry persists only identity (`id`, optional rename override,
+ * `createdAt`); display metadata is derived per list call from each entry's
+ * chat-tabs file, matching how the old flat chat list derived its rows. The
+ * registry array is also the user-controlled sidebar order.
+ */
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -65,18 +78,16 @@ import {
 import {
   EMPTY_WORK_ENTRIES_FILE,
   isWorkEntryData,
+  parseWorkEntryCount,
   parseWorkEntrySidebarSummary,
   parseWorkEntriesFile,
+  readWorkEntryCount,
   readWorkEntrySidebarSummary,
   readWorkEntriesFile,
 } from './cowork-work-entries-file';
 import { deriveWorktreeChatBadgesSummary } from './chat-badge-sync';
-import { workEntryChatsUnused } from './work-entry-reuse-chats';
-import {
-  isUnreadSessionChatScope,
-  readSessionChatIds,
-} from '../services/session-chat-scope-reads';
-import { desktopChatReader, readChatSnapshot } from './chat-snapshot-reader';
+import { readChatTabsFile, readChatTabsFileForIndex } from './chat-tabs-reader';
+import { readChatArchivesFile } from './chat-archives';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { isErrnoException } from './type-guards';
 import { validateId } from './validation';
@@ -87,16 +98,24 @@ import { isWorkEntryWorkspace } from './workspace-registry';
 import { panelLayoutPersistenceStore } from '../panels/persistence';
 import { panelLayoutModePersistenceStore } from '../panels/layout-mode-persistence';
 
+// The registry reader/parser lives in a leaf module so the telemetry sync
+// service can read work-entries.json without dragging this module's
+// (types-barrel + brand runtime) import graph in behind it. Re-exported here so
+// existing callers keep their import path.
 export {
   isWorkEntryData,
+  parseWorkEntryCount,
   parseWorkEntrySidebarSummary,
   parseWorkEntriesFile,
+  readWorkEntryCount,
   readWorkEntrySidebarSummary,
   readWorkEntriesFile,
 };
 
 const EMPTY_FILE = EMPTY_WORK_ENTRIES_FILE;
 
+// The registry queue, deletion fence and install live in the repository
+// composition; this module keeps summaries, reuse and the lifecycle fences.
 export {
   notifyWorkEntryListChanged,
   onWorkEntryListChanged,
@@ -106,10 +125,6 @@ export {
 } from './work-entry-repository';
 
 const summaryBackfills = new Map<string, Promise<CoworkWorkEntriesFile>>();
-const strictSummaryBackfills = new Map<
-  string,
-  Promise<CoworkWorkEntriesFile>
->();
 const liveSummaries = new Map<string, CoworkWorkEntrySummary>();
 const LARGE_SUMMARY_BACKFILL_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_SUMMARY_BACKFILL_FILE_BYTES = 256 * 1024 * 1024;
@@ -124,12 +139,15 @@ function resolveWorkEntryWorkspaceId(projectId: string): string {
     : resolveCoworkWorkspaceId(projectId);
 }
 
+/** Whether the project's Work Entry registry file exists. Reads treat a
+ * missing file as empty; callers that need proof a row was removed must not. */
 export async function workEntryRegistryExists(
   projectId: string,
 ): Promise<boolean> {
   return workEntryRepository.exists(resolveWorkEntryWorkspaceId(projectId));
 }
 
+/** Check the installed registry after any in-flight write or rollback. */
 export function probeWorkEntryRegistryInstalled(
   projectId: string,
 ): Promise<boolean> {
@@ -139,6 +157,13 @@ export function probeWorkEntryRegistryInstalled(
   );
 }
 
+/**
+ * Strict reader for registry mutation paths and lock-free projections. A
+ * missing registry represents a fresh workspace, but any other read or
+ * validation failure must abort before an authoritative file can be
+ * overwritten with incomplete data, or a projection can read it as empty.
+ */
+/** The registry's content revision, as `expectedRevision` checks it. */
 export async function readWorkEntryRegistryRevision(
   workspaceId: string,
 ): Promise<string> {
@@ -151,6 +176,7 @@ export async function readWorkEntriesFileStrict(
   return workEntryRepository.readStrict(workspaceId);
 }
 
+/** A missing registry cannot prove that a previously registered row was removed. */
 export async function readWorkEntryRegistryRowState(
   projectId: string,
   entryId: string,
@@ -182,6 +208,8 @@ function normalizeLabel(value: string | undefined): string | undefined {
 
 function deriveEntryDisplay(tabs: PersistedChatTab[]): CoworkWorkEntrySummary {
   const chatTabs = tabs.filter(isChatKindTab);
+  // Primary chat = most recent activity (last message, else creation), the
+  // same recency notion the flat chat list sorted by.
   const activityMs = (tab: PersistedChatTab): number => {
     const last = lastMessageIso(tab);
     const iso = last ?? tab.createdAt;
@@ -226,11 +254,7 @@ function deriveEntryDisplay(tabs: PersistedChatTab[]): CoworkWorkEntrySummary {
       lastMessageRole: chatLastMessageRole(tab),
       ...(tab.providerType ? { providerType: tab.providerType } : {}),
       ...(tab.executionHarness
-        ? {
-            executionHarness: tab.executionHarness,
-            executionHarnessExplicitlyChosen:
-              tab.executionHarnessExplicitlyChosen === true,
-          }
+        ? { executionHarness: tab.executionHarness }
         : {}),
       ...(tab.model ? { model: tab.model } : {}),
       ...(tab.claudeConnectorAvailability
@@ -242,6 +266,7 @@ function deriveEntryDisplay(tabs: PersistedChatTab[]): CoworkWorkEntrySummary {
   };
 }
 
+/** Compact projection persisted beside each Work Entry registry row. */
 export function deriveWorkEntrySummary(
   data: ChatTabsFile,
   sourceMtimeNs?: string,
@@ -304,6 +329,11 @@ function entryMetaFromSummary(
   };
 }
 
+/**
+ * The file whose modification time fingerprints a Work Entry's summary
+ * source: the legacy tabs file, the version 2 live index, or a delta-journal
+ * scope's journal.
+ */
 export async function summarySourcePath(
   workspaceId: string,
   entryId: string,
@@ -318,6 +348,10 @@ async function summarySource(
   const legacy = getWorkspaceChatTabsFilePath(workspaceId, entryId);
   const store = new ChatStorageV2(dirname(dirname(legacy)), entryId);
   const format = await store.format();
+  // A delta-journal scope's live index is only its last checkpoint. Its
+  // journal changes on every commit and is replaced by every checkpoint, so
+  // its modification time tracks the committed state; a checkpoint carries a
+  // current summary's stamp to the replacement (refreshWorkEntrySummaryStamp).
   const journalFile =
     format === 'v3' || format === 'v4' ? await store.journalFile() : undefined;
   return journalFile
@@ -327,7 +361,12 @@ async function summarySource(
       : { path: legacy, indexed: false };
 }
 
-async function withIndexedChatDetails(
+/**
+ * Fill the chat selections a summary from an older build lacks, from the
+ * scope's committed metadata indexes; no transcript is read. Returns
+ * undefined when the indexes no longer list every summarized chat.
+ */
+async function withIndexedPluginSelections(
   workspaceId: string,
   entryId: string,
   summary: CoworkWorkEntrySummary,
@@ -337,20 +376,12 @@ async function withIndexedChatDetails(
     dirname(dirname(legacy)),
     entryId,
   ).indexes();
-  if (
-    (await summarySourceState(workspaceId, entryId, summary, true)) !==
-    'missing_index_fields'
-  )
-    return undefined;
   const chats: CoworkWorkEntryChatSummary[] = [];
   for (const chat of summary.chats) {
     const tab = live.tabs.find((candidate) => candidate.id === chat.id);
     if (!tab) return undefined;
     chats.push({
       ...chat,
-      executionHarness: tab.executionHarness,
-      executionHarnessExplicitlyChosen:
-        tab.executionHarnessExplicitlyChosen === true,
       lastMessageRole: tab.transcript.lastMessageRole,
       pluginSelections: normalizePluginSelections(tab.pluginSelections),
     });
@@ -358,6 +389,9 @@ async function withIndexedChatDetails(
   return { ...summary, chats };
 }
 
+/** Catalog recovery is read-only: it must never admit/migrate an unopened
+ * scope while the workspace registry lock is held. Retain only the last
+ * timestamp and unread preview; the full source stays in private scratch. */
 async function readLegacyCatalog(
   workspaceId: string,
   entryId: string,
@@ -413,6 +447,8 @@ async function readLegacyCatalog(
       tabs.push(projected);
     }
     await source.assertUnchanged?.();
+    // A concurrent native cutover invalidates this legacy catalog projection,
+    // even during the interval before its original files are cleaned up.
     const legacy = getWorkspaceChatTabsFilePath(workspaceId, entryId);
     if (
       (await new ChatStorageV2(
@@ -441,11 +477,21 @@ async function readLegacyCatalog(
   }
 }
 
+/** Metadata-only projection of one Work Entry's chats for bulk callers. */
 export interface WorkEntryChatCatalog {
+  /** Live chat-kind tab ids (file tabs excluded). */
   liveChatIds: string[];
   archives: Array<{ chatId: string; archivedAt: string }>;
 }
 
+/**
+ * Catalog read for bulk callers (telemetry counts, archive-retention gating,
+ * startup sweeps). It is NOT scope admission: a v2 scope answers from its
+ * on-disk indexes and a legacy scope is recovered read-only through the same
+ * spill-to-scratch loader `readLegacyCatalog` uses, so no manifest is written
+ * and no repository scope is loaded. Callers that need to mutate the scope
+ * admit it explicitly afterwards through the chat state service.
+ */
 export async function readWorkEntryChatCatalog(
   projectId: string,
   entryId: string,
@@ -493,25 +539,14 @@ export async function readWorkEntryChatCatalog(
   }
 }
 
-function tabsFileFromLiveIndex(
-  live: Awaited<ReturnType<ChatStorageV2['indexes']>>['live'],
-): ChatTabsFile {
-  const { tabs, ...fields } = live;
-  return {
-    ...fields,
-    version: 1,
-    tabs: tabs.map((tab) => ({ ...tab, messages: [] })),
-  };
-}
-
 async function deriveLegacySummary(
   workspaceId: string,
   entryId: string,
 ): Promise<CoworkWorkEntrySummary | undefined> {
+  const filePath = await summarySourcePath(workspaceId, entryId);
   let fileBytes = 0;
   let sourceMtimeNs = '';
   try {
-    const filePath = await summarySourcePath(workspaceId, entryId);
     const fileStats = await stat(filePath, { bigint: true });
     fileBytes = Number(fileStats.size);
     sourceMtimeNs = fileStats.mtimeNs.toString();
@@ -522,7 +557,11 @@ async function deriveLegacySummary(
         'missing',
       );
     }
-    reportContainedFailure('cowork.summary_source', error);
+    logMainProcessWarn('Failed to stat cowork transcript summary backfill', {
+      workspaceId,
+      entryId,
+      error: error instanceof Error ? error.message : String(error),
+    });
     return undefined;
   }
   if (fileBytes >= LARGE_SUMMARY_BACKFILL_FILE_BYTES) {
@@ -549,7 +588,7 @@ async function deriveLegacySummary(
       return (await readLegacyCatalog(workspaceId, entryId, sourceMtimeNs))
         .summary;
     return deriveWorkEntrySummary(
-      tabsFileFromLiveIndex((await store.indexes()).live),
+      await readChatTabsFileForIndex(workspaceId, entryId),
       sourceMtimeNs,
     );
   } catch (error) {
@@ -559,147 +598,110 @@ async function deriveLegacySummary(
         'missing',
       );
     }
-    reportContainedFailure('cowork.summary_backfill', error);
+    logMainProcessWarn(
+      'Skipped unreadable cowork transcript summary backfill',
+      {
+        workspaceId,
+        entryId,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    );
     return undefined;
   }
 }
 
+/**
+ * `missing_selections`: the summary matches its source but predates chat
+ * selections, which the scope's indexes can supply. A version 1 file embeds
+ * transcripts, so its selections stay unknown until the scope is opened.
+ */
 async function summarySourceState(
   workspaceId: string,
   entryId: string,
   summary: CoworkWorkEntrySummary,
-  strict = false,
-): Promise<
-  'current' | 'stale' | 'missing_index_fields' | 'missing_harness_choice'
-> {
+): Promise<'current' | 'stale' | 'missing_selections'> {
   if (!summary.sourceMtimeNs) return 'stale';
   try {
     const source = await summarySource(workspaceId, entryId);
     const fileStats = await stat(source.path, { bigint: true });
     if (summary.sourceMtimeNs !== fileStats.mtimeNs.toString()) return 'stale';
-    if (!strict && summary.backfillFailedAtMs !== undefined) {
-      const elapsed = Date.now() - summary.backfillFailedAtMs;
-      if (elapsed >= 0 && elapsed < 60_000) return 'current';
-    }
-    if (
-      summary.chats.some(
-        (chat) =>
-          chat.executionHarnessExplicitlyChosen === undefined &&
-          leftoverHarnessOf(chat) !== undefined,
-      )
-    )
-      return source.indexed ? 'missing_index_fields' : 'missing_harness_choice';
     return source.indexed &&
       summary.chats.some((chat) => chat.pluginSelections === undefined)
-      ? 'missing_index_fields'
+      ? 'missing_selections'
       : 'current';
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') {
       return summary.sourceMtimeNs === 'missing' ? 'current' : 'stale';
     }
-    reportContainedFailure('cowork.summary_source_state', error);
-    return strict ? 'stale' : 'current';
+    // Preserve the last known-good summary through transient stat failures.
+    return 'current';
   }
 }
 
+/** An entry's current summary: kept, completed from its indexes, or rebuilt. */
 async function hydratedSummary(
   workspaceId: string,
   entry: CoworkWorkEntryData,
-  strict = false,
 ): Promise<CoworkWorkEntrySummary | undefined> {
   const summary = summaryForEntry(workspaceId, entry);
   const state = summary
-    ? await summarySourceState(workspaceId, entry.id, summary, strict)
+    ? await summarySourceState(workspaceId, entry.id, summary)
     : 'stale';
   if (summary && state === 'current') return summary;
-  const indexed =
-    summary && state === 'missing_index_fields'
-      ? await withIndexedChatDetails(workspaceId, entry.id, summary).catch(
-          (error) => {
-            reportContainedFailure('cowork.indexed_chat_details', error);
-            return undefined;
-          },
+  const completed =
+    summary && state === 'missing_selections'
+      ? await withIndexedPluginSelections(workspaceId, entry.id, summary).catch(
+          () => undefined,
         )
       : undefined;
-  const refreshed =
-    indexed ?? (await deriveLegacySummary(workspaceId, entry.id));
-  if (
-    refreshed &&
-    (state === 'stale' || refreshed.sourceMtimeNs !== 'missing')
-  ) {
-    delete refreshed.backfillFailedAtMs;
-    return refreshed;
-  }
-  if (strict) {
-    if (
-      summary &&
-      state === 'missing_harness_choice' &&
-      (await summarySourceState(workspaceId, entry.id, summary, true)) === state
-    )
-      return summary;
-    return undefined;
-  }
-  if (!summary || state === 'stale') return summary;
-  return { ...summary, backfillFailedAtMs: Date.now() };
+  return completed ?? (await deriveLegacySummary(workspaceId, entry.id));
 }
 
 async function hydrateMissingSummaries(
   workspaceId: string,
   file: CoworkWorkEntriesFile,
-  strict = false,
-): Promise<{
-  file: CoworkWorkEntriesFile;
-  changed: boolean;
-  incomplete: boolean;
-}> {
+): Promise<{ file: CoworkWorkEntriesFile; changed: boolean }> {
   let changed = false;
-  let incomplete = false;
   const entries: CoworkWorkEntryData[] = [];
+  // Deliberately sequential: legacy summary recovery is a one-time backfill
+  // and must never hold every transcript string in V8 at once.
   for (const entry of file.entries) {
-    const summary = await hydratedSummary(workspaceId, entry, strict);
-    if (!summary || summary === entry.summary) {
-      if (strict && !summary) incomplete = true;
-      entries.push(entry);
-      continue;
+    const summary = await hydratedSummary(workspaceId, entry);
+    changed = changed || entry.summary !== summary;
+    if (summary) {
+      entries.push(entry.summary === summary ? entry : { ...entry, summary });
+    } else {
+      const entryWithoutSummary: CoworkWorkEntryData = { ...entry };
+      delete entryWithoutSummary.summary;
+      entries.push(entryWithoutSummary);
     }
-    changed = true;
-    entries.push({ ...entry, summary });
   }
   return {
     file: changed ? { ...file, entries } : file,
     changed,
-    incomplete,
   };
 }
 
 async function backfillMissingSummaries(
   workspaceId: string,
-  strict = false,
 ): Promise<CoworkWorkEntriesFile> {
   if (workEntryRepository.isRetired(workspaceId)) return EMPTY_FILE;
-  const backfills = strict ? strictSummaryBackfills : summaryBackfills;
-  const existing = backfills.get(workspaceId);
+  const existing = summaryBackfills.get(workspaceId);
   if (existing) return existing;
   const backfill = workEntryRepository.transact(workspaceId, async (tx) => {
     const current = await tx.read();
-    const hydrated = await hydrateMissingSummaries(
-      workspaceId,
-      current,
-      strict,
-    );
+    const hydrated = await hydrateMissingSummaries(workspaceId, current);
     if (hydrated.changed) {
       await tx.write(hydrated.file);
     }
-    if (hydrated.incomplete)
-      throw new Error('Incomplete Work Entry chat inventory');
     return hydrated.file;
   });
-  backfills.set(workspaceId, backfill);
+  summaryBackfills.set(workspaceId, backfill);
   try {
     return await backfill;
   } finally {
-    if (backfills.get(workspaceId) === backfill) {
-      backfills.delete(workspaceId);
+    if (summaryBackfills.get(workspaceId) === backfill) {
+      summaryBackfills.delete(workspaceId);
     }
   }
 }
@@ -707,14 +709,12 @@ async function backfillMissingSummaries(
 async function entriesNeedSummaryHydration(
   workspaceId: string,
   file: CoworkWorkEntriesFile,
-  strict = false,
 ): Promise<boolean> {
   for (const entry of file.entries) {
     const summary = summaryForEntry(workspaceId, entry);
     if (
       !summary ||
-      (await summarySourceState(workspaceId, entry.id, summary, strict)) !==
-        'current'
+      (await summarySourceState(workspaceId, entry.id, summary)) !== 'current'
     ) {
       return true;
     }
@@ -722,6 +722,13 @@ async function entriesNeedSummaryHydration(
   return false;
 }
 
+/**
+ * UI-automation-only stand-in for registry lock contention: when the E2E build
+ * names an owned directory in `CANOPY_E2E_WORK_ENTRY_SUMMARY_GATE_DIR`, a
+ * summary write holds the registry lock while `hold` exists there, after
+ * writing `entered`, and writes `left` once it lets go (release or timeout).
+ * Release builds compile `__CANOPY_E2E__` to `false`.
+ */
 async function waitForE2eWorkEntrySummaryGate(): Promise<void> {
   if (typeof __CANOPY_E2E__ === 'undefined' || !__CANOPY_E2E__) return;
   const directory = process.env.CANOPY_E2E_WORK_ENTRY_SUMMARY_GATE_DIR;
@@ -753,6 +760,10 @@ async function waitForE2eWorkEntrySummaryGate(): Promise<void> {
   }
 }
 
+/**
+ * Update the in-memory projection and persist it under the registry lock.
+ * The caller retries failures after the already-durable chat commit.
+ */
 export async function syncWorkEntrySummaryFromWrite(
   projectId: string,
   entryId: string,
@@ -770,6 +781,11 @@ export async function syncWorkEntrySummaryFromWrite(
     );
     sourceMtimeNs = fileStats.mtimeNs.toString();
   } catch (error) {
+    // Canonical chat-state commits are durable in the journal before the
+    // compatibility snapshot is checkpointed. Project their in-memory state
+    // immediately instead of briefly publishing an empty Work Entry; once
+    // the snapshot appears, summarySourceState will naturally trigger
+    // a one-time mtime refresh.
     if (isErrnoException(error) && error.code === 'ENOENT') {
       sourceMtimeNs = 'missing';
     } else {
@@ -802,6 +818,8 @@ export async function syncWorkEntrySummaryFromWrite(
       entries[index] = { ...entries[index], summary };
       const superseded = new Error('Work Entry summary superseded');
       try {
+        // Rechecked before each rename attempt: a newer revision can publish
+        // mid-write or during a sharing-violation backoff.
         await tx.write(
           { ...file, entries },
           {
@@ -827,6 +845,11 @@ export async function syncWorkEntrySummaryFromWrite(
   }
 }
 
+/**
+ * A delta-journal checkpoint replaces the journal file without changing the
+ * committed chats, so a summary stamped with the replaced file's modification
+ * time is still current: carry it to the new file instead of backfilling.
+ */
 export async function refreshWorkEntrySummaryStamp(
   projectId: string,
   entryId: string,
@@ -857,6 +880,11 @@ export async function refreshWorkEntrySummaryStamp(
   }
 }
 
+/**
+ * Tombstones a removed workspace, cancels future registry writes, and waits
+ * for every mutation already queued before its directory is removed. Takes the
+ * indexed workspace id the purge removes, never a legacy alias (CAN-9912).
+ */
 export async function clearWorkEntrySummariesForWorkspace(
   workspaceId: string,
 ): Promise<void> {
@@ -867,23 +895,32 @@ export async function clearWorkEntrySummariesForWorkspace(
       liveSummaries.delete(key);
     }
   });
-  const backfills = Promise.allSettled([
-    summaryBackfills.get(workspaceId),
-    strictSummaryBackfills.get(workspaceId),
-  ]);
-  if (pendingMutation) await pendingMutation;
-  for (const result of await backfills) {
-    if (result.status === 'rejected')
-      reportContainedFailure('cowork.summary_cleanup', result.reason);
+  if (pendingMutation) {
+    await pendingMutation;
+  }
+  const pendingBackfill = summaryBackfills.get(workspaceId);
+  if (pendingBackfill) {
+    await pendingBackfill.catch(() => undefined);
   }
 }
 
+/**
+ * CAN-9912: core-daemon's registry writes can't see the in-memory fence.
+ * Deletion leaves this durable marker before any cleanup deletes data, so a
+ * failed marker write aborts with nothing deleted.
+ */
 export function retireWorkEntryWorkspaceDurably(
   workspaceId: string,
 ): Promise<void> {
   return retireWorkEntryRegistryDurably(workspaceId);
 }
 
+/**
+ * Lifts both deletion fences for an indexed workspace id: a re-created
+ * workspace, or a deletion whose index removal provably rolled back. Main
+ * ignores its own marker, so only another process waits on the lift, which
+ * never rejects.
+ */
 export async function activateWorkEntryWorkspace(
   workspaceId: string,
   options?: {
@@ -911,7 +948,18 @@ export async function activateWorkEntryWorkspace(
   );
 }
 
+/**
+ * Live-session lookups injected by the IPC layer. Kept out of this module's
+ * static imports so the pure-fs registry stays loadable without the agent
+ * session-manager's Electron-adjacent dependency graph (tests, CLI-safe
+ * contexts).
+ */
 export interface ListWorkEntriesOptions {
+  /**
+   * Returns the chat ids in `${workspaceId}/${entryId}` with an in-flight
+   * agent turn (or a queued message awaiting one). Omitted = no live
+   * sessions, so `hasActiveChat` stays unset.
+   */
   getActiveChatIds?: (workspaceId: string, entryId: string) => string[];
 }
 
@@ -942,6 +990,7 @@ function entryRecencyMs(meta: CoworkWorkEntryMeta): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+// Daemon rows through this process's own codec; `null` reads it here.
 function parseDaemonRows(
   rows: readonly unknown[] | undefined,
 ): CoworkWorkEntriesFile | null {
@@ -953,10 +1002,20 @@ function parseDaemonRows(
   }
 }
 
+/** Derived work-entry list for the sidebar/pickers in persisted manual order. */
 export async function listWorkEntries(
   projectId: string,
   options?: ListWorkEntriesOptions & {
+    /**
+     * Reject an unreadable registry instead of reading it as empty, for
+     * retried projections. A missing registry still reads as empty.
+     */
     strictRead?: boolean;
+    /**
+     * The registry rows core-daemon read (CAN-9912 L6 W5), used instead of
+     * this process's own read when this process's codec accepts them all.
+     * Summaries and the backfill stay here.
+     */
     rows?: readonly unknown[];
   },
 ): Promise<CoworkWorkEntryMeta[]> {
@@ -965,6 +1024,7 @@ export async function listWorkEntries(
   file ??= await readWorkEntriesFile(workspaceId, {
     strict: options?.strictRead === true,
   });
+  // A backfill answers its own repository read: never daemon rows beside it.
   if (await entriesNeedSummaryHydration(workspaceId, file)) {
     file = await backfillMissingSummaries(workspaceId);
   }
@@ -983,6 +1043,11 @@ export async function listWorkEntries(
   );
 }
 
+/**
+ * One Work Entry as `listWorkEntries` lists it, read without its summary
+ * backfill write: admission paths (Archive) must not write before they can
+ * refuse (CAN-9556 Rule A). Undefined when the row is not listed.
+ */
 export async function readWorkEntryMeta(
   projectId: string,
   entryId: string,
@@ -1003,22 +1068,34 @@ export async function readWorkEntryMeta(
   );
 }
 
+/**
+ * One Work Entry's compact shell projection: identity, the ordering facts the
+ * desktop sidebar sorts by (`orderWorkEntryRows`), and its live chats.
+ */
 export interface WorkEntryChatSummaryListItem {
   entryId: string;
   title: string;
+  /** Registry index — the persisted manual order (0 = top). */
   order: number;
+  /** Present only when pinned. */
   pinned?: true;
+  /** Present only when done; absent means active. */
   status?: 'done';
   createdAt: string;
+  /** Latest message across the entry's chats; absent before any message. */
   lastMessageAt?: string;
+  /** Durable activity watermark; absent on legacy rows. */
   lastTouchedAt?: string;
   chats: CoworkWorkEntryChatSummary[];
 }
 
+/** Compact live-chat metadata for desktop/Portal shell snapshots. */
 export async function listWorkEntryChatSummaries(
   projectId: string,
   options?: {
+    /** Reject an unreadable registry or any entry without a summary. */
     strict?: boolean;
+    /** Reject only an unreadable registry, for retried projections. */
     strictRead?: boolean;
   },
 ): Promise<WorkEntryChatSummaryListItem[]> {
@@ -1026,8 +1103,8 @@ export async function listWorkEntryChatSummaries(
   let file = await readWorkEntriesFile(workspaceId, {
     strict: options?.strict === true || options?.strictRead === true,
   });
-  if (await entriesNeedSummaryHydration(workspaceId, file, options?.strict)) {
-    file = await backfillMissingSummaries(workspaceId, options?.strict);
+  if (await entriesNeedSummaryHydration(workspaceId, file)) {
+    file = await backfillMissingSummaries(workspaceId);
   }
   return file.entries.map((entry, order): WorkEntryChatSummaryListItem => {
     const summary = summaryForEntry(workspaceId, entry);
@@ -1057,11 +1134,18 @@ interface CreateWorkEntryOptions {
   sidebarItemGroupId?: string;
   id?: string;
   createdAt?: string;
+  /** Defaults to true. Archive restore explicitly suppresses mode seeding. */
   seedPanelLayoutMode?: boolean;
   assertCanCommit?: () => void;
   botAdmission?: BotEffectAdmission;
+  /** BOTS-21: the creating Bot, from the trusted caller only. */
   createdBy?: TaskCreator;
+  /** CAN-10290: at the Bot's work limit, create and hold instead of refusing. */
   botHold?: BotStartHold;
+  /**
+   * Skips empty-entry reuse and creates a fresh Work Entry when the caller
+   * could not confirm pending panel-layout saves settled before creation.
+   */
   skipEmptyEntryReuse?: boolean;
 }
 
@@ -1079,6 +1163,10 @@ export function createWorkEntry(
   options: CreateWorkEntryOptions & { firstTask: true },
 ): Promise<CreatedWorkEntry | AlreadyProvisionedWorkEntry>;
 
+/**
+ * Creates a new work entry, or reuses an untouched empty entry. Sidebar
+ * customization and panel changes preserve an entry even before any message. Providing an explicit `title` (or `id`) always creates.
+ */
 export function createWorkEntry(
   projectId: string,
   options?: CreateWorkEntryOptions,
@@ -1089,6 +1177,11 @@ export async function createWorkEntry(
 ): Promise<CreatedWorkEntry | AlreadyProvisionedWorkEntry> {
   const createdBy = options?.createdBy;
   if (createdBy === undefined) return createWorkEntryNow(projectId, options);
+  // CAN-10092: a Bot's new entry is admitted against its work limit; a
+  // replay of an entry it already made (a planned id) is not refused.
+  // CAN-10110: the read here is only a hint. The replay holds only if the
+  // entry is still there in the transaction that would create it; when it
+  // is gone, nothing was written and the start is admitted like a new one.
   const id = options?.id;
   if (id !== undefined) {
     const file = await workEntryRepository.readIfPresent(
@@ -1158,6 +1251,9 @@ async function readWorkEntryPanelLayoutOfflineReadOnly(
     }
     return { status: 'present', layout: validated.data };
   } catch (error) {
+    // Only confirmed absence (ENOENT) proves the candidate has no persisted
+    // layout; confinement refusals, I/O errors, over-depth/oversized payloads,
+    // and corrupt JSON skip reuse.
     if (isErrnoException(error) && error.code === 'ENOENT') {
       return { status: 'absent' };
     }
@@ -1182,6 +1278,7 @@ async function loadWorkEntryPanelLayoutForReuse(
       if (result.fileState === 'present') {
         return { status: 'present', layout: result.layout };
       }
+      // Missing or 'corrupt' fileState never establishes absence.
       return { status: 'unavailable' };
     } catch {
       return { status: 'unavailable' };
@@ -1190,24 +1287,19 @@ async function loadWorkEntryPanelLayoutForReuse(
   return readWorkEntryPanelLayoutOfflineReadOnly(workspaceId, entryId);
 }
 
-async function startWorkEntryModeSeed(
+async function seedWorkEntryMode(
   workspaceId: string,
   id: string,
 ): Promise<void> {
-  const warn = (error: unknown): void => {
+  try {
+    const mode = await readWorkspaceDefaultLayoutMode();
+    await panelLayoutModePersistenceStore.initialize(workspaceId, id, mode);
+  } catch (error) {
     logMainProcessWarn('Failed to seed cowork Work Entry panel layout mode', {
       workspaceId,
       entryId: id,
       error: error instanceof Error ? error.message : String(error),
     });
-  };
-  try {
-    const mode = await readWorkspaceDefaultLayoutMode();
-    void panelLayoutModePersistenceStore
-      .initialize(workspaceId, id, mode)
-      .catch(warn);
-  } catch (error) {
-    warn(error);
   }
 }
 
@@ -1221,6 +1313,8 @@ async function inspectEmptyEntries(
   const emptyCandidates = file.entries
     .flatMap((entry) => {
       const summary = summaryForEntry(workspaceId, entry);
+      // A Task a Bot made is that Bot's work, even before its first
+      // message, so a person's New chat never takes it over (CAN-8689).
       if (
         !summary ||
         summary.chatCount > 1 ||
@@ -1231,26 +1325,15 @@ async function inspectEmptyEntries(
         entry.status === 'done'
       )
         return [];
-      return [
-        {
-          entry,
-          summary,
-          meta: entryMetaFromSummary(workspaceId, entry, summary),
-        },
-      ];
+      return [entryMetaFromSummary(workspaceId, entry, summary)];
     })
-    .sort((a, b) => entryRecencyMs(b.meta) - entryRecencyMs(a.meta))
+    .sort((a, b) => entryRecencyMs(b) - entryRecencyMs(a))
     .filter(
-      ({ meta }) =>
+      (meta) =>
         meta.lastMessageAt === undefined &&
         (!sidebarItemGroupId || meta.pinned !== true),
     );
-  for (const { entry, summary, meta: candidate } of emptyCandidates) {
-    if (
-      (await summarySourceState(workspaceId, entry.id, summary, true)) !==
-      'current'
-    )
-      continue;
+  for (const candidate of emptyCandidates) {
     const layoutCheck = await loadWorkEntryPanelLayoutForReuse(
       workspaceId,
       candidate.id,
@@ -1266,10 +1349,13 @@ async function inspectEmptyEntries(
         !('hasUserChanges' in layout) ||
         layout.hasUserChanges !== false
       ) {
-        entry.hasUserChanges = true;
+        const row = file.entries.find((entry) => entry.id === candidate.id);
+        if (row) row.hasUserChanges = true;
         continue;
       }
     }
+    // Reuse checks inspect unopened history too. A legacy archive read via
+    // the repository would migrate every rejected candidate under this lock.
     const legacyPath = getWorkspaceChatTabsFilePath(workspaceId, candidate.id);
     const store = new ChatStorageV2(dirname(dirname(legacyPath)), candidate.id);
     let empty: boolean;
@@ -1278,7 +1364,8 @@ async function inspectEmptyEntries(
       empty =
         !recovered.hasArchives && recovered.summary.lastMessageAt === undefined;
     } else {
-      empty = await workEntryChatsUnused(workspaceId, candidate.id);
+      const archives = await readChatArchivesFile(workspaceId, candidate.id);
+      empty = archives.archived.length === 0;
     }
     if (empty) {
       return { file, candidate };
@@ -1287,6 +1374,7 @@ async function inspectEmptyEntries(
   return { file };
 }
 
+/** Only evidence from this registry snapshot can authorize daemon reuse. */
 export async function inspectWorkEntryReuse(
   workspaceId: string,
   sidebarItemGroupId?: string,
@@ -1316,7 +1404,7 @@ export async function projectCreatedWorkEntry(
   if (!entry || entry.createdAt !== result.createdAt)
     throw new Error('Work Entry changed before it could be displayed.');
   if (!result.reusedExistingEmpty && !isBotProjectId(workspaceId))
-    await startWorkEntryModeSeed(workspaceId, result.entryId);
+    await seedWorkEntryMode(workspaceId, result.entryId);
   return entry;
 }
 
@@ -1328,6 +1416,7 @@ export function forgetRemovedWorkEntry(
   notifyWorkEntryListChanged(workspaceId);
 }
 
+/** The planned entry a replay expected was removed before its transaction. */
 class ReplayedEntryGoneError extends Error {}
 
 async function createWorkEntryNow(
@@ -1380,6 +1469,10 @@ async function createWorkEntryNow(
         const reused = file.entries.find((entry) => entry.id === candidate.id);
         if (!reused)
           throw new Error('Empty Work Entry disappeared during inspection.');
+        // Reuse only avoids stacking empty duplicates; to the user this is
+        // a new chat. It leads the manual order like a prepended entry,
+        // reopens as active, and its activity watermark makes it the most
+        // recent. createdAt stays: archive capture fences on it.
         const row: CoworkWorkEntryData = {
           ...reused,
           lastTouchedAt: laterIso(reused.lastTouchedAt, new Date()),
@@ -1471,11 +1564,13 @@ async function createWorkEntryNow(
         !isBotProjectId(projectId) &&
         options?.seedPanelLayoutMode !== false
       ) {
-        await startWorkEntryModeSeed(workspaceId, id);
+        await seedWorkEntryMode(workspaceId, id);
       }
       assertCanCommit?.();
     } catch (error) {
       if (restoreAbsence) {
+        // The queue is the registry's only writer, so a registry present now
+        // is this transaction's install, even if a post-install step failed.
         if (installed || (await workEntryRepository.exists(workspaceId))) {
           try {
             await tx.removeRegistry();
@@ -1496,6 +1591,7 @@ async function createWorkEntryNow(
     };
   });
   if ('alreadyProvisioned' in result) return { alreadyProvisioned: true };
+  // Prepending or moving a row to the top shifts every sibling's index.
   if (result.listChanged)
     await runResolvedBotEffect(effectTarget, admission, () =>
       notifyWorkEntryListChanged(workspaceId),
@@ -1506,6 +1602,7 @@ async function createWorkEntryNow(
   };
 }
 
+/** The later of an existing ISO watermark and `now`, as an ISO string. */
 function laterIso(current: string | undefined, now: Date): string {
   const currentMs = current === undefined ? Number.NaN : Date.parse(current);
   return new Date(
@@ -1513,14 +1610,27 @@ function laterIso(current: string | undefined, now: Date): string {
   ).toISOString();
 }
 
+/**
+ * Registry mutation for one entry's user-controlled fields. Every field is
+ * optional and `undefined` means "leave unchanged", so a rename and a
+ * mark-done/mark-active are the same single-writer path (one registry lock, one
+ * atomic rewrite) rather than two racing ones.
+ */
 export interface UpdateWorkEntryPatch {
+  /** Internal customization marker; never cleared by automatic saves. */
   hasUserChanges?: true;
+  /** New title, or null to clear the rename override. */
   title?: string | null;
+  /** New completion state; `'active'` clears the persisted flag. */
   status?: 'active' | 'done';
+  /** User pin within the owning workspace section. False clears the marker. */
   pinned?: boolean;
+  /** Durable activity watermark; callers must provide a valid ISO timestamp. */
   lastTouchedAt?: string;
 }
 
+// Main owns these two guards even when the daemon owns the registry edit.
+// Pin-only and internal patches do not count as activity or block removal.
 export async function withWorkEntryUpdateGuards<T>(
   workspaceId: string,
   entryId: string,
@@ -1544,6 +1654,7 @@ export async function withWorkEntryUpdateGuards<T>(
   );
 }
 
+/** Applies UI edits and their activity watermark under the deletion fence. */
 export async function updateWorkEntry(
   projectId: string,
   entryId: string,
@@ -1613,6 +1724,9 @@ async function updateWorkEntryWithoutActivity(
         }
       }
       if (patch.status !== undefined) {
+        // `active` is the default, so persist only the non-default `done`
+        // marker and let the absent key mean active (matching how the derived
+        // meta and the sync path read it).
         if (patch.status === 'done') {
           next.status = 'done';
         } else {
@@ -1642,6 +1756,7 @@ async function updateWorkEntryWithoutActivity(
   });
 }
 
+/** Persists one Work Entry's Auto Delete activity watermark. */
 export async function touchWorkEntry(
   projectId: string,
   entryId: string,
@@ -1650,6 +1765,7 @@ export async function touchWorkEntry(
   await updateWorkEntry(projectId, entryId, { lastTouchedAt: touchedAt });
 }
 
+/** Seeds every live Work Entry when Auto Delete is enabled for a workspace. */
 export async function touchAllWorkEntries(
   projectId: string,
   touchedAt = new Date().toISOString(),
@@ -1672,6 +1788,7 @@ export async function touchAllWorkEntries(
   });
 }
 
+/** Sets or clears (null) an entry's rename override. */
 export async function updateWorkEntryTitle(
   projectId: string,
   entryId: string,
@@ -1680,17 +1797,24 @@ export async function updateWorkEntryTitle(
   await updateWorkEntry(projectId, entryId, { title });
 }
 
+/**
+ * Persists the visible entry order. The request must name every row exactly
+ * once so a stale renderer cannot accidentally drop newly created entries.
+ */
 export async function reorderWorkEntries(
   projectId: string,
   entryIds: string[],
 ): Promise<void> {
   const workspaceId = resolveCoworkWorkspaceId(projectId);
+  // No expected revision: the IPC reorder stays last-writer-wins. A Bot
+  // registry must not exist before the first Task commits.
   const changed = await workEntryRepository.reorder(workspaceId, entryIds, {
     ifPresent: isBotProjectId(projectId),
   });
   if (changed) notifyWorkEntryListChanged(workspaceId);
 }
 
+/** Group operations share the existing registry queue and canonical writer. */
 export async function updateWorkEntryRegistry(
   projectId: string,
   updater: (entries: CoworkWorkEntryData[]) => Promise<CoworkWorkEntryData[]>,
@@ -1719,6 +1843,7 @@ export async function updateWorkEntryRegistry(
   if (changed) notifyWorkEntryListChanged(workspaceId);
 }
 
+/** Whether `entryId` names the first Task of the Bot project `projectId`. */
 function isBotFirstTaskId(projectId: string, entryId: string): boolean {
   return (
     isBotProjectId(projectId) &&
@@ -1726,24 +1851,28 @@ function isBotFirstTaskId(projectId: string, entryId: string): boolean {
   );
 }
 
+/**
+ * Removes a work entry's registry row. Per-worktree data removal
+ * (`cleanupPersistedWorktreeData`) and session teardown are the caller's
+ * responsibility — this only edits the registry.
+ *
+ * When `onlyIfUncustomized: true` is passed (for rolled-back Work Entries),
+ * the decision runs inside the registry's write queue: a user change
+ * (`hasUserChanges: true`) or a missing registry keeps the row and invokes
+ * `onKept`; otherwise the row is removed (or already absent).
+ */
 export async function removeWorkEntryRow(
   projectId: string,
   entryId: string,
   options?: {
     readonly onlyIfUncustomized?: boolean;
-    readonly removeChats?: () => Promise<void>;
     readonly onKept?: () => void;
   },
 ): Promise<void> {
   const workspaceId = resolveWorkEntryWorkspaceId(projectId);
   const onlyIfUncustomized = options?.onlyIfUncustomized === true;
-  const removeChats = options?.removeChats;
   let removed = true;
-  if (
-    onlyIfUncustomized ||
-    removeChats ||
-    isBotFirstTaskId(projectId, entryId)
-  ) {
+  if (onlyIfUncustomized || isBotFirstTaskId(projectId, entryId)) {
     removed = await workEntryRepository.transact(workspaceId, async (tx) => {
       if (
         onlyIfUncustomized &&
@@ -1754,15 +1883,16 @@ export async function removeWorkEntryRow(
       const file = await tx.read();
       if (onlyIfUncustomized) {
         const row = file.entries.find((entry) => entry.id === entryId);
-        if (row?.hasUserChanges === true) return false;
+        if (!row) return true;
+        if (row.hasUserChanges === true) return false;
       }
-      await removeChats?.();
       const entries = file.entries.filter((entry) => entry.id !== entryId);
       const changed = entries.length < file.entries.length;
       if (onlyIfUncustomized && !changed) return true;
       await tx.write({
         ...file,
         entries,
+        // Removing a Bot's first Task keeps the durable proof it committed.
         ...(isBotFirstTaskId(projectId, entryId) && changed
           ? { firstTaskCommitted: true }
           : {}),
@@ -1779,6 +1909,7 @@ export async function removeWorkEntryRow(
   }
 }
 
+/** Registry-only append used by the migration (no reuse semantics). */
 export async function appendWorkEntryRows(
   projectId: string,
   rows: CoworkWorkEntryData[],
@@ -1788,99 +1919,42 @@ export async function appendWorkEntryRows(
   if (appended) notifyWorkEntryListChanged(workspaceId);
 }
 
-export async function appendWorkEntryRowsReportingInserted(
-  projectId: string,
-  rows: readonly CoworkWorkEntryData[],
-): Promise<CoworkWorkEntryData[]> {
-  let inserted: CoworkWorkEntryData[] = [];
-  await updateWorkEntryRegistry(projectId, (entries) => {
-    const present = new Set(entries.map((entry) => entry.id));
-    const fresh: CoworkWorkEntryData[] = [];
-    for (const row of rows) {
-      if (present.has(row.id)) continue;
-      present.add(row.id);
-      fresh.push(row);
-    }
-    inserted = fresh;
-    return Promise.resolve(fresh.length > 0 ? [...entries, ...fresh] : entries);
-  });
-  return inserted;
-}
-
-export async function removeInsertedWorkEntryRow(
-  projectId: string,
-  inserted: CoworkWorkEntryData,
-): Promise<boolean> {
-  const workspaceId = resolveWorkEntryWorkspaceId(projectId);
-  let removed = false;
-  await updateWorkEntryRegistry(
-    projectId,
-    (entries) => {
-      removed = false;
-      const row = entries.find((entry) => entry.id === inserted.id);
-      if (
-        !row ||
-        row.createdAt !== inserted.createdAt ||
-        row.lastTouchedAt !== inserted.lastTouchedAt ||
-        JSON.stringify(row.createdBy) !== JSON.stringify(inserted.createdBy) ||
-        row.hasUserChanges === true ||
-        row.title !== inserted.title ||
-        row.pinned !== inserted.pinned ||
-        row.status !== inserted.status
-      )
-        return Promise.resolve(entries);
-      removed = true;
-      return Promise.resolve(
-        entries.filter((entry) => entry.id !== inserted.id),
-      );
-    },
-    {
-      afterWrite: () => {
-        if (removed)
-          liveSummaries.delete(summaryCacheKey(workspaceId, inserted.id));
-        return Promise.resolve();
-      },
-    },
-  );
-  return removed;
-}
-
+/** All registry entry ids (unsorted), for cleanup/export/retention loops. */
 export async function listWorkEntryIds(projectId: string): Promise<string[]> {
   const workspaceId = resolveWorkEntryWorkspaceId(projectId);
   const file = await readWorkEntriesFile(workspaceId);
   return file.entries.map((entry) => entry.id);
 }
 
+/**
+ * Resolves which work entry a chat belongs to: first the entry whose live
+ * tabs contain it, then the entry whose unified archive contains it. Legacy
+ * callers hold only `(workspaceId, chatId)` (audit link targets, watcher
+ * targets, App Advisor actions) — migrated entries reuse their founding
+ * chat's id, so this is O(1) for them and a scan for post-migration chats.
+ */
 export async function resolveWorkEntryForChat(
   projectId: string,
   chatId: string,
-  options?:
-    | { requireRegisteredEntry: string }
-    | { requireRegistry: true }
-    | { strict: boolean },
-  progress?: { answered(): void },
+  options?: { requireRegisteredEntry: string },
 ): Promise<{ entryId: string | null; archivedInEntryId: string | null }> {
   const workspaceId = resolveWorkEntryWorkspaceId(projectId);
-  const required =
-    options && 'requireRegisteredEntry' in options
-      ? options.requireRegisteredEntry
-      : undefined;
-  const strict = options !== undefined && 'strict' in options && options.strict;
-  const present =
-    required !== undefined ||
-    (options !== undefined && 'requireRegistry' in options);
-  const file = present
+  const file = options
     ? await workEntryRepository.readIfPresent(workspaceId)
-    : strict
-      ? await readWorkEntriesFileStrict(workspaceId)
-      : await readWorkEntriesFile(workspaceId);
+    : await readWorkEntriesFile(workspaceId);
   if (!file) throw new Error('The Work Entry registry is missing.');
   if (
-    required !== undefined &&
-    !file.entries.some((entry) => entry.id === required)
+    options &&
+    !file.entries.some((entry) => entry.id === options.requireRegisteredEntry)
   )
     return { entryId: null, archivedInEntryId: null };
 
+  // Work Entry rows carry a compact live-chat index. Prefer it before
+  // opening any per-entry transcript file: portal hydration commonly starts
+  // with a chat id, and scanning every (potentially very large) history just
+  // to discover its owner defeats active-chat-first loading. The index is
+  // refreshed on tab writes; if an older/stale registry has no match, retain
+  // the file scan below as the correctness fallback.
   const summarized = file.entries.find((entry) =>
     summaryForEntry(workspaceId, entry)?.chats.some(
       (chat) => chat.id === chatId,
@@ -1901,60 +1975,45 @@ export async function resolveWorkEntryForChat(
     return { entryId: summarized.id, archivedInEntryId: null };
   }
 
+  // Fast path: migrated entries share their founding chat's id.
   const direct = file.entries.find((entry) => entry.id === chatId);
   const ordered = direct
     ? [direct, ...file.entries.filter((entry) => entry.id !== chatId)]
     : file.entries;
 
-  let archivedInEntryId: string | null = null;
-  let unread: { readonly error: unknown } | undefined;
   for (const entry of ordered) {
-    let ids: Awaited<ReturnType<typeof readSessionChatIds>>;
-    try {
-      ids = await readSessionChatIds(workspaceId, entry.id);
-    } catch (error) {
-      progress?.answered();
-      if (!unread || isUnreadSessionChatScope(error)) unread = { error };
-      continue;
-    }
-    progress?.answered();
-    const { live, archived } = ids;
-    if (live.some((tab) => tab.id === chatId)) {
+    const tabs = await readChatTabsFile(workspaceId, entry.id);
+    if (tabs.tabs.some((tab) => tab.id === chatId)) {
       return { entryId: entry.id, archivedInEntryId: null };
     }
-    if (archived?.has(chatId)) archivedInEntryId ??= entry.id;
   }
-  if (unread) throw unread.error;
-  return { entryId: null, archivedInEntryId };
+  for (const entry of ordered) {
+    const archives = await readChatArchivesFile(workspaceId, entry.id);
+    if (archives.archived.some((archived) => archived.tab.id === chatId)) {
+      return { entryId: null, archivedInEntryId: entry.id };
+    }
+  }
+  return { entryId: null, archivedInEntryId: null };
 }
 
+/**
+ * Whether one named live Work Entry holds the chat, as a tab or an archived
+ * transcript. Reads only that entry, so another entry's unreadable files can
+ * never fail the lookup.
+ */
 export async function workEntryHoldsChat(
   projectId: string,
   entryId: string,
   chatId: string,
 ): Promise<boolean> {
   const workspaceId = resolveWorkEntryWorkspaceId(projectId);
-  const { live, archived } = await readSessionChatIds(workspaceId, entryId);
-  return (
-    live.some((tab) => tab.id === chatId) || archived?.has(chatId) === true
-  );
+  const tabs = await readChatTabsFile(workspaceId, entryId);
+  if (tabs.tabs.some((tab) => tab.id === chatId)) return true;
+  const archives = await readChatArchivesFile(workspaceId, entryId);
+  return archives.archived.some((archived) => archived.tab.id === chatId);
 }
 
-const UNSTARTED_ROLLBACK_CHAT_READER = desktopChatReader(
-  'work-entry-unstarted-rollback',
-);
-
-async function isWorkEntryChatScopeEmpty(
-  workspaceId: string,
-  entryId: string,
-): Promise<boolean> {
-  const snapshot = await readChatSnapshot(
-    { projectId: workspaceId, worktreeId: entryId },
-    UNSTARTED_ROLLBACK_CHAT_READER,
-  );
-  return !snapshot.tabs.items.length && !snapshot.archives.length;
-}
-
+/** Rollback only this incarnation, and only while no concurrent chat survives. */
 export async function removeUnstartedWorkEntry(
   projectId: string,
   entryId: string,
@@ -1962,7 +2021,14 @@ export async function removeUnstartedWorkEntry(
 ): Promise<void> {
   const workspaceId = resolveWorkEntryWorkspaceId(projectId);
   await workEntryRepository.removeIfUnstarted(workspaceId, entryId, createdAt, {
-    isEmpty: () => isWorkEntryChatScopeEmpty(workspaceId, entryId),
+    isEmpty: async () => {
+      const [tabs, archives] = await Promise.all([
+        readChatTabsFile(workspaceId, entryId),
+        readChatArchivesFile(workspaceId, entryId),
+      ]);
+      return !tabs.tabs.length && !archives.archived.length;
+    },
+    // Inside the queue, as before: the signal precedes the next write.
     onRemoved: () => {
       liveSummaries.delete(summaryCacheKey(workspaceId, entryId));
       notifyWorkEntryListChanged(workspaceId);

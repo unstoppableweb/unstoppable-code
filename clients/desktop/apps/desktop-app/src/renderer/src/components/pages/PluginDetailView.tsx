@@ -70,20 +70,26 @@ import {
 import type { MarketplaceShareAction } from '@canopy/ui-shared/lib';
 import { installDesktopCustomizeTelemetry } from '../../lib/customizeTelemetry';
 
+// Customize analytics (CAN-6806); no visible effect.
 installDesktopCustomizeTelemetry();
 
 function resultError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
+/** Harness rows for an installed plugin, through the shared row rule. */
 const installedPluginHarnessRows = pluginInfoHarnessRows;
 
+/** Codex's own install of an official listing, where Customize offers it. */
 export interface OfficialCodexAdd {
   readonly listing: SelectedOfficialCodexListing;
+  /** The page's ordinary marketplace refresh. */
   readonly refresh: () => Promise<void>;
+  /** True once, when the person's click on a tile's Add opened this page. */
   readonly takeStart: () => boolean;
 }
 
+/** Desktop IPC adapter for the browser-safe shared full-plugin composition. */
 export function PluginDetailView({
   plugin: listedPlugin,
   marketplace,
@@ -109,32 +115,51 @@ export function PluginDetailView({
   officialCodexAdd,
 }: {
   officialCodexAdd?: OfficialCodexAdd;
+  /** New Customize: the tile's publisher line. */
   publisher?: ReactNode;
+  /** New Customize: an available update, for the Version row. */
   versionUpdate?: DetailVersionUpdate;
   onOpenSource?: () => void;
+  /**
+   * The publisher's MCP server one Add installs where this plugin's ChatGPT
+   * app doesn't run (CAN-6818), as the catalog grouping picked it.
+   */
   standIn?: PluginStandInCandidate;
   mcpTarget?: PluginMcpNavigationTarget;
   plugin: PluginInfo;
   marketplace: MarketplaceInfo;
+  /** Omitted on a page, whose breadcrumb is the way back (CAN-4261). */
   onBack?: () => void;
   onPluginUpdated: (updated: PluginInfo) => void;
   relatedContent?: ReactNode;
+  /** The installed-item Status row, right under the plugin's metadata. */
   statusContent?: ReactNode;
+  /** The owner's "Shared by you" section, after the install area. */
   sharedContent?: ReactNode;
   headerActions?: ReactNode;
   headerIcon?: ReactNode;
+  /** Install right away, for the Marketplace's Add. Nothing signs in here. */
   autoInstall?: boolean;
+  /**
+   * The Marketplace's resolved Share (CAN-3704), whose flow the page owns.
+   * Omitted elsewhere, where the detail shares a plugin with a public source.
+   */
   shareAction?: MarketplaceShareAction;
+  /** The shared Try it CTA, shown while the detail has no Install action. */
   renderPrimaryAction?: (action: {
     onInstall: () => void;
     busy: boolean;
   }) => ReactNode;
   renderProviderCatalog?: PluginDetailHostProps['renderProviderCatalog'];
+  /** The same app from other catalogs (CAN-3653). */
   alternatives?: readonly UnifiedEntryAlternative[];
   onOpenEntryId?: (entryId: string) => void;
+  /** Installed MCP rows hidden behind this plugin; each opens its settings. */
   bundledServerRows?: readonly UnifiedEntryBundledServerRow[];
 }): JSX.Element {
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
+  // Every parent hands over its cached row: with New Customize off, the page
+  // reads it without a status only a New Customize refresh stated.
   const plugin = useMemo(
     () =>
       withoutStaleListingStatus(marketplace, listedPlugin, discoveryEnabled),
@@ -168,18 +193,29 @@ export function PluginDetailView({
     bundledServerRows,
     mcpConnectTarget,
   );
+  // List only the harnesses this build offers; the gates are its own flags.
   const harnesses = useOfferedPluginHarnesses();
   const autoInstallStarted = useRef(false);
   const onPluginUpdatedRef = useRef(onPluginUpdated);
   onPluginUpdatedRef.current = onPluginUpdated;
   const [autoInstalling, setAutoInstalling] = useState(false);
   const [autoInstallError, setAutoInstallError] = useState('');
+  // The auto-install failure text main already recorded; its notice records nothing.
   const [recordedAutoInstallError, setRecordedAutoInstallError] = useState('');
+  // One Add for every harness (CAN-6816): New Customize only.
   const installForHarnesses = useItemHarnessInstall();
+  // The harnesses Add can't install for (CAN-9849): Claude Code or Codex
+  // whose sign-in, credits and proxy reads answered not set up, re-checked
+  // when the window regains focus. The others read not set up while loading,
+  // and main confirms them itself, so their rows keep Add.
   const harnessesNotSetUp = useHarnessesNotSetUp(discoveryEnabled);
   const [harnessInstallNotice, setHarnessInstallNotice] = useState('');
+  // What the last Add did with each native copy it selected (CAN-9832).
   const [companionNotice, setCompanionNotice] =
     useState<ReturnType<typeof companionOutcomeNotice>>(undefined);
+  // The plugin as this page last rendered it: a change made while harness
+  // discovery runs (Codex compatibility turned off, say) must survive the
+  // record landing.
   const latestPluginRef = useRef(plugin);
   latestPluginRef.current = plugin;
   const mountedRef = useRef(true);
@@ -192,8 +228,10 @@ export function PluginDetailView({
   const runHarnessInstalls = useCallback(
     (
       installed: PluginInfo,
+      /** The harnesses the page's rows promised a copy for. */
       promised: readonly HarnessCompatibilityHarness[] = [],
     ): Promise<void> => {
+      // Each Add reports its own copies; an earlier Add's notice goes.
       setCompanionNotice(undefined);
       return installForHarnesses(
         {
@@ -203,6 +241,10 @@ export function PluginDetailView({
         },
         standIn,
       ).then((outcome) => {
+        // Only the record joins the rows: every mounted cache gets it on the
+        // plugin's current row, so a record landing after this page closed
+        // never replaces a newer row. While this page still shows the plugin,
+        // its own copy gets the record too.
         const shown = latestPluginRef.current;
         if (
           outcome.kind === 'recorded' &&
@@ -245,6 +287,8 @@ export function PluginDetailView({
     },
     [runHarnessInstalls],
   );
+  // The page's own Add for missing copies: held until it settles, so a
+  // second click never starts an overlapping Add.
   const [addingCopies, setAddingCopies] = useState(false);
   const addingCopiesRef = useRef(false);
   const addHarnessCopies = useCallback(
@@ -276,11 +320,14 @@ export function PluginDetailView({
     void window.plugins
       .installPlugin(marketplace.id, plugin.name, sourceUrl)
       .then((result) => {
+        // Leaving details does not cancel installation. Keep the marketplace
+        // cache in sync even after this view has unmounted.
         if (result.success && result.data) {
           onPluginUpdatedRef.current(result.data);
           recordHarnessInstalls(result.data);
         } else if (!cancelled) {
           const message = result.error ?? 'Unable to install. Try again.';
+          // Main recorded it; the notice records nothing but links it to this session.
           linkRecordedAppError(result.appError, 'plugin-detail-auto-install');
           setRecordedAutoInstallError(
             result.appError?.recordedBy !== undefined ? message : '',
@@ -391,6 +438,9 @@ export function PluginDetailView({
             });
           return result.data;
         } finally {
+          // Codex owns this plugin's status, so the returned row is dropped
+          // and no harness record is written (it would void the status). Any
+          // answer can leave Codex changed. A refresh needs the marketplace.
           release();
           await officialCodexAdd.refresh();
         }
@@ -458,6 +508,8 @@ export function PluginDetailView({
     }
   };
 
+  // A Marketplace host resolves Share itself, so the card, detail and click
+  // agree. Other hosts keep the local rule: Share only with a public source.
   const resolvedShareAction: MarketplaceShareAction | undefined =
     shareAction ??
     (shareableRef
@@ -503,6 +555,8 @@ export function PluginDetailView({
         renderPrimaryAction={renderPrimaryAction}
         renderProviderCatalog={renderProviderCatalog}
         alternatives={alternatives}
+        // New Customize: an installed plugin's missing native copies, added
+        // through the same one Add for every harness.
         {...(discoveryEnabled && !needsInstall && !addingCopies
           ? { onAddHarnessCopies: addHarnessCopies }
           : {})}
@@ -515,6 +569,8 @@ export function PluginDetailView({
         headerIcon={headerIcon}
         publisher={publisher}
         versionUpdate={versionUpdate}
+        // New Customize: Add's failures sit under Works with, not below
+        // the page.
         worksWithNotice={
           discoveryEnabled &&
           (autoInstallError || harnessInstallNotice || companionNotice) ? (
@@ -552,6 +608,7 @@ export function PluginDetailView({
         }
         statusContent={statusContent}
         sharedContent={sharedContent}
+        // Where an installed plugin runs: every offered harness, signed in or not.
         harnessRows={
           !needsInstall
             ? installedPluginHarnessRows(plugin, harnesses, discoveryEnabled)

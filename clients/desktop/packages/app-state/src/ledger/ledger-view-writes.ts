@@ -22,6 +22,18 @@ import type { LedgerViewSelectOptions } from './create-ledger-view-store';
 import { readLedgerOpenDescendants } from './ledger-open-descendants';
 import { keepCause, thrownResult } from './ledger-view-results';
 
+/*
+ * The person's writes from a Ledger view: a new-entry draft, independent
+ * corrections, and status or owner changes of the selected entry. Every write
+ * goes through the client as the person; nothing here decides policy. A draft
+ * keeps its request key through every retry of the same content and closes
+ * only once the Ledger returned a durable receipt, so a lost answer never
+ * records it twice; content edited after a send goes out under a fresh key. A
+ * change applies to the revision the view shows; when the entry changed
+ * meanwhile, the view reads it again instead of replaying the change.
+ */
+
+/** A new entry being written, or a correction of an existing one. */
 export interface LedgerViewDraft {
   readonly type: LedgerPublicEntryType;
   readonly title: string;
@@ -29,37 +41,60 @@ export interface LedgerViewDraft {
   readonly highlights: readonly string[];
   readonly referenceFiles: readonly LedgerFileRef[];
   readonly status: LedgerStatus;
+  /** Null keeps the person writing it as the owner ("You"). */
   readonly owner: LedgerOwnerCandidate | null;
+  /** An optional operation parent; scoped to the task this draft belongs to. */
   readonly parent: { readonly entryId: string; readonly title: string } | null;
+  /** The entry this one corrects; null for a new entry. */
   readonly supersedes: {
     readonly entryId: string;
     readonly title: string;
   } | null;
 }
 
+/** Why a write did not apply. Never an empty result. */
 export interface LedgerViewWriteProblem {
   readonly reason: string;
   readonly message: string;
 }
 
+/**
+ * A send of the draft that came back without a receipt. The Ledger may have
+ * recorded it, so what it carried only ever goes out again under its key.
+ */
 export interface LedgerViewUnconfirmedSend {
   readonly requestKey: string;
+  /** The add params it carried, serialized. */
   readonly params: string;
 }
 
 export interface LedgerViewComposerState {
+  /** Null until the person starts an entry, and again once it is saved. */
   readonly draft: LedgerViewDraft | null;
+  /** Whether the draft is on screen; selecting an entry sets it aside. */
   readonly shown: boolean;
   readonly saving: boolean;
+  /**
+   * The key the draft goes out under as it now reads: kept through every
+   * retry of the same content, and never one that carried other content.
+   */
   readonly requestKey: string | null;
+  /** Every send of this draft that came back without a receipt. */
   readonly unconfirmed: readonly LedgerViewUnconfirmedSend[];
   readonly problem: LedgerViewWriteProblem | null;
+  /**
+   * The ID a draft taken from elsewhere came with, such as the Feed's, so
+   * the Feed knows its own draft; null for a draft started in this view.
+   */
   readonly adoptedId: string | null;
 }
 
+/** A correction of one entry being written. */
 export interface LedgerViewCorrectionState {
+  /** Its `supersedes` names the corrected entry. */
   readonly draft: LedgerViewDraft;
   readonly saving: boolean;
+  /** Same rules as the composer's key: kept through retries of the same content, never reused for other content. */
   readonly requestKey: string;
   readonly unconfirmed: readonly LedgerViewUnconfirmedSend[];
   readonly problem: LedgerViewWriteProblem | null;
@@ -71,77 +106,134 @@ export interface LedgerViewOwnersState {
   readonly problem: LedgerViewWriteProblem | null;
 }
 
+/** Why the last status or owner change did not apply as asked. */
 export type LedgerViewChangeNotice =
+  /** The entry changed meanwhile; the view read it again. */
   | 'conflict'
+  /** The chosen owner can no longer be assigned; owners were read again. */
   | 'owner_unavailable'
+  /** The entry was closed meanwhile; the view read it again. */
   | 'closed'
+  /** The change failed; it can be tried again as it was. */
   | 'failed';
 
+/** One status or owner change of an entry. */
 export interface LedgerViewChangeRequest {
   readonly entryId: string;
   readonly requestKey: string;
   readonly expectedRevision: number;
   readonly status?: LedgerStatus;
   readonly owner?: LedgerOwnerTarget;
+  /** Explicit resolution of open descendants when closing a parent. */
   readonly openChildren?: 'complete' | 'detach';
 }
 
 export interface LedgerViewEntryChangeState {
   readonly saving: boolean;
+  /** The change in flight, or the failed one "Try again" sends again. */
   readonly request: LedgerViewChangeRequest | null;
   readonly notice: LedgerViewChangeNotice | null;
   readonly message: string | null;
 }
 
+/** A draft taken from elsewhere that this view saved. */
 export interface LedgerViewSavedAdopted {
+  /** The ID the draft came with (see `adoptDraft`). */
   readonly adoptedId: string;
+  /** The entry it became. */
   readonly entryId: string;
 }
 
+/** What the person can write, as store state and actions. */
 export interface LedgerViewWriteSlice {
   readonly composer: LedgerViewComposerState;
+  /**
+   * Corrections keyed by corrected entry ID. Key insertion order is creation
+   * order (entry IDs are UUIDs, never integer-like keys); updates spread this
+   * record and overwrite a key to preserve that order.
+   */
   readonly corrections: Readonly<Record<string, LedgerViewCorrectionState>>;
   readonly owners: LedgerViewOwnersState;
   readonly change: LedgerViewEntryChangeState;
+  /** A parent closure awaiting the person's explicit descendant disposition. */
   readonly closeIntent: {
+    /** The operation or task being closed. */
     readonly entryId: string;
+    /** The terminal status requested for the parent. */
     readonly status: LedgerStatus;
+    /** Open descendants found, excluding the parent itself. */
     readonly openCount: number;
+    /** More descendants may exist beyond the single bounded search page. */
     readonly openCountIsLowerBound: boolean;
   } | null;
+  /** Cancels closing, moves open descendants out, or completes them all. */
   readonly resolveCloseIntent: (
     choice: 'cancel' | 'detach' | 'complete',
   ) => Promise<void>;
+  /**
+   * The last saved draft, when it was taken from elsewhere, so the Feed can
+   * tell its draft saved here from one dropped here; null after a save of
+   * this view's own draft.
+   */
   readonly savedAdopted: LedgerViewSavedAdopted | null;
+  /** Shows the draft, starting a blank one when there is none. */
   readonly startEntry: () => void;
+  /**
+   * Starts a correction of `entry`, linked to it, unless one already exists.
+   */
   readonly startCorrection: (entry: LedgerCorrectionTarget) => void;
+  /** Updates one correction; its corrected-entry link cannot change. */
   readonly updateCorrection: (
     entryId: string,
     patch: Partial<LedgerViewDraft>,
   ) => void;
+  /**
+   * Saves one correction without selecting its new entry. Resolves to the
+   * entry it became, so a host can show what the person saved; null when it
+   * did not save (or the view was reset meanwhile).
+   */
   readonly submitCorrection: (entryId: string) => Promise<string | null>;
+  /** Drops a correction unless its save is still in flight. */
   readonly cancelCorrection: (entryId: string) => void;
+  /**
+   * Takes a new entry's draft written elsewhere, such as the Feed's, and
+   * shows it under a fresh request key, recording the ID it came with.
+   * Returns false, changing nothing, while this view's new-entry composer
+   * already has a draft; independent correction drafts do not block it.
+   */
   readonly adoptDraft: (draft: LedgerViewDraft, adoptedId: string) => boolean;
+  /**
+   * Lets the draft go so it can move to another scope, and returns it.
+   * Returns null, keeping it, unless `ledgerDraftMovable` allows the move.
+   */
   readonly releaseDraft: () => LedgerViewDraft | null;
   readonly updateDraft: (patch: Partial<LedgerViewDraft>) => void;
+  /** Sets the draft aside; it stays until saved or discarded. */
   readonly hideDraft: () => void;
   readonly discardDraft: () => void;
   readonly submitDraft: () => Promise<void>;
+  /** Reads the owners the person may assign. */
   readonly loadOwners: () => Promise<void>;
+  /** Changes the selected entry's status from the revision shown. */
   readonly changeStatus: (status: LedgerStatus) => Promise<void>;
+  /** Assigns the selected entry; null assigns it to the person. */
   readonly assignOwner: (owner: LedgerOwnerCandidate | null) => Promise<void>;
+  /** Changes an entry's status, selecting and reading it first if needed. */
   readonly changeStatusOf: (
     entryId: string,
     status: LedgerStatus,
   ) => Promise<void>;
+  /** Assigns an entry, selecting and reading it first if needed. */
   readonly assignOwnerOf: (
     entryId: string,
     owner: LedgerOwnerCandidate | null,
   ) => Promise<void>;
+  /** Sends the failed change again, with its request key. */
   readonly retryChange: () => Promise<void>;
   readonly dismissChangeNotice: () => void;
 }
 
+/** The view state the write flows read. */
 export interface LedgerViewWriteHostState extends LedgerViewWriteSlice {
   readonly selectedEntryId: string | null;
   readonly detail: {
@@ -150,6 +242,7 @@ export interface LedgerViewWriteHostState extends LedgerViewWriteSlice {
   };
 }
 
+/** An update of the write slice: its new fields, or a function of state. */
 export type LedgerViewWriteUpdate =
   | Partial<LedgerViewWriteSlice>
   | ((state: LedgerViewWriteHostState) => Partial<LedgerViewWriteSlice>);
@@ -160,6 +253,7 @@ type LedgerDraftSlotState = Pick<
 >;
 
 interface LedgerDraftSlot {
+  /** Null denotes the one new-entry composer draft. */
   readonly correctionEntryId: string | null;
   readonly read: () => LedgerDraftSlotState | null;
   readonly update: (
@@ -173,15 +267,30 @@ export interface LedgerViewWriteContext {
   readonly get: () => LedgerViewWriteHostState;
   readonly set: (update: LedgerViewWriteUpdate) => void;
   readonly newRequestKey: () => string;
+  /**
+   * Re-reads the list in place. `ownEntryId` is an entry the person just
+   * saved, which shows at once rather than waiting as new activity.
+   */
   readonly refreshList: (ownEntryId?: string) => Promise<void>;
+  /**
+   * Re-reads an entry's detail after a saved change, without a loading
+   * state. What is shown is out of date until it succeeds, so a failed read
+   * shows as a problem.
+   */
   readonly reloadDetail: (entryId: string) => Promise<void>;
+  /**
+   * Re-reads an entry's detail with a loading state, so a failed read shows
+   * as a problem rather than the previous revision.
+   */
   readonly rereadDetail: (entryId: string) => Promise<void>;
+  /** Selects an entry and reads its detail. */
   readonly select: (
     entryId: string,
     options?: LedgerViewSelectOptions,
   ) => Promise<void>;
 }
 
+/** The fields a correction needs from a selected row or detail. */
 export type LedgerCorrectionTarget = Pick<
   LedgerEntry,
   'entryId' | 'type' | 'title'
@@ -218,6 +327,7 @@ function isPublicType(type: string): type is LedgerPublicEntryType {
   return LEDGER_PUBLIC_ENTRY_TYPES.some((publicType) => publicType === type);
 }
 
+/** A new entry's empty draft: its type's default status, owned by the person. */
 export function blankLedgerViewDraft(
   type: LedgerPublicEntryType,
 ): LedgerViewDraft {
@@ -234,6 +344,10 @@ export function blankLedgerViewDraft(
   };
 }
 
+/**
+ * A draft with the person's change. A new type brings its default status,
+ * unless the person chose another status or chooses one now.
+ */
 export function applyLedgerDraftPatch(
   draft: LedgerViewDraft,
   patch: Partial<LedgerViewDraft>,
@@ -248,6 +362,11 @@ export function applyLedgerDraftPatch(
   return { ...next, status };
 }
 
+/**
+ * Whether a view's draft can move to another scope: a new entry's draft that
+ * is not saving and that no send left unconfirmed, since the Ledger may have
+ * recorded that one here. A correction stays with the entry it corrects.
+ */
 export function ledgerDraftMovable(composer: LedgerViewComposerState): boolean {
   return (
     composer.draft !== null &&
@@ -257,6 +376,7 @@ export function ledgerDraftMovable(composer: LedgerViewComposerState): boolean {
   );
 }
 
+/** A random request key, unique per draft or change. */
 export function defaultLedgerRequestKey(): string {
   return globalThis.crypto.randomUUID();
 }
@@ -269,6 +389,7 @@ function problemOf(
     : keepCause({ reason: result.reason, message: result.message }, result);
 }
 
+/** The add params of a draft; empty optional fields are left out. */
 export function ledgerDraftAddParams(
   draft: LedgerViewDraft,
 ): LedgerAddEntryParams {
@@ -303,14 +424,17 @@ export function ledgerDraftAddParams(
   };
 }
 
+/** A draft's add params as one comparable string. */
 function serializedParams(draft: LedgerViewDraft): string {
   return JSON.stringify(ledgerDraftAddParams(draft));
 }
 
+/** Whether a draft has what the Ledger requires to save it. */
 export function isLedgerDraftComplete(draft: LedgerViewDraft): boolean {
   return draft.content.trim().length > 0;
 }
 
+/** Whether a view holds any draft the person wrote: a new entry's or a correction. */
 export function ledgerViewHoldsDraft(
   state: Pick<LedgerViewWriteSlice, 'composer' | 'corrections'>,
 ): boolean {
@@ -319,9 +443,16 @@ export function ledgerViewHoldsDraft(
   );
 }
 
+/** The write slice, and a reset that drops everything still in flight. */
 export interface LedgerViewWrites {
   readonly slice: LedgerViewWriteSlice;
+  /**
+   * The change state an entry is shown with when it is selected: still
+   * saving while its change is unanswered, how a change went while the
+   * person was elsewhere (told once), otherwise idle.
+   */
   readonly changeFor: (entryId: string | null) => LedgerViewEntryChangeState;
+  /** Results of writes and owner reads started before it are ignored. */
   readonly reset: () => void;
 }
 
@@ -330,10 +461,21 @@ export function createLedgerViewWriteSlice(
 ): LedgerViewWrites {
   const { client, scope, get, newRequestKey } = context;
   let ownersGeneration = 0;
+  // Bumped by a reset: whatever was in flight then no longer applies.
   let viewGeneration = 0;
+  /** Changes sent and not yet answered, by entry. */
   const unanswered = new Map<string, LedgerViewChangeRequest>();
+  /** The checked revision and key retained while a close prompt is open. */
   let pendingClose: LedgerViewChangeRequest | null = null;
+  /**
+   * Failed preflight reads must be retried before sending any closure: each
+   * request key, with its entry's parent (null for a top-level entry).
+   */
   const uncheckedClosures = new Map<string, string | null>();
+  /**
+   * How a change went for an entry the person had left, kept until the entry
+   * is shown again.
+   */
   const outcomes = new Map<string, LedgerViewEntryChangeState>();
   const setSlice = (update: LedgerViewWriteUpdate): void => {
     context.set(update);
@@ -357,6 +499,7 @@ export function createLedgerViewWriteSlice(
     };
   };
 
+  /** One accessor lets every draft use the same send and key rules. */
   const createDraftSlot = (
     correctionEntryId: string | null,
   ): LedgerDraftSlot => ({
@@ -374,6 +517,8 @@ export function createLedgerViewWriteSlice(
         const correction = state.corrections[correctionEntryId];
         if (correction === undefined) return {};
         return {
+          // Replacing an existing key on a spread record keeps its creation
+          // position; a correction never moves ahead of a later draft.
           corrections: {
             ...state.corrections,
             [correctionEntryId]: { ...correction, ...next },
@@ -408,6 +553,7 @@ export function createLedgerViewWriteSlice(
     }));
     const candidates: LedgerOwnerCandidate[] = [];
     let cursor: string | undefined;
+    // Every page: an owner left unread could never be assigned.
     for (;;) {
       let result: LedgerViewResult<LedgerViewOwnerPage>;
       try {
@@ -433,6 +579,7 @@ export function createLedgerViewWriteSlice(
       const { nextCursor } = result.value;
       if (nextCursor === null) break;
       if (nextCursor === cursor) {
+        // A repeated cursor would never end: report it, never a short list.
         setSlice({
           owners: {
             status: 'problem',
@@ -447,12 +594,15 @@ export function createLedgerViewWriteSlice(
     setSlice({ owners: { status: 'ready', candidates, problem: null } });
   };
 
+  /** Shares notices, selection handling and refreshes for writes and failed preflights. */
   const finishChange = async (
     request: LedgerViewChangeRequest,
     result: LedgerViewResult<LedgerViewReceipt>,
   ): Promise<void> => {
     unanswered.delete(request.entryId);
     const reason = result.status === 'ok' ? null : result.reason;
+    // A conflict or a closed entry is never replayed: the person reviews
+    // the latest version first. Only a failed change can be tried again.
     const outcome: LedgerViewEntryChangeState =
       result.status === 'ok'
         ? IDLE_CHANGE
@@ -472,6 +622,9 @@ export function createLedgerViewWriteSlice(
       result.status === 'ok' ||
       outcome.notice === 'conflict' ||
       outcome.notice === 'closed';
+    // How a change went belongs to its own entry. Another entry selected
+    // meanwhile keeps its state: the outcome waits for its entry to be shown
+    // again, and only the list catches up.
     if (get().selectedEntryId !== request.entryId) {
       if (outcome.notice !== null) outcomes.set(request.entryId, outcome);
       if (entryChanged) await context.refreshList();
@@ -484,6 +637,8 @@ export function createLedgerViewWriteSlice(
         context.refreshList(),
       ]);
     } else if (entryChanged) {
+      // Read with a loading state, so a failed read is not shown as the
+      // latest version.
       await Promise.all([
         context.rereadDetail(request.entryId),
         context.refreshList(),
@@ -522,6 +677,7 @@ export function createLedgerViewWriteSlice(
     await finishChange(request, result);
   };
 
+  /** Counts open tasks under the entry before a terminal write; never closes unchecked. */
   const checkClose = async (
     request: LedgerViewChangeRequest,
     parentEntryId: string | undefined,
@@ -566,6 +722,11 @@ export function createLedgerViewWriteSlice(
     }));
   };
 
+  /**
+   * The key for a draft as it now reads. Content an unconfirmed send carried
+   * keeps that send's key, since the Ledger may have recorded it; other
+   * content needs a key no send used.
+   */
   const requestKeyFor = (
     draft: LedgerViewDraft,
     slot: LedgerDraftSlotState,
@@ -598,6 +759,7 @@ export function createLedgerViewWriteSlice(
     });
   };
 
+  /** The selected entry, when its detail is on screen and still open. */
   const openSelectedEntry = (): LedgerEntry | null => {
     const { selectedEntryId, detail, change } = get();
     const entry = detail.view?.entry.entry ?? null;
@@ -614,6 +776,7 @@ export function createLedgerViewWriteSlice(
     return entry;
   };
 
+  /** Selects and reads an entry unless that exact detail is already ready. */
   const selectEntryIfNeeded = async (entryId: string): Promise<void> => {
     const state = get();
     const detailEntry = state.detail.view?.entry.entry;
@@ -626,6 +789,10 @@ export function createLedgerViewWriteSlice(
     }
   };
 
+  /**
+   * Sends a composer or correction draft as it now reads. `mayRefreshOwner`
+   * lets a stale owner token send once more with that owner's fresh token.
+   */
   const sendDraft = async (
     slot: LedgerDraftSlot,
     mayRefreshOwner: boolean,
@@ -656,6 +823,8 @@ export function createLedgerViewWriteSlice(
     if (result.status === 'ok') {
       const savedEntryId = result.value.entry.entryId;
       if (slot.correctionEntryId === null) {
+        // A saved new entry joins the refreshed list, but opening it is a
+        // separate choice the person makes.
         const { adoptedId } = get().composer;
         setSlice({
           composer: CLOSED_COMPOSER,
@@ -669,6 +838,8 @@ export function createLedgerViewWriteSlice(
       return savedEntryId;
     }
     const problem = problemOf(result);
+    // The draft and its key stay, so retrying cannot record the same content
+    // twice. Each slot keeps its own unconfirmed sends.
     slot.update((current) => ({
       ...current,
       saving: false,
@@ -685,6 +856,10 @@ export function createLedgerViewWriteSlice(
     if (problem.reason !== 'OWNER_UNAVAILABLE') return null;
     await loadOwners();
     if (view !== viewGeneration || !mayRefreshOwner) return null;
+    // An eligibility token only lasts so long. When the very owner chosen
+    // can still be assigned, its fresh token goes out once more. Another
+    // pause of the same pipeline agent is not that owner: the explanation
+    // stays, and the person chooses again.
     const chosen = draft.owner;
     const current = slot.read()?.draft ?? null;
     const fresh =
@@ -806,6 +981,8 @@ export function createLedgerViewWriteSlice(
     changeStatus: async (status): Promise<void> => {
       const entry = openSelectedEntry();
       if (entry === null || entry.status === status) return;
+      // A later change replaces a close choice nobody answered, which a
+      // surface without the prompt could otherwise leave in the way.
       if (get().closeIntent !== null) {
         pendingClose = null;
         setSlice({ closeIntent: null });
@@ -865,6 +1042,8 @@ export function createLedgerViewWriteSlice(
       ) {
         return;
       }
+      // Use the selected-entry action so its existing guards and write shape
+      // remain the single path for status changes.
       await get().changeStatus(status);
     },
     assignOwnerOf: async (entryId, owner): Promise<void> => {
@@ -877,6 +1056,8 @@ export function createLedgerViewWriteSlice(
       ) {
         return;
       }
+      // Use the selected-entry action so its existing guards and write shape
+      // remain the single path for owner changes.
       await get().assignOwner(owner);
     },
     retryChange: async (): Promise<void> => {

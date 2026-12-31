@@ -1,3 +1,10 @@
+/**
+ * CAN-7226: one secret check for shared skill text, run by desktop and the
+ * hosted service alike. It names the rule that matched, never the match; it
+ * ignores named placeholders; it does no I/O or logging; and every pattern
+ * stays linear on adversarial input at the largest file a package may carry.
+ * CAN-9911 adds main's screen of a shared skill's rendered link destinations.
+ */
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -90,6 +97,7 @@ import {
   templateInstallSkillSecretMessage,
 } from '../secret-scan';
 
+// Built at runtime so no secret-shaped literal is committed.
 const repeat = (text: string, count: number): string => text.repeat(count);
 const SAMPLES: readonly (readonly [SecretMaterialRule, string])[] = [
   ['private_key', `-----BEGIN RSA ${'PRIVATE'} KEY-----`],
@@ -127,6 +135,8 @@ describe('shared skill secret scan (CAN-7226)', () => {
     expect(containsSecretMaterial('')).toBe(false);
   });
 
+  // npm's own variables and near misses are not an npm token, which is
+  // `npm_` and exactly 36 letters and digits, starting a word.
   it.each([
     'npm_config_registry=https://registry.npmjs.org',
     'echo $npm_package_version',
@@ -191,8 +201,10 @@ describe('shared skill secret scan (CAN-7226)', () => {
       nameRule: 'github_token',
     });
     if (finding === null) throw new Error('expected a finding');
+    // The person-facing message is its own sentence, never the placeholder.
     expect(sharedSkillSecretMessage(finding)).toBe(NAME_MESSAGE);
 
+    // The name is shared too: a secret only in the name is still refused.
     const nameOnly = scanSharedSkillForSecrets({
       skillName: `deploy ${sentinel}`,
       files: [{ path: 'SKILL.md', text: 'Deploy.' }],
@@ -317,6 +329,8 @@ describe('shared skill secret scan (CAN-7226)', () => {
     );
   });
 
+  // A placeholder in an authorization header is still refused (CAN-7314), so
+  // that refusal tells the person to drop the value, not to swap it.
   it('tells the person to remove an authorization header value, not to use a placeholder', () => {
     const text = `Send Authori${'zation'}: Bearer \${{ secrets.TOKEN }} with each call.`;
     const finding = scanSharedSkillForSecrets({
@@ -366,6 +380,10 @@ describe('shared skill secret scan (CAN-7226)', () => {
   });
 });
 
+// develop's desktop package check before CAN-7226 moved it here
+// (package-analyzer.ts containsPipelinePackageSecretMaterial, with its
+// callers' control-character strip), kept verbatim as the reference the
+// shared check must agree with.
 const REFERENCE_EXPRESSION = /\$\{\{([\s\S]*?)\}\}/g;
 const REFERENCE_PLACEHOLDER = new RegExp(
   `\\b(?:${SECRET_ASSIGNMENT_KEYS_SOURCE})\\s*(?:=|:)\\s*(?:<[^>\\r\\n]+>|\\{\\{?[^}\\r\\n]+\\}?\\}|\\$[A-Za-z_][A-Za-z0-9_]*|\\$\\{[A-Za-z_][A-Za-z0-9_]*\\})`,
@@ -379,18 +397,23 @@ const stripControls = (text: string): string =>
   Array.from(text, (character) => (isControl(character) ? '' : character)).join(
     '',
   );
+// CAN-7626's second reading: line breaks and tabs stay, and every other
+// control character becomes a space.
 const keepLineBoundaries = (text: string): string =>
   Array.from(text, (character) =>
     isControl(character) && !'\t\n\r'.includes(character) ? ' ' : character,
   ).join('');
+// develop's pattern list, read only as written: the reference never reads
+// escapes, so CAN-7627's spaced reading shows up as a change against it.
 const developMaterial = (text: string): boolean =>
   findSecretMaterialRule(text, ESCAPES_AS_WRITTEN) !== null;
 function referenceWithoutExpressions(
   text: string,
   read: (text: string) => string = stripControls,
 ): string {
-  return read(text).replace(REFERENCE_EXPRESSION, (expression, inner: string) =>
-    developMaterial(inner) ? expression : '""',
+  return read(text).replace(
+    REFERENCE_EXPRESSION,
+    (expression, inner: string) => (developMaterial(inner) ? expression : '""'),
   );
 }
 function referencePackageCheck(text: string): boolean {
@@ -401,6 +424,10 @@ function referencePackageCheck(text: string): boolean {
     ),
   );
 }
+// develop's check with the ONE intended change of SWAN's R2: a placeholder
+// whose own contents trip SECRET_RULES is not neutralized, so the real value
+// inside it is scanned. Everything else is develop's, unbounded patterns
+// included, so the bound (pinned separately) never shows up here.
 function r2Check(
   text: string,
   read: (text: string) => string = stripControls,
@@ -415,18 +442,26 @@ function r2Check(
     ),
   );
 }
+// develop plus R2 plus CAN-7626: develop's stripped reading, or a reading
+// that keeps line boundaries. Either one tripping refuses, so this only
+// ever refuses more than develop plus R2.
 function asWrittenPackageCheck(text: string): boolean {
   return r2Check(text) || r2Check(text, keepLineBoundaries);
 }
+// CAN-7627's spaced reading, written out here: each escape written as text
+// reads as a space.
 const REFERENCE_ESCAPES =
   /\\(?:[nrtbfv0aeNLP_]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|x[0-9A-Fa-f]{2})|%(?:u[0-9A-Fa-f]{4}|[0-9A-Fa-f]{2})/g;
 const spacedReading = (text: string): string =>
   text.replace(REFERENCE_ESCAPES, ' ');
+// The whole check again on the spaced reading, only when the text as
+// written trips nothing (CAN-7627), so this only ever refuses more.
 function intendedPackageCheck(text: string): boolean {
   if (asWrittenPackageCheck(text)) return true;
   const spaced = spacedReading(text);
   return spaced !== text && asWrittenPackageCheck(spaced);
 }
+// The three intended changes against develop, by which reading explains them.
 const placeholderValueChange = (text: string): boolean =>
   r2Check(text) !== referencePackageCheck(text);
 const lineBoundaryChange = (text: string): boolean =>
@@ -451,6 +486,7 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
     '',
     'steps:\n  - run: deploy\n',
     '---\nname: notes\ndescription: Take notes.\n---\nWrite tidy notes.\n',
+    // Every rule: bare, inside an expression, and after a placeholder.
     ...SAMPLES.flatMap(([, sample]) => [
       sample,
       `run: echo ${sample}\n`,
@@ -458,6 +494,7 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
       `token: \${{ secrets.NAME }} ${sample}`,
       `api_key: <your key>\n${sample}`,
     ]),
+    // Placeholders of every form, for every key, with both separators.
     ...KEYS.flatMap((key) =>
       PLACEHOLDERS.flatMap((value) => [
         `${key}: ${value}`,
@@ -475,15 +512,19 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
     'password: <a>b>',
     'password: {{abc}x}}',
     'token: <unclosed\npassword: hunter-two',
+    // A real value inside placeholder brackets (R2): every rule's sample.
     ...SAMPLES.flatMap(([, sample]) => [
       `token: <${sample}>`,
       `token: {{${sample}}}`,
       `token: \${{ ${sample} }}`,
       `api_key=<${sample}>`,
     ]),
+    // Descriptive placeholders still pass.
     'token: <YOUR_API_KEY>',
     'token: {{ secrets.NAME }}',
     'token: ${{ secrets.TOKEN }}',
+    // Every rule's sample at a line start, after a line ending in a word
+    // character (CAN-7626), and placeholders a line break splits.
     ...SAMPLES.flatMap(([, sample]) => [
       `echo done\n${sample}`,
       `echo done\r\n${sample}`,
@@ -493,6 +534,8 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
     'token: <your\nkey>',
     'token: {{ your\nkey }}',
     'token: ${{ secrets.\nNAME }}',
+    // Every rule's sample after an escape written as text (CAN-7627), and an
+    // escaped key whose value is a placeholder or a printf format.
     ...SAMPLES.flatMap(([, sample]) => [
       `echo done\\n${sample}`,
       `a: "done\\u000a${sample}"`,
@@ -501,6 +544,15 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
     'Run with NPM\\u005fTOKEN=${LITERAL_VALUE} set.',
     "printf 'username=%s\\npassword=%s\\n'",
   ];
+  it.each(CORPUS)(
+    'agrees with develop plus R2, CAN-7626 and CAN-7627 on %j',
+    (text) => {
+      expect(findPackageTextCredentialRule(text) !== null).toBe(
+        intendedPackageCheck(text),
+      );
+    },
+  );
+
   it('differs from develop on the corpus only where a placeholder holds a real value, a secret starts a line, a line break splits a placeholder, or an escape written as text hides a boundary', () => {
     const changed = CORPUS.filter(
       (text) =>
@@ -525,6 +577,9 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
           ),
       );
     const lineBoundaries = CORPUS.filter(lineBoundaryChange);
+    // Three named categories: a placeholder holding a real value, a secret
+    // at the start of a line, and a bracketed placeholder a line break
+    // splits, which the shared check and the raw text check refuse too.
     expect(CORPUS.filter(placeholderValueChange).length).toBeGreaterThan(0);
     expect(lineBoundaries.filter(atLineStart).length).toBeGreaterThan(0);
     const splitPlaceholders = lineBoundaries.filter(
@@ -538,6 +593,7 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
       expect(findSharedTextCredentialRule(text)).not.toBeNull();
       expect(findSecretMaterialRule(text)).not.toBeNull();
     }
+    // Each change refuses more: develop let it through, the check refuses it.
     for (const text of changed) {
       expect(referencePackageCheck(text)).toBe(false);
       expect(findPackageTextCredentialRule(text)).not.toBeNull();
@@ -565,6 +621,8 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
     'secrets.NAME',
     'export ',
   ];
+  // Each mix's verdict against develop plus R2 and CAN-7626, and any change
+  // against develop that neither intended change explains.
   function checkMixes(
     fragments: readonly string[],
     next: (bound: number) => number,
@@ -578,11 +636,13 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
       for (let part = 0; part < parts; part += 1)
         text += fragments[next(fragments.length)];
       const verdict = findPackageTextCredentialRule(text) !== null;
-      const differs = verdict !== referencePackageCheck(text);
       if (verdict !== intendedPackageCheck(text)) disagreements.push(text);
-      if (differs) changed += 1;
+      if (verdict !== referencePackageCheck(text)) changed += 1;
+      // A change against develop must be a placeholder holding a real value,
+      // a reading that keeps line boundaries tripping, or the spaced reading
+      // of an escape written as text tripping.
       if (
-        differs &&
+        verdict !== referencePackageCheck(text) &&
         !placeholderValueChange(text) &&
         !lineBoundaryChange(text) &&
         !escapeReadingChange(text)
@@ -592,6 +652,20 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
     return { disagreements, unexplained, changed };
   }
 
+  it('agrees on 20,000 generated mixes of keys, placeholders, expressions and secrets', () => {
+    let seed = 7226;
+    const next = (bound: number): number => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % bound;
+    };
+    const { disagreements, unexplained } = checkMixes(MIX_FRAGMENTS, next);
+    expect(disagreements).toEqual([]);
+    expect(unexplained).toEqual([]);
+  });
+
+  // The generator above draws from the low bits, which never put a fragment
+  // ending in a word character before a line break. This one draws from the
+  // high bits and adds a carriage return, a tab and a control character.
   it('agrees on 20,000 generated mixes across line boundaries', () => {
     let seed = 7626;
     const next = (bound: number): number => {
@@ -626,6 +700,9 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
     expect(changed).toBeGreaterThan(0);
   });
 
+  // Every check returns develop's result whenever develop's finds anything:
+  // the spaced reading only runs when the text as written trips nothing
+  // (CAN-7627). Over the corpus and a generated mix set across escapes.
   it("keeps every check's result as written whenever that finds anything (CAN-7627)", () => {
     const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
     const CHECKS: readonly (readonly [
@@ -698,6 +775,10 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
     expect(differences).toEqual([]);
   });
 
+  // A file's bytes, as develop's desktop analysis read them before CAN-7226:
+  // lenient UTF-8, then the text check above. The desktop analysis and the
+  // hosted commit now both call findPackageFileCredentialRule, so this one
+  // comparison is also desktop against hosted.
   const developFileCheck = (bytes: Uint8Array): boolean =>
     intendedPackageCheck(
       new TextDecoder('utf-8', { fatal: false }).decode(bytes),
@@ -707,7 +788,9 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
     const body = utf8.encode(text);
     return [
       body,
+      // Latin-1 and other non-UTF-8 bytes around the text.
       new Uint8Array([0x63, 0x61, 0x66, 0xe9, 0x20, ...body, 0xff, 0xfe]),
+      // A binary blob: NUL and control bytes around the text.
       new Uint8Array([0, 1, 2, 0x7f, ...body, 0, 0x80, 0]),
     ];
   };
@@ -737,6 +820,8 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
     ).toBeNull();
   });
 
+  // The one verdict change: a bracketed placeholder now holds at most 256
+  // characters, so a longer one is read as a value. That only refuses more.
   it.each([
     ['<', '>'],
     ['{', '}'],
@@ -753,6 +838,9 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
     },
   );
 
+  // Past the bound the check fails closed: the over-long placeholder is not
+  // neutralized, so the text inside it is still scanned and a secret there
+  // is reported by its own rule.
   it.each([
     ['<', '>'],
     ['{', '}'],
@@ -766,6 +854,8 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
     },
   );
 
+  // Where develop's check was slow: runs of unclosed placeholders and
+  // expressions. At 32 KB it still answers, so both must agree.
   const fillTo = (unit: string, size: number): string =>
     unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
   const SLOW_FOR_DEVELOP = [
@@ -783,6 +873,9 @@ describe('package text check matches the desktop analysis (CAN-7226)', () => {
   });
 });
 
+// SWAN's R2: SECRET_RULES runs on a placeholder's contents before it is
+// neutralized, in both profiles, so a real value written in placeholder
+// brackets is still refused. Descriptive placeholders still pass.
 describe('a real value inside placeholder brackets is refused in both profiles (CAN-7226)', () => {
   const token = `gh${'p'}_${repeat('T', 30)}`;
   const jwt = `ey${'J'}${repeat('a', 12)}.${repeat('b', 12)}.${repeat('c', 12)}`;
@@ -823,6 +916,11 @@ describe('a real value inside placeholder brackets is refused in both profiles (
   });
 });
 
+// A pipeline, automation, Agent or hook definition document is checked the
+// way the desktop analysis checks it before upload: the shared-container
+// validator (parseSharedContainerDefinitionDocument), whose stricter profile
+// runs on each field. Read as raw package-profile text, the canonical JSON's
+// escaped quotes would hide a placeholder and refuse what the desktop shared.
 describe('package definition documents are checked as the desktop checks them (CAN-7226)', () => {
   const token = `gh${'p'}_${repeat('D', 30)}`;
   const definitionBytes = (value: string): Uint8Array => {
@@ -869,6 +967,9 @@ describe('package definition documents are checked as the desktop checks them (C
     },
   );
 
+  // A token after an escape written as text in a field (CAN-7627): the
+  // field check and the raw check both read it as written, so develop's
+  // hosted check passed this stored definition; the spaced pass refuses it.
   it('refuses a stored definition whose field holds a token after an escape written as text (CAN-7627)', () => {
     const validated = validateSharedContainerDefinitionDocument({
       version: 1,
@@ -906,6 +1007,9 @@ describe('package definition documents are checked as the desktop checks them (C
     });
   });
 
+  // A bare npm token outside any credential field is caught by the token
+  // rule alone. Like any literal token, it is refused where the definition
+  // is written or shared and where a stored one is read.
   it('refuses a definition holding a bare npm token, never echoing it', () => {
     const npmToken = `np${'m'}_${repeat('D', 36)}`;
     const bytes = new TextEncoder().encode(
@@ -956,6 +1060,7 @@ describe('package definition documents are checked as the desktop checks them (C
     expect(findPackageEntryCredential(entry(bytes, false))).toEqual({
       rule: 'github_token',
     });
+    // Unrouted, a placeholder definition gets the stricter file check.
     expect(
       findPackageEntryCredential(
         entry(definitionBytes('${{ secrets.GITHUB_TOKEN }}'), false),
@@ -963,6 +1068,7 @@ describe('package definition documents are checked as the desktop checks them (C
     ).not.toBeNull();
   });
 
+  // SWAN 05:16 (1): only the exact entry the desktop routes is routed.
   it("routes only a definition resource's single read-only definition.json, as the desktop locates it", () => {
     const document = { path: 'definition.json', mode: 'read' };
     const single = (
@@ -996,6 +1102,7 @@ describe('package definition documents are checked as the desktop checks them (C
       expect(packageDefinitionDocumentEntry(resource)).toBeNull();
   });
 
+  // SWAN 05:16 (2): nothing in a routed definition goes unscanned.
   it('refuses a literal token in an extra field of a definition, as the desktop does', () => {
     const text = new TextDecoder().decode(
       definitionBytes('${{ secrets.GITHUB_TOKEN }}'),
@@ -1003,12 +1110,14 @@ describe('package definition documents are checked as the desktop checks them (C
     const bytes = new TextEncoder().encode(
       `${text.slice(0, -1)},"zz_extra":"${token}"}`,
     );
+    // The desktop refuses it: the validator accepts no unknown field.
     expect(parseSharedContainerDefinitionDocument(bytes).ok).toBe(false);
     expect(findPackageEntryCredential(entry(bytes))).toEqual({
       rule: 'github_token',
     });
   });
   it('refuses a token hidden behind JSON escapes, in a known field and in an extra one', () => {
+    // A plain definition, so the raw file check has nothing else to flag.
     const plain = validateSharedContainerDefinitionDocument({
       version: 1,
       kind: 'pipeline_definition',
@@ -1021,6 +1130,7 @@ describe('package definition documents are checked as the desktop checks them (C
       encodeSharedContainerDefinitionDocument(plain.value),
     );
     const escaped = `\\u0067${token.slice(1)}`;
+    // A known field: the validator decodes it and its profile refuses it.
     const inName = new TextEncoder().encode(
       text.replace('"name":"deploy"', `"name":"${escaped}"`),
     );
@@ -1029,6 +1139,7 @@ describe('package definition documents are checked as the desktop checks them (C
       rule: DEFINITION_CREDENTIAL_RULE,
       field: 'pipeline_definition.name',
     });
+    // An extra field fails validation, so only the decoded fallback sees it.
     const inExtra = new TextEncoder().encode(
       `${text.slice(0, -1)},"zz_extra":"${escaped}"}`,
     );
@@ -1055,6 +1166,7 @@ describe('package definition documents are checked as the desktop checks them (C
     });
     if (!validated.ok) throw new Error(validated.errors.join('; '));
     const bytes = encodeSharedContainerDefinitionDocument(validated.value);
+    // Known desktop gap, reported in the PR: keys are not checked there.
     expect(parseSharedContainerDefinitionDocument(bytes, written).ok).toBe(
       true,
     );
@@ -1112,6 +1224,12 @@ describe('package definition documents are checked as the desktop checks them (C
     });
   });
 
+  // SWAN 05:02: a shared container definition with a real value in
+  // placeholder brackets is refused only where it is written or shared
+  // (definitions.ts finalizeDocument, the package analysis, the hosted
+  // commit). One already stored still loads and runs: install and the chat
+  // conversion read it with the default (install-plan.ts and definitions.ts
+  // parseSharedContainerDefinitionDocument calls).
   it('still loads a stored definition with a real value in placeholder brackets', () => {
     const bytes = withValue('<YOUR_TOKEN>', `<${token}>`);
     expect(parseSharedContainerDefinitionDocument(bytes).ok).toBe(true);
@@ -1141,6 +1259,14 @@ describe('package definition documents are checked as the desktop checks them (C
   });
 });
 
+// CAN-7614: env_assignment fails closed. A value is code only when a shape on
+// the assignment's own physical line proves it; anything else reads as a
+// literal. Every row runs through the shared text check and the shared member
+// file check. The rows port every set the rule was reviewed against: the
+// ticket's code shapes, the 68 probe shapes, the probe axes, the backquote
+// rows, review rounds 1 to 4, the rows that must stay null, the quoted-key
+// rows and the probe files. Each row's label names the set it came from or,
+// for a stated limit or false positive, its class.
 describe('env_assignment reads a value as code only when its own line proves it (CAN-7614)', () => {
   const memberFileRule = (text: string): string | null =>
     findSharedMemberFileCredentialRule(new TextEncoder().encode(text));
@@ -1151,6 +1277,8 @@ describe('env_assignment reads a value as code only when its own line proves it 
   const L = 'Zq7xxxxxxxxx';
   const pad = (length: number): string => `A${S}`.repeat(20).slice(0, length);
 
+  // Code shapes develop flags: each is proven code on its own line, so
+  // each is red on develop.
   const CODE: readonly Row[] = [
     ['68 shapes', 'spring.datasource.password = null', null],
     ['68 shapes', 'DB_PASSWORD = None', null],
@@ -1158,9 +1286,11 @@ describe('env_assignment reads a value as code only when its own line proves it 
     ['68 shapes', 'const apiKey = getKey();', null],
     ['68 shapes', 'API_KEY = os.environ["API_KEY"]', null],
     ['68 shapes', 'API_KEY = os.getenv("API_KEY")', null],
+    ['68 shapes', 'token = None', null],
     ['68 shapes', 'password = await prompt()', null],
     ['F4 ctl', 'const token = `Bearer ${t}`;', null],
     ['F4 ctl', 'apiKey = `${prefix}-${id}`', null],
+    ['axes ctl', 'const token = `x${y}`;', null],
     ['(ii)', 'token = get_key()', null],
     ['(ii)', 'token = f(a, b)', null],
     ['(ii)', "token = env('SECRET')", null],
@@ -1185,6 +1315,9 @@ describe('env_assignment reads a value as code only when its own line proves it 
     ['round 2 A4 ctl', '.some(token => tokens.has(token));', null],
     ['round 3 B3 FP', 'private readonly secret = randomBytes(32);', null],
     ['LEAD probe-r', 'token = null)', null],
+    ['LEAD probe-r', 'DB_PASSWORD = []', null],
+    ['LEAD probe-r', 'DB_PASSWORD = {}', null],
+    ['LEAD probe-r', 'token = createX({', null],
     ['LEAD probe-r2', 'token => tokens.has(token)', null],
     ['LEAD probe-r2', 'password => password.length > 8', null],
     [
@@ -1243,7 +1376,9 @@ describe('env_assignment reads a value as code only when its own line proves it 
     ['LEAD probe-a6', "const token = signAttributionToken('x', {", null],
     ['LEAD probe-r6', 'DB_PASSWORD = a || b || c;', null],
     ['LEAD probe-r6', 'token = cached ?? null;', null],
+    ['LEAD probe-r6', 'token = abc ? d : e', null],
     ['guard (code)', 'token = getKey() ? a : b', null],
+    ['#10499 round 3 review', 'token = a || b || c;', null],
     ['#10499 round 3 review', 'token = a ?? b ?? c', null],
     ['#10499 round 3 review', 'token = x ? y : z;', null],
     ['#10499 round 3 review', 'token = a ? b : c || d;', null],
@@ -1255,6 +1390,9 @@ describe('env_assignment reads a value as code only when its own line proves it 
     expect(memberFileRule(text)).toBe(rule);
   });
 
+  // The stated limits: one example of every allowlist class that can
+  // exempt an identifier-shaped value. Each reads as code although a
+  // literal is possible, as the rule states.
   const LIMITS: readonly Row[] = [
     [
       'a template with an unescaped ${',
@@ -1262,6 +1400,7 @@ describe('env_assignment reads a value as code only when its own line proves it 
       null,
     ],
     ['an open bracket at the line end', `DB_PASSWORD = ${L}(`, null],
+    ['an open bracket at the line end', `DB_PASSWORD = ${S}(`, null],
     ['an open bracket at the line end', `DB_PASSWORD = ${S} (`, null],
     ['a closed call with arguments', 'DB_PASSWORD = Pa55(word, x)', null],
     ['a closed call holding a space', `DB_PASSWORD = ${S}(a b)`, null],
@@ -1348,6 +1487,16 @@ describe('env_assignment reads a value as code only when its own line proves it 
       null,
     ],
     ['a spaced operator before an identifier', `DB_PASSWORD = ${S} > x`, null],
+    [
+      'a spaced operator before an identifier',
+      `DB_PASSWORD = ${S} > note`,
+      null,
+    ],
+    [
+      'a spaced operator before an identifier',
+      `DB_PASSWORD = ${S} > ${S}`,
+      null,
+    ],
     ['an open bracket at the line end', `DB_PASSWORD = ${S} [`, null],
     [
       'a closed call on a dotted callee before an open bracket',
@@ -1359,6 +1508,11 @@ describe('env_assignment reads a value as code only when its own line proves it 
       `DB_PASSWORD = ${S}.x(a).y(b) {`,
       null,
     ],
+    [
+      'a closed call holding a space',
+      `DB_PASSWORD = ${S}(internal note)`,
+      null,
+    ],
   ];
   it.each(LIMITS)(
     'reads %s as code, a stated limit: %j',
@@ -1368,6 +1522,12 @@ describe('env_assignment reads a value as code only when its own line proves it 
     },
   );
 
+  // Credential variables, as develop reads them. A literal never reads
+  // as code: a value with no proven shape on its own line, after a
+  // line end of any kind, past the window, or starting with a quote.
+  // A bare single-token index followed by a member (`X[0].x`) stays
+  // flagged. A former limit is a literal the earlier rule read as
+  // code.
   const CREDENTIALS: readonly Row[] = [
     ['68 shapes', `readonly API_TOKEN=${L}`, E],
     ['68 shapes', `declare API_TOKEN=${L}`, E],
@@ -1541,6 +1701,7 @@ describe('env_assignment reads a value as code only when its own line proves it 
     ['round 1 I2', `const DB_PASSWORD = '${L}${repeat('x', 161)}';`, E],
     ['round 1 I2', `const DB_PASSWORD = "${L}${repeat('x', 161)}";`, E],
     ['round 1 I2', `apiKey = '${L}${repeat('x', 161)}'`, E],
+    ['round 1 I3', 'Our private deploy key is DEPLOY_TOKEN=abcdef123', E],
     ['round 1 I3', 'Then type DEPLOY_TOKEN=abc123 in the shell', E],
     ['round 1 I3', 'Use a string DEPLOY_TOKEN=abc123 here', E],
     ['round 1 M1', 'client.secret = hunter2\n; comment', E],
@@ -1579,6 +1740,7 @@ describe('env_assignment reads a value as code only when its own line proves it 
     ['round 2 A2', 'DB_PASSWORD = "Pa\\"+w0rd"', E],
     ['round 2 A2', "DB_PASSWORD = 'Pa\\'+w0rd'", E],
     ['round 2 A3', 'const authToken = password = "hunter2";', E],
+    ['round 2 A3', `const outputToken = password = "${S}";`, E],
     ['round 2 A4', ':password => "hunter2"', E],
     ['round 2 A4', "password => 'hunter2'", E],
     ['round 2 A4', `{ :api_key => "${S}" }`, E],
@@ -1587,9 +1749,11 @@ describe('env_assignment reads a value as code only when its own line proves it 
     ['round 3 B1', `DB_PASSWORD = 'ab\\'${repeat('x', 170)}'`, E],
     ['round 3 B2', `:password => "${L}${repeat('x', 161)}"`, E],
     ['round 3 B2', `password => '${L}${repeat('x', 161)}'`, E],
+    ['round 3 B3 guard', `readonly API_TOKEN=${S}`, E],
     ['D1 B2', `:password => "${S}${repeat('x', 170)}"`, E],
     ['D1 B2', `password => '${S}${repeat('x', 170)}'`, E],
     ['D1 B3 guard', `  export readonly API_TOKEN=${S}`, E],
+    ['D1 B3 guard', `declare API_TOKEN=${S}`, E],
     ['round 4 C1', `:password =>\n  "${S}"`, E],
     ['round 4 C2', `const DB_PASSWORD =${repeat(' ', 161)}"${S}"`, E],
     ['round 4 C3', `DB_PASSWORD = ${S}\r# documentation(`, E],
@@ -1599,20 +1763,73 @@ describe('env_assignment reads a value as code only when its own line proves it 
     ['round 4 CRLF (', `DB_PASSWORD = ${S}\r\n(x)`, E],
     ['round 4 => CR', `:password =>\r"${S}"`, E],
     ['round 4 tab=>', `:password =>\t"${S}"`, E],
+    ['round 4 ctl', `:password => "${S}"`, E],
     ['round 4 ctl', `DB_PASSWORD = ${S}\n# documentation(`, E],
+    ['LEAD probe', `local API_TOKEN=${S}`, E],
+    ['LEAD probe', `export API_TOKEN=${S}`, E],
+    ['LEAD probe', `set API_KEY=${S}`, C],
+    ['LEAD probe', `API_TOKEN=${S} npm publish`, E],
+    ['LEAD probe', `DB_PASSWORD=${S}!`, E],
+    ['LEAD probe', `DB_PASSWORD=${S},x`, E],
+    ['LEAD probe', `DB_PASSWORD=None,${S}`, E],
+    ['LEAD probe', `DB_PASSWORD=true${S}`, E],
+    ['LEAD probe', `password = ${S}`, E],
+    ['LEAD probe', `DB_PASSWORD = ${S}`, E],
+    ['LEAD probe', `DB_PASSWORD = !${S}`, E],
+    ['LEAD probe', `DB_PASSWORD = ${S}<9kL`, E],
+    ['LEAD probe', `DB_PASSWORD = ${S}>9kL`, E],
+    ['LEAD probe', `DB_PASSWORD = ${S}?x`, E],
+    ['LEAD probe', `DB_PASSWORD = ${S}||x`, E],
+    ['LEAD probe', `DB_PASSWORD = ${S}&&x`, E],
+    ['LEAD probe', `DB_PASSWORD = ${S}(x)`, E],
+    ['LEAD probe', `DB_PASSWORD = ${S}[0]`, E],
+    ['LEAD probe', `DB_PASSWORD = (${S})`, E],
+    ['LEAD probe', `DB_PASSWORD = {${S}}`, E],
+    ['LEAD probe', `DB_PASSWORD = --${S}`, E],
+    ['LEAD probe', `DB_PASSWORD = ${S};`, E],
+    ['LEAD probe', `DB_PASSWORD = ${S},`, E],
+    ['LEAD probe', `storePassword = ${S}`, E],
+    ['LEAD probe', `keyPassword = ${S}`, E],
+    ['LEAD probe', `apiKey = ${S}`, E],
+    ['LEAD probe', `storePassword=${S};`, E],
+    ['LEAD probe', `storePassword={cipher}${S}`, E],
+    ['LEAD probe', `spring.datasource.password = ${S}`, E],
+    ['LEAD probe', `spring.datasource.password = ${S};`, E],
+    ['LEAD probe', `spring.datasource.password = ${S}(x`, E],
+    ['LEAD probe', `spring.datasource.password = ${S}<x`, E],
+    ['LEAD probe', `db.password = ${S}?x`, E],
+    ['LEAD probe', `spring.datasource.password={cipher}${S}`, C],
+    ['LEAD probe', `app.api_key=${S}`, C],
+    ['LEAD probe', `spring.datasource.password = None${S}`, E],
+    ['LEAD probe', `DB_PASSWORD = NULL${S}`, E],
+    ['LEAD probe', `MY_API_KEY = ${S}!=abc`, E],
+    ['LEAD probe', `- POSTGRES_PASSWORD=${S}`, E],
+    ['LEAD probe', `  - "MYSQL_ROOT_PASSWORD=${S}"`, E],
+    ['LEAD probe', `ENV API_TOKEN=${S}`, E],
+    ['LEAD probe', `--build-arg NPM_TOKEN=${S}`, E],
+    ['LEAD probe', `docker run -e AWS_SECRET_ACCESS_KEY=${S} img`, E],
+    ['LEAD probe', `curl -H x https://x?api_key=${S}&y=1`, C],
+    ['LEAD probe-f', `const DB_PASSWORD = '${S.repeat(15)}';`, E],
+    ['LEAD probe-f', `apiKey = "${S.repeat(15)}"`, E],
     ['LEAD probe-f', 'const DB_PASSWORD = "Pa$$w0rd" + suffix;', E],
     ['LEAD probe-f', 'password = "it\'s"', E],
     ['LEAD probe-f', 'const token = "abc"; // `', E],
+    ['LEAD probe-qk', '{"password": "hunter2"}', C],
     ['LEAD probe-qk', `{"password": "${S}"}`, C],
     ['LEAD probe-qk', `DB_PASSWORD = "${S}"\n|| y`, E],
+    ['LEAD probe-qk', 'DB_PASSWORD = "X"\n|| y', E],
+    ['LEAD probe-r', `const API_KEY: string = "${S}";`, C],
     ['LEAD probe-r2', `DB_PASSWORD = ${S}\r\n&& x`, E],
     ['LEAD probe-r2', `const DB_PASSWORD = \`a\\\`+${S}\`;`, E],
     ['LEAD probe-r2', `a = b = DB_PASSWORD = ${S}`, E],
     ['LEAD probe-r2', `token=password=${S}`, C],
     ['LEAD probe-r2', `$password => "${S}"`, E],
     ['LEAD probe-r2', `API_KEY => ${S}`, E],
+    ['LEAD probe-r3', `const DB_PASSWORD = "ab\\"${S.repeat(15)}"`, E],
+    ['LEAD probe-r3', `:password => "${S.repeat(15)}"`, E],
     ['LEAD probe-r3', `:password => '${S.repeat(15)}'`, E],
     ['LEAD probe-r3', `const token = \`${S}\`;`, E],
+    ['LEAD probe-r4', `const DB_PASSWORD =${repeat(' ', 171)}"${S}"`, E],
     ['LEAD probe-r4', `DB_PASSWORD = \\\n"${S}"`, E],
     ['LEAD probe-r4', `DB_PASSWORD=${repeat(' ', 170)}${S}`, E],
     [
@@ -2065,13 +2282,18 @@ describe('env_assignment reads a value as code only when its own line proves it 
     ['LEAD probe-r3', `DB_PASSWORD = (x).${S}`, E],
     ['LEAD probe-r3', `DB_PASSWORD = (x)(${S}`, E],
     ['LEAD probe-r3', `DB_PASSWORD = (a): T => ${S}`, E],
+    ['LEAD probe-r3', `DB_PASSWORD = c ? "${S}" : x`, E],
+    ['LEAD probe-r5', `DB_PASSWORD = os.environ.get("X") or "${S}"`, E],
+    ['LEAD probe-r5', `API_TOKEN = ENV["T"] || "${S}"`, E],
     ['LEAD probe-r5', `DB_PASSWORD = ${S} || x y`, E],
     ['LEAD probe-r6', `DB_PASSWORD = cached || fallback || "${S}";`, E],
     ['LEAD probe-r6', `DB_PASSWORD = a || b || '${S}'`, E],
     ['LEAD probe-r6', `DB_PASSWORD = a && b ?? "${S}"`, E],
     ['LEAD probe-r6', `DB_PASSWORD = a || b ${S}`, E],
     ['LEAD probe-r6', `DB_PASSWORD = a || b || c ${S}`, E],
+    ['LEAD probe-r6', `DB_PASSWORD = cond ?  "${S}" : x`, E],
     ['LEAD probe-r6', `DB_PASSWORD = cond ? a :  "${S}"`, E],
+    ['LEAD probe-r6', `DB_PASSWORD = cond ?\t"${S}" : x`, E],
     [
       'quoted fallback after an operator',
       "const secret = options.secret ?? 'in-memory-secret';",
@@ -2137,6 +2359,8 @@ describe('env_assignment reads a value as code only when its own line proves it 
     expect(memberFileRule(text)).toBe(rule);
   });
 
+  // The stated false positives: code that no shape on its own line
+  // proves, so it reads as a credential variable, as on develop.
   const FALSE_POSITIVES: readonly Row[] = [
     ['a member write from a bare identifier', 'this.token = value;', E],
     ['a JSX attribute', 'reloadToken={reloadToken}', E],
@@ -2180,9 +2404,15 @@ describe('env_assignment reads a value as code only when its own line proves it 
     ['an escaped ${ in backquotes', `password = \`${S}\\\${x}\``, E],
     ['a camelCase default', 'reloadToken = 0,', E],
     ['a camelCase variable', 'orphanToken = sessionCookie', E],
+    ['an arrow returning a quoted string', '.map(token => "x")', E],
     [
       'other text before an open bracket at the line end',
       "@pragma('vm:prefer-inline') $Res call({Object? token = null,Object? chat = freezed,Object? online = null,}) {",
+      E,
+    ],
+    [
+      'other text before an open bracket at the line end',
+      "@pragma('vm:prefer-inline') $Res call({Object? token = null,Object? chat = null,Object? online = null,Object? ready = null,}) {",
       E,
     ],
     [
@@ -2226,6 +2456,11 @@ describe('env_assignment reads a value as code only when its own line proves it 
       E,
     ],
     [
+      'a keyword expression on a value not proven code',
+      'const token = await linearTokenWriteQueue.then(() =>',
+      E,
+    ],
+    [
       'a keyword value followed by more code',
       "@pragma('vm:prefer-inline') $Res call({Object? chat = null,Object? token = null,}) {",
       E,
@@ -2233,6 +2468,11 @@ describe('env_assignment reads a value as code only when its own line proves it 
     [
       'a keyword value followed by more code',
       "@pragma('vm:prefer-inline') $Res call({Object? token = null,}) {",
+      E,
+    ],
+    [
+      'a keyword value followed by more code',
+      "@pragma('vm:prefer-inline') $Res call({Object? target = null,Object? token = null,}) {",
       E,
     ],
     [
@@ -2272,6 +2512,16 @@ describe('env_assignment reads a value as code only when its own line proves it 
     ],
     ['a quoted operand after a comparison', "token = typeof x === 'string'", E],
     ['a quoted operand after a comparison', "token = mode === 'secret'", E],
+    [
+      'a quoted operand after a comparison',
+      "DB_PASSWORD = typeof x === 'string'",
+      E,
+    ],
+    [
+      'a quoted operand after a comparison',
+      "DB_PASSWORD = mode === 'secret'",
+      E,
+    ],
     [
       'a quoted operand after an operator',
       "lastResolutionHadToken = token !== '';",
@@ -2335,6 +2585,8 @@ describe('env_assignment reads a value as code only when its own line proves it 
     expect(memberFileRule(text)).toBe(rule);
   });
 
+  // Rows with no credential that stay null, as on develop: placeholders,
+  // empty values, comparisons and environment reads.
   const MUST_STAY_NULL: readonly Row[] = [
     ['68 shapes', 'const API_TOKEN = process.env.API_TOKEN;', null],
     ['68 shapes', 'if (newPassword == oldPassword)', null],
@@ -2387,6 +2639,10 @@ describe('env_assignment reads a value as code only when its own line proves it 
     },
   );
 
+  // Credentials develop misses too, pinned to develop's null and
+  // tracked separately: a quoted hash key, a value on the next line,
+  // a key name outside the pattern and a literal after a proven-code
+  // value.
   const DEVELOP_GAPS: readonly Row[] = [
     ['a quoted hash key', "'password' => 'hunter2'", null],
     ['a quoted hash key', `"api_key" => "${S}"`, null],
@@ -2418,6 +2674,36 @@ describe('env_assignment reads a value as code only when its own line proves it 
   );
 });
 
+// Every regex in both profiles, on adversarial near-misses at the largest
+// file a package may carry. Each input repeats the start of a match without
+// completing it, so a pattern with overlapping quantifiers would rescan from
+// every start. Both profiles run every input. An input that comes back null
+// ran every check of that profile to the end; neutralization is a full
+// replace, so the placeholder patterns run over the whole input either way.
+//
+// Coverage, by the regex each input aims at:
+// - SECRET_RULES (capability-files, both profiles): private key, jwt (prefix
+//   and dotted runs), github_pat_, gh*_ token, xox*, AKIA, sk-, auth headers,
+//   Bearer, the two credential_assignment forms, npm_.
+// - Shared placeholder neutralization (SECRET_PLACEHOLDER_ASSIGNMENT_PATTERN
+//   and NAMED_PLACEHOLDER_PATTERN): every arm, <…>, ${{…}}, {{…}}, $(…),
+//   nested $($(…)), $VAR, ${VAR}, env.VAR.
+// - SECRET_ENV_ASSIGNMENT_PATTERN (shared): keyword then spaces or tabs,
+//   and code assignments, where every candidate reads as code and so runs
+//   the whole line check; and a literal call, flagged at the first candidate
+//   (CAN-7614).
+// - URL_USER_INFO_PATTERN and USER_FLAG_PATTERN (shared): ://, ://user:,
+//   -u and --user= runs.
+// - PACKAGE_PLACEHOLDER_ASSIGNMENT_PATTERN (package): <…>, {…}, {{…}}, $VAR,
+//   ${VAR}; and the package expression scan on unclosed ${{ and stray }}.
+// - The SECRET_RULES check on placeholder contents (both profiles): runs of
+//   placeholders holding jwt, sk- and gh*_ prefixes, and a URL password
+//   placeholder.
+// - Both package readings, stripped and keeping line boundaries (package):
+//   runs of line breaks, control characters, and token prefixes at line
+//   starts.
+// - findPackageFileCredentialRule (the bytes helper): every input above,
+//   encoded. The definition-document path has its own block below.
 const ADVERSARIAL_UNITS: readonly (readonly [string, string])[] = [
   ['private key header', '-----BEGIN A A A A '],
   ['pgp private key header', '-----BEGIN PGP PRIVATE KEY '],
@@ -2475,6 +2761,8 @@ const ADVERSARIAL_UNITS: readonly (readonly [string, string])[] = [
   ['control characters', '\u0001'],
   ['words split by a control character', 'a\u0001b'],
   ['token prefixes at line starts', 'done\nghp_'],
+  // Escapes written as text, which the spaced reading reads as spaces
+  // (CAN-7627).
   ['escaped line feeds', '\\n'],
   ['words before escaped line feeds', 'a\\n'],
   ['backslash runs before a letter', '\\\\n'],
@@ -2491,9 +2779,19 @@ const ADVERSARIAL_UNITS: readonly (readonly [string, string])[] = [
   ['escaped breaks in an angle placeholder', 'token: <a\\n'],
 ];
 
+// Growth, not wall time (CAN-7592): a loaded runner slows both timings
+// alike, so their ratio holds where a 3 s ceiling failed linear code. The
+// step-count goldens below remain the exact growth guards; this catches a
+// slide of about 16 times over linear, and a milder super-linear term passes.
 const SMALL_DIVISOR = 256;
 const LINEAR_GROWTH_LIMIT = 16;
 
+// The full input's time over the time of SMALL_DIVISOR runs of an input
+// SMALL_DIVISOR times smaller: about 1 when linear (up to about 8 from cache
+// effects at 4 MiB), about SMALL_DIVISOR when quadratic. Both timings cover
+// the same amount of text, so a short run can't escape the runner's load
+// that a long one shares. Up to three attempts keep the best of each and stop
+// at the first under the limit, so one stall can't fail it.
 function growthOverLinear(small: () => unknown, full: () => unknown): number {
   let smallBest = Number.POSITIVE_INFINITY;
   let fullBest = Number.POSITIVE_INFINITY;
@@ -2545,6 +2843,8 @@ describe('every regex in both profiles stays linear (CAN-7226)', () => {
   );
 });
 
+// The definition-document path (validator, then the file-check fallback) on
+// adversarial pipeline YAML near its 1 MiB limit.
 describe('the package definition path stays linear (CAN-7226)', () => {
   const YAML_SIZE = 1_000_000;
   const encoder = new TextEncoder();
@@ -2591,6 +2891,14 @@ describe('the package definition path stays linear (CAN-7226)', () => {
   });
 });
 
+// Growth measured by counting work, not time, so it can't flake (CAN-7343).
+// A small backtracking interpreter runs the production placeholder pattern
+// the way String.replace with /g does: each start index in turn, greedy
+// repeats tried longest first. One step is one character or assertion test,
+// backtracking retries included. Its matches must equal the real RegExp's on
+// every input, and it refuses any regex feature it doesn't model, so it
+// measures that pattern's own search. develop's unbounded copy above is the
+// control: under the same count it grows quadratically.
 type CharTest = (character: string) => boolean;
 type RegexNode =
   | { readonly kind: 'char'; readonly test: CharTest }
@@ -2808,12 +3116,14 @@ function realSpans(
 const fillTo = (unit: string, size: number): string =>
   unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
 
+/** Each doubling's growth factor: about 2 is linear, about 4 quadratic. */
 function growth(counts: readonly number[]): number[] {
   return counts.slice(1).map((count, index) => count / (counts[index] ?? 1));
 }
 
 describe('package placeholder growth, counted in steps (CAN-7343)', () => {
   const SIZES = [1024, 2048, 4096, 8192];
+  // Capped at 4 KB: the quadratic control is slow by design.
   const CONTROL_SIZES = [1024, 2048, 4096];
   const UNITS = [
     ['unclosed brace placeholders', 'token: {{'],
@@ -2830,6 +3140,7 @@ describe('package placeholder growth, counted in steps (CAN-7343)', () => {
     sizes.map((size) => {
       const text = fillTo(unit, size);
       const result = count(text);
+      // The counter measures the pattern's real search.
       expect(result.spans).toEqual(realSpans(pattern, text));
       return result.steps;
     });
@@ -2845,6 +3156,8 @@ describe('package placeholder growth, counted in steps (CAN-7343)', () => {
       );
       for (const factor of growth(steps))
         expect(factor).toBeLessThanOrEqual(2.2);
+      // Eight times the input, within ten times the steps; quadratic would
+      // be about sixty-four.
       expect(steps[3] ?? 0).toBeLessThanOrEqual((steps[0] ?? 0) * 10);
     },
   );
@@ -2877,6 +3190,11 @@ describe('pipeline expression pass growth, counted in characters scanned (CAN-73
   afterEach(() => {
     jest.restoreAllMocks();
   });
+  // The pass finds each `${{` and its `}}` with indexOf; this counts the
+  // characters those searches cover, which a rescan from every opener would
+  // make quadratic.
+  // The real indexOf, read from its descriptor rather than as a detached
+  // method reference.
   const realIndexOf = (): unknown =>
     Object.getOwnPropertyDescriptor(String.prototype, 'indexOf')?.value;
   const scannedBy = (text: string): number => {
@@ -2922,10 +3240,16 @@ describe('pipeline expression pass growth, counted in characters scanned (CAN-73
     );
     for (const factor of growth(scanned))
       expect(factor).toBeLessThanOrEqual(2.2);
+    // The spy is gone, so nothing leaks into other tests.
     expect(realIndexOf()).toBe(indexOfBefore);
   });
 });
 
+// Read from source (CAN-7343): every bracketed placeholder arm, here and in
+// the capability definition check, bounds its negated class, and neither
+// module has a lazy quantifier, such as develop's cross-delimiter
+// `\$\{\{[\s\S]*?\}\}`. The step counter above doesn't cover
+// capability-definitions.ts; this does. A pattern it can't find fails.
 describe('placeholder patterns stay bounded in source (CAN-7343)', () => {
   const read = (relative: string): string =>
     readFileSync(join(__dirname, relative), 'utf8');
@@ -2936,6 +3260,7 @@ describe('placeholder patterns stay bounded in source (CAN-7343)', () => {
     if (to === -1) throw new Error(`can't find the end of ${start}`);
     return source.slice(from + start.length, to);
   };
+  // The quantifier written after each negated class, '' when there is none.
   const negatedClassQuantifiers = (pattern: string): string[] =>
     Array.from(
       pattern.matchAll(/\[\^(?:\\.|[^\]\\])*\](\{\d+,\d*\}|[+*?])?/g),
@@ -3027,6 +3352,9 @@ describe('one member file check for a shared skill or plugin, on desktop and hos
   const TOKEN_TAIL = 'Q'.repeat(30);
   const PASSWORD = `pw${'Z'.repeat(12)}`;
   type MemberRule = ReturnType<typeof findSharedMemberFileCredentialRule>;
+  // Each file, what the package profile alone finds, and what the member
+  // check finds. The member check differs only where the package profile
+  // finds nothing.
   const MEMBER_FILES: readonly (readonly [
     string,
     string,
@@ -3057,42 +3385,6 @@ describe('one member file check for a shared skill or plugin, on desktop and hos
       `{"database":"postgres:\\/\\/admin:${PASSWORD}@db\\/app"}\n`,
       null,
       'url_credentials',
-    ],
-    [
-      'a unicode-escaped password key with a string value',
-      `{"\\u0070assword":"${PASSWORD}"}\n`,
-      null,
-      'credential_assignment',
-    ],
-    [
-      'a partly escaped password key',
-      `{"pa\\u0073sword":"${PASSWORD}"}\n`,
-      null,
-      'credential_assignment',
-    ],
-    [
-      'a JSON-escaped token',
-      `{"note":"see gh${'p'}\\u005f${TOKEN_TAIL}"}\n`,
-      null,
-      'github_token',
-    ],
-    [
-      'a text-escaped token',
-      `see gh${'p'}\\x5f${TOKEN_TAIL} for access\n`,
-      null,
-      'github_token',
-    ],
-    [
-      'a tab-separated URL credential',
-      'name: deploy\njobs:\n  build:\n    steps:\n      - run: curl -u\tadmin:hunter2pass https://example.com\n',
-      null,
-      'url_credentials',
-    ],
-    [
-      'an empty export followed by another command',
-      'name: deploy\njobs:\n  build:\n    steps:\n      - run: |\n          export NPM_TOKEN=\n          npm ci\n',
-      null,
-      null,
     ],
     [
       'a unicode-escaped password key in JSON',
@@ -3155,6 +3447,9 @@ describe('one member file check for a shared skill or plugin, on desktop and hos
   });
 });
 
+// CAN-7625: PGP, SSH2 and PuTTY private keys, built at run time. Each is
+// refused from its header alone, so a block cut off before its end line, or
+// carrying no body at all, is refused just as a whole one is.
 describe('every private key format is refused by the shared checks (CAN-7625)', () => {
   const PRIVATE = 'PRIVATE';
   const BODY = [
@@ -3296,6 +3591,8 @@ describe('every private key format is refused by the shared checks (CAN-7625)', 
     },
   );
 
+  // The package profile drops line breaks before it checks, so a PuTTY header
+  // right after a line ending in a word character must still be found.
   it('finds a PuTTY header that follows a line ending in a word character, in the package profile', () => {
     const text = `echo done\nPuTTY-User-${'Key'}-File-3: ssh-ed25519`;
     expect(findPackageTextCredentialRule(text)).toBe('private_key');
@@ -3340,6 +3637,13 @@ describe('every private key format is refused by the shared checks (CAN-7625)', 
   });
 });
 
+// CAN-7626: the package profile read text with every control character
+// dropped, line breaks and tabs included, so a line ending in a letter or
+// digit ran into the next and a token at the start of that line lost the
+// boundary its rule needs. It now also reads a copy that keeps line breaks
+// and tabs, with every other control character as a space, and refuses when
+// either reading trips: develop's stripped reading first, so a rule name it
+// gives doesn't change.
 describe('the package profile keeps line boundaries (CAN-7626)', () => {
   const encoder = new TextEncoder();
   const SEPARATORS = [
@@ -3363,6 +3667,8 @@ describe('the package profile keeps line boundaries (CAN-7626)', () => {
     },
   );
 
+  // develop's stripped reading joins these into a token or key, so they
+  // stay refused; reading control characters as spaces alone would lose them.
   it.each([
     [
       'a token a control character splits',
@@ -3395,6 +3701,9 @@ describe('the package profile keeps line boundaries (CAN-7626)', () => {
     ).toEqual({ rule: 'github_token' });
   });
 
+  // A bracketed placeholder a line break splits isn't neutralized in the
+  // reading that keeps line boundaries, since the placeholder patterns stop
+  // at a line break; the shared check and the raw text check refuse it too.
   it.each([
     ['an angle placeholder', 'token: <your\nkey>'],
     ['a brace placeholder', 'token: {{ your\nkey }}'],
@@ -3407,6 +3716,9 @@ describe('the package profile keeps line boundaries (CAN-7626)', () => {
     expect(findSecretMaterialRule(text)).toBe('credential_assignment');
   });
 
+  // develop reads a placeholder at a line start after a word character as
+  // part of the word before it, so it isn't neutralized; the stripped
+  // reading still runs first, so this stays as it was.
   it('still refuses a placeholder at a line start after a word character, as develop does', () => {
     const text = 'echo done\ntoken: <your key>';
     expect(referencePackageCheck(text)).toBe(true);
@@ -3430,6 +3742,10 @@ describe('the package profile keeps line boundaries (CAN-7626)', () => {
   });
 });
 
+// An escape written as text before a token, such as `\n` in a JSON or YAML
+// string, `%0A` or `\u000a`, leaves a letter or digit where the token's
+// leading boundary should be. Each check reads its text as written and, when
+// that finds nothing, once more with each escape read as a space (CAN-7627).
 describe('a token after an escape written as text is refused by every check (CAN-7627)', () => {
   const ESCAPES = [
     '\\n',
@@ -3472,16 +3788,13 @@ describe('a token after an escape written as text is refused by every check (CAN
     })?.rule ?? null,
   ];
 
+  // The shared and member checks keep the rule develop names when develop
+  // already refuses the text: develop's env rule catches `api_key=…` after
+  // any escape, so those two name env_assignment there.
   it.each(
     SAMPLES.flatMap(([rule, sample]) =>
       ESCAPES.flatMap((escape) =>
-        CONTAINERS.filter(
-          ([where]) =>
-            where === 'plain text' ||
-            where === 'a JSON string' ||
-            escape === '\\n' ||
-            rule === 'github_token',
-        ).map(
+        CONTAINERS.map(
           ([where, wrap]) =>
             [rule, escape, where, wrap(`done${escape}${sample}`)] as const,
         ),
@@ -3502,6 +3815,7 @@ describe('a token after an escape written as text is refused by every check (CAN
     },
   );
 
+  // An entity ends in `;`, which is already a boundary.
   it.each(
     SAMPLES.flatMap(([rule, sample]) =>
       ['&#10;', '&#x0a;'].map(
@@ -3562,6 +3876,9 @@ describe('a token after an escape written as text is refused by every check (CAN
     );
   });
 
+  // Stated: the material check has no placeholder notion, so an escaped key
+  // with a template value trips it, as `token=${X}` always did; every
+  // profile neutralizes the placeholder in the spaced reading.
   it.each([
     ['an escaped underscore', 'Run with NPM\\u005fTOKEN=${LITERAL_VALUE} set.'],
     ['an escaped NUL', 'PATH=/bin\\0TOKEN=${SECRET}\\0'],
@@ -3579,6 +3896,10 @@ describe('a token after an escape written as text is refused by every check (CAN
     },
   );
 
+  // A label (a file, path, name or key) is shown only when it is clean both
+  // as written and with each escape read as a space, whichever pass made the
+  // finding. One label here is a secret only as written (its percent escapes
+  // read as spaces hide it), the other only when spaced.
   const LABELS = [
     ['only as written', `skills/pwd=%53%65%63%72%65%74/helper`],
     ['only when spaced', `skills/done%0Agh${'p'}_${repeat('L', 30)}/helper`],
@@ -3651,6 +3972,10 @@ describe('a token after an escape written as text is refused by every check (CAN
     },
   );
 
+  // Every site that shows or names a label (a file, path, name, key or other
+  // shown value) goes through labelSecretRule or displayableLabel, so no site
+  // can check a label one way only. The analyzer holds no other label check;
+  // the hosted upload and plugin checks are guarded in their own goldens.
   it.each([
     '../../../../execution-engine/src/node/pipelines/package-analyzer.ts',
   ])('%s checks labels only through the one helper', (relative) => {
@@ -3660,6 +3985,8 @@ describe('a token after an escape written as text is refused by every check (CAN
     expect(source).toMatch(/labelSecretRule\(|displayableLabel\(/);
   });
 
+  // Stated, failing toward flagging: a printf `%s` is not one of the package
+  // placeholder forms.
   it('refuses a printf format after an escaped line break in the package checks, a stated false positive', () => {
     const printf = "printf 'username=%s\\npassword=%s\\n'";
     expect(findPackageTextCredentialRule(printf)).toBe('credential_assignment');
@@ -3669,6 +3996,11 @@ describe('a token after an escape written as text is refused by every check (CAN
   });
 });
 
+// CAN-9524: a shared Bot is screened with the same checks. Every string the
+// Bot validator keeps is either screened or fixed in shape by the validator,
+// so a new field cannot reach a share unscreened. A valid Bot has no file
+// mention, skill mention or Agent model (CAN-9523 Rule A), so the fixture
+// mentions a Codex plugin and uses a plain model.
 describe('shared Bot content screening covers every kept text (CAN-9524)', () => {
   const NPM = `np${'m'}_${repeat('p', 36)}`;
   const AWS = `AK${'IA'}${repeat('Q', 16)}`;
@@ -3726,6 +4058,7 @@ describe('shared Bot content screening covers every kept text (CAN-9524)', () =>
           plugins: [skill(), codex()],
         },
       },
+      // CAN-9550: a workflow routine carries its text and input names.
       {
         id: 'flow',
         name: 'Digest',
@@ -3769,6 +4102,8 @@ describe('shared Bot content screening covers every kept text (CAN-9524)', () =>
       return raw;
     };
 
+  // Strings the validator fixes to an id, enum, hash, color, cron
+  // expression, or a slice of the prompt (`displayText`).
   const FIXED_SHAPE = new Set([
     'id',
     'glyph.kind',
@@ -3786,11 +4121,14 @@ describe('shared Bot content screening covers every kept text (CAN-9524)', () =>
     'routines[].action.pipeline.source',
     'routines[].action.pipeline.pipelineContentHash',
   ]);
+  // Plugin refs are screened whole, every string they hold.
   const PLUGIN_REFS = [
     'plugins[].',
     'routines[].action.plugins[].',
     'routines[].action.promptReferences[].plugin.ref.',
   ];
+  // Each screened text, with a valid way to plant a secret in it and the
+  // part the finding must name.
   interface Plant {
     make: () => SharedBotDocument;
     part: SharedBotScreenedPart;
@@ -3827,6 +4165,7 @@ describe('shared Bot content screening covers every kept text (CAN-9524)', () =>
       }),
       part: 'glyph',
     },
+    // A routine id fits a short id pattern, which an access key also fits.
     'routines[].id': {
       make: edit((raw) => {
         const routine = raw.routines[0];
@@ -3936,6 +4275,7 @@ describe('shared Bot content screening covers every kept text (CAN-9524)', () =>
         !PLUGIN_REFS.some((prefix) => path.startsWith(prefix)),
     );
     expect(unscreened).toEqual([]);
+    // The lists name only paths a Bot really has.
     for (const path of [...FIXED_SHAPE, ...Object.keys(SCREENED)]) {
       expect(paths).toContain(path);
     }
@@ -3950,6 +4290,7 @@ describe('shared Bot content screening covers every kept text (CAN-9524)', () =>
     (_path, { make, part }) => {
       const { blocked } = screenSharedBotContent(validated(make()));
       expect(blocked.map((finding) => finding.part)).toContainEqual(part);
+      // Neither the findings nor their messages echo the planted value.
       expect(JSON.stringify(blocked)).not.toContain(NPM);
       expect(JSON.stringify(blocked)).not.toContain(AWS);
       for (const finding of blocked) {
@@ -3973,6 +4314,11 @@ describe('shared Bot content screening covers every kept text (CAN-9524)', () =>
   });
 });
 
+// CAN-9911 (PR3c-M1): before main replies with a shared skill's text, it
+// screens every destination the renderer would draw from that text and
+// refuses userinfo or a signing query key with a fixed `denied`. The screen
+// parses with the renderer's own flags, never rewrites the text, and its own
+// work stays linear at the 1 MiB skill cap.
 const SKILL_SCREEN_DENIED = { ok: false, reason: 'denied' };
 const SKILL_SCREEN_OK = { ok: true };
 
@@ -4162,6 +4508,8 @@ describe('the shared skill byte screen (CAN-9911)', () => {
     expect(screenSharedSkillBytes(rawSkill)).toStrictEqual(SKILL_SCREEN_OK);
   });
 
+  // markdown-to-jsx's default sanitizer drops this destination at parse time,
+  // but the renderer's keeps it, so the screen must still see it.
   it('refuses a signed destination the renderer draws though the default sanitizer drops it', () => {
     const target = 'https://f.invalid/?next=javascript:docs&sig=demo';
     const rawSkill = `[Get](${target})`;
@@ -4181,6 +4529,9 @@ describe('the shared skill byte screen (CAN-9911)', () => {
     expect(screenSharedSkillBytes(rawSkill)).toStrictEqual(SKILL_SCREEN_DENIED);
   });
 
+  // The shared skill view drops a leading paragraph that repeats the
+  // description. It must only drop a whole paragraph, so the rest of the
+  // body renders as the screen saw it.
   it.each([
     [
       'opens a fence',
@@ -4264,6 +4615,9 @@ describe('the shared skill byte screen (CAN-9911)', () => {
 
 const SKILL_MAX_BYTES = 1 << 20;
 
+// Each input renders in about 100 ms at 1 MiB, so the growth measured is the
+// screen's own: reading the rendering, character-reference decoding and URL
+// checks. Distinct links and ports keep the destination cache cold.
 describe('the skill byte screen stays linear at the 1 MiB skill cap (CAN-9911)', () => {
   it.each<[string, (size: number) => string]>([
     [
@@ -4331,20 +4685,28 @@ describe('the skill byte screen stays linear at the 1 MiB skill cap (CAN-9911)',
       const full = build(SKILL_MAX_BYTES);
       const small = build(SKILL_MAX_BYTES / SMALL_DIVISOR);
       expect(full.length).toBeGreaterThanOrEqual(SKILL_MAX_BYTES - 64);
-      let fullVerdict: unknown;
-      let smallVerdict: unknown;
-      const measured = growthOverLinear(
-        () => (smallVerdict = screenSharedSkillBytes(small)),
-        () => (fullVerdict = screenSharedSkillBytes(full)),
-      );
-      expect(fullVerdict).toStrictEqual(SKILL_SCREEN_OK);
-      expect(smallVerdict).toStrictEqual(SKILL_SCREEN_OK);
-      expect(measured).toBeLessThanOrEqual(LINEAR_GROWTH_LIMIT);
+      expect(screenSharedSkillBytes(full)).toStrictEqual(SKILL_SCREEN_OK);
+      expect(screenSharedSkillBytes(small)).toStrictEqual(SKILL_SCREEN_OK);
+      expect(
+        growthOverLinear(
+          () => screenSharedSkillBytes(small),
+          () => screenSharedSkillBytes(full),
+        ),
+      ).toBeLessThanOrEqual(LINEAR_GROWTH_LIMIT);
     },
     120_000,
   );
 });
 
+// markdown-to-jsx itself is quadratic on some inputs, which is why callers
+// must run the screen off the main event loop with a deadline. Measured with
+// markdown-to-jsx 9.9.0 alone (16 KiB / 64 KiB / 256 KiB / 1 MiB), parse:
+// `[a](<` 46 ms / 860 ms / 11.8 s / 299 s; `<a href="x">` with raw HTML
+// parsed 11 ms / 111 ms / 2.1 s / 36 s; `[` 1 ms / 9 ms / 149 ms / 3.2 s;
+// `![` 2 ms / 9 ms / 152 ms / 2.7 s. Its render (compiler) adds two, to
+// 256 KiB: footnote definitions 74 ms / 390 ms / 11.6 s, and one long
+// reference used everywhere 47 ms / 1.1 s / 16.3 s. Recorded here at
+// 16 KiB only: a 1 MiB run would time out.
 function skillFootnotes(size: number): string {
   let text = '';
   for (let label = 0; text.length < size; label += 1) {
@@ -4375,6 +4737,9 @@ describe('the markdown inputs that grow quadratically (CAN-9911)', () => {
 });
 
 describe('built-in Bot templates carry only reviewed, shareable content (CAN-10490)', () => {
+  // A template's version pins its content: changing a template or the ground
+  // rules without a new version fails here. Add a pin for the new version;
+  // keep the old ones. Hash: SHA-256 of the template and ground rules as JSON.
   const CONTENT_PINS: Record<string, Record<number, string>> = {
     'pr-reviewer': {
       1: 'e3701f00b15675a0b9a324c23766d1db4cd59e65ee625212db3fe66c217fb158',
@@ -4406,6 +4771,8 @@ describe('built-in Bot templates carry only reviewed, shareable content (CAN-104
   };
   const ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
   const NAME_TEXT = /^[A-Za-z0-9 ]+$/;
+  // Plain ASCII prose only: no `@`, `/`, `#`, `<`, `[`, backticks or `$`, so
+  // no address, link, path, markup or placeholder fits.
   const PROSE_TEXT = /^[A-Za-z0-9 .,:;'"()?!-]+$/;
   const TOKEN_RUN = /[A-Za-z0-9_+/=-]{20,}/g;
 
@@ -4416,6 +4783,7 @@ describe('built-in Bot templates carry only reviewed, shareable content (CAN-104
       )
       .digest('hex');
 
+  /** The template as a shared Bot document, so the share rules judge it. */
   const asSharedBot = (template: BotTemplate): unknown => ({
     version: SHARED_BOT_DOCUMENT_VERSION,
     id: 'bot_01m989c9m0zc6vwdz24r4730bx',
@@ -4525,6 +4893,7 @@ describe('built-in Bot templates carry only reviewed, shareable content (CAN-104
         if (kinds === undefined) continue;
         const known: readonly string[] = BOT_TRIGGER_EVENT_KINDS[source];
         expect(kinds.length).toBeGreaterThan(0);
+        // Each once, in the order the Triggers tab shows them.
         expect([...kinds]).toEqual(
           known.filter((kind) => kinds.includes(kind)),
         );

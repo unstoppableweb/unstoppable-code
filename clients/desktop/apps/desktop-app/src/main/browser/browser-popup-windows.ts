@@ -24,7 +24,9 @@ import { registerIpcSurface } from '../lib/web-contents-send';
 import { isFileBrowserUrl } from './browser-url-policy';
 import { withoutElectronUserAgentToken } from './browser-user-agent';
 
+/** Popup windows one tab may hold at once; further opens become tabs. */
 const MAX_POPUPS_PER_OPENER = 3;
+/** How long closing a tab's popups may wait before destroying them. */
 const CLOSE_TIMEOUT_MS = 2000;
 const DEFAULT_WIDTH = 500;
 const DEFAULT_HEIGHT = 600;
@@ -34,8 +36,13 @@ const FILE_URL_WARNING = 'A web page cannot navigate directly to a local file.';
 
 export interface BrowserPopupWindowsOptions {
   readonly isUrlAllowedInApp: (url: string) => boolean;
-  readonly openUrlExternally: (browserId: string, url: string) => Promise<void>;
+  readonly openUrlExternally: (url: string) => Promise<void>;
+  /**
+   * Opens an allowed URL the way the opener tab opens a non-popup request
+   * (a new tab, or in place in the sign-in pane); nothing once it is gone.
+   */
   readonly requestPopupTab: (browserId: string, url: string) => void;
+  /** Records a warning in the opener tab's console. */
   readonly warn: (browserId: string, text: string) => void;
   readonly hostWindowFor: (browserId: string) => BrowserWindow | null;
   readonly isOpenerLive: (browserId: string) => boolean;
@@ -45,6 +52,7 @@ interface PopupRecord {
   readonly browserId: string;
   readonly guest: WebContents;
   window: BaseWindow | null;
+  /** Whether the popup has committed a page other than `about:blank`. */
   committed: boolean;
 }
 
@@ -65,6 +73,10 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), Math.max(min, max));
 }
 
+/**
+ * The popup's window bounds: the page's size and position when usable,
+ * kept inside the work area, centered on the host window otherwise.
+ */
 function popupBounds(
   requested: RequestedBounds,
   workArea: Rectangle,
@@ -97,10 +109,16 @@ function hostnameOf(url: string): string {
   }
 }
 
+/**
+ * The window title: the committed page's hostname first, so a page title
+ * cannot pose as the origin, then the page title; the app name while the
+ * popup has not loaded a page.
+ */
 function popupTitle(url: string, pageTitle: string): string {
   const hostname = url === 'about:blank' ? '' : hostnameOf(url);
   if (!hostname) return BRAND.displayName;
   const title = pageTitle.trim();
+  // A page without a title reports its URL, less the scheme, as the title.
   if (
     !title ||
     title === url ||
@@ -110,6 +128,12 @@ function popupTitle(url: string, pageTitle: string): string {
   return `${hostname} — ${title}`;
 }
 
+/**
+ * The app menu's zoom, development reload, and DevTools chords. Menu
+ * accelerators fire whichever window has focus, and these act on the app
+ * window, not the popup. `code` covers the DevTools key, whose `key` macOS
+ * turns into another character while Option is held.
+ */
 function isAppWindowMenuChord(
   input: Input,
   key: string,
@@ -123,6 +147,13 @@ function isAppWindowMenuChord(
   return false;
 }
 
+/**
+ * Native popup windows for a Browser tab's scripted `window.open`, linked to
+ * their opener so popup sign-ins can post their result back (CAN-6497).
+ * Each popup is a guest in the opener's session, hosted in a `BaseWindow`
+ * parented to the opener's host window. It is not a `BrowserWindow`, so the
+ * app's broadcasts, window pickers, and input guards never reach it.
+ */
 export class BrowserPopupWindows {
   private readonly byOpener = new Map<string, Set<PopupRecord>>();
   private readonly byGuest = new Map<number, PopupRecord>();
@@ -130,14 +161,21 @@ export class BrowserPopupWindows {
 
   constructor(private readonly options: BrowserPopupWindowsOptions) {}
 
+  /** Whether the opener is below the popup cap. */
   hasRoomFor(browserId: string): boolean {
     return (this.byOpener.get(browserId)?.size ?? 0) < MAX_POPUPS_PER_OPENER;
   }
 
+  /** The opener tab of a popup's guest, while both are live. */
   openerFor(guestId: number): string | undefined {
     return this.byGuest.get(guestId)?.browserId;
   }
 
+  /**
+   * Lets Chromium create the popup with an opener and hands its guest to
+   * {@link createWindow}. The guest never gets the tab preload or another
+   * partition, so it stays in the opener's session with no app bridge.
+   */
   windowOpenResponse(browserId: string): WindowOpenHandlerResponse {
     return {
       action: 'allow',
@@ -155,6 +193,11 @@ export class BrowserPopupWindows {
     };
   }
 
+  /**
+   * Closes every popup of a tab being disposed, in parallel. Popups it asks
+   * for meanwhile are refused. Resolves when their guests are gone, or
+   * destroys what remains after {@link CLOSE_TIMEOUT_MS}; never rejects.
+   */
   closeFor(browserId: string): Promise<void> {
     const records = Array.from(this.byOpener.get(browserId) ?? []);
     if (records.length === 0) return Promise.resolve();
@@ -197,6 +240,8 @@ export class BrowserPopupWindows {
       throw new Error('Browser popup did not provide a WebContents.');
     }
     const guest = candidate;
+    // Throwing past this point would leave Chromium waiting on the popup;
+    // every failure closes the guest and returns it instead.
     if (
       !this.options.isOpenerLive(browserId) ||
       this.closingOpeners.has(browserId)
@@ -275,6 +320,8 @@ export class BrowserPopupWindows {
       display.workArea,
       hostBounds,
     );
+    // Only these options; the page's own features (frame, alwaysOnTop,
+    // transparency) never reach the window.
     const windowOptions: BaseWindowConstructorOptions = {
       ...bounds,
       minWidth: MIN_WIDTH,
@@ -293,7 +340,12 @@ export class BrowserPopupWindows {
 
   private showWindow(window: BaseWindow, guest: WebContents): void {
     if (!shouldShowUiAutomationWindow()) return;
+    // A page in the background cannot take the foreground from another app,
+    // or cover it: its popup waits until the person comes back.
     presentWhenForegroundAllowed(window, (): void => {
+      // Focus only goes to it from one of the app's own windows, or right
+      // after the person asked for the app; a popup focused alone (a
+      // sign-in) keeps its focus against one a page opens.
       if (
         BrowserWindow.getFocusedWindow() === null &&
         !hasRecentUserActivation()
@@ -302,11 +354,14 @@ export class BrowserPopupWindows {
         return;
       }
       window.show();
+      // A BaseWindow does not focus its view's page, which typing needs.
       if (!guest.isDestroyed()) guest.focus();
     });
   }
 
   private watchWindow(record: PopupRecord, window: BaseWindow): void {
+    // A BaseWindow's focus never reaches `browser-window-focus`, so a person
+    // who comes back through a popup shows what was waiting for them here.
     window.on('focus', runDeferredPresentations);
     window.on('closed', () => {
       cancelDeferredPresentation(window);
@@ -324,9 +379,11 @@ export class BrowserPopupWindows {
     ): void => {
       this.guardNavigation(record, event, url);
     };
+    // An opener-driven navigation (`popup.location = …`) fires this too.
     guest.on('will-navigate', (event) => onNavigation(event, event.url));
     guest.on('will-redirect', (event) => onNavigation(event, event.url));
     guest.setWindowOpenHandler((details) => {
+      // Popups never nest: their own opens go where a tab's would.
       const url = details.url;
       if (isFileBrowserUrl(url)) {
         this.options.warn(browserId, FILE_URL_WARNING);
@@ -338,6 +395,7 @@ export class BrowserPopupWindows {
       }
       return { action: 'deny' };
     });
+    // The page cannot keep its own window open.
     guest.on('will-prevent-unload', (event) => event.preventDefault());
     guest.on('before-input-event', (event, input) => {
       if (input.type !== 'keyDown') return;
@@ -346,6 +404,7 @@ export class BrowserPopupWindows {
       if (!command || (mac && input.control)) return;
       const key = input.key.toLowerCase();
       if (key === 'w' && !input.alt && !input.shift) {
+        // Also keeps the app menu's close shortcut off the main window.
         event.preventDefault();
         this.close(record);
       } else if (isAppWindowMenuChord(input, key, mac)) {
@@ -358,6 +417,8 @@ export class BrowserPopupWindows {
       this.updateTitle(record);
     });
     guest.on('page-title-updated', () => this.updateTitle(record));
+    // A popup opened only to start a download would be left blank, so it
+    // closes once the download starts, admitted or not.
     const { session } = guest;
     const onDownload = (
       _event: unknown,
@@ -386,18 +447,17 @@ export class BrowserPopupWindows {
     event.preventDefault();
     if (targetIsFile) this.options.warn(record.browserId, FILE_URL_WARNING);
     else this.openExternally(record.browserId, url);
+    // A popup that never showed a page would stay an empty window.
     if (!record.committed) this.deferClose(record);
   }
 
   private openExternally(browserId: string, url: string): void {
-    void this.options
-      .openUrlExternally(browserId, url)
-      .catch((error: unknown) => {
-        this.options.warn(
-          browserId,
-          error instanceof Error ? error.message : String(error),
-        );
-      });
+    void this.options.openUrlExternally(url).catch((error: unknown) => {
+      this.options.warn(
+        browserId,
+        error instanceof Error ? error.message : String(error),
+      );
+    });
   }
 
   private updateTitle(record: PopupRecord): void {
@@ -406,6 +466,7 @@ export class BrowserPopupWindows {
     window.setTitle(popupTitle(guest.getURL(), guest.getTitle()));
   }
 
+  /** Closes after the current Electron event, which may still use the guest. */
   private deferClose(record: PopupRecord): void {
     setImmediate(() => this.close(record));
   }

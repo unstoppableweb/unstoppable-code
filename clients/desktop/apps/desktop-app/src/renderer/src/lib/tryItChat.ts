@@ -43,28 +43,50 @@ import {
   tryItProviderSupported,
 } from './tryItStage';
 
+/**
+ * Detail-page Try it (CAN-4359, CAN-5218): stages the capability's starter
+ * prompt as an editable, unsent draft with the capability selected. The
+ * selected worktree's editable chat receives it; otherwise a new chat in that
+ * worktree, or a new standalone chat when no worktree is selected. Only an
+ * explicit Send starts a turn.
+ *
+ * Each account-scoped capability key owns one launch record, written before
+ * any asynchronous step. A repeated Try it into the same chat while its
+ * staged draft remains reopens it instead of appending another starter.
+ */
+
 export interface TryItChatLocation {
   projectId: string;
   worktreeId: string;
 }
 
+/**
+ * A CAN-4359 record, whose launch sent the example. Read only so the sign-in
+ * notice keeps working for its chat; never resumed and never proof that a
+ * draft was staged.
+ */
 export interface LegacyDesktopTryItLaunch extends TryItLaunch {
   destination: 'standalone';
   location?: TryItChatLocation;
 }
 
+/** A draft-staging launch (CAN-5218). */
 export interface StagedDesktopTryItLaunch {
   version: 2;
   operation: 'stage-draft';
   contextKey?: string;
   accountId: string;
   requestId: string;
+  /** Draft insertion identity retained when sign-in moves the launch. */
   stagingId?: string;
   capability: TryItCapability;
   chatId: string;
   prompt: string;
+  /** `standalone` only for the no-worktree fallback chat. */
   destination: 'worktree' | 'standalone';
+  /** `staged` once the selections and the draft were accepted. */
   status: 'staging' | 'staged';
+  /** Set once the destination chat exists. */
   location?: TryItChatLocation;
 }
 
@@ -73,18 +95,33 @@ export type DesktopTryItLaunch =
   | StagedDesktopTryItLaunch;
 
 export interface TryItChatRequest {
+  /** Selected account/organization context captured at activation. */
   contextKey?: string;
+  /** From `useTryItAccount`; `guest` for guest and signed-out viewers. */
   accountId: string;
   capability: TryItCapability;
   prompt: string;
+  /**
+   * The installed runtime reference, when one exists. A capability without
+   * one is carried as an unresolved catalog identity so a later install or
+   * authorization resolves it in the same chat.
+   */
   runtimeSelections?: Omit<ChatTabPluginSelections, 'collectionIds'>;
+  /**
+   * A supported harness's default model, when the viewer's default cannot
+   * run the capability; see `resolveTryItRuntime`. Absent keeps the default.
+   */
   model?: ProviderModelSelection;
+  /** Which harnesses run the capability; an existing chat must be on one. */
   harnessSupport?: TryItHarnessSupport;
+  /** Rechecks the launching account after each asynchronous step. */
   isCurrent?: () => boolean;
 }
 
+/** `reopened`: the same chat still holds this capability's staged draft. */
 export type TryItStageResult = 'staged' | 'reopened' | 'joined';
 
+/** The account, worktree, or chat changed while Try it was launching. */
 export class TryItStageCancelledError extends Error {
   constructor() {
     super('Try it was cancelled because the destination changed');
@@ -106,11 +143,14 @@ export type TryItStageDestination =
 export interface TryItChatDeps {
   storage: TryItChatStorage | null;
   newId: () => string;
+  /** Current non-Cowork worktree rows, used to resolve saved launch locations. */
   getCurrentWorktreeRows?: () => readonly {
     projectId: string;
     worktree: { uuid: string; storageKey?: string };
   }[];
+  /** The current destination, from the live selection; see `chooseTryItStageTarget`. */
   resolveTarget: (request: TryItChatRequest) => Promise<TryItStageDestination>;
+  /** Creates an empty chat with `chatId`; never sends. */
   createChat: (params: {
     target: Exclude<TryItStageDestination, { kind: 'existing' }>;
     chatId: string;
@@ -118,12 +158,18 @@ export interface TryItChatDeps {
     model?: ProviderModelSelection;
     onChatCreated: (location: TryItChatLocation) => void;
   }) => Promise<TryItChatLocation>;
+  /**
+   * Opens a prior fallback chat. `missing` means its project or work entry
+   * was confirmed gone after a fresh read, never merely unloaded.
+   */
   openChat: (
     location: TryItChatLocation,
     chatId: string,
     destination?: 'worktree' | 'standalone',
   ) => Promise<'opened' | 'missing'>;
+  /** Whether the chat's composer, live or saved, holds any draft. */
   hasDraft: (chatId: string) => boolean;
+  /** Merges the selections, appends the starter once, then shows and focuses the chat. */
   stageDraft: (params: {
     stagingId: string;
     location: TryItChatLocation;
@@ -131,7 +177,9 @@ export interface TryItChatDeps {
     prompt: string;
     pluginSelections: ChatTabPluginSelections;
     isCurrent: () => boolean;
+    /** Reapply selections without changing the user's already-staged draft. */
     preserveDraft?: boolean;
+    /** The destination was resolved from a no-worktree fallback activation. */
     allowUnselected?: boolean;
   }) => Promise<void>;
   isStageAccepted?: (chatId: string, stagingId: string) => boolean;
@@ -140,6 +188,7 @@ export interface TryItChatDeps {
     chatId: string,
     request: TryItChatRequest,
   ) => boolean;
+  /** Shows and focuses an existing chat. */
   showChat: (
     location: TryItChatLocation,
     chatId: string,
@@ -150,6 +199,7 @@ export interface TryItChatDeps {
 const STORAGE_PREFIX = 'canopy:try-it-launch:';
 const LAUNCH_CHANGED_EVENT = 'canopy:try-it-launch-changed';
 
+/** Observe accepted launch writes here and in other renderer windows. */
 export function subscribeTryItChatLaunch(listener: () => void): () => void {
   if (typeof window === 'undefined') return () => {};
   const onStorage = (event: StorageEvent): void => {
@@ -279,6 +329,7 @@ function parseLaunch(
   };
 }
 
+/** Outcome of moving a guest launch to the account that signed in. */
 export type TryItRebindResult = 'rebound' | 'missing' | 'conflict' | 'failed';
 
 export function createTryItChatLauncher(deps: TryItChatDeps): {
@@ -352,11 +403,13 @@ export function createTryItChatLauncher(deps: TryItChatDeps): {
       request.contextKey ?? null,
       buildTryItCapabilityKey(request.accountId, request.capability),
     ]);
+    // A legacy record sent its example; it never licenses reuse or a send.
     const prior =
       stored?.version === 2 && stored.contextKey === request.contextKey
         ? stored
         : null;
 
+    // The current destination wins over any prior launch.
     let target = await deps.resolveTarget(request);
     guard();
     const currentRowsByLocation = new Map<
@@ -410,6 +463,7 @@ export function createTryItChatLauncher(deps: TryItChatDeps): {
       prior?.destination === 'standalone' &&
       prior.location
     ) {
+      // Reuse this context's earlier fallback chat rather than another one.
       const opened = await deps.openChat(
         prior.location,
         prior.chatId,
@@ -436,6 +490,7 @@ export function createTryItChatLauncher(deps: TryItChatDeps): {
       ) &&
       deps.hasDraft(target.chatId)
     ) {
+      // Explicit Try it selects the capability again, keeping any draft edits.
       await deps.stageDraft({
         stagingId: stagingKey,
         location: target.location,
@@ -463,9 +518,9 @@ export function createTryItChatLauncher(deps: TryItChatDeps): {
     const resume =
       prior?.status === 'staging' &&
       ((target.kind === 'standalone' && prior.destination === 'standalone') ||
-        (target.kind === 'existing' &&
+        (target.kind !== 'standalone' &&
           priorLocationMatches(target.location) &&
-          target.chatId === prior.chatId));
+          (target.kind !== 'existing' || target.chatId === prior.chatId)));
     let launch: StagedDesktopTryItLaunch = {
       version: 2,
       operation: 'stage-draft',
@@ -519,6 +574,12 @@ export function createTryItChatLauncher(deps: TryItChatDeps): {
     return 'staged';
   };
 
+  /**
+   * Moves the launch for `chatId` to the account that signed in, so that
+   * account's Try it finds the same chat. The destination is verified
+   * before the source is removed; an existing destination record is never
+   * overwritten. A conflict leaves both records and the chat untouched.
+   */
   const rebindLaunch = (input: {
     contextKey?: string;
     fromAccountId: string;
@@ -583,7 +644,9 @@ export function createTryItChatLauncher(deps: TryItChatDeps): {
         ),
       );
       notifyLaunchChanged();
-    } catch {}
+    } catch {
+      // A leftover guest record only reopens the same chat for a guest.
+    }
     return 'rebound';
   };
 
@@ -682,11 +745,14 @@ function browserStorage(): TryItChatStorage | null {
   }
 }
 
+/** Tab fields that pin a Try it chat to its supported harness's model. */
 function tabModelConfig(model: ProviderModelSelection | undefined): {
   model?: ProviderModelSelection['model'];
   thinkingLevel?: ProviderModelSelection['thinkingLevel'];
   modelExplicitlyChosen?: boolean;
 } {
+  // Explicit, so lane-aware default re-stamping cannot move the pristine
+  // tab back onto a harness the capability does not support.
   return model
     ? {
         model: model.model,
@@ -702,9 +768,9 @@ function findTab(
 ): ChatTab | undefined {
   return useChatStore
     .getState()
-    .worktreeChats[`${location.projectId}/${location.worktreeId}`]?.tabs.find(
-      (tab) => tab.id === chatId,
-    );
+    .worktreeChats[
+      `${location.projectId}/${location.worktreeId}`
+    ]?.tabs.find((tab) => tab.id === chatId);
 }
 
 async function resolveDesktopTarget(
@@ -739,6 +805,7 @@ async function resolveDesktopTarget(
     !project.worktrees.some((entry) => entry.uuid === location.worktreeId)
   )
     throw new Error('The selected worktree is no longer available');
+  // Decide only once the worktree's tabs are loaded.
   await useChatStore
     .getState()
     .loadTabsForTarget(location.projectId, location.worktreeId);
@@ -752,6 +819,7 @@ async function resolveDesktopTarget(
     state.worktreeChats[`${location.projectId}/${location.worktreeId}`];
   if (activeAtStart !== undefined && chats?.activeTabId !== activeAtStart)
     throw new TryItStageCancelledError();
+  // A failed load is not a reason to move the draft to another chat.
   if (!chats) throw new Error('The worktree chats did not load');
   const choice = chooseTryItStageTarget(
     {
@@ -771,6 +839,11 @@ async function resolveDesktopTarget(
     : { kind: 'new-tab', location };
 }
 
+/**
+ * Appends the starter to the chat's composer exactly once: the mounted
+ * editor (visible or hidden) when one acknowledges it, else the saved draft
+ * that composer loads when it mounts.
+ */
 function insertTryItStarter(
   chatId: string,
   prompt: string,
@@ -802,6 +875,7 @@ function insertTryItStarter(
   chat.saveTabDraft(chatId, next);
 }
 
+/** Focus the visible composer after navigation has mounted it. */
 async function requestComposerFocus(
   chatId: string,
   isCurrent: () => boolean,
@@ -1023,6 +1097,11 @@ const launcher = createTryItChatLauncher({
   showChat: showDesktopChat,
 });
 
+/**
+ * Stages, joins, or reopens the Try it draft for one account-scoped
+ * capability. Rejects without changing any draft when no writable chat is
+ * available; `TryItStageCancelledError` when the destination changed.
+ */
 export function startTryItChat(
   request: TryItChatRequest,
 ): Promise<TryItStageResult> {
@@ -1055,6 +1134,7 @@ export function startTryItChat(
     );
 }
 
+/** The launch record for one account-scoped capability, if any. */
 export function readTryItChatLaunch(
   accountId: string,
   capability: TryItCapability,
@@ -1070,6 +1150,7 @@ export function readTryItChatLaunch(
   }
 }
 
+/** Moves a guest launch to the account that signed in; see `rebindLaunch`. */
 export function rebindTryItChatLaunch(input: {
   fromAccountId: string;
   toAccountId: string;

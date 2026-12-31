@@ -25,9 +25,12 @@ function isUnknownArray(value: unknown): value is readonly unknown[] {
 }
 
 interface LocalSymbolIndex {
+  /** The symbol list this index was built from. */
   locals: readonly CodeGraphSymbolRecord[];
+  /** First symbol per id, as `Array.prototype.find` would return. */
   byId: Map<string, CodeGraphSymbolRecord>;
   byQualifiedName: Map<string, CodeGraphSymbolRecord[]>;
+  /** Non-file symbols by declaring owner and name. */
   byOwnerAndName: Map<string, CodeGraphSymbolRecord[]>;
 }
 
@@ -41,6 +44,7 @@ function appendToGroup(
   else group.push(symbol);
 }
 
+/** Owner ids are hashes and never contain NUL; a null owner gets its own key. */
 function ownerAndNameKey(owner: string | null, name: string): string {
   return owner === null ? `\u0000${name}` : `${owner}\u0000${name}`;
 }
@@ -57,6 +61,8 @@ export function resolveCallEdges(input: {
     string,
     readonly ResolutionDependencyObservation[]
   >();
+  // Build this adjacency once. Per-file SQL reads can choose the repo/kind
+  // index and scan every import for each file, turning resolution quadratic.
   const importsByFile = new Map<string, CodeGraphEdgeRecord[]>();
   for (const edge of store.listEdges({ repoId, kind: 'IMPORTS_FROM' })) {
     const edges = importsByFile.get(edge.sourceFileId) ?? [];
@@ -96,6 +102,9 @@ export function resolveCallEdges(input: {
   };
   const imports = (fileId: string): CodeGraphEdgeRecord[] =>
     importsByFile.get(fileId) ?? [];
+  // Per-file lookups replace linear scans of a file's symbols for every
+  // edge. Each group keeps the file's symbol order, so a lookup returns
+  // exactly what the equivalent `filter` over `symbols(fileId)` returns.
   const localIndexes = new Map<string, LocalSymbolIndex>();
   const localIndex = (
     fileId: string,
@@ -187,6 +196,8 @@ export function resolveCallEdges(input: {
     return found;
   };
   const bindingsByFile = new Map<string, ImportBinding[]>();
+  // Capture mode records the file's imports in every source scope that
+  // reads them; the derived binding list itself is the same each time.
   const bindings = (fileId: string): ImportBinding[] => {
     if (capture !== undefined) recordImports(fileId);
     let found = bindingsByFile.get(fileId);
@@ -355,6 +366,7 @@ export function resolveCallEdges(input: {
     const budget = { remaining: 256 };
     let result =
       fileId === undefined ? [] : exported(fileId, name, new Set(), budget);
+    // A truncated traversal cannot prove uniqueness.
     if (budget.remaining < 0) {
       capture?.markIncompleteForCurrent(
         'call-export-traversal-budget-exhausted',
@@ -396,14 +408,13 @@ export function resolveCallEdges(input: {
           resolutionDependencyKey.moduleSymbols(edge.sourceFileId),
           locals,
         );
+        // Capture mode records the source facts for already-bound parser-owned
+        // rows as well. Their existing resolution is not recomputed or rewritten.
         if (edge.targetSymbolId !== null) continue;
         if (edge.targetRef === null || edge.evidence.shadowed === true)
           continue;
         const eligible = (symbol: CodeGraphSymbolRecord): boolean =>
-          kind !== 'CALLS' ||
-          ['function', 'method'].includes(symbol.kind) ||
-          (edge.evidence.capture === 'reference.jsx' &&
-            symbol.kind === 'class');
+          kind !== 'CALLS' || ['function', 'method'].includes(symbol.kind);
         let targets: CodeGraphSymbolRecord[] = [];
         let resolverId = 'local-scope';
         let via: string | undefined;
@@ -426,6 +437,8 @@ export function resolveCallEdges(input: {
           edge.evidence.lexicalScope !== true &&
           edge.evidence.memberCall !== true
         ) {
+          // Legacy/custom facts without lexical evidence: walk declaration owners,
+          // never collapse all same-name symbols into a file-wide last-wins map.
           const targetRef = edge.targetRef;
           let owner =
             edge.sourceSymbolId === null

@@ -22,6 +22,16 @@ import {
   type PublicationScope,
 } from './operations';
 
+/*
+ * Sharing a tracked plan (CAN-4166, decision C1): create, get, list and
+ * update for resource kind `plan`, beside CAN-5904's delete. Spec-first: no
+ * registry composes them yet. Desktop shares a plan with one team or one
+ * organization; a legacy private copy reads as `private_link` and moves to a
+ * team or organization when shared again. The core builds a share's
+ * repository refs from the worktree, so callers never send them and no
+ * credential, query or local path can appear in one.
+ */
+
 const OpaqueIdSchema = PublicationSchema.shape.publicationId;
 const RevisionSchema = PublicationSchema.shape.revision;
 const DigestSchema = PublicationSchema.shape.sourceDigest;
@@ -44,6 +54,11 @@ export type PlanPublicationTarget = z.output<
 
 const SHARE_FIELD_MAX = 2_048;
 
+/**
+ * True for a remote URL with no userinfo, query or fragment that names a
+ * network host, or an scp-style `git@host:path` remote: what desktop's
+ * `sanitizeRemoteUrl` returns. Local paths and `file:` URLs are refused.
+ */
 function isShareableRemoteUrl(value: string): boolean {
   if (value !== value.trim() || /^(?:\/|~\/|[a-zA-Z]:|\\\\)/.test(value))
     return false;
@@ -88,6 +103,8 @@ export type PublicationRepositoryRef = z.output<
   typeof PublicationRepositoryRefSchema
 >;
 
+// `publicationId` is the hosted shared plan's id, the one
+// `core.publication.delete` takes, and `remoteId` repeats it.
 export const PlanPublicationSchema = PublicationSchema.extend({
   resource: PlanPublicationTargetSchema.extend({
     revision: RevisionSchema,
@@ -144,6 +161,9 @@ export const PublicationListResultSchema = z.strictObject({
   nextCursor: OpaqueIdSchema.nullable(),
 });
 
+// Each code has one error kind: the first three `permission_denied`, the
+// next two `failed_precondition`, then `not_found` (alike for a missing
+// publication and another person's) and `conflict`.
 export const PUBLICATION_SHARE_ERROR_CODES = {
   NO_PLAN_ACCESS: 'core.publication.noPlanAccess',
   READ_ONLY: 'core.publication.readOnly',
@@ -186,6 +206,9 @@ const publication = {
   placement: 'core-only',
 } as const;
 
+// Spec-first (CAN-4166): no registry composes these yet, so every binding
+// answers `capability_unavailable` until the sharing PR adds the desktop
+// handler. The web core serves only `core.publication.delete`.
 export const CORE_PUBLICATION_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {

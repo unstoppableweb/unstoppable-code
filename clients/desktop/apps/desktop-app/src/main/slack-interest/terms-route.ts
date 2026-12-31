@@ -1,3 +1,16 @@
+// ---------------------------------------------------------------------------
+// Electron main's client for `core.slack.interestTerms.*` (CAN-9910):
+// lists an agent's Slack interest terms, removes a listed term through
+// core-daemon's single block-list writer and profile sync, and reads the
+// current terms snapshot for Slack relevance triage.
+//
+// - Served by core-daemon on every platform (darwin, linux, win32) to the
+//   launching desktop's leased proven peer only.
+// - No in-process fallback. While the daemon can't answer, `list` answers
+//   `unreadable`, `remove` answers `refused`, and `current` answers
+//   `{ listening: false, terms: null }`.
+// ---------------------------------------------------------------------------
+
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   CanopyOperationError,
@@ -28,6 +41,7 @@ import { getDaemonOwnerSession } from '../canopy-runtime/electron-daemon-owner';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/** The daemon serves Slack interest terms and profile sync on every platform. */
 export const DAEMON_SLACK_INTEREST_TERMS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {

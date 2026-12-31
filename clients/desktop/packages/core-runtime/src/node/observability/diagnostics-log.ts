@@ -28,7 +28,20 @@ import { readString, safeJsonParse } from '../../observability/record-readers';
 import { contentFreeSessionDiagnosticLine } from '../../observability/session-diagnostic-projection';
 import { isSavedWorktreeReference } from '../w5/worktree-storage-keys';
 
+/*
+ * CAN-9905: core-daemon is the one writer of the diagnostics log,
+ * `<data>/agent-observability/diagnostics/{app-events,session-events}/<UTC day>.jsonl`.
+ * Electron main's producers still sanitize each record and send it
+ * (`core.observability.diagnostics.append`); this writer appends it as one
+ * JSONL line to the day file of its `timestamp`, in the order sent, prunes
+ * days past the audit retention, and removes a worktree's session records
+ * when the worktree's data is purged. App events carry no worktree and are
+ * never purged per worktree.
+ */
+
+/** One append request's records are written in batches of about this size. */
 const APPEND_BATCH_MAX_BYTES = 256 * 1024;
+/** How often appends also prune old day files, at most. */
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 const NEWLINE = 0x0a;
 
@@ -37,6 +50,7 @@ export interface DiagnosticsLogRecord {
   readonly record: Record<string, unknown>;
 }
 
+/** The diagnostics log directories under one data root. */
 export function diagnosticsLogDirectories(
   dataRoot: string,
 ): Readonly<Record<ObservabilityDiagnosticStream, string>> {
@@ -47,6 +61,10 @@ export function diagnosticsLogDirectories(
   };
 }
 
+/**
+ * Whether the file ends inside a line, as an append cut short by a crash
+ * leaves it. A file that is missing or cannot be checked is treated as clean.
+ */
 async function endsInsideLine(filePath: string): Promise<boolean> {
   let handle: FileHandle | undefined;
   try {
@@ -63,6 +81,7 @@ async function endsInsideLine(filePath: string): Promise<boolean> {
   }
 }
 
+/** A torn last line is ended first, so it never swallows the first new record. */
 async function appendJsonlLines(
   filePath: string,
   lines: string,
@@ -94,6 +113,7 @@ function entryMatchesWorktree(
   projectId: string,
   worktreeId: string,
 ): boolean {
+  // A record saved under the worktree's older ID is the worktree's too.
   return (
     entry.projectId === projectId &&
     entry.worktreeId !== undefined &&
@@ -115,8 +135,11 @@ function normalizeSessionDiagnosticRecord(
 }
 
 export interface DiagnosticsLog {
+  /** Appends the records in order; resolves with how many were written. */
   append(records: readonly DiagnosticsLogRecord[]): Promise<number>;
+  /** Removes both logs' day files older than `retentionDays`. */
   prune(retentionDays: number): Promise<void>;
+  /** Removes one worktree's session records; resolves with the files changed. */
   purgeWorktree(projectId: string, worktreeId: string): Promise<number>;
 }
 
@@ -130,6 +153,7 @@ export function createDiagnosticsLog(options: {
     ((message: string, detail: string): void => {
       process.stderr.write(`${message}\n${detail}\n`);
     });
+  // Appends, prunes and purges run one at a time, in the order requested.
   let tail: Promise<unknown> = Promise.resolve();
   const serialized = <T>(run: () => Promise<T>): Promise<T> => {
     const next = tail.then(run, run);
@@ -144,6 +168,7 @@ export function createDiagnosticsLog(options: {
   async function append(
     records: readonly DiagnosticsLogRecord[],
   ): Promise<number> {
+    // Lines grouped by day file, each file's lines in the order sent.
     const byFile = new Map<string, string[]>();
     for (const { stream, record } of records) {
       const serializedRecord = JSON.stringify(record);
@@ -169,6 +194,7 @@ export function createDiagnosticsLog(options: {
           batch = [];
           batchBytes = 0;
         }
+        // A single oversized record gets its own append.
         batch.push(line);
         batchBytes += bytes;
       }
@@ -257,6 +283,7 @@ export function createDiagnosticsLog(options: {
         }
 
         if (!entryMatchesWorktree(entry, projectId, worktreeId)) {
+          // A carried-forward workflow record is written content-free.
           keptLines.push(contentFreeSessionDiagnosticLine(trimmed, parsed));
           continue;
         }
@@ -299,8 +326,15 @@ function writeFailed(error: unknown): CanopyOperationError {
   });
 }
 
+/**
+ * `core.observability.diagnostics.append` and `.worktree.purge` over one
+ * data root's diagnostics log. An append also prunes old day files, at most
+ * hourly or whenever the retention read from the host changed; an empty
+ * append prunes now.
+ */
 export function createCoreObservabilityDiagnosticsModule(options: {
   readonly log: DiagnosticsLog;
+  /** The audit retention in days, read fresh from the host's preferences. */
   readonly readRetentionDays: () => Promise<number>;
   readonly now?: () => number;
 }): RuntimeModule {

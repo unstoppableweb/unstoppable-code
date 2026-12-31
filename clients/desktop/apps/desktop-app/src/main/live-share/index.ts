@@ -1,25 +1,20 @@
-import { app, BrowserWindow } from 'electron';
+import { app, type BrowserWindow } from 'electron';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { LiveShareHostScope } from '@canopy/protocol/canopy-core';
-import type {
-  LiveShareOwnerPerson,
-  LiveShareViewerEvent,
-} from '@canopy/protocol/live-share';
+import type { LiveShareViewerEvent } from '@canopy/protocol/live-share';
 import type { LiveShareHelloPerson } from '@canopy/protocol/remote-control';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
-import { CanopyClientError } from '@canopy/core-client';
 import { CanopyCloudClientError } from '../canopy-cloud/client';
 import { getFeatureFlagService } from '../feature-flags';
 import { showOsNotification } from '../ipc/os-notifications';
 import {
-  getCanopyCloudCredentials,
   peekCanopyCloudAccount,
   peekCanopyCloudAccountId,
   subscribeCanopyCloudAccountChanges,
 } from '../lib/canopy-cloud-account-store';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import { sendToAllWindows, sendToWindow } from '../lib/window-send';
+import { sendToAllWindows } from '../lib/window-send';
 import {
   fetchLiveShareRelayToken,
   getRemoteControlRuntime,
@@ -28,22 +23,12 @@ import { RelayClient } from '../remote-control/transport/relay-client';
 import { setLiveShareEntryRemovalHandler } from './entry-removal';
 import { LiveShareHosting } from './hosting';
 import { LiveShareOwnerService } from './owner-service';
-import {
-  LIVE_SHARE_OWNER_ACTIVITY_READER,
-  LiveShareOwnerActivity,
-} from './owner-activity';
-import {
-  LiveSharePresenceNotices,
-  sendPresenceNoticeToOneWindow,
-} from './presence-notices';
-import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import type { LiveShareOwnerLayoutOptions } from './owner-layout';
 import {
   LiveShareViewerService,
   type LiveShareViewerServiceOptions,
 } from './viewer-service';
 import { LIVE_SHARE_WEB_CORE } from './web-core-calls';
-import { subscribeSharedWithMeSignals } from './shared-with-me-signals';
 import { LiveShareMediaSource, setLiveShareMediaSource } from './media-source';
 import {
   LiveShareFollowedBrowsers,
@@ -52,13 +37,18 @@ import {
   type FollowedProxy,
 } from './followed-browser';
 import { getBrowserService } from '../browser/browser-service-registry';
-import {
-  readProjectIndexSnapshot,
-  readProjectWorktree,
-} from '../project-discovery/sources';
+import { readProjectWorktree } from '../project-discovery/sources';
 import { resolveWorktreeRepoPath } from '../lib/worktree-repo-path';
 import { realpath } from 'node:fs/promises';
 
+/*
+ * Live share on this desktop (CAN-10120): the host side Remote Control's
+ * relay carries, the owner's Share dialog and the viewer's "Shared with
+ * you". Nothing runs at startup beyond a deferred list read, so launch cost
+ * is unchanged for people who don't use it.
+ */
+
+/** Startup work waits this long, off the launch path. */
 const STARTUP_DELAY_MS = 8_000;
 
 function flagEnabled(): boolean {
@@ -78,15 +68,23 @@ function signedIn(): boolean {
   );
 }
 
+/**
+ * A shared worktree's own name ("tarsier") for the viewer's "Shared with
+ * you" row (CAN-10561). A Cowork work entry has none beside its title.
+ */
 async function liveShareEntryName(
   scope: LiveShareHostScope,
 ): Promise<string | undefined> {
-  if (scope.kind === 'coworkEntry')
-    return (await readProjectIndexSnapshot(scope.projectId)).entry?.name;
+  if (scope.kind !== 'worktree') return undefined;
   const worktree = await readProjectWorktree(scope.projectId, scope.entryId);
   return worktree?.displayName || undefined;
 }
 
+/**
+ * The folder a shared worktree's scripts run in, for the dev-server tunnel
+ * (CAN-10565). A Cowork work entry has none: its dev servers aren't
+ * followed in v1.
+ */
 async function liveShareEntryRoots(
   scope: LiveShareHostScope,
 ): Promise<readonly string[]> {
@@ -101,10 +99,12 @@ async function liveShareEntryRoots(
   ];
 }
 
+/** The signed-in account's id, or null while signed out. */
 function ownerAccountId(): string | null {
   return signedIn() ? (peekCanopyCloudAccountId() ?? null) : null;
 }
 
+/** Bounded diagnostics only: never emails, titles or ids. */
 function log(message: string, details?: unknown): void {
   logMainProcessWarn(`[live-share] ${message}`, details);
 }
@@ -116,12 +116,12 @@ export interface LiveShare {
 }
 
 let instance: LiveShare | null = null;
-let stopInstance: (() => void) | null = null;
 
 export function getLiveShare(): LiveShare | null {
   return instance;
 }
 
+/** What the owner's layout publish needs (CAN-10565). */
 export function liveShareOwnerLayoutOptions(
   liveShare: LiveShare,
 ): LiveShareOwnerLayoutOptions {
@@ -133,13 +133,12 @@ export function liveShareOwnerLayoutOptions(
   };
 }
 
+/** Composes live share; call before Remote Control so its relay can carry it. */
 export function initializeLiveShare(options: {
   getMainWindow: () => BrowserWindow | null;
 }): LiveShare {
   if (instance) return instance;
   let owner: LiveShareOwnerService | null = null;
-  let notices: LiveSharePresenceNotices | null = null;
-  let activity: LiveShareOwnerActivity | null = null;
   const hosting = new LiveShareHosting({
     flagEnabled,
     ownerAccountId,
@@ -149,18 +148,14 @@ export function initializeLiveShare(options: {
     onPresenceChange: (): void => {
       const event: LiveShareViewerEvent = { type: 'ownerPresenceChanged' };
       sendToAllWindows(IPC_CHANNELS.liveShareEvent, event);
-      notices?.changed();
     },
+    // Web deletes ended shares still owe are retried with each refresh.
     onRefreshed: (): void => {
       if (owner && signedIn()) void owner.retryEndedSharesAfterRefresh();
-      activity?.sync();
-      notices?.changed();
-    },
-    onViewerSeen: (): void => {
-      if (owner) void owner.sweepSoon();
     },
     entryName: liveShareEntryName,
     entryRoots: liveShareEntryRoots,
+    // Who the share's people are, from the owner's last read of the web.
     people: (scope): Promise<readonly LiveShareHelloPerson[]> =>
       owner?.people(scope) ?? Promise.resolve([]),
     log,
@@ -177,53 +172,8 @@ export function initializeLiveShare(options: {
     },
     log,
   });
-  const ownerForNotices = owner;
-  notices = new LiveSharePresenceNotices({
-    shares: (): ReturnType<LiveShareHosting['hostedShares']> =>
-      hosting.hostedShares(),
-    viewingNow: (shareId): readonly string[] => hosting.viewingNow(shareId),
-    people: async (share): Promise<readonly LiveShareOwnerPerson[]> => {
-      const result = await ownerForNotices.viewing(share);
-      return result.ok ? result.state.people : [];
-    },
-    emit: (notice): void =>
-      sendPresenceNoticeToOneWindow(
-        options.getMainWindow(),
-        BrowserWindow.getFocusedWindow(),
-        (window) => sendToWindow(window, IPC_CHANNELS.liveShareEvent, notice),
-      ),
-    log,
-  });
-  activity = new LiveShareOwnerActivity({
-    shares: (): ReturnType<LiveShareHosting['hostedShares']> =>
-      hosting.hostedShares(),
-    watch: async (entry, onItem, onEnd): Promise<() => void> => {
-      let closed = false;
-      const handle = await getDesktopCanopyRuntime().openStream(
-        'core.chat.events',
-        { scope: { projectId: entry.projectId, worktreeId: entry.entryId } },
-        {
-          caller: LIVE_SHARE_OWNER_ACTIVITY_READER,
-          onFrame: (frame) => {
-            if (closed) return;
-            if (frame.kind === 'item') onItem(frame.item);
-            else onEnd();
-          },
-        },
-      );
-      return (): void => {
-        closed = true;
-        handle.close();
-      };
-    },
-    touch: (shareId): Promise<boolean> =>
-      LIVE_SHARE_WEB_CORE.touchShare(shareId),
-    unsupported: (error): boolean =>
-      error instanceof CanopyClientError &&
-      error.payload.kind === 'capability_unavailable',
-    log,
-  });
   let followed: LiveShareFollowedBrowsers | null = null;
+  // The view's PDFs, Office files and videos, read in ranges (CAN-10565).
   const media = new LiveShareMediaSource({
     readRange: (
       grantId,
@@ -248,25 +198,18 @@ export function initializeLiveShare(options: {
     createRelay: (relayOptions): RelayClient => new RelayClient(relayOptions),
     emit: (event): void => sendToAllWindows(IPC_CHANNELS.liveShareEvent, event),
     notify: (share): void => {
+      // D9: a banner for each new share; the name is the owner's display
+      // name as the web core returns it.
       showOsNotification(
         {
           id: `live-share:${share.grantId}`,
-          title: `${share.owner.name} invited you to collaborate live`,
+          title: `${share.owner.name} shared ${share.kind === 'worktree' ? 'a worktree' : 'a Cowork entry'} with you`,
           body: share.title,
         },
         options.getMainWindow,
       );
     },
     signedIn,
-    signals: (onSignal): (() => void) =>
-      subscribeSharedWithMeSignals({
-        credentials: getCanopyCloudCredentials,
-        onSignal: (): void => {
-          onSignal();
-          void owner?.syncAudiences();
-        },
-        log,
-      }),
     log,
     onTunnelsChange: (grantId): void => followed?.tunnelsChanged(grantId),
     onViewClosed: (grantId): void => {
@@ -275,6 +218,8 @@ export function initializeLiveShare(options: {
     },
     media,
   });
+  // The owner's browser page, followed in a cookie-free partition of the
+  // view's own (CAN-10565).
   followed = new LiveShareFollowedBrowsers({
     tunnels: (grantId): ReturnType<LiveShareViewerService['tunnels']> =>
       viewer.tunnels(grantId),
@@ -304,6 +249,7 @@ export function initializeLiveShare(options: {
         name: partition.name,
         close: async (): Promise<void> => {
           await partition.close();
+          // Nothing a followed page set outlives its view.
           await partition.session.clearStorageData();
           await partition.session.clearCache();
         },
@@ -320,56 +266,29 @@ export function initializeLiveShare(options: {
     void ownerService.endEntry(params);
   });
 
-  let enabled = flagEnabled();
-  const stopFlagListener = getFeatureFlagService().onSnapshotChanged(() => {
-    hosting.flagChanged();
-    const next = flagEnabled();
-    if (next !== enabled) activity?.retryUnsupported();
-    enabled = next;
-    activity?.sync();
-    notices?.changed();
-  });
+  getFeatureFlagService().onSnapshotChanged(() => hosting.flagChanged());
+  // Only a different account (or signing out) resets the viewer; profile
+  // updates of the same account leave open views alone.
   let account = ownerAccountId();
-  const stopAccountListener = subscribeCanopyCloudAccountChanges(() => {
+  subscribeCanopyCloudAccountChanges(() => {
     const next = ownerAccountId();
     if (next === account) return;
     account = next;
     viewer.stop();
     if (signedIn()) viewer.start();
     void hosting.refresh();
-    activity?.retryUnsupported();
-    activity?.sync();
-    notices?.changed();
   });
-  const onWindowFocus = (): void => {
+  app.on('browser-window-focus', () => {
     if (signedIn()) viewer.refreshOnFocus();
-  };
-  app.on('browser-window-focus', onWindowFocus);
+  });
   const startup = setTimeout(() => {
-    if (flagEnabled())
-      void hosting.refresh().then(() => {
-        if (signedIn()) void ownerService.syncAudiences();
-      });
+    if (flagEnabled()) void hosting.refresh();
     if (signedIn()) {
       viewer.start();
+      // Ending a share is never gated on the flag.
       void ownerService.retryEndedShares();
     }
   }, STARTUP_DELAY_MS);
   startup.unref?.();
-  const ownedActivity = activity;
-  const ownedNotices = notices;
-  stopInstance = (): void => {
-    clearTimeout(startup);
-    stopFlagListener();
-    stopAccountListener();
-    app.off('browser-window-focus', onWindowFocus);
-    ownedActivity.stop();
-    ownedNotices.stop();
-  };
   return instance;
-}
-
-export function stopLiveShare(): void {
-  stopInstance?.();
-  stopInstance = null;
 }

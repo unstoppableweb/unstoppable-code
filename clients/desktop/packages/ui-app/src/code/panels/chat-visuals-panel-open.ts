@@ -14,6 +14,12 @@ import {
 export const CHAT_VISUALS_PANEL_KIND = 'chat-visuals' satisfies PanelKind;
 export const CHAT_VISUALS_PANEL_TITLE = 'Chat visuals';
 
+/**
+ * Points the worktree's open Chat visuals panel at `chatId`. There is one
+ * such panel per layout family, so expanding a visual from another chat
+ * rebinds it instead of opening a second one. Returns where the panel is, or
+ * null when none is open or it could not be rebound.
+ */
 export function rebindChatVisualsPanel(
   worktreeKey: string,
   chatId: string,
@@ -37,6 +43,11 @@ export function rebindChatVisualsPanel(
     : null;
 }
 
+/**
+ * Brings the panel at `location` into view: leaves a maximize held by another
+ * group, which would keep this one hidden, expands its group, selects the tab,
+ * and makes its group the active one.
+ */
 function revealChatVisualsPanel(location: PanelInstanceLocation): void {
   const store = usePanelLayoutStore.getState();
   const maximizedGroupId =
@@ -49,11 +60,23 @@ function revealChatVisualsPanel(location: PanelInstanceLocation): void {
 }
 
 export interface OpenChatVisualsPanelRequest {
+  /** The layout family the chat lives in. */
   readonly worktreeKey: string;
+  /** The chat's panel binding, `instance.chatTabId` of its `chat` tab. */
   readonly chatTabId: string;
+  /** Stored on the panel as `instance.chatId`; the host resolves it. */
   readonly chatId: string;
 }
 
+/**
+ * Shows the worktree's Chat visuals panel for one chat: an open panel is
+ * rebound and selected where it is; otherwise a tab is added beside the chat,
+ * in the side group that content opened from chat shares, or in a new group
+ * to the chat's right.
+ *
+ * Returns false when the chat has no panel in the layout, so there is nothing
+ * to open beside, or when the tab could not be added.
+ */
 export function openChatVisualsPanel({
   worktreeKey,
   chatTabId,

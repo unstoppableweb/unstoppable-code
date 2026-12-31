@@ -31,8 +31,23 @@ import type {
 } from '../worktree-list-repository';
 import { WORKSPACE_MANIFEST_KEYS } from './manifest-keys';
 
+/*
+ * The organization project setup's bound workspace creates (CAN-9907 L0 D1),
+ * decided by core-daemon. Electron main decided these in
+ * `findOrCreateSingleRepoWorkspaceForRepo` (an adopted or cloned single
+ * repository, CAN-2954) and `registerBoundMultiRepoWorkspace` (a cloned
+ * multi-repo root, CAN-3532) and published them through its sidebar writer.
+ * Here one daemon queue serializes them, the explicit id is reserved in the
+ * shared commit log (so main's own allocation skips it), and the index entry,
+ * manifest and empty worktree list commit in one W5 decision. The checkout is
+ * the setup's own: nothing is cloned and no `canopy.json` is written. A
+ * re-claim of the same organization, project and instance finds the
+ * workspace it created and only moves the fence forward.
+ */
+
 type BoundOwner = CoreWorkspaceBoundCreateResult['owner'];
 
+/** The refusal a bound create raises before anything is written. */
 export class W5BoundCreateRefusedError extends Error {
   constructor(
     readonly reason: 'identity-in-use' | 'invalid-request',
@@ -55,11 +70,18 @@ function invalid(message: string): never {
   throw new W5BoundCreateRefusedError('invalid-request', message);
 }
 
+/**
+ * A clone's `repos/<id>` segment, in the protocol schema's charset. Setup
+ * names keep `_` (multiRepoSetupRelativePath), which `validateId` refuses;
+ * the leading alphanumeric still rules out an empty, `.` or `..` segment.
+ */
 const REPOSITORY_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 
 export interface W5BoundCreateDeps {
+  /** `<data>/workspaces`. */
   readonly root: string;
   readonly pathFlavor: 'posix' | 'win32';
+  /** The host OS, for a first manifest's worktree checkout root. */
   readonly platform: string | null;
   readonly withCommit: <T>(
     options: W5CommitOptions,
@@ -86,6 +108,7 @@ export interface W5BoundCreateDeps {
     }): Promise<void>;
     releaseReservation(reservationId: string): Promise<void>;
   };
+  /** One capture of a workspace's records, or undefined where the host has none. */
   readonly capture?: (
     request: W5CaptureRequest,
   ) => Promise<{ capture: W5CaptureResult } | undefined>;
@@ -103,13 +126,16 @@ export interface W5BoundCreateDeps {
     readonly manifests?: readonly string[];
     readonly lists?: readonly string[];
   }) => W5RepositoryLock[];
+  /** The checkout's real common Git directory: its repository identity. */
   readonly commonDir: (
     repoPath: string,
     signal: AbortSignal,
   ) => Promise<string>;
+  /** Whether anything is at `path` (an unprovable absence counts as present). */
   readonly entryPresent: (path: string) => Promise<boolean>;
 }
 
+/** An indexed workspace whose manifest could be read. */
 interface IndexedWorkspace {
   readonly id: string;
   readonly type: 'single-repo' | 'multi-repo' | 'cowork';
@@ -150,12 +176,14 @@ function sameClaim(left: BoundOwner | undefined, right: BoundOwner): boolean {
   );
 }
 
+/** The manifest URL a setup records for a cloned repository. */
 function manifestUrlFor(
   repository: CoreWorkspaceBoundRepository['repository'],
 ): string {
   return `https://${repository.host}/${repository.owner}/${repository.name}.git`;
 }
 
+/** The known keys in the order the desktop writes them, then every other key. */
 function orderManifestKeys(
   raw: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> {
@@ -187,6 +215,7 @@ export function createW5BoundCreateCommands(
 ): W5BoundCreateCommands {
   const path = deps.pathFlavor === 'win32' ? win32 : posix;
   const workspaceDir = (id: string): string => path.join(deps.root, id);
+  // One create at a time on this daemon, as main's creation lock did.
   let queue: Promise<unknown> = Promise.resolve();
   function serialize<T>(work: () => Promise<T>): Promise<T> {
     const next = queue.then(work, work);
@@ -212,6 +241,10 @@ export function createW5BoundCreateCommands(
     return { ids: new Set(read.entries.map(({ id }) => id)), workspaces };
   }
 
+  /**
+   * A re-claim of the same instance: the fence only moves forward, decided
+   * on the read in the manifest write queue. Resolves the binding held.
+   */
   async function refreshFence(
     workspaceId: string,
     owner: BoundOwner,
@@ -247,6 +280,11 @@ export function createW5BoundCreateCommands(
     );
   }
 
+  /**
+   * A directory with no index entry may only be reused by the setup that
+   * owns it, written down in its manifest: same claim, and a fence that is
+   * not ahead of the caller's.
+   */
   async function admitOrphan(
     id: string,
     owner: BoundOwner,
@@ -292,6 +330,7 @@ export function createW5BoundCreateCommands(
     return expected;
   }
 
+  /** The index entry, manifest and empty worktree list, in one decision. */
   async function publish(
     id: string,
     name: string,
@@ -351,6 +390,8 @@ export function createW5BoundCreateCommands(
           await deps.manifests.serialize(id, async () => {
             const previous = await deps.manifests.read(id);
             if (previous.authority === 'unreadable') inUse();
+            // An adopted orphan keeps its unknown fields; binding sets the
+            // whole ownership, transfer included.
             const base: Record<string, unknown> =
               previous.authority === 'ok' ? { ...previous.document } : {};
             delete base.ownershipTransfer;
@@ -374,6 +415,8 @@ export function createW5BoundCreateCommands(
         },
       );
     } catch (error) {
+      // Nothing was decided: the identity is free again. A decision whose
+      // outcome is unknown keeps its reservation for launch recovery.
       if (!decided)
         await deps.reservations
           .releaseReservation(reservationId)
@@ -401,6 +444,8 @@ export function createW5BoundCreateCommands(
         .commonDir(workspace.repoPath, signal)
         .catch((): null => null);
       if (other !== identity) continue;
+      // Same organization, project and instance under the claimed id: only
+      // the fence moved, which is what a re-claim after a lapsed lease does.
       if (
         !sameClaim(workspace.owner, owner) ||
         workspace.id !== params.localWorkspaceId
@@ -512,6 +557,7 @@ export function createW5BoundCreateCommands(
   };
 }
 
+/** A refusal as its wire error; anything else is a typed storage failure. */
 export function toBoundCreateWireError(error: unknown): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   if (error instanceof W5BoundCreateRefusedError)

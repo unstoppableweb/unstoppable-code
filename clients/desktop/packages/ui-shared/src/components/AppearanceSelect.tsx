@@ -10,6 +10,10 @@ export interface AppearanceOption<Value extends string> {
   readonly testId?: string;
 }
 
+/**
+ * Compact appearance dropdown; the host supplies theme previews and
+ * persistence. It is the shared Settings dropdown with an accessible name.
+ */
 export function AppearanceSelect<Value extends string>({
   label,
   value,

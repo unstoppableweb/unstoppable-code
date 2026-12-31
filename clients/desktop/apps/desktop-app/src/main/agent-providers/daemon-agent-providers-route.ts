@@ -22,6 +22,12 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { resolveReadRoutePlatform } from '../canopy-runtime/daemon-read-route-guard';
 
+/*
+ * Core-daemon route for native worker-plane provider platform support
+ * (`worker.agent.provider.platform.get`, CAN-9909) on darwin, linux, and
+ * win32. Requires the launching desktop's proven peer (`worker.agent.read`).
+ */
+
 export const DAEMON_AGENT_PROVIDERS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -62,6 +68,12 @@ async function queryPlatform(
   }
 }
 
+/**
+ * Main reads on its own session for every caller it answers (the read needs
+ * no peer grant). An outage refuses every caller typed, with no in-process
+ * read (CAN-9913 L7 S5); only a daemon that does not serve the read stays in
+ * process.
+ */
 export async function getProviderPlatformInDaemon(
   params: WorkerAgentProviderPlatformGetParams,
   inProcess: () => Promise<WorkerAgentProviderPlatformGetResult>,

@@ -38,219 +38,288 @@ beforeEach(async () => {
 afterEach(() => fs.rm(dir, { recursive: true, force: true }));
 
 const BASE = { kind: 'file', mode: 'owner-only', action: 'verify' } as const;
-const check = (
+let reads: string[] = [];
+async function check(
   request: Partial<Runtime.PlatformPermissionRequest>,
-  read: string | (() => unknown) = receipt(),
-): Promise<Runtime.PlatformPermissionResult> =>
-  createSecureFileServices('win32', {
-    readWindowsAcl: async () => {
-      if (typeof read === 'string') return read;
-      await read();
-      return receipt({ directory: request.kind === 'directory' });
+  output: string | Error = receipt(),
+): Promise<Runtime.PlatformPermissionResult> {
+  reads = [];
+  const secure = createSecureFileServices('win32', {
+    readWindowsAcl: (requested) => {
+      reads.push(requested);
+      return typeof output === 'string'
+        ? Promise.resolve(output)
+        : Promise.reject(output);
     },
-  }).permissions({ ...BASE, path: target, ...request });
-const unread = (): never => {
-  throw new Error('must not be read');
-};
+  });
+  expect(reads).toEqual([]);
+  return secure.permissions({ ...BASE, path: target, ...request });
+}
 
-const OTHER = 'S-1-5-21-1-2-3-1002';
-const EVERYONE = 'S-1-1-0';
-const USERS = 'S-1-5-11';
-const ADMINISTRATORS = 'S-1-5-32-544';
-const privileged = allow(USER, 'S-1-5-18', ADMINISTRATORS);
-const denyAll = { type: 1, sid: EVERYONE };
-const conditional = { type: 9, sid: USER };
-type Verdict = Runtime.PlatformPermissionCause | 'private' | string[];
-const verdict = (result: Runtime.PlatformPermissionResult): unknown =>
-  result.state === 'private'
-    ? (result.accepted?.trustees ?? 'private')
-    : result.cause;
+const ace = (type: number, sid: string | null): string =>
+  receipt({ aces: [{ type, sid }] });
+const privileged = [...allow(USER, 'S-1-5-18', 'S-1-5-32-544')];
+const denyAll = { type: 1, sid: 'S-1-1-0' };
+const timeout = Object.assign(new Error('timed out'), { killed: true });
+const cases: ReadonlyArray<[string, string | Error, string]> = [
+  ['current-user owner and DACL', receipt(), 'private'],
+  ['privileged, deny', receipt({ aces: [...privileged, denyAll] }), 'private'],
+  ['an empty DACL', receipt({ aces: [] }), 'private'],
+  ['another owner', receipt({ owner: 'S-1-5-32-544' }), 'insecure'],
+  ['a broad group', receipt({ aces: allow(USER, 'S-1-5-11') }), 'insecure'],
+  ['another user', receipt({ aces: allow('S-1-5-21-1-2-3-1002') }), 'insecure'],
+  ['a null DACL', receipt({ dacl: false, aces: [] }), 'insecure'],
+  ['a reparse point', receipt({ reparse: true }), 'insecure'],
+  ['a directory', receipt({ directory: true }), 'insecure'],
+  ['a conditional ACE', ace(9, USER), 'unverifiable'],
+  ['an ACE without a SID', ace(0, null), 'unverifiable'],
+  ['a missing identity', receipt({ user: null }), 'unverifiable'],
+  ['malformed output', '{"user":', 'unverifiable'],
+  ['an unexpected shape', '[]', 'unverifiable'],
+  ['a timed-out reader', timeout, 'unverifiable'],
+];
 
-describe('who else can open a private file on Windows', () => {
-  it.each<[string, string, Verdict, Verdict?]>([
-    ['only its owner', receipt(), 'private'],
-    [
-      'the system, with everyone denied',
-      receipt({ aces: [...privileged, denyAll] }),
-      'private',
-    ],
-    ['nobody', receipt({ aces: [] }), 'private'],
-    [
-      'signed-in users',
-      receipt({ aces: allow(USER, USERS) }),
-      'foreign_trustee',
-      [USERS],
-    ],
-    [
-      'other accounts, some twice',
-      receipt({ aces: [...allow(OTHER, USER, EVERYONE, OTHER), denyAll] }),
-      'foreign_trustee',
-      [OTHER, EVERYONE],
-    ],
-    [
-      'the account that owns it',
-      receipt({ owner: OTHER, aces: allow(OTHER) }),
-      'foreign_owner',
-    ],
-    ['the system owns it', receipt({ owner: 'S-1-5-18' }), 'foreign_owner'],
-    [
-      'Administrators own it, as an elevated run leaves it',
-      receipt({ owner: ADMINISTRATORS, aces: [...privileged, denyAll] }),
-      'elevated_default_owner',
-    ],
-    [
-      'Administrators own it and anyone may open it',
-      receipt({ owner: ADMINISTRATORS, dacl: false, aces: [] }),
-      'foreign_owner',
-    ],
-    [
-      'Administrators own it and share it',
-      receipt({ owner: ADMINISTRATORS, aces: allow(USER, OTHER) }),
-      'foreign_owner',
-    ],
-    ['everyone', receipt({ dacl: false, aces: [] }), 'null_dacl'],
-    [
-      'it leads elsewhere',
-      receipt({ reparse: true, aces: allow(OTHER) }),
-      'reparse_point',
-    ],
-    ['it is a folder', receipt({ directory: true }), 'wrong_kind'],
-    ['a conditional rule', receipt({ aces: [conditional] }), 'unverifiable'],
-    [
-      'a conditional rule after another account',
-      receipt({ aces: [...allow(OTHER), conditional] }),
-      'foreign_trustee',
-      'unverifiable',
-    ],
-    [
-      'a rule for nobody',
-      receipt({ aces: [{ type: 0, sid: null }] }),
-      'unverifiable',
-    ],
-    ['an unknown user', receipt({ user: null }), 'unverifiable'],
-    ['an answer cut short', '{"user":', 'unverifiable'],
-    ['an answer of the wrong kind', '[]', 'unverifiable'],
-  ])(
-    '%s: judged the same by every check, and shared only on request',
-    async (_name, text, strict, sharing = strict) => {
-      expect(verdict(await check({}, text))).toEqual(strict);
-      expect(verdict(await check({ foreignTrustees: 'refuse' }, text))).toEqual(
-        strict,
-      );
-      expect(verdict(await check({ foreignTrustees: 'accept' }, text))).toEqual(
-        sharing,
-      );
-      expect(verdict(evaluateWindowsAcl(text, 'file'))).toEqual(strict);
-      expect(verdict(evaluateWindowsAcl(text, 'file', 'accept'))).toEqual(
-        sharing,
-      );
-    },
-  );
+describe('secure files: Windows ACL receipts', () => {
+  it.each(cases)('classifies %s', async (_name, output, expected) => {
+    expect((await check({}, output)).state).toBe(expected);
+    expect(reads).toEqual([target]);
+  });
 
-  it('names the account, and never changes permissions itself', async () => {
+  it('refuses links and wrong kinds before reading the ACL', async () => {
+    expect((await check({ kind: 'directory' })).state).toBe('insecure');
+    await fs.link(target, path.join(dir, 'second'));
+    expect((await check({})).state).toBe('insecure');
+    expect(reads).toEqual([]);
+  });
+
+  it('ignores POSIX mode bits and never repairs on restrict', async () => {
     const before = (await fs.stat(target)).mode;
-    const shared = receipt({ aces: allow(USER, OTHER) });
-    const refusal = {
-      state: 'insecure',
-      reason: `ACL grants access to ${OTHER}`,
-      cause: 'foreign_trustee',
-    };
-    expect(await check({}, shared)).toEqual(refusal);
-    expect(await check({ action: 'restrict' }, shared)).toEqual({
-      ...refusal,
-      reason: `${refusal.reason}; Windows ACLs are not repaired`,
-    });
-    expect(await check({ action: 'restrict' })).toEqual({ state: 'private' });
+    const restrict = { action: 'restrict' } as const;
+    expect(await check(restrict)).toEqual({ state: 'private' });
+    const broad = receipt({ aces: allow(USER, 'S-1-1-0') });
+    const result = JSON.stringify(await check(restrict, broad));
+    expect(result).toMatch(/"insecure".*not repaired/);
     expect((await fs.stat(target)).mode).toBe(before);
   });
 
-  it('refuses a folder or second name for the file without reading further', async () => {
-    expect(verdict(await check({ kind: 'directory' }, unread))).toBe(
-      'wrong_kind',
-    );
-    await fs.link(target, path.join(dir, 'second'));
-    for (const foreignTrustees of ['refuse', 'accept'] as const)
-      expect(verdict(await check({ foreignTrustees }, unread))).toBe(
-        'hard_link',
-      );
-  });
+  it.each(['verify', 'restrict'] as const)(
+    'rejects a new hard link during %s ACL reading',
+    async (action) => {
+      const secure = createSecureFileServices('win32', {
+        readWindowsAcl: async () => {
+          await fs.link(target, path.join(dir, 'second'));
+          return receipt();
+        },
+      });
+      const result = await secure.permissions({
+        ...BASE,
+        path: target,
+        action,
+      });
+      expect(result.state).toBe('insecure');
+      expect((await fs.stat(target)).nlink).toBe(2);
+    },
+  );
 
-  const replace = async (): Promise<void> => {
-    await fs.rename(target, path.join(dir, 'original'));
-    await fs.writeFile(target, 'replacement');
-  };
-  const replaceFolder = async (): Promise<void> => {
-    await fs.rename(target, path.join(dir, 'original'));
-    await fs.mkdir(target);
-  };
-  it.each<[string, () => unknown, Verdict, 'file' | 'directory']>([
-    [
-      'gains a second name',
-      (): Promise<void> => fs.link(target, path.join(dir, 'second')),
-      'hard_link',
-      'file',
-    ],
-    ['is replaced', replace, 'path_changed', 'file'],
-    ['is a folder and is replaced', replaceFolder, 'path_changed', 'directory'],
-    [
-      'disappears',
-      (): Promise<void> => fs.unlink(target),
-      'unverifiable',
-      'file',
-    ],
-    [
-      'takes too long',
-      (): Promise<never> => Promise.reject(new Error('timed out')),
-      'unverifiable',
-      'file',
-    ],
-  ])(
-    'is not private when it %s during the check',
-    async (_case, change, cause, kind) => {
+  it.each(['file', 'directory'] as const)(
+    'rejects a replaced %s during ACL reading',
+    async (kind) => {
       if (kind === 'directory') {
         await fs.unlink(target);
         await fs.mkdir(target);
       }
-      expect(verdict(await check({ kind }, change))).toBe(cause);
+      const secure = createSecureFileServices('win32', {
+        readWindowsAcl: async () => {
+          await fs.rename(target, path.join(dir, 'original'));
+          if (kind === 'directory') await fs.mkdir(target);
+          else await fs.writeFile(target, 'replacement');
+          return receipt({ directory: kind === 'directory' });
+        },
+      });
+      const result = await secure.permissions({ ...BASE, path: target, kind });
+      // Hosts retry this POSIX reason: atomic descriptor publication can
+      // replace core.json during a launcher's probe.
+      expect(result).toEqual({
+        state: 'unverifiable',
+        reason: 'path changed during permission check',
+        cause: 'path_changed',
+      });
     },
   );
+
+  it('fails closed if the path disappears during ACL reading', async () => {
+    const secure = createSecureFileServices('win32', {
+      readWindowsAcl: async () => {
+        await fs.unlink(target);
+        return receipt();
+      },
+    });
+    expect((await secure.permissions({ ...BASE, path: target })).state).toBe(
+      'unverifiable',
+    );
+  });
 });
 
-it('runs the check with system modules only and no trace in the user profile', () => {
-  const profile = 'C:\\temp\\acl-profile';
-  for (const inherited of [
-    {},
-    Object.fromEntries(
-      [
-        'PSModulePath',
-        'PSModuleAnalysisCachePath',
-        'USERPROFILE',
-        'HOME',
-        'APPDATA',
-        'LOCALAPPDATA',
-      ].flatMap((name) => [
-        [name, 'C:\\untrusted'],
-        [name.toLowerCase(), 'C:\\untrusted'],
-      ]),
-    ),
-  ])
-    expect(
-      windowsAclEnvironment(
-        { ...inherited, Path: 'C:\\Windows\\System32' },
-        'C:\\Windows',
-        "it's $(x)",
-        profile,
-      ),
-    ).toEqual({
-      PSModulePath: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules',
+describe('secure files: Windows ACL receipts accepting foreign trustees (CAN-7915)', () => {
+  const OTHER = 'S-1-5-21-1-2-3-1002';
+  const accept = { foreignTrustees: 'accept' } as const;
+  const accepted = (
+    ...trustees: string[]
+  ): Runtime.PlatformPermissionResult => ({
+    state: 'private',
+    accepted: { cause: 'accepted_foreign_trustee', trustees },
+  });
+
+  it.each<[string, string, Runtime.PlatformPermissionResult]>([
+    [
+      'a broad group',
+      receipt({ aces: allow(USER, 'S-1-5-11') }),
+      accepted('S-1-5-11'),
+    ],
+    [
+      'repeated trustees once each',
+      receipt({ aces: [...allow(OTHER, USER, 'S-1-1-0', OTHER), denyAll] }),
+      accepted(OTHER, 'S-1-1-0'),
+    ],
+    [
+      'only privileged trustees',
+      receipt({ aces: privileged }),
+      { state: 'private' },
+    ],
+  ])('admits %s', async (_name, output, expected) => {
+    expect(await check(accept, output)).toEqual(expected);
+    expect(evaluateWindowsAcl(output, 'file', 'accept')).toEqual(expected);
+  });
+
+  it.each<[string, string, Runtime.PlatformPermissionCause]>([
+    [
+      'another owner',
+      receipt({ owner: OTHER, aces: allow(OTHER) }),
+      'foreign_owner',
+    ],
+    [
+      'Administrators as owner, as an elevated Windows Server run leaves it (CAN-10357)',
+      receipt({ owner: 'S-1-5-32-544', aces: [...privileged, denyAll] }),
+      'elevated_default_owner',
+    ],
+    [
+      'Administrators as owner with a null DACL, keeping the shared-folder cause',
+      receipt({ owner: 'S-1-5-32-544', dacl: false, aces: [] }),
+      'foreign_owner',
+    ],
+    [
+      'Administrators as owner granting another account, keeping the shared-folder cause',
+      receipt({ owner: 'S-1-5-32-544', aces: allow(USER, OTHER) }),
+      'foreign_owner',
+    ],
+    ['LocalSystem as owner', receipt({ owner: 'S-1-5-18' }), 'foreign_owner'],
+    ['a null DACL', receipt({ dacl: false, aces: [] }), 'null_dacl'],
+    [
+      'a reparse point',
+      receipt({ reparse: true, aces: allow(OTHER) }),
+      'reparse_point',
+    ],
+    ['a directory receipt', receipt({ directory: true }), 'wrong_kind'],
+    [
+      'a later ACE without a SID',
+      receipt({ aces: [...allow(OTHER), { type: 0, sid: null }] }),
+      'unverifiable',
+    ],
+    [
+      'a later conditional ACE',
+      receipt({ aces: [...allow(OTHER), { type: 9, sid: OTHER }] }),
+      'unverifiable',
+    ],
+    ['a missing identity', receipt({ user: null }), 'unverifiable'],
+    ['malformed output', '{"user":', 'unverifiable'],
+  ])('still refuses %s', async (_name, output, cause) => {
+    const result = await check(accept, output);
+    expect(result.state).not.toBe('private');
+    expect(result).toMatchObject({ cause });
+  });
+
+  it('stays strict unless the request opts in', async () => {
+    const broad = receipt({ aces: allow(USER, OTHER) });
+    const strict = {
+      state: 'insecure',
+      reason: `ACL grants access to ${OTHER}`,
+      cause: 'foreign_trustee',
+    };
+    expect(await check({}, broad)).toEqual(strict);
+    expect(await check({ foreignTrustees: 'refuse' }, broad)).toEqual(strict);
+    expect(evaluateWindowsAcl(broad, 'file')).toEqual(strict);
+  });
+
+  it('still refuses links and never repairs on restrict', async () => {
+    const before = (await fs.stat(target)).mode;
+    const broad = receipt({ aces: allow(USER, OTHER) });
+    expect(await check({ ...accept, action: 'restrict' }, broad)).toEqual(
+      accepted(OTHER),
+    );
+    expect((await fs.stat(target)).mode).toBe(before);
+    await fs.link(target, path.join(dir, 'second'));
+    expect(await check(accept, broad)).toMatchObject({ cause: 'hard_link' });
+    expect(reads).toEqual([]);
+  });
+});
+
+describe('secure files: Windows ACL reader environment', () => {
+  const ROOT = 'C:\\Windows';
+  const PROFILE = 'C:\\temp\\acl-profile';
+  const PINNED = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules';
+  const isModulePath = (key: string): boolean => /^psmodulepath$/i.test(key);
+
+  it('replaces every PSModulePath case variant with the System32 modules', () => {
+    const input: NodeJS.ProcessEnv = {
+      PSModulePath: 'C:\\Program Files\\PowerShell\\7\\Modules',
+      PSMODULEPATH: 'C:\\Users\\x\\Documents\\PowerShell\\Modules',
+      psmodulepath: 'C:\\Program Files\\PowerShell\\Modules',
+      PSModuleAnalysisCachePath: 'C:\\untrusted-cache',
+      psmoduleanalysiscachepath: 'C:\\another-cache',
+      Path: 'C:\\Windows\\System32',
+      USERPROFILE: 'C:\\Users\\x',
+      userprofile: 'C:\\Users\\other',
+      HOME: 'C:\\Users\\x',
+      home: 'C:\\Users\\other',
+      APPDATA: 'C:\\Users\\x\\AppData\\Roaming',
+      appdata: 'C:\\Users\\other\\AppData\\Roaming',
+      LOCALAPPDATA: 'C:\\Users\\x\\AppData\\Local',
+      localappdata: 'C:\\Users\\other\\AppData\\Local',
+    };
+    const snapshot = { ...input };
+    const env = windowsAclEnvironment(input, ROOT, 'C:\\data\\token', PROFILE);
+    expect(Object.keys(env).filter(isModulePath)).toEqual(['PSModulePath']);
+    expect(env).toEqual({
+      PSModulePath: PINNED,
       PSModuleAnalysisCachePath: 'NUL',
       Path: 'C:\\Windows\\System32',
-      HOME: profile,
-      USERPROFILE: profile,
-      APPDATA: `${profile}\\AppData\\Roaming`,
-      LOCALAPPDATA: `${profile}\\AppData\\Local`,
+      HOME: PROFILE,
+      USERPROFILE: PROFILE,
+      APPDATA: `${PROFILE}\\AppData\\Roaming`,
+      LOCALAPPDATA: `${PROFILE}\\AppData\\Local`,
+      CANOPY_SECURE_FILE_PATH: 'C:\\data\\token',
+    });
+    expect(input).toEqual(snapshot);
+  });
+
+  it('pins the System32 modules when none were inherited', () => {
+    const env = windowsAclEnvironment(
+      { TEMP: 'C:\\t' },
+      ROOT,
+      "it's $(x)",
+      PROFILE,
+    );
+    expect(env).toEqual({
+      TEMP: 'C:\\t',
+      HOME: PROFILE,
+      USERPROFILE: PROFILE,
+      APPDATA: `${PROFILE}\\AppData\\Roaming`,
+      LOCALAPPDATA: `${PROFILE}\\AppData\\Local`,
+      PSModulePath: PINNED,
+      PSModuleAnalysisCachePath: 'NUL',
       CANOPY_SECURE_FILE_PATH: "it's $(x)",
     });
+  });
 });
 
 async function nativeAclFlow(): Promise<void> {
@@ -263,6 +332,7 @@ async function nativeAclFlow(): Promise<void> {
   const ps = path.win32.join(system, 'WindowsPowerShell/v1.0/powershell.exe');
   const identity = await run(ps, ['-NoProfile', '-Command', SID_COMMAND]);
   const sid = identity.stdout.trim();
+  // Path text that would execute if interpolated into a script.
   const sub = path.join(dir, "it's $(exit 7) [x]");
   const token = path.join(sub, 'token');
   await fs.mkdir(sub);
@@ -285,6 +355,7 @@ async function nativeAclFlow(): Promise<void> {
       state: 'private',
     });
   }
+  // Direct read: a reader crash surfaces PowerShell's stderr here.
   const direct: unknown = JSON.parse(await readWindowsAcl(token));
   expect(direct).toMatchObject({ user: sid, owner: sid, directory: false });
   await run(icacls, [token, '/grant', '*S-1-5-11:R']);
@@ -296,6 +367,7 @@ async function nativeAclFlow(): Promise<void> {
     reason: 'ACL grants access to S-1-5-11',
     cause: 'foreign_trustee',
   });
+  // CAN-7915: an opted-in caller starts anyway, and nothing on disk changes.
   const before = await run(icacls, [token]);
   expect(
     await secure.permissions({
@@ -311,7 +383,7 @@ async function nativeAclFlow(): Promise<void> {
   expect((await run(icacls, [token])).stdout).toBe(before.stdout);
 }
 
-describe('on a real Windows computer', () => {
+describe('secure files: native Windows ACL', () => {
   jest.setTimeout(60_000);
   nativeIt('accepts a private ACL, rejects a broad grant', nativeAclFlow);
 
@@ -338,6 +410,7 @@ describe('on a real Windows computer', () => {
         ).not.toBe('unverifiable');
         expect(await fs.readdir(home)).toEqual([]);
       } finally {
+        // Replacing process.env drops Windows' case-insensitive lookup.
         for (const key of Object.keys(process.env)) {
           if (!Object.hasOwn(before, key)) delete process.env[key];
         }
@@ -381,7 +454,7 @@ describe('on a real Windows computer', () => {
   });
 });
 
-it('a check that could not start is not forgotten when the run is vouched for', async () => {
+it('closure refuses an unavailable ACL child rather than forgetting its failure', async () => {
   const before = process.env.SystemRoot;
   const witness = createWindowsClosureWitness();
   process.env.SystemRoot = 'C:\\can4576-nonexistent-system-root';

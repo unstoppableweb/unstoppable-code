@@ -5,23 +5,46 @@ import { ConfirmDialog } from '../primitives/ConfirmDialog';
 import { Stack } from '../primitives/Stack';
 
 export interface SettingsDangerConfirmBlockProps {
+  /** Section heading rendered inside the bordered card. */
   title: string;
+  /** Optional supporting copy below the heading. */
   description?: ReactNode;
+  /** Optional supplementary message rendered below `description` (e.g. an
+   * "active sessions" warning). */
   warning?: ReactNode;
+  /** Warning paragraphs; this block owns their spacing. Empty items are omitted. */
   warnings?: readonly ReactNode[];
+  /** True when the destructive action should be disabled before confirmation
+   * (e.g. active sessions, missing source repo path). */
   triggerDisabled?: boolean;
   triggerLabel: string;
+  /** The confirm dialog is open: the action is in flight (`isWorking` true)
+   * or awaiting the answer. */
   confirming: boolean;
   onConfirmStart: () => void;
   onConfirmCancel: () => void;
+  /** The dialog's action. It shows `confirmInProgressLabel` and the dialog
+   * stays open while `isWorking` is true. */
   onConfirm: () => void;
   isWorking: boolean;
   confirmLabel: string;
   confirmInProgressLabel: string;
+  /** When `'destructive'` (default) the trigger uses destructive styling.
+   * `'warning'` mirrors the amber "Convert to ..." sections. */
   variant?: 'destructive' | 'warning';
+  /**
+   * `card` frames the action on its own. `row` is one settings row: the
+   * label and explanation leading, a quiet text action trailing (danger ink
+   * for `destructive`).
+   */
   surface?: 'card' | 'row';
 }
 
+/**
+ * Single confirm pattern used for "Delete project/workspace" and
+ * "Convert to single/multi-repo" sections in both modals. The trigger opens a
+ * `ConfirmDialog`; focus returns to the trigger when it closes.
+ */
 export function SettingsDangerConfirmBlock({
   title,
   description,

@@ -9,6 +9,7 @@ export interface PendingAttachmentChip {
   filename: string;
   state: 'staged' | 'uploading' | 'ready' | 'error';
   error?: string;
+  /** `false` when retrying can't fix the error, so the chip offers no Try again. */
   retryable?: boolean;
 }
 
@@ -41,6 +42,7 @@ export function PendingAttachmentRow({
             ) : null}
             <span className="flex min-w-0 flex-col text-pretty">
               <span className="truncate">{attachment.filename}</span>
+              {/* A transient failure keeps its reason in the tooltip; a refusal says why. */}
               {attachment.state === 'error' &&
               attachment.retryable === false &&
               attachment.error ? (

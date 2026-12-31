@@ -2,8 +2,17 @@ import { createHash } from 'node:crypto';
 import { stableStringify } from '@canopy/protocol/plans';
 import type { CanopyHandlerContext } from '../../runtime/types';
 
+/** Keyed outcomes this worker keeps for replay; the oldest settled outcomes are dropped. */
 export const MAX_KEYED_OUTCOMES = 512;
 
+/**
+ * Keyed replay for this worker's instructions: a repeat with the same caller,
+ * key and parameters returns the first outcome, joining it while it runs,
+ * instead of running the script again; other parameters are refused. Kept in
+ * memory: across a restart the core's dispatch record resolves the outcome.
+ * A rejection `forget` accepts is dropped once it settles, so a retry with
+ * the same key runs again instead of replaying it.
+ */
 export class KeyedOutcomes<T> {
   constructor(
     private readonly options: {
@@ -55,6 +64,8 @@ export class KeyedOutcomes<T> {
     return outcome;
   }
 
+  // A pending outcome is never dropped, or its key would forget its params
+  // while the work still runs; the map can exceed max until outcomes settle.
   private trim(): void {
     for (const [id, entry] of this.outcomes) {
       if (this.outcomes.size <= (this.options.max ?? MAX_KEYED_OUTCOMES))

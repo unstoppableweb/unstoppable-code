@@ -1,4 +1,4 @@
-import { ListRow } from '../primitives/ListRow';
+import { ControlButton } from '../primitives/Button';
 import type { JSX, ReactNode } from 'react';
 import type { UnifiedEntryKind } from '@canopy/protocol/unified-entry';
 import { CUSTOMIZE_ROW_GRID_CLASS } from '../lib/customize-grid';
@@ -9,18 +9,28 @@ import { Badge } from '../primitives/Badge';
 import { PipelineSourceLabel } from './EntrySourceLabel';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 
+/** One row in a related-items section (CAN-2382). */
 export interface RelatedItemRow {
   key: string;
+  /** Emoji tile shown before the title (pipelines); omitted for capabilities. */
   icon?: string;
   title: string;
   subtitle?: string;
+  /** A resource kind or role, e.g. "Skill", "Plugin". */
   badge?: string;
+  /** Routine workflow provenance, e.g. "Bundled", shown as plain metadata. */
   sourceLabel?: string;
+  /** The item's kind: a list badge takes the Customize type tint. */
   kind?: UnifiedEntryKind;
+  /** Why this item is related, when it is not obvious. */
   reason?: string;
+  /** A user's own name (a workflow, an automation): masked in session replay. */
   privateTitle?: boolean;
+  /** The row's own logo in a list (the tile's), instead of a monogram. */
   logo?: ReactNode;
+  /** The subtitle's own replay class (a person's name is blocked). */
   subtitleReplayClass?: string;
+  /** In a list, say the reason after the subtitle instead of hiding it. */
   reasonInline?: boolean;
   onOpen: () => void;
 }
@@ -34,26 +44,17 @@ interface RelatedItemsSectionProps {
   testId: string;
   presentation?: 'cards' | 'list';
   hideWhenEmpty?: boolean;
+  /** Said inside the section, under its rows: a partial read's failure. */
   footer?: ReactNode;
 }
 
-function relatedItemDescription(
-  item: RelatedItemRow,
-  list: boolean,
-): ReactNode {
-  const reason = list && !item.reasonInline ? undefined : item.reason;
-  if (!item.subtitle && !reason) return undefined;
-  return (
-    <>
-      {item.subtitle && (
-        <span className={item.subtitleReplayClass}>{item.subtitle}</span>
-      )}
-      {item.subtitle && reason && ' · '}
-      {reason}
-    </>
-  );
-}
-
+/**
+ * Sectioned list of related items shown on skill, plugin, and pipeline detail
+ * surfaces. Follows the pipeline-settings section idiom (heading, optional
+ * description, bordered rows) so it reads natively on every host. Renders a
+ * small empty state when there are no items; renders nothing while loading so
+ * the empty state never flashes.
+ */
 export function RelatedItemsSection({
   title,
   description,
@@ -80,68 +81,109 @@ export function RelatedItemsSection({
           {emptyLabel}
         </p>
       ) : (
+        // `list` rows are the Customize list's row cards (CAN-4261): an
+        // avatar, the name with its tinted type, the inset rounded hover,
+        // in the same two-column grid as Installed and Browse.
         <div className="@container">
           <div
             data-testid={`${testId}-rows`}
             className={list ? CUSTOMIZE_ROW_GRID_CLASS : 'flex flex-col gap-2'}
           >
             {items.map((item) => (
-              <ListRow
+              <ControlButton
                 key={item.key}
-                size="lg"
+                type="button"
                 onClick={item.onOpen}
                 data-testid={`${testId}-item-${item.key}`}
-                icon={
-                  item.icon !== undefined ? (
-                    <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-accent-subtle text-m">
-                      {item.icon || '⚡'}
-                    </span>
-                  ) : list ? (
-                    <span
-                      data-testid={`${testId}-item-${item.key}-avatar`}
-                      className={`flex${item.privateTitle ? ` ${REPLAY_MASK_CLASS}` : ''}`}
-                    >
-                      {item.logo ?? (
-                        <McpServerLogo
-                          size={28}
-                          fallback="monogram"
-                          name={item.title}
-                          shape="circle"
-                          fit="contain"
-                        />
-                      )}
-                    </span>
-                  ) : undefined
-                }
-                description={relatedItemDescription(item, list)}
+                // `hover:bg-subtle` is the app's row hover (MenuItem,
+                // the sidebar rows, SidebarPageNav), and it lives here rather
+                // than at a call site: hosts render this primitive as-is, and a
+                // restyling class on a shared component is a design-lint error.
+                presentation="customize-related-item"
+                appearance={{ list }}
               >
-                <span
-                  className={`flex min-w-0 items-center ${list ? 'gap-1.5' : 'gap-2'}`}
-                >
+                {list && item.icon === undefined && item.logo !== undefined && (
                   <span
-                    className={`min-w-0 truncate font-medium${item.privateTitle ? ` ${REPLAY_MASK_CLASS}` : ''}`}
+                    data-testid={`${testId}-item-${item.key}-avatar`}
+                    className={`flex shrink-0${item.privateTitle ? ` ${REPLAY_MASK_CLASS}` : ''}`}
                   >
-                    {item.title}
+                    {item.logo}
                   </span>
-                  {item.badge && item.kind && (
-                    <MarketplaceTypeLabel kind={item.kind} label={item.badge} />
+                )}
+                {list && item.icon === undefined && item.logo === undefined && (
+                  <span
+                    data-testid={`${testId}-item-${item.key}-avatar`}
+                    className={`flex shrink-0${item.privateTitle ? ` ${REPLAY_MASK_CLASS}` : ''}`}
+                  >
+                    <McpServerLogo
+                      size={28}
+                      fallback="monogram"
+                      name={item.title}
+                      shape="circle"
+                      fit="contain"
+                    />
+                  </span>
+                )}
+                {item.icon !== undefined && (
+                  <div className="shrink-0 w-8 h-8 rounded-lg bg-accent-subtle flex items-center justify-center text-m">
+                    {item.icon || '⚡'}
+                  </div>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div
+                    className={`flex items-center ${list ? 'gap-1.5' : 'gap-2'}`}
+                  >
+                    <span
+                      className={`min-w-0 truncate text-s font-medium fg-primary${item.privateTitle ? ` ${REPLAY_MASK_CLASS}` : ''}`}
+                    >
+                      {item.title}
+                    </span>
+                    {item.badge && item.kind && (
+                      <MarketplaceTypeLabel
+                        kind={item.kind}
+                        label={item.badge}
+                      />
+                    )}
+                    {item.badge &&
+                      !item.kind &&
+                      (list ? (
+                        <span className="shrink-0 text-xs fg-secondary">
+                          {item.badge}
+                        </span>
+                      ) : (
+                        <Badge>{item.badge}</Badge>
+                      ))}
+                    {item.sourceLabel && (
+                      <PipelineSourceLabel>
+                        {item.sourceLabel}
+                      </PipelineSourceLabel>
+                    )}
+                  </div>
+                  {(item.subtitle ||
+                    (list && item.reasonInline && item.reason)) && (
+                    <p
+                      className={`mt-0.5 truncate text-xs ${list ? 'fg-tertiary' : 'fg-secondary'}`}
+                    >
+                      {item.subtitle && (
+                        <span className={item.subtitleReplayClass}>
+                          {item.subtitle}
+                        </span>
+                      )}
+                      {list && item.reasonInline && item.reason && (
+                        <>
+                          {item.subtitle && ' · '}
+                          {item.reason}
+                        </>
+                      )}
+                    </p>
                   )}
-                  {item.badge &&
-                    !item.kind &&
-                    (list ? (
-                      <span className="shrink-0 text-xs fg-secondary">
-                        {item.badge}
-                      </span>
-                    ) : (
-                      <Badge>{item.badge}</Badge>
-                    ))}
-                  {item.sourceLabel && (
-                    <PipelineSourceLabel>
-                      {item.sourceLabel}
-                    </PipelineSourceLabel>
+                  {item.reason && !list && (
+                    <p className="text-xs fg-secondary mt-0.5 truncate">
+                      {item.reason}
+                    </p>
                   )}
-                </span>
-              </ListRow>
+                </div>
+              </ControlButton>
             ))}
           </div>
         </div>

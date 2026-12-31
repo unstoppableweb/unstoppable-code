@@ -24,8 +24,14 @@ const DISABLE_FAILED_ERROR = "Couldn't disable two-factor authentication.";
 const REGENERATE_FAILED_ERROR = "Couldn't regenerate backup codes.";
 const COPY_FAILED_ERROR = "Couldn't copy backup codes.";
 
+/**
+ * An error raised from the row itself (enabling or regenerating without a
+ * password step), under the row and aligned with its title (past its 20px
+ * mark and 12px gap). Errors from a step stay in the step's dialog.
+ */
 const ROW_ERROR_CLASS = 'flex flex-col gap-3 pl-8';
 
+/** The form inside the step dialog, which its footer's submit button names. */
 const STEP_FORM_ID = 'account-two-factor-step-form';
 
 const STEP_TITLE: Readonly<Record<Exclude<View, 'idle'>, string>> = {
@@ -36,6 +42,14 @@ const STEP_TITLE: Readonly<Record<Exclude<View, 'idle'>, string>> = {
   regeneratePassword: 'Regenerate backup codes',
 };
 
+/**
+ * One of the discrete steps the panel can be in. The `view` is local UI state,
+ * deliberately independent of the server's `twoFactorEnabled` flag: even though
+ * Better Auth provisions the TOTP secret when `enable` resolves, the panel keeps
+ * the user in the `verify` step until a code is confirmed through the custom
+ * session route — only then is the account treated as enabled (and the
+ * completion cookie set).
+ */
 type View =
   | 'idle'
   | 'enablePassword'
@@ -45,9 +59,13 @@ type View =
   | 'regeneratePassword';
 
 interface TwoFactorSetupPanelProps {
+  /** Server-reported 2FA state (from `GET /api/account/auth-sources`). */
   twoFactorEnabled: boolean;
+  /** Whether the user has an email/password (`credential`) account. */
   hasCredential: boolean;
+  /** Brand name used as the authenticator `issuer`. */
   brandDisplayName: string;
+  /** Re-fetch account state after a successful enable/disable. */
   onChanged: () => void;
 }
 
@@ -64,6 +82,8 @@ export function TwoFactorSetupPanel({
   const [code, setCode] = useState('');
   const [totpUri, setTotpUri] = useState<string | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+  // Backup codes live ONLY in component state and are cleared on `Done`. They
+  // are never written to localStorage / sessionStorage / IndexedDB or logged.
   const [backupCodes, setBackupCodes] = useState<string[] | null>(null);
   const [backupCodesCopied, setBackupCodesCopied] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -84,6 +104,7 @@ export function TwoFactorSetupPanel({
     resetTransient();
   };
 
+  /** Provision the TOTP secret, then render the QR once `enable` resolves. */
   const runEnable = async (withPassword: string | undefined): Promise<void> => {
     setError(null);
     setSubmitting(true);
@@ -94,6 +115,8 @@ export function TwoFactorSetupPanel({
           ? { password: withPassword, issuer: brandDisplayName }
           : { issuer: brandDisplayName },
       );
+      // Only now — after the server created the encrypted TOTP material — do we
+      // build and show the QR (Phase F "Cannot ship if").
       const dataUrl = await toDataURL(totpURI);
       setTotpUri(totpURI);
       setQrDataUrl(dataUrl);
@@ -124,6 +147,12 @@ export function TwoFactorSetupPanel({
     void runEnable(password);
   };
 
+  /**
+   * Verify the first TOTP code through the custom session route (NOT a bare
+   * `verifyTotp`) so the rotated session cookie propagates and the
+   * `canopy.two_factor_verified` completion cookie is set — leaving the user in
+   * a 2FA-complete state instead of being bounced to `/two-factor`.
+   */
   const handleVerifySubmit = async (
     e: FormEvent<HTMLFormElement>,
   ): Promise<void> => {
@@ -132,6 +161,7 @@ export function TwoFactorSetupPanel({
     setError(null);
     setSubmitting(true);
     try {
+      // The entry trims the code and sends `purpose: 'setup'`.
       const data: unknown = await client.write(
         'account.security.twoFactor.verify',
         { code },
@@ -141,6 +171,7 @@ export function TwoFactorSetupPanel({
         setSubmitting(false);
         return;
       }
+      // 2FA is now active; refresh server-driven state and show backup codes.
       onChanged();
       setTotpUri(null);
       setQrDataUrl(null);
@@ -164,6 +195,8 @@ export function TwoFactorSetupPanel({
         'account.security.twoFactor.disable',
         withPassword ? { password: withPassword } : {},
       );
+      // Clear the local completion cookie so the next protected navigation does
+      // not assume a 2FA-complete session (Transport B2).
       await client
         .write('account.security.twoFactor.clearSession', {})
         .catch(() => null);
@@ -233,12 +266,18 @@ export function TwoFactorSetupPanel({
     }
   };
 
+  // One row of the Sign-in section. Its idle actions sit on the row; each
+  // step of a flow opens in a dialog over the page.
   const idle = view === 'idle';
   return (
     <TwoFactorRow
       enabled={twoFactorEnabled}
       control={
         !idle ? undefined : twoFactorEnabled ? (
+          // One button and the row's More menu (Daniil, 2026-11-26): the row
+          // names two-factor, so the button is just Disable, and everything
+          // else about it (new backup codes) is in the menu. Two text
+          // buttons side by side squeezed the row's own words.
           <>
             <Button
               size="compact"
@@ -293,6 +332,12 @@ export function TwoFactorSetupPanel({
         </div>
       ) : null}
       {view === 'idle' ? null : (
+        // Every step is one task the person finishes or cancels, so it opens
+        // in a dialog over the page instead of growing the row (Daniil,
+        // 2026-11-30). While a step submits, the dialog stays open. The
+        // backup codes are shown once and 2FA is already on by then, so that
+        // step closes only through Done: no outside click, Escape or close
+        // button can drop the codes by accident.
         <DialogModal
           title={STEP_TITLE[view]}
           maxWidth="sm"
@@ -379,6 +424,8 @@ export function TwoFactorSetupPanel({
 
             {view === 'verify' && qrDataUrl && (
               <>
+                {/* The QR and its setup key encode the TOTP secret: the whole
+                    block is hidden from session replay. */}
                 <div
                   className={withPrivacyClass(
                     'flex flex-col gap-2',

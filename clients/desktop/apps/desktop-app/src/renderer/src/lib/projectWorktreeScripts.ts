@@ -32,6 +32,9 @@ export function applySingleRepoWorktreeSourceScripts(
   }
 
   for (const [scriptName, script] of Object.entries(sourceScripts)) {
+    // Preserve timeout metadata as the source draft is overlaid onto the
+    // worktree's effective scripts. A plain string draft round-trips as a
+    // string; a draft with `timeoutSeconds` round-trips as an object.
     nextScripts[scriptName] = editableScriptToScriptValue(script);
   }
 

@@ -5,6 +5,7 @@ export type Redact = (error: unknown) => CanopyClientError;
 export const ignore = (): void => {};
 const TIMED_OUT = 'Core startup timed out.';
 
+/** Port failures keep their kind but take fixed text: details may name paths or tokens. */
 export const fixed =
   (
     message: string,
@@ -16,6 +17,11 @@ export const fixed =
       message,
       codeOf?.(error),
     );
+/**
+ * For ports whose typed errors are already redacted (classification, K1
+ * attach). An untyped error takes fixed text; `codeOf` may keep its closed
+ * facts, so the step that failed stays visible (CAN-10181).
+ */
 export const typed =
   (
     message: string,
@@ -26,6 +32,7 @@ export const typed =
       ? error
       : canopyConnectError('internal', message, codeOf?.(error));
 
+/** One monotonic deadline plus caller abort, bounding every awaited port call. */
 export class Deadline {
   failure: CanopyClientError | undefined;
   private readonly controller = new AbortController();
@@ -65,6 +72,7 @@ export class Deadline {
     return !this.failure && performance.now() < this.expiresAt;
   }
 
+  /** Once a failure wins, `late` owns the still-settling call. */
   async run<V>(
     call: (signal: AbortSignal) => PromiseLike<V>,
     redact: Redact,
@@ -89,6 +97,11 @@ export class Deadline {
     throw this.failure ?? redact(undefined);
   }
 
+  /**
+   * Runs `call` under its own budget instead of the shared one, whose clock
+   * stops meanwhile; caller abort still applies. Expiry fails the whole
+   * deadline with `expiry`.
+   */
   async runOwnBudget<V>(
     budgetMs: number,
     expiry: string,
@@ -106,6 +119,7 @@ export class Deadline {
     }
   }
 
+  /** Starts a fresh `ms` budget from now, unless the deadline already failed. */
   restart(ms: number): void {
     if (!this.failure) this.arm(ms, TIMED_OUT);
   }

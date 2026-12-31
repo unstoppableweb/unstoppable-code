@@ -99,6 +99,11 @@ function isCancellation(error: unknown): boolean {
   );
 }
 
+/**
+ * pdf.js exceptions that mean the file's own bytes are damaged or unusable
+ * (parse, format and embedded-image decode failures), never an application
+ * defect.
+ */
 const PDF_INPUT_FAILURE_NAMES: ReadonlySet<string> = new Set([
   'InvalidPDFException',
   'FormatError',
@@ -114,8 +119,19 @@ const PDF_INPUT_FAILURE_NAMES: ReadonlySet<string> = new Set([
   'PasswordException',
 ]);
 
+/**
+ * `details` prefix of the pinned pdf.js (5.7.284) Brotli stream decoder, the
+ * one decoder that fails with a plain `Error` (name `Error`, so the name set
+ * cannot match it). Used only to classify; nothing from it is sent.
+ */
 const PDF_BROTLI_FAILURE_PREFIX = 'Error: Brotli error code:';
 
+/**
+ * True for a damaged-input failure. The pdf.js worker rewraps every error it
+ * does not know as an `UnknownErrorException` whose `details` is the
+ * original's `toString()` (`"FormatError: …"`); a `cause` is read too, for
+ * builds that set one.
+ */
 function isPdfInputFailure(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (PDF_INPUT_FAILURE_NAMES.has(error.name)) return true;
@@ -138,6 +154,7 @@ function textItems(content: PdfTextContent): PdfSearchTextItem[] {
   );
 }
 
+/** CSS custom properties the pdf.js text layer scales itself from. */
 type PdfPageShellStyle = CSSProperties & {
   readonly '--total-scale-factor': string;
   readonly '--scale-round-x': string;
@@ -188,6 +205,8 @@ export function PdfPreview({
   const textCache = useRef(new Map<number, Promise<PdfTextContent>>());
   const visibleRatios = useRef(new Map<number, number>());
   const searchGeneration = useRef(0);
+  // One page-failure record per opened document: zoom, scrolling back and
+  // the remaining pages fail the same way and would otherwise repeat it.
   const pageFailureRecorded = useRef(false);
   const searchState = useRef<{
     readonly matches: readonly PdfSearchMatch[];
@@ -289,6 +308,9 @@ export function PdfPreview({
       if (!page) return null;
       const promise = page.getTextContent();
       textCache.current.set(pageIndex, promise);
+      // Evict on rejection so one failed extraction cannot poison every later
+      // render and search of the page. Attaching the handler here also keeps a
+      // caller-abandoned rejection from surfacing as unhandled.
       void promise.catch(() => {
         if (textCache.current.get(pageIndex) === promise) {
           textCache.current.delete(pageIndex);
@@ -339,6 +361,10 @@ export function PdfPreview({
             : { transform: [outputScale, 0, 0, outputScale, 0, 0] }),
         });
         work.canvasTask = canvasTask;
+        // Observe the render promise immediately: a cancellation while this
+        // routine is parked on the text-content await below would otherwise
+        // reject it with no handler attached (an unhandled rejection on every
+        // routine scroll-out).
         void canvasTask.promise.catch(() => undefined);
         const content = await contentPromise;
         if (renderWork.current.get(pageIndex)?.token !== token) return;
@@ -352,6 +378,8 @@ export function PdfPreview({
         if (renderWork.current.get(pageIndex)?.token !== token) return;
         textDivs.current.set(pageIndex, textLayer.textDivs);
         applySearchHighlight(pageIndex);
+        // Annotation failure is separate from canvas/text failure: keep the
+        // readable page if only its links are damaged.
         let annotations = annotationCache.current.get(pageIndex);
         if (!annotations) {
           annotations = info.page.getAnnotations({ intent: 'display' });
@@ -388,9 +416,18 @@ export function PdfPreview({
               annotationCache.current.delete(pageIndex);
           });
       } catch (error) {
+        // A cancelled or superseded render (scroll-out, zoom change) is
+        // routine and must not touch page state. A real rasterization or
+        // text-layer failure (a bad embedded font or image) is not a corrupt
+        // document — the file already opened — but a silently blank shell is
+        // indistinguishable from an empty page, so mark just this page failed
+        // and let the existing per-page error placeholder render.
         if (isCancellation(error)) return;
         if (renderWork.current.get(pageIndex)?.token !== token) return;
         renderWork.current.delete(pageIndex);
+        // A damaged page is the file's fault, not a defect: it keeps the
+        // placeholder below but is not recorded and leaves the document's
+        // one reporting slot free for a real defect on a later page.
         if (!isPdfInputFailure(error) && !pageFailureRecorded.current) {
           pageFailureRecorded.current = true;
           recordSurfacedError({
@@ -415,6 +452,8 @@ export function PdfPreview({
   useEffect(() => {
     let active = true;
     let passwordRequested = false;
+    // Keep a document switch visually clean without synchronously cascading a
+    // render from the effect body under React 19's effect semantics.
     void Promise.resolve().then(() => {
       if (!active) return;
       setPages([]);
@@ -428,6 +467,10 @@ export function PdfPreview({
     searchGeneration.current += 1;
     const documentRenderWork = renderWork.current;
 
+    // `isEvalSupported` is kept explicit as a hardening declaration across
+    // PDF.js versions: 5.7.284 removed the evaluator option (and its
+    // dynamic-code path) from its public type/runtime, so the intersection
+    // re-adds the field the shipped type no longer names.
     GlobalWorkerOptions.workerSrc = assets.workerSrc;
     const documentInit: Parameters<typeof getDocument>[0] & {
       isEvalSupported: boolean;
@@ -449,6 +492,9 @@ export function PdfPreview({
       passwordRequested = true;
       updatePassword(new Error('Password-protected PDF'));
     };
+    // `.then(...).catch(...)` rather than a two-argument `.then` keeps failures
+    // opening the document and failures forced by a mid-load destroy observed.
+    // Individual page failures are settled below and rendered in place.
     void loadingTask.promise
       .then(async (document) => {
         if (!active) return;
@@ -723,6 +769,8 @@ export function PdfPreview({
       >
         {currentPage} / {Math.max(totalPages, pages.length)}
       </span>
+      {/* The rendered pages are file content: session replay keeps a
+          placeholder. The floating controls stay recorded. */}
       <div
         className={`${REPLAY_BLOCK_CLASS} ${styles.scroller}`}
         ref={scrollerRef}

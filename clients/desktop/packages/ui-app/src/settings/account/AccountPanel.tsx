@@ -43,6 +43,12 @@ import { useFollowingDraft } from './use-following-draft';
 
 const AVATAR_INPUT_ACCEPT = ALLOWED_AVATAR_MIME_TYPES.join(',');
 
+/**
+ * The photo's one control: a button that opens a menu to upload a new photo
+ * or, when one is set, remove it, so Remove never sits as a second button
+ * beside the avatar (Daniil, 2026-11-30). With no photo set the menu would
+ * hold one item, so the button opens the file picker directly.
+ */
 function AvatarEditMenu({
   hasImage,
   busy,
@@ -54,6 +60,7 @@ function AvatarEditMenu({
   readonly busy: boolean;
   readonly onUpload: () => void;
   readonly onRemove: () => void;
+  /** `icon`: the pencil set into the avatar's corner; `text`: a Change button. */
   readonly trigger: 'icon' | 'text';
 }): JSX.Element {
   const [open, setOpen] = useState(false);
@@ -90,6 +97,8 @@ function AvatarEditMenu({
           open={open}
           onOpenChange={setOpen}
           anchorRef={anchorRef}
+          // The header's pencil sits over the name: its menu opens upward,
+          // into the space over the avatar, so it never covers the name.
           placement={trigger === 'icon' ? 'top-left' : 'bottom-left'}
           gap={MENU_GAP}
           interaction="menu"
@@ -127,11 +136,20 @@ function AvatarEditMenu({
 }
 
 export interface AccountPanelProps {
+  /** Signed-in user's current display name (server session). */
   initialName: string;
+  /** Signed-in user's current avatar URL, or `null` for initials. */
   initialImage: string | null;
+  /** Signed-in user's sign-in email, shown read-only. */
   email: string;
 }
 
+/**
+ * The Account page's Profile section: the signed-in person shown large
+ * (photo, name, email) above the Name row, then this device's "Switch
+ * account" row where the host has one. The account's role
+ * is an organization fact with nothing to set, so it is not shown here.
+ */
 export function AccountPanel({
   initialName,
   initialImage,
@@ -153,6 +171,11 @@ export function AccountPanel({
   );
 }
 
+/**
+ * The Profile section for a route that reads the identity itself (Security):
+ * its skeleton while it loads, the load failure with
+ * Try again, then the section.
+ */
 export function AccountProfileSection({
   identity,
 }: {
@@ -187,6 +210,10 @@ export function AccountProfileSection({
   );
 }
 
+/**
+ * The read-only Email row: the address the user signs in with. How they sign
+ * in is the Sign-in section's.
+ */
 export function AccountBasicsSection({
   email,
 }: {
@@ -212,10 +239,21 @@ export function AccountBasicsSection({
 interface ProfileSectionProps {
   initialName: string;
   initialImage: string | null;
+  /**
+   * The sign-in email. When given, the section opens with the person shown
+   * large and centered (photo with an edit button on its corner, a name you
+   * edit in place, email) in place of the Photo and Name rows.
+   */
   email?: string;
+  /** Rows after Photo and Name in the same group. */
   after?: JSX.Element;
 }
 
+/**
+ * The owner-editable Photo and Name rows, sharing the upload/commit/PATCH
+ * transport ({@link useProfileEditor}) with the member profile header. Edits
+ * update the rows at once and propagate site-wide on the next navigation.
+ */
 export function ProfileSection({
   initialName,
   initialImage,
@@ -224,6 +262,10 @@ export function ProfileSection({
 }: ProfileSectionProps): JSX.Element {
   const [name, setName] = useState(initialName);
   const [image, setImage] = useState<string | null>(initialImage);
+  // A host can paint this from the data it last read, then read again: the
+  // name and photo read again (changed elsewhere) replace what is shown.
+  // Compared with the last values read, not with what is shown: the same
+  // values in a new render must not undo what a save here answered since.
   const [readName, setReadName] = useState(initialName);
   if (readName !== initialName) {
     setReadName(initialName);
@@ -234,6 +276,7 @@ export function ProfileSection({
     setReadImage(initialImage);
     setImage(initialImage);
   }
+  // A name being typed is kept; untouched text follows the saved name.
   const [draft, setDraft] = useFollowingDraft(name);
   const editor = useProfileEditor();
   const { blockClassName } = useSettingsPrivacy();
@@ -242,6 +285,7 @@ export function ProfileSection({
 
   const handlePick = (event: ChangeEvent<HTMLInputElement>): void => {
     const file = event.target.files?.[0];
+    // Reset so re-picking the same file re-triggers `onChange`.
     event.target.value = '';
     if (!file) return;
     void editor.uploadAvatar(file).then((url) => {
@@ -317,6 +361,7 @@ export function ProfileSection({
               onFocus={editor.clearError}
               onKeyDown={(event) => {
                 if (event.key !== 'Escape') return;
+                // Leaving the field saves; Escape leaves without saving.
                 cancelNameRef.current = true;
                 event.currentTarget.blur();
               }}

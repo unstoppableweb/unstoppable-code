@@ -10,6 +10,10 @@ export class DiscoveryError extends Error {
   }
 }
 
+/**
+ * CAN-10128: thrown in place of main reading a daemon-served chat's stored
+ * settings, which the core snapshot does not project. Fixed text.
+ */
 export class TaskChatSettingsUnservedError extends DiscoveryError {
   public constructor() {
     super(

@@ -9,14 +9,11 @@ import {
   readSkillRow,
   readSkillFile,
   SKILL_STORE_UNAVAILABLE_MESSAGE,
-  SkillContextReadError,
   SkillStoreReadRefusedError,
 } from '@canopy/core-runtime/node/catalog/skill-store-reads';
 import {
   CORE_CATALOG_SKILL_PEER_QUERY_DEFINITIONS,
   CORE_CATALOG_SKILL_QUERY_DEFINITIONS,
-  CORE_CATALOG_SKILL_SCHEMA_REVISIONS,
-  mcpServerStatusEntryV1,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 import { discoverSkills } from '@canopy/core-runtime/node/catalog/skill-discovery-reads';
@@ -30,21 +27,36 @@ import {
   type McpServerDiskRepository,
 } from '@canopy/core-runtime/node/catalog/mcp-servers';
 import type { DaemonCloudEndpoint } from '@canopy/core-runtime/node/cloud-account/daemon';
-import { ResourceContextRefusal } from '@canopy/core-runtime/node/workspace/resource-context-guard';
 import { createAllowlistedHttpsClient } from './allowlisted-https';
 import { createDaemonEgressPolicy } from './egress-policy';
-import type { DaemonSkillContext } from './skill-context-access';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { DAEMON_BUNDLED_SKILLS_DIRECTORY } from '@canopy/core-platform/execution-host/daemon-payload';
 import { lstat } from 'node:fs/promises';
 import * as path from 'node:path';
 import { isSea } from 'node:sea';
 
+/*
+ * CAN-4483: the daemon's read-only `core.catalog.skill.list`, for the
+ * launching desktop's proven peer only. `core.catalog.read` reaches every
+ * leased connection (the CAN-9057 source list), so the list also requires
+ * this module's marker, which only that peer's connection holds: a window,
+ * bridge, Portal or CLI connection never reaches the read. It reads the skill
+ * stores Electron main writes, and the bundled skills `build:core-daemon`
+ * stages beside the executable, and writes nothing.
+ */
+
+/** The marker only the launching desktop's proven peer holds (CAN-4483). */
 export const DAEMON_SKILL_LIST_PEER_GRANT = 'core.catalog.skill.peerList';
 export const DAEMON_SKILL_LIST_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [DAEMON_SKILL_LIST_PEER_GRANT];
 
+/**
+ * Where the bundled skills sit for a daemon launched as `execPath` (a single
+ * executable) or from the `entry` script of a source run, which reads the
+ * daemon build's copy. `pathApi` is the host's path flavour, so a Windows
+ * layout resolves with backslashes and drive letters.
+ */
 export function bundledSkillsDirFor(
   launch: { sea: boolean; execPath: string; entry: string },
   pathApi: path.PlatformPath = path,
@@ -62,6 +74,7 @@ export function bundledSkillsDirFor(
       );
 }
 
+/** The bundled skills `build:core-daemon` staged beside this daemon (CAN-4483). */
 export function daemonBundledSkillsDir(): string {
   return bundledSkillsDirFor({
     sea: isSea(),
@@ -70,6 +83,11 @@ export function daemonBundledSkillsDir(): string {
   });
 }
 
+/**
+ * The staged folder only while it is a real folder: a daemon built without
+ * it (an older build, or a source run with no daemon build) refuses rather
+ * than answer a list without the built-in skills main would show.
+ */
 async function stagedFolder(dir: string): Promise<string | undefined> {
   try {
     return (await lstat(dir)).isDirectory() ? dir : undefined;
@@ -78,11 +96,15 @@ async function stagedFolder(dir: string): Promise<string | undefined> {
   }
 }
 
+/** What the dependency readiness read takes from the daemon's other modules. */
 export interface DaemonSkillReadinessInputs {
+  /** The MCP server store the daemon's MCP module serves. */
   readonly mcpRepository: McpServerDiskRepository;
+  /** The invocable inventory module, read as main's `loadCachedInventory` reads it. */
   readonly inventory: RuntimeModule;
 }
 
+/** Main's `installedPluginNames`, over the daemon's own inventory load. */
 async function inventoryPluginNames(
   readiness: DaemonSkillReadinessInputs,
   ctx: Parameters<RuntimeModule['handlers']['queries'][string]>[1],
@@ -131,6 +153,12 @@ async function inventoryPluginNames(
 const PUBLISHER_SKILLS_PATH = '/api/v1/marketplace/skills';
 const PUBLISHER_SKILLS_TIMEOUT_MS = 15_000;
 
+/**
+ * The public publisher catalog: one credential-free GET to the build's Cloud
+ * endpoint, no redirects, the body capped while it streams. Any failure,
+ * an over-bound body or a catalog main's checks refuse throws, so the daemon
+ * declines and main reads the catalog itself.
+ */
 async function fetchPublisherCatalog(
   cloud: DaemonCloudEndpoint,
   fetcher: typeof fetch,
@@ -172,15 +200,21 @@ async function fetchPublisherCatalog(
 
 export function createDaemonSkillCatalogList(options: {
   dataRoot: string;
-  context: DaemonSkillContext;
+  /** Test seam: the staged bundled skills; defaults to the folder beside the daemon. */
   bundledSkillsDir?: string;
+  /** The build's Cloud endpoint for the public publisher catalog; null or absent declines. */
   cloud?: DaemonCloudEndpoint | null;
+  /** Test seam: the publisher catalog's fetch. */
   fetch?: typeof fetch;
+  /** Skill dependency readiness inputs; absent declines. */
   readiness?: DaemonSkillReadinessInputs;
 }): RuntimeModule {
   const bundledSkillsDir = options.bundledSkillsDir ?? daemonBundledSkillsDir();
   const fetcher = options.fetch ?? globalThis.fetch;
-  const { cloud, context, readiness } = options;
+  const { cloud, readiness } = options;
+  // Health-free on purpose: main reads its status-by-name from files and its
+  // own health, and declines whenever it holds health for a matched server,
+  // so both sides read the same files the same way (CAN-9911).
   let mcpStatus: McpServerProbeService | undefined;
   const github = createAllowlistedHttpsClient({
     policy: createDaemonEgressPolicy(),
@@ -213,23 +247,13 @@ export function createDaemonSkillCatalogList(options: {
           message: SKILL_STORE_UNAVAILABLE_MESSAGE,
           retry: { kind: 'never' },
         });
-      if (error instanceof ResourceContextRefusal)
-        throw new CanopyOperationError({
-          kind: 'failed_precondition',
-          code: 'core.catalog.skillContextRefused',
-          message:
-            'This skill is not available in the current workspace context.',
-          retry: { kind: 'never' },
-          details: { reason: error.reason },
-        });
       throw new CanopyOperationError({
         kind: 'unavailable',
         code: 'core.catalog.skillsUnavailable',
         message: SKILL_STORE_UNAVAILABLE_MESSAGE,
         details: {
           reason:
-            error instanceof SkillStoreReadRefusedError ||
-            error instanceof SkillContextReadError
+            error instanceof SkillStoreReadRefusedError
               ? error.reason
               : 'read_failed',
         },
@@ -240,10 +264,10 @@ export function createDaemonSkillCatalogList(options: {
   return defineRuntimeModule({
     name: 'core.catalog.skill.list',
     plane: 'core',
-    schemaRevisions: CORE_CATALOG_SKILL_SCHEMA_REVISIONS,
     definitions: {
       queries: {
         ...CORE_CATALOG_SKILL_QUERY_DEFINITIONS,
+        // CAN-9911: the publisher catalog and dependency readiness, peer only.
         ...CORE_CATALOG_SKILL_PEER_QUERY_DEFINITIONS,
       },
       instructions: {},
@@ -251,39 +275,22 @@ export function createDaemonSkillCatalogList(options: {
     },
     handlers: {
       queries: {
-        'core.catalog.skill.list': (params, ctx) =>
-          serve(ctx.caller, () =>
-            context.list(params, ctx.signal, async (access) => ({
-              skills: await listSkillStoreRows(
-                {
-                  dataRoot: store.dataRoot,
-                  platform: store.platform,
-                  ...((await stagedFolder(bundledSkillsDir)) && {
-                    bundledSkillsDir,
-                  }),
-                },
-                access,
-              ),
-            })),
-          ),
-        'core.catalog.skill.read': (params, ctx) =>
-          serve(ctx.caller, () =>
-            context.read(params, ctx.signal, () =>
-              readSkillRow(store, params.skill),
-            ),
-          ),
-        'core.catalog.skill.files.list': (params, ctx) =>
-          serve(ctx.caller, () =>
-            context.read(params, ctx.signal, () =>
-              listSkillFiles(store, params.skill),
-            ),
-          ),
-        'core.catalog.skill.file.read': (params, ctx) =>
-          serve(ctx.caller, () =>
-            context.read(params, ctx.signal, () =>
-              readSkillFile(store, params.skill, params.filePath),
-            ),
-          ),
+        'core.catalog.skill.list': (_, ctx) =>
+          serve(ctx.caller, async () => ({
+            skills: await listSkillStoreRows({
+              dataRoot: store.dataRoot,
+              platform: store.platform,
+              ...((await stagedFolder(bundledSkillsDir)) && {
+                bundledSkillsDir,
+              }),
+            }),
+          })),
+        'core.catalog.skill.read': ({ skill }, ctx) =>
+          serve(ctx.caller, () => readSkillRow(store, skill)),
+        'core.catalog.skill.files.list': ({ skill }, ctx) =>
+          serve(ctx.caller, () => listSkillFiles(store, skill)),
+        'core.catalog.skill.file.read': ({ skill, filePath }, ctx) =>
+          serve(ctx.caller, () => readSkillFile(store, skill, filePath)),
         'core.catalog.skill.discover': ({ source }, ctx) =>
           serve(
             ctx.caller,
@@ -315,8 +322,7 @@ export function createDaemonSkillCatalogList(options: {
             ));
             return readSkillDependencyReadiness(dependencies, {
               mcpIndex: async () => (await repository.readIndexRaw()).servers,
-              mcpStatuses: async () =>
-                (await statuses.listStatuses()).map(mcpServerStatusEntryV1),
+              mcpStatuses: () => statuses.listStatuses(),
               pluginNames: () => inventoryPluginNames(readiness, ctx),
             });
           }),

@@ -321,6 +321,8 @@ async function runS4(ctx) {
         record.setSavePathError = String(error);
       }
 
+      // This intentionally mirrors the proposed production order: choose the
+      // task-owned path synchronously in will-download, then pause.
       try {
         item.pause();
         record.operationOrder.push('pause');
@@ -367,6 +369,10 @@ async function runS4(ctx) {
           label !== 'enospc' && existsSync(record.targetSavePath);
       });
 
+      // Resume after the synchronous pause for ordinary/cancel/path probes.
+      // The slow case is left running after this point so its partial paths can
+      // be observed before cancellation. ENOSPC gets the same resume so an
+      // available /dev/full can report a real write interruption.
       setTimeout(
         () => {
           if (record.done) return;
@@ -678,6 +684,9 @@ async function waitForCrossSession(view, crossOrigin) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
 
+  // TargetInfo on the attach event can still say about:blank. Ask the browser
+  // target list once, then correlate the now-current target id to its flattened
+  // attached session rather than assuming the cached URL was refreshed.
   try {
     const { targetInfos = [] } = await view.send('Target.getTargets');
     const crossTargets = new Set(
@@ -696,7 +705,9 @@ async function waitForCrossSession(view, crossOrigin) {
         return event.params.sessionId;
       }
     }
-  } catch {}
+  } catch {
+    // Lack of a discoverable iframe target remains an explicit finding below.
+  }
   return null;
 }
 
@@ -739,7 +750,9 @@ async function ctxUntilFrame(view, sessionId) {
         )) === true
       )
         return true;
-    } catch {}
+    } catch {
+      // Frame navigation is in flight.
+    }
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   throw new Error('Cross-site iframe did not reach readyState=complete.');
@@ -796,6 +809,8 @@ async function triggerPrints(view, kind, crossSessionId, label) {
     errors: [],
   };
 
+  // Only call print after confirming each interception is present. This keeps
+  // the probe safe even when one candidate mechanism is unsupported.
   if (before.main.installed) {
     try {
       await view.evaluate('window.print(); true', undefined, {
@@ -878,7 +893,9 @@ async function reloadMainAndWait(view, kind) {
           afterTimeOrigin: current,
         };
       }
-    } catch {}
+    } catch {
+      // Navigation is in flight.
+    }
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   return {

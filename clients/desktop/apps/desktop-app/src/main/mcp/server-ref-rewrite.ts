@@ -1,7 +1,10 @@
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import type { WorkspaceConfigFile } from '@canopy/desktop-shared/types';
+import type {
+  PersistedChatTab,
+  WorkspaceConfigFile,
+} from '@canopy/desktop-shared/types';
 import type {
   McpServerRef,
   RewriteMcpServerRefsRequest,
@@ -41,11 +44,12 @@ import { mcpScopeKeyForOwner } from '@canopy/core-runtime/node/workspace/workspa
 import { connectorScopeForOwnership } from '@canopy/desktop-shared/lib/connector-scope';
 import { organizationLayerForWorkspace } from '../organization-capabilities/service';
 import { projectMayHoldSharedRun } from './shared-run-chats';
-import { rewriteMcpRefsInDaemon } from '../lib/daemon-mcp-server-route';
+import { getChatStateService } from '../services/chat-state-service';
 import {
   rewriteMcpSelections,
+  rewriteMcpTombstones,
   type McpServerRefMatcher as RefMatcher,
-} from '@canopy/core-runtime/node/catalog/mcp-server-ref-matching';
+} from './server-ref-matching';
 import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   inMcpRefRewritePhase,
@@ -55,6 +59,26 @@ import {
 export const MCP_SERVER_REF_REWRITE_INCOMPLETE =
   "Couldn't point every chat on this device at the moved server. Try again.";
 
+function rewriteChatTab(
+  tab: PersistedChatTab,
+  from: readonly RefMatcher[],
+  to: McpServerRef,
+): PersistedChatTab | null {
+  const selections = tab.pluginSelections
+    ? rewriteMcpSelections(tab.pluginSelections, from, to)
+    : null;
+  const tombstones = tab.disabledGlobalPluginSelections
+    ? rewriteMcpTombstones(tab.disabledGlobalPluginSelections, from, to)
+    : null;
+  if (!selections && !tombstones) return null;
+  return {
+    ...tab,
+    ...(selections ? { pluginSelections: selections } : {}),
+    ...(tombstones ? { disabledGlobalPluginSelections: tombstones } : {}),
+  };
+}
+
+// An index ref without a readable config id may still match, so it is kept.
 function indexRefMatches(value: unknown, from: readonly RefMatcher[]): boolean {
   if (typeof value !== 'object' || value === null) return false;
   const serverId: unknown = Reflect.get(value, 'serverId');
@@ -68,6 +92,7 @@ function indexRefMatches(value: unknown, from: readonly RefMatcher[]): boolean {
   );
 }
 
+/** Whether a discovery-index tab (untyped JSON) references the server. */
 function tabReferences(
   tab: Record<string, unknown>,
   from: readonly RefMatcher[],
@@ -124,6 +149,11 @@ async function rewriteGlobalDefaults(
   return changed;
 }
 
+/**
+ * Project and Cowork defaults move through the typed plugins boundary
+ * (`core.workspace.plugins.update`, CAN-3817), which rewrites the manifest
+ * it reads inside the workspace's write queue.
+ */
 async function rewriteWorkspaceDefaults(
   workspaceId: string,
   from: readonly RefMatcher[],
@@ -137,18 +167,47 @@ async function rewriteWorkspaceDefaults(
   return written;
 }
 
-function rewriteScopeChats(
-  scope: { workspaceId: string; worktreeId: string },
+async function rewriteScopeChats(
+  scope: { projectId: string; worktreeId: string },
   from: readonly RefMatcher[],
   to: McpServerRef,
+  tabIds: readonly string[] | null,
 ): Promise<number> {
-  return rewriteMcpRefsInDaemon({
-    scope,
-    from: [...from],
-    to: { serverId: to.serverId, configId: to.configId },
-  });
+  const chatState = getChatStateService();
+  if (tabIds === null) {
+    let rewritten = 0;
+    await chatState.updateCompatibilityTabs(scope, (tabsFile) => {
+      rewritten = 0;
+      const tabs = tabsFile.tabs.map((tab): PersistedChatTab => {
+        const next = rewriteChatTab(tab, from, to);
+        if (!next) return tab;
+        rewritten += 1;
+        return next;
+      });
+      return rewritten > 0 ? { ...tabsFile, tabs } : tabsFile;
+    });
+    return rewritten;
+  }
+  let rewritten = 0;
+  for (const chatId of tabIds) {
+    const { updated } = await chatState.updateCompatibilityTab(
+      scope,
+      chatId,
+      (tab): PersistedChatTab | null => rewriteChatTab(tab, from, to),
+      undefined,
+      { metadataOnly: true },
+    );
+    if (updated) rewritten += 1;
+  }
+  return rewritten;
 }
 
+/**
+ * Saved chats go through the chat state service, the only writer of their
+ * canonical storage. The read-only discovery index picks the affected tabs so
+ * untouched scopes are never loaded; a scope whose index can't be read is
+ * loaded in full instead of skipped.
+ */
 async function rewriteWorkspaceChats(
   workspaceRoot: string,
   workspaceId: string,
@@ -161,27 +220,24 @@ async function rewriteWorkspaceChats(
   for (const scopeId of await inMcpRefRewritePhase('scopeEnumeration', () =>
     chatStorageScopeIds(workspaceRoot),
   )) {
-    const mayReference = await readChatStorageDiscoveryIndex(
-      workspaceRoot,
-      scopeId,
-    )
-      .then((index): boolean =>
-        index.tabs.some(
-          (tab): boolean =>
-            typeof tab.id === 'string' && tabReferences(tab, from),
-        ),
+    const tabIds = await readChatStorageDiscoveryIndex(workspaceRoot, scopeId)
+      .then((index): string[] =>
+        index.tabs
+          .filter((tab): boolean => tabReferences(tab, from))
+          .map((tab): unknown => tab.id)
+          .filter((id): id is string => typeof id === 'string'),
       )
-      .catch((): boolean => true);
-    if (!mayReference) continue;
+      .catch((): null => null);
     try {
       rewritten += await inMcpRefRewritePhase('chatRewrite', () =>
         rewriteScopeChats(
           {
-            workspaceId,
+            projectId: workspaceId,
             worktreeId: worktreeIdForStorageKey(workspaceId, scopeId),
           },
           from,
           to,
+          tabIds,
         ),
       );
     } catch (error) {
@@ -197,13 +253,25 @@ async function rewriteWorkspaceChats(
   return { rewritten, failedScopes, errors };
 }
 
+/** One read of a Canopy account's connections and "All projects" choices. */
 interface McpScopeAccounts {
+  /** The Canopy account's external id. */
   readonly accountId: string;
+  /** Its choices, only for scopes it is a member of now. */
   readonly claims: readonly McpScopeClaim[];
+  /** Every connection it has, whatever its state. */
   readonly connectionIds: readonly string[];
+  /** The servers the project's organization shares a connection of. */
   readonly organizationServerKeys: readonly string[];
 }
 
+/**
+ * Takes out what earlier fills put in the project for another Canopy account,
+ * or for a connection since removed, then gives it its scope's accounts
+ * (CAN-7661). Defaults and fills change in this one write, and what the
+ * person did stays: see `decideScopeAccountFill`. Answers the servers given
+ * an account, or null when nothing changed.
+ */
 function applyMcpScopeAccounts(
   config: WorkspaceConfigFile,
   change: McpScopeAccounts,
@@ -223,6 +291,8 @@ function applyMcpScopeAccounts(
         (ref) => !isFilledMcpRef(ref, serverKey, fill),
       );
       if (others.length === refs.length)
+        // Turned off. Forget the account, so this can't name the same ref
+        // once another account puts it there.
         kept[serverKey] = { ...fill, filled: null };
       else if (
         accountId !== change.accountId ||
@@ -272,6 +342,13 @@ function applyMcpScopeAccounts(
   return filled;
 }
 
+/**
+ * What a project gives `decideScopeAccountFill` for `serverKey` besides its
+ * stored fill: its refs, null after a legacy turn-off (which may be of any
+ * server), and whether it chose otherwise: turned the server's global default
+ * off, or its organization shares a connection of it. The fill and the
+ * Projects editor's read both ask this (CAN-8553).
+ */
 export function mcpScopeFillInput(
   config: WorkspaceConfigFile,
   refs: readonly McpAccountSelectionRef[],
@@ -290,6 +367,12 @@ export function mcpScopeFillInput(
   };
 }
 
+/**
+ * Whether a project takes no claim now, whatever it holds: temporary, or cut
+ * off from its organization. One that lost its organization only looks
+ * Personal, until the person moves it back there themselves; neither record
+ * is ever cleared.
+ */
 export function mcpScopeProjectSkipped(config: WorkspaceConfigFile): boolean {
   const { owner, detachedOwner, ownershipTransfer } = config;
   const cutOff =
@@ -302,6 +385,7 @@ export function mcpScopeProjectSkipped(config: WorkspaceConfigFile): boolean {
   return cutOff || config.temporary === true;
 }
 
+/** The claims of a project's own scope that it has not answered (CAN-7661). */
 function unansweredMcpScopeClaims(
   config: WorkspaceConfigFile,
   accounts: Pick<McpScopeAccounts, 'accountId' | 'claims'>,
@@ -315,6 +399,12 @@ function unansweredMcpScopeClaims(
   );
 }
 
+/**
+ * The claims a project may take now (CAN-7661): none while it is temporary,
+ * cut off from its organization, or may hold a shared run. The one place that
+ * decides which projects "All projects" reaches. A project left out records
+ * nothing, so it is asked again at the next read.
+ */
 async function claimsForProject(
   workspaceId: string,
   config: WorkspaceConfigFile,
@@ -322,13 +412,28 @@ async function claimsForProject(
 ): Promise<readonly McpScopeClaim[]> {
   const claims = unansweredMcpScopeClaims(config, change);
   if (claims.length === 0 || mcpScopeProjectSkipped(config)) return [];
+  // Shared runs are published again as they go on, so what a turn reads
+  // through the account could reach the people they are shared with.
   return (await projectMayHoldSharedRun(workspaceId)) ? [] : claims;
 }
 
+/**
+ * Gives every project on this computer its scope's "All projects" account
+ * (CAN-7661), each once per choice, and takes out accounts an earlier fill
+ * added for another Canopy account or a connection since removed. Run it on
+ * each read of the account list, and for a project whose config was written.
+ * `validateCurrent` throws once the read is no longer the current one: the
+ * rest then waits for the next. A project that fails is left as it was.
+ */
 export async function fillMcpScopeAccounts(
   accounts: Omit<McpScopeAccounts, 'organizationServerKeys'> & {
     readonly validateCurrent: () => Promise<void>;
+    /** Told of each project as its write lands, also when the walk stops. */
     readonly onChanged?: (workspaceId: string) => void;
+    /**
+     * Whether a claim may reach a project now, asked inside each project's
+     * write: a Projects editor save holds other claims back meanwhile.
+     */
     readonly admits?: (claim: McpScopeClaim) => boolean;
   },
   projectIds?: readonly string[],
@@ -343,6 +448,8 @@ export async function fillMcpScopeAccounts(
       const { authority, config } =
         await readWorkspaceConfigDetailed(workspaceId);
       if (authority !== 'ok') continue;
+      // Read only for a project with something to take: it can ask the cloud.
+      // One whose shared connections aren't known yet takes nothing now.
       let claims = unansweredMcpScopeClaims(config, accounts);
       const organization =
         config.owner && claims.length > 0
@@ -370,6 +477,9 @@ export async function fillMcpScopeAccounts(
                   ),
             });
             if (filled === null) return false;
+            // First the chats: what this saves gives them the same accounts
+            // under the old defaults, so a fill cut off here changes nothing.
+            // Their writes are their own, not part of a caller's commit.
             if (filled.length > 0) {
               await validateCurrent();
               await outsideStorageAdmission(() =>
@@ -409,6 +519,12 @@ export async function fillMcpScopeAccounts(
   return { changed, failed };
 }
 
+/**
+ * Points desktop global defaults, project and cowork defaults, and saved
+ * chat selections (including Bot Work Entries) at `to` instead of the servers
+ * in `from`. Cloud project defaults and cloud chats are not on this device
+ * and are left alone.
+ */
 export async function rewriteMcpServerRefs(
   request: RewriteMcpServerRefsRequest,
 ): Promise<RewriteMcpServerRefsResponse> {
@@ -432,6 +548,8 @@ export async function rewriteMcpServerRefs(
     'workspaceEnumeration',
     () => workspaceIds(root),
   )) {
+    // Only real projects: read-only viewer scopes and stray folders have no
+    // readable project config.
     const { authority } = await inMcpRefRewritePhase('workspaceRead', () =>
       readWorkspaceConfigDetailed(workspaceId),
     );
@@ -461,6 +579,8 @@ export async function rewriteMcpServerRefs(
       });
     }
   }
+  // Bots live outside the project registry. They still retain selected MCP
+  // refs, and must be rewritten before the caller can retire the old server.
   const appRoot = getAppWorkspacesRootDir();
   for (const botProjectId of await inMcpRefRewritePhase(
     'workspaceEnumeration',
@@ -477,6 +597,8 @@ export async function rewriteMcpServerRefs(
     failures += result.failedScopes;
     errors.push(...result.errors);
   }
+  // A caller removes the old server once this resolves, so a reference left
+  // behind must fail the rewrite rather than dangle.
   if (failures > 0) {
     throw recordMcpRefRewriteFailure(
       new Error(MCP_SERVER_REF_REWRITE_INCOMPLETE),

@@ -2,6 +2,11 @@ import { getObservabilityService } from '../observability';
 import { logMainProcessInfo, logMainProcessWarn } from './main-process-logging';
 import type { ActivityMoveReport } from './org-project-materialization';
 
+/**
+ * Make the answer to a move of a checkout's uploaded activity visible
+ * (CAN-3601): every answer goes to the main log, and a refusal or failure is
+ * also an app diagnostic, without workspace or project ids.
+ */
 export function reportActivityMove(report: ActivityMoveReport): void {
   if (report.result === 'answered') {
     logMainProcessInfo('Activity move to the organization answered', {

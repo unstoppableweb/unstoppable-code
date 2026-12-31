@@ -27,6 +27,7 @@ import {
 import { ChartTooltip } from '@canopy/ui-shared/components';
 import { formatCompactCurrencyUsd, formatCurrencyUsd } from './format';
 
+// Stable palette for series. Picked to cover up to ~22 categories.
 const SERIES_COLORS = [
   '#60a5fa',
   '#a78bfa',

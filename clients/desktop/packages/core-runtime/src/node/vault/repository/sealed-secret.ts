@@ -17,7 +17,9 @@ import {
 import { zeroBytes } from './zero-bytes';
 
 export type VaultOpenResult =
+  /** A fresh copy the caller owns and zeroes after use. */
   | { readonly kind: 'opened'; readonly material: Uint8Array }
+  /** Never `absent`: a stored revision that fails its tag is `corrupt`. */
   | VaultIntegrityFailure;
 
 export type VaultVerifyResult =
@@ -28,6 +30,7 @@ function isSecretLength(byteLength: number): boolean {
   return byteLength >= 1 && byteLength <= VAULT_SECRET_MAX_BYTES;
 }
 
+/** Seals one revision under a fresh nonce. Invalid input is a TypeError. */
 export function sealVaultSecret(
   keys: VaultSubkeys,
   fields: VaultSealedFields,
@@ -46,6 +49,7 @@ export function sealVaultSecret(
   return withVaultSubkey(keys, 'seal', (key) => sealBox(key, material, aad));
 }
 
+/** Stored fields and box are untrusted: anything that does not verify is `corrupt`. */
 export function openVaultSecret(
   keys: VaultSubkeys,
   fields: VaultSealedFields,
@@ -67,6 +71,7 @@ export function openVaultSecret(
     : opened;
 }
 
+/** Checks the tag without returning the secret, for the verify-once cache. */
 export function verifyVaultSecret(
   keys: VaultSubkeys,
   fields: VaultSealedFields,

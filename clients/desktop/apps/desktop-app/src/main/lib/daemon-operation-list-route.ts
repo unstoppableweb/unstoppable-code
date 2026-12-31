@@ -9,6 +9,16 @@ import type {
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 
+/**
+ * Electron main's operation list reads on the daemon (CAN-9238). Where the
+ * daemon holds the operation ledger, main's transient-retry readers send
+ * `core.operation.list` on main's own peer session instead of reading the
+ * ledger over the owner connection. A host that isn't selected, a daemon
+ * latched or found unreachable before the send, or one that doesn't offer the
+ * operation reads in process. Once the query is sent, its failure is the
+ * answer: nothing is read again in process.
+ */
+
 const LIST = 'core.operation.list';
 
 export interface DaemonOperationListClient {
@@ -17,9 +27,13 @@ export interface DaemonOperationListClient {
 }
 
 export interface DaemonOperationListRouteOptions {
+  /** The host's platform; defaults to this host's. */
   readonly platform?: PlatformOperatingSystem | null;
+  /** Where the daemon holds the operation ledger; defaults to the compiled table. */
   readonly platforms?: Readonly<Record<PlatformOperatingSystem, boolean>>;
+  /** False while the daemon is latched unreachable: no attach is tried. */
   readonly reachable?: () => boolean;
+  /** Main's own session; throws an unreachable daemon as such. */
   readonly session: () => Promise<DaemonOperationListClient>;
   readonly unreachableReason: (
     error: unknown,
@@ -27,13 +41,8 @@ export interface DaemonOperationListRouteOptions {
   readonly onFallback?: (reason: BackgroundServiceUnreachableReason) => void;
 }
 
-export type DaemonOperationListAnswer =
-  | { readonly state: 'listed'; readonly page: CoreOperationListResult }
-  | { readonly state: 'unserved' }
-  | { readonly state: 'unreachable' };
-
 export interface DaemonOperationListRoute {
-  ask(params: CoreOperationListParams): Promise<DaemonOperationListAnswer>;
+  /** The daemon's page, or null when nothing was sent and the caller reads in process. */
   list(
     params: CoreOperationListParams,
     options?: CanopyClientQueryOptions,
@@ -48,6 +57,7 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
+/** Constructing the route makes no daemon contact. */
 export function createDaemonOperationListRoute(
   options: DaemonOperationListRouteOptions,
 ): DaemonOperationListRoute {
@@ -55,38 +65,27 @@ export function createDaemonOperationListRoute(
     options.platform === undefined ? hostPlatform() : options.platform;
   const platforms = options.platforms ?? DAEMON_OPERATION_LEDGER_PLATFORMS;
   const selected = platform !== null && platforms[platform] === true;
-  const ask = async (
-    params: CoreOperationListParams,
-    queryOptions?: CanopyClientQueryOptions,
-  ): Promise<DaemonOperationListAnswer> => {
-    if (!selected) return { state: 'unserved' };
-    if (options.reachable?.() === false) return { state: 'unreachable' };
-    let client: DaemonOperationListClient;
-    try {
-      client = await options.session();
-    } catch (error) {
-      const reason = options.unreachableReason(error);
-      if (reason === null) throw error;
-      options.onFallback?.(reason);
-      return { state: 'unreachable' };
-    }
-    if (!client.manifest.has('operations', LIST)) return { state: 'unserved' };
-    return {
-      state: 'listed',
-      page: await client.query(LIST, params, queryOptions),
-    };
-  };
   return {
-    ask,
     async list(params, queryOptions) {
-      const answer = await ask(params, queryOptions);
-      return answer.state === 'listed' ? answer.page : null;
+      if (!selected || options.reachable?.() === false) return null;
+      let client: DaemonOperationListClient;
+      try {
+        client = await options.session();
+      } catch (error) {
+        const reason = options.unreachableReason(error);
+        if (reason === null) throw error;
+        options.onFallback?.(reason);
+        return null;
+      }
+      if (!client.manifest.has('operations', LIST)) return null;
+      return client.query(LIST, params, queryOptions);
     },
   };
 }
 
 let active: DaemonOperationListRoute | null = null;
 
+/** Composition owns the route; an older registration cannot clear a newer one. */
 export function registerDaemonOperationListRoute(
   route: DaemonOperationListRoute,
 ): () => void {
@@ -96,14 +95,9 @@ export function registerDaemonOperationListRoute(
   };
 }
 
+/** The registered route's answer, or null to read in process. */
 export function routeOperationList(
   params: CoreOperationListParams,
 ): Promise<CoreOperationListResult | null> {
   return active ? active.list(params) : Promise.resolve(null);
-}
-
-export function askOperationList(
-  params: CoreOperationListParams,
-): Promise<DaemonOperationListAnswer> {
-  return active ? active.ask(params) : Promise.resolve({ state: 'unserved' });
 }

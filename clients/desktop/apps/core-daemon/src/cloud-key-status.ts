@@ -8,12 +8,24 @@ import {
 import { parseCanopyAccountSnapshot } from '@canopy/protocol/canopy-server/account-snapshot';
 import type { DaemonCloudEndpoint } from '@canopy/core-runtime/node/cloud-account/daemon';
 
+/**
+ * CAN-9905: probes a CANDIDATE Cloud key as the desktop Settings probe does
+ * (CAN-8608 status), storing nothing. Unlike it: no redirects, 1 MiB body cap,
+ * no parser text, non-printable keys unsent, the key redacted where echoed.
+ */
+
+/** The desktop probe's per-request deadline, body included. */
 export const CLOUD_KEY_STATUS_REQUEST_TIMEOUT_MS = 15_000;
 
+/** The most a response body may hold; a larger one reads as unreachable. */
 export const CLOUD_KEY_STATUS_MAX_BODY_BYTES = 1_048_576;
 
 type Verdict = CoreIntegrationCredentialValidateResult;
 
+/**
+ * Reads a body up to the cap, cancelling the stream past it or once `signal`
+ * aborts, whether or not the transport itself watches the signal.
+ */
 export async function readBoundedCredentialResponse(
   response: Response,
   tooLarge: string,
@@ -28,6 +40,7 @@ export async function readBoundedCredentialResponse(
     void reader.cancel(signal.reason).catch(() => undefined);
   };
   signal.addEventListener('abort', cancel, { once: true });
+  // An abort that fired before the listener was added fires no event.
   if (signal.aborted) cancel();
   for (;;) {
     let chunk: ReadableStreamReadResult<Uint8Array>;
@@ -59,10 +72,16 @@ export async function readBoundedCredentialResponse(
 
 const REDACTED = '[redacted]';
 
+/**
+ * Replaces each form of the key wherever the server echoed it, keys included.
+ * Throws, so the status is left out, where redaction would lose data or JSON
+ * would change it: two names that redact alike, or a number JSON cannot hold.
+ */
 function redact(value: unknown, forms: readonly string[]): unknown {
   const clean = (text: string): string =>
     forms.reduce((out, form) => out.split(form).join(REDACTED), text);
   if (typeof value === 'string') return clean(value);
+  // JSON writes -0 as 0: leave the status out rather than change it.
   if (
     typeof value === 'number' &&
     (!Number.isFinite(value) || Object.is(value, -0))
@@ -80,12 +99,21 @@ function redact(value: unknown, forms: readonly string[]): unknown {
   return value;
 }
 
+/**
+ * The verdict as sent: the key redacted from the status, and a status the
+ * schema refuses (an account past its bounds), that cannot be redacted
+ * without loss or that still holds the key, left out, so the caller falls
+ * back to its own probe instead of losing the verdict.
+ */
 function finish(verdict: Verdict, key: string): Verdict {
   if (!verdict.cloudStatus) return verdict;
   const { cloudStatus, ...bare } = verdict;
+  // The key as sent and as JSON would escape it.
   const forms = [...new Set([key, JSON.stringify(key).slice(1, -1)])];
   try {
+    // Too deep to walk or serialize is past the bound too: verdict alone.
     const serialized = JSON.stringify(redact(cloudStatus, forms));
+    // A key that overlaps the marker can survive its own replacement.
     if (forms.some((form) => serialized.includes(form))) return bare;
     const parsed = CanopyCloudCredentialStatusSchema.safeParse(
       JSON.parse(serialized),
@@ -96,9 +124,11 @@ function finish(verdict: Verdict, key: string): Verdict {
   }
 }
 
+/** A body that is not JSON, without the parser's message, which can quote it. */
 const readJson = (response: Response, unreadable: string): Promise<unknown> =>
   response.json().catch(() => Promise.reject(new Error(unreadable)));
 
+// By name: an abort reason is a DOMException, from another realm in tests.
 const isAbortError = (error: unknown): boolean =>
   typeof error === 'object' &&
   error !== null &&
@@ -121,8 +151,10 @@ async function fetchWithDeadline(
     const response = await send(url, {
       ...init,
       signal: combined,
+      // Neither request follows a redirect off the configured Cloud.
       redirect: 'error',
     });
+    // Fetch resolves at headers: keep the deadline through the body.
     const body = await readBoundedCredentialResponse(
       response,
       tooLarge,
@@ -139,6 +171,10 @@ async function fetchWithDeadline(
   }
 }
 
+/**
+ * The server's `error` string, else its text, else the HTTP status line. As
+ * in the desktop probe, a JSON body read once is not read again as text.
+ */
 async function readErrorText(response: Response): Promise<string> {
   if ((response.headers.get('content-type') ?? '').includes('application/json'))
     try {
@@ -148,7 +184,9 @@ async function readErrorText(response: Response): Promise<string> {
           ? Reflect.get(payload, 'error')
           : undefined;
       if (typeof error === 'string') return error;
-    } catch {}
+    } catch {
+      // Fall through to the text body.
+    }
   const text = (await response.text().catch(() => '')).trim();
   return text || `${response.status} ${response.statusText}`.trim();
 }
@@ -195,6 +233,7 @@ export function createCloudKeyStatusPort(options: {
       );
       if (!wellKnown.ok)
         return failure('unreachable', [], await readErrorText(wellKnown));
+      // Read as the desktop probe does: a null body throws, as there.
       const advertised = (
         (await readJson(wellKnown, unreadable)) as { capabilities?: unknown }
       ).capabilities;
@@ -206,6 +245,8 @@ export function createCloudKeyStatusPort(options: {
       return failure('unreachable', [], thrownText(error));
     }
     signal.throwIfAborted();
+    // Refused by policy, as the daemon account probe's bearer check does
+    // (isCloudAccountBearerKey): printable ASCII only, never sent otherwise.
     if (!/^[\x20-\x7e]+$/.test(apiKey))
       return failure(
         'invalid',
@@ -227,6 +268,8 @@ export function createCloudKeyStatusPort(options: {
       );
       if (!account.ok) {
         const refused = account.status === 401 || account.status === 403;
+        // The keyed reply may echo the key in a spelling redaction cannot
+        // match, so none of its text is carried: fixed text per status.
         return failure(
           refused ? 'unauthorized' : 'unreachable',
           capabilities,
@@ -244,6 +287,7 @@ export function createCloudKeyStatusPort(options: {
       const missing = REQUIRED_CANOPY_CLOUD_CAPABILITIES.filter(
         (capability) => !effective.includes(capability),
       );
+      // A null body throws here, as in the desktop probe; finish() bounds it.
       const cloudStatus = {
         capabilities: effective,
         account: payload.account ?? null,
@@ -258,6 +302,7 @@ export function createCloudKeyStatusPort(options: {
         : { valid: true, cloudStatus };
     } catch (error) {
       if (signal.aborted) throw error;
+      // Only this module's own texts: never a thrown message about the keyed reply.
       const text = thrownText(error);
       return failure(
         'unreachable',
@@ -269,6 +314,7 @@ export function createCloudKeyStatusPort(options: {
     }
   }
   return {
+    // A blank or absent key never leaves: the daemon probes no stored key here.
     validate: async (secret, { signal }) => {
       const apiKey = secret?.trim() ?? '';
       if (!apiKey)

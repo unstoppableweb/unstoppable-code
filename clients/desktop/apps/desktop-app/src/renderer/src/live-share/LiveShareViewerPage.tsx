@@ -18,12 +18,10 @@ import {
   type AvatarStackPerson,
 } from '@canopy/ui-shared/components';
 import { LiveShareViewerBar } from '@canopy/ui-app/sharing';
-import { PageTitlebar } from '@/components/shared/PageTitlebar';
 import { useCanopyCloudAccountState } from '@/hooks/useCanopyCloudAccountState';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { z } from 'zod';
 import { LiveShareFilesPanel } from './LiveShareFilesPanel';
-import { forgetLiveShareRoots } from './live-share-roots';
 import {
   LIVE_SHARE_COMMENTS_SUBSCRIPTION,
   LIVE_SHARE_TRANSCRIPT_SUBSCRIPTION,
@@ -47,6 +45,18 @@ import {
   useLiveShareViewerStore,
 } from './live-share-viewer-store';
 
+/*
+ * A viewer's view of a live share (CAN-10120, D6, D16, D22): the owner's
+ * chats and saved files, read-only, in the same chat list and file preview
+ * the owner's frame uses, mounted under `WorkspaceAccessContext` with the
+ * `live-share` reason so no control sends, edits, runs or approves.
+ *
+ * The composer is the standard one in a viewer mode (CAN-10119, D25): what a
+ * viewer sends is a comment in the owner's comment store, shown to the owner
+ * and every viewer, and never reaches the agent. To the viewer it is just
+ * the chat: no "comment" label anywhere.
+ */
+
 const ListSchema = z.object({
   chats: z.array(LiveShareChatSummarySchema),
   approvals: z.array(LiveSharePendingApprovalSchema),
@@ -59,14 +69,17 @@ const FrameSchema = z.union([
   z.object({ kind: z.literal('end') }),
 ]);
 
+/** How long the page waits on the live stream before loading anyway. */
 const SUBSCRIBE_GRACE_MS = 5_000;
 
+/** A connection state, centred: the shared empty state (CAN-10560). */
 function CenterState({
   mark,
   title,
   detail,
   children,
 }: {
+  /** The owner's avatar, when the state is about their computer. */
   readonly mark?: JSX.Element;
   readonly title: string;
   readonly detail?: string;
@@ -88,6 +101,11 @@ function CenterState({
   );
 }
 
+/**
+ * Today's view, for an owner on an earlier version that doesn't publish
+ * its layout (CAN-10565): the chats as tabs, full width, and the files panel
+ * beside them when the viewer opens it. Mixed versions always join.
+ */
 function LegacyViewerBody({
   chats,
   status,
@@ -97,8 +115,12 @@ function LegacyViewerBody({
 }): JSX.Element {
   const view = useLiveShareView();
   const [chatId, setChatId] = useState<string | null>(null);
+  // The files panel waits until the viewer opens it (CAN-10561), and stays
+  // mounted once opened so reopening keeps the open file.
   const [filesOpen, setFilesOpen] = useState(false);
   const [filesMounted, setFilesMounted] = useState(false);
+  // Keep the chat in view while it's listed; otherwise show the first (a
+  // share opened before its first chat, or an archive).
   const shown =
     chatId !== null && chats.some((chat) => chat.chatId === chatId)
       ? chatId
@@ -177,19 +199,23 @@ export function LiveShareViewerPage({
   const [approvals, setApprovals] = useState<
     readonly LiveSharePendingApproval[]
   >([]);
+  // Chat pages are read once the live stream is open (or failed to open),
+  // so any change the stream misses is already in the page.
   const [subscribed, setSubscribed] = useState(false);
+  // Bumped to read the pages again (a subscribe that succeeded late).
   const [pageReload, setPageReload] = useState(0);
   const [loaded, setLoaded] = useState(false);
+  /** The owner's computer ended the chat updates (they stay as last seen). */
   const [updatesEnded, setUpdatesEnded] = useState(false);
 
   useEffect(() => {
     void window.api.liveShare.viewer({ type: 'open', grantId });
     return (): void => {
-      forgetLiveShareRoots(grantId);
       void window.api.liveShare.viewer({ type: 'close', grantId });
     };
   }, [grantId]);
 
+  // Once connected: the chat list, then live changes for every chat.
   useEffect(() => {
     if (status !== 'connected') return undefined;
     let cancelled = false;
@@ -213,6 +239,8 @@ export function LiveShareViewerPage({
       });
     setUpdatesEnded(false);
     setSubscribed(false);
+    // A reply that stalls doesn't keep the chat empty: the page loads after
+    // a short wait regardless.
     let graceFired = false;
     const grace = setTimeout(() => {
       graceFired = true;
@@ -229,7 +257,9 @@ export function LiveShareViewerPage({
       .then((result) => {
         clearTimeout(grace);
         if (cancelled) return;
+        // Without live changes the page still loads, marked not updating.
         if (!result.ok) setUpdatesEnded(true);
+        // The page loaded before the stream opened: read it once more.
         else if (graceFired) setPageReload((count) => count + 1);
         setSubscribed(true);
       })
@@ -253,6 +283,7 @@ export function LiveShareViewerPage({
     };
   }, [grantId, status]);
 
+  // Viewers' messages, once for every chat of the view.
   useEffect(() => {
     if (status !== 'connected') return undefined;
     void window.api.liveShare
@@ -275,6 +306,7 @@ export function LiveShareViewerPage({
     };
   }, [grantId, status]);
 
+  // The chat list and approvals; each chat view takes its own messages.
   useEffect(
     () =>
       onLiveShareFrames(grantId, (subscriptionId, frame) => {
@@ -320,15 +352,14 @@ export function LiveShareViewerPage({
   const following = useLiveShareFollowStore(
     (state) => state.following[grantId] ?? true,
   );
-  const context = useLiveShareFollowStore(
-    (state) => state.latest[grantId]?.context ?? null,
-  );
   const hereByChat = useLiveShareViewerStore(
     (state) => state.hereByChat[grantId],
   );
   const keyedPeople = useLiveShareViewerStore((state) => state.people[grantId]);
   const readerName =
     useCanopyCloudAccountState().account?.account?.name?.trim() || null;
+  // The other people in the chats this view has open: everyone in them the
+  // share names, but the reader.
   const others = useMemo((): readonly AvatarStackPerson[] => {
     const keys = new Set(Object.values(hereByChat ?? {}).flat());
     return (keyedPeople ?? []).flatMap((person) =>
@@ -395,6 +426,7 @@ export function LiveShareViewerPage({
 
   const reconnecting = status === 'reconnecting' || status === 'offline';
   const serves = connection?.serves ?? [];
+  // An owner on an earlier version publishes no layout: today's view.
   const follows = serves.includes(LIVE_SHARE_HELLO_FEATURES.layout);
   return (
     <LiveShareViewContext.Provider value={view}>
@@ -403,36 +435,35 @@ export function LiveShareViewerPage({
         data-testid="live-share-viewer"
         data-follows={follows ? 'true' : 'false'}
       >
-        <PageTitlebar height="content" divider dragRegion={false}>
-          <div className="px-3">
-            <LiveShareViewerBar
-              title={connection?.title ?? row?.title ?? ''}
-              ownerName={ownerName}
-              ownerImage={row?.ownerImage ?? null}
-              entryName={row?.entryName ?? null}
-              context={row?.kind === 'worktree' ? context : null}
-              connected={status === 'connected'}
-              reconnecting={reconnecting}
-              notUpdating={!reconnecting && updatesEnded}
-              follow={
-                follows
-                  ? {
-                      following,
-                      onFollow: (): void => followLiveShareOwner(grantId),
-                      onStopFollowing: (): void =>
-                        setLiveShareFollowing(grantId, false),
-                    }
-                  : null
-              }
-              others={others}
-              {...(!serves.includes(LIVE_SHARE_HELLO_FEATURES.room) &&
-                connection?.viewing !== undefined && {
-                  fallbackCount: connection.viewing,
-                })}
-              onClose={closeLiveShare}
-            />
-          </div>
-        </PageTitlebar>
+        <Surface variant="section" boundary="bottom" padding="compact">
+          <LiveShareViewerBar
+            title={connection?.title ?? row?.title ?? ''}
+            ownerName={ownerName}
+            ownerImage={row?.ownerImage ?? null}
+            entryName={row?.entryName ?? null}
+            connected={status === 'connected'}
+            reconnecting={reconnecting}
+            notUpdating={!reconnecting && updatesEnded}
+            follow={
+              follows
+                ? {
+                    following,
+                    onFollow: (): void => followLiveShareOwner(grantId),
+                    onStopFollowing: (): void =>
+                      setLiveShareFollowing(grantId, false),
+                  }
+                : null
+            }
+            others={others}
+            // The stack's people come from the room: an owner on an earlier
+            // version serves none, so its count stays.
+            {...(!serves.includes(LIVE_SHARE_HELLO_FEATURES.room) &&
+              connection?.viewing !== undefined && {
+                fallbackCount: connection.viewing,
+              })}
+            onClose={closeLiveShare}
+          />
+        </Surface>
         <div
           className={`flex min-h-0 flex-1 ${reconnecting ? 'opacity-60' : ''}`}
           aria-busy={reconnecting}

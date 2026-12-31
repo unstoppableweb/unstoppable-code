@@ -5,16 +5,21 @@ import type {
 } from './search';
 
 export interface AgentActionScopeRefinement {
+  /** Extra fields this action hides, in its fields and every example. */
   hiddenFields?: readonly string[];
+  /** Explicit target fields exempt from the global hidden fields for this action. */
   visibleFields?: readonly string[];
+  /** Replace the global scope description for explicit-target actions. */
   scopeSummary?: string;
   scopeNote?: string;
+  /** Notes appended after the scope note. */
   trailingNotes?: readonly string[];
 }
 
 export interface ScopeAgentActionCatalogOptions<
   TAction extends AgentActionSearchResultAction,
 > {
+  /** Fields the trusted runtime supplies, hidden from every action and example. */
   hiddenFields: readonly string[];
   scopeSummary: string;
   scopeNote: string;
@@ -23,6 +28,10 @@ export interface ScopeAgentActionCatalogOptions<
   refineAction?: (action: TAction) => AgentActionScopeRefinement | undefined;
 }
 
+/**
+ * Hide fields from one search result action: from its field lists, its
+ * example, and every additional example.
+ */
 export function hideAgentActionFields<
   TAction extends AgentActionSearchResultAction,
 >(action: TAction, hiddenFields: ReadonlySet<string>): TAction {
@@ -43,6 +52,10 @@ export function hideAgentActionFields<
   };
 }
 
+/**
+ * Project a catalog search result onto a scoped agent surface: hide the
+ * runtime-supplied fields, describe the applied scope, and window the result.
+ */
 export function scopeAgentActionCatalog<
   TAction extends AgentActionSearchResultAction,
 >(

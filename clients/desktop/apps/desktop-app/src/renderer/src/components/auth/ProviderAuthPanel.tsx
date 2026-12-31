@@ -66,18 +66,39 @@ import {
 
 const TOKEN_SAVE_DEBOUNCE_MS = 600;
 
+// Shared by every GitHub panel: a reopened panel's read and saves wait behind
+// the unmount flush or deferred clear of the panel it replaced, so that write
+// cannot land after a newer edit or leave a stale token on screen.
 let gitHubPatWriteQueue: Promise<void> = Promise.resolve();
 
 type GitHubAuthMode = 'pat' | 'oauth';
 
 export type AuthProviderId = 'github' | 'codex' | 'claude';
 
+/**
+ * `panel` is a standalone block with its own heading, for hosts such as the
+ * onboarding wizard. `row` is one settings row for a `SettingsGroup` on
+ * Settings → Accounts: mark, name, and status line on the leading side, the
+ * sign-in action on the trailing side, and any provider detail under it.
+ * `card` (GitHub only) is the rows of GitHub on this computer on the Git
+ * page: the sign-in row, then its sign-in method and, in token mode, the
+ * token, each a row of its own.
+ */
 export type ProviderAuthPanelLayout = 'panel' | 'row' | 'card';
 
 interface ProviderAuthPanelProps {
   provider: AuthProviderId;
+  /**
+   * Notified each time the underlying auth status flips. Onboarding uses
+   * this to enable "Continue" once the user is authenticated.
+   */
   onStatusChange?: (authenticated: boolean) => void;
+  /** Optional dense layout for embedding in narrower modal bodies. */
   compact?: boolean;
+  /**
+   * GitHub's layout; defaults to `panel`. Claude and Codex always draw the
+   * panel: their Settings row is `ProviderSignInRow` on Providers.
+   */
   layout?: ProviderAuthPanelLayout;
 }
 
@@ -114,10 +135,12 @@ export function ProviderAuthPanel({
   );
 }
 
+/** Live connection state beside the provider name: green when signed in. */
 function StatusDot({ ok }: { ok: boolean }): JSX.Element {
   return <ProviderStatusDot tone={ok ? 'connected' : 'failed'} />;
 }
 
+/** Show / hide control for a masked token field. */
 function TokenVisibilityButton({
   visible,
   onToggle,
@@ -261,6 +284,11 @@ function isGitHubAuthMode(value: string): value is GitHubAuthMode {
   return value === 'oauth' || value === 'pat';
 }
 
+/**
+ * The required permissions the active GitHub credential lacks, named for a
+ * notice in the sign-in row. Nothing while the check runs, fails, or reads a
+ * fine-grained token whose scopes it cannot see.
+ */
 function missingRequiredPermissions(
   permissions: GitHubPermissionsStatus | null,
 ): readonly GitHubPermission[] {
@@ -286,6 +314,7 @@ function GitHubAuthPanel({
   const loading = ghStatus === null;
   const methodSelectId = useId();
 
+  // GitHub PAT state
   const [patValue, setPatValue] = useState('');
   const [savedPatValue, setSavedPatValue] = useState('');
   const [patStorageFailure, setPatStorageFailure] =
@@ -301,10 +330,22 @@ function GitHubAuthPanel({
   const patEditRevisionRef = useRef(0);
   const patReadRequestRef = useRef(0);
   const patSaveRequestRef = useRef(0);
+  // GitHub PAT <-> OAuth toggle state. `mode` is local UI state; the underlying
+  // PAT file is the source of truth. Mode is initialised from PAT presence
+  // after the initial load, then user-driven from there.
   const [ghMode, setGhMode] = useState<GitHubAuthMode | null>(null);
+  // Tracks whether the user just toggled PAT -> OAuth in this session. Set on
+  // toggle, cleared if they toggle back. Required so we only deferred-clear
+  // the PAT after an *intentional* OAuth switch.
   const switchedFromPatToOauthRef = useRef(false);
+  // When `true`, the stored PAT will be cleared when this panel goes away:
+  // on unmount, or when the Settings page that keeps it is hidden. Set once
+  // OAuth has been validated after the user toggled away from PAT mode, and
+  // reset by the clear it sends.
   const [pendingClearPat, setPendingClearPat] = useState(false);
 
+  // Permissions reflect the currently-selected mode only — the probe never
+  // falls back to the other source.
   const permissions = useGitHubPermissions(ghMode, permissionsKey);
 
   const patAuthenticated =
@@ -326,12 +367,19 @@ function GitHubAuthPanel({
     void window.api
       .refreshGitHubCredentials()
       .then(() => {
+        // Notify other surfaces only after the main process has discarded
+        // credentials and API results belonging to the previous account.
         notifyGitHubConnectionChanged();
       })
-      .catch(() => {})
+      .catch(() => {
+        // Best-effort refresh. The local status probes below still reflect the
+        // CLI's current state even if the cache-reset IPC unexpectedly fails.
+      })
       .finally(() => {
         invalidateGitHubCliStatusCache();
         setGhRefreshKey((k) => k + 1);
+        // Re-probe permissions: a fresh gh CLI login changes the effective
+        // token used by `resolveGitHubToken`'s fallback.
         invalidateGitHubPermissionsCache();
         setPermissionsKey((k) => k + 1);
       });
@@ -448,12 +496,21 @@ function GitHubAuthPanel({
     latestPatRef.current = patValue;
   }, [patValue]);
 
+  // Initialise the GitHub auth mode once the PAT has loaded. After that the
+  // mode is user-driven via the toggle.
   useEffect(() => {
     if (patLoaded && ghMode === null) {
       setGhMode(patValue.length > 0 ? 'pat' : 'oauth');
     }
   }, [patLoaded, patValue, ghMode]);
 
+  // Detect "CLI-managed auth validated" after a PAT -> OAuth toggle. The
+  // gh status check already runs with Canopy's PAT injection stripped, so
+  // an `authenticated: true` result here means some non-Canopy credential
+  // is in effect — either gh's credential store, or an externally-set
+  // GH_TOKEN/GITHUB_TOKEN (envOverride). Both qualify: in the env-var case
+  // the user has chosen to manage auth themselves and the Login button is
+  // hidden anyway, so clearing the stored PAT is the correct cleanup.
   useEffect(() => {
     if (
       ghMode === 'oauth' &&
@@ -475,12 +532,15 @@ function GitHubAuthPanel({
         setPendingClearPat(false);
       }
       setGhMode(next);
+      // Force a fresh permissions probe against the newly-selected source.
       invalidateGitHubPermissionsCache();
       setPermissionsKey((k) => k + 1);
     },
     [ghMode],
   );
 
+  // Mirror pendingClearPat into a ref so the unmount cleanup reads the
+  // latest value (effect closure below captures refs only).
   const pendingClearPatRef = useRef(pendingClearPat);
   useEffect(() => {
     pendingClearPatRef.current = pendingClearPat;
@@ -493,8 +553,19 @@ function GitHubAuthPanel({
         clearTimeout(patSaveTimer.current);
         patSaveTimer.current = null;
       }
+      // Deferred PAT clear: only fires when the user toggled PAT -> OAuth in
+      // this session AND OAuth was validated (gh CLI reports authed without
+      // the Canopy-injected GH_TOKEN). Clearing here also invalidates the
+      // env-injection cache via the save handler so subsequent spawns no
+      // longer see GH_TOKEN.
       const clearPat = pendingClearPatRef.current;
       if (clearPat) {
+        // This cleanup also runs each time a kept Settings page is hidden,
+        // and the panel's state outlives the hide. The replace the person
+        // started ends with the one clear it sends: a later hide would
+        // otherwise delete a token stored since. The switch is forgotten as
+        // well, or the token still in state would arm the clear again when
+        // the page is shown.
         pendingClearPatRef.current = false;
         switchedFromPatToOauthRef.current = false;
         setPendingClearPat(false);
@@ -507,6 +578,10 @@ function GitHubAuthPanel({
             );
             if (result.success) notifyGitHubConnectionChanged();
           } finally {
+            // The flush stands in for the debounced save the edit was waiting
+            // on, so it ends that save's busy state: a hidden panel is shown
+            // again with it, and reads the stored token again then. A newer
+            // edit owns the flag instead.
             if (
               tokenToFlush !== null &&
               patSaveTimer.current === null &&
@@ -541,8 +616,12 @@ function GitHubAuthPanel({
       <StatusDot ok={ghStatus.authenticated} />
     ) : null;
 
+  // The main action. CLI-managed (OAuth) mode only, and hidden when a
+  // GH_TOKEN/GITHUB_TOKEN env var masks the credential store (gh auth login
+  // refuses to run).
   const connectButton =
     !loading && ghMode === 'oauth' && !ghStatus?.envOverride ? (
+      // A filled capsule in the row, like Claude's and Codex's.
       <QuietSecondaryButtons value={false}>
         <Button
           onClick={(): void => setLoginOpen(true)}
@@ -602,9 +681,13 @@ function GitHubAuthPanel({
   ) : null;
 
   if (layout === 'card') {
+    // Session replay blocks the username, not the copy around it.
     const username = ghStatus?.username ? (
       <span className={POSTHOG_REPLAY_BLOCK_CLASS}>{ghStatus.username}</span>
     ) : null;
+    // The dot after the name (forms.md: a connection row shows its state as
+    // a dot after its name): none while the saved token or the CLI is read,
+    // blue while a token saves, red when it can't be saved or read.
     let subtitle: ReactNode;
     let tone: ProviderStatusDotTone | null;
     if (ghMode === 'pat') {
@@ -749,6 +832,8 @@ function GitHubAuthPanel({
             )}
           </SettingsRow>
         )}
+        {/* A failed token read or write outside token mode still asks to
+            try again, in the sign-in method's place. */}
         {ghMode !== 'pat' && (patStorageFailure || patError) ? (
           <SettingsRow label="Personal access token">
             <SecureStorageNotice
@@ -769,6 +854,7 @@ function GitHubAuthPanel({
   }
 
   if (row) {
+    // Session replay blocks the username, not the copy around it.
     const signedInAsUsername: ReactNode = ghStatus?.username ? (
       <>
         Signed in as{' '}
@@ -846,6 +932,8 @@ function GitHubAuthPanel({
             }
           />
         )}
+        {/* Permissions render in both modes and probe only the selected
+            credential source, so scopes stay aligned with the active mode. */}
         {ghMode !== null && (
           <GitHubPermissionsSection permissions={permissions} layout="row" />
         )}
@@ -877,11 +965,14 @@ function GitHubAuthPanel({
           GitHub
         </Heading>
         {statusDot}
+        {/* Primary CTA pinned top-right (matches the other account tiles). */}
         {connectButton}
       </div>
 
+      {/* CLI Managed <-> PAT toggle */}
       {modeControl}
 
+      {/* CLI Managed (OAuth) view */}
       {ghMode === 'oauth' && (
         <Stack gap="item">
           {loading && (
@@ -931,10 +1022,14 @@ function GitHubAuthPanel({
               </p>
             )}
 
+          {/* The Login/Change-account CTA lives in the card header (top-right).
+              It is hidden there when an env var masks the credential store, since
+              `gh auth login` refuses to run while GH_TOKEN/GITHUB_TOKEN is set. */}
           {pendingClearNote}
         </Stack>
       )}
 
+      {/* PAT view */}
       {ghMode === 'pat' && (
         <FormField id={patInputId} label="Personal access token">
           {(control) => (
@@ -967,6 +1062,8 @@ function GitHubAuthPanel({
         </FormField>
       )}
 
+      {/* Permissions render in both modes and probe only the selected
+          credential source, so scopes stay aligned with the active mode. */}
       {ghMode !== null && (
         <GitHubPermissionsSection permissions={permissions} layout="panel" />
       )}
@@ -1040,6 +1137,11 @@ function GitHubPermissionsSection({
   );
 }
 
+/**
+ * The permissions check's failure in our words: a token rejection is already
+ * copy of ours, while any other failure quotes the GitHub API's own text,
+ * which settings never show.
+ */
 function githubPermissionsErrorCopy(error: string | null): string | null {
   if (!error) return null;
   if (error.startsWith('Unable to verify GitHub permissions')) {
@@ -1067,6 +1169,7 @@ interface PermissionRowProps {
   permission: GitHubPermission;
 }
 
+/** One scope: its state dot, name, and whether it is required, then why. */
 function PermissionRow({ permission }: PermissionRowProps): JSX.Element {
   return (
     <li className="flex items-start gap-2.5">

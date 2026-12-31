@@ -14,6 +14,7 @@ import {
   withProcessBuildArtifacts,
 } from './lib/windows-process-helper.mjs';
 
+// Keep native diagnostics visible even when a parent test only renders Error.message.
 async function run(file, args, options) {
   try {
     return await runProcessBuildCommand(file, args, options);
@@ -41,7 +42,9 @@ let fresh = false;
 try {
   assertProcessHelper(root, arch);
   fresh = true;
-} catch {}
+} catch {
+  /* First or stale build. */
+}
 if (!fresh || process.argv[2] === '--test') {
   const programFiles = process.env['ProgramFiles(x86)'];
   const systemRoot = process.env.SystemRoot;
@@ -140,6 +143,8 @@ if (!fresh || process.argv[2] === '--test') {
       );
       const phases = [
         ...(arch === 'arm64' ? ['73', '74', '75', '76'] : []),
+        // CAN-10259: a blocked File query refuses when the test build's 6 s budget runs out;
+        // one answering after 3 s (past the old flat 2 s bound) completes.
         '77',
         '78',
         '79',
@@ -413,6 +418,7 @@ if (!fresh || process.argv[2] === '--test') {
             throw new Error(
               `ARM64 ProcessMachineTypeInfo refusal phase ${phase} cannot run because the observer's TokenOwner and TokenUser SIDs differ; rerun with an observer where TokenOwner == TokenUser.`,
             );
+          // CAN-10259: the only proof of the bounded File queries; never skip it.
           if (['77', '78', '79'].includes(phase))
             throw new Error(
               `Bounded File query phase ${phase} cannot run because the observer's TokenOwner and TokenUser SIDs differ; rerun with an observer where TokenOwner == TokenUser.`,
@@ -643,6 +649,7 @@ if (!fresh || process.argv[2] === '--test') {
             '29',
             '30',
             '31',
+            // CAN-10259: answers after 3 s, inside the test budget, and completes.
             '79',
           ].includes(phase)
         ) {

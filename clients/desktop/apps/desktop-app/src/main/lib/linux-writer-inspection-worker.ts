@@ -8,6 +8,7 @@ import {
 
 interface InspectionWorkerData {
   input: LinuxWriterInspectionInput;
+  /** Where /proc is read from; tests point it at a fixture tree. */
   procRoot: string;
 }
 
@@ -54,6 +55,7 @@ function isInspectionWorkerData(value: unknown): value is InspectionWorkerData {
 }
 
 function inspect(data: unknown): LinuxWriterInspectionResult {
+  // Unreadable input proves nothing: the removal is refused as incomplete.
   if (!isInspectionWorkerData(data))
     return {
       ok: false,

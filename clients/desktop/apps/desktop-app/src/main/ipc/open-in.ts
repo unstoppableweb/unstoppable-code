@@ -47,6 +47,10 @@ function launchVisibleApp(
       reject(new Error(APP_LAUNCH_NO_LONGER_AVAILABLE_MESSAGE));
       return;
     }
+    // Independent GUI ownership: never register this child with terminal, script,
+    // or provider cleanup. Detached POSIX groups survive parent quit; ignored
+    // stdio and unref prevent a launched app from keeping Electron alive. Existing
+    // worktree cleanup protects the current process's descendants by identity.
     const child = spawn(command, args, {
       ...(cwd ? { cwd } : {}),
       ...(os === 'linux'
@@ -56,6 +60,7 @@ function launchVisibleApp(
                 includeCanopySecrets: false,
                 environment: false,
               }),
+              // External applications use the same user PATH as discovery.
               PATH: getLoginShellPath(),
             },
           }
@@ -89,6 +94,11 @@ function launchVisibleApp(
     });
   });
 }
+
+/*
+ * The window's calls as owners, so App Advisor's actions in Electron main
+ * make the same ones (CAN-6003).
+ */
 
 export function getWorktreePathForCaller(
   request: GetWorktreePathRequest,
@@ -146,6 +156,10 @@ export function registerOpenInHandlers(): void {
       await guardBotEntry(request.projectId);
       const cwd = resolveWorktreeCwd(request.projectId, request.worktreeId);
 
+      // The renderer relies on the exact wording of this message to drive its
+      // "refresh the Applications settings" recovery flow when an app has been
+      // uninstalled since detection ran. The shared constant lives in
+      // `@canopy/desktop-shared/types`.
       const installedApps = await detectInstalledApps();
       if (!installedApps.some((app) => app.id === request.appId)) {
         throw new Error(APP_LAUNCH_NO_LONGER_AVAILABLE_MESSAGE);
@@ -177,6 +191,10 @@ export function registerOpenInHandlers(): void {
       event,
       request: ListWorktreeRepoEntriesRequest,
     ): Promise<WorktreeRepoEntryData[]> => {
+      // CAN-9912: this computer's own windows list on the daemon only, unless
+      // main knows the daemon does not hold the workspace (a residual: remove
+      // when these kinds move to the daemon). Remote Control keeps the
+      // in-process listing (CAN-8398).
       if (!isRemoteBridgeSender(event.sender)) {
         return listWorktreeRepoEntriesInDaemon(request, () =>
           listWorktreeRepoEntriesInProcess(request),

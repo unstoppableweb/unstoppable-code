@@ -27,6 +27,7 @@ function promptIcon(Icon: AppIcon): JSX.Element {
   );
 }
 
+/** App icon glyph per generic fallback prompt id (for tests and reuse). */
 export const GENERIC_PROMPT_ICON_GLYPHS: Readonly<Record<string, AppIcon>> = {
   'generic-1': WrenchIcon,
   'generic-2': BugReportIcon,
@@ -37,6 +38,8 @@ export const GENERIC_PROMPT_ICON_GLYPHS: Readonly<Record<string, AppIcon>> = {
   'generic-home-2': KanbanIcon,
   'generic-home-3': DocumentPencilIcon,
   'generic-home-4': Mail,
+  // Deliberately not BugReportIcon: that glyph signals debugging on a
+  // non-technical spreadsheet prompt in the zero-setup Home surface.
   'generic-home-5': DataUsageIcon,
   'generic-home-6': CodeMediumIcon,
 };

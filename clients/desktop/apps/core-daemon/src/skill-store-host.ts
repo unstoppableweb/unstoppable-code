@@ -97,7 +97,6 @@ import type { DaemonSkillCollectionPort } from './catalog-collection-package-ins
 import {
   getCustomSkillNameValidationError,
   getSkillFilePathValidationError,
-  isInstalledSkillSourceId,
   type AvailableSkill,
 } from '@canopy/protocol/skills';
 import {
@@ -114,27 +113,50 @@ import {
   type SkillHostRefusalReason,
   SKILL_HOST_PUBLISH_APPROVAL_MAX_TIMEOUT_MS,
 } from './skill-host-channel';
-import type { DaemonSkillInstallStateRead } from './skill-install-state';
 import { createSkillOrgCopyHandlers } from './skill-org-copy-writes';
+
+/*
+ * CAN-9911 B' PR3a: core-daemon's binding of the `<data>/skills` write core's
+ * store ports. INERT: daemon.ts does not import it, so a running daemon binds
+ * nothing and Electron main stays the store's only writer. The service ports
+ * (receipts, resource context, shared-item ledger, cloud reads) stay unbound,
+ * and the core throws before it uses one. GitHub reads use the allowlisted
+ * client under `skill.discover` (off in local-only and self-host builds, as
+ * main's tree reads are); it sends no credentials, so the token is null.
+ */
 
 const SKILL_FILE_MAX_BYTES = 16 * 1024 * 1024;
 const GITHUB_TREE_MAX_BYTES = 8 * 1024 * 1024;
 
 export interface DaemonSkillStoreInputs {
+  /** The data root whose `skills` folder the core writes. */
   readonly dataRoot: string;
+  /** The bundled skills `build:core-daemon` staged beside the daemon. */
   readonly bundledSkillsDir: string;
   readonly brand: {
     readonly internalName: string;
     readonly displayName: string;
   };
   readonly logWarn: (message: string, context?: unknown) => void;
+  /** Test seam: the public GitHub reads. */
   readonly github?: AllowlistedHttpsClient;
+  /**
+   * Optional GitHub token source (GITHUB_TOKEN / GH_TOKEN, else bundled `gh`
+   * login) for private-repository skill installs; absent means public reads only.
+   */
   readonly githubToken?: () => Promise<string | null>;
 }
 
 const VALID_GITHUB_TOKEN = /^[\x21-\x7e]{1,4096}$/;
 const GITHUB_AUTH_HEADER = /^(?:bearer|token) (.+)$/i;
 
+/**
+ * Extracts a validated GitHub token from an optional `Authorization` header
+ * (`Bearer <token>` or `token <token>`). Absent `Authorization` returns
+ * `null`; any present own `Authorization` property (case-insensitive, including
+ * `undefined` or non-string values), duplicate, malformed, or unsupported
+ * scheme fails closed without reflecting credential bytes in the error message.
+ */
 function extractGitHubAuthToken(
   headers?: Readonly<Record<string, unknown>>,
 ): string | null {
@@ -162,8 +184,14 @@ function extractGitHubAuthToken(
   return match[1];
 }
 
+/**
+ * Resolves the GitHub token for daemon skill reads: validated `GITHUB_TOKEN`
+ * or `GH_TOKEN` from the daemon environment, else the bundled `gh auth token`
+ * (no shell, launch allowlist env, bounded in time). Never logged or returned.
+ */
 export function daemonSkillGitHubToken(
   environment: Readonly<Record<string, string | undefined>>,
+  /** The tokens startup removed from the daemon's environment (main.ts). */
   ambient: Readonly<{ GITHUB_TOKEN?: string; GH_TOKEN?: string }> = {},
 ): () => Promise<string | null> {
   let located: { readonly path: string | null } | undefined;
@@ -233,6 +261,7 @@ function isTreeEntry(value: unknown): value is SkillStoreGitHubTreeEntry {
   );
 }
 
+/** The store ports only; `bindDaemonSkillStore` binds them. */
 export function daemonSkillStorePorts(
   inputs: DaemonSkillStoreInputs,
 ): Partial<SkillStoreHostPorts> {
@@ -243,7 +272,7 @@ export function daemonSkillStorePorts(
       callId: 'skill.discover',
       allowedHosts: ['api.github.com', 'raw.githubusercontent.com'],
       userAgent: 'canopy-skills',
-      timeoutMs: 30_000,
+      timeoutMs: 30_000, // the client's cap; main allows 15 s per hop
     });
 
   const githubToken = async (): Promise<string | null> =>
@@ -260,6 +289,7 @@ export function daemonSkillStorePorts(
     for (const candidate of branch ? [branch] : ['main', 'master']) {
       signal?.throwIfAborted();
       try {
+        // As main: a branch may hold `/`, so only the owner and repo are encoded.
         const url = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${candidate}?recursive=1`;
         const body = await githubRead(github, url, GITHUB_TREE_MAX_BYTES, {
           token,
@@ -305,6 +335,8 @@ export function daemonSkillStorePorts(
       atomicFile.writeFileAtomicallySync(target, data, options),
     syncDirectory: (directory) => atomicFile.syncDirectory(directory),
     syncTreeDurably: (root) => atomicFile.syncTreeDurably(root),
+    // Only the GitHub token the installer sets is carried, to its own host;
+    // unsupported or malformed Authorization headers fail closed.
     httpsGetBuffer: async (url, options) => {
       const token = extractGitHubAuthToken(options?.headers);
       return githubRead(github, url, SKILL_FILE_MAX_BYTES, { token });
@@ -325,6 +357,8 @@ export function daemonSkillStorePorts(
       getSkillFilePathValidationError(filePath),
     getGitHubToken: githubToken,
     fetchGitHubTree,
+    // Main's discovery over the same tree: every SKILL.md's name and
+    // description, first name wins, internal skills left out.
     discoverSkillsFromGitHub: async (owner, repo, branch, subPath, signal) => {
       const token = await githubToken();
       const { tree, resolvedBranch } = await fetchGitHubTree(
@@ -373,6 +407,7 @@ export function daemonSkillStorePorts(
             sourcePath: entry.path.split('/').slice(0, -1).join('/') || '.',
           });
         } catch {
+          // Main skips a skill whose SKILL.md can't be read or parsed.
           signal?.throwIfAborted();
         }
       }
@@ -381,9 +416,19 @@ export function daemonSkillStorePorts(
   };
 }
 
+/** Binds the store ports once; the core refuses a second binding of any. */
 export function bindDaemonSkillStore(inputs: DaemonSkillStoreInputs): void {
   configureSkillStoreHost(daemonSkillStorePorts(inputs));
 }
+
+/*
+ * CAN-9911 PR3a-2c: the skill service's host ports, answered by Electron
+ * main over the skill host channel. UNBOUND: only `bindSkillHostServicePorts`
+ * binds them, and nothing calls it. They live in this unrouted binding, the
+ * one daemon file the skill writer's seam test lets reach the writer. Every
+ * request is screened against the wire contract before it goes; a refusal is
+ * a fixed error and never a guess.
+ */
 
 type ServicePortName =
   | 'fetchRiskAssessment'
@@ -403,8 +448,10 @@ type ServicePortName =
   | 'recordSharedItemLocalUninstallDurably';
 export type SkillHostServicePorts = Pick<SkillStoreHostPorts, ServicePortName>;
 
+/** The daemon operation a request serves, set by the handler that runs it. */
 export interface SkillHostOperation {
   readonly parentId: number;
+  /** A remove's request key, carried to main's uninstall callback. */
   readonly admission?: string;
   readonly signal?: AbortSignal;
   readonly checkAbort?: () => void;
@@ -421,6 +468,8 @@ export function runSkillHostOperation<T>(
   return operation.run(current, run);
 }
 
+// Main's own refusal text for an access or context refusal, so the catalog
+// host still reads it as a refusal and the failure report skips it.
 const MAIN_REFUSALS: Partial<Record<SkillHostRefusalReason, string>> = {
   denied: 'Skill unavailable (access-removed)',
   changed: 'Skill unavailable (context-mismatch)',
@@ -435,6 +484,7 @@ export class SkillHostRefusedError extends Error {
 const invalid = (): SkillHostRefusedError =>
   new SkillHostRefusedError('invalid');
 
+/** Whether the wire carries these host values as they are (no transforms). */
 function carries<M extends SkillHostMethod>(
   method: M,
   params: unknown,
@@ -458,6 +508,7 @@ type Success<M extends SkillHostMethod> = Extract<
   SkillHostReply,
   { method: M; ok: true }
 >;
+/** Names a reply's record can't key: the channel refuses such a reply. */
 const PROTOTYPE_NAMES: ReadonlySet<string> = new Set([
   '__proto__',
   'constructor',
@@ -467,6 +518,7 @@ const isSignal = (value: AbortSignal | undefined): value is AbortSignal =>
   value !== undefined;
 
 type Snapshot = SkillHostParams<'assertSkillContextSnapshot'>['snapshot'];
+/** Main's snapshot string is the JSON of the wire tuple. */
 function parseSnapshot(text: string): Snapshot {
   let snapshot: unknown;
   try {
@@ -486,6 +538,7 @@ function receiptBinding(value: {
   return { accountId: value.accountId, receipt };
 }
 
+// Stricter than main's shape check: a plan the wire would refuse is no plan.
 function originPlan(value: unknown): SkillOriginPlan {
   const plan = SkillHostOriginPlanSchema.safeParse(value);
   if (!plan.success) throw invalid();
@@ -502,6 +555,7 @@ export function skillHostServicePorts(
   readonly service: SkillHostServicePorts;
   readonly peer: SkillStorePeerPorts;
 } {
+  // Each shared skill read: the request that read it, in which operation.
   const reads = new WeakMap<
     SharedSkillSource,
     { readonly requestId: number; readonly parentId: number }
@@ -512,6 +566,11 @@ export function skillHostServicePorts(
     return current.parentId;
   };
 
+  /**
+   * Screened against the wire contract first: host values, never trusted.
+   * Outside a daemon operation nothing is sent. An undo (`undoFor`, the
+   * operation it compensates) still goes after that operation was cancelled.
+   */
   async function ask<M extends SkillHostMethod>(
     method: M,
     raw: unknown,
@@ -543,6 +602,9 @@ export function skillHostServicePorts(
   }
 
   const service: SkillHostServicePorts = {
+    // A name the wire refuses, or a reply record could not key, is never
+    // sent. As main's: no answer at all (the check off, or failed) is {}, and
+    // once main answers, every name it did not rate is unknown.
     fetchRiskAssessment: async (source, skillNames) => {
       const eligible = [...new Set(skillNames)].filter(
         (name) =>
@@ -612,6 +674,7 @@ export function skillHostServicePorts(
         ).localIds,
       ),
     prepareSkillUninstall: async (localId, context) => {
+      // Bound to this remove's own admission in main (CAN-9911).
       const admission = operation.getStore()?.admission;
       const binding = await ask('prepareSkillUninstall', {
         localId,
@@ -661,7 +724,11 @@ export function skillHostServicePorts(
   };
 
   const peer: SkillStorePeerPorts = {
+    // Main's per-install gate: receipts recorded and share rechecked before
+    // the daemon copies a package's files; a refusal refuses the install.
     approvePackagePublish: async (gateId, folders, deadlineAtMs) => {
+      // Up to the caller's own deadline, within the Collection check budget
+      // (the channel caps this one method at 120 s, every other at 30 s).
       const timeoutMs =
         deadlineAtMs === undefined
           ? SKILL_HOST_PUBLISH_APPROVAL_MAX_TIMEOUT_MS
@@ -687,23 +754,26 @@ export function skillHostServicePorts(
     },
     skillResourceContextEnabled: () =>
       ask('skillResourceContextEnabled', {}).then((reply) => reply.result),
-    isInstalledSkillSourceId: (sourceId, provenance) => {
-      if (carries('isInstalledSkillSourceId', { sourceId })) {
-        const current = operation.getStore();
-        current?.checkAbort?.();
-        if (current?.signal?.aborted)
-          return Promise.reject(new SkillHostRefusedError('unavailable'));
-        return Promise.resolve(isInstalledSkillSourceId(sourceId));
-      }
-      return Promise.resolve(
+    isInstalledSkillSourceId: async (sourceId, provenance) => {
+      if (carries('isInstalledSkillSourceId', { sourceId }))
+        return ask('isInstalledSkillSourceId', { sourceId }).then(
+          (reply) => reply.result,
+        );
+      // A legacy URL id that kept a query, fragment or userinfo through its
+      // escaping is never sent cut down, and its lock entry never crosses (the
+      // source can hold credentials). The entry vouches for it here, under
+      // main's rule: an escaped url: or local: id has no `/` and is never a
+      // built-in or custom one. Without that entry it is not an installed
+      // source; a github: id only a hand-edited lock could hold is not one.
+      return (
         (provenance?.sourceType === 'url' ||
           provenance?.sourceType === 'local') &&
-          skillPaths.deriveSourceId(
-            provenance.sourceType,
-            provenance.source,
-          ) === sourceId,
+        skillPaths.deriveSourceId(provenance.sourceType, provenance.source) ===
+          sourceId
       );
     },
+    // As main's report: a skill context refusal is not a failure, and a
+    // report that fails never changes the caller's result.
     reportInstallFailure: async (error, source) => {
       try {
         if (
@@ -713,6 +783,7 @@ export function skillHostServicePorts(
           return {};
         const local = toAppError(error);
         if (!local) return {};
+        // The stream is pinned at v1: a code newer than it goes as app.unexpected.
         const code = skillHostFailureCode(local.code);
         const waits = getAppErrorDefinition(code).recovery === 'wait';
         const { appError } = await ask('reportInstallFailure', {
@@ -736,6 +807,7 @@ export function skillHostServicePorts(
         return {};
       }
     },
+    // Only a skill, from a team or organization share or a public link.
     recordSharedItemInstall: async (input) => {
       const { kind, sourceKind, remoteId, contentHash, localId } = input;
       if (kind !== 'skill' || !['shared', 'public'].includes(sourceKind))
@@ -762,6 +834,9 @@ export function skillHostServicePorts(
       });
       return detail;
     },
+    // Main keeps the full detail it read and the undo it can run; only the
+    // read's and the record's request numbers cross. A read names only a
+    // record in its own operation; main may see one read in several records.
     recordSharedSkillInstall: async (
       detail,
       localId,
@@ -804,17 +879,32 @@ export function skillHostServicePorts(
   return { service, peer };
 }
 
+/**
+ * CAN-9911 PR3a-2c: binds the service ports to Electron main over the skill
+ * host channel. Explicit: nothing calls it, at module load or anywhere else.
+ */
 export function bindSkillHostServicePorts(channel: SkillHostChannel): void {
   const { service, peer } = skillHostServicePorts(channel);
   configureSkillStoreHost(service);
   configureSkillStorePeer(peer);
 }
 
+/*
+ * CAN-9911 PR3a-2d: unrouted core-daemon handlers for the five catalog skill
+ * write instructions (`core.catalog.skill.{install,update,remove,custom.save,
+ * updates.check}`). Peer-gated to the launching desktop's proven connection,
+ * backed by `createCoreSkillCatalogHandlers` and injected `CatalogMutationRuns`.
+ * Kept in this unrouted binding (as PR3a-2c-ii did for the host adapters) so
+ * the skill writer's seam test stays pinned to one daemon file. INERT: nothing
+ * in `main.ts` or `daemon.ts` imports or composes this factory.
+ */
+
 export type SkillCatalogWriteHost = Pick<
   CoreSkillCatalogHost,
   'install' | 'update' | 'remove' | 'saveCustom' | 'checkUpdates'
 >;
 
+/** A skill service `{ success: false, error }` kept as a refusal's cause. */
 export class SkillWriteServiceResultError extends Error {
   override readonly name = 'SkillWriteServiceResultError';
   constructor(
@@ -839,6 +929,7 @@ const WRITE_PATH_INVALID =
 const WRITE_NOT_FOUND =
   /^(Skill ".*" (not found|no longer found in source)|SKILL\.md not found for ".*"|Built-in skill ".*" not found|File ".*" not found|Original skill ".*" does not exist)\.$/;
 
+/** Classifies a skill service failure message as main's catalog host does. */
 export function classifySkillWriteMessage(
   message: string,
   op: SkillCatalogWriteOperation,
@@ -931,6 +1022,7 @@ async function readSkillLockEntries(): Promise<ReadonlySet<string> | null> {
   return parsed?.state === 'current' ? new Set(parsed.entries.keys()) : null;
 }
 
+/** Only the launching desktop's proven peer holding `core.catalog.write`. */
 function assertSkillWritePeer({ caller }: CanopyHandlerContext): void {
   if (
     !isDesktopPeerCaller(caller) ||
@@ -960,6 +1052,8 @@ const AUTHORITATIVE_PEER_WRITES: ReadonlySet<SkillHostMethod> = new Set([
   'approvePackagePublish',
 ]);
 
+/* CAN-9911 PR3a-2e: isolated ledger registration and unrouted store-write handlers. */
+
 export const DAEMON_SKILL_STORE_WRITE_DOMAIN = 'core.catalog.skillStore';
 export const DAEMON_SKILL_STORE_WRITE_KINDS = [
   'core.catalog.skill.raw.write',
@@ -980,6 +1074,7 @@ export type DaemonSkillCatalogMutationKind =
   | CoreCatalogMutationKind
   | DaemonSkillStoreWriteKind;
 
+/** Isolated ledger registration so Electron main's shared kinds stay unchanged. */
 export function createDaemonSkillWriteRuns(options: {
   readonly operations: OperationServicePort;
   readonly ownerRegistered?: boolean;
@@ -1168,6 +1263,7 @@ function classifyLinkError(
   return SAVE_ERR;
 }
 
+/** Outcomes as the ledger can replay them (32,768 characters, 1,000 items). */
 function boundedOutcomes(
   outcomes: readonly { readonly name: string; readonly outcome: string }[],
 ): Array<{
@@ -1206,9 +1302,17 @@ function assertSafeLocalId(localId: string): void {
     });
 }
 
+/**
+ * CAN-9911 PR3a-2d/2e: unrouted factory exposing the ten peer-gated skill
+ * write instructions (the five catalog writes over `createCoreSkillCatalogHandlers`
+ * plus PR3a-1's five raw-write, share-link and cloud-consent handlers) over
+ * injected `runs`.
+ */
 export function createDaemonSkillCatalogWrites(options: {
   readonly runs: CatalogMutationRuns<DaemonSkillCatalogMutationKind>;
+  /** Unwired hook; defaults to a no-op until PR3c connects inventory refresh. */
   readonly refreshInventory?: (reason: string) => void;
+  /** Test seam: replaces the bound write core host. */
   readonly host?: SkillCatalogWriteHost;
 }): RuntimeModule {
   const active = new AsyncLocalStorage<{ outcomeUnknown: boolean }>();
@@ -1226,6 +1330,7 @@ export function createDaemonSkillCatalogWrites(options: {
         ...(signal && { signal }),
         ...(checkAbort && { checkAbort }),
         onRefusal: (reason, method) => {
+          // Only authoritative peer writes (never reads or reportInstallFailure).
           const state = active.getStore();
           if (
             state &&
@@ -1238,6 +1343,9 @@ export function createDaemonSkillCatalogWrites(options: {
       run,
     );
 
+  // Intercept `runs.run` before the ledger persists a failure so a lost peer
+  // write acknowledgement (`outcomeUnknown`) records `details.reason` and
+  // `retry: never`, replaying identically under the same idempotency key.
   const wrapRun: CatalogMutationRuns<DaemonSkillCatalogMutationKind>['run'] = (
     req,
   ) =>
@@ -1313,7 +1421,13 @@ export function createDaemonSkillCatalogWrites(options: {
       scoped(
         async () => {
           const localId = `${ref.sourceId}/${ref.skillName}`;
+          // Its turn may come after the request gave up: then it never runs.
           abort?.signal?.throwIfAborted();
+          // No pre-check here: prepareSkillUninstall binds this remove to its
+          // admitted (possibly organization) scope and checks it, and the
+          // context is checked again after the uninstall reads the folder,
+          // before the rename. A pre-check would test the desktop's current
+          // scope before the admission is bound and refuse a scoped remove.
           await invokeWrite('remove', () =>
             skillWriter.removeSkillForContext(
               ref.sourceId,
@@ -1639,6 +1753,9 @@ export function createDaemonSkillCatalogWrites(options: {
                             input,
                             beforeCommit,
                           );
+                          // CAN-9911 SEC I3: a same-content folder this write
+                          // reused is committed now, so no pending package
+                          // rollback may remove it.
                           await adoptProvisionalSkillDirectoryUnlocked(
                             skillPaths.getSkillDir(
                               skillPaths.CUSTOM_SOURCE_ID,
@@ -1689,6 +1806,9 @@ export function createDaemonSkillCatalogWrites(options: {
               null,
             effect: async () => {
               throwIfAborted(context);
+              // Every publish is a commit: the live lease and the deadline
+              // are checked before each one, and the first marks the call
+              // dispatched. Downloads stop at an abort.
               const stop = new AbortController();
               const onAbort = (): void => stop.abort(context.signal.reason);
               context.signal.addEventListener('abort', onAbort, { once: true });
@@ -1699,6 +1819,8 @@ export function createDaemonSkillCatalogWrites(options: {
               try {
                 const result = await scoped(
                   () =>
+                    // Queues itself: publication and lock writes share the
+                    // store's queue (a nested turn would refuse).
                     skillWriter.installSkillsReporting(
                       params.source,
                       params.skillNames,
@@ -1721,6 +1843,8 @@ export function createDaemonSkillCatalogWrites(options: {
                     : installErr;
                   if (outcomes.length > 0)
                     options.refreshInventory?.('skills:install');
+                  // The skills already installed stay reported (replayed
+                  // with the failure), so no caller marks them failed.
                   throw new CanopyOperationError(
                     {
                       kind,
@@ -1765,6 +1889,7 @@ export function createDaemonSkillCatalogWrites(options: {
               await skillWriter.writeSkillRemoteMetadata(
                 params.localId,
                 remote,
+                // Electron captured a host stamp; map it into this log.
                 skillWriter.skillLinkCursorAtStamp(params.linkSince),
                 { replaceOnly: params.replaceOnly, ...abort },
               );
@@ -1873,6 +1998,8 @@ export function createDaemonSkillCatalogWrites(options: {
                             })(),
                           ),
                       }),
+                      // The caller's deadline still stops the copy after the
+                      // commit mark: reservations and copies roll back.
                       checkLive: () => throwIfAborted(context),
                     }),
                   stop.signal,
@@ -2001,6 +2128,13 @@ export function createDaemonSkillCatalogWrites(options: {
   });
 }
 
+/*
+ * CAN-9911: composed daemon skill writer bundle. Routes each daemon instance's
+ * store and peer ports through AsyncLocalStorage so multiple daemons in the
+ * same test process never collide on `configureSkillStoreHost`'s bind-once
+ * guard.
+ */
+
 interface DaemonSkillRuntimeBinding {
   readonly store: Partial<SkillStoreHostPorts>;
   readonly service: SkillHostServicePorts;
@@ -2009,6 +2143,7 @@ interface DaemonSkillRuntimeBinding {
 
 const daemonSkillContext = new AsyncLocalStorage<DaemonSkillRuntimeBinding>();
 
+/** Fails closed when the bound peer has no package gate. */
 function approvePackagePublishThroughPeer(
   gateId: string,
   folders: readonly skillWriter.MaterializePublishFolder[],
@@ -2139,6 +2274,9 @@ const routerPeerPorts: SkillStorePeerPorts = {
 
 function ensureDaemonSkillStoreRouterBound(): void {
   if (skillStorePeer() === routerPeerPorts) return;
+  // Another owner (Electron main, when a test runs the daemon in its
+  // process) already holds the host: the router applies inside daemon
+  // operations only, and main's binding everywhere else.
   if (skillStoreHostIsBound()) {
     overlaySkillStoreHost(
       { ...routerStorePorts, ...routerServicePorts },
@@ -2165,10 +2303,14 @@ export interface DaemonSkillWriteBundle {
   readonly writeModule: RuntimeModule;
   readonly hostModule: RuntimeModule;
   readonly channel: SkillHostChannel;
+  /** Internal daemon-side port for Collection package install & shared update (CAN-9911 L5). */
   readonly collectionPort: DaemonSkillCollectionPort;
-  readonly skillInstallState: DaemonSkillInstallStateRead;
 }
 
+/**
+ * Composes core-daemon's sole `<data>/skills` writer module and its peer
+ * `core.catalog.skillHost.{requests,respond}` channel for `createCoreDaemon`.
+ */
 export function createDaemonSkillWriteBundle(options: {
   readonly store: DaemonSkillStoreInputs;
   readonly operations: OperationServicePort;
@@ -2186,6 +2328,10 @@ export function createDaemonSkillWriteBundle(options: {
     service,
     peer,
   };
+  // The daemon owns `<data>/skills`: it alone migrates a v1 lock and recovers
+  // interrupted saves and uninstalls, under its mutation queue. Electron main
+  // lists without side effects, so the pass runs here once at startup.
+  // A background recovery changes what the list shows: refresh it (FU-L5-S5A-1 (3)).
   skillWriter.claimSkillStoreMaintenance(() =>
     options.refreshInventory?.('skills:recovered'),
   );
@@ -2268,6 +2414,10 @@ export function createDaemonSkillWriteBundle(options: {
       return rolled;
     },
     writeRawSkill: async (input, signal, hooks) => {
+      // CAN-9911 I-R2.1 / SEC I1 / I-R2.4: run the pending-uninstall check,
+      // caller context fence recheck, raw write, and on-disk readback inside
+      // one queued turn, returning reversible rollback/commit hooks for any
+      // newly created folder (never removing a pre-existing identical skill).
       const result = await daemonSkillContext.run(binding, () =>
         skillWriter.runSkillMutation(async () => {
           signal?.throwIfAborted();
@@ -2277,6 +2427,9 @@ export function createDaemonSkillWriteBundle(options: {
           );
           signal?.throwIfAborted();
           await hooks?.beforeCommit?.();
+          // SEC C1: the identities listed before the write, so a reuse is
+          // told from a creation by the folder itself, whatever its spelling
+          // (a case-insensitive volume reuses `Team-Skill` for `team-skill`).
           const sourceDir = skillPaths.getSourceDir(
             skillPaths.CUSTOM_SOURCE_ID,
           );
@@ -2285,6 +2438,7 @@ export function createDaemonSkillWriteBundle(options: {
           try {
             names = await readdir(sourceDir);
           } catch (error) {
+            // Structural: fs errors may come from another realm.
             if (
               typeof error !== 'object' ||
               error === null ||
@@ -2312,9 +2466,14 @@ export function createDaemonSkillWriteBundle(options: {
             path.join(skillDir, 'SKILL.md'),
             'utf8',
           );
+          // A reused folder is never this write's to remove, and no other
+          // pending install's rollback may remove it now that this one uses it.
           if (!created || !hooks?.deferAdopt) {
             await adoptProvisionalSkillDirectoryUnlocked(skillDir);
           }
+          // A new folder stays claimed (provisional, so no package install
+          // reuses it) until the caller settles; its rollback removes only
+          // the SKILL.md written here and the then-empty folder.
           const claim =
             created && hooks?.deferAdopt
               ? await claimCreatedRawSkillFolderUnlocked(skillDir)
@@ -2379,27 +2538,5 @@ export function createDaemonSkillWriteBundle(options: {
         ),
       ),
   };
-  const skillInstallState: DaemonSkillInstallStateRead = (
-    { sourceId, skillName },
-    context,
-  ) =>
-    daemonSkillContext.run(binding, () =>
-      runSkillHostOperation({ parentId: ++collectionOpId }, async () => {
-        if (context)
-          await assertStoredSkillContext(
-            `${sourceId}/${skillName}`,
-            undefined,
-            undefined,
-            context,
-          );
-        return skillWriter.readSkillInstallState(sourceId, skillName);
-      }),
-    );
-  return {
-    writeModule,
-    hostModule,
-    channel,
-    collectionPort,
-    skillInstallState,
-  };
+  return { writeModule, hostModule, channel, collectionPort };
 }

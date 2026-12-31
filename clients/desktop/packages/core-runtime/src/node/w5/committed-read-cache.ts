@@ -1,3 +1,4 @@
+// Explicit commit-log modules only: the commit-log index loads node:sqlite.
 import {
   isW5CaptureWorkspaceId,
   W5_CAPTURE_LIMITS,
@@ -18,6 +19,28 @@ import {
 } from './committed-projection';
 import { isW5CaptureLimitRefusal } from './record-port/batching-reader';
 
+/*
+ * The read cache's update paths over its projection (CAN-7155, W5 readers
+ * S-9): the W5e cache step, broad refill and own-commit refill. Host-neutral
+ * and timer-free; the host holds the instance, supplies its capture and
+ * retries what is still owed. Electron main holds one as its accepted client
+ * cache (CAN-7153 q-1): its dispatcher's workspace reads consult the
+ * projection (CAN-7155 PR 3, Seam A) and its direct readers serve through it
+ * (CAN-7835). The daemon's W5 read model holds another (CAN-8350).
+ *
+ * Any capture shows a new log at once (CAN-7247): its evidence names another
+ * log, or its commit id or abandoned-commit count is below what one requested
+ * earlier saw (neither falls within one log; a copy of the file keeps its
+ * id). The projection is then replaced and the serving token revoked until a
+ * broad refill completes. Every broad refill also rebuilds into a fresh
+ * projection and swaps it in once complete, so log-wide state (abandonment,
+ * unresolved counts) always comes from the current log. A W5e plan names no
+ * log, so one whose commit id the projection holds skips its capture and
+ * the next broad refill (planned on every snapshot and epoch change) shows
+ * the new log. Revisit if W5e events carry the log id.
+ */
+
+/** What one W5e event names; core-client's invalidation plan has this shape. */
 export interface W5ReadCacheInvalidation {
   readonly broad: boolean;
   readonly index: boolean;
@@ -38,26 +61,62 @@ export type W5ReadCacheListener = (
 ) => void;
 
 export interface W5CommittedReadCache {
+  /** Cache-owned lifetime; never aborts shared recovery or the record-port lease. */
   readonly signal: AbortSignal;
+  /** The only whole-cache serving authority; terminal revocations last for life. */
   revoke(terminal?: boolean): void;
+  /** Hosts must not schedule recovery work after a lifetime-ending refusal. */
   terminallyRevoked(): boolean;
+  /** Opening a stream permits a future broad refill, never serving by itself. */
   setStreamReady(live: boolean): void;
   serving(): boolean;
   serve(request: W5CaptureRequest): W5ProjectionServe | undefined;
+  /** The served projection; a completed broad refill or a new log replaces it. */
   projection(): W5CommittedProjection;
+  /**
+   * A broad refill settled the current projection and none failed since; a
+   * failed live one leaves held files dirty until another completes. Retirement
+   * instead preserves the final projection unchanged for diagnostics.
+   */
   warmed(): boolean;
+  /** A broad refill is running: the served projection may lack missed commits. */
   rebuilding(): boolean;
+  /**
+   * False after terminal revocation. Otherwise a retry would capture something:
+   * a broad refill until warmed, else files an own decision or a failed
+   * targeted capture left, or
+   * unresolved commits, until `W5_READ_CACHE_IDLE_RETRIES`
+   * marked refills in a row settled nothing, or completed live broad refills
+   * could not arm the token. A file refused as too large
+   * alone is owed again only once a plan, broad refill or own decision
+   * names it.
+   */
   owed(): boolean;
+  /** The store's `onApplied` binding: synchronous, inside the decision. */
   noteOwnDecision(root: string, decision: W5StoreDecision): void;
+  /** External changes stop serving at once, including during a broad rebuild. */
   markDirty(files: readonly W5CaptureFile[]): void;
+  /** One capture of every marked file; coalesced. */
   refillMarked(): Promise<void>;
+  /**
+   * One discovery capture, split when the held files exceed one request or
+   * on `limit-exceeded`; coalesced.
+   */
   refillBroad(): Promise<void>;
+  /** The W5e step: skips held commits, else dirties named files before capture. */
   apply(plan: W5ReadCacheInvalidation): Promise<void>;
+  /** Cached bytes changed (CAN-6970's signal source); returns the removal. */
   onResourcesChanged(listener: W5ReadCacheListener): () => void;
 }
 
+/**
+ * Refills in a row that settle nothing, including completed live broad
+ * refills without certified coverage, before `owed()` stops asking for more.
+ * A revocation, W5e plan or own decision restarts the count.
+ */
 export const W5_READ_CACHE_IDLE_RETRIES = 5;
 
+/** One queued rerun; lifetime guards in the job discard retired work. */
 function coalesced<T extends readonly unknown[]>(
   run: (...args: T) => Promise<void>,
 ): (...args: T) => Promise<void> {
@@ -84,11 +143,13 @@ function coalesced<T extends readonly unknown[]>(
   };
 }
 
+/** The files a plan names, as the projection keys them. */
 function plannedFiles(plan: W5ReadCacheInvalidation): W5CaptureFile[] {
   const files = new Map<string, W5CaptureFile>();
   const add = (file: W5CaptureFile): void => {
     files.set(w5ProjectionFileKey(file), file);
   };
+  // A workspace row without its manifest is read from the index and manifest.
   if (plan.index || plan.workspaces.length) add({ kind: 'index' });
   for (const workspaceId of [...plan.workspaces, ...plan.manifests])
     add({ kind: 'manifest', workspaceId });
@@ -112,6 +173,7 @@ function imageKey(image: W5FileImage | undefined): string | undefined {
   return image.state === 'unreadable' ? `unreadable:${image.reason}` : 'absent';
 }
 
+/** The workspace ids a captured primary index lists, as discovery reads them. */
 function indexedWorkspaces(image: W5FileImage | undefined): string[] {
   if (image?.state !== 'present') return [];
   let parsed: unknown;
@@ -128,6 +190,7 @@ function indexedWorkspaces(image: W5FileImage | undefined): string[] {
 
 export function createW5CommittedReadCache(options: {
   readonly capture: W5ReadCacheCapture;
+  /** Checked only when a broad refill tries to arm the serving token. */
   readonly servingCoverage?: (
     projection: W5CommittedProjection,
   ) =>
@@ -136,6 +199,9 @@ export function createW5CommittedReadCache(options: {
     | Promise<readonly W5CaptureFile[] | undefined>;
 }): W5CommittedReadCache {
   let projection = createW5CommittedProjection();
+  // Broad/unknown stale sets, recovery, coverage and health revoke globally
+  // (root refusals terminally); clean targeted plans and known-file failures
+  // only dirty entries inside the token. Only a newer live broad refill arms it.
   let sequence = 0;
   let revokedAt = 0;
   let servingToken:
@@ -148,6 +214,8 @@ export function createW5CommittedReadCache(options: {
     'This operation was aborted',
     'AbortError',
   );
+  // Stop waiting at the cache boundary, not at the shared recovery/lease.
+  // Already-sent captures may complete remotely; no retired result is installed.
   const whileLive = <T>(pending: Promise<T>): Promise<T> => {
     return new Promise<T>((resolve, reject) => {
       const abort = (): void => reject(lifetimeAbort);
@@ -156,6 +224,7 @@ export function createW5CommittedReadCache(options: {
       const cleanup = (): void => {
         lifetime.signal.removeEventListener('abort', abort);
       };
+      // Cleanup before forwarding, without another promise-chain settlement hop.
       pending.then(cleanup, cleanup);
       pending.then(resolve, reject);
     });
@@ -169,18 +238,29 @@ export function createW5CommittedReadCache(options: {
       lifetime.abort(lifetimeAbort);
     }
   };
+  // A broad refill's fresh projection: every capture, own decision and mark
+  // reaches it as it reaches the served one, so the swap loses none.
   let building: W5CommittedProjection | undefined;
   let warm = false;
+  // The log the served projection's captures named.
   let logId: string | undefined;
+  // The highest commit id this log reached; commit ids never fall in one log.
   let highWater = 0;
+  // The most abandoned commits a capture showed; only abandonment deletes
+  // one, so in one log this never falls either.
   let abandonedHigh = 0;
+  // Keys of files a capture refused as too large alone: left out of marked
+  // refills, so an idle retry never re-reads them.
   const oversized = new Set<string>();
+  // Unproductive completions in a row, and the restarts that
+  // zero it, so a refill a restart overtook never counts.
   let idleRuns = 0;
   let restarts = 0;
   const listeners = new Set<W5ReadCacheListener>();
 
   const retryPlan = (): W5CaptureRequest | null =>
     projection.refillPlan(oversized);
+  /** How the planned files stand; an equal one after a refill settled nothing. */
   const standing = (plan: W5CaptureRequest | null): string =>
     plan
       ? plan.files
@@ -194,11 +274,13 @@ export function createW5CommittedReadCache(options: {
     idleRuns = 0;
     restarts += 1;
   };
+  /** A plan, broad refill or own decision names `files`: retry them again. */
   const restart = (files: readonly W5CaptureFile[]): void => {
     resetIdle();
     for (const file of files) oversized.delete(w5ProjectionFileKey(file));
   };
 
+  /** Runs `change` on the projection, then reports files whose bytes moved. */
   const reporting = (
     files: readonly W5CaptureFile[],
     commitId: number,
@@ -220,10 +302,13 @@ export function createW5CommittedReadCache(options: {
       if (terminal) return;
       try {
         listener(resources, commitId);
-      } catch {}
+      } catch {
+        // A listener never breaks a refill.
+      }
     }
   };
 
+  /** Installs a capture as the projection's own refill; reports if served. */
   const install = (
     target: W5CommittedProjection,
     result: W5CaptureResult,
@@ -237,6 +322,7 @@ export function createW5CommittedReadCache(options: {
     else run();
   };
 
+  /** One capture the cache requested, installed as its own refill. */
   const captureInto = async (
     request: W5CaptureRequest,
   ): Promise<W5CaptureResult> => {
@@ -244,12 +330,16 @@ export function createW5CommittedReadCache(options: {
     const targets = [projection, building].flatMap((target) =>
       target ? [{ target, ticket: target.ticket() }] : [],
     );
+    // A capture requested after the log reached `floor` sees at least it,
+    // and at least `abandonedFloor` abandoned commits.
     const floor = highWater;
     const abandonedFloor = abandonedHigh;
     const result = await whileLive(options.capture(request, lifetime.signal));
     lifetime.signal.throwIfAborted();
     const { commitId } = result.log;
     const abandonedCount = commitId - result.log.retainedCommits;
+    // A projection replaced since the request is covered by its replacement's
+    // own captures, all requested later: a swap's, or a new log's.
     const open = targets.filter(
       ({ target }) => target === projection || target === building,
     );
@@ -259,6 +349,9 @@ export function createW5CommittedReadCache(options: {
       commitId < floor ||
       abandonedCount < abandonedFloor
     ) {
+      // Another log, or one copied back below a position or an abandonment
+      // this log already reached: a new log epoch. A broad refill in flight
+      // was filling from the old log and starts over.
       projection = createW5CommittedProjection();
       revoke();
       building = undefined;
@@ -268,6 +361,7 @@ export function createW5CommittedReadCache(options: {
       abandonedHigh = abandonedCount;
       oversized.clear();
       resetIdle();
+      // A projection started since the request has nothing it could undo.
       install(projection, result, projection.ticket());
       return result;
     }
@@ -278,12 +372,17 @@ export function createW5CommittedReadCache(options: {
     return result;
   };
 
+  /**
+   * Held even without an entry: a capture requested earlier (a rebuild's
+   * discovery above all) never installs them.
+   */
   const markDirty = (files: readonly W5CaptureFile[]): void => {
     if (terminal) return;
     projection.markDirty(files, { hold: true });
     building?.markDirty(files, { hold: true });
   };
 
+  /** Captures `files`, halving past the limits; one file over them stays dirty. */
   const captureFiles = async (
     files: readonly W5CaptureFile[],
   ): Promise<void> => {
@@ -296,6 +395,7 @@ export function createW5CommittedReadCache(options: {
         return;
       } catch (error) {
         if (terminal || !isW5CaptureLimitRefusal(error)) throw error;
+        // Too large to capture at all: readers take today's path for it.
         if (files.length === 1) {
           for (const file of files) oversized.add(w5ProjectionFileKey(file));
           return markDirty(files);
@@ -322,10 +422,16 @@ export function createW5CommittedReadCache(options: {
     idleRuns = standing(retryPlan()) === before ? idleRuns + 1 : 0;
   });
 
+  /**
+   * One discovery capture of `held`; false when it must split instead. A
+   * request over the file count fails the contract before it is sent, so it
+   * is never sent; past that, the host's `limit-exceeded` refusal splits.
+   */
   const discoverWithin = async (
     held: readonly W5CaptureFile[],
   ): Promise<boolean> => {
     lifetime.signal.throwIfAborted();
+    // Discovery adds the index.
     const count =
       held.length + (held.some((file) => file.kind === 'index') ? 0 : 1);
     if (count > W5_CAPTURE_LIMITS.files) return false;
@@ -338,8 +444,11 @@ export function createW5CommittedReadCache(options: {
     }
   };
 
+  /** Fills `fresh`, which already holds every file to capture again. */
   const broadOnce = async (fresh: W5CommittedProjection): Promise<void> => {
+    // Held files ride along, so a removed workspace's files read absent.
     const held = fresh.files();
+    // A broad retry must not restart its own idle budget.
     oversized.clear();
     if (!(await discoverWithin(held))) {
       const index = await captureInto({
@@ -355,6 +464,7 @@ export function createW5CommittedReadCache(options: {
       await captureFiles(Array.from(files.values()));
     }
     if (building !== fresh) return;
+    // Own decisions during the capture marked files it predates.
     const plan = fresh.refillPlan(oversized);
     if (plan) await captureFiles(plan.files);
   };
@@ -364,11 +474,13 @@ export function createW5CommittedReadCache(options: {
     const since = restarts;
     const held = new Map<string, W5CaptureFile>();
     try {
+      // A new log seen mid-refill abandons the rebuild: build once more.
       for (let attempt = 0; attempt < 2; attempt += 1) {
         if (attempt > 0) ticket = ++sequence;
         for (const file of projection.files())
           held.set(w5ProjectionFileKey(file), file);
         const fresh = createW5CommittedProjection();
+        // Held as dirty: no capture requested before the rebuild installs.
         fresh.markDirty(Array.from(held.values()), { hold: true });
         building = fresh;
         await broadOnce(fresh);
@@ -401,6 +513,8 @@ export function createW5CommittedReadCache(options: {
     } catch (error) {
       if (terminal) return;
       building = undefined;
+      // A broad refill means any commit may have been missed, so nothing held
+      // is served, even files a split capture settled, until one completes.
       warm = false;
       revoke();
       projection.markDirty(projection.files());
@@ -469,14 +583,18 @@ export function createW5CommittedReadCache(options: {
         (outcome.status === 'failed' && outcome.maybeCommitted)
       )
         revoke();
+      // Only a new commit allocates past every earlier capture's position.
       if (outcome.status === 'applied' || outcome.status === 'conflict')
         highWater = Math.max(highWater, outcome.commitId);
       const written = decision.files.flatMap(({ path }) => {
         const file = classifyW5CommitFile(root, path);
         return file ? [file] : [];
       });
+      // The write may have brought an oversized file back under the limits.
       restart(written);
       const note = (target: W5CommittedProjection): void => {
+        // An image newer than the decision is kept: a race with a later
+        // commit, or a new log not yet seen. Only a capture tells them apart.
         const newer =
           'commitId' in outcome
             ? written.filter(
@@ -496,10 +614,13 @@ export function createW5CommittedReadCache(options: {
     async apply(plan): Promise<void> {
       if (terminal) return;
       resetIdle();
+      // Disconnected deliveries settle named files; reconciliation owns discovery.
       if (plan.broad || (live && !servingToken)) return refillBroad();
       const files = plannedFiles(plan);
       restart(files);
       const { commitId } = plan;
+      // A refill that won the race already holds the commit, in the served
+      // projection and in any rebuild that will replace it.
       if (
         commitId !== undefined &&
         [projection, building].every(
@@ -508,11 +629,13 @@ export function createW5CommittedReadCache(options: {
         )
       )
         return;
+      // A known-newer foreign decision revokes these images before capture yields.
       markDirty(files);
       try {
         await captureFiles(files);
       } catch (error) {
         if (terminal) return;
+        // Nothing stale is served while the bridge retries.
         markDirty(files);
         throw error;
       }

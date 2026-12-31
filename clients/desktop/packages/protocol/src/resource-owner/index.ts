@@ -1,3 +1,4 @@
+/** Shared, environment-neutral resource ownership wire contract. */
 export type ResourceOwner =
   | { type: 'system' }
   | { type: 'user'; id: string; name: string | null; slug?: string | null }
@@ -27,6 +28,7 @@ function isName(value: unknown): value is string | null {
   return value === null || typeof value === 'string';
 }
 
+/** Validate wire provenance; display names never determine ownership. */
 export function isResourceOwner(value: unknown): value is ResourceOwner {
   if (!isRecord(value)) return false;
   if (value.type === 'system') return true;

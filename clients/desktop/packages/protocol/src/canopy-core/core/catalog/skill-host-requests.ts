@@ -14,9 +14,12 @@ import {
 
 export * from './skill-host-payloads';
 
+// Reserved for the launching desktop's proven main peer. No principal
+// receives this grant and neither registry is composed in PR3a.
 const host = {
   plane: 'core',
   domain: 'catalog',
+  // v2 (CAN-9911): adds the `approvePackagePublish` callback.
   version: 2,
   placement: 'core-only',
   requiredGrants: ['core.catalog.skillHost.peer'],

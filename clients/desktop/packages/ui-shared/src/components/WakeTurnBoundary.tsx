@@ -10,27 +10,40 @@ import {
 } from './chat/BotTriggerEventRow';
 
 export interface WakeTurnBoundaryProps {
+  /** The task's description, command or prompt. Blocked in session replay. */
   taskLabel?: string;
+  /** The task reported an event and keeps running. */
   event?: boolean;
   scheduled?: boolean;
   toolsLoaded?: boolean;
+  /** Another agent session sent a message; the row names neither. */
   peerMessage?: boolean;
   watcher?: ChatWatcherFiredInfo;
   followUp?: string;
   timestamp?: number;
   forceOpen?: boolean;
   onShowSpawningTurn?: () => void;
+  /** The wake is waiting behind the running turn: “Will wake”, status Queued. */
   queued?: boolean;
+  /** Replaces a queued wake's Queued status, such as “Sending…”. */
   status?: ReactNode;
+  /** Controls at the row's end, such as a queued wake's Clear. */
   actions?: ReactNode;
+  /** More facts at the top of the details, such as why a wake waits. */
   extraDetails?: ReactNode;
 }
 
+/**
+ * What a wake row names for a fired watcher: its kind, or “N watchers” for a
+ * batch the host delivered together (whose own kind reads “Multiple watchers
+ * fired (N)”). Every waiting and woken watcher row says it the same way.
+ */
 export function watcherWakeSummary(watcher: ChatWatcherFiredInfo): string {
   const count = watcher.combinedWatchers?.length ?? 0;
   return count > 1 ? `${count} watchers` : watcher.kind;
 }
 
+/** The shared transcript row for an agent turn started by a wake event. */
 export function WakeTurnBoundary({
   taskLabel,
   event,
@@ -67,6 +80,7 @@ export function WakeTurnBoundary({
         })
       : undefined;
 
+  // CAN-10217: a Bot trigger event has its own row in the Events tab.
   const triggerEvent = botTriggerEventView(watcher, followUp);
   if (triggerEvent !== null)
     return (

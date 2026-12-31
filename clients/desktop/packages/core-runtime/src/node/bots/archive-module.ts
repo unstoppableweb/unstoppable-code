@@ -21,6 +21,11 @@ import { BotArchiveIncompleteError, type BotArchiveService } from './archive';
 import { toCoreBotOperationError } from './bot-home';
 import { BotDeleteError, type BotDeletionService } from './deletion';
 
+/**
+ * What main's proven owner connection needs beyond B1's grants to archive and
+ * unarchive a Bot (`core.bots.archive` and `.unarchive`, BOTS-56). Delete
+ * stays under B1's `core.bots.write`.
+ */
 export const CORE_BOTS_ARCHIVE_OWNER_GRANTS = [
   BOT_GRANTS.archiveWrite,
 ] as const;
@@ -28,9 +33,26 @@ export const CORE_BOTS_ARCHIVE_OWNER_GRANTS = [
 export interface CoreBotsArchiveModuleOptions {
   readonly archiveService: BotArchiveService;
   readonly deletionService: BotDeletionService;
+  /**
+   * Re-reads the Labs gate before each call, so the cached gate the services
+   * check matches the person's current choice (it starts closed).
+   */
   readonly refreshEnabled?: () => Promise<unknown>;
+  /** Projects a saved record for the caller, as B1's registry writes do. */
   readonly projectVisible?: (record: BotRecord) => Promise<BotRecord>;
+  /**
+   * Awaited before each call: work that must finish first, such as startup
+   * recovery of interrupted archives.
+   */
   readonly ready?: () => Promise<void>;
+  /**
+   * CAN-9988 on core-daemon (CAN-9910): the stop of the Bot's share, then
+   * `run` with its result, as one task in the Bot's share queue
+   * (`BotShareHandlers.stopThenRun`), so a Share asked for meanwhile finds
+   * the Bot archived. Absent when this host doesn't serve sharing: an
+   * archive that asks to stop sharing (`stopSharing: true`) is then refused
+   * and nothing is archived.
+   */
   readonly stopShareThenRun?: <T>(
     botId: BotArchiveParams['botId'],
     run: (stopped: BotShareStopResponse) => Promise<T>,
@@ -82,6 +104,7 @@ function toBotArchiveDeleteOperationError(
         retry: { kind: 'never' },
       });
     }
+    // CAN-9594: as Electron main's own delete answers them.
     if (error.reason === 'sharing_not_stopped') {
       return new CanopyOperationError({
         kind: 'failed_precondition',
@@ -113,6 +136,12 @@ function toBotArchiveDeleteOperationError(
   return toCoreBotOperationError(error);
 }
 
+/**
+ * Core Bots archive, unarchive, archive-progress and delete module (CAN-9910,
+ * Slice B3b). Wraps the archive and deletion services as protocol handlers.
+ * Callers supply the services, whose `beginStops` and dependency callbacks
+ * decide how activity is stopped and Tasks are archived.
+ */
 export function createCoreBotsArchiveModule(
   options: CoreBotsArchiveModuleOptions,
 ): RuntimeModule {
@@ -165,6 +194,8 @@ export function createCoreBotsArchiveModule(
           };
           try {
             await prepare();
+            // Only an explicit stop: a caller that stopped the share itself
+            // (or keeps it) sends the Bot alone.
             if (params.stopSharing !== true) return await archiveNow();
             const { stopShareThenRun } = options;
             if (stopShareThenRun === undefined)

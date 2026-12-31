@@ -17,17 +17,32 @@ import { pinToast, unpinToast } from '@/stores/toastStore';
 
 const TOAST_ID = 'worktree-error';
 
+/**
+ * CAN-10290 S2b R22: a Bot's work limit is not an error. Its start waits;
+ * the rare refusal left (its running tasks unreadable) goes to the Bot, so
+ * no card, and so no error report (the card is what records one).
+ */
 const QUIET_WORKTREE_ERROR_CODES: ReadonlySet<AppErrorCode> =
   new Set<AppErrorCode>([
     'external.bot_work_limit',
     'external.bot_work_limit_unreadable',
   ]);
 
+/**
+ * The last worktree create, repair, join, archive or delete failure, as an
+ * error card in the window's toast stack (mounted once, in the main frame).
+ * It stays until it is closed or the next worktree action clears it. A failed
+ * git command can print kilobytes of progress, so the card shows only the
+ * command's first line and its cause; Show details opens the full output in a
+ * scrolling dialog.
+ */
 export function WorktreeErrorNotice(): JSX.Element | null {
   const worktreeError = useProjectsStore((state) => state.worktreeError);
   const clearWorktreeError = useProjectsStore(
     (state) => state.clearWorktreeError,
   );
+  // The dialog keeps its own copy, so it outlives the card it was opened
+  // from (Show details closes the card, as any toast action does).
   const [openDetails, setOpenDetails] = useState<string | null>(null);
 
   const message = inlineFailureText(worktreeError) ?? '';
@@ -36,6 +51,8 @@ export function WorktreeErrorNotice(): JSX.Element | null {
   const canShowDetails =
     truncated && showsRawErrorDetail(rendererAppErrorDisplayPolicy);
   const fullText = details ?? message;
+  // A structured error keeps its recovery guidance: the title heads the card
+  // and the description is its message, as the inline banner showed them.
   const copy =
     worktreeError === null || typeof worktreeError.error === 'string'
       ? null
@@ -66,9 +83,12 @@ export function WorktreeErrorNotice(): JSX.Element | null {
           ? {}
           : { reference: worktreeError.error }
         : { reference: worktreeError.recordedError, referenceRecorded: true }),
+      // Command output can name paths and branches.
       meta: {
         ...(title === undefined ? {} : { title }),
         blockMessageFromReplay: true,
+        // The raw reason is copied on request, never rendered, unless the
+        // display policy lets Show details open it.
         ...(details !== undefined && !canShowDetails
           ? { copyDetails: details }
           : {}),

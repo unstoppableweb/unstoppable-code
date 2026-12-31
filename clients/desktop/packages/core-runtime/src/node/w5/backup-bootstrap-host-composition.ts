@@ -8,6 +8,7 @@ import {
 } from './cold-authority';
 import type { W5ColdHostOptions } from './cold-host-composition';
 
+/** Claim-qualified capture may recover committed changes, never ordinary writes. */
 export function createW5BackupBootstrapHost(
   options: W5ColdHostOptions,
 ): W5CommitLogHost {

@@ -39,5 +39,4 @@ export {
   type CoreDelegationReadStreamHandlers,
   type CoreDelegationScopedTranscriptReader,
   type CoreDelegationTranscriptReader,
-  type CoreDelegationTurnReads,
 } from './handlers';

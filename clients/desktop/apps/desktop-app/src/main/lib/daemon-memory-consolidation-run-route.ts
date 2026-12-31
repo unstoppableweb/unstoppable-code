@@ -1,9 +1,5 @@
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
-import {
-  getEffectiveModelContextWindow,
-  getListedModelContextWindow,
-  type LocalMemoryScopeRequest,
-} from '@canopy/desktop-shared/types';
+import type { LocalMemoryScopeRequest } from '@canopy/desktop-shared/types';
 import {
   MEMORY_GRANTS,
   type CanopyCallerDescriptor,
@@ -63,12 +59,18 @@ import {
   BOT_MEMORY_MODEL_UNAVAILABLE_REASON,
 } from '../memory/local/structured-helper';
 
+/**
+ * Electron main's memory consolidation run and rebuild route on core-daemon
+ * (CAN-9910 M2b). Sends user, project (device-local or the account replica)
+ * and Bot runs/rebuilds to the daemon on macOS, Linux and Windows (PR2), and
+ * settles helper/model/restage callbacks on `worker.pipeline.hostRequests`
+ * in scope `core:memory-consolidation`.
+ */
 export const DAEMON_MEMORY_CONSOLIDATION_RUN_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
 const OWNER_SCOPE = 'core:memory-consolidation';
-const MAX_OWNER_CONTEXT_WINDOW = 100_000_000;
 const ownerOk = (
   value: Extract<
     DaemonPipelineOwnerAnswer['result'],
@@ -101,9 +103,15 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
   }
 }
 
-const targetToScope = (target: ExplorerMemoryTarget): LocalMemoryScopeRequest =>
+const targetToScope = (
+  target: ExplorerMemoryTarget,
+): LocalMemoryScopeRequest =>
   target.scope === 'user' ? { scope: 'user' } : target;
 
+/**
+ * A daemon Bot run is admitted again here for each model and helper request
+ * (CAN-8146, CAN-9910 PR2); a refusal ends the run as skipped.
+ */
 async function botRefusal(
   target: ExplorerMemoryTarget,
 ): Promise<string | null> {
@@ -116,6 +124,8 @@ async function botRefusal(
   }
 }
 
+// The local scheduler already owns a serial helper slot while waiting for
+// leased consolidation. Queuing its callback behind itself would deadlock.
 const admittedReplicas = new Set<string>();
 export async function inReplicaHelperSlot<T>(
   dir: string,
@@ -157,6 +167,7 @@ async function handleMemoryConsolidationOwnerRequest(
         });
       }
       const { model, thinkingLevel, modelConfig } = resolved.helperModel;
+      // Bot memory only goes to an on-device model (CAN-8146).
       if (req.target.scope === 'bot')
         try {
           await assertOnDeviceBotMemoryModel(model);
@@ -168,14 +179,6 @@ async function handleMemoryConsolidationOwnerRequest(
             refusalReason: BOT_MEMORY_MODEL_UNAVAILABLE_REASON,
           });
         }
-      const windows = [
-        getListedModelContextWindow(model),
-        getEffectiveModelContextWindow(model, true),
-      ].filter((value): value is number => value !== undefined && value > 0);
-      const contextWindow =
-        windows.length > 0
-          ? Math.min(...windows, MAX_OWNER_CONTEXT_WINDOW)
-          : undefined;
       return ownerOk({
         kind: 'memory.consolidation.resolveModel',
         status: 'ready',
@@ -183,9 +186,6 @@ async function handleMemoryConsolidationOwnerRequest(
         thinkingLevel,
         ...(modelConfig !== undefined
           ? { modelConfigJson: JSON.stringify(modelConfig) }
-          : {}),
-        ...(contextWindow !== undefined
-          ? { contextWindow: Math.floor(contextWindow) }
           : {}),
       });
     }
@@ -206,6 +206,7 @@ async function handleMemoryConsolidationOwnerRequest(
         });
       }
       const scope = targetToScope(req.target);
+      // A Bot folder makes the helper prove its route on-device (onDeviceOnly).
       const scopeDir = localMemoryScopeDir(scope);
       const workspaceId =
         req.target.scope === 'workspace' ? req.target.workspaceId : undefined;
@@ -326,6 +327,7 @@ async function consolidationSession(): Promise<ElectronDaemonClient> {
     ({ authorityId } = await getElectronDaemonFilesContext());
     await ensureMemoryHelper();
   } catch (error) {
+    // A reachable peer may not serve the owner stream.
     if (errorPayload(error)?.kind === 'capability_unavailable') throw error;
     throw markUnreachable(error, 'host_unavailable');
   }
@@ -342,41 +344,58 @@ async function consolidationSession(): Promise<ElectronDaemonClient> {
 
 async function withDaemonConsolidationRun<T>(
   call: (session: ElectronDaemonClient) => Promise<T>,
-  refuse: () => Promise<never>,
+  inProcess: () => Promise<T>,
+  failClosed: boolean,
   bot: boolean,
 ): Promise<T> {
   const platform = memoryRouteHostPlatform();
   if (!platform || !DAEMON_MEMORY_CONSOLIDATION_RUN_PLATFORMS[platform])
-    return refuse();
+    return inProcess();
   const health = getElectronDaemonHealth();
-  if (health.isLatched()) throw daemonWorktreeReadUnavailable();
+  if (health.isLatched()) {
+    if (failClosed) throw daemonWorktreeReadUnavailable();
+    return inProcess();
+  }
   let session: ElectronDaemonClient | undefined;
   try {
     const acquired = await consolidationSession();
-    if (acquired.signal.aborted) {
+    if (failClosed && acquired.signal.aborted) {
       health.noteFallback('memory_consolidation_run', 'connection_lost');
       throw daemonWorktreeReadUnavailable();
     }
     session = acquired;
     return await call(session);
   } catch (error) {
+    // A lost reply can follow a commit. Only acquisition is safe to retry.
     if (session?.signal.aborted)
       throw toMemoryOperationError(markUnreachable(error, 'connection_lost'));
-    if (!session && isDaemonOwnerClaimUnsupported(error)) return refuse();
+    // Attach tags even a live peer's missing claim operation as start_failed.
+    // Handle it for both local and bridge callers so it never latches health.
+    if (!session && isDaemonOwnerClaimUnsupported(error)) return inProcess();
     const reason = daemonUnreachableReason(error);
     if (reason !== null) {
-      if (reason === 'connection_lost' && session)
+      if (reason === 'connection_lost' && (session || !failClosed))
         throw toMemoryOperationError(error);
       health.noteFallback('memory_consolidation_run', reason);
-      throw daemonWorktreeReadUnavailable();
+      if (failClosed) throw daemonWorktreeReadUnavailable();
+    } else {
+      // A Bot refusal the daemon delivered is final, as in the Explorer.
+      if (bot || !explorerWriteInProcess(error))
+        throw toMemoryOperationError(error);
+      if (failClosed && isLapsedLease(error))
+        throw daemonWorktreeReadUnavailable();
     }
-    if (bot || !explorerWriteInProcess(error))
-      throw toMemoryOperationError(error);
-    if (isLapsedLease(error)) throw daemonWorktreeReadUnavailable();
-    return refuse();
+    return inProcess();
   }
 }
 
+/**
+ * The params binding for one run or rebuild. An account replica or a Bot is
+ * sent only to a daemon that advertises revision 2, which would otherwise
+ * serve device-local memory or skip the live Bot check. A Bot carries the
+ * Labs generation main acknowledged; the daemon confirms it before each
+ * commit, as for Explorer writes.
+ */
 async function runBinding(
   session: ElectronDaemonClient,
   operation: string,
@@ -396,7 +415,8 @@ async function runBinding(
 export const consolidateMemoryInDaemon = (
   target: ExplorerMemoryTarget,
   request: { idempotencyKey: string; replica?: boolean },
-  refuse: () => Promise<never>,
+  inProcess: () => Promise<MemoryConsolidationStatus>,
+  failClosed = false,
 ): Promise<MemoryConsolidationStatus> =>
   withDaemonConsolidationRun(
     async (session) =>
@@ -410,7 +430,8 @@ export const consolidateMemoryInDaemon = (
         )),
         _meta: { idempotencyKey: request.idempotencyKey },
       }),
-    refuse,
+    inProcess,
+    failClosed,
     target.scope === 'bot',
   );
 
@@ -421,7 +442,8 @@ export const rebuildMemoryInDaemon = (
     idempotencyKey: string;
     replica?: boolean;
   },
-  refuse: () => Promise<never>,
+  inProcess: () => Promise<MemoryConsolidationRebuildResult>,
+  failClosed = false,
 ): Promise<MemoryConsolidationRebuildResult> =>
   withDaemonConsolidationRun(
     async (session) =>
@@ -436,7 +458,8 @@ export const rebuildMemoryInDaemon = (
         expectedRevision: request.expectedRevision,
         _meta: { idempotencyKey: request.idempotencyKey },
       }),
-    refuse,
+    inProcess,
+    failClosed,
     target.scope === 'bot',
   );
 

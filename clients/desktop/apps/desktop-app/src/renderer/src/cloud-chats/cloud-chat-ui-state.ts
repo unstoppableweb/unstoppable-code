@@ -3,6 +3,10 @@ import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { webCoreLocalId } from '@/lib/chat-authority';
 import { cloudCoworkStore } from './useCloudCoworkSidebar';
 
+/**
+ * CAN-5974: names the cloud task open on the cowork page in the current UI
+ * state, ids and title only; null for a local task.
+ */
 export function useReportOpenCloudTask(
   projectId: string,
   workEntryId: string | null,

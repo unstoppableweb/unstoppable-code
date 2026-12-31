@@ -14,14 +14,44 @@ import { MemoryRequestError } from '../memory/api';
 import { TeamApiError } from '../organization/team-api';
 import type { SettingsLogger } from '../host/settings-host';
 
+/**
+ * Friendly copy for failed settings loads and actions.
+ *
+ * Settings never render server error text. A call site maps the failure's
+ * facts (HTTP status, transport code, the route's structured `serverCode`)
+ * onto local copy: the known cases it lists first, then offline and
+ * uncertain outcomes, then generic copy. The raw details go to logs only,
+ * through {@link logSettingsError} or `useSettingsErrorCopy`.
+ *
+ * Access loss is not an error message. When {@link isSettingsAccessLost} is
+ * true for a failure on an organization route, the host re-reads the
+ * bootstrap and shows its existing access-lost notice (desktop returns to
+ * Organizations with the notice; web re-renders the protected route), instead
+ * of showing copy. Use `useSettingsLoadFailure` or
+ * `useSettingsAccessLostRefresh`, which refresh at most once per mount.
+ */
+
+/** What a failed settings call tells the UI, without any server text. */
 export interface SettingsErrorFacts {
+  /** HTTP status, when the server answered. */
   readonly status?: number;
+  /**
+   * The client's failure code: a `SettingsErrorCode` for settings client
+   * calls, or the failure kind of a GitHub for cloud call.
+   */
   readonly code?: string;
+  /** The route's structured code (`last_owner`, `no_saved_card`). */
   readonly serverCode?: string;
+  /** The request never reached the server. */
   readonly offline: boolean;
+  /** The request was sent but its outcome is unknown; it may have applied. */
   readonly uncertain: boolean;
 }
 
+/**
+ * A failure a call site has local copy for. It matches when every field it
+ * sets equals the failure's fact; a case that sets none never matches.
+ */
 export interface KnownSettingsError {
   readonly status?: number;
   readonly serverCode?: string;
@@ -31,9 +61,18 @@ export interface KnownSettingsError {
 
 export const SETTINGS_LOAD_ERROR_COPY = "Couldn't load this. Try again.";
 
+/**
+ * A failed load shown in one settings row, in place of its subtitle. The
+ * row's title already names the setting, so the sentence says it is that
+ * setting which did not load, where a page's banner says "this".
+ */
 export const SETTINGS_ROW_LOAD_ERROR_COPY =
   "Couldn't load this setting. Try again.";
 
+/**
+ * A failure's sentence for a settings row: the row's own load sentence in
+ * place of the page's, and every other sentence as it is.
+ */
 export function settingsRowFailureCopy(copy: string): string {
   return copy === SETTINGS_LOAD_ERROR_COPY
     ? SETTINGS_ROW_LOAD_ERROR_COPY
@@ -46,16 +85,24 @@ export const SETTINGS_OFFLINE_ERROR_COPY =
 export const SETTINGS_UNCERTAIN_ERROR_COPY =
   "Couldn't confirm that finished. Refresh to check before trying again.";
 
+/** Longest server text a log line carries; the full text stays in `meta`. */
 export const SETTINGS_ERROR_LOG_DETAIL_MAX = 200;
 
+/** Statuses a gateway returns after forwarding a request that may have run. */
 const UNCERTAIN_STATUSES: ReadonlySet<number> = new Set([502, 504]);
 
+/** Settings client codes that mean the viewer lost the session or access. */
 const ACCESS_LOST_CODES: ReadonlySet<string> = new Set([
   'unauthenticated',
   'expired',
   'forbidden',
 ]);
 
+/**
+ * The message a browser `fetch` rejects with when it got no answer. Wording
+ * varies by engine and locale; a miss falls back to `navigator.onLine`, then
+ * to the generic copy.
+ */
 const FETCH_NETWORK_FAILURE =
   /failed to fetch|fetch failed|networkerror|network request failed|load failed/i;
 
@@ -87,7 +134,9 @@ function rawFacts(error: unknown): RawFacts {
         code: error.kind,
         serverCode: error.code ?? undefined,
       };
-  } catch {}
+  } catch {
+    // Untrusted thrown values may have throwing accessors.
+  }
   return { status: undefined, code: undefined, serverCode: undefined };
 }
 
@@ -104,7 +153,9 @@ function errorName(error: unknown): string | undefined {
       const name = safeErrorProperty(error, 'name');
       return typeof name === 'string' ? name : undefined;
     }
-  } catch {}
+  } catch {
+    // Untrusted thrown values may have throwing accessors.
+  }
   return undefined;
 }
 
@@ -118,10 +169,17 @@ function isFetchNetworkFailure(error: unknown): boolean {
   }
 }
 
+/**
+ * Whether a Remote Control or local daemon/IPC failure represents a write
+ * whose outcome is unknown (it may already have committed on the host) and
+ * therefore must show refresh-first copy rather than telling the user to retry.
+ */
 function isUncertainOperationError(
   error: unknown,
   name: string | undefined,
 ): boolean {
+  // Direct Remote Control transport dropped after sending (`outcome: 'unknown'`)
+  // or timed out waiting for the host's answer (`RpcRemoteError` `timeout`).
   if (safeErrorProperty(error, 'outcome') === 'unknown') return true;
   if (
     name === 'RpcRemoteError' &&
@@ -129,6 +187,10 @@ function isUncertainOperationError(
   ) {
     return true;
   }
+  // Host-relayed curated failure advice (`RemoteOperationFailure` on
+  // `DirectControlError` / `RpcRemoteError`): an unavailable or
+  // deadline-exceeded write that forbids plain retry (`never` or
+  // `after_refresh`) may already have committed on the host.
   const remoteFailure = readRemoteOperationFailure(error);
   if (
     remoteFailure !== undefined &&
@@ -139,6 +201,8 @@ function isUncertainOperationError(
   ) {
     return true;
   }
+  // Local daemon / restored IPC error carrying `core.runtime.outcomeUnknown`
+  // or an unavailable / deadline-exceeded payload that forbids plain retry.
   if (
     safeErrorProperty(safeErrorProperty(error, 'operationFailure'), 'code') ===
     CANOPY_OUTCOME_UNKNOWN_CODE
@@ -173,6 +237,7 @@ function isUncertainOperationError(
   );
 }
 
+/** The facts of a failed settings call. Never reads the server's text. */
 export function settingsErrorFacts(error: unknown): SettingsErrorFacts {
   const raw = rawFacts(error);
   const name = errorName(error);
@@ -182,6 +247,7 @@ export function settingsErrorFacts(error: unknown): SettingsErrorFacts {
     (raw.code === 'offline' ||
       raw.code === 'network' ||
       isFetchNetworkFailure(error) ||
+      // A dropped write may have landed; that outranks the browser's guess.
       (raw.code !== 'uncertain' && !uncertainOperation && browserOffline()));
   const uncertain =
     !offline &&
@@ -199,6 +265,13 @@ export function settingsErrorFacts(error: unknown): SettingsErrorFacts {
   };
 }
 
+/**
+ * Whether the failure means the viewer lost the session or access to the
+ * organization (401/403, or the settings client's `unauthenticated`,
+ * `expired` and `forbidden` codes). Callers on organization routes send these
+ * through the host's access-lost path (`useSettingsRouter().refresh()`)
+ * rather than showing copy.
+ */
 export function isSettingsAccessLost(error: unknown): boolean {
   const facts = settingsErrorFacts(error);
   if (facts.status === 401 || facts.status === 403) return true;
@@ -230,6 +303,7 @@ function knownCopy(
   return match?.copy ?? null;
 }
 
+/** The first known case the failure matches, if any. */
 export function findKnownSettingsError(
   error: unknown,
   known: readonly KnownSettingsError[] | undefined,
@@ -239,6 +313,10 @@ export function findKnownSettingsError(
   return known.find((entry) => matchesKnown(facts, entry));
 }
 
+/**
+ * Copy for a failed load: the first matching known case, otherwise
+ * {@link SETTINGS_LOAD_ERROR_COPY}. Pair it with an `ErrorBanner` retry.
+ */
 export function settingsLoadErrorCopy(
   error: unknown,
   known?: readonly KnownSettingsError[],
@@ -249,10 +327,18 @@ export function settingsLoadErrorCopy(
 }
 
 export interface SettingsActionErrorOptions {
+  /**
+   * What the user tried, as a lowercase verb phrase completing
+   * `Couldn't <action>.`: `rename this organization`, `send the invite`.
+   */
   readonly action: string;
   readonly known?: readonly KnownSettingsError[];
 }
 
+/**
+ * Copy for a failed action: the first matching known case, then the offline
+ * and uncertain copy, otherwise `Couldn't <action>. Try again.`
+ */
 export function settingsActionErrorCopy(
   error: unknown,
   { action, known }: SettingsActionErrorOptions,
@@ -265,6 +351,10 @@ export function settingsActionErrorCopy(
   return `Couldn't ${action}. Try again.`;
 }
 
+/**
+ * The failure's raw text for logs: the route's `{ error }` text when the
+ * server sent one, otherwise the error's own message. Never render it.
+ */
 export function settingsErrorDetail(error: unknown): string | undefined {
   if (error instanceof TeamApiError || error instanceof MemoryRequestError)
     return error.serverDetail;
@@ -275,12 +365,28 @@ export function settingsErrorDetail(error: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * A failed settings call as the UI holds it: our own sentence (`copy`), which
+ * renders, and the raw reason (`details`), which never renders. Pass `details`
+ * to `ErrorBanner` (or `CopyDetailsButton` in a `Notice`), which copies it for
+ * support behind a `Copy details` action.
+ */
 export interface SettingsFailure {
   readonly copy: string;
   readonly details?: string;
+  /**
+   * The caught error as an AppError, for recording the failure; never
+   * rendered. A restored IPC rejection keeps the shape main recorded, so a
+   * report links to its reference. Absent for a cancellation.
+   */
   readonly appError?: AppError;
 }
 
+/**
+ * The raw reason a `Copy details` action hands to the clipboard, or
+ * `undefined` when there is none worth copying (empty, or the same words as
+ * our sentence).
+ */
 export function settingsFailureDetails(
   error: unknown,
   copy: string,
@@ -291,6 +397,8 @@ export function settingsFailureDetails(
   return detail;
 }
 
+/** Recording is best effort: it never stops the failure's copy from showing,
+ * for example when a host has no Web Crypto for a fresh reference. */
 function settingsAppError(error: unknown): AppError | undefined {
   try {
     return toAppError(error);
@@ -299,6 +407,7 @@ function settingsAppError(error: unknown): AppError | undefined {
   }
 }
 
+/** Builds a {@link SettingsFailure} from a caught error and its copy. */
 export function settingsFailure(error: unknown, copy: string): SettingsFailure {
   const details = settingsFailureDetails(error, copy);
   const appError = settingsAppError(error);
@@ -315,6 +424,12 @@ function truncateDetail(detail: string): string {
     : detail;
 }
 
+/**
+ * Log a failed settings call. Some hosts drop `meta`, so the message itself
+ * carries the facts and the server text truncated to
+ * {@link SETTINGS_ERROR_LOG_DETAIL_MAX} characters; `meta` carries the full
+ * text. Logs are never user-visible.
+ */
 export function logSettingsError(
   logger: SettingsLogger,
   context: string,

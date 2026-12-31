@@ -6,21 +6,32 @@ import {
 } from '@canopy/ui-rich/plugins';
 import type { SlashCommandOption } from '@canopy/ui-rich/types';
 
+/** Suggestions shown at once; the rest are reached by typing more. */
 export const SCRIPT_SUGGESTION_LIMIT = 50;
 
+/** Group heading for user-wide shell aliases. */
 export const PERSONAL_ALIASES_GROUP = 'Personal aliases';
 
+/** One runnable script action offered by the `!` typeahead. */
 export interface ScriptSuggestion {
   readonly action: ScriptAction;
+  /** Repository/package heading, or {@link PERSONAL_ALIASES_GROUP}. */
   readonly group: string;
+  /** The command's first line, marked when more lines follow. */
   readonly preview: string;
+  /**
+   * Package and source details, set only when another suggestion has the same
+   * name, so same-named scripts can be told apart.
+   */
   readonly detail: string | null;
 }
 
+/** Approved and available: the only actions the typeahead may offer. */
 export function isRunnableScriptAction(action: ScriptAction): boolean {
   return action.status === 'approved' && action.unavailableReason === undefined;
 }
 
+/** The heading an action is listed under. */
 export function scriptSuggestionGroup(action: ScriptAction): string {
   if (action.kind === 'alias') return PERSONAL_ALIASES_GROUP;
   const base =
@@ -40,6 +51,7 @@ function sourceDetail(action: ScriptAction): string {
   const parts: string[] = [];
   if (action.packagePath) parts.push(action.packagePath);
   if (action.source.file) parts.push(action.source.file);
+  // The entry usually repeats the name; keep it only when it adds something.
   if (action.source.entry && action.source.entry !== action.name)
     parts.push(action.source.entry);
   return parts.join(' · ');
@@ -50,6 +62,8 @@ interface RankedOption extends SlashCommandOption {
 }
 
 function rankingOption(action: ScriptAction): RankedOption {
+  // Script names and executable commands are identities. Repository labels
+  // and package paths are searched separately below, outside slash identity.
   return {
     name: action.name,
     displayName: action.command,
@@ -57,6 +71,12 @@ function rankingOption(action: ScriptAction): RankedOption {
   };
 }
 
+/**
+ * The typeahead's suggestions for `query`: runnable actions only, ranked with
+ * the composer's slash-command ranking (stable snapshot order for an empty
+ * query), capped at {@link SCRIPT_SUGGESTION_LIMIT}, then kept contiguous by
+ * group in order of each group's best match.
+ */
 export function buildScriptSuggestions(
   actions: readonly ScriptAction[],
   query: string,
@@ -118,6 +138,7 @@ export function buildScriptSuggestions(
   return [...groups.values()].flat();
 }
 
+/** Copy for the review row; `count` is the snapshot's pending count. */
 export function reviewScriptsLabel(count: number): string {
   return `Review ${count} detected ${count === 1 ? 'script' : 'scripts'}`;
 }

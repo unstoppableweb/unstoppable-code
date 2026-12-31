@@ -50,6 +50,7 @@ function isPlanDetectionRuleKind(
   return value === 'include' || value === 'exclude';
 }
 
+/** The rule's kind and its glob, as one quiet line under the rule's name. */
 function RulePattern({ rule }: { rule: PlanDetectionRule }): JSX.Element {
   return (
     <span className="flex min-w-0 items-center gap-1.5">
@@ -65,6 +66,10 @@ interface NewRuleDialogProps {
   onClose: () => void;
 }
 
+/**
+ * The dialog Add rule opens: whether the rule includes or excludes, the
+ * glob, and an optional name. Nothing joins the list until Add rule.
+ */
 function NewRuleDialog({ onAdd, onClose }: NewRuleDialogProps): JSX.Element {
   const [kind, setKind] = useState<PlanDetectionRuleKind>('include');
   const [label, setLabel] = useState('');
@@ -186,6 +191,11 @@ function NewRuleDialog({ onAdd, onClose }: NewRuleDialogProps): JSX.Element {
   );
 }
 
+/**
+ * Settings › Files › Plan files: which files are tracked as plans. The
+ * built-in rules are one quiet multi dropdown; your own rules list under it
+ * with Add rule. Projects can add rules of their own in their settings.
+ */
 export function PlanFilesSection(): JSX.Element {
   const [state, setState] = useState<PlanDetectionTabState>({
     status: 'loading',
@@ -197,6 +207,8 @@ export function PlanFilesSection(): JSX.Element {
     const api: CanopyApi = window.api;
     void loadPlanDetectionTabState(api).then((next) => {
       if (cancelled) return;
+      // Settings runs this again when the page is shown again: a read that
+      // fails then keeps the rules the host gave before.
       setState((held) =>
         next.status === 'error' && held.status === 'ready' ? held : next,
       );
@@ -212,6 +224,8 @@ export function PlanFilesSection(): JSX.Element {
       await window.api
         .savePreferences({ planDetection: next })
         .catch((error: unknown) => {
+          // Persistence failure leaves the optimistic UI in place for this
+          // session; non-fatal.
           reportClientAppError(error);
         });
     },

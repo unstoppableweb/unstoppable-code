@@ -1,3 +1,11 @@
+/*
+ * What the Claude session asks of the process that hosts it (CAN-9909, Lane 3
+ * PR 4b). Type-only: Electron main answers it from its own services in
+ * `agent-host-adapters/desktop-claude-runtime-host.ts`, and the session reaches
+ * it only through `./session-host`. Members are grouped by the main subsystem
+ * behind them. Each carries only the shape the session reads; the session still
+ * runs in main's process, so nothing here is a callback across processes.
+ */
 import type {
   SDKMessage,
   SDKUserMessage,
@@ -5,10 +13,7 @@ import type {
   SpawnOptions,
   SpawnedProcess,
 } from '@anthropic-ai/claude-agent-sdk';
-import type {
-  InvocableInventoryEntry,
-  InvocableInventoryProvider,
-} from '@canopy/agent-transcript/chat-state/invocable-inventory';
+import type { InvocableInventoryEntry } from '@canopy/agent-transcript/chat-state/invocable-inventory';
 import type {
   AgentChatTarget,
   AgentSessionOptions,
@@ -72,10 +77,18 @@ import type {
 export type { AgentInterfacePort, ApprovalSessionHandle };
 export type { LedgerChatSettings, LedgerChatTarget, LedgerChatToolsSession };
 
+/** A main-side value the session only hands back to the host. */
 export interface ClaudeHostPassThrough {
   readonly [key: string]: unknown;
 }
 
+/**
+ * Host-refined types (the pattern of `CodexProviderHostExtensionRegistry`).
+ * Electron main's adapter augments this registry with its own types, so its
+ * implementation is checked against main's exact shapes without casts. Without
+ * the augmentation (desktop-shared's own build) each slot is its structural
+ * fallback below.
+ */
 export interface ClaudeSessionHostExtensionRegistry {
   readonly __claudeSessionHostExtensionBrand?: never;
 }
@@ -87,9 +100,11 @@ export type ClaudeHostType<
   ? ClaudeSessionHostExtensionRegistry[K]
   : Fallback;
 
+/** Env for a Claude child that a gateway or the AI credits proxy serves. */
 export type ClaudeHostEnv = Record<string, string>;
 
 export interface ClaudeAmbientSecretEnv {
+  /** Launch environment additions: the stub path, never a value. */
   readonly env: Readonly<Record<string, string>>;
   dispose(): Promise<void>;
 }
@@ -149,6 +164,11 @@ export interface ClaudeResolvePluginsOptions {
   readonly [key: string]: unknown;
 }
 
+/**
+ * The MCP proxy routes a Claude session registers. The route's tool runtime
+ * and delegation members are main's shapes (`CanopyWorktreeSessionRoute`); the
+ * session builds them and the host takes them as they are.
+ */
 export interface ClaudeMcpHttpProxyService {
   unregisterRoutesForSession(sessionId: string): void;
   unregisterCanopyWorktreeSessionRoute(sessionKey: string): void;
@@ -173,6 +193,7 @@ export interface ClaudeMcpHttpProxyService {
 
 export type ClaudeSkillUsageTracker = CodexSkillUsageTrackerContract;
 
+/** When a provider's quota was last observed (main's quota state). */
 export interface ClaudeQuotaObservation {
   readonly startedAt: number;
 }
@@ -262,6 +283,7 @@ export interface ClaudeChatScope {
   readonly chatId: string;
 }
 
+/** Billing: AI credits, org gateways, quota and native provider auth. */
 export interface ClaudeSessionHostBillingPort {
   buildClaudeProxyEnv(
     entry: GatewayModelEntry,
@@ -313,7 +335,6 @@ export interface ClaudeSessionHostBillingPort {
     provider: AgentProviderType,
     isNativelyAuthenticated: () => Promise<boolean>,
     subscriptionBillingOverride?: boolean,
-    workspaceId?: string,
   ): Promise<CodexAiCreditsRoutingDecision>;
   routingAttemptOf(
     decision: CodexAiCreditsRoutingDecision,
@@ -322,6 +343,12 @@ export interface ClaudeSessionHostBillingPort {
     entry: GatewayModelEntry,
     owner: WorkOwner | undefined,
   ): Promise<CodexOrgGatewayCredentialResult>;
+  markOrgGatewayCredentialRejected(
+    organizationId: string,
+    status: 401 | 403,
+    credentialVersion?: string,
+    expectedAccountId?: string,
+  ): Promise<void>;
   checkModelGatewayRoute(
     modelId: string | undefined,
     owner: WorkOwner | undefined,
@@ -334,7 +361,6 @@ export interface ClaudeSessionHostBillingPort {
     provider: AgentProviderType,
     resetsAt: number | undefined,
     observation: ClaudeQuotaObservation,
-    workspaceId?: string,
   ): void;
   isProviderNativelyAuthenticated(
     provider: 'claude' | 'codex',
@@ -354,7 +380,6 @@ export interface ClaudeSessionHostBillingPort {
   ): boolean;
   peekProviderAccountIdentity(
     provider: 'claude' | 'codex',
-    workspaceId?: string,
   ): CodexProviderAccountIdentity | null;
   resolveAccountProxySessionRoute(options: {
     readonly harness: 'claude';
@@ -374,6 +399,7 @@ export interface ClaudeSessionHostBillingPort {
   ): Promise<WorkOwner | undefined>;
 }
 
+/** Usage limits, retries, attention and observability. */
 export interface ClaudeSessionHostObservabilityPort {
   logError(message: string, error: unknown): void;
   recordChatEventDropped(
@@ -416,6 +442,7 @@ export interface ClaudeSessionHostObservabilityPort {
   claudeContextEndTokens(usage: unknown): number | undefined;
 }
 
+/** Plugins, MCP routes, approvals and the Canopy tool runtime. */
 export interface ClaudeSessionHostToolsPort {
   resolvePlugins(
     rawSelections: ChatTabPluginSelections,
@@ -436,13 +463,14 @@ export interface ClaudeSessionHostToolsPort {
       readonly preferences?: PreferencesData;
     }
   >;
-  loadCachedInventory(providerType?: InvocableInventoryProvider): Promise<{
+  loadCachedInventory(): Promise<{
     readonly entries: readonly InvocableInventoryEntry[];
   } | null>;
   normalizeInvocationToken(
     text: string,
     entries: readonly InvocableInventoryEntry[],
   ): string;
+  /** A session's skill usage tracker, feeding main's one skill-share nudge state. */
   createSkillUsageTracker(origin: AgentChatTarget): ClaudeSkillUsageTracker;
   getMcpHttpProxyService(): ClaudeHostType<
     'mcpHttpProxyService',
@@ -467,31 +495,32 @@ export interface ClaudeSessionHostToolsPort {
     toolName: string,
     toolInput: unknown,
   ): string | null;
+  /**
+   * Bot modes (CAN-10155): the refusal for a Bot chat's tool call its mode
+   * doesn't allow, or null to proceed. Null at once for other chats. The
+   * chat's ids let its turn's origins apply (CAN-10162).
+   */
   botModeToolRefusal(
     chat: {
       readonly projectId: string;
       readonly worktreeId: string;
       readonly chatId: string;
+      /** The session's declaration (CAN-10162 C4), as its route's. */
       readonly chatTurn: boolean;
       readonly cwd?: string;
+      /** The tool use's id: a held call becomes a request (CAN-10415). */
       readonly toolUseId?: string;
-      readonly fromSubagent?: boolean;
     },
     toolName: string,
     toolInput: unknown,
   ): Promise<string | null> | null;
-  readonly planExitRefusal?: (chat: {
-    readonly projectId: string;
-    readonly worktreeId: string;
-    readonly chatId: string;
-    readonly fromSubagent?: boolean;
-  }) => Promise<string | null> | null;
   managedDelegationEnabled(options: AgentSessionOptions): boolean;
   createManagedDelegationSession(
     options: ClaudeCreateManagedDelegationSessionOptions,
   ): Promise<ClaudeManagedDelegationSession>;
 }
 
+/** Workspace, code graph, plans, preferences and secrets. */
 export interface ClaudeSessionHostWorkspacePort {
   isCodeGraphAvailableForWorkspace(workspaceId: string): boolean;
   buildCodeGraphAvailabilityPrompt(
@@ -501,17 +530,13 @@ export interface ClaudeSessionHostWorkspacePort {
   ): string | undefined;
   readonly codeGraph: {
     readonly steeringContext: string;
-    steerToolUse(
-      scope: ClaudeCodeGraphOrientationScope,
-      input: {
-        toolName: string;
-        toolInput: Record<string, unknown>;
-        cwd: string;
-        graphAvailable: boolean;
-        customSourceExtensions?: readonly string[];
-        orientationBlocked: boolean;
-      },
-    ): Promise<{ decision: 'deny' | 'advise'; context: string } | undefined>;
+    buildPreToolUseContext(input: {
+      toolName: string;
+      toolInput: Record<string, unknown>;
+      cwd: string;
+      graphAvailable: boolean;
+      customSourceExtensions?: readonly string[];
+    }): string | undefined;
     isBuildToolName(toolName: string): boolean;
     isPostToolUse(hookEventName: string, toolName: unknown): boolean;
     isToolName(toolName: string): boolean;
@@ -524,6 +549,9 @@ export interface ClaudeSessionHostWorkspacePort {
       toolUseId: string,
       toolName?: string,
     ): Promise<void>;
+    isOrientationCurrent(
+      scope: ClaudeCodeGraphOrientationScope,
+    ): Promise<boolean>;
     readToolAnswer(toolResponse: unknown): {
       failed: boolean;
       lastBuildAt: number | null;
@@ -545,6 +573,7 @@ export interface ClaudeSessionHostWorkspacePort {
     revisionNumber?: number;
   }): Promise<PendingSystemInstruction | null>;
   commitPendingPlanExit(event: PlanExitRequestEvent): Promise<void>;
+  /** Plan-mode plans: the chat tab read and main's plan-mode plan writer. */
   readonly trackedPlans: {
     readChatTabsFile(
       projectId: string,
@@ -610,6 +639,7 @@ export interface ClaudeSessionHostWorkspacePort {
   }): Promise<ClaudeAmbientSecretEnv | null>;
 }
 
+/** The Claude CLI child, hosted off main's thread (utilityProcess adapter). */
 export interface ClaudeSessionHostProcessPort {
   spawnClaudeCodeProcessOffMain(
     options: SpawnOptions,
@@ -631,6 +661,7 @@ export interface ClaudeSessionHostProcessPort {
     prompt: AsyncIterable<SDKUserMessage>;
     createQuery: (prompt: AsyncIterable<SDKUserMessage>) => TQuery;
   }): TQuery;
+  /** Records the Mods a Claude session wrote once the user consents. */
   admitClaudeSessionMods(
     claudeConfigDir: string,
     sessionId: string,
@@ -638,6 +669,7 @@ export interface ClaudeSessionHostProcessPort {
   ): Promise<void>;
 }
 
+/** What the Claude session asks of its host, by main subsystem. */
 export interface ClaudeSessionHostPort {
   readonly billing: ClaudeSessionHostBillingPort;
   readonly observability: ClaudeSessionHostObservabilityPort;
@@ -646,10 +678,21 @@ export interface ClaudeSessionHostPort {
   readonly process: ClaudeSessionHostProcessPort;
 }
 
+/*
+ * Query members the session calls that the SDK ships without types for. Kept
+ * here, in a module the session always loads, so every program that compiles
+ * the session sees them.
+ */
 declare module '@anthropic-ai/claude-agent-sdk' {
   interface Query {
     applyFlagSettings(settings: Record<string, unknown>): Promise<void>;
+    /** A raw control request, such as a Mod surface `ui_*` request. */
     request(request: Record<string, unknown>): Promise<unknown>;
+    /**
+     * Answers the CLI's `ui_*` requests to a client that named them in
+     * `ui_attach.answers`; `undefined` removes the host. Each method gets the
+     * request without its `subtype`, and its result is the response.
+     */
     setUiHost(
       host:
         | Partial<

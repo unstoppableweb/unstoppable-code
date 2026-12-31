@@ -3,6 +3,7 @@ import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { classifySystemError } from '@canopy/desktop-shared/node/lib/app-error-classification';
 import { safeErrorProperty } from '@canopy/desktop-shared/ipc/app-error-rejection';
 
+/** A failed service read says nothing about a repository's contents. */
 export function rethrowGitReadOutage(error: unknown): undefined {
   if (
     error instanceof CanopyOperationError &&
@@ -23,6 +24,8 @@ export const GIT_AUTHENTICATION_FAILURE_PATTERNS = [
   /requested url returned error: (?:401|403)\b/i,
 ] as const;
 
+/** Adapter stderr is evidence, never stable wire detail. Cancellation wins;
+ * then disk exhaustion, credentials, rate limits, HTTP 5xx and network. */
 export function classifyGitError<Value>(error: Value): Value {
   try {
     if (

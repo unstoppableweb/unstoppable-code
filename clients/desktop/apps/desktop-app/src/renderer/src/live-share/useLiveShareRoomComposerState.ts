@@ -31,25 +31,39 @@ import {
   type LiveShareRoomComposerValue,
 } from './live-share-room-context';
 
+/*
+ * The owner composer's room mode (CAN-10563): which mode it is in, where the
+ * draft goes, the room messages an `@agent` send attaches, and the `@` menu.
+ * The mode follows who is in the chat only while the composer is empty.
+ */
+
+/** People the `@` menu lists at most, after Agent. */
 const MAX_MENTION_PEOPLE = 8;
 
 export interface LiveShareRoomComposerState {
   readonly room: LiveShareRoomComposerValue;
   readonly mode: LiveShareComposerMode;
   readonly recipient: LiveShareRecipient;
+  /** "Sergii joined. This message still goes to the agent." */
   readonly notice: string | null;
+  /** What `@agent` attaches now, each removable. */
   readonly attachments: readonly LiveShareAttachableRoomMessage[];
   readonly removeAttachment: (commentId: string) => void;
+  /** The send went: removed chips are forgotten. */
   readonly sent: () => void;
+  /** The `@` menu, open while the caret is in an `@` word. */
   readonly mention: {
     readonly open: boolean;
     readonly people: readonly LiveShareRoomPerson[];
     readonly activeIndex: number;
+    /** Closes the menu until the `@` word changes. */
     readonly dismiss: () => void;
     readonly pickAgent: () => void;
     readonly pickPerson: (person: LiveShareRoomPerson) => void;
+    /** Handles the menu's keys; true when it took the event. */
     readonly onKeyDown: (event: KeyboardEvent) => boolean;
   };
+  /** The recipient chip's copy of the same list. */
   readonly chipMenu: {
     readonly open: boolean;
     readonly setOpen: (open: boolean) => void;
@@ -60,10 +74,14 @@ export interface LiveShareRoomComposerState {
 
 export function useLiveShareRoomComposerState(params: {
   readonly editor: ChatEditor;
+  /** The chat this composer sends to. */
   readonly chatId: string | undefined;
   readonly draftText: string;
+  /** Room mode may apply: a plain send, not an edit or a shell command. */
   readonly enabled: boolean;
+  /** A scheduled send is drafted: it goes to the agent, as a command does. */
   readonly scheduled: boolean;
+  /** Publishes an editor change made here. */
   readonly sync: () => void;
 }): LiveShareRoomComposerState | null {
   const { editor, draftText, enabled, scheduled, sync } = params;
@@ -81,6 +99,8 @@ export function useLiveShareRoomComposerState(params: {
     [active?.people],
   );
   const draftEmpty = draftText.trim() === '';
+  // Settled from the previous state on each change; the rule is idempotent,
+  // so a repeated render settles the same way.
   const modeRef = useRef<{ chatId: string | null; state: LiveShareModeState }>({
     chatId: null,
     state: LIVE_SHARE_AGENT_MODE,
@@ -96,6 +116,7 @@ export function useLiveShareRoomComposerState(params: {
   }, [chatId, draftEmpty, here]);
 
   const asksAgent = mentionsLiveShareAgent(draftText);
+  // A command or a scheduled send is the agent's, whoever is here.
   const recipient: LiveShareRecipient =
     modeState.mode === 'agent' ||
     asksAgent ||
@@ -136,6 +157,7 @@ export function useLiveShareRoomComposerState(params: {
       .sort((a, b) => Number(b.where === 'here') - Number(a.where === 'here'))
       .slice(0, MAX_MENTION_PEOPLE);
   }, [active?.people, query]);
+  // Agent always leads the list; people follow.
   const mentionOpen = query !== null && before !== dismissed;
 
   const replaceQuery = useCallback(

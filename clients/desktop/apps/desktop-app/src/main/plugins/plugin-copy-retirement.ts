@@ -21,6 +21,7 @@ export function retirePluginCopies(
   for (const entry of index.retired ?? []) {
     const key = pathIdentity(entry.cachePath) ?? entry.cachePath;
     const previous = retired.get(key);
+    // Unrelated retirements must not shorten a duplicate's grace or resolve an unknown age.
     if (
       !previous ||
       !Number.isFinite(Date.parse(entry.retiredAt)) ||
@@ -30,11 +31,14 @@ export function retirePluginCopies(
   }
   const retiredAt = new Date().toISOString();
   for (const cachePath of paths) {
+    // A prior retirement may have survived rebinding. Defer from this removal,
+    // not the first one, while this process can still hold the path in a session.
     retired.set(pathIdentity(cachePath) ?? cachePath, { cachePath, retiredAt });
   }
   index.retired = Array.from(retired.values());
 }
 
+/** Called only in the existing serialized refresh, never on startup or on a read. */
 export async function sweepRetiredPluginCopies(
   removeCopy: (candidate: string) => Promise<void>,
   claude: { installedPlugins: string; knownMarketplaces: string },

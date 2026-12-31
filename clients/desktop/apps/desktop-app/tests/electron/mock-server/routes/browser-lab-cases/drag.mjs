@@ -1,3 +1,6 @@
+// Browser Lab interaction case `drag` (CAN-1570): a pointer-event sortable
+// list, an HTML5 drag-and-drop board, range sliders, and a file drop zone.
+
 const ENTRY_PATH = '/browser-lab/drag';
 
 const DRAG_STYLES = `

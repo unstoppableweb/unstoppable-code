@@ -40,7 +40,7 @@ import {
   purgeArchivedContainerForDiscard,
   readArchivedContainerManifestIncludingExpired,
 } from './archived-containers';
-import { discardTargetDisplayPath, getArchivedContainerDir } from './paths';
+import { getArchivedContainerDir } from './paths';
 import { isErrnoException } from './type-guards';
 import {
   hasUnfinishedWorkspaceDeletion,
@@ -48,12 +48,26 @@ import {
 } from './w5-destructive-recovery';
 import { readWorkspaceConfigDetailed } from './workspace-persistence';
 import { gitCleanupWarning } from './worktree-discard-git-residue';
-import { hasWorktreeRegistration } from '@canopy/core-runtime/node/git/worktree-registration-removal';
+import { hasWorktreeRegistration } from './worktree-registration-removal';
 import {
   classifyWorktreeSource,
   isGitUsable,
   readUncommittedChanges,
 } from './worktree-source-classification';
+
+/**
+ * CAN-5338 (CAN-4995 F): the discard of a retained (archived or deleted)
+ * worktree whose permanent deletion cannot finish, because a source it
+ * recorded is gone (the version-2 purge validation, a version-3 Git
+ * registration cleanup) or a version-3 saved copy fails verification while
+ * its checkout is unchanged. Described only for a caller that opts in with
+ * `retainedArchives`, and only when no row and no unfinished journal name the
+ * id: anything else stays C's. The project's configured sources decide
+ * "gone"; an archive that recorded other paths refuses `evidence-mismatch`
+ * (Mike, Q6 b). Executed by `discardWorktree` under the container operation
+ * lock, with no W5 journal: the archive's own recovery journal and a fresh
+ * description make a retry safe.
+ */
 
 type RetainedManifest = Extract<ArchivedContainerManifest, { version: 2 | 3 }>;
 
@@ -63,14 +77,18 @@ interface StatIdentity {
   birthtimeMs: number;
 }
 
+/** A configured source a blocked step recorded, classified. */
 interface RetainedSource {
   repoId: string;
   path: string;
   relativePath: string;
   state: WorktreeDiscardSource['state'];
   gitCommonDir?: string;
+  /** Snapshot refs the archive recorded in it. */
   refs: { snapshotRef: string; worktreeSnapshotCommit: string }[];
+  /** The version-3 finish step cleans Git registrations in it. */
   registrations: boolean;
+  /** That cleanup is blocked here; refused while the source is available. */
   cleanupBlocked: boolean;
 }
 
@@ -95,11 +113,13 @@ export interface RetainedArchiveInspection {
   readonly plan?: RetainedArchivePlan;
 }
 
+/** A recorded repository whose cleanup is blocked, before classification. */
 interface BlockedRepository {
   repoId?: string;
   path: string;
   refs: RetainedSource['refs'];
   registrations: boolean;
+  /** The version-3 finish step's Git cleanup is blocked in this repository. */
   cleanupBlocked?: boolean;
 }
 
@@ -116,6 +136,7 @@ function identityString(stats: StatIdentity): string {
   return `${stats.dev}:${stats.ino}:${stats.birthtimeMs}`;
 }
 
+/** Binds the description and the incarnation of the archive it describes. */
 function confirmationOf(
   description: Omit<WorktreeDiscardDescription, 'confirmation'>,
   manifest: RetainedManifest | null,
@@ -189,12 +210,18 @@ type Classified =
   | { kind: 'sources'; sources: RetainedSource[] }
   | { kind: 'refused'; reason: WorktreeDiscardRefusal };
 
+/**
+ * Each blocked repository against the project's configured sources (Q6 b).
+ * Discardable only when one is gone and every available one is the recorded
+ * repository with its refs where the archive left them.
+ */
 async function classifyBlocked(
   workspaceId: string,
   manifest: RetainedManifest,
   config: WorkspaceConfigFile,
   blocked: readonly BlockedRepository[],
 ): Promise<Classified> {
+  // Every configured repository: a retained archive outlives its row's selection.
   const { includedRepoIds: _included, ...worktree } = manifest.originalWorktree;
   void _included;
   const candidates = await readConfiguredWorktreeSourceCandidates(
@@ -238,6 +265,8 @@ async function classifyBlocked(
     return { kind: 'refused', reason: 'source-unverified' };
   for (const source of sources) {
     if (source.state !== 'available') continue;
+    // Available, yet its Git cleanup still can't finish (a re-clone, say):
+    // not abandoned validation, so it stays refused.
     if (source.cleanupBlocked)
       return { kind: 'refused', reason: 'evidence-mismatch' };
     for (const ref of source.refs) {
@@ -253,10 +282,12 @@ async function classifyBlocked(
       } catch {
         return { kind: 'refused', reason: 'source-unverified' };
       }
+      // A moved ref is not abandoned validation: the purge's own refusal stands.
       if (inspected.ref === 'other')
         return { kind: 'refused', reason: 'evidence-mismatch' };
     }
   }
+  // Available but still failing: a repository the archive did not record.
   if (!sources.some((source) => source.state !== 'available'))
     return { kind: 'refused', reason: 'evidence-mismatch' };
   return { kind: 'sources', sources };
@@ -288,20 +319,16 @@ async function describeRepositories(
 }
 
 export interface RetainedArchiveDescribeOptions {
+  /** As for C's description: the project-level description only. */
   readonly ignoreInterruptedDeletion?: boolean;
 }
 
+/** A refusal a step of the inspection raises; the inspection reports it. */
 class RetainedRefusal extends Error {
   constructor(readonly reason: WorktreeDiscardRefusal) {
     super(`The retained archive discard was refused: ${reason}.`);
     this.name = 'RetainedRefusal';
   }
-}
-
-async function retainedTargetDisplayPath(target: string): Promise<string> {
-  const path = await discardTargetDisplayPath(target);
-  if (path === null) throw new RetainedRefusal('evidence-unreadable');
-  return path;
 }
 
 async function readRetainedManifest(
@@ -310,6 +337,7 @@ async function readRetainedManifest(
 ): Promise<RetainedManifest> {
   let read: ArchivedContainerManifest;
   try {
+    // Expired archives are hidden but still block a project deletion.
     read = await readArchivedContainerManifestIncludingExpired(
       workspaceId,
       worktreeId,
@@ -327,11 +355,13 @@ async function readRetainedManifest(
   return read;
 }
 
+/** The project-level checks C's description makes, for a retained archive. */
 async function admitRetained(
   workspaceId: string,
   manifest: RetainedManifest,
   options: RetainedArchiveDescribeOptions,
 ): Promise<WorkspaceConfigFile> {
+  // A restore still installing its destination owns the archive.
   if (manifest.version === 3 && manifest.restoreStaging)
     throw new RetainedRefusal('busy');
   const detail = await readWorkspaceConfigDetailed(workspaceId).catch(
@@ -378,6 +408,7 @@ interface Blockers {
   recoveryState: RecoveryState;
 }
 
+/** A recorded Git state the purge's own validation rejects. */
 async function addUnpurgeableRefs(
   blocked: BlockedRepository[],
   manifest: Pick<RetainedManifest, 'projectId' | 'id' | 'workspaceType'>,
@@ -391,11 +422,13 @@ async function addUnpurgeableRefs(
   }
 }
 
+/** The version-3 finish step: what still checks, and what it would leave. */
 async function addFinishBlockers(
   found: Blockers,
   manifest: ArchivedContainerRecoveryManifest,
 ): Promise<void> {
   try {
+    // What the discard's finish still checks: identity, occupancy, ownership.
     await verifyArchivedContainerRecoveryFinish(manifest, {
       discardingArchive: true,
       abandonVerification: true,
@@ -419,6 +452,7 @@ async function addFinishBlockers(
     await readArchivedContainerGitCleanupBlockedRepositories(manifest)
   ).map((path) => resolve(path));
   if (stuck.length > 0)
+    // Every recorded repository: the discard's finish cleans the available ones.
     for (const repository of found.recoveryState?.repositories ?? [])
       mergeBlocked(found.blocked, {
         path: repository.referenceRepoPath,
@@ -428,6 +462,7 @@ async function addFinishBlockers(
       });
 }
 
+/** What keeps the ordinary purge of this archive from finishing. */
 async function findBlockers(manifest: RetainedManifest): Promise<Blockers> {
   const found: Blockers = { causes: [], blocked: [], recoveryState: null };
   if (manifest.version === 2) {
@@ -450,10 +485,12 @@ async function findBlockers(manifest: RetainedManifest): Promise<Blockers> {
       repositories: staged.repositories,
     });
   else if (staged && (staged.status === 'ready' || staged.teardown))
+    // The purge keeps such a capture as recovery material; so does this.
     throw new RetainedRefusal('evidence-mismatch');
   return found;
 }
 
+/** The checkout or quarantine the finish step still owns: only before `removed`. */
 async function finishTargets(
   recoveryState: RecoveryState,
   sources: readonly RetainedSource[],
@@ -478,6 +515,7 @@ async function finishTargets(
     ['git-quarantine', quarantinePath, quarantine],
   ] as const) {
     if (!present) continue;
+    // Verified against the journal above; re-checked by the finish step.
     if (
       !matchesRecordedDirectoryIdentity(
         identity,
@@ -489,7 +527,7 @@ async function finishTargets(
     targets.push({ kind, path });
     described.push({
       kind,
-      path: await retainedTargetDisplayPath(path),
+      path,
       identity,
       identityVerified: false,
       reason,
@@ -514,6 +552,10 @@ function mayRemainOf(
     ]);
 }
 
+/**
+ * Read-only. The caller (`inspectWorktreeDiscard`) already refused a
+ * read-only scope and found no row and no unfinished journal for the id.
+ */
 export async function inspectRetainedArchiveDiscard(
   workspaceId: string,
   worktreeId: string,
@@ -546,10 +588,12 @@ export async function inspectRetainedArchiveDiscard(
         manifest,
         config,
         blocked,
-      ).catch((): Classified => ({
-        kind: 'refused',
-        reason: 'configuration-unreadable',
-      }));
+      ).catch(
+        (): Classified => ({
+          kind: 'refused',
+          reason: 'configuration-unreadable',
+        }),
+      );
       if (classified.kind === 'refused')
         throw new RetainedRefusal(classified.reason);
       sources = classified.sources;
@@ -566,7 +610,7 @@ export async function inspectRetainedArchiveDiscard(
     targets.push({ kind: 'retained-archive', path: containerPath });
     described.push({
       kind: 'retained-archive',
-      path: await retainedTargetDisplayPath(containerPath),
+      path: containerPath,
       identity: identityString(container),
       identityVerified: false,
       reason: causes[0],
@@ -636,6 +680,7 @@ export interface RetainedArchiveDiscardOutcome {
   warnings: string[];
 }
 
+/** Whether Git still registers this source's checkout or quarantine. */
 async function stillRegistered(
   plan: RetainedArchivePlan,
   source: RetainedSource,
@@ -649,6 +694,12 @@ async function stillRegistered(
   ]);
 }
 
+/**
+ * Removes the confirmed archive (and the version-3 checkout or quarantine its
+ * finish step owns) through the purge's discard mode. The caller holds the
+ * container operation lock and re-described under it. Ref and registration
+ * cleanup is best effort, in available sources only, and reported.
+ */
 export async function executeRetainedArchiveDiscard(
   plan: RetainedArchivePlan,
 ): Promise<RetainedArchiveDiscardOutcome> {
@@ -662,8 +713,10 @@ export async function executeRetainedArchiveDiscard(
         (candidate) =>
           resolve(candidate.path) === resolve(repository.referenceRepoPath),
       );
+      // A gone or unclassified source keeps its refs: never written to.
       if (source?.state !== 'available') continue;
       try {
+        // Checks the expected commit; never re-pinned.
         await deleteArchivedContainerSnapshotRef({
           repoPath: source.path,
           refName: repository.snapshotRef,

@@ -8,6 +8,8 @@
 #include <string.h>
 #include <wchar.h>
 
+/* A vanished PID is evidence only after a fresh, complete enumeration. A present
+ * PID (including a reused one) must still be inspected or refuse. */
 static int cold_pid_absent(DWORD pid) {
   DWORD *pids, bytes = 0, i;
   const DWORD capacity = 100001 * sizeof(DWORD);
@@ -25,6 +27,7 @@ static int cold_pid_absent(DWORD pid) {
   return absent;
 }
 
+/* The opened handle, not a second PID lookup, brackets the creation query. */
 static int observe_process(DWORD pid, ULONGLONG *ticks) {
   FILETIME created, exited, kernel, user;
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
@@ -42,6 +45,12 @@ static int observe_process(DWORD pid, ULONGLONG *ticks) {
   return result;
 }
 
+/* --terminate (CAN-9905): the creation time is compared on the same handle
+ * TerminateProcess uses. An open handle keeps the process object, and so its
+ * PID, from being reused, so a PID another process now holds is never ended.
+ * Times compare to the microsecond the recorded identity keeps.
+ * 0 terminated and exited, 2 absent, 3 not the same process, 4 terminated
+ * but still running, 1 unverifiable (nothing was terminated). */
 static int terminate_process(DWORD pid, ULONGLONG expected) {
   FILETIME created, exited, kernel, user;
   ULONGLONG ticks;
@@ -51,6 +60,8 @@ static int terminate_process(DWORD pid, ULONGLONG expected) {
   int result = 1;
   if (process == NULL)
     return GetLastError() == ERROR_INVALID_PARAMETER ? 2 : 1;
+  /* Any wait result but signalled (WAIT_FAILED included) goes on to the
+   * creation-time compare on this same handle, which alone decides. */
   if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
     result = 2;
   } else if (GetProcessTimes(process, &created, &exited, &kernel, &user)) {
@@ -59,6 +70,7 @@ static int terminate_process(DWORD pid, ULONGLONG expected) {
     else if (TerminateProcess(process, 1))
       result = WaitForSingleObject(process, 2000) == WAIT_OBJECT_0 ? 0 : 4;
   }
+  /* The outcome is already decided; a failed close cannot undo it. */
   (void)CloseHandle(process);
   return result;
 }
@@ -109,9 +121,15 @@ static int write_receipt(int result, DWORD pid, ULONGLONG ticks) {
   return written < 0 || fflush(stdout) == EOF ? 1 : 0;
 }
 
+/* "S-1-" + 15-digit 48-bit authority + 15 x "-" 10-digit subauthorities. */
 #define SID_TEXT_MAX 184
 #define PRINCIPAL_MODE "--token-user"
 
+/*
+ * Serializes binary SID components directly in pinned decimal form: revision 1,
+ * at most 15 subauthorities, every byte inside the returned token buffer.
+ * ConvertSidToStringSid's hex form for large authorities is never used.
+ */
 static int format_sid(const BYTE *sid, size_t length, char *text) {
   const size_t header = offsetof(SID, SubAuthority);
   ULONGLONG authority = 0;
@@ -137,6 +155,7 @@ static int format_sid(const BYTE *sid, size_t length, char *text) {
   return 0;
 }
 
+/* Current-process TokenUser only; success requires the token handle to close. */
 static int observe_principal(char *text) {
   union {
     TOKEN_USER user;
@@ -149,6 +168,7 @@ static int observe_principal(char *text) {
   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 1;
   if (GetTokenInformation(token, TokenUser, &info, (DWORD)sizeof info, &size) &&
       size <= sizeof info) {
+    /* The SID must lie after TOKEN_USER inside the bytes the call returned. */
     offset = (ULONG_PTR)info.user.User.Sid - (ULONG_PTR)info.raw;
     if (offset >= sizeof(TOKEN_USER) && offset <= size)
       result = format_sid(info.raw + offset, size - offset, text);
@@ -176,6 +196,7 @@ static int cold_same_object(HANDLE left, HANDLE right) {
   return GetLastError() == NO_ERROR || GetLastError() == ERROR_NOT_SAME_OBJECT ? 0 : -1;
 }
 
+/* Metadata-only raw devices cannot establish filesystem data access. */
 static int cold_metadata_device(const WCHAR *name, size_t length, DWORD access) {
   const WCHAR *end = name + length, *cursor;
   const WCHAR disk[] = L"\\Device\\Harddisk";
@@ -206,6 +227,9 @@ typedef struct {
   int complete;
 } COLD_FILE_HOSTS;
 
+/* File object type also covers driver communication endpoints. Only complete
+ * filesystem-host namespace evidence can distinguish those from unresolved files.
+ */
 static int cold_nonfile_object(const WCHAR *name, size_t length, DWORD access,
                                const COLD_FILE_HOSTS *hosts) {
   const WCHAR prefix[] = L"\\Device\\";
@@ -239,6 +263,7 @@ static int cold_nonfile_object(const WCHAR *name, size_t length, DWORD access,
 #include "cold-observation.h"
 #endif
 
+/* Fixed modes; anything else exits nonzero before any Win32 query. */
 static int dispatch(int argc, char **argv) {
   DWORD pid;
   ULONGLONG ticks = 0;
@@ -262,6 +287,7 @@ static int dispatch(int argc, char **argv) {
   if (strcmp(argv[1], PRINCIPAL_MODE) == 0)
     return observe_principal(sid) ? 1 : write_principal(sid);
   if (parse_pid(argv[1], &pid)) return 1;
+  /* Separate statements: C leaves argument evaluation order unspecified. */
   result = observe_process(pid, &ticks);
   return write_receipt(result, pid, ticks);
 }

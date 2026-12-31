@@ -88,6 +88,7 @@ export function createLifetimeLimitStore(
   const invalidate = (target: LifetimeLimitTarget): void => {
     const key = lifetimeLimitTargetKey(target);
     if (disposed || !targets.has(key)) return;
+    // Fence immediately, before the coalesced refresh starts.
     generations.set(key, (generations.get(key) ?? 0) + 1);
     dirty.add(key);
     if (scheduled) return;
@@ -141,6 +142,7 @@ export function createLifetimeLimitStore(
           );
           if (disposed) return;
           if (result.ok) {
+            // The command result is not a new admission snapshot. Read the owner.
             dirty.delete(key);
             await refresh(target);
             patch(key, { extension: 'idle' });

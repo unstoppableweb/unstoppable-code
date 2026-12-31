@@ -22,11 +22,15 @@ interface QuestionSandbox {
   dispatch: (event: PlaygroundEvent) => void;
   getTab: () => ChatTab;
   sendMessage: (text: string) => Promise<void>;
+  /** Show the question mid-turn, as when an agent keeps working. */
   setTurnRunning: (running: boolean) => void;
   dispose: () => void;
 }
 
+/** A disposable renderer-only session. No live action closures enter this store. */
 export function createQuestionSandbox(): QuestionSandbox {
+  // A typed copy of the live initial state: every action becomes a no-op and
+  // every value a deep clone, so nothing in the sandbox reaches the live store.
   const base = useChatStore.getInitialState();
   const initial: ChatState = { ...base };
   for (const key of Object.keys(base)) {
@@ -229,6 +233,7 @@ export function createQuestionSandbox(): QuestionSandbox {
         throw new Error(
           'Resolve the pending request or reconnect before sending.',
         );
+      // Close an unanswered tool before starting the next local turn.
       if (Object.keys(store.getState().pendingQuestions).length) {
         await Promise.resolve();
         const pending = store

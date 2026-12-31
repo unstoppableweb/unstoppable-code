@@ -12,10 +12,6 @@ import {
   PipelineTargetSheet,
 } from './componentsLabSharedA';
 import { ArchiveScheduleSection } from './componentsLabArchiveSchedule';
-import {
-  WorkflowBrowserApprovalSection,
-  WorkflowTakeoverSection,
-} from './componentsLabWorkflowTakeover';
 import { MenusSheet } from './componentsLabMenus';
 import {
   BackgroundWorkCapSheet,
@@ -62,14 +58,11 @@ import {
   WakeSection,
   WorkflowSection,
 } from './componentsLabUsage';
-import {
-  IssueTrackerChoiceSheet,
-  IssueTrackerSitesSheet,
-} from './componentsLabIssueTracker';
 
 const SRC = 'packages/ui-shared/src/components';
 const PRIMITIVES_SRC = 'packages/ui-shared/src/primitives';
 
+/** The column every specimen sheet stacks its panels in. */
 function Panels({ children }: { readonly children: ReactNode }): JSX.Element {
   return <div className="flex flex-col gap-6">{children}</div>;
 }
@@ -164,8 +157,6 @@ function SettingsControlsSpecimen(): JSX.Element {
     <Panels>
       <AppearanceSheet />
       <AccessSheet />
-      <IssueTrackerChoiceSheet />
-      <IssueTrackerSitesSheet />
     </Panels>
   );
 }
@@ -216,13 +207,20 @@ function WorkflowPartsSpecimen(): JSX.Element {
   );
 }
 
+/**
+ * The shared feature components that used to sit in alphabetical sets
+ * ("Feature parts, set 1" to 3, and the status and usage sets), regrouped by
+ * the part of the product they belong to. Each specimen is unchanged; only
+ * the sheet it appears on moved. `componentsLabPages.ts` keeps the old sheet
+ * ids opening the page their first specimen moved to.
+ */
 export const REGROUPED_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   {
     id: 'menus',
     name: 'Menus',
     group: 'Unified',
-    note: 'The row every right-click and … menu shares: a leading icon, groups split by a separator, submenus beside their row, and removal rows in their own group at the bottom. The composer’s + and / menus use the same row with larger corners.',
-    source: `${PRIMITIVES_SRC}/ActionMenuItems.tsx, ${PRIMITIVES_SRC}/MenuItem.tsx, ${SRC}/ComposerActionList.tsx, ${SRC}/SpaceNotificationMenu.tsx`,
+    note: 'The row every right-click and … menu shares: a leading icon, groups split by a separator, submenus beside their row, and removal rows in their own group at the bottom.',
+    source: `${PRIMITIVES_SRC}/ActionMenuItems.tsx, ${PRIMITIVES_SRC}/MenuItem.tsx, ${SRC}/SpaceNotificationMenu.tsx`,
     prs: [],
     View: MenusSpecimen,
   },
@@ -301,10 +299,10 @@ export const REGROUPED_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   },
   {
     id: 'settings-controls',
-    name: 'Appearance, agent access and issue tracker',
+    name: 'Appearance and agent access',
     group: 'Unified',
-    note: 'The appearance select, the project agent access control and the project issue tracker row.',
-    source: `${SRC}/{AppearanceSelect,AppAdvisorProjectAgentAccessControl}.tsx, packages/ui-app/src/issue-trackers/IssueTrackerChoiceRow.tsx`,
+    note: 'The appearance select and the project agent access control.',
+    source: `${SRC}/{AppearanceSelect,AppAdvisorProjectAgentAccessControl}.tsx`,
     prs: [],
     View: SettingsControlsSpecimen,
   },
@@ -325,24 +323,6 @@ export const REGROUPED_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: `${SRC}/ArchiveScheduleWarning.tsx`,
     prs: [],
     View: ArchiveScheduleSection,
-  },
-  {
-    id: 'workflow-agent-takeover',
-    name: 'Workflow Make yours notice',
-    group: 'Unified',
-    note: "The workflow page's notice that an agent wrote it or one of its schedules, with Make yours and its confirmation.",
-    source: 'packages/ui-app/src/workflows/WorkflowAgentTakeoverNotice.tsx',
-    prs: [],
-    View: WorkflowTakeoverSection,
-  },
-  {
-    id: 'workflow-browser-approval',
-    name: 'Workflow browser steps approval',
-    group: 'Unified',
-    note: "The workflow page's notice that an installed version needs approval before its browser steps can run, with its confirmation.",
-    source: 'packages/ui-app/src/workflows/WorkflowBrowserApprovalNotice.tsx',
-    prs: [],
-    View: WorkflowBrowserApprovalSection,
   },
   {
     id: 'usage',

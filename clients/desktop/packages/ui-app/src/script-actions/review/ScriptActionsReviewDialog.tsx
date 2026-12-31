@@ -15,9 +15,15 @@ export interface ScriptActionsReviewDialogProps extends ScriptActionsReviewHostP
   readonly projectId: string;
   readonly worktreeId: string;
   readonly onClose: () => void;
+  /** Where focus goes on close when the opening control is gone. */
   readonly restoreFocusRef?: RefObject<HTMLElement | null>;
 }
 
+/**
+ * Modal review. Focus moves into the dialog, stays there while it is open,
+ * and returns to the control that opened it. Opening asks for a rescan; a
+ * failed scan keeps the last results and shows the error.
+ */
 export function ScriptActionsReviewDialog({
   projectId,
   worktreeId,
@@ -32,9 +38,7 @@ export function ScriptActionsReviewDialog({
       onClose={onClose}
       title="Review scripts"
       titleId={titleId}
-      maxWidth="md"
-      maxHeight="min(640px, 100%)"
-      headerBorder={false}
+      maxWidth="2xl"
       trapFocus
       scrollableBody={false}
       {...(restoreFocusRef ? { restoreFocusRef } : {})}
@@ -52,12 +56,19 @@ export function ScriptActionsReviewDialog({
 }
 
 export interface ScriptActionsReviewHostComponentProps extends ScriptActionsReviewHostProps {
+  /** Requests for other targets are ignored, for hosts that scope them. */
   readonly accepts?: (request: ScriptActionsReviewOpenRequest) => boolean;
+  /** Reported when the dialog opens, for UI state reporting. */
   readonly onOpenChange?: (
     request: ScriptActionsReviewOpenRequest | null,
   ) => void;
 }
 
+/**
+ * The one review dialog per window. Composer, toast, settings and App
+ * Advisor entry points call `requestScriptActionsReview`; review never opens
+ * on its own.
+ */
 export function ScriptActionsReviewHost({
   accepts,
   onOpenChange,

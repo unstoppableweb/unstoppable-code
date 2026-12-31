@@ -22,6 +22,8 @@ import {
 import { SettingsSelect, Tooltip } from '@canopy/ui-shared';
 import { Badge, Button, type BadgeTone } from '@canopy/ui-shared/components';
 
+// --- Pipeline Advisor helpers -----------------------------------------------
+
 function canStartPipelineAdvisor({
   snapshot,
   pipelineStatus,

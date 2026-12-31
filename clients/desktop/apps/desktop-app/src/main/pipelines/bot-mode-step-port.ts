@@ -1,3 +1,8 @@
+/*
+ * CAN-10162 R5: the desktop owner's answer to "may this step of a run Bots
+ * started run now", for the in-process executor and for a daemon run this
+ * app owns. The decision itself is the Bot mode gate's (`botModeStepRefusal`).
+ */
 import type { PipelineBotModeStepPort } from '@canopy/execution-engine/node/pipelines/executor/types';
 import {
   isBotModeStepBlockReason,
@@ -11,9 +16,14 @@ export type BotModeStepAnswer =
   | {
       readonly allowed: false;
       readonly message: string;
+      /** Why, structured, for the run's surfaces (never parsed from text). */
       readonly block?: BotModeStepBlock;
     };
 
+/**
+ * Decides one step. `executionContext` is the run's stored owner context;
+ * one that does not parse is the Read-only floor, never "no owner".
+ */
 export async function answerBotModeStep(
   step: WorkerPipelineBotModeStep,
   origins: unknown,
@@ -30,6 +40,7 @@ export async function answerBotModeStep(
   return {
     allowed: false,
     message,
+    // A step's refusal only ever has these reasons; any other is no block.
     ...(isBotModeStepBlockReason(reason)
       ? {
           block: {
@@ -43,6 +54,7 @@ export async function answerBotModeStep(
   };
 }
 
+/** The in-process executor's step port. */
 export function createDesktopBotModeStepPort(): PipelineBotModeStepPort {
   return {
     admit: (request) =>

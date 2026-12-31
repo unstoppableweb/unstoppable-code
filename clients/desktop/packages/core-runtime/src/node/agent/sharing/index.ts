@@ -24,8 +24,4 @@ export {
   toAgentSharingOperationError,
   withAgentShareStage,
 } from './share-errors';
-export {
-  createStoredAgentAccess,
-  type StoredAgentAccess,
-} from './stored-access';
 export { computeAgentDefinitionContentHash as computeAgentSharingContentHash } from '../definitions/store';

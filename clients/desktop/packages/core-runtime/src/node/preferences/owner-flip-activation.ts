@@ -42,8 +42,21 @@ import { backupPreferences } from './preferences-backup';
 import type { PreferencesRepository } from './repository';
 import { PREFERENCES_FLIP_ENVELOPE_VERSION } from './silent-restore';
 
+/*
+ * The preferences owner-flip activation (CAN-8052, CAN-5722 slice R, r4
+ * section 5.1, T8 steps 1 to 6). The daemon's preference document runs it
+ * at load (CAN-8139); under rows where the preferences row is legacy it
+ * returns `inert` without reading or writing anything. The compiled rows make
+ * the daemon the owner (CAN-8422), one-way: nothing restores the backup or
+ * flips the row back (Mike, q-14 and q-15). A failed backup never stops the flip (Q1b): the
+ * daemon writes version 2 and serves, and every later launch retries the
+ * backup and the owner record, which `writeOwnerFlipRecord` refuses without
+ * a fresh verified backup.
+ */
+
 type SyncDirectory = (path: string) => Promise<'flushed' | 'unsupported'>;
 
+/** Where a test can stop an activation, as a crash would. */
 export type PreferencesOwnerFlipCheckpoint =
   | 'quiesced'
   | 'backed-up'
@@ -52,38 +65,64 @@ export type PreferencesOwnerFlipCheckpoint =
 
 export interface PreferencesOwnerFlipOptions<T extends object> {
   readonly dataRoot: string;
+  /**
+   * The daemon document's repository (`createDaemonPreferences`), composed
+   * with the same rows and envelope version 2.
+   */
   readonly repository: Pick<
     PreferencesRepository<T>,
     'update' | 'hasPersistedState'
   >;
+  /**
+   * Host fact: labels of live processes on this data root that write
+   * preferences themselves, as builds before the flip do. Any defers the
+   * activation; a failure to list them defers it too.
+   */
   readonly preFlipWriters: () => Promise<readonly string[]>;
+  /**
+   * Runs `operation` with every other preferences writer stopped. The
+   * activation's own saves run inside it, and the host admits writes once it
+   * returns (step 6).
+   */
   readonly quiesce: <R>(operation: () => Promise<R>) => Promise<R>;
+  /** Trusted host proof that a path is outside every checkout. */
   readonly isOutsideCheckouts: (dataRootRelativePath: string) => boolean;
   readonly syncDirectory: SyncDirectory;
+  /** Host fact: a file flush needs a handle opened for writing (Windows). */
   readonly flushRequiresWriteHandle: boolean;
+  /** Trusted composition only; defaults to the compiled ownership rows. */
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly clock?: () => number;
   readonly log: PreferencesLog;
-  readonly signal?: AbortSignal;
   readonly checkpoint?: (
     point: PreferencesOwnerFlipCheckpoint,
   ) => void | Promise<void>;
 }
 
+/** The step an activation that served without its owner record retries. */
 export type PreferencesOwnerFlipPendingStep = 'backup' | 'envelope' | 'record';
 
+/**
+ * Every outcome but `inert` and `deferred` admits the daemon's writes, which
+ * still pass the row's owner record check.
+ */
 export type PreferencesOwnerFlipOutcome =
+  /** The rows don't make the daemon the row's writer; nothing was read. */
   | { readonly kind: 'inert' }
+  /** A writer from before the flip is live; nothing was written. */
   | { readonly kind: 'deferred'; readonly peers: readonly string[] }
+  /** An earlier launch recorded the daemon as the owner. */
   | { readonly kind: 'active' }
-  | { readonly kind: 'stopped' }
+  /** The owner record names another owner, as a rollback leaves it. */
   | { readonly kind: 'owned-elsewhere'; readonly owner: StorageTransitionOwner }
   | { readonly kind: 'record-unreadable'; readonly reason: string }
+  /** This launch took the backup, wrote version 2 and recorded the owner. */
   | {
       readonly kind: 'activated';
       readonly backup: NamespaceBackupRecord;
       readonly record: OwnerFlipRecord;
     }
+  /** Serving without the owner record; the next launch retries. */
   | {
       readonly kind: 'pending';
       readonly step: PreferencesOwnerFlipPendingStep;
@@ -94,6 +133,7 @@ function hostPath(root: string, relative: string): string {
   return join(root, ...relative.split(posix.sep));
 }
 
+/** Whether the primary as stored, without recovery, is a version 2 envelope. */
 async function storedPrimary(
   dataRoot: string,
 ): Promise<'absent' | 'version-2' | 'other'> {
@@ -115,6 +155,7 @@ async function storedPrimary(
   }
 }
 
+/** The activation's own copies: `owner-flip-<stamp>-<random>`, nothing beside them. */
 const OWNER_FLIP_COPY = /^owner-flip-\d{8}T\d{9}Z-[0-9a-f]{8}$/;
 
 type PersistedBackup =
@@ -154,6 +195,11 @@ async function persistedBackupPath(
     : undefined;
 }
 
+/**
+ * The persisted record of an earlier attempt's copy, when the copy still
+ * matches it and the family hasn't changed since: a new backup would hold
+ * the same bytes, so a launch that retries reuses it instead of adding one.
+ */
 async function unchangedBackup(
   dataRoot: string,
   rows: readonly StorageOwnershipRow[],
@@ -192,6 +238,7 @@ async function unchangedBackup(
   return record;
 }
 
+/** Each family file's sha256 under the data root, by name; a missing file is left out. */
 async function familyDigests(
   dataRoot: string,
 ): Promise<ReadonlyMap<string, string>> {
@@ -205,6 +252,11 @@ async function familyDigests(
   return digests;
 }
 
+/**
+ * Removes the activation's copies no persisted record cites, as a crash
+ * between a copy and its record, or a later attempt's new copy, leaves them.
+ * Best effort; nothing is removed while the persisted record can't be read.
+ */
 async function discardUncitedCopies(dataRoot: string): Promise<void> {
   const persisted = await persistedBackup(dataRoot);
   if (persisted.kind === 'unreadable') return;
@@ -228,10 +280,18 @@ async function discardUncitedCopies(dataRoot: string): Promise<void> {
   }
 }
 
+/**
+ * T8 for the preferences row: unless the owner record already decides, and
+ * with no writer from before the flip live, quiesce, take G's backup and
+ * keep its record, write version 2, record the daemon as the owner, and
+ * return so the host admits writes. An attempt reuses the persisted copy
+ * while the family is unchanged since it was taken, and otherwise backs up
+ * under a new name; a restart part-way repeats the steps not yet durable.
+ */
 export async function activatePreferencesOwnerFlip<T extends object>(
   options: PreferencesOwnerFlipOptions<T>,
 ): Promise<PreferencesOwnerFlipOutcome> {
-  const { dataRoot, log, repository, signal } = options;
+  const { dataRoot, log, repository } = options;
   const rows: readonly StorageOwnershipRow[] =
     options.ownership ?? STORAGE_OWNERSHIP;
   const clock = options.clock ?? Date.now;
@@ -243,17 +303,14 @@ export async function activatePreferencesOwnerFlip<T extends object>(
   if (owner.kind === 'record') {
     if (owner.record.toOwner !== 'daemon')
       return { kind: 'owned-elsewhere', owner: owner.record.toOwner };
-    return (await settledBeforeStop(reflushRecord(options), signal))
-      ? { kind: 'active' }
-      : { kind: 'stopped' };
+    await reflushRecord(options);
+    return { kind: 'active' };
   }
-  const readingPeers = options.preFlipWriters().then(
+  // Step 1: covers a mixed-version upgrade, not a downgrade.
+  const peers = await options.preFlipWriters().then(
     (live) => live,
     (): readonly string[] => ['unknown'],
   );
-  if (!(await settledBeforeStop(readingPeers, signal)))
-    return { kind: 'stopped' };
-  const peers = await readingPeers;
   if (peers.length > 0) return { kind: 'deferred', peers };
   const writes = {
     syncDirectory: options.syncDirectory,
@@ -282,6 +339,7 @@ export async function activatePreferencesOwnerFlip<T extends object>(
       isOutsideCheckouts: options.isOutsideCheckouts,
       syncDirectory: options.syncDirectory,
       flushRequiresWriteHandle: options.flushRequiresWriteHandle,
+      // Already quiesced; the activation is the only writer.
       quiesce: (operation) => operation(),
       ownership: rows,
       clock,
@@ -289,6 +347,7 @@ export async function activatePreferencesOwnerFlip<T extends object>(
     try {
       await persistNamespaceBackupRecord(dataRoot, record, writes);
     } catch (error) {
+      // A copy no record cites is never restored; one that may be cited stays.
       if ((await persistedBackupPath(dataRoot)) !== record.backupPath)
         // eslint-disable-next-line admitted-writers/no-unadmitted-write -- removes only this attempt's uncited copy under backups/preferences, never a row file; remove when preferences-backup.ts discards uncited copies itself.
         await rm(hostPath(dataRoot, record.backupPath), {
@@ -303,7 +362,9 @@ export async function activatePreferencesOwnerFlip<T extends object>(
   const writeVersion2 = async (): Promise<void> => {
     const stored = await storedPrimary(dataRoot);
     if (stored === 'version-2') return;
+    // A fresh profile has nothing to convert; its first save writes version 2.
     if (stored === 'absent' && !(await repository.hasPersistedState())) return;
+    // Last-good follows through the refresher (Q2).
     await repository.update(() => ({}));
     if ((await storedPrimary(dataRoot)) !== 'version-2')
       throw new Error('The preferences were not saved at envelope version 2.');
@@ -323,7 +384,6 @@ export async function activatePreferencesOwnerFlip<T extends object>(
       );
     }
     if (backup !== undefined) await checkpoint('backed-up');
-    if (signal?.aborted) return { kind: 'stopped' };
     try {
       await writeVersion2();
     } catch (error) {
@@ -364,28 +424,11 @@ export async function activatePreferencesOwnerFlip<T extends object>(
   });
 }
 
-export async function settledBeforeStop(
-  work: Promise<unknown>,
-  signal: AbortSignal | undefined,
-): Promise<boolean> {
-  if (!signal) {
-    await work;
-    return true;
-  }
-  let stop = (): void => undefined;
-  const stopped = new Promise<void>((resolve) => {
-    stop = resolve;
-    if (signal.aborted) resolve();
-    signal.addEventListener('abort', stop, { once: true });
-  });
-  try {
-    await Promise.race([work, stopped]);
-    return !signal.aborted;
-  } finally {
-    signal.removeEventListener('abort', stop);
-  }
-}
-
+/**
+ * An earlier launch's record may be in place without its folder flushes,
+ * when the flush after its rename failed. Best effort: the record decides
+ * either way.
+ */
 async function reflushRecord(
   options: Pick<
     PreferencesOwnerFlipOptions<object>,

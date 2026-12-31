@@ -4,8 +4,19 @@ import {
 } from '@canopy/protocol/reference-previews';
 import type { GitHubRepositoryRef } from './request-handle';
 
+/**
+ * The opaque `repositoryId` and `pullRequestId` of `core.pullRequest.*`
+ * (CAN-4109). A repository id names a repository a workspace records (its own,
+ * or a multi-repository member); a pull request id adds the GitHub owner and
+ * name `origin` named at mint time and the number. They are structural, not
+ * signed, so they stay stable across restarts: authority comes from resolving
+ * the workspace record and re-reading `origin` on every call, never from the
+ * identifier, so a well-formed identifier reaches only what a recorded
+ * repository's `origin` names. Clients must not parse them.
+ */
 export interface RecordedRepositoryRef {
   readonly workspaceId: string;
+  /** Absent for the workspace's own repository. */
   readonly repoId?: string;
 }
 
@@ -19,6 +30,8 @@ const REPOSITORY_PREFIX = 'ghrepo1.';
 const PULL_REQUEST_PREFIX = 'ghpr1.';
 const MAX_ID_LENGTH = 512;
 const MAX_RECORD_ID_LENGTH = 255;
+// The longest GitHub owner and name, so every pull request of a minted
+// repository id has an identifier within the canonical 512 characters.
 const LONGEST_GITHUB: PullRequestIdentity['github'] = {
   owner: 'o'.repeat(39),
   repo: 'r'.repeat(100),
@@ -69,6 +82,7 @@ export function isGitHubRepositoryRef(
   );
 }
 
+/** Whether two refs name one GitHub repository; GitHub names ignore case. */
 export function sameGitHubRepository(
   a: GitHubRepositoryRef,
   b: GitHubRepositoryRef,
@@ -89,6 +103,11 @@ function pullRequestIdOf(identity: PullRequestIdentity): string {
   ]);
 }
 
+/**
+ * The repository id of a recorded repository, or `null` when its record
+ * identifiers are too long for the canonical identifiers (those keep the
+ * direct path, as CAN-5136's long ids do).
+ */
 export function mintRepositoryId(
   repository: RecordedRepositoryRef,
 ): string | null {
@@ -107,13 +126,16 @@ export function mintRepositoryId(
   ]);
 }
 
+/** The recorded repository a minted repository id names, or `null`. */
 export function parseRepositoryId(id: string): RecordedRepositoryRef | null {
   const fields = decode(REPOSITORY_PREFIX, id);
   if (!fields || fields.length !== 2) return null;
   const repository = repositoryFields(fields[0], fields[1]);
+  // Only the canonical spelling the host mints.
   return repository && mintRepositoryId(repository) === id ? repository : null;
 }
 
+/** The pull request id; `null` when its fields are not a minted identity. */
 export function mintPullRequestId(
   identity: PullRequestIdentity,
 ): string | null {

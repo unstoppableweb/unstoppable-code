@@ -19,16 +19,8 @@ import {
   dispatchTrustedChatCommand,
 } from '../../canopy-runtime/core-chat-command-adapter';
 import { getActiveDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
-import {
-  createPortalChatOnDaemon,
-  isPortalCreateOnDaemon,
-} from '../../canopy-runtime/portal-create-dispatch';
-import { closeChatForRemoteDevice } from '../../canopy-runtime/remote-chat-close';
-import { restoreThreadChatOnDaemon } from '../../canopy-runtime/thread-restore-dispatch';
-import { isChatStateConstructionAdmitted } from '../../services/chat-state-construction-gate';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import { respondToChatQuestion } from '../../chat-questions/respond';
-import { respondDaemonChatQuestionAsAgent } from '../../canopy-runtime/daemon-chat-live-turns-route';
 import { archiveIdleChat } from '../../services/chat-auto-archive';
 import { isCoworkWorkspace } from '../../lib/workspace-registry';
 import {
@@ -52,12 +44,17 @@ import {
   readSlackTurnStatus,
   slackChatReadProject,
   type HostedOrchestratorChatReads,
-  type HostedOrchestratorDesktopDeps,
 } from './hosted-orchestrator-desktop';
 import {
   routeSlackMessageOnDesktop,
   routeTelegramMessageOnDesktop,
 } from './slack-agent-routing-desktop';
+
+/**
+ * The desktop wiring of the hosted chat dispatcher (CAN-5985): main's trusted
+ * chat dispatch, Portal's create seed and preflight, and Portal's question
+ * settlement. Loaded on a hosted session's first chat command.
+ */
 
 function chatPort(): ChatStateCommandPort {
   const port = getChatStateCommandPort();
@@ -68,6 +65,10 @@ function chatPort(): ChatStateCommandPort {
   return port;
 }
 
+/**
+ * Orchestrator chat reads as this computer's person, with chat read only.
+ * `clientInstanceId` names the reader (Slack sessions, voice calls).
+ */
 export function createOrchestratorChatReads(
   clientInstanceId: string,
 ): HostedOrchestratorChatReads {
@@ -111,6 +112,7 @@ export function createOrchestratorChatReads(
         );
       return legacyResult;
     },
+    // Loaded on first use, as the auto-archiver's watcher check is.
     watcherFacts: async ({ projectId, worktreeId, chatId, from, to }) => {
       const { getAppAdvisorWatcherService } =
         await import('../../app-advisor/watchers');
@@ -126,6 +128,7 @@ const orchestratorChatReads = createOrchestratorChatReads(
   'hosted-slack-orchestrator',
 );
 
+/** A hosted session acts under its hosted root, with chat write only. */
 function hostedCaller(
   attribution: HostedChatAttribution,
 ): CanopyCallerDescriptor {
@@ -144,21 +147,8 @@ function dispatch(
   options?: ChatCommandExecutionOptions,
 ): Promise<ChatCommandResult> {
   const canCommit = attribution.canCommit;
-  const { command } = request;
-  if (command.type === 'chat.archive_tab' && !isChatStateConstructionAdmitted())
-    return closeChatForRemoteDevice({
-      request: {
-        ...request,
-        command: { type: 'chat.archive_tab', tabId: command.tabId },
-      },
-      mayClose: () => canCommit?.() === true,
-      repositoriesOnly: true,
-      options: createChatCommandDispatchOptions(
-        chatPort(),
-        getActiveDesktopRuntime(),
-        hostedCaller(attribution),
-      ),
-    });
+  // Every send or answer a hosted session makes is its device's input
+  // (CAN-8335).
   const executionOptions: ChatCommandExecutionOptions = {
     ...options,
     remoteInput: true,
@@ -171,37 +161,15 @@ function dispatch(
           canCommitSettings: canCommit,
         }),
   };
-  const dispatchOptions = {
+  return dispatchTrustedChatCommand(request, {
     ...createChatCommandDispatchOptions(
       chatPort(),
       getActiveDesktopRuntime(),
       hostedCaller(attribution),
     ),
     executionOptions,
-  };
-  return isPortalCreateOnDaemon(request, dispatchOptions)
-    ? createPortalChatOnDaemon(request, dispatchOptions)
-    : dispatchTrustedChatCommand(request, dispatchOptions);
+  });
 }
-
-const restoreThread: NonNullable<
-  HostedOrchestratorDesktopDeps['restoreThread']
-> = (request, chatId, attribution, refusal) => {
-  const options = createChatCommandDispatchOptions(
-    chatPort(),
-    getActiveDesktopRuntime(),
-    hostedCaller(attribution),
-  );
-  return options.daemonOnly === true
-    ? restoreThreadChatOnDaemon(request, chatId, {
-        canCommit: () => attribution.canCommit?.() === true,
-        refusal,
-        options,
-      })
-    : dispatch(request, attribution);
-};
-
-export { dispatch as dispatchHostedChatCommand };
 
 const AGENT_PROVIDER_TYPES: Record<AgentProviderType, true> = {
   claude: true,
@@ -223,6 +191,11 @@ function isAgentProviderType(value: unknown): value is AgentProviderType {
 const OPENCODE_PROVIDER_REFUSAL =
   'The selected provider does not match the OpenCode harness.';
 
+/**
+ * One chat's persisted tab, read through the chat state port as the
+ * pending-question lookup does (the core chat boundary forbids reaching the
+ * chat state service directly). Only a model change reads it.
+ */
 async function hostedChatTab(target: {
   projectId: string;
   worktreeId: string;
@@ -258,6 +231,10 @@ export const dispatchHostedChatCommandOnDesktop = createHostedChatDispatcher({
       ? { refusal: remoteCreateTabNoModelMessage(seed.noDispatchableModel) }
       : seed;
   },
+  // A harness or provider outside the known set is refused by the chat
+  // command validation. A model change is checked on the harness it will
+  // apply to this tab (an OpenCode chat, or an explicitly chosen harness on
+  // the same model, keeps its own), read from the tab alone.
   modelRefusal: async (target, model, change) => {
     const resolved = knownModel(model);
     if (change === undefined)
@@ -269,6 +246,7 @@ export const dispatchHostedChatCommandOnDesktop = createHostedChatDispatcher({
         ? change.executionHarness
         : undefined,
     );
+    // The apply path refuses this pair; say why before anything changes.
     if (harness === 'opencode' && change.providerType !== 'opencode')
       return OPENCODE_PROVIDER_REFUSAL;
     return remoteCreateTabModelRefusal(target, {
@@ -279,25 +257,15 @@ export const dispatchHostedChatCommandOnDesktop = createHostedChatDispatcher({
         : {}),
     });
   },
+  // Undefined for a gateway or custom model, whose provider only its chooser
+  // knows; `chat.set_model` then keeps the requested provider.
   modelProvider: (model) => getProviderForModel(knownModel(model)),
   pendingQuestion: async (scope, chatId, questionId) =>
     (await chatPort().getState(scope)).tabsFile.pendingQuestions?.find(
       (question) =>
         question.requestId === questionId && question.chatId === chatId,
     ),
-  answerQuestion: async (request) =>
-    (await respondDaemonChatQuestionAsAgent({
-      scope: request.scope,
-      chatId: request.chatId,
-      questionId: request.questionId,
-      answers: request.answers,
-      commandId: request.commandId,
-      agentSent: request.attribution.sender,
-      ...(request.attribution.canCommit && {
-        canCommit: request.attribution.canCommit,
-      }),
-      send: (next) => dispatch(next, request.attribution),
-    })) ??
+  answerQuestion: (request) =>
     respondToChatQuestion({
       scope: request.scope,
       chatId: request.chatId,
@@ -306,24 +274,15 @@ export const dispatchHostedChatCommandOnDesktop = createHostedChatDispatcher({
       commandId: request.commandId,
       origin: 'portal',
       port: chatPort(),
-      executionOptions: {
-        agentSent: request.attribution.sender,
-        remoteInput: true,
-        ...(request.attribution.canCommit && {
-          canCommitSend: request.attribution.canCommit,
-        }),
-      },
+      executionOptions: { agentSent: request.attribution.sender },
       dispatch: (next, options) => dispatch(next, request.attribution, options),
     }),
   orchestrator: createHostedOrchestratorDesktop({
     chatPort: () => orchestratorChatReads,
     dispatch,
-    restoreThread,
     archiveIdleTab: archiveIdleChat,
-    slackAgent: (message) =>
-      routeSlackMessageOnDesktop(message, undefined, orchestratorChatReads),
-    telegramAgent: (message) =>
-      routeTelegramMessageOnDesktop(message, undefined, orchestratorChatReads),
+    slackAgent: (message) => routeSlackMessageOnDesktop(message),
+    telegramAgent: (message) => routeTelegramMessageOnDesktop(message),
   }),
   sendDelivery: async (target, userMessageId) => {
     const { delivery } = await sendReceiptFields(target, userMessageId);
@@ -331,6 +290,7 @@ export const dispatchHostedChatCommandOnDesktop = createHostedChatDispatcher({
   },
 });
 
+/** The `{ chatId, userMessageId }` a turn status read names. */
 function turnStatusRequest(request: unknown): {
   readonly chatId: string;
   readonly userMessageId: string;
@@ -342,6 +302,12 @@ function turnStatusRequest(request: unknown): {
   return { chatId, userMessageId };
 }
 
+/**
+ * A Slack session's Orchestrator reads (CAN-7604). The hosted policy already
+ * admitted the exact `{ chatId, userMessageId }` status request. A chat
+ * routed to a custom Bot (CAN-9804) is read from that Bot's home, though the
+ * session names the Orchestrator's project for every Slack chat.
+ */
 export const hostedSlackOrchestratorReads = {
   readsChat: async (entryId: string, chatId: string): Promise<boolean> =>
     (await slackChatReadProject(entryId, chatId)) !== null,
@@ -350,6 +316,12 @@ export const hostedSlackOrchestratorReads = {
     readSlackTurnStatus(orchestratorChatReads, turnStatusRequest(request)),
 };
 
+/**
+ * A later messaging channel session's Orchestrator reads (CAN-9004), held to
+ * that channel's own conversations entries and chats. A chat that channel
+ * recorded in a custom Bot's own entry (CAN-10497) is read from that Bot's
+ * home, though the session names the Orchestrator's project.
+ */
 export function hostedMessagingOrchestratorReads(
   channel: Exclude<MessagingChannelId, 'slack'>,
 ): {

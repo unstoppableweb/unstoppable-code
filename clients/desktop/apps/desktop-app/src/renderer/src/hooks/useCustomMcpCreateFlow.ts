@@ -15,6 +15,7 @@ const SIGN_IN_FAILED = "Couldn't finish logging in.";
 const SIGN_IN_TIMED_OUT = 'Login timed out before it finished.';
 const SIGN_IN_CANCELLED = 'Login cancelled.';
 
+/** `idle → saving → testing → (signing-in → testing) → verified | failed`. */
 export type CustomMcpCreatePhase =
   | 'idle'
   | 'saving'
@@ -23,6 +24,7 @@ export type CustomMcpCreatePhase =
   | 'failed'
   | 'verified';
 
+/** The saved server this flow verifies, kept across retries. */
 export interface CustomMcpCreateTarget {
   readonly serverId: string;
   readonly configId: string | undefined;
@@ -33,13 +35,16 @@ export interface CustomMcpCreateFlow {
   readonly phase: CustomMcpCreatePhase;
   readonly busy: boolean;
   readonly savedServerId: string | null;
+  /** Reads the saved id without waiting for a render. */
   readonly savedServerIdRef: { readonly current: string | null };
   readonly error: string;
   readonly authorizationUrl: string | null;
+  /** Saves once, or updates the saved server when its fields changed, then verifies. */
   readonly run: (
     build: (savedServerId: string | undefined) => SaveMcpServerRequest,
     isCurrent: () => boolean,
   ) => Promise<void>;
+  /** Stops a sign-in or check in progress; the saved server stays. */
   readonly cancel: () => void;
 }
 
@@ -49,6 +54,7 @@ function errorMessage(error: unknown, fallback: string): string {
     : fallback;
 }
 
+/** What a request asks for, without the id and timestamps a retry changes. */
 function requestSnapshot(request: SaveMcpServerRequest): string {
   return JSON.stringify(
     { ...request, definition: { ...request.definition, id: '' } },
@@ -71,6 +77,15 @@ function statusOf(
   return { entry, config };
 }
 
+/**
+ * Adding a custom HTTP server on this device: save once, test that saved
+ * target, sign in when the server asks, and test again before reporting
+ * success. A failure after the save keeps the server, so a retry updates it
+ * rather than creating another.
+ *
+ * Tests cannot be aborted, so stopping invalidates the attempt and its late
+ * result is ignored. `onVerified` fires at most once per mounted flow.
+ */
 export function useCustomMcpCreateFlow(
   onVerified: (
     target: CustomMcpCreateTarget,
@@ -165,6 +180,7 @@ export function useCustomMcpCreateFlow(
         savedSnapshot.current = snapshot;
         savedServerIdRef.current = saved.server.definition.id;
         setSavedServerId(saved.server.definition.id);
+        // Cancel stops verification, not a save that reached the device.
         if (!live()) {
           setPhase('failed');
           await onRetainedRef.current?.(ownsAttempt);
@@ -197,6 +213,8 @@ export function useCustomMcpCreateFlow(
         config?.authStatus === 'not_connected' ||
         config?.authStatus === 'expired' ||
         config?.authStatus === 'error';
+      // Discard a rejected credential or an earlier callback error before
+      // polling this attempt, rather than reusing either as its outcome.
       forceSignIn =
         entry?.connectionStatus === 'auth_required' ||
         config?.authStatus === 'expired' ||
@@ -254,6 +272,7 @@ export function useCustomMcpCreateFlow(
         }
         flowId.current = undefined;
         setAuthorizationUrl(null);
+        // Neither a sign-in nor a no-auth answer proves the server works.
         connected = await test();
         if (!live()) return;
       }

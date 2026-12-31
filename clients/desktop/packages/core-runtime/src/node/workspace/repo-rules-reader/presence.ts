@@ -5,6 +5,7 @@ import { MAX_ENTRIES, safePath } from './safety';
 
 export type { RepoCheckout } from './discovery';
 
+/** Metadata-only hint. Never opens an instruction or discovers nested scopes. */
 export async function editorSetupPresence(
   repos: RepoCheckout[],
 ): Promise<EditorSetupPresence> {
@@ -14,7 +15,9 @@ export async function editorSetupPresence(
       const legacy = await lstat(await safePath(repo.root, '.cursorrules'));
       if (legacy.isFile() && legacy.size > 0 && legacy.size <= 65536)
         return { cursorRulesPresent: true };
-    } catch {}
+    } catch {
+      /* A missing root rule is normal. */
+    }
     const pending = ['.cursor/rules'];
     while (pending.length) {
       const path = pending.shift();
@@ -31,7 +34,9 @@ export async function editorSetupPresence(
               return { cursorRulesPresent: true };
           }
         }
-      } catch {}
+      } catch {
+        /* This hint cannot block Settings. */
+      }
     }
   }
   return { cursorRulesPresent: false };

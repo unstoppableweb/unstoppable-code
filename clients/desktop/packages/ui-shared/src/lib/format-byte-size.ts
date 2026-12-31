@@ -1,9 +1,16 @@
 export interface FormatByteSizeOptions {
+  /**
+   * `fixed` (default) keeps one decimal above bytes and caps at gigabytes
+   * (`1.0 KB`, `3.4 MB`). `adaptive` keeps one decimal only below 10, drops a
+   * trailing `.0`, and reaches terabytes for disk totals (`1 KB`, `1.5 KB`,
+   * `11 KB`, `2.3 GB`).
+   */
   readonly precision?: 'fixed' | 'adaptive';
 }
 
 const ADAPTIVE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
 
+/** Compact binary byte size for display. Invalid or negative input is `0 B`. */
 export function formatByteSize(
   bytes: number,
   options: FormatByteSizeOptions = {},

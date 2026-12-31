@@ -21,12 +21,28 @@ import {
   type McpProxyHostOutcome,
 } from './mcp-proxy-host-channel';
 
+/*
+ * CAN-9911: `core.catalog.mcpServer.proxy.getState` and `.applyPort` on
+ * core-daemon, the writer of `preferences.json`. The daemon owns the
+ * `mcpProxyPort` preference and the port-change decision; Electron main
+ * keeps the loopback listener and only answers listener requests over the
+ * MCP proxy host channel. `applyPort` keeps the order and rollback main ran
+ * in process: check the port is free, persist it, bind it (or prefer it
+ * while stopped), and on a failure restore the previous preference and, for
+ * a stopped listener, the previous preferred port. A bind whose reply is lost
+ * is `outcomeUnknown`: the daemon neither retries it nor rolls the
+ * preference back, since the listener may already be on the new port.
+ * Both operations are served only to the launching desktop's proven peer.
+ */
+
+/** The launching desktop's proven peer's grant for both ops and the channel. */
 export const DAEMON_MCP_PROXY_PEER_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [MCP_PROXY_HOST_PEER_GRANT];
 
 type ProxyPreferences = Pick<PreferenceMigrationStore, 'read' | 'update'>;
 
+/** Every operation here acts only under the proven peer's live lease. */
 export const DAEMON_MCP_PROXY_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_CATALOG_MCP_PROXY_QUERY_DEFINITIONS),
   ...Object.keys(CORE_CATALOG_MCP_PROXY_INSTRUCTION_DEFINITIONS),
@@ -54,6 +70,7 @@ function unavailable(
   });
 }
 
+/** Main's own listener message, as the in-process host threw it. */
 function portRefusal(message: string): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
@@ -83,11 +100,13 @@ function requirePeer(context: CanopyHandlerContext): void {
 }
 
 export function createDaemonMcpProxyPort(options: {
+  /** The daemon's preferences document; absent until it is composed. */
   readonly preferences: () => ProxyPreferences | undefined;
   readonly channel?: McpProxyHostChannelOptions;
 }): DaemonMcpProxyPort {
   const channel = createMcpProxyHostChannel(options.channel);
   let nextParentId = 0;
+  // One port decision at a time, as main's single listener expects.
   let tail: Promise<unknown> = Promise.resolve();
   const serialized = <T>(run: () => Promise<T>): Promise<T> => {
     const next = tail.then(run, run);
@@ -133,6 +152,8 @@ export function createDaemonMcpProxyPort(options: {
       } catch {
         throw unavailable(APPLY_UNAVAILABLE, 'same_request');
       }
+      // A stopped listener prefers the previous port again; a running one
+      // already restored itself. Best effort: the failure is what returns.
       const restoreListener = async (): Promise<void> => {
         await channel.send(
           'restorePreferredPort',

@@ -4,6 +4,7 @@ import type {
   BrowserMouseButton,
 } from '@canopy/execution-engine/types/browser';
 
+/** What the direct (synthetic) action does on the retained target. */
 export interface SyntheticAction {
   kind: 'click' | 'press';
   key?: string;
@@ -13,6 +14,13 @@ export interface SyntheticAction {
   dialogResponse?: BrowserJavaScriptDialogResponse;
 }
 
+/**
+ * The main-world function the forced, covered and no-focus fallbacks call
+ * on the retained target with a user gesture. With a dialog response, the
+ * dialog wrappers and the action run in this one evaluation, so unrelated
+ * page activity cannot consume the response in between; only the first
+ * dialog is answered.
+ */
 export function syntheticActionDeclaration(
   action: SyntheticAction,
   promptLimit: number,

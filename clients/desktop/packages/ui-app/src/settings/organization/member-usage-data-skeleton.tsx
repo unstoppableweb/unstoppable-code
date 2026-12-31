@@ -15,13 +15,23 @@ import {
 } from '@canopy/ui-shared/components/settings/SettingsCard';
 import type { MemberUsageDataPolicyField } from './team-api';
 
+/**
+ * The Member usage data card's rows and loading state, light so the
+ * organization Settings route skeleton can draw it before the page's
+ * sections load.
+ */
+
 export interface MemberUsageDataRow {
   readonly field: MemberUsageDataPolicyField;
+  /** Row label, naming the flow the switch keeps on. */
   readonly label: string;
   readonly description: string;
+  /** What members stop sending, for the confirm dialog ("… will stop sending …"). */
   readonly stops: string;
 }
 
+// Each switch reads ON while members may send the flow, matching the member's
+// own Usage data switches; turning one off prohibits it.
 export const MEMBER_USAGE_DATA_ROWS: readonly MemberUsageDataRow[] = [
   {
     field: 'prohibitMemberProductAnalytics',
@@ -64,6 +74,7 @@ export function memberUsageDataSubtitle(brandName: string): string {
 
 const noop = (): void => undefined;
 
+/** Every row with its switch, measured into bars while the policy loads. */
 export function MemberUsageDataSkeleton(): JSX.Element {
   return (
     <Skeleton
@@ -86,6 +97,7 @@ export function MemberUsageDataSkeleton(): JSX.Element {
   );
 }
 
+/** The whole card before the page loads. */
 export function MemberUsageDataCardSkeleton({
   brandName,
 }: {

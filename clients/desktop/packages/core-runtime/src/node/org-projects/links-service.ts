@@ -43,6 +43,14 @@ import {
   type PersonalRepository,
 } from './relationships';
 
+/*
+ * CAN-10302: the device-private links between an organization's catalog
+ * projects and the member's Personal checkouts of the same repository, moved
+ * from Electron main to the core daemon. The daemon reads its own catalog, the
+ * W5 workspace records and each Personal repository's origin, and is the one
+ * writer of `org-project-links.json` (the member's dismissed links).
+ */
+
 export {
   computeRelationships,
   type OrgProjectRelationship,
@@ -86,10 +94,13 @@ export function normalizeOrgProjectLinks(value: unknown): OrgProjectLinksFile {
   return { version: 1, byAccount };
 }
 
+/** A workspace record the links read: its id, type, path and owner. */
 export interface OrgProjectLinksWorkspace {
   readonly id: string;
   readonly type: string;
+  /** A single-repository workspace's absolute repository path. */
   readonly repoPath?: string;
+  /** Undefined is Personal; `malformed` is neither Personal nor an organization's. */
   readonly owner?:
     | {
         readonly type: 'organization';
@@ -99,6 +110,12 @@ export interface OrgProjectLinksWorkspace {
     | { readonly type: 'malformed' };
 }
 
+/**
+ * The workspaces the sidebar lists, read from the W5 record images as Electron
+ * main's sidebar read keeps them: an unreadable manifest, or a single-repo
+ * workspace without an absolute repository path, is left out. Rejects when
+ * the index is unreadable.
+ */
 export function createW5OrgProjectLinksWorkspaces(
   dataRoot: string,
 ): () => Promise<readonly OrgProjectLinksWorkspace[]> {
@@ -113,6 +130,8 @@ export function createW5OrgProjectLinksWorkspaces(
     if (snapshot.authority === 'unreadable')
       throw new Error('Workspace index unreadable');
     const listed = await Promise.all(
+      // The sidebar's order, so the first link for a project is the checkout
+      // the sidebar shows first (Dismiss acts on the first).
       [...snapshot.entries]
         .sort((left, right) => left.order - right.order)
         .map(async (entry): Promise<OrgProjectLinksWorkspace | null> => {
@@ -152,6 +171,7 @@ export function createW5OrgProjectLinksWorkspaces(
   };
 }
 
+/** Electron main's `getRemoteUrlStrict`: no origin is null, any other failure rejects. */
 export async function readStrictOriginUrl(
   git: Pick<GitRepositoryReader, 'read'>,
   repoPath: string,
@@ -174,6 +194,8 @@ export async function readStrictOriginUrl(
     ).split('\n')[0];
     return url?.trim() || null;
   } catch (error) {
+    // `git remote get-url` exits 2 for an unknown remote. Any other failure
+    // (a timeout, a signal, an unreadable folder) doesn't establish absence.
     if (
       !(error instanceof GitRepositoryReadError) ||
       error.code !== 'exit_status' ||
@@ -195,14 +217,18 @@ export interface OrgProjectLinksDeps {
     DaemonWorkspaceContextStore,
     'get' | 'set' | 'accountId' | 'organizationProjectsAvailable'
   >;
+  /** The daemon catalog's snapshot for a context, without fetching. */
   readonly peekCatalog: (
     context: WorkspaceContext,
   ) => CoreOrgProjectCatalogSnapshot | null;
+  /** Every listed workspace, as the sidebar lists them; rejects when unreadable. */
   readonly workspaces: () => Promise<readonly OrgProjectLinksWorkspace[]>;
+  /** `origin`'s URL: null when the repository has no origin, else rejects. */
   readonly readOriginUrl: (
     repoPath: string,
     signal?: AbortSignal,
   ) => Promise<string | null>;
+  /** `<data>/org-project-links.json`. */
   readonly linksFile: string;
   readonly rename?: RenameReplacingOptions;
 }
@@ -273,8 +299,13 @@ export function createOrgProjectLinksService(
     if (!deps.context.organizationProjectsAvailable())
       return { status: 'ineligible' };
     const state = await deps.context.get();
+    // Epoch 0: main hasn't synced the account since the daemon started, so the
+    // empty membership list isn't an answer yet.
     if (state.accountEpoch === 0)
       return { status: 'unknown', reason: 'catalog-unavailable' };
+    // Membership, not role: the match is computed on this device from this
+    // device's inventory, so it can only ever be the viewer's own. Nothing
+    // here reaches an admin-facing surface or the cloud.
     if (
       !state.organizations.some(
         (organization): boolean => organization.id === organizationId,
@@ -336,6 +367,11 @@ export function createOrgProjectLinksService(
     };
   }
 
+  /**
+   * Concurrent resolutions for one organization share a run, and every caller
+   * still gets one that started after its request: a burst of workflow checks
+   * reads every workspace and asks Git for each origin once.
+   */
   function resolve(organizationId: string): Promise<Resolution> {
     return coalesce(organizationId, () => read(organizationId));
   }
@@ -354,6 +390,7 @@ export function createOrgProjectLinksService(
     accountId: string,
     projectId: string,
     personalWorkspaceId: string,
+    /** Runs in the write queue before each rename attempt; throws to skip the write. */
     confirm: () => Promise<void>,
   ): Promise<void> {
     const operation = writes.then(async (): Promise<void> => {
@@ -376,6 +413,9 @@ export function createOrgProjectLinksService(
         const renameOnce = options.rename ?? fsRename;
         await renameReplacing(temp, deps.linksFile, {
           ...options,
+          // Before every attempt, after the file I/O above and any Windows
+          // retry backoff, so a cancellation or a context change still skips
+          // the write; the catch removes the staged file.
           rename: async (from: string, to: string): Promise<void> => {
             await confirm();
             await renameOnce(from, to);
@@ -395,6 +435,7 @@ export function createOrgProjectLinksService(
       let organization = organizationId ?? null;
       if (organization === null) {
         const { context, accountEpoch } = await deps.context.get();
+        // Before main's first account sync the selection isn't an answer yet.
         if (accountEpoch === 0)
           return { status: 'unknown', reason: 'catalog-unavailable' };
         if (context.kind !== 'organization') return { status: 'ineligible' };
@@ -419,8 +460,14 @@ export function createOrgProjectLinksService(
       };
     },
     async decide(request, signal) {
+      // One snapshot binds the decision: the organization, account, epoch
+      // and revision it was made in. A resolution read after any of them
+      // changed is refused, so a view never re-selects an organization the
+      // member left and a dismissal never lands under another account.
       const start = await deps.context.get();
       const startAccount = deps.context.accountId();
+      // Its own run, not the shared one, so this request's cancellation
+      // reaches its Git reads without failing another caller's list.
       const result =
         start.context.kind === 'organization'
           ? await read(start.context.organizationId, signal)
@@ -474,6 +521,7 @@ export function createOrgProjectLinksService(
   };
 }
 
+/** `core.orgProject.links.*` over one daemon-owned links service. */
 export function createCoreOrgProjectLinksModule(
   deps: OrgProjectLinksDeps,
 ): RuntimeModule {

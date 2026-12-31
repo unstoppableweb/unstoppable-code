@@ -15,6 +15,7 @@ export interface ResolutionFileFactImage {
   edges: readonly CodeGraphEdgeRecord[];
 }
 
+/** Tuple encoding is for closure queue identity only; captured keys use its factories. */
 export function resolutionTuple(parts: readonly string[]): string {
   return JSON.stringify(parts);
 }
@@ -23,6 +24,13 @@ function lexicalOrder(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
+/**
+ * Seed old AND new membership domains. Negative export-name consumers also
+ * observe moduleSymbols/moduleImports at every visited module; alias closure
+ * expands those keys for every newly affected source until a fixed point.
+ * Host-only fingerprints/directory probes remain validated by resolution_inputs;
+ * when they change without localizable indexed images, choose full repository.
+ */
 export function changedFileFactKeys(
   repoId: string,
   before: ResolutionFileFactImage,
@@ -70,6 +78,8 @@ export function changedFileFactKeys(
           resolutionDependencyKey.exportedName(file.relativePath, symbol.name),
         );
       if (symbol.kind === 'ipc_channel') {
+        // Instrumented IPC resolver observes the broad key namespace as well
+        // as registry/value details; uniqueness changes can invalidate all IPC.
         put(resolutionDependencyKey.ipcNamespace('key', symbol.name));
         if (typeof symbol.extra.registry === 'string')
           put(

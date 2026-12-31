@@ -1,8 +1,5 @@
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
-import {
-  isIssueTrackerConnection,
-  ownedMcpScopeFills,
-} from '@canopy/protocol/canopy-core';
+import { ownedMcpScopeFills } from '@canopy/protocol/canopy-core';
 import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   CloudProjectBindingSchema,
@@ -46,12 +43,16 @@ import type {
   WorkspaceRepoData,
 } from './workspace-config-types';
 
+/*
+ * CAN-8809: a workspace manifest normalized as Electron main reads it, for
+ * main and the core daemon alike. Moved here from apps/desktop-app main
+ * lib/workspace-persistence.ts. What core-runtime can't import, the hook map
+ * and plugin selection normalizers, comes through the required port.
+ */
+
 type RawWorkspaceRepoData = Partial<
   Record<WorkspaceManifestRepositoryKey, unknown>
 >;
-
-type StoredWorkspaceRepo = RawWorkspaceRepoData &
-  Pick<WorkspaceRepoData, 'id' | 'name' | 'repoPath'>;
 
 type RawWorkspaceConfigFile = Partial<Record<WorkspaceManifestKey, unknown>>;
 
@@ -62,13 +63,12 @@ const DEFAULT_WORKSPACE_CONFIG: WorkspaceConfigFile = {
   alwaysShow: true,
 };
 
+/**
+ * The `core.workspace.update` manifest fields as stored, before the read
+ * replaces a missing or malformed value with its default.
+ */
 export type StoredWorkspaceManifestFields = Readonly<
-  Partial<
-    Record<
-      'itemSortMode' | 'alwaysShow' | 'startPage' | 'issueTracker',
-      unknown
-    >
-  >
+  Partial<Record<'itemSortMode' | 'alwaysShow' | 'startPage', unknown>>
 >;
 
 interface WorkspaceConfigDetail {
@@ -76,10 +76,18 @@ interface WorkspaceConfigDetail {
   authority: PersistedFileAuthority;
   ownerMalformed: boolean;
   memoryMalformed: boolean;
+  /** Present only when `authority` is `ok`. */
   storedFields?: StoredWorkspaceManifestFields;
+  /** The named reason an unreadable manifest could not be read (CAN-5531, CAN-5542). */
   unserved?: W5NamedUnreadableError;
 }
 
+/**
+ * `cloudBinding` (CAN-5190) is deliberately not a known manifest key: every
+ * config writer, of this version or any other, keeps it exactly as stored, and
+ * only {@link updateWorkspaceCloudBinding} changes it. A value this version
+ * cannot parse reads as unbound and is still kept.
+ */
 function readCloudBinding(
   document: Readonly<Record<string, unknown>>,
 ): CloudProjectBinding | undefined {
@@ -131,17 +139,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-export function isStoredWorkspaceRepo(
-  repo: unknown,
-): repo is StoredWorkspaceRepo {
-  return (
-    isRecord(repo) &&
-    typeof repo.id === 'string' &&
-    typeof repo.name === 'string' &&
-    typeof repo.repoPath === 'string'
-  );
-}
-
+/**
+ * Normalizes an untrusted `unknown` value into a {@link CoworkWorkspaceSettings}
+ * object, keeping only recognized/well-typed fields. Exported so callers
+ * outside this module (e.g. the standalone-chat export/import-project bundle
+ * reshape) can validate a portable `cowork-workspace.json` manifest's
+ * `cowork` block the same way `readWorkspaceConfig` validates the persisted
+ * `workspace.json` field.
+ */
 export function normalizeCoworkSettings(
   value: unknown,
 ): CoworkWorkspaceSettings | undefined {
@@ -165,6 +170,10 @@ export function normalizeCoworkSettings(
   if (Array.isArray(value.presets)) {
     settings.presets = value.presets.filter(isStandaloneProjectPreset);
   }
+  // Absent stays absent (the composer falls back to the generic pool) while an
+  // explicit `[]` is preserved as a deliberate "show no starters"; the two are
+  // not collapsed. Dropping the key here silently reverted every seeded and
+  // hand-edited starter set on the next read-modify-write.
   if (value.starterPrompts !== undefined) {
     const parsed = validateWorkspaceTemplateStarterPrompts(
       value.starterPrompts,
@@ -176,6 +185,8 @@ export function normalizeCoworkSettings(
   if (isProjectStartPage(value.startPage)) {
     settings.startPage = value.startPage;
   }
+  // Legacy keys (`projectPinnedContext`, `ui`, `searchIndexingEnabled`) may
+  // still exist in persisted files; they are intentionally ignored here.
   if (value.archiveRetentionDays === null) {
     settings.archiveRetentionDays = null;
   } else if (
@@ -199,6 +210,7 @@ export function normalizeCoworkSettings(
   return settings;
 }
 
+/** The "All projects" scope a workspace is in, from its owner (CAN-7661). */
 export function mcpScopeKeyForOwner(
   owner: WorkspaceConfigFile['owner'],
 ): string {
@@ -209,6 +221,11 @@ export function mcpScopeKeyForOwner(
   );
 }
 
+/**
+ * A config's default selections and "All projects" fills as `scopeKey` allows
+ * them ({@link ownedMcpScopeFills}). The manifest read applies it, and the
+ * write to what it saves, so an owner change counts as a defaults change.
+ */
 export function ownedPluginDefaults(
   defaultPluginSelections: ChatTabPluginSelections | undefined,
   storedFills: unknown,
@@ -269,6 +286,7 @@ function isPipelineHookAction(value: unknown): value is PipelineHookAction {
   );
 }
 
+/** The hook and plugin selection normalizers each host fills from its own imports. */
 export interface WorkspaceConfigNormalizerPort {
   readonly normalizeHookInputMap: (
     hooks: HookInputMap | HookOverrides | undefined,
@@ -284,6 +302,7 @@ export interface WorkspaceConfigNormalizer {
     manifest: WorkspaceManifestRead,
   ) => WorkspaceConfigDetail;
   readonly isStoredHookAction: (action: unknown) => action is HookAction;
+  /** A stored hook map as this read takes it, each unstorable action dropped. */
   readonly readStoredHooks: (value: unknown) => HookOverrides | undefined;
 }
 
@@ -341,6 +360,9 @@ export function createWorkspaceConfigNormalizer(
                 .map((repo) => normalizeWorkspaceRepo(repo))
                 .filter((repo): repo is WorkspaceRepoData => repo !== null)
             : [],
+          // Manual order is the default; only an explicit opt-in to recency is
+          // persisted, so a missing value (including every workspace written
+          // while recency was the default) reads as manual.
           itemSortMode:
             parsed.itemSortMode === 'last-updated' ? 'last-updated' : 'manual',
           externalPath:
@@ -391,6 +413,8 @@ export function createWorkspaceConfigNormalizer(
             /^[a-f0-9]{64}$/.test(parsed.installedFromTemplateContentHash)
               ? parsed.installedFromTemplateContentHash
               : undefined,
+          // Curated Blueprint seed provenance. Unlike an install it carries no
+          // content hash: a seed is a one-time copy, not a tracked lineage.
           seededFromBlueprintExternalId:
             typeof parsed.seededFromBlueprintExternalId === 'string' &&
             parsed.seededFromBlueprintExternalId.trim().length > 0
@@ -408,6 +432,8 @@ export function createWorkspaceConfigNormalizer(
           suppressedRepoIds: normalizeSuppressedRepoIds(
             parsed.suppressedRepoIds,
           ),
+          // Retirement requires explicit true to keep an empty temporary
+          // combination. Preserve absence here instead of reviving it on read.
           alwaysShow:
             typeof parsed.alwaysShow === 'boolean'
               ? parsed.alwaysShow
@@ -450,9 +476,6 @@ export function createWorkspaceConfigNormalizer(
           ...(parsed.startPage === null || isProjectStartPage(parsed.startPage)
             ? { startPage: parsed.startPage }
             : {}),
-          ...(isIssueTrackerConnection(parsed.issueTracker)
-            ? { issueTracker: parsed.issueTracker }
-            : {}),
           ...(type === 'multi-repo'
             ? {
                 temporarySourceWorkspaceIds: normalizeStringList(
@@ -479,11 +502,12 @@ export function createWorkspaceConfigNormalizer(
             itemSortMode: parsed.itemSortMode,
             alwaysShow: parsed.alwaysShow,
             startPage: parsed.startPage,
-            issueTracker: parsed.issueTracker,
           },
         };
       }
-    } catch {}
+    } catch {
+      // A shape the normalizers reject: the default, reported as unreadable.
+    }
     return {
       config: { ...DEFAULT_WORKSPACE_CONFIG, repos: [] },
       authority: 'unreadable',
@@ -509,6 +533,7 @@ export function createWorkspaceConfigNormalizer(
     );
   }
 
+  /** A hook action the stored read keeps. */
   function isStoredHookAction(action: unknown): action is HookAction {
     return (
       isCommandHookAction(action) ||
@@ -538,8 +563,17 @@ export function createWorkspaceConfigNormalizer(
     return normalizeHookInputMap(hooks);
   }
 
-  function normalizeWorkspaceRepo(rawRepo: unknown): WorkspaceRepoData | null {
-    if (!isStoredWorkspaceRepo(rawRepo)) {
+  function normalizeWorkspaceRepo(repo: unknown): WorkspaceRepoData | null {
+    if (!isRecord(repo)) {
+      return null;
+    }
+
+    const rawRepo: RawWorkspaceRepoData = repo;
+    if (
+      typeof rawRepo.id !== 'string' ||
+      typeof rawRepo.name !== 'string' ||
+      typeof rawRepo.repoPath !== 'string'
+    ) {
       return null;
     }
 

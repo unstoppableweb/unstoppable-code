@@ -22,6 +22,23 @@ import {
 } from '../canopy-runtime/electron-daemon-worktree-access';
 import { currentGitHubProjection } from '../github/projection-capture';
 
+/**
+ * Electron main's pull request reads on the daemon (CAN-4109). On a selected
+ * host, `core.pullRequest.get`, `.list` and `.mergeQueue.get` are answered by
+ * the daemon on main's own pull request read session: the daemon resolves the
+ * same workspace record and origin and reads GitHub under its own lease. A
+ * read inside a GitHub projection stays in process, because the projection
+ * records what the desktop host resolved, and so does a read on an unselected
+ * host. Only this computer's own windows come here, and they fail closed
+ * (CAN-9913 PR 7.11o): a daemon latched or found unreachable (host setup
+ * included), a session that closes under the read, or a read refused for a
+ * lapsed lease, refuses as `unavailable` with nothing read in process, and so
+ * does a page read with a daemon-minted cursor. A daemon with no GitHub
+ * credential still reads in process. Any other refusal is the answer. Writes
+ * never come here.
+ */
+
+/** Which hosts read pull requests from the daemon. macOS, Linux and Windows. */
 export const DAEMON_PULL_REQUEST_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -38,10 +55,13 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-function selectedPlatform(): boolean {
+/** Reads only local state: a selected host and no projection. */
+export function selectDaemonPullRequestRead(): boolean {
   const platform = hostPlatform();
   return (
-    platform !== null && DAEMON_PULL_REQUEST_READ_PLATFORMS[platform] === true
+    platform !== null &&
+    DAEMON_PULL_REQUEST_READ_PLATFORMS[platform] === true &&
+    currentGitHubProjection() === undefined
   );
 }
 
@@ -55,6 +75,7 @@ async function onSession<T>(
   try {
     ({ authorityId } = await getElectronDaemonFilesContext());
   } catch (error) {
+    // Without a trusted host no daemon can start.
     throw markUnreachable(error, 'host_unavailable');
   }
   const caller: CanopyCallerDescriptor = {
@@ -76,21 +97,32 @@ async function onSession<T>(
   }
 }
 
+/**
+ * One pull request read from this computer's own windows: the daemon's answer
+ * when selected, else `inProcess`. A daemon outage refuses as `unavailable`
+ * (CAN-9913 PR 7.11o).
+ */
 export function readPullRequestsInDaemon<T>(
   read: (session: ElectronDaemonClient) => Promise<T>,
   inProcess: () => Promise<T>,
 ): Promise<T> {
-  return currentGitHubProjection() === undefined
+  return selectDaemonPullRequestRead()
     ? readPullRequestsOnDaemon(read, inProcess)
     : inProcess();
 }
 
+/**
+ * A read on the daemon with no host selection, such as a page whose cursor
+ * the daemon minted. It fails closed like {@link readPullRequestsInDaemon}: a
+ * latched or unreachable daemon (host setup included), a session that closes
+ * under the read, or a lapsed lease refuses as `unavailable`. Only a daemon
+ * with no GitHub credential reads `inProcess`, when given.
+ */
 export async function readPullRequestsOnDaemon<T>(
   read: (session: ElectronDaemonClient) => Promise<T>,
   inProcess?: () => Promise<T>,
 ): Promise<T> {
-  if (!selectedPlatform() || getElectronDaemonHealth().isLatched())
-    throw pullRequestReadUnavailable();
+  if (getElectronDaemonHealth().isLatched()) throw pullRequestReadUnavailable();
   try {
     return await onSession(read);
   } catch (error) {
@@ -103,6 +135,8 @@ export async function readPullRequestsOnDaemon<T>(
     if (isLeaseRefusal(error) || code === 'core.client.lease.notFound') {
       throw pullRequestReadUnavailable();
     }
+    // A daemon with no GitHub credential in its vault, while main may read one
+    // from the GitHub CLI: the one refusal the desktop still answers itself.
     if (inProcess && code === 'core.pullRequest.notAuthenticated') {
       return inProcess();
     }

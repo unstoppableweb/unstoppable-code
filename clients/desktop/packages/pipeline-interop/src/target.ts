@@ -1,5 +1,26 @@
 import type { PipelineRunTarget } from './document';
 
+/**
+ * Normalizes a `builtin/run-pipeline` step `target` declaration into a
+ * validated `PipelineRunTarget`.
+ *
+ * This is the agreed contract semantics consumed by both the backend
+ * (normalization, validation, executor, runtime gating) and the frontend
+ * (editor validation). YAML uses snake_case only — camelCase keys are
+ * rejected as unexpected fields.
+ *
+ * Rules:
+ * - Undefined/null returns undefined (caller defaults to `{ scope: 'inherit' }`).
+ * - The value must be a plain object with a required `scope`.
+ * - Only the allowed keys for each scope are accepted.
+ * - `worktree` requires `workspace_id` and `worktree.id`.
+ * - `directory.path` is optional; when omitted the child uses the parent's
+ *   effective cwd.
+ * - `global` and `inherit` cannot carry path/workspace/worktree fields.
+ * - Worktree creation is intentionally not part of `run-pipeline`; use
+ *   `builtin/create-worktree` first, then pass the returned id here.
+ */
+
 const TARGET_SCOPES = ['inherit', 'global', 'directory', 'worktree'] as const;
 type TargetScope = (typeof TARGET_SCOPES)[number];
 

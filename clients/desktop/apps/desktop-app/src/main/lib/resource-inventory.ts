@@ -76,6 +76,7 @@ export function createResourceLaneInventory<T extends Row>(): (
     return { snapshot, query, lanes };
   }
 
+  /** Each lane keeps its own conditional response, cursor and in-flight request. */
   return async function listResourceLanes(
     params: InventoryQuery,
     fetch: LaneFetch<T>,

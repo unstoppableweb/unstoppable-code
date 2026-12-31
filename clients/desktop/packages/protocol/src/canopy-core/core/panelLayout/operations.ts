@@ -60,16 +60,9 @@ export type CorePanelLayoutWorkspaceMode = z.output<
   typeof CorePanelLayoutWorkspaceModeSchema
 >;
 
-const CorePanelLayoutKindSchema = z.enum(PANEL_KINDS);
-const CorePanelLayoutDefaultKindSchema = CorePanelLayoutKindSchema.exclude([
-  'bot-work',
-]);
-type CorePanelLayoutKinds =
-  | typeof CorePanelLayoutKindSchema
-  | typeof CorePanelLayoutDefaultKindSchema;
-
 const CorePanelLayoutEntrySchema = z.strictObject({
   panelId: shortString,
+  kind: z.enum(PANEL_KINDS),
   title: titleString.optional(),
   instance: boundedRecord(
     z.record(
@@ -91,6 +84,7 @@ const CorePanelLayoutCollapsedStateSchema = z.strictObject({
 const CorePanelLayoutLeafNodeSchema = z.strictObject({
   type: z.literal('leaf'),
   groupId: shortString,
+  panels: z.array(CorePanelLayoutEntrySchema).max(512),
   activePanelId: shortString.nullable(),
   size: finiteNumber,
   visible: z.boolean().optional(),
@@ -108,18 +102,13 @@ export const CORE_PANEL_LAYOUT_WORKTREE_MAX_BYTES = 4 * 1024 * 1024;
 
 function buildBoundedPanelLayoutNodeSchema(
   maxDepth: number,
-  kinds: CorePanelLayoutKinds,
 ): z.ZodType<ISerializedPanelNode> {
-  const leafSchema = CorePanelLayoutLeafNodeSchema.extend({
-    panels: z
-      .array(CorePanelLayoutEntrySchema.extend({ kind: kinds }))
-      .max(512),
-  });
-  let nodeSchema: z.ZodType<ISerializedPanelNode> = leafSchema;
+  let nodeSchema: z.ZodType<ISerializedPanelNode> =
+    CorePanelLayoutLeafNodeSchema;
   for (let level = 1; level < maxDepth; level += 1) {
     const childSchema = nodeSchema;
     nodeSchema = z.union([
-      leafSchema,
+      CorePanelLayoutLeafNodeSchema,
       z.strictObject({
         type: z.literal('branch'),
         children: z.array(childSchema).max(128),
@@ -132,6 +121,16 @@ function buildBoundedPanelLayoutNodeSchema(
   }
   return nodeSchema;
 }
+
+const CorePanelLayoutNodeSchema: z.ZodType<ISerializedPanelNode> =
+  buildBoundedPanelLayoutNodeSchema(CORE_PANEL_LAYOUT_MAX_DEPTH);
+
+const CorePanelLayoutGridSchema = z.strictObject({
+  root: CorePanelLayoutNodeSchema,
+  orientation: z.union([z.literal(0), z.literal(1)]),
+  width: finiteNumber,
+  height: finiteNumber,
+});
 
 const CorePanelLayoutPoppedWindowBoundsSchema = z.strictObject({
   x: finiteNumber,
@@ -148,6 +147,7 @@ const CorePanelLayoutReturnTargetSchema = z.strictObject({
 
 const CorePanelLayoutPoppedWindowSchema = z.strictObject({
   windowId: shortString,
+  grid: CorePanelLayoutGridSchema,
   bounds: CorePanelLayoutPoppedWindowBoundsSchema,
   sourceGroupId: shortString,
   returnTarget: CorePanelLayoutReturnTargetSchema.optional(),
@@ -159,6 +159,15 @@ function isRecordObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Iterative (zero-recursion) depth, collection-size, total-node, and
+ * aggregate-panel guard for panel layout trees. Rejects oversized `poppedOut`,
+ * `children`, `mostRecentActiveGroupIds`, trees deeper than
+ * {@link CORE_PANEL_LAYOUT_MAX_DEPTH}, layouts with more than
+ * {@link CORE_PANEL_LAYOUT_MAX_NODES} total nodes, or layouts with more than
+ * {@link CORE_PANEL_LAYOUT_MAX_PANELS} total panels across main and popped-out
+ * trees before migration runs.
+ */
 export function isWithinPanelLayoutTreeBounds(value: unknown): boolean {
   if (!isRecordObject(value)) return true;
   if (
@@ -324,6 +333,11 @@ function normalizePoppedWindowForWire(
   };
 }
 
+/**
+ * Strips unknown legacy properties and clamps panel titles (matching the legacy
+ * {@link clampPanelTitle} restore contract) so pre-upgrade persisted templates
+ * satisfy the strict wire schema without silently degrading to null.
+ */
 export function normalizePanelLayoutForWire(
   layout: SerializablePanelLayoutFile,
 ): SerializablePanelLayoutFile {
@@ -338,25 +352,14 @@ export function normalizePanelLayoutForWire(
   };
 }
 
-function layoutFileSchemaFor(
-  kinds: CorePanelLayoutKinds,
-): z.ZodType<SerializablePanelLayoutFile> {
-  const grid = z.strictObject({
-    root: buildBoundedPanelLayoutNodeSchema(CORE_PANEL_LAYOUT_MAX_DEPTH, kinds),
-    orientation: z.union([z.literal(0), z.literal(1)]),
-    width: finiteNumber,
-    height: finiteNumber,
-  });
-  return z
+export const CorePanelLayoutFileSchema: z.ZodType<SerializablePanelLayoutFile> =
+  z
     .strictObject({
       version: z.literal(PANEL_LAYOUT_FILE_VERSION),
-      grid,
+      grid: CorePanelLayoutGridSchema,
       activeGroupId: shortString,
       mostRecentActiveGroupIds: z.array(shortString).max(512),
-      poppedOut: z
-        .array(CorePanelLayoutPoppedWindowSchema.extend({ grid }))
-        .max(64)
-        .optional(),
+      poppedOut: z.array(CorePanelLayoutPoppedWindowSchema).max(64).optional(),
     })
     .superRefine((layout, context): void => {
       if (!isWithinPanelLayoutTreeBounds(layout)) {
@@ -366,14 +369,6 @@ function layoutFileSchemaFor(
         });
       }
     });
-}
-
-export const CorePanelLayoutFileSchema = layoutFileSchemaFor(
-  CorePanelLayoutKindSchema,
-);
-export const CorePanelLayoutDefaultFileSchema = layoutFileSchemaFor(
-  CorePanelLayoutDefaultKindSchema,
-);
 
 const CorePanelLayoutDefaultGetParamsSchema = z.strictObject({
   surface: CorePanelLayoutSurfaceSchema,
@@ -384,7 +379,7 @@ export type CorePanelLayoutDefaultGetParams = z.output<
 >;
 
 const CorePanelLayoutDefaultGetResultSchema = z.strictObject({
-  layout: CorePanelLayoutDefaultFileSchema.nullable(),
+  layout: CorePanelLayoutFileSchema.nullable(),
 });
 export type CorePanelLayoutDefaultGetResult = z.output<
   typeof CorePanelLayoutDefaultGetResultSchema
@@ -392,7 +387,7 @@ export type CorePanelLayoutDefaultGetResult = z.output<
 
 const CorePanelLayoutDefaultSaveParamsSchema = z.strictObject({
   surface: CorePanelLayoutSurfaceSchema,
-  layout: CorePanelLayoutDefaultFileSchema,
+  layout: CorePanelLayoutFileSchema,
   _meta: CanopyRequestMetadataSchema.optional(),
 });
 export type CorePanelLayoutDefaultSaveParams = z.output<
@@ -448,6 +443,12 @@ export type CorePanelLayoutModeSaveResult = z.output<
   typeof CorePanelLayoutModeSaveResultSchema
 >;
 
+/**
+ * Bounded raw parsed JSON for per-worktree `panel-layout.json` reads.
+ * Preserves `hasUserChanges`, legacy unbound Browser placeholders, and raw
+ * plan entries so the renderer can run its pre-validation transforms before
+ * calling `migratePanelLayout`.
+ */
 export const CorePanelLayoutWorktreeRawSchema: z.ZodType<CanopyJsonValue> =
   canopyJsonValueSchemaWithin(CORE_PANEL_LAYOUT_WORKTREE_MAX_BYTES);
 
@@ -510,6 +511,11 @@ const corePanelLayoutOpBase = {
   error: CorePanelLayoutErrorSchema,
 } as const;
 
+/**
+ * Daemon-served default panel layout, per-worktree layout mode, and
+ * per-worktree grid queries (CAN-9905). Kept in their own registry so only
+ * core-daemon composes their handlers.
+ */
 export const CORE_PANEL_LAYOUT_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -534,6 +540,11 @@ export const CORE_PANEL_LAYOUT_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   },
 );
 
+/**
+ * Daemon-served default panel layout, per-worktree layout mode, and
+ * per-worktree grid instructions (CAN-9905). Kept in their own registry so
+ * only core-daemon composes their handlers.
+ */
 export const CORE_PANEL_LAYOUT_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.panelLayout.default.save': defineCanopyInstruction({

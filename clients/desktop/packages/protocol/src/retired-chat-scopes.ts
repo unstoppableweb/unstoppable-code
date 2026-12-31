@@ -1,23 +1,16 @@
-import {
-  CODE_REVIEW_CHAT_PROJECT_ID,
-  PLAN_EXPLORE_CHAT_PROJECT_ID,
-} from './chat-targets';
+// Chat scopes that keep their data but no longer accept turns. The retired
+// Plan Explore takeover's dedicated plan chats live in the plan-explore
+// sentinel scope: plans are discussed in their worktree's ordinary chats, so
+// a legacy plan chat stays readable and is reclaimed with its plan, but
+// every send path refuses it (the renderer before persisting anything, main
+// at each dispatch funnel).
+import { PLAN_EXPLORE_CHAT_PROJECT_ID } from './chat-targets';
 
+/** Shown when anything tries to start a turn in a legacy plan chat. */
 export const RETIRED_PLAN_CHAT_MESSAGE =
   'This plan chat is no longer available.';
 
-export const RETIRED_CODE_REVIEW_CHAT_COPY = {
-  title: 'Code review chats are no longer supported.',
-  description: 'Start a new chat instead.',
-} as const;
-
-export const RETIRED_CODE_REVIEW_CHAT_MESSAGE =
-  `${RETIRED_CODE_REVIEW_CHAT_COPY.title} ${RETIRED_CODE_REVIEW_CHAT_COPY.description}` as const;
-
-export function isRetiredCodeReviewChatScope(projectId: string): boolean {
-  return projectId === CODE_REVIEW_CHAT_PROJECT_ID;
-}
-
+/** The retired plan-explore chat scope: legacy data only, never a new turn. */
 export function isRetiredPlanChatScope(projectId: string): boolean {
   return projectId === PLAN_EXPLORE_CHAT_PROJECT_ID;
 }

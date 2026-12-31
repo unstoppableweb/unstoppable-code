@@ -105,6 +105,9 @@ export interface DeferredToolsHostBridge {
   dispose(): void;
 }
 
+// Fails closed with `unavailable` while main's host is not connected.
+// `never` is the one retry directive valid for both the inherent search and
+// the keyed load error schemas.
 function unavailableError(message: string): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
@@ -139,6 +142,13 @@ function matchesAction<
   return response.action === action;
 }
 
+/**
+ * Peer-bound reverse host-request bridge for `core.agent.deferredTools.*`
+ * (CAN-9909). Keeps at most one active launching-desktop subscriber, replays
+ * pending requests on reconnect, enforces a strict pending cap and timeout,
+ * withdraws cancelled/timed-out requests, and binds every response to the
+ * owning subscriber's `clientInstanceId`.
+ */
 export function createDeferredToolsHostBridge(options?: {
   readonly timeoutMs?: number;
 }): DeferredToolsHostBridge {
@@ -156,7 +166,9 @@ export function createDeferredToolsHostBridge(options?: {
     if (!target) return;
     try {
       void target.emit({ kind: 'withdrawal', requestId, reason });
-    } catch {}
+    } catch {
+      // Best-effort withdrawal; subscriber may already be closing.
+    }
   };
 
   const failPendingForSubscriber = (
@@ -388,6 +400,7 @@ export function createDeferredToolsHostBridge(options?: {
         emit,
       };
       subscriber = next;
+      // Replay any pending requests onto the replacing subscriber.
       for (const entry of pending.values()) {
         entry.subscriberId = next.id;
         entry.subscriberClientInstanceId = next.clientInstanceId;
@@ -397,7 +410,9 @@ export function createDeferredToolsHostBridge(options?: {
             requestId: entry.requestId,
             payload: entry.payload,
           });
-        } catch {}
+        } catch {
+          // Pending timer will bound failures if the new sink drops immediately.
+        }
       }
       return (): void => {
         if (subscriber?.id === next.id) {

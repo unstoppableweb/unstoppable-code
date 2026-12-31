@@ -2,23 +2,30 @@ import type {
   ProjectRow,
   ProjectsListAction,
 } from '@canopy/desktop-shared/lib/project-discovery';
-import type { ProjectTask } from '@canopy/desktop-shared/lib/project-tasks';
 import { hasHostAbsolutePath } from '@canopy/protocol/canopy-core';
 import {
+  COWORK_HOME_WORKTREE_ID,
   SINGLE_REPO_USAGE_REPO_ID,
   WORKSPACE_ROOT_REPO_ID,
+  type CoworkWorkEntriesFile,
   type ProjectOwnerContext,
   type SidebarItem,
   type WorkspaceConfigFile,
   type WorkspaceRepoData,
+  type WorktreeData,
 } from '@canopy/desktop-shared/types';
 import { listAuthorizedProjects, type AuthorizedProject } from './owner-policy';
-import { listDiscoverableTasks } from './chats-list';
-import { readProjectConfigSnapshot } from './sources';
+import {
+  readProjectConfigSnapshot,
+  readProjectEntries,
+  readProjectWorktrees,
+} from './sources';
 import type { ProjectDiscoveryCaller } from './index';
 import { sanitizeRemoteUrl } from '../lib/plan-share-repos';
 import { repositoryForPath } from '../lib/github-repository-context';
 import { mapWithConcurrency } from '../lib/concurrency';
+
+export type { ProjectsListAction } from '@canopy/desktop-shared/lib/project-discovery';
 
 interface SafeRepoDetails {
   repoId: string;
@@ -60,6 +67,7 @@ function matchesExactName(candidate: AuthorizedProject, text: string): boolean {
   );
 }
 
+/** Metadata filters are applied before the parent pages and hydrates rows. */
 export function filterProjectCandidates(
   candidates: AuthorizedProject[],
   action: ProjectsListAction,
@@ -101,11 +109,31 @@ const unavailableCounts: ProjectCounts = {
   doneTaskCount: null,
 };
 
-function countTasks(tasks: readonly ProjectTask[]): ProjectCounts {
-  const doneTaskCount = tasks.filter(
-    ({ record }) => record.status === 'done',
+function countWorktrees(worktrees: WorktreeData[]): ProjectCounts {
+  const discoverable = worktrees.filter(
+    (worktree) =>
+      worktree.hidden !== true && worktree.uuid !== COWORK_HOME_WORKTREE_ID,
+  );
+  const doneTaskCount = discoverable.filter(
+    (worktree) => worktree.status === 'done',
   ).length;
-  const taskCount = tasks.length;
+  const taskCount = discoverable.length;
+  return {
+    countsAvailable: true,
+    taskCount,
+    doneTaskCount,
+    activeTaskCount: taskCount - doneTaskCount,
+  };
+}
+
+function countEntries(file: CoworkWorkEntriesFile): ProjectCounts {
+  const discoverable = file.entries.filter(
+    (entry) => entry.id !== COWORK_HOME_WORKTREE_ID,
+  );
+  const doneTaskCount = discoverable.filter(
+    (entry) => entry.status === 'done',
+  ).length;
+  const taskCount = discoverable.length;
   return {
     countsAvailable: true,
     taskCount,
@@ -119,9 +147,9 @@ async function readCounts(
 ): Promise<ProjectCounts> {
   if (candidate.readiness !== 'ready') return unavailableCounts;
   try {
-    return countTasks(
-      await listDiscoverableTasks(candidate.projectId, candidate.type),
-    );
+    return candidate.type === 'code'
+      ? countWorktrees(await readProjectWorktrees(candidate.projectId))
+      : countEntries(await readProjectEntries(candidate.projectId));
   } catch {
     return unavailableCounts;
   }
@@ -160,13 +188,25 @@ function toSafeRepo(repo: WorkspaceRepoData): SafeRepoDetails {
   };
 }
 
+/**
+ * How long a checkout's resolved GitHub origin answers later listings. A
+ * changed origin shows within this long; an agent paging or retrying a
+ * listing doesn't respawn git for every checkout. The map holds one entry per
+ * checkout listed, and expired entries go on the next lookup.
+ */
 const GITHUB_REPOSITORY_TTL_MS = 60_000;
+/** Origin reads one multi-repo row runs at once (rows run a few at a time). */
 const REPO_READ_CONCURRENCY = 4;
 const githubRepositories = new Map<
   string,
   { readonly at: number; readonly value: Promise<string | null> }
 >();
 
+/**
+ * A checkout's GitHub.com `owner/name`, so an agent outside any checkout (the
+ * Orchestrator's home, a Cowork folder) can name the repository a project
+ * means to `gh -R` and the GitHub tools. Best effort: none when unreadable.
+ */
 function githubRepositoryOf(repoPath: string): Promise<string | null> {
   const now = Date.now();
   const cached = githubRepositories.get(repoPath);
@@ -188,6 +228,7 @@ async function withGitHubRepository(
   return githubRepository ? { ...repo, githubRepository } : repo;
 }
 
+/** The effective repositories, as the sidebar projects them (never raw config). */
 async function codeRepos(item: SidebarItem): Promise<SafeRepoDetails[]> {
   if (item.type === 'single-repo') {
     return [
@@ -252,9 +293,11 @@ export async function hydrateProjectRow(
         kind: 'code',
         codeKind: item.type === 'single-repo' ? 'single-repo' : 'multi-repo',
         temporary,
+        // Mirrors apps/desktop-app/src/renderer/src/lib/app-actions/dispatcher.ts:1409; paths stay private.
         sourceControlledConfigAvailable:
           item.type !== 'multi-repo' ||
           (!temporary && Boolean(item.sourceRepoPath)),
+        // Like the sidebar summary, the workspace-root repository is not counted.
         repoCount: repos.filter(
           (repo) => repo.repoId !== WORKSPACE_ROOT_REPO_ID,
         ).length,

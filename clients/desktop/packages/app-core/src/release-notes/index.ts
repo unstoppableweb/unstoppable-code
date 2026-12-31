@@ -61,6 +61,7 @@ async function readBoundedJson(response: Response): Promise<string> {
   }
 }
 
+/** Anonymous public data only. Bounded, coalesced, and never an auth dependency. */
 export function createReleaseNotesReader(
   options: ReleaseNotesReaderOptions = {},
 ): (url: string) => Promise<ReleaseNotesFeed | null> {

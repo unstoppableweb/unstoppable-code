@@ -14,6 +14,7 @@ export const mcpActivationProviderSchema = z.enum([
 ]);
 export type McpActivationProvider = z.infer<typeof mcpActivationProviderSchema>;
 
+/** Capability identity is descriptive, never an authorization grant. */
 export const mcpCapabilityIdentitySchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('standalone'), serverId: id, configId: id }),
   z.strictObject({
@@ -98,6 +99,7 @@ export const mcpSessionStatusSchema = z
       .max(Number.MAX_SAFE_INTEGER)
       .optional(),
     reasonCode: mcpAvailabilityReasonSchema.optional(),
+    /** Only an owning provider session may supply this evidence. */
     evidence: z
       .strictObject({
         initialized: z.literal(true),
@@ -181,6 +183,7 @@ const mcpActivationLoadReceiptSchema = z.strictObject({
   targetKey: z.string().regex(/^[a-f0-9]{64}$/),
 });
 
+/** Recovery facts only. Never persist credentials or live readiness here. */
 export const mcpActivationRecordSchema = z
   .strictObject({
     version: z.literal(1),
@@ -200,6 +203,7 @@ export const mcpActivationRecordSchema = z
     retryEligible: z.boolean(),
     cancelled: z.boolean(),
     admission: z.enum(['not_sent', 'uncertain', 'accepted']),
+    /** Host-owned digest of the intended canonical execution settings and selections. */
     continuationContextHash: z
       .string()
       .regex(/^[a-f0-9]{64}$/)
@@ -245,6 +249,7 @@ export type McpRetryActivationRequest = z.infer<
   typeof mcpRetryActivationRequestSchema
 >;
 
+/** Sign-in uses the host's exact required target, never a caller-supplied URL or config. */
 export const mcpActivationAuthRequestSchema = mcpRetryActivationRequestSchema
   .omit({ idempotencyKey: true })
   .extend({ action: z.enum(['start', 'cancel']) });
@@ -258,6 +263,7 @@ export type McpActivationAuthResult = z.infer<
   typeof mcpActivationAuthResultSchema
 >;
 
+/** Transient tools and durable recovery are scoped to exactly one chat. */
 export const mcpActivationStatusSchema = z.strictObject({
   scope: mcpActivationScopeSchema,
   statuses: z.array(mcpSessionStatusSchema).max(1000),
@@ -277,6 +283,7 @@ export type McpActivationReceipt = z.infer<typeof mcpActivationReceiptSchema>;
 export const MCP_ACTIVATION_CONTINUATION =
   '<system_instruction>The requested tools are available. Continue the interrupted request without repeating completed work.</system_instruction>';
 
+/** Invalid or future recovery metadata must not make an old chat unreadable. */
 export function readMcpActivationRecord(
   value: unknown,
 ): McpActivationRecord | undefined {

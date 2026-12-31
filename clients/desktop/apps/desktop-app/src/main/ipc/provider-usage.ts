@@ -7,6 +7,12 @@ import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { getProviderUsageDaemonRoute } from '../agent-providers/provider-usage-refresh';
 import { registerIpcHandler } from './register';
 
+/**
+ * The curated provider quota projection for Remote Control controllers
+ * (CAN-7433). The daemon answers both reads and refreshes. Neither exposes
+ * observability records, credentials or raw provider responses.
+ */
+
 function hasOnlyKey(
   value: unknown,
   key: string,
@@ -17,6 +23,7 @@ function hasOnlyKey(
   return keys.length === 1 && keys[0] === key;
 }
 
+/** Exactly one `{ provider }` argument naming a refreshable provider. */
 export function parseProviderUsageRefreshRequest(
   args: readonly unknown[],
 ): RemoteControlProviderUsageRefreshProvider {
@@ -36,6 +43,8 @@ export function registerProviderUsageHandlers(): void {
     async (_event, ...args) => {
       if (args.length !== 0)
         throw new Error('Provider usage load takes no arguments');
+      // CAN-9909: answered by core-daemon from main's published snapshot,
+      // refused typed when the daemon or a current snapshot is missing.
       return getProviderUsageDaemonRoute().load();
     },
   );

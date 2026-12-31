@@ -3,6 +3,14 @@ import {
   type ComponentsLabEntry,
 } from './componentsLabCatalog';
 
+/**
+ * The lab's pages: what the sidebar lists. A page is one catalog entry, or
+ * several that belong to the same part of the product, shown one under the
+ * other. The catalog still owns each specimen sheet and whether it is
+ * unified; this file only says which page a sheet is on and where the page
+ * sits. A unified entry no page names lands on a page of its own under
+ * `Product`, so a new sheet needs no change here.
+ */
 export const COMPONENTS_LAB_SECTIONS = [
   'Foundations',
   'Controls',
@@ -18,10 +26,12 @@ export interface ComponentsLabPage {
   readonly id: string;
   readonly name: string;
   readonly section: ComponentsLabSection;
+  /** One sentence over a page that holds several entries. */
   readonly note?: string;
   readonly entries: readonly ComponentsLabEntry[];
 }
 
+/** A page of one entry (its id), or a named page of several. */
 type PageSpec =
   | string
   | {
@@ -263,7 +273,6 @@ const PAGE_SPECS: Readonly<
         'bot-proposal-card',
         'bot-work-card',
         'bot-decision-line',
-        'bot-work-line',
         'bot-approval-line',
         'bot-held-task',
         'bot-share-versions',
@@ -334,12 +343,8 @@ const PAGE_SPECS: Readonly<
     {
       id: 'workflows',
       name: 'Workflows',
-      note: 'A workflow’s source, timing and target, and resuming a paused run.',
-      entries: [
-        'workflow-parts',
-        'pipeline-dispatched-time',
-        'pipeline-run-resume',
-      ],
+      note: 'A workflow’s source, timing and target.',
+      entries: ['workflow-parts', 'pipeline-dispatched-time'],
     },
     {
       id: 'files-and-pull-requests',
@@ -381,13 +386,19 @@ const PAGE_SPECS: Readonly<
   ],
 };
 
+/**
+ * Sheet ids that no longer exist, each opening the page its first specimen
+ * moved to, so an old `?component=` link still lands somewhere useful.
+ */
 const RETIRED_IDS: Readonly<Record<string, string>> = {
+  // The one Form fields sheet became the Forms section.
   fields: 'text-input',
   'feature-parts-a': 'menus',
   'feature-parts-b': 'chat-background-notices',
   'feature-parts-c': 'codex-account-notice',
   'status-parts': 'customize-status',
   'usage-parts': 'usage',
+  // Every spinner is the ring now; the Loading page shows it.
   'spinner-style': 'loading',
 };
 
@@ -397,6 +408,7 @@ const ENTRY_BY_ID: ReadonlyMap<string, ComponentsLabEntry> = new Map(
 
 type TakeEntry = (id: string) => readonly ComponentsLabEntry[];
 
+/** The page a spec names: none when the catalog no longer has its entries. */
 function pageFromSpec(
   spec: PageSpec,
   section: ComponentsLabSection,
@@ -417,6 +429,7 @@ function pageFromSpec(
 
 function buildPages(): readonly ComponentsLabPage[] {
   const placed = new Set<string>();
+  // An entry appears on one page only: the first that names it.
   const take: TakeEntry = (id) => {
     const entry = ENTRY_BY_ID.get(id);
     if (!entry || placed.has(id)) return [];
@@ -432,12 +445,14 @@ function buildPages(): readonly ComponentsLabPage[] {
   );
   const unnamed = COMPONENTS_LAB_ENTRIES.filter(
     (entry) => !placed.has(entry.id),
-  ).map((entry): ComponentsLabPage => ({
-    id: entry.id,
-    name: entry.name,
-    section: entry.group === 'Unified' ? 'Product' : 'Not unified yet',
-    entries: [entry],
-  }));
+  ).map(
+    (entry): ComponentsLabPage => ({
+      id: entry.id,
+      name: entry.name,
+      section: entry.group === 'Unified' ? 'Product' : 'Not unified yet',
+      entries: [entry],
+    }),
+  );
   const pages = [...named, ...unnamed];
   return COMPONENTS_LAB_SECTIONS.flatMap((section) =>
     pages.filter((page) => page.section === section),
@@ -448,9 +463,11 @@ export const COMPONENTS_LAB_PAGES: readonly ComponentsLabPage[] = buildPages();
 
 export interface ComponentsLabTarget {
   readonly page: ComponentsLabPage;
+  /** The entry to scroll to, when the link named one inside the page. */
   readonly entryId?: string;
 }
 
+/** The page a `?component=` id opens: a page, an entry, or a retired sheet. */
 export function resolveComponentsLabTarget(
   id: string | null,
 ): ComponentsLabTarget | undefined {

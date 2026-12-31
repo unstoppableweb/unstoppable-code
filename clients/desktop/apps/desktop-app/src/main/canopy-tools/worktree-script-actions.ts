@@ -27,6 +27,10 @@ import {
 import { MAX_SCRIPT_WAIT_SECONDS } from './definitions';
 import type { WorktreeChatCoreWrites } from './worktree-chat-core-writes';
 
+/**
+ * Typed worktree script actions. The project and worktree always come from
+ * the trusted runtime scope, never from the action payload.
+ */
 export type WorktreeScriptAction =
   | { type: 'worktree.list_scripts' }
   | {
@@ -36,12 +40,21 @@ export type WorktreeScriptAction =
       waitSeconds?: number;
     };
 
+/** Trusted scope for script actions; `WorktreeActionRuntime` satisfies it. */
 export interface WorktreeScriptActionRuntime {
   projectId: string;
   worktreeId: string;
   getWindow: () => SendableBrowserWindow | null;
+  getSendableWindow?: () => SendableBrowserWindow | null;
+  /** Ends a `waitSeconds` wait early. It never stops the script itself. */
   signal?: AbortSignal;
+  /**
+   * Approves the resolved script command before it runs. A managed delegate
+   * supplies this so a run is approved as the command it executes, under the
+   * parent's command policy, not only as the DispatchAction call.
+   */
   authorizeScriptCommand?: (command: string) => Promise<boolean>;
+  /** A chat's tool call, which names the run it starts (CAN-5830). */
   coreWrites?: Pick<WorktreeChatCoreWrites, 'scriptRunId'>;
 }
 
@@ -50,6 +63,12 @@ const OUTPUT_TAIL_MAX_CHARS = 8_000;
 const MISSING_SCRIPT_KEY_LIMIT = 25;
 const SCRIPTS_SECTION_HINT = 'Ask the user to run it from the Scripts section.';
 
+/**
+ * Agent-started runs that have not settled, keyed by worktree and script. The
+ * script runner registers a process only after resolution and log setup, so
+ * this closes the window in which two concurrent calls could both start the
+ * same script.
+ */
 const activeAgentRuns = new Set<string>();
 
 interface ScriptTarget {
@@ -134,6 +153,7 @@ function isTeardownScript(script: ScriptDescriptor): boolean {
   );
 }
 
+/** Whether the runner backs this script with a terminal PTY. */
 function runsInTerminal(script: ScriptDescriptor): boolean {
   return resolveEffectiveScriptInteractive({
     scriptName: script.scriptName,
@@ -141,6 +161,11 @@ function runsInTerminal(script: ScriptDescriptor): boolean {
   });
 }
 
+/**
+ * Why an agent may not run a script. Teardown tears down the environment a
+ * worktree's archive or delete flow expects to own, and an interactive
+ * script's terminal can wait for input an agent cannot type.
+ */
 function agentRunBlock(
   script: ScriptDescriptor,
 ): { reason: string; message: string } | null {
@@ -177,6 +202,8 @@ function lastRunJson(
   meta: WorkerScriptExecution,
   running: boolean,
 ): AppAdvisorJson {
+  // A persisted running record with no live process was stopped, for
+  // example by an app restart.
   const status =
     meta.status === 'running' && !running ? 'stopped' : mapHumanStatus(meta);
   return {
@@ -214,6 +241,11 @@ async function scriptListRow(
   };
 }
 
+/**
+ * `worktree.list_scripts`: the worktree's configured scripts with their run
+ * state. Commands are omitted; agents read repository-defined commands from
+ * the checkout when they need them.
+ */
 export async function listWorktreeScripts(
   runtime: WorktreeScriptActionRuntime,
 ): Promise<AppAdvisorActionResponse> {
@@ -319,9 +351,11 @@ function tailJson(tail: OutputTail): {
 function rendererForwarder(
   runtime: WorktreeScriptActionRuntime,
 ): (channel: string, event: unknown) => void {
+  // Keep the accessor lazy so each delivery targets the current window.
+  const getWindow = runtime.getSendableWindow ?? runtime.getWindow;
   return (channel: string, event: unknown): void => {
     try {
-      sendToWindow(runtime.getWindow(), channel, event);
+      sendToWindow(getWindow(), channel, event);
     } catch (cause) {
       logMainProcessError(
         'Failed to deliver an agent script event to the renderer.',
@@ -416,6 +450,7 @@ function settledRunResult(
   });
 }
 
+/** A refusal a retry of the same tool call can never turn into a run. */
 function finalFailure(
   code: AppAdvisorActionError['code'],
   message: string,
@@ -432,6 +467,12 @@ const RUN_AGAIN_HINT =
 
 type PriorRun = Awaited<ReturnType<typeof findScriptRun>>;
 
+/**
+ * A repeated tool call answers the run it already started, never a second
+ * run: from the run log while it is the script's latest run, otherwise from
+ * core's operation for that run. Whether it is still going comes from that
+ * run's own state, not from other runs of the script.
+ */
 function priorRunResult(
   script: ScriptDescriptor,
   operation: NonNullable<PriorRun['operation']>,
@@ -448,6 +489,8 @@ function priorRunResult(
   const replayHint = `This tool call already started this run, so it was not started again. Read its output with GetScriptOutput using scriptId "${script.scriptKey}".`;
   if (run) {
     const { execution } = run;
+    // A recorded running run whose operation ended was stopped, for example
+    // by an app restart.
     const status =
       execution.status === 'running' && !live
         ? 'stopped'
@@ -500,6 +543,11 @@ function priorRunResult(
   );
 }
 
+/**
+ * Start a run through the same service the Scripts section uses and forward
+ * its started/output/complete events so the run appears in the UI. Resolves
+ * once execution starts, or after up to `waitSeconds` for it to finish.
+ */
 async function startAgentRun(
   entry: WorktreeScriptEntry,
   target: ScriptTarget,
@@ -517,6 +565,8 @@ async function startAgentRun(
   });
   const outcome = runScript(entry.request, {
     ...(runId ? { runId, keyed: true } : {}),
+    // Runs exactly the script that was checked (and approved, for a
+    // delegate); a script changed since then is refused, not run.
     expectedScript: {
       command: entry.descriptor.command,
       interactive: runsInTerminal(entry.descriptor),
@@ -552,6 +602,12 @@ async function startAgentRun(
     : runningRunResult(entry.descriptor, tail, waitSeconds);
 }
 
+/**
+ * `worktree.run_script`: run one configured script. `scriptId` and `repo`
+ * resolve exactly as they do for GetScriptOutput. A script that is already
+ * running is never started twice, and interactive and teardown scripts stay
+ * user-only.
+ */
 export async function runWorktreeScript(
   action: Extract<WorktreeScriptAction, { type: 'worktree.run_script' }>,
   runtime: WorktreeScriptActionRuntime,
@@ -585,6 +641,8 @@ export async function runWorktreeScript(
     );
   if (isScriptActive(target, script.scriptKey)) return alreadyRunning();
   if (runtime.authorizeScriptCommand) {
+    // Reserve the run while approval waits, so a parallel call cannot pass
+    // the check above and start a second copy.
     const key = runKey(target, script.scriptKey);
     activeAgentRuns.add(key);
     let approved: boolean;
@@ -601,6 +659,7 @@ export async function runWorktreeScript(
         `Running ${script.label} was denied by the approval policy.`,
       );
     }
+    // The user may have started it from the Scripts section meanwhile.
     if (
       isTrackedShellScriptRunning({ ...target, scriptKey: script.scriptKey })
     ) {

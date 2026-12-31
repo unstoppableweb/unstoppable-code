@@ -1,8 +1,18 @@
+/*
+ * Injective field encoding for authenticated data, receipts and key
+ * derivation. A fixed field order per domain label, length-prefixed strings
+ * and a presence byte for nullable fields keep distinct inputs distinct.
+ */
+
 const UINT32_MAX = 0xffff_ffff;
 
 const encoder = new TextEncoder();
+// `ignoreBOM`: by default a leading U+FEFF is dropped, so decoding would not
+// invert encoding.
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
+// TextEncoder maps every lone surrogate to U+FFFD, so two different strings
+// would share bytes; refuse them instead.
 function hasLoneSurrogate(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const unit = value.charCodeAt(i);
@@ -18,6 +28,10 @@ export function isWellFormedText(value: unknown): value is string {
   return typeof value === 'string' && !hasLoneSurrogate(value);
 }
 
+/**
+ * `length` is the prefix for bytes the caller feeds straight to a digest
+ * after the encoding, so a secret is never copied into it.
+ */
 export type CanonicalField =
   | readonly ['text', string]
   | readonly ['nullableText', string | null]
@@ -75,6 +89,7 @@ function fieldChunks(field: CanonicalField): Uint8Array[] {
   }
 }
 
+/** The domain label first, then each field in order. Invalid values are a TypeError. */
 export function encodeCanonical(
   domain: string,
   fields: readonly CanonicalField[],
@@ -91,6 +106,7 @@ export function encodeCanonical(
   return out;
 }
 
+/** Every read returns null on malformed input; `end` checks nothing is left over. */
 export class CanonicalReader {
   private offset = 0;
   private readonly view: DataView;

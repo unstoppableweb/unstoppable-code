@@ -25,8 +25,21 @@ import type {
 import type { CoreWorkspaceMetadataCall } from './metadata-commands';
 import { toCoreGuardedWireError } from './guarded-wire-errors';
 
+/*
+ * The guarded W5 commands registered by W7b-1b (CAN-5549): #7
+ * `core.workspace.hooks.update`, #11 `.retention.update`, #22
+ * `core.worktree.update`, #23 `.reorder` (move only) and #26
+ * `.hooks.setPaused`; and by W7b-1c (CAN-5568): #9 `.plugins.update` and
+ * #12 `.cowork.update` (A28′(a)), over a host port. Core maps the wire
+ * request to the typed command and its failures to the pages' A7 codes; the
+ * host runs the W5d2 boundaries, which stay Electron boundaries (M-1(a)),
+ * derives the caller's source and receipt scope, and resolves addressing.
+ * Params never carry a source, a receipt scope or a host path.
+ */
+
 const GUARDED = CORE_GUARDED_SETTINGS_INSTRUCTION_DEFINITIONS;
 
+/** The seven definitions, each its registry's own object (#22 is web-owned). */
 export const CORE_WORKSPACE_GUARDED_COMMAND_DEFINITIONS =
   composeCanopyInstructionRegistries(
     {
@@ -50,13 +63,19 @@ export type CoreWorkspaceGuardedCommandName = Extract<
   string
 >;
 
+/** One wire call: the authenticated caller and the request's key. */
 export type CoreWorkspaceGuardedCall = CoreWorkspaceMetadataCall;
 
+/** #22's patch once `targetId` is resolved: the boundary's own fields. */
 export type CoreWorktreeMetadataPatch = Omit<
   CoreWorktreeUpdateParams['patch'],
   'targetId'
 >;
 
+/**
+ * The plugins change the host runs: defaults it can store, without REST's
+ * defaults revision, which are refused before the host runs (CAN-6114).
+ */
 export type CoreWorkspaceHostPluginsChange =
   | Exclude<CoreWorkspacePluginsUpdateParams['change'], { kind: 'setDefaults' }>
   | {
@@ -65,12 +84,23 @@ export type CoreWorkspaceHostPluginsChange =
     };
 
 export interface CoreWorkspaceGuardedHost {
+  /**
+   * `expectedRevision` is the workspace revision (`workspace:{id}`).
+   * `hookExecutionContext` is the request's host metadata, present only when
+   * the caller sent it; a host that captures its own context refuses it.
+   */
   updateHooks(
     input: Omit<CoreWorkspaceHooksUpdateParams, '_meta'> & {
       hookExecutionContext?: string | null;
     },
     call: CoreWorkspaceGuardedCall,
   ): Promise<void>;
+  /**
+   * `expectedRevision` is the workspace revision (`workspace:{id}`).
+   * `expectedCloudAccountId` is the request's host metadata (CAN-10590),
+   * present only when the caller sent it; a host without an account list
+   * ignores it.
+   */
   updatePlugins(
     input: Omit<CoreWorkspacePluginsUpdateParams, '_meta' | 'change'> & {
       change: CoreWorkspaceHostPluginsChange;
@@ -83,6 +113,11 @@ export interface CoreWorkspaceGuardedHost {
     input: Omit<CoreWorkspaceRetentionUpdateParams, '_meta'>,
     call: CoreWorkspaceGuardedCall,
   ): Promise<CoreWorkspaceRetentionUpdateResult>;
+  /**
+   * `expectedRevision` is the workspace revision (`workspace:{id}`). A
+   * cleared default model is refused before the host runs.
+   * `expectedCloudAccountId` is as `updatePlugins`'.
+   */
   updateCoworkSettings(
     input: Omit<CoreWorkspaceCoworkUpdateParams, '_meta' | 'settings'> & {
       settings: Omit<
@@ -95,27 +130,40 @@ export interface CoreWorkspaceGuardedHost {
     },
     call: CoreWorkspaceGuardedCall,
   ): Promise<CoreWorkspaceCoworkUpdateResult>;
+  /**
+   * The host resolves `scope` as `core.worktree.get` does; `expectedRevision`
+   * is the row revision (`worktree:{ws}/{wt}`). The result is the saved
+   * outcome's row, as the desktop read projects it (D-2).
+   */
   updateWorktree(
     input: {
       scope?: CanopyWorkspaceScope;
       worktreeId: string;
       expectedRevision: number;
       patch: CoreWorktreeMetadataPatch;
+      /** Schema revision 2 (CAN-9912): refuses a recreated row. */
       expectedCreatedAt?: string;
+      /** Schema revision 2 (CAN-9912): the list order, in the same decision. */
       worktreeOrder?: readonly string[];
     },
     call: CoreWorkspaceGuardedCall,
   ): Promise<CoreWorktreeCommandResult>;
+  /** `expectedRevision` is the `worktrees:{workspaceId}` collection's. */
   reorderWorktree(
     input: Omit<CoreWorktreeReorderParams, '_meta'>,
     call: CoreWorkspaceGuardedCall,
   ): Promise<void>;
+  /** `expectedRevision` is the row revision (`worktree:{ws}/{wt}`). */
   setWorktreeHooksPaused(
     input: Omit<CoreWorktreeHooksSetPausedParams, '_meta'>,
     call: CoreWorkspaceGuardedCall,
   ): Promise<CoreWorktreeHooksSetPausedResult>;
 }
 
+/**
+ * The web core's clear and REST's defaults revision (CAN-6114): desktop
+ * defaults have no cleared state and no revision of their own.
+ */
 function hostPluginsChange(
   change: CoreWorkspacePluginsUpdateParams['change'],
 ): CoreWorkspaceHostPluginsChange {
@@ -142,6 +190,10 @@ function hostPluginsChange(
 export type CoreWorkspaceGuardedHandlers =
   CanopyDispatcherInstructionHandlerMap<Definitions>;
 
+/**
+ * A5: a non-null `targetId` asks for routing this host cannot do, so it is
+ * refused before the boundary and no key is used; a null one is dropped.
+ */
 function worktreePatch(
   patch: CoreWorktreeUpdateParams['patch'],
 ): CoreWorktreeMetadataPatch {
@@ -170,13 +222,20 @@ function revisioned(expectedRevision: number | undefined): {
 
 function call(context: CanopyHandlerContext): CoreWorkspaceGuardedCall {
   const key = context.metadata.idempotencyKey;
+  // The dispatcher refuses a keyed instruction without a key first.
   if (!key) throw new Error('An idempotency key is required.');
   return { caller: context.caller, idempotencyKey: key };
 }
 
+/** The seven handlers over `host`; register them only where `host` runs. */
 export function createCoreWorkspaceGuardedHandlers(
   host: CoreWorkspaceGuardedHost,
   options: {
+    /**
+     * The `core.workspace.cowork.update` schema revision the registering
+     * runtime advertises; absent, none. A `revision` param above it is
+     * refused.
+     */
     readonly coworkUpdateRevision?: number;
   } = {},
 ): CoreWorkspaceGuardedHandlers {
@@ -228,6 +287,10 @@ export function createCoreWorkspaceGuardedHandlers(
         ),
       ),
     'core.workspace.cowork.update': (params, context) => {
+      // Revision 2 is the cloud Trash retention (CAN-6093). A runtime
+      // advertising revision 3 (CAN-10387) accepts it, since revisions build
+      // on each other; a desktop Cowork project has no cloud Trash, so its
+      // field is still refused below and no `cloudSettings` is returned.
       if (
         params.revision !== undefined &&
         params.revision > (options.coworkUpdateRevision ?? 1)
@@ -246,6 +309,8 @@ export function createCoreWorkspaceGuardedHandlers(
       return run('core.workspace.cowork.update', () => {
         const { defaultModel, deletionRetentionDays, ...settings } =
           params.settings;
+        // The cloud Trash retention, revision 2's field: this host's
+        // projects have none, with or without the revision.
         if (deletionRetentionDays !== undefined)
           throw new CanopyOperationError({
             kind: 'capability_unavailable',
@@ -253,6 +318,8 @@ export function createCoreWorkspaceGuardedHandlers(
             details: { reason: 'unserved', fields: ['deletionRetentionDays'] },
             retry: { kind: 'never' },
           });
+        // The web core's clear (CAN-6114): a desktop Cowork default has no
+        // cleared state to store.
         if (defaultModel === null)
           throw new CanopyOperationError({
             kind: 'capability_unavailable',

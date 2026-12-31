@@ -12,6 +12,18 @@ import {
 } from '../../definitions';
 import { inherentOperationErrorSchema } from '../shared';
 
+/*
+ * Pull request split workflow coordination and lockdown operations on
+ * core-daemon (CAN-9912 L6 rows: github:split-lock-state,
+ * github:split-pr-cancel, github:split-pr-discard, github:split-workflow-exit,
+ * github:split-workflow-start, github:split-workflow-approve).
+ *
+ * Restricted to the launching desktop's proven peer: windows, remote control
+ * bridges, CLI clients and unproven peers never hold these grants. No host
+ * filesystem paths, tokens or credentials cross this wire boundary.
+ */
+
+/** Only the launching desktop's proven peer holds these grants. */
 export const CORE_PULL_REQUEST_SPLIT_WORKFLOW_GRANTS = {
   read: 'core.pullRequest.splitWorkflow.read',
   write: 'core.pullRequest.splitWorkflow.write',
@@ -111,6 +123,10 @@ export const CorePullRequestSplitWorkflowStartParamsSchema = z.strictObject({
   worktreeId: ID,
   mode: CorePullRequestSplitWorkflowModeSchema.optional(),
   hostBlockers: CorePullRequestSplitWorkflowHostBlockersSchema.optional(),
+  /**
+   * Caller-owned acquisition identifier for idempotent replay, ownership-scoped
+   * reconciliation via `lockState.get`, and acknowledged abandonment release.
+   */
   acquisitionId: ID.optional(),
   _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
 });
@@ -134,6 +150,10 @@ export const CorePullRequestSplitWorkflowApproveParamsSchema = z.strictObject({
   projectId: ID,
   worktreeId: ID,
   operation: TEXT.optional(),
+  /**
+   * Caller-owned acquisition identifier for idempotent replay, ownership-scoped
+   * reconciliation via `lockState.get`, and acknowledged abandonment release.
+   */
   acquisitionId: ID.optional(),
   _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
 });
@@ -173,7 +193,19 @@ export const CorePullRequestSplitWorkflowExitParamsSchema = z.strictObject({
   projectId: ID,
   worktreeId: ID,
   runId: ID.optional(),
+  /**
+   * Caller-owned acquisition identifier from `start` or `approve`. Lets an
+   * abandoned caller that never received the reply release or settle ONLY its
+   * own acquisition without disturbing another caller's lock or execution.
+   */
   acquisitionId: ID.optional(),
+  /**
+   * True when the executor's settle path reports that `runId` has finished
+   * unwinding, or when an abandoned `start`/`approve` caller confirms it never
+   * started execution and releases its own acquisition by `acquisitionId`.
+   * Omitting it (or `false`) requests cancellation while retaining the
+   * execution reservation until settlement.
+   */
   settled: z.boolean().optional(),
   _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
 });
@@ -279,6 +311,7 @@ export const CORE_PULL_REQUEST_SPLIT_WORKFLOW_INSTRUCTION_DEFINITIONS =
       domain: 'pullRequest',
       version: 1,
       placement: 'core-only',
+      // Refreshing origin can update local tracking refs.
       idempotency: 'none',
       requiredGrants: [CORE_PULL_REQUEST_SPLIT_WORKFLOW_GRANTS.write],
       params: z.strictObject({

@@ -1,3 +1,11 @@
+/**
+ * Task results in the Bot chat that started the work (CAN-8875).
+ *
+ * When a chat completes a turn that a Bot chat opened (its opening user
+ * message carries the Bot sender's `agentSent` attribution), the turn's final
+ * top-level assistant reply is posted into that Bot chat as a "message from"
+ * the task: a user row carrying the task chat's `agentSent`.
+ */
 import { createHash } from 'node:crypto';
 import type { BotChatTerminalEvent } from '@canopy/protocol/canopy-core';
 import {
@@ -10,11 +18,14 @@ import { stringifyBotWatcherPayload } from './monitors';
 
 export const BOT_TASK_RESULT_MESSAGE_PREFIX = 'bot-task-result-';
 
+/** Main persists the reply around the terminal event: read after these. */
 const READ_DELAYS_MS = [700, 1500, 3000] as const;
+/** A busy Bot chat is retried this often, and when its own turn ends. */
 const BUSY_RETRY_MS = 10_000;
 const BOT_CHAT_IDLE_RETRY_MS = 1_500;
+/** Attempts per launch: the read phase, then about ten minutes of busy. */
 const MAX_ATTEMPTS = READ_DELAYS_MS.length + 60;
-const KEPT_RETRY_FACTOR = 30;
+/** A ledger entry older than this is dropped at load. */
 const LEDGER_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const LEDGER_VERSION = 1;
 const CONTEXT_MAX_CHARS = 8_000;
@@ -25,6 +36,7 @@ export interface ChatStorage {
   readonly chatId: string;
 }
 
+/** The task chat, as the terminal event addressed it. */
 export type TaskChatRef =
   | {
       readonly kind: 'bot';
@@ -39,16 +51,29 @@ export type TaskChatRef =
       readonly chatId: string;
     };
 
+/** One owed delivery: a completed turn of a task chat. */
 export interface PendingTaskResult {
   readonly task: TaskChatRef;
   readonly sourceInputId: string;
+  /** Earlier roots this turn carried on after a restart. */
   readonly resumesInputIds: readonly string[];
   readonly since: number;
+  /**
+   * True when handed off to disk before its initial read phase finished, so
+   * the receiving process preserves `readDelays` instead of dropping on a
+   * transient transcript-flush lag.
+   */
   readonly readPending?: true;
 }
 
 export type AppendOutcome = 'written' | 'exists' | 'busy' | 'missing';
 
+/**
+ * Thrown by a task-result host port (`readTurn`, `readReplyText`, or
+ * `appendPayload`) when the desktop owner is not connected. Delivery pauses
+ * the job without consuming attempt budget or removing its durable ledger
+ * entry, and resumes immediately when `resume()` runs on owner reconnect.
+ */
 export class BotTaskResultHostUnavailableError extends Error {
   constructor(
     message = 'Desktop owner is unavailable for Bot task-result delivery.',
@@ -63,6 +88,7 @@ export interface TaskResultTextBlock {
   readonly text?: string;
 }
 
+/** Minimal structural shape of a persisted chat message needed by task-result delivery. */
 export interface TaskResultChatMessage {
   readonly id: string;
   readonly role: string;
@@ -73,7 +99,17 @@ export interface TaskResultChatMessage {
   readonly parentBlockId?: string;
   readonly silent?: boolean;
   readonly userMessageSource?: string;
+  /** True when the message contains stored text blocks requiring full transcript restore. */
   readonly hasStoredText?: boolean;
+}
+
+export interface TaskResultPostedMessage {
+  readonly id: string;
+  readonly role: 'user';
+  readonly timestamp: number;
+  readonly blocks: readonly [{ readonly type: 'text'; readonly text: string }];
+  readonly agentSent: ChatAgentSentInfo;
+  readonly userMessageSource: 'agent';
 }
 
 export interface TurnRead {
@@ -108,12 +144,28 @@ export interface BotTaskResultDeliveryDependencies {
     source: ChatStorage,
     userMessageId: string,
   ): Promise<TurnRead | null>;
+  /** The reply's complete text, with stored bodies restored. */
   readReplyText(
     source: ChatStorage,
     reply: TaskResultChatMessage,
   ): Promise<string>;
+  senderDisplay?(
+    task: TaskChatRef,
+    source: ChatStorage,
+  ): Promise<ChatAgentSentInfo>;
+  /** Whether the Bot whose project this is may still receive rows. */
   botAvailable(botProjectId: string): Promise<boolean>;
-  appendPayload(input: {
+  /**
+   * Appends the delivered task-result message to an idle Bot chat.
+   * When `appendPayload` is supplied, the host resolves `senderDisplay` and
+   * constructs the `PersistedChatMessage` on its side (used by `core-daemon`
+   * over `hostRequests`).
+   */
+  append?(
+    destination: ChatStorage,
+    message: TaskResultPostedMessage,
+  ): Promise<AppendOutcome>;
+  appendPayload?(input: {
     readonly task: TaskChatRef;
     readonly source: ChatStorage;
     readonly destination: ChatStorage;
@@ -121,23 +173,37 @@ export interface BotTaskResultDeliveryDependencies {
     readonly text: string;
     readonly timestamp: number;
   }): Promise<AppendOutcome>;
+  /** The ledger's contents; null when there is none. */
   loadLedger(): Promise<string | null>;
   saveLedger(contents: string): Promise<void>;
+  /**
+   * Optional cross-process lock serializing ledger read-modify-write
+   * transactions when multiple processes may access the same ledger path.
+   */
   withLedgerLock?<T>(work: () => Promise<T>): Promise<T>;
   now(): number;
   setTimer(callback: () => void, ms: number): Timer;
   log(message: string, error?: unknown): void;
-  keepsUndelivered?(): boolean;
+  /** Optional override of initial read delays (tests). */
   readDelaysMs?: readonly number[];
+  /** Optional override of busy retry delay (tests). */
   busyRetryMs?: number;
 }
 
 export interface BotTaskResultDelivery {
+  /** Watcher intake for every root turn's canonical terminal. Never throws. */
   noteTerminal(event: TaskResultTerminalEvent): void;
-  oweTerminal(event: TaskResultTerminalEvent): Promise<boolean>;
+  /** Startup / owner-connect: resumes deliveries owed from before a restart. */
   resume(): Promise<void>;
+  /** Resolves once no attempt is running or scheduled (tests, shutdown). */
   idle(): Promise<void>;
+  /**
+   * Flushes any queued unpersisted jobs to the durable ledger, stops future
+   * timers, drains in-flight attempts, and marks the instance disposed before
+   * handing ownership to another writer (e.g. core-daemon).
+   */
   handoffDispose(): Promise<void>;
+  /** Cancels pending retry timers (shutdown). */
   dispose(): void;
 }
 
@@ -149,6 +215,7 @@ function storageKey(storage: ChatStorage): string {
   ]);
 }
 
+/** Stable row id: one row per task chat reply, in any Bot chat. */
 export function botTaskResultMessageId(
   source: ChatStorage,
   replyMessageId: string,
@@ -184,6 +251,7 @@ function taskRefOfAddress(
   };
 }
 
+/** Where the task chat keeps its transcript. */
 function storageOfTask(task: TaskChatRef): ChatStorage | null {
   if (task.kind === 'bot') {
     if (!isBotId(task.botId)) return null;
@@ -204,6 +272,7 @@ function turnKeyOf(source: ChatStorage, sourceInputId: string): string {
   return `${storageKey(source)}:${sourceInputId}`;
 }
 
+/** The Bot chat that opened this turn, from its opening message's sender. */
 function botChatOf(opening: TaskResultChatMessage): ChatStorage | null {
   const agentSent = opening.agentSent;
   if (!agentSent || 'kind' in agentSent) return null;
@@ -226,6 +295,7 @@ function textOf(message: TaskResultChatMessage): string {
     .trim();
 }
 
+/** The last top-level assistant message with text in the turn's replies. */
 function finalReplyOf(
   replies: readonly TaskResultChatMessage[],
 ): TaskResultChatMessage | null {
@@ -267,6 +337,7 @@ function parseTaskRef(value: unknown): TaskChatRef | null {
   return null;
 }
 
+/** Ledger entries that are well formed and recent; anything else is dropped. */
 function parseLedger(contents: string, now: number): PendingTaskResult[] {
   const parsed: unknown = JSON.parse(contents);
   if (!isRecord(parsed) || parsed.version !== LEDGER_VERSION) return [];
@@ -294,20 +365,13 @@ function parseLedger(contents: string, now: number): PendingTaskResult[] {
   return entries;
 }
 
-function otherLedgerFields(contents: string | null): Record<string, unknown> {
-  const parsed: unknown = contents === null ? null : JSON.parse(contents);
-  if (!isRecord(parsed) || parsed.version !== LEDGER_VERSION) return {};
-  return Object.fromEntries(
-    Object.entries(parsed).filter(([name]) => name !== 'pending'),
-  );
-}
-
 type AttemptResult = 'done' | 'retry' | 'busy' | 'paused';
 
 interface Job {
   readonly entry: PendingTaskResult;
   readonly source: ChatStorage;
   attempts: number;
+  /** Set once the turn is known to be Bot-opened. */
   destinationKey: string | null;
   persisted: boolean;
   timer: Timer | null;
@@ -323,7 +387,6 @@ export function createBotTaskResultDelivery(
   const jobs = new Map<string, Job>();
   const ledger = new Map<string, PendingTaskResult>();
   const activeAttempts = new Set<Promise<void>>();
-  let otherFields: Record<string, unknown> = {};
   let ledgerLoad: Promise<void> | null = null;
   let ledgerWrites: Promise<void> = Promise.resolve();
   let closing = false;
@@ -332,7 +395,9 @@ export function createBotTaskResultDelivery(
   function log(message: string, error?: unknown): void {
     try {
       dependencies.log(message, error);
-    } catch {}
+    } catch {
+      // Logging never changes delivery.
+    }
   }
 
   function withLedgerLock<T>(work: () => Promise<T>): Promise<T> {
@@ -345,7 +410,6 @@ export function createBotTaskResultDelivery(
     const contents = await dependencies.loadLedger();
     const entries =
       contents === null ? [] : parseLedger(contents, dependencies.now());
-    otherFields = otherLedgerFields(contents);
     const next = new Map<string, PendingTaskResult>();
     for (const entry of entries) {
       const source = storageOfTask(entry.task);
@@ -356,6 +420,11 @@ export function createBotTaskResultDelivery(
     return next;
   }
 
+  /**
+   * Loads the ledger once into `ledger` (or refreshes from disk when locked);
+   * every ledger write waits for a clean read. A read failure is never cached
+   * so a subsequent write cannot overwrite persisted entries on disk.
+   */
   function loadLedgerOnce(): Promise<void> {
     if (ledgerLoad) return ledgerLoad;
     const loading = withLedgerLock(async () => {
@@ -381,6 +450,9 @@ export function createBotTaskResultDelivery(
       try {
         return await withLedgerLock(async () => {
           if (disposed) return false;
+          // When a cross-process lock is configured, always re-read the live
+          // disk snapshot inside the lock so concurrent writers' entries are
+          // never clobbered by a stale process-local cache.
           let target: Map<string, PendingTaskResult>;
           if (dependencies.withLedgerLock) {
             target = await readLedgerFromDisk();
@@ -389,19 +461,17 @@ export function createBotTaskResultDelivery(
             target = new Map(ledger);
           }
           const changed = mutate(target);
-          if (changed) {
-            await dependencies.saveLedger(
-              JSON.stringify({
-                ...otherFields,
-                version: LEDGER_VERSION,
-                pending: [...target.values()],
-              }),
-            );
-          }
           ledger.clear();
           for (const [entryKey, entryValue] of target) {
             ledger.set(entryKey, entryValue);
           }
+          if (!changed) return true;
+          await dependencies.saveLedger(
+            JSON.stringify({
+              version: LEDGER_VERSION,
+              pending: [...target.values()],
+            }),
+          );
           return true;
         });
       } catch (error: unknown) {
@@ -421,10 +491,7 @@ export function createBotTaskResultDelivery(
   }
 
   async function forget(key: string): Promise<void> {
-    await mutateLedger((current) => {
-      current.delete(key);
-      return true;
-    });
+    await mutateLedger((current) => current.delete(key));
   }
 
   function schedule(key: string, ms: number): void {
@@ -453,17 +520,13 @@ export function createBotTaskResultDelivery(
     job.running = running;
     activeAttempts.add(running);
     job.attempts += 1;
-    const keeps = dependencies.keepsUndelivered?.() === true;
-    const expired =
-      keeps && dependencies.now() - job.entry.since > LEDGER_MAX_AGE_MS;
-    if (expired) log('A task result was dropped: it stayed owed for a day');
-    let failed = false;
     let result: AttemptResult;
     try {
-      result = expired ? 'done' : await deliver(key, job);
+      result = await deliver(key, job);
     } catch (error) {
-      failed = true;
       if (error instanceof BotTaskResultHostUnavailableError) {
+        // Owner disconnect is retryable and must neither burn read-phase
+        // attempts nor trip MAX_ATTEMPTS to delete durable ledger debt.
         job.attempts -= 1;
         result = 'paused';
       } else {
@@ -471,18 +534,13 @@ export function createBotTaskResultDelivery(
         result = 'retry';
       }
     }
-    const spent =
-      result !== 'done' && result !== 'paused' && job.attempts >= MAX_ATTEMPTS;
-    if (spent && !keeps) {
+    if (
+      result !== 'done' &&
+      result !== 'paused' &&
+      job.attempts >= MAX_ATTEMPTS
+    ) {
       log('A task result was dropped: its Bot chat stayed busy');
       result = 'done';
-    } else if (spent && job.attempts === MAX_ATTEMPTS) {
-      log('A task result is still owed: it could not be posted yet');
-    }
-    if (keeps && failed && !job.persisted && !disposed) {
-      if (await persist(key, { ...job.entry, readPending: true })) {
-        job.persisted = true;
-      }
     }
     if (disposed) {
       job.timer?.cancel();
@@ -512,8 +570,6 @@ export function createBotTaskResultDelivery(
     } else if (result === 'paused') {
       job.timer?.cancel();
       job.timer = null;
-    } else if (spent) {
-      schedule(key, busyRetryMs * KEPT_RETRY_FACTOR);
     } else {
       schedule(
         key,
@@ -528,6 +584,7 @@ export function createBotTaskResultDelivery(
     settle();
   }
 
+  /** The Bot chat that opened this turn, or one of the roots it resumed. */
   async function botChatOfTurn(
     job: Job,
     turn: TurnRead,
@@ -543,6 +600,7 @@ export function createBotTaskResultDelivery(
   }
 
   async function deliver(key: string, job: Job): Promise<AttemptResult> {
+    // A resumed delivery starts past the read phase: its reply was persisted.
     const reading = job.attempts <= readDelays.length;
     const turn = await dependencies.readTurn(
       job.source,
@@ -554,6 +612,7 @@ export function createBotTaskResultDelivery(
     if (storageKey(destination) === storageKey(job.source)) return 'done';
     job.destinationKey = storageKey(destination);
     if (!job.persisted) {
+      // From here a restart resumes this delivery instead of losing it.
       if (await persist(key, job.entry)) {
         job.persisted = true;
       }
@@ -562,16 +621,35 @@ export function createBotTaskResultDelivery(
     if (!reply) return reading ? 'retry' : 'done';
     const text = await dependencies.readReplyText(job.source, reply);
     if (text.length === 0) return 'done';
+    // Admission at the write: the Bot is still active. The transaction
+    // re-checks that its chat tab exists and is idle.
     if (!(await dependencies.botAvailable(destination.projectId)))
       return 'done';
-    const outcome = await dependencies.appendPayload({
-      task: job.entry.task,
-      source: job.source,
-      destination,
-      messageId: botTaskResultMessageId(job.source, reply.id),
-      text,
-      timestamp: dependencies.now(),
-    });
+    const messageId = botTaskResultMessageId(job.source, reply.id);
+    const timestamp = dependencies.now();
+    let outcome: AppendOutcome;
+    if (dependencies.appendPayload) {
+      outcome = await dependencies.appendPayload({
+        task: job.entry.task,
+        source: job.source,
+        destination,
+        messageId,
+        text,
+        timestamp,
+      });
+    } else if (dependencies.append && dependencies.senderDisplay) {
+      const message: TaskResultPostedMessage = {
+        id: messageId,
+        role: 'user',
+        timestamp,
+        blocks: [{ type: 'text', text }],
+        agentSent: await dependencies.senderDisplay(job.entry.task, job.source),
+        userMessageSource: 'agent',
+      };
+      outcome = await dependencies.append(destination, message);
+    } else {
+      throw new Error('BotTaskResultDelivery requires append or appendPayload');
+    }
     return outcome === 'busy' ? 'busy' : 'done';
   }
 
@@ -580,6 +658,7 @@ export function createBotTaskResultDelivery(
     const source = storageOfTask(entry.task);
     if (!source) return;
     const key = turnKeyOf(source, entry.sourceInputId);
+    // One job per finished turn: a repeated or replayed terminal is a no-op.
     if (jobs.has(key)) return;
     jobs.set(key, {
       entry,
@@ -594,21 +673,6 @@ export function createBotTaskResultDelivery(
     schedule(key, ms);
   }
 
-  function owedBy(
-    event: TaskResultTerminalEvent,
-    task: TaskChatRef,
-  ): PendingTaskResult | null {
-    if (event.disposition !== 'completed' || event.endReason !== undefined)
-      return null;
-    if (!isString(event.sourceInputId)) return null;
-    return {
-      task,
-      sourceInputId: event.sourceInputId,
-      resumesInputIds: event.resumesInputIds ?? [],
-      since: dependencies.now(),
-    };
-  }
-
   const api: BotTaskResultDelivery = {
     noteTerminal(event) {
       try {
@@ -616,31 +680,32 @@ export function createBotTaskResultDelivery(
         const task = taskRefOfAddress(event.address);
         const source = task ? storageOfTask(task) : null;
         if (!task || !source) return;
+        // This chat may be a Bot chat owed results: its turn just ended.
         const ended = storageKey(source);
         for (const [key, job] of jobs)
           if (job.destinationKey === ended && !job.running)
             schedule(key, BOT_CHAT_IDLE_RETRY_MS);
-        const entry = owedBy(event, task);
-        if (entry) start(entry, 0, readDelays[0] ?? 0);
+        if (event.disposition !== 'completed' || event.endReason !== undefined)
+          return;
+        if (!isString(event.sourceInputId)) return;
+        start(
+          {
+            task,
+            sourceInputId: event.sourceInputId,
+            resumesInputIds: event.resumesInputIds ?? [],
+            since: dependencies.now(),
+          },
+          0,
+          readDelays[0] ?? 0,
+        );
       } catch (error) {
         log('A task result could not be queued', error);
       }
     },
-    async oweTerminal(event) {
-      if (disposed || closing) return false;
-      const task = taskRefOfAddress(event.address);
-      const source = task ? storageOfTask(task) : null;
-      const entry = task && source ? owedBy(event, task) : null;
-      if (source && entry) {
-        const key = turnKeyOf(source, entry.sourceInputId);
-        if (!(await persist(key, { ...entry, readPending: true })))
-          return false;
-      }
-      api.noteTerminal(event);
-      return true;
-    },
     async resume() {
       if (disposed || closing) return;
+      // Wake any already-queued jobs immediately (e.g. after owner reconnect),
+      // even if a transient ledger read fails.
       for (const [key, job] of jobs) {
         if (job.running) {
           job.rerun = true;
@@ -672,6 +737,8 @@ export function createBotTaskResultDelivery(
         return;
       }
       if (disposed || closing) return;
+      // Start only entries still owed in the live ledger (never resurrecting
+      // startup entries that were already delivered and forgotten).
       for (const entry of [...ledger.values()]) {
         start(entry, entry.readPending ? 0 : readDelays.length, 0);
       }
@@ -744,6 +811,7 @@ function escapeAttribute(value: string): string {
     .replace(/>/g, '&gt;');
 }
 
+/** The pure part of `botTaskResultTurnContext`. */
 export function botTaskResultContextFrom(
   messages: readonly TaskResultChatMessage[],
   userMessageId: string,

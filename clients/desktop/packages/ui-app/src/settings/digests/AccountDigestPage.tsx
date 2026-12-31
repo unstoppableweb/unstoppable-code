@@ -14,6 +14,11 @@ function accountDigestPath(digestId: string | null): string | null {
     : settingsRouteToPath({ scope: 'account', page: 'digests', digestId });
 }
 
+/**
+ * `/account/digests/[digestId]`: the full report, with the share trigger in
+ * the header and older/newer/cadence-settings navigation below it. Neighbors
+ * arrive as ids and become paths through the settings route helpers.
+ */
 export function AccountDigestPage({
   page,
 }: SettingsPageProps<'account.digest'>): JSX.Element {
@@ -21,6 +26,13 @@ export function AccountDigestPage({
 
   return (
     <div className="flex flex-col gap-4">
+      {/*
+        Always present on this path — a user digest has a single owner, so
+        `getUserDigest` never withholds the share link. The guard exists because
+        the serializer makes it optional for the org path, where a non-editor
+        must not receive the capability URL. Keyed by digest so moving to a
+        neighbor starts the share controls from that digest's own state.
+      */}
       <DigestDetailHeader
         key={digest.externalId}
         backHref={settingsRouteToPath({ scope: 'account', page: 'digests' })}

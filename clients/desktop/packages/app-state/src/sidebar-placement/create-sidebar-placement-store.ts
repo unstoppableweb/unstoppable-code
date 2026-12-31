@@ -20,6 +20,7 @@ import {
 export interface SidebarPlacementHost {
   save(request: SidebarItemGroupMoveItemRequest): Promise<void>;
   saveGroupMove(request: SidebarItemGroupMoveRequest): Promise<void>;
+  /** Only after a failed or uncertain write, or when the host asks. */
   read(): Promise<SidebarPlacementSnapshot>;
   classifyFailure(error: unknown): 'rejected' | 'uncertain';
 }
@@ -35,14 +36,18 @@ export interface SidebarPlacementStore extends StoreApi<SidebarPlacementState> {
     request: SidebarItemGroupMoveItemRequest,
     membershipOnly?: boolean,
   ): Promise<void>;
+  /** A group's whole block moves beside another block, at once. */
   moveGroup(request: SidebarItemGroupMoveRequest): Promise<void>;
+  /** Existing group edits share the scope's intent chronology and save lane. */
   changeGroups<T>(
     project: (groups: SidebarItemGroup[]) => SidebarItemGroup[],
     save: () => Promise<T>,
     confirmed?: (groups: SidebarItemGroup[], result: T) => SidebarItemGroup[],
   ): Promise<T>;
+  /** Unsolicited inventory cannot confirm pending changes. */
   updateInventory(snapshot: SidebarPlacementSnapshot): void;
   reconcile(): void;
+  /** UI consumers may await a projection attempt without holding the write lane. */
   afterReconciliation(): Promise<void>;
   dispose(): void;
 }
@@ -50,6 +55,7 @@ interface PlacementChange {
   id: number;
   status: SidebarPlacementIntent['status'];
   intent?: SidebarPlacementIntent;
+  /** A group edit whose group identities are settled only by its answer. */
   provisional: boolean;
   project(snapshot: SidebarPlacementSnapshot): SidebarPlacementSnapshot;
   save(): Promise<void>;
@@ -61,6 +67,13 @@ function sameOrder(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((id, i) => id === right[i]);
 }
 
+/**
+ * One instance per account/owner, connection generation and scope.
+ *
+ * An acknowledged write is trusted: its projection becomes the confirmed
+ * state, and nothing is read back. Only a failed or uncertain write, or a
+ * host's own `reconcile`, reads the scope again.
+ */
 export function createSidebarPlacementStore(
   initial: SidebarPlacementSnapshot,
   host: SidebarPlacementHost,
@@ -83,6 +96,10 @@ export function createSidebarPlacementStore(
   let changes: PlacementChange[] = [];
   let readGeneration = -1;
   let readers: { generation: number; resolve: () => void }[] = [];
+  /**
+   * The order an acknowledged move replaced. Inventory still listing it is an
+   * echo from before the write, not a newer fact: the scope is read instead.
+   */
   let replacedOrder: readonly string[] | undefined;
   const settleReaders = (generation: number): void => {
     readGeneration = Math.max(readGeneration, generation);
@@ -121,6 +138,8 @@ export function createSidebarPlacementStore(
     try {
       const confirmed = await host.read();
       if (disposed) return;
+      // A write can have committed before its acknowledgement arrives. Never
+      // accept that partial inventory and then replay a provisional creation.
       if (generation !== settlement || saving) {
         readRequested = true;
         return;
@@ -174,6 +193,8 @@ export function createSidebarPlacementStore(
       await next.save();
       if (disposed) return;
       settlement += 1;
+      // Every earlier change has already settled, so this one folds straight
+      // into the confirmed state: its projection is what the writer did.
       next.status = 'acknowledged';
       const previous = state.getState().confirmed;
       const confirmed = next.project(previous);
@@ -292,20 +313,18 @@ export function createSidebarPlacementStore(
                 ),
               }))
               .filter(isSidebarItemGroupRetained);
-            const order = normalizeGroupedOrder(base.order, groups, {
-              stackUnits: base.stackUnits,
-              pinnedItemIds: base.pinnedItemIds,
-            });
             return {
               ...base,
-              groups: anchorKeptSidebarItemGroups(groups, order, {
-                ineligibleItemIds: base.order.filter(
-                  (id) => !base.movableItemIds.has(id),
-                ),
-                pinnedItemIds: base.pinnedItemIds,
-                stackUnits: base.stackUnits,
-              }),
-              order,
+              groups: anchorKeptSidebarItemGroups(
+                groups,
+                normalizeGroupedOrder(base.order, groups),
+                {
+                  ineligibleItemIds: base.order.filter(
+                    (id) => !base.movableItemIds.has(id),
+                  ),
+                },
+              ),
+              order: normalizeGroupedOrder(base.order, groups),
             };
           },
           save: async (): Promise<void> => {
@@ -329,6 +348,7 @@ export function createSidebarPlacementStore(
           reconcile();
           return;
         }
+        // Its own order coming back keeps the echo guard for a later stale one.
         if (!sameOrder(snapshot.order, state.getState().confirmed.order))
           replacedOrder = undefined;
         publish(snapshot);
@@ -348,6 +368,8 @@ export function createSidebarPlacementStore(
           id,
         );
       });
+      // A creation can be broadcast before its acknowledgement. Keep new
+      // registry identities out of the base while its provisional edit replays.
       const incoming = new Map(
         snapshot.groups.map((group) => [group.id, group]),
       );
@@ -358,6 +380,8 @@ export function createSidebarPlacementStore(
           })
         : snapshot.groups;
       publish({ ...snapshot, order, groups });
+      // A write left uncertain blocks the lane until a read settles it. Once
+      // the read retries give up, fresh inventory is the cue to try again.
       if (changes.some((change) => change.status === 'uncertain')) reconcile();
     },
     reconcile,
@@ -385,6 +409,7 @@ export type SidebarPlacementWriteQueue = <T>(
   operation: () => Promise<T>,
 ) => Promise<T>;
 
+/** Existing adapters can share serialization without putting refreshes in this lane. */
 export function createSidebarPlacementWriteQueue(): SidebarPlacementWriteQueue {
   const writes = new Map<string, Promise<unknown>>();
   return async <T>(scope: string, operation: () => Promise<T>): Promise<T> => {

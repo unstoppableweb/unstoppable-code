@@ -7,7 +7,6 @@ import {
   CanopyKeyedRetryDirectiveSchema,
   CanopyQueryRetryDirectiveSchema,
 } from '../../errors';
-import { CoreWorktreeSummaryDataSchema } from '../worktree/operations';
 import { LEDGER_LIMITS } from './limits';
 import {
   LedgerActorLabelSchema,
@@ -62,7 +61,9 @@ export type LedgerEntriesSearchParams = z.output<
   typeof LedgerEntriesSearchParamsSchema
 >;
 
+/** How a scope's own sync stands, beyond each entry's state. */
 export const LedgerScopeSyncSchema = z.strictObject({
+  /** A change of who may read the scope has not reached the mirror yet. */
   audienceChangePending: z.boolean(),
 });
 export type LedgerScopeSync = z.output<typeof LedgerScopeSyncSchema>;
@@ -75,26 +76,21 @@ export const LedgerEntriesSearchResultSchema = z.strictObject({
   hasMore: z.boolean(),
   watermark: LedgerSequenceSchema,
   owners: LedgerOwnerCandidatePageSchema.optional(),
+  /** Labels for the authors and owners of the returned entries. */
   actors: z
     .array(LedgerActorLabelSchema)
     .max(LEDGER_LIMITS.actorLabelsMax)
     .optional(),
+  /** Reported by the device that owns the scope. */
   scopeSync: LedgerScopeSyncSchema.optional(),
 });
 export type LedgerEntriesSearchResult = z.output<
   typeof LedgerEntriesSearchResultSchema
 >;
 
-export const LEDGER_ENTRY_GET_SCHEMA_REVISION = 2;
-
-export const LEDGER_SCHEMA_REVISIONS: Readonly<Record<string, number>> = {
-  'core.ledger.entry.get': LEDGER_ENTRY_GET_SCHEMA_REVISION,
-};
-
 export const LedgerEntryGetParamsSchema = limitLedgerRequest(
   z.strictObject({
     entryId: LedgerUuidSchema,
-    revision: z.literal(LEDGER_ENTRY_GET_SCHEMA_REVISION).optional(),
     includeHistory: z.boolean().optional(),
     historyLimit: z.int().min(1).max(LEDGER_LIMITS.historyPageMax).optional(),
     historyCursor: LedgerCursorSchema.optional(),
@@ -105,6 +101,7 @@ export type LedgerEntryGetParams = z.output<typeof LedgerEntryGetParamsSchema>;
 export const LedgerEntryGetResultSchema = z.strictObject({
   entry: LedgerEntrySchema,
   sourceAvailability: LedgerSourceAvailabilitySchema,
+  /** Local-only state; the canonical entry and mirror never carry it. */
   titlePending: z.literal(true).optional(),
   history: z
     .strictObject({
@@ -114,56 +111,15 @@ export const LedgerEntryGetResultSchema = z.strictObject({
       nextCursor: LedgerCursorSchema.nullable(),
     })
     .nullable(),
+  /** Labels for every actor the entry and the returned history name. */
   actors: z
     .array(LedgerActorLabelSchema)
     .max(LEDGER_LIMITS.actorLabelsMax)
     .optional(),
+  /** Whether the entry's current revision has reached the mirror. */
   syncState: LedgerSyncStateSchema.optional(),
 });
 export type LedgerEntryGetResult = z.output<typeof LedgerEntryGetResultSchema>;
-
-export const LedgerEntrySourceSchema = z.strictObject({
-  availability: LedgerSourceAvailabilitySchema,
-  target: z
-    .discriminatedUnion('kind', [
-      z.strictObject({
-        kind: z.literal('chat'),
-        projectId: LedgerOpaqueIdSchema,
-        worktreeId: LedgerOpaqueIdSchema,
-        chatId: LedgerOpaqueIdSchema,
-        archived: z.boolean(),
-        delegationId: LedgerOpaqueIdSchema.optional(),
-      }),
-      z.strictObject({
-        kind: z.literal('pipeline'),
-        projectId: LedgerOpaqueIdSchema.optional(),
-        worktreeId: LedgerOpaqueIdSchema.optional(),
-        executionId: LedgerOpaqueIdSchema,
-        jobId: LedgerOpaqueIdSchema.optional(),
-        stepId: LedgerOpaqueIdSchema.optional(),
-        attempt: z.int().min(1).optional(),
-      }),
-      z.strictObject({
-        kind: z.literal('summary'),
-        snapshot: CoreWorktreeSummaryDataSchema.pick({
-          title: true,
-          description: true,
-          highlights: true,
-          generatedAt: true,
-        }),
-      }),
-    ])
-    .nullable(),
-});
-export type LedgerEntrySource = z.output<typeof LedgerEntrySourceSchema>;
-
-export const LedgerEntryGetWithSourceResultSchema =
-  LedgerEntryGetResultSchema.extend({
-    source: LedgerEntrySourceSchema.nullable().optional(),
-  });
-export type LedgerEntryGetWithSourceResult = z.output<
-  typeof LedgerEntryGetWithSourceResultSchema
->;
 
 export const LedgerOwnersListParamsSchema = limitLedgerRequest(
   z
@@ -252,6 +208,12 @@ export type LedgerRollupsListResult = z.output<
   typeof LedgerRollupsListResultSchema
 >;
 
+/**
+ * A managed delegation's work in the caller's ledger: every entry it or one of
+ * its own delegates (at any depth) authored or owns, or owned until its
+ * session ended and the sweep handed it back. The Ledger expands the
+ * delegation's descendants and maps them to its actors.
+ */
 export const LedgerWorkSummaryGetParamsSchema = limitLedgerRequest(
   z.strictObject({
     delegationId: z.string().min(1).max(128),
@@ -271,16 +233,24 @@ export type LedgerWorkSummaryOpenEntry = z.output<
 >;
 
 export const LedgerWorkSummaryGetResultSchema = z.strictObject({
+  /** Entries by status; a status with none is left out. */
   counts: z.partialRecord(LedgerStatusSchema, z.int().min(1)),
+  /** Open entries, most recently updated first; titles stay out. */
   open: z
     .array(LedgerWorkSummaryOpenEntrySchema)
     .max(LEDGER_LIMITS.workSummaryOpenEntriesMax),
+  /** Every open entry, including those `open` leaves out. */
   openTotal: z.int().min(0),
 });
 export type LedgerWorkSummaryGetResult = z.output<
   typeof LedgerWorkSummaryGetResultSchema
 >;
 
+/**
+ * Keyed instructions carry their idempotency key in `_meta`, as the operation
+ * catalog's wire request does. Callers also pass it as request metadata, which
+ * the dispatcher requires.
+ */
 export const LedgerKeyedRequestMetadataSchema =
   CanopyRequestMetadataSchema.required({ idempotencyKey: true });
 
@@ -325,6 +295,7 @@ const LedgerSummaryPublishObjectSchema = z.strictObject({
   observedTaskId: LedgerOpaqueIdSchema.optional(),
 });
 
+/** A Summary publication as the store records it, without request metadata. */
 export const LedgerPublishSummaryParamsSchema = limitLedgerRequest(
   LedgerSummaryPublishObjectSchema,
 );
@@ -364,7 +335,7 @@ export const LEDGER_QUERY_DEFINITIONS = {
     version: 1,
     placement: 'core-only',
     params: LedgerEntryGetParamsSchema,
-    result: LedgerEntryGetWithSourceResultSchema,
+    result: LedgerEntryGetResultSchema,
     error: LedgerQueryErrorSchema,
     idempotency: 'inherent',
     requiredGrants: [LEDGER_GRANTS.read],

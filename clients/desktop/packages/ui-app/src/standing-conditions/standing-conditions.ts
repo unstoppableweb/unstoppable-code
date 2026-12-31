@@ -11,17 +11,23 @@ export type StandingConditionRuntime = 'claude' | 'codex' | 'ollama';
 
 export interface StandingConditionAction {
   readonly label: string;
+  /** Accessible name while `busy`. */
   readonly busyLabel?: string;
   readonly busy?: boolean;
   readonly onAction: () => void;
 }
 
+/** What a host knows before the condition has an episode's recorded error. */
 export interface StandingConditionInput {
   readonly id: string;
   readonly kind: StandingConditionKind;
   readonly code: AppErrorCode;
   readonly source?: string;
   readonly networkDependent: boolean;
+  /**
+   * Still active, but not to be shown or newly reported: for example a probe
+   * failure that has to be revalidated after a reconnect. Keeps its episode.
+   */
   readonly suppressed?: boolean;
   readonly runtime?: StandingConditionRuntime;
   readonly action?: StandingConditionAction;
@@ -36,6 +42,7 @@ export interface StandingCondition {
   readonly action?: StandingConditionAction;
 }
 
+/** The identity of one episode. Changing code or source starts a new one. */
 export interface StandingConditionSignal {
   readonly id: string;
   readonly code: AppErrorCode;
@@ -74,6 +81,7 @@ function dedupeById<T extends { readonly id: string }>(
   });
 }
 
+/** Stable and non-mutating; a duplicate ID keeps its first occurrence. */
 export function rankStandingConditions(
   conditions: readonly StandingCondition[],
 ): StandingCondition[] {
@@ -85,6 +93,7 @@ export function rankStandingConditions(
   );
 }
 
+/** What the banner shows and counts: offline hides network-dependent entries. */
 export function visibleStandingConditions(
   conditions: readonly StandingCondition[],
 ): StandingCondition[] {
@@ -97,6 +106,11 @@ export function visibleStandingConditions(
   );
 }
 
+/**
+ * Applies offline and host suppression before anything is reported, while
+ * still naming the suppressed condition: offline is not evidence of recovery,
+ * so its existing episode has to survive.
+ */
 export function selectStandingConditionSignals(
   inputs: readonly StandingConditionInput[],
 ): StandingConditionSignal[] {
@@ -111,10 +125,12 @@ export function selectStandingConditionSignals(
   }));
 }
 
+/** Entries without an error yet wait for the episode effect's next render. */
 export function resolveStandingConditions(
   inputs: readonly StandingConditionInput[],
   errors: ReadonlyMap<string, AppError>,
 ): StandingCondition[] {
+  // Read from the inputs: the offline entry itself can still lack its error.
   const unique = dedupeById(inputs);
   const offline = unique.some((input) => input.kind === 'offline');
   return unique.flatMap((input) => {
@@ -141,6 +157,11 @@ export function resolveStandingConditions(
   });
 }
 
+/**
+ * The catalog keeps generic copy; a runtime's title names the runtime. A
+ * bundled runtime (Claude, Codex) is one the app connects to; a local one
+ * (Ollama) is one it reaches.
+ */
 export function standingConditionTitle(
   condition: Pick<StandingCondition, 'error' | 'runtime'>,
 ): string {

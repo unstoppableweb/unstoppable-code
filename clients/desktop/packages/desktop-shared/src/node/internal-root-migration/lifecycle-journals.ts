@@ -75,6 +75,7 @@ function evidenceRecord(
   return record;
 }
 
+/** Exact journal owner fields join CAN-5785's existing path safety qualification. */
 export function internalRootJournalOwnedPaths(
   source: string,
   evidence: readonly InternalRootLifecycleJournalEvidence[],
@@ -153,6 +154,7 @@ export async function projectInternalRootJournal(
   ): Promise<string | null> => {
     const moved = movedOwnedPath(transition, path);
     if (moved === path || identity === null) return identity;
+    // A replaced/absent/unverifiable identity must never acquire new deletion rights.
     if (
       !matchesRecordedDirectoryIdentity(identity, actual, hostOperatingSystem())
     )
@@ -209,6 +211,7 @@ export async function projectInternalRootJournal(
   };
 }
 
+/** Writes only copied journals; the settled source remains the immutable restore image. */
 export async function relocateInternalRootJournals(
   transition: RelocationTransition,
   workingRoot: string,

@@ -18,7 +18,6 @@ export {
   type UseSharedArtifactContentResult,
 } from './useSharedArtifactContent';
 export {
-  useAnySharedArtifactList,
   useSharedArtifactList,
   type SharedArtifactListQuery,
   type SharedArtifactListState,

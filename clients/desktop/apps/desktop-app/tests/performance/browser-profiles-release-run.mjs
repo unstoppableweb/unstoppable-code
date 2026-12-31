@@ -1,3 +1,12 @@
+/**
+ * Browser-profile release-like baseline/candidate driver. No E2E runtime hooks.
+ * Build both stages with the same configuration using npm run build, then run:
+ * node scripts/run-guarded-dev-script.mjs --suite performance -- node --import tsx
+ *   apps/desktop-app/tests/performance/browser-profiles-release-run.mjs
+ *   --output .playwright/browser-profiles/phase-3/release-before.json --samples 5
+ * Uses isolated synthetic data and a local HTTP fixture. Never starts agents.
+ * A warm-up is excluded. Preserve raw samples; do not select a best run.
+ */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -480,6 +489,9 @@ async function runSample(ordinal) {
         productionWindowMode: values['window-mode'],
         productionAdapterArchivePath: `${output}.sample-${ordinal}-launch-${sample.adapterLaunches?.length ?? 0}.adapter.cjs`,
         userDataDir,
+        // CANOPY_DATA_DIR isolates application metadata, but only E2E builds
+        // redirect Electron's userData themselves. Isolate the production runtime
+        // before startup, including Chromium's default session and partitions.
         electronArgs: [
           `--user-data-dir=${userDataDir}`,
           ...(diagnosticLaunch?.electronArgs ?? []),
@@ -536,6 +548,8 @@ async function runSample(ordinal) {
     await app.waitForShell({ timeout: 45_000 });
     sample.shellMs = performance.now() - start;
     await traceMark('shell-ready');
+    // Check owner fixture survival before the longer switch workload. Startup
+    // normalizes the workspace index, including required display metadata.
     const workspaceIndex = JSON.parse(
       await readFile(
         path.join(userDataDir, 'workspaces', 'index.json'),
@@ -561,6 +575,7 @@ async function runSample(ordinal) {
     for (const nativePath of Object.values(sample.nativeDataPaths)) {
       assert.equal(await realpath(nativePath), isolatedRoot);
     }
+    // Reading only metadata must leave every named native directory absent.
     const listed = await page.evaluate(async () => {
       let offset;
       let count = 0;
@@ -663,6 +678,8 @@ async function runSample(ordinal) {
       const destination = index % 2;
       await task('named_switch_ready', async () => {
         await page.getByTestId('browser-profile-picker').click();
+        // The profile dropdown is Canopy's menu (SettingsSelect), not a native
+        // select: open it, then press the option with the profile's value.
         await page.getByTestId('browser-profile-selection').click();
         await page
           .getByRole('listbox')
@@ -691,6 +708,7 @@ async function runSample(ordinal) {
       });
     }
     sample.counters.switches = 20;
+    // Measure real keyboard input in an existing product input, without submitting a chat.
     const address = page.getByTestId('browser-url-input');
     await address.fill('');
     await page.evaluate(() => {
@@ -710,6 +728,8 @@ async function runSample(ordinal) {
       window.__CANOPY_DESKTOP_PERF__.typingProbeActive = false;
     });
     await address.press('Escape');
+    // Entry owners exercise the same public IPC used by their Browser panels;
+    // report these allocation timings separately from the code-tab click flow.
     const entryTabs = [];
     for (const [kind, entryOwner] of [
       ['cowork', extraOwners[0]],
@@ -829,6 +849,7 @@ async function runSample(ordinal) {
         ),
       entryTabs,
     );
+    // Stop the active collector before starting a separate settled-idle window.
     sample.monitoring = await monitor.stop();
     monitor = await startPerformanceMonitor({
       page,

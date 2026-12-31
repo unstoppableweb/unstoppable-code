@@ -8,13 +8,28 @@ import {
 
 export interface CloudSandboxStatusLineProps {
   readonly kind: Exclude<CloudSandboxStatus['kind'], 'ready'>;
+  /** A wake the host started is still running. */
   readonly pending: boolean;
+  /**
+   * Wakes a sleeping sandbox. Without it the line offers no Wake and says
+   * that a message wakes it.
+   */
   readonly onWake?: () => void;
+  /**
+   * Starts a failed sandbox again. Without it the line offers no Try again
+   * and says that a message starts it.
+   */
   readonly onTryAgain?: () => void;
+  /** Prefixes the line's test ids: `<prefix>-<kind>`, `<prefix>-wake`, `<prefix>-retry-wake`. */
   readonly testIdPrefix: string;
+  /** Host notes under the state line, such as the web's saved copy badge. */
   readonly children?: ReactNode;
 }
 
+/**
+ * The cloud sandbox state above a files surface. An action the user
+ * activated stays mounted while the wake it started runs.
+ */
 export function CloudSandboxStatusLine({
   kind,
   pending,

@@ -6,6 +6,13 @@ import { CUSTOMIZE_ROW_GRID_CLASS } from '../lib/customize-grid';
 const SECTIONS = ['first', 'second'] as const;
 const ROWS = ['one', 'two', 'three', 'four'] as const;
 
+/**
+ * What the Marketplace list shows while its entries load, on the desktop
+ * Plugins page and the web Marketplace alike: the list's own shape (section
+ * headings over a two-column grid of 64px entry rows, as
+ * `PluginsDiscoveryList` draws them), so the entries replace it in place
+ * instead of a centred line that the list then pushes away.
+ */
 export function PluginsDiscoveryListLoading(): JSX.Element {
   return (
     <Stack

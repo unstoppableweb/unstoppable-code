@@ -11,17 +11,26 @@ import { useCanopyClient } from '../CanopyClientProvider';
 export interface UseScriptActionsOptions {
   readonly projectId: string | null | undefined;
   readonly worktreeId: string | null | undefined;
+  /** Review lists dismissed rows; composer and pins do not. */
   readonly includeDismissed?: boolean;
+  /** Mount-time gate in addition to the capability. Defaults to true. */
   readonly enabled?: boolean;
 }
 
 export type ScriptActionsLoadStatus = 'idle' | 'loading' | 'ready' | 'error';
 
 export interface UseScriptActionsResult {
+  /** `CanopyCapabilities.scriptActions` and a complete target. */
   readonly supported: boolean;
   readonly snapshot: ScriptActionsSnapshot | null;
   readonly status: ScriptActionsLoadStatus;
+  /** Last failed load; prior data is retained. */
   readonly error: string | null;
+  /**
+   * The structured form of {@link error}, for error recording only: never
+   * rendered. Null without an error, for a cancellation, or when it cannot be
+   * built.
+   */
   readonly appError: AppError | null;
   readonly refresh: () => Promise<ScriptActionsSnapshot | null>;
   readonly rescan: () => Promise<ScriptActionsSnapshot | null>;
@@ -46,6 +55,7 @@ function errorMessage(error: unknown): string {
     : "Couldn't load scripts";
 }
 
+/** Recording is best effort: a host without Web Crypto must not hide the failure. */
 function caughtAppError(error: unknown): AppError | null {
   try {
     return toAppError(error) ?? null;
@@ -82,6 +92,7 @@ interface ScriptActionsState {
   readonly appError: AppError | null;
 }
 
+/** One idle state, so resetting an idle hook does not render its host again. */
 const IDLE_STATE: ScriptActionsState = {
   key: null,
   snapshot: null,
@@ -90,6 +101,11 @@ const IDLE_STATE: ScriptActionsState = {
   appError: null,
 };
 
+/**
+ * Script-action snapshot for one project/worktree. Loads on mount, refreshes on
+ * `scriptActions.changed`, window focus and after every write, and drops
+ * responses that arrive after the target changes or the consumer unmounts.
+ */
 export function useScriptActions(
   options: UseScriptActionsOptions,
 ): UseScriptActionsResult {
@@ -97,6 +113,7 @@ export function useScriptActions(
   return useScriptActionsWithClient(client, options);
 }
 
+/** {@link useScriptActions} with an explicit client, for hosts outside the provider. */
 export function useScriptActionsWithClient(
   client: CanopyClient,
   {
@@ -117,7 +134,10 @@ export function useScriptActionsWithClient(
     supported && projectId && worktreeId ? { projectId, worktreeId } : null;
   const key = contextKey(context);
   const [state, setState] = useState<ScriptActionsState>(IDLE_STATE);
+  // Each target/mount gets a generation; late responses for an older one are dropped.
   const generationRef = useRef(0);
+  // Rendering order is independent from submission authority: focus/list events
+  // may supersede the displayed result without invalidating a fresh query.
   const authorityRef = useRef(0);
   const keyRef = useRef<string | null>(key);
   const contextRef = useRef<ScriptActionsContext | null>(context);
@@ -181,13 +201,17 @@ export function useScriptActionsWithClient(
         return authority === authorityRef.current ? snapshot : null;
       } catch (error) {
         if (operation === 'rescan' && generation === generationRef.current) {
+          // Review can open while the first list is still pending. Recover the
+          // retained inventory on scan failure, without losing the scan error.
           try {
             const retained = await client.query('scriptActions.list', {
               ...current,
               includeDismissed: includeDismissedRef.current,
             });
             apply(generation, retained);
-          } catch {}
+          } catch {
+            // The scan error remains the actionable failure.
+          }
         }
         fail(generation, error);
         return null;

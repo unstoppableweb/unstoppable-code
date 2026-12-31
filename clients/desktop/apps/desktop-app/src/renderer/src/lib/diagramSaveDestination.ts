@@ -16,12 +16,16 @@ import type {
 export interface DesktopDiagramSaveTarget {
   readonly projectId: string;
   readonly worktreeId: string;
+  /** Absolute path of the previewed Markdown document. */
   readonly filePath: string;
+  /** Advertised by `getFileTreeRoots`; absent means image saves are unavailable. */
   readonly support: FileImageSaveSupport | undefined;
+  /** Read-only scopes never write beside the document. */
   readonly readOnly: boolean;
   readonly saveFileContent: (
     request: SaveFileContentRequest,
   ) => Promise<SaveFileContentResponse>;
+  /** Opens a saved file with the preview host's own file opener. */
   readonly openFile: (file: { absolutePath: string; filename: string }) => void;
 }
 
@@ -41,6 +45,11 @@ async function base64(blob: Blob): Promise<string> {
   return btoa(binary);
 }
 
+/**
+ * Where a Markdown preview's diagram pictures go. A writable document whose
+ * host advertises create-only image saves gets them beside it, per format;
+ * otherwise the picture downloads under the document's name.
+ */
 export function desktopDiagramSaveDestination({
   projectId,
   worktreeId,
@@ -89,6 +98,8 @@ export function desktopDiagramSaveDestination({
             openFile({ absolutePath: savedPath, filename: saved.filename }),
         };
       } catch (error: unknown) {
+        // Only the channel's named conflict lets the caller try another
+        // name; every other failure, including an unknown outcome, stays one.
         const restored = restoreFileImageSaveError(error);
         if (restored instanceof FileNameConflictError) {
           return { status: 'conflict' };

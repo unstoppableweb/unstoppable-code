@@ -17,9 +17,18 @@ import type {
 } from '@canopy/desktop-shared/types';
 
 export interface HeadlineCardSpec {
+  /** Matches UsageTabSummaryCard.key */
   key: string;
   title: string;
+  /**
+   * 'count' renders the value directly. 'currency' renders a numeric value
+   * as USD. 'distribution-avg' / -p95 render the corresponding stat from the
+   * UsageStats object.
+   */
   display: 'count' | 'currency' | 'distribution-avg' | 'distribution-p95';
+  /**
+   * Optional unit suffix shown under the value.
+   */
   unit?: string;
 }
 
@@ -45,6 +54,11 @@ export interface TabSpec {
   id: UsageTabId;
   title: string;
   subtitle?: string;
+  /**
+   * Optional, accessible disclosure block rendered under the title/subtitle.
+   * Only tabs that need to caveat their numbers (e.g. the best-effort Codex
+   * cost estimate) define one.
+   */
   notice?: {
     title: string;
     body: string;
@@ -55,6 +69,7 @@ export interface TabSpec {
   chartCountSeries: Array<PickerOption<UsageMetricId>>;
   chartCountViews?: ReadonlyArray<CountSeriesView>;
   chartDistributionMetrics: Array<PickerOption<UsageMetricId>>;
+  /** Visible-by-default series for the chart legend (used when there are many). */
   chartCountDefaultVisible: ReadonlyArray<UsageMetricId>;
   valueFormat?: 'number' | 'currency';
   tableMetrics: Array<PickerOption<UsageMetricId>>;
@@ -365,6 +380,8 @@ export const TOOLS_TAB_SPEC: TabSpec = {
   chartDistributionMetrics: [
     { value: 'tool_calls_per_turn', label: 'Tool calls per turn' },
   ],
+  // Default to the 8 categories most commonly used so the stacked bar stays
+  // readable. The full list remains toggleable via the legend.
   chartCountDefaultVisible: [
     'tool_bash',
     'tool_read',
@@ -451,3 +468,13 @@ export const PIPELINES_TAB_SPEC: TabSpec = {
   defaultTableMetric: 'pipeline_runs_completed',
   defaultTableGrouping: 'pipeline',
 };
+
+export const TAB_SPECS = {
+  worktrees: WORKTREES_TAB_SPEC,
+  chats: CHATS_TAB_SPEC,
+  tokens: TOKENS_TAB_SPEC,
+  cost: COST_TAB_SPEC,
+  plans: PLANS_TAB_SPEC,
+  pipelines: PIPELINES_TAB_SPEC,
+  tools: TOOLS_TAB_SPEC,
+} as const;

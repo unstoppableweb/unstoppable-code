@@ -31,6 +31,12 @@ import {
   parsePipelinePackageInstallRow,
 } from './records';
 
+// Core-daemon serializes each ledger mutation under a per-path queue and
+// an owner lock, including the read, decision and durable replay receipt.
+/**
+ * The private folder holding the ledger's cross-process write lock, beside
+ * the other writer locks under `<data>/locks`.
+ */
 export const PIPELINE_PACKAGE_INSTALL_LOCK_DIRECTORY = join(
   'locks',
   'pipeline-package-installs',
@@ -40,6 +46,7 @@ const LOCK_MAX_WAIT_MS = 30_000;
 const LOCK_TIMEOUT_MESSAGE =
   'Timed out waiting for the pipeline package install ledger lock';
 
+/** The ledger's cross-process write lock path. */
 export function pipelinePackageInstallLockPath(storePath: string): string {
   return join(
     dirname(storePath),
@@ -48,6 +55,7 @@ export function pipelinePackageInstallLockPath(storePath: string): string {
   );
 }
 
+/** Thrown when the ledger must not be replaced (written by a newer version). */
 export class PipelinePackageInstallLedgerRefusedError extends Error {
   constructor(message: string) {
     super(message);
@@ -55,6 +63,7 @@ export class PipelinePackageInstallLedgerRefusedError extends Error {
   }
 }
 
+/** The host's cross-process owner lock (`@canopy/core-platform/owner-lock-file`). */
 export interface PipelinePackageInstallLock {
   ensurePrivateLockDirectory(directory: string): Promise<void>;
   withOwnerLockFile<T>(
@@ -65,14 +74,29 @@ export interface PipelinePackageInstallLock {
 }
 
 export interface PipelinePackageInstallWriterHost {
+  /** The ledger file; never taken from a caller. */
   readonly storePath: string;
   readonly lock: PipelinePackageInstallLock;
+  /** The platform directory flush (including a writable handle on Windows). */
   readonly flushDirectory: (directory: string) => Promise<'flushed'>;
   readonly admitLock?: () => void;
+  /**
+   * Checks this host may write the ledger, before each replacement or
+   * side copy (the daemon checks its storage-ownership row here).
+   */
   readonly admitWrite?: () => void;
+  /**
+   * Installs the ledger text durably and atomically. Defaults to a
+   * temp-file, fsync and rename in the ledger's folder.
+   */
   readonly writeText?: (storePath: string, text: string) => Promise<void>;
 }
 
+/**
+ * A write whose caller has gone stops before it reads the ledger under the
+ * lock, so a write that waited behind another never lands after its caller
+ * saw it fail.
+ */
 export interface PipelinePackageInstallWriteOptions {
   readonly signal?: AbortSignal;
   readonly receipt?: {
@@ -80,6 +104,12 @@ export interface PipelinePackageInstallWriteOptions {
     readonly fingerprint: string;
     readonly conflict: () => Error;
   };
+  /**
+   * Called under the ledger lock once the write is past its last
+   * cancellation check, just before the ledger is read for the write: from
+   * here the write may commit, so a later cancel or deadline is an unknown
+   * outcome, not a refusal.
+   */
   readonly onCommitBoundary?: () => void;
 }
 
@@ -88,6 +118,10 @@ export interface PipelinePackageInstallWriter {
     record: CapabilityPackageInstallRecord,
     options?: PipelinePackageInstallWriteOptions,
   ): Promise<void>;
+  /**
+   * With `ifPackageDigest`, only while the row still pins that package, so a
+   * cleanup decided from an older read never drops a newer install.
+   */
   remove(
     owner: CapabilityPackageInstallOwner,
     options?: PipelinePackageInstallWriteOptions & {
@@ -95,22 +129,40 @@ export interface PipelinePackageInstallWriter {
       readonly ifRecord?: CapabilityPackageInstallRecord;
     },
   ): Promise<void>;
+  /** False when a row for the owner already exists; it is left untouched. */
   insertIfAbsent(
     record: CapabilityPackageInstallRecord,
     options?: PipelinePackageInstallWriteOptions,
   ): Promise<boolean>;
+  /**
+   * Moves the owner's local content pin from `expected` to `next` while it
+   * still pins `expected` (a row without its own pin pins its manifest hash).
+   */
   repinLocalContent(
     owner: CapabilityPackageInstallOwner,
     expected: string,
     next: string,
     options?: PipelinePackageInstallWriteOptions,
   ): Promise<boolean>;
+  /**
+   * Compare-and-swap of one owner's row: while the row is exactly `expected`
+   * (null: the owner has none), it becomes `replacement` (null: removed).
+   * False, writing nothing, when the row is anything else, so an undo never
+   * overwrites a row someone wrote after the write it undoes.
+   */
   restore(
     owner: CapabilityPackageInstallOwner,
     expected: CapabilityPackageInstallRecord | null,
     replacement: CapabilityPackageInstallRecord | null,
     options?: PipelinePackageInstallWriteOptions,
   ): Promise<boolean>;
+  /**
+   * Releases a package in one write: while no owner other than a pipeline
+   * still pins `packageDigest`, removes each pipeline row that is still
+   * exactly one of `observed`, and nothing else. All the rows go or none do,
+   * and a row a concurrent install wrote since `observed` was read stays.
+   * Answers how many rows went.
+   */
   releasePackage(
     packageDigest: string,
     observed: readonly CapabilityPackageInstallRecord[],
@@ -124,6 +176,7 @@ function canonicalRow(
   if (row === null || row === undefined) return 'null';
   const parsed = parsePipelinePackageInstallRow(row);
   if (!parsed) return 'invalid';
+  // An oversized legacy row was sent as its ISO form; it still matches.
   const normalized = {
     ...parsed,
     installedAt: wireInstalledAt(parsed.installedAt),
@@ -139,6 +192,8 @@ function canonicalRow(
   return JSON.stringify(ordered(normalized));
 }
 
+// A bounded replay window shared by every writer. The key includes the
+// operation, so the scalar answer decodes to that operation's result type.
 export const MAX_REPLAY_ENTRIES = 512;
 
 interface Receipt {
@@ -174,6 +229,12 @@ function isReceipt(value: unknown): value is Receipt {
   );
 }
 
+/**
+ * CAN-9910: a receipt is checked before its write is queued, so a malformed
+ * key or fingerprint is never persisted to block later writes, and what it
+ * stores is bound to the operation and its normalized operands, so a key
+ * never replays one operation's answer for another or for other arguments.
+ */
 function bindReceipt(
   operation: WriteOperation,
   operands: string,
@@ -209,9 +270,13 @@ function isEmptyAnswer(answer: unknown): answer is null {
 interface LedgerRead {
   receipts?: Receipt[];
   records: CapabilityPackageInstallRecord[];
+  /** Rows this build cannot parse, written back verbatim. */
   unreadable: unknown[];
+  /** Original bytes for the first daemon replacement of a legacy ledger. */
   legacy?: Buffer;
+  /** The file exists but is not a recognized ledger; its bytes are copied aside first. */
   unreadableFile?: boolean;
+  /** The file is from a newer version; no write may replace it. */
   newerVersion?: boolean;
 }
 
@@ -219,6 +284,10 @@ function isMissing(error: unknown): boolean {
   return isRecord(error) && error.code === 'ENOENT';
 }
 
+/**
+ * Reads the ledger for a mutation. Keyed by owner, last row wins, matching
+ * upsert's newest-write-is-authoritative rule.
+ */
 async function readLedger(storePath: string): Promise<LedgerRead> {
   let raw: Buffer;
   try {
@@ -250,6 +319,8 @@ async function readLedger(storePath: string): Promise<LedgerRead> {
     if (record === null) unreadable.push(row);
     else byOwner.set(pipelinePackageInstallOwnerKey(record.owner), record);
   }
+  // A legacy ledger never carried receipts; a duplicate key would answer one
+  // replay two ways.
   const receipts = value.receipts ?? [];
   if (
     (value.version === 1 && value.receipts !== undefined) ||
@@ -289,6 +360,7 @@ async function renameWithRetry(source: string, target: string): Promise<void> {
   }
 }
 
+/** Temp file in the ledger's folder, fsynced, renamed over the ledger. */
 export async function writePipelinePackageInstallLedgerText(
   storePath: string,
   text: string | Buffer,
@@ -338,6 +410,8 @@ async function inQueue<T>(
 function normalizedOrThrow(
   record: CapabilityPackageInstallRecord,
 ): CapabilityPackageInstallRecord {
+  // The NORMALIZED row is stored, never the caller's object, so extra fields
+  // are not persisted forward.
   const normalized = parsePipelinePackageInstallRow(record);
   if (!normalized) throw new Error('Invalid pipeline package install record');
   return normalized;
@@ -357,6 +431,7 @@ async function refuseLink(
     );
 }
 
+/** The ledger's one locked writer over `host.storePath`. */
 export function createPipelinePackageInstallWriter(
   host: PipelinePackageInstallWriterHost,
 ): PipelinePackageInstallWriter {
@@ -366,6 +441,9 @@ export function createPipelinePackageInstallWriter(
     try {
       await host.flushDirectory(dirname(storePath));
     } catch (error) {
+      // The rename may have committed. Keyed replay retries the flush before
+      // acknowledging the decision, without repeating its mutation; an
+      // unkeyed write has no replay, so its outcome is unknown.
       throw new CanopyOperationError(
         {
           kind: 'unavailable',
@@ -394,6 +472,7 @@ export function createPipelinePackageInstallWriter(
       throw new PipelinePackageInstallLedgerRefusedError(
         'The package install backup did not verify.',
       );
+    // A previous desktop version did not take this writer's lock.
     await refuseLink(storePath, 'file');
     if (!(await readFile(storePath)).equals(bytes))
       throw new PipelinePackageInstallLedgerRefusedError(
@@ -410,6 +489,8 @@ export function createPipelinePackageInstallWriter(
     await mkdir(dirname(storePath), { recursive: true });
     if (ledger.legacy) await backupLegacy(ledger.legacy, keyed);
     if (ledger.unreadableFile) {
+      // Keep the bytes this build cannot read; if the copy fails, nothing is
+      // replaced. Only the newest five copies are kept.
       await copyFile(
         storePath,
         `${storePath}.unreadable-${Date.now()}`,
@@ -456,6 +537,8 @@ export function createPipelinePackageInstallWriter(
           options?.signal?.throwIfAborted();
           options?.onCommitBoundary?.();
           const ledger = await readLedger(storePath);
+          // A newer ledger's rows and receipts are unknown here: no answer,
+          // replayed or new, is given from it.
           if (ledger.newerVersion)
             throw new PipelinePackageInstallLedgerRefusedError(
               'Pipeline package install ledger is from a newer version',
@@ -473,6 +556,8 @@ export function createPipelinePackageInstallWriter(
             else await flush(true);
             return previous.answer;
           }
+          // Commit the answer and changed rows by one rename, including a
+          // refused CAS that could succeed if repeated after a restart.
           const before = ledger.records;
           const answer = mutation(ledger);
           if (receipt) {
@@ -644,10 +729,12 @@ export function createPipelinePackageInstallWriter(
         const pinned = (row: CapabilityPackageInstallRecord): boolean =>
           row.distributionMode !== 'definition_only' &&
           row.packageDigest === packageDigest;
+        // A row a newer build wrote, kept verbatim, may pin it too.
         const opaquelyPinned = (row: unknown): boolean =>
           isRecord(row) &&
           row.distributionMode !== 'definition_only' &&
           row.packageDigest === packageDigest;
+        // Another owner still installs the package: its pipelines stay linked.
         if (
           ledger.records.some(
             (row) => row.owner.kind !== 'pipeline' && pinned(row),

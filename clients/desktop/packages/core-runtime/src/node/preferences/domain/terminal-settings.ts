@@ -1,6 +1,7 @@
 import { TERMINAL_SETTINGS_PREFERENCE_KEYS } from '@canopy/protocol/canopy-core/core';
 import type { PreferencesData } from '@canopy/protocol/preferences';
 
+/** A stored revision, or 0 when it is missing or not a non-negative safe integer. */
 export function normalizeTerminalSettingsRevision(value: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
     ? value
@@ -13,6 +14,7 @@ type TerminalSettingsFields = Pick<
   | 'terminalSettingsRevision'
 >;
 
+/** The revision `next` commits: one more than `existing`'s when shells or presets changed. */
 export function nextTerminalSettingsRevision(
   existing: TerminalSettingsFields,
   next: TerminalSettingsFields,

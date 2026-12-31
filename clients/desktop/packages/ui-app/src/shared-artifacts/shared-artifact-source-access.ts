@@ -14,22 +14,43 @@ import {
   type ShareAccess,
 } from '../sharing/share-panel/share-access';
 import { sharedArtifactAccess } from './shared-artifact-access';
-import {
-  sharedArtifactPeopleTarget,
-  useSharedArtifactHasPeople,
-} from './shared-artifact-people-presence';
 import { useSharedArtifactsHost } from './shared-artifacts-host';
 
+/**
+ * Who can open what a source published (CAN-8230), for the Share buttons and
+ * chat cards that show it before anyone opens the panel. Each host client
+ * keeps its own entries, so a signed-out or switched account never reads
+ * another's. A share made in the panel updates every button on the source
+ * at once; a share changed elsewhere (the Artifacts gallery) shows on the
+ * next mount once its entry is older than a minute.
+ *
+ * A read of a stale entry keeps showing the access it last knew until the
+ * answer comes (CAN-8241), so a remounted button or card never blinks to
+ * the plain glyph. Each client keeps at most `MAX_ENTRIES` sources; the
+ * least recently written ones nothing shows are dropped first.
+ *
+ * Answers that arrive while a chat scrolls reach the screen together, at
+ * most once per frame (CAN-8327): one commit for every card whose state
+ * changed, not one per answer. A change the panel makes shows at once.
+ */
+
+/** How long a looked-up access is reused before a new mount reads it again. */
 const FRESH_MS = 60_000;
 
+/** The most sources one client remembers. */
 export const MAX_SOURCE_ACCESS_ENTRIES = 256;
 
+/**
+ * The longest a change waits for a frame. A window that isn't painting
+ * (hidden, or a pop-out whose opener is minimized) still hears it.
+ */
 const FRAME_FALLBACK_MS = 100;
 
 type Entry =
   | {
       readonly status: 'loading';
       readonly at: number;
+      /** What the source showed before this read, kept on screen meanwhile. */
       readonly last: ShareAccess | undefined;
     }
   | {
@@ -41,11 +62,17 @@ type Entry =
 
 interface Cache {
   readonly entries: Map<string, Entry>;
+  /** Bumped on every write, so a slower read never overwrites a newer one. */
   readonly versions: Map<string, number>;
   readonly listeners: Map<string, Set<() => void>>;
+  /**
+   * Entries nothing shows and nothing is reading, the only ones `prune` may
+   * drop. While every source is on screen it is empty and pruning is free.
+   */
   readonly idle: Set<string>;
+  /** Sources whose shown access changed since their listeners last heard. */
   readonly changed: Set<string>;
-  readonly peopleTargets: Map<string, string | null>;
+  /** Cancels the scheduled notification, while one is scheduled. */
   cancelNotify: (() => void) | null;
 }
 
@@ -60,7 +87,6 @@ function cacheFor(client: SharedArtifactsClient): Cache {
       listeners: new Map(),
       idle: new Set(),
       changed: new Set(),
-      peopleTargets: new Map(),
       cancelNotify: null,
     };
     caches.set(client, cache);
@@ -68,6 +94,7 @@ function cacheFor(client: SharedArtifactsClient): Cache {
   return cache;
 }
 
+/** A stable key for a source: its fields in a fixed order. */
 export function sharedArtifactSourceKey(source: SharedArtifactSource): string {
   if (source.type === 'chatVisual')
     return JSON.stringify([
@@ -87,6 +114,7 @@ export function sharedArtifactSourceKey(source: SharedArtifactSource): string {
   ]);
 }
 
+/** The access an entry shows, if any. */
 function shownAccess(entry: Entry | undefined): ShareAccess | undefined {
   if (entry === undefined) return undefined;
   if (entry.status === 'ready') return entry.access;
@@ -94,6 +122,7 @@ function shownAccess(entry: Entry | undefined): ShareAccess | undefined {
   return undefined;
 }
 
+/** Records whether `prune` may drop a source's entry. */
 function markIdle(cache: Cache, key: string): void {
   const entry = cache.entries.get(key);
   if (
@@ -105,6 +134,11 @@ function markIdle(cache: Cache, key: string): void {
   else cache.idle.add(key);
 }
 
+/**
+ * Drops the oldest entries past the cap. An entry something shows or is
+ * still reading stays, so the cache can briefly exceed it; with nothing
+ * idle there is nothing to walk.
+ */
 function prune(cache: Cache): void {
   for (const key of cache.entries.keys()) {
     if (cache.entries.size <= MAX_SOURCE_ACCESS_ENTRIES) return;
@@ -113,10 +147,10 @@ function prune(cache: Cache): void {
     cache.entries.delete(key);
     cache.versions.delete(key);
     cache.idle.delete(key);
-    cache.peopleTargets.delete(key);
   }
 }
 
+/** Tells every changed source's listeners, in one pass. */
 function notify(cache: Cache): void {
   cache.cancelNotify?.();
   cache.cancelNotify = null;
@@ -127,6 +161,10 @@ function notify(cache: Cache): void {
       listener();
 }
 
+/**
+ * Notifies at the next frame, or after `FRAME_FALLBACK_MS` when no frame
+ * comes first, so every change until then lands in one React commit.
+ */
 function notifyNextFrame(cache: Cache): void {
   if (cache.cancelNotify !== null) return;
   const run = (): void => notify(cache);
@@ -149,27 +187,31 @@ function write(
   when: 'now' | 'next-frame',
 ): void {
   const shownBefore = shownAccess(cache.entries.get(key));
+  // Re-inserted, so the map's order is the order entries were last written.
   cache.entries.delete(key);
   cache.entries.set(key, entry);
   cache.versions.set(key, (cache.versions.get(key) ?? 0) + 1);
   markIdle(cache, key);
   if (cache.entries.size > MAX_SOURCE_ACCESS_ENTRIES) prune(cache);
+  // A read starting keeps what was shown, so nothing on screen changes.
   if (shownAccess(entry) !== shownBefore) cache.changed.add(key);
   if (when === 'now') notify(cache);
   else if (cache.changed.size > 0) notifyNextFrame(cache);
 }
 
+/**
+ * Records what the panel just did to a source's artifact: the artifact it
+ * returned, or null once sharing stopped. Every button on the source
+ * updates.
+ */
 export function publishSharedArtifactSourceAccess(
   client: SharedArtifactsClient,
   source: SharedArtifactSource,
   artifact: SharedArtifact | null,
 ): void {
-  const cache = cacheFor(client);
-  const key = sharedArtifactSourceKey(source);
-  cache.peopleTargets.set(key, sharedArtifactPeopleTarget(artifact));
   write(
-    cache,
-    key,
+    cacheFor(client),
+    sharedArtifactSourceKey(source),
     {
       status: 'ready',
       access: sharedArtifactAccess(artifact),
@@ -198,7 +240,6 @@ function read(
   client.findBySource(source).then(
     (artifact) => {
       if (cache.versions.get(key) !== version) return;
-      cache.peopleTargets.set(key, sharedArtifactPeopleTarget(artifact));
       write(
         cache,
         key,
@@ -212,6 +253,7 @@ function read(
     },
     () => {
       if (cache.versions.get(key) !== version) return;
+      // A stale answer beats none: keep showing it while the read failed.
       write(
         cache,
         key,
@@ -224,6 +266,11 @@ function read(
   );
 }
 
+/**
+ * The client that may look sources up: a host that can create artifacts, so
+ * its source index exists. Null elsewhere, which reads as "unknown" and
+ * keeps the plain Share glyph.
+ */
 function useLookupClient(): SharedArtifactsClient | null {
   const host = useSharedArtifactsHost();
   if (
@@ -238,6 +285,12 @@ function useLookupClient(): SharedArtifactsClient | null {
 const NO_ENTRY = (): undefined => undefined;
 const NO_SUBSCRIPTION = (): (() => void) => (): void => undefined;
 
+/**
+ * A source's access, or undefined while it is unknown (a first read, a
+ * failed one with nothing earlier to show, or no lookup on this host). A
+ * stale entry being read again shows what it last knew. Reads only while
+ * `active`: a chat card off screen asks nothing.
+ */
 export function useSharedArtifactSourceAccess(
   source: SharedArtifactSource | null,
   active = true,
@@ -264,6 +317,8 @@ export function useSharedArtifactSourceAccess(
     },
     [cache, key],
   );
+  // The shown access, not the entry: a read starting, which keeps showing
+  // what the source last showed, re-renders nothing.
   const snapshot = useCallback(
     (): ShareAccess | undefined =>
       cache === null || key === null
@@ -288,26 +343,14 @@ export function useSharedArtifactSourceAccess(
   return access;
 }
 
+/** The Share button's glyph and tooltip for a source, when known. */
 export function useSharedArtifactSourceShareState(
   source: SharedArtifactSource | null,
   active = true,
 ): ShareActionState | undefined {
   const access = useSharedArtifactSourceAccess(source, active);
-  const client = useLookupClient();
-  const key = source === null ? null : sharedArtifactSourceKey(source);
-  const peopleTarget =
-    active && access?.kind === 'private' && client !== null && key !== null
-      ? (cacheFor(client).peopleTargets.get(key) ?? null)
-      : null;
-  const withPeople = useSharedArtifactHasPeople(
-    peopleTarget,
-    client?.people ?? null,
-  );
   return useMemo(
-    () =>
-      access === undefined
-        ? undefined
-        : shareAccessButtonState(access, { withPeople }),
-    [access, withPeople],
+    () => (access === undefined ? undefined : shareAccessButtonState(access)),
+    [access],
   );
 }

@@ -10,6 +10,7 @@ import type { Dirent } from 'node:fs';
 
 const MAX_ENTRIES = 2_000;
 
+/** A link counts as what it points at; broken links and the rest are left out. */
 async function entryKind(
   entry: Dirent,
   path: string,
@@ -23,6 +24,11 @@ async function entryKind(
   return null;
 }
 
+/**
+ * Lists one directory for the path picker a controlling computer shows when
+ * a handler here raises a file dialog. It reveals names only; the controller
+ * already has full access to this computer through the session.
+ */
 export async function listRemoteDirectory(
   request: unknown,
 ): Promise<RemoteDirectoryListing> {
@@ -38,6 +44,8 @@ export async function listRemoteDirectory(
     throw new Error('Choose an absolute folder path.');
   }
   const path = resolve(requested ?? homedir());
+  // CAN-8244 phase 01f2: workflow assistant storage is not listed, except a
+  // provider home for its scope's pinned owner.
   await assertWorkflowDataPathReadable(await realpath(path).catch(() => path));
   const dirents = await readdir(path, { withFileTypes: true });
   const kinds = await Promise.all(

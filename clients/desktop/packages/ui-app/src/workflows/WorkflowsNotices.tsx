@@ -11,12 +11,24 @@ import {
 import { PipelineIcon, ScheduleIcon } from '@canopy/ui-shared/icons/AppIcons';
 
 export interface NewWorkflowMenuProps {
+  /** Creates an automation. Omitted when the host cannot. */
   readonly onSchedule?: () => void;
+  /** Creates a pipeline by describing it to an agent. */
   readonly onDescribePipeline?: () => void;
+  /** Creates a pipeline in the editor. */
   readonly onBuildPipeline?: () => void;
   readonly variant?: 'primary' | 'secondary';
 }
 
+/**
+ * `New workflow`: "On a schedule" creates an automation, "When you start it"
+ * creates a pipeline. Renders nothing when the host can create neither.
+ *
+ * Two-line rows (a label over a description), so the rows are
+ * `MenuItem`s with their icon in `MenuItemIcon` rather than
+ * the single-line shared action rows. The two pipeline rows are one action's
+ * two forms and share an icon, shown on the first of them only.
+ */
 export function NewWorkflowMenu({
   onSchedule,
   onDescribePipeline,

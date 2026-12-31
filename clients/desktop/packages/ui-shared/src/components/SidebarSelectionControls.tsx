@@ -6,12 +6,8 @@ import { RailIconButton } from './RailIconButton';
 import { MenuSurface } from '../primitives/MenuItem';
 import { Menu } from '../primitives/Menu';
 import {
-  ActionMenuItems,
-  type ActionMenuItem,
-} from '../primitives/ActionMenuItems';
-import type {
-  WorktreeMenuItem,
-  WorktreeMenuItemKey,
+  WorktreeActionMenuItems,
+  type WorktreeMenuItem,
 } from './WorktreeActionsMenu';
 import {
   ArchiveIcon,
@@ -19,7 +15,6 @@ import {
   ListChecks,
   MoreHorizontalIcon,
   PinIcon,
-  type AppIcon,
 } from '../icons/AppIcons';
 
 export interface SidebarSelectionHeaderActionsProps {
@@ -44,6 +39,8 @@ export function SidebarSelectionHeaderActions({
         icon={ListChecks}
         aria-label={allSelected ? 'Select none' : 'Select all'}
         aria-pressed={allSelected}
+        tone="section"
+        hoverSurface
         onClick={onToggleAll}
       />
       <Button
@@ -59,24 +56,16 @@ export function SidebarSelectionHeaderActions({
   );
 }
 
-export interface SelectionToolbarInlineAction<K extends string> {
-  readonly key: K;
-  readonly icon: AppIcon;
-}
-
-export interface SelectionToolbarProps<K extends string> {
-  readonly count: number;
-  readonly items: readonly ActionMenuItem<K>[];
-  readonly inline?: readonly SelectionToolbarInlineAction<K>[];
-  readonly onCancel: () => void;
-}
-
-export function SelectionToolbar<K extends string>({
+/** Mounted through exit so a cleared selection never snaps out of the rail. */
+export function SidebarSelectionToolbar({
   count,
   items,
-  inline = [],
   onCancel,
-}: SelectionToolbarProps<K>): JSX.Element {
+}: {
+  readonly count: number;
+  readonly items: readonly WorktreeMenuItem[];
+  readonly onCancel: () => void;
+}): JSX.Element {
   const visible = count > 0;
   const [moreOpen, setMoreOpen] = useState(false);
   const [lastCount, setLastCount] = useState(count);
@@ -105,27 +94,23 @@ export function SelectionToolbar<K extends string>({
     };
   }, []);
   const displayedItems = visible ? items : lastItems;
-  const inlineKeys = new Set<string>(inline.map((action) => action.key));
-  const shown = inline.flatMap((action) => {
-    const item = displayedItems.find((entry) => entry.key === action.key);
-    return item ? [{ item, icon: action.icon }] : [];
-  });
-  const more = displayedItems
-    .filter((item) => !inlineKeys.has(item.key))
-    .map((item, index) => ({
-      ...item,
-      separatorBefore: index > 0 && item.separatorBefore === true,
-    }));
+  const pin = displayedItems.find((item) => item.key === 'bulk-pin');
+  const archive = displayedItems.find((item) => item.key === 'bulk-archive');
+  const more = displayedItems.filter(
+    (item) => item !== pin && item !== archive,
+  );
   return (
     <div
       ref={presence}
-      className="selection-toolbar-presence"
+      className="sidebar-selection-toolbar-presence"
       data-state={visible ? 'open' : 'closed'}
-      data-selection-keeper=""
+      data-sidebar-selection-keeper=""
       aria-hidden={!visible}
       inert={!visible}
     >
       <MenuSurface
+        // A group, not a toolbar: its buttons are plain Tab stops, with no
+        // arrow-key roving.
         role="group"
         aria-label="Selection actions"
         padding="none"
@@ -143,23 +128,35 @@ export function SelectionToolbar<K extends string>({
               tooltipLabel={moreOpen ? '' : 'More actions'}
               aria-haspopup="menu"
               aria-expanded={moreOpen}
+              tone="secondary"
               coarsePointerTarget
               onClick={(): void => setMoreOpen((open) => !open)}
             />
           )}
-          {shown.map(({ item, icon }) => (
+          {pin && (
             <RailIconButton
-              key={item.key}
-              icon={icon}
-              aria-label={item.label}
+              icon={PinIcon}
+              aria-label={pin.label}
+              tone="secondary"
               coarsePointerTarget
-              disabled={item.disabled}
-              onClick={(): void => item.onSelect?.()}
+              disabled={pin.disabled}
+              onClick={(): void => pin.onSelect?.()}
             />
-          ))}
+          )}
+          {archive && (
+            <RailIconButton
+              icon={ArchiveIcon}
+              aria-label={archive.label}
+              tone="secondary"
+              coarsePointerTarget
+              disabled={archive.disabled}
+              onClick={(): void => archive.onSelect?.()}
+            />
+          )}
           <RailIconButton
             icon={CloseIcon}
             aria-label="Cancel selection"
+            tone="secondary"
             coarsePointerTarget
             onClick={onCancel}
           />
@@ -173,7 +170,7 @@ export function SelectionToolbar<K extends string>({
         role="menu"
         aria-label="More selection actions"
       >
-        <ActionMenuItems<K>
+        <WorktreeActionMenuItems
           items={more}
           onSelect={(item): void => {
             if (item.role !== 'menuitemradio') setMoreOpen(false);
@@ -182,32 +179,5 @@ export function SelectionToolbar<K extends string>({
         />
       </Menu>
     </div>
-  );
-}
-
-const SIDEBAR_INLINE_ACTIONS: readonly SelectionToolbarInlineAction<WorktreeMenuItemKey>[] =
-  [
-    { key: 'bulk-pin', icon: PinIcon },
-    { key: 'bulk-archive', icon: ArchiveIcon },
-  ];
-
-export function SidebarSelectionToolbar({
-  count,
-  items,
-  onCancel,
-}: {
-  readonly count: number;
-  readonly items: readonly WorktreeMenuItem[];
-  readonly onCancel: () => void;
-}): JSX.Element {
-  return (
-    <SelectionToolbar<WorktreeMenuItemKey>
-      count={count}
-      items={items.map((item) =>
-        item.key === 'bulk-delete' ? { ...item, separatorBefore: true } : item,
-      )}
-      inline={SIDEBAR_INLINE_ACTIONS}
-      onCancel={onCancel}
-    />
   );
 }

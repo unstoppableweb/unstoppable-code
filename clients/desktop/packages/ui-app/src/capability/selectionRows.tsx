@@ -9,10 +9,21 @@ import type {
 } from '@canopy/ui-shared';
 import { Button } from '@canopy/ui-shared/components';
 
+/**
+ * The rows of a capability picker that both hosts render the same way: the
+ * selection keys a row stands for, the badge naming the default layer a chat
+ * inherits a row from, and the status and Remove action of a selected
+ * capability the chat can no longer use (REG-3042). The web cloud picker and
+ * the desktop plugin selector each build their own catalog rows and feed them
+ * through here, so a row reads the same on both.
+ */
+
+/** Selection key of a skill row: `sourceId/skillName`. */
 export function skillSelectionKey(sourceId: string, skillName: string): string {
   return `${sourceId}/${skillName}`;
 }
 
+/** Selection key of a plugin row: `marketplaceId/pluginName`. */
 export function pluginSelectionKey(
   marketplaceId: string,
   pluginName: string,
@@ -20,13 +31,16 @@ export function pluginSelectionKey(
   return `${marketplaceId}/${pluginName}`;
 }
 
+/** Selection key of an MCP server row: `serverId/configId`. */
 export function mcpSelectionKey(serverId: string, configId: string): string {
   return `${serverId}/${configId}`;
 }
 
+/** The badge on a row a chat inherits from a default layer. */
 export const INHERITED_DEFAULT_BADGE_LABELS = {
   project: 'Project default',
   global: 'Global default',
+  // The organization's shared set for the project (CAN-6237).
   organization: 'Organization default',
 } as const;
 
@@ -38,6 +52,12 @@ export const CAPABILITY_DESKTOP_ONLY_LABEL = 'Available on desktop only';
 export const CAPABILITY_TURNED_OFF_LABEL = 'Turned off';
 export const CAPABILITY_REMOVE_LABEL = 'Remove';
 
+/**
+ * The quiet status a selected capability's row carries for the reason the
+ * server recorded. Degraded capabilities still work, so they carry none;
+ * neither does a record whose reason or disposition this client does not
+ * know, which reads as degraded.
+ */
 export function capabilityUnavailableLabel(
   record: Pick<CapabilityUnavailable, 'reason' | 'disposition'>,
 ): string | undefined {
@@ -77,11 +97,14 @@ export function capabilityUnavailableLabel(
   }
 }
 
+/** What a selected capability's row selects. */
 export interface CapabilitySelectionRef {
   readonly kind: 'skill' | 'plugin' | 'mcp';
+  /** The kind's selection key, e.g. {@link skillSelectionKey}. */
   readonly key: string;
 }
 
+/** The row a record's direct ref selects; null for one reached via a plugin. */
 export function capabilityUnavailableSelection(
   record: CapabilityUnavailable,
 ): CapabilitySelectionRef | null {
@@ -100,6 +123,7 @@ export function capabilityUnavailableSelection(
   return { kind: 'mcp', key: mcpSelectionKey(ref.serverId, ref.configId) };
 }
 
+/** The selections the server says are gone for good, never to be saved back. */
 export function goneCapabilitySelections(
   unavailable: readonly CapabilityUnavailable[],
 ): CapabilitySelectionRef[] {
@@ -110,6 +134,7 @@ export function goneCapabilitySelections(
   });
 }
 
+/** What a host's picker row needs for the unavailable status to apply. */
 export interface UnavailableStatusRow {
   key: string;
   badges?: UnifiedTableBadge[];
@@ -117,6 +142,7 @@ export interface UnavailableStatusRow {
   toggleReason?: string;
 }
 
+/** The host-independent part of a row for a selection the catalog no longer lists. */
 export interface UnavailableSelectionRow {
   readonly kind: CapabilitySelectionRef['kind'];
   readonly key: string;
@@ -126,6 +152,7 @@ export interface UnavailableSelectionRow {
   readonly toggleReason: string;
 }
 
+/** What a selected capability is called when the server has no name for it. */
 const UNNAMED_KIND_LABEL: Record<CapabilityUnavailable['ref']['kind'], string> =
   {
     skill: 'Skill',
@@ -134,8 +161,11 @@ const UNNAMED_KIND_LABEL: Record<CapabilityUnavailable['ref']['kind'], string> =
   };
 
 export interface UnavailableRowsOptions<Row extends UnavailableStatusRow> {
+  /** The host's row key for a selection. */
   readonly rowKey: (selection: CapabilitySelectionRef) => string;
+  /** Whether the chat currently selects it. */
   readonly isSelected: (selection: CapabilitySelectionRef) => boolean;
+  /** The host's full row for a selected capability the catalog no longer lists. */
   readonly synthesize: (
     row: UnavailableSelectionRow,
     selection: CapabilitySelectionRef,
@@ -144,10 +174,19 @@ export interface UnavailableRowsOptions<Row extends UnavailableStatusRow> {
 
 export interface UnavailableRowsProjection<Row> {
   readonly rows: Row[];
+  /** Rows of selected capabilities the server recorded as unavailable. */
   readonly removableKeys: Set<string>;
+  /** Rows added for selections the catalog no longer lists. */
   readonly added: { rowKey: string; selection: CapabilitySelectionRef }[];
 }
 
+/**
+ * Badges each listed row of a capability the server recorded as unavailable
+ * with its status, adds a row for a selected one the catalog no longer lists
+ * (so the selected count and the rows always agree), and marks both
+ * removable. A row the server calls gone can be removed but never selected
+ * again. Rows are copied, never mutated.
+ */
 export function withUnavailableRows<Row extends UnavailableStatusRow>(
   rows: readonly Row[],
   unavailable: readonly CapabilityUnavailable[],
@@ -213,13 +252,12 @@ function unlistedRow(
   };
 }
 
+/** The trailing Remove action on a removable row's selected state. */
 export function UnavailableRemoveAction({
   name,
-  label = CAPABILITY_REMOVE_LABEL,
   onRemove,
 }: {
   readonly name: string;
-  readonly label?: string;
   readonly onRemove: () => void;
 }): JSX.Element {
   return (
@@ -229,13 +267,9 @@ export function UnavailableRemoveAction({
       size="compact"
       onClick={onRemove}
       data-testid="remote-control-plugins-remove-unavailable"
-      aria-label={
-        label === CAPABILITY_REMOVE_LABEL
-          ? `${label} ${name}`
-          : `${label}: ${name}`
-      }
+      aria-label={`${CAPABILITY_REMOVE_LABEL} ${name}`}
     >
-      {label}
+      {CAPABILITY_REMOVE_LABEL}
     </Button>
   );
 }

@@ -2,6 +2,11 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { seedWorktreeChat } from './seedWorktreeChat.mjs';
 
+/**
+ * Seed the exact crash-recovery shape produced when a provider emits a final
+ * assistant message but never emits its terminal turn event: the transcript
+ * has an open timer while canonical runtime is still streaming.
+ */
 export function seedOrphanedStreamingTurn(options) {
   const {
     userDataDir,

@@ -20,11 +20,13 @@ import {
 import { TextLink } from '../../primitives/TextLink';
 import { TranscriptEventRow } from './TranscriptEventRow';
 
+/** A Bot trigger event's message, as its Events tab row reads it. */
 export interface BotTriggerEventView extends BotTriggerMessage {
   readonly source: BotTriggerSource;
   readonly caughtUp: boolean;
 }
 
+/** Each source's name, as rows and title lines show it. */
 export const BOT_TRIGGER_SOURCE_NAMES: Readonly<
   Record<BotTriggerSource, string>
 > = {
@@ -34,6 +36,11 @@ export const BOT_TRIGGER_SOURCE_NAMES: Readonly<
   gmail: 'Gmail',
 };
 
+/**
+ * CAN-10217: the event a Bot trigger delivered, named by its watcher kind
+ * (only main sets one) and read from its message text; null for any other
+ * watcher message.
+ */
 export function botTriggerEventView(
   watcher: ChatWatcherFiredInfo | undefined,
   text: string | undefined,
@@ -45,6 +52,7 @@ export function botTriggerEventView(
     : { ...kind, ...parseBotTriggerMessageText(text ?? '') };
 }
 
+/** Each source's shared icon. */
 export const BOT_TRIGGER_SOURCE_ICONS = {
   linear: LinearIcon,
   github: GitHubIcon,
@@ -52,6 +60,10 @@ export const BOT_TRIGGER_SOURCE_ICONS = {
   gmail: MailIcon,
 } as const satisfies Readonly<Record<BotTriggerSource, typeof LinearIcon>>;
 
+/**
+ * One event in a Bot's Events tab: the source's icon, the event's title on
+ * one line, an Open link to it, and its body behind the row's disclosure.
+ */
 export function BotTriggerEventRow({
   event,
   detail,
@@ -74,6 +86,7 @@ export function BotTriggerEventRow({
   const Glyph = BOT_TRIGGER_SOURCE_ICONS[event.source];
   const open =
     event.url === null ? null : (
+      // The link comes from outside: kept out of replay and click capture.
       <span className={`contents ${AUTOCAPTURE_IGNORE_CLASS}`}>
         <TextLink
           href={event.url}
@@ -96,6 +109,7 @@ export function BotTriggerEventRow({
       label={
         <>
           <span className="sr-only">{source}: </span>
+          {/* The title comes from outside, as a chat title does: masked. */}
           <span className={REPLAY_MASK_CLASS} title={`${source}: ${title}`}>
             {title}
           </span>

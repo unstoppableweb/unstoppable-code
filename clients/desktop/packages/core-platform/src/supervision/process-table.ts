@@ -12,15 +12,17 @@ import type {
 const MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 const WINDOWS_TIMEOUT_MS = 15_000;
 const WINDOWS_CPU_UNITS_PER_SECOND = 10_000_000;
+// procfs reports CPU time in USER_HZ, which the kernel ABI fixes at 100.
 const LINUX_TICKS_PER_SECOND = 100;
 const LINUX_DEFAULT_PAGE_BYTES = 4096;
+// Bounds the file descriptors one read holds open across every /proc/PID.
 const LINUX_PROC_READ_CONCURRENCY = 16;
+// A process that exited between listing /proc and reading its stat file.
 const LINUX_EXITED_CODES: ReadonlySet<string> = new Set(['ENOENT', 'ESRCH']);
 const AT_PAGESZ = 6;
 const MAC_PS_ARGS = ['-axo', 'pid=,ppid=,pgid=,pcpu=,rss=,command='] as const;
 const WINDOWS_PROCESS_TABLE_SCRIPT = `
 $ErrorActionPreference = 'Stop'
-$env:PSModulePath = $PSHOME + '\\Modules'
 $processes = Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { [int]$_.ProcessId -ne $PID } | ForEach-Object {
   [pscustomobject]@{
     ProcessId = [int]$_.ProcessId
@@ -34,6 +36,7 @@ $processes = Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { [i
 @($processes) | ConvertTo-Json -Compress
 `;
 
+/** Host-only test seams; production composition uses the Node defaults. */
 export interface ProcessTableOperations {
   readonly run: (
     file: string,
@@ -87,16 +90,12 @@ interface CpuSample {
   readonly sampledAtMs: number;
 }
 
-interface LinuxCommand {
-  readonly identity: string;
-  readonly command: string;
-}
-
 function clampCpuPercent(percent: number): number {
   if (!Number.isFinite(percent) || percent <= 0) return 0;
   return Math.min(100, percent);
 }
 
+/** The executable's base name: never arguments, which may carry secrets. */
 export function processCommandName(command: string): string {
   const firstToken = command.trim().split(/\s+/)[0] ?? '';
   const basename =
@@ -117,6 +116,7 @@ function cpuShare(
   return clampCpuPercent((cpuSeconds / elapsedSeconds / cpuCount) * 100);
 }
 
+/** `ps -axo pid=,ppid=,pgid=,pcpu=,rss=,command=`; pcpu is one core's share. */
 export function parseMacProcessTable(output: string, cpuCount: number): Rows {
   const rows: Rows = new Map();
   for (const line of output.split('\n')) {
@@ -167,6 +167,7 @@ function stringField(value: unknown, field: string): string {
   return typeof raw === 'string' ? raw : '';
 }
 
+/** `Win32_Process` rows as JSON; CPU is the delta from the previous read. */
 export function parseWindowsProcessTable(
   output: string,
   previous: ReadonlyMap<number, CpuSample>,
@@ -195,6 +196,7 @@ export function parseWindowsProcessTable(
     rows.set(pid, {
       pid,
       ppid,
+      // Windows has no POSIX process groups; the process anchors its own.
       pgid: pid,
       cpuPercent: cpuShare(
         sample,
@@ -221,6 +223,7 @@ interface LinuxStat {
   readonly rssPages: number;
 }
 
+/** `/proc/PID/stat`: comm ends at the last ')'; field numbers are proc(5)'s. */
 export function parseLinuxStat(text: string): LinuxStat | null {
   const open = text.indexOf(' (');
   const close = text.lastIndexOf(')');
@@ -230,6 +233,7 @@ export function parseLinuxStat(text: string): LinuxStat | null {
     .slice(close + 2)
     .trim()
     .split(/\s+/);
+  // fields[0] is field 3 (state); field N is fields[N - 3].
   const ppid = Number(fields[1]);
   const pgid = Number(fields[2]);
   const utime = Number(fields[11]);
@@ -253,9 +257,11 @@ export function parseLinuxStat(text: string): LinuxStat | null {
   };
 }
 
+/** AT_PAGESZ from a 64-bit `/proc/self/auxv`, or null when absent. */
 export function auxvPageSize(auxv: Uint8Array): number | null {
   const view = new DataView(auxv.buffer, auxv.byteOffset, auxv.byteLength);
   for (let offset = 0; offset + 16 <= auxv.byteLength; offset += 16) {
+    // Little-endian 64-bit words; the values that matter fit in the low half.
     const typeHigh = view.getUint32(offset + 4, true);
     const type = view.getUint32(offset, true);
     if (typeHigh === 0 && type === 0) return null;
@@ -276,6 +282,7 @@ function exitedBeforeRead(error: unknown): boolean {
   );
 }
 
+/** Maps `items` in order with at most `limit` calls of `map` in flight. */
 async function mapBounded<T, R>(
   items: readonly T[],
   limit: number,
@@ -298,16 +305,16 @@ async function mapBounded<T, R>(
 }
 
 function failureReason(error: unknown): string {
-  if (!isRecord(error)) return 'process table read failed';
-  if (typeof error.code === 'string')
+  if (isRecord(error) && typeof error.code === 'string')
     return `process table read failed (${error.code})`;
-  if (error.killed === true)
-    return 'process table read failed (stopped at the time limit)';
-  if (typeof error.code === 'number')
-    return `process table read failed (exit code ${error.code})`;
   return 'process table read failed';
 }
 
+/**
+ * Reads the host process table for resource accounting: `ps` on macOS,
+ * procfs on Linux and `Win32_Process` through PowerShell on Windows. Each
+ * reader keeps the previous read's CPU times to measure CPU between reads.
+ */
 export function createProcessTableReader(
   os: PlatformOperatingSystem,
   operations: Partial<ProcessTableOperations> = {},
@@ -318,7 +325,6 @@ export function createProcessTableReader(
     return Number.isInteger(count) && count > 0 ? count : 1;
   };
   let previous: ReadonlyMap<number, CpuSample> = new Map();
-  let commands: ReadonlyMap<number, LinuxCommand> = new Map();
   let pageBytes: number | undefined;
 
   const darwin = async (): Promise<Rows> =>
@@ -351,28 +357,15 @@ export function createProcessTableReader(
     return rows;
   };
 
-  const linuxCommand = async (
-    stat: LinuxStat,
-    nextCommands: Map<number, LinuxCommand>,
-  ): Promise<string> => {
-    const identity = `${stat.startTicks} ${stat.comm}`;
-    const known = commands.get(stat.pid);
-    if (known?.identity === identity) {
-      nextCommands.set(stat.pid, known);
-      return known.command;
-    }
+  const linuxCommand = async (stat: LinuxStat): Promise<string> => {
     try {
       const cmdline = await ops.readText(`/proc/${stat.pid}/cmdline`);
       const argv0 = cmdline.split('\0')[0] ?? '';
-      const named = argv0.trim().length > 0;
-      const command = processCommandName(named ? argv0 : stat.comm);
-      const isKernelThread = cmdline.length === 0 && stat.rssPages === 0;
-      if (named || isKernelThread)
-        nextCommands.set(stat.pid, { identity, command });
-      return command;
+      if (argv0.trim()) return processCommandName(argv0);
     } catch {
-      return processCommandName(stat.comm);
+      // The process exited between reads; its stat name still applies.
     }
+    return processCommandName(stat.comm);
   };
 
   const linux = async (): Promise<Rows> => {
@@ -392,7 +385,6 @@ export function createProcessTableReader(
     const sampledAtMs = ops.now();
     const count = cpuCount();
     const samples = new Map<number, CpuSample>();
-    const nextCommands = new Map<number, LinuxCommand>();
     const entries = await mapBounded(
       pids,
       LINUX_PROC_READ_CONCURRENCY,
@@ -401,6 +393,7 @@ export function createProcessTableReader(
         try {
           stat = parseLinuxStat(await ops.readText(`/proc/${name}/stat`));
         } catch (error) {
+          // Any other failure, such as EMFILE, would silently undercount.
           if (exitedBeforeRead(error)) return null;
           throw error;
         }
@@ -422,12 +415,11 @@ export function createProcessTableReader(
             count,
           ),
           memoryRssBytes: stat.rssPages * pageSize,
-          command: await linuxCommand(stat, nextCommands),
+          command: await linuxCommand(stat),
         };
       },
     );
     previous = samples;
-    commands = nextCommands;
     const rows: Rows = new Map();
     for (const row of entries) if (row) rows.set(row.pid, row);
     if (rows.size === 0) throw new Error('procfs listed no processes');

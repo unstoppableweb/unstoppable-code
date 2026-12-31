@@ -6,6 +6,7 @@ import type { FeedbackReportTelemetry } from '@canopy/protocol/feedback-report';
 import { AppErrorDetails, Button } from '@canopy/ui-shared/components';
 import { ReportActionBoundary, useCanReportError } from './ReportThisAction';
 
+/** A failure chosen for reporting, kept by the host beyond its toast. */
 export interface ToastFailureReport {
   readonly error: AppError;
   readonly telemetry?: FeedbackReportTelemetry;
@@ -17,6 +18,11 @@ const keepFromCard = (
   event.stopPropagation();
 };
 
+/**
+ * A background failure's reference, for quoting to support. The person's own
+ * work (a failed script or command) has none. Selecting or copying it never
+ * activates the toast card around it.
+ */
 export function ToastFailureReference({
   error,
 }: {
@@ -41,9 +47,14 @@ export function ToastFailureReference({
 export interface ToastFailureReportButtonProps {
   readonly error: AppError;
   readonly telemetry?: FeedbackReportTelemetry;
+  /** Opens the report dialog the host mounts outside the toast. */
   readonly onReport: (report: ToastFailureReport) => void;
 }
 
+/**
+ * `Report this` on a background failure, in the toast's own action style. Only
+ * defects offer it, and only where the client can deliver the report.
+ */
 export function ToastFailureReportButton(
   props: ToastFailureReportButtonProps,
 ): JSX.Element {

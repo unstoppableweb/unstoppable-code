@@ -30,10 +30,12 @@ import {
 } from './bot-image-upload';
 
 export interface BotImageUploadProps {
+  /** A framed image the glyph rule accepts; the host applies it. */
   readonly onUse: (glyph: BotImageGlyph) => void;
   readonly disabled?: boolean;
 }
 
+/** The frame's CSS size; matches `size-56`. */
 const FRAME_PX = 224;
 const WHEEL_PX_PER_STOP = 50;
 const PINCH_PX_PER_STOP = 10;
@@ -43,6 +45,7 @@ interface Framing {
   readonly frame: Frame;
 }
 
+/** The first image file on a clipboard or drag, if any. */
 function firstFile(data: DataTransfer | null): File | null {
   if (!data) return null;
   const file = data.files.item(0);
@@ -53,6 +56,11 @@ function firstFile(data: DataTransfer | null): File | null {
   return null;
 }
 
+/**
+ * The picker's Upload tab (CAN-9945): drop, paste or browse an image, frame
+ * it in a square with a circle preview, then Use it. The file path lives in
+ * `bot-image-upload.ts`; this owns steps, input events and focus.
+ */
 export function BotImageUpload({
   onUse,
   disabled = false,
@@ -66,8 +74,11 @@ export function BotImageUpload({
   const [framing, setFraming] = useState<Framing | null>(null);
   const [error, setError] = useState<UploadRefusal | null>(null);
   const [dragging, setDragging] = useState(false);
+  // Only the latest read or encode applies (a newer file, Cancel and
+  // unmount all move it on); the bitmap on screen is closed exactly once.
   const attemptRef = useRef(0);
   const bitmapRef = useRef<ImageBitmap | null>(null);
+  // The attempt being encoded; a newer attempt makes Use available again.
   const encodingRef = useRef<number | null>(null);
   const focusNextRef = useRef<'frame' | 'browse' | null>(null);
   const wheelRef = useRef(0);
@@ -165,6 +176,7 @@ export function BotImageUpload({
     [updateFrame],
   );
   const zoomBy = (steps: number): void => zoomTo((stop) => stop + steps);
+  /** Pans by a share of the visible side (keys) or by screen pixels. */
   const panBy = (dx: number, dy: number, unit: 'side' | 'screen'): void =>
     updateFrame((frame, bitmap) => {
       const side = frameCrop(frame, bitmap.width, bitmap.height).side;
@@ -178,6 +190,7 @@ export function BotImageUpload({
       );
     });
 
+  // Paste is taken only while focus is inside this picker.
   useEffect(() => {
     const onPaste = (event: ClipboardEvent): void => {
       const root =
@@ -193,6 +206,7 @@ export function BotImageUpload({
     return (): void => document.removeEventListener('paste', onPaste);
   }, [disabled, takeFile]);
 
+  // React's wheel listener is passive; this one keeps the popover still.
   const framingOpen = framing !== null;
   useEffect(() => {
     const element = frameRef.current;
@@ -212,6 +226,8 @@ export function BotImageUpload({
     return (): void => element.removeEventListener('wheel', onWheel);
   }, [framingOpen, zoomTo]);
 
+  // Focus never falls to the page when a step's controls unmount: Escape
+  // there would close the host dialog with its edits unsaved.
   useEffect(() => {
     const target = focusNextRef.current;
     if (target === null) return;
@@ -221,6 +237,7 @@ export function BotImageUpload({
     });
   }, [framingOpen]);
 
+  // The preview: the crop, with everything outside the circle dimmed.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!framing || !canvas) return;
@@ -248,6 +265,7 @@ export function BotImageUpload({
     context.beginPath();
     context.rect(0, 0, size, size);
     context.arc(size / 2, size / 2, size / 2, 0, Math.PI * 2);
+    // The theme's scrim token, read from the canvas so it follows the theme.
     const scrim = getComputedStyle(canvas)
       .getPropertyValue('--overlay-scrim')
       .trim();
@@ -258,6 +276,7 @@ export function BotImageUpload({
   }, [framing]);
 
   const onFrameKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
+    // Leave shortcuts (app zoom, menus) to the app.
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     const step = event.shiftKey ? 0.25 : 0.05;
     const moves: Record<string, [number, number]> = {
@@ -273,6 +292,8 @@ export function BotImageUpload({
     else return;
     event.preventDefault();
   };
+  // Escape anywhere in the framing step (frame, zoom, buttons) cancels only
+  // the framing; the popover and dialog skip a handled key.
   const onFramingKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
     if (event.key !== 'Escape' || event.defaultPrevented) return;
     event.preventDefault();
@@ -287,6 +308,7 @@ export function BotImageUpload({
     const last = dragRef.current;
     if (!last) return;
     dragRef.current = { x: event.clientX, y: event.clientY };
+    // Dragging the picture right shows more of its left side.
     panBy(last.x - event.clientX, last.y - event.clientY, 'screen');
   };
   const endDrag = (): void => {
@@ -400,6 +422,7 @@ export function BotImageUpload({
             aria-hidden="true"
             onChange={(event): void => {
               const file = event.target.files?.item(0);
+              // Reset so choosing the same file again fires change.
               event.target.value = '';
               if (file) void takeFile(file);
             }}

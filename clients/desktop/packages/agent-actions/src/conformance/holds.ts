@@ -35,6 +35,7 @@ function createHold(): {
   return { hold: { started, finish }, pending: { begin, outcome } };
 }
 
+/** Runs a held write as the test finishes it. */
 async function runHeld<T>(
   pending: PendingHold | null,
   failure: string,
@@ -55,6 +56,12 @@ async function runHeld<T>(
   return result;
 }
 
+/**
+ * Conformance support for `control.holdNextChatStart` and
+ * `control.holdNextMessagePost`: wraps an environment port so the next
+ * `startChat` or `postMessage` waits until the test finishes it, and fails
+ * it when the test says so.
+ */
 export function createWriteHolds(): {
   holdNextChatStart: () => AgentConformanceWriteHold;
   holdNextMessagePost: () => AgentConformanceWriteHold;
@@ -74,6 +81,9 @@ export function createWriteHolds(): {
       return hold;
     },
     wrap: <H>(port: AgentEnvironmentPort<H>): AgentEnvironmentPort<H> => {
+      // Every member is delegated explicitly, so prototype methods of a
+      // class-based port keep their receiver, and a new port member is a type
+      // error here until it is delegated.
       const wrapped: {
         [K in keyof AgentEnvironmentPort<H>]-?: unknown;
       } & AgentEnvironmentPort<H> = {

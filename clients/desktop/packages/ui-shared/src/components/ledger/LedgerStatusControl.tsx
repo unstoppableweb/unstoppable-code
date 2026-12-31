@@ -8,7 +8,6 @@ import {
   LEDGER_OPEN_STATUS_OPTIONS,
   LEDGER_STATUS_LABELS,
 } from '../../lib/ledger-display';
-import { ledgerStatusBadgeTone } from '../../primitives/control-button-shared';
 import { Picker } from '../../primitives/Picker';
 import {
   PickerOption,
@@ -27,14 +26,26 @@ import { LedgerStatusGlyph } from './LedgerStatusPill';
 
 export interface LedgerStatusControlProps {
   status: LedgerStatus;
+  /** A change is being saved; the control waits for it. */
   saving?: boolean;
   onChange: (status: LedgerStatus) => void;
+  /**
+   * `capsule` beside an entry's details, `inline` in place of a row's status
+   * pill, or `field` inside a form, named by `labelId`.
+   */
   variant?: PickerTriggerVariant | 'inline';
+  /** In a form: the trigger's ID, which the visible label activates. */
   id?: string;
+  /** In a form: the visible label; the trigger reads as it, then the value. */
   labelId?: string;
   'data-testid'?: string;
 }
 
+/**
+ * An open entry's status, changeable in place, or a new entry's in its form.
+ * The statuses that close an entry are listed apart: once one is chosen, the
+ * entry's status and owner never change again.
+ */
 export function LedgerStatusControl({
   status,
   saving = false,
@@ -53,6 +64,8 @@ export function LedgerStatusControl({
     variant === 'field' && labelId !== undefined
       ? { 'aria-labelledby': `${labelId} ${valueId}` }
       : { 'aria-label': ariaLabel };
+  // While saving it stays focusable (aria-disabled, not disabled): focus
+  // returns here after a pick, and disabling it would drop focus.
   const onTriggerClick = (event: MouseEvent<HTMLButtonElement>): void => {
     event.stopPropagation();
     if (saving) return;
@@ -84,11 +97,13 @@ export function LedgerStatusControl({
         field
           ? 'relative min-w-0'
           : variant === 'inline'
-            ? 'relative flex shrink-0'
+            ? // A flex box, so the pill sets the height and no line box does.
+              'relative flex shrink-0'
             : 'relative shrink-0'
       }
     >
       {variant === 'inline' ? (
+        // The row's status pill, as the control that changes it.
         <ControlButton
           ref={triggerRef}
           type="button"
@@ -101,7 +116,7 @@ export function LedgerStatusControl({
           data-status={status}
           onClick={onTriggerClick}
           presentation="ledger-status-trigger"
-          appearance={{ tone: ledgerStatusBadgeTone(status) }}
+          appearance={{ status }}
         >
           <LedgerStatusGlyph status={status} />
           {LEDGER_STATUS_LABELS[status]}

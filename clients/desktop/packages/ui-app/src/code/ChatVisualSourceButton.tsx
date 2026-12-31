@@ -17,6 +17,7 @@ import { ChatVisualDialog } from './ChatVisualDialog';
 
 export interface ChatVisualSourceButtonProps {
   owner: ChatVisualOwner;
+  /** Placement within the host's layout. */
   className?: string;
 }
 

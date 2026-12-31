@@ -2,6 +2,7 @@ import { lstat, open, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 export interface GitHeadState {
+  /** True means this branch has no commit, not that the repository has none. */
   headUnborn?: boolean;
   symbolicHead?: string;
 }
@@ -14,9 +15,11 @@ function missing(error: unknown): boolean {
   );
 }
 
+/** A fixed-size read; oversized, inaccessible and non-file metadata is unknown. */
 async function metadata(file: string, limit = 4096): Promise<string | null> {
   let handle;
   try {
+    // Do not open a FIFO or device as Git metadata.
     if (!(await lstat(file)).isFile())
       throw new Error('Unsupported Git metadata');
     handle = await open(file, 'r');
@@ -64,6 +67,7 @@ function validRef(ref: string): boolean {
   );
 }
 
+/** Conservative subset: includes, complex syntax and alternate ref stores stay unknown. */
 function filesObjectIdLength(config: string): 40 | 64 | undefined {
   let section = '';
   let version: string | undefined;
@@ -153,6 +157,7 @@ async function readUnbornHead(
   )
     return {};
   const symbolicHead = symbolic[1];
+  // An existing ref (including a symbolic/dangling/malformed one) is never unborn.
   if ((await metadata(join(commonDir, symbolicHead))) !== null) return {};
   const packed = await metadata(join(commonDir, 'packed-refs'), 1024 * 1024);
   let canPeel = false;
@@ -179,6 +184,7 @@ async function readUnbornHead(
     canPeel = true;
   }
   signal?.throwIfAborted();
+  // Refuse certainty when HEAD or the ref store changed while reading.
   if (
     (await metadata(join(gitDir, 'HEAD'))) !== head ||
     (await metadata(join(commonDir, symbolicHead))) !== null ||
@@ -188,6 +194,12 @@ async function readUnbornHead(
   return { headUnborn: true, symbolicHead };
 }
 
+/**
+ * Shared worker-owned semantics for import, branch listing and failed adds.
+ * Import omits verifyCommit: existing refs then remain unknown rather than
+ * claiming that a referenced object exists. Git-backed callers verify a commit
+ * through their existing bundled runner before using the files-ref fallback.
+ */
 export async function readGitHeadState(
   repoPath: string,
   options: { verifyCommit?: () => Promise<unknown>; signal?: AbortSignal } = {},
@@ -199,6 +211,8 @@ export async function readGitHeadState(
         await options.verifyCommit();
         return { headUnborn: false };
       } catch (error) {
+        // rev-parse --verify --quiet exits 1 for unresolved HEAD. Every other
+        // failure, including missing Git and timeouts, remains unknown.
         if (
           typeof error !== 'object' ||
           error === null ||
@@ -216,6 +230,7 @@ export async function readGitHeadState(
 
 export interface WorktreeSourceFailure {
   failureReason: 'source-no-commits';
+  /** Host-local source identity; never part of a portable protocol result. */
   sourceRepoPath: string;
 }
 
@@ -230,6 +245,7 @@ export function worktreeSourceFailure(
     : undefined;
 }
 
+/** Only call from the failed worktree-add step, with its exact start point. */
 export async function classifyWorktreeAddFailure(
   error: unknown,
   repoPath: string,
@@ -258,10 +274,13 @@ export async function classifyWorktreeAddFailure(
     startPoint !== state.symbolicHead.slice('refs/heads/'.length)
   )
     return;
+  // Preserve the original error identity, stderr and stack for cleanup/details.
   try {
     Object.assign(error, {
       failureReason: 'source-no-commits',
       sourceRepoPath: repoPath,
     });
-  } catch {}
+  } catch {
+    // Diagnostics must never replace an immutable host error.
+  }
 }

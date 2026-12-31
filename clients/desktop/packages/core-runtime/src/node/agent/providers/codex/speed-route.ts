@@ -3,6 +3,7 @@ import type {
   CodexSpeedRouteDecision,
 } from '@canopy/protocol/canopy-core';
 
+/** Admission and the daemon selector must agree, including for a proxied mock. */
 export function codexSpeedRouteProfileFromObservation(
   facts: CodexSpeedRouteObservation,
 ): CodexSpeedRouteDecision['routeProfile'] {

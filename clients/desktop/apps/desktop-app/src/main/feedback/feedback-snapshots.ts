@@ -15,10 +15,7 @@ import {
   type FeedbackDiagnosticsSnapshot,
   type FeedbackDiagnosticsEntryContent,
 } from '@canopy/protocol/feedback-report';
-import type {
-  FeedbackDiagnosticsPrepareRequest,
-  FeedbackPrepareResponse,
-} from '@canopy/desktop-shared/types';
+import type { FeedbackDiagnosticsPrepareRequest } from '@canopy/desktop-shared/types';
 import {
   cleanupStaleTemporaryFeedbackBundles,
   prepareFeedbackBundle,
@@ -34,7 +31,6 @@ const PrepareSchema = z
   .object({
     context: FeedbackReportContextSchema,
     error: FeedbackReportErrorSchema.optional(),
-    includeCrashReport: z.boolean().optional(),
   })
   .strict();
 const ManifestSchema = z.object({
@@ -63,13 +59,8 @@ const snapshots = new Map<string, Snapshot>();
 let preparing = 0;
 
 function scopeKey(request: FeedbackDiagnosticsPrepareRequest): string {
-  const { includeCrashReport, ...scope } = PrepareSchema.parse(request);
   return createHash('sha256')
-    .update(
-      JSON.stringify(
-        includeCrashReport === true ? { ...scope, includeCrashReport } : scope,
-      ),
-    )
+    .update(JSON.stringify(PrepareSchema.parse(request)))
     .digest('hex');
 }
 
@@ -114,20 +105,6 @@ async function inventory(path: string): Promise<Entry[]> {
   } finally {
     zip.close();
   }
-}
-
-const CRASH_DUMPS_ENTRY_PREFIX = 'system-logs/crash-dumps/';
-
-export async function crashDumpNamesInFeedbackBundle(
-  path: string,
-): Promise<string[]> {
-  return (await inventory(path))
-    .map((entry) => entry.fileName)
-    .filter(
-      (name) =>
-        name.startsWith(CRASH_DUMPS_ENTRY_PREFIX) && name.endsWith('.dmp'),
-    )
-    .map((name) => name.slice(CRASH_DUMPS_ENTRY_PREFIX.length));
 }
 
 async function readEntry(
@@ -192,6 +169,7 @@ async function dispose(id: string, snapshot: Snapshot): Promise<void> {
   }
 }
 
+/** Process-local opaque tokens expire across restart; leftover archives use the existing stale sweep. */
 export async function prepareFeedbackDiagnostics(
   owner: string,
   input: FeedbackDiagnosticsPrepareRequest,
@@ -206,31 +184,30 @@ export async function prepareFeedbackDiagnostics(
   try {
     await cleanupStaleTemporaryFeedbackBundles().catch(() => undefined);
     const prepareRequest = buildFeedbackPrepareRequest(request);
-    const includeCrashReport = request.includeCrashReport === true;
-    const lastResort = (error: unknown): Promise<FeedbackPrepareResponse> => {
-      if (!(error instanceof FeedbackArchiveSizeLimitError)) throw error;
-      return prepareFeedbackBundle(prepareRequest, {
-        destination: 'temp',
-        allowEmptyDescription: true,
-        bounded: true,
-        crashDumpsTooLarge: includeCrashReport,
-        oversizedRetryContext: request.context,
-      });
-    };
     const bundle = await prepareFeedbackBundle(prepareRequest, {
       destination: 'temp',
       allowEmptyDescription: true,
       bounded: true,
-      includeCrashDumps: includeCrashReport,
     }).catch((error: unknown) => {
-      if (!includeCrashReport) return lastResort(error);
       if (!(error instanceof FeedbackArchiveSizeLimitError)) throw error;
+      // The collector removes failed output before rejecting. Retry before
+      // previewing anything; an inspected snapshot is never rebuilt at send.
       return prepareFeedbackBundle(prepareRequest, {
         destination: 'temp',
         allowEmptyDescription: true,
         bounded: true,
-        crashDumpsTooLarge: includeCrashReport,
-      }).catch(lastResort);
+        includeCrashDumps: false,
+      }).catch((retryError: unknown) => {
+        if (!(retryError instanceof FeedbackArchiveSizeLimitError))
+          throw retryError;
+        return prepareFeedbackBundle(prepareRequest, {
+          destination: 'temp',
+          allowEmptyDescription: true,
+          bounded: true,
+          includeCrashDumps: false,
+          oversizedRetryContext: request.context,
+        });
+      });
     });
     bundlePath = bundle.absolutePath;
     const entries = await inventory(bundlePath);
@@ -244,6 +221,7 @@ export async function prepareFeedbackDiagnostics(
       const reasons = Object.entries(summary.skippedFileReasons)
         .map(([reason, count]) => `${reason}: ${count}`)
         .join(', ');
+      // Names omitted from the manifest still appear in the ZIP inventory.
       skippedEntries.push({
         path: 'Inventory summary',
         reason: `List shortened: ${summary.includedFilesOmitted} included file names and ${summary.skippedFilesOmitted} skipped-path records omitted from the manifest lists. Full included file list is in the archive. Skip reason totals: ${reasons || 'none'}.`,
@@ -288,6 +266,7 @@ export async function prepareFeedbackDiagnostics(
   }
 }
 
+/** Leases pin an immutable archive through concurrent save/upload/release. */
 export async function withFeedbackDiagnostics<T>(
   owner: string,
   id: string,
@@ -354,6 +333,7 @@ export async function saveFeedbackDiagnostics(
   id: string,
 ): Promise<void> {
   await withFeedbackDiagnostics(owner, id, async (path) => {
+    // Destination is host-owned Downloads; callers supply no filesystem path.
     const destination = join(
       app.getPath('downloads'),
       `diagnostics-${id}-${randomUUID()}.zip`,
@@ -374,6 +354,7 @@ export async function releaseFeedbackDiagnostics(
   await dispose(id, snapshot);
 }
 
+/** Identity changes revoke tokens even if the same account later signs back in. */
 export async function revokeFeedbackDiagnostics(): Promise<void> {
   await Promise.all(
     Array.from(snapshots, async ([id, snapshot]) => {

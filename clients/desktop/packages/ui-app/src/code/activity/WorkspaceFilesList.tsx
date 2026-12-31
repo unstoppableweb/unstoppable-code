@@ -25,19 +25,28 @@ import {
   TrashIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 
+/** One shared workspace file, as the list shows it. */
 export interface WorkspaceFilesListRow {
   readonly id: string;
   readonly name: string;
+  /** The line under the name. */
   readonly meta: string;
+  /** The file's size alone (`2.1 MB`), the Activity card's fact. */
   readonly size?: string;
+  /** Its saved copy is gone; the row says so. */
   readonly unavailable?: boolean;
 }
 
+/**
+ * The actions a host offers on each row. A row shows only the actions its
+ * host passes, so a host that can only list files shows plain rows.
+ */
 export interface WorkspaceFilesListActions {
   readonly onOpen?: (id: string) => void;
   readonly onMention?: (id: string) => void;
   readonly onDownload?: (id: string) => void;
   readonly onReplace?: (id: string) => void;
+  /** Resolves true once the file is removed, which closes the confirmation. */
   readonly onRemove?: (id: string) => Promise<boolean>;
 }
 
@@ -45,15 +54,23 @@ export interface WorkspaceFilesListProps extends WorkspaceFilesListActions {
   readonly phase: 'loading' | 'ready' | 'error';
   readonly rows: readonly WorkspaceFilesListRow[];
   readonly onRetry: () => void;
+  /** The empty state's second line: how files get here on this host. */
   readonly emptySubtitle: string;
+  /** Replaces the empty state, such as while shared files are recovered. */
   readonly notice?: ReactNode;
+  /** An action's failure, shown above the list. */
   readonly error?: string | null;
+  /** An action is running: row actions that change files are disabled. */
   readonly busy?: boolean;
+  /** Said while `busy`. */
   readonly busyLabel?: string;
+  /** Host-only controls right after the description, such as a file input. */
   readonly children?: ReactNode;
+  /** Host-only controls after the action error, such as an upload retry. */
   readonly afterError?: ReactNode;
 }
 
+/** A file's row: its icon, name and meta line, with the host's actions. */
 function WorkspaceFileRow({
   name,
   meta,
@@ -77,12 +94,17 @@ function WorkspaceFileRow({
   );
 }
 
+/** Plain file names and version lines, like the rows they stand in for. */
 const SAMPLE_FILES = [
   ['release-notes.md', 'v1 · Added to workspace'],
   ['checkout-flow.png', 'v2 · From an earlier chat'],
   ['budget.csv', 'v1 · Added to workspace'],
 ] as const;
 
+/**
+ * The file list while it loads: the rows themselves, rendered from plain
+ * samples inside the measured `Skeleton`, so the files replace it in place.
+ */
 function WorkspaceFilesSkeleton(): JSX.Element {
   return (
     <Skeleton
@@ -101,6 +123,10 @@ function WorkspaceFilesSkeleton(): JSX.Element {
   );
 }
 
+/**
+ * A cloud project's shared workspace files (CAN-6568), on the web and on
+ * desktop. The host reads and changes the files; this renders them.
+ */
 export function WorkspaceFilesList({
   phase,
   rows,
@@ -292,6 +318,12 @@ export function WorkspaceFilesList({
   );
 }
 
+/**
+ * The list inside the Activity card: one plain row per file (its type icon,
+ * name and size, or `Unavailable`), Show more past five. A click opens the
+ * file where the host can; Mention, Download, Replace and Remove are on the
+ * row's right-click menu, and Remove asks on the row before it runs.
+ */
 function WorkspaceFilesCardRows({
   phase,
   rows,

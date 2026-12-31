@@ -18,19 +18,27 @@ import {
 } from './owned-paths';
 import { assertRelocationWorkingRoot } from './working-root';
 
+/** B's transaction supplies stopped-host proof, journal durability and W5 ownership. */
 export interface RelocationRepairContext {
   readonly onProgress?: (detail: string) => void;
   readonly transition: RelocationTransition;
+  /** Private sibling of the final root; all injected owners write here with final-path content. */
   readonly workingRoot: string;
   readonly gitPlan: RelocationGitPlan;
   readonly replaceBacklink?: Parameters<typeof repairRelocationGit>[3];
+  /** Frozen owner paths; whole-root copies additionally inspect all carried link objects. */
   readonly ownedPaths: readonly string[];
+  /** Offline whole-root copies carry payload links and project source-root absolute targets. */
   readonly carryPayloadLinks?: boolean;
+  /** Verifies the frozen ownership inventory and external-effect recovery plan. */
   admit(): Promise<void>;
+  /** Persist and compare the exact mapping; may not accept another installation's mapping. */
   recordAuthority(transition: RelocationTransition): Promise<void>;
+  /** One owner-authorized W5 decision using repairRelocatedWorkspace; no direct JSON writes. */
   repairMetadata(): Promise<void>;
 }
 
+/** Inactive injectable step: never imported by ordinary startup or root routing. */
 export function createRelocationRepairStep(): (
   context: RelocationRepairContext,
 ) => Promise<void> {

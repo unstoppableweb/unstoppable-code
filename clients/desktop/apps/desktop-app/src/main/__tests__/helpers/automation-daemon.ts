@@ -4,10 +4,7 @@ import {
   createCanopyDispatcher,
   type CanopyDispatcher,
 } from '@canopy/core-runtime';
-import {
-  AutomationStore,
-  createAutomationStoreModule,
-} from '@canopy/core-runtime/node/automation/module';
+import { createAutomationStoreModule } from '@canopy/core-runtime/node/automation/module';
 import { createCoreAutomationRunListHandlers } from '@canopy/core-runtime/node/automation/run-list';
 import {
   notLiveEnd,
@@ -17,7 +14,6 @@ import {
   AUTOMATION_MANAGE_GRANT,
   AUTOMATION_STORE_GRANT,
   AUTOMATION_GRANTS,
-  AutomationManageChangeSchema,
   AutomationManageResultSchema,
   WorkerPipelineOwnerRequestSchema,
   WorkerPipelineOwnerResultSchema,
@@ -46,11 +42,11 @@ import {
   readAutomationManageList,
   readAutomationManageMove,
   readAutomationManageMutation,
-  sendAutomationManageUpdate,
   toAutomationManageCreateRequest,
   withAutomationManageTicket,
 } from '../../automations/automation-manage-route-core';
 
+// The in-process dispatcher always reaches the store; nothing throws this.
 export class AutomationStoreNotSent extends CanopyOperationError {}
 
 const caller: CanopyCallerDescriptor = {
@@ -60,10 +56,16 @@ const caller: CanopyCallerDescriptor = {
   interfaceKind: 'desktop',
   grants: [AUTOMATION_STORE_GRANT, AUTOMATION_GRANTS.read],
 };
+/**
+ * CAN-8505: the store calls still running, shared by every module registry
+ * in the test file, so a teardown can wait for the archive writes under its
+ * data directory before removing it.
+ */
 export const AUTOMATION_DAEMON_CALLS = Symbol.for(
   'canopy.test.automation-daemon.calls',
 );
 interface AutomationDaemonCalls {
+  /** Each store call still running, with the operation it sent. */
   running: Map<Promise<unknown>, string>;
   started: number;
 }
@@ -105,6 +107,11 @@ const manageCaller: CanopyCallerDescriptor = {
   grants: [AUTOMATION_MANAGE_GRANT],
 };
 
+/**
+ * CAN-9910 (W611): the owner main serves for the Automations page. The
+ * daemon's own handlers raise it here, through the owner request and result
+ * schemas the stream carries, as core-daemon's owner channel would.
+ */
 let manageOwner: Parameters<typeof Store.serveAutomationManage>[0] = null;
 export const serveAutomationManage: typeof Store.serveAutomationManage = (
   owner,
@@ -117,8 +124,11 @@ function dispatcher(): CanopyDispatcher {
   const root = getDataDir();
   let d = dispatchers.get(root);
   if (!d) {
+    // The daemon composes the store and the run history read as two modules.
     const module = createAutomationStoreModule(
-      new AutomationStore(root, flushDirectory, process.platform === 'win32'),
+      root,
+      flushDirectory,
+      process.platform === 'win32',
       undefined,
       {
         async raise(request) {
@@ -249,11 +259,17 @@ export const automationArchive: typeof Store.automationArchive = {
     find(activityId, 'pipeline', id),
 };
 
+/**
+ * Stands in for core-daemon's clock (CAN-9910 A1): when a desktop attaches,
+ * the clock asks it for one due pass over its schedules; main's pass decides
+ * what is due. Tests drive later passes themselves.
+ */
 let servedPasses = 0;
 let servedPass: Parameters<typeof Store.serveAutomationDuePasses>[0] = null;
 export const serveAutomationDuePasses: typeof Store.serveAutomationDuePasses = (
   pass,
 ) => {
+  // A stop (null) ends the ask of the registration before it.
   const served = (servedPasses += 1);
   servedPass = pass;
   if (!pass) return;
@@ -273,7 +289,13 @@ export const serveAutomationDuePasses: typeof Store.serveAutomationDuePasses = (
     .catch(() => undefined);
 };
 
+/**
+ * CAN-9910 A2-core: one pass of core-daemon's live-run check, as its clock
+ * runs it (packages/core-runtime/src/node/automation/scheduler.ts): main
+ * names the runs it holds, and each other run still running ends.
+ */
 export async function endRunsNotLive(
+  /** Main's live runs when no scheduler serves the pass (not started). */
   liveOf?: () => readonly string[],
   now = Date.now(),
 ): Promise<string[]> {
@@ -311,6 +333,7 @@ async function manage(
   return AutomationManageResultSchema.parse(result).response;
 }
 
+/** The Automations page's route, served in process by the daemon's handlers. */
 export const automationManageDaemon: typeof Manage.automationManageDaemon = {
   async list(request) {
     return readAutomationManageList(
@@ -335,25 +358,6 @@ export const automationManageDaemon: typeof Manage.automationManageDaemon = {
           automationManageDeleteParams(request, callerTicket),
         ),
       ),
-    );
-  },
-  setEnabled(request, caller) {
-    return withAutomationManageTicket(
-      'setEnabled',
-      caller,
-      async (callerTicket) =>
-        readAutomationManageMutation(
-          await manage('core.automation.manage.setEnabled', {
-            id: request.id,
-            enabled: request.enabled,
-            callerTicket,
-          }),
-        ),
-    );
-  },
-  update(request, caller) {
-    return sendAutomationManageUpdate(request, caller, (params) =>
-      manage('core.automation.manage.update', params),
     );
   },
   async runNow(request) {
@@ -404,28 +408,5 @@ export const automationManageDaemon: typeof Manage.automationManageDaemon = {
     );
   },
 };
-export const watchAutomationManageChanges: typeof Manage.watchAutomationManageChanges =
-  (onRevision) => {
-    let stopped = false;
-    let close: (() => void) | null = null;
-    void dispatcher()
-      .openStream(
-        'core.automation.manage.changes',
-        { cursor: null },
-        { caller: manageCaller },
-      )
-      .then((handle) => {
-        if (stopped) return handle.close();
-        close = (): void => handle.close();
-        handle.onFrame((frame) => {
-          if (frame.kind === 'item')
-            onRevision(AutomationManageChangeSchema.parse(frame.item).revision);
-        });
-      });
-    return () => {
-      stopped = true;
-      close?.();
-    };
-  };
 export const DAEMON_AUTOMATION_MANAGE_PLATFORMS: typeof Manage.DAEMON_AUTOMATION_MANAGE_PLATFORMS =
   { darwin: true, linux: true, win32: true };

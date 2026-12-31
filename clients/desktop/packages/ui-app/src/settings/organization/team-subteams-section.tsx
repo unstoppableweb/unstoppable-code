@@ -35,8 +35,10 @@ import {
 import { SETTINGS_GROUP_CLASS } from '@canopy/ui-shared/components/settings/SettingsCard';
 import type { SettingsFailure } from '../errors';
 
+/** Failures of creating or renaming a team that have their own copy. */
 const TEAM_NAME_KNOWN_ERRORS: readonly KnownSettingsError[] = [
   {
+    // Team names are unique within an organization.
     status: 409,
     copy: 'A team with that name already exists. Choose another name.',
   },
@@ -47,10 +49,19 @@ const TEAMS_ERROR_SCOPE = 'settings.organization.teams';
 interface TeamSubTeamsSectionProps {
   detail: OrganizationDetail;
   onDetailChange: (detail: OrganizationDetail) => void;
+  /**
+   * Whether the new-team form is open. The page shell owns this because its
+   * "New team" action sits in the page header.
+   */
   creating: boolean;
   onCreatingChange: (creating: boolean) => void;
 }
 
+/**
+ * Sub-teams list with member counts. Owners/admins can create, rename, delete,
+ * and edit membership (a multi-select of org members, enforcing the
+ * subset-of-org-membership invariant server-side).
+ */
 export function TeamSubTeamsSection({
   detail,
   onDetailChange,
@@ -66,12 +77,15 @@ export function TeamSubTeamsSection({
     useState<OrganizationSubTeam | null>(null);
   const [renaming, setRenaming] = useState<OrganizationSubTeam | null>(null);
   const [busyTeamId, setBusyTeamId] = useState<string | null>(null);
+  // Deleting a team cannot be undone, so the menu item asks first.
   const [confirmingDelete, setConfirmingDelete] =
     useState<OrganizationSubTeam | null>(null);
 
   const manage = canManageSubTeams(detail.viewerRole);
   const manageStructure = manage;
 
+  // The form opens from the page header; closing it clears what it held so
+  // the next open starts empty.
   const closeCreateForm = (): void => {
     setNewName('');
     setError(null);
@@ -118,11 +132,14 @@ export function TeamSubTeamsSection({
       );
     } finally {
       setBusyTeamId(null);
+      // Closes on failure too, so the error shows on the page.
       setConfirmingDelete(null);
     }
   };
 
   return (
+    // The panel is the list itself: the page header above carries the title
+    // and New team.
     <section
       className="flex flex-col gap-4"
       data-testid="team-subteams-section"
@@ -181,6 +198,9 @@ export function TeamSubTeamsSection({
                 actions={
                   manage ? (
                     <div className="flex items-center gap-2">
+                      {/* Editing who is in the team is the row's main action,
+                            so it stays on the row; the rarer Rename and Delete
+                            sit behind ⋯. */}
                       <Button
                         variant="ghost"
                         size="compact"
@@ -189,6 +209,9 @@ export function TeamSubTeamsSection({
                       >
                         Edit members
                       </Button>
+                      {/* Rename and delete are gated server-side; membership
+                            editing above is not, because removal is a deliberate
+                            wind-down exemption. */}
                       {manageStructure && (
                         <DetailMoreMenu
                           name={team.name}
@@ -430,6 +453,7 @@ function SubTeamMembershipDialog({
           error={error?.copy}
           details={error?.details}
         />
+        {/* The whole list scrolls in its capped box. */}
         <ChoiceList aria-label="Members" height="bounded">
           {detail.members.map((member) => (
             <ChoiceField

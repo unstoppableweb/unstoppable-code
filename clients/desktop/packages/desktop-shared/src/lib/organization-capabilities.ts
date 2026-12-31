@@ -1,3 +1,21 @@
+// ---------------------------------------------------------------------------
+// An organization's shared skills and plugins on this desktop (CAN-6236,
+// CAN-6237, CAN-6240).
+//
+// Desktop main reads a workspace's shared set from the web core
+// (`core.catalog.projectSetup.get`, or `.organizationDefaults.get` for an
+// organization workspace with no project id), installs each item locally,
+// and records what it installed here. These pure helpers turn that record
+// into the organization layer a chat inherits, and decide which
+// organization-owned refs a chat may still use. Framework-free, so main and
+// the renderer agree.
+//
+// A project's shared connections (CAN-6246) ride the same layer as
+// connector refs owned by the organization. Nothing is installed for them:
+// the desktop's copy is for display and selection only, and the hosted
+// proxy decides every call (CAN-6243).
+// ---------------------------------------------------------------------------
+
 import { z } from 'zod';
 import { CAPABILITY_SETUP_SUGGESTED_BOT_LIMIT } from '@canopy/protocol/canopy-core';
 import {
@@ -7,6 +25,7 @@ import {
 } from '@canopy/protocol/plugins';
 import type { ChatTabPluginSelections } from '../types';
 
+/** Organization skill copies live in a source of their own, never `custom:app`. */
 export const ORGANIZATION_SKILL_SOURCE_PREFIX = 'org:';
 
 export function organizationSkillSourceId(organizationId: string): string {
@@ -17,6 +36,7 @@ export function isOrganizationSkillSourceId(sourceId: string): boolean {
   return sourceId.startsWith(ORGANIZATION_SKILL_SOURCE_PREFIX);
 }
 
+/** The organization whose skill source this is; undefined for any other source. */
 export function organizationIdOfSkillSource(
   sourceId: string,
 ): string | undefined {
@@ -27,13 +47,19 @@ export function organizationIdOfSkillSource(
   return organizationId.trim().length > 0 ? organizationId : undefined;
 }
 
+/**
+ * A readable name for an organization skill copy, whose directory name is
+ * the item's name as a slug plus a short id suffix (`code-review-1a2b3c4d`).
+ */
 export function organizationSkillDisplayName(skillName: string): string {
   const dash = skillName.lastIndexOf('-');
   return dash > 0 ? skillName.slice(0, dash) : skillName;
 }
 
+/** Which shared set a workspace reads. */
 export interface OrganizationCapabilityScope {
   readonly organizationId: string;
+  /** The organization project; null for an organization workspace without one. */
   readonly projectId: string | null;
 }
 
@@ -45,26 +71,41 @@ export function organizationCapabilityScopeKey(
     : `project:${scope.organizationId}:${scope.projectId}`;
 }
 
+/** One item of the shared set as installed here. */
 export type InstalledOrganizationItem =
   | {
+      /** `capabilitySetupItemKey` of the hosted item. */
       readonly key: string;
       readonly name: string;
       readonly source: 'organization' | 'project';
       readonly status: 'installed';
       readonly skillRef?: { sourceId: string; skillName: string };
       readonly pluginRef?: { marketplaceId: string; pluginName: string };
+      /**
+       * The local Agent copy (CAN-6237, phase 10a). `createdByOrganization`
+       * is true only when the organization layer made the copy: a copy the
+       * person had already imported is reused, never deleted.
+       */
       readonly agentRef?: { agentId: string; createdByOrganization: boolean };
+      /**
+       * An organization pipeline (CAN-6237, phase 10b): nothing is copied;
+       * the shared pipelines source lists and reads it by its hosted id.
+       */
       readonly pipelineRef?: { remoteId: string };
+      /** The installed skill's content hash, so an unchanged one is not rewritten. */
       readonly contentHash?: string;
     }
   | {
       readonly key: string;
       readonly name: string;
       readonly source: 'organization' | 'project';
+      /** Could not be installed here (yet); never loaded. */
       readonly status: 'failed' | 'unsupported';
     };
 
+/** One shared connection of a project, as this desktop last read it. */
 export interface OrganizationSharedConnection {
+  /** `capabilitySetupItemKey`-style key: `connector:<connection id>`. */
   readonly key: string;
   readonly connectionId: string;
   readonly name: string;
@@ -77,15 +118,31 @@ export interface OrganizationSharedConnection {
 
 export interface OrganizationCapabilitySnapshot {
   readonly scope: OrganizationCapabilityScope;
+  /** The signed-in account that read it; never served to another. */
   readonly accountId: string;
+  /** The project setup's revision; null for organization defaults only. */
   readonly setupRevision: number | null;
   readonly defaultsRevision: number;
+  /** Epoch milliseconds of the read this snapshot came from. */
   readonly fetchedAt: number;
   readonly items: readonly InstalledOrganizationItem[];
+  /**
+   * The organization's default pipelines the project switched off (phase
+   * 10b): left out of the project's workflow library and refused there.
+   * Absent when there are none.
+   */
   readonly switchedOffPipelines?: readonly string[];
+  /**
+   * The project's shared connections (CAN-6246). Absent when there are none,
+   * and for an organization workspace with no project, where none apply.
+   */
   readonly connections?: readonly OrganizationSharedConnection[];
 }
 
+/**
+ * The organization layer a chat in the snapshot's workspace inherits: every
+ * installed item as a selection ref owned by the organization.
+ */
 export function organizationLayerSelections(
   snapshot: OrganizationCapabilitySnapshot,
 ): ChatTabPluginSelections {
@@ -108,6 +165,7 @@ export function organizationLayerSelections(
   return { collectionIds: [], skillRefs, pluginRefs, mcpServerRefs };
 }
 
+/** The key of a connector ref without its owner. */
 export const organizationConnectorRefKey = (ref: {
   serverId: string;
   configId: string;
@@ -120,11 +178,19 @@ const pluginKey = (ref: {
   pluginName: string;
 }): string => JSON.stringify([ref.marketplaceId, ref.pluginName]);
 
+/** A workspace's organization layer, with the organization it belongs to. */
 export interface AllowedOrganizationItems {
   readonly organizationId: string;
   readonly selections: ChatTabPluginSelections;
 }
 
+/**
+ * `selections` without the organization refs this workspace no longer allows
+ * (CAN-6240): an organization-owned ref, or any ref to an organization skill
+ * copy, stays only while `allowed` (the workspace's organization layer) holds
+ * it, so a pick does not outlive a removal or a move to another project.
+ * Personal refs always stay. `dropped` lists what was taken out.
+ */
 export function withOnlyAllowedOrganizationRefs(
   selections: ChatTabPluginSelections,
   allowed: AllowedOrganizationItems | undefined,
@@ -154,6 +220,8 @@ export function withOnlyAllowedOrganizationRefs(
     ref.owner === undefined
       ? true
       : ownedByAllowed(ref.owner) && allowedPlugins.has(pluginKey(ref));
+  // A shared connection stays only while the workspace's project shares it
+  // (CAN-6246); the proxy refuses it otherwise anyway (CAN-6243).
   const keepConnector = (
     ref: NonNullable<ChatTabPluginSelections['mcpServerRefs']>[number],
   ): boolean =>
@@ -182,6 +250,7 @@ export function withOnlyAllowedOrganizationRefs(
   };
 }
 
+/** One shared item a chat in the workspace inherits, as the pickers name it. */
 export interface OrganizationLayerItem {
   readonly name: string;
   readonly source: 'organization' | 'project';
@@ -197,6 +266,7 @@ export interface OrganizationLayerItem {
         readonly pluginName: string;
       }
     | {
+        /** A shared connection of the project (CAN-6246). */
         readonly kind: 'connector';
         readonly serverId: string;
         readonly configId: string;
@@ -210,12 +280,15 @@ export interface OrganizationLayerItem {
       };
 }
 
+/** A workspace's organization layer as the renderer reads it (CAN-6237). */
 export interface OrganizationLayerView {
   readonly organizationId: string;
+  /** Every installed item as a ref owned by the organization. */
   readonly layer: ChatTabPluginSelections;
   readonly items: readonly OrganizationLayerItem[];
 }
 
+/** The installed items of a snapshot, with their names. */
 export function organizationLayerItems(
   snapshot: OrganizationCapabilitySnapshot,
 ): OrganizationLayerItem[] {
@@ -251,6 +324,7 @@ export function organizationLayerItems(
   return items;
 }
 
+/** What a chat in the view's workspace may use of the organization's items. */
 export function allowedOrganizationItemsOf(
   view: OrganizationLayerView,
 ): AllowedOrganizationItems {
@@ -318,6 +392,7 @@ const OrganizationLayerViewSchema = z.object({
   ),
 });
 
+/** A view read over IPC; null for none or a malformed one. */
 export function parseOrganizationLayerView(
   value: unknown,
 ): OrganizationLayerView | null {
@@ -325,6 +400,15 @@ export function parseOrganizationLayerView(
   return parsed.success ? parsed.data : null;
 }
 
+/**
+ * `chosen` with each ref's owner put back. A picker keys its rows by an
+ * item's identity, so a save rebuilds refs without their owner (CAN-6235).
+ * A checked item keeps every ref it had in `previous` (what the picker
+ * showed): the person's own pick and the organization's, when both were
+ * there. An item new to the set takes the organization's owner when it is in
+ * the organization's layer, and an organization skill copy always names its
+ * organization. Anything else is the person's own.
+ */
 export function withSelectionOwnersRestored(
   chosen: ChatTabPluginSelections,
   context: {
@@ -408,19 +492,34 @@ export function withSelectionOwnersRestored(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Bots the member's organization suggests (CAN-9817). A suggestion installs
+// nothing: desktop main keeps the list for the Bots list to show with a
+// Turn on button (CAN-9818). It travels apart from the organization layer, so
+// a reader from before suggestions never sees a `bot` kind among its items.
+// ---------------------------------------------------------------------------
+
+/** One Bot the organization suggests to every member. */
 export interface OrganizationSuggestedBot {
+  /** The shared Bot's id on the server. */
   readonly botId: string;
   readonly name: string;
   readonly description: string | null;
+  /** The shared Bot's version: its content hash. */
   readonly contentHash: string;
 }
 
+/** The suggested Bots of the signed-in member's selected organization. */
 export interface OrganizationSuggestedBotsView {
+  /** The signed-in account the list was read for; null when signed out. */
   readonly accountId: string | null;
+  /** Null when no organization is selected. */
   readonly organizationId: string | null;
   readonly organizationName: string | null;
+  /** The organization defaults revision the list was read at; 0 for none. */
   readonly revision: number;
   readonly bots: readonly OrganizationSuggestedBot[];
+  /** The listed Bots this member hid for themself (CAN-9818). */
   readonly hiddenBotIds: readonly string[];
 }
 
@@ -433,7 +532,12 @@ export const NO_ORGANIZATION_SUGGESTED_BOTS: OrganizationSuggestedBotsView = {
   hiddenBotIds: [],
 };
 
+/**
+ * What the Bots list shows (CAN-9818): the member's view, its `bots` already
+ * narrowed by `memberSuggestedBots`, numbered so a reader keeps the newest.
+ */
 export interface MemberSuggestedBotsView extends OrganizationSuggestedBotsView {
+  /** Increases with every view desktop main computes; keep the highest. */
   readonly sequence: number;
 }
 
@@ -444,6 +548,11 @@ const SuggestedBotEntrySchema = z.object({
   contentHash: z.string().min(1).max(64),
 });
 
+/**
+ * The suggested Bots in an `organizationDefaults.get` block, each kept or
+ * dropped on its own: an entry of a kind this build does not know, or a
+ * malformed one, is left out and never fails the others.
+ */
 export function parseOrganizationSuggestedBots(
   items: unknown,
 ): OrganizationSuggestedBot[] {
@@ -466,6 +575,11 @@ export function parseOrganizationSuggestedBots(
 
 const SuggestedBotIdSchema = z.string().uuid();
 
+/**
+ * The member's hidden suggestion ids in an `organizationDefaults.get` block:
+ * an allow-list of Bot ids, lowercased, without repeats, at most one per
+ * suggestion the server can list. Anything else is left out.
+ */
 export function parseHiddenSuggestedBotIds(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const ids = new Set<string>();
@@ -477,6 +591,14 @@ export function parseHiddenSuggestedBotIds(value: unknown): string[] {
   return [...ids];
 }
 
+/**
+ * Rule V (CAN-9818), the one place it is decided: a member sees a suggested
+ * Bot only when it is not among the member's hides and no Bot on this
+ * computer, live or archived, was added from the same cloud Bot (`added`,
+ * lowercased cloud ids, as the Add dialog counts copies). When those copies
+ * could not be read (`added` null) nothing is shown: a missing row is safe, a
+ * duplicate is not.
+ */
 export function memberSuggestedBots(
   view: OrganizationSuggestedBotsView,
   added: ReadonlySet<string> | null,

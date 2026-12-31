@@ -1,3 +1,8 @@
+/**
+ * Portable branch-list helpers shared by the desktop and Portal base pickers.
+ * Entries use short names ("feature/foo", never "origin/feature/foo"); a
+ * remote base is qualified only when it is selected.
+ */
 export interface BranchListEntry {
   name: string;
   isRemote: boolean;
@@ -9,6 +14,12 @@ export interface BranchListEntry {
 
 export type BranchOption = BranchListEntry;
 
+/**
+ * Collapse local/remote duplicates: when a branch has both a local and remote
+ * ref, keep only the local entry so the user sees a single option.
+ *
+ * Returns both local-only and remote-only branches.
+ */
 export function collapseBranchDuplicates(
   branches: readonly BranchListEntry[],
 ): BranchOption[] {
@@ -98,6 +109,9 @@ export function getBranchProvenanceBadge(
   return null;
 }
 
+/**
+ * Filter branches by a search string (case-insensitive substring match).
+ */
 export function filterBranchesBySearch(
   branches: BranchOption[],
   search: string,

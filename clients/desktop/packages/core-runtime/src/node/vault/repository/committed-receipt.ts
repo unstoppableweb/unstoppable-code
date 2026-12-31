@@ -4,6 +4,7 @@ import type { VaultStoredEntry, VaultStoredIntent } from './store-records';
 import type { VaultSubkeys } from './vault-keys';
 import { zeroBytes } from './zero-bytes';
 
+/** Correlate the live encrypted revision to its exact input key, not just a bare intent row. */
 export function verifyCommittedReceipt(
   keys: VaultSubkeys,
   entry: VaultStoredEntry,

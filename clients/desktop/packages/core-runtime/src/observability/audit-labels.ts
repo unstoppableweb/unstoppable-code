@@ -60,6 +60,11 @@ export function labelForEventType(eventType: AgentAuditEventType): string {
   }
 }
 
+/**
+ * Both names of a renamed audit target. Persisted entries keep the label they
+ * were written with, so history search matches either the old or the current
+ * name for every entry of that type.
+ */
 export function renamedLabelsForEventType(
   eventType: AgentAuditEventType,
 ): readonly string[] {

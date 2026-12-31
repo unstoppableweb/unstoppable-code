@@ -8,7 +8,6 @@ import {
   LEDGER_GRANTS,
   MEMORY_GRANTS,
   WORKER_GIT_GRANTS,
-  PIPELINE_EXECUTION_GRANTS,
   PIPELINE_GRANTS,
   PLAN_GRANTS,
   REVIEW_GRANTS,
@@ -24,6 +23,11 @@ export type AgentCoreOperationDispatcher = Pick<
   'query' | 'instruction'
 >;
 
+/**
+ * The only canonical operations Canopy agent tools may call (CAN-4125), by
+ * tool family, with the grants each call carries. Adding a row is a
+ * security-boundary change: it needs the CAN-4125 grant-diff review.
+ */
 export const AGENT_CORE_TOOL_OPERATIONS = {
   annotation: {
     'core.annotation.thread.get': [ANNOTATION_GRANTS.read],
@@ -61,11 +65,6 @@ export const AGENT_CORE_TOOL_OPERATIONS = {
   pipelineYaml: {
     'core.pipeline.definition.get': [PIPELINE_GRANTS.read],
   },
-  pipelineRuns: {
-    'core.pipeline.execution.list': [PIPELINE_EXECUTION_GRANTS.read],
-    'core.pipeline.execution.get': [PIPELINE_EXECUTION_GRANTS.read],
-    'core.pipeline.execution.report.read': [PIPELINE_EXECUTION_GRANTS.read],
-  },
   gitPreferences: {
     'core.config.get': [CONFIG_GRANTS.read],
   },
@@ -96,6 +95,9 @@ export const AGENT_CORE_TOOL_OPERATIONS = {
   visuals: {
     'core.chat.visual.stage': [CORE_CHAT_VISUAL_STAGE_GRANTS.write],
     'worker.visual.render': [WORKER_VISUAL_GRANTS.render],
+  },
+  worktreeActions: {
+    'core.worktree.hooks.setPaused': ['core.worktree.write'],
   },
   autoArchive: {
     'core.chat.update': ['core.chat.write'],
@@ -135,6 +137,13 @@ function narrowed<Options extends { caller: CanopyCallerDescriptor }>(
   };
 }
 
+/**
+ * A dispatcher for one tool family: an operation outside the family's row
+ * rejects with AgentToolOperationRefusedError before the dispatcher is
+ * called; an allowed call goes through with the caller's grants narrowed to
+ * that operation's row. It never adds a grant. A function is resolved on
+ * each call.
+ */
 export function agentCoreOperations(
   family: AgentToolFamily,
   dispatcher:
@@ -163,6 +172,10 @@ export function agentCoreOperations(
   };
 }
 
+/**
+ * As {@link agentCoreOperations}, for a dispatcher that only sends
+ * instructions; every query is refused before dispatch.
+ */
 export function agentCoreInstructions(
   family: AgentToolFamily,
   dispatcher: Pick<AgentCoreOperationDispatcher, 'instruction'>,

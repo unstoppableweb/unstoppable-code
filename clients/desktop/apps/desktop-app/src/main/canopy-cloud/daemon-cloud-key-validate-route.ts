@@ -25,12 +25,15 @@ const failure = (error: unknown): string =>
   daemonUnreachableReason(error) ?? 'declined';
 
 const VALIDATE_OP = 'core.integration.credential.validate';
+/** Covers attach, the endpoint read and the daemon's two 15 s Cloud requests. */
 export const DAEMON_CLOUD_KEY_VALIDATE_DEADLINE_MS = 40_000;
 
+/** A key's verdict with the Settings status it maps back to. */
 export type DaemonCloudKeyVerdict = CoreIntegrationCredentialValidateResult & {
   readonly cloudStatus: CanopyCloudCredentialStatus;
 };
 
+/** Why core-daemon gave no verdict; never a reason to probe in main. */
 export type DaemonCloudKeyUnavailableReason =
   | 'route_off'
   | 'health_latched'
@@ -49,6 +52,16 @@ const unavailable = (
   reason: DaemonCloudKeyUnavailableReason,
 ): DaemonCloudKeyAnswer => ({ unavailable: reason });
 
+/**
+ * `settings:validate-canopy-cloud-api-key` and App Advisor's key check
+ * (CAN-9905): core-daemon probes every Cloud key, a candidate or the one the
+ * app's account store holds, when its Cloud is `expected`, main's own. When
+ * it cannot (the route is off, the daemon is another build's or another
+ * Cloud's, does not offer the operation at revision 2, refuses, answers
+ * without a status or misses the deadline) the answer says why, and the
+ * caller reports the check unavailable: main never probes a key itself.
+ * A caller's cancellation rejects. The daemon stores nothing.
+ */
 export async function validateCanopyCloudApiKeyInDaemon(
   expected: string,
   secret: string,
@@ -65,9 +78,14 @@ export async function validateCanopyCloudApiKeyInDaemon(
   try {
     if (getElectronDaemonHealth().isLatched())
       return unavailable('health_latched');
+    // The shared session keeps its own owner; only this wait is bounded.
     const client = await untilAborted(attachForValidate(), deadline);
+    // Only this build's daemon carries the key: another build's may answer
+    // a refusal with the server's own text.
     if (isAdmittedAnotherBuildDaemon(client.identity))
       return unavailable('another_build');
+    // The version stamp alone cannot tell a daemon built before the fixed
+    // refusal text: only a host advertising that revision gets the key.
     if (
       !client.manifest.has('operations', OP) ||
       !client.manifest.has('operations', VALIDATE_OP) ||
@@ -76,6 +94,7 @@ export async function validateCanopyCloudApiKeyInDaemon(
     )
       return unavailable('not_offered');
     const { baseUrl } = await client.query(OP, {}, { signal: deadline });
+    // Another Cloud's daemon never sees the key.
     if (!isSameCloudOrigin(baseUrl, expected)) {
       logMainProcessWarn('Cloud endpoint daemon read', {
         code: 'endpoint_mismatch',
@@ -83,6 +102,7 @@ export async function validateCanopyCloudApiKeyInDaemon(
       });
       return unavailable('endpoint_mismatch');
     }
+    // The key leaves only for a caller still waiting.
     deadline.throwIfAborted();
     const verdict = await client.instruction(
       VALIDATE_OP,
@@ -94,6 +114,7 @@ export async function validateCanopyCloudApiKeyInDaemon(
       { signal: deadline },
     );
     const { cloudStatus } = verdict;
+    // A success without its snapshot cannot rebuild main's status.
     return cloudStatus && (!verdict.valid || cloudStatus.snapshot)
       ? { ...verdict, cloudStatus }
       : unavailable('no_status');
@@ -114,6 +135,7 @@ export async function validateCanopyCloudApiKeyInDaemon(
   }
 }
 
+/** The key-check session; it outlives one caller's wait (owner signal). */
 async function attachForValidate(): Promise<ElectronDaemonClient> {
   const { authorityId } = await getElectronDaemonFilesContext();
   const session = await getElectronDaemonConnections().get(

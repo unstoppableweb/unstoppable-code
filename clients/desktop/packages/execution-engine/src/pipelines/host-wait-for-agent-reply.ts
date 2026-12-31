@@ -1,3 +1,8 @@
+/**
+ * Browser-safe contract for `builtin/wait-for-agent-reply`: waits for the
+ * turn a chat message runs in (or the chat's running or latest turn) to
+ * settle and exposes its final assistant message. Desktop only.
+ */
 import {
   parseHostTaskAddress,
   presentInput,
@@ -23,6 +28,7 @@ export type HostChatAddress =
 
 export interface WaitForAgentReplyInputs {
   chat: HostChatAddress;
+  /** `message_id` from send-agent-message (a still-queued `queued_message_id` also resolves). */
   messageId?: string;
   replyTimeoutMinutes: number;
 }
@@ -34,9 +40,9 @@ export const WAIT_FOR_AGENT_REPLY_OUTPUTS = [
   'reply_text',
   'reply_truncated',
   'reply_file',
-  'billing_owner',
 ] as const;
 
+/** Every output `''` except `reply_truncated: 'false'`; the shape every typed failure carries. */
 export function emptyWaitForAgentReplyOutputs(): Record<string, string> {
   const outputs: Record<string, string> = {};
   for (const name of WAIT_FOR_AGENT_REPLY_OUTPUTS) {
@@ -47,6 +53,8 @@ export function emptyWaitForAgentReplyOutputs(): Record<string, string> {
 }
 
 const ACTION = 'wait-for-agent-reply';
+// #5721's opaque public ID rule: chat and message IDs are compared, never
+// joined into a path.
 const MAX_OPAQUE_ID_LENGTH = 512;
 
 function opaqueId(

@@ -118,9 +118,6 @@ function projectStatusReasons(
     code: reason.code,
     ...(reason.provider === undefined ? {} : { provider: reason.provider }),
     ...(reason.resets_at === undefined ? {} : { resets_at: reason.resets_at }),
-    ...(reason.account_scope === undefined
-      ? {}
-      : { account_scope: reason.account_scope }),
   }));
 }
 
@@ -385,6 +382,7 @@ export function mergePipelineRunRowEvent(
   };
 }
 
+/** A parent omitted by the archive reader cannot provide navigation to its children. */
 export function archivedRootRuns(
   runs: readonly ExecutionSummary[],
 ): ExecutionSummary[] {

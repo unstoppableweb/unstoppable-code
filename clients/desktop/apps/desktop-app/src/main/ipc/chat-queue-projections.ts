@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type {
   ChatCommand,
-  ChatCommandExecutionOptions,
   ChatCommandRequest,
   ChatCommandResult,
   ChatQueueEditRequest,
@@ -12,7 +11,6 @@ import type {
 
 export type QueueCommandDispatch = (
   request: ChatCommandRequest,
-  window?: Pick<ChatCommandExecutionOptions, 'editBilling'>,
 ) => Promise<ChatCommandResult>;
 
 function queueCommand(
@@ -28,6 +26,7 @@ function queueCommand(
   };
 }
 
+/** `chat:queue-edit` through `core.chat.queue.entry.update` (CAN-4112). Resolves for every outcome. */
 export async function projectQueueEdit(
   request: ChatQueueEditRequest,
   dispatch: QueueCommandDispatch,
@@ -51,12 +50,10 @@ export async function projectQueueEdit(
         ? { attachmentPromptContexts: request.attachmentPromptContexts }
         : {}),
     }),
-    request.billing === undefined
-      ? undefined
-      : { editBilling: request.billing },
   );
 }
 
+/** `chat:queue-cancel` through `core.chat.queue.entry.cancel`. Resolves for every outcome. */
 export async function projectQueueCancel(
   request: ChatQueueEntryRequest,
   dispatch: QueueCommandDispatch,
@@ -70,6 +67,7 @@ export async function projectQueueCancel(
   );
 }
 
+/** `chat:queue-force` through `core.chat.queue.entry.force`. Resolves for every outcome. */
 export async function projectQueueForce(
   request: Omit<ChatQueueForceRequest, 'releaseHold'>,
   dispatch: QueueCommandDispatch,
@@ -86,6 +84,7 @@ export async function projectQueueForce(
   );
 }
 
+/** `chat:queue-set-edit-lock` through `core.chat.queue.entry.update` `lock`. Throws the queue's reason unless applied. */
 export async function projectQueueEditLock(
   request: ChatQueueSetEditLockRequest,
   dispatch: QueueCommandDispatch,

@@ -1,6 +1,7 @@
 import type { OrchestratorSettingsDraftClient } from '@canopy/app-core';
 import { APP_ADVISOR_SETTINGS_SAVED_EVENT } from '@/lib/appAdvisorSettingsEvents';
 
+/** Keeps the established independent reads and acknowledged-save broadcast. */
 export function createOrchestratorSettingsDraftClient(): OrchestratorSettingsDraftClient {
   return {
     loadInstructions: () => window.api.appAdvisor.loadClaudeMd(),

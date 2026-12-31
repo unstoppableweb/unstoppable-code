@@ -36,6 +36,12 @@ export function isIntentionalTerminalShutdown(signal: string | null): boolean {
   );
 }
 
+/**
+ * The environment stopped the shell (cloud connection lost, project asleep).
+ * It is neither a command failure nor a completion: activity surfaces clear
+ * the terminal's running state without marking it unseen, failed, or toasted,
+ * and the terminal panel explains the recovery.
+ */
 export function isEnvironmentTerminalShutdown(signal: string | null): boolean {
   const normalizedSignal = normalizeTerminalExitSignal(signal);
   return (
@@ -116,6 +122,19 @@ export function getTerminalReadOnlyMessage(
   return 'This terminal is read-only.';
 }
 
+/**
+ * REG-2987 web tab-chip policy: signals whose `getTerminalListStateLabel`
+ * chip is a transport/sleep detail the web terminal panel tab no longer
+ * shows. The in-panel recovery notice above the terminal output already
+ * explains a lost connection or a sleeping project, and a stale "connection
+ * closed" chip duplicated the pipe-error notice. Restart-relevant outcomes
+ * (`exit N`, `history`, `closed`) are unaffected and keep showing.
+ *
+ * This gates on the raw signal constant, never on the translated label
+ * string, so a copy change to the label cannot silently change which chips
+ * are hidden. Scoped to the web panel tab only: desktop's terminal list rows
+ * still call `getTerminalListStateLabel` directly and are unaffected.
+ */
 export function isHiddenTerminalTabChipSignal(signal: string | null): boolean {
   const normalizedSignal = normalizeTerminalExitSignal(signal);
   return (

@@ -5,8 +5,17 @@ import { useGitHubStore } from '@/stores/githubStore';
 import { openImportProjectsModal } from '@/stores/importProjectsModalStore';
 import { detectedSources, importSourcesLabel } from './importProjectsCopy';
 
+/** Delay before the invite check so startup paint and hydration finish first. */
 const INVITE_CHECK_DELAY_MS = 8_000;
 
+/**
+ * One-time in-app invitation for installs that finished onboarding before
+ * the bulk project import existed (CAN-2439). The main process
+ * decides eligibility (provider store present, never scanned, never invited)
+ * and the invite is acknowledged as soon as it is shown, so it appears at
+ * most once per install regardless of what the user does with it. The check
+ * is deferred off the startup path; a retired invite costs one ledger read.
+ */
 export function ImportProjectsInvite(): null {
   useEffect(() => {
     let cancelled = false;
@@ -18,6 +27,7 @@ export function ImportProjectsInvite(): null {
         .then(async (state) => {
           if (cancelled || !state.show) return;
           await api.acknowledgeInvite();
+          // The same cached probe that decided eligibility names the tools.
           const label = importSourcesLabel(
             await api
               .readProviderPresence()
@@ -37,7 +47,9 @@ export function ImportProjectsInvite(): null {
               { title: 'Import projects', persistent: true },
             );
         })
-        .catch(() => {});
+        .catch(() => {
+          // The invite is a nudge, never a blocker.
+        });
     }, INVITE_CHECK_DELAY_MS);
     return (): void => {
       cancelled = true;

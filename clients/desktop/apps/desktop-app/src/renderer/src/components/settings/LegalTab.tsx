@@ -20,6 +20,19 @@ function openExternal(url: string): void {
   void window.api.browser.openExternal({ url });
 }
 
+/**
+ * The legal part of the About page. A box holds only what a person can act
+ * on: the links to the Terms of Service and the Privacy Policy on the
+ * website this build talks to (the same links the first-run screen shows),
+ * left out while that address is unknown, as in a local-only build. Each
+ * link's mark names the document (a page for the terms, the Privacy shield
+ * of Settings' nav for the policy); the row's trailing says it opens. The
+ * notices themselves (third-party marks, open source) are reading matter, so
+ * they are plain text under their headings, outside any box, and they sit
+ * back: the headings in the secondary ink and the text in the tertiary, a
+ * step quieter than a settings section (Daniil, 2026-11-26). The `legal`
+ * section opens this page.
+ */
 export function LegalNoticesSections(): JSX.Element {
   const appName = brandText.appName;
   const { termsUrl, privacyUrl } = useCanopyLegalUrls();

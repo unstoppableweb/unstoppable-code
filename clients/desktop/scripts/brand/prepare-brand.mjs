@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Materializes validated brand runtime files, resources, and web assets under .cache/brand.
+// Usage: pnpm run brand:prepare [--brand <id> | --all] (defaults to CANOPY_BRAND or canopy)
 
 import {
   cpSync,
@@ -57,23 +59,6 @@ function serializableBrand(brand) {
   return clone;
 }
 
-const THEME_COLOR_TABLES = [
-  'primitives',
-  'semantic',
-  'displayP3',
-  'cssBindings',
-  'displayP3CssBindings',
-];
-
-function splitThemeMode(mode) {
-  const isTable = ([name]) => THEME_COLOR_TABLES.includes(name);
-  const entries = Object.entries(mode);
-  return {
-    tokens: Object.fromEntries(entries.filter((entry) => !isTable(entry))),
-    tables: Object.fromEntries(entries.filter(isTable)),
-  };
-}
-
 function writeIfChanged(filePath, content) {
   if (existsSync(filePath) && readFileSync(filePath, 'utf8') === content) {
     return;
@@ -84,23 +69,6 @@ function writeIfChanged(filePath, content) {
 
 function sleep(ms) {
   Atomics.wait(lockWaitView, 0, 0, ms);
-}
-
-function lockOwnerIsGone() {
-  const ownerFile = join(brandPrepareLockDir, 'owner.json');
-  if (!existsSync(ownerFile)) return false;
-  const pid = Number(
-    /"pid":\s*(\d+)/.exec(readFileSync(ownerFile, 'utf8'))?.[1],
-  );
-  if (!Number.isSafeInteger(pid) || pid < 1) return false;
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    if (error?.code === 'ESRCH') return true;
-    if (error?.code === 'EPERM') return false;
-    throw error;
-  }
 }
 
 function withBrandPrepareLock(fn) {
@@ -127,15 +95,11 @@ function withBrandPrepareLock(fn) {
 
       try {
         const stats = statSync(brandPrepareLockDir);
-        if (
-          Date.now() - stats.mtimeMs > BRAND_PREPARE_LOCK_STALE_MS ||
-          lockOwnerIsGone()
-        ) {
+        if (Date.now() - stats.mtimeMs > BRAND_PREPARE_LOCK_STALE_MS) {
           rmSync(brandPrepareLockDir, { recursive: true, force: true });
           continue;
         }
-      } catch (lockError) {
-        if (lockError?.code !== 'ENOENT') throw lockError;
+      } catch {
         continue;
       }
 
@@ -213,20 +177,8 @@ function materializeDesktopBrand(brand) {
 
   const cacheRelativePath = (path) => relative(root, path);
 
-  const light = splitThemeMode(brand.theme.default.light);
-  const dark = splitThemeMode(brand.theme.default.dark);
-  const themeColorTables = { light: light.tables, dark: dark.tables };
-
   const desktopBrand = {
     ...serializableBrand(brand),
-    theme: {
-      ...brand.theme,
-      default: {
-        ...brand.theme.default,
-        light: light.tokens,
-        dark: dark.tokens,
-      },
-    },
     assets: {
       logoSvg: readFileSync(brand.__paths.logoSvg, 'utf8'),
       logoSvgPath: cacheRelativePath(logoTarget),
@@ -253,15 +205,9 @@ function materializeDesktopBrand(brand) {
   writeIfChanged(
     join(brandCacheDir, 'desktop-brand.ts'),
     [
-      "import type { BrandDefaultThemeDefinition, BrandThemeDefinition, BrandThemeModeTokens, BrandThemeTokenName, DesktopBrandRuntime } from '@canopy/protocol/brand';",
+      "import type { DesktopBrandRuntime } from '@canopy/protocol/brand';",
       '',
-      'type ThemeTokens = Pick<BrandThemeModeTokens, BrandThemeTokenName>;',
-      `type ThemeColorTable = ${THEME_COLOR_TABLES.map((name) => `'${name}'`).join(' | ')};`,
-      '',
-      `export const BRAND = ${JSON.stringify(desktopBrand, null, 2)} satisfies Omit<DesktopBrandRuntime, 'theme'> & { theme: Omit<BrandThemeDefinition, 'default'> & { default: Omit<BrandDefaultThemeDefinition, 'light' | 'dark'> & { light: ThemeTokens; dark: ThemeTokens } } };`,
-      '',
-      '// A separate export, so a bundle that never reads it leaves it out.',
-      `export const BRAND_THEME_COLOR_TABLES = ${JSON.stringify(themeColorTables, null, 2)} satisfies Record<'light' | 'dark', Pick<BrandThemeModeTokens, ThemeColorTable>>;`,
+      `export const BRAND = ${JSON.stringify(desktopBrand, null, 2)} satisfies DesktopBrandRuntime;`,
       'export default BRAND;',
       '',
     ].join('\n'),
@@ -273,13 +219,19 @@ function materializeCurrentIndirection(brandId) {
   mkdirSync(currentDir, { recursive: true });
   writeIfChanged(
     join(currentDir, 'desktop-brand.ts'),
-    [
-      `export { BRAND, BRAND_THEME_COLOR_TABLES, default } from '../${brandId}/desktop-brand';`,
-      '',
-    ].join('\n'),
+    [`export { BRAND, default } from '../${brandId}/desktop-brand';`, ''].join(
+      '\n',
+    ),
   );
 }
 
+/**
+ * One browser-tab mark from the brand's light and dark favicon SVGs (both
+ * already held to the logo SVG safety rules). Browsers ignore `media` on
+ * icon links, so the switch lives inside the SVG: each mark is nested whole
+ * and a fixed rule written here, never brand-supplied CSS, shows the one for
+ * the browser's color scheme.
+ */
 function combineFaviconSvgs(lightSvg, darkSvg) {
   const nest = (svg, className) =>
     svg.trim().replace(/^<svg\b/, `<svg class="${className}"`);
@@ -310,6 +262,7 @@ function pruneStaleBrandCacheDirs(validBrandIds) {
 }
 
 export function prepareBrand(brandId, options = {}) {
+  // loadBrand validates logo SVG safety before any unsafe markup is cached.
   const brand = loadBrand(brandId, { repoRoot: root });
   withBrandPrepareLock(() => {
     pruneStaleBrandCacheDirs(listBrandIds());
@@ -337,6 +290,7 @@ export function prepareAllBrands(options = {}) {
       `Current brand "${options.currentBrand}" was requested but no matching brand pack exists.`,
     );
   }
+  // loadBrand validates logo SVG safety before any unsafe markup is cached.
   const brands = brandIds.map((brandId) =>
     loadBrand(brandId, { repoRoot: root }),
   );

@@ -308,9 +308,21 @@ export interface CoreCoworkChatProjectModuleOptions {
   readonly fetch?: typeof fetch;
   readonly platform?: NodeJS.Platform;
   readonly bundledSkillsDir?: string;
+  readonly readPluginsCache?: (
+    dataRoot: string,
+  ) => Promise<CatalogPluginsCache['marketplaces']>;
   readonly templateBuild?: CoreCoworkTemplateBuildPorts;
 }
 
+/**
+ * Composes core-daemon's Cowork (chat project) module for:
+ * - `core.workspace.cowork.instructions.{load,save}`
+ * - `core.workspace.templateShare.{snapshot.get,pins.resolve,document.build,desktop.{create,republish,revoke}}`
+ * - `core.workspace.cowork.templateShare.record`
+ * - `core.workspace.cowork.provision`
+ * - `core.workspace.cowork.templateInstall.apply`
+ * - `core.workspace.cowork.orgDefault.ensure`
+ */
 export function createCoreCoworkChatProjectModule(
   options: CoreCoworkChatProjectModuleOptions,
 ): RuntimeModule {
@@ -361,6 +373,9 @@ export function createCoreCoworkChatProjectModule(
   const readMarketplaces = async (): Promise<
     CatalogPluginsCache['marketplaces']
   > => {
+    if (options.readPluginsCache) {
+      return options.readPluginsCache(options.dataRoot);
+    }
     const read = await readDaemonPluginsCache(options.dataRoot).catch(
       () => null,
     );
@@ -637,6 +652,10 @@ export function createCoreCoworkChatProjectModule(
         ) => {
           admitPeer(context, CORE_COWORK_CHAT_PROJECT_GRANTS.provisionWrite);
           if (params.change.kind === 'seed') {
+            // Before the commit, as main wrote CLAUDE.md before the install
+            // metadata: the template's instructions replace the scaffold's
+            // pair, so a failed save leaves no completed install to skip on
+            // retry; a retry rewrites them.
             const content = params.change.seed.instructions;
             try {
               const target = await resolveCoworkRoot(params.workspaceId);

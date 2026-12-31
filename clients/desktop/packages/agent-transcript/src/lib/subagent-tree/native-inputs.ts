@@ -1,3 +1,11 @@
+/**
+ * Native subagent tree inputs from one persisted root transcript: Claude
+ * Task/Agent calls, Codex collaboration calls and managed blocks, with each
+ * block's parent resolved from its message's parent link. Shared by every
+ * host that holds persisted messages (the desktop renderer today).
+ * Imported by subpath (`@canopy/agent-transcript/lib/subagent-tree/native-inputs`),
+ * not from the package root, because it pulls in `mergeToolResults`.
+ */
 import type { BackgroundTaskStatus } from '@canopy/protocol/background-tasks';
 import type { DisplayBlock, ToolResult } from '../../message-display';
 import type {
@@ -48,6 +56,7 @@ const EMPTY_LOADED_SUMMARY: LoadedSubagentSummary = {
   live: 0,
 };
 
+/** The status-independent part of a root chat's native-agent summary. */
 interface LoadedSubagentScan {
   readonly total: number;
   readonly claudeAgents: readonly {
@@ -174,6 +183,7 @@ function taskOutputResultsForMessages(
   return taskOutputResults;
 }
 
+/** The newest finished TaskOutput read of each Claude agent, by agent tool-use id. */
 function taskOutputCallsForMessages(
   messages: readonly PersistedChatMessage[],
   results: ReadonlyMap<string, ToolResult>,
@@ -236,6 +246,11 @@ function rawClaudeDisplayAgent(
   };
 }
 
+/**
+ * One Claude Task call projected like a display `agent` block, with its result
+ * and any later TaskOutput result, for a Task the display transform could not
+ * place under a card (its parent rows are not loaded).
+ */
 export function claudeNativeDisplayAgentFor(
   messages: readonly PersistedChatMessage[],
   toolUseId: string,
@@ -260,6 +275,10 @@ export function claudeNativeDisplayAgentFor(
   return null;
 }
 
+/**
+ * The model a Claude agent ran on, as the host labels it: the model its own
+ * replies reported, else the model its Agent call requested.
+ */
 function claudeAgentModelLabel(
   block: Extract<PersistedChatBlock, { type: 'tool_use' }>,
   usage: AgentUsage | undefined,
@@ -279,13 +298,20 @@ function stringProperty(
   return typeof property === 'string' ? property : undefined;
 }
 
+/** Collects tree inputs from one loaded root transcript without retaining its messages. */
 export function collectLoadedSubagentInputs(
   messages: readonly PersistedChatMessage[],
   options: {
     readonly backgroundStatusFor?: (
       toolUseId: string,
     ) => BackgroundTaskStatus | undefined;
+    /**
+     * When the host saw a background agent settle, in epoch ms. A launch
+     * receipt is not a settle time; without this the agent has none until a
+     * TaskOutput call reads its result.
+     */
     readonly backgroundSettledAtFor?: (toolUseId: string) => number | undefined;
+    /** The chat's per-agent usage, keyed by the agent's tool-use id. */
     readonly agentUsage?: Readonly<Record<string, AgentUsage>>;
   } = {},
 ): LoadedSubagentInputs {
@@ -341,6 +367,8 @@ export function collectLoadedSubagentInputs(
       : input;
   });
 
+  // Parent identity is resolved after the complete transcript index exists so
+  // a nested block may precede its parent's block in persisted message order.
   codexNative.length = 0;
   for (const message of messages) {
     const parent = parentForMessage(message, identities);
@@ -372,6 +400,9 @@ export function collectLoadedSubagentInputs(
       ) {
         continue;
       }
+      // The display transform wraps every Task it can place under a card in
+      // an `agent` block. One in rows whose parent is not loaded gets the same
+      // small display projection here.
       const display =
         displayAgentById.get(block.toolUseId) ??
         rawClaudeDisplayAgent(
@@ -456,6 +487,11 @@ function codexStatusIsLive(status: string | undefined): boolean {
   );
 }
 
+/**
+ * Cheap native-agent scan for the root picker; does not run display
+ * transforms. A background Claude task counts as live while its process is
+ * queued or running, so pass its current background status when known.
+ */
 export function loadedSubagentSummary(
   messages: readonly PersistedChatMessage[],
   backgroundStatusFor?: (toolUseId: string) => BackgroundTaskStatus | undefined,

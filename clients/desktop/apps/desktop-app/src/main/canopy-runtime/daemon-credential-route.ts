@@ -12,38 +12,17 @@ import {
   type CanopyClientInstructionOptions,
 } from '@canopy/core-client';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
-import {
-  readAccountProxyKeysSeed,
-  type AccountProxyKeysSeedRead,
-} from '../lib/account-proxy-credentials-persisted';
 import { readGitHubPatSeed } from '../lib/github-pat-seed';
 import { readLinearTokenSeed } from '../lib/linear-token-seed';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import {
-  readAccountModelGatewaySeed,
-  readDeviceModelGatewaySeed,
-  type ModelGatewaySeedRead,
-} from '../lib/model-gateway-seed';
 import { readWorkflowVaultKeySeed } from '../lib/workflow-vault-key-seed';
 import {
   readUserEnvironmentSeed,
   type UserEnvironmentSeedRead,
 } from '../lib/user-environment-persisted';
 import { getDataDir } from '../lib/paths';
-import {
-  readMcpOAuthTokenSeed,
-  type McpOAuthTokenSeedRead,
-} from '../mcp/oauth-token-seed';
-import {
-  expectFirstMcpOAuthSeedAttempt,
-  noteMcpOAuthSeedAttempted,
-} from '../mcp/oauth-seed-attempt';
 import { getSecretStoragePolicy } from '../lib/secure-storage-policy';
 import {
-  ACCOUNT_PROXY_KEYS_FAMILY_ROW,
-  LOCAL_MODEL_GATEWAY_FAMILY_ROW,
-  MCP_OAUTH_TOKENS_FAMILY_ROW,
-  MODEL_GATEWAY_FAMILY_ROW,
   REMOTE_CONTROL_DEVICE_ID_FILE,
   REMOTE_CONTROL_DEVICE_KEY_FILE,
   REMOTE_CONTROL_DEVICE_KEY_MIRROR_FAMILY_ROW,
@@ -57,6 +36,7 @@ import {
 } from '../remote-control/remote-access-store';
 import { asksSpawnServerProof } from './spawn-seed-server-proof';
 
+/** A stored credential and the generation of the exact ciphertext it was decrypted from. */
 interface DaemonCredentialSeed {
   readonly secret: string;
   readonly generation: string;
@@ -64,9 +44,15 @@ interface DaemonCredentialSeed {
 
 export type DesktopCredentialSeeds = readonly {
   readonly credentialKind: CoreIntegrationCredentialSetParams['credentialKind'];
+  /** Read-only; null when there is none or it can't be read. */
   readonly read: () => Promise<DaemonCredentialSeed | null>;
 }[];
 
+/**
+ * CAN-10238: main's seed readers, one entry per `credential.set` kind whose
+ * vault row is active. The daemon row's `seed` decides what `ifAbsent` means;
+ * a kind whose row is reserved would only be refused, so it has no entry.
+ */
 const DESKTOP_CREDENTIAL_SEEDS: DesktopCredentialSeeds = Object.freeze([
   Object.freeze({ credentialKind: 'github.pat', read: readGitHubPatSeed }),
   Object.freeze({
@@ -75,45 +61,36 @@ const DESKTOP_CREDENTIAL_SEEDS: DesktopCredentialSeeds = Object.freeze([
   }),
 ]);
 
+/** A sealed family's read: its plaintext `key` and the generation of the bytes read. */
 export type SealedFamilySeedRead =
   | {
       readonly kind: 'seed';
       readonly generation: string;
+      /** The caller zeroes it. */
       readonly key: Uint8Array;
     }
   | { readonly kind: 'none' };
 
-type UnsealedFamilySeedRead =
-  | UserEnvironmentSeedRead
-  | ModelGatewaySeedRead
-  | AccountProxyKeysSeedRead
-  | McpOAuthTokenSeedRead;
-
-const FAMILY_SEED_TIMEOUT_MS = 2000;
-
-export interface FamilySeedBackoff {
-  readonly firstMs: number;
-  readonly maxMs: number;
-  readonly attempts: number;
-}
-
-export interface UnsealedFamilySeed {
-  readonly family: string;
-  readonly sealed?: false;
-  readonly read: () => Promise<UnsealedFamilySeedRead>;
-  readonly timeoutMs?: number;
-  readonly backoff?: FamilySeedBackoff;
-}
-
 export type DesktopVaultFamilySeeds = readonly (
-  | UnsealedFamilySeed
   | {
       readonly family: string;
+      readonly sealed?: false;
+      /** Read-only; sends only a `seed`, so a refusal keeps the legacy file authoritative. */
+      readonly read: () => Promise<UserEnvironmentSeedRead>;
+    }
+  | {
+      readonly family: string;
+      /**
+       * CAN-5865: sent only to a daemon that proved the spawn secret, and
+       * only sealed to it; the plaintext key never reaches the wire.
+       */
       readonly sealed: true;
+      /** Read-only; the route zeroes `key`. */
       readonly read: () => Promise<SealedFamilySeedRead>;
     }
 )[];
 
+/** CAN-5865 q-11 route B: the Windows device key, read from Remote Control's files. */
 function readDeviceKeySeed(): Promise<DeviceKeySeedRead> {
   const dataDir = getDataDir();
   return createDeviceKeySeedSource({
@@ -126,17 +103,21 @@ function readDeviceKeySeed(): Promise<DeviceKeySeedRead> {
   }).read();
 }
 
+/**
+ * CAN-10549: sealed like the device key, so it joins only where main asks
+ * a spawned daemon for its server proof: on Windows with the device key's
+ * sender, on macOS and Linux with the workflow data keys' own (CAN-10604).
+ */
 const WORKFLOW_VAULT_KEY_SEED_ENABLED = asksSpawnServerProof(
   hostOperatingSystem(),
 );
 
-export const MCP_OAUTH_TOKENS_FAMILY_SEED: UnsealedFamilySeed = Object.freeze({
-  family: MCP_OAUTH_TOKENS_FAMILY_ROW.family,
-  read: (): Promise<McpOAuthTokenSeedRead> => readMcpOAuthTokenSeed(),
-  timeoutMs: 10_000,
-  backoff: Object.freeze({ firstMs: 2000, maxMs: 60_000, attempts: 8 }),
-});
-
+/**
+ * CAN-10295: main's readers for families `core.vault.family.seed` serves,
+ * one entry per active `wire.op: 'family'` row. The device key's mirror
+ * joins only on Windows builds whose sender is on (CAN-5865); the workflow
+ * data keys as {@link WORKFLOW_VAULT_KEY_SEED_ENABLED} says (CAN-10549).
+ */
 const DESKTOP_VAULT_FAMILY_SEEDS: DesktopVaultFamilySeeds = Object.freeze([
   Object.freeze({
     family: 'user-environment-secrets',
@@ -160,25 +141,12 @@ const DESKTOP_VAULT_FAMILY_SEEDS: DesktopVaultFamilySeeds = Object.freeze([
         }),
       ]
     : []),
-  Object.freeze({
-    family: MODEL_GATEWAY_FAMILY_ROW.family,
-    read: readAccountModelGatewaySeed,
-  }),
-  Object.freeze({
-    family: LOCAL_MODEL_GATEWAY_FAMILY_ROW.family,
-    read: readDeviceModelGatewaySeed,
-  }),
-  MCP_OAUTH_TOKENS_FAMILY_SEED,
-  Object.freeze({
-    family: ACCOUNT_PROXY_KEYS_FAMILY_ROW.family,
-    read: () => readAccountProxyKeysSeed(),
-    backoff: Object.freeze({ firstMs: 2000, maxMs: 60_000, attempts: 8 }),
-  }),
 ]);
 
 export interface DaemonCredentialClient {
   readonly signal: AbortSignal;
   readonly manifest: { has(kind: 'operations', name: string): boolean };
+  /** CAN-5865: the daemon proved this launch's spawn secret; read as `=== true`. */
   readonly serverProven?: boolean;
   sealForProvenServer?(
     family: string,
@@ -203,23 +171,34 @@ export interface DaemonCredentialClient {
 }
 const FAMILY_SEED = 'core.vault.family.seed';
 const FAMILY_CONFLICT = 'core.vault.family.conflict';
-const FAMILY_STORAGE_UNAVAILABLE = 'core.vault.family.storageUnavailable';
 
 export interface DaemonCredentialSession {
   readonly signal: AbortSignal;
   readonly client: DaemonCredentialClient;
   readonly lease: { readonly state: string };
 }
+/** Observes established sessions only. Saving never attaches, reconnects or starts a daemon. */
 export function createDaemonCredentialRoute(
   options: {
+    /**
+     * CAN-10232 / CAN-10238: main's existing credential per kind, or null
+     * when there is none to copy. The row's `seed` decides what `ifAbsent` means.
+     */
     readonly seeds?: DesktopCredentialSeeds;
+    /** CAN-10295: main's copy per `core.vault.family.seed` family. */
     readonly familySeeds?: DesktopVaultFamilySeeds;
-    readonly onFamilyAttempted?: (family: string) => void;
   } = {},
 ): {
   observe(session: DaemonCredentialSession): void;
+  /** Seeds each kind, then each family, in the seed tables; never throws. */
   seed(): Promise<void>;
+  /**
+   * Re-seeds one family after main wrote its legacy file; never throws. A
+   * write during an in-flight seed re-reads once afterwards. Other families
+   * and kinds are not re-sent.
+   */
   seedFamily(family: string): Promise<void>;
+  /** An empty secret clears the kind's copy; never throws. */
   writeThrough(
     credentialKind: CoreIntegrationCredentialSetParams['credentialKind'],
     secret: string,
@@ -229,6 +208,12 @@ export function createDaemonCredentialRoute(
   const sessions = new Set<DaemonCredentialSession>();
   const seeds = options.seeds ?? [];
   const familySeeds = options.familySeeds ?? [];
+  /**
+   * The first live session's client, or with `operation`, the first one
+   * offered it: the family seed is the proven peer's only, and an ordinary
+   * session stays active beside that peer after a handover. With `proven`,
+   * only a client whose daemon proved the spawn secret (CAN-5865).
+   */
   function activeClient(
     operation?: string,
     proven = false,
@@ -247,6 +232,7 @@ export function createDaemonCredentialRoute(
       let client: DaemonCredentialClient;
       let offered = true;
       try {
+        // A lease replaces its client in place; its getter can refuse during recovery.
         client = session.client;
         if (operation) offered = client.manifest.has('operations', operation);
         if (proven) offered &&= client.serverProven === true;
@@ -264,14 +250,12 @@ export function createDaemonCredentialRoute(
     readSeed: () => Promise<DaemonCredentialSeed | null>,
   ): Promise<void> {
     try {
-      const offer =
-        credentialKind === 'linear.apiToken'
-          ? 'core.integration.linear.credential.save'
-          : undefined;
-      if (!activeClient(offer)) return;
+      if (!activeClient()) return;
       const seed = await readSeed();
-      const client = seed && activeClient(offer);
+      const client = seed && activeClient();
       if (!seed || !client) return;
+      // Create-if-absent and fenced to this ciphertext: a re-save or clear
+      // since the read changed the generation, so the daemon refuses this.
       await client.instruction(
         'core.integration.credential.set',
         {
@@ -285,8 +269,15 @@ export function createDaemonCredentialRoute(
           metadata: { idempotencyKey: randomUUID() },
         },
       );
-    } catch {}
+    } catch {
+      // Best effort, like write-through; the next attach or reconnect retries.
+    }
   }
+  /**
+   * CAN-5865: the client is re-read after the key is, and the key goes only
+   * sealed to a daemon that proved the spawn secret. A relay can pass that
+   * proof through, but it only ever carries the seal.
+   */
   async function sendSealedFamily(
     family: string,
     read: () => Promise<SealedFamilySeedRead>,
@@ -310,6 +301,9 @@ export function createDaemonCredentialRoute(
         { signal: AbortSignal.timeout(2000) },
       );
     } catch (error) {
+      // Best effort; nothing is sent unsealed. The next attach retries. A
+      // conflict never resolves by retrying, so it alone is logged: by code,
+      // never the material or generation. It never blocks main.
       if (
         error instanceof CanopyClientError &&
         error.payload.code === FAMILY_CONFLICT
@@ -323,74 +317,34 @@ export function createDaemonCredentialRoute(
     }
   }
   async function sendFamily(
-    entry: UnsealedFamilySeed,
-    attempted: { value: boolean },
-  ): Promise<boolean> {
+    family: string,
+    read: () => Promise<UserEnvironmentSeedRead>,
+  ): Promise<void> {
     try {
-      if (!activeClient(FAMILY_SEED)) return false;
-      attempted.value = true;
-      const seed = await entry.read();
-      if (seed.kind === 'refused') {
-        if (seed.reason === 'retryable') return true;
-        logMainProcessWarn('[daemon-credential-route] family seed not read', {
-          family: entry.family,
-          reason: seed.reason,
-        });
-        return false;
-      }
+      if (!activeClient(FAMILY_SEED)) return;
+      const seed = await read();
       const client = seed.kind === 'seed' && activeClient(FAMILY_SEED);
-      if (seed.kind !== 'seed' || !client) return false;
+      if (seed.kind !== 'seed' || !client) return;
+      // Fenced to the bytes read: a save since then moved the generation,
+      // so the daemon refuses this and that save's own seed follows.
       await client.instruction(
         FAMILY_SEED,
         {
-          family: entry.family,
+          family,
           generation: seed.generation,
           material: seed.material,
           ifAbsent: true,
         },
-        {
-          signal: AbortSignal.timeout(
-            entry.timeoutMs ?? FAMILY_SEED_TIMEOUT_MS,
-          ),
-        },
+        { signal: AbortSignal.timeout(2000) },
       );
-    } catch (error) {
-      return (
-        error instanceof CanopyClientError &&
-        error.payload.code === FAMILY_STORAGE_UNAVAILABLE
-      );
+    } catch {
+      // Best effort; the next write, attach or reconnect retries.
     }
-    return false;
   }
   const familyRuns = new Map<string, { run: Promise<void>; again: boolean }>();
-  const backoffs = new Map<
-    string,
-    { attempt: number; timer: ReturnType<typeof setTimeout> | undefined }
-  >();
-  function stopBackoff(family: string): void {
-    clearTimeout(backoffs.get(family)?.timer);
-    backoffs.delete(family);
-  }
-  function scheduleBackoff(family: string, backoff: FamilySeedBackoff): void {
-    const state = backoffs.get(family) ?? { attempt: 0, timer: undefined };
-    if (state.attempt >= backoff.attempts) {
-      stopBackoff(family);
-      return;
-    }
-    const delay = Math.min(backoff.firstMs * 2 ** state.attempt, backoff.maxMs);
-    state.attempt += 1;
-    const timer = setTimeout(() => {
-      state.timer = undefined;
-      void runFamily(family, true);
-    }, delay);
-    timer.unref?.();
-    state.timer = timer;
-    backoffs.set(family, state);
-  }
-  function runFamily(family: string, retry: boolean): Promise<void> {
+  function seedFamily(family: string): Promise<void> {
     const entry = familySeeds.find((candidate) => candidate.family === family);
     if (!entry) return Promise.resolve();
-    if (!retry) stopBackoff(family);
     const running = familyRuns.get(family);
     if (running) {
       running.again = true;
@@ -398,36 +352,27 @@ export function createDaemonCredentialRoute(
     }
     const state = { run: Promise.resolve(), again: false };
     state.run = (async (): Promise<void> => {
-      let retryable = false;
-      const attempted = { value: false };
-      try {
-        do {
-          state.again = false;
-          if (entry.sealed === true)
-            await sendSealedFamily(entry.family, entry.read);
-          else retryable = await sendFamily(entry, attempted);
-        } while (state.again);
-      } finally {
-        familyRuns.delete(family);
-      }
-      if (attempted.value) options.onFamilyAttempted?.(family);
-      if (entry.sealed !== true && entry.backoff && retryable)
-        scheduleBackoff(family, entry.backoff);
-      else stopBackoff(family);
-    })();
+      do {
+        state.again = false;
+        if (entry.sealed === true)
+          await sendSealedFamily(entry.family, entry.read);
+        else await sendFamily(entry.family, entry.read);
+      } while (state.again);
+    })().finally(() => {
+      familyRuns.delete(family);
+    });
     familyRuns.set(family, state);
     return state.run;
   }
-  function seedFamily(family: string): Promise<void> {
-    return runFamily(family, false);
-  }
   async function seedOnce(): Promise<void> {
+    // Kinds seed one at a time and independently: one failure skips no other.
     for (const { credentialKind, read } of seeds)
       await seedKind(credentialKind, read);
     for (const { family } of familySeeds) await seedFamily(family);
   }
   function seed(): Promise<void> {
     if (seeding) {
+      // An attach during a seed may be a different daemon: seed it too.
       seedAgain = true;
       return seeding;
     }
@@ -449,6 +394,7 @@ export function createDaemonCredentialRoute(
       session.signal.addEventListener('abort', () => sessions.delete(session), {
         once: true,
       });
+      // Deferred: the seed never runs inside, delays or fails session observation.
       queueMicrotask(() => void seed());
     },
     seed,
@@ -476,18 +422,14 @@ export function createDaemonCredentialRoute(
             options,
           );
         }
-      } catch {}
+      } catch {
+        // The legacy save already committed; generation fencing invalidates stale copies.
+      }
     },
   };
 }
 
-expectFirstMcpOAuthSeedAttempt();
-
 export const daemonCredentialRoute = createDaemonCredentialRoute({
   seeds: DESKTOP_CREDENTIAL_SEEDS,
   familySeeds: DESKTOP_VAULT_FAMILY_SEEDS,
-  onFamilyAttempted: (family) => {
-    if (family === MCP_OAUTH_TOKENS_FAMILY_SEED.family)
-      noteMcpOAuthSeedAttempted();
-  },
 });

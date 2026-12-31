@@ -6,20 +6,15 @@ import {
   type CanopyErrorPayload,
   type CanopyJsonValue,
   type CanopyWorkspaceScope,
-  type InitiatedWorkHookOriginContext,
   type InitiatedWorkQueuedHookOutcome,
   type OperationRecord,
 } from '@canopy/protocol/canopy-core';
-import { isApprovalMode } from '@canopy/protocol/approval-policy';
-import { lessPermissiveApprovalMode } from '../agent/approvals/approvals-persistence';
 import { validateId } from '../identifiers';
 import { OperationLedgerRefusedError } from '../operations/ledger/errors';
 import type { OperationReceiptInput } from '../operations/ledger/ledger';
 import {
   OperationCancelRefusedError,
-  OperationRecoveryUnavailableError,
   type OperationRecovery,
-  type OperationService,
   type OperationServicePort,
 } from '../operations/service';
 import type { HookQueueChatEditSync } from './hook-queue-chat-controls';
@@ -32,14 +27,12 @@ import {
 export const HOOK_QUEUE_DOMAIN = 'core.initiatedWork.hookQueue';
 
 export interface HookQueueEntryRef {
-  readonly recoverySignal?: AbortSignal;
   kind: HookQueueKind;
   operationId: string;
   queueId: string;
   operation: OperationRecord;
 }
 export interface HookQueueEnqueueRequest {
-  chatBinding?: InitiatedWorkHookOriginContext['chatBinding'];
   kind: HookQueueKind;
   queueId: string;
   runOperationId: string;
@@ -76,11 +69,7 @@ export interface HookQueueHost {
   ): Promise<HookQueueReconciliation>;
   cancel(entry: HookQueueEntryRef): Promise<void>;
   cancelled?(entry: HookQueueEntryRef): void;
-  attached?(): boolean;
-  forceStart?(
-    entry: HookQueueEntryRef,
-    requestId?: string,
-  ): Promise<{ forced: boolean }>;
+  forceStart?(entry: HookQueueEntryRef): Promise<{ forced: boolean }>;
   syncChatEdit?(
     entry: HookQueueEntryRef,
     update: HookQueueChatEditSync,
@@ -88,9 +77,7 @@ export interface HookQueueHost {
 }
 interface PendingRecovery {
   operation: OperationRecord;
-  shutdown?: AbortSignal;
   resolve: (recovery: OperationRecovery) => void;
-  reject: (error: OperationRecoveryUnavailableError) => void;
 }
 const KINDS = {
   chat: CORE_INITIATED_WORK_QUEUED_HOOK_CHAT_KIND,
@@ -120,9 +107,15 @@ function receipt(
       .digest('hex'),
   };
 }
+/**
+ * CAN-9910 W623: whether the ledger still holds a saved pipeline queue file's
+ * entry as queued. A file outlives its entry between the operation's end and
+ * the payload removal (or across a crash), so the queued list asks this
+ * instead of trusting the file alone. An id the ledger would refuse is not
+ * waiting.
+ */
 export async function isQueuedHookPipelineWaiting(
-  operations: Pick<OperationServicePort, 'lookupReceipt'> &
-    Partial<Pick<OperationServicePort, 'statusBeforeRestart'>>,
+  operations: Pick<OperationServicePort, 'lookupReceipt'>,
   entry: {
     readonly queueId: string;
     readonly runOperationId: string;
@@ -141,13 +134,7 @@ export async function isQueuedHookPipelineWaiting(
     return false;
   }
   const found = await operations.lookupReceipt(KINDS.pipeline, key);
-  if (found.status !== 'in-progress') return false;
-  const { status, operationId } = found.operation;
-  return (
-    status === 'queued' ||
-    (status === 'paused' &&
-      (await operations.statusBeforeRestart?.(operationId)) === 'queued')
-  );
+  return found.status === 'in-progress' && found.operation.status === 'queued';
 }
 function kindOf(operation: OperationRecord): HookQueueKind {
   return operation.kind === KINDS.chat ? 'chat' : 'pipeline';
@@ -188,17 +175,7 @@ export class HookQueue {
   private readonly enqueuing = new Set<string>();
   private readonly enqueueChains = new Map<string, Promise<unknown>>();
   private readonly recoveryCleanup = new Map<string, string>();
-  private readonly recovering = new Map<string, Promise<OperationRecovery>>();
-  private readonly waitingForHost = new Map<string, HookQueueEntryRef>();
-  private readonly readRetries = new Map<
-    string,
-    {
-      delay: number;
-      timer: ReturnType<typeof setTimeout>;
-    }
-  >();
-  private readonly operations: OperationServicePort &
-    Pick<OperationService, 'recoverAgain'>;
+  private readonly operations: OperationServicePort;
   private readonly payloads: HookQueuePayloadStore;
   private readonly cancelPipeline: (
     operationId: string,
@@ -207,7 +184,7 @@ export class HookQueue {
   private readonly onError: (error: unknown, context: string) => void;
 
   constructor(options: {
-    operations: OperationServicePort & Pick<OperationService, 'recoverAgain'>;
+    operations: OperationServicePort;
     payloads: HookQueuePayloadStore;
     cancelPipeline: (operationId: string, queueId: string) => Promise<boolean>;
     onError?: (error: unknown, context: string) => void;
@@ -221,7 +198,7 @@ export class HookQueue {
       kinds: Object.values(KINDS),
       restartClass: 'resumable',
       cancel: (operation) => this.cancelEntry(operation),
-      recover: (operation, shutdown) => this.recover(operation, shutdown),
+      recover: (operation) => this.recover(operation),
     });
     this.operations.subscribe(({ operation }) => {
       if (
@@ -229,16 +206,9 @@ export class HookQueue {
         (operation.kind === KINDS.chat || operation.kind === KINDS.pipeline)
       ) {
         const ref = refOf(operation);
-        if (ref) {
-          if (this.releases.has(ref.operationId))
-            this.recoveryCleanup.set(ref.operationId, ref.queueId);
-          this.hosts.get(kindOf(operation))?.cancelled?.(ref);
-        }
+        if (ref) this.hosts.get(kindOf(operation))?.cancelled?.(ref);
       }
       if (operation.status === 'paused') return;
-      clearTimeout(this.readRetries.get(operation.operationId)?.timer);
-      this.readRetries.delete(operation.operationId);
-      this.endWaiting(operation);
       this.releases.get(operation.operationId)?.();
       this.releases.delete(operation.operationId);
       const queueId = this.recoveryCleanup.get(operation.operationId);
@@ -255,42 +225,6 @@ export class HookQueue {
     this.hosts.set(kind, host);
     const pending = this.pending[kind].splice(0);
     for (const recovery of pending) this.recoverWith(host, recovery);
-  }
-
-  recoverWaiting(): void {
-    for (const operationId of Array.from(this.waitingForHost.keys()))
-      this.recoverWaitingEntry(operationId);
-  }
-
-  private recoverWaitingEntry(operationId: string): void {
-    void this.operations.recoverAgain(operationId).catch((error: unknown) => {
-      this.onError(error, 'hook-queue-recover');
-    });
-  }
-
-  private endWaiting(operation: OperationRecord): void {
-    const ref = this.waitingForHost.get(operation.operationId);
-    if (!ref) return;
-    this.waitingForHost.delete(operation.operationId);
-    if (!isTerminalOperationStatus(operation.status)) return;
-    this.hosts.get(ref.kind)?.release(ref);
-    void this.payloads.remove(ref.queueId).catch((error: unknown) => {
-      this.onError(error, 'hook-queue-recovery-cleanup');
-    });
-  }
-
-  private async waitForHost(
-    host: HookQueueHost,
-    ref: HookQueueEntryRef,
-  ): Promise<void> {
-    this.waitingForHost.set(ref.operationId, ref);
-    if (host.attached?.()) this.recoverWaitingEntry(ref.operationId);
-    const current = await this.operations.get(ref.operationId);
-    if (current && current.status !== 'paused') this.endWaiting(current);
-  }
-
-  getOperation(operationId: string): Promise<OperationRecord | null> {
-    return this.operations.get(operationId);
   }
 
   async lookup(
@@ -320,6 +254,7 @@ export class HookQueue {
     );
   }
 
+  /** Serializes a queue entry mutation with enqueue and sweep for the same `queueId`. */
   runSerialized<T>(queueId: string, work: () => Promise<T>): Promise<T> {
     return this.withQueueLock(queueId, work);
   }
@@ -360,12 +295,6 @@ export class HookQueue {
     const run = await this.operations.get(request.runOperationId);
     if (!run)
       throw new Error('The hook run for this queued work is not recorded.');
-    let context = run.origin.context;
-    if (request.kind === 'chat' && request.chatBinding) {
-      if (!context || typeof context !== 'object' || Array.isArray(context))
-        throw new Error('The hook run has no action context.');
-      context = { ...context, chatBinding: request.chatBinding };
-    }
     this.enqueuing.add(request.queueId);
     try {
       await this.payloads.write({
@@ -391,7 +320,9 @@ export class HookQueue {
           origin: {
             kind: run.origin.kind,
             sourceId: run.origin.sourceId,
-            ...(context !== undefined ? { context } : {}),
+            ...(run.origin.context !== undefined
+              ? { context: run.origin.context }
+              : {}),
           },
           owner: run.owner,
           scope: request.scope,
@@ -408,45 +339,8 @@ export class HookQueue {
     }
   }
 
-  async saveEdit(
-    entry: HookQueueSavedEntry,
-    options?: {
-      limitToSavedApprovalMode?: boolean;
-      current?: HookQueueSavedEntry;
-    },
-  ): Promise<void> {
-    if (!options?.limitToSavedApprovalMode) return this.payloads.write(entry);
-    let current = options.current;
-    if (!current) {
-      const read = await this.payloads.read(entry.queueId);
-      if (read.status !== 'ok') throw new Error('Missing queued hook chat.');
-      current = read.entry;
-    }
-    const saved = current.payload;
-    const next = entry.payload;
-    if (
-      entry.kind !== 'chat' ||
-      current.kind !== 'chat' ||
-      !saved ||
-      typeof saved !== 'object' ||
-      Array.isArray(saved) ||
-      !next ||
-      typeof next !== 'object' ||
-      Array.isArray(next) ||
-      !isApprovalMode(saved.approvalMode) ||
-      !isApprovalMode(next.approvalMode)
-    )
-      throw new Error('Cannot verify the queued approval mode.');
-    return this.payloads.write({
-      ...entry,
-      payload: {
-        ...next,
-        approvalMode: lessPermissiveApprovalMode(
-          saved.approvalMode,
-          next.approvalMode,
-        ),
-      },
-    });
+  saveEdit(entry: HookQueueSavedEntry): Promise<void> {
+    return this.payloads.write(entry);
   }
 
   async markStarting(operationId: string): Promise<'started' | 'ended'> {
@@ -475,6 +369,8 @@ export class HookQueue {
     await this.payloads.remove(queueId);
   }
 
+  /** The host joins accepted replies, readbacks and replayed events into
+   * one payload cleanup for the live invocation. */
   async cancelQueuedPipeline(
     operationId: string,
     queueId: string,
@@ -482,12 +378,15 @@ export class HookQueue {
     try {
       return await this.cancelPipeline(operationId, queueId);
     } catch (error) {
+      // The daemon may have committed before its reply was lost. Keep the
+      // caller's cancellation hold until the ledger confirms the outcome.
       if (await this.reconcileCancelledPipeline(operationId, queueId))
         return true;
       throw error;
     }
   }
 
+  /** Also used if the terminal write reaches the ledger after the readback. */
   async reconcileCancelledPipeline(
     operationId: string,
     queueId: string,
@@ -556,26 +455,13 @@ export class HookQueue {
     return 'cancelled';
   }
 
-  private recover(
-    operation: OperationRecord,
-    shutdown?: AbortSignal,
-  ): Promise<OperationRecovery> {
-    const { operationId } = operation;
-    const open = this.recovering.get(operationId);
-    if (open) return open;
-    const recovery = new Promise<OperationRecovery>((resolve, reject) => {
+  private recover(operation: OperationRecord): Promise<OperationRecovery> {
+    return new Promise((resolve) => {
       const host = this.hosts.get(kindOf(operation));
-      const pending = { operation, shutdown, resolve, reject };
-      if (host) this.recoverWith(host, pending);
-      else this.pending[kindOf(operation)].push(pending);
+      const recovery = { operation, resolve };
+      if (host) this.recoverWith(host, recovery);
+      else this.pending[kindOf(operation)].push(recovery);
     });
-    this.recovering.set(operationId, recovery);
-    const clear = (): void => {
-      if (this.recovering.get(operationId) === recovery)
-        this.recovering.delete(operationId);
-    };
-    void recovery.then(clear, clear);
-    return recovery;
   }
 
   private recoverWith(host: HookQueueHost, pending: PendingRecovery): void {
@@ -584,33 +470,13 @@ export class HookQueue {
       pending.resolve({ status: 'lost' });
       return;
     }
-    this.waitingForHost.delete(ref.operationId);
-    clearTimeout(this.readRetries.get(ref.operationId)?.timer);
-    const stop = new AbortController();
-    const signal = pending.shutdown
-      ? AbortSignal.any([stop.signal, pending.shutdown])
-      : stop.signal;
     const released = new Promise<void>((resolve) => {
-      this.releases.set(ref.operationId, () => {
-        stop.abort();
-        resolve();
-      });
+      this.releases.set(ref.operationId, resolve);
     });
     host.reserve(ref);
     void (async (): Promise<void> => {
       const before = await this.operations.statusBeforeRestart(ref.operationId);
-      const read = await this.payloads.read(ref.queueId, signal);
-      signal.throwIfAborted();
-      if (read.status === 'blocked') {
-        host.release(ref);
-        this.releases.delete(ref.operationId);
-        const blocked = new OperationRecoveryUnavailableError(
-          'Couldn’t read this queued hook’s saved file. Repair the file and restart the app, or cancel the queued work.',
-        );
-        this.onError(blocked, 'hook-queue-read-blocked-repair-or-cancel');
-        pending.reject(blocked);
-        return;
-      }
+      const read = await this.payloads.read(ref.queueId);
       if (read.status !== 'ok') {
         host.release(ref);
         pending.resolve({
@@ -633,7 +499,6 @@ export class HookQueue {
           saved.actionIndex,
         ),
       );
-      signal.throwIfAborted();
       if (
         saved.kind !== ref.kind ||
         !('operation' in matched) ||
@@ -645,7 +510,6 @@ export class HookQueue {
       }
       if (before !== 'queued') {
         const result = await host.reconcile(ref, saved);
-        signal.throwIfAborted();
         if (result.status !== 'not_started') {
           host.release(ref);
           this.recoveryCleanup.set(ref.operationId, ref.queueId);
@@ -658,16 +522,8 @@ export class HookQueue {
         }
       }
       const resumed = await host.resume(ref, saved, released);
-      signal.throwIfAborted();
       if (resumed.status !== 'queued') {
         host.release(ref);
-        if (
-          before === 'queued' &&
-          (await this.operations.get(ref.operationId))?.cancellation
-        ) {
-          pending.resolve({ status: 'cancelled' });
-          return;
-        }
         this.recoveryCleanup.set(ref.operationId, ref.queueId);
         pending.resolve({
           status: 'failed',
@@ -684,39 +540,9 @@ export class HookQueue {
         });
       } else pending.resolve({ status: 'queued' });
     })().catch((error: unknown) => {
-      if (signal.aborted) {
-        if (!pending.shutdown?.aborted && !this.releases.has(ref.operationId))
-          host.release(ref);
-        pending.reject(
-          new OperationRecoveryUnavailableError('Hook queue recovery ended.'),
-        );
-        return;
-      }
-      if (error instanceof OperationRecoveryUnavailableError && host.attached) {
-        this.releases.delete(ref.operationId);
-        pending.reject(error);
-        void this.waitForHost(host, ref).catch((failure: unknown) => {
-          this.onError(failure, 'hook-queue-recover');
-        });
-        return;
-      }
       this.onError(error, 'hook-queue-recover');
-      pending.reject(
-        new OperationRecoveryUnavailableError(
-          'Queued hook recovery is unavailable.',
-        ),
-      );
-      const { operationId } = ref;
-      if (!this.releases.has(operationId)) return;
-      const delay = Math.min(
-        (this.readRetries.get(operationId)?.delay ?? 500) * 2,
-        30_000,
-      );
-      const timer = setTimeout(() => {
-        if (!pending.shutdown?.aborted) this.recoverWaitingEntry(operationId);
-      }, delay);
-      timer.unref();
-      this.readRetries.set(operationId, { delay, timer });
+      host.release(ref);
+      pending.resolve({ status: 'lost' });
     });
   }
 

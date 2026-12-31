@@ -1,3 +1,11 @@
+/**
+ * The Canopy tool session callbacks that only call core operations
+ * (CAN-9911 A8-2): GetGitPreferences, the memory tools and the chat history
+ * tools. A host passes its dispatchers and the caller identity it runs them
+ * as; it must narrow each dispatcher to the tool family's CAN-4125
+ * operations, as Electron main does with `activeAgentCoreOperations`. Each
+ * call already carries only its own operation's grant.
+ */
 import { randomUUID } from 'node:crypto';
 import {
   CanopyOperationError,
@@ -6,36 +14,24 @@ import {
 import {
   CONFIG_GIT_NAMESPACE,
   CONFIG_GRANTS,
-  CORE_INITIATED_WORK_WATCHER_GRANTS,
   ConfigGitValueSchema,
   MEMORY_GRANTS,
-  PIPELINE_GRANTS,
   type CanopyCallerDescriptor,
   type CORE_CONFIG_QUERY_DEFINITIONS,
-  type CORE_INITIATED_WORK_WATCHER_INSTRUCTION_DEFINITIONS,
-  type CORE_INITIATED_WORK_WATCHER_QUERY_DEFINITIONS,
   type CORE_MEMORY_INSTRUCTION_DEFINITIONS,
   type CORE_MEMORY_QUERY_DEFINITIONS,
   type MemoryChatExcerptResult,
   type MemoryChatSearchResult,
   type MemorySearchResult,
-  type PIPELINE_DEFINITION_QUERY_DEFINITIONS,
-  type WatcherBotTurn,
-  type WatcherCreateRequest,
-  type WatcherRecipient,
-  type WatcherReport,
 } from '@canopy/protocol/canopy-core';
 import type {
-  CanopyToolPipelineYamlResult,
   GetGitPreferencesInput,
   ReadLocalMemoryInput,
-  ReadPipelineYamlInput,
   SaveLocalMemoryInput,
   SearchLocalMemoryInput,
 } from './executor-ports';
-import { formatCanopyToolPipelineYaml } from './pipeline-yaml';
-import { watcherRequestJson, type CanopyToolWatcherCall } from './watchers';
 
+/** The memory and chat history operations the memory tools call. */
 export type CanopyToolMemoryDispatcher = Pick<
   CanopyDispatcher<
     typeof CORE_MEMORY_QUERY_DEFINITIONS,
@@ -44,16 +40,19 @@ export type CanopyToolMemoryDispatcher = Pick<
   'query' | 'instruction'
 >;
 
+/** The config read GetGitPreferences calls. */
 export type CanopyToolConfigDispatcher = Pick<
   CanopyDispatcher<typeof CORE_CONFIG_QUERY_DEFINITIONS>,
   'query'
 >;
 
+/** Who the host runs the tools' operations as. */
 export interface CanopyToolCallerHost {
   clientInstanceId: string;
   authorityId: string;
 }
 
+/** GetGitPreferences reads as its own principal, with only the config read grant (CAN-5992). */
 function gitPreferencesCaller(
   host: CanopyToolCallerHost,
 ): CanopyCallerDescriptor {
@@ -123,16 +122,7 @@ export async function loadCanopyToolGitPreferences(
   ].join('\n\n');
 }
 
-export interface CanopyToolMemoryAccount {
-  replicaAccountId?: string;
-}
-
-function namedAccount({
-  replicaAccountId,
-}: CanopyToolMemoryAccount): CanopyToolMemoryAccount {
-  return replicaAccountId === undefined ? {} : { replicaAccountId };
-}
-
+/** The memory tools act as their own principal, each call with only its operation's grant (CAN-5993). */
 function memoryCaller(
   host: CanopyToolCallerHost,
   grant: (typeof MEMORY_GRANTS)['read' | 'write'],
@@ -146,6 +136,7 @@ function memoryCaller(
   };
 }
 
+/** The text of a core refusal the tools showed before (CAN-5993); else rethrows. */
 function memoryRefusalText(error: unknown): string {
   if (
     error instanceof CanopyOperationError &&
@@ -159,14 +150,13 @@ function memoryRefusalText(error: unknown): string {
 export async function saveCanopyToolMemory(
   memory: CanopyToolMemoryDispatcher,
   host: CanopyToolCallerHost,
-  options: SaveLocalMemoryInput &
-    CanopyToolMemoryAccount & {
-      projectId: string;
-      worktreeId: string;
-      provider: string;
-      chatId: string;
-      sessionId?: string;
-    },
+  options: SaveLocalMemoryInput & {
+    projectId: string;
+    worktreeId: string;
+    provider: string;
+    chatId: string;
+    sessionId?: string;
+  },
 ): Promise<string> {
   const idempotencyKey = `agent-memory-save:${options.chatId}:${options.invocationId ?? randomUUID()}`;
   try {
@@ -186,7 +176,6 @@ export async function saveCanopyToolMemory(
             ? { sessionId: options.sessionId }
             : {}),
         },
-        ...namedAccount(options),
         _meta: { idempotencyKey },
       },
       {
@@ -211,12 +200,11 @@ function formatMemorySearchHit(
 export async function searchCanopyToolMemory(
   memory: CanopyToolMemoryDispatcher,
   host: CanopyToolCallerHost,
-  options: SearchLocalMemoryInput &
-    CanopyToolMemoryAccount & { projectId: string; worktreeId: string },
+  options: SearchLocalMemoryInput & { projectId: string; worktreeId: string },
 ): Promise<string> {
-  let result: MemorySearchResult;
+  let hits: MemorySearchResult['hits'];
   try {
-    result = await memory.query(
+    ({ hits } = await memory.query(
       'core.memory.search',
       {
         scope: {
@@ -224,21 +212,14 @@ export async function searchCanopyToolMemory(
           worktreeId: options.worktreeId,
         },
         query: options.query,
-        ...namedAccount(options),
       },
       { caller: memoryCaller(host, MEMORY_GRANTS.read) },
-    );
+    ));
   } catch (error) {
     return memoryRefusalText(error);
   }
-  const { hits } = result;
   if (hits.length === 0) {
-    return [
-      `No local memory found for "${options.query}".`,
-      result.page?.notice,
-    ]
-      .filter(Boolean)
-      .join(' ');
+    return `No local memory found for "${options.query}".`;
   }
   return [
     'Local memory search results:',
@@ -250,8 +231,7 @@ export async function searchCanopyToolMemory(
 export async function readCanopyToolMemory(
   memory: CanopyToolMemoryDispatcher,
   host: CanopyToolCallerHost,
-  options: ReadLocalMemoryInput &
-    CanopyToolMemoryAccount & { projectId: string; worktreeId: string },
+  options: ReadLocalMemoryInput & { projectId: string; worktreeId: string },
 ): Promise<string> {
   try {
     const { content } = await memory.query(
@@ -263,7 +243,6 @@ export async function readCanopyToolMemory(
         },
         memory: options.scope,
         fileKey: options.file,
-        ...namedAccount(options),
       },
       { caller: memoryCaller(host, MEMORY_GRANTS.read) },
     );
@@ -318,6 +297,7 @@ export async function queryCanopyToolChatExcerpt(
   );
 }
 
+/** SearchChats' text: the matches, marked as untrusted reference data. */
 export async function searchCanopyToolChats(
   memory: CanopyToolMemoryDispatcher,
   host: CanopyToolCallerHost,
@@ -329,6 +309,7 @@ export async function searchCanopyToolChats(
   });
 }
 
+/** ReadChatExcerpt's text: the excerpt, marked as untrusted reference data. */
 export async function readCanopyToolChatExcerpt(
   memory: CanopyToolMemoryDispatcher,
   host: CanopyToolCallerHost,
@@ -338,168 +319,4 @@ export async function readCanopyToolChatExcerpt(
     ...(await queryCanopyToolChatExcerpt(memory, host, options)),
     contentTrust: 'untrusted_reference_data',
   });
-}
-
-export type CanopyToolPipelineYamlDispatcher = Pick<
-  CanopyDispatcher<
-    Pick<
-      typeof PIPELINE_DEFINITION_QUERY_DEFINITIONS,
-      'core.pipeline.definition.get'
-    >
-  >,
-  'query'
->;
-
-export function canopyToolPipelineYamlCaller(
-  host: CanopyToolCallerHost,
-): CanopyCallerDescriptor {
-  return {
-    principalId: 'desktop-agent-pipeline-yaml',
-    clientInstanceId: host.clientInstanceId,
-    authorityId: host.authorityId,
-    interfaceKind: 'mcp',
-    grants: [PIPELINE_GRANTS.read],
-  };
-}
-
-export function canopyToolPipelineYamlNotFound(
-  pipelineId: string,
-): CanopyToolPipelineYamlResult {
-  return { ok: false, error: `Pipeline ${pipelineId} was not found.` };
-}
-
-export async function readCanopyToolPipelineYaml(
-  pipelines: CanopyToolPipelineYamlDispatcher,
-  host: CanopyToolCallerHost,
-  request: ReadPipelineYamlInput & { projectId: string; worktreeId: string },
-): Promise<CanopyToolPipelineYamlResult> {
-  try {
-    const { definition } = await pipelines.query(
-      'core.pipeline.definition.get',
-      {
-        definitionId: request.pipelineId,
-        scope: {
-          workspaceId: request.projectId,
-          worktreeId: request.worktreeId,
-          ...(request.repoId ? { repoId: request.repoId } : {}),
-        },
-      },
-      { caller: canopyToolPipelineYamlCaller(host) },
-    );
-    return formatCanopyToolPipelineYaml(definition, request);
-  } catch (error) {
-    if (
-      error instanceof CanopyOperationError &&
-      error.payload.code === 'core.pipeline.definitionNotFound'
-    )
-      return canopyToolPipelineYamlNotFound(request.pipelineId);
-    return {
-      ok: false,
-      error: `Failed to load pipeline YAML: ${error instanceof Error ? error.message : String(error)}`,
-    };
-  }
-}
-
-export type CanopyToolWatcherDispatcher = Pick<
-  CanopyDispatcher<
-    typeof CORE_INITIATED_WORK_WATCHER_QUERY_DEFINITIONS,
-    typeof CORE_INITIATED_WORK_WATCHER_INSTRUCTION_DEFINITIONS
-  >,
-  'query' | 'instruction'
->;
-
-function watcherCaller(host: CanopyToolCallerHost): CanopyCallerDescriptor {
-  return {
-    principalId: 'desktop-agent-watchers',
-    clientInstanceId: host.clientInstanceId,
-    authorityId: host.authorityId,
-    interfaceKind: 'mcp',
-    grants: [
-      CORE_INITIATED_WORK_WATCHER_GRANTS.read,
-      CORE_INITIATED_WORK_WATCHER_GRANTS.write,
-    ],
-  };
-}
-
-function watcherWriteKey(
-  verb: 'create' | 'delete',
-  { chatId, delegation }: WatcherRecipient,
-  invocationId: string | undefined,
-): string {
-  return `agent-watcher-${verb}:${chatId}:${delegation?.delegationId ?? ''}:${invocationId ?? randomUUID()}`;
-}
-
-export function listCanopyToolWatchers(
-  watchers: CanopyToolWatcherDispatcher,
-  host: CanopyToolCallerHost,
-  recipient: WatcherRecipient,
-  search: object,
-  signal?: AbortSignal,
-  botTurn?: true,
-): Promise<WatcherReport> {
-  return watchers.query(
-    'core.initiatedWork.watcher.list',
-    {
-      recipient,
-      search: watcherRequestJson(search),
-      ...(botTurn && { botTurn }),
-    },
-    { caller: watcherCaller(host), ...(signal ? { signal } : {}) },
-  );
-}
-
-export function createCanopyToolWatcher(
-  watchers: CanopyToolWatcherDispatcher,
-  host: CanopyToolCallerHost,
-  recipient: WatcherRecipient,
-  request: WatcherCreateRequest,
-  call: CanopyToolWatcherCall & {
-    chatTurn: boolean;
-    botTurn?: WatcherBotTurn;
-  },
-): Promise<WatcherReport> {
-  const idempotencyKey = watcherWriteKey(
-    'create',
-    recipient,
-    call.invocationId,
-  );
-  return watchers.instruction(
-    'core.initiatedWork.watcher.create',
-    {
-      recipient,
-      request,
-      ...(call.toolUseId ? { createdBy: call.toolUseId } : {}),
-      chatTurn: call.chatTurn,
-      ...(call.botTurn && { botTurn: call.botTurn }),
-      _meta: { idempotencyKey },
-    },
-    {
-      caller: watcherCaller(host),
-      metadata: { idempotencyKey },
-      ...(call.signal ? { signal: call.signal } : {}),
-    },
-  );
-}
-
-export function deleteCanopyToolWatchers(
-  watchers: CanopyToolWatcherDispatcher,
-  host: CanopyToolCallerHost,
-  recipient: WatcherRecipient,
-  watcherIds: readonly string[],
-  call: CanopyToolWatcherCall,
-): Promise<WatcherReport> {
-  const idempotencyKey = watcherWriteKey(
-    'delete',
-    recipient,
-    call.invocationId,
-  );
-  return watchers.instruction(
-    'core.initiatedWork.watcher.delete',
-    { recipient, watcherIds: [...watcherIds], _meta: { idempotencyKey } },
-    {
-      caller: watcherCaller(host),
-      metadata: { idempotencyKey },
-      ...(call.signal ? { signal: call.signal } : {}),
-    },
-  );
 }

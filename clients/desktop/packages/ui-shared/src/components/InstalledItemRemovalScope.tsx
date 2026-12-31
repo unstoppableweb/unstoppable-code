@@ -5,6 +5,14 @@ import type { InstalledItemRemovalScopeRow } from '../lib/installed-entry-batch'
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 import { DataTable } from '../primitives/DataTable';
 
+/**
+ * What one Uninstall removes, for its confirmation: the item and each linked
+ * copy with its harness and marketplace (CAN-9832). The detail page's
+ * confirmation and the Customize row's, on the desktop and in the Portal,
+ * render this one list (CAN-9864) from `batchRemovalPlan`'s `rows`, whose
+ * copies are exactly the request's `companions`. Callers show it only for
+ * more than one row.
+ */
 export function InstalledItemRemovalScope({
   itemName,
   rows,

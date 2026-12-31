@@ -1,3 +1,23 @@
+/**
+ * The install gate for one shared Bot workflow routine (CAN-9550): whether a
+ * routine can be created and run on the recipient's fresh Bot copy using
+ * only what the share carries. The share carries the workflow's text and its
+ * hash, plus the names of the inputs the creator set; their values never
+ * travel. On the copy the routine runs with one provided input, `bot_id`,
+ * set to the copy's own id, and every other input takes its default.
+ *
+ * The rules are an allow-list of carried content: a workflow may use only
+ * the keys and steps listed here, and each step that names a Bot, task or
+ * chat must name the copy's own. Anything else, such as a child workflow, a
+ * file, a plugin collection or a model alias, would be resolved against
+ * the recipient's computer, so it is refused. Where the desktop refuses the
+ * same thing when a person creates a routine, the same message is used.
+ * Refusals never quote the workflow or its inputs.
+ *
+ * This says the workflow text references only what the share carries. It
+ * does not promise the run succeeds: the run still uses the recipient's
+ * default model, Claude settings and environment, as a local routine does.
+ */
 import { SHARED_BOT_MAX_WORKFLOW_INPUT_NAMES } from '@canopy/protocol/bots';
 import { sha256Hex } from '@canopy/protocol/capability-files';
 import { PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH } from '@canopy/protocol/canopy-core';
@@ -19,11 +39,15 @@ import {
   scheduleRunEvent,
 } from './schedule-run-event';
 
+// One bound for the document shape check and this gate (W0).
 export { SHARED_BOT_MAX_WORKFLOW_INPUT_NAMES };
 
+/** What a share carries for one workflow routine. */
 export interface SharedBotWorkflowRoutineCandidate {
   rawPipeline: string;
+  /** Lowercase hex SHA-256 of `rawPipeline`'s UTF-8 bytes. */
   pipelineContentHash: string;
+  /** The inputs the creator set on the routine, by name only. */
   inputNames: readonly string[];
 }
 
@@ -31,6 +55,11 @@ export type SharedBotWorkflowRoutineCheck =
   | { ok: true }
   | { ok: false; error: string };
 
+/**
+ * Stands in for the copy's id, which the installer sets as `bot_id`. A
+ * valid custom Bot id that no Bot has (a ULID of time zero), so the check
+ * never depends on the sharer's id.
+ */
 export const SHARED_BOT_COPY_ID_PLACEHOLDER = `bot_${'0'.repeat(26)}`;
 
 export const SHARED_BOT_WORKFLOW_UNREADABLE_MESSAGE =
@@ -52,6 +81,7 @@ export const SHARED_BOT_WORKFLOW_INPUTS_MESSAGE =
 
 const START_CHAT_STEP = 'builtin/create-bot-entry';
 
+/** The steps a shared workflow may use, each with its closed `with` keys. */
 export const SHARED_BOT_WORKFLOW_STEPS: Readonly<
   Record<
     string,
@@ -136,6 +166,10 @@ function onlyKeys(
   return Object.keys(value).every((key) => allowed.has(key));
 }
 
+/**
+ * Whether a step output reference names `key` of an earlier Start chat step
+ * of the same job.
+ */
 function namesStartChatOutput(
   value: unknown,
   key: 'task_id' | 'chat_id',
@@ -146,6 +180,12 @@ function namesStartChatOutput(
   return match !== null && match[2] === key && startChatSteps.has(match[1]);
 }
 
+/**
+ * Whether any object or list is reached twice. A YAML alias parses to a
+ * shared reference, so one line of text can stand for a large tree; this
+ * single pass visits each node once, so the checks after it, and the
+ * normalizer, only ever see as much as the text spells out.
+ */
 function sharesANode(root: unknown): boolean {
   const seen = new WeakSet<object>();
   const pending: unknown[] = [root];
@@ -160,7 +200,10 @@ function sharesANode(root: unknown): boolean {
   return false;
 }
 
+/** W3 to W5: the allow-list walk over every job and step. */
 function carriedContentProblem(pipeline: Pipeline): string | null {
+  // `parsePipelineText` checks only the top level, so everything below it
+  // is read as unknown.
   const document: Record<string, unknown> = { ...pipeline };
   if (!onlyKeys(document, PIPELINE_KEYS))
     return SHARED_BOT_WORKFLOW_STEP_MESSAGE;
@@ -185,6 +228,9 @@ function carriedContentProblem(pipeline: Pipeline): string | null {
       if (contract === undefined) return SHARED_BOT_WORKFLOW_STEP_MESSAGE;
       const inputs: unknown = step.with ?? {};
       if (!isRecord(inputs)) return SHARED_BOT_WORKFLOW_STEP_MESSAGE;
+      // CAN-7401, before the key check so the person sees the local message:
+      // the copy is always a custom Bot, and a grouped Start chat step never
+      // runs in one.
       if (uses === START_CHAT_STEP && 'group' in inputs)
         return SCHEDULE_BOT_GROUP_MESSAGE;
       const keys = Object.keys(inputs);
@@ -198,6 +244,7 @@ function carriedContentProblem(pipeline: Pipeline): string | null {
         keys.some((key) => !isScalar(inputs[key]))
       )
         return SHARED_BOT_WORKFLOW_STEP_MESSAGE;
+      // W4: every Bot, task and chat a step names is the copy's own.
       if (
         'bot_id' in inputs &&
         !(
@@ -220,13 +267,17 @@ function carriedContentProblem(pipeline: Pipeline): string | null {
   return null;
 }
 
+/** W6 to W10, on a workflow that passed the walk. */
 function scheduleProblem(
   pipeline: Pipeline,
   inputNames: readonly string[],
 ): string | null {
   const event = scheduleRunEvent(getTriggerTypes(pipeline.on));
   if (event === 'unsupported') return SCHEDULE_TRIGGER_REQUIRED_MESSAGE;
+  // A Workflow-only definition runs on a timed fire only after a person
+  // approves the stored copy, which an installed copy doesn't have.
   if (event !== 'dispatch') return SHARED_BOT_WORKFLOW_MANUAL_MESSAGE;
+  // A Bot's routine runs with no project, as the routine form saves it.
   const target = resolveAutomationTargetRequirement(
     'worktree_pipeline',
     undefined,
@@ -242,6 +293,9 @@ function scheduleProblem(
     getNormalizedTriggerInputDefs(normalizePipeline(pipeline), event) ?? {};
   const has = (name: string): boolean =>
     Object.prototype.hasOwnProperty.call(declared, name);
+  // r4 #3: `bot_id` is free text, so a choice listing the sharer's id, or
+  // any other type, can't bind to the copy. With no default, a run that
+  // isn't given one never falls back to a Bot the text names.
   const botInput = has('bot_id') ? declared.bot_id : undefined;
   if (
     botInput === undefined ||
@@ -251,6 +305,7 @@ function scheduleProblem(
     return SHARED_BOT_WORKFLOW_BOT_INPUT_MESSAGE;
   if (inputNames.some((name) => name === 'bot_id' || !has(name)))
     return SHARED_BOT_WORKFLOW_INPUT_NAME_MESSAGE;
+  // The executor's own rules, with the only value the copy provides.
   try {
     resolvePipelineInputs(declared, { bot_id: SHARED_BOT_COPY_ID_PLACEHOLDER });
   } catch {
@@ -272,6 +327,8 @@ async function routineProblem(raw: unknown): Promise<string | null> {
   const bytes = new TextEncoder().encode(rawPipeline);
   if (
     bytes.length > PIPELINE_PACKAGE_MAX_FILE_BYTES ||
+    // The copy's pipeline store keeps no longer text (CAN-9550 slice 3), so
+    // the install could never write it.
     rawPipeline.length > PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH ||
     names.length > SHARED_BOT_MAX_WORKFLOW_INPUT_NAMES ||
     !names.every((name): name is string => typeof name === 'string')
@@ -289,6 +346,12 @@ async function routineProblem(raw: unknown): Promise<string | null> {
   return carriedContentProblem(pipeline) ?? scheduleProblem(pipeline, names);
 }
 
+/**
+ * Whether one shared workflow routine can be created and run on a fresh
+ * copy using only what the share carries. Pure and deterministic; never
+ * throws. Takes `unknown`, so a caller may pass an untrusted value; a valid
+ * one is a {@link SharedBotWorkflowRoutineCandidate}.
+ */
 export async function checkSharedBotWorkflowRoutine(
   candidate: unknown,
 ): Promise<SharedBotWorkflowRoutineCheck> {

@@ -3,6 +3,9 @@ import * as fs from 'node:fs';
 import type { PluginCopyProvenance } from '@canopy/protocol/plugins';
 
 const SSH_LOGIN_SCHEME = /^(?:ssh|git\+ssh|ssh\+git)$/i;
+// Git sends only `scheme://` to a remote helper. libcurl then skips extra `/`
+// and `\` (https:///user:token@host) and splits userinfo at an `@` before the
+// first `/`, `?` or `#`, backslashes included.
 const REMOTE_ADDRESS = /^(\s*([a-z][a-z\d+.-]*):\/\/[\\/]*)([^/?#]*)([^?#]*)/i;
 const WHATWG_SPECIAL_PROTOCOL = /^(?:https?|ftp|wss?):$/i;
 
@@ -14,10 +17,16 @@ function parseUrl(value: string): URL | undefined {
   }
 }
 
+/**
+ * Redact remote URL secrets, retaining literal file paths and repository-selecting
+ * SSH logins. Returns '' (no provenance URL) when a secret-bearing URL cannot be
+ * sanitized; callers still install and refresh.
+ */
 export function stripPluginSourceCredentials(source: string): string {
   const helper = /^(\s*(?:[a-z][a-z\d+.-]*::)+)([\s\S]*)$/i.exec(source);
   const helperPrefix = helper?.[1] ?? '';
   const address = helper?.[2] ?? source;
+  // Git treats file:// # and ? as path characters, not URL delimiters.
   if (/^\s*file:\/\//i.test(address)) return source;
   const remote = REMOTE_ADDRESS.exec(address);
   let stripped = address;
@@ -33,9 +42,11 @@ export function stripPluginSourceCredentials(source: string): string {
   const parsed = parseUrl(stripped);
   const special =
     parsed !== undefined && WHATWG_SPECIAL_PROTOCOL.test(parsed.protocol);
+  // The URL parser drops tabs and newlines, which can still expose a login.
   const hiddenLogin =
     special && (parsed.username !== '' || parsed.password !== '');
   if (stripped === address && !hiddenLogin) return source;
+  // Only an unparseable special-scheme URL reaches here unsanitized.
   if (!special)
     return remote && !WHATWG_SPECIAL_PROTOCOL.test(`${remote[2]}:`)
       ? helperPrefix + stripped
@@ -47,7 +58,9 @@ export function stripPluginSourceCredentials(source: string): string {
   return helperPrefix + parsed.href;
 }
 
+/** Only these fully qualified GitHub transports prove repository aliases. */
 function normalizePluginSource(source: string): string {
+  // Git transport names and SSH logins are not host/repository case aliases.
   if (!/^(?:https:\/\/|git@|ssh:\/\/git@)/.test(source)) return source;
   const github =
     /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com(?::22)?\/)([a-z\d](?:[a-z\d-]*[a-z\d])?\/[\w.-]+)\/*$/i.exec(
@@ -64,6 +77,7 @@ export function matchPluginSources(
   advertised: string,
   sourceIdentityComplete: boolean,
 ): 'exact' | 'alias' | 'different' {
+  // Display redaction can lose repository syntax. Never use it as identity proof.
   if (
     sourceIdentityComplete !== true &&
     !/^file:/i.test(recorded) &&
@@ -88,6 +102,7 @@ function headReference(head: string): string | undefined {
     : undefined;
 }
 
+/** Standard downloaded clones use the files ref backend; no Git process on resolution. */
 function copyHead(root: string, readText: ReadText): string | undefined {
   try {
     const git = path.join(root, '.git');
@@ -115,6 +130,7 @@ const GIT_CONFIG_ESCAPES: Readonly<Record<string, string>> = {
   '"': '"',
 };
 
+/** Decodes one config value as Git's parser does; undefined where Git rejects it. */
 function gitConfigValue(text: string, start: number): string | undefined {
   let value = '';
   let trimTo: number | undefined;
@@ -151,6 +167,7 @@ function gitConfigValue(text: string, start: number): string | undefined {
   }
 }
 
+/** Any section's `refStorage`, matching the lenient check this replaced. */
 function usesReftable(config: string): boolean {
   for (const key of config.matchAll(
     /^[ \t]*(?:\[[^\]\n]*\][ \t]*)?([a-z][a-z\d-]*)[ \t]*=/gim,
@@ -166,6 +183,8 @@ function usesReftable(config: string): boolean {
 
 function hasOpaqueGitLayout(root: string, readText: ReadText): boolean {
   const git = path.join(root, '.git');
+  // Do not turn a valid Git layout this lightweight reader cannot inspect into
+  // a reinstall loop. Standard files-backed clones still require their HEAD.
   return (
     /^gitdir: /m.test(readText(git) ?? '') ||
     usesReftable(readText(path.join(git, 'config')) ?? '')
@@ -177,6 +196,8 @@ export function isUsablePluginCopy(
   provenance: PluginCopyProvenance | undefined,
   readText: ReadText,
 ): boolean {
+  // Legacy imports (including source-only provenance reconstructed on refresh)
+  // had no manifest/HEAD requirement. Verify only copies with a recorded commit.
   if (!provenance?.commit) return true;
   try {
     if (provenance.manifestRequired !== false) {
@@ -203,6 +224,7 @@ async function readTextAsync(filePath: string): Promise<string | null> {
   }
 }
 
+/** Electron uses async I/O; the synchronous resolver remains worker-only. */
 export async function isUsablePluginCopyAsync(
   cachePath: string,
   provenance: PluginCopyProvenance | undefined,

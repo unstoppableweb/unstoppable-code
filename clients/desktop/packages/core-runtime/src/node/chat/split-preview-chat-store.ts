@@ -1,4 +1,5 @@
-import { dirname, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { normalizeLegacyPersistedChatTab } from '@canopy/agent-transcript/chat-state/persisted-chat-state';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import { CanopyOperationError } from '../../runtime/errors';
@@ -8,7 +9,6 @@ import {
   type ChatMigrationEntry,
 } from './storage/chat-storage-v2';
 import { ChatTranscriptLog } from './storage/chat-transcript-log';
-import { confinedFsFor } from './storage/confined-fs';
 
 export interface SplitPreviewChatTabRecord {
   readonly id: string;
@@ -96,9 +96,7 @@ function isSplitPreviewArchivedChatRecord(
 
 async function readOptionalJsonFile(filePath: string): Promise<unknown> {
   try {
-    return JSON.parse(
-      await confinedFsFor(dirname(filePath)).readFile(filePath, 'utf8'),
-    );
+    return JSON.parse(await readFile(filePath, 'utf8'));
   } catch (error) {
     if (isMissingFileError(error)) return null;
     throw error;
@@ -108,8 +106,7 @@ async function readOptionalJsonFile(filePath: string): Promise<unknown> {
 function projectV2IndexEntryToLegacyTab(
   entry: ChatIndexEntry,
 ): SplitPreviewChatTabRecord {
-  const { transcript, copiedFrom: _copiedFrom, ...metadata } = entry;
-  void _copiedFrom;
+  const { transcript, ...metadata } = entry;
   const normalized = normalizeLegacyPersistedChatTab({
     ...metadata,
     messages: [],
@@ -138,6 +135,14 @@ function messageAttachmentPaths(message: PersistedChatMessage): string[] {
   return paths;
 }
 
+/**
+ * Read-only chat store readers for `core.workspace.splitTemporary.preview`
+ * supporting both canonical V2 (`ChatStorageV2` v2/v3/v4 indexes +
+ * `ChatTranscriptLog`) and legacy V1 JSON files. Produces the exact own-property
+ * tab projection used by `ChatStateService.getCompatibilityTabs` so
+ * `previewRevision` matches legacy `previewSplitTemporaryWorkspaceWorktree`
+ * byte-for-byte.
+ */
 export function createSplitPreviewChatStoreReaders(
   workspacesRoot: string,
 ): SplitPreviewChatStoreReaders {
@@ -237,6 +242,10 @@ export function createSplitPreviewChatStoreReaders(
   };
 }
 
+/**
+ * Seeds a canonical V2 chat scope for split-preview daemon tests without
+ * importing `chat-storage-v2` into `apps/core-daemon/src` (S4 boundary).
+ */
 export async function seedSplitPreviewV2ChatScopeForTest(input: {
   readonly workspacesRoot: string;
   readonly workspaceId: string;

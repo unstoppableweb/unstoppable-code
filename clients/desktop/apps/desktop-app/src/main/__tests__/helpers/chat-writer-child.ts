@@ -1,4 +1,14 @@
+/**
+ * Parent side of the CAN-7176 child chat writer: starts the writer as its own
+ * Node process (the electron-refusing preload hooks plus the repository's tsx
+ * loader, no bundling), sends it workload steps over a Unix socket, and kills
+ * it with SIGKILL. Each writer leads its own process group (spawned detached,
+ * pgid = pid) under a hard timeout. Only the groups this module started are
+ * ever signalled, never a process by name, and each kill waits for the
+ * writer to exit.
+ */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { statSync } from 'node:fs';
 import { once } from 'node:events';
 import { createConnection, type Socket } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
@@ -7,16 +17,42 @@ import { createInterface } from 'node:readline';
 import type { R0KillableWriterHost } from './chat-r0-commit-workload';
 
 const REPO_ROOT = resolve(__dirname, '../../../../../..');
-const CHILD_PRELOAD = pathToFileURL(
+export const CHILD_PRELOAD = pathToFileURL(
   join(__dirname, 'chat-writer-child-preload.ts'),
 ).href;
 const CHILD_ENTRY = join(__dirname, 'chat-writer-child-entry.ts');
 
+/**
+ * The Electron binary the package unpacks when plain Node loads it, as
+ * identity and modification time per path, or `absent`. A suite compares
+ * it before and after, so an unpack cannot happen silently.
+ */
+export function electronBinarySnapshot(): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const name of ['dist', 'path.txt']) {
+    const path = join(REPO_ROOT, 'node_modules', 'electron', name);
+    try {
+      const stats = statSync(path);
+      result[name] = `${stats.ino}:${stats.mtimeMs}`;
+    } catch {
+      result[name] = 'absent';
+    }
+  }
+  return result;
+}
+
+/**
+ * A writer still running after this long is killed with its group. Every
+ * suite reaps its writers after each test, so this is only a backstop for a
+ * reap that never ran: it must outlast the suite's per-test budget, or it
+ * kills a slow but healthy cold start mid-test.
+ */
 const HARD_TIMEOUT_MS = 150_000;
 
+/** macOS caps a Unix socket path at 104 bytes, including the terminator. */
 const MAX_SOCKET_PATH_BYTES = 103;
 
-function socketPathFor(directory: string): string {
+export function socketPathFor(directory: string): string {
   const path = join(directory, 'w.sock');
   const bytes = Buffer.byteLength(path);
   if (bytes > MAX_SOCKET_PATH_BYTES)
@@ -34,18 +70,24 @@ export interface Reply {
 
 export interface ChildWriter {
   readonly pid: number;
+  /** Sends one step; resolves with its reply, rejects if the writer dies first. */
   send(step: number): Promise<Reply>;
+  /** Resolves with the boundary once the writer prints its pause marker. */
   readonly paused: Promise<string>;
+  /** SIGKILLs this writer's process group and waits for the writer to exit. */
   kill(): Promise<void>;
 }
 
 interface Started {
   child: ChildProcess;
+  /** The writer's process group: it is the group leader, so pgid = pid. */
   pgid: number;
   timeout: ReturnType<typeof setTimeout>;
 }
 
+/** Every writer this module started that has not been reaped, by pgid. */
 const started = new Map<number, Started>();
+/** Every process group this module ever started, reaped or not. */
 const groups = new Set<number>();
 
 function groupAlive(pgid: number): boolean {
@@ -57,6 +99,7 @@ function groupAlive(pgid: number): boolean {
   }
 }
 
+/** Process groups this module started that still have a live member. */
 export function liveChildGroups(): number[] {
   return [...groups].filter(groupAlive);
 }
@@ -64,7 +107,9 @@ export function liveChildGroups(): number[] {
 function killGroup(pgid: number): void {
   try {
     process.kill(-pgid, 'SIGKILL');
-  } catch {}
+  } catch {
+    // The group has already gone.
+  }
 }
 
 async function stop({ child, pgid, timeout }: Started): Promise<void> {
@@ -79,6 +124,10 @@ async function stop({ child, pgid, timeout }: Started): Promise<void> {
   started.delete(pgid);
 }
 
+/**
+ * The child writer as the crash workload's killable host. Its socket sits
+ * beside the writer's root, which keeps the path under the macOS limit.
+ */
 export const childWriterHost: R0KillableWriterHost = {
   start: ({ at, pauseStep, pauseAt }) =>
     startChildWriter({
@@ -89,6 +138,7 @@ export const childWriterHost: R0KillableWriterHost = {
     }),
 };
 
+/** Kills and reaps every writer this module started. */
 export async function reapChildWriters(): Promise<void> {
   await Promise.all([...started.values()].map(stop));
 }

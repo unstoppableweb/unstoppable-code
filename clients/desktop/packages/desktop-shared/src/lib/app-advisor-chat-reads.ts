@@ -24,6 +24,13 @@ import {
 } from '@canopy/execution-engine/lib/codex-speed';
 import { flattenMcpServerRows } from './mcp-server-rows';
 
+/*
+ * App Advisor's chat read results (CAN-5999), shared by the renderer
+ * dispatcher and Electron main so a moved read answers exactly as the
+ * renderer did. Callers load the tabs, transcripts and inventories; these
+ * functions shape the answer.
+ */
+
 export const CHAT_HISTORY_DEFAULT_LIMIT = 20;
 export const CHAT_HISTORY_MAX_LIMIT = 100;
 export const CHAT_PLUGIN_LIST_DEFAULT_LIMIT = 50;
@@ -31,11 +38,7 @@ export const CHAT_PLUGIN_LIST_MAX_LIMIT = 200;
 export const STANDALONE_LIST_DEFAULT_LIMIT = 50;
 export const STANDALONE_LIST_MAX_LIMIT = 200;
 
-export interface AdvisorUnreadTabFields {
-  pluginSelectionsUnread?: true;
-  sessionUnread?: true;
-}
-
+/** A chat tab as these reads see it: the renderer's tab, or main's stored tab with its runtime status. */
 export type AdvisorChatTab = Pick<
   PersistedChatTab,
   | 'id'
@@ -46,12 +49,11 @@ export type AdvisorChatTab = Pick<
   | 'filePath'
   | 'readOnly'
   | 'staleSessionDetected'
-> &
-  AdvisorUnreadTabFields & {
-    messages: readonly PersistedChatMessage[];
-    status: 'idle' | 'streaming' | 'error';
-    queuedMessages: readonly unknown[];
-  };
+> & {
+  messages: readonly PersistedChatMessage[];
+  status: 'idle' | 'streaming' | 'error';
+  queuedMessages: readonly unknown[];
+};
 
 export interface AdvisorChatHistoryTarget {
   projectId: string;
@@ -90,6 +92,7 @@ export interface AvailablePluginRow {
   selected: boolean;
 }
 
+/** The plugin inventories a plugin list reads, each as its window IPC answers. */
 export interface AdvisorPluginInventories {
   skills: {
     success: boolean;
@@ -126,6 +129,7 @@ function jsonValue(value: unknown): AppAdvisorJson {
   return z.json().parse(JSON.parse(JSON.stringify(value ?? null)));
 }
 
+/** An empty selection set, in the shape the renderer's chat store writes. */
 export function emptyChatTabPluginSelections(): ChatTabPluginSelections {
   return {
     collectionIds: [],
@@ -168,6 +172,10 @@ export function clampChatHistoryLimit(limit: number | undefined): number {
   return clampLimit(limit, CHAT_HISTORY_DEFAULT_LIMIT, CHAT_HISTORY_MAX_LIMIT);
 }
 
+/**
+ * The label a user already associates with a chat: a custom title, then the
+ * generated description, then the creation title, then the id.
+ */
 export function getChatTabLabel(
   tab: Pick<PersistedChatTab, 'id' | 'title' | 'description' | 'customTitle'>,
 ): string {
@@ -197,17 +205,6 @@ export function lastUserMessageResult(tab: AdvisorChatTab): AppAdvisorJson {
 export function chatSessionResult(
   tab: AdvisorChatTab,
 ): Record<string, AppAdvisorJson> {
-  if (tab.sessionUnread)
-    return {
-      state: 'unknown',
-      expired: null,
-      readOnly: tab.readOnly === true,
-      canHandOff: null,
-      undeliveredMessagePresent: null,
-      undeliveredMessageLength: null,
-      undeliveredFileReferenceCount: null,
-      undeliveredInputMode: null,
-    };
   const staleSession = tab.staleSessionDetected;
   return {
     state: staleSession
@@ -393,6 +390,10 @@ export function chatTabSummaryResult(
   };
 }
 
+/**
+ * A worktree's tabs as list_tabs answers. `unsavedChanges(tabId)` reports a
+ * file tab's unsaved edits; null when that cannot be known.
+ */
 export function worktreeTabsResult(
   projectId: string,
   worktreeId: string,
@@ -466,6 +467,7 @@ function pluginRowMatches(
   return haystack.includes(query.toLowerCase());
 }
 
+/** The plugin list a list_plugins read answers, from the loaded inventories. */
 export function availablePluginListResult(
   inventories: AdvisorPluginInventories,
   currentSelections: ChatTabPluginSelections | null,
@@ -585,13 +587,9 @@ export function standaloneProjectSummary(
 }
 
 export function standaloneChatSummary(
-  chat: StandaloneChatMeta &
-    Pick<AdvisorUnreadTabFields, 'pluginSelectionsUnread'>,
+  chat: StandaloneChatMeta,
   workEntryId?: string | null,
   groupId?: string,
-  hasPluginSelections: boolean | null = chat.pluginSelectionsUnread
-    ? null
-    : chat.pluginSelections !== undefined,
 ): AppAdvisorJson {
   return {
     id: chat.id,
@@ -604,7 +602,8 @@ export function standaloneChatSummary(
     providerType: chat.providerType ?? '',
     archived: chat.archived === true,
     archivedAt: chat.archivedAt ?? '',
-    hasPluginSelections,
+    hasPluginSelections: chat.pluginSelections !== undefined,
+    // Owning Work Entry for live cowork chats; null = legacy archived chat.
     ...(workEntryId !== undefined ? { workEntryId } : {}),
   };
 }
@@ -630,12 +629,14 @@ export function standaloneWorkspaceListResult<T>(
   };
 }
 
+/** The name a chat tab shows in the tab strips. */
 export function chatTabStripLabel(
   tab: Pick<PersistedChatTab, 'title' | 'description' | 'customTitle'>,
 ): string {
   return chatTabLabel(tab);
 }
 
+/** A chat tab with the settings App Advisor's setters report. */
 export type AdvisorChatSettingsTab = AdvisorChatTab &
   Pick<
     PersistedChatTab,
@@ -704,6 +705,7 @@ export function pluginSelectionsResult(
   return result;
 }
 
+/** Whether App Advisor can read or change a Codex speed on this chat tab. */
 export function tabUsesCodexSpeed(
   tab: Pick<AdvisorChatSettingsTab, 'providerType' | 'model'>,
 ): boolean {
@@ -715,6 +717,7 @@ export function tabUsesCodexSpeed(
   );
 }
 
+/** The Codex speed a tab requests: its config's speed, then the legacy boolean, else Regular. */
 export function tabRequestedCodexSpeed(
   tab: Pick<AdvisorChatSettingsTab, 'modelConfig' | 'codexFastModeEnabled'>,
 ): CodexSpeed {
@@ -729,39 +732,29 @@ export function chatSettingsResult(target: {
   worktreeId: string;
   chatId: string;
   tab: AdvisorChatSettingsTab;
-  pluginSelectionsError?: string;
-  settingsAvailable?: boolean;
 }): Record<string, AppAdvisorJson> {
-  const settingsAvailable = target.settingsAvailable !== false;
   return {
     projectId: target.projectId,
     worktreeId: target.worktreeId,
     chatId: target.chatId,
     title: target.tab.title,
-    ...(settingsAvailable && {
-      planMode: target.tab.planMode === true,
-      thinkingLevel:
-        target.tab.modelConfig?.thinkingLevel ??
-        target.tab.thinkingLevel ??
-        null,
-    }),
+    planMode: target.tab.planMode === true,
+    thinkingLevel:
+      target.tab.modelConfig?.thinkingLevel ?? target.tab.thinkingLevel ?? null,
     model: target.tab.model ?? '',
     providerType: target.tab.providerType ?? '',
-    ...(target.pluginSelectionsError
-      ? { pluginSelectionsError: target.pluginSelectionsError }
-      : {
-          pluginSelections: pluginSelectionsResult(
-            target.tab.pluginSelections ?? emptyChatTabPluginSelections(),
-          ),
-        }),
+    pluginSelections: pluginSelectionsResult(
+      target.tab.pluginSelections ?? emptyChatTabPluginSelections(),
+    ),
     session: chatSessionResult(target.tab),
     agentTurn: latestTurnInspection(target.tab),
-    ...(settingsAvailable && tabUsesCodexSpeed(target.tab)
+    ...(tabUsesCodexSpeed(target.tab)
       ? { speed: tabRequestedCodexSpeed(target.tab) }
       : {}),
   };
 }
 
+/** Selections with one plugin row turned on or off, sorted as the chat store writes them. */
 export function updatePluginSelection(
   selections: ChatTabPluginSelections,
   kind: PluginRowKind,

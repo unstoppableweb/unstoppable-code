@@ -42,6 +42,17 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 
+/*
+ * Electron main's pipeline package operations on the daemon (CAN-9910 S6):
+ * - `core.pipeline.package.installs.list`
+ * - `core.pipeline.package.readiness.get`
+ * - `core.pipeline.package.dismissal.list`
+ * - `core.pipeline.package.dismissal.set`
+ * - `core.pipeline.packageInstalls.{upsert,remove,insertIfAbsent,
+ *   repinLocalContent,restore,releasePackage}` run on core-daemon, the only
+ *   writer of the install ledger and its lock.
+ */
+
 export const DAEMON_PIPELINE_PACKAGE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -109,6 +120,7 @@ async function onSession<T>(
 function rethrowDaemonError(error: unknown): never {
   const reason = daemonUnreachableReason(error);
   if (reason !== null) {
+    // A lost connection is already tracked by the lease's restart attempt.
     if (reason !== 'connection_lost') {
       getElectronDaemonHealth().observe({ kind: 'unreachable', reason });
     }
@@ -123,6 +135,8 @@ function rethrowDaemonError(error: unknown): never {
       error instanceof CanopyOperationError) &&
     error.payload.kind === 'permission_denied'
   ) {
+    // An attached desktop may lack the spawning desktop's proven-peer grants.
+    // Keep the refusal closed and expose an unavailable host capability.
     throw new CanopyOperationError(
       {
         kind: 'capability_unavailable',
@@ -167,6 +181,8 @@ export async function getPipelinePackageReadinessInDaemon(
   }
 }
 
+// Keep both passes on the same proven-peer session. The renderer can only
+// supply packages, never probe observations or an operation envelope.
 export async function reviewTemplatePackagesInDaemon(
   packages: PipelinePackageReviewParams['packages'],
   observe: (
@@ -223,8 +239,8 @@ export async function listPipelinePackageDismissalsInDaemon(
 export async function setPipelinePackageDismissalsInDaemon(
   scope: PipelinePackageDismissalScope,
   dismissals: PipelinePackageDismissalSetParams['dismissals'],
+  idempotencyKey = randomUUID(),
 ): Promise<PipelinePackageDismissalSetResult> {
-  const idempotencyKey = randomUUID();
   try {
     return await onSession(
       (session) =>
@@ -255,6 +271,12 @@ const INSTALL_WRITE_GRANTS = [
   PIPELINE_PACKAGE_GRANTS.write,
 ] as const;
 
+/**
+ * The row the daemon stores, never the caller's object, so fields the ledger
+ * does not keep are dropped here as the daemon writer drops them. A
+ * parseable but oversized legacy `installedAt` is sent as its ISO form; the
+ * writer matches a stored row in that same form (restore, release).
+ */
 function normalizedInstallRecord(
   record: CapabilityPackageInstallRecordV1,
 ): CapabilityPackageInstallRecordV1 {
@@ -266,8 +288,16 @@ function normalizedInstallRecord(
   };
 }
 
+/** Waits before each resend of a write whose reply was lost. */
 const KEYED_RESEND_DELAYS_MS = [250, 1_000, 2_500] as const;
 
+/**
+ * Sends one install ledger write, resending it under the SAME idempotency
+ * key while the daemon is unreachable or asks for that key again. The daemon
+ * answers a resent key with the first send's result, so a write that
+ * committed before its reply was lost is never applied twice, and a later
+ * write for the same owner is never undone by the resend.
+ */
 async function sendInstallWrite<T>(
   send: (
     session: ElectronDaemonClient,
@@ -290,10 +320,11 @@ async function sendInstallWrite<T>(
   }
 }
 
+/** Records (or replaces) the owner's row in the daemon's install ledger. */
 export async function upsertPackageInstallInDaemon(
   record: CapabilityPackageInstallRecordV1,
+  idempotencyKey = randomUUID(),
 ): Promise<void> {
-  const idempotencyKey = randomUUID();
   const params = { record: normalizedInstallRecord(record) };
   let dispatchedRoot: string | undefined;
   try {
@@ -308,6 +339,11 @@ export async function upsertPackageInstallInDaemon(
       );
     });
   } catch (error) {
+    // A subject install rolls back its files on failure. After a lost reply,
+    // first check the daemon's row, including the installation time, and
+    // confirm parent-directory durability before treating it as committed.
+    // A rename is visible before a directory flush; an unconfirmed flush
+    // cannot be resolved by inspecting the visible row alone.
     if (
       dispatchedRoot !== undefined &&
       error instanceof CanopyOperationError &&
@@ -322,18 +358,27 @@ export async function upsertPackageInstallInDaemon(
         try {
           await flushDirectory(dispatchedRoot);
           return;
-        } catch {}
+        } catch {
+          // Directory durability could not be confirmed; surface the failure.
+        }
       }
     }
     throw error;
   }
 }
 
+/**
+ * Drops the owner's row from the daemon's install ledger; with
+ * `ifPackageDigest`, only while the row still pins that package.
+ */
 export async function removePackageInstallInDaemon(
   owner: CapabilityPackageInstallOwner,
-  guard: { readonly ifRecord?: CapabilityPackageInstallRecordV1 } = {},
+  guard: {
+    readonly ifRecord?: CapabilityPackageInstallRecordV1;
+    ifPackageDigest?: string;
+  } = {},
+  idempotencyKey = randomUUID(),
 ): Promise<void> {
-  const idempotencyKey = randomUUID();
   await sendInstallWrite((session) =>
     session.instruction(
       'core.pipeline.packageInstalls.remove',
@@ -342,16 +387,20 @@ export async function removePackageInstallInDaemon(
         ...(guard.ifRecord
           ? { ifRecord: normalizedInstallRecord(guard.ifRecord) }
           : {}),
+        ...(guard.ifPackageDigest !== undefined
+          ? { ifPackageDigest: guard.ifPackageDigest }
+          : {}),
       },
       { metadata: { idempotencyKey } },
     ),
   );
 }
 
+/** Records the row only when the owner has none; true when it was recorded. */
 export async function insertPackageInstallIfAbsentInDaemon(
   record: CapabilityPackageInstallRecordV1,
+  idempotencyKey = randomUUID(),
 ): Promise<boolean> {
-  const idempotencyKey = randomUUID();
   const params = { record: normalizedInstallRecord(record) };
   const result = await sendInstallWrite((session) =>
     session.instruction(
@@ -365,12 +414,16 @@ export async function insertPackageInstallIfAbsentInDaemon(
   return result.inserted;
 }
 
+/**
+ * Moves the owner's local content pin from `expected` to `next` while it
+ * still pins `expected`; true when the pin moved.
+ */
 export async function repinPackageInstallLocalContentInDaemon(
   owner: CapabilityPackageInstallOwner,
   expected: string,
   next: string,
+  idempotencyKey = randomUUID(),
 ): Promise<boolean> {
-  const idempotencyKey = randomUUID();
   const result = await sendInstallWrite((session) =>
     session.instruction(
       'core.pipeline.packageInstalls.repinLocalContent',
@@ -381,6 +434,11 @@ export async function repinPackageInstallLocalContentInDaemon(
   return result.repinned;
 }
 
+/**
+ * Compare-and-swap of the owner's row: while it is exactly `expected` (null:
+ * none) it becomes `replacement` (null: removed). False when the row is
+ * anything else; nothing is written then.
+ */
 export async function restorePackageInstallInDaemon(
   owner: CapabilityPackageInstallOwner,
   expected: CapabilityPackageInstallRecordV1 | null,
@@ -401,11 +459,16 @@ export async function restorePackageInstallInDaemon(
   return result.restored;
 }
 
+/**
+ * Releases a package's pipeline rows in one daemon write: while no other
+ * owner installs the package, the rows still exactly as `observed` go, all
+ * or none. Answers how many went.
+ */
 export async function releasePackageInstallsInDaemon(
   packageDigest: string,
   observed: readonly CapabilityPackageInstallRecordV1[],
+  idempotencyKey = randomUUID(),
 ): Promise<number> {
-  const idempotencyKey = randomUUID();
   const params = {
     packageDigest,
     observed: observed.map(normalizedInstallRecord),

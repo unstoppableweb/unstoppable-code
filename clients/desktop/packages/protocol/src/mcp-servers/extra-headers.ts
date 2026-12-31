@@ -1,12 +1,24 @@
+// Validation rules for the extra upstream headers a custom account MCP
+// connection stores. The cloud start route, the desktop main process and both
+// forms use these same rules; the cloud stays authoritative.
+
 export const MAX_MCP_EXTRA_HEADERS = 16;
 export const MAX_MCP_EXTRA_HEADER_NAME_LENGTH = 256;
 export const MAX_MCP_EXTRA_HEADER_VALUE_LENGTH = 4096;
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+// Printable ASCII, tab and obs-text; never CR, LF or other control characters.
 const HEADER_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
 
+/**
+ * Names the cloud proxy strips from the caller that a connection may still
+ * store. The proxy applies stored headers after its strip pass, so the
+ * caller's own value never reaches the upstream.
+ */
 export const MCP_EXTRA_HEADER_STORED_ALLOWED_STRIPPED: ReadonlySet<string> =
   new Set(['x-api-key']);
 
+// Every name the cloud proxy owns or strips (its STRIPPED_REQUEST_HEADERS
+// minus the stored-allowed set), so a stored header is never silently dropped.
 const BLOCKED_NAMES: ReadonlySet<string> = new Set([
   'authorization',
   'proxy-authorization',
@@ -37,10 +49,12 @@ export type McpExtraHeadersProblem =
   | { kind: 'invalid_value'; header: string }
   | { kind: 'value_too_long'; header: string };
 
+/** Whether the cloud refuses to store a header with this name. */
 export function isBlockedMcpExtraHeaderName(name: string): boolean {
   return BLOCKED_NAMES.has(name.toLowerCase());
 }
 
+/** The first reason extra headers would be refused, or null when valid. */
 export function mcpExtraHeadersProblem(
   value: unknown,
 ): McpExtraHeadersProblem | null {
@@ -67,6 +81,7 @@ export function mcpExtraHeadersProblem(
   return null;
 }
 
+/** Validated copy of caller-supplied extra upstream headers, or null. */
 export function parseMcpExtraHeaders(
   value: unknown,
 ): Record<string, string> | null {
@@ -76,6 +91,7 @@ export function parseMcpExtraHeaders(
     mcpExtraHeadersProblem(value) !== null
   )
     return null;
+  // fromEntries defines own properties, so a `__proto__` name stays data.
   return Object.fromEntries(
     Object.entries(value).filter(
       (entry): entry is [string, string] => typeof entry[1] === 'string',

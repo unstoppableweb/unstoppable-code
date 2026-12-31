@@ -7,7 +7,9 @@ import type {
   OrgProjectSetupProgress,
 } from '@canopy/protocol/org-projects';
 
+/** Operations run on the selected execution host; queries never resume work. */
 export interface SharedMultiRepoClient {
+  /** Explicit mutation: replay only the immutable request retained on this host. */
   readonly resume?: (
     creationKey: string,
   ) => Promise<SharedMultiRepoCreationStatus>;

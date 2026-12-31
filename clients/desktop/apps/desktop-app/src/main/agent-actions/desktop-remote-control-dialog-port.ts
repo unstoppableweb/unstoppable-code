@@ -17,9 +17,11 @@ type RemoteControlServiceLike = {
 };
 
 export interface DesktopRemoteControlDialogPortDeps {
+  /** The main window of the calling chat, or null when it has none. */
   getWindow(
     call: AgentActionCall<CanopyInjectedToolRuntime>,
   ): SendableBrowserWindow | null;
+  /** The Remote Control service, or null before it starts. */
   service(): Promise<RemoteControlServiceLike | null>;
 }
 
@@ -37,11 +39,21 @@ function isOpenWindow(
   return window !== null && !window.isDestroyed();
 }
 
+/**
+ * `remote_control.open_dialog` / `close_dialog` on desktop (CAN-7298): ask
+ * the calling chat's main window to open or close its Remote Control dialog
+ * over the one-way `remote-control:dialog-request` push. `opened` means the
+ * request was delivered, not that the dialog is on screen: the window still
+ * shows its disabled notice when its own state says Remote Control is
+ * unavailable.
+ */
 export function createDesktopRemoteControlDialogPort(
   deps: DesktopRemoteControlDialogPortDeps,
 ): AgentRemoteControlDialogPort<CanopyInjectedToolRuntime> {
   return {
     open: async (call): Promise<AgentRemoteControlDialogOpenResult> => {
+      // The window comes first, so a headless host answers
+      // surface_unavailable rather than skipped.
       const window = deps.getWindow(call);
       if (!isOpenWindow(window)) throw windowUnavailable();
       const service = await deps.service();
@@ -74,6 +86,9 @@ export const desktopRemoteControlDialogPort =
       call.host.worktreeActionRuntime?.getWindow() ??
       call.host.settingsWindow?.() ??
       null,
+    // Loaded on first use: the Remote Control runtime pulls in Electron-only
+    // modules at load, and this port is reachable from the shared
+    // agent-action host that main-process services (and their tests) import.
     service: async () => {
       const { getRemoteControlRuntime } =
         await import('../remote-control/electron-remote-control');

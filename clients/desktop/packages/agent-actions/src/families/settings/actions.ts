@@ -8,6 +8,12 @@ export const SETTINGS_ACTION_TYPES = [
   'settings.ai_gateway.update',
 ] as const;
 
+/**
+ * `settings.open` names its destination with the shared `SettingsRoute`
+ * contract, never a URL, so an agent can only open a page the route schema
+ * accepts. The route sits under `destination` because generic actions reject
+ * top-level UI-state fields such as `route` and `page`.
+ */
 export const settingsActionSchema = z.strictObject({
   type: z.literal('settings.open'),
   destination: settingsRouteSchema,

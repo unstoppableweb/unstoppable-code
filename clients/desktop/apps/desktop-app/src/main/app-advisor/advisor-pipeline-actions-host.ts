@@ -1,16 +1,21 @@
 import { stat } from 'node:fs/promises';
 import type { BrowserWindow } from 'electron';
 import { loadExecutionState } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
-import type { PipelineAgentChatAddress } from '@canopy/execution-engine/types/pipeline';
 import { toAdvisorJson as json } from './advisor-json';
 import type {
   AdvisorPipelineActionHost,
   ChatTarget,
 } from './advisor-pipeline-actions';
 
+/**
+ * The main owners behind App Advisor's moved pipeline actions (CAN-6001):
+ * the execution store, the containment-checked report and plan reader
+ * worktree chats use, main's rerun, the stored chat tabs, the send owner
+ * behind worktree-chat.send_message, main's failure debug prompt and the
+ * advisor-chat creation owner.
+ */
 export function mainAdvisorPipelineActionHost(options: {
   getWindow: () => BrowserWindow | null;
-  turnChat: PipelineAgentChatAddress;
   readTabs: AdvisorPipelineActionHost['readTabs'];
   sendToChat: (target: ChatTarget, text: string) => Promise<void>;
   revealChat: (target: ChatTarget) => Promise<void>;
@@ -40,7 +45,6 @@ export function mainAdvisorPipelineActionHost(options: {
       return json(
         await rerunPipelineExecutionFromMain({
           executionId,
-          turnChat: options.turnChat,
           getWindow: options.getWindow,
         }),
       );

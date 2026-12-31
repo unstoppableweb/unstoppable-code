@@ -1,14 +1,19 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { getAppErrorDefinition } from '@canopy/protocol/app-errors';
 import {
   SkillHostReplySchema,
+  skillHostFailureCode,
   type SkillHostReply,
   type SkillHostRequest,
 } from '@canopy/protocol/canopy-core';
 import type { SharedSkillDetail } from '@canopy/desktop-shared/types/skills';
+import { screenSharedSkillBytes } from '@canopy/ui-shared/lib/skill-byte-screen';
 import * as sharedItems from '../canopy-cloud/shared-item-subscriptions';
+import * as installFailures from '../lib/install-failure-reporting';
 import { getSkillDir } from './paths';
+import * as risk from './risk';
 import { runSkillMutation } from './skill-mutations';
 import * as installContext from './skill-install-context';
 import { handleSkillHostContextRequest } from './skill-host-responder-context';
@@ -23,15 +28,41 @@ import {
   hasPrototypeKey,
 } from './skill-host-responder-origin';
 import {
+  PROTOTYPE_KEYS,
   ResponderRefusedError,
   classifySkillHostErrorReason,
   type SkillHostRefusalReason,
 } from './skill-host-responder-protocol';
-import { screenSkillText, type SkillTextScreen } from './skill-text-screen';
+
+/*
+ * CAN-9911: Electron main's responder for `core.catalog.skillHost.requests` ->
+ * `core.catalog.skillHost.respond`. Runs over main's pinned proven owner
+ * connection. Dispatches only the closed wire methods: context, uninstall and
+ * receipt methods go to `skill-host-responder-context.ts`, origin-copy methods
+ * to `skill-host-responder-origin.ts`, and the shared/public/risk/failure
+ * methods are served here. Shared skill bytes are screened with
+ * `screenSharedSkillBytes` before any text crosses, scoped shares are refused
+ * on the public path, non-integer socketAlerts are coerced, prototype keys
+ * are rejected, in-flight work and stored read/undo maps are bounded, and
+ * deadlines are enforced both before execution and after schema validation
+ * so late bytes never leave Electron main.
+ */
 
 const MAX_IN_FLIGHT = 64;
 const MAX_STORED_READS = 256;
 const MAX_STORED_UNDOS = 256;
+
+function screenBytesOrThrow(rawSkill: string): void {
+  let verdict: ReturnType<typeof screenSharedSkillBytes>;
+  try {
+    verdict = screenSharedSkillBytes(rawSkill);
+  } catch {
+    throw new ResponderRefusedError('denied');
+  }
+  if (!verdict.ok) {
+    throw new ResponderRefusedError('denied');
+  }
+}
 
 function onceUndo(undo: () => Promise<void>): () => Promise<void> {
   let run: Promise<void> | undefined;
@@ -42,6 +73,7 @@ function sha256Hex(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
+/** Whether `<source>/<name>`'s SKILL.md is on disk with `expected` content. */
 async function installedSkillMatches(
   localId: string,
   expected: string,
@@ -63,7 +95,6 @@ async function installedSkillMatches(
 
 export interface SkillHostResponderDeps {
   readonly now?: () => number;
-  readonly screenSkillText?: SkillTextScreen;
   readonly getSharedSkill?: (skillId: string) => Promise<SharedSkillDetail>;
   readonly getPublicSkillShareSnapshot?: (externalId: string) => Promise<{
     readonly name: string;
@@ -99,7 +130,6 @@ export function createSkillHostResponder(
   deps: SkillHostResponderDeps = {},
 ): SkillHostResponder {
   const now = deps.now ?? Date.now;
-  const screen = deps.screenSkillText ?? screenSkillText;
   const reads = new Map<string, SharedSkillDetail>();
   const undos = new Map<string, () => Promise<void>>();
   const inFlight = new Set<AbortController>();
@@ -141,6 +171,73 @@ export function createSkillHostResponder(
     if (delegated) return { reply: delegated };
 
     switch (request.method) {
+      case 'fetchRiskAssessment': {
+        const rawRisks = await risk.fetchRiskAssessment(request.params.source, [
+          ...request.params.skillNames,
+        ]);
+        const risks: Record<
+          string,
+          {
+            level: 'safe' | 'low' | 'medium' | 'high' | 'critical' | 'unknown';
+            socketAlerts: number | null;
+          }
+        > = {};
+        for (const [name, entry] of Object.entries(rawRisks)) {
+          if (PROTOTYPE_KEYS.has(name) || !entry) continue;
+          const rawAlerts = entry.socketAlerts;
+          const socketAlerts =
+            typeof rawAlerts === 'number' &&
+            Number.isSafeInteger(rawAlerts) &&
+            rawAlerts >= 0
+              ? rawAlerts
+              : null;
+          risks[name] = { level: entry.level, socketAlerts };
+        }
+        return {
+          reply: {
+            ...head,
+            method: 'fetchRiskAssessment',
+            result: { risks },
+          },
+        };
+      }
+
+      case 'reportInstallFailure': {
+        const failure = new Error(request.params.code);
+        const reported = installFailures.reportInstallFailure(
+          failure,
+          request.params.source,
+        );
+        const appError = reported.appError;
+        if (!appError) {
+          return {
+            reply: {
+              ...head,
+              method: 'reportInstallFailure',
+              result: {},
+            },
+          };
+        }
+        const code = skillHostFailureCode(appError.code);
+        const waits = getAppErrorDefinition(code).recovery === 'wait';
+        return {
+          reply: {
+            ...head,
+            method: 'reportInstallFailure',
+            result: {
+              appError: {
+                code,
+                referenceId: appError.referenceId,
+                occurredAt: appError.occurredAt,
+                ...(waits && appError.retryAt !== undefined
+                  ? { retryAt: appError.retryAt }
+                  : {}),
+              },
+            },
+          },
+        };
+      }
+
       case 'recordSharedItemInstall.shared':
         sharedItems.recordSharedItemInstall({
           kind: 'skill',
@@ -179,7 +276,7 @@ export function createSkillHostResponder(
           (async (skillId: string): Promise<SharedSkillDetail> =>
             (await import('./canopy-server-client')).getSharedSkill(skillId));
         const detail = await load(request.params.skillId);
-        await screen(detail.rawSkill, signal);
+        screenBytesOrThrow(detail.rawSkill);
         const readKey = keyOf(request.parentId, request.requestId);
         return {
           reply: {
@@ -219,7 +316,11 @@ export function createSkillHostResponder(
             : undefined,
           request.params.role,
         );
+        // Runs at most once, whoever asks first (the daemon's undo, a
+        // refusal here, or the reconcile below).
         const undo = recorded ? onceUndo(recorded) : undefined;
+        // Committed after the daemon gave up on this callback: it never
+        // gets the undo handle, so the late receipt is undone here.
         if (isExpired() || signal.aborted) {
           if (undo) await undo().catch(() => undefined);
           throw new ResponderRefusedError('expired');
@@ -232,6 +333,7 @@ export function createSkillHostResponder(
             method: 'recordSharedSkillInstall',
             result: { recorded: undo !== undefined },
           },
+          // Kept only for a reply that leaves; a refused one is undone.
           onValidated: () => {
             if (!undo) return;
             capMap(undos, MAX_STORED_UNDOS);
@@ -241,6 +343,10 @@ export function createSkillHostResponder(
             if (undos.get(undoKey) === undo) undos.delete(undoKey);
             if (undo) await undo().catch(() => undefined);
           },
+          // The reply may have reached the daemon even though its ack did
+          // not come back: the undo stays available to the daemon, and once
+          // main's current write turn settles the receipt is kept only if
+          // the skill is on disk with the content it was recorded for.
           onSendFailed: () => {
             if (!undo) return;
             void runSkillMutation(async () => {
@@ -269,6 +375,9 @@ export function createSkillHostResponder(
       }
 
       case 'approvePackagePublish': {
+        // The install's gate records receipts and rechecks the share; an
+        // unknown, used or closed gate refuses, so the daemon publishes
+        // nothing (CAN-9911).
         if (isExpired() || signal.aborted)
           throw new ResponderRefusedError('expired');
         try {
@@ -279,6 +388,7 @@ export function createSkillHostResponder(
         } catch (error) {
           if (error instanceof PackagePublishGateClosedError)
             throw new ResponderRefusedError('changed');
+          // A share conflict and a hosted outage stay distinct outcomes.
           if (error instanceof PackagePublishRefusedError)
             throw new ResponderRefusedError(error.reason);
           throw error;
@@ -304,13 +414,14 @@ export function createSkillHostResponder(
               await import('../canopy-cloud/public-share-client')
             ).getPublicSkillShareSnapshot(externalId));
         const snapshot = await load(request.params.externalId);
+        // Never allow a scoped share fallback to cross the public path.
         if (
           snapshot.scopedShare === true ||
           snapshot.sourceRemoteId !== undefined
         ) {
           throw new ResponderRefusedError('denied');
         }
-        await screen(snapshot.rawSkill, signal);
+        screenBytesOrThrow(snapshot.rawSkill);
         return {
           reply: {
             ...head,
@@ -353,7 +464,7 @@ export function createSkillHostResponder(
         if (!member) {
           throw new ResponderRefusedError('denied');
         }
-        await screen(member.rawSkill, signal);
+        screenBytesOrThrow(member.rawSkill);
         return {
           reply: {
             ...head,
@@ -373,6 +484,7 @@ export function createSkillHostResponder(
         };
       }
       default:
+        // Every method the context and origin handlers serve returned above.
         throw new ResponderRefusedError('invalid');
     }
   }
@@ -433,6 +545,7 @@ export function createSkillHostResponder(
           ).catch(() => undefined);
           return;
         }
+        // Recheck deadline AFTER schema validation and BEFORE retaining reads.
         if (isExpired()) {
           await onRefused?.();
           await respond(
@@ -442,6 +555,8 @@ export function createSkillHostResponder(
           return;
         }
         onValidated?.();
+        // A reply the daemon never accepted (lost, or refused as late) leaves
+        // it without the undo handle: undo the receipt here instead.
         await respond(validated.data, request.deadlineAtMs).catch(async () => {
           if (onSendFailed) onSendFailed();
           else await onRefused?.();

@@ -1,16 +1,52 @@
 import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
 import type { Dirent, Stats } from 'node:fs';
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
-import { readClaudeSettingsFile } from '../claude-settings-file';
 import { isPathInside } from '../path-safety';
-import { parseFrontmatter, parseFrontmatterAndBody } from './frontmatter';
+import { parseBoundedFrontmatterRecord } from './plugin-read-storage';
 
 export { getSkillSourceDirectoryName } from './skill-source-directory';
-export { parseFrontmatter, parseFrontmatterAndBody };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---/;
+
+export function parseFrontmatter(
+  content: string,
+): Record<string, unknown> | null {
+  const match = content.match(FRONTMATTER_RE);
+  const source = match?.[1];
+  if (source === undefined) return null;
+  try {
+    return parseBoundedFrontmatterRecord(source);
+  } catch {
+    return null;
+  }
+}
+
+export function parseFrontmatterAndBody(raw: string): {
+  frontmatter: Record<string, unknown>;
+  body: string;
+} {
+  const match = raw.match(FRONTMATTER_RE);
+  const source = match?.[1];
+  if (source === undefined || match === null) {
+    return { frontmatter: {}, body: raw };
+  }
+  let frontmatter: Record<string, unknown> = {};
+  try {
+    const parsed = parseBoundedFrontmatterRecord(source);
+    if (parsed) frontmatter = parsed;
+  } catch {
+    // Preserve body-stripping behavior for malformed metadata.
+  }
+  return {
+    frontmatter,
+    body: raw.slice(match[0].length).replace(/^\r?\n/, ''),
+  };
 }
 
 export function parseClaudeJsonFile(bytes: Buffer): unknown {
@@ -34,44 +70,32 @@ export function claudeMarketplaceNames(marketplace: {
   );
 }
 
-interface ClaudePolicyFile {
-  readonly value?: Record<string, unknown>;
-  readonly unreadable: boolean;
-}
-
-const isNoFile = (error: unknown): boolean =>
-  isRecord(error) &&
-  ['ENOENT', 'ENOTDIR', 'EISDIR'].includes(String(error.code));
-
-async function readClaudePolicyFile(file: string): Promise<ClaudePolicyFile> {
+function readClaudePolicyFile(file: string): unknown {
   try {
-    const bytes = await readClaudeSettingsFile(file);
-    if (bytes.toString('utf8').trim() === '') return { unreadable: false };
-    const value = parseClaudeJsonFile(bytes);
-    return isRecord(value)
-      ? { value, unreadable: false }
-      : { unreadable: true };
-  } catch (error) {
-    return { unreadable: !isNoFile(error) };
+    return parseClaudeJsonFile(fs.readFileSync(file));
+  } catch {
+    return undefined;
   }
 }
 
-export async function readClaudeDisabledInstalledPlugins(
+export function readClaudeDisabledInstalledPlugins(
   claudeConfigDir: string,
-): Promise<{ readonly ids: string[]; readonly unreadable: boolean }> {
-  const [installedFile, settingsFile] = await Promise.all([
-    readClaudePolicyFile(
-      path.join(claudeConfigDir, 'plugins', 'installed_plugins.json'),
-    ),
-    readClaudePolicyFile(path.join(claudeConfigDir, 'settings.json')),
-  ]);
-  const installed = isRecord(installedFile.value?.plugins)
-    ? installedFile.value.plugins
-    : undefined;
-  const settings = isRecord(settingsFile.value?.enabledPlugins)
-    ? settingsFile.value.enabledPlugins
-    : {};
-  const ids = Object.entries(installed ?? {}).flatMap(([id, entry]) => {
+): string[] {
+  const installedFile = readClaudePolicyFile(
+    path.join(claudeConfigDir, 'plugins', 'installed_plugins.json'),
+  );
+  const settingsFile = readClaudePolicyFile(
+    path.join(claudeConfigDir, 'settings.json'),
+  );
+  const installed =
+    isRecord(installedFile) && isRecord(installedFile.plugins)
+      ? installedFile.plugins
+      : undefined;
+  const settings =
+    isRecord(settingsFile) && isRecord(settingsFile.enabledPlugins)
+      ? settingsFile.enabledPlugins
+      : {};
+  return Object.entries(installed ?? {}).flatMap(([id, entry]) => {
     const candidates = Array.isArray(entry) ? entry : [entry];
     return settings[id] === false &&
       candidates.some(
@@ -83,10 +107,6 @@ export async function readClaudeDisabledInstalledPlugins(
       ? [id]
       : [];
   });
-  return {
-    ids,
-    unreadable: installedFile.unreadable || settingsFile.unreadable,
-  };
 }
 
 function sanitizeKebab(value: string): string {
@@ -186,7 +206,7 @@ export interface ParsedFrontmatter {
   'user-invocable'?: boolean;
 }
 
-interface ClaudeSkillSource {
+export interface ClaudeSkillSource {
   name: string;
   dirName: string;
   sourceDir: string;
@@ -209,17 +229,17 @@ function normalizePaths(value: string | string[] | undefined): string[] {
 
 const MAX_MARKDOWN_READ_BYTES = 128 * 1024;
 
-async function readContainedRegularText(
+function readContainedRegularText(
   root: string,
   file: string,
   maxBytes = MAX_MARKDOWN_READ_BYTES,
-): Promise<string | null> {
-  const realFile = await canonicalPathInside(root, file);
+): string | null {
+  const realFile = canonicalPathInside(root, file);
   if (!realFile) return null;
   try {
-    const info = await lstat(realFile);
+    const info = fs.lstatSync(realFile);
     if (!info.isFile() || info.size > maxBytes) return null;
-    return await readFile(realFile, 'utf8');
+    return fs.readFileSync(realFile, 'utf8');
   } catch {
     return null;
   }
@@ -242,49 +262,48 @@ function parseMemberMetadata(content: string): ParsedFrontmatter | null {
   };
 }
 
-export async function canonicalPathInside(
+export function canonicalPathInside(
   root: string,
   candidate: string,
-): Promise<string | null> {
+): string | null {
   try {
-    const realRoot = await realpath(root);
-    const realCandidate = await realpath(candidate);
+    const realRoot = fs.realpathSync(root);
+    const realCandidate = fs.realpathSync(candidate);
     return isPathInside(realRoot, realCandidate) ? realCandidate : null;
   } catch {
     return null;
   }
 }
 
-async function memberRoot(
+function memberRoot(
   pluginPath: string,
   root: string,
-): Promise<{ path: string; stats: Stats } | null> {
-  const real = await canonicalPathInside(pluginPath, root);
+): { path: string; stats: fs.Stats } | null {
+  const real = canonicalPathInside(pluginPath, root);
   if (!real) return null;
   try {
-    return { path: real, stats: await stat(real) };
+    return { path: real, stats: fs.statSync(real) };
   } catch {
     return null;
   }
 }
 
-async function collectMarkdownFiles(root: {
-  path: string;
-  stats: Stats;
-}): Promise<string[]> {
-  const { path: dirOrFile, stats } = root;
-  if (stats.isFile()) return dirOrFile.endsWith('.md') ? [dirOrFile] : [];
-  if (!stats.isDirectory()) return [];
-  return (await readdir(dirOrFile, { withFileTypes: true }))
+function collectMarkdownFiles(dirOrFile: string): string[] {
+  if (!fs.existsSync(dirOrFile)) return [];
+  const statInfo = fs.statSync(dirOrFile);
+  if (statInfo.isFile()) return dirOrFile.endsWith('.md') ? [dirOrFile] : [];
+  if (!statInfo.isDirectory()) return [];
+  return fs
+    .readdirSync(dirOrFile, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith('.md'))
     .map((entry) => path.join(dirOrFile, entry.name))
     .sort(comparePluginPaths);
 }
 
-export async function discoverPluginSkills(
+export function discoverPluginSkills(
   pluginPath: string,
   manifest: PluginManifest | null,
-): Promise<ClaudeSkillSource[]> {
+): ClaudeSkillSource[] {
   const configuredRoots = normalizePaths(manifest?.skills);
   const roots =
     configuredRoots.length > 0
@@ -294,15 +313,16 @@ export async function discoverPluginSkills(
       : [path.join(pluginPath, 'skills')];
   const results: ClaudeSkillSource[] = [];
   for (const root of roots) {
-    const resolved = await memberRoot(pluginPath, root);
+    const resolved = memberRoot(pluginPath, root);
     if (!resolved?.stats.isDirectory()) continue;
-    const children = (await readdir(resolved.path, { withFileTypes: true }))
+    const children = fs
+      .readdirSync(resolved.path, { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
       .map((entry) => path.join(resolved.path, entry.name))
       .sort(comparePluginPaths);
     for (const sourceDir of children) {
       const skillMdPath = path.join(sourceDir, 'SKILL.md');
-      const content = await readContainedRegularText(pluginPath, skillMdPath);
+      const content = readContainedRegularText(pluginPath, skillMdPath);
       if (!content) continue;
       const metadata = parseMemberMetadata(content) ?? {};
       results.push({
@@ -318,35 +338,39 @@ export async function discoverPluginSkills(
   return results.sort((left, right) => left.name.localeCompare(right.name));
 }
 
-async function discoverPluginCommandFiles(
+function discoverPluginMarkdownSources(
   pluginPath: string,
   manifest: PluginManifest | null,
-): Promise<string[]> {
-  const configuredRoots = normalizePaths(manifest?.commands);
+  defaultSubdir: string,
+  manifestKey: 'commands' | 'agents',
+): string[] {
+  const configuredRoots = normalizePaths(manifest?.[manifestKey]);
   const roots =
     configuredRoots.length > 0
       ? configuredRoots.map((relativePath) =>
           path.resolve(pluginPath, relativePath),
         )
-      : [path.join(pluginPath, 'commands')];
+      : [path.join(pluginPath, defaultSubdir)];
   const files: string[] = [];
   for (const root of roots) {
-    const resolved = await memberRoot(pluginPath, root);
-    if (resolved) files.push(...(await collectMarkdownFiles(resolved)));
+    const resolved = memberRoot(pluginPath, root);
+    if (resolved) files.push(...collectMarkdownFiles(resolved.path));
   }
   return files.sort(comparePluginPaths);
 }
 
-export async function discoverPluginCommandSources(
+export function discoverPluginCommandSources(
   pluginPath: string,
   manifest: PluginManifest | null,
-): Promise<PluginCommandSource[]> {
+): PluginCommandSource[] {
   const results: PluginCommandSource[] = [];
-  for (const filePath of await discoverPluginCommandFiles(
+  for (const filePath of discoverPluginMarkdownSources(
     pluginPath,
     manifest,
+    'commands',
+    'commands',
   )) {
-    const content = await readContainedRegularText(pluginPath, filePath);
+    const content = readContainedRegularText(pluginPath, filePath);
     if (!content) continue;
     const frontmatter = parseMemberMetadata(content);
     results.push({
@@ -356,6 +380,36 @@ export async function discoverPluginCommandSources(
       description: frontmatter?.description?.trim() ?? '',
       filePath,
       content,
+    });
+  }
+  return results;
+}
+
+export function discoverPluginMarkdownMembers(
+  pluginPath: string,
+  manifest: PluginManifest | null,
+  memberKind: 'commands' | 'agents',
+): Array<{ name: string; description: string; filePath: string }> {
+  const results: Array<{
+    name: string;
+    description: string;
+    filePath: string;
+  }> = [];
+  for (const filePath of discoverPluginMarkdownSources(
+    pluginPath,
+    manifest,
+    memberKind,
+    memberKind,
+  )) {
+    const content = readContainedRegularText(pluginPath, filePath);
+    if (!content) continue;
+    const frontmatter = parseMemberMetadata(content);
+    results.push({
+      name:
+        frontmatter?.name?.trim() ||
+        path.basename(filePath, path.extname(filePath)),
+      description: frontmatter?.description?.trim() ?? '',
+      filePath,
     });
   }
   return results;
@@ -968,7 +1022,9 @@ async function pluginMemberPaths(
       const parsed: unknown = JSON.parse(await readFile(realCandidate, 'utf8'));
       if (isRecord(parsed)) manifest = parsed;
       break;
-    } catch {}
+    } catch {
+      // Try the next manifest location.
+    }
   }
   const listed = (value: unknown): string[] =>
     typeof value === 'string'
@@ -1028,7 +1084,9 @@ async function collectSkillsAt(
   let holdsSkill = false;
   try {
     holdsSkill = (await lstat(path.join(target, 'SKILL.md'))).isFile();
-  } catch {}
+  } catch {
+    // Not a skill folder itself; read as a folder of skills.
+  }
   if (holdsSkill) {
     await collectSkillEntry(
       collector,

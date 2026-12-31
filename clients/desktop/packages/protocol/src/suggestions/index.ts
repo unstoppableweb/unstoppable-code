@@ -1,12 +1,21 @@
+/** Suggestion categories in arbitration priority order. */
 export const SUGGESTION_IDS = [
   'os-notification-offer',
   'repeat-task-automation',
   'skill-share',
   'skill-suggestion',
+  // Recommended tools a project's organization asks its members to turn on
+  // (CAN-8460).
   'recommended-connectors-hint',
   'plan-mode-hint',
 ] as const;
 export type SuggestionId = (typeof SUGGESTION_IDS)[number];
+/**
+ * Categories whose dismissal is stored and sent between hosts. A category
+ * added later arbitrates and follows the master switch only: older readers
+ * reject a dismissal they don't know, so its Don't show again is kept
+ * elsewhere (the recommended tools hint uses an onboarding-tip dismissal).
+ */
 const PERSISTED_SUGGESTION_IDS: ReadonlySet<SuggestionId> = new Set([
   'os-notification-offer',
   'repeat-task-automation',
@@ -14,6 +23,7 @@ const PERSISTED_SUGGESTION_IDS: ReadonlySet<SuggestionId> = new Set([
   'skill-suggestion',
   'plan-mode-hint',
 ]);
+/** Whether `id`'s dismissal may be stored and sent; see above. */
 export function isPersistedSuggestionId(id: SuggestionId): boolean {
   return PERSISTED_SUGGESTION_IDS.has(id);
 }
@@ -45,6 +55,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 function timestamp(value: unknown): string | undefined {
+  // Require a date-time, not Date.parse's numeric/date-only shorthand.
   if (
     typeof value !== 'string' ||
     !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(
@@ -134,6 +145,7 @@ export function parseSuggestionsUpdate(
     return { action: 'corner-shown', suggestionId: value.suggestionId };
   return null;
 }
+/** Future stamps conservatively close the cap through stamp + 24 hours. */
 export function isCornerSuggestionAllowed(
   state: SuggestionsState,
   now: Date,
@@ -145,6 +157,7 @@ export function isCornerSuggestionAllowed(
         CORNER_SUGGESTION_INTERVAL_MS)
   );
 }
+/** The writer supplies authoritative time; callers never supply a timestamp. */
 export function applySuggestionsUpdate(
   current: SuggestionsState,
   update: SuggestionsUpdate,

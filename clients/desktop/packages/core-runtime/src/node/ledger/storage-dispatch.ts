@@ -8,6 +8,18 @@ import {
   type LedgerStorageMethod,
 } from './storage-worker-contract';
 
+/*
+ * Runs one call of the Ledger storage contract on the connection that holds
+ * the database: the storage worker in a thread, or core-daemon's store
+ * custody (CAN-9905 LG-2a). A call names a method from the contract's fixed
+ * list and carries that method's positional arguments; there is no other way
+ * in, and no SQL.
+ *
+ * Nothing here logs. Error messages are fixed, content-free text with no
+ * entry text, paths or SQL values; only a store error's protocol details can
+ * carry the current entry.
+ */
+
 const UNKNOWN_METHOD_MESSAGE = 'The Ledger storage method is not supported';
 const MALFORMED_REQUEST_MESSAGE = 'The Ledger storage request is malformed';
 const UNEXPECTED_FAILURE_MESSAGE =
@@ -63,6 +75,7 @@ const HANDLERS: LedgerStorageHandlers = {
   rebindAccount: (repository, input) => repository.rebindAccount(input),
 };
 
+/** A request no repository can run; reported as `INTERNAL`. */
 class LedgerStorageRequestError extends Error {
   constructor(message: string) {
     super(message);
@@ -76,6 +89,11 @@ export function ledgerStorageInternalError(
   return { reason: 'INTERNAL', message };
 }
 
+/**
+ * A store error keeps its reason and fixed message, with the protocol
+ * `LedgerErrorDetails` from `toDetails()` as plain JSON. Anything else is
+ * `INTERNAL` with a fixed message: its own text could quote stored content.
+ */
 export function toLedgerStorageError(error: unknown): LedgerStorageError {
   if (error instanceof LedgerStorageRequestError) {
     return ledgerStorageInternalError(error.message);
@@ -90,6 +108,10 @@ export function toLedgerStorageError(error: unknown): LedgerStorageError {
   };
 }
 
+/**
+ * Why `method` and `args` are not a call of the contract, or null when they
+ * are: an unknown method, or arguments that do not follow its encoding.
+ */
 export function refuseLedgerStorageCall(
   method: string,
   args: unknown,
@@ -118,6 +140,7 @@ function runMethod<Method extends LedgerStorageMethod>(
   return handler(repository, ...args);
 }
 
+/** Runs one contract call on `repository`, to completion. Never throws. */
 export function runLedgerStorageCall(
   repository: LedgerRepository,
   method: string,

@@ -40,28 +40,38 @@ import {
 
 export type PreparedNativeArtifact = HostLocalCapability<'native-preparation'>;
 const loaders = new WeakMap<object, () => unknown>();
+// A failed binding cannot reconnect through another snapshot in this process.
 const runOwners = new Map<string, object>();
 const OWNER_FILE = 'owner.json';
 const RUN_NAME = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
+/** Canonical application storage, never the descriptor/token runtime or TMPDIR. */
 export function nativeArtifactSnapshotRoot(canonicalDataRoot: string): string {
   return join(canonicalDataRoot, 'native-artifacts');
 }
 
 export interface NativeArtifactPreparationOptions {
   readonly canonicalDataRoot: string;
+  /** Trusted executable layout only. Defaults to the running daemon's directory. */
   readonly distributionDirectory?: string;
   readonly supervision: Pick<PlatformSupervisionServices, 'inspectProcess'>;
   readonly secureFiles: Pick<PlatformSecureFileServices, 'permissions'>;
 }
 
 export interface NativeArtifactAuthorizer {
+  /** One snapshot/attempt per daemon run. No installation reload after failure. */
   prepare(): Promise<PreparedNativeArtifact | undefined>;
+  /** Retires future use; it does not unload an already mapped native image. */
   invalidate(): void;
+  /** Only before load. Mapped images are retained until a later dead-owner reap. */
   dispose(): Promise<void>;
+  /** Unknown/replaced/insecure entries and unverifiable owners are retained. */
   reap(): Promise<void>;
 }
 
+// Bigint stats: an NTFS file ID is 64 bits, so a Number `ino` can round two
+// files to one, and NTFS gives a same-name successor the old creation time
+// (CAN-10704).
 function sameNode(left: BigIntStats, right: BigIntStats): boolean {
   return (
     left.dev === right.dev &&
@@ -86,6 +96,7 @@ function canonicalDirectory(directory: string): void {
   }
 }
 
+/** Bounded descriptor read: no FIFOs, links, devices, hardlinks or path reopening. */
 function capture(
   path: string,
   maximum: number,
@@ -205,6 +216,7 @@ function isOwner(value: unknown, run: string): value is SnapshotOwner {
   );
 }
 
+/** Only the registry-owning loader can project a capability to its private image. */
 export function loadPreparedNativeArtifact(capability: unknown): unknown {
   return typeof capability === 'object' && capability !== null
     ? loaders.get(capability)?.()
@@ -236,6 +248,7 @@ export function createNativeArtifactAuthorizer(
           kind,
           mode: 'owner-only',
           action: 'verify',
+          // The data root admits other accounts; the snapshot stays strict (CAN-7915).
           foreignTrustees:
             path === options.canonicalDataRoot ? 'accept' : 'refuse',
         })
@@ -395,6 +408,7 @@ export function createNativeArtifactAuthorizer(
             return undefined;
           verify(current.bytes, catalog);
           const module = { exports: {} };
+          // No await/callback between final validity check and native entry.
           if (!trust.accepts(capability)) return undefined;
           mapped = true;
           process.dlopen(module, snapshot);
@@ -423,7 +437,9 @@ export function createNativeArtifactAuthorizer(
       if (!mapped) {
         try {
           removeOwned();
-        } catch {}
+        } catch {
+          /* Unknown or replaced artifacts are retained. */
+        }
       }
     },
     reap: async (): Promise<void> => {
@@ -457,6 +473,7 @@ export function createNativeArtifactAuthorizer(
           });
           if (retired) return;
           if (observed.state !== 'absent') continue;
+          // PID reuse, an unknown observer and a live owner never authorize deletion.
           const snapshot = capture(
             join(directory, NATIVE_VAULT_FILE),
             parsed.byteLength,
@@ -474,7 +491,9 @@ export function createNativeArtifactAuthorizer(
           unlinkSync(join(directory, NATIVE_VAULT_FILE));
           unlinkSync(join(directory, OWNER_FILE));
           rmdirSync(directory);
-        } catch {}
+        } catch {
+          /* Retain unknown ownership and sharing violations for a later run. */
+        }
       }
     },
   };

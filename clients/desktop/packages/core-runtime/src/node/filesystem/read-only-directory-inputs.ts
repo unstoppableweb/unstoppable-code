@@ -47,6 +47,7 @@ const GIT_IGNORE_HOST_FAILURE_MESSAGES: Record<
   stopped: 'The Git host stopped.',
 };
 
+/** Fixed, value-free text: hosts must not leak paths or Git output here. */
 export class GitIgnoreHostError extends Error {
   readonly code: GitIgnoreHostFailureCode;
 
@@ -58,21 +59,30 @@ export class GitIgnoreHostError extends Error {
 }
 
 export interface GitIgnoreCheckRequest {
+  /** Trusted catalog root; the check-ignore working directory. */
   readonly root: string;
   readonly relativePaths: readonly string[];
+  /** P2 value, untrimmed; called once before each chunk that needs selection. */
   readonly readSavedExecutablePath: (signal: AbortSignal) => Promise<string>;
+  /** An aborted request rejects with `signal.reason`, never with a code. */
   readonly signal: AbortSignal;
 }
 
 export interface GitIgnoredListingRequest {
+  /** Trusted catalog root; the `ls-files` working directory. */
   readonly root: string;
+  /** P2 value, untrimmed; called once before the listing selects a Git. */
   readonly readSavedExecutablePath: (signal: AbortSignal) => Promise<string>;
+  /** An aborted request rejects with `signal.reason`, never with a code. */
   readonly signal: AbortSignal;
 }
 
 export interface GitRepositoryToplevelRequest {
+  /** Trusted host-absolute folder to inspect with `git -C <cwd> rev-parse --show-toplevel`. */
   readonly cwd: string;
+  /** P2 value, untrimmed; called once before the read selects a Git. */
   readonly readSavedExecutablePath: (signal: AbortSignal) => Promise<string>;
+  /** An aborted request rejects with `signal.reason`, never with a code. */
   readonly signal: AbortSignal;
 }
 
@@ -81,14 +91,25 @@ export interface GitIgnoreHostPort {
     this: void,
     request: GitIgnoreCheckRequest,
   ): Promise<Set<string>>;
+  /**
+   * Ignored untracked paths under `root`, one entry per wholly ignored
+   * directory (ending in `/`), as `git ls-files --others --ignored
+   * --exclude-standard --directory -z` lists them.
+   */
   listIgnoredPathEntries(
     this: void,
     request: GitIgnoredListingRequest,
   ): Promise<string[]>;
+  /**
+   * Typed `toplevel` (`git -C <cwd> rev-parse --show-toplevel`) read over the
+   * same Git host and saved executable selection, returning `null` when `cwd`
+   * is not inside a Git checkout.
+   */
   readonly readRepositoryToplevel?: (
     this: void,
     request: GitRepositoryToplevelRequest,
   ) => Promise<string | null>;
+  /** Host operating system supplied by `PlatformServices` to the Git read host. */
   readonly operatingSystem?: PlatformOperatingSystem;
 }
 
@@ -101,16 +122,26 @@ export interface ReadOnlyDirectoryInputs {
     this: void,
     signal: AbortSignal,
   ): Promise<ReadOnlyDirectoryReadOptions>;
+  /**
+   * One new search walk's inputs from a single preference read: the
+   * purpose's matcher and the Git ignored-path listing.
+   */
   searchOptions(
     this: void,
     signal: AbortSignal,
     purpose: FilesystemSearchPurpose,
   ): Promise<FilesystemSearchInputs>;
+  /**
+   * Typed `toplevel` (`git rev-parse --show-toplevel`) read over the daemon's
+   * Git read host and saved `gitExecutablePath`, returning `null` when
+   * `repoPath` is not inside a Git checkout.
+   */
   readonly readRepositoryToplevel?: (
     this: void,
     repoPath: string,
     signal: AbortSignal,
   ) => Promise<string | null>;
+  /** Host operating system supplied by `PlatformServices` to the Git read host. */
   readonly operatingSystem?: PlatformOperatingSystem;
 }
 
@@ -120,10 +151,19 @@ export interface ReadOnlyDirectoryInputsOptions {
   readonly git: GitIgnoreHostPort;
 }
 
+/**
+ * Composes one directory request's inputs from a single preference read.
+ * `readBoundary` stays unset; a host listing sealed trees supplies its own.
+ */
 export function createReadOnlyDirectoryInputs(
   options: ReadOnlyDirectoryInputsOptions,
 ): ReadOnlyDirectoryInputs {
   const { preferences, matchPolicy, git } = options;
+  /**
+   * The saved Git path for one request's selections. The first reuses the
+   * request's snapshot; later ones reread so an edit mid-request reaches the
+   * next selection.
+   */
   const savedExecutablePath = (
     signal: AbortSignal,
     snapshot: DirectoryReadPreferenceSnapshot,
@@ -136,6 +176,10 @@ export function createReadOnlyDirectoryInputs(
         snapshotPathUsed = true;
         return snapshot.preferences.gitExecutablePath;
       }
+      // Either signal cancels the read, so a request abort stops it even when
+      // the host's selection signal is not derived from the request. Both
+      // outcomes recheck the request first: the combined signal's reason is
+      // whichever aborted first, which would break that precedence.
       let fresh: DirectoryReadPreferenceSnapshot;
       try {
         fresh = await preferences.read(
@@ -194,6 +238,9 @@ export function createReadOnlyDirectoryInputs(
       );
       const readSavedExecutablePath = savedExecutablePath(signal, snapshot);
 
+      // The engine turns any port rejection into the default ignore list, so
+      // this abort does not reach the listing caller. The host directory handler
+      // must recheck its signal after listing (CAN-4304).
       const gitIgnore: GitIgnoreReadPort = {
         async checkIgnoredPaths(root, relativePaths) {
           signal.throwIfAborted();
@@ -206,6 +253,7 @@ export function createReadOnlyDirectoryInputs(
               signal,
             });
           } catch (error) {
+            // A host failure that races an abort reports the abort reason.
             signal.throwIfAborted();
             throw error;
           }
@@ -229,6 +277,8 @@ export function createReadOnlyDirectoryInputs(
                 matchPolicy,
               ),
         policy: matchPolicy,
+        // A rejection falls back to the default ignore list, so the host
+        // handler rechecks its signal after the search, as for directory reads.
         listIgnoredPathEntries: async (root): Promise<string[]> => {
           signal.throwIfAborted();
           let entries: string[];
@@ -239,6 +289,7 @@ export function createReadOnlyDirectoryInputs(
               signal,
             });
           } catch (error) {
+            // A host failure that races an abort reports the abort reason.
             signal.throwIfAborted();
             throw error;
           }

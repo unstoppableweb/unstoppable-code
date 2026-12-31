@@ -5,12 +5,19 @@ import type { CuratedPipelinesController } from '../../hooks/useCuratedPipelines
 import { BusyLabel, Button } from '@canopy/ui-shared/components';
 
 interface PipelineCatalogStatusProps {
+  /** Undefined while the Source filter excludes curated pipelines. */
   readonly curated: CuratedPipelinesController | undefined;
   readonly sharedNextCursor: string | null;
   readonly sharedLoadingMore: boolean;
   readonly onLoadMoreShared: () => void;
 }
 
+/**
+ * What the Pipelines tab says under its list: a saved-catalog or load-failure
+ * notice when one applies, and one control for the next page of every catalog
+ * that has one. Pages load on their own; nothing here asks the user to count
+ * rows or refresh by hand.
+ */
 export function PipelineCatalogStatus({
   curated,
   sharedNextCursor,

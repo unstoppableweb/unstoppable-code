@@ -9,21 +9,50 @@ import {
   type WorkflowWebhookOutputMapping,
 } from '@canopy/protocol/workflow-webhooks';
 
+/**
+ * The computer's workflow webhook records: each binding's approved
+ * configuration (fixed input values included, which never leave this
+ * computer), its approved revision, and one admission per webhook request.
+ *
+ * One JSON document, written whole and atomically by the host. A document
+ * this build can't read is quarantined and the store starts empty, which
+ * refuses every binding (fail closed: a lost grant is re-approved, never
+ * guessed). A readable document with an entry this build can't read keeps
+ * every other entry: the bad one is dropped (that binding is refused) and
+ * the original is quarantined for diagnosis. A document from a newer build
+ * is left alone and every call is refused, so an older build never
+ * rewrites a newer grant.
+ */
+
 export const WORKFLOW_WEBHOOK_STORE_VERSION = 1;
 
+/**
+ * Settled admissions are forgotten this long after they settle: a day past
+ * the hosted service's 7-day request tombstones, after which nothing asks.
+ */
 export const WORKFLOW_WEBHOOK_ADMISSION_RETENTION_MS = 8 * 24 * 60 * 60_000;
 
+/**
+ * Settled admissions kept per binding, newest first. Replay and a late
+ * status read need only recent ones, and the whole document is rewritten
+ * on every change, so this bounds its size for a busy binding.
+ */
 export const WORKFLOW_WEBHOOK_SETTLED_ADMISSIONS_KEPT = 200;
 
+/** Publication keys kept per binding, newest last. */
 const PUBLICATION_KEYS_KEPT = 20;
 
 export interface WorkflowWebhookStoredBinding {
   readonly bindingId: string;
   readonly config: WorkflowWebhookBindingConfig;
+  /** The approved configuration revision a start must name. */
   readonly revision: string;
+  /** The workflow definition revision the person reviewed. */
   readonly definitionRevision: string;
   readonly enabled: boolean;
+  /** Publications this binding completed; a replay returns its revision. */
   readonly publicationKeys: readonly string[];
+  /** What the hosted service was given for this revision. */
   readonly manifest: WorkflowWebhookManifest;
   readonly display: {
     readonly workflowName: string;
@@ -33,12 +62,18 @@ export interface WorkflowWebhookStoredBinding {
   readonly updatedAt: string;
 }
 
+/**
+ * One request's admission. Written before the workflow starts, so a request
+ * with no admission never started here. `starting` means the start may or
+ * may not have happened; the next start with the same run ID finds out.
+ */
 export interface WorkflowWebhookAdmission {
   readonly runId: string;
   readonly bindingId: string;
   readonly revision: string;
   readonly executionId: string;
   readonly state: 'starting' | 'started' | 'settled';
+  /** The results mapping of the revision the request was admitted under. */
   readonly outputs: WorkflowWebhookOutputMapping;
   readonly projectId: string | null;
   readonly worktreeId: string | null;
@@ -56,11 +91,14 @@ export interface WorkflowWebhookDocument {
 }
 
 export interface WorkflowWebhookStoreFiles {
+  /** The document's path, from the host's canonical path helper. */
   path(): string;
   writeFileAtomically(path: string, text: string): Promise<void>;
+  /** Moves a damaged document aside, keeping a bounded set of copies. */
   quarantine(path: string): Promise<void>;
 }
 
+/** Thrown while the document comes from a newer build. */
 export class WorkflowWebhookStoreNewerError extends Error {
   constructor(readonly version: number) {
     super('Workflow webhook records were written by a newer version.');
@@ -158,6 +196,7 @@ function readAdmission(
 
 type Parsed =
   | { readonly status: 'ok'; readonly document: WorkflowWebhookDocument }
+  /** Readable, with entries that weren't: those are left out. */
   | { readonly status: 'repaired'; readonly document: WorkflowWebhookDocument }
   | { readonly status: 'damaged' }
   | { readonly status: 'newer'; readonly version: number };
@@ -220,11 +259,13 @@ function emptyDocument(now: string): WorkflowWebhookDocument {
   };
 }
 
+/** A mutable draft of the document, applied whole or not at all. */
 export interface WorkflowWebhookDraft {
   bindings: Record<string, WorkflowWebhookStoredBinding>;
   admissions: Record<string, WorkflowWebhookAdmission>;
 }
 
+/** Keeps the newest publication keys a binding completed. */
 export function withPublicationKey(
   keys: readonly string[],
   key: string,
@@ -233,8 +274,18 @@ export function withPublicationKey(
   return [...keys, key].slice(-PUBLICATION_KEYS_KEPT);
 }
 
+/**
+ * The store. Every change runs through {@link update}, one at a time, and is
+ * written before the call resolves; a caller acts on a change only after its
+ * write landed (an admission is durable before the workflow starts).
+ */
 export class WorkflowWebhookStore {
   private queue: Promise<unknown> = Promise.resolve();
+  /**
+   * The document as last read or written. This store is the file's only
+   * writer, so a status poll reuses it instead of reading and parsing the
+   * whole file again.
+   */
   private cached: WorkflowWebhookDocument | null = null;
 
   constructor(
@@ -259,6 +310,7 @@ export class WorkflowWebhookStore {
       return parsed.document;
     }
     if (parsed.status === 'repaired') {
+      // Keep the original for diagnosis, and the readable rest in place.
       await this.files.quarantine(path);
       await mkdir(dirname(path), { recursive: true });
       await this.files.writeFileAtomically(
@@ -280,10 +332,16 @@ export class WorkflowWebhookStore {
     return next;
   }
 
+  /** The current document, after any change in flight. */
   read(): Promise<WorkflowWebhookDocument> {
     return this.serialize(() => this.load());
   }
 
+  /**
+   * Applies `change` to a draft and writes the result. `change` returns the
+   * value to resolve with and whether anything changed; an unchanged draft
+   * writes nothing. Settled admissions past retention are pruned on write.
+   */
   update<T>(
     change: (draft: WorkflowWebhookDraft) => {
       readonly value: T;

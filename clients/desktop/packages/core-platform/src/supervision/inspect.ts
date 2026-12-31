@@ -26,6 +26,7 @@ const running = (startIdentity: string): Inspection => ({
 const MONTHS = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
 const WEEKDAYS = 'Sun Mon Tue Wed Thu Fri Sat'.split(' ');
 
+/** Epoch milliseconds only when the UTC fields name a real calendar instant. */
 function utcInstant(
   fields: readonly number[],
   weekday?: number,
@@ -41,6 +42,7 @@ function utcInstant(
   return same && day0 === date.getUTCDay() ? date.getTime() : null;
 }
 
+/** `/proc/PID/stat`: comm ends at the last ')'; starttime is field 22. */
 function parseStat(text: string, pid: number, boot: string): Inspection | null {
   const close = text.lastIndexOf(')');
   const fields = text
@@ -58,6 +60,7 @@ function parseStat(text: string, pid: number, boot: string): Inspection | null {
   return running(`linux:v1:${pid}:${boot}:${start}`);
 }
 
+// C-locale `lstart` is `%a %b %e %T %Y`; ps reports whole seconds only.
 const PS_ROW =
   /^ *(\d+) +([A-Z][A-Za-z<>+]*) +([A-Z][a-z]{2}) ([A-Z][a-z]{2}) +(\d{1,2}) (\d\d):(\d\d):(\d\d) (\d{4}) *$/;
 function parsePs(text: string, pid: number): Inspection {
@@ -108,6 +111,7 @@ export async function readProc(
   }
 }
 
+/** One-PID start identity. Cancellation rejects; failed queries never report absent. */
 export function createProcessInspector(
   os: PlatformOperatingSystem,
   ops: SupervisionOperations,
@@ -117,6 +121,7 @@ export function createProcessInspector(
     processPresent(pid, ops) ? unverifiable(reason) : ABSENT;
   const failure = (error: unknown): string =>
     `process query failed (${errorCode(error) ?? 'unknown'})`;
+  // Failed or empty reads report absent only after an independent probe.
   const query = async (
     pid: number,
     signal: AbortSignal | undefined,
@@ -161,6 +166,7 @@ export function createProcessInspector(
     );
   };
 
+  // Query failures stay unverifiable; only a successful empty result is rechecked.
   const win32: Observe = async (pid, signal) => {
     if (!ops.windowsProcess)
       return unverifiable('Windows observer unavailable');

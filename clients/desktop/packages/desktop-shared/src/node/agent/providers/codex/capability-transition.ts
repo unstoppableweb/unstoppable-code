@@ -10,7 +10,10 @@ import type {
   ChatTabPluginSelections,
   PluginSelectionTombstones,
 } from '@canopy/desktop-shared/types';
-import { isOllamaServerUnavailableError } from '@canopy/desktop-shared/types';
+import {
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  isOllamaServerUnavailableError,
+} from '@canopy/desktop-shared/types';
 import {
   codexApprovalPolicyFor,
   codexCanopyPermissionProfiles,
@@ -57,6 +60,11 @@ function appendMcpDiscoveryInstructions(
   ].join('\n');
 }
 
+/**
+ * Adds the read-only profile sandboxed chats select (approval-policy.ts),
+ * and names the thread's own sandbox as its default: the profile for a
+ * sandboxed thread, `:danger-full-access` for a Full-access one.
+ */
 function withCanopyPermissionProfiles<T extends Record<string, unknown>>(
   config: T,
   approvalMode: ApprovalMode,
@@ -77,12 +85,21 @@ export interface CodexCapabilityTransition {
   releaseRoutes(): Promise<void>;
 }
 
+/**
+ * Build the replacement thread without touching the active chat session. The
+ * caller commits tab persistence only after this returns, making successful
+ * history injection the provider-side durability boundary.
+ */
 export async function materializeCodexCapabilityTransition(input: {
   projectId: string;
   worktreeId: string;
   chatId: string;
   sourceThreadId: string;
   pluginSelections: ChatTabPluginSelections;
+  /**
+   * The not-yet-persisted tombstone update accompanying this transition.
+   * Omitted means the persisted chat tombstones apply.
+   */
   disabledGlobalPluginSelections?: PluginSelectionTombstones;
   selectedRepoId?: string;
   model?: ChatModel;
@@ -92,8 +109,31 @@ export async function materializeCodexCapabilityTransition(input: {
   assistantMode?: AssistantMode;
   codeGraphToolsAdvertised?: boolean;
   interfaceTools?: readonly InterfaceToolName[];
+  /**
+   * The chat's effective tool-approval mode, used to derive this
+   * transitional thread's `approvalPolicy` / `sandbox`. No turn is ever run
+   * on this handle today (the caller only persists its `threadId` before
+   * unsubscribing), but it must not default to `full-access`-equivalent
+   * (`'never'` + `danger-full-access`) — defaults to the safe `'ask'`
+   * policy/sandbox when the caller cannot supply the resolved mode.
+   */
   approvalMode?: ApprovalMode;
+  /**
+   * Tri-state AI-Credits routing signal. `true`/`false` come from a live
+   * session and are authoritative; **omitted means unknown**, not "native".
+   * The signal is read from the registered session, so it is unavailable
+   * whenever the chat is idle — restart the app, then edit plugin or tool
+   * selections before sending a message. Treating that absence as `false`
+   * would downgrade a gateway-routed chat's lease to `native`, strip every
+   * reasoning item from the rebuilt thread, and make the next real turn
+   * detect a family mismatch and rebuild a second time.
+   */
   aiCreditsRouted?: boolean;
+  /**
+   * Execution backend for this chat. Ollama threads are a distinct reasoning
+   * route family, so omitting this would let an Ollama thread resume under a
+   * native OpenAI model and replay provider-private reasoning.
+   */
   providerType?: CodexReasoningProviderType;
 }): Promise<CodexCapabilityTransition> {
   const host = codexProviderHostPort();
@@ -107,6 +147,8 @@ export async function materializeCodexCapabilityTransition(input: {
   };
   let handle: CodexThreadHandle | undefined;
   try {
+    // One overlay pass: the transition's not-yet-persisted tombstones are
+    // applied here, then the effective selections resolve as plain input.
     const pluginContext = await host.plugins.resolveEffectiveChatPluginContext(
       input.pluginSelections,
       input,
@@ -136,6 +178,23 @@ export async function materializeCodexCapabilityTransition(input: {
     const sourceLease = await getDesktopCodexCapabilityStore().readLease(
       input.sourceThreadId,
     );
+    // Recover the routing decision from the existing lease when the live
+    // signal is unavailable — but the lease records a *family*, never a model,
+    // so a recovered `true` is only trustworthy when the persisted model
+    // resolves back to that same family:
+    //
+    // - gateway lease + a model that still routes to the same upstream: the
+    //   chat really was AI-Credits routed and still is. Keep the family, keep
+    //   the reasoning, keep the gateway tool schema.
+    // - gateway lease + a model that would route elsewhere (a native model, or
+    //   a different upstream): do **not** recover. Recovering there stamps the
+    //   rebuilt thread and its dynamic-tool schema for a route the next real
+    //   turn will not take, so that turn detects the mismatch and rebuilds a
+    //   second time.
+    // - gateway-only model: routed by definition, whatever the lease says.
+    //   Forcing `true` is what makes a `native`-leased chat switched to a
+    //   gateway-only model resolve a *different* target family and drop its
+    //   OpenAI-private reasoning instead of replaying it through the gateway.
     const gatewayRoutedFamily = resolveCodexReasoningRouteFamily(
       input.model,
       true,
@@ -155,11 +214,14 @@ export async function materializeCodexCapabilityTransition(input: {
       aiCreditsRouted,
       input.providerType,
     );
+    // The tool list and the prompt paragraph must agree on ShowVisual.
     const includeChatVisuals = host.workspaceAndChat.chatVisualsEligible({
-      providerType: input.providerType ?? 'codex',
+      providerType: input.providerType,
       surface: cowork ? 'codex-cowork' : 'codex-worktree',
       assistantMode: input.assistantMode,
     });
+    // The replacement thread carries the Ledger tools a session created now
+    // would advertise, so the next session resumes it without a rebuild.
     const ledgerTarget = {
       projectId: input.projectId,
       worktreeId: input.worktreeId,
@@ -171,6 +233,7 @@ export async function materializeCodexCapabilityTransition(input: {
     const dynamicTools = buildCodexSessionDynamicToolSpecs({
       assistantMode: input.assistantMode,
       workspaceMode: cowork ? 'cowork' : 'worktree',
+      isCodeReview: input.projectId === CODE_REVIEW_CHAT_PROJECT_ID,
       includeChatVisuals,
       includeCodeGraph:
         input.codeGraphToolsAdvertised ??
@@ -179,21 +242,19 @@ export async function materializeCodexCapabilityTransition(input: {
             input.projectId,
           )),
       includeLedger: ledgerScope !== null,
+      // A Bot chat keeps the memory tools its session started with (BOTS-25
+      // phase 02c); this never turns them on.
       includeAppAdvisorMemory:
         input.assistantMode === 'app-advisor' &&
         host.workspaceAndChat.botChatSessionHasMemoryTools({
           projectId: input.projectId,
           chatId: input.chatId,
         }),
+      // RecordDecision (CAN-10156) follows the same session tools and the
+      // Bot modes switch, as a session start does.
       includeAppAdvisorDecision:
         input.assistantMode === 'app-advisor' &&
         host.workspaceAndChat.botChatSessionHasDecisionTool?.({
-          projectId: input.projectId,
-          chatId: input.chatId,
-        }) === true,
-      includeAppAdvisorWork:
-        input.assistantMode === 'app-advisor' &&
-        host.workspaceAndChat.botChatSessionHasWorkTools?.({
           projectId: input.projectId,
           chatId: input.chatId,
         }) === true,
@@ -220,6 +281,14 @@ export async function materializeCodexCapabilityTransition(input: {
         targetRouteFamily: reasoningRouteFamily,
         sourceRouteFamily: sourceLease?.reasoningRouteFamily,
       });
+    // "No chat history" is measured before sanitization, never on `items`.
+    // Sanitization drops every `type: 'reasoning'` item when the source
+    // provenance is unknown, so a chat with a legacy lease (no recorded
+    // `reasoningRouteFamily`) whose loaded tail is all reasoning sanitizes down
+    // to nothing even though history genuinely existed. Failing here would break
+    // every tool-selection update on that chat; rebuilding with whatever
+    // survived loses only the reasoning the target route could not have replayed
+    // anyway.
     if (loadedItemCount === 0) {
       throw new Error('Cannot update Codex capabilities without chat history');
     }
@@ -266,6 +335,7 @@ export async function materializeCodexCapabilityTransition(input: {
             target: ledgerTarget,
             scope: ledgerScope,
             harness: 'codex',
+            // App Advisor advertises the Ledger tools under its own names.
             ...(input.assistantMode === 'app-advisor'
               ? { toolNames: getAppAdvisorLedgerToolNames('codex') }
               : {}),
@@ -273,6 +343,18 @@ export async function materializeCodexCapabilityTransition(input: {
               ? { selectedRepoId: input.selectedRepoId }
               : {}),
           })}`;
+    // An Ollama-backed Codex chat must be rebuilt under Ollama, not just
+    // labelled with the `ollama` reasoning family. Without this the
+    // replacement thread would receive the persisted `ollama-*` UI model id
+    // and no `model_provider`/loopback Responses configuration, so it would
+    // fail or route to the wrong backend. `ensureRunningReason` is
+    // deliberately omitted: a capability transition should not start a server
+    // as a side effect, and a missing server fails loudly here either way.
+    // `assertInstalled` matches every other caller (session, helper, pipeline):
+    // this path already requires a reachable Ollama server, so rebuilding onto
+    // a model that server cannot serve would swap the thread out and defer the
+    // failure to the next turn, where it reads as a mid-conversation provider
+    // error instead of a refused tool update.
     const ollamaInvocation =
       input.providerType === 'ollama'
         ? await host.ollama
@@ -282,9 +364,23 @@ export async function materializeCodexCapabilityTransition(input: {
             .catch((error: unknown) => {
               const cause =
                 error instanceof Error ? error : new Error(String(error));
+              // The rewrite is gated POSITIVELY on the one failure it can
+              // actually remedy: no server answered the reachability probe.
+              // Everything else this resolver rejects with — the
+              // unsupported-platform guard, the non-Ollama-model guard, a model
+              // that is not installed or does not advertise `completion` +
+              // `tools`, a server too old for the Responses API — either never
+              // reached a server or came *from* a running one. Rewriting those
+              // into "Start Ollama" names an action that cannot fix them and
+              // demotes the action that can (pull the model, pick another model,
+              // upgrade Ollama) to a parenthetical.
               if (!isOllamaServerUnavailableError(cause)) {
                 throw cause;
               }
+              // Updating tool selections never needed the Ollama server
+              // before, so a stopped server would surface an internal probe
+              // message on a routine action. Lead with the action the user can
+              // take and keep the underlying detail for support.
               throw new Error(
                 `Start Ollama to update the tools for this chat. ${BRAND.displayName} rebuilds an Ollama chat's Codex thread through the local Ollama server. (${cause.message})`,
               );

@@ -46,11 +46,6 @@ import {
   type WorkerPipelineOwnerResult,
 } from '@canopy/protocol/canopy-core';
 import { daemonPrincipalFor } from './bundled-graph';
-import {
-  createDaemonChatEvidenceWorker,
-  readDaemonChatEvidence,
-  type ChatEvidenceRepository,
-} from './chat-learning-evidence';
 import { workspaceListedBy } from './memory-maintenance-reads';
 
 export {
@@ -65,19 +60,37 @@ const DEFAULT_EVIDENCE_DEADLINE_MS = 15_000;
 const DEFAULT_FACTS_DEADLINE_MS = DEFAULT_CHAT_LEARNING_FACTS_DEADLINE_MS;
 
 export interface DaemonMemoryChatsLearnOptions {
+  /** The data root Electron main keeps its device-local memory under. */
   readonly dataRoot: string;
+  /**
+   * Whether the project is one the daemon's own read-only workspace reads list.
+   * Absent, workspace learning targets are refused `capability_unavailable`.
+   */
   readonly workspaceKnown?: (
     workspaceId: string,
     context: CanopyHandlerContext,
   ) => Promise<boolean>;
+  /**
+   * Owner host-request channel (`worker.pipeline.hostRequests`, scope
+   * `core:memory`) used to query Electron-hosted gate/idle/account state,
+   * transcript extraction, and structured helper execution.
+   */
   readonly owner?: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>;
-  readonly chats?: () => ChatEvidenceRepository | undefined;
+  /** Optional watch registry notified when learning publishes new notes. */
   readonly watchRegistry?: MemoryScopeWatchRegistry;
+  /**
+   * Whether the scope is still this device's own and not a synced replica,
+   * from the daemon's live replica registry. Asked under the scope's write
+   * lock right before a note is published; false publishes nothing.
+   */
   readonly canWriteDeviceLocal?: (scope: ChatLearningTargetScope) => boolean;
+  /** Optional clock override for deterministic interval/budget testing. */
   readonly now?: () => number;
+  /** Optional deadline overrides (milliseconds) for owner host requests. */
   readonly hostStateDeadlineMs?: number;
   readonly evidenceDeadlineMs?: number;
   readonly factsDeadlineMs?: number;
+  /** Receives the learning coordinator the background scheduler reuses (O6). */
   readonly onCoordinator?: (coordinator: ChatLearningCoordinator) => void;
 }
 
@@ -154,6 +167,14 @@ const FAIL_CLOSED_HOST_STATE: ChatLearningHostState = {
   accountId: null,
 };
 
+/**
+ * Composes `core.memory.chats.learn` on `core-daemon` (CAN-9910 M2c).
+ * Holds the cross-process memory write lock for `chat-learning-state.json`,
+ * `memory-learning-budget/budget.json`, and inbox note publication, while
+ * calling back to Electron main via `worker.pipeline.hostRequests`
+ * (`core:memory`) for the feature flag, idle state, transcript preview, and
+ * structured helper LLM execution.
+ */
 export function createDaemonMemoryChatsLearnModule(
   options: DaemonMemoryChatsLearnOptions,
 ): RuntimeModule {
@@ -162,7 +183,6 @@ export function createDaemonMemoryChatsLearnModule(
   const evidenceDeadlineMs =
     options.evidenceDeadlineMs ?? DEFAULT_EVIDENCE_DEADLINE_MS;
   const factsDeadlineMs = options.factsDeadlineMs ?? DEFAULT_FACTS_DEADLINE_MS;
-  const runEvidenceWorker = createDaemonChatEvidenceWorker();
 
   const policy = createDaemonLocalMemoryPolicy({
     dataRoot: options.dataRoot,
@@ -270,15 +290,6 @@ export function createDaemonMemoryChatsLearnModule(
         input,
         signal,
       ): Promise<ChatLearningEvidenceOutcome> => {
-        const chats = options.chats?.();
-        if (chats?.ownsChatStorage()) {
-          return readDaemonChatEvidence(
-            chats,
-            runEvidenceWorker,
-            input,
-            AbortSignal.any([signal, AbortSignal.timeout(evidenceDeadlineMs)]),
-          );
-        }
         if (
           !canRaiseOwner(
             options.owner,
@@ -375,6 +386,9 @@ export function createDaemonMemoryChatsLearnModule(
       savePreparedNote: (scope, note, maySave) =>
         withDataRoot(async () => {
           const dir = resolveDir(scope);
+          // The desktop chose this writer from its projection, which can
+          // still name the old folder after first enable registered the
+          // replica; the live registry decides under the lock.
           return savePreparedInboxNote(
             () => ({ dir, location: 'device-local', signedInAccountId: null }),
             note,
@@ -399,12 +413,12 @@ export interface DaemonMemoryChatsLearnForDaemonOptions {
   readonly dataRoot: string;
   readonly loader?: CoreWorkspaceReadsLoader;
   readonly owner?: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>;
-  readonly chats?: () => ChatEvidenceRepository | undefined;
   readonly watchRegistry?: MemoryScopeWatchRegistry;
   readonly canWriteDeviceLocal?: DaemonMemoryChatsLearnOptions['canWriteDeviceLocal'];
   readonly onCoordinator?: DaemonMemoryChatsLearnOptions['onCoordinator'];
 }
 
+/** `core.memory.chats.learn` composed for `core-daemon` (CAN-9910 M2c). */
 export function createDaemonMemoryChatsLearnModuleForDaemon(
   options: DaemonMemoryChatsLearnForDaemonOptions,
 ): RuntimeModule {
@@ -414,7 +428,6 @@ export function createDaemonMemoryChatsLearnModuleForDaemon(
       ? { workspaceKnown: workspaceListedBy(options.loader) }
       : {}),
     ...(options.owner !== undefined ? { owner: options.owner } : {}),
-    ...(options.chats !== undefined ? { chats: options.chats } : {}),
     ...(options.watchRegistry !== undefined
       ? { watchRegistry: options.watchRegistry }
       : {}),

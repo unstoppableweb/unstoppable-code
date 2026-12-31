@@ -9,6 +9,7 @@ import {
   emptyHelperAgentPluginRuntime,
   type HelperAgentPluginRuntime,
 } from '@canopy/desktop-shared/lib/helper-agent-plugins';
+import type { CodexConfig } from '@canopy/execution-engine/lib/codex-model-config';
 import { cleanupChatSkillPluginDir } from '../plugins/plugin-cleanup';
 import { resolvePlugins } from '../plugins/plugin-resolver';
 import { getMcpHttpProxyService } from '../mcp/http-proxy-service';
@@ -35,6 +36,26 @@ const DANGEROUS_OBJECT_KEYS = new Set<string>([
   'constructor',
   'prototype',
 ]);
+
+export function mergeHelperCodexMcpServers(
+  config: CodexConfig,
+  pluginMcpServers: CodexConfig,
+): CodexConfig {
+  const configuredMcpServers = isRecord(config.mcp_servers)
+    ? config.mcp_servers
+    : {};
+  const mergedMcpServers = {
+    ...pluginMcpServers,
+    ...configuredMcpServers,
+  };
+
+  return {
+    ...config,
+    ...(Object.keys(mergedMcpServers).length > 0
+      ? { mcp_servers: mergedMcpServers }
+      : {}),
+  };
+}
 
 export async function runWithOptionalHelperPlugins<T>(
   options: RunWithOptionalHelperPluginsOptions,
@@ -107,6 +128,7 @@ export async function withResolvedHelperPlugins<T>(
       }
 
       runtime = {
+        // With ids, so the helper's launch finds consent for allowed Mods.
         claudePlugins: resolved.identifiedSdkPlugins ?? resolved.sdkPlugins,
         claudeMcpServers: toClaudeMcpServers(resolved.mcpServers),
         codexCapabilityRoots: resolved.selectedCapabilityRoots,

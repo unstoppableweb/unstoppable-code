@@ -14,7 +14,16 @@ import { foldTranscriptTodoState } from '@canopy/agent-transcript';
 import type { DelegationChildRow } from '@canopy/agent-transcript';
 import { isUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
 import { createHash, randomUUID } from 'node:crypto';
-import { readSync } from 'node:fs';
+import { createReadStream, readSync } from 'node:fs';
+import {
+  mkdir,
+  open,
+  opendir,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -74,7 +83,6 @@ import {
   chatTranscriptRowCodec,
   decodeChatScopeRecordText,
   encodeChatScopeRecordText,
-  isChatScopeRecordRejected,
   readChatScopeDerivedRecordText,
   shiftedChatTranscriptRowCodec,
   writeChatScopeRecordValues,
@@ -101,14 +109,6 @@ import {
   type LogicalPlacementRanks,
 } from './chat-transcript-live-positions';
 import { yieldToEventLoop } from './chat-transcript-field-spool';
-import {
-  confinedFsFor,
-  errorCodeOf,
-  rethrowConfinementError,
-  type ConfinedFs,
-} from './confined-fs';
-import { assertPathsConfined } from './chat-transcript-files';
-import type { MemoryComponentReading } from '../../heap-guard/memory-components';
 
 const SPARSE_STRIDE = TRANSCRIPT_PAGE_SIZE;
 const MAX_COMMITTED_LOCATOR_IDENTITY_KEYS = 100_000;
@@ -121,37 +121,25 @@ const MAX_REDUCER_FRAME_TOOL_IDS = 512;
 const MAX_REDUCER_FRAME_TOOL_IDS_PER_ROW = 64;
 const MAX_REDUCER_FRAME_PENDING_RESULTS = 512;
 export { MAX_TRANSCRIPT_ROW_BYTES };
+/**
+ * Seed of the committed-row hash chain. The chain identifies the committed
+ * prefix content: `sha256(previous ‖ rowDigest)` over rows in order, extended
+ * on append, recomputed by replace, and derived by every rebuild from JSONL.
+ * Active-sidecar updates never touch it.
+ */
 export const EMPTY_COMMITTED_DIGEST: string = createHash('sha256')
   .update('complete-message-jsonl-v1:committed-digest')
   .digest('hex');
 
 export type { TranscriptDescriptor } from '@canopy/agent-transcript/transcript-storage';
 
+/**
+ * The durable log holds less than a committed index describes. Callers map
+ * this to the scope's `recovery_error` lifecycle; it never becomes a shorter
+ * or empty chat.
+ */
 export class ChatTranscriptIntegrityError extends Error {
   public override readonly name = 'ChatTranscriptIntegrityError';
-}
-
-class TranscriptContentError extends Error {}
-
-const STAGED_CONTENT_MESSAGES: ReadonlySet<string> = new Set([
-  'Invalid transcript identity',
-  'Sealed transcript row is not base64',
-]);
-
-function unfinishedAppendIo(message: string): Error {
-  return Object.assign(new Error(message), { code: 'EIO' });
-}
-
-function stagedAppendCannotFinish(error: unknown, stagedPath: string): boolean {
-  if (isErrnoException(error) && error.code === 'ENOENT')
-    return error.path === stagedPath;
-  return (
-    error instanceof TranscriptContentError ||
-    error instanceof SyntaxError ||
-    errorCodeOf(error) === 'ERR_ENCODING_INVALID_ENCODED_DATA' ||
-    isChatScopeRecordRejected(error) ||
-    (error instanceof Error && STAGED_CONTENT_MESSAGES.has(error.message))
-  );
 }
 
 function errorFromUnknown(value: unknown): Error {
@@ -160,6 +148,19 @@ function errorFromUnknown(value: unknown): Error {
     : Object.assign(new Error(String(value)), { cause: value });
 }
 
+/**
+ * The body-field representation a scope transaction selected from the
+ * manifest it captured, passed with each write (never a store setting):
+ * - `legacy`: formats 2 and 3; only tool output is offloaded.
+ * - `format4`: prepare rows of a format 4 scope; final rows publish
+ *   generalized fields, open rows keep them inline.
+ * - `format4-verify`: re-apply rows a format 4 writer already prepared
+ *   (replay, checkpoint materialization, readers); never publishes.
+ * - `format4-committed`: `format4-verify` for rows the log already holds
+ *   (patch replay); keeps a field a format 3 writer committed inline and
+ *   whole before promotion. A checkpointed format 4 file transaction instead
+ *   prepares its whole rewrite, which offloads such a field.
+ */
 export type TranscriptFieldMode =
   | 'legacy'
   | 'format4'
@@ -182,6 +183,10 @@ export function transcriptFieldPolicy(
   }
 }
 
+/**
+ * Prepare `rows` in order where the last `activeTailCount` are open (the
+ * active projection) and the rest are final, holding only the tail.
+ */
 export async function* prepareRowsWithActiveTail(
   rows: Iterable<PersistedChatMessage> | AsyncIterable<PersistedChatMessage>,
   activeTailCount: number,
@@ -200,12 +205,9 @@ export async function* prepareRowsWithActiveTail(
   for (const row of tail) yield await prepare(row, false);
 }
 
-async function directoryExists(
-  files: ConfinedFs,
-  path: string,
-): Promise<boolean> {
+async function directoryExists(path: string): Promise<boolean> {
   try {
-    await files.stat(path);
+    await stat(path);
     return true;
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') return false;
@@ -213,6 +215,7 @@ async function directoryExists(
   }
 }
 
+/** Artifact ids an unpaged row keeps reachable: body references and visuals. */
 function rowArtifactIds(message: PersistedChatMessage): string[] {
   return [
     ...transcriptBodyReferences(message).map(
@@ -224,6 +227,7 @@ function rowArtifactIds(message: PersistedChatMessage): string[] {
 
 const STORED_ARTIFACT_LOCATIONS = storedArtifactLocations();
 
+/** Rows are bounded on the write side so a stored row can always be read back. */
 export function assertTranscriptRowWithinLimit(
   message: PersistedChatMessage,
 ): void {
@@ -266,6 +270,7 @@ interface ReducerFrameFold<Reference extends { id: string; ordinal: number }> {
 
 interface SparseReducerFrame extends ReducerFrameFold<SparseReducerFrameReference> {
   version: 1;
+  /** Committed rows folded; a build that appends without folding leaves it behind. */
   messageCount: number;
 }
 
@@ -354,6 +359,11 @@ function addOrReplaceToolResultWitness<
   ].sort((left, right) => left.row.ordinal - right.row.ordinal);
 }
 
+/**
+ * Bounded reducer context folded as each committed row is recorded. Every cap
+ * evicts oldest context first; tool-use rows are evicted as coherent groups
+ * so their retained uses always carry result witnesses for every completed id.
+ */
 function foldReducerFrame<Reference extends { id: string; ordinal: number }>(
   previous: ReducerFrameFold<Reference>,
   message: PersistedChatMessage,
@@ -363,6 +373,9 @@ function foldReducerFrame<Reference extends { id: string; ordinal: number }>(
   const next: ReducerFrameFold<Reference> = boundary
     ? {
         ...emptyReducerFrameFold<Reference>(),
+        // A wake gets a timer only when the chat already has one; keep the
+        // latest earlier timer so a windowed view sees one too. It stays
+        // behind the boundary, so the new turn never reopens it.
         timers: previous.timers.slice(-1),
       }
     : {
@@ -539,8 +552,14 @@ interface ActiveSidecarHeaderV2 {
   version: 2;
   transcriptRevision: number;
   updatedAt: string;
+  /**
+   * A sealed scope's snapshot id, fresh for every write; each record line's
+   * AAD names it. Absent for every other scope.
+   */
   snapshot?: string;
+  /** A sealed scope's number of record lines after the header. */
   rows?: number;
+  /** A sealed scope's stored bytes of those record lines, newlines included. */
   recordBytes?: number;
   finalizing?: {
     stagedId: string;
@@ -580,6 +599,10 @@ interface ActiveSidecarMessageV2 {
   finalizing?: true;
 }
 
+/**
+ * Derived snapshots shared across log instances. Callers get `cloneValue`'s
+ * result, never the stored value itself.
+ */
 class BoundedTranscriptSnapshotCache<T extends object> {
   private readonly entries = new Map<
     string,
@@ -648,16 +671,6 @@ class BoundedTranscriptSnapshotCache<T extends object> {
     this.entries.delete(path);
     this.retainedBytes -= entry.bytes;
   }
-
-  public retained(): { bytes: number; items: number } {
-    return { bytes: this.retainedBytes, items: this.entries.size };
-  }
-  public clear(): number {
-    const bytes = this.retainedBytes;
-    this.entries.clear();
-    this.retainedBytes = 0;
-    return bytes;
-  }
 }
 
 interface CommittedRecentPage {
@@ -686,6 +699,12 @@ const activeSnapshots = new BoundedTranscriptSnapshotCache<ActiveSidecar>(
   1024 * 1024,
   cloneActiveSidecar,
 );
+/**
+ * Record anchors of each active sidecar this process last wrote or parsed,
+ * keyed by its file identity. Writers that carry anchors forward use this
+ * instead of re-parsing a sidecar that `activeSnapshots` no longer holds: that
+ * cache is not refreshed on write and skips sidecars over 1 MiB.
+ */
 const knownActiveAnchors = new Map<
   string,
   { stamp: string; anchors: Map<string, ActiveRowAnchor> }
@@ -706,22 +725,19 @@ function rememberActiveAnchors(
   }
 }
 
+/** Best effort: a failed stat only costs the next writer a verified read. */
 async function rememberWrittenActiveAnchors(
-  files: ConfinedFs,
   path: string,
   anchors: ReadonlyMap<string, ActiveRowAnchor>,
 ): Promise<void> {
   try {
-    rememberActiveAnchors(
-      path,
-      (await fileIdentity(files, path)).stamp,
-      anchors,
-    );
+    rememberActiveAnchors(path, (await fileIdentity(path)).stamp, anchors);
   } catch {
     knownActiveAnchors.delete(path);
   }
 }
 
+/** Freezes a parsed JSON value and everything it holds. */
 export function deepFreeze(value: unknown): void {
   if (value === null || typeof value !== 'object' || Object.isFrozen(value))
     return;
@@ -729,6 +745,11 @@ export function deepFreeze(value: unknown): void {
   for (const key of Object.keys(value)) deepFreeze(Reflect.get(value, key));
 }
 
+/**
+ * A caller's own page array over the cache's rows. The rows are frozen
+ * rather than copied: a page holds up to 64 MiB, and a deep copy for every
+ * reader filled main's heap when reads overlapped (CAN-10236).
+ */
 function sharedRecentPage(page: CommittedRecentPage): CommittedRecentPage {
   return {
     messages: [...page.messages],
@@ -738,6 +759,7 @@ function sharedRecentPage(page: CommittedRecentPage): CommittedRecentPage {
   };
 }
 
+// Large recent pages are parsed once per transcript identity, not once per turn boundary.
 const recentCommittedPages =
   new BoundedTranscriptSnapshotCache<CommittedRecentPage>(
     4,
@@ -745,32 +767,6 @@ const recentCommittedPages =
     64 * 1024 * 1024,
     sharedRecentPage,
   );
-export function cachedTranscriptsMemoryReading(): MemoryComponentReading {
-  const active = activeSnapshots.retained();
-  const recent = recentCommittedPages.retained();
-  return {
-    bytes: active.bytes + recent.bytes,
-    items: active.items + recent.items,
-    activeSidecarBytes: active.bytes,
-    recentPageBytes: recent.bytes,
-  };
-}
-export function shedCachedTranscripts(): {
-  bytes: number;
-  activeSidecarBytes: number;
-  recentPageBytes: number;
-  rowBytes: number;
-} {
-  const activeSidecarBytes = activeSnapshots.clear();
-  const recentPageBytes = recentCommittedPages.clear();
-  const rowBytes = logicalCommittedRows.clear() + turnPageRowBytes.clear();
-  return {
-    bytes: activeSidecarBytes + recentPageBytes + rowBytes,
-    activeSidecarBytes,
-    recentPageBytes,
-    rowBytes,
-  };
-}
 const inFlightRecentCommittedPages = new Map<
   string,
   InFlightRecentCommittedPage
@@ -792,6 +788,7 @@ interface MaintenanceCommittedIndex extends Pick<
 > {
   committedDigest: string;
 }
+// Only fixed-size verified fields are retained; sparse offset arrays are not.
 const maintenanceIndexCache = new Map<
   string,
   { stamp: string; index: MaintenanceCommittedIndex }
@@ -838,6 +835,7 @@ const MAX_LOGICAL_SNAPSHOT_CHATS = 8;
 const MAX_LOGICAL_PLACEMENT_BYTES = 2 * 1024 * 1024;
 
 type TranscriptTodoState = ReturnType<typeof foldTranscriptTodoState>;
+/** The last committed row with an assistant preview, by committed identity. */
 const committedPreviewOrdinals = new Map<
   string,
   { stamp: string; ordinal?: number }
@@ -847,6 +845,7 @@ interface LogicalTodoOperation {
   message: PersistedChatMessage;
 }
 
+/** Committed TODO operations only, cached once for each committed identity. */
 const logicalTodoOperations = new Map<
   string,
   { stamp: string; operations: LogicalTodoOperation[] }
@@ -866,11 +865,19 @@ function rememberLogicalSnapshot<T>(
   }
 }
 
+/** Whether folding this row can change the TODO aggregates. */
 function affectsTodoState(message: PersistedChatMessage): boolean {
   const state = foldTranscriptTodoState({}, message);
   return state.todos !== undefined || state.taskTodos !== undefined;
 }
 
+/**
+ * A bounded cache of committed rows selected for anchored pages and affected
+ * turn rebuilds. It never retains active messages, and committed identity
+ * includes inode, size, mtime, and ctime so same-size edits invalidate it.
+ * One chat may retain at most 16 MiB and all chats together at most 32 MiB;
+ * exceptionally large affected turns above that limit are streamed again.
+ */
 class BoundedLogicalCommittedRows {
   private readonly entries = new Map<
     string,
@@ -946,21 +953,16 @@ class BoundedLogicalCommittedRows {
     this.entries.delete(path);
     this.retainedBytes -= entry.bytes;
   }
-
-  public clear(): number {
-    const bytes = this.retainedBytes;
-    this.entries.clear();
-    this.retainedBytes = 0;
-    return bytes;
-  }
 }
 
 const logicalCommittedRows = new BoundedLogicalCommittedRows();
 
+/** The committed rows one turn page read from the file, pending its identity check. */
 interface TurnPageRowRead {
-  files: ConfinedFs;
   path: string;
+  /** The committed log's row codec; absent for a scope that is not sealed. */
   codec?: ChatTranscriptRowCodec;
+  /** Absent when the committed file could not be identified: nothing is reused or kept. */
   identity?: string;
   stamp?: string;
   rows: Map<number, Buffer>;
@@ -970,6 +972,19 @@ interface TurnPageRowRead {
 
 const MAX_TURN_PAGE_ROW_BYTES = 16 * 1024 * 1024;
 
+/**
+ * The exact committed row bytes a turns-view page selected, by committed
+ * identity (index digest and counts, plus the file's inode, size, mtime and
+ * ctime), so reopening an unchanged chat does not rescan the sparse strides
+ * around every selected row. A hit decodes and validates the retained bytes
+ * the way the file read does, so each page still gets its own row objects.
+ * `spans` are the ordinal ranges a file read parsed completely: a run is served
+ * from here only when the range it would scan was already parsed under this
+ * identity, so it cannot skip a row the file read would have rejected. One
+ * chat may retain at most 16 MiB and all chats together at most 32 MiB; a page
+ * above that is read from the file every time. Any change to the committed
+ * file changes its identity, so the first page after a commit reads the file.
+ */
 class BoundedTurnPageRowBytes {
   private readonly entries = new Map<
     string,
@@ -1018,6 +1033,7 @@ class BoundedTurnPageRowBytes {
       if (!entry?.rows.has(ordinal)) added += bytes.length;
     });
     if (entry && entry.bytes + added > MAX_TURN_PAGE_ROW_BYTES) {
+      // Keep the page just read instead of an older one for the same file.
       this.delete(path);
       entry = undefined;
       added = 0;
@@ -1058,13 +1074,6 @@ class BoundedTurnPageRowBytes {
     this.entries.delete(path);
     this.retainedBytes -= entry.bytes;
   }
-
-  public clear(): number {
-    const bytes = this.retainedBytes;
-    this.entries.clear();
-    this.retainedBytes = 0;
-    return bytes;
-  }
 }
 
 const turnPageRowBytes = new BoundedTurnPageRowBytes();
@@ -1080,10 +1089,9 @@ function fileStatStamp(info: {
 }
 
 async function fileIdentity(
-  files: ConfinedFs,
   path: string,
 ): Promise<{ stamp: string; bytes: number }> {
-  const info = await files.stat(path, { bigint: true });
+  const info = await stat(path, { bigint: true });
   return {
     stamp: fileStatStamp(info),
     bytes: Number(info.size),
@@ -1148,6 +1156,7 @@ function isActiveSidecarMessageV2(
   );
 }
 
+/** A present invalid anchor makes the v2 sidecar malformed, never absent. */
 function parseSidecarRowAnchor(value: unknown): ActiveRowAnchor | undefined {
   const parsed = parseActiveRowAnchor(value);
   if (parsed.status === 'invalid')
@@ -1250,6 +1259,7 @@ function assertActiveSidecarRecordBudgets(
   }
 }
 
+/** A persisted index whose reducer frame is not yet validated. */
 type PersistedSparseIndex = Omit<SparseIndex, 'reducerFrame'> & {
   reducerFrame?: unknown;
 };
@@ -1289,6 +1299,7 @@ function isSparseIndexWithChecksum(
   );
 }
 
+/** Reference identity is its wire fields, not its in-memory object prototype. */
 export function sameToolOutputReference(
   left: PersistedToolOutputReference,
   right: PersistedToolOutputReference,
@@ -1376,6 +1387,7 @@ function isSparseReducerFrame(
     isSparseReducerFrameReference(reference, messageCount, byteLength) &&
     reference.ordinal >= boundaryOrdinal;
   const timers = value.timers;
+  // The first timer may be the one foldReducerFrame carries across the boundary.
   if (
     !timers.every((timer: unknown, index: number) =>
       index === 0
@@ -1596,6 +1608,7 @@ export function inlineBodyField(
   return undefined;
 }
 
+/** Resolve the selected canonical block, never a caller-supplied reference. */
 async function ownedBodyBlock(
   artifacts: ChatTranscriptArtifacts,
   chatId: string,
@@ -1657,6 +1670,11 @@ interface LoadedLog {
   committedLocatorKeys?: Set<string>;
   committedLocatorInventoryUnavailable?: boolean;
   committedLocatorInventoryBuild?: Promise<Set<string> | undefined>;
+  /**
+   * Active row ids a read found absent from the committed history whose
+   * digest is `committedDigest`, with locators as of `locatorStamp`, so
+   * later reads need not probe them again.
+   */
   uncommitted?: {
     committedDigest: string;
     locatorStamp: string;
@@ -1671,6 +1689,11 @@ interface CommittedMessageStateReader {
   hasCommittedMessage(messageId: string): Promise<boolean>;
 }
 
+/**
+ * Chats whose indexes one log keeps loaded. Every commit of a scope reads
+ * each chat its delta journal holds, so this must exceed the chats that
+ * stream at once in one worktree; an entry is a sparse index, not rows.
+ */
 const MAX_LOADED_LOGS = 64;
 
 interface MessageLocator {
@@ -1681,24 +1704,27 @@ interface MessageLocator {
   digest: string;
 }
 
+/**
+ * A sealed scope's locator as its stored bytes: an envelope of its JSON,
+ * bound to its final name. Every other scope writes the JSON itself.
+ */
 type LocatorEncoder = (locator: MessageLocator) => Promise<Buffer>;
 
+/** Derived indexes are bounded writes; the JSONL is the durable authority. */
 async function flushLocatorBatch(
-  files: ConfinedFs,
   batch: Array<{ path: string; locator: MessageLocator }>,
   encode?: LocatorEncoder,
 ): Promise<void> {
   const results = await Promise.allSettled(
     batch.map(async ({ path, locator }) => {
       const text = encode ? await encode(locator) : JSON.stringify(locator);
-      return files
-        .writeFile(path, text, {
-          mode: 0o600,
-          flag: 'wx',
-        })
-        .then(() => {
-          recordChatStorageFileWrite(path, Buffer.byteLength(text), true);
-        });
+      // Exclusive create in both forms: a name collision is a duplicate row.
+      return writeFile(path, text, {
+        mode: 0o600,
+        flag: 'wx',
+      }).then(() => {
+        recordChatStorageFileWrite(path, Buffer.byteLength(text), true);
+      });
     }),
   );
   batch.length = 0;
@@ -1746,9 +1772,9 @@ function digest(message: PersistedChatMessage): string {
   return createHash('sha256').update(JSON.stringify(message)).digest('hex');
 }
 
-async function fileDigest(files: ConfinedFs, path: string): Promise<string> {
+async function fileDigest(path: string): Promise<string> {
   const hash = createHash('sha256');
-  for await (const chunk of files.createReadStream(path)) {
+  for await (const chunk of createReadStream(path)) {
     if (!Buffer.isBuffer(chunk))
       throw new Error('Staged append must contain bytes');
     hash.update(chunk);
@@ -1756,39 +1782,42 @@ async function fileDigest(files: ConfinedFs, path: string): Promise<string> {
   return hash.digest('hex');
 }
 
+/**
+ * A derived index written whole and renamed into place: its JSON for every
+ * other scope, one envelope of it for a sealed scope's `record`.
+ */
 async function atomicJson(
-  files: ConfinedFs,
   path: string,
   value: unknown,
   record: ChatScopeRecord,
 ): Promise<void> {
   const temporary = `${path}.${randomUUID()}.tmp`;
-  await files.mkdir(dirname(path), { recursive: true });
+  await mkdir(dirname(path), { recursive: true });
   let renamed = false;
   try {
-    await writeChatScopeRecordValues(
-      record,
-      temporary,
-      [value],
-      { pretty: false },
-      files,
-    );
-    await files.rename(temporary, path);
+    await writeChatScopeRecordValues(record, temporary, [value], {
+      pretty: false,
+    });
+    await rename(temporary, path);
     renamed = true;
     recordChatStorageAtomicReplacement(path);
     await fsyncDirectory(dirname(path));
   } finally {
-    if (!renamed) await files.rm(temporary, { force: true });
+    if (!renamed) await rm(temporary, { force: true });
   }
 }
 
+/**
+ * With a sealed scope's sidecar `codec`, each line (the header and each
+ * record) is stored sealed at its byte offset in the sidecar.
+ */
 async function writeActiveSidecar(
-  files: ConfinedFs,
   path: string,
   sidecar: ActiveSidecar,
   codec: ChatActiveSidecarCodec | undefined,
 ): Promise<void> {
   const temporary = `${path}.${randomUUID()}.tmp`;
+  // A sealed write is a new snapshot: its rows authenticate only under it.
   const snapshot = codec ? randomUUID() : undefined;
   const finalizing = new Set(sidecar.finalizing?.messageIds ?? []);
   const anchorTuples = encodeActiveRowAnchors(
@@ -1820,7 +1849,7 @@ async function writeActiveSidecar(
         }
       : {}),
   };
-  await files.mkdir(dirname(path), { recursive: true });
+  await mkdir(dirname(path), { recursive: true });
   let renamed = false;
   try {
     const messageRecords = function* (): Generator<ActiveSidecarMessageV2> {
@@ -1841,10 +1870,19 @@ async function writeActiveSidecar(
               `Active sidecar message record exceeds maximum size (${budget.bytes} of ${budget.ceiling} bytes)`,
             );
         }
+        // An unanchored message is already bounded to MAX_TRANSCRIPT_ROW_BYTES;
+        // the fixed v2 record wrapper (including finalizing) is well within
+        // the reader's additional 1024-byte allowance.
         yield record;
       }
     };
     if (codec && snapshot !== undefined) {
+      // The sealed header binds the record count and their stored length,
+      // so a record line can't be dropped or truncated off unnoticed. A
+      // sealed line's length follows from its JSON's, so a first pass
+      // serializes one record at a time for its length alone, yielding
+      // between batches; the write then serializes and seals each record
+      // again, lazily, and fails closed if any line's length differs.
       const lineCodec = codec.snapshot(snapshot);
       const lengths: number[] = [];
       let recordBytes = 0;
@@ -1893,7 +1931,6 @@ async function writeActiveSidecar(
           separator: '\n',
           trailingSeparator: true,
           serializedValues: true,
-          files,
         },
       );
       if (written !== headerBytes + recordBytes)
@@ -1907,29 +1944,41 @@ async function writeActiveSidecar(
           yield header;
           yield* messageRecords();
         })(),
-        { pretty: false, separator: '\n', trailingSeparator: true, files },
+        { pretty: false, separator: '\n', trailingSeparator: true },
       );
-    await files.rename(temporary, path);
+    await rename(temporary, path);
     renamed = true;
     recordChatStorageAtomicReplacement(path);
     await fsyncDirectory(dirname(path));
-    await rememberWrittenActiveAnchors(files, path, anchors);
+    await rememberWrittenActiveAnchors(path, anchors);
   } finally {
-    if (!renamed) await files.rm(temporary, { force: true });
+    if (!renamed) await rm(temporary, { force: true });
   }
 }
 
+/**
+ * How a sealed scope's sidecar is read: its codec, and the snapshot its
+ * header names when the read starts after the header. A read from offset 0
+ * learns the snapshot from the header line it opens.
+ */
 interface SealedActiveRead {
   codec: ChatActiveSidecarCodec;
   snapshot?: string;
 }
 
+/** Record bytes a sealed sidecar's length pass measures between yields. */
 const SEALED_ACTIVE_YIELD_BYTES = 256 * 1024;
 
+/**
+ * A sealed line's stored bytes, its newline included. An envelope adds a
+ * fixed overhead and base64 a fixed ratio, so its length depends only on the
+ * JSON's: the line limit of the exact JSON length is that line's length.
+ */
 function sealedLineBytes(codec: ChatTranscriptRowCodec, json: string): number {
   return codec.lineLimit(Buffer.byteLength(json, 'utf8')) + 1;
 }
 
+/** What a sealed sidecar's opened header binds: its snapshot and records. */
 interface SealedActiveExtent {
   snapshot: string;
   rows: number;
@@ -1956,23 +2005,27 @@ function sealedActiveExtent(header: unknown): SealedActiveExtent {
   };
 }
 
+/** Refuses a sealed sidecar whose records don't match its header. */
 class SealedActiveSidecarIntegrityError extends ChatTranscriptIntegrityError {
   public constructor() {
     super('Sealed active transcript sidecar records differ from its header');
   }
 }
 
+/**
+ * Active sidecars use one bounded JSON value per line. For a sealed scope's
+ * sidecar, each stored line is opened at its offset under the header's
+ * snapshot; `offset` and `end` are always positions of the stored line. An
+ * empty line, which every other sidecar skips, is refused, and a read from
+ * the header that runs to the end checks the header's record count and
+ * length, so no record can vanish.
+ */
 async function* activeRowsWithOffsets(
-  files: ConfinedFs,
   path: string,
   start = 0,
   sealed?: SealedActiveRead,
 ): AsyncGenerator<{ value: unknown; offset: number; end: number }> {
-  yield* activeRowsFromChunks(
-    files.createReadStream(path, { start }),
-    start,
-    sealed,
-  );
+  yield* activeRowsFromChunks(createReadStream(path, { start }), start, sealed);
 }
 
 async function* activeRowsFromChunks(
@@ -2049,12 +2102,10 @@ async function* activeRowsFromChunks(
 }
 
 async function* activeRows(
-  files: ConfinedFs,
   path: string,
   codec?: ChatActiveSidecarCodec,
 ): AsyncGenerator<unknown> {
   for await (const row of activeRowsWithOffsets(
-    files,
     path,
     0,
     codec ? { codec } : undefined,
@@ -2062,8 +2113,15 @@ async function* activeRows(
     yield row.value;
 }
 
+/** A sealed sidecar's header line is far smaller than this. */
 const MAX_SEALED_ACTIVE_HEADER_BYTES = 64 * 1024;
 
+/**
+ * The text a sidecar's format version is read from: its first 1024 bytes for
+ * every other scope, which hold a legacy object's or a v2 header's version,
+ * and the opened header line for a sealed scope's `codec`, whose sidecars are
+ * always v2. A sealed header that does not authenticate throws.
+ */
 async function activeSidecarVersionText(
   handle: FileHandle,
   codec: ChatActiveSidecarCodec | undefined,
@@ -2080,6 +2138,7 @@ async function activeSidecarVersionText(
       bytesRead,
     );
     bytesRead += result.bytesRead;
+    // Every other scope keeps its single bounded read.
     if (!codec || result.bytesRead === 0 || bytesRead === prefix.length) break;
   }
   if (!codec) return prefix.subarray(0, bytesRead).toString('utf8');
@@ -2090,12 +2149,10 @@ async function activeSidecarVersionText(
   );
 }
 
-async function readLegacyActiveSidecar(
-  files: ConfinedFs,
-  path: string,
-): Promise<ActiveSidecar> {
+/** Stream the previous object-and-array format during rolling upgrades. */
+async function readLegacyActiveSidecar(path: string): Promise<ActiveSidecar> {
   return readLegacyActiveSidecarFromChunks(
-    files.createReadStream(path, { encoding: 'utf8' }),
+    createReadStream(path, { encoding: 'utf8' }),
   );
 }
 
@@ -2274,8 +2331,14 @@ async function readLegacyActiveSidecarFromChunks(
   };
 }
 
+/**
+ * Streaming line traversal; keeps only the current complete-message row in
+ * memory. With a sealed scope's row `codec`, each stored line is opened at its
+ * offset. `offset` and `end` are always positions of the stored line; `bytes`
+ * is the row's JSON (the stored line itself for every other scope), so row
+ * hashes and byte budgets never depend on how the row is stored.
+ */
 async function* lines(
-  files: ConfinedFs,
   path: string,
   start = 0,
   codec?: ChatTranscriptRowCodec,
@@ -2285,22 +2348,24 @@ async function* lines(
   end: number;
   bytes: Buffer;
 }> {
-  yield* linesFromChunks(files.createReadStream(path, { start }), start, codec);
+  yield* linesFromChunks(createReadStream(path, { start }), start, codec);
 }
 
+/** The longest stored line of a committed row, sealed or not. */
 function storedRowLimit(codec: ChatTranscriptRowCodec | undefined): number {
   return codec
     ? codec.lineLimit(MAX_TRANSCRIPT_ROW_BYTES)
     : MAX_TRANSCRIPT_ROW_BYTES;
 }
 
+/** One complete committed row: strict UTF-8, JSON, and the persisted message shape. */
 function decodeTranscriptRow(
   bytes: Buffer,
   decoder: TextDecoder,
 ): PersistedChatMessage {
   const parsed: unknown = JSON.parse(decoder.decode(bytes));
   if (!isPersistedChatMessage(parsed))
-    throw new TranscriptContentError('Invalid complete transcript message');
+    throw new Error('Invalid complete transcript message');
   return parsed;
 }
 
@@ -2326,6 +2391,8 @@ async function* linesFromChunks(
       throw new Error('Transcript stream must contain bytes');
     const chunk = raw;
     let begin = 0;
+    // Native delimiter scanning keeps large tool/message rows off the JS
+    // byte-by-byte hot path. Decode only complete rows, with strict UTF-8.
     for (
       let i = chunk.indexOf(10, begin);
       i !== -1;
@@ -2333,7 +2400,7 @@ async function* linesFromChunks(
     ) {
       const segment = chunk.subarray(begin, i);
       if (length + segment.length > limit)
-        throw new TranscriptContentError('Transcript row exceeds maximum size');
+        throw new Error('Transcript row exceeds maximum size');
       const stored = pending.length
         ? Buffer.concat([...pending, segment], length + segment.length)
         : segment;
@@ -2349,15 +2416,15 @@ async function* linesFromChunks(
     if (begin < chunk.length) {
       const segment = chunk.subarray(begin);
       if (length + segment.length > limit)
-        throw new TranscriptContentError('Transcript row exceeds maximum size');
+        throw new Error('Transcript row exceeds maximum size');
       pending.push(segment);
       length += segment.length;
     }
   }
+  // A partial tail is preserved. Explicit recovery must reconcile it with the
+  // active projection/transaction before it can truncate or acknowledge data.
   if (length > 0)
-    throw new TranscriptContentError(
-      `Incomplete transcript tail at byte ${offset}`,
-    );
+    throw new Error(`Incomplete transcript tail at byte ${offset}`);
 }
 
 interface CapturedPreviewFile {
@@ -2399,6 +2466,8 @@ async function assertCapturedPreviewFileUnchanged(
     info.ino !== file.ino ||
     (info.size !== BigInt(file.size) && !grewByAppend) ||
     (info.mtimeNs !== file.mtimeNs && !grewByAppend) ||
+    // Atomic replacement may unlink the old inode. Its bytes remain a valid
+    // captured snapshot; an in-place edit on a linked inode does not.
     (info.nlink > BigInt(0) && info.ctimeNs !== file.ctimeNs && !grewByAppend)
   )
     throw new ChatTranscriptIntegrityError(
@@ -2441,16 +2510,31 @@ async function* capturedPreviewTextChunks(
   if (tail) yield tail;
 }
 
+/**
+ * The active rows of a chat that a delta journal holds ahead of its files:
+ * exactly what the active sidecar holds once a checkpoint writes it, and the
+ * transcript revision the log's index then carries.
+ */
 export interface TranscriptActiveProjection {
   messages: readonly PersistedChatMessage[];
   transcriptRevision: number;
   anchors?: ReadonlyMap<string, ActiveRowAnchor>;
 }
 
+/**
+ * Supplies a chat's journaled active rows to the read paths. Write paths
+ * always use the files: a checkpoint applies the journal to them.
+ */
 export type TranscriptActiveProjectionSource = (
   chatId: string,
 ) => TranscriptActiveProjection | undefined;
 
+/**
+ * Immutable file handles captured under the repository scope lease. Search
+ * deliberately preserves physical committed-row order and active storage
+ * order: its index consumes those as two separate bodies. Logical anchoring
+ * belongs to the explicit transcript read projection, not this search input.
+ */
 export interface PinnedCommittedTranscript {
   fd: number;
   size: number;
@@ -2458,6 +2542,7 @@ export interface PinnedCommittedTranscript {
   digest: string;
 }
 
+/** Read-only thread reader. The host owns this descriptor until the thread exits. */
 export async function* readPinnedCommittedTranscript(
   input: PinnedCommittedTranscript,
   deadline: number,
@@ -2465,7 +2550,7 @@ export async function* readPinnedCommittedTranscript(
   let count = 0;
   let committedDigest = EMPTY_COMMITTED_DIGEST;
   async function* chunks(): AsyncGenerator<Buffer> {
-    for (let offset = 0; offset < input.size;) {
+    for (let offset = 0; offset < input.size; ) {
       if (Date.now() >= deadline)
         throw new Error('Chat learning deadline exceeded');
       const bytes = Buffer.allocUnsafe(
@@ -2503,8 +2588,11 @@ export class CapturedTranscriptPreview {
     descriptor: TranscriptDescriptor,
     private readonly committed: CapturedPreviewFile,
     private readonly active?: CapturedPreviewFile,
+    /** Journaled active rows; the active sidecar file is then not read. */
     projectedActive?: readonly PersistedChatMessage[],
+    /** The committed log's row codec for a sealed scope. */
     private readonly codec?: ChatTranscriptRowCodec,
+    /** The active sidecar's codec for a sealed scope. */
     private readonly activeCodec?: ChatActiveSidecarCodec,
   ) {
     this.authority = structuredClone(descriptor);
@@ -2516,6 +2604,7 @@ export class CapturedTranscriptPreview {
     return structuredClone(this.authority);
   }
 
+  /** The active rows come from a delta journal's projection, not the sidecar. */
   public get journalProjected(): boolean {
     return this.projectedActive !== undefined;
   }
@@ -2552,6 +2641,16 @@ export class CapturedTranscriptPreview {
     yield* this.readActiveRows();
   }
 
+  /**
+   * Yields only the active sidecar when the consumer already holds a
+   * projection of this exact committed prefix: the captured descriptor's
+   * count, byte length, and digest chain identify it. The committed rows are
+   * neither read nor parsed, so nothing re-verifies their bytes: the captured
+   * file must hold exactly the descriptor's committed length and still be
+   * that inode with no change at all. Unlike {@link messages}, growth is not
+   * tolerated, because an in-place edit followed by an append would pass a
+   * size check alone; callers project the whole transcript instead.
+   */
   public async *activeMessages(): AsyncGenerator<PersistedChatMessage> {
     if (this.consumed)
       throw new Error('Transcript preview was already consumed');
@@ -2592,6 +2691,7 @@ export class CapturedTranscriptPreview {
       throw new Error('Transcript preview aborted');
     const match = /"version"\s*:\s*(\d+)/.exec(versionText);
     const version = match ? Number(match[1]) : undefined;
+    // A sealed scope never wrote the legacy format.
     if (version === 1 && !this.activeCodec) {
       const sidecar = await readLegacyActiveSidecarFromChunks(
         capturedPreviewTextChunks(this.active, this.controller.signal),
@@ -2644,6 +2744,10 @@ export class CapturedTranscriptPreview {
     this.complete = true;
   }
 
+  /** Off-main consumers may borrow only an idle, fully committed bounded prefix.
+   * The callback must stop its thread before settling; close/deletion abort it.
+   * No row is read, parsed, cloned or rendered by this host method.
+   */
   public async consumeCommittedInThread<T>(
     consume: (
       input: PinnedCommittedTranscript,
@@ -2651,6 +2755,8 @@ export class CapturedTranscriptPreview {
     ) => Promise<T>,
     limits: { bytes: number; rows: number },
   ): Promise<T> {
+    // The thread reads the raw descriptor and can't open the workflow vault,
+    // so chat learning skips a sealed scope's transcripts.
     if (
       this.codec ||
       this.consumed ||
@@ -2697,6 +2803,8 @@ export class CapturedTranscriptPreview {
     if (!this.closePromise) {
       this.controller.abort();
       this.closePromise = (async (): Promise<void> => {
+        // Abort requests teardown; the borrower releases the FD only once its
+        // thread has stopped. Never close/reuse it while a read can remain.
         await this.threadConsumption?.catch(() => undefined);
         const outcomes = await Promise.allSettled([
           this.committed.handle.close(),
@@ -2708,6 +2816,7 @@ export class CapturedTranscriptPreview {
         );
         if (failure) throw errorFromUnknown(failure.reason);
       })().catch((error: unknown) => {
+        // A failed OS close remains visible and retryable to the owner.
         this.closePromise = undefined;
         throw error;
       });
@@ -2716,25 +2825,29 @@ export class CapturedTranscriptPreview {
   }
 }
 
+/** `codec`: the row codec of a sealed scope's file; omitted for every other scope. */
 export async function* readCompleteTranscriptMessages(
   path: string,
   codec?: ChatTranscriptRowCodec,
-  files: ConfinedFs = confinedFsFor(dirname(path)),
 ): AsyncGenerator<PersistedChatMessage> {
-  for await (const row of lines(files, path, 0, codec)) yield row.message;
+  for await (const row of lines(path, 0, codec)) yield row.message;
 }
 
+/**
+ * Complete rows with the exact JSON bytes of each, for integrity hashing: the
+ * bytes read for every other scope, the opened JSON for a sealed scope.
+ * `offset` and `end` are the stored line's positions in the file.
+ */
 export async function* readCompleteTranscriptRows(
   path: string,
   codec?: ChatTranscriptRowCodec,
-  files: ConfinedFs = confinedFsFor(dirname(path)),
 ): AsyncGenerator<{
   message: PersistedChatMessage;
   bytes: Buffer;
   offset: number;
   end: number;
 }> {
-  for await (const row of lines(files, path, 0, codec))
+  for await (const row of lines(path, 0, codec))
     yield {
       message: row.message,
       bytes: row.bytes,
@@ -2743,6 +2856,11 @@ export async function* readCompleteTranscriptRows(
     };
 }
 
+/**
+ * Row JSON lines as a sealed scope stores them: each line sealed at its byte
+ * offset in the file being written, counting from `start`. Every other scope
+ * writes the JSON lines themselves and never calls this.
+ */
 export async function* sealTranscriptLines(
   codec: ChatTranscriptRowCodec,
   rows: AsyncIterable<string> | Iterable<string>,
@@ -2758,6 +2876,7 @@ export async function* sealTranscriptLines(
 
 export interface ChatTranscriptReplaceMeasurement {
   chatId: string;
+  /** JSONL bytes written by the cooperative writer, excluding a cloned prefix. */
   bytesWritten: number;
   durationMs: number;
 }
@@ -2798,8 +2917,14 @@ export function isDelegationChildRow(
   );
 }
 
+/** Target-neutral transcript mechanics. Scope transactions serialize operations using this store. */
 export class TranscriptStreamStore {
   public readonly artifacts: ChatTranscriptArtifacts;
+  /**
+   * The scope whose rows this store holds. A sealed scope's primary logs
+   * (phases 01d3a and 01d3b) and its delegation child streams (phase 01d3c)
+   * hold sealed rows, sidecars and indexes.
+   */
   public readonly sealing: ChatScopeSealing;
   private readonly loaded = new Map<string, LoadedLog>();
   private readonly tails = new Map<string, Promise<unknown>>();
@@ -2814,8 +2939,11 @@ export class TranscriptStreamStore {
       readOnly?: boolean;
       childMode?: boolean;
       onChildStaged?: () => Promise<void>;
+      /** The scope's sealing; a store without one is not sealed. */
       sealing?: ChatScopeSealing;
+      /** Monotonic clock; injectable for deterministic measurement tests. */
       now?: () => number;
+      /** Test-only fault injection; production callers leave this unset. */
       testHooks?: ChatTranscriptLogTestHooks;
     } = {},
   ) {
@@ -2823,6 +2951,11 @@ export class TranscriptStreamStore {
     this.sealing = options.sealing ?? { scopeId: '', sealed: false };
   }
 
+  /**
+   * The row codec of a chat's committed log, or of a child stream's, keyed
+   * by its stream key (phase 01d3c); `undefined` for every scope that is not
+   * sealed.
+   */
   public rowCodec(chatId: string): ChatTranscriptRowCodec | undefined {
     return this.options.childMode
       ? chatDelegationStreamRowCodec(
@@ -2833,6 +2966,10 @@ export class TranscriptStreamStore {
       : chatTranscriptRowCodec(this.sealing, chatId);
   }
 
+  /**
+   * The codec of a chat's or a child stream's active sidecar; `undefined`
+   * when not sealed.
+   */
   private activeCodec(chatId: string): ChatActiveSidecarCodec | undefined {
     return this.options.childMode
       ? chatDelegationStreamActiveSidecarCodec(
@@ -2843,6 +2980,10 @@ export class TranscriptStreamStore {
       : chatActiveSidecarCodec(this.sealing, chatId);
   }
 
+  /**
+   * A whole-file record in a child stream's directory, named by its path
+   * under `transcripts`, so it opens only in its own stream.
+   */
   private childFileRecord(streamKey: string, name: string): ChatScopeRecord {
     return chatDelegationFileRecord(
       this.sealing,
@@ -2868,20 +3009,22 @@ export class TranscriptStreamStore {
     );
   }
 
+  /** A locator's record by its final name, `<sha256(messageId)>.json`. */
   private locatorRecordNamed(chatId: string, name: string): ChatScopeRecord {
     return this.options.childMode
       ? this.childFileRecord(chatId, `message-index/${chatId}/${name}`)
       : chatMessageLocatorRecord(this.sealing, chatId, name);
   }
 
+  /** A locator's JSON; a sealed one that fails to open reads as torn. */
   private readLocatorText(chatId: string, messageId: string): Promise<string> {
     return readChatScopeDerivedRecordText(
       this.locatorRecord(chatId, messageId),
       this.locatorPath(chatId, messageId),
-      this.files(chatId),
     );
   }
 
+  /** How a sealed scope stores its locators; `undefined` for every other. */
   private locatorEncoder(chatId: string): LocatorEncoder | undefined {
     if (!this.sealing.sealed) return undefined;
     return (locator) =>
@@ -2895,6 +3038,7 @@ export class TranscriptStreamStore {
     (measurement: ChatTranscriptReplaceMeasurement) => void
   >();
 
+  /** Transaction-scoped observation; bounded and never allowed to reject storage work. */
   public observeReplacements(
     observer: (measurement: ChatTranscriptReplaceMeasurement) => void,
   ): () => void {
@@ -2918,12 +3062,21 @@ export class TranscriptStreamStore {
     for (const observer of Array.from(this.replaceObservers)) {
       try {
         observer({ chatId, bytesWritten, durationMs });
-      } catch {}
+      } catch {
+        // Diagnostics cannot affect publication or derived indexes.
+      }
     }
   }
 
   private activeProjection?: TranscriptActiveProjectionSource;
 
+  /**
+   * Delta-journal scopes: read paths (descriptors, pages, active rows, tool
+   * output ownership, search previews) take a chat's active rows and
+   * transcript revision from `source` while it has one, because the journal
+   * holds them ahead of the active sidecar. Committed rows are always read
+   * from the files. `undefined` restores file-only reads.
+   */
   public setActiveProjection(
     source: TranscriptActiveProjectionSource | undefined,
   ): void {
@@ -2968,22 +3121,16 @@ export class TranscriptStreamStore {
     if (changed) await this.writeIndex(chatId, index);
   }
 
-  private confinedFiles?: ConfinedFs;
-
-  private files(key: string): ConfinedFs {
-    const directory = this.paths.directory(key);
-    this.confinedFiles ??= confinedFsFor(
-      this.options.childMode
-        ? join(directory, '..', '..', '..', '..')
-        : directory,
-    );
-    return this.confinedFiles;
-  }
-
   private path(chatId: string, extension: string): string {
     return this.paths.file(chatId, extension);
   }
 
+  /**
+   * Whether an open row is the committed row with its id: the same stored
+   * row, or its format 4 final form, whose finalization offloaded fields the
+   * open form keeps inline. Replaying a turn's active write after the row
+   * was finalized therefore converges, as it does in formats 2 and 3.
+   */
   public async matchesCommitted(
     chatId: string,
     open: PersistedChatMessage,
@@ -2995,6 +3142,10 @@ export class TranscriptStreamStore {
     );
   }
 
+  /**
+   * Verify rows a format 4 writer prepared, as a `format4-verify` write of
+   * them would, without writing anything.
+   */
   public async verifyPrepared(
     chatId: string,
     rows: readonly PersistedChatMessage[],
@@ -3004,6 +3155,10 @@ export class TranscriptStreamStore {
       await this.prepareRow(chatId, row, final, 'format4-verify');
   }
 
+  /**
+   * Store form of one row under the caller's selected field mode. A child
+   * row's finality is its own; a primary row's is where the write puts it.
+   */
   private prepareRow(
     chatId: string,
     message: PersistedChatMessage,
@@ -3049,7 +3204,7 @@ export class TranscriptStreamStore {
 
   private async locatorStamp(chatId: string): Promise<string> {
     try {
-      const info = await this.files(chatId).stat(
+      const info = await stat(
         this.options.childMode
           ? this.path(chatId, 'jsonl')
           : this.locatorDirectory(chatId),
@@ -3062,15 +3217,14 @@ export class TranscriptStreamStore {
     }
   }
 
+  /** Check derived-index closure without hydrating transcript bodies. */
   private async locatorsComplete(
     chatId: string,
     expected: number,
   ): Promise<boolean> {
     let count = 0;
     try {
-      for await (const entry of await this.files(chatId).opendir(
-        this.locatorDirectory(chatId),
-      )) {
+      for await (const entry of await opendir(this.locatorDirectory(chatId))) {
         if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name))
           return false;
         if (++count > expected) return false;
@@ -3097,7 +3251,7 @@ export class TranscriptStreamStore {
     }
     if (rows.length === 0) return;
     const directory = this.locatorDirectory(chatId);
-    await this.files(chatId).mkdir(directory, { recursive: true });
+    await mkdir(directory, { recursive: true });
     for (let start = 0; start < rows.length; start += 64) {
       const batch = rows
         .slice(start, start + 64)
@@ -3111,11 +3265,9 @@ export class TranscriptStreamStore {
             digest: digest(message),
           },
         }));
-      await flushLocatorBatch(
-        this.files(chatId),
-        batch,
-        this.locatorEncoder(chatId),
-      );
+      // Locators are reconstructible from the already-synced JSONL. Keep
+      // bounded writes and directory publication, as the rebuild path does.
+      await flushLocatorBatch(batch, this.locatorEncoder(chatId));
     }
     await fsyncDirectory(directory);
     await fsyncDirectory(dirname(directory));
@@ -3206,7 +3358,7 @@ export class TranscriptStreamStore {
       throw new Error('Duplicate child sequence index row');
     const temporary = `${indexPath}.${randomUUID()}.tmp`;
     try {
-      await this.files(streamKey).writeFile(
+      await writeFile(
         temporary,
         await this.encodeChildSequenceIndex(streamKey, {
           version: 1,
@@ -3214,20 +3366,24 @@ export class TranscriptStreamStore {
           entries,
         }),
       );
-      await this.files(streamKey).rename(temporary, indexPath);
+      await rename(temporary, indexPath);
     } finally {
-      await this.files(streamKey).rm(temporary, { force: true });
+      await rm(temporary, { force: true });
     }
   }
 
+  /**
+   * A child stream's sequence index text. It is derived from the log, so a
+   * sealed one that fails to authenticate reads as torn and is rebuilt.
+   */
   private readChildSequenceIndexText(streamKey: string): Promise<string> {
     return readChatScopeDerivedRecordText(
       this.indexRecord(streamKey, 'sequence-index.json'),
       this.path(streamKey, 'sequence-index.json'),
-      this.files(streamKey),
     );
   }
 
+  /** A sequence index as stored: its JSON, or for a sealed scope its envelope. */
   private encodeChildSequenceIndex(
     streamKey: string,
     value: {
@@ -3245,6 +3401,15 @@ export class TranscriptStreamStore {
       : Promise.resolve(json);
   }
 
+  /**
+   * {@link readCommittedMessage} for an active row, probing a row absent
+   * from the committed history `loaded` describes only once. Every commit
+   * reads its chat's active rows twice and a checkpoint rewrites them, so
+   * probing each row every time grows each commit with the turn. Callers
+   * load `loaded` in the same serial section, before any committed write.
+   * A new committed digest or any locator change (a rebuild restoring a
+   * missing locator) starts over.
+   */
   private async committedCopy(
     chatId: string,
     loaded: LoadedLog,
@@ -3282,9 +3447,10 @@ export class TranscriptStreamStore {
       parsed = JSON.parse(await this.readLocatorText(chatId, messageId));
     } catch (error) {
       if (isErrnoException(error) && error.code === 'ENOENT') {
+        // Read-only archives cannot rebuild derived files. Scan only when
+        // their locator inventory is known to be incomplete.
         if (this.loaded.get(chatId)?.locatorsComplete === false)
           for await (const row of lines(
-            this.files(chatId),
             this.path(chatId, 'jsonl'),
             0,
             this.rowCodec(chatId),
@@ -3295,9 +3461,10 @@ export class TranscriptStreamStore {
       if (!(error instanceof SyntaxError)) throw error;
     }
     if (!isMessageLocator(parsed) || parsed.messageId !== messageId) {
+      // A durable directory can contain a torn derived file after power loss.
+      // Rebuild from complete rows, without weakening row/digest validation.
       if (this.options.readOnly) {
         for await (const row of lines(
-          this.files(chatId),
           this.path(chatId, 'jsonl'),
           0,
           this.rowCodec(chatId),
@@ -3312,10 +3479,7 @@ export class TranscriptStreamStore {
     const codec = this.rowCodec(chatId);
     if (length > storedRowLimit(codec) + 1)
       throw new Error('Committed message locator exceeds maximum row size');
-    const handle = await this.files(chatId).open(
-      this.path(chatId, 'jsonl'),
-      'r',
-    );
+    const handle = await open(this.path(chatId, 'jsonl'), 'r');
     try {
       const bytes = Buffer.alloc(length);
       let read = 0;
@@ -3376,9 +3540,7 @@ export class TranscriptStreamStore {
     const keys = new Set<string>();
     let complete = true;
     try {
-      for await (const entry of await this.files(chatId).opendir(
-        this.locatorDirectory(chatId),
-      )) {
+      for await (const entry of await opendir(this.locatorDirectory(chatId))) {
         if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) {
           complete = false;
           break;
@@ -3399,6 +3561,8 @@ export class TranscriptStreamStore {
     }
     if (keys.size !== loaded.index.committedMessageCount) complete = false;
 
+    // The set is useful only for the exact directory generation validated by
+    // load(). The second stamp closes the race with external locator writers.
     if (
       !complete ||
       (await this.locatorStamp(chatId)) !== loaded.locatorStamp ||
@@ -3440,6 +3604,7 @@ export class TranscriptStreamStore {
     return this.readCommittedMessage(chatId, messageId);
   }
 
+  /** Read a locator without load(), repair, or transcript-wide fallback. */
   private async readCommittedMessageAtLocator(
     chatId: string,
     messageId: string,
@@ -3465,7 +3630,7 @@ export class TranscriptStreamStore {
       return { valid: false };
     let handle: FileHandle;
     try {
-      handle = await this.files(chatId).open(this.path(chatId, 'jsonl'), 'r');
+      handle = await open(this.path(chatId, 'jsonl'), 'r');
     } catch (error) {
       if (isErrnoException(error) && error.code === 'ENOENT')
         return { valid: false };
@@ -3492,6 +3657,7 @@ export class TranscriptStreamStore {
       }
       if (bytes[length - 1] !== 10) return { valid: false };
       const stored = bytes.subarray(0, length - 1);
+      // A sealed row that fails to authenticate is an error, not a missing row.
       const json = codec ? await codec.open(parsed.offset, stored) : stored;
       let value: unknown;
       try {
@@ -3513,6 +3679,7 @@ export class TranscriptStreamStore {
     }
   }
 
+  /** Resolve an indexed committed row's zero-based ordinal from its locator. */
   private async committedOrdinal(
     chatId: string,
     index: SparseIndex,
@@ -3536,7 +3703,6 @@ export class TranscriptStreamStore {
         throw new Error('Committed locator has no sparse checkpoint');
       let ordinal = checkpoint.ordinal;
       for await (const row of lines(
-        this.files(chatId),
         this.path(chatId, 'jsonl'),
         checkpoint.offset,
         this.rowCodec(chatId),
@@ -3550,9 +3716,11 @@ export class TranscriptStreamStore {
       throw new Error('Committed locator offset is not indexed');
     }
 
+    // Read-only archives may legitimately lack a complete locator inventory.
+    // This is the slow recovery fallback; normal indexed reads scan at most one
+    // sparse stride above.
     let ordinal = 0;
     for await (const row of lines(
-      this.files(chatId),
       this.path(chatId, 'jsonl'),
       0,
       this.rowCodec(chatId),
@@ -3563,6 +3731,7 @@ export class TranscriptStreamStore {
     return undefined;
   }
 
+  /** Read a small set of physical ordinals, grouping seeks by sparse stride. */
   private async committedRowsAt(
     chatId: string,
     index: SparseIndex,
@@ -3604,6 +3773,12 @@ export class TranscriptStreamStore {
     return result;
   }
 
+  /**
+   * Full committed turn rows are retained only for turn ranges that anchors
+   * actually affect. This lets turn paging reuse a large affected turn without
+   * hydrating unrelated history; the bounded row cache documents the oversized
+   * range exception above.
+   */
   private async committedRangeCached(
     chatId: string,
     index: SparseIndex,
@@ -3637,6 +3812,7 @@ export class TranscriptStreamStore {
     return rows;
   }
 
+  /** Build or reuse a validated sparse placement for an anchored sidecar. */
   private async logicalReadContext(
     chatId: string,
     index: SparseIndex,
@@ -3644,10 +3820,7 @@ export class TranscriptStreamStore {
     anchors: ReadonlyMap<string, ActiveRowAnchor>,
   ): Promise<LogicalReadContext> {
     const committedPath = this.path(chatId, 'jsonl');
-    const committedIdentity = await fileIdentity(
-      this.files(chatId),
-      committedPath,
-    );
+    const committedIdentity = await fileIdentity(committedPath);
     const activeById = new Map<string, PersistedChatMessage>();
     const rowShape = activeRows.map((message) => {
       if (activeById.has(message.id))
@@ -3892,6 +4065,13 @@ export class TranscriptStreamStore {
     return committed.get(committedOrdinal);
   }
 
+  /**
+   * Metadata for an anchored chat, read off its logical sequence. Counts skip
+   * committed echoes, and the last row, preview and TODO state follow logical
+   * order rather than sidecar order. Rows after all committed history fold
+   * onto the committed aggregates; a TODO tool before later committed rows
+   * instead merges with the cached committed TODO operations by logical rank.
+   */
   private async logicalDescriptor(
     chatId: string,
     index: SparseIndex,
@@ -3972,6 +4152,11 @@ export class TranscriptStreamStore {
     };
   }
 
+  /**
+   * The ordinal of the last committed row with an assistant preview. Scans
+   * back one sparse stride at a time from the end, and caches the answer per
+   * committed file identity.
+   */
   private async lastCommittedPreviewOrdinal(
     chatId: string,
     index: SparseIndex,
@@ -4003,6 +4188,11 @@ export class TranscriptStreamStore {
     return found;
   }
 
+  /**
+   * TODO state folded over logical order when an active TODO row is placed
+   * before committed history. Committed operations are cached by committed
+   * identity; each active update only rank-merges its TODO-bearing rows.
+   */
   private async logicalTodoState(
     chatId: string,
     context: LogicalReadContext,
@@ -4012,12 +4202,7 @@ export class TranscriptStreamStore {
     if (cached?.stamp !== context.committedStamp) {
       const operations: LogicalTodoOperation[] = [];
       let ordinal = 0;
-      for await (const row of lines(
-        this.files(chatId),
-        path,
-        0,
-        this.rowCodec(chatId),
-      )) {
+      for await (const row of lines(path, 0, this.rowCodec(chatId))) {
         const message = row.message;
         if (affectsTodoState(message))
           operations.push({
@@ -4287,6 +4472,8 @@ export class TranscriptStreamStore {
       }
     }
 
+    // A live anchored run card is durable context for its owner turn. Keep the
+    // card visible in turn pages; logicalTurnPage also retains recent progress.
     context.anchoredActiveIds.forEach((id: string): void => {
       const message = context.activeById.get(id);
       if (!message || !hasDelegatedAgentCall(message)) return;
@@ -4374,6 +4561,8 @@ export class TranscriptStreamStore {
       }
     }
 
+    // Only active, anchored cards can be live. Passive committed copies must
+    // retain the ordinary historical compaction behavior, regardless of status.
     const liveRuns = new Map<
       string,
       { cardOrdinal: number; childOrdinals: number[] }
@@ -4391,6 +4580,8 @@ export class TranscriptStreamStore {
         }
       }
     });
+    // Ranks need not arrive in logical order. Keep a bounded, sorted suffix per
+    // run using the read context, without reading any additional transcript rows.
     context.anchoredActiveIds.forEach((id: string): void => {
       const message = context.activeById.get(id);
       const ordinal = context.ranks.activeRankById.get(id);
@@ -4418,6 +4609,8 @@ export class TranscriptStreamStore {
         ordinals.add(ordinal);
       for (const ordinal of [...turn.frame, ...turn.retained])
         ordinals.add(ordinal);
+      // Explicit turn pages load a contiguous history window; only compacted
+      // overview turns need their live progress gaps filled.
       if (!owner && !newest && turn.complete) {
         liveRuns.forEach((run): void => {
           if (run.cardOrdinal < turn.start || run.cardOrdinal >= turn.end)
@@ -4502,6 +4695,11 @@ export class TranscriptStreamStore {
     };
   }
 
+  /**
+   * Check anchor semantics against active rows and committed membership.
+   * WAL validation uses verified locators first and scans only for candidate
+   * rows whose locator is missing or invalid; it never repairs the index.
+   */
   private async validateActiveAnchorSet(
     chatId: string,
     messages: readonly PersistedChatMessage[],
@@ -4539,7 +4737,6 @@ export class TranscriptStreamStore {
         if (fallbackIds.size > 0) {
           try {
             for await (const row of lines(
-              this.files(chatId),
               this.path(chatId, 'jsonl'),
               0,
               this.rowCodec(chatId),
@@ -4583,7 +4780,6 @@ export class TranscriptStreamStore {
   private async writeIndex(chatId: string, index: SparseIndex): Promise<void> {
     if (this.options.readOnly) return;
     await atomicJson(
-      this.files(chatId),
       this.path(chatId, 'index.json'),
       {
         ...index,
@@ -4624,7 +4820,7 @@ export class TranscriptStreamStore {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       let before: { stamp: string; bytes: number };
       try {
-        before = await fileIdentity(this.files(chatId), path);
+        before = await fileIdentity(path);
       } catch (error) {
         activeSnapshots.delete(path);
         if (isErrnoException(error) && error.code === 'ENOENT')
@@ -4638,12 +4834,11 @@ export class TranscriptStreamStore {
       try {
         parsed = await this.readActiveUncached(chatId);
       } catch (error) {
-        rethrowConfinementError(error);
         readError = error;
       }
       let after: { stamp: string; bytes: number };
       try {
-        after = await fileIdentity(this.files(chatId), path);
+        after = await fileIdentity(path);
       } catch (error) {
         activeSnapshots.delete(path);
         if (isErrnoException(error) && error.code === 'ENOENT') {
@@ -4666,12 +4861,16 @@ export class TranscriptStreamStore {
     throw new Error('Active transcript sidecar changed during read');
   }
 
+  /**
+   * Copy just cached anchors on write paths that already have their message
+   * projection. A cache miss falls back to the verified sidecar reader.
+   */
   private async activeRowAnchorsForWrite(
     chatId: string,
   ): Promise<Map<string, ActiveRowAnchor>> {
     const path = this.path(chatId, 'active.json');
     try {
-      const identity = await fileIdentity(this.files(chatId), path);
+      const identity = await fileIdentity(path);
       const known = knownActiveAnchors.get(path);
       if (known?.stamp === identity.stamp)
         return (
@@ -4704,7 +4903,7 @@ export class TranscriptStreamStore {
     const codec = this.activeCodec(chatId);
     let version: number | undefined;
     try {
-      const handle = await this.files(chatId).open(path, 'r');
+      const handle = await open(path, 'r');
       try {
         const match = /"version"\s*:\s*(\d+)/.exec(
           await activeSidecarVersionText(handle, codec),
@@ -4722,7 +4921,7 @@ export class TranscriptStreamStore {
       const messages: PersistedChatMessage[] = [];
       const anchorTuples: Array<[string, ActiveRowAnchor]> = [];
       const finalizingIds: string[] = [];
-      for await (const row of activeRows(this.files(chatId), path, codec)) {
+      for await (const row of activeRows(path, codec)) {
         if (!header) {
           if (!isActiveSidecarHeaderV2(row))
             throw new Error('Invalid active transcript sidecar header');
@@ -4768,9 +4967,10 @@ export class TranscriptStreamStore {
           : {}),
       };
     }
+    // A sealed scope never wrote the legacy format.
     if (version !== 1 || codec)
       throw new Error('Invalid active transcript sidecar');
-    const parsed = await readLegacyActiveSidecar(this.files(chatId), path);
+    const parsed = await readLegacyActiveSidecar(path);
     if (!isActiveSidecar(parsed))
       throw new Error('Invalid active transcript sidecar');
     return parsed;
@@ -4782,7 +4982,7 @@ export class TranscriptStreamStore {
   ): Promise<CommittedRecentPage> {
     const path = this.path(chatId, 'jsonl');
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const before = await fileIdentity(this.files(chatId), path);
+      const before = await fileIdentity(path);
       const identity = `${index.committedDigest}:${index.committedMessageCount}:${index.committedByteLength}:${index.latestHuman?.ordinal ?? -1}:${index.latestHuman?.offset ?? -1}:${before.stamp}`;
       const cached = recentCommittedPages.get(path, identity);
       if (cached) return cached;
@@ -4793,7 +4993,6 @@ export class TranscriptStreamStore {
           : {
               identity,
               promise: this.readCommittedRecentPageAttempt(
-                this.files(chatId),
                 path,
                 index,
                 identity,
@@ -4818,7 +5017,6 @@ export class TranscriptStreamStore {
   }
 
   private async readCommittedRecentPageAttempt(
-    files: ConfinedFs,
     path: string,
     index: SparseIndex,
     identity: string,
@@ -4837,7 +5035,7 @@ export class TranscriptStreamStore {
       const messages: PersistedChatMessage[] = [];
       if (checkpoint && start < end) {
         let ordinal = checkpoint.ordinal;
-        for await (const row of lines(files, path, checkpoint.offset, codec)) {
+        for await (const row of lines(path, checkpoint.offset, codec)) {
           if (ordinal >= start && ordinal < end) {
             messages.push(row.message);
             pageBytes += row.end - row.offset;
@@ -4857,7 +5055,6 @@ export class TranscriptStreamStore {
           latestHumanMessage = messages[index.latestHuman.ordinal - start];
         else
           for await (const row of lines(
-            files,
             path,
             index.latestHuman.offset,
             codec,
@@ -4872,10 +5069,9 @@ export class TranscriptStreamStore {
         ...(latestHumanMessage ? { latestHumanMessage } : {}),
       };
     } catch (error) {
-      rethrowConfinementError(error);
       readError = error;
     }
-    const after = await fileIdentity(files, path);
+    const after = await fileIdentity(path);
     if (before.stamp !== after.stamp) {
       recentCommittedPages.delete(path);
       return undefined;
@@ -4906,9 +5102,9 @@ export class TranscriptStreamStore {
     if (!rebuildLocators && cached?.locatorStamp === locatorStamp)
       return cached;
     if (!this.options.readOnly)
-      await this.files(chatId).mkdir(this.paths.directory(chatId), {
-        recursive: true,
-      });
+      await mkdir(this.paths.directory(chatId), { recursive: true });
+    // Only an explicit initializer may create a missing log. Missing files for
+    // an indexed chat are recovery errors, never interpreted as empty history.
     let active = await this.active(chatId);
     await this.removeOrphanedStagedAppends(
       chatId,
@@ -4926,14 +5122,12 @@ export class TranscriptStreamStore {
           await readChatScopeDerivedRecordText(
             this.indexRecord(chatId, 'index.json'),
             this.path(chatId, 'index.json'),
-            this.files(chatId),
           ),
         );
         if (!isSparseIndexWithChecksum(parsed))
           throw new SyntaxError('Invalid sparse transcript index');
         const { checksum, ...candidate } = parsed;
-        const size = (await this.files(chatId).stat(this.path(chatId, 'jsonl')))
-          .size;
+        const size = (await stat(this.path(chatId, 'jsonl'))).size;
         if (
           Number.isSafeInteger(candidate?.transcriptRevision) &&
           candidate.transcriptRevision >= 0
@@ -4943,6 +5137,8 @@ export class TranscriptStreamStore {
           candidate.version === 3 &&
           checksum === indexChecksum(candidate) &&
           candidate.format === 'complete-message-jsonl-v1';
+        // A verified index that describes more bytes than the log holds is a
+        // truncated transcript. Rebuilding would silently shorten the chat.
         if (trusted && candidate.committedByteLength > size)
           throw new ChatTranscriptIntegrityError(
             `Transcript ${chatId} is shorter than its committed index: ${size} of ${candidate.committedByteLength} bytes`,
@@ -4996,6 +5192,9 @@ export class TranscriptStreamStore {
             reducerFrame,
             ...metadata
           } = candidate;
+          // Match a freshly built index, even when an earlier loader moved
+          // the frame to the end. Reserve its slot before refolding, too:
+          // property order is part of the serialized bytes and checksum.
           persisted = {
             version,
             format,
@@ -5031,6 +5230,11 @@ export class TranscriptStreamStore {
                 persisted.committedByteLength,
               )
             ) {
+              // Recovery folds the appended rows into this candidate before
+              // it reads their locators. A torn or unauthenticated locator
+              // fails it as a torn file, so the half-extended candidate is
+              // dropped: the index and locators are rebuilt from the log and
+              // published before the append intent is cleared.
               const base = persisted;
               persisted = undefined;
               persisted = await this.extendRecoveredAppendIndex(
@@ -5057,6 +5261,9 @@ export class TranscriptStreamStore {
             persisted.committedMessageCount,
           ));
         if (locatorsComplete || this.options.readOnly) {
+          // A frame that is missing (written before the frame existed),
+          // stale or malformed is folded again from the log; the index keeps
+          // its locators and revision.
           if (!persisted.reducerFrame) {
             persisted.reducerFrame = await this.foldReducerFrameFromLog(
               chatId,
@@ -5090,10 +5297,9 @@ export class TranscriptStreamStore {
     const locatorTemporary = `${this.locatorDirectory(chatId)}.${randomUUID()}.tmp`;
     const locatorBatch: Array<{ path: string; locator: MessageLocator }> = [];
     if (!this.options.readOnly && !this.options.childMode)
-      await this.files(chatId).mkdir(locatorTemporary, { recursive: true });
+      await mkdir(locatorTemporary, { recursive: true });
     try {
       for await (const row of lines(
-        this.files(chatId),
         this.path(chatId, 'jsonl'),
         0,
         this.rowCodec(chatId),
@@ -5114,11 +5320,7 @@ export class TranscriptStreamStore {
             },
           });
           if (locatorBatch.length === 64)
-            await flushLocatorBatch(
-              this.files(chatId),
-              locatorBatch,
-              this.locatorEncoder(chatId),
-            );
+            await flushLocatorBatch(locatorBatch, this.locatorEncoder(chatId));
         }
         if (activeIds.has(row.message.id))
           committedActiveIds.add(row.message.id);
@@ -5135,32 +5337,20 @@ export class TranscriptStreamStore {
         );
       }
       if (!this.options.readOnly && !this.options.childMode) {
-        await flushLocatorBatch(
-          this.files(chatId),
-          locatorBatch,
-          this.locatorEncoder(chatId),
-        );
+        await flushLocatorBatch(locatorBatch, this.locatorEncoder(chatId));
         await fsyncDirectory(locatorTemporary);
-        await this.files(chatId).mkdir(this.paths.locatorParent(chatId), {
-          recursive: true,
-        });
-        await this.files(chatId).rm(this.locatorDirectory(chatId), {
+        await mkdir(this.paths.locatorParent(chatId), { recursive: true });
+        await rm(this.locatorDirectory(chatId), {
           recursive: true,
           force: true,
         });
-        await this.files(chatId).rename(
-          locatorTemporary,
-          this.locatorDirectory(chatId),
-        );
+        await rename(locatorTemporary, this.locatorDirectory(chatId));
         recordChatStorageAtomicReplacement(this.locatorDirectory(chatId));
         await fsyncDirectory(this.paths.locatorParent(chatId));
       }
     } finally {
       if (!this.options.readOnly && !this.options.childMode)
-        await this.files(chatId).rm(locatorTemporary, {
-          recursive: true,
-          force: true,
-        });
+        await rm(locatorTemporary, { recursive: true, force: true });
     }
     index.hasActiveSidecar =
       active?.messages.some((message) => !committedActiveIds.has(message.id)) ??
@@ -5190,6 +5380,9 @@ export class TranscriptStreamStore {
       locatorStamp: await this.locatorStamp(chatId),
       locatorsComplete: !this.options.readOnly,
     };
+    // Rebuild in place: a caller holding the cached object across a forced
+    // reload keeps writing the index this cache serves. No identity set
+    // survives into the new generation.
     const result = cached ?? fresh;
     if (cached) {
       delete cached.committedLocatorKeys;
@@ -5204,6 +5397,11 @@ export class TranscriptStreamStore {
     return result;
   }
 
+  /**
+   * Extend a verified old index from the exact staged append after log append
+   * but before index publication. This avoids rebuilding derived state from
+   * the committed prefix during the ordinary append-recovery window.
+   */
   private async extendRecoveredAppendIndex(
     chatId: string,
     index: SparseIndex,
@@ -5225,14 +5423,15 @@ export class TranscriptStreamStore {
       throw new Error('Invalid transcript append recovery base');
 
     const stagedPath = this.paths.stagedAppendFile(chatId, intent.stagedId);
-    const stagedSize = (await this.files(chatId).stat(stagedPath)).size;
+    const stagedSize = (await stat(stagedPath)).size;
     if (logSize !== intent.byteOffset + stagedSize)
       throw new Error('Recovered transcript append extent differs from intent');
 
     const stagedMessages: PersistedChatMessage[] = [];
+    // A sealed row's stored length is its line's, not its JSON's.
     const sealedEnds: number[] = [];
     const codec = this.stagedAppendCodec(chatId, intent.byteOffset);
-    for await (const row of lines(this.files(chatId), stagedPath, 0, codec)) {
+    for await (const row of lines(stagedPath, 0, codec)) {
       stagedMessages.push(row.message);
       if (codec) sealedEnds.push(intent.byteOffset + row.end);
     }
@@ -5258,6 +5457,8 @@ export class TranscriptStreamStore {
       offset: number;
       end: number;
     }> = [];
+    // Replacement drops active-only metadata before recording final rows, as
+    // `replace` does when it starts a fresh index.
     delete index.hasOrdinaryActiveRows;
     let offset = intent.byteOffset;
     for (let position = 0; position < stagedMessages.length; position += 1) {
@@ -5329,7 +5530,6 @@ export class TranscriptStreamStore {
     let ordinal = 0;
     if (committedMessageCount > 0)
       for await (const row of lines(
-        this.files(chatId),
         this.path(chatId, 'jsonl'),
         0,
         this.rowCodec(chatId),
@@ -5396,14 +5596,8 @@ export class TranscriptStreamStore {
       activeSnapshots.delete(this.path(chatId, 'active.json'));
       recentCommittedPages.delete(this.path(chatId, 'jsonl'));
       turnPageRowBytes.delete(this.path(chatId, 'jsonl'));
-      await this.files(chatId).mkdir(this.paths.directory(chatId), {
-        recursive: true,
-      });
-      const handle = await this.files(chatId).open(
-        this.path(chatId, 'jsonl'),
-        'ax',
-        0o600,
-      );
+      await mkdir(this.paths.directory(chatId), { recursive: true });
+      const handle = await open(this.path(chatId, 'jsonl'), 'ax', 0o600);
       try {
         await handle.sync();
         recordChatStorageFileSync(this.path(chatId, 'jsonl'));
@@ -5482,6 +5676,8 @@ export class TranscriptStreamStore {
         ...(lastMessageRole === 'user' || lastMessageRole === 'assistant'
           ? { lastMessageRole }
           : {}),
+        // Existing keys keep their positions, as in the index a checkpoint
+        // writes after applying the journaled active rows.
         ...(projection
           ? {
               transcriptRevision: projection.transcriptRevision,
@@ -5563,6 +5759,13 @@ export class TranscriptStreamStore {
     });
   }
 
+  /**
+   * Atomically snapshot the active rows plus their record anchors: what a
+   * checkpoint must preserve across finalization, and what tells an ordered
+   * read whether anchors place rows (`anchors` is absent when none do).
+   * Journal projections are authoritative for messages and their snapshot
+   * anchors, matching the durable sidecar shape after checkpoint.
+   */
   public async activeSnapshot(chatId: string): Promise<{
     messages: PersistedChatMessage[];
     anchors?: Map<string, ActiveRowAnchor>;
@@ -5630,6 +5833,11 @@ export class TranscriptStreamStore {
     });
   }
 
+  /**
+   * A verified byte range of one body field of a retained row. The row must
+   * carry a reference for exactly that field, unless logical mode opts into
+   * inline fallback. Foreign references and bad offsets still fail explicitly.
+   */
   public async readFieldRange(
     streamKey: string,
     messageId: string,
@@ -5687,6 +5895,7 @@ export class TranscriptStreamStore {
   ): Promise<boolean> {
     return this.serial(chatId, async () => {
       await this.load(chatId);
+      // A paged row's blocks live in its pages.
       const owns = async (message: PersistedChatMessage): Promise<boolean> =>
         message.id === messageId &&
         messageOwnsVisual(
@@ -5708,6 +5917,12 @@ export class TranscriptStreamStore {
     });
   }
 
+  /**
+   * The stored visual a `tool_result` block of this chat carries (CAN-8018):
+   * by its message and tool use, or by the `vis_` id `ShowVisual` returned.
+   * By message, the committed row is read before the active turn; by `vis_`
+   * id, the active turn is read first. The first match wins.
+   */
   public async findVisualReference(
     chatId: string,
     match:
@@ -5774,10 +5989,12 @@ export class TranscriptStreamStore {
         const found = committed ? await find(committed) : undefined;
         return found ?? (await findActive());
       }
+      // A `vis_` id is unique in its chat, and the agent usually names a
+      // visual its current turn just showed: try the active turn before
+      // scanning committed history.
       const active = await findActive();
       if (active) return active;
       for await (const row of lines(
-        this.files(chatId),
         this.path(chatId, 'jsonl'),
         0,
         this.rowCodec(chatId),
@@ -5798,6 +6015,11 @@ export class TranscriptStreamStore {
     );
   }
 
+  /**
+   * Resolve committed identities against one loaded locator generation. The
+   * callback is serialized with every other operation for this chat, while
+   * repeated row checks reuse the same validated generation.
+   */
   public async withCommittedMessageStates<T>(
     chatId: string,
     operation: (reader: CommittedMessageStateReader) => Promise<T> | T,
@@ -5814,6 +6036,8 @@ export class TranscriptStreamStore {
             message.id,
             true,
           );
+          // The writers' rule (CAN-6902): a committed row that is the final
+          // form of this open row is the same message.
           return existing === undefined
             ? 'absent'
             : (await this.matchesCommitted(chatId, message, existing))
@@ -5832,6 +6056,7 @@ export class TranscriptStreamStore {
     });
   }
 
+  /** The committed row with this id, read through its locator. */
   public async committedMessage(
     chatId: string,
     messageId: string,
@@ -5851,6 +6076,11 @@ export class TranscriptStreamStore {
     );
   }
 
+  /**
+   * The id of the last committed row, from the chat's index without reading
+   * the transcript. `undefined` when no row is committed, or when an older
+   * index does not record it.
+   */
   public async lastCommittedMessageId(
     chatId: string,
   ): Promise<string | undefined> {
@@ -5860,6 +6090,12 @@ export class TranscriptStreamStore {
     });
   }
 
+  /**
+   * One committed row by its locator, for a read that must not change
+   * anything (PM 262): no load(), no locator rebuild, no transcript scan and
+   * no active rows. A missing, torn or mismatched locator, row or digest
+   * reads as undefined; the caller treats it as not listed.
+   */
   public async readCommittedMessageWithoutRepair(
     chatId: string,
     messageId: string,
@@ -5874,6 +6110,12 @@ export class TranscriptStreamStore {
     });
   }
 
+  /**
+   * Whether `messageId` is one of the chat's active rows (written but not
+   * committed yet), from the journal's in-memory rows or the active
+   * sidecar, the same rows readMessage looks in, without load(), repair or
+   * any write (PM 262).
+   */
   public async holdsActiveRow(
     chatId: string,
     messageId: string,
@@ -5888,55 +6130,7 @@ export class TranscriptStreamStore {
     });
   }
 
-  public async someMessageWithoutRepair(
-    chatId: string,
-    matches: (message: PersistedChatMessage) => boolean,
-  ): Promise<boolean> {
-    if (this.options.childMode)
-      throw new Error('Child streams have no chat messages');
-    return this.serial(chatId, async () => {
-      const active =
-        this.projectedActive(chatId)?.messages ??
-        (await this.active(chatId))?.messages ??
-        [];
-      const index =
-        this.loaded.get(chatId)?.index ??
-        (await this.maintenanceCommittedIndex(chatId));
-      const handle = await this.files(chatId).open(
-        this.path(chatId, 'jsonl'),
-        'r',
-      );
-      let captured: CapturedTranscriptPreview;
-      try {
-        captured = new CapturedTranscriptPreview(
-          {
-            format: index.format,
-            committedDigest: index.committedDigest,
-            committedMessageCount: index.committedMessageCount,
-            committedByteLength: index.committedByteLength,
-            transcriptRevision: index.transcriptRevision,
-            hasActiveSidecar: active.length > 0,
-          },
-          await capturedPreviewFile(handle),
-          undefined,
-          active,
-          this.rowCodec(chatId),
-        );
-      } catch (error) {
-        await handle.close();
-        throw error;
-      }
-      try {
-        for await (const message of captured.messages())
-          if (matches(message)) return true;
-        captured.assertComplete();
-        return false;
-      } finally {
-        await captured.close();
-      }
-    });
-  }
-
+  /** Read one retained row without materializing its surrounding history. */
   public async readMessage(
     chatId: string,
     messageId: string,
@@ -5954,6 +6148,10 @@ export class TranscriptStreamStore {
     });
   }
 
+  /**
+   * Snapshot the record-level active-row anchors before an ordered transcript
+   * replacement removes the sidecar. The returned map and values are fresh.
+   */
   public async activeRowAnchors(
     chatId: string,
   ): Promise<Map<string, ActiveRowAnchor>> {
@@ -5967,6 +6165,11 @@ export class TranscriptStreamStore {
     });
   }
 
+  /**
+   * Snapshot active messages for recovery validation without calling `load`.
+   * This is intentionally read-only: WAL validation must not repair indexes or
+   * replay/abandon a pending append before its replacement has been accepted.
+   */
   public async activeMessagesForAnchorValidation(
     chatId: string,
   ): Promise<PersistedChatMessage[]> {
@@ -5976,6 +6179,12 @@ export class TranscriptStreamStore {
     });
   }
 
+  /**
+   * Validate a proposed active projection before publishing it from the WAL.
+   * This read-only seam does not call `load`: malformed WAL validation must
+   * not replay/abandon an append or repair canonical indexes as a side effect.
+   * Explicit map shapes are checked before inactive IDs are filtered.
+   */
   public async validateActiveRowAnchors(
     chatId: string,
     messages: readonly PersistedChatMessage[],
@@ -6011,6 +6220,18 @@ export class TranscriptStreamStore {
     });
   }
 
+  /**
+   * Intentional one-chat rewrite (reset, amendment, import). The caller's
+   * durable scope transaction retains the source until all indexes commit,
+   * and replays this replacement after a crash. Never use a paged projection
+   * as an authoritative replacement.
+   *
+   * An unchanged committed prefix is preserved (`replaceSharedPrefix`): only
+   * the changed suffix and its locators are written. Both appends and rewrites
+   * with a shared prefix clone the existing log to a temporary file and
+   * atomically rename it. Without a trusted baseline or a shared first row,
+   * the whole log and a fresh locator directory are written.
+   */
   public async replace(
     chatId: string,
     messages:
@@ -6020,15 +6241,9 @@ export class TranscriptStreamStore {
     fields: TranscriptFieldMode = 'legacy',
   ): Promise<void> {
     this.assertWritable();
-    const files = this.files(chatId);
     await this.serial(chatId, async () => {
-      await assertPathsConfined(files, [
-        this.path(chatId, 'jsonl'),
-        this.path(chatId, 'index.json'),
-        this.path(chatId, 'turns.json'),
-        this.path(chatId, 'active.json'),
-        this.locatorDirectory(chatId),
-      ]);
+      // Monotonic elapsed time inside the serialized operation: queue wait is
+      // excluded; publication, syncs and derived-index/cache work are included.
       const startedAt = (
         this.options.now ?? ((): number => performance.now())
       )();
@@ -6054,13 +6269,13 @@ export class TranscriptStreamStore {
             }
           : undefined;
       const preserved = await replaceSharedPrefix({
-        files,
         logPath: this.path(chatId, 'jsonl'),
         indexPath: this.path(chatId, 'index.json'),
         turnsPath: this.path(chatId, 'turns.json'),
         temporaryPath: this.path(chatId, `${randomUUID()}.rewrite.tmp`),
         locatorDirectory: this.locatorDirectory(chatId),
         messages,
+        // Every replaced row is committed, hence final.
         externalize: (message) =>
           this.prepareRow(chatId, message, true, fields),
         record: (message, offset, end, rowDigest) =>
@@ -6079,7 +6294,7 @@ export class TranscriptStreamStore {
       });
       if (preserved.kind === 'preserved') {
         await this.writeIndex(chatId, index);
-        await files.rm(this.path(chatId, 'active.json'), { force: true });
+        await rm(this.path(chatId, 'active.json'), { force: true });
         if (this.options.testHooks?.onReplaceBoundary)
           await this.options.testHooks.onReplaceBoundary(
             'active-sidecar-removed',
@@ -6098,7 +6313,7 @@ export class TranscriptStreamStore {
       const temporary = this.path(chatId, `${randomUUID()}.rewrite.tmp`);
       const locatorTemporary = `${this.locatorDirectory(chatId)}.${randomUUID()}.tmp`;
       const locatorBatch: Array<{ path: string; locator: MessageLocator }> = [];
-      await files.mkdir(locatorTemporary, { recursive: true });
+      await mkdir(locatorTemporary, { recursive: true });
       const prepareRow = this.prepareRow.bind(this);
       const expandBlocks = this.expandBlocks.bind(this);
       const record = this.record.bind(this);
@@ -6118,6 +6333,7 @@ export class TranscriptStreamStore {
               const rowBytes = Buffer.byteLength(json, 'utf8');
               if (rowBytes > MAX_TRANSCRIPT_ROW_BYTES)
                 throw new Error('Transcript row exceeds maximum size');
+              // A sealed row is stored as its line, sealed at its offset.
               const line = codec ? await codec.seal(offset, json) : undefined;
               const end =
                 offset +
@@ -6139,7 +6355,7 @@ export class TranscriptStreamStore {
                 },
               });
               if (locatorBatch.length === 64)
-                await flushLocatorBatch(files, locatorBatch, encodeLocator);
+                await flushLocatorBatch(locatorBatch, encodeLocator);
               const logical = stored.blocksRef
                 ? await expandBlocks(chatId, stored)
                 : stored;
@@ -6148,33 +6364,32 @@ export class TranscriptStreamStore {
             }
           })(),
           {
-            files,
             pretty: false,
             serializedValues: true,
             separator: '\n',
             trailingSeparator: true,
           },
         );
-        await flushLocatorBatch(files, locatorBatch, encodeLocator);
-        await files.rm(this.path(chatId, 'turns.json'), { force: true });
-        await files.rm(this.path(chatId, 'index.json'), { force: true });
+        await flushLocatorBatch(locatorBatch, encodeLocator);
+        // A crash must not leave an old but byte-length-compatible sparse index
+        // silently describing the replacement log.
+        await rm(this.path(chatId, 'turns.json'), { force: true });
+        await rm(this.path(chatId, 'index.json'), { force: true });
         await fsyncDirectory(this.paths.directory(chatId));
-        await files.rename(temporary, this.path(chatId, 'jsonl'));
+        await rename(temporary, this.path(chatId, 'jsonl'));
         recordChatStorageAtomicReplacement(this.path(chatId, 'jsonl'));
         await fsyncDirectory(this.paths.directory(chatId));
-        await files.mkdir(this.paths.locatorParent(chatId), {
-          recursive: true,
-        });
+        await mkdir(this.paths.locatorParent(chatId), { recursive: true });
         await fsyncDirectory(locatorTemporary);
-        await files.rm(this.locatorDirectory(chatId), {
+        await rm(this.locatorDirectory(chatId), {
           recursive: true,
           force: true,
         });
-        await files.rename(locatorTemporary, this.locatorDirectory(chatId));
+        await rename(locatorTemporary, this.locatorDirectory(chatId));
         recordChatStorageAtomicReplacement(this.locatorDirectory(chatId));
         await fsyncDirectory(this.paths.locatorParent(chatId));
         await this.writeIndex(chatId, index);
-        await files.rm(this.path(chatId, 'active.json'), { force: true });
+        await rm(this.path(chatId, 'active.json'), { force: true });
         if (this.options.testHooks?.onReplaceBoundary)
           await this.options.testHooks.onReplaceBoundary(
             'active-sidecar-removed',
@@ -6187,31 +6402,26 @@ export class TranscriptStreamStore {
           locatorsComplete: true,
         });
       } finally {
-        await files.rm(temporary, { force: true });
-        await files.rm(locatorTemporary, { recursive: true, force: true });
+        await rm(temporary, { force: true });
+        await rm(locatorTemporary, { recursive: true, force: true });
       }
       this.reportReplacement(chatId, bytesWritten, startedAt);
     });
   }
 
+  /** Scope metadata/tombstones must commit before physical deletion. */
   public async remove(chatId: string): Promise<void> {
     this.assertWritable();
     await this.serial(chatId, async () => {
-      const files = ['jsonl', 'index.json', 'active.json', 'turns.json'].map(
-        (extension) => this.path(chatId, extension),
-      );
-      await assertPathsConfined(this.files(chatId), [
-        ...files,
-        this.locatorDirectory(chatId),
-        ...this.ownedContentPaths(chatId),
-      ]);
-      for (const file of files)
-        await this.files(chatId).rm(file, { force: true });
+      for (const extension of [
+        'jsonl',
+        'index.json',
+        'active.json',
+        'turns.json',
+      ])
+        await rm(this.path(chatId, extension), { force: true });
       await this.removeOwnedContent(chatId);
-      await this.files(chatId).rm(this.locatorDirectory(chatId), {
-        recursive: true,
-        force: true,
-      });
+      await rm(this.locatorDirectory(chatId), { recursive: true, force: true });
       this.loaded.delete(chatId);
       activeSnapshots.delete(this.path(chatId, 'active.json'));
       recentCommittedPages.delete(this.path(chatId, 'jsonl'));
@@ -6220,16 +6430,12 @@ export class TranscriptStreamStore {
     });
   }
 
-  protected ownedContentPaths(key: string): readonly string[] {
-    void key;
-    return [];
-  }
-
   protected removeOwnedContent(key: string): Promise<void> {
     void key;
     return Promise.resolve();
   }
 
+  /** Append final rows before clearing any redundant active projection. */
   public async append(
     chatId: string,
     messages: readonly PersistedChatMessage[],
@@ -6256,6 +6462,13 @@ export class TranscriptStreamStore {
     );
   }
 
+  /**
+   * Append a format-4 replacement tail and publish its active suffix in one
+   * transaction. Returns false without staging or publishing when the rows do
+   * not form an appendable tail; callers can then use the general replacement
+   * path. Already-committed final rows are accepted only as an identical,
+   * contiguous suffix at the end of the committed log.
+   */
   public async tryAppendPatch(
     chatId: string,
     tail: readonly PersistedChatMessage[],
@@ -6362,6 +6575,8 @@ export class TranscriptStreamStore {
         openRows,
         explicitAnchors ?? currentActive?.activeRowAnchors,
       );
+      // The prefix will be committed before the retained suffix is visible.
+      // Include it in the bounded validation view, as appendLocked does.
       await this.validateActiveAnchorSet(chatId, tail, expectedAnchors);
       assertActiveSidecarRecordBudgets(
         openRows,
@@ -6401,7 +6616,7 @@ export class TranscriptStreamStore {
     messageId: string,
   ): Promise<boolean> {
     try {
-      await this.files(chatId).stat(this.locatorPath(chatId, messageId));
+      await stat(this.locatorPath(chatId, messageId));
       return true;
     } catch (error) {
       if (isErrnoException(error) && error.code === 'ENOENT') return false;
@@ -6409,6 +6624,16 @@ export class TranscriptStreamStore {
     }
   }
 
+  /**
+   * A delta-journal checkpoint's turn-end write: a run of journaled active
+   * updates and the append that finalizes rows, as one append. The run's
+   * rows and transcript revision stand in for an active sidecar that is
+   * never written, so the files equal those of
+   * {@link writeActiveAtRevision} followed by {@link append}; the append's
+   * intent still holds every row, as for any append. Idempotent: once the
+   * log index is past the run's revision the append already happened, and a
+   * resumed checkpoint repeating it does nothing.
+   */
   public async appendAfterActive(
     chatId: string,
     messages: readonly PersistedChatMessage[],
@@ -6442,6 +6667,7 @@ export class TranscriptStreamStore {
     });
   }
 
+  /** Checkpoint child finals in finalization order, independent of display sequence. */
   public async appendChildFinalRows(
     streamKey: string,
     finalized: readonly DelegationChildRow[],
@@ -6458,6 +6684,8 @@ export class TranscriptStreamStore {
     this.assertWritable();
     if (!Number.isSafeInteger(streamRevision) || streamRevision < 0)
       throw new Error('Invalid transcript revision');
+    // Not appendAfterActive's revision guard: a rebuilt child index derives its
+    // revision from the row count, not the scope. Committed row IDs make this idempotent.
     await this.serial(streamKey, async () => {
       const loaded = await this.load(streamKey);
       await this.appendLocked(streamKey, finalized, fields, {
@@ -6472,6 +6700,7 @@ export class TranscriptStreamStore {
     });
   }
 
+  /** Replace child active state with only still-open rows. */
   public async writeChildOpenRows(
     streamKey: string,
     open: readonly DelegationChildRow[],
@@ -6500,7 +6729,7 @@ export class TranscriptStreamStore {
     const indexPath = this.path(streamKey, 'sequence-index.json');
     let size: number;
     try {
-      size = (await this.files(streamKey).stat(logPath)).size;
+      size = (await stat(logPath)).size;
     } catch (error) {
       if (isErrnoException(error) && error.code === 'ENOENT') return [];
       throw error;
@@ -6523,14 +6752,10 @@ export class TranscriptStreamStore {
       )
         throw error;
     }
+    // Keep only the index fields; row bodies can be as large as the transcript.
     const rows: Parameters<typeof buildChildStreamSequenceIndex>[0][number][] =
       [];
-    for await (const entry of lines(
-      this.files(streamKey),
-      logPath,
-      0,
-      this.rowCodec(streamKey),
-    )) {
+    for await (const entry of lines(logPath, 0, this.rowCodec(streamKey))) {
       if (!isDelegationChildRow(entry.message))
         throw new Error('Invalid child transcript row');
       const { id, delegationSequence } = entry.message;
@@ -6542,7 +6767,7 @@ export class TranscriptStreamStore {
     }
     const entries = buildChildStreamSequenceIndex(rows);
     if (!this.options.readOnly)
-      await this.files(streamKey).writeFile(
+      await writeFile(
         indexPath,
         await this.encodeChildSequenceIndex(streamKey, {
           version: 1,
@@ -6553,6 +6778,7 @@ export class TranscriptStreamStore {
     return entries;
   }
 
+  /** Read sequence metadata without hydrating the committed row bodies. */
   public async childStreamSequenceEntries(
     streamKey: string,
   ): Promise<ChildStreamSequenceEntry[]> {
@@ -6565,10 +6791,7 @@ export class TranscriptStreamStore {
     streamKey: string,
     entry: ChildStreamSequenceEntry,
   ): Promise<DelegationChildRow> {
-    const handle = await this.files(streamKey).open(
-      this.path(streamKey, 'jsonl'),
-      'r',
-    );
+    const handle = await open(this.path(streamKey, 'jsonl'), 'r');
     try {
       const buffer = Buffer.alloc(entry.end - entry.offset);
       let read = 0;
@@ -6586,6 +6809,7 @@ export class TranscriptStreamStore {
       if (buffer[buffer.length - 1] !== 10)
         throw new Error('Damaged child transcript row');
       const stored = buffer.subarray(0, -1);
+      // A sealed row authenticates at its offset in its own stream only.
       const codec = this.rowCodec(streamKey);
       const value: unknown = JSON.parse(
         new TextDecoder('utf-8', { fatal: true }).decode(
@@ -6604,6 +6828,7 @@ export class TranscriptStreamStore {
     }
   }
 
+  /** Read one row selected from the sequence index. */
   public readChildStreamSequenceEntry(
     streamKey: string,
     entry: ChildStreamSequenceEntry,
@@ -6641,6 +6866,15 @@ export class TranscriptStreamStore {
     return entry ? this.childRowAt(streamKey, entry) : undefined;
   }
 
+  /**
+   * Copies a sealed child stream's committed log and open rows into
+   * `destination`'s stream `destinationKey`, where every other scope copies
+   * the files byte for byte. Each row is opened under this stream's AAD and
+   * sealed under the destination's at the same offset. A sealed line's length
+   * follows from its JSON's, so offsets, lengths, the row count and the
+   * committed digest over the rows' JSON are unchanged, and a copied
+   * descriptor and settlement receipt still describe the copy.
+   */
   public async copySealedChildStream(
     streamKey: string,
     destination: TranscriptStreamStore,
@@ -6658,10 +6892,8 @@ export class TranscriptStreamStore {
     const source = this.path(streamKey, 'jsonl');
     const target = destination.path(destinationKey, 'jsonl');
     const staged = `${target}.checkpoint`;
-    const sourceFiles = this.files(streamKey);
-    const files = destination.files(destinationKey);
     const resealed = async function* (): AsyncGenerator<string> {
-      for await (const row of lines(sourceFiles, source, 0, from)) {
+      for await (const row of lines(source, 0, from)) {
         const line = await to.seal(row.offset, row.bytes.toString('utf8'));
         if (Buffer.byteLength(line, 'utf8') + 1 !== row.end - row.offset)
           throw new Error('Resealed child transcript row length differs');
@@ -6670,27 +6902,29 @@ export class TranscriptStreamStore {
     };
     try {
       await writeJsonValuesCooperatively(staged, resealed(), {
-        files,
         pretty: false,
         separator: '\n',
         trailingSeparator: true,
         serializedValues: true,
       });
-      await files.rename(staged, target);
+      await rename(staged, target);
     } finally {
-      await files.rm(staged, { force: true });
+      await rm(staged, { force: true });
     }
     await fsyncDirectory(dirname(target));
     const open = await this.active(streamKey);
     if (open)
       await writeActiveSidecar(
-        files,
         destination.path(destinationKey, 'active.json'),
         open,
         destination.activeCodec(destinationKey),
       );
   }
 
+  /**
+   * `messages` without rows the log already commits, externalized, as an
+   * active write stores them; a different committed row is a conflict.
+   */
   private async uncommittedActiveRows(
     chatId: string,
     loaded: LoadedLog,
@@ -6712,6 +6946,14 @@ export class TranscriptStreamStore {
     return stored;
   }
 
+  /**
+   * {@link append} under the chat's serial lock. `before`, when given, is
+   * the active state the append follows instead of the sidecar's.
+   */
+  /**
+   * The row codec of a staged append file, whose offset 0 lands at
+   * `byteOffset` in the chat's log; `undefined` for a scope that is not sealed.
+   */
   private stagedAppendCodec(
     chatId: string,
     byteOffset: number,
@@ -6720,6 +6962,7 @@ export class TranscriptStreamStore {
     return codec ? shiftedChatTranscriptRowCodec(codec, byteOffset) : undefined;
   }
 
+  /** Rows as a sealed log stores them, the first at byte `start`. */
   private async sealRows(
     codec: ChatTranscriptRowCodec,
     rows: readonly PersistedChatMessage[],
@@ -6767,6 +7010,8 @@ export class TranscriptStreamStore {
       if (!message) throw new Error('Invalid append payload');
       if (this.options.childMode && !isDelegationChildRow(message))
         throw new Error('Invalid child transcript row');
+      // Rows in the active suffix use the open-row policy; the preceding
+      // payload is committed and uses the final-row policy.
       const isActiveSuffix = suffixMode && position >= committedPayloadCount;
       const stored = await this.prepareRow(
         chatId,
@@ -6815,6 +7060,7 @@ export class TranscriptStreamStore {
         effectiveAnchors,
       );
       if (before) {
+        // Nothing to finalize: the run alone, as writeActiveAtRevision.
         loaded.index.transcriptRevision =
           options?.transcriptRevision ?? before.transcriptRevision;
         await this.persistActive(
@@ -6894,6 +7140,9 @@ export class TranscriptStreamStore {
     const ordinaryPrepared = prepared.filter(
       (message) => !orderingAnchors.has(message.id),
     );
+    // An explicit suffix allows newly materialized rows ahead of retained
+    // ordinary rows. Rows already in the sidecar must still commit as a prefix
+    // of its ordinary order: retaining the first cannot finalize the second.
     const ordinaryPendingSet = new Set(ordinaryPendingIds);
     const orderedPrepared = suffixMode
       ? ordinaryPrepared.filter((message) => ordinaryPendingSet.has(message.id))
@@ -6945,6 +7194,8 @@ export class TranscriptStreamStore {
     );
     if (options?.replaceActive) delete loaded.index.hasOrdinaryActiveRows;
     const stagedId = randomUUID();
+    // A sealed scope stages each row sealed at the offset it lands at, so
+    // the staged bytes are exactly the bytes the log is extended with.
     const codec = this.rowCodec(chatId);
     const sealedLines = codec
       ? await this.sealRows(codec, prepared, loaded.index.committedByteLength)
@@ -6953,7 +7204,6 @@ export class TranscriptStreamStore {
       this.paths.stagedAppendFile(chatId, stagedId),
       sealedLines ?? prepared,
       {
-        files: this.files(chatId),
         pretty: false,
         separator: '\n',
         trailingSeparator: true,
@@ -6969,8 +7219,8 @@ export class TranscriptStreamStore {
       | undefined = this.options.childMode
       ? {
           child: true,
-          stagedByteLength: (await this.files(chatId).stat(stagedPath)).size,
-          stagedSha256: await fileDigest(this.files(chatId), stagedPath),
+          stagedByteLength: (await stat(stagedPath)).size,
+          stagedSha256: await fileDigest(stagedPath),
         }
       : undefined;
     if (this.options.childMode) await this.options.onChildStaged?.();
@@ -6981,6 +7231,7 @@ export class TranscriptStreamStore {
       version: 1,
       transcriptRevision: pendingTranscriptRevision,
       updatedAt: new Date().toISOString(),
+      // Child rows stay in the digest-pinned staged file, not the sidecar.
       messages: this.options.childMode
         ? pendingMessages.slice(prepared.length)
         : pendingMessages,
@@ -6999,6 +7250,7 @@ export class TranscriptStreamStore {
               },
             }
           : {}),
+        // Child rows stay in the digest-pinned staged file, not the sidecar.
         messageIds: this.options.childMode
           ? []
           : prepared.map((message) => message.id),
@@ -7006,7 +7258,6 @@ export class TranscriptStreamStore {
       },
     };
     await writeActiveSidecar(
-      this.files(chatId),
       this.path(chatId, 'active.json'),
       pending,
       this.activeCodec(chatId),
@@ -7088,6 +7339,12 @@ export class TranscriptStreamStore {
     if (hasFinalTurnTimer) await this.turnIndex(chatId, loaded.index);
   }
 
+  /**
+   * Staged rows are redundant with the durable active projection until the
+   * log is extended. An intent whose staged file cannot be read is abandoned
+   * only while the log still ends at the recorded offset; any other failure
+   * stays a recovery error.
+   */
   private async finishOrAbandonAppend(
     chatId: string,
     pending: ActiveSidecar,
@@ -7112,26 +7369,25 @@ export class TranscriptStreamStore {
       await this.finishAppend(chatId, pending);
       return pending;
     } catch (error) {
-      const stagedPath = this.paths.stagedAppendFile(chatId, intent.stagedId);
-      if (!stagedAppendCannotFinish(error, stagedPath)) throw error;
-      const size = (await this.files(chatId).stat(this.path(chatId, 'jsonl')))
-        .size;
+      const size = (await stat(this.path(chatId, 'jsonl'))).size;
       if (size !== intent.byteOffset) throw error;
       const { finalizing: _finalizing, ...settled } = pending;
       void _finalizing;
       await writeActiveSidecar(
-        this.files(chatId),
         this.path(chatId, 'active.json'),
         settled,
         this.activeCodec(chatId),
       );
       await this.notifyAppendBoundary('abandoned');
-      await this.files(chatId).rm(stagedPath, { force: true });
+      await rm(this.paths.stagedAppendFile(chatId, intent.stagedId), {
+        force: true,
+      });
       await fsyncDirectory(this.paths.directory(chatId));
       return settled;
     }
   }
 
+  /** A staged append that no intent references can never be replayed. */
   private async removeOrphanedStagedAppends(
     chatId: string,
     referencedStagedId: string | undefined,
@@ -7142,24 +7398,20 @@ export class TranscriptStreamStore {
         ? undefined
         : this.paths.stagedAppendFile(chatId, referencedStagedId);
     let removed = false;
-    for await (const entry of await this.files(chatId).opendir(
-      this.paths.directory(chatId),
-    )) {
+    for await (const entry of await opendir(this.paths.directory(chatId))) {
       if (
         !entry.isFile() ||
         !this.paths.isStagedAppend(chatId, entry.name) ||
         join(this.paths.directory(chatId), entry.name) === referenced
       )
         continue;
-      await this.files(chatId).rm(
-        join(this.paths.directory(chatId), entry.name),
-        { force: true },
-      );
+      await rm(join(this.paths.directory(chatId), entry.name), { force: true });
       removed = true;
     }
     if (removed) await fsyncDirectory(this.paths.directory(chatId));
   }
 
+  /** Replays only a proved prefix of our staged append; unrelated corruption is preserved. */
   private async finishAppend(
     chatId: string,
     pending: ActiveSidecar,
@@ -7172,7 +7424,7 @@ export class TranscriptStreamStore {
       intent.byteOffset < 0 ||
       !Array.isArray(intent.messageIds)
     ) {
-      throw new TranscriptContentError('Invalid transcript append intent');
+      throw new Error('Invalid transcript append intent');
     }
     const stagedPath = this.paths.stagedAppendFile(chatId, intent.stagedId);
     const finalizing = new Set(intent.messageIds);
@@ -7181,16 +7433,13 @@ export class TranscriptStreamStore {
         !this.options.childMode ||
         !Number.isSafeInteger(intent.stagedByteLength) ||
         typeof intent.stagedSha256 !== 'string' ||
-        (await this.files(chatId).stat(stagedPath)).size !==
-          intent.stagedByteLength ||
-        (await fileDigest(this.files(chatId), stagedPath)) !==
-          intent.stagedSha256 ||
+        (await stat(stagedPath)).size !== intent.stagedByteLength ||
+        (await fileDigest(stagedPath)) !== intent.stagedSha256 ||
         intent.messageIds.length !== 0
       )
-        throw new TranscriptContentError('Invalid child staged append intent');
+        throw new Error('Invalid child staged append intent');
       const stagedIds = new Set<string>();
       for await (const row of lines(
-        this.files(chatId),
         stagedPath,
         0,
         this.stagedAppendCodec(chatId, intent.byteOffset),
@@ -7200,17 +7449,13 @@ export class TranscriptStreamStore {
           !row.message.final ||
           stagedIds.has(row.message.id)
         )
-          throw new TranscriptContentError(
-            'Staged child append differs from intent',
-          );
+          throw new Error('Staged child append differs from intent');
         stagedIds.add(row.message.id);
       }
-      if (stagedIds.size === 0)
-        throw new TranscriptContentError('Empty child staged append');
+      if (stagedIds.size === 0) throw new Error('Empty child staged append');
     } else {
       const stagedMessages: PersistedChatMessage[] = [];
       for await (const row of lines(
-        this.files(chatId),
         stagedPath,
         0,
         this.stagedAppendCodec(chatId, intent.byteOffset),
@@ -7228,15 +7473,13 @@ export class TranscriptStreamStore {
             ),
         )
       ) {
-        throw new TranscriptContentError(
-          'Staged append differs from durable active projection',
-        );
+        throw new Error('Staged append differs from durable active projection');
       }
     }
     const logPath = this.path(chatId, 'jsonl');
-    const logHandle = await this.files(chatId).open(logPath, 'r+');
+    const logHandle = await open(logPath, 'r+');
     try {
-      const stagedHandle = await this.files(chatId).open(stagedPath, 'r');
+      const stagedHandle = await open(stagedPath, 'r');
       try {
         const logLength = (await logHandle.stat()).size;
         const stagedLength = (await stagedHandle.stat()).size;
@@ -7244,20 +7487,16 @@ export class TranscriptStreamStore {
           logLength < intent.byteOffset ||
           logLength > intent.byteOffset + stagedLength
         )
-          throw new TranscriptContentError(
-            'Unexpected transcript append extent',
-          );
+          throw new Error('Unexpected transcript append extent');
         if (intent.byteOffset > 0) {
           const boundary = Buffer.alloc(1);
           await logHandle.read(boundary, 0, 1, intent.byteOffset - 1);
           if (boundary[0] !== 10)
-            throw new TranscriptContentError(
-              'Append intent does not target a message boundary',
-            );
+            throw new Error('Append intent does not target a message boundary');
         }
         const actual = Buffer.alloc(65_536);
         const expected = Buffer.alloc(65_536);
-        for (let offset = 0; offset < logLength - intent.byteOffset;) {
+        for (let offset = 0; offset < logLength - intent.byteOffset; ) {
           const length = Math.min(
             actual.length,
             logLength - intent.byteOffset - offset,
@@ -7274,12 +7513,12 @@ export class TranscriptStreamStore {
             b.bytesRead !== length ||
             !actual.subarray(0, length).equals(expected.subarray(0, length))
           ) {
-            throw new TranscriptContentError(
-              'Transcript suffix does not match staged append',
-            );
+            throw new Error('Transcript suffix does not match staged append');
           }
           offset += length;
         }
+        // Continue at the exact persisted byte, including a partial UTF-8/JSON
+        // token. No accepted bytes are truncated or reconstructed from a preview.
         for (
           let offset = logLength - intent.byteOffset;
           offset < stagedLength;
@@ -7291,7 +7530,7 @@ export class TranscriptStreamStore {
             offset,
           );
           if (bytesRead === 0)
-            throw unfinishedAppendIo('Unexpected end of staged append');
+            throw new Error('Unexpected end of staged append');
           let written = 0;
           while (written < bytesRead) {
             const result = await logHandle.write(
@@ -7301,12 +7540,13 @@ export class TranscriptStreamStore {
               intent.byteOffset + offset + written,
             );
             if (!result.bytesWritten)
-              throw unfinishedAppendIo('Transcript append made no progress');
+              throw new Error('Transcript append made no progress');
             written += result.bytesWritten;
           }
           offset += bytesRead;
         }
         await logHandle.sync();
+        // The log grows by copying the staged bytes it does not hold yet.
         recordChatStorageFileWrite(
           logPath,
           stagedLength - (logLength - intent.byteOffset),
@@ -7326,6 +7566,7 @@ export class TranscriptStreamStore {
     if (this.onAppendBoundary) await this.onAppendBoundary(boundary);
   }
 
+  /** The committed sparse index and revision must be durable before clearing. */
   private async clearFinalized(
     chatId: string,
     pending: ActiveSidecar,
@@ -7344,7 +7585,6 @@ export class TranscriptStreamStore {
         pending.activeRowAnchors,
       );
       await writeActiveSidecar(
-        this.files(chatId),
         this.path(chatId, 'active.json'),
         {
           ...settled,
@@ -7354,18 +7594,13 @@ export class TranscriptStreamStore {
         this.activeCodec(chatId),
       );
     } else {
-      await this.files(chatId).rm(this.path(chatId, 'active.json'), {
-        force: true,
-      });
+      await rm(this.path(chatId, 'active.json'), { force: true });
       await fsyncDirectory(this.paths.directory(chatId));
     }
     await this.notifyAppendBoundary('survivors-published');
-    await this.files(chatId).rm(
-      this.paths.stagedAppendFile(chatId, intent.stagedId),
-      {
-        force: true,
-      },
-    );
+    await rm(this.paths.stagedAppendFile(chatId, intent.stagedId), {
+      force: true,
+    });
     await fsyncDirectory(this.paths.directory(chatId));
   }
 
@@ -7376,13 +7611,10 @@ export class TranscriptStreamStore {
     activeRowAnchors?: ReadonlyMap<string, ActiveRowAnchor>,
   ): Promise<void> {
     if (messages.length === 0) {
-      await this.files(chatId).rm(this.path(chatId, 'active.json'), {
-        force: true,
-      });
+      await rm(this.path(chatId, 'active.json'), { force: true });
       await fsyncDirectory(this.paths.directory(chatId));
     } else {
       await writeActiveSidecar(
-        this.files(chatId),
         this.path(chatId, 'active.json'),
         {
           version: 1,
@@ -7468,6 +7700,7 @@ export class TranscriptStreamStore {
     await this.updateActive(chatId, messages, false, fields, anchors);
   }
 
+  /** Explicitly replace the mutable sidecar without touching committed rows. */
   public async replaceActive(
     chatId: string,
     messages: readonly PersistedChatMessage[],
@@ -7477,6 +7710,15 @@ export class TranscriptStreamStore {
     await this.updateActive(chatId, messages, true, fields, anchors);
   }
 
+  /**
+   * A delta-journal checkpoint's single write for a run of journaled active
+   * updates: the rows the run left active and the transcript revision its
+   * individual writes reached, so the files match those of writing each
+   * update in turn. Rows already committed are dropped, as
+   * {@link writeActive} drops them; the journal admitted every update
+   * against the same history. Idempotent, so a resumed checkpoint may repeat
+   * it.
+   */
   public async writeActiveAtRevision(
     chatId: string,
     messages: readonly PersistedChatMessage[],
@@ -7525,7 +7767,6 @@ export class TranscriptStreamStore {
         await readChatScopeDerivedRecordText(
           this.indexRecord(chatId, 'turns.json'),
           this.path(chatId, 'turns.json'),
-          this.files(chatId),
         ),
       );
       if (isRecord(stored)) {
@@ -7552,6 +7793,11 @@ export class TranscriptStreamStore {
       finishPerformanceStage({ reused: 1, turns: previous.turns.length });
       return previous;
     }
+    // Appends normally revisit only the last turn. A delayed safety receipt
+    // also invalidates its explicit owner, even across a later user boundary.
+    // Replacements remove the derived file before publishing the new log,
+    // so equal-size rewrites cannot reuse
+    // it; a prefix-preserving replacement passes the turns it cannot change.
     let prefix =
       previous && previous.committedMessageCount < index.committedMessageCount
         ? previous.turns.slice(0, -1)
@@ -7586,6 +7832,7 @@ export class TranscriptStreamStore {
       }
       prefix = prefix.slice(0, reusableCount);
     } else if (!previous) {
+      // A replaced suffix can remove a late receipt owned by an earlier turn.
       const owner = prefix.findIndex(
         (turn) => turn.deniedToolUseIds.length > 0,
       );
@@ -7601,10 +7848,6 @@ export class TranscriptStreamStore {
     const artifacts = this.artifacts;
     const owner = this.paths.owner(chatId);
     const recognizedToolUseIds = new Set<string>();
-    let unreadable = 0;
-    const onUnreadable = (): void => {
-      unreadable += 1;
-    };
     const trackDispatchToolUses = (message: PersistedChatMessage): void => {
       for (const block of message.blocks) {
         if (
@@ -7622,12 +7865,12 @@ export class TranscriptStreamStore {
           owner,
           row,
           recognizedToolUseIds,
-          onUnreadable,
         );
       }
     }
     const turns = [
       ...prefix,
+      // A paged row has no inline blocks; hydrate them once expanded.
       ...(await buildTurnIndex(
         withCanonicalReceipts(),
         start,
@@ -7641,7 +7884,6 @@ export class TranscriptStreamStore {
             owner,
             expanded,
             recognizedToolUseIds,
-            onUnreadable,
           );
         },
       )),
@@ -7652,9 +7894,8 @@ export class TranscriptStreamStore {
       committedMessageCount: index.committedMessageCount,
       turns,
     };
-    if (!this.options.readOnly && unreadable === 0)
+    if (!this.options.readOnly)
       await atomicJson(
-        this.files(chatId),
         this.path(chatId, 'turns.json'),
         {
           ...next,
@@ -7681,7 +7922,6 @@ export class TranscriptStreamStore {
     if (!checkpoint) return;
     let ordinal = checkpoint.ordinal;
     for await (const row of lines(
-      this.files(chatId),
       this.path(chatId, 'jsonl'),
       checkpoint.offset,
       this.rowCodec(chatId),
@@ -7692,6 +7932,7 @@ export class TranscriptStreamStore {
     }
   }
 
+  /** Identify the committed file a turn page is about to read rows from. */
   private async beginTurnPageRowRead(
     chatId: string,
     index: SparseIndex,
@@ -7699,7 +7940,6 @@ export class TranscriptStreamStore {
     const path = this.path(chatId, 'jsonl');
     const codec = this.rowCodec(chatId);
     const read: TurnPageRowRead = {
-      files: this.files(chatId),
       path,
       ...(codec ? { codec } : {}),
       rows: new Map(),
@@ -7708,13 +7948,21 @@ export class TranscriptStreamStore {
     };
     if (index.committedMessageCount === 0) return read;
     try {
-      const { stamp } = await fileIdentity(this.files(chatId), path);
+      const { stamp } = await fileIdentity(path);
       read.stamp = stamp;
       read.identity = `${index.committedDigest}:${index.committedMessageCount}:${index.committedByteLength}:${stamp}`;
-    } catch {}
+    } catch {
+      // The read below reports a missing or unreadable file as it always has.
+    }
     return read;
   }
 
+  /**
+   * The rows of `[start, end)` that `wanted` selects (all of them when it is
+   * absent), in order: `range` with the rows a turn page discards left out.
+   * Rows this page or an earlier one already parsed from the same committed
+   * identity are decoded from their retained bytes instead of the file.
+   */
   private async turnPageRows(
     index: SparseIndex,
     read: TurnPageRowRead,
@@ -7755,12 +8003,7 @@ export class TranscriptStreamStore {
       }
     }
     let ordinal = checkpoint.ordinal;
-    for await (const row of lines(
-      read.files,
-      read.path,
-      checkpoint.offset,
-      read.codec,
-    )) {
+    for await (const row of lines(read.path, checkpoint.offset, read.codec)) {
       if (
         ordinal >= start &&
         ordinal < end &&
@@ -7769,10 +8012,12 @@ export class TranscriptStreamStore {
         messages.push(row.message);
         if (read.identity) {
           read.bytes += row.bytes.length;
+          // A page too large to retain is read from the file every time.
           if (read.bytes > MAX_TURN_PAGE_ROW_BYTES) {
             read.identity = undefined;
             read.rows.clear();
           } else {
+            // The row is a view of its stream chunk; keep only its own bytes.
             read.rows.set(ordinal, Buffer.from(row.bytes));
           }
         }
@@ -7784,11 +8029,11 @@ export class TranscriptStreamStore {
     return messages;
   }
 
+  /** Keep what this page read only if the committed file did not change meanwhile. */
   private async finishTurnPageRowRead(read: TurnPageRowRead): Promise<void> {
     if (!read.identity || read.rows.size === 0) return;
     try {
-      if ((await fileIdentity(read.files, read.path)).stamp !== read.stamp)
-        return;
+      if ((await fileIdentity(read.path)).stamp !== read.stamp) return;
     } catch {
       return;
     }
@@ -7806,6 +8051,9 @@ export class TranscriptStreamStore {
     const cached = await this.turnIndex(chatId, index);
     const rowRead = await this.beginTurnPageRowRead(chatId, index);
     let records = cached.turns;
+    // Active messages are already a provider-side projection. Fold only the
+    // current committed turn with its active suffix. A receipt can also name
+    // an earlier owner; start there and keep its canonical receipt correlation.
     let activeTail: PersistedChatMessage[] | undefined;
     let activeTurn = Math.max(0, records.length - 1);
     for (const message of active) {
@@ -7877,6 +8125,7 @@ export class TranscriptStreamStore {
       ? records.find((turn) => turn.id === options.turnId)
       : undefined;
     if (options.turnId && !owner) throw new Error('Unknown transcript turn');
+    // A turn read without a cursor starts at that turn's own end.
     const end = before ?? owner?.end ?? totalMessages;
     if (!Number.isSafeInteger(end) || end < 0 || end > totalMessages)
       throw new Error('Invalid transcript page cursor');
@@ -7886,6 +8135,9 @@ export class TranscriptStreamStore {
       ? [owner]
       : records.filter((turn) => turn.start < end).slice(-100);
     const historyBefore = selected[0]?.start;
+    // Watcher/internal turns continue the preceding human's sticky section.
+    // Include that frame even when a page contains only generated follow-ups,
+    // without moving the history cursor past the intervening turns.
     if (
       !owner &&
       index.latestHuman &&
@@ -7936,7 +8188,10 @@ export class TranscriptStreamStore {
     }
     const ordered = Array.from(ordinals).sort((a, b) => a - b);
     const messages: PersistedChatMessage[] = [];
-    for (let i = 0; i < ordered.length;) {
+    // Coalesce nearby runs that would seek from the same sparse checkpoint.
+    // Otherwise each retained frame/tail reparses that checkpoint's prefix.
+    // Large gaps still seek independently; only selected rows are retained.
+    for (let i = 0; i < ordered.length; ) {
       const start = ordered[i];
       let end = start + 1;
       while (
@@ -7991,7 +8246,6 @@ export class TranscriptStreamStore {
     reference: SparseReducerFrameReference,
   ): Promise<PersistedChatMessage> {
     for await (const row of lines(
-      this.files(chatId),
       this.path(chatId, 'jsonl'),
       reference.offset,
       this.rowCodec(chatId),
@@ -8058,6 +8312,12 @@ export class TranscriptStreamStore {
     return ranks;
   }
 
+  /**
+   * Supplement a default reducer view with a bounded current-turn frame. Each
+   * selected committed offset is read as exactly one JSONL row; a long current
+   * turn is never rescanned. Anchored active rows rank through their logical
+   * placement so displaced timers/cards keep their user-visible order.
+   */
   private async supplementReducerFrame(
     chatId: string,
     index: SparseIndex,
@@ -8141,6 +8401,8 @@ export class TranscriptStreamStore {
     const pageMessagesById = new Map(
       page.messages.map((message) => [message.id, message]),
     );
+    // The latest timer before the current boundary rides along: the reducer
+    // gives a wake a timer only when the chat already has one.
     const timerKeys = new Set(
       persistedFrame.timers.map((timer) => `${timer.ordinal}:${timer.id}`),
     );
@@ -8240,6 +8502,7 @@ export class TranscriptStreamStore {
     return { ...page, messages };
   }
 
+  /** Hydrate recovered receipts on one row whose dispatch output is externalized. */
   public async hydrateAgentArtifacts(
     chatId: string,
     message: PersistedChatMessage,
@@ -8406,7 +8669,6 @@ export class TranscriptStreamStore {
       if (checkpoint && start < index.committedMessageCount) {
         let ordinal = checkpoint.ordinal;
         for await (const row of lines(
-          this.files(chatId),
           this.path(chatId, 'jsonl'),
           checkpoint.offset,
           this.rowCodec(chatId),
@@ -8425,7 +8687,6 @@ export class TranscriptStreamStore {
       committedPage.latestHumanMessage;
     if (!latestHumanMessage && index.latestHuman) {
       for await (const row of lines(
-        this.files(chatId),
         this.path(chatId, 'jsonl'),
         index.latestHuman.offset,
         this.rowCodec(chatId),
@@ -8472,6 +8733,12 @@ export class TranscriptStreamStore {
     return result;
   }
 
+  /**
+   * The page plus the active rows it was built from. `anchored` is set when
+   * the sidecar's anchors placed rows, so the page is already in logical
+   * order; callers must not re-append active rows then. It is absent for an
+   * anchor-free chat, whose page is exactly today's.
+   */
   public async pageWithActiveMessages(
     chatId: string,
     before?: number,
@@ -8491,9 +8758,9 @@ export class TranscriptStreamStore {
   }
 
   public async *iterate(chatId: string): AsyncGenerator<PersistedChatMessage> {
+    // Caller holds the scope read/export lease to prevent concurrent rewrites.
     await this.load(chatId);
     for await (const row of lines(
-      this.files(chatId),
       this.path(chatId, 'jsonl'),
       0,
       this.rowCodec(chatId),
@@ -8501,6 +8768,16 @@ export class TranscriptStreamStore {
       yield row.message;
   }
 
+  /** Capture only file handles and a verified descriptor under the scope lease.
+   * Search parses the immutable committed prefix and active snapshot later.
+   * This path does not inventory or rebuild derived message locators when its
+   * sparse index is valid.
+   */
+  /**
+   * {@link capturePreview} for a chat whose active rows a delta journal holds
+   * ahead of its files: the committed prefix comes from the log, the active
+   * rows from the projection, and no active sidecar handle is captured.
+   */
   private async captureProjectedPreview(
     chatId: string,
     canonical: TranscriptDescriptor,
@@ -8517,10 +8794,7 @@ export class TranscriptStreamStore {
       throw new ChatTranscriptIntegrityError(
         'Transcript preview canonical descriptor mismatch',
       );
-    const committedHandle = await this.files(chatId).open(
-      this.path(chatId, 'jsonl'),
-      'r',
-    );
+    const committedHandle = await open(this.path(chatId, 'jsonl'), 'r');
     let transferred = false;
     try {
       const committed = await capturedPreviewFile(committedHandle);
@@ -8554,6 +8828,7 @@ export class TranscriptStreamStore {
         canonical.hasActiveSidecar !== hasActiveSidecar ||
         canonical.hasOrdinaryActiveRows !== descriptor.hasOrdinaryActiveRows
       ) {
+        // The caller's descriptor describes another active generation.
         delete descriptor.messageCount;
         delete descriptor.userMessageCount;
         delete descriptor.firstMessageAt;
@@ -8577,10 +8852,15 @@ export class TranscriptStreamStore {
     }
   }
 
+  /** Warm, committed-only handle capture. Never loads/rebuilds an index or
+   * reads active rows on the host; the thread verifies the canonical digest.
+   */
   public async captureCommittedPreview(
     chatId: string,
     canonical: TranscriptDescriptor,
   ): Promise<CapturedTranscriptPreview> {
+    // Chat learning's thread can't open the workflow vault: it never reads
+    // a sealed scope's transcripts.
     if (
       this.rowCodec(chatId) ||
       canonical.hasActiveSidecar ||
@@ -8590,10 +8870,7 @@ export class TranscriptStreamStore {
       canonical.committedMessageCount > 20_000
     )
       throw new Error('Chat learning requires a bounded committed transcript');
-    const handle = await this.files(chatId).open(
-      this.path(chatId, 'jsonl'),
-      'r',
-    );
+    const handle = await open(this.path(chatId, 'jsonl'), 'r');
     try {
       const file = await capturedPreviewFile(handle);
       if (file.size !== canonical.committedByteLength)
@@ -8617,8 +8894,9 @@ export class TranscriptStreamStore {
         let index: MaintenanceCommittedIndex;
         try {
           index = await this.maintenanceCommittedIndex(chatId);
-        } catch (error) {
-          rethrowConfinementError(error);
+        } catch {
+          // A legacy or damaged derived index uses the ordinary recovery path.
+          // A valid common-case index never pays for locator inventory here.
           this.loaded.delete(chatId);
           const loaded = await this.load(chatId);
           const candidate = loaded.index;
@@ -8648,10 +8926,7 @@ export class TranscriptStreamStore {
           throw new ChatTranscriptIntegrityError(
             'Transcript preview canonical descriptor mismatch',
           );
-        const committedHandle = await this.files(chatId).open(
-          this.path(chatId, 'jsonl'),
-          'r',
-        );
+        const committedHandle = await open(this.path(chatId, 'jsonl'), 'r');
         let activeHandle: FileHandle | undefined;
         let retryFinalization = false;
         let transferred = false;
@@ -8662,10 +8937,7 @@ export class TranscriptStreamStore {
               'Transcript preview committed length mismatch',
             );
           try {
-            activeHandle = await this.files(chatId).open(
-              this.path(chatId, 'active.json'),
-              'r',
-            );
+            activeHandle = await open(this.path(chatId, 'active.json'), 'r');
           } catch (error) {
             if (!(isErrnoException(error) && error.code === 'ENOENT'))
               throw error;
@@ -8731,6 +9003,9 @@ export class TranscriptStreamStore {
               canonical.hasOrdinaryActiveRows !==
                 descriptor.hasOrdinaryActiveRows
             ) {
+              // An out-of-band active-sidecar replacement can advance the log
+              // index before the scope summary. Its optional derived metadata
+              // then describes a different active generation.
               delete descriptor.messageCount;
               delete descriptor.userMessageCount;
               delete descriptor.firstMessageAt;
@@ -8764,13 +9039,18 @@ export class TranscriptStreamStore {
     });
   }
 
+  /** Cleanup must not invoke load(): missing derived locators can make it
+   * rebuild and stream an entire transcript before a nominally bounded slice.
+   */
   private async maintenanceCommittedIndex(
     chatId: string,
     expected?: TranscriptDescriptor,
   ): Promise<MaintenanceCommittedIndex> {
     const path = this.path(chatId, 'index.json');
     const record = this.indexRecord(chatId, 'index.json');
-    const before = await fileIdentity(this.files(chatId), path);
+    const before = await fileIdentity(path);
+    // The limit bounds the index JSON; a sealed index stores it in an
+    // envelope, so its file may be that envelope's overhead longer.
     if (
       before.bytes < 1 ||
       before.bytes >
@@ -8780,7 +9060,7 @@ export class TranscriptStreamStore {
     let cached = maintenanceIndexCache.get(path);
     if (cached?.stamp !== before.stamp) {
       maintenanceIndexCache.delete(path);
-      const handle = await this.files(chatId).open(path, 'r');
+      const handle = await open(path, 'r');
       try {
         if (fileStatStamp(await handle.stat({ bigint: true })) !== before.stamp)
           throw new Error('Artifact maintenance index changed during read');
@@ -8799,9 +9079,10 @@ export class TranscriptStreamStore {
         }
         if (
           fileStatStamp(await handle.stat({ bigint: true })) !== before.stamp ||
-          (await fileIdentity(this.files(chatId), path)).stamp !== before.stamp
+          (await fileIdentity(path)).stamp !== before.stamp
         )
           throw new Error('Artifact maintenance index changed during read');
+        // A sealed index that fails to authenticate fails the pass.
         const text = record.scope.sealed
           ? await decodeChatScopeRecordText(record, bytes)
           : new TextDecoder('utf-8', { fatal: true }).decode(bytes);
@@ -8858,10 +9139,7 @@ export class TranscriptStreamStore {
         expected.committedByteLength !== index.committedByteLength)
     )
       throw new Error('Artifact maintenance canonical descriptor mismatch');
-    const log = await fileIdentity(
-      this.files(chatId),
-      this.path(chatId, 'jsonl'),
-    );
+    const log = await fileIdentity(this.path(chatId, 'jsonl'));
     if (log.bytes !== index.committedByteLength)
       throw new ChatTranscriptIntegrityError(
         'Artifact maintenance committed transcript length mismatch',
@@ -8869,6 +9147,7 @@ export class TranscriptStreamStore {
     return index;
   }
 
+  /** A bounded, row-aligned maintenance read. The caller owns the scope lease. */
   public async artifactReferenceSlice(
     chatId: string,
     offset: number,
@@ -8887,6 +9166,11 @@ export class TranscriptStreamStore {
     });
   }
 
+  /**
+   * {@link artifactReferenceSlice} for a child stream, bounded by its
+   * descriptor's committed length: the descriptor, not the store index, is
+   * a child stream's authority.
+   */
   public async childArtifactReferenceSlice(
     streamKey: string,
     offset: number,
@@ -8895,10 +9179,7 @@ export class TranscriptStreamStore {
   ): Promise<ArtifactReferenceSlice> {
     if (!this.options.childMode) throw new Error('Child mode required');
     return this.serial(streamKey, async () => {
-      const log = await fileIdentity(
-        this.files(streamKey),
-        this.path(streamKey, 'jsonl'),
-      );
+      const log = await fileIdentity(this.path(streamKey, 'jsonl'));
       if (log.bytes !== committedByteLength)
         throw new ChatTranscriptIntegrityError(
           'Artifact maintenance child transcript length mismatch',
@@ -8930,18 +9211,13 @@ export class TranscriptStreamStore {
     )
       throw new Error('Invalid artifact reference scan cursor');
     const path = this.path(chatId, 'jsonl');
-    const before = await fileIdentity(this.files(chatId), path);
+    const before = await fileIdentity(path);
     const identity = `${committedIdentity}:${before.stamp}`;
     let nextOffset = offset;
     let scannedBytes = 0;
     const artifactIds: string[] = [];
     if (offset < committedByteLength)
-      for await (const row of lines(
-        this.files(chatId),
-        path,
-        offset,
-        this.rowCodec(chatId),
-      )) {
+      for await (const row of lines(path, offset, this.rowCodec(chatId))) {
         if (row.end > committedByteLength)
           throw new Error('Artifact scan crossed committed transcript');
         nextOffset = row.end;
@@ -8953,7 +9229,7 @@ export class TranscriptStreamStore {
         } else artifactIds.push(...rowArtifactIds(row.message));
         if (scannedBytes >= maxBytes) break;
       }
-    const after = await fileIdentity(this.files(chatId), path);
+    const after = await fileIdentity(path);
     if (before.stamp !== after.stamp)
       throw new Error('Committed transcript changed during artifact scan');
     if (nextOffset === offset && offset < committedByteLength)
@@ -8967,6 +9243,7 @@ export class TranscriptStreamStore {
     };
   }
 
+  /** A paged row's closure, with the bytes its traversal read. */
   private async pagedArtifactIds(
     chatId: string,
     message: PersistedChatMessage,
@@ -8980,11 +9257,13 @@ export class TranscriptStreamStore {
       artifactIds.push(reference.artifactId);
       pageBytes += reference.byteLength;
     }
+    // The closure covers tool output; visuals live on the paged blocks.
     for (const block of (await this.expandBlocks(chatId, message)).blocks)
       artifactIds.push(...artifactIdsOf(block, 'visual'));
     return { artifactIds, pageBytes };
   }
 
+  /** Bound the mutable sidecar pass as well as the committed-prefix pass. */
   public async artifactActiveReferenceSlice(
     chatId: string,
     offset: number,
@@ -9002,7 +9281,7 @@ export class TranscriptStreamStore {
       const path = this.path(chatId, 'active.json');
       let before: Awaited<ReturnType<typeof fileIdentity>>;
       try {
-        before = await fileIdentity(this.files(chatId), path);
+        before = await fileIdentity(path);
       } catch (error) {
         if (!(isErrnoException(error) && error.code === 'ENOENT')) throw error;
         if (offset !== 0)
@@ -9018,7 +9297,7 @@ export class TranscriptStreamStore {
       if (offset > before.bytes)
         throw new Error('Active artifact scan crossed sidecar length');
       const codec = this.activeCodec(chatId);
-      const handle = await this.files(chatId).open(path, 'r');
+      const handle = await open(path, 'r');
       let versionText: string;
       try {
         versionText = await activeSidecarVersionText(handle, codec);
@@ -9027,6 +9306,13 @@ export class TranscriptStreamStore {
       }
       const match = /"version"\s*:\s*(\d+)/.exec(versionText);
       const version = match ? Number(match[1]) : undefined;
+      // A sealed scan resumed past the header opens rows under the snapshot
+      // its header names now, so it never reads another snapshot's rows; the
+      // snapshot is part of the identity, so a rewrite restarts the scan.
+      // Each call reads only part of the file, so it checks the whole file's
+      // length against the header first. With that length, no empty line and
+      // every line authenticated at its offset, no record line can be missing
+      // from the region it scans or from the tail it has yet to reach.
       const extent = codec
         ? sealedActiveExtent(JSON.parse(versionText))
         : undefined;
@@ -9044,11 +9330,13 @@ export class TranscriptStreamStore {
       let activeHeaderFinalizing: boolean | undefined;
       let activeFinalizingRows = 0;
       if (version === 1 && !codec) {
+        // Rolling-upgrade sidecars use an object/array format. A larger legacy
+        // sidecar waits for the next canonical write to replace it with v2.
         if (offset !== 0 || before.bytes > maxBytes)
           throw new Error(
             'Large legacy active sidecar defers artifact cleanup',
           );
-        const legacy = await readLegacyActiveSidecar(this.files(chatId), path);
+        const legacy = await readLegacyActiveSidecar(path);
         if (!isActiveSidecar(legacy))
           throw new Error('Invalid active transcript sidecar');
         scannedBytes = before.bytes;
@@ -9062,7 +9350,6 @@ export class TranscriptStreamStore {
       } else if (version === 2) {
         if (offset < before.bytes)
           for await (const row of activeRowsWithOffsets(
-            this.files(chatId),
             path,
             offset,
             codec ? { codec, snapshot } : undefined,
@@ -9092,7 +9379,7 @@ export class TranscriptStreamStore {
             if (scannedBytes >= maxBytes) break;
           }
       } else throw new Error('Invalid active transcript sidecar');
-      const after = await fileIdentity(this.files(chatId), path);
+      const after = await fileIdentity(path);
       if (before.stamp !== after.stamp)
         throw new Error('Active transcript changed during artifact scan');
       if (nextOffset === offset && offset < before.bytes)
@@ -9112,6 +9399,7 @@ export class TranscriptStreamStore {
     });
   }
 
+  /** Descriptor plus inode identity; verify again immediately before unlink. */
   public async artifactReferenceIdentity(
     chatId: string,
     expected?: TranscriptDescriptor,
@@ -9125,18 +9413,10 @@ export class TranscriptStreamStore {
   ): Promise<string> {
     return this.serial(chatId, async () => {
       const index = await this.maintenanceCommittedIndex(chatId, expected);
-      const committed = await fileIdentity(
-        this.files(chatId),
-        this.path(chatId, 'jsonl'),
-      );
+      const committed = await fileIdentity(this.path(chatId, 'jsonl'));
       let active = 'absent';
       try {
-        active = (
-          await fileIdentity(
-            this.files(chatId),
-            this.path(chatId, 'active.json'),
-          )
-        ).stamp;
+        active = (await fileIdentity(this.path(chatId, 'active.json'))).stamp;
       } catch (error) {
         if (!(isErrnoException(error) && error.code === 'ENOENT')) throw error;
       }
@@ -9151,6 +9431,7 @@ export class TranscriptStreamStore {
   }
 }
 
+/** Primary-chat facade preserves owner cleanup and the existing constructor. */
 export class ChatTranscriptLog extends TranscriptStreamStore {
   public readonly delegations: ChatDelegationLogs;
   public readonly childDeleteFence: ReturnType<typeof chatChildDeleteFence>;
@@ -9160,6 +9441,11 @@ export class ChatTranscriptLog extends TranscriptStreamStore {
     onAppendBoundary?: (boundary: AppendBoundary) => Promise<void>,
     options: {
       readOnly?: boolean;
+      /**
+       * The scope's sealing. Omitted, it is derived from `root`, the scope's
+       * `transcripts` directory; a log over a copy of a scope's files
+       * elsewhere, such as a scratch directory, must pass it.
+       */
       sealing?: ChatScopeSealing;
       now?: () => number;
       testHooks?: ChatTranscriptLogTestHooks;
@@ -9183,26 +9469,20 @@ export class ChatTranscriptLog extends TranscriptStreamStore {
 
   private readonly root: string;
 
-  protected override ownedContentPaths(chatId: string): readonly string[] {
-    return [
-      ...Array.from(STORED_ARTIFACT_LOCATIONS, ({ directory }) =>
-        join(this.root, directory, chatId),
-      ),
-      join(this.root, 'delegations', chatId),
-    ];
-  }
-
   protected override async removeOwnedContent(chatId: string): Promise<void> {
-    const files = confinedFsFor(this.root);
     for (const { directory } of STORED_ARTIFACT_LOCATIONS) {
       const familyDirectory = join(this.root, directory);
       const chatArtifactDirectory = join(familyDirectory, chatId);
-      const existed = await directoryExists(files, chatArtifactDirectory);
-      await files.rm(chatArtifactDirectory, { recursive: true, force: true });
+      const existed = await directoryExists(chatArtifactDirectory);
+      await rm(chatArtifactDirectory, { recursive: true, force: true });
       if (existed) await fsyncDirectory(familyDirectory);
     }
+    // A format-4 checkpoint records removal of v2 streams in its publishing
+    // marker and removes them only after the scope indexes no longer own the
+    // parent. Keep the whole delegation tree until that publication barrier,
+    // but fence appends now so none recreates it afterwards.
     try {
-      await files.stat(join(this.root, 'delegations', chatId, 'v2'));
+      await stat(join(this.root, 'delegations', chatId, 'v2'));
     } catch (error) {
       if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
       await this.delegations.remove(chatId);

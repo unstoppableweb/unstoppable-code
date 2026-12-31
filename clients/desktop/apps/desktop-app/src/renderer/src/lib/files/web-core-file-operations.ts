@@ -23,6 +23,7 @@ import {
   savedDeliverable,
 } from './saved-deliverables';
 
+/** Whether `error` is the web core saying the sandbox is asleep. */
 function sandboxSleeping(error: unknown): boolean {
   return (
     error instanceof CoreCoworkRequestError &&
@@ -30,6 +31,11 @@ function sandboxSleeping(error: unknown): boolean {
   );
 }
 
+/**
+ * The shared viewer's file operations for a cloud chat (CAN-6175 D2): the
+ * same `file.read`, `file.resolveLink`, `file.roots` and `file.save` shapes
+ * the IPC client answers, against the chat's sandbox over the web core relay.
+ */
 export function createWebCoreFileOperations(
   relay: CanopyCoreRelayApi,
   newIdempotencyKey: () => string = () => crypto.randomUUID(),
@@ -73,6 +79,7 @@ export function createWebCoreFileOperations(
         },
         WorkerFilesystemFileReadResultSchema,
       ).catch(async (error: unknown) => {
+        // A sleeping sandbox's deliverable reads from its saved copy.
         const saved = sandboxSleeping(error)
           ? await readSavedDeliverable(
               relay,
@@ -99,6 +106,8 @@ export function createWebCoreFileOperations(
       };
     },
 
+    // A replacement needs the version the viewer read; without one the save
+    // is a conflict, so the viewer re-reads rather than overwrite blind.
     'file.save': async (args) => {
       const fileRootId = args.fileRootLocalId ?? args.repoId;
       if (fileRootId === undefined)
@@ -142,6 +151,7 @@ export function createWebCoreFileOperations(
       };
     },
 
+    // Transcript mode only: the web core serves no markdown-relative links.
     'file.resolveLink': async (args) => {
       const chatId = chatIdOf(args.worktreeId);
       let resolved;
@@ -154,6 +164,9 @@ export function createWebCoreFileOperations(
         );
       } catch (error) {
         if (!sandboxSleeping(error)) throw error;
+        // While the sandbox sleeps, a link to one of the chat's saved
+        // deliverables resolves under the workspace's root, so its saved
+        // copy can open. Anything else stays the sandbox's refusal.
         const relativePath = deliverableLinkPath(args.href);
         const name =
           relativePath === null ? null : cloudDeliverableName(relativePath);
@@ -162,6 +175,7 @@ export function createWebCoreFileOperations(
           projectId: args.projectId,
           worktreeId: args.worktreeId,
         });
+        // Never one of several chats' copies: say which name is shared.
         if (saved === 'ambiguous') throw ambiguousDeliverable(name, 'open');
         if (saved === null) throw error;
         const listed = await requestWebCore(
@@ -170,6 +184,7 @@ export function createWebCoreFileOperations(
           { scope: { chatId } },
           WorkerFilesystemRootsListResultSchema,
         );
+        // A root with no mount path is the workspace, untranslated.
         const workspace = listed.roots.find(
           (root) => (root.mountPath ?? '') === '',
         );

@@ -32,6 +32,10 @@ const validation = {
 };
 export type FlushAutomationDirectory = (path: string) => Promise<'flushed'>;
 
+// Called under the store queue before any mutation, including startup prune
+// and backfill. Publish both records in one rename, never a partial pair.
+// `flushRequiresWriteHandle`: the host OS answer (PlatformServices) that a
+// file flush needs a write handle, as on Windows.
 export async function ensureAutomationBackup(
   root: string,
   flush: FlushAutomationDirectory,
@@ -124,6 +128,9 @@ async function verifyBackup(root: string, target: string): Promise<void> {
   }
 }
 
+// Offline rollback. Restore to a new directory only. Never replace a live
+// root, even if a maintenance caller supplies the wrong directory. The
+// operator installs the verified pair while both processes are stopped.
 export async function restoreAutomationBackup(
   root: string,
   flush: FlushAutomationDirectory,

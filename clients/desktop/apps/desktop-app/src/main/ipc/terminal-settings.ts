@@ -17,11 +17,13 @@ export function registerTerminalSettingsHandlers(
   dispatcher: TerminalSettingsDispatcher,
   resolveCaller: (event: IpcMainInvokeEvent) => CanopyCallerDescriptor,
 ): void {
+  // core.terminal.settings.get
   registerIpcHandler<[], TerminalSettings>(
     IPC_CHANNELS.terminalGetSettings,
     (event) =>
       readTerminalSettingsThroughCore(dispatcher, resolveCaller(event)),
   );
+  // core.terminal.settings.update
   registerIpcHandler<
     [UpdateTerminalSettingsRequest],
     UpdateTerminalSettingsResponse

@@ -1,3 +1,11 @@
+/**
+ * Golden (CAN-8018): the shared artifacts capability only narrows. Shared
+ * UI renders the Share control and the artifact lists from
+ * `capabilities.sharedArtifacts` alone, so a controller whose limits could
+ * add the capability, raise `view` or `create`, or keep `create` without
+ * `view` would offer creation on a host that can't publish, such as Remote
+ * Control, or show lists on a host that can't read them.
+ */
 import type { CanopyCapabilities } from '@canopy/app-core';
 import { intersectCanopyCapabilities } from '../index';
 
@@ -74,59 +82,6 @@ describe('shared artifacts capability narrowing', () => {
     ).toEqual({ view: true, create: true });
   });
 
-  test('live is lowered by a limit, never raised, and needs view', () => {
-    const narrow = (
-      base: NonNullable<CanopyCapabilities['sharedArtifacts']>,
-      limit: NonNullable<CanopyCapabilities['sharedArtifacts']>,
-    ): CanopyCapabilities['sharedArtifacts'] =>
-      intersectCanopyCapabilities(withSharedArtifacts(base), {
-        sharedArtifacts: limit,
-      }).sharedArtifacts;
-    const all = { view: true, create: true, live: true };
-    expect(narrow(all, all)).toEqual(all);
-    expect(narrow(all, { view: true, create: true })).toEqual(all);
-    expect(narrow(all, { ...all, live: false })).toEqual({
-      ...all,
-      live: false,
-    });
-    expect(narrow(all, { ...all, view: false })).toEqual({
-      view: false,
-      create: false,
-      live: false,
-    });
-    expect(narrow({ ...all, live: false }, all)).toEqual({
-      ...all,
-      live: false,
-    });
-    expect(narrow({ view: true, create: true }, all)?.live).toBeUndefined();
-    expect(narrow({ view: false, create: false, live: true }, all)).toEqual({
-      view: false,
-      create: false,
-      live: false,
-    });
-    expect(narrow({ view: true, create: false, live: true }, all)).toEqual({
-      view: true,
-      create: false,
-      live: true,
-    });
-  });
-
-  test('rename is lowered by a limit, never raised, and needs view (CAN-11170)', () => {
-    const narrow = (
-      base: NonNullable<CanopyCapabilities['sharedArtifacts']>,
-      limit: NonNullable<CanopyCapabilities['sharedArtifacts']>,
-    ): boolean | undefined =>
-      intersectCanopyCapabilities(withSharedArtifacts(base), {
-        sharedArtifacts: limit,
-      }).sharedArtifacts?.rename;
-    const all = { view: true, create: true, rename: true };
-    expect(narrow(all, { view: true, create: true })).toBe(true);
-    expect(narrow(all, { ...all, rename: false })).toBe(false);
-    expect(narrow(all, { ...all, view: false })).toBe(false);
-    expect(narrow({ ...all, rename: false }, all)).toBe(false);
-    expect(narrow({ view: true, create: true }, all)).toBeUndefined();
-  });
-
   test('several limits compose to the lowest', () => {
     const base = withSharedArtifacts({ view: true, create: true });
     const lowerCreate = { sharedArtifacts: { view: true, create: false } };
@@ -138,6 +93,7 @@ describe('shared artifacts capability narrowing', () => {
       intersectCanopyCapabilities(base, {}, lowerCreate, lowerView)
         .sharedArtifacts,
     ).toEqual({ view: false, create: false });
+    // Order does not matter.
     expect(
       intersectCanopyCapabilities(base, lowerView, lowerCreate).sharedArtifacts,
     ).toEqual(

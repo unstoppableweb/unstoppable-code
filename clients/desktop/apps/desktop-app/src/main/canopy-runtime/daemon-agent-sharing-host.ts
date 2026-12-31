@@ -25,6 +25,7 @@ import { z } from 'zod';
 import {
   assertAgentOwnerDestination,
   assertAgentShareOrigin,
+  assertStoredAgentContext,
   recordSharedAgentInstall,
 } from '../agents/agent-install-context';
 import { assertBaseModel } from '../agents/agent-model-store';
@@ -46,7 +47,6 @@ import {
 import { trackCloudWrites } from '../canopy-cloud/cloud-write-tracking';
 import { recordSharedItemInstall } from '../canopy-cloud/shared-item-subscriptions';
 import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
-import { daemonNotOfferedError } from '../lib/daemon-mcp-curated-route';
 import { RESOURCE_REFUSAL } from '../lib/resource-context-error';
 import { mcpServerStatusLookups } from '../mcp/connection-status';
 import { listSharedTeams } from '../pipelines/canopy-server-client';
@@ -135,6 +135,8 @@ function serializeHostError(
       ...(writeSent ? { writeSent: true } : {}),
     };
   }
+  // Compatibility debt (CAN-10577): a daemon older than revision 3 gets
+  // this refusal as `plain`, and presents it as unexpected.
   const operation = readsOperationErrors
     ? operationHostError(error, writeSent)
     : undefined;
@@ -155,6 +157,7 @@ function emptySelections(): ChatTabPluginSelections {
 
 const ALLOWED_CLOUD_HEADER_NAMES = new Set([
   'x-pipeline-package-version',
+  // CAN-10044: this host reads plugin pins.
   SHARED_AGENT_READER_VERSION_HEADER.toLowerCase(),
 ]);
 const SAFE_PATH_SEGMENT = /^[a-zA-Z0-9._:-]+$/;
@@ -179,6 +182,12 @@ function decodeSafeSegment(segment: string): string {
   return decoded;
 }
 
+/**
+ * Validates and canonicalizes a relative Canopy Cloud request path for Agent
+ * sharing. Rejects raw and percent-encoded path traversal (`..`, `%2e%2e`,
+ * `%2f`, `%5c`, `%00`), authority/scheme injections, and any endpoint outside
+ * the Agent sharing surface before forwarding to the authenticated Cloud client.
+ */
 export function assertRelativeCloudPath(pathname: string): string {
   if (
     !pathname.startsWith('/') ||
@@ -264,6 +273,10 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
 export interface AgentSharingHostExecutorOptions {
   readonly getWindow: () => BrowserWindow | null;
   readonly signal?: AbortSignal;
+  /**
+   * The daemon reads `operation` host errors (revision 3, CAN-10577); when
+   * false or absent, a typed outage is sent as `plain`.
+   */
   readonly readsOperationErrors?: boolean;
   readonly finalizePackagedImport?: (input: {
     readonly importToken: string;
@@ -274,6 +287,13 @@ export interface AgentSharingHostExecutorOptions {
   }) => Promise<void>;
 }
 
+/**
+ * Executes Electron-owned host capabilities requested by `core-daemon` over
+ * `core.agentSharing.hostRequests` (CAN-9909): `safeStorage`-backed Canopy Cloud
+ * HTTP, workspace context policy, local plugin catalog resolution, and local
+ * capability-package analysis/upload/install. Credentials and `safeStorage`
+ * keys never leave Electron main.
+ */
 export async function executeAgentSharingHostRequest(
   payload: CoreAgentSharingHostRequestPayload,
   options: AgentSharingHostExecutorOptions,
@@ -367,7 +387,12 @@ export async function executeAgentSharingHostRequest(
       }
 
       case 'context.assertStoredAgent': {
-        throw daemonNotOfferedError();
+        await assertStoredAgentContext(
+          payload.localId,
+          undefined,
+          payload.remoteId,
+        );
+        return undefined;
       }
 
       case 'context.assertShareDestination': {
@@ -426,12 +451,7 @@ export async function executeAgentSharingHostRequest(
 
       case 'context.recordInstall': {
         const detail: SharedAgentDetail = payload.detail;
-        await recordSharedAgentInstall(
-          detail,
-          payload.localId,
-          options.signal,
-          payload.checkedFor,
-        );
+        await recordSharedAgentInstall(detail, payload.localId, options.signal);
         return undefined;
       }
 
@@ -440,6 +460,10 @@ export async function executeAgentSharingHostRequest(
         if (payload.refs.length === 0) {
           return { selections, matchedRefs: [], unmatchedRefs: [] };
         }
+        // CAN-10044: the daemon's refs carry pins only for a host that reads
+        // them (schema-checked); a pinned plugin is installed at its commit
+        // or the import is refused (P2), and never matched from the listing
+        // without a copy here (P1).
         const pinnedKeys = pinnedRefKeys(payload.refs);
         if (payload.installMissing) await prepareSharedImportRefs(payload.refs);
         const providerOptions = isAgentDefaultBaseModel(payload.baseModel)
@@ -461,6 +485,8 @@ export async function executeAgentSharingHostRequest(
                 catalog,
                 providerOptions,
               );
+        // CAN-10044 rule R8: the commit each matched plugin's own copy was
+        // reviewed at, when the daemon asks (schema revision 2).
         const revisions: Record<string, string> = {};
         const matchedRefs: string[] = [];
         const unmatchedRefs: string[] = [];
@@ -487,6 +513,7 @@ export async function executeAgentSharingHostRequest(
                     .find(({ id }) => id === marketplaceId)
                     ?.plugins.find(({ name }) => name === pluginName)
                 : undefined;
+            // Only a GitHub marketplace's plugin is ever pinned.
             const pinned =
               row === undefined
                 ? undefined
@@ -507,6 +534,10 @@ export async function executeAgentSharingHostRequest(
       }
 
       case 'plugins.mapPortable': {
+        // CAN-10086: the daemon's strict result schema admits only these two
+        // keys; a shared Agent document carries plugin refs, not MCP servers.
+        // So the MCP mapping, dropped here, reads no device index; package
+        // analysis reads it for the share's MCP servers.
         const { refs, unresolved } = await mapPluginSelectionsToPortable(
           payload.pluginSelections,
           undefined,
@@ -557,6 +588,7 @@ export async function executeAgentSharingHostRequest(
           },
           options.getWindow,
           undefined,
+          // Stop uploading as soon as the daemon withdraws the request.
           () => throwIfAborted(options.signal),
         );
       }
@@ -577,6 +609,8 @@ export async function executeAgentSharingHostRequest(
           JSON.parse(payload.downloadJson),
         );
         const installedSkillNames: string[] = [];
+        // Captured before any blob is downloaded so finalization can prove the
+        // account/workspace context did not change while the package installed.
         const installSnapshot = agentResourceContextEnabled()
           ? await agentContextSnapshot()
           : undefined;
@@ -593,9 +627,17 @@ export async function executeAgentSharingHostRequest(
             ),
           finalizeInstall: async (installed) => {
             throwIfAborted(options.signal);
+            // Reauthorize before committing: access may have been removed, or
+            // the active account/workspace may have changed, during the
+            // download. A rejection here runs the install's rollback.
             if (installSnapshot !== undefined) {
               await assertAgentContextSnapshot(installSnapshot);
             }
+            await assertStoredAgentContext(
+              payload.ownerLocalId,
+              undefined,
+              payload.originExternalId,
+            );
             throwIfAborted(options.signal);
             installedSkillNames.length = 0;
             for (const skill of installed.installedSkills) {

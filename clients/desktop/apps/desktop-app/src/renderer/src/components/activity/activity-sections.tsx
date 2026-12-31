@@ -1,3 +1,26 @@
+/**
+ * Single registration source for the activity sections.
+ *
+ * `ACTIVITY_SECTIONS` drives every surface that needs the section list:
+ * - `ActivityPanel` (the whole-unit 'activity-section' panel) renders the
+ *   sortable stack from it,
+ * - the panel registry's 'activity-card' kind resolves `instance.sectionId`
+ *   against it and renders one section as a full panel,
+ * - `getActivitySectionTitle` in `@/lib/panels/registry` derives tab titles
+ *   and add-menu labels from it.
+ *
+ * Each entry's `render` takes only the worktree binding
+ * ({@link ActivitySectionRenderProps}); everything else the sections need is
+ * read inside the module-private container components below (stores, the
+ * dispatch-pipeline modal controller, the panel-host settings callback), so a
+ * section renders identically inside the stacked ActivityPanel and as a
+ * standalone activity-card panel.
+ *
+ * react-refresh/only-export-components fires because this module deliberately
+ * exports the definitions array and lookup helper alongside private container
+ * components — the registration source IS the export surface (same posture as
+ * `@/lib/panels/registry`).
+ */
 /* eslint-disable react-refresh/only-export-components */
 import { ChatPluginsSection } from './ChatPluginsSection';
 import {
@@ -85,11 +108,13 @@ import { useDispatchPipelineModal } from './useDispatchPipelineModal';
 import { CloudMcpServersSectionBody } from './CloudMcpServersSection';
 import { useCloudMcpServersModel } from './cloud-mcp-servers-model';
 
+/** Worktree binding threaded into every section render. */
 export interface ActivitySectionRenderProps {
   projectId: string;
   worktreeId: string;
 }
 
+/** One registered activity section: id, display title, and render. */
 export interface ActivitySectionDefinition {
   readonly id: ActivitySectionId;
   readonly title: string;
@@ -121,6 +146,21 @@ export {
   usePromptsHeaderChrome,
 };
 
+// ---------------------------------------------------------------------------
+// Container components (module-private): parameterize what the extracted
+// ActivityPanel closures used to capture — store reads keyed by the worktree,
+// the dispatch-pipeline modal controller, and the panel-host settings
+// callback — so `render` needs only the worktree binding.
+// ---------------------------------------------------------------------------
+
+/**
+ * Changed Files + the revert modal it opens. File clicks and the header
+ * "Review" button route into the Code Review takeover
+ * (`useCodeReviewStore.openCodeReview`), mounted globally in `App.tsx`; this
+ * section no longer owns a diff-viewer modal of its own. The revert modal was
+ * previously mounted at the ActivityPanel level; it belongs to this section
+ * (nothing else opens it), so a standalone changed-files card gets it too.
+ */
 function ChangedFilesActivitySection({
   projectId,
   worktreeId,
@@ -147,6 +187,7 @@ function BackgroundProcessesActivitySection({
   );
 }
 
+/** Pipeline Runs owns its dispatch-pipeline modal controller. */
 function PipelineRunsActivitySection(): JSX.Element {
   const { openDispatchPipelineModal, dispatchPipelineModal } =
     useDispatchPipelineModal();
@@ -158,6 +199,7 @@ function PipelineRunsActivitySection(): JSX.Element {
   );
 }
 
+/** Scripts reads the page-shell settings callback from PanelHostContext. */
 function ScriptsActivitySection({
   projectId,
   worktreeId,
@@ -172,6 +214,7 @@ function ScriptsActivitySection({
   );
 }
 
+/** Hooks reads the page-shell settings callback from PanelHostContext. */
 function HooksActivitySection({
   projectId,
   worktreeId,
@@ -186,6 +229,12 @@ function HooksActivitySection({
   );
 }
 
+/**
+ * MCP Servers feeds the detection hook the active chat tab's resolved plugin
+ * selections (see {@link useResolvedChatPluginSelections}): the effective set,
+ * inherited defaults included, for chats that inherit them. A proxy toggle
+ * writes back only the chat's own choices.
+ */
 const EMPTY_MCP_SELECTIONS = {
   collectionIds: [],
   skillRefs: [],
@@ -197,6 +246,7 @@ export function useMcpServersActivityModel({
   projectId,
   worktreeId,
 }: ActivitySectionRenderProps): SelectedMcpSignInResult & {
+  /** The project's shared connections the chat loads (CAN-6246). */
   readonly sharedConnections: readonly McpServersSectionItem[];
 } {
   const chatId =
@@ -267,6 +317,9 @@ export function useMcpServersActivityModel({
     onSelectionsChange,
   });
   const refreshInventory = signIn.refresh;
+  // Refresh also reads the organization layer again: main answers with its
+  // set and reads the web core behind it once that set is a minute old, and
+  // a changed set comes back as a layer change.
   const refresh = useCallback(async (): Promise<void> => {
     await Promise.all([
       refreshInventory(),
@@ -323,6 +376,10 @@ function LocalMcpServersActivitySection(
   return <McpServersActivitySectionBody model={detectedMcp} />;
 }
 
+/**
+ * The MCP servers card on its own: a cloud task's from its web core catalog
+ * (CAN-6608), never this computer's detection; a local scope's as before.
+ */
 function McpServersActivitySection(
   props: ActivitySectionRenderProps,
 ): JSX.Element {
@@ -334,6 +391,17 @@ function McpServersActivitySection(
   );
 }
 
+// ---------------------------------------------------------------------------
+// The registration source
+// ---------------------------------------------------------------------------
+
+/**
+ * Every activity section, in default display order. Adding an entry here is
+ * the ONE registration step: the stacked ActivityPanel, the 'activity-card'
+ * panel kind, tab titles, and the add-panel menu all derive from this array.
+ * Ids must stay in sync with `ActivitySectionId` /
+ * `DEFAULT_ACTIVITY_SECTION_ORDER` (unit-enforced).
+ */
 export const ACTIVITY_SECTIONS: readonly ActivitySectionDefinition[] = [
   {
     id: 'summary',
@@ -474,12 +542,21 @@ export const ACTIVITY_SECTIONS: readonly ActivitySectionDefinition[] = [
   },
 ];
 
+/** Resolves a (possibly open-string) section id to its definition. */
 export function getActivitySectionDefinition(
   sectionId: string,
 ): ActivitySectionDefinition | undefined {
   return ACTIVITY_SECTIONS.find((section) => section.id === sectionId);
 }
 
+/**
+ * Sections available on one UX surface (the Code worktree rail vs the Cowork
+ * rail). Which sections need a repository behind them is NOT declared here:
+ * this delegates to the shared `isActivitySectionVisibleForWorkspaceType`
+ * definition the web portal reads too, so the two hosts cannot drift
+ * (CAN-2337). The Cowork surface is exactly the repoless (`'cowork'`)
+ * classification; every other section is available everywhere.
+ */
 export function getActivitySectionsForSurface(
   surface: ActivitySurface,
 ): readonly ActivitySectionDefinition[] {

@@ -24,6 +24,7 @@ import {
   searchDeferredToolsSchema,
 } from './definitions';
 import { recordIssuedDeferredRefs, wasDeferredRefIssued } from './issued-refs';
+import { deferredToolsReloadCoordinator } from './reload-coordinator';
 
 export interface DeferredToolsReloadSink {
   request(input: {
@@ -46,7 +47,9 @@ export interface DeferredToolsExecutorRuntime {
   interfaceMode?: ChatInterfaceMode;
   assistantMode?: AssistantMode;
   pluginSelections?: ChatTabPluginSelections;
+  /** Missing values are allowed for backward compatibility. */
   allowed?: boolean;
+  /** Managed delegates route accepted loads to their in-run reload controller. */
   reloadSink?: DeferredToolsReloadSink;
 }
 
@@ -70,7 +73,12 @@ interface LoadDeferredToolsContext {
 function deferredProvider(
   providerType: AgentProviderType | undefined,
 ): DeferredToolProvider {
-  return providerType === 'codex' ? 'codex' : 'claude';
+  if (providerType === 'copilot') return 'copilot';
+  if (providerType === 'codex') return 'codex';
+  if (providerType === 'ollama') return 'ollama';
+  if (providerType === 'opencode') return 'opencode';
+  if (providerType === 'antigravity') return 'antigravity';
+  return 'claude';
 }
 
 function jsonText(value: unknown): string {
@@ -129,8 +137,7 @@ export async function executeLoadDeferredTools(
   runtime: DeferredToolsExecutorRuntime,
   context?: LoadDeferredToolsContext,
 ): Promise<DeferredToolsExecutionResult> {
-  const { reloadSink } = runtime;
-  if (runtime.allowed === false || !reloadSink) {
+  if (runtime.allowed === false) {
     return deferredToolsUnavailable();
   }
   const parsed = loadDeferredToolsSchema.safeParse(rawArgs);
@@ -150,30 +157,29 @@ export async function executeLoadDeferredTools(
     parsed.data.items.map((item) => item.ref),
     (ref) => wasDeferredRefIssued(runtime.scope, ref),
   );
-  const { willEnable, rejected, additions } = classified;
-  const result: LoadDeferredToolsResult = {
+  const initialResult: LoadDeferredToolsResult = {
     status:
-      willEnable.length === 0
+      classified.willEnable.length === 0
         ? 'error'
-        : rejected.length > 0
+        : classified.rejected.length > 0
           ? 'partial_success'
           : 'success',
-    willEnable,
-    rejected,
+    willEnable: classified.willEnable,
+    rejected: classified.rejected,
   };
 
-  if (willEnable.length === 0) {
-    return { text: jsonText(result), isError: true };
+  if (classified.willEnable.length === 0) {
+    return { text: jsonText(initialResult), isError: true };
   }
 
   if (!context?.toolUseId) {
     return {
       text: jsonText({
-        ...result,
+        ...initialResult,
         status: 'error',
         rejected: [
-          ...rejected,
-          ...willEnable.map((item) => ({
+          ...initialResult.rejected,
+          ...classified.willEnable.map((item) => ({
             ref: item.ref,
             code: 'missing_tool_call_id' as const,
             message:
@@ -185,26 +191,91 @@ export async function executeLoadDeferredTools(
       isError: true,
     };
   }
-  const admission = reloadSink.request({
-    toolCallId: context.toolUseId,
-    refs: willEnable.map((item) => item.ref),
+  const toolCallId = context.toolUseId;
+
+  const willEnable = classified.willEnable;
+  const rejected = classified.rejected;
+  const additions = classified.additions;
+
+  const baseResult: LoadDeferredToolsResult = {
+    status:
+      willEnable.length === 0
+        ? 'error'
+        : rejected.length > 0
+          ? 'partial_success'
+          : 'success',
+    willEnable,
+    rejected,
+  };
+
+  if (willEnable.length === 0) {
+    return { text: jsonText(baseResult), isError: true };
+  }
+
+  if (runtime.reloadSink) {
+    const admission = runtime.reloadSink.request({
+      toolCallId,
+      refs: willEnable.map((item) => item.ref),
+      additions,
+      enabledResources: willEnable,
+    });
+    if (!admission.accepted) {
+      const result: DeferredLoadResult = {
+        status: 'error',
+        willEnable: [],
+        rejected: [
+          ...baseResult.rejected,
+          ...willEnable.map(
+            (item): DeferredLoadRejection => ({
+              ref: item.ref,
+              code: admission.code,
+              message: admission.message,
+            }),
+          ),
+        ],
+      };
+      return { text: jsonText(result), isError: true };
+    }
+    return { text: jsonText(baseResult) };
+  }
+
+  const admission = await deferredToolsReloadCoordinator.request({
+    scope: runtime.scope,
+    toolCallId,
+    providerType: runtime.providerType,
+    interfaceMode: runtime.interfaceMode,
+    assistantMode: runtime.assistantMode,
     additions,
     enabledResources: willEnable,
   });
   if (!admission.accepted) {
-    const refused: DeferredLoadResult = {
-      status: 'error',
-      willEnable: [],
-      rejected: [
-        ...rejected,
-        ...willEnable.map((item): DeferredLoadRejection => ({
-          ref: item.ref,
-          code: admission.code,
-          message: admission.message,
-        })),
-      ],
+    const message =
+      admission.reason === 'reload_in_progress'
+        ? 'Another deferred-tools reload is already in progress for this chat.'
+        : 'Deferred tools cannot reload this chat right now. Continue with the tools you have.';
+    return {
+      text: jsonText({
+        status: 'error',
+        willEnable: [],
+        rejected: [
+          ...baseResult.rejected,
+          ...willEnable.map((item) => ({
+            ref: item.ref,
+            code: 'reload_in_progress' as const,
+            message,
+          })),
+        ],
+      } satisfies LoadDeferredToolsResult),
+      isError: true,
     };
-    return { text: jsonText(refused), isError: true };
   }
-  return { text: jsonText(result) };
+
+  return {
+    // ACP tool IDs differ from the HTTP request ID. The native completed
+    // tool result carries this receipt back after durable transcript delivery.
+    text: jsonText({
+      ...baseResult,
+      ...(provider === 'opencode' ? { requestId: admission.requestId } : {}),
+    }),
+  };
 }

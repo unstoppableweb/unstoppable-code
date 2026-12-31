@@ -1,5 +1,5 @@
 import type { CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-speed-availability';
-import { readSessionChatScope } from './session-chat-scope-reads';
+import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import {
   listStandaloneChats,
   projectStandaloneChatSnapshot,
@@ -26,6 +26,8 @@ type SnapshotChatSummary = Shell['chatSummaries'][number];
 type SnapshotStandaloneChat = Shell['standaloneChats'][number];
 type Batches = Awaited<ReturnType<typeof listWorktreeChatSummaryBatch>>;
 
+// Both readers use chat-service's chatSummaryEntity. Keep the existing
+// four-worktree bound and the scoped persistent-route lookup.
 function readSessionChatSummaries(
   targets: WorktreeChatSummaryTarget[],
   scoped: boolean,
@@ -43,6 +45,7 @@ function readSessionChatSummaries(
   );
 }
 
+/** Compact Cowork rows omit the routing and selection fields of the tab. */
 async function predictStandaloneChatPersistentRoute(
   chat: SnapshotStandaloneChat,
 ): Promise<CodexSpeedRouteFacts | undefined> {
@@ -53,11 +56,12 @@ async function predictStandaloneChatPersistentRoute(
     worktreeId: chat.workEntryId,
     chatId: chat.localId,
   };
-  const file = (
-    await readSessionChatScope(target.projectId, target.worktreeId, undefined, {
-      askOnce: true,
-    }).catch(() => undefined)
-  )?.tabsFile;
+  // This is a metadata read, not a transcript page. If the tab disappeared
+  // or changed models after discovery, don't lend its route to the old row.
+  const file = await readChatTabsFile(
+    target.projectId,
+    target.worktreeId,
+  ).catch(() => undefined);
   const tab = file?.tabs.find((candidate) => candidate.id === target.chatId);
   if (
     !tab?.model ||
@@ -95,6 +99,9 @@ export type SessionChatSource = (
   request: SessionChatRequest,
 ) => Promise<SessionChats>;
 
+// Bind the future daemon chat-host adapter here, before any main chat read.
+// The one source supplies both portable facts and the complete presentation
+// rows. References are assigned only after that source has chosen its order.
 export function readSessionChats(
   request: SessionChatRequest,
   source: SessionChatSource = readMainSessionChats,
@@ -131,6 +138,9 @@ async function readMainSessionChats({
             : { sidebarSnapshot },
         ),
       );
+  // Compact listings carry no turn end, so a chat whose session is gone would
+  // read as never having ended. One chat's read takes them from its tabs
+  // file, as the Portal `standalone_chat` snapshot does.
   const standaloneChats = (
     standaloneChatLocalId === undefined
       ? listedStandaloneChats
@@ -213,6 +223,11 @@ async function readMainSessionChats({
   };
 }
 
+/**
+ * A row as `compactChats` sends it, without its model catalog and
+ * capability details. The catalog alone was about 115 KB on every row, so a
+ * computer with many chats sent a snapshot a phone could not read.
+ */
 function compactChatRow<
   Row extends SnapshotChatSummary | SnapshotStandaloneChat,
 >(row: Row): Row {
@@ -220,7 +235,6 @@ function compactChatRow<
   delete compact.availableModels;
   delete compact.providerAvailability;
   delete compact.pluginSelectionsDetail;
-  Reflect.deleteProperty(compact, 'pluginSelectionsUnread');
   delete compact.claudeConnectorAvailability;
   delete compact.inputDelivery;
   return compact;
@@ -377,6 +391,9 @@ export function emptySessionShell(): Shell {
   };
 }
 
+// Only the daemon chooses the rows and their order. Resolve presentation
+// fields against this invocation's inputs, never a cache. Host paths, queued
+// messages and the large per-chat catalogs do not travel over the socket.
 export async function relayDesktopSessionInputs(input: Inputs): Promise<Shell> {
   const result = await readSessionSnapshotOnDaemon({
     args: input.args,

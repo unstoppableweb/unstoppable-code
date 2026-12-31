@@ -8,20 +8,14 @@ import {
   skillEntryId,
   type CatalogSkillRef,
   CatalogSkillFrontmatterSchema,
-  CatalogSkillShareStateSchema,
   type CatalogSkillCloudShare,
   type CatalogSkillRow,
-  type CatalogSkillShareState,
 } from '@canopy/protocol/canopy-core';
 import { normalizeInstalledAt } from '@canopy/protocol/installed-items';
-import {
-  parseShareRemoteMetadata,
-  type ShareRemoteMetadata,
-} from '@canopy/protocol/sharing';
+import { parseShareRemoteMetadata } from '@canopy/protocol/sharing';
 import {
   BUILT_IN_SKILL_SOURCE_ID,
   CUSTOM_SKILL_SOURCE_ID,
-  isInstalledSkillSourceId,
 } from '@canopy/protocol/skills';
 import {
   ContainedPathRefusedError,
@@ -36,9 +30,25 @@ import {
   type SkillLockRow,
 } from './skill-lock-read';
 
+/*
+ * CAN-4483: the daemon's read-only `core.catalog.skill.list`, over the skill
+ * stores Electron main writes under `<data>/skills` (source folders named
+ * as main names them on each OS) and the bundled skills `build:core-daemon`
+ * stages beside the daemon. It answers what Electron main's list
+ * answers while the workspace-context gate is off, or refuses so main reads
+ * in process. It never writes: no lock migration, no custom-save recovery,
+ * no damaged copy set aside. Every file opens through path-safety, without
+ * following a link; a link, a file over its bound, a lock that is not version
+ * 2 or a row main's list would fail on is a refusal, never a guess. Built-in
+ * and custom rows carry an empty `source`: their label is the build brand's,
+ * which only Electron main holds, and main's route fills it.
+ */
+
+/** Electron main's fixed text for this refusal (CATALOG_SKILL_REFUSAL_ERRORS). */
 export const SKILL_STORE_UNAVAILABLE_MESSAGE =
   'Skills cannot be read right now.';
 
+/** Why the daemon refused; logged by Electron main with its fallback, never a path. */
 export type SkillStoreRefusalReason =
   | 'bundled_dir_unknown'
   | 'lock_not_current'
@@ -58,24 +68,14 @@ export class SkillStoreReadRefusedError extends Error {
   }
 }
 
-export type SkillContextReadReason =
-  | 'context_not_ready'
-  | 'context_not_current'
-  | 'context_changed'
-  | 'owner_unreadable'
-  | 'share_state_unreadable';
-
-export class SkillContextReadError extends Error {
-  constructor(readonly reason: SkillContextReadReason) {
-    super(`Skill context refused: ${reason}`);
-    this.name = 'SkillContextReadError';
-  }
-}
-
+/** The bounds Electron main's skill file reads use (skill-service.ts). */
 export const SKILL_STORE_MAX_FILE_BYTES = 512 * 1024;
 export const SKILL_STORE_MAX_ENTRIES_VISITED = 2_000;
+/** Electron main's installed-folder fingerprint bound. */
 export const SKILL_STORE_MAX_FINGERPRINT_ENTRIES = 2 * 1024;
+/** The JSON stores beside the skills: under the daemon's 8 MiB frame. */
 export const SKILL_STORE_MAX_STORE_BYTES = 8 * 1024 * 1024;
+/** The wire's row bound; main slices to it too. */
 const MAX_ROWS = 10_000;
 
 const SKILLS_DIR = 'skills';
@@ -85,15 +85,22 @@ const SHARE_LINKS_FILE = '.share-links.json';
 const CONSENTS_FILE = '.cloud-copy-consents.json';
 const CONSENTS_FILE_VERSION = 1;
 const SKILL_FILE = 'SKILL.md';
+/** A custom save's leftovers Electron main recovers when it lists them. */
 const CUSTOM_RECOVERY_PREFIXES: readonly string[] = [
   '.canopy-skill-swap-',
   '.canopy-skill-stage-',
   '.canopy-skill-trash-',
 ];
+/** Electron main's built-in source ids that need no brand to recognise. */
 const BUILT_IN_SOURCE_IDS: readonly string[] = [
   BUILT_IN_SKILL_SOURCE_ID,
   'builtin',
   'builtin/app',
+];
+const INSTALLED_SOURCE_PREFIXES: readonly string[] = [
+  'github:',
+  'url:',
+  'local:',
 ];
 const INSTALLED_CLOUD_COPY_SOURCE_TYPES: readonly string[] = [
   'github',
@@ -104,19 +111,11 @@ const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---/;
 const SKILL_CONTENT_HASH = /^[a-f0-9]{64}$/;
 
 export interface SkillStoreListOptions {
+  /** The daemon's canonical data root. */
   readonly dataRoot: string;
+  /** The bundled skills staged beside the daemon, if it has them. */
   readonly bundledSkillsDir?: string;
   readonly platform: NodeJS.Platform;
-}
-
-export type SkillInstallShare = NonNullable<CatalogSkillShareState['install']>;
-
-export interface SkillStoreRowAccess {
-  readonly filter: (localIds: readonly string[]) => Promise<readonly boolean[]>;
-  readonly installShares: (
-    localIds: readonly string[],
-  ) => Promise<ReadonlyMap<string, SkillInstallShare>>;
-  readonly includeShareState: boolean;
 }
 
 interface StoreRow {
@@ -131,9 +130,8 @@ interface StoreRow {
 }
 
 interface Remote {
-  readonly role: CatalogSkillCloudShare['role'];
   readonly remoteId: string;
-  readonly contentHash?: string;
+  readonly contentHash: string;
 }
 
 interface Consent {
@@ -158,6 +156,7 @@ function hasCode(error: unknown, ...codes: string[]): boolean {
   );
 }
 
+/** A path-safety refusal or an over-bound file refuses; anything else is the caller's. */
 function rethrowRefusal(error: unknown): void {
   if (error instanceof SkillStoreReadRefusedError) throw error;
   if (error instanceof ContainedPathRefusedError) refuse('contained_path');
@@ -165,6 +164,7 @@ function rethrowRefusal(error: unknown): void {
 
 const clip = (value: string, max: number): string => value.slice(0, max);
 
+/** `skill-service.ts` isSafeSegment, for POSIX hosts. */
 function isSafeSegment(value: string): boolean {
   return (
     !!value &&
@@ -177,6 +177,7 @@ function isSafeSegment(value: string): boolean {
   );
 }
 
+/** Main recognises brand-named built-in ids this host can't; those refuse. */
 function builtinKind(sourceId: string): 'builtin' | 'not' | 'unknown' {
   if (BUILT_IN_SOURCE_IDS.includes(sourceId)) return 'builtin';
   return sourceId.startsWith('builtin:') || sourceId.startsWith('builtin/')
@@ -184,6 +185,11 @@ function builtinKind(sourceId: string): 'builtin' | 'not' | 'unknown' {
     : 'not';
 }
 
+/**
+ * A file's bytes through path-safety, bounded; null when it is absent. A
+ * path-safety refusal is thrown as it is, for the caller to judge as main's
+ * read of the same file would.
+ */
 async function readContained(
   root: string,
   file: string,
@@ -204,6 +210,7 @@ async function readContained(
   }
 }
 
+/** A store file main reads whole; any read failure but absence refuses. */
 async function readStore(root: string, name: string): Promise<Buffer | null> {
   try {
     return await readContained(
@@ -217,6 +224,7 @@ async function readStore(root: string, name: string): Promise<Buffer | null> {
   }
 }
 
+/** `frontmatter.ts` parseFrontmatter(...)?.description || '', or a refusal main's clip would hit. */
 function descriptionOf(content: string | null): string {
   if (!content) return '';
   const match = content.match(FRONTMATTER_RE);
@@ -238,6 +246,10 @@ function descriptionOf(content: string | null): string {
     : refuse('row_unreadable');
 }
 
+/**
+ * `safeReadText` of a SKILL.md: null when it can't be read. A link anywhere
+ * below `root`, or a file over the bound, refuses.
+ */
 async function readSkillText(
   root: string,
   file: string,
@@ -247,16 +259,19 @@ async function readSkillText(
     return bytes === null ? null : bytes.toString('utf8');
   } catch (error) {
     if (error instanceof SkillStoreReadRefusedError) throw error;
+    // Main reads a folder named SKILL.md as no text.
     if (
       error instanceof ContainedPathRefusedError &&
       error.reason === 'not-a-file'
     )
       return null;
+    // Main follows a link; the daemon refuses and main reads in process.
     rethrowRefusal(error);
     return null;
   }
 }
 
+/** The entry under `root` without following a link; null when absent. */
 async function containedEntry(
   root: string,
   candidate: string,
@@ -271,6 +286,7 @@ async function containedEntry(
   }
 }
 
+/** A directory's entries, bounded as main's listing is. */
 async function listDirectory(directory: string): Promise<Dirent[]> {
   const entries = await readdir(directory, { withFileTypes: true });
   if (entries.length > SKILL_STORE_MAX_ENTRIES_VISITED) refuse('too_large');
@@ -292,11 +308,11 @@ function parseUpdateStatus(bytes: Buffer | null): Record<string, boolean> {
   return status;
 }
 
-function parseShareLinks(
-  bytes: Buffer | null,
-): Map<string, ShareRemoteMetadata> {
-  const links = new Map<string, ShareRemoteMetadata>();
+/** The share links' remote ids and hashes; a damaged store reads as none, as in main. */
+function parseShareLinks(bytes: Buffer | null): Map<string, Remote> {
+  const links = new Map<string, Remote>();
   if (bytes === null) return links;
+  // Main reads bytes that are not UTF-8 as damaged, so as no links.
   if (!isUtf8(bytes)) return links;
   let parsed: unknown;
   try {
@@ -305,11 +321,14 @@ function parseShareLinks(
     return links;
   }
   if (!isRecord(parsed)) return links;
-  const read = new Map<string, ShareRemoteMetadata>();
+  const read = new Map<string, Remote>();
   for (const [localId, value] of Object.entries(parsed)) {
     const remote = parseShareRemoteMetadata(value);
     if (!remote) return links;
-    read.set(localId, remote);
+    read.set(localId, {
+      remoteId: remote.remoteId,
+      contentHash: remote.contentHash,
+    });
   }
   return read;
 }
@@ -317,6 +336,10 @@ function parseShareLinks(
 const isStringArray = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((item) => typeof item === 'string');
 
+/**
+ * The consents' remote ids and folder fingerprints, for the consents main's
+ * store parses; a damaged, newer or unreadable file reads as none, as in main.
+ */
 function parseConsents(bytes: Buffer | null): Map<string, Consent> {
   const consents = new Map<string, Consent>();
   if (bytes === null) return consents;
@@ -363,6 +386,7 @@ function parseConsents(bytes: Buffer | null): Map<string, Consent> {
   return consents;
 }
 
+/** One list's reads of the skills root and the bundled skills. */
 class SkillStoreRead {
   private consents: Map<string, Consent> | undefined;
 
@@ -373,6 +397,7 @@ class SkillStoreRead {
     readonly platform: NodeJS.Platform,
   ) {}
 
+  /** Main's folder for a source: the id itself, escaped on Windows (`skills/paths.ts`). */
   sourceDir(sourceId: string): string {
     return path.join(
       this.skillsRoot,
@@ -380,6 +405,7 @@ class SkillStoreRead {
     );
   }
 
+  /** `skill-service.ts` getSkillDir. */
   skillDir(sourceId: string, skillName: string): string {
     return path.join(this.sourceDir(sourceId), skillName);
   }
@@ -397,6 +423,7 @@ class SkillStoreRead {
     return this.consents.get(localId) ?? null;
   }
 
+  /** `skill-service.ts` parseRawSkillIdentity, for `<sourceId>/<name>` ids. */
   private rawIdentity(sourceId: string, skillName: string): boolean {
     if (!isSafeSegment(sourceId) || !isSafeSegment(skillName)) return false;
     const kind = builtinKind(sourceId);
@@ -406,6 +433,7 @@ class SkillStoreRead {
     return entry?.sourceType === 'local' && entry.entrySourceId === sourceId;
   }
 
+  /** `skill-service.ts` installedCloudCopyIdentity. */
   private installedIdentity(sourceId: string, skillName: string): boolean {
     if (!isSafeSegment(sourceId) || !isSafeSegment(skillName)) return false;
     const kind = builtinKind(sourceId);
@@ -419,6 +447,11 @@ class SkillStoreRead {
     );
   }
 
+  /**
+   * `skill-service.ts` resolveCanonicalSkillDirForRead: the skill's folder,
+   * every component below its root a real directory entry, or null where
+   * main's read throws.
+   */
   private async skillFolder(
     sourceId: string,
     skillName: string,
@@ -437,6 +470,10 @@ class SkillStoreRead {
     }
   }
 
+  /**
+   * The SKILL.md text main's raw read hashes, or null where that read throws.
+   * A SKILL.md over the bound refuses, since main would hash it.
+   */
   private async skillFileText(
     sourceId: string,
     skillName: string,
@@ -456,6 +493,11 @@ class SkillStoreRead {
     }
   }
 
+  /**
+   * `skill-service.ts` fingerprintInstalledSkillForCloudCopy: every path,
+   * each file's SHA-256 and each link's target, without following links.
+   * Null where main's throws; a file over the bound refuses.
+   */
   private async fingerprint(
     sourceId: string,
     skillName: string,
@@ -503,6 +545,7 @@ class SkillStoreRead {
     return fingerprint.digest('hex');
   }
 
+  /** core-skill-catalog-host.ts cloudShareOf, for an author's share link. */
   async cloudShare(
     row: StoreRow,
     remote: Remote | undefined,
@@ -514,7 +557,7 @@ class SkillStoreRead {
     )
       return undefined;
     const installedCopy =
-      row.origin === 'installed' && isInstalledSkillSourceId(row.sourceId);
+      row.origin === 'installed' && isInstalledSourceId(row.sourceId);
     const identified = installedCopy
       ? this.installedIdentity(row.sourceId, row.name)
       : this.rawIdentity(row.sourceId, row.name);
@@ -537,16 +580,24 @@ class SkillStoreRead {
       if (!unchanged) localContentHash = null;
     }
     return {
-      role: remote.role,
+      role: 'author',
       remoteId: remote.remoteId,
-      linkedContentHash:
-        remote.contentHash !== undefined &&
-        SKILL_CONTENT_HASH.test(remote.contentHash)
-          ? remote.contentHash
-          : null,
+      linkedContentHash: SKILL_CONTENT_HASH.test(remote.contentHash)
+        ? remote.contentHash
+        : null,
       localContentHash,
     };
   }
+}
+
+/** `installed-skill-cloud-copy.ts` isInstalledSkillSourceId. */
+function isInstalledSourceId(sourceId: string): boolean {
+  return (
+    INSTALLED_SOURCE_PREFIXES.some((prefix) => sourceId.startsWith(prefix)) &&
+    !sourceId.includes('/') &&
+    builtinKind(sourceId) === 'not' &&
+    sourceId !== CUSTOM_SKILL_SOURCE_ID
+  );
 }
 
 async function lockRowsOf(
@@ -622,6 +673,7 @@ async function customRows(
   if (found === null) return [];
   if (!found.isDirectory()) refuse('row_unreadable');
   const entries = await listDirectory(customDir);
+  // Main queues a recovery when it lists these; the daemon never repairs.
   if (
     entries.some((entry) =>
       CUSTOM_RECOVERY_PREFIXES.some((prefix) => entry.name.startsWith(prefix)),
@@ -658,21 +710,13 @@ async function customRows(
   return listed;
 }
 
-function shareStateOf(
-  author: ShareRemoteMetadata | undefined,
-  install: SkillInstallShare | undefined,
-): CatalogSkillShareState | undefined {
-  if (author === undefined && install === undefined) return undefined;
-  const state = CatalogSkillShareStateSchema.safeParse({
-    ...(author && { author }),
-    ...(install && { install }),
-  });
-  return state.success ? state.data : refuse('row_unreadable');
-}
-
+/**
+ * The rows Electron main's `core.catalog.skill.list` answers while the
+ * workspace-context gate is off, built-in and custom labels left empty, or a
+ * SkillStoreReadRefusedError.
+ */
 export async function listSkillStoreRows(
   options: SkillStoreListOptions,
-  access?: SkillStoreRowAccess,
 ): Promise<CatalogSkillRow[]> {
   const bundled = options.bundledSkillsDir;
   if (bundled === undefined || !path.isAbsolute(bundled))
@@ -704,46 +748,19 @@ export async function listSkillStoreRows(
       lockRows,
       options.platform,
     );
-    const stored = [
+    const rows = [
       ...(await lockRowsOf(read, lock.rows, updateStatus, skillsRoot)),
       ...(await builtinRows(read, bundledRoot)),
       ...(await customRows(read, skillsRoot)),
     ];
-    stored.sort((a, b) => a.name.localeCompare(b.name));
-    const allowed = await access?.filter(
-      stored.map((row) => `${row.sourceId}/${row.name}`),
-    );
-    const rows = allowed
-      ? stored.filter((_row, index) => allowed[index] === true)
-      : stored;
-    const installShares = await access?.installShares(
-      rows.map((row) => `${row.sourceId}/${row.name}`),
-    );
+    rows.sort((a, b) => a.name.localeCompare(b.name));
     const answered: CatalogSkillRow[] = [];
     for (const row of rows.slice(0, MAX_ROWS)) {
       const key = `${row.sourceId}/${row.name}`;
       const entry =
         row.origin === 'installed' ? lock.entries.get(key) : undefined;
       const hash = skillLockEntryString(entry, 'skillFolderHash');
-      const author = links.get(key);
-      const install = installShares?.get(key);
-      const cloudShare = await read.cloudShare(
-        row,
-        author
-          ? {
-              role: 'author',
-              remoteId: author.remoteId,
-              contentHash: author.contentHash,
-            }
-          : install && {
-              role: 'recipient',
-              remoteId: install.remoteId,
-              ...(install.contentHash && { contentHash: install.contentHash }),
-            },
-      );
-      const shareState = access?.includeShareState
-        ? shareStateOf(author, install)
-        : undefined;
+      const cloudShare = await read.cloudShare(row, links.get(key));
       answered.push({
         entryId: skillEntryId({ sourceId: row.sourceId, skillName: row.name }),
         sourceId: row.sourceId,
@@ -766,16 +783,12 @@ export async function listSkillStoreRows(
                 ),
               },
         ...(cloudShare === undefined ? {} : { cloudShare }),
-        ...(shareState === undefined ? {} : { shareState }),
       });
     }
     return answered;
   } catch (error) {
-    if (
-      error instanceof SkillStoreReadRefusedError ||
-      error instanceof SkillContextReadError
-    )
-      throw error;
+    if (error instanceof SkillStoreReadRefusedError) throw error;
+    // Never an fs message or a path: a refusal main reads in process on.
     return refuse('read_failed');
   }
 }
@@ -873,10 +886,11 @@ async function location(
   };
 }
 
-export async function listedFilesOf(
-  root: string,
-  dir: string,
-): Promise<{ files: string[]; truncated: boolean }> {
+export async function listSkillFiles(
+  options: SkillStoreListOptions,
+  skill: CatalogSkillRef,
+): Promise<{ entryId: string; files: string[]; truncated: boolean }> {
+  const { root, dir } = await location(options, skill);
   const pending = [''];
   const files: string[] = [];
   let visited = 0;
@@ -894,18 +908,15 @@ export async function listedFilesOf(
           truncated = true;
           break outer;
         }
-        if (entry.name === '.DS_Store' && entry.isFile()) continue;
+        if (entry.name.startsWith('.')) continue;
         const relative = base ? base + '/' + entry.name : entry.name;
-        if (entry.name.startsWith('.')) truncated = true;
-        else if (entry.isDirectory()) pending.push(relative);
-        else if (!entry.isFile()) truncated = true;
-        else if (relative !== SKILL_FILE) {
+        if (entry.isDirectory()) pending.push(relative);
+        else if (entry.isFile() && relative !== SKILL_FILE) {
+          files.push(relative);
           if (files.length === 500) {
-            truncated = true;
+            truncated = pending.length > 0 || (await directory.read()) !== null;
             break outer;
           }
-          truncated ||= relative.toLowerCase() === 'skill.md';
-          files.push(relative);
         }
       }
     } finally {
@@ -913,15 +924,6 @@ export async function listedFilesOf(
     }
   }
   files.sort((a, b) => a.localeCompare(b));
-  return { files, truncated };
-}
-
-export async function listSkillFiles(
-  options: SkillStoreListOptions,
-  skill: CatalogSkillRef,
-): Promise<{ entryId: string; files: string[]; truncated: boolean }> {
-  const { root, dir } = await location(options, skill);
-  const { files, truncated } = await listedFilesOf(root, dir);
   if ((await containedEntry(root, path.join(dir, SKILL_FILE)))?.isFile())
     files.unshift(SKILL_FILE);
   return { entryId: skillEntryId(skill), files, truncated };
@@ -993,6 +995,8 @@ export async function readSkillRow(
   if (binary) return refuse('row_unreadable');
   const parsed = skillFrontmatter(content);
 
+  // IPC retains Date, binary and other non-JSON YAML values. Decline
+  // whenever the wire representation would change them.
   const frontmatter = CatalogSkillFrontmatterSchema.parse(parsed);
   const match = content.match(FRONTMATTER_RE);
   return {

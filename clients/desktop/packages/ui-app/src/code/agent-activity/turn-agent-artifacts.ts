@@ -18,12 +18,26 @@ function readToolUseId(data: Record<string, unknown>): string | undefined {
       : undefined;
 }
 
+/**
+ * Validated receipts carried by one successful tool result. Errors carry no
+ * receipts, and anything that fails validation is dropped.
+ */
 function readResultReceipts(result: unknown): AgentArtifactReceiptV1[] {
   if (!isRecord(result) || result.isError === true) return [];
   if (result.agentArtifacts === undefined) return [];
   return serializeAgentArtifactReceipts(result.agentArtifacts);
 }
 
+/**
+ * The capability receipts one turn produced, in transcript order. Reads only
+ * the structured `agentArtifacts` metadata on folded `tool_use.data.result`
+ * and standalone `tool_result.data` parts (never the truncated text output),
+ * counts each tool call once when both representations are present,
+ * collapses repeat mentions of one item to its latest receipt (a Found never
+ * replaces a Recommended), and keeps one receipt per item (run > created/updated > recommended > found), as the
+ * desktop projection does. Pipeline runs are kept for the shared run card;
+ * GitHub workflow runs stay with their desktop row.
+ */
 export function collectTurnAgentArtifacts(
   messages: readonly RemoteControlChatMessage[],
 ): readonly AgentArtifactReceiptV1[] {

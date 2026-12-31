@@ -91,6 +91,7 @@ import {
 } from './McpServerManagement';
 import { Surface } from '@canopy/ui-shared/components';
 
+/** The health a plugin's MCP server row shows, read from the host's device index. */
 export type PluginDetailMcpHealthTarget = Pick<
   McpServerHealthSectionProps,
   | 'targetKey'
@@ -102,12 +103,15 @@ export type PluginDetailMcpHealthTarget = Pick<
   | 'onTested'
 >;
 
+/** A bundled server's Connect, or why this host cannot offer it. */
 export interface PluginDetailMcpConnection {
   readonly label: string;
   readonly kind: 'connect' | 'reconnect';
   readonly action: HostAction<() => void>;
   readonly phase?: McpConnectActionPhase;
+  /** Another server on this page is connecting. */
   readonly disabled?: boolean;
+  /** The sign-in page while one waits in the browser. */
   readonly authorizationUrl?: string;
   readonly onCancel?: () => void;
   readonly error?: string | null;
@@ -123,11 +127,14 @@ export type PluginDetailMcpServerHealth =
   | {
       readonly kind: 'unavailable';
       readonly reason: string;
+      /** Signed in: shows the reason with the green connected dot. */
       readonly connected?: boolean;
       readonly connection?: PluginDetailMcpConnection;
     };
 
+/** Host port for the plugin detail's MCP servers rows (CAN-4842). */
 export interface PluginDetailMcpHealth {
+  /** `undefined` = this device has no configuration for the server. */
   readonly resolve: (
     server: PluginMcpServerInfo,
   ) => PluginDetailMcpServerHealth | undefined;
@@ -144,6 +151,7 @@ export interface PluginDetailHostPlugin extends PluginDetailContentPlugin {
     codex?: BuiltInProviderInstallStatus;
     checkedAt: string;
   };
+  /** One Add's record (CAN-6816), with the companion copies it installed. */
   harnessInstalls?: Pick<ItemHarnessInstalls, 'companions'>;
 }
 
@@ -165,53 +173,125 @@ export interface PluginDetailRelatedItem {
 
 export interface PluginDetailHostProps {
   plugin: PluginDetailHostPlugin;
+  /** Omit where Back would only repeat the breadcrumb's parent. */
   onBack?: () => void;
   loadDetail: () => Promise<PluginDetailHostPlugin>;
   readComponent: PluginDetailReadComponent;
+  /** Omitted by read-only hosts, which must not show install controls. */
   onInstall?: (
     request: PluginDetailInstallRequest,
   ) => Promise<PluginDetailInstallResult | PluginDetailHostPlugin>;
   onPluginUpdated?: (plugin: PluginDetailHostPlugin) => void;
+  /**
+   * Share, rendered once in the detail's action bar at the top right of the
+   * chrome row, immediately before the primary action, on the overview and
+   * on member views alike. Omitted on hosts that cannot share.
+   */
   shareAction?: MarketplaceShareAction;
+  /** Host secondary actions, placed before the built-in ones and Share. */
   headerActions?: ReactNode;
+  /**
+   * The host's primary, such as the shared Try it CTA, shown while the detail
+   * has no Install action of its own, so the bar keeps exactly one primary.
+   * A host whose `installContent` declares its own primary passes this only
+   * once that content has none.
+   */
   idlePrimaryAction?: ReactNode;
+  /** Replaces the header primary while reusing this host's installation flow. */
   renderPrimaryAction?: (action: {
     onInstall: () => void;
     busy: boolean;
   }) => ReactNode;
+  /** Shows the catalog instead of full detail while keeping its provider Add live. */
   renderProviderCatalog?: (action: {
     onInstall: () => void;
     busy: boolean;
+    /**
+     * A failed Add's error, to show under Works with: the summary has no
+     * harness row to take it, and it outlives the page the Add opened.
+     */
     error?: ReactNode;
   }) => JSX.Element;
+  /**
+   * Codex installs this listing itself (an official Codex plugin), so Add
+   * runs the provider install for Codex, its refusals show as sent, and no
+   * Works with row offers the provider install. `takeStart` answers true once,
+   * when the page should start the Add itself; the host keeps that answer,
+   * because this component unmounts while the plugin's row is missing.
+   */
   codexNativeAdd?: { readonly takeStart: () => boolean };
   headerIcon?: ReactNode;
+  /** Page hosts own an h1; nested desktop panels retain the default h2. */
   titleAs?: 'h1' | 'h2';
   mcpTarget?: PluginMcpNavigationTarget;
   authorDisplay?: string | null;
+  /** A notice right under the metadata, such as an available update. */
   updateNotice?: ReactNode;
+  /**
+   * New Customize: the tile's line 2 under the title (`customizePublisherText`
+   * of the entry the page opened from).
+   */
   publisher?: ReactNode;
+  /** New Customize: an available update, shown as the Version row. */
   versionUpdate?: DetailVersionUpdate;
+  /** New Customize: an Add or harness install failure, under Works with. */
   worksWithNotice?: ReactNode;
+  /**
+   * The Status row, under the metadata. Its `DetailPageActions` join this
+   * detail's action bar, so an Uninstall ⋯ stays in the header.
+   */
   statusContent?: ReactNode;
+  /** Where the plugin runs, one row per harness, after the Status row. */
   harnessRows?: readonly PluginHarnessConnectionRow[];
+  /**
+   * The rating sessions load the plugin by (`pluginHarnessCompatibility`),
+   * for Works with's support labels: never the catalog's own, which can call
+   * a harness native that loads a converted copy.
+   */
   harnessCompatibility?: HarnessCompatibility;
+  /** The "Shared by you" section, after the install area. */
   sharedContent?: ReactNode;
+  /**
+   * Health and Test connection for each bundled MCP server row. Omitted by
+   * hosts with no device to ask, whose rows read "Not configured yet".
+   */
   mcpServerHealth?: PluginDetailMcpHealth;
+  /**
+   * Host transport's install panel, replacing the built-in one. It declares
+   * its page-level buttons with `DetailPageActions`, so they join the
+   * standard action bar in this detail's chrome.
+   */
   installContent?: ReactNode;
   onToggleCodexCompat?: (disabled: boolean) => Promise<PluginDetailHostPlugin>;
   onOpenRelated?: (id: string) => void;
+  /** The same app from other catalogs, linked under the metadata. */
   alternatives?: readonly UnifiedEntryAlternative[];
+  /** Opens the catalog this plugin came from. */
   onOpenSource?: () => void;
+  /** That catalog's own name, as its page shows it. */
   sourceName?: string;
+  /** Opens a linked entry; alternatives render disabled without it. */
   onOpenEntryId?: (entryId: string) => void;
+  /**
+   * New Customize: installs the native copies an installed plugin is
+   * missing for harnesses a copy would serve. Omit where the host can't, and
+   * those rows only say what Add brings. Called with the harnesses whose rows
+   * offered that Add.
+   */
   onAddHarnessCopies?: (
     promised: readonly HarnessCompatibilityHarness[],
   ) => void;
+  /**
+   * The harnesses the host knows are not set up (CAN-9849): their Works with
+   * rows say why instead of promising a copy an Add can't install. Omit
+   * where the host can't tell.
+   */
   harnessesNotSetUp?: readonly HarnessCompatibilityHarness[];
+  /** Installed MCP rows hidden behind this plugin; each opens its settings. */
   bundledServerRows?: readonly UnifiedEntryBundledServerRow[];
   relatedItems?: readonly PluginDetailRelatedItem[];
   relatedContent?: ReactNode;
+  /** Host-owned control rendered before the Mods table, when supported. */
   modsControl?: ReactNode;
   loading?: boolean;
   error?: string;
@@ -223,6 +303,7 @@ export interface PluginDetailHostProps {
   compatibilityError?: string;
 }
 
+/** The plugin's source link; nothing when the source names no URL. */
 function ExternalSourceLink({
   source,
 }: {
@@ -312,13 +393,17 @@ function providerRow(
 
 interface BuiltInInstall {
   visibleRows: ProviderRow[];
+  /** Available providers that do not have the plugin yet. */
   installable: PluginProvider[];
   installing: PluginProvider[] | null;
   message: {
     tone: 'success' | 'error';
     text: string;
+    /** Main already recorded this failure, so the banner records nothing. */
     recorded?: true;
+    /** The one harness provider a failure belongs to. */
     provider?: PluginProvider;
+    /** The Works with row that started it (Cursor installs via Claude). */
     harness?: string;
   } | null;
   install: (providers: PluginProvider[], harness?: string) => Promise<void>;
@@ -401,10 +486,12 @@ function useBuiltInInstall(
         });
       }
     } catch (error) {
+      // Main recorded it; the banner records nothing but links it to this session.
       linkRecordedError(error, 'built-in-install-message');
       setMessage({
         tone: 'error',
         ...(recordedErrorOf(error) ? { recorded: true as const } : {}),
+        // Codex may have added it all the same, so the host's text stands alone.
         text: codexNative
           ? errorMessage(error)
           : `Could not install plugin: ${errorMessage(error)}`,
@@ -519,8 +606,12 @@ export function PluginDetailHost({
     if (codexNativeAdd?.takeStart()) installToProviders();
   });
   const actionSlots = useDetailActionSlots();
+  // Rows bodies offer to the ⋯ menu (the web install panel's Reinstall).
   const contributedMore = useDetailMoreItemContributions();
 
+  // Host-local action state is scoped to one plugin; a failed toggle or
+  // install message from a previous plugin must not survive an identity
+  // change in a reused host instance.
   useEffect(() => {
     setInstalling(false);
     setInstallError('');
@@ -574,6 +665,7 @@ export function PluginDetailHost({
       );
       onPluginUpdated?.(installedPlugin(result));
     } catch (installFailure) {
+      // Main recorded it; the banner records nothing but links it to this session.
       linkRecordedError(installFailure, 'plugin-detail-host-install');
       setInstallError(errorMessage(installFailure));
     } finally {
@@ -585,7 +677,13 @@ export function PluginDetailHost({
     plugin.providerSupport.claude === 'native' ? 'Claude' : undefined,
     plugin.providerSupport.codex === 'native' ? 'Codex' : undefined,
   ].filter((provider): provider is string => provider !== undefined);
+  // A copy built for a harness this one can't run on sits on that harness's
+  // Not supported row. Other copies keep the Other versions row.
   const usedAlternatives = new Set<string>();
+  // Customize (Sergii's QA): the table reads the same harness rows a
+  // tile's chips do; a harness another copy serves names that copy. A host
+  // that sends no per-copy rows (an older paired desktop) keeps the earlier
+  // table, with its links to the other copies.
   const copiesHaveRows =
     (alternatives ?? []).length === 0 ||
     (alternatives ?? []).some((copy) => copy.harnessRows !== undefined);
@@ -609,6 +707,7 @@ export function PluginDetailHost({
           ...(onOpenSource ? { onOpen: onOpenSource } : {}),
         },
         compatibility: harnessCompatibility,
+        // Codex is the harness that runs them, so its own version says.
         appConnectors: scannedAppConnectors(
           plugin.facets?.codex?.details ?? plugin.details,
         ),
@@ -638,6 +737,7 @@ export function PluginDetailHost({
       };
     });
   const linkedHarnessRows = linkedRows?.map((row) =>
+    // Another copy serves this harness; its row already names that copy.
     'support' in row && row.support === 'copy'
       ? row
       : { ...row, ...ownHarnessSource(row, worksWithSource) },
@@ -716,6 +816,10 @@ export function PluginDetailHost({
         dataTestId="plugin-detail-codex-compat-disable-toggle"
       />
     ) : undefined;
+  // The one place a Codex compatibility failure becomes text (CAN-9842). The
+  // main process's message can be an internal diagnostic ("Refusing … symlinked
+  // source path"), so it is never shown: the row and the footer show fixed copy.
+  // The row stands beside the Codex name; the footer banner names Codex.
   const codexCompatFailure = compatError
     ? 'Couldn’t change Codex compatibility mode'
     : compatibilityError
@@ -725,6 +829,8 @@ export function PluginDetailHost({
     !compatError && compatibilityError
       ? 'Couldn’t install for Codex'
       : codexCompatFailure;
+  // The toggle and its failure sit on the Codex row of Works with; the
+  // footer keeps them only when the table has no Codex row.
   const codexRowTakesCompat =
     linkedHarnessRows?.some((row) => row.id === 'codex') ?? false;
   const metadataFooter = codexRowTakesCompat ? undefined : (
@@ -756,6 +862,8 @@ export function PluginDetailHost({
     </>
   );
 
+  // The standard action bar: [secondary…] [Share] [Primary], at the top
+  // right of the chrome row on the overview and member views alike.
   const canInstall = onInstall !== undefined;
   const showInstallPrompt = canInstall && needsInstall;
   const builtInPanel =
@@ -805,6 +913,10 @@ export function PluginDetailHost({
         busy: installing || builtIn.installing !== null,
       })
     : (installAction ?? idlePrimaryAction);
+  // Update is a rarer action, so it sits in the ⋯ More menu: the bar keeps at
+  // most three visible actions, [⋯ More] [Share] [Primary] (CAN-4686). The
+  // Status row's ⋯ (Uninstall) takes it when present; otherwise the host
+  // draws its own ⋯ for it.
   const moreItems: readonly DetailMoreMenuItem[] = [
     ...(canInstall && !installContent && plugin.externalSource && !needsInstall
       ? [
@@ -879,6 +991,10 @@ export function PluginDetailHost({
       </section>
     ) : undefined);
 
+  // A Codex row never reads Installed while preparing its compatible copy
+  // failed (CAN-9842). A row another copy serves, or one already not
+  // installed or unsupported, keeps its own status, and a recorded failure's
+  // "Couldn't install" isn't repeated.
   const withCodexCompat = <Row extends PluginHarnessConnectionRow>(
     plain: Row,
   ): Row & { readonly control?: ReactNode; readonly error?: string } => {
@@ -888,6 +1004,9 @@ export function PluginDetailHost({
       prepareFailed && plain.installation === 'Installed'
         ? { installation: 'Not installed' as const }
         : {};
+    // A toggle failure always shows; a prepare failure only on a row it
+    // leaves not installed (never beside Not supported) and that doesn't
+    // already say "Couldn't install".
     const showsPrepareFailure =
       prepareFailed &&
       (plain.installation === 'Installed' ||
@@ -901,15 +1020,22 @@ export function PluginDetailHost({
         compatError || showsPrepareFailure ? codexCompatFailure : undefined,
     };
   };
+  // The Works with table is where a provider install starts, so the built-in
+  // install lives on its row rather than in a second table.
   const readRows = linkedHarnessRows?.map((plain) =>
     plain.id === 'codex' ? withCodexCompat(plain) : plain,
   );
   const anyHarnessInstalled =
     readRows?.some((row) => row.installation === 'Installed') ?? false;
   const harnessRowsWithActions = readRows?.map((row) => {
+    // A host that owns installation (the Portal's install panel) installs
+    // there, so the rows offer no built-in install of their own.
     if (!canInstall || !builtInPanel || installContent || codexNativeAdd)
       return row;
+    // Another copy serves this harness; its own page installs it.
     if ('support' in row && row.support === 'copy') return row;
+    // Cursor and OpenCode load the Claude package when there is one, else the
+    // Codex one, so their install is that provider's install.
     const direct: PluginProvider | undefined =
       row.id === 'claude' ? 'claude' : row.id === 'codex' ? 'codex' : undefined;
     if (!direct && row.installation !== 'Not installed') return row;
@@ -922,6 +1048,9 @@ export function PluginDetailHost({
       return row;
     const label = providerLabel(provider.provider);
     const installing = builtIn.installing?.includes(provider.provider) === true;
+    // A plain Add only where the row's own app is missing a plugin another
+    // harness has. Cursor's row names the app it installs to; a row the app
+    // recorded itself, or whose converted copy failed, isn't missing it.
     const plainAdd =
       direct !== undefined &&
       !provider.installed &&
@@ -948,6 +1077,8 @@ export function PluginDetailHost({
       },
     };
   });
+  // A harness install's result sits with Works with, where it started; a
+  // failure for one harness on that harness's row.
   const rowInstallError =
     builtIn.message?.tone === 'error' && builtIn.message.provider !== undefined
       ? builtIn.message
@@ -975,9 +1106,15 @@ export function PluginDetailHost({
     );
   const updating: DetailVersionUpdate | undefined =
     installing && !showInstallPrompt ? { state: 'applying' } : undefined;
+  // Customize's fact rows, in the shared order.
   const discoveryFacts = {
     source: marketplaceFact,
     otherVersions: otherVersionsFacts,
+    // Unknown until the host says more (a changed shared source is an
+    // available update): a plugin has no check of its own. The host's
+    // version wins only when it has one, so a share without a version
+    // still shows the installed one. An installed external plugin's own
+    // Update says it is applying while its install call is pending.
     version: (
       <DetailVersionUpdateFact
         update={{
@@ -990,8 +1127,11 @@ export function PluginDetailHost({
       />
     ),
     entity: plugin.externalSource ? (
+      // Update re-fetches the repository; its failure stays on this row.
       <DetailFact label="Repository" testId="plugin-detail-repository">
         <ExternalSourceLink source={plugin.externalSource} />
+        {/* The failure text can carry Git output (local paths, the
+            account name), so it shows under replay's block. */}
         {!showInstallPrompt && !installing && installError && (
           <DetailFactError
             error="Couldn’t update"
@@ -1034,6 +1174,7 @@ export function PluginDetailHost({
         publisher={publisher}
         facts={discoveryFacts}
         worksWithNotice={
+          // Add's failure on the section it would fill.
           showInstallPrompt && !installing && installError ? (
             <>
               {shownWorksWithNotice}
@@ -1095,6 +1236,10 @@ export function PluginDetailHost({
   );
 }
 
+/**
+ * The health a loading row is measured from: a connected server with no
+ * recorded check and no configurations to test.
+ */
 const SAMPLE_MCP_HEALTH: PluginDetailMcpHealthTarget = {
   targetKey: 'plugin-detail-mcp-health-skeleton',
   accountConnectionStatus: 'CONNECTED',
@@ -1106,6 +1251,11 @@ function PluginMcpConnectionControls({
   serverName,
 }: {
   connection: PluginDetailMcpConnection;
+  /**
+   * Names the controls' hooks and labels. New Customize's Contents row
+   * passes none: the name is the plugin config's, and attributes are not
+   * private in session replay; the row already shows the name.
+   */
   serverName?: string;
 }): JSX.Element {
   const { action, authorizationUrl, onCancel, phase = 'idle' } = connection;
@@ -1168,16 +1318,23 @@ function PluginMcpConnectionControls({
   );
 }
 
+/** One MCP server row's Status cell; `undefined` reads "Not configured yet". */
 function renderMcpServerHealth(
   health: PluginDetailMcpHealth,
   server: PluginMcpServerInfo,
+  /** New Customize's Contents list: label and Connect share one line. */
   listRow: boolean,
 ): ReactNode | undefined {
   const resolved = health.resolve(server);
   if (!resolved) return undefined;
+  // In the list row the status sits at the row's end: it wraps only when a
+  // long health line or error needs the room.
   const wrapper = listRow
     ? 'flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5'
     : 'flex flex-col gap-1.5';
+  // The list row names nothing after the server: its name is the plugin
+  // config's, and labels and hooks are not private in session replay. The
+  // row it sits in shows the name.
   const name = listRow ? undefined : server.name;
   const healthLabel = name === undefined ? 'Health' : `Health for ${name}`;
   switch (resolved.kind) {

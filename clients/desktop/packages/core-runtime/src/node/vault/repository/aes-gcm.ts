@@ -9,6 +9,8 @@ import { VAULT_RECORD_FORMAT, type VaultSealedBox } from './record-format';
 
 const { cipher, keyBytes, nonceBytes, tagBytes } = VAULT_RECORD_FORMAT;
 
+// Node returns Buffers; copy into a plain array the caller owns and zero the
+// temporaries, so no secret byte outlives the result.
 function concatOwned(parts: readonly Uint8Array[]): Uint8Array {
   const out = new Uint8Array(
     parts.reduce((sum, part) => sum + part.byteLength, 0),
@@ -26,6 +28,7 @@ export function isAesKey(key: unknown): key is Uint8Array {
   return key instanceof Uint8Array && key.byteLength === keyBytes;
 }
 
+/** Random 96-bit nonce per box. Inputs are trusted; callers validate them. */
 export function sealBox(
   key: Uint8Array,
   plaintext: Uint8Array,
@@ -40,6 +43,7 @@ export function sealBox(
   return { nonce, ciphertext, tag: concatOwned([sealer.getAuthTag()]) };
 }
 
+/** A stored box is untrusted: a plain snapshot of a well-formed one, else null. */
 export function readSealedBox(box: unknown): VaultSealedBox | null {
   if (typeof box !== 'object' || box === null) return null;
   const nonce: unknown = Reflect.get(box, 'nonce');
@@ -57,9 +61,11 @@ export function readSealedBox(box: unknown): VaultSealedBox | null {
 }
 
 export type VaultBoxOpen =
+  /** A fresh copy the caller owns and zeroes after use. */
   | { readonly kind: 'opened'; readonly plaintext: Uint8Array }
   | VaultIntegrityFailure;
 
+/** The key and box are untrusted: either one failing to check out is a failure. */
 export function openBox(
   key: Uint8Array,
   stored: VaultSealedBox,

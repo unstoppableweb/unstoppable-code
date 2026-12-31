@@ -3,9 +3,14 @@ import { SettingsTextField } from '../SettingsLayout';
 
 interface CommittedNumberFieldProps {
   readonly id: string;
+  /** The saved value. `null` shows an empty field. */
   readonly value: number | null;
   readonly min: number;
   readonly max: number;
+  /**
+   * An empty field saves `null` (no limit). Without it, clearing the field
+   * puts the saved value back.
+   */
   readonly allowEmpty?: boolean;
   readonly placeholder?: string;
   readonly disabled?: boolean;
@@ -18,6 +23,13 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.trunc(value)));
 }
 
+/**
+ * A whole number in the short settings field. It saves when it loses focus
+ * or on Enter, not on every keystroke, so clearing the field to type a new
+ * number never saves the empty value on the way. Out-of-range numbers snap
+ * to the nearest allowed one; anything that is not a number goes back to
+ * the saved value, also where an empty field would mean "no limit".
+ */
 export function CommittedNumberField({
   id,
   value,
@@ -37,6 +49,10 @@ export function CommittedNumberField({
   }, [saved]);
 
   const commit = (input: HTMLInputElement): void => {
+    // A number field reports text it cannot read ("1e", "-") as an empty
+    // value with `badInput` set. That is a typo, not a cleared field: the
+    // saved value comes back, written to the element too, because the draft
+    // may already equal it and React would then leave the typed text in place.
     if (input.validity.badInput) {
       setDraft(saved);
       input.value = saved;

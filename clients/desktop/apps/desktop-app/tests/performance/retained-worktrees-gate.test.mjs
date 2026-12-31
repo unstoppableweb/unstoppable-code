@@ -44,20 +44,16 @@ import {
   readGateConfig,
   validateGateConfig,
 } from './retained-worktrees-gate.mjs';
-import {
-  needsStagedDaemon,
-  SCENARIO_NAMES,
-  STAGED_DAEMON_SCENARIO_NAMES,
-} from './profiles.mjs';
-import {
-  measureRetainedPhases,
-  retainedEventWork,
-  retainedIdleRates,
-} from './retained-worktrees.mjs';
+import { retainedEventWork, retainedIdleRates } from './retained-worktrees.mjs';
 import {
   readWorkRatchetInputs,
   workRatchetFingerprint,
 } from './work-ratchet.mjs';
+
+// CAN-6969: the retained-worktrees-idle gate. Counts come from the
+// scenario's phases through the real metric builder and are judged by the
+// real work-counter ratchet; CPU is reported, and fails only when the gate is
+// switched on and the runner calibrated as no slower than its norm.
 
 const SCENARIO = 'retained-worktrees-idle';
 const KEY = `${SCENARIO}.work.retained`;
@@ -83,6 +79,8 @@ function phases({
           : {}),
       },
     },
+    // W5 reads live in the W5 rates, as in real runs; `metadata` holds only
+    // config and recovery keys.
     stale: {
       seconds: 10,
       mainCpuPercentOfCore: idleCpu * 3,
@@ -145,6 +143,7 @@ function run(counters, { profile = 'counters', status = 'ok' } = {}) {
   };
 }
 
+/** The real registry, with ceilings for this scenario and chosen statuses. */
 function inputsFor(result, { ceilings = {}, statuses = {} } = {}) {
   const real = readWorkRatchetInputs();
   const metrics = { ...real.registry.metrics };
@@ -174,6 +173,7 @@ function inputsFor(result, { ceilings = {}, statuses = {} } = {}) {
 
 const config = () => readGateConfig();
 
+/** Step 0's stale signal counts (CAN-6970) in every phase, plus a chat phase. */
 function withStaleSignal(counters, { recoveryReads = 1 } = {}) {
   const perEvent = (builds) => ({
     snapshotBuilds: builds,
@@ -227,6 +227,7 @@ function withStaleSignal(counters, { recoveryReads = 1 } = {}) {
   };
 }
 
+/** The values of a source table's quoted keys, such as 'request.org-project'. */
 function tableValues(path, prefix) {
   const text = readFileSync(new URL(path, import.meta.url), 'utf8');
   return [
@@ -267,6 +268,7 @@ describe('retained-worktrees gate (CAN-6969)', () => {
     const silent = phases();
     delete silent.stale.events.perEvent;
     assert.equal(retainedEventWork(silent), null);
+    // Every counter it emits is registered, as advisory until PR 2.
     const { registry } = readWorkRatchetInputs();
     for (const suffix of Object.keys(retainedEventWork(phases())))
       assert.equal(registry.metrics[`${KEY}.${suffix}`]?.status, 'advisory');
@@ -370,6 +372,8 @@ describe('retained-worktrees gate (CAN-6969)', () => {
       inputs: inputsFor(counts[0]),
     });
     assert.match(short.errors.join('\n'), /2 run\(s\), expected 3/);
+    // A run whose phases saw no events emits no retained counts, wherever
+    // it falls in the order.
     const silent = phases();
     delete silent.focus.events.perEvent;
     for (const position of [0, 1, 2]) {
@@ -386,6 +390,7 @@ describe('retained-worktrees gate (CAN-6969)', () => {
         new RegExp(`counts run ${position + 1}: .* emitted no retained counts`),
       );
     }
+    // A launch that wrote no result reads as null and did not run.
     const missing = judgeGate({
       counts: [run(phases()), run(phases()), null],
       config: config(),
@@ -454,6 +459,7 @@ describe('retained-worktrees gate (CAN-6969)', () => {
     ]);
     assert.equal(crashed.passed, false);
     assert.match(crashed.errors.join('\n'), /cpu run 3: .* failed/);
+    // Runs that timed out as unresponsive, with no phase measured.
     const timedOut = judge(
       [1, 2, 3].map(() => {
         const result = run(phases(), {
@@ -507,9 +513,11 @@ describe('retained-worktrees gate (CAN-6969)', () => {
     );
     assert.equal(work['focus.perEvent.recoveryListReads'], 1);
     assert.equal(work['chat.perEvent.metadataReads'], 0);
+    // Snapshot builds are reported once, never again as a stale source.
     assert.ok(
       !Object.keys(work).some((key) => key.endsWith('.snapshot.build')),
     );
+    // Every counter registered for the stale signal is emitted, as advisory.
     const { registry } = readWorkRatchetInputs();
     const registered = Object.keys(registry.metrics)
       .filter((key) => key.startsWith(`${KEY}.`))
@@ -518,6 +526,7 @@ describe('retained-worktrees gate (CAN-6969)', () => {
       assert.ok(suffix in work, `${suffix} is registered but not emitted`);
       assert.equal(registry.metrics[`${KEY}.${suffix}`].status, 'advisory');
     }
+    // The per-source counts are reported, never judged.
     assert.equal(
       registry.metrics[
         `${KEY}.stale.perEvent.stale.request.worktree-runtime-status`
@@ -525,6 +534,7 @@ describe('retained-worktrees gate (CAN-6969)', () => {
       undefined,
     );
 
+    // A build without the stale source emits none of its counts.
     const legacy = withStaleSignal(phases());
     legacy.idle.stalePerSecond = null;
     legacy.idle.snapshotBuildsPerSecond = null;
@@ -535,6 +545,8 @@ describe('retained-worktrees gate (CAN-6969)', () => {
     assert.ok(!('idle.stale.requests' in without));
     assert.ok(!('stale.perEvent.snapshotBuilds' in without));
     assert.ok(!('stale.perEvent.stale.broadcast' in without));
+    // A run with no chat phase, such as a release-like build, drops only
+    // the chat counts.
     const noChat = withStaleSignal(phases());
     noChat.chat = null;
     const partial = retainedEventWork(noChat);
@@ -607,6 +619,8 @@ describe('retained-worktrees gate (CAN-6969)', () => {
       summary,
       /`focus\.perEvent\.recoveryListReads` \| 1\.01 \| 1 \| flagged \|/,
     );
+    // A nightly run names the flagged value and the commits it covers, and
+    // still passes.
     const nightlyCounts = [1.5, 1.5, 1.5].map((value) =>
       run(withStaleSignal(phases(), { recoveryReads: value })),
     );
@@ -621,7 +635,9 @@ describe('retained-worktrees gate (CAN-6969)', () => {
       formatGateSummary(nightly),
       /- Warning: focus\.perEvent\.recoveryListReads is 1\.5, above 1: .*CAN-6934\. Commits in this run's window: 1111111aaaa\.\.2222222bbbb\./,
     );
+    // The median decides: one run over the line is not a flag.
     assert.equal(flag(judge([1, 1, 3])).outcome, 'ok');
+    // A run without the metadata source has no count, which is not a pass.
     const legacy = [1, 2, 3].map(() => {
       const counters = withStaleSignal(phases());
       counters.focus.events.perEvent.metadata = null;
@@ -663,6 +679,7 @@ describe('retained-worktrees gate (CAN-6969)', () => {
       },
       { metric: 'idle.listCommits', outcome: 'flagged', median: 1 },
     );
+    // A build without work counters counted nothing, which is not a zero.
     const uncounted = [1, 2, 3].map(() => {
       const counters = withStaleSignal(phases());
       counters.idle.metadataPerSecond = null;
@@ -695,6 +712,8 @@ describe('retained-worktrees gate (CAN-6969)', () => {
     };
     const changes = job('changes');
     const gate = job('gate');
+    // The change check runs on every PR event, so it can say why the gate
+    // didn't run, and it alone may write checks.
     assert.match(
       changes,
       /if: \$\{\{ github\.event_name == 'pull_request' \}\}\n/,
@@ -703,6 +722,8 @@ describe('retained-worktrees gate (CAN-6969)', () => {
     assert.doesNotMatch(gate, /checks: write/);
     assert.match(changes, /conclusion=neutral/);
     assert.match(changes, /not_run='Retained worktrees gate \(not run\)'/);
+    // In either order: a not-run check is retired once the gate runs on
+    // that head, and updated rather than duplicated by a later skip.
     assert.match(
       changes,
       /if \[\[ "\$REQUESTED" == true && "\$GATE_PATHS" == true \]\]; then\n\s+for id in \$existing; do\n\s+gh api -X PATCH "repos\/\$REPO\/check-runs\/\$id" \\\n\s+-f conclusion=skipped/,
@@ -711,6 +732,8 @@ describe('retained-worktrees gate (CAN-6969)', () => {
       changes,
       /if \[\[ -n "\$existing" \]\]; then\n\s+for id in \$existing; do\n\s+gh api -X PATCH/,
     );
+    // An event running alongside a requested run, such as another label
+    // added with ci:run, writes nothing, before it could post a check.
     assert.match(
       changes,
       /HAS_CI_RUN: \$\{\{ contains\(github\.event\.pull_request\.labels\.\*\.name, 'ci:run'\) \}\}/,
@@ -723,6 +746,7 @@ describe('retained-worktrees gate (CAN-6969)', () => {
       covered < changes.indexOf('gh api -X POST "repos/$REPO/check-runs"'),
       'the covered-head exit comes before any post',
     );
+    // The gate still needs both ci:run and a changed gate path on a PR.
     assert.match(
       gate,
       /needs\.changes\.outputs\.requested == 'true' && needs\.changes\.outputs\.gate == 'true'\)\) \}\}/,
@@ -731,13 +755,10 @@ describe('retained-worktrees gate (CAN-6969)', () => {
       changes,
       /REQUESTED: \$\{\{ \(github\.event\.action == 'labeled' && github\.event\.label\.name == 'ci:run'\) \|\| \(github\.event\.action != 'labeled' && contains\(github\.event\.pull_request\.labels\.\*\.name, 'ci:run'\)\) \}\}/,
     );
+    // The nightly and dispatch runs are unchanged.
     assert.match(workflow, /schedule:\n {4}- cron: '23 3 \* \* \*'/);
     assert.match(workflow, /workflow_dispatch:/);
-    assert.match(
-      gate,
-      /pnpm run build:e2e\n(?: +#.*\n)* +CANOPY_E2E_BUILD=1 pnpm run build:core-daemon\n/,
-    );
-    assert.ok(STAGED_DAEMON_SCENARIO_NAMES.includes('retained-worktrees-idle'));
+    // A flagged nightly names its merge window without failing the run.
     assert.match(
       gate,
       /--commit-range "\$\{LAST_GREEN:0:11\}\.\.\$\{HEAD_SHA:0:11\}"/,
@@ -762,6 +783,8 @@ describe('retained-worktrees gate (CAN-6969)', () => {
     assert.match(summary, /#### idle W5 per second/);
     assert.match(summary, /Not measured in this run\./);
 
+    // The stale signal by the source that asked, per event and while idle,
+    // and the per-source counts reported outside the judged table.
     const signalled = [1, 2, 3].map(() => run(withStaleSignal(phases())));
     const detailed = formatGateSummary(
       judgeGate({
@@ -787,6 +810,12 @@ describe('retained-worktrees gate (CAN-6969)', () => {
   });
 });
 
+// CAN-7148: the blocking matched run for workspace-state changes. One
+// interleaved before/after run at the 170 tier, judged on three idle signals;
+// only a significant REGRESSED signal fails, and only when no accepted
+// regression with a named approver and a dated follow-up covers it.
+
+// Main's count of worktree list writes, on every store (CAN-5532 counters).
 const LIST_WRITE = 'replace.worktrees';
 
 function idle({ cpu = 4, reads = 1, captures = 0.5, listCommits = 0 } = {}) {
@@ -834,6 +863,8 @@ const cpus = (values) => values.map((cpu) => idle({ cpu }));
 const STEADY = [4, 4.2, 3.9, 4.1, 4];
 const HOT = [6, 6.2, 5.9, 6.1, 6];
 
+// Blocking unless an override says otherwise, so the documented rollback
+// (live matched.gate "report") leaves these behaviour checks unchanged.
 function matchedConfig(overrides = {}) {
   const gate = config();
   return {
@@ -855,11 +886,10 @@ const accepted = (overrides = {}) => ({
 describe('retained-worktrees matched gate (CAN-7148)', () => {
   it('judges at the 170 tier on exactly the three idle signals, with samples enough to ever reach significance', () => {
     const { matched } = config();
+    // "report" is the documented rollback; both are supported live modes.
     assert.ok(['block', 'report'].includes(matched.gate), matched.gate);
     assert.equal(matched.profile, 'stress');
     assert.equal(matched.retainedWorktrees, 170);
-    assert.equal(matched.repeat, 5);
-    assert.equal(matched.warmup, 0);
     assert.deepEqual(
       matched.signals.map((signal) => signal.id),
       Object.keys(MATCHED_SIGNALS),
@@ -883,6 +913,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
     ]);
     const invalid = (overrides) =>
       assert.throws(() => validateGateConfig(matchedConfig(overrides)));
+    // Four samples per side can never pass a Holm step over three signals.
     invalid({ repeat: 4 });
     invalid({ gate: 'warn' });
     invalid({ signals: matched.signals.slice(1) });
@@ -894,44 +925,6 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
     const gate = config();
     delete gate.matched;
     assert.throws(() => validateGateConfig(gate), /matched section/);
-  });
-
-  it('stops after idle only for the matched stress run, skipping both later settles', async () => {
-    const measured = withStaleSignal(phases());
-    const calls = [];
-    const record = (name) => async () => {
-      calls.push(name);
-      return measured[name];
-    };
-    const run = (profile, env) =>
-      measureRetainedPhases(
-        {
-          profile,
-          idle: measured.idle,
-          stale: record('stale'),
-          focus: record('focus'),
-          chat: record('chat'),
-          settle: record('settle'),
-        },
-        env,
-      );
-    const matched = { RETAINED_WORKTREES_MATCHED_GATE: 'true' };
-    const result = await run('stress', matched);
-    assert.deepEqual(result, { idle: measured.idle });
-    assert.deepEqual(calls, []);
-    assert.equal(retainedEventWork(result), null);
-
-    for (const [profile, env] of [
-      ['stress', {}],
-      ['stress', { RETAINED_WORKTREES_MATCHED_GATE: 'false' }],
-      ['baseline', matched],
-      ['counters', matched],
-      ['smoke', matched],
-    ]) {
-      calls.length = 0;
-      assert.deepEqual(await run(profile, env), measured);
-      assert.deepEqual(calls, ['stale', 'settle', 'focus', 'settle', 'chat']);
-    }
   });
 
   it('reads the signals from the idle phase: CPU, reads plus captures, and list commits per minute', () => {
@@ -949,6 +942,8 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
     assert.equal(MATCHED_SIGNALS.worktreeListCommitsPerMinute(phase), 3);
     assert.equal(MATCHED_SIGNALS.worktreeListCommitsPerMinute(idle()), 0);
 
+    // From main's counter snapshots, as the scenario reads them: two list
+    // writes and a host commit label in one idle minute.
     const sample = (at, cpu, w5) => ({
       at,
       cpu: { user: cpu, system: 0 },
@@ -1012,6 +1007,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
       STEADY.map((cpu) => idle({ cpu, listCommits: 0.05 })),
     );
     assert.deepEqual(commits.failures, ['worktreeListCommitsPerMinute']);
+    // gate 'report' is the rollback: it judges and never fails.
     const reported = judge(cpus(STEADY), cpus(HOT), { gate: 'report' });
     assert.equal(reported.passed, true);
     assert.match(formatMatchedSummary(reported), /pass \(report only\)/);
@@ -1076,6 +1072,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
       assert.match(report.errors.join('\n'), pattern);
     };
     failsWith(judge(null, good()), /baseline: no result/);
+    // Under the report-only rollback a broken run is still reported, not failed.
     const reportOnly = judgeMatched({
       baseline: null,
       candidate: good(),
@@ -1122,12 +1119,14 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
       judge(good(), unmeasured),
       /candidate sample 2: measured no mainCpuIdlePercent/,
     );
+    // An unresponsive sample still measured its idle window: kept, noted.
     const slow = judge(
       good(),
       side(cpus(STEADY), { statuses: ['unresponsive'] }),
     );
     assert.equal(slow.passed, true);
     assert.deepEqual(slow.notes, ['candidate sample 1: unresponsive']);
+    // CAN-8628: list writes that never went quiet are kept and named.
     const unquiet = side(cpus(STEADY), { statuses: ['unresponsive'] });
     unquiet.scenarios[0].counters.retained = {
       listQuiet: { measured: true, timedOut: true },
@@ -1168,6 +1167,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
     );
     assert.ok(!reported.some((line) => line.startsWith('::')));
 
+    // A sample error from a result artifact cannot start a workflow command.
     const crashed = side(cpus(STEADY));
     crashed.scenarios[0] = {
       ...crashed.scenarios[0],
@@ -1194,6 +1194,8 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
         .split('\n')
         .every((line) => !line.startsWith('::')),
     );
+    // An id, unit or label with a line break or other control character is
+    // refused.
     const withSignal = (field, value) =>
       matchedConfig({
         signals: config().matched.signals.map((signal, index) =>
@@ -1228,6 +1230,8 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
   });
 
   it('flattened text forms no workflow command, modern or legacy, even from split fragments', () => {
+    // Each fragment is harmless alone; joined onto one line they would spell
+    // a command, so neutralizing happens after the join.
     const forged = [
       ':\n:error::forged',
       '#\r\n#[error]forged',
@@ -1245,6 +1249,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
       assert.ok(!line.includes('\n') && !line.includes('\r'), line);
       assert.ok(!isCommand(line), line);
     }
+    // Split across two errors that the log would print side by side.
     assert.ok(!isCommand(logLine(`${forged[4]}${forged[5]}`)));
     const crashed = side(cpus(STEADY));
     forged.forEach((error, index) => {
@@ -1299,6 +1304,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
       /^- Error: candidate sample 1: retained-worktrees-idle failed: x \\| y &lt;script&gt;\\`z\\`&lt;\/script&gt;$/m,
     );
     assert.ok(!summary.includes('<script>'));
+    // A clean run shows the table; a regression names the signal in text.
     const table = formatMatchedSummary(
       judgeMatched({
         baseline: side(cpus(STEADY)),
@@ -1342,6 +1348,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
           ],
           {
             encoding: 'utf8',
+            // Never the runner's own step files.
             env: {
               ...process.env,
               GITHUB_SERVER_URL: '',
@@ -1350,6 +1357,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
             },
           },
         );
+      // compare.mjs's build preflight exits before creating $OUT.
       const missing = run(path.join(out, 'gate-report.json'));
       assert.equal(missing.status, 1, missing.stderr);
       assert.match(missing.stdout, /^Retained worktrees matched gate: FAIL$/m);
@@ -1359,6 +1367,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
           .passed,
         false,
       );
+      // A write that still throws comes after the verdict.
       const blocker = path.join(root, 'file');
       writeFileSync(blocker, '');
       const unwritable = run(path.join(blocker, 'gate-report.json'));
@@ -1368,6 +1377,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
         /^Retained worktrees matched gate: FAIL$/m,
       );
       assert.ok(!existsSync(path.join(blocker, 'gate-report.json')));
+      // A bad flag combination is refused before any verdict is printed.
       for (const extra of [
         ['--note', 'x'],
         ['--side', 'candidate'],
@@ -1400,6 +1410,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
     assert.doesNotThrow(() =>
       validateGateConfig(matchedConfig({ baseline: record })),
     );
+    // The run's own date and a host note survive a later recording.
     const finished = side(cpus(STEADY));
     finished.completedAt = '2026-11-17T23:10:00.000Z';
     const later = run(finished);
@@ -1461,6 +1472,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
       return result;
     };
     const clean = run(finished(side(cpus(STEADY), { commit: develop })));
+    // The other side is a different commit and may even have regressed.
     assert.deepEqual(clean.report.failures, ['mainCpuIdlePercent']);
     const recorded = record(clean);
     assert.deepEqual(
@@ -1509,6 +1521,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
         ),
       /needs a note/,
     );
+    // CI's job summary links the run; the config keeps only its id.
     assert.match(
       formatMatchedSummary(
         judgeMatched({
@@ -1548,6 +1561,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
       () => record(run(finished(side(cpus(STEADY), { dirty: true })))),
       /baseline side did not measure one clean commit/,
     );
+    // A clean checkout whose launched bundle was built dirty is not clean.
     const rebuilt = finished(side(cpus(STEADY)));
     rebuilt.source.bundleIdentity = {
       status: 'mismatch',
@@ -1557,6 +1571,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
       () => record(run(rebuilt)),
       /baseline side did not measure one clean commit/,
     );
+    // Both sides on one commit is still an A/A run: REGRESSED is refused.
     assert.throws(
       () => record(run(finished(side(cpus(STEADY))), side(cpus(HOT)))),
       /Identical builds came out REGRESSED in mainCpuIdlePercent/,
@@ -1573,6 +1588,7 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
       () => record(run(side(cpus(STEADY.slice(0, 4))))),
       /Not a clean run: .*4 sample\(s\)/,
     );
+    // An error anywhere in the run refuses it, even on the other side.
     const crashed = side(cpus(STEADY), { commit: merge });
     crashed.scenarios[1] = { ...crashed.scenarios[1], status: 'error' };
     assert.throws(
@@ -1582,6 +1598,9 @@ describe('retained-worktrees matched gate (CAN-7148)', () => {
   });
 });
 
+// CAN-9913: when the matched gate runs. The `workspace_state` filter is read
+// as dorny/paths-filter reads it (js-yaml, then picomatch with `dot`), and a
+// PR runs the gate when any changed path matches any entry.
 const REPO = new URL('../../../../', import.meta.url);
 const repoText = (path) => readFileSync(new URL(path, REPO), 'utf8');
 
@@ -1592,6 +1611,8 @@ function workspaceStateMatcher() {
   return (path) => matchers.some((match) => match(path));
 }
 
+// The W5 namespaces and their ownership rows, as W5 reads them at runtime
+// (isW5DaemonHostingRequired, cold restore, record-port admission).
 const W5_OWNERSHIP_ROWS = [
   'workspace_index',
   'workspace_manifest',
@@ -1606,15 +1627,21 @@ const W5_OWNERSHIP_ROWS = [
   backupShape: 'namespace_backup',
 }));
 
+// The parameters each pinned decision takes. A decision may also take the
+// evaluating host's platform last (CAN-7524, #12123); only then are the W5
+// decisions pinned per platform, so nothing claims a platform the signature
+// can't take. Any other new parameter fails until it is pinned here.
 const W5_DECISION_PARAMETERS = {
   evaluateStorageWrite: ['namespaceId', 'writer', 'rows'],
   evaluateAdmittedWriter: ['namespaceId', 'writer', 'module', 'rows'],
   assertStorageWriteAllowed: ['namespaceId', 'writer', 'rows'],
 };
 const HOST_PLATFORM_PARAMETER = 'platform';
+// Not passed (W5's callers today), each supported OS, and an unsupported one.
 const NO_PLATFORM = Symbol('no platform');
 const W5_HOST_PLATFORMS = [NO_PLATFORM, 'darwin', 'linux', 'win32', null];
 
+// writer-authority.ts as a syntax tree, read the way TypeScript reads it.
 const writerAuthorityTree = () =>
   ts.createSourceFile(
     WRITER_AUTHORITY,
@@ -1623,6 +1650,8 @@ const writerAuthorityTree = () =>
     true,
   );
 
+// An exported decision's parameter names, from its declaration. Only plain
+// named parameters without a default are pinned; any other form fails.
 function parameterNames(name, fn) {
   const declaration = writerAuthorityTree().statements.find(
     (statement) =>
@@ -1642,6 +1671,8 @@ function parameterNames(name, fn) {
   return names;
 }
 
+// The platforms to pin `fn` on: each one when it takes a host platform,
+// else only the call without one. Any other signature fails.
 function pinnedPlatforms(name, fn) {
   const expected = W5_DECISION_PARAMETERS[name];
   const actual = parameterNames(name, fn);
@@ -1662,6 +1693,7 @@ const withPlatform = (args, platform) =>
 const platformName = (platform) =>
   platform === NO_PLATFORM ? 'no platform' : String(platform);
 
+// Only the daemon commits a W5 row; every other writer is refused.
 const W5_WRITE_DECISIONS = {
   daemon: { allowed: true },
   electron_main: { allowed: false, reason: 'daemon_owned' },
@@ -1674,6 +1706,8 @@ const W5_WRITE_DECISIONS = {
 const WRITER_AUTHORITY =
   'packages/core-runtime/src/storage/writer-authority.ts';
 
+// The globals the per-read decision could reach I/O, time, logging,
+// promises or a stack through.
 const READ_PATH_GLOBALS = new Set([
   'globalThis',
   'process',
@@ -1688,6 +1722,9 @@ const READ_PATH_GLOBALS = new Set([
   'queueMicrotask',
 ]);
 
+// What the syntax tree shows: imports that are types only, no dynamic import
+// or require, nothing async, and no global above captured at load time,
+// where swapping it during a call would not reach it.
 function staticReadPathEffects(tree) {
   const effects = [];
   const at = (node) => `${node.getText().split('\n')[0]}`;
@@ -1737,6 +1774,9 @@ function staticReadPathEffects(tree) {
   return effects;
 }
 
+// Runs `decide` with every global in READ_PATH_GLOBALS that it could call
+// (and Error, for a stack) replaced by a recorder, then puts each property
+// back exactly as it was, an inherited one included.
 function observeSideEffects(decide) {
   const effects = [];
   const record = (what) => effects.push(what);
@@ -1837,6 +1877,8 @@ describe('workspace-state filter: when the matched gate runs (CAN-9913)', () => 
       'packages/core-runtime/src/node/w5/commit-log-file-store.ts',
       'packages/core-runtime/src/node/w5/storage-binding.ts',
       'packages/core-runtime/src/node/w5/workspace-metadata/daemon-binding.ts',
+      // Main asks the write decision on every W5 read it routes
+      // (isW5DaemonHostingRequired).
       'packages/core-runtime/src/storage/writer-authority.ts',
       'apps/core-daemon/src/w5-host.ts',
       'apps/core-daemon/src/w5-commit-log-worker.ts',
@@ -1858,6 +1900,7 @@ describe('workspace-state filter: when the matched gate runs (CAN-9913)', () => 
     ];
     for (const path of kept) {
       assert.ok(matches(path), `${path} runs the gate`);
+      // A renamed path would leave its entry matching nothing.
       assert.doesNotThrow(() => repoText(path), `${path} exists`);
     }
   });
@@ -1871,6 +1914,8 @@ describe('workspace-state filter: when the matched gate runs (CAN-9913)', () => 
       'apps/core-daemon/src/bots.ts',
       'packages/protocol/src/agent-action-errors.ts',
       'apps/web/src/app/api/health/route.ts',
+      // #12123 (pipeline definitions on core-daemon), whose only gate path
+      // is writer-authority.ts: its files beside gate paths.
       'apps/core-daemon/src/daemon.ts',
       'apps/core-daemon/src/pipeline-definition-production.ts',
       'apps/core-daemon/src/resource-context-ports.ts',
@@ -1887,6 +1932,10 @@ describe('workspace-state filter: when the matched gate runs (CAN-9913)', () => 
 
   it('pins the W5 ownership rows, so changing one edits this gate path', () => {
     const rows = storageOwnershipRows();
+    // A W5 row that moves changes who commits the index, manifests and
+    // lists (isW5DaemonHostingRequired). Update this pin in the same PR:
+    // this file is a workspace_state path, so that PR runs the matched gate.
+    // W5 code that reads another row is itself a gate path.
     for (const expected of W5_OWNERSHIP_ROWS)
       assert.deepEqual(
         rows.filter((row) => row.id === expected.id),
@@ -1902,6 +1951,11 @@ describe('workspace-state filter: when the matched gate runs (CAN-9913)', () => 
 
   it('pins the write decision on each W5 row for every writer, through the real signatures', () => {
     const rows = storageOwnershipRows();
+    // writer-authority.ts stays a gate path (main asks it on every W5 read
+    // it routes, see the next test); these pins fail in minutes, before the gate, when
+    // a change to it decides a W5 row differently for any writer, changes
+    // the refusal W5 maps, or gives a decision a new input. W5 asks it over
+    // the whole table (assertStorageWriteAllowed, isW5DaemonHostingRequired).
     const platforms = {
       evaluateStorageWrite: pinnedPlatforms(
         'evaluateStorageWrite',
@@ -1931,6 +1985,7 @@ describe('workspace-state filter: when the matched gate runs (CAN-9913)', () => 
             expected,
             at(platform),
           );
+        // No W5 row names admitted writers, so a module changes nothing.
         for (const platform of platforms.evaluateAdmittedWriter)
           for (const module of [undefined, 'w5-host'])
             assert.deepEqual(
@@ -1940,6 +1995,8 @@ describe('workspace-state filter: when the matched gate runs (CAN-9913)', () => 
               expected,
               `${at(platform)} (${String(module)})`,
             );
+        // W5 enforces through the assertion: it returns for the daemon and
+        // throws the typed refusal W5 maps for everyone else.
         for (const platform of platforms.assertStorageWriteAllowed) {
           const assertion = () =>
             assertStorageWriteAllowed(
@@ -1963,6 +2020,18 @@ describe('workspace-state filter: when the matched gate runs (CAN-9913)', () => 
   });
 
   it('pins the W5 read-path call shape: synchronous, no row read twice, none of the recorded calls', () => {
+    // Main asks isW5DaemonHostingRequired (core-runtime w5/storage-binding.ts,
+    // through w5-flip-gate.ts isW5DaemonFlipCompiled, uncached) on every W5
+    // workspace and worktree read it routes (those not refused earlier as
+    // another authority's, a legacy projection or an unroutable caller): three evaluateStorageWrite calls by the
+    // daemon over the whole table, about 2 us. That cost is in the gate's
+    // main CPU, which is why writer-authority.ts stays a gate path and the
+    // gate is what measures it. As an early check, this pins the forms it
+    // names: in the syntax tree, type-only imports, no dynamic import or
+    // require, nothing async, no READ_PATH_GLOBALS captured at load; during
+    // the call, no READ_PATH_GLOBALS call, new Date, new Error or stack
+    // capture, a synchronous result, and no row read twice. Other added cost,
+    // such as pure computation, is left to the gate.
     assert.deepEqual(
       staticReadPathEffects(writerAuthorityTree()),
       [],
@@ -2000,12 +2069,17 @@ describe('workspace-state filter: when the matched gate runs (CAN-9913)', () => 
   });
 });
 
+// CAN-9907: everything the gate prints goes through one log sink, and
+// everything it writes to the step summary through one escaping builder, so
+// no artifact, config or argv text can become a workflow command, a link, an
+// image or a tag.
 describe('retained-worktrees gate output is inert (CAN-9907)', () => {
   const ANNOTATIONS = [
     '::warning title=Retained-worktrees watched count::',
     '::error title=Retained worktrees matched gate::',
   ];
   const EVIL = '::error::forged\n##[error]legacy\r\n::add-mask::x';
+  /** A line that the runner could read as a command it was not meant to. */
   const assertInert = (lines) => {
     for (const { line } of lines) {
       assert.ok(!/[\r\n]/.test(line), line);
@@ -2014,6 +2088,10 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       assert.ok(!line.includes('::') && !line.includes('##['), line);
     }
   };
+  /**
+   * Runs the CLI in process with the runner's step files pointed at a temp
+   * dir, never the real ones, and returns what it printed and appended.
+   */
   const capture = (argv) => {
     const lines = [];
     const write = logSink.write;
@@ -2059,6 +2137,8 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
 
   it('every byte printed goes through logSink, and a summary file takes the summary instead of the log', () =>
     withRoot((root) => {
+      // Real stdout/stderr, with logSink's own writer left in place: whatever
+      // reaches the streams must be exactly what logSink was asked to write.
       const streams = { out: [], err: [] };
       const sunk = [];
       const write = logSink.write;
@@ -2074,6 +2154,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
           GITHUB_OUTPUT: process.env.GITHUB_OUTPUT,
           GITHUB_STEP_SUMMARY: process.env.GITHUB_STEP_SUMMARY,
         };
+        // Never the runner's own step files.
         process.env.GITHUB_OUTPUT = path.join(root, 'github-output');
         process.env.GITHUB_STEP_SUMMARY = path.join(root, 'step-summary');
         logSink.write = (stream, line) => {
@@ -2124,6 +2205,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       assert.ok(
         sunk.some(({ line }) => line.startsWith('## Retained-worktrees gate:')),
       );
+      // With --summary the summary goes to the file, not the log.
       const summaryPath = path.join(root, 'summary.md');
       runCaptured([...judge, '--summary', summaryPath]);
       assertAllSunk('judge --summary');
@@ -2145,6 +2227,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       writeRun(dir, 'baseline.json', side(cpus(STEADY)));
       writeRun(dir, 'candidate.json', crashed);
       const matched = ['matched', '--dir', dir, '--config', matchedConfigPath];
+      // A clean run with a regression: the verdict and its ::error annotation.
       const regressedDir = path.join(root, 'regressed');
       mkdirSync(regressedDir);
       writeRun(regressedDir, 'baseline.json', side(cpus(STEADY)));
@@ -2189,6 +2272,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
         assert.ok(sunk.length > 0, argv.join(' '));
       }
 
+      // The successful calibrate and baseline-recording paths print too.
       const calibration = path.join(root, 'calibration.json');
       assert.equal(runCaptured(['calibrate', '--output', calibration]), 0);
       assertAllSunk('calibrate --output');
@@ -2245,6 +2329,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
         '--counts',
         ...counts,
       ]);
+      // Written to the temp step output, never the runner's real file.
       assert.equal(githubOutput, 'flagged=true\n');
       assert.ok([0, 1].includes(status), String(status));
       assertInert(lines);
@@ -2254,6 +2339,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
         warning.line,
         /::error::forged%0A##\[error\]legacy%0D%0A::add-mask::x/,
       );
+      // The fallback summary went to the log as plain lines.
       assert.ok(
         lines.some(({ line }) => line === '## Retained-worktrees gate: pass') ||
           lines.some(({ line }) => line === '## Retained-worktrees gate: FAIL'),
@@ -2273,6 +2359,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       };
       writeRun(root, 'baseline.json', side(cpus(STEADY)));
       writeRun(root, 'candidate.json', crashed);
+      // Recording from a run with errors throws with the artifact's text.
       const recorded = capture([
         'matched',
         '--dir',
@@ -2290,6 +2377,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
         /^Not a clean run: .*: :error: :forged # #\[error\]legacy : :add-mask: :x/,
       );
       assert.equal(readFileSync(configPath, 'utf8'), before);
+      // Judged without a summary file, the summary is printed, inert.
       const judged = capture([
         'matched',
         '--dir',
@@ -2378,6 +2466,8 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       }
     }));
 
+  // Rendered with GFM (tables, autolink literals, strikethrough), as
+  // GitHub renders the step summary.
   const render = (markdown) =>
     micromark(markdown, {
       allowDangerousHtml: true,
@@ -2419,6 +2509,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
 
   it('code in the step summary shows as typed, renders nothing, and never needs a fence the renderer rejects', () =>
     withRoot((root) => {
+      // cmark-gfm reads a backtick string longer than 80 as text.
       const longestRun = (text) =>
         (text.match(/`+/g) ?? []).reduce(
           (max, run) => Math.max(max, run.length),
@@ -2441,6 +2532,8 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
         ' padded ',
         '   ',
         '\u00a0edge\u3000',
+        // CommonMark removes one ASCII space at each end even when
+        // everything between them is another kind of whitespace.
         ...Array.from(
           '\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff',
           (space) => ` ${space} `,
@@ -2459,6 +2552,8 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
         `a${ticks(100_000)}b`,
       ];
 
+      // Table cells: each value is a watched count's metric in the nightly
+      // judge's summary.
       const summary = watchedSummary(
         root,
         values.map((metric, index) => ({
@@ -2482,6 +2577,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       assert.equal(rows.length, values.length);
       rows.forEach((cells, index) => {
         const label = `value ${index}`;
+        // No pipe ended the code cell early.
         assert.equal(cells.length, 5, label);
         assert.doesNotMatch(cells[0], /<(?!\/?code>)/, label);
         assert.ok(decode(cells[0]) === values[index], label);
@@ -2489,6 +2585,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       });
       assert.doesNotMatch(table, RENDERED);
 
+      // Text: each value is the scenario, in the matched summary's first line.
       for (const [index, scenario] of values.entries()) {
         const gateConfig = matchedConfig();
         gateConfig.scenario = scenario;
@@ -2530,6 +2627,8 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       const text = decode(html);
       for (const { metric } of flags) assert.ok(text.includes(metric));
 
+      // Keep the verdict and complete rows even when the UTF-8 bytes of
+      // the reasons push the document over the limit.
       const large = watchedSummary(
         root,
         flags.map((flag) => ({
@@ -2598,6 +2697,8 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       assert.ok(decode(error).includes(`failed: ${value}</li>`));
     }));
 
+  // GitHub's cmark-gfm autolinks a URL or www. run even after `\:` or
+  // `www\.`; only a code span keeps it from becoming a link.
   const URL_LIKE = /[a-z]+:\/\/|www\./i;
   const assertNoBareUrl = (html, label) =>
     assert.doesNotMatch(
@@ -2640,6 +2741,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       assertNoBareUrl(reason, 'table cell');
       assertNoBareUrl(error, 'list item');
       assert.doesNotMatch(reason + error, RENDERED);
+      // Still shown exactly as typed, and the pipe did not split the cell.
       assert.ok(decode(reason).includes(`<td>${value}</td>`));
       assert.ok(decode(reason).includes(`above 0: ${value}</li>`));
       assert.ok(decode(error).includes(`failed: ${value}</li>`));
@@ -2648,6 +2750,8 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
   it('a value cut at the cap never splits a surrogate pair into U+FFFD', () =>
     withRoot((root) => {
       const cap = 128 * 1024;
+      // The emoji straddles the cap, so it is dropped whole; the second
+      // value's emoji ends exactly at the cap, so it is kept whole.
       const straddles = `${'a'.repeat(cap - 1)}😀tail`;
       const fits = `${'b'.repeat(cap - 2)}😀tail`;
       const summary = watchedSummary(root, [
@@ -2664,6 +2768,10 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
 
   const MIB = 1024 * 1024;
   const NOTICE = '\nSummary truncated to fit the 1 MiB step limit.\n';
+  /**
+   * A summary file that earlier steps already filled to `bytes`, ending in
+   * a newline unless `trailingNewline` is false.
+   */
   const prefilled = (root, name, bytes, { trailingNewline = true } = {}) => {
     const file = path.join(root, name);
     const line = `${'x'.repeat(1023)}\n`;
@@ -2676,6 +2784,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
     writeFileSync(file, line.repeat(Math.floor(bytes / 1024)) + tail);
     return file;
   };
+  /** Runs `body` while statSync of `file` fails with `code`. */
   const withStatError = (file, code, body) => {
     const statSync = fs.statSync;
     fs.statSync = (target, ...rest) => {
@@ -2691,6 +2800,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       syncBuiltinESMExports();
     }
   };
+  /** Runs `body` while closeSync of a descriptor opened for `file` fails with `code`. */
   const withCloseError = (file, code, body) => {
     const openSync = fs.openSync;
     const closeSync = fs.closeSync;
@@ -2794,6 +2904,8 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
 
   it('counts the bytes already in the step summary file against the 1 MiB limit', () =>
     withRoot((root) => {
+      // Some room: the file stays within 1 MiB, verdict first, then whole
+      // lines and the notice.
       const before = MIB - 200_000;
       const partial = prefilled(root, 'partial.md', before);
       assert.equal(judgeInto(root, partial).status, 0);
@@ -2807,6 +2919,10 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       assert.ok(appended.endsWith(NOTICE), 'truncation notice');
       assert.ok(!appended.includes('�'), 'no character was split');
 
+      // Near full: the file never passes 1 MiB. The verdict line goes in
+      // with the notice when both fit, alone when only it fits, and when
+      // not even the verdict fits the file is left exactly as it was and
+      // the verdict goes to the log.
       const commands = [
         {
           name: 'judge',
@@ -2858,6 +2974,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
             label,
           );
           if (appended === '') {
+            // The verdict reaches the log instead, with a warning.
             assert.ok(
               result.lines.some(
                 ({ stream, line }) => stream === 'out' && line === verdict,
@@ -2878,6 +2995,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
         }
       }
 
+      // A missing file has no bytes yet; the whole summary fits.
       const fresh = path.join(root, 'fresh.md');
       assert.equal(judgeInto(root, fresh).status, 0);
       assert.ok(!readFileSync(fresh, 'utf8').includes('truncated'));
@@ -2886,6 +3004,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
   it('a step summary file whose size cannot be read gets nothing appended; the verdict goes to the log', () =>
     withRoot((root) => {
       for (const { name, verdict, status, into } of SUMMARY_COMMANDS) {
+        // 10 bytes left: summing from 0 would take the file past 1 MiB.
         const before = MIB - 10;
         const file = prefilled(root, `${name}-stat-error.md`, before);
         const original = readFileSync(file);
@@ -2936,6 +3055,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
             assert.equal(result.githubOutput, 'flagged=false\n', label);
         }
       }
+      // Genuine output write errors still exit 2 after a closeSync fallback.
       const blocker = path.join(root, 'output-blocker');
       writeFileSync(blocker, '');
       const file = prefilled(root, 'judge-close-bad-output.md', 100);
@@ -2951,7 +3071,9 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       for (const { name, verdict, status, into } of SUMMARY_COMMANDS) {
         const verdictBytes = Buffer.byteLength(`${verdict}\n`);
         const cases = [
+          // Plenty of room: the newline goes in before the verdict.
           { left: 200_000, starts: `\n${verdict}\n` },
+          // The added newline counts: the verdict alone no longer fits.
           { left: verdictBytes, appended: '' },
           { left: verdictBytes + 1, appended: `\n${verdict}\n` },
         ];
@@ -2975,6 +3097,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
         }
       }
 
+      // An empty file gets no leading newline.
       const empty = path.join(root, 'empty.md');
       writeFileSync(empty, '');
       assert.equal(judgeInto(root, empty).status, 0);
@@ -2996,6 +3119,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
         JSON.parse(readFileSync(path.join(root, 'judge.json'), 'utf8')).passed,
         true,
       );
+      // GITHUB_OUTPUT is still set (these made-up metrics flag nothing).
       assert.equal(judged.githubOutput, 'flagged=false\n');
       const warning = judged.lines.filter(
         ({ stream, line }) =>
@@ -3004,6 +3128,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       );
       assert.equal(warning.length, 1);
       assert.ok(warning[0].line.includes('missing-dir'));
+      // The verdict still reaches the log.
       assert.ok(
         judged.lines.some(
           ({ stream, line }) =>
@@ -3039,13 +3164,16 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
       assert.ok(!summary.includes('[x](') && !summary.includes('![i]('));
       assert.ok(!summary.includes('&lt; |') && !summary.includes('<b>'));
       assert.ok(!summary.includes('`c`'));
+      // An unescaped [text](target) or HTML tag would render.
       assert.doesNotMatch(summary, /(?<!\\)\[[^\]]*(?<!\\)\]\(/);
       assert.doesNotMatch(summary, /<[a-z]/i);
     };
+    // URLs are code spans: GitHub autolinks them even with `\\:` escaped.
     const escaped =
       'a \\[x\\]\\(`https://e.example`\\) \\!\\[i\\]\\(`https://e.example/i.png`\\) &amp;lt; \\| \\`c\\` &lt;b&gt;';
     assert.equal(summaryText(evil), escaped);
 
+    // Matched: scenario, profile, commit text, baseline verdict, follow-up.
     const report = judgeMatched({
       baseline: side(cpus(STEADY)),
       candidate: side(cpus(HOT)),
@@ -3065,6 +3193,9 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
     const matchedSummary = formatMatchedSummary(report, {
       repositoryUrl: 'https://github.com/o/r',
     });
+    // The scenario is a code span, where nothing renders: its fence is
+    // longer than the backtick run inside, and outside a table a pipe needs
+    // no escape.
     const scenarioSpan = `\`\`${evil}\`\``;
     assert.ok(matchedSummary.includes(`${scenarioSpan}, profile`));
     inert(matchedSummary.replace(scenarioSpan, '`scenario`'));
@@ -3073,6 +3204,7 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
     assert.match(matchedSummary, /samples per side, a \\\[x/);
     assert.match(matchedSummary, /^- Note: a \\\[x/m);
 
+    // Nightly judge: errors, failures, flag reasons and CPU run errors.
     const counts = [1, 1, 2].map((idleListCommits) =>
       run(withStaleSignal(phases({ idleListCommits }))),
     );
@@ -3097,48 +3229,5 @@ describe('retained-worktrees gate output is inert (CAN-9907)', () => {
     assert.match(gateSummary, /^- Failed: a \\\[x/m);
     assert.match(gateSummary, /^- CPU run error: a \\\[x/m);
     assert.ok(gateSummary.includes(`- Error: ${escaped}`));
-  });
-});
-
-describe('scenarios whose agent answers only on the E2E core-daemon (CAN-9909)', () => {
-  it('names scenarios that exist, once each', () => {
-    assert.deepEqual(
-      STAGED_DAEMON_SCENARIO_NAMES.filter(
-        (name) => !SCENARIO_NAMES.includes(name),
-      ),
-      [],
-    );
-    assert.equal(
-      new Set(STAGED_DAEMON_SCENARIO_NAMES).size,
-      STAGED_DAEMON_SCENARIO_NAMES.length,
-    );
-  });
-
-  it('asks for that build when one of the scenarios needs it, and never for a release-like run', () => {
-    assert.equal(needsStagedDaemon(['menu-surfaces']), false);
-    assert.equal(needsStagedDaemon(['menu-surfaces', 'chats']), true);
-    assert.equal(needsStagedDaemon(['chats'], true), false);
-  });
-
-  it('the pair workflow builds it for each side, after that side and only when it is needed', () => {
-    const { jobs } = yaml.load(
-      repoText('.github/workflows/desktop-perf-pair.yml'),
-    );
-    const { steps } = jobs.pair;
-    const at = (name) => steps.findIndex((step) => step.name === name);
-    const eligibility = at('Verify scenario eligibility');
-    assert.match(
-      steps[eligibility].run,
-      /if \(needsStagedDaemon\(scenarios, process\.env\.RELEASE_LIKE === "true"\)\)\n\s+appendFileSync\(process\.env\.GITHUB_ENV, "STAGED_DAEMON=true\\n"\);/,
-    );
-    for (const name of ['Build the baseline', 'Build the candidate']) {
-      const build = at(name);
-      assert.ok(eligibility < build, name);
-      assert.match(
-        steps[build].run,
-        /pnpm run build:e2e\nfi\n(?:#.*\n)*if \[\[ "\$\{STAGED_DAEMON:-\}" == true \]\]; then\n {2}CANOPY_E2E_BUILD=1 pnpm run build:core-daemon\nfi\n$/,
-        name,
-      );
-    }
   });
 });

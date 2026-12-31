@@ -14,11 +14,17 @@ import { W5_RECORD_PORT_GRANTS } from './contract';
 
 export { W5_RECORD_PORT_GRANTS };
 
+/** The names a host binds to its interface lease (`leaseBoundOperations`). */
 export const W5_RECORD_PORT_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS),
   ...Object.keys(CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS),
 ];
 
+/**
+ * `core.workspaceRecords.*` over the daemon's W5 host (W6g, CAN-5498;
+ * receipts and reservations, CAN-5506).
+ * Composed only by the W5 qualification host; the web core never registers it.
+ */
 export function createW5RecordPortModule(
   options: W5RecordAuthorityOptions,
 ): RuntimeModule {

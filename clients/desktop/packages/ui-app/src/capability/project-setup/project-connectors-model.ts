@@ -13,20 +13,37 @@ import {
   type ProjectSetupWrite,
 } from './project-setup-model';
 
+// The Connectors section of an organization project's shared setup
+// (CAN-6246, CAN-6248; spec FR-4.1–4.3): the organization's connections the
+// project inherits or adds, each with the project's tool limit. Kept apart
+// from the item sections because connections are written in a field of their
+// own (`connectors`): the item writes leave it out, so they never change the
+// stored connections, and a connector write sends the whole of it.
+
+/** One connection row of the Connectors section. */
 export interface ProjectConnectorRow {
   readonly key: string;
+  /** Stable and DOM-safe, for test ids. */
   readonly testKey: string;
   readonly ref: CapabilitySetupConnectorRef;
   readonly name: string;
+  /** False when the connection was deleted or is no longer the organization's. */
   readonly available: boolean;
   readonly status: CapabilitySetupConnectorItem['status'];
   readonly source: ProjectSetupRowSource;
+  /**
+   * For an organization default, whether this project keeps it on; a project
+   * addition is always on.
+   */
   readonly on: boolean;
+  /** The project's tool limit, or null for every tool the connection allows. */
   readonly limit: readonly string[] | null;
 }
 
+/** How a project limits one connection's tools. */
 export type ConnectorLimitChoice = 'all' | 'readOnly' | 'chosen';
 
+/** A project in "Also in", as the Connectors page lists it. */
 export interface ConnectorOtherProject {
   readonly id: string;
   readonly name: string;
@@ -40,6 +57,10 @@ function connectorTestKey(ref: CapabilitySetupConnectorRef): string {
   return `connector-${ref.id.replace(/[^A-Za-z0-9_-]/g, '-')}`;
 }
 
+/**
+ * A connection that left the organization comes back with no name of its
+ * own, only its id, which means nothing to a person.
+ */
 function connectorName(item: CapabilitySetupConnectorItem): string {
   if (item.available || (item.name !== '' && item.name !== item.ref.id))
     return item.name;
@@ -74,6 +95,12 @@ function connectorRow(
   };
 }
 
+/**
+ * The section's rows, by the rule of the item sections: the organization's
+ * default connections in their order, each on unless the project switched it
+ * off, then the project's own additions. A connection the project added is
+ * the project's even while it is also a default.
+ */
 export function projectConnectorRows(
   connectors: CatalogProjectConnectorSetup,
 ): ProjectConnectorRow[] {
@@ -95,6 +122,10 @@ export function projectConnectorRows(
   return rows;
 }
 
+/**
+ * The organization's connections an editor can add to this project:
+ * available, and neither a default nor already added.
+ */
 export function projectConnectorCandidates(
   connectors: CatalogProjectConnectorSetup,
 ): CapabilitySetupConnectorItem[] {
@@ -112,6 +143,9 @@ export function projectConnectorCandidates(
   });
 }
 
+// --- Tool limits ------------------------------------------------------------
+
+/** The tools the server marks as changing nothing, in the server's order. */
 export function connectorReadOnlyTools(
   tools: readonly SharedConnectionTool[],
 ): string[] {
@@ -126,6 +160,10 @@ function sameNames(left: readonly string[], right: readonly string[]): boolean {
   return a.size === b.size && [...a].every((name) => b.has(name));
 }
 
+/**
+ * Which choice a stored limit is. "Read only" needs the connection's tools to
+ * tell it from a hand-picked list, so without them a limit reads as chosen.
+ */
 export function connectorLimitChoiceOf(
   limit: readonly string[] | null,
   tools: readonly SharedConnectionTool[] | null,
@@ -138,6 +176,7 @@ export function connectorLimitChoiceOf(
   return 'chosen';
 }
 
+/** A row's limit in a few words: `All tools`, `Read only`, `3 tools`. */
 export function connectorLimitSummary(
   limit: readonly string[] | null,
   tools: readonly SharedConnectionTool[] | null,
@@ -150,6 +189,11 @@ export function connectorLimitSummary(
   return count === 1 ? '1 tool' : `${count} tools`;
 }
 
+/**
+ * The limit a choice saves: none for every tool, the read-only tools, or the
+ * chosen ones in the server's order (then any chosen name it no longer
+ * lists). An empty choice allows no tools.
+ */
 export function connectorLimitFor(
   choice: ConnectorLimitChoice,
   chosen: ReadonlySet<string>,
@@ -165,6 +209,11 @@ export function connectorLimitFor(
   ];
 }
 
+/**
+ * The tools the editor lists: the server's, then any name the stored limit
+ * keeps that the server no longer offers (or every stored name while the
+ * server's list is unknown), so each one can still be unticked.
+ */
 export function connectorToolOptions(
   tools: readonly SharedConnectionTool[] | null,
   limit: readonly string[] | null,
@@ -179,6 +228,8 @@ export function connectorToolOptions(
   }
   return [...listed, ...kept];
 }
+
+// --- Writes -----------------------------------------------------------------
 
 function uniqueRefs(
   refs: readonly CapabilitySetupConnectorRef[],
@@ -198,6 +249,10 @@ function withoutRef(
   return refs.filter((candidate) => candidate.id !== ref.id);
 }
 
+/**
+ * Keeps only limits on connections the project uses after the write: the
+ * service refuses a limit on any other, which would block every save.
+ */
 function withUsedLimits(
   connectors: CatalogProjectConnectorSetup,
   setup: StoredProjectConnectorSetup,
@@ -216,6 +271,11 @@ function withUsedLimits(
   return { ...setup, limits };
 }
 
+/**
+ * The project's connections as they stand, ready to save: the additions
+ * still available (the service refuses one that is gone), every switched-off
+ * default, and the limits.
+ */
 function currentConnectorWrite(
   connectors: CatalogProjectConnectorSetup,
 ): StoredProjectConnectorSetup {
@@ -231,6 +291,11 @@ function currentConnectorWrite(
   };
 }
 
+/**
+ * The whole write for a connector change: the other items exactly as they
+ * stand, and the connections changed by `change`. Without connectors (an
+ * older server) the write leaves them out, so it changes nothing of theirs.
+ */
 function withConnectorsChanged(
   state: ProjectSetupState,
   change: (current: StoredProjectConnectorSetup) => StoredProjectConnectorSetup,
@@ -247,6 +312,7 @@ function withConnectorsChanged(
   };
 }
 
+/** Keeps an organization default connection on in this project, or switches it off. */
 export function withConnectorDefaultSwitched(
   state: ProjectSetupState,
   ref: CapabilitySetupConnectorRef,
@@ -258,6 +324,7 @@ export function withConnectorDefaultSwitched(
   });
 }
 
+/** Adds one of the organization's connections to this project. */
 export function withConnectorAdded(
   state: ProjectSetupState,
   ref: CapabilitySetupConnectorRef,
@@ -268,6 +335,11 @@ export function withConnectorAdded(
   }));
 }
 
+/**
+ * Takes a connection the project added out of it. When it is also an
+ * organization default, that default is switched off too, so the project
+ * stops using it rather than inheriting it again.
+ */
 export function withConnectorRemoved(
   state: ProjectSetupState,
   ref: CapabilitySetupConnectorRef,
@@ -284,6 +356,7 @@ export function withConnectorRemoved(
   }));
 }
 
+/** Sets the project's tool limit on a connection; null removes it. */
 export function withConnectorLimit(
   state: ProjectSetupState,
   ref: CapabilitySetupConnectorRef,
@@ -298,6 +371,12 @@ export function withConnectorLimit(
   });
 }
 
+// --- Also in ----------------------------------------------------------------
+
+/**
+ * The other projects that use each connection, from the organization's
+ * Connectors list, by connection id. This project is left out.
+ */
 export function connectorOtherProjects(
   connections: readonly Pick<OrganizationConnection, 'id' | 'projects'>[],
   projectId: string,

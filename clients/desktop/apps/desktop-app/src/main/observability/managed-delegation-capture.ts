@@ -60,6 +60,7 @@ export interface ManagedDelegationAuditScope {
   projectId: string;
   worktreeId: string;
   chatId: string;
+  /** The parent message id from `AgentDelegationTranscript.parentTurnId`. */
   userMessageId: string;
   parentPipelineExecutionId?: string;
   rootPipelineExecutionId?: string;
@@ -67,10 +68,21 @@ export interface ManagedDelegationAuditScope {
 
 export interface ManagedDelegationCaptureOptions {
   onUpsert: (entry: AgentAuditEntry) => void;
+  now?: () => number;
+  /**
+   * Billing for a route that runs on the provider's own account. It is read
+   * here, when cost is recorded, so the route snapshot that decides whether a
+   * delegation may resume never changes with how the account is billed.
+   */
   nativeAccountKind?: (
     provider: AgentProviderType,
   ) => NonNullable<AgentProviderAuthStatus['accountKind']> | undefined;
+  /** The local pricing snapshot used for Codex audit cost estimates. */
   codexPricing?: () => OpenAiPricingCacheState;
+  /**
+   * The audit's recent entry with this id, if it still holds one. It tells a
+   * run an earlier process finished from one that process left running.
+   */
   recordedEntry?: (id: string) => AgentAuditEntry | undefined;
 }
 
@@ -144,6 +156,7 @@ function billingBasisFor(
     const accountKind = nativeAccountKind?.(provider);
     if (accountKind === 'api_key' || accountKind === 'bedrock')
       return 'api_key';
+    // An account kind the host has not learned yet is not assumed to be a plan.
     return accountKind === 'subscription' ? 'subscription' : 'unknown';
   }
   return 'unknown';
@@ -217,6 +230,9 @@ function tokenTotalsFor(
   const output = nonNegativeInteger(usage?.outputTokens);
   const cacheRead = nonNegativeInteger(usage?.cachedInputTokens);
   const cacheWrite = nonNegativeInteger(usage?.cacheCreationInputTokens);
+  // Cursor's input count includes its cache reads and writes; the audit's
+  // counters are additive, so store the uncached remainder, as the main
+  // Cursor chat path does (`ObservabilityService`). Claude reports them apart.
   const input =
     reportedInput !== undefined && executionHarness === 'cursor'
       ? Math.max(0, reportedInput - (cacheRead ?? 0) - (cacheWrite ?? 0))
@@ -236,6 +252,8 @@ function lineageFor(
   route: PersistedAgentRouteSnapshot | undefined,
   previous: AgentAuditDelegationLineage | undefined,
 ): AgentAuditDelegationLineage {
+  // The spawn contract keeps this bounded description separate from the prompt.
+  // Never derive the audit label from task.prompt or transcript content.
   const description = Array.from(
     transcript.task.description,
     (character): string => {
@@ -299,6 +317,7 @@ function auditEntryFor(
       ? (previous?.billingBasis ?? 'unknown')
       : billingBasisFor(route, provider, nativeAccountKind);
   const usageCost = nonNegativeNumber(transcript.snapshot.usage?.costUsd);
+  // Retain a provider-reported cost when a later recovery snapshot omits it.
   const reportedCostExists =
     usageCost !== undefined ||
     (previous?.observedCost === undefined &&
@@ -396,6 +415,10 @@ function auditEntryIdFor(transcript: AgentDelegationTranscript): string {
   return `managed_delegation:${transcript.delegationId}:${String(transcript.runGeneration)}`;
 }
 
+/**
+ * When a run last showed activity: its newest transcript item, or else its
+ * start. Never later than `now`.
+ */
 function lastActivityAt(
   transcript: AgentDelegationTranscript,
   startedAtMs: number,
@@ -424,19 +447,22 @@ function completionEntry(
 
 export class ManagedDelegationCapture {
   private readonly onUpsert: (entry: AgentAuditEntry) => void;
+  private readonly now: () => number;
   private readonly nativeAccountKind: ManagedDelegationCaptureOptions['nativeAccountKind'];
   private readonly codexPricing: () => OpenAiPricingCacheState;
   private readonly recordedEntry: ManagedDelegationCaptureOptions['recordedEntry'];
+  /** A delegate never outlives its host: an older run ended before this. */
   private readonly createdAtMs: number;
   private readonly runs = new Map<string, ManagedDelegationRunCapture>();
   private disposed = false;
 
   constructor(options: ManagedDelegationCaptureOptions) {
     this.onUpsert = options.onUpsert;
+    this.now = options.now ?? Date.now;
     this.nativeAccountKind = options.nativeAccountKind;
     this.codexPricing = options.codexPricing ?? getOpenAiPricingForCostingSync;
     this.recordedEntry = options.recordedEntry;
-    this.createdAtMs = Date.now();
+    this.createdAtMs = this.now();
   }
 
   observe(
@@ -457,6 +483,8 @@ export class ManagedDelegationCapture {
       return;
 
     const settled = isTerminalStatus(transcript.snapshot.status);
+    // A run first seen settled was never seen running here: a retained
+    // transcript replayed, or a run whose earlier snapshots were coalesced.
     const unwitnessed = run === undefined && settled;
     if (run === undefined) {
       const startedAt = timestampToIso(transcript.createdAt);
@@ -498,7 +526,9 @@ export class ManagedDelegationCapture {
     if (settled) {
       run.terminal = true;
       this.clearTimer(run);
-      const now = Date.now();
+      const now = this.now();
+      // Only a run seen running is known to end now. Any other ended at an
+      // unknown earlier time, no later than its last activity.
       run.latestEntry = completionEntry(
         nextEntry,
         run.startedAtMs,
@@ -513,6 +543,13 @@ export class ManagedDelegationCapture {
     this.emitOrSchedule(run);
   }
 
+  /**
+   * Whether a run first seen settled needs no record. The audit already
+   * holding its completion is one case. A run created before this collector
+   * is the other: it ended under an earlier process, which recorded it. Such
+   * a run is recorded again only to settle an entry the audit still lists as
+   * running.
+   */
   private recordedElsewhere(
     transcript: AgentDelegationTranscript,
     recorded: AgentAuditEntry | undefined,
@@ -523,7 +560,7 @@ export class ManagedDelegationCapture {
 
   flush(): void {
     if (this.disposed) return;
-    const now = Date.now();
+    const now = this.now();
     for (const key of Array.from(this.runs.keys())) {
       const run = this.runs.get(key);
       if (run === undefined) continue;
@@ -545,7 +582,7 @@ export class ManagedDelegationCapture {
   }
 
   private emitOrSchedule(run: ManagedDelegationRunCapture): void {
-    const now = Date.now();
+    const now = this.now();
     const elapsed =
       run.lastUpsertAttemptAt === undefined
         ? Infinity
@@ -569,7 +606,7 @@ export class ManagedDelegationCapture {
     if (this.disposed || run.flushTimer !== undefined) return;
     run.flushTimer = setTimeout(() => {
       run.flushTimer = undefined;
-      if (!this.emit(run, Date.now())) {
+      if (!this.emit(run, this.now())) {
         this.scheduleFlush(run, MANAGED_DELEGATION_PROGRESS_INTERVAL_MS);
       } else if (run.terminal) {
         this.trimCompletedRuns();

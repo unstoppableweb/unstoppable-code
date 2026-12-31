@@ -9,15 +9,18 @@ import type {
 import type { AccountProxyUsageSnapshot } from '@canopy/desktop-shared/types/account-proxy';
 import { claudePlanTypeFromOAuthProfile } from '@canopy/desktop-shared/lib/account-proxy-claude-plan';
 
+/** A credential that can be read for live account-proxy quota usage. */
 export interface AccountProxyUsageInventoryEntry {
   readonly connectionId: string;
   readonly authIndex: string;
   readonly provider: 'claude' | 'codex';
+  /** Non-secret fingerprint binding this credential's identity fields. */
   readonly identity: string;
   readonly passiveUsage?: AccountProxyUsageSnapshot;
   readonly planType?: string;
 }
 
+/** Result of one provider usage request made through CLIProxyAPI. */
 export type AccountProxyUsageReadResult =
   | {
       readonly status: 'success';
@@ -63,6 +66,7 @@ function parseProviderBody(value: unknown): unknown {
   }
 }
 
+/** Keep only the two non-secret plan hints, never profile identity fields. */
 export function parseClaudeOAuthProfilePlanType(
   envelope: unknown,
 ): string | null {
@@ -86,6 +90,10 @@ function failed(
   };
 }
 
+/**
+ * Normalize the nested response from `/requests/api-call` without exposing
+ * proxy/provider response text to callers.
+ */
 export function parseAccountProxyUsageResponse(
   provider: AccountProxyUsageInventoryEntry['provider'],
   envelope: unknown,

@@ -1,5 +1,50 @@
 import type { LabsExperimentAvailability } from '../experiments';
 
+/**
+ * Client-visible feature flag registry shared by Canopy Desktop and Canopy
+ * Web. This module is intentionally environment-neutral — it cannot import
+ * Electron, Next.js, Prisma, or any other runtime-bound surface — so both
+ * the desktop renderer and the web client can safely depend on it.
+ *
+ * Server-only flag definitions never live here. The LaunchDarkly evaluation
+ * logic that decides each flag's value runs in the desktop main process and
+ * in the Next.js server runtime; the result is projected onto this registry
+ * shape and shipped to the renderer/client via the transport defined in
+ * `packages/desktop-shared/src/types.ts`.
+ */
+
+/**
+ * Canonical client-visible feature flag registry. Each entry pairs a stable
+ * LaunchDarkly key with the two compile-time-known fallback values Canopy
+ * needs to distinguish:
+ *
+ * - `launchDarklyDisabledDefaultValue` applies when LaunchDarkly is not
+ *   configured for the current runtime.
+ * - `launchDarklyEnabledUnavailableValue` applies when LaunchDarkly is
+ *   configured but has not returned a live value yet.
+ * - `localOnlyDefaultValue` applies in a local-only desktop build
+ *   (docs/local-only-build.md), whatever LaunchDarkly is configured to. A flag
+ *   whose feature needs our cloud, relay, gateway, LaunchDarkly or PostHog is
+ *   hosted and takes its off value; every other flag copies
+ *   `launchDarklyDisabledDefaultValue`. It is listed after the two
+ *   LaunchDarkly values because scripts/browser-profiles-build-config.py
+ *   matches that adjacent pair in bundled output.
+ *
+ * Desktop keeps the last live value after LaunchDarkly returns data at least
+ * once. Web server evaluation intentionally does not cache live values: a
+ * communication error uses the LaunchDarkly-enabled unavailable fallback for
+ * that request.
+ *
+ * To add a new client-visible flag:
+ *
+ * 1. Confirm the intended values for both LaunchDarkly default modes and
+ *    for local-only builds (required: typecheck fails without it).
+ * 2. Add a new entry to this object with typed defaults for every mode and
+ *    its {@link FeatureFlagOwnership}.
+ * 3. Extend {@link ClientFeatureFlagValues} so the value type is pinned per
+ *    key (TypeScript will surface every missed update site).
+ * 4. Add the matching entries to the default maps below.
+ */
 interface ClientFeatureFlagDefinition {
   readonly key: string;
   readonly launchDarklyDisabledDefaultValue: boolean | number | string;
@@ -9,14 +54,28 @@ interface ClientFeatureFlagDefinition {
   readonly description: string;
 }
 
+/**
+ * Where a flag is evaluated (CAN-4181). `core`: a backend host gates
+ * behavior on it (desktop main, the daemon, the web server). `interface`:
+ * only UI reads it to decide presentation. `both`: each does. Core serves
+ * `core` and `both` flags through `core.featureFlag.*`; an `interface` flag
+ * never crosses that contract. A flag nothing reads yet is `interface`
+ * until a core host starts gating on it.
+ */
 export type FeatureFlagOwnership = 'core' | 'interface' | 'both';
 
 export const CLIENT_FEATURE_FLAGS = {
+  // On by default (2026-11-29): first run is the split-step dialog. A
+  // LaunchDarkly value still decides once it arrives.
   canopyDesktopSplitStepOnboarding: {
     key: 'canopy-desktop-split-step-onboarding',
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: true,
+    // Off: its agents step offers the cloud account and AI Credits, which a
+    // local-only build has none of; that build keeps the consent screen and
+    // the first-run page.
     localOnlyDefaultValue: false,
+    // Only the renderer reads it: the dialog is presentation.
     ownership: 'interface',
     description:
       'The split-step first-run onboarding dialog and the macOS Git dialog.',
@@ -37,6 +96,8 @@ export const CLIENT_FEATURE_FLAGS = {
     ownership: 'core',
     description: 'Availability of the Local sandbox Labs experiment.',
   },
+  // Compact is the default sidebar style (2026-11-25): `on` turns it on for
+  // everyone without a saved choice; choosing Advanced saves false.
   canopyDesktopLabsSidebar: {
     key: 'canopy-desktop-labs-sidebar',
     launchDarklyDisabledDefaultValue: 'on',
@@ -47,6 +108,11 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopLabsBots: {
     key: 'canopy-desktop-labs-bots',
+    // The only switch for Bots (CAN-10543): `offered` or `on` means Bots
+    // are available, `hidden` means off; there is no Labs row or per-user
+    // choice. On without LaunchDarkly (CAN-8876), so development builds and
+    // tests have Bots. Hidden when LaunchDarkly is configured but
+    // unavailable, and in local-only builds, until LaunchDarkly serves it.
     launchDarklyDisabledDefaultValue: 'on',
     launchDarklyEnabledUnavailableValue: 'hidden',
     localOnlyDefaultValue: 'hidden',
@@ -69,16 +135,11 @@ export const CLIENT_FEATURE_FLAGS = {
     ownership: 'core',
     description: 'Availability of the Audit Trail page Labs experiment.',
   },
-  canopyDesktopLabsPromptStash: {
-    key: 'canopy-desktop-labs-prompt-stash',
-    launchDarklyDisabledDefaultValue: 'offered',
-    launchDarklyEnabledUnavailableValue: 'offered',
-    localOnlyDefaultValue: 'offered',
-    ownership: 'core',
-    description: 'Availability of the Prompt stash Labs experiment.',
-  },
   canopyDesktopLabsCustomizeDiscovery: {
     key: 'canopy-desktop-labs-customize-discovery',
+    // No reader: New Customize graduated (CAN-9812) and has no Labs entry.
+    // Kept registered so remote-control protocol 32 feature-flag snapshots
+    // stay readable; retire it with the next protocol bump.
     launchDarklyDisabledDefaultValue: 'offered',
     launchDarklyEnabledUnavailableValue: 'offered',
     localOnlyDefaultValue: 'offered',
@@ -88,6 +149,9 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopLabsSteerByDefault: {
     key: 'canopy-desktop-labs-steer-by-default',
+    // No reader: Steer by default left Labs (CAN-10532); steering is always
+    // on. Kept registered so remote-control protocol 32 feature-flag
+    // snapshots stay readable; retire it with the next protocol bump.
     launchDarklyDisabledDefaultValue: 'offered',
     launchDarklyEnabledUnavailableValue: 'offered',
     localOnlyDefaultValue: 'offered',
@@ -99,6 +163,7 @@ export const CLIENT_FEATURE_FLAGS = {
     key: 'canopy-desktop-posthog-capture-enabled',
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
+    // Hosted (PostHog): off in a local-only build.
     localOnlyDefaultValue: false,
     ownership: 'both',
     description:
@@ -106,8 +171,10 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyPostHogSessionReplaySampleRate: {
     key: 'canopy-desktop-posthog-session-replay-sample-rate',
+    // A percentage ceiling: 100 leaves the build-time rate unchanged.
     launchDarklyDisabledDefaultValue: 100,
     launchDarklyEnabledUnavailableValue: 0,
+    // Hosted (PostHog): off in a local-only build.
     localOnlyDefaultValue: 0,
     ownership: 'interface',
     description:
@@ -115,8 +182,12 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyPostHogAutocaptureEnabled: {
     key: 'canopy-desktop-posthog-autocapture-enabled',
+    // Matches the capture flag. Release builds always bundle LaunchDarkly, so
+    // they fail closed and each environment opts in once its PostHog billing
+    // limit covers the added click events.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
+    // Hosted (PostHog): off in a local-only build.
     localOnlyDefaultValue: false,
     ownership: 'interface',
     description:
@@ -133,8 +204,17 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDigestsEnabled: {
     key: 'canopy-digests-enabled',
+    // No LaunchDarkly configuration at all means local development, tests, and
+    // the E2E harness — where the digest settings, list, detail, and share
+    // surfaces need to be reachable without standing up LaunchDarkly.
     launchDarklyDisabledDefaultValue: true,
+    // Configured but unreachable stays FAIL-CLOSED, and the asymmetry is the
+    // point: every deployed environment sets `LAUNCHDARKLY_SDK_KEY`, so an
+    // outage or an evaluation error there takes this branch, not the one
+    // above. That matters more for this flag than for a purely visual one —
+    // it also gates fan-out, which spends model budget and sends email.
     launchDarklyEnabledUnavailableValue: false,
+    // Hosted (Work Digests are generated and delivered by our cloud): off in a local-only build.
     localOnlyDefaultValue: false,
     ownership: 'both',
     description:
@@ -143,7 +223,14 @@ export const CLIENT_FEATURE_FLAGS = {
   canopyCloudSignInRequired: {
     key: 'canopy-cloud-sign-in-required',
     launchDarklyDisabledDefaultValue: false,
+    // Flipped false (CAN-934): guest mode lets a new user reach the shell with
+    // no account, so the sign-in wall no longer fails closed when LaunchDarkly
+    // is configured but has not returned a live value yet. The gate shows only
+    // while guest mode is off, which since protocol 32 is never true in a
+    // production build (docs/feature-flags.md), so this flag is a retirement
+    // candidate.
     launchDarklyEnabledUnavailableValue: false,
+    // Hosted (cloud account sign-in): off in a local-only build.
     localOnlyDefaultValue: false,
     ownership: 'interface',
     description:
@@ -151,6 +238,10 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopBillingSetupGate: {
     key: 'canopy-desktop-billing-setup-gate',
+    // A kill switch, on in every state: the gate has no Skip, so a wrongly
+    // confirmed "no billing source" would block every new chat until the
+    // next release. Turning it off restores the composer; the zero-credit
+    // composer fixes and the send refusal stay on.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: true,
     localOnlyDefaultValue: true,
@@ -162,10 +253,11 @@ export const CLIENT_FEATURE_FLAGS = {
     key: 'canopy-remote-web-preview',
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
+    // Remote Control needs the relay, so a local-only build never offers it.
     localOnlyDefaultValue: false,
     ownership: 'both',
     description:
-      "Lets paired desktop computers and phones open this computer's local web servers over Remote Control (CAN-7705, phones CAN-11031): this computer advertises web preview and dials loopback streams, and Settings → Remote access shows its switch (CAN-7712). Off by default until the controller's preview browser ships.",
+      "Lets paired desktop computers open this computer's local web servers over Remote Control (CAN-7705): this computer advertises web preview and dials loopback streams, and Settings → Remote access shows its switch (CAN-7712). Off by default until the controller's preview browser ships.",
   },
   canopyDesktopChatFormat4Promotion: {
     key: 'canopy-desktop-chat-format4-promotion',
@@ -194,17 +286,12 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       'Releases Antigravity from Labs: drops the Labs badge on Settings, Providers.',
   },
-  canopyDesktopIssueTrackerJira: {
-    key: 'canopy-desktop-issue-tracker-jira',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Offers Jira as an issue tracker: Settings → Jira, the saved connections a local run may read, saving them to the hosted store for cloud runs, and the project and organization issue tracker settings.',
-  },
   canopyDesktopClaudeTuiWorkers: {
     key: 'canopy-desktop-claude-tui-workers',
+    // Fails open when LaunchDarkly is not configured so local/self-hosted
+    // desktop builds preserve existing Claude Worker behavior. Once
+    // LaunchDarkly is configured, unavailable evaluation falls back to off and
+    // worker mode preferences are treated as read-only `canopy` overrides.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
     localOnlyDefaultValue: true,
@@ -214,6 +301,11 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopClaudeTuiChats: {
     key: 'canopy-desktop-claude-tui-chats',
+    // Fails open when LaunchDarkly is not configured so local/self-hosted
+    // desktop builds preserve existing Claude Code chat behavior. Once
+    // LaunchDarkly is configured, unavailable evaluation falls back to off and
+    // chat interface mode preferences are treated as read-only `canopy`
+    // overrides.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
     localOnlyDefaultValue: true,
@@ -223,6 +315,9 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopClaudeModAdmission: {
     key: 'canopy-desktop-claude-mod-admission',
+    // On when LaunchDarkly is not configured, so local development builds
+    // gate Mods by admission. Release builds bundle a LaunchDarkly client ID,
+    // so users get it only where the flag is enabled there.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
     localOnlyDefaultValue: true,
@@ -232,6 +327,8 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopClaudeModSurface: {
     key: 'canopy-desktop-claude-mod-surface',
+    // As admission: on when LaunchDarkly is not configured (local development),
+    // off when it is configured but unavailable. Needs admission on too.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
     localOnlyDefaultValue: true,
@@ -241,6 +338,9 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopChatVisuals: {
     key: 'canopy-desktop-chat-visuals',
+    // On when LaunchDarkly is not configured, so local development and tests
+    // exercise visuals; release builds always bundle a client ID. Fails closed
+    // when LaunchDarkly is configured but unavailable.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
     localOnlyDefaultValue: true,
@@ -250,8 +350,14 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyBillingEnabled: {
     key: 'canopy-billing-enabled',
+    // On when LaunchDarkly is not configured so local dev exercises billing
+    // surfaces without an LD setup. Still fails closed when LaunchDarkly is
+    // configured-but-unavailable, so deployed environments preserve today's
+    // behavior (AI-Credits gate for data sync)
+    // until the flag is explicitly enabled.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
+    // Hosted (billing): off in a local-only build.
     localOnlyDefaultValue: false,
     ownership: 'both',
     description:
@@ -259,6 +365,9 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopSuggestedPrompts: {
     key: 'canopy-desktop-suggested-prompts',
+    // Kill switch only: the feature degrades safely on its own (generic
+    // fallback prompts, inert hidden states), so both fallback modes stay
+    // enabled and LaunchDarkly can turn it off remotely if needed.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: true,
     localOnlyDefaultValue: true,
@@ -270,6 +379,7 @@ export const CLIENT_FEATURE_FLAGS = {
     key: 'canopy-shared-auto-model-routing',
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
+    // Hosted (Auto routing runs in our cloud): off in a local-only build.
     localOnlyDefaultValue: false,
     ownership: 'both',
     description:
@@ -279,6 +389,7 @@ export const CLIENT_FEATURE_FLAGS = {
     key: 'canopy-desktop-cloud-chats',
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
+    // Hosted (cloud chats): off in a local-only build.
     localOnlyDefaultValue: false,
     ownership: 'both',
     description:
@@ -288,15 +399,29 @@ export const CLIENT_FEATURE_FLAGS = {
     key: 'canopy-desktop-cloud-copy-installed-skills',
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
+    // Hosted (cloud copies of installed skills): off in a local-only build.
     localOnlyDefaultValue: false,
     ownership: 'both',
     description:
       "Temporary: a desktop cloud chat's picker offers skills installed from GitHub, a URL or a local folder for a private cloud copy (CAN-6943); main refuses them while off.",
   },
+  /**
+   * @deprecated Retained for shipped builds; no current code reads it. Free
+   * access is the only mode: the subscription tier system and its money
+   * movement were removed. Keep the declaration and the LaunchDarkly flag
+   * (serving `true`, client-side availability unchanged) until telemetry shows
+   * no live build older than that removal, then delete both.
+   */
   canopyFreeAccessEnabled: {
     key: 'canopy-free-access-enabled',
+    // CAN-3926. Older desktop and web builds read this flag directly. With
+    // LaunchDarkly not configured they present free mode; with LaunchDarkly
+    // configured but unavailable they present tier mode. The current server
+    // no longer moves subscription money in any flag state, so an OFF
+    // evaluation only changes what those older clients render.
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
+    // Hosted (billing (deprecated)): off in a local-only build.
     localOnlyDefaultValue: false,
     ownership: 'interface',
     description:
@@ -312,8 +437,12 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopSlackOrchestratorRequests: {
     key: 'canopy-desktop-slack-orchestrator-requests',
+    // On without LaunchDarkly, so local development shows and serves it; off
+    // when LaunchDarkly is configured but unavailable (CAN-7604).
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
+    // Hosted (Slack reaches this computer through the web): off in a
+    // local-only build.
     localOnlyDefaultValue: false,
     ownership: 'both',
     description:
@@ -321,6 +450,10 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopWebhookOrchestratorRequests: {
     key: 'canopy-desktop-webhook-orchestrator-requests',
+    // Off in every state until the channel ships (CAN-9004): without
+    // LaunchDarkly, when LaunchDarkly is configured but unavailable, and in a
+    // local-only build, since the channel reaches this computer through the
+    // web. Its row in Settings → Connections is hidden while it is off.
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     localOnlyDefaultValue: false,
@@ -330,6 +463,12 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopWebhookWorkflows: {
     key: 'canopy-desktop-webhook-workflows',
+    // Off in every state until workflow webhooks ship: without LaunchDarkly,
+    // when LaunchDarkly is configured but unavailable, and in a local-only
+    // build, since requests reach this computer through the web. It applies
+    // on top of the personal webhook flag: Workflow webhooks shows under
+    // Settings → Connections → Webhooks and on a workflow's Trigger tab only
+    // while both are on.
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     localOnlyDefaultValue: false,
@@ -337,24 +476,41 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       "Offers workflow webhooks: shows Workflow webhooks under Settings → Connections → Webhooks and on a workflow's Trigger tab, lets a person enable a workflow binding and its tokens, accepts the public workflow run and status endpoints, and desktop main serves a workflow webhook session's binding calls only while it is on.",
   },
+  // Phone voice calls (CAN-8781): a paired phone talks with this computer's
+  // voice agent on every desktop platform. On without LaunchDarkly, off
+  // when it is configured but unavailable.
   canopySharedPhoneVoiceCalls: {
     key: 'canopy-shared-phone-voice-calls',
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
+    // Hosted: a call reaches the computer through the device relay and gets
+    // its TURN credentials from our web server.
     localOnlyDefaultValue: false,
+    // Desktop main serves calls on it and the web core issues TURN
+    // credentials on it; phones learn of calls from `features.voiceCall`.
     ownership: 'core',
     description:
       'Phone voice calls: a paired phone talks with the voice agent on this computer (CAN-8781).',
   },
+  // Bot modes (CAN-10150): the one rollout switch for every Bot modes slice
+  // (instructions CAN-10153, enforcement, the mode picker). Off in every
+  // state until the release slice turns it on.
   canopyDesktopBotModes: {
     key: 'canopy-desktop-bot-modes',
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     localOnlyDefaultValue: false,
+    // Main reads it for instructions and enforcement; the renderer reads it
+    // for the mode picker, settings, the chat-header badge (CAN-10158) and
+    // the Decided rows (CAN-10156).
     ownership: 'both',
     description:
-      "Bot modes: each Bot's turn carries the instructions for its effective mode (read-only, asks first, decides small things or autopilot), with its enforcement, the Bot mode dialog, the mode in Bot settings and the default mode settings.",
+      "Bot modes: each Bot's turn carries the instructions for its effective mode (read-only, asks first, decides small things or autopilot), with its enforcement, the Bot mode dialog, the chat-header badge and the mode settings.",
   },
+  // Bot modes shell enforcement (CAN-10155): with canopyDesktopBotModes also
+  // on, a Bot's shell and native tool calls, scheduled commands and turns on
+  // harnesses without a per-call check follow its mode. A separate release
+  // gate: on only after builds and tests have their own tool (CAN-10170).
   canopyDesktopBotModesShell: {
     key: 'canopy-desktop-bot-modes-shell',
     launchDarklyDisabledDefaultValue: false,
@@ -364,73 +520,52 @@ export const CLIENT_FEATURE_FLAGS = {
     description:
       "Bot modes shell enforcement: below Autopilot a Bot's shell commands and unknown tools are refused, and its file writes stay in its folder and the temp folder.",
   },
-  canopyDesktopBotWork: {
-    key: 'canopy-desktop-bot-work',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      "Bot work: each Bot keeps a record of its work in a Work panel, can check in on due work, and needs the host's grant for an unprompted suggestion.",
-  },
-  canopyDesktopBotDecisions: {
-    key: 'canopy-desktop-bot-decisions',
-    launchDarklyDisabledDefaultValue: true,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: true,
-    ownership: 'core',
-    description:
-      'Bot decisions: a Bot opens a decision for the person, and the answer starts a turn in its chat.',
-  },
-  canopyDesktopPhoneDecisions: {
-    key: 'canopy-desktop-phone-decisions',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'core',
-    description:
-      "Decisions on the phone: the computer owner's paired phone lists, reads and answers Bot decisions over remote control.",
-  },
+  // Bot triggers (CAN-9823): the one release switch for every Bot triggers
+  // slice (the Triggers tab and settings CAN-10216, delivery, each source).
+  // Off in every state until the release.
   canopyDesktopBotTriggers: {
     key: 'canopy-desktop-bot-triggers',
     launchDarklyDisabledDefaultValue: false,
     launchDarklyEnabledUnavailableValue: false,
     localOnlyDefaultValue: false,
+    // The renderer shows the Triggers tab on it; main refuses a triggers
+    // save while it is off.
     ownership: 'both',
     description:
       "Bot triggers: a Bot's Triggers tab in its settings, where Linear, GitHub and webhook events are set up to start it.",
   },
+  // Live share (CAN-10118, D27): owners invite people by email to watch a
+  // worktree or Cowork entry on their computer. On without LaunchDarkly, off
+  // when it is configured but unavailable (Aaron Quirk, 2026-12-13). The web
+  // core evaluates it for the owner: it gates `core.liveShare.*` owner
+  // operations and the live-share relay token mint. A viewer with a live
+  // grant is never blocked by their own value.
   canopyLiveShare: {
     key: 'canopy-live-share',
     launchDarklyDisabledDefaultValue: true,
     launchDarklyEnabledUnavailableValue: false,
+    // Hosted: grants live on the web server and viewers reach the owner's
+    // computer through the device relay.
     localOnlyDefaultValue: false,
     ownership: 'core',
     description:
       'Live share: owners invite people by email to watch a worktree or Cowork entry on their computer, and the web server mints live-share relay tokens for those grants (CAN-10166).',
   },
-  canopySharedLiveArtifacts: {
-    key: 'canopy-shared-live-artifacts',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Live artifacts: sharing an app running on a local port with a team, an organization or anyone with the link, served through the artifact gateway (CAN-10935).',
-  },
-  canopySharedArtifactRename: {
-    key: 'canopy-shared-artifact-rename',
-    launchDarklyDisabledDefaultValue: false,
-    launchDarklyEnabledUnavailableValue: false,
-    localOnlyDefaultValue: false,
-    ownership: 'both',
-    description:
-      'Rename for a shared artifact, static or live, in the Artifacts page menu and the viewer menu (CAN-11170).',
-  },
 } as const satisfies Record<string, ClientFeatureFlagDefinition>;
 
+/**
+ * Convenience union of every registered flag's TypeScript handle (the
+ * property name on {@link CLIENT_FEATURE_FLAGS}). Useful in call sites that
+ * want to refer to a flag by its registry key rather than its LaunchDarkly
+ * string.
+ */
 export type ClientFeatureFlagName = keyof typeof CLIENT_FEATURE_FLAGS;
 
+/**
+ * Closed union of every LaunchDarkly key surfaced to clients. Type-level
+ * source of truth for IPC bridge declarations, web client hooks, and the
+ * `requiredFeatureFlag` marker on App Advisor action metadata.
+ */
 export type ClientFeatureFlagKey =
   (typeof CLIENT_FEATURE_FLAGS)[ClientFeatureFlagName]['key'];
 
@@ -439,8 +574,10 @@ type CoreOwnedFlag = Extract<
   { ownership: 'core' | 'both' }
 >;
 
+/** A flag core evaluates: owned by core or shared with interfaces. */
 export type CoreFeatureFlagKey = CoreOwnedFlag['key'];
 
+/** The keys `core.featureFlag.*` serves (CAN-4181). */
 export const CORE_FEATURE_FLAG_KEYS: ReadonlySet<CoreFeatureFlagKey> = new Set(
   Object.values(CLIENT_FEATURE_FLAGS)
     .filter((flag): flag is CoreOwnedFlag => flag.ownership !== 'interface')
@@ -453,6 +590,11 @@ export function isCoreFeatureFlagKey(key: string): key is CoreFeatureFlagKey {
   );
 }
 
+/**
+ * Map of every registered client-visible flag key to its evaluated value
+ * type. Extending the registry MUST extend this type so consumers cannot
+ * accidentally read an undeclared key.
+ */
 export type ClientFeatureFlagValues = {
   [CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopLabsEarlyAccess
@@ -465,8 +607,6 @@ export type ClientFeatureFlagValues = {
   [CLIENT_FEATURE_FLAGS.canopyDesktopLabsStatisticsPage
     .key]: LabsExperimentAvailability;
   [CLIENT_FEATURE_FLAGS.canopyDesktopLabsAuditTrailPage
-    .key]: LabsExperimentAvailability;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopLabsPromptStash
     .key]: LabsExperimentAvailability;
   [CLIENT_FEATURE_FLAGS.canopyDesktopLabsCustomizeDiscovery
     .key]: LabsExperimentAvailability;
@@ -483,7 +623,6 @@ export type ClientFeatureFlagValues = {
   [CLIENT_FEATURE_FLAGS.canopyDesktopChatFormat4Promotion.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopChatFormat4Sweep.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopIssueTrackerJira.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiChats.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModAdmission.key]: boolean;
@@ -502,19 +641,36 @@ export type ClientFeatureFlagValues = {
   [CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopBotWork.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopBotDecisions.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopyDesktopPhoneDecisions.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key]: boolean;
   [CLIENT_FEATURE_FLAGS.canopyLiveShare.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopySharedLiveArtifacts.key]: boolean;
-  [CLIENT_FEATURE_FLAGS.canopySharedArtifactRename.key]: boolean;
 };
 
+/**
+ * Default mode used when creating an in-code fallback snapshot.
+ *
+ * - `launchdarkly_disabled` means LaunchDarkly is not configured, so the app
+ *   should preserve its non-LaunchDarkly behavior.
+ * - `launchdarkly_enabled_unavailable` means LaunchDarkly is configured but
+ *   the evaluator cannot supply data yet. This should usually be the more
+ *   conservative value. Desktop uses this until the first successful
+ *   evaluation and then keeps the last live value across transient
+ *   LaunchDarkly failures. Web server evaluation uses this on each
+ *   communication failure.
+ */
 export type FeatureFlagDefaultMode =
   | 'launchdarkly_disabled'
   | 'launchdarkly_enabled_unavailable';
 
+/**
+ * Default values used when LaunchDarkly is not configured for the current
+ * runtime. The keys here MUST match the runtime evaluator's projection so
+ * consumers always see a full set of flag values.
+ *
+ * The object is `readonly` at the type level but consumers MUST NOT mutate
+ * it directly. Use {@link getClientFeatureFlagDefaults} or
+ * {@link getDefaultFeatureFlagSnapshot} to obtain a fresh object whose
+ * `values` can be safely mutated by the caller.
+ */
 export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFlagValues =
   {
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsEarlyAccess.key]:
@@ -534,9 +690,6 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsAuditTrailPage.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsAuditTrailPage
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsPromptStash.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsPromptStash
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsCustomizeDiscovery.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsCustomizeDiscovery
@@ -578,9 +731,6 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopIssueTrackerJira.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopIssueTrackerJira
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers
@@ -636,28 +786,23 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS: ClientFeatureFl
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell
         .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopBotWork.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopBotWork
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopBotDecisions.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopBotDecisions
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopPhoneDecisions.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopPhoneDecisions
-        .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers
         .launchDarklyDisabledDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyLiveShare.key]:
       CLIENT_FEATURE_FLAGS.canopyLiveShare.launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedLiveArtifacts.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedLiveArtifacts
-        .launchDarklyDisabledDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedArtifactRename.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedArtifactRename
-        .launchDarklyDisabledDefaultValue,
   };
 
+/**
+ * Fallback values used while LaunchDarkly is configured but unavailable.
+ * Desktop uses these until it has a live value cached; web server evaluation
+ * uses them on each LaunchDarkly communication failure.
+ *
+ * The object is `readonly` at the type level but consumers MUST NOT mutate
+ * it directly. Use {@link getClientFeatureFlagDefaults} or
+ * {@link getDefaultFeatureFlagSnapshot} to obtain a fresh object whose
+ * `values` can be safely mutated by the caller.
+ */
 export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: ClientFeatureFlagValues =
   {
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsEarlyAccess.key]:
@@ -677,9 +822,6 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
         .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsAuditTrailPage.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsAuditTrailPage
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsPromptStash.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsPromptStash
         .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsCustomizeDiscovery.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsCustomizeDiscovery
@@ -723,9 +865,6 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased
         .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopIssueTrackerJira.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopIssueTrackerJira
-        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers
         .launchDarklyEnabledUnavailableValue,
@@ -780,28 +919,22 @@ export const CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS: Clie
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell
         .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopBotWork.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopBotWork
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopBotDecisions.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopBotDecisions
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopPhoneDecisions.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopPhoneDecisions
-        .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers
         .launchDarklyEnabledUnavailableValue,
     [CLIENT_FEATURE_FLAGS.canopyLiveShare.key]:
       CLIENT_FEATURE_FLAGS.canopyLiveShare.launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedLiveArtifacts.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedLiveArtifacts
-        .launchDarklyEnabledUnavailableValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedArtifactRename.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedArtifactRename
-        .launchDarklyEnabledUnavailableValue,
   };
 
+/**
+ * Values used in a local-only desktop build (docs/local-only-build.md),
+ * whatever LaunchDarkly is configured to. Only hosted flags differ from
+ * {@link CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS}. Web never reads
+ * this map.
+ *
+ * The object is `readonly` at the type level but consumers MUST NOT mutate
+ * it directly. Use {@link getLocalOnlyClientFeatureFlagDefaults}.
+ */
 export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
   {
     [CLIENT_FEATURE_FLAGS.canopyDesktopSplitStepOnboarding.key]:
@@ -821,8 +954,6 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsAuditTrailPage.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsAuditTrailPage
         .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopLabsPromptStash.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopLabsPromptStash.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopLabsCustomizeDiscovery.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopLabsCustomizeDiscovery
         .localOnlyDefaultValue,
@@ -855,8 +986,6 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
     [CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased
         .localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopIssueTrackerJira.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopIssueTrackerJira.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiChats.key]:
@@ -898,29 +1027,26 @@ export const CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS: ClientFeatureFlagValues =
       CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopBotWork.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopBotWork.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopBotDecisions.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopBotDecisions.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopyDesktopPhoneDecisions.key]:
-      CLIENT_FEATURE_FLAGS.canopyDesktopPhoneDecisions.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.key]:
       CLIENT_FEATURE_FLAGS.canopyDesktopBotTriggers.localOnlyDefaultValue,
     [CLIENT_FEATURE_FLAGS.canopyLiveShare.key]:
       CLIENT_FEATURE_FLAGS.canopyLiveShare.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedLiveArtifacts.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedLiveArtifacts.localOnlyDefaultValue,
-    [CLIENT_FEATURE_FLAGS.canopySharedArtifactRename.key]:
-      CLIENT_FEATURE_FLAGS.canopySharedArtifactRename.localOnlyDefaultValue,
   };
 
+/** A fresh copy of {@link CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS}. */
 export function getLocalOnlyClientFeatureFlagDefaults(): ClientFeatureFlagValues {
   return { ...CLIENT_FEATURE_FLAG_LOCAL_ONLY_DEFAULTS };
 }
 
+/**
+ * Backward-compatible alias for defaults used when LaunchDarkly is not
+ * configured. Prefer the explicit default maps in new code so call sites make
+ * the LaunchDarkly mode clear.
+ */
 export const CLIENT_FEATURE_FLAG_DEFAULTS =
   CLIENT_FEATURE_FLAG_LAUNCHDARKLY_DISABLED_DEFAULTS;
 
+/** Flag keys whose values are Labs experiment availabilities. */
 export const LABS_EXPERIMENT_FLAG_KEYS: ReadonlySet<string> = new Set([
   CLIENT_FEATURE_FLAGS.canopyDesktopLabsEarlyAccess.key,
   CLIENT_FEATURE_FLAGS.canopyDesktopLabsLocalSandbox.key,
@@ -928,7 +1054,6 @@ export const LABS_EXPERIMENT_FLAG_KEYS: ReadonlySet<string> = new Set([
   CLIENT_FEATURE_FLAGS.canopyDesktopLabsBots.key,
   CLIENT_FEATURE_FLAGS.canopyDesktopLabsStatisticsPage.key,
   CLIENT_FEATURE_FLAGS.canopyDesktopLabsAuditTrailPage.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopLabsPromptStash.key,
   CLIENT_FEATURE_FLAGS.canopyDesktopLabsCustomizeDiscovery.key,
   CLIENT_FEATURE_FLAGS.canopyDesktopLabsSteerByDefault.key,
 ]);
@@ -952,6 +1077,12 @@ export function getClientFeatureFlagDefaultValue(
   return getClientFeatureFlagDefaults(mode)[key];
 }
 
+/**
+ * Returns true only when a snapshot carries an explicitly enabled flag value
+ * from a configured LaunchDarkly lifecycle. This is useful for dark-launched
+ * surfaces that must stay hidden when LaunchDarkly is absent, even if the
+ * flag's LaunchDarkly-disabled default preserves older behavior elsewhere.
+ */
 export function isClientFeatureFlagConfirmedEnabled(
   snapshot: Pick<FeatureFlagSnapshot, 'status' | 'values'>,
   key: ClientFeatureFlagKey,
@@ -967,12 +1098,37 @@ function inferDefaultModeFromStatus(
     : 'launchdarkly_enabled_unavailable';
 }
 
+/**
+ * Lifecycle status of a feature flag snapshot.
+ *
+ * - `not_configured` — LaunchDarkly is not configured for the current
+ *   runtime; LaunchDarkly-disabled defaults are in effect.
+ * - `initializing` — the evaluator is starting and has not produced a
+ *   verdict yet; LaunchDarkly-enabled unavailable fallbacks are in effect
+ *   unless the evaluator deliberately preserves prior live values.
+ * - `ready` — the evaluator has returned at least one verdict and the
+ *   snapshot reflects live LaunchDarkly state.
+ * - `error` — the evaluator hit an error. Values are the evaluator's chosen
+ *   fallback values: desktop may preserve prior live values, while web server
+ *   evaluation uses LaunchDarkly-enabled unavailable fallbacks.
+ */
 export type FeatureFlagSnapshotStatus =
   | 'not_configured'
   | 'initializing'
   | 'ready'
   | 'error';
 
+/**
+ * Wire envelope used by both desktop main → renderer and web server →
+ * client to deliver feature flag verdicts.
+ *
+ * `updatedAt` is an ISO-8601 string so the snapshot is JSON-serializable
+ * across IPC and HTTP boundaries without timezone ambiguity. `initialized`
+ * stays `false` until the underlying evaluator has produced at least one
+ * verdict, even when `values` already holds defaults — consumers that need
+ * to distinguish "default while initializing" from "default after error"
+ * MUST inspect `status` instead of `initialized`.
+ */
 export interface FeatureFlagSnapshot {
   values: ClientFeatureFlagValues;
   status: FeatureFlagSnapshotStatus;
@@ -981,6 +1137,20 @@ export interface FeatureFlagSnapshot {
   error: string | null;
 }
 
+/**
+ * Build a fresh snapshot whose `values` is a brand-new object cloned from the
+ * appropriate default map for the supplied status. Callers can safely mutate
+ * the returned snapshot without affecting a registry default or any other
+ * outstanding snapshot.
+ *
+ * @param status Defaults to `'not_configured'` — the right answer for
+ *   callers that simply need a baseline before the evaluator initializes.
+ * @param error Defaults to `null`; supply a string when minting a snapshot
+ *   that represents an evaluator failure.
+ * @param mode Defaults from `status`: `not_configured` uses
+ *   `launchdarkly_disabled`, while every other status uses
+ *   `launchdarkly_enabled_unavailable`.
+ */
 export function getDefaultFeatureFlagSnapshot(
   status: FeatureFlagSnapshotStatus = 'not_configured',
   error: string | null = null,

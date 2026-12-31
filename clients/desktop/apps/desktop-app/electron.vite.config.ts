@@ -22,13 +22,7 @@ import {
   readLocalOnlyBuildEnv,
   readSelfHostBuildEnv,
 } from '../../scripts/lib/local-only-build-env.mjs';
-import {
-  existsSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  writeFileSync,
-} from 'fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'path';
@@ -51,32 +45,13 @@ import {
 } from './src/main/build/renderer-react-work-hook';
 import { rendererStylesheetCredentialPlugin } from './src/main/build/renderer-stylesheet-credentials';
 import {
-  actionCatalogLeaf,
+  botProposalsLeaf,
   mainModuleLeafOptions,
   type MainModuleLeaf,
 } from './src/main/build/main-module-leaf';
 import { sandboxedPreloadsPlugin } from './src/main/build/sandboxed-preloads';
-import { separateMainFilesPlugin } from './src/main/build/separate-main-files';
 
-const ARROW_IN_CLASS_PROPERTY =
-  'Unable to transform arrow inside class property';
-
-function transformMainArrows(
-  code: string,
-  id: string,
-  plugins: string[],
-): ReturnType<typeof transformSync> {
-  return transformSync(code, {
-    plugins,
-    sourceMaps: true,
-    inputSourceMap: false,
-    babelrc: false,
-    configFile: false,
-    filename: id,
-    sourceType: 'unambiguous',
-  });
-}
-
+// Keep Babel's syntax tree bounded to one module rather than the whole main chunk.
 function mainBytecodeArrowsPlugin(): Plugin {
   return {
     name: 'canopy:main-bytecode-arrows',
@@ -86,22 +61,15 @@ function mainBytecodeArrowsPlugin(): Plugin {
       order: 'post',
       handler(code, id): TransformResult {
         if (!code.includes('=>')) return null;
-        let result: ReturnType<typeof transformSync>;
-        try {
-          result = transformMainArrows(code, id, [
-            '@babel/plugin-transform-arrow-functions',
-          ]);
-        } catch (error) {
-          if (
-            !(error instanceof Error) ||
-            !error.message.includes(ARROW_IN_CLASS_PROPERTY)
-          )
-            throw error;
-          result = transformMainArrows(code, id, [
-            '@babel/plugin-transform-class-properties',
-            '@babel/plugin-transform-arrow-functions',
-          ]);
-        }
+        const result = transformSync(code, {
+          plugins: ['@babel/plugin-transform-arrow-functions'],
+          sourceMaps: true,
+          inputSourceMap: false,
+          babelrc: false,
+          configFile: false,
+          filename: id,
+          sourceType: 'unambiguous',
+        });
         return result?.code == null
           ? null
           : { code: result.code, map: result.map };
@@ -190,6 +158,8 @@ const configDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(configDir, '..', '..');
 const webEnvPath = resolve(repoRoot, 'apps/web/.env');
 const desktopDevEnvPath = resolve(repoRoot, '.cache/desktop-dev-env.json');
+// The renderer watcher also sees files outside its root through workspace
+// imports. Test-only changes must not reload the renderer or rebuild main/preload.
 const devWatchIgnorePatterns = [
   '**/apps/web/**',
   '**/__tests__/**',
@@ -421,7 +391,14 @@ function formatCanopyCloudBaseUrlLog(value: string, source: string): string {
   return `[desktop dev] CANOPY_CLOUD_BASE_URL=${value || '(not configured)'} (${source})`;
 }
 
+// The local-only build profile (docs/local-only-build.md). When it is on the
+// build forces every hosted service value empty, whatever the environment
+// says, so a production local-only bundle does not even contain the keys.
+// scripts/lib/local-only-build-env.mjs is the one parser every bundler shares.
 const localOnlyBuild = readLocalOnlyBuildEnv(process.env);
+// The self-host profile keeps the cloud on, pointed at the self-hosted
+// server, and turns every third-party hosted service off like local-only.
+// The parser rejects both profiles together.
 const selfHostBuild = readSelfHostBuildEnv(process.env);
 const hostedServicesOff = localOnlyBuild || selfHostBuild;
 
@@ -430,6 +407,8 @@ function readCanopyCloudBaseUrlForBuild(mode: string): string {
     return '';
   }
   if (selfHostBuild) {
+    // Required in every mode: a self-host build never falls back to the
+    // apps/web dev server, and the shared parser validates the URL.
     const selfHostBaseUrl = readCloudBaseUrlForBundle(process.env);
     if (mode !== 'production') {
       process.stdout.write(
@@ -497,6 +476,10 @@ function createDependencyVersionDefines(mode: string): Record<string, string> {
     __CANOPY_RELEASE_FLAVOR__: JSON.stringify(
       readEnvString('CANOPY_RELEASE_FLAVOR', 'stable'),
     ),
+    // Per-build UD OAuth environment. Production releases inject `production`;
+    // local dev and internal/staging builds default to `staging` so they use
+    // the staging UD endpoints. Overridable at runtime via
+    // `CANOPY_UD_OAUTH_ENV` in dev.
     __CANOPY_UD_OAUTH_ENV__: JSON.stringify(
       readEnvString(
         'CANOPY_UD_OAUTH_ENV',
@@ -519,6 +502,8 @@ function createDependencyVersionDefines(mode: string): Record<string, string> {
 
 function createDesktopInstrumentationDefines(): Record<string, string> {
   return {
+    // Release workflows always set CANOPY_VERSION, and electron-builder
+    // packages the same value.
     __CANOPY_APP_VERSION__: JSON.stringify(
       readEnvString('CANOPY_VERSION', pkg.version ?? ''),
     ),
@@ -545,15 +530,36 @@ const desktopFeatureFlagDefines = {
   ),
 };
 
+/**
+ * Client secret for Canopy's pre-registered Google "Desktop app" OAuth client
+ * (ECW-8473). Google requires it at token exchange even for installed apps,
+ * while documenting that in this context the secret "is obviously not treated
+ * as a secret". Injected into the Electron main bundle only — the curated MCP
+ * catalog must never carry credentials, and neither preload nor the renderer
+ * needs this value.
+ */
 const googleOAuthMainDefines = {
   __CANOPY_GOOGLE_OAUTH_CLIENT_SECRET__: JSON.stringify(
     readEnvString('CANOPY_GOOGLE_OAUTH_CLIENT_SECRET'),
   ),
 };
 
+// Keep the build policy independent of the compiler host. Each bundle checks
+// the platform exposed by the running app, including Linux.
 const ollamaEnabled = readEnvBoolean('CANOPY_OLLAMA_ENABLED', true);
 
+// Build-time gate for UI-automation/E2E-only code paths. Compiled to `false`
+// in every normal/production build so the gated mock/redirect/stabilizer
+// branches are dead-code-eliminated and cannot be triggered by a runtime
+// environment variable. Only an explicit `CANOPY_E2E_BUILD=1` build sets it —
+// the strict `=== '1'` check must stay in lockstep with
+// scripts/build-builtin-actions.mjs and scripts/build-cli.mjs so a single
+// CANOPY_E2E_BUILD value can never produce a split-brain artifact where the
+// Electron bundles are mocked but the action/CLI bundles are not.
 const isE2eBuild = process.env.CANOPY_E2E_BUILD === '1';
+// Performance diagnostics need maps for raw CPU profiles to resolve back to
+// application sources. Separate maps do not alter the executed bundle and are
+// enabled only for the dedicated E2E performance build.
 const performanceSourceMapsEnabled =
   isE2eBuild && process.env.CANOPY_PERFORMANCE_SOURCEMAPS === '1';
 const e2eDefineUrl = (name: string): string => {
@@ -566,12 +572,12 @@ const desktopE2eDefines = {
   __CANOPY_LINEAR_API_BASE_URL__: localOnlyBuild
     ? 'undefined'
     : e2eDefineUrl('CANOPY_LINEAR_API_BASE_URL'),
-  __CANOPY_JIRA_API_BASE_URL__: localOnlyBuild
-    ? 'undefined'
-    : e2eDefineUrl('CANOPY_JIRA_API_BASE_URL'),
   __CANOPY_POSTHOG_STUB_URL__: e2eDefineUrl('CANOPY_POSTHOG_STUB_URL'),
 };
 
+// Release builds set CANOPY_RENDERER_SOURCEMAPS to emit hidden main and renderer maps
+// for the PostHog sourcemap upload; scripts/clean-renderer-sourcemaps.mjs
+// removes them before packaging.
 const rendererSourceMapsEnabled = readEnvBoolean(
   'CANOPY_RENDERER_SOURCEMAPS',
   false,
@@ -641,6 +647,7 @@ function bytecodeJsFallbackPlugin(entries: BytecodeFallbackEntry[]): Plugin {
           continue;
         }
         if (!existsSync(bytecodePath)) {
+          // Dev builds have no bytecode, so the entry is the whole bundle.
           renameSync(entryPath, fallbackPath);
           writeFileSync(entryPath, mainEntrySource(entry.fallbackFile));
           continue;
@@ -709,6 +716,8 @@ function bytecodeJsFallbackPlugin(entries: BytecodeFallbackEntry[]): Plugin {
   };
 }
 
+// Standalone utility-process entries. They must remain plain CJS siblings of
+// the main bundle so Electron can fork them in dev and packaged builds.
 const codeGraphWorkerEntry = resolve(
   repoRoot,
   'apps/desktop-app/src/main/code-graph/build-worker.ts',
@@ -741,9 +750,19 @@ const codexPluginMaterializationWorkerEntry = resolve(
   repoRoot,
   'apps/desktop-app/src/main/plugins/codex-plugin-materialization-worker.ts',
 );
+const chatSearchQueryWorkerEntry = resolve(
+  repoRoot,
+  'apps/desktop-app/src/main/chat-search/query-worker.ts',
+);
+
+const chatSearchIndexWorkerEntry = resolve(
+  repoRoot,
+  'apps/desktop-app/src/main/chat-search/index-worker.ts',
+);
+
 const externalProjectsStoreReadWorkerEntry = resolve(
   repoRoot,
-  'packages/core-runtime/src/node/external-projects/store-read-worker.ts',
+  'apps/desktop-app/src/main/external-projects/store-read-worker.ts',
 );
 
 const ledgerStorageWorkerEntry = resolve(
@@ -756,11 +775,6 @@ const w5CommitLogWorkerEntry = resolve(
   'apps/core-daemon/src/w5-commit-log-worker.ts',
 );
 
-const sqliteStoreWorkerEntry = resolve(
-  repoRoot,
-  'apps/core-daemon/src/sqlite-store-worker.ts',
-);
-
 const chatLearningWorkerEntry = resolve(
   repoRoot,
   'apps/desktop-app/src/main/memory/local/transcript-learning-worker.ts',
@@ -769,14 +783,6 @@ const chatLearningWorkerEntry = resolve(
 const localMemoryParseWorkerEntry = resolve(
   repoRoot,
   'apps/desktop-app/src/main/memory/local/parse-worker.ts',
-);
-const telemetryMaskingWorkerEntry = resolve(
-  repoRoot,
-  'apps/desktop-app/src/main/services/telemetry-masking-worker.ts',
-);
-const skillTextScreenWorkerEntry = resolve(
-  repoRoot,
-  'apps/desktop-app/src/main/skills/skill-text-screen-worker.ts',
 );
 const linuxWriterInspectionWorkerEntry = resolve(
   repoRoot,
@@ -795,7 +801,7 @@ const interruptedWorkScanWorkerEntry = resolve(
 
 const archiveIoWorkerEntry = resolve(
   repoRoot,
-  'apps/desktop-app/src/main/archive/desktop-archive-io-worker.ts',
+  'apps/desktop-app/src/main/archive/archive-io-worker.ts',
 );
 
 const cursorRuntimeHashWorkerEntry = resolve(
@@ -808,16 +814,53 @@ const daemonSealWorkerEntry = resolve(
   'apps/desktop-app/src/main/canopy-runtime/daemon-seal-worker.ts',
 );
 
-const claudePluginCheckWorkerEntry = resolve(
-  repoRoot,
-  'apps/desktop-app/src/main/canopy-runtime/claude-plugin-check-worker.ts',
-);
-
 const openCodeSchemaValidationWorkerEntry = resolve(
   repoRoot,
   'apps/desktop-app/src/main/opencode/schema-validation-worker.ts',
 );
 
+// Emits utility workers as standalone plain-CJS bundles beside the main
+// bundle. The code-graph worker keeps synchronous graph construction off main;
+// the pipeline process host keeps action spawning and output drains off main.
+//
+// Why a separate esbuild pass instead of a second `main` rollup input:
+//   1. The `main` build sets `output.inlineDynamicImports: true` (load-bearing
+//      — it keeps the pipeline-executor circular dependency's dynamic import
+//      resolving in-module under bytecode). Rollup forbids
+//      `inlineDynamicImports` with more than one input, so the worker cannot be
+//      added to `main.rollupOptions.input` without dismantling that setting and
+//      re-verifying the whole packaged main bundle. Building the worker
+//      separately keeps main's proven output byte-for-byte unchanged.
+//   2. `utilityProcess.fork` must load a normal JS module. Adding the worker to
+//      the main build would route it through this repo's bytecode plugin
+//      (`chunkAlias: []` ⇒ transformAllChunks), and electron-vite bytecode
+//      chunks "can load without their CommonJS exports intact" (see the main
+//      build's `inlineDynamicImports` comment) — an unnecessary risk for a
+//      forked entry. This pass emits plain CJS with no bytecode, so the fork
+//      loads a normal module in dev and packaged builds alike.
+//
+// `web-tree-sitter` and `typescript` stay external (never bundled): bundling
+// web-tree-sitter breaks its Emscripten env detection (a hard CLAUDE.md
+// packaging invariant), and both are already externalized by the main bundle,
+// so the forked worker — a sibling in `out/main/` — resolves them from the same
+// node_modules. Node builtins are external by default under `platform: 'node'`.
+//
+// `electron` and the Electron-adjacent packages stay external too, and
+// bundling them is *never* correct. The npm `electron` package is a CLI
+// launcher stub: its module body runs `getElectronPath()` eagerly at load,
+// which checks `existsSync(path.join(__dirname, 'path.txt'))`. Once inlined,
+// `__dirname` is the worker's own output dir, so that check can never succeed
+// and the stub "downloads Electron" via
+// `spawnSync(process.execPath, [path.join(__dirname, 'install.js')])`. Inside a
+// utilityProcess `process.execPath` is the Electron Helper binary and
+// `install.js` does not exist, so the worker dies at load — before it can
+// register a message handler — and in dev Electron boots its default app and
+// shows an "Unable to find Electron app" modal. In a real utilityProcess
+// `require('electron')` resolves to the process-scoped built-in rather than
+// node_modules, so externalizing is also the semantically correct choice for
+// any worker that legitimately needs it. `scripts/check-electron-boundary.mjs`
+// separately enforces that no worker's module graph reaches Electron at all;
+// this external list is the belt to that guard's braces.
 const browserProfileInventoryWorkerEntry = resolve(
   repoRoot,
   'apps/desktop-app/src/main/browser/inventory-worker.ts',
@@ -829,9 +872,15 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
     name: 'canopy:utility-workers',
     apply: 'build',
     configResolved(config): void {
+      // The real resolved main outDir (honors the E2E private out root and
+      // however electron-vite resolves the root), so the worker always lands
+      // beside `index.js` without re-deriving the path.
       resolvedOutDir = config.build.outDir;
     },
     buildStart(): void {
+      // Retrigger the main dev-watch build when the worker entry changes so a
+      // fresh worker is re-emitted; the entry's imports already live in main's
+      // graph and retrigger on their own.
       this.addWatchFile(browserProfileInventoryWorkerEntry);
       this.addWatchFile(codeGraphWorkerEntry);
       this.addWatchFile(codeGraphReadWorkerEntry);
@@ -841,38 +890,20 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
       this.addWatchFile(claudeProcessHostWorkerEntry);
       this.addWatchFile(providerProcessHostWorkerEntry);
       this.addWatchFile(codexPluginMaterializationWorkerEntry);
+      this.addWatchFile(chatSearchQueryWorkerEntry);
+      this.addWatchFile(chatSearchIndexWorkerEntry);
       this.addWatchFile(externalProjectsStoreReadWorkerEntry);
       this.addWatchFile(ledgerStorageWorkerEntry);
       this.addWatchFile(w5CommitLogWorkerEntry);
-      this.addWatchFile(sqliteStoreWorkerEntry);
-      const store = resolve(
-        repoRoot,
-        'packages/core-runtime/src/node/sqlite-store',
-      );
-      for (const entry of readdirSync(store, { withFileTypes: true })) {
-        if (entry.isFile() && entry.name.endsWith('.ts'))
-          this.addWatchFile(resolve(store, entry.name));
-      }
       this.addWatchFile(interruptedWorkScanWorkerEntry);
       this.addWatchFile(archiveIoWorkerEntry);
       this.addWatchFile(localMemoryParseWorkerEntry);
-      this.addWatchFile(telemetryMaskingWorkerEntry);
-      this.addWatchFile(skillTextScreenWorkerEntry);
-      this.addWatchFile(
-        resolve(repoRoot, 'packages/ui-shared/src/lib/skill-byte-screen.ts'),
-      );
       this.addWatchFile(linuxWriterInspectionWorkerEntry);
+      // Import-free by design, so nothing in main's graph retriggers it.
       this.addWatchFile(cursorRuntimeHashWorkerEntry);
       this.addWatchFile(daemonSealWorkerEntry);
-      this.addWatchFile(claudePluginCheckWorkerEntry);
       this.addWatchFile(
         resolve(repoRoot, 'apps/desktop-app/src/main/lib/app-detection.ts'),
-      );
-      this.addWatchFile(
-        resolve(
-          repoRoot,
-          'apps/desktop-app/src/main/canopy-runtime/cloud-signers.ts',
-        ),
       );
       this.addWatchFile(
         resolve(
@@ -880,18 +911,14 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
           'apps/desktop-app/src/main/lib/pr-split-planner-prompt.ts',
         ),
       );
-      this.addWatchFile(
-        resolve(
-          repoRoot,
-          'apps/desktop-app/src/main/app-advisor/system-prompt.ts',
-        ),
-      );
+      // The Bot run restart resume leaf left main's graph (CAN-10055).
       this.addWatchFile(
         resolve(
           repoRoot,
           'apps/desktop-app/src/main/pipelines/bot-run-restart-resume.ts',
         ),
       );
+      // The shared-Bot update leaf's modules left main's graph (CAN-10050).
       for (const leafSource of [
         'shared-bot-update-logic.ts',
         'bot-update.ts',
@@ -901,9 +928,10 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
         this.addWatchFile(
           resolve(repoRoot, 'apps/desktop-app/src/main/bots/share', leafSource),
         );
-      const leaf = actionCatalogLeaf(repoRoot);
-      for (const source of [leaf.entry, ...leaf.owned])
-        this.addWatchFile(source);
+      // The Bot proposals leaf's modules left main's graph (CAN-10058).
+      const proposalsLeaf = botProposalsLeaf(repoRoot);
+      for (const leafSource of [proposalsLeaf.entry, ...proposalsLeaf.owned])
+        this.addWatchFile(leafSource);
       this.addWatchFile(
         resolve(
           repoRoot,
@@ -912,7 +940,6 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
       );
     },
     async writeBundle(): Promise<void> {
-      const catalog = actionCatalogLeaf(repoRoot);
       const results = await Promise.all(
         [
           {
@@ -952,6 +979,14 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
             outfile: 'codex-plugin-materialization-worker.js',
           },
           {
+            entry: chatSearchQueryWorkerEntry,
+            outfile: 'chat-search-query-worker.js',
+          },
+          {
+            entry: chatSearchIndexWorkerEntry,
+            outfile: 'chat-search-index-worker.js',
+          },
+          {
             entry: externalProjectsStoreReadWorkerEntry,
             outfile: 'external-projects-store-read-worker.js',
           },
@@ -964,24 +999,12 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
             outfile: 'w5-commit-log-worker.js',
           },
           {
-            entry: sqliteStoreWorkerEntry,
-            outfile: 'sqlite-store-worker.js',
-          },
-          {
             entry: chatLearningWorkerEntry,
             outfile: 'local-memory-chat-learning-worker.js',
           },
           {
             entry: localMemoryParseWorkerEntry,
             outfile: 'local-memory-parse-worker.js',
-          },
-          {
-            entry: telemetryMaskingWorkerEntry,
-            outfile: 'telemetry-masking-worker.js',
-          },
-          {
-            entry: skillTextScreenWorkerEntry,
-            outfile: 'skill-text-screen-worker.js',
           },
           {
             entry: linuxWriterInspectionWorkerEntry,
@@ -1008,10 +1031,6 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
             outfile: 'daemon-seal-worker.js',
           },
           {
-            entry: claudePluginCheckWorkerEntry,
-            outfile: 'claude-plugin-check-worker.js',
-          },
-          {
             entry: openCodeSchemaValidationWorkerEntry,
             outfile: 'opencode-schema-validation-worker.js',
           },
@@ -1023,6 +1042,7 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
             outfile: 'app-detection.js',
           },
           {
+            // Stateless prompt text loaded by lib/pr-split-planner.ts (CAN-9912).
             entry: resolve(
               repoRoot,
               'apps/desktop-app/src/main/lib/pr-split-planner-prompt.ts',
@@ -1030,13 +1050,9 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
             outfile: 'pr-split-planner-prompt.js',
           },
           {
-            entry: resolve(
-              repoRoot,
-              'apps/desktop-app/src/main/app-advisor/system-prompt.ts',
-            ),
-            outfile: 'system-prompt.js',
-          },
-          {
+            // Bot run restart resume, loaded on first use by
+            // pipelines/bot-run-usage-resume.ts (CAN-10055). Main's
+            // data dir, atomic write and Bot reads come in through `io`.
             entry: resolve(
               repoRoot,
               'apps/desktop-app/src/main/pipelines/bot-run-restart-resume.ts',
@@ -1044,6 +1060,9 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
             outfile: 'bot-run-restart-resume.js',
           },
           {
+            // Shared-Bot update logic, loaded on first use by
+            // bots/share/shared-bot-update-logic-lazy.ts (CAN-10050). Main's
+            // error class and `provenance` come in through dependencies.
             entry: resolve(
               repoRoot,
               'apps/desktop-app/src/main/bots/share/shared-bot-update-logic.ts',
@@ -1051,6 +1070,10 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
             outfile: 'shared-bot-update-logic.js',
           },
           {
+            // Per-chat account pins, loaded on first use by
+            // account-proxy/chat-pins-lazy.ts (CAN-10365). Main's proxy
+            // service, paths, writes and logging come in through
+            // setChatPinsIo.
             entry: resolve(
               repoRoot,
               'apps/desktop-app/src/main/account-proxy/chat-pins.ts',
@@ -1058,16 +1081,12 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
             outfile: 'chat-pins.js',
           },
           {
-            entry: resolve(
-              repoRoot,
-              'apps/desktop-app/src/main/canopy-runtime/cloud-signers.ts',
-            ),
-            outfile: 'cloud-signers.js',
-          },
-          {
-            entry: catalog.entry,
-            outfile: 'action-catalog.js',
-            leaf: catalog,
+            // Bot proposals, loaded on first use by lib/bot-proposals-lazy.ts
+            // (CAN-10058). The file holds the three proposals modules only and
+            // takes every other module from main (build/main-module-leaf.ts).
+            entry: botProposalsLeaf(repoRoot).entry,
+            outfile: 'bot-proposals-logic.js',
+            leaf: botProposalsLeaf(repoRoot),
           },
         ].map(
           ({
@@ -1090,6 +1109,8 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
               minify: true,
               sourcemap: performanceSourceMapsEnabled,
               logLevel: 'warning',
+              // Reuse main's workspace + brand aliases so `@canopy/*` and the
+              // materialized brand module resolve identically to the main bundle.
               alias: aliases,
               external: [
                 'electron',
@@ -1098,10 +1119,17 @@ function utilityWorkerPlugin(define: Record<string, string>): Plugin {
                 '@electron-toolkit/utils',
                 'web-tree-sitter',
                 'typescript',
+                // Speech engines, development builds only (voice calls). The
+                // Moonshine module loads its .wasm beside itself, so it stays
+                // in node_modules rather than in the bundle.
                 '@moonshine-ai/moonshine-wasm',
                 'node:*',
               ],
+              // Reuse main's build-time constants so any `__CANOPY_*`/`__DEP_*`
+              // reference that ever reaches the worker graph is inlined the same way.
               define,
+              // Workers bundle outside main's module graph; E2E builds report
+              // their inputs so the main unit's input scope covers them too.
               metafile: isE2eBuild,
             }),
         ),
@@ -1153,6 +1181,10 @@ function ignoreNonAppDevWatchPlugin(): Plugin {
   };
 }
 
+// E2E builds are cached per output unit, keyed on the files inside each unit's
+// declared input scope (scripts/lib/e2e-build-inputs.mjs). Fail the build when
+// a unit read a file outside that scope, so a cached output can never outlive
+// a change to something it was built from.
 function assertE2eBuildInputs(unit: E2eBuildUnit, ids: string[]): void {
   const violations = findE2eBuildInputViolations(unit, repoRoot, ids);
   if (violations.length > 0) {
@@ -1169,6 +1201,8 @@ function e2eBuildInputGuardPlugins(unit: E2eBuildUnit): Plugin[] {
       name: 'canopy:e2e-build-input-guard',
       apply: 'build',
       generateBundle(): void {
+        // Watch files cover inputs outside the module graph, such as every
+        // file Tailwind scanned for class names.
         assertE2eBuildInputs(unit, [
           ...Array.from(this.getModuleIds()),
           ...this.getWatchFiles(),
@@ -1178,6 +1212,9 @@ function e2eBuildInputGuardPlugins(unit: E2eBuildUnit): Plugin[] {
   ];
 }
 
+// scripts/build-e2e.mjs rebuilds only the units whose inputs changed by naming
+// them here. Only honored for explicit E2E builds; every other build always
+// produces all three targets.
 function readE2eBuildTargets(): readonly E2eBuildUnit[] {
   const requested = isE2eBuild ? readEnvCsv('CANOPY_E2E_BUILD_TARGETS') : [];
   if (requested.length === 0) {
@@ -1227,6 +1264,10 @@ export default defineConfig(({ mode }) => {
     ),
   };
 
+  // E2E builds can write to a private output root (default `out/`) so the
+  // Playwright suite does not contend with a developer's `pnpm run dev`
+  // watch build rewriting `out/` mid-run. Only honored for explicit E2E
+  // builds; production/dev builds always use `out/`.
   const e2eOutRoot =
     isE2eBuild && process.env.CANOPY_E2E_OUT_DIR
       ? process.env.CANOPY_E2E_OUT_DIR
@@ -1235,6 +1276,11 @@ export default defineConfig(({ mode }) => {
     e2eOutRoot ? { outDir: resolve(repoRoot, e2eOutRoot, segment) } : {};
   const mainPreloadPlugins = [
     ignoreNonAppDevWatchPlugin(),
+    // Keep main-process dependencies external to the bytecode-compiled bundle.
+    // In particular, electron-log contains class-property arrow handlers that
+    // the bytecode Babel transform cannot compile. Runtime dependencies must
+    // also be declared in the root package.json because Electron Builder
+    // packages from the repository root rather than apps/desktop-app.
     externalizeDepsPlugin(),
   ];
 
@@ -1243,7 +1289,6 @@ export default defineConfig(({ mode }) => {
       plugins: [
         ...mainPreloadPlugins,
         acpSessionSchemaPlugin(),
-        separateMainFilesPlugin(repoRoot),
         ...(process.env.NODE_ENV_ELECTRON_VITE === 'production'
           ? [mainBytecodeArrowsPlugin()]
           : []),
@@ -1282,6 +1327,9 @@ export default defineConfig(({ mode }) => {
         }),
         utilityWorkerPlugin(commonDefines),
       ],
+      // Main-only on purpose: the first-party Google OAuth client secret is
+      // used solely by the main-process MCP OAuth token exchange, so it is not
+      // spread into the preload or renderer bundles.
       define: {
         ...commonDefines,
         ...googleOAuthMainDefines,
@@ -1300,9 +1348,12 @@ export default defineConfig(({ mode }) => {
                 '.cache/bin/win32-x64/canopy-process-identity.exe',
               ),
         ),
+        // CAN-9055 B1: the team the packaged daemon must be signed by; the
+        // daemon compiles the same value (daemonBuildIdentity).
         __CANOPY_SIGNING_TEAM_ID__: JSON.stringify(
           compiledSigningTeamId(process.env),
         ),
+        // The dev W5 commit-log host's owned-child addon (CAN-5202).
         __CANOPY_OWNED_CHILD_SOURCE_DIR__: JSON.stringify(
           resolve(repoRoot, '.cache/native-owned-child'),
         ),
@@ -1323,15 +1374,26 @@ export default defineConfig(({ mode }) => {
         rollupOptions: {
           input: resolve(repoRoot, 'apps/desktop-app/src/main/index.ts'),
           output: {
+            // electron-vite bytecode chunks can load without their CommonJS exports
+            // intact. Keep main bytecode as a single module so dynamic helpers
+            // still resolve to in-module exports at runtime.
             inlineDynamicImports: true,
+            // Inlined dynamic imports must not reintroduce arrows after Babel.
             generatedCode: { arrowFunctions: false },
           },
         },
       },
     },
     preload: {
+      // Electron executes the desktop preload in the renderer process. The
+      // electron-vite bytecode entry requires Node's `vm` module there, which
+      // Electron explicitly marks unsupported and crash-prone. Keep preload
+      // output as ordinary minified CJS; main-process bytecode remains enabled.
       plugins: [
         ...mainPreloadPlugins,
+        // Sandboxed windows' preloads can't load the shared chunks Rollup
+        // splits out of the entries below, so each is one self-contained
+        // file (see sandboxed-preloads.ts). Keep them out of `input`.
         sandboxedPreloadsPlugin({
           entries: [
             {
@@ -1384,16 +1446,18 @@ export default defineConfig(({ mode }) => {
       plugins: [
         ...e2eBuildInputGuardPlugins('renderer'),
         pdfWorkerAssetsPlugin(),
+        // A final per-chunk minification pass that runs after Vite's own
+        // output transforms (see renderer-minification.ts).
         ...rendererOutputPlugins(),
+        // Each window's startup loads only its own app and no on-demand
+        // vendor chunk; the build fails otherwise.
         rendererStartupBoundaryPlugin([
           {
             entryModule: '/src/renderer/src/main-window-entry.tsx',
             forbiddenModules: [
               '/src/renderer/src/AppAdvisorWindowApp.tsx',
               '/src/renderer/src/components/command-palette/CommandPalette.tsx',
-              '/src/renderer/src/components/command-palette/CommandPalette.tsx?palette-retry',
               '/src/renderer/src/components/file-search-palette/FileSearchPalette.tsx',
-              '/src/renderer/src/components/file-search-palette/FileSearchPalette.tsx?palette-retry',
             ],
           },
           {
@@ -1401,6 +1465,8 @@ export default defineConfig(({ mode }) => {
             forbiddenModules: ['/src/renderer/src/App.tsx'],
           },
         ]),
+        // E2E builds inject the React work-counter hook ahead of `react-dom`;
+        // every other build fails if its renderer output installs a hook.
         rendererReactWorkHookPlugin({
           e2e: isE2eBuild,
           compileHook: () =>
@@ -1411,17 +1477,24 @@ export default defineConfig(({ mode }) => {
               ),
             ),
         }),
+        // Every build fails if a stylesheet trips the shared credential check,
+        // which session replay would otherwise mask from every recording.
         rendererStylesheetCredentialPlugin(),
       ],
       root: resolve(repoRoot, 'apps/desktop-app/src/renderer'),
       define: {
         ...commonDefines,
+        // Dev evaluates every define in /@vite/env, which Monaco's workers
+        // also load; `window` would throw there, `globalThis` does not.
         __CANOPY_OLLAMA_PLATFORM__: 'globalThis.platform',
       },
       server: rendererServerOptions,
+      // React's development transform injects this entry after the initial
+      // static-import crawl. Without an explicit include, a cold dev launch
+      // renders once, discovers the dependency several seconds later, rebuilds
+      // the optimizer cache, and reloads the entire Electron renderer.
       optimizeDeps: {
         include: ['react/jsx-dev-runtime'],
-        exclude: ['@sqlite.org/sqlite-wasm'],
       },
       resolve: {
         alias: {
@@ -1435,6 +1508,8 @@ export default defineConfig(({ mode }) => {
           ? 'hidden'
           : performanceSourceMapsEnabled,
         rollupOptions: {
+          // One page per window, so the App Advisor window never loads the
+          // main window's app. Page names: src/main/lib/renderer-pages.ts.
           input: {
             index: resolve(
               repoRoot,

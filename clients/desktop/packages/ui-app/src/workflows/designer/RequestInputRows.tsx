@@ -28,6 +28,12 @@ function isType(value: string): value is RequestInputType {
   return REQUEST_INPUT_TYPES.some((type) => type.value === value);
 }
 
+/**
+ * Ask for input's fields as rows (CAN-7836 phase 05b): one block per field
+ * the step pauses for, with its key, label, type and the settings its type
+ * takes. Each change hands every row back; `problems` says why a row can't
+ * be written yet.
+ */
 export function RequestInputRows({
   rows,
   problems,
@@ -55,6 +61,7 @@ export function RequestInputRows({
           .filter((line) => line !== '');
         return (
           <div
+            // Rows have no identity but their place.
             key={name}
             className="flex flex-col gap-3"
             data-testid={`${testId}-row`}
@@ -89,6 +96,7 @@ export function RequestInputRows({
                       options={REQUEST_INPUT_TYPES}
                       onValueChange={(next): void => {
                         if (!isType(next) || next === row.type) return;
+                        // A default of another type doesn't carry over.
                         change(index, { type: next, defaultText: '' });
                       }}
                     />
@@ -204,6 +212,9 @@ export function RequestInputRows({
                             : NO_DEFAULT
                     }
                     disabled={readonly}
+                    // Choices are authored: replay blocks their labels, and
+                    // they're chosen by their place (option values are
+                    // recorded).
                     blockLabelsInReplay={row.type === 'choice'}
                     options={[
                       { value: NO_DEFAULT, label: 'No default' },

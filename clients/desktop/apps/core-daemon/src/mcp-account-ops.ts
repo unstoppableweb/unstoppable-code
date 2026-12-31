@@ -23,7 +23,6 @@ import {
   type McpAccountCopyDeviceServerParams,
   type McpAccountCopyDeviceServerResult,
   type McpAccountListResult,
-  type McpAccountReauthReport,
 } from '@canopy/protocol/canopy-core';
 import {
   ACCOUNT_MCP_CLIENT_CREDENTIALS_REQUIRED,
@@ -46,20 +45,19 @@ import {
 import {
   MCP_ACCOUNT_PROBE_SIGN_IN_MESSAGE,
   computeMcpAccountConnectionRevision,
+  type McpAccountProbeAuthStatus,
   type McpAccountProbeCustody,
   type McpAccountProbePort,
   type McpAccountProbeResolution,
-  type McpAccountStatusRead,
 } from '@canopy/core-runtime/node/catalog/mcp-servers';
-import {
-  createMcpAccountReauthMarks,
-  type McpAccountReauthMarks,
-} from './mcp-account-reauth';
 import {
   ACCOUNT_MCP_PROXY_PATH,
   type AccountMcpProxyTransport,
 } from './mcp-account-proxy';
 
+/**
+ * Reads at most `maxBytes` of a response body; larger bodies are cancelled.
+ */
 async function readBoundedText(
   response: Response,
   maxBytes: number,
@@ -106,6 +104,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+// Connect and device copy share the proven peer's grant with the separate
+// MCP server management module that serves editor starts and updates.
 const {
   'core.integration.mcpAccount.connect': DAEMON_CONNECT_DEF,
   'core.catalog.mcpAccount.copyDeviceServer': DAEMON_COPY_DEF,
@@ -114,6 +114,7 @@ const {
   'core.catalog.mcpAccount.tools.set': DAEMON_TOOLS_SET_DEF,
 } = CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS;
 
+/** No cloud authority or endpoint is composed: nothing was sent. */
 function hostUnattached(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
@@ -123,6 +124,7 @@ function hostUnattached(): CanopyOperationError {
   });
 }
 
+/** No credential is held: nothing was sent. */
 function notProvisioned(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
@@ -132,6 +134,10 @@ function notProvisioned(): CanopyOperationError {
   });
 }
 
+/**
+ * A sign-in await's poll (get revision 2) whose custody could not be read,
+ * or whose cloud answered 5xx: nothing to fall back to, try again (CAN-9913).
+ */
 function awaitPollUnavailable(
   code?: 'core.catalog.mcpAccount.connectionFailed',
 ): CanopyOperationError {
@@ -161,6 +167,7 @@ function connectionFailedError(): CanopyOperationError {
   });
 }
 
+/** The call named no account, or another account's credential is held. */
 function accountMismatchError(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
@@ -171,6 +178,7 @@ function accountMismatchError(): CanopyOperationError {
   });
 }
 
+/** The cloud does not offer the connections API: nothing was sent to it. */
 function capabilityUnavailableError(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
@@ -180,6 +188,13 @@ function capabilityUnavailableError(): CanopyOperationError {
   });
 }
 
+/**
+ * A write reached the cloud but its result is unknown: the reply was lost, the
+ * request timed out or was aborted after it was sent, the cloud or a gateway
+ * answered a 5xx, the
+ * acknowledgement could not be read, or the credential changed while the reply
+ * was read. Neither failure nor success, and never retried (CAN-9911 S12).
+ */
 function outcomeUnknownError(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
@@ -190,10 +205,16 @@ function outcomeUnknownError(): CanopyOperationError {
   });
 }
 
+/**
+ * A server error answering a write that was sent: the cloud may have committed
+ * before failing (its route answers a generic 500 for any unexpected error),
+ * or a gateway gave up waiting on it. No 5xx proves that nothing changed.
+ */
 function serverErrorStatus(status: number): boolean {
   return status >= 500 && status <= 599;
 }
 
+/** The call's own bounds: its signal and the caller's absolute deadline. */
 type CallBounds = {
   readonly signal: AbortSignal;
   readonly deadlineAt?: number;
@@ -208,6 +229,11 @@ function callBounds(context: CanopyHandlerContext): CallBounds {
     : { signal: context.signal };
 }
 
+/**
+ * Checked immediately before a cloud request leaves: a call whose caller gave
+ * up, or whose deadline passed while it waited, never starts a cloud change
+ * (CAN-9911 S12). Nothing was sent, so this is a refusal, not an unknown.
+ */
 function assertCallLive(call: CallBounds | undefined): void {
   if (call?.signal.aborted)
     throw new CanopyOperationError({
@@ -233,9 +259,16 @@ function notFoundError(): CanopyOperationError {
 
 type CloudCredentials = {
   readonly apiKey: string;
+  /** The custody account and credential generation the list cache keys on. */
   readonly cacheKey: string;
+  /** Throws unless the credential this request started with is still held. */
   readonly assertCurrent: () => Promise<void>;
+  /** Fences a 401 to the credential generation the request used. */
   readonly rejected: () => Promise<void>;
+  /**
+   * Whether `rejected` records the rejection (CAN-10372): a status read's
+   * does not, so an evicting caller never shares its in-flight list read.
+   */
   readonly evicts: boolean;
 };
 
@@ -249,6 +282,8 @@ interface McpAccountManagementPort {
   capabilities(context: CanopyHandlerContext): Promise<readonly string[]>;
 }
 
+// A daemon has one list cache per authority. Bind its invalidator and
+// discovery to that exact instance, never to a process-wide active account.
 const managementPorts = new WeakMap<
   McpAccountAuthority,
   McpAccountManagementPort
@@ -266,8 +301,14 @@ async function requireApiKey(
   awaitPoll = false,
 ): Promise<CloudCredentials> {
   const read = await authority.read();
+  // Unreadable custody is not a missing credential: an await's poll must
+  // not read as a decline that main answers with its own (CAN-9913).
   if (read.kind === 'unavailable' && awaitPoll) throw awaitPollUnavailable();
   if (read.kind !== 'ok' || !read.record?.apiKey) throw notProvisioned();
+  // Before any cloud call, and before the session check so a stale record
+  // of another account still answers the pre-effect mismatch: never act
+  // under an account the caller did not name. A call that names no account
+  // is refused too, so no peer can run these ops unbound (CAN-9911).
   if (!metadata?.expectedCloudAccountId?.trim()) throw accountMismatchError();
   assertExpectedCloudAccount(
     metadata,
@@ -303,6 +344,10 @@ async function requireApiKey(
 
 type CustodyRead = Awaited<ReturnType<McpAccountAuthority['read']>>;
 
+/**
+ * `accountUnavailableError`, for custody replaced or signed out while an
+ * account probe's list read ran (CAN-10372): the probe asks for sign-in.
+ */
 class CustodyChangedError extends CanopyOperationError {}
 
 function custodyChangedError(): CustodyChangedError {
@@ -314,6 +359,11 @@ function custodyChangedError(): CustodyChangedError {
   });
 }
 
+/**
+ * Credentials for the account probes' own list reads (CAN-10372), with no
+ * caller binding: the caller's account, when named, is checked by the
+ * caller. A status read never records a rejection (`evict` false).
+ */
 function custodyCredentials(
   authority: McpAccountAuthority,
   read: CustodyRead,
@@ -325,6 +375,7 @@ function custodyCredentials(
   const { credentialGeneration } = read;
   return {
     apiKey,
+    // As `requireApiKey` keys it, so both share one list cache entry.
     cacheKey: JSON.stringify([accountId, credentialGeneration]),
     assertCurrent: async () => {
       const current = await authority.read();
@@ -347,6 +398,7 @@ function custodyCredentials(
   };
 }
 
+/** Main's copy for each account probe refusal (CAN-10372). */
 const ACCOUNT_PROBE_COPY = {
   signIn: MCP_ACCOUNT_PROBE_SIGN_IN_MESSAGE,
   custodyUnreadable: 'Cloud account unavailable. Try again in a moment.',
@@ -356,11 +408,15 @@ const ACCOUNT_PROBE_COPY = {
 
 const MCP_PROXY_CAPABILITY = 'mcp-proxy-v1';
 
+/** Main's `assertCanopyCloudCapability` copy for a cloud without the proxy. */
 function noProxyCopy(cloudDisplayName: string): string {
   return `${cloudDisplayName} does not support ${MCP_PROXY_CAPABILITY}.`;
 }
 
-const SECOND_STATUS_READ_MS = 30_000;
+/** How long one status row waits for the connection list (CAN-10372). */
+const STATUS_READ_BUDGET_MS = 5_000;
+/** How long a failed or late status read answers not_connected at once. */
+const STATUS_FAILURE_HOLD_MS = 30_000;
 
 function storedCapabilities(read: CustodyRead): readonly string[] {
   if (read.kind !== 'ok' || !read.record) return [];
@@ -374,7 +430,12 @@ type CloudRequest = {
   readonly path: string;
   readonly method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   readonly body?: string;
+  /** A 2xx body the handler reads must be JSON; others may be empty or text. */
   readonly expectJson?: boolean;
+  /**
+   * The request changes cloud state. Once it may have been sent, anything
+   * short of a readable answer is `outcomeUnknown`, never a failure.
+   */
   readonly effect?: boolean;
   readonly markDispatched?: () => void;
 };
@@ -399,8 +460,12 @@ async function cloudJson(
   const headers = new Headers({ Accept: 'application/json' });
   applyCloudAccountHeader(headers, credentials.apiKey);
   if (body !== undefined) headers.set('Content-Type', 'application/json');
+  // Generation fence before the effect: never send a credential that was
+  // replaced or signed out after this request read it.
   await credentials.assertCurrent();
   assertCallLive(call);
+  // From here a write may have reached the cloud: a lost reply, a timeout or
+  // an abort leaves its result unknown, never failed (CAN-9911 S12).
   const afterSend = (error: unknown): never => {
     throw effect ? outcomeUnknownError() : error;
   };
@@ -441,6 +506,9 @@ async function cloudJson(
       malformed = true;
     }
   }
+  // Generation fence after the effect: an answer read under a replaced
+  // credential is never returned as the current account's. A write it
+  // already sent has an unknown result rather than a failed one.
   await credentials.assertCurrent().catch(afterSend);
   if (ok && expectJson && (malformed || !text.trim()))
     throw effect ? outcomeUnknownError() : connectionFailedError();
@@ -449,6 +517,13 @@ async function cloudJson(
 
 const MCP_CONNECTIONS_CAPABILITY = 'mcp-connections-v1';
 
+/**
+ * The cloud's advertised capabilities. Only an answer decides: a cloud
+ * without the discovery route (404) advertises none; a transport failure,
+ * an error status, or a body without a string `capabilities` list is no
+ * answer, so the call refuses before any effect instead of guessing, which
+ * could turn a removal into a disconnect (CAN-9911 S12).
+ */
 async function discoverCapabilities(
   fetcher: (
     input: string | URL | Request,
@@ -460,6 +535,7 @@ async function discoverCapabilities(
   call: CallBounds | undefined,
   awaitPoll = false,
 ): Promise<readonly string[]> {
+  // An await's poll may try a lost reply or a 5xx again (CAN-9913).
   const failed = (): CanopyOperationError =>
     awaitPoll
       ? awaitPollUnavailable('core.catalog.mcpAccount.connectionFailed')
@@ -521,6 +597,7 @@ function projectConnection(raw: unknown): AccountMcpConnection {
         record.enabledTools.every((tool) => typeof tool === 'string')
       )) ||
     (record.kind !== 'CURATED' && record.kind !== 'CUSTOM') ||
+    // Present optional fields must be well formed, as main requires.
     (record.authMode !== undefined &&
       record.authMode !== 'OAUTH' &&
       record.authMode !== 'BEARER' &&
@@ -570,6 +647,11 @@ function projectConnection(raw: unknown): AccountMcpConnection {
 
 type ConnectionSummary = Omit<AccountMcpConnection, 'routeId' | 'enabledTools'>;
 
+/**
+ * A list row as main lists it: validated like a single connection (a
+ * malformed row fails the whole list, as in process) and cut to main's
+ * non-secret 11-field summary (CAN-9911 S12).
+ */
 function projectConnectionSummary(raw: unknown): ConnectionSummary {
   const {
     id,
@@ -581,7 +663,6 @@ function projectConnectionSummary(raw: unknown): ConnectionSummary {
     authMode,
     upstreamHost,
     hasExtraHeaders,
-    enabled,
     label,
     isDefault,
   } = projectConnection(raw);
@@ -595,21 +676,23 @@ function projectConnectionSummary(raw: unknown): ConnectionSummary {
     ...(authMode === undefined ? {} : { authMode }),
     ...(upstreamHost === undefined ? {} : { upstreamHost }),
     ...(hasExtraHeaders === undefined ? {} : { hasExtraHeaders }),
-    ...(enabled === undefined ? {} : { enabled }),
     ...(label ? { label } : {}),
     ...(isDefault === undefined ? {} : { isDefault }),
   };
 }
 
+/** How long a full list answers main's readers (as main's own cache). */
 const LIST_CACHE_TTL_MS = 60_000;
 
 type CachedList = {
   readonly rows: AccountMcpConnection[];
   readonly scopeAccounts?: McpAccountListResult['scopeAccounts'];
   readonly fetchedAt: number;
+  /** The cloud's capabilities, read live just before the list. */
   readonly capabilities: readonly string[];
 };
 
+/** The claims a list carries; none when the cloud sent none or bad ones. */
 function readScopeAccounts(
   body: Record<string, unknown>,
 ): McpAccountListResult['scopeAccounts'] {
@@ -645,6 +728,14 @@ function sameUrl(left: string | undefined, right: string): boolean {
   }
 }
 
+/**
+ * The consented slots' values from the daemon's own store, as the cloud start
+ * takes them (CAN-6176 D15). Refuses, before anything is sent, a server or
+ * configuration that is gone, a server that no longer connects to the URL the
+ * person saw, path included, and a slot that is another configuration's or
+ * no longer stored. OAuth tokens, the OAuth client secret and a command
+ * server's environment have no slot and are never sent (D16, 3.7).
+ */
 function resolveCopySecrets(
   server: McpServerData | null,
   params: McpAccountCopyDeviceServerParams,
@@ -688,6 +779,8 @@ function resolveCopySecrets(
     );
   const plan = planMcpAccountCopySlots(params.configId, params.secretSlots);
   if (plan === null) throw slotRefused();
+  // Every consented slot, before header precedence drops an overridden one:
+  // a removed definition header still refuses under a same-name override.
   if (params.secretSlots.some((slot) => !stored.has(slot))) throw slotRefused();
   const value = (slot: string): string => {
     const found = stored.get(slot);
@@ -717,6 +810,8 @@ function resolveCopySecrets(
   return { headers, ...token };
 }
 
+// The cloud may reflect a credential even in a field named "header".
+// Only a known code selects local, fixed wording.
 function copyStartRefusal(body: unknown, pinned = false): CanopyOperationError {
   const nested = isRecord(body) && isRecord(body.error) ? body.error : null;
   const serverCode =
@@ -776,6 +871,9 @@ type StartSecrets = Pick<
 const CLOUD_UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+// Cloud serializes the canonical MCP URL or its origin as the OAuth audience.
+// Mask only the already public hostname in exact resource fields. Keep the
+// raw encoding of every other field, including duplicate parameters.
 function maskApprovedResourceHost(url: URL, customUrl?: string): void {
   if (!customUrl || !url.searchParams.has('resource')) return;
   const approved = URL.parse(customUrl);
@@ -806,6 +904,7 @@ function maskApprovedResourceHost(url: URL, customUrl?: string): void {
 type StartRequest = StartSecrets &
   Pick<DaemonMcpAccountConnectParams, 'serverKey' | 'customUrl'>;
 
+// Cloud has already acted. A malformed receipt leaves the outcome unknown.
 function startAnswer(
   body: unknown,
   request: StartRequest,
@@ -828,6 +927,7 @@ function startAnswer(
       throw outcomeUnknownError();
     }
     const authorizationUrl = url.toString();
+    // Measured after normalization, which can lengthen it.
     if (
       url.protocol !== 'https:' ||
       url.username ||
@@ -838,6 +938,7 @@ function startAnswer(
     const signInPath = isAccountMcpSignInPath(body.signInPath)
       ? body.signInPath
       : undefined;
+    // Inspect a masked query only after retaining the original login URL.
     maskApprovedResourceHost(url, request.customUrl);
     const fields = [
       url.href,
@@ -860,6 +961,8 @@ function startAnswer(
   } catch {
     throw outcomeUnknownError();
   }
+  // Cloud allocates a public UUID and, for new custom servers, an independent
+  // random UUID. A reconnect must return the exact key that was requested.
   const { id, serverKey } = connection;
   const customId = serverKey.slice('custom:'.length);
   if (
@@ -869,6 +972,8 @@ function startAnswer(
       : !serverKey.startsWith('custom:') || !CLOUD_UUID.test(customId))
   )
     throw outcomeUnknownError();
+  // Compare whole identifiers only. Fixed syntax and random UUID fragments
+  // routinely contain short header values, e.g. "us" in "custom:".
   const values = secretValues(request);
   if (
     values.has(id) ||
@@ -877,6 +982,7 @@ function startAnswer(
   )
     throw outcomeUnknownError();
   if (!fullRow) return mcpAccountConnectionSummary(connection);
+  // A revision-1 device copy caller still expects the original full row.
   assertNoSecretEcho(
     [
       connection.configId,
@@ -900,12 +1006,16 @@ function secretValues(secrets: StartSecrets): Set<string> {
   return values;
 }
 
+// Check raw and percent-decoded answers. Match short header values only as
+// complete components, never as fragments of a host, query, path or label.
 function assertNoSecretEcho(
   fields: readonly string[],
   secrets: StartSecrets,
 ): void {
   const values = secretValues(secrets);
   if (!values.size) return;
+  // Tokens, client secrets and longer header values can also be embedded
+  // inside a larger string. Short header values must occupy a whole field.
   const embedded = [...values].filter(
     (value) =>
       value.length >= 8 ||
@@ -935,8 +1045,17 @@ export interface DaemonMcpAccountOptions {
     input: string | URL | Request,
     init?: RequestInit,
   ) => Promise<Response>;
+  /**
+   * A device server from the daemon's own MCP server store, secret values
+   * included; null when it is not stored (CAN-10237).
+   */
   readDeviceServer?: (serverId: string) => Promise<McpServerData | null>;
+  /**
+   * The credentialed transport to the Cloud MCP proxy (CAN-10372). Without
+   * it, no account probe port is composed.
+   */
   proxy?: AccountMcpProxyTransport;
+  /** The build brand's Cloud name in probe refusals, as main names it. */
   cloudDisplayName?: string;
 }
 
@@ -946,14 +1065,17 @@ export function createDaemonMcpAccountOps(
   return createDaemonMcpAccountServices(options).module;
 }
 
+/**
+ * The `core.catalog.mcpAccount` module and, with a proxy transport, the
+ * account probe port the MCP server module uses (CAN-10372). The status list
+ * shares the module's 60 s connection cache; probes read the cloud fresh.
+ */
 export function createDaemonMcpAccountServices(
   options?: DaemonMcpAccountOptions,
 ): {
   readonly module: RuntimeModule;
   readonly probe: McpAccountProbePort | undefined;
-  readonly reauthMarks: McpAccountReauthMarks;
 } {
-  const reauthMarks = createMcpAccountReauthMarks();
   const connects = new KeyedOutcomes<DaemonMcpAccountConnectResult>({
     reusedError: (): CanopyOperationError =>
       new CanopyOperationError({
@@ -970,6 +1092,8 @@ export function createDaemonMcpAccountServices(
     input: string | URL | Request,
     init?: RequestInit,
   ) => Promise<Response> = options?.fetch ?? fetch;
+  // Every cloud write (remove, disconnect, tools.set) drops main's list
+  // cache before it is sent and again once the cloud answered (CAN-9911 S2).
   const fetcher = (
     input: string | URL | Request,
     init?: RequestInit,
@@ -1007,17 +1131,25 @@ export function createDaemonMcpAccountServices(
       callBounds(context),
       awaitPoll,
     );
+    // The connections API itself, as main checks before every request: a
+    // cloud without it gets no request, and main answers in process.
     if (!capabilities.includes(MCP_CONNECTIONS_CAPABILITY))
       throw capabilityUnavailableError();
     return { credentials, baseUrl: cloud.baseUrl, capabilities };
   }
 
+  // Main's 60 s per-account list cache, kept here for main's own readers
+  // (CAN-9911 S2) and the status list (CAN-10372): one entry and one
+  // in-flight read for the custody account. Every mcpAccount write, and a
+  // read under another account or credential, drops it; a read started
+  // before a drop is neither kept nor shared. Account probes never use it.
   let listGeneration = 0;
   let listCache: { key: string; expiresAt: number; list: CachedList } | null =
     null;
   let listPending: {
     key: string;
     generation: number;
+    /** The starting caller's `rejected` records a 401 (CAN-10372). */
     evicts: boolean;
     promise: Promise<CachedList>;
   } | null = null;
@@ -1027,6 +1159,12 @@ export function createDaemonMcpAccountServices(
     listPending = null;
   }
 
+  /**
+   * One cloud read, kept nowhere. A shared read (`call` undefined) is bound
+   * by the cloud's own timeout, not by the caller that started it, so no
+   * caller's cancel fails another's; a caller's own read runs on its signal
+   * and deadline.
+   */
   async function readList(
     cloud: DaemonCloudEndpoint,
     credentials: CloudCredentials,
@@ -1060,6 +1198,7 @@ export function createDaemonMcpAccountServices(
     };
   }
 
+  /** One cloud read that renews the cache, unless it was dropped since. */
   async function fetchList(
     cloud: DaemonCloudEndpoint,
     credentials: CloudCredentials,
@@ -1076,12 +1215,20 @@ export function createDaemonMcpAccountServices(
     return list;
   }
 
+  /** The cached list for `key`, while it is fresh. */
   function freshCachedList(key: string): CachedList | null {
     return listCache?.key === key && listCache.expiresAt > Date.now()
       ? listCache.list
       : null;
   }
 
+  /**
+   * Single flight per account: callers share one cloud read. Only the
+   * starting caller's credentials see a 401, so `mcpAccount.list`, which
+   * evicts, never joins a read a status list started, which would not
+   * (CAN-10372): it drops that read, so its older answer is never cached,
+   * and starts its own, which later callers share.
+   */
   function cachedList(
     cloud: DaemonCloudEndpoint,
     credentials: CloudCredentials,
@@ -1110,185 +1257,12 @@ export function createDaemonMcpAccountServices(
   }
 
   const proxy = options?.proxy;
+  // Unbundled callers pass no brand; the generic name keeps the copy neutral.
   const cloudDisplayName = options?.cloudDisplayName ?? 'Cloud';
-  const custody = async (): Promise<McpAccountProbeCustody | undefined> => {
-    try {
-      const read = await authority?.read();
-      return authority &&
-        read?.kind === 'ok' &&
-        read.record?.accountId &&
-        custodyCredentials(authority, read, false)
-        ? {
-            accountId: read.record.accountId,
-            credentialGeneration: read.credentialGeneration,
-          }
-        : undefined;
-    } catch {
-      return undefined;
-    }
-  };
-
-  async function observeReauth(
-    accountId: string,
-    connection: AccountMcpConnection,
-    required: boolean,
-  ): Promise<void> {
-    if (!required && !reauthMarks.hasRoute(connection.routeId)) return;
-    if ((await custody())?.accountId !== accountId) return;
-    reauthMarks.observe(
-      accountId,
-      {
-        serverId: connection.serverKey,
-        configId: connection.configId,
-        routeId: connection.routeId,
-      },
-      required,
-    );
-    if (required) dropListCache();
-  }
-
-  async function observeReauthById(
-    metadata: CanopyHandlerContext['metadata'],
-    credentials: CloudCredentials,
-    id: string,
-    required: boolean,
-  ): Promise<void> {
-    const accountId = metadata?.expectedCloudAccountId?.trim();
-    if (!accountId || !cloud) return;
-    const list = required
-      ? await cachedList(cloud, credentials).catch(() => null)
-      : freshCachedList(credentials.cacheKey);
-    const connection = list?.rows.find((row) => row.id === id);
-    if (connection) await observeReauth(accountId, connection, required);
-  }
-
-  function noteSignInAnswer(
-    credentials: CloudCredentials,
-    connection: AccountMcpConnection,
-  ): void {
-    if (connection.status === 'CONNECTED')
-      reauthMarks.clearRoute(connection.routeId);
-    const listed = freshCachedList(credentials.cacheKey)?.rows.find(
-      (row) => row.id === connection.id,
-    );
-    if (
-      listed
-        ? listed.status !== connection.status
-        : connection.status === 'CONNECTED'
-    )
-      dropListCache();
-  }
-
-  async function readStatus(
-    boundAuthority: McpAccountAuthority,
-    boundCloud: DaemonCloudEndpoint,
-    expectedAccountId: string,
-    fresh: boolean,
-    reauth: McpAccountReauthReport | undefined,
-    signal: AbortSignal | undefined,
-  ): Promise<McpAccountStatusRead | 'account_changed'> {
-    const accountUnknown: McpAccountStatusRead = {
-      connections: [],
-      authStatus: () => Promise.resolve('unknown'),
-      isCurrent: () => Promise.resolve(true),
-    };
-    let read: CustodyRead;
-    try {
-      read = await boundAuthority.read();
-    } catch {
-      return accountUnknown;
-    }
-    const accountId = read.kind === 'ok' ? read.record?.accountId : undefined;
-    if (read.kind !== 'ok' || !accountId) return accountUnknown;
-    if (accountId !== expectedAccountId) return 'account_changed';
-    const { credentialGeneration } = read;
-    reauthMarks.accountChanged(accountId);
-    const isCurrent = async (): Promise<boolean> => {
-      const now = await boundAuthority.read().catch(() => undefined);
-      return (
-        now?.kind === 'ok' &&
-        now.record?.accountId === accountId &&
-        now.credentialGeneration === credentialGeneration
-      );
-    };
-    const credentials = custodyCredentials(boundAuthority, read, false);
-    const readRows = async (
-      waitMs?: number,
-    ): Promise<readonly AccountMcpConnection[] | null> => {
-      if (!credentials || signal?.aborted) return null;
-      let stop: (() => void) | undefined;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const list = await Promise.race([
-          cachedList(boundCloud, credentials),
-          new Promise<null>((resolve) => {
-            stop = (): void => resolve(null);
-            signal?.addEventListener('abort', stop, { once: true });
-            if (waitMs !== undefined) timer = setTimeout(stop, waitMs);
-          }),
-        ]);
-        return list?.rows ?? null;
-      } finally {
-        clearTimeout(timer);
-        if (stop) signal?.removeEventListener('abort', stop);
-      }
-    };
-    if (credentials && fresh) dropListCache();
-    let rows: readonly AccountMcpConnection[] | null = null;
-    try {
-      rows = await readRows();
-    } catch (error) {
-      if (error instanceof CustodyChangedError) return 'account_changed';
-    }
-    let secondRead: Promise<readonly AccountMcpConnection[]> | undefined;
-    const readAgain = (): Promise<readonly AccountMcpConnection[]> =>
-      (secondRead ??= readRows(SECOND_STATUS_READ_MS).then(
-        (again) => again ?? [],
-        () => [],
-      ));
-    const listed = rows ?? [];
-    for (const row of listed)
-      if (row.status === 'REAUTH_REQUIRED')
-        reauthMarks.leaveToCloud(row.routeId);
-    return {
-      connections: listed,
-      isCurrent,
-      authStatus: async (target) => {
-        const connection = matchCloudAccountMcpConnection(
-          rows ?? (await readAgain()),
-          target,
-        );
-        if (!connection) return 'not_connected';
-        const { serverKey, configId, routeId } = connection;
-        if (
-          connection.status === 'REAUTH_REQUIRED' ||
-          reauthMarks.isRequired(
-            accountId,
-            {
-              serverId: target.serverId,
-              configId: target.configId,
-              routeId,
-            },
-            reauth,
-          ) ||
-          reauthMarks.isRequired(
-            accountId,
-            {
-              serverId: serverKey,
-              configId,
-              routeId,
-            },
-            reauth,
-          )
-        )
-          return 'error';
-        return connection.status === 'CONNECTED'
-          ? 'connected'
-          : 'not_connected';
-      },
-    };
-  }
-
+  // A status list reads every account server in turn: a slow or failed
+  // connection list answers not_connected at once for a while instead of
+  // holding each row for the Cloud's own timeouts.
+  let statusFailure: { key: string; until: number } | null = null;
   const probe: McpAccountProbePort | undefined =
     authority && cloud && proxy
       ? {
@@ -1309,6 +1283,10 @@ export function createDaemonMcpAccountServices(
             const read = await authority.read();
             if (read.kind === 'unavailable')
               return refused(ACCOUNT_PROBE_COPY.custodyUnreadable);
+            // D1 (q-20 2a): no custody, an expired session, a caller that
+            // names no account, or another account than the caller's refuses
+            // with main's sign-in copy; main never probes on its own key
+            // instead. Unbound, as the mcpAccount ops refuse (CAN-9911).
             const credentials = custodyCredentials(authority, read, true);
             if (
               !credentials ||
@@ -1318,7 +1296,10 @@ export function createDaemonMcpAccountServices(
               read.record.accountId !== expectedAccountId.trim()
             )
               return signInRefused;
-            const boundAccountId = read.record.accountId;
+            // A probe is the person's own action: it reads the connection
+            // fresh, so an edit made anywhere is seen at once, and its read
+            // neither uses nor renews the status list's cache. Its 401 signs
+            // the daemon out, as every mcpAccount request's does.
             let list: CachedList;
             try {
               list = await readList(
@@ -1328,6 +1309,7 @@ export function createDaemonMcpAccountServices(
               );
             } catch (error) {
               signal?.throwIfAborted();
+              // Custody moved during the read: D1, as if it had moved first.
               if (error instanceof CustodyChangedError) return signInRefused;
               return refused(
                 error instanceof CanopyOperationError
@@ -1354,8 +1336,6 @@ export function createDaemonMcpAccountServices(
               send: proxy.sender(url, {
                 credentialGeneration: read.credentialGeneration,
                 accountId: read.record.accountId,
-                observeReauth: (required) =>
-                  observeReauth(boundAccountId, connection, required),
               }),
               connectionId: connection.id,
               connectionRevision:
@@ -1363,16 +1343,93 @@ export function createDaemonMcpAccountServices(
               credentialGeneration: read.credentialGeneration,
             };
           },
-          readStatus: ({ expectedAccountId, fresh, reauth, signal }) =>
-            readStatus(
-              authority,
-              cloud,
-              expectedAccountId.trim(),
-              fresh === true,
-              reauth,
-              signal,
-            ),
-          custody,
+          // Main's `accountMcpAuthState`, without the live route flag (a
+          // probe's route never kept one): quiet, and never evicts.
+          status: async (
+            target,
+            { expectedAccountId, signal },
+          ): Promise<McpAccountProbeAuthStatus> => {
+            let read: CustodyRead;
+            try {
+              read = await authority.read();
+            } catch {
+              return 'not_connected';
+            }
+            // D1: custody of another account than the caller's reads nothing.
+            if (
+              read.kind !== 'ok' ||
+              !expectedAccountId.trim() ||
+              read.record?.accountId !== expectedAccountId.trim()
+            )
+              return 'not_connected';
+            const credentials = custodyCredentials(authority, read, false);
+            if (!credentials) return 'not_connected';
+            const key = credentials.cacheKey;
+            // The hold only saves network reads: a list that arrived since
+            // (a timed-out read lands later) answers.
+            if (
+              statusFailure?.key === key &&
+              statusFailure.until > Date.now() &&
+              !freshCachedList(key)
+            )
+              return 'not_connected';
+            // Past the caller's deadline nothing starts; its answer is gone.
+            if (signal?.aborted) return 'not_connected';
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            let onAbort: (() => void) | undefined;
+            try {
+              // An abort stops this caller's wait only: the shared read runs
+              // on for the callers that joined it, and records no hold.
+              const list = await Promise.race([
+                cachedList(cloud, credentials),
+                new Promise<null>((resolve) => {
+                  timer = setTimeout(
+                    () => resolve(null),
+                    STATUS_READ_BUDGET_MS,
+                  );
+                }),
+                new Promise<'aborted'>((resolve) => {
+                  onAbort = (): void => resolve('aborted');
+                  signal?.addEventListener('abort', onAbort, { once: true });
+                }),
+              ]);
+              if (list === 'aborted') return 'not_connected';
+              if (list === null) throw new Error('Status read budget passed.');
+              const connection = matchCloudAccountMcpConnection(
+                list.rows,
+                target,
+              );
+              if (connection?.status === 'REAUTH_REQUIRED') return 'error';
+              return connection?.status === 'CONNECTED'
+                ? 'connected'
+                : 'not_connected';
+            } catch {
+              statusFailure = {
+                key,
+                until: Date.now() + STATUS_FAILURE_HOLD_MS,
+              };
+              return 'not_connected';
+            } finally {
+              clearTimeout(timer);
+              if (onAbort) signal?.removeEventListener('abort', onAbort);
+            }
+          },
+          // An expired session or a missing key holds no usable custody.
+          custody: async (): Promise<McpAccountProbeCustody | undefined> => {
+            try {
+              const read = await authority.read();
+              return read.kind === 'ok' &&
+                read.record?.accountId &&
+                custodyCredentials(authority, read, false)
+                ? {
+                    accountId: read.record.accountId,
+                    credentialGeneration: read.credentialGeneration,
+                  }
+                : undefined;
+            } catch {
+              return undefined;
+            }
+          },
         }
       : undefined;
 
@@ -1390,14 +1447,11 @@ export function createDaemonMcpAccountServices(
           CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS[
             'core.catalog.mcpAccount.setEnabled'
           ],
-        'core.catalog.mcpAccount.reauth.report':
-          CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS[
-            'core.catalog.mcpAccount.reauth.report'
-          ],
         'core.catalog.mcpAccount.tools.set': DAEMON_TOOLS_SET_DEF,
       },
       streams: {},
     },
+    // `get` revision 2 carries a PENDING row's sign-in code (CAN-9913).
     schemaRevisions: CORE_CATALOG_MCP_ACCOUNT_SCHEMA_REVISIONS,
     handlers: {
       queries: {
@@ -1406,6 +1460,8 @@ export function createDaemonMcpAccountServices(
           const credentials = await requireApiKey(authority, context.metadata);
           assertCallLive(callBounds(context));
           if (!full) {
+            // The settings window's refresh reads the cloud on its own call,
+            // as version 1 did, and renews the cache main's readers take.
             dropListCache();
             const { rows } = await fetchList(
               cloud,
@@ -1439,6 +1495,7 @@ export function createDaemonMcpAccountServices(
             },
           );
           if (status === 404) throw notFoundError();
+          // A poll may try a 5xx again; a definite refusal is final.
           if (poll && serverErrorStatus(status))
             throw awaitPollUnavailable(
               'core.catalog.mcpAccount.connectionFailed',
@@ -1446,7 +1503,8 @@ export function createDaemonMcpAccountServices(
           if (status < 200 || status > 299) throw connectionFailedError();
           const connection = readConnectionFromPayload(body);
           if (!poll) return connection;
-          noteSignInAnswer(credentials, connection);
+          // Revision 2: only a PENDING row's sign-in refusal code passes, so
+          // main's await ends at once instead of timing out (CAN-9913).
           const lastError = mcpAccountSignInError(
             connection.status,
             isRecord(body) && isRecord(body.connection)
@@ -1473,18 +1531,15 @@ export function createDaemonMcpAccountServices(
           if (status === 404) throw notFoundError();
           if (status === 409) {
             const code = isRecord(body) ? body.code : null;
-            if (code === ACCOUNT_MCP_TOOLS_REAUTH_REQUIRED) {
-              await observeReauthById(context.metadata, credentials, id, true);
+            if (code === ACCOUNT_MCP_TOOLS_REAUTH_REQUIRED)
               throw new CanopyOperationError({
                 kind: 'invalid_argument',
                 code: 'core.catalog.mcpAccount.reauthRequired',
                 message: 'MCP connection requires reauthentication.',
                 retry: { kind: 'never' },
               });
-            }
           }
           if (status < 200 || status > 299) throw connectionFailedError();
-          await observeReauthById(context.metadata, credentials, id, false);
           if (!isRecord(body) || !Array.isArray(body.tools))
             throw accountUnavailableError();
           const tools: AccountMcpUpstreamTool[] = body.tools.flatMap(
@@ -1511,6 +1566,8 @@ export function createDaemonMcpAccountServices(
         'core.integration.mcpAccount.connect': async (params, context) => {
           if (!authority || !cloud) throw hostUnattached();
           const credentials = await requireApiKey(authority, context.metadata);
+          // Bind a replay to this custody generation. Retain neither secret
+          // values nor their hashes. A replay never repeats the POST.
           return connects.run(
             context,
             {
@@ -1546,6 +1603,9 @@ export function createDaemonMcpAccountServices(
             },
           );
         },
+        // CAN-10237: copies a device server to the daemon's own cloud account
+        // with the consented secrets it reads from its own store; the caller
+        // names the server, configuration and slots, never a value.
         'core.catalog.mcpAccount.copyDeviceServer': async (params, context) => {
           if (!readDeviceServer) throw hostUnattached();
           const { credentials, baseUrl } = await requireCloud(context);
@@ -1608,10 +1668,14 @@ export function createDaemonMcpAccountServices(
             );
             if (status >= 200 && status <= 299) return { removed: true };
             const code = isRecord(abandonBody) ? abandonBody.code : null;
+            // 404 not_found: already gone — treat as successful removal.
             if (status === 404 && code === 'not_found')
               return { removed: true };
+            // connection_connected or unsupported-route 404: still live.
             if (code === 'connection_connected' || status === 404)
               return { removed: false };
+            // 429 and other unexpected 4xx answers: a definite failure. A
+            // 5xx never reaches here: after a send it is outcomeUnknown.
             throw connectionFailedError();
           }
           const editable = capabilities.includes(
@@ -1625,6 +1689,8 @@ export function createDaemonMcpAccountServices(
             callBounds(context),
             { path, method: 'DELETE', expectJson: true, effect: true },
           );
+          // Only the cloud's own not_found means already gone; a gateway or
+          // missing-route 404 leaves the connection live (as in process).
           if (
             status === 404 &&
             isRecord(removeBody) &&
@@ -1684,17 +1750,6 @@ export function createDaemonMcpAccountServices(
             throw outcomeUnknownError();
           }
         },
-        'core.catalog.mcpAccount.reauth.report': async (
-          { replace, marks },
-          context,
-        ) => {
-          if (!authority || !cloud) throw hostUnattached();
-          await requireApiKey(authority, context.metadata);
-          const accountId = context.metadata?.expectedCloudAccountId?.trim();
-          if (!accountId) throw accountMismatchError();
-          reauthMarks.report(accountId, { replace, marks });
-          return {};
-        },
         'core.catalog.mcpAccount.tools.set': async ({ id, tools }, context) => {
           const { credentials, baseUrl } = await requireCloud(context);
           const { status, body } = await cloudJson(
@@ -1712,6 +1767,8 @@ export function createDaemonMcpAccountServices(
           );
           if (status === 404) throw notFoundError();
           if (status < 200 || status > 299) throw connectionFailedError();
+          // The cloud applied the change; an acknowledgement main cannot read
+          // leaves the resulting connection unknown, not the write failed.
           try {
             return readConnectionFromPayload(body);
           } catch {
@@ -1722,5 +1779,5 @@ export function createDaemonMcpAccountServices(
       streams: {},
     },
   });
-  return { module, probe, reauthMarks };
+  return { module, probe };
 }

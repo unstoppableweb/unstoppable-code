@@ -4,6 +4,7 @@ import { defineConfig } from 'vite';
 
 const configDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(configDir, '../../../..');
+// The lab previews the Unstoppable brand unless CANOPY_BRAND picks another.
 const selectedBrandId = process.env.CANOPY_BRAND ?? 'unstoppable-code';
 
 export default defineConfig({
@@ -18,6 +19,9 @@ export default defineConfig({
     fs: {
       allow: [repoRoot],
     },
+    // Only source edits matter here. Build output, test artifacts and the
+    // web app's generated client rewrite thousands of files (an E2E build
+    // pegged the watcher), so they are not watched.
     watch: {
       ignored: [
         '**/out/**',
@@ -31,6 +35,9 @@ export default defineConfig({
       ],
     },
   },
+  // Build-time constants the app's renderer modules read (the real values
+  // come from electron.vite.config.ts): a plain dev build with telemetry, E2E
+  // hooks and Ollama off.
   define: {
     __CANOPY_E2E__: 'false',
     __CANOPY_E2E_WORKERS__: 'undefined',
@@ -51,7 +58,6 @@ export default defineConfig({
     __CANOPY_GOOGLE_OAUTH_CLIENT_SECRET__: 'undefined',
     __CANOPY_MOCK_LLM_BASE_URL__: 'undefined',
     __CANOPY_LINEAR_API_BASE_URL__: 'undefined',
-    __CANOPY_JIRA_API_BASE_URL__: 'undefined',
     __CANOPY_POSTHOG_ENABLED__: 'false',
     __CANOPY_POSTHOG_HOST__: 'undefined',
     __CANOPY_POSTHOG_PROJECT_KEY__: 'undefined',

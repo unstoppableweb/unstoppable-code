@@ -16,6 +16,7 @@ const SEEDS = ['Orchestrator', 'lab-1', 'lab-2', 'lab-3', 'lab-4'] as const;
 
 function noop(): void {}
 
+/** The lab has no model: Describe one opens, and Generate says it failed. */
 async function failingGenerator(): Promise<BotAvatarGenerateResponse> {
   return await Promise.resolve({ ok: false, reason: 'failed' });
 }
@@ -40,6 +41,7 @@ const BASE: FixedProps = {
   generateAvatar: failingGenerator,
 };
 
+/** One state of the fields, in the dialog's section width (316px). */
 function Fixed(props: FixedProps): JSX.Element {
   const [root, setRoot] = useState<HTMLDivElement | null>(null);
   const ref = useMemo(() => ({ current: root }), [root]);
@@ -55,8 +57,10 @@ function NoGenerator(): JSX.Element {
   return <Fixed {...WITHOUT_GENERATOR} />;
 }
 
+/** Live: type, pick a suggestion or a tile, Shuffle. */
 function Live(): JSX.Element {
   const [name, setName] = useState<string>(SUGGESTIONS[0]);
+  // The step opens with the first tile picked (CAN-10520).
   const [selected, setSelected] = useState<number | null>(0);
   const [round, setRound] = useState(0);
   const first = name.trim() === '' ? 'Orchestrator' : name.trim();
@@ -80,6 +84,11 @@ function Live(): JSX.Element {
   );
 }
 
+/**
+ * The first-run "Make it yours" fields (CAN-10443): the Orchestrator's name
+ * with suggestions (the first fills the field), then tile avatars with Shuffle and
+ * Describe one.
+ */
 export function OnboardingBotIdentitySpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

@@ -34,6 +34,23 @@ import {
   type BillingSettingsSlots,
 } from './billing-settings-slots';
 
+/**
+ * The payment area of the shared billing sections: which payment UI the host
+ * gets, the CTA labels, who may use them, and the handoff's pending, opened,
+ * failed and unavailable states.
+ *
+ * - A host with inline checkout (web) renders its inline financial UI from
+ *   the billing slots, unchanged.
+ * - A host without it (desktop) renders CTAs that open the owner's web
+ *   billing page with the intended modal already open, through the shared
+ *   AI Credits purchase action (`useCreditsPurchase`) and the client's
+ *   `creditsHandoff`. Opening the browser never means a payment
+ *   succeeded: the area offers "Check again" and refreshes the authoritative
+ *   wallet, card and activity when the window regains focus.
+ *
+ * It never renders card fields, Stripe, checkout or editing forms itself.
+ */
+
 export const PAYMENT_HANDOFF_UNAVAILABLE_COPY = 'Manage payments on the web.';
 export const PAYMENT_HANDOFF_OPENED_COPY = 'Continue in your browser.';
 export const PAYMENT_HANDOFF_FAILED_COPY =
@@ -41,14 +58,23 @@ export const PAYMENT_HANDOFF_FAILED_COPY =
 export const PAYMENT_HANDOFF_BROWSER_FAILED_COPY =
   "Couldn't open your browser. Try again.";
 
+/** Debounce for the window-focus refresh, so one return refreshes once. */
 export const PAYMENT_AREA_FOCUS_REFRESH_DELAY_MS = 250;
 
+/** What a payment CTA opens. */
 export type PaymentAreaAction = 'payment-method' | 'top-up' | 'auto-top-up';
 
+/** The payment UI this host can show. */
 export type PaymentAreaMode =
   | { readonly kind: 'inline'; readonly slots: BillingSettingsSlots | null }
   | { readonly kind: 'handoff'; readonly available: boolean | null };
 
+/**
+ * The payment mode for a purchase mode. Inline checkout uses the mounted
+ * billing slots (none mounted means no payment UI); every other host gets
+ * the handoff CTAs, whose availability is `null` while the host checks and
+ * `false` when no handoff can open.
+ */
 function usePaymentAreaModeFor(
   purchaseMode: CreditsPurchaseMode | null,
 ): PaymentAreaMode {
@@ -67,14 +93,23 @@ function usePaymentAreaModeFor(
   }, [purchaseMode, slots]);
 }
 
+/**
+ * The host's payment mode, from the shared AI Credits purchase action: one
+ * source for whether this host checks out inline or hands off.
+ */
 export function usePaymentAreaMode(): PaymentAreaMode {
   return usePaymentAreaModeFor(useCreditsPurchase(null).mode);
 }
 
+/**
+ * Whether the host can capture or manage a card at all: inline with card
+ * capture configured, or through the handoff (where the web page owns it).
+ */
 export function paymentCaptureAvailable(mode: PaymentAreaMode): boolean {
   return mode.kind === 'handoff' || mode.slots?.publishableKey != null;
 }
 
+/** The handoff CTA label for an action. */
 export function paymentAreaActionLabel(
   action: PaymentAreaAction,
   options: { readonly hasCard?: boolean } = {},
@@ -89,6 +124,7 @@ export function paymentAreaActionLabel(
   }
 }
 
+/** The typed handoff intent an action opens. */
 export function paymentAreaHandoffIntent(
   action: PaymentAreaAction,
 ): SettingsPaymentHandoffIntent {
@@ -102,11 +138,16 @@ export function paymentAreaHandoffIntent(
   }
 }
 
+/** The owner's web billing page path. */
 export function paymentOwnerBillingPath(owner: SettingsPaymentOwner): string {
   return owner.kind === 'personal'
     ? accountBillingPath()
     : organizationBillingPath(owner.organizationId);
 }
+
+/* -------------------------------------------------------------------------- */
+/* Handoff state                                                              */
+/* -------------------------------------------------------------------------- */
 
 type HandoffOutcome =
   | { readonly kind: 'opened' }
@@ -118,8 +159,11 @@ type HandoffOutcome =
 interface PaymentAreaState {
   readonly mode: PaymentAreaMode;
   readonly owner: SettingsPaymentOwner;
+  /** The viewer may manage this wallet's payments. */
   readonly canManage: boolean;
+  /** The handoff is known to be unavailable (or still being checked). */
   readonly unavailable: boolean;
+  /** The action whose handoff is opening, or `null`. */
   readonly pending: PaymentAreaAction | null;
   readonly outcome: HandoffOutcome | null;
   readonly start: (
@@ -140,12 +184,22 @@ function ownerKey(owner: SettingsPaymentOwner): string {
 }
 
 export interface PaymentAreaProps {
+  /** The wallet whose payments this area opens. Always explicit. */
   readonly owner: SettingsPaymentOwner;
+  /** Whether the viewer may manage this wallet's payments. */
   readonly canManage: boolean;
+  /**
+   * Re-read the authoritative summary, credits and activity. Called by
+   * "Check again" and when the window regains focus after a handoff opened.
+   */
   readonly refresh: () => void;
   readonly children: ReactNode;
 }
 
+/**
+ * Scope for one wallet's payment CTAs. Renders only its children; place
+ * {@link PaymentAreaNotice} where the area's status belongs.
+ */
 export function PaymentArea({
   owner,
   canManage,
@@ -171,12 +225,17 @@ export function PaymentArea({
     refreshRef.current = refresh;
   }, [refresh]);
 
+  // A different wallet starts clean: a pending or finished handoff belongs to
+  // the owner that started it ("adjusting state on prop change").
   if (stateKey !== key) {
     setStateKey(key);
     setPending(null);
     setOutcome(null);
     setReportedUnavailable(false);
   }
+  // Only a different wallet: this also runs again when a desktop Settings
+  // page, kept mounted and hidden, is shown. A handoff started before the
+  // hide still ends its pending state, and Try again still has its action.
   const generationKeyRef = useRef(key);
   useEffect(() => {
     if (generationKeyRef.current === key) return;
@@ -234,6 +293,8 @@ export function PaymentArea({
     );
   }, [host, navigation, owner]);
 
+  // Returning from the browser refreshes the wallet, card and activity once
+  // per focus. The page never infers a payment from having opened it.
   const opened = outcome?.kind === 'opened';
   useEffect(() => {
     if (!opened || typeof window === 'undefined') return;
@@ -293,14 +354,29 @@ function usePaymentArea(): PaymentAreaState {
   return area;
 }
 
+/* -------------------------------------------------------------------------- */
+/* CTAs and status                                                            */
+/* -------------------------------------------------------------------------- */
+
 export interface PaymentAreaCtaProps {
   readonly action: PaymentAreaAction;
+  /** The host's inline UI for this CTA (web billing slots), when inline. */
   readonly inline?: ReactNode;
+  /** Payment-method CTAs read "Manage payment method" when a card exists. */
   readonly hasCard?: boolean;
+  /**
+   * A shorter label where the row already names the action ("Manage" on the
+   * Automatic top-up row). Defaults to the action's own label.
+   */
   readonly label?: string;
   readonly testId: string;
 }
 
+/**
+ * One payment CTA. Inline hosts get their inline UI; handoff hosts get a
+ * button that opens the owner's web billing page with this action's modal.
+ * Viewers who may not manage payments get nothing.
+ */
 export function PaymentAreaCta({
   action,
   inline,
@@ -316,6 +392,8 @@ export function PaymentAreaCta({
     <Button
       size="compact"
       disabled={area.unavailable || (area.pending !== null && !busy)}
+      // While the handoff opens, a spinner alone takes the label's place,
+      // so the button keeps its width (Daniil, 2026-11-30).
       loading={busy}
       loadingLabel="Opening…"
       loadingSpinnerOnly
@@ -327,11 +405,24 @@ export function PaymentAreaCta({
   );
 }
 
+/**
+ * The payment area's status line on handoff hosts: "Open on web" while the
+ * handoff is unavailable, "Continue in your browser." with "Check again"
+ * once the browser opened, or the failure copy with "Try again". Renders
+ * nothing before a handoff starts, on inline hosts, or for viewers who may
+ * not manage payments.
+ */
 export function PaymentAreaNotice({
   testId,
   failuresOnly = false,
 }: {
   readonly testId: string;
+  /**
+   * Show only a failed handoff, for a page whose rows already open the web
+   * where they have to (the personal Billing page): no "Manage payments on
+   * the web" and no "Continue in your browser". Returning to the app still
+   * refreshes the page.
+   */
   readonly failuresOnly?: boolean;
 }): JSX.Element | null {
   const area = usePaymentArea();

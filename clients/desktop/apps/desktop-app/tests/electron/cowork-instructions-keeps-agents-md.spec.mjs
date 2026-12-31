@@ -1,14 +1,18 @@
+// The real settings editor reaches api.chatProject.loadClaudeMd and
+// api.chatProject.saveClaudeMd over chat-project:load-claude-md and
+// chat-project:save-claude-md; assertions below observe the files they persist.
+// CAN-5585: saving Cowork project instructions must never replace a user's
+// own AGENTS.md. The editor loads the file the folder actually uses, saves
+// edits back to it, and leaves a separate CLAUDE.md untouched. Attachment
+// itself has its own coverage; these fixtures seed an attached folder.
 import { expect, test } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   readlinkSync,
-  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -20,10 +24,14 @@ import {
   GIT_FAILURE_CASES,
 } from './gitFailureFixture.js';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
-import { seedCoworkWorkspace, writeJson } from './seeders/index.mjs';
+import { seedCoworkWorkspace } from './seeders/index.mjs';
 
 const WORKSPACE_ID = 'cowork-instructions-layout';
 
+/**
+ * Seeds a Cowork project attached to a disposable folder holding `files`,
+ * launches the app, and hands the open Instructions tab to `body`.
+ */
 async function withInstructionsTab(files, body, { managed = false } = {}) {
   const userDataDir = mkdtempSync(
     path.join(os.tmpdir(), 'canopy-cowork-instructions-'),
@@ -71,6 +79,11 @@ async function openProjectInstructions(window, workspaceId) {
   const dialog = window
     .locator('[role="dialog"]')
     .filter({ has: window.locator('#chat-project-settings-title') });
+  // The settings strip takes pointer events only while the row is :hover-ed;
+  // a re-render under a stationary pointer drops that until the next move, so
+  // re-hover and retry the pair (as closePanelTab does, CAN-2436). A click
+  // can land and open the dialog yet still time out, after which the dialog's
+  // scrim covers the row, so stop retrying once the dialog is open.
   await expect(async () => {
     if (await dialog.isVisible()) return;
     await header.hover({ timeout: 2_000 });
@@ -227,6 +240,11 @@ test('retains edits on a real revision conflict and reloads only on request', as
         dialog.getByRole('button', { name: 'Save', exact: true }),
       ).toHaveCount(0);
 
+      // A reload can itself fail. Saving another setting must still retain
+      // the user's instruction draft until a later explicit reload succeeds.
+      // Main records the unclassified failure, so the dialog's banner shows it
+      // as a defect with its reference (CAN-10254), never Restart app. The
+      // conflict notice keeps the tab's notice slot until a reload succeeds.
       const loadFailure = dialog.locator(
         '[data-app-error-code="app.unexpected"]',
       );
@@ -265,187 +283,10 @@ test('retains edits on a real revision conflict and reloads only on request', as
   );
 });
 
-const SOURCE_PROJECT = 'source-instructions';
-
-async function withSourceProject({ committed, source, own }, body) {
-  const root = realpathSync(
-    mkdtempSync(path.join(os.tmpdir(), 'canopy-source-instructions-')),
-  );
-  const userDataDir = path.join(root, 'app');
-  const sourceRepo = path.join(root, 'source');
-  const origin = path.join(root, 'origin.git');
-  const workspaceDir = path.join(userDataDir, 'workspaces', SOURCE_PROJECT);
-  const checkout = path.join(workspaceDir, 'worktrees', 'task');
-  const git = (...args) =>
-    execFileSync(
-      'git',
-      [
-        '-c',
-        'user.name=E2E',
-        '-c',
-        'user.email=e2e@example.com',
-        '-c',
-        'commit.gpgsign=false',
-        ...args,
-      ],
-      { cwd: sourceRepo, stdio: 'pipe' },
-    );
-  const write = (folder, text) => {
-    if (text !== undefined) writeFileSync(path.join(folder, 'AGENTS.md'), text);
-  };
-  let electronApp;
-  try {
-    mkdirSync(sourceRepo);
-    writeJson(path.join(sourceRepo, 'canopy.json'), { version: 1, repos: [] });
-    write(sourceRepo, committed);
-    git('init', '-q', '-b', 'main');
-    git('add', '-A');
-    git('commit', '-q', '-m', 'initial');
-    git('init', '-q', '--bare', '-b', 'main', origin);
-    git('remote', 'add', 'origin', origin);
-    git('push', '-q', '-u', 'origin', 'main');
-    git('remote', 'set-head', 'origin', 'main');
-    mkdirSync(path.dirname(checkout), { recursive: true });
-    git('worktree', 'add', '-q', '-b', 'task', checkout);
-    write(sourceRepo, source);
-    write(checkout, own);
-    writeJson(path.join(userDataDir, 'workspaces', 'index.json'), {
-      version: 1,
-      workspaces: [
-        {
-          id: SOURCE_PROJECT,
-          name: 'Team stack',
-          type: 'multi-repo',
-          color: '#7C9B6D',
-          collapsed: false,
-          order: 0,
-        },
-      ],
-    });
-    writeJson(path.join(workspaceDir, 'workspace.json'), {
-      version: 1,
-      type: 'multi-repo',
-      sourceRepoPath: sourceRepo,
-      repos: [],
-      alwaysShow: true,
-    });
-    writeJson(path.join(workspaceDir, 'worktrees.json'), {
-      version: 1,
-      worktrees: [
-        {
-          id: 'task',
-          branchName: 'task',
-          createdAt: '2026-07-01T09:00:00.000Z',
-        },
-      ],
-    });
-
-    ({ electronApp } = await launchCanopy({ userDataDir }));
-    const window = await electronApp.firstWindow();
-    const app = new CanopyAppDriver(window);
-    await app.waitForShell({ timeout: 30_000 });
-    const title = window.locator('#workspace-settings-title');
-    const header = window.getByTestId(
-      `sidebar-project-header-${SOURCE_PROJECT}`,
-    );
-    await expect(async () => {
-      if (await title.isVisible()) return;
-      await header.hover({ timeout: 2_000 });
-      await header
-        .getByLabel('Settings for Team stack')
-        .click({ timeout: 2_000 });
-    }).toPass({ timeout: 30_000 });
-    await window.getByTestId('project-settings-nav-claude-md').click();
-    const editor = window.getByTestId('workspace-instructions-textarea');
-    await expect(editor).toBeEditable();
-    await expect(editor).toHaveValue(source ?? committed ?? '');
-    await body({ window, title, editor, checkout });
-  } finally {
-    try {
-      if (electronApp) await closeCanopy(electronApp, userDataDir);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  }
-}
-
-async function changeSourceScript(window) {
-  await window.getByTestId('project-settings-nav-scripts').click();
-  await window
-    .getByLabel('Settings source')
-    .getByText('Source controlled', { exact: true })
-    .click();
-  await window.getByLabel('Before setup', { exact: true }).fill('echo ready');
-}
-
-async function addToExistingWorktree(window, title) {
-  await window.getByTestId('add-to-existing-worktree-trigger').click();
-  await window
-    .getByTestId('add-to-existing-worktree-menu')
-    .getByRole('option')
-    .click();
-  await expect(title).toBeHidden({ timeout: 30_000 });
-}
-
-function scriptsOf(checkout) {
-  return JSON.parse(read(checkout, 'canopy.json')).scripts;
-}
-
-for (const [what, committed] of [
-  ['has other instructions', '# Source rules\n'],
-  ['has no instructions', undefined],
-]) {
-  test(`keeps the instructions of a worktree that gets a new script when the source repository ${what}`, async () => {
-    const own = '# Rules of this task\n- Not committed yet\n';
-    await withSourceProject(
-      { committed, own },
-      async ({ window, title, checkout }) => {
-        await changeSourceScript(window);
-        await addToExistingWorktree(window, title);
-        expect(scriptsOf(checkout)).toEqual({ 'before-setup': 'echo ready' });
-        expect(read(checkout, 'AGENTS.md')).toBe(own);
-        expect(existsSync(path.join(checkout, 'CLAUDE.md'))).toBe(false);
-      },
-    );
-  });
-}
-
-test('writes changed project instructions to an existing worktree', async () => {
-  await withSourceProject(
-    { committed: '# Source rules\n', own: '# Rules of this task\n' },
-    async ({ window, title, editor, checkout }) => {
-      await editor.fill('# New rules\n');
-      await addToExistingWorktree(window, title);
-      expect(read(checkout, 'AGENTS.md')).toBe('# New rules\n');
-    },
-  );
-});
-
-test('gives a new worktree the instructions that the source folder shows', async () => {
-  const source = '# Source rules\n- Not committed yet\n';
-  await withSourceProject(
-    { committed: '# Source rules\n', source, own: '# Rules of this task\n' },
-    async ({ window, title, checkout }) => {
-      await changeSourceScript(window);
-      await window
-        .getByRole('button', { name: 'Add to new worktree', exact: true })
-        .click();
-      await expect(title).toBeHidden({ timeout: 60_000 });
-      const folder = path.dirname(checkout);
-      const added = readdirSync(folder).filter(
-        (name) =>
-          name !== 'task' && existsSync(path.join(folder, name, '.git')),
-      );
-      expect(added).toHaveLength(1);
-      expect(scriptsOf(path.join(folder, added[0]))).toEqual({
-        'before-setup': 'echo ready',
-      });
-      expect(read(path.join(folder, added[0]), 'AGENTS.md')).toBe(source);
-      expect(read(checkout, 'AGENTS.md')).toBe('# Rules of this task\n');
-    },
-  );
-});
-
+// CAN-3233: first-use Cowork creation is a file scaffold, not a Git seed.
+// Drive Add project through the built app; do not mock IPC or preseed a Cowork
+// workspace. Authentication controls below are deliberately offline fixtures,
+// not evidence of remote-auth error presentation or the retired seed policy.
 for (const scenario of GIT_FAILURE_CASES) {
   test(`creates first Cowork project with ${scenario} and preserves user Git policy`, async () => {
     test.skip(
@@ -469,6 +310,8 @@ for (const scenario of GIT_FAILURE_CASES) {
       const window = await electronApp.firstWindow();
       const app = new CanopyAppDriver(window);
       await app.waitForShell({ timeout: 30_000 });
+      // Launch may detect Git as a tool. Snapshot after shell readiness so the
+      // assertion below isolates project creation instead of startup probing.
       const beforeCreationTrace = fixture.readTrace();
       expect(fixture.readInvocations()).toEqual([]);
 
@@ -499,6 +342,8 @@ for (const scenario of GIT_FAILURE_CASES) {
         window.getByTestId(`sidebar-cowork-project-${workspaceId}-header`),
       ).toBeVisible({ timeout: Math.max(1, deadline - Date.now()) });
       expect(Date.now()).toBeLessThan(deadline);
+      // Background Git executable validation can finish after shell readiness.
+      // It is unrelated to this folder; no seed commit may run during creation.
       const creationTrace = fixture
         .readTrace()
         .slice(beforeCreationTrace.length);
@@ -521,6 +366,11 @@ for (const scenario of GIT_FAILURE_CASES) {
       expect(existsSync(path.join(folder, '.git'))).toBe(false);
       fixture.assertPolicyUnchanged();
 
+      // Only now initialize Git in this SAME home and attempt an ordinary user
+      // commit without -c overrides. Both hooks and the GPG program really run;
+      // hanging hooks are killed with their descendants after 1.5s. Missing
+      // identity and real public-key-only SSH signing fail. Remote SSH and
+      // credential prompting controls use local helpers and loopback HTTP only.
       await fixture.runControl(folder);
       fixture.assertPolicyUnchanged();
       const reopened = await openProjectInstructions(window, workspaceId);
@@ -546,44 +396,3 @@ for (const scenario of GIT_FAILURE_CASES) {
     }
   });
 }
-
-test('saves the text of a skill whose folder has a hidden file, and that file stays', async () => {
-  const userDataDir = realpathSync(
-    mkdtempSync(path.join(os.tmpdir(), 'canopy-skill-text-')),
-  );
-  const source = process.platform === 'win32' ? 'custom%3Aapp' : 'custom:app';
-  const folder = path.join(userDataDir, 'skills', source, 'helper');
-  let electronApp;
-  try {
-    mkdirSync(path.join(folder, 'refs'), { recursive: true });
-    writeFileSync(
-      path.join(folder, 'SKILL.md'),
-      '---\nname: helper\ndescription: Helps.\n---\n\nOne.\n',
-    );
-    writeFileSync(path.join(folder, 'refs', 'a.md'), 'A.\n');
-    writeFileSync(path.join(folder, 'refs', '.env'), 'KEY=1\n');
-    ({ electronApp } = await launchCanopy({ userDataDir }));
-    const window = await electronApp.firstWindow();
-    const app = new CanopyAppDriver(window);
-    await app.waitForShell({ timeout: 30_000 });
-    await app.openPluginsTab('installed');
-    await window.getByTestId('customize-row-skill:custom:app:helper').click();
-    await window.getByTestId('skill-read-detail-edit').click();
-    const editor = window.getByTestId('skill-editor-page');
-    const body = editor
-      .getByTestId('skill-editor-body-field')
-      .getByRole('textbox');
-    await expect(body).toHaveValue(/One\./);
-    await expect(editor).toContainText(folder);
-    await expect(editor.getByTestId('skill-editor-add-file')).toHaveCount(0);
-    await body.fill('Two.\n');
-    await editor.getByTestId('skill-editor-save').click();
-    await expect(editor).toBeHidden();
-    expect(read(folder, 'SKILL.md')).toContain('Two.');
-    expect(read(folder, 'refs/a.md')).toBe('A.\n');
-    expect(read(folder, 'refs/.env')).toBe('KEY=1\n');
-  } finally {
-    if (electronApp) await closeCanopy(electronApp, userDataDir);
-    else rmSync(userDataDir, { recursive: true, force: true });
-  }
-});

@@ -1,5 +1,10 @@
 import type { JSX, ReactNode } from 'react';
 
+/**
+ * The More control, pinned as its own row at the top of the sticky stack.
+ * It is a navigation control rather than part of the Projects header, so it
+ * sits above the Chats section instead of between Chats and Projects.
+ */
 export function MoreStickyLead({
   lead,
 }: {
@@ -45,6 +50,12 @@ export function StickyWorkspaceControls({
       {workspaceHeader}
       {workspaceHeader !== undefined && (
         <>
+          {/* Pinned copies of the SELECTED worktree / work entry and its
+              project header. The selected project's section portals its
+              copies into these hosts; AppSidebar's scroll sync reveals the
+              group while the selected row would otherwise scroll out above,
+              seating it where the project slot normally sits (the slot then
+              shifts below the pinned pair via the pin-height var). */}
           <div
             aria-hidden="true"
             className="sidebar-selected-pin-top pointer-events-none z-20"
@@ -65,6 +76,9 @@ export function StickyWorkspaceControls({
               data-sidebar-selected-pin-part="row"
             />
           </div>
+          {/* The slot is a stable child of the sticky controls group. Real
+              project rows stay in document flow and portal only their
+              interactive header chrome into these hidden hosts. */}
           <div
             aria-hidden="true"
             className="sidebar-sticky-workspace-slot pointer-events-none z-10"

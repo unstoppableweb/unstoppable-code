@@ -1,6 +1,5 @@
 import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { isUsageResumeCheck } from '@canopy/protocol/automations';
 import type {
   AutomationAction,
   PersistedChatTab,
@@ -41,7 +40,10 @@ export type UsageResumeAction = SessionPrompt & {
 export function isUsageResumeAction(
   action: AutomationAction,
 ): action is UsageResumeAction {
-  return isUsageResumeCheck(action);
+  return (
+    action.type === 'worktree_session_prompt' &&
+    action.resumeWhen === 'provider_usage_clear'
+  );
 }
 
 export function usageResumeTarget(
@@ -58,6 +60,7 @@ export function findUsageResumeEntry(
   entries: UsageLimitedChatEntry[],
   target: UsageLimitedChatTarget,
 ): UsageLimitedChatEntry | undefined {
+  // Entries saved before UUID worktree IDs hold the worktree's storage key.
   const worktreeId = worktreeIdForSavedReference(
     target.projectId,
     target.worktreeId,
@@ -112,12 +115,19 @@ export function matchesUsageResumeBinding(
   );
 }
 
+/** CAN-10059: a clean quit's record of a Bot chat's interrupted turn. */
 export interface RestartResumeInterruption {
   provider: string;
   detectedAt: number;
   userMessageId: string;
 }
 
+/**
+ * CAN-10059 C6, the one place the restart binding is accepted: current while
+ * the chat's last accepted prompt is still the one the quit stopped (a newer
+ * prompt, or the Continue itself, replaces it), no resume linked or abandoned
+ * that turn, and the chat records the same provider.
+ */
 export function restartResumeCurrent(
   restart: RestartResumeInterruption,
   tab:
@@ -136,6 +146,12 @@ export function restartResumeCurrent(
   );
 }
 
+/**
+ * CAN-10390 R4: a Bot task chat's restart is current only while its registry
+ * entry is still this interruption's Home offer: the quit's `app_shutdown`
+ * record of the same prompt at the same time. An older record the registry
+ * kept, or none (the person resumed it), refuses.
+ */
 export function restartRegistryCurrent(
   restart: RestartResumeInterruption,
   entry:
@@ -160,12 +176,25 @@ interface UsageRead {
   summary: ProviderUsageSummary | undefined;
   freshnessMs: number;
   currentAccountEmail: string | undefined;
+  /**
+   * The provider's signed-in account as its confirmed auth identity reports
+   * it, never the usage summary's (CAN-9878 R1). Undefined when unknown.
+   */
   signedInAccountEmail?: string;
   refreshFailed?: boolean;
 }
 
+/** How soon to look again when the usage read spoke for another account. */
 const ACCOUNT_SWITCH_RECHECK_MS = 60_000;
 
+/**
+ * CAN-9878 R1, the one place a waiting Bot or Orchestrator chat follows an
+ * account switch: the interruption to classify, bound to the signed-in
+ * account when that is known and differs from the bound one. Read time only:
+ * the stored binding is never rewritten, so every identity check still
+ * compares the interruption it was built from, and the resume prompt's id,
+ * which has no account in it, stays the same.
+ */
 export function usageResumeAccountFor(
   binding: UsageLimitResumeInterruption,
   signedInAccountEmail: string | undefined,
@@ -177,6 +206,11 @@ export function usageResumeAccountFor(
     : { interruption: binding, rebound: false };
 }
 
+/**
+ * CAN-9878 R2: a rebound read must speak for the signed-in account. A fresh
+ * result from before the switch, or a second switch during the read, names
+ * another account; that is a reason to look again soon, never to stop.
+ */
 function readSpeaksForAnotherAccount(
   read: UsageRead,
   interruption: UsageLimitResumeInterruption,
@@ -191,8 +225,19 @@ interface GateDependencies {
   now: () => number;
   readRegistry: () => Promise<UsageLimitedChatEntry[]>;
   refresh: (provider: Provider) => Promise<UsageRead>;
+  waitForTimeout?: (signal: AbortSignal) => Promise<undefined>;
+  /**
+   * While the provider's usage-limit lock is held, when to look again: just
+   * after its next check settles (CAN-9814). A deferral never runs later.
+   */
   wakeBy?: (provider: Provider) => number | undefined;
+  /**
+   * Whether the provider's usage-limit lock is held (CAN-9814 rule 2). While
+   * it is, the lock answers and the usage summary is not read: only the
+   * lock's own check releases it.
+   */
   lockHeld?: (provider: Provider) => boolean;
+  /** The current usage, without a new read, for the final dispatch guard. */
   peek?: (provider: Provider) => Promise<UsageRead>;
 }
 
@@ -213,6 +258,13 @@ export interface UsageResumeQualification {
   decision: UsageResumeDecision;
 }
 
+/**
+ * The gate's usage read. Every waiting item shares the app-wide lock's one
+ * check (CAN-9814): a fresh result answers without another read, else this
+ * joins its check. Rule F: the gate owns freshness, so a result whose read
+ * started longer ago than the window the summary is classified against
+ * (`USAGE_RESUME_FRESHNESS_MS`) is read again through the lock.
+ */
 export function readResumeUsageThroughLock(
   provider: Provider,
   lock: Pick<ProviderUsageLock, 'readThroughLock'> = getProviderUsageLock(),
@@ -272,8 +324,10 @@ export async function usageStillClear(
     GateDependencies,
     'lockHeld' | 'peek'
   > = desktopUsageResumeGate,
+  /** A scheduled Bot resume follows an account switch (CAN-9878 R1). */
   followAccount?: boolean,
 ): Promise<boolean> {
+  // Rule 2 (CAN-9814): a held lock is not clear, whatever the summary says.
   if (dependencies.lockHeld?.(interruption.provider)) return false;
   const peek =
     dependencies.peek ??
@@ -316,7 +370,9 @@ export async function qualifyUsageResumeChecks(
   const startedAt = dependencies.now();
   const deadline = startedAt + BATCH_TIMEOUT_MS;
   const controller = new AbortController();
-  const timeout = waitForCheckDeadline(controller.signal);
+  const timeout = (dependencies.waitForTimeout ?? waitForCheckDeadline)(
+    controller.signal,
+  ).catch(() => undefined);
   try {
     const entries = checks.every(({ createdAt }) =>
       usageResumeExpired(createdAt, startedAt),
@@ -336,6 +392,7 @@ export async function qualifyUsageResumeChecks(
           entries && findUsageResumeEntry(entries, usageResumeTarget(action));
         const binding = usageResumeBinding(entry);
         const basis = { check, entry, checkedRegistry: entries !== undefined };
+        // CAN-9878 R2: once rebound, the banner's reset is the old account's.
         let rebound = false;
         const defer = (
           now: number,
@@ -349,6 +406,7 @@ export async function qualifyUsageResumeChecks(
             usageResetAt,
             bannerResetAt: rebound ? undefined : entry?.resetsAt,
           });
+          // Rule W (CAN-9814): never sleep past the lock's next check.
           const wakeBy = binding && dependencies.wakeBy?.(binding.provider);
           return {
             ...basis,
@@ -408,7 +466,11 @@ export async function qualifyUsageResumeChecks(
         const now = dependencies.now();
         if (usageResumeExpired(createdAt, now)) return expires();
         if (!read || now >= deadline) return defer(now);
+        // Rule 2 (CAN-9814): while the lock is held it answers, never the
+        // summary, so a summary that predates the limit or speaks for another
+        // window cannot dispatch; the deferral wakes just after its next check.
         if (dependencies.lockHeld?.(binding.provider)) return defer(now);
+        // CAN-9878 R1: a waiting Bot or Orchestrator chat follows a switch.
         const classified = isBotProjectId(action.workspaceId)
           ? usageResumeAccountFor(binding, read.signedInAccountEmail)
           : { interruption: binding, rebound: false };

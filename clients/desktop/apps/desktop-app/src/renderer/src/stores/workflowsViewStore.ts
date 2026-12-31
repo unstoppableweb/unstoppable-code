@@ -9,20 +9,34 @@ import {
 } from '@canopy/ui-app/workflows';
 import type { WorkflowsPresetFilters } from '@/lib/navigation/workflows-target';
 
+/** The tab counts last settled in one context. */
 export interface WorkflowsSettledCounts {
   readonly runs?: number;
   readonly library?: number;
 }
 
+/**
+ * View state of the Workflows tabs (CAN-3981): search, filters, sort,
+ * collapsed Library groups and scroll. Kept per window and outside the components, so opening a run or
+ * an editor and coming Back restores the tab as it was.
+ */
 export interface WorkflowsViewState {
   readonly runsQuery: string;
   readonly runsFilters: WorkflowRunFilters;
+  /** Scroll offset of the Runs tab, restored on return. */
   readonly runsScrollTop: number;
   readonly libraryFilters: WorkflowLibraryFilters;
   readonly librarySort: WorkflowLibrarySort;
+  /** Library groups the person collapsed, by group key. */
   readonly libraryCollapsedGroups: ReadonlySet<string>;
+  /** A project id, `WORKFLOW_NO_PROJECT`, or `null` for any project. */
   readonly scheduleProject: string | null;
+  /** The context the filters were last shown in; `null` before the first. */
   readonly contextKey: string | null;
+  /**
+   * The last settled tab counts by context key, so a refresh keeps showing
+   * the number it had until the new one settles. In memory only.
+   */
   readonly settledCounts: Readonly<Record<string, WorkflowsSettledCounts>>;
 
   setRunsQuery: (query: string) => void;
@@ -32,13 +46,25 @@ export interface WorkflowsViewState {
   setLibrarySort: (sort: WorkflowLibrarySort) => void;
   setLibraryCollapsedGroups: (groups: ReadonlySet<string>) => void;
   setScheduleProject: (project: string | null) => void;
+  /** Remembers a tab count that has settled in a context. */
   setSettledCount: (
     contextKey: string,
     tab: keyof WorkflowsSettledCounts,
     count: number,
   ) => void;
+  /**
+   * Applies a legacy page id's filters. They replace the tab's persisted
+   * filters and never merge with them, and they stay until the user changes
+   * or clears them, like any other filter.
+   */
   applyPreset: (preset: WorkflowsPresetFilters) => void;
+  /** Clears every Library filter, so a row a reveal points at is listed. */
   clearLibraryFilters: () => void;
+  /**
+   * Records the Personal/organization context the tabs are shown in. When it
+   * differs from the last one: every Library group opens again, and a
+   * Project filter that names a project outside the new context is cleared.
+   */
   resetForContext: (
     contextKey: string,
     projectIds: ReadonlySet<string>,
@@ -112,6 +138,7 @@ export const useWorkflowsViewStore = create<WorkflowsViewState>((set) => ({
   resetForContext: (contextKey, projectIds): void =>
     set((state) => {
       if (state.contextKey === contextKey) return state;
+      // The first context shown has nothing to reset.
       if (state.contextKey === null) return { contextKey };
       const libraryProject = projectInContext(
         state.libraryFilters.project,

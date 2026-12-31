@@ -5,25 +5,20 @@ import {
   defineCanopyQuery,
   defineCanopyQueryRegistry,
 } from '../../definitions';
-import { boundedRecord } from '../../bounded-record';
 import { CanopyQueryRetryDirectiveSchema } from '../../errors';
-import {
-  ExecutionSecretIntegrationSchema,
-  STORED_SECRET_REF_PATTERN,
-} from '../../worker/execution-secrets';
-import {
-  MCP_SERVER_STORED_VALUE_MAX,
-  McpServerConfigViewSchema,
-  McpServerDefinitionViewSchema,
-  McpServerOAuthConfigViewSchema,
-} from '../catalog/mcp-server-schemas';
+import { STORED_SECRET_REF_PATTERN } from '../../worker/execution-secrets';
 import { vaultOperationErrorSchema } from './errors';
 
+/**
+ * CAN-10238 CF-0r (q-10 (a)): execution consumers that still run in Electron
+ * main read a family's secret once its custody is `owned`. Named debt,
+ * removed with Lane 3 and Lane 5. Only the launching desktop's proven peer
+ * may hold the grant (composed since CAN-9910), each call under its live
+ * lease (CAN-10311); no family is owned yet, so every call is refused.
+ */
 export const VAULT_EXECUTION_READ_GRANT = 'core.vault.executionRead';
 
-export const VAULT_EXECUTION_READ_MCP_SERVER_GRANT =
-  'core.vault.executionRead.mcpServer';
-
+/** What a read is for; the daemon's compiled table allows each per source. */
 export const VAULT_EXECUTION_READ_PURPOSES = [
   'pipeline.execution',
   'script.execute',
@@ -41,66 +36,33 @@ export type VaultExecutionReadPurpose = z.output<
 export const VAULT_EXECUTION_READ_SOURCES_MAX = 64;
 
 const id = z.string().min(1).max(512);
+const upstreamUrl = z.string().min(1).max(2048);
 
-export const MCP_OAUTH_VALUE_MAX = MCP_SERVER_STORED_VALUE_MAX;
-export const MCP_OAUTH_ENTRIES_MAX = 1_000_000 - 64;
-
-const upstreamUrl = z.string().min(1).max(MCP_OAUTH_VALUE_MAX);
-const DeclaredText = z.string().max(MCP_OAUTH_VALUE_MAX);
-
-export const MCP_OAUTH_DECLARED_SERVER_ID_PATTERN = /^[0-9a-f]{32}$/;
-
-const DeclaredSecretSchema = DeclaredText.meta({ writeOnly: true });
-const DeclaredSecretRecordSchema = boundedRecord(
-  z.record(DeclaredText, DeclaredSecretSchema),
-  MCP_OAUTH_ENTRIES_MAX,
-);
-
-export const VaultMcpOAuthDeclaredDefinitionSchema =
-  McpServerDefinitionViewSchema.extend({
-    id: z.string().regex(MCP_OAUTH_DECLARED_SERVER_ID_PATTERN),
-    name: DeclaredText,
-    type: z.literal('http'),
-    url: DeclaredText.optional(),
-    headers: DeclaredSecretRecordSchema.optional(),
-    oauth: McpServerOAuthConfigViewSchema.extend({
-      clientId: DeclaredText.optional(),
-      clientSecret: DeclaredSecretSchema.optional(),
-      authorizationUrl: DeclaredText.optional(),
-      tokenUrl: DeclaredText.optional(),
-      scopes: z.array(DeclaredText).max(MCP_OAUTH_ENTRIES_MAX).optional(),
-      audience: DeclaredText.optional(),
-    }).optional(),
-  });
-export const VaultMcpOAuthDeclaredConfigSchema =
-  McpServerConfigViewSchema.extend({
-    envVars: DeclaredSecretRecordSchema,
-    extraHeaders: DeclaredSecretRecordSchema,
-    authToken: DeclaredSecretSchema.optional(),
-  });
-
-export const VaultMcpOAuthDeclaredSubjectSchema = z.strictObject({
-  kind: z.literal('declared'),
-  definition: VaultMcpOAuthDeclaredDefinitionSchema,
-  config: VaultMcpOAuthDeclaredConfigSchema,
-});
-
+/**
+ * Whose MCP OAuth sign-in: a device server config. A plugin-declared subject
+ * waits on CAN-10239, where plugin sign-in identity is still open.
+ */
 export const VaultMcpOAuthSubjectSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('device'), serverId: id, configId: id }),
-  VaultMcpOAuthDeclaredSubjectSchema,
 ]);
-export type VaultMcpOAuthSubject = z.output<typeof VaultMcpOAuthSubjectSchema>;
 
+/**
+ * Defined here, not by widening `ExecutionSecretSourceSchema`: that schema
+ * is the params of the worker execution operations. `agent.chat` (q-7) and
+ * `shared_container.run_env` are not accepted; `mcp-oauth-access` returns
+ * the access token only, never a refresh token or client secret.
+ */
 export const VaultExecutionReadSourceSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('stored-secret'),
     family: z.enum(['environment', 'mcp.server']),
+    /** `config` for `environment`; the server id for `mcp.server`. */
     record: id,
     ref: z.string().regex(STORED_SECRET_REF_PATTERN),
   }),
   z.strictObject({
     kind: z.literal('integration-token'),
-    provider: ExecutionSecretIntegrationSchema,
+    provider: z.enum(['linear', 'github-pat']),
   }),
   z.strictObject({
     kind: z.literal('mcp-oauth-access'),
@@ -114,6 +76,7 @@ export type VaultExecutionReadSource = z.output<
 
 export const VaultExecutionSecretReadParamsSchema = z.strictObject({
   purpose: VaultExecutionReadPurposeSchema,
+  /** A per-dispatch id, for correlation only; never an authorization. */
   key: id,
   sources: z
     .array(VaultExecutionReadSourceSchema)
@@ -121,39 +84,12 @@ export const VaultExecutionSecretReadParamsSchema = z.strictObject({
     .max(VAULT_EXECUTION_READ_SOURCES_MAX),
 });
 
-export const VAULT_MCP_SERVER_EXECUTION_READ_PURPOSES = [
-  'mcp.upstream.forward',
-  'harness.spawnEnv',
-] as const satisfies readonly VaultExecutionReadPurpose[];
-
-export const VaultMcpServerExecutionReadSourceSchema = z.strictObject({
-  kind: z.literal('stored-secret'),
-  family: z.literal('mcp.server'),
-  record: id,
-  ref: z.string().regex(STORED_SECRET_REF_PATTERN),
-});
-
-export const VaultMcpServerExecutionSecretReadParamsSchema = z.strictObject({
-  purpose: z.enum(VAULT_MCP_SERVER_EXECUTION_READ_PURPOSES),
-  key: id,
-  sources: z
-    .array(VaultMcpServerExecutionReadSourceSchema)
-    .min(1)
-    .max(VAULT_EXECUTION_READ_SOURCES_MAX),
-});
-export type VaultMcpServerExecutionSecretReadParams = z.output<
-  typeof VaultMcpServerExecutionSecretReadParamsSchema
->;
-
-export const VAULT_EXECUTION_SECRET_VALUE_MAX = 1_000_000;
-
+/** In source order, like the worker's `ExecutionSecretRead`. */
 export const VaultExecutionSecretReadSchema = z.discriminatedUnion('status', [
   z.strictObject({
     status: z.literal('ok'),
-    value: z
-      .string()
-      .max(VAULT_EXECUTION_SECRET_VALUE_MAX)
-      .meta({ writeOnly: true }),
+    // Memory only: never logged, cached, persisted or sent to a renderer.
+    value: z.string().max(1_000_000).meta({ writeOnly: true }),
   }),
   z.strictObject({ status: z.literal('missing') }),
   z.strictObject({ status: z.literal('unsupported') }),
@@ -164,6 +100,10 @@ export const VaultExecutionSecretReadResultSchema = z.strictObject({
     .max(VAULT_EXECUTION_READ_SOURCES_MAX),
 });
 
+/**
+ * A 401 for this access token: invalidates exactly that token (CAN-4126).
+ * The digest names it statelessly; the token itself never crosses back.
+ */
 export const VaultExecutionSecretRejectParamsSchema = z.strictObject({
   source: z.strictObject({
     kind: z.literal('mcp-oauth-access'),
@@ -192,12 +132,16 @@ export const VAULT_EXECUTION_SECRET_ERROR_CODES = [
   'core.vault.executionSecret.custodyLegacy',
 ] as const;
 
+// Both operations are lease-bound (CAN-10311), so the schema accepts the
+// control plane's lease refusals.
 const VaultExecutionSecretErrorSchema = vaultOperationErrorSchema(
   VAULT_EXECUTION_SECRET_ERROR_CODES,
   CanopyQueryRetryDirectiveSchema,
   { leaseBound: true },
 );
 
+// Daemon-only, like the other vault contracts. Never in the renderer relay
+// allowlist, Remote Control, the web core or the CLI.
 export const CORE_VAULT_EXECUTION_SECRET_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.vault.executionSecret.read': defineCanopyQuery({
@@ -210,17 +154,6 @@ export const CORE_VAULT_EXECUTION_SECRET_QUERY_DEFINITIONS =
       error: VaultExecutionSecretErrorSchema,
       idempotency: 'inherent',
       requiredGrants: ['core.vault.executionRead'],
-    }),
-    'core.vault.executionSecret.mcpServer.read': defineCanopyQuery({
-      plane: 'core',
-      domain: 'vault',
-      version: 1,
-      placement: 'core-only',
-      params: VaultMcpServerExecutionSecretReadParamsSchema,
-      result: VaultExecutionSecretReadResultSchema,
-      error: VaultExecutionSecretErrorSchema,
-      idempotency: 'inherent',
-      requiredGrants: ['core.vault.executionRead.mcpServer'],
     }),
   });
 

@@ -27,8 +27,6 @@ export type {
   HeapGuardTelemetrySnapshot,
   HeapGuardThresholds,
   HeapPressureLevel,
-  HeapPressureLevelListener,
-  HeapShedListener,
   HeapShedContext,
   HeapShedEvent,
   HeapShedHook,
@@ -39,11 +37,3 @@ export type {
   HeapStatisticsSnapshot,
   RegisteredHeapShedHookInfo,
 } from './types';
-export {
-  MEMORY_COMPONENT_IDS,
-  readMemoryComponents,
-  type MemoryComponentId,
-  type MemoryComponentReader,
-  type MemoryComponentReaders,
-  type MemoryComponentReading,
-} from './memory-components';

@@ -2,6 +2,14 @@ import { TextLink, Surface } from '@canopy/ui-shared/components';
 import type { JSX } from 'react';
 import { Button, DownloadIcon } from '@canopy/ui-shared';
 import { Folder, RefreshCw } from 'lucide-react';
+import {
+  BACKGROUND_SERVICE_IT_HELP_LABEL,
+  backgroundServiceCopyAction,
+  backgroundServiceNoticeCopy,
+  backgroundServiceRetryHelps,
+  backgroundServiceUnavailableCopy,
+} from '@canopy/ui-shared/lib';
+import { DesktopRestartAppAction } from '@/components/shared/DesktopRestartAppAction';
 import { BrandLogo } from '@/components/BrandLogo';
 import {
   GIT_LINUX_INSTALL_URL,
@@ -9,25 +17,32 @@ import {
 } from './LinuxGitInstallInstructions';
 import { brandText } from '@/lib/brand';
 import type { WindowsGitGateState } from '@/hooks/useWindowsGitRequirement';
-import { StartupFailedScreen } from './StartupFailedScreen';
 import { MonitorDownIcon as AppCatalogMonitorDownIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
+  CopyDetailsButton,
   Divider,
   ErrorBanner,
   Heading,
   ProgressBar,
 } from '@canopy/ui-shared/components';
 
+/** Git homepage linked from the description copy. */
 const GIT_HOMEPAGE_URL = 'https://git-scm.com/';
+/** Git-for-Windows install page opened by the `Manual` action. */
 const GIT_WINDOWS_INSTALL_URL = 'https://git-scm.com/install/windows';
 
 export interface WindowsGitRequiredScreenProps {
   state: WindowsGitGateState;
+  /** Force a fresh detection pass. */
   onRecheck: () => void;
+  /** Open a native picker for an installed Git executable. */
   onBrowse: () => void;
+  /** Kick off the winget-driven install. */
   onAutoInstall: () => void;
+  /** Dismiss the gate once Git is available. */
   onContinue: () => void;
   onCancelInstall?: () => void;
+  /** Brand name woven into the description. Defaults to the active brand. */
   brandName?: string;
 }
 
@@ -35,6 +50,10 @@ function openExternal(url: string): void {
   void window.api.browser.openExternal({ url });
 }
 
+/**
+ * Horizontal rule that optionally frames a centered section header. Used to
+ * separate the missing-Git actions into labeled groups.
+ */
 interface SectionDividerProps {
   label?: string;
 }
@@ -58,6 +77,7 @@ interface ScreenShellProps {
 
 function ScreenShell({ children }: ScreenShellProps): JSX.Element {
   return (
+    // The window's whole content in place of the shell, not a layer over it.
     <Surface
       variant="app-pane"
       extent="viewport"
@@ -78,6 +98,10 @@ function ScreenShell({ children }: ScreenShellProps): JSX.Element {
   );
 }
 
+/**
+ * Missing-Git view (also reused for the recoverable `error` state). Offers
+ * Auto (when winget is available), Manual, Browse, and Recheck.
+ */
 interface MissingGitViewProps {
   wingetAvailable: boolean;
   brandName: string;
@@ -203,6 +227,7 @@ function MissingGitView({
   );
 }
 
+/** Auto-install view: indeterminate progress bar + latest phase message. */
 interface InstallingViewProps {
   message: string;
 }
@@ -213,6 +238,8 @@ function InstallingView({ message }: InstallingViewProps): JSX.Element {
       <Heading level={1} variant="page" data-testid="git-gate-title">
         Installing Git
       </Heading>
+      {/* Indeterminate: winget output is not reliably percentage-able, so
+          the bar exposes no value. */}
       <ProgressBar
         value={0}
         indeterminate
@@ -259,6 +286,7 @@ function InstallingView({ message }: InstallingViewProps): JSX.Element {
   );
 }
 
+/** Detected path and Continue; Linux can recheck before entering the app. */
 interface DetectedViewProps {
   path: string | null;
   onContinue: () => void;
@@ -302,6 +330,11 @@ function DetectedView({
   );
 }
 
+/**
+ * Blocking, full-screen desktop Git requirement gate (not a modal). Rendered by
+ * App.tsx after the hydration gate and before the onboarding overlay / main
+ * shell whenever Git is required but not yet usable on a supported desktop build.
+ */
 export function WindowsGitRequiredScreen({
   state,
   onRecheck,
@@ -311,8 +344,76 @@ export function WindowsGitRequiredScreen({
   onCancelInstall,
   brandName = brandText.appName,
 }: WindowsGitRequiredScreenProps): JSX.Element {
-  if (state.kind === 'service-unavailable')
-    return <StartupFailedScreen service={state.service} onRetry={onRecheck} />;
+  if (state.kind === 'service-unavailable') {
+    const status = state.service?.status;
+    const restart = status?.recovery === 'restart_app';
+    // The same copy and copy action as the shared background service notice.
+    const copy = status
+      ? backgroundServiceUnavailableCopy(status, {
+          ...(state.service?.repairCommand !== undefined && {
+            repairCommand: state.service.repairCommand,
+          }),
+        })
+      : backgroundServiceNoticeCopy('idle');
+    const copyAction =
+      status &&
+      backgroundServiceCopyAction({
+        status,
+        place: 'this-computer',
+        ...(state.service?.itDetails !== undefined && {
+          itDetails: state.service.itDetails,
+        }),
+      });
+    const helpUrl =
+      status?.reason === 'security_policy_blocked'
+        ? state.service?.helpUrl
+        : undefined;
+    const openHelp = state.service?.onOpenHelp;
+    return (
+      <ScreenShell>
+        <>
+          <ErrorBanner
+            className="w-full"
+            testId="git-gate-error"
+            errorSource="git-gate-error"
+            error={`${copy.title}. ${copy.message}`}
+            onRetry={
+              restart || (status && !backgroundServiceRetryHelps(status))
+                ? undefined
+                : onRecheck
+            }
+            retrying={status?.retry === 'running'}
+            secondaryAction={
+              copyAction && (
+                <CopyDetailsButton
+                  details={copyAction.value}
+                  label={copyAction.label}
+                />
+              )
+            }
+            primaryAction={restart ? <DesktopRestartAppAction /> : undefined}
+          />
+          {helpUrl ? (
+            <TextLink
+              href={helpUrl}
+              variant="inline"
+              target="_blank"
+              rel="noreferrer"
+              data-testid="git-gate-security-policy-help"
+              {...(openHelp && {
+                onClick: (event): void => {
+                  event.preventDefault();
+                  openHelp(helpUrl);
+                },
+              })}
+            >
+              {BACKGROUND_SERVICE_IT_HELP_LABEL}
+            </TextLink>
+          ) : null}
+        </>
+      </ScreenShell>
+    );
+  }
   if (
     window.platform === 'darwin' &&
     (state.kind === 'required' ||
@@ -441,6 +542,8 @@ export function WindowsGitRequiredScreen({
           />
         </ScreenShell>
       );
+    // `checking` / `not-required` are handled by App.tsx and never reach this
+    // component, but render a neutral branded frame defensively.
     default:
       return (
         <ScreenShell>

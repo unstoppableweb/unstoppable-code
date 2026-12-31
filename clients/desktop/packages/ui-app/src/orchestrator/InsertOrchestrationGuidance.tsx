@@ -12,6 +12,13 @@ export interface InsertOrchestrationGuidanceProps {
   readonly testId: string;
 }
 
+/**
+ * The default Bot's "Insert orchestration guidance" (BOTS-26): adds the
+ * orchestration paragraphs new Bots start with to the instructions draft,
+ * after the person's own text, which stays as it is. Paragraphs already
+ * there are not added again; when all are there the action is off. The
+ * draft is saved with the dialog's Save, as any other edit.
+ */
 export function InsertOrchestrationGuidance({
   value,
   onChange,

@@ -31,6 +31,13 @@ import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { normalizeChatMessageParts } from './ChatMessageView';
 import { readAgentSubParts } from './ChatPartView';
 
+/**
+ * The clean chat look on the web transcript: every step between two
+ * replies is one line, as on desktop (`groupCleanSteps`). A message that
+ * carries both steps and its reply text splits into a steps piece and a text
+ * piece, so the steps can join the run before the reply.
+ */
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -59,6 +66,7 @@ function readInput(data: Record<string, unknown>): string {
   }
 }
 
+/** What one (normalized) part is to the clean look's grouping. */
 function partRole(part: RemoteControlChatPart): CleanUnitRole {
   const data = isRecord(part.data) ? part.data : {};
   switch (part.kind) {
@@ -70,6 +78,8 @@ function partRole(part: RemoteControlChatPart): CleanUnitRole {
       const toolName = readToolName(data);
       if (toolName === 'EnterPlanMode') return 'silent';
       if (toolName === 'ExitPlanMode') return 'break';
+      // A question shows its form, then its answers, where the person reads
+      // the turn.
       if (isAskUserQuestionToolName(toolName)) return 'break';
       return 'step';
     }
@@ -114,6 +124,9 @@ function unitsOf(message: RemoteControlChatMessage): readonly CleanUnit[] {
       } else if (parts.length === 0) {
         units = [{ message, key: message.messageId, role: 'break' }];
       } else {
+        // Steps and the reply in the order the message wrote them: a host
+        // marks the first part after the text (CAN-9614). Without the mark,
+        // as from an older host, the steps come first.
         const terminal =
           message.status === 'failed' || message.status === 'cancelled';
         const raw = message.parts ?? [];
@@ -207,6 +220,12 @@ export function stepParts(
   );
 }
 
+/**
+ * What a run did, counted, and how many of its steps failed, were blocked
+ * or were interrupted, each at most once. A call without a result counts as
+ * interrupted only with `evidence` that its turn settled with every result
+ * loaded, the same rule the turn's outcome counts use.
+ */
 export function describeCleanTurnSteps(
   segment: Extract<CleanTurnSegment, { kind: 'steps' }>,
   evidence?: TurnOutcomeEvidence,
@@ -226,6 +245,8 @@ export function describeCleanTurnSteps(
         output: typeof data.result === 'string' ? data.result : '',
         isError: data.isError === true,
       });
+      // Native agents own their lifecycle; Codex agents have no paired result.
+      // Parent-turn completeness cannot establish their interruption.
       return {
         kind: 'agent',
         blocked: result.kind === 'blocked',
@@ -286,6 +307,7 @@ function pendingHelperParts(
   return normalizeChatMessageParts(readAgentSubParts(part.data));
 }
 
+/** A question still waiting on its answer holds the turn for its own form. */
 export function isPendingQuestion(part: RemoteControlChatPart): boolean {
   if (part.kind === 'agent')
     return pendingHelperParts(part)?.some(isPendingQuestion) ?? false;
@@ -297,6 +319,7 @@ export function isPendingQuestion(part: RemoteControlChatPart): boolean {
   );
 }
 
+/** Any run may hold an approval. Only the tail shows ordinary activity. */
 export function cleanLiveActivity(
   segment: Extract<CleanTurnSegment, { kind: 'steps' }> | undefined,
   workingLabel?: string | null,
@@ -335,9 +358,15 @@ export function cleanLiveActivity(
       icon: <AgentIcon />,
     };
   }
+  // A finished sibling must not suggest work while another run waits.
   return approvalWait === NO_TOOL_APPROVAL_WAIT ? thinking : undefined;
 }
 
+/**
+ * What names a running helper on the live line, so its words are held like
+ * any call's: a native helper's tool use, a Codex helper's spawn call, or a
+ * managed helper's delegation.
+ */
 function agentActivityId(data: Record<string, unknown>): string | undefined {
   if (typeof data.toolUseId === 'string') return data.toolUseId;
   if (typeof data.callId === 'string') return data.callId;
@@ -346,6 +375,11 @@ function agentActivityId(data: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+/**
+ * Whether a managed helper has finished. Its card keeps no `result`: the
+ * delegation carries the status instead, so a finished one would otherwise
+ * read as running and hold the next call's words.
+ */
 function managedHelperSettled(data: Record<string, unknown>): boolean {
   return (
     isAgentDelegationCardData(data.delegation) &&

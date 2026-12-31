@@ -1,7 +1,6 @@
 import {
   anchorKeptSidebarItemGroups,
   isSidebarItemGroupRetained,
-  isSidebarItemGroupWithoutInFlowMembers,
   normalizeGroupedOrder,
   resolveSidebarItemGroupCollapsed,
 } from '@canopy/protocol/sidebar';
@@ -11,6 +10,11 @@ import type {
   SidebarItemGroupMoveRequest,
 } from '@canopy/protocol/sidebar';
 
+/**
+ * The one sortable-list move every sidebar list makes: `activeId` takes
+ * `overId`'s index, the rows between shifting by one. `null` when either is
+ * missing or they are the same row.
+ */
 export function moveInOrder(
   order: readonly string[],
   activeId: string,
@@ -25,6 +29,7 @@ export function moveInOrder(
   return result;
 }
 
+/** Membership projection shared by hosts; validation and collapse policy stay with the caller. */
 export function moveSidebarItemMembership<T extends SidebarItemGroup>(
   groups: readonly T[],
   itemId: string,
@@ -43,7 +48,10 @@ export interface SidebarPlacementSnapshot {
   readonly order: readonly string[];
   readonly groups: readonly SidebarItemGroup[];
   readonly movableItemIds: ReadonlySet<string>;
-  readonly pinnedItemIds?: ReadonlySet<string>;
+  /**
+   * A code project's branch stacks, root first, as the writer groups them:
+   * a stack's rows move with its root. Omitted: every row stands alone.
+   */
   readonly stackUnits?: readonly (readonly string[])[];
 }
 export interface SidebarPlacementIntent {
@@ -59,18 +67,6 @@ export function validSidebarPlacement(
   request: SidebarItemGroupMoveItemRequest,
 ): boolean {
   const anchor = request.before ?? request.after;
-  const itemPinned = snapshot.pinnedItemIds?.has(request.itemId) === true;
-  if (itemPinned) {
-    return (
-      snapshot.order.includes(request.itemId) &&
-      (anchor === undefined ||
-        (anchor !== request.itemId &&
-          snapshot.pinnedItemIds?.has(anchor) === true &&
-          snapshot.order.includes(anchor))) &&
-      (request.groupId === null ||
-        snapshot.groups.some((group) => group.id === request.groupId))
-    );
-  }
   return (
     snapshot.movableItemIds.has(request.itemId) &&
     snapshot.order.includes(request.itemId) &&
@@ -83,18 +79,12 @@ export function validSidebarPlacement(
   );
 }
 
+/** Mirror the existing writer's row/empty-block placement without changing persistence. */
 function placeManualItem(
   order: readonly string[],
   groups: readonly SidebarItemGroup[],
   request: SidebarItemGroupMoveItemRequest,
-  pinnedItemIds?: ReadonlySet<string>,
 ): string[] {
-  if (
-    pinnedItemIds?.has(request.itemId) &&
-    request.before === undefined &&
-    request.after === undefined
-  )
-    return [...order];
   const anchor = request.before ?? request.after;
   const target = groups.find((group) => group.id === request.groupId);
   if (
@@ -107,52 +97,41 @@ function placeManualItem(
   if (anchor !== undefined)
     index = rest.indexOf(anchor) + (request.after === undefined ? 0 : 1);
   else {
-    const members = new Set(
-      target?.memberIds.filter((id) => !pinnedItemIds?.has(id)),
-    );
+    const members = new Set(target?.memberIds);
     let lastMember = -1;
-    rest.forEach((id, candidateIndex) => {
-      if (members.has(id)) lastMember = candidateIndex;
+    rest.forEach((id, index) => {
+      if (members.has(id)) lastMember = index;
     });
     if (lastMember >= 0) index = lastMember + 1;
-    else if (
-      target !== undefined &&
-      isSidebarItemGroupWithoutInFlowMembers(target, pinnedItemIds)
-    ) {
-      const retainedAnchor = target.emptyAnchorId;
+    else {
+      const retainedAnchor = target?.emptyAnchorId;
       const owner = groups.find(
         (group) =>
           retainedAnchor !== undefined &&
           group.memberIds.includes(retainedAnchor),
       );
       const roots = new Set(
-        owner
-          ? owner.memberIds.filter((id) => !pinnedItemIds?.has(id))
-          : retainedAnchor === undefined || pinnedItemIds?.has(retainedAnchor)
-            ? []
-            : [retainedAnchor],
+        owner?.memberIds ??
+          (retainedAnchor === undefined ? [] : [retainedAnchor]),
       );
       const slot = order.findIndex((id) => roots.has(id));
       const source = order.indexOf(request.itemId);
       index = slot < 0 ? rest.length : slot - (source < slot ? 1 : 0);
-    } else {
-      return [...order];
     }
   }
   rest.splice(index, 0, request.itemId);
   return rest;
 }
 
+/** Replay interface intents over authoritative inventory; never manufacture rows or groups. */
 export function projectPlacements(
   confirmed: SidebarPlacementSnapshot,
   pending: readonly SidebarPlacementIntent[],
 ): SidebarPlacementSnapshot {
   const stackUnits = confirmed.stackUnits;
-  const pinnedItemIds = confirmed.pinnedItemIds;
   let order = [...confirmed.order];
   let groups = anchorKeptSidebarItemGroups(confirmed.groups, order, {
     ineligibleItemIds: order.filter((id) => !confirmed.movableItemIds.has(id)),
-    pinnedItemIds,
     stackUnits,
   })
     .map((group) => ({
@@ -177,15 +156,14 @@ export function projectPlacements(
       .filter(isSidebarItemGroupRetained);
     if (!intent.membershipOnly)
       order = normalizeGroupedOrder(
-        placeManualItem(order, before, request, pinnedItemIds),
+        placeManualItem(order, before, request),
         groups,
-        { stackUnits, pinnedItemIds },
+        { stackUnits },
       );
     groups = anchorKeptSidebarItemGroups(groups, order, {
       ineligibleItemIds: order.filter(
         (id) => !confirmed.movableItemIds.has(id),
       ),
-      pinnedItemIds,
       stackUnits,
     });
   }
@@ -193,20 +171,20 @@ export function projectPlacements(
     order,
     groups,
     movableItemIds: confirmed.movableItemIds,
-    ...(pinnedItemIds === undefined ? {} : { pinnedItemIds }),
     ...(stackUnits === undefined ? {} : { stackUnits }),
   };
 }
 
+/** Rows a group's block holds now, in `order`. */
 function blockRows(
   order: readonly string[],
   group: SidebarItemGroup,
-  pinnedItemIds?: ReadonlySet<string>,
 ): string[] {
   const members = new Set(group.memberIds);
-  return order.filter((id) => !pinnedItemIds?.has(id) && members.has(id));
+  return order.filter((id) => members.has(id));
 }
 
+/** A group move needs its group and an anchor beside another block. */
 export function validSidebarGroupMove(
   snapshot: SidebarPlacementSnapshot,
   request: Pick<SidebarItemGroupMoveRequest, 'groupId' | 'before' | 'after'>,
@@ -222,27 +200,28 @@ export function validSidebarGroupMove(
   );
 }
 
+/**
+ * Where a moved group lands before its writer answers, as the writer places
+ * it: the group's block, in its own order, beside the anchor's block. An
+ * empty kept group has no rows; its anchor row is its slot.
+ */
 export function projectSidebarGroupMove(
   snapshot: SidebarPlacementSnapshot,
   request: Pick<SidebarItemGroupMoveRequest, 'groupId' | 'before' | 'after'>,
 ): SidebarPlacementSnapshot {
   if (!validSidebarGroupMove(snapshot, request)) return snapshot;
-  const { order, groups, pinnedItemIds } = snapshot;
+  const { order, groups } = snapshot;
   const group = groups.find((entry) => entry.id === request.groupId);
   const anchor = request.before ?? request.after;
   if (!group || anchor === undefined) return snapshot;
   const anchorGroup = groups.find((entry) => entry.id === anchor);
-  const anchorRows = anchorGroup
-    ? blockRows(order, anchorGroup, pinnedItemIds)
-    : [anchor];
+  const anchorRows = anchorGroup ? blockRows(order, anchorGroup) : [anchor];
   const ineligibleItemIds = order.filter(
     (id) => !snapshot.movableItemIds.has(id),
   );
-  const moving = blockRows(order, group, pinnedItemIds);
+  const moving = blockRows(order, group);
   if (moving.length === 0) {
-    if (!isSidebarItemGroupWithoutInFlowMembers(group, pinnedItemIds))
-      return snapshot;
-    const nonFlow = new Set([...ineligibleItemIds, ...(pinnedItemIds ?? [])]);
+    const ineligible = new Set(ineligibleItemIds);
     let emptyAnchorId: string | undefined;
     if (request.before !== undefined)
       emptyAnchorId = anchorRows[0] ?? anchorGroup?.emptyAnchorId;
@@ -254,7 +233,7 @@ export function projectSidebarGroupMove(
           ? anchorGroup?.emptyAnchorId
           : order
               .slice(order.indexOf(last) + 1)
-              .find((id) => !nonFlow.has(id) && !taken.has(id));
+              .find((id) => !ineligible.has(id) && !taken.has(id));
     }
     return {
       ...snapshot,
@@ -268,20 +247,19 @@ export function projectSidebarGroupMove(
       }),
     };
   }
+  // Kept empty groups hold a slot in the order, as the writer moves blocks
+  // around them: an empty anchor group is that slot.
   const emptyGroups = groups.filter(
     (entry) =>
       entry.id !== group.id &&
-      isSidebarItemGroupWithoutInFlowMembers(entry, pinnedItemIds) &&
-      blockRows(order, entry, pinnedItemIds).length === 0,
+      entry.keepWhenEmpty === true &&
+      blockRows(order, entry).length === 0,
   );
   const emptyIds = new Set(emptyGroups.map((entry) => entry.id));
   const movingIds = new Set(moving);
-  const rest = withEmptyGroupSlots(
-    order,
-    groups,
-    emptyGroups,
-    pinnedItemIds,
-  ).filter((id) => !movingIds.has(id));
+  const rest = withEmptyGroupSlots(order, groups, emptyGroups).filter(
+    (id) => !movingIds.has(id),
+  );
   const targets =
     anchorGroup && emptyIds.has(anchorGroup.id) ? [anchorGroup.id] : anchorRows;
   const positions = targets
@@ -293,6 +271,7 @@ export function projectSidebarGroupMove(
       ? Math.min(...positions)
       : Math.max(...positions) + 1;
   rest.splice(slot, 0, ...moving);
+  // Each empty group now sits above the first movable row after its slot.
   const emptyAnchors = new Map(
     emptyGroups.map((entry) => [
       entry.id,
@@ -301,10 +280,11 @@ export function projectSidebarGroupMove(
         .find((id) => !emptyIds.has(id) && snapshot.movableItemIds.has(id)),
     ]),
   );
+  // A stack's rows follow its root wherever the move put it.
   const placed = normalizeGroupedOrder(
     rest.filter((id) => !emptyIds.has(id)),
     groups,
-    { stackUnits: snapshot.stackUnits, pinnedItemIds },
+    { stackUnits: snapshot.stackUnits },
   );
   const reanchored = groups.map((entry) => {
     if (!emptyAnchors.has(entry.id)) return entry;
@@ -320,17 +300,19 @@ export function projectSidebarGroupMove(
     order: placed,
     groups: anchorKeptSidebarItemGroups(reanchored, placed, {
       ineligibleItemIds,
-      pinnedItemIds,
       stackUnits: snapshot.stackUnits,
     }),
   };
 }
 
+/**
+ * The order with each kept empty group's id at its slot: above the first row
+ * of the block holding its anchor, or last without one.
+ */
 function withEmptyGroupSlots(
   order: readonly string[],
   groups: readonly SidebarItemGroup[],
   emptyGroups: readonly SidebarItemGroup[],
-  pinnedItemIds?: ReadonlySet<string>,
 ): string[] {
   if (emptyGroups.length === 0) return [...order];
   const slots = new Map<number, string[]>();
@@ -341,11 +323,7 @@ function withEmptyGroupSlots(
         ? undefined
         : groups.find((candidate) => candidate.memberIds.includes(anchor));
     const block = new Set(
-      owner
-        ? owner.memberIds.filter((id) => !pinnedItemIds?.has(id))
-        : anchor === undefined || pinnedItemIds?.has(anchor)
-          ? []
-          : [anchor],
+      owner ? owner.memberIds : anchor === undefined ? [] : [anchor],
     );
     const found = order.findIndex((id) => block.has(id));
     const index = found < 0 ? order.length : found;
@@ -356,18 +334,25 @@ function withEmptyGroupSlots(
     .concat(slots.get(order.length) ?? []);
 }
 
+/** The desktop shell and Remote Control project the same Work Entry indices. */
 export interface SidebarPlacementChat {
   readonly workEntryId?: string;
   readonly projectLocalId?: string;
   readonly workEntryOrder?: number;
 }
 
+/** A code project's row as the shells list it; `order` sorts it. */
 export interface SidebarPlacementWorktree {
   readonly localId: string;
   readonly workspaceLocalId: string;
   readonly order?: number;
 }
 
+/**
+ * Shows each scope's placed order: a Cowork chat takes its index, and a code
+ * project's rows take the order slots they already hold, in placed order, so
+ * rows the order does not list keep their places among them.
+ */
 export function projectSidebarPlacementOrders<
   T extends {
     readonly standaloneChats: readonly SidebarPlacementChat[];

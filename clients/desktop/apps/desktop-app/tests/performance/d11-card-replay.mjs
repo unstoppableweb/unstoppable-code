@@ -1,4 +1,3 @@
-import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
@@ -42,6 +41,10 @@ export const D11_REQUIRED_CATEGORIES = Object.freeze([
   'foreground-resume',
 ]);
 
+/** Count durable completions, not calls scheduled by the driver. */
+// The fixed schedule takes about 15 s under load. An admission window this
+// long must hold every lifecycle outcome; shorter ones (the 6 s smoke) only
+// report the overlap.
 export const D11_FOREGROUND_OVERLAP_FLOOR_MS = 60_000;
 
 export function evaluateD11Replay(evidence) {
@@ -119,6 +122,7 @@ function requireOk(result) {
   return result.value;
 }
 
+/** Real host composition shared by all captured scopes, never a Jest helper. */
 export async function createD11Replay(plan, root) {
   const primary = plan.owners.find(
     (owner) => owner.cardByteFractions.length >= 4,
@@ -134,12 +138,8 @@ export async function createD11Replay(plan, root) {
     ...(await load(
       '../../../../packages/core-runtime/src/node/chat/delegation/repository-transcript-port.ts',
     )),
-    ...createRequire(import.meta.url)(
-      '../../../../packages/core-runtime/src/node/chat/storage/chat-delta-journal/writer.ts',
-    ),
-    ...(await load(
-      '../../../../packages/core-runtime/src/node/agent/session/runtime-port.ts',
-    )),
+    ...(await load('../../src/main/lib/chat-delta-journal/writer.ts')),
+    ...(await load('../../src/main/lib/chat-turn-stop.ts')),
     ...(await load(
       '../../../../packages/desktop-shared/src/node/delegation/broker.ts',
     )),
@@ -157,7 +157,6 @@ export async function createD11Replay(plan, root) {
     )),
   };
   const repository = new runtime.ChatStateV2Repository({
-    writerPrincipal: 'daemon',
     resolvePaths: (scope) => ({
       tabs: join(root, `${scope.worktreeId}.json`),
       archives: join(root, `${scope.worktreeId}-archives.json`),
@@ -165,6 +164,7 @@ export async function createD11Replay(plan, root) {
     }),
     enableFormat4: true,
     delegationReadMetadata: runtime.readMetadataOfRecord,
+    // Deliberately retain the default idle and 4 MiB size checkpoint triggers.
   });
   const service = new runtime.ChatStateService({
     repository,
@@ -177,10 +177,8 @@ export async function createD11Replay(plan, root) {
   const checkpoints = [];
   const rewriteDiagnostics = [];
   const restore = [];
-  runtime.setAgentSessionRuntimeTestResolver(() => ({
-    getSession: () => undefined,
-  }));
-  restore.push(() => runtime.setAgentSessionRuntimeTestResolver(undefined));
+  // Plain Node has no desktop log directory. Keep the real console transport,
+  // but never let this test composition write outside its temporary fixture.
   const log = await load('electron-log/main.js');
   const fileLevel = log.transports.file.level;
   log.transports.file.level = false;
@@ -524,24 +522,13 @@ export async function createD11Replay(plan, root) {
       'parent-stop': async () => {
         primaryState.paused = deferred();
         await Promise.all(Array.from(primaryState.active));
-        const turnUserMessageId = `turn-user-${ancestor.chatId}`;
         await context.run(
           { phase: 'turn-boundary', operation: 'parent-stop' },
           () =>
-            service.ingestProviderEventWithResult({
-              ...entry.scope,
-              chatId: ancestor.chatId,
-              data: {
-                type: 'result',
-                is_error: false,
-                result: 'Cancelled',
-                canopy_turn_user_message_id: turnUserMessageId,
-              },
-              turnUserMessageId,
-              mutationId: `d11-parent-stop:${++sequence}`,
-            }),
+            runtime.stopChatTurn({ ...entry.scope, chatId: ancestor.chatId }),
         );
-        const state = await repository.getState(entry.scope, {
+        const state = await service.getState({
+          ...entry.scope,
           chatIds: [ancestor.chatId],
         });
         if (state.runtimeByChatId?.[ancestor.chatId]?.status !== 'cancelled')
@@ -551,7 +538,7 @@ export async function createD11Replay(plan, root) {
         await recordOutcome('parent-stop', null, {
           scope: primary.scope,
           chatId: ancestor.chatId,
-          api: 'ingestProviderEventWithResult',
+          api: 'stopChatTurn',
           durableStatus: 'cancelled',
         });
       },
@@ -702,6 +689,7 @@ export async function createD11Replay(plan, root) {
       const prefix = owner.cardByteFractions.length
         ? owner.cardByteFractions[0] * owner.committedBytes
         : owner.committedBytes;
+      // A real oversized tool result supplies a reference-bearing raw row.
       seeded.rows++;
       seeded.bytes += 512;
       yield {
@@ -759,7 +747,7 @@ export async function createD11Replay(plan, root) {
         join(root, scopeName, 'delegation', 'runs'),
       );
       entry.port = new runtime.RepositoryDelegationTranscriptPort(
-        repository,
+        service,
         scope,
       );
       const registry = new runtime.AgentRunnerRegistry();
@@ -1044,12 +1032,14 @@ export async function createD11Replay(plan, root) {
       deadline = end;
       measuring = true;
     },
+    // Inside the measured window: wait for the lifecycle schedule.
     async drain() {
       if (schedulePromise) await schedulePromise;
       if (errors.length) throw errors[0];
       measuring = false;
       measurementMs = performance.now() - startedAt;
     },
+    // After the measured window: the correctness oracle's reads and checks.
     async verify({ foregroundDrainedMs }) {
       if (measurementMs === undefined)
         throw new Error('D11 verify requires a drained schedule');
@@ -1201,6 +1191,11 @@ async function load(specifier) {
   return module.default ?? module;
 }
 
+/**
+ * G7's small runtime gate, not a field replay or a replacement ingestion path.
+ * Execution is scripted; persistence, publication and provider ingestion are real.
+ * Keep host imports lazy so node:test can report the concrete feasibility failure.
+ */
 export async function runD11FeasibilityScenario(root) {
   const { ChatStateService } = await load(
     '../../src/main/services/chat-state-service.ts',
@@ -1236,37 +1231,33 @@ export async function runD11FeasibilityScenario(root) {
   const store = new ChatStorageV2(directory, scope.worktreeId, undefined, {
     maxManifestVersion: 4,
   });
-  await store.migrate(
-    () =>
-      Promise.resolve({
-        revision: 0,
-        index: { activeTabId: chatId, runtimeByChatId: {} },
-        recovery: {
-          receipts: [],
-          mutationIds: [],
-          removedTabIds: [],
-          removedArchiveEntryIds: [],
-          removedMessageIds: [],
-        },
-        chats: (async function* () {
-          yield await Promise.resolve({
-            metadata: { id: chatId, title: chatId, createdAt: '2026-10-01' },
-            messages: (async function* () {
-              yield await Promise.resolve({
-                id: 'seed',
-                role: 'assistant',
-                timestamp: 1,
-                blocks: [{ type: 'text', text: 'gate seed' }],
-              });
-            })(),
-          });
-        })(),
-      }),
-    undefined,
-    { writerPrincipal: 'daemon' },
+  await store.migrate(() =>
+    Promise.resolve({
+      revision: 0,
+      index: { activeTabId: chatId, runtimeByChatId: {} },
+      recovery: {
+        receipts: [],
+        mutationIds: [],
+        removedTabIds: [],
+        removedArchiveEntryIds: [],
+        removedMessageIds: [],
+      },
+      chats: (async function* () {
+        yield await Promise.resolve({
+          metadata: { id: chatId, title: chatId, createdAt: '2026-10-01' },
+          messages: (async function* () {
+            yield await Promise.resolve({
+              id: 'seed',
+              role: 'assistant',
+              timestamp: 1,
+              blocks: [{ type: 'text', text: 'gate seed' }],
+            });
+          })(),
+        });
+      })(),
+    }),
   );
   const backend = new ChatStateV2Backend(store, {
-    writerPrincipal: 'daemon',
     deltaJournal: {},
     enableFormat4: true,
   });
@@ -1279,7 +1270,6 @@ export async function runD11FeasibilityScenario(root) {
     await backend.disposeArtifactMaintenance();
   }
   const repository = new ChatStateV2Repository({
-    writerPrincipal: 'daemon',
     resolvePaths: () => ({
       tabs: join(directory, `${scope.worktreeId}.json`),
       archives: join(directory, 'archives.json'),
@@ -1355,7 +1345,7 @@ export async function runD11FeasibilityScenario(root) {
       }),
     authorize: () => Promise.resolve({ ok: true, value: undefined }),
     testOnlyStreamGeneration: true,
-    transcriptPort: new RepositoryDelegationTranscriptPort(repository, scope),
+    transcriptPort: new RepositoryDelegationTranscriptPort(service, scope),
     onError: (error) => errors.push(error),
     onTranscript: (_parent, transcript) => {
       ingress = ingress.then(async () => {

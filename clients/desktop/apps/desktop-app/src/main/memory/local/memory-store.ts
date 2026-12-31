@@ -7,14 +7,7 @@ import { getBotMemoryDir, getDataDir } from '../../lib/paths';
 import { isErrnoException } from '../../lib/type-guards';
 import { waitForMemoryWrites } from '@canopy/memory-store/edit-coordination';
 import type { MemoryConsolidationStatusRead } from '@canopy/memory-store/consolidation-status';
-import {
-  readMemoryFile,
-  readMemoryIndex,
-  readRecentInboxNoteEntries,
-  saveInboxNote,
-  searchMemory,
-  type RecentInboxNote,
-} from '@canopy/memory-store/store';
+import type { PreparedInboxNote } from '@canopy/memory-store/store';
 import type {
   LocalMemoryConsolidationStatus,
   LocalMemoryDocument,
@@ -40,8 +33,16 @@ import {
   type ResolvedLocalMemoryScope,
 } from './scope-resolver';
 import {
+  readMemoryFile,
+  readMemoryIndex,
+  readRecentInboxNoteEntries,
+  saveInboxNote,
+  savePreparedInboxNote,
+  searchMemory,
+  type RecentInboxNote,
+} from './store';
+import {
   readUsage,
-  recordBotUsageSoon,
   recordUsage,
   recordUsageSoon,
   seedEntry,
@@ -49,12 +50,29 @@ import {
   type DeferredUsageKeys,
 } from './usage';
 
+/** Serves a persisted status read, or falls back to `inProcess`. */
 export type LocalMemoryConsolidationStatusRoute = (
   inProcess: () => Promise<MemoryConsolidationStatusRead>,
 ) => Promise<MemoryConsolidationStatusRead>;
 
+/**
+ * Local memory behind one interface shaped like the planned `core.memory.*`
+ * operations (docs/planning/2026-10-27-cloud-memory-sync/README.md §3).
+ * Callers name a scope, never a folder; each operation resolves its scope
+ * through {@link resolveLocalMemoryScope}, so the same callers reach an
+ * account replica once the sync engine creates one. Runs in Electron main,
+ * in process; no operation is registered on a dispatcher yet.
+ */
 export interface LocalMemoryStore {
+  /** Where the scope's files are (design §16.4). */
   resolve(scope: LocalMemoryScopeRequest): ResolvedLocalMemoryScope;
+  /**
+   * Saves a note into the inbox; its file key, or '' when not written.
+   * Rejects with `LocalMemoryScopeReadOnlyError` or, when another process
+   * took the scope's lock over first, `LocalMemoryScopeLockLostError`;
+   * neither is retried. In a synced replica the note records `origin` and
+   * is queued for sync (design §10.4).
+   */
   saveNote(
     scope: LocalMemoryScopeRequest,
     note: {
@@ -62,21 +80,31 @@ export interface LocalMemoryStore {
       source: MemorySource;
       origin?: LocalMemoryNoteOrigin;
     },
+    /** Rechecked under the scope lock before publication is admitted. */
+    maySave?: () => boolean | Promise<boolean>,
+  ): Promise<string>;
+  savePreparedNote(
+    scope: LocalMemoryScopeRequest,
+    note: PreparedInboxNote,
     maySave?: () => boolean | Promise<boolean>,
   ): Promise<string>;
   search(
     scopes: readonly LocalMemoryScopeRequest[],
     query: string,
   ): Promise<SearchHit[]>;
+  /** One file a search returned, clipped for a tool result. */
   readFile(
     scope: LocalMemoryScopeRequest,
     fileKey: string,
   ): Promise<string | undefined>;
+  /** The index fitted to its limits, for recall. */
   readIndex(scope: LocalMemoryScopeRequest): Promise<BoundaryClip>;
+  /** The newest inbox notes, fitted, for recall. */
   readRecentNotes(
     scope: LocalMemoryScopeRequest,
     budget?: { maxNotes?: number; maxCharsPerNote?: number },
   ): Promise<RecentInboxNote[]>;
+  /** The scope's documents and notes with usage, for the Memory panel. */
   listDocuments(
     scope: LocalMemoryScopeRequest,
   ): Promise<LocalMemoryFileSummary[]>;
@@ -84,6 +112,7 @@ export interface LocalMemoryStore {
     scope: LocalMemoryScopeRequest,
     fileKey: string,
   ): Promise<LocalMemoryDocument>;
+  /** Replaces a whole document or note at the revision the caller read. */
   writeDocument(
     scope: LocalMemoryScopeRequest,
     request: {
@@ -93,10 +122,12 @@ export interface LocalMemoryStore {
       body: string;
     },
   ): Promise<LocalMemoryDocument>;
+  /** Deletes a topic or note at the revision the caller read. */
   deleteDocument(
     scope: LocalMemoryScopeRequest,
     request: { fileKey: string; revision: string },
   ): Promise<void>;
+  /** Replaces (with `text`) or removes one list item of a document. */
   mutateItem(
     scope: LocalMemoryScopeRequest,
     request: {
@@ -106,22 +137,30 @@ export interface LocalMemoryStore {
       text?: string;
     },
   ): Promise<LocalMemoryDocument>;
+  /**
+   * The scope's persisted status with this process's runs overlaid. `route`
+   * may serve the persisted read elsewhere (the daemon), falling back to the
+   * in-process read it is given.
+   */
   consolidationStatus(
     scope: LocalMemoryScopeRequest,
-    route: LocalMemoryConsolidationStatusRoute,
+    route?: LocalMemoryConsolidationStatusRoute,
   ): Promise<LocalMemoryConsolidationStatus>;
   listSnapshots(
     scope: LocalMemoryScopeRequest,
   ): Promise<LocalMemorySnapshotSummary[]>;
+  /** Counts a use of each file now. */
   recordUsage(
     scope: LocalMemoryScopeRequest,
     fileKeys: string[],
   ): Promise<void>;
+  /** Counts a use of each file in the next batch. */
   recordUsageSoon(
     scope: LocalMemoryScopeRequest,
     fileKeys: string[],
     deferredKeys?: DeferredUsageKeys,
   ): void;
+  /** Starts a new file's usage row. */
   seedUsage(scope: LocalMemoryScopeRequest, fileKey: string): Promise<void>;
 }
 
@@ -137,6 +176,7 @@ function dir(scope: LocalMemoryScopeRequest): string {
   return localMemoryScopeDir(scope);
 }
 
+/** An account scope's folder once its routing is known (replica-hooks). */
 async function settledLocalMemoryScope(
   scope: LocalMemoryScopeRequest,
 ): Promise<LocalMemoryWriteTarget> {
@@ -167,11 +207,13 @@ async function resolveContainedBotScope(
   return target;
 }
 
+/** Rejects unless the memory policy still admits the Bot (CAN-8146). */
 async function assertBotAdmitted(scope: BotMemoryScopeRequest): Promise<void> {
   const { assertBotMemoryAdmitted } = await import('./policy');
   await assertBotMemoryAdmitted(scope.botId);
 }
 
+/** A Bot read's result, only while the policy still admits the Bot. */
 async function admittedBotRead<T>(
   scope: BotMemoryScopeRequest,
   read: Promise<T>,
@@ -181,6 +223,11 @@ async function admittedBotRead<T>(
   return result;
 }
 
+/**
+ * A Bot note save that checks admission again under the scope's write lock,
+ * right before the note is written (CAN-8146). A refusal rejects with
+ * {@link BotMemoryUnavailableError} and writes no note.
+ */
 async function admittedBotSave(
   scope: BotMemoryScopeRequest,
   save: (maySave: () => Promise<boolean>) => Promise<string>,
@@ -202,6 +249,7 @@ async function admittedBotSave(
   return fileKey;
 }
 
+/** A Bot explorer write target that checks admission before it commits. */
 async function admittedBotWriteTarget(
   scope: BotMemoryScopeRequest,
 ): Promise<LocalMemoryWriteTarget> {
@@ -213,6 +261,10 @@ async function admittedBotWriteTarget(
   };
 }
 
+/**
+ * The scope's files with each one's usage count. Usage is advisory: while
+ * tracking is unknown for the scope, or reading it fails, files carry none.
+ */
 async function listWithUsage(
   scopeDir: string,
 ): Promise<LocalMemoryFileSummary[]> {
@@ -228,6 +280,10 @@ async function listWithUsage(
   });
 }
 
+// The explorer, snapshot, status and consolidation modules load on first
+// use, keeping the turn path (save, search, recall) free of them. An
+// explorer write resolves its scope before that load, and is bound to the
+// replica it resolved while it waits for the scope's lock.
 export const localMemoryStore: LocalMemoryStore = {
   resolve: resolveLocalMemoryScope,
   saveNote: async (scope, note, maySave) => {
@@ -240,6 +296,21 @@ export const localMemoryStore: LocalMemoryStore = {
       );
     }
     return saveInboxNote(() => resolveLocalMemoryScope(scope), note, maySave);
+  },
+  savePreparedNote: async (scope, note, maySave) => {
+    if (scope.scope === 'bot') {
+      const target = await resolveContainedBotScope(scope);
+      return admittedBotSave(
+        scope,
+        (admitted) => savePreparedInboxNote(() => target, note, admitted),
+        maySave,
+      );
+    }
+    return savePreparedInboxNote(
+      () => resolveLocalMemoryScope(scope),
+      note,
+      maySave,
+    );
   },
   search: (scopes, query) => {
     if (!scopes.some((scope) => scope.scope === 'bot')) {
@@ -265,6 +336,7 @@ export const localMemoryStore: LocalMemoryStore = {
     )
       .then((resolvedScopes) => searchMemory(resolvedScopes, query))
       .then(async (hits) => {
+        // Bot hits are returned only while each Bot is still admitted.
         for (const scope of botScopes) await assertBotAdmitted(scope);
         return hits;
       });
@@ -306,7 +378,7 @@ export const localMemoryStore: LocalMemoryStore = {
     const { readLocalMemoryDocument } = await loadExplorer();
     const { parseMemoryDocumentInWorker } = await loadExplorerParser();
     const document = readLocalMemoryDocument(
-      target ?? resolveLocalMemoryScope(scope),
+      target?.dir ?? dir(scope),
       fileKey,
       parseMemoryDocumentInWorker,
     );
@@ -360,9 +432,9 @@ export const localMemoryStore: LocalMemoryStore = {
         import('@canopy/memory-store/consolidation-status'),
         import('./consolidation-run-tracker'),
       ]);
-      const status = await route(() =>
-        readMemoryConsolidationStatus(scopeDir, getDataDir()),
-      );
+      const read = (): Promise<MemoryConsolidationStatusRead> =>
+        readMemoryConsolidationStatus(scopeDir, getDataDir());
+      const status = await (route ? route(read) : read());
       return {
         ...status,
         running: status.running || isLocalMemoryConsolidationRunning(scopeDir),
@@ -388,30 +460,37 @@ export const localMemoryStore: LocalMemoryStore = {
   },
   recordUsage: async (scope, fileKeys) => {
     if (scope.scope === 'bot') {
-      if (!fileKeys.length) return;
-      const { writeBotUsageInDaemon } =
-        await import('../../lib/daemon-memory-bot-usage-route');
-      return writeBotUsageInDaemon(scope, { kind: 'record', fileKeys });
+      const target = await resolveContainedBotScope(scope);
+      const { isBotMemoryAdmitted } = await import('./policy');
+      return recordUsage(target.dir, fileKeys, () =>
+        isBotMemoryAdmitted(scope.botId),
+      );
     }
     return recordUsage(dir(scope), fileKeys);
   },
   recordUsageSoon: (scope, fileKeys, deferredKeys) => {
-    if (scope.scope === 'bot')
-      return recordBotUsageSoon(scope, fileKeys, deferredKeys);
     recordUsageSoon(dir(scope), fileKeys, deferredKeys);
   },
   seedUsage: async (scope, fileKey) => {
     if (scope.scope === 'bot') {
-      const { writeBotUsageInDaemon } =
-        await import('../../lib/daemon-memory-bot-usage-route');
-      return writeBotUsageInDaemon(scope, { kind: 'seed', fileKey }).catch(() =>
-        assertBotAdmitted(scope),
+      const target = await resolveContainedBotScope(scope);
+      const { isBotMemoryAdmitted } = await import('./policy');
+      return seedEntry(target.dir, fileKey, () =>
+        isBotMemoryAdmitted(scope.botId),
       );
     }
     return seedEntry(dir(scope), fileKey);
   },
 };
 
+/**
+ * BOTS-27: the purge of a deleted Bot removes its memory folder and the
+ * Bot's data directory around it (`<data>/bots/<botId>/`). It waits for this
+ * process's writes to the scope first. No new write starts: the memory policy
+ * refuses every memory operation of a deleted Bot, and the purge runs only
+ * once its retention window has passed. A link at the data directory's root
+ * is removed, never followed; an absent directory is fine.
+ */
 export async function removeDeletedBotMemory(botId: BotId): Promise<void> {
   const key = resolve(getBotMemoryDir(botId));
   await waitForMemoryWrites(key);

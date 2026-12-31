@@ -221,7 +221,9 @@ function persistNow(): void {
       pollStates: Object.fromEntries(worktreeDiffStatsPollStates),
     };
     globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(cache));
-  } catch {}
+  } catch {
+    // Best-effort cache: quota, privacy, and shutdown failures are harmless.
+  }
 }
 
 function schedulePersist(): void {
@@ -230,6 +232,9 @@ function schedulePersist(): void {
   persistTimer = setTimeout(persistNow, PERSIST_DELAY_MS);
 }
 
+// Debouncing keeps synchronous localStorage writes off hot polling paths, but
+// a last-second Git update should still survive an immediate app restart when
+// the renderer receives a normal page lifecycle notification.
 if (ownsDiffStatsCachePersistence()) {
   globalThis.addEventListener?.('pagehide', persistNow);
 }
@@ -281,3 +286,9 @@ export function pruneWorktreeDiffStatsRuntime(validKeys: Set<string>): void {
   }
   if (changed) schedulePersist();
 }
+
+export const diffStatsRuntimeTestExports = {
+  storageKey: STORAGE_KEY,
+  maxCacheAgeMs: MAX_CACHE_AGE_MS,
+  flush: persistNow,
+};

@@ -1,3 +1,9 @@
+/**
+ * Snapshot saving, compare-before-destroy verified writes and snapshot restore
+ * for one local memory scope. Electron main and core-daemon both run this one
+ * implementation (CAN-9910 M2a); hosts add their own admission and replica
+ * checks through `assertTarget` and `precondition`.
+ */
 import { randomUUID } from 'node:crypto';
 import {
   mkdir,
@@ -45,11 +51,24 @@ import {
 } from './memory-snapshots';
 
 export const LOCAL_MEMORY_SNAPSHOT_RETENTION = 10;
+/**
+ * Reasons whose newest snapshot outlives the count limit: the state before
+ * the last rebuild and before the last restore are the ones a user rolls
+ * back to, and routine consolidation snapshots would otherwise push them out.
+ */
 const PINNED_SNAPSHOT_REASONS: readonly LocalMemorySnapshotReason[] = [
   'rebuild',
   'restore',
 ];
 
+/**
+ * Keeps the newest {@link LOCAL_MEMORY_SNAPSHOT_RETENTION} readable
+ * snapshots plus the newest one of each pinned reason, and always `justMade`
+ * (ids sort by the clock, which can step back). Only snapshots whose
+ * manifest and listed files all read back count toward the limit, so damaged
+ * folders can never crowd out the good ones; damaged folders are left for
+ * inspection, not deleted.
+ */
 async function pruneSnapshots(
   scopeDir: string,
   justMade: string,
@@ -89,6 +108,12 @@ function snapshotId(now: Date): string {
   return `${now.toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
 }
 
+/**
+ * Reads the scope's index and every topic file a snapshot captures. This is
+ * the state a destructive write captures for its rollback and later checks
+ * with {@link runVerifiedLocalMemoryWrite}; an empty scope reads as
+ * `{ memoryMd: null, topicFiles: [] }`, which is checked like any other.
+ */
 export async function readLocalMemoryState(
   scopeDir: string,
 ): Promise<LocalMemoryState> {
@@ -104,6 +129,11 @@ export async function readLocalMemoryState(
   return { memoryMd, topicFiles };
 }
 
+/**
+ * Saves `state` as a new snapshot and prunes older ones (see
+ * {@link pruneSnapshots}). Returns null for an empty state: there is nothing
+ * to roll back to that a snapshot would hold.
+ */
 async function saveSnapshot(
   scopeDir: string,
   state: LocalMemoryState,
@@ -157,7 +187,9 @@ async function saveSnapshot(
       await rm(staging, { recursive: true, force: true }).catch(
         () => undefined,
       );
-    } catch {}
+    } catch {
+      // Preserve the original failure if cleanup is not admitted.
+    }
     throw error;
   }
   await pruneSnapshots(scopeDir, id);
@@ -169,6 +201,11 @@ async function saveSnapshot(
   };
 }
 
+/**
+ * Saves a state a caller has already read (see {@link readLocalMemoryState})
+ * as a new snapshot, so the snapshot holds exactly the state the caller will
+ * check before its destructive write. Returns null for an empty state.
+ */
 export async function saveLocalMemorySnapshot(
   scopeDir: string,
   state: LocalMemoryState,
@@ -178,6 +215,12 @@ export async function saveLocalMemorySnapshot(
   return saveSnapshot(scopeDir, state, reason, now);
 }
 
+/**
+ * Copies MEMORY.md and every topic file into a new snapshot and prunes older
+ * ones (see {@link pruneSnapshots}). Returns null when the scope
+ * has nothing to capture. Callers hold the scope's memory write lock so the
+ * copy is consistent with the write that follows.
+ */
 export async function createLocalMemorySnapshot(
   scopeDir: string,
   reason: LocalMemorySnapshotReason,
@@ -199,6 +242,14 @@ async function unlinkIfPresent(filePath: string): Promise<void> {
   }
 }
 
+/**
+ * The index a restore writes: the snapshot's exact bytes. Limits apply when
+ * the index is read or consolidated, never here, so a rollback loses nothing.
+ * When the current profile topic is kept, the index links it exactly as the
+ * current index does: its line takes the place of the snapshot's (or is
+ * added), and with no current line the snapshot's goes, since it describes a
+ * profile that is not restored. No other line changes.
+ */
 function restoredIndex(
   snapshotMemoryMd: string | null,
   keptProfile: { line: string | undefined } | null,
@@ -215,6 +266,7 @@ function restoredIndex(
   );
 }
 
+/** Whether two paths name one file (one name may be a case variant). */
 async function sameFile(
   scopeDir: string,
   left: string,
@@ -230,10 +282,20 @@ async function sameFile(
     return a.dev === b.dev && a.ino === b.ino;
   } catch (error) {
     if (isNodeError(error, 'ENOENT')) return false;
+    // Unknown: keep the file rather than risk deleting what was restored.
     return true;
   }
 }
 
+/**
+ * The topics a restore deletes because it does not write them, worked out
+ * before it writes anything. Names are compared by topic identity: on macOS
+ * and Windows a snapshot's `travel.md` is written into the existing
+ * `Travel.md`, which keeps its spelling, so an exact-name comparison would
+ * delete the topic about to be restored. A case variant is deleted only when
+ * it is a different file from the restored one, which happens only on a
+ * case-sensitive filesystem.
+ */
 async function topicsOutsideSnapshot(
   scopeDir: string,
   restoredFilenames: readonly string[],
@@ -268,6 +330,13 @@ async function topicsOutsideSnapshot(
   return outside;
 }
 
+/**
+ * Why a destructive write stopped: the scope's index or topics no longer
+ * match the state the write captured for its rollback, so writing would
+ * destroy content that rollback could not put back. `changedMemory` says
+ * whether the write had already replaced or deleted a file before it found
+ * the change; when it had, the caller still owns undoing that part.
+ */
 export class LocalMemoryScopeChangedError extends Error {
   constructor(readonly changedMemory = false) {
     super(
@@ -282,6 +351,7 @@ export class LocalMemoryScopeChangedError extends Error {
 interface StateFiles {
   memoryMd: string | null;
   topics: Map<string, string>;
+  /** Topic content by identity, for identities only one name holds. */
   byIdentity: Map<string, string>;
   ambiguous: Set<string>;
 }
@@ -299,6 +369,12 @@ function stateFiles(state: LocalMemoryState): StateFiles {
   return { memoryMd: state.memoryMd, topics, byIdentity, ambiguous };
 }
 
+/**
+ * A topic's content in a state, or null when the state does not hold it. A
+ * name the state does not spell exactly falls back to its topic identity:
+ * on macOS and Windows a write of `travel.md` lands in an existing
+ * `Travel.md`, which keeps its spelling.
+ */
 function topicContent(files: StateFiles, filename: string): string | null {
   const exact = files.topics.get(filename);
   if (exact !== undefined) return exact;
@@ -307,6 +383,13 @@ function topicContent(files: StateFiles, filename: string): string | null {
   return files.byIdentity.get(identity) ?? null;
 }
 
+/**
+ * Whether `actual` is one of the `expected` states file by file: the index
+ * and every topic either side names hold the bytes (or absence) of one of
+ * the expected states. With one expected state this is exact equality. With
+ * the states before and after a write, it accepts any point a write that
+ * stopped part way can leave, and nothing else.
+ */
 function stateMatches(
   actual: LocalMemoryState,
   expected: readonly LocalMemoryState[],
@@ -331,16 +414,29 @@ function stateMatches(
   return true;
 }
 
+/** A file written next to its target; nothing live has changed yet. */
 export interface StagedLocalMemoryFile {
   readonly targetPath: string;
   readonly temporaryPath: string;
   readonly content: string;
 }
 
+/**
+ * The only way a verified write touches the scope (see
+ * {@link runVerifiedLocalMemoryWrite}). `stage` writes temp siblings and
+ * changes nothing live; do every `stage` (and any other read or preparation)
+ * first. Each destructive call then checks its own target against the
+ * expected states right before it renames or deletes, with no other I/O in
+ * between; the first one checks the whole scope first. A mismatch rejects
+ * with {@link LocalMemoryScopeChangedError} and every later call rejects too.
+ */
 export interface LocalMemoryWriteGuard {
   stage(targetPath: string, content: string): Promise<StagedLocalMemoryFile>;
+  /** Renames a staged file over its target; resolves the bytes it replaced. */
   replace(staged: StagedLocalMemoryFile): Promise<string | null>;
+  /** Deletes a file; a file already gone is fine. */
   remove(targetPath: string): Promise<void>;
+  /** Renames `from` to `to`, checking whichever is an index or topic file. */
   move(from: string, to: string): Promise<void>;
 }
 
@@ -348,6 +444,10 @@ type MemoryFileKey =
   | { kind: 'index' }
   | { kind: 'topic'; filename: string; identity: string };
 
+/**
+ * Builds the guard for one verified write. Bytes it wrote itself also count
+ * as expected for that file, so a write may touch a file twice.
+ */
 function createLocalMemoryWriteGuard(
   scopeDir: string,
   expected: readonly LocalMemoryState[],
@@ -377,6 +477,9 @@ function createLocalMemoryWriteGuard(
     stopped = true;
     throw new LocalMemoryScopeChangedError(changedMemory);
   };
+  // Bytes this file may hold: what an expected state holds under this exact
+  // name or, failing that, under its topic identity (a case variant on
+  // macOS and Windows), or what this write put there.
   const allowed = (key: MemoryFileKey, content: string): boolean => {
     if (key.kind === 'index') {
       return (
@@ -400,6 +503,11 @@ function createLocalMemoryWriteGuard(
       content,
     ]);
   };
+  /**
+   * Checks `path` right before a destructive call and resolves the bytes it
+   * holds. A file that is gone loses nothing when written or deleted. A
+   * target that cannot be read stops the write with that error.
+   */
   const verify = async (path: string): Promise<string | null> => {
     if (stopped) stop();
     await assertMemoryPathContained(scopeDir, dirname(path));
@@ -491,6 +599,21 @@ function createLocalMemoryWriteGuard(
   };
 }
 
+/**
+ * Compare-before-destroy: the one guard every destructive write to a scope's
+ * index or topics runs through (a rebuild's clear, a snapshot restore, the
+ * rollback of either, and a consolidation commit and its rollback). The
+ * scope must be in one of the `expected` states (see {@link stateMatches}):
+ * the state the caller captured for its rollback, and, for a rollback, also
+ * the state its own write was producing. An empty scope is an expected state
+ * like any other. It checks once before `write` starts, so a changed scope
+ * stages nothing, and `write` then makes every change through the
+ * {@link LocalMemoryWriteGuard}, which checks the whole scope again before
+ * the first rename or delete and each target before every one, after all
+ * staging. Any mismatch or read failure rejects with
+ * {@link LocalMemoryScopeChangedError}; temp files staged but not renamed
+ * are always deleted. Callers hold the scope's memory write lock.
+ */
 export async function runVerifiedLocalMemoryWrite<T>(
   scopeDir: string,
   expected: readonly LocalMemoryState[],
@@ -514,6 +637,12 @@ export async function runVerifiedLocalMemoryWrite<T>(
   }
 }
 
+/**
+ * What a restore of `snapshot` over `prior` writes. The generated chat
+ * history profile is refreshed from chat titles, so when `prior` holds the
+ * profile topic it and its index line are kept, and the snapshot's are not
+ * written.
+ */
 function planSnapshotRestore(
   prior: LocalMemoryState,
   snapshot: LocalMemoryState,
@@ -543,6 +672,12 @@ function planSnapshotRestore(
   };
 }
 
+/**
+ * Writes a snapshot's index and topics over the scope and deletes topics it
+ * does not hold, as {@link planSnapshotRestore} plans it from `prior`. Every
+ * file is staged and every deletion worked out before the first change, which
+ * goes through `guard`. Callers hold the scope's memory write lock.
+ */
 async function applySnapshotContent(
   scopeDir: string,
   plan: ReturnType<typeof planSnapshotRestore>,
@@ -573,6 +708,11 @@ async function applySnapshotContent(
   for (const path of outside) await guard.remove(path);
 }
 
+/**
+ * Whether the scope's index and topics are exactly `state`, as
+ * {@link runVerifiedLocalMemoryWrite} checks before it writes. Any read
+ * failure counts as a mismatch.
+ */
 export async function localMemoryScopeHoldsState(
   scopeDir: string,
   state: LocalMemoryState,
@@ -584,6 +724,10 @@ export async function localMemoryScopeHoldsState(
   }
 }
 
+/**
+ * Whether snapshot `id` holds exactly `state`. Any read failure counts as a
+ * mismatch.
+ */
 export async function localMemorySnapshotHoldsState(
   scopeDir: string,
   id: string,
@@ -596,6 +740,17 @@ export async function localMemorySnapshotHoldsState(
   }
 }
 
+/**
+ * Makes the scope's index and topics exactly `state`: deletes every topic file
+ * it does not name (including files a failed write created), then writes its
+ * topics and index byte for byte, or deletes the index it does not hold.
+ * Unlike a restore, nothing of the current state is kept, the chat history
+ * profile included. Names are compared exactly, so on a case-insensitive
+ * filesystem a topic whose spelling changed is deleted and written again
+ * under the saved spelling. Everything is staged before the first change.
+ * Callers hold the scope's memory write lock, use this to undo their own
+ * change, and pass the `guard` of a {@link runVerifiedLocalMemoryWrite}.
+ */
 export async function writeLocalMemoryStateExactly(
   scopeDir: string,
   state: LocalMemoryState,
@@ -636,9 +791,15 @@ const LOCAL_MEMORY_RESTORE_MESSAGES = {
     "Couldn't finish restoring the snapshot, and memories changed meanwhile, so they were left as they are.",
 } as const;
 
+/** Why a snapshot restore stopped; hosts map the code, never the message. */
 export type LocalMemoryRestoreErrorCode =
   keyof typeof LOCAL_MEMORY_RESTORE_MESSAGES;
 
+/**
+ * A restore that stopped: `snapshot-unverified` and `scope-changed` left
+ * memory unchanged; `rollback-scope-changed` left a part-way restore in place
+ * because memories changed while it was being undone.
+ */
 export class LocalMemoryRestoreError extends Error {
   constructor(readonly code: LocalMemoryRestoreErrorCode) {
     super(LOCAL_MEMORY_RESTORE_MESSAGES[code]);
@@ -652,6 +813,24 @@ function emitRestoreRollbackWarning(error: unknown): void {
   });
 }
 
+/**
+ * Replaces MEMORY.md and the topic files with a snapshot, after snapshotting
+ * the state it replaces. The generated chat history profile is refreshed from
+ * chat titles, so the current profile topic and its index line are kept when
+ * the profile topic is present. Inbox notes and imports are left as they are.
+ *
+ * Nothing is overwritten until the snapshot to restore has been read in
+ * full, the snapshot of the replaced state reads back byte for byte the same
+ * as that state, and the live scope still is that state (an empty scope
+ * included) right before the first write; any failure rejects with memory
+ * unchanged. A restore that fails part way writes the replaced state back,
+ * but only while every file still holds either its replaced or its restored
+ * bytes; otherwise it leaves the scope as it is and says so.
+ *
+ * `assertTarget` runs once the write lock is held and again right before
+ * the first write: a throw there rejects with memory unchanged, and from
+ * the first check with nothing written at all.
+ */
 export async function restoreLocalMemorySnapshot(
   scopeDir: string,
   id: string,
@@ -663,6 +842,8 @@ export async function restoreLocalMemorySnapshot(
     await precondition?.();
     await recordMemoryEdit(scopeDir);
     const snapshot = await readLocalMemorySnapshot(scopeDir, id);
+    // Read once: the snapshot saves this state, the guard checks the scope
+    // against it, and a failed restore writes it back, empty or not.
     const prior = await readLocalMemoryState(scopeDir);
     const previous = await saveSnapshot(scopeDir, prior, 'restore', new Date());
     if (
@@ -684,6 +865,9 @@ export async function restoreLocalMemorySnapshot(
       ) {
         throw new LocalMemoryRestoreError('scope-changed');
       }
+      // A refusal before the first live change needs no compensating writes.
+      // Only restoring the verified prior bytes may outlive admission. The
+      // lock, path containment and compare-before-destroy checks still apply.
       if (
         error instanceof LocalMemoryWriteAdmissionError &&
         (await localMemoryScopeHoldsState(scopeDir, prior))

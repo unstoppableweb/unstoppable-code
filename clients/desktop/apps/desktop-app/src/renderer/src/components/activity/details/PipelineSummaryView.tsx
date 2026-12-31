@@ -30,9 +30,15 @@ interface PipelineSummaryViewProps {
   onRunAdvisor: () => void;
   onSelectJob: (jobId: string) => void;
   reportSlot: JSX.Element;
+  /** The owned panel's run-cost preview, when the run has observed cost. */
   costPreviewSlot?: JSX.Element | null;
+  /** Where the run's code review landed on GitHub, when it posted one. */
   githubReviewSlot?: JSX.Element | null;
   advisorStartError?: string | null;
+  /**
+   * Hide the adaptive advisor block entirely (archived read-only executions
+   * cannot run the Pipeline Advisor).
+   */
   hideAdvisor?: boolean;
 }
 
@@ -50,29 +56,30 @@ function AdaptiveAdvisor({
   advisorStartError?: string | null;
 }): JSX.Element {
   const promote = shouldPromoteAdvisor(advisorSnapshot);
+  // Start expanded when health needs attention, or when there is no snapshot
+  // yet (so the "Run Advisor" affordance is immediately visible). The user can
+  // collapse/expand freely from there.
   const [expanded, setExpanded] = useState(promote || !advisorSnapshot);
   const headerHealth = advisorSnapshot?.latestReport?.health?.status;
 
   return (
-    <Surface
-      variant="sunken"
-      corner="12"
-      data-testid="pipeline-summary-advisor"
-    >
-      <div className="flex items-center">
+    <Surface variant="sunken" corner="8" data-testid="pipeline-summary-advisor">
+      <div className="flex items-center gap-2 px-4 py-2.5">
         <ControlButton
           type="button"
           onClick={(): void => setExpanded((v) => !v)}
           aria-expanded={expanded}
           data-testid="pipeline-summary-advisor-toggle"
-          presentation="disclosure-box"
+          presentation="workflow-advisor-toggle"
         >
           <AgentAssistantIcon
             size="sm"
             className="shrink-0 fg-info"
             aria-hidden="true"
           />
-          <span>Workflow Advisor</span>
+          <span className="text-s font-medium fg-primary">
+            Workflow Advisor
+          </span>
           {headerHealth ? (
             <Badge tone={advisorHealthBadgeTone(headerHealth)}>
               {headerHealth}
@@ -81,14 +88,12 @@ function AdaptiveAdvisor({
           <span className="flex-1" />
           <ChevronIcon open={expanded} />
         </ControlButton>
-        <span className="flex shrink-0 pr-4 empty:hidden">
-          <AdvisorHeaderAction
-            snapshot={advisorSnapshot}
-            pipelineStatus={state.status}
-            running={advisorRunning}
-            onRun={onRunAdvisor}
-          />
-        </span>
+        <AdvisorHeaderAction
+          snapshot={advisorSnapshot}
+          pipelineStatus={state.status}
+          running={advisorRunning}
+          onRun={onRunAdvisor}
+        />
       </div>
       {expanded ? (
         <Surface variant="section" boundary="top">
@@ -109,6 +114,11 @@ function AdaptiveAdvisor({
   );
 }
 
+/**
+ * Pipeline details "Summary" view: condensed run metadata, an adaptive advisor
+ * block that promotes itself to an expanded report only when health needs
+ * attention, the execution flow diagram, and the report slot.
+ */
 export function PipelineSummaryView({
   state,
   jobOrder,
@@ -127,6 +137,8 @@ export function PipelineSummaryView({
     [state, jobOrder],
   );
 
+  // While the run is still in progress, surface the advisor ETA in the
+  // "Completed" metadata slot (matching the prior details-modal behavior).
   const completedSlot =
     !hideAdvisor &&
     isPipelineExecutionActiveStatus(state.status) &&

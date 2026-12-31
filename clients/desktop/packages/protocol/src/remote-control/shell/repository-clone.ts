@@ -1,5 +1,7 @@
+/** Whole-repository cloning convenience only; admission and authorization stay with callers. */
 export function normalizeRepositoryCloneUrl(input: string): string {
   const value = input.trim();
+  // Inspect raw text: URL parsing would erase traversal and explicit default ports.
   if (/[\\\s]/.test(value) || /%(?![\da-f]{2})/i.test(value)) {
     return value;
   }
@@ -42,6 +44,7 @@ const SAFE_REPOSITORY_RECOVERY_MESSAGES: ReadonlySet<string> = new Set([
   'An earlier attempt of this request was interrupted and needs recovery.',
 ]);
 
+/** Safe local clone display copy; a saved workspace decision may need recovery. */
 export function repositoryCloneErrorMessage(error: unknown): string {
   const message: unknown = error instanceof Error ? error.message : error;
   return typeof message === 'string' &&
@@ -64,6 +67,7 @@ const SAFE_REMOTE_CONTROL_CLONE_MESSAGES: ReadonlySet<string> = new Set([
 const WORKSPACE_CREATE_ERROR_PREFIX =
   'Portal command portal.workspace.create failed: ';
 
+/** Safe display text only. Never use formatted text to classify completion or Retry. */
 export function remoteControlRepositoryCloneErrorMessage(
   error: unknown,
 ): string {

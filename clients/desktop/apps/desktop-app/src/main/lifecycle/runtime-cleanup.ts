@@ -16,101 +16,44 @@ export interface RuntimeCleanupDiagnostic {
 
 const CLEANUP_WAIT_NOTICE_MS = 5_000;
 
+/** Longest the process may outlive the chat-state drain. */
 export const DRAINED_PROCESS_EXIT_DEADLINE_MS = 30_000;
 
-export const QUIT_CLEANUP_LIMIT_MS = 60_000;
-
+/**
+ * Once chat state has drained, the process can no longer save work or serve
+ * chats. Later teardown is still awaited, but neither a stage that never
+ * settles nor a quit that never happens may keep the process running.
+ */
 export class DrainedProcessExitGuard {
   private drainedAt: number | null = null;
-  private cleanup:
-    | 'pending'
-    | 'quit-requested'
-    | 'sqlite-settled'
-    | 'complete' = 'pending';
+  private cleanupComplete = false;
   private exited = false;
-  private exitTimer: ReturnType<typeof setTimeout> | undefined;
-  private releaseCleanup = (): void => undefined;
 
   constructor(
     private readonly options: {
       exit: () => void;
       report: (event: RuntimeCleanupDiagnostic) => void;
       reason?: RuntimeCleanupDiagnostic['reason'];
-      continuesAfterTimeout?: () => boolean;
-      settleAtLimit?: () => Promise<void>;
     },
   ) {}
-
-  public async settleCleanup(
-    stages: Pick<RuntimeCleanupStages, 'bestEffort'>,
-    cleanup: Promise<void>,
-  ): Promise<void> {
-    const wait = { settled: false, released: false };
-    const markSettled = (): void => {
-      wait.settled = true;
-    };
-    const finished = cleanup.then(markSettled, markSettled);
-    const released = new Promise<void>((resolve) => {
-      this.releaseCleanup = (): void => {
-        wait.released = true;
-        resolve();
-      };
-    });
-    await stages.bestEffort(
-      'quit-cleanup',
-      () => Promise.race([finished, released]),
-      QUIT_CLEANUP_LIMIT_MS,
-    );
-    if (!wait.settled && !wait.released) await this.options.settleAtLimit?.();
-    if (this.options.continuesAfterTimeout?.() === true)
-      this.restartExitDeadline();
-    else this.markDrained();
-    this.cleanup = 'complete';
-    if (wait.settled) await cleanup;
-  }
 
   public markDrained(): void {
     if (this.drainedAt !== null) return;
     this.drainedAt = performance.now();
-    this.exitTimer = setTimeout(
-      () => this.endWait(),
+    setTimeout(
+      () => this.forceExit('timed_out'),
       DRAINED_PROCESS_EXIT_DEADLINE_MS,
-    );
-    this.exitTimer.unref();
+    ).unref();
   }
 
-  private restartExitDeadline(): void {
-    clearTimeout(this.exitTimer);
-    this.drainedAt = null;
-    this.markDrained();
+  /** Cleanup ends with its own app.quit(); that quit is not a repeated one. */
+  public markCleanupComplete(): void {
+    this.cleanupComplete = true;
   }
 
-  private endWait(): void {
-    if (
-      this.cleanup === 'complete' ||
-      this.options.continuesAfterTimeout?.() !== true
-    ) {
-      this.forceExit('timed_out');
-      return;
-    }
-    this.cleanup = 'complete';
-    this.restartExitDeadline();
-    this.releaseCleanup();
-  }
-
-  public markSqliteShutdownSettled(): void {
-    if (this.cleanup === 'complete') return;
-    const requested = this.cleanup === 'quit-requested';
-    this.cleanup = 'sqlite-settled';
-    if (requested) this.forceExit('completed');
-  }
-
-  public handleRepeatedQuit(hasRegisteredStores: boolean): boolean {
-    if (this.drainedAt === null || this.cleanup === 'complete') return false;
-    if (hasRegisteredStores && this.cleanup !== 'sqlite-settled') {
-      this.cleanup = 'quit-requested';
-      return false;
-    }
+  /** Returns true when a repeated quit request ended the process. */
+  public handleRepeatedQuit(): boolean {
+    if (this.drainedAt === null || this.cleanupComplete) return false;
     this.forceExit('completed');
     return true;
   }
@@ -128,20 +71,15 @@ export class DrainedProcessExitGuard {
         cleanupStatus: status,
         cleanupElapsedMs: Math.round(performance.now() - this.drainedAt),
       });
-    } catch {}
+    } catch {
+      // A diagnostic sink must never prevent quitting.
+    }
     this.options.exit();
   }
 }
 
-export function handleRepeatedQuitEvent(
-  event: { preventDefault(): void },
-  guard: DrainedProcessExitGuard | null,
-  hasRegisteredSqliteStores: () => boolean,
-): void {
-  if (!guard?.handleRepeatedQuit(hasRegisteredSqliteStores()))
-    event.preventDefault();
-}
-
+/** Required drains are observed, never bypassed. Only explicitly ancillary
+ * services may continue on a deadline, after their durable producers stop. */
 export class RuntimeCleanupStages {
   constructor(
     private readonly report: (event: RuntimeCleanupDiagnostic) => void,
@@ -166,7 +104,9 @@ export class RuntimeCleanupStages {
           cleanupStatus: status,
           cleanupElapsedMs: Math.round(performance.now() - startedAt),
         });
-      } catch {}
+      } catch {
+        // A diagnostic sink must never prevent saving work or quitting.
+      }
     };
     emit('started');
     return {
@@ -205,7 +145,6 @@ export class RuntimeCleanupStages {
   public bestEffort(
     stage: string,
     operation: () => Promise<unknown> | void,
-    limitMs = CLEANUP_WAIT_NOTICE_MS,
   ): Promise<void> {
     const observation = this.begin(stage);
     return new Promise<void>((resolve) => {
@@ -214,8 +153,12 @@ export class RuntimeCleanupStages {
         clearTimeout(deadline);
         resolve();
       };
-      const deadline = setTimeout(() => finish('timed_out'), limitMs);
+      const deadline = setTimeout(
+        () => finish('timed_out'),
+        CLEANUP_WAIT_NOTICE_MS,
+      );
       deadline.unref();
+      // Invoke immediately; handlers consume even a rejection after timeout.
       try {
         void Promise.resolve(operation()).then(
           () => finish('completed'),

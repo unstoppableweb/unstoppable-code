@@ -70,11 +70,13 @@ import {
 } from './tool-executor';
 
 export interface AppAdvisorActionCall {
+  /** The provider's tool call id (getDispatchRequestId); undefined when the provider gave none. */
   readonly toolUseId: string | undefined;
   readonly expectedUiRevision?: number;
   readonly context?: AppAdvisorToolContext;
 }
 
+/** The model-visible texts this module adds (tests import them). */
 export const APP_ADVISOR_ACTION_TEXTS: {
   readonly unknownType: (type: string) => string;
   readonly missingGrant: string;
@@ -109,6 +111,7 @@ function jsonText(value: unknown): string {
   return JSON.stringify(value, null, 2);
 }
 
+/** Every action DispatchAction's schema accepts, shared-engine families included. */
 export type AppAdvisorDispatchPayload = z.output<
   typeof dispatchActionSchema
 >['action'];
@@ -127,6 +130,8 @@ function respondToTabCreation(
   const result = respond(response);
   if (result.text.length <= REPLAY_TEXT_LIMIT) return result;
   const tab = TAB_CREATION_ID.safeParse(response.result);
+  // Keep the creation and first-send receipts when the tab list or UI
+  // envelope would take the result over the ledger's replay limit.
   return respond({
     requestId: response.requestId,
     ok: response.ok,
@@ -162,6 +167,7 @@ const INTERRUPTED_TAB_CREATION = z.object({
   ]),
 });
 
+/** A canonical chat ID that can be found from the original attempt after a lost reply. */
 function workflowAssistantCreationTabId(key: string): string {
   const hash = createHash('sha256')
     .update('workflow-assistant-tab\0')
@@ -206,6 +212,7 @@ function toolResult(result: RecordedText): CanopyInjectedToolTextResult {
   };
 }
 
+/** The renderer read a workflow file from any absolute path, with these limits. */
 async function readPipelineYamlFile(yamlFilePath: string): Promise<string> {
   validateAbsolutePath(yamlFilePath, 'yamlFilePath');
   const file = await readLocalFileContent(yamlFilePath);
@@ -220,6 +227,11 @@ async function readPipelineYamlFile(yamlFilePath: string): Promise<string> {
   return file.content;
 }
 
+/**
+ * The resource executor's action and scope. Workflow files and an explicit
+ * task are resolved here as the renderer resolved them, so the executor sees
+ * inline YAML and the target worktree; the advisor stays the author.
+ */
 async function resourceDispatch(
   action: AgentResourceAction,
   target: { projectId?: string; worktreeId?: string },
@@ -273,6 +285,7 @@ async function resourceDispatch(
       projectId: destination.projectId,
       worktreeId: destination.worktreeId,
       chatId: destination.chatId,
+      // The chat's own home: a custom Bot's, or the Orchestrator home.
       cwd: getBotHomeDirForProjectId(destination.projectId),
       executionScope: 'directory',
       definitionScope: {},
@@ -281,6 +294,14 @@ async function resourceDispatch(
   };
 }
 
+/**
+ * Where an Orchestrator `shared_artifact.publish` resolves its source: the
+ * task the call named (its worktree's files), only in a project this chat
+ * is authorized for, or this chat itself (a visual it showed, or a file in
+ * its Bot or Orchestrator home). The chat id is always this turn's, so a
+ * visual resolves only in the chat that showed it. Any failure is a typed
+ * refusal, never a throw out of the router.
+ */
 async function sharedArtifactDispatch(
   action: AppAdvisorSharedArtifactAction,
   runtime: AppAdvisorToolRuntime,
@@ -322,6 +343,8 @@ async function sharedArtifactDispatch(
         error:
           'Orchestrator and Bot ids do not identify a task. Name a real task, or omit projectId and worktreeId to publish from this chat.',
       };
+    // The task's ID, name or UUID, as projects.* and pipeline.run take it,
+    // resolved only for a project this chat may reach.
     const caller = { kind: 'app_advisor' as const, chatId: destination.chatId };
     await requireAuthorizedProject(projectId, caller);
     const worktreeId = await canonicalProjectTaskId(
@@ -345,6 +368,7 @@ async function sharedArtifactDispatch(
   }
 }
 
+/** Whether this chat is driven from another computer, whose window serves it (D15). */
 function remoteRouted(
   action: AppAdvisorDispatchPayload,
   requestId: string,
@@ -402,6 +426,7 @@ async function readRecoveredWorkflowAssistantCreation(
       return undefined;
     if (!hasInitialMessage)
       return { requestId, ok: true, result: { chatId, tabs: null } };
+    // The canonical tab proves creation, but cannot prove send delivery.
     return {
       requestId,
       ok: false,
@@ -414,10 +439,12 @@ async function readRecoveredWorkflowAssistantCreation(
       result: { chatId },
     };
   } catch {
+    // A failed canonical read leaves the original creation outcome uncertain.
     return undefined;
   }
 }
 
+/** D12: worktree-chat.open_tab with a chatId is pure presentation. */
 function isPresentationDispatch(
   disposition: AppAdvisorActionDisposition,
   action: { readonly type: string; readonly chatId?: unknown },
@@ -432,6 +459,7 @@ function isPresentationDispatch(
   );
 }
 
+/** A core or legacy write: the dispositions the action-runs ledger records. */
 function isLedgerWrite(
   disposition: AppAdvisorActionDisposition,
 ): disposition is Extract<
@@ -444,6 +472,12 @@ function isLedgerWrite(
   );
 }
 
+/**
+ * Whether a dispatched action runs through the action-runs ledger, keyed by
+ * its chat and toolUseId, so a re-delivered call joins the first run's
+ * replay instead of running again. RunApprovedAction (CAN-10157) lets the
+ * same toolUseId claim a grant twice only for these actions.
+ */
 export function isLedgerRecordedAppAdvisorAction(action: {
   readonly type: string;
   readonly chatId?: unknown;
@@ -460,10 +494,12 @@ function defaultRuns(): AdvisorActionRuns | null {
   return getActiveDesktopRuntimeIfAccepting()?.appAdvisorActions ?? null;
 }
 
+/** D3: the one entry for DispatchAction after its schema parse. Never throws for a refused action. */
 export async function routeAppAdvisorAction(
   action: AppAdvisorDispatchPayload,
   runtime: AppAdvisorToolRuntime,
   call: AppAdvisorActionCall,
+  deps?: { runs?: () => AdvisorActionRuns | null },
 ): Promise<CanopyInjectedToolTextResult> {
   const requestId = call.toolUseId ?? randomUUID();
   const signal = call.context?.signal;
@@ -480,12 +516,17 @@ export async function routeAppAdvisorAction(
 
   const presentation = isPresentationDispatch(disposition, action);
 
+  // CAN-10533: the host's own window actions (Settings, dialogs) follow the
+  // same rule as presentation actions: a turn the person didn't start never
+  // changes their window.
   if (
     disposition.kind === 'host_presentation' &&
     heldBackForBackgroundTurn(action.type, runtime.watcherDestination)
   )
     return respond(presentationDeferredResponse(requestId));
 
+  // D11: renderer-only and window-opening actions need the main window's
+  // lease (or a remote route); without one they answer before any receipt.
   if (
     !presentation &&
     (disposition.kind === 'legacy' || disposition.kind === 'host_presentation')
@@ -551,6 +592,10 @@ export async function routeAppAdvisorAction(
     };
   }
 
+  // CAN-6008 (CAN-4133 N2): credential and remote-access actions run in main
+  // only while this session binds the presentation tool and this computer's
+  // own main window serves it. A headless turn, a chat a connected computer
+  // drives, or that computer's window lease (CAN-5823) never satisfies it.
   if (disposition.kind === 'core' && disposition.requiresInterface === true) {
     const bound = (
       call.context?.interfaceTools ?? (await runtime.boundInterfaceTools())
@@ -592,6 +637,9 @@ export async function routeAppAdvisorAction(
       action.type === 'slack_thread.read' ||
       action.type === 'slack_thread.open_file'
     ) {
+      // CAN-7749: the tab comes from the turn, never the model. This is the
+      // only Orchestrator branch that returns an image; every other branch
+      // stays text only.
       const destination = runtime.watcherDestination;
       const imageBudgetBytes = call.context?.imageBudgetBytes;
       const { toolImageDataUrl, ...response } =
@@ -610,6 +658,7 @@ export async function routeAppAdvisorAction(
       };
     }
     if (action.type === 'conversation.read') {
+      // CAN-9004: the tab and its channel come from the turn, never the model.
       const destination = runtime.watcherDestination;
       const response = await dispatchDesktopConversation(action, {
         requestId,
@@ -645,6 +694,8 @@ export async function routeAppAdvisorAction(
         }),
       );
     }
+    // Shared-family actions run through the shared engine in main, without
+    // a renderer round trip.
     if (
       action.type === 'installed_items.list_status' ||
       action.type === 'installed_items.set_status' ||
@@ -764,6 +815,8 @@ export async function routeAppAdvisorAction(
           return respond({ ...response, requestId });
         }
         case 'settings-surface': {
+          // CAN-6008 B1: the mounted Settings surface takes the operation
+          // through the main window's lease, as the window's own event did.
           const surfaceAction = appAdvisorActionSchema.safeParse(action);
           if (!surfaceAction.success) break;
           return respond(
@@ -872,7 +925,7 @@ export async function routeAppAdvisorAction(
       retryable: true,
     },
   });
-  const runs = defaultRuns();
+  const runs = (deps?.runs ?? defaultRuns)();
   if (!runs) return unrecordedResponse;
   const idempotencyKey = call.toolUseId
     ? `app-advisor-action:${destination.chatId}:${call.toolUseId}`
@@ -950,6 +1003,8 @@ export async function routeAppAdvisorAction(
     key: string,
     rendererRequestId: string,
   ): Promise<RecordedText | undefined> => {
+    // A snapshot proves tab creation alone. Keep its receipt as a fallback
+    // so a later renderer reply can durably settle the first send.
     const tabId = workflowAssistantCreationTabId(key);
     const definitive = definitiveRequest(tabId, rendererRequestId);
     const finalReceipt = settledActionText(await runs.lookup(definitive));
@@ -967,6 +1022,7 @@ export async function routeAppAdvisorAction(
     const late = readLate();
     if (late) return recordCreationReceipt(definitive, late);
 
+    // This key also holds the reconciliation receipts from earlier builds.
     const provisional = runRequest(
       `app-advisor-tab-create-reconciled:${tabId}`,
       rendererRequestId,
@@ -990,12 +1046,16 @@ export async function routeAppAdvisorAction(
     const fallback = recovered
       ? await recordCreationReceipt(provisional, recovered)
       : prior;
+    // A concurrent replay can have recorded the definitive reply and its
+    // cache entry can already be gone by the time the snapshot is recorded.
     return settledActionText(await runs.lookup(definitive)) ?? fallback;
   };
 
   let rendererRequestId = requestId;
   let attemptKey = idempotencyKey;
   let outcome = await runs.run(runRequest(attemptKey, rendererRequestId));
+  // Recover a committed tab before returning an interrupted attempt, even
+  // on its first call. Only a replay can start a retry.
   for (
     let attempt = 1;
     action.type === 'pipeline-assistant-chat.create_tab' &&
@@ -1021,6 +1081,8 @@ export async function routeAppAdvisorAction(
     attemptKey = `app-advisor-tab-create-retry:${destination.chatId}:${requestId}:${attempt}`;
     rendererRequestId = createHash('sha256').update(attemptKey).digest('hex');
     const next = runRequest(attemptKey, rendererRequestId);
+    // An already-admitted retry remains readable even if the previous
+    // attempt's receipt was never reconciled.
     const admitRetry = canRetry && !signal?.aborted;
     const nextOutcome = admitRetry
       ? await runs.run(next)

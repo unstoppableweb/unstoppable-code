@@ -14,6 +14,18 @@ import {
 } from 'react';
 import { useScrollbarBehavior } from '../lib/useAlwaysVisibleScrollbars';
 
+/**
+ * The viewport's role. `menu` is a floating menu's row viewport: it fills
+ * the surface's grid cell, clips horizontally, contains overscroll, and
+ * rounds to the surface's inner radius. `pickerList` is a picker's option
+ * list, which keeps the containment and radius and leaves the rest of the
+ * anatomy to the picker. `drawer` is a drawer card's row list, 4px inside
+ * the card: it rounds to the drawer rows' corner (`--radius-drawer-row`),
+ * so a row cut by its edge while scrolling keeps a row's corner, nested in
+ * the card's, instead of a square one. `table` is a table card's scroller:
+ * it also scrolls sideways, fading the hidden side (`data-overflow`), and
+ * rounds to the card's corner so its focus ring follows it.
+ */
 export type OverlayScrollAreaViewport =
   | 'plain'
   | 'menu'
@@ -30,6 +42,12 @@ const VIEWPORT_CLASS_NAMES: Record<OverlayScrollAreaViewport, string> = {
     'data-table-scroll focus-ring focus-ring-inset overflow-x-auto rounded-xl',
 };
 
+/**
+ * 4px of breathing room above the first and below the last row, carried by
+ * the scroll content so rows scroll under the surface's rounded corners
+ * instead of parking a band of surface color under a mid-clipped row. A
+ * footerless picker drops the bottom 4px (see canopy-tokens.css).
+ */
 const CONTENT_INSET_CLASS_NAMES: Record<OverlayScrollAreaViewport, string> = {
   plain: '',
   menu: 'canopy-floating-menu-scroll-content',
@@ -40,23 +58,72 @@ const CONTENT_INSET_CLASS_NAMES: Record<OverlayScrollAreaViewport, string> = {
 
 export interface OverlayScrollAreaProps {
   readonly children: ReactNode;
+  /** Classes for the positioning wrapper (owns `relative`). */
   readonly className?: string;
   readonly viewport?: OverlayScrollAreaViewport;
+  /** Classes for the scrollable viewport (native scrollbar hidden). */
   readonly viewportClassName?: string;
+  /** With a `menu` or `pickerList` viewport, the row inset described above. */
   readonly contentInset?: boolean;
+  /**
+   * Extra props spread onto the viewport element (role, aria, ids, and
+   * `data-*` hooks callers position or query against).
+   */
   readonly viewportProps?: HTMLAttributes<HTMLDivElement> &
     Record<`data-${string}`, string>;
+  /** Forwarded ref to the scrollable viewport element. */
   readonly viewportRef?: ForwardedRef<HTMLDivElement>;
+  /** Names the viewport and adds a keyboard tab stop while it overflows. */
   readonly keyboardScrollLabel?: string;
   readonly contentClassName?: string;
+  /**
+   * Positioning classes for the scrollbar rail (default `right-0`). Hosts
+   * whose wrapper is inset from the visual surface (e.g. a padded menu) pass
+   * a negative offset so the thumb aligns to the surface edge instead.
+   */
   readonly railClassName?: string;
+  /** Space reserved at both ends of the scrollbar track. */
   readonly thumbEndInset?: number;
+  /** Fade content at edges where more scrollable content remains. */
   readonly edgeFadeSize?: number;
+  /**
+   * Which edges `edgeFadeSize` fades. `bottom` leaves the top edge sharp, for
+   * a surface whose top carries pinned content (the chat transcript's stuck
+   * user bubble) and whose bottom meets another surface (the composer).
+   */
   readonly edgeFadeEdges?: 'both' | 'bottom';
+  /**
+   * The top fade's length when it should differ from `edgeFadeSize`: a list
+   * under a header can fade in early at the top while its bottom stays crisp
+   * against the next surface.
+   */
   readonly edgeFadeTopSize?: number;
+  /**
+   * A fully clear band at the bottom edge, below the bottom fade: rows are
+   * gone before they reach the surface underneath. Defaults to 0.
+   */
   readonly edgeFadeBottomInset?: number;
+  /**
+   * Height of content pinned to the viewport top (a sticky table header).
+   * The top fade starts below it, so the pinned content stays sharp and the
+   * rows scrolling under it fade instead.
+   */
   readonly edgeFadeTopInset?: number;
+  /**
+   * Whether content changes are detected with a subtree MutationObserver in
+   * addition to the ResizeObserver. Hosts whose content height always changes
+   * with its DOM (the chat transcript, which streams tokens on the renderer's
+   * hottest path) pass `false`: the ResizeObserver on the content element
+   * already catches every growth, and the observer would otherwise fire on
+   * each streamed token.
+   */
   readonly observeMutations?: boolean;
+  /**
+   * Whether the viewport also scrolls sideways, with a horizontal thumb along
+   * its bottom edge that looks and behaves like the vertical one. Off by
+   * default: content that should not scroll sideways (a menu, a list) keeps
+   * today's viewport and draws no second rail.
+   */
   readonly horizontalScroll?: boolean;
 }
 
@@ -71,25 +138,51 @@ interface DragState {
 
 const EDGE_TOLERANCE_PX = 1;
 const MIN_THUMB_HEIGHT_PX = 24;
+/**
+ * Gap kept between the thumb's ends and the track's, matching the >=2px inset
+ * the thumb already keeps from the edge it rides against. Without it the thumb
+ * butted flush into the section's top and bottom edges at the scroll extremes.
+ */
 const THUMB_END_INSET_PX = 2;
 
+/**
+ * How long the scrollbar stays visible after the last scroll, rail hover, or
+ * thumb drag before fading out (Radix ScrollArea default; VS Code uses 500ms).
+ */
 export const OVERLAY_SCROLLBAR_HIDE_DELAY_MS = 600;
 
 export interface OverlayThumbGeometryInput {
+  /** The viewport's painted length on this axis (may be fractional). */
   readonly paintedLength: number;
+  /** The content's scroll length on this axis (`scrollHeight`/`scrollWidth`). */
   readonly scrollLength: number;
+  /** The current scroll offset (`scrollTop`/`scrollLeft`). */
   readonly scrollOffset: number;
+  /** The maximum scroll offset, from the rounded client length. */
   readonly maxScrollOffset: number;
+  /** Space kept at both ends of the track. */
   readonly endInset: number;
+  /**
+   * Extra space kept at the track's far end, where the other axis's rail
+   * meets this one in the corner. 0 unless both axes overflow.
+   */
   readonly cornerReserve: number;
 }
 
 export interface OverlayThumbGeometry {
+  /** The thumb's length along the track. */
   readonly size: number;
+  /** The thumb's offset from the viewport's start edge. */
   readonly offset: number;
+  /** How far the thumb can travel; drag maps this onto `maxScrollOffset`. */
   readonly travel: number;
 }
 
+/**
+ * Thumb length and position on one axis. Both rails use it, so the
+ * horizontal thumb keeps the vertical one's proportions, minimum length,
+ * end insets and clamping.
+ */
 export function overlayThumbGeometry({
   paintedLength,
   scrollLength,
@@ -107,6 +200,9 @@ export function overlayThumbGeometry({
     ),
   );
   const travel = trackLength - size;
+  // Clamp: `maxScrollOffset` derives from the rounded client length, so a
+  // fractional viewport lets the offset run slightly past it at the extreme,
+  // which would otherwise push the thumb past its inset.
   const progress =
     maxScrollOffset > 0
       ? Math.min(1, Math.max(0, scrollOffset / maxScrollOffset))
@@ -114,6 +210,17 @@ export function overlayThumbGeometry({
   return { size, offset: endInset + progress * travel, travel };
 }
 
+/**
+ * Scroll viewport with an absolutely positioned overlay scrollbar (the
+ * desktop sidebar's convention, shared so menus/pickers can reuse it): the
+ * native scrollbar is hidden and never participates in layout, so content
+ * keeps symmetric insets; the custom 6px thumb rides 2px in from the right
+ * edge, revealed by direct wheel/trackpad scrolling and pinned while hovered
+ * or dragged, then fades after the idle delay. Programmatic scrolls
+ * (scrollIntoView, keyboard-driven repositioning) stay silent. With
+ * `horizontalScroll`, a second thumb rides 2px up from the bottom edge for
+ * sideways scrolling and shares the first one's reveal.
+ */
 export function OverlayScrollArea({
   children,
   className = '',
@@ -195,6 +302,10 @@ export function OverlayScrollArea({
 
   const updateRef = useRef<() => void>(() => {});
   useLayoutEffect(() => {
+    // The mask this effect last wrote. The update runs on every scroll frame
+    // (the chat transcript's included), so the style is written only when
+    // the fade actually changes; the browser's serialization of an inline
+    // gradient does not round-trip, so it cannot be compared instead.
     let paintedMask: string | null = null;
     updateRef.current = (): void => {
       const viewport = viewportRef.current;
@@ -235,7 +346,13 @@ export function OverlayScrollArea({
         return;
       }
 
+      // Track geometry comes from the painted box, not `clientHeight`:
+      // the latter is rounded to an integer, and on a fractional layout
+      // (a 1098.5px viewport reporting 1099) that rounding ate ~1px of the
+      // bottom inset at full scroll.
       const painted = viewport.getBoundingClientRect();
+      // Where both thumbs show, each track stops one rail short of the
+      // shared corner so the thumbs never cross there.
       const bothAxes = overflow && xOverflow;
       if (overflow) {
         const geometry = overlayThumbGeometry({
@@ -263,6 +380,8 @@ export function OverlayScrollArea({
         xThumb.style.transform = `translateX(${geometry.offset}px)`;
       }
     };
+    // A caller may own a custom mask when the shared edge fade is disabled.
+    // Only clear a mask we painted, including when edgeFadeSize becomes zero.
     const viewport = viewportRef.current;
     return (): void => {
       if (edgeFadeSize > 0 && viewport) viewport.style.maskImage = 'none';
@@ -394,6 +513,8 @@ export function OverlayScrollArea({
     const drag = dragRef.current;
     if (!viewport || !drag || drag.pointerId !== event.pointerId) return;
 
+    // The same track the thumb was laid out on: painted length less both end
+    // insets, the corner reserve while both thumbs show, and the thumb.
     const painted = viewport.getBoundingClientRect();
     const bothAxes = hasOverflow && hasXOverflow;
     if (drag.axis === 'y') {
@@ -440,7 +561,15 @@ export function OverlayScrollArea({
     .join(' ');
 
   return (
+    // Flex (not percentage) heights: the host surface is often only
+    // max-height-capped (indefinite), where `height: 100%` cannot resolve —
+    // the viewport is a shrinkable flex item instead.
     <div
+      // Position comes from a zero-specificity `:where([data-overlay-scroll-area])`
+      // rule, NOT a `relative` utility here: Tailwind emits `.relative` after
+      // `.absolute`, so a hard-coded `relative` silently beat any caller
+      // passing `absolute inset-0` — the wrapper then grew to content height
+      // and the surface stopped scrolling entirely.
       className={`flex min-h-0 flex-col ${className}`}
       data-overlay-scroll-area=""
       onPointerEnter={() => setIsHovered(true)}
@@ -469,6 +598,8 @@ export function OverlayScrollArea({
       <div
         ref={railRef}
         aria-hidden="true"
+        // A shrinking viewport can briefly retain the old thumb geometry.
+        // Clip it so invisible overflow cannot inflate an ancestor menu's size.
         className={`absolute inset-y-0 z-10 overflow-hidden ${railClassName} ${
           isVisible
             ? 'pointer-events-auto opacity-100'

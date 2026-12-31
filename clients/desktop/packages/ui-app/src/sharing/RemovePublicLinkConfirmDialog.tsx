@@ -6,6 +6,12 @@ import {
   type RemovePublicLinkRemainingAudience,
 } from '@canopy/ui-shared/lib/remove-public-link';
 
+/**
+ * Confirmation before an owner unpublishes a public share. Removing the link
+ * changes who can use it, so the consequence is spelled out before anything
+ * happens: who loses access, and who keeps it.
+ */
+
 const TITLE = 'Remove public link?';
 const CANCEL_LABEL = 'Cancel';
 const CONFIRM_LABEL = 'Remove link';
@@ -14,11 +20,21 @@ const CONFIRM_BUSY_LABEL = 'Removing…';
 interface RemovePublicLinkConfirmDialogProps {
   onCancel: () => void;
   onConfirm: () => void;
+  /** True while the removal is in flight. */
   busy?: boolean;
+  /** Test-id prefix of the owning share dialog. */
   testIdPrefix: string;
+  /** Document that owns the modal portal/focus trap. */
   ownerDocument?: Document;
+  /**
+   * The team or organization that keeps access once the link goes, named in
+   * the body. Absent when removing the link leaves the resource private-only,
+   * which also takes it out of shared lists.
+   */
   remainingAudience?: RemovePublicLinkRemainingAudience;
+  /** A failed removal, shown in the body; the dialog stays open to retry. */
   errorMessage?: string | null;
+  /** Where focus returns on close when the trigger is gone. */
   restoreFocusRef?: RefObject<HTMLElement | null>;
 }
 

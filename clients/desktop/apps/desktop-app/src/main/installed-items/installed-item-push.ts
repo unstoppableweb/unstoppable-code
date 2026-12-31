@@ -1,3 +1,4 @@
+/** Host-only routing data, never sent to an Electron renderer. */
 export interface InstalledItemPushCorrelation {
   readonly senderId: number;
   readonly installRefreshToken: string;
@@ -5,6 +6,7 @@ export interface InstalledItemPushCorrelation {
 
 const correlations = new WeakMap<object, InstalledItemPushCorrelation>();
 
+/** A fresh identity per publication, shared by all copies of that push. */
 export function installedItemPush(
   correlation?: InstalledItemPushCorrelation,
 ): object {

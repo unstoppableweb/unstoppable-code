@@ -5,6 +5,7 @@ import {
   type InvocableMentionContent,
 } from '@/lib/invocableMentionContent';
 
+/** Loads a skill or command's content once `enabled`, and keeps it. */
 export function useInvocableMentionContent(
   target: InvocableMentionTarget,
   enabled: boolean,

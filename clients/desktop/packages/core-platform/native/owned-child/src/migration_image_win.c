@@ -12,6 +12,8 @@
 #include <node_api.h>
 #include "migration_image_win.h"
 
+// W2 is inert. The held file denies write/delete sharing; unit T must have
+// pinned this same file before launch, not merely hashed this pathname later.
 typedef struct {
   const void *owner;
   HANDLE process;
@@ -103,6 +105,8 @@ static bool signer(napi_env env, napi_value result, HANDLE file, wchar_t *path) 
   return ok;
 }
 
+// ProcessCommandLineInformation reads the retained process, never argv supplied
+// by the peer. Exact role policy still belongs to authenticated prepared trust.
 typedef NTSTATUS (NTAPI *query_process)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
 DWORD migration_parent_pid(HANDLE process) {
   struct { NTSTATUS exit_status; void *peb; ULONG_PTR affinity; LONG priority;

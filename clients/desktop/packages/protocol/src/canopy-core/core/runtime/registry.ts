@@ -23,6 +23,7 @@ import {
 } from './runtime';
 
 export const CORE_RUNTIME_QUERIES = {
+  // No grants: the handshake runs before transport authentication completes.
   'core.runtime.initialize': defineCanopyQuery({
     plane: 'core',
     domain: 'runtime',
@@ -74,6 +75,11 @@ export const CORE_RUNTIME_STREAMS = {
   }),
 };
 
+/**
+ * Served by the daemon control plane, not the dispatcher, and only to same-user
+ * local connections that are not the owner's (CAN-6986). Kept out of the core
+ * registries: no other host serves it.
+ */
 export const CORE_RUNTIME_OWNER_INSTRUCTIONS = {
   'core.runtime.claimOwner': defineCanopyInstruction({
     plane: 'core',

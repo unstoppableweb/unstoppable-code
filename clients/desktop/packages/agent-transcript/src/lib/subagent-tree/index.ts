@@ -1,6 +1,11 @@
 import type { AgentDelegationSnapshot } from '@canopy/protocol/delegation';
 import type { DelegatedAgentCallBlock } from '../../types';
 
+/**
+ * Node kinds in a subagent tree: managed delegations, provider-native
+ * subagents, Claude Code workflow agents, and the workflow run and phase
+ * groups that organise workflow agents.
+ */
 export const SUBAGENT_KINDS = [
   'managed',
   'claude-native',
@@ -10,54 +15,87 @@ export const SUBAGENT_KINDS = [
   'workflow-phase',
 ] as const;
 
+/** A managed delegation, provider-native subagent, workflow agent or group. */
 export type SubagentKind = (typeof SUBAGENT_KINDS)[number];
 
+/** Group kinds organise agents; they are not subagents themselves. */
 export type SubagentGroupKind = 'workflow-run' | 'workflow-phase';
 
+/** Kinds that open as a subagent chat panel. */
 export type SubagentChatKind = Exclude<SubagentKind, SubagentGroupKind>;
 
+/** Whether a node kind only groups other nodes. */
 export function isSubagentGroupKind(
   kind: SubagentKind,
 ): kind is SubagentGroupKind {
   return kind === 'workflow-run' || kind === 'workflow-phase';
 }
 
+/** Whether a node kind opens as a subagent chat panel. */
 export function isSubagentChatKind(
   kind: SubagentKind,
 ): kind is SubagentChatKind {
   return !isSubagentGroupKind(kind);
 }
 
+/** Provider-native subagents: Claude Task agents and Codex spawned agents. */
 export type NativeSubagentKind = 'claude-native' | 'codex-native';
 
+/** Whether a node kind is a provider-native subagent. */
 export function isNativeSubagentKind(
   kind: SubagentKind,
 ): kind is NativeSubagentKind {
   return kind === 'claude-native' || kind === 'codex-native';
 }
 
+/**
+ * Whether a host may offer native Interrupt for this provider-native kind.
+ * This is the single rule desktop, the Portal and cloud read.
+ *
+ * Claude Task agents can be interrupted. Codex subagents cannot yet: the
+ * desktop Codex runtime interrupts only the root turn, so main refuses a
+ * Codex child (`apps/desktop-app/src/main/ipc/native-subagents.ts`), and
+ * cloud Codex has no per-thread interrupt. The Codex app-server bridge
+ * (REG-3080, plan T22) lifts this on desktop and cloud together by changing
+ * this function.
+ */
 export function nativeSubagentInterruptSupported(
   kind: NativeSubagentKind,
 ): boolean {
   return kind === 'claude-native';
 }
 
+/** Whether a node counts as a subagent in totals, live counts and stubs. */
 export function countsAsSubagent(node: Pick<SubagentNode, 'kind'>): boolean {
   return !isSubagentGroupKind(node.kind);
 }
 
+/**
+ * Workflow facts on workflow run, phase and agent nodes. Never carries host
+ * paths: hosts keep any file locations in their own adapters.
+ */
 export interface SubagentWorkflowInfo {
+  /** The workflow run id, for example `wf_ea5d2b77-e9f`. */
   readonly runId: string;
+  /** `meta.name` from the workflow script. */
   readonly runName: string;
+  /** One-based position of the run among the root chat's runs. */
   readonly runOrdinal: number;
   readonly runCount: number;
+  /** Declared or observed phases in the run; 0 when it has none. */
   readonly phaseCount: number;
+  /** Phase and agent nodes: the phase title. */
   readonly phaseTitle?: string;
+  /** Phase and agent nodes: zero-based phase position. */
   readonly phaseIndex?: number;
+  /** Agent nodes: one-based position among the run's agents. */
   readonly agentPosition?: number;
+  /** Agents in the run. */
   readonly agentCount: number;
+  /** Agent: its own usage. Run: the sum, when known. */
   readonly tokens?: number;
   readonly toolCalls?: number;
+  /** Agent: its own duration. Run: wall-clock time once it has settled. */
   readonly durationMs?: number;
 }
 
@@ -65,10 +103,17 @@ const WORKFLOW_RUN_NODE_PREFIX = 'workflow-run:';
 const WORKFLOW_PHASE_NODE_PREFIX = 'workflow-phase:';
 const WORKFLOW_AGENT_NODE_PREFIX = 'workflow-agent:';
 
+/** Stable tree node id of a workflow run. */
 export function workflowRunNodeId(runId: string): string {
   return `${WORKFLOW_RUN_NODE_PREFIX}${runId}`;
 }
 
+/**
+ * Stable tree node id of a workflow phase, by its title. Titles are unique
+ * within a run; positions are not stable, because a live run only shows the
+ * phases its agents reached while the final state lists every declared one.
+ * The title is hashed, so ids in DOM attributes never carry it (CAN-9507).
+ */
 export function workflowPhaseNodeId(runId: string, title: string): string {
   let hash = 0x811c9dc5;
   for (let index = 0; index < title.length; index += 1) {
@@ -77,10 +122,12 @@ export function workflowPhaseNodeId(runId: string, title: string): string {
   return `${WORKFLOW_PHASE_NODE_PREFIX}${runId}:${(hash >>> 0).toString(36)}`;
 }
 
+/** Stable tree node id of a workflow agent. */
 export function workflowAgentNodeId(runId: string, agentId: string): string {
   return `${WORKFLOW_AGENT_NODE_PREFIX}${runId}:${agentId}`;
 }
 
+/** The run and agent ids inside a workflow agent node id, if it is one. */
 export function parseWorkflowAgentNodeId(
   id: string,
 ): { readonly runId: string; readonly agentId: string } | null {
@@ -94,6 +141,7 @@ export function parseWorkflowAgentNodeId(
   };
 }
 
+/** Lifecycle vocabulary shared by the subagent tree and its consumers. */
 export type SubagentStatus =
   | 'queued'
   | 'starting'
@@ -106,13 +154,16 @@ export type SubagentStatus =
   | 'cancelled'
   | 'stopped-by-parent';
 
+/** A status selection for tree, list, and count projections. */
 export type SubagentStatusFilter = 'all' | 'active' | 'attention';
 
+/** One generation of a managed subagent's run. */
 export interface SubagentRun {
   readonly runGeneration: number;
   readonly agentBlockId?: string;
 }
 
+/** One managed or native agent in a root chat's delegation tree. */
 export interface SubagentNode {
   readonly id: string;
   readonly kind: SubagentKind;
@@ -137,16 +188,20 @@ export interface SubagentNode {
   readonly runs: readonly SubagentRun[];
   readonly snapshot?: AgentDelegationSnapshot;
   readonly errorMessage?: string;
+  /** Workflow run, phase and agent nodes only. */
   readonly workflow?: SubagentWorkflowInfo;
 }
 
+/** A normalized root chat and its complete or partial subagent forest. */
 export interface SubagentTree {
   readonly root: { readonly id: string; readonly title: string };
   readonly nodes: ReadonlyMap<string, SubagentNode>;
   readonly rootChildIds: readonly string[];
+  /** False when the host built the tree from a partial transcript. */
   readonly complete: boolean;
 }
 
+/** The tree-relevant data normalized from one managed transcript block. */
 export interface ManagedSubagentInput {
   readonly delegationId: string;
   readonly runGeneration: number;
@@ -160,6 +215,7 @@ export interface ManagedSubagentInput {
   readonly settledAt?: number;
 }
 
+/** Converts one persisted managed block without losing its run identity. */
 export function managedSubagentInputFromBlock(
   block: DelegatedAgentCallBlock,
 ): ManagedSubagentInput {
@@ -175,6 +231,7 @@ export function managedSubagentInputFromBlock(
   };
 }
 
+/** One observed Claude Task agent. */
 export interface ClaudeNativeSubagentInput {
   readonly toolUseId: string;
   readonly parentId: string | null;
@@ -182,6 +239,7 @@ export interface ClaudeNativeSubagentInput {
   readonly description: string;
   readonly prompt?: string;
   readonly state: 'running' | 'completed' | 'failed';
+  /** Authoritative task status, when known; overrides `state`. */
   readonly status?: SubagentStatus;
   readonly approvalPending?: boolean;
   readonly errorMessage?: string;
@@ -192,6 +250,7 @@ export interface ClaudeNativeSubagentInput {
   readonly settledAt?: number;
 }
 
+/** One persisted Codex collaboration-tool observation. */
 export interface CodexNativeCallInput {
   readonly agentBlockId: string;
   readonly callId: string;
@@ -221,12 +280,14 @@ export interface CodexNativeCallInput {
       }
     >
   >;
+  /** When each receiver thread's own turns ran, when the host knows it. */
   readonly receiverTimes?: Readonly<
     Record<string, { readonly startedAt?: number; readonly settledAt?: number }>
   >;
   readonly occurredAt?: number;
 }
 
+/** Lifecycle of one workflow agent as its host observed it. */
 export type WorkflowAgentInputState =
   | 'queued'
   | 'running'
@@ -235,9 +296,12 @@ export type WorkflowAgentInputState =
   | 'cancelled'
   | 'interrupted';
 
+/** One agent of a Claude Code workflow run. */
 export interface WorkflowAgentSubagentInput {
+  /** Provider agent id; safe characters only (`[A-Za-z0-9_-]`). */
   readonly agentId: string;
   readonly label: string;
+  /** Undefined or empty: the agent hangs from the run, not a phase. */
   readonly phaseTitle?: string;
   readonly state: WorkflowAgentInputState;
   readonly modelLabel?: string;
@@ -250,26 +314,35 @@ export interface WorkflowAgentSubagentInput {
   readonly errorMessage?: string;
 }
 
+/** One Claude Code workflow run launched by the root chat. */
 export interface WorkflowRunSubagentInput {
   readonly runId: string;
+  /** `meta.name` from the workflow script. */
   readonly name: string;
   readonly status: 'running' | 'completed' | 'failed' | 'interrupted';
   readonly startedAt?: number;
   readonly settledAt?: number;
+  /** Declared phases in script order; may be empty. */
   readonly phases: readonly { readonly title: string }[];
+  /** Agents in start order. */
   readonly agents: readonly WorkflowAgentSubagentInput[];
 }
 
+/** All subagent sources used to construct one root chat's tree. */
 export interface SubagentTreeInput {
   readonly root: { readonly id: string; readonly title: string };
   readonly managed: readonly ManagedSubagentInput[];
   readonly claudeNative?: readonly ClaudeNativeSubagentInput[];
   readonly codexNative?: readonly CodexNativeCallInput[];
+  /** The root chat's own Codex thread id, when known. */
   readonly codexRootThreadId?: string;
+  /** Claude Code workflow runs the root chat launched. */
   readonly workflowRuns?: readonly WorkflowRunSubagentInput[];
+  /** Whether this tree was built from a complete transcript; defaults true. */
   readonly complete?: boolean;
 }
 
+/** Whether a status represents work that is still live. */
 export function isLiveSubagentStatus(status: SubagentStatus): boolean {
   return (
     status === 'queued' ||
@@ -279,6 +352,7 @@ export function isLiveSubagentStatus(status: SubagentStatus): boolean {
   );
 }
 
+/** Whether a node appears in the selected status filter. */
 export function matchesSubagentFilter(
   node: SubagentNode,
   filter: SubagentStatusFilter,
@@ -298,6 +372,7 @@ export function matchesSubagentFilter(
   return true;
 }
 
+/** Status totals for the whole tree. */
 export function countSubagentsByFilter(
   tree: SubagentTree,
 ): Readonly<Record<SubagentStatusFilter, number>> {
@@ -315,12 +390,18 @@ export function countSubagentsByFilter(
   return counts;
 }
 
+/**
+ * The subagents the Active filter shows, in tree order: every node that
+ * counts as a subagent and is still live. Its length is always the tree's
+ * `active` count from {@link countSubagentsByFilter}.
+ */
 export function liveSubagentNodes(tree: SubagentTree): readonly SubagentNode[] {
   return Array.from(tree.nodes.values()).filter(
     (node) => countsAsSubagent(node) && matchesSubagentFilter(node, 'active'),
   );
 }
 
+/** Ancestors nearest-first, stopping safely if a partial tree has a broken link. */
 export function subagentAncestors(
   tree: SubagentTree,
   id: string,
@@ -340,6 +421,7 @@ export function subagentAncestors(
   return result;
 }
 
+/** Descendants in creation-order pre-order; null selects the whole forest. */
 export function subagentDescendants(
   tree: SubagentTree,
   id: string | null,
@@ -406,6 +488,7 @@ interface CodexReceiverAccumulator {
   readonly id: string;
   readonly events: CodexStatusEvent[];
   spawn?: CodexNativeCallInput;
+  /** The receiver's own turn times from its latest call that reports them. */
   times?: {
     readonly call: CodexNativeCallInput;
     readonly startedAt?: number;
@@ -572,6 +655,8 @@ function managedMutableNodes(
             : {}),
         },
       ]);
+    // Observations of one run can differ in what they carry: a transcript
+    // block has no run times, so take each from the latest that has it.
     const latestRun = sorted.filter(
       (entry) => entry.runGeneration === latest.runGeneration,
     );
@@ -690,6 +775,7 @@ function finiteTime(value: unknown): number | undefined {
     : undefined;
 }
 
+/** A call's times for one receiver; persisted data is read defensively. */
 function codexReceiverTimes(
   call: CodexNativeCallInput,
   receiverId: string,
@@ -879,6 +965,8 @@ function workflowMutableNodes(
     const run = orderedRuns[runIndex];
     if (!run) continue;
     const runOrdinal = runIndex + 1;
+    // Unique, non-empty titles: declared order, or first appearance among
+    // agents when the run declares none. Titles key the phase node ids.
     const phaseTitles: string[] = [];
     const phaseIndexByTitle = new Map<string, number>();
     const addPhaseTitle = (candidate: string | undefined): void => {
@@ -918,6 +1006,8 @@ function workflowMutableNodes(
     const toolCalls = sumWorkflowMetric(run.agents, 'toolCalls');
     const runId = workflowRunNodeId(run.runId);
     const runStatus: SubagentStatus = run.status;
+    // Wall-clock time of a settled run. Agents overlap, so their durations do
+    // not add up to it; a live run has none and hosts show elapsed time.
     const durationMs =
       runStatus !== 'running' &&
       run.startedAt !== undefined &&
@@ -950,6 +1040,8 @@ function workflowMutableNodes(
       live: isLiveSubagentStatus(runStatus),
     });
 
+    // Phase ids hash their titles; a title that hashes like an earlier one
+    // keeps its own node by its index (CAN-9507).
     const phaseIds: string[] = [];
     const usedPhaseIds = new Set<string>();
     for (const [index, title] of phaseTitles.entries()) {
@@ -1091,6 +1183,7 @@ function nodeCreationOrder(left: MutableNode, right: MutableNode): number {
   );
 }
 
+/** Reduces managed and provider-native observations into one stable tree. */
 export function buildSubagentTree(input: SubagentTreeInput): SubagentTree {
   const managed = managedMutableNodes(input.managed);
   const claude = claudeMutableNodes(input.claudeNative ?? []);
@@ -1248,22 +1341,26 @@ export function buildSubagentTree(input: SubagentTreeInput): SubagentTree {
   };
 }
 
+/** A matching node retained as a full card in a filtered tree projection. */
 export interface ProjectedSubagentMatch {
   readonly kind: 'match';
   readonly node: SubagentNode;
   readonly children: readonly ProjectedSubagentNode[];
 }
 
+/** Hidden ancestors retained as one condensed path to matching descendants. */
 export interface ProjectedSubagentPath {
   readonly kind: 'path';
   readonly nodes: readonly SubagentNode[];
   readonly children: readonly ProjectedSubagentNode[];
 }
 
+/** One full-card or condensed-path entry in the filter-preserving projection. */
 export type ProjectedSubagentNode =
   | ProjectedSubagentMatch
   | ProjectedSubagentPath;
 
+/** A filter-preserving tree whose hidden ancestors remain as path entries. */
 export interface ProjectedSubagentTree {
   readonly projection: 'paths';
   readonly source: SubagentTree;
@@ -1271,12 +1368,15 @@ export interface ProjectedSubagentTree {
   readonly items: readonly ProjectedSubagentNode[];
 }
 
+/** One visible node in a skip-edge projection. */
 export interface SubagentSkipEdgeNode {
   readonly node: SubagentNode;
+  /** Hidden parents, ordered from the nearest visible ancestor down. */
   readonly via: readonly SubagentNode[];
   readonly children: readonly SubagentSkipEdgeNode[];
 }
 
+/** A filtered tree where matching nodes skip hidden parents entirely. */
 export interface SubagentSkipEdgeProjection {
   readonly projection: 'skip-edges';
   readonly source: SubagentTree;
@@ -1284,6 +1384,7 @@ export interface SubagentSkipEdgeProjection {
   readonly items: readonly SubagentSkipEdgeNode[];
 }
 
+/** Keeps filtered matches and the lineage paths that lead to them. */
 export function projectSubagentTree(
   tree: SubagentTree,
   filter: SubagentStatusFilter,
@@ -1359,6 +1460,7 @@ interface ProjectedEntryTask {
   readonly parent?: MutableSkipEdgeNode;
 }
 
+/** Removes hidden parents and records them on each newly visible edge. */
 export function projectSubagentSkipEdges(
   tree: SubagentTree,
   filter: SubagentStatusFilter,
@@ -1401,6 +1503,7 @@ export function projectSubagentSkipEdges(
   return { projection: 'skip-edges', source: tree, filter, items };
 }
 
+/** A descendant-count stub shown where a levels window cuts off a branch. */
 export interface SubagentWindowStub {
   readonly kind: 'stub';
   readonly parentId: string;
@@ -1408,6 +1511,7 @@ export interface SubagentWindowStub {
   readonly hiddenLiveCount: number;
 }
 
+/** One visible subagent card, its skipped ancestry, and displayed children. */
 export interface SubagentWindowNode {
   readonly kind: 'node';
   readonly node: SubagentNode;
@@ -1415,22 +1519,29 @@ export interface SubagentWindowNode {
   readonly children: readonly SubagentWindowItem[];
 }
 
+/** A card or a stub in the windowed tree. */
 export type SubagentWindowItem = SubagentWindowNode | SubagentWindowStub;
 
+/** A level-limited tree view and the lineage folded above a focused node. */
 export interface SubagentTreeWindow {
   readonly items: readonly SubagentWindowItem[];
+  /** Present when the requested focus node is in the selected projection. */
   readonly focusedNode?: SubagentNode;
+  /** Root-down order; the nearest parent is last. */
   readonly foldedAncestors: readonly SubagentNode[];
 }
 
+/** How many levels below the root or focus to draw. */
 export type SubagentLevelsSetting = 'auto' | 'all' | number;
 
+/** Auto levels that fit at the requested zoom, honoring the chosen minimum. */
 export function autoSubagentLevelCount(options: {
   readonly canvasWidth: number;
   readonly rootWidth: number;
   readonly nodeWidth: number;
   readonly columnGap: number;
   readonly stubWidth: number;
+  /** Total horizontal padding reserved by the canvas. */
   readonly padding: number;
   readonly minZoom?: number;
   readonly min?: number;
@@ -1581,6 +1692,10 @@ interface WindowBuildEntry {
   readonly remaining: number | 'all';
 }
 
+/**
+ * Levels left for `viewNode` after its own column and any skipped ancestors,
+ * which the layout gives one column each. Below one, it no longer fits.
+ */
 function remainingAfter(
   levels: number | 'all',
   viewNode: ViewNode,
@@ -1599,6 +1714,7 @@ function windowRoots(
   for (let index = roots.length - 1; index >= 0; index -= 1) {
     const root = roots[index];
     if (!root) continue;
+    // A root always shows, even when its skipped ancestors fill the window.
     const remaining = remainingAfter(levels, root);
     stack.push({
       viewNode: root,
@@ -1664,6 +1780,7 @@ function windowRoots(
   });
 }
 
+/** Built children in order, plus one stub for those that no longer fit. */
 function expandedWindowChildren(
   viewNode: ViewNode,
   built: ReadonlyMap<string, SubagentWindowNode>,
@@ -1697,11 +1814,17 @@ function expandedWindowChildren(
   return items;
 }
 
+/** Builds the visible levels and optional focus ancestry for a tree view. */
 export function windowSubagentTree(
   treeOrProjection: SubagentTree | SubagentSkipEdgeProjection,
   options: {
     readonly focusId?: string | null;
     readonly levels: number | 'all';
+    /**
+     * Folded nodes. A collapsed node other than the focused node keeps no
+     * children in the window; one stub stands for them, counting only
+     * descendants that count as subagents.
+     */
     readonly collapsedIds?: ReadonlySet<string>;
   },
 ): SubagentTreeWindow {
@@ -1735,6 +1858,8 @@ export function windowSubagentTree(
   const foldedAncestors = [
     ...subagentAncestors(graph.source, focusId),
   ].reverse();
+  // The ancestry card shows every ancestor of the focused task, so its
+  // skipped ancestors do not also use up the Levels window.
   return {
     items: windowRoots(
       [{ ...focus, via: [] }],
@@ -1747,6 +1872,7 @@ export function windowSubagentTree(
   };
 }
 
+/** A composer target for the selected subagent, one of its ancestors, or root. */
 export interface SubagentRecipient {
   readonly id: string;
   readonly kind: 'self' | 'ancestor' | 'root';
@@ -1756,6 +1882,7 @@ export interface SubagentRecipient {
   readonly canMessage: boolean;
 }
 
+/** Composer recipients ordered from the selected subagent up to the root. */
 export function subagentRecipients(
   tree: SubagentTree,
   id: string,
@@ -1831,6 +1958,7 @@ export function subagentRecipients(
   return recipients;
 }
 
+/** A title, kind, and id attached to a message as a subagent reference. */
 export interface SubagentReference {
   readonly kind: SubagentKind;
   readonly id: string;
@@ -1854,6 +1982,7 @@ function sanitizedReferenceTitle(title: string): string {
   return Array.from(oneLine).slice(0, 200).join('');
 }
 
+/** One safe, human-readable line ending in the subagent reference token. */
 export function formatSubagentReference(reference: SubagentReference): string {
   if (!isSubagentKind(reference.kind) || !validReferenceId(reference.id))
     throw new TypeError('Invalid subagent reference.');
@@ -1861,6 +1990,7 @@ export function formatSubagentReference(reference: SubagentReference): string {
   return `About ${title} [canopy-subagent:${reference.kind}:${reference.id}]`;
 }
 
+/** Adds a leading subagent-reference line to a message body. */
 export function withSubagentReference(
   reference: SubagentReference,
   body: string,
@@ -1868,6 +1998,7 @@ export function withSubagentReference(
   return `${formatSubagentReference(reference)}\n\n${body}`;
 }
 
+/** Parses one leading reference line and its blank-line-separated body. */
 export function parseSubagentReference(
   text: string,
 ): { readonly reference: SubagentReference; readonly body: string } | null {

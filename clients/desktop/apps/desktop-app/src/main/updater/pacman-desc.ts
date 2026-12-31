@@ -1,3 +1,4 @@
+/** Parse pacman desc sections without accepting ambiguous headers or values. */
 export function parsePacmanDescStrict(
   text: string,
 ): Map<string, string[]> | null {

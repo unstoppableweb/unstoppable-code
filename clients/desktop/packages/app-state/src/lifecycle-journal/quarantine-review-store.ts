@@ -7,10 +7,16 @@ import type {
 } from '@canopy/protocol/remote-control/shell/lifecycle-journal';
 import { isHostRecordedFailure } from '../host-recorded-failure';
 
+/**
+ * CAN-5335: the review a deletion or archive refusal opens when an unreadable
+ * destructive lifecycle journal entry, or its unlistable folder, refused it.
+ * Loaded with the review; refusal surfaces use `quarantine-offer` only.
+ */
 export type LifecycleJournalQuarantineView =
   | { readonly phase: 'closed' }
   | { readonly phase: 'loading' }
   | { readonly phase: 'failed'; readonly message: string }
+  /** Moved, but the re-read failed: only a fresh check is offered. */
   | {
       readonly phase: 'moved-unchecked';
       readonly moved: LifecycleJournalQuarantineResult;
@@ -20,6 +26,7 @@ export type LifecycleJournalQuarantineView =
       readonly inspection: LifecycleJournalInspection;
       readonly moving: boolean;
       readonly moveError: string | null;
+      /** The host already recorded the failure behind `moveError`. */
       readonly moveRecorded: boolean;
       readonly moved: LifecycleJournalQuarantineResult | null;
     };
@@ -41,6 +48,7 @@ const INSPECT_FAILED = "Couldn't review the operation records. Try again.";
 const MOVE_FAILED =
   "Couldn't move the record. It's still where it was. Try again.";
 
+/** Electron wraps IPC rejections as `Error invoking remote method '…': Class: text`. */
 function failureText(error: unknown, fallback: string): string {
   const raw = error instanceof Error ? error.message : '';
   const text = raw
@@ -53,6 +61,7 @@ function failureText(error: unknown, fallback: string): string {
 function createLifecycleJournalQuarantineStore(
   client: CanopyClient,
 ): LifecycleJournalQuarantineStore {
+  // Each opening owns its results; a late answer to an older one is dropped.
   let generation = 0;
   return create<LifecycleJournalQuarantineState>()((set, get) => {
     const inspect = async (current: number): Promise<void> => {
@@ -79,6 +88,10 @@ function createLifecycleJournalQuarantineStore(
         });
       }
     };
+    /**
+     * Re-reads after a move attempt, so a retry confirms what is there now.
+     * A failed read shows `unread`, never the reviewed identity again.
+     */
     const reread = async (
       current: number,
       next: (
@@ -115,6 +128,7 @@ function createLifecycleJournalQuarantineStore(
         } catch (error) {
           if (current !== generation) return;
           const moveError = failureText(error, MOVE_FAILED);
+          // An unconfirmed move may already have renamed the entry.
           await reread(
             current,
             (inspection) => ({
@@ -129,6 +143,7 @@ function createLifecycleJournalQuarantineStore(
           return;
         }
         if (current !== generation) return;
+        // Another entry may still refuse, or none is left.
         await reread(
           current,
           (inspection) => ({
@@ -155,6 +170,7 @@ const storesByClient = new WeakMap<
   LifecycleJournalQuarantineStore
 >();
 
+/** One review per client, opened from any deletion or archive surface. */
 export function lifecycleJournalQuarantineStoreFor(
   client: CanopyClient,
 ): LifecycleJournalQuarantineStore {

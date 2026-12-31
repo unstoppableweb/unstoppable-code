@@ -1,5 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Dirent } from 'node:fs';
+import {
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+} from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { TextDecoder } from 'node:util';
 import {
@@ -10,8 +19,6 @@ import {
   VISUAL_HEIGHTS_MAX_ENTRIES,
 } from '@canopy/agent-transcript/lib/visual-ref';
 import { isErrnoException, isRecord } from '../../../type-guards';
-import { ChatScopePathEscapeError } from '../../host/workspace/chat-scope-paths';
-import { confinedFsFor, type ConfinedFs } from '../../storage/confined-fs';
 import { fsyncDirectory } from '../../storage/directory-sync';
 import {
   chatIndexRecord,
@@ -34,6 +41,7 @@ import {
 } from '../../storage/chat-visual-contracts';
 
 const MAX_SIDECAR_BYTES = 64 * 1024;
+// Keep a leading BOM: the staged bytes must match the sidecar exactly.
 const UTF8_DECODER = new TextDecoder('utf-8', {
   fatal: true,
   ignoreBOM: true,
@@ -43,6 +51,12 @@ export interface VisualStagingOptions {
   now?: () => number;
 }
 
+/**
+ * Bytes a reader can trust from a staged file: the file itself for every
+ * other scope, the opened envelope for a sealed one. A sealed file that fails
+ * to authenticate is `undefined`, unreadable like a torn plaintext one;
+ * unavailable secure storage throws.
+ */
 async function openStagedBytes(
   record: ChatScopeRecord,
   bytes: Buffer,
@@ -160,9 +174,9 @@ function sameMetadata(
   );
 }
 
-async function pathExists(files: ConfinedFs, path: string): Promise<boolean> {
+async function pathExists(path: string): Promise<boolean> {
   try {
-    await files.stat(path);
+    await stat(path);
     return true;
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') return false;
@@ -173,15 +187,19 @@ async function pathExists(files: ConfinedFs, path: string): Promise<boolean> {
 export class VisualStagingStoreImpl implements VisualStagingStore {
   private readonly ids = new Set<string>();
   private readonly now: () => number;
+  /**
+   * A workflow assistant scope's staged visuals are sealed (phase 01d4): each
+   * HTML file and sidecar is one envelope whose AAD names its file,
+   * `visual-staging/<visualId>.html` or `.json`, under the scope id.
+   */
   private readonly sealing: ChatScopeSealing;
-  private readonly files: ConfinedFs;
 
+  /** `directory` is a scope directory's `visual-staging`. */
   public constructor(
     private readonly directory: string,
     options: VisualStagingOptions = {},
   ) {
     this.now = options.now ?? Date.now;
-    this.files = confinedFsFor(directory);
     const scopeDirectory = dirname(directory);
     this.sealing = chatScopeSealingForDirectory(
       scopeDirectory,
@@ -206,7 +224,7 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
   ): Promise<VisualStagingSidecar | undefined> {
     const record = this.record(`${visualId}.json`);
     try {
-      const info = await this.files.stat(this.sidecarPath(visualId));
+      const info = await stat(this.sidecarPath(visualId));
       if (
         !info.isFile() ||
         info.size > chatScopeRecordStoredLimit(record, MAX_SIDECAR_BYTES)
@@ -214,7 +232,7 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
         return undefined;
       const bytes = await openStagedBytes(
         record,
-        await this.files.readFile(this.sidecarPath(visualId)),
+        await readFile(this.sidecarPath(visualId)),
       );
       if (!bytes || bytes.length > MAX_SIDECAR_BYTES) return undefined;
       const parsed: unknown = JSON.parse(UTF8_DECODER.decode(bytes));
@@ -233,20 +251,20 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
     afterRename?: () => void,
   ): Promise<void> {
     const temporary = join(this.directory, `.${randomUUID()}.tmp`);
-    const handle = await this.files.open(temporary, 'wx', 0o600);
+    const handle = await open(temporary, 'wx', 0o600);
     let renamed = false;
     try {
       await handle.writeFile(bytes);
       await handle.sync();
       await handle.close();
-      await this.files.rename(temporary, destination);
+      await rename(temporary, destination);
       renamed = true;
       afterRename?.();
       await fsyncDirectory(this.directory);
     } finally {
       if (!renamed) {
         await handle.close().catch(() => undefined);
-        await this.files.rm(temporary, { force: true });
+        await rm(temporary, { force: true });
       }
     }
   }
@@ -283,7 +301,7 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
       throw new Error('Visual HTML exceeds the prepared byte limit');
     if (document.heights !== undefined && !validHeights(document.heights))
       throw new Error('Invalid visual heights');
-    await this.files.mkdir(this.directory, { recursive: true });
+    await mkdir(this.directory, { recursive: true });
 
     const maxHeight = clampVisualHeight(document.maxHeight);
     const sidecar: VisualStagingSidecar = {
@@ -321,10 +339,10 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
       }
       throw new Error('Visual id is already staged with different content');
     }
-    if (await pathExists(this.files, this.sidecarPath(document.visualId)))
+    if (await pathExists(this.sidecarPath(document.visualId)))
       throw new Error('Visual id has an invalid staging sidecar');
 
-    await this.files.rm(this.htmlPath(document.visualId), { force: true });
+    await rm(this.htmlPath(document.visualId), { force: true });
     await this.writeAtomic(
       this.htmlPath(document.visualId),
       this.sealing.sealed
@@ -359,7 +377,7 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
     try {
       const bytes = await openStagedBytes(
         this.record(`${visualId}.html`),
-        await this.files.readFile(this.htmlPath(visualId)),
+        await readFile(this.htmlPath(visualId)),
       );
       if (
         !bytes ||
@@ -383,8 +401,8 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
 
   public async remove(visualId: string): Promise<void> {
     if (!isVisualId(visualId)) return;
-    await this.files.rm(this.sidecarPath(visualId), { force: true });
-    await this.files.rm(this.htmlPath(visualId), { force: true });
+    await rm(this.sidecarPath(visualId), { force: true });
+    await rm(this.htmlPath(visualId), { force: true });
     this.ids.delete(visualId);
     try {
       await fsyncDirectory(this.directory);
@@ -405,7 +423,7 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
     now: number,
   ): Promise<'expired' | 'young' | 'missing'> {
     try {
-      const info = await this.files.stat(path);
+      const info = await stat(path);
       return now - info.mtimeMs > VISUAL_STAGING_RETENTION_MS
         ? 'expired'
         : 'young';
@@ -416,14 +434,14 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
   }
 
   private async removeEntry(visualId: string): Promise<void> {
-    await this.files.rm(this.sidecarPath(visualId), { force: true });
-    await this.files.rm(this.htmlPath(visualId), { force: true });
+    await rm(this.sidecarPath(visualId), { force: true });
+    await rm(this.htmlPath(visualId), { force: true });
     this.ids.delete(visualId);
   }
 
   private async readDirectory(): Promise<Dirent[] | undefined> {
     try {
-      return await this.files.readdir(this.directory, { withFileTypes: true });
+      return await readdir(this.directory, { withFileTypes: true });
     } catch (error) {
       if (isErrnoException(error) && error.code === 'ENOENT') return undefined;
       throw error;
@@ -443,17 +461,15 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
     let removedEntries = 0;
 
     for (const entry of entries) {
-      if (!entry.name.endsWith('.json')) continue;
-      if (entry.isSymbolicLink()) throw new ChatScopePathEscapeError();
-      if (!entry.isFile()) continue;
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
       const visualId = entry.name.slice(0, -'.json'.length);
       if (!isVisualId(visualId)) {
-        await this.files.rm(join(this.directory, entry.name), { force: true });
+        await rm(join(this.directory, entry.name), { force: true });
         continue;
       }
       const sidecar = await this.readSidecar(visualId);
       if (!sidecar) {
-        await this.files.rm(this.sidecarPath(visualId), { force: true });
+        await rm(this.sidecarPath(visualId), { force: true });
         continue;
       }
       if (now - sidecar.createdAt > VISUAL_STAGING_RETENTION_MS) {
@@ -471,6 +487,7 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
     };
   }
 
+  /** Removes expired orphans and returns how many young ones remain. */
   private async removeOldOrphans(
     entries: readonly Dirent[],
     now: number,
@@ -486,7 +503,8 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
       if (!isTemporary && !isOrphan) continue;
       const path = join(this.directory, entry.name);
       const age = await this.fileAge(path, now);
-      if (age === 'expired') await this.files.rm(path, { force: true });
+      if (age === 'expired') await rm(path, { force: true });
+      // An entry removed earlier in this pass is missing, not retained.
       else if (age === 'young') retained += 1;
     }
     return retained;
@@ -511,6 +529,10 @@ export class VisualStagingStoreImpl implements VisualStagingStore {
     return { removed: sidecars.removedEntries, retainedOrphans };
   }
 
+  /**
+   * `remaining` counts staged entries and young orphan or temporary files,
+   * so the scopes marker stays until a later pass can remove them.
+   */
   public async sweep(
     now: number = this.now(),
   ): Promise<{ removed: number; remaining: number }> {

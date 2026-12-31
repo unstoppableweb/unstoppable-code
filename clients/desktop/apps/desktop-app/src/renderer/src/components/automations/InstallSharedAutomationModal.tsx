@@ -12,16 +12,6 @@ import {
   useState,
 } from 'react';
 import { CHAT_LABEL } from '@canopy/protocol';
-import { COWORK_HOME_WORKTREE_ID } from '@canopy/desktop-shared/types';
-import {
-  chatSurfaceUsesGlobalPluginDefaults,
-  inheritedPluginSelections,
-  accountMcpConnectionForRef,
-  accountMcpPinnedRef,
-  accountMcpPinnedServerKey,
-  legacyAccountMcpConnectionId,
-  organizationLayersFor,
-} from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import type {
   ScheduledActivity,
   ChatTabPluginSelections,
@@ -30,10 +20,7 @@ import type {
   InstallSharedAutomationResponse,
   PreviewAutomationPipelinesResponse,
 } from '@canopy/desktop-shared/types';
-import type {
-  PipelineData,
-  PipelineInfo,
-} from '@canopy/execution-engine/types/pipeline';
+import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
 import {
   projectKindToTargetContext,
   type SharedAutomationInstallSource,
@@ -48,9 +35,7 @@ import type { AutomationSessionTargetKind } from '@canopy/desktop-shared/lib/aut
 import type { PipelineShareInstallPin } from '@canopy/protocol/pipelines';
 import type { ShareablePluginRef } from '@canopy/protocol/plugins';
 import {
-  automationConfigurationRevision,
   planAutomationPipelineUpdate,
-  automationSendAsRefreshCandidates,
   shareApprovedRunCondition,
   type InstallSharedAutomationBindings,
 } from '@canopy/desktop-shared/lib/automation-install';
@@ -64,18 +49,7 @@ import {
   validateAutomationIfCommand,
 } from '@canopy/desktop-shared/lib/automations';
 import { ShareCheckbox } from '@canopy/ui-app/sharing';
-import { AutomationSendAs } from '@canopy/ui-app/capability';
-import { emptyPluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import {
-  isDroppedLegacyCustomAccountRef,
-  useAutomationSendAs,
-  useScheduledAdvisorPluginDefaults,
-  withInheritedAutomationSendAsPinned,
-  withPinnedAutomationSendAs,
-} from './form/useAutomationSendAs';
 import { formatAutomationTargetContexts } from '@canopy/ui-shared/components/AutomationDefinitionSummary';
-import { postShareToast } from '@/lib/share-toast';
 import { ShareInstallDialog } from '@canopy/ui-shared/components/ShareInstallDialog';
 import { markdownDescriptionToPlainText } from '@canopy/ui-shared/lib/markdown-plain-text';
 import {
@@ -83,7 +57,7 @@ import {
   shareInstallEntityNoun,
   shareInstallTypeLabel,
 } from '@canopy/ui-app/sharing/share-install-copy';
-import { Button, ErrorBanner } from '@canopy/ui-shared';
+import { Button } from '@canopy/ui-shared';
 import {
   AutomationPipelineTaskField,
   Disclosure,
@@ -121,7 +95,6 @@ import {
 import { tryParseAndValidateYaml } from '@/lib/pipeline-yaml';
 import {
   hashPipelineDocumentYaml,
-  loadAutomationPipelineDocument,
   loadPipelineDocument,
   pipelineInfoToDocumentLocator,
   type PipelineDocumentLocator,
@@ -132,111 +105,15 @@ import {
   resolveAutomationProjectCreationContexts,
 } from '@/lib/automationTargets';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
-import { useProjectsStore } from '@/stores/projectsStore';
-import { useGlobalPluginDefaultsStore } from '@/stores/globalPluginDefaultsStore';
-import { useOrganizationLayer } from '@/stores/organizationLayerStore';
-import { connectorScopeForOwner } from '@/stores/chat/tab-utils';
-import { HOME_DRAFT_WORKTREE_ID } from '@/stores/homeComposerStore';
-import { useNavigationStore } from '@/stores/navigationStore';
-import {
-  pipelineEditLinkFromLocator,
-  type WorkflowEditTarget,
-} from '@/lib/workflows/edit-target';
-import { useWorkflowSendAs } from '@/components/workflows/edit/useWorkflowSendAs';
 
-type InstalledWorkflowTarget = Extract<
-  WorkflowEditTarget,
-  { kind: 'pipeline' }
->;
-
-interface InstalledWorkflowAccountCheck {
-  activityId: string;
-  data: PipelineData;
-  target: InstalledWorkflowTarget;
-  inputs: Record<string, string>;
-  overriddenCollections: ReadonlySet<string>;
-  packagePinned: boolean;
-}
-
-function warnWorkflowAccountCheck(): void {
-  postShareToast({
-    tone: 'warning',
-    message:
-      "Couldn't check which accounts the workflow sends as. Open the workflow to check its send steps.",
-  });
-}
-
-function warnPinnedWorkflowAccounts(): void {
-  postShareToast({
-    tone: 'warning',
-    message:
-      "A send step in this workflow needs an account, but the workflow came with the automation and can't be changed here. Ask its publisher for an updated version.",
-  });
-}
-
-function CheckInstalledWorkflowAccounts({
-  check,
-  onChecked,
-}: {
-  check: InstalledWorkflowAccountCheck;
-  onChecked: (
-    target: InstalledWorkflowTarget | undefined,
-    unavailable: boolean,
-    pinned: boolean,
-  ) => void;
-}): null {
-  const {
-    checking,
-    resolutionFailed,
-    discoveryIncomplete,
-    unchosenSteps,
-    pinnedUnchosenSteps,
-  } = useWorkflowSendAs({
-    pipeline: check.data.content,
-    info: check.data.info,
-    inputValues: check.inputs,
-    scheduled: true,
-    skipCollections: check.overriddenCollections,
-    packagePinned: check.packagePinned,
-    active: true,
-  });
-  const firstUnchosenStep = unchosenSteps[0];
-  const reported = useRef(false);
-  useEffect(() => {
-    if (checking || reported.current) return;
-    reported.current = true;
-    onChecked(
-      !resolutionFailed && firstUnchosenStep
-        ? {
-            ...check.target,
-            focusSendStep: {
-              jobId: firstUnchosenStep.jobId,
-              stepIndex: firstUnchosenStep.stepIndex,
-              activityId: check.activityId,
-            },
-          }
-        : undefined,
-      resolutionFailed || discoveryIncomplete,
-      !resolutionFailed && pinnedUnchosenSteps.length > 0,
-    );
-  }, [
-    check,
-    checking,
-    discoveryIncomplete,
-    firstUnchosenStep,
-    onChecked,
-    pinnedUnchosenSteps.length,
-    resolutionFailed,
-  ]);
-  return null;
-}
-
+// The review presents the automation as a workflow (`scheduled workflow`).
 const ITEM_NOUN = shareInstallEntityNoun('automation');
+// A fresh install is the one required click: it creates the copy and turns
+// it on (CAN-3651).
 const INSTALL_LABEL = 'Install and enable';
 const UPDATE_LABEL = 'Apply update';
 const ENABLE_FAILED_MESSAGE = `The ${ITEM_NOUN} couldn't be turned on, so it wasn't installed. Try again.`;
-const SEND_AS_CHECK_FAILED =
-  "Couldn't check which accounts this automation sends as.";
+// Follows main's refusal sentence when turning the new copy on is refused.
 const ENABLE_REFUSED_SUFFIX = `The ${ITEM_NOUN} wasn't installed.`;
 const LEFT_OFF_CLOSE_LABEL = 'Close';
 const SUBMIT_REASON_PROJECT = 'Choose a project to continue';
@@ -282,12 +159,18 @@ const REVISION_CHANGED_LABEL =
 const SHARED_PIPELINE_CHANGED =
   'The shared workflow changed after it was verified. Close this and try again.';
 
+/** Whether the wizard created a new local copy or updated an existing one. */
 export type InstallAutomationOutcome = 'installed' | 'updated';
 
 type InstallLeftOff = NonNullable<
   Extract<InstallSharedAutomationResponse, { ok: true }>['leftOff']
 >;
 
+/**
+ * CAN-10131: what the dialog says when the copy was saved but left off for
+ * required plugins this computer doesn't have. Main names at most three, each
+ * from a closed allow-list; the rest are counted.
+ */
 function installLeftOffMessage(leftOff: InstallLeftOff): string {
   const head = `${ITEM_NOUN.charAt(0).toUpperCase()}${ITEM_NOUN.slice(1)} installed, but it's off.`;
   const turnOn = `then turn the ${ITEM_NOUN} on.`;
@@ -324,12 +207,15 @@ interface InstallWorkspaceOption {
   lacksProjectFolder?: boolean;
 }
 
+/** Stage A of the package install: the share's pipelines as local copies. */
+/** Stage A's dry run, read by the install and update review. */
 type PipelinePreviewState =
   | { status: 'idle' }
   | { status: 'running' }
   | { status: 'done'; result: PreviewAutomationPipelinesResponse }
   | { status: 'error'; message: string };
 
+/** Pipeline scope resolution for the exact selected definition. */
 type PipelineScopeState =
   | { status: 'idle' }
   | { status: 'loading'; key: string }
@@ -349,6 +235,12 @@ async function loadPipelineScopes(
     : { status: 'error', error: result.error };
 }
 
+/**
+ * Where the automation document came from: a team share (the default), an
+ * anonymous public share, or the curated Marketplace catalog. It decides the
+ * provenance stamped on the local copy and which package endpoints the
+ * main-process chain reads.
+ */
 export type InstallAutomationSource = 'shared' | 'public' | 'curated';
 
 export interface AutomationInstallDraft {
@@ -358,7 +250,9 @@ export interface AutomationInstallDraft {
   existingBranch: string;
   inputs: Record<string, string>;
   chosenPipelineId: string;
+  /** Existing task for a `task` pipeline destination. */
   taskId?: string;
+  /** The recipient's run-condition choice, kept across project creation. */
   runConditionEnabled?: boolean;
   runConditionCommand?: string;
 }
@@ -379,14 +273,39 @@ interface InstallSharedAutomationModalProps {
   createdProjectId?: string;
   revisionChanged?: boolean;
   detail: SharedAutomationInstallSource;
+  /** Defaults to `'shared'`, or `'public'` when `publicShare` is set. */
   source?: InstallAutomationSource;
+  /**
+   * Alias for `source: 'public'`. The main-process package chain branches on
+   * the source at exactly two seams — readiness and install — so the wizard
+   * never needs an authenticated team-scoped fetch on this path.
+   */
   publicShare?: boolean;
+  /**
+   * Every installed copy of this share whose content is stale. Non-empty
+   * puts the wizard in update mode; with more than one copy the user picks
+   * which copy to update (each copy is updated separately).
+   */
   staleActivities?: ScheduledActivity[];
   workspaces: InstallWorkspaceOption[];
+  /** Attribution under the title, for example `Shared by {username}`. */
   subtitle?: ReactNode;
+  /**
+   * Leaves a new copy off instead of turning it on once installed, so it
+   * never runs before it is reviewed (the edit shell's Duplicate, CAN-4072).
+   */
   leaveDisabled?: boolean;
+  /**
+   * Reports when a write starts and settles, so the share install review can
+   * hold a newer link until it finishes (CAN-3710).
+   */
   onSubmittingChange?: (submitting: boolean) => void;
   onClose: () => void;
+  /**
+   * Called after the create/update IPC and any required package work
+   * succeed, with the local copy's id and whether it was installed or
+   * updated. `onClose` follows immediately.
+   */
   onDone: (activityId?: string, outcome?: InstallAutomationOutcome) => void;
 }
 
@@ -400,10 +319,10 @@ interface InstallSharedAutomationFormProps {
   revisionChanged?: boolean;
   detail: SharedAutomationInstallSource;
   source: InstallAutomationSource;
+  /** Present when applying a remote update to an installed copy. */
   existingActivity?: ScheduledActivity;
+  /** Copy-disambiguation control rendered when several copies are stale. */
   copyPicker: JSX.Element | null;
-  submitting: boolean;
-  setSubmitting: (submitting: boolean) => void;
   workspaces: InstallWorkspaceOption[];
   subtitle?: ReactNode;
   leaveDisabled?: boolean;
@@ -412,6 +331,15 @@ interface InstallSharedAutomationFormProps {
   onDone: (activityId?: string, outcome?: InstallAutomationOutcome) => void;
 }
 
+/**
+ * Reverse-resolve the document's portable plugin refs against the local
+ * catalog rows through the shared plugin identity (`sharedPluginMatches`,
+ * accepting the equivalent `plugin`/`claude_plugin` discriminator and an
+ * installed plugin's own name); the row's own name is used to split its
+ * selection key so identifiers containing separators survive intact.
+ * Unmatched refs block the install (mirrors the shared-Agent import
+ * doctrine: never silently drop).
+ */
 function resolveLocalSelections(
   refs: ShareablePluginRef[],
   rows: readonly UnifiedTableRow[],
@@ -431,6 +359,7 @@ function resolveLocalSelections(
   };
   const missing: string[] = [];
   for (const ref of refs) {
+    // As listed, or by its own name, as an older share named it (CAN-10001).
     const [row] = sharedPluginMatches(
       equivalentShareablePluginRefKeys(ref),
       portable,
@@ -456,15 +385,14 @@ function resolveLocalSelections(
   return { ok: true, selections };
 }
 
-function automationForSharedUpdate(
-  activity: ScheduledActivity,
-): ScheduledActivity {
-  const chatAction = activity.ownedPipeline?.chatAction;
-  return chatAction === undefined
-    ? activity
-    : { ...activity, action: chatAction };
-}
-
+/**
+ * The install review for a shared Automation (or a remote update to an
+ * installed copy), drawn in the same `ShareInstallDialog` chrome as every
+ * other shared resource (CAN-3710): name, publisher, a short description, the
+ * bindings the install needs, and one primary. All mapping/enable semantics
+ * live in the pure `automation-install` helpers; this component only collects
+ * the bindings and drives the automations IPC.
+ */
 export function InstallSharedAutomationModal({
   detail,
   source,
@@ -482,17 +410,20 @@ export function InstallSharedAutomationModal({
   revisionChanged,
 }: InstallSharedAutomationModalProps): JSX.Element {
   const staleList = staleActivities ?? [];
-  const [submitting, setSubmitting] = useState(false);
-  const [targetActivity, setTargetActivity] = useState(() =>
-    initialDraft?.targetActivityId === undefined
-      ? staleList[0]
-      : staleList.find(
-          (activity) => activity.id === initialDraft.targetActivityId,
-        ),
+  const [targetActivityId, setTargetActivityId] = useState<string | undefined>(
+    initialDraft?.targetActivityId ?? staleList[0]?.id,
   );
-  const targetActivityId = targetActivity?.id;
+  const targetActivity = staleList.find(
+    (activity) => activity.id === targetActivityId,
+  );
+  // CAN-6065: a converted install whose workflow other schedules share shows
+  // its stored action; the update compares with, seeds from and rolls back
+  // to the chat action it stands for, as when it has one schedule.
+  const shownChatAction = targetActivity?.ownedPipeline?.chatAction;
   const existingActivity =
-    targetActivity && automationForSharedUpdate(targetActivity);
+    targetActivity !== undefined && shownChatAction !== undefined
+      ? { ...targetActivity, action: shownChatAction }
+      : targetActivity;
   const workspaceNameById = new Map(
     workspaces.map((workspace) => [workspace.id, workspace.name]),
   );
@@ -503,13 +434,10 @@ export function InstallSharedAutomationModal({
           <Select
             {...control}
             value={targetActivityId ?? null}
-            onValueChange={(id): void => {
-              const selected = staleList.find((activity) => activity.id === id);
-              if (selected) setTargetActivity(selected);
-            }}
-            disabled={submitting}
+            onValueChange={setTargetActivityId}
             data-testid="install-automation-copy"
             options={staleList.map((activity) => {
+              // A global action's inert `workspaceId` names no project.
               const workspaceId =
                 activity.action.type === 'worktree_pipeline'
                   ? pipelineAutomationWorkspaceId(activity.action)
@@ -528,6 +456,8 @@ export function InstallSharedAutomationModal({
         )}
       </FormField>
     ) : null;
+  // Remount the form when the target copy changes so binding state re-seeds
+  // from the newly selected copy.
   return (
     <InstallSharedAutomationForm
       key={existingActivity?.id ?? 'install'}
@@ -538,8 +468,6 @@ export function InstallSharedAutomationModal({
       workspaces={workspaces}
       {...(subtitle !== undefined ? { subtitle } : {})}
       leaveDisabled={leaveDisabled}
-      submitting={submitting}
-      setSubmitting={setSubmitting}
       {...(onSubmittingChange !== undefined ? { onSubmittingChange } : {})}
       onClose={onClose}
       onDone={onDone}
@@ -572,10 +500,8 @@ export function InstallSharedAutomationModal({
 function InstallSharedAutomationForm({
   detail,
   source,
-  existingActivity: openedActivity,
+  existingActivity,
   copyPicker,
-  submitting,
-  setSubmitting,
   workspaces,
   subtitle,
   leaveDisabled = false,
@@ -587,12 +513,15 @@ function InstallSharedAutomationForm({
   createdProjectId,
   revisionChanged,
 }: InstallSharedAutomationFormProps): JSX.Element {
-  const existingActivity = openedActivity;
   const action = detail.automation.action;
   const publicShare = source === 'public';
   const existingAction = existingActivity?.action;
   const targetRequirement = detail.automation.targetRequirement;
+  // A portable Cowork prompt binds a cowork workspace, never a code project,
+  // so it takes its own picker instead of the code-workspace one.
   const needsCoworkWorkspace = action.type === 'standalone_prompt';
+  // An explicit pipeline destination; the portable `workspace` kind keeps
+  // the legacy rules. A pipeline with no project binds no project.
   const destination =
     action.type === 'worktree_pipeline' && action.target.kind !== 'workspace'
       ? action.target.kind
@@ -604,6 +533,8 @@ function InstallSharedAutomationForm({
   const pipelineRef: SharedAutomationPipelineRef | null =
     action.type === 'worktree_pipeline' ? action.pipeline : null;
   const inputKeys = action.type === 'worktree_pipeline' ? action.inputKeys : [];
+  // CAN-6548: a workflow input its steps use as a project takes a project
+  // picker, and an Orchestrator input is filled in and not shown.
   const inputKinds = useMemo(
     () =>
       action.type === 'worktree_pipeline'
@@ -625,6 +556,7 @@ function InstallSharedAutomationForm({
     [action],
   );
 
+  // A global action's inert `workspaceId` names no project to prefill.
   const [workspaceId, setWorkspaceId] = useState<string>(
     initialDraft?.workspaceId ??
       (existingAction?.type === 'worktree_pipeline'
@@ -633,6 +565,10 @@ function InstallSharedAutomationForm({
           ? (existingAction.workspaceId ?? '')
           : ''),
   );
+  // The author's branch is a suggestion the recipient confirms or clears —
+  // it is repo-scoped, not machine-scoped, but never applied silently.
+  // A task binding survives an update only for the same project; any change
+  // of project asks the recipient to pick again.
   const [taskId, setTaskId] = useState<string>(
     initialDraft?.taskId ??
       (existingAction?.type === 'worktree_pipeline'
@@ -657,6 +593,9 @@ function InstallSharedAutomationForm({
           : ''),
   );
   const [inputs, setInputs] = useState<Record<string, string>>(() => {
+    // CAN-6548: a converted chat automation shows as its chat action, so a
+    // workflow update seeds from the workflow action main stores, and a
+    // project input falls back to the project the chat action runs in.
     const storedExistingAction =
       existingActivity?.ownedPipeline?.storedAction ?? existingAction;
     const existingInputs =
@@ -673,6 +612,7 @@ function InstallSharedAutomationForm({
           : undefined;
     const seeded: Record<string, string> = {};
     for (const key of inputKeys) {
+      // Bindings survive an update only where the key still exists.
       const value =
         existingInputs[key] ??
         (initialDraft === undefined && inputKinds[key]?.kind === 'project'
@@ -688,6 +628,9 @@ function InstallSharedAutomationForm({
         ? existingAction.chatProjectId
         : ''),
   );
+  // CAN-3959: an author-included run condition is shown but off by default.
+  // It is stored only when the recipient turns it on and installs; the
+  // builders never read the document's command themselves.
   const sharedRunCondition = detail.automation.runCondition?.command ?? null;
   const [runConditionEnabled, setRunConditionEnabled] = useState<boolean>(
     initialDraft?.runConditionEnabled ?? false,
@@ -705,6 +648,8 @@ function InstallSharedAutomationForm({
       : validateAutomationIfCommand(approvedRunCondition) !== null
         ? SUBMIT_REASON_RUN_CONDITION_TOO_LONG
         : null;
+  // The output placeholders only read from the prompt text, so the shared
+  // prompt stands in for the action it maps to.
   const runConditionOutputName =
     sharedRunCondition === null || action.type === 'worktree_pipeline'
       ? null
@@ -717,22 +662,29 @@ function InstallSharedAutomationForm({
     sharedRunCondition !== null &&
     existingRunCondition !== '' &&
     existingRunCondition !== sharedRunCondition.trim();
+  // Off by default, so say a matching gate stays either way.
   const runConditionAlreadyCurrent =
     sharedRunCondition !== null &&
     existingRunCondition !== '' &&
     existingRunCondition === sharedRunCondition.trim();
+  // An update with a new command lands disabled so it can be checked first.
   const runConditionTurnsOff =
     existingActivity?.enabled === true &&
     runConditionApproved &&
     approvedRunCondition !== '' &&
     approvedRunCondition !== existingRunCondition;
+  // The author removed the gate this copy approved earlier, so the update
+  // removes it too. A gated revision that keeps its command private doesn't.
   const runConditionRemoved =
     !detail.automation.hasRunCondition &&
     existingActivity !== undefined &&
     shareApprovedRunCondition(existingActivity) !== null;
-  const [workflowAccountCheck, setWorkflowAccountCheck] =
-    useState<InstalledWorkflowAccountCheck | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  // React state updates are asynchronous, so a second click delivered before
+  // the `submitting` render would pass the `submitDisabled` check. The ref is
+  // the synchronous guard against a duplicate create or package install.
   const submitInFlightRef = useRef(false);
+  // Read through a ref so a new callback identity never ends a write early.
   const onSubmittingChangeRef = useRef(onSubmittingChange);
   onSubmittingChangeRef.current = onSubmittingChange;
   useEffect(() => {
@@ -744,27 +696,20 @@ function InstallSharedAutomationForm({
     };
   }, [submitting]);
   const [error, setError] = useState<string | null>(null);
+  // CAN-10131: the copy was saved but left off; the dialog says why.
   const [leftOff, setLeftOff] = useState<{
     automationId: string;
     message: string;
   } | null>(null);
   const leftOffReportedRef = useRef(false);
 
-  const recordedInstall = existingActivity?.installedFrom;
-  const reconcilesRecordedPipelines =
-    recordedInstall?.capabilityPackage !== undefined ||
-    recordedInstall?.bundledPipelineLocalId !== undefined ||
-    (recordedInstall?.pipelineDependencies?.length ?? 0) > 0;
+  // The recipient's local pipeline catalog backs curated and unresolved
+  // rebinds. Shared refs are installed from their verified immutable pin.
   const needsPipelineCatalog =
     pipelineRef?.source === 'curated' ||
     pipelineRef?.source === 'unresolved' ||
-    pipelineRef?.source === 'inline' ||
-    reconcilesRecordedPipelines;
+    pipelineRef?.source === 'inline';
   const [pipelines, setPipelines] = useState<PipelineInfo[] | null>(null);
-  const [pipelineCatalogError, setPipelineCatalogError] = useState<
-    string | null
-  >(null);
-  const [pipelineCatalogAttempt, setPipelineCatalogAttempt] = useState(0);
   const [pipelinesLoading, setPipelinesLoading] =
     useState(needsPipelineCatalog);
 
@@ -776,34 +721,22 @@ function InstallSharedAutomationForm({
     const listPipelines = window.pipelines?.list?.bind(window.pipelines);
     if (!listPipelines) {
       setPipelines(null);
-      setPipelineCatalogError('The local workflow catalog is unavailable.');
       setPipelinesLoading(false);
       return undefined;
     }
     let cancelled = false;
     setPipelinesLoading(true);
-    setPipelineCatalogError(null);
     void listPipelines()
       .then((result) => {
         if (cancelled) return;
         if (!result.success) {
           setPipelines(null);
-          setPipelineCatalogError(
-            result.error ?? 'The local workflow catalog could not be read.',
-          );
           return;
         }
         setPipelines(result.data ?? []);
       })
-      .catch((catalogError: unknown) => {
-        if (!cancelled) {
-          setPipelines(null);
-          setPipelineCatalogError(
-            catalogError instanceof Error
-              ? catalogError.message
-              : 'The local workflow catalog could not be read.',
-          );
-        }
+      .catch(() => {
+        if (!cancelled) setPipelines(null);
       })
       .finally(() => {
         if (!cancelled) setPipelinesLoading(false);
@@ -811,7 +744,7 @@ function InstallSharedAutomationForm({
     return (): void => {
       cancelled = true;
     };
-  }, [needsPipelineCatalog, pipelineCatalogAttempt]);
+  }, [needsPipelineCatalog]);
 
   const localPipelines = useMemo(
     () =>
@@ -823,6 +756,8 @@ function InstallSharedAutomationForm({
     [pipelines],
   );
 
+  // An `unresolved` ref is the only one the recipient picks by hand; the
+  // other sources resolve deterministically against their own identity.
   const [chosenPipelineId, setChosenPipelineId] = useState<string>(
     initialDraft?.chosenPipelineId ??
       (existingAction?.type === 'worktree_pipeline'
@@ -841,11 +776,20 @@ function InstallSharedAutomationForm({
     );
   }, [pipelineRef, pipelines]);
 
+  // A `shared` pipeline is the one source a publisher can still change after
+  // the recipient installs, so the pinned version is verified against the
+  // server before Install unlocks — surfaced up front, never at submit.
   const [verifiedPin, setVerifiedPin] =
     useState<PipelineShareInstallPin | null>(null);
   const [pinError, setPinError] = useState<string | null>(null);
   const [pinVerifying, setPinVerifying] = useState(false);
 
+  // A bundled (`inline`) pipeline carries its own bytes, so it is verified
+  // locally against the author's pinned hash. `verifySharedPipelineInstallPin`
+  // calls the authenticated `getSharedPipeline`, which an anonymous visitor
+  // and a member of another org both fail — the bundled bytes remove that
+  // dependency entirely, and the local check is strictly stronger than the
+  // round-trip because it also works offline.
   const [inlinePipelineVerified, setInlinePipelineVerified] = useState(false);
   useEffect(() => {
     if (pipelineRef?.source !== 'inline') {
@@ -874,6 +818,10 @@ function InstallSharedAutomationForm({
     };
   }, [pipelineRef]);
 
+  // Packaged pipelines install through main (Stage A), and only on Submit, so
+  // cancelling writes nothing. Until then the review reads Stage A's dry run:
+  // what is new, what an update rewrites, and the shared YAML a fresh
+  // install's action pipeline scopes are read from.
   const packagedPipelines = useMemo(
     () => sharedPackagedPipelines(detail.automation),
     [detail.automation],
@@ -914,6 +862,8 @@ function InstallSharedAutomationForm({
       return undefined;
     }
     if (publicShare) {
+      // An anonymous retry can never succeed against a team-scoped endpoint,
+      // so this is terminal rather than a transient failure to retry.
       setVerifiedPin(null);
       setPinError(PUBLIC_SHARED_PIPELINE_BLOCKED);
       return undefined;
@@ -962,6 +912,9 @@ function InstallSharedAutomationForm({
     };
   }, [pipelineRef, publicShare]);
 
+  // CAN-3734: compatible targets come from one policy — the declaration, the
+  // action and the scopes of the exact pipeline that will run. Results are
+  // advisory; main re-resolves the target and pipeline before any write.
   const chosenPipeline = useMemo(
     () =>
       pipelineRef?.source === 'unresolved'
@@ -1098,14 +1051,17 @@ function InstallSharedAutomationForm({
     let cancelled = false;
     setPipelineScopeState({ status: 'loading', key: loadKey });
     void load()
-      .catch((scopeError: unknown): AutomationPipelineResolution => ({
-        status: 'error',
-        error:
-          scopeError instanceof Error
-            ? scopeError.message
-            : 'The selected workflow could not be read.',
-      }))
+      .catch(
+        (scopeError: unknown): AutomationPipelineResolution => ({
+          status: 'error',
+          error:
+            scopeError instanceof Error
+              ? scopeError.message
+              : 'The selected workflow could not be read.',
+        }),
+      )
       .then((resolution) => {
+        // A late response for an obsolete selection is discarded.
         if (!cancelled)
           setPipelineScopeState({
             status: 'done',
@@ -1193,11 +1149,14 @@ function InstallSharedAutomationForm({
     : eligibleWorkspaces;
   const targetsSettled =
     !targetsLoading && targetError === null && !targetPendingBlocked;
+  // Before an unresolved ref is rebound there is nothing to check yet; any
+  // other unverifiable pipeline blocks a declared requirement outright.
   const awaitingPipelineChoice =
     targetPendingBlocked &&
     pipelineRef?.source === 'unresolved' &&
     chosenPipelineId === '';
   const pipelineUncheckable = targetPendingBlocked && !awaitingPipelineChoice;
+  // Only an accessible-project shortage can be fixed by creating a project.
   const noCompatibleProjects =
     (needsWorkspace || needsCoworkWorkspace) &&
     targetsSettled &&
@@ -1227,6 +1186,7 @@ function InstallSharedAutomationForm({
     return (): void => {
       active = false;
     };
+    // The key covers both selected navigation context and current target facts.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [creationKey, onCreateProject]);
   const creationChecked = creation?.key === creationKey;
@@ -1234,6 +1194,8 @@ function InstallSharedAutomationForm({
     ? creation.contexts.filter((context) => allowedContexts.includes(context))
     : [];
 
+  // Clear a selection that is no longer compatible (pipeline replaced,
+  // requirement narrowed, project removed) so it cannot be submitted.
   const eligibleIdsKey = eligibleWorkspaces.map((w) => w.id).join('\n');
   useEffect(() => {
     if (!targetsSettled) return;
@@ -1249,6 +1211,9 @@ function InstallSharedAutomationForm({
     workspaces.length,
   ]);
 
+  // CAN-3710: an obvious choice needs no input. With exactly one compatible
+  // project and nothing chosen yet, a fresh install preselects it. An update
+  // that has to move the copy stays an explicit choice (CAN-3734).
   const onlyPickerWorkspaceId =
     existingActivity === undefined && pickerWorkspaces.length === 1
       ? (pickerWorkspaces[0]?.id ?? '')
@@ -1286,6 +1251,8 @@ function InstallSharedAutomationForm({
     needsWorkspace,
   ]);
 
+  // CAN-6548: the projects a workflow's project input can name: code
+  // projects for a worktree, Cowork projects for a Cowork entry.
   const projectInputOptions = (
     projectKind: SharedWorkflowProjectKind,
   ): InstallWorkspaceOption[] =>
@@ -1302,6 +1269,8 @@ function InstallSharedAutomationForm({
         (workspace) => workspace.id === inputs[key],
       ),
   );
+  // As with the project picker, a fresh install preselects the only choice.
+  // One `key\tid` line per input, so the effect runs only when they change.
   const onlyProjectInputChoices = (
     existingActivity === undefined
       ? projectInputs.flatMap(({ key, projectKind }) => {
@@ -1335,6 +1304,8 @@ function InstallSharedAutomationForm({
       ?.type;
   })();
 
+  // Packaged local capabilities travel with the document; the recipient sees
+  // what they are getting before anything is materialized on disk.
   const capabilityPackage = detail.automation.capabilityPackage;
   const packageReadinessOwner = useMemo(
     () =>
@@ -1360,12 +1331,16 @@ function InstallSharedAutomationForm({
     if (pipelineUpdatePlan && !pipelineUpdatePlan.ok) {
       throw new Error(pipelineUpdatePlan.error);
     }
+    const existingPipelines =
+      pipelineUpdatePlan?.ok === true
+        ? pipelineUpdatePlan.value.existingPipelines
+        : [];
     return {
       remoteId: detail.id,
       packageRef: capabilityPackage,
       ...(source !== 'shared' ? { source } : {}),
       ...(publicShare ? { publicShare: true } : {}),
-      ...(existingActivity ? { localAutomationId: existingActivity.id } : {}),
+      ...(existingPipelines.length > 0 ? { existingPipelines } : {}),
     };
   };
 
@@ -1378,15 +1353,13 @@ function InstallSharedAutomationForm({
       return install({
         stage: 'pipelines',
         ...pipelineStageRequest(),
-        ...(existingActivity
-          ? {
-              reviewedConfiguration:
-                automationConfigurationRevision(existingActivity),
-            }
-          : {}),
+        // CAN-10044 rule C3: Stage A installs the packaged workflow's pinned
+        // plugins only for the share reviewed here.
         shareContentHash: detail.contentHash,
       });
     };
+  // The review reads Stage A's dry run: what each pipeline and its files
+  // would become, and whether a local edit refuses an update.
   const runPipelinePreview =
     async (): Promise<PreviewAutomationPipelinesResponse> => {
       const install = window.api.automations.installCapabilityPackage?.bind(
@@ -1472,6 +1445,8 @@ function InstallSharedAutomationForm({
     (pipelineRef.source === 'curated' && curatedMatch !== null) ||
     (pipelineRef.source === 'shared' && verifiedPin !== null) ||
     (pipelineRef.source === 'inline' && inlinePipelineVerified) ||
+    // Deliberately no rebind picker for an `inline` ref: substituting a
+    // different pipeline would run something other than what the author sent.
     (pipelineRef.source === 'unresolved' && chosenPipelineId !== '');
 
   const { rows, loading: catalogLoading } = useUnifiedTableData({
@@ -1482,29 +1457,14 @@ function InstallSharedAutomationForm({
     () => resolveLocalSelections(documentPlugins, rows),
     [documentPlugins, rows],
   );
-  const mentionResolution = useMemo(
-    () =>
-      resolveLocalSelections(
-        action.type === 'worktree_pipeline'
-          ? []
-          : (action.promptReferences ?? []).flatMap((reference) =>
-              reference.kind === 'plugin' &&
-              reference.plugin.kind === 'portable'
-                ? [reference.plugin.ref]
-                : [],
-            ),
-        rows.filter((row) => row.kind === 'plugin'),
-      ),
-    [action, rows],
-  );
-  const missingPlugins = [
-    ...(pluginResolution.ok ? [] : pluginResolution.missing),
-    ...(mentionResolution.ok ? [] : mentionResolution.missing),
-  ];
-  const pluginsBlocked = !catalogLoading && missingPlugins.length > 0;
+  const pluginsBlocked =
+    !catalogLoading && documentPlugins.length > 0 && !pluginResolution.ok;
 
   const isUpdate = existingActivity !== undefined;
 
+  // A retained binding can point at a deleted workspace (or one that became
+  // ineligible for this action type); submission requires an id that is
+  // actually selectable right now.
   const workspaceBindingValid =
     !needsWorkspace ||
     eligibleWorkspaces.some((workspace) => workspace.id === workspaceId);
@@ -1516,194 +1476,8 @@ function InstallSharedAutomationForm({
     (taskId !== '' &&
       taskList.tasks.status === 'ready' &&
       !isAutomationPipelineTaskStale(taskId, taskList.tasks));
-  const advisorPrompt = action.type === 'app_advisor_prompt';
-  const {
-    defaults: advisorDefaults,
-    checking: advisorChecking,
-    failed: advisorReadFailed,
-    retry: retryAdvisorDefaults,
-  } = useScheduledAdvisorPluginDefaults(advisorPrompt);
-  const promptProjectId =
-    (action.type === 'standalone_prompt' ||
-      action.type === 'worktree_prompt') &&
-    selectedTargetId !== '' &&
-    chatSurfaceUsesGlobalPluginDefaults(selectedTargetId)
-      ? selectedTargetId
-      : undefined;
-  const project = useProjectsStore((state) =>
-    state.projects.find((item) => item.id === promptProjectId),
-  );
-  const global = useGlobalPluginDefaultsStore((state) => state.selections);
-  const globalRead = useGlobalPluginDefaultsStore((state) => state.hydrated);
-  const globalReading = useGlobalPluginDefaultsStore(
-    (state) => state.loadInFlight,
-  );
-  const [failedDefaultsProject, setFailedDefaultsProject] = useState<string>();
-  const [defaultsReadAttempt, setDefaultsReadAttempt] = useState(0);
-  const globalReadFailed =
-    promptProjectId !== undefined &&
-    !globalRead &&
-    failedDefaultsProject === promptProjectId;
-  const organizationLayer = useOrganizationLayer(
-    promptProjectId,
-    action.type === 'standalone_prompt'
-      ? COWORK_HOME_WORKTREE_ID
-      : HOME_DRAFT_WORKTREE_ID,
-  );
-  useEffect(() => {
-    if (promptProjectId === undefined) return;
-    let current = true;
-    void useGlobalPluginDefaultsStore
-      .getState()
-      .hydrate()
-      .then((read) => {
-        if (current)
-          setFailedDefaultsProject(read ? undefined : promptProjectId);
-      });
-    return (): void => {
-      current = false;
-    };
-  }, [promptProjectId, defaultsReadAttempt]);
-  const inherited = advisorPrompt
-    ? advisorDefaults
-    : promptProjectId === undefined
-      ? undefined
-      : inheritedPluginSelections({
-          projectDefaults: project?.defaultPluginSelections,
-          global,
-          projectTombstones: project?.disabledGlobalPluginSelections,
-          connectorScope: connectorScopeForOwner(project?.owner),
-          ...organizationLayersFor(organizationLayer, true),
-        });
-  const pluginSelections = pluginResolution.ok
-    ? pluginResolution.selections
-    : undefined;
-  const sendAsKey = JSON.stringify([
-    detail.contentHash,
-    action.type,
-    selectedTargetId,
-  ]);
-  const [accountChoices, setAccountChoices] = useState<{
-    key: string;
-    refs: ChatTabPluginSelections['mcpServerRefs'];
-  }>();
-  const retainedRefs = automationSendAsRefreshCandidates(
-    action,
-    existingAction,
-    {
-      workspaceId,
-      coworkWorkspaceId,
-      ...(pluginSelections ? { pluginSelections } : {}),
-    },
-  );
-  const sendAsRefs =
-    accountChoices?.key === sendAsKey
-      ? accountChoices.refs
-      : retainedRefs.length > 0
-        ? retainedRefs
-        : undefined;
-  const promptSelections = {
-    ...(pluginSelections ?? emptyPluginSelections()),
-    ...(sendAsRefs !== undefined ? { mcpServerRefs: sendAsRefs } : {}),
-  };
-  const sendAsActive =
-    action.type !== 'worktree_pipeline' &&
-    workspaceBindingValid &&
-    coworkBindingValid &&
-    !catalogLoading &&
-    pluginResolution.ok &&
-    mentionResolution.ok &&
-    !advisorChecking &&
-    !advisorReadFailed;
-  const {
-    connectors: sendAsConnectors,
-    ready: sendAsReady,
-    connections: sendAsConnections,
-    accountsFailed: sendAsAccountsFailed,
-    discoveryFailed: sendAsDiscoveryFailed,
-    retryAccounts: retrySendAsAccounts,
-  } = useAutomationSendAs(
-    mentionResolution.ok && mentionResolution.selections
-      ? {
-          ...promptSelections,
-          pluginRefs: [
-            ...promptSelections.pluginRefs,
-            ...mentionResolution.selections.pluginRefs,
-          ],
-        }
-      : promptSelections,
-    inherited,
-    sendAsActive,
-    {
-      canonicalizeLegacyRefs: true,
-      requireUsableAccounts: true,
-      dropsLegacyCustomAccounts: true,
-    },
-  );
-  const keptSendAsRefs = (sendAsRefs ?? []).filter(
-    (ref) => !isDroppedLegacyCustomAccountRef(ref, sendAsConnections),
-  );
-  const curatedSendAsConnections = sendAsConnections.filter(
-    (row) => row.kind === 'CURATED',
-  );
-  const unavailableSendAs =
-    sendAsReady &&
-    (sendAsConnectors.some((connector) => connector.accounts.length === 0) ||
-      keptSendAsRefs.some((ref) => {
-        const serverKey = accountMcpPinnedServerKey(ref.serverId);
-        return (
-          serverKey !== undefined &&
-          !accountMcpConnectionForRef(ref, curatedSendAsConnections) &&
-          !sendAsConnectors.some(
-            (connector) => connector.serverKey === serverKey,
-          )
-        );
-      }));
-  const goneLegacySendAs =
-    sendAsReady &&
-    keptSendAsRefs.some(
-      (ref) =>
-        !ref.owner &&
-        legacyAccountMcpConnectionId(ref.serverId) !== undefined &&
-        accountMcpPinnedServerKey(ref.serverId) === undefined &&
-        !accountMcpConnectionForRef(ref, sendAsConnections),
-    );
-  const droppedCustomSendAs = existingActivity
-    ? Array.from(
-        new Set(
-          (sendAsRefs ?? []).flatMap((ref) => {
-            if (!isDroppedLegacyCustomAccountRef(ref, sendAsConnections))
-              return [];
-            const connection = accountMcpConnectionForRef(
-              ref,
-              sendAsConnections,
-            );
-            return connection ? [connection.displayName] : [];
-          }),
-        ),
-      )
-    : [];
-  const sendAsBlocked = sendAsConnectors.some(
-    (connector) => connector.value === null,
-  );
-  const pinnedSelections = withInheritedAutomationSendAsPinned(
-    promptSelections,
-    sendAsConnectors,
-    curatedSendAsConnections,
-  );
-  const submittedSendAsRefs =
-    pinnedSelections === promptSelections
-      ? sendAsRefs
-      : pinnedSelections.mcpServerRefs;
   const submitDisabled =
     submitting ||
-    advisorChecking ||
-    advisorReadFailed ||
-    (sendAsActive &&
-      (!sendAsReady || (promptProjectId !== undefined && !globalRead))) ||
-    sendAsBlocked ||
-    unavailableSendAs ||
-    goneLegacySendAs ||
     catalogLoading ||
     pipelinesLoading ||
     pinVerifying ||
@@ -1725,6 +1499,10 @@ function InstallSharedAutomationForm({
     invalidProjectInput !== undefined ||
     runConditionReason !== null;
 
+  // One quiet line naming the first missing input, in the same order the
+  // gates above apply. It only appears when that missing input is the sole
+  // reason Install is unavailable: a loading check or an inline alert is
+  // never mislabeled as missing input.
   const blockedByOtherCondition =
     submitting ||
     catalogLoading ||
@@ -1757,6 +1535,7 @@ function InstallSharedAutomationForm({
         : SUBMIT_REASON_PROJECT;
     if (!taskBindingValid && taskId === '') return SUBMIT_REASON_TASK;
     if (pipelineRef?.source === 'unresolved' && chosenPipelineId === '') {
+      // The empty-catalog note already says there is nothing to choose.
       return localPipelines.length === 0 ? null : SUBMIT_REASON_PIPELINE;
     }
     return runConditionReason;
@@ -1813,15 +1592,8 @@ function InstallSharedAutomationForm({
       ? { existingBranch: existingBranch.trim() }
       : {}),
     ...(inputKeys.length > 0 ? { inputs } : {}),
-    ...(pluginSelections !== undefined || submittedSendAsRefs !== undefined
-      ? {
-          pluginSelections: {
-            ...(pluginSelections ?? emptyPluginSelections()),
-            ...(submittedSendAsRefs !== undefined
-              ? { mcpServerRefs: submittedSendAsRefs }
-              : {}),
-          },
-        }
+    ...(pluginResolution.ok && pluginResolution.selections
+      ? { pluginSelections: pluginResolution.selections }
       : {}),
     ...(runConditionApproved && approvedRunCondition
       ? { approvedRunCondition }
@@ -1835,61 +1607,7 @@ function InstallSharedAutomationForm({
     const now = new Date().toISOString();
     setSubmitting(true);
     setError(null);
-    const createdPipelineIds: string[] = [];
-    let installCommitted = false;
-    let checkingWorkflowAccounts = false;
     try {
-      if (
-        submittedSendAsRefs !== undefined &&
-        bindings.pluginSelections !== undefined
-      ) {
-        const candidates = submittedSendAsRefs.filter(
-          (ref) =>
-            ref.owner === undefined &&
-            legacyAccountMcpConnectionId(ref.serverId) === undefined &&
-            curatedSendAsConnections.some(
-              (row) =>
-                row.serverKey === ref.serverId && row.configId === ref.configId,
-            ),
-        );
-        const detected =
-          candidates.length === 0
-            ? []
-            : await window.mcpServers
-                .listDetected({
-                  selections: {
-                    ...emptyPluginSelections(),
-                    mcpServerRefs: candidates,
-                  },
-                })
-                .then(({ servers }) => servers)
-                .catch((error: unknown): never => {
-                  reportClientAppError(error);
-                  throw new Error(SEND_AS_CHECK_FAILED);
-                });
-        bindings.pluginSelections = {
-          ...bindings.pluginSelections,
-          mcpServerRefs: submittedSendAsRefs.flatMap((ref) => {
-            if (ref.owner) return [ref];
-            const explicit = legacyAccountMcpConnectionId(ref.serverId);
-            const connection =
-              explicit !== undefined
-                ? accountMcpConnectionForRef(ref, sendAsConnections)
-                : curatedSendAsConnections.find(
-                    (row) =>
-                      row.serverKey === ref.serverId &&
-                      row.configId === ref.configId &&
-                      detected.some(
-                        (entry) =>
-                          entry.standaloneAccountFallback &&
-                          entry.accountConnectionId === row.id,
-                      ),
-                  );
-            if (connection?.kind === 'CUSTOM') return [];
-            return connection ? [accountMcpPinnedRef(connection)] : [ref];
-          }),
-        };
-      }
       const inventory =
         selectedTargetId || projectInputs.length > 0
           ? await window.api.loadProjects()
@@ -1925,33 +1643,11 @@ function InstallSharedAutomationForm({
           );
         }
       }
-      if (reconcilesRecordedPipelines && pipelines === null) {
-        setPipelineCatalogAttempt((attempt) => attempt + 1);
-        throw new Error(
-          pipelineCatalogError ??
-            'The local workflow catalog could not be read. Try again.',
-        );
-      }
+      // Stage A runs once the recipient confirms. The automation request maps
+      // onto its local IDs.
       let stagedPipelines: InstallAutomationPipelinesResponse | null = null;
       if (needsPipelineStage) {
         stagedPipelines = await runPipelineStage();
-        const revisions = stagedPipelines.pipelines.filter(
-          (pipeline) => pipeline.outcome === 'created',
-        );
-        createdPipelineIds.push(
-          ...revisions.map(({ localPipelineId }) => localPipelineId),
-        );
-        if (existingActivity) {
-          const recorded =
-            pipelineUpdatePlan?.ok === true
-              ? pipelineUpdatePlan.value.existingPipelines
-              : [];
-          if (recorded.length > 0 && pipelines === null)
-            throw new Error(
-              pipelineCatalogError ??
-                'The local workflow catalog could not be read. Try again.',
-            );
-        }
         bindings.pipelineDependencies = stagedPipelines.pipelines.map(
           ({ key, localPipelineId, pipelineContentHash }) => ({
             key,
@@ -1997,6 +1693,7 @@ function InstallSharedAutomationForm({
           destination,
         );
         const context = projectKindToTargetContext(selectedTargetKind);
+        // A pipeline with no project resolves without project contexts.
         if (
           resolved.status !== 'resolved' ||
           (destination !== 'global' &&
@@ -2023,6 +1720,8 @@ function InstallSharedAutomationForm({
         });
         bindings.repoIds = settings.effectiveRepos.map((repo) => repo.id);
       }
+      // Main saves the bundled workflow; a document that fails here never
+      // starts the install.
       if (pipelineRef?.source === 'inline') {
         const parsed = tryParseAndValidateYaml(pipelineRef.rawPipeline);
         if (!parsed.success) {
@@ -2046,6 +1745,10 @@ function InstallSharedAutomationForm({
           (local, detail) => automationAgentPluginsMatch(local, detail, rows),
         );
       }
+      // CAN-8147: main saves the bundled workflow, the schedule and its
+      // capability package, and turns a fresh copy on once everything it
+      // needs is in place, as one step. A failed step puts all of it back,
+      // history included.
       const installed = await window.api.automations.installShared({
         share: {
           id: detail.id,
@@ -2056,11 +1759,7 @@ function InstallSharedAutomationForm({
         installedAt: now,
         source,
         ...(existingActivity
-          ? {
-              existingAutomationId: existingActivity.id,
-              reviewedConfiguration:
-                automationConfigurationRevision(existingActivity),
-            }
+          ? { existingAutomationId: existingActivity.id }
           : {}),
         ...(leaveDisabled ? { leaveDisabled: true } : {}),
       });
@@ -2073,95 +1772,47 @@ function InstallSharedAutomationForm({
               ? ENABLE_FAILED_MESSAGE
               : `${/[.!?]$/.test(refusal) ? refusal : `${refusal}.`} ${ENABLE_REFUSED_SUFFIX}`;
         }
+        errorMessage = modelPresetErrorMessage(errorMessage);
         for (const failure of installed.rollbackFailures ?? []) {
           errorMessage =
             failure.part === 'workflow'
               ? `${errorMessage} The previous bundled workflow could not be restored: ${failure.message}`
               : `${errorMessage} The previous ${ITEM_NOUN} could not be restored: ${failure.message}`;
         }
-        throw new Error(errorMessage);
+        setError(errorMessage);
+        submitInFlightRef.current = false;
+        return;
       }
-      installCommitted = true;
       if (installed.leftOff !== undefined) {
+        // The in-flight guard stays set: the copy exists, so the dialog only
+        // explains it until the person closes it.
         setLeftOff({
           automationId: installed.automationId,
           message: installLeftOffMessage(installed.leftOff),
         });
         return;
       }
-      if (action.type === 'worktree_pipeline') {
-        const savedActivity = installed.activity;
-        const savedAction =
-          savedActivity?.ownedPipeline?.storedAction ?? savedActivity?.action;
-        if (
-          savedAction?.type === 'worktree_pipeline' &&
-          (savedAction.pipelineSource === 'user' ||
-            savedAction.pipelineSource === 'project')
-        ) {
-          const loaded = await loadAutomationPipelineDocument(
-            savedAction,
-          ).catch((error: unknown): undefined => {
-            reportClientAppError(error);
-            return undefined;
-          });
-          if (loaded?.data && !loaded.data.info.readonly) {
-            const { data } = loaded;
-            const installedFrom = savedActivity?.installedFrom;
-            checkingWorkflowAccounts = true;
-            setWorkflowAccountCheck({
-              activityId: installed.automationId,
-              data,
-              target: {
-                kind: 'pipeline',
-                section: 'definition',
-                ...pipelineEditLinkFromLocator(
-                  loaded.locator ?? pipelineInfoToDocumentLocator(data.info),
-                ),
-                ...(loaded.worktree !== undefined
-                  ? { worktree: loaded.worktree }
-                  : {}),
-              },
-              inputs: savedAction.inputs ?? {},
-              overriddenCollections: new Set(
-                Object.keys(savedAction.pluginCollectionPreferences ?? {}),
-              ),
-              packagePinned:
-                installedFrom?.capabilityPackage !== undefined &&
-                installedFrom.bundledPipelineLocalId === savedAction.pipelineId,
-            });
-            return;
-          }
-          if (!loaded?.data) warnWorkflowAccountCheck();
-        }
-        if (!savedActivity) warnWorkflowAccountCheck();
-      }
       onDone(installed.automationId, installed.outcome);
       onClose();
     } catch (err: unknown) {
+      // A stage main refuses (CAN-10044: a pin that can't be downloaded)
+      // reaches here through IPC: show main's message, not the wrapper.
       const errorMessage =
         err instanceof Error
           ? modelPresetErrorMessage(extractIpcErrorMessage(err))
           : 'Installation failed.';
-      if (!installCommitted) {
-        for (const id of createdPipelineIds) {
-          try {
-            const deleted = await window.pipelines.delete(id, {
-              discardInstallAssets: true,
-            });
-            if (!deleted.success)
-              reportClientAppError(new Error(deleted.error));
-          } catch (cleanupError) {
-            reportClientAppError(cleanupError);
-          }
-        }
-      }
       setError(errorMessage);
       submitInFlightRef.current = false;
     } finally {
-      if (!checkingWorkflowAccounts) setSubmitting(false);
+      // Success closes the modal, but a host that keeps it mounted must not
+      // be left with a busy button and a spinning indicator. The in-flight
+      // guard stays set after success so a late click can't install twice.
+      setSubmitting(false);
     }
   };
 
+  // CAN-10131: Close and every other close affordance report the kept copy once, so
+  // the Library reveals it, then close.
   const finishLeftOff = (): void => {
     if (leftOff !== null && !leftOffReportedRef.current) {
       leftOffReportedRef.current = true;
@@ -2170,20 +1821,12 @@ function InstallSharedAutomationForm({
     onClose();
   };
 
+  // The one line under the inputs: the first genuine blocker, else the check
+  // that is still running. Each keeps its own test id so a flow can tell them
+  // apart.
   const blocker = ((): JSX.Element | null => {
     if (error) {
       return <span data-testid="install-automation-error">{error}</span>;
-    }
-    if (goneLegacySendAs) {
-      return (
-        <span>
-          An account this automation sends as was removed. Edit the automation
-          to choose another account, then update it.
-        </span>
-      );
-    }
-    if (unavailableSendAs) {
-      return <span>Connect an account to continue with Send as.</span>;
     }
     if (pipelineUpdatePlan !== null && !pipelineUpdatePlan.ok) {
       return (
@@ -2220,10 +1863,10 @@ function InstallSharedAutomationForm({
         </span>
       );
     }
-    if (pluginsBlocked) {
+    if (pluginsBlocked && !pluginResolution.ok) {
       return (
         <span data-testid="install-automation-plugins-blocked">
-          {`Install these before continuing: ${[...new Set(missingPlugins)].join(', ')}. This ${ITEM_NOUN} references plugins that are not available on this machine.`}
+          {`Install these before continuing: ${pluginResolution.missing.join(', ')}. This ${ITEM_NOUN} references plugins that are not available on this machine.`}
         </span>
       );
     }
@@ -2272,6 +1915,10 @@ function InstallSharedAutomationForm({
     markdownDescriptionToPlainText(detail.automation.description) ||
     shareInstallDefaultDescription('automation');
 
+  // CAN-3710: the same light review as every other shared resource. Only the
+  // choices the install cannot proceed without are inputs; packaged
+  // resources, the bundled pipeline and update notes stay on the detail page
+  // and the landed result.
   const inputFields = (
     <>
       {copyPicker}
@@ -2510,6 +2157,7 @@ function InstallSharedAutomationForm({
         return (
           <FormField
             key={key}
+            // Two project inputs are told apart by their names.
             label={projectInputs.length > 1 ? `${label} (${key})` : label}
             {...(options.length === 0
               ? {
@@ -2538,6 +2186,7 @@ function InstallSharedAutomationForm({
                 }
                 disabled={submitting || options.length === 0}
                 data-testid={`install-automation-input-${key}`}
+                // Project names are user-authored, so session replay masks them.
                 options={options.map((workspace) => ({
                   value: workspace.id,
                   label: workspace.name,
@@ -2587,6 +2236,8 @@ function InstallSharedAutomationForm({
           >
             Check a command before each run
           </ShareCheckbox>
+          {/* Shown even while off, so the command can be read before it's
+              turned on. */}
           <TextArea
             mono
             value={runConditionCommand}
@@ -2597,8 +2248,11 @@ function InstallSharedAutomationForm({
             spellCheck={false}
             rows={2}
             data-testid="install-automation-run-condition-command"
+            // Grows with the command, uncapped, so the whole of it shows
+            // before install and padding can't push a payload out of view.
             className="field-sizing-content"
           />
+          {/* Declining an update keeps a local gate, which still fills it. */}
           {!runConditionEnabled &&
             runConditionOutputName !== null &&
             existingRunCondition === '' && (
@@ -2647,62 +2301,6 @@ function InstallSharedAutomationForm({
         </p>
       )}
 
-      {(globalReadFailed || advisorReadFailed) && (
-        <ErrorBanner
-          error="Couldn't load the default plugins."
-          errorSource="shared-automation-default-plugins"
-          testId="install-automation-defaults-error"
-          retrying={advisorReadFailed ? advisorChecking : globalReading}
-          onRetry={
-            advisorReadFailed
-              ? retryAdvisorDefaults
-              : (): void => setDefaultsReadAttempt((attempt) => attempt + 1)
-          }
-        />
-      )}
-      {(sendAsAccountsFailed || sendAsDiscoveryFailed) && (
-        <ErrorBanner
-          error={
-            sendAsAccountsFailed
-              ? "Couldn't load your connected accounts."
-              : SEND_AS_CHECK_FAILED
-          }
-          errorSource="shared-automation-send-as-accounts"
-          testId="install-automation-accounts-error"
-          onRetry={retrySendAsAccounts}
-        />
-      )}
-      <AutomationSendAs
-        connectors={sendAsConnectors}
-        disabled={
-          submitting ||
-          !sendAsReady ||
-          (promptProjectId !== undefined && !globalRead)
-        }
-        onChange={(serverKey, configId): void => {
-          const selections = withPinnedAutomationSendAs(
-            promptSelections,
-            serverKey,
-            configId,
-            curatedSendAsConnections,
-          );
-          setAccountChoices({
-            key: sendAsKey,
-            refs: selections.mcpServerRefs,
-          });
-        }}
-      />
-      {droppedCustomSendAs.length > 0 && (
-        <p
-          className="text-xs fg-secondary"
-          data-testid="install-automation-dropped-custom-send-as"
-        >
-          This update leaves out {droppedCustomSendAs.join(', ')}. Add{' '}
-          {droppedCustomSendAs.length === 1 ? 'it' : 'them'} to the automation
-          again after updating if it still needs{' '}
-          {droppedCustomSendAs.length === 1 ? 'it' : 'them'}.
-        </p>
-      )}
       {submitReason !== null && (
         <p
           className="text-xs fg-secondary"
@@ -2726,72 +2324,43 @@ function InstallSharedAutomationForm({
     textInputKeys.length > 0 ||
     sharedRunCondition !== null ||
     runConditionRemoved ||
-    sendAsConnectors.length > 0 ||
-    droppedCustomSendAs.length > 0 ||
-    globalReadFailed ||
-    advisorReadFailed ||
-    sendAsAccountsFailed ||
-    sendAsDiscoveryFailed ||
     submitReason !== null;
 
   return (
-    <>
-      {workflowAccountCheck && (
-        <CheckInstalledWorkflowAccounts
-          check={workflowAccountCheck}
-          onChecked={(target, unavailable, pinned): void => {
-            const { heldShareInstall } = useNavigationStore.getState();
-            onDone(
-              workflowAccountCheck.activityId,
-              isUpdate ? 'updated' : 'installed',
-            );
-            onClose();
-            setSubmitting(false);
-            setWorkflowAccountCheck(null);
-            if (unavailable) {
-              warnWorkflowAccountCheck();
+    <ShareInstallDialog
+      title={detail.automation.name}
+      typeLabel={shareInstallTypeLabel('automation')}
+      publisher={subtitle}
+      description={description}
+      {...(hasInputs && leftOff === null ? { inputs: inputFields } : {})}
+      {...(leftOff === null
+        ? { blocker }
+        : {
+            status: leftOff.message,
+            statusTestId: 'install-automation-left-off',
+          })}
+      primary={
+        leftOff === null
+          ? {
+              label: isUpdate ? UPDATE_LABEL : INSTALL_LABEL,
+              testId: 'install-automation-submit',
+              spinnerTestId: 'install-automation-submit-spinner',
+              busy: submitting,
+              disabled: submitDisabled,
+              onClick: (): void => {
+                void handleSubmit();
+              },
             }
-            if (pinned) warnPinnedWorkflowAccounts();
-            if (target && !heldShareInstall)
-              useNavigationStore.getState().openWorkflowEdit(target);
-          }}
-        />
-      )}
-      <ShareInstallDialog
-        title={detail.automation.name}
-        typeLabel={shareInstallTypeLabel('automation')}
-        publisher={subtitle}
-        description={description}
-        {...(hasInputs && leftOff === null ? { inputs: inputFields } : {})}
-        {...(leftOff === null
-          ? { blocker }
           : {
-              status: leftOff.message,
-              statusTestId: 'install-automation-left-off',
-            })}
-        primary={
-          leftOff === null
-            ? {
-                label: isUpdate ? UPDATE_LABEL : INSTALL_LABEL,
-                testId: 'install-automation-submit',
-                spinnerTestId: 'install-automation-submit-spinner',
-                busy: submitting,
-                disabled: submitDisabled,
-                onClick: (): void => {
-                  void handleSubmit();
-                },
-              }
-            : {
-                label: LEFT_OFF_CLOSE_LABEL,
-                testId: 'install-automation-left-off-close',
-                onClick: finishLeftOff,
-              }
-        }
-        busy={submitting}
-        onClose={leftOff === null ? onClose : finishLeftOff}
-        titleId="install-shared-automation-title"
-        dataTestId="install-shared-automation-modal"
-      />
-    </>
+              label: LEFT_OFF_CLOSE_LABEL,
+              testId: 'install-automation-left-off-close',
+              onClick: finishLeftOff,
+            }
+      }
+      busy={submitting}
+      onClose={leftOff === null ? onClose : finishLeftOff}
+      titleId="install-shared-automation-title"
+      dataTestId="install-shared-automation-modal"
+    />
   );
 }

@@ -7,6 +7,10 @@ import { openBotTaskInPlace } from '@/lib/bots/open-bot-task-in-place';
 import { isArchivedChat } from '@/lib/chat-archive-status';
 import { navigateToUnreadChat } from '@/stores/chat/notifications';
 
+/**
+ * Opens the sender's chat, or, once it is archived, its transcript read-only.
+ * Pipeline and cloud-chat senders have no local chat to open.
+ */
 export async function openSender(sender: AgentSentSender): Promise<void> {
   if (sender.kind === 'pipeline' || sender.kind === 'cloud_chat') return;
   const projectId =
@@ -33,6 +37,7 @@ function open(sender: AgentSentSender): void {
   void openSender(sender);
 }
 
+/** The main window opens project senders in place and Bots in the Bot renderer. */
 export const mainWindowSenderOpener: AgentSentSenderOpener = {
   canOpen: (sender) =>
     sender.kind === 'project' ||
@@ -40,6 +45,11 @@ export const mainWindowSenderOpener: AgentSentSenderOpener = {
   open,
 };
 
+/**
+ * The Bot renderer opens a sender the way the inline work card opens the
+ * work (CAN-8874 `workOpenRoute`, CAN-8875): a Bot's Task in place in this
+ * Orchestrator view, a project's chat in the main window.
+ */
 async function openSenderFromBotWindow(sender: AgentSentSender): Promise<void> {
   if (sender.kind === 'bot') {
     if (!isBotId(sender.botId)) return;

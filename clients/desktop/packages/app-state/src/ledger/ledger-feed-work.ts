@@ -21,6 +21,7 @@ import {
 } from '@canopy/app-core';
 import { ledgerAgentIsWorking } from './ledger-feed-live';
 
+/** The Feed table's status precedence (L10). */
 export const LEDGER_WORK_STATUSES = [
   'needs_you',
   'working',
@@ -33,8 +34,10 @@ export const LEDGER_WORK_STATUSES = [
 
 export type LedgerWorkStatus = (typeof LEDGER_WORK_STATUSES)[number];
 
+/** Inputs shared by the status and Doing now derivations. */
 export interface LedgerWorkContext {
   readonly snapshot: LedgerLiveSnapshot | null;
+  /** An actor's wait belongs to only this open operation/task row. */
   readonly currentOperations: ReadonlyMap<string, string>;
   readonly actors: Readonly<Record<string, LedgerActorLabel>>;
 }
@@ -88,6 +91,7 @@ export const LEDGER_WORK_STATUS_SORT: LedgerWorkSort = {
   direction: 'asc',
 };
 
+/** An item's progress over its direct child tasks, not every leaf. */
 export interface LedgerProgressInfo {
   readonly show: boolean;
   readonly statuses: LedgerRollupItem['childStatuses'];
@@ -113,6 +117,7 @@ export interface LedgerWorkTreeRow {
   readonly depth: number;
   readonly showOwner: boolean;
   readonly ownerStateVisible: boolean;
+  /** Its own child tasks' statuses in tree order; empty for a leaf. */
   readonly childStatuses: readonly LedgerStatus[];
 }
 
@@ -157,6 +162,7 @@ function compareLastActivityDesc(
   );
 }
 
+/** The open operation/task row an actor currently owns or is working on. */
 export function currentOperation(
   actorId: string,
   rows: readonly LedgerFeedWorkRow[],
@@ -192,6 +198,7 @@ function attributedWait(
   );
 }
 
+/** Derives the one status shown in the Operations table (L10). */
 export function workStatus(
   row: LedgerFeedWorkRow,
   context: LedgerWorkContext,
@@ -201,6 +208,9 @@ export function workStatus(
     return 'needs_you';
   }
 
+  // A review or wait outranks work; live work (including background work)
+  // outranks blocked and failed leaves.
+  // Truncated started work is TODO, not Stopped, absent live/unknown in-progress evidence.
   if (
     item.openLeafOwners.some((candidate) => {
       const agent = context.snapshot?.agents[candidate.owner.actorId];
@@ -255,9 +265,12 @@ export function workStatus(
     return 'todo';
   }
 
+  // Terminal rows with no open leaves are complete; the rollup invariants
+  // make other no-open-leaf states unreachable after the cases above.
   return 'completed';
 }
 
+/** Names only the current wait or the work represented by the row. */
 export function doingNow(
   row: LedgerFeedWorkRow,
   status: LedgerWorkStatus,
@@ -331,6 +344,7 @@ export function doingNow(
   }
 }
 
+/** The README's one-line copy for the Operations table's Doing now column. */
 export function ledgerDoingNowText(
   value: LedgerDoingNow | null,
 ): string | null {
@@ -353,12 +367,15 @@ export function ledgerDoingNowText(
   }
 }
 
+/** Derives all visible table fields from the Feed page and live projection. */
 export function deriveWorkRowViews(
   rows: readonly LedgerFeedWorkRow[],
   actors: Readonly<Record<string, LedgerActorLabel>>,
   snapshot: LedgerLiveSnapshot | null,
   now?: Date,
 ): LedgerWorkRowView[] {
+  // `now` is accepted so a caller can share one clock with nearby Feed views;
+  // the host already applied the completed-row window before returning rows.
   void now;
   const currentOperations = new Map<string, string>();
   for (const wait of snapshot?.waits ?? []) {
@@ -382,6 +399,7 @@ export function deriveWorkRowViews(
   });
 }
 
+/** Counts only these rows, and always returns every Feed status. */
 export function ledgerWorkStatusCounts(
   views: readonly LedgerWorkRowView[],
 ): LedgerWorkStatusCounts {
@@ -441,6 +459,7 @@ function primarySortValue(
   }
 }
 
+/** Sorts each group independently, keeping operations above No operation. */
 export function sortWorkRowViews(
   views: readonly LedgerWorkRowView[],
   sort: LedgerWorkSort | 'status',
@@ -478,6 +497,10 @@ export function nextLedgerWorkSort(
   };
 }
 
+/**
+ * An operation's dots are its top-level tasks, and a task's its subtasks:
+ * deeper tasks show only when their parent is opened.
+ */
 export function ledgerProgressInfo(item: LedgerRollupItem): LedgerProgressInfo {
   const counts = item.childCounts;
   return {
@@ -492,6 +515,7 @@ export function ledgerProgressInfo(item: LedgerRollupItem): LedgerProgressInfo {
   };
 }
 
+/** Orders waits by the locked L06 kind order, then reviews oldest first. */
 export function deriveNeedsYou(
   snapshot: LedgerLiveSnapshot | null,
   reviews: readonly LedgerFeedRow[],
@@ -543,9 +567,16 @@ function compareTreeEntry(
   left: LedgerEntrySearchItem,
   right: LedgerEntrySearchItem,
 ): number {
+  // Rollup leaf order is parent entry ID, then entry ID, not insertion order.
   return left.entryId.localeCompare(right.entryId);
 }
 
+/**
+ * Whether an Operations row is on a root chat filter's line, by the rule the
+ * Activity search applies (`core.ledger.entries.search` `rootChat`): with
+ * `rootOnly`, a root chat itself added it; otherwise the chat or a delegate
+ * under it added it, or one of them owns it.
+ */
 export function ledgerWorkRowMatchesRootChat(
   row: LedgerFeedWorkRow,
   filter: LedgerRootChatFilter,
@@ -567,16 +598,23 @@ export function ledgerWorkRowMatchesRootChat(
   );
 }
 
+/** A tree row on screen, and whether it opens to tasks under it. */
 export interface LedgerVisibleWorkTreeRow {
   readonly row: LedgerWorkTreeRow;
   readonly hasChildren: boolean;
 }
 
+/**
+ * The tree rows to show when only the rows in `openIds` are open: a row shows
+ * while every row above it is open, so the tree starts at its top level.
+ * `rows` is in `ledgerWorkTreeRows` order (depth first).
+ */
 export function ledgerVisibleWorkTreeRows(
   rows: readonly LedgerWorkTreeRow[],
   openIds: ReadonlySet<string>,
 ): LedgerVisibleWorkTreeRow[] {
   const visible: LedgerVisibleWorkTreeRow[] = [];
+  // Rows deeper than this sit under a closed row.
   let closedDepth: number | null = null;
   rows.forEach((row, index) => {
     if (closedDepth !== null) {
@@ -593,6 +631,7 @@ export function ledgerVisibleWorkTreeRows(
   return visible;
 }
 
+/** Flattens a parent-linked search result in deterministic depth-first order. */
 export function ledgerWorkTreeRows(
   nodes: readonly LedgerEntrySearchItem[],
   rootOwner?: LedgerActorRef,
@@ -641,6 +680,7 @@ export function ledgerWorkTreeRows(
   for (const root of roots) {
     visit(root, 0, rootOwner?.actorId);
   }
+  // Preserve entries even if a malformed result contains a parent cycle.
   for (const entry of [...nodes].sort(compareTreeEntry)) {
     if (!visited.has(entry.entryId)) visit(entry, 0, rootOwner?.actorId);
   }

@@ -8,6 +8,11 @@ const RepoRulesModal = lazy(() =>
   })),
 );
 
+/**
+ * App-wide host for the Cursor rules review (CAN-2053), shared by Settings,
+ * Getting started, Project Settings, import results, and App Advisor. Rule
+ * paths and contents never leave the renderer through the UI snapshot.
+ */
 export function RepoRulesModalHost(): JSX.Element | null {
   const target = useRepoRulesModalStore((state) => state.target);
   const close = useRepoRulesModalStore((state) => state.close);

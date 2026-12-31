@@ -10,6 +10,7 @@ export interface TrashHelperCommand {
   readonly environment: Readonly<Record<string, string>>;
 }
 
+/** `exited` only when the helper ended on its own with all of its output. */
 export type TrashHelperReport =
   | {
       readonly kind: 'exited';
@@ -21,12 +22,21 @@ export type TrashHelperReport =
 
 export interface TrashHelperLimits {
   readonly timeoutMs: number;
+  /** Per stream; past it the helper is stopped and its report is unread. */
   readonly outputBytes: number;
 }
 
+// A move is one rename; the timeout only ends a helper that hangs, for
+// example on a privacy prompt nobody answers.
 const LIMITS: TrashHelperLimits = { timeoutMs: 60_000, outputBytes: 4096 };
 const UNFINISHED: TrashHelperReport = Object.freeze({ kind: 'unfinished' });
 
+/**
+ * Runs one Trash helper to completion under execution-process custody, with
+ * stdin closed, `/` as its working directory, bounded output and a timeout.
+ * The helper is stopped forcefully on timeout or overflow. A report counts
+ * only when the helper exited on its own and all of its output was read.
+ */
 export async function runTrashHelper(
   processes: PlatformExecutionProcessServices,
   command: TrashHelperCommand,

@@ -15,6 +15,10 @@ import type {
 } from '../executor/types';
 import { declaresOwnCapabilities } from './child-capabilities';
 
+/**
+ * Most children start recursively in the executor. For an explicit child
+ * launch, never accept lineage or a fresh set of grants on the child's word.
+ */
 export async function admittedParent(
   { launch, params }: PipelineHostLaunch,
   dir: string,
@@ -94,6 +98,8 @@ export async function admittedParent(
   return seen.size === link.depth + 1;
 }
 
+/** Resolution already checked the exact authorization. Reclassify the
+ * resolved definition (or resume snapshot) without any cloud owner powers. */
 export function admitLocalChild(
   request: ChildPipelineAdmissionRequest,
   runtime: ExecutionRuntime,
@@ -107,8 +113,6 @@ export function admitLocalChild(
       {
         runtime,
         repoPath: request.repoPath ?? repoPath,
-        ...(request.kind === 'start' &&
-          request.packageOverlay && { packageOverlay: request.packageOverlay }),
       },
       { childPipelines: 'host' },
     ).eligible

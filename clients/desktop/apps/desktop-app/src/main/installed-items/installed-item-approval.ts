@@ -9,6 +9,13 @@ import type {
   ApprovalSessionHandle,
 } from '../approvals/approval-service';
 
+/**
+ * What an agent's uninstall asks approval for (CAN-9864): the target and
+ * every linked copy the request will send as its `companions`
+ * (`linkedCopiesForUninstall`). The approval is bound to `copies`: the port
+ * refuses when a copy outside it appears before the write, and sends no
+ * copy it does not name.
+ */
 export interface InstalledItemUninstallApprovalRequest {
   readonly target: InstalledItemUninstallTarget;
   readonly copies: readonly ItemHarnessCompanion[];
@@ -29,6 +36,14 @@ function copyLabel(copy: ItemHarnessCompanion): string {
   }`;
 }
 
+/**
+ * The approval identity of an agent's uninstall. An uninstall that also
+ * removes linked copies has its own identity (CAN-9864), so an allow rule a
+ * person saved for the plain uninstall, which never removed copies, does not
+ * silently grant removing them: the person sees the copy list at least once.
+ * A denial saved for the plain uninstall still blocks it: the approval
+ * engine's `DENIALS_ALSO_BLOCKING` maps this identity to the plain one.
+ */
 export function installedItemUninstallCheck(
   request: InstalledItemUninstallApprovalRequest,
 ): { readonly kind: 'tool'; readonly toolName: string } {
@@ -41,6 +56,11 @@ export function installedItemUninstallCheck(
   };
 }
 
+/**
+ * The one approval prompt for an agent's `installed_items.uninstall`, shared
+ * by the chat sessions, App Advisor and the action port's own approval. A
+ * plugin's prompt names every linked copy its request removes.
+ */
 export function installedItemUninstallApproval(
   request: InstalledItemUninstallApprovalRequest,
   toolUseId: string | undefined,
@@ -75,11 +95,7 @@ export async function authorizeInstalledItemUninstall(
     | Pick<ApprovalSessionHandle, 'check' | 'invalidatePending'>
     | undefined,
   request: InstalledItemUninstallApprovalRequest,
-  context?: {
-    toolUseId?: string;
-    signal?: AbortSignal;
-    stopTurn?: () => Promise<void>;
-  },
+  context?: { toolUseId?: string; signal?: AbortSignal },
 ): Promise<boolean> {
   if (!approval || context?.signal?.aborted) return false;
   const cancel = (): void => approval.invalidatePending?.();
@@ -89,8 +105,6 @@ export async function authorizeInstalledItemUninstall(
       installedItemUninstallCheck(request),
       installedItemUninstallApproval(request, context?.toolUseId),
     );
-    if (result.decision !== 'allow' && result.stopTurn)
-      await context?.stopTurn?.();
     return result.decision === 'allow' && !context?.signal?.aborted;
   } finally {
     context?.signal?.removeEventListener('abort', cancel);

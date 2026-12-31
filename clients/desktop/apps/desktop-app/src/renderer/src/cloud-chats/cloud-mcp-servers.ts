@@ -7,6 +7,7 @@ import {
 } from '@canopy/protocol/remote-control/shell';
 import type { McpServersSectionItem } from '@canopy/ui-app';
 
+/** A cloud chat's MCP server row, with the catalog ids its link opens. */
 export interface CloudMcpServerItem extends McpServersSectionItem {
   readonly serverId: string;
   readonly configId: string;
@@ -60,12 +61,21 @@ function status(
   }
 }
 
+/**
+ * The MCP servers a cloud chat uses, as the Activity rail shows them: the
+ * servers it selects, available or not, and those its selected plugins bring
+ * ({@link resolveSelectedMcpServers}, the rule every surface reads), from the
+ * chat's web core catalog. Only the catalog's own state is shown; nothing on
+ * this computer is asked about a cloud server.
+ */
 export function cloudChatMcpServerItems(
   catalog: RemoteControlPluginCatalog | null,
   selections: RemoteControlChatTabPluginSelections,
   unavailable: readonly RemoteControlPluginCatalogMcpServer[] = [],
 ): CloudMcpServerItem[] {
   if (catalog === null) return [];
+  // The picker offers only servers the web core runs now; the rail shows
+  // every selected one, with its state.
   const plugins: RemoteControlPluginCatalog = {
     ...catalog,
     mcpServers: [...catalog.mcpServers, ...unavailable],

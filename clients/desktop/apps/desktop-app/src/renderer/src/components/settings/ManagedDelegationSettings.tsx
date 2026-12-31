@@ -56,18 +56,21 @@ const DEPTH_OPTIONS: readonly SettingsSelectOption[] = Array.from(
 );
 
 interface ManagedDelegationSettingsProps {
-  available: boolean;
   initialMode: ManagedDelegationMode;
   initialRevocationIncomplete?: boolean;
   initialMaxConcurrent?: number;
   initialMaxDepth?: number;
   initialLifetimeLimit?: number;
   initialModelPolicy?: ManagedDelegationModelPolicy;
+  /**
+   * Counts the page's reads of the values above. A new read replaces what the
+   * section holds, as mounting it again did.
+   */
   initialRead?: number;
 }
 
+/** Host-neutral policy choices; model/runtime discovery belongs to the parent tool. */
 export function ManagedDelegationSettings({
-  available,
   initialMode,
   initialMaxConcurrent,
   initialMaxDepth,
@@ -132,6 +135,9 @@ export function ManagedDelegationSettings({
   const [revocationIncomplete, setRevocationIncomplete] = useState(
     initialRevocationIncomplete,
   );
+  // Settings keeps this page while another is shown, and the page reads the
+  // preferences again when it comes back: nothing here heard a broadcast
+  // meanwhile, so that read replaces the values held here.
   const [adoptedRead, setAdoptedRead] = useState(initialRead);
   if (adoptedRead !== initialRead) {
     setAdoptedRead(initialRead);
@@ -164,6 +170,8 @@ export function ManagedDelegationSettings({
     const unsubscribePreferencesSync =
       typeof window.api.onPreferencesSynced === 'function'
         ? window.api.onPreferencesSynced((preferences) => {
+            // The model policy is saved whole, built on the one held here,
+            // so stand-ins never replace it.
             if (!holdsStoredPreferences(preferences)) return;
             if (preferences.managedDelegationLifetimeLimit !== undefined)
               setLifetimeLimit(
@@ -207,19 +215,14 @@ export function ManagedDelegationSettings({
     };
   }, []);
 
-  useCurrentUiStateReporter(
-    'settings.managedDelegation',
-    available
-      ? {
-          loaded: true,
-          mode,
-          maxDepth,
-          lifetimeLimit,
-          revocationIncomplete,
-          allowedModels: modelPolicy?.mode ?? 'all',
-        }
-      : null,
-  );
+  useCurrentUiStateReporter('settings.managedDelegation', {
+    loaded: true,
+    mode,
+    maxDepth,
+    lifetimeLimit,
+    revocationIncomplete,
+    allowedModels: modelPolicy?.mode ?? 'all',
+  });
 
   async function save(
     patch: Partial<
@@ -237,6 +240,7 @@ export function ManagedDelegationSettings({
     setError(null);
     try {
       const saved = await window.api.savePreferences(patch);
+      // A reply that holds stand-ins confirms nothing was stored.
       if (!holdsStoredPreferences(saved)) {
         setError({ error: SAVE_ERROR_MESSAGE });
         return;
@@ -277,11 +281,7 @@ export function ManagedDelegationSettings({
       setSaving(false);
     }
   }
-  const delegating = available && mode !== 'off';
-  const savedModeLabel =
-    mode === 'off'
-      ? undefined
-      : MODE_OPTIONS.find((option) => option.value === mode)?.label;
+  const delegating = mode !== 'off';
   return (
     <SettingsSection
       title="Helper agents"
@@ -299,7 +299,7 @@ export function ManagedDelegationSettings({
         errorSource="settings-managed-delegation-revocation-incomplete"
         className=""
         error={
-          available && error === null && revocationIncomplete
+          error === null && revocationIncomplete
             ? "Helper agents are off, but some couldn't be stopped."
             : null
         }
@@ -314,13 +314,7 @@ export function ManagedDelegationSettings({
           label="Use helper agents"
           htmlFor="managed-delegation-mode"
           description={
-            !available ? (
-              <span data-testid="settings-managed-delegation-unavailable">
-                Helper agents aren&apos;t available right now.
-                {savedModeLabel !== undefined &&
-                  ` Your choice, "${savedModeLabel}", is saved and applies again when they're back.`}
-              </span>
-            ) : supported ? (
+            supported ? (
               <>
                 Lets the agent hand parts of a task to helper agents that work
                 alongside it. Applies to new turns in Code worktree chats.
@@ -343,9 +337,8 @@ export function ManagedDelegationSettings({
               id="managed-delegation-mode"
               data-testid="settings-managed-delegation-mode"
               options={MODE_OPTIONS}
-              value={available ? mode : null}
-              {...(available ? {} : { placeholder: 'Unavailable' })}
-              disabled={!available || !supported || saving}
+              value={mode}
+              disabled={!supported || saving}
               onValueChange={(next) => {
                 void save({
                   managedDelegationMode: normalizeManagedDelegationMode(next),
@@ -354,6 +347,8 @@ export function ManagedDelegationSettings({
             />
           }
         />
+        {/* The limits matter only while tasks can be delegated, so they show
+            as their own rows under the mode once it is on. */}
         {delegating && (
           <ManagedDelegationModelPolicyRow
             policy={modelPolicy}
@@ -413,6 +408,8 @@ export function ManagedDelegationSettings({
             }
           />
         )}
+        {/* A build that allows one lifetime limit has nothing to choose, so
+            the row shows only when there is a choice. */}
         {delegating && lifetimeLimitChoices.length > 1 && (
           <SettingsRow
             label="Lifetime limit"

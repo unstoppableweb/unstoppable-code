@@ -9,7 +9,9 @@ import { BOT_PUBLISH_CHANGES_COPY as COPY } from '../bots-copy';
 import { botPublishChanges, botPublishHasChanges } from './bot-publish-changes';
 
 export interface BotPublishChangesProps {
+  /** The cloud copy people have; absent when it couldn't be read. */
   readonly published: SharedBotDocument | undefined;
+  /** The copy Publish update sends: the preview the dialog shows. */
   readonly current: SharedBotDocument;
 }
 
@@ -32,6 +34,11 @@ function Row({
   );
 }
 
+/**
+ * What Publish update changes for people who added a shared Bot
+ * (CAN-10655): one line per changed part, with the instructions' line
+ * counts and their diff on request.
+ */
 export function BotPublishChanges({
   published,
   current,
@@ -164,6 +171,7 @@ export function BotPublishChanges({
         )}
       </ul>
       {instructions !== null && showDiff && (
+        // Bot content: UnifiedDiffView keeps it out of session replay.
         <div
           className="flex max-h-64 min-h-0 flex-col"
           data-testid="bot-publish-instructions-diff"

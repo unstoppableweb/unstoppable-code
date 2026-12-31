@@ -1,3 +1,30 @@
+/**
+ * A shared chat automation document as the workflow document a desktop would
+ * share for it once converted (CAN-6455). The one-off conversion of server
+ * share records and curated entries runs this over each stored document.
+ *
+ * It takes the path a recipient's copy takes, so a converted record matches
+ * what an installed and converted copy would re-share:
+ *
+ * 1. the install mapping turns the document into a local chat automation,
+ *    with placeholder project bindings, as `buildInstallAutomationRequest`
+ *    does for a recipient;
+ * 2. the chat automation converter turns that into its workflow, its shared
+ *    plugins becoming the workflow's `chat_plugins` defaults;
+ * 3. the share builder turns the workflow automation into its document, the
+ *    workflow inline and its input values stripped, so no placeholder leaves.
+ *
+ * A document whose meaning the workflow form can't carry exactly is refused
+ * and left as it is: one installed with a capability package or with packaged
+ * prompt dependencies (installs of those stay chat actions too), one with
+ * repository file references or a branch suggestion, which only the install
+ * dialog binds, and one the chat converter refuses.
+ *
+ * Given the package's manifest (`packageManifest`), a document with a
+ * capability package converts too: its package is rebound to the workflow's
+ * send step and keyed to the workflow, and the converted document points at
+ * the rebound package. Storing that package is the caller's job.
+ */
 import {
   sharedChatDocumentRefusal,
   validateSharedAutomationDocument,
@@ -32,30 +59,57 @@ import {
   type ChatPluginSelection,
 } from './chat-automation-conversion';
 
+/** Why a shared chat automation stays as it is. */
 export type SharedChatAutomationRefusal =
+  /** Not a valid shared automation document. */
   | 'invalid_document'
+  /**
+   * Its meaning can't travel in the workflow form, by the protocol's rule:
+   * a capability package, packaged prompt dependencies, a file reference, a
+   * branch suggestion or another run restriction than its action implies.
+   */
   | SharedChatDocumentRefusal
+  /** The manifest given for its package isn't the one it names. */
   | 'package_mismatch'
+  /** Its package can't be rebound to the workflow. */
   | 'package_rebind'
+  /** The install mapping refused the document. */
   | 'install_mapping'
+  /** The share builder refused the converted workflow automation. */
   | 'share_document'
   | Exclude<ChatAutomationConversionRefusal, 'not_a_chat_action'>;
 
 export type SharedChatAutomationConversion =
+  /** Not a chat automation; nothing to convert. */
   | { status: 'not_chat' }
   | {
       status: 'refused';
       reason: SharedChatAutomationRefusal;
+      /** Validator or mapping text, when there is any. */
       detail?: string;
     }
   | {
       status: 'converted';
       document: SharedAutomationDocument;
+      /**
+       * The rebound package the converted document names, when the document
+       * had a capability package. The caller stores it before the document.
+       */
       packageManifest?: PipelinePackageManifestV1;
     };
 
 export interface ConvertSharedChatAutomationOptions {
+  /**
+   * The manifest of the document's capability package. Without it a packaged
+   * document is refused (`capability_package`).
+   */
   packageManifest?: unknown;
+  /**
+   * Converts a worktree prompt as one that sends into an existing worktree,
+   * as a shared container's fork runs it (CAN-6455): the workflow takes a
+   * `task_id` input, which the fork binds to its own worktree. Other actions
+   * convert as they would without it.
+   */
   existingTask?: boolean;
 }
 
@@ -64,10 +118,15 @@ type SharedChatAction = Exclude<
   { type: 'worktree_pipeline' }
 >;
 
+/** Stands in for the project a recipient would choose; never shared. */
 const PLACEHOLDER_PROJECT_ID = 'shared-chat-automation-conversion-project';
+/** Stands in for the worktree a fork binds; never shared. */
 const PLACEHOLDER_TASK_ID = 'shared-chat-automation-conversion-task';
+/** Stands in for the source of a shared plugin; never shared. */
 const PLACEHOLDER_PLUGIN_SOURCE = 'shared-chat-automation-plugin';
+/** Stands in for a declined run condition, which keeps `hasRunCondition`. */
 const DECLINED_RUN_CONDITION = 'true';
+/** A fixed time, so a conversion depends on the document alone. */
 const CONVERTED_AT = '1970-01-01T00:00:00.000Z';
 
 function isChatAction(
@@ -87,6 +146,11 @@ function refuse(
   };
 }
 
+/**
+ * The shared plugins as local selections that stand for them, and the
+ * portability that turns each back into its ref: every shared plugin travels,
+ * so each one is a `chat_plugins` default.
+ */
 function sharedPluginSelections(plugins: readonly ShareablePluginRef[]): {
   selections?: ChatTabPluginSelections;
   portable: (
@@ -162,6 +226,9 @@ function scheduledActivity(
   };
 }
 
+/**
+ * The manifest given for `required`, once it is the one `required` names.
+ */
 async function namedManifest(
   required: PipelinePackageRef,
   manifest: unknown,
@@ -172,6 +239,10 @@ async function namedManifest(
     : null;
 }
 
+/**
+ * A stored document as the workflow document its converted copy shares, or
+ * why it stays as it is. Never throws for a document's content.
+ */
 export async function convertSharedChatAutomation(
   stored: unknown,
   options: ConvertSharedChatAutomationOptions = {},
@@ -199,6 +270,7 @@ export async function convertSharedChatAutomation(
     sourcePackage = named;
   }
 
+  // 1. The local chat automation a recipient's install would create.
   const plugins = sharedPluginSelections(action.plugins);
   const installed = buildInstallAutomationRequest(
     {
@@ -235,6 +307,10 @@ export async function convertSharedChatAutomation(
         )
       : refuse(convertible.reason);
 
+  // 2. Its workflow, as the chat automation converter writes it.
+  // CAN-5782: Manual alone, which curated records still require
+  // (curated publication of Workflow is deferred). An installed copy stays
+  // Manual-only until a person turns Workflow on.
   const converted = chatAutomationToPipeline(chat, {
     portable: plugins.portable,
     triggers: ['dispatch'],
@@ -244,6 +320,7 @@ export async function convertSharedChatAutomation(
   if (pipelineContentHash === null)
     return refuse('share_document', 'The workflow could not be hashed.');
 
+  // 3. Its package, bound to the workflow's send step and keyed to it.
   let rebound:
     | { manifest: PipelinePackageManifestV1; packageRef: PipelinePackageRef }
     | undefined;
@@ -262,6 +339,7 @@ export async function convertSharedChatAutomation(
     rebound = { manifest: result.manifest, packageRef: result.packageRef };
   }
 
+  // 4. The document the converted copy shares.
   const shared = buildSharedAutomationDocument(
     scheduledActivity(document, {
       type: 'worktree_pipeline',
@@ -290,6 +368,12 @@ export async function convertSharedChatAutomation(
   };
 }
 
+/**
+ * The workflow form a desktop shares in place of a chat document it built
+ * (CAN-6455), or `null` when the shared converter refuses the document: the
+ * chat form is shared then, as before. A document with a capability package
+ * is refused here, as its package binds the chat action.
+ */
 export async function sharedWorkflowForm(
   document: SharedAutomationDocument,
 ): Promise<SharedAutomationDocument | null> {

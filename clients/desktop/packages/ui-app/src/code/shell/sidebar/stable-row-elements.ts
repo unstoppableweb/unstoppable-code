@@ -1,20 +1,35 @@
 import {
   cloneElement,
-  createContext,
   isValidElement,
   type ReactElement,
   type ReactNode,
 } from 'react';
 
+/**
+ * Reuses a sidebar row's element while nothing it shows or does has changed
+ * (CAN-8047), so React skips rendering it when the list around it renders
+ * again. A paired computer's rows are unchanged by almost everything that
+ * re-renders the sidebar here (this computer's own chats streaming, its own
+ * snapshot refreshes), and rendering every one of them again froze the
+ * window for 100 to 200 ms with a few hundred rows.
+ *
+ * The row's whole element tree is its key: every value in it is compared
+ * except functions, so its data, selection, slots and nested elements all
+ * count. Functions are replaced by stable stand-ins that call the newest
+ * render's function at the same place in the tree, so a reused row's
+ * handlers, refs and render props always reach the current ones. The row's
+ * own subscriptions (its live status) still re-render it by themselves.
+ *
+ * Plain objects and arrays are compared by their contents; any other object
+ * (a class instance, a DOM node, a ref object) by identity. A function prop
+ * must be called, not rendered as a component class.
+ */
 export interface StableRowElements {
+  /** `element`, or the row's previous element when nothing in it changed. */
   stabilize(key: string, element: ReactNode): ReactNode;
+  /** Forgets every row not stabilized since the previous sweep. */
   sweep(): void;
-  afterRender(listener: () => void): () => void;
 }
-
-export const StableRowElementsContext = createContext<StableRowElements | null>(
-  null,
-);
 
 type Callable = (...args: unknown[]) => unknown;
 
@@ -29,12 +44,20 @@ interface RowEntry {
 interface Stabilized {
   readonly value: unknown;
   readonly signature: unknown;
+  /** Whether `value` differs from the input (it holds a stand-in). */
   readonly replaced: boolean;
 }
 
 const FUNCTION_SIGNATURE = Symbol('function');
 
+/**
+ * Signatures of plain data (records and arrays without functions), by
+ * identity. Every paired row carries the same workspace object, so its
+ * signature is built once, not once per row. The sidebar's snapshot data is
+ * never changed in place, so an object's signature never goes stale.
+ */
 const dataSignatures = new WeakMap<object, Stabilized>();
+/** Comparisons already made between two signature objects. */
 const comparedSignatures = new WeakMap<object, WeakMap<object, boolean>>();
 
 function isPlainRecord(value: object): value is Record<string, unknown> {
@@ -42,6 +65,7 @@ function isPlainRecord(value: object): value is Record<string, unknown> {
   return prototype === Object.prototype || prototype === null;
 }
 
+/** `{ current }` is a ref: React writes to it, so its identity is what counts. */
 function isRefObject(value: Record<string, unknown>): boolean {
   const keys = Object.keys(value);
   return keys.length === 1 && keys[0] === 'current';
@@ -123,10 +147,17 @@ function stabilizeValue(
   } else {
     return { value, signature: value, replaced: false };
   }
+  // A function anywhere inside has a stand-in of this row's own, at this
+  // path, so only plain data is shared.
   if (!result.replaced) dataSignatures.set(value, result);
   return result;
 }
 
+/**
+ * `element` with `props`. Several children pass as separate arguments, as
+ * JSX passed them, so React keeps treating them as static children rather
+ * than a list that needs keys.
+ */
 function cloneWithProps(
   element: ReactElement<Record<string, unknown>>,
   props: Record<string, unknown>,
@@ -137,6 +168,7 @@ function cloneWithProps(
     : cloneElement(element, props);
 }
 
+/** An element's children list: React nodes, as JSX passed them. */
 function isNodeList(value: unknown): value is ReactNode[] {
   return Array.isArray(value);
 }
@@ -185,7 +217,6 @@ function sameObjectSignature(a: object, b: object): boolean {
 
 export function createStableRowElements(): StableRowElements {
   const entries = new Map<string, RowEntry>();
-  const listeners = new Set<() => void>();
   return {
     stabilize(key, element): ReactNode {
       let entry = entries.get(key);
@@ -200,6 +231,7 @@ export function createStableRowElements(): StableRowElements {
         entries.set(key, entry);
       }
       entry.touched = true;
+      // Always walked, so every stand-in reaches this render's function.
       const next = stabilizeValue(element, 'row', entry);
       if (
         entry.element !== undefined &&
@@ -215,13 +247,6 @@ export function createStableRowElements(): StableRowElements {
         if (entry.touched) entry.touched = false;
         else entries.delete(key);
       }
-      for (const listener of listeners) listener();
-    },
-    afterRender(listener): () => void {
-      listeners.add(listener);
-      return (): void => {
-        listeners.delete(listener);
-      };
     },
   };
 }

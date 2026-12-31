@@ -34,9 +34,16 @@ import { detectChatStoreSurface } from '@/stores/chat/surface';
 import { useChatStore } from '@/stores/chatStore';
 
 export interface TurnFileChipProps {
+  /** Transcript path; the host resolves and authorizes it when opening. */
   path: string;
+  /**
+   * Normalized absolute path of the file, used to reveal it in the platform
+   * file manager.
+   */
   absolutePath?: string;
+  /** Explicit workspace selected by an App Advisor ShowFiles call. */
   target?: ShowFilesWorkspaceTarget;
+  /** Edit of an existing file; omitted for saved files. */
   change?: 'updated';
   presentation?: 'row' | 'summary';
   projectId: string;
@@ -45,9 +52,15 @@ export interface TurnFileChipProps {
 }
 
 const OPEN_FAILED = 'Unable to open this file. Try again.';
+/** How far outside the viewport a chip starts reading its share state. */
 const SHARE_STATE_LOAD_MARGIN = '1200px';
 const UNNAMED_LOCATION = 'project folder';
 
+/**
+ * Compact chip for a file the turn created, updated or presented. Sits beside the
+ * changed-file cards in the turn summary and opens the file in the existing
+ * viewer beside the chat; an App Advisor chip opens it in the main window.
+ */
 export const TurnFileControl = memo(function TurnFileControl({
   path,
   absolutePath,
@@ -67,6 +80,8 @@ export const TurnFileControl = memo(function TurnFileControl({
   useEffect(() => (): void => focusCleanup.current?.(), []);
   const filename = path.split(/[\\/]/).pop() ?? path;
   const chatReadOnly = useWorkspaceIsReadOnly();
+  // Each chip names its own owning project, so a chip that targets another
+  // workspace never borrows the current chat's project name.
   const ownerProjectId = explicitTarget?.projectId ?? projectId;
   const ownerProjectName = useProjectsStore(
     (state) =>
@@ -75,6 +90,11 @@ export const TurnFileControl = memo(function TurnFileControl({
   const location = `${change === 'updated' ? 'Updated' : 'Saved'} in ${
     ownerProjectName ?? UNNAMED_LOCATION
   }`;
+  // The file's Share button, with who can open its artifact (CAN-8230,
+  // CAN-8222), only where this window can share. Only a card that is about
+  // this one file shows it: a card with several files shows no share state
+  // and looks nothing up (CAN-8327). Read only near the viewport, like a
+  // visual card (CAN-8241); a chip that mounts again shows what it last knew.
   const shareControl = useSharedArtifactShareControl(
     useArtifactShareHostAvailable(),
   );
@@ -83,6 +103,7 @@ export const TurnFileControl = memo(function TurnFileControl({
     presentation === 'summary' &&
     !chatReadOnly;
   const [chip, setChip] = useState<HTMLDivElement | null>(null);
+  // Nothing is observed where the chip can't show a share state.
   const near = useNearViewport(
     shareable ? chip : null,
     SHARE_STATE_LOAD_MARGIN,
@@ -96,7 +117,12 @@ export const TurnFileControl = memo(function TurnFileControl({
     near,
   );
   const shareSource = resolvedShareSource.source;
+  // A state is only ever read for a resolved source, so a chip with a state
+  // always has a source to share.
   const shareState = useSharedArtifactSourceShareState(shareSource, near);
+  // Until then a file that may be shared keeps the Share button's space, so
+  // its state arriving mid-scroll doesn't move the chip (CAN-8327). Only a
+  // file outside the worktree's roots gives it back, once.
   const shareReserved =
     shareable &&
     absolutePath !== undefined &&
@@ -170,6 +196,8 @@ export const TurnFileControl = memo(function TurnFileControl({
             ) ?? false
           );
         };
+        // The panel disappears optimistically before its tab close commits.
+        // Opening that same tab during the gap would reuse a closing identity.
         if (isClosing())
           await new Promise<void>((resolve) => {
             const unsubscribe = useChatStore.subscribe(() => {
@@ -191,6 +219,8 @@ export const TurnFileControl = memo(function TurnFileControl({
           })
         : await showFilesInRenderer(
             {
+              // A tile click is the user's own open: never backgrounded or
+              // deferred by an agent presentation policy (CAN-4663).
               intent: 'user',
               target,
               origin: chatOrigin,
@@ -207,6 +237,8 @@ export const TurnFileControl = memo(function TurnFileControl({
         setError(opened?.error ?? OPEN_FAILED);
       }
       if (opensInMainWindow) return;
+      // The file viewer owns closing. Restore the initiating chip's focus
+      // when its tab is removed, without scrolling the transcript.
       focusCleanup.current?.();
       const restoreFocus = (): void => {
         focusCleanup.current?.();

@@ -26,6 +26,13 @@ export {
   type AgentReviewPublishRequest,
 } from './actions';
 
+/**
+ * The backend `pull_request.review.publish` runs on: the
+ * `core.pullRequest.review.publish` operation, as the calling chat's
+ * signed-in person and for the chat's owner, which the host supplies from
+ * the trusted call. Every publication outcome is a result, never a throw;
+ * only a host that can't act at all throws an `AgentPortError`.
+ */
 export interface AgentPullRequestReviewPort<H> {
   publish(
     request: AgentReviewPublishRequest,
@@ -34,6 +41,12 @@ export interface AgentPullRequestReviewPort<H> {
   ): Promise<ReviewPublishResult>;
 }
 
+/**
+ * `pull_request.review.publish`: a code review posted as the GitHub App,
+ * approving when the owner's code review approval policy allows it. The
+ * server keys each publication by this tool call's key, so a retried call
+ * answers the first call's result without posting again; no receipt store.
+ */
 export function createPullRequestReviewActionFamily<H>(options: {
   port: AgentPullRequestReviewPort<H>;
 }): AgentActionFamily<H> {
@@ -59,6 +72,13 @@ export function createPullRequestReviewActionFamily<H>(options: {
   });
 }
 
+/**
+ * The tool call's replay key plus the review's fingerprint. The server keys a
+ * publication by it and answers a repeat with the stored result, so a
+ * tool-use id that repeats across connections must never make a different
+ * review replay an earlier one instead of posting. Without a tool-use id the
+ * replay key already ends in the same fingerprint; the repeat is harmless.
+ */
 function publicationKey<H>(
   action: Parameters<typeof reviewPublishRequestOf>[0],
   call: AgentActionCall<H>,

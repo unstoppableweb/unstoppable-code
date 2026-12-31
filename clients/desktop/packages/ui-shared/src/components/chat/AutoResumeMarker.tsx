@@ -1,11 +1,4 @@
-import {
-  createContext,
-  memo,
-  useContext,
-  type JSX,
-  type MouseEvent,
-  type ReactNode,
-} from 'react';
+import { memo, type JSX, type MouseEvent } from 'react';
 import {
   readAutoResumeMetadata,
   type AutoResumeMetadata,
@@ -15,24 +8,8 @@ import { ChatCopyAction } from './ChatCopyAction';
 import { getWindow } from '../../lib/window-registry';
 import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
-const NO_AUTOMATIC_RESUMES: ReadonlySet<string> = new Set();
-const AutomaticResumesContext =
-  createContext<ReadonlySet<string>>(NO_AUTOMATIC_RESUMES);
-
-export function AutomaticResumesProvider({
-  ids,
-  children,
-}: {
-  readonly ids: ReadonlySet<string>;
-  readonly children: ReactNode;
-}): JSX.Element {
-  return (
-    <AutomaticResumesContext.Provider value={ids}>
-      {children}
-    </AutomaticResumesContext.Provider>
-  );
-}
-
+// Cached at module load: transcript rows render often. The marker always
+// shows its date so the label never depends on when it is rendered.
 const markerTimeFormatter = new Intl.DateTimeFormat(undefined, {
   month: 'short',
   day: 'numeric',
@@ -48,12 +25,17 @@ const markerFullFormatter = new Intl.DateTimeFormat(undefined, {
   minute: '2-digit',
 });
 
+/** A resume's persisted time, independent of the current clock. */
 export function formatAutoResumeTime(timestamp: number): string {
   return Number.isFinite(timestamp) && timestamp >= 0
     ? markerTimeFormatter.format(timestamp)
     : '';
 }
 
+/**
+ * The marker's headline for a resume's recorded reason. Says "closed" only
+ * for a known app shutdown and never claims a usage limit reset.
+ */
 export function autoResumeHeadline(
   autoResume: AutoResumeMetadata | undefined,
   time: string,
@@ -84,24 +66,26 @@ export function autoResumeHeadline(
   }
 }
 
+/**
+ * The attribution under a known resume: the generated nudge's own text, or
+ * that the person's last message was re-sent (its body stays below).
+ */
 export function autoResumeAttribution(
   autoResume: AutoResumeMetadata | undefined,
   text: string,
-  resumesAutomaticMessage = false,
 ): string | null {
   if (!autoResume) return null;
   if (autoResume.resendsUserMessage) {
-    return resumesAutomaticMessage
-      ? 'Sent automatically · re-sent an automatic message'
-      : 'Sent automatically · re-sent your last message';
-  }
-  if (resumesAutomaticMessage) {
-    return 'Sent automatically · continued an automatic message';
+    return 'Sent automatically · re-sent your last message';
   }
   const nudge = text.trim();
   return nudge ? `Sent automatically: ${nudge}` : 'Sent automatically';
 }
 
+/**
+ * Read trusted resume provenance from a message's direct field or, on older
+ * relays, its cached `prompt_source` part. Never inferred from prompt text.
+ */
 export function readMessageAutoResume(message: {
   readonly autoResume?: unknown;
   readonly parts?: unknown;
@@ -129,19 +113,33 @@ export function readMessageAutoResume(message: {
 }
 
 export interface AutoResumeMarkerProps {
-  readonly messageId?: string;
+  /**
+   * Trusted provenance. Absent for a message known to be application-sent
+   * whose resume details are missing or unrecognized: the marker then says
+   * only "Sent automatically" and the host keeps the message body.
+   */
   readonly autoResume?: AutoResumeMetadata;
+  /** The resume message's persisted time (epoch ms), never render time. */
   readonly timestamp: number;
+  /** The message's text; a generated nudge shows it in the attribution. */
   readonly text: string;
+  /** Overrides the host's `ChatAppNameProvider` value. */
   readonly appName?: string;
+  /** Provider display name for a usage-limit resume, when known. */
   readonly providerName?: string;
   readonly outputless?: boolean;
+  /** Generated nudges retain the prompt row's copy action without a bubble. */
   readonly copyText?: string;
   readonly onJumpToMessage?: (element: HTMLElement) => void;
 }
 
+/**
+ * A system divider in place of a human bubble for a prompt the app sent to
+ * resume an interrupted turn: "Canopy closed · resumed Oct 25, 9:41 PM",
+ * then "Sent automatically: Continue". A re-sent prompt keeps its body
+ * below, rendered by the host with non-human attribution.
+ */
 export const AutoResumeMarker = memo(function AutoResumeMarker({
-  messageId,
   autoResume,
   timestamp,
   text,
@@ -152,7 +150,6 @@ export const AutoResumeMarker = memo(function AutoResumeMarker({
   onJumpToMessage,
 }: AutoResumeMarkerProps): JSX.Element {
   const contextAppName = useChatAppName();
-  const automaticResumes = useContext(AutomaticResumesContext);
   const time = formatAutoResumeTime(timestamp);
   const tried =
     outputless &&
@@ -171,11 +168,7 @@ export const AutoResumeMarker = memo(function AutoResumeMarker({
       );
   const attribution = tried
     ? 'Sent automatically · no response'
-    : autoResumeAttribution(
-        autoResume,
-        text,
-        messageId !== undefined && automaticResumes.has(messageId),
-      );
+    : autoResumeAttribution(autoResume, text);
   const handleJump = (event: MouseEvent<HTMLDivElement>): void => {
     if (!onJumpToMessage) return;
     const target = event.target;

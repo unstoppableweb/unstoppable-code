@@ -17,9 +17,7 @@ import { LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN } from '@canopy/protocol/remote-co
 import type { W5CommitLogFileStore } from '@canopy/core-runtime/node/w5/commit-log-file-store';
 import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
 import { currentW5CommitScope } from '@canopy/core-runtime/node/w5/commit-scope';
-import { anotherRowUsesCheckout } from '@canopy/core-runtime/node/w5/worktree-discard-journal';
 import {
-  captureWorktreeKeys,
   worktreeCheckoutNameOfRow,
   worktreeStorageKeyOfRow,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
@@ -68,15 +66,20 @@ interface DeleteCheckout {
 export interface WorktreeDeletePlan {
   workspaceId: string;
   worktreeId: string;
+  /** The target row's storage key, read while the row exists. */
   storageKey: string;
   createdAt: string;
   description: string;
   checkouts: DeleteCheckout[];
   root: string;
-  rootShared: boolean;
   multiRepo: boolean;
 }
 
+/**
+ * The expected checkouts that `recorded` names, or `undefined` when it names
+ * any other or repeats one. An `exact` scope, and the root checkout always,
+ * must be named in full.
+ */
 function selectRecordedCheckouts(
   expected: readonly DeleteCheckout[],
   recorded: readonly DeleteCheckout[],
@@ -139,6 +142,7 @@ function validateLifecycle(row: Record<string, unknown>): void {
     throw deleteRefusal('Worktree creation needs recovery.');
 }
 
+/** Uses entry images when a decision has fenced these files, not a second observation. */
 async function readRecord(
   store: W5CommitLogFileStore,
   path: string,
@@ -154,6 +158,7 @@ async function readRecord(
   return read;
 }
 
+/** No convenience projections: unknown list/row fields survive final removal. */
 export async function readWorktreeDeletePlan(
   store: W5CommitLogFileStore,
   workspaceId: string,
@@ -221,6 +226,7 @@ export async function readWorktreeDeletePlan(
       targets.some(
         (entry) =>
           resolve(entry.repositoryPath) === resolve(repositoryPath) &&
+          // Members may share a repository (and its one checkout); nothing else may.
           !(entry.member && member),
       )
     )
@@ -228,8 +234,12 @@ export async function readWorktreeDeletePlan(
     targets.push({ repositoryPath, member });
     return repositoryPath;
   };
+  // Layouts that a row's recorded checkouts may match as a whole. They differ
+  // only when members share a repository: one checkout per repository
+  // (grouped), or one per member (legacy, written before grouping).
   let layouts: DeleteCheckout[][];
   let sweep: DeleteCheckout[];
+  // Tried last: a reorder moves a group's owner, not its checkout.
   let reordered: DeleteCheckout[] | undefined;
   const formerOwnerPeers = new Map<string, string[]>();
   if (workspace.type === 'single-repo') {
@@ -308,6 +318,7 @@ export async function readWorktreeDeletePlan(
           ? undefined
           : members.find((member) => member.id === dirName);
       if (!formerOwner) return checkout(group.repoPath, group.dirName);
+      // Create recorded the then-owner's own spelling of the repository path.
       const entry = checkout(formerOwner.repoPath, dirName);
       formerOwnerPeers.set(
         entry.checkoutPath,
@@ -344,6 +355,8 @@ export async function readWorktreeDeletePlan(
         checkoutPath: entry.checkoutPath,
       };
     });
+    // Only source-backed creation can filter repos through mutable canopy.json.
+    // Pin that subset to creation; other scopes must remain exact.
     const exact =
       workspace.type === 'single-repo' ||
       config.sourceRepoPath === undefined ||
@@ -355,6 +368,8 @@ export async function readWorktreeDeletePlan(
       .find((selection) => selection !== undefined);
     if (!selected && reordered) {
       selected = select(reordered);
+      // Settings and record can't tell a reorder from a record naming the
+      // wrong member; the folders can. Once deleted, neither folder is present.
       for (const { checkoutPath } of selected ?? []) {
         const peers = formerOwnerPeers.get(checkoutPath);
         if (!peers || (await presentUnaliased(checkoutPath))) continue;
@@ -377,10 +392,6 @@ export async function readWorktreeDeletePlan(
     storageKey: worktreeStorageKeyOfRow(target),
     createdAt: target.createdAt,
     root,
-    rootShared: anotherRowUsesCheckout(
-      captureWorktreeKeys(workspaceId, target),
-      list.worktrees,
-    ),
     checkouts,
     multiRepo: workspace.type === 'multi-repo',
     description: JSON.stringify([
@@ -423,6 +434,7 @@ function absent(error: unknown): boolean {
   );
 }
 
+/** Root aliases are canonicalized at admission; owned components below it must not be links. */
 export async function assertDeleteTargetUnaliased(path: string): Promise<void> {
   const root = resolve(getCanopyDataDir());
   const target = resolve(path);
@@ -457,15 +469,6 @@ async function presentUnaliased(path: string): Promise<boolean> {
       return false;
     },
   );
-}
-
-export async function assertDeleteRootNotShared(
-  plan: WorktreeDeletePlan,
-): Promise<void> {
-  if (plan.rootShared && (await presentUnaliased(plan.root)))
-    throw deleteRefusal(
-      "Couldn't delete this worktree because another worktree in this project uses the same folder. No files were removed.",
-    );
 }
 
 function lifecycleRefusal(
@@ -519,6 +522,7 @@ function lifecycleRefusal(
   );
 }
 
+/** Read only. Even an unreadable foreign journal refuses before workspace filtering. */
 export async function assertDeleteLifecycleClear(
   plan: WorktreeDeletePlan,
 ): Promise<void> {
@@ -547,6 +551,7 @@ export async function assertDeleteLifecycleClear(
       record.workspaceId === plan.workspaceId &&
       (record.worktreeId === undefined ||
         record.worktreeId === plan.worktreeId ||
+        // A journal written before the UUID switch names a legacy row by its old ID.
         record.worktreeId === plan.storageKey) &&
       (record.state !== 'completed' || record.cleanupRequired)
     )

@@ -16,6 +16,7 @@ import {
 } from '../w5/host-path-fingerprint';
 import type { WorkspaceRepositoryAddRequest } from '../w5/workspace-metadata/repositories';
 
+/** Produced by the operation owner from the complete old/new typed request. */
 export interface RelocatedReceipt {
   readonly objectId: string;
   readonly originalPath: string;
@@ -28,6 +29,11 @@ export interface RelocatedReceipt {
 const identity = (key: W5ReceiptKey): string =>
   JSON.stringify([key.caller, key.operation, key.idempotencyKey]);
 
+/**
+ * Lookup-only adapter. New keys and reservations always use their real request;
+ * an old projection can return evidence, never permission to repeat an effect.
+ * The owner authorizes exact object/key/parameter pairs from its frozen inventory.
+ */
 export function createRelocatedReceiptStore(
   store: W5ReceiptStore,
   transition: RelocationTransition,
@@ -71,6 +77,7 @@ export function createRelocatedReceiptStore(
         ...receipt,
         fingerprint: projection.originalFingerprint,
       });
+      // No old evidence means no admission, even after compaction or removal.
       if (original.status === 'none')
         throw new W5CommitRefusedError(
           'recovery-required',
@@ -81,6 +88,7 @@ export function createRelocatedReceiptStore(
   };
 }
 
+/** Repository-add owner: change exactly repoPath, leaving every other parameter significant. */
 export function relocatedRepositoryAddReceipt(
   transition: RelocationTransition,
   objectId: string,

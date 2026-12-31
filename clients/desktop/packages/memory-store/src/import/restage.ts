@@ -24,6 +24,15 @@ import {
   stageImportedMemory,
 } from './staging';
 
+/*
+ * CAN-9905: a rebuild's restage of one imported source (moved from Electron
+ * main's memory/local/import/import-runner.ts). It stages exactly as the
+ * importer would, through the same `ports`, so the process that rebuilds
+ * (Electron main, or core-daemon's M2b run through main's host callback)
+ * keeps the importer's routing without carrying the importer.
+ */
+
+/** The memory a rebuild restages into: a user or project scope, or a Bot's. */
 export type LocalMemoryRestageTarget =
   | LocalMemoryImportScope
   | { scope: 'bot'; botId: string };
@@ -36,6 +45,13 @@ const ROUTE_BY_SOURCE_TOOL: Record<
   codex: routeCodexMemoryContent,
 };
 
+/**
+ * Why an import cannot be staged again into the memory being rebuilt:
+ * `moved` when an import run would now stage it elsewhere or nowhere (its
+ * routing or its project's local memory policy changed since it was
+ * imported), `origin-unknown` when the project it came from was not
+ * recorded, so its policy cannot be checked.
+ */
 export class ImportRestageRefusedError extends Error {
   constructor(
     readonly kind: 'moved' | 'origin-unknown',
@@ -50,6 +66,12 @@ export class ImportRestageRefusedError extends Error {
   }
 }
 
+/**
+ * The options the import run that stages this source into `target` runs
+ * with, so a restage routes it exactly as that run would. Null when no run
+ * could be identified: a project's import into user memory that did not
+ * record its project.
+ */
 function restageRoutingOptions(
   target: LocalMemoryRestageTarget,
   previous: ImportStateStagedEntry,
@@ -70,11 +92,32 @@ function restageRoutingOptions(
   }
 }
 
+/**
+ * Stages one previously imported source again from its original file, the
+ * way an import run stages it: same routing and local memory policy,
+ * normalization, redaction, size and budget limits, staged name, and ledger
+ * entry shape. It stages only into `scopeDir`, the memory being rebuilt
+ * (`target`), and only when the import run for that memory would stage the
+ * source there today; otherwise it rejects with
+ * {@link ImportRestageRefusedError}, and the run for the memory it now
+ * belongs to imports it there. The caller writes the returned entry to the
+ * ledger. Rejects, staging nothing, when the original is not a readable
+ * regular file within the source size limit, or its prompt entry could never
+ * fit the consolidation input budget; it also refuses to replace a staged
+ * file that already exists under the new name.
+ */
 export interface PreparedRestagedImport {
   entry: ImportStateStagedEntry;
   stagedContent: string;
 }
 
+/**
+ * Pure read-only validation and staging preparation for a rebuild restage
+ * (CAN-9910 M2b). Reads and routes `sourcePath`, checks budgets and collision
+ * with existing staged files, and returns the ledger entry plus redacted
+ * content without writing to `<scopeDir>/imported/` so core-daemon can stage
+ * the file atomically inside its own locked rebuild transaction.
+ */
 export async function prepareRestagedImportSource(options: {
   ports: LocalMemoryImportPorts;
   scopeDir: string;

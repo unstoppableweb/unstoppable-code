@@ -1,6 +1,5 @@
 import { isCopilotModel } from '@canopy/execution-engine/lib/copilot-models';
 import { isCostWorkScope } from '@canopy/desktop-shared/lib/cost-scope';
-import { useCopilotUsageRepair } from '@/hooks/useCopilotUsageRepair';
 import { CopilotAccountUsage } from './CopilotAccountUsage';
 import { isCursorModel } from '@canopy/execution-engine/lib/cursor-models';
 import {
@@ -22,7 +21,6 @@ import {
   CODEX_LONG_CONTEXT_THRESHOLD,
   type CodexContextWindowSetting,
 } from '@canopy/execution-engine/lib/codex-context-window';
-import type { ReadCodexSpeedRouteRequest } from '@canopy/execution-engine/types/codex-speed-capabilities';
 import { useCodexContextWindowControl } from './useCodexContextWindowControl';
 import { useCostChatSummaryStore } from '@canopy/ui-app/cost';
 import { UsageCostPreviewRow } from '@canopy/ui-shared/components/cost';
@@ -51,7 +49,6 @@ import {
 } from '@/hooks/useComposerAiCreditsBalance';
 import { useWorkModelLibraryAccess } from '@/hooks/useModelLibraryAccess';
 import { chatAiCreditsScope } from '@/lib/aiCreditsScope';
-import { requestChatInterestRedeclare } from '@/lib/chat-interest/redeclare';
 import {
   getRendererModelFactsVersion,
   subscribeRendererModelFacts,
@@ -60,25 +57,69 @@ import {
 interface UsageIndicatorProps {
   usage: ChatTabUsage | undefined;
   isCodex: boolean;
+  /** Selected harness, independent of the model's shared identity. */
   isCursor?: boolean;
   executionHarness?: ModelHarness;
+  /**
+   * The tab's current model. Lets the meter size itself to the model's
+   * context window while `usage` is still undefined (a chat whose session has
+   * not produced a turn yet), instead of rendering a dead ring.
+   */
   model?: string;
+  /**
+   * The chat's execution provider, as main creates its session; defaults to
+   * the model's provider. Only Claude Code and Codex chats can run through the
+   * account proxy.
+   */
   providerType?: AgentProviderType;
+  /** Whether the tab routes through AI Credits; picks the gateway window. */
   aiCreditsRouted?: boolean;
+  /**
+   * The user picked their own subscription for this chat, which keeps the
+   * global AI Credits mode from outranking the account proxy.
+   */
   subscriptionBillingOverride?: boolean;
+  /**
+   * Whether the account proxy serves the chat's live session, as main
+   * reported it; undefined before the session exists.
+   */
   accountProxyRouted?: boolean;
+  /**
+   * The chat whose live session can report what fills its context window.
+   * Asked as the popover opens; Claude sessions answer by category.
+   */
   contextTarget?: ChatContextUsageRequest;
-  codexRouteRequest?: ReadCodexSpeedRouteRequest | null;
+  /** Lines the popover up with the composer box's right edge. */
   alignRef?: RefObject<HTMLElement | null>;
+  /**
+   * The chat whose personal AI Credits balance the meter may show, including
+   * a chat outside any project. Absent, no balance shows.
+   */
   creditTarget?: ComposerAiCreditsTarget;
+  /**
+   * Whether the selected model bills the chat's next turn to AI Credits. The
+   * balance shows only then, never for a chat billed to the user's own
+   * provider subscription.
+   */
   aiCreditsBilled?: boolean;
+  /** True while the chat's turn runs; its end re-reads a charged balance. */
   turnActive?: boolean;
+  /** The Codex chat's own context window choice; absent uses the default. */
   contextWindowSetting?: CodexContextWindowSetting;
+  /**
+   * Shows no USD: a cloud chat bills every turn to AI Credits, so its meter
+   * hides the cost as the web's cloud composer does (CAN-5028, CAN-6755).
+   */
   hideCost?: boolean;
 }
 
 const NO_CREDIT_TARGET: ComposerAiCreditsTarget = {};
 
+/**
+ * Desktop wrapper over the shared composer usage meter: resolves the model's
+ * configured context window through desktop-shared (CAN-2799) and hands the
+ * seeded usage to the shared popover.
+ */
 export function UsageIndicator({
   usage,
   isCodex,
@@ -90,7 +131,6 @@ export function UsageIndicator({
   subscriptionBillingOverride,
   accountProxyRouted,
   contextTarget,
-  codexRouteRequest,
   alignRef,
   creditTarget,
   aiCreditsBilled = false,
@@ -111,14 +151,11 @@ export function UsageIndicator({
     aiCreditsBilled: aiCreditsBilled && creditTarget !== undefined,
     turnActive,
   });
+  // The balance shows only for Personal work billed to AI Credits, so its
+  // label reads the same work owner's access, and only while it shows.
   const creditTargetProjectId = creditTarget?.projectId;
   const creditTargetWorktreeId = creditTarget?.worktreeId;
   const creditTargetChatId = creditTarget?.chatId;
-  const accountRouteUnknown = accountProxyRouted === undefined;
-  useEffect(() => {
-    if (accountRouteUnknown && creditTargetChatId !== undefined)
-      requestChatInterestRedeclare();
-  }, [accountRouteUnknown, creditTargetChatId]);
   const creditScope = useMemo(
     () =>
       chatAiCreditsScope(
@@ -146,25 +183,32 @@ export function UsageIndicator({
       (selectedModel ? getProviderForModel(selectedModel) : undefined)) ===
     'opencode';
   const cursor = !isCopilot && (isCursor ?? isCursorModel(usageModel ?? ''));
+  // Only a Claude session reports what fills its window; Codex, Cursor and
+  // Copilot report totals.
   const { breakdown: claudeBreakdown, onOpenChange: onContextOpenChange } =
     useContextBreakdown(
       isCodex || cursor || isCopilot || opencode ? undefined : contextTarget,
     );
+  // Codex reports totals; its autocompact buffer and the context window
+  // control come from the window and the model's catalog bounds.
   const codexChat = isCodex && !cursor && !isCopilot && !opencode;
   const codexContextWindow = useCodexContextWindowControl({
     chat: codexChat ? contextTarget : undefined,
-    routeRequest: codexRouteRequest,
-    revalidationKey: executionHarness,
     setting: contextWindowSetting,
     usedTokens: usage?.contextTokens ?? 0,
     reportedWindowTokens: usage?.contextWindow ?? 0,
   });
   const contextBreakdown = claudeBreakdown ?? codexContextWindow.breakdown;
+  // A reserved chat scope, such as the Pipeline Assistant's, keeps no cost
+  // and has no panel grid to show a breakdown in.
   const costTarget =
     contextTarget !== undefined &&
     isCostWorkScope(contextTarget.projectId, contextTarget.worktreeId)
       ? contextTarget
       : undefined;
+  // An account that bills every turn to AI Credits sees its cost in credits,
+  // never USD (CAN-5028): the root's DesktopCostCurrencyProvider sets the
+  // units the popover reads (CAN-6634). Only a cloud chat hides its cost.
   const costHidden = hideCost;
   const costScope: CostScopeRef = {
     kind: 'entry',
@@ -198,6 +242,8 @@ export function UsageIndicator({
       openUsagePage();
       return;
     }
+    // The link always lands somewhere: a breakdown no group took gives way
+    // to the Usage page.
     void openSessionBreakdownPanel(
       { projectId: costTarget.projectId, worktreeId: costTarget.worktreeId },
       costTarget.chatId,
@@ -207,11 +253,16 @@ export function UsageIndicator({
       }
     }, openUsagePage);
   }, [costTarget, navigate]);
+  // Plan limits only describe a chat that runs on a Claude or Codex plan; an
+  // AI Credits route bills elsewhere. When the account proxy serves the chat,
+  // its accounts' limits bound it, not the user's own sign-in.
   const planProvider = resolvePlanAccountProvider(
     usageModel,
     cursor || opencode,
     aiCreditsRouted,
   );
+  // The proxy routes by the chat's execution harness, as main decides it; the
+  // shared resolver owns which harnesses and models it can take.
   const chatProviderType =
     providerType ?? (usageModel ? getProviderForModel(usageModel) : undefined);
   const proxyHarness = accountProxyHarnessForChat({
@@ -225,6 +276,9 @@ export function UsageIndicator({
     chatChoseAiCredits: aiCreditsRouted,
     subscriptionBillingOverride,
   });
+  // Where new work of this chat's harness goes by this device's settings,
+  // whatever its live session uses: a Claude chat on its own sign-in
+  // (CAN-10320) still lists the proxy's accounts, so it can choose again.
   const deviceAccountSource = useChatAccountSource({
     providerType: chatProviderType,
     model: usageModel,
@@ -236,6 +290,9 @@ export function UsageIndicator({
     proxyHarness === 'claude' &&
     accountSource === 'native' &&
     deviceAccountSource === 'account-proxy';
+  // The ring shows the weekly limit of the plan this chat runs on; a chat the
+  // account proxy routes is bound by its accounts, and one billed to AI
+  // Credits by its wallet, not the user's sign-in.
   const weeklyUsedPercent = useWeeklyLimitUsedPercent(
     accountSource === 'account-proxy' || aiCreditsBilled
       ? undefined
@@ -243,7 +300,8 @@ export function UsageIndicator({
     usageModel,
     turnActive,
   );
-  const copilotRepair = useCopilotUsageRepair(isCopilot);
+  // Copilot reports cumulative token buckets, but no dollar cost or current
+  // context occupancy. Keep its totals visible without inventing those figures.
   const displayUsage = isCopilot
     ? {
         ...usage,
@@ -259,96 +317,88 @@ export function UsageIndicator({
     : usage;
 
   return (
-    <>
-      <SharedUsageIndicator
-        usage={displayUsage}
-        accountUsage={
-          isCopilot ? (
-            <CopilotAccountUsage repair={copilotRepair} />
-          ) : proxyHarness &&
-            (accountSource === 'account-proxy' || nativeSessionOffersProxy) ? (
-            <ProxyAccountUsage
-              accounts={proxyAccounts ?? []}
-              harness={proxyHarness}
-              {...(contextTarget ? { chat: contextTarget } : {})}
-              {...(usageModel ? { model: usageModel } : {})}
-              sessionOnProxy={accountSource === 'account-proxy'}
-              {...(planProvider
-                ? {
-                    nativeFallback: (
-                      <PlanAccountUsage provider={planProvider} />
-                    ),
-                  }
-                : {})}
-              turnActive={turnActive}
-            />
-          ) : cursor ? (
-            <CursorAccountUsage />
-          ) : planProvider ? (
-            <PlanAccountUsage provider={planProvider} />
-          ) : undefined
-        }
-        hideCost={costHidden}
-        {...(!opencode && !costHidden ? { onSeeDetails } : {})}
-        {...(contextBreakdown ? { contextBreakdown } : {})}
-        {...(codexContextWindow.control
-          ? {
-              contextWindowControl: (
-                <CodexContextWindowControl
-                  state={codexContextWindow.control.state}
-                  onSelect={codexContextWindow.control.onSelect}
-                />
-              ),
-            }
-          : {})}
-        {...(codexChat
-          ? { longContextThresholdTokens: CODEX_LONG_CONTEXT_THRESHOLD }
-          : {})}
-        {...(contextTarget !== undefined &&
-        costPreview !== undefined &&
-        !costHidden
-          ? { costPreview: <UsageCostPreviewRow preview={costPreview} /> }
-          : {})}
-        onOpenChange={onOpenChange}
-        {...(creditBalance.credits !== null || creditBalance.pending
-          ? {
-              creditBalance: {
-                credits: creditBalance.credits,
-                onManage: onManageCredits,
-                ...(creditLibraryAccess !== undefined
-                  ? { libraryAccess: creditLibraryAccess }
-                  : {}),
-              },
-            }
-          : {})}
-        capsule
-        {...(weeklyUsedPercent !== undefined
-          ? { weeklyLimit: { usedPercent: weeklyUsedPercent } }
-          : {})}
-        {...(alignRef ? { alignRef } : {})}
-        responseUsage={
-          opencode
-            ? createOpenCodeUsageResponse(usage?.opencodeReportedUsage)
-            : cursor
+    <SharedUsageIndicator
+      usage={displayUsage}
+      accountUsage={
+        isCopilot ? (
+          <CopilotAccountUsage />
+        ) : proxyHarness &&
+          (accountSource === 'account-proxy' || nativeSessionOffersProxy) ? (
+          <ProxyAccountUsage
+            accounts={proxyAccounts ?? []}
+            harness={proxyHarness}
+            {...(contextTarget ? { chat: contextTarget } : {})}
+            {...(usageModel ? { model: usageModel } : {})}
+            sessionOnProxy={accountSource === 'account-proxy'}
+            {...(planProvider
               ? {
-                  message: usage?.cursorReportedUsage
-                    ? 'Latest reported response. Input includes cached tokens.'
-                    : 'Cursor has not reported token usage.',
-                  note: 'Response cost and context limit are unavailable.',
-                  usage: usage?.cursorReportedUsage,
+                  nativeFallback: <PlanAccountUsage provider={planProvider} />,
                 }
-              : undefined
-        }
-        isCodex={isCodex}
-        modelLabel={modelLabel === usageModel ? '' : (modelLabel ?? '')}
-        seedUsage={createSeededTabUsage(
-          model,
-          aiCreditsRouted,
-          executionHarness,
-        )}
-      />
-      {isCopilot ? copilotRepair.dialog : null}
-    </>
+              : {})}
+            turnActive={turnActive}
+          />
+        ) : cursor ? (
+          <CursorAccountUsage />
+        ) : planProvider ? (
+          <PlanAccountUsage provider={planProvider} />
+        ) : undefined
+      }
+      hideCost={costHidden}
+      {...(!opencode && !costHidden ? { onSeeDetails } : {})}
+      {...(contextBreakdown ? { contextBreakdown } : {})}
+      {...(codexContextWindow.control
+        ? {
+            contextWindowControl: (
+              <CodexContextWindowControl
+                state={codexContextWindow.control.state}
+                onSelect={codexContextWindow.control.onSelect}
+              />
+            ),
+          }
+        : {})}
+      {...(codexChat
+        ? { longContextThresholdTokens: CODEX_LONG_CONTEXT_THRESHOLD }
+        : {})}
+      {...(contextTarget !== undefined &&
+      costPreview !== undefined &&
+      !costHidden
+        ? { costPreview: <UsageCostPreviewRow preview={costPreview} /> }
+        : {})}
+      onOpenChange={onOpenChange}
+      {...(creditBalance.credits !== null || creditBalance.pending
+        ? {
+            creditBalance: {
+              credits: creditBalance.credits,
+              onManage: onManageCredits,
+              ...(creditLibraryAccess !== undefined
+                ? { libraryAccess: creditLibraryAccess }
+                : {}),
+            },
+          }
+        : {})}
+      capsule
+      {...(weeklyUsedPercent !== undefined
+        ? { weeklyLimit: { usedPercent: weeklyUsedPercent } }
+        : {})}
+      {...(alignRef ? { alignRef } : {})}
+      responseUsage={
+        opencode
+          ? createOpenCodeUsageResponse(usage?.opencodeReportedUsage)
+          : cursor
+            ? {
+                message: usage?.cursorReportedUsage
+                  ? 'Latest reported response. Input includes cached tokens.'
+                  : 'Cursor has not reported token usage.',
+                note: 'Response cost and context limit are unavailable.',
+                usage: usage?.cursorReportedUsage,
+              }
+            : undefined
+      }
+      isCodex={isCodex}
+      // An id with no display name stays unnamed rather than showing raw.
+      modelLabel={modelLabel === usageModel ? '' : (modelLabel ?? '')}
+      seedUsage={createSeededTabUsage(model, aiCreditsRouted, executionHarness)}
+    />
   );
 }
 
@@ -362,6 +412,11 @@ function resolvePlanAccountProvider(
   return provider === 'claude' || provider === 'codex' ? provider : undefined;
 }
 
+/**
+ * Fetches the live session's context breakdown each time the popover opens,
+ * so it reflects the latest turn. A chat without a live session (or one on a
+ * harness that reports totals only) keeps the plain meter.
+ */
 function useContextBreakdown(target: ChatContextUsageRequest | undefined): {
   breakdown: UsageIndicatorContextBreakdown | null;
   onOpenChange: (open: boolean) => void;
@@ -371,6 +426,7 @@ function useContextBreakdown(target: ChatContextUsageRequest | undefined): {
   const projectId = target?.projectId;
   const worktreeId = target?.worktreeId;
   const chatId = target?.chatId;
+  // A different chat's categories never carry over.
   useEffect(() => {
     setBreakdown(null);
   }, [projectId, worktreeId, chatId]);

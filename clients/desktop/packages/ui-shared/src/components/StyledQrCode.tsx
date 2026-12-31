@@ -1,13 +1,31 @@
 import type { JSX, ReactNode } from 'react';
 
+/**
+ * A QR code's dark modules, for a surface that draws the code itself: `size`
+ * modules a side, and `modules` row by row, `1` for dark and `0` for light.
+ * Encoding stays with the host (the web server, the desktop renderer), so
+ * this package never ships an encoder.
+ */
 export interface QrMatrix {
   readonly size: number;
   readonly modules: string;
 }
 
+/** Modules cleared around `center`, and the mark's size inside them. */
 const CENTER_CLEARING = 7;
 const CENTER_MARK = 5.5;
 
+/**
+ * A QR code drawn as the brand's own mark (Daniil, 2026-12-02: "stylize qr
+ * code, like on my reference"): dots in `currentColor`, rounded finder
+ * squares, and an optional mark in a cleared centre. Encode at error
+ * correction Q when passing `center`: the 7-module clearing stays under 6% of
+ * the code, and dots are 0.46 of a module (a decode harness read every Q code
+ * at 1x, 1.5x and 2x). Without `className` it fills its parent, which
+ * sets the size.
+ *
+ * `center` is drawn in a 24-unit box (the brand marks' own grid).
+ */
 export function StyledQrCode({
   matrix,
   label,

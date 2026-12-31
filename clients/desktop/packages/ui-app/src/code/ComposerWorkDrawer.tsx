@@ -54,16 +54,27 @@ export interface ComposerWorkDrawerBackground {
   readonly onExpandedChange?: (expanded: boolean) => void;
 }
 export interface ComposerWorkDrawerProps {
+  /**
+   * Opens the first kind's card on mount, for previews and mocks. Work never
+   * opens a card on its own.
+   */
   readonly defaultExpanded?: boolean;
   readonly queuedCount: number;
+  /** A queued message waits for background work: the pill shows it paused. */
   readonly queuedWaitingForBackgroundWork?: boolean;
   readonly queuedPanelRef?: Ref<HTMLDivElement>;
   readonly queuedPanel?: ReactNode;
   readonly background?: ComposerWorkDrawerBackground;
+  /**
+   * Pills after the built-in kinds that are not a count of work, such as
+   * a Claude Mod's band: shown while given, labeled without a number.
+   */
   readonly extraKinds?: readonly ComposerWorkExtraKind[];
 }
 
+/** A pill and its card beside the built-in kinds of work. */
 export interface ComposerWorkExtraKind {
+  /** Unique among the pills; prefixed by its owner (`mod:<plugin>`). */
   readonly key: string;
   readonly label: string;
   readonly content: ReactNode;
@@ -74,9 +85,14 @@ export function drawerReducedMotion(): boolean {
     window.matchMedia('(prefers-reduced-motion: reduce)').matches
   );
 }
+/** The card's motion: the drawer curve, in fast and out faster. */
 const CARD_ENTER_MS = 200;
 const CARD_EXIT_MS = 150;
 
+/**
+ * The `--ease-drawer` token's curve, for the Web Animations API, which takes
+ * no CSS variables. The fallback is the token's value.
+ */
 function drawerEasing(node: Element): string {
   return (
     getComputedStyle(node).getPropertyValue('--ease-drawer').trim() ||
@@ -84,6 +100,15 @@ function drawerEasing(node: Element): string {
   );
 }
 
+/**
+ * The card opens from the pills' edge. Its space is reserved at once (one
+ * layout change, never a height animated frame by frame), and the card
+ * wipes up into it: a clip from the bottom with an 8px rise and a fade, as
+ * CSS transitions, so a click mid-way reverses from where it is. Closing
+ * holds the card's space until the exit ends. Keyboard opens and closes are
+ * instant, and so is everything under reduced motion: the app's reduced
+ * motion rule zeroes every CSS transition.
+ */
 function DrawerReveal({
   expanded,
   animate,
@@ -109,6 +134,10 @@ function DrawerReveal({
         className={`flow-root px-1 ${!expanded ? 'absolute inset-x-0 bottom-0' : ''} transition-[clip-path,translate,opacity] ease-drawer ${
           animate ? (expanded ? 'duration-200' : 'duration-150') : 'duration-0'
         } ${
+          // Open, the card rests on `translate: none`, which the rise
+          // eases to as it does to 0: any other value, 0 included, makes the
+          // card the containing block of the queue's fixed drag overlay,
+          // which then draws away from the pointer and drops on the wrong row.
           expanded
             ? 'translate-none opacity-100 drawer-card-clip-open'
             : 'translate-y-2 opacity-0 drawer-card-clip-closed'
@@ -120,6 +149,11 @@ function DrawerReveal({
   );
 }
 
+/**
+ * Escape closes the open work. Desktop portals its queue from the transcript,
+ * so this observes DOM ancestry after React's handlers, letting nested
+ * controls claim Escape first.
+ */
 function useEscapeToClose(
   sectionRef: RefObject<HTMLDivElement | null>,
   open: boolean,
@@ -156,14 +190,26 @@ const NO_EXTRA_KINDS: readonly ComposerWorkExtraKind[] = [];
 interface WorkKind {
   readonly key: string;
   readonly label: string;
+  /** Absent for an extra kind, which shows while given and has no number. */
   readonly count?: number;
   readonly content: ReactNode;
   readonly controls?: ReactNode;
   readonly glyph?: 'running' | 'paused';
+  /** The pill's tooltip, when its glyph means more than the label says. */
   readonly hint?: string;
+  /** Work waiting on the user: the label takes the warning ink, no glyph. */
   readonly attention?: boolean;
 }
 
+/**
+ * The chat's work above its composer, shared by desktop and web: one pill per
+ * kind of work (Needs you, Queued, Running, Pull requests, Watching). A pill
+ * opens a floating card above the pills with that kind alone; another pill
+ * swaps the card's contents; the same pill, the card's minus button or Esc
+ * closes it. Only those close it: the card stays open across sends, chat,
+ * tab and worktree switches, and gaps in the work. Every kind's content stays mounted (hidden) so portals and refs
+ * into it, such as desktop's queue, keep their targets.
+ */
 export function ComposerWorkDrawer({
   defaultExpanded = false,
   queuedCount,
@@ -191,6 +237,7 @@ export function ComposerWorkDrawer({
       key: 'queued',
       label: 'Queued',
       count: queuedCount,
+      // The card's row says why; the pill only marks that the queue waits.
       glyph: queuedWaitingForBackgroundWork ? 'paused' : undefined,
       hint: queuedWaitingForBackgroundWork
         ? 'Waiting for background work'
@@ -231,6 +278,9 @@ export function ComposerWorkDrawer({
     ...extraKinds,
   ];
   const shown = kinds.filter(({ count }) => count === undefined || count > 0);
+  // Previews keep their own card; every composer shares one open card, so
+  // the drawer stays as the user left it across sends, chats, tabs and
+  // worktrees (composer-work-drawer-open.ts).
   const [previewSelected, setPreviewSelected] = useState<string | null>(() =>
     defaultExpanded ? (shown[0]?.key ?? null) : null,
   );
@@ -241,14 +291,22 @@ export function ComposerWorkDrawer({
     : setComposerWorkDrawerOpenKind;
   const [animate, setAnimate] = useState(false);
   const [closingHeight, setClosingHeight] = useState(0);
+  // The kind the card shows: the open one, or while it closes, the one it
+  // showed, so its rows leave with it.
   const [lastKey, setLastKey] = useState<string | null>(null);
   if (selected !== null && selected !== lastKey) setLastKey(selected);
+  // The card shows the kind the user last opened, only while that kind has
+  // work here. Without it the card stays shut rather than opening another
+  // kind (Queued opened in one chat never opens Running in the next); the
+  // choice is kept, so its work coming back shows it again.
   const open =
     selected === null
       ? null
       : (shown.find(({ key }) => key === selected) ?? null);
   const expanded = open !== null;
   const shownKind = open ?? shown.find(({ key }) => key === lastKey) ?? null;
+  // The execution controls (View tree, Stop all): the same element for every
+  // kind that offers them.
   const cardControls = sections?.controls;
   const onExpandedChange =
     background?.onExpandedChange ?? background?.sections?.onExpandedChange;
@@ -262,15 +320,19 @@ export function ComposerWorkDrawer({
   const cardBodyRef = useRef<HTMLDivElement>(null);
   const labelRef = useRef<HTMLSpanElement>(null);
   const groupRefs = useRef(new Map<string, HTMLDivElement>());
+  // Switching pills on an open card: the card's height before the switch
+  // and the side the new kind comes from (1: its pill is to the right).
   const switchFrom = useRef<{
     readonly height: number;
     readonly direction: 1 | -1;
   } | null>(null);
+  // The kind sliding out, shown over the new one until it has left.
   const [leaving, setLeaving] = useState<string | null>(null);
   const switchMotion = useRef<Animation[]>([]);
   useLayoutEffect(() => {
     const from = switchFrom.current;
     switchFrom.current = null;
+    // A fast second click starts from where the first left things.
     for (const running of switchMotion.current) running.cancel();
     switchMotion.current = [];
     const body = cardBodyRef.current;
@@ -313,6 +375,8 @@ export function ComposerWorkDrawer({
       exit.onfinish = (): void => setLeaving(null);
       motion.push(exit);
     }
+    // The card's height follows the new kind's, on the same curve, so the
+    // card never jumps; reduced motion lets it settle at once.
     const height = body.getBoundingClientRect().height;
     if (!reduce && Math.abs(height - from.height) > 0.5)
       motion.push(
@@ -325,6 +389,7 @@ export function ComposerWorkDrawer({
         ),
       );
     switchMotion.current = motion;
+    // Only the switch itself drives this; `leaving` is set with it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open?.key]);
   useEffect(
@@ -378,6 +443,8 @@ export function ComposerWorkDrawer({
     }
     bannerPositions.current.clear();
     if (expanded || closingHeight === 0) return;
+    // The banner travels toward its final position inside the reserved space.
+    // Once it arrives, release the space and cancel its transform before paint.
     const release = setTimeout(() => setClosingHeight(0), CARD_EXIT_MS);
     return (): void => clearTimeout(release);
   }, [expanded, closingHeight]);
@@ -387,6 +454,8 @@ export function ComposerWorkDrawer({
       for (const animation of animations.values()) animation.cancel();
     };
   }, []);
+  // Closing hands focus back to the card's pill before the card turns
+  // inert, so keyboard and screen-reader users keep their place.
   const closeCard = (animateClose: boolean): void => {
     if (open) pillRefs.current.get(open.key)?.focus();
     prepareToggle(false, animateClose);
@@ -400,7 +469,9 @@ export function ComposerWorkDrawer({
         ref={sectionRef}
         data-testid="composer-work-drawer"
         data-chat-cancel-shortcut-ignore={expanded ? 'true' : undefined}
-        className="canopy-composer-work-drawer flex min-w-0 flex-col pb-2"
+        // The stack's inset from the composer's edges lives here alone,
+        // so the pills and the floating card start on the chat text line.
+        className="canopy-composer-work-drawer flex min-w-0 flex-col px-3 pb-2"
       >
         <DrawerReveal
           expanded={expanded}
@@ -408,11 +479,13 @@ export function ComposerWorkDrawer({
           closingHeight={closingHeight}
           revealRef={revealRef}
         >
+          {/* The card's gap to the pills is padding, so it closes with it. */}
           <div className="pb-2">
             <Surface
               as="section"
               variant="base"
               corner="drawer"
+              // The rows' 12px corners nest inside the card's 16px corner.
               id={cardId}
               aria-label={shownKind?.label ?? 'Work'}
               className="min-w-0"
@@ -433,6 +506,11 @@ export function ComposerWorkDrawer({
                     ) : null}
                   </span>
                   <div className="ml-auto flex items-center gap-0">
+                    {/* The card's own actions show on hover, focus or
+                          touch; its close button always shows. One mounted
+                          instance, hidden for kinds without them, so a Stop
+                          all waiting for its confirmation keeps it across a
+                          switch or a close. */}
                     {cardControls ? (
                       <span
                         hidden={!shownKind?.controls}
@@ -459,11 +537,16 @@ export function ComposerWorkDrawer({
                     'data-testid': 'composer-work-drawer-list',
                   }}
                   className="[--background-drawer-list-max:min(18.25rem,calc(35vh+1.5rem))]"
+                  // Rounded like its rows, 4px inside the card's corners, so a
+                  // row cut by the list's edge while scrolling keeps their
+                  // corner.
                   viewport="drawer"
                   viewportClassName="max-h-[var(--background-drawer-list-max)]"
                   edgeFadeSize={6}
                   edgeFadeTopSize={16}
                 >
+                  {/* The kind sliding out lies over the new one until it
+                        has left. */}
                   <div className="relative">
                     {kinds.map(({ key, label, content }) => {
                       const outgoing =
@@ -499,12 +582,15 @@ export function ComposerWorkDrawer({
           {shown.map(({ key, label, count, glyph, hint, attention }) => {
             const isOpen = open?.key === key;
             return (
+              // A pill with no hint renders bare: `disabled` drops the wrapper.
               <Tooltip key={key} label={hint} disabled={hint === undefined}>
                 <Button
                   ref={(node: HTMLButtonElement | null): void => {
                     if (node) pillRefs.current.set(key, node);
                     else pillRefs.current.delete(key);
                   }}
+                  // Keep every work kind visibly pill-shaped at rest. The
+                  // secondary button's aria-expanded fill marks the open kind.
                   variant="secondary"
                   size="compact"
                   leadingIcon={glyph !== undefined}
@@ -516,6 +602,9 @@ export function ComposerWorkDrawer({
                     if (isOpen || !expanded) {
                       prepareToggle(!isOpen, event.detail > 0);
                     }
+                    // Another pill on an open card: the content slides
+                    // toward the new pill's side. Keyboard switches are
+                    // instant.
                     if (open && !isOpen && event.detail > 0) {
                       const order = shown.map((kind) => kind.key);
                       switchFrom.current = {
@@ -530,6 +619,9 @@ export function ComposerWorkDrawer({
                     setSelected(isOpen ? null : key);
                   }}
                 >
+                  {/* The pill's own inset and gap, as every
+                        icon-first capsule: the glyph at its default size leads
+                        the label, with no slot or spinner override. */}
                   {glyph ? <StatusGlyph state={glyph} /> : null}
                   <span className={attention ? 'fg-warning-strong' : undefined}>
                     {label}

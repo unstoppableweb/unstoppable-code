@@ -1,8 +1,21 @@
+/*
+ * CAN-10154 (Bot modes S3a): the closed class of every action a Bot can
+ * take, for the Bot-mode gate (S3b) to decide by mode. Data only: nothing
+ * reads it at runtime yet.
+ *
+ * Classes match the rows of the mode table: Read; Local changes; Push, open
+ * a PR, run CI (`external`); Merge or queue; Send messages; Share, settings,
+ * delete; and `shell` for actions that run arbitrary commands. The lookup
+ * answers `unclassified` for anything this file does not name, so a new
+ * action type is never guessed into a class.
+ */
 import { appAdvisorActionDisposition } from './app-advisor-action-dispositions';
 import type { AppAdvisorToolKey } from './app-advisor-tools';
 import type { AppAdvisorAction } from '../types';
 import type { WorkerPipelineBotModeStep } from '@canopy/protocol/canopy-core';
 
+// CAN-9199 L2-2: the class ids live in @canopy/protocol/bot-decisions,
+// shared with the daemon chat host.
 import type { BotActionClass } from '@canopy/protocol/bot-decisions';
 export {
   BOT_ACTION_CLASS_IDS,
@@ -15,13 +28,25 @@ const LOCAL = 'local-change';
 const EXTERNAL = 'external';
 const SHARE = 'share-settings-delete';
 const SHELL = 'shell';
+/** Classified from the action's arguments; see `classifyBotAction`. */
 const BY_ARGUMENT = 'by-argument';
+/** Classified from the plan the call would run; see `classifyBotAction`. */
 const BY_PLAN = 'by-plan';
 
 type BotActionRow = BotActionClass | typeof BY_ARGUMENT;
 
+/**
+ * One row for every dispatchable type the disposition table does not
+ * already mark as a read (`kind: 'core' | 'legacy'` with `access: 'read'`).
+ * Presentation types have rows too, because some of them change state in
+ * the window (`pipeline.save`, `file.save_active`). The browser types in
+ * `BOT_ACTION_READ_OVERRIDE_REASONS` are the only other exception. The
+ * census in the Bot proposals golden keeps this table and the disposition
+ * table in step.
+ */
 export const BOT_ACTION_CLASSES: Readonly<Record<string, BotActionRow>> =
   Object.freeze({
+    // read (75): presentation types that only open or move UI
     'agents.open_manager': READ,
     'app_advisor.close': READ,
     'app_advisor.open': READ,
@@ -95,6 +120,7 @@ export const BOT_ACTION_CLASSES: Readonly<Record<string, BotActionRow>> =
     'worktree-chat.retry_state_refresh': READ,
     'worktree-chat.switch_tab': READ,
     'worktree.select': READ,
+    // local-change (120)
     'advisor-chat.create_chat': LOCAL,
     'advisor-chat.create_entry': LOCAL,
     'advisor-chat.send_message': LOCAL,
@@ -107,10 +133,6 @@ export const BOT_ACTION_CLASSES: Readonly<Record<string, BotActionRow>> =
     'automation.update': LOCAL,
     'bots.create_task': LOCAL,
     'bots.create_task_chat': LOCAL,
-    'bots.decision.open': LOCAL,
-    'bots.decision.replace': LOCAL,
-    'bots.decision.update': LOCAL,
-    'bots.decision.withdraw': LOCAL,
     'bots.monitor.start': LOCAL,
     'bots.monitor.stop': LOCAL,
     'bots.propose': LOCAL,
@@ -218,6 +240,7 @@ export const BOT_ACTION_CLASSES: Readonly<Record<string, BotActionRow>> =
     'worktree.set_base_branch': LOCAL,
     'worktree.set_notification_level': LOCAL,
     'worktree.split_temporary_workspace': LOCAL,
+    // external (23)
     'automation.run_now': EXTERNAL,
     'browser.click': EXTERNAL,
     'browser.drag': EXTERNAL,
@@ -241,6 +264,7 @@ export const BOT_ACTION_CLASSES: Readonly<Record<string, BotActionRow>> =
     'worktree.start_ci_check_fix': EXTERNAL,
     'worktree.start_merge_conflict_resolution': EXTERNAL,
     'worktree.start_pr_comment_triage': EXTERNAL,
+    // share-settings-delete (79)
     'account_proxy.set_routing': SHARE,
     'agents.delete': SHARE,
     'agents.delete_shared': SHARE,
@@ -319,9 +343,12 @@ export const BOT_ACTION_CLASSES: Readonly<Record<string, BotActionRow>> =
     'workspace.remove_repo': SHARE,
     'workspace_context.switch': SHARE,
     'worktree.update_settings': SHARE,
+    // shell (3): the two settings writers take free-form hooks and scripts,
+    // which run their commands later (a pr:create hook runs on create-pr)
     'workspace.apply_source_edits': SHELL,
     'workspace.update_local_settings': SHELL,
     'worktree.run_script': SHELL,
+    // by-argument (2)
     'worktree-chat.open_tab': BY_ARGUMENT,
     'worktree.run_git_action': BY_ARGUMENT,
   });
@@ -329,6 +356,11 @@ export const BOT_ACTION_CLASSES: Readonly<Record<string, BotActionRow>> =
 const BROWSER_NAVIGATION_REASON =
   'Navigates or inspects a page without acting on the site: looking things up on the web is the Read row.';
 
+/**
+ * Every type the disposition table marks `access: 'write'` that a Bot may
+ * still use as a read, with why. These types have no row in
+ * `BOT_ACTION_CLASSES`; the census refuses a type in both tables.
+ */
 export const BOT_ACTION_READ_OVERRIDE_REASONS: Readonly<
   Record<string, string>
 > = Object.freeze({
@@ -344,6 +376,11 @@ export const BOT_ACTION_READ_OVERRIDE_REASONS: Readonly<
   'browser.wait_for': BROWSER_NAVIGATION_REASON,
 });
 
+/**
+ * Every type the disposition table marks a read that a Bot mode still
+ * decides as another class, with its class and why. These types have no row
+ * in `BOT_ACTION_CLASSES`; the census refuses a type here that isn't a read.
+ */
 export const BOT_ACTION_READ_DISPOSITION_CLASSES: Readonly<
   Record<
     string,
@@ -352,6 +389,7 @@ export const BOT_ACTION_READ_DISPOSITION_CLASSES: Readonly<
 > = Object.freeze({
   'pipeline.execution_chain': Object.freeze({
     actionClass: EXTERNAL,
+    // CAN-10162 R8.
     reason:
       'Starts a plan_ready run of another workflow, as pipeline.run does.',
   }),
@@ -362,6 +400,7 @@ type WorktreeGitAction = Extract<
   { type: 'worktree.run_git_action' }
 >['action'];
 
+/** `worktree.run_git_action` by its `action` argument. */
 export const BOT_GIT_ACTION_CLASSES: {
   readonly [A in WorktreeGitAction]: BotActionClass;
 } = Object.freeze({
@@ -375,13 +414,25 @@ export const BOT_GIT_ACTION_CLASSES: {
   'merge-pr': 'merge',
 });
 
+/**
+ * The classes a `by-plan` tool can have (CAN-10170 R7). Only a plan main
+ * resolved as trusted is a local change; anything else, including no plan,
+ * is `shell`.
+ */
 export const BOT_PLAN_CLASSES = Object.freeze({
   trusted: LOCAL,
   untrusted: SHELL,
 } as const);
 
+/** What a `by-plan` classification reads from the plan. */
 export type BotActionPlan = { readonly trusted: boolean };
 
+/**
+ * Every App Advisor tool. A call that only reads, or only sets up something
+ * that later wakes or forks this same Bot chat, is `read`: what that wake-up
+ * or fork does is a Bot turn of its own and is classed again. Anything that
+ * writes stored state or can reach another chat is at least `local-change`.
+ */
 export const BOT_TOOL_CLASSES: {
   readonly [K in AppAdvisorToolKey]: K extends 'dispatch_action'
     ? 'by-action'
@@ -406,6 +457,7 @@ export const BOT_TOOL_CLASSES: {
   setup_watchers: LOCAL,
   watch_github_items: READ,
   get_github_pull_request_status: READ,
+  // Runs a free-form command, up to 100 attempts.
   watch_command: SHELL,
   schedule_wakeup: READ,
   set_auto_archive: LOCAL,
@@ -420,19 +472,22 @@ export const BOT_TOOL_CLASSES: {
   save_memory: LOCAL,
   search_memory: READ,
   read_memory: READ,
+  // Runs one stored call the person approved (CAN-10157). Its handler
+  // classes that call and reads the mode again before it claims the grant.
   run_approved_action: 'by-grant',
+  // Runs a package script: trusted only when its config equals the base's.
   run_check: BY_PLAN,
+  // The call is the record and its handler only checks the input.
   record_decision: READ,
-  track_work: READ,
-  list_work: READ,
-  suggest: READ,
 });
 
+/** True for a tool whose class comes from the plan its call would run. */
 export function isByPlanBotTool(toolKey: string): boolean {
   const toolClasses: Readonly<Record<string, string>> = BOT_TOOL_CLASSES;
   return ownValue(toolClasses, toolKey) === BY_PLAN;
 }
 
+/** The fields of a parsed `DispatchAction` action the lookup reads. */
 export type BotActionClassInput = {
   readonly type: string;
   readonly action?: unknown;
@@ -459,6 +514,7 @@ function classifyByArgument(
       : 'unclassified';
   }
   if (action.type === 'worktree-chat.open_tab') {
+    // With a chatId the router only presents an existing tab (D12).
     return typeof action.chatId === 'string' && action.chatId.length > 0
       ? READ
       : LOCAL;
@@ -488,6 +544,13 @@ function classifyDispatchedAction(
     : 'unclassified';
 }
 
+/**
+ * The class of one Bot call: the tool's class, for `dispatch_action` the
+ * class of the parsed action, and for a `by-plan` tool the class of its
+ * resolved plan (`shell` without one). Anything this file does not name,
+ * including a `dispatch_action` call without a parsed action, is
+ * `unclassified`.
+ */
 export function classifyBotAction(
   toolKey: string,
   parsedAction?: BotActionClassInput,
@@ -497,6 +560,7 @@ export function classifyBotAction(
     Record<string, BotActionClass | 'by-action' | 'by-grant' | typeof BY_PLAN>
   > = BOT_TOOL_CLASSES;
   const toolClass = ownValue(toolClasses, toolKey);
+  // A grant's class is its stored call's, which only its handler knows.
   if (toolClass === undefined || toolClass === 'by-grant')
     return 'unclassified';
   if (toolClass === BY_PLAN)
@@ -507,6 +571,11 @@ export function classifyBotAction(
   return parsedAction ? classifyDispatchedAction(parsedAction) : 'unclassified';
 }
 
+/**
+ * CAN-10162 R5: the class of each host action a workflow step can run, by
+ * id. A send's target chat is capped again by the turn it starts there; a
+ * reply wait only reads. An id this table doesn't name is `unclassified`.
+ */
 export const BOT_PIPELINE_HOST_STEP_CLASSES: Readonly<
   Record<string, BotActionClass>
 > = Object.freeze({
@@ -517,9 +586,15 @@ export const BOT_PIPELINE_HOST_STEP_CLASSES: Readonly<
   'create-bot-entry': LOCAL,
   'github-publish-review': 'send-message',
   'wait-for-agent-reply': READ,
-  'browser-actions': EXTERNAL,
 });
 
+/**
+ * The closed step table (CAN-10162 R5): the class one step of a workflow
+ * run Bots started runs as. An inline `run` and an action that runs a
+ * process run arbitrary commands (`shell`). A composite or workflow action
+ * only dispatches steps that are each classed again, so it is `read`. A
+ * host action is classed by id. Any other kind is `unclassified`.
+ */
 export function classifyBotPipelineStep(
   step: WorkerPipelineBotModeStep,
 ): BotActionClassification {

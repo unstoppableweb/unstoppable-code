@@ -1,3 +1,8 @@
+// Test-only relay entry: the production relay server, configuration and
+// logger (apps/device-relay), with a per-account device cap the spec chooses
+// through CANOPY_E2E_RELAY_MAX_DEVICES_PER_ACCOUNT. Production fixes the cap
+// at 32 (`DEFAULT_MAX_DEVICES_PER_ACCOUNT`), which a spec cannot reach
+// cheaply. Run by `startDeviceRelay({ maxDevicesPerAccount })` under tsx.
 import { parseDeviceRelayEnvironment } from '../../../../device-relay/src/config.ts';
 import { createLogger } from '../../../../device-relay/src/logger.ts';
 import { createDeviceRelayServer } from '../../../../device-relay/src/server.ts';

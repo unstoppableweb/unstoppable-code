@@ -1,7 +1,18 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
+/** The key the mock cloud's desktop sign-in exchange answers with. */
 export const MOCK_DESKTOP_AUTH_API_KEY = 'csk_desktop_auth_e2e';
 
+/**
+ * Signs a real (non-guest) account in, for surfaces a guest does not get. An
+ * E2E build comes up signed out and takes `manualKey`. A production bundle
+ * comes up as the mock cloud's guest, and a manual key cannot replace a guest
+ * session, so it signs in through its own desktop sign-in flow: the runner
+ * stands in for the browser, taking the authorize URL main would open and
+ * answering main's loopback callback with a code, which the mock exchanges
+ * for a real account's key. Returns the key the account holds, which keys
+ * the mock's per-account state.
+ */
 export async function signInRealCloudAccount(
   page,
   electronApp,
@@ -44,6 +55,7 @@ export async function signInRealCloudAccount(
         error: result.status?.error ?? null,
       };
     });
+    // Awaited below; a failure before then must not go unhandled.
     login.catch(() => undefined);
     let authorizeUrl = null;
     const deadline = Date.now() + 30_000;

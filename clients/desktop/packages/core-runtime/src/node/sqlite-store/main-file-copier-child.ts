@@ -7,6 +7,12 @@ import {
 } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 
+/*
+ * The SQLite store main-file copier child (CAN-7173). It runs in its own
+ * process because closing any descriptor of a file drops the process's POSIX
+ * locks on it. Only `node:` imports, so a host can bundle it as one script.
+ */
+
 export const MAIN_FILE_COPY_NAME = 'database.sqlite';
 export const MAIN_FILE_COPIER_RESULT_VERSION = 1;
 export const MAIN_FILE_COPIER_CODES = [
@@ -81,6 +87,11 @@ function decimals(value: string, count: number): bigint[] | undefined {
   return parts.map((part) => BigInt(part));
 }
 
+/**
+ * The one path rule of the parent and the child: a path is accepted only when
+ * it is its own lossless realpath. So no symlink in any component, no
+ * trailing separator, and no empty, `.` or `..` part.
+ */
 export async function isCanonicalPath(path: string): Promise<boolean> {
   if (!isAbsolute(path)) return false;
   try {
@@ -99,6 +110,7 @@ function joined(values: readonly bigint[]): string {
   return values.map(String).join(':');
 }
 
+/** The child arguments, in their one fixed order. */
 export function mainFileCopierArguments(
   request: MainFileCopierArguments,
 ): string[] {
@@ -182,17 +194,18 @@ async function open(
   }
 }
 
+/** Reads the held source by position; holes become written zeros. */
 async function copyHeld(
   input: FileHandle,
   output: FileHandle,
   size: number,
 ): Promise<void> {
   const buffer = Buffer.alloc(CHUNK_BYTES);
-  for (let position = 0; position < size;) {
+  for (let position = 0; position < size; ) {
     const want = Math.min(CHUNK_BYTES, size - position);
     const { bytesRead } = await input.read(buffer, 0, want, position);
     if (bytesRead === 0) throw new CopierRefusal('source_changed');
-    for (let written = 0; written < bytesRead;) {
+    for (let written = 0; written < bytesRead; ) {
       const { bytesWritten } = await output
         .write(buffer, written, bytesRead - written, position + written)
         .catch((error: unknown): never => {
@@ -252,6 +265,9 @@ async function copyMain(request: MainFileCopierArguments): Promise<string> {
       targetRefusal,
     );
     try {
+      // Node cannot create relative to a folder descriptor, so check after
+      // the create that the folder and the name still lead to this file.
+      // Nothing is unlinked by path on a difference.
       await requireFolder(request);
       const created = await output.stat({ bigint: true });
       const atName = await lstatOrNone(target);
@@ -261,7 +277,7 @@ async function copyMain(request: MainFileCopierArguments): Promise<string> {
         atName.ino !== created.ino
       )
         throw new CopierRefusal('folder_changed');
-      await output.chmod(0o600);
+      await output.chmod(0o600); // the create mode passes through the umask
       await copyHeld(input, output, Number(held.size));
       const after = await input.stat({ bigint: true });
       const named = await lstatOrNone(request.source);
@@ -289,6 +305,7 @@ function outcome(exitCode: 0 | 2, fields: object): MainFileCopierOutcome {
   return { exitCode, line: `${JSON.stringify(value)}\n` };
 }
 
+/** Runs one copy. Never rejects: every failure is a refusal line. */
 export async function runMainFileCopier(
   argv: readonly string[],
 ): Promise<MainFileCopierOutcome> {
@@ -303,6 +320,7 @@ export async function runMainFileCopier(
   }
 }
 
+/** The child process body: one line on stdout, then exit 0 or 2. */
 export function runMainFileCopierProcess(argv: readonly string[]): void {
   void runMainFileCopier(argv).then((result) => {
     process.exitCode = result.exitCode;

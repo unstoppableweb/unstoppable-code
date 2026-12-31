@@ -23,17 +23,24 @@ import {
 } from './devServerOpen';
 import { Tooltip } from '@canopy/ui-shared';
 
+/** The trigger's 6px gap; the menu is 280px (`w-70`). */
 const MENU_GAP = 6;
 
 export interface ActivityOpenSection {
   scriptKey: string;
   scriptLabel: string;
+  /**
+   * Optional repo / workspace-root tag rendered above the script label in
+   * the dropdown header. Populated only for multi-repo workspaces so single
+   * repo headers stay uncluttered.
+   */
   repoContext?: string;
   hits: DevServerHit[];
 }
 
 interface ActivityOpenControlProps {
   sections: ActivityOpenSection[];
+  /** Worktree context used to route `in-app` opens to the Browser tab. */
   context: DevServerOpenContext;
   variant?: 'header' | 'collapsed';
 }
@@ -68,6 +75,7 @@ export function ActivityOpenControl({
     return <></>;
   }
 
+  // The header's accent action, like the Create PR button it sits beside.
   const triggerClass = variant === 'collapsed' ? 'w-full' : undefined;
 
   const globeSizeClass = variant === 'collapsed' ? 'h-3 w-3' : 'h-4 w-4';
@@ -129,6 +137,8 @@ export function ActivityOpenControl({
                   <span className="block truncate">{section.scriptLabel}</span>
                 </MenuLabel>
               )}
+              {/* Every row opens a dev server: one icon per section,
+                  shown on its first row. */}
               {section.hits.map((hit, hitIndex) => (
                 <DevServerMenuItem
                   key={`${section.scriptKey}-${hit.url}`}

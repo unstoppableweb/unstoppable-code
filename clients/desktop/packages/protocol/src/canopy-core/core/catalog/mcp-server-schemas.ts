@@ -6,8 +6,8 @@ import { CanopyQueryRequestMetadataSchema } from '../../common';
 import { CanopyJsonValueSchema } from '../../errors';
 import { CoreWorkspaceContextSelectionSchema } from '../workspace/context';
 import { CoreWorkspaceRecordsWorkspaceIdSchema } from '../workspaceRecords/registry';
-import { McpAccountReauthReportSchema } from './mcp-account-reauth';
 
+/** Device MCP server and config identifier pattern (mirrors SAFE_ID_RE). */
 export const SAFE_MCP_SERVER_ID_PATTERN = /^[a-f0-9-]+$/;
 
 const SafeMcpServerIdSchema = z
@@ -36,10 +36,6 @@ export const McpServerAuthStatusSchema = z.enum([
   'expired',
   'error',
 ]);
-export const McpServerStatusAuthStatusSchema = z.enum([
-  ...McpServerAuthStatusSchema.options,
-  'unknown',
-]);
 export const McpServerConnectionStatusSchema = z.enum([
   'connected',
   'auth_required',
@@ -47,6 +43,7 @@ export const McpServerConnectionStatusSchema = z.enum([
   'unknown',
 ]);
 
+/** Opaque reference to a secret stored by the host (CAN-4411). */
 export const McpServerStoredSecretValueSchema = z.strictObject({
   kind: z.literal('stored-secret'),
   ref: z.string().min(1).max(256),
@@ -125,6 +122,17 @@ export const McpServerFileViewSchema = z.strictObject({
 });
 export type CatalogMcpServerFileView = z.output<typeof McpServerFileViewSchema>;
 
+/**
+ * The `get` and `index.list` replies carry every value a saved server holds
+ * (CAN-10371). Neither main's writer (`saveMcpServer`, which validates no
+ * length) nor the stored-file check (`normalizePersistedMcpServerFile`,
+ * types only) nor the stored index bounds a value, so a string is bounded
+ * only by the transport's message cap (`CANOPY_MAX_MESSAGE_BYTES`), and
+ * lists, records and config ids by that same message size. Saves keep the
+ * narrower bounds above. Exceptions: a server id keeps 256, the most a
+ * server file name holds; names and descriptions are truncated by the
+ * daemon to the save bounds, so a view saves back.
+ */
 export const MCP_SERVER_STORED_VALUE_MAX = 512 * 1024 * 1024;
 
 const StoredTextSchema = z.string().max(MCP_SERVER_STORED_VALUE_MAX);
@@ -177,6 +185,7 @@ const StoredConfigViewSchema = McpServerConfigViewSchema.extend({
   updatedAt: StoredTextSchema,
 });
 
+/** A saved server as `get` serves it, under the stored bounds. */
 export const McpServerStoredFileViewSchema = z.strictObject({
   version: z.literal(1),
   server: z.strictObject({
@@ -191,6 +200,7 @@ export const McpServerConfigSummarySchema = z.strictObject({
   enabled: z.boolean(),
 });
 
+/** One `index.list` row under the stored bounds (see above). */
 export const McpServerIndexEntrySchema = z
   .object({
     id: z.string().min(1).max(256),
@@ -213,6 +223,11 @@ export type CatalogMcpServerIndexEntry = z.output<
   typeof McpServerIndexEntrySchema
 >;
 
+/**
+ * One `index.list` row as revision 1 bounds it, the reply before CAN-10371:
+ * what a caller that sends no `revision` (an earlier desktop among them)
+ * validates.
+ */
 const McpServerIndexEntryRevision1Schema = z
   .object({
     id: z.string().min(1).max(256),
@@ -264,37 +279,6 @@ export const McpServerStatusEntrySchema = z
 export type CatalogMcpServerStatusEntry = z.output<
   typeof McpServerStatusEntrySchema
 >;
-
-export const McpServerStatusListConfigSchema =
-  McpServerStatusConfigSchema.extend({
-    authStatus: McpServerStatusAuthStatusSchema,
-  });
-export const McpServerStatusListEntrySchema = McpServerStatusEntrySchema.extend(
-  {
-    configs: z.array(McpServerStatusListConfigSchema),
-  },
-);
-export type CatalogMcpServerStatusListEntry = z.output<
-  typeof McpServerStatusListEntrySchema
->;
-
-export function mcpServerStatusAuthStatusV1(
-  status: z.output<typeof McpServerStatusAuthStatusSchema>,
-): z.output<typeof McpServerAuthStatusSchema> {
-  return status === 'unknown' ? 'not_configured' : status;
-}
-
-export function mcpServerStatusEntryV1(
-  entry: CatalogMcpServerStatusListEntry,
-): CatalogMcpServerStatusEntry {
-  return {
-    ...entry,
-    configs: entry.configs.map((config) => ({
-      ...config,
-      authStatus: mcpServerStatusAuthStatusV1(config.authStatus),
-    })),
-  };
-}
 
 export const McpServerHealthCheckResultSchema = z
   .object({
@@ -429,41 +413,31 @@ export type CatalogDetectedMcpServerInfo = z.output<
   typeof DetectedMcpServerInfoSchema
 >;
 
-export const CORE_CATALOG_MCP_SERVER_STATUS_ACCOUNT_REVISION = 2;
+// ---------------------------------------------------------------------------
+// Operation params & results
+// ---------------------------------------------------------------------------
 
 export const CatalogMcpServerStatusListParamsSchema = z.strictObject({
-  revision: z
-    .literal(CORE_CATALOG_MCP_SERVER_STATUS_ACCOUNT_REVISION)
-    .optional(),
-  freshAccounts: z.boolean().optional(),
-  reauth: McpAccountReauthReportSchema.optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 export const CatalogMcpServerStatusListResultSchema = z
   .object({
-    statuses: z.array(McpServerStatusListEntrySchema),
-    accountChanged: z.literal(true).optional(),
+    statuses: z.array(McpServerStatusEntrySchema),
   })
   .catchall(CanopyJsonValueSchema);
 export type CatalogMcpServerStatusListResult = z.output<
   typeof CatalogMcpServerStatusListResultSchema
 >;
 
-export const CatalogMcpServerHealthReportParamsSchema = z.strictObject({
-  serverId: SafeMcpServerIdSchema,
-  configId: SafeMcpServerIdSchema,
-  status: z.enum(['healthy', 'unhealthy', 'needs_auth']),
-  startedAt: z.iso.datetime(),
-  _meta: CanopyQueryRequestMetadataSchema.optional(),
-});
-export type CatalogMcpServerHealthReport = Omit<
-  z.output<typeof CatalogMcpServerHealthReportParamsSchema>,
-  '_meta'
->;
-export const CatalogMcpServerHealthReportResultSchema = z.strictObject({
-  recorded: z.boolean(),
-});
-
+/**
+ * Minor schema revision 2 of `core.catalog.mcpServer.index.list` and
+ * `core.catalog.mcpServer.get` (protocol rule 5, CAN-10371). Only a caller
+ * that sends `revision: 2` gets `state`, `routing` and values past the
+ * revision-1 bounds; a caller that sends none gets the revision-1 reply
+ * ({@link CatalogMcpServerIndexListRevision1ResultSchema},
+ * {@link McpServerFileViewSchema}), and a reply that doesn't fit them fails
+ * as `internal`, as it did before.
+ */
 export const CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION = 2;
 
 export const CatalogMcpServerIndexListParamsSchema = z.strictObject({
@@ -472,38 +446,12 @@ export const CatalogMcpServerIndexListParamsSchema = z.strictObject({
     .optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
-const ConfigurationRevisionSchema = z.string().regex(/^[a-f0-9]{64}$/);
-export const CatalogMcpServerConnectionVerifyParamsSchema = z.strictObject({
-  serverId: SafeMcpServerIdSchema,
-  configId: z.string().min(1).max(512).regex(SAFE_MCP_SERVER_ID_PATTERN),
-  configurationRevision: ConfigurationRevisionSchema.optional(),
-  _meta: CanopyQueryRequestMetadataSchema.optional(),
-});
-export const CatalogMcpServerConnectionVerifyResultSchema =
-  z.discriminatedUnion('status', [
-    z.strictObject({
-      status: z.literal('ready'),
-      configurationRevision: ConfigurationRevisionSchema,
-      tools: z.array(z.string().min(1).max(1024)).max(10_000),
-      usedAuthorization: z.boolean(),
-      expiresAtMs: z.number().int().nonnegative().optional(),
-      checkedAt: ShortTextSchema.optional(),
-    }),
-    z.strictObject({
-      status: z.literal('needs_auth'),
-      configurationRevision: ConfigurationRevisionSchema,
-      rejectedOAuthTokenRevision: z
-        .string()
-        .regex(/^(missing|[A-Za-z0-9_-]{1,128})$/)
-        .optional(),
-      checkedAt: ShortTextSchema.optional(),
-    }),
-    z.strictObject({ status: z.literal('failed') }),
-  ]);
-export type CatalogMcpServerConnectionVerifyResult = z.output<
-  typeof CatalogMcpServerConnectionVerifyResultSchema
->;
-
+/**
+ * How the daemon read the device index (CAN-10371): `absent` (no index yet),
+ * `valid`, `presentation` (unclassifiable; rows salvaged for display) or
+ * `unusable` (unreadable file or invalid JSON; `servers` is empty). Fixed
+ * now: a further value needs a protocol version bump.
+ */
 export const McpServerIndexStateSchema = z.enum([
   'valid',
   'absent',
@@ -514,6 +462,12 @@ export type CatalogMcpServerIndexState = z.output<
   typeof McpServerIndexStateSchema
 >;
 
+/**
+ * One stored row's account routing fields, read as leniently as main's own
+ * index read was before CAN-10371: any row whose `id` a server file can
+ * have, whatever its other fields, with each routing field kept only when
+ * valid. Open to added fields, like an `index.list` row.
+ */
 export const McpServerIndexRoutingRowSchema = z
   .object({
     id: z.string().min(1).max(256),
@@ -532,6 +486,11 @@ export const CatalogMcpServerIndexListResultSchema = z
     servers: z.array(McpServerIndexEntrySchema),
     backfilled: z.boolean(),
     state: McpServerIndexStateSchema.optional(),
+    /**
+     * Only on a `presentation` index whose document has a `servers` array:
+     * the routing fields of every stored row, in file order, so a row that
+     * `servers` leaves out still routes to its bound account (CAN-10371).
+     */
     routing: z.array(McpServerIndexRoutingRowSchema).optional(),
   })
   .catchall(CanopyJsonValueSchema);
@@ -539,6 +498,7 @@ export type CatalogMcpServerIndexListResult = z.output<
   typeof CatalogMcpServerIndexListResultSchema
 >;
 
+/** The revision-1 `index.list` reply: no `state` or `routing`. */
 export const CatalogMcpServerIndexListRevision1ResultSchema = z
   .object({
     version: z.literal(1),
@@ -569,16 +529,35 @@ export type CatalogMcpServerSaveParams = z.output<
 >;
 export const CatalogMcpServerSaveResultSchema = McpServerFileViewSchema;
 
+/**
+ * Minor schema revision 2 of `core.catalog.mcpServer.delete` (protocol rule
+ * 5, CAN-10242): a caller that sends `revision: 2` may send a
+ * `precondition` and a `scopeFence`. The result is `{}` in every revision. Main sends it only
+ * to a daemon that advertises the revision; an older daemon's strict params
+ * refuse it.
+ */
 export const CORE_CATALOG_MCP_SERVER_DELETE_REVISION = 2;
 
+/**
+ * Minor schema revision 3 of `core.catalog.mcpServer.delete` (CAN-10242):
+ * revision 2 plus the scope fence's optional `project`. Main sends it only to
+ * a daemon that advertises it; to one that advertises only revision 2 it
+ * sends that revision's fence, without `project`.
+ */
 export const CORE_CATALOG_MCP_SERVER_DELETE_OWNER_FENCE_REVISION = 3;
 
+/** The `lstat` identity of a live `server-<id>.json` (single-link regular file). */
 export const CatalogMcpServerLeafIdentitySchema =
   McpRemovalSourceIdentitySchema;
 export type CatalogMcpServerLeafIdentity = z.output<
   typeof CatalogMcpServerLeafIdentitySchema
 >;
 
+/**
+ * `source`: delete only the definition with this identity; an absent one
+ * still drops a leftover index row. `absentOnly`: drop only a leftover row,
+ * never a live definition. Either refuses with `sourceChanged`.
+ */
 export const CatalogMcpServerDeletePreconditionSchema = z.union([
   z.strictObject({ source: CatalogMcpServerLeafIdentitySchema }),
   z.strictObject({ absentOnly: z.literal(true) }),
@@ -587,9 +566,19 @@ export type CatalogMcpServerDeletePrecondition = z.output<
   typeof CatalogMcpServerDeletePreconditionSchema
 >;
 
+/**
+ * The caller's account and workspace scope, as the core's workspace context
+ * (`core.workspace.context.*`) should still hold it when the delete commits:
+ * the signed-in account, the context's `instanceId` (read with
+ * `core.workspace.context.get` revision 2), `accountEpoch` and revision, and
+ * the requested scope (null when scoping is off). Any difference refuses,
+ * changing nothing.
+ */
 const deleteScopeFenceFields = {
   accountId: z.string().min(1).max(512).nullable(),
+  // A restarted core repeats an earlier epoch and revision, never this.
   instanceId: z.string().min(1).max(512),
+  // A sign-out resets the revision, but every account sync advances this.
   accountEpoch: z.number().int().nonnegative(),
   revision: z.number().int().nonnegative(),
   context: CoreWorkspaceContextSelectionSchema.nullable(),
@@ -598,6 +587,12 @@ export const CatalogMcpServerDeleteScopeFenceSchema = z.strictObject(
   deleteScopeFenceFields,
 );
 
+/**
+ * The calling project's saved owner as the caller last checked it (revision
+ * 3): the workspace whose `workspace.json` records it, and that owner. The
+ * core reads that manifest when the delete commits and refuses unless it
+ * reads and records the same Personal or organization owner.
+ */
 export const CatalogMcpServerDeleteProjectOwnerSchema = z.strictObject({
   projectId: CoreWorkspaceRecordsWorkspaceIdSchema,
   owner: CoreWorkspaceContextSelectionSchema,
@@ -606,15 +601,19 @@ export type CatalogMcpServerDeleteProjectOwner = z.output<
   typeof CatalogMcpServerDeleteProjectOwnerSchema
 >;
 
+/** Revision 3's fence: revision 2's, with the optional `project`. */
 export const CatalogMcpServerDeleteOwnerScopeFenceSchema = z.strictObject({
   ...deleteScopeFenceFields,
   project: CatalogMcpServerDeleteProjectOwnerSchema.optional(),
 });
+/** Either revision's fence; only revision 3's may carry `project`. */
 export type CatalogMcpServerDeleteScopeFence = z.output<
   typeof CatalogMcpServerDeleteOwnerScopeFenceSchema
 >;
 
 const deleteServerId = z.string().min(1).regex(SAFE_MCP_SERVER_ID_PATTERN);
+// Only a request marked `revision: 2` or `3` may carry their fields, and only
+// `revision: 3` a fence's `project`.
 export const CatalogMcpServerDeleteParamsSchema = z.union([
   z.strictObject({
     serverId: deleteServerId,
@@ -644,6 +643,7 @@ export const CatalogMcpServerDeletePlanParamsSchema = z.strictObject({
   serverId: SafeMcpServerIdSchema,
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
+/** What a delete would remove now: the live definition's identity, or null. */
 export const CatalogMcpServerDeletePlanResultSchema = z.strictObject({
   source: CatalogMcpServerLeafIdentitySchema.nullable(),
 });
@@ -653,10 +653,13 @@ export type CatalogMcpServerDeletePlanResult = z.output<
 
 export const CatalogMcpServerConfigSetEnabledParamsSchema = z.strictObject({
   serverId: SafeMcpServerIdSchema,
+  // Portal's 512, the ids main's toggle took: legacy stored ids can exceed
+  // the 256 that daemon saves, reads and removal still apply.
   configId: z.string().min(1).max(512),
   enabled: z.boolean(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
+/** `changed`: false when the config already had that state (only the index row is republished). */
 export const CatalogMcpServerConfigSetEnabledResultSchema = z.strictObject({
   changed: z.boolean(),
 });
@@ -695,6 +698,11 @@ export type CatalogMcpServerToolsGetResult = z.output<
   typeof CatalogMcpServerToolsGetResultSchema
 >;
 
+/**
+ * One account connection's live `tools/list` through the Cloud MCP proxy
+ * (CAN-10372): the connection's own tool selection applies. `connectionId`
+ * is the Cloud's account connection id.
+ */
 export const CatalogMcpServerAccountToolsDiscoverParamsSchema = z.strictObject({
   connectionId: z
     .string()
@@ -711,24 +719,6 @@ export type CatalogMcpServerAccountToolsDiscoverResult = z.output<
   typeof CatalogMcpServerAccountToolsDiscoverResultSchema
 >;
 
-export const CatalogMcpServerTransportDigestGetParamsSchema = z.strictObject({
-  serverId: SafeMcpServerIdSchema,
-  configId: z.string().min(1).max(256),
-  collation: z
-    .string()
-    .min(1)
-    .max(64)
-    .regex(/^[A-Za-z0-9-]+$/),
-  _meta: CanopyQueryRequestMetadataSchema.optional(),
-});
-export const CatalogMcpServerTransportDigestGetResultSchema = z.strictObject({
-  digest: z.string().regex(/^[a-f0-9]{64}$/),
-  revision: z.string().regex(/^[a-f0-9]{64}$/),
-});
-export type CatalogMcpServerTransportDigestGetResult = z.output<
-  typeof CatalogMcpServerTransportDigestGetResultSchema
->;
-
 export const CatalogMcpServerDetectedListParamsSchema = z.strictObject({
   selections: McpServerDetectedSelectionsSchema,
   _meta: CanopyQueryRequestMetadataSchema.optional(),
@@ -742,38 +732,3 @@ export const CatalogMcpServerDetectedListResultSchema = z
 export type CatalogMcpServerDetectedListResult = z.output<
   typeof CatalogMcpServerDetectedListResultSchema
 >;
-
-const selectionServerId = z
-  .string()
-  .max(256)
-  .regex(/^(?:custom:|account:)?[a-z0-9][a-z0-9-]*$/);
-const selectionConfigId = z
-  .string()
-  .max(128)
-  .regex(/^[a-z0-9][a-z0-9-]*$/);
-export const CatalogMcpServerRefsRewriteParamsSchema = z.strictObject({
-  scope: z.strictObject({
-    workspaceId: z.string().min(1).max(255),
-    worktreeId: z.string().min(1).max(255),
-  }),
-  from: z
-    .array(
-      z.strictObject({
-        serverId: selectionServerId,
-        configId: selectionConfigId.optional(),
-      }),
-    )
-    .min(1)
-    .max(8),
-  to: z.strictObject({
-    serverId: selectionServerId,
-    configId: selectionConfigId,
-  }),
-  _meta: CanopyQueryRequestMetadataSchema.optional(),
-});
-export type CatalogMcpServerRefsRewriteParams = z.output<
-  typeof CatalogMcpServerRefsRewriteParamsSchema
->;
-export const CatalogMcpServerRefsRewriteResultSchema = z.strictObject({
-  chats: z.number().int().nonnegative(),
-});

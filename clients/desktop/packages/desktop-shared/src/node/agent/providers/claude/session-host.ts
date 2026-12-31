@@ -1,3 +1,9 @@
+/*
+ * The Claude session's way to its host (CAN-9909, Lane 3 PR 4b). Each export
+ * keeps the name the session imported from Electron main before the move and
+ * forwards to `claudeRuntimeHostPort().session` at call time, so no host
+ * service is captured at module load and test resolvers still take effect.
+ */
 import { claudeRuntimeHostPort } from '@canopy/core-runtime/node/agent/providers/claude';
 import type {
   ClaudeSessionHostBillingPort as Billing,
@@ -25,11 +31,13 @@ const tools = (): Tools => claudeRuntimeHostPort().session.tools;
 const workspace = (): Workspace => claudeRuntimeHostPort().session.workspace;
 const hostProcess = (): Process => claudeRuntimeHostPort().session.process;
 
+// Logging.
 export const logMainProcessWarn = (message: string, context?: unknown): void =>
   claudeRuntimeHostPort().logWarn(message, context);
 export const logMainProcessError: Observability['logError'] = (...args) =>
   observability().logError(...args);
 
+// Billing, gateways, native auth, account proxy and work owner.
 export const buildClaudeProxyEnv: Billing['buildClaudeProxyEnv'] = (...args) =>
   billing().buildClaudeProxyEnv(...args);
 export const buildBrokeredOrgGatewayClaudeEnv: Billing['buildBrokeredOrgGatewayClaudeEnv'] =
@@ -54,6 +62,8 @@ export const routingAttemptOf: Billing['routingAttemptOf'] = (...args) =>
   billing().routingAttemptOf(...args);
 export const resolveOrgGatewayCredential: Billing['resolveOrgGatewayCredential'] =
   (...args) => billing().resolveOrgGatewayCredential(...args);
+export const markOrgGatewayCredentialRejected: Billing['markOrgGatewayCredentialRejected'] =
+  (...args) => billing().markOrgGatewayCredentialRejected(...args);
 export const checkModelGatewayRoute: Billing['checkModelGatewayRoute'] = (
   ...args
 ) => billing().checkModelGatewayRoute(...args);
@@ -91,6 +101,7 @@ export const resolveSessionWorkOwner: Billing['resolveSessionWorkOwner'] = (
   ...args
 ) => billing().resolveSessionWorkOwner(...args);
 
+// Usage limits, retries, attention and observability.
 export const recordChatEventDropped: Observability['recordChatEventDropped'] = (
   ...args
 ) => observability().recordChatEventDropped(...args);
@@ -119,12 +130,13 @@ export const claudeContextEndTokens: Observability['claudeContextEndTokens'] = (
   ...args
 ) => observability().claudeContextEndTokens(...args);
 
+// Plugins, MCP routes, approvals, delegation and the Canopy tool runtime.
 export const resolvePlugins: Tools['resolvePlugins'] = (...args) =>
   tools().resolvePlugins(...args);
 export const resolveEffectiveChatPluginContext: Tools['resolveEffectiveChatPluginContext'] =
   (...args) => tools().resolveEffectiveChatPluginContext(...args);
-export const loadCachedInventory: Tools['loadCachedInventory'] = (...args) =>
-  tools().loadCachedInventory(...args);
+export const loadCachedInventory: Tools['loadCachedInventory'] = () =>
+  tools().loadCachedInventory();
 export const normalizeInvocationToken: Tools['normalizeInvocationToken'] = (
   ...args
 ) => tools().normalizeInvocationToken(...args);
@@ -143,24 +155,23 @@ export const ambientTurnClaudeToolRefusal: Tools['ambientTurnClaudeToolRefusal']
   (...args) => tools().ambientTurnClaudeToolRefusal(...args);
 export const botModeToolRefusal: Tools['botModeToolRefusal'] = (...args) =>
   tools().botModeToolRefusal(...args);
-export const planExitRefusal: NonNullable<Tools['planExitRefusal']> = (chat) =>
-  tools().planExitRefusal?.(chat) ?? null;
 export const managedDelegationEnabled: Tools['managedDelegationEnabled'] = (
   ...args
 ) => tools().managedDelegationEnabled(...args);
 export const createManagedDelegationSession: Tools['createManagedDelegationSession'] =
   (...args) => tools().createManagedDelegationSession(...args);
 
+// Workspace, code graph, plans, preferences and secrets.
 export const isCodeGraphAvailableForWorkspace: Workspace['isCodeGraphAvailableForWorkspace'] =
   (...args) => workspace().isCodeGraphAvailableForWorkspace(...args);
 export const buildCodeGraphAvailabilityPrompt: Workspace['buildCodeGraphAvailabilityPrompt'] =
   (...args) => workspace().buildCodeGraphAvailabilityPrompt(...args);
 type CodeGraph = Workspace['codeGraph'];
+/** The steering text Claude gets when a code graph exists for the worktree. */
 export const claudeCodeGraphSteeringContext = (): string =>
   workspace().codeGraph.steeringContext;
-export const steerClaudeCodeGraphToolUse: CodeGraph['steerToolUse'] = (
-  ...args
-) => workspace().codeGraph.steerToolUse(...args);
+export const buildClaudeCodeGraphPreToolUseContext: CodeGraph['buildPreToolUseContext'] =
+  (...args) => workspace().codeGraph.buildPreToolUseContext(...args);
 export const isClaudeCodeGraphBuildToolName: CodeGraph['isBuildToolName'] = (
   ...args
 ) => workspace().codeGraph.isBuildToolName(...args);
@@ -174,6 +185,8 @@ export const loadConfiguredClaudeCodeGraphSourceExtensions: CodeGraph['loadConfi
 export const beginClaudeCodeGraphToolCall: CodeGraph['beginToolCall'] = (
   ...args
 ) => workspace().codeGraph.beginToolCall(...args);
+export const isClaudeCodeGraphOrientationCurrent: CodeGraph['isOrientationCurrent'] =
+  (...args) => workspace().codeGraph.isOrientationCurrent(...args);
 export const readClaudeCodeGraphToolAnswer: CodeGraph['readToolAnswer'] = (
   ...args
 ) => workspace().codeGraph.readToolAnswer(...args);
@@ -207,6 +220,7 @@ export const ambientSecretModeChanged: Workspace['ambientSecretModeChanged'] = (
 export const openClaudeAmbientSecretEnv: Workspace['openClaudeAmbientSecretEnv'] =
   (...args) => workspace().openClaudeAmbientSecretEnv(...args);
 
+// The hosted Claude CLI child.
 export const spawnClaudeCodeProcessOffMain: Process['spawnClaudeCodeProcessOffMain'] =
   (...args) => hostProcess().spawnClaudeCodeProcessOffMain(...args);
 export const withholdClaudeProcessStdoutCreditUntil: Process['withholdClaudeProcessStdoutCreditUntil'] =

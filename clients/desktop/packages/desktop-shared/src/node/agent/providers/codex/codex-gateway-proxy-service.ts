@@ -6,6 +6,7 @@ import { codexProviderHostPort } from '@canopy/core-runtime/node/agent/providers
 
 export * from '@canopy/core-runtime/node/model-broker/gateway-proxy';
 
+/** Host retains its session failure sink; the broker is host independent. */
 export class CodexGatewayProxyService extends PortableGatewayProxy {
   constructor(options: CodexGatewayProxyServiceOptions = {}) {
     super({

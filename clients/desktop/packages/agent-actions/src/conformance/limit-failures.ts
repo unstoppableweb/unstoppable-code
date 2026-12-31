@@ -3,6 +3,11 @@ import type {
   AgentActionLimitsPort,
 } from '../limits';
 
+/**
+ * Conformance support for `control.failNextLimitCommit`: wraps a limits port
+ * so the next reservation commit rejects without committing, as a lost
+ * limits-store write would after the write it covers happened.
+ */
 export function createLimitCommitFailures(): {
   failNextCommit: () => void;
   wrap: (port: AgentActionLimitsPort) => AgentActionLimitsPort;

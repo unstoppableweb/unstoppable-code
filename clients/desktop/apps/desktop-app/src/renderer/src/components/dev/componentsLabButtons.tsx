@@ -1,21 +1,14 @@
 import type { JSX } from 'react';
 import {
   Button,
-  Divider,
   InlineDeleteConfirm,
   ListRow,
   ListRowLink,
   ListRowStatic,
   RowActionButton,
-  ScheduledSendCapsule,
-  Surface,
   type ButtonSize,
   type ButtonVariant,
 } from '@canopy/ui-shared/components';
-import {
-  SplitButton,
-  type SplitButtonProps,
-} from '@canopy/ui-shared/primitives';
 import {
   ChevronRightIcon,
   CloseIcon,
@@ -24,9 +17,7 @@ import {
   PlusIcon,
   RefreshIcon,
   SettingsIcon,
-  SidebarHiddenRightWideIcon,
   TrashIcon,
-  WarningIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import {
   FocusOnMount,
@@ -45,22 +36,13 @@ const VARIANTS: readonly ButtonVariant[] = [
   'destructive',
 ];
 
+// `control` is deprecated (use `compact`) and `field` is the dropdown
+// trigger's rectangle, shown with the fields; neither is an action size.
 const ACTION_SIZES: readonly { size: ButtonSize; label: string }[] = [
   { size: 'sm', label: 'sm' },
   { size: 'md', label: 'md (default)' },
   { size: 'lg', label: 'lg' },
   { size: 'compact', label: 'compact, 28px' },
-];
-
-const demoPress = (): void => undefined;
-
-const SPLIT_STATES: readonly ({ state: string } & Partial<
-  Pick<SplitButtonProps, 'menuOpen' | 'loading' | 'disabled'>
->)[] = [
-  { state: 'resting' },
-  { state: 'menu open', menuOpen: true },
-  { state: 'loading', loading: true },
-  { state: 'disabled', disabled: true },
 ];
 
 export function ButtonsSpecimen(): JSX.Element {
@@ -115,32 +97,6 @@ export function ButtonsSpecimen(): JSX.Element {
           ))}
         </SpecimenGrid>
       </SpecimenPanel>
-      <SpecimenPanel title="Split button: an action and its menu">
-        <SpecimenGrid min={320}>
-          {(['primary', 'secondary'] as const).map((variant) => (
-            <SpecimenCell
-              key={variant}
-              label={`${variant}: resting, menu open, loading, disabled`}
-              wide
-            >
-              {SPLIT_STATES.map(({ state, ...props }) => (
-                <SplitButton
-                  key={state}
-                  variant={variant}
-                  size="sm"
-                  menuLabel={`More options (${variant}, ${state})`}
-                  menuOpen={false}
-                  onClick={demoPress}
-                  onMenuToggle={demoPress}
-                  {...props}
-                >
-                  Allow once
-                </SplitButton>
-              ))}
-            </SpecimenCell>
-          ))}
-        </SpecimenGrid>
-      </SpecimenPanel>
       <SpecimenPanel title="States and extras">
         <SpecimenGrid min={200}>
           <SpecimenCell label="Focused (keyboard ring)">
@@ -156,99 +112,7 @@ export function ButtonsSpecimen(): JSX.Element {
           <SpecimenCell label="With shortcut">
             <Button shortcut="⌘P">Open file</Button>
           </SpecimenCell>
-          <SpecimenCell label="2xs: icon-only, 20px (hit area outlined)">
-            <span className="inline-flex gap-4 [&_button]:before:outline [&_button]:before:outline-1 [&_button]:before:outline-dashed">
-              <Button variant="ghost" size="2xs" iconOnly aria-label="Close">
-                <CloseIcon size="sm" />
-              </Button>
-              <Button
-                variant="ghost"
-                size="2xs"
-                iconOnly
-                ink="warning"
-                aria-label="Worktree issue"
-              >
-                <WarningIcon size="xs" />
-              </Button>
-              <Button
-                variant="ghost"
-                size="2xs"
-                iconOnly
-                aria-label="Close, disabled"
-                disabled
-              >
-                <CloseIcon size="sm" />
-              </Button>
-            </span>
-          </SpecimenCell>
-          <SpecimenCell label="ghost ink: primary, warning, special on, inherit, static">
-            <Button
-              variant="ghost"
-              iconOnly
-              ink="primary"
-              aria-label="Primary ink"
-            >
-              <FolderIcon />
-            </Button>
-            <Button
-              variant="ghost"
-              iconOnly
-              ink="warning"
-              aria-label="Warning ink"
-            >
-              <WarningIcon />
-            </Button>
-            <Button
-              variant="ghost"
-              iconOnly
-              ink="special"
-              aria-pressed
-              aria-label="Special ink"
-            >
-              <FolderIcon />
-            </Button>
-            <ScheduledSendCapsule failed={false}>
-              <Button
-                variant="ghost"
-                iconOnly
-                ink="inherit"
-                aria-label="Inherited ink"
-              >
-                <CloseIcon />
-              </Button>
-            </ScheduledSendCapsule>
-            <Button
-              variant="ghost"
-              iconOnly
-              ink="static"
-              aria-label="Static ink"
-            >
-              <RefreshIcon />
-            </Button>
-          </SpecimenCell>
-          <SpecimenCell label='stateFill="accent": labelled icon toggle, off and on'>
-            <Button
-              variant="ghost"
-              size="compact"
-              iconShape="nested"
-              stateFill="accent"
-              aria-pressed={false}
-            >
-              <FolderIcon />
-              Auto
-            </Button>
-            <Button
-              variant="ghost"
-              size="compact"
-              iconShape="nested"
-              stateFill="accent"
-              aria-pressed
-            >
-              <FolderIcon />
-              Auto
-            </Button>
-          </SpecimenCell>
-          <SpecimenCell label="ghost icon toggle: off, then aria-pressed">
+          <SpecimenCell label="ghost toggle: off, then aria-pressed">
             <Button
               variant="ghost"
               iconOnly
@@ -260,22 +124,6 @@ export function ButtonsSpecimen(): JSX.Element {
             <Button variant="ghost" iconOnly aria-label="Search" aria-pressed>
               <MagnifyingGlassIcon />
             </Button>
-          </SpecimenCell>
-          <SpecimenCell label='Panel toggle with stateFill="subtle", off and on'>
-            {[false, true].map((pressed) => (
-              <Button
-                key={String(pressed)}
-                variant="ghost"
-                size="sm"
-                iconOnly
-                iconShape="nested"
-                stateFill="subtle"
-                aria-label="Toggle side panel"
-                aria-pressed={pressed}
-              >
-                <SidebarHiddenRightWideIcon size="md" />
-              </Button>
-            ))}
           </SpecimenCell>
           <SpecimenCell label="Destructive with icon">
             <Button variant="destructive" size="compact">
@@ -304,12 +152,26 @@ export function ButtonsSpecimen(): JSX.Element {
               </Button>
             </span>
           </SpecimenCell>
-          <SpecimenCell label="pressedHover: labelled toggle, on and off">
-            <Button size="sm" variant="ghost" aria-pressed pressedHover>
-              Wrap
+          <SpecimenCell label="pressedHover: toolbar toggle, on and off">
+            <Button
+              size="sm"
+              variant="ghost"
+              iconOnly
+              aria-label="Bookmark on"
+              aria-pressed
+              pressedHover
+            >
+              <FolderIcon />
             </Button>
-            <Button size="sm" variant="ghost" aria-pressed={false} pressedHover>
-              Wrap
+            <Button
+              size="sm"
+              variant="ghost"
+              iconOnly
+              aria-label="Bookmark off"
+              aria-pressed={false}
+              pressedHover
+            >
+              <FolderIcon />
             </Button>
           </SpecimenCell>
           <SpecimenCell label="quietWhenDisabled: running Refresh">
@@ -425,25 +287,6 @@ export function ListRowSpecimen(): JSX.Element {
               Large, two lines
             </ListRow>
           </div>
-        </SpecimenCell>
-        <SpecimenCell label="Square, between dividers">
-          <Surface variant="base" className="w-full overflow-hidden">
-            <ListRow shape="square" icon={<FolderIcon />} trailing="2m">
-              Idle row
-            </ListRow>
-            <Divider />
-            <ListRow shape="square" icon={<FolderIcon />} selected>
-              Selected row
-            </ListRow>
-            <Divider />
-            <ListRow shape="square" icon={<FolderIcon />} disabled>
-              Disabled row
-            </ListRow>
-            <Divider />
-            <ListRowStatic shape="square" icon={<FolderIcon />} trailing="2m">
-              Static row
-            </ListRowStatic>
-          </Surface>
         </SpecimenCell>
         <SpecimenCell label="ListRowLink">
           <div className="flex w-full flex-col gap-0.5">

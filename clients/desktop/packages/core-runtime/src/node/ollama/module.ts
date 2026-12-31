@@ -19,52 +19,73 @@ import {
 } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import {
-  forwardedOllamaSettings,
   ollamaChildEnvironment,
   ollamaDiscoveryEnvironment,
   type OllamaInstallationStatus,
   type OllamaPreferences,
-  type OllamaProcessControl,
   type OllamaServiceBrand,
   type OllamaServiceHost,
 } from './host';
-import { OllamaRuntimeRecord } from './runtime-record';
 import {
   OllamaPortNotReservedError,
   OllamaServerUnavailableError,
   createOllamaService,
 } from './service';
 
+// ---------------------------------------------------------------------------
+// `core.ollama.*` (CAN-9909 P1): the core daemon serves the Ollama service and
+// is the one writer of the managed `ollama serve` process, its port and the
+// model cache. Electron main reads the state, sends the user's actions, and
+// follows `core.ollama.events` for status, progress, connection analytics and
+// the managed process facts its Remote Control deny registry needs.
+// ---------------------------------------------------------------------------
+
+/** What the daemon supplies; the module adds the call's environment and the stream. */
 export interface CoreOllamaModuleHost {
   readonly platform: NodeJS.Platform;
   readonly brand: OllamaServiceBrand;
+  /**
+   * The daemon's own environment: the base of the executable search (main's
+   * per-call `discovery` adds to it) and of `ollama serve`'s environment.
+   */
   readonly environment: Readonly<Record<string, string | undefined>>;
   readPreferences(): Promise<OllamaPreferences>;
+  /** The saved settings that use `model`; a delete refuses while any do. */
   preferenceUsages(model: string): Promise<readonly string[]>;
   writeConfiguration(update: Partial<OllamaPreferences>): Promise<void>;
   modelCacheFilePath(): string;
-  runtimeRecordFilePath(): string;
-  readonly processes: OllamaProcessControl;
   logWarn(message: string, details?: Record<string, unknown>): void;
+  /**
+   * How long a managed server the core started may run with no
+   * `core.ollama.events` subscriber (the owning desktop's Electron main)
+   * before the core stops it. Defaults to {@link OLLAMA_OWNER_GRACE_MS}.
+   */
   readonly ownerGraceMs?: number;
 }
 
+/**
+ * Electron main follows `core.ollama.events` for as long as it runs, and only
+ * the launching desktop's proven peer holds the grant. A managed server with
+ * no subscriber for this long has lost its owner (the desktop crashed or was
+ * killed without app quit), so the core stops it even while another lease
+ * keeps the daemon up. A reattach inside the grace keeps it running; the
+ * grace is twice main's longest reattach backoff (30 s), and a later
+ * start-capable call starts the server again on demand.
+ */
 export const OLLAMA_OWNER_GRACE_MS = 60_000;
-
-export interface CoreOllamaTurnServer {
-  readonly port: number;
-  release(): void;
-}
 
 export interface CoreOllamaModule {
   installedModelIds(): string[] | undefined;
   readonly module: RuntimeModule;
+  /** Stops the managed server and any install work, as app quit does. */
   shutdown(): Promise<void>;
-  prepareForTurn(request: {
-    readonly api: 'anthropic' | 'responses';
-    readonly model: string;
-    readonly signal: AbortSignal;
-  }): Promise<CoreOllamaTurnServer>;
+  /**
+   * Confirms the Anthropic-compatible API of the server a discovery query
+   * will use and returns its port, inside the module's call context: the
+   * request's forwarded environment and cancellation apply, and no managed
+   * server is started (`reservedPort` null). The desktop prepares the server
+   * first through `core.ollama.server.prepare` under the port it reserved.
+   */
   prepareForClaudeDiscovery(
     context: CanopyHandlerContext,
   ): Promise<{ readonly port: number }>;
@@ -72,6 +93,11 @@ export interface CoreOllamaModule {
 
 const MAX_MESSAGE = 4_096;
 
+/**
+ * The executable a path from main's open-file dialog names (CAN-9909): on
+ * macOS the picked Ollama.app's bundled CLI, and on Windows only a file named
+ * ollama.exe. `validateOllamaExecutable` checks the result.
+ */
 function pickedOllamaExecutable(
   platform: NodeJS.Platform,
   picked: string,
@@ -83,6 +109,7 @@ function pickedOllamaExecutable(
   return picked;
 }
 
+/** Whether a detection changed the executable Ollama sessions run against. */
 function installationMoved(
   before: OllamaInstallationStatus,
   after: OllamaInstallationStatus,
@@ -94,6 +121,7 @@ function installationMoved(
   );
 }
 
+/** Saved settings still use the model, so nothing was deleted (CAN-9905). */
 class OllamaModelInUseError extends Error {
   constructor(readonly blockedByPreferences: readonly string[]) {
     super('Saved settings still use this model. Choose another model first.');
@@ -109,6 +137,11 @@ function boundedMessage(error: unknown): string {
   return message.length > MAX_MESSAGE ? message.slice(0, MAX_MESSAGE) : message;
 }
 
+/**
+ * The service's failures carry its user-facing copy; the dispatcher would
+ * answer an undeclared error as `internal` with a generic message, so every
+ * failure leaves as a declared code with the service's own message.
+ */
 function toOperationError(error: unknown): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   if (error instanceof OllamaModelInUseError)
@@ -139,6 +172,12 @@ function toOperationError(error: unknown): CanopyOperationError {
 export function createCoreOllamaModule(
   options: CoreOllamaModuleHost,
 ): CoreOllamaModule {
+  /**
+   * The call's forwarded environment, main's discovery inputs and reserved
+   * managed port. The store is cleared when the call settles: a child or
+   * timer started inside the call keeps the store object, never the
+   * environment (CAN-5496).
+   */
   const callContext = new AsyncLocalStorage<{
     environment: Readonly<Record<string, string>> | undefined;
     discovery: CoreOllamaDiscovery | undefined;
@@ -149,16 +188,14 @@ export function createCoreOllamaModule(
   const ownerGraceMs = options.ownerGraceMs ?? OLLAMA_OWNER_GRACE_MS;
   let ownerGrace: ReturnType<typeof setTimeout> | null = null;
   let stopping = false;
-  let turnsHeld = 0;
-  let forwarded: {
-    readonly environment: Readonly<Record<string, string>> | undefined;
-    readonly discovery: CoreOllamaDiscovery | undefined;
-  } = { environment: undefined, discovery: undefined };
+  /**
+   * Arms the owner grace while a managed server runs with no events
+   * subscriber, and disarms it once one attaches or nothing runs.
+   */
   const watchOwner = (): void => {
     const orphaned =
       !stopping &&
       listeners.size === 0 &&
-      turnsHeld === 0 &&
       service.peekManagedProcesses().length > 0;
     if (!orphaned) {
       if (ownerGrace !== null) clearTimeout(ownerGrace);
@@ -168,7 +205,7 @@ export function createCoreOllamaModule(
     if (ownerGrace !== null) return;
     ownerGrace = setTimeout(() => {
       ownerGrace = null;
-      if (stopping || listeners.size > 0 || turnsHeld > 0) return;
+      if (stopping || listeners.size > 0) return;
       if (service.peekManagedProcesses().length === 0) return;
       options.logWarn(
         'Stopping the managed Ollama server: its desktop owner is gone.',
@@ -185,20 +222,20 @@ export function createCoreOllamaModule(
     for (const listener of Array.from(listeners)) {
       try {
         listener(item);
-      } catch {}
+      } catch {
+        // A failing stream listener must never block sibling subscribers.
+      }
     }
   };
 
   const host: OllamaServiceHost = {
     platform: options.platform,
     brand: options.brand,
-    processes: options.processes,
-    runtimeRecord: new OllamaRuntimeRecord(
-      () => options.runtimeRecordFilePath(),
-      (message, details) => options.logWarn(message, details),
-    ),
     readPreferences: () => options.readPreferences(),
     writeConfiguration: (update) => options.writeConfiguration(update),
+    // The executable search reads the daemon's own environment plus main's
+    // trusted per-call discovery inputs; the call's forwarded (saved user)
+    // settings reach only `ollama serve`, through a filter.
     environment: () => options.environment,
     discoveryEnvironment: () =>
       ollamaDiscoveryEnvironment(
@@ -257,13 +294,20 @@ export function createCoreOllamaModule(
   });
 
   let used = false;
+  /**
+   * Runs `work` with the call's forwarded environment, main's discovery
+   * inputs and, for a start-capable call, the managed port main reserved;
+   * maps failures.
+   */
   const run = async <T>(
-    context: Pick<CanopyHandlerContext, 'execution' | 'signal'>,
+    context: CanopyHandlerContext,
     work: () => Promise<T>,
     reservedPort: number | null = null,
     discovery: CoreOllamaDiscovery | undefined = undefined,
   ): Promise<T> => {
     used = true;
+    // A call is the desktop still using Ollama: an armed owner grace starts
+    // over, so a server in use is not stopped while its follower reattaches.
     if (ownerGrace !== null) {
       clearTimeout(ownerGrace);
       ownerGrace = null;
@@ -275,23 +319,18 @@ export function createCoreOllamaModule(
       reservedPort: number | null;
       signal: AbortSignal | undefined;
     } = {
-      environment: context.execution?.childEnvironment ?? forwarded.environment,
-      discovery: discovery ?? forwarded.discovery,
+      environment: context.execution?.childEnvironment,
+      discovery,
       reservedPort,
       signal: context.signal,
-    };
-    forwarded = {
-      environment: context.execution
-        ? forwardedOllamaSettings(
-            context.execution.childEnvironment,
-            options.platform,
-          )
-        : forwarded.environment,
-      discovery: store.discovery,
     };
     try {
       return await callContext.run(store, work);
     } catch (error) {
+      // An abandoned call's aborted request is a cancel, not an Ollama
+      // failure; the service's own typed refusals keep their codes. fetch
+      // rejects with the signal's reason (the dispatcher's abort source), or
+      // an AbortError when the signal carries none.
       if (
         context.signal.aborted &&
         (error === context.signal.reason ||
@@ -317,12 +356,16 @@ export function createCoreOllamaModule(
       {
         name: 'core.ollama',
         plane: 'core',
+        // The daemon's stop takes the managed server it started with it, so
+        // no `ollama serve` outlives its one writer.
         stop: {
           4: async (): Promise<void> => {
             stopping = true;
             if (ownerGrace !== null) clearTimeout(ownerGrace);
             ownerGrace = null;
             listeners.clear();
+            // A daemon nothing asked about Ollama has no server to stop and
+            // must not initialize the service (detection) on its way out.
             if (used) await service.shutdown('app-quit');
           },
         },
@@ -368,6 +411,8 @@ export function createCoreOllamaModule(
             params.reservedPort,
             params.discovery,
           ),
+        // CAN-9905: the daemon refuses a model saved settings use, and asks
+        // main to end that model's sessions before it deletes it.
         'core.ollama.model.remove': (params, context) =>
           run(
             context,
@@ -381,6 +426,8 @@ export function createCoreOllamaModule(
             params.reservedPort,
             params.discovery,
           ),
+        // CAN-9909: a saved connection change ends every Ollama session, as
+        // main's handler did after the call; main ends them on the item.
         'core.ollama.configuration.set': (params, context) =>
           run(
             context,
@@ -395,6 +442,8 @@ export function createCoreOllamaModule(
             null,
             params.discovery,
           ),
+        // `path` is what main's open-file dialog returned; a validated pick
+        // that is now the installation ends every Ollama session.
         'core.ollama.executablePath.set': (params, context) =>
           run(
             context,
@@ -411,6 +460,7 @@ export function createCoreOllamaModule(
             null,
             params.discovery,
           ),
+        // A detection that moved the executable ends every Ollama session.
         'core.ollama.installation.detect': (params, context) =>
           run(
             context,
@@ -436,6 +486,7 @@ export function createCoreOllamaModule(
               const state = await service.install((progress) =>
                 publish({ kind: 'installProgress', progress }),
               );
+              // A moved executable ends every Ollama session (CAN-9905).
               if (state.installation.path !== before)
                 publish({ kind: 'providerModelsChanged' });
               return state;
@@ -472,8 +523,7 @@ export function createCoreOllamaModule(
           ),
         'core.ollama.shutdown': (_params, context) =>
           run(context, async () => {
-            if (turnsHeld === 0) await service.shutdown('app-quit');
-            else await service.cancelInstallation();
+            await service.shutdown('app-quit');
             return {};
           }),
       },
@@ -505,50 +555,6 @@ export function createCoreOllamaModule(
     installedModelIds: () =>
       service.peekInstalledModels()?.map((model) => model.id),
     shutdown: () => service.shutdown('app-quit'),
-    prepareForTurn: async ({ api, model, signal }) => {
-      let held = true;
-      const release = (): void => {
-        if (!held) return;
-        held = false;
-        turnsHeld -= 1;
-        watchOwner();
-      };
-      turnsHeld += 1;
-      const prepare = async (retried = false): Promise<number> => {
-        const configured = await run({ signal }, async () => {
-          await service.initialize();
-          return (await service.getState()).port;
-        });
-        return run(
-          { signal },
-          async () => {
-            await service.ensureServerRunning('chat');
-            if (api === 'anthropic')
-              await service.assertAnthropicCompatibleApi();
-            else await service.assertResponsesCompatibleApi();
-            await service.assertInstalled(model);
-            const { port } = await service.getState();
-            if (port !== configured) throw new OllamaPortNotReservedError();
-            return port;
-          },
-          configured,
-        ).catch((error: unknown) => {
-          if (
-            retried ||
-            !(error instanceof CanopyOperationError) ||
-            error.payload.code !== 'core.ollama.portNotReserved'
-          )
-            throw error;
-          return prepare(true);
-        });
-      };
-      try {
-        return { port: await prepare(), release };
-      } catch (error) {
-        release();
-        throw error;
-      }
-    },
     prepareForClaudeDiscovery: (context) =>
       run(context, async () => {
         await service.assertAnthropicCompatibleApi();

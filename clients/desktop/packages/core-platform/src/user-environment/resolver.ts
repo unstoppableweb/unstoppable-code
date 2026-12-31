@@ -32,8 +32,11 @@ import type {
   UserLocale,
 } from './types';
 
+/** Stale-while-revalidate TTL (as main's config-paths and git-read selection). */
 export const USER_ENVIRONMENT_TTL_MS = 5 * 60_000;
+/** [SEC] At most one forced capture per this interval. */
 export const USER_ENVIRONMENT_FORCED_INTERVAL_MS = 30_000;
+/** No consumer waits longer than this for a capture. */
 export const USER_ENVIRONMENT_READY_CAP_MS = 10_000;
 
 const DARWIN_DEFAULT_PATH = POSIX_SYSTEM_PATH;
@@ -69,6 +72,7 @@ function posixDefault(os: PlatformOperatingSystem): readonly string[] {
   return os === 'darwin' ? DARWIN_DEFAULT_PATH : LINUX_DEFAULT_PATH;
 }
 
+/** User entries, then the daemon's own PATH, then the POSIX system dirs. */
 function withSystem(
   os: PlatformOperatingSystem,
   entries: readonly string[],
@@ -82,6 +86,16 @@ function withSystem(
   ]);
 }
 
+/**
+ * One resolver per daemon process. It reads the user's PATH itself, never
+ * from main ([SEC] one trust boundary; no main fallback), keeps it in memory
+ * only ([SEC] no on-disk PATH-injection point) and hands it out as a value
+ * ([SEC] the daemon's own process.env is never written).
+ *
+ * dispose() (CAN-10348): no new capture starts; an in-flight capture is
+ * killed and never updates the value; ready() rejects; snapshot() keeps
+ * returning the last value. Best-effort and never throws.
+ */
 export function createUserEnvironmentResolver(options: {
   readonly os: PlatformOperatingSystem;
   readonly io: UserEnvironmentIo;
@@ -114,6 +128,7 @@ export function createUserEnvironmentResolver(options: {
   let attemptedAt: number | undefined;
   let forcedAt: number | undefined;
   let inflight: Promise<void> | undefined;
+  // CAN-10348: dispose aborts it; an aborted resolver starts no capture.
   const lifetime = new AbortController();
 
   async function captureLoginShell(): Promise<Outcome> {
@@ -169,9 +184,11 @@ export function createUserEnvironmentResolver(options: {
     const machinePath = machineValues.get('PATH');
     if (machinePath === undefined)
       return { ok: false, reason: 'registry_unreadable' };
+    // Disposed after the machine query: start no second one.
     if (lifetime.signal.aborted) return { ok: false, reason: 'timeout' };
     const user = await query(USER_ENVIRONMENT_KEY);
     if (user.kind === 'timeout') return { ok: false, reason: 'timeout' };
+    // A user with no HKCU Path is normal, not a failure.
     const userValues =
       user.kind === 'exit' && user.code === 0
         ? parseRegValues(user.stdout)
@@ -218,6 +235,7 @@ export function createUserEnvironmentResolver(options: {
     } catch {
       outcome = { ok: false, reason: 'spawn_failed' };
     }
+    // Disposed mid-capture: keep the current value and report nothing.
     if (lifetime.signal.aborted) return;
     const resolvedAt = io.now();
     let status: 'resolved' | 'fallback' | 'kept_last_good';
@@ -231,6 +249,7 @@ export function createUserEnvironmentResolver(options: {
       };
       status = 'resolved';
     } else if (lastGood !== undefined) {
+      // Parity with main: a failed refresh keeps the previous good value.
       current = lastGood;
       status = 'kept_last_good';
     } else {
@@ -257,6 +276,7 @@ export function createUserEnvironmentResolver(options: {
       status,
       ...(outcome.ok ? {} : { reason: outcome.reason }),
       os,
+      // A validated, known shell name: never the full path.
       ...(shell === undefined
         ? {}
         : { shellBasename: path.posix.basename(shell) }),
@@ -317,7 +337,9 @@ export function createUserEnvironmentResolver(options: {
   function dispose(): void {
     try {
       lifetime.abort();
-    } catch {}
+    } catch {
+      // Best-effort: a stop never fails on it.
+    }
   }
 
   return { snapshot, ready, dispose };

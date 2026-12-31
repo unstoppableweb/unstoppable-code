@@ -42,6 +42,8 @@ const payloadSchema = z.object({
   ),
 });
 
+/** Commit covers all source/config bytes. Resource bytes cover local grammar overrides;
+ * the version covers extraction semantics. Never key on a moving branch name. */
 export async function beforeCacheIdentity(
   input: {
     rootPath: string;
@@ -77,6 +79,7 @@ export async function beforeCacheIdentity(
         scopedPaths,
         schema: CODE_GRAPH_SCHEMA_VERSION,
         extractor: CODE_GRAPH_EXTRACTOR_VERSION,
+        // Before graphs intentionally use built-in grammars, matching the uncached path.
         grammarConfig: CODE_GRAPH_GRAMMARS,
       }),
     );
@@ -120,6 +123,7 @@ export function readBeforeCache(
   key: string,
 ): BeforeGraphResult | null {
   return withCache(cachePath, (db) => {
+    // Expiry applies on reads too. Bounded payload reads reject corrupt/foreign entries.
     db.prepare('DELETE FROM before_facts_v1 WHERE created_at < ?').run(
       Date.now() - MAX_AGE_MS,
     );

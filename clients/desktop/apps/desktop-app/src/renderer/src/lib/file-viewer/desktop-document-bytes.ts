@@ -2,10 +2,6 @@ import { DOCUMENT_PREVIEW_MAX_BYTES } from '@canopy/protocol/document-preview';
 import type { FileDocumentBytesResponse } from '@canopy/desktop-shared/types';
 import type { FileDocumentBytesResult } from '@canopy/ui-app';
 
-const SECRET_VIEW_REFUSAL = /\bSecretView(?:Unavailable|Hidden)Error:/;
-const SECRET_VIEW_REFUSAL_COPY =
-  "This file isn't shown because it may contain secrets an agent was given.";
-
 function assertNotAborted(signal: AbortSignal): void {
   if (signal.aborted)
     throw new DOMException('Document preview was aborted.', 'AbortError');
@@ -26,11 +22,11 @@ export async function resolveDesktopDocumentBytes(
     if (result.bytes.byteLength > maxBytes) {
       return { status: 'too-large', maxBytes };
     }
+    // Copy the view, not its possibly larger backing store. IPC itself is
+    // structured-cloned and cannot be cancelled by this renderer signal.
     return { status: 'ready', bytes: new Uint8Array(result.bytes).buffer };
-  } catch (error) {
+  } catch {
     assertNotAborted(signal);
-    return error instanceof Error && SECRET_VIEW_REFUSAL.test(error.message)
-      ? { status: 'failed', message: SECRET_VIEW_REFUSAL_COPY }
-      : { status: 'failed' };
+    return { status: 'failed' };
   }
 }

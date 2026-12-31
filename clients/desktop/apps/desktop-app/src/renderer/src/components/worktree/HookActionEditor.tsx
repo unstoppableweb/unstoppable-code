@@ -104,9 +104,24 @@ interface HookActionEditorProps {
   pluginSelectionMode: 'portable' | 'full';
   chatContext?: ConfigurationComposerContext;
   onBlockedChange?: (blocked: boolean) => void;
+  /**
+   * Repo cwd for project-scope pipeline discovery. When provided, the
+   * pipeline picker also lists project pipelines under
+   * `<cwd>/.canopy/pipelines/`.
+   */
   pipelineDiscoveryCwd?: string;
+  /**
+   * Shows one part of the editor, for a page that opens each hook on its
+   * own: a trigger name shows that trigger's actions, `null` shows only the
+   * form that adds a hook. Omitted shows every trigger and the form.
+   */
   visibleTrigger?: string | null;
+  /**
+   * `stack` frames each trigger and the add form as cards. `settings` drops
+   * those frames for a page that already titles the hook.
+   */
   layout?: 'stack' | 'settings';
+  /** Called after the add form adds an action to `trigger`. */
   onActionAdded?: (trigger: string) => void;
 }
 
@@ -562,6 +577,7 @@ function PipelineActionFields({
             Loading workflow definition…
           </div>
         )}
+        {/* Settings never show a raw exception: our own sentence. */}
         <ErrorBanner
           errorSource="pipeline-action-fields-load"
           className=""
@@ -649,6 +665,10 @@ function PipelineActionFields({
               const inputType = def.type ?? 'string';
               const typedWidget = hasTypedWidget(def);
               const raw = isRawForKey(key, def);
+              // `PipelineInputDef.default` is widened to `PipelineInputValue`
+              // for `json` inputs, so structured defaults must be serialized
+              // rather than stringified — `String({})` renders
+              // `[object Object]`. Scalars are unchanged.
               const defaultPlaceholder = formatPipelineInputDefault(
                 def.default,
               );
@@ -856,6 +876,9 @@ function HookActionFields(props: {
     variableName: string,
     field: 'command' | 'if-command',
   ): void => {
+    // Pipeline-action editing UI is owned by the frontend phase; the
+    // transport layer treats variable insertion as a no-op for pipeline
+    // actions since they have no command/prompt textareas.
     if (action.type === 'pipeline') {
       return;
     }
@@ -972,6 +995,9 @@ function HookActionFields(props: {
     );
   }
 
+  // Hook actions may name a pipeline model alias ($default-codex); resolve it
+  // so provider derivation, thinking-level validation, and the model picker
+  // all reflect the model the alias targets.
   const resolvedModel = action.model
     ? resolvePipelineModelAliasLenient(action.model)
     : undefined;
@@ -1074,6 +1100,7 @@ function HookActionFields(props: {
   );
 }
 
+/** One trigger's block: a hairline box in the stacked layout. */
 function TriggerFrame({
   framed,
   children,
@@ -1090,6 +1117,7 @@ function TriggerFrame({
   );
 }
 
+/** One action's box, tinted in both layouts. */
 function ActionFrame({
   framed,
   children,
@@ -1112,6 +1140,7 @@ function ActionFrame({
   );
 }
 
+/** The add-action form: a dashed placeholder in the stacked layout. */
 function AddFormFrame({
   framed,
   children,
@@ -1175,6 +1204,7 @@ export function HookActionEditor(props: HookActionEditorProps): JSX.Element {
           SUPPORTED_HOOK_TRIGGERS[0] ??
           'pr:create'),
   );
+  // A page for one hook keeps its add form behind "Add another action".
   const [addFormOpen, setAddFormOpen] = useState(
     typeof visibleTrigger !== 'string',
   );

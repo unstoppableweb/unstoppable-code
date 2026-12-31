@@ -62,6 +62,28 @@ import {
 } from './catalog-collection-package-install';
 import { createDaemonCollectionResourceContextGuard } from './resource-context-ports';
 
+/*
+ * CAN-9911 S-E1: core.catalog.entry.delete (both modes) and
+ * core.catalog.entry.get `read: "management"` for local Collections, over
+ * the daemon's one Collection store (T02) and its operation ledger. Electron
+ * main keeps its subscribers and sends only the entry id and the revision or
+ * hash it read. Since the S-E2 cutover the daemon alone checks the resource
+ * context: under enforcement it refuses the stored bytes modes, as main did,
+ * and declines a shared source, whose hosted share main re-authorizes.
+ *
+ * CAN-9911 S-E2: also core.catalog.entry.get `read: "entry"` and
+ * core.catalog.entry.upsert without a shared revision, behind the resource
+ * context guard and a fence on the daemon's account epoch, with members
+ * resolved against the daemon's own catalog. Declined to main before any
+ * effect: a shared source or skill members (main's organization skill
+ * filters) under enforcement, an installed Collection, and any member the
+ * daemon can't resolve (main's hosted account connections and managed
+ * plugins may).
+ *
+ * CAN-9911 L5: core.catalog.collection.duplicate behind the same guard and
+ * fence; a shared source under enforcement is declined to main.
+ */
+
 const DELETE = 'core.catalog.entry.delete' as const;
 const GET = 'core.catalog.entry.get' as const;
 const UPSERT = 'core.catalog.entry.upsert' as const;
@@ -70,6 +92,7 @@ const DUPLICATE = 'core.catalog.collection.duplicate' as const;
 const PACKAGE_INSTALL = 'core.catalog.collection.package.install' as const;
 const APPLY_SHARED_UPDATE =
   'core.catalog.collection.sharedUpdate.apply' as const;
+/** A stored config that can't be read, never confused with a revision. */
 const UNREADABLE = Symbol('unreadable');
 
 const refuse = (
@@ -78,6 +101,7 @@ const refuse = (
 ): CanopyOperationError =>
   new CanopyOperationError({ kind, message, retry: { kind: 'never' } });
 
+/** Only the launching desktop's proven peer, which runs main's checks first. */
 function assertPeer(context: CanopyHandlerContext): void {
   if (!context.caller.grants.includes(CATALOG_COLLECTION_STORE_GRANT))
     throw refuse(
@@ -86,6 +110,7 @@ function assertPeer(context: CanopyHandlerContext): void {
     );
 }
 
+/** The stored config with a revision, as main's store reads it. */
 async function readStored(
   store: CollectionStore,
   id: string,
@@ -102,6 +127,7 @@ async function readStored(
     : UNREADABLE;
 }
 
+/** Whether every member is one of the installed refs. */
 function resolves(
   members: CatalogCollectionMembers,
   refs: CatalogSelectionRefs,
@@ -137,6 +163,7 @@ function storeHost(store: CollectionStore): Pick<
   CoreCollectionEntryHost,
   'delete' | 'readManagement' | 'deleteCorrupt'
 > & {
+  /** S-E2: the local entry's create and replace, fenced before the write. */
   writes(
     fence: () => Promise<void>,
     createId: string,
@@ -186,6 +213,7 @@ function storeHost(store: CollectionStore): Pick<
       if (state.status === 'missing') return { status: 'missing' };
       if (state.status === 'corrupt')
         return { status: 'corrupt', storedBytesHash: state.storedBytesHash };
+      // Repaired between the two reads: answer its revision once it reads.
       const repaired = await revised(id);
       if (repaired === null) return { status: 'missing' };
       return repaired === UNREADABLE
@@ -273,14 +301,19 @@ function storeHost(store: CollectionStore): Pick<
 
 export function createDaemonCatalogCollectionEntries(options: {
   receipts?: CollectionReceiptChannel;
+  /** The daemon's one Collection store (T02), never a second queue. */
   store: CollectionStore;
+  /** The daemon's operation ledger, which main's own catalog runs share. */
   operations: OperationServicePort;
+  /** CAN-9911 R1: what the daemon's resource context guard reads. */
   workspaceContext?: RuntimeModule;
   cloudAccount?: DaemonCloudAccountServices;
   cloud?: DaemonCloudEndpoint;
   fetch?: typeof globalThis.fetch;
   dataRoot?: string;
+  /** S-E2: the daemon's catalog reads, which entry members resolve against. */
   pluginReads?: RuntimeModule;
+  /** CAN-9911 L5: Collection package install and shared-update ports. */
   mcpServerRepository?: McpServerDiskRepository;
   skillPort?: DaemonSkillCollectionPort;
   packageInstallWriter?: PipelinePackageInstallWriter;
@@ -309,6 +342,9 @@ export function createDaemonCatalogCollectionEntries(options: {
             const enforced = guard.enforced();
             let priorSource: CapturedCollectionContextFence['priorSource'];
             if (captureOpts?.localId !== undefined) {
+              // CAN-9911 I-R3.1: use the receipt-aware management guard (which
+              // authorizes both receipted and unreceipted Collections without
+              // blindly declining every installed Collection back to main).
               await guard.assertLocalCollectionManagement(
                 captureOpts.localId,
                 signal,
@@ -332,6 +368,7 @@ export function createDaemonCatalogCollectionEntries(options: {
               if (after.accountEpoch !== before.accountEpoch) {
                 throw new ResourceContextRefusal('access-removed', true);
               }
+              // The policy plane turned on or off: the receipt decision moved.
               if (guard.enforced() !== enforced) {
                 throw new ResourceContextRefusal('context-mismatch', false);
               }
@@ -393,6 +430,7 @@ export function createDaemonCatalogCollectionEntries(options: {
         }
       : options.cloud
         ? {
+            // SEC C1: fail closed in hosted mode if context guard dependencies are absent.
             capture: (): Promise<never> =>
               Promise.reject(
                 refuse(
@@ -431,6 +469,8 @@ export function createDaemonCatalogCollectionEntries(options: {
     : undefined;
   const storeIdOf = (entryId: string): string =>
     entryId.slice(collectionEntryId('').length);
+  // A refusal is the op's own entryUnreadable; a policy denial is
+  // permission_denied, so main records it as its own.
   const refused = (error: unknown): unknown =>
     error instanceof ResourceContextRefusal
       ? new CanopyOperationError({
@@ -458,6 +498,7 @@ export function createDaemonCatalogCollectionEntries(options: {
         throw refused(error);
       });
     if (!guard?.enforced()) return;
+    // Refused before any read, so a refused caller learns nothing of the bytes.
     const stored = storedBytes
       ? UNREADABLE
       : await readStored(options.store, id);
@@ -470,6 +511,7 @@ export function createDaemonCatalogCollectionEntries(options: {
       });
     if (stored?.sharedSource) notHere();
   };
+  // S-E2: the guard before an entry read or write, and its fence.
   const entryGuarded = async (
     id: string,
     signal: AbortSignal,
@@ -487,6 +529,7 @@ export function createDaemonCatalogCollectionEntries(options: {
         }),
     };
   };
+  // The daemon's own catalog, whose rows carry the refs; without it, main.
   const installed = async (
     context: CanopyHandlerContext,
   ): Promise<CatalogSelectionRefs> => {
@@ -516,12 +559,14 @@ export function createDaemonCatalogCollectionEntries(options: {
     readImportReadiness: notHere,
     install: notHere,
   };
+  // One owner per kind: main's owner session registers core.catalog here.
   const runs = new CatalogMutationRuns({ ...options, ownerRegistered: true });
   const handlers = createCoreCollectionEntryHandlers({
     host: base,
     runs,
     installed: notHere,
   });
+  /** One call's handlers over what it read, checked and resolved. */
   const entryHandlers = (
     refs: CatalogSelectionRefs,
     fence: () => Promise<void>,
@@ -555,6 +600,7 @@ export function createDaemonCatalogCollectionEntries(options: {
       queries: {
         [GET]: async (params, context) => {
           assertPeer(context);
+          // Declined before any read: `importReadiness` stays in main.
           if (params.read === 'importReadiness') return notHere();
           if (params.read === 'management') {
             await guarded(params.entryId, context.signal);
@@ -596,6 +642,7 @@ export function createDaemonCatalogCollectionEntries(options: {
         },
         [UPSERT]: async (params, context) => {
           assertPeer(context);
+          // Applying a shared revision stays in main.
           if (params.sharedRevision !== null) return notHere();
           const id =
             params.entryId === null ? randomUUID() : storeIdOf(params.entryId);
@@ -655,13 +702,21 @@ export function createDaemonCatalogCollectionEntries(options: {
         },
         [IMPORT]: async (params, context) => {
           assertPeer(context);
+          // CAN-9911 L5: `mode: 'install'` runs on core-daemon; `analyze` and
+          // `commit` share main's in-process analysis map until #14977 lands.
           if (params.mode !== 'install') return notHere();
           if (!packageService) return notHere();
+          // 1. Check existing receipts first so retries replay without extra
+          // Cloud reads.
           const receiptState = await runs.receiptState({
             kind: IMPORT,
             context,
             params,
           });
+          // 2. For a fresh key, validate the local target BEFORE Cloud reads
+          // and complete capability preflight BEFORE admitting any receipt so
+          // transient read failures or desktop hand-offs never poison the
+          // shared ledger (CAN-9911 I-R2.3).
           let prefetched:
             | Awaited<ReturnType<typeof packageService.preflightInstallEntry>>
             | undefined;

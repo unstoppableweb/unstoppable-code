@@ -19,9 +19,11 @@ export interface PipelineRunStepTreeProps {
   readonly groups: readonly PipelineRunDetailJobGroup[];
   readonly selected: PipelineRunStepTreeSelection | null;
   readonly onSelect: (selection: PipelineRunStepTreeSelection) => void;
+  /** Opens a step's child run in a full view of its own (CAN-6868). */
   readonly onOpenChild?: (executionId: string) => void;
 }
 
+/** What a step's child row needs from the tree. */
 interface ChildRowState {
   readonly expanded: ReadonlySet<string>;
   readonly onToggle: (key: string) => void;
@@ -73,6 +75,7 @@ function StepButton({
   const { child } = entry.step;
   const key = pipelineRunStepKey(entry.job_id, entry.step.step_id);
   const onOpen = childRows.onOpen;
+  // A step's child run sits under its step, its status beside its name.
   const withChild =
     child === undefined ? (
       row
@@ -107,9 +110,15 @@ function StepButton({
         </div>
       </div>
     );
+  // A matrix variant's steps sit one level in, under the variant's heading.
   return indented ? <div className="pl-3">{withChild}</div> : withChild;
 }
 
+/**
+ * Job-grouped step tree. Jobs head their own steps; matrix variants nest one
+ * level below their logical job. See `buildPipelineRunDetailJobs` for why one
+ * level is the ceiling.
+ */
 export function PipelineRunStepTree({
   groups,
   selected,
@@ -139,7 +148,7 @@ export function PipelineRunStepTree({
           data-testid={`pipeline-run-job-${group.job_id}`}
         >
           <div className="flex items-center justify-between gap-2 px-2 py-1">
-            <span className="truncate text-2xs font-medium fg-secondary">
+            <span className="truncate text-2xs font-semibold fg-secondary">
               {group.name}
             </span>
             <span className={pipelineRunDetailStatusClassName(group.status)}>

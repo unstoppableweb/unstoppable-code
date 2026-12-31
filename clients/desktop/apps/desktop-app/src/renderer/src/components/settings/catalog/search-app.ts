@@ -1,15 +1,21 @@
-import { COMPUTER_NAME_LABEL } from '@canopy/protocol/ui-labels';
 import { brandText } from '@/lib/brand';
 import { COMMAND_DEFINITIONS, type CommandId } from '@/lib/keyboardShortcuts';
 import { SHORTCUT_SECTIONS } from '../keyboardShortcutSections';
 import type { DesktopSettingsSearchEntry } from './types';
 
+/**
+ * Commands of Labs pages: the Shortcuts tab lists them only while
+ * their page is on, so search leaves them out.
+ */
 const LABS_PAGE_COMMAND_IDS: ReadonlySet<CommandId> = new Set<CommandId>([
   'navigate-audit',
   'navigate-statistics',
-  'stash-prompt',
 ]);
 
+/**
+ * Every in-app shortcut row, from the same table the tab draws, so a row's
+ * name and its search entry never drift apart.
+ */
 const SHORTCUT_ENTRIES: readonly DesktopSettingsSearchEntry[] =
   SHORTCUT_SECTIONS.flatMap((section) =>
     section.commandIds
@@ -33,6 +39,7 @@ const SHORTCUT_ENTRIES: readonly DesktopSettingsSearchEntry[] =
       }),
   );
 
+/** Search entries for the general, appearance, shortcuts, voice, privacy, remote tabs. */
 export const APP_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   {
     id: 'general-launch-at-login',
@@ -51,6 +58,7 @@ export const APP_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     scrollTo: 'settings-dictation',
     shown: (facts) => facts.dictation && !facts.voice,
   },
+  // The Voice tab (CAN-8467): read aloud, its voices, and Dictation.
   {
     id: 'voice-dictation',
     label: 'Dictation',
@@ -91,6 +99,9 @@ export const APP_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     tabId: 'about',
     keywords:
       'About check for updates automatically download updates automatically notify',
+    // The section, not the row: a local-only build has no update feed, so
+    // the About page leaves the row out and its Version row says why. Only
+    // the page reads the build profile (docs/local-only-build.md).
     scrollTo: 'settings-version-and-updates',
   },
   {
@@ -217,14 +228,6 @@ export const APP_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
       'all activity sync status usage metadata plans session summaries transcripts telemetry sharing',
     scrollTo: 'telemetry-sharing-share-activity',
     shown: (facts) => facts.telemetrySharing,
-  },
-  {
-    id: 'remote-computer-name',
-    label: COMPUTER_NAME_LABEL,
-    tabId: 'remote',
-    keywords: 'remote control rename device host name hostname',
-    scrollTo: 'settings-remote-access-computer-name-row',
-    shown: (facts) => facts.remoteSignedIn,
   },
   {
     id: 'remote-allow-incoming',

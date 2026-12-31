@@ -40,6 +40,25 @@ import {
 import type { GitCloneProgressUpdate } from './git-clone-progress';
 import { sendToAllWindows } from './window-send';
 
+/**
+ * Electron main's daemon route for interactive Add-project clone jobs
+ * (CAN-9912):
+ * - `clone-jobs:list` -> `core.cloneJob.list`
+ * - `clone-jobs:background` -> `core.cloneJob.background`
+ * - `clone-jobs:cancel` -> `core.cloneJob.cancel`
+ * - `clone-jobs:dismiss` -> `core.cloneJob.dismiss`
+ * - `core.cloneJob.events` stream -> `clone-jobs:changed` renderer broadcast
+ *   and host-side cancel signal propagation
+ * - `core.cloneJob.report` -> host-tracked clone lifecycle synchronization
+ *   while `workspace:add-from-remote` executes checkout work in Electron main
+ *
+ * Selected on macOS, Linux, and Windows (`win32: true`). When the daemon is
+ * unavailable, unadvertised, or refuses a non-proven peer, ephemeral in-memory
+ * clone job tracking falls back to the portable `DaemonCloneJobRegistry`
+ * in-process while recording reachability.
+ */
+
+/** Which hosts track clone jobs on core-daemon. macOS, Linux and Windows. */
 export const DAEMON_CLONE_JOBS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -62,6 +81,10 @@ const SHUTDOWN_TIMEOUT_MS = 5_000;
 export interface RunCloneJobInput {
   readonly id: string;
   readonly remoteUrl: string;
+  /**
+   * Keep a partial checkout when the clone fails or the app shuts down,
+   * for recovery. An explicit Cancel still removes it.
+   */
   readonly preserveDestinationOnFailure?: boolean;
 }
 
@@ -79,10 +102,11 @@ interface ActiveDaemonCloneJob {
   queue: Promise<void>;
 }
 
-const owner = new AbortController();
+let owner = new AbortController();
 let eventsClose: (() => void) | null = null;
 let eventsPending: Promise<boolean> | null = null;
 let fallbackRegistry: DaemonCloneJobRegistry | null = null;
+let fallbackUnsubscribe: (() => void) | null = null;
 const activeDaemonJobs = new Map<string, ActiveDaemonCloneJob>();
 
 export function daemonCloneJobForSignal(
@@ -101,6 +125,7 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
+/** Reads only local state: a host the table selects. */
 export function selectDaemonCloneJobs(): boolean {
   const platform = hostPlatform();
   return platform !== null && DAEMON_CLONE_JOBS_PLATFORMS[platform] === true;
@@ -120,7 +145,7 @@ function getFallbackRegistry(): DaemonCloneJobRegistry {
       removeDirectory: removeCloneDirectory,
       now: Date.now,
     });
-    fallbackRegistry.subscribe((jobs) => {
+    fallbackUnsubscribe = fallbackRegistry.subscribe((jobs) => {
       broadcastCloneJobs(jobs);
     });
   }
@@ -200,6 +225,9 @@ function handleEventsBatch(jobs: CloneJobSnapshot[]): void {
     if (job.status === 'cancelling') {
       const active = activeDaemonJobs.get(job.id);
       if (active && !active.finishing) {
+        // Once local `finishing()` has run, workspace publication is past
+        // the point of no return, so a racing `cancelling` event is ignored
+        // and the daemon reconciles when the `finishing`/`succeed` report lands.
         triggerLocalCancel(active);
       }
     }
@@ -274,6 +302,7 @@ async function sendReportBestEffort(
     }
     return result;
   } catch {
+    // Mid-job report failures never abort or crash the running checkout.
     return null;
   }
 }
@@ -292,6 +321,11 @@ async function runFallbackCloneJob<T extends { id: string; name: string }>(
   }
 }
 
+/**
+ * Tracks an interactive Add-project clone job in core-daemon where selected
+ * and reachable, synchronizing progress/lifecycle via `core.cloneJob.report`
+ * and receiving cancel/snapshot broadcasts via `core.cloneJob.events`.
+ */
 export async function runCloneJobInDaemon<
   T extends { id: string; name: string },
 >(
@@ -485,7 +519,9 @@ export async function runCloneJobInDaemon<
       }
       try {
         await active.releaseRemovedDestination?.();
-      } catch {}
+      } catch {
+        // The reservation stays held; launch recovery reports it.
+      }
     }
     if (cancelled && !active.finishing) {
       await sendReportBestEffort(activeSession, {
@@ -506,6 +542,10 @@ export async function runCloneJobInDaemon<
   }
 }
 
+/**
+ * Lists live clone jobs from core-daemon where selected and reachable, else
+ * reads the in-process fallback registry.
+ */
 export async function listCloneJobsInDaemon(): Promise<CloneJobSnapshot[]> {
   await drainActiveReportQueues();
   if (!selectDaemonCloneJobs() || getElectronDaemonHealth().isLatched()) {
@@ -550,6 +590,10 @@ export async function listCloneJobsInDaemon(): Promise<CloneJobSnapshot[]> {
   }
 }
 
+/**
+ * Marks a running clone job as backgrounded on core-daemon where selected and
+ * reachable, else updates the in-process fallback registry.
+ */
 export async function backgroundCloneJobInDaemon(
   jobId: string,
 ): Promise<boolean> {
@@ -594,6 +638,11 @@ export async function backgroundCloneJobInDaemon(
   }
 }
 
+/**
+ * Cancels a running clone job via core-daemon where selected and reachable,
+ * waiting for cleanup to settle; falls back to aborting any local job if the
+ * daemon is unavailable.
+ */
 export async function cancelCloneJobInDaemon(jobId: string): Promise<void> {
   await drainActiveReportQueues();
   if (hasFallbackJob(jobId)) {
@@ -631,6 +680,8 @@ export async function cancelCloneJobInDaemon(jobId: string): Promise<void> {
         ? markUnreachable(error, 'connection_lost')
         : error;
     }
+    // If the daemon restarted or failed an orphaned entry while this host's
+    // local clone is still running (and not finishing), cancel locally too.
     await abortLocalIfActive();
   } catch (error) {
     const reason = daemonUnreachableReason(error);
@@ -651,6 +702,10 @@ export async function cancelCloneJobInDaemon(jobId: string): Promise<void> {
   }
 }
 
+/**
+ * Dismisses a finished clone job on core-daemon where selected and reachable,
+ * else removes it from the in-process fallback registry.
+ */
 export async function dismissCloneJobInDaemon(jobId: string): Promise<void> {
   await drainActiveReportQueues();
   if (hasFallbackJob(jobId)) {
@@ -697,6 +752,11 @@ export async function dismissCloneJobInDaemon(jobId: string): Promise<void> {
   }
 }
 
+/**
+ * Aborts every running host-tracked clone (preserving checkouts marked
+ * `preserveDestinationOnFailure` for launch recovery), closes the daemon
+ * events stream, and shuts down any fallback registry.
+ */
 export async function shutdownDaemonCloneJobs(): Promise<void> {
   const pending = Array.from(activeDaemonJobs.values());
   for (const active of pending) {
@@ -715,4 +775,15 @@ export async function shutdownDaemonCloneJobs(): Promise<void> {
   eventsPending = null;
   close?.();
   await fallbackRegistry?.shutdown();
+}
+
+/** Test-only reset for the route's stream, fallback registry, and abort controller. */
+export async function resetDaemonCloneJobsForTests(): Promise<void> {
+  await shutdownDaemonCloneJobs();
+  fallbackUnsubscribe?.();
+  fallbackUnsubscribe = null;
+  fallbackRegistry = null;
+  activeDaemonJobs.clear();
+  owner.abort();
+  owner = new AbortController();
 }

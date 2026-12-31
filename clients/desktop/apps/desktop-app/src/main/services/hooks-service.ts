@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import type {
-  WorkspaceConfigFile,
   HookDescriptor,
   HookRunRequest,
   HookRunResponse,
@@ -29,7 +28,6 @@ import {
   createWorkspaceRepoHookDescriptor,
   createWorkspaceRootHookDescriptor,
 } from '../lib/hook-events';
-import { readBoundedCanopyJson } from '../lib/source-layer-resolution';
 import { readWorkspaceConfig } from '../lib/workspace-persistence';
 import type { ScriptHookSettingsSource } from '../lib/workspace-script-hook-settings';
 import {
@@ -77,6 +75,10 @@ export async function getWorktreePausedHookKeys(input: {
   }
 }
 
+/**
+ * The renderer's `worktree:set-paused-hooks` routed directly to `core-daemon`
+ * (`core.hookConfig.pause.set`, CAN-9909).
+ */
 export async function setWorktreePausedHookKeys(input: {
   projectId: string;
   worktreeId: string;
@@ -102,6 +104,11 @@ export async function setWorktreePausedHookKeys(input: {
   }
 }
 
+/**
+ * Pause or resume one listed hook, or every listed hook, of a worktree via
+ * `core-daemon` (`core.hookConfig.pause.change`, CAN-9909). A hook the
+ * worktree does not list is refused as `not_found`.
+ */
 export async function changeListedHookPause(input: {
   projectId: string;
   worktreeId: string;
@@ -132,10 +139,14 @@ export async function changeListedHookPause(input: {
   }
 }
 
+/**
+ * A manual run's options for the chat, workflow and terminal actions
+ * core-daemon asks main to launch (CAN-9913 H1b); null when the trigger has
+ * no actions or no current PR snapshot.
+ */
 export async function manualHookRunOptions(
   request: HookRunRequest,
   getWindow: RunHookOptions['getWindow'],
-  startedByPerson = false,
 ): Promise<RunHookOptions | null> {
   const resolved = await resolveHookForRun(request);
   if (!resolved.hook) return null;
@@ -145,7 +156,7 @@ export async function manualHookRunOptions(
     repoStorageKey: resolved.repoStorageKey,
   });
   if (!snapshotRef.snapshot) return null;
-  const options = resolvedHookRunOptions({
+  return resolvedHookRunOptions({
     projectId: resolved.workspaceId,
     worktreeId: request.worktreeId,
     hook: resolved.hook,
@@ -154,26 +165,23 @@ export async function manualHookRunOptions(
     snapshotRef: { ...snapshotRef, snapshot: snapshotRef.snapshot },
     getWindow,
   });
-  return startedByPerson ? { ...options, startedByPerson } : options;
 }
 
-export async function resolveHookForRun(
-  request: HookRunRequest,
-  recoveryConfig?: WorkspaceConfigFile,
-): Promise<{
+/**
+ * The hook a run request names, resolved from the target's layered
+ * configuration, with its checkout and PR tracking location. `hook` is null
+ * when the trigger has no actions there.
+ */
+export async function resolveHookForRun(request: HookRunRequest): Promise<{
   workspaceId: string;
   hook: HookDescriptor | null;
   cwd: string;
   repoStorageKey: string;
 }> {
-  const recovery = recoveryConfig
-    ? { localConfig: recoveryConfig, readManifest: readBoundedCanopyJson }
-    : undefined;
   if (request.target === 'project') {
     validateId(request.projectId, 'projectId');
     validateId(request.worktreeId, 'worktreeId');
-    const config =
-      recoveryConfig ?? (await readWorkspaceConfig(request.projectId));
+    const config = await readWorkspaceConfig(request.projectId);
     const cwd = getWorktreeDir(request.projectId, request.worktreeId);
     const resolvedHooks = await resolveProjectHooks(
       {
@@ -183,18 +191,13 @@ export async function resolveHookForRun(
         hooks: config.hooks,
       },
       cwd,
-      recovery?.readManifest,
     );
     const actions = getResolvedHookActions(resolvedHooks, request.triggerName);
     return {
       workspaceId: request.projectId,
       hook:
         Array.isArray(actions) && actions.length > 0
-          ? createProjectHookDescriptor(
-              request.triggerName,
-              actions,
-              resolvedHooks[request.triggerName].source,
-            )
+          ? createProjectHookDescriptor(request.triggerName, actions)
           : null,
       cwd,
       repoStorageKey: getProjectRepoStorageKey(),
@@ -209,7 +212,6 @@ export async function resolveHookForRun(
       request.worktreeId,
     );
     const resolvedHooks = await resolveWorkspaceRootHooks(request.workspaceId, {
-      ...recovery,
       workspaceRootPath: cwd,
     });
     const actions = getResolvedHookActions(resolvedHooks, request.triggerName);
@@ -217,11 +219,7 @@ export async function resolveHookForRun(
       workspaceId: request.workspaceId,
       hook:
         Array.isArray(actions) && actions.length > 0
-          ? createWorkspaceRootHookDescriptor(
-              request.triggerName,
-              actions,
-              resolvedHooks[request.triggerName].source,
-            )
+          ? createWorkspaceRootHookDescriptor(request.triggerName, actions)
           : null,
       cwd,
       repoStorageKey: getWorkspaceRootRepoStorageKey(),
@@ -229,8 +227,7 @@ export async function resolveHookForRun(
   }
 
   validateId(request.repoId, 'repoId');
-  const config =
-    recoveryConfig ?? (await readWorkspaceConfig(request.workspaceId));
+  const config = await readWorkspaceConfig(request.workspaceId);
   const repo = config.repos.find(
     (candidate) => candidate.id === request.repoId,
   );
@@ -249,7 +246,7 @@ export async function resolveHookForRun(
   const resolvedHooks = await resolveWorkspaceRepoHooks(
     request.workspaceId,
     request.repoId,
-    { ...recovery, workspaceRootPath, repoPath: cwd },
+    { workspaceRootPath, repoPath: cwd },
   );
   const actions = getResolvedHookActions(resolvedHooks, request.triggerName);
   return {
@@ -261,7 +258,6 @@ export async function resolveHookForRun(
             repo.name,
             request.triggerName,
             actions,
-            resolvedHooks[request.triggerName].source,
           )
         : null,
     cwd,
@@ -347,30 +343,35 @@ export async function listHookRuns(input?: {
     input?.workspaceLocalId ?? input?.workspaceId ?? input?.projectId;
   const worktreeLocalId = input?.worktreeLocalId ?? input?.worktreeId;
   if (!workspaceLocalId || !worktreeLocalId) return [];
+  // core-daemon owns the run logs (CAN-9909): main reads them only from it.
   const runs = await readHookRunHistoryInDaemon({
     projectId: workspaceLocalId,
     worktreeId: worktreeLocalId,
     maxLines: 80,
   });
-  return runs.map((run): RemoteControlHookRun => ({
-    workspaceLocalId,
-    worktreeLocalId,
-    localId: run.runId,
-    runId: run.runId,
-    hookId: run.hook.hookKey,
-    hookKey: run.hook.hookKey,
-    name: run.hook.label,
-    triggerName: run.hook.triggerName,
-    target: run.hook.target,
-    repoId: run.hook.repoId,
-    repoName: run.hook.repoName,
-    status: run.timedOut ? 'timed_out' : run.status,
-    startedAt: run.startedAt,
-    finishedAt: run.completedAt,
-    outputTail: run.outputLines.join('\n'),
-  }));
+  return runs.map(
+    (run): RemoteControlHookRun => ({
+      workspaceLocalId,
+      worktreeLocalId,
+      localId: run.runId,
+      runId: run.runId,
+      hookId: run.hook.hookKey,
+      // Transport plan §1.3 canonical fields.
+      hookKey: run.hook.hookKey,
+      name: run.hook.label,
+      triggerName: run.hook.triggerName,
+      target: run.hook.target,
+      repoId: run.hook.repoId,
+      repoName: run.hook.repoName,
+      status: run.timedOut ? 'timed_out' : run.status,
+      startedAt: run.startedAt,
+      finishedAt: run.completedAt,
+      outputTail: run.outputLines.join('\n'),
+    }),
+  );
 }
 
+/** `core.initiatedWork.source.get` for one hook trigger of a target. */
 export async function getHookSourceInfo(
   request: HookSourceInfoRequest,
   caller: CanopyCallerDescriptor = HOOK_SOURCE_HOST_CALLER,
@@ -413,6 +414,11 @@ async function saveSingleTargetHooks(
   }
 }
 
+/**
+ * `project:save-hooks`, `workspace:save-hooks` and
+ * `workspace:save-repo-hooks` routed to `core-daemon` via
+ * `core.hookConfig.save` / `.delete` on selected platforms (CAN-9909).
+ */
 export function saveProjectHooksFromService(
   request: SaveProjectHooksRequest,
 ): Promise<void> {

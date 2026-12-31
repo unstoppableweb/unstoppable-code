@@ -19,6 +19,15 @@ import {
 import { withBundledBinaryOverridesScrubbed } from './seeders/bundledBinaryOverrides.mjs';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 
+// ---------------------------------------------------------------------------
+// The composer paste guard (agent secret requests U6b), end to end against
+// the bundled Claude SDK and the mock LLM. A Stripe-shaped canary pasted into
+// a local chat's composer is held out of the editor and its draft; "Send as
+// secret" keeps it as a chat secret and leaves `[secret:STRIPE_SECRET_KEY]`
+// in the message. No form of the canary may reach a provider request body,
+// the transcript, a draft or any file the app wrote.
+// ---------------------------------------------------------------------------
+
 const WORKSPACE_ID = 'demo-ts-pnpm-vite';
 const WORKTREE_ID = 'demo-main';
 const WORKTREE_BRANCH = 'demo-main';
@@ -42,6 +51,7 @@ function* filesUnder(dir) {
   }
 }
 
+/** Pastes `text` into the composer as a clipboard paste would. */
 async function paste(composer, text) {
   await composer.evaluate((element, value) => {
     const data = new DataTransfer();
@@ -80,6 +90,7 @@ test.describe('composer paste guard', () => {
         key: `canary-${index}`,
         text,
       })),
+      // Positive control: the message names the pasted secret.
       { key: 'pasted-mention', text: '[secret:STRIPE_SECRET_KEY]' },
     ];
     await registerScenario(DEFAULT_MOCK_BASE_URL, MARKER, {

@@ -21,6 +21,10 @@ const SCOPE_RESIDENCY_WORKTREE_CREATED_AT_MS = Date.parse(
   '2026-07-01T12:00:00.000Z',
 );
 
+// This is pinned by tests/performance/scope-residency-fixture.test.mjs.
+export const SCOPE_RESIDENCY_FIXTURE_DIGEST =
+  '6236ca4c1b89899fc9143718ba7fb9ca2a0867291ce61c4f96655edc47b6b2f8';
+
 export function scopeResidencyWorktreeIds(
   count = SCOPE_RESIDENCY.worktreeCount,
 ) {
@@ -150,6 +154,7 @@ function buildScopeResidencyChatMessages(seed, worktreeId, chatId) {
   return [...iterateScopeResidencyRows(seed, worktreeId, chatId)];
 }
 
+/** Build the deterministic per-worktree transcript corpus and its digest. */
 export function buildScopeResidencyFixture({
   seed = SCOPE_RESIDENCY.seed,
   worktreeIds = scopeResidencyWorktreeIds(),
@@ -237,6 +242,7 @@ export function buildScopeResidencyFixture({
   };
 }
 
+/** Seed each scope directly into canonical ChatStorageV2 before Electron launch. */
 export async function seedScopeResidencyFixture(
   userDataDir,
   { worktreeIds = scopeResidencyWorktreeIds() } = {},
@@ -266,42 +272,41 @@ export async function seedScopeResidencyFixture(
 
   for (const worktree of fixture.worktrees) {
     const storage = new ChatStorageV2(workspaceRoot, worktree.storageKey);
-    await storage.migrate(
-      async () => ({
-        revision: 1,
-        index: {
-          activeTabId: worktree.activeChatId,
-          runtimeByChatId: {},
-        },
-        recovery: {
-          receipts: [],
-          mutationIds: [],
-          removedTabIds: [],
-          removedArchiveEntryIds: [],
-          removedMessageIds: [],
-        },
-        chats: (async function* () {
-          for (const chat of worktree.chats) {
-            yield {
-              metadata: {
-                id: chat.id,
-                title: chat.title,
-                createdAt: SCOPE_RESIDENCY_CREATED_AT,
-                kind: 'chat',
-                providerType: 'claude',
-                model: 'claude-sonnet-4-6',
-                approvalMode: 'full-access',
-              },
-              messages: (async function* () {
-                yield* chat.messages;
-              })(),
-            };
-          }
-        })(),
-      }),
-      undefined,
-      { writerPrincipal: 'daemon' },
-    );
+    await storage.migrate(async () => ({
+      revision: 1,
+      index: {
+        activeTabId: worktree.activeChatId,
+        runtimeByChatId: {},
+      },
+      recovery: {
+        receipts: [],
+        mutationIds: [],
+        removedTabIds: [],
+        removedArchiveEntryIds: [],
+        removedMessageIds: [],
+      },
+      chats: (async function* () {
+        for (const chat of worktree.chats) {
+          yield {
+            metadata: {
+              id: chat.id,
+              title: chat.title,
+              createdAt: SCOPE_RESIDENCY_CREATED_AT,
+              kind: 'chat',
+              providerType: 'claude',
+              model: 'claude-sonnet-4-6',
+              approvalMode: 'full-access',
+            },
+            messages: (async function* () {
+              yield* chat.messages;
+            })(),
+          };
+        }
+      })(),
+    }));
+    // The seed takes the scope's cross-process writer lock, which this harness
+    // process would hold until it exits; hand it back so main can write the
+    // scope after launch.
     await releaseChatScopeWriterLock(storage.directory);
   }
 

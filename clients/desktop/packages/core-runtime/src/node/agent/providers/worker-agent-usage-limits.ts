@@ -13,6 +13,11 @@ import {
   type WorkerAgentServedSelection,
 } from './worker-agent-providers';
 
+/**
+ * Cached observability only. Hosts must not refresh or create provider services.
+ * Account membership must be vetted as current, including identified errors;
+ * historical accounts and anonymous failed observations are not inventory.
+ */
 export interface WorkerAgentUsageLimitsHost extends WorkerAgentServedSelection {
   get(
     context: CanopyHandlerContext,
@@ -55,6 +60,8 @@ export function createWorkerAgentUsageLimitsHandlers(
             error,
           );
         }
+        // Vetted current membership is useful even before the first successful
+        // quota observation. Never invent an observation time to retain it.
         if (
           !snapshot ||
           (snapshot.accounts.length === 0 &&

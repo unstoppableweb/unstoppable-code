@@ -4,12 +4,8 @@ import {
 } from '@canopy/desktop-shared/types';
 import type { WindowAccessors } from './index';
 import { registerIpcHandler } from './register';
-import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
-import {
-  PairedChatRefusedError,
-  pairedTaskRowOpen,
-} from '../remote-control/host/paired-chat-access';
 import { sendToWindow } from '../lib/window-send';
+import { getClaudeWorkerSessionService } from '../integration/claude-worker-session-service';
 import {
   createDaemonWorkersIpcBridge,
   setActiveDaemonWorkersIpcBridge,
@@ -19,10 +15,14 @@ import { onDaemonOwnerQuit } from '../canopy-runtime/electron-daemon-owner';
 export function registerWorkerHandlers(
   accessors: Pick<WindowAccessors, 'getMainWindow' | 'getAppAdvisorWindow'>,
 ): void {
-  const daemonBridge = createDaemonWorkersIpcBridge();
+  const service = getClaudeWorkerSessionService();
+  const daemonBridge = createDaemonWorkersIpcBridge({ local: service });
   daemonBridge.setSender((channel, payload) => {
     sendToWindow(accessors.getMainWindow(), channel, payload);
     sendToWindow(accessors.getAppAdvisorWindow(), channel, payload);
+  });
+  service.setEventSender((channel, payload) => {
+    daemonBridge.forwardLocalEvent(channel, payload);
   });
   setActiveDaemonWorkersIpcBridge(daemonBridge);
   onDaemonOwnerQuit(() => {
@@ -30,39 +30,18 @@ export function registerWorkerHandlers(
     setActiveDaemonWorkersIpcBridge(undefined);
   });
 
-  registerIpcHandler<[], WorkerCardData[]>(
-    IPC_CHANNELS.workersList,
-    async (event) => {
-      const workers = await daemonBridge.listWorkers();
-      return isRemoteBridgeSender(event.sender)
-        ? workers.filter(pairedTaskRowOpen)
-        : workers;
-    },
+  registerIpcHandler<[], WorkerCardData[]>(IPC_CHANNELS.workersList, () =>
+    daemonBridge.listWorkers(),
   );
-  const assertWorkerOpen = async (
-    sender: { readonly id: number },
-    workerId: string,
-  ): Promise<void> => {
-    if (!isRemoteBridgeSender(sender)) return;
-    const workers = await daemonBridge.listWorkers();
-    if (
-      workers.some(
-        (worker) => worker.workerId === workerId && !pairedTaskRowOpen(worker),
-      )
-    )
-      throw new PairedChatRefusedError();
-  };
   registerIpcHandler<[string], void>(
     IPC_CHANNELS.workerCancel,
-    async (event, workerId) => {
-      await assertWorkerOpen(event.sender, workerId);
+    async (_event, workerId) => {
       await daemonBridge.cancelWorker(workerId);
     },
   );
   registerIpcHandler<[string], void>(
     IPC_CHANNELS.workerRetry,
-    async (event, workerId) => {
-      await assertWorkerOpen(event.sender, workerId);
+    async (_event, workerId) => {
       await daemonBridge.retryWorker(workerId);
     },
   );

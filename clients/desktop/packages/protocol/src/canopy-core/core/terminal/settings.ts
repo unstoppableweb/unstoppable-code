@@ -24,6 +24,7 @@ export const CORE_TERMINAL_SETTINGS_GRANTS = {
   write: 'core.config.write',
 } as const;
 
+/** The retry resource a stale revision names. */
 export const CORE_TERMINAL_SETTINGS_RESOURCE = 'core.terminal.settings';
 
 export const CORE_TERMINAL_SETTINGS_LIMITS = {
@@ -90,6 +91,10 @@ export const CoreTerminalSettingsSchema = z.strictObject({
   revision: z.number().int().min(0),
   disabledProfileIds: DISABLED_PROFILE_IDS,
   presets: PRESETS,
+  /**
+   * Artifact-id-to-data-url map for preset image icons; present when the
+   * daemon serves the response (CAN-9905). Absent for in-process responses.
+   */
   presetImages: PRESET_IMAGES.optional(),
 });
 export type CoreTerminalSettings = z.output<typeof CoreTerminalSettingsSchema>;
@@ -107,6 +112,11 @@ export const CoreTerminalSettingsUpdateParamsSchema = z.strictObject({
   expectedRevision: z.number().int().min(0),
   disabledProfileIds: DISABLED_PROFILE_IDS,
   presets: PRESETS,
+  /**
+   * Artifact-id-to-data-url map for new preset image icons; present when the
+   * dispatcher cannot stage images in-process (CAN-9905, daemon path). Absent
+   * for in-process dispatches.
+   */
   presetImages: PRESET_IMAGES.optional(),
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: ID }),
 });
@@ -121,6 +131,9 @@ const BASE = {
   placement: 'core-only',
 } as const;
 
+// Served by the desktop dispatcher: in-process over Electron main's preference
+// repository (CAN-4148) or through the daemon on macOS, Linux, and Windows once
+// the daemon owns preferences (CAN-9905). The web core does not serve them.
 export const CORE_TERMINAL_SETTINGS_QUERIES = defineCanopyQueryRegistry(
   'core',
   {

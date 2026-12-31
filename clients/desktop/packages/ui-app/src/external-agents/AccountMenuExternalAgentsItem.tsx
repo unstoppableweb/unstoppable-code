@@ -11,9 +11,11 @@ import { EXTERNAL_AGENTS_LABEL, EXTERNAL_AGENTS_PATH } from './paths';
 import { useMountedStore } from './use-mounted-store';
 
 export interface AccountMenuExternalAgentsItemProps {
+  /** Opens a hosted page path and closes the menu (web: router push). */
   readonly onOpenPath: (path: string) => void;
 }
 
+/** The External agents destination shared by account menus across hosts. */
 export function AccountMenuExternalAgentsItem({
   onOpenPath,
 }: AccountMenuExternalAgentsItemProps): JSX.Element {

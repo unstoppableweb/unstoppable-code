@@ -12,7 +12,7 @@ import {
 import {
   ScriptActionsError,
   type ScriptTerminalShell,
-} from '@canopy/core-runtime/node/script-actions/service';
+} from '@canopy/core-runtime/node/script-actions';
 import {
   CORE_SCRIPT_ACTIONS_GRANTS,
   CoreScriptActionsAddReceiptSchema,
@@ -50,6 +50,16 @@ import { getElectronDaemonHealth } from './electron-daemon-health';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 import { getDaemonOwnerSession } from './electron-daemon-owner';
 
+/*
+ * Script actions on core-daemon (CAN-9910):
+ * Core-daemon is the sole writer and scanner of `<data>/workspaces/{id}/script-actions.json`
+ * and `<data>/script-aliases.json`. Electron main routes all 7 `script-actions:*`
+ * IPC channels, App Advisor script-preference actions, repository-add/target-closed
+ * lifecycle hooks, and the `core.scriptActions.events` push bridge through this
+ * module on main's proven desktop peer sessions. Main retains no local writer or
+ * scanner.
+ */
+
 const OPERATIONS = [
   'core.scriptActions.list',
   'core.scriptActions.receipt',
@@ -62,10 +72,12 @@ const OPERATIONS = [
   'core.scriptActions.targetClosed',
 ] as const;
 
+/** All hosts: macOS, Linux, and Windows (`win32: true`). */
 export const DAEMON_SCRIPT_ACTIONS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
+/** Bounded RPC timeout (scans may read up to 31 workspace repositories). */
 export const DAEMON_SCRIPT_ACTIONS_TIMEOUT_MS = 30_000;
 
 export type DaemonScriptActionsClient = Pick<
@@ -337,6 +349,7 @@ export interface DaemonScriptActionsRouteOptions<
 > {
   readonly platform?: PlatformOperatingSystem | null;
   readonly reachable?: () => boolean;
+  /** Resolves the desktop terminal's default shell family for daemon scanning. */
   readonly resolveShell?: () => Promise<ScriptTerminalShell | undefined>;
 }
 
@@ -555,6 +568,7 @@ export function createDaemonScriptActionsRoute<
             }
           },
         );
+        // Suppress unhandled rejection if caller abort / overall deadline wins during acquisition.
         void runPromise.catch(() => undefined);
         return await Promise.race([runPromise, abortWaiter.promise]);
       } catch (error) {
@@ -815,6 +829,16 @@ export function getDaemonScriptActionsRoute(): DaemonScriptActionsRoute {
   return cachedRoute;
 }
 
+/** Test-only reset of the cached route singleton. */
+export function resetDaemonScriptActionsRouteForTesting(): void {
+  cachedRoute = undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Daemon `core.scriptActions.events` stream bridge for window broadcasts
+// (`script-actions:changed` and `script-actions:found`).
+// ---------------------------------------------------------------------------
+
 interface ScriptActionsEventsClient {
   readonly signal: AbortSignal;
   readonly manifest: {
@@ -841,6 +865,7 @@ export interface DaemonScriptActionsEventsBridgeOptions {
   readonly isLatched?: () => boolean;
   readonly onChanged: (context: ScriptActionsContext) => void;
   readonly onFound: (receipt: ScriptActionsAddReceipt) => void;
+  /** Invoked when the stream reconnects after a drop or post-adoption recovery. */
   readonly onReconnected?: () => void;
   readonly reconnectDelayMs?: number;
 }
@@ -884,6 +909,10 @@ export function startDaemonScriptActionsEventsBridge(
       if (initial.client.manifest.has('streams', 'core.scriptActions.events')) {
         return initial;
       }
+      // A reopened desktop can attach to a surviving daemon before owner handover
+      // adopts the peer credential; run bounded owner adoption and replace the
+      // pre-adoption session on this lane so it never stays pinned to an
+      // unprivileged handshake.
       needsReconciliation = true;
       if (!options.adoptOwner) return null;
       await options.adoptOwner().catch(() => undefined);
@@ -960,7 +989,11 @@ export function startDaemonScriptActionsEventsBridge(
   };
 
   const stopLeaseListener = options.onLeaseActive?.(() => {
-    if (retryTimer === undefined) connect();
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
+    connect();
   });
 
   connect();

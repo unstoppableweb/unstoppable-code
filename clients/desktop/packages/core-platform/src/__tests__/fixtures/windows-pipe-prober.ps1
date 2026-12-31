@@ -1,3 +1,21 @@
+<#
+Second-user named-pipe prober for windows-pipe-security.test.ts (Windows
+PowerShell 5.1). Logs on as another local user, impersonates it on one thread,
+and tries to open or create instances of a pipe as that user.
+
+Inputs come only from the environment, never the command line:
+  CANOPY_PIPE_PROBE_USER, CANOPY_PIPE_PROBE_PASSWORD  second user ("name" or "DOMAIN\name")
+  CANOPY_PIPE_PROBE_PATH                              \\.\pipe\... name
+  CANOPY_PIPE_PROBE_MODE                              once | loop
+  CANOPY_PIPE_PROBE_DURATION_MS                       loop only
+  CANOPY_PIPE_PROBE_READY_FILE                        loop only; written once impersonated and looping
+
+Prints one JSON line. Error codes are Win32 codes; 0 means the attempt
+succeeded (its handle is closed at once). Exit 0 whenever the probe ran, even
+if access was granted: the test asserts. Exit 2 on setup failure with
+{"error":"<stage>","code":N}. Never prints credentials, SIDs, or names.
+#>
+
 param([string]$OwnershipPath = '')
 
 $ErrorActionPreference = 'Stop'
@@ -98,6 +116,7 @@ public static class CanopyPipeProbe
             PIPE_TYPE_BYTE_WAIT, 1, 4096, 4096, 0, IntPtr.Zero));
     }
 
+    // True only when the thread token is a different user than the process.
     static bool Impersonating(SecurityIdentifier processUser)
     {
         try
@@ -165,6 +184,7 @@ public static class CanopyPipeProbe
             }
             if (ready) continue;
             ready = true;
+            // The ready file lives where only the test user can write.
             RevertToSelf();
             File.WriteAllText(readyFile, "ready");
             if (!ImpersonateLoggedOnUser(token))
@@ -188,6 +208,7 @@ public static class CanopyPipeProbe
         return json.Append("}}").ToString();
     }
 
+    // One method on one thread: impersonation is per-thread.
     public static int Run(out string json)
     {
         string user = Environment.GetEnvironmentVariable("CANOPY_PIPE_PROBE_USER");
@@ -274,6 +295,7 @@ try {
   $json = $null
   $code = [CanopyPipeProbe]::Run([ref]$json)
 } catch {
+  # The message could echo inputs; report the stage only.
   [Console]::Out.WriteLine(('{"error":"' + $stage + '","code":' + $_.Exception.HResult + '}'))
   exit 2
 }

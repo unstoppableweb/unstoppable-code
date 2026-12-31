@@ -1,3 +1,10 @@
+/**
+ * Canonical thinking levels shared by every host and UI surface.
+ *
+ * Model-aware controls preserve a declared `low` tier. Legacy UI helpers
+ * retain the Low-to-Medium alias for hosts without canonical capabilities.
+ * Legacy persisted `auto` values migrate to `high`.
+ */
 export const THINKING_LEVELS = [
   'off',
   'low',
@@ -8,12 +15,15 @@ export const THINKING_LEVELS = [
   'ultra',
 ] as const;
 
+// Defaults, workflows, delegation and gateways use the ordinary effort ladder.
 export type StandardThinkingLevel = (typeof THINKING_LEVELS)[number];
 export const CHAT_THINKING_LEVELS = [...THINKING_LEVELS, 'persistent'] as const;
 export type ThinkingLevel = (typeof CHAT_THINKING_LEVELS)[number];
 export type ThinkingUiLevel = Exclude<StandardThinkingLevel, 'low'>;
+/** UI state for a concrete override or the model/provider default. */
 export type ThinkingSetting = 'default' | ThinkingLevel;
 export type ThinkingUiSetting = 'default' | ThinkingUiLevel;
+/** Wire update: `null` clears a sticky override; omission preserves it. */
 export type ThinkingUpdate = ThinkingLevel | null;
 
 export const THINKING_UI_LEVELS: readonly ThinkingUiLevel[] = [
@@ -45,6 +55,10 @@ export function isThinkingLevel(
   return THINKING_LEVELS.some((level) => level === value);
 }
 
+/**
+ * The concrete thinking levels Core accepts. `null` is the separate reset
+ * operation and omission means preserve, so neither is a capability value.
+ */
 export type CoreThinkingLevel = Exclude<StandardThinkingLevel, 'ultra'>;
 
 const CORE_THINKING_LEVELS: readonly CoreThinkingLevel[] =
@@ -92,6 +106,7 @@ export function normalizeThinkingForUi(level: ThinkingLevel): ThinkingUiLevel {
   return level;
 }
 
+/** Permanent cycle fallback for legacy hosts without model capability data. */
 export function providerFallbackThinkingLevels(
   providerHint: string | undefined,
 ): readonly ThinkingLevel[] {
@@ -130,6 +145,24 @@ export function clampThinkingLevel(
   return first ?? 'off';
 }
 
+/**
+ * Wire-level clamp: always returns a member of the model's DECLARED set (or
+ * `off` for an empty set, which callers treat as "omit the override").
+ *
+ * {@link clampThinkingLevel} is a UI clamp — it never returns `low` (which
+ * displays as Medium), so for a set whose only member is `low` it falls back
+ * to `off`, a level the host never declared. Payload builders must use this
+ * variant instead. An exactly declared level passes through unchanged, so a
+ * Low the composer showed runs at Low. Off on a model without Off runs the
+ * weakest declared level, so the least thinking never becomes more than the
+ * model's least. Otherwise it reuses the UI clamp over the declared levels in
+ * their own order (never the order a model lists them in), and when that
+ * result is not in the declared set it returns the weakest declared level —
+ * preserving `low` when it is the only declared option.
+ *
+ * Pinned to fixtures/thinking-effort-clamp-cases.json, a copy of Agentic
+ * Core's table for its own clamp (CAN-6855).
+ */
 export function clampThinkingLevelToDeclared<T extends ThinkingLevel>(
   level: T,
   declared: readonly ThinkingLevel[],
@@ -141,6 +174,8 @@ export function clampThinkingLevelToDeclared<T extends ThinkingLevel>(
   if (level === 'off' && ordered[0] !== undefined) return ordered[0];
   const clamped = clampThinkingLevel(level, ordered);
   if (declared.includes(clamped)) return clamped;
+  // The UI clamp only leaves the set via its terminal `off` fallback, which is
+  // reachable exactly when the declared set has no non-`low` member.
   const weakest = THINKING_LEVELS.find((candidate) =>
     declared.includes(candidate),
   );
@@ -185,6 +220,11 @@ export function thinkingDotCount(
         : 0;
 }
 
+/**
+ * Model-aware clamp used by desktop: preserve every declared canonical tier,
+ * including Low. An unsupported Low retains the legacy Medium fallback.
+ * Legacy UI-only clamps above intentionally keep their existing semantics.
+ */
 export function clampModelThinkingLevel<T extends ThinkingLevel>(
   level: T,
   supported: readonly ThinkingLevel[],
@@ -192,10 +232,14 @@ export function clampModelThinkingLevel<T extends ThinkingLevel>(
   if (supported.includes(level)) {
     return level;
   }
+  // When a model omits Low, preserve the legacy Medium alias before finding
+  // a supported fallback instead of falling straight through to Off.
   const requested = normalizeThinkingForUi(level);
   if (supported.includes(requested)) {
     return requested;
   }
+  // THINKING_LEVELS is ordered ascending with 'off' first; walk down from the
+  // requested level to the highest supported level below it.
   for (let i = THINKING_LEVELS.indexOf(requested) - 1; i >= 1; i--) {
     const candidate = THINKING_LEVELS[i];
     if (candidate && supported.includes(candidate)) {

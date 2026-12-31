@@ -15,6 +15,10 @@ import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 const FALLBACK_LOAD_ERROR = 'Could not load the Code Graph summary.';
 const FALLBACK_BUILD_ERROR = 'Could not generate the Code Graph. Try again.';
 
+/**
+ * Browser-safe readiness reported to App Advisor. Values are closed unions
+ * from the summary contract; never counts, messages, or paths.
+ */
 interface CodeGraphReadiness {
   snapshotState?: CodeGraphUiSummary['snapshotState'];
   buildState?: CodeGraphUiSummary['buildState'];
@@ -29,6 +33,10 @@ function readinessOf(value: CodeGraphReadiness): CodeGraphReadiness {
   };
 }
 
+/**
+ * Safe copy for a failed read. Structured readiness takes precedence over the
+ * envelope message so a classified failure never surfaces backend detail.
+ */
 function loadFailureMessage(response: CodeGraphIpcError): string {
   if (response.snapshotState === 'summary-pending') {
     return CODE_GRAPH_SUMMARY_PENDING_MESSAGE;
@@ -49,13 +57,26 @@ function loadFailureMessage(response: CodeGraphIpcError): string {
 }
 
 interface CodeGraphSummaryPanelProps {
+  /** Loads the current summary for this scope (worktree or workspace shadow). */
   load: () => Promise<CodeGraphUiSummaryResponse>;
+  /** Triggers a build/refresh; resolves with the refreshed summary. */
   build: () => Promise<CodeGraphUiSummaryResponse>;
+  /**
+   * Opens Settings → Code Graph. The host is responsible for closing its own
+   * modal/dialog first so the settings overlay is visible.
+   */
   onOpenSettings: () => void;
+  /**
+   * External "already building" signal (e.g. the worktree build-status store)
+   * so the panel reflects a build started elsewhere and refreshes when it ends.
+   */
   externalBuilding?: boolean;
+  /** Bump to force a reload (e.g. when the host tab/modal (re)opens). */
   reloadToken?: number;
   testId?: string;
+  /** `rows` lays the summary out as settings rows; see `CodeGraphSummaryView`. */
   layout?: 'cards' | 'rows';
+  /** Sanitized ownership metadata exposed to App Advisor while mounted. */
   advisorContext?: {
     scope: 'worktree' | 'workspace-shadow';
     workspaceId: string;
@@ -69,6 +90,17 @@ function isCodeGraphIpcError(
   return 'ok' in value && value.ok === false;
 }
 
+/**
+ * Desktop data wrapper for the shared Code Graph summary, embedded in Branch
+ * Info and both workspace Settings modals. Owns the load/build lifecycle: it
+ * loads the summary for its scope through the injected `load`, triggers builds
+ * through the injected `build`, follows builds started elsewhere, and reports
+ * sanitized status to App Advisor. The shared `CodeGraphSummaryView` renders
+ * every state from props.
+ *
+ * Only safe, published summary data is rendered — never a local shadow
+ * filesystem path.
+ */
 export function CodeGraphSummaryPanel({
   load,
   build,
@@ -94,6 +126,9 @@ export function CodeGraphSummaryPanel({
   const loadIdRef = useRef(0);
   const prevExternalBuilding = useRef(externalBuilding);
 
+  // A reload keeps the current summary on screen while it is pending (the view
+  // renders it with phase 'loading'). Every failed read clears it, so counts
+  // from an earlier read are never presented after a failure.
   const runLoad = useCallback(async (): Promise<void> => {
     const id = ++loadIdRef.current;
     setPhase('loading');
@@ -129,6 +164,8 @@ export function CodeGraphSummaryPanel({
     void runLoad();
   }, [runLoad, reloadToken]);
 
+  // When a build that started elsewhere finishes (externalBuilding true→false),
+  // reload the summary so it reflects the freshly published graph.
   useEffect(() => {
     if (prevExternalBuilding.current && !externalBuilding) {
       void runLoad();
@@ -142,12 +179,15 @@ export function CodeGraphSummaryPanel({
     try {
       const response = await buildRef.current();
       if (isCodeGraphIpcError(response)) {
+        // Preserve the previous summary; surface an inline, retryable error.
         setBuildError(
           response.snapshotState || response.readFailure
             ? loadFailureMessage(response)
             : response.message || FALLBACK_BUILD_ERROR,
         );
       } else {
+        // A successful build publishes a newer snapshot than any read already
+        // in flight. Those reads must not replace the build's summary.
         ++loadIdRef.current;
         setSummary(response);
         setLoadError(null);

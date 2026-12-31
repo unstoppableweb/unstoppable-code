@@ -122,9 +122,20 @@ export {
   type DaemonPlanDiagramRequest,
 };
 
+/** Upper bound on a single imported plan document (5 MiB). */
 const MAX_IMPORT_PLAN_BYTES = 5 * 1024 * 1024;
+/** Darwin `open(2)` flag refusing a symlink in any path component. */
 const O_NOFOLLOW_ANY_DARWIN = 0x20000000;
 
+/**
+ * Opens `realFilePath` inside canonical `realCwd` without following a symlink
+ * in any component, binding containment to the opened descriptor.
+ * - Linux: walks directory descriptors via `/proc/self/fd/<dirfd>` with
+ *   `O_NOFOLLOW`, then verifies `/proc/self/fd/<fd>` resolves to `realFilePath`.
+ * - macOS: opens with `O_NOFOLLOW_ANY`.
+ * - Other platforms: walks every component with `lstat` before opening with
+ *   `O_NOFOLLOW` where available.
+ */
 async function openContainedPlanFile(
   os: PlatformOperatingSystem,
   realCwd: string,
@@ -226,6 +237,7 @@ async function verifyNoSymlinkComponents(
   }
 }
 
+/** Matches `@canopy/desktop-shared/importable-plan-file`: `.md` or `.txt`, no dotfiles. */
 function isImportablePlanFileName(fileName: string): boolean {
   if (fileName.startsWith('.')) return false;
   const dotIndex = fileName.lastIndexOf('.');
@@ -234,6 +246,12 @@ function isImportablePlanFileName(fileName: string): boolean {
   return extension === 'md' || extension === 'txt';
 }
 
+/**
+ * One root path, name for name, ignoring a trailing separator and the case of
+ * a drive letter: a root whose resolved path is its own reached no reparse
+ * point. Other names compare exactly, as a case-sensitive directory may hold
+ * names that differ only in case.
+ */
 function sameRootPath(a: string, b: string): boolean {
   const norm = (value: string): string => {
     const trimmed =
@@ -245,6 +263,11 @@ function sameRootPath(a: string, b: string): boolean {
   return norm(a) === norm(b);
 }
 
+/**
+ * Whether `child` lies beneath `parent` name for name. relative() folds case
+ * on Windows, so a case-only sibling of a case-sensitive directory would
+ * otherwise pass as contained.
+ */
 function extendsPathExactly(parent: string, child: string): boolean {
   return child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
 }
@@ -302,6 +325,11 @@ function importPathRefusal(
   );
 }
 
+/**
+ * Host-supplied checkout resolution for `core.plan.import` (CAN-9910).
+ * Resolves the worktree/repository or Bot-home root and enforces Bot-folder
+ * isolation before the daemon reads the confined file.
+ */
 export interface CorePlanImportSources {
   resolveImportTarget(input: {
     readonly projectId: string;
@@ -316,9 +344,15 @@ export interface CorePlanImportSources {
     readonly guardEntry?: () => Promise<void>;
   }>;
   readonly isHostAbsolute?: (value: string) => boolean;
+  /** The host's operating system, read when an import opens its file. */
   readonly os: () => PlatformOperatingSystem;
 }
 
+/**
+ * The daemon's tracked-plans file for a scope: the file Electron main
+ * resolves, with its refusals for the chat sentinels. Cowork projects are
+ * refused by the reads before they resolve, from the workspace index.
+ */
 export function createDaemonTrackedPlansPathResolver(
   dataRoot: string,
 ): (scope: PlanScopeIds) => string {
@@ -358,10 +392,22 @@ function withCurrentOwner(plan: TrackedPlanData): TrackedPlanData {
   };
 }
 
+/**
+ * What the tracked-plans writes need beside the file (CAN-9910): the mutation
+ * fence, so no write lands while desktop holds the worktree's data for
+ * deletion. Unlike the detected plans, a plan is created for any worktree a
+ * chat runs in (a Bot's, App Advisor's, one the index doesn't name), as
+ * Electron main always created it, so no worktree row is required.
+ */
 export interface CorePlanWriteSources {
+  /** The fence's admission of one write to `key`; returns its release. */
   admitKey(key: string): () => void;
 }
 
+/**
+ * Refuse a call already ended at admission. A deadline can also expire
+ * after admission, so refreshes additionally use a revocable stage.
+ */
 function assertCallLive(call: CallEnd): void {
   if (call.signal.aborted)
     throw canopyCancelledError(
@@ -386,30 +432,7 @@ function storedRecord(value: Record<string, unknown>): StoredPlan {
   return value;
 }
 
-export async function backUpTrackedPlansFile(
-  dataRoot: string,
-  projectId: string,
-  file: string,
-): Promise<void> {
-  const copy = join(
-    dataRoot,
-    'backups',
-    'tracked-plans',
-    projectId,
-    basename(file),
-  );
-  try {
-    await mkdir(dirname(copy), { recursive: true });
-    await copyFile(file, copy, constants.COPYFILE_EXCL);
-  } catch (error) {
-    if (
-      !isErrnoException(error) ||
-      (error.code !== 'ENOENT' && error.code !== 'EEXIST')
-    )
-      throw error;
-  }
-}
-
+/** The tracked-plans writes as the daemon serves them. */
 export interface TrackedPlanWriter {
   create(params: PlanCreateParams): Promise<{ plan: PlanRecord }>;
   update(params: PlanUpdateParams): Promise<{ plan: PlanRecord | null }>;
@@ -418,33 +441,53 @@ export interface TrackedPlanWriter {
     params: PlanRecordWriteParams,
   ): Promise<{ plan: Record<string, unknown> | null }>;
   commentsSave(params: PlanCommentsSaveParams): Promise<PlanCommentsSaveResult>;
+  /**
+   * Merges a shared plan's Cloud threads, read by `cloud.pull` (with
+   * `prefetch`, only read, kept for the next merge), or a share push's.
+   */
   commentsRefresh(
     params: PlanCommentsRefreshParams,
     cloud: SharedCommentsSource,
   ): Promise<{ plan: Record<string, unknown> | null; changed: boolean }>;
 }
 
+/** Where a comment refresh reads a shared plan, and whose push it merges. */
 export interface SharedCommentsSource {
+  /** Reads the shared plan; `keep`: kept for the next refresh to take. */
   pull: (remoteId: string, keep?: boolean) => Promise<SharedCommentsRead>;
+  /**
+   * Throws unless the account a share push was sent with holds custody now:
+   * checked under the file's lock right before the push's threads are written.
+   */
   assertPushCustody: () => Promise<void>;
 }
 
+/** A push's threads whose account no longer holds custody: not merged. */
 class PushAccountMoved extends Error {}
 
+/** An unshare started before the comment merge committed: drop the merge cleanly. */
 class CommentMergeUnsharing extends Error {}
 
+/** One Cloud read: an older read never replaces a newer one's merge. */
 export interface SharedCommentsRead {
   threads: unknown;
   order: number;
+  /** Throws unless the account that read still holds custody. */
   assertCustody: () => Promise<void>;
 }
 
+/** Monotonic order of comment refreshes, process wide. */
 let observations = 0;
 
+/**
+ * The next comment refresh order: a Cloud read takes one when it starts, a
+ * pushed refresh when it arrives, so the later one wins whichever lands last.
+ */
 export function nextCommentRefreshOrder(): number {
   return (observations += 1);
 }
 
+/** Threads parsed to their known, bounded fields, with unique ids. */
 function parseThreads(value: unknown): PlanCommentThread[] | null {
   const parsed = PlanCommentThreadsSchema.safeParse(value);
   if (!parsed.success) return null;
@@ -452,9 +495,13 @@ function parseThreads(value: unknown): PlanCommentThread[] | null {
   return ids.size === parsed.data.length ? parsed.data : null;
 }
 
+/** Short: Electron main waits on the refresh's reply (CAN-9910). */
 const SHARED_PLAN_READ_TIMEOUT_MS = 5_000;
+/** How long a prefetched read waits for the refresh that takes it. */
 const PREFETCH_TTL_MS = 30_000;
+/** Most prefetched reads kept at once; the oldest is dropped first. */
 const PREFETCH_LIMIT = 64;
+/** Bound the accumulated response even if a server keeps issuing cursors. */
 const MAX_COMMENT_PAGES = 16;
 
 const cloudUnavailable = (): CanopyOperationError =>
@@ -463,6 +510,8 @@ const cloudUnavailable = (): CanopyOperationError =>
     { kind: 'never' },
   );
 
+/** A page can end inside a thread. Join its continuation before the usual
+ * per-thread validation, which otherwise keeps only the first copy of an id. */
 function appendCommentPage(
   threads: unknown[],
   body: unknown,
@@ -533,6 +582,7 @@ async function readCommentPages(
       expectedAccountId: expected,
       expectedCredentialGeneration: generation,
       signal,
+      // A gateway's 401 is an outage, not the Cloud refusing the account.
       requireValidated401: true,
     });
     if (signal?.aborted) throw cloudUnavailable();
@@ -550,18 +600,27 @@ async function readCommentPages(
 
 const noop = (): void => undefined;
 
+/** An engine admitted for one write by the fence, or, for a removal, not at all. */
 export type PlanWriteAdmission = 'fence' | 'none';
 
+/**
+ * The tracked-plans writes over one file resolver, as the daemon serves them
+ * (CAN-9910). `engineFor` gives the engine a write runs on, admitted as the
+ * write needs: a removal, which never brings data back, is never refused.
+ */
 export function createTrackedPlanWriter(options: {
   statePath: (scope: PlanScopeIds) => string;
+  /** `check` runs under the file's lock right before the write; throws to refuse it. */
   engineFor: (
     admission: PlanWriteAdmission,
     check?: () => Promise<void>,
   ) => PlanEngine;
+  /** Each plan's newest accepted refresh order, and its refresh in progress. */
   refreshes?: {
     observed: Map<string, number>;
     accepting: Map<string, Promise<void>>;
   };
+  /** True while an unshare is in flight for the plan; checked under the file lock. */
   isUnsharing?: (scope: PlanScopeIds, planId: string) => boolean;
 }): TrackedPlanWriter {
   const { statePath, engineFor, isUnsharing } = options;
@@ -569,6 +628,7 @@ export function createTrackedPlanWriter(options: {
     observed: new Map<string, number>(),
     accepting: new Map<string, Promise<void>>(),
   };
+  /** The scope checks every write makes before it reads the file. */
   function writeScope(scope: PlanScopeIds): PlanScopeIds {
     validateId(scope.projectId, 'projectId');
     validateId(scope.worktreeId, 'worktreeId');
@@ -662,6 +722,8 @@ export function createTrackedPlanWriter(options: {
                 scope,
                 write.planId,
                 write.key,
+                // Stored as sent, as the desktop store kept the generator's
+                // values; the engine checks the diagram itself.
                 write.artifact as PlanDiagramArtifact<unknown>,
               )
             : await engine.removeDataModelDiagram(
@@ -698,6 +760,7 @@ export function createTrackedPlanWriter(options: {
         );
         return { plan, outcome: plan ? 'applied' : 'plan-missing' };
       }
+      // Decided again on each record a conflict rereads.
       let outcome: PlanCommentsSaveResult['outcome'] = 'applied';
       const { plan } = await mergeComments(scope, params.planId, (stored) => {
         outcome = 'applied';
@@ -707,6 +770,7 @@ export function createTrackedPlanWriter(options: {
           outcome = 'thread-missing';
           return null;
         }
+        // A reply already stored (a retry) is applied as it is.
         if (thread.comments.some(({ id }) => id === reply.comment.id))
           return null;
         if (
@@ -734,6 +798,9 @@ export function createTrackedPlanWriter(options: {
     async commentsRefresh(params, cloud) {
       const scope = writeScope(params.scope);
       validateId(params.planId, 'planId');
+      // Keyed by the plans file the scope resolves to, not the caller's ids:
+      // a migrated worktree's id and its legacy storage key name one file,
+      // so their refreshes must share one queue and one accepted order.
       const key = `${statePath(scope)}\0${params.planId}`;
       let remote: unknown = params.commentThreads;
       let order = nextCommentRefreshOrder();
@@ -743,32 +810,42 @@ export function createTrackedPlanWriter(options: {
       if (!pushed) {
         const stored = await engineFor('none').get(scope, params.planId);
         const readable = toTrackedPlan(stored);
+        // A record this build can't read is answered as missing.
         if (!stored || !readable) return { plan: null, changed: false };
         remoteId = readable.share?.remoteId;
+        // A plan that isn't shared has nothing to pull.
         if (!remoteId) return { plan: stored, changed: false };
         const read = await cloud.pull(remoteId, params.prefetch);
+        // Only read, outside the caller's lock: the merge that follows takes it.
         if (params.prefetch) return { plan: stored, changed: false };
         ({ threads: remote, order } = read);
         check = read.assertCustody;
       } else {
         if (params.prefetch)
           throw canopyInvalidArgumentError('A prefetch carries no threads.');
+        // A push's threads merge only while its account holds custody.
         check = (): Promise<void> =>
           cloud.assertPushCustody().catch(() => {
             throw new PushAccountMoved();
           });
       }
+      // Each Cloud thread on its own: one the schema refuses is skipped.
       const threads = salvageCommentThreads(remote);
+      // A share push's answer names the share it pushed to.
       if (!threads || !remoteId)
         throw pushed
           ? canopyInvalidArgumentError('Invalid comment threads or remoteId.')
           : cloudUnavailable();
       const incoming = threads.map(toLocalThread);
+      // One plan's refreshes are decided, written and recorded one at a time:
+      // an older one never undoes a newer one, even a no-op.
       const gatedCheck = async (): Promise<void> => {
         if (isUnsharing?.(scope, params.planId) === true) {
           throw new CommentMergeUnsharing();
         }
         await check?.();
+        // Recheck synchronously after all awaits so unshare cannot interleave
+        // between custody verification and the file-locked commit.
         if (isUnsharing?.(scope, params.planId) === true) {
           throw new CommentMergeUnsharing();
         }
@@ -779,6 +856,8 @@ export function createTrackedPlanWriter(options: {
           scope,
           params.planId,
           (stored) => {
+            // Stale (a newer refresh was accepted), unsharing in flight, or
+            // unshared / re-shared since the read: nothing to merge.
             accepted =
               order > (observed.get(key) ?? 0) &&
               isUnsharing?.(scope, params.planId) !== true &&
@@ -790,6 +869,7 @@ export function createTrackedPlanWriter(options: {
             );
             const next =
               reevaluateCommentAnchors(merged, stored.content) ?? merged;
+            // Unchanged threads are no write (and no plan update to announce).
             return JSON.stringify(stored.commentThreads ?? []) ===
               JSON.stringify(next)
               ? null
@@ -802,6 +882,7 @@ export function createTrackedPlanWriter(options: {
             !(error instanceof CommentMergeUnsharing)
           )
             throw error;
+          // Dropped, and not accepted: answered as the plan stands.
           accepted = false;
           return {
             plan: await engineFor('none').get(scope, params.planId),
@@ -820,6 +901,7 @@ export function createTrackedPlanWriter(options: {
     },
   };
 
+  /** Read, merge, replace against the hash read; a conflict merges again. */
   async function mergeComments(
     scope: PlanScopeIds,
     planId: string,
@@ -828,6 +910,7 @@ export function createTrackedPlanWriter(options: {
     ) => { commentThreads: PlanCommentThread[]; updatedAt?: string } | null,
     check?: () => Promise<void>,
   ): Promise<{ plan: Record<string, unknown> | null; changed: boolean }> {
+    // Admission runs only for a write the engine makes, so it marks a change.
     let admitted = false;
     const engine = engineFor('fence', async () => {
       await check?.();
@@ -859,18 +942,33 @@ export function createTrackedPlanWriter(options: {
   }
 }
 
+/**
+ * `core.plan.list` and `core.plan.get` over `dataRoot`'s tracked-plans files.
+ * With `writes`, also `core.plan.create`, `update`, `delete`,
+ * `core.plan.record.write` and the `core.plan.comments.*` merges, this
+ * process being the file's only writer
+ * (CAN-9910). Before its first write to a file, a copy of the file as it was
+ * is kept under `<data>/backups/tracked-plans`.
+ */
 export function createCorePlanReadModule(options: {
   dataRoot: string;
   writes?: CorePlanWriteSources;
+  /** Host worktree/Bot-home path resolver for `core.plan.import` (CAN-9910). */
   importSources?: CorePlanImportSources;
+  /** Native handle-confined Windows file reader for `core.plan.import`. */
   windowsFs?: () => ConfinedWindowReader;
+  /** The Cloud port (CAN-6997) a shared plan's comment refresh reads with. */
   sharedPlans?: {
     requests: CloudAccountRequestPort;
     apiPrefix: string;
+    /** Most prefetched reads kept at once (default 64). */
     prefetchLimit?: number;
   };
+  /** Cloud + Git sources for `core.plan.share`/`.unshare`/`.share.sync` (CAN-9910). */
   shareSources?: CorePlanShareSources;
+  /** Desktop owner-channel adapter for `core.plan.diagram.generate` (CAN-9910). */
   diagramHost?: DaemonPlanDiagramHost;
+  /** Receives the share coordinator's async cleanup callback for daemon shutdown. */
   onDispose?: (dispose: () => Promise<void>) => void;
 }): RuntimeModule {
   const statePath = createDaemonTrackedPlansPathResolver(options.dataRoot);
@@ -899,6 +997,8 @@ export function createCorePlanReadModule(options: {
     }): Promise<{ plans: PlanRecord[]; skipped?: number }> => {
       validateId(scope.projectId, 'projectId');
       validateId(scope.worktreeId, 'worktreeId');
+      // Electron main lists nothing for a cowork project, and counts the
+      // standalone chat sentinel as one.
       if (
         scope.projectId === STANDALONE_CHAT_PROJECT_ID ||
         (await isCoworkProject(options.dataRoot, scope.projectId))
@@ -948,14 +1048,36 @@ export function createCorePlanReadModule(options: {
       handlers: { queries, instructions: {}, streams: fileSync.streams },
     });
 
+  // The first write to each file this process makes keeps the file as it
+  // was: a person's plans are never lost to the owner change.
   const backedUp = new Set<string>();
   async function backUp(scope: PlanScopeIds): Promise<void> {
     const file = statePath(scope);
     if (backedUp.has(file)) return;
-    await backUpTrackedPlansFile(options.dataRoot, scope.projectId, file);
+    const copy = join(
+      options.dataRoot,
+      'backups',
+      'tracked-plans',
+      scope.projectId,
+      basename(file),
+    );
+    try {
+      await mkdir(dirname(copy), { recursive: true });
+      await copyFile(file, copy, constants.COPYFILE_EXCL);
+    } catch (error) {
+      if (
+        !isErrnoException(error) ||
+        (error.code !== 'ENOENT' && error.code !== 'EEXIST')
+      )
+        throw error;
+    }
     backedUp.add(file);
   }
 
+  /**
+   * The engine one call writes through: its admission, the backup, and the
+   * call's liveness, all under the file's lock.
+   */
   function engineFor(
     context: CanopyHandlerContext,
     admission: PlanWriteAdmission,
@@ -980,6 +1102,7 @@ export function createCorePlanReadModule(options: {
         try {
           assertCallLive(call);
           await backUp(scope);
+          // Last, right before the write: custody, then the call's liveness.
           await check?.();
           assertCallLive(call);
         } catch (error) {
@@ -1009,7 +1132,14 @@ export function createCorePlanReadModule(options: {
         shareCoordinator?.isUnsharing(scope, planId) === true,
     });
 
+  /** One Cloud read per account and shared plan in flight; others join it. */
   const sharedReads = new Map<string, Promise<SharedCommentsRead>>();
+  /**
+   * Reads a prefetch kept (CAN-9910), each for the next refresh of its
+   * account and shared plan: the caller reads outside its lock on the plans
+   * file and merges under it. A read keeps the order it started with, so an
+   * older one taken late never undoes a newer merge.
+   */
   const prefetched = new Map<
     string,
     { read: Promise<SharedCommentsRead>; at: number }
@@ -1043,6 +1173,7 @@ export function createCorePlanReadModule(options: {
       if (keep) {
         const read = joinOrRead(shared, expected, remoteId, key);
         const entry = { read, at: Date.now() };
+        // Newest last; past the limit, the oldest kept read is dropped.
         prefetched.delete(key);
         prefetched.set(key, entry);
         const limit = shared.prefetchLimit ?? PREFETCH_LIMIT;
@@ -1050,6 +1181,7 @@ export function createCorePlanReadModule(options: {
           if (prefetched.size <= limit) break;
           prefetched.delete(oldest);
         }
+        // A failed read is not kept: the merge reads again.
         read.catch(() => {
           if (prefetched.get(key) === entry) prefetched.delete(key);
         });
@@ -1075,6 +1207,7 @@ export function createCorePlanReadModule(options: {
       return {
         threads,
         order,
+        // Custody that moved since the read: its answer is not kept.
         assertCustody: async () => {
           const now = await shared.requests.current();
           if (
@@ -1092,6 +1225,8 @@ export function createCorePlanReadModule(options: {
     return read;
   };
 
+  // A repeat under the same caller and key answers the first outcome without
+  // writing again; a failed attempt may be retried under its key.
   const forget = (): boolean => true;
   const creates = new KeyedOutcomes<{ plan: PlanRecord }>({
     reusedError: keyReused,
@@ -1109,9 +1244,11 @@ export function createCorePlanReadModule(options: {
     reusedError: keyReused,
     forget,
   });
+  // Restores carry whole plans files, so only recent outcomes are kept.
   const recordWrites = new KeyedOutcomes<{
     plan: Record<string, unknown> | null;
   }>({ reusedError: keyReused, forget, max: 64 });
+  // Comment threads can be large, so only recent outcomes are kept.
   const commentSaves = new KeyedOutcomes<PlanCommentsSaveResult>({
     reusedError: keyReused,
     forget,
@@ -1149,6 +1286,11 @@ export function createCorePlanReadModule(options: {
     return scope;
   };
 
+  /**
+   * Shared per-plan ordered comment merge used by background pulls and
+   * post-push replies so all three comment merge paths serialize through the
+   * same `refreshes` tracker and recheck the unshare fence under the file lock.
+   */
   async function mergeOrderedRemoteComments(input: {
     readonly scope: PlanScopeIds;
     readonly planId: string;
@@ -1185,6 +1327,8 @@ export function createCorePlanReadModule(options: {
             throw new CommentMergeUnsharing();
           }
           await input.assertCustody();
+          // Recheck synchronously after all awaits so unshare cannot interleave
+          // between custody verification and the file-locked commit.
           if (shareCoordinator?.isUnsharing(targetScope, input.planId)) {
             throw new CommentMergeUnsharing();
           }
@@ -1499,7 +1643,19 @@ export function createCorePlanReadModule(options: {
     let content: string;
     const os = importSources.os();
     if (os === 'win32' || options.windowsFs) {
+      // The native reader confines the walk beneath the root it is handed and
+      // checks only that the root's handle still names that path. So the root
+      // must be the configured one, not where a reparse point at or above it
+      // leads: its resolved path must be its own path, name for name (only a
+      // drive letter's case may differ; a case-sensitive directory makes
+      // other case differences distinct names). The components are the
+      // resolved ones beneath it, already proven contained, each opened
+      // without following a reparse point, so a junction swapped in later
+      // reads `root-changed` or `unsafe-path`.
       const configuredRoot = resolve(target.containmentRoot ?? target.cwd);
+      // The selected repository's directory too: a member reached through a
+      // reparse point (even to a case-only sibling inside the worktree) would
+      // read another repository's file under this one's sourceRepoId.
       if (
         !sameRootPath(configuredRoot, realContainmentRoot) ||
         !sameRootPath(resolve(target.cwd), realCwd)
@@ -1512,6 +1668,8 @@ export function createCorePlanReadModule(options: {
       const winSegments =
         isStrictlyContained(configuredRoot, resolve(target.resolvedFilePath)) &&
         isStrictlyContained(realContainmentRoot, realFilePath) &&
+        // Name for name: on a case-sensitive directory, relative() would map
+        // a case-only sibling onto a different file beneath the root.
         extendsPathExactly(realContainmentRoot, realFilePath) &&
         extendsPathExactly(realCwd, realFilePath) &&
         (realCwd === realContainmentRoot ||
@@ -1562,6 +1720,8 @@ export function createCorePlanReadModule(options: {
       if (!opened.isFile() || opened.size > BigInt(MAX_IMPORT_PLAN_BYTES)) {
         throw importPathRefusal();
       }
+      // Re-verify containment and bind the opened descriptor's (dev, ino)
+      // identity to the verified symlink-free path inside the worktree.
       const reachedContainmentRoot = await realpath(
         target.containmentRoot ?? target.cwd,
       );
@@ -1680,6 +1840,7 @@ export function createCorePlanReadModule(options: {
         return result;
       }),
     'core.plan.comments.refresh': (params, context) =>
+      // A key's replay is bound to the account its Cloud read was for.
       commentRefreshes.run(
         context,
         { ...params, account: context.metadata.expectedCloudAccountId },

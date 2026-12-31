@@ -1,4 +1,12 @@
-import type { McpServer as AcpMcpServer } from '@agentclientprotocol/sdk/unstable';
+/*
+ * Type-only module augmentation binding `@canopy/core-runtime/node/agent/providers/shared`
+ * extension slots to concrete desktop-shared, execution-engine, and provider SDK
+ * types (CAN-9909, Lane 3 PR 6).
+ *
+ * Kept strictly type-only so Electron main host adapters can import it via
+ * `import type` without loading any agent implementation module at runtime.
+ */
+import type { McpServer as AcpMcpServer } from '@agentclientprotocol/sdk';
 import type { McpServerConfig as ClaudeMcpServerConfig } from '@anthropic-ai/claude-agent-sdk';
 import type { SessionConfig as CopilotSessionConfig } from '@github/copilot-sdk';
 import type { Tool as McpSdkTool } from '@modelcontextprotocol/sdk/types.js';
@@ -88,6 +96,11 @@ import type {
   ProviderHostTypesLoaded,
 } from '@canopy/core-runtime/node/agent/providers/shared';
 
+/**
+ * Compiles only while the augmentation below is merged into the compilation
+ * unit; every provider runtime and host adapter names it so a unit that drops
+ * this file fails to compile instead of seeing `never` host types.
+ */
 export type AgentProviderHostTypeAugmentationsLoaded =
   AssertProviderHostTypesLoaded<ProviderHostTypesLoaded>;
 
@@ -204,6 +217,7 @@ declare module '@canopy/core-runtime/node/agent/providers/shared' {
     providerProcessSpawner: ProviderProcessSpawner;
     resolvedAgentRouteSnapshot: ResolvedAgentRouteSnapshot;
     runnerAvailability: RunnerAvailability;
+    /** The OpenCode turn's ignored-update diagnostic; the host widens it to its session record. */
     sessionDiagnosticRecord: {
       readonly version: 1;
       readonly timestamp: string;

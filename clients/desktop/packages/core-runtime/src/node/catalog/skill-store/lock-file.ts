@@ -28,6 +28,10 @@ import {
   writeFileAtomicallySync,
 } from './host';
 
+// ---------------------------------------------------------------------------
+// Composite lock-key helpers
+// ---------------------------------------------------------------------------
+
 export function getLockKey(sourceId: string, skillName: string): string {
   return `${sourceId}/${skillName}`;
 }
@@ -46,6 +50,11 @@ export function parseLockKey(key: string): {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Read status
+// ---------------------------------------------------------------------------
+
+/** A lock this build must not write over, or a v1 migration it cannot finish. */
 export class SkillLockFileError extends Error {
   constructor(
     readonly code: 'newer' | 'migration-conflict' | 'migration-failed',
@@ -56,6 +65,7 @@ export class SkillLockFileError extends Error {
   }
 }
 
+/** `stored` holds every entry, including ones this build cannot read. */
 export type SkillLockRead =
   | { status: 'ok' | 'missing'; stored: Record<string, unknown> }
   | { status: 'damaged' }
@@ -65,6 +75,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** The fields readers rely on; other fields are carried as stored. */
 function hasEntryFields(
   value: unknown,
 ): value is Omit<SkillLockEntry, 'sourceId'> {
@@ -97,11 +108,13 @@ const uncommittedMigration = (): SkillLockRead => ({
   ),
 });
 
+/** Absence, damage, a newer version and an unfinished migration stay distinct. */
 export function readLockFileStatus(): SkillLockRead {
   return readLockFileStatusInternal('async');
 }
 
 function readLockFileStatusInternal(mode: LockMigrationMode): SkillLockRead {
+  // Folders are already moved: the migrated entries are the lock now.
   if (pendingMigration)
     return mode === 'none'
       ? uncommittedMigration()
@@ -121,6 +134,7 @@ function readLockFileStatusInternal(mode: LockMigrationMode): SkillLockRead {
     return { status: 'damaged' };
   }
   if (!isRecord(parsed)) return { status: 'damaged' };
+  // Before the payload shape: a newer lock may store skills differently.
   if (typeof parsed.version === 'number' && parsed.version > LOCK_VERSION) {
     return {
       status: 'refused',
@@ -133,6 +147,7 @@ function readLockFileStatusInternal(mode: LockMigrationMode): SkillLockRead {
   if (!isRecord(parsed.skills)) return { status: 'damaged' };
   if (parsed.version === 1) {
     if (mode === 'none') return uncommittedMigration();
+    // CAN-9911: a reader process never moves folders; the owner migrates.
     if (!ownsSkillStoreMaintenance())
       return {
         status: 'refused',
@@ -153,21 +168,34 @@ function readLockFileStatusInternal(mode: LockMigrationMode): SkillLockRead {
   return { status: 'ok', stored: parsed.skills };
 }
 
+// ---------------------------------------------------------------------------
+// v1 → v2 migration
+// ---------------------------------------------------------------------------
+
+/** A migration whose folders are moved and whose durable writes are running. */
 interface PendingMigration {
   skills: Record<string, SkillLockEntry>;
   v1Raw: string;
+  /** Fixed when the migration starts, so later I/O never follows a moved data root. */
   backupPath: string;
+  /** An entry was left out of v2, so the v1 backup stays its only record. */
   skipped: boolean;
   sources: Map<string, SourceMetadata>;
+  /** Settles once the backup and source metadata writes do, never rejects. */
   flushed: Promise<boolean>;
 }
 let pendingMigration: PendingMigration | undefined;
 let migrationCommitted: Promise<void> = Promise.resolve();
 
+/** Sync committed lock status with no migration side effects. */
 export function readSettledLockStatusSync(): SkillLockRead {
   return readLockFileStatusInternal('none');
 }
 
+/**
+ * The status once a v1 migration that a read starts has committed or given
+ * up; one that has not committed is uncertain, never a positive.
+ */
 export async function readCommittedLockStatus(): Promise<SkillLockRead> {
   const initial = readLockFileStatus();
   await migrationCommitted;
@@ -176,10 +204,18 @@ export async function readCommittedLockStatus(): Promise<SkillLockRead> {
   return readSettledLockStatusSync();
 }
 
+/** Settles once a started v1 migration has committed or given up. */
 export function skillLockMigrationSettled(): Promise<void> {
   return migrationCommitted;
 }
 
+/**
+ * Resumable: the v1 lock stays in place until the v2 lock is committed, a
+ * folder already moved is skipped and source metadata is rewritten whole, so
+ * a restart after any exit finishes the same migration. The moves happen on
+ * the read; the durable writes run after it, so the startup read that finds a
+ * v1 lock does not wait for a flush.
+ */
 function migrateV1Lock(
   v1Skills: Record<string, unknown>,
   v1Raw: string,
@@ -192,6 +228,7 @@ function migrateV1Lock(
 
   let skipped = false;
   for (const [skillName, entry] of Object.entries(v1Skills)) {
+    // Reject skill names with path separators or traversal segments
     if (
       skillName.includes('/') ||
       skillName.includes('\\') ||
@@ -205,6 +242,8 @@ function migrateV1Lock(
       throw new Error(`Unreadable version 1 entry ${skillName}`);
     }
     const sourceId = deriveSourceId(entry.sourceType, entry.source);
+    // Its nested folder would be the source metadata file, so it stays flat.
+    // A folder an earlier attempt moved there goes back; both is a conflict.
     const metadataPath = getSourceMetadataPath(sourceId);
     if (getSkillDir(sourceId, skillName) === metadataPath) {
       logMainProcessWarn(
@@ -240,6 +279,7 @@ function migrateV1Lock(
     skills[getLockKey(sourceId, skillName)] = { ...entry, sourceId };
   }
 
+  // Refuse before any change: never write over a folder that is already there.
   const conflict = moves.find(
     ({ oldDir, newDir }) => fs.existsSync(oldDir) && fs.existsSync(newDir),
   );
@@ -250,10 +290,12 @@ function migrateV1Lock(
     );
   }
 
+  // Every source gets its folder, even one whose skill folders are all gone.
   for (const sourceId of sources.keys()) {
     fs.mkdirSync(getSourceDir(sourceId), { recursive: true });
   }
   for (const { oldDir, newDir } of moves) {
+    // A folder already moved, or gone, is skipped.
     try {
       fs.renameSync(oldDir, newDir);
     } catch (error) {
@@ -272,7 +314,11 @@ function migrateV1Lock(
     };
     return finishPendingMigration() ? skills : null;
   }
+  // The backup and every source's metadata flush in one batch; each metadata
+  // write also flushes its source folder's moves.
   const flushed = Promise.allSettled([
+    // A backup an earlier, different v1 lock left is replaced, as on the
+    // synchronous path.
     readFile(backupPath, 'utf-8').then(
       (text) => text === v1Raw || writeDurablyAsync(backupPath, v1Raw),
       () => writeDurablyAsync(backupPath, v1Raw),
@@ -284,6 +330,7 @@ function migrateV1Lock(
       ),
     ),
   ]).then((results) => {
+    // Every write has settled, so none lands after the migration gives up.
     const failed = results.find((result) => result.status === 'rejected');
     if (failed) {
       logMainProcessWarn(
@@ -310,10 +357,13 @@ function migrateV1Lock(
     const current = await readFile(getSkillsLockFilePath(), 'utf-8').catch(
       () => null,
     );
+    // A lock write that ran meanwhile finished this migration itself.
     if (pendingMigration !== migration) return;
     pendingMigration = undefined;
+    // A failed write keeps v1; the next read resumes the migration.
     if (confirmed === null) return;
     if (current !== v1Raw) return abandonMigration();
+    // The lock last: v1 stays the record until every file above is durable.
     await commitV2Lock(skills, confirmed && !skipped, backupPath);
   });
   return skills;
@@ -331,12 +381,18 @@ function lockStillV1(v1Raw: string): boolean {
   }
 }
 
+/**
+ * Another process replaced the lock during the flush: its lock stands, the
+ * backup stays and the next read classifies it. Processes sharing one data
+ * root are outside the store's single-owner contract (see Not claimed).
+ */
 function abandonMigration(): void {
   logMainProcessWarn(
     '[skills] The skills lock changed during its version 1 migration; the migration was abandoned',
   );
 }
 
+/** Writes the v2 lock; an unconfirmed flush keeps the only copy of v1. */
 async function commitV2Lock(
   skills: Record<string, SkillLockEntry>,
   confirmed: boolean,
@@ -346,14 +402,20 @@ async function commitV2Lock(
     if (writeLockFile(skills) && confirmed)
       await rm(backupPath, { force: true });
   } catch (error) {
+    // v1 is still the record; the next read resumes the migration.
     logMainProcessWarn('[skills] The version 1 skills lock was kept', error);
   }
 }
 
+/**
+ * A lock write cannot wait for a running migration, so it finishes the
+ * migration's writes itself, in the same order, before its own.
+ */
 function finishPendingMigration(): boolean {
   const migration = pendingMigration;
   if (!migration) return true;
   pendingMigration = undefined;
+  // The backup always holds the v1 lock this migration replaces.
   let confirmed =
     writeDurably(migration.backupPath, migration.v1Raw) && !migration.skipped;
   for (const [sourceId, metadata] of migration.sources) {
@@ -367,6 +429,7 @@ function finishPendingMigration(): boolean {
     abandonMigration();
     return false;
   }
+  // The running backup write may land after this, so the backup goes after it.
   const lockConfirmed = writeLockFile(migration.skills);
   migrationCommitted = migration.flushed.then(async () => {
     if (!lockConfirmed || !confirmed) return;
@@ -377,13 +440,20 @@ function finishPendingMigration(): boolean {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Read / Write
+// ---------------------------------------------------------------------------
+
+/** The readable lock; a damaged, newer or unmigrated one reads as empty. */
 export function readLockFile(): SkillLockFile {
   return lockEntriesOf(readLockFileStatus());
 }
 
+/** The readable entries of one read. */
 export function lockEntriesOf(read: SkillLockRead): SkillLockFile {
   const stored =
     read.status === 'ok' || read.status === 'missing' ? read.stored : {};
+  // Entries this build cannot read are hidden here and carried by writers.
   const skills: Record<string, SkillLockEntry> = {};
   for (const [key, entry] of Object.entries(stored)) {
     if (key.includes('/') && hasEntryFields(entry)) {
@@ -393,21 +463,11 @@ export function lockEntriesOf(read: SkillLockRead): SkillLockFile {
   return { version: LOCK_VERSION, skills };
 }
 
-export function hasDamagedLockEntry(
-  read: SkillLockRead,
-  sourceId: string,
-  skillName: string,
-): boolean {
-  if (read.status !== 'ok') return false;
-  const key = getLockKey(sourceId, skillName);
-  return (
-    Object.prototype.hasOwnProperty.call(read.stored, key) &&
-    !hasEntryFields(read.stored[key])
-  );
-}
-
+/** The status a writer acts on: a due or running v1 migration is finished first. */
 function readLockStatusForWrite(): SkillLockRead {
   readLockFileStatusInternal('sync');
+  // A read may start a migration, so finish until one leaves none running;
+  // bounded, so a migration that keeps restarting refuses instead of spinning.
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       finishPendingMigration();
@@ -426,6 +486,7 @@ function readLockStatusForWrite(): SkillLockRead {
   };
 }
 
+/** A damaged lock is copied aside before it is replaced; a refused one throws. */
 function readLockForWrite(): Record<string, unknown> {
   const read = readLockStatusForWrite();
   if (read.status === 'refused') throw read.error;
@@ -439,6 +500,7 @@ function readLockForWrite(): Record<string, unknown> {
   return {};
 }
 
+/** False when the file is installed but its folder flush failed. */
 async function writeDurablyAsync(
   filePath: string,
   text: string,
@@ -459,6 +521,7 @@ async function writeDurablyAsync(
   }
 }
 
+/** False when the file is installed but its folder flush failed. */
 function writeDurably(filePath: string, text: string): boolean {
   try {
     writeFileAtomicallySync(filePath, text, {
@@ -467,6 +530,7 @@ function writeDurably(filePath: string, text: string): boolean {
     });
     return true;
   } catch (error) {
+    // Installed but its folder flush failed: every later read sees it.
     if (!isStorageOutcomeUnknownError(error)) throw error;
     logMainProcessWarn(
       '[skills] Skills lock installed, but its folder flush failed',
@@ -479,6 +543,7 @@ function writeDurably(filePath: string, text: string): boolean {
 function writeLockFile(skills: Record<string, unknown>): boolean {
   const filePath = getSkillsLockFilePath();
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  // Sort skills alphabetically for clean diffs
   const sorted: Record<string, unknown> = {};
   for (const key of Object.keys(skills).sort()) {
     sorted[key] = skills[key];
@@ -489,11 +554,22 @@ function writeLockFile(skills: Record<string, unknown>): boolean {
   );
 }
 
+/** Throws when lock writes are refused; finishes a pending v1 migration. */
 export function assertLockWritable(): void {
   const read = readLockStatusForWrite();
   if (read.status === 'refused') throw read.error;
 }
 
+// ---------------------------------------------------------------------------
+// Entry management
+// ---------------------------------------------------------------------------
+
+/**
+ * Add or replace entries by lock key in one durable write. The lock decides
+ * installedAt (CAN-5239): an existing entry keeps its stored date, even an
+ * empty legacy one, and a new key gets the host time. A caller-sent date is
+ * ignored.
+ */
 export function addLockEntries(entries: Record<string, SkillLockEntry>): void {
   const skills = readLockForWrite();
   const now = new Date().toISOString();
@@ -523,6 +599,14 @@ export function removeLockEntry(sourceId: string, skillName: string): void {
   writeLockFile(skills);
 }
 
+// ---------------------------------------------------------------------------
+// GitHub tree SHA helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Fetch the current tree SHA for a skill's folder from GitHub.
+ * Returns null if the folder cannot be found.
+ */
 export async function fetchSkillFolderHash(
   owner: string,
   repo: string,
@@ -541,10 +625,12 @@ export async function fetchSkillFolderHash(
       signal,
     );
 
+    // Root-level skills ('.' or '') use the root tree SHA
     if (!skillPath || skillPath === '.') {
       return treeSha ?? null;
     }
 
+    // Look for the tree entry matching the skill folder path
     const entry = tree.find((e) => e.type === 'tree' && e.path === skillPath);
 
     return entry?.sha ?? null;
@@ -553,6 +639,10 @@ export async function fetchSkillFolderHash(
   }
 }
 
+/**
+ * Check whether a specific installed skill has an available update
+ * by comparing the stored hash against the current GitHub tree SHA.
+ */
 export async function checkForUpdate(
   _skillName: string,
   entry: SkillLockEntry,

@@ -14,12 +14,16 @@ import type {
   DelegationTranscriptResultEntry,
 } from './transcript-port';
 
+/** Get Delegate Output paging (phase 11c2). Types and texts are frozen; bodies land in S1. */
+
 export const DELEGATE_OUTPUT_PAGE_MIN_LIMIT = 4;
 export const DELEGATE_OUTPUT_PAGE_MAX_LIMIT = 65_536;
 
+/** Sent with every page that has a `nextOffset`. */
 export const DELEGATE_OUTPUT_CONTINUATION_NOTICE =
   'The answer continues. Call Get Delegate Output again with this resultIndex and offset set to nextOffset.';
 
+/** Fixed public messages; port and host messages are never copied. */
 export const DELEGATE_OUTPUT_CONTENT_ERROR_MESSAGES: Readonly<
   Record<DelegateOutputContentErrorCode, string>
 > = Object.freeze({
@@ -40,19 +44,23 @@ export type DelegateOutputDelivery =
   | { readonly kind: 'range'; readonly offset: number; readonly limit: number };
 
 export type RegistryBodyRead =
+  /** The answer kind is none, empty or lost: no range call. */
   | { readonly kind: 'skipped' }
+  /** Every page joined, for a no-range delivery. */
   | {
       readonly kind: 'whole';
       readonly text: string;
       readonly encoding: 'utf8' | 'utf16le';
       readonly byteLength: number;
     }
+  /** One range at `delivery.offset`. */
   | { readonly kind: 'range'; readonly range: DelegationTranscriptContentRange }
   | {
       readonly kind: 'failed';
       readonly code: DelegationTranscriptPortErrorCode;
     };
 
+/** Execution metadata the bounded record holds for one result; never borrowed from another generation. */
 export interface LocalResultLocator {
   readonly resultIndex: number;
   readonly runGeneration: number;
@@ -65,6 +73,7 @@ export type RegistryOutputRead =
       readonly entry: DelegationTranscriptResultEntry;
       readonly body: RegistryBodyRead;
     }
+  /** No entry was obtained; `known` only when the record holds this index's locator. */
   | {
       readonly kind: 'lookup_failed';
       readonly code: DelegationTranscriptPortErrorCode;
@@ -73,6 +82,7 @@ export type RegistryOutputRead =
 
 export interface RegistryOutputContext {
   readonly delivery: DelegateOutputDelivery;
+  /** The pinned index, chosen once per request. */
   readonly requestedResultIndex: number;
   readonly current: Pick<
     GetDelegateOutputValue,
@@ -85,6 +95,10 @@ export interface RegistryOutputContext {
   >;
 }
 
+/**
+ * Projects a stream-backed result read from the registry onto the public
+ * reply (plan C8). Phase 11c3 calls it; 11c2 has no registry I/O.
+ */
 export function projectRegistryDelegateOutput(
   read: RegistryOutputRead,
   context: RegistryOutputContext,
@@ -246,6 +260,7 @@ function projectOutputValue(
   };
 }
 
+/** Builds a legacy answer page using the encoding selected for the whole text. */
 export function pageLegacyDelegateText(
   text: string,
   role: 'final' | 'partial',
@@ -304,6 +319,7 @@ export function pageLegacyDelegateText(
   };
 }
 
+/** Projects one legacy inline result into a range reply without changing other field order. */
 export function projectLegacyDelegateOutput(
   output: DelegateOutput,
   offset: number,

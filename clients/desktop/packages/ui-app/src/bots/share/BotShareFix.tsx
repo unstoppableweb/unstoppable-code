@@ -14,8 +14,17 @@ import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { BOT_SHARE_COPY } from '../bots-copy';
 import type { BotShareProblem } from './bot-share-review';
 
+/**
+ * What a host offers for Fix (CAN-10030). Without one, the table has no
+ * Fix: the host can't reach a helper model.
+ */
 export interface BotShareFixPort {
+  /** Asks main to rewrite these lines; none only checks for a model. */
   readonly request: (lines: readonly number[]) => Promise<BotShareFixResponse>;
+  /**
+   * Saves the fixed lines against the revision main read, then reads the
+   * share again: `changed` when the instructions moved, so nothing saved.
+   */
   readonly apply: (
     revision: string,
     proposals: readonly BotShareFixProposal[],
@@ -28,7 +37,9 @@ interface Pending {
 }
 
 export interface BotShareFixState {
+  /** Rows Fix may change: instruction lines rule F1 allows. */
   readonly fixable: ReadonlySet<number>;
+  /** Why Fix is unavailable, or null. */
   readonly unavailable: string | null;
   readonly busy: boolean;
   readonly pending: Pending | null;
@@ -38,6 +49,11 @@ export interface BotShareFixState {
   readonly discard: () => void;
 }
 
+/**
+ * Fix's state for one open preview (rules F4 to F6): it checks for a model
+ * once, sends only on a click, runs one fix at a time, and drops what it
+ * holds when the share is read again or the preview closes.
+ */
 export function useBotShareFix(
   port: BotShareFixPort | undefined,
   document: SharedBotDocument,
@@ -58,7 +74,10 @@ export function useBotShareFix(
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<Pending | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Bumped on every send, read and close: a late fix reply is dropped.
   const generation = useRef(0);
+  // An Apply's outcome shows unless the preview closed: its own refresh
+  // reads the share again, which drops the proposals it applied.
   const mounted = useRef(true);
   const canFix = port !== undefined && fixable.size > 0;
 
@@ -151,6 +170,7 @@ export function useBotShareFix(
   return { fixable, unavailable, busy, pending, error, fix, apply, discard };
 }
 
+/** A row's Fix button. */
 export function BotShareFixButton({
   state,
   line,
@@ -179,6 +199,10 @@ export function BotShareFixButton({
   );
 }
 
+/**
+ * Under the table: Fix all, why Fix is unavailable, the last failure, and
+ * the suggested fixes, before and after, which save only on Apply.
+ */
 export function BotShareFixFooter({
   state,
 }: {
@@ -217,6 +241,7 @@ export function BotShareFixFooter({
           <Heading level={3} variant="label">
             {BOT_SHARE_COPY.fixReviewTitle}
           </Heading>
+          {/* Bot content and what the model wrote: never recorded. */}
           <ul className={`flex flex-col gap-2 ${REPLAY_BLOCK_CLASS}`}>
             {pending.proposals.map((proposal) => (
               <li

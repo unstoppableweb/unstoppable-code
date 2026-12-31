@@ -22,6 +22,7 @@ import { DiscoveryError } from '../errors';
 import { requireBot } from './registry';
 import { readBotEntries } from './target';
 
+/** Reuse metadata projection, never project authorization or mutation capability. */
 export function botChatRow(
   botId: string,
   taskId: string,
@@ -29,6 +30,7 @@ export function botChatRow(
   snapshot: ChatStateSnapshot,
 ): BotChatRow {
   const bot = requireBot(botId);
+  // The Orchestrator's Primary too, while Bots are on (BOTS-20 slice 3).
   const role: BotChatRow['role'] =
     taskId === BOT_PRIMARY_SCOPE_ID && readBotPrimary(botId)?.chatId === tab.id
       ? 'primary'
@@ -108,6 +110,9 @@ export async function listBotChatRows(
     throw new DiscoveryError('not_found', 'Task was not found.');
   const items: BotChatRow[] = [];
 
+  // A Bot's home chats: its Primary first, then the chat tabs a person added
+  // beside it (owner decision 2026-12-03). The Orchestrator's home lists
+  // only while Bots are on and the Primary is named (BOTS-20).
   const defaultBotHome =
     bot.kind === 'default' &&
     isBotPrimaryScopeTask(bot.botId, BOT_PRIMARY_SCOPE_ID);

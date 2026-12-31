@@ -18,6 +18,8 @@ import {
   roleFor,
 } from './model-semantics';
 
+export type { ParsedLocator } from '@canopy/desktop-shared/browser/locator-grammar';
+
 export interface LocatorEvaluationDeps {
   send(
     method: string,
@@ -27,12 +29,23 @@ export interface LocatorEvaluationDeps {
 }
 
 export interface LocatorScope {
+  frameRef?: string;
+  /** An explicit frame set (the `frame` field), instead of `frameRef`. */
   frames?: PageModelFrame[];
 }
 
 export interface LocatorOptions {
   purpose?: 'inspect';
+  /**
+   * An unparsable CSS selector throws `InvalidSelectorError` instead of
+   * matching nothing (the deleted preload's `rejectInvalidCss`).
+   */
   strictCss?: boolean;
+  /**
+   * Existence matching for action targets and waits: CSS also matches
+   * elements under a secret select (the preload counted them). Their
+   * descriptions and inspection stay redacted.
+   */
   existence?: boolean;
 }
 
@@ -47,11 +60,13 @@ interface QueryRootResult {
 }
 
 const TEST_ID_ATTRIBUTES: string[] = ['data-testid', 'data-test', 'data-cy'];
+/** Bound for each `DOM.querySelectorAll` a locator sends. */
 const LOCATOR_REQUEST_TIMEOUT_MS = 5_000;
 const STALE_LOCATOR_ERROR_NAME = 'StaleLocatorError';
 const INVALID_SELECTOR_ERROR_NAME = 'InvalidSelectorError';
 const STALE_NODE_MESSAGE =
   /could not find node with given id|no node with given id|session with given id not found|no session with given id/i;
+/** Chromium's `DOM.querySelectorAll` rejection for a selector it cannot parse. */
 const INVALID_SELECTOR_MESSAGE = /DOM Error while querying/i;
 
 export function isInvalidSelectorError(error: unknown): boolean {
@@ -64,6 +79,11 @@ function invalidSelectorError(): Error {
   return error;
 }
 
+/**
+ * The model's frontend node IDs were invalidated (any later
+ * `DOM.getDocument` does that), so "no match" would be wrong: the caller
+ * must rebuild the model and evaluate again.
+ */
 function staleLocatorError(): Error {
   const error = new Error(
     'target_stale: The page changed while the locator was evaluated.',
@@ -108,6 +128,7 @@ function errorMessage(value: unknown): string {
   return '';
 }
 
+/** Evaluates a parsed locator only against page-model identities. */
 export async function evaluateLocator(
   model: BrowserPageModel,
   deps: LocatorEvaluationDeps,
@@ -115,7 +136,7 @@ export async function evaluateLocator(
   scope?: LocatorScope,
   options: LocatorOptions = {},
 ): Promise<NodeIdentity[]> {
-  const frames = scope?.frames ?? model.frames;
+  const frames = scopedFrames(model, scope);
   if (frames.length === 0) return [];
 
   const matchedKeys = await evaluateParsed(
@@ -134,6 +155,15 @@ export async function evaluateLocator(
     results.push(copyIdentity(node.identity));
   }
   return results;
+}
+
+function scopedFrames(
+  model: BrowserPageModel,
+  scope: LocatorScope | undefined,
+): PageModelFrame[] {
+  if (scope?.frames !== undefined) return scope.frames;
+  if (scope?.frameRef === undefined) return model.frames;
+  return model.frames.filter((frame) => frame.frameRef === scope.frameRef);
 }
 
 async function evaluateParsed(
@@ -171,6 +201,7 @@ async function evaluateParsed(
   }
 }
 
+/** The deleted preload fell back from CSS that matches nothing. */
 function cssFallbackKeys(
   model: BrowserPageModel,
   frames: PageModelFrame[],
@@ -185,6 +216,11 @@ function cssFallbackKeys(
     : evaluateSemantic(model, frames, semantic);
 }
 
+/**
+ * Locator kinds evaluated over model nodes alone, without CDP. With `limit`,
+ * kinds whose result is every node satisfying a predicate stop once that
+ * many match; text and label locators always rank their full match set.
+ */
 function modelOnlyKeys(
   model: BrowserPageModel,
   frames: PageModelFrame[],
@@ -196,12 +232,23 @@ function modelOnlyKeys(
     : evaluateSemantic(model, frames, parsed, limit);
 }
 
+/**
+ * Whether the locator, evaluated in the model without CDP, matches exactly
+ * the node with this identity: for checking locators the model generates.
+ * Every kind except CSS shares the CDP path's code; CSS is matched in the
+ * model for the selector forms the generators emit, and any other selector
+ * counts as no match. Evaluation stops at a second match where it can.
+ */
 export function locatorMatchesOnlyInModel(
   model: BrowserPageModel,
   parsed: ParsedLocator,
   identity: NodeIdentity,
+  options: { purpose?: 'inspect' } = {},
 ): boolean {
-  const matchedKeys = evaluateParsedInModel(model, parsed, model.frames, 2);
+  const matchedKeys = evaluateParsedInModel(model, parsed, model.frames, {
+    ...options,
+    limit: 2,
+  });
   return (
     matchedKeys !== undefined &&
     matchedKeys.size === 1 &&
@@ -236,11 +283,16 @@ function evaluateParsedInModel(
   model: BrowserPageModel,
   parsed: ParsedLocator,
   frames: PageModelFrame[],
-  limit: number,
+  options: { purpose?: 'inspect'; limit?: number },
 ): Set<string> | undefined {
   switch (parsed.kind) {
     case 'css': {
-      const located = queryFramesInModel(model, parsed.selector, frames, true);
+      const located = queryFramesInModel(
+        model,
+        parsed.selector,
+        frames,
+        options.purpose === 'inspect',
+      );
       if (!located) return undefined;
       if (located.length > 0) return keysForLocatedNodes(located);
       return cssFallbackKeys(model, frames, parsed);
@@ -267,11 +319,11 @@ function evaluateParsedInModel(
         model,
         parsed.inner,
         Array.from(childFrames.values()),
-        limit,
+        options,
       );
     }
     default:
-      return modelOnlyKeys(model, frames, parsed, limit);
+      return modelOnlyKeys(model, frames, parsed, options.limit);
   }
 }
 
@@ -327,6 +379,7 @@ async function queryFrame(
         if (strictCss && INVALID_SELECTOR_MESSAGE.test(errorMessage(error))) {
           throw invalidSelectorError();
         }
+        // An invalid selector matches nothing, as in the preload.
         return { rootNodeId, nodeIds: new Set<number>() };
       }
       if (STALE_NODE_MESSAGE.test(errorMessage(response))) {
@@ -360,6 +413,11 @@ async function queryFrame(
   return located;
 }
 
+/**
+ * The model frames whose owner element matches `selector` in one of
+ * `parentFrames`, as `page.frameLocator(selector)` selects them. A frame
+ * the model omitted is not among them.
+ */
 export async function framesForFrameSelector(
   model: BrowserPageModel,
   deps: LocatorEvaluationDeps,
@@ -453,9 +511,13 @@ function textMatchKeys(
   rawValue: string,
   exactOnly = false,
 ): Set<string> {
+  // The preload compares the query as given (never compacted or cut) with
+  // each element's compacted text.
   const value = rawValue;
   if (value.length === 0) return new Set<string>();
 
+  // Exact matches win over substring matches, so the substring scan is
+  // needed only when no element's text equals the value.
   const exact = (textElements(model).exact.get(value) ?? []).filter((node) =>
     nodeIsInFrames(node, frames),
   );
@@ -484,6 +546,11 @@ interface TextIndex {
 
 const textIndexes = new WeakMap<BrowserPageModel, TextIndex>();
 
+/**
+ * Elements a text locator can match, with their compacted text, in model
+ * order (cached per model): not `html`/`body`, not inside a secret select,
+ * and with text, since a non-empty value never matches empty text.
+ */
 function textElements(model: BrowserPageModel): TextIndex {
   const cached = textIndexes.get(model);
   if (cached) return cached;
@@ -583,6 +650,7 @@ const roleIndexes = new WeakMap<
   Map<string, PageModelNode[]>
 >();
 
+/** Elements whose attribute equals `value`, in model order (cached per model). */
 function nodesWithAttribute(
   model: BrowserPageModel,
   name: string,
@@ -614,6 +682,7 @@ const tagIndexes = new WeakMap<
   Map<string, PageModelNode[]>
 >();
 
+/** Elements with this lowercase tag name, in model order (cached per model). */
 function nodesWithTag(model: BrowserPageModel, tag: string): PageModelNode[] {
   let byTag = tagIndexes.get(model);
   if (!byTag) {
@@ -630,6 +699,7 @@ function nodesWithTag(model: BrowserPageModel, tag: string): PageModelNode[] {
   return byTag.get(tag) ?? [];
 }
 
+/** Elements whose role equals `role`, in model order (cached per model). */
 function nodesWithRole(model: BrowserPageModel, role: string): PageModelNode[] {
   let byRole = roleIndexes.get(model);
   if (!byRole) {
@@ -714,6 +784,10 @@ const idIndexes = new WeakMap<
   Map<string, Map<string, PageModelNode>>
 >();
 
+/**
+ * `getElementById` per document or shadow root: the first element wins.
+ * Cached per model and frame set.
+ */
 function firstElementsById(
   model: BrowserPageModel,
   frames: PageModelFrame[],
@@ -774,6 +848,7 @@ const framesByRef = new WeakMap<
   Map<string, PageModelFrame>
 >();
 
+/** A membership test for these frames, built once per frame list. */
 function frameMembership(
   frames: PageModelFrame[],
 ): (node: PageModelNode) => boolean {
@@ -800,6 +875,12 @@ function nodeIsInFrames(
   return frameMembership(frames)(node);
 }
 
+/**
+ * The text a text locator compares with: the element's text with the
+ * content of secret controls left out (`nameText`), not its output text,
+ * which is empty around any secret. A D13 label in a frame or shadow root
+ * has none, as in output.
+ */
 function matchingText(node: PageModelNode): string {
   return node.nameText ?? node.text;
 }

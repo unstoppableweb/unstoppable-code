@@ -1,4 +1,3 @@
-import { PipelineRunResumeButton } from '@canopy/ui-app';
 import { RetryCountdown } from '@canopy/ui-shared';
 import { useState, type JSX } from 'react';
 import type {
@@ -10,11 +9,7 @@ import { Notice, NoticeButton } from '@canopy/ui-shared/components';
 import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
 import { useAutomationsStore } from '@/stores/automationsStore';
 import { useObservabilityStore } from '@/stores/observabilityStore';
-import { canResumeExecution } from '@/lib/execution-actions';
-import {
-  groupPipelineStatusReasons,
-  PIPELINE_RESUME_HELPER,
-} from '@/lib/pipelineStatusReasons';
+import { groupPipelineStatusReasons } from '@/lib/pipelineStatusReasons';
 import {
   selectPipelineUsageLimitResumeAt,
   selectProviderUsageLimitResumeAt,
@@ -24,23 +19,17 @@ import { PauseInputPanel } from '../PauseInputPanel';
 interface StatusReasonPanelProps {
   executionId: string;
   reasons: ExecutionState['status_reasons'];
-  checkpointId?: string;
   pipelineName: string;
   executionStatus: ExecutionState['status'];
   transientRetry?: ExecutionState['transient_retry'];
-  projectId?: string;
-  worktreeId?: string;
 }
 
 function StatusReasonPanel({
   executionId,
   reasons,
-  checkpointId,
   pipelineName,
   executionStatus,
   transientRetry,
-  projectId,
-  worktreeId,
 }: StatusReasonPanelProps): JSX.Element | null {
   const resumeExecution = usePipelineRunsStore((s) => s.resumeExecution);
   const activities = useAutomationsStore((s) => s.activities);
@@ -81,16 +70,12 @@ function StatusReasonPanel({
     setBusy(true);
     setError(null);
     try {
-      const reasonIds =
-        checkpointId === undefined
-          ? activeReasons
-              .filter(
-                (reason) =>
-                  reason.kind !== 'input_required' &&
-                  reason.kind !== 'action_paused',
-              )
-              .map((reason) => reason.id)
-          : [checkpointId];
+      const reasonIds = activeReasons
+        .filter(
+          (reason) =>
+            reason.kind !== 'input_required' && reason.kind !== 'action_paused',
+        )
+        .map((reason) => reason.id);
       const result = await resumeExecution(
         executionId,
         reasonIds.length > 0 ? { statusReasonIds: reasonIds } : {},
@@ -112,7 +97,7 @@ function StatusReasonPanel({
         reason.kind !== 'input_required' && reason.kind !== 'action_paused',
     ),
   );
-  if (groups.length === 0 && checkpointId === undefined) return null;
+  if (groups.length === 0) return null;
   const usageProviders = Array.from(
     new Set(
       activeReasons
@@ -179,8 +164,6 @@ function StatusReasonPanel({
           provider,
           purpose: 'usage_limit_resume',
           pipelineName,
-          ...(projectId ? { projectId } : {}),
-          ...(worktreeId ? { worktreeId } : {}),
         },
       });
       if (!response.ok) {
@@ -229,6 +212,8 @@ function StatusReasonPanel({
       .filter((provider): provider is 'claude' | 'codex' => provider !== null),
   );
 
+  // Scheduling a resume is the alternative; resuming now is the one
+  // recommended action, so it renders as the primary button and sits last.
   const actionCount = usageProviders.length + 1;
 
   return (
@@ -271,20 +256,24 @@ function StatusReasonPanel({
               </NoticeButton>
             );
           })}
-          <PipelineRunResumeButton
-            placement="notice"
-            resuming={busy}
-            onResume={() => void handleResume()}
-          />
+          <NoticeButton
+            variant="primary"
+            data-testid="pause-formless-resume"
+            disabled={busy}
+            onClick={() => void handleResume()}
+          >
+            {busy ? 'Resuming…' : 'Resume run'}
+          </NoticeButton>
         </>
       }
     >
+      {/* One flowing line after the title (design owner, 2026-09-17): each
+          paused group is a sentence or two, not a stacked block. */}
       {transientRetry ? (
         <span role="status" data-testid="pipeline-transient-retry-status">
           <RetryCountdown {...transientRetry} />{' '}
         </span>
       ) : null}
-      {groups.length === 0 ? PIPELINE_RESUME_HELPER : null}
       {groups.map((group) => (
         <span key={group.key}>
           {group.heading} {group.helper}
@@ -306,14 +295,11 @@ function hasResumableStatusReasons(state: ExecutionState): boolean {
   );
 }
 
-function soleCheckpointId(state: ExecutionState): string | undefined {
-  return canResumeExecution(state) &&
-    state.pending_pauses.length === 0 &&
-    !state.status_reasons?.length
-    ? state.shutdown_checkpoint?.id
-    : undefined;
-}
-
+/**
+ * Pause questions and the run-level paused notice for one live execution.
+ * Renders nothing for archived or running-without-pauses executions. Child
+ * executions show pending input but never the run-level resume notice.
+ */
 export function PipelinePauseResumeContent({
   executionId,
   state,
@@ -321,6 +307,7 @@ export function PipelinePauseResumeContent({
 }: {
   executionId: string;
   state: ExecutionState;
+  /** Scopes pause-input DOM ids to one detail instance. */
   idScope: string;
 }): JSX.Element | null {
   const hasPendingPauses = state.pending_pauses.length > 0;
@@ -345,12 +332,9 @@ export function PipelinePauseResumeContent({
         <StatusReasonPanel
           executionId={executionId}
           reasons={state.status_reasons}
-          checkpointId={soleCheckpointId(state)}
           pipelineName={state.pipeline_snapshot.name}
           executionStatus={state.status}
           transientRetry={state.transient_retry}
-          projectId={state.project_id}
-          worktreeId={state.worktree_id}
         />
       )}
     </>

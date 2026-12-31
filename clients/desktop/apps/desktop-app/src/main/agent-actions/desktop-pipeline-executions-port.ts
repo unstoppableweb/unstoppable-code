@@ -21,6 +21,11 @@ import { dispatchWorktreeAction } from '../canopy-tools/worktree-actions';
 
 type Call = AgentActionCall<CanopyInjectedToolRuntime>;
 
+/**
+ * Runs an execution action on the worktree action path these actions have
+ * always taken: the calling chat's task runs and the global runs it
+ * started, through the main-process execution handlers.
+ */
 async function dispatchExecutionAction(
   action: PipelineExecutionAction,
   call: Call,
@@ -32,12 +37,19 @@ async function dispatchExecutionAction(
       isError: true,
     };
   }
+  // A Stop's abort signal reaches the action, so a long dispatch can end early.
   return dispatchWorktreeAction(
     { action },
     call.signal ? { ...runtime, signal: call.signal } : runtime,
   );
 }
 
+/**
+ * The control's key, one per tool call, as cloud chats key theirs. A worktree
+ * chat's MCP call id restarts with each connection, so the key also takes the
+ * turn (resolved for these calls) and the payload: a reused id in a later
+ * turn, or for another run or pause, never replays an earlier control.
+ */
 function controlKey(action: PipelineExecutionAction, call: Call): string {
   const key = agentActionIdempotencyKey(action.type, call, action);
   const hash = createHash('sha256')
@@ -48,6 +60,7 @@ function controlKey(action: PipelineExecutionAction, call: Call): string {
   return `agent-action:${hash}`;
 }
 
+/** The calling chat's cloud run access, once cloud runs are available. */
 async function cloudAccess(call: Call): Promise<CloudRunAccess | null> {
   const runtime = call.host.worktreeActionRuntime;
   if (!runtime) return null;
@@ -60,6 +73,12 @@ function isNotFound(output: AgentActionDispatchOutput): boolean {
   return 'ok' in output && !output.ok && output.error?.code === 'not_found';
 }
 
+/**
+ * An id that names no run on this computer may name a cloud run
+ * (CAN-6354): while the signed-in account's web core serves cloud runs, the
+ * action goes there. A run the cloud doesn't reach either keeps the local
+ * answer.
+ */
 async function localOrCloud(
   action: Extract<PipelineExecutionAction, { executionId: string }>,
   call: Call,
@@ -72,12 +91,18 @@ async function localOrCloud(
     if (access === null) return local;
     return agentActionResult(call, action.type, await cloud(access));
   } catch (error) {
+    // Any other refusal is the family's to answer.
     if (error instanceof AgentPortError && error.code === 'not_found')
       return local;
     throw error;
   }
 }
 
+/**
+ * The desktop pipeline executions port (CAN-6339): the calling chat's task
+ * runs and the global runs it started, and its owner's cloud runs through
+ * the shared cloud run calls (CAN-6354), as cloud chats answer theirs.
+ */
 export const desktopPipelineExecutionsPort: AgentPipelineExecutionsPort<CanopyInjectedToolRuntime> =
   {
     async list(action, call) {
@@ -124,6 +149,8 @@ export const desktopPipelineExecutionsPort: AgentPipelineExecutionsPort<CanopyIn
             'automation',
         ),
       ),
+    // A cloud run has no retry yet, as on cloud chats: say so for a cloud
+    // run's id instead of not finding it.
     retry: (action, call) =>
       localOrCloud(action, call, async (access) => {
         await readCloudRun(access, action.executionId);

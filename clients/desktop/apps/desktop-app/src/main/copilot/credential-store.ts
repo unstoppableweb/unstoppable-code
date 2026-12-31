@@ -1,4 +1,5 @@
 import { classifyError } from '@canopy/protocol/app-errors/classification';
+import { copilotCleanupClaim, type CopilotClaimStep } from './cleanup-claim';
 import { constants } from 'node:fs';
 import {
   CopilotVaultGrantSchema,
@@ -17,6 +18,7 @@ import {
   getSecureStorageFailure,
 } from '../lib/secure-storage-policy';
 
+/** The whole GitHub App grant; the refresh token is the long-lived secret. */
 export interface CopilotGrant {
   clientId: string;
   host: string;
@@ -28,11 +30,18 @@ export interface CopilotGrant {
   refreshTokenExpiresAt: string;
 }
 
+/** One stored revision of an entry. */
 export interface CopilotCredentialRevision {
+  /** Minted when the entry is created and never reissued. */
   entryId: string;
+  /** 1 at creation; each replacement increments it. */
   revision: number;
 }
 
+/**
+ * The stored grant. The identity fields are additive under `version: 1`, so
+ * older builds still parse the record and drop them.
+ */
 export interface CopilotCredential
   extends CopilotGrant, CopilotCredentialRevision {
   version: 1;
@@ -43,6 +52,7 @@ export type CopilotCredentialRead =
   | { status: 'absent' }
   | { status: 'unreadable'; secureStorageFailure?: SecureStorageFailure };
 
+/** `conflict`: the store no longer holds the expected revision. */
 export type CopilotCredentialReplace =
   | { status: 'written'; credential: CopilotCredential }
   | { status: 'conflict' }
@@ -101,6 +111,7 @@ function parseGrant(value: unknown): CopilotGrant | null {
   };
 }
 
+/** A record without a valid identity is legacy and is adopted on load. */
 function parseRevision(value: unknown): CopilotCredentialRevision | null {
   if (typeof value !== 'object' || value === null) return null;
   const entryId = 'entryId' in value ? value.entryId : undefined;
@@ -116,6 +127,7 @@ function parseRevision(value: unknown): CopilotCredentialRevision | null {
   return { entryId, revision };
 }
 
+/** Builds the stored record from known fields only. */
 function credentialOf(
   grant: CopilotGrant,
   revision: CopilotCredentialRevision,
@@ -150,6 +162,8 @@ export function isCopilotCredentialStorageAvailable(): boolean {
   return getSecretStoragePolicy().isWriteAvailable();
 }
 
+// An adoption that could not be saved keeps its identity for the same bytes,
+// so this process presents one stable entry until a write lands.
 let unsavedAdoption:
   | { digest: string; revision: CopilotCredentialRevision }
   | undefined;
@@ -223,11 +237,14 @@ async function remove(): Promise<void> {
   try {
     await syncDirectory(dirname(filePath));
   } catch (error) {
+    // No directory means no entry left to make durable.
     if (!isMissing(error)) throw error;
   }
   unsavedAdoption = undefined;
 }
 
+// Compare-and-swap holds while this process is the only writer, which the
+// single-instance lock guarantees: every mutation re-reads under this queue.
 let queue: Promise<unknown> = Promise.resolve();
 function serialized<T>(operation: () => Promise<T>): Promise<T> {
   const run = queue.then(operation, operation);
@@ -260,6 +277,10 @@ async function readStored(): Promise<CopilotCredentialRead> {
 
 let e2eSeedApplied = false;
 
+/**
+ * E2E builds may seed a connected state; production folds this branch away.
+ * The seed applies once per process so a later sign-out stays signed out.
+ */
 async function seedFromE2eEnvironment(): Promise<boolean> {
   if (!isE2eBuild() || e2eSeedApplied) return false;
   e2eSeedApplied = true;
@@ -284,6 +305,7 @@ export async function readCopilotCredential(): Promise<CopilotCredentialRead> {
   return first;
 }
 
+/** Creates a new entry in place of whatever is stored. */
 export function createCopilotCredential(
   grant: CopilotGrant,
 ): Promise<CopilotCredential> {
@@ -298,6 +320,11 @@ export function createCopilotCredential(
   });
 }
 
+/**
+ * Replaces the entry only while it is still at `expected`. Retrying a
+ * replacement that already landed, such as one whose directory sync failed,
+ * syncs the directory again and reports it written.
+ */
 export function replaceCopilotCredential(
   expected: CopilotCredentialRevision,
   grant: CopilotGrant,
@@ -312,6 +339,7 @@ export function replaceCopilotCredential(
       sameRevision(read.credential, next) &&
       JSON.stringify(read.credential) === JSON.stringify(credential)
     ) {
+      // The file was synced before its rename; only the rename can be lost.
       await syncDirectory(dirname(getCopilotCredentialFilePath()));
       return { status: 'written', credential: read.credential };
     }
@@ -321,6 +349,10 @@ export function replaceCopilotCredential(
   });
 }
 
+/**
+ * Deletes the entry only while it is still `expected.entryId` and, when
+ * given, at `expected.revision`.
+ */
 export function deleteCopilotCredential(expected: {
   entryId: string;
   revision?: number;
@@ -340,6 +372,10 @@ export function deleteCopilotCredential(expected: {
   });
 }
 
+/**
+ * Deletes the latest revision, readable or not. It queues behind any
+ * compare-and-swap write, so a write that started first cannot land after it.
+ */
 export function clearCopilotCredential(): Promise<void> {
   return serialized(remove);
 }
@@ -355,6 +391,12 @@ export type CopilotMigrationSourceRead =
     };
 export interface CopilotMigrationSource {
   readonly ciphertext: CopilotLegacyCiphertextPort;
+  cleanup(
+    dataRoot: string,
+    operationId: string,
+    generation: string,
+    step: CopilotClaimStep,
+  ): Promise<'done' | 'changed' | 'unavailable'>;
   capture(): Promise<CopilotMigrationSourceRead>;
   compare(
     generation: string,
@@ -425,6 +467,7 @@ async function readMigrationCiphertext(): ReturnType<
   }
 }
 
+/** Authority calls only after affirmative quiescence; the existing writer queue is held throughout. */
 export function withCopilotMigrationSource<T>(
   operation: (source: CopilotMigrationSource) => Promise<T>,
 ): Promise<T> {
@@ -436,6 +479,16 @@ export function withCopilotMigrationSource<T>(
     };
     const implementation: CopilotMigrationSource = {
       ciphertext: { read },
+      cleanup: (dataRoot, operationId, generation, step) =>
+        active
+          ? copilotCleanupClaim({
+              sourcePath: getCopilotCredentialFilePath(),
+              dataRoot,
+              operationId,
+              generation,
+              step,
+            })
+          : Promise.resolve('unavailable'),
       async capture(): Promise<CopilotMigrationSourceRead> {
         if (unsavedAdoption) return { kind: 'outcome_unknown' };
         const result = await read();
@@ -460,6 +513,7 @@ export function withCopilotMigrationSource<T>(
           }
           const grant = parseGrant(parsed);
           if (!grant) return { kind: 'malformed' };
+          // A partially revisioned record is not an old-format grant.
           if (
             typeof parsed === 'object' &&
             parsed !== null &&
@@ -500,6 +554,7 @@ export function withCopilotMigrationSource<T>(
     }
     const source: CopilotMigrationSource = {
       ciphertext: { read: () => owned(() => implementation.ciphertext.read()) },
+      cleanup: (...args) => owned(() => implementation.cleanup(...args)),
       capture: () => owned(() => implementation.capture()),
       compare: (generation) => owned(() => implementation.compare(generation)),
     };

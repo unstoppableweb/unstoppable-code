@@ -6,6 +6,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Main-owned outcomes, keyed by the turn's user message. */
 export interface TurnTimerEndRecords {
   turnEnds?: Readonly<
     Record<string, { outcome: 'completed' | 'failed' | 'cancelled' }>
@@ -14,6 +15,11 @@ export interface TurnTimerEndRecords {
   interruptedTurns?: Readonly<Record<string, unknown>>;
 }
 
+/**
+ * The key a timer's recorded end is filed under: a canonical timer's own
+ * prompt, or for one with no prompt its wake (`${timer.id}:wake`), as the
+ * desktop renderer reads it; a legacy timer's turn prompt.
+ */
 function turnTimerEndOwner(
   message: PersistedChatMessage,
   turnPrompt: string | undefined,
@@ -24,6 +30,12 @@ function turnTimerEndOwner(
   return block.userMessageId ?? `${message.id}:wake`;
 }
 
+/**
+ * Lays each completed timer's end over its projected message as `endReason`.
+ * A recorded end describes its prompt's latest run, so only that run's timer
+ * takes it (and a restart's interruption mark); without a record, a timer's
+ * own cancelled or failed outcome is its end.
+ */
 export function withTurnTimerEnds(
   rootMessages: readonly PersistedChatMessage[],
   projected: readonly RemoteControlChatMessage[],

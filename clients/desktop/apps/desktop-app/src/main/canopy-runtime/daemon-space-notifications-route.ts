@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
@@ -27,6 +26,14 @@ import {
 import { getElectronDaemonHealth } from './electron-daemon-health';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
+/**
+ * Electron main's space notification policy on core-daemon (CAN-9905). The
+ * daemon owns the replica and its Cloud sync; main publishes the spaces it
+ * can produce activity for (host facts, so the daemon reads no W5 state) and
+ * mirrors every snapshot read-only, so native delivery still evaluates
+ * synchronously. While the daemon is unreachable the mirror fails closed to
+ * the empty policy, and saves report `failed` with nothing written in main.
+ */
 export const DAEMON_SPACE_NOTIFICATION_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -36,6 +43,7 @@ const REFRESH = 'core.notification.spacePolicy.refresh';
 const SET = 'core.notification.spacePolicy.set';
 const PUBLISH = 'core.notification.spacePolicy.spaces.publish';
 const CONSUMER = 'space_notifications';
+/** Main re-lists its spaces this often; the daemon syncs on its own interval. */
 export const SPACE_NOTIFICATION_FACTS_INTERVAL_MS = 60_000;
 const RECONNECT_GAPS_MS = [1_000, 2_000, 5_000, 15_000, 45_000] as const;
 const DEADLINE_MS = 20_000;
@@ -66,6 +74,10 @@ export type SpaceNotificationDaemonClient = Pick<
 
 const owner = new AbortController();
 
+/**
+ * Main's peer session; the daemon grants the desktop scope to it alone. The
+ * campaign config mirror shares it.
+ */
 export async function notificationDaemonSession(): Promise<SpaceNotificationDaemonClient> {
   if (!selectDaemonSpaceNotifications())
     throw new Error('Space notifications are not served on this platform.');
@@ -89,6 +101,7 @@ export async function notificationDaemonSession(): Promise<SpaceNotificationDaem
   return client;
 }
 
+/** Every space this install can produce chat or pipeline activity for. */
 export async function listLocalNotificationSpaces(): Promise<{
   spaces: SpaceNotificationHostSpace[];
   complete: boolean;
@@ -121,15 +134,12 @@ export interface SpaceNotificationMirrorDeps {
   readonly session: () => Promise<SpaceNotificationDaemonClient>;
   readonly listSpaces: typeof listLocalNotificationSpaces;
   readonly producerId: () => Promise<string>;
+  /** Remote Control rows carry each space's server id (CAN-3615). */
   readonly spacesRegistered: () => void;
   readonly publish: (snapshot: SpaceNotificationPolicySnapshot) => void;
 }
 
-interface PublishedSpaces {
-  readonly client: SpaceNotificationDaemonClient;
-  readonly digest: string;
-}
-
+/** Main's read-only mirror of the daemon's policy replica. */
 export class SpaceNotificationMirror {
   private snapshot: SpaceNotificationPolicySnapshot =
     EMPTY_SPACE_NOTIFICATION_POLICY_SNAPSHOT;
@@ -141,8 +151,6 @@ export class SpaceNotificationMirror {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private interval: ReturnType<typeof setInterval> | null = null;
   private stopped = false;
-  private published: PublishedSpaces | null = null;
-  private publishing: PublishedSpaces | null = null;
 
   constructor(private readonly deps: SpaceNotificationMirrorDeps) {}
 
@@ -200,11 +208,13 @@ export class SpaceNotificationMirror {
       this.apply(result.snapshot);
       return { status: result.status, snapshot: this.snapshot };
     } catch (error) {
+      // Unconfirmed: never replayed; a later snapshot settles it.
       logMainProcessWarn('[space-notifications] save failed', error);
       return { status: 'failed', snapshot: this.snapshot };
     }
   }
 
+  /** The daemon's newest snapshot; newly registered spaces republish rows. */
   private apply(next: SpaceNotificationPolicySnapshot): void {
     const previous = this.snapshot;
     this.snapshot = next;
@@ -228,21 +238,11 @@ export class SpaceNotificationMirror {
         this.deps.producerId(),
         this.deps.session(),
       ]);
-      const facts = { producerId, ...listing };
-      const digest = createHash('sha256')
-        .update(JSON.stringify(facts))
-        .digest('base64');
-      if (
-        reason === 'facts' &&
-        this.published?.client === client &&
-        this.published.digest === digest
-      )
-        return;
-      const sent: PublishedSpaces = { client, digest };
-      this.published = null;
-      this.publishing = sent;
-      await client.instruction(PUBLISH, { ...facts, reason }, bounded());
-      if (this.publishing === sent) this.published = sent;
+      await client.instruction(
+        PUBLISH,
+        { producerId, ...listing, reason },
+        bounded(),
+      );
     } catch (error) {
       logMainProcessWarn('[space-notifications] publish failed', error);
     }
@@ -285,10 +285,9 @@ export class SpaceNotificationMirror {
     }
   }
 
+  /** Fail closed until the daemon answers again, then reconnect. */
   private lost(): void {
     this.stopStream = null;
-    this.published = null;
-    this.publishing = null;
     if (this.snapshot !== EMPTY_SPACE_NOTIFICATION_POLICY_SNAPSHOT)
       this.apply(EMPTY_SPACE_NOTIFICATION_POLICY_SNAPSHOT);
     if (this.stopped) return;

@@ -1,5 +1,4 @@
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import { CoreSearchQueryResultSchema } from '@canopy/protocol/canopy-core';
 import {
   BOT_MEMORY_REDACTED,
   botMemoryOriginForProject,
@@ -12,11 +11,24 @@ import {
   type BotMemoryOrigin,
 } from '../../memory/local/bot-memory-remote';
 
+/**
+ * Bot memory stays on this computer (CAN-8201): what a controller receives
+ * (pushes and invoke results) drops or replaces Bot memory text. Non-Bot
+ * chats pass through unchanged; a chat whose origin cannot be told is
+ * treated as a Bot's on the channels that carry transcript text.
+ */
+
+/** What the host reads on this computer to decide a result. */
 export interface ControllerBotMemoryReads {
+  /** One transcript page through this computer's own handler. */
   transcriptPage(request: Record<string, unknown>): Promise<unknown>;
+  /** The origin of the audit entry an Audit Trail transcript belongs to. */
   auditTranscriptOrigin(request: unknown): Promise<BotMemoryOrigin>;
+  /** Paired chat search results without Bot memory matches or excerpts. */
+  searchResults(results: unknown, query: unknown): Promise<unknown>;
 }
 
+/** Channels whose results carry chat transcript text. */
 const TRANSCRIPT_CHANNELS: ReadonlySet<string> = new Set([
   IPC_CHANNELS.chatGetTranscriptPage,
   IPC_CHANNELS.chatReadToolOutput,
@@ -32,12 +44,14 @@ const TRANSCRIPT_CHANNELS: ReadonlySet<string> = new Set([
   IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
 ]);
 
+/** Older transcript pages read at most to decide one result. */
 const LEARN_PAGE_LIMIT = 40;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** The origin of the chat a request or push names. */
 function requestOrigin(request: unknown): BotMemoryOrigin {
   if (!isRecord(request)) return 'unknown';
   if ('projectId' in request)
@@ -46,11 +60,13 @@ function requestOrigin(request: unknown): BotMemoryOrigin {
   if (isRecord(source)) {
     if (source.kind === 'worktree')
       return botMemoryOriginForProject(source.workspaceId);
+    // A standalone chat belongs to a project, never to a Bot.
     if (source.kind === 'standalone') return 'other';
   }
   return 'unknown';
 }
 
+/** Records the calls in a Bot chat's event, even one a controller skips. */
 export function learnControllerBotMemoryPush(
   channel: string,
   args: readonly unknown[],
@@ -59,6 +75,7 @@ export function learnControllerBotMemoryPush(
   if (requestOrigin(args[0]) !== 'other') learnBotMemoryCalls(args[0]);
 }
 
+/** A push as a controller may receive it. */
 export function projectControllerBotMemoryPush(
   channel: string,
   args: unknown[],
@@ -70,6 +87,7 @@ export function projectControllerBotMemoryPush(
   return projected === args[0] ? args : [projected, ...args.slice(1)];
 }
 
+/** Pages a chat's transcript from the newest so its calls are known. */
 async function learnTranscript(
   reads: ControllerBotMemoryReads,
   request: Record<string, unknown>,
@@ -100,6 +118,7 @@ async function learnTranscript(
   }
 }
 
+/** A byte-range read's reply with its text replaced and no next range. */
 function redactedRange(
   response: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -164,6 +183,7 @@ async function projectTranscriptSearch(
   return { ...result, matches: kept, totalCount };
 }
 
+/** A content read names one block field of one message. */
 function projectContentRead(request: unknown, result: unknown): unknown {
   const messageId = isRecord(request) ? request.messageId : undefined;
   if (isKnownNonMemoryMessage(messageId)) return redactBotMemory(result);
@@ -191,6 +211,10 @@ async function projectAuditTranscript(
   return redactAuditTranscript(result);
 }
 
+/**
+ * An Audit Trail transcript without Bot memory text: its provider lines
+ * redacted, its injected local memory dropped.
+ */
 export function redactAuditTranscript(
   transcript: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -217,6 +241,11 @@ export function redactAuditTranscript(
   return { ...transcript, lines, injectedPrompts };
 }
 
+/**
+ * A Bot chat's workflow agent transcript (CAN-9286) without Bot memory
+ * text: its provider lines and first task message redacted as an Audit
+ * Trail transcript's are.
+ */
 function redactAgentTranscript(result: unknown): unknown {
   if (!isRecord(result) || !Array.isArray(result.lines)) return result;
   const lines = redactBotMemoryLines(
@@ -231,40 +260,7 @@ function redactAgentTranscript(result: unknown): unknown {
     : { ...result, lines };
 }
 
-async function projectSearchResults(
-  request: unknown,
-  result: unknown,
-): Promise<unknown> {
-  const query = isRecord(request) ? request.query : undefined;
-  if (!isRecord(result) || !Array.isArray(result.results)) return result;
-  const results: unknown[] = result.results;
-  const isOutsideBots = (hit: unknown): boolean =>
-    isRecord(hit) && botMemoryOriginForProject(hit.projectId) === 'other';
-  const checked = results.filter((hit) => !isOutsideBots(hit));
-  if (checked.length === 0) return result;
-  const kept = new Map<unknown, unknown>();
-  try {
-    const { daemonResultsWithoutBotMemory } =
-      await import('../../canopy-runtime/daemon-search-route');
-    const hits = CoreSearchQueryResultSchema.shape.results
-      .unwrap()
-      .parse(checked);
-    if (typeof query === 'string')
-      for (const hit of await daemonResultsWithoutBotMemory(hits, query))
-        kept.set(hit.docId, hit);
-  } catch {
-    kept.clear();
-  }
-  return {
-    ...result,
-    results: results.flatMap((hit) => {
-      if (isOutsideBots(hit)) return [hit];
-      const answer = isRecord(hit) ? kept.get(hit.docId) : undefined;
-      return answer === undefined ? [] : [answer];
-    }),
-  };
-}
-
+/** An invoke result as a controller may receive it. */
 export async function projectControllerBotMemoryResult(
   channel: string,
   args: readonly unknown[],
@@ -275,7 +271,10 @@ export async function projectControllerBotMemoryResult(
   if (channel === IPC_CHANNELS.observabilityLoadTranscript)
     return projectAuditTranscript(request, result, reads);
   if (channel === IPC_CHANNELS.chatSearchQuery)
-    return projectSearchResults(request, result);
+    return reads.searchResults(
+      result,
+      isRecord(request) ? request.query : undefined,
+    );
   const origin = requestOrigin(request);
   if (origin === 'other') return result;
   if (origin === 'unknown' && !TRANSCRIPT_CHANNELS.has(channel)) return result;

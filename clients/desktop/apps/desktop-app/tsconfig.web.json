@@ -30,7 +30,6 @@
   "references": [
     { "path": "../../packages/protocol" },
     { "path": "../../packages/agent-transcript" },
-    { "path": "../../packages/core-runtime" },
     { "path": "../../packages/app-core" },
     { "path": "../../packages/ipc-canopy-client" },
     { "path": "../../packages/app-state" },

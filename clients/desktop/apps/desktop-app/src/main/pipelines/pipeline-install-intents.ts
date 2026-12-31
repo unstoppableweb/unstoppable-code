@@ -1,12 +1,27 @@
+/**
+ * Install intent records (CAN-5633): Electron main's install journal. The
+ * journal is core-runtime's `store/install-journal.ts` (CAN-7058); this
+ * module builds it over main's paths, durable writes, stores and logging,
+ * and keeps the exports main's callers use.
+ *
+ * Each port looks its function up when called, as the journal's calls did
+ * before it moved.
+ */
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { mkdir, rename, rm, rmdir } from 'node:fs/promises';
 import {
   isInstallReceipt,
   type InstallReceipt,
 } from '@canopy/execution-engine/lib/resource-context-policy';
-import { CANOPY_CLOUD_SERVER_ID } from '@canopy/desktop-shared/constants/canopy-cloud';
-import { buildSharedPipelineId } from '@canopy/desktop-shared/pipelines/shared-pipeline-id';
 import { pruneDamagedCopies } from '@canopy/execution-engine/node/lib/damaged-copies';
+import {
+  confirmStoredPipelineDirectoryDurability,
+  removeUnlistedStoredPipelineDocument,
+  removeStoredPipeline,
+  writeStoredPipeline,
+} from '@canopy/execution-engine/pipelines/store';
 import { inspectStoredPipelineDocument } from '@canopy/execution-engine/pipelines/store-read';
+import { isDaemonPipelineDefinitionOwner } from '@canopy/core-runtime/node/pipeline';
 import type {
   CapabilityPackageInstallRecordV1,
   PipelinePackageInstallRecordV1,
@@ -18,8 +33,6 @@ import {
   type PipelineInstallIntentSource,
   type PipelineInstallJournalEnvironment,
   type PipelineInstallJournalIntent,
-  type StoredPipelineWriteResult,
-  type UnresolvedCommittedImportReceipt,
 } from '@canopy/core-runtime/node/pipeline/store';
 import {
   parseWorkspaceContext,
@@ -28,13 +41,11 @@ import {
 import { peekDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import {
   getWorkflowChatRegistry,
-  type DraftWorkflowState,
   type WorkflowChatRegistry,
 } from '../pipeline-editor/workflow-chat-registry';
 import {
   getWorkflowSealedStorage,
   isWorkflowSealedEnvelope,
-  WorkflowSealedStorageError,
   type WorkflowSealedStorage,
 } from '../pipeline-editor/workflow-sealed-storage';
 import { isRecord } from '../lib/type-guards';
@@ -71,6 +82,8 @@ import { findCapabilityPackageInstallByOwner } from './pipeline-package-install-
 import { restorePackageInstallInDaemon } from '../lib/daemon-pipeline-package-route';
 import * as localPipelineService from './pipeline-service';
 
+// Loaded on use: the dispatch imports this module and the definition
+// sources, so a static import would load them with it (CAN-7524).
 const dispatch = (): Promise<typeof Dispatch> =>
   import('../canopy-runtime/pipeline-definition-dispatch');
 
@@ -86,6 +99,7 @@ export {
   type UnresolvedCommittedImportReceipt,
 } from '@canopy/core-runtime/node/pipeline/store';
 
+/** A run start's wait for its definition's rollback (CAN-7308) is main's job. */
 function startRecoveryWait(run: () => void, waitMs: number): NodeJS.Timeout {
   const timer = setTimeout(run, waitMs);
   return timer;
@@ -99,6 +113,12 @@ export type PipelineInstallIntent = PipelineInstallJournalIntent<
 const HEX_64 = /^[0-9a-f]{64}$/;
 const COMMIT_RECEIPT_AAD_PURPOSE = 'pipeline-install-commit-receipt';
 
+/**
+ * Sealed commit receipt payload embedded in version-7 install intents
+ * (`commitReceiptCiphertext`, CAN-8244 phase 01h3). Encrypted under the
+ * workflow vault `metadata` key so downgraded builds never see plaintext
+ * owner, draftKey, callerKey, or idempotency details.
+ */
 export interface CommittedImportReceiptPayload {
   readonly version: 1;
   readonly draftKey?: string;
@@ -168,10 +188,11 @@ function parseCommittedImportReceiptPayload(
 export async function sealCommittedImportReceipt(
   intentId: string,
   payload: CommittedImportReceiptPayload,
+  storage: WorkflowSealedStorage = getWorkflowSealedStorage(),
 ): Promise<string> {
   const validated = parseCommittedImportReceiptPayload(payload);
   if (!validated) throw new Error('Invalid committed import receipt payload.');
-  const envelope = await getWorkflowSealedStorage().seal(
+  const envelope = await storage.seal(
     'metadata',
     { purpose: COMMIT_RECEIPT_AAD_PURPOSE, intentId },
     JSON.stringify(validated),
@@ -179,128 +200,91 @@ export async function sealCommittedImportReceipt(
   return envelope.toString('base64');
 }
 
-class CommittedImportReceiptUnopenableError extends Error {
-  declare readonly cause?: unknown;
-  public readonly reason = 'receipt_unopenable';
-
-  public constructor(intentId: string, cause: unknown) {
-    super(`The receipt of the committed import ${intentId} cannot be opened.`);
-    this.cause = cause;
-    this.name = 'CommittedImportReceiptUnopenableError';
-  }
-}
-
-const RECEIPT_PAYLOAD_VERSION = 1;
-
-function isFromNewerVersion(value: unknown): boolean {
-  return (
-    isRecord(value) &&
-    typeof value.version === 'number' &&
-    value.version > RECEIPT_PAYLOAD_VERSION
-  );
-}
-
-function isPermanentOpenFailure(error: unknown): boolean {
-  return (
-    error instanceof WorkflowSealedStorageError &&
-    (error.code === 'authentication_failed' ||
-      error.code === 'envelope_invalid')
-  );
-}
-
-async function openCommittedImportReceipt(
+export async function openCommittedImportReceipt(
   intentId: string,
   ciphertext: string,
-  storage: WorkflowSealedStorage,
+  storage: WorkflowSealedStorage = getWorkflowSealedStorage(),
 ): Promise<CommittedImportReceiptPayload> {
   const bytes = Buffer.from(ciphertext, 'base64');
   if (!isWorkflowSealedEnvelope(bytes)) {
-    throw new CommittedImportReceiptUnopenableError(
-      intentId,
-      new Error('Committed import receipt is not a sealed envelope.'),
-    );
+    throw new Error('Committed import receipt is not a sealed envelope.');
   }
-  let plaintext: Buffer;
-  try {
-    plaintext = await storage.open(
-      'metadata',
-      { purpose: COMMIT_RECEIPT_AAD_PURPOSE, intentId },
-      bytes,
-    );
-  } catch (error) {
-    if (isPermanentOpenFailure(error))
-      throw new CommittedImportReceiptUnopenableError(intentId, error);
-    throw error;
-  }
+  const plaintext = await storage.open(
+    'metadata',
+    { purpose: COMMIT_RECEIPT_AAD_PURPOSE, intentId },
+    bytes,
+  );
   let parsed: unknown;
   try {
     parsed = JSON.parse(plaintext.toString('utf8'));
   } catch {
-    throw new CommittedImportReceiptUnopenableError(
-      intentId,
-      new Error('Committed import receipt payload is not valid JSON.'),
-    );
+    throw new Error('Committed import receipt payload is not valid JSON.');
   }
-  if (isFromNewerVersion(parsed))
-    throw new Error('Committed import receipt is from a newer version.');
   const validated = parseCommittedImportReceiptPayload(parsed);
   if (!validated)
-    throw new CommittedImportReceiptUnopenableError(
-      intentId,
-      new Error('Committed import receipt payload is invalid.'),
-    );
+    throw new Error('Committed import receipt payload is invalid.');
   return validated;
 }
 
-interface CommittedImportReceiptRecoveryDependencies {
+export interface CommittedImportReceiptRecoveryDependencies {
   readonly replays: () => CorePipelineDefinitionReplayControls | null;
   readonly registry: () => WorkflowChatRegistry;
   readonly storage: () => WorkflowSealedStorage;
 }
 
-const receiptDependencies: CommittedImportReceiptRecoveryDependencies = {
-  replays: () => peekDesktopCanopyRuntime()?.pipelineDefinitionReplays ?? null,
+const defaultReceiptDependencies: CommittedImportReceiptRecoveryDependencies = {
+  // Main keeps no durable receipts where the daemon holds the definitions
+  // (CAN-7524), so a recovered import receipt can't be published there: the
+  // intent stays for a later recovery rather than recording one that is lost.
+  replays: () =>
+    isDaemonPipelineDefinitionOwner(hostOperatingSystem())
+      ? null
+      : (peekDesktopCanopyRuntime()?.pipelineDefinitionReplays ?? null),
   registry: () => getWorkflowChatRegistry(),
   storage: () => getWorkflowSealedStorage(),
 };
 
+let receiptDependencies: CommittedImportReceiptRecoveryDependencies =
+  defaultReceiptDependencies;
+
+/** Test/runtime hook to wire custom replay controls, registry, or sealed storage. */
+export function setCommittedImportReceiptRecoveryDependencies(
+  overrides: Partial<CommittedImportReceiptRecoveryDependencies> | null,
+): void {
+  receiptDependencies = overrides
+    ? { ...defaultReceiptDependencies, ...overrides }
+    : defaultReceiptDependencies;
+}
+
+/**
+ * A committed import kept for a later recovery where the daemon holds the
+ * definitions (CAN-7524): main keeps no write receipts there to publish its
+ * receipt into, so the record stays and the journal reports it once a start.
+ */
 class CommittedImportReplayUnavailableError extends Error {
-  declare readonly cause?: unknown;
   public readonly reason = 'replay_unavailable';
 
-  public constructor(intentId: string, cause: unknown) {
+  public constructor(intentId: string) {
     super(
-      `Kept the committed import ${intentId} for the next recovery (replay_unavailable): its receipt or draft could not be settled yet.`,
+      `Kept the committed import ${intentId} for the next recovery (replay_unavailable): this app keeps no workflow write receipts where the daemon holds the definitions.`,
     );
-    this.cause = cause;
     this.name = 'CommittedImportReplayUnavailableError';
   }
 }
 
-interface CommittedImportFinalizeContext {
-  readonly intentId: string;
-  readonly recovery: 'live' | 'replay';
-  readonly skipReplayReceiptPublication?: boolean;
-}
-
 async function finalizeDesktopCommittedImportReceipt(
   commitReceiptCiphertext: string,
-  context: CommittedImportFinalizeContext,
+  context: {
+    readonly intentId: string;
+    readonly recovery: 'live' | 'replay';
+    readonly skipReplayReceiptPublication?: boolean;
+  },
 ): Promise<void> {
-  try {
-    await settleCommittedImportReceipt(commitReceiptCiphertext, context);
-  } catch (error) {
-    if (error instanceof CommittedImportReceiptUnopenableError) throw error;
-    if (context.skipReplayReceiptPublication !== true)
-      throw new CommittedImportReplayUnavailableError(context.intentId, error);
-    throw error;
-  }
-}
-
-async function settleCommittedImportReceipt(
-  commitReceiptCiphertext: string,
-  context: CommittedImportFinalizeContext,
-): Promise<void> {
+  if (
+    context.skipReplayReceiptPublication !== true &&
+    isDaemonPipelineDefinitionOwner(hostOperatingSystem())
+  )
+    throw new CommittedImportReplayUnavailableError(context.intentId);
   const payload = await openCommittedImportReceipt(
     context.intentId,
     commitReceiptCiphertext,
@@ -376,14 +360,7 @@ async function settleCommittedImportReceipt(
   }
 }
 
-function refuseUnversionedUndo(): StoredPipelineWriteResult<never> {
-  return {
-    ok: false,
-    reason: 'invalid',
-    message: 'An interrupted install can only be undone at a known revision.',
-  };
-}
-
+/** The journal's environment over Electron main's paths, stores and writes. */
 export const pipelineInstallJournalEnvironment: PipelineInstallJournalEnvironment<
   InstallReceipt,
   CapabilityPackageInstallRecordV1
@@ -393,6 +370,8 @@ export const pipelineInstallJournalEnvironment: PipelineInstallJournalEnvironmen
   getPipelineAssetsDir: (definitionId) => getPipelineAssetsDir(definitionId),
   getPipelineAssetsManifestPath: (definitionId) =>
     getPipelineAssetsManifestPath(definitionId),
+  // Electron main is the single writer under its single-instance lock,
+  // until the intents row's owner record names another owner (CAN-7690).
   assertWritable: () =>
     assertRowWritable(
       getDataDir(),
@@ -408,10 +387,18 @@ export const pipelineInstallJournalEnvironment: PipelineInstallJournalEnvironmen
     writeStoreFileDurably(targetPath, data, options),
   definitions: {
     inspectStoredPipelineDocument: (id) => inspectStoredPipelineDocument(id),
+    // The daemon removes it once it owns the definitions (CAN-7524); a
+    // refusal or an unknown outcome leaves the record for the next retry.
     removeUnlistedStoredPipelineDocument: (id, expectedSha256, undoKey) =>
-      dispatch().then((loaded) =>
-        loaded.removeUnlistedInstalledDefinition(id, expectedSha256, undoKey),
-      ),
+      isDaemonPipelineDefinitionOwner(hostOperatingSystem())
+        ? dispatch().then((loaded) =>
+            loaded.removeUnlistedInstalledDefinition(
+              id,
+              expectedSha256,
+              undoKey,
+            ),
+          )
+        : removeUnlistedStoredPipelineDocument(id, expectedSha256),
     removeStoredPipeline: (id, options, undoKey) => {
       const expectedRevision = options?.expectedRevision;
       return typeof expectedRevision === 'number'
@@ -422,7 +409,7 @@ export const pipelineInstallJournalEnvironment: PipelineInstallJournalEnvironmen
               undoKey,
             ),
           )
-        : refuseUnversionedUndo();
+        : removeStoredPipeline(id, options);
     },
     writeStoredPipeline: (input, options = {}, undoKey) => {
       const { id, rawContent } = input;
@@ -447,7 +434,7 @@ export const pipelineInstallJournalEnvironment: PipelineInstallJournalEnvironmen
               undoKey,
             ),
           )
-        : refuseUnversionedUndo();
+        : writeStoredPipeline(input, options);
     },
   },
   pipelineService: {
@@ -524,54 +511,23 @@ export const whenPipelineDefinitionRecovered =
   journal.whenPipelineDefinitionRecovered;
 export const pipelineDefinitionRecoveryRefusal =
   journal.pipelineDefinitionRecoveryRefusal;
+export const listUnresolvedCommittedImportReceipts =
+  journal.listUnresolvedCommittedReceipts;
 export const resumeCommittedImportIntent = journal.resumeCommittedImportIntent;
 export const settleLiveCommittedImportIntent =
   journal.settleLiveCommittedImportIntent;
 
-interface UnresolvedCommittedImportFilter {
+/**
+ * Finds an unresolved version-7 committed import receipt matching `draftKey`
+ * or `callerKey` (or returns any unreadable unresolved intent conservatively
+ * so callers never start a duplicate import).
+ */
+export async function findUnresolvedCommittedImport(filter: {
   readonly draftKey?: string;
   readonly callerKey?: string;
   readonly definitionId?: string;
   readonly owner?: string;
-  readonly ignoreUnopenable?: true;
-}
-
-async function mayBelongToUnopenableImport(
-  item: UnresolvedCommittedImportReceipt,
-  filter: UnresolvedCommittedImportFilter,
-): Promise<boolean> {
-  if (filter.ignoreUnopenable) return false;
-  const { draftKey } = filter;
-  if (filter.definitionId !== undefined || draftKey === undefined) return true;
-  if (
-    item.definitionIds.every(
-      (id) => inspectStoredPipelineDocument(id).kind === 'absent',
-    )
-  )
-    return false;
-  const owner =
-    filter.owner === undefined ? null : parseWorkspaceContext(filter.owner);
-  if (!owner) return true;
-  let draft: DraftWorkflowState;
-  try {
-    draft = await receiptDependencies
-      .registry()
-      .getDraftWorkflowState(draftKey, owner);
-  } catch {
-    return true;
-  }
-  return (
-    draft.kind === 'staged' &&
-    draft.stagedCreate.kind === 'import' &&
-    (item.remoteId === undefined ||
-      draft.stagedCreate.stagedPayload.remoteDefinitionId ===
-        buildSharedPipelineId(CANOPY_CLOUD_SERVER_ID, item.remoteId))
-  );
-}
-
-export async function findUnresolvedCommittedImport(
-  filter: UnresolvedCommittedImportFilter,
-): Promise<{
+}): Promise<{
   readonly intentId: string;
   readonly payload: CommittedImportReceiptPayload | null;
   readonly unreadable?: true;
@@ -613,12 +569,7 @@ export async function findUnresolvedCommittedImport(
       ) {
         return { intentId: item.intentId, payload };
       }
-    } catch (error) {
-      if (
-        error instanceof CommittedImportReceiptUnopenableError &&
-        !(await mayBelongToUnopenableImport(item, filter))
-      )
-        continue;
+    } catch {
       unreadableFallback ??= {
         intentId: item.intentId,
         payload: null,
@@ -641,6 +592,13 @@ export async function beginPipelineInstallIntent(
       commitReceiptCiphertext,
       finishOptions,
     ): Promise<void> {
+      // The definition and index can both be visible after an unconfirmed
+      // directory flush. Keep the install reversible until they are confirmed.
+      if (
+        markerClears?.length &&
+        !isDaemonPipelineDefinitionOwner(hostOperatingSystem())
+      )
+        await confirmStoredPipelineDirectoryDurability();
       await intent.finish(
         markerClears,
         subscription && {

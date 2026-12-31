@@ -1,5 +1,4 @@
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { isManagedDelegationOffered } from '@canopy/core-runtime/storage';
 import { useRemoteControlStore } from '@/stores/remoteControlStore';
 import { type JSX, useEffect, useState } from 'react';
 import type { PreferencesLoadResult } from '@canopy/desktop-shared/types';
@@ -12,7 +11,20 @@ import { holdsStoredPreferences } from './stored-preference-reads';
 
 const PAGE_TITLE = 'Labs';
 
+/**
+ * Settings › Labs (redesign 2026-11-23): experiments only. Each lives here
+ * until it ships, then becomes a normal setting or goes away.
+ *
+ * Experiments: the account's Labs experiments main lists, then the account
+ * proxy opt-in, one window for all computers (only
+ * in a window that shows this computer) and faster window opening (device
+ * preferences). Managed delegation follows, with its limits shown only while
+ * it is on. Providers still in Labs are not here: Settings, Providers lists
+ * every provider, with the Labs badge on those.
+ */
 export function ExperimentsTab(): JSX.Element {
+  // The one-window switch belongs to the computer in front of the person,
+  // so a window that shows another computer leaves it out.
   const localWindow = useRemoteControlStore(
     (store) => store.context.mode === 'local',
   );
@@ -28,6 +40,7 @@ export function ExperimentsTab(): JSX.Element {
     >
   >({});
   const [loaded, setLoaded] = useState(false);
+  // Counts the reads below: the delegation section takes each new one.
   const [delegationRead, setDelegationRead] = useState(0);
 
   useEffect(() => {
@@ -38,6 +51,10 @@ export function ExperimentsTab(): JSX.Element {
         if (cancelled) {
           return;
         }
+        // Stand-ins are no answer: the delegation section would take a
+        // made-up mode and model policy as stored, and the policy is saved
+        // whole. It keeps what it has (off, with no policy row, when nothing
+        // was read).
         if (!holdsStoredPreferences(prefs)) {
           setLoaded(true);
           return;
@@ -85,7 +102,6 @@ export function ExperimentsTab(): JSX.Element {
       />
 
       <ManagedDelegationSettings
-        available={isManagedDelegationOffered()}
         initialLifetimeLimit={
           delegationPreferences.managedDelegationLifetimeLimit
         }

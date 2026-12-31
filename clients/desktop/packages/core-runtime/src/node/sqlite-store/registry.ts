@@ -52,11 +52,6 @@ function requireAvailable(host: SqliteStoreHost): void {
   if (hosts.has(host.storeId)) throw new SqliteStoreError('STORE_MISMATCH');
 }
 
-function reserveNames(names: string[], identity: string): void {
-  for (const suffix of ['', '-wal', '-journal', '-shm'])
-    names.push(identity + suffix + sep);
-}
-
 function hasOverlap(names: string[]): boolean {
   names.sort();
   return names.some((name, index) => names[index + 1]?.startsWith(name));
@@ -86,7 +81,7 @@ export async function registerSqliteStoreHost(
       const exactIdentity = await exactPathIdentity(path);
       if (exactIdentity !== join(root, suffix)) throw invalid();
       const identity = foldedPathIdentity(exactIdentity);
-      reserveNames(names, identity);
+      names.push(identity + sep);
       databases.set(key, Object.freeze({ key, path, identity, exactIdentity }));
     }
     if (hasOverlap(names)) throw new SqliteStoreError('STORE_MISMATCH');
@@ -96,7 +91,7 @@ export async function registerSqliteStoreHost(
   requireAvailable(host);
   for (const registered of hosts.values()) {
     for (const database of registered.databases.values())
-      reserveNames(names, database.identity);
+      names.push(database.identity + sep);
   }
   if (hasOverlap(names)) throw invalid();
   hosts.set(host.storeId, { host, databases });
@@ -127,17 +122,6 @@ export function registeredFolderDatabaseNames(
     }
   }
   return Array.from(names);
-}
-
-export function hasRegisteredSqliteStores(): boolean {
-  return hosts.size > 0;
-}
-
-export function shutdownRegisteredStores(stages: {
-  run(name: string, close: () => Promise<void>): Promise<void>;
-}): Promise<void> | undefined {
-  if (hosts.size) return stages.run('sqlite-stores', shutdownSqliteStoreHosts);
-  quitting ??= Promise.resolve();
 }
 
 export function shutdownSqliteStoreHosts(): Promise<void> {

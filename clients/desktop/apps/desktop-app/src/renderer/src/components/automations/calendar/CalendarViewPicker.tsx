@@ -29,6 +29,10 @@ interface CalendarViewPickerProps {
   onChange: (view: CalendarView) => void;
 }
 
+/**
+ * Google-Calendar-style "Week ▾" dropdown of Day / Week / Month / Schedule,
+ * on the shared picker shell.
+ */
 export function CalendarViewPicker({
   calendarView,
   onChange,

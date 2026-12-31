@@ -27,10 +27,13 @@ function normalizeProcessLocalRoute(
     ) {
       return '<parent-http-route>';
     }
-  } catch {}
+  } catch {
+    // Non-URL configuration strings retain their exact value.
+  }
   return value;
 }
 
+/** Remove process-local broker route ids while preserving their stable digest. */
 export function normalizeCapabilityConfigForFingerprint(
   value: unknown,
   mcpAuthorityIds: readonly string[] = [],
@@ -89,12 +92,24 @@ function normalizeCapabilityValue(
 export interface CodexCapabilitySnapshotInputs {
   roots?: readonly SelectedCapabilityRoot[];
   mcpServers?: Record<string, unknown>;
+  /** The authority ids the fingerprint names its proxied servers by. */
   mcpAuthorityIds?: readonly string[];
+  /**
+   * The authority ids a fingerprint v1 named the same servers by, when they
+   * differ (an in-process plugin route's key, CAN-6168): only to recognize a
+   * session's v1 lease.
+   */
   legacyMcpAuthorityIds?: readonly string[];
   dynamicTools?: readonly DynamicToolSpec[];
   toolSchemaProfile?: AiGatewayToolSchemaProfile;
 }
 
+/**
+ * The host-neutral key the capability snapshot names a plugin HTTP server's
+ * route by (fingerprint v2, CAN-6168): its plugin, its name there, its
+ * declaration's content hash and whether it requires OAuth. Every host that
+ * serves the same declaration computes the same key, whatever its proxy.
+ */
 export function codexPluginMcpSnapshotKey(source: {
   readonly marketplaceId: string;
   readonly pluginName: string;
@@ -116,6 +131,7 @@ export function codexPluginMcpSnapshotKey(source: {
     .slice(0, 32)}`;
 }
 
+/** The fingerprint version {@link createCodexCapabilitySnapshotIds} computes. */
 export const CODEX_CAPABILITY_FINGERPRINT_VERSION = 2;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -130,6 +146,12 @@ function stringRecord(value: unknown): Record<string, string> | undefined {
     : undefined;
 }
 
+/**
+ * Fingerprint v2 (CAN-6168): a stdio server is named by its capability id,
+ * the digest of what it runs, whether this host reaches it through a stdio
+ * broker's launcher (whose command, arguments and route are this host's own)
+ * or runs it as written. Every other field stays.
+ */
 function hostNeutralMcpServers(
   servers: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -181,6 +203,12 @@ function snapshotId(
     .digest('hex');
 }
 
+/**
+ * The capability snapshot's id (fingerprint v2, host-neutral, CAN-6168), and
+ * the id fingerprint v1 gave the same capabilities on this host, so a
+ * session's v1 lease can be recognized and upgraded. The two are equal for a
+ * session with no stdio server and no renamed authority.
+ */
 export function createCodexCapabilitySnapshotIds(
   options: CodexCapabilitySnapshotInputs,
 ): { readonly snapshotId: string; readonly legacySnapshotId: string } {
@@ -200,6 +228,7 @@ export function createCodexCapabilitySnapshotIds(
   };
 }
 
+/** The capability snapshot's id: fingerprint v2 (CAN-6168). */
 export function createCodexCapabilitySnapshotId(
   options: CodexCapabilitySnapshotInputs,
 ): string {

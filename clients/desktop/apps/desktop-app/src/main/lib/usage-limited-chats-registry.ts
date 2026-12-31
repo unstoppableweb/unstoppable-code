@@ -19,10 +19,19 @@ import {
   type CoreAgentUsageLimitEntry,
 } from '@canopy/protocol/canopy-core';
 import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { getAttentionTracker } from '../services/attention-tracker';
-import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
 import { sendUsageLimitedChatsCall } from '../canopy-runtime/daemon-usage-limited-chats-route';
+
+/*
+ * The usage-limited chats registry (CAN-9909). Core-daemon is the single
+ * writer of `<data>/usage-limited-chats.json` and its resume authorization
+ * side files on macOS, Linux and Windows; this module keeps the registry's
+ * API for Electron main's callers and sends every read and write to the
+ * daemon (`core.agent.usageLimit.*`), never touching the files. While the
+ * daemon is down a call fails closed: a strict read or a claim rejects, and
+ * the fire-and-forget record and clear log the failure and save nothing.
+ * The attention marker and the usage-limit listeners stay here, in main.
+ */
 
 const NON_WORKTREE_CHAT_PROJECT_IDS = new Set<string>([
   APP_ADVISOR_PROJECT_ID,
@@ -45,7 +54,19 @@ function currentWorktreeId(target: UsageLimitedChatTarget): string {
     : worktreeIdForSavedReference(target.projectId, target.worktreeId);
 }
 
+/**
+ * Human-readable reset time for the `usage_limit` push body.
+ *
+ * The server composes the notification from the category and drops this text in
+ * verbatim (`<branch> · resets <time>`), so whatever is sent here is what the
+ * user reads on their phone. An ISO timestamp is a machine value, not copy, and
+ * `new Date(NaN).toISOString()` throws outright — which would surface as a
+ * rejected `recordUsageLimitedChat` on a path whose only job is to record a
+ * limit. Mirrors the renderer's `formatUsageLimitTimeLabel`; that helper lives
+ * under `renderer/src/lib/` and main must not import it.
+ */
 function formatUsageLimitResetDetail(resetsAt: number): string | undefined {
+  // `0` is "no reset time" from the producing stores, not the epoch.
   if (resetsAt === 0) {
     return undefined;
   }
@@ -90,29 +111,14 @@ function wireTarget(target: UsageLimitedChatTarget): UsageLimitedChatTarget {
   };
 }
 
-function movedFlatChatKey(
-  target: UsageLimitedChatTarget,
-): UsageLimitedChatTarget | undefined {
-  if (
-    target.worktreeId === COWORK_HOME_WORKTREE_ID ||
-    target.projectId === STANDALONE_CHAT_PROJECT_ID ||
-    isBotProjectId(target.projectId) ||
-    isChatStateConstructionAdmitted()
-  )
-    return undefined;
-  return {
-    projectId: target.projectId,
-    worktreeId: COWORK_HOME_WORKTREE_ID,
-    chatId: target.chatId,
-  };
-}
-
+/** The entry's stored fields, display labels cut to the wire bound. */
 function wireEntry(entry: UsageLimitedChatEntry): CoreAgentUsageLimitEntry {
   return {
     projectId: entry.projectId,
     worktreeId: entry.worktreeId,
     chatId: entry.chatId,
     provider: entry.provider,
+    // Empty is no ID, as the stored entry reads it.
     ...(entry.interruptedUserMessageId && {
       interruptedUserMessageId: entry.interruptedUserMessageId,
     }),
@@ -130,6 +136,7 @@ function wireEntry(entry: UsageLimitedChatEntry): CoreAgentUsageLimitEntry {
     ...(entry.usageResumeAutoArmedAt !== undefined && {
       usageResumeAutoArmedAt: entry.usageResumeAutoArmedAt,
     }),
+    // Empty is no ID, as the stored entry reads it.
     ...(entry.accountProxyConnectionId && {
       accountProxyConnectionId: entry.accountProxyConnectionId,
     }),
@@ -152,6 +159,11 @@ function logFailure(error: unknown): void {
   console.error('Failed to persist usage-limited chats registry:', error);
 }
 
+/**
+ * Return live IDs for callers while leaving the saved owner ID untouched. A
+ * strict read rejects when the registry can't be read; otherwise an
+ * unreadable registry, or a daemon that is down, reads as empty.
+ */
 export async function readUsageLimitedChats(
   strict = false,
 ): Promise<UsageLimitedChatEntry[]> {
@@ -169,6 +181,10 @@ export async function readUsageLimitedChats(
   }
 }
 
+// Every write, claim and grant call starts only after the one before it has
+// answered, in call order, as the in-process write chain kept them before
+// CAN-9909: a clear issued after a record never reaches the daemon first,
+// and a revoke never overtakes the grant it cancels. Reads go on their own.
 let mutationTail: Promise<unknown> = Promise.resolve();
 function inOrder<T>(send: () => Promise<T>): Promise<T> {
   const pending = mutationTail.then(send, send);
@@ -180,6 +196,12 @@ const usageLimitRecordedListeners = new Set<
   (target: UsageLimitedChatTarget) => void
 >();
 
+/**
+ * CAN-10174: told after each usage-limit record's write settles. A listener
+ * runs synchronously and must not await, so it never holds the record back.
+ * Every record goes through this module, so main tells its listeners once
+ * core-daemon has answered the record.
+ */
 export function subscribeUsageLimitRecorded(
   listener: (target: UsageLimitedChatTarget) => void,
 ): () => void {
@@ -189,6 +211,12 @@ export function subscribeUsageLimitRecorded(
   };
 }
 
+/**
+ * CAN-10174 rule B: claims this exact interruption for its Bot's setting,
+ * decided by core-daemon from the stored file inside its write chain. True
+ * only for the one claim that stamped it; a stamped, newer or missing
+ * interruption is false. Rejects when the claim could not be saved.
+ */
 export async function claimUsageResumeAutoArm(
   target: UsageLimitedChatTarget,
   interruption: { detectedAt: number; userMessageId: string },
@@ -214,6 +242,12 @@ export async function claimUsageResumeAutoArm(
   return claimed;
 }
 
+/**
+ * CAN-10174 R2: undoes the claim of this exact interruption, after the
+ * Bot's setting was turned off and its check deleted, so turning it on
+ * again arms the stop again. A newer interruption keeps its own claim.
+ * Rejects when the release could not be saved.
+ */
 export async function releaseUsageResumeAutoArm(
   target: UsageLimitedChatTarget,
   interruption: { detectedAt: number; userMessageId: string },
@@ -241,7 +275,8 @@ export async function recordUsageLimitedChat(
     ...entry,
     worktreeId: currentWorktreeId(entry),
   };
-  let recorded = false;
+  // Callers record fire-and-forget (`void ...`): a failed save is logged,
+  // never a rejection.
   try {
     OPERATIONS['core.agent.usageLimit.record'].result.parse(
       await inOrder(() =>
@@ -251,21 +286,21 @@ export async function recordUsageLimitedChat(
         }),
       ),
     );
-    recorded = true;
   } catch (error) {
     logFailure(error);
   }
-  const moved = movedFlatChatKey(currentEntry);
-  if (recorded && moved)
-    await clearUsageLimitedChat(moved, {
-      onlyIfDetectedBefore: currentEntry.detectedAt,
-    });
   if (!currentEntry.resumeReason || currentEntry.resumeReason === 'usage_limit')
     for (const listener of usageLimitRecordedListeners) {
       try {
         listener(currentEntry);
-      } catch {}
+      } catch {
+        // A listener never fails the record.
+      }
     }
+  // A usage limit is the purest form of "you are the blocker": the agent cannot
+  // make progress until a human switches accounts or waits out the reset.
+  // `app_shutdown` is excluded — that is the app stopping, not the user being
+  // asked for anything, and `recordInterruptedChats` is its own path anyway.
   if (currentEntry.resumeReason === 'app_shutdown') {
     return;
   }
@@ -287,10 +322,23 @@ export async function recordUsageLimitedChat(
   });
 }
 
+/**
+ * A record of an interrupted chat. `turnStartedAt`, when known, is when the
+ * interrupted turn started. It is never stored.
+ */
 export type InterruptedChatRecord = UsageLimitedChatEntry & {
   turnStartedAt?: number;
 };
 
+/**
+ * Shutdown must await durable recovery writes; preserve existing usage/auth
+ * reasons. A later shutdown record whose turn is known to have started after
+ * a stored shutdown entry belongs to a later interruption: the entry gives way
+ * to it, even when the entry has its own turn. Otherwise a stored shutdown
+ * entry without its turn takes the record's turn, and one with a turn keeps
+ * it. Other reasons never take another record's turn: it could belong to a
+ * later interruption. Core-daemon decides it inside its write chain.
+ */
 export async function recordInterruptedChats(
   entries: readonly InterruptedChatRecord[],
 ): Promise<void> {
@@ -311,6 +359,14 @@ export async function recordInterruptedChats(
   );
 }
 
+/**
+ * Whether a quit recorded this chat's turn as still running (CAN-7612): an
+ * `app_shutdown` entry for the chat that names the turn, or names no turn.
+ * Restart cleanup treats it as evidence the turn was cut off, whatever its
+ * transcript suggests. An unreadable registry is reported as a record, since
+ * absence cannot be established. Matching on the chat alone is deliberate:
+ * migration knows only the chat, and a false match keeps the safe default.
+ */
 export async function hasShutdownRecordForTurn(
   chatId: string,
   userMessageId: string,
@@ -330,6 +386,7 @@ export async function hasShutdownRecordForTurn(
   );
 }
 
+/** Dismissing queue history must not revive an explicitly stopped auto-resume. */
 export async function suppressDismissedAccountProxyRecovery(
   attempts: ResumeQueueEntry[],
 ): Promise<void> {
@@ -363,7 +420,19 @@ export async function suppressDismissedAccountProxyRecovery(
 }
 
 export interface ClearUsageLimitedChatOptions {
+  /**
+   * Epoch ms captured before the send/resume that this clear completes. Only an
+   * entry detected strictly before that instant is removed.
+   *
+   * Resuming clears the registry entry *after* dispatching the resume prompt,
+   * so a turn that immediately re-hits the usage limit records a NEW entry
+   * before the clear runs. Without this guard that clear deletes the fresh
+   * record, and the chat vanishes from "Resume interrupted sessions" with no
+   * way back to it. Omit the option for callers that are not finishing a
+   * dispatch (an already-accepted turn has no in-flight record to protect).
+   */
   readonly onlyIfDetectedBefore?: number;
+  /** Remove only this exact interruption, preserving a newer replacement. */
   readonly onlyIfDetectedAt?: number;
 }
 
@@ -386,6 +455,7 @@ export async function clearUsageLimitedChat(
   options?: ClearUsageLimitedChatOptions,
 ): Promise<void> {
   let preservedNewerRecord = false;
+  // Like the record, a failed clear is logged, never a rejection.
   try {
     ({ preservedNewerRecord } = OPERATIONS[
       'core.agent.usageLimit.clear'
@@ -408,8 +478,9 @@ export async function clearUsageLimitedChat(
   } catch (error) {
     logFailure(error);
   }
-  const moved = movedFlatChatKey(target);
-  if (moved) await clearUsageLimitedChat(moved, options);
+  // A preserved record means the chat is usage-limited again right now, so its
+  // attention marker belongs to that new block, not to the one we just
+  // finished resuming — dropping it here would leave a blocked chat unbadged.
   if (preservedNewerRecord) return;
   getAttentionTracker().clear(
     target.projectId,
@@ -435,6 +506,7 @@ export async function recordCodexAuthenticationGrant(
   );
 }
 
+/** Serialized after any in-flight grant write so cancellation cannot leave it behind. */
 export async function revokeCodexAuthenticationGrant(
   attemptId: string,
 ): Promise<void> {
@@ -533,6 +605,8 @@ export function buildUsageLimitedChatGroups(
         : {}),
       chatTitle: entry.chatTitle,
       detectedAt: entry.detectedAt,
+      // Real branch/worktree name is resolved by the list IPC handler; default
+      // to the id so the field is always populated.
       worktreeName: entry.worktreeId,
       ...(typeof entry.resetsAt === 'number'
         ? { resetsAt: entry.resetsAt }
@@ -548,6 +622,8 @@ export function buildUsageLimitedChatGroups(
       groups.set(workspaceId, {
         workspaceId,
         workspaceName: entry.workspaceName,
+        // Recorded kind (falls back to single-repo only for legacy entries
+        // predating the field); the list IPC prefers the live index type.
         workspaceType: displayWorkspaceType(entry),
         chats: [item],
       });

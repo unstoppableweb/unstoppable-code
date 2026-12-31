@@ -5,8 +5,17 @@ import type { CanopyCapabilities } from '@canopy/app-core';
 import { isFeatureSurfaceAvailable } from '@canopy/app-core/gating';
 import type { WorkflowLastRun } from '@canopy/ui-shared/lib';
 
+/**
+ * The Workflows Library's row model (CAN-3981): every automation is a row and
+ * every pipeline is a row, joined by the Trigger column. Rows are a view over
+ * each host's existing models; nothing here is persisted.
+ */
 export type WorkflowLibraryKind = 'automation' | 'pipeline';
 
+/**
+ * What starts a workflow. An automation has one (`schedule` or `once`); a
+ * pipeline has one or more of the event triggers.
+ */
 export type WorkflowTriggerKind =
   | 'schedule'
   | 'once'
@@ -35,6 +44,7 @@ export const WORKFLOW_TRIGGER_LABELS: Readonly<
   workflow: 'Workflow',
 };
 
+/** A step glyph in the name cell's chain. */
 export type WorkflowStepGlyph =
   | 'gate'
   | 'advisor'
@@ -77,6 +87,13 @@ export const WORKFLOW_LIBRARY_SOURCE_LABELS: Readonly<
   shared: 'Shared',
 };
 
+/**
+ * Row actions. `run` is the row's Run button, `toggle` its switch and `add`
+ * the install button of a shared item not yet added; the rest are the More
+ * menu. `open-workflow` opens the workflow a schedule row runs, when that
+ * workflow has no row of its own. A host lists only what applies and what it
+ * can perform.
+ */
 export type WorkflowLibraryAction =
   | 'toggle'
   | 'run'
@@ -104,6 +121,11 @@ export const WORKFLOW_LIBRARY_ACTION_LABELS: Readonly<
   delete: 'Delete',
 };
 
+/**
+ * Menu labels on a Customize Workflows row (CAN-4845). The Library's labels
+ * where it has the action; `Run now` and `Delete…` are the row's own because
+ * Delete opens a confirmation there.
+ */
 export const WORKFLOW_ROW_MENU_LABELS = {
   edit: WORKFLOW_LIBRARY_ACTION_LABELS.edit,
   viewRuns: WORKFLOW_LIBRARY_ACTION_LABELS['view-runs'],
@@ -112,11 +134,14 @@ export const WORKFLOW_ROW_MENU_LABELS = {
   delete: 'Delete…',
 } as const;
 
+/** Why a workflow cannot be run on this host or row. */
 export const WORKFLOW_RUN_UNAVAILABLE_HERE = 'Cannot be started from here';
 
+/** Why a host without workflow management cannot edit or delete a row. */
 export const WORKFLOW_MANAGE_UNAVAILABLE_REASON =
   'Available in the desktop app';
 
+/** The toast after a pipeline run was accepted. */
 export const WORKFLOW_RUN_STARTED_TOAST = 'Pipeline started.';
 
 const LIBRARY_MENU_ORDER: readonly WorkflowLibraryAction[] = [
@@ -129,8 +154,15 @@ const LIBRARY_MENU_ORDER: readonly WorkflowLibraryAction[] = [
   'delete',
 ];
 
+/** Project filter value for rows that belong to no project. */
 export const WORKFLOW_NO_PROJECT = '__none__';
 
+/**
+ * Where a workflow runs, for the Library's Runs in column (CAN-8107). The
+ * host derives it from the workflow's steps and names the project; the view
+ * names only the built-in Bot, so a custom Bot or an unnamed project reads
+ * as a dash rather than an invented name.
+ */
 export type WorkflowLibraryRunsIn =
   | { readonly kind: 'bot'; readonly botId: string; readonly name?: string }
   | {
@@ -141,6 +173,14 @@ export type WorkflowLibraryRunsIn =
   | { readonly kind: 'several' }
   | { readonly kind: 'none' };
 
+/**
+ * Who made a workflow (BOTS-17), for the line under its name. The host
+ * derives it from its own record of who created the workflow and names the
+ * project; the view names only the built-in Bot, so a custom Bot reads as
+ * "a Bot" until Bot names reach the Library. `undefined` on a row means no
+ * known maker (saved before the record began, or a host that keeps none),
+ * and the row shows no line.
+ */
 export type WorkflowLibraryMaker =
   | { readonly kind: 'you' }
   | {
@@ -150,11 +190,13 @@ export type WorkflowLibraryMaker =
     }
   | { readonly kind: 'bot'; readonly botId: string; readonly name?: string };
 
+/** Who made a workflow's latest change, when an agent or Bot made it. */
 export type WorkflowLibraryChanger = Exclude<
   WorkflowLibraryMaker,
   { readonly kind: 'you' }
 >;
 
+/** The Made by filter: who made the workflows it keeps. */
 export type WorkflowLibraryMakerFilter = 'you' | 'agents' | 'bots';
 
 export const WORKFLOW_LIBRARY_MAKER_FILTERS: readonly WorkflowLibraryMakerFilter[] =
@@ -177,40 +219,101 @@ function makerFilterOf(
 }
 
 export interface WorkflowLibraryRow {
+  /** Stable and unique in the table: kind plus the backing locator. */
   readonly key: string;
   readonly kind: WorkflowLibraryKind;
   readonly name: string;
+  /** At least one. The first is the chain's leading glyph. */
   readonly triggers: readonly WorkflowTriggerKind[];
+  /** Plain language: `Weekdays at 9:00 AM`, `When a plan is approved`. */
   readonly triggerText: string;
+  /** The chain after the trigger; a gate comes first when there is one. */
   readonly steps: readonly WorkflowStepGlyph[];
+  /** Destination or step count: `Start chat in storefront`, `6 steps`. */
   readonly summary: string;
+  /**
+   * The workflow's own description. A row with no schedule shows it in
+   * place of `summary`; search matches it either way.
+   */
   readonly description?: string;
+  /**
+   * The name of the one workflow the row runs, when the host knows it. Set
+   * exactly where `summary` is that name, so the row can read `Runs {name}`
+   * and leave it out when it repeats the row's own name.
+   */
   readonly runsWorkflow?: string;
+  /** Text the search also matches but the row does not show. */
   readonly searchText?: string;
   readonly source: WorkflowLibrarySource;
+  /** Source suffix: `Built-in`, `From project`, `Shared by Acme`. */
   readonly sourceLabel?: string;
+  /** The suffix names a person, so session replay masks it. */
   readonly sourceIsPerson?: boolean;
+  /**
+   * After the suffix: the worktree a project pipeline was read from
+   * (CAN-965), whose copy is the one that runs. A user-authored title, so
+   * session replay masks it.
+   */
   readonly sourceDetail?: string;
+  /** Third line in warning ink: `Failed the last 3 runs`. */
   readonly attention?: string;
-  readonly failing?: true;
   readonly lastRun?: WorkflowLastRun;
+  /** Epoch milliseconds; absent for pipelines and anything switched off. */
   readonly nextRunAt?: number;
+  /**
+   * Shown in place of the next run while a routine waits for its provider's
+   * usage limit to reset (CAN-9815), such as `Waiting for Claude reset`. The
+   * host sets it only while the wait is current; web rows never carry it.
+   */
   readonly waitingLabel?: string;
-  readonly waitingTone?: 'attention';
+  /** Epoch milliseconds of the last edit, when the host knows it. */
   readonly changedAt?: number;
+  /** `undefined` when the item has no on/off state (no switch is drawn). */
   readonly enabled?: boolean;
+  /**
+   * A workflow with several schedules (CAN-5782): how many are on. It has no
+   * switch of its own; each schedule is switched on its Workflow page.
+   */
   readonly scheduleCounts?: { readonly on: number; readonly total: number };
   readonly projectId?: string;
+  /**
+   * A workflow with several schedules (CAN-5782): every project they run in,
+   * {@link WORKFLOW_NO_PROJECT} for one that names none. The project filter
+   * and its counts read these instead of `projectId`.
+   */
   readonly scheduleProjectIds?: readonly string[];
   readonly projectName?: string;
+  /** A shared item not yet added: Add replaces the switch and Run. */
   readonly installable?: boolean;
+  /** The install is in flight, so Add is disabled. */
   readonly installing?: boolean;
   readonly actions: readonly WorkflowLibraryAction[];
+  /** Why Run is disabled, as its accessible name. */
   readonly runUnavailableLabel?: string;
+  /**
+   * The custom Bot the row's Ask step asks (BOTS-15). The view names it
+   * "Ask {Bot}" with the Bot's glyph while Bots are on; `summary` stays the
+   * plain text ("Ask a Bot") for search and for hosts without Bots.
+   */
   readonly askBotId?: string;
+  /**
+   * Runs in column (CAN-8107). `undefined` when the host has no target
+   * metadata for the row (pipelines, cloud rows): the cell shows a dash.
+   */
   readonly runsIn?: WorkflowLibraryRunsIn;
+  /** The "Made by" line; `undefined` when no maker is known. */
   readonly madeBy?: WorkflowLibraryMaker;
+  /**
+   * The quiet "Changed by" note (BOTS-17 D14): the agent or Bot whose change
+   * is the workflow's latest one and came after the person last opened it on
+   * this device. The host decides it; a change by the person never sets it.
+   */
   readonly changedBy?: WorkflowLibraryChanger;
+  /**
+   * The "Added by" line of a schedule that runs no local user workflow
+   * (CAN-7409): who added it. `undefined` when the app itself did or no
+   * maker is known.
+   */
   readonly addedBy?: WorkflowLibraryMaker;
 }
 
@@ -234,11 +337,18 @@ export const WORKFLOW_LIBRARY_STATUS_LABELS: Readonly<
 
 export interface WorkflowLibraryFilters {
   readonly query: string;
+  /** Empty is any trigger; several narrow to rows with any of them. */
   readonly triggers: readonly WorkflowTriggerKind[];
   readonly status: WorkflowLibraryStatusFilter | null;
+  /** A project id, {@link WORKFLOW_NO_PROJECT}, or `null` for any. */
   readonly project: string | null;
   readonly source: WorkflowLibrarySource | null;
+  /** A row with no known maker matches no value. */
   readonly madeBy: WorkflowLibraryMakerFilter | null;
+  /**
+   * The Bot a row runs in (BOTS-15), by Bot ID, or `null` for any. A row
+   * that runs in a project, in several places or nowhere matches no Bot.
+   */
   readonly bot: string | null;
 }
 
@@ -266,6 +376,7 @@ export function workflowLibraryFiltersActive(
   );
 }
 
+/** Facets other than the query that are on: the Filter button's fill. */
 export function countActiveLibraryFacets(
   filters: WorkflowLibraryFilters,
 ): number {
@@ -279,6 +390,10 @@ export function countActiveLibraryFacets(
   ].filter(Boolean).length;
 }
 
+/**
+ * The filtered empty state's one action, named by what it clears: `Clear
+ * search`, `Clear filters`, or both.
+ */
 export function describeClearLibraryFilters(
   filters: WorkflowLibraryFilters,
 ): string {
@@ -310,18 +425,31 @@ export const WORKFLOW_LIBRARY_SORT_LABELS: Readonly<
   'recently-changed': 'Recently changed',
 };
 
+/**
+ * Where the Library reads project pipelines from (CAN-965). Project
+ * pipelines are files in a checkout, so the list holds the selected
+ * worktree's copies only.
+ */
 export type WorkflowLibraryProjectScope =
   | { readonly kind: 'no-worktree' }
   | {
       readonly kind: 'worktree';
       readonly projectName: string;
       readonly worktreeName: string;
+      /** `false` once the list is loaded and holds no project pipeline. */
       readonly hasProjectPipelines: boolean;
     };
 
+/** The scope line with no worktree selected. */
 export const WORKFLOW_LIBRARY_NO_WORKTREE_SCOPE =
   'Project pipelines appear after you select a worktree.';
 
+/**
+ * The other-worktree hint before its project name: project pipelines that
+ * other worktrees of the project hold and the selected one does not.
+ * `complete: false` when some worktree couldn't be read, so the count is a
+ * lower bound.
+ */
 export function describeOtherWorktreePipelines(
   count: number,
   complete = true,
@@ -374,10 +502,12 @@ function matchesQuery(row: WorkflowLibraryRow, query: string): boolean {
   return terms.every((term) => text.includes(term));
 }
 
+/** The Bot a row runs in, for the Bot filter; `undefined` for any other. */
 function runsInBotId(row: WorkflowLibraryRow): string | undefined {
   return row.runsIn?.kind === 'bot' ? row.runsIn.botId : undefined;
 }
 
+/** Applies every filter, keeping row order. */
 export function filterLibraryRows(
   rows: readonly WorkflowLibraryRow[],
   filters: WorkflowLibraryFilters,
@@ -408,10 +538,16 @@ export interface WorkflowLibraryFacetCounts {
   readonly statuses: Readonly<Record<WorkflowLibraryStatusFilter, number>>;
   readonly sources: Readonly<Record<WorkflowLibrarySource, number>>;
   readonly makers: Readonly<Record<WorkflowLibraryMakerFilter, number>>;
+  /** Keyed by project id, plus {@link WORKFLOW_NO_PROJECT}. */
   readonly projects: Readonly<Record<string, number>>;
+  /** Rows by the Bot they run in, keyed by Bot ID (BOTS-15). */
   readonly bots: Readonly<Record<string, number>>;
 }
 
+/**
+ * Counts for the filter menus, from the unfiltered rows of the current
+ * context. A pipeline with several triggers counts once under each.
+ */
 export function countLibraryFacets(
   rows: readonly WorkflowLibraryRow[],
 ): WorkflowLibraryFacetCounts {
@@ -464,6 +600,7 @@ function compareNames(a: WorkflowLibraryRow, b: WorkflowLibraryRow): number {
   return byName !== 0 ? byName : a.key.localeCompare(b.key);
 }
 
+/** Descending by `value`; rows without one last, then by name. */
 function compareNewestFirst(
   a: WorkflowLibraryRow,
   b: WorkflowLibraryRow,
@@ -477,6 +614,12 @@ function compareNewestFirst(
   return valueA !== valueB ? valueB - valueA : compareNames(a, b);
 }
 
+/**
+ * - `recently-run`: newest last run first; never-run rows last, then by name.
+ * - `next-run`: soonest first; rows without a next run last.
+ * - `name`: locale compare.
+ * - `recently-changed`: newest edit first; rows with no timestamp last.
+ */
 export function sortLibraryRows(
   rows: readonly WorkflowLibraryRow[],
   sort: WorkflowLibrarySort,
@@ -484,6 +627,7 @@ export function sortLibraryRows(
   const sorted = [...rows];
   switch (sort) {
     case 'recently-run':
+      // A row that is running now has no end time yet; it sorts first.
       return sorted.sort((a, b) =>
         compareNewestFirst(a, b, (row) =>
           row.lastRun === undefined
@@ -511,8 +655,14 @@ export function sortLibraryRows(
   }
 }
 
+/** How many Library workflows the empty Runs page previews. */
 export const RUNS_LIBRARY_PREVIEW_LIMIT = 3;
 
+/**
+ * The Library workflows the empty Runs page previews (CAN-4311): the user's
+ * own, project and shared workflows ahead of built-in ones, each group in the
+ * Library's own sort, and never a share that is not added yet.
+ */
 export function selectRunsLibraryPreview(
   rows: readonly WorkflowLibraryRow[],
   sort: WorkflowLibrarySort,
@@ -528,6 +678,11 @@ export function selectRunsLibraryPreview(
   ].slice(0, limit);
 }
 
+/**
+ * The Library's groups (Workflows UX overhaul): where rows run, a Bot or a
+ * project, then four fixed groups. Shared by the Library table and the
+ * Schedule lanes, so both group and label the same way.
+ */
 export type WorkflowLibraryGroupKind =
   | 'not-added'
   | 'not-scheduled'
@@ -546,6 +701,7 @@ export type WorkflowLibraryGroup =
       readonly kind: 'bot';
       readonly key: string;
       readonly botId: string;
+      /** The host's name for the Bot, when it has one. */
       readonly name?: string;
     }
   | {
@@ -565,8 +721,10 @@ export const WORKFLOW_LIBRARY_GROUP_LABELS: Readonly<
   'not-added': 'Shared, not added',
 };
 
+/** A custom Bot group the host cannot name. */
 export const WORKFLOW_LIBRARY_UNNAMED_BOT_LABEL = 'A Bot';
 
+/** The fixed groups, in the order they follow the Bot and project groups. */
 const FIXED_GROUP_ORDER: readonly WorkflowLibraryFixedGroupKind[] = [
   'several',
   'other-schedules',
@@ -574,10 +732,14 @@ const FIXED_GROUP_ORDER: readonly WorkflowLibraryFixedGroupKind[] = [
   'not-added',
 ];
 
+/** Rows a group shows before its `Show {n} more` row. */
 export const WORKFLOW_LIBRARY_GROUP_ROW_LIMIT = 10;
+/** Rows shown when the table has one group only. */
 export const WORKFLOW_LIBRARY_LONE_GROUP_ROW_LIMIT = 25;
+/** Rows each `Show {n} more` reveals. */
 export const WORKFLOW_LIBRARY_GROUP_REVEAL_STEP = 25;
 
+/** A row runs on a schedule: a schedule or once trigger, or schedules. */
 export function libraryRowHasSchedule(row: WorkflowLibraryRow): boolean {
   return (
     row.triggers.includes('schedule') ||
@@ -590,6 +752,11 @@ function fixedGroup(kind: WorkflowLibraryFixedGroupKind): WorkflowLibraryGroup {
   return { kind, key: kind };
 }
 
+/**
+ * The group a place to run falls in: a Bot, a named project, several
+ * places, or Other schedules. The Schedule lanes call it with each
+ * schedule's where-it-runs value.
+ */
 export function libraryGroupOfRunsIn(
   runsIn: WorkflowLibraryRunsIn | undefined,
 ): WorkflowLibraryGroup {
@@ -613,6 +780,7 @@ export function libraryGroupOfRunsIn(
   return fixedGroup('other-schedules');
 }
 
+/** The first group a row fits, in the order of the spec's table. */
 export function libraryGroupOf(row: WorkflowLibraryRow): WorkflowLibraryGroup {
   if (row.installable === true) return fixedGroup('not-added');
   if (!libraryRowHasSchedule(row)) return fixedGroup('not-scheduled');
@@ -624,6 +792,12 @@ export interface WorkflowLibraryGroupRows<Row = WorkflowLibraryRow> {
   readonly rows: readonly Row[];
 }
 
+/**
+ * Groups items already in order: Bot and project groups first, in the order
+ * their first item appears, then Several places, Other schedules, Not
+ * scheduled and Shared, not added. Items keep their order inside a group,
+ * and a group with no items is left out.
+ */
 export function groupByLibraryGroup<Row>(
   items: readonly Row[],
   groupOf: (item: Row) => WorkflowLibraryGroup,
@@ -648,18 +822,21 @@ export function groupByLibraryGroup<Row>(
   return [...places, ...fixed];
 }
 
+/** The Library's groups over rows already filtered and sorted. */
 export function groupLibraryRows(
   sortedRows: readonly WorkflowLibraryRow[],
 ): readonly WorkflowLibraryGroupRows[] {
   return groupByLibraryGroup(sortedRows, libraryGroupOf);
 }
 
+/** How many rows a group shows before it is expanded further. */
 export function libraryGroupRowLimit(groupCount: number): number {
   return groupCount <= 1
     ? WORKFLOW_LIBRARY_LONE_GROUP_ROW_LIMIT
     : WORKFLOW_LIBRARY_GROUP_ROW_LIMIT;
 }
 
+/** The pieces of a row's quiet line, in order; the view joins them by `·`. */
 export type WorkflowLibraryDetailFragment =
   | { readonly kind: 'ask'; readonly botId: string }
   | { readonly kind: 'runs'; readonly workflow: string }
@@ -678,21 +855,14 @@ export type WorkflowLibraryDetailFragment =
       readonly maker: WorkflowLibraryMaker;
     };
 
+/** The gate fragment's words. */
 export const WORKFLOW_LIBRARY_GATE_TEXT = 'Only if its If command passes';
-
-export function describeUnselectableLibraryRow(
-  row: WorkflowLibraryRow,
-): string {
-  if (row.scheduleCounts !== undefined)
-    return `Has ${String(row.scheduleCounts.total)} schedules. Switch them on its page.`;
-  if (row.installable === true) return 'Not added yet';
-  return "Can't be turned on or off";
-}
 
 function sameName(a: string, b: string): boolean {
   return a.trim().toLowerCase() === b.trim().toLowerCase();
 }
 
+/** The Bot a row asks, or `undefined` when it asks none. */
 function askedBotId(row: WorkflowLibraryRow): string | undefined {
   if (row.askBotId !== undefined) return row.askBotId;
   const steps = row.steps.filter((step) => step !== 'gate');
@@ -701,6 +871,11 @@ function askedBotId(row: WorkflowLibraryRow): string | undefined {
     : undefined;
 }
 
+/**
+ * What a row does, the first fragment of its quiet line: `Ask {Bot}` unless
+ * that Bot is the row's group, `Runs {workflow}` unless it repeats the row's
+ * name, the description of a row with no schedule, or the summary.
+ */
 function whatItDoes(
   row: WorkflowLibraryRow,
   group: WorkflowLibraryGroup,
@@ -722,6 +897,13 @@ function whatItDoes(
   return row.summary ? { kind: 'summary', text: row.summary } : undefined;
 }
 
+/**
+ * A row's quiet line as typed fragments, so the view can mask Bot, project
+ * and workflow names for session replay: what it does, its gate, its source
+ * and who made it. A row with no schedule leads with its source. `Made by`
+ * the row's own Bot group is left out; `Changed by` and `Added by` always
+ * show. An empty list means the row draws no quiet line.
+ */
 export function describeLibraryRowDetail(
   row: WorkflowLibraryRow,
   group: WorkflowLibraryGroup,
@@ -760,6 +942,7 @@ export function describeLibraryRowDetail(
   ];
 }
 
+/** The first steps of a chain and how many it leaves out. */
 export function truncateStepChain(
   steps: readonly WorkflowStepGlyph[],
   limit = 3,
@@ -775,6 +958,12 @@ const PIPELINE_TRIGGER_PHRASES: Readonly<
   'task-ready': 'a task is ready',
 };
 
+/**
+ * A pipeline's Trigger text from its events: `Manual`, `When a plan is
+ * approved`, `When a plan is approved or a task is ready`, and `Manual, or
+ * when a plan is approved` when it can also be started by hand. No events
+ * reads as `Manual`.
+ */
 export function describePipelineTriggers(
   triggers: readonly WorkflowTriggerKind[],
 ): string {
@@ -785,6 +974,8 @@ export function describePipelineTriggers(
   if (triggers.includes('task-ready')) {
     events.push(PIPELINE_TRIGGER_PHRASES['task-ready']);
   }
+  // `workflow` starts from the Workflows page, not an event, so it names
+  // itself beside Manual: `Workflow`, `Manual, Workflow`.
   const starts = [
     ...(triggers.includes('manual') ? ['Manual'] : []),
     ...(triggers.includes('workflow')
@@ -796,6 +987,10 @@ export function describePipelineTriggers(
   return starts ? `${starts}, or when ${phrase}` : `When ${phrase}`;
 }
 
+/**
+ * A pipeline's declared trigger types as trigger kinds, in Library order. A
+ * pipeline that declares no trigger is started by hand.
+ */
 export function pipelineTriggerKinds(
   types: readonly PipelineTriggerType[],
 ): readonly WorkflowTriggerKind[] {
@@ -807,10 +1002,12 @@ export function pipelineTriggerKinds(
   return triggers.length === 0 ? ['manual'] : triggers;
 }
 
+/** `6 steps`, `1 step`. */
 export function describeStepCount(count: number): string {
   return `${String(count)} ${count === 1 ? 'step' : 'steps'}`;
 }
 
+/** Where a pipeline starts when it cannot be run by hand. */
 export function describeRunUnavailable(
   triggers: readonly WorkflowTriggerKind[],
 ): string {
@@ -831,6 +1028,11 @@ const TRIGGER_FILTER_PHRASES: Readonly<Record<WorkflowTriggerKind, string>> = {
   workflow: 'a Workflow trigger',
 };
 
+/**
+ * The filtered empty state's sentence: `No workflows match "deploy" with a
+ * one-time trigger`. Names the query and the trigger filter; the other
+ * filters read as "these filters".
+ */
 export function describeNoLibraryMatches(
   filters: WorkflowLibraryFilters,
 ): string {
@@ -853,12 +1055,14 @@ export function describeNoLibraryMatches(
   return parts.join(' ');
 }
 
+/** The More menu's items for a row, in menu order. */
 export function menuWorkflowLibraryActions(
   actions: readonly WorkflowLibraryAction[],
 ): readonly WorkflowLibraryAction[] {
   return LIBRARY_MENU_ORDER.filter((action) => actions.includes(action));
 }
 
+/** The trigger kinds this host can show, for the Trigger filter's options. */
 export function availableWorkflowTriggerKinds(
   capabilities: CanopyCapabilities,
 ): readonly WorkflowTriggerKind[] {
@@ -870,6 +1074,12 @@ export function availableWorkflowTriggerKinds(
   );
 }
 
+/**
+ * The pipelines a list shows, without the user pipelines an automation owns
+ * (CAN-4551): each folds into its automation's row. `ownedIds` holds only
+ * owners the host confirmed are live and still run the pipeline, so a stale
+ * marker unfolds its pipeline.
+ */
 export function withoutAutomationOwnedPipelines<
   T extends { id: string; source?: string },
 >(pipelines: readonly T[], ownedIds: ReadonlySet<string>): T[] {

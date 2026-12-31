@@ -6,7 +6,6 @@ import {
   CanopyOperationNameSchema,
   getCanopyNameDomain,
   getCanopyNamePlane,
-  isSinglyPlaneQualified,
   type CanopyGrantName,
   type CanopyPlane,
   type PlaneQualifiedName,
@@ -88,9 +87,11 @@ export type CanopyInstructionDefinition<
   Params,
   Result
 > & {
+  /** Local cancellation after send cannot prove the effect was stopped. Keyed instructions only. */
   readonly abandonedRetry?: 'same_idempotency_key';
 };
 
+/** @deprecated Use CanopyInstructionDefinition. */
 export type CanopyCommandDefinition<
   Plane extends CanopyPlane = CanopyPlane,
   Domain extends string = string,
@@ -118,7 +119,6 @@ export interface CanopyStreamDefinition<
   readonly item: Item;
   readonly end: End;
   readonly openResult?: ZodType;
-  readonly opensAfterSetup?: true;
   readonly error: ZodType<CanopyErrorPayload>;
 }
 
@@ -181,6 +181,9 @@ export function defineCanopyInstruction<
   return { kind: 'instruction', ...definition };
 }
 
+/** @deprecated Use defineCanopyInstruction. */
+export const defineCanopyCommand = defineCanopyInstruction;
+
 export function defineCanopyStream<
   const Plane extends CanopyPlane,
   const Domain extends string,
@@ -232,7 +235,7 @@ type RegistryDefinitionConstraint<
 };
 
 function assertDefinitionMatchesRegistry(
-  plane: CanopyPlane | undefined,
+  registryPlane: CanopyPlane,
   name: string,
   definition:
     | CanopyQueryDefinition
@@ -240,11 +243,8 @@ function assertDefinitionMatchesRegistry(
     | CanopyStreamDefinition,
   kind: 'query' | 'instruction' | 'stream',
 ): void {
-  const parsedName = isSinglyPlaneQualified(name)
-    ? name
-    : CanopyOperationNameSchema.parse(name);
+  const parsedName = CanopyOperationNameSchema.parse(name);
   const namePlane = getCanopyNamePlane(parsedName);
-  const registryPlane = plane ?? namePlane;
   if (namePlane !== registryPlane || definition.plane !== registryPlane) {
     throw new Error(
       `${kind} ${name} plane metadata must match its ${registryPlane} registry`,
@@ -290,9 +290,7 @@ function assertDefinitionMatchesRegistry(
     throw new Error(`${kind} ${name} placement disagrees with its plane`);
   }
   for (const grant of definition.requiredGrants) {
-    const parsedGrant = isSinglyPlaneQualified(grant)
-      ? grant
-      : CanopyGrantNameSchema.parse(grant);
+    const parsedGrant = CanopyGrantNameSchema.parse(grant);
     if (getCanopyNamePlane(parsedGrant) !== registryPlane) {
       throw new Error(
         `${kind} ${name} requires a grant owned by another plane`,
@@ -359,7 +357,10 @@ export function composeCanopyQueryRegistries(
       if (Object.prototype.hasOwnProperty.call(composed, name)) {
         throw new Error(`Duplicate Canopy query definition: ${name}`);
       }
-      assertDefinitionMatchesRegistry(undefined, name, definition, 'query');
+      const namePlane = getCanopyNamePlane(
+        CanopyOperationNameSchema.parse(name),
+      );
+      assertDefinitionMatchesRegistry(namePlane, name, definition, 'query');
       composed[name] = definition;
     }
   }
@@ -402,7 +403,7 @@ export function composeCanopyInstructionRegistries(
       if (Object.prototype.hasOwnProperty.call(composed, name))
         throw new Error(`Duplicate Canopy instruction definition: ${name}`);
       assertDefinitionMatchesRegistry(
-        undefined,
+        getCanopyNamePlane(CanopyOperationNameSchema.parse(name)),
         name,
         definition,
         'instruction',
@@ -423,12 +424,18 @@ export function composeCanopyStreamRegistries(
     for (const [name, definition] of Object.entries(registry)) {
       if (Object.prototype.hasOwnProperty.call(composed, name))
         throw new Error(`Duplicate Canopy stream definition: ${name}`);
-      assertDefinitionMatchesRegistry(undefined, name, definition, 'stream');
+      assertDefinitionMatchesRegistry(
+        getCanopyNamePlane(CanopyOperationNameSchema.parse(name)),
+        name,
+        definition,
+        'stream',
+      );
       composed[name] = definition;
     }
   return composed;
 }
 
+/** Compile-only helper for consumers that define their own closed registries. */
 export type CanopyRegistryName<
   Name extends string,
   Plane extends CanopyPlane,

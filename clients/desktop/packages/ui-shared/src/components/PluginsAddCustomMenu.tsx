@@ -14,12 +14,27 @@ import {
   StorefrontIcon,
 } from '../icons/AppIcons';
 
+/**
+ * Custom-add actions supported by a Customize host, always behind one "Add"
+ * menu so every host reads the same. The host owns each dialog and
+ * supplies callbacks for available actions.
+ */
 export interface PluginsAddCustomMenuProps {
   onAddMarketplace?: () => void;
   onAddMcpServer?: () => void;
   onInstallSkillsFromGitHub?: () => void;
   onCreateCustomSkill?: () => void;
+  /**
+   * Opens the collection editor in create mode. Collections used to be
+   * creatable only from Installed > Collections, which left the Marketplace's
+   * own Collections tab with no way forward; hosts without a collection
+   * editor omit this and the item is not rendered.
+   */
   onCreateCollection?: () => void;
+  /**
+   * Opens the host's agent editor in create mode. Only hosts that manage local
+   * agents supply it; the item is not rendered otherwise.
+   */
   onCreateAgent?: () => void;
 }
 
@@ -46,16 +61,25 @@ export function PluginsAddCustomMenu({
   )
     return null;
 
+  // One "Add" menu on every host (CAN-4261), even when custom MCP
+  // servers are its only item, so desktop and web read the same.
   return (
+    // The desktop Plugins page seats this in the title bar's drag region;
+    // the class is inert on the web.
     <div className="electron-no-drag relative inline-block">
       <Button
         ref={anchorRef}
+        // Secondary: bringing your own item is the side path; the rows on
+        // Recommended and Available carry the page's main actions.
         variant="secondary"
         size="compact"
         data-testid="plugins-add-custom-menu"
         aria-haspopup="menu"
         aria-expanded={open}
         onPointerDown={(event) => {
+          // A card menu open on this page dismisses on pointerdown and
+          // swallows the click that press completes, so opening on click alone
+          // would cost the user a second press to reach these items.
           if (
             !open &&
             menuDismissalSwallowsClick(

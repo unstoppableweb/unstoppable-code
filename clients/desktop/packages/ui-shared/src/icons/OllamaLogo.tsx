@@ -1,5 +1,13 @@
 import type { JSX, SVGProps } from 'react';
 
+/**
+ * Ollama logo.
+ * Filled shape — uses fill="currentColor" to inherit text color.
+ * Uses fillRule="evenodd" which is required by the path geometry for correct
+ * rendering of interior cutouts.
+ * The viewBox pads the mark by 0.5 units on a 24 grid, so the light line art
+ * reads at the weight of a 2px-stroke Lucide glyph.
+ */
 export function OllamaLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   return (
     <svg

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, type JSX, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import type { HarnessSetupClient } from '@canopy/app-core';
 import type { HarnessCopilotStatus } from '@canopy/protocol/remote-control/harness-setup';
 import {
@@ -18,79 +18,179 @@ import {
 import { GitHubIcon, LogoutIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
-  useCopilotConnection,
-  type CopilotConnectionState,
-} from './copilot-connection';
-import { harnessRowFailure, useHarnessSetupHost } from './host';
+  harnessRowFailure,
+  useHarnessSetupHost,
+  type HarnessSetupFailure,
+} from './host';
 
-export type CopilotRowActivity = 'active' | 'settled' | 'failed';
+const ACTION_FAILED: Readonly<
+  Record<'connect' | 'disconnect' | 'changeAccount', string>
+> = {
+  connect: "Couldn't connect Copilot.",
+  disconnect: "Couldn't disconnect Copilot.",
+  changeAccount: "Couldn't change the Copilot account.",
+};
 
+/**
+ * The GitHub Copilot provider row. Connect downloads the runtime and runs
+ * GitHub's device flow: the code and the GitHub page show here, so the
+ * person enters the code wherever they are. While Copilot is unsupported on
+ * the computer, a Linux computer shows the row as not available yet, and
+ * other computers render nothing.
+ */
 export function CopilotConnectionRow({
   client,
   frame = (row): ReactNode => row,
   titleBadge,
   hostStatus,
-  startConnect = false,
-  onConnectStarted,
-  onActivity,
 }: {
   readonly client: HarnessSetupClient['copilot'];
+  /**
+   * The status a host has read, such as a page that read it to place the
+   * row. The row then shows the host's reads and never reads the status
+   * itself, so it cannot disagree with where the host listed it.
+   */
   readonly hostStatus?: HarnessCopilotStatus;
+  /**
+   * A `Badge` after the provider's name, such as the host's mark for a
+   * provider that is still in preview.
+   */
   readonly titleBadge?: ReactNode;
+  /**
+   * Wraps the row when it renders, such as in its own section; nothing is
+   * framed while nothing renders.
+   */
   readonly frame?: (row: JSX.Element) => ReactNode;
-  readonly startConnect?: boolean;
-  readonly onConnectStarted?: () => void;
-  readonly onActivity?: (activity: CopilotRowActivity) => void;
-}): ReactNode {
-  const connection = useCopilotConnection(
-    client,
-    hostStatus === undefined ? {} : { hostStatus },
-  );
-  const { resumeConnect, repair } = connection;
-  const start = useRef<() => void>(() => undefined);
-  start.current = (): void => {
-    onConnectStarted?.();
-    void resumeConnect();
-  };
-  useEffect(() => {
-    if (!startConnect) return undefined;
-    const timer = window.setTimeout(() => start.current(), 0);
-    return (): void => window.clearTimeout(timer);
-  }, [startConnect]);
-  const active = connection.busy || repair.active;
-  const report = useRef(onActivity);
-  report.current = onActivity;
-  const outcome = useRef<CopilotRowActivity>('settled');
-  outcome.current = connection.failure === null ? 'settled' : 'failed';
-  useEffect(() => {
-    if (!active) return undefined;
-    report.current?.('active');
-    return (): void => report.current?.(outcome.current);
-  }, [active]);
-  return (
-    <>
-      <CopilotConnectionRowView
-        connection={connection}
-        frame={frame}
-        titleBadge={titleBadge}
-      />
-      {repair.dialog}
-    </>
-  );
-}
-
-function CopilotConnectionRowView({
-  connection,
-  frame,
-  titleBadge,
-}: {
-  readonly connection: CopilotConnectionState;
-  readonly frame: (row: JSX.Element) => ReactNode;
-  readonly titleBadge: ReactNode;
 }): ReactNode {
   const host = useHarnessSetupHost();
-  const { status, connected, busy, failure, repair, act, cancel } = connection;
+  const hostRef = useRef(host);
+  hostRef.current = host;
+  const [status, setStatus] = useState<HarnessCopilotStatus | undefined>(
+    hostStatus,
+  );
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<HarnessSetupFailure | null>(null);
+  // False while the row is unmounted or its page is kept hidden: a hidden
+  // page's effects are cleaned up and run again when it is shown, and the
+  // row's state survives the hide.
+  const mounted = useRef(true);
+  const operation = useRef(false);
+  // A cancelled setup rejects with an abort; that is the person's choice, not
+  // a failure to report.
+  const cancelRequested = useRef(false);
+  // The failure the check below put up. A later check that ends clean (a
+  // page kept hidden checks again each time it is shown) ends that one, and
+  // leaves an action's failure alone.
+  const checkFailure = useRef<HarnessSetupFailure | null>(null);
+  useEffect(() => {
+    mounted.current = true;
+    const off = client.onProgress((value) => {
+      if (mounted.current) setStatus(value);
+    });
+    return (): void => {
+      mounted.current = false;
+      off();
+      if (operation.current) {
+        // Leaving stops the setup, as Cancel does: its rejection is no
+        // failure to show, even when it arrives after the page is back.
+        cancelRequested.current = true;
+        void client.cancel().catch((reason: unknown) => {
+          hostRef.current.reportError(reason);
+        });
+      }
+    };
+  }, [client]);
+  useEffect(() => {
+    // A setup in flight reports its own progress.
+    if (hostStatus !== undefined && operation.current) return undefined;
+    let current = true;
+    const failCheck = (shown: HarnessSetupFailure): void => {
+      checkFailure.current = shown;
+      setFailure(shown);
+    };
+    const passCheck = (): void => {
+      const ended = checkFailure.current;
+      checkFailure.current = null;
+      if (ended) setFailure((now) => (now === ended ? null : now));
+    };
+    const read =
+      hostStatus === undefined ? client.status() : Promise.resolve(hostStatus);
+    void read
+      .then(async (value) => {
+        if (!current || !mounted.current) return;
+        setStatus(value);
+        if (!(value.enabled && value.installed)) {
+          passCheck();
+          return;
+        }
+        const account = await client.account();
+        if (!current || !mounted.current || operation.current) return;
+        if (
+          !account ||
+          account.host !== value.account?.host ||
+          account.login !== value.account?.login
+        ) {
+          setStatus({
+            ...value,
+            enabled: false,
+            account: null,
+            phase: 'idle',
+          });
+          failCheck({
+            error:
+              'Copilot login changed. Reconnect the account you want to use.',
+          });
+        } else {
+          passCheck();
+        }
+      })
+      .catch((reason: unknown) => {
+        const shown = hostRef.current.failure(
+          reason,
+          "Couldn't check Copilot setup. Reopen this page to check again.",
+          'fallback',
+        );
+        if (shown && current && mounted.current && !operation.current)
+          failCheck(shown);
+      });
+    return (): void => {
+      current = false;
+    };
+  }, [client, hostStatus]);
+
+  const act = async (
+    kind: 'connect' | 'disconnect' | 'changeAccount',
+  ): Promise<void> => {
+    if (operation.current) return;
+    operation.current = true;
+    cancelRequested.current = false;
+    setBusy(true);
+    setFailure(null);
+    try {
+      await client[kind]();
+      const next = await client.status();
+      await hostRef.current.afterConnectionChange?.();
+      if (mounted.current) setStatus(next);
+    } catch (reason) {
+      // The computer writes its own sentences (a declined sign-in, a blocking
+      // policy), which lead; raw text leaves ours leading.
+      const shown = hostRef.current.failure(
+        reason,
+        ACTION_FAILED[kind],
+        'host-leads',
+      );
+      if (shown && mounted.current && !cancelRequested.current)
+        setFailure(shown);
+    } finally {
+      operation.current = false;
+      // Never guarded: a row hidden when the action ended is shown again with
+      // this state, and nothing else would clear the flag.
+      setBusy(false);
+    }
+  };
   if (status && !status.supported) {
+    // A Linux computer without a Copilot pin says so rather than hide the
+    // provider. Other computers without a pin keep hiding it, as before.
     if (host.computerPlatform !== 'linux') return null;
     return frame(
       <SettingsRowsRow
@@ -118,6 +218,9 @@ function CopilotConnectionRowView({
       />,
     );
   }
+  const connected = status?.enabled && status.installed;
+  // Before Copilot is connected the line says what Connect costs, so no
+  // paragraph stands under the row.
   const downloadSize = status?.archiveBytes
     ? `${Math.round(status.archiveBytes / 1_000_000)}MB download · `
     : '';
@@ -136,16 +239,11 @@ function CopilotConnectionRowView({
             : status.phase === 'verifying'
               ? 'Verifying download…'
               : 'Preparing Copilot…';
-  const rowFailure = harnessRowFailure(
-    failure,
-    'copilot-connection-error',
-    repair.action && {
-      label: repair.action.label,
-      onSelect: repair.action.run,
-      busy: repair.action.busy,
-      testId: 'copilot-service-repair',
-    },
-  );
+  // A failure takes the subtitle's place; it clears when the next action
+  // starts.
+  const rowFailure = harnessRowFailure(failure, 'copilot-connection-error');
+  // Not connected and nothing running: the whole row connects, with the plus
+  // of a provider not set up yet. The hint says what Connect is for.
   if (status && !connected && !busy) {
     return (
       <>
@@ -179,8 +277,7 @@ function CopilotConnectionRowView({
                 }
               />
             }
-            {...(rowFailure?.details === undefined &&
-            rowFailure?.action === undefined
+            {...(rowFailure?.details === undefined
               ? {}
               : {
                   action: <SettingsRowFailureActions failure={rowFailure} />,
@@ -190,6 +287,8 @@ function CopilotConnectionRowView({
       </>
     );
   }
+  // The mark in its own column, the name over its state in words (no status
+  // dot); the account actions sit on the row's trailing edge.
   return frame(
     <SettingsRowsRow
       dataTestId="copilot-connection"
@@ -236,11 +335,24 @@ function CopilotConnectionRowView({
               size="compact"
               variant="secondary"
               data-testid="copilot-cancel"
-              onClick={cancel}
+              onClick={() => {
+                cancelRequested.current = true;
+                void client.cancel().catch((reason: unknown) => {
+                  const shown = hostRef.current.failure(
+                    reason,
+                    "Couldn't stop Copilot setup.",
+                    'fallback',
+                  );
+                  if (shown && mounted.current) setFailure(shown);
+                });
+              }}
             >
               Cancel
             </Button>
           )}
+          {/* Connected: the account action as a capsule, then the More
+              menu with Disconnect, as on every connected provider row. A
+              row that is not connected is the full-row press above. */}
           {connected && !busy && (
             <>
               <ProviderRowAction
@@ -278,6 +390,7 @@ function CopilotConnectionRowView({
     >
       {busy && status?.phase === 'authorizing' && status.userCode && (
         <div className="flex flex-wrap items-center gap-2">
+          {/* The device code is a live sign-in secret. */}
           <Surface
             as="span"
             variant="outline"

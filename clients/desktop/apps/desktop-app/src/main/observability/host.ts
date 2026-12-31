@@ -1,3 +1,8 @@
+// The desktop composition of observability's host ports (CAN-4136). The
+// service takes everything Electron- or main-specific through this host, so
+// it imports no instrumentation entry or main-local adapter itself. Provider
+// account usage (Claude, Codex, Cursor, Copilot, OpenCode and Antigravity reads, feature
+// flags and the account proxy) stays desktop-fed until CAN-4180.
 import type { ObservabilityHostServices } from '@canopy/core-runtime/observability';
 import {
   captureDesktopInstrumentationError,
@@ -61,6 +66,10 @@ export interface DesktopObservabilityHost extends ObservabilityHostServices {
     peekAccounts: typeof peekOpenCodeAccounts;
     onAccountsChanged: typeof onOpenCodeAccountsChanged;
   };
+  /**
+   * Cached discovery metadata; peeking never launches the runtime. Only
+   * `refreshAccount`, the Usage surfaces' explicit read, may run discovery.
+   */
   antigravity?: {
     peekAccount: typeof peekAntigravityAccount;
     onAccountChanged: typeof onAntigravityAccountChanged;
@@ -77,6 +86,10 @@ export interface DesktopObservabilityHost extends ObservabilityHostServices {
   };
 }
 
+/**
+ * Every member reads its adapter when called, so module mocks and a data
+ * root that changes between calls behave as before the host existed.
+ */
 export function createDesktopObservabilityHost(): DesktopObservabilityHost {
   return {
     instrumentation: {

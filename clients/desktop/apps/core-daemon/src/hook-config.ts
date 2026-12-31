@@ -24,6 +24,11 @@ export {
   CORE_HOOK_CONFIG_WRITE_OPERATIONS,
 };
 
+/**
+ * Composes `core.hookConfig.*` on `core-daemon` (CAN-9909).
+ * Uses the daemon's hook source host, shared workspace config normalizer, and
+ * W5 single-writer binding without pulling Electron into the daemon bundle.
+ */
 export function createDaemonHookConfig(options: {
   readonly dataRoot: string;
   readonly hookSourceHost: CoreHookSourceHost<HookAction>;

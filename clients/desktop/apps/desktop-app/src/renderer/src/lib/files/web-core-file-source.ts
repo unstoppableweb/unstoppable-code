@@ -43,6 +43,12 @@ export interface ResultSchema<Result> {
   ): { success: true; data: Result } | { success: false };
 }
 
+/**
+ * The explorer and viewer reads of a cloud chat's sandbox over the web core
+ * relay (CAN-6175 D2, D4). Results take the desktop shapes; failures keep
+ * their protocol payload, so a sleeping sandbox reaches the UI as itself.
+ * Nothing here wakes a sandbox.
+ */
 export function createWebCoreFileSource(
   relay: CanopyCoreRelayApi,
   newIdempotencyKey: () => string = () => crypto.randomUUID(),
@@ -111,6 +117,8 @@ export function createWebCoreFileSource(
       };
     },
 
+    // One name-search page per root holds the desktop's 25,000-file per-root
+    // cap, so the index never follows a cursor.
     getFileIndex: async (
       args: FileIndexRequest,
     ): Promise<FileIndexResponse> => {
@@ -150,6 +158,9 @@ export function createWebCoreFileSource(
       return { repos };
     },
 
+    // Each call is one user action with its own idempotency key. The web core
+    // has no copy and no trash, so both are refused rather than approximated:
+    // a trash delete never silently becomes a permanent one.
     mutateFileTree: async (
       args: FileTreeMutationRequest,
     ): Promise<FileTreeMutationResponse> => {
@@ -186,6 +197,7 @@ export function createWebCoreFileSource(
           return { operation: args.operation, target: args.target };
         case 'move':
           if (args.conflict === 'increment') throw unavailable('increment');
+          // The sandbox refuses an existing destination (CAN-6282).
           await request(
             'worker.filesystem.entry.move',
             {
@@ -257,6 +269,7 @@ export function createWebCoreFileSource(
           return missingFileContent(
             location.relativePath.split('/').pop() ?? '',
           );
+        // A sleeping sandbox's deliverable reads from its saved copy.
         const saved = isSandboxSleeping(reply.error.details)
           ? await readSavedDeliverable(relay, location)
           : null;
@@ -280,6 +293,7 @@ export function createWebCoreFileSource(
   };
 }
 
+/** One web core request whose reply is parsed with the operation's result schema. */
 export async function requestWebCore<Result>(
   relay: CanopyCoreRelayApi,
   method: string,

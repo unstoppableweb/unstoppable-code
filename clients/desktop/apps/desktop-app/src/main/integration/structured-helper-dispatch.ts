@@ -31,15 +31,20 @@ import {
   isolatedHelperClaudeModAdmission,
 } from '@canopy/execution-engine/node/lib/isolated-helper-launch';
 import { readPreferencesFile } from '../lib/preferences-store';
+import {
+  getClaudeWorkerSessionService,
+  type ClaudeWorkerRunResult,
+} from './claude-worker-session-service';
 import type { ClaudeTerminalPermission } from './claude-terminal-settings';
 import { READ_ONLY_TOOLS } from '@canopy/execution-engine/builtin-actions/agent-prompt/logic';
 import type { DisplacedClaudeLaunchSite } from '@canopy/execution-engine/node/lib/displaced-claude-launch';
 import { admitDisplacedClaudeHelperLaunch } from './displaced-claude-launch-gate';
-import { isEligibleForDaemonClaudeWorkerRunner } from '../lib/claude-tui-workers';
 import {
-  runDaemonClaudeWorker,
-  type ClaudeWorkerRunResult,
-} from '../canopy-runtime/daemon-workers-ipc-bridge';
+  getEffectiveClaudeWorkerModePreferences,
+  isClaudeWorkerHostUnavailable,
+  isEligibleForDaemonClaudeWorkerRunner,
+} from '../lib/claude-tui-workers';
+import { runDaemonClaudeWorker } from '../canopy-runtime/daemon-workers-ipc-bridge';
 import { helperProfileEnvironment } from '../helper-runs/helper-claude-profile';
 import { codexRuntimeForWorkerRun } from '../codex/runtime-service';
 import { isJsonValue } from '@canopy/execution-engine/node/codex-runtime';
@@ -88,8 +93,14 @@ export interface StructuredHelperDispatchOptions<
   worktreeId?: string;
   chatId?: string;
   executionHarness?: ModelHarness;
+  /** Local terminal-worker validation only; generation still uses schema. */
   resultValidationSchema?: Record<string, unknown>;
   onResultRejected?: (payload: unknown) => void;
+  /**
+   * Launch as the daemon's Claude helper does (isolated-helper-launch.ts): no
+   * settings file, plugin, MCP server or tool, and never a terminal worker,
+   * which reads the person's settings. Codex helpers don't read it.
+   */
   isolated?: boolean;
 }
 
@@ -109,6 +120,12 @@ function codexConfigRecordValue(
     : null;
 }
 
+/**
+ * Trusted route facts of a structured Codex helper run, taken from the same
+ * resolution the attempt applies: the model sent to Codex, the caller's
+ * thread-level provider config (AI Credits / Ollama routing arrives here),
+ * the Canopy Environments overlay, and the E2E mock provider.
+ */
 function structuredHelperCodexSpeedEvidence<T>(
   options: Omit<CodexStructuredHelperQueryOptions<T>, 'runner'>,
 ): CodexSpeedRouteEvidence {
@@ -201,7 +218,11 @@ async function runCodexStructuredHelperAttempt<T>(
   const config: NonNullable<ThreadStartParams['config']> = {
     service_tier: codexServiceTierForModelConfig(options.modelConfig),
     ...(options.codexConfigOverride ?? {}),
+    // Re-emit the validated merge result even when it is empty so malformed
+    // caller overrides cannot survive the spread above and clobber the reset.
     mcp_servers: mcpServers,
+    // Merged last so no override spread can drop the native-memory
+    // suppression applied while local memory is enabled (CAN-1969).
     ...codexNativeMemoryThreadConfig(options.localMemoryEnabled),
   };
   const reportOnlyParams = reportOnly
@@ -295,6 +316,10 @@ export const codexStructuredHelperRunner: CodexStructuredHelperRunner = {
     options: Omit<CodexStructuredHelperQueryOptions<T>, 'runner'>,
   ): Promise<StructuredHelperQueryResult<T>> {
     assertHelperWorkerContext('codexStructuredHelperRunner.run');
+    // Admit the exact requested speed before any effect: no attempt marker,
+    // config read, thread, or turn happens for a speed this route cannot run.
+    // A rejection surfaces through the caller's existing helper failure path;
+    // nothing here substitutes another speed.
     const admission = await admitCodexSpeed(
       readCodexSpeedRecord(options.modelConfig) ?? DEFAULT_CODEX_SPEED,
       structuredHelperCodexSpeedEvidence(options),
@@ -325,6 +350,11 @@ export const codexStructuredHelperRunner: CodexStructuredHelperRunner = {
   },
 };
 
+/**
+ * Report-only posture: no built-in tools at all (the agent reasons over the
+ * prompt and reports). The Canopy hook governs selected MCP tools while
+ * `tools: []` keeps built-in mutation unavailable.
+ */
 export function structuredHelperReportOnlyPermission(): ClaudeTerminalPermission {
   return {
     tools: [],
@@ -332,6 +362,12 @@ export function structuredHelperReportOnlyPermission(): ClaudeTerminalPermission
   };
 }
 
+/**
+ * Read-only posture: the read-only built-ins (Read/Glob/Grep/NotebookRead) plus
+ * the report tool, mirroring the `agent-prompt` SDK `read_only` preset. Mutation
+ * is impossible by construction (no Edit/Write/Bash). The Canopy hook governs
+ * any selected MCP tools without granting the worker dangerous permission skip.
+ */
 export function structuredHelperReadOnlyPermission(): ClaudeTerminalPermission {
   return {
     tools: [...READ_ONLY_TOOLS],
@@ -380,6 +416,11 @@ function displacedHelperSite(kind: string): DisplacedClaudeLaunchSite {
   return 'structured_helper';
 }
 
+/**
+ * A helper a turned-off Claude terminal worker would have run (CAN-9909):
+ * the SDK query takes the gate's launch, the worker's own configuration and
+ * tool checks, under the worker's permission and approval mode.
+ */
 async function runDisplacedClaudeHelper<T>(
   options: StructuredHelperDispatchOptions<T>,
 ): Promise<StructuredHelperQueryResult<T>> {
@@ -402,8 +443,10 @@ async function runDisplacedClaudeHelper<T>(
           : {}),
         ...(options.chatId !== undefined ? { chatId: options.chatId } : {}),
         cwd: options.repoPath,
+        // The worker ran every helper under auto approvals, never full access.
         fullAccess: false,
         planMode: permission.permissionMode === 'plan',
+        // The worker's conditional discovery allowance (CAN-9909).
         allowToolSearch:
           permission.allowedTools?.includes('ToolSearch') === true,
         ...(options.claudeEnvOverride
@@ -419,8 +462,9 @@ export async function runStructuredHelper<T>(
 ): Promise<StructuredHelperQueryResult<T>> {
   assertHelperWorkerContext('runStructuredHelper');
   const preferences = await readPreferencesFile().catch(() => null);
-  const terminalMode =
-    preferences?.canopyBackgroundProcessesMode === 'terminal';
+  const effectivePreferences = preferences
+    ? getEffectiveClaudeWorkerModePreferences(preferences)
+    : null;
   const pluginRuntime =
     options.pluginRuntime ?? emptyHelperAgentPluginRuntime();
   const workerCompatible =
@@ -431,7 +475,7 @@ export async function runStructuredHelper<T>(
     'project',
     'local',
   ];
-  const daemonWorkerEligible = isEligibleForDaemonClaudeWorkerRunner({
+  const daemonWorkerBaseEligible = isEligibleForDaemonClaudeWorkerRunner({
     settingSources: effectiveSettingSources,
     mcpServers: pluginRuntime.claudeMcpServers,
     onResultRejected: options.onResultRejected,
@@ -448,8 +492,13 @@ export async function runStructuredHelper<T>(
     ),
   });
   const shouldUseWorker =
-    workerCompatible && terminalMode && daemonWorkerEligible;
+    workerCompatible &&
+    (effectivePreferences?.canopyBackgroundProcessesMode === 'terminal' ||
+      (preferences?.canopyBackgroundProcessesMode === 'terminal' &&
+        daemonWorkerBaseEligible));
 
+  // A connector read never runs as a terminal worker, which reads the
+  // person's settings; the query applies its own closed launch.
   if (options.connectorRead)
     return runClaudeStructuredHelperQuery({
       ...options,
@@ -459,6 +508,7 @@ export async function runStructuredHelper<T>(
   if (options.isolated)
     return runClaudeStructuredHelperQuery({
       ...options,
+      // Whatever the caller passed, no plugin or MCP server loads.
       pluginRuntime: emptyHelperAgentPluginRuntime(),
       spawnClaudeCodeProcess: spawnClaudeCodeProcessOffMain,
       tools: [],
@@ -470,7 +520,14 @@ export async function runStructuredHelper<T>(
     });
 
   if (!shouldUseWorker) {
-    if (workerCompatible && terminalMode)
+    // Only the ownership gate displaces a terminal worker (CAN-9909): such a
+    // helper goes through the one displaced launch gate. A feature flag
+    // outage on an in-process build keeps the existing SDK policy.
+    if (
+      workerCompatible &&
+      preferences?.canopyBackgroundProcessesMode === 'terminal' &&
+      isClaudeWorkerHostUnavailable()
+    )
       return runDisplacedClaudeHelper(options);
     return runClaudeStructuredHelperQuery({
       ...options,
@@ -483,6 +540,7 @@ export async function runStructuredHelper<T>(
   }
 
   const abortSignal = options.abortController?.signal;
+  let resumeSessionId: string | undefined;
   await options.transcriptObserver?.markAttempt?.(1);
   return runWithTransientAgentRetry({
     waitForQuotaRecovery: options.waitForQuotaRecovery,
@@ -490,25 +548,90 @@ export async function runStructuredHelper<T>(
     model: options.model,
     signal: abortSignal,
     runAttempt: async (captureEvent) => {
-      const result = await runDaemonClaudeWorker<T>({
-        kind: options.kind,
-        label: options.label,
-        systemPrompt: options.systemPrompt,
-        prompt: options.userMessage,
-        schema: options.schema,
-        isResult: options.isResult,
-        model: options.model,
-        thinkingLevel: options.thinkingLevel,
-        permission: options.permission ?? structuredHelperReadOnlyPermission(),
-        approvalMode: 'auto',
-        maxTurns: options.maxTurns,
-        claudeEnvOverride: options.claudeEnvOverride,
-        projectId: options.projectId ?? options.workspaceId,
-        worktreeId: options.worktreeId,
-        chatId: options.chatId,
-        timeoutMs: options.timeoutMs,
-        signal: abortSignal,
-      });
+      const workerService = getClaudeWorkerSessionService();
+      let workerId: string | undefined;
+      const cancelWorker = (): void => {
+        if (workerId) {
+          void workerService.cancel(workerId);
+        }
+      };
+      const captureWorkerId = (id: string): void => {
+        workerId = id;
+        if (abortSignal?.aborted) {
+          // Avoid settling the worker re-entrantly from its lifecycle callback
+          // while the worker service is still finishing that transition.
+          queueMicrotask(cancelWorker);
+        }
+      };
+      abortSignal?.addEventListener('abort', cancelWorker, { once: true });
+
+      let result: ClaudeWorkerRunResult<T>;
+      const useDaemonRunner =
+        daemonWorkerBaseEligible && resumeSessionId === undefined;
+      try {
+        if (useDaemonRunner) {
+          result = await runDaemonClaudeWorker<T>({
+            kind: options.kind,
+            label: options.label,
+            systemPrompt: options.systemPrompt,
+            prompt: options.userMessage,
+            schema: options.schema,
+            isResult: options.isResult,
+            model: options.model,
+            thinkingLevel: options.thinkingLevel,
+            permission:
+              options.permission ?? structuredHelperReadOnlyPermission(),
+            approvalMode: 'auto',
+            maxTurns: options.maxTurns,
+            claudeEnvOverride: options.claudeEnvOverride,
+            projectId: options.projectId ?? options.workspaceId,
+            worktreeId: options.worktreeId,
+            chatId: options.chatId,
+            timeoutMs: options.timeoutMs,
+            onCreated: captureWorkerId,
+            onStarted: captureWorkerId,
+            onQueued: captureWorkerId,
+            signal: abortSignal,
+          });
+        } else {
+          result = await workerService.runWorker<T>({
+            kind: options.kind,
+            label: options.label,
+            cwd: options.repoPath,
+            systemPrompt: options.systemPrompt,
+            prompt: resumeSessionId
+              ? AGENT_TRANSIENT_RETRY_CONTINUE_PROMPT
+              : options.userMessage,
+            schema: options.schema,
+            resultValidationSchema: options.resultValidationSchema,
+            onResultRejected: options.onResultRejected,
+            isResult: options.isResult,
+            model: options.model,
+            thinkingLevel: options.thinkingLevel,
+            permission:
+              options.permission ?? structuredHelperReadOnlyPermission(),
+            // Terminal workers cannot answer prompts. Auto permits safe
+            // workspace writes while failing closed for credentialed MCP tools
+            // that the built-in helper preset cannot constrain.
+            approvalMode: 'auto',
+            settingSources: effectiveSettingSources,
+            maxTurns: options.maxTurns,
+            mcpServers: pluginRuntime.claudeMcpServers,
+            claudeEnvOverride: options.claudeEnvOverride,
+            projectId: options.projectId ?? options.workspaceId,
+            worktreeId: options.worktreeId,
+            chatId: options.chatId,
+            linkTarget: options.linkTarget,
+            timeoutMs: options.timeoutMs,
+            ...(resumeSessionId ? { resumeSessionId } : {}),
+            onCreated: captureWorkerId,
+            onStarted: captureWorkerId,
+            onQueued: captureWorkerId,
+          });
+        }
+      } finally {
+        abortSignal?.removeEventListener('abort', cancelWorker);
+      }
 
       await options.transcriptObserver?.markChatMode?.('terminal');
       if (result.transcriptJsonl.trim().length > 0) {
@@ -517,6 +640,19 @@ export async function runStructuredHelper<T>(
           options.transcriptObserver?.appendEvent ?? ((): void => undefined),
           captureEvent,
         );
+      }
+      if (result.sessionStarted && !useDaemonRunner) {
+        resumeSessionId = result.sessionId;
+        await options.transcriptObserver?.markSessionId?.(result.sessionId);
+      }
+
+      if (
+        options.onResultRejected &&
+        result.status === 'failure' &&
+        result.invalidOutput &&
+        result.error === undefined
+      ) {
+        return { value: null, usage: usageFromWorker(result) };
       }
       if (result.status !== 'success') {
         throw new StructuredHelperQueryError(

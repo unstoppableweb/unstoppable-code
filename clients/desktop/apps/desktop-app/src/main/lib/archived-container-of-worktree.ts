@@ -10,6 +10,7 @@ import {
 } from './paths';
 import { isErrnoException } from './type-guards';
 
+/** The creation time a container's committed manifest records, if any. */
 async function committedCreatedAt(
   workspaceId: string,
   containerId: string,
@@ -34,6 +35,20 @@ async function committedCreatedAt(
   }
 }
 
+/**
+ * The container ID that a live or recovering worktree's archive artifacts sit
+ * under: its manifest, staged Git descriptor, files-only recovery journal and
+ * snapshot refs. An archive writes them under the worktree's ID of its time,
+ * so one started before the UUID switch used the old name, which the row
+ * keeps as its storage key; one started since uses the UUID.
+ *
+ * The destructive journal's ID, when the caller holds one for this worktree,
+ * names its archive's container. Otherwise the first saved reference with a
+ * container directory does, the UUID first; with none it is the worktree ID.
+ * An old-name container whose manifest records another creation time is an
+ * earlier worktree's archive, never this one's. Archived containers are
+ * addressed by their own IDs and never come here.
+ */
 export async function archivedContainerIdOfWorktree(
   workspaceId: string,
   worktreeId: string,

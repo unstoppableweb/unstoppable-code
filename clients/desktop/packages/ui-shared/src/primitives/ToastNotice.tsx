@@ -8,16 +8,23 @@ import {
   TOAST_CARD_SURFACE_CLASS,
   ToastStackDescription,
   ToastStackTitle,
-  useToastStackNotice,
 } from '../components/ToastStack';
 
+/**
+ * A long path in a toast, shortened in its middle so the folder it ends in
+ * stays readable. The whole path is still the element's text, so selecting
+ * and copying it copies all of it, and hovering shows it in full.
+ */
 function ToastPath({
   path,
   after,
 }: {
   readonly path: string;
+  /** Punctuation that follows the path, kept on its line. */
   readonly after: string;
 }): JSX.Element {
+  // Keep the last part whole; a short last part keeps its parent too
+  // (`…/worktrees/sloth`), so the tail still says where it is.
   const separators = [...path.matchAll(/[\\/]/g)].map((match) => match.index);
   const last = separators.length > 0 ? separators[separators.length - 1] : 0;
   const parent = separators.length > 1 ? separators[separators.length - 2] : 0;
@@ -26,6 +33,8 @@ function ToastPath({
     <span
       title={path}
       data-testid="toast-path"
+      // One atomic box no wider than the line: it moves to its own line when
+      // it doesn't fit beside the text before it, then gives up its middle.
       className="inline-flex max-w-full whitespace-pre align-top"
     >
       <span className="min-w-0 truncate">{path.slice(0, tailStart)}</span>
@@ -37,6 +46,7 @@ function ToastPath({
   );
 }
 
+/** A toast's message with every long path in it shortened in the middle. */
 export function ToastMessageText({
   text,
 }: {
@@ -52,6 +62,8 @@ export function ToastMessageText({
       nodes.push(plain);
       continue;
     }
+    // The punctuation right after a path ("…/sloth." or "…/sloth,") stays on
+    // the path's line instead of wrapping to the start of the next one.
     const next = parts[index + 1];
     const after =
       next === undefined || next.path
@@ -67,11 +79,17 @@ type DistributiveOmit<T, K extends PropertyKey> = T extends unknown
   ? Omit<T, K>
   : never;
 
+/** A `Notice` without the layout every toast shares. */
 export type ToastCardNoticeProps = DistributiveOmit<
   NoticeProps,
   'shape' | 'surface' | 'titleLayout' | 'actionsPlacement'
 >;
 
+/**
+ * The layout every toast shares: the headline on its own line, the message
+ * under it, and the buttons on their own row under the message, so the close
+ * button stays in the top-right corner. The card around it draws the surface.
+ */
 function ToastLayoutNotice(props: ToastCardNoticeProps): JSX.Element {
   return (
     <Notice
@@ -84,24 +102,13 @@ function ToastLayoutNotice(props: ToastCardNoticeProps): JSX.Element {
   );
 }
 
-export function ToastCardNotice(
-  props: ToastCardNoticeProps,
-): JSX.Element | null {
-  const { intent, title, onDismiss, dismissDisabled } = props;
-  const stacked = useToastStackNotice(
-    intent ?? 'neutral',
-    dismissDisabled === true ? undefined : onDismiss,
-    <ToastLayoutNotice
-      {...props}
-      role="none"
-      title={
-        title === undefined || title === null ? undefined : (
-          <ToastStackTitle>{title}</ToastStackTitle>
-        )
-      }
-    />,
-  );
-  if (stacked) return null;
+/**
+ * A notice that stands in the notification corner outside the stack, such as
+ * workspace recovery or the background service: the toast's card and layout,
+ * so it reads as one of the toasts beside it. It never expires and is not
+ * swiped away; its own close button ends it.
+ */
+export function ToastCardNotice(props: ToastCardNoticeProps): JSX.Element {
   return (
     <div className={`pointer-events-auto ${TOAST_CARD_SURFACE_CLASS}`}>
       <ToastLayoutNotice {...props} />
@@ -110,19 +117,37 @@ export function ToastCardNotice(
 }
 
 export interface ToastNoticeProps {
+  /** Picks the leading glyph and its ink; nothing else changes by intent. */
   readonly intent: NoticeIntent;
+  /** Replaces the intent's glyph, such as a project's icon on its updates. */
   readonly icon?: ReactNode;
+  /** The headline, on its own line above the message. */
   readonly title?: ReactNode;
+  /** The message as the card shows it (see `previewToastMessage`). */
   readonly text: string;
+  /**
+   * Keep the message out of session replay: it can quote output, a reply or
+   * a person's name.
+   */
   readonly blockTextFromReplay?: boolean;
+  /** A closing line kept below the message within its three lines. */
   readonly textContext?: ReactNode;
+  /** Reports whether the three-line clamp hides any of the message. */
   readonly onOverflowChange?: (overflowing: boolean) => void;
+  /** Supporting content under the message, such as a failure's reference. */
   readonly footer?: ReactNode;
+  /** The toast's buttons, on their own row under the message. */
   readonly actions?: ReactNode;
+  /** Every toast can be closed. */
   readonly onDismiss: () => void;
   readonly dismissLabel?: string;
 }
 
+/**
+ * The one toast layout every host draws inside `ToastStack`: glyph, optional
+ * title, message, optional actions, and a close button in the top-right
+ * corner. Long paths in the message are shortened in the middle.
+ */
 export function ToastNotice({
   intent,
   icon,
@@ -141,6 +166,8 @@ export function ToastNotice({
       intent={intent}
       {...(icon === undefined ? {} : { icon })}
       errorRecordingDisabled
+      // The stack's region announces additions; a per-notice alert would
+      // nest a second live region inside it.
       role="none"
       title={
         title === undefined ? undefined : (
@@ -166,6 +193,8 @@ export function ToastNotice({
             <ToastMessageText text={text} />
           ) : (
             <>
+              {/* Reserve the last line for context within the card's
+                  three-line budget. Hosts keep the full message elsewhere. */}
               <span className="line-clamp-2">
                 <ToastMessageText text={text} />
               </span>

@@ -25,6 +25,11 @@ import { peekCanopyCloudAccountId } from './canopy-cloud-account-store';
 import { daemonUnavailableError } from './daemon-mcp-curated-route';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/**
+ * CAN-9911 T04: hosted Collection sharing is served by core-daemon on macOS,
+ * Linux and Windows: hosted HTTP calls under the daemon's cloud account, and
+ * share links through the daemon's Collection store.
+ */
 export const DAEMON_COLLECTION_SHARED_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -43,10 +48,17 @@ type Route = <T>(
 const CONSUMER = 'catalog_plugin_shared' as const;
 const PREFIX = 'core.catalog.collection.shared.';
 const owner = new AbortController();
+/** How long a read waits on the daemon before it counts as a lost session. */
 const READ_DEADLINE_MS = 30_000;
 
+/** A failure the daemon answered for one of these ops (never an in-process one). */
 export class CollectionSharedDaemonError extends CanopyOperationError {}
 
+/**
+ * A window's call the daemon could not take before anything was sent
+ * (CAN-9913 7.11be): code-free, retryable `unavailable`, classified so IPC
+ * presents it as the service's Try again, never a defect.
+ */
 export class CollectionSharedOutageError extends CanopyOperationError {}
 
 const wrap = (error: unknown): unknown =>
@@ -54,6 +66,12 @@ const wrap = (error: unknown): unknown =>
     ? new CollectionSharedDaemonError(error.payload, error)
     : error;
 
+/**
+ * The only daemon failures main runs in process: typed refusals the daemon
+ * answers before any cloud request (`true`), or a lease that lapsed before
+ * the op ran (`'outage'`). Anything else may follow a sent write, and running
+ * it again would write to the cloud twice.
+ */
 function declinedBeforeSend(error: unknown): boolean | 'outage' {
   if (!(error instanceof CanopyClientError)) return false;
   const { kind, code, message } = error.payload;
@@ -67,6 +85,7 @@ function declinedBeforeSend(error: unknown): boolean | 'outage' {
   );
 }
 
+/** Whether a failed write may have reached the cloud. */
 function maySentWrite(error: unknown): boolean {
   if (!(error instanceof CanopyClientError)) return true;
   const { kind, details } = error.payload;
@@ -85,6 +104,21 @@ function maySentWrite(error: unknown): boolean {
   ].includes(kind);
 }
 
+/**
+ * Routes one share op to the daemon, or runs `inProcess` when the daemon
+ * cannot take it before anything is sent (not selected, latched, unreachable,
+ * another data root spelling, the op not offered, no signed-in account to
+ * bind, or a typed decline before any cloud call). `beforeSend` runs main's
+ * checks once the session is ready, just before the call; a write already
+ * sent is never run again in process. Writes mark the enclosing
+ * `trackCloudWrites` scope as the in-process client does.
+ *
+ * CAN-9913 PR 7.11be: with `failClosed` (this computer's own windows), a
+ * daemon outage before anything is sent (latched, unreachable, a dropped
+ * read session, a lapsed lease) refuses as retryable `unavailable` with no
+ * operation code, and nothing runs in process. Remote Control and App
+ * Advisor keep the in-process fallback.
+ */
 async function routeCollectionShared<T>(
   name: string,
   params: Record<string, unknown>,
@@ -137,6 +171,8 @@ async function routeCollectionShared<T>(
             : 'electron-main:collection-shared-read',
           authorityId: context.authorityId,
           interfaceKind: 'desktop',
+          // Peer-only grants: the daemon gives them to this proven desktop
+          // peer alone, so another peer sees the op unadvertised.
           grants: [
             write
               ? CORE_CATALOG_COLLECTION_SHARED_WRITE_GRANT
@@ -147,6 +183,8 @@ async function routeCollectionShared<T>(
       );
       if (
         candidate.client.manifest.has('operations', name) &&
+        // CAN-10044 rule C2: a daemon before revision 2 refuses `pluginPins`,
+        // so a pinned write stays in process there (unpinned ones don't).
         (params['pluginPins'] === undefined ||
           (candidate.client.manifest.schemaRevisions?.get(name) ?? 1) >=
             (CORE_CATALOG_COLLECTION_SHARED_SCHEMA_REVISIONS[name] ?? 1))
@@ -160,10 +198,13 @@ async function routeCollectionShared<T>(
     return outage();
   }
   if (!conn) return fallback();
+  // Bind the call to the account main is signed in as: the daemon refuses
+  // before any cloud call when its credential is another account's.
   const expectedCloudAccountId = peekCanopyCloudAccountId();
   if (!expectedCloudAccountId) return fallback();
   await beforeSend?.();
   const { client, signal } = conn;
+  // Each op's own schema checks `bound` and the reply on both ends.
   const daemon = client as unknown as {
     query(op: string, params: unknown, options: object): Promise<unknown>;
     instruction(op: string, params: unknown, options: object): Promise<unknown>;
@@ -172,6 +213,8 @@ async function routeCollectionShared<T>(
     ...params,
     _meta: { expectedCloudAccountId },
   };
+  // A read the daemon never answers counts as a lost session at its
+  // deadline, so it can't hold a list lane for good (CAN-9913 7.11be).
   const deadline = AbortSignal.timeout(READ_DEADLINE_MS);
   try {
     const result = write
@@ -201,6 +244,7 @@ async function routeCollectionShared<T>(
   }
 }
 
+/** The seven hosted share ops, each by its operation name. */
 export const daemonCollectionShared: Readonly<
   Record<
     | 'list'

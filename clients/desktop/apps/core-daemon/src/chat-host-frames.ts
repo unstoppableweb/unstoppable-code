@@ -11,8 +11,11 @@ import {
   type CanopyJsonValue,
 } from '@canopy/protocol/canopy-core';
 
+/** What the daemon's frame sink has done so far; closed counts only. */
 export interface DaemonChatTurnFrameCounts {
+  /** Frames published live on `core.events`. */
   readonly published: number;
+  /** Frames the sink could not publish: no journal, or a non-JSON frame. */
   readonly unpublished: number;
 }
 
@@ -20,6 +23,7 @@ export interface DaemonChatTurnFrameSink extends ChatTurnFrameSink {
   counts(): DaemonChatTurnFrameCounts;
 }
 
+/** The frame's portable members as an event payload; null when not JSON. */
 function framePayload(
   frame: ChatTurnFrame,
   sequence: number,
@@ -43,7 +47,16 @@ function framePayload(
   };
 }
 
+/**
+ * The daemon chat host's turn frame sink (CAN-6995). Each frame goes out live
+ * as `core.chat.turn.frame` on the daemon's one `core.events` journal, in the
+ * order the sink receives them. Durable ingest needs the chat state store,
+ * which the daemon does not compose yet (CAN-9199 S6b-4b), so every frame is
+ * answered `not_ingested` with `chat_state_not_composed` and whether it was
+ * published; no frame is dropped without that answer.
+ */
 export function createDaemonChatTurnFrameSink(options: {
+  /** The daemon's `core.events` journal; without it nothing is published. */
   readonly journal?: EventJournal<CoreEventRecord>;
   readonly now?: () => Date;
 }): DaemonChatTurnFrameSink {
@@ -71,6 +84,7 @@ export function createDaemonChatTurnFrameSink(options: {
   };
   return {
     ingestProviderEventWithResult: (frame) => {
+      // Synchronous up to the append, so frames publish in call order.
       const sent = publish(frame);
       if (sent) published += 1;
       else unpublished += 1;

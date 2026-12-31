@@ -1,3 +1,8 @@
+// Unit tests replace Electron's native cipher. Pair it with a synthetic provider
+// rather than consulting the developer/CI host's D-Bus session. Resolve Electron
+// lazily so each suite's factory and later availability changes remain in force.
+// Provider/policy tests can supply their own mock or unmock this module to test
+// the real bounded metadata adapter. No production module imports this setup.
 jest.mock('../main/lib/linux-secret-service', () => {
   function isAvailabilityProbe(value: unknown): value is () => unknown {
     return typeof value === 'function';

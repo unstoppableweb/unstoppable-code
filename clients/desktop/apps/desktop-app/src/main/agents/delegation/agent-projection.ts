@@ -64,9 +64,8 @@ import { delegationCapabilityDisplayName } from '@canopy/desktop-shared/node/del
 import {
   mcpTransportDigest,
   accountMcpTransportDigest,
+  standaloneMcpTransportDigest,
 } from '@canopy/desktop-shared/node/agent/delegation/agent-mcp-fingerprint';
-import { mcpServerFileRevision } from '@canopy/core-runtime/node/catalog/mcp-transport-digest';
-import { readPinnedTransportDigest } from './mcp-transport-digest-pin';
 
 const MAX_BYTES = 1_000_000;
 const MAX_FILES = 256;
@@ -97,7 +96,9 @@ function parseJson(value: string): Record<string, unknown> {
   try {
     const parsed = record(JSON.parse(value));
     if (parsed) return parsed;
-  } catch {}
+  } catch {
+    // A malformed selected file is unavailable to the child.
+  }
   throw new DelegationAgentCapabilityError('invalid_projection');
 }
 
@@ -269,6 +270,8 @@ export async function readDelegationCapabilityTree(
           pending.push(member);
           continue;
         }
+        // The native reader is text-only. A partial capability would appear
+        // available but fail when its instructions reference an omitted asset.
         if (INERT_BINARY_ART.test(member))
           throw new DelegationAgentCapabilityError('unavailable_asset');
         let content: string;
@@ -367,12 +370,12 @@ function safePluginFiles(
   return files;
 }
 
-interface DelegationCapabilityLayer {
+export interface DelegationCapabilityLayer {
   readonly source: DelegationCapabilitySource;
   readonly selections: ChatTabPluginSelections;
 }
 
-interface DelegationCapabilityItemResult {
+export interface DelegationCapabilityItemResult {
   readonly id: string;
   readonly kind: DelegationCapabilityKind;
   readonly name: string;
@@ -380,11 +383,11 @@ interface DelegationCapabilityItemResult {
   readonly ref: CapabilityItemRef;
 }
 
-interface SkippedDelegationCapabilityItem extends DelegationCapabilityItemResult {
+export interface SkippedDelegationCapabilityItem extends DelegationCapabilityItemResult {
   readonly reason: DelegationAgentCapabilityErrorCode;
 }
 
-interface MaterializedDelegationCapabilities {
+export interface MaterializedDelegationCapabilities {
   readonly files: Readonly<Record<string, string>>;
   readonly toolNames: readonly AgentProjectionToolName[];
   readonly capabilities: AgentCapabilitySnapshot;
@@ -410,9 +413,9 @@ interface SingleProjectionOptions {
     typeof loadAccountMcpRefConnections
   >;
   readonly defaultHttpAuthHandler: () => Promise<McpHttpAuthHandler>;
+  /** Shared across the whole projection: one index read and snapshot. */
   readonly accountIndexEntry: ReturnType<typeof mcpAccountIndexEntriesOnce>;
   readonly usedNames: Map<string, number>;
-  readonly signal: AbortSignal | undefined;
 }
 
 interface AgentPluginProjection {
@@ -479,6 +482,7 @@ async function readCapabilityTree(
   return new Map(cached);
 }
 
+/** Materialize one already-resolved item; callers isolate its failures. */
 async function materializeSingleAgentPluginItem(
   selections: ChatTabPluginSelections,
   openFiles: (
@@ -654,6 +658,9 @@ async function materializeSingleAgentPluginItem(
           target,
           await options.defaultHttpAuthHandler(),
         );
+        // Any handler the parent can use (canopy proxy, provider, account)
+        // is pinned so the child resolves the server exactly as the parent.
+        // The source tells the child whether the user chose it.
         selectedHttpAuthPreferences.set(mcpHttpAuthTargetKey(target), {
           target,
           handler,
@@ -746,12 +753,11 @@ async function materializeSingleAgentPluginItem(
       legacyAccountMcpConnectionId(ref.serverId) !== undefined ||
       isCustomAccountMcpServerKey(ref.serverId);
     let parsed: unknown;
-    let revision: string | undefined;
     if (!accountOnly) {
       try {
-        const text = await readFile(getMcpServerFilePath(ref.serverId), 'utf8');
-        revision = mcpServerFileRevision(text);
-        parsed = JSON.parse(text);
+        parsed = JSON.parse(
+          await readFile(getMcpServerFilePath(ref.serverId), 'utf8'),
+        );
       } catch {
         parsed = undefined;
       }
@@ -801,30 +807,23 @@ async function materializeSingleAgentPluginItem(
           await options.defaultHttpAuthHandler(),
         ),
       );
+      // Pinned like the plugin loop above: every handler is supported.
       selectedHttpAuthPreferences.set(mcpHttpAuthTargetKey(target), {
         target,
         handler,
         source,
       });
     }
-    const pinned = await readPinnedTransportDigest(
-      ref.serverId,
-      ref.configId,
-      options.signal,
-    );
-    if (pinned.kind === 'unchecked')
-      throw new DelegationAgentCapabilityError(pinned.code);
-    if (pinned.kind === 'missing')
-      throw new DelegationAgentCapabilityError('missing_selection');
-    if (pinned.kind !== 'found')
-      throw new DelegationAgentCapabilityError('invalid_projection');
-    if (pinned.revision !== revision)
-      throw new DelegationAgentCapabilityError('service_unavailable');
     mcpSelections.push({
       source: 'standalone',
       serverId: ref.serverId,
       configId: ref.configId,
-      configDigest: pinned.digest,
+      configDigest: standaloneMcpTransportDigest(
+        ref.serverId,
+        ref.configId,
+        server.definition,
+        config,
+      ),
     });
   }
 
@@ -847,6 +846,7 @@ async function materializeSingleAgentPluginItem(
   };
 }
 
+/** Resolve and project independent layers, isolating unusable items. */
 export async function materializeDelegationCapabilities(
   layers: readonly DelegationCapabilityLayer[],
   openFiles: (
@@ -855,12 +855,14 @@ export async function materializeDelegationCapabilities(
   harness: ModelHarness,
   options?: {
     readonly cache?: DelegationCapabilityCache;
+    /**
+     * The workspace the parent chat resolved its plugins for, so a delegate
+     * keeps the organization skills that workspace allows (CAN-6237);
+     * without it none load.
+     */
     readonly workspaceId?: string;
-    readonly signal?: AbortSignal;
   },
 ): Promise<MaterializedDelegationCapabilities> {
-  const signal = options?.signal;
-  const throwIfStopped = (): void => signal?.throwIfAborted();
   if (
     harness !== 'claude' &&
     harness !== 'codex' &&
@@ -907,6 +909,7 @@ export async function materializeDelegationCapabilities(
     accountConnections ??= loadAccountMcpRefConnections();
     return accountConnections;
   };
+  // One device index read per projection, not per item (CAN-10371, rule 4).
   const accountIndexEntry = mcpAccountIndexEntriesOnce();
 
   const commit = (
@@ -963,7 +966,6 @@ export async function materializeDelegationCapabilities(
     name: string,
     source: DelegationCapabilitySource,
   ): void => {
-    throwIfStopped();
     const capabilityError = itemError(error);
     skipped.push({
       ...resultFor(ref, name, source),
@@ -980,7 +982,6 @@ export async function materializeDelegationCapabilities(
   for (const priority of priorities) {
     for (const layer of layers) {
       if (layer.source !== priority) continue;
-      throwIfStopped();
       const selections = normalizePluginSelections(layer.selections);
       const resolverWarnings: string[] = [];
       const refs = await resolveEffectivePluginSelectionRefs(
@@ -995,7 +996,6 @@ export async function materializeDelegationCapabilities(
         });
 
       for (const ref of refs.skillRefs) {
-        throwIfStopped();
         const itemRef: CapabilityItemRef = {
           kind: 'skill',
           sourceId: ref.sourceId,
@@ -1018,7 +1018,6 @@ export async function materializeDelegationCapabilities(
               defaultHttpAuthHandler,
               accountIndexEntry,
               usedNames: localNames,
-              signal,
             },
           );
           commit(projection, layer.source);
@@ -1032,7 +1031,6 @@ export async function materializeDelegationCapabilities(
       }
 
       for (const ref of refs.pluginRefs) {
-        throwIfStopped();
         if (!marketplaceCacheLoaded) {
           marketplaceCache = await loadMarketplacesCacheOnly();
           marketplaceCacheLoaded = true;
@@ -1072,7 +1070,6 @@ export async function materializeDelegationCapabilities(
               defaultHttpAuthHandler,
               accountIndexEntry,
               usedNames: localNames,
-              signal,
             },
           );
           commit(projection, layer.source);
@@ -1086,7 +1083,6 @@ export async function materializeDelegationCapabilities(
       }
 
       for (const ref of refs.mcpServerRefs) {
-        throwIfStopped();
         let itemRef: CapabilityItemRef = {
           kind: 'mcp',
           serverId: ref.serverId,
@@ -1099,6 +1095,11 @@ export async function materializeDelegationCapabilities(
           ref.configId,
         ]);
         if (seen.has(selectedKey)) continue;
+        // Record the raw ref immediately so a second occurrence of this
+        // exact ref (e.g. the same explicit selection repeated in another
+        // layer) is caught by the check above instead of re-running file
+        // reads and account-connection resolution just to reach the
+        // `duplicateKey` de-dupe below.
         seen.add(selectedKey);
         let duplicateKey = selectedKey;
         let parsed: unknown;
@@ -1128,7 +1129,9 @@ export async function materializeDelegationCapabilities(
             );
             if (config && config.name !== server.definition.name)
               itemName = itemName + ' / ' + config.name;
-          } catch {}
+          } catch {
+            // The item projection records invalid persisted configuration.
+          }
         } else if (accountMcpConnectionsAvailable()) {
           const connections = (await loadAccountConnections()) ?? [];
           const connection = accountMcpConnectionForRef(ref, connections);
@@ -1157,7 +1160,6 @@ export async function materializeDelegationCapabilities(
               defaultHttpAuthHandler,
               accountIndexEntry,
               usedNames: new Map(usedNames),
-              signal,
             },
           );
           commit(projection, layer.source);
@@ -1190,16 +1192,14 @@ export async function materializeDelegationCapabilities(
   };
 }
 
+/** Compatibility wrapper preserving the Agent projection's fail-fast API. */
 export async function materializeDelegationAgentPlugins(
   selections: ChatTabPluginSelections | undefined,
   openFiles: (
     directory: string,
   ) => Promise<Pick<NativeDelegationFiles, 'list' | 'read' | 'close'>>,
   harness: ModelHarness = 'claude',
-  options?: {
-    readonly cache?: DelegationCapabilityCache;
-    readonly signal?: AbortSignal;
-  },
+  options?: { readonly cache?: DelegationCapabilityCache },
 ): Promise<{
   files: Readonly<Record<string, string>>;
   toolNames: readonly AgentProjectionToolName[];

@@ -1,3 +1,6 @@
+// `core.voice.*` (CAN-8467): the synthesis model desktop voice features
+// speak with, which voices it installs, and when to download or remove it.
+// It shares the speech model store `core.dictation.*` manages.
 export {
   createCoreVoiceHandlers,
   type CoreVoiceHandlerOptions,
@@ -12,12 +15,12 @@ export {
   resolveVoiceId,
   type VoiceModelManifestEntry,
 } from './manifest';
+// Voice mode's conversation (CAN-8468): the voice agent, its handoffs and
+// the speech rules phone calls share.
 export {
   DEFAULT_VOICE_CONVERSATION_LIMITS,
   VoiceAgentUnavailableError,
   VoiceChatUnavailableError,
-  VoiceMessageHeldError,
-  VoiceMessageUnsureError,
   createCoreVoiceConversationHandlers,
   handoffMessage,
   voiceAgentSystemPrompt,
@@ -28,16 +31,9 @@ export {
   type VoiceChatContext,
   type VoiceContextMessage,
   type VoiceConversationLimits,
-  type VoiceHandoffSendState,
   type VoiceHandoffTurnState,
   type VoiceModelRequest,
   type VoiceTimingEvent,
   type VoiceTurnRecord,
 } from './conversation';
 export { PhraseChunker, classifyConfirmation, speakable } from './speech';
-export { toolFileDetail } from './tool-file-detail';
-export {
-  isVisibleReadMessage,
-  projectVisibleMessageText,
-  visibleMessageRawText,
-} from './visible-message';

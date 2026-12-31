@@ -1,4 +1,3 @@
-import type { GitCheckoutDirectories } from '@canopy/core-runtime/node/git/git-common-dir-key';
 import { spawn } from 'node:child_process';
 import { constants } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
@@ -12,7 +11,6 @@ import {
   isSafeWorkerGitRemoteUrl,
   parseGitBranchName,
   requestsGitCredentialSignIn,
-  SESSION_LARGE_PATCH_MAX_BYTES,
   WORKER_GIT_CHECKOUT_MAX_PATHS,
   WORKER_GIT_PATCH_MAX_CHARS,
   type GitChildEnvironment,
@@ -27,7 +25,6 @@ import {
   isHostAbsolute,
   nonInteractiveEnvironment,
   validateEnvironment,
-  withoutAskpass,
   windowsChildEnvironment,
   windowsEnvironmentValue,
   type GitReadEnvironment,
@@ -40,28 +37,33 @@ import {
   type SupervisionOperations,
 } from '../supervision/shared';
 
+/** How one write-host command runs. */
 export interface GitWritePlan {
   readonly file: string;
   readonly args: readonly string[];
   readonly env: GitReadEnvironment;
+  /** Only the single-branch fetch / ls-remote probe is bounded; effects never are. */
   readonly timeoutMs: number | undefined;
+  /** Optional UTF-8 stdin payload (used only by `apply-patch`). */
   readonly stdin?: string;
-  readonly stopGracefully?: true;
 }
 
-export const FETCH_TIMEOUT_MS = 10_000;
-const LARGE_PATCH_CHECK_TIMEOUT_MS = 30_000;
-const LARGE_PATCH_APPLY_TIMEOUT_MS = 60_000;
-const GRACEFUL_STOP_MS = 5_000;
-const THREE_WAY_ARGS = ['--3way', '--whitespace=nowarn'] as const;
+// desktop git.ts SHARED_CONTAINER_GIT_REMOTE_TIMEOUT_MS and runGit's maxBuffer.
+const FETCH_TIMEOUT_MS = 10_000;
 const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
+// Only the tail is classified; Git's verdict lines come last.
 const MAX_STDERR_TAIL = 16 * 1024;
 const MAX_COMMIT_STDOUT_TAIL = 16 * 1024;
+// Bounded excerpt carried only for failed local `commit-message` commands
+// (which run with no vault lease or remote contact) so pre-commit failure
+// hooks and user-facing errors retain hook diagnostics while staying well
+// inside CanopyJsonValueSchema's 32 KiB serialized details limit.
 const MAX_COMMIT_FAILURE_OUTPUT_CHARS = 12 * 1024;
 const MIN_COMMIT_STDOUT_BUDGET_CHARS = 4 * 1024;
 const MAX_COMMIT_FAILURE_OUTPUT_JSON_LENGTH = 24 * 1024;
 const COMMIT_OUTPUT_TRUNCATED_PREFIX = '[output truncated]\n';
 
+/** Spawn errnos a failure may name; any other reads as `other` (CAN-7113). */
 const SPAWN_ERRNOS: ReadonlySet<string> = new Set([
   'ENOENT',
   'EACCES',
@@ -87,6 +89,15 @@ function spawnFailure(error: unknown): GitRepositoryWriteError {
   });
 }
 
+/**
+ * Why Git exited non-zero, from its own output. `remote:` lines are the
+ * remote's or a hook's free text, so only Git's own lines are read.
+ *
+ * Patterns match English Git output: the daemon does not force `LC_ALL=C` so
+ * user hooks preserve their locale/UTF-8 environment, so localized Git builds
+ * fall through to `other` (while `details.commitOutput` still carries the raw
+ * localized diagnostic text on failed commits).
+ */
 export function classifyGitWriteFailure(
   stderr: string,
   stdout: string,
@@ -112,6 +123,13 @@ export function classifyGitWriteFailure(
       ))
   )
     return 'hookRejected';
+  // Unambiguous Git SSH signing lines classify directly; generic SSH errors
+  // (`error: Load key`, `agent refused operation`) that a plain pre-commit
+  // hook could also emit require Git's own commit-signing error/fatal line
+  // (`fatal: failed to write commit object` or an `error:` line naming
+  // `ssh-keygen` / `-Y sign`). A hook printing both an `error:` line naming
+  // `ssh-keygen`/`-Y sign` and `error: Load key` still classifies as
+  // `gpgFailed`, while `commitOutput` retains the raw diagnostic text.
   if (
     isCommit &&
     (/error:\s*(?:couldn't load public key|cannot run ssh-keygen)|couldn't sign message/i.test(
@@ -148,6 +166,7 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }
 
+/** Strips NUL bytes and replaces any lone UTF-16 surrogate with U+FFFD. */
 function sanitizeCommitText(text: string): string {
   const withoutNull = text.replace(/\0/g, '');
   let out = '';
@@ -172,6 +191,10 @@ function sanitizeCommitText(text: string): string {
   return out;
 }
 
+/**
+ * Slices the tail of `text` to at most `maxChars` UTF-16 code units without
+ * splitting a surrogate pair, prefixing a truncation marker when shortened.
+ */
 function sliceSafeTail(
   text: string,
   maxChars: number,
@@ -190,6 +213,12 @@ function sliceSafeTail(
   return COMMIT_OUTPUT_TRUNCATED_PREFIX + text.slice(start);
 }
 
+/**
+ * Builds a bounded, well-formed diagnostic excerpt for a failed local
+ * `commit-message` command. Keeps the tail (where lint/hook errors and exit
+ * lines appear) and ensures JSON serialization stays within the protocol
+ * details limit even when ANSI escapes or control characters expand.
+ */
 function boundedCommitFailureOutput(
   stderr: string,
   stdout: string,
@@ -201,6 +230,10 @@ function boundedCommitFailureOutput(
     : stdout;
   const cleanedStdout = sanitizeCommitText(rawStdout).trim();
   const cleanedStderr = sanitizeCommitText(stderr).trim();
+  // Put stdout before stderr so Git's final error verdicts come last. When
+  // both streams are non-empty and exceed the total budget, reserve up to
+  // MIN_COMMIT_STDOUT_BUDGET_CHARS for stdout (so lint-staged/eslint stdout
+  // diagnostics aren't discarded by verbose stderr) and give stderr the rest.
   let combined: string;
   let streamTrimmed = false;
   if (cleanedStdout.length > 0 && cleanedStderr.length > 0) {
@@ -244,6 +277,8 @@ function boundedCommitFailureOutput(
   if (JSON.stringify(excerpt).length <= MAX_COMMIT_FAILURE_OUTPUT_JSON_LENGTH) {
     return excerpt;
   }
+  // Shrink the tail via binary search when heavy JSON escaping pushes the
+  // serialized length over the bound.
   let lo = COMMIT_OUTPUT_TRUNCATED_PREFIX.length;
   let hi = excerpt.length;
   while (lo < hi) {
@@ -261,18 +296,41 @@ function boundedCommitFailureOutput(
   return excerpt.length > 0 ? excerpt : undefined;
 }
 
+/**
+ * The hosts the write host serves (CAN-9905, superseding D10's POSIX-only
+ * rule). On Windows it runs the argv Windows main runs in process today, as
+ * the same user, with the same hooks, fsmonitor and credential helpers; the
+ * differences are only the ones a Windows child needs: host paths, the null
+ * device, case-insensitive environment keys and the child's SystemRoot.
+ */
 const SUPPORTED: ReadonlySet<PlatformOperatingSystem> = new Set([
   'darwin',
   'linux',
   'win32',
 ]);
 
+/**
+ * The `core.hooksPath` that runs no hook: Node's `os.devNull` for each host,
+ * as main's in-process Git passes it (`\\.\nul` on Windows, where
+ * `/dev/null/<hook>` would name a folder on the current drive).
+ */
 function nullHooksPath(os: PlatformOperatingSystem): string {
   return `core.hooksPath=${os === 'win32' ? '\\\\.\\nul' : '/dev/null'}`;
 }
 
+/**
+ * How long Git's pipes may stay open after it exits on Windows before the
+ * write settles anyway: a helper Git started (an fsmonitor daemon, a
+ * credential manager) can inherit them and outlive the command.
+ */
 const WINDOWS_PIPE_DRAIN_MS = 2_000;
 
+/**
+ * The environment a child gets. On Windows keys are case-insensitive: one
+ * value per key, the all-capitals spelling first, so the switches this host
+ * sets (`GIT_TERMINAL_PROMPT`, `GCM_INTERACTIVE`, `LANGUAGE`, `GH_TOKEN`)
+ * win over any other spelling; PATH and SystemRoot are required.
+ */
 function childEnvironmentFor(
   os: PlatformOperatingSystem,
   environment: GitReadEnvironment,
@@ -288,6 +346,7 @@ function childEnvironmentFor(
 const invalid = (): GitRepositoryWriteError =>
   new GitRepositoryWriteError('invalid_request');
 
+/** A ref name or start point: never empty, an option, or NUL-bearing. */
 function refValue(value: unknown): string {
   if (
     typeof value !== 'string' ||
@@ -299,6 +358,7 @@ function refValue(value: unknown): string {
   return value;
 }
 
+/** A full lowercase SHA-1 or SHA-256 object ID; never a revision expression. */
 function objectId(value: unknown): string {
   if (
     typeof value !== 'string' ||
@@ -308,12 +368,19 @@ function objectId(value: unknown): string {
   return value;
 }
 
+/** Validated full SHA-1 or SHA-256 object ID typed as a safe Git ref argument. */
 function objectIdRef(value: unknown): GitRefName {
   const validated = parseGitBranchName(objectId(value));
   if (validated === null) throw invalid();
   return validated;
 }
 
+/**
+ * Validated repository-relative path list (1..512 items, no traversal or
+ * `.git`). On Windows a path with `:` is refused too: a drive-relative
+ * `C:name` is relative to that drive's current folder, not to the checkout,
+ * and `name:stream` names an NTFS alternate data stream.
+ */
 function relativePaths(
   os: PlatformOperatingSystem,
   value: unknown,
@@ -337,6 +404,7 @@ function relativePaths(
   return out;
 }
 
+/** Validated turn-diff workspaceId / storageKey path segment. */
 function turnRefSegment(value: unknown): string {
   if (
     typeof value !== 'string' ||
@@ -354,6 +422,7 @@ function turnRefSegment(value: unknown): string {
   return value;
 }
 
+/** Validated turn-diff ref suffix (`<sha>` for trees or `<start>-<end>` for pairs). */
 function turnRefSuffixValue(
   namespace: 'trees' | 'pairs',
   value: unknown,
@@ -367,6 +436,7 @@ function turnRefSuffixValue(
   return value;
 }
 
+/** Validated non-HEAD Git revision (branch name, ref, or object ID) as GitRefName. */
 function nonHeadRef(value: unknown): GitRefName {
   if (typeof value !== 'string') throw invalid();
   const parsed = parseGitBranchName(value);
@@ -382,6 +452,15 @@ function optionalDisableHooksArgs(
   return value === true ? ['-c', nullHooksPath(os)] : [];
 }
 
+/**
+ * CAN-9905: the environment of an unbounded Windows write whose request asked
+ * for a sign-in. The request's `GCM_INTERACTIVE` is only that request: every
+ * spelling is dropped, as main's in-process Git sets none for these writes, so
+ * Git Credential Manager may show its own sign-in window unless the user's
+ * `credential.interactive` setting turns it off. Git's terminal prompt stays
+ * off, and no token enters the environment (a push's comes only from the
+ * vault lease).
+ */
 function credentialSignInEnvironment(
   environment: GitReadEnvironment,
 ): GitReadEnvironment {
@@ -391,6 +470,16 @@ function credentialSignInEnvironment(
   return Object.freeze({ ...kept, GIT_TERMINAL_PROMPT: '0' });
 }
 
+/**
+ * The argv a {@link GitRepositoryWrite} runs, validated before any selection:
+ * desktop's arguments, with Git's non-interactive switches added to the
+ * supplied environment, as the read host adds them (D8). Every kind runs on
+ * macOS, Linux and Windows (`unsupported_command` elsewhere); a Windows
+ * environment is deduplicated by key case and must name PATH and SystemRoot.
+ * `signIn` (CAN-9905) lets Git Credential Manager prompt instead, only on
+ * Windows and only for a command with no timeout: a bounded fetch or
+ * `ls-remote` stays non-interactive, as main's does.
+ */
 export function gitWriteCommandFor(
   os: PlatformOperatingSystem,
   write: unknown,
@@ -402,9 +491,6 @@ export function gitWriteCommandFor(
   let args: readonly string[];
   let timeoutMs: number | undefined;
   let stdin: string | undefined;
-  let locale: Readonly<Record<string, string>> | undefined;
-  let askpassOff = false;
-  let stopGracefully = false;
   switch (kind) {
     case 'head-sha':
       args = ['rev-parse', '--verify', 'HEAD'];
@@ -435,6 +521,8 @@ export function gitWriteCommandFor(
       const key = field('key');
       if (typeof key !== 'string' || !key.trim() || key.includes('\0'))
         throw invalid();
+      // The checked commit itself, so a branch that moves after the
+      // worker's check can't push a commit nobody checked (CAN-6869).
       args = [
         'push',
         'origin',
@@ -498,19 +586,14 @@ export function gitWriteCommandFor(
       timeoutMs = FETCH_TIMEOUT_MS;
       break;
     }
-    case 'fetch-origin-bounded': {
-      const askpass = field('askpass');
-      if (askpass !== undefined && askpass !== 'off') throw invalid();
-      askpassOff = askpass === 'off';
-      args = [
-        ...(askpassOff ? ['-c', 'core.askPass='] : []),
-        'fetch',
-        ...(field('prune') === true ? ['--prune'] : []),
-        'origin',
-      ];
+    // CAN-10303: main's repair fetch, bounded as the branch fetch is.
+    case 'fetch-origin-bounded':
+      args =
+        field('prune') === true
+          ? ['fetch', '--prune', 'origin']
+          : ['fetch', 'origin'];
       timeoutMs = FETCH_TIMEOUT_MS;
       break;
-    }
     case 'check-branch-name':
       args = ['check-ref-format', '--branch', refValue(field('name'))];
       break;
@@ -560,27 +643,6 @@ export function gitWriteCommandFor(
     case 'force-delete-branch':
       args = ['branch', '-D', refValue(field('branch'))];
       break;
-    case 'force-delete-branch-reporting': {
-      const hashLength = field('hashLength');
-      if (hashLength !== 40 && hashLength !== 64) throw invalid();
-      args = [
-        '-c',
-        `core.abbrev=${hashLength}`,
-        'branch',
-        '-D',
-        refValue(field('branch')),
-      ];
-      locale = { LC_ALL: 'C', LANGUAGE: 'C' };
-      break;
-    }
-    case 'create-branch-at':
-      args = [
-        'branch',
-        '--no-track',
-        refValue(field('branch')),
-        objectId(field('commit')),
-      ];
-      break;
     case 'delete-branch-ref':
       args = [
         'update-ref',
@@ -589,6 +651,7 @@ export function gitWriteCommandFor(
         objectId(field('tip')),
       ];
       break;
+    // CAN-5517: fetch and pull, unbounded like every effect (Q11).
     case 'fetch-origin': {
       const prune = field('prune');
       if (typeof prune !== 'boolean') throw invalid();
@@ -625,6 +688,7 @@ export function gitWriteCommandFor(
         typeof create !== 'boolean'
       )
         throw invalid();
+      // CAN-9221: worktree create's revision 2 modes.
       const track = field('track');
       const noGuessRemote = field('noGuessRemote');
       if (
@@ -657,18 +721,13 @@ export function gitWriteCommandFor(
         path.includes('\0')
       )
         throw invalid();
-      args = [
-        'worktree',
-        'remove',
-        ...(field('force') === false ? [] : ['--force']),
-        '--',
-        path,
-      ];
+      args = ['worktree', 'remove', '--force', '--', path];
       break;
     }
     case 'worktree-prune':
       args = ['worktree', 'prune'];
       break;
+    // CAN-9912: a repository shadow's detached checkout of origin's default.
     case 'shadow-worktree-add': {
       const path = field('path');
       if (
@@ -811,68 +870,9 @@ export function gitWriteCommandFor(
       const turnNamespace =
         namespace === 'trees' ? 'turn-diff-trees' : 'turn-diff-pairs';
       args = [
-        ...optionalDisableHooksArgs(os, true),
         'update-ref',
         `refs/app/${turnNamespace}/${workspaceId}/${storageKey}/${suffix}`,
         objectIdRef(field('treeSha')),
-      ];
-      break;
-    }
-    case 'session-diff':
-      args = [
-        'diff',
-        '--no-ext-diff',
-        '--no-textconv',
-        '--binary',
-        'HEAD',
-        '--',
-      ];
-      break;
-    case 'session-untracked':
-      args = ['ls-files', '--others', '--exclude-standard', '-z'];
-      break;
-    case 'session-index-modes':
-      args = [
-        '--literal-pathspecs',
-        'ls-files',
-        '-s',
-        '-z',
-        '--',
-        ...relativePaths(os, field('paths')),
-      ];
-      break;
-    case 'session-ahead':
-      args = ['rev-list', '--count', '@{upstream}..HEAD'];
-      break;
-    case 'session-state':
-      args = [
-        '--no-optional-locks',
-        'status',
-        '--porcelain=v2',
-        '--branch',
-        '--no-ahead-behind',
-        '--untracked-files=normal',
-        '--ignored',
-        '--ignore-submodules=none',
-        '--no-renames',
-      ];
-      break;
-    case 'session-refs':
-      args = ['for-each-ref', '--contains=HEAD', '--count=2'];
-      break;
-    case 'session-new-file': {
-      const path = field('path');
-      if (typeof path !== 'string' || !isSafeWorkerGitRelativePath(path))
-        throw invalid();
-      args = [
-        'diff',
-        '--no-index',
-        '--no-ext-diff',
-        '--no-textconv',
-        '--binary',
-        '--',
-        '/dev/null',
-        path,
       ];
       break;
     }
@@ -885,7 +885,7 @@ export function gitWriteCommandFor(
         patch.length === 0 ||
         patch.length > WORKER_GIT_PATCH_MAX_CHARS ||
         patch.includes('\0') ||
-        (mode !== 'index' && mode !== 'three-way' && mode !== 'reverse') ||
+        (mode !== 'index' && mode !== 'three-way') ||
         (unidiffZero !== undefined && typeof unidiffZero !== 'boolean')
       )
         throw invalid();
@@ -897,33 +897,7 @@ export function gitWriteCommandFor(
               '--index',
               ...(unidiffZero === true ? ['--unidiff-zero'] : []),
             ]
-          : [
-              'apply',
-              ...(mode === 'reverse'
-                ? ['--reverse', '--index', '--whitespace=nowarn']
-                : THREE_WAY_ARGS),
-            ];
-      break;
-    }
-    case 'session-large-patch': {
-      const patch = field('patch');
-      const step = field('step');
-      if (
-        typeof patch !== 'string' ||
-        patch.length === 0 ||
-        patch.length > SESSION_LARGE_PATCH_MAX_BYTES ||
-        Buffer.byteLength(patch) > SESSION_LARGE_PATCH_MAX_BYTES ||
-        patch.includes('\0') ||
-        (step !== 'check' && step !== 'apply')
-      )
-        throw invalid();
-      stdin = patch;
-      const checkOnly = step === 'check';
-      args = ['apply', ...(checkOnly ? ['--check'] : []), ...THREE_WAY_ARGS];
-      timeoutMs = checkOnly
-        ? LARGE_PATCH_CHECK_TIMEOUT_MS
-        : LARGE_PATCH_APPLY_TIMEOUT_MS;
-      stopGracefully = !checkOnly;
+          : ['apply', '--3way', '--whitespace=nowarn'];
       break;
     }
     case 'unmerged-files':
@@ -990,23 +964,11 @@ export function gitWriteCommandFor(
   }
   if (!SUPPORTED.has(os))
     throw new GitRepositoryWriteError('unsupported_command');
-  const base = askpassOff
-    ? withoutAskpass(environment)
-    : signIn && os === 'win32' && timeoutMs === undefined
-      ? credentialSignInEnvironment(environment)
-      : nonInteractiveEnvironment(environment);
   const env = childEnvironmentFor(
     os,
-    locale === undefined
-      ? base
-      : {
-          ...Object.fromEntries(
-            Object.entries(base).filter(
-              ([key]) => !/^(?:LC_ALL|LANGUAGE)$/i.test(key),
-            ),
-          ),
-          ...locale,
-        },
+    signIn && os === 'win32' && timeoutMs === undefined
+      ? credentialSignInEnvironment(environment)
+      : nonInteractiveEnvironment(environment),
   );
   return (executable) => {
     if (typeof executable !== 'string' || !isHostAbsolute(os, executable))
@@ -1017,33 +979,53 @@ export function gitWriteCommandFor(
       env,
       timeoutMs,
       ...(stdin !== undefined ? { stdin } : {}),
-      ...(stopGracefully ? { stopGracefully: true as const } : {}),
     });
   };
 }
 
 export interface GitWriteHostOptions {
   readonly os: PlatformOperatingSystem;
+  /** Daemon-owned credential authority; no token is supplied by the peer. */
   readonly githubLeases?: GitHubCredentialLeasePort;
+  /**
+   * Daemon's own startup env after claim-marker removal. A request's own
+   * forwarded environment replaces it for that command only (CAN-5496).
+   */
   readonly environment: Readonly<Record<string, string | undefined>>;
+  /**
+   * The absolute Git a command runs: the read host's selection, so a daemon
+   * selects Git once. Aborted only when this host stops.
+   */
   readonly selectExecutable: (signal: AbortSignal) => Promise<string>;
 }
 
+/** Private seams, reachable only by relative import (tests). */
 export interface GitWriteHostSeams {
   readonly operations?: Partial<SupervisionOperations>;
   readonly fetchTimeoutMs?: number;
+  /** Starts a command's child (tests drive a fake one). */
   readonly spawn?: typeof spawn;
+  /** Windows: how long Git's pipes may outlive its exit. */
   readonly pipeDrainMs?: number;
 }
 
 export interface GitWriteHost {
+  /** The `worker.git` branch writes. Commands take no signal (Q11). */
   readonly port: GitRepositoryWritePort;
+  /**
+   * Refuses new commands and waits for started ones to end, killing none;
+   * `cleanup_unconfirmed` if `signal` aborts first.
+   */
   stop(
     this: void,
     signal: AbortSignal,
   ): Promise<{ readonly state: 'stopped' | 'cleanup_unconfirmed' }>;
 }
 
+/**
+ * The startup snapshot, or a request's forwarded environment, copied without
+ * undefined values; `null` when a child cannot hold it.
+ */
 function environmentOf(source: unknown): GitReadEnvironment | null {
   try {
     if (typeof source !== 'object' || source === null) return null;
@@ -1064,6 +1046,11 @@ function credentialRefusal(): CanopyOperationError {
   });
 }
 
+/**
+ * CAN-4731: a locked vault is the one lease refusal the user can repair, so
+ * it is typed. It still refuses: the user's own credential helper could push
+ * as a different GitHub identity.
+ */
 function lockedVaultRefusal(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
@@ -1112,26 +1099,13 @@ function hasForwardedCredential(environment: GitChildEnvironment): boolean {
   return false;
 }
 
+/**
+ * The daemon's Git write host for the `worker.git` branch writes: fixed
+ * commands over the supplied environment, run to completion. A caller's abort
+ * never reaches a child; only the bounded fetch is killed, at its timeout.
+ */
 export function createGitWriteHost(options: GitWriteHostOptions): GitWriteHost {
   return createGitWriteHostWith(options, {});
-}
-
-function withGitDirectories(
-  environment: GitReadEnvironment,
-  { workTree, gitDir, commonDir }: GitCheckoutDirectories,
-): GitReadEnvironment {
-  const kept = Object.entries(environment).filter(
-    ([name]) =>
-      !/^GIT_(DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)$/i.test(
-        name,
-      ),
-  );
-  return Object.freeze({
-    ...Object.fromEntries(kept),
-    GIT_DIR: gitDir,
-    GIT_COMMON_DIR: commonDir,
-    GIT_WORK_TREE: workTree,
-  });
 }
 
 export function createGitWriteHostWith(
@@ -1174,6 +1148,7 @@ export function createGitWriteHostWith(
         child = (seams.spawn ?? spawn)(plan.file, [...plan.args], {
           ...childOptions,
           cwd,
+          // Git's messages are classified below, so they stay English.
           env: childEnvironmentFor(os, { ...plan.env, LANGUAGE: 'C' }),
           stdio: [plan.stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         });
@@ -1189,12 +1164,14 @@ export function createGitWriteHostWith(
       const decoder = new StringDecoder('utf8');
       const chunks: string[] = [];
       let bytes = 0;
+      // Output past the limit is dropped, never a reason to stop an effect.
       child.stdout?.on('data', (chunk: Buffer) => {
         if (bytes > MAX_STDOUT_BYTES) return;
         bytes += chunk.byteLength;
         if (bytes <= MAX_STDOUT_BYTES) chunks.push(decoder.write(chunk));
       });
       child.stdout?.on('error', () => undefined);
+      // Kept only to classify a failure here; it never leaves this host.
       const stderrDecoder = new StringDecoder('utf8');
       let stderrTail = '';
       let stderrTruncated = false;
@@ -1209,7 +1186,6 @@ export function createGitWriteHostWith(
       });
       child.stderr?.on('error', () => undefined);
       let timedOut = false;
-      let forceStop: ReturnType<typeof setTimeout> | undefined;
       const timeoutMs =
         plan.timeoutMs === undefined
           ? undefined
@@ -1221,27 +1197,24 @@ export function createGitWriteHostWith(
               const pid = child.pid;
               if (pid === undefined || child.exitCode !== null) return;
               timedOut = true;
+              // taskkill's SystemRoot is the child's, as the read host's is.
               const systemRoot = windowsEnvironmentValue(
                 plan.env,
                 'SystemRoot',
               );
-              const stopTree = (mode: 'graceful' | 'force'): void =>
-                void killProcessTree(
-                  os,
-                  { pid, mode },
-                  os === 'win32' && systemRoot !== undefined
-                    ? { ...operations, systemRoot: (): string => systemRoot }
-                    : operations,
-                ).catch(() => undefined);
-              if (!plan.stopGracefully) {
-                stopTree('force');
-                return;
-              }
-              stopTree('graceful');
-              forceStop = setTimeout(() => stopTree('force'), GRACEFUL_STOP_MS);
+              void killProcessTree(
+                os,
+                { pid, mode: 'force' },
+                os === 'win32' && systemRoot !== undefined
+                  ? { ...operations, systemRoot: (): string => systemRoot }
+                  : operations,
+              )
+                // The close event still settles the request.
+                .catch(() => undefined);
             }, timeoutMs);
       let drain: ReturnType<typeof setTimeout> | undefined;
       let settled = false;
+      /** Settles the request once, from its first close, drain or error. */
       const settle = (
         outcome:
           | { readonly error: GitRepositoryWriteError }
@@ -1250,7 +1223,6 @@ export function createGitWriteHostWith(
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
-        if (forceStop) clearTimeout(forceStop);
         if (drain) clearTimeout(drain);
         end();
         if ('error' in outcome) {
@@ -1295,6 +1267,8 @@ export function createGitWriteHostWith(
           exitCode: code,
           stdout,
           failure,
+          // Keep the ordinary Git failure vocabulary stable. Shadow health
+          // can explain an unreachable origin without copying stderr or URLs.
           ...(kind === 'fetch-origin' &&
             /^(?:fatal:|ssh:).*?(?:does not appear to be a git repository|repository .* not found|could not resolve (?:host|hostname)|failed to connect|connection refused|network is unreachable|could not read from remote repository)/im.test(
               stderr,
@@ -1302,6 +1276,12 @@ export function createGitWriteHostWith(
           ...(commitOutput !== undefined && { commitOutput }),
         });
       };
+      // Windows: a helper Git started (an fsmonitor daemon, a credential
+      // manager) can inherit Git's pipes and outlive it, so 'close' may never
+      // come. After a drain the exit decides the result, with the output read
+      // so far: Git itself has exited and its own output is expected to be
+      // read well within the drain, so only a helper's writes are lost.
+      // Then the pipes are let go.
       if (os === 'win32')
         child.once('exit', (code, signal) => {
           drain = setTimeout(() => {
@@ -1323,28 +1303,24 @@ export function createGitWriteHostWith(
     cwd: string,
     forwarded?: GitChildEnvironment,
     signal?: AbortSignal,
-    directories?: GitCheckoutDirectories,
   ): Promise<GitRepositoryWriteOutput> {
     if (stopping.signal.aborted) throw new GitRepositoryWriteError('stopped');
     if (signal?.aborted) throw new GitRepositoryWriteError('cancelled');
+    // Validated per request and used for this command only; selection keeps
+    // the snapshot (CAN-5496 D2).
     const commandEnvironment =
       forwarded === undefined ? environment : environmentOf(forwarded);
     if (
       commandEnvironment === null ||
       typeof cwd !== 'string' ||
-      !isHostAbsolute(os, cwd) ||
-      (directories !== undefined &&
-        (directories.workTree !== cwd ||
-          !isHostAbsolute(os, directories.gitDir) ||
-          !isHostAbsolute(os, directories.commonDir)))
+      !isHostAbsolute(os, cwd)
     )
       throw invalid();
+    // CAN-9905: only a forwarded request environment can ask for a sign-in.
     const plan = gitWriteCommandFor(
       os,
       write,
-      directories
-        ? withGitDirectories(commandEnvironment, directories)
-        : commandEnvironment,
+      commandEnvironment,
       forwarded !== undefined && requestsGitCredentialSignIn(forwarded),
     );
     const end = begin();
@@ -1358,9 +1334,12 @@ export function createGitWriteHostWith(
         );
       }
       if (stopping.signal.aborted) throw new GitRepositoryWriteError('stopped');
+      // CAN-9912: selection can wait (it may read preferences). A request
+      // cancelled meanwhile launches nothing; execute spawns synchronously.
       if (signal?.aborted) throw new GitRepositoryWriteError('cancelled');
       if (write.kind !== 'push-head')
         return await execute(plan(executable), cwd, write.kind);
+      // K10: the recipient gets credentials only from the daemon authority.
       if (forwarded !== undefined && hasForwardedCredential(forwarded))
         throw credentialRefusal();
       const request = {
@@ -1371,7 +1350,13 @@ export function createGitWriteHostWith(
         ...request,
         expiresAt: performance.now() + 30_000,
       });
+      // CAN-4731: with no GitHub credential in the vault, push as main's
+      // in-process push does, with the request's token-free environment, so
+      // an SSH remote uses its agent and an HTTPS remote the user's own
+      // credential helper. Forwarded credential authority is refused above,
+      // and every other refusal (blocked, stale, failed) stays a refusal.
       if (minted?.kind === 'refused' && minted.reason === 'absent') {
+        // The mint may have waited past stop(), as a minted lease's delivery does.
         if (stopping.signal.aborted)
           throw new GitRepositoryWriteError('stopped');
         return await execute(plan(executable), cwd);
@@ -1384,6 +1369,7 @@ export function createGitWriteHostWith(
           if (stopping.signal.aborted)
             return Promise.reject(new GitRepositoryWriteError('stopped'));
           const selected = plan(executable);
+          // execute spawns synchronously, while serialized lease admission holds.
           return execute(
             {
               ...selected,

@@ -8,6 +8,9 @@ const packageConfig = JSON.parse(
   ),
 );
 
+// `family` is required on catalog version 2 and the client rejects the whole
+// response if any model omits it, so derive it from the gateway prefix rather
+// than hard-coding a value per model.
 const FAMILY_BY_GATEWAY_PREFIX = {
   anthropic: 'anthropic',
   openai: 'openai',
@@ -55,6 +58,10 @@ function gatewayCatalogModels(section, recommendedHarness) {
   });
 }
 
+// Mirror every package-owned gateway ID so normal E2E startup exercises the
+// live catalog merge instead of silently making native models non-routable.
+// Reading package.json keeps this fixture aligned when the model list changes.
+// It serves the wire version a current server returns to this build.
 export const AI_GATEWAY_MODEL_CATALOG = Object.freeze({
   version: AI_GATEWAY_MODEL_CATALOG_VERSION,
   models: Object.freeze([
@@ -62,3 +69,36 @@ export const AI_GATEWAY_MODEL_CATALOG = Object.freeze({
     ...gatewayCatalogModels(packageConfig.codex, 'codex'),
   ]),
 });
+
+/**
+ * Returns a fresh catalog based on the mock's default. Each `add` entry
+ * replaces the default entry with the same `gatewayId` in place, or is
+ * appended when no default entry has it. `withoutGatewayIds` removes every
+ * entry with one of those ids. The default catalog is never mutated.
+ */
+export function buildGatewayCatalog({ add = [], withoutGatewayIds = [] } = {}) {
+  const removed = new Set(withoutGatewayIds);
+  const additions = new Map(add.map((entry) => [entry.gatewayId, entry]));
+  const models = [];
+  for (const entry of AI_GATEWAY_MODEL_CATALOG.models) {
+    if (removed.has(entry.gatewayId)) continue;
+    const replacement = additions.get(entry.gatewayId);
+    if (replacement) {
+      models.push(cloneEntry(replacement));
+      additions.delete(entry.gatewayId);
+    } else {
+      models.push(cloneEntry(entry));
+    }
+  }
+  for (const entry of additions.values()) {
+    models.push(cloneEntry(entry));
+  }
+  return { version: AI_GATEWAY_MODEL_CATALOG.version, models };
+}
+
+function cloneEntry(entry) {
+  return {
+    ...entry,
+    supportedThinkingLevels: [...(entry.supportedThinkingLevels ?? [])],
+  };
+}

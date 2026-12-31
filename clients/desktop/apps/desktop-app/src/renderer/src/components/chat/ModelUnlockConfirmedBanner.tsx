@@ -20,14 +20,25 @@ import {
 import { readBillingOwnerKey } from '@/lib/openBillingPage';
 import type { ChatBannerTarget } from '@/stores/aiCreditsBannerStore';
 
+// The unlock purchase is complete; nothing is left to buy here.
 const UNLOCK_OWNER: CreditsNoticeOwner = { kind: 'unknown' };
 const UNLOCK_PURCHASE: CreditsNoticePurchase = { kind: 'elsewhere' };
 
 interface ModelUnlockConfirmedBannerProps {
   target: ChatBannerTarget | null;
+  /** The chat's committed model, read live so the sentence tracks it. */
   model: string | undefined;
 }
 
+/**
+ * The composer's confirmation of a confirmed advanced-model unlock
+ * (CAN-5027), in the chat the purchase started in.
+ *
+ * Shows only once this chat's billing owner is the one checkout was opened
+ * for; the balance is read only for a personal owner, because the purchase
+ * funded the personal wallet. Wait until the owner can be established before
+ * showing any account-scoped confirmation.
+ */
 export function ModelUnlockConfirmedBanner({
   target,
   model,
@@ -40,6 +51,8 @@ export function ModelUnlockConfirmedBanner({
   );
   const requestId = confirmation?.requestId;
 
+  // The owner read is keyed by request and scope, so an answer about another
+  // chat or an earlier confirmation is never used.
   const ownerReadKey =
     requestId !== undefined && scope !== undefined
       ? `${requestId}|${scopeKey}`
@@ -77,6 +90,8 @@ export function ModelUnlockConfirmedBanner({
       : null,
   );
 
+  // The amount added, when the balance read before checkout opened was the
+  // same wallet (CAN-5160); the title then names it like every purchase path.
   const addedCredits = useModelUnlockConfirmationStore((state) =>
     readsBalance
       ? selectModelUnlockConfirmationAdded(state, requestId, scopeKey)
@@ -87,6 +102,8 @@ export function ModelUnlockConfirmedBanner({
     if (requestId !== undefined) dismissModelUnlockConfirmation(requestId);
   }, [requestId]);
 
+  // Wait for the owner, and stay silent for a chat that now belongs to a
+  // different owner than the one that paid.
   if (confirmation === null || owner !== confirmation.owner) {
     return null;
   }

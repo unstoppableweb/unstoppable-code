@@ -73,6 +73,11 @@ import {
 } from './workflows-controls';
 import { Surface } from '@canopy/ui-shared/components';
 
+/** Rows drawn before the footer's Load more reveals the next batch. */
+/**
+ * Each run menu row's icon and group. Rerun and Retry are one action's two
+ * forms, so they share an icon; Hide and Cancel close the menu as removals.
+ */
 const RUN_MENU_ROWS: Readonly<
   Record<
     WorkflowRunAction,
@@ -94,9 +99,15 @@ const RUN_MENU_ROWS: Readonly<
 
 export const WORKFLOWS_RUNS_RENDER_BATCH = 100;
 
+/**
+ * Rows drawn in the frame the table mounts, enough to fill a tall window, and
+ * the rows each later step adds until the batch is drawn. Drawing all 100 rows
+ * at once held the page switch for well over 100 ms.
+ */
 const WORKFLOWS_RUNS_FIRST_FRAME_ROWS = 30;
 const WORKFLOWS_RUNS_STEP_ROWS = 35;
 
+/** Runs `run` once the browser has drawn and is idle, or soon after anyway. */
 function afterNextDraw(run: () => void): () => void {
   if (typeof window.requestIdleCallback === 'function') {
     const idle = window.requestIdleCallback(run, { timeout: 200 });
@@ -106,11 +117,16 @@ function afterNextDraw(run: () => void): () => void {
   return (): void => window.clearTimeout(timer);
 }
 
+/**
+ * The status mark at the head of a run row: the shared status glyph, named
+ * in a tooltip and for readers since the row says the status nowhere else.
+ */
 export function WorkflowRunStatusGlyph({
   status,
   attention,
 }: {
   readonly status: WorkflowRunStatus;
+  /** A stop that waits on the person shows as Needs you, not Failed. */
   readonly attention?: WorkflowRunRow['attention'];
 }): JSX.Element {
   const label = workflowRunStatusLabel(status, attention);
@@ -140,11 +156,16 @@ export interface WorkflowsRunsToolbarProps {
   readonly onQueryChange: (query: string) => void;
   readonly filters: WorkflowRunFilters;
   readonly onFiltersChange: (filters: WorkflowRunFilters) => void;
+  /** Values offered by each menu; a host lists only what it can show. */
   readonly statuses: readonly WorkflowRunStatus[];
   readonly kinds: readonly WorkflowRunKind[];
   readonly starters: readonly WorkflowRunStarter[];
 }
 
+/**
+ * Runs search with its Status, Kind and Started by filters, and the message
+ * for an unrecognized token.
+ */
 export function WorkflowsRunsToolbar({
   query,
   onQueryChange,
@@ -197,6 +218,7 @@ export function WorkflowsRunsToolbar({
     pageFilter<WorkflowRunStarter>({
       key: 'starter',
       title: 'Started by',
+      // The trigger names the filter until one is picked.
       label:
         filters.starter === null
           ? 'Started by'
@@ -242,6 +264,11 @@ export function WorkflowsRunsToolbar({
   );
 }
 
+/**
+ * When a run started and how long it took, under its name while the table is
+ * too narrow for the Started and Duration columns (`showFrom="sm"`). It reads
+ * the table's breakpoints, so it renders inside the table.
+ */
 function WorkflowRunWhenLine({
   row,
   now,
@@ -274,18 +301,39 @@ export interface WorkflowRunTableRowProps {
   readonly locale: string | undefined;
   readonly busy: boolean;
   readonly highlighted: boolean;
+  /** The row's recorded output is shown under it. */
   readonly expanded: boolean;
+  /** Opens the result, or expands the recorded output. */
   readonly onActivate: (row: WorkflowRunRow) => void;
   readonly onAction: (row: WorkflowRunRow, action: WorkflowRunAction) => void;
   readonly renderActions?: (row: WorkflowRunRow) => ReactNode;
+  /** Draws Cancel as an icon action beside More, as the Runs tab does. */
   readonly cancelAsIcon?: boolean;
+  /** The name wraps instead of truncating. */
   readonly wrapName?: boolean;
+  /**
+   * Text in place of the name, for a run under its folded row: the time it
+   * started. It keeps the name's test id, so clicking it opens the run.
+   */
   readonly title?: string;
+  /** Sets the name cell in, under a folded row's name. */
   readonly indented?: boolean;
+  /**
+   * Names a run on this computer beside its name, as a cloud run's tag
+   * does, for a table with no Where column. The feed sets a local location
+   * only while cloud runs are listed, so it shows only then.
+   */
   readonly tagLocal?: boolean;
+  /** The cells between the name and the actions. */
   readonly children: ReactNode;
 }
 
+/**
+ * One run as a table row: the status glyph, the name with its detail line
+ * and recorded output, the host's middle cells, then the row's action and
+ * More. The flat table, the Active table and the history's single and child
+ * rows all draw a run with it.
+ */
 export function WorkflowRunTableRow({
   row,
   now,
@@ -338,6 +386,8 @@ export function WorkflowRunTableRow({
               >
                 {title ?? row.name}
               </span>
+              {/* The Where column is hidden in a narrow table; a cloud run
+                  still says where it ran. */}
               {row.location === 'cloud' ? (
                 <span
                   className="shrink-0 text-xs fg-tertiary"
@@ -430,20 +480,39 @@ export function WorkflowRunTableRow({
 }
 
 export interface WorkflowsRunsTableProps {
+  /** Filtered and sorted by the host; drawn in this order. */
   readonly rows: readonly WorkflowRunRow[];
+  /** Epoch milliseconds, so the Started column is stable within a render. */
   readonly now: number;
   readonly locale?: string;
+  /** Opens a row's result. Only called for rows whose result is available. */
   readonly onOpen: (row: WorkflowRunRow) => void;
   readonly onAction: (row: WorkflowRunRow, action: WorkflowRunAction) => void;
+  /** Rows with an action in flight; their buttons are disabled. */
   readonly busyKeys?: ReadonlySet<string>;
+  /**
+   * Host action buttons for a row, in place of the default button. The More
+   * menu still follows them.
+   */
   readonly renderActions?: (row: WorkflowRunRow) => ReactNode;
+  /** More runs can be fetched from the host. */
   readonly hasMore?: boolean;
   readonly loadingMore?: boolean;
   readonly onLoadMore?: () => void;
+  /** A row to mark as selected, e.g. the run a chat linked to. */
   readonly highlightKey?: string | null;
+  /**
+   * Shows the Kind column. A host that lists one kind of run leaves it out,
+   * as the toolbar leaves out its Kind menu.
+   */
   readonly showKind?: boolean;
 }
 
+/**
+ * The Runs feed table (CAN-3981): one row per automation run, pipeline run or
+ * watcher. Rows are focusable; Enter or a click opens the result, and a row
+ * without a result expands to show the output it recorded.
+ */
 export const WorkflowsRunsTable = memo(function WorkflowsRunsTable({
   rows,
   now,
@@ -460,7 +529,9 @@ export const WorkflowsRunsTable = memo(function WorkflowsRunsTable({
 }: WorkflowsRunsTableProps): JSX.Element {
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [renderLimit, setRenderLimit] = useState(WORKFLOWS_RUNS_RENDER_BATCH);
+  // How many rows are drawn so far; it climbs to the batch in steps.
   const [drawnLimit, setDrawnLimit] = useState(WORKFLOWS_RUNS_FIRST_FRAME_ROWS);
+  // An explicit selection must be rendered before the host can focus it.
   const highlightedIndex =
     highlightKey === null
       ? -1
@@ -477,6 +548,8 @@ export const WorkflowsRunsTable = memo(function WorkflowsRunsTable({
       setDrawnLimit((drawn) => drawn + WORKFLOWS_RUNS_STEP_ROWS);
     });
   }, [drawnAll, drawnLimit]);
+  // Counted against the batch, not the rows drawn so far, so Load more does
+  // not show while the rest of a batch is still on its way.
   const hiddenLoaded = rows.length - Math.min(rows.length, limit);
 
   const activate = (row: WorkflowRunRow): void => {
@@ -491,6 +564,14 @@ export const WorkflowsRunsTable = memo(function WorkflowsRunsTable({
 
   return (
     <div className="flex min-h-0 flex-col" data-testid="workflows-runs-table">
+      {/* Columns follow the table's own width, since the table also sits in
+          a half-width editor card. Workflow (12rem floor) and Actions (8rem)
+          always show: 20rem, the frame's minWidth. Each optional column
+          shows once the table has room for it on top of the ones before:
+          Started and Duration at 36rem (20 + 9 + 6 = 35), Kind at 42rem
+          (35 + 6 = 41), Started by at 48rem (41 + 7 = 48) and Where at 60rem
+          (48 + 12 = 60). Narrower than 36rem, the Workflow cell says when it
+          started. */}
       <DataTableFrame
         layout="fixed"
         breakpoints="container"
@@ -568,6 +649,8 @@ export const WorkflowsRunsTable = memo(function WorkflowsRunsTable({
             aria-busy={loadingMore}
             data-testid="workflows-runs-load-more"
             onClick={(): void => {
+              // Rows already loaded are revealed first; the host is asked for
+              // more only once every loaded row is drawn.
               setRenderLimit(
                 (current) =>
                   Math.max(current, highlightedIndex + 1) +
@@ -584,22 +667,44 @@ export const WorkflowsRunsTable = memo(function WorkflowsRunsTable({
   );
 });
 
+/** Library workflows the empty Runs page points at (CAN-4311). */
 export interface WorkflowsRunsLibraryPreview {
+  /** At most a few rows; see `selectRunsLibraryPreview`. */
   readonly rows: readonly WorkflowLibraryRow[];
+  /** Shows the row's workflow in the Library. */
   readonly onOpenRow: (row: WorkflowLibraryRow) => void;
   readonly onSeeLibrary: () => void;
 }
 
 export interface WorkflowsRunsEmptyStateProps {
+  /** The search and filters hide every run, rather than there being none. */
   readonly query: string;
   readonly filters: WorkflowRunFilters;
   readonly onClearFilters: () => void;
+  /**
+   * Starts a run. Pass it when the Library has something to run: it then
+   * leads the actions, or follows the Library preview.
+   */
   readonly onRunWorkflow?: () => void;
+  /** With nothing to run yet: create a workflow. */
   readonly onNewWorkflow?: () => void;
+  /** Finds a workflow to add; offered last whenever it is passed. */
   readonly onBrowseMarketplace?: () => void;
+  /**
+   * Library workflows to preview with no runs. With rows, See your library
+   * leads the actions.
+   */
   readonly libraryPreview?: WorkflowsRunsLibraryPreview;
 }
 
+/**
+ * Runs with nothing to show: `No runs yet` with a way forward, or `No runs
+ * match` with Clear filters when a search or filter hides them all. With a
+ * Library preview, it lists a few Library workflows and leads with See your
+ * library, with Run a workflow behind it. Without one, it leads with Run a
+ * workflow when there is one to run, otherwise New workflow. Browse
+ * Customize comes last whenever the host offers it.
+ */
 export function WorkflowsRunsEmptyState({
   query,
   filters,
@@ -659,6 +764,10 @@ export function WorkflowsRunsEmptyState({
   );
 }
 
+/**
+ * The previewed Library workflows: one `ListRow` each, name over its summary
+ * and source, the step chain at the end, as the Library row shows them.
+ */
 function WorkflowsRunsLibraryPreviewList({
   rows,
   onOpenRow,
@@ -681,6 +790,9 @@ function WorkflowsRunsLibraryPreviewList({
                 {row.sourceLabel ? (
                   <>
                     {row.summary ? ' · ' : ''}
+                    {/* A label naming a person is private as a whole: the
+                        row model does not carry the name apart from its
+                        `Shared by` copy, so the whole label is blocked. */}
                     <span
                       className={row.sourceIsPerson ? REPLAY_BLOCK_CLASS : ''}
                       data-testid="workflows-runs-library-preview-source"
@@ -720,6 +832,7 @@ function WorkflowsRunsEmptyActions({
   WorkflowsRunsEmptyStateProps,
   'onRunWorkflow' | 'onNewWorkflow' | 'onBrowseMarketplace'
 > & {
+  /** Set with a Library preview: See your library then leads. */
   readonly onSeeLibrary?: () => void;
 }): JSX.Element {
   const follower = onSeeLibrary ? 'secondary' : 'primary';
@@ -754,6 +867,8 @@ function WorkflowsRunsEmptyActions({
           New workflow
         </Button>
       ) : null}
+      {/* Bundled workflows always fill the Library, so Customize stays
+          offered beside Run a workflow rather than only with nothing to run. */}
       {onBrowseMarketplace ? (
         <Button
           variant="secondary"

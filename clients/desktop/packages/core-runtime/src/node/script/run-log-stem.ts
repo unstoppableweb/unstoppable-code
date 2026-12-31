@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 
+/** The run-log file stem of a script key; every host that writes run logs uses it. */
 export function scriptRunFileStem(scriptKey: string): string {
   const prefix = scriptKey
     .toLowerCase()

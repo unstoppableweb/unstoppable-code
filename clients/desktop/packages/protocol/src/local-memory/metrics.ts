@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+/** Content-free, finite measurements of a completed consolidation run. */
 export const MemoryConsolidationMetricsSchema = z.strictObject({
   indexBytes: z.int().min(0),
   topicCount: z.int().min(0),
@@ -33,5 +34,7 @@ export type MemoryConsolidationMeasurement = z.output<
 export const MemoryConsolidationHistoryEntrySchema =
   MemoryConsolidationMeasurementSchema.extend({
     at: z.iso.datetime(),
+    // Old clients can commit a run without measurements. Keep that absence
+    // explicit instead of presenting an older run as this one's measurement.
     metrics: MemoryConsolidationMetricsSchema.nullable(),
   });

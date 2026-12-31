@@ -103,6 +103,11 @@ async function getSingleRepoId(repoPath: string): Promise<string> {
   return basename(repoRoot);
 }
 
+/**
+ * The base branch of a single-repo worktree that tracks none: the remote
+ * default branch, else the local default. Reads Git only, never the
+ * workspace's tracked metadata.
+ */
 export async function resolveUntrackedBaseBranch(
   repoPath: string,
   options: { allowRemoteLookup?: boolean } = {},
@@ -178,6 +183,13 @@ async function resolveConfiguredBaseBranch(
     currentBranch ?? undefined,
   ).catch(() => null);
 }
+/**
+ * Resolves the repo's default branch (remote default, falling back to the
+ * local default) for branch-grouping in the sidebar. Returns `null` when it
+ * cannot be determined. Independent of any user-configured base-branch
+ * override so the default branch can be excluded from grouping even when a
+ * worktree explicitly tracks it.
+ */
 export async function resolveRepoDefaultBranch(
   repoPath: string,
   options: { allowRemoteLookup?: boolean } = {},
@@ -332,6 +344,7 @@ async function readStatsBaseBranchState(
   }
 }
 
+/** Fresh post-effect phase, selected only by stats. */
 export async function resolveEffectiveBaseBranchesForStats(
   params: Parameters<typeof resolveEffectiveBaseBranchesForWorktree>[0],
 ): Promise<Record<string, EffectiveRepoBaseBranch>> {

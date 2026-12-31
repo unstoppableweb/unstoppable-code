@@ -9,6 +9,20 @@ import {
   updateInput,
 } from '@canopy/core-runtime/node/ledger/store/__tests__/ledger-test-harness';
 
+/*
+ * Writes a Ledger database from a separate process, pauses at a chosen SQL
+ * statement and prints a `paused` line, for the crash-restart tests to kill it
+ * with SIGKILL. Lines go out with `writeSync`, so each describes work already
+ * done. The tests run it through tsx; tests must not import this module.
+ *
+ *   write <databasePath> <commands>: runs <commands> keyed commands, adding an
+ *     entry and then updating it, with an `ack` line after each and then a
+ *     `state` line; then pauses the add `unacknowledged-add` before COMMIT.
+ *   migrate <databasePath> inside|committed: pauses a version 4 database's
+ *     4→5 migration after it creates its table, or after it commits.
+ */
+
+/** Bounds a pause the parent never ends, so no process outlives the test. */
 const PAUSE_LIMIT_MS = 60_000;
 
 function writeLine(line: object): void {
@@ -21,9 +35,11 @@ function pauseUntilKilled(): never {
   process.exit(1);
 }
 
+/** Pauses every connection before or after the statement `pauseAt` picks. */
 function pauseOnExec(
   pauseAt: (sql: string) => 'before' | 'after' | undefined,
 ): void {
+  // Called with the connection as `this` below.
   // eslint-disable-next-line @typescript-eslint/unbound-method
   const exec = DatabaseSync.prototype.exec;
   DatabaseSync.prototype.exec = function pausingExec(
@@ -113,5 +129,6 @@ if (databasePath !== undefined && mode === 'write') {
 } else {
   throw new Error('Usage: write|migrate <databasePath> <option>');
 }
+// Reaching here means the pause point never came.
 writeLine({ type: 'unpaused' });
 process.exit(2);

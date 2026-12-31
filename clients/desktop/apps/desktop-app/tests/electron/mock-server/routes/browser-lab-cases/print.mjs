@@ -1,3 +1,7 @@
+// Browser Lab interaction case `print` (CAN-1570): a `window.print()` button,
+// a print stylesheet that hides screen-only chrome, and a long, multi-page
+// document. Imports nothing; helpers arrive as `kit`.
+
 const ENTRY_PATH = '/browser-lab/print';
 const SECTION_COUNT = 24;
 
@@ -34,6 +38,8 @@ const STYLES = `
 }
 `;
 
+// Records `beforeprint`/`afterprint` so a test can tell the dialog opened
+// without inspecting the native print UI.
 const SCRIPT = `(() => {
   'use strict';
   const status = document.querySelector('[data-testid="browser-lab-print-status"]');

@@ -2,13 +2,32 @@ import { mkdirSync, rmSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { observeStoragePathSync } from '../../storage-path-observation';
 import { isSqliteRow } from './sqlite-rows';
 
+/**
+ * Version 1 shipped the title catalog. Version 2 backfills transcript bodies
+ * into FTS. Version 3 adds tracked-plan docs (`source = 'plan'`) with a
+ * `review_status` column. Version 4 adds archive expiry so stale retained
+ * transcripts can be excluded synchronously. Version 5 separates document
+ * kind (chat, plan, archived container) from storage source. Version 6 indexes
+ * canonical JSONL and full outputs; version 7 tracks the indexed transcript
+ * version so metadata updates can reuse its body; version 8 rebuilds transcript
+ * bodies without hidden host-only messages. The database is
+ * derived data, so every mismatch is rebuilt rather than migrated in place.
+ * Nullable columns that existing rows can leave empty are the exception:
+ * `addMissingColumns` adds them in place, because a rebuild re-reads every
+ * transcript in the background after an upgrade. Version 9 adds explicit
+ * child-document ownership so parent deletion and retained-set reconciliation
+ * do not rely on doc-id prefixes. Version 10 records each body row's FTS rowid
+ * (`body_fts_rowid`), because FTS5 cannot index `doc_id` and every doc-id
+ * filter scanned the whole index; existing body rows have no recorded rowid.
+ * Version 11 keys worktree documents by the worktree's UUID instead of its
+ * name, so an index built before UUID IDs is rebuilt under the current IDs.
+ * Version 12 never indexes workflow assistant chats. Earlier files can hold
+ * their text, including in freed pages and WAL frames that dropping tables
+ * keeps, so a file from another version is deleted rather than rebuilt in it.
+ */
 export const CHAT_SEARCH_SCHEMA_VERSION = 12;
-
-const SQLITE_CORRUPT = 11;
-const SQLITE_NOTADB = 26;
 
 const REQUIRED_TABLES = [
   'search_meta',
@@ -61,6 +80,13 @@ const CREATE_SCHEMA_STATEMENTS: readonly string[] = [
   )`,
 ];
 
+/**
+ * Added after version 8 shipped. A live chat's committed transcript text and
+ * its in-flight (active sidecar) text are separate `chat_fts` rows under one
+ * `doc_id`; `committed_fingerprint` identifies the committed row's prefix and
+ * `active_fts_rowid` locates the in-flight row. Rows written before these
+ * columns existed leave them null and take the full projection path once.
+ */
 const ADDITIVE_CHAT_DOC_COLUMNS: ReadonlyArray<readonly [string, string]> = [
   ['committed_fingerprint', 'TEXT'],
   ['active_fts_rowid', 'INTEGER'],
@@ -68,62 +94,6 @@ const ADDITIVE_CHAT_DOC_COLUMNS: ReadonlyArray<readonly [string, string]> = [
   ['delegation_id', 'TEXT'],
   ['run_generation', 'INTEGER'],
 ];
-
-const SCOPE_MARK_TABLE = `CREATE TABLE IF NOT EXISTS chat_scope_marks (
-    project_id TEXT NOT NULL,
-    worktree_id TEXT NOT NULL,
-    format INTEGER NOT NULL,
-    revision INTEGER NOT NULL,
-    PRIMARY KEY (project_id, worktree_id)
-  )`;
-const SCOPE_MARK_TRIGGERS: ReadonlyArray<
-  readonly [event: 'INSERT' | 'UPDATE' | 'DELETE', row: 'NEW' | 'OLD']
-> = [
-  ['INSERT', 'NEW'],
-  ['UPDATE', 'NEW'],
-  ['UPDATE', 'OLD'],
-  ['DELETE', 'OLD'],
-];
-
-const scopeMarkTriggerName = (event: string, row: string): string =>
-  `chat_docs_${event.toLowerCase()}_${row.toLowerCase()}_drops_scope_mark`;
-
-function ensureScopeMarks(db: DatabaseSync): void {
-  const present = db.prepare(
-    `SELECT 1 FROM sqlite_master
-     WHERE type = 'trigger' AND tbl_name = 'chat_docs' AND name = ?`,
-  );
-  if (
-    tableExists(db, 'chat_scope_marks') &&
-    SCOPE_MARK_TRIGGERS.every(
-      ([event, row]) =>
-        present.get(scopeMarkTriggerName(event, row)) !== undefined,
-    )
-  )
-    return;
-  db.exec('BEGIN IMMEDIATE;');
-  try {
-    db.exec(SCOPE_MARK_TABLE);
-    db.exec('DELETE FROM chat_scope_marks;');
-    for (const [event, row] of SCOPE_MARK_TRIGGERS)
-      db.exec(
-        `CREATE TRIGGER IF NOT EXISTS ${scopeMarkTriggerName(event, row)}
-         AFTER ${event} ON chat_docs
-         WHEN ${row}.source IN ('live', 'worktree-archive')
-         BEGIN
-           DELETE FROM chat_scope_marks
-           WHERE project_id = ${row}.project_id
-             AND worktree_id = ${row}.worktree_id;
-         END`,
-      );
-    db.exec('COMMIT;');
-  } catch (error) {
-    try {
-      db.exec('ROLLBACK;');
-    } catch {}
-    throw error;
-  }
-}
 
 function addMissingColumns(db: DatabaseSync): void {
   const rows: unknown[] = db.prepare('PRAGMA table_info(chat_docs)').all();
@@ -156,7 +126,7 @@ function readSchemaVersion(db: DatabaseSync): number | null {
   const row: unknown = db
     .prepare(`SELECT value FROM search_meta WHERE key = 'schema_version'`)
     .get();
-  if (!isSqliteRow(row) || typeof row.value !== 'string' || !row.value.trim()) {
+  if (!isSqliteRow(row) || typeof row.value !== 'string') {
     return null;
   }
   const version = Number(row.value);
@@ -170,7 +140,6 @@ function rebuildSchema(db: DatabaseSync): void {
     db.exec('DROP TABLE IF EXISTS source_files;');
     db.exec('DROP TABLE IF EXISTS chat_docs;');
     db.exec('DROP TABLE IF EXISTS search_meta;');
-    db.exec('DROP TABLE IF EXISTS chat_scope_marks;');
     for (const statement of CREATE_SCHEMA_STATEMENTS) {
       db.exec(statement);
     }
@@ -181,25 +150,35 @@ function rebuildSchema(db: DatabaseSync): void {
   } catch (error) {
     try {
       db.exec('ROLLBACK;');
-    } catch {}
+    } catch {
+      // Preserve the schema failure when SQLite already ended the transaction.
+    }
     throw error;
   }
 }
 
 function initializeDatabase(db: DatabaseSync): void {
   db.exec('PRAGMA journal_mode = WAL;');
+  // This index is derived from canonical transcripts. NORMAL preserves WAL
+  // consistency while avoiding an fsync on Electron main for every update.
+  // A power loss can discard recent index entries; the source scan rebuilds them.
   db.exec('PRAGMA synchronous = NORMAL;');
-  if (REQUIRED_TABLES.some((tableName) => !tableExists(db, tableName))) {
+  db.exec('PRAGMA busy_timeout = 5000;');
+  if (
+    readSchemaVersion(db) !== CHAT_SEARCH_SCHEMA_VERSION ||
+    REQUIRED_TABLES.some((tableName) => !tableExists(db, tableName))
+  ) {
     rebuildSchema(db);
   }
   addMissingColumns(db);
-  ensureScopeMarks(db);
 }
 
 function closeQuietly(db: DatabaseSync | null): void {
   try {
     db?.close();
-  } catch {}
+  } catch {
+    // The derived database is already unusable; continue recovery.
+  }
 }
 
 function databaseFilePaths(dbPath: string): string[] {
@@ -215,29 +194,15 @@ function isNotDirectoryError(error: unknown): boolean {
   );
 }
 
-function isAbsent(path: string): boolean {
-  try {
-    return observeStoragePathSync(path).kind === 'missing';
-  } catch {
-    return false;
-  }
-}
-
-function reportsCorruption(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null || !('errcode' in error))
-    return false;
-  const code = error.errcode;
-  if (typeof code !== 'number' || !Number.isSafeInteger(code) || code < 0)
-    return false;
-  const primary = code & 0xff;
-  return primary === SQLITE_CORRUPT || primary === SQLITE_NOTADB;
-}
-
+/** True only when the database and every sidecar are gone. */
 function removeDatabaseFiles(dbPath: string): boolean {
   const paths = databaseFilePaths(dbPath);
   let removed = true;
   for (const path of paths) {
     try {
+      // `force` ignores a file that is already gone, so a throw means the
+      // file may still be there. ENOTDIR means a parent is a regular file,
+      // so nothing can exist at the path.
       rmSync(path, { force: true });
     } catch (error) {
       if (!isNotDirectoryError(error)) removed = false;
@@ -252,52 +217,70 @@ function openInMemoryDatabase(): DatabaseSync {
   return fallback;
 }
 
+/** A file written by another schema version, which may hold content it no longer keeps. */
+function hasOtherSchemaVersion(db: DatabaseSync): boolean {
+  const version = readSchemaVersion(db);
+  return version !== null && version !== CHAT_SEARCH_SCHEMA_VERSION;
+}
+
+/** An index from another schema version survived deletion and was left as it is. */
 export class ChatSearchIndexPurgeError extends Error {
   override readonly name = 'ChatSearchIndexPurgeError';
 }
 
+/**
+ * `failIfUnpurgeable` throws `ChatSearchIndexPurgeError` instead of serving
+ * memory when an old-version file can't be deleted, for a caller that would
+ * otherwise put the index in another file.
+ */
 export function openChatSearchDatabase(
   dbPath: string,
   options: { failIfUnpurgeable?: boolean } = {},
 ): DatabaseSync {
-  if (dbPath === ':memory:') return openInMemoryDatabase();
-
-  let canRelocate = false;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let db: DatabaseSync | null = null;
-    let replace: boolean;
-    try {
-      mkdirSync(dirname(dbPath), { recursive: true });
-      db = new DatabaseSync(dbPath, { timeout: 5_000 });
-      const version = readSchemaVersion(db);
-      canRelocate =
-        version === CHAT_SEARCH_SCHEMA_VERSION ||
-        (version === null &&
-          db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get() ===
-            undefined);
-      if (canRelocate) {
-        initializeDatabase(db);
-        return db;
-      }
-      replace = true;
-    } catch (error) {
-      replace = reportsCorruption(error);
+  let db: DatabaseSync | null = null;
+  try {
+    mkdirSync(dirname(dbPath), { recursive: true });
+    db = new DatabaseSync(dbPath);
+    if (dbPath !== ':memory:' && hasOtherSchemaVersion(db)) {
+      db.close();
+      db = null;
+      // Never rebuild inside a file that could not be deleted: its freed
+      // pages and WAL frames would keep the content this version removes.
+      if (!removeDatabaseFiles(dbPath))
+        throw new ChatSearchIndexPurgeError(
+          'The previous search index could not be removed.',
+        );
+      db = new DatabaseSync(dbPath);
     }
+    initializeDatabase(db);
+    return db;
+  } catch {
     closeQuietly(db);
-    if (replace && removeDatabaseFiles(dbPath)) {
-      canRelocate = true;
-      continue;
+    db = null;
+    if (!removeDatabaseFiles(dbPath)) {
+      if (options.failIfUnpurgeable)
+        throw new ChatSearchIndexPurgeError(
+          'The previous search index could not be removed.',
+        );
+      return openInMemoryDatabase();
     }
-    if (!options.failIfUnpurgeable) break;
-    if (!replace && (canRelocate || databaseFilePaths(dbPath).every(isAbsent)))
-      break;
-    throw new ChatSearchIndexPurgeError(
-      'The previous search index could not be verified or removed.',
-    );
   }
-  return openInMemoryDatabase();
+
+  try {
+    db = new DatabaseSync(dbPath);
+    initializeDatabase(db);
+    return db;
+  } catch {
+    closeQuietly(db);
+    return openInMemoryDatabase();
+  }
 }
 
+/**
+ * Deletes the index builds before schema 12 wrote, with every sidecar, each
+ * on its own so a leftover `-wal` goes even when the main file is gone. Only
+ * those builds use this path, so nothing here opens or races it.
+ */
 export async function removeLegacyChatSearchIndexFiles(
   legacyDbPath: string,
 ): Promise<void> {

@@ -15,17 +15,35 @@ import type {
 type Role = 'launcher' | 'daemon';
 type Expectations = Extract<MigrationPlatformExpectations, { os: 'linux' }>;
 
+/** Host projection of prepared package trust; never IPC or enablement evidence.
+ * L3 core-platform composition resolves its package-admission capability through
+ * a private registry before supplying this reader. Direct injected readers remain
+ * an L2 qualification seam, not a production prepared-trust producer.
+ */
 export interface PreparedLinuxMigrationTrust {
   readonly expectations: Expectations;
+  /**
+   * Pins held BEFORE launch, including the package's code/native dependencies.
+   * The command line is the exact supported packaged role invocation, not a
+   * payload claim. An image hash or an unauthenticated sidecar is insufficient.
+   * A production producer requires a qualified, immutable installed ELF package
+   * tree; L3's labelled fixture injection does not qualify such a producer.
+   * current() must verify installation-name membership as well as held
+   * code/native pins; open inode pins alone do not detect path replacement.
+   * AppImage, extracted archives, dev checkouts and user-writable install trees
+   * have no qualified producer and must remain unavailable.
+   */
   image(role: Role): {
     readonly fileId: string;
     readonly digest: string;
     readonly argv: readonly string[];
   };
+  /** Checks retained pins, authenticated package/update observation and trust. */
   current(): boolean;
   onInvalidate(retire: () => void): () => void;
 }
 
+/** Host-only observation of L1's retained, correctly oriented pidfd/procfs custody. */
 export interface LinuxMigrationCapture {
   readonly role: Role;
   readonly identity: MigrationLinuxProcessIdentity;
@@ -57,6 +75,8 @@ type Evidence =
 function isLinuxEvidence(
   parsed: MigrationLauncherEvidence | MigrationDestinationEvidence | null,
 ): parsed is Evidence {
+  // The shared parsers validate every field. Their legacy { os } variant
+  // spans two OS tags, so checking the tag alone cannot narrow that union.
   return parsed !== null && parsed.os === 'linux' && 'peer' in parsed;
 }
 
@@ -99,6 +119,15 @@ function trustState(trust: PreparedLinuxMigrationTrust, role: Role): string {
   ]);
 }
 
+/**
+ * Disabled L2 verifier, not production admission: issues no principal or session.
+ * It reads no fuses: a matching image/invocation is Electron main only when the
+ * pinned image is the shipped executable, whose RunAsNode fuse packaging asserts
+ * off (desktop-node-fuses.mjs), and only within the accepted limits below.
+ * L1 attributes every received chunk. pidfd/starttime proves only process-instance
+ * continuity: ptrace, preload, capable impersonation and an away-and-back exec
+ * remain accepted native limits, not macOS-equivalent signing enforcement.
+ */
 export function createLinuxMigrationVerifier(options: {
   readonly trust: PreparedLinuxMigrationTrust;
   readonly capture: (channel: object) => LinuxMigrationCapture | null;
@@ -123,6 +152,7 @@ export function createLinuxMigrationVerifier(options: {
     try {
       capture.close();
     } catch {
+      /* Retirement must continue for other pins. */
     } finally {
       retiring = wasRetiring;
     }
@@ -155,6 +185,8 @@ export function createLinuxMigrationVerifier(options: {
     let retained = false;
     try {
       if (!options.trust.current()) return refuse('trust-unavailable');
+      // Copy authenticated policy before any native observation; invalidate on
+      // every lookup as well, never only at initial verification.
       const state = trustState(options.trust, role);
       const policy = options.trust.expectations;
       if (
@@ -277,7 +309,9 @@ export function createLinuxMigrationVerifier(options: {
           entries.get(handle) === item
         )
           return item.evidence;
-      } catch {}
+      } catch {
+        /* Unreadable host facts retire all verified peers. */
+      }
       retire();
       return null;
     },
@@ -292,7 +326,9 @@ export function createLinuxMigrationVerifier(options: {
       retire();
       try {
         unsubscribe();
-      } catch {}
+      } catch {
+        /* Already closed. */
+      }
     },
   });
 }

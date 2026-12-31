@@ -22,15 +22,21 @@ import {
 import { interpretShortcutRecorderKey } from './shortcut-recorder';
 
 export interface ShortcutRecorderFieldProps {
+  /** The saved accelerator, or null when there is none. */
   readonly value: string | null;
+  /** Platform whose keys the recorder reads and displays. */
   readonly platform: ShortcutPlatform;
+  /** Names the action, for example `Shortcut for build`. */
   readonly label: string;
+  /** Why a recorded chord cannot be saved, or null when it can. */
   readonly validate: (accelerator: string) => string | null;
+  /** Persists the chord (null clears it). Rejections are shown inline. */
   readonly onSave: (accelerator: string | null) => Promise<void>;
   readonly disabled?: boolean;
   readonly testId?: string;
 }
 
+/** Recorder draft: `undefined` before a press, `null` for "no shortcut". */
 interface Draft {
   readonly accelerator: string | null | undefined;
   readonly problem: string | null;
@@ -39,6 +45,11 @@ interface Draft {
 const RECORDER_HINT =
   'Hold the modifier keys and press a key. Backspace clears, Esc cancels.';
 
+/**
+ * Browser-safe shortcut recorder: records on keydown by physical key, Escape
+ * cancels, Backspace clears, and Tab still moves focus to Save and Cancel.
+ * The host validates each press and persists the result.
+ */
 export function ShortcutRecorderField({
   value,
   platform,

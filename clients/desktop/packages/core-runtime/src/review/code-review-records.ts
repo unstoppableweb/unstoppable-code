@@ -31,6 +31,11 @@ export function isDiffSource(value: unknown): boolean {
   );
 }
 
+/**
+ * Whether a value has the shape of a chat file tab's diff context
+ * (`FileDiffContext`, `fileDiffContext`), matching Electron main's chat
+ * command validation for the daemon chat host (CAN-9199 S28).
+ */
 export function isFileDiffContextShape(value: unknown): boolean {
   return (
     isRecord(value) &&
@@ -49,6 +54,7 @@ export function isFileDiffContextShape(value: unknown): boolean {
   );
 }
 
+/** A stored turn diff (`TurnDiffData`) a diff context may carry. */
 function isStoredTurnDiff(value: unknown): boolean {
   if (
     !isRecord(value) ||
@@ -92,11 +98,20 @@ function isStoredTurnDiff(value: unknown): boolean {
   );
 }
 
+/**
+ * Where a review comment thread is attached. Code anchors carry
+ * repo/file/side/line data plus the exact quoted source lines (the ground
+ * truth for re-anchoring and for the agent). Diagram anchors carry the
+ * diagram kind and node id with the node title as the quote. Unanchored
+ * threads (file-level or general notes) set `unanchored: true`.
+ */
 export interface ReviewCommentAnchor {
   source: ReviewCommentSource;
+  /** Absent on legacy normal-file annotations means file. */
   view?: 'file' | 'diff';
   diff?: ReviewDiffIdentity;
   diagramFingerprint?: string;
+  /** Exact source lines (code) or node title (diagram). */
   quote: string;
   repoId?: string;
   filePath?: string;
@@ -105,6 +120,7 @@ export interface ReviewCommentAnchor {
   lineEnd?: number;
   diagramKind?: ReviewDiagramKind;
   nodeId?: string;
+  /** Generic file annotations can create the thread this anchor belongs to. */
   annotationId?: string;
   unanchored?: boolean;
 }
@@ -114,6 +130,7 @@ export interface ReviewComment {
   author: ReviewCommentAuthor;
   body: string;
   createdAt: string;
+  /** Renderer-only draft flag; cleared when submitted to chat. */
   staged?: boolean;
 }
 
@@ -126,16 +143,6 @@ export interface ReviewCommentThread {
   comments: ReviewComment[];
 }
 
-export function describeReviewCommentContext(
-  anchor: ReviewCommentAnchor,
-): string {
-  if (anchor.source === 'diagram')
-    return `Change diagram: ${anchor.diagramKind ?? 'diagram'}; node ${anchor.nodeId ?? 'general'}; snapshot ${anchor.diagramFingerprint ?? 'unknown'}`;
-  if (anchor.view !== 'diff') return 'File view';
-  const diff = anchor.diff;
-  return `Diff view; source ${diff?.source ?? 'unknown'}; snapshot ${diff?.snapshotId ?? 'unknown'}; side ${anchor.side ?? 'unspecified'}${anchor.repoId ? `; repository ${anchor.repoId}` : ''}${diff?.previousPath ? `; previous path ${diff.previousPath}` : ''}${diff?.startTree ? `; trees ${diff.startTree} → ${diff.endTree}` : ''}`;
-}
-
 export interface ReviewAnnotation {
   id: string;
   repoId: string;
@@ -144,7 +151,9 @@ export interface ReviewAnnotation {
   lineStart: number;
   lineEnd: number;
   kind: ReviewAnnotationKind;
+  /** One-line gist shown collapsed in the gutter popover header. */
   title: string;
+  /** Markdown explanation. */
   body: string;
 }
 
@@ -153,6 +162,11 @@ export interface ReviewAnnotationSet {
   annotations: ReviewAnnotation[];
 }
 
+/**
+ * Artifact envelope for generated review content. `derivedFromFingerprint`
+ * is the branch diff fingerprint the artifact was generated from (the
+ * code-review analog of the plan revision number).
+ */
 export interface CodeReviewArtifact<T> {
   data: T | null;
   derivedFromFingerprint: string;
@@ -162,19 +176,27 @@ export interface CodeReviewArtifact<T> {
 }
 
 export interface CodeReviewAnnotationsArtifact extends CodeReviewArtifact<ReviewAnnotationSet> {
+  /**
+   * Annotations a `core.review` read left out, because their path isn't
+   * repository-relative even once normalised. The stored file never holds
+   * this field; `code-review:get` adds it to the review it answers.
+   */
   skippedAnnotations?: number;
 }
 
 export interface CodeReviewDiagrams {
   logicDiff?: CodeReviewArtifact<LogicDiffDiagram>;
+  /** Conditional ERD; absent when not applicable to the branch diff. */
   dataModelDiff?: CodeReviewArtifact<DataModelDiffDiagram>;
 }
 
+/** The renderer's comment save, as `code-review:save-comments` sends it. */
 export interface CodeReviewSaveCommentsRequest {
   projectId: string;
   worktreeId: string;
   commentThreads: ReviewCommentThread[];
   baseCommentThreadIds?: string[];
+  /** Full renderer snapshot used for field-level three-way merging. */
   baseCommentThreads?: ReviewCommentThread[];
 }
 
@@ -359,6 +381,11 @@ function isCodeReviewArtifactShape(
   );
 }
 
+/**
+ * Normalize a persisted (possibly corrupt) code-review file. Unknown versions
+ * and malformed top-level shapes fall back to the empty file; individually
+ * malformed threads/artifacts are dropped rather than failing the whole file.
+ */
 export function normalizeCodeReviewFile(value: unknown): CodeReviewFile {
   if (!isRecord(value) || value.version !== 1) {
     return emptyCodeReviewFile();

@@ -1,3 +1,6 @@
+// The desktop supplies wake events, the native connector reader and the
+// existing single-writer trigger ledger. Only core-daemon plans searches,
+// joins polls, applies cooldown, and commits the cursor and status.
 import type {
   BotGmailAnswer,
   BotGmailCommand,
@@ -66,6 +69,8 @@ export async function answerGmailTask(
       disallowedTools: task.disallowedTools,
       signal,
     });
+    // Only the connector result crosses this boundary. Host accounting
+    // stays with the helper invocation.
     const page = connectorPage(result);
     return { kind: 'read', page, disallowedTools: [...result.disallowedTools] };
   }

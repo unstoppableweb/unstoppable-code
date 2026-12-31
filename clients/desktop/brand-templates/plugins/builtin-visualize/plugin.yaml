@@ -1,5 +1,5 @@
 name: builtin-visualize
-version: 1.1.0
+version: 1.0.0
 description: Guidance for showing charts, diagrams, tables, and other visuals in {{BRAND_DISPLAY_NAME}} chats with the ShowVisual and PreviewVisual tools.
 author:
   name: '{{BRAND_DISPLAY_NAME}}'

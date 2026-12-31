@@ -1,6 +1,11 @@
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import * as path from 'node:path';
 
+/**
+ * Convert a logical skill source ID into a directory segment that is valid on
+ * the current platform. Source IDs intentionally contain colons, which are
+ * reserved in Windows file and directory names.
+ */
 export function getSkillSourceDirectoryName(
   sourceId: string,
   platform: NodeJS.Platform | null = hostOperatingSystem(),

@@ -1,4 +1,9 @@
-import { persistedAutomaticTurns } from '@canopy/agent-transcript/lib/automatic-turns';
+/**
+ * How turns no provider accepted end: the canonical chat mutations that
+ * record a queue cancel or a refused send on the chat, its transcript and its
+ * runtime. Pure; kept apart from the turn-handoff commit layer so a host that
+ * only records these ends does not bundle that layer.
+ */
 import {
   isUserTurnBoundary,
   unacceptedTurnTimerId,
@@ -9,12 +14,12 @@ import type {
   ChatRuntimeState,
   PersistedChatTab,
 } from '@canopy/agent-transcript/chat-state/types';
-import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import { closeOpenPersistedTurnTimers } from '../lib/persisted-chat-settle';
 import { withTurnEnd } from '../lib/chat-turn-ends';
 import type { CanonicalChatState } from './chat-state-reducer';
 import { UNFINISHED_RUNTIME_STATUSES } from './provider-event-helpers';
 
+/** How a queue cancel ends its turn: failed, with the reason, when kept. */
 export function cancelledTurnEnd(mutation: {
   keepPromptAsFailed?: true;
   lastErrorMessage?: string;
@@ -53,32 +58,13 @@ export function recordUnacceptedTurnEnd(
   };
 }
 
-const AUTOMATIC_RESUME_NOTE =
-  'The app was continuing an automatic message, not one you typed.';
-
-export function automaticResumeNote(
-  tab: Pick<PersistedChatTab, 'messages'>,
-  runtime: Pick<ChatRuntimeState, 'queuedMessages'> | undefined,
-  userMessageId: string,
-): string | undefined {
-  const { resumes, turns } = persistedAutomaticTurns(tab.messages);
-  if (resumes.has(userMessageId)) return AUTOMATIC_RESUME_NOTE;
-  if (tab.messages.some(({ id }) => id === userMessageId)) return undefined;
-  const resumed = runtime?.queuedMessages?.find(
-    ({ request }) => request.userMessageId === userMessageId,
-  )?.request.autoResume?.resumesUserMessageId;
-  return resumed !== undefined && turns.has(resumed)
-    ? AUTOMATIC_RESUME_NOTE
-    : undefined;
-}
-
+/** The sentence the window showed for a prompt that was never sent. */
 export function unsentPromptErrorRow(
   chatId: string,
   userMessageId: string,
   reason: string,
   timestamp: number,
   afterMessageId = userMessageId,
-  note?: string,
 ): ChatCoreMutation {
   return {
     type: 'message.upserted',
@@ -88,10 +74,7 @@ export function unsentPromptErrorRow(
       id: unsentPromptErrorId(userMessageId),
       role: 'system',
       timestamp,
-      blocks: [
-        { type: 'text', text: reason },
-        ...(note === undefined ? [] : [{ type: 'text' as const, text: note }]),
-      ],
+      blocks: [{ type: 'text', text: reason }],
     },
   };
 }
@@ -142,6 +125,14 @@ export interface UnacceptedTurnEnd {
   readonly reason: string;
 }
 
+/**
+ * Records, in order, how turns no provider accepted ended: on their chat
+ * (`unacceptedTurnEnds`, which turnOutcome reports, and with the time they
+ * ended among its `turnEnds`, so a chat's latest end can be ordered),
+ * closing each turn's timer in the transcript, and, while no other turn runs
+ * the chat, in the chat's runtime, which then describes the last of them. Returns the chat
+ * mutations and the runtime they leave, `runtime` itself when it is kept.
+ */
 export function recordUnacceptedTurnEnds(
   tab: PersistedChatTab,
   runtime: ChatRuntimeState | undefined,
@@ -154,6 +145,8 @@ export function recordUnacceptedTurnEnds(
   let ended = runtime;
   for (const end of ends) {
     unacceptedTurnEnds[end.userMessageId] = end.outcome;
+    // Keeps the last accepted end, which the chat's latest end is ordered
+    // against.
     turnEnds = withTurnEnd(
       turnEnds,
       end.userMessageId,
@@ -182,6 +175,7 @@ export function recordUnacceptedTurnEnds(
       ...(ended?.queuedMessages
         ? { queuedMessages: ended.queuedMessages }
         : {}),
+      // The canonical turn state never saw this turn; keep it as it was.
       ...(ended?.turn !== undefined ? { turn: ended.turn } : {}),
       activeTurn: {
         userMessageId: end.userMessageId,
@@ -220,6 +214,13 @@ export function unacceptedTurnMutationId(
   return `${target.chatId}:${target.userMessageId}:unaccepted:${outcome}`;
 }
 
+/**
+ * The user messages of a chat whose transcript position does not mark the
+ * start of a turn yet: queued sends, and the queued send the chat queue is
+ * `dispatching` until its provider accepts it, which the chat persists before
+ * its prompt event moves it to its dispatch position; and sends that ended
+ * before any provider accepted them.
+ */
 export function provisionalTurnIds(
   state: CanonicalChatState,
   chatId: string,
@@ -228,18 +229,7 @@ export function provisionalTurnIds(
   const tab =
     state.tabsFile.tabs.find((candidate) => candidate.id === chatId) ??
     state.archivesFile.archived.find((entry) => entry.tab.id === chatId)?.tab;
-  return provisionalChatTurnIds(
-    tab,
-    state.runtimeByChatId[chatId],
-    dispatching,
-  );
-}
-
-export function provisionalChatTurnIds(
-  tab: PersistedChatTab | undefined,
-  runtime: ChatRuntimeState | undefined,
-  dispatching?: string,
-): ReadonlySet<string> {
+  const runtime = state.runtimeByChatId[chatId];
   const ids = new Set<string>([
     ...Object.keys(tab?.unacceptedTurnEnds ?? {}),
     ...(runtime?.queuedMessageIds ?? []),
@@ -254,22 +244,4 @@ export function provisionalChatTurnIds(
     ids.add(dispatching);
   }
   return ids;
-}
-
-export function turnMessages(
-  messages: readonly PersistedChatMessage[],
-  turnUserMessageId: string,
-  provisional: ReadonlySet<string>,
-): PersistedChatMessage[] | null {
-  const start = messages.findIndex(
-    (message) => message.id === turnUserMessageId && message.role === 'user',
-  );
-  if (start < 0) return null;
-  const turn: PersistedChatMessage[] = [];
-  for (const message of messages.slice(start + 1)) {
-    if (message.role === 'user' && provisional.has(message.id)) continue;
-    if (isUserTurnBoundary(message)) break;
-    turn.push(message);
-  }
-  return turn;
 }

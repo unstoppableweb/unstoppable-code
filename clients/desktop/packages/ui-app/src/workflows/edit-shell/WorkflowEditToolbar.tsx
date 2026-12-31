@@ -4,13 +4,30 @@ import type { JSX, Ref } from 'react';
 import { CustomizeBreadcrumbs } from '@canopy/ui-shared/components';
 
 export interface WorkflowEditToolbarProps {
+  /** Where the first crumb goes, e.g. `Workflows`. */
   readonly backLabel: string;
+  /** Leaves for the place `backLabel` names. */
   readonly onLeave: () => void;
+  /** The workflow's name, or `New workflow` for a draft. */
   readonly title: string;
+  /** `title` is user-authored: masked in session replay. */
   readonly privateTitle?: boolean;
+  /**
+   * Where the edit shell puts its actions (Run, Share, Save and the ⋯
+   * menu), so they sit in this bar.
+   */
   readonly actionsRef: Ref<HTMLDivElement>;
 }
 
+/**
+ * The bar across the top of a workflow's edit view (CAN-4319), in the top
+ * bar row other pages use: where the person is, `Workflows › Daily
+ * standup`, with the way back in its first crumb, and the workflow's
+ * actions. It spans the assistant and the editor below it.
+ *
+ * The bar sits in the window's drag band on desktop: the crumb and the
+ * actions opt out of it, and the rest still drags the window.
+ */
 export function WorkflowEditToolbar({
   backLabel,
   onLeave,

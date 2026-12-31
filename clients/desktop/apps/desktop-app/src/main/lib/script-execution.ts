@@ -41,6 +41,15 @@ import {
   withDaemonScriptRoute,
 } from './daemon-script-route-context';
 
+/*
+ * Electron main's callers of script execution (CAN-4143). A run is a
+ * `core.script.run` operation whose `worker.script.execute` dispatch runs on
+ * the local worker; stops and log reads go through `worker.script.*` on the
+ * dispatcher. Interactive scripts run the same way, in a terminal the
+ * worker owns for the worktree (CAN-5082).
+ */
+
+/** The trusted core caller the desktop's script callers act as. */
 const SCRIPT_CALLER: CanopyCallerDescriptor = {
   principalId: 'core',
   clientInstanceId: 'desktop-core',
@@ -54,26 +63,35 @@ export type ScriptInvocation = ScriptStartedEvent['invocation'];
 export interface DesktopScriptRun {
   projectId: string;
   worktreeId: string;
+  /** Where in the worktree it runs; the worker projects it to a checkout. */
   context: WorkerScriptContext;
   script: ScriptDescriptor;
   invocation: ScriptInvocation;
   command: string;
   shell?: CommandShellDefinition;
+  /** Null runs without a timeout. Interactive runs never time out. */
   timeoutSeconds: number | null;
   interactive: boolean;
   backgroundPriority?: boolean;
+  /** Names the run; minted when omitted. */
   runId?: string;
+  /**
+   * Admit the run under a ledger receipt keyed by `runId`, so a run already
+   * started under it, or under it for another script, starts nothing.
+   */
   keyed?: boolean;
   origin?: OperationOrigin;
 }
 
 export interface DesktopScriptRunObserver {
+  /** The process started; a launch failure finishes without it. */
   onProcessStarted?(): void;
   onLines?(lines: string[]): void;
 }
 
 export interface DesktopScriptRunOutcome {
   runId: string;
+  /** The run log the worker writes, or null when it could not start one. */
   logRef: ScriptRunLogRef | null;
   response: ScriptRunResponse;
 }
@@ -107,6 +125,13 @@ function toResponse(
   };
 }
 
+/**
+ * Runs `work` with the daemon script route open for main's own lifecycle
+ * work (CAN-4737), whoever started it; the route's platform and health
+ * checks still apply. Each run inside needs its own call: a route serves one.
+ * Teardown stays in process until D1: retrying an uncertain outcome needs the
+ * archive journal to keep the run's executionId.
+ */
 async function runInLifecycleDaemonScriptRoute<T>(
   work: () => Promise<T>,
 ): Promise<T> {
@@ -119,11 +144,17 @@ async function runInLifecycleDaemonScriptRoute<T>(
   ).value;
 }
 
+/**
+ * Run a script and keep it in the worktree's run log. Resolves once it ends;
+ * a stop or cancellation resolves as cancelled. Throws only when the worker
+ * could not run it at all, or when the host's worktree fences refuse it.
+ */
 export async function runDesktopScript(
   run: DesktopScriptRun,
   options: { signal?: AbortSignal; observer?: DesktopScriptRunObserver } = {},
 ): Promise<DesktopScriptRunOutcome> {
   const runId = run.runId ?? randomUUID();
+  // The host's worktree fences refuse a start before anything is recorded.
   assertWorkspaceTargetRuntimeStartAllowed(run.projectId, run.worktreeId);
   const pending = {
     projectId: run.projectId,
@@ -196,9 +227,15 @@ export async function runDesktopScript(
           },
         },
       );
+    // The daemon looks a shell up on its own PATH, not Electron's. Only macOS's
+    // default comes from the run's own SHELL, and only an absolute one: without
+    // it Electron falls back to bash, the daemon to the account's login shell.
+    // So only such a run goes (CAN-4737).
     const namesShell = Object.values(run.script.shell ?? {}).some(
       (shell) => shell !== undefined,
     );
+    // The run's SHELL: a secret's is unknown here; otherwise the user's
+    // public value, else Electron's own.
     const runShellIsAbsolute = (): boolean =>
       !bindings.some((binding) => binding.name === 'SHELL') &&
       isAbsolute(
@@ -264,6 +301,11 @@ const scope = (
   worktreeId,
 });
 
+/**
+ * A script key's latest run in the worktree's log, with its last lines. A
+ * window's read passes the caller main derived for it, so the daemon route
+ * applies (CAN-9913); main's own reads act as core.
+ */
 export function readScriptRun(
   request: {
     projectId: string;
@@ -284,6 +326,12 @@ export function readScriptRun(
   );
 }
 
+/**
+ * The keyed run started under an execution id, if any (CAN-5830): core's
+ * in-flight run or its operation found by the ledger receipt, and the run
+ * log's record when it is still the script key's latest run. A conflict is
+ * the id already used for another script.
+ */
 export async function findScriptRun(request: {
   projectId: string;
   worktreeId: string;
@@ -313,6 +361,7 @@ export async function findScriptRun(request: {
   };
 }
 
+/** Each script key's latest run in the worktree's log; `caller` as for {@link readScriptRun}. */
 export function listScriptRuns(
   request: {
     projectId: string;
@@ -344,6 +393,7 @@ const cancelledRunResult = (
   recorded: false,
 });
 
+/** Keys currently resolving secrets before dispatch for one worktree. */
 export function listPendingScriptKeysForWorktree(request: {
   projectId: string;
   worktreeId: string;
@@ -360,6 +410,11 @@ export function listPendingScriptKeysForWorktree(request: {
   return keys;
 }
 
+/**
+ * Stop a script key's runs, or one of them, and wait for each to end. Runs
+ * still waiting for admission or dispatch stop through core before they
+ * reach the worker; the rest stop on the worker.
+ */
 export async function cancelScriptRuns(request: {
   projectId: string;
   worktreeId: string;
@@ -413,12 +468,21 @@ export async function cancelScriptRuns(request: {
   return { stopped };
 }
 
+/** How an automation If Command gate's process ended. */
 export interface CommandGateEnd {
   exitCode: number | null;
+  /** Combined output, ending with the failure text when it could not start. */
   output: string;
   failure: ScriptProcessOutcome['failure'];
 }
 
+/**
+ * Run an automation If Command gate on the local worker: a `core.script.run`
+ * in the automation home with the login-shell environment and no run log.
+ * The gate applies its own timeout and output cap and stops the run through
+ * `signal`. An explicit `place` runs it in this process's worker with
+ * exactly that directory and environment, without a dispatch record.
+ */
 export async function runCommandGate(args: {
   command: string;
   place?: { cwd?: string; env?: NodeJS.ProcessEnv };
@@ -453,6 +517,8 @@ export async function runCommandGate(args: {
     workspaceId: undefined,
     worktreeId: undefined,
   });
+  // Secret-binding setup awaits and may have yielded to a shared update's
+  // rollback hold. Recheck before staging secrets or starting the command.
   assertCurrentScheduleStartAllowed();
   if (args.signal.aborted) return { exitCode: null, output: '', failure: null };
   const grant = getDesktopExecutionSecrets().stage(

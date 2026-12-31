@@ -14,6 +14,7 @@ import type {
 } from '@canopy/desktop-instrumentation';
 import type {
   ExecutionFailureCode,
+  IPCResult,
   PipelineTriggerType,
   StepResult,
 } from '@canopy/execution-engine/types/pipeline';
@@ -118,10 +119,13 @@ function buildExecutionContext(
       .length,
     skipped_job_count: jobs.filter((job) => job.conclusion === 'skipped')
       .length,
+    // Working time with whole-run pauses excluded, matching the run duration
+    // the UI and usage events report.
     duration_ms:
       state.completed_at !== undefined
         ? getExecutionRunDurationMs(state)
         : undefined,
+    // A closed code only, never the save error's text (CAN-7095).
     persist_failure_code: state.persist_failure_code,
     ...buildFailureContext(state),
   };
@@ -137,6 +141,7 @@ function isHostFailureReason(
   return typeof value === 'string' && HOST_FAILURE_REASONS.has(value);
 }
 
+/** The run's earliest-ended failed step, with its definition when known. */
 function firstFailedStep(
   state: ExecutionState,
 ): { step: StepResult; definition: NormalizedStep | undefined } | undefined {
@@ -162,6 +167,7 @@ function firstFailedStep(
   return first;
 }
 
+/** What kind of step failed, as a closed value. */
 function failedStepKind(
   step: StepResult,
   definition: NormalizedStep | undefined,
@@ -174,6 +180,11 @@ function failedStepKind(
   return uses.startsWith('builtin/') ? 'builtin' : 'action';
 }
 
+/**
+ * Why the run failed, in closed values only (CAN-7118): the engine's own
+ * failure when it threw, else its first failed step's origin and code, that
+ * step's typed host failure reason and its kind. Never an error's text.
+ */
 function buildFailureContext(
   state: ExecutionState,
 ): DesktopInstrumentationContext {
@@ -260,6 +271,7 @@ function shareFailureTelemetryContext(
         }
       : {};
   } catch {
+    // Enrichment must not replace an operation's result with a telemetry error.
     return {};
   }
 }
@@ -312,6 +324,49 @@ export async function withPipelineCrudTelemetry<T>(
   }
 }
 
+export function withPipelineCrudTelemetrySync<T extends IPCResult<unknown>>(
+  context: PipelineCrudTelemetryContext,
+  operation: () => T,
+): T {
+  const operationKey = getEphemeralOperationKey(context.action);
+  const baseContext = buildCrudContext(context);
+  startDesktopOperation(PIPELINE_CRUD_OPERATION_NAME, {
+    operationKey,
+    context: baseContext,
+  });
+
+  try {
+    const result = operation();
+    const resultContext: DesktopInstrumentationContext = {
+      ...baseContext,
+      status: result.success ? 'success' : 'failure',
+      result_count: getResultCount(result),
+      ...shareFailureTelemetryContext(result),
+    };
+    if (result.success) {
+      succeedDesktopOperation(PIPELINE_CRUD_OPERATION_NAME, {
+        operationKey,
+        context: resultContext,
+      });
+    } else {
+      failDesktopOperation(PIPELINE_CRUD_OPERATION_NAME, 'error', {
+        operationKey,
+        context: resultContext,
+      });
+    }
+    return result;
+  } catch (error) {
+    failDesktopOperation(PIPELINE_CRUD_OPERATION_NAME, 'error', {
+      operationKey,
+      context: {
+        ...baseContext,
+        status: 'failure',
+      },
+    });
+    throw error;
+  }
+}
+
 export function startPipelineExecutionTelemetry(state: ExecutionState): void {
   startDesktopOperation(PIPELINE_EXECUTION_OPERATION_NAME, {
     operationKey: getExecutionOperationKey(state.id),
@@ -341,6 +396,10 @@ export function finishPipelineExecutionTelemetry(state: ExecutionState): void {
   );
 }
 
+/**
+ * Stands in for the save's own error, which is gone by the time its run
+ * settles. Its text is fixed, and only its V8 frames leave the app.
+ */
 class PipelineStateSaveError extends Error {
   constructor() {
     super("Couldn't save a pipeline run's state");
@@ -348,6 +407,15 @@ class PipelineStateSaveError extends Error {
   }
 }
 
+/**
+ * Reports a settled run whose state a save could not write (CAN-7095) as one
+ * app error. It carries the closed code only, as its source and status: the
+ * save's error is gone by now, and its text, the run's error and its paths
+ * never leave. The frames are this report's own, so the error is told apart
+ * from other unexpected failures. A run whose saves all landed reports
+ * nothing, and neither does one the store refused because another owner holds
+ * it or this runner's lease ended: that owner's saved state stands (CAN-6198).
+ */
 export function reportPipelinePersistFailure(state: ExecutionState): void {
   const code = state.persist_failure_code;
   if (
@@ -374,9 +442,15 @@ export function reportPipelinePersistFailure(state: ExecutionState): void {
       ),
       { nativeError },
     );
-  } catch {}
+  } catch {
+    // Reporting never changes how the run settles.
+  }
 }
 
+/**
+ * Stands in for an engine or host-port error the run met (CAN-7118). Its
+ * text is fixed, and only its V8 frames leave the app.
+ */
 class PipelineEngineError extends Error {
   constructor() {
     super('A pipeline run met an internal error');
@@ -384,6 +458,12 @@ class PipelineEngineError extends Error {
   }
 }
 
+/**
+ * Reports an error the pipeline engine absorbed or failed a run with
+ * (CAN-7118) as one app error. It carries the closed site and code only, as
+ * its source and status: the error itself, its message and the run's paths
+ * never leave. The frames are this report's own, as for a failed save.
+ */
 export function reportPipelineEngineError(
   _error: unknown,
   context: {
@@ -410,5 +490,7 @@ export function reportPipelineEngineError(
       ),
       { nativeError },
     );
-  } catch {}
+  } catch {
+    // Reporting never changes how the run goes.
+  }
 }

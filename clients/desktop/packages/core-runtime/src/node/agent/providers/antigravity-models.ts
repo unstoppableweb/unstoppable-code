@@ -306,6 +306,8 @@ async function stopDirectChildTree(
     return;
   }
 
+  // Always run tree termination even if the root already exited: with
+  // `--process-per-session`, descendants may outlive the root process.
   if (killProcessTree) {
     await killProcessTree({ pid, mode: 'graceful' }).catch(() => undefined);
     if (platform !== 'win32') {
@@ -329,7 +331,9 @@ async function stopDirectChildTree(
     await runWindowsTaskkill(pid);
     try {
       child.kill('SIGKILL');
-    } catch {}
+    } catch {
+      // Already exited.
+    }
     await waitChildClosed();
     return;
   }
@@ -340,7 +344,9 @@ async function stopDirectChildTree(
     } catch {
       try {
         child.kill(sig);
-      } catch {}
+      } catch {
+        // Already exited.
+      }
     }
   };
 
@@ -500,6 +506,8 @@ function attachDirectChildProcess(
     return stopping;
   };
 
+  // Register writable and readable stream error listeners BEFORE the first
+  // write so asynchronous EPIPE/broken-pipe errors can never crash core-daemon.
   stdin.on('error', (error: Error) => {
     onClosed(error.message || 'Google runtime stdin pipe closed.');
     void stop();
@@ -558,14 +566,24 @@ export interface DiscoverAntigravityModelsAcpOptions {
   readonly extraArgs?: readonly string[];
   readonly env?: NodeJS.ProcessEnv;
   readonly windowsDenyCommand?: string;
+  /** Supervised process-tree services (Windows Job Object / POSIX group). */
   readonly executionProcesses?: PlatformExecutionProcessServices;
+  /** Optional process-tree killer used when `executionProcesses` is omitted. */
   readonly killProcessTree?: (
     request: PlatformKillTreeRequest,
   ) => Promise<PlatformKillTreeResult>;
+  /** Test seam for profile directory removal failure/retry testing. */
   readonly removeProfileDir?: (profileDir: string) => Promise<void>;
+  /** Reports profile cleanup failures that persist after retries. */
   readonly onCleanupError?: (error: unknown, profileDir: string) => void;
 }
 
+/**
+ * Runs a disposable, tool-free ACP discovery session against the verified
+ * Antigravity CLI executable inside an isolated ephemeral profile under
+ * `<dataRoot>/antigravity-runtime/.discovery/<uuid>`. Never touches
+ * `<dataRoot>/antigravity` (`antigravity_native_state`).
+ */
 export async function discoverAntigravityModelsOverAcp(
   options: DiscoverAntigravityModelsAcpOptions,
 ): Promise<WorkerAntigravityModelsDiscoverResult> {
@@ -643,6 +661,7 @@ export async function discoverAntigravityModelsOverAcp(
         return;
       }
       if (!isRecord(parsed)) return;
+      // Handle incoming permission requests by denying unconditionally.
       if (
         typeof parsed.method === 'string' &&
         (typeof parsed.id === 'number' || typeof parsed.id === 'string')
@@ -900,6 +919,8 @@ export async function discoverAntigravityModelsOverAcp(
       ...(transient ? { transientFailure: true } : {}),
     };
   } finally {
+    // Always await full process-tree teardown (including surviving descendants)
+    // BEFORE attempting to remove the disposable profile directory.
     if (procHandle) {
       await procHandle.stop().catch(() => undefined);
     }
@@ -938,6 +959,12 @@ export interface AntigravityModelsDiscoveryHostOptions {
   ) => Promise<WorkerAntigravityModelsDiscoverResult>;
 }
 
+/**
+ * Daemon-side Antigravity model catalog discovery coordinator. Runs
+ * preference checks, executable resolution/verification, and isolated ACP
+ * discovery under a single overall budget signal without touching
+ * `<dataRoot>/antigravity`.
+ */
 export function createAntigravityModelsDiscoveryHost(
   options: AntigravityModelsDiscoveryHostOptions,
 ): (

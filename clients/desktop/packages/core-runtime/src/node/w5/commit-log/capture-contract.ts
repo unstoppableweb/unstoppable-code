@@ -1,6 +1,7 @@
 import { isRecord } from './is-record';
 import { isSafeWorkspaceId, isWindowsDeviceName } from '../../identifiers';
 
+// Historical desktop slugs are ASCII; 255 bytes is the filesystem segment cap.
 export const W5_CAPTURE_WORKSPACE_ID_MAX = 255;
 export const W5_CAPTURE_KEY_MAX =
   'worktree:/'.length + W5_CAPTURE_WORKSPACE_ID_MAX + 256;
@@ -16,8 +17,13 @@ export type W5CaptureFile =
   | { readonly kind: 'index' | 'index-backup' }
   | { readonly kind: 'manifest' | 'worktrees'; readonly workspaceId: string };
 
+/**
+ * Unsupported hosts, and Windows hosts without a handle-confined reader,
+ * refuse before capture file opens.
+ */
 export interface W5CaptureRequest {
   readonly files: readonly W5CaptureFile[];
+  /** Discover both workspace files from the captured primary index, not a host read. */
   readonly discoverWorkspaces: boolean;
 }
 
@@ -30,14 +36,25 @@ export type W5FileImage = W5CaptureFile &
     | { readonly state: 'unreadable'; readonly reason: W5FileUnreadableReason }
   );
 
+/** One capture file read through a host's handle confinement. */
 export type W5ConfinedFileRead =
   | { readonly state: 'present'; readonly bytes: Uint8Array }
   | { readonly state: 'absent' }
   | { readonly state: 'unreadable'; readonly reason: W5FileUnreadableReason }
+  /** More than the `maxBytes` the read was allowed. */
   | { readonly state: 'too-large' }
+  /** The root did not open, or its handle failed mid-read: the whole capture refuses. */
   | { readonly state: 'root-unavailable' }
+  /** The root's handle names another path: the whole capture refuses. */
   | { readonly state: 'root-changed' };
 
+/**
+ * Windows capture reads (CAN-5202), supplied by the trusted host. `root` is
+ * the resolved trusted root; its opened handle must name exactly that path,
+ * or the read is `root-changed`. Each of `components` is opened relative to
+ * its parent's handle without following any reparse point, and any reparse
+ * point is `unsafe-path`.
+ */
 export interface W5ConfinedFileReader {
   read(
     root: string,
@@ -46,6 +63,7 @@ export interface W5ConfinedFileReader {
   ): Promise<W5ConfinedFileRead>;
 }
 
+/** Loads the host's reader on first use; null where the mechanism is unavailable. */
 export type W5ConfinedFileReaderSource = () => W5ConfinedFileReader | null;
 
 export interface W5FileLogEvidence {
@@ -56,25 +74,37 @@ export interface W5FileLogEvidence {
   readonly newFingerprint: string | null;
 }
 
+/** One captured path's whole retained decision chain, summarized in commit order. */
 export interface W5FileChainEvidence {
   readonly file: W5CaptureFile;
   readonly decisions: number;
+  /** The first retained decision replaced an absent file. */
   readonly startsAbsent: boolean;
+  /** Decisions whose preimage differs from the preceding decision's image, or is malformed. */
   readonly discontinuities: number;
 }
 
+/** A log identity: a lowercase UUID, as `randomUUID` writes it. */
 export const W5_CAPTURE_LOG_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export interface W5CaptureEvidence {
+  /** The log file captured; another id is another log, at any commit id. */
   readonly logId: string;
+  /** The allocation high-water mark, not the newest surviving commit. */
   readonly commitId: number;
+  /** Surviving commits; fewer than `commitId` means abandoned history. */
   readonly retainedCommits: number;
+  /** Committed or recovery-required decisions on any path. */
   readonly unresolvedCommits: number;
   readonly schemaVersion: number;
+  /** Only scopes represented by captured selectors; worktree lists include all child keys. */
   readonly revisions: Readonly<Record<string, number>>;
+  /** Per path: latest applied decision plus every unresolved decision, in commit order. */
   readonly files: readonly W5FileLogEvidence[];
+  /** Exactly one entry per captured path. */
   readonly chains: readonly W5FileChainEvidence[];
+  /** Retained log rows do not bind file images to resource revisions; see `eligibility.ts`. */
   readonly resourceRevisionEligibility: 'unproven';
 }
 
@@ -88,6 +118,7 @@ export interface W5CaptureResult {
   readonly log: W5CaptureEvidence;
 }
 
+/** A capture file's path components under its W5 root; the one projection. */
 export function w5CaptureFileComponents(
   file: W5CaptureFile,
 ): readonly string[] {
@@ -103,6 +134,7 @@ export function w5CaptureFileComponents(
   }
 }
 
+/** Matches the protocol's `CoreWorkspaceRecordsWorkspaceIdSchema`. */
 export function isW5CaptureWorkspaceId(value: unknown): value is string {
   return (
     isSafeWorkspaceId(value) ||
@@ -181,6 +213,7 @@ function imageFile(value: Record<string, unknown>): W5CaptureFile | undefined {
   return isW5CaptureFile(file) ? file : undefined;
 }
 
+/** Chains align one-to-one, in order, with the captured images. */
 function isChainFor(chain: unknown, image: unknown): boolean {
   if (!isChainEvidence(chain) || !isRecord(image)) return false;
   const file = imageFile(image);
@@ -191,6 +224,11 @@ function isChainFor(chain: unknown, image: unknown): boolean {
   );
 }
 
+/**
+ * Shape and decoded limits only; callers must enforce encoded response size.
+ * `canonical` names present images the caller already proved canonical: they
+ * skip the base64 round trip but still count against the byte limit.
+ */
 export function isW5CaptureResultShape(
   value: unknown,
   options: { readonly canonical?: (image: object) => boolean } = {},
@@ -307,6 +345,7 @@ export function isW5CaptureResult(value: unknown): value is W5CaptureResult {
   );
 }
 
+/** Structured clone drops freezing; freeze again at the host boundary. */
 export function freezeW5Capture(result: W5CaptureResult): W5CaptureResult {
   for (const file of result.files) Object.freeze(file);
   for (const row of [...result.log.files, ...result.log.chains]) {

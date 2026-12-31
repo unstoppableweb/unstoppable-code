@@ -13,12 +13,14 @@ import { statIfPresent } from './filesystem';
 import { inspectDestructiveJournals } from '../w5-destructive-journal';
 import { isAbandonedArchive } from './lifecycle-policy';
 
+/** Best-effort projection; canonical inspection/preparation still validates selections. */
 export async function selectedAbandonedArchivePaths(
   source: string,
   names: readonly string[],
 ): Promise<string[]> {
   if (!names.length) return [];
   const { records } = await inspectDestructiveJournals(source);
+  // Invalid payload evidence grants no omissions; keep its existing diagnostic path.
   return abandonedArchivePaths(
     source,
     records.flatMap(({ name, record }) =>
@@ -37,6 +39,7 @@ export async function selectedAbandonedArchivePaths(
   ).catch(() => []);
 }
 
+/** Exact omission inventory, frozen before construction; never follows payload links. */
 export async function abandonedArchivePaths(
   source: string,
   evidence: readonly Pick<
@@ -121,9 +124,11 @@ export async function abandonedArchivePaths(
       throw new Error(
         `Unreadable abandoned worktree membership: ${JSON.stringify(listPath)}`,
       );
+    // The journal holds a saved worktree reference: match by UUID or storage key.
     for (const row of list.worktrees.filter((row) =>
       isSavedReferenceOfWorktreeRow(row, worktreeId),
     ))
+      // Read rows are normalized to version 2.
       for (const path of relocationWorktreeOwnedPaths(
         JSON.stringify({ version: 2, worktrees: [row] }),
         workspaceId,
@@ -139,6 +144,7 @@ export async function abandonedArchivePaths(
   return [...paths];
 }
 
+/** Repository-discovery failures qualify; runtime/configuration failures do not. */
 export async function assertAbandonedCheckouts(
   source: string,
   paths: readonly string[],
@@ -173,6 +179,9 @@ export async function assertAbandonedCheckouts(
         error.code === 128 &&
         'stderr' in error &&
         typeof error.stderr === 'string' &&
+        // git 2.56 reports a `.git` file that points nowhere as "gitfile does
+        // not point to a valid repository"; earlier versions say "not a git
+        // repository".
         /^fatal: (?:not a git repository|invalid gitfile format|gitfile does not point to a valid repository)/m.test(
           error.stderr,
         )

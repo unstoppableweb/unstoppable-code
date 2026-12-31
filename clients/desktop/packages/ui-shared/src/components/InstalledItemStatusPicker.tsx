@@ -15,8 +15,25 @@ import {
 import { SettingsSelect } from '../primitives/SettingsSelect';
 import { Tooltip } from '../primitives/Tooltip';
 
+/**
+ * Active / Available / Disabled picker for one installed item (CAN-4255).
+ *
+ * Pure display: the host owns the status and the write. Each option pairs its
+ * glyph with a label and a one-line description, and the selected option
+ * carries a checkmark. A `disabledReason` renders the same trigger shape,
+ * disabled and without a menu; it stays focusable, and its reason shows on
+ * hover and keyboard focus and is the button's accessible description.
+ */
+
+/** A status, or a row whose status cannot be read. */
 export type InstalledItemStatusGlyph = InstalledItemStatus | 'unavailable';
 
+/**
+ * One glyph per state (CAN-4261, CAN-5309): filled green for Active, filled
+ * neutral for Available, an outline for Disabled, and a slashed outline for
+ * Unavailable. A dashed circle read as loading. A read-only status keeps its
+ * own glyph; the missing chevron and the tooltip say it cannot change.
+ */
 const STATUS_INK: Record<InstalledItemStatusGlyph, string> = {
   active: 'fg-success',
   available: 'fg-tertiary',
@@ -24,6 +41,11 @@ const STATUS_INK: Record<InstalledItemStatusGlyph, string> = {
   unavailable: 'fg-tertiary',
 };
 
+/**
+ * A state's icon in the picker, its menu and every status surface. New
+ * Customize (the `customize-discovery` Labs experiment) draws the shared
+ * `ItemStateMark`; with the experiment off the original dots stay.
+ */
 export function InstalledItemStatusIndicator({
   status,
   size = 14,
@@ -54,6 +76,7 @@ export type InstalledItemStatusChoice = (
   status: InstalledItemStatus,
 ) => void | Promise<InstalledItemMutationOutcome>;
 
+/** One picker choice at a time, shown only after the controller confirms a fresh read. */
 export function useInstalledItemStatusFeedback(
   currentStatus: (key: string) => InstalledItemStatus | undefined,
 ): {
@@ -96,16 +119,23 @@ export function useInstalledItemStatusFeedback(
 }
 
 export interface InstalledItemStatusPickerProps {
+  /** Names the item in the trigger's accessible name. */
   readonly itemName: string;
   readonly status: InstalledItemStatus;
+  /** Omit to render the current status read-only. */
   readonly onChange?: InstalledItemStatusChoice;
+  /** A write for this item is in flight. */
   readonly busy?: boolean;
+  /** Why the status cannot change here; shown on hover and focus. */
   readonly disabledReason?: string;
   readonly testId?: string;
+  /** The item's kind: a plugin has no On demand. */
   readonly targetKind?: InstalledItemTarget['kind'];
+  /** Names the listing when one row holds several statuses. */
   readonly prefix?: string;
 }
 
+/** The standard quiet dropdown, off, with its reason on hover and focus. */
 function LockedStatus({
   label,
   ariaLabel,
@@ -122,6 +152,7 @@ function LockedStatus({
       <span className="flex shrink-0">
         <SettingsSelect<string>
           appearance="quiet"
+          // The tooltip describes the trigger, so the reason is read on focus.
           aria-label={ariaLabel}
           data-testid={testId}
           readOnly
@@ -134,6 +165,10 @@ function LockedStatus({
   );
 }
 
+/**
+ * A row whose status cannot be read, or has none to set: the same dropdown
+ * as the picker, off, with the reason in its tooltip.
+ */
 export function InstalledItemStatusUnavailable({
   itemName,
   reason,
@@ -155,6 +190,11 @@ export function InstalledItemStatusUnavailable({
   );
 }
 
+/**
+ * Always on / On demand / Disabled for one installed item (CAN-4255): the
+ * standard quiet dropdown. Pure display: the host owns the status and the
+ * write. A status that cannot change keeps the control, off, with its reason.
+ */
 export function InstalledItemStatusPicker({
   itemName,
   status,
@@ -187,6 +227,8 @@ export function InstalledItemStatusPicker({
         busy={busy}
         value={status}
         options={INSTALLED_ITEM_STATUS_ORDER.filter(
+          // A harness loads every enabled plugin, so a plugin has no On
+          // demand; one already set that way keeps showing it.
           (option) =>
             option !== 'available' ||
             targetKind !== 'plugin' ||
@@ -195,6 +237,8 @@ export function InstalledItemStatusPicker({
           value: option,
           ...INSTALLED_ITEM_STATUS_COPY[option],
         }))}
+        // Display is scope-effective; the same choice can still save a
+        // different global intent than the project it inherits.
         reportSameValue
         onValueChange={(next): void =>
           feedback.choose('item', targetKind, next, onChange)

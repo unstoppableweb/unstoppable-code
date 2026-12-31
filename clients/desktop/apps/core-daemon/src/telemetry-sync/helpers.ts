@@ -46,7 +46,6 @@ import type {
   AgentAuditEventType,
 } from '@canopy/protocol/observability';
 import { redactSecrets } from '@canopy/protocol/secret-redaction';
-import { redactSerializedLines } from '@canopy/protocol/secret-redaction/json';
 import type { SpaceNotificationSource } from '@canopy/protocol/space-notifications';
 import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 
@@ -171,7 +170,7 @@ export function prepareTelemetryBody(
   maxBytes: number = MAX_TELEMETRY_BODY_BYTES,
   onClipped?: () => void,
 ): string {
-  const redacted = redactSerializedLines(text);
+  const redacted = redactSecrets(text);
   if (onClipped !== undefined && utf8ByteLength(redacted) > maxBytes) {
     onClipped();
   }
@@ -226,6 +225,10 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Resolve telemetry enforcement per organization from the daemon cloud-account
+ * snapshot (`record.account.enforcedSettings`).
+ */
 export function resolveTelemetryEnforcementByOrganizationFromAccount(
   account: unknown,
 ): StoredTelemetryEnforcementByOrganization {
@@ -524,9 +527,6 @@ function buildIngestPiece(
   if (isFirstPiece && request.attention !== undefined) {
     piece.attention = request.attention;
   }
-  if (isFirstPiece && request.decisionAlerts !== undefined) {
-    piece.decisionAlerts = request.decisionAlerts;
-  }
   return piece;
 }
 
@@ -697,21 +697,20 @@ function mapObservedCost(
   return result;
 }
 
+/**
+ * Whether an audit entry is an agent turn (as opposed to a non-turn audit
+ * event), whatever its provider: Share Run must not drop a real turn quietly.
+ */
 export function isTelemetryTurnAuditEntry(entry: AgentAuditEntry): boolean {
   return AUDIT_EVENT_TELEMETRY_MAPPING[entry.eventType] != null;
-}
-
-export interface MaskedTranscript {
-  readonly body: string;
-  readonly contentHash: string;
 }
 
 export function mapAuditEntryToTurnPayload(
   entry: AgentAuditEntry,
   options: {
-    readonly maskedTranscript?: MaskedTranscript;
     readonly transcriptBody?: string;
     readonly maxBodyBytes?: number;
+    /** Called when the body had to be clipped to `maxBodyBytes`. */
     readonly onBodyClipped?: () => void;
   } = {},
 ): TelemetryTurnPayload | null {
@@ -838,10 +837,6 @@ export function mapAuditEntryToTurnPayload(
       payload.contentHash = sha256(body);
     }
   }
-  if (options.maskedTranscript && options.maskedTranscript.body.length > 0) {
-    payload.body = options.maskedTranscript.body;
-    payload.contentHash = options.maskedTranscript.contentHash;
-  }
   return payload;
 }
 
@@ -864,6 +859,7 @@ export function mapTrackedPlanToPlanPayload(
     readonly clientChatId?: string;
     readonly maxBodyBytes?: number;
     readonly scrubBotMemory?: boolean;
+    /** Called when the body had to be clipped to `maxBodyBytes`. */
     readonly onBodyClipped?: () => void;
   } = {},
 ): TelemetryPlanPayload {
@@ -914,6 +910,12 @@ export function mapTrackedPlanToPlanPayload(
   };
 }
 
+/**
+ * Redact Bot memory blocks (`<local_memory>`), memory tool calls
+ * (`SaveMemory`, `SearchMemory`, `ReadMemory`), ID-linked results, and
+ * `local_memory` injected prompts from Bot or unknown-origin transcripts
+ * before upload (CAN-8201, CAN-9905).
+ */
 export function filterBotTranscriptLines(
   entry: Pick<AgentAuditEntry, 'projectId' | 'eventType'>,
   lines: readonly string[],

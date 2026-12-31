@@ -25,6 +25,11 @@ import type {
   UsageIndicatorContextBreakdown,
 } from './UsageIndicator';
 
+/**
+ * Popover contents before the first reply when the chat has no context window
+ * to draw an empty bar against. Points forward at what fills the meter rather
+ * than at the absence.
+ */
 const EMPTY_USAGE_HINT = 'Usage appears after the first reply.';
 
 function isEmptyUsage(usage: UsageIndicatorUsage): boolean {
@@ -36,6 +41,10 @@ function isEmptyUsage(usage: UsageIndicatorUsage): boolean {
   );
 }
 
+/**
+ * The context meter with a tick where long-context pricing starts, when the
+ * window reaches past it. Not a fill: a 1px tick 2px proud of the track.
+ */
 function ThresholdMeter({
   children,
   thresholdTokens,
@@ -65,6 +74,12 @@ function ThresholdMeter({
 }
 
 function PopoverDivider(): JSX.Element {
+  // A painted hairline rather than a border: one
+  // device pixel in the quietest line role, with 16px of room either side
+  // (the section gap plus the inset). The bottom inset takes a second
+  // hairline so the divider's box is whole CSS pixels: a half-pixel box
+  // shifts everything under it, and the footer band's own hairline then
+  // falls between device pixels and disappears.
   return (
     <div
       aria-hidden="true"
@@ -75,6 +90,7 @@ function PopoverDivider(): JSX.Element {
   );
 }
 
+/** A category's colour: a chart series for content, neutrals for the rest. */
 function contextCategoryColor(
   kind: UsageIndicatorContextBreakdown['categories'][number]['kind'],
   usedIndex: number,
@@ -95,6 +111,11 @@ function formatContextShare(tokens: number, maxTokens: number): string {
   return `${share.toFixed(1)}%`;
 }
 
+/**
+ * The context meter split into its categories: each part of the window in
+ * use takes its own series colour, the compaction reserve a neutral, and the
+ * free space stays the empty track.
+ */
 function ContextBreakdownMeter({
   breakdown,
 }: {
@@ -126,6 +147,11 @@ function ContextBreakdownMeter({
   );
 }
 
+/**
+ * The meter's legend: one row per category in the window with its tokens and
+ * share. Tool definitions that load only when needed take no room in the
+ * window, so they are left out.
+ */
 function ContextBreakdownList({
   breakdown,
 }: {
@@ -169,6 +195,11 @@ function usageDetailsPanelId(idPrefix: string, view: UsageDetailsView): string {
   return `${idPrefix}-panel-${view}`;
 }
 
+/**
+ * Which list the expanded popover shows, one at a time: what fills the
+ * context window, or the session's cost, turns, model and tokens. The shared
+ * segmented picker, as tabs across the popover's width.
+ */
 function UsageDetailsTabs({
   value,
   onChange,
@@ -197,6 +228,11 @@ function UsageDetailsTabs({
   );
 }
 
+// ---------------------------------------------------------------------------
+// UsagePopover — detail panel
+// ---------------------------------------------------------------------------
+
+/** Space between the meter and the popover when it is not aligned to a box. */
 const POPOVER_GAP = 8;
 
 export default function UsagePopover({
@@ -232,12 +268,20 @@ export default function UsagePopover({
   hideCost?: boolean;
   contextWindowControl?: ReactNode;
   longContextThresholdTokens?: number;
+  /** Escape, a press outside, or Tab closes the popover. */
   onClose: () => void;
   anchorRef: RefObject<HTMLDivElement | null>;
   alignRef?: RefObject<HTMLElement | null>;
+  /** The meter, which takes focus back when the popover closes. */
   returnFocusRef: RefObject<HTMLElement | null>;
   popoverRef: RefObject<HTMLDivElement | null>;
 }): JSX.Element {
+  // Codex app-server usage carries no cost of its own, so a Codex chat hides
+  // the row unless the host priced the turn itself: cloud Core bills every
+  // turn through the gateway and reports the figure regardless of harness.
+  // A credits-only account reads every amount in credits (CAN-6634). These
+  // rows carry no billing split, so everyone else reads USD; the host's cost
+  // row shows AI Credits work in credits from the chat's recorded billing.
   const currency = useCostCurrency();
   const formatChatCost = (usd: number): string =>
     currency.kind === 'credits' && currency.creditsOnly
@@ -253,17 +297,24 @@ export default function UsagePopover({
   const showCacheWrite =
     !isCodex && usage.cacheCreationInputTokens !== undefined;
 
+  // The session's figures fold under the Context row; without a
+  // context meter there is nothing to fold them under, so they show inline.
+  // Before the first reply every figure is 0, so none show at all.
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [detailsView, setDetailsView] = useState<UsageDetailsView>('context');
   const detailsId = useId();
   const hasFigures = !responseUsage && !isEmptyUsage(usage);
   const showFigures = hasFigures && (!showContextWindow || detailsOpen);
   const showSplit = detailsOpen && contextBreakdown !== undefined;
+  // Before the first reply the Context row stands at zero over an empty bar,
+  // so the popover keeps its shape. Without a window there is no bar to
+  // draw, and a hint says what will fill it.
   const beforeFirstReply =
     !responseUsage && isEmptyUsage(usage) && !showContextWindow;
   const showEmptyContext = beforeFirstReply && usage.contextWindow > 0;
   const showEmptyHint = beforeFirstReply && usage.contextWindow <= 0;
 
+  // The chat's cost, previewed under Context; the host supplies the row.
   const hasCostPreview =
     !hideCost &&
     costPreview !== undefined &&
@@ -312,11 +363,16 @@ export default function UsagePopover({
         if (!next) onClose();
       }}
       anchorRef={anchorRef}
+      // A host's align element (the composer box) sets the right edge, so
+      // the popover lines up with the box like the settings row's menus and
+      // joins them at their 4px gap; otherwise it hangs off the meter.
       {...(alignRef ? { alignRef } : {})}
       returnFocusRef={returnFocusRef}
       placement="top-right"
       gap={alignRef ? COMPOSER_ROW_MENU_GAP : POPOVER_GAP}
       interaction="manual"
+      // The context window control is operated from the keyboard too, so
+      // Tab cycles inside the popover instead of closing it.
       {...(contextWindowControl && !responseUsage ? { trapFocus: true } : {})}
       openOnArrowKeys={false}
       role="dialog"
@@ -324,9 +380,12 @@ export default function UsagePopover({
       padding="readout"
       data-canopy-browser-native-overlay="true"
       data-testid="usage-indicator-popover"
+      // A readout, not text to copy: no selection, as in the effort panel.
+      // 292px: the widest row (a weekly limit's name, its reset time and the
+      // percent) fits without truncating.
       className="w-73 select-none overflow-y-auto"
     >
-      <div className={`flex flex-col gap-3${onSeeDetails ? ' px-1' : ''}`}>
+      <div className="flex flex-col gap-3">
         {responseUsage && (
           <>
             <div className="flex flex-col gap-1">
@@ -423,6 +482,9 @@ export default function UsagePopover({
           </p>
         )}
         {showEmptyContext && (
+          // The Context row at zero. It names no window or share: a seeded
+          // window is the model's configuration, not what the runtime
+          // reported. There is nothing to expand yet, so no chevron.
           <div
             data-testid="usage-indicator-context-empty"
             className="flex flex-col gap-1.5"
@@ -443,6 +505,11 @@ export default function UsagePopover({
         )}
         {showContextWindow && (
           <div className="flex flex-col gap-1.5">
+            {/* No hover surface: the row's text brightens instead, and the
+                pickers' own chevron turns over as the details open.
+                "Context", not "Context window": at 292px the longest numbers
+                ("999.9k / 999.9k (100%)") and the chevron still fit on one
+                line beside it. */}
             <UsageExpandableRow
               label="Context"
               value={`${formatTokenCount(usage.contextTokens)} / ${formatTokenCount(usage.contextWindow)} (${formatUsagePercent(percentage)})`}
@@ -468,6 +535,8 @@ export default function UsagePopover({
         )}
         {!showContextWindow && costRow}
         {(showSplit || showFigures) && (
+          // What the Context row expands: with a category split, tabs
+          // between it and the session's figures; else the figures.
           <div
             id={detailsId}
             data-testid="usage-indicator-expanded"
@@ -480,6 +549,11 @@ export default function UsagePopover({
                   onChange={setDetailsView}
                   idPrefix={detailsId}
                 />
+                {/* Both lists share one cell, so the popover keeps its
+                    height as the tabs flip between them. They cross-fade
+                    with a 4px slide toward the side picked: the one leaving
+                    fades out in half the time the new one takes to settle,
+                    and stays visible until its fade ends. */}
                 <div className="grid">
                   <div
                     role="tabpanel"
@@ -518,6 +592,8 @@ export default function UsagePopover({
             )}
           </div>
         )}
+        {/* Cost follows Context and whatever Context expands, so each
+            row's details stay attached to it. */}
         {showContextWindow && costRow}
         {contextWindowControl && !responseUsage && (
           <>
@@ -532,16 +608,27 @@ export default function UsagePopover({
           </>
         )}
         {onSeeDetails && (
+          // A footer band under the popover's usual inset divider; the band
+          // takes the quaternary surface, bleeding past the popover's 12px inset. It
+          // stops one hairline short of the edge so the surface's inset rim
+          // (part of its shadow, painted under content) still shows, and its
+          // corners follow the surface's radius less that hairline.
           <div className="pt-1">
-            <div
-              aria-hidden="true"
-              className="h-[var(--border-hairline)] shrink-0 bg-line-quaternary"
-            />
-            <div className="-mx-4 mb-[calc(var(--border-hairline)-0.75rem)] flex flex-col overflow-hidden rounded-b-[calc(var(--radius-lg)-var(--border-hairline))]">
+            <div className="mx-[calc(var(--border-hairline)-0.75rem)] mb-[calc(var(--border-hairline)-0.75rem)] flex flex-col overflow-hidden rounded-b-[calc(var(--radius-lg)-var(--border-hairline))]">
+              <div
+                aria-hidden="true"
+                // Inset like the popover's other dividers: back to the 12px
+                // content edge from the band's near-full bleed.
+                className="mx-[calc(0.75rem-var(--border-hairline))] h-[var(--border-hairline)] shrink-0 bg-line-quaternary"
+              />
+              {/* The whole band is the link: hovering anywhere on it lights the
+                label and its chevron. The band's clipped corners would cut a
+                focus ring, so keyboard focus tints the band instead. */}
               <UsageActionRow
                 label="See detailed breakdown"
                 onClick={onSeeDetails}
                 testId="usage-indicator-see-details"
+                band
               />
             </div>
           </div>

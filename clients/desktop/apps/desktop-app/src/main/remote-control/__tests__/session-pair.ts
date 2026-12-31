@@ -15,6 +15,7 @@ import {
   type InMemoryRelayHub,
 } from './in-memory-relay';
 
+/** One computer on an in-memory relay, with its session manager. */
 export interface TestDevice {
   identity: DeviceKeyPair;
   endpoint: InMemoryRelayEndpoint;
@@ -56,6 +57,7 @@ export function createTestDevice(
   return { identity, endpoint, manager, incoming };
 }
 
+/** Opens a control session from `from` to `to`. */
 export async function openControlSession(
   from: TestDevice,
   to: TestDevice,

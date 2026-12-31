@@ -6,6 +6,7 @@ import {
   syncEffectiveBotsGateForDaemon,
 } from './daemon-bots-route';
 
+/** Only the proven owner can confirm pins. Never read the index in main. */
 export async function readBotSetupPinsInDaemon(
   projectIds: string[],
 ): Promise<string[]> {

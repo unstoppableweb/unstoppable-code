@@ -67,6 +67,7 @@ const LAB_ENTRY: UnifiedPluginEntry = {
   ref: { type: 'marketplace-plugin', marketplaceId: 'lab', pluginName: 'pr' },
 };
 
+/** The shared layout on its own: every fact slot, a row error and sections. */
 function LayoutPartsPage(): JSX.Element {
   return (
     <CapabilityDetailLayout
@@ -177,6 +178,7 @@ function readComponent(): Promise<null> {
   return Promise.resolve(null);
 }
 
+/** The installed plugin page: Codex setting and its failure on its row. */
 function InstalledPluginPage(): JSX.Element {
   return (
     <PluginDetailContent
@@ -243,6 +245,7 @@ const LAB_SKILL_ENTRY: UnifiedPluginEntry = {
   ref: { type: 'skill', sourceId: 'lab', skillName: 'review-diff' },
 };
 
+/** The installed skill page: Version row with an update, Plugin row. */
 function SkillPage(): JSX.Element {
   return (
     <SkillReadDetail
@@ -287,6 +290,7 @@ const LAB_MCP_ENTRY: UnifiedPluginEntry = mcpServerDetailEntry({
   url: 'https://mcp.example.com/mcp',
 });
 
+/** The installed MCP server page: Tools table and collapsed Configuration. */
 function McpPage(): JSX.Element {
   return (
     <CuratedMcpDetail
@@ -331,6 +335,7 @@ function McpPage(): JSX.Element {
   );
 }
 
+/** A local collection: members grouped with counts, no Name/Description boxes. */
 function CollectionPage(): JSX.Element {
   return (
     <CollectionReadDetail
@@ -403,6 +408,7 @@ const LAB_MARKETPLACE_STATE: UseMarketplaceSourcesResult = {
   dismissSourceMessage: noop,
 };
 
+/** A marketplace: Update in the action bar, a warning under the facts. */
 function MarketplacePage(): JSX.Element {
   return (
     <MarketplaceSourceDetail
@@ -413,6 +419,7 @@ function MarketplacePage(): JSX.Element {
   );
 }
 
+/** A workflow: Jobs table, collapsed YAML, Run with Open in editor. */
 function WorkflowPage(): JSX.Element {
   return (
     <PipelineReadDetail
@@ -473,6 +480,7 @@ const LAB_AUTOMATION: UnifiedPluginEntry = {
   ref: { type: 'automation', activityId: 'lab' },
 };
 
+/** A local automation: the tile's On as the primary, Update on its row. */
 function LocalAutomationPage(): JSX.Element {
   return (
     <AutomationReadDetail
@@ -527,6 +535,7 @@ function LocalAutomationPage(): JSX.Element {
   );
 }
 
+/** A team share: Add as the primary and the share's definition. */
 function SharedAutomationPage(): JSX.Element {
   const entry: UnifiedPluginEntry = {
     ...LAB_AUTOMATION,
@@ -587,6 +596,7 @@ const LAB_AGENT: UnifiedPluginEntry = {
   ref: { type: 'local-agent', agentId: 'agent_model_code_reviewer' },
 };
 
+/** A local agent: Edit beside the tile's Installed, Instructions collapsed. */
 function AgentPage(): JSX.Element {
   return (
     <AgentReadDetail
@@ -631,6 +641,7 @@ function AgentPage(): JSX.Element {
   );
 }
 
+/** A team share still loading its definition. */
 function SharedAgentPage(): JSX.Element {
   const entry: UnifiedPluginEntry = {
     ...LAB_AGENT,
@@ -672,6 +683,7 @@ function SharedAgentPage(): JSX.Element {
   );
 }
 
+/** Related, last on every page: why each item is listed, in its row. */
 function RelatedPage(): JSX.Element {
   return (
     <CustomizeRelatedSection
@@ -696,6 +708,7 @@ function RelatedPage(): JSX.Element {
   );
 }
 
+/** The catalog plugin page (not added yet), with Add as its primary. */
 function CatalogPluginPage(): JSX.Element {
   return (
     <div className="flex flex-col gap-4">
@@ -736,6 +749,10 @@ function CatalogPluginPage(): JSX.Element {
   );
 }
 
+/**
+ * New Customize's detail pages on the shared `CapabilityDetailLayout`: one
+ * header, facts in the fixed order, Works with, Contents and Docs.
+ */
 export function CustomizeDetailPagesSpecimen(): JSX.Element {
   return (
     <CustomizeDiscoveryProvider>

@@ -3,6 +3,11 @@ import type {
   AgentAuditToolCounts,
 } from '@canopy/desktop-shared/types';
 
+/**
+ * Plain audit entries the loading skeleton measures. They never show:
+ * skullet draws over them, unseen and inert.
+ */
+
 const NO_TOOL_USES: AgentAuditToolCounts = {
   thinking: 0,
   bash: 0,

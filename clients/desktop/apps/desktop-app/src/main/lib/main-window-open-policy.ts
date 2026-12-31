@@ -11,6 +11,7 @@ export function isSafeExternalUrl(url: string): boolean {
     const parsed = new URL(url);
     return SAFE_EXTERNAL_URL_SCHEMES.has(parsed.protocol);
   } catch {
+    // Malformed URL — do not open
     return false;
   }
 }
@@ -65,6 +66,8 @@ export function decideMainWindowOpenAction<
   details: Pick<HandlerDetails, 'url' | 'frameName' | 'disposition'>,
   deps: MainWindowOpenPolicyDeps<TWindow, TSlot>,
 ): MainWindowOpenDecision {
+  // Only the main renderer may open a recognized same-origin layer.
+  // Everything else falls through to the existing aux/deny-all policy.
   const openerWindow = deps.currentMainWindow;
   if (openerWindow === deps.layerOpenerWindow && !openerWindow.isDestroyed()) {
     const slot = deps.decideOverlayLayerWindowOpen(
@@ -80,11 +83,13 @@ export function decideMainWindowOpenAction<
     }
   }
 
+  // Panel pull-outs retain their existing narrow about:blank allow path.
   const auxWebContentsId = openerWindow?.webContents.id;
   const auxDecision = deps.decidePanelAuxWindowOpen(
     details,
     auxWebContentsId,
     auxWebContentsId,
+    // The pull-out opens at the main window's interface scale.
     { zoomFactor: openerWindow?.webContents.getZoomFactor() },
   );
   if (auxDecision) {

@@ -35,20 +35,24 @@ import { pickStoredKeys, type WithStoredKeys } from './preserve-stored-keys';
 const CHECKED_CLIENT_LOCAL_KEYS =
   CLIENT_LOCAL_PREFERENCE_KEYS satisfies readonly (keyof PreferencesData)[];
 
+/** Window geometry, appearance and pure view state: this client's own document (CAN-4472). */
 export type ClientLocalPreferences = Pick<
   PreferencesData,
   ClientLocalPreferenceKey
 >;
 
+/** Everything but the client-local keys: the domain preferences document. */
 export type DomainPreferencesData = Omit<
   PreferencesData,
   ClientLocalPreferenceKey
 >;
+/** The domain document as stored, with its frozen copy of client-local keys. */
 export type StoredDomainPreferences = WithStoredKeys<
   DomainPreferencesData,
   ClientLocalPreferenceKey
 >;
 
+/** The client-local values a stored domain document still holds, as stored. */
 export function storedClientLocalValues(
   domain: StoredDomainPreferences,
 ): Record<string, unknown> {
@@ -104,6 +108,7 @@ export function isConfigReadOnlyPreferenceNamespace(
   );
 }
 
+/** Projects one writable preference namespace as `core.config.get` returns it. */
 export function projectConfigPreferenceNamespace(
   namespace: ConfigPreferenceNamespace,
   preferences: DomainPreferencesData,
@@ -151,6 +156,7 @@ export function projectConfigPreferenceNamespace(
   }
 }
 
+/** Projects the read-only `onboardingTips` or `suggestions` namespace. */
 export function projectReadOnlyPreferenceNamespace(
   namespace: ConfigReadOnlyPreferenceNamespace,
   preferences: DomainPreferencesData,
@@ -170,6 +176,7 @@ export function projectReadOnlyPreferenceNamespace(
   );
 }
 
+/** Projects the `git` namespace; calls `githubUsername` only in `github` prefix mode. */
 export async function projectConfigGitNamespace(
   preferences: DomainPreferencesData,
   githubUsername?: () => Promise<string | null>,
@@ -210,6 +217,7 @@ export async function projectConfigGitNamespace(
   });
 }
 
+/** Matches `catalogContentRevision`: 52 safe bits of SHA-256 over `stableStringify(value)`. */
 function configContentRevision(value: unknown): number {
   return Number.parseInt(
     createHash('sha256')
@@ -220,6 +228,7 @@ function configContentRevision(value: unknown): number {
   );
 }
 
+/** Formats one `core.config.get` response with its canonical content revision. */
 export function configNamespaceDocument(
   namespace: string,
   value: ConfigGetResult['value'],
@@ -270,6 +279,7 @@ export interface CoreConfigNamespaceReadHost {
   githubUsername?: () => Promise<string | null>;
 }
 
+/** Evaluates `core.config.get` for global desktop config namespaces. */
 export async function readConfigNamespaceDocument(
   host: CoreConfigNamespaceReadHost,
   params: {
@@ -294,6 +304,8 @@ export async function readConfigNamespaceDocument(
     );
   }
   if (isConfigReadOnlyPreferenceNamespace(namespace)) {
+    // Read first: the daemon's read-only host populates `lastServed` during
+    // `readPreferences()` so `preferencesLoadFailed()` judges this exact read.
     const preferences = await host.readPreferences();
     if (await host.preferencesLoadFailed()) {
       throw configUnavailableStateError(

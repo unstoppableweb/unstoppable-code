@@ -42,8 +42,13 @@ import {
 import { MCP_WORKSPACE_DEFAULTS_HINT } from './accountMcpRows';
 
 const PROJECTS_NOUN = WORKSPACE_LABEL_PLURAL.toLowerCase();
+/** The menu scrolls past this height (about eight rows). */
 const MENU_HEIGHT = 320;
 
+/**
+ * The host's writes. Each resolves once saved and throws when refused; the
+ * editor then reads again and shows what is left to save.
+ */
 export type McpAccountProjectsWriter<
   D extends McpAccountProjectDefaults = McpAccountProjectDefaults,
 > = McpAccountProjectsEffects<D>;
@@ -52,15 +57,25 @@ export interface McpAccountProjectsSectionProps<
   D extends McpAccountProjectDefaults = McpAccountProjectDefaults,
 > {
   readonly target: McpAccountProjectsTarget;
+  /** The selected scope's projects on this host, as last read. */
   readonly projects: readonly McpAccountProjectInput<D>[];
+  /**
+   * "All projects" for the selected scope, when the host can read and change
+   * it. Without it the editor adds and removes the server project by project.
+   */
   readonly scope: McpAccountProjectsScope | null;
+  /** `Personal` or the organization's name. */
   readonly scopeLabel: string;
+  /** The account all projects use now, when it is another one. */
   readonly holderName?: string;
   readonly loading?: boolean;
+  /** The projects couldn't be read. */
   readonly loadError?: string | null;
   readonly onRetryLoad?: () => void;
   readonly writer: McpAccountProjectsWriter<D>;
+  /** Reads projects and the scope again; resolves once the new read is shown. */
   readonly onSaved: () => Promise<void> | void;
+  /** The error a failed write shows; the host words its own refusals. */
   readonly describeError?: (error: unknown) => string;
   readonly testId: string;
 }
@@ -80,6 +95,13 @@ function defaultErrorText(): string {
   return `Some changes weren't saved. Check the ${PROJECTS_NOUN} below and try again.`;
 }
 
+/**
+ * Where an account is used across the selected scope's projects (CAN-8553):
+ * a menu of the scope's projects, ticked where they use it, and whether new
+ * projects get it (the scope's claim, CAN-8552). Changes are staged against
+ * the read they were made on and saved together as the menu closes; a save
+ * refused part way shows what is left.
+ */
 export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
   target,
   projects,
@@ -100,6 +122,7 @@ export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
   );
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The plan waiting on Replace, when it claims over another account.
   const [confirmReplace, setConfirmReplace] =
     useState<McpAccountProjectsDraft<D> | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -110,6 +133,8 @@ export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
     () => mcpAccountProjectsDraft(target, scope, projects, newClaimId()),
     [projects, scope, target],
   );
+  // The newest read, for a save planned after reading again: set before the
+  // host's reread resolves, which it does from its own effect.
   const latest = useRef(live);
   useEffect(() => {
     latest.current = live;
@@ -137,6 +162,8 @@ export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
   const run = async (stagedPlan: McpAccountProjectsDraft<D>): Promise<void> => {
     setPending(true);
     setError(null);
+    // Read again first, so a fill that landed since the staged read is saved
+    // over (CAN-10136). Without that read the save plans from what was staged.
     const reread = await Promise.resolve()
       .then(onSaved)
       .then(
@@ -155,6 +182,9 @@ export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
     } catch (refused) {
       failure = refused;
     }
+    // Locked until the next read is shown, so nothing flips back to the old
+    // one or saves against it. What landed stays; after a refusal the rest
+    // is planned again from that read.
     try {
       await onSaved();
     } catch {
@@ -173,6 +203,8 @@ export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
     else void run(plan);
   };
 
+  // The trigger says what the account reaches: all projects (and how many
+  // are left out), or how many projects tick it.
   const ticked = rows.filter((row) => mcpAccountProjectChecked(row, draft));
   const leftOut = rows.length - ticked.length;
   const summary = loading
@@ -182,6 +214,8 @@ export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
       : ticked.length === 0
         ? `No ${PROJECTS_NOUN}`
         : `${String(ticked.length)}/${String(rows.length)} ${PROJECTS_NOUN}`;
+  // New projects on or off, from the checkbox under the list: saved with
+  // the rest as the menu closes, and the projects keep their ticks.
   const toggleNewProjects = (): void =>
     stage((next) => ({
       ...next,
@@ -190,11 +224,14 @@ export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
         rows.map((row) => [row.id, mcpAccountProjectChecked(row, next)]),
       ),
     }));
+  // The menu's changes are saved once, as it closes.
   const closeMenu = (): void => {
     setMenuOpen(false);
     if (changeCount > 0) save();
   };
 
+  // The menu's button says how many projects use the account; in an
+  // account's row it sits beside the name (CAN-8552).
   const rowSlots = useAccountRowSlots();
   const trigger = (
     <Button
@@ -259,6 +296,8 @@ export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
                       checked: { ...next.checked, [row.id]: !checked },
                     }))
                   }
+                  // Positional: a project id is user-derived, and replay
+                  // records attributes.
                   data-testid={`${testId}-row-${String(index)}`}
                 >
                   <PickerOptionContent>
@@ -276,6 +315,8 @@ export function McpAccountProjectsSection<D extends McpAccountProjectDefaults>({
           </>
         ) : null}
         {scope ? (
+          // Whether new projects get the account: checked while it is the
+          // scope's (the claim).
           <PickerFooter>
             <div className="px-2 py-1">
               <ChoiceField

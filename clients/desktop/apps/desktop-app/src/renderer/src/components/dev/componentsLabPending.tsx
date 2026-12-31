@@ -65,6 +65,7 @@ function PendingCard({
   );
 }
 
+/** The UI still waiting to be unified, from the standardization audit. */
 export function PendingSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-8">

@@ -20,6 +20,7 @@ import {
 } from './filesystem';
 import { internalRootMigrationProgress } from './progress';
 
+/** Raw JSON only: execution parsing would discard old-root recovery transcripts. */
 function rebaseRecord(
   state: Record<string, unknown>,
   source: string,
@@ -94,6 +95,7 @@ function rebaseRecord(
     for (const job of Object.values(state.jobs)) result(job);
 }
 
+/** Called only under the offline migration's cold proof and coordination lock. */
 export async function relocateInternalRootPipelineRecords(
   identity: InternalRootIdentity,
   workingRoot: string,
@@ -184,6 +186,7 @@ export async function relocateInternalRootPipelineRecords(
   return { inspected, updated: images.length };
 }
 
+/** Recovery for completed migrations; never rebuilds or reads the retained source. */
 export async function repairCompletedInternalRootPipelineRecords(options: {
   readonly identity: InternalRootIdentity;
   readonly worker: InternalRootMigrationWorker;

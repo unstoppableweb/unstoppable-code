@@ -68,8 +68,11 @@ const VOID_ELEMENTS = new Set([
   'wbr',
 ]);
 
+/** Compacts whitespace and bounds model text like the in-page preload helper. */
+/** Longest node text the page model keeps. */
 export const MODEL_TEXT_LIMIT = 120;
 
+/** Stands in for an attribute value the page model withholds. */
 export const REDACTED_ATTRIBUTE_VALUE = '[redacted]';
 
 export function compactText(
@@ -79,8 +82,10 @@ export function compactText(
   return (value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
+/** Reads one attribute by lowercase name. */
 export type AttributeReader = (name: string) => string | undefined;
 
+/** The preload's `roleFor`, over a tag name and its attributes. */
 export function roleForAttributes(
   tagName: string,
   read: AttributeReader,
@@ -103,10 +108,13 @@ export function roleForAttributes(
     if (type === 'range') return 'slider';
     return 'textbox';
   }
+  // Beyond the preload: roles agents target that are not controls. Images
+  // keep no role, so their locators stay getByAltText.
   if (/^h[1-6]$/.test(tag)) return 'heading';
   return IMPLICIT_LANDMARK_ROLES.get(tag);
 }
 
+// A Map, so a tag named like an Object.prototype member is never a role.
 const IMPLICIT_LANDMARK_ROLES = new Map<string, string>([
   ['main', 'main'],
   ['nav', 'navigation'],
@@ -118,6 +126,7 @@ const IMPLICIT_LANDMARK_ROLES = new Map<string, string>([
 ]);
 const AUTHOR_NAMED_ROLES = new Set(IMPLICIT_LANDMARK_ROLES.values());
 
+/** The deleted preload's `isInteractiveElement`, over a tag name and its attributes. */
 export function isInteractiveAttributes(
   tagName: string,
   read: AttributeReader,
@@ -139,6 +148,7 @@ export function isInteractiveAttributes(
   return role !== undefined && INTERACTIVE_ROLES.has(role.toLowerCase());
 }
 
+/** Reads attributes case-insensitively, like `getAttribute` in HTML. */
 export function attributeReader(
   attributes: Record<string, string>,
 ): AttributeReader {
@@ -154,10 +164,12 @@ export function attributeReader(
   };
 }
 
+/** Returns the preload-compatible semantic role for a frozen model node. */
 export function roleFor(node: PageModelNode): string | undefined {
   return roleForAttributes(node.tagName, (name) => attribute(node, name));
 }
 
+/** Returns the preload-compatible HTML input type, when the node has one. */
 export function inputTypeFor(node: PageModelNode): string | undefined {
   const tag = node.tagName.toLowerCase();
   if (tag === 'input') return (attribute(node, 'type') ?? 'text').toLowerCase();
@@ -168,10 +180,16 @@ export function inputTypeFor(node: PageModelNode): string | undefined {
   return undefined;
 }
 
+/** Returns true for the interactive element shapes recognized by the preload. */
 export function isInteractiveElement(node: PageModelNode): boolean {
   return isInteractiveAttributes(node.tagName, (name) => attribute(node, name));
 }
 
+/**
+ * Mirrors the deleted preload's self-node hidden test. Computed styles account
+ * for inherited visibility, but ancestor attributes are deliberately ignored.
+ * A node whose missing-layout style read was skipped counts as hidden.
+ */
 export function isHiddenElement(node: PageModelNode): boolean {
   if (node.styleUnknown === true) return true;
   if (attribute(node, 'hidden') !== undefined) return true;
@@ -182,6 +200,7 @@ export function isHiddenElement(node: PageModelNode): boolean {
   );
 }
 
+/** Returns redaction-safe associated label text for an element. */
 export function labelTextForControl(
   model: BrowserPageModel,
   node: PageModelNode,
@@ -213,6 +232,10 @@ export function labelTextForControl(
 
 const accessibleNames = new WeakMap<PageModelNode, string>();
 
+/**
+ * Returns the preload-compatible accessible name without reading live DOM.
+ * A model is frozen once built, so each node's name is computed once.
+ */
 export function accessibleName(
   model: BrowserPageModel,
   node: PageModelNode,
@@ -253,10 +276,16 @@ function computeAccessibleName(
   );
 }
 
+/** True when the node or its subtree contains data withheld from page text. */
 export function hasRedactedContent(node: PageModelNode): boolean {
   return node.secret || node.insideSecretSelect || node.hasSecretDescendant;
 }
 
+/**
+ * Returns locator candidates in preload order, as page-level strings. On a
+ * page with shadow roots or frames they are scoped and verified by
+ * `locatorCandidatesFor` before use.
+ */
 export function generateLocatorCandidates(
   model: BrowserPageModel,
   node: PageModelNode,
@@ -288,6 +317,7 @@ export function generateLocatorCandidates(
 
   const role = roleFor(node);
   const name = accessibleName(model, node);
+  // Playwright names list and landmark roles only from author labels.
   const authorNamed =
     !!attribute(node, 'aria-label')?.trim() ||
     !!attribute(node, 'aria-labelledby')?.trim();
@@ -389,6 +419,7 @@ export function generateLocatorCandidates(
   return candidates;
 }
 
+/** Returns the node's generated structural CSS selector. */
 export function uniqueCssSelector(
   model: BrowserPageModel,
   node: PageModelNode,
@@ -424,6 +455,7 @@ export function uniqueCssSelector(
   return selector || node.tagName.toLowerCase();
 }
 
+/** Returns the tag-only DOM path used by the preload inspection fallback. */
 export function domPathForNode(
   model: BrowserPageModel,
   node: PageModelNode,
@@ -447,6 +479,11 @@ export function domPathForNode(
   return parts;
 }
 
+/**
+ * Builds conservative outerHTML from already-redacted model data. No text is
+ * written below an element that is secret or contains a secret control: a
+ * page can mirror a secret value into nearby text.
+ */
 export function safeOuterHtml(
   model: BrowserPageModel,
   node: PageModelNode,
@@ -650,6 +687,7 @@ function attribute(node: PageModelNode, name: string): string | undefined {
   return normalizedAttributesFor(node).get(name.toLowerCase());
 }
 
+/** Reads a frozen model attribute without re-decoding or consulting live DOM. */
 export function attributeForNode(
   node: PageModelNode,
   name: string,
@@ -697,6 +735,7 @@ function valueKey(attributeName: string, value: string): string {
   return `${attributeName}\u0000${value}`;
 }
 
+/** `CSS.escape`, with a spec port where the global is unavailable. */
 export function cssEscape(value: string): string {
   if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
     return CSS.escape(value);
@@ -740,6 +779,7 @@ export function cssEscape(value: string): string {
   return escaped;
 }
 
+/** Quotes a locator argument the way the preload does, line breaks included. */
 export function quote(value: string): string {
   const escaped = value
     .replace(/\\/g, '\\\\')
@@ -811,6 +851,7 @@ function structuralPathIsUnique(
   return false;
 }
 
+/** Returns the node's full structural path from its document or shadow root. */
 export function domPathSelector(
   model: BrowserPageModel,
   node: PageModelNode,

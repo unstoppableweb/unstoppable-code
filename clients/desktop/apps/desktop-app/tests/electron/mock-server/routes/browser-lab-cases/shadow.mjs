@@ -1,5 +1,12 @@
+// Browser Lab interaction case `shadow` (CAN-1570).
+
 const ENTRY_PATH = '/browser-lab/shadow';
 
+// Synthetic values only. Mirrors remain inside secret controls/ancestors rather
+// than unrelated public text, so these exercise the intended B1 propagation.
+// The mirror textarea is secret by its autocomplete token (main-frame rules
+// apply to textareas in every scope); the note textarea is ordinary page data
+// whose `canopy-visible-note-*` value must be readable.
 function seededSecretMarkup(prefix, first, card) {
   const password = `canopy-seeded-secret-${first}`;
   const otp = `canopy-seeded-secret-${first + 1}`;
@@ -38,6 +45,8 @@ const SHADOW_SCRIPT = `(() => {
   'use strict';
 
   const revealSeededPasswords = (root) => {
+    // This runs in the initial inline script, before any model observation. No
+    // timer or user action may be needed to reveal the original password.
     root.querySelectorAll('[data-browser-lab-seeded-password]').forEach((input) => {
       input.value = input.defaultValue;
       input.type = 'text';

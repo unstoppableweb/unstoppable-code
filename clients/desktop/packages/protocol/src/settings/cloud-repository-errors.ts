@@ -1,3 +1,24 @@
+// ---------------------------------------------------------------------------
+// Repository-backed cloud projects: typed errors (REG-3021).
+//
+// Moved verbatim from `apps/web/src/lib/cloud/cloud-repository-errors.ts`,
+// which re-exports it.
+//
+// Browser-safe: no server imports. Services throw `CloudRepositoryError` for
+// expected repository outcomes and the existing `GitHubCloudConnectionError`
+// for connection outcomes (never an alias of one). Routes serialize either as
+// the cloud envelope `{ error: { code, message, details?, retryable? } }`
+// through `toCloudRepositoryErrorBody`; the client reads it back with
+// `readCloudRepositoryErrorBody`, which trusts only an allowlisted code and
+// allowlisted details. Messages are fixed copy: never a provider message,
+// token, credential-bearing URL or manifest content.
+//
+// `retryable` is attached only for known transient or repairable states:
+// a busy setup, a failed setup Retry setup can resume, and GitHub's rate
+// limit, outage and pending adoption. Everything else needs a different
+// request or a fix outside this flow.
+// ---------------------------------------------------------------------------
+
 import { MEMBER_ORG_PROJECT_LIMIT } from '../org-projects';
 import {
   GITHUB_CLOUD_ERROR_COPY,
@@ -105,15 +126,23 @@ export const CLOUD_REPOSITORY_ERROR_COPY: Readonly<
     "Couldn't finish setting up this project. Try again to continue.",
   'cloud-repository-not-ready':
     "This project isn't set up yet. Finish setup in project settings, then try again.",
+  // The one server refusal under this code is project-scoped file work in a
+  // repository project (REG-3022, D9), whatever its setup state: a READY
+  // project reads it too, so it names the files and says nothing of setup or
+  // chats. Client gates for an unfinished setup or an unreadable row own
+  // their copy (`cloud-workspace-execution.ts`) and never borrow this one.
   'cloud-repository-execution-unavailable':
     "Shared project files aren't available for repository projects. Use the files in a worktree.",
   'cloud-repository-org-github-not-connected':
     'Connect GitHub for this organization first. An organization admin can do that in Organization settings.',
   'cloud-repository-outside-organization':
     "This repository is outside the organization's GitHub installation. Pick one of the organization's repositories.",
+  // Desktop's copy for the same refusals of a member project create.
   'cloud-repository-org-unavailable':
     "You can't create projects in this organization right now.",
   'cloud-repository-member-project-limit': `You've reached the limit of ${MEMBER_ORG_PROJECT_LIMIT} cloud projects in this organization. Delete one to make another.`,
+  // Desktop gives a member one copy of an organization project; the refusal
+  // carries that copy's `details.workspaceId` so a host can open it.
   'cloud-repository-org-copy-exists':
     "You already have this repository in this organization's cloud projects.",
 };
@@ -151,6 +180,7 @@ export const CLOUD_REPOSITORY_ERROR_RETRYABLE: Readonly<
   'cloud-repository-org-copy-exists': false,
 };
 
+/** Transient GitHub connection outcomes; the rest need the user to act. */
 const GITHUB_CLOUD_ERROR_RETRYABLE: Readonly<
   Record<GitHubCloudErrorCode, boolean>
 > = {
@@ -189,15 +219,30 @@ export function isCloudRepositoryFailureRetryable(
     : GITHUB_CLOUD_ERROR_RETRYABLE[code];
 }
 
+/**
+ * Whether a project whose setup FAILED with this code offers Retry setup,
+ * possibly after the user repairs their GitHub connection, the app
+ * installation or their repository access. This is the repository DTO's
+ * `provisioning.retryable`; it is deliberately broader than
+ * `isCloudRepositoryFailureRetryable` (the same request may succeed without
+ * any user action), which stays the error envelope's meaning.
+ *
+ * Never offered for a different repository (identity changed, owner
+ * mismatch), a conflicting cloud setup, an uncertain Create new, or for codes
+ * a retry cannot change: request-level refusals and the frozen manifest (a
+ * retry replays the stored snapshot, never the branch).
+ */
 export const CLOUD_REPOSITORY_RETRY_SETUP_OFFERED: Readonly<
   Record<CloudRepositoryFailureCode, boolean>
 > = {
+  // Transient.
   'cloud-repository-provisioning-in-progress': true,
   'cloud-repository-provisioning-failed': true,
   'github-rate-limited': true,
   'github-unavailable': true,
   'github-cloud-adoption-pending': true,
   'github-cloud-operation-superseded': true,
+  // Repairable connection or installation access.
   'github-cloud-disconnected': true,
   'github-cloud-needs-reauth': true,
   'github-cloud-needs-install': true,
@@ -205,19 +250,23 @@ export const CLOUD_REPOSITORY_RETRY_SETUP_OFFERED: Readonly<
   'github-cloud-state-invalid': true,
   'cloud-repository-not-installed': true,
   'cloud-repository-forbidden': true,
+  // Repairable repository access on GitHub.
   'cloud-repository-not-found': true,
   'cloud-repository-read-only': true,
   'cloud-repository-archived': true,
+  // Not this repository or not this setup any more.
   'cloud-repository-identity-changed': false,
   'cloud-repository-owner-mismatch': false,
   'cloud-repository-template-conflict': false,
   'cloud-repository-creation-uncertain': false,
   'cloud-repository-idempotency-conflict': false,
+  // Fixed by the stored request or snapshot, which a retry replays.
   'cloud-repository-empty': false,
   'cloud-repository-manifest-invalid': false,
   'cloud-repository-manifest-unsupported': false,
   'cloud-repository-multi-repo-unsupported': false,
   'cloud-repository-name-taken': false,
+  // Request-level refusals, never a stored setup failure.
   'cloud-repository-disabled': false,
   'cloud-repository-url-invalid': false,
   'cloud-repository-name-invalid': false,
@@ -231,6 +280,11 @@ export const CLOUD_REPOSITORY_RETRY_SETUP_OFFERED: Readonly<
   'cloud-repository-execution-unavailable': false,
 };
 
+/**
+ * The repository DTO's `provisioning.retryable`: Retry setup is offered only
+ * for a FAILED setup whose stored code the table above marks repairable.
+ * Never while PENDING (setup is running) or READY (the template is frozen).
+ */
 export function isCloudRepositoryProvisioningRetryable(
   state: RepositoryProvisioningState,
   errorCode: CloudRepositoryFailureCode | null,
@@ -243,10 +297,13 @@ export function isCloudRepositoryProvisioningRetryable(
 }
 
 export interface CloudRepositoryErrorOptions {
+  /** Sanitized through the allowlist; anything else is dropped. */
   readonly details?: CloudRepositoryErrorDetails;
+  /** Seconds for a `Retry-After` header; kept only as a positive integer. */
   readonly retryAfterSeconds?: number;
 }
 
+/** An expected, typed outcome of repository project creation or setup. */
 export class CloudRepositoryError extends Error {
   readonly code: CloudRepositoryErrorCode;
   readonly status: CloudRepositoryErrorStatus;
@@ -289,6 +346,11 @@ export interface CloudRepositoryErrorBody {
   };
 }
 
+/**
+ * The route response body for a repository or GitHub connection error. Route
+ * `details` (for example the `workspaceId` of a row created before the
+ * failure) are merged over the error's own; the result is re-allowlisted.
+ */
 export function toCloudRepositoryErrorBody(
   error: CloudRepositoryError | GitHubCloudConnectionError,
   details?: CloudRepositoryErrorDetails,
@@ -315,9 +377,15 @@ export function toCloudRepositoryErrorBody(
 export interface CloudRepositoryErrorReading {
   readonly code: CloudRepositoryFailureCode;
   readonly details: CloudRepositoryErrorDetails | null;
+  /** From the fixed table, not from the body. */
   readonly retryable: boolean;
 }
 
+/**
+ * The allowlisted code and details of an untrusted error body, or null. With
+ * `status`, the code must also carry its contract status. Display the local
+ * copy for the code (`cloudRepositoryFailureCopy`), never the body's message.
+ */
 export function readCloudRepositoryErrorBody(
   body: unknown,
   status?: number,

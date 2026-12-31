@@ -13,6 +13,11 @@ type StandaloneMarkedFileCommentThread = ReviewCommentThread & {
   };
 };
 
+/**
+ * Only unresolved, standalone threads add their own marker to a file.
+ * Agent-attached threads inherit the annotation marker, while resolved
+ * threads remain available in the comments drawer without forcing a highlight.
+ */
 export function showsStandaloneFileCommentMarker(
   thread: ReviewCommentThread,
 ): thread is StandaloneMarkedFileCommentThread {
@@ -53,6 +58,8 @@ export function buildFileEditorDecorations(
           },
         },
         {
+          // Monaco repeats glyphMarginClassName on every line covered by its
+          // decoration, so the marker uses a separate first-line range.
           range: {
             startLineNumber: annotation.lineStart,
             startColumn: 1,

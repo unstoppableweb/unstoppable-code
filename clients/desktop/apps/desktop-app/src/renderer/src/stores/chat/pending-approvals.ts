@@ -1,3 +1,8 @@
+// Pending tool-approval prompt persistence and lookup helpers. Mirrors
+// pending-questions.ts: pending approvals are tracked by request id at the
+// store level while the transcript matches a card to a `tool_use` block by
+// `toolUseId` (see `ask-user-pending-match.ts` for the analogous question
+// matcher).
 import type {
   ApprovalRequestEvent,
   PersistedPendingApproval,
@@ -14,6 +19,7 @@ function isOptionalBoolean(value: unknown): boolean {
   return value === undefined || typeof value === 'boolean';
 }
 
+/** Mirrors `ApprovalFileChange`; a malformed change rejects the event. */
 function isOptionalApprovalFileChange(value: unknown): boolean {
   if (value === undefined) return true;
   if (!isRecord(value) || !isOptionalBoolean(value.truncated)) return false;

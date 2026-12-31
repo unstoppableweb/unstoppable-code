@@ -1,3 +1,8 @@
+/**
+ * Byte helpers that run unchanged in browsers, workers and Node. Every byte
+ * array handed to WebCrypto is a `Uint8Array<ArrayBuffer>`, never a view over
+ * a SharedArrayBuffer.
+ */
 export type Bytes = Uint8Array<ArrayBuffer>;
 
 const ALPHABET =
@@ -10,6 +15,7 @@ const DECODE_TABLE: ReadonlyArray<number> = (() => {
   return table;
 })();
 
+/** Unpadded base64url, as Node's `Buffer#toString('base64url')` writes it. */
 export function encodeBase64Url(bytes: Uint8Array): string {
   let output = '';
   let index = 0;
@@ -47,6 +53,11 @@ export class Base64UrlError extends Error {
   }
 }
 
+/**
+ * Decodes unpadded base64url the way Node's `Buffer.from(value, 'base64url')`
+ * does for alphabet-only input: whole bytes only, leftover bits ignored, so
+ * transcript bytes match the desktop exactly. Any other character throws.
+ */
 export function decodeBase64Url(value: string): Bytes {
   const output = new Uint8Array(Math.floor((value.length * 6) / 8));
   let accumulator = 0;
@@ -79,6 +90,7 @@ export function concatBytes(parts: ReadonlyArray<Uint8Array>): Bytes {
   return output;
 }
 
+/** A copy whose buffer is a plain ArrayBuffer of exactly its length. */
 export function copyBytes(bytes: Uint8Array): Bytes {
   const output = new Uint8Array(bytes.byteLength);
   output.set(bytes);
@@ -89,6 +101,7 @@ export function utf8(value: string): Bytes {
   return copyBytes(new TextEncoder().encode(value));
 }
 
+/** Constant-time comparison for equal-length secrets; length is not secret. */
 export function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   if (left.byteLength !== right.byteLength) return false;
   let difference = 0;

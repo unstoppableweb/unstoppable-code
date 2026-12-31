@@ -4,8 +4,21 @@ import {
   type AgentOwnerModelRoutingPort,
 } from '@canopy/core-runtime/node/agent/host-requests';
 
+/*
+ * Owner requests the daemon's agent host raises while a turn runs (CAN-9142,
+ * CAN-9909 PR 7a). They go to the app that owns the daemon over the daemon's
+ * agent owner channel (`worker.agent.hostRequests`), never through the core.
+ * Only the kinds listed here are admitted; any other request a host posts is
+ * refused before anything is raised. The host sees only a settlement: route
+ * flags and the route session id. Keys, tokens, headers, URLs, environment
+ * values and route references never reach it, and an account-proxy route is
+ * refused here.
+ */
+
+/** How long a turn waits for an owner to answer before it fails. */
 export const DAEMON_AGENT_OWNER_WAIT_MS = 10_000;
 
+/** The owner request kinds an agent host may raise. */
 export const DAEMON_AGENT_ADMITTED_OWNER_KINDS = Object.freeze([
   'owner.model.routing',
   'owner.model.invocation',
@@ -15,16 +28,22 @@ export type DaemonAgentOwnerKind =
   (typeof DAEMON_AGENT_ADMITTED_OWNER_KINDS)[number];
 
 export const DAEMON_AGENT_OWNER_FAILURE_REASONS = [
+  /** No owner instance, no owner answered within the wait, or none was subscribed. */
   'owner_unavailable',
+  /** The host asked for a kind that is not admitted; nothing was raised. */
   'kind_not_admitted',
+  /** The owner's answer was not a bare settlement for the kind asked. */
   'answer_refused',
+  /** The owner routed the turn through the account proxy, which the daemon refuses. */
   'account_proxy_refused',
+  /** The turn withdrew the request before the owner answered. */
   'cancelled',
 ] as const;
 
 export type DaemonAgentOwnerFailureReason =
   (typeof DAEMON_AGENT_OWNER_FAILURE_REASONS)[number];
 
+/** What a host asks its owner for; the route session comes from the post and is echoed in the settlement. */
 export interface DaemonAgentOwnerRequest {
   readonly turnRunId: string;
   readonly action: DaemonAgentOwnerKind;
@@ -33,6 +52,7 @@ export interface DaemonAgentOwnerRequest {
   readonly routeSessionId: string;
 }
 
+/** Everything a host learns from an answered request. */
 export interface DaemonAgentOwnerSettlement {
   readonly routeSessionId: string;
   readonly aiCreditsRouted: boolean;
@@ -47,12 +67,20 @@ export type DaemonAgentOwnerOutcome =
       readonly reason: DaemonAgentOwnerFailureReason;
     };
 
+/**
+ * How the daemon's owner channel answers, as its broker settles an owner
+ * request: the result and any host-local values beside it.
+ */
 export interface DaemonAgentOwnerAnswer {
   readonly result: unknown;
   readonly values?: unknown;
 }
 
 export interface DaemonAgentOwnerWaitDeps {
+  /**
+   * Raises an admitted request on the daemon's one owner channel and withdraws
+   * it when `signal` aborts. Undefined when the daemon composed no channel.
+   */
   readonly raiseOwner:
     | ((
         request: DaemonAgentOwnerRequest,
@@ -60,6 +88,7 @@ export interface DaemonAgentOwnerWaitDeps {
       ) => Promise<DaemonAgentOwnerAnswer>)
     | undefined;
   readonly waitMs?: number;
+  /** A signal that aborts after `ms`; `AbortSignal.timeout` by default. */
   readonly timeout?: (ms: number) => AbortSignal;
 }
 
@@ -71,10 +100,12 @@ export function isAdmittedAgentOwnerKind(
   );
 }
 
+/** A host's post as it arrives: its action is checked before anything else. */
 export type DaemonAgentOwnerPost = Omit<DaemonAgentOwnerRequest, 'action'> & {
   readonly action: unknown;
 };
 
+/** The admitted-kinds gate: an admitted request, or a typed refusal. */
 export function gateAgentOwnerRequest(
   post: DaemonAgentOwnerPost,
 ):
@@ -83,6 +114,7 @@ export function gateAgentOwnerRequest(
   const { action } = post;
   if (!isAdmittedAgentOwnerKind(action))
     return { kind: 'failed', reason: 'kind_not_admitted' };
+  // Copied field by field, so nothing else a host posts is raised.
   return {
     kind: 'admitted',
     request: {
@@ -100,6 +132,7 @@ const RESULT_KIND: Readonly<Record<DaemonAgentOwnerKind, string>> = {
   'owner.model.invocation': 'model.invocation',
 };
 
+/** Fields an answer may carry that hold neither a credential nor a reference. */
 const INVOCATION_KEYS: ReadonlySet<string> = new Set([
   'kind',
   'source',
@@ -116,6 +149,7 @@ const OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'modelGatewayRouted',
   'accountProxyRouted',
 ]);
+/** Fields that name an account-proxy connection: refused, never resolved. */
 const ACCOUNT_PROXY_KEYS: ReadonlySet<string> = new Set([
   'accountProxyConnectionId',
 ]);
@@ -131,6 +165,7 @@ const failed = (reason: DaemonAgentOwnerFailureReason): Failure => ({
   reason,
 });
 
+/** Refuses a record with a key outside `allowed`, naming the account proxy first. */
 function strayKeys(
   value: Record<string, unknown>,
   allowed: ReadonlySet<string>,
@@ -158,6 +193,11 @@ function flagsOf(
   };
 }
 
+/**
+ * Reduces an owner's answer to the settlement the host may see, or refuses
+ * it. Host-local values (environment, secrets, provider config) refuse the
+ * answer outright, as does any field outside the kind's known flags.
+ */
 export function settleAgentOwnerAnswer(
   request: DaemonAgentOwnerRequest,
   answer: DaemonAgentOwnerAnswer,
@@ -197,6 +237,12 @@ export function settleAgentOwnerAnswer(
   return { kind: 'answered', routeSessionId: request.routeSessionId, ...flags };
 }
 
+/**
+ * Gates a host's post, then raises it on the daemon's owner channel and waits
+ * up to the owner wait. With no channel, or no owner answering in time, it
+ * fails `owner_unavailable`; the timeout aborts the raise, which withdraws the
+ * request. Nothing is raised for a kind that is not admitted.
+ */
 export async function raiseAgentOwnerRequest(
   deps: DaemonAgentOwnerWaitDeps,
   post: DaemonAgentOwnerPost,
@@ -221,6 +267,19 @@ export async function raiseAgentOwnerRequest(
   return settleAgentOwnerAnswer(gate.request, answer);
 }
 
+/**
+ * Bridges `raiseAgentOwnerRequest` onto the `worker.agent.hostRequests` model
+ * routing port (CAN-9909 PR 7a). In slice 7a these requests are device-level
+ * flag-only probes (no per-chat `routingState`): the owner unregisters any
+ * ephemeral proxy session before replying, and `settleAgentOwnerAnswer` echoes
+ * `routeSessionId` with route flags only (`owner.model.routing` keeps
+ * `aiCreditsRouted: false` per the Dec 8 settlement contract, while
+ * `owner.model.invocation` carries the owner's `aiCreditsRouted` flag; leased
+ * proxy routes with per-turn routing state arrive with provider spawn in 7b).
+ * Owner refusals and contract mismatches settle as `answer_refused`; transport
+ * or missing-owner failures propagate so `raiseAgentOwnerRequest` reports
+ * `owner_unavailable` (or `cancelled`).
+ */
 export function createAgentOwnerModelRoutingDeps(
   modelRouting: AgentOwnerModelRoutingPort,
   options: Omit<DaemonAgentOwnerWaitDeps, 'raiseOwner'> = {},

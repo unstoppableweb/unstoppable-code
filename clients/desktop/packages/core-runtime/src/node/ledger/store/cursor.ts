@@ -9,33 +9,51 @@ import {
   type LedgerSearchSort,
 } from '@canopy/protocol/canopy-core';
 
+/**
+ * Opaque local cursors: `base64url(JSON payload) + '.' + base64url(HMAC)`.
+ * The HMAC-SHA256 key is the per-database secret stored in `ledger_meta`, so a
+ * cursor is valid only for the database that issued it. The repository checks
+ * every binding (ledger, schema version, filters, sort, watermark) and the
+ * ten-minute lifetime, and reports any mismatch as `CURSOR_EXPIRED`.
+ */
+
 const CURSOR_FORMAT_VERSION = 1;
 
 interface LedgerCursorBase {
   readonly ledgerId: string;
   readonly schemaVersion: number;
+  /** Issue time in epoch milliseconds. */
   readonly issuedAtMs: number;
 }
 
+/** Position in a snapshot search. */
 export interface LedgerSearchCursorState extends LedgerCursorBase {
   readonly kind: 'search';
+  /** Scope-sequence watermark captured by the first page (decimal string). */
   readonly watermark: string;
   readonly sort: LedgerSearchSort;
+  /** SHA-256 of the normalized filters and sort. */
   readonly filterHash: string;
+  /** Sort timestamp of the last returned item. */
   readonly lastSortValue: string;
   readonly lastEntryId: string;
 }
 
+/** Position in an entry's mutation history (ascending revisions). */
 export interface LedgerHistoryCursorState extends LedgerCursorBase {
   readonly kind: 'history';
   readonly entryId: string;
   readonly afterRevision: number;
 }
 
+/** Position in a cross-scope rollup page, pinned to each scope's snapshot. */
 export interface LedgerRollupsCursorState extends LedgerCursorBase {
   readonly kind: 'rollups';
+  /** SHA-256 of the ordered scope IDs and host-resolved caller actor IDs. */
   readonly filterHash: string;
+  /** Scope sequence captured for each requested ledger, in request order. */
   readonly watermarks: readonly string[];
+  /** Keyset ordering position: open first, then newest activity. */
   readonly lastOpenRank: number;
   readonly lastActivityAt: string;
   readonly lastScopeOrder: number;
@@ -188,6 +206,10 @@ function parseCursorState(value: unknown): LedgerCursorState | null {
   return null;
 }
 
+/**
+ * Verifies the signature and decodes a cursor. Returns null for anything
+ * malformed, tampered with or signed by another database.
+ */
 export function decodeLedgerCursor(
   cursor: string,
   secret: Buffer,
@@ -214,6 +236,7 @@ export function decodeLedgerCursor(
   }
 }
 
+/** True while a cursor issued at `issuedAtMs` is inside its lifetime. */
 export function isLedgerCursorFresh(
   issuedAtMs: number,
   nowMs: number,

@@ -1,5 +1,4 @@
 import { getHeapStatistics } from 'node:v8';
-import { totalmem } from 'node:os';
 import { BRAND } from '@canopy/brand/current';
 import {
   ChatTurnAdmissionError,
@@ -28,7 +27,6 @@ import {
   resetExecutionAccountingSamples,
   type DesktopExecutionAccounting,
 } from '../execution-accounting';
-import { isMemoryHoldActive } from '../lib/memory-hold';
 import { getPerformanceLimits } from '../lib/performance-limits';
 import { isRecord } from '../lib/type-guards';
 import { sendToWebContents } from '../lib/web-contents-send';
@@ -37,13 +35,55 @@ import {
   getChatTurnConcurrencySnapshot,
 } from '@canopy/core-runtime/node/agent/session';
 
+/*
+ * The desktop projection of core execution accounting (CAN-4135). Core
+ * `ExecutionAccounting` owns admission, leases, registrations, the process
+ * table and pressure; this service adds what stays desktop or Phase 5's:
+ * chat-turn admission, Codex pool status and idle suspension, pressure
+ * diagnostics, the sampling cadence that follows
+ * window focus, and the renderer broadcast. Every client reads the same
+ * accounting through `core.execution.*` (CAN-5080): this projection follows
+ * core's sample events, whoever sampled, and `resource-monitor:get-snapshot`
+ * reads through the dispatcher. While Electron main holds a daemon session,
+ * the daemon's own status is folded in (CAN-5690), so pressure includes
+ * the terminal and graph hosts the daemon runs, and memory admission counts
+ * them too, whoever launched the daemon (CAN-5695).
+ */
+
 const DEFAULT_SAMPLE_INTERVAL_MS = 2_000;
+/**
+ * Sampling runs at the base interval only while the app window is focused.
+ * An unfocused/hidden window still gets fresh snapshots (guards and pressure
+ * handling keep working) but at this multiple of the base interval, so a
+ * backgrounded app is not forking `ps` and waking the renderer every 2s.
+ */
 const UNFOCUSED_SAMPLE_INTERVAL_MULTIPLIER = 5;
+/**
+ * Node clamps `setTimeout` delays above 2^31-1 to **1ms**. The unfocused
+ * multiplier can push a large `CANOPY_RESOURCE_MONITOR_INTERVAL_MS` override
+ * (the Electron specs use 2147483647 to mean "never tick") past that limit,
+ * which turned the intended slow cadence into a 1ms real-sample storm that
+ * overwrote injected test snapshots (resource-monitor.spec failures on
+ * unfocused CI windows). Cap every computed delay at the Node maximum.
+ */
 const MAX_TIMEOUT_DELAY_MS = 2 ** 31 - 1;
+/**
+ * Minimum spacing between idle codex pool suspension sweeps while pressure
+ * stays critical. Sweeps are cheap (idle checks decline fast) but each
+ * suspended process re-registers observability diagnostics, so once a minute
+ * is plenty.
+ */
 const CODEX_POOL_SUSPEND_ATTEMPT_MIN_INTERVAL_MS = 60_000;
+/** Same spacing for releasing idle Claude sessions under critical pressure. */
 const CLAUDE_IDLE_RELEASE_ATTEMPT_MIN_INTERVAL_MS =
   CODEX_POOL_SUSPEND_ATTEMPT_MIN_INTERVAL_MS;
+/**
+ * Broadcasts are skipped while consecutive snapshots are materially
+ * unchanged, but never suppressed longer than this, so renderer consumers
+ * that surface `sampledAt` freshness cannot go arbitrarily stale.
+ */
 const MAX_BROADCAST_SILENCE_MS = 30_000;
+/** RSS quantization for the material-change signature (32 MiB buckets). */
 const RSS_SIGNATURE_BUCKET_BYTES = 32 * 1024 * 1024;
 
 interface ResourceMonitorWindow {
@@ -120,6 +160,7 @@ export class ResourceGuardError extends Error {
 
   constructor(
     message: string,
+    /** Whether the active-work cap or memory pressure refused the start. */
     readonly reason: ExecutionAdmissionError['reason'],
   ) {
     super(message);
@@ -127,6 +168,13 @@ export class ResourceGuardError extends Error {
   }
 }
 
+/**
+ * Material-change signature for renderer broadcasts. CPU is rounded to whole
+ * percent and RSS quantized to 32 MiB buckets so measurement jitter on an
+ * otherwise-quiet system does not defeat the skip; everything the renderer
+ * renders structurally (pressure, guards, group/process rows) participates.
+ * `sampledAt` is deliberately excluded — it changes every sample.
+ */
 function buildBroadcastSignature(snapshot: ResourceMonitorSnapshot): string {
   const signatureOfProcess = (process: ResourceProcessSnapshot): unknown[] => [
     process.id,
@@ -183,6 +231,7 @@ function readMaxConcurrentChatTurns(): number | null {
 }
 
 export interface ResourceMonitorServiceOptions {
+  /** Override for reading Codex pool overlay metrics. */
   readonly readCodexPoolSummary?: () => Promise<{
     activeConnections: number;
     liveProcesses: number;
@@ -212,6 +261,7 @@ export class ResourceMonitorService {
     chatTurns: { activeTurns: 0, pendingMessages: 0 },
     codexPools: { activeConnections: 0, liveProcesses: 0, activeTurns: 0 },
   };
+  /** Projections run one at a time, in sample order. */
   private projectionChain: Promise<unknown> = Promise.resolve();
   private readonly projections = new WeakMap<
     ExecutionAccountingSnapshot<ResourceMetadata>,
@@ -219,7 +269,9 @@ export class ResourceMonitorService {
   >();
   private unsubscribeAccounting: (() => void) | null = null;
   private unsubscribeDaemon: (() => void) | null = null;
+  /** The daemon's last status, or null when no daemon reports one. */
   private daemonStatus: CoreExecutionStatus | null = null;
+  /** The daemon status that `this.snapshot` was last projected with. */
   private lastProjectedDaemonStatus: CoreExecutionStatus | null = null;
 
   constructor(options: ResourceMonitorServiceOptions = {}) {
@@ -230,6 +282,7 @@ export class ResourceMonitorService {
 
   start(getWindow: () => ResourceMonitorWindow | null): void {
     this.getWindow = getWindow;
+    // Core samples taken for any client reach this projection too.
     this.unsubscribeAccounting ??= this.accounting.subscribe((accounted) => {
       void this.applyCoreSample(accounted).catch(() => {});
     });
@@ -255,6 +308,9 @@ export class ResourceMonitorService {
       if (!this.monitoringActive) {
         return;
       }
+      // Focused window → base cadence; unfocused/hidden/destroyed window →
+      // slowed cadence. Delay is re-evaluated every tick, so refocusing
+      // recovers the fast cadence within one slow interval.
       const delay = Math.min(
         this.isWindowFocused()
           ? baseInterval
@@ -315,6 +371,11 @@ export class ResourceMonitorService {
     return this.snapshot;
   }
 
+  /**
+   * The resource monitor snapshot for a core sample read through
+   * `core.execution.status.get`: the current projection when it is that
+   * sample's, otherwise that sample with the last desktop guard counts.
+   */
   snapshotFor(
     accounted: ExecutionAccountingSnapshot<ResourceMetadata>,
   ): ResourceMonitorSnapshot {
@@ -337,15 +398,25 @@ export class ResourceMonitorService {
     return this.register(registration);
   }
 
-  readMemory(): Promise<ExecutionMemoryReading | undefined> {
-    if (!isMemoryHoldActive()) return Promise.resolve(undefined);
-    return Promise.resolve({
-      availableBytes: 0,
-      totalBytes: totalmem(),
-      sampledAt: Date.now(),
-    });
+  /**
+   * The memory a workflow step may still take before it waits (CAN-6325):
+   * the memory guard's headroom, counting the daemon as start admission
+   * does, so a step waits where a new workflow would be refused. Undefined
+   * while the guard is off, and steps start as they always have.
+   */
+  async readMemory(): Promise<ExecutionMemoryReading | undefined> {
+    // With the guard off nothing is read, so steps start without a sample.
+    if (!getPerformanceLimits().memoryPressureGuardEnabled) return undefined;
+    await this.accounting.currentSnapshot();
+    return this.accounting.memoryHeadroom();
   }
 
+  async assertCanStartChatTurn(): Promise<void> {
+    const reservation = await this.reserveChatTurnStart();
+    reservation.release();
+  }
+
+  /** Chat-turn admission is core's (CAN-4115); the host supplies active turns and queued messages and keeps the refusal copy. */
   reserveChatTurnStart(): Promise<ResourceGuardReservation> {
     return Promise.resolve().then(() => this.admitChatTurnStart());
   }
@@ -368,9 +439,15 @@ export class ResourceMonitorService {
     }
   }
 
-  reservePipelineExecutionStart(slotId: string): ResourceGuardReservation {
+  assertCanStartPipelineExecution(): void {
+    const reservation = this.reservePipelineExecutionStart();
+    reservation.release();
+  }
+
+  /** Core pipeline admission, with the desktop's refusal copy and diagnostic. */
+  reservePipelineExecutionStart(): ResourceGuardReservation {
     try {
-      return this.accounting.admit('pipeline', slotId);
+      return this.accounting.admit('pipeline');
     } catch (error) {
       if (!(error instanceof ExecutionAdmissionError)) {
         throw error;
@@ -385,6 +462,7 @@ export class ResourceMonitorService {
       return this.snapshot;
     }
     this.sampling = true;
+    // A daemon session whose lease reconnected is followed again (CAN-5690).
     if (this.unsubscribeDaemon) getDaemonExecutionStatus().reattach();
     try {
       return await this.applyCoreSample(await this.accounting.sample());
@@ -393,6 +471,7 @@ export class ResourceMonitorService {
     }
   }
 
+  /** Projects one core sample once, after the samples before it. */
   private applyCoreSample(
     accounted: ExecutionAccountingSnapshot<ResourceMetadata>,
   ): Promise<ResourceMonitorSnapshot> {
@@ -426,6 +505,7 @@ export class ResourceMonitorService {
     return projected;
   }
 
+  /** Projects the last core sample again, after a daemon status changed. */
   private reproject(): Promise<ResourceMonitorSnapshot> {
     const projected = this.projectionChain
       .catch(() => {})
@@ -447,6 +527,13 @@ export class ResourceMonitorService {
     return projected;
   }
 
+  /**
+   * `live` reads the guards now rather than at the sample: admission counts
+   * the daemon's status (CAN-5695), which can change between samples.
+   * Memory-guard blocked flags are always derived from the committed merged
+   * memory so an interleaved daemon reply can never pair fresh pressure
+   * metrics with stale guard flags.
+   */
   private project(
     accounted: ExecutionAccountingSnapshot<ResourceMetadata>,
     desktop: DesktopOverlay,
@@ -460,19 +547,24 @@ export class ResourceMonitorService {
           now: Date.now(),
         })
       : local;
+    const memoryGuardBlocked =
+      getPerformanceLimits().memoryPressureGuardEnabled &&
+      merged.memoryRssBytes >= merged.pressure.criticalMemoryBytes;
     const maxConcurrentTurns = readMaxConcurrentChatTurns();
     const pipelines = live
       ? this.accounting.familyStatus().pipeline
       : accounted.families.pipeline;
     const chatTurnsBlocked =
-      maxConcurrentTurns !== null &&
-      desktop.chatTurns.activeTurns +
-        desktop.chatTurns.pendingMessages +
-        this.accounting.chatTurnPending() >=
-        maxConcurrentTurns;
+      (maxConcurrentTurns !== null &&
+        desktop.chatTurns.activeTurns +
+          desktop.chatTurns.pendingMessages +
+          this.accounting.chatTurnPending() >=
+          maxConcurrentTurns) ||
+      memoryGuardBlocked;
     const pipelinesBlocked =
-      pipelines.maxActive !== null &&
-      pipelines.active + pipelines.pending >= pipelines.maxActive;
+      (pipelines.maxActive !== null &&
+        pipelines.active + pipelines.pending >= pipelines.maxActive) ||
+      memoryGuardBlocked;
     if (
       merged.guards.chatTurns.blocked === chatTurnsBlocked &&
       merged.guards.pipelines.blocked === pipelinesBlocked
@@ -545,6 +637,8 @@ export class ResourceMonitorService {
   ): ResourceRegistrationHandle {
     const initialRegistration = {
       ...registration,
+      // Default startedAt to registration time so snapshot consumers always see
+      // a value.
       startedAt: registration.startedAt ?? new Date().toISOString(),
     };
     const handle = this.accounting.register(initialRegistration);
@@ -606,7 +700,9 @@ export class ResourceMonitorService {
       if (typeof getChatTurnConcurrencySnapshot === 'function') {
         return getChatTurnConcurrencySnapshot();
       }
-    } catch {}
+    } catch {
+      // Test mocks and early shutdown paths may omit session-manager helpers.
+    }
     return { activeTurns: 0, pendingMessages: 0 };
   }
 
@@ -622,6 +718,9 @@ export class ResourceMonitorService {
     ) {
       return;
     }
+    // Skip renderer wakeups while the snapshot is materially unchanged (a
+    // quiet system produces identical signatures sample after sample), with a
+    // bounded staleness window so freshness displays keep moving.
     const signature = buildBroadcastSignature(snapshot);
     const now = Date.now();
     if (
@@ -645,6 +744,11 @@ export class ResourceMonitorService {
     const previous = this.lastPersistedPressureLevel;
     const current = snapshot.pressure.level;
     this.lastPersistedPressureLevel = current;
+    // Reclaim idle Codex app-server processes whenever pressure is critical
+    // and the dedicated timeout-bypass preference is enabled. Sustained
+    // critical pressure is included, but throttled so a stuck-critical system
+    // does not sweep the pool on every 2s sample. This remains independent of
+    // `isMemoryPressureGuardEnabled()`, which gates blocking new work.
     let suspendedCodexPoolCount = 0;
     if (
       current === 'critical' &&
@@ -664,6 +768,9 @@ export class ResourceMonitorService {
         suspendedCodexPoolCount = 0;
       }
     }
+    // Idle Claude-harness sessions have no app-server pool; release their
+    // processes.
+    // Ungated by the Codex bypass preference, whose copy names Codex only.
     let idleClaudeSessionReleaseCount = 0;
     if (
       current === 'critical' &&

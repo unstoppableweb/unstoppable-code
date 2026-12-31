@@ -7,6 +7,7 @@ import {
 import { ipcCanopyClient } from '@/client/ipc-canopy-client';
 import { addToast } from '@/stores/toastStore';
 
+/** Replayable list state supplies both the footer and session toast actions. */
 export function DesktopAutoDeleteAttention({
   attention,
   announce = true,

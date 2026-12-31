@@ -6,8 +6,6 @@ import {
   type CanopyDispatcherHandlerMap,
 } from '@canopy/core-runtime';
 import { projectLocalGatewayConfig } from '@canopy/core-runtime/node';
-import type { ModelGatewayCustody } from '@canopy/core-runtime/node/vault';
-import { normalizeModelGatewayBaseUrl } from '@canopy/protocol/canopy-server';
 import {
   localGatewayReadSchema,
   type LocalGatewayRead as Device,
@@ -15,18 +13,8 @@ import {
   type LocalGatewayChoiceParams,
   type LocalGatewayChoiceResult,
 } from '@canopy/protocol/canopy-core';
-import { readDeviceWithLegacyFallback } from './device-gateway-legacy-fallback';
 
 const MAX_BYTES = 4 * 1024 * 1024;
-
-function isMissing(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    error.code === 'ENOENT'
-  );
-}
 
 function unavailable(): CanopyOperationError {
   return new CanopyOperationError({
@@ -43,7 +31,13 @@ export async function readDeviceGateway(
   const path = join(secureDataRoot, 'local-model-gateway.json');
   try {
     const entry = await lstat(path).catch((error: unknown) => {
-      if (isMissing(error)) return null;
+      if (
+        typeof error === 'object' &&
+        error !== null &&
+        'code' in error &&
+        error.code === 'ENOENT'
+      )
+        return null;
       throw unavailable();
     });
     if (!entry) return null;
@@ -53,11 +47,7 @@ export async function readDeviceGateway(
       constants.O_RDONLY |
         (constants.O_NOFOLLOW ?? 0) |
         (constants.O_NONBLOCK ?? 0),
-    ).catch((error: unknown) => {
-      if (isMissing(error)) return null;
-      throw error;
-    });
-    if (!handle) return null;
+    );
     try {
       const file = await handle.stat();
       if (
@@ -91,24 +81,20 @@ export async function readDeviceGateway(
   }
 }
 
-interface DeviceChoice {
-  readonly local: ReturnType<typeof projectLocalGatewayConfig>;
-  readonly keptAccountRevision: string | null;
-}
-
 function migrationChoice(
-  device: DeviceChoice,
+  device: Device | null,
   { accountId, hosted }: LocalGatewayChoiceParams,
 ): LocalGatewayChoiceResult {
-  const { local } = device;
+  const local = device && projectLocalGatewayConfig(device);
   const none = { needsHosted: false, choice: null };
   if (
     !accountId ||
     !local?.baseUrl ||
-    device.keptAccountRevision === local.revision
+    device?.keptAccountGateway?.[accountId] === local.revision
   )
     return none;
   if (hosted === undefined) return { needsHosted: true, choice: null };
+  // Both URLs have already passed the same normalization.
   if (!hosted || hosted.baseUrl === local.baseUrl) return none;
   return {
     needsHosted: false,
@@ -122,60 +108,31 @@ function migrationChoice(
   };
 }
 
-export type LocalModelGatewayCustodyRead = Pick<
-  ModelGatewayCustody,
-  'readDevice'
->;
-
 export function createLocalModelGatewayQueries(
   secureDataRoot: string | undefined,
   assertNotStopped: () => void,
-  custody?: LocalModelGatewayCustodyRead,
 ): CanopyDispatcherHandlerMap<
   typeof CORE_CONFIG_LOCAL_MODEL_GATEWAY_QUERY_DEFINITIONS
 > {
-  const readFile = async (): Promise<Device | null> => {
-    if (!secureDataRoot) throw unavailable();
-    return readDeviceGateway(secureDataRoot);
-  };
-  const read = async (accountId?: string): Promise<DeviceChoice> => {
+  const read = async (): Promise<Device | null> => {
     assertNotStopped();
-    const read = await readDeviceWithLegacyFallback(
-      async () => {
-        const answer = custody
-          ? await custody.readDevice(
-              accountId === undefined ? undefined : { accountId },
-            )
-          : ({ kind: 'notServed' } as const);
-        assertNotStopped();
-        return answer;
-      },
-      async () => {
-        const answer = await readFile();
-        assertNotStopped();
-        return answer;
-      },
-    );
-    if (read.source === 'custody') {
-      const { held } = read;
-      if (held.kind !== 'ok') throw unavailable();
-      const local = held.gateway && {
-        ...held.gateway,
-        baseUrl: normalizeModelGatewayBaseUrl(held.gateway.baseUrl),
-      };
-      return { local, keptAccountRevision: held.keptAccountRevision ?? null };
-    }
-    const device = read.file;
-    return {
-      local: device && projectLocalGatewayConfig(device),
-      keptAccountRevision:
-        (accountId === undefined
-          ? undefined
-          : device?.keptAccountGateway?.[accountId]) ?? null,
-    };
+    if (!secureDataRoot) throw unavailable();
+    const device = await readDeviceGateway(secureDataRoot);
+    assertNotStopped();
+    return device;
   };
   return {
+    'core.config.localModelGateway.get': async ({
+      provisionalOrganizationId,
+    }) => {
+      const device = await read();
+      return {
+        organizationId: device?.organizationId ?? provisionalOrganizationId,
+        gateway: device && projectLocalGatewayConfig(device),
+        gatewayKind: device?.config?.kind ?? null,
+      };
+    },
     'core.config.localModelGateway.migrationChoice': async (params) =>
-      migrationChoice(await read(params.accountId ?? undefined), params),
+      migrationChoice(await read(), params),
   };
 }

@@ -14,18 +14,30 @@ import {
   type PipelineSessionFrame,
 } from '@canopy/protocol/pipeline-relay';
 
+/*
+ * The end-to-end session between the web core and a cloud runner over the
+ * pipeline relay (ADR 31, CAN-6170), as `@canopy/protocol/pipeline-relay`
+ * defines its frames. The web core's own implementation is
+ * `apps/web/src/lib/web-core/cloud-runner-session.ts`, which apps/web keeps
+ * because it may not load this package; the two are held to the same bytes
+ * by `fixtures/session-vectors.json`. The runner plays `runner` (CP-11);
+ * the conformance kit plays `core` against it.
+ */
+
 export type PipelineRelaySessionRole = 'core' | 'runner';
 
 const KEY_BYTES = 32;
 const NONCE_BYTES = 32;
 const TAG_BYTES = 16;
 
+/** Why a session ended without delivering what it was sent. */
 export type PipelineRelaySessionFailure =
   | 'malformed'
   | 'unexpected'
   | 'bad_confirmation'
   | 'bad_frame'
   | 'too_large'
+  /** A handshake frame could not be sent: the session could never finish. */
   | 'undelivered';
 
 interface TrafficKeys {
@@ -40,6 +52,7 @@ function hkdf(key: Buffer, salt: Buffer, info: string): Buffer {
   return Buffer.from(hkdfSync('sha256', key, salt, info, KEY_BYTES));
 }
 
+/** Both directions' keys and the confirmation key, bound to both nonces. */
 export function derivePipelineRelaySessionKeys(
   sessionKey: Uint8Array,
   coreNonce: Uint8Array,
@@ -61,6 +74,7 @@ function confirmation(confirm: Buffer, role: PipelineRelaySessionRole): Buffer {
   return createHmac('sha256', confirm).update(role, 'utf8').digest();
 }
 
+/** 4 bytes of direction (0 core to runner, 1 runner to core), 8 of sequence. */
 function ivOf(direction: number, seq: number): Buffer {
   const iv = Buffer.alloc(12);
   iv.writeUInt32BE(direction, 0);
@@ -117,17 +131,27 @@ function open(
 
 export interface PipelineRelaySessionOptions {
   readonly role: PipelineRelaySessionRole;
+  /** The incarnation's 32-byte session key, from its activation. */
   readonly sessionKey: Uint8Array;
+  /** Sends one frame to the peer, through the relay. */
   readonly send: (text: string) => boolean;
+  /** The handshake finished: `send` now delivers. */
   readonly onReady: () => void;
+  /** One envelope the peer sent, decrypted and in order. */
   readonly onMessage: (plaintext: string) => void;
+  /** The session ended; nothing more is delivered either way. */
   readonly onFailed: (reason: PipelineRelaySessionFailure) => void;
+  /** Supplies the handshake nonce; random by default. */
   readonly nonce?: () => Buffer;
 }
 
+/** One session over one runner attachment. */
 export interface PipelineRelaySession {
+  /** The core opens the handshake; the runner waits for it. */
   start(): void;
+  /** One frame from the peer. */
   receive(text: string): void;
+  /** Sends one envelope; false before the session is ready or once it ended. */
   send(plaintext: string): boolean;
   readonly ready: boolean;
   close(): void;
@@ -199,6 +223,7 @@ export function createPipelineRelaySession(
       case 'hello': {
         const theirNonce = Buffer.from(frame.nonce, 'base64url');
         if (role === 'runner') {
+          // The core's opening hello, once.
           if (keys !== null || frame.mac !== undefined)
             return fail('unexpected');
           keys = keysFor(theirNonce, ownNonce);
@@ -213,6 +238,7 @@ export function createPipelineRelaySession(
             return fail('undelivered');
           return;
         }
+        // The runner's answer: it must prove it holds the key.
         if (keys !== null || frame.mac === undefined) return fail('unexpected');
         const derived = keysFor(ownNonce, theirNonce);
         if (!confirmed(frame.mac, confirmation(derived.confirm, 'runner')))
@@ -238,6 +264,10 @@ export function createPipelineRelaySession(
         return;
       }
       case 'data': {
+        // Before this session has keys, a data frame can only be an earlier
+        // session's, sealed with keys this one never had: the runner's
+        // output to a core that left, reaching the core that came back
+        // before the new hello did (CP-11). It is dropped, not a fault.
         if (keys === null) return;
         if (!ready) return fail('unexpected');
         if (frame.seq !== received) return fail('bad_frame');
@@ -297,6 +327,10 @@ export function createPipelineRelaySession(
   };
 }
 
+/**
+ * Whether a frame is a core's opening `hello`: what a core that connected
+ * again sends first, for a new session (CP-11).
+ */
 export function isPipelineRelayCoreHello(text: string): boolean {
   let value: unknown;
   try {

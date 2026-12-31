@@ -1,7 +1,3 @@
-import {
-  raiseActionFailure,
-  worktreeFailurePlace,
-} from '@/stores/actionFailureStore';
 import type { ProjectStartPage } from '@canopy/protocol/start-page';
 import { useGitHubStore } from '@/stores/githubStore';
 import { useNavigationStore } from '@/stores/navigationStore';
@@ -14,8 +10,9 @@ export const START_PAGE_REMOVED_FOR_YOU = 'Start page removed for you';
 export const START_PAGE_SAVED = 'Start page saved';
 export const START_PAGE_REMOVED = 'Start page removed';
 export const START_PAGE_SHARE_WITH_TEAM = 'Share with team';
-export const START_PAGE_SAVE_FAILED = "Couldn't save the start page.";
+export const START_PAGE_SAVE_FAILED = "Couldn't save the start page";
 
+/** Open project Settings on the Start page tab in the given mode. */
 export function openStartPageSettings(
   projectId: string,
   mode: 'source' | 'local',
@@ -30,10 +27,15 @@ export function openStartPageSettings(
   });
 }
 
+/**
+ * Write a project's start page from an in-place action ("Set as start page",
+ * "Remove start page"). Cowork projects update their settings; code projects
+ * write the local override, reload projects so a later `saveProjects` can't
+ * restore the old value, and offer "Share with team". `null` means none.
+ */
 export async function saveStartPageFromAction(
   projectId: string,
   startPage: ProjectStartPage | null,
-  worktreeId?: string,
 ): Promise<boolean> {
   const toast = useGitHubStore.getState().addToast;
   const project = useProjectsStore
@@ -84,15 +86,6 @@ export async function saveStartPageFromAction(
     );
     return true;
   } catch (error) {
-    if (worktreeId !== undefined) {
-      raiseActionFailure(worktreeFailurePlace({ projectId, worktreeId }), {
-        source: 'start-page-save',
-        message: START_PAGE_SAVE_FAILED,
-        caught: error,
-        retry: () => saveStartPageFromAction(projectId, startPage, worktreeId),
-      });
-      return false;
-    }
     toast(START_PAGE_SAVE_FAILED, 'error', undefined, {
       caught: error,
       projectId,

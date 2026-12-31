@@ -5,6 +5,7 @@ import type {
 } from '@canopy/app-core';
 
 export interface ExternalAgentsWaitingCountState {
+  /** Requests waiting across the person's connections; null until loaded or after a failure. */
   readonly count: number | null;
   readonly load: () => Promise<void>;
   readonly dispose: () => void;

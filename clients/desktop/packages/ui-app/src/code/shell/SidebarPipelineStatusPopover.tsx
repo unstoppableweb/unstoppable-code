@@ -19,6 +19,15 @@ export interface SidebarPipelineStatusPopoverProps {
     worktreeLocalId: string,
     workspaceLocalId: string,
   ) => PipelineStatusPopoverEntry[];
+  /**
+   * The host's live run source. When present, the open popover subscribes
+   * and re-reads `getEntries` on each notification, so an in-flight run's
+   * progress (or a new run starting) stays current while the popover is
+   * open, mirroring `SidebarTerminalStatusPopover`'s `subscribeRows`. Without
+   * it, `getEntries` is read once, when this popover instance mounts (CAN-3053
+   * finding 6: a host with no cheap subscription source keeps the prior
+   * snapshot-per-open behavior rather than a live one).
+   */
   readonly subscribeEntries?: (
     worktreeLocalId: string,
     workspaceLocalId: string,
@@ -32,6 +41,12 @@ export interface SidebarPipelineStatusPopoverProps {
   readonly onScrollableListReady?: (list: HTMLDivElement) => void;
 }
 
+/**
+ * A sidebar row's pipeline popover. A run's job list or status can change
+ * while the row's own aggregate badge does not (another run starts while one
+ * is already "running"), so a host with a live source keeps the open popover
+ * current without needing the row itself to re-render.
+ */
 export function SidebarPipelineStatusPopover({
   subscribeEntries,
   ...props

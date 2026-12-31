@@ -19,6 +19,15 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
+/*
+ * CAN-10302: Electron main's client for the org project links, which the core
+ * daemon serves (`core.orgProject.links.*`) over its catalog, the W5 workspace
+ * records and its Git reader. The daemon is the one writer of
+ * `org-project-links.json`. There is no in-process fallback: a daemon outage
+ * answers `unknown`, and a decision is refused.
+ */
+
+/** The daemon's catalog and request port serve every platform. */
 export const DAEMON_ORG_PROJECT_LINKS_PLATFORMS = {
   darwin: true,
   linux: true,
@@ -62,6 +71,7 @@ function session(): Promise<Session> {
   return pending;
 }
 
+/** The daemon's answer, or `catalog-unavailable` when the daemon can't answer. */
 async function list(params: {
   organizationId?: string;
   includeDismissed?: boolean;
@@ -98,6 +108,7 @@ export async function resolveOrgProjectRelationships(
   return copyLinks(await list({ organizationId }));
 }
 
+/** This response is desktop-only; never add it to a catalog/Portal snapshot. */
 export async function listOrgProjectRelationships(): Promise<OrgProjectLinksListResult> {
   const result = copyLinks(await list({}));
   return result.status === 'ineligible'
@@ -123,6 +134,7 @@ export async function decideOrgProjectRelationship(
   }
 }
 
+/** Setup keeps a fresh directory even after the member dismisses the notice. */
 export async function hasPersonalOrgProjectRelationship(
   projectId: string,
 ): Promise<boolean> {

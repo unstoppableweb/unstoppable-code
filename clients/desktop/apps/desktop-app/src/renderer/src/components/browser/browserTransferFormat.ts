@@ -1,3 +1,7 @@
+// Display copy for browser transfers (the Files panel, the Downloads button,
+// and the completion toast). Sizes follow docs/ux-writing.md "Numbers and
+// Time": no space before an abbreviated unit, case-sensitive byte units.
+
 import type {
   BrowserTransfer,
   BrowserTransferErrorCode,
@@ -6,6 +10,7 @@ import type {
 import { formatTransferBytes } from '@canopy/ui-shared/lib/format-transfer-bytes';
 import { isActiveTransfer } from '@/stores/browserStore';
 
+/** A download's file name, where a copy is going, or the files an upload sends. */
 export function transferName(transfer: BrowserTransfer): string {
   if (transfer.kind === 'upload') {
     const first = transfer.files[0]?.displayPath ?? '';
@@ -31,6 +36,7 @@ function transferProgress(transfer: BrowserTransfer): {
     : { done: transfer.receivedBytes, total: transfer.totalBytes };
 }
 
+/** Whether the row shows a progress bar: only while bytes move. */
 export function transferMoving(transfer: BrowserTransfer): boolean {
   return transfer.kind === 'upload'
     ? transfer.status === 'staging'
@@ -81,6 +87,7 @@ export function transferStatusLabel(transfer: BrowserTransfer): string {
   }
 }
 
+/** Received of total while it runs; the final size once it is done. */
 export function transferSizeLabel(transfer: BrowserTransfer): string {
   const { done, total } = transferProgress(transfer);
   const hasTotal = total !== null && total > 0;
@@ -93,6 +100,10 @@ export function transferSizeLabel(transfer: BrowserTransfer): string {
   return done > 0 ? formatTransferBytes(done) : '';
 }
 
+/**
+ * A reason worth adding to the status. Raw error messages can carry host
+ * detail, so only known codes are shown.
+ */
 export function transferErrorLabel(transfer: BrowserTransfer): string | null {
   switch (transfer.error?.code) {
     case 'disk_full':
@@ -108,6 +119,7 @@ export function transferErrorLabel(transfer: BrowserTransfer): string | null {
   }
 }
 
+/** Percentage for a progress bar, or null when the size is unknown. */
 export function transferPercentage(transfer: BrowserTransfer): number | null {
   const { done, total } = transferProgress(transfer);
   if (total === null || total <= 0) {
@@ -116,6 +128,7 @@ export function transferPercentage(transfer: BrowserTransfer): number | null {
   return Math.round((done / total) * 100);
 }
 
+/** Aggregate progress of the active downloads whose size is known. */
 export function activeTransfersPercentage(
   transfers: readonly BrowserTransfer[],
 ): number {
@@ -169,6 +182,7 @@ export function transferCommandErrorMessage(
   }
 }
 
+/** What the Files panel announces when a download stops without finishing. */
 export function transferStoppedAnnouncement(
   transfer: BrowserTransfer,
 ): string | null {

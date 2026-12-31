@@ -47,11 +47,13 @@ function storeError(
   storeErrorCodes.set(error, code);
   return error;
 }
+/** The typed code of a policy save failure this store raised, if any. */
 export function repoRulesStoreErrorCode(
   error: unknown,
 ): CoreWorkspaceRepoRulesErrorCode | undefined {
   return error instanceof Error ? storeErrorCodes.get(error) : undefined;
 }
+/** Count limits: array and string maximums, and the record count refinements. */
 function isLimitIssue(issue: z.ZodError['issues'][number]): boolean {
   return (
     issue.code === 'too_big' ||
@@ -61,6 +63,7 @@ function isLimitIssue(issue: z.ZodError['issues'][number]): boolean {
   );
 }
 const relativePath = z.string().refine(validRelativePath);
+// The persisted form of the core policy state.
 const stateSchema: z.ZodType<RepoRulesPolicyState> = z.strictObject({
   version: z.literal(1),
   enabled: z.boolean(),
@@ -106,18 +109,31 @@ function empty(diagnostic: RepoRulesStatus['diagnostic']): StateRead {
     diagnostic,
   };
 }
+/** A host's folder flush: rejects when the folder's entries may not persist. */
 export type RepoRulesFolderFlush = (directoryPath: string) => Promise<unknown>;
 
 export interface RepoRulesStateStoreOptions {
+  /** `<data>/workspaces/<workspaceId>/repo-rules.json`. */
   readonly pathFor: (workspaceId: string) => string;
+  /**
+   * The principal this process writes as. The row admits one writer, so
+   * only the row's owner (the daemon, CAN-9912) passes admission; any other
+   * process holds a read-only store.
+   */
   readonly writer: StorageWriterPrincipal;
+  /** The canonical data root the folder chain is made durable up to. */
   readonly dataRoot: () => string;
+  /** The host's folder flush (core-platform's `flushDirectory`). */
   readonly flush: RepoRulesFolderFlush;
+  /** Host platform. Only `win32` retries transient rename errors. */
   readonly platform: RenameReplacingOptions['platform'];
+  /** Optional rename override for tests. */
   readonly rename?: RenameReplacingOptions['rename'];
+  /** Optional retry backoff delay override for tests. */
   readonly sleep?: RenameReplacingOptions['sleep'];
 }
 
+/** Folders this process confirmed durable. */
 const confirmedFolders: ConfirmedFolders = new Map();
 
 const folderChainPorts: Omit<FolderChainPorts, 'flush'> = {
@@ -133,6 +149,13 @@ const folderChainPorts: Omit<FolderChainPorts, 'flush'> = {
   dirname,
 };
 
+/**
+ * Replaces the policy atomically and durably, owner-only: the folder chain is
+ * made durable up to the data root, the complete temporary file is synced
+ * before its rename, and the folder is flushed after. A flush that fails
+ * after the rename rejects with `StorageOutcomeUnknownError`, which has no
+ * `code`, so the handler reports it as `outcomeUnknown` (CAN-4735).
+ */
 async function writePolicyDurably(
   file: string,
   serialized: string,
@@ -173,6 +196,7 @@ async function writePolicyDurably(
   }
 }
 
+/** The single writer of `workspace_repo_rules`, behind the core store port. */
 export class RepoRulesStateStore implements RepoRulesStorePort {
   private readonly queues = new Map<string, Promise<void>>();
   private readonly pathFor: (workspaceId: string) => string;
@@ -209,18 +233,21 @@ export class RepoRulesStateStore implements RepoRulesStorePort {
       return empty(e instanceof SyntaxError ? 'invalid' : 'unavailable');
     }
   }
+  /** One writer per workspace, including review verification and revision checks. */
   async update(
     workspaceId: string,
     operation: (current: StateRead) => Promise<RepoRulesState>,
   ): Promise<StateRead> {
     const previous = this.queues.get(workspaceId) ?? Promise.resolve();
     const pending = previous.then(async (): Promise<StateRead> => {
+      // Refused before the read once Electron main no longer owns the row.
       assertStorageWriteAllowed(
         'workspace_repo_rules',
         this.options.writer,
         STORAGE_OWNERSHIP,
       );
       const current = await this.read(workspaceId);
+      // A policy that exists but can't be read is never replaced.
       if (current.diagnostic === 'unavailable')
         throw storeError(
           POLICY_SAVE_FAILED,

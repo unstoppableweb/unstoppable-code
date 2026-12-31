@@ -1,4 +1,4 @@
-import { useRef, useState, type JSX } from 'react';
+import { useState, type JSX } from 'react';
 import {
   Button,
   DataTable,
@@ -8,12 +8,7 @@ import {
   DataTableHead,
   DataTableHeaderCell,
   DataTableRow,
-  Divider,
-  Fact,
-  FactList,
-  Popover,
   StatusGlyph,
-  Surface,
   TableActionButton,
   TableActionsCell,
   type DataTableColumn,
@@ -93,6 +88,7 @@ const RUN_COLUMNS: ReadonlyArray<DataTableColumn<RunRow>> = [
   },
 ];
 
+/** The run columns with `showFrom`, for the breakpoint specimens. */
 const RESPONSIVE_RUN_COLUMNS: ReadonlyArray<DataTableColumn<RunRow>> =
   RUN_COLUMNS.map((column) =>
     column.key === 'trigger'
@@ -181,6 +177,7 @@ function SelectableRuns(): JSX.Element {
   );
 }
 
+/** A selectable row can also offer its named action as a button. */
 function RowsWithOwnControl(): JSX.Element {
   const [selected, setSelected] = useState<string | null>(null);
   return (
@@ -216,6 +213,7 @@ function RowsWithOwnControl(): JSX.Element {
   );
 }
 
+/** Grouped rows: a row header that spans its group, built from the parts. */
 function GroupedParts(): JSX.Element {
   return (
     <DataTableFrame caption="Project readiness" layout="fixed">
@@ -247,66 +245,6 @@ function GroupedParts(): JSX.Element {
   );
 }
 
-function CompactTablePopover(): JSX.Element {
-  const trigger = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <Button ref={trigger} onClick={() => setOpen(!open)} aria-expanded={open}>
-        Show workflow runs
-      </Button>
-      <Popover
-        open={open}
-        onOpenChange={setOpen}
-        anchorRef={trigger}
-        aria-label="Workflow runs"
-        width="xl"
-        inset="flush"
-      >
-        <Surface variant="popover-summary" padding="default">
-          <FactList
-            layout="stacked"
-            columns={2}
-            columnGap="10"
-            valueSize="large"
-          >
-            <Fact label="Running">
-              {RUNS.filter((run) => run.state === 'running').length}
-            </Fact>
-            <Fact label="Queued">
-              {RUNS.filter((run) => run.state === 'queued').length}
-            </Fact>
-          </FactList>
-        </Surface>
-        <Divider />
-        <div className="px-4 pt-1.5">
-          <DataTableFrame caption="Workflow runs" appearance="compact">
-            <DataTableHead>
-              <DataTableHeaderCell>Workflow</DataTableHeaderCell>
-              <DataTableHeaderCell>Status</DataTableHeaderCell>
-            </DataTableHead>
-            <DataTableBody>
-              {RUNS.map((row) => (
-                <DataTableRow key={row.name}>
-                  <DataTableCell tone="primary">{row.name}</DataTableCell>
-                  <DataTableCell>{row.stateLabel}</DataTableCell>
-                </DataTableRow>
-              ))}
-            </DataTableBody>
-          </DataTableFrame>
-          <Surface
-            variant="section"
-            boundary="table-row"
-            padding="section-top-tight"
-          >
-            <p className="pb-3 text-xs fg-secondary">{RUNS.length} runs</p>
-          </Surface>
-        </div>
-      </Popover>
-    </>
-  );
-}
-
 export function TablesSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -320,12 +258,6 @@ export function TablesSpecimen(): JSX.Element {
           rowKey={(row) => row.name}
           caption="Workflow runs"
         />
-      </SpecimenPanel>
-      <SpecimenPanel
-        title="Compact table in a popover"
-        hint="32px rows and a fixed footer"
-      >
-        <CompactTablePopover />
       </SpecimenPanel>
       <SpecimenPanel
         title="Sortable columns with a group row"

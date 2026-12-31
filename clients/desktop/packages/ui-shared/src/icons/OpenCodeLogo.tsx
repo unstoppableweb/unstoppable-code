@@ -2,6 +2,7 @@ import type { JSX, SVGProps } from 'react';
 
 /* eslint-disable shadcn/no-raw-colors -- OpenCode's official tile colors. DESIGN.md keeps provider-owned brand colors literal. */
 
+/** OpenCode's app icon, from https://opencode.ai/favicon.svg. */
 export function OpenCodeLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   return (
     <svg

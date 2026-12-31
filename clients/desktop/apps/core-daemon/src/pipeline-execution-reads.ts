@@ -65,9 +65,7 @@ import {
   type ProjectPipelineDiscoveryHost,
 } from '@canopy/core-runtime/node/pipeline/project/discovery';
 import { attachProjectPipelineShareLinksReadOnly } from '@canopy/core-runtime/node/pipeline/project/share-links-store';
-import type { OperationServicePort } from '@canopy/core-runtime/node/operations';
 import { measureSerializedBytes } from '@canopy/core-runtime/node/serialized-size-budget';
-import { workflowScheduleFacts } from '@canopy/core-runtime/node/automation/workflow-schedule-facts';
 import type { CanopyJsonSourcePort } from '@canopy/core-runtime/node/script/canopy-json-port';
 import type { CoreWorkspaceReadsLoader } from '@canopy/core-runtime/node/workspace/core-workspace-read-module';
 import { COWORK_WORKSPACE_FILE_ROOT_ID } from '@canopy/protocol/ui-labels';
@@ -76,16 +74,12 @@ import {
   ExecutionStateWriteRefusedError,
   isPathInsideExecutionsDir,
   listExecutionSummaries,
-  listExecutionSummariesForArchival,
   loadExecutionState,
-  readExecutionStateRevision,
-  readSavedRunOrigin,
   relativeToExecutionsDir,
   setExecutionHidden,
 } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
 import { readStepLogFile } from '@canopy/execution-engine/node/pipelines/executor/step-log-positions';
 import {
-  CORE_INITIATED_WORK_QUEUED_HOOK_PIPELINE_KIND,
   CORE_PIPELINE_WORKTREE_EXECUTION_LIST_DEFAULT_LIMIT,
   CORE_PIPELINE_WORKTREE_EXECUTION_LIST_MAX_LIMIT,
   CorePipelineAdvisorSnapshotSchema,
@@ -97,8 +91,6 @@ import {
   CorePipelineHistoryViewSchema,
   CorePipelineQueuedEntrySchema,
   CorePipelineWorktreeShareLinkSchema,
-  OPERATION_LIMITS,
-  type OperationRecord,
   type CanopyJsonValue,
   type CanopyWorkspaceScope,
   type CorePipelineWorktreeListItem,
@@ -121,22 +113,12 @@ import { DAEMON_PIPELINE_LOCAL_METADATA_CODEC } from '@canopy/core-runtime/node/
 import { createDaemonPipelineLocalMetadataStore } from './pipeline-local-metadata';
 import { withPublicAdvisorError } from './pipeline-advisor';
 
-export async function hasStoredPipelineExecution(
-  dataRoot: string,
-  executionId: string,
-): Promise<boolean> {
-  const dir = path.join(dataRoot, 'pipeline-executions');
-  return (await readExecutionStateRevision(executionId, dir)) !== null;
-}
-
 type LocalMetadataFile = PipelineLocalMetadataFile<Record<string, unknown>>;
 
 export {
   CORE_PIPELINE_EXECUTION_CALLER_GRANTS,
   listExecutionSummaries,
-  listExecutionSummariesForArchival,
   loadExecutionState,
-  readSavedRunOrigin,
 };
 
 const PROJECT_PIPELINE_ID_PREFIX = 'project--';
@@ -167,45 +149,33 @@ function isPortableRelativePath(value: string): boolean {
 export interface DaemonPipelineExecutionReadsOptions {
   readonly dataRoot: string;
   readonly bundledPipelinesDir?: string;
+  /** The daemon's own OS, which decides the definitions row (CAN-7524). */
   readonly platform?: StorageHostPlatform;
   readonly resolveScope?: FilesystemScopeResolver;
   readonly workspaceReads?: CoreWorkspaceReadsLoader;
   readonly canopyJson?: Pick<CanopyJsonSourcePort, 'candidates'>;
+  /**
+   * Chat title lookup by scope. When absent, history actors show no chat
+   * titles (the daemon does not host the chat service yet; wire in a real
+   * reader once Lane 2 lands).
+   */
   readonly readChatTitles?: (scope: {
     projectId: string;
     worktreeId: string;
   }) => Promise<ReadonlyMap<string, string>>;
+  /**
+   * CAN-9910 W623: whether a saved queue file is still waiting in the
+   * daemon's operation ledger. The daemon writes the hook queue files and
+   * removes each one after its operation ends, so a file can outlive its
+   * entry; only an entry the ledger still holds as queued is listed. When
+   * set, a file it does not confirm (or cannot read) is left out, never
+   * shown as a phantom entry. Absent, every readable file is listed.
+   */
   readonly queuedPipelineWaiting?: (entry: {
     readonly queueId: string;
     readonly runOperationId: string;
     readonly actionIndex: number;
   }) => Promise<boolean>;
-  readonly queuedPipelineReason?: (queueId: string) => string | undefined;
-  readonly waitingHookPipelines?: () => Promise<readonly OperationRecord[]>;
-}
-
-export async function listWaitingHookPipelines(
-  operations: Pick<OperationServicePort, 'list' | 'statusBeforeRestart'>,
-): Promise<OperationRecord[]> {
-  const waiting: OperationRecord[] = [];
-  let after: { createdAt: string; operationId: string } | undefined;
-  do {
-    const page = await operations.list({
-      kinds: [CORE_INITIATED_WORK_QUEUED_HOOK_PIPELINE_KIND],
-      statuses: ['queued', 'paused'],
-      limit: OPERATION_LIMITS.listPageMax,
-      ...(after && { after }),
-    });
-    for (const operation of page.items)
-      if (
-        operation.status === 'queued' ||
-        (await operations.statusBeforeRestart(operation.operationId)) ===
-          'queued'
-      )
-        waiting.push(operation);
-    after = page.next ?? undefined;
-  } while (after);
-  return waiting;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -231,6 +201,15 @@ function sanitizePathSegment(value: string): string {
   return value.replace(/[^A-Za-z0-9._-]+/g, '_');
 }
 
+// When resolveScope is configured, verify the worktreeId is listed in
+// worktrees.json before serving stored definitions to any peer. Without
+// resolveScope (test/split-daemon mode) stored defs are always served.
+//
+// worktrees.json is written by WorkspaceManager at
+// <dataRoot>/workspaces/<projectId>/worktrees.json. It may be a root
+// WorktreeEntry[] (legacy) or { worktrees: WorktreeEntry[] } (current).
+// Each entry carries either `uuid` or `worktreeId`; both are checked so
+// the guard works across old and new manager versions.
 async function isWorktreeRegisteredOnDisk(
   dataRoot: string,
   projectId: string,
@@ -279,8 +258,6 @@ async function readJsonFileOrNull(filePath: string): Promise<unknown> {
   }
 }
 
-const QUEUED_REASON_LABEL = 'Waiting for active pipeline runs to finish';
-
 function parseQueuedHookEntry(
   raw: unknown,
   fileQueueId: string,
@@ -310,40 +287,13 @@ function parseQueuedHookEntry(
     pipelineId: payload.pipelineId,
     pipelineName: payload.pipelineName,
     reason: 'pipeline-concurrency',
-    reasonLabel: QUEUED_REASON_LABEL,
+    reasonLabel: 'Waiting for active pipeline runs to finish',
     enqueuedAt: payload.enqueuedAt,
     trigger_source: payload.triggerSource,
   });
 }
 
-function queuedEntryFromLedger(
-  operation: OperationRecord,
-  saved: ReadonlyMap<string, CorePipelineQueuedEntry>,
-): CorePipelineQueuedEntry | null {
-  const queueId = operation.receipt.idempotencyKey;
-  const { workspaceId, worktreeId, executionId } = operation.scope;
-  if (!queueId || !workspaceId || !worktreeId) return null;
-  const entry = saved.get(queueId);
-  if (
-    entry?.projectId === workspaceId &&
-    entry.worktreeId === worktreeId &&
-    entry.executionId === executionId
-  )
-    return entry;
-  return CorePipelineQueuedEntrySchema.parse({
-    queueId,
-    executionId: executionId ?? '',
-    projectId: workspaceId,
-    worktreeId,
-    pipelineId: '',
-    pipelineName: 'Queued workflow',
-    reason: 'pipeline-concurrency',
-    reasonLabel: QUEUED_REASON_LABEL,
-    enqueuedAt: operation.createdAt,
-    trigger_source: {},
-  });
-}
-
+/** The ledger receipt fields a saved queue file records (CAN-9910 W623). */
 function queuedLedgerKey(
   raw: unknown,
 ): { runOperationId: string; actionIndex: number } | null {
@@ -360,6 +310,7 @@ function queuedLedgerKey(
   return { runOperationId, actionIndex };
 }
 
+/** A user pipeline's entry, through the daemon's store (CAN-9910 O3a). */
 function readUserPipelineMetadataRecord(
   file: LocalMetadataFile,
   pipelineId: string,
@@ -367,6 +318,37 @@ function readUserPipelineMetadataRecord(
   return file.entries[
     DAEMON_PIPELINE_LOCAL_METADATA_CODEC.userPipelineKey(pipelineId)
   ];
+}
+
+function scheduledUserPipelineIdFromRaw(
+  activity: Record<string, unknown>,
+  localMetadataRaw: LocalMetadataFile,
+  hasStoredUserPipeline: (pipelineId: string) => boolean,
+): string | undefined {
+  const action = activity.action;
+  if (!isRecord(action) || action.type !== 'worktree_pipeline')
+    return undefined;
+  const pipelineId = action.pipelineId;
+  if (typeof pipelineId !== 'string' || pipelineId.length === 0)
+    return undefined;
+  if (action.pipelineSource === 'user') return pipelineId;
+  if (action.pipelineSource !== undefined) return undefined;
+  const metadata = readUserPipelineMetadataRecord(localMetadataRaw, pipelineId);
+  if (
+    metadata &&
+    (metadata.ownerAutomationId !== undefined ||
+      metadata.workflowPage === true ||
+      metadata.agentHidden === true)
+  ) {
+    return pipelineId;
+  }
+  const target = isRecord(action.target) ? action.target : undefined;
+  const noProject =
+    target?.kind === 'global' ||
+    (action.target === undefined && action.workspaceId === undefined);
+  return noProject && hasStoredUserPipeline(pipelineId)
+    ? pipelineId
+    : undefined;
 }
 
 function projectPipelinesDirs(
@@ -458,6 +440,7 @@ async function discoverWorktreeProjectPipelines(
       },
     );
   } catch (error) {
+    // An aborted read ends here instead of reading on as a partial catalog.
     signal.throwIfAborted();
     process.emitWarning(
       `Project workflow discovery failed; the worktree list is partial: ${
@@ -486,6 +469,8 @@ async function discoverWorktreeProjectPipelines(
 
   const discovered: DiscoveredWorktreeProjectPipeline[] = [];
   const seenIds = new Set<string>();
+  // A parsed definition this projection cannot carry is a partial list, not
+  // a silent omission.
   let truncated = scanned.truncated;
   for (const info of pipelines) {
     if (seenIds.has(info.id)) continue;
@@ -567,6 +552,7 @@ async function readAutomationOwnedPipelineIds(
   return owned;
 }
 
+// Leave room for the response envelope and the list's JSON delimiters.
 const ADVISOR_BYTES = 4 * 1024 * 1024 - 4096;
 
 async function advisorRoot(dataRoot: string): Promise<string | null> {
@@ -580,6 +566,9 @@ async function advisorRoot(dataRoot: string): Promise<string | null> {
     : null;
 }
 
+// The writer atomically replaces these files. Read one opened generation,
+// refusing links (including directory junctions) and checking its identity
+// against the confined name before using any bytes.
 async function readAdvisorJson(
   root: string,
   ...parts: string[]
@@ -648,6 +637,8 @@ async function readAdvisor(
     executionId,
   );
   if (!stored) return null;
+  // A failure text main's watcher stored can carry provider text or host
+  // paths: only a fixed message crosses the daemon boundary (CAN-9910).
   const snapshot = CorePipelineAdvisorSnapshotSchema.parse(
     withPublicAdvisorError(stored),
   );
@@ -684,6 +675,7 @@ async function listAdvisors(
   const snapshots: SizedAdvisorSnapshot[] = [];
   let bytes = 0;
   let firstOmitted: string | undefined;
+  // Compact in batches so an unfiltered history never retains the whole store.
   const compact = (): void => {
     snapshots.sort((a, b) =>
       b.snapshot.lastUpdatedAt.localeCompare(a.snapshot.lastUpdatedAt),
@@ -703,6 +695,7 @@ async function listAdvisors(
     signal.throwIfAborted();
     const entry = await readAdvisor(root, id);
     if (!entry) continue;
+    // A previous batch already filled the prefix up to this point.
     if (
       firstOmitted &&
       entry.snapshot.lastUpdatedAt.localeCompare(firstOmitted) <= 0
@@ -716,6 +709,10 @@ async function listAdvisors(
   return snapshots.map((entry) => entry.snapshot);
 }
 
+/**
+ * Core-daemon host implementation of S4 pipeline execution reads and light
+ * writes over `${dataRoot}` (CAN-3166 S4).
+ */
 export function createDaemonPipelineExecutionReadHost(
   options: DaemonPipelineExecutionReadsOptions,
 ): CorePipelineExecutionReadHost {
@@ -774,7 +771,9 @@ export function createDaemonPipelineExecutionReadHost(
           if (typeof preferred?.['worktreeId'] === 'string')
             return preferred['worktreeId'];
         }
-      } catch {}
+      } catch {
+        // Fall through to on-disk worktrees.json lookup below.
+      }
     }
     if (!isSafePathSegment(projectId)) return null;
     const worktreesJson = await readJsonFileOrNull(
@@ -821,7 +820,9 @@ export function createDaemonPipelineExecutionReadHost(
         if (root) {
           return root;
         }
-      } catch {}
+      } catch {
+        // scope resolver has no entry for this worktree
+      }
       return null;
     }
     return null;
@@ -861,11 +862,14 @@ export function createDaemonPipelineExecutionReadHost(
       if (pipelineId !== undefined) {
         summaries = summaries.filter((s) => s.pipeline_id === pipelineId);
       }
-      const executions = summaries.flatMap((summary) => {
-        const parsed = CorePipelineExecutionSummarySchema.safeParse(summary);
-        return parsed.success ? [parsed.data] : [];
-      });
-      return { executions: executions.slice(0, limit) };
+      if (limit !== undefined) {
+        summaries = summaries.slice(0, limit);
+      }
+      return {
+        executions: summaries.map((summary) =>
+          CorePipelineExecutionSummarySchema.parse(summary),
+        ),
+      };
     },
 
     async setExecutionHidden({ executionId, hidden }, context) {
@@ -888,6 +892,8 @@ export function createDaemonPipelineExecutionReadHost(
       const outcomePath = path.join(outcomesDir, `${key}.json`);
       await mkdir(receiptsDir, { recursive: true, mode: 0o700 });
       await flushDirectory(executionsDir);
+      // Exclusive admission precedes the effect. A durable pending receipt
+      // survives a crash and refuses retries whose outcome is uncertain.
       let reservation;
       try {
         reservation = await open(receiptPath, 'wx', 0o600);
@@ -916,6 +922,7 @@ export function createDaemonPipelineExecutionReadHost(
           });
         }
         if (saved.status === 'completed') {
+          // Reflush a prior settlement whose directory flush may have failed.
           await flushDirectory(receiptsDir);
           if (!(await loadExecutionState(executionId, executionsDir))) {
             throw corePipelineExecutionNotFoundError(executionId);
@@ -971,6 +978,9 @@ export function createDaemonPipelineExecutionReadHost(
           hidden,
           executionsDir,
           async (updated) => {
+            // Cleanup deletes this execution's artifact tree. The state writer
+            // holds its existing lock through payload and tombstone settlement,
+            // so a deletion cannot race a later payload installation.
             await mkdir(outcomesDir, { recursive: true, mode: 0o700 });
             await flushDirectory(artifactsDir);
             await flushDirectory(executionsDir);
@@ -982,6 +992,7 @@ export function createDaemonPipelineExecutionReadHost(
                 execution: CorePipelineExecutionStateSchema.parse(updated),
               }),
             );
+            // Only the non-sensitive fingerprint/status survives deletion.
             await saveReceipt(
               receiptPath,
               JSON.stringify({ version: 1, fingerprint, status: 'completed' }),
@@ -994,6 +1005,9 @@ export function createDaemonPipelineExecutionReadHost(
           error instanceof ExecutionStateWriteRefusedError &&
           error.reason === 'owned_by_other_process'
         ) {
+          // The owner fence refused under the execution lock before any
+          // install: nothing was written. Settle the key durably so its
+          // sender may hand the write to the run's owner (CAN-9910 #12836).
           await saveReceipt(
             receiptPath,
             JSON.stringify({
@@ -1095,18 +1109,20 @@ export function createDaemonPipelineExecutionReadHost(
     },
 
     async listQueuedExecutions() {
-      const names = await readdir(hookQueueDir).catch((): string[] => []);
+      let names: string[];
+      try {
+        names = await readdir(hookQueueDir);
+      } catch {
+        return { entries: [] };
+      }
       const entries: CorePipelineQueuedEntry[] = [];
-      const saved = new Map<string, CorePipelineQueuedEntry>();
       for (const name of names) {
         if (!name.endsWith('.json')) continue;
         const queueId = name.slice(0, -'.json'.length);
         const parsed = await readJsonFileOrNull(path.join(hookQueueDir, name));
         const entry = parseQueuedHookEntry(parsed, queueId);
         if (!entry) continue;
-        saved.set(queueId, entry);
-        const reasonLabel = options.queuedPipelineReason?.(queueId);
-        if (reasonLabel === undefined && options.queuedPipelineWaiting) {
+        if (options.queuedPipelineWaiting) {
           const ledger = queuedLedgerKey(parsed);
           const waiting =
             ledger !== null &&
@@ -1115,16 +1131,7 @@ export function createDaemonPipelineExecutionReadHost(
               .catch(() => false));
           if (!waiting) continue;
         }
-        entries.push(
-          reasonLabel === undefined ? entry : { ...entry, reasonLabel },
-        );
-      }
-      const listed = new Set(entries.map((entry) => entry.queueId));
-      const recorded =
-        (await options.waitingHookPipelines?.().catch(() => [])) ?? [];
-      for (const operation of recorded) {
-        const entry = queuedEntryFromLedger(operation, saved);
-        if (entry && !listed.has(entry.queueId)) entries.push(entry);
+        entries.push(entry);
       }
       entries.sort((left, right) => {
         const leftAt =
@@ -1157,13 +1164,6 @@ export function createDaemonPipelineExecutionReadHost(
             ? raw.activities.filter(isRecord)
             : [];
           const schedules: WorkflowHistoryScheduleEntry[] = [];
-          const scheduleFacts = workflowScheduleFacts({
-            metadataOf: (pipelineId) =>
-              readUserPipelineMetadataRecord(localMetadataRaw, pipelineId) ??
-              {},
-            hasStoredUserPipeline: (pipelineId) =>
-              store.readStoredPipelinePresence(pipelineId) === 'present',
-          });
           for (const activity of activities) {
             if (typeof activity.id !== 'string') continue;
             const normalized = normalizeWorkflowProvenanceLog(
@@ -1171,8 +1171,11 @@ export function createDaemonPipelineExecutionReadHost(
             );
             if (!normalized) continue;
             const log = readLog(normalized);
-            const targetPipelineId =
-              scheduleFacts.scheduledUserPipelineId(activity);
+            const targetPipelineId = scheduledUserPipelineIdFromRaw(
+              activity,
+              localMetadataRaw,
+              (id) => store.readStoredPipelinePresence(id) === 'present',
+            );
             schedules.push({
               scheduleId: activity.id,
               ...(targetPipelineId ? { pipelineId: targetPipelineId } : {}),
@@ -1237,6 +1240,8 @@ export function createDaemonPipelineExecutionReadHost(
         CORE_PIPELINE_WORKTREE_EXECUTION_LIST_MAX_LIMIT,
       );
       const selected = filtered.slice(0, effectiveLimit);
+      // Each load starts only while the request is live, so an aborted list
+      // that was already answered as cancelled reads no more state files.
       const loaded = await Promise.all(
         selected.map(async (summary) => {
           context.signal.throwIfAborted();
@@ -1298,6 +1303,9 @@ export function createDaemonPipelineExecutionReadHost(
         resolvedWorktreeId,
       );
       if (options.resolveScope && !checkoutRoot) {
+        // With a scope resolver, null checkoutRoot means the worktree has no
+        // roots on this machine. Block foreign project/worktree combinations;
+        // serve stored defs only when the worktreeId is registered on disk.
         const registered = await isWorktreeRegisteredOnDisk(
           options.dataRoot,
           projectId,
@@ -1316,6 +1324,8 @@ export function createDaemonPipelineExecutionReadHost(
           ? hostOperatingSystem()
           : options.platform;
       let projectDiscoveryComplete = false;
+      // With a scope resolver the daemon decides this worktree's checkout: a
+      // registered worktree without roots here has no scan main may redo.
       let projectDiscoveryPartial =
         Boolean(options.resolveScope) && !checkoutRoot;
 
@@ -1330,6 +1340,8 @@ export function createDaemonPipelineExecutionReadHost(
         );
         projectDiscoveryComplete =
           Boolean(options.resolveScope) && !discovery.truncated;
+        // The daemon owned this checkout's scan: a partial or refused one is
+        // reported, never left for the caller to rescan without its checks.
         projectDiscoveryPartial = discovery.truncated;
         for (const file of discovery.files) {
           allProjectIds.add(file.pipelineId);
@@ -1373,7 +1385,9 @@ export function createDaemonPipelineExecutionReadHost(
           automationsPath,
           localMetadata.read(),
         );
-      } catch {}
+      } catch {
+        // Fail soft on corrupt local metadata so the worktree list still loads.
+      }
       const store = getDefinitionStore();
       const storedList = store.listStoredPipelines();
       if (storedList.success && storedList.data) {
@@ -1405,6 +1419,8 @@ export function createDaemonPipelineExecutionReadHost(
             const remote = projectBoundedShareLink(info.remote);
             const item: CorePipelineWorktreeListItem = {
               pipelineId: info.id,
+              // Keep authoritative index metadata separate from the document
+              // so desktop main's rereadMatchesDiscovery can detect drift.
               name: info.name,
               description: info.description,
               icon: info.icon,
@@ -1432,10 +1448,13 @@ export function createDaemonPipelineExecutionReadHost(
             } else {
               storedItems.push(item);
             }
-          } catch {}
+          } catch {
+            // Skip malformed stored files cleanly.
+          }
         }
       }
 
+      // Stored definitions first, then project definitions (project shadows stored).
       return {
         worktreeId: resolvedWorktreeId,
         pipelines: [...storedItems, ...projectItems],
@@ -1461,6 +1480,7 @@ export function createDaemonPipelineExecutionReadHost(
         resolvedWorktreeId,
       );
       if (options.resolveScope && !checkoutRoot) {
+        // Same policy as listWorktreePipelines: block foreign worktrees.
         const registered = await isWorktreeRegisteredOnDisk(
           options.dataRoot,
           projectId,
@@ -1498,6 +1518,8 @@ export function createDaemonPipelineExecutionReadHost(
           };
         }
         if (projectDiscoveryPartial) {
+          // The definition may exist past what the scan could read: report
+          // the partial scan instead of not-found or a stored shadow.
           throw corePipelineExecutionSourceUnavailableError(
             'Project workflow discovery was partial for this worktree.',
           );
@@ -1505,6 +1527,8 @@ export function createDaemonPipelineExecutionReadHost(
       }
 
       const store = getDefinitionStore();
+      // Use getStoredPipelineText directly — readStoredPipelinePresence only
+      // checks the user index and returns absent for bundled pipeline ids.
       const doc = store.getStoredPipelineText(pipelineId);
       const storedList = store.listStoredPipelines();
       const storedInfo =
@@ -1537,6 +1561,10 @@ export function createDaemonPipelineExecutionReadHost(
   };
 }
 
+/**
+ * Composes the S4 pipeline execution reads & light writes module for
+ * core-daemon (`core.pipeline.executions`).
+ */
 export function createDaemonPipelineExecutionReadsModule(
   options: DaemonPipelineExecutionReadsOptions,
 ): RuntimeModule {

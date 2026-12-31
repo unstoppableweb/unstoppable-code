@@ -20,10 +20,15 @@ export interface DesktopIpcEvent {
   senderFrame: DesktopIpcFrame | null;
 }
 
+/** Validate the sending document against Electron's current, live main frame. */
 export function isCurrentDesktopMainFrame(
   sender: DesktopIpcSender,
   frame: DesktopIpcFrame | null,
 ): frame is DesktopIpcFrame {
+  // Electron 42 can keep `detached` set on a WebFrameMain wrapper after a
+  // crashed renderer is replaced, even though isDestroyed() is now false.
+  // Re-read mainFrame on each invocation: an old document or child frame must
+  // never gain access just because it shares the current document's URL.
   return (
     !sender.isDestroyed() &&
     frame !== null &&
@@ -39,8 +44,14 @@ export interface DesktopAppWindow {
 
 export interface DesktopIpcCallerOptions {
   getAppWindows: () => ReadonlyArray<DesktopAppWindow | null>;
+  /** The packaged renderer's pages, one per app window. */
   packagedRendererUrls: readonly string[];
   devServerUrl?: string;
+  /**
+   * Device-to-device remote control: the hidden bridge window that replays a
+   * paired controller's calls. Returns the controller's device ID when the
+   * sender is a live bridge, null otherwise.
+   */
   resolveRemoteBridgeSender?: (sender: DesktopIpcSender) => string | null;
 }
 
@@ -94,9 +105,22 @@ const DESKTOP_GRANTS: CanopyCallerDescriptor['grants'] = [
   'core.chat.write',
 ];
 
+/** The principal prefix every remote-control controller acts under. */
 export const REMOTE_DEVICE_PRINCIPAL_PREFIX = 'remote-device:';
+/**
+ * The client instance prefix minted only for a call on a remote-control
+ * bridge, by {@link remoteBridgeCaller}: the bridge's replayed IPC calls and
+ * a paired phone's voice call on that bridge (CAN-8781). Nothing else may
+ * produce it: archive recovery review relies on it to tell the bridge apart
+ * from the remote core session and hosted chat callers that share the
+ * `remote-device:` principal.
+ */
 export const REMOTE_BRIDGE_CLIENT_INSTANCE_PREFIX = 'remote-bridge:';
 
+/**
+ * The caller a paired controller acts as on its bridge: its own principal,
+ * so its actions stay attributable, on the bridge's client instance.
+ */
 export function remoteBridgeCaller(
   bridge: { readonly controllerDeviceId: string; readonly bridgeId: number },
   grants: CanopyCallerDescriptor['grants'],
@@ -110,6 +134,11 @@ export function remoteBridgeCaller(
   };
 }
 
+/**
+ * The remote device and bridge behind `caller`, or null when the caller is
+ * no remote device. A remote device's caller that names no well-formed
+ * bridge comes back with a null `bridgeId`.
+ */
 export function remoteBridgeOfCaller(caller: CanopyCallerDescriptor): {
   readonly controllerDeviceId: string;
   readonly bridgeId: number | null;
@@ -141,6 +170,8 @@ function deriveRemoteBridgeCaller(
   if (!controllerDeviceId || !isCurrentDesktopMainFrame(sender, frame)) {
     return null;
   }
+  // A paired controller acts with the desktop interface's grants through the
+  // bridge, under its own principal so its actions stay attributable.
   return remoteBridgeCaller(
     { controllerDeviceId, bridgeId: sender.id },
     DESKTOP_GRANTS,

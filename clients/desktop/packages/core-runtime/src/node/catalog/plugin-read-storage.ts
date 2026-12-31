@@ -75,6 +75,12 @@ import { worktreeCheckoutRootOfManifest } from '../workspace/worktree-checkout-l
 import { readMcpServerIndexListing } from './mcp-server-repository';
 import { fitPortableRecord } from './plugin-record-fit';
 
+/*
+ * CAN-3166 S8: read-only storage readers under a daemon `dataRoot` for plugin
+ * and marketplace reads. Never writes files, never observes plugin-copy
+ * references (so publishes no reader lease), and never makes network requests.
+ */
+
 export interface PluginReadStorageOptions {
   readonly bundledPluginsDir?: string;
   readonly bundledSkillsDir?: string;
@@ -182,7 +188,8 @@ async function fileExists(filePath: string): Promise<boolean> {
   }
 }
 
-export function parseGitHubRepoString(input: string): string | null {
+/** Extracts `owner/repo` from GitHub URLs or `owner/repo` shorthand. */
+function parseGitHubRepoString(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
   const sshMatch = /^git@github\.com:([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i.exec(
@@ -234,6 +241,12 @@ function parseSafeUrl(value: string): URL | undefined {
   }
 }
 
+/**
+ * Matches `stripPluginSourceCredentials` in
+ * `@canopy/execution-engine/node/plugins/plugin-copy`: strips embedded remote
+ * URL credentials while preserving file URLs and repository-selecting SSH
+ * logins. Returns `''` when a secret-bearing URL cannot be sanitized safely.
+ */
 function stripPluginSourceCredentials(source: string): string {
   const helper = /^(\s*(?:[a-z][a-z\d+.-]*::)+)([\s\S]*)$/i.exec(source);
   const helperPrefix = helper?.[1] ?? '';
@@ -303,6 +316,7 @@ function redactPluginEntryProvenance(
   return next;
 }
 
+/** A catalog plugin row as the daemon sends it: JSON, credential-free provenance. */
 export function toPortablePluginRow(
   row: unknown,
 ): Record<string, CanopyJsonValue> {
@@ -345,6 +359,7 @@ function normalizeMarketplaceEntry(
       ? raw.pluginCount
       : plugins.length;
   const normalized = toJsonObject(raw);
+  // Mirror catalog-read-health's withCodexAcceptance normalization.
   if (
     isRecord(normalized.providerStatus) &&
     isRecord(normalized.providerStatus.codex) &&
@@ -385,6 +400,10 @@ async function applyPreferencesOverlay(
   dataRoot: string,
   cache: CatalogPluginsCache,
 ): Promise<CatalogPluginsCache> {
+  // preferences.json is a versioned envelope; the settings live under
+  // `preferences`. Both lists go through the same normalizers Electron main's
+  // preferences read uses, so malformed entries are dropped the same way. An
+  // unreadable envelope reads as empty lists, as the defaults do in-process.
   const prefs = readPreferencesEnvelopeRecord(
     await readJsonFileIfExists(join(dataRoot, 'preferences.json')),
   );
@@ -438,6 +457,7 @@ async function applyPreferencesOverlay(
         });
         const next: CatalogPluginsCache['marketplaces'][number]['plugins'][number] =
           { ...plugin };
+        // Same shape as Electron main's overlay: always a boolean.
         next.codexCompatDisabled = disabled.has(compatKey);
         if (parkedKeys.has(installedKey)) {
           next.parked = true;
@@ -448,6 +468,10 @@ async function applyPreferencesOverlay(
   };
 }
 
+/**
+ * Unobserved read of `${dataRoot}/plugins-cache.json`. Never writes and never
+ * acquires or publishes plugin-copy reader leases.
+ */
 export async function readDaemonPluginsCache(
   dataRoot: string,
 ): Promise<DaemonPluginsCacheRead> {
@@ -503,6 +527,8 @@ export async function readDaemonPluginsCache(
   };
 }
 
+// ---- Component Read ----
+
 function marketplaceInstallLocation(
   marketplace: CatalogPluginsCache['marketplaces'][number],
 ): string {
@@ -533,6 +559,16 @@ function toPortableSourcePath(value: string): string {
   return isAbsoluteHostPath(value) ? '' : value;
 }
 
+/**
+ * Strips host-local filesystem path fields (`installLocation`, `marketplacePath`,
+ * `cachePath`, `installPath`, and absolute `sourcePath` values at plugin and
+ * facet level while preserving relative marketplace paths) from a cached
+ * marketplace snapshot before it crosses the portable
+ * `core.catalog.plugin.marketplaces.*` protocol boundary. Trusted host adapters
+ * re-project local paths when needed. Every row is also made to fit the read
+ * contract ({@link fitPortableRecord}), so one oversized field can't fail the
+ * whole answer.
+ */
 export function toPortablePluginsCache(
   cache: CatalogPluginsCache,
 ): CatalogPluginsCache {
@@ -791,6 +827,11 @@ function toFrontmatterJsonObject(
   return result;
 }
 
+/**
+ * Bounded YAML frontmatter parser: caps frontmatter size, rejects documents
+ * that could expand YAML aliases (`&` and `*`, including sequence keys under
+ * `CORE_SCHEMA`), and bounds nesting depth under `yaml.CORE_SCHEMA`.
+ */
 function hasYamlAnchorState(state: unknown): boolean {
   if (!isRecord(state)) return false;
   if (typeof state.anchor === 'string' && state.anchor.length > 0) return true;
@@ -866,13 +907,21 @@ function parseFrontmatterAndBody(raw: string): {
     if (parsed) {
       frontmatter = toFrontmatterJsonObject(parsed);
     }
-  } catch {}
+  } catch {
+    // Keep the body-stripping behavior, but ignore malformed or unbounded metadata.
+  }
   return {
     frontmatter,
     body: raw.slice(match[0].length).replace(/^\r?\n/, ''),
   };
 }
 
+/**
+ * Bounded frontmatter parser for pre-install catalog checkout files, matching
+ * `parseCatalogFrontmatterAndBody` in Electron main: caps frontmatter size,
+ * rejects potential YAML alias expansion (`&` and `*`), and bounds nesting
+ * depth under `yaml.CORE_SCHEMA`.
+ */
 function parseCatalogFrontmatterAndBody(raw: string): {
   frontmatter: Record<string, CanopyJsonValue>;
   body: string;
@@ -1009,6 +1058,9 @@ export async function readPluginComponentFromDataRoot(
     throw new PluginComponentReadError('invalid', 'Invalid component path.');
   }
 
+  // Anchor containment at the outermost trusted root covering both the target
+  // root and the resolved file path so any symlinked ancestor between the
+  // trusted root and the file is refused. Never fall back to `pluginDir`.
   let containmentRoot: string | null = null;
   for (const root of knownRoots) {
     if (
@@ -1054,6 +1106,8 @@ export async function readPluginComponentFromDataRoot(
           mode === 'catalog-checkout'
             ? parseCatalogFrontmatterAndBody(raw)
             : parseFrontmatterAndBody(raw);
+        // The front matter budget is wider than the contract's. Decline, and
+        // the desktop host reads the file itself.
         if (
           !Object.values(parsed.frontmatter).every(isBoundedCanopyJsonValue)
         ) {
@@ -1085,6 +1139,8 @@ export async function readPluginComponentFromDataRoot(
     );
   }
 }
+
+// ---- Manifest Preview ----
 
 async function readCheckoutReadmePreview(
   checkout: string,
@@ -1168,6 +1224,8 @@ export async function previewPluginManifestFromDataRoot(
     ? plugin.externalSource
     : null;
   if (!externalSource) {
+    // CAN-10045: the checkout is at whatever commit it was added at, never a
+    // pinned one, so a preview at a commit is refused, never read at HEAD.
     if (params.revision !== undefined) {
       return { ok: false, reason: 'unsupported_source' };
     }
@@ -1198,8 +1256,11 @@ export async function previewPluginManifestFromDataRoot(
   ) {
     return { ok: false, reason: 'unsupported_source' };
   }
+  // Remote GitHub manifest previews stay gated by the desktop host's egress policy.
   return { ok: false, reason: 'unavailable', remotePreviewRequired: true };
 }
+
+// ---- Skills & Collections Readers (Read-Only) ----
 
 interface StoredSkillSummary {
   readonly name: string;
@@ -1210,6 +1271,11 @@ interface StoredSkillSummary {
   readonly shareableSource?: ShareablePluginSource;
 }
 
+/**
+ * Matches `getSkillSourceDirectoryName` in `@canopy/execution-engine/node/skills/paths`:
+ * non-Windows platforms preserve logical source IDs such as `github:owner:repo`
+ * verbatim; Windows percent-encodes reserved characters and trailing dots/spaces.
+ */
 function skillSourceDirName(
   sourceId: string,
   platform: 'darwin' | 'linux' | 'win32' | null = null,
@@ -1272,6 +1338,8 @@ function deriveSkillShareableSource(
     return { type: 'builtin', id: 'app' };
   }
   if (sourceId === CUSTOM_SKILL_SOURCE_ID) return undefined;
+  // Same rule as Electron main's skill list: only a `github` entry is
+  // shareable, and its repo comes from `sourceUrl`.
   if (entry.sourceType !== 'github') return undefined;
   const sourceUrl = typeof entry.sourceUrl === 'string' ? entry.sourceUrl : '';
   const repo = parseGitHubRepoString(sourceUrl);
@@ -1345,7 +1413,7 @@ async function scanDirectorySkills(
   return results;
 }
 
-export async function readDaemonInstalledSkills(
+async function readDaemonInstalledSkills(
   dataRoot: string,
   options: PluginReadStorageOptions = {},
 ): Promise<StoredSkillSummary[]> {
@@ -1354,6 +1422,9 @@ export async function readDaemonInstalledSkills(
   const brandDisplayName = options.brandDisplayName ?? 'Canopy';
   const results: StoredSkillSummary[] = [];
 
+  // 1. Lock-backed installed skills (do not return early if lock is absent).
+  // Migration/recovery remains host-owned. Decline an unreadable or non-v2
+  // lock instead of accepting an incomplete catalog or writing from a read.
   let lock: unknown;
   try {
     lock = JSON.parse(
@@ -1413,6 +1484,7 @@ export async function readDaemonInstalledSkills(
     }
   }
 
+  // 2. Bundled built-in skills from staged/bundled resources directory.
   if (options.bundledSkillsDir) {
     const builtInSkills = await scanDirectorySkills(
       options.bundledSkillsDir,
@@ -1423,6 +1495,7 @@ export async function readDaemonInstalledSkills(
     results.push(...builtInSkills);
   }
 
+  // 3. User-authored custom skills under `${dataRoot}/skills/<customDir>/`.
   const customDirSegment = skillSourceDirName(CUSTOM_SKILL_SOURCE_ID, platform);
   if (customDirSegment) {
     const customSkills = await scanDirectorySkills(
@@ -1437,6 +1510,8 @@ export async function readDaemonInstalledSkills(
   results.sort((a, b) => a.name.localeCompare(b.name));
   return results;
 }
+
+// ---- Portable Ref Resolution ----
 
 function buildRefDisplay(ref: ShareablePluginRef): {
   title: string;
@@ -1503,7 +1578,7 @@ type PortableMatch =
       readonly displaySource: string;
     };
 
-export async function matchPortableRef(
+async function matchPortableRef(
   ref: ShareablePluginRef,
   catalog: {
     readonly skills: readonly StoredSkillSummary[];
@@ -1541,11 +1616,14 @@ export async function matchPortableRef(
   }
 
   if (ref.type === 'codex_plugin') {
+    const targetName = ref.plugin_name.trim().toLowerCase();
     for (const marketplace of codexRefMarketplaces(
       ref.marketplace.id,
       catalog.marketplaces,
     )) {
-      const plugin = sharedPluginRow(marketplace.plugins, ref.plugin_name);
+      const plugin = marketplace.plugins.find(
+        (entry) => entry.name.trim().toLowerCase() === targetName,
+      );
       if (!plugin) continue;
       return {
         matchState: 'matched',
@@ -1560,6 +1638,9 @@ export async function matchPortableRef(
     }
     return unmatched();
   }
+
+  // `plugin` or `claude_plugin`: the row listed under the shared name, or,
+  // for an older share, the one that calls itself that (CAN-10001).
 
   if (ref.type === 'plugin' && providerType === 'codex') {
     const targetRepo =
@@ -1579,6 +1660,7 @@ export async function matchPortableRef(
                 parseGitHubRepoString(candidate.sourceUrl) === targetRepo,
             )
           : undefined;
+    // Among its Codex rows only, as main's matcher reads it.
     const plugin =
       marketplace &&
       sharedPluginRow(
@@ -1707,6 +1789,7 @@ export async function resolvePortableRefsFromDataRoot(
   return { selections, unresolved };
 }
 
+/** The one share-reference builder, with the daemon's GitHub parser. */
 function computePortablePluginRef(
   plugin: CatalogPluginsCache['marketplaces'][number]['plugins'][number],
   marketplace: CatalogPluginsCache['marketplaces'][number],
@@ -1761,6 +1844,8 @@ export async function resolvePortableEnableRefFromDataRoot(
   if (!marketplace || !plugin) return { ref: null };
   return { ref: computePortablePluginRef(plugin, marketplace) };
 }
+
+// ---- Plugin Catalog List (`plugin-catalog:list`) ----
 
 export class PluginCatalogUnavailableError extends Error {
   constructor(message: string) {
@@ -1861,6 +1946,12 @@ async function readDaemonCollectionsIndex(
   });
 }
 
+/**
+ * The device MCP index's enabled configs and every server it lists
+ * (read-only), as `index.list` lists them (CAN-10371): an unusable index
+ * refuses instead of listing no servers, a row that doesn't classify (such
+ * as a bad scope) or whose server file is gone is left out.
+ */
 export async function readDaemonMcpServersIndex(dataRoot: string): Promise<{
   readonly rows: CatalogPluginCatalogListResult['mcpServers'];
   readonly serverIds: string[];
@@ -1944,6 +2035,8 @@ export async function listPluginCatalogFromDataRoot(
   };
 }
 
+// ---- Recommended Plugins Inspect (`recommended-plugins:inspect`) ----
+
 export class RecommendedPluginsNotFoundError extends Error {
   constructor(message: string) {
     super(message);
@@ -1970,7 +2063,7 @@ async function readCollectionSelectionMembers(
 } | null> {
   if (!/^[a-f0-9-]+$/.test(collectionId)) return null;
   const current = await readJsonFileIfExists(
-    join(dataRoot, 'collections', `collection-${collectionId}.json`),
+    join(dataRoot, 'collections', `${collectionId}.json`),
   );
   let collection =
     isRecord(current) && isRecord(current.collection)
@@ -1981,7 +2074,7 @@ async function readCollectionSelectionMembers(
     !(await fileExists(join(dataRoot, 'collections', 'index.json')))
   ) {
     const legacy = await readJsonFileIfExists(
-      join(dataRoot, 'bundles', `bundle-${collectionId}.json`),
+      join(dataRoot, 'bundles', `${collectionId}.json`),
     );
     if (isRecord(legacy) && isRecord(legacy.bundle)) {
       collection = legacy.bundle;
@@ -2037,7 +2130,9 @@ async function resolveRecordedWorktreeCheckoutName(
         return worktreeCheckoutNameOfRow(matched);
       }
     }
-  } catch {}
+  } catch {
+    // Fall through to the process-installed worktree row source or worktreeId.
+  }
   return worktreeCheckoutName(workspaceId, worktreeId);
 }
 
@@ -2129,8 +2224,12 @@ export async function inspectRecommendedPluginsFromDataRoot(
       if (seenRefs.has(key)) continue;
       seenRefs.add(key);
       recommendations.push(normalized);
-    } catch {}
+    } catch {
+      // Skip malformed recommendations just as canopy.json reader does.
+    }
   }
+  // A repository can name something longer than the contract allows. Decline,
+  // and the desktop host lists its recommendations in process.
   if (
     !recommendations.every(
       (ref) => CatalogShareablePluginRefSchema.safeParse(ref).success,
@@ -2147,6 +2246,7 @@ export async function inspectRecommendedPluginsFromDataRoot(
     cacheRead.state === 'valid' ? cacheRead.cache.marketplaces : [];
   const catalog = { skills, marketplaces };
 
+  // Expand workspace defaultPluginSelections (direct refs + collections).
   const skillKeys = new Set<string>();
   const pluginKeys = new Set<string>();
   const defaults = isRecord(configRaw.defaultPluginSelections)

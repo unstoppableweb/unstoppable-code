@@ -1,3 +1,4 @@
+/** Order-insensitive deep stringify used to compare plugin-collection drafts. */
 export function stableStringify(value: unknown): string {
   if (value === undefined) {
     return '__undefined__';
@@ -17,6 +18,10 @@ export function stableStringify(value: unknown): string {
     .join(',')}}`;
 }
 
+/**
+ * The draft to show after a merged save: the saved value, plus any entries
+ * the user changed from `submitted` while the save was in flight.
+ */
 export function rebaseDraftOnSaved<T>(
   current: Record<string, T>,
   submitted: Record<string, T>,

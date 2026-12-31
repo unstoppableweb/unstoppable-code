@@ -58,6 +58,14 @@ export function advisorChatActionError(
   }
 }
 
+/**
+ * Starts or continues App Advisor chats directly from an Advisor tool call.
+ *
+ * These run in main through the same canonical send service as the Portal's
+ * App Advisor send and App Advisor automations, so the new chat's model,
+ * thinking level, and plugins come from the App Advisor defaults (or, for an
+ * existing chat, from that chat), and the visible selection never moves.
+ */
 export async function dispatchAdvisorChatAction(
   action: AdvisorChatAction,
   source: AppAdvisorWatcherDestination,
@@ -78,6 +86,8 @@ export async function dispatchAdvisorChatAction(
             );
           }
         }
+        // Creation owns sender capture, canonical writes and conservative
+        // cleanup. Do not mint another entry or send the initial input twice.
         const { dispatchAgentChatCreation } =
           await import('../agent-messaging/creation-orchestration');
         const title =
@@ -101,6 +111,7 @@ export async function dispatchAdvisorChatAction(
           {
             caller: { kind: 'app_advisor', source },
             watcherDestination: source,
+            // App Advisor's own chat (CAN-10162 C4).
             watcherChatTurn: true,
             surfaces,
             ...(toolUseId ? { toolUseId } : {}),
@@ -157,6 +168,7 @@ export async function dispatchAdvisorChatAction(
           {
             caller: { kind: 'app_advisor', source },
             watcherDestination: source,
+            // App Advisor's own chat (CAN-10162 C4).
             watcherChatTurn: true,
             surfaces,
             ...(toolUseId ? { toolUseId } : {}),

@@ -1,5 +1,18 @@
 'use client';
 
+/**
+ * The Gmail tab once Gmail is set up (CAN-10507): the computer's Gmail
+ * status while New email is on, the New email toggle, then the filter.
+ *
+ * - The status is one `Notice` with at most two buttons, Connect Gmail in
+ *   Claude and Check again, each only where the host gives it.
+ * - Each filter field saves on blur or Enter, after the same check the
+ *   stored settings use; text they would refuse shows an error under the
+ *   field and saves nothing. A save sends the whole filter: the edited
+ *   field and the other two as shown.
+ * - Read only (web Remote Control): the filter as text. From addresses are
+ *   kept out of session replay; Subject words and the Label are masked.
+ */
 import { useId, useState, type JSX, type KeyboardEvent } from 'react';
 import {
   parseBotGmailFromInput,
@@ -41,6 +54,7 @@ export function GmailTriggerSection({
   readonly readOnly: boolean;
   readonly onChange: (change: BotTriggerChange) => void;
   readonly id: string;
+  /** Editing the one Gmail trigger: its filters, without its switch. */
   readonly filtersOnly?: boolean;
 }): JSX.Element {
   const listening = settings.events.new_mail;
@@ -129,6 +143,7 @@ export function GmailTriggerSection({
   );
 }
 
+/** One filter field: its saved value, or the person's draft while edited. */
 function FilterRow<T>({
   label,
   line,
@@ -145,6 +160,7 @@ function FilterRow<T>({
   readonly label: string;
   readonly line: string;
   readonly placeholder: string;
+  /** The saved value as text. */
   readonly shown: string;
   readonly parse: (text: string) => BotGmailFilterInput<T>;
   readonly errorText: (error: 'invalid' | 'too_many') => string;
@@ -156,6 +172,8 @@ function FilterRow<T>({
 }): JSX.Element {
   const inputId = useId();
   const errorId = `${inputId}-error`;
+  // The draft follows the saved value until the person edits it, and again
+  // once a save (here or in another window) changes it.
   const [draft, setDraft] = useState({ from: shown, text: shown });
   const [error, setError] = useState<string | null>(null);
   if (draft.from !== shown) {
@@ -224,6 +242,7 @@ function FilterRow<T>({
   );
 }
 
+/** The computer's Gmail status, with Connect and Check again. */
 function GmailStatus({
   gmail,
   id,

@@ -11,6 +11,9 @@ interface MainProcessErrorRecorder {
 }
 
 export function formatUnknownError(value: unknown): string {
+  // A rejection can be any value, including one whose coercion, `instanceof`
+  // or `stack` access throws. This runs inside a crash handler, so it must
+  // describe such a value by its type instead of throwing.
   try {
     return value instanceof Error
       ? (value.stack ?? value.message)
@@ -20,12 +23,18 @@ export function formatUnknownError(value: unknown): string {
   }
 }
 
+/**
+ * Records a main-process `unhandledRejection` or `uncaughtException`. The
+ * global app-events record keeps the error's name, code and stack frames; its
+ * full text, which can quote worktree or chat identifiers, goes only to
+ * session-events as `main_error_detail`.
+ */
 export function recordMainProcessError(
   recorder: MainProcessErrorRecorder,
   kind: MainProcessErrorKind,
   value: unknown,
+  timestamp: string = new Date().toISOString(),
 ): void {
-  const timestamp = new Date().toISOString();
   recorder.recordAppDiagnostic({
     version: 1,
     timestamp,

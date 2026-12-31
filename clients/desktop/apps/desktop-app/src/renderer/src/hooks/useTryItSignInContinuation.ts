@@ -57,6 +57,18 @@ import {
   runDesktopTryItContinuation,
 } from '@/lib/tryItContinuationRunner';
 
+/**
+ * Guest Try it sign-in continuation on desktop (CAN-4396). One owner per
+ * composer: the banner's actions, the connect gate's close or proceed, and an
+ * explicit retry all enter the same guarded routine.
+ *
+ * Fresh account connections resolve only the launched MCP identity, and
+ * only into this chat's selections: Try it staged its prompt as an unsent
+ * draft (CAN-5218), so no outcome sends a turn or rewrites the draft. Missing
+ * connections stay setup-required until the setup step (CAN-4451) verifies
+ * one and requeues the same record through {@link DesktopTryItSignIn.resumeAfterSetup}.
+ */
+
 export interface DesktopTryItTarget {
   projectId: string;
   worktreeId: string;
@@ -67,7 +79,9 @@ export interface UseTryItSignInContinuationInput {
   target: DesktopTryItTarget;
   unresolvedCapabilities: readonly TryItCapability[];
   hasUserTurn: boolean;
+  /** The chat is not ready yet (missing, or still being created). */
   initialSendPending: boolean;
+  /** Transient setup progress for a signed-in setup-required record. */
   setup?: 'idle' | 'active' | 'cancelled' | 'failed';
 }
 
@@ -78,11 +92,19 @@ export interface DesktopTryItSignIn {
   retry: 'authentication' | 'continuation' | 'setup';
   signIn: () => void;
   retryContinuation: () => void;
+  /** The signed-in record waiting on setup, or null. */
   setupRequestId: string | null;
+  /** The signed-in account key, or null. */
   accountKey: string | null;
+  /**
+   * Requeues the current `setup-required` record carrying `requestId` and
+   * binds it through the existing runner. False when it was replaced, is no
+   * longer setup-required, or the account changed.
+   */
   resumeAfterSetup: (requestId: string) => boolean;
 }
 
+/** Only account MCP connections can be satisfied by signing in. */
 export function isAccountGatedCapability(capability: TryItCapability): boolean {
   return (
     capability.kind === 'mcp' &&
@@ -91,6 +113,19 @@ export function isAccountGatedCapability(capability: TryItCapability): boolean {
   );
 }
 
+/** The guest launch that opened this exact chat, never inferred from a message. */
+export function findGuestTryItLaunch(
+  target: DesktopTryItTarget,
+  capabilities: readonly TryItCapability[],
+  read: (
+    accountId: string,
+    capability: TryItCapability,
+  ) => DesktopTryItLaunch | null = readTryItChatLaunch,
+): DesktopTryItLaunch | null {
+  return findAccountTryItLaunch(target, capabilities, 'guest', read);
+}
+
+/** Whether a saved worktree ID names the target's current worktree row. */
 function namesTargetWorktree(
   target: DesktopTryItTarget,
   savedWorktreeId: string,
@@ -127,6 +162,7 @@ function findAccountTryItLaunch(
   return null;
 }
 
+/** Recheck the real account, never infer authentication from a changed ID. */
 async function authenticatedAccountKey(): Promise<string | null> {
   try {
     const account = await window.api.loadCanopyCloudAccount();
@@ -154,9 +190,9 @@ export async function bindTryItContinuation(
   const selections = (): ChatTabPluginSelections | null => {
     const tab = useChatStore
       .getState()
-      .worktreeChats[`${target.projectId}/${target.worktreeId}`]?.tabs.find(
-        (candidate) => candidate.id === target.chatId,
-      );
+      .worktreeChats[
+        `${target.projectId}/${target.worktreeId}`
+      ]?.tabs.find((candidate) => candidate.id === target.chatId);
     return tab && !tab.readOnly && !tab.pendingInitialCreation
       ? (tab.pluginSelections ?? {
           collectionIds: [],
@@ -180,6 +216,8 @@ export async function bindTryItContinuation(
           const latest = selections();
           if (!latest) return;
           const accepted = resolve(latest);
+          // Persist again before accepting when another picker edit occurred
+          // during the IPC. Never project the older payload over that edit.
           if (JSON.stringify(accepted) !== JSON.stringify(pluginSelections))
             continue;
           useChatStore
@@ -207,9 +245,9 @@ function freshContinuation(
 ): DesktopTryItContinuation {
   const tab = useChatStore
     .getState()
-    .worktreeChats[`${target.projectId}/${target.worktreeId}`]?.tabs.find(
-      (candidate) => candidate.id === target.chatId,
-    );
+    .worktreeChats[
+      `${target.projectId}/${target.worktreeId}`
+    ]?.tabs.find((candidate) => candidate.id === target.chatId);
   return {
     version: 1,
     ...(launch.version === 2 ? { intent: 'select-capability' as const } : {}),
@@ -310,6 +348,9 @@ export function useTryItSignInContinuation(
   );
 
   const capability = record?.capability ?? launch?.capability ?? null;
+  // A staged draft has no user turn; a legacy launch sent one. A saved
+  // continuation for this chat records its staged capability across the
+  // account change that moves the launch.
   const staged =
     (launch?.version === 2 && launch.status === 'staged') ||
     record?.intent === 'select-capability';
@@ -346,6 +387,8 @@ export function useTryItSignInContinuation(
     continuation: record,
   });
 
+  // Save the continuation once the guest sees the notice, so its copy can
+  // honestly say the prompt is saved. Activation reuses this record.
   const unsaved = state === 'sign-in' && record === null ? launch : null;
   useEffect(() => {
     if (unsaved && readTryItContinuationRaw(chatId) === raw)
@@ -402,6 +445,8 @@ export function useTryItSignInContinuation(
       setAuthentication('idle');
       if (requestId === null) return;
       const where = { projectId, worktreeId, chatId };
+      // The same key `useTryItAccount` scopes launches by: an account it
+      // still reads as `guest` never becomes a destination.
       const destination =
         next && isConclusiveAccountRead(next) && isConnectedNonGuest(next)
           ? tryItAccountKey(next)
@@ -437,6 +482,8 @@ export function useTryItSignInContinuation(
         : launch
           ? freshContinuation(launch, { projectId, worktreeId, chatId })
           : null;
+    // A bound attempt may already have dispatched. Signing in again must not
+    // turn its uncertainty into a fresh pending attempt or change its scope.
     const pending: DesktopTryItContinuation | null = base
       ? base.destinationAccountKey !== undefined
         ? base
@@ -451,6 +498,7 @@ export function useTryItSignInContinuation(
             },
           }
       : null;
+    // A refused write still opens sign-in; it just never continues.
     const requestId =
       pending && writeTryItContinuation(pending) ? pending.requestId : null;
     const attempt = {};
@@ -469,6 +517,8 @@ export function useTryItSignInContinuation(
       attemptRef.current = attempt;
       settle();
     };
+    // A successful proceed supersedes a guest read begun by close. A replaced
+    // request or an unmounted owner can never revive its old callback.
     const unsubscribe = useCloudConnectGateStore.subscribe((gate) => {
       if (gate.pending?.proceed === proceed) opened = true;
       else if (opened) settle();
@@ -496,6 +546,8 @@ export function useTryItSignInContinuation(
       return;
     }
     if (account.status !== 'signed-in' || !account.accountId || !record) return;
+    // An explicit retry after a sign-in elsewhere (the sidebar, another
+    // window) binds this chat to the account now signed in.
     void bindTryItContinuation(
       { projectId, worktreeId, chatId },
       record.requestId,
@@ -518,6 +570,7 @@ export function useTryItSignInContinuation(
   const resumeAfterSetup = useCallback(
     (requestId: string): boolean => {
       if (signedInKey === null) return false;
+      // Re-read the stored record rather than trusting a callback's copy.
       const before = readTryItContinuation(chatId);
       if (
         before?.requestId !== requestId ||
@@ -535,6 +588,7 @@ export function useTryItSignInContinuation(
         resumeTryItContinuationAfterSetup,
       );
       if (resumed?.status !== 'pending') return false;
+      // The recovery effect may bind too; the runner's fencing sends once.
       void bindTryItContinuation(
         { projectId, worktreeId, chatId },
         requestId,
@@ -545,6 +599,8 @@ export function useTryItSignInContinuation(
     [signedInKey, projectId, worktreeId, chatId, capability],
   );
 
+  // Do not rerun an automatic attempt on its own status writes. Account changes,
+  // remount recovery and explicit retry enter the same guarded routine.
   const recoverRequestId =
     record &&
     record.status !== 'completed' &&

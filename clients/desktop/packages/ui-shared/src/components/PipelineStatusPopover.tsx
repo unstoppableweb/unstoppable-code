@@ -27,7 +27,12 @@ export interface PipelineStatusPopoverEntry {
     | 'cancelled';
   startedAt?: string;
   completedAt?: string;
+  /**
+   * ISO instant the whole run entered its current pause. Present only while
+   * the run is paused; it freezes the displayed duration at that instant.
+   */
   pausedAt?: string;
+  /** Milliseconds already spent in earlier, closed whole-run pauses. */
   pausedMs?: number;
   runningJobs?: string[];
   failedJobs?: string[];
@@ -94,24 +99,43 @@ function pipelineEntryStatusColor(
   }
 }
 
+/**
+ * Entry rows kept fully visible before the list becomes a scroll region. A
+ * worktree can accumulate an unbounded number of unseen runs, so the popover
+ * grows to roughly three rows and then scrolls instead of running off-screen.
+ */
 const MAX_VISIBLE_ENTRIES = 3;
 
 function stopPropagation(event: SyntheticEvent): void {
   event.stopPropagation();
 }
 
+/**
+ * Grace period hosts should wait before tearing the popover down after the
+ * pointer leaves the badge, so it can travel the gap into the popover.
+ */
 export const PIPELINE_POPOVER_HIDE_DELAY_MS = 160;
 
 export interface PipelineStatusPopoverProps {
   anchorRect: DOMRect;
   entries: PipelineStatusPopoverEntry[];
   status: WorktreePipelineStatus;
+  /** Stable target used by the host badge's keyboard navigation. */
   listId?: string;
+  /**
+   * Fired when the pointer enters the popover. Hosts cancel their pending
+   * hide here so the pointer can move from the badge onto the popover.
+   */
   onPopoverMouseEnter?: () => void;
+  /** Fired when the pointer leaves the popover. */
   onPopoverMouseLeave?: () => void;
+  /** Fired when keyboard focus enters the scrollable entry list. */
   onListFocus?: () => void;
+  /** Fired when keyboard focus leaves the scrollable entry list. */
   onListBlur?: () => void;
+  /** Dismisses the list and returns keyboard focus to its controlling badge. */
   onListDismiss?: () => void;
+  /** Reports when the measured scroll region is ready to receive focus. */
   onScrollableListReady?: (list: HTMLDivElement) => void;
 }
 
@@ -149,6 +173,10 @@ export function PipelineStatusPopover({
     };
   }, [hasActiveEntry]);
 
+  // Entry rows are variable height (the runtime and job lines are
+  // conditional), so the scroll bound is measured off the rendered rows rather
+  // than assumed from a fixed row height. The card re-places itself when the
+  // clamp changes its height.
   useLayoutEffect((): void => {
     const list = listRef.current;
     if (!list || entries.length <= MAX_VISIBLE_ENTRIES) {
@@ -169,6 +197,8 @@ export function PipelineStatusPopover({
     const measured =
       lastVisibleRow.getBoundingClientRect().bottom -
       firstRow.getBoundingClientRect().top;
+    // A zero measurement means the rows have no layout yet (jsdom, or a
+    // display:none ancestor); leaving the list unclamped beats collapsing it.
     setListMaxHeight(measured > 0 ? measured : null);
   }, [entries]);
 
@@ -215,12 +245,15 @@ export function PipelineStatusPopover({
       onMouseEnter={onPopoverMouseEnter}
       onMouseLeave={onPopoverMouseLeave}
       content={
+        // The card is portaled, but React still bubbles its events to the
+        // row; a press here must not select, drag, or open the row's menu.
         <Stack
           gap="tight"
           onPointerDown={stopPropagation}
           onClick={stopPropagation}
           onContextMenu={stopPropagation}
         >
+          {/* Header stays put; only the entry list below it scrolls. */}
           <div
             className="text-3xs font-semibold fg-secondary"
             data-testid="pipeline-status-popover-header"

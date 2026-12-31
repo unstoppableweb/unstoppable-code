@@ -18,10 +18,17 @@ export interface ChatTurnRecord {
   id: string;
   origin: TurnOrigin;
   userMessageId?: string;
+  /** Ordered message ids from the start binding and subsequent additions. */
   inputIds?: string[];
   spawnedBy?: SpawnedBy;
+  /**
+   * For a turn with no input of its own (a wake-up): the turn whose inputs
+   * decide it, which started the task that woke it (CAN-10162). Unset when
+   * that can't be placed.
+   */
   startedByTurnId?: string;
   startedAtMs: number;
+  /** Host-owned approval and question pause intervals. */
   pauses: ChatTurnPause[];
   endedAtMs?: number;
   outcome?: ChatTurnOutcome;
@@ -39,14 +46,29 @@ export interface ChatTurnBackground {
 }
 export interface ChatTurnState {
   phase: ChatTurnPhase;
+  /** Provider requires_action observation, never a timer pause. */
   decisionPending: boolean;
+  /** Host-owned catch-up flag, carried unchanged by the reducer. */
   catchingUp: boolean;
   current?: ChatTurnRecord;
   lastEnded?: ChatTurnRecord;
+  /** Last 32 settled ids, oldest first. */
   endedTurnIds: string[];
+  /**
+   * The inputs of the last 32 settled turns that had any, oldest first, kept
+   * so a wake-up or background task one of them started can still be placed
+   * after a later turn ends (Bot mode origins, CAN-10162). Absent in state
+   * saved before it was kept.
+   */
   endedTurnInputs?: ReadonlyArray<readonly [string, readonly string[]]>;
   background: ChatTurnBackground;
+  /** Provider scope sequences plus the independent host pause counter in `host`. */
   cursors: Record<string, number>;
+  /**
+   * In memory only: the turn whose inputs decide each recently seen
+   * background task, kept after the task ends so the wake-up it causes can
+   * be placed (CAN-10162). Undefined for a task that couldn't be placed.
+   */
   taskStarters?: ReadonlyArray<readonly [string, string | undefined]>;
 }
 
@@ -93,6 +115,12 @@ export function chatTurnTimerId(turnId: string): string {
   return `${turnId}:timer`;
 }
 
+/**
+ * The user message that started the turn running in the foreground, the id
+ * the chat runtime's `activeTurn` carries and a typed steer names
+ * (CAN-10289). Undefined while idle or in background work, and for a turn
+ * with no user message of its own.
+ */
 export function foregroundTurnUserMessageId(
   state: Pick<ChatTurnState, 'phase' | 'current'> | undefined,
 ): string | undefined {
@@ -101,6 +129,10 @@ export function foregroundTurnUserMessageId(
     : undefined;
 }
 
+/**
+ * The display key of a wake's turn: its boundary row's id, and the key its
+ * own turn diff is stored under (turn-state phases 40d and 40f).
+ */
 export function wakeTurnKey(turnId: string): string {
   return `${chatTurnTimerId(turnId)}:wake`;
 }
@@ -112,11 +144,20 @@ type ChatTurnReduction = {
 
 const MAX_ENDED_TURN_IDS = 32;
 const MAX_ENDED_TURN_INPUTS = 32;
+/**
+ * Inputs a turn record keeps. A full list may have dropped later inputs, so
+ * a reader can't place the turn by them alone.
+ */
 export const CHAT_TURN_MAX_INPUT_IDS = 64;
 const MAX_INPUT_IDS = CHAT_TURN_MAX_INPUT_IDS;
 const MAX_TASK_STARTERS = 64;
+// Reducer and persistence share this bound so reachable collections always hydrate.
 const MAX_TURN_COLLECTION_ITEMS = 4_096;
 
+/**
+ * The turn whose inputs decide `record` (CAN-10162): itself when it has
+ * inputs, else the turn that started the task that woke it.
+ */
 function decidingTurnId(
   record: ChatTurnRecord | undefined,
 ): string | undefined {
@@ -127,6 +168,7 @@ function decidingTurnId(
     : record.startedByTurnId;
 }
 
+/** A turn's own inputs, in order: its input ids, or its one user message. */
 function turnInputIds(record: ChatTurnRecord): string[] {
   return (
     mergeInputIds(
@@ -137,6 +179,7 @@ function turnInputIds(record: ChatTurnRecord): string[] {
   );
 }
 
+/** `inputs` with `record`'s own appended when it had any, newest last. */
 function withEndedTurnInputs(
   inputs: ChatTurnState['endedTurnInputs'],
   record: ChatTurnRecord,
@@ -156,6 +199,7 @@ function taskStarterMap(state: ChatTurnState): Map<string, string | undefined> {
   return starters;
 }
 
+/** A wake-up is decided by the turn that started the task that woke it. */
 function withStarter(
   record: ChatTurnRecord,
   state: ChatTurnState,
@@ -311,6 +355,11 @@ function unionPausedDurationMs(
   return pausedMs;
 }
 
+/**
+ * The paused time an ended turn's `durationMs` was netted by: the union of
+ * its approval and question pause intervals inside the turn. Zero for a turn
+ * that has not ended.
+ */
 export function chatTurnPausedDurationMs(record: ChatTurnRecord): number {
   return record.endedAtMs === undefined
     ? 0
@@ -329,6 +378,9 @@ function finalizeCurrentTurn(
     return { state, effects: [] };
   }
 
+  // A provider-reported duration is elapsed wall time, which includes the
+  // host-owned approval and question pauses. The record keeps active time
+  // only, so net either source of the turn's paused time exactly once.
   const pausedMs = unionPausedDurationMs(current, endedAtMs);
   const durationMs = Math.max(
     0,
@@ -389,6 +441,7 @@ function referencesSettledTurn(
         state.endedTurnIds.includes(event.observedDuringTurnId)
       );
     case 'BackgroundSet':
+      // Replace-sets describe current work; the turn id is correlation only.
       return false;
   }
 }
@@ -403,6 +456,7 @@ export function reduceChatTurn(
     return { state, effects: [] };
   }
 
+  // Every fresh event advances its producer cursor, including semantic no-ops.
   const stateWithCursor: ChatTurnState = {
     ...state,
     cursors: { ...state.cursors, [scope]: event.sequence },
@@ -452,6 +506,7 @@ export function reduceChatTurn(
           'cancelled',
         );
         nextState = finalized.state;
+        // Supersession goes directly from foreground to foreground.
         effects.push(
           ...finalized.effects.filter((effect) => effect.type !== 'chat.idle'),
         );
@@ -510,6 +565,12 @@ export function reduceChatTurn(
     }
 
     case 'BackgroundSet': {
+      // The turn whose inputs decide each task, decided here for every
+      // producer (CAN-10162): the one it was first seen in, kept while it
+      // lives and after. A producer's own claim isn't read, since the turn it
+      // names may be a wake-up with no inputs. A task first seen with no
+      // placeable turn running stays unnamed, and the Bot mode origins reader
+      // floors it.
       const starters = taskStarterMap(stateWithCursor);
       const running = decidingTurnId(stateWithCursor.current);
       const background: ChatTurnBackground = {
@@ -584,6 +645,8 @@ export function reduceChatTurnHostEvent(
       (pause) =>
         pause.ownerKind === event.ownerKind &&
         pause.ownerId === event.ownerId &&
+        // Re-observing a released interval must not reacquire its owner.
+        // The same owner may still open a new interval at a later boundary.
         (pause.endedAtMs === undefined || pause.startedAtMs === event.atMs),
     );
     if (existingPause) {
@@ -656,6 +719,11 @@ export function reduceChatTurnHostEvent(
   };
 }
 
+/**
+ * Ends the turn an app restart orphaned. It is cancelled unless restart
+ * cleanup found its answer saved and no work left open (CAN-7612), in which
+ * case it completed. Either way its terminal reason records the restart.
+ */
 export function settleChatTurnForRestart(
   state: ChatTurnState,
   endedAtMs: number,
@@ -992,6 +1060,10 @@ function parseChatTurnBackground(
   return { native, managed: { live, queued } };
 }
 
+/**
+ * Saved ended-turn inputs, or undefined when absent or malformed: the reader
+ * then can't place what those turns started, as before they were kept.
+ */
 function parseEndedTurnInputs(
   value: unknown,
 ): ChatTurnState['endedTurnInputs'] {

@@ -20,12 +20,17 @@ import {
   Notice,
 } from '@canopy/ui-shared/components';
 
-import { trackProductEvent } from '../product-events';
 import { FeedbackDialogShell } from './FeedbackDialogShell';
 import { FeedbackSubmissionHeldError } from './feedback-submission-held-error';
 
 export { FeedbackSubmissionHeldError } from './feedback-submission-held-error';
 
+/**
+ * The feedback form `FeedbackReportDialog` renders on desktop and web. The form
+ * owns type, description, optional title, submitting/error/success state and
+ * the footer; its host owns submission and may add an attachments block and
+ * error-time actions.
+ */
 export type FeedbackDialogReportType = 'bug' | 'idea';
 
 export interface FeedbackDialogSubmission {
@@ -36,19 +41,37 @@ export interface FeedbackDialogSubmission {
 
 export interface FeedbackDialogProps {
   readonly appName: string;
+  /**
+   * `error` reports a failure the person just hit: the type is fixed to bug,
+   * and the only question is what they were trying to do.
+   */
   readonly mode?: 'feedback' | 'error';
+  /** Resolving means the report was filed; its reference ID shows after. */
   readonly onSubmit: (
     submission: FeedbackDialogSubmission,
   ) => Promise<FeedbackReportResult | void>;
   readonly onClose: () => void;
+  /** Blocks Submit while the host waits on an explicit choice in its block. */
   readonly submitBlocked?: boolean;
+  /** A host note under the confirmation (diagnostics delivery). */
   readonly successDetail?: ReactNode;
+  /** Host block explaining what else is sent (desktop: context + diagnostics). */
   readonly attachments?: ReactNode;
+  /** Host actions rendered inside the error notice (desktop: save diagnostics). */
   readonly errorActions?: ReactNode;
+  /** A host note under the form body (desktop: "Saved … to Downloads"). */
   readonly note?: ReactNode;
+  /** Lets a host learn what the user typed (desktop's diagnostics fallback). */
   readonly onDescriptionChange?: (description: string) => void;
+  /** The current fields, for inspection/export before submission. */
   readonly onDraftChange?: (draft: FeedbackDialogSubmission) => void;
+  /**
+   * Seeds the report type. Defaults to `idea` (CAN-2682: a suggestion should
+   * not have to correct a bug-first form). Hosts opening this FROM a failure
+   * the user just hit pass `bug`, because there the assumption is correct.
+   */
   readonly initialReportType?: FeedbackDialogReportType;
+  /** The window to draw in, when it isn't the one this code loaded in. */
   readonly ownerDocument?: Document | undefined;
 }
 
@@ -103,6 +126,7 @@ export function FeedbackDialog({
   const [submitted, setSubmitted] = useState(false);
   const [referenceId, setReferenceId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // A second click can land before `submitting` renders.
   const submitInFlight = useRef(false);
   const canSubmit =
     description.trim().length > 0 && !submitting && !submitBlocked;
@@ -132,17 +156,12 @@ export function FeedbackDialog({
         description: trimmedDescription,
         ...(trimmedTitle.length > 0 ? { title: trimmedTitle } : {}),
       });
+      // An older server may acknowledge without one; never invent an ID.
       const reference = FeedbackReferenceIdSchema.safeParse(
         result ? result.referenceId : undefined,
       );
       setReferenceId(reference.success ? reference.data : null);
       setSubmitted(true);
-      trackProductEvent('Feedback submitted', {
-        report_type: type,
-        dialog_mode: mode,
-        has_title: trimmedTitle.length > 0,
-        has_reference_id: reference.success,
-      });
     } catch (err: unknown) {
       if (!(err instanceof FeedbackSubmissionHeldError)) {
         setError(
@@ -236,6 +255,7 @@ export function FeedbackDialog({
                     dataTestId: `feedback-modal-type-${option.value}`,
                   }))}
                   onChange={setType}
+                  // The type picks the attached error, so it holds while sending.
                   disabled={submitting}
                 />
               </div>

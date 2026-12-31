@@ -1,3 +1,9 @@
+/** Native capability prerequisite, outside the 33/66 measured schedules.
+ * Run once via scripts/run-guarded-dev-script.mjs --suite performance -- node
+ * --import tsx <this-file> --window-mode headless --output <fresh-report.json>.
+ * Reuses the complete deterministic cold workload (main + App Advisor); it is
+ * not a replacement qualification or a mock of Electron capabilities.
+ */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
@@ -66,6 +72,7 @@ async function manifest(directory, prefix = '') {
   return entries;
 }
 await mkdir(path.dirname(output), { recursive: true });
+// Exclusive outputs preserve a failed prior attempt; never overwrite/retry it.
 await writeFile(output, `${JSON.stringify(result, null, 2)}\n`, { flag: 'wx' });
 try {
   await writeFile(rawPath, '', { flag: 'wx' });
@@ -167,6 +174,7 @@ try {
           arg.startsWith('--headless-') || arg === adapter.launchEntryPath,
       ),
     );
+    // The main window loads index.html; App Advisor loads app-advisor.html.
     assert(
       ['index.html', 'app-advisor.html'].some((page) =>
         evidence.atEnd.nativeUrl.startsWith(

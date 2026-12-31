@@ -6,7 +6,6 @@ import type {
   WorktreeNeedsRepairEvent,
 } from '@canopy/desktop-shared/types';
 import type { AgentInterfacePort } from '../agents/agent-interface-port';
-import { needsRepairEventFor } from '../app-advisor/presentation-held-back';
 import { recordWorktreeCrudTelemetry } from './desktop-telemetry';
 import { startProjectWorktreePostCreateSetup } from './project-worktree-runtime';
 import { createWorktreeFromSelection } from './worktree-creation';
@@ -19,16 +18,27 @@ export type AgentChatWorktreeResult =
   | { status: 'unavailable'; message: string }
   | { status: 'needs-repair'; message: string };
 
+/**
+ * CAN-5830: a new worktree for a chat an agent starts in a new worktree,
+ * branched from the calling chat's worktree. It runs `core.worktree.create`
+ * through the keyed W5 writer main callers use, with the setup the
+ * renderer's create path starts, and announces the new row to every window.
+ * App Advisor's `worktree.create` (CAN-5997) uses it with its own caller
+ * source and an optional base worktree or base branch, and with the calling
+ * Bot as `createdBy` (CAN-8697).
+ */
 export async function createAgentChatWorktree(input: {
   workspaceId: string;
   baseWorktreeId?: string;
   baseBranch?: string;
   idempotencyKey: string;
   callerSource?: 'agent-chat' | 'app-advisor';
+  /** BOTS-21: the creating Bot, from the trusted caller only. */
   createdBy?: TaskCreator;
+  /** CAN-10290 S2a: held at the Bot's work limit instead of refused. */
   botHoldable?: true;
-  background?: true;
   interfacePort: AgentInterfacePort;
+  /** The window the new worktree's setup scripts report to. */
   getWindow: () => BrowserWindow | null;
 }): Promise<AgentChatWorktreeResult> {
   const { workspaceId, baseWorktreeId, baseBranch, interfacePort } = input;
@@ -63,10 +73,10 @@ export async function createAgentChatWorktree(input: {
     onGitFailed: (payload: WorktreeGitFailedEvent): void => {
       interfacePort.publishCreatedWorktreeGitFailed(payload);
     },
+    // Keeps a root that needs repair pending for the repair flow, as the
+    // renderer's create path does, so the held prompt waits for it.
     onNeedsRepair: (payload: WorktreeNeedsRepairEvent): void => {
-      interfacePort.publishCreatedWorktreeNeedsRepair(
-        needsRepairEventFor(payload, input.background === true),
-      );
+      interfacePort.publishCreatedWorktreeNeedsRepair(payload);
     },
   };
   const outcome =

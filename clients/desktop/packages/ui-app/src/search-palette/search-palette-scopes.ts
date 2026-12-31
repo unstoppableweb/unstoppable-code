@@ -5,6 +5,11 @@ import type {
   SearchPaletteItemKind,
 } from './search-palette-items';
 
+/**
+ * The palette's scopes, the tabs along its bottom edge. `all` searches every
+ * kind; the others narrow results to a few kinds. Agents, plugins and skills
+ * are reachable from All only.
+ */
 export type SearchPaletteScopeId =
   | 'all'
   | 'actions'
@@ -43,6 +48,7 @@ const SEARCH_PALETTE_SCOPES: readonly SearchPaletteScope<SearchPaletteScopeId>[]
     },
   ];
 
+/** The field's placeholder names what the current scope searches. */
 const SCOPE_PLACEHOLDER: Readonly<Record<SearchPaletteScopeId, string>> = {
   all: 'Search chats, workspaces, plugins, settings, and more',
   actions: 'Search actions and settings',
@@ -52,8 +58,10 @@ const SCOPE_PLACEHOLDER: Readonly<Record<SearchPaletteScopeId, string>> = {
   content: 'Search text in chats and plans',
 };
 
+/** All on a host that lists only chats and worktrees. */
 const SNAPSHOT_ONLY_ALL_PLACEHOLDER = 'Search chats and worktrees';
 
+/** Says why a scope is unavailable: only the desktop app can search it. */
 const UNAVAILABLE_SCOPE_TOOLTIP = 'Search this in the desktop app';
 
 type CapabilityScope = 'actions' | 'workflows' | 'content';
@@ -64,6 +72,12 @@ function isCapabilityScope(
   return scope === 'actions' || scope === 'workflows' || scope === 'content';
 }
 
+/**
+ * The tabs a host can search. Chats and worktrees come from the sidebar
+ * every host has; Actions, Workflows and Content need the host's
+ * `searchPalette` capability and otherwise render unavailable, with a
+ * tooltip saying where they work.
+ */
 export function searchPaletteScopesFor(
   capabilities: CanopyCapabilities | undefined,
 ): readonly SearchPaletteScope<SearchPaletteScopeId>[] {
@@ -75,6 +89,7 @@ export function searchPaletteScopesFor(
   );
 }
 
+/** The field's placeholder for `scope`, naming only what the host lists. */
 export function searchPalettePlaceholder(
   scopes: readonly SearchPaletteScope<SearchPaletteScopeId>[],
   scope: SearchPaletteScopeId,
@@ -103,12 +118,14 @@ const SCOPE_KINDS: Readonly<
   content: new Set(['plan', 'chat-content']),
 };
 
+/** Whether the deferred content search runs in `scope`. */
 export function searchPaletteScopeSearchesContent(
   scope: SearchPaletteScopeId,
 ): boolean {
   return scope === 'all' || scope === 'content';
 }
 
+/** The items `scope` lists; All keeps every item. */
 export function filterSearchPaletteItemsByScope<T extends SearchPaletteItem>(
   items: readonly T[],
   scope: SearchPaletteScopeId,
@@ -118,6 +135,10 @@ export function filterSearchPaletteItemsByScope<T extends SearchPaletteItem>(
   return items.filter((item) => kinds.has(item.kind));
 }
 
+/**
+ * The scope after `scope` among `scopes`, wrapping, one step backwards with
+ * `reverse`. Unavailable scopes are stepped over, as in the tabs.
+ */
 export function nextSearchPaletteScope(
   scopes: readonly SearchPaletteScope<SearchPaletteScopeId>[],
   scope: SearchPaletteScopeId,

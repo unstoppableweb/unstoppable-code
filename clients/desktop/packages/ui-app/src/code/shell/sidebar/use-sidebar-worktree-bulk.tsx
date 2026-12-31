@@ -26,10 +26,7 @@ import {
   getWorkEntryBatchCopy,
   WORK_ENTRY_BATCH_UNIT,
 } from '../work-entry-removal-labels';
-import {
-  getWorktreeDeleteLabels,
-  IGNORED_FILES_NOTICE,
-} from '../worktree-removal-labels';
+import { getWorktreeDeleteLabels } from '../worktree-removal-labels';
 import type { SidebarBulkStateAction } from '../sidebar-selection-menu-items';
 import type {
   GetWorktreeBatchRemovalFacts,
@@ -51,11 +48,17 @@ import {
 
 type SidebarWorkspace = SidebarSurfaceSnapshot['workspaces'][number];
 
+/** The workspace fields selectability reads; sections and surface both fit. */
 export interface WorktreeSelectableWorkspace {
   readonly localId: string;
   readonly type?: string;
 }
 
+/**
+ * What the worktree sections need to offer multi-select on their rows. The
+ * sections report the rows they render, in order, so ranges and select-all
+ * follow what the user sees.
+ */
 export interface WorktreeMultiSelectBinding extends SidebarRowMultiSelect {
   readonly isSelectable: (
     workspace: WorktreeSelectableWorkspace,
@@ -64,6 +67,7 @@ export interface WorktreeMultiSelectBinding extends SidebarRowMultiSelect {
 }
 
 export interface UseSidebarWorktreeBulkInput {
+  /** Bulk is offered: the host wired a batch removal and the rail is live. */
   readonly enabled: boolean;
   readonly snapshot: SidebarSurfaceSnapshot;
   readonly navigation: SidebarSelection | undefined;
@@ -89,23 +93,31 @@ export interface UseSidebarWorktreeBulkInput {
     workspaceLocalId: string,
   ) => number | undefined;
   readonly dialogTestId?: string;
+  /** Pins or unpins one row as its menu's Pin to top does; absent: rows offer no Pin. */
   readonly setWorktreePinned?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
     pinned: boolean,
   ) => void;
+  /** Hides one row as its menu's Hide does; absent: rows offer no Hide. */
   readonly hideWorktree?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => void;
+  /** Whether the row's scripts are running, as its own menu reads it. */
   readonly hasRunningScripts?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => boolean;
+  /**
+   * Stops the row's running scripts as its menu's Stop running scripts does;
+   * absent: rows offer no Stop.
+   */
   readonly stopRunningScripts?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => void;
+  /** The row's saved notification choice, read on render. */
   readonly getNotificationState?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
@@ -115,15 +127,18 @@ export interface UseSidebarWorktreeBulkInput {
     worktreeLocalId: string,
     choice: SpaceNotificationMenuChoice,
   ) => void;
+  /** Loads a row's saved choice; the single row does this when its menu opens. */
   readonly requestNotificationState?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => void;
 }
 
+/** A worktree or cloud chat session row in a batch, with its names. */
 export interface WorktreeBulkTarget
   extends WorktreeBatchTarget, SidebarBulkTarget {}
 
+/** One row's selection context and callbacks for its menu. */
 export interface WorktreeBulkRowMenu {
   readonly context: Pick<
     WorktreeMenuContext,
@@ -151,6 +166,11 @@ function hasLocalWork(localWork: WorktreeBatchLocalWork | undefined): boolean {
   );
 }
 
+/**
+ * The worktree rows' binding for the rail's bulk core (CAN-3975): worktree
+ * rows, and cloud chat session rows, which select with chat wording. Hosts
+ * supply one awaitable per-worktree removal; nothing here branches on host.
+ */
 export function useSidebarWorktreeBulk(
   input: UseSidebarWorktreeBulkInput,
 ): SidebarWorktreeBulk {
@@ -165,6 +185,8 @@ export function useSidebarWorktreeBulk(
     onStateChange,
   } = input;
 
+  // Rows by key, built on first use: nothing reads it until a row is
+  // selected, so an idle rail builds none of it.
   const lookup = useMemo(() => {
     let byKey:
       | Map<string, { workspace: SidebarWorkspace; worktree: SnapshotWorktree }>
@@ -318,19 +340,12 @@ export function useSidebarWorktreeBulk(
       const capabilities = included.map((target) =>
         capabilitiesOf(target.worktreeLocalId),
       );
-      const facts = included.map((target) =>
-        getFacts?.(target.workspaceLocalId, target.worktreeLocalId),
-      );
-      const localWorkCount = facts.filter((fact) =>
-        hasLocalWork(fact?.localWork),
+      const localWorkCount = included.filter((target) =>
+        hasLocalWork(
+          getFacts?.(target.workspaceLocalId, target.worktreeLocalId)
+            ?.localWork,
+        ),
       ).length;
-      const folderMissing = facts.some((fact) => fact?.isFolderMissing);
-      const losesIgnoredFiles = included.some(
-        (target, index) =>
-          lookup().get(target.key)?.worktree.backend !== 'cloud' &&
-          capabilities[index]?.worktreeRemovalCopy !== 'saved-changes' &&
-          facts[index]?.isFolderMissing !== true,
-      );
       const savedChanges = capabilities.some(
         (caps) => caps.worktreeRemovalCopy === 'saved-changes',
       );
@@ -344,16 +359,14 @@ export function useSidebarWorktreeBulk(
         : localWorkCount > 0
           ? `${worktreeCountLabel(localWorkCount)} ${localWorkCount === 1 ? 'has' : 'have'} local work. It's kept with the archive when a restorable archive can be created.`
           : remoteCheckout
-            ? 'This removes each active checkout. If a folder is missing, only the chats, plans and attachments of that worktree are kept. Restore them from the desktop app.'
+            ? 'This removes each active checkout. Restore them from the desktop app.'
             : undefined;
       const kept =
         localWorkCount > 0
           ? 'commits, local changes, chats, and eligible workflow history'
           : 'Git state, chats, and eligible workflow history';
       return {
-        retentionSummary: losesIgnoredFiles
-          ? `${retentionSummary} ${IGNORED_FILES_NOTICE}`
-          : retentionSummary,
+        retentionSummary,
         retentionDetail: mixedWindows
           ? `Deleting removes each worktree from disk and its chat from the ` +
             `sidebar. When a restorable archive can be created, its ${kept} ` +
@@ -362,9 +375,7 @@ export function useSidebarWorktreeBulk(
           : localWorkCount > 0
             ? labels.localWorkRetentionDetail
             : labels.retentionDetail,
-        warning: folderMissing
-          ? `${warning ?? ''} For a worktree whose folder is missing, only its chats, plans and attachments can be kept. If its disk is not connected, connect it first.`.trimStart()
-          : warning,
+        warning,
       };
     },
     archiveScheduleTargetFor: (target) => ({
@@ -377,6 +388,8 @@ export function useSidebarWorktreeBulk(
       const entry = lookup().get(key);
       if (entry === undefined) return undefined;
       const { workspace, worktree } = entry;
+      // Pin, Hide and Stop are host commands: a workspace that can't take
+      // commands offers neither, as on the single row.
       const commands =
         input.isWorkspaceCommandDisabled?.(workspace.localId) !== true;
       const notifications =
@@ -384,11 +397,11 @@ export function useSidebarWorktreeBulk(
           ? undefined
           : input.getNotificationState?.(workspace.localId, worktree.localId);
       return {
-        ...(commands &&
-        input.setWorktreePinned !== undefined &&
-        capabilitiesOf(worktree.localId).worktreePinning === true
+        ...(commands && input.setWorktreePinned !== undefined
           ? { pinned: worktree.pinned === true }
           : {}),
+        // Only where the host persists visibility for this row: a cloud
+        // Cowork task refuses `hidden`, so a bulk Hide there would do nothing.
         ...(commands &&
         input.hideWorktree !== undefined &&
         capabilitiesOf(worktree.localId).worktreeMetadata === true &&
@@ -402,6 +415,8 @@ export function useSidebarWorktreeBulk(
             true)
           ? { scriptsRunning: true }
           : {}),
+        // Not gated on commands: the choice is the viewer's own server
+        // setting, as on the single row.
         ...(notifications !== undefined &&
         !spaceNotificationMenuUnavailable(notifications)
           ? { notifications }
@@ -432,6 +447,7 @@ export function useSidebarWorktreeBulk(
           );
           return;
         case 'done':
+          // Worktree rows have no Mark done.
           return;
       }
     },
@@ -443,6 +459,9 @@ export function useSidebarWorktreeBulk(
         workspace.localId,
         worktree.localId,
       );
+      // Only a choice not known yet: never read, or read with none to show (a
+      // space the server doesn't know). The host's refresh skips a read
+      // already in flight.
       if (state?.selectionKnown === false) {
         input.requestNotificationState?.(workspace.localId, worktree.localId);
       }
@@ -462,6 +481,10 @@ export function useSidebarWorktreeBulk(
   return { binding, isSelectable };
 }
 
+/**
+ * One worktree row's menu selection context and callbacks, in the shape
+ * `deriveWorktreeMenuItems` reads; empty when the row can't be selected.
+ */
 export function worktreeBulkRowMenu(
   multiSelect: SidebarRowMultiSelect | undefined,
   key: string,
@@ -494,6 +517,7 @@ export function worktreeBulkRowMenu(
   };
 }
 
+/** Builds the per-workspace rows the sections report to the selection. */
 export function worktreeSelectionRowsFor(
   workspace: WorktreeSelectableWorkspace,
   worktrees: readonly SnapshotWorktree[],

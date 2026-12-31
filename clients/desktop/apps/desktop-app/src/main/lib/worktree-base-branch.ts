@@ -37,6 +37,18 @@ import { listWorkspaceWorktreeRepoEntries } from './worktree-repo-entries';
 import { isMultiRepoWorkspace } from './workspace-registry';
 import { updateWorktree, WorktreeUpdateRefusedError } from './worktree-update';
 
+/*
+ * CAN-6024: the SetBaseBranch flow in Electron main, ported from the
+ * renderer's `setWorktreeBaseBranch` with each renderer-only input read from
+ * its main owner: the Git action and Split locks, the worktree's PR status,
+ * the branch list through `worker.git.branch.list`, the tracked base through
+ * the keyed `core.worktree.update` writer, and the PR base through
+ * `core.pullRequest.update`. The "update the PR too" choice is asked through
+ * the caller's question path; nobody to ask refuses before any write.
+ * CAN-7222: a pull request already on the new base is never asked about, and
+ * a calling chat with Full access updates the pull request without asking.
+ */
+
 export type WorktreeBaseBranchChoice = 'update-pr' | 'local-only';
 
 export interface WorktreeBaseBranchRequest {
@@ -59,6 +71,7 @@ export type WorktreeBaseBranchOutcome =
   | { status: 'updated'; baseBranch: string; pullRequestUpdated: boolean }
   | { status: 'cancelled' };
 
+/** Thrown by a confirm port that has nobody to ask. */
 export class WorktreeBaseBranchConfirmationUnavailableError extends Error {
   constructor() {
     super('Nobody can answer the base branch question.');
@@ -97,6 +110,7 @@ export const WORKTREE_BASE_BRANCH_TEXTS = Object.freeze({
   localOnly: 'Change worktree only',
 });
 
+/** The main owners the flow reads and writes; tests replace them. */
 export interface WorktreeBaseBranchPorts {
   readItems(): Promise<SidebarItem[]>;
   listBranches(request: {
@@ -104,6 +118,7 @@ export interface WorktreeBaseBranchPorts {
     worktreeId: string;
     repoId?: string;
   }): Promise<ListBranchesResponse>;
+  /** The worktree's PR status; `unavailable` when the lookup failed, never mistaken for no PR. */
   readPrStatus(request: {
     projectId: string;
     worktreeId: string;
@@ -115,6 +130,7 @@ export interface WorktreeBaseBranchPorts {
     worktreeId: string;
     repoId?: string;
     baseBranch: string;
+    /** The tracked base before this change, for the renderer's reconciliation. */
     previousBaseBranch: string | null;
     idempotencyKey: string;
   }): Promise<WorktreeData>;
@@ -130,9 +146,16 @@ export interface WorktreeBaseBranchPorts {
 export interface WorktreeBaseBranchDeps {
   ports: WorktreeBaseBranchPorts;
   idempotencyKey: string;
+  /** Resolves the user's choice, `null` when dismissed; throws {@link WorktreeBaseBranchConfirmationUnavailableError} when nobody can answer. */
   confirm(
     request: WorktreeBaseBranchConfirmation,
   ): Promise<WorktreeBaseBranchChoice | null>;
+  /**
+   * CAN-7222: whether the calling chat has Full access as of now. Full access
+   * already lets the chat edit the pull request itself, so the change updates
+   * its base without asking. Synchronous, so a mode switch cannot land
+   * between the check and the choice; absent or unsure means ask.
+   */
   hasFullAccess?: () => boolean;
   signal?: AbortSignal;
 }
@@ -142,6 +165,7 @@ interface PullRequestTarget {
   status: PrStatusData;
 }
 
+/** Checks the target as the renderer did; returns its current tracked base. */
 function requireTarget(
   request: WorktreeBaseBranchRequest,
   items: SidebarItem[],
@@ -279,6 +303,7 @@ function isSamePullRequest(
   );
 }
 
+/** A pull request base change waits for the worktree's Git action or Split. */
 function requireNoGitOperation(
   ports: WorktreeBaseBranchPorts,
   request: WorktreeBaseBranchRequest,
@@ -291,6 +316,7 @@ function requireNoGitOperation(
     );
 }
 
+/** The renderer's `setWorktreeBaseBranch`, in main. */
 export async function setWorktreeBaseBranchInMain(
   request: WorktreeBaseBranchRequest,
   deps: WorktreeBaseBranchDeps,
@@ -300,6 +326,7 @@ export async function setWorktreeBaseBranchInMain(
   const baseBranch = validateBaseBranch(request.baseBranch);
   let presence = await resolvePresence(ports, request, baseBranch);
   const found = await findOpenPullRequest(ports, request);
+  // Without the PR state the change could skip a question the user is owed.
   if (found === 'unavailable' && presence.existsInRemote)
     throw new WorktreeBaseBranchError(
       'execution_failed',
@@ -309,6 +336,8 @@ export async function setWorktreeBaseBranchInMain(
   const openPullRequest = found === 'unavailable' ? null : found;
   let choice: WorktreeBaseBranchChoice = 'local-only';
 
+  // CAN-7222: a pull request that already targets the new base has nothing
+  // to ask about, under any access level.
   const pullRequestToRetarget =
     openPullRequest &&
     presence.existsInRemote &&
@@ -357,6 +386,8 @@ export async function setWorktreeBaseBranchInMain(
           true,
         );
     }
+    // A question can stay open while refs change; either choice revalidates
+    // availability before persisting.
     presence = await resolvePresence(ports, request, baseBranch);
   }
 
@@ -371,6 +402,8 @@ export async function setWorktreeBaseBranchInMain(
     previousBaseBranch,
     idempotencyKey: deps.idempotencyKey,
   });
+  // A same-key retry replays the first write; if the base has moved on
+  // since, this request must not move the pull request back.
   const storedBase =
     request.repoId === undefined
       ? stored.trackedBaseBranch
@@ -384,6 +417,7 @@ export async function setWorktreeBaseBranchInMain(
   if (signal?.aborted) return { status: 'cancelled' };
 
   if (choice === 'update-pr' && pullRequestToRetarget) {
+    // Full access stands in for the person's answer only while it holds.
     if (choiceByFullAccess && deps.hasFullAccess?.() !== true)
       throw new WorktreeBaseBranchError(
         'surface_unavailable',
@@ -415,6 +449,7 @@ export async function setWorktreeBaseBranchInMain(
   };
 }
 
+/** The `worktree.set_base_branch` action response the renderer dispatcher gave. */
 export async function setWorktreeBaseBranchAction(
   request: WorktreeBaseBranchRequest,
   deps: WorktreeBaseBranchDeps,
@@ -470,9 +505,17 @@ export async function setWorktreeBaseBranchAction(
 
 type BaseBranchDispatcher = WorkerGitDispatcher & CorePullRequestDispatcher;
 
+/** The ports over main's owners, dispatching through `dispatcher` as `caller`. */
 export function mainWorktreeBaseBranchPorts(
   dispatcher: BaseBranchDispatcher,
   caller: CanopyCallerDescriptor,
+  readCurrentWorktree: (
+    projectId: string,
+    worktreeId: string,
+  ) => Promise<WorktreeData | undefined> = async (projectId, worktreeId) =>
+    (await readWorkspaceWorktrees(projectId)).find((candidate) =>
+      isSavedReferenceOfWorktreeRow(candidate, worktreeId),
+    ),
 ): WorktreeBaseBranchPorts {
   return {
     readItems: async () => (await readAllSidebarItems()).items,
@@ -492,6 +535,8 @@ export function mainWorktreeBaseBranchPorts(
         repoId = request.repoId;
         repoName = entry.repoName;
       }
+      // A failed branch read is a failed lookup; only a branchless
+      // (detached) checkout has no pull request to ask about.
       let branch: string;
       try {
         branch = await getCurrentBranch(repoPath);
@@ -499,6 +544,8 @@ export function mainWorktreeBaseBranchPorts(
         return 'unavailable';
       }
       if (!branch) return null;
+      // Every lookup failure is a failed read; only a missing or
+      // non-GitHub origin means there is no pull request.
       let tracking: Awaited<
         ReturnType<typeof fetchRepoPrTrackingDataForRemote>
       >;
@@ -547,10 +594,12 @@ export function mainWorktreeBaseBranchPorts(
           );
         throw error;
       }
+      // A same-key retry replays the first write's row, which may be older
+      // than the stored one: announce the row as it is now, and the base
+      // change only while it still holds, so no window goes back in time.
       const current =
-        (await readWorkspaceWorktrees(request.projectId)).find((candidate) =>
-          isSavedReferenceOfWorktreeRow(candidate, request.worktreeId),
-        ) ?? worktree;
+        (await readCurrentWorktree(request.projectId, request.worktreeId)) ??
+        worktree;
       sendToAllWindows(IPC_CHANNELS.workspaceWorktreesUpdated, {
         workspaceId: request.projectId,
         worktree: current,
@@ -564,6 +613,9 @@ export function mainWorktreeBaseBranchPorts(
         currentBase === request.baseBranch &&
         request.previousBaseBranch !== request.baseBranch
       ) {
+        // The renderer's reconciliation for a base branch main changed: it
+        // updates the shown base, then refreshes diff stats and Changed
+        // Files, as its own setter did after a write.
         const update: DependentBaseBranchUpdate = {
           projectId: request.projectId,
           worktreeId: request.worktreeId,
@@ -600,6 +652,7 @@ export function mainWorktreeBaseBranchPorts(
   };
 }
 
+/** The confirm port over an agent's AskUserQuestion path. */
 export function askUserBaseBranchConfirmation(
   requestUserAnswers: (
     questions: Array<{
@@ -630,10 +683,14 @@ export function askUserBaseBranchConfirmation(
         },
       ]);
     } catch (error) {
+      // A dismissed, timed-out or stopped question cancels; any failure to
+      // put the question to someone fails closed before a write.
       if (isAskUserDismissal(error)) return null;
       throw new WorktreeBaseBranchConfirmationUnavailableError();
     }
     const answer = answers[0];
+    // Only a person's answer chooses; an agent's, an automation's or one
+    // of unknown origin never authorizes a PR change.
     if (answer?.answeredBy !== 'person')
       throw new WorktreeBaseBranchConfirmationUnavailableError();
     const selected = answer.selectedOptions;

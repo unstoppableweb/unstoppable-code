@@ -6,7 +6,6 @@ import {
   remoteBridgeCommitGuard,
   usesExactWorktreeBaseCatalogue,
 } from '../remote-control/host/bridge-window';
-import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { assertSidebarChangeAuthorized } from '../services/chat-dispatch-authorization';
 import { worktreeRemovalIntent } from '@canopy/protocol/remote-control/shell/worktree-recovery';
 import { withWorktreeGitRead } from '../lib/worktree-read-availability';
@@ -65,9 +64,7 @@ import { projectedSourceCompositionCommands } from '../canopy-runtime/source-com
 import { isMultiRepoWorkspace } from '../lib/workspace-registry';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { guardBotEntry } from '../bots/bot-entry-guard';
-import { isDaemonSelfCustodyHelperError } from '../canopy-runtime/daemon-agent-custody';
 import { routeBranchNamingToDaemon } from '../lib/daemon-branch-naming-route';
-import { logMainProcessInfo } from '../lib/main-process-logging';
 import { checkWorktreeRemovalAdmissionInDaemon } from '../lib/daemon-worktree-removal-admission';
 import {
   BACKGROUND_HELPER_PRIORITIES,
@@ -81,7 +78,6 @@ import {
   archiveTeardownOption,
   archiveWorktree,
 } from '../lib/worktree-archive';
-import { describeWorktreeDiscardThroughDaemon } from '../lib/daemon-worktree-discard-route';
 import { withTypedArchiveRefusal } from '../lib/worktree-discard';
 import { assertMutuallyExclusiveWorktreeBaseSources } from './worktree-create-validation';
 import {
@@ -91,15 +87,11 @@ import {
 import { readWorktreeBaseBranchInDaemon } from '../canopy-runtime/daemon-worktree-read-route';
 import {
   aggregateMultiRepoDiffStats as aggregateMultiRepoDiffStatsService,
-  findSharedWorktreeCheckout,
   getWorktreeStats,
-  WORKTREE_CHECKOUT_SHARED_MESSAGE,
 } from '../lib/worktree-service';
 import { createWorktreeFromSelection } from '../lib/worktree-creation';
 import { resolveWorktreeCreationSelection } from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
-import { withGitBranchTrackingReads } from '@canopy/desktop-shared/lib/git-branch-tracking';
 import { mapWithConcurrency } from '../lib/concurrency';
-import { withGitObservation } from '../lib/git-observation';
 import { startProjectWorktreePostCreateSetup } from '../lib/project-worktree-runtime';
 import { sendToWindow } from '../lib/window-send';
 import { refreshBranchOnConfirmedBranchRefusal } from '../lib/worktree-branch-watcher';
@@ -127,6 +119,7 @@ function refreshCachedDiffStats(workspaceId: string, worktreeId: string): void {
   trackDetachedWork(() => refreshWorktreeDiffStats(workspaceId, worktreeId));
 }
 
+/** The daemon has no tracked metadata for this worktree: it tracks none. */
 function isWorktreeReadAnswer(error: unknown): boolean {
   if (!(error instanceof CanopyOperationError)) return false;
   const code = error.payload.code;
@@ -135,6 +128,15 @@ function isWorktreeReadAnswer(error: unknown): boolean {
   );
 }
 
+/**
+ * A single-repo worktree's diff-stats base (CAN-9912, CAN-9913 PR 7.9n): the
+ * daemon's tracked base branch where it serves the read, else the repo's
+ * default branch from Git. A daemon that cannot answer (latched, unreachable,
+ * a lost session or lapsed lease) refuses the read as unavailable; nothing
+ * re-reads the tracked metadata in process. Main resolves in process only
+ * where the daemon does not serve this read (unselected host, sentinel or
+ * viewer workspace, an older daemon or a non-proven attached peer).
+ */
 async function resolveDiffStatsBaseBranch(params: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -168,10 +170,22 @@ async function resolveDiffStatsBaseBranch(params: {
   );
 }
 
+/**
+ * The periodic diff-stats batch sweeps every worktree in every workspace; the
+ * code-graph fingerprint nudge behind it runs several git subprocesses plus
+ * dirty-file hashing per worktree. Restrict that background cost to worktrees
+ * whose graph freshness can matter soon: the foreground (selected) worktree
+ * and worktrees with an active or queued agent turn. Everything else gets its
+ * graph refreshed when it next becomes foreground/active or when an agent
+ * explicitly calls BuildOrUpdateCodeGraph.
+ */
 function shouldNudgeCodeGraphForWorktree(
   projectId: string,
   worktreeId: string,
 ): boolean {
+  // Defensive: the nudge gate is best-effort and must never disturb the
+  // diff-stats result it rides along with (the batch item's catch would
+  // otherwise replace real stats with the zeroed fallback).
   try {
     if (getForegroundWorktreeKey() === `${projectId}/${worktreeId}`) {
       return true;
@@ -203,8 +217,15 @@ function validateWorktreeOrder(
   }
 }
 
+// Each item fans out into several git subprocesses. Keep the outer batch
+// serial so loading a large worktree fleet cannot synchronously spawn dozens
+// of children in one main-process turn and starve IPC heartbeats.
 const DIFF_STATS_BATCH_CONCURRENCY = 1;
 
+/**
+ * Diff stats poll every 30 seconds per visible worktree, and a broken one
+ * fails on every poll, so only the first failure in each window is reported.
+ */
 const DIFF_STATS_FAILURE_REPORT_INTERVAL_MS = 10 * 60_000;
 let lastDiffStatsFailureReportAt: number | undefined;
 
@@ -227,6 +248,7 @@ export function registerWorktreeHandlers(
       Pick<DesktopCanopyDispatcher, 'instruction'>;
     resolveCaller: DesktopIpcCallerResolver;
     daemonGitRoute?: () => DaemonGitRoute;
+    /** A window's branch writes' dispatcher (CAN-4731); in process without it. */
     gitWriteDispatcher?: (
       event: Parameters<DesktopIpcCallerResolver>[0],
     ) => WorkerGitWriteDispatcher;
@@ -263,6 +285,8 @@ export function registerWorktreeHandlers(
       if (request.worktreeName !== undefined) {
         validateId(request.worktreeName, 'worktreeName');
       }
+      // CAN-10087: a Bot's relayed create records the Bot, from main's own
+      // record of the relay; the request never names a creator.
       const relayed = relayedActionCreator(
         request.relayedAction,
         event.sender.id,
@@ -333,6 +357,8 @@ export function registerWorktreeHandlers(
         workspaceId: request.projectId,
         source: 'single_repo',
       });
+      // CAN-10290 S2b: a Bot's create that now waits with no first message
+      // says so, so its window holds back the prompt (main holds it).
       if (
         relayed &&
         (await (
@@ -357,6 +383,8 @@ export function registerWorktreeHandlers(
       if (request.text.trim().length === 0) {
         return;
       }
+      // Acknowledge scheduling immediately. Only the daemon resolves the
+      // checkout, runs the helper and admits the guarded rename.
       void enqueueBackgroundHelperTask({
         priority: BACKGROUND_HELPER_PRIORITIES.branchNaming,
         task: async (): Promise<void> => {
@@ -364,12 +392,6 @@ export function registerWorktreeHandlers(
           await routeBranchNamingToDaemon({ request, getWindow });
         },
       }).catch((error: unknown) => {
-        if (isDaemonSelfCustodyHelperError(error)) {
-          logMainProcessInfo(
-            '[branch-naming] Skipped: the background service runs on its own',
-          );
-          return;
-        }
         reportMainAppError(error, { source: 'worktree.branch_naming' });
       });
     },
@@ -380,6 +402,7 @@ export function registerWorktreeHandlers(
     async (event, request: SetWorktreeHiddenRequest): Promise<void> => {
       const canCommit = remoteBridgeCommitGuard(event.sender);
       validateId(request.projectId, 'projectId');
+      // A remote caller's pairing, checked as the dispatch starts (CAN-8093).
       assertSidebarChangeAuthorized(canCommit);
       await guardedCommands(event).updateWorktree({
         workspaceId: request.projectId,
@@ -429,6 +452,7 @@ export function registerWorktreeHandlers(
     async (event, request: SetWorktreePinnedRequest): Promise<void> => {
       const canCommit = remoteBridgeCommitGuard(event.sender);
       validateId(request.projectId, 'projectId');
+      // A remote caller's pairing, checked as the dispatch starts (CAN-8093).
       assertSidebarChangeAuthorized(canCommit);
       await guardedCommands(event).updateWorktree({
         workspaceId: request.projectId,
@@ -464,10 +488,11 @@ export function registerWorktreeHandlers(
       event,
       request: ArchiveWorktreeRequest,
     ): Promise<ArchiveWorktreeResponse> => {
-      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
       validateId(request.projectId, 'projectId');
       assertWritableScope(request.projectId);
       validateId(request.worktreeId, 'worktreeId');
+      // Optional: hosted controllers send no host path (CAN-7446). A sent
+      // path is still validated, and compared with the worktree's own.
       if (request.repoPath !== undefined)
         validateAbsolutePath(request.repoPath, 'repoPath');
       validateWorktreeOrder(
@@ -479,8 +504,8 @@ export function registerWorktreeHandlers(
         'expectedRemainingWorktreeOrder',
       );
       const teardown = archiveTeardownOption(request.runTeardown);
-      assertCanRemove?.();
 
+      // Resolved first, so an untrusted sender changes nothing.
       const lifecycle = projectedWorkspaceLifecycleCommands({
         dispatcher: runtime.dispatcher,
         caller: runtime.resolveCaller(event),
@@ -517,17 +542,17 @@ export function registerWorktreeHandlers(
                       expectedBranchName: request.expectedBranchName,
                       deleteBranch: request.deleteBranch,
                       lockAfterArchive: request.lockAfterArchive,
+                      deleteWithoutRetentionIfMissing:
+                        request.deleteWithoutRetentionIfMissing,
                       remainingWorktreeOrder: request.remainingWorktreeOrder,
                       expectedRemainingWorktreeOrder:
                         request.expectedRemainingWorktreeOrder,
                       repoPath: request.repoPath,
                       ...teardown,
-                      ...(assertCanRemove && { assertCanRemove }),
                     },
                     { telemetryParent: 'inherit' },
                   ),
               ),
-            describeWorktreeDiscardThroughDaemon,
           ),
       );
       if (!response.refusal)
@@ -536,9 +561,10 @@ export function registerWorktreeHandlers(
     },
   );
 
+  // Read-only: no scope, lease or reservation; the archive admits again.
   registerIpcHandler(
     IPC_CHANNELS.worktreeCheckRemovalAdmission,
-    async (
+    (
       _event,
       request: CheckWorktreeRemovalAdmissionRequest,
     ): Promise<CheckWorktreeRemovalAdmissionResponse> => {
@@ -553,18 +579,6 @@ export function registerWorktreeHandlers(
       ) {
         throw new Error('Invalid expectedKind');
       }
-      validateId(request.workspaceId, 'workspaceId');
-      const shared = await findSharedWorktreeCheckout(
-        request.workspaceId,
-        request.worktreeIds,
-      );
-      if (shared !== undefined)
-        return {
-          status: 'refused',
-          worktreeId: shared,
-          reason: 'checkout-shared',
-          message: WORKTREE_CHECKOUT_SHARED_MESSAGE,
-        };
       return checkWorktreeRemovalAdmissionInDaemon({
         workspaceId: request.workspaceId,
         worktreeIds: request.worktreeIds,
@@ -590,6 +604,8 @@ export function registerWorktreeHandlers(
             request.projectId,
             request.worktreeId,
           );
+          // worker.git.diff.get computes the stats; fetching, base selection and
+          // the code-graph nudge stay here (CAN-4103).
           const readDiffStats = createLegacyDiffStatsReader(
             runtime.dispatcher,
             () => runtime.resolveCaller(event),
@@ -643,6 +659,8 @@ export function registerWorktreeHandlers(
           try {
             validateId(worktree.projectId, 'projectId');
             validateId(worktree.worktreeId, 'worktreeId');
+            // Computations this row starts read through worker.git.diff.get;
+            // cache priming, health writes and nudges stay here (CAN-4103).
             const readDiffStats = createLegacyDiffStatsReader(
               runtime.dispatcher,
               () => runtime.resolveCaller(event),
@@ -667,14 +685,14 @@ export function registerWorktreeHandlers(
               worktree.projectId,
               worktree.worktreeId,
             );
-            const stats = await withGitBranchTrackingReads(() =>
-              withGitObservation(() =>
-                getWorktreeStats(worktree.projectId, worktree.worktreeId, {
-                  skipFetch: request.skipFetch,
-                  source: request.source ?? 'user-explicit',
-                  readDiffStats,
-                }),
-              ),
+            const stats = await getWorktreeStats(
+              worktree.projectId,
+              worktree.worktreeId,
+              {
+                skipFetch: request.skipFetch,
+                source: request.source ?? 'user-explicit',
+                readDiffStats,
+              },
             );
             prime(stats);
             if (
@@ -709,6 +727,7 @@ export function registerWorktreeHandlers(
     },
   );
 
+  // ---- Worktree health (worker.git.worktree.health.get) ----
   registerIpcHandler(
     IPC_CHANNELS.worktreeHealthCheck,
     async (
@@ -725,6 +744,8 @@ export function registerWorktreeHandlers(
       ),
   );
 
+  // ---- Rename branch (core.worktree.branch.rename; Git effect through
+  // worker.git.branch.rename) ----
   registerIpcHandler(
     IPC_CHANNELS.worktreeRenameBranch,
     async (
@@ -752,6 +773,10 @@ export function registerWorktreeHandlers(
           ),
         );
       } catch (error) {
+        // The checkout's branch may have been renamed even when metadata
+        // recording failed (`not-found` in process, `recoveryRequired` or
+        // uncertain `same_idempotency_key` on the daemon route). A pre-send
+        // daemon outage sent nothing (CAN-9913 PR 7.11e).
         if (
           (error instanceof WorktreeBranchRenameRefusedError &&
             error.reason === 'not-found') ||
@@ -770,6 +795,7 @@ export function registerWorktreeHandlers(
     },
   );
 
+  // ---- List branches (worker.git.branch.list) ----
   registerIpcHandler(
     IPC_CHANNELS.worktreeListBranches,
     async (
@@ -787,6 +813,7 @@ export function registerWorktreeHandlers(
       ),
   );
 
+  // ---- Switch branch (worker.git.checkout) ----
   registerIpcHandler(
     IPC_CHANNELS.worktreeSwitchBranch,
     async (
@@ -804,6 +831,7 @@ export function registerWorktreeHandlers(
     },
   );
 
+  // ---- Create branch (worker.git.branch.create) ----
   registerIpcHandler(
     IPC_CHANNELS.worktreeCreateBranch,
     async (

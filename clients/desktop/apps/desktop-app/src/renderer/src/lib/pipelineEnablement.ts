@@ -1,10 +1,28 @@
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+// ---------------------------------------------------------------------------
+// Pipeline enable/disable state.
+//
+// Disabled pipelines still appear on the Pipelines management page (so they can
+// be re-enabled) but are excluded from every pipeline run picker. The state is
+// a global, user-local denylist of `PipelineInfo.id`s persisted in
+// `preferences.disabledPipelineIds`, so it works for read-only sources
+// (bundled, shared) that cannot carry their own `enabled` flag. Absence means
+// enabled — everything is enabled by default.
+// ---------------------------------------------------------------------------
 
+/**
+ * Load the set of disabled pipeline ids from preferences.
+ */
 export async function loadDisabledPipelineIds(): Promise<Set<string>> {
   const preferences = await window.api.loadPreferences();
   return new Set(preferences.disabledPipelineIds ?? []);
 }
 
+/**
+ * Load disabled pipeline ids when enablement is a non-critical filter.
+ *
+ * A preferences read failure should not block pipeline picker/listing surfaces
+ * from rendering pipelines that are otherwise available.
+ */
 export async function loadDisabledPipelineIdsBestEffort(): Promise<
   Set<string>
 > {
@@ -15,90 +33,21 @@ export async function loadDisabledPipelineIdsBestEffort(): Promise<
   }
 }
 
+/**
+ * Persist a new enabled/disabled state for a single pipeline.
+ *
+ * Applies the change in the main process so concurrent row toggles are merged
+ * against the latest queued preferences write instead of a stale renderer
+ * snapshot. Returns the updated set so callers can optimistically update local
+ * state without a second round-trip.
+ */
 export async function setPipelineDisabled(
   id: string,
   disabled: boolean,
 ): Promise<Set<string>> {
-  const writeSequence = ++snapshotsSent;
-  const write = window.api.setPipelineDisabledPreference({ id, disabled });
-  writesInFlight.add(write);
-  let preferences: Awaited<typeof write>;
-  try {
-    preferences = await write;
-  } finally {
-    writesInFlight.delete(write);
-  }
-  const committed = new Set(preferences.disabledPipelineIds ?? []);
-  if (!(await showSavedSnapshot())) {
-    showSnapshot(writeSequence, committed);
-    retrySavedSnapshot();
-  }
-  return committed;
-}
-
-export async function readPipelineEnablement(): Promise<void> {
-  if (!(await showSavedSnapshot())) retrySavedSnapshot();
-}
-
-const SNAPSHOT_RETRY_DELAYS_MS = [1_000, 5_000, 30_000] as const;
-let snapshotRetryTimer: ReturnType<typeof setTimeout> | undefined;
-let snapshotRetries = 0;
-
-function retrySavedSnapshot(): void {
-  if (snapshotRetryTimer !== undefined) return;
-  const delay = SNAPSHOT_RETRY_DELAYS_MS[snapshotRetries];
-  if (delay === undefined) {
-    snapshotRetries = 0;
-    return;
-  }
-  snapshotRetries += 1;
-  snapshotRetryTimer = setTimeout(() => {
-    snapshotRetryTimer = undefined;
-    void showSavedSnapshot().then((shown) => {
-      if (!shown) retrySavedSnapshot();
-    });
-  }, delay);
-}
-
-function settleSnapshotRetry(): void {
-  if (snapshotRetryTimer !== undefined) clearTimeout(snapshotRetryTimer);
-  snapshotRetryTimer = undefined;
-  snapshotRetries = 0;
-}
-
-async function showSavedSnapshot(): Promise<boolean> {
-  while (writesInFlight.size > 0) await Promise.allSettled([...writesInFlight]);
-  const sequence = ++snapshotsSent;
-  try {
-    const preferences = await window.api.loadPreferences();
-    if (preferences.__preferencesUnconfirmed === true) return false;
-    showSnapshot(sequence, new Set(preferences.disabledPipelineIds ?? []));
-    settleSnapshotRetry();
-    return true;
-  } catch (error: unknown) {
-    reportClientAppError(error);
-    return false;
-  }
-}
-
-const writesInFlight = new Set<Promise<unknown>>();
-
-function showSnapshot(sequence: number, ids: ReadonlySet<string>): void {
-  if (sequence <= snapshotsShown) return;
-  snapshotsShown = sequence;
-  for (const listener of committedListeners) listener(ids);
-}
-
-type DisabledPipelinesListener = (ids: ReadonlySet<string>) => void;
-const committedListeners = new Set<DisabledPipelinesListener>();
-let snapshotsSent = 0;
-let snapshotsShown = 0;
-
-export function onPipelineEnablementCommitted(
-  listener: DisabledPipelinesListener,
-): () => void {
-  committedListeners.add(listener);
-  return (): void => {
-    committedListeners.delete(listener);
-  };
+  const preferences = await window.api.setPipelineDisabledPreference({
+    id,
+    disabled,
+  });
+  return new Set(preferences.disabledPipelineIds ?? []);
 }

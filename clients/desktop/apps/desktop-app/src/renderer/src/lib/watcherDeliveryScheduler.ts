@@ -1,4 +1,10 @@
+/** Watcher deliveries the renderer runs at once, across every chat. */
 export const WATCHER_DELIVERY_MAX_CONCURRENT = 4;
+/**
+ * How long one delivery may hold its chat and its global slot. Main waits up
+ * to 30 minutes for the completion acknowledgement, so a timed-out delivery
+ * reports its failure while main can still retry it.
+ */
 export const WATCHER_DELIVERY_TIMEOUT_MS = 5 * 60_000;
 
 export class WatcherDeliveryTimeoutError extends Error {
@@ -13,6 +19,11 @@ export interface WatcherDeliverySchedulerOptions {
   timeoutMs?: number;
 }
 
+/**
+ * Settles with the delivery, or rejects once `timeoutMs` elapses. The
+ * underlying send cannot be cancelled; a late result is ignored here, and
+ * main-side delivery-id deduplication keeps a later retry from doubling it.
+ */
 export async function runWithWatcherDeliveryTimeout<T>(
   run: () => Promise<T>,
   timeoutMs: number = WATCHER_DELIVERY_TIMEOUT_MS,
@@ -30,6 +41,12 @@ export async function runWithWatcherDeliveryTimeout<T>(
   }
 }
 
+/**
+ * Runs watcher deliveries in order per destination chat, a bounded number at
+ * once across chats, each within a timeout. A delivery stuck behind one busy
+ * chat therefore never holds up another chat, and even a stuck chat frees its
+ * lane and slot when the timeout elapses.
+ */
 export class WatcherDeliveryScheduler {
   private readonly lanes = new Map<string, Promise<void>>();
   private readonly waiting: Array<() => void> = [];
@@ -79,6 +96,7 @@ export class WatcherDeliveryScheduler {
   }
 
   private release(): void {
+    // Hand the slot straight to the oldest waiter so the count never dips.
     const next = this.waiting.shift();
     if (next) next();
     else this.active -= 1;

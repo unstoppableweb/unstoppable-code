@@ -36,6 +36,7 @@ const PULL: GitHubItemPreview = {
   },
 };
 
+/** The real consumer of the setting: the hover card picks its layout from it. */
 function Consumer(): JSX.Element {
   const on = usePrHoverCards();
   return (
@@ -60,6 +61,7 @@ function Consumer(): JSX.Element {
   );
 }
 
+/** PrHoverCardsProvider and usePrHoverCards: unset, on, off and nested. */
 export function PrHoverCardsSpecimen(): JSX.Element {
   return (
     <SpecimenPanel

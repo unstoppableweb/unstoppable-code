@@ -58,7 +58,6 @@ import {
   getMergeBaseForBranch,
   getRemoteDefaultBranch,
   getRemoteUrl,
-  getRemoteUrlStrict,
   readBranchPublication,
   renameBranch,
   resolveDiffStatsBase,
@@ -103,6 +102,11 @@ export interface GitReadRouteRequest extends DaemonGitRouteRequest {
   readonly route: DaemonGitRoute;
 }
 
+/**
+ * The routing request a window IPC read passes on (CAN-6803): the sender's
+ * document owner is taken now, so work done first can't pass to a
+ * replacement document. `undefined` without a daemon route.
+ */
 export function windowGitReadRouting(
   route: DaemonGitRoute | undefined,
   sender: GitReadRouteRequest['sender'],
@@ -110,8 +114,10 @@ export function windowGitReadRouting(
   return route && { route, sender, owner: route.ownerFor(sender) };
 }
 
+/** A fact read the route kept in process: the caller answers with today's direct read, whole. */
 class NotRoutedGitRead extends Error {}
 
+/** A daemon fact read whose Git failed; cancellation, deadlines and lost connections stay typed. */
 function isGitFactFailure(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError && error.payload.kind === 'internal'
@@ -133,6 +139,15 @@ function queryBranchList(
     : direct();
 }
 
+/*
+ * The `worker.git.*` projections behind `worktree:list-branches`,
+ * `home:list-branch-targets`, `git-executable:status`,
+ * `git-executable:redetect`, `repo:get-remote-url`, `worktree:health-check`
+ * and `activity:changed-files`, each adding only `worker.git.read`, and
+ * behind `worktree:switch-branch`, `worktree:create-branch` and the Git
+ * effect of `worktree:rename-branch`, each adding only `worker.git.write`.
+ */
+
 function gitReadCaller(caller: CanopyCallerDescriptor): CanopyCallerDescriptor {
   return { ...caller, grants: [WORKER_GIT_GRANTS.read] };
 }
@@ -143,6 +158,8 @@ function gitWriteCaller(
   return { ...caller, grants: [WORKER_GIT_GRANTS.write] };
 }
 
+// Legacy channels surfaced the host error itself; the in-process binding
+// keeps it as the runtime cause. Git errors need not be same-realm `Error`s.
 function hostError(error: unknown): unknown {
   return error instanceof CanopyOperationError &&
     error.runtimeCause !== undefined
@@ -150,6 +167,7 @@ function hostError(error: unknown): unknown {
     : error;
 }
 
+// Validate before dispatch so rejected identifiers keep the legacy messages.
 export async function listWorktreeBranches(
   dispatcher: WorkerGitDispatcher,
   caller: CanopyCallerDescriptor,
@@ -252,10 +270,15 @@ export async function listHomeBranchTargets(
   }
 }
 
+/** The in-process projection's status, told apart from a daemon answer. */
 interface InProcessGitExecutableStatus {
   readonly inProcess: GitExecutableStatus;
 }
 
+/**
+ * A revision 2 daemon answer in the legacy status shape. The daemon runs on
+ * this host, and only a native platform is routed, so the platform is main's.
+ */
 export function legacyGitExecutableStatus(
   result: WorkerGitExecutableGetResult,
 ): GitExecutableStatus {
@@ -272,6 +295,13 @@ export function legacyGitExecutableStatus(
   };
 }
 
+/**
+ * `git-executable:status` (`recheck` false) and `git-executable:redetect`
+ * (`recheck` true). With a daemon route, a local window's call reports the
+ * daemon's selection with its path and message (CAN-9905), and main's own
+ * detection runs in the background only if main has published no Git yet.
+ * Unselected reads use shared detection. A selected outage stays typed.
+ */
 export async function getGitExecutableStatus(
   dispatcher: WorkerGitDispatcher,
   caller: CanopyCallerDescriptor,
@@ -305,12 +335,20 @@ export async function getGitExecutableStatus(
   }
 }
 
+/**
+ * `repo:get-remote-url` for a validated absolute path. A path a workspace
+ * records is read through `worker.git.remote.get`; an absent origin and every
+ * failure at that path answer `null`, as the direct read did.
+ * A caller that needs only the endpoint (`github:resolve-pull-request`,
+ * CAN-4729) passes the daemon Git route: a recorded path the route selects
+ * answers the daemon's network endpoint. An outage rejects before the caller
+ * binds the PR to an origin. Local remote URLs stay with main.
+ */
 export async function readRepositoryRemoteUrl(
   dispatcher: WorkerGitDispatcher,
   caller: CanopyCallerDescriptor,
   repoPath: string,
   endpointRoute?: GitReadRouteRequest,
-  failWhenUnreadable = false,
 ): Promise<GetRemoteUrlResponse> {
   if (endpointRoute) {
     const routed = await readRoutedRepositoryRemote(
@@ -331,6 +369,7 @@ export async function readRepositoryRemoteUrl(
   const recorded = await findRecordedRepository(repoPath).catch(() => null);
   if (recorded) {
     const location: GitRemoteLocation = {};
+    // Failures become `null` below, as the direct read answered them.
     const result: WorkerGitRemoteGetResult | undefined =
       await queryGitRemoteAtLocation(
         dispatcher,
@@ -345,24 +384,26 @@ export async function readRepositoryRemoteUrl(
         },
         { caller: gitReadCaller(caller) },
         location,
-      ).catch((error: unknown) => {
-        if (failWhenUnreadable && location.repoPath === repoPath)
-          throw hostError(error);
-        return undefined;
-      });
+      ).catch(() => undefined);
+    // Only an answer read at the requested path stands in for the direct
+    // read; a record that changed or was refused falls through to it.
     if (location.repoPath === repoPath)
       return {
         remoteUrl:
           result === undefined ? null : legacyOriginUrl(result, location),
       };
   }
-  return {
-    remoteUrl: await (failWhenUnreadable ? getRemoteUrlStrict : getRemoteUrl)(
-      repoPath,
-    ),
-  };
+  // Capability-exception debt (CAN-5135 D3): a path no workspace records has
+  // no scope to name, so it keeps the direct read.
+  return { remoteUrl: await getRemoteUrl(repoPath) };
 }
 
+/**
+ * The daemon's `origin` for a recorded path, for the GitHub slug (CAN-4729):
+ * `null` for a path no workspace records or a request the route keeps in
+ * process. The slug needs only the endpoint, so the canonical answer serves
+ * it where `repo:get-remote-url` needs the URL as Git printed it.
+ */
 export async function readRoutedRepositoryRemote(
   caller: CanopyCallerDescriptor,
   repoPath: string,
@@ -384,6 +425,12 @@ export async function readRoutedRepositoryRemote(
   );
 }
 
+/**
+ * Which path a `worktree:health-check` scope takes. A code-review or
+ * plan-explore scope is checked as the real worktree it borrows (CAN-5460).
+ * Compatibility debt: validated ids may be longer than a canonical scope
+ * carries (CAN-5136), so these keep the direct check.
+ */
 function worktreeHealthRoute(
   projectId: string,
   worktreeId: string,
@@ -400,6 +447,12 @@ function worktreeHealthRoute(
   return { kind: 'dispatch', scope };
 }
 
+/**
+ * `worktree:health-check`: refuses the read-only viewer before the worktree
+ * is validated, as the legacy handler did, then records the captured legacy
+ * issue on the checked worktree's row and returns the legacy response. The
+ * caller is resolved only after those checks, and only to dispatch.
+ */
 export async function checkWorktreeHealth(
   dispatcher: WorkerGitDispatcher,
   resolveCaller: () => CanopyCallerDescriptor,
@@ -443,13 +496,23 @@ export async function checkWorktreeHealth(
   );
 }
 
+/** The worktree a changed-files read names, and how the scope reaches it. */
 export interface ChangedFilesTarget {
   readonly projectId: string;
   readonly worktreeId: string;
+  /** `__workspace_root__`, or a multi-repository member directory name. */
   readonly repoId: string;
+  /** The checkout the legacy handler resolved, for the direct route. */
   readonly repoPath: string;
 }
 
+/**
+ * The scope a changed-files read dispatches with: a code-review or
+ * plan-explore scope as the real worktree it borrows. Compatibility debt
+ * (CAN-4103): an unregistered app-managed scope, and validated ids longer
+ * than a canonical scope carries, keep the direct read; so does a call that
+ * reads another checkout or fails before reading.
+ */
 function changedFilesScope({
   projectId,
   worktreeId,
@@ -475,6 +538,12 @@ function changedFilesScope({
   return CanopyWorkspaceScopeSchema.safeParse(scope).success ? scope : null;
 }
 
+/**
+ * The reads of `target`'s checkout through `worker.git.diff.get`, or `null`
+ * when the call did not read that checkout: the scope resolved elsewhere, or
+ * the call failed before reading. The legacy lists never failed (defect 3,
+ * kept), so `null` keeps the direct listing, recorded as debt (CAN-4103).
+ */
 async function changeSetOf(
   dispatcher: WorkerGitDispatcher,
   caller: CanopyCallerDescriptor,
@@ -495,6 +564,8 @@ async function changeSetOf(
     });
     return read?.repoPath === target.repoPath ? read.sample : null;
   };
+  // A routed read keeps the daemon's typed failure (CAN-4729). A borrowed
+  // scope (code review, plan explore) stays in process, as the guard excludes it.
   const borrowed =
     scope.workspaceId !== target.projectId ||
     scope.worktreeId !== target.worktreeId;
@@ -503,6 +574,11 @@ async function changeSetOf(
     : direct();
 }
 
+/**
+ * `getChangedFilesList` for `activity:changed-files`: `HEAD..WORKTREE`
+ * through `worker.git.diff.get`, returned as the legacy list rebuilt from the
+ * same Git reads, byte for byte.
+ */
 export async function listUncommittedChangedFiles(
   dispatcher: WorkerGitDispatcher,
   caller: CanopyCallerDescriptor,
@@ -527,6 +603,11 @@ export async function listUncommittedChangedFiles(
     : legacyUncommittedFiles(target.repoPath, sample);
 }
 
+/**
+ * The scope a CAN-6803 fact read may route with: the window's own worktree
+ * (not a borrowed code-review or plan-explore scope) whose recorded checkout
+ * is the one the caller resolved. `null` keeps the direct read.
+ */
 function routableScope(
   target: ChangedFilesTarget,
   routing: GitReadRouteRequest | undefined,
@@ -548,6 +629,12 @@ function routableScope(
     : null;
 }
 
+/**
+ * Branch publication for pull request creation, through
+ * `worker.git.branch.publication.get` when the route selects it (CAN-6803).
+ * Ahead and behind stay on the direct reads. A read the route keeps in
+ * process, a borrowed scope and another checkout keep the direct helper.
+ */
 export async function readWorktreeBranchPublication(
   caller: CanopyCallerDescriptor,
   target: ChangedFilesTarget,
@@ -568,11 +655,22 @@ export async function readWorktreeBranchPublication(
   } catch (error) {
     if (error instanceof NotRoutedGitRead)
       return readBranchPublication(target.repoPath);
+    // The direct helper answers an unverified publication when Git fails.
     if (isGitFactFailure(error)) return null;
     throw error;
   }
 }
 
+/**
+ * `getMergeBaseForBranch` for a recorded checkout, reading the merge base
+ * through `worker.git.mergeBase.get` when the route selects it (CAN-6803):
+ * `origin/<base>` first, then the local branch, as the legacy lookup orders
+ * them. Compatibility debt: a base with neither ref still resolves the
+ * remote default branch in main (`getRemoteDefaultBranch`) before asking
+ * again. A read the route keeps in process, a borrowed scope, another
+ * checkout and a branch name outside the fact ref vocabulary keep the
+ * legacy read whole.
+ */
 async function mergeBaseForBranch(
   caller: CanopyCallerDescriptor,
   target: ChangedFilesTarget,
@@ -612,11 +710,17 @@ async function mergeBaseForBranch(
     return (await read(defaultBranch)) ?? null;
   } catch (error) {
     if (error instanceof NotRoutedGitRead) return legacy();
+    // The direct read answers no merge base when Git fails; so does a routed one.
     if (isGitFactFailure(error)) return null;
     throw error;
   }
 }
 
+/**
+ * `getCommittedFilesList` for `activity:changed-files`. The merge base is
+ * selected on the host as before, remote-default lookup included; the query
+ * gets the resolved object id.
+ */
 export async function listCommittedChangedFiles(
   dispatcher: WorkerGitDispatcher,
   caller: CanopyCallerDescriptor,
@@ -647,6 +751,18 @@ export async function listCommittedChangedFiles(
     : legacyCommittedFiles(sample);
 }
 
+/**
+ * The diff-stats reader of `worktree:diff-stats` and
+ * `worktree:diff-stats-batch` for one worktree and an IPC caller: the base is
+ * selected on the host as before, remote-default lookup included, and
+ * `<merge base or HEAD>..WORKTREE` read through `worker.git.diff.get`; the
+ * legacy totals are rebuilt from that call's reads, Git failures included.
+ * Compatibility debt (CAN-4103): unresolved app-managed scopes, over-long ids,
+ * another checkout and a call that fails before reading keep the direct read.
+ * The caller is resolved once, when a read first dispatches. With `routing`,
+ * a window read takes its base's merge base from the daemon when the route
+ * selects it (CAN-6803).
+ */
 export function createLegacyDiffStatsReader(
   dispatcher: WorkerGitDispatcher,
   resolveCaller: () => CanopyCallerDescriptor,
@@ -678,6 +794,13 @@ export function createLegacyDiffStatsReader(
   };
 }
 
+/**
+ * The checkout scope a branch-change request names, after a code-review or
+ * plan-explore scope resolves to the real worktree it borrows. `null` keeps
+ * the direct call as compatibility debt (CAN-4108): validated identifiers
+ * longer than the scope carries (as CAN-5136), and a branch name that is not
+ * a string, which no renderer sends.
+ */
 function branchChangeScope(
   request: { projectId: string; worktreeId: string; repoId?: string },
   names: readonly unknown[],
@@ -708,6 +831,12 @@ async function resolveDirectBranchCheckout(
   return checkout;
 }
 
+/**
+ * `worktree:switch-branch` over `worker.git.checkout`. The read-only and
+ * identifier checks run first, with the desktop messages; the caller is
+ * resolved only to dispatch. Refusals and Git failures rethrow the host error,
+ * so messages are unchanged.
+ */
 export async function switchWorktreeBranch(
   dispatcher: WorkerGitWriteDispatcher,
   resolveCaller: () => CanopyCallerDescriptor,
@@ -744,6 +873,11 @@ export async function switchWorktreeBranch(
   return { success: true, branchName: request.branchName };
 }
 
+/**
+ * `worktree:create-branch` over `worker.git.branch.create`, refusing empty or
+ * option-like names with the desktop messages before dispatch. Answers the
+ * branch created, after any suffix.
+ */
 export async function createWorktreeBranch(
   dispatcher: WorkerGitWriteDispatcher,
   resolveCaller: () => CanopyCallerDescriptor,
@@ -792,6 +926,7 @@ export async function createWorktreeBranch(
     return { success: true, branchName: branch, ...(warning && { warning }) };
   } catch (error) {
     const failure = hostError(error);
+    // Only our state summary crosses this boundary, never Git's raw output.
     if (failure instanceof GitCheckoutCreationError)
       return {
         success: false,
@@ -805,6 +940,13 @@ export async function createWorktreeBranch(
   }
 }
 
+/**
+ * The Git effect of `worktree:rename-branch`'s W5 command over
+ * `worker.git.branch.rename`. The command has already admitted the rename and
+ * checked the name; the worker checks it again right before `branch -m`. The
+ * caller is resolved only to dispatch, and a failure rethrows the host error,
+ * so messages are unchanged.
+ */
 export function worktreeBranchRenameGit(
   dispatcher: WorkerGitWriteDispatcher,
   resolveCaller: () => CanopyCallerDescriptor,

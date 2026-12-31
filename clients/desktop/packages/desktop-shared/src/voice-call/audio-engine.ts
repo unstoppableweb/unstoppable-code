@@ -5,21 +5,43 @@ import {
   type VoiceSpeechPlayed,
 } from './media-channels';
 
+/**
+ * A voice call's audio in the browser context that holds it: the hidden
+ * media window for a phone call, or the app window for desktop voice mode.
+ *
+ * - Capture reads one audio track (the phone's, or this computer's echo-
+ *   cancelled microphone) into bounded 16 kHz mono frames for recognition.
+ * - Playback schedules synthesized phrases into `output`: the track sent to
+ *   the phone, or this computer's speakers. A flush stops everything queued.
+ *
+ * Browser-only (Web Audio and Chromium's MediaStreamTrackProcessor).
+ */
+
 const CONTEXT_SAMPLE_RATE = 48_000;
+/** The longest speech queued ahead of playback, in seconds. */
 const MAX_QUEUED_SECONDS = 45;
+/** Recognition input rate, and 20 ms of it per frame. */
 const ASR_RATE = 16_000;
 const ASR_FRAME = 320;
+/** Decoded frames the track reader may hold before it drops the oldest. */
 const CAPTURE_QUEUE_FRAMES = 25;
 
+/**
+ * Chromium's track reader (Insertable Streams for MediaStreamTrack), which
+ * the DOM typings do not list. It works in non-secure pages too, where
+ * AudioWorklet does not.
+ */
 declare class MediaStreamTrackProcessor {
   constructor(init: { track: MediaStreamTrack; maxBufferSize?: number });
   readonly readable: ReadableStream<AudioData>;
 }
 
+/** Chromium's `sinkId` option, which the DOM typings do not list yet. */
 interface SinkAudioContextOptions extends AudioContextOptions {
   sinkId?: { type: 'none' };
 }
 
+/** Box-filter downsampling to 16 kHz mono, posted in 20 ms frames. */
 class Downsampler {
   private sum = 0;
   private count = 0;
@@ -53,15 +75,27 @@ class Downsampler {
 }
 
 export interface VoiceAudioEngineOptions {
+  /** `speakers`: this computer's output. `stream`: a track for a peer. */
   readonly output: 'speakers' | 'stream';
   readonly report: (event: VoiceMediaEvent) => void;
+  /**
+   * The most speech queued ahead of playback, in seconds; later audio is
+   * dropped. Read aloud passes `Infinity`, because its synthesis is paced
+   * by {@link VoiceAudioEngine.attachSpeech} instead and must drop nothing.
+   */
   readonly maxQueuedSeconds?: number;
 }
 
 export class VoiceAudioEngine {
   readonly context: AudioContext;
+  /** Where speech plays: the speakers, or `stream`'s track. */
   readonly destination: AudioNode;
+  /** The outgoing track's stream, for a peer connection (`stream` output). */
   readonly stream: MediaStream | null;
+  /**
+   * A side tap on every speech source, for {@link outputLevel}: never
+   * connected onward, so playback's gain and latency stay as they are.
+   */
   private readonly analyser: AnalyserNode;
   private readonly levelSamples: Float32Array<ArrayBuffer>;
   private asrPort: MessagePort | null = null;
@@ -74,6 +108,10 @@ export class VoiceAudioEngine {
   private readers: ReadableStreamDefaultReader<AudioData>[] = [];
   private closed = false;
   private paced = false;
+  /**
+   * While held, speech that arrives waits here in order instead of
+   * playing; null otherwise.
+   */
   private held:
     | (
         | {
@@ -85,11 +123,13 @@ export class VoiceAudioEngine {
       )[]
     | null = null;
   private heldSamples = 0;
+  /** Held phrases that lost audio at the queue limit. */
   private readonly heldDropped = new Set<string>();
 
   constructor(private readonly options: VoiceAudioEngineOptions) {
     const contextOptions: SinkAudioContextOptions = {
       sampleRate: CONTEXT_SAMPLE_RATE,
+      // A phone call never plays on this computer: render to no device.
       ...(options.output === 'stream' ? { sinkId: { type: 'none' } } : {}),
     };
     this.context = new AudioContext(contextOptions);
@@ -106,6 +146,10 @@ export class VoiceAudioEngine {
     this.levelSamples = new Float32Array(this.analyser.fftSize);
   }
 
+  /**
+   * The speech playing now, from 0 to 1: the RMS of its waveform, scaled
+   * as the microphone's meter is. 0 once closed.
+   */
   outputLevel(): number {
     if (this.closed) return 0;
     this.analyser.getFloatTimeDomainData(this.levelSamples);
@@ -124,6 +168,11 @@ export class VoiceAudioEngine {
     tts.start();
   }
 
+  /**
+   * Plays synthesis from `tts` alone, with no recognition (read aloud,
+   * CAN-8467). Each phrase that finishes playing is acknowledged back on
+   * the port as `played`, which paces the worker.
+   */
   attachSpeech(tts: MessagePort): void {
     if (this.asrPort || this.ttsPort) return;
     this.ttsPort = tts;
@@ -137,6 +186,11 @@ export class VoiceAudioEngine {
     this.listening = on;
   }
 
+  /**
+   * Reads `track` into recognition until it ends or the engine closes.
+   * Frames are dropped, never queued without bound, when recognition falls
+   * behind.
+   */
   async capture(track: MediaStreamTrack): Promise<void> {
     const reader = new MediaStreamTrackProcessor({
       track,
@@ -162,6 +216,11 @@ export class VoiceAudioEngine {
     }
   }
 
+  /**
+   * Holds speech that arrives from now on, reporting `held` as each phrase
+   * is complete, until {@link release}. A held phrase is whole before it
+   * plays, so it never starts and then stalls.
+   */
   hold(): void {
     if (this.closed || this.held !== null) return;
     this.held = [];
@@ -169,6 +228,7 @@ export class VoiceAudioEngine {
     this.heldDropped.clear();
   }
 
+  /** Plays everything held, in order, and stops holding. */
   release(): void {
     const held = this.held;
     this.held = null;
@@ -182,6 +242,7 @@ export class VoiceAudioEngine {
     }
   }
 
+  /** Drops queued and playing speech older than `epoch`. */
   flush(epoch: number): void {
     this.epoch = epoch;
     if (this.held !== null) {
@@ -194,7 +255,9 @@ export class VoiceAudioEngine {
         source.onended = null;
         try {
           source.stop();
-        } catch {}
+        } catch {
+          // Not started yet.
+        }
         source.disconnect();
       }
     }
@@ -207,6 +270,7 @@ export class VoiceAudioEngine {
     await this.context.resume();
   }
 
+  /** Stops playback and capture and lets go of the audio device. */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -238,6 +302,8 @@ export class VoiceAudioEngine {
     if (held === null) return;
     if (message.type === 'end') {
       held.push({ id: message.id, end: true });
+      // Only a whole phrase with audio is ready: a failed one ends with none,
+      // and one cut at the queue limit isn't whole.
       if (
         !this.heldDropped.has(message.id) &&
         held.some((part) => part.id === message.id && !('end' in part))
@@ -245,6 +311,7 @@ export class VoiceAudioEngine {
         this.options.report({ type: 'held', id: message.id });
       return;
     }
+    // Bounded as the playback queue is: later audio is dropped.
     const limit =
       (this.options.maxQueuedSeconds ?? MAX_QUEUED_SECONDS) *
       message.sampleRate;

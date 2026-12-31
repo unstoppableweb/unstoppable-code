@@ -20,6 +20,7 @@ export interface BrowserDownloadOwner {
   runtimeGeneration: number;
 }
 
+/** Download ownership is captured once; replacing its originating view cannot retarget it. */
 export class BrowserDownloads {
   private readonly owners = new WeakMap<DownloadItem, BrowserDownloadOwner>();
   private readonly active = new Map<DownloadItem, BrowserDownloadOwner>();
@@ -42,6 +43,7 @@ export class BrowserDownloads {
       emit: (): void => undefined,
     }),
   ) {
+    // A record the store could not keep is failed; its download must stop.
     this.stopFailureListener = this.taskFiles.onDownloadFailed((id): void => {
       for (const [item, owner] of Array.from(this.active))
         if (owner.downloadId === id) {
@@ -65,6 +67,7 @@ export class BrowserDownloads {
   }
 
   private startObserver?: (browserId: string, url: string) => void;
+  /** Hears of every download a known browser starts, admitted or not: the page load that led to it is over either way. */
   setStartObserver(observer: (browserId: string, url: string) => void): void {
     this.startObserver = observer;
   }
@@ -85,6 +88,7 @@ export class BrowserDownloads {
       const source = contents && this.resolve(contents.id);
       if (source) this.startObserver?.(source.id, item.getURL());
       if (!source?.profile || !source.taskScope) {
+        // No ambient task/account fallback for detached or unknown producers.
         item.cancel();
         return;
       }
@@ -136,6 +140,8 @@ export class BrowserDownloads {
         this.taskFiles.updateDownload(owner.downloadId, {
           receivedBytes: item.getReceivedBytes(),
           totalBytes: item.getTotalBytes() > 0 ? item.getTotalBytes() : null,
+          // The hold for the ownership write is this handler's own. Nothing
+          // pauses a download for the user, so a held item is still in progress.
           status: interrupted ? 'interrupted' : 'in_progress',
           canResume: interrupted && item.canResume(),
         });
@@ -219,6 +225,9 @@ export class BrowserDownloads {
         });
       }
       item.once('done', (_event, state: string) => {
+        // A disposed handler no longer speaks for its items. They stop as the
+        // app quits, which is not the user's cancel: the record is left for
+        // the next start to recover as interrupted.
         if (!this.active.delete(item)) return;
         clearTimeout(this.progressTimers.get(item));
         this.progressTimers.delete(item);
@@ -274,6 +283,7 @@ export class BrowserDownloads {
     const operation = (this.writes.get(owner.downloadId) ?? Promise.resolve())
       .then(action)
       .catch(() => {
+        // A producer cannot continue without durable ownership; task files owns partial cleanup.
         if (this.active.has(item)) {
           try {
             item.cancel();
@@ -304,6 +314,7 @@ export class BrowserDownloads {
     while (this.writes.size) await Promise.all(this.writes.values());
     await this.taskFiles.drain();
   }
+  /** True means a matching live control was queued; drain and read the transfer to observe authority's outcome. */
   cancelDownload(scope: BrowserTaskFilesScope, id: string): boolean {
     const entry = Array.from(this.active).find(
       ([, owner]): boolean =>
@@ -322,7 +333,9 @@ export class BrowserDownloads {
         try {
           if (this.resumeAuthority) await this.resumeAuthority(owner, cancel);
           else cancel();
-        } catch {}
+        } catch {
+          /* Owner authority denied the live control. */
+        }
       },
       item,
     );
@@ -362,7 +375,9 @@ export class BrowserDownloads {
         try {
           if (this.resumeAuthority) await this.resumeAuthority(owner, resume);
           else resume();
-        } catch {}
+        } catch {
+          /* A fenced owner leaves its partial download interrupted. */
+        }
       },
       item,
     );
@@ -393,13 +408,19 @@ export class BrowserDownloads {
       if (owner.projectId === projectId && owner.worktreeId === worktreeId)
         item.cancel();
   }
+  /**
+   * Quitting is not the user's cancel. Live items stop without a record of
+   * one, and the next start recovers their transfers and jobs as interrupted.
+   */
   async shutdown(): Promise<void> {
     const items = Array.from(this.active.keys());
     this.dispose();
     for (const item of items) {
       try {
         item.cancel();
-      } catch {}
+      } catch {
+        /* The item already went with its session. */
+      }
     }
     await this.drain();
   }

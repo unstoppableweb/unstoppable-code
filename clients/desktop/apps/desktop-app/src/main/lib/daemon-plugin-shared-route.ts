@@ -39,6 +39,7 @@ import {
 import { daemonUnavailableError } from './daemon-mcp-curated-route';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/** All platforms serve shared-plugin ops: HTTP cloud calls, not local reads. */
 export const DAEMON_PLUGIN_SHARED_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -51,6 +52,10 @@ const CONSUMER = 'catalog_plugin_shared' as const;
 const OP_PREFIX = 'core.catalog.plugin.shared.' as const;
 const owner = new AbortController();
 
+/**
+ * A hosted share family this route serves (CAN-9911 S2: shared skills too).
+ * Its peer-only grants are `<prefix>read` and `<prefix>write`.
+ */
 export interface SharedCloudRouteSpec {
   readonly prefix: `core.${string}.`;
   readonly platforms: Readonly<Record<PlatformOperatingSystem, boolean>>;
@@ -66,6 +71,12 @@ const PLUGIN: SharedCloudRouteSpec = {
   ],
 };
 
+/**
+ * A window's call the daemon could not take before anything was sent
+ * (CAN-9913 7.11aq): code-free, retryable `unavailable`. The IPC handlers
+ * answer it as a failed result (create and update as a retryable,
+ * not-committed share failure), never as a rejection.
+ */
 export class PluginSharedOutageError extends CanopyOperationError {}
 
 function wrapError(error: unknown): unknown {
@@ -74,6 +85,12 @@ function wrapError(error: unknown): unknown {
     : error;
 }
 
+/**
+ * The only daemon failures main may re-run in process: exact typed codes the
+ * daemon returns before any cloud request (`true`), or a lease that lapsed
+ * before the op ran (`'outage'`). Anything else may follow a sent write, and
+ * re-running it would write to the cloud twice (CAN-9911).
+ */
 function isPreEffectDecline(
   error: unknown,
   prefix: string,
@@ -88,6 +105,7 @@ function isPreEffectDecline(
     return 'outage';
   }
   return (
+    // The daemon's cloud account is not main's; nothing was sent.
     code === `${prefix}accountMismatch` ||
     (kind === 'capability_unavailable' && code === `${prefix}hostUnattached`)
   );
@@ -112,6 +130,11 @@ function mayHaveSentHttpRequest(error: unknown): boolean {
   );
 }
 
+/**
+ * CAN-9911: main's signed-in account changed (switch or sign-out) between the
+ * call starting and its send. Thrown before any daemon send or in-process run,
+ * so nothing reaches the cloud under an account the caller did not start on.
+ */
 function accountChangedError(
   prefix: SharedCloudRouteSpec['prefix'],
 ): CanopyOperationError {
@@ -123,6 +146,12 @@ function accountChangedError(
   });
 }
 
+/**
+ * The account a call starts on (CAN-9911): main's snapshot when it holds one,
+ * else one read of the stored account (the read in-process credential
+ * resolution makes), so the call never adopts an account that settles later.
+ * An unreadable account store reads as signed out.
+ */
 async function initiatingCloudAccount(): Promise<string | null> {
   const held = peekCanopyCloudAccountId();
   if (held !== undefined) return held;
@@ -133,15 +162,17 @@ async function initiatingCloudAccount(): Promise<string | null> {
   }
 }
 
-export function currentCloudAccountId(): Promise<string | null> {
-  return initiatingCloudAccount();
-}
-
+/**
+ * Whether main is still on the call's initiating account. A snapshot that is
+ * not loaded (undefined) is no other account: the daemon call carries the
+ * initiating account and every in-process credential is bound to it.
+ */
 function onInitiatingAccount(initiating: string | null): boolean {
   const current = peekCanopyCloudAccountId();
   return current === undefined || current === initiating;
 }
 
+/** Adds main's expected cloud account to a call's `_meta` (CAN-9911). */
 function bound<P extends { readonly _meta?: object }>(
   params: P,
   expectedCloudAccountId: string,
@@ -149,6 +180,21 @@ function bound<P extends { readonly _meta?: object }>(
   return { ...params, _meta: { ...params._meta, expectedCloudAccountId } };
 }
 
+/**
+ * Routes one shared-plugin op. Every write (`write: true`) is cloud-write
+ * tracked: a daemon success, or a failure that may follow a sent request,
+ * marks the enclosing `trackCloudWrites` scope, as the in-process client does
+ * for every non-GET request (CAN-9911).
+ *
+ * CAN-9913 PR 7.11aq: `windowGate` marks a call from this computer's own
+ * windows. A daemon outage before anything is sent (latched, unreachable, a
+ * dropped read session, a lapsed lease) then refuses as retryable
+ * `unavailable` with no operation code, nothing runs in process, and the
+ * gate (main's authenticated capability check) never runs: it runs only once
+ * the daemon has admitted the call, just before the send, or inside the
+ * in-process run's account binding. Remote Control keeps the in-process
+ * fallback and checks capability before routing.
+ */
 export async function routeShared<TInProcess>(
   spec: SharedCloudRouteSpec,
   opSuffix: string,
@@ -159,17 +205,28 @@ export async function routeShared<TInProcess>(
     expectedCloudAccountId: string,
   ) => Promise<unknown>,
   inProcess: () => Promise<TInProcess>,
+  /** Main's pre-send checks, given the account the send will carry. */
   beforeDaemonSend?: (expectedCloudAccountId: string) => Promise<void>,
   windowGate?: () => Promise<void>,
 ): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> {
+  // CAN-9911: the account the call started on is authoritative end to end.
+  // Never re-derived: after every await before the send it must still be
+  // main's account, the daemon call carries it, and every in-process run is
+  // bound to it, so a switch, sign-out or sign-in never moves the call onto
+  // another account.
   const initiatingCloudAccountId = await initiatingCloudAccount();
   const changed = (): CanopyOperationError => accountChangedError(spec.prefix);
+  // A window's gate runs at most once: a pre-effect decline after it ran
+  // falls back without checking again.
   let gate = windowGate;
   const runGate = (): Promise<void> | undefined => {
     const pending = gate;
     gate = undefined;
     return pending?.();
   };
+  // Every in-process run stays on the initiating account: refused when main
+  // is already on another, and every credential it resolves must be that
+  // account's (or none, when the call started signed out).
   const fallback = async (): Promise<
     PluginSharedRoutedOutcome<unknown, TInProcess>
   > => {
@@ -195,6 +252,8 @@ export async function routeShared<TInProcess>(
     return fallback();
   }
   const health = getElectronDaemonHealth();
+  // A daemon outage before anything was sent: refused for a window,
+  // otherwise run in process.
   const outage = (
     reason?: ReturnType<typeof daemonUnreachableReason>,
   ): Promise<PluginSharedRoutedOutcome<unknown, TInProcess>> => {
@@ -208,6 +267,9 @@ export async function routeShared<TInProcess>(
   if (!spec.platforms[platform]) return fallback();
   if (health.isLatched()) return outage();
   health.setConsumerEnabled(CONSUMER, true);
+  // Null when the call stays in process (another data root, or no daemon
+  // operation): that fallback runs after the try, so its failure is never
+  // classified as a daemon error.
   let daemon: {
     session: { readonly client: ElectronDaemonClient };
     client: ElectronDaemonClient;
@@ -228,6 +290,8 @@ export async function routeShared<TInProcess>(
         clientInstanceId: spec.clientIds[write ? 1 : 0],
         authorityId: context.authorityId,
         interfaceKind: 'desktop',
+        // Both grants are peer-only: the daemon gives them to this proven
+        // desktop peer alone, so another peer sees the op unadvertised.
         grants: [`${spec.prefix}${write ? 'write' : 'read'}`],
       };
       const conn = await getElectronDaemonConnections().get(
@@ -248,22 +312,40 @@ export async function routeShared<TInProcess>(
   }
   if (daemon === null) return fallback();
   const { session, client, signal } = daemon;
+  // CAN-6997 / CAN-9911: wait for any in-flight cloud-account custody
+  // provisioning or account-switch reconciliation on this session before
+  // binding the signed-in account and sending to the daemon.
   const cloudAccountRoute = getDaemonDomainRoute<CloudAccountDaemonRoute>(
     DAEMON_DOMAIN_IDS.cloudAccount,
   );
   if (cloudAccountRoute) {
     await cloudAccountRoute.admissionIdentity(client).catch(() => undefined);
   }
+  // CAN-9911: the admission wait never moves the call onto another account.
   if (!onInitiatingAccount(initiatingCloudAccountId)) {
     throw changed();
   }
+  // Signed out at the start: no account to bind, so the call runs in process
+  // (bound to signed out).
   if (initiatingCloudAccountId === null) return fallback();
+  // The daemon refuses before any cloud call when its credential is not the
+  // initiating account's.
   const expectedCloudAccountId = initiatingCloudAccountId;
   await runGate();
   await beforeDaemonSend?.(expectedCloudAccountId);
   if (!onInitiatingAccount(expectedCloudAccountId)) {
     throw changed();
   }
+  // CAN-10540: the gate and the pre-send checks awaited, so ask the
+  // connection service again for the session's client before sending. Its
+  // getter refuses once the session ended, or while the lease replaces a lost
+  // connection, and a client it replaced is not the one this call was
+  // admitted on. Either way nothing was sent. The session lifetime's reason,
+  // else the getter's, tells why. A lost connection or lease is tagged
+  // unreachable: a pre-send outage, refused for a window and run in process
+  // for Remote Control. A deliberate end (a W5 recovery hold, quit, a close)
+  // is untagged and passed on, as the connection service's own refusals are:
+  // nothing runs in process.
   let live: ElectronDaemonClient | undefined;
   let ended: unknown;
   try {

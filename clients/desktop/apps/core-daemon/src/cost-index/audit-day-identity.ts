@@ -1,9 +1,16 @@
+/*
+ * The identity of an audit day file the cost index consumed, as Electron
+ * main's audit retention compares it before it deletes the file
+ * (main/observability/audit-stream-hooks.ts holds the same rule).
+ */
+
 export interface AuditDayFileIdentity {
   readonly size: number;
   readonly mtimeMs: number;
   readonly ino?: number;
 }
 
+/** An inode of 0 is no identity: some filesystems report it for every file. */
 export function sameAuditDayFileIdentity(
   left: AuditDayFileIdentity,
   right: AuditDayFileIdentity,

@@ -30,7 +30,9 @@ export async function countCommittedArchivedContainersForWorkspace(
     try {
       await access(join(archiveRoot, entry.name, 'container.json'));
       count += 1;
-    } catch {}
+    } catch {
+      // Manifest-less (uncommitted/janitor-pending) directories are invisible.
+    }
   }
   return count;
 }

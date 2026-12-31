@@ -19,6 +19,7 @@ import { useCloudOrigin } from '@/lib/cloud-origin';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { postShareToast } from '@/lib/share-toast';
 
+/** Read-only detail facts, never a management verdict inferred from canUpdate or a public snapshot. */
 export function MarketplaceShareDetails({
   kind,
   itemId,
@@ -85,7 +86,9 @@ export function MarketplaceShareDetails({
                 name: detail.automation.name,
               });
           }
-        } catch {}
+        } catch {
+          /* Unavailable management never blocks the rest of the detail. */
+        }
       })();
     return (): void => {
       current = false;
@@ -126,7 +129,9 @@ export function MarketplaceShareDetails({
       if (!mayChangeCanopyCloudIdentity(event)) return;
       generation.current += 1;
       setAccountInvalidated(true);
-      void refresh().catch(() => {});
+      void refresh().catch(() => {
+        /* A failed read cannot retain management facts from another account. */
+      });
     };
     window.addEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, changed);
     return (): void =>

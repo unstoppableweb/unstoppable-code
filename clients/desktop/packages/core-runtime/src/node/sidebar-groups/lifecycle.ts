@@ -14,6 +14,14 @@ import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import { CoreKeyedReplay } from '../operations/keyed-replay';
 
+/*
+ * The `core.sidebar.group` writes the desktop dispatcher serves (CAN-4727
+ * L7c): create, update, ungroup, item.move and, in its own leg, group.move.
+ * Handlers own keyed replay and typed errors; the host binds the existing
+ * sidebar group service, which stays the writer.
+ */
+
+/** A typed refusal the host raised. */
 export type SidebarGroupRefusal =
   | 'readOnlyScope'
   | 'workspaceUnavailable'
@@ -26,6 +34,12 @@ export type SidebarGroupRefusal =
   | 'groupNameRequired'
   | 'groupLimitReached';
 
+/**
+ * Thrown by the host for a typed refusal. Each is raised before the first
+ * file is installed, so the handler releases the key, except
+ * `unsupportedVersion` (see `RECORDED_REFUSALS`). Any other host failure is
+ * recorded for its key.
+ */
 export class SidebarGroupRefusedError extends Error {
   public constructor(
     public readonly refusal: SidebarGroupRefusal,
@@ -36,6 +50,7 @@ export class SidebarGroupRefusedError extends Error {
 }
 
 export interface SidebarGroupLifecycleHost {
+  /** The created group as the service stored it; checked against the result schema. */
   create(params: CoreSidebarGroupCreateParams): Promise<unknown>;
   update(params: CoreSidebarGroupUpdateParams): Promise<void>;
   ungroup(params: CoreSidebarGroupUngroupParams): Promise<void>;
@@ -101,10 +116,22 @@ const REFUSALS: Record<
   },
 };
 
+/**
+ * A Work Entry project's registry order is installed before its group file,
+ * and the group file write re-reads the file first: a version installed in
+ * between refuses after the registry write. Its retry is `never`, so the
+ * refusal is recorded for its key wherever it was raised.
+ */
 const RECORDED_REFUSALS: ReadonlySet<SidebarGroupRefusal> = new Set([
   'unsupportedVersion',
 ]);
 
+/**
+ * Runs one write: a typed refusal the host raised before any install
+ * releases the key; any other failure may follow an install (a code
+ * project's group file lands before its worktree list), so it is recorded
+ * for the key and reaches the caller untyped, as `internal`.
+ */
 function attempt<T>(
   run: () => Promise<T>,
 ): (markPersisted: () => void) => Promise<T> {
@@ -125,6 +152,7 @@ function attempt<T>(
   };
 }
 
+// Assignment is daemon-only. Do not add a sixth desktop dispatcher handler.
 export function createSidebarGroupAssignHandler(
   assign: (params: CoreSidebarGroupAssignParams) => Promise<unknown>,
 ): (

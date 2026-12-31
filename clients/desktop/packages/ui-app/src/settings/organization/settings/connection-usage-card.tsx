@@ -32,6 +32,7 @@ import {
 
 const USAGE_ERROR_SCOPE = 'settings.organization.connectors.usage';
 const PAGE = 50;
+/** The filter value for "no filter". */
 const ALL = '';
 
 type Filters = SharedConnectionUsageListResult['filters'];
@@ -39,6 +40,7 @@ type FilterKey = 'connectionId' | 'projectId' | 'personId';
 
 const EMPTY_FILTERS: Filters = { connections: [], projects: [], people: [] };
 
+/** Why a refused call was refused, as an admin reads it. */
 const REASON_COPY: Readonly<Record<string, string>> = {
   toolLimited: 'Tool not allowed in this project',
   notOnProject: 'Not on the project',
@@ -63,6 +65,12 @@ function whenCopy(at: string): string {
       });
 }
 
+/**
+ * Who used the organization's connections (CAN-6249; spec FR-9): every call
+ * the hosted proxy saw, allowed or refused, newest first, filtered by
+ * connection, project and person, a page at a time. Owners and admins only,
+ * as the Connectors page is. Arguments and results are never recorded.
+ */
 export function ConnectionUsageCard({
   organizationId,
 }: {
@@ -81,12 +89,15 @@ export function ConnectionUsageCard({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<SettingsFailure | null>(null);
   const [attempt, setAttempt] = useState(0);
+  // A page read for older filters or an older attempt never lands.
   const generation = useRef(0);
 
   const read = useCallback(
     async (cursor: string | null): Promise<void> => {
       const current = ++generation.current;
       setLoading(true);
+      // A first page (new filters, or a retry) starts over: the cursor of
+      // the old list never pages the new one, even when this read fails.
       if (cursor === null) setNextCursor(null);
       try {
         const result = await client.read(
@@ -302,6 +313,8 @@ function UsageRow({ use }: { use: SharedConnectionUse }): JSX.Element {
           {use.chatId !== null && (
             <>
               {' · Chat '}
+              {/* The first part of the chat's id: enough to tell chats
+                  apart without wrapping the row. */}
               <span className={REPLAY_BLOCK_CLASS} title={use.chatId}>
                 {use.chatId.length > 8
                   ? `${use.chatId.slice(0, 8)}…`

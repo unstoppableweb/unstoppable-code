@@ -61,6 +61,10 @@ export interface CoreOrgMemberMultiRepoService {
 
 type LocalOrigin = 'existing' | 'created' | 'imported';
 
+/**
+ * Refusals the organization gave before it made anything: the local project
+ * this create added has nothing to resume, so it is removed again.
+ */
 const NOTHING_CREATED: readonly CoreOrgProjectConversionErrorCode[] = [
   'disabled',
   'member-project-limit',
@@ -68,6 +72,19 @@ const NOTHING_CREATED: readonly CoreOrgProjectConversionErrorCode[] = [
   'unsupported-workspace',
 ];
 
+/**
+ * Portable core orchestration for creating a member's multi-repo organization
+ * project (CAN-3546 / CAN-9912):
+ * - Create new: creates an empty multi-repo workspace and binds it through
+ *   materialization.
+ * - Existing folder: re-inspects the folder against the organization catalog,
+ *   reuses an existing Personal multi-repo workspace or imports the folder,
+ *   then binds it.
+ * - Resume (`localWorkspaceId`): binds an existing unbound local workspace
+ *   without creating a duplicate.
+ * - Refusal rollback: removes newly created/imported local workspaces when the
+ *   organization refuses before creating anything (`NOTHING_CREATED`).
+ */
 export function createCoreOrgMemberMultiRepoService(
   deps: CoreOrgMemberMultiRepoDeps,
 ): CoreOrgMemberMultiRepoService {

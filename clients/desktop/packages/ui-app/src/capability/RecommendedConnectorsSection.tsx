@@ -29,14 +29,26 @@ import {
   type RecommendedConnectorEntryFor,
 } from './RecommendedConnectorTile';
 
+/** The DOM id the sidebar's Customize dot scrolls to. */
 export const RECOMMENDED_CONNECTORS_SECTION_ID = 'customize-recommended';
 
 export interface RecommendedConnectorsSectionProps {
+  /**
+   * The host's connect actions (the same ones Needs you uses). Without one,
+   * rows say they can't be connected here.
+   */
   readonly host?: McpNeedsYouHost;
+  /** Kept mounted but out of view, such as while a search is active. */
   readonly hidden?: boolean;
+  /**
+   * Scroll into view once the read lands (the sidebar dot's click). While
+   * `hidden`, the request waits for the section to show.
+   */
   readonly reveal?: boolean;
+  /** Called once a `reveal` is spent: scrolled to, or nothing to list. */
   readonly onRevealSettled?: () => void;
   readonly McpServerLogoComponent?: ComponentType<McpServerLogoProps>;
+  /** The connector's own catalog entry, whose page the card opens. */
   readonly entryFor?: RecommendedConnectorEntryFor;
 }
 
@@ -46,6 +58,7 @@ const BAND_ID = 'customize-section-recommended';
 
 const UNAVAILABLE = 'You can’t connect this here yet.';
 
+/** A row's failure, on its status line with Try again. */
 const FAILURES = {
   connect: {
     label: 'Couldn’t open',
@@ -53,12 +66,19 @@ const FAILURES = {
   },
 } as const;
 
+/**
+ * Customize's "Recommended by <organization>" (CAN-9875): every connector an
+ * organization recommends that the member hasn't connected, each with
+ * Connect, as Customize's Recommended tab. It lists what the tab counts
+ * (`recommendedConnectorsOpen`), from the same read.
+ */
 export function RecommendedConnectorsSection(
   props: RecommendedConnectorsSectionProps,
 ): JSX.Element | null {
   const client = useOptionalCanopyClient();
   const supported = client?.capabilities.recommendedConnectors === true;
   const { reveal = false, onRevealSettled } = props;
+  // Nothing to reveal where the host reads no recommendations.
   useEffect(() => {
     if (reveal && !supported) onRevealSettled?.();
   }, [reveal, supported, onRevealSettled]);
@@ -76,6 +96,8 @@ function RecommendedConnectorsConnected({
   const client = useOptionalCanopyClient();
   const port = client?.recommendedConnectors;
   const { value: read, settled } = useRecommendedConnectorsRead(EMPTY_FILTER);
+  // Until this section's own read lands, or if it fails, what the sidebar's
+  // dot last read.
   const cueRead =
     read === null && port !== undefined
       ? cachedRecommendedConnectors(port, 'peek', EMPTY_FILTER)
@@ -99,6 +121,7 @@ function RecommendedConnectorsConnected({
       textIsSensitive: false,
     });
   };
+  // A Connect opening, so a second click doesn't open it twice.
   const connecting = useRef(false);
   const mounted = useRef(false);
   useEffect(() => {
@@ -110,8 +133,11 @@ function RecommendedConnectorsConnected({
 
   const sectionRef = useRef<HTMLDivElement | null>(null);
   const listed = items !== null && items.length > 0;
+  // A failed read settles the reveal too, so a later read doesn't scroll.
   const answered = items !== null || settled;
   useLayoutEffect(() => {
+    // Hidden rows keep the request. A cleared search still reaches the list
+    // one render late, so even the click that clears it arrives hidden.
     if (!reveal || !answered || (listed && hidden)) return;
     const target = listed ? sectionRef.current : null;
     const spend = (): void => {
@@ -119,6 +145,8 @@ function RecommendedConnectorsConnected({
       target?.focus({ preventScroll: true });
       onRevealSettled?.();
     };
+    // The host can still hide the whole page, as desktop does until the
+    // docked Orchestrator closes. Nothing scrolls then, so wait for a box.
     if (
       target === null ||
       target.getClientRects().length > 0 ||
@@ -145,6 +173,8 @@ function RecommendedConnectorsConnected({
     if (!host || connecting.current) return;
     connecting.current = true;
     setFailed(null);
+    // A desktop-only connector gets no account connection to finish, as in
+    // Needs you; any other Connect's sign-in can finish the setup.
     if (!item.desktopOnly)
       host.connectFinish?.begin({
         serverKey: item.serverKey,
@@ -164,6 +194,9 @@ function RecommendedConnectorsConnected({
     }
   };
 
+  // Log in and Review act on an account the host itself lists. The server can
+  // know one the host's list doesn't have yet; the row offers Connect then,
+  // which opens the connector instead of doing nothing.
   const hostAccounts = host?.accounts === 'unknown' ? null : host?.accounts;
   const hostListsAccount = (connectionId: string): boolean =>
     hostAccounts?.some((account) => account.connectionId === connectionId) ===
@@ -173,9 +206,12 @@ function RecommendedConnectorsConnected({
     const canConnect =
       host !== undefined &&
       host.canConnect?.(item.serverKey, item.desktopOnly) !== false;
+    // The catalog loaded without this connector, or no host can connect it.
     const unavailable =
       host === undefined || (!canConnect && host.connectorsLoaded === true);
     const rowFailure = failed?.serverKey === item.serverKey ? failed : null;
+    // An account the server says needs signing in again: Log in to it rather
+    // than connect another, as Needs you does.
     const expired = item.accounts.find(
       (account) =>
         account.state === 'needsSignIn' &&
@@ -187,6 +223,8 @@ function RecommendedConnectorsConnected({
       host.canSignIn?.(expired.connectionId) !== false
         ? expired
         : null;
+    // Every account of it is turned off: Review opens one rather than
+    // connecting another, as in Needs you.
     const turnedOff = item.accounts.every(
       (account) => account.state === 'disabled',
     )
@@ -212,6 +250,7 @@ function RecommendedConnectorsConnected({
             }
           : unavailable
             ? {
+                // Nothing to run: the control is off, with why on hover.
                 label: 'Unavailable',
                 accessibleName: `${item.name} is unavailable`,
                 tone: 'unavailable',
@@ -277,6 +316,7 @@ function RecommendedConnectorsConnected({
       data-testid="recommended-connectors"
       aria-labelledby={`${BAND_ID}-heading`}
       hidden={hidden}
+      // The margin keeps the heading clear of desktop's pinned title bar.
       className="scroll-mt-12 outline-none"
     >
       <RecommendedConnectorsBand

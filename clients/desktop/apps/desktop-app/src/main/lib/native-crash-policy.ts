@@ -42,6 +42,7 @@ export const nativeCrashAnnotation: MainCrashAnnotation =
     }
   });
 
+/** Install after the shared consent store has loaded saved preferences. */
 export function observeNativeCrashPolicy(): void {
   getUsageDataPolicy().subscribe(nativeCrashAnnotation.refresh, {
     includeErrorReportsPreference: true,

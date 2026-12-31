@@ -72,6 +72,8 @@ import { peekOpenCodeRuntimeAvailability } from '../opencode/runtime-availabilit
 const owner = { kind: 'personal' } as const;
 type Model = AppAdvisorDiscovery['models'][number];
 
+// Only host observations. No default, Agent route, preference value or
+// sign-in verdict is selected here. The daemon owns those decisions.
 async function billingFacts(): Promise<AppAdvisorDiscovery['billing']> {
   const native = async (
     harness: 'claude' | 'codex',
@@ -209,7 +211,9 @@ export async function readAdvisorDiscovery(): Promise<AppAdvisorDiscovery> {
                 ]
               : [];
           })
-        : (await listAgentModels()).map(({ id, updatedAt }) => ({
+        : // Re-authorize in the new context. Neither the old registry's
+          // membership nor its compatibility scan is valid across accounts.
+          (await listAgentModels()).map(({ id, updatedAt }) => ({
             id,
             updatedAt,
           })),

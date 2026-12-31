@@ -1,4 +1,7 @@
 'use strict';
+// Test-only sidecar. The sole production target is the literal sibling ./index.js.
+// Importing this file from the test harness is inactive; Electron executes its
+// staged copy as the entry. No product environment variable or initialization hook.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -67,6 +70,7 @@ function buildExpectedArgv({
       executable,
       '--inspect=0',
       '--remote-debugging-port=0',
+      // Already normalized by platformElectronArgs in the launch harness.
       ...electronArgs,
       productMainEntryPath,
     ],
@@ -121,6 +125,7 @@ function stageBootstrap(
     path.dirname(productMainEntryPath),
     BASENAME,
   );
+  // wx is the ownership boundary. A collision is never adopted or overwritten.
   const fd = fs.openSync(launchEntryPath, 'wx', 0o600);
   try {
     fs.writeFileSync(fd, bytes);
@@ -340,6 +345,8 @@ function installAdapter(
     [BrowserWindow.prototype, 'moveTop'],
     [app, 'focus'],
   ];
+  // Native Electron methods may be inherited (BrowserWindow -> BaseWindow,
+  // app -> App). Shadow only the selected target; never alter unrelated classes.
   const plans = targets.map(([target, method]) => {
     let owner = target;
     while (owner && !Object.hasOwn(owner, method))
@@ -421,6 +428,10 @@ function installAdapter(
       window.on(event, listener);
       record.listeners.push({ event, listener });
     }
+    // EventEmitter reports removals synchronously, before close can destroy the
+    // window. Two sentinels observe each other's removal too: removing the meta
+    // observers first cannot silently disable this lifetime-integrity latch.
+    // Native cleanup after destruction is expected and does not indicate a gap.
     const onObserverRemoved = (event, listener) => {
       if (
         !window.isDestroyed() &&
@@ -516,6 +527,10 @@ function installAdapter(
     );
   };
 }
+// Electron emits process exit inside an earlier app quit listener. Observe both
+// complete dispatches without changing their listeners; terminalize only after
+// the enclosing quit returns, including all listeners after the exit bridge.
+// Missing, standalone or repeated dispatches never yield clean evidence.
 function installTerminalLifecycle({ runtime, app, identity, snapshot }) {
   const stat = regular(identity.terminalPath);
   assert(
@@ -544,6 +559,7 @@ function installTerminalLifecycle({ runtime, app, identity, snapshot }) {
     closed = false;
   const append = (record) => {
     assert(!closed, 'Terminal journal unexpectedly closed');
+    // At most one start, one terminal and bounded late-activity diagnostics.
     if (records >= 66) return;
     fs.writeSync(
       fd,
@@ -557,6 +573,8 @@ function installTerminalLifecycle({ runtime, app, identity, snapshot }) {
     ['value', 'writable', 'configurable', 'enumerable'].every(
       (key) => actual[key] === expected[key],
     );
+  // Plan both descriptors before changing either target. Native emit may be
+  // inherited; retain and verify the ancestral original as well as our shadow.
   const plans = [
     [app, 'quit'],
     [runtime, 'exit'],
@@ -675,6 +693,8 @@ function installTerminalLifecycle({ runtime, app, identity, snapshot }) {
       if (terminalWritten)
         append({ phase: 'activity-after-exit-dispatch', kind });
     },
+    // Used only by nonnative fixtures after simulating exit. Native OS shutdown
+    // owns descriptor closure; no early close is exposed to production code.
     closeFixture() {
       if (!closed) {
         fs.closeSync(fd);
@@ -785,6 +805,7 @@ if (require.main === module || electronDefaultAppEntry) {
     path.dirname(identity.productMainEntryPath),
     'Direct-entry application path mismatch',
   );
+  // This literal is a production launch identity, never an overlaid test import.
   require('./index.js');
   productImported = true;
 }

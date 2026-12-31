@@ -1,8 +1,19 @@
 import { getCodeGraphWorktreeLifecycle } from '@canopy/desktop-shared/node/code-graph/lifecycle';
-import { CODE_GRAPH_AVAILABILITY_PROMPT } from '@canopy/execution-engine/lib/canopy-tool-prompt/worktree-session';
 import { isCodeGraphAvailableForWorkspace } from './code-graph-availability';
 import { isCoworkWorkspace } from './workspace-registry';
 
+/**
+ * One-line system-prompt nudge toward the code-graph tools, appended
+ * alongside the injected-tool prompt for worktree chats. Synchronous and
+ * cheap (an `existsSync` check via `CodeGraphWorktreeLifecycle.hasGraph`) so it
+ * can run inline on every worktree chat turn without adding I/O latency.
+ *
+ * Returns `undefined` for cowork workspaces, when the feature or workspace
+ * preference disables code graphs, when the live tool surface is unavailable,
+ * and when no graph has been built yet for this worktree. This check is the
+ * shared gate for prompts and Claude hooks, so a stale graph database or stale
+ * capability snapshot cannot activate graph-first steering.
+ */
 export function buildCodeGraphAvailabilityPrompt(
   projectId: string,
   worktreeId: string,
@@ -23,5 +34,5 @@ export function buildCodeGraphAvailabilityPrompt(
   if (!getCodeGraphWorktreeLifecycle().hasGraph(projectId, worktreeId)) {
     return undefined;
   }
-  return CODE_GRAPH_AVAILABILITY_PROMPT;
+  return 'A code graph exists for this worktree. Use GetCodeGraphContext, then QueryCodeGraph or SearchCodeGraph before broad source exploration, including in subagents.';
 }

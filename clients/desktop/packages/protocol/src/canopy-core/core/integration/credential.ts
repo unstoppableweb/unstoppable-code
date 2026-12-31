@@ -15,10 +15,13 @@ export const IntegrationCredentialKindSchema = z.enum([
 export const CoreIntegrationCredentialSetParamsSchema = z.strictObject({
   credentialKind: IntegrationCredentialKindSchema,
   secret: z.string().min(1).max(16384).meta({ writeOnly: true }),
+  // GitHub requires the generation of the exact ciphertext the host just wrote.
   expectedLegacyGeneration: z
     .string()
     .regex(/^[a-f0-9]{64}$/)
     .optional(),
+  // Create-if-absent (CAN-10232): a current stored copy is left unchanged.
+  // Hosts that cannot honor it refuse; a daemon predating it rejects the field.
   ifAbsent: z.boolean().optional(),
 });
 export const CoreIntegrationCredentialClearParamsSchema = z.strictObject({

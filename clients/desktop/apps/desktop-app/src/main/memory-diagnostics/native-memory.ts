@@ -1,14 +1,25 @@
 import { readFile, rm } from 'node:fs/promises';
 import { contentTracing, type ProcessMetric } from 'electron';
 
+/**
+ * One Chromium memory-infra dump, taken through `contentTracing`, summarized
+ * per process. It attributes the native memory a heap snapshot cannot see:
+ * malloc, PartitionAlloc partitions, Blink GC, V8, cc tiles, GPU and Skia.
+ */
 export interface NativeMemoryAllocator {
   readonly sizeBytes: number;
+  /**
+   * Size with shared ownership counted once. Perfetto traces (Electron 45+)
+   * carry no effective sizes, so this is `null` for new reports.
+   */
   readonly effectiveSizeBytes: number | null;
 }
 
 export interface NativeMemoryProcess {
   readonly pid: number;
+  /** The OS private footprint: `phys_footprint` on macOS. */
   readonly privateFootprintBytes: number | null;
+  /** Keyed by allocator path, such as `partition_alloc/partitions/buffer`. */
   readonly allocators: Readonly<Record<string, NativeMemoryAllocator>>;
 }
 
@@ -17,20 +28,28 @@ export interface NativeMemorySummary {
   readonly unavailableReason: string | null;
   readonly durationMs: number;
   readonly processes: readonly NativeMemoryProcess[];
+  /** App processes with no dump in the trace, for example a slow one. */
   readonly missingProcessIds: readonly number[];
 }
 
 const MEMORY_INFRA_CATEGORY = 'disabled-by-default-memory-infra';
+// The scheduler dumps once when tracing starts; the long period keeps it to one.
 const DUMP_PERIOD_MS = 10 * 60 * 1000;
+// Electron exposes no dump-complete signal. Keep the common case short.
 export const NATIVE_DUMP_WAIT_MS = 3000;
+// Chromium waits up to 15 seconds for a slow process before publishing dumps.
 const NATIVE_DUMP_RETRY_WAIT_MS = 17_000;
 const MAX_ALLOCATOR_DEPTH = 3;
+// Code-defined names such as `v8` and `blink_gc` only. Ids, hashes and
+// addresses (`tile_manager_0`, `isolate_0x…`, `ResourceProvider_0x…`,
+// `allocated_objects/__…`) are dropped.
 const ALLOCATOR_SEGMENT = /^[a-z][a-z0-9_]*$/;
 const NUMBERED_SEGMENT = /_\d/;
 
 function isKeptAllocatorName(name: string): boolean {
   const segments = name.split('/');
   return (
+    // `global/…` is shared memory listed once for all processes.
     segments[0] !== 'global' &&
     segments.length <= MAX_ALLOCATOR_DEPTH &&
     segments.every(
@@ -40,6 +59,8 @@ function isKeptAllocatorName(name: string): boolean {
   );
 }
 
+// Perfetto field numbers, from protos/perfetto/trace/trace.proto,
+// trace_packet.proto, memory_graph.proto and ps/process_stats.proto.
 const TRACE_PACKET = 1;
 const PACKET_PROCESS_STATS = 9;
 const PACKET_MEMORY_TRACKER_SNAPSHOT = 73;
@@ -62,6 +83,7 @@ const WIRE_FIXED64 = 1;
 const WIRE_LENGTH_DELIMITED = 2;
 const WIRE_FIXED32 = 5;
 
+/** One protobuf field: a varint or length-delimited bytes. */
 interface ProtoField {
   readonly field: number;
   readonly value: bigint | Uint8Array;
@@ -147,6 +169,14 @@ function isWithin(name: string, ancestor: string): boolean {
   return name === ancestor || name.startsWith(`${ancestor}/`);
 }
 
+/**
+ * Sizes one process's allocators. Perfetto lists only the nodes that dump
+ * providers created, without memory-infra's computed sizes, so a parent such
+ * as `v8` is implicit. As memory-infra does, a node with its own size keeps
+ * it, and an implicit node sums its children, skipping a child that owns
+ * another node under the same parent (`allocated_objects` owning
+ * `partitions`), so nothing is counted twice. Weak nodes are dropped.
+ */
 function summarizeProcessSnapshot(
   processFields: readonly ProtoField[],
 ): Record<string, NativeMemoryAllocator> {
@@ -171,7 +201,8 @@ function summarizeProcessSnapshot(
       ownSize.delete(name);
       continue;
     }
-    for (let child = name; child.includes('/');) {
+    // Register every implicit ancestor, as memory-infra's graph does.
+    for (let child = name; child.includes('/'); ) {
       const parent = child.slice(0, child.lastIndexOf('/'));
       const siblings = children.get(parent);
       if (siblings?.includes(child)) break;
@@ -224,6 +255,11 @@ function summarizeProcessSnapshot(
   return allocators;
 }
 
+/**
+ * Reads a Perfetto trace's memory-infra packets: each process's allocator
+ * dumps (`memory_tracker_snapshot`) and private footprint (`process_stats`).
+ * Only each process's first dump and first footprint are kept.
+ */
 export function summarizeMemoryInfraTrace(
   trace: Uint8Array,
 ): NativeMemoryProcess[] {
@@ -272,8 +308,20 @@ export function summarizeMemoryInfraTrace(
   }));
 }
 
+/**
+ * The raw trace is still on disk, so a report holding it must not be kept:
+ * its metadata holds the command line and hardware identifiers.
+ */
 export class NativeMemoryTraceCleanupError extends Error {}
 
+/**
+ * Records one detailed memory-infra dump of every app process into
+ * `tracePath`, summarizes it, and deletes the trace: its metadata holds the
+ * command line and hardware identifiers, which the summary does not need.
+ * Throws when tracing cannot start (another trace is recording) or the trace
+ * cannot be read, and throws `NativeMemoryTraceCleanupError` when the trace
+ * cannot be deleted.
+ */
 export async function captureNativeMemory(
   tracePath: string,
   appMetrics: readonly ProcessMetric[],
@@ -301,6 +349,7 @@ export async function captureNativeMemory(
       try {
         await rm(tracePath, { force: true, maxRetries: 3 });
       } catch {
+        // Thrown from finally on purpose: it replaces any capture result.
         // eslint-disable-next-line no-unsafe-finally
         throw new NativeMemoryTraceCleanupError(
           'The native memory trace could not be deleted.',

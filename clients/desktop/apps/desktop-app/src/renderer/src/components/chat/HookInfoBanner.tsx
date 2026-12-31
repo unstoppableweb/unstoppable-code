@@ -14,6 +14,11 @@ const HOOKS_SECTION = {
   title: 'Hooks',
 } as const satisfies { id: ActivitySectionId; title: string };
 
+/**
+ * The "Chat initiated by … hook" banner at the top of a hook-started chat.
+ * The hook name opens a Hooks tab beside the chat when the chat's worktree
+ * can show that section; otherwise it is plain text.
+ */
 export const HookInfoBanner = memo(function HookInfoBanner({
   triggerName,
   timestamp,
@@ -26,6 +31,7 @@ export const HookInfoBanner = memo(function HookInfoBanner({
   const target = useContext(ChatMarkdownFileTargetContext);
   const access = useWorkspaceAccess();
   const hookName = getHookTriggerDisplayName(triggerName);
+  // Another computer's hooks are that computer's: plain text there (CAN-8572).
   const worktreeKey =
     target === null || isPairedComputerId(target.projectId)
       ? null

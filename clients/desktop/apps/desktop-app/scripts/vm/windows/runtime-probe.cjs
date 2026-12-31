@@ -1,3 +1,4 @@
+// Runs in the matching Electron runtime, with the packaged native module.
 const { app, BrowserWindow } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -7,7 +8,9 @@ let terminal;
 const timeout = setTimeout(() => {
   try {
     terminal?.kill();
-  } catch {}
+  } catch {
+    /* The owned PTY may already have exited. */
+  }
   fs.writeFileSync(
     path.join(output, 'runtime.json'),
     JSON.stringify({ status: 'failed', detail: 'Runtime probe timed out' }),
@@ -80,7 +83,9 @@ app
   .catch((error) => {
     try {
       terminal?.kill();
-    } catch {}
+    } catch {
+      /* The owned PTY may already have exited. */
+    }
     fs.writeFileSync(
       path.join(output, 'runtime.json'),
       JSON.stringify({ status: 'failed', detail: error.message }, null, 2),

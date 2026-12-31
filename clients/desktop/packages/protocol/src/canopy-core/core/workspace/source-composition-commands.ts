@@ -20,22 +20,43 @@ import {
   CoreWorkspaceSourceStartPageSchema,
 } from './guarded-commands';
 
+/*
+ * The keyed source, composition and rename lifecycles (CAN-5552,
+ * W7b-4): #15 `core.workspace.sourceRepo.initialize`, #16 `.type.convert`,
+ * #17 `.sourceChanges.apply`, #18–20 `core.workspace.composition.combine`,
+ * `.split` and `.promote`, and #27 `core.worktree.branch.rename`. The
+ * composition schemas conform to their catalog pages; the other four are new
+ * pages traced from the desktop's
+ * typed in-process requests (A5). CAN-5710 adds, without changing the option
+ * form, the combine's worktree form and `core.workspace.composition.retry`,
+ * which the cloud's Add repository needs. Host paths, host-derived fields and the
+ * caller's source never cross the wire. Only the desktop dispatcher serves
+ * them, so, like the other W5 registries, they stay out of
+ * CORE_INSTRUCTION_DEFINITIONS, whose daemon dispatcher requires a handler for
+ * every definition. They run host-local lifecycles, so the web core serves
+ * none of them but the combine's worktree form and the retry (CAN-5710).
+ */
+
+/** The workspace, worktree and repository id charset (`validateId`). */
 const slug = z
   .string()
   .min(1)
   .max(512)
   .regex(/^[a-z0-9][a-z0-9-]*$/);
+/** The catalog pages' opaque ids carry bounds only. */
 const opaqueId = z.string().min(1).max(512);
 const revision = z.number().int().nonnegative();
 const keyedMeta = CanopyRequestMetadataSchema.extend({
   idempotencyKey: z.string().min(1).max(512),
 });
 const warning = z.string().max(2048);
+/** A closed, additive success result: clients ignore unknown fields. */
 const openResult = <Shape extends z.ZodRawShape>(
   shape: Shape,
 ): z.ZodObject<Shape, z.core.$catchall<typeof CanopyJsonValueSchema>> =>
   z.object(shape).catchall(CanopyJsonValueSchema);
 
+// Every keyed operation's retry codes (the scripts page's vocabulary).
 const WORKSPACE_KEYED = [
   'core.workspace.idempotencyKeyReused',
   'core.workspace.requestInProgress',
@@ -43,6 +64,7 @@ const WORKSPACE_KEYED = [
   'core.workspace.outcomeExpired',
 ] as const;
 
+/** #15–17's refusal codes. */
 const workspaceLifecycleError = CanopyErrorPayloadSchema.extend({
   code: z
     .enum([
@@ -56,6 +78,10 @@ const workspaceLifecycleError = CanopyErrorPayloadSchema.extend({
   retry: CanopyKeyedRetryDirectiveSchema,
 });
 
+// --- core.workspace.sourceRepo.initialize (#15) -----------------------------
+
+// A5: the repository folder, the caller's source and the project name are
+// host-derived; `sourceRepoPath` is a host path, so the result omits it.
 export const CoreWorkspaceSourceRepoInitializeParamsSchema = z.strictObject({
   workspaceId: slug,
   expectedRevision: revision.optional(),
@@ -76,6 +102,7 @@ export const CORE_WORKSPACE_SOURCE_WARNING_CODES = [
 
 export const CoreWorkspaceSourceRepoInitializeResultSchema = openResult({
   workspaceId: slug,
+  /** The committed `canopy.json`, as the desktop wrote it. */
   manifest: z.record(z.string(), CanopyJsonValueSchema),
   warnings: z.array(
     z.strictObject({
@@ -93,12 +120,15 @@ export type CoreWorkspaceSourceRepoInitializeResult = z.output<
 export const CoreWorkspaceSourceRepoInitializeErrorSchema =
   workspaceLifecycleError;
 
+// --- core.workspace.type.convert (#16) --------------------------------------
+
 const repositoryWorkspaceKind = z.enum(['single_repo', 'multi_repo']);
 
 export const CoreWorkspaceTypeConvertParamsSchema = z.strictObject({
   workspaceId: slug,
   expectedRevision: revision.optional(),
   targetKind: repositoryWorkspaceKind,
+  /** How a single-repo project's instructions take the multi-repo guidance. */
   claudeMdMode: z.enum(['replace', 'update', 'unchanged']).optional(),
   _meta: keyedMeta,
 });
@@ -116,6 +146,8 @@ export type CoreWorkspaceTypeConvertResult = z.output<
 
 export const CoreWorkspaceTypeConvertErrorSchema = workspaceLifecycleError;
 
+// --- core.workspace.sourceChanges.apply (#17) -------------------------------
+
 const scriptMap = boundedRecord(
   z.record(
     z.string().min(1).max(512).meta({ type: undefined }),
@@ -123,11 +155,14 @@ const scriptMap = boundedRecord(
   ),
   CORE_WORKSPACE_SCRIPT_MAP_MAX_ENTRIES,
 );
+/** The most keys one portable plugin ref may hold (CAN-9223). */
 export const CORE_WORKSPACE_PLUGIN_REF_MAX_ENTRIES = 256;
 const hookMap =
   CoreWorkspaceHooksUpdateParamsSchema.shape.change.options[0].shape.hooks.unwrap();
 const startPage = CoreWorkspaceSourceStartPageSchema;
 
+// CAN-9912: only a proven peer may supply the staged checkout and local
+// repository selections in host metadata. Paths follow repoAdds order.
 export const WorkspaceSourceChangeSelectionSchema = z.strictObject({
   variant: z.enum(['workspace', 'project']),
   createdWorktreeId: slug.optional(),
@@ -136,9 +171,15 @@ export const WorkspaceSourceChangeSelectionSchema = z.strictObject({
     .max(CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS),
 });
 
+// A5: the host derives the variant (a multi-repo root or a single-repo
+// checkout) from the workspace, so the wire has no kind. `clientRequestId`
+// only tags the renderer's applied event, and a repository add's `repoPath`
+// is a host path: neither crosses the wire.
 export const CoreWorkspaceSourceChangesApplyParamsSchema = z.strictObject({
   workspaceId: slug,
+  /** `workspace:{workspaceId}`, when supplied. */
   expectedRevision: revision.optional(),
+  /** `worktrees:{workspaceId}`, when supplied. */
   expectedWorktreesRevision: revision.optional(),
   target: z.discriminatedUnion('mode', [
     z.strictObject({ mode: z.literal('existing'), worktreeId: slug }),
@@ -149,6 +190,7 @@ export const CoreWorkspaceSourceChangesApplyParamsSchema = z.strictObject({
   ]),
   scripts: scriptMap.optional(),
   hooks: hookMap.optional(),
+  /** Portable plugin refs, as `canopy.json` stores them. */
   plugins: z
     .array(
       boundedRecord(
@@ -159,6 +201,7 @@ export const CoreWorkspaceSourceChangesApplyParamsSchema = z.strictObject({
     .max(500)
     .optional(),
   startPage: startPage.optional(),
+  /** Multi-repo only: the root instructions file. */
   claudeMd: z.string().max(1_000_000).optional(),
   repoScriptChanges: z
     .array(z.strictObject({ repoId: slug, scripts: scriptMap }))
@@ -190,11 +233,13 @@ export type CoreWorkspaceSourceChangesApplyParams = z.output<
   typeof CoreWorkspaceSourceChangesApplyParamsSchema
 >;
 
+/** Foreground acceptance; the reference checkout's host path is omitted. */
 export const CoreWorkspaceSourceChangesApplyResultSchema = openResult({
   workspaceId: slug,
   worktreeId: slug,
   branchName: z.string().min(1).max(512),
   createdWorktree: z.boolean(),
+  /** Multi-repo only: whether this change rebound local repositories. */
   localRepoBindingsUpdated: z.boolean().optional(),
 });
 export type CoreWorkspaceSourceChangesApplyResult = z.output<
@@ -203,6 +248,8 @@ export type CoreWorkspaceSourceChangesApplyResult = z.output<
 
 export const CoreWorkspaceSourceChangesApplyErrorSchema =
   workspaceLifecycleError;
+
+// --- core.workspace.composition.* (#18–20, their catalog pages) -------------
 
 const resourceKind = z.enum([
   'workspace',
@@ -239,6 +286,7 @@ const operationState = z.strictObject({
   ]),
 });
 
+/** The catalog page's form: a revision-bound composition option. */
 export const CoreWorkspaceCompositionCombineOptionParamsSchema = z.strictObject(
   {
     optionId: opaqueId,
@@ -248,11 +296,20 @@ export const CoreWorkspaceCompositionCombineOptionParamsSchema = z.strictObject(
   },
 );
 
+/** The most projects one worktree combine adds (the cloud's selection bound). */
 export const CORE_WORKSPACE_COMPOSITION_COMBINE_MAX_ADDED = 8;
 
+/**
+ * The worktree form (CAN-5710): add the repositories of up to eight other
+ * projects to one worktree, which moves with its chats into a project that
+ * holds them all. `expectedRevision` is the worktree's revision. The work is
+ * durable: the result names an operation that `core.operation.get` follows
+ * and `core.operation.cancel` or `.composition.retry` act on.
+ */
 export const CoreWorkspaceCompositionCombineWorktreeParamsSchema =
   z.strictObject({
     worktreeId: opaqueId,
+    /** Distinct, in the order their repositories are added. */
     addWorkspaceIds: z
       .array(opaqueId)
       .min(1)
@@ -281,6 +338,11 @@ export type CoreWorkspaceCompositionCombineResult = z.output<
   typeof CoreWorkspaceCompositionCombineResultSchema
 >;
 
+/**
+ * Retries a saved combine whose work failed and waits for the user (CAN-5710),
+ * then answers the operation as the combine does. Any other state is only
+ * read; a decided combine is never redone.
+ */
 export const CoreWorkspaceCompositionRetryParamsSchema = z.strictObject({
   operationId: opaqueId,
   _meta: keyedMeta,
@@ -321,6 +383,7 @@ export type CoreWorkspaceCompositionPromoteParams = z.output<
   typeof CoreWorkspaceCompositionPromoteParamsSchema
 >;
 
+// D-2: a host omits a revision it cannot report for the decided state.
 export const CoreWorkspaceCompositionPromoteResultSchema = z.strictObject({
   workspaceId: opaqueId,
   revision: revision.optional(),
@@ -343,13 +406,19 @@ export const CoreWorkspaceCompositionErrorSchema =
     retry: CanopyKeyedRetryDirectiveSchema,
   });
 
+// --- core.worktree.branch.rename (#27) --------------------------------------
+
+/** The source-backed root of a multi-repo worktree (`WORKSPACE_ROOT_REPO_ID`). */
 const WORKSPACE_ROOT_REPO_ID = '__workspace_root__';
 
 export const CoreWorktreeBranchRenameParamsSchema = z.strictObject({
   workspaceId: slug,
   worktreeId: slug,
+  /** A member repository, or the root; absent for a single-repo worktree. */
   repoId: z.union([slug, z.literal(WORKSPACE_ROOT_REPO_ID)]).optional(),
+  /** The new name; Git's own rules decide whether it is valid. */
   branchName: z.string().min(1).max(512),
+  /** `worktree:{workspaceId}/{worktreeId}`, when supplied. */
   expectedRevision: revision.optional(),
   _meta: keyedMeta,
 });
@@ -383,12 +452,18 @@ export const CoreWorktreeBranchRenameErrorSchema =
     retry: CanopyKeyedRetryDirectiveSchema,
   });
 
+// --- core.worktree.repair (CAN-10303) ---------------------------------------
+
 export const CoreWorktreeRepairParamsSchema = z.strictObject({
   workspaceId: slug,
   worktreeId: slug,
+  /** The branch the repaired checkouts take. */
   branchName: z.string().min(1).max(512),
+  /** The existing local or origin branch repair follows, when it follows one. */
   existingBranch: z.string().min(1).max(512).optional(),
+  /** Restore the root's instruction files from the source repository. */
   restoreClaudeMd: z.boolean().optional(),
+  /** A member's base branch by repository id, for a member made anew. */
   trackedRepoBaseBranches: boundedRecord(
     z.record(slug, z.string().min(1).max(512)),
     CORE_WORKTREE_TRACKED_REPO_BRANCHES_MAX,
@@ -403,7 +478,9 @@ export const CoreWorktreeRepairResultSchema = openResult({
   workspaceId: slug,
   worktreeId: slug,
   branchName: z.string().min(1).max(512),
+  /** Set when the repair completed a retained creation: that row's incarnation. */
   createdAt: z.string().min(1).optional(),
+  /** Set with `createdAt`: the completed row's branch, which its ready event names. */
   completedBranchName: z.string().min(1).max(512).optional(),
 });
 export type CoreWorktreeRepairResult = z.output<
@@ -417,7 +494,6 @@ export const CoreWorktreeRepairErrorSchema = CanopyErrorPayloadSchema.extend({
       'core.worktree.notFound',
       'core.worktree.configurationUnavailable',
       'core.worktree.invalidState',
-      'core.worktree.originUnchecked',
       'core.worktree.idempotencyKeyReused',
       'core.worktree.requestInProgress',
       'core.worktree.recoveryRequired',
@@ -502,6 +578,11 @@ export const CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS =
     }),
   });
 
+/**
+ * `core.worktree.repair` (CAN-10303): the daemon's W5 host serves it to the
+ * launching desktop's proven peer only. Its own registry, because the desktop
+ * dispatcher's in-process lifecycle projection does not register it.
+ */
 export const CORE_WORKTREE_REPAIR_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.worktree.repair': defineCanopyInstruction({

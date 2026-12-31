@@ -1,12 +1,9 @@
-import { beginQueuedHookEdit } from '../queued-hook-edits';
-import { holdChatSend } from '../chat-sends-in-flight';
 import { createChatCommandEnvelope } from '../revisioned-commands';
 import {
   isPairedCallTimeout,
   showUnconfirmedPairedChange,
 } from '../paired-call-timeout';
 import { reportRendererConsoleError } from '@/lib/renderer-error-logging';
-import { trackProductEvent } from '@canopy/ui-app/product-events';
 import { pendingEagerChatCreation } from '../hydration';
 import { newChatPluginDefaultsStamp } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { splitWorktreeKey, worktreeKey } from '../utils';
@@ -25,8 +22,6 @@ import { activeChatSelection } from '../active-chat-selection';
 import {
   type ChatMessage,
   type ChatTab,
-  type QueuedChatDispatchOptions,
-  type QueuedChatMessage,
   type SendingLease,
   type SendMessageDispatchOptions,
   type WorktreeChatState,
@@ -43,23 +38,7 @@ import {
   cloudStopPromptId,
   presentedCloudStop,
 } from '../cloud-stop';
-import {
-  appendTerminalPromptToTab,
-  dropSentTerminalPrompt,
-  isTerminalPromptSettled,
-  noteTerminalPromptHandedOver,
-  noticeUnsentTerminalPrompts,
-  queueKeptTerminalPrompt,
-  retryKeptTerminalPrompt,
-  terminalClearStep,
-  terminalPromptRefusal,
-} from '../kept-terminal-prompts';
 import { chatStoreApi } from '../store-ref';
-import { withCommandFailedNotice } from '../chat-state-notices';
-import {
-  useWorkspaceContextStore,
-  resolveSendIdentity,
-} from '../../workspaceContextStore';
 import type {
   ChatActivePlanContext,
   ChatResumeStoppedTurnResult,
@@ -82,7 +61,6 @@ import {
   createEmptyTab,
   getDefaultPlugins,
   isClaudeTerminalBackedChatTab,
-  isEditableChatTab,
   resolveTabProviderType,
   firstMessageTitlePatch,
   toQueuedDispatchOptions,
@@ -103,7 +81,6 @@ import {
   getPersistedClaudeChatInterfaceMode,
 } from '@/lib/claude-tui-chats';
 import {
-  ClaudeTerminalLaunchError,
   DEFAULT_APP_ADVISOR_MODEL,
   getExecutionHarnessForModel,
   getProviderForModel,
@@ -125,12 +102,8 @@ import {
   unacceptedTurnTimerId,
   unsentPromptErrorId,
 } from '@canopy/agent-transcript/lib/turn-boundary';
-import { resolveClaudeForkResume } from '@canopy/agent-transcript/lib/claude-fork-resume';
+import { resolveClaudeForkResumePoint } from '@canopy/desktop-shared/lib/claude-fork-resume-point';
 import { getLockedHarness } from '@/lib/chatProviderLock';
-import {
-  keepSendsBeingStopped,
-  sendWithStoppedCopy,
-} from '@/lib/stoppedSendCopies';
 import {
   requestTabDiscovery,
   resolveDiscoveryProviderType,
@@ -140,14 +113,9 @@ import {
   buildAttachmentPromptContexts,
   uniqueAttachmentPaths,
 } from '../attachments';
-import {
-  chatFailurePlace,
-  raiseActionFailureOnScreen,
-} from '../../actionFailureStore';
 import { useGitHubStore } from '../../githubStore';
 import { useProjectsStore } from '../../projectsStore';
-import { readRemoteControlContext } from '../../remoteControlStore';
-import { composerRunFor, newComposerMessageId, nextMsgId } from '../ids';
+import { nextMsgId } from '../ids';
 import {
   buildClaudeTerminalPromptText,
   canSendToClaudeTerminalState,
@@ -165,12 +133,8 @@ import {
   shouldEmitNewChatStartedWatcher,
   shouldStartFreshNativeAppAdvisorSessionAfterTerminal,
 } from '../tab-lifecycle';
-import { copilotServiceRefusal } from '@canopy/desktop-shared/lib/copilot-vault-refusals';
-import { extractIpcErrorMessage, extractIpcErrorName } from '@/lib/errors';
-import {
-  appendConsumedClaudeTerminalInitialPrompt,
-  endClaudeTerminalSend,
-} from '../terminal-runtime';
+import { extractIpcErrorMessage } from '@/lib/errors';
+import { appendConsumedClaudeTerminalInitialPrompt } from '../terminal-runtime';
 import {
   clearPendingPlanExitForChat,
   clearPendingSystemInstructionsFromTab,
@@ -181,13 +145,7 @@ import { brandText } from '@/lib/brand';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { closeOpenToolUseBlocks, completeTurnTimer } from '../event-transforms';
 import { isCodexMissingRolloutResumeError } from '../turn-events';
-import {
-  spendFreshSessionChoice,
-  startsFreshSession,
-  takeFreshSessionChoice,
-} from '../fresh-session-choice';
 import { getRecoverableLastUserMessage } from '../messages';
-import { staleSessionTabPatch } from '../stale-session-detection';
 import { toPersistedTab } from '../persisted-tabs';
 import { isRetiredPlanChatScope } from '../plan-explore-registry';
 import { RETIRED_PLAN_CHAT_MESSAGE } from '@canopy/desktop-shared/lib/retired-chat-scopes';
@@ -227,11 +185,9 @@ import {
 import {
   type ChatBackendCancelResult,
   chatBackendFor,
-  localChatBackend,
   ignoreUnavailable,
   isCapabilityUnavailable,
 } from '../backend';
-import { trackChatCommand } from '../in-flight-chat-commands';
 import { selectionSaveSettled } from '../web-core/selection-saves';
 import { taskCreationSettled } from '../web-core/task-creations';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
@@ -244,7 +200,6 @@ import {
 import { pairedSessionOverForProject } from '../paired-computer/connection-store';
 import { mintFenceTokenFor } from '../paired-computer/dispatch-fence';
 import { isWebCoreScope } from '@/lib/chat-authority';
-import { pressBilling, shownBillingSource } from '@/lib/pressedBilling';
 import { CoreCoworkRequestError } from '@canopy/app-state/core-cowork';
 import { steerIntentForLiveTurn } from '@canopy/app-state';
 import {
@@ -255,7 +210,6 @@ import {
 } from '../web-core/send-refusal';
 import {
   bindWebCoreSend,
-  bindWebCoreSendAccount,
   pressedWebCorePrincipal,
 } from '../web-core/send-binding';
 import {
@@ -266,36 +220,13 @@ import {
   releaseUnclaimedCloudSend,
 } from '../web-core/send-order';
 import { useWebCoreStartingTurnStore } from '../web-core/starting-turns';
-import {
-  accountOf,
-  followsLocalSend,
-  handOverToTerminal,
-  holdLeavingSend,
-  isLostReply,
-  noteLostReply,
-  releaseLeavingSend,
-  rememberRefusal,
-  settleSentDraft,
-} from '../local-refusal';
-import { keepLostReplyText, returnRefusedText } from '@/lib/chatDraftInbox';
-import { revokeLocalSendNotice } from '../../toastStore';
-import {
-  localSendOwner,
-  ownsLocalSend,
-  watchLocalSendOwner,
-} from '../local-send-owner';
-import {
-  LOCAL_DELIVERY_UNKNOWN,
-  TURN_NOT_STARTED,
-  isPersonalSend,
-  isSameChat,
-  clearAcceptedQueuedComposerAttachments,
-  retainUnconfirmedSend,
-  retireRemovedPendingTurn,
-  withdrawQueuedSends,
-} from '../optimistic-presentation';
 import { liveReplyKey } from '../web-core/live-replies';
 
+/**
+ * Whether a cloud send failed because the web core refused it outright, or
+ * the window refused it before asking: either way nothing was posted. A
+ * send whose outcome is unknown is neither.
+ */
 function isWebCoreSendRefusal(error: unknown): boolean {
   return (
     error instanceof WebCoreSendRefusedError ||
@@ -307,6 +238,11 @@ function isWebCoreSendRefusal(error: unknown): boolean {
 const ACCEPTED_AGENT_SENDER_UNREACHABLE_MESSAGE =
   'The agent that sent this message can no longer reach this chat.';
 
+// Stop can arrive while the renderer is preparing a send, before main has a
+// provider turn to cancel. Keep that intent with the individual preparation;
+// a later send or canonical terminal may clear the tab's presentation flags.
+// `dispatched` marks a send the host has taken: a cloud chat's backend owns
+// its Stop from then on (CAN-6592).
 interface NativeSendPreparation {
   cancelled: boolean;
   dispatched: boolean;
@@ -320,6 +256,11 @@ function nativeSendKey(target: {
   return JSON.stringify([target.projectId, target.worktreeId, target.chatId]);
 }
 
+/**
+ * Mark a sending lease expired at its deadline when canonical runtime never
+ * acknowledged it, so the composer stops showing it as starting and local
+ * queue rows offer Retry for the uncertain delivery (CAN-5031).
+ */
 export function scheduleSendingLeaseExpiry(
   key: string,
   chatId: string,
@@ -344,6 +285,7 @@ export function scheduleSendingLeaseExpiry(
   );
 }
 
+/** Drop a lease once its command reply settles it (accepted or refused). */
 function releaseSendingLease(
   key: string,
   chatId: string,
@@ -388,6 +330,8 @@ function qualifyingArtifactCarry(
   destination: { projectId: string; worktreeId: string; chatId: string },
 ): readonly AgentArtifactCarryReceiptV1[] {
   const { chatInitiatedPipelineRuns } = projectAgentArtifacts(tab.messages);
+  // Same rule as the pinned section: runs this chat launched stay with their
+  // launching turn and are never carried into the new one (CAN-4690).
   return selectPersistableCarryReceipts(
     selectWatchedCarryReceipts(
       chatInitiatedPipelineRuns,
@@ -399,6 +343,21 @@ function qualifyingArtifactCarry(
   );
 }
 
+/**
+ * The transcript's own account of a send the host refused on a broken auth
+ * dependency (CAN-1814 PR 7).
+ *
+ * The blockers ride on the block as `authFailures`, which is the field
+ * `ChatBlockRenderer` already routes to `AuthRecoveryCard` — the same card the
+ * mid-turn failure path renders, with the same per-row reconnect actions.
+ * `text` stays populated as the plain-language fallback for any reader that
+ * does not understand the structured field (an exported archive, an older
+ * transcript projection).
+ *
+ * ALWAYS the plural `authFailures`, never the singular `authFailure`: a
+ * refusal can name several dependencies at once, the card renders a row per
+ * dependency, and `readAuthDependencyFailures` reads both fields anyway.
+ */
 function authDependencyRefusalMessage(
   refusal: ChatSendAuthRefusal,
   refusedAt: number,
@@ -418,17 +377,28 @@ function authDependencyRefusalMessage(
 }
 
 interface AuthDependencyRefusalOptions {
-  owner?: number;
-  timerId?: string;
+  /**
+   * Whether the refusal also ENDS the tab's turn.
+   *
+   * True on the immediate-dispatch path, where the refused message was the
+   * turn. False on the host-queue path, where the renderer believed a turn was
+   * already streaming: the follow-up never entered the queue, but a live turn
+   * is not this send's to close, so the card is appended without touching
+   * `status` or the running turn timer.
+   */
   failTab: boolean;
+  /** Only meaningful with `failTab`; re-arms the new-chat watcher. */
   startsNewTrackedChat?: boolean;
-  returnedId?: string;
 }
 
-function sendRefusalText({ code, message }: ChatSendRefusal): string {
-  return copilotServiceRefusal(code, message)?.message ?? message;
-}
-
+/**
+ * Show the refusal in the transcript, with the recovery card attached.
+ *
+ * Nothing here is durable. Main refused BEFORE writing the tab, the user
+ * message, or any queue row — that placement is the whole point of a send
+ * preflight — and chat durability is main-owned, so this renderer-local state
+ * is exactly as transient as the refusal it explains.
+ */
 function applyAuthDependencyRefusal(
   set: (updater: (state: ChatState) => Partial<ChatState> | ChatState) => void,
   key: string,
@@ -443,28 +413,13 @@ function applyAuthDependencyRefusal(
     const tabs = wc.tabs.map((tab) => {
       if (tab.id !== chatId) return tab;
       const refusalMessage = authDependencyRefusalMessage(refusal, refusedAt);
-      rememberRefusal(refusalMessage, options.owner);
-      const returned =
-        options.returnedId === undefined
-          ? {}
-          : { sendRefusal: refusal.message };
       if (!options.failTab) {
-        return {
-          ...tab,
-          ...returned,
-          messages: [...tab.messages, refusalMessage],
-        };
+        return { ...tab, messages: [...tab.messages, refusalMessage] };
       }
       const { projectId, worktreeId } = splitWorktreeKey(key);
+      // A refused send ends no background work from an earlier turn.
       const completedMessages = closeOpenToolUseBlocks(
-        completeTurnTimer(
-          options.returnedId === undefined
-            ? tab.messages
-            : tab.messages.filter(
-                ({ id }) => id !== options.returnedId && id !== options.timerId,
-              ),
-          refusedAt,
-        ),
+        completeTurnTimer(tab.messages, refusedAt),
         {
           liveness: selectChildToolLiveness(
             useLiveBackgroundTaskStore.getState(),
@@ -475,11 +430,8 @@ function applyAuthDependencyRefusal(
           codexRootThreadId: tab.sdkSessionId,
         },
       );
-      const timer = completedMessages.find((row) => row.id === options.timerId);
-      if (timer) rememberRefusal(timer, options.owner);
       const refusedTab: ChatTab = {
         ...tab,
-        ...returned,
         status: 'error',
         error: refusal.message,
         messages: [...completedMessages, refusalMessage],
@@ -496,6 +448,12 @@ function applyAuthDependencyRefusal(
   });
 }
 
+/**
+ * Refuse a send to a legacy plan chat before any work: no surface shows the
+ * retired plan-chat scope, so a turn there would run where nobody can see
+ * or stop it. Reports the rejection (and throws for callers that asked for
+ * dispatch failures) and returns true when the send must stop.
+ */
 function refuseRetiredPlanChatSend(
   projectId: string,
   options: SendMessageDispatchOptions | undefined,
@@ -507,9 +465,6 @@ function refuseRetiredPlanChatSend(
   }
   return true;
 }
-
-const turnNotStarted = (error: unknown): boolean =>
-  extractIpcErrorName(error) === 'TurnWorkerUnavailableError';
 
 function isOllamaUnavailableIpcError(error: unknown): boolean {
   const raw =
@@ -526,6 +481,9 @@ function waitForPendingApprovalModeTransitions(
   worktreeId: string,
   chatId: string,
 ): Promise<void> | undefined {
+  // A new worktree's starter can show a provisional (cached) mode while its
+  // fresh default lookup runs (CAN-6957). Every send waits here before it
+  // re-reads the tab's mode, so that value never reaches a turn.
   const provisional = pendingProvisionalApprovalMode(
     { projectId, worktreeId },
     chatId,
@@ -534,10 +492,17 @@ function waitForPendingApprovalModeTransitions(
     return pendingApprovalModeTransitions(projectId, worktreeId, chatId);
   }
   return provisional.then(() =>
+    // A pick can start during the lookup; wait for it too.
     pendingApprovalModeTransitions(projectId, worktreeId, chatId),
   );
 }
 
+/**
+ * Resolve a send's active-plan context into its one-turn `active-plan`
+ * instruction for a terminal-backed chat, whose prompt the renderer composes
+ * (main resolves it for every other send). A failed or empty prepare sends
+ * the message without it: plan context never blocks a turn.
+ */
 async function prepareTerminalActivePlanInstruction(
   scope: { projectId: string; worktreeId: string },
   activePlan: ChatActivePlanContext,
@@ -560,6 +525,13 @@ async function prepareTerminalActivePlanInstruction(
   }
 }
 
+/**
+ * The instructions a terminal-backed prompt carries: the tab's one-shot
+ * instructions plus this send's active-plan instruction, unless the tab
+ * already points the turn at the same plan's file (`plan-file-location:`),
+ * matching main's rule for provider sends. The result is used for this
+ * prompt only; the tab keeps just its own instructions.
+ */
 function terminalPromptSystemInstructions(
   tabInstructions: PendingSystemInstruction[] | undefined,
   activePlan: ChatActivePlanContext | undefined,
@@ -578,6 +550,38 @@ function terminalPromptSystemInstructions(
   return [...(tabInstructions ?? []), activePlanInstruction];
 }
 
+function clearAcceptedQueuedComposerAttachments(
+  tab: ChatTab,
+  submittedAttachments: NonNullable<ChatTab['pendingAttachments']>,
+  submittedRevertAttachmentPath: string | undefined,
+): ChatTab {
+  const submittedAttachmentInstances = new Set(submittedAttachments);
+  const currentAttachments = tab.pendingAttachments ?? [];
+  const remainingAttachments = currentAttachments.filter(
+    (attachment) => !submittedAttachmentInstances.has(attachment),
+  );
+  const attachmentsChanged =
+    remainingAttachments.length !== currentAttachments.length;
+  const revertAttachmentChanged =
+    submittedRevertAttachmentPath !== undefined &&
+    tab.pendingRevertAttachmentPath === submittedRevertAttachmentPath;
+
+  if (!attachmentsChanged && !revertAttachmentChanged) {
+    return tab;
+  }
+
+  const next = { ...tab };
+  if (attachmentsChanged) {
+    next.pendingAttachments =
+      remainingAttachments.length > 0 ? remainingAttachments : undefined;
+  }
+  if (revertAttachmentChanged) {
+    delete next.pendingRevertAttachmentPath;
+  }
+  return next;
+}
+
+/** Applies `updater` to one chat tab; unchanged state when nothing moved. */
 function updateChatTab(
   state: ChatState,
   key: string,
@@ -599,87 +603,10 @@ function updateChatTab(
   };
 }
 
-function returnToKeptHookTab(
-  key: string,
-  tab: ChatTab | undefined,
-  message: Pick<QueuedChatMessage, 'text' | 'fileReferences' | 'inputMode'>,
-  options: SendMessageDispatchOptions | undefined,
-): (() => boolean) | undefined {
-  if (
-    tab?.hookTabSave === undefined ||
-    options?.onPreDispatchRejected ||
-    options?.acceptedInputId ||
-    options?.agentSent ||
-    options?.watcherFired ||
-    (options?.initiationSource ?? 'user') !== 'user'
-  )
-    return undefined;
-  const files = options?.composerAttachmentsReserved
-    ? []
-    : (tab.pendingAttachments ?? []);
-  const attachmentPaths = uniqueAttachmentPaths([
-    ...files.map((file) => file.absolutePath),
-    ...(options?.attachmentPaths ?? []),
-  ]);
-  const attachmentPromptContexts = attachmentPromptContextsForPaths(
-    [
-      ...(buildAttachmentPromptContexts(files) ?? []),
-      ...(options?.attachmentPromptContexts ?? []),
-    ],
-    attachmentPaths,
-  );
-  const dispatchOptions = toQueuedDispatchOptions(options, false);
-  let returned = false;
-  return (): boolean => {
-    if (returned) return true;
-    returned =
-      chatStoreApi()
-        .getState()
-        .worktreeChats[key]?.tabs.some(({ id }) => id === tab.id) === true;
-    if (!returned) return false;
-    chatStoreApi().setState((state) =>
-      updateChatTab(state, key, tab.id, (entry) => ({
-        ...clearAcceptedQueuedComposerAttachments(entry, files, undefined),
-        queuedMessages: [
-          {
-            ...message,
-            leftByCancelledHook: true,
-            ...(attachmentPaths.length > 0 ? { attachmentPaths } : {}),
-            ...(attachmentPromptContexts ? { attachmentPromptContexts } : {}),
-            ...(dispatchOptions ? { dispatchOptions } : {}),
-          },
-          ...entry.queuedMessages,
-        ],
-      })),
-    );
-    return true;
-  };
-}
-
-export const STOP_FAILED_TITLE = "Couldn't stop the reply";
-
+/** The user's own terminal send: its text stays in the terminal and chat. */
 const TERMINAL_SEND_FAILURE_OPTIONS = {
   failureNotice: { title: CHAT_MESSAGE_SEND_FAILED_TITLE, scope: 'chat' },
 } as const;
-
-const NOT_SENT_AGAIN =
-  'the chat may already have it. To send it as a new message, change its text first.';
-
-function followLocalSendNotice(key: string, chatId: string, id: string): void {
-  const unsubscribe = chatStoreApi().subscribe((current, previous) => {
-    const scope = current.worktreeChats[key];
-    if (scope === previous.worktreeChats[key]) return;
-    const tab = scope?.tabs.find((entry) => entry.id === chatId);
-    if (
-      tab?.pendingQueueMessages?.some(
-        (row) => row.userMessageId === id && row.localSend?.unconfirmed,
-      )
-    )
-      return;
-    unsubscribe();
-    revokeLocalSendNotice(id);
-  });
-}
 
 export const createMessagingSlice: StateCreator<
   ChatState,
@@ -694,6 +621,8 @@ export const createMessagingSlice: StateCreator<
     inputMode,
     options,
   ): Promise<void> => {
+    // Queued copies keep the origin. Agent sends only use their own payload
+    // even if the user stages new attachments before the queue drains.
     if (
       options &&
       (options.acceptedInputId || options.initiationSource === 'app_advisor') &&
@@ -701,40 +630,6 @@ export const createMessagingSlice: StateCreator<
     ) {
       options = { ...options, composerAttachmentsReserved: true };
     }
-    if (target?.chatId) {
-      const { chatId: targetId } = target;
-      const targetKey = worktreeKey(target);
-      const onPreDispatchRejected = returnToKeptHookTab(
-        targetKey,
-        get().worktreeChats[targetKey]?.tabs.find(({ id }) => id === targetId),
-        { text, fileReferences, inputMode },
-        options,
-      );
-      if (onPreDispatchRejected) {
-        const release = holdChatSend(targetId);
-        try {
-          await get().sendMessage(text, fileReferences, target, inputMode, {
-            ...options,
-            onPreDispatchRejected,
-          });
-        } finally {
-          release();
-        }
-        return;
-      }
-    }
-    let ownerChanged = false;
-    const sameAccount = (): boolean => {
-      if (ownerChanged) return false;
-      if (ownsLocalSend(options?.localAccountEpoch)) return true;
-      if (!ownerChanged) {
-        ownerChanged = true;
-        options?.onOwnerChanged?.();
-        if (options?.textKeptByCaller) options.onDispatchRejected?.();
-      }
-      return false;
-    };
-    if (!sameAccount()) return;
     const cannotSubmit = (): boolean => options?.canSubmit?.() === false;
     const rejectIfObsolete = (beforeReject?: () => void): boolean => {
       if (!cannotSubmit()) return false;
@@ -752,20 +647,11 @@ export const createMessagingSlice: StateCreator<
       options?.onPreDispatchRejected?.();
       return;
     }
-    let deliveryTracked = false;
-    const notifyDispatchAccepted = (): void => {
-      if (!deliveryTracked) {
-        deliveryTracked = true;
-        trackProductEvent('Chat message sent', {
-          initiation_source: options?.initiationSource ?? 'user',
-          has_file_references: (fileReferences?.length ?? 0) > 0,
-          has_attachments: (options?.attachmentPaths?.length ?? 0) > 0,
-          agent_sent: options?.agentSent !== undefined,
-          cloud_chat: isWebCoreScope(sel.projectId),
-        });
-      }
-      options?.onDispatchAccepted?.();
-    };
+    // A paired computer's send goes out only under the fence token of the
+    // Send press that made it (CAN-8042). Without one (a send no person
+    // pressed for this chat) it is refused; once that fence has moved (an
+    // account switch, a sign-out, an unpair) it is dropped, and its text
+    // goes back to no composer.
     const pairedFence = options?.pairedFence;
     if (isPairedComputerId(sel.projectId)) {
       if (pairedFence === undefined) {
@@ -776,146 +662,32 @@ export const createMessagingSlice: StateCreator<
     }
     const pairedFenceMoved = (): boolean =>
       pairedFence !== undefined && !pairedFence.isCurrent();
-    const accountEpoch =
-      options?.localAccountEpoch ?? localSendOwner(sel.projectId);
-    const local =
-      pairedFence === undefined &&
-      chatBackendFor(sel) === localChatBackend() &&
-      accountEpoch !== undefined &&
-      readRemoteControlContext().mode === 'local';
-    const keptOwner =
-      options?.acceptedInputId === undefined
-        ? undefined
-        : options.localAccountEpoch;
-    const keptOwnerLeft = (): boolean =>
-      keptOwner !== undefined && !sameAccount();
-    const heldAtPress =
-      options?.localAccountEpoch !== undefined && !options.textKeptByCaller;
-    if (local && options?.localAccountEpoch === undefined)
-      options = { ...options, localAccountEpoch: accountEpoch };
-    let stamp: number | null | undefined =
-      useWorkspaceContextStore.getState().identityGeneration;
-    if (local && accountEpoch !== undefined && stamp === null) {
-      stamp = await resolveSendIdentity(accountEpoch);
-      if (!sameAccount()) return;
-      if (stamp === null) {
-        options?.onPreDispatchRejected?.();
-        if (options?.throwOnDispatchFailure)
-          throw new Error('Workspace identity unavailable.');
-        return;
-      }
-    }
-    if (local && isLostReply(options?.userMessageId)) {
-      options?.onPreDispatchRejected?.();
-      const key = worktreeKey(sel);
-      const chatId = target?.chatId ?? get().worktreeChats[key]?.activeTabId;
-      if (chatId !== undefined)
-        set((state) =>
-          updateChatTab(state, key, chatId, (tab) => ({
-            ...tab,
-            sendRefusal: NOT_SENT_AGAIN,
-          })),
-        );
-      return;
-    }
-    const answerCallerAfterSignIn = (accepted: boolean): void => {
-      const owner = options?.localAccountEpoch;
-      if (
-        ownerChanged ||
-        !options?.textKeptByCaller ||
-        ownsLocalSend(owner) ||
-        !followsLocalSend(owner)
-      )
-        return;
-      ownerChanged = true;
-      if (accepted) notifyDispatchAccepted();
-      else options.onDispatchRejected?.();
-    };
-    const tellingCaller = (
-      sending: Promise<ChatSendMessageResult>,
-    ): Promise<ChatSendMessageResult> =>
-      options?.textKeptByCaller
-        ? sending.then(
-            (result) => {
-              answerCallerAfterSignIn(
-                !result?.ownerChanged &&
-                  !result?.refusedAuthDependencies &&
-                  !result?.refusedSend &&
-                  !result?.watcherDeliveryHeld,
-              );
-              return result;
-            },
-            (error: unknown) => {
-              answerCallerAfterSignIn(false);
-              throw error;
-            },
-          )
-        : sending;
-    let localDispatchStarted = false;
-    let dispatchedAccount: string | undefined;
     const sendToBackend = (
       req: ChatSendMessageRequest,
     ): Promise<ChatSendMessageResult> =>
       pairedFence !== undefined
         ? dispatchPairedSend(pairedFence, req)
-        : chatBackendFor(sel) === localChatBackend()
-          ? tellingCaller(
-              sendWithStoppedCopy(req, () => {
-                localDispatchStarted =
-                  readRemoteControlContext().mode === 'local';
-                if (accountEpoch !== undefined)
-                  dispatchedAccount = accountOf(accountEpoch);
-                releaseLeavingSend(req.userMessageId);
-                return localChatBackend().chat.sendMessage({
-                  ...req,
-                  ...(localDispatchStarted && {
-                    composerOwner: stamp ?? undefined,
-                    ...composerRunFor(req.userMessageId),
-                  }),
-                });
-              }),
-            )
-          : chatBackendFor(sel).chat.sendMessage(req);
-    const statesBilling =
-      !isWebCoreScope(sel.projectId) && !isPairedComputerId(sel.projectId);
-    const takePress = (pressed: ChatTab): void => {
-      if (!statesBilling || pressed.kind === 'file') return;
-      const pressedBilling = pressBilling(
-        pressed,
-        options?.pressedBilling?.displayed ??
-          options?.shownBillingSource ??
-          shownBillingSource({ ...sel, chatId: pressed.id }),
-      );
-      if (pressedBilling) options = { ...options, pressedBilling };
-    };
-    const pressScope = get().worktreeChats[worktreeKey(sel)];
-    const pressedTab = pressScope?.tabs.find(
-      (entry) => entry.id === (target?.chatId ?? pressScope.activeTabId),
-    );
-    if (pressedTab && !options?.pressedBilling) takePress(pressedTab);
-    if (isWebCoreScope(sel.projectId)) {
-      if (!ownsLocalSend(options?.webCoreAccountEpoch)) {
-        options?.onOwnerChanged?.();
-        return;
-      }
-      if (options?.webCoreAccountEpoch === undefined) {
-        const webCorePrincipalId =
-          options?.webCorePrincipalId ?? pressedWebCorePrincipal();
-        options = {
-          ...options,
-          webCoreAccountEpoch: useWorkspaceContextStore.getState().accountEpoch,
-          ...(webCorePrincipalId === undefined ? {} : { webCorePrincipalId }),
-        };
-      }
+        : chatBackendFor(sel).chat.sendMessage(req);
+    // A cloud send is bound to the account it is pressed under, here, before
+    // anything waits (CAN-6828).
+    if (
+      isWebCoreScope(sel.projectId) &&
+      options?.webCorePrincipalId === undefined
+    ) {
+      const webCorePrincipalId = pressedWebCorePrincipal();
+      if (webCorePrincipalId !== undefined)
+        options = { ...options, webCorePrincipalId };
     }
     if (refuseRetiredPlanChatSend(sel.projectId, options)) return;
 
+    // While a revisioned scope recovers from a delta gap (refreshing) or
+    // shows the refresh-error treatment, send is disabled: the composer keeps
+    // its text/attachments and nothing is submitted.
     if (isChatScopeCommandBlocked(get(), sel.projectId, sel.worktreeId)) {
       const refreshed = await waitForChatScopeLive(
         sel.projectId,
         sel.worktreeId,
       );
-      if (!sameAccount()) return;
       if (!refreshed) {
         options?.onPreDispatchRejected?.();
         return;
@@ -927,6 +699,9 @@ export const createMessagingSlice: StateCreator<
     let eagerTab = eagerScope?.tabs.find(
       (entry) => entry.id === (target?.chatId ?? eagerScope.activeTabId),
     );
+    // This send's own early echo (a Home first send, a quick prompt) leaves
+    // its chat empty to the checks below, which settle an empty chat on its
+    // defaults before its first turn.
     const presentedUserMessageId = options?.userMessageId;
     const hasContentBeyondEcho = (tab: ChatTab): boolean =>
       chatTabHasConversationContent(
@@ -943,7 +718,6 @@ export const createMessagingSlice: StateCreator<
           usesStampedChatDefault(eagerTab)))
     ) {
       const settled = await get().settleAntigravityDefault(sel.projectId);
-      if (!sameAccount()) return;
       if (settled === null) {
         options?.onPreDispatchRejected?.();
         return;
@@ -951,7 +725,6 @@ export const createMessagingSlice: StateCreator<
       if (settled && eagerTab) {
         const capturedTarget = { ...sel, chatId: eagerTab.id };
         await get().syncActiveEmptyTabToDefaults(capturedTarget, presentedSync);
-        if (!sameAccount()) return;
         target = capturedTarget;
         eagerTab = get().worktreeChats[eagerKey]?.tabs.find(
           (entry) => entry.id === capturedTarget.chatId,
@@ -978,6 +751,8 @@ export const createMessagingSlice: StateCreator<
         (entry) => entry.id === replacementChatId,
       );
     }
+    // Keep distinct follow-ups in their composer until the first send is
+    // acknowledged, even when its short presentation lease has expired.
     if (
       isProvisionalFirstSendAdmissionPending(eagerTab) &&
       eagerTab?.provisionalFirstSend?.userMessageId !== options?.userMessageId
@@ -987,17 +762,14 @@ export const createMessagingSlice: StateCreator<
     }
     if (
       adoptableProvisionalFirstSend(eagerTab, options?.userMessageId)?.phase ===
-        'dispatched' ||
-      eagerTab?.pendingUserMessages?.some(
-        (row) =>
-          row.id === options?.userMessageId && row.localSend?.unconfirmed,
-      ) ||
-      eagerTab?.pendingQueueMessages?.some(
-        (row) => row.userMessageId === options?.userMessageId,
-      )
+      'dispatched'
     ) {
       return;
     }
+    // CAN-3637: keep drafting available, but never dispatch an untouched
+    // Advisor seed against provisional account/auth/catalog facts. Synchronize
+    // the actual tab before capturing the turn, so picker and request agree.
+    // Explicit settings/picker choices and populated chats retain their paths.
     if (
       isBotProjectId(sel.projectId) &&
       eagerTab &&
@@ -1011,7 +783,6 @@ export const createMessagingSlice: StateCreator<
         eagerTab.model === eagerTab.defaultStampModel)
     ) {
       const defaults = await get().ensureModelDefaultsLoaded();
-      if (!sameAccount()) return;
       if (
         configuredBotStartSelection(defaults).model ===
         DEFAULT_APP_ADVISOR_MODEL
@@ -1026,7 +797,6 @@ export const createMessagingSlice: StateCreator<
           return;
         }
         await get().syncActiveEmptyTabToDefaults(undefined, presentedSync);
-        if (!sameAccount()) return;
         const currentTab = get().worktreeChats[eagerKey]?.tabs.find(
           (entry) => entry.id === eagerTab.id,
         );
@@ -1039,6 +809,15 @@ export const createMessagingSlice: StateCreator<
         }
       }
     }
+    // A tab that holds no model would send none, and the harness captured
+    // below would then be a guess the host's routing need not share: an
+    // Orchestrator tab guessed Claude while its Default Bot model ran on
+    // Codex, and the host refused the send. Stamp the default it will run
+    // first, so the request names the model its harness comes from. A
+    // provider alone is no model, and a harness the person chose is no guess.
+    // Read the tab afresh: the Advisor block above may have stamped it. When
+    // the sync leaves it model-less (a scope whose own backend routes it,
+    // defaults that never loaded), the send goes on as before.
     const unstampedTab = eagerTab
       ? get().worktreeChats[eagerKey]?.tabs.find(
           (entry) => entry.id === eagerTab?.id,
@@ -1064,27 +843,15 @@ export const createMessagingSlice: StateCreator<
       );
     }
 
-    if (!sameAccount() || rejectIfObsolete()) return;
+    if (rejectIfObsolete()) return;
     if (eagerTab?.pendingInitialCreation) {
-      const userMessageId = options?.userMessageId ?? newComposerMessageId();
+      const userMessageId = options?.userMessageId ?? nextMsgId();
       options = { ...options, userMessageId };
+      // A Home first send already presents this message (CAN-4742); a second
+      // eager echo would render it twice.
       const alreadyPresented =
         adoptableProvisionalFirstSend(eagerTab, userMessageId) !== undefined;
-      const pendingMessage: NonNullable<
-        ChatTab['pendingUserMessages']
-      >[number] = {
-        ...(local
-          ? {
-              localSend: {
-                ...(isPersonalSend(options, inputMode) && {
-                  personal: true as const,
-                }),
-                ...(options.textKeptByCaller && {
-                  textKeptByCaller: true as const,
-                }),
-              },
-            }
-          : {}),
+      const pendingMessage: ChatMessage = {
         id: userMessageId,
         role: 'user',
         timestamp: Date.now(),
@@ -1111,6 +878,10 @@ export const createMessagingSlice: StateCreator<
                   ? {
                       ...entry,
                       messages: [...entry.messages, pendingMessage],
+                      // A concurrent earlier eager send may already own the
+                      // tab's turn bridge. Installing a second one would
+                      // strand the first send's timer, so only bridge a turn
+                      // when none is in flight.
                       pendingTurn: entry.pendingTurn ?? {
                         userMessageId,
                         timerMessage: {
@@ -1137,6 +908,10 @@ export const createMessagingSlice: StateCreator<
           },
         };
       });
+      // The host-queue acceptance fires from an un-awaited promise, so it can
+      // land after the cleanup below has already read `dispatched`. Withdrawal
+      // must target this provisional object, not its id: a native send replaces
+      // it with a saved user message that deliberately reuses the same id.
       const withdrawProvisionalEcho = (): void => {
         set((state) => {
           const scope = state.worktreeChats[eagerKey];
@@ -1190,7 +965,6 @@ export const createMessagingSlice: StateCreator<
           ...sel,
           chatId: eagerTab.id,
         });
-        if (!sameAccount()) return;
         if (!ready) {
           options?.onPreDispatchRejected?.();
           return;
@@ -1204,23 +978,23 @@ export const createMessagingSlice: StateCreator<
           inputMode,
           {
             ...originalOptions,
-            ...(originalOptions.acceptedInputId !== undefined && {
-              localAccountEpoch: keptOwner,
-            }),
-            ...(!alreadyPresented ? { eagerEcho: pendingMessage } : {}),
-            onPreDispatchRejected: (refusal) => {
+            onPreDispatchRejected: () => {
               dispatched = false;
-              return originalOptions.onPreDispatchRejected?.(refusal);
+              originalOptions.onPreDispatchRejected?.();
             },
+            // Parked in a queue (this renderer's or main's) rather than sent.
+            // The queued row now represents the message, so the provisional
+            // echo must go: keeping both renders the prompt twice, and the
+            // queued copy carries no `userMessageId` for the later flush to
+            // reconcile against.
             onQueuedWithoutDispatch: (queue) => {
               dispatched = false;
               withdrawProvisionalEcho();
               originalOptions.onQueuedWithoutDispatch?.(queue);
             },
-            onDispatchUncertain: () => {
-              withdrawProvisionalEcho();
-              originalOptions.onDispatchUncertain?.();
-            },
+            // A host-queue send that never reached main has no queued row and
+            // no transcript entry, so the provisional echo would otherwise sit
+            // there claiming a message the user never sent.
             onDispatchRejected: (refusal) => {
               dispatched = false;
               withdrawProvisionalEcho();
@@ -1247,6 +1021,11 @@ export const createMessagingSlice: StateCreator<
                           : entry.messages.filter(
                               (message) => message !== pendingMessage,
                             ),
+                        // Native send replaces the provisional echo and owns its
+                        // timer. Other routes (including terminal handoff) do not.
+                        // Only retire the bridge this send installed: a
+                        // concurrent earlier eager send may already own the
+                        // tab's live turn.
                         pendingTurn:
                           entry.pendingTurn?.userMessageId === userMessageId
                             ? undefined
@@ -1289,6 +1068,10 @@ export const createMessagingSlice: StateCreator<
       );
     }
 
+    // Every App Advisor entry send runs in App Advisor assistant mode,
+    // regardless of which surface issued it (the popout's standard chat
+    // panels call this without options). Derive it here so the generic send
+    // path cannot silently drop the mode for entry-keyed targets.
     if (isBotProjectId(sel.projectId) && options?.assistantMode === undefined) {
       options = { ...(options ?? {}), assistantMode: 'app-advisor' };
     }
@@ -1330,6 +1113,9 @@ export const createMessagingSlice: StateCreator<
         thinkingLevel: defaultThinking,
         modelConfig: defaultModelConfig,
       } = resolveTabDefaults(sel.projectId, get().modelDefaults);
+      // Cached-support sanitize only: sending a message must never block on
+      // the marketplace-backed support index load (it can stall when a
+      // provider backend such as the Codex app-server is unhealthy).
       const pluginDefaults = sanitizePluginSelectionsWithCachedSupport(
         rawPluginDefaults,
         defaultModel ? getProviderForModel(defaultModel) : undefined,
@@ -1337,6 +1123,8 @@ export const createMessagingSlice: StateCreator<
       const createdTab = createEmptyTab({
         pluginSelections: pluginDefaults,
         model: defaultModel,
+        // A SEED path: this tab is being created with the resolved default now,
+        // so it stays ours to re-stamp.
         defaultStampModel: defaultModel,
         thinkingLevel: defaultThinking,
         defaultChatInterfaceMode: resolveDefaultChatInterfaceMode(
@@ -1351,10 +1139,13 @@ export const createMessagingSlice: StateCreator<
           sel.worktreeId,
           get().deferredToolsDefaults,
         ),
+        // Seed the remembered billing framework so a chat created via the
+        // implicit send-with-no-writable-tab path matches every other
+        // new-chat entry point (CAN-838), instead of silently re-defaulting
+        // to the global aiCreditsRoutingMode safety net.
         billingSeed: resolveBillingSeed(get().modelDefaults, sel.projectId),
         ...newChatPluginDefaultsStamp(sel.projectId),
       });
-      takePress(createdTab);
 
       set((state) => {
         const currentWc = state.worktreeChats[key];
@@ -1383,9 +1174,11 @@ export const createMessagingSlice: StateCreator<
         ) ?? createdTab;
     }
 
-    if (!sameAccount()) return;
     options?.onTargetResolved?.({ ...sel, chatId });
 
+    // A mode downgrade on a newly materializing tab may itself be queued
+    // behind canonical creation. Do not let any send path observe the old,
+    // more permissive mode while that transition is still in flight.
     const initialApprovalModeTransitions =
       waitForPendingApprovalModeTransitions(
         sel.projectId,
@@ -1393,11 +1186,15 @@ export const createMessagingSlice: StateCreator<
         chatId,
       );
     try {
+      // The helper follows superseding transitions too, so a second picker
+      // change cannot overtake the transition this send first observed.
       if (initialApprovalModeTransitions) {
         await initialApprovalModeTransitions;
       }
     } catch {
-      if (!sameAccount()) return;
+      // The requested mode did not land. Keep the message with the caller
+      // instead of dispatching it under the stale, potentially more
+      // permissive mode that remains on the tab.
       options?.onPreDispatchRejected?.();
       return;
     }
@@ -1406,7 +1203,7 @@ export const createMessagingSlice: StateCreator<
         (candidate) => candidate.id === chatId,
       ) ?? tab;
 
-    if (!sameAccount() || rejectIfObsolete()) return;
+    if (rejectIfObsolete()) return;
     if (tab.readOnly) {
       options?.onPreDispatchRejected?.();
       return;
@@ -1416,6 +1213,7 @@ export const createMessagingSlice: StateCreator<
       options?.watcherDeliveryId !== undefined ||
       options?.watcherFired !== undefined;
     if (isWatcherSend && !isClaudeTerminalBackedChatTab(tab)) {
+      // Main delivers watcher messages for every other chat.
       options?.onPreDispatchRejected?.();
       if (options?.throwOnDispatchFailure === true) {
         throw new Error(WATCHER_TERMINAL_ONLY_MESSAGE);
@@ -1423,6 +1221,8 @@ export const createMessagingSlice: StateCreator<
       return;
     }
 
+    // An early echo belongs to presentation, not conversation history used
+    // for first-send routing, terminal handoff, or new-chat notifications.
     const pendingOwnId = options?.userMessageId;
     if (
       pendingOwnId &&
@@ -1438,6 +1238,9 @@ export const createMessagingSlice: StateCreator<
     const watcherUserMessageId = watcherDeliveryId
       ? `watcher-${watcherDeliveryId}`
       : undefined;
+    // Admission is durable even before pickup creates a transcript message.
+    // Replayed notifications must not revive cancelled/unknown inputs or add
+    // an optimistic root message and timer after a renderer reload.
     if (
       watcherUserMessageId &&
       tab.inputDelivery?.rows.some((row) => row.id === watcherUserMessageId)
@@ -1446,6 +1249,9 @@ export const createMessagingSlice: StateCreator<
       return;
     }
 
+    // Capture the execution harness at the first user-visible message or
+    // accepted queue entry. A preallocated provider session alone remains
+    // unpinned, while legacy chats with content keep their inferred harness.
     const executionHarnessForMessage =
       getLockedHarness(tab) ??
       (tab.executionHarnessExplicitlyChosen === true
@@ -1459,10 +1265,19 @@ export const createMessagingSlice: StateCreator<
       worktreeId: sel.worktreeId,
       chatId,
     };
+    // A retry should immediately remove the previous warning. If Ollama is
+    // still unreachable, the typed failure from this attempt restores it.
     useOllamaConnectionBannerStore
       .getState()
       .clearUnavailable(ollamaBannerTarget);
 
+    // Capture pending attachments before the queue/send split so they are
+    // included in whichever path executes. Renderer-local paths clear the
+    // pending list in the same set() call that commits the message or queued
+    // entry; the host-queue path clears it once main accepts the IPC request.
+    // The "Revert" action also stages a synthetic markdown attachment via
+    // `pendingRevertAttachmentPath`; prepend it so the model sees the revert
+    // summary alongside any user-attached files.
     const pendingAttachments = options?.composerAttachmentsReserved
       ? []
       : (tab?.pendingAttachments ?? []);
@@ -1498,25 +1313,29 @@ export const createMessagingSlice: StateCreator<
       combinedAttachmentPromptContexts,
       attachmentPaths,
     );
-    const withKeptOwner = (
-      queued: QueuedChatDispatchOptions | undefined,
-    ): QueuedChatDispatchOptions | undefined =>
-      keptOwner === undefined
-        ? queued
-        : { ...queued, localAccountEpoch: keptOwner };
-    const queuedDispatchOptions = withKeptOwner(
-      toQueuedDispatchOptions(options),
-    );
-    const acceptedQueuedDispatchOptions = withKeptOwner(
-      presentedSubmission
-        ? {
-            ...toQueuedDispatchOptions(options, false),
-            userMessageId: presentedSubmission.userMessageId,
-            submittedAt: presentedSubmission.submittedAt,
-          }
-        : toQueuedDispatchOptions(options, false),
-    );
+    const queuedDispatchOptions = toQueuedDispatchOptions(options);
+    // Renderer-local queue entries own the serialized message as soon as the
+    // reducer commits them. Invoke the acceptance callback at that boundary
+    // and omit it from the queued copy so a later flush cannot invoke it a
+    // second time.
+    const acceptedQueuedDispatchOptions = presentedSubmission
+      ? {
+          ...toQueuedDispatchOptions(options, false),
+          userMessageId: presentedSubmission.userMessageId,
+          submittedAt: presentedSubmission.submittedAt,
+        }
+      : toQueuedDispatchOptions(options, false);
 
+    // The hook tab is currently a queued placeholder waiting for the real
+    // session to start. There is no chat session to send to yet, so locally
+    // queue the user's input alongside the original hook bubble. When the
+    // start event arrives, `handleHookTabStarted` preserves these entries and
+    // the terminal-event flush in `handleChatEvent` dispatches them after the
+    // first turn finishes. Skip IPC, transcript writes, title generation, and
+    // the save schedule — `toPersistedTabs` already filters placeholder tabs.
+    // A cloud send is never parked in the renderer: the web core queues it,
+    // so it keeps its place in its chat's order (CAN-6828). Only local chats
+    // take the hook placeholder and terminal queues below.
     const parksInRenderer =
       !isWebCoreScope(sel.projectId) && !isPairedComputerId(sel.projectId);
     if (parksInRenderer && tab.queuedHookPlaceholder === true) {
@@ -1570,68 +1389,20 @@ export const createMessagingSlice: StateCreator<
       parksInRenderer &&
       isTerminalBackedInterfaceMode(effectiveInterfaceMode)
     ) {
-      const pressEpoch = local ? options?.localAccountEpoch : undefined;
-      const personalId = isPersonalSend(options, inputMode)
-        ? options?.userMessageId
-        : undefined;
-      const stopsAtAccountChange = (): boolean =>
-        options?.textKeptByCaller
-          ? !sameAccount()
-          : heldAtPress &&
-            personalId !== undefined &&
-            !ownsLocalSend(pressEpoch) &&
-            followsLocalSend(pressEpoch);
-      const handOver = (
-        messageId: string | undefined,
-      ): ((ran: boolean) => void) => {
-        if (pressEpoch === undefined || messageId === undefined)
-          return () => undefined;
-        const letGo = handOverToTerminal(messageId);
-        return (ran): void => {
-          letGo();
-          if (ran || ownsLocalSend(pressEpoch)) return;
-          const row = get()
-            .worktreeChats[key]?.tabs.find((entry) => entry.id === chatId)
-            ?.queuedMessages.find(
-              ({ dispatchOptions }) =>
-                dispatchOptions?.userMessageId === messageId,
-            );
-          const { textKeptByCaller } = row?.dispatchOptions ?? options ?? {};
-          set((state) =>
-            updateChatTab(state, key, chatId, (entry) => ({
-              ...entry,
-              queuedMessages: entry.queuedMessages.filter(
-                ({ dispatchOptions }) =>
-                  dispatchOptions?.userMessageId !== messageId,
-              ),
-            })),
-          );
-          if (keptOwner !== undefined || !followsLocalSend(pressEpoch)) return;
-          if (textKeptByCaller) {
-            options?.onDispatchRejected?.();
-            return;
-          }
-          settleSentDraft(messageId);
-          returnRefusedText(
-            chatId,
-            text,
-            useWorkspaceContextStore.getState().accountEpoch,
-            fileReferences,
-            attachmentPaths,
-            newComposerMessageId(),
-          );
-        };
-      };
+      // Keep Home's echo and title ownership while terminal preparation waits.
+      // A queue row or the terminal transcript takes over atomically below.
       const terminalSubmittedAt =
         presentedSubmission?.submittedAt ?? options?.submittedAt ?? Date.now();
       const isAutoInterfaceMode = effectiveInterfaceMode === 'auto';
       const shouldScheduleAutoBranchNaming =
         isAutoInterfaceMode && !chatTabHasConversationContent(tab);
+      // Only a send that captured an active plan waits here; every other
+      // terminal send composes its prompt without yielding, as before.
       const activePlan = options?.activePlan;
       const activePlanInstruction = activePlan
         ? await prepareTerminalActivePlanInstruction(sel, activePlan)
         : undefined;
-      if (!sameAccount() || rejectIfObsolete()) return;
+      if (rejectIfObsolete()) return;
       const unmarkedTerminalPromptText = buildClaudeTerminalPromptText(
         text,
         fileReferences,
@@ -1688,6 +1459,11 @@ export const createMessagingSlice: StateCreator<
           : terminalWriteIdempotencyKey
             ? { idempotencyKey: terminalWriteIdempotencyKey }
             : undefined;
+      // Mirror the Canopy-native send path's first-message title/status so
+      // terminal-backed chats show the same tab/worktree activity indicators
+      // while Claude Code hooks catch up to the submitted prompt. Terminal
+      // turns are not canonical, so the terminal projection, not a canonical
+      // sending lease, owns this status.
       const applyTerminalSendUiState = (): void => {
         tagStatusWrite(chatId, 'terminal-send');
         set((state) => {
@@ -1766,18 +1542,19 @@ export const createMessagingSlice: StateCreator<
       const candidateClaudeTerminalState =
         storedClaudeTerminalState ?? persistedClaudeTerminalState;
       if (candidateClaudeTerminalState?.terminalId) {
-        let terminalStateRead = false;
-        let promptWritten = false;
-        let endHandOver: ((ran: boolean) => void) | undefined;
-        const stateAskedAt = Date.now();
         try {
+          // The main process is authoritative: an undefined response means
+          // the managed terminal process is gone (e.g. app restart or idle
+          // reaping), no matter what the renderer or persisted snapshots
+          // remember. `ptyManager.write` silently drops input for dead
+          // terminals, so falling through to the launch path — where the
+          // prompt rides along as the CLI's initial argument — is the only
+          // way the text actually reaches Claude.
           const terminalState = await window.api.claudeTerminal.getState(
             sel.projectId,
             sel.worktreeId,
             chatId,
           );
-          terminalStateRead = true;
-          const stateWaitMs = Date.now() - stateAskedAt;
           const terminalApprovalModeTransitions =
             waitForPendingApprovalModeTransitions(
               sel.projectId,
@@ -1792,7 +1569,6 @@ export const createMessagingSlice: StateCreator<
               return;
             }
           }
-          if (keptOwnerLeft()) return;
           if (cannotSubmit()) {
             options?.onPreDispatchRejected?.();
             return;
@@ -1807,6 +1583,9 @@ export const createMessagingSlice: StateCreator<
               options.onPreDispatchRejected?.();
               return;
             }
+            // Scheduled prompts never interrupt or ride along with a running
+            // turn — queue Canopy-side; the turn-completion flush drains the
+            // queue once the terminal returns to idle.
             set((state) => {
               const currentWc = state.worktreeChats[key];
               if (!currentWc) return state;
@@ -1814,7 +1593,7 @@ export const createMessagingSlice: StateCreator<
                 t.id === chatId &&
                 !hasQueuedAcceptedInput(t, options?.acceptedInputId)
                   ? handOffProvisionalFirstSendToQueue(
-                      appendTerminalPromptToTab(
+                      appendQueuedMessageToTab(
                         t,
                         {
                           text,
@@ -1849,18 +1628,13 @@ export const createMessagingSlice: StateCreator<
             options?.onQueuedWithoutDispatch?.('renderer');
             return;
           }
-          if (stopsAtAccountChange()) return;
           if (canSendToClaudeTerminalState(terminalState)) {
-            const clearedWith = terminalClearStep(
-              options?.acceptedInputId,
-              stateWaitMs,
-            );
+            // Clear any in-progress TUI composer/overlay state before
+            // pasting so the prompt lands in an empty input box, then write
+            // the paste and the submitting Enter as separate delayed chunks.
             const clearDispositions = await writeClaudeTerminalClearSequence(
               terminalState.terminalId,
-              {
-                ...terminalWriteOptions,
-                step: clearedWith,
-              },
+              terminalWriteOptions,
             );
             const postClearApprovalModeTransitions =
               waitForPendingApprovalModeTransitions(
@@ -1876,8 +1650,6 @@ export const createMessagingSlice: StateCreator<
                 return;
               }
             }
-            if (keptOwnerLeft()) return;
-            if (stopsAtAccountChange()) return;
             if (cannotSubmit()) {
               options?.onPreDispatchRejected?.();
               return;
@@ -1921,19 +1693,14 @@ export const createMessagingSlice: StateCreator<
                 }),
               );
             }
-            endHandOver = handOver(personalId);
             const promptDispositions = await writeClaudeTerminalPrompt(
               terminalState.terminalId,
               terminalPromptText,
               {
                 hasAttachments: (attachmentPaths?.length ?? 0) > 0,
                 ...terminalWriteOptions,
-                maySubmit: () => !keptOwnerLeft(),
-                clearedWith,
               },
             );
-            promptWritten = true;
-            endHandOver(true);
             const terminalPromptAlreadyWritten =
               terminalWriteIdempotencyKey &&
               [...clearDispositions, ...promptDispositions].every(
@@ -1944,6 +1711,8 @@ export const createMessagingSlice: StateCreator<
               sel.worktreeId,
               chatId,
               set,
+              // A terminal turn raises no usage-limit notice of its own (main
+              // reads no limit from the terminal), so it ends any notice.
               { kind: 'turn_started', turnId: undefined },
             );
             const watcherFired = options?.watcherFired;
@@ -1993,6 +1762,8 @@ export const createMessagingSlice: StateCreator<
                 };
               });
             }
+            // The pasted prompt consumed staged attachments and pending
+            // provider-only system instructions.
             set((state) => {
               const wc2 = state.worktreeChats[key];
               if (!wc2) return state;
@@ -2030,6 +1801,11 @@ export const createMessagingSlice: StateCreator<
               };
             });
             if (terminalPromptAlreadyWritten) {
+              // A fresh terminal launch can consume the prompt before its
+              // canonical commit succeeds. PTY idempotency then reports the
+              // retry as already written, so finish the outstanding commit
+              // while its queued copy still proves this was an initial
+              // prompt rather than a normal live-terminal replay.
               const queuedMessage = get().worktreeChats[key]?.tabs.find(
                 (entry) => entry.id === chatId,
               )?.queuedMessages[0];
@@ -2072,6 +1848,8 @@ export const createMessagingSlice: StateCreator<
                       ? { watcherFired: options.watcherFired }
                       : {}),
                   },
+                  // A watcher delivery is redelivered from its queued copy, so
+                  // its refusal is background; the user's own send says so.
                   watcherDeliveryId
                     ? {
                         commandId: `watcher-${watcherDeliveryId}-terminal-prompt`,
@@ -2126,17 +1904,16 @@ export const createMessagingSlice: StateCreator<
                   };
                 });
               }
-              notifyDispatchAccepted();
+              options?.onDispatchAccepted?.();
               return;
             }
             markAutoSurfacePending();
             applyTerminalSendUiState();
             scheduleAutoBranchNaming();
-            notifyDispatchAccepted();
+            options?.onDispatchAccepted?.();
             return;
           }
         } catch (err) {
-          if (!promptWritten) endHandOver?.(false);
           const current = get().worktreeChats[key]?.tabs.find(
             (entry) => entry.id === chatId,
           );
@@ -2151,49 +1928,12 @@ export const createMessagingSlice: StateCreator<
                 message.id === terminalFirstSend.terminalUserMessageId,
             )
           ) {
-            notifyDispatchAccepted();
-            return;
-          }
-          const acceptedInputId = options?.acceptedInputId;
-          const refusal =
-            acceptedInputId !== undefined &&
-            !options?.terminalPlanImplementation
-              ? terminalStateRead
-                ? await terminalPromptRefusal(err)
-                : 'unavailable'
-              : 'refused';
-          if (keptOwnerLeft()) return;
-          if (acceptedInputId !== undefined && refusal !== 'refused') {
-            set((state) =>
-              updateChatTab(state, key, chatId, (entry) =>
-                refusal === 'sent'
-                  ? dropSentTerminalPrompt(entry, acceptedInputId)
-                  : queueKeptTerminalPrompt(entry, acceptedInputId, refusal, {
-                      text,
-                      fileReferences,
-                      attachmentPaths,
-                      ...(attachmentPromptContexts
-                        ? { attachmentPromptContexts }
-                        : {}),
-                      ...(options?.agentSent
-                        ? { agentSent: options.agentSent }
-                        : {}),
-                      ...(inputMode ? { inputMode } : {}),
-                      ...(acceptedQueuedDispatchOptions
-                        ? { dispatchOptions: acceptedQueuedDispatchOptions }
-                        : {}),
-                    }),
-              ),
-            );
             options?.onDispatchAccepted?.();
-            if (refusal !== 'sent') {
-              options?.onQueuedWithoutDispatch?.('renderer');
-              retryKeptTerminalPrompt({ ...sel, chatId }, acceptedInputId);
-            }
             return;
           }
           const errorMessage = extractIpcErrorMessage(err);
           const failedAt = Date.now();
+          const acceptedInputId = options?.acceptedInputId;
           const rejectedAcceptedAgentInput =
             acceptedInputId !== undefined &&
             errorMessage === ACCEPTED_AGENT_SENDER_UNREACHABLE_MESSAGE;
@@ -2240,21 +1980,17 @@ export const createMessagingSlice: StateCreator<
         }
       }
 
-      if (stopsAtAccountChange()) return;
+      // No live terminal: queue the message, then launch one. When this is
+      // the only queued message, the prompt rides along as the Claude CLI's
+      // initial positional argument instead of being replayed through the
+      // TUI composer; otherwise the queue drains through the normal
+      // force-queued path once the terminal is ready.
       const hadOtherQueuedMessages = tab.queuedMessages.length > 0;
       if (options?.terminalPlanImplementation && hadOtherQueuedMessages) {
+        // An admitted implementation cannot join an unrelated local queue.
         options.onPreDispatchRejected?.();
         return;
       }
-      const launchOptions = presentedSubmission
-        ? acceptedQueuedDispatchOptions
-        : queuedDispatchOptions;
-      const launchId =
-        hadOtherQueuedMessages || launchOptions?.localAccountEpoch === undefined
-          ? undefined
-          : (launchOptions.userMessageId ??
-            options?.userMessageId ??
-            newComposerMessageId());
       const launchMessage = {
         text,
         fileReferences,
@@ -2262,13 +1998,14 @@ export const createMessagingSlice: StateCreator<
         ...(attachmentPromptContexts ? { attachmentPromptContexts } : {}),
         ...(options?.agentSent ? { agentSent: options.agentSent } : {}),
         ...(inputMode ? { inputMode } : {}),
-        ...(launchOptions && {
-          dispatchOptions: {
-            ...launchOptions,
-            ...(launchId && { userMessageId: launchId }),
-          },
-        }),
+        ...(presentedSubmission
+          ? { dispatchOptions: acceptedQueuedDispatchOptions }
+          : queuedDispatchOptions
+            ? { dispatchOptions: queuedDispatchOptions }
+            : {}),
       };
+      // Main already admitted the plan attempt. Its initial launch consumes
+      // this exact prompt; no cancellable local queue copy should outlive it.
       if (!options?.terminalPlanImplementation)
         set((state) => {
           const currentWc = state.worktreeChats[key];
@@ -2306,23 +2043,6 @@ export const createMessagingSlice: StateCreator<
       applyTerminalSendUiState();
       scheduleAutoBranchNaming();
       let launchAccepted = false;
-      let promptTaken = false;
-      const endLaunch = handOver(launchId);
-      const launchedTab = (): ChatTab | undefined =>
-        get().worktreeChats[key]?.tabs.find((entry) => entry.id === chatId);
-      const clearTerminalSendUiState = (): void =>
-        endClaudeTerminalSend({ ...sel, chatId }, tab.status);
-      const settleEmptyLaunch = (): void => {
-        const current = launchedTab();
-        if (
-          current?.queuedMessages.every(
-            (message) => message.queuedHookQueueId !== undefined,
-          ) &&
-          (current.status === 'streaming' ||
-            !ownsLocalSend(options?.localAccountEpoch))
-        )
-          clearTerminalSendUiState();
-      };
       const terminalLaunch = get()
         .ensureClaudeTerminal(
           chatId,
@@ -2330,30 +2050,30 @@ export const createMessagingSlice: StateCreator<
           undefined,
           hadOtherQueuedMessages ? undefined : terminalPromptText,
           terminalWriteIdempotencyKey
-            ? {
-                initialPromptIdempotencyKey: terminalWriteIdempotencyKey,
-                mayLaunch: (): boolean =>
-                  hadOtherQueuedMessages || !keptOwnerLeft(),
-              }
+            ? { initialPromptIdempotencyKey: terminalWriteIdempotencyKey }
             : undefined,
         )
         .then(async (launched) => {
           launchAccepted = true;
-          promptTaken = launched?.lastLaunchConsumedInitialPrompt === true;
-          if (!promptTaken) endLaunch(false);
           if (
             options?.terminalPlanImplementation &&
             launched?.lastLaunchConsumedInitialPrompt !== true
           ) {
-            settleEmptyLaunch();
             options.onPreDispatchRejected?.();
             return;
           }
-          const refreshedTab = launchedTab();
+          const refreshedTab = get().worktreeChats[key]?.tabs.find(
+            (entry) => entry.id === chatId,
+          );
           if (
             !hadOtherQueuedMessages &&
             launched?.lastLaunchConsumedInitialPrompt === true
           ) {
+            // The CLI already received the prompt as its initial argument —
+            // commit it as a local user turn before dropping the queued copy.
+            // Claude's JSONL transcript can omit the initial prompt for some
+            // launches, and without this durable local row the only visible
+            // user bubble disappears as soon as the queued copy is cleared.
             const queuedMessage = options?.terminalPlanImplementation
               ? launchMessage
               : refreshedTab?.queuedMessages[0];
@@ -2398,12 +2118,20 @@ export const createMessagingSlice: StateCreator<
                       ? { watcherFired: options.watcherFired }
                       : {}),
                   },
+                  // A watcher delivery is redelivered from its queued copy, so
+                  // its refusal is background; the user's own send says so.
                   watcherDeliveryId
                     ? {
                         commandId: `watcher-${watcherDeliveryId}-terminal-prompt`,
                       }
                     : TERMINAL_SEND_FAILURE_OPTIONS,
                 );
+                // A watcher delivery keeps its queued copy and fails, so the
+                // redelivery's idempotent PTY write finishes this commit from
+                // that copy. Any other send has no such retry: Claude already
+                // holds the prompt, and a copy left in the queue would be
+                // typed into the terminal again once this turn ends. Keep the
+                // local user turn below and count the send as delivered.
                 if (
                   disposition !== 'accepted' &&
                   (watcherDeliveryId || options?.acceptedInputId !== undefined)
@@ -2450,7 +2178,6 @@ export const createMessagingSlice: StateCreator<
                   };
                 });
             }
-            endLaunch(true);
             const consumedInstructionIds = new Set(
               tab.pendingSystemInstructions?.map(
                 (instruction) => instruction.id,
@@ -2498,17 +2225,23 @@ export const createMessagingSlice: StateCreator<
               sel.worktreeId,
               chatId,
               set,
+              // A terminal turn raises no usage-limit notice of its own (main
+              // reads no limit from the terminal), so it ends any notice.
               { kind: 'turn_started', turnId: undefined },
             );
-            notifyDispatchAccepted();
+            options?.onDispatchAccepted?.();
             return;
           }
+          // Drain immediately only when the terminal is already accepting
+          // input (a pre-existing live terminal). A freshly spawned CLI is
+          // not ready yet — input written now is swallowed by startup — so
+          // the queue waits for the readyForInput transition observed by
+          // initializeClaudeTerminalChatSync.
           const runtimeAfterLaunch = useClaudeTerminalStore
             .getState()
             .getStateForChat(sel.projectId, sel.worktreeId, chatId);
           if (
             (refreshedTab?.queuedMessages.length ?? 0) > 0 &&
-            refreshedTab?.queuedMessages[0]?.queuedHookQueueId === undefined &&
             canSendToClaudeTerminalState(runtimeAfterLaunch)
           ) {
             get().forceQueuedMessage(0, {
@@ -2516,39 +2249,23 @@ export const createMessagingSlice: StateCreator<
               worktreeId: sel.worktreeId,
               chatId,
             });
-          } else {
-            settleEmptyLaunch();
           }
         });
-      const awaitsLaunch = options?.awaitTerminalLaunch === true;
-      const rejectTerminalLaunch = (error: unknown): void => {
-        endLaunch(promptTaken);
-        if (!launchAccepted && keptOwnerLeft()) {
-          clearTerminalSendUiState();
-          return;
-        }
+      const rejectTerminalLaunch = (): void => {
         if (options?.terminalPlanImplementation) {
           options.onDispatchRejected?.();
           return;
         }
-        if (launchAccepted || !(watcherDeliveryId || awaitsLaunch)) {
-          if (
-            error instanceof ClaudeTerminalLaunchError &&
-            (error.code === 'terminal_limit' || error.code === 'cannot_start')
-          ) {
-            const reason = error.message;
-            set((state) =>
-              updateChatTab(state, key, chatId, (entry) => ({
-                ...entry,
-                queuedMessages: entry.queuedMessages.map((message) =>
-                  message === launchMessage ? { ...message, reason } : message,
-                ),
-              })),
-            );
-          }
+        if (launchAccepted || !watcherDeliveryId) {
+          // A composer send keeps its full prompt and attachments in the queue
+          // for retry; so does a watcher delivery whose consumed prompt failed
+          // to commit, for the commit retry. Do not create a second copy in
+          // the composer.
           options?.onQueuedWithoutDispatch?.('renderer');
           return;
         }
+        // A rejected watcher delivery has a durable prompt outside this queue.
+        // Remove only its queued copy so the watcher can retry it.
         set((state) => {
           const currentWc = state.worktreeChats[key];
           if (!currentWc) return state;
@@ -2574,108 +2291,33 @@ export const createMessagingSlice: StateCreator<
         });
         options?.onDispatchRejected?.();
       };
-      if (
-        watcherDeliveryId ||
-        awaitsLaunch ||
-        options?.terminalPlanImplementation
-      ) {
+      if (watcherDeliveryId || options?.terminalPlanImplementation) {
         try {
           await terminalLaunch;
         } catch (error: unknown) {
-          rejectTerminalLaunch(error);
+          rejectTerminalLaunch();
           if (options?.throwOnDispatchFailure === true) throw error;
         }
       } else {
-        void terminalLaunch.catch((error: unknown) => {
-          rejectTerminalLaunch(error);
+        void terminalLaunch.catch(() => {
+          rejectTerminalLaunch();
         });
       }
       return;
     }
 
-    const localSubmission = local && isPersonalSend(options, inputMode);
-    const ownerDeparted = (id: string): void => {
-      if (!sameAccount()) return;
-      ownerChanged = true;
-      if (localSubmission && accountEpoch !== undefined)
-        holdLeavingSend({
-          projectId: sel.projectId,
-          worktreeId: sel.worktreeId,
-          chatId,
-          owner: accountEpoch,
-          userMessageId: id,
-          text,
-          fileReferences,
-          attachmentPaths,
-        });
-      set((state) =>
-        updateChatTab(state, key, chatId, (entry) => {
-          if (!isSameChat(tab, entry)) return entry;
-          const queued = entry.pendingQueueMessages?.find(
-            (row) => row.userMessageId === id,
-          )?.localSend;
-          return retireRemovedPendingTurn(
-            queued
-              ? clearAcceptedQueuedComposerAttachments(
-                  entry,
-                  queued.pendingAttachments ?? [],
-                  queued.revertAttachmentPath,
-                )
-              : entry,
-            id,
-          );
-        }),
-      );
-      releaseSendingLease(key, chatId, id);
-      options?.onOwnerChanged?.();
-    };
-
-    const keepLostText = (id: string): boolean =>
-      accountEpoch === undefined ||
-      keepLostReplyText(
-        chatId,
-        id,
-        { owner: accountEpoch, account: dispatchedAccount },
-        { text, fileReferences, attachmentPaths },
-      );
-
-    const retainLostReply = (id: string): boolean => {
-      noteLostReply(id);
-      set((state) =>
-        updateChatTab(state, key, chatId, (entry) => {
-          if (!isSameChat(tab, entry)) return entry;
-          const held = retainUnconfirmedSend(entry, id);
-          if (held === entry) return entry;
-          return withdrawQueuedSends(held, entry.queuedMessages);
-        }),
-      );
-      const current = get().worktreeChats[key]?.tabs.find(
-        (entry) => entry.id === chatId,
-      );
-      if (!sameAccount()) return false;
-      if (!current) keepLostText(id);
-      if (!current || !isSameChat(tab, current)) return false;
-      if (
-        current.pendingUserMessages?.some(
-          (row) => row.id === id && row.localSend?.unconfirmed,
-        ) ||
-        current.pendingQueueMessages?.some(
-          (row) => row.userMessageId === id && row.localSend?.unconfirmed,
-        )
-      ) {
-        if (!keepLostText(id)) set({ tabDraftSaveFailure: chatId });
-        options?.onDispatchUncertain?.();
-        return true;
-      }
-      releaseSendingLease(key, chatId, id);
-      notifyDispatchAccepted();
-      return false;
-    };
-
     const hasPendingInputDelivery =
       tab?.inputDelivery?.rows.some((row) =>
         ['sending', 'pending', 'cancelling'].includes(row.state),
       ) === true;
+    // Streaming sends and sends made while steering ownership is unresolved
+    // also hand off to the host queue. Plan feedback with an empty queue keeps
+    // the legacy immediate path below only when no delivery row owns the input
+    // window; once older rows are queued, feedback joins the queue to preserve
+    // FIFO order. A send still awaiting acknowledgement (sending lease) counts
+    // as a running turn, as its optimistic `streaming` status once did. So
+    // does a cloud turn that may still be starting, which no runtime names
+    // running yet: a send behind it waits in the web core's queue (CAN-6733).
     const cloudTurnStarting =
       isWebCoreScope(sel.projectId) &&
       useWebCoreStartingTurnStore.getState().byChat[
@@ -2692,7 +2334,7 @@ export const createMessagingSlice: StateCreator<
         cloudTurnStarting) &&
         (!tab.pendingPlanExit || tab.queuedMessages.length > 0))
     ) {
-      const userMessageId = options?.userMessageId ?? newComposerMessageId();
+      const userMessageId = options?.userMessageId ?? nextMsgId();
       const clearPendingQueuePresentation = (): void => {
         set((state) => {
           const scope = state.worktreeChats[key];
@@ -2726,63 +2368,52 @@ export const createMessagingSlice: StateCreator<
           };
         });
       };
-      const presentsQueue =
+      if (
         !isCoworkChatTarget(sel.projectId) &&
-        options?.assistantMode === undefined;
-      const submission: NonNullable<ChatTab['pendingQueueMessages']>[number] = {
-        userMessageId,
-        ...(localSubmission
-          ? {
-              localSend: {
-                pendingAttachments,
-                revertAttachmentPath,
-                ...(options?.textKeptByCaller && {
-                  textKeptByCaller: true as const,
-                }),
+        options?.assistantMode === undefined
+      )
+        set((state) => {
+          const scope = state.worktreeChats[key];
+          if (!scope) return state;
+          return {
+            worktreeChats: {
+              ...state.worktreeChats,
+              [key]: {
+                ...scope,
+                tabs: scope.tabs.map((entry) =>
+                  entry.id !== chatId
+                    ? entry
+                    : {
+                        ...handOffProvisionalFirstSendToQueue(
+                          entry,
+                          userMessageId,
+                        ),
+                        pendingQueueMessages: [
+                          ...(entry.pendingQueueMessages ?? []),
+                          {
+                            userMessageId,
+                            previousHostIds: entry.queuedMessages.flatMap(
+                              (row) =>
+                                row.hostQueueEntryId
+                                  ? [row.hostQueueEntryId]
+                                  : [],
+                            ),
+                            message: {
+                              text,
+                              fileReferences,
+                              attachmentPaths,
+                              attachmentPromptContexts,
+                              inputMode,
+                              pendingSend: true,
+                            },
+                          },
+                        ],
+                      },
+                ),
               },
-            }
-          : {}),
-        ...(!presentsQueue ? { hidden: true as const } : {}),
-        previousHostIds: tab.queuedMessages.flatMap((row) =>
-          row.hostQueueEntryId ? [row.hostQueueEntryId] : [],
-        ),
-        message: {
-          text,
-          fileReferences,
-          attachmentPaths,
-          attachmentPromptContexts,
-          inputMode,
-          pendingSend: true,
-        },
-      };
-      const presentQueue = (entry: ChatTab): ChatTab => {
-        let next = handOffProvisionalFirstSendToQueue(entry, userMessageId);
-        const echo = options?.eagerEcho;
-        if (echo) {
-          const pending = next.pendingUserMessages?.filter(
-            (row) => row !== echo,
-          );
-          next = {
-            ...next,
-            messages: next.messages.filter((row) => row !== echo),
-            pendingUserMessages: pending?.length ? pending : undefined,
-            pendingTurn:
-              next.pendingUserMessages?.includes(echo) &&
-              next.pendingTurn?.userMessageId === userMessageId
-                ? undefined
-                : next.pendingTurn,
+            },
           };
-        }
-        return {
-          ...next,
-          pendingQueueMessages: [
-            ...(next.pendingQueueMessages ?? []),
-            submission,
-          ],
-        };
-      };
-      if (presentsQueue || localSubmission)
-        set((state) => updateChatTab(state, key, chatId, presentQueue));
+        });
       const approvalCacheKey = approvalDefaultCacheKey(
         sel.projectId,
         sel.worktreeId,
@@ -2810,13 +2441,11 @@ export const createMessagingSlice: StateCreator<
           await streamingApprovalModeTransitions;
         }
       } catch {
-        if (!sameAccount()) return;
         clearPendingQueuePresentation();
         options?.onPreDispatchRejected?.();
         return;
       }
-      if (!sameAccount() || rejectIfObsolete(clearPendingQueuePresentation))
-        return;
+      if (rejectIfObsolete(clearPendingQueuePresentation)) return;
       const latestTabForSend =
         get().worktreeChats[key]?.tabs.find(
           (candidate) => candidate.id === chatId,
@@ -2860,6 +2489,10 @@ export const createMessagingSlice: StateCreator<
           };
         });
       };
+      // Reserve one-shot instructions before crossing the IPC boundary. The
+      // composer stays interactive while main accepts the first send, so a
+      // second rapid send must not snapshot the same directives. Rejections
+      // restore only the reserved IDs and preserve instructions added later.
       if (pendingSystemInstructionIdsForSend.length > 0) {
         set((state) => {
           const currentWc = state.worktreeChats[key];
@@ -2885,8 +2518,6 @@ export const createMessagingSlice: StateCreator<
       let authDependencyRefusalError: Error | undefined;
       if (options?.webCorePrincipalId !== undefined)
         bindWebCoreSend(userMessageId, options.webCorePrincipalId);
-      if (options?.webCoreAccountEpoch !== undefined)
-        bindWebCoreSendAccount(userMessageId, options.webCoreAccountEpoch);
       if (options?.webCoreSendPress !== undefined)
         attachCloudSendPress(userMessageId, options.webCoreSendPress);
       if (options?.webCoreCommandId !== undefined)
@@ -2895,6 +2526,8 @@ export const createMessagingSlice: StateCreator<
         clearPendingQueuePresentation();
         return;
       }
+      // A steer request names the turn the person saw running. Sent only
+      // while this chat still runs that turn; otherwise the message queues.
       const steerIntent = steerIntentForLiveTurn(
         options?.steerIntent,
         get().runtimeByChatId[chatId]?.activeTurn?.userMessageId,
@@ -2905,9 +2538,7 @@ export const createMessagingSlice: StateCreator<
             steerTurnId: steerIntent.steerTurnId,
           }
         : {};
-      const freshChoice = takeFreshSessionChoice(set, key, chatId);
-      if (!sameAccount()) return;
-      const sending = sendToBackend({
+      const hostQueueDispatch = sendToBackend({
         ...(options?.assistantMode
           ? { assistantMode: options.assistantMode }
           : {}),
@@ -2934,12 +2565,6 @@ export const createMessagingSlice: StateCreator<
         thinkingLevel: latestTabForSend.thinkingLevel,
         model: latestTabForSend.model,
         sdkSessionId: latestTabForSend.sdkSessionId,
-        ...(startsFreshSession({
-          sessionId: latestTabForSend.sdkSessionId,
-          choice: freshChoice,
-        })
-          ? { startFreshSession: true as const }
-          : {}),
         globalInstructionsSnapshot: latestTabForSend.globalInstructionsSnapshot,
         ...(pendingSystemInstructionsForSend.length
           ? {
@@ -2959,6 +2584,8 @@ export const createMessagingSlice: StateCreator<
         options.hiddenContext.kind !== 'agent-sender-context'
           ? { hiddenContext: options.hiddenContext }
           : {}),
+        // Persisted with the host-queue entry, so the turn that eventually
+        // dispatches it still carries the plan captured with the message.
         ...(options?.activePlan ? { activePlan: options.activePlan } : {}),
         ...(options?.contextProjectId
           ? { contextProjectId: options.contextProjectId }
@@ -2975,34 +2602,28 @@ export const createMessagingSlice: StateCreator<
         ...(options?.packageOverlay
           ? { packageOverlay: options.packageOverlay }
           : {}),
-        ...(latestTabForSend.aiCreditsRouting?.active
-          ? { aiCreditsRouting: latestTabForSend.aiCreditsRouting }
+        ...(tab.aiCreditsRouting?.active
+          ? { aiCreditsRouting: tab.aiCreditsRouting }
           : {}),
-        ...(latestTabForSend.subscriptionBillingOverride
+        ...(tab.subscriptionBillingOverride
           ? { subscriptionBillingOverride: true }
           : {}),
-        ...(statesBilling && options?.pressedBilling
-          ? { billing: options.pressedBilling }
-          : {}),
-        ...(latestTabForSend.modelSelectionMode === 'auto'
+        ...(tab.modelSelectionMode === 'auto'
           ? { modelSelectionMode: 'auto' as const }
           : {}),
         ...steerIntentForSend,
-      });
-      let answered = false;
-      const stopWatchingQueue = options?.onOwnerChanged
-        ? watchLocalSendOwner(options.localAccountEpoch, sameAccount)
-        : undefined;
-      const hostQueueDispatch = spendFreshSessionChoice(
-        set,
-        { key, chatId },
-        freshChoice,
-        sending,
-      )
+      })
         .then((sendResult) => {
-          answered = true;
-          if (!sameAccount()) return;
-          if (sendResult?.ownerChanged) return ownerDeparted(userMessageId);
+          // CAN-1814 PR 7. The host refused this follow-up outright rather
+          // than queueing it — its required dependency is known-broken. It
+          // never entered the queue, so the composer attachments that produced
+          // it must NOT be consumed, and the transcript gets the same
+          // `AuthRecoveryCard` the immediate-dispatch path renders. The card
+          // is appended without failing the tab: the renderer took this branch
+          // because it believed a turn was streaming, and ending someone
+          // else's turn is not this send's to do.
+          // Main held this watcher delivery at ingress and keeps its outbox;
+          // drop only the local copy so a later resume can redeliver it.
           if (sendResult?.watcherDeliveryHeld) {
             clearPendingQueuePresentation();
             restoreReservedSystemInstructions();
@@ -3015,21 +2636,14 @@ export const createMessagingSlice: StateCreator<
           }
           const refusedAuthDependencies = sendResult?.refusedAuthDependencies;
           if (refusedAuthDependencies) {
-            const returned = options?.onPreDispatchRejected?.(
-              refusedAuthDependencies,
-            );
-            if (returned !== false) clearPendingQueuePresentation();
+            clearPendingQueuePresentation();
             restoreReservedSystemInstructions();
             applyAuthDependencyRefusal(
               set,
               key,
               chatId,
               refusedAuthDependencies,
-              {
-                failTab: false,
-                owner: localSubmission ? accountEpoch : undefined,
-                ...(returned === true ? { returnedId: userMessageId } : {}),
-              },
+              { failTab: false },
             );
             options?.onDispatchRejected?.(refusedAuthDependencies);
             if (options?.throwOnDispatchFailure === true)
@@ -3038,18 +2652,20 @@ export const createMessagingSlice: StateCreator<
               );
             return;
           }
+          // CAN-6701. Refused before anything was saved: the follow-up never
+          // entered the queue, so its draft goes back to the composer. A
+          // composer that moved on can't take it back; then the follow-up
+          // stays shown where it was, so its text is never lost.
           const refusedSend = sendResult?.refusedSend;
           if (refusedSend) {
-            const restored =
-              !refusedSend.saved &&
-              options?.onPreDispatchRejected?.(refusedSend) === true;
-            if (restored || refusedSend.saved) clearPendingQueuePresentation();
+            const restored = options?.onPreDispatchRejected?.() === true;
+            if (restored) clearPendingQueuePresentation();
             restoreReservedSystemInstructions();
             options?.onDispatchRejected?.(refusedSend);
             set((state) =>
               updateChatTab(state, key, chatId, (entry) => ({
                 ...entry,
-                sendRefusal: sendRefusalText(refusedSend),
+                sendRefusal: refusedSend.message,
               })),
             );
             if (options?.throwOnDispatchFailure === true)
@@ -3061,8 +2677,12 @@ export const createMessagingSlice: StateCreator<
               .getState()
               .addToast(sendResult.modelRoutingNotice, 'info');
           }
-          if (!presentsQueue && localSubmission)
-            clearPendingQueuePresentation();
+          // The host accepted this follow-up into its queue, so consume the
+          // attachment state that produced it just like the renderer-local
+          // queue paths do. Remove only the submitted instances: the composer
+          // is still interactive while IPC is pending, and a newly added
+          // attachment, including one re-added at the same path, must remain
+          // available for the next message.
           set((state) => {
             const currentWc = state.worktreeChats[key];
             if (!currentWc) return state;
@@ -3090,6 +2710,10 @@ export const createMessagingSlice: StateCreator<
               worktreeChats: { ...state.worktreeChats, [key]: updated },
             };
           });
+          // The host now owns the message: retire any provider usage-limit
+          // banner exactly like the immediate-dispatch path does — but only
+          // once main has accepted the send, so a failed IPC leaves the
+          // banner (and the user's context) intact.
           clearUsageLimitBannerForDispatchedUserMessage(
             sel.projectId,
             sel.worktreeId,
@@ -3097,19 +2721,20 @@ export const createMessagingSlice: StateCreator<
             set,
             { kind: 'turn_started', turnId: userMessageId },
           );
-          notifyDispatchAccepted();
+          options?.onDispatchAccepted?.();
+          // The host queue -- not this send -- now represents the message, so
+          // an eager caller's provisional echo would otherwise render beside
+          // the queued row.
           options?.onQueuedWithoutDispatch?.('host');
         })
         .catch((error: unknown) => {
-          if (!sameAccount()) {
-            if (localSubmission && localDispatchStarted && !answered)
-              keepLostText(userMessageId);
-            return;
-          }
           if (pairedFenceMoved()) {
             clearPendingQueuePresentation();
             return;
           }
+          // A paired send whose account check didn't settle in time
+          // (CAN-8042): nothing was sent, its text is dropped, and the
+          // composer says why.
           if (error instanceof PairedAccountCheckTimeoutError) {
             clearPendingQueuePresentation();
             restoreReservedSystemInstructions();
@@ -3121,52 +2746,38 @@ export const createMessagingSlice: StateCreator<
             );
             return;
           }
-          const uncertain =
-            localSubmission && localDispatchStarted && !answered;
-          if (uncertain) {
-            if (!retainLostReply(userMessageId)) {
-              if (sameAccount()) options?.onQueuedWithoutDispatch?.('host');
-              return;
-            }
-          } else {
-            const current = get().worktreeChats[key]?.tabs.find(
-              (entry) => entry.id === chatId,
-            );
-            if (
-              !isCoworkChatTarget(sel.projectId) &&
-              options?.assistantMode === undefined &&
-              adoptableProvisionalFirstSend(current, userMessageId)?.phase ===
-                'queued' &&
-              !current?.pendingQueueMessages?.some(
-                (pending) => pending.userMessageId === userMessageId,
-              )
-            ) {
-              notifyDispatchAccepted();
-              options?.onQueuedWithoutDispatch?.('host');
-              return;
-            }
-            clearPendingQueuePresentation();
-            restoreReservedSystemInstructions();
-            options?.onDispatchRejected?.();
-          }
+          const current = get().worktreeChats[key]?.tabs.find(
+            (entry) => entry.id === chatId,
+          );
+          // A canonical queue/message acknowledgement already consumed our
+          // pending row. A later transport rejection cannot undo acceptance.
           if (
-            !options?.suppressDispatchErrorToast &&
-            (uncertain ||
-              !raiseActionFailureOnScreen(
-                [
-                  chatFailurePlace({
-                    projectId: sel.projectId,
-                    worktreeId: sel.worktreeId,
-                    chatId,
-                  }),
-                ],
-                {
-                  source: 'chat-send',
-                  message: "Couldn't send your message.",
-                  caught: error,
-                },
-              ))
+            !isCoworkChatTarget(sel.projectId) &&
+            options?.assistantMode === undefined &&
+            adoptableProvisionalFirstSend(current, userMessageId)?.phase ===
+              'queued' &&
+            !current?.pendingQueueMessages?.some(
+              (pending) => pending.userMessageId === userMessageId,
+            )
           ) {
+            options?.onDispatchAccepted?.();
+            options?.onQueuedWithoutDispatch?.('host');
+            return;
+          }
+          clearPendingQueuePresentation();
+          restoreReservedSystemInstructions();
+          // A host-queue send that never reaches main would otherwise vanish
+          // with no queued row on either side. Surface a user-visible signal
+          // (non-disruptive toast — the active turn keeps streaming) instead of
+          // only logging; full re-queue/rollback is tracked by CAN-1429.
+          // eslint-disable-next-line no-console
+          console.error(
+            '[chatStore] host-queue send failed to reach main',
+            error,
+          );
+          // The toast can appear while another chat is in view, so its header
+          // names the chat's workspace and worktree and a click opens the chat.
+          if (!options?.suppressDispatchErrorToast) {
             const { meta, onClick } = getChatToastAttribution({
               projectId: sel.projectId,
               worktreeId: sel.worktreeId,
@@ -3174,38 +2785,25 @@ export const createMessagingSlice: StateCreator<
             });
             useGitHubStore
               .getState()
-              .addToast(
-                uncertain
-                  ? LOCAL_DELIVERY_UNKNOWN
-                  : "Couldn't send your message.",
-                'error',
-                onClick,
-                {
-                  ...meta,
-                  ...(uncertain
-                    ? {
-                        forceInApp: true,
-                        suppressOsNotification: true,
-                        localSendNotice: userMessageId,
-                      }
-                    : {}),
-                  caught: error,
-                },
-              );
-            if (uncertain) followLocalSendNotice(key, chatId, userMessageId);
+              .addToast("Couldn't send your message.", 'error', onClick, {
+                ...meta,
+                caught: error,
+              });
           }
+          options?.onDispatchRejected?.();
           if (options?.throwOnDispatchFailure === true) {
             throw error;
           }
-        })
-        .finally(stopWatchingQueue);
-      if (options?.throwOnDispatchFailure || options?.awaitHostQueueDispatch) {
+        });
+      if (options?.throwOnDispatchFailure === true) {
         await hostQueueDispatch;
         if (authDependencyRefusalError) throw authDependencyRefusalError;
       }
       return;
     }
 
+    // Adopting a presented Home first send keeps its submission time, so the
+    // turn's elapsed time does not restart at dispatch (CAN-4742).
     const adoptedFirstSend = adoptableProvisionalFirstSend(
       get().worktreeChats[key]?.tabs.find((entry) => entry.id === chatId),
       options?.userMessageId,
@@ -3252,7 +2850,7 @@ export const createMessagingSlice: StateCreator<
     const newChatStartedWatcherFiredAt = new Date(now).toISOString();
 
     const userMsg: ChatMessage = {
-      id: options?.userMessageId ?? newComposerMessageId(),
+      id: options?.userMessageId ?? nextMsgId(),
       role: 'user',
       blocks: [
         ...(fileReferences && fileReferences.length > 0
@@ -3274,6 +2872,9 @@ export const createMessagingSlice: StateCreator<
     const automationInfoMsg: ChatMessage | null =
       options?.initiationSource === 'automation'
         ? {
+            // Same turn-derived id main commits the banner under
+            // (`automationInfoMessageId`), so the canonical copy replaces this
+            // optimistic one instead of rendering beside it.
             id: `${userMsg.id}-automation-info`,
             role: 'system',
             blocks: [
@@ -3292,16 +2893,13 @@ export const createMessagingSlice: StateCreator<
     const timerMsg: ChatMessage = {
       id: nextMsgId(),
       role: 'system',
-      blocks: [
-        {
-          type: 'turn_timer',
-          startedAt: adoptedFirstSend?.retryStartedAt ?? now,
-          completedAt: null,
-        },
-      ],
+      blocks: [{ type: 'turn_timer', startedAt: now, completedAt: null }],
       timestamp: now,
     };
 
+    // Where canonical runtime owns status, the send shows as starting through
+    // a lease until main acknowledges the turn; legacy scopes keep the
+    // optimistic status write.
     const sendingLease = isScopeRevisionedLive(
       get(),
       sel.projectId,
@@ -3310,10 +2908,9 @@ export const createMessagingSlice: StateCreator<
       ? createSendingLease(userMsg.id, 'send', now)
       : undefined;
     if (!sendingLease) tagStatusWrite(chatId, 'send');
+    /** The title this send generated, and the one it replaced. */
     let generatedTitle:
-      | (Pick<ChatTab, 'title' | 'automaticTitleState'> & {
-          readonly before: Partial<ChatTab>;
-        })
+      | { readonly title: string; readonly before: Partial<ChatTab> }
       | undefined;
     set((state) => {
       const currentWc = state.worktreeChats[key];
@@ -3322,6 +2919,9 @@ export const createMessagingSlice: StateCreator<
       const updatedTabs = currentWc.tabs.map((tab) => {
         if (tab.id !== chatId) return tab;
 
+        // Generate title from the first user message only for default-titled
+        // tabs. Explicit titles such as failed-pipeline debug tabs must
+        // survive the initial prompt send.
         const isFirstMessage = tab.messages.every(
           (message) => message.id === userMsg.id,
         );
@@ -3330,7 +2930,7 @@ export const createMessagingSlice: StateCreator<
           : null;
         if (titlePatch)
           generatedTitle = {
-            ...titlePatch,
+            title: titlePatch.title,
             before: {
               title: tab.title,
               automaticTitleState: tab.automaticTitleState,
@@ -3342,6 +2942,8 @@ export const createMessagingSlice: StateCreator<
           ...titlePatch,
           ...(sendingLease ? { sendingLease } : { status: 'streaming' }),
           proposalMode: nextCodexProposalMode ?? tab.proposalMode,
+          // Main retires the request with the accepted turn; drop it here too
+          // so no fallback can still approve it (CAN-5431).
           ...(retiresSupersededPlanExit(tab)
             ? {
                 pendingPlanExit: undefined,
@@ -3365,7 +2967,7 @@ export const createMessagingSlice: StateCreator<
               : [userMsg]),
             timerMsg,
           ],
-          ...(sendingLease || localSubmission
+          ...(isScopeRevisionedLive(get(), sel.projectId, sel.worktreeId)
             ? {
                 pendingTurn: {
                   userMessageId: userMsg.id,
@@ -3375,32 +2977,13 @@ export const createMessagingSlice: StateCreator<
                   ...(tab.pendingUserMessages ?? []).filter(
                     (message) => message.id !== userMsg.id,
                   ),
-                  localSubmission
-                    ? {
-                        ...userMsg,
-                        localSend: {
-                          timerId: timerMsg.id,
-                          personal: true as const,
-                          ...(options?.textKeptByCaller && {
-                            textKeptByCaller: true as const,
-                          }),
-                          optimisticStreaming: !sendingLease,
-                          ...(titlePatch
-                            ? {
-                                ownedTitle: titlePatch,
-                                priorTitle: {
-                                  title: tab.title,
-                                  automaticTitleState: tab.automaticTitleState,
-                                },
-                              }
-                            : {}),
-                        },
-                      }
-                    : userMsg,
+                  userMsg,
                 ],
               }
             : adoptedFirstSend
               ? {
+                  // The real timer is in the transcript now; retire only the
+                  // adopted echo's renderer bridge.
                   pendingTurn:
                     tab.pendingTurn?.userMessageId === userMsg.id
                       ? undefined
@@ -3427,6 +3010,7 @@ export const createMessagingSlice: StateCreator<
           sendRefusal: undefined,
           cancelRequestedByUser: undefined,
           cloudStop: undefined,
+          // A new turn supersedes any stopped turn's Resume offer (CAN-3137).
           stoppedTurnResume: undefined,
           lastEventAt: now,
         };
@@ -3467,10 +3051,16 @@ export const createMessagingSlice: StateCreator<
       );
     }
 
-    const reconcileRejectedPlanExit = async (lost = false): Promise<void> => {
-      if (!sameAccount() || !retiresSupersededPlanExit(tab)) return;
+    /**
+     * Set when the host REFUSED this send on a broken auth dependency
+     * (CAN-1814 PR 7). Declared outside the try because the refusal renders its
+     * own card and must not also be rendered as a generic error by the catch
+     * below.
+     */
+    const reconcileRejectedPlanExit = async (): Promise<void> => {
+      if (!retiresSupersededPlanExit(tab)) return;
       if (isScopeRevisionedLive(get(), sel.projectId, sel.worktreeId)) {
-        if (lost) return;
+        // The revision-guarded snapshot path owns ordering and request maps.
         get().refreshChatScopeRevisioned(sel.projectId, sel.worktreeId);
         await waitForChatScopeLive(sel.projectId, sel.worktreeId);
         return;
@@ -3478,11 +3068,9 @@ export const createMessagingSlice: StateCreator<
       const file = await chatBackendFor(sel)
         .chat.loadTabs(sel)
         .catch(() => undefined);
-      if (!ownsLocalSend(options?.localAccountEpoch)) return;
       const canonical = file?.tabs.find((entry) => entry.id === chatId);
       if (
         !canonical?.pendingPlanExit ||
-        (lost && canonical.latestRevisionNumber !== tab.latestRevisionNumber) ||
         canonical.pendingPlanExitRequestId !== tab.pendingPlanExitRequestId ||
         canonical.trackedPlanId !== tab.trackedPlanId
       )
@@ -3495,13 +3083,6 @@ export const createMessagingSlice: StateCreator<
         if (
           !current ||
           !entry ||
-          (lost &&
-            (entry.createdAt !== tab.createdAt ||
-              entry.latestRevisionNumber !== tab.latestRevisionNumber ||
-              state.chatStateSync[key] !== undefined ||
-              !entry.pendingUserMessages?.some(
-                (row) => row.id === userMsg.id && row.localSend?.unconfirmed,
-              ))) ||
           entry.messages
             .slice()
             .reverse()
@@ -3534,26 +3115,10 @@ export const createMessagingSlice: StateCreator<
     };
     const clearPendingUserPresentation = (
       cancelledBeforeDispatch = false,
-      refused = false,
     ): void => {
       set((state) => {
         const scope = state.worktreeChats[key];
         if (!scope) return state;
-        if (refused && localSubmission) {
-          const entry = scope.tabs.find((candidate) => candidate.id === chatId);
-          const pending = entry?.pendingUserMessages?.find(
-            (row) => row.id === userMsg.id,
-          )?.localSend;
-          const echo = entry?.messages.find((row) => row.id === userMsg.id);
-          if (pending && echo)
-            rememberRefusal(
-              echo,
-              accountEpoch,
-              entry?.provisionalFirstSend?.userMessageId === userMsg.id
-                ? entry.provisionalFirstSend
-                : pending,
-            );
-        }
         return {
           worktreeChats: {
             ...state.worktreeChats,
@@ -3573,14 +3138,6 @@ export const createMessagingSlice: StateCreator<
                           : entry,
                         userMsg.id,
                       ),
-                      ...(cancelledBeforeDispatch &&
-                      generatedTitle &&
-                      !entry.customTitle &&
-                      entry.title === generatedTitle.title &&
-                      entry.automaticTitleState ===
-                        generatedTitle.automaticTitleState
-                        ? generatedTitle.before
-                        : {}),
                       pendingTurn:
                         entry.pendingTurn?.userMessageId === userMsg.id
                           ? undefined
@@ -3612,7 +3169,6 @@ export const createMessagingSlice: StateCreator<
     let routingStartedAt: number | undefined;
     let cancelledSendNotified = false;
     let hostDispatchStarted = false;
-    let immediateAnswered = false;
     const clearRoutingMarker = (): void => {
       if (routingStartedAt === undefined) return;
       set((state) => {
@@ -3636,11 +3192,19 @@ export const createMessagingSlice: StateCreator<
         };
       });
     };
+    /**
+     * Undo the presentation of a send stopped before it reached its host.
+     * Leave any newer turn's Stop marker and title alone.
+     */
     const rollBackUnsentSend = (refusal?: string): void => {
       set((state) =>
         updateChatTab(state, key, chatId, (entry) => ({
           ...entry,
           ...(sendingLease ? {} : { status: tab.status, error: tab.error }),
+          ...(generatedTitle !== undefined &&
+          entry.title === generatedTitle.title
+            ? generatedTitle.before
+            : {}),
           messages: entry.messages.filter(
             (message) =>
               message.id !== userMsg.id && message.id !== timerMsg.id,
@@ -3663,12 +3227,10 @@ export const createMessagingSlice: StateCreator<
       withdrawUnsent = false,
       hostFailure?: { error: unknown },
     ): Promise<void> => {
-      if (!sameAccount() || pairedFenceMoved()) return;
       clearRoutingMarker();
       if (pairedFence !== undefined || withdrawUnsent) rollBackUnsentSend();
       clearPendingUserPresentation(!hostDispatchStarted);
       await reconcileRejectedPlanExit();
-      if (!sameAccount()) return;
       if (
         !cancelledSendNotified &&
         !refusedAuthDependencies &&
@@ -3689,6 +3251,7 @@ export const createMessagingSlice: StateCreator<
         isCoworkChatTarget(sel.projectId) &&
         !chatTabHasConversationContent(tab)
       ) {
+        // Main validates the first cowork route from the persisted tab.
         await get().flushWorktreeTabs(sel.projectId, sel.worktreeId);
       }
 
@@ -3702,6 +3265,7 @@ export const createMessagingSlice: StateCreator<
         await postFlushApprovalModeTransitions;
       }
 
+      // Pass planMode so the session is created with the correct permission mode
       let currentTab = get().worktreeChats[key]?.tabs.find(
         (t) => t.id === chatId,
       );
@@ -3723,7 +3287,11 @@ export const createMessagingSlice: StateCreator<
         approvalModeForSend = latestTab?.approvalMode ?? resolvedMode;
       }
 
-      if (!sameAccount()) return;
+      // Phase F5: if a managed Claude Code terminal is alive for this chat
+      // we must hand the SDK session back to the Canopy-native runtime BEFORE
+      // calling chat.sendMessage. Running both owners against the same
+      // sdkSessionId would race; if cleanup fails we surface an error
+      // instead of forging ahead.
       const claudeTerminalSnapshot = useClaudeTerminalStore
         .getState()
         .getStateForChat(sel.projectId, sel.worktreeId, chatId);
@@ -3756,6 +3324,9 @@ export const createMessagingSlice: StateCreator<
       }
 
       if (isWebCoreScope(sel.projectId)) {
+        // A cloud task this window opened before the web core created it
+        // takes the send once it exists; one whose create failed hands the
+        // draft back (CAN-6098).
         const created = await taskCreationSettled(sel).then(
           () => true,
           () => false,
@@ -3764,9 +3335,15 @@ export const createMessagingSlice: StateCreator<
           await rejectCancelledSend();
           return;
         }
+        // A cloud chat's turn runs with the selection the user just saved.
+        // A Stop while that save lands withdraws the send below (CAN-6335).
         await selectionSaveSettled(chatId);
       }
 
+      // A picker change can start during cowork persistence, default lookup,
+      // or Claude terminal handoff. Wait for the latest transition after all
+      // of those awaits, then derive the payload from fresh tab state with no
+      // remaining async gap before chat.sendMessage.
       const preDispatchApprovalModeTransitions =
         waitForPendingApprovalModeTransitions(
           sel.projectId,
@@ -3779,7 +3356,6 @@ export const createMessagingSlice: StateCreator<
       currentTab = get().worktreeChats[key]?.tabs.find(
         (candidate) => candidate.id === chatId,
       );
-      if (!sameAccount()) return;
       const obsolete = cannotSubmit();
       if (preparation.cancelled || obsolete) {
         await rejectCancelledSend(obsolete);
@@ -3789,6 +3365,9 @@ export const createMessagingSlice: StateCreator<
         currentTab?.approvalMode ??
         get().approvalDefaultsCache[approvalCacheKey] ??
         approvalModeForSend;
+      // Only the one-shot marker activates a snapshot anchor. Durable fork
+      // provenance can survive archive/restore and must not truncate a later
+      // resumed session back to the original fork point.
       const resumePointRequired =
         currentTab?.forkedFrom?.resumePointRequired === true &&
         currentTab.claudeForkSessionOnNextSend === true &&
@@ -3797,10 +3376,10 @@ export const createMessagingSlice: StateCreator<
         currentTab?.claudeForkSessionOnNextSend &&
         sdkSessionIdForSend &&
         resumePointRequired
-          ? resolveClaudeForkResume(
+          ? resolveClaudeForkResumePoint(
               currentTab.messages,
               currentTab.forkedFrom?.atMessageId,
-            )?.resumeAt
+            )
           : undefined;
       const claudeForkStartsFresh =
         Boolean(sdkSessionIdForSend) &&
@@ -3848,21 +3427,11 @@ export const createMessagingSlice: StateCreator<
       preparation.dispatched = true;
       if (options?.webCorePrincipalId !== undefined)
         bindWebCoreSend(userMsg.id, options.webCorePrincipalId);
-      if (options?.webCoreAccountEpoch !== undefined)
-        bindWebCoreSendAccount(userMsg.id, options.webCoreAccountEpoch);
       if (options?.webCoreSendPress !== undefined)
         attachCloudSendPress(userMsg.id, options.webCoreSendPress);
       if (options?.webCoreCommandId !== undefined)
         attachCloudSendCommand(userMsg.id, options.webCoreCommandId);
-      const freshChoice = takeFreshSessionChoice(set, key, chatId);
-      const startsFresh = startsFreshSession({
-        sessionId: safeSdkSessionIdForSend,
-        choice: freshChoice,
-        noSafeForkPoint: claudeForkStartsFresh,
-        leavesEmptyTerminal: shouldClearFreshClaudeTerminalHandoff,
-      });
-      if (!sameAccount()) return;
-      const sending = sendToBackend({
+      const sendResult = await sendToBackend({
         projectId: sel.projectId,
         worktreeId: sel.worktreeId,
         chatId,
@@ -3893,6 +3462,9 @@ export const createMessagingSlice: StateCreator<
               codexReconstructionSeedId: currentTab.codexReconstructionSeedId,
             }
           : {}),
+        // Only truncated forks require a point-in-time anchor. Whole-history
+        // forks and import/restore continuations retain the ordinary plain
+        // fork resume path when no resume-point marker is present.
         ...(currentTab?.claudeForkSessionOnNextSend && safeSdkSessionIdForSend
           ? {
               claudeForkSession: true,
@@ -3900,7 +3472,6 @@ export const createMessagingSlice: StateCreator<
             }
           : {}),
         ...(claudeForkStartsFresh ? { claudeForkStartsFresh: true } : {}),
-        ...(startsFresh ? { startFreshSession: true as const } : {}),
         pluginSelections: currentTab?.pluginSelections,
         deferredToolsAllowed: currentTab?.deferredToolsAllowed !== false,
         providerType: currentTab?.providerType,
@@ -3945,28 +3516,27 @@ export const createMessagingSlice: StateCreator<
         ...(currentTab?.subscriptionBillingOverride
           ? { subscriptionBillingOverride: true }
           : {}),
-        ...(statesBilling && options?.pressedBilling
-          ? { billing: options.pressedBilling }
-          : {}),
+        // Captured WITH the accepted message so a queued turn cannot be
+        // reinterpreted at dequeue: main routes against this value, not against
+        // whatever the composer shows by the time the queue drains.
         ...(currentTab?.modelSelectionMode === 'auto'
           ? { modelSelectionMode: 'auto' as const }
           : {}),
       });
-      const sendResult = await spendFreshSessionChoice(
-        set,
-        { key, chatId },
-        freshChoice,
-        sending,
-      );
-      immediateAnswered = true;
-      if (!sameAccount()) return;
       clearRoutingMarker();
-      if (sendResult?.ownerChanged) return ownerDeparted(userMsg.id);
+      // CAN-1814 PR 7. The host refused this send before writing anything
+      // durable, and told us exactly which dependencies are broken. Render the
+      // refusal where the user is already looking -- in the transcript, under
+      // the message that was refused -- as the same `AuthRecoveryCard` the
+      // mid-turn path shows, rather than as a sentence they cannot act on.
+      //
+      // `authFailures` (not `authFailure`) is always used, even for a single
+      // blocker: the plural field is the one that survives a multi-blocker
+      // refusal, and `readAuthDependencyFailures` reads both.
       if (sendResult?.watcherDeliveryHeld) {
         watcherDeliveryHeld = true;
         clearPendingUserPresentation();
         await reconcileRejectedPlanExit();
-        if (!sameAccount()) return;
         options?.onDispatchRejected?.();
         if (options?.throwOnDispatchFailure === true) {
           throw new Error('Watcher delivery is held.');
@@ -3975,41 +3545,44 @@ export const createMessagingSlice: StateCreator<
       }
       refusedAuthDependencies = sendResult?.refusedAuthDependencies;
       if (refusedAuthDependencies) {
-        const returned =
-          options?.onPreDispatchRejected?.(refusedAuthDependencies) === true;
-        clearPendingUserPresentation(returned, !returned);
+        clearPendingUserPresentation();
         await reconcileRejectedPlanExit();
-        if (!sameAccount()) return;
         applyAuthDependencyRefusal(set, key, chatId, refusedAuthDependencies, {
           failTab: true,
-          owner: localSubmission ? accountEpoch : undefined,
-          timerId: timerMsg.id,
           startsNewTrackedChat,
-          ...(returned ? { returnedId: userMsg.id } : {}),
         });
         options?.onDispatchRejected?.(refusedAuthDependencies);
+        // A refusal IS a delivery failure for callers that asked to hear about
+        // one (App Advisor watcher delivery acks the outcome upstream), so
+        // honour `throwOnDispatchFailure`. The catch below rethrows it
+        // untouched rather than stacking a second error message on the card.
         if (options?.throwOnDispatchFailure === true) {
           throw new Error(refusedAuthDependencies.message);
         }
+        // Everything below is dispatch bookkeeping — retiring the usage-limit
+        // banner, consuming pending system instructions, announcing
+        // acceptance. A refused send dispatched nothing, so none of it applies.
         return;
       }
+      // CAN-6701. The host refused this send before saving anything, for a
+      // stable reason (an enforced organization gateway). Hand the draft and
+      // its attachments back and say why, as a refused cloud send does. A
+      // composer that moved on can't take it back; then the send fails like
+      // any other, so the message is never lost.
       refusedSend = sendResult?.refusedSend;
       if (refusedSend) {
-        const message = sendRefusalText(refusedSend);
+        const message = refusedSend.message;
         const ollamaUnavailable = refusedSend.code === 'ollama_unavailable';
         if (ollamaUnavailable)
           useOllamaConnectionBannerStore
             .getState()
             .showUnavailable(ollamaBannerTarget);
-        const restored =
-          !refusedSend.saved &&
-          options?.onPreDispatchRejected?.(refusedSend) === true;
+        const restored = options?.onPreDispatchRejected?.() === true;
         if (!restored) throw new Error(message);
         sendRefused = true;
         options?.onDispatchRejected?.(refusedSend);
-        await reconcileRejectedPlanExit();
-        if (!sameAccount()) return;
         clearPendingUserPresentation(true);
+        await reconcileRejectedPlanExit();
         set((state) =>
           updateChatTab(state, key, chatId, (entry) => ({
             ...entry,
@@ -4031,8 +3604,8 @@ export const createMessagingSlice: StateCreator<
       }
       if (sendResult?.disposition === 'already_accepted') {
         clearPendingUserPresentation();
+        // This replay starts no turn. Keep a review published since the original send.
         await reconcileRejectedPlanExit();
-        if (!sameAccount()) return;
         set((state) => {
           const wc2 = state.worktreeChats[key];
           if (!wc2) return state;
@@ -4042,6 +3615,8 @@ export const createMessagingSlice: StateCreator<
               (message) => message.id !== timerMsg.id,
             );
             if (messages.length === entry.messages.length) return entry;
+            // Canonical runtime already projects status for a lease-backed
+            // send; only the legacy optimistic write needs undoing.
             return {
               ...entry,
               ...(sendingLease ? {} : { status: tab.status, error: tab.error }),
@@ -4055,10 +3630,10 @@ export const createMessagingSlice: StateCreator<
             },
           };
         });
-        notifyDispatchAccepted();
+        options?.onDispatchAccepted?.();
         return;
       }
-      if (localSubmission && !sendingLease) clearPendingUserPresentation();
+      // Main accepted the send: from here canonical runtime alone decides.
       if (sendingLease)
         releaseSendingLease(key, chatId, sendingLease.userMessageId);
       clearUsageLimitBannerForDispatchedUserMessage(
@@ -4090,17 +3665,18 @@ export const createMessagingSlice: StateCreator<
           };
         });
       }
-      notifyDispatchAccepted();
+      options?.onDispatchAccepted?.();
     } catch (err) {
-      if (!sameAccount()) {
-        if (localSubmission && localDispatchStarted && !immediateAnswered)
-          keepLostText(userMsg.id);
-        return;
-      }
+      // Pressed under another account or pairing, or before One Window was
+      // turned off: nothing was sent, and its text goes back to no composer.
       if (pairedFenceMoved()) {
         rollBackUnsentSend();
         return;
       }
+      // A paired send whose account check didn't settle in time
+      // (CAN-8042): nothing was sent, its text is dropped, and the composer
+      // says why. Stop pressed while it waited is the same, without the
+      // notice.
       if (err instanceof PairedAccountCheckTimeoutError) {
         hostDispatchStarted = false;
         rollBackUnsentSend(err.message);
@@ -4112,6 +3688,10 @@ export const createMessagingSlice: StateCreator<
         await rejectCancelledSend();
         return;
       }
+      // Refused before it went, because that computer ended the session
+      // (CAN-8711): nothing was sent, so its text goes back to the composer.
+      // A composer edited meanwhile doesn't take it: it stays below as a
+      // failed send instead.
       if (
         pairedFence !== undefined &&
         !cancelledSendNotified &&
@@ -4126,23 +3706,8 @@ export const createMessagingSlice: StateCreator<
         return;
       }
       if (cancelledSendNotified && !hostDispatchStarted) throw err;
-      clearRoutingMarker();
-      const notStarted = turnNotStarted(err);
-      if (
-        localSubmission &&
-        localDispatchStarted &&
-        !immediateAnswered &&
-        !notStarted
-      ) {
-        const retained = retainLostReply(userMsg.id);
-        if (retained && retiresSupersededPlanExit(tab))
-          void reconcileRejectedPlanExit(true);
-        if (retained && options?.throwOnDispatchFailure === true) throw err;
-        return;
-      }
       if (
         preparation.cancelled &&
-        !refusedSend &&
         (!adoptedFirstSend || !hostDispatchStarted)
       ) {
         await rejectCancelledSend(
@@ -4151,13 +3716,12 @@ export const createMessagingSlice: StateCreator<
         );
         return;
       }
+      clearRoutingMarker();
       if (
         adoptedFirstSend &&
-        !notStarted &&
         !refusedAuthDependencies &&
         !watcherDeliveryHeld &&
-        !sendRefused &&
-        !refusedSend?.saved
+        !sendRefused
       ) {
         const current = get().worktreeChats[key]?.tabs.find(
           (entry) => entry.id === chatId,
@@ -4186,11 +3750,20 @@ export const createMessagingSlice: StateCreator<
                       (block) => block.type === 'turn_timer',
                     )),
               ));
+        // A canonical acknowledgement or a newer turn owns this tab now.
+        // A transport rejection cannot retract it or close its timer.
         if (acknowledged || (currentUser && currentUser.id !== userMsg.id)) {
-          notifyDispatchAccepted();
+          options?.onDispatchAccepted?.();
           return;
         }
       }
+      // A cloud send the web core refused was never posted. Once the
+      // composer has taken back the draft and its attachments, the message
+      // leaves the transcript and the tab says why, as the cloud chat page
+      // does (CAN-5972, CAN-6364). A composer that moved on can't take it
+      // back, so then the message stays below, failed, rather than be lost;
+      // and a send that may have landed always does, rather than invite a
+      // second one.
       if (
         isWebCoreScope(sel.projectId) &&
         isWebCoreSendRefusal(err) &&
@@ -4198,6 +3771,7 @@ export const createMessagingSlice: StateCreator<
         !sendRefused
       ) {
         cancelledSendNotified = true;
+        // Pressed under another account: its text goes back to no composer.
         const accountChanged = isAccountChangedRefusal(err);
         const restored =
           !accountChanged && options?.onPreDispatchRejected?.() === true;
@@ -4205,7 +3779,6 @@ export const createMessagingSlice: StateCreator<
         if (restored || accountChanged) {
           clearPendingUserPresentation(true);
           await reconcileRejectedPlanExit();
-          if (!sameAccount()) return;
           const reason = extractIpcErrorMessage(err).trim();
           set((state) =>
             updateChatTab(state, key, chatId, (entry) => ({
@@ -4222,11 +3795,18 @@ export const createMessagingSlice: StateCreator<
           return;
         }
       }
+      // A cloud send that may have landed keeps its message and the tab's
+      // state: no failed status, no error message, and no Retry, since it
+      // is never sent twice (CAN-6273). The transcript shows it if it did.
+      // Its caller still hears it wasn't taken, as before: New task keeps
+      // its outbox entry for the receipt to settle (CAN-6798).
       if (
         isWebCoreScope(sel.projectId) &&
         err instanceof WebCoreSendUnknownError
       ) {
         clearPendingUserPresentation();
+        // A sign-out, account change or disconnect cleared this chat while
+        // its receipt was read: nothing of it shows in the next session.
         if (get().worktreeChats[key] === undefined) {
           if (options?.throwOnDispatchFailure === true) throw err;
           return;
@@ -4236,6 +3816,8 @@ export const createMessagingSlice: StateCreator<
           worktreeId: sel.worktreeId,
           chatId,
         });
+        // The notice is the only word of it, so it shows even with in-app
+        // notifications off (CAN-7196).
         useGitHubStore
           .getState()
           .addToast(WEB_CORE_SEND_UNKNOWN_NOTICE, 'info', onClick, {
@@ -4246,9 +3828,12 @@ export const createMessagingSlice: StateCreator<
         if (options?.throwOnDispatchFailure === true) throw err;
         return;
       }
-      clearPendingUserPresentation(false, true);
+      clearPendingUserPresentation();
       await reconcileRejectedPlanExit();
-      if (!sameAccount()) return;
+      // The refusal path above already rendered the recovery card and only
+      // threw to satisfy `throwOnDispatchFailure`. Rethrow untouched: turning
+      // it into a second `system` text message would bury the card under a
+      // duplicate of its own sentence.
       if (refusedAuthDependencies || watcherDeliveryHeld || sendRefused) {
         throw err;
       }
@@ -4260,18 +3845,17 @@ export const createMessagingSlice: StateCreator<
           .getState()
           .showUnavailable(ollamaBannerTarget);
       }
-      const errorMessage = notStarted
-        ? TURN_NOT_STARTED
-        : extractIpcErrorMessage(err);
+      const errorMessage = extractIpcErrorMessage(err);
       const failedAt = Date.now();
-      const refusedAfterSave = refusedSend?.saved === true;
       tagStatusWrite(chatId, 'send');
-      let forgetsPrimaryResume = false;
       set((state) => {
         const wc2 = state.worktreeChats[key];
         if (!wc2) return state;
         const tabs = wc2.tabs.map((t) => {
           if (t.id !== chatId) return t;
+          // Main saves this row and the closed timer too, when the prompt was
+          // committed and never sent (CAN-9973). The same ids, so the chat
+          // shows each once, whichever comes first.
           const errorId = unsentPromptErrorId(userMsg.id);
           const timerId = unacceptedTurnTimerId(userMsg.id);
           const timerSaved = t.messages.some(({ id }) => id === timerId);
@@ -4280,6 +3864,7 @@ export const createMessagingSlice: StateCreator<
             if (message.id !== timerMsg.id) return [message];
             return timerSaved ? [] : [{ ...message, id: timerId }];
           });
+          // A failed send ends no background work from an earlier turn.
           const completedMessages = closeOpenToolUseBlocks(
             completeTurnTimer(turnMessages, failedAt),
             {
@@ -4298,11 +3883,6 @@ export const createMessagingSlice: StateCreator<
             blocks: [{ type: 'text', text: errorMessage }],
             timestamp: failedAt,
           };
-          if (localSubmission) {
-            rememberRefusal(visibleErrorMessage, accountEpoch);
-            const timer = completedMessages.find((row) => row.id === timerId);
-            if (timer && !timerSaved) rememberRefusal(timer, accountEpoch);
-          }
           const staleSessionInfo =
             executionHarnessForMessage === 'codex' &&
             t.lastTurnWasResumeAttempt === true &&
@@ -4310,13 +3890,18 @@ export const createMessagingSlice: StateCreator<
               ? getRecoverableLastUserMessage(completedMessages)
               : null;
           if (staleSessionInfo) {
-            forgetsPrimaryResume = t.role === 'primary';
             const failedTab = {
               ...t,
               status: 'error' as const,
               error: errorMessage,
               messages: [...completedMessages, visibleErrorMessage],
-              ...staleSessionTabPatch(t, staleSessionInfo),
+              sdkSessionId: undefined,
+              claudeForkSessionOnNextSend: undefined,
+              staleSessionDetected: staleSessionInfo,
+              staleSessionResumeId: t.sdkSessionId,
+              lastTurnWasResumeAttempt: undefined,
+              cancelRequestedByUser: undefined,
+              readOnly: true,
             };
             if (startsNewTrackedChat) {
               delete failedTab.newChatStartedWatcherFiredAt;
@@ -4328,10 +3913,7 @@ export const createMessagingSlice: StateCreator<
             ...t,
             status: 'error' as const,
             error: errorMessage,
-            messages: refusedAfterSave
-              ? completedMessages
-              : [...completedMessages, visibleErrorMessage],
-            ...(refusedAfterSave && { sendRefusal: errorMessage }),
+            messages: [...completedMessages, visibleErrorMessage],
             lastTurnWasResumeAttempt: undefined,
           };
           if (startsNewTrackedChat) {
@@ -4345,19 +3927,7 @@ export const createMessagingSlice: StateCreator<
           worktreeChats: { ...state.worktreeChats, [key]: updated },
         };
       });
-      if (
-        forgetsPrimaryResume &&
-        isScopeRevisionedLive(get(), sel.projectId, sel.worktreeId)
-      )
-        void get().dispatchChatCommand(
-          sel,
-          {
-            type: 'chat.patch_tab_settings',
-            tabId: chatId,
-            patch: { sdkSessionId: null },
-          },
-          { quietIfUnavailable: true },
-        );
+      // A refusal the composer could not take back has already told it.
       if (!cancelledSendNotified) options?.onDispatchRejected?.(refusedSend);
       if (options?.throwOnDispatchFailure === true) {
         throw err;
@@ -4378,7 +3948,7 @@ export const createMessagingSlice: StateCreator<
     const tab = get().worktreeChats[key]?.tabs.find(
       (entry) => entry.id === target.chatId,
     );
-    if (!tab || isLostReply(input.userMessageId)) return false;
+    if (!tab) return false;
     const presented = presentProvisionalFirstSendOnTab(tab, input);
     if (!presented) return false;
     if (presented !== tab) {
@@ -4393,15 +3963,6 @@ export const createMessagingSlice: StateCreator<
     return (
       get().worktreeChats[key]?.tabs.find((entry) => entry.id === target.chatId)
         ?.provisionalFirstSend?.userMessageId === input.userMessageId
-    );
-  },
-
-  showSendRefusal: (target, reason): void => {
-    set((state) =>
-      updateChatTab(state, worktreeKey(target), target.chatId, (entry) => ({
-        ...entry,
-        sendRefusal: reason,
-      })),
     );
   },
 
@@ -4518,6 +4079,10 @@ export const createMessagingSlice: StateCreator<
       };
     });
     if (changed) {
+      // A manual mode switch is the user's escape hatch from a stuck
+      // auto-send lock (e.g. a paste that never submitted): toggling away
+      // and back to auto must land on the Canopy view, not re-pin the
+      // terminal surface.
       useClaudeTerminalStore
         .getState()
         .clearAutoSendPending(sel.projectId, sel.worktreeId, tabId);
@@ -4541,11 +4106,10 @@ export const createMessagingSlice: StateCreator<
         });
       };
       if (previousTab?.queuedHookPlaceholder === true) {
-        const finish = beginQueuedHookEdit(
-          get,
-          `${key}/${tabId}`,
-          'interfaceMode',
-        );
+        // A queued hook placeholder has no canonical tab yet: a tab-settings
+        // command would come back not_found and the conflict refresh would
+        // drop the placeholder. The queued launch owns the mode instead, so
+        // the hook starts on the chosen surface and its tab carries it.
         let updated: boolean;
         try {
           ({ updated } = await chatBackendFor(
@@ -4559,10 +4123,12 @@ export const createMessagingSlice: StateCreator<
         } catch {
           rollbackMode();
           return 'transport_failed';
-        } finally {
-          finish();
         }
         if (updated) return 'accepted';
+        // The queued launch is gone. If the renderer still shows the
+        // placeholder, the start is in flight: its launch surface is already
+        // chosen and its tab is not canonical yet, so a patch would come back
+        // not_found. Revert the toggle; the start event carries main's mode.
         const currentTab = get().worktreeChats[key]?.tabs.find(
           (tab) => tab.id === tabId,
         );
@@ -4570,6 +4136,7 @@ export const createMessagingSlice: StateCreator<
           rollbackMode();
           return 'rejected';
         }
+        // Otherwise the hook started meanwhile and its tab is canonical.
       }
       if (isScopeRevisionedLive(get(), sel.projectId, sel.worktreeId)) {
         const disposition = await get().dispatchChatCommand(
@@ -4608,6 +4175,8 @@ export const createMessagingSlice: StateCreator<
     await get()
       .flushWorktreeTabs(sel.projectId, sel.worktreeId)
       .catch(() => undefined);
+    // App Advisor entry chats always launch the managed terminal in App
+    // Advisor assistant mode, mirroring the sendMessage derivation above.
     const derivedAssistantMode =
       options?.assistantMode ??
       (isBotProjectId(sel.projectId) ? ('app-advisor' as const) : undefined);
@@ -4616,6 +4185,9 @@ export const createMessagingSlice: StateCreator<
       worktreeId: sel.worktreeId,
       chatId: tabId,
       ...(derivedAssistantMode ? { assistantMode: derivedAssistantMode } : {}),
+      // Default dimensions match TerminalPane's restore fallback. The
+      // launching component can override these via `dimensions` to match the
+      // currently-mounted pane.
       cols: dimensions?.cols ?? 80,
       rows: dimensions?.rows ?? 24,
       ...(tab.selectedRepoId ? { selectedRepoId: tab.selectedRepoId } : {}),
@@ -4628,7 +4200,7 @@ export const createMessagingSlice: StateCreator<
     };
     const launched = await useClaudeTerminalStore
       .getState()
-      .ensureLaunch(launchRequest, options?.mayLaunch);
+      .ensureLaunch(launchRequest);
     if (!launched.sdkSessionId) return launched;
 
     set((state) => {
@@ -4673,6 +4245,10 @@ export const createMessagingSlice: StateCreator<
         .cleanup(sel.projectId, sel.worktreeId, tabId, 'switch-to-native-send');
     }
 
+    // Drop the persisted runtime snapshot so a reload doesn't try to hydrate
+    // a terminal we just tore down. Note: we intentionally leave
+    // `interfaceMode` alone — the user's mode preference is independent of
+    // the live runtime.
     const key = worktreeKey(sel);
     set((state) => {
       const wc = state.worktreeChats[key];
@@ -4693,15 +4269,19 @@ export const createMessagingSlice: StateCreator<
     });
   },
 
-  cancelSession: async (target, localStopId): Promise<void> => {
+  cancelSession: async (target): Promise<void> => {
     const context = getWorktreeChatContext(get(), target);
     if (!context) return;
     const { selection: sel, chatId } = context;
-    if (get().chatStateNotices[context.key]?.title === STOP_FAILED_TITLE)
-      get().dismissChatStateNotice(sel.projectId, sel.worktreeId, chatId);
+    // A paired computer's Stop goes out under the fence of this press: Stop
+    // handlers call here at once, and nothing below waits before dispatch.
     const stopFence = mintFenceTokenFor(sel.projectId);
     const cloud = isWebCoreScope(sel.projectId);
+    // A cloud Stop already sent is sent again only once it has waited a
+    // while for its turn to end (CAN-6592).
     if (cloud && presentedCloudStop(context.activeTab) === 'stopping') return;
+    // Each press at the same turn is a new attempt: a retry sends its own
+    // cancel.
     const previousStop = context.activeTab?.cloudStop;
     const pressedPromptId =
       context.activeTab === undefined
@@ -4712,21 +4292,27 @@ export const createMessagingSlice: StateCreator<
       previousStop.promptMessageId === pressedPromptId
         ? (previousStop.attempt ?? 1) + 1
         : 1;
+    // A Stop's reply speaks only for its own press: a later attempt, or a
+    // new turn, has replaced it (CAN-6592).
     const ownsStop = (tab: ChatTab): boolean =>
       tab.cloudStop?.attempt === stopAttempt &&
       tab.cloudStop.promptMessageId === pressedPromptId;
     pendingNativeSends
       .get(nativeSendKey({ ...sel, chatId }))
       ?.forEach((preparation) => {
+        // A cloud send its backend has taken is the backend's to stop: it
+        // cancels the turn by the send's receipt, so the send is never
+        // also withdrawn here (CAN-6592). Before dispatch, the send is
+        // withdrawn (CAN-6335).
         if (cloud && preparation.dispatched) return;
         preparation.cancelled = true;
       });
-    keepSendsBeingStopped({ ...sel, chatId });
 
     set((state) =>
       updateCapturedChatTab(state, context, (tab) => ({
         ...tab,
         cancelRequestedByUser: true,
+        // A cloud turn reads Stopping… until it ends (CAN-6592).
         ...(cloud
           ? {
               cloudStop: {
@@ -4740,6 +4326,8 @@ export const createMessagingSlice: StateCreator<
           tab.forceQueuedMessageCancelPending === true
             ? tab.ignoreNextCancellationTerminal
             : undefined,
+        // Cancelling/interrupting an in-progress turn for an auto-archive chat
+        // stops it auto-archiving: drop the marker.
         ...(tab.autoArchive === true ? { autoArchive: undefined } : {}),
         autoArchiveToggleVisible: undefined,
       })),
@@ -4764,9 +4352,6 @@ export const createMessagingSlice: StateCreator<
         worktreeId: sel.worktreeId,
         chatId,
         ...(cloud ? { attempt: stopAttempt } : {}),
-        ...(!cloud &&
-          stopFence === undefined &&
-          localStopId && { localStopId }),
       };
       cancelResult =
         stopFence !== undefined
@@ -4785,19 +4370,14 @@ export const createMessagingSlice: StateCreator<
           return next;
         }),
       );
+      // A paired Stop its computer didn't answer in time may still have
+      // stopped the turn there: the view is read again (CAN-8536).
       if (stopFence !== undefined && isPairedCallTimeout(error)) {
         void showUnconfirmedPairedChange(stopFence, { ...sel, chatId });
         return;
       }
+      // An authority that serves no stop leaves the turn as it was.
       if (isCapabilityUnavailable(error)) return;
-      set((state) =>
-        withCommandFailedNotice(state.chatStateNotices, context.key, {
-          kind: 'command_failed',
-          title: STOP_FAILED_TITLE,
-          message: 'Press Stop again.',
-          chatId,
-        }),
-      );
       throw error;
     }
 
@@ -4807,10 +4387,13 @@ export const createMessagingSlice: StateCreator<
         updateCapturedChatTab(state, context, (tab) => {
           if (!ownsStop(tab)) return tab;
           if (!notStopped) {
+            // Nothing runs to stop: the turn ended, or its send was withdrawn.
             const next: ChatTab = { ...tab };
             delete next.cloudStop;
             return next;
           }
+          // The turn may still run and nothing could name it: Stop stays,
+          // and the composer says so.
           return {
             ...tab,
             cancelRequestedByUser: undefined,
@@ -4825,6 +4408,8 @@ export const createMessagingSlice: StateCreator<
       if (notStopped) return;
     }
 
+    // Main reports whether the stopped turn can be resumed (CAN-3137). Any
+    // other outcome retires an older offer: this stop ended whatever it was.
     const resumableUserMessageId = cancelResult?.resumableTurn?.userMessageId;
     set((state) =>
       updateCapturedChatTab(state, context, (tab) => {
@@ -4848,11 +4433,15 @@ export const createMessagingSlice: StateCreator<
     const tab = context?.activeTab;
     if (!context || !tab) return;
     const offer = presentableStoppedTurnResume(tab);
+    // `resuming` is written synchronously below, before any await, so a
+    // second click in the same frame finds it here and does nothing.
     if (!offer || offer.status === 'resuming') return;
     const { selection: sel, chatId } = context;
     const requestToken = nextMsgId();
     const previousStatus = tab.status;
     const resumeKey = worktreeKey(sel);
+    // Where canonical runtime owns status the resume is a lease until main
+    // reports the turn; legacy scopes keep the optimistic status write.
     const sendingLease = isScopeRevisionedLive(
       get(),
       sel.projectId,
@@ -4886,10 +4475,6 @@ export const createMessagingSlice: StateCreator<
       get().approvalDefaultsCache[
         approvalDefaultCacheKey(sel.projectId, sel.worktreeId)
       ];
-    const resumeBilling =
-      !isWebCoreScope(sel.projectId) && !isPairedComputerId(sel.projectId)
-        ? pressBilling(tab, shownBillingSource({ ...sel, chatId }))
-        : undefined;
     let result: ChatResumeStoppedTurnResult;
     try {
       result = await chatBackendFor(sel).chat.resumeStoppedTurn({
@@ -4924,12 +4509,16 @@ export const createMessagingSlice: StateCreator<
         ...(tab.subscriptionBillingOverride
           ? { subscriptionBillingOverride: true }
           : {}),
-        ...(resumeBilling ? { billing: resumeBilling } : {}),
       });
     } catch {
+      // Main reports dispatch failures as a `failed` disposition with
+      // display-safe text; a rejected IPC carries no such text, so use the
+      // actionable fallback rather than a raw transport error.
       result = { disposition: 'failed', retryable: true };
     }
 
+    // The reply settles the lease either way: an accepted dispatch hands the
+    // turn to canonical runtime, a refusal leaves the chat stopped.
     if (sendingLease) {
       releaseSendingLease(resumeKey, chatId, sendingLease.userMessageId);
     } else {
@@ -4937,6 +4526,8 @@ export const createMessagingSlice: StateCreator<
     }
     set((state) =>
       updateCapturedChatTab(state, context, (current) => {
+        // A later stop (or a new turn) replaced this request's offer; its
+        // reply must not clear or overwrite that newer state.
         if (current.stoppedTurnResume?.requestToken !== requestToken) {
           return current;
         }
@@ -4966,10 +4557,7 @@ export const createMessagingSlice: StateCreator<
         };
       }),
     );
-    const stoppedHere =
-      getWorktreeChatContext(get(), target)?.activeTab
-        ?.cancelRequestedByUser === true;
-    if (result.disposition === 'stale' && !stoppedHere) {
+    if (result.disposition === 'stale') {
       useGitHubStore
         .getState()
         .addToast(STOPPED_TURN_RESUME_STALE_MESSAGE, 'info');
@@ -4989,6 +4577,12 @@ export const createMessagingSlice: StateCreator<
       const currentWc = state.worktreeChats[key];
       if (!currentWc) return state;
 
+      // The new design appends a `revert_info` system message to the
+      // transcript and stages a synthetic attachment for the next send.
+      // The SDK session is NOT destroyed and existing messages are NOT
+      // removed, so we only need to graft the new persisted state onto
+      // the existing tab — preserving transient state (drafts, queued
+      // messages, streaming status, plugin selections, etc.).
       const tabs = currentWc.tabs.map((tab) => {
         if (tab.id !== chatId) return tab;
         const hydratedMessages: ChatMessage[] = response.tab.messages.map(
@@ -4996,6 +4590,7 @@ export const createMessagingSlice: StateCreator<
             id: msg.id,
             role: msg.role,
             ...(msg.hidden ? { hidden: true } : {}),
+            // Rows before the reset point keep a Bot's quiet note (BOTS-05).
             ...(msg.silent === true
               ? {
                   silent: true,
@@ -5037,6 +4632,7 @@ export const createMessagingSlice: StateCreator<
     if (!context) return;
     const { selection: sel, chatId, activeTab } = context;
     if (!activeTab || activeTab.kind === 'file' || activeTab.readOnly) return;
+    // Locked once the session has started — cwd is bound at session creation.
     const provisionalId =
       activeTab.provisionalFirstSend?.phase === 'preparing' &&
       activeTab.pendingUserMessages?.some(
@@ -5075,6 +4671,8 @@ export const createMessagingSlice: StateCreator<
       );
     }
 
+    // Project-scoped slash commands and skills are resolved from the chat's
+    // working directory, so re-run discovery when the directory changes.
     requestTabDiscovery({
       projectId: sel.projectId,
       worktreeId: sel.worktreeId,
@@ -5084,6 +4682,10 @@ export const createMessagingSlice: StateCreator<
       selectedRepoId: normalizedRepoId,
     });
 
+    // When an empty chat is scoped to a child repo, inspect that repo's
+    // own `canopy.json.plugins` for source-controlled recommendations. The
+    // store-level dismissed-set keeps repeated re-scopes from re-prompting
+    // in the same session.
     if (normalizedRepoId !== undefined) {
       void useProjectsStore
         .getState()
@@ -5094,15 +4696,14 @@ export const createMessagingSlice: StateCreator<
   },
 
   handleScheduledTerminalPrompt: (event): void => {
-    noteTerminalPromptHandedOver(event.acceptedInputId);
     const key = `${event.projectId}/${event.worktreeId}`;
-    const owner = localSendOwner(event.projectId);
     let rejectionReported = false;
     const reportRejection = (): void => {
       if (rejectionReported) return;
       rejectionReported = true;
-      void trackChatCommand(
-        chatBackendFor(event).chat.command(
+      // Lifecycle replies must reach main even while the view is refreshing.
+      void chatBackendFor(event)
+        .chat.command(
           createChatCommandEnvelope(
             { projectId: event.projectId, worktreeId: event.worktreeId },
             {
@@ -5111,8 +4712,7 @@ export const createMessagingSlice: StateCreator<
               userMessageId: event.userMessageId,
             },
           ),
-        ),
-      )
+        )
         .then((result) => {
           if (
             result.outcome !== 'applied' &&
@@ -5140,81 +4740,39 @@ export const createMessagingSlice: StateCreator<
         return;
       }
       const fromAgent = event.agentSent !== undefined;
-      const target = {
-        projectId: event.projectId,
-        worktreeId: event.worktreeId,
-        chatId: event.chatId,
-      };
-      const inputMode = event.inputMode ?? 'typed';
-      const options: SendMessageDispatchOptions = {
-        ...(!fromAgent ? { initiationSource: 'automation' } : {}),
-        ...(!fromAgent && event.automationName
-          ? { automationName: event.automationName }
-          : {}),
-        userMessageId: event.userMessageId,
-        ...(event.terminalPlanImplementation
-          ? { terminalPlanImplementation: true }
-          : {}),
-        ...(event.acceptedInputId !== undefined
-          ? { acceptedInputId: event.acceptedInputId }
-          : {}),
-        ...(event.hiddenContext ? { hiddenContext: event.hiddenContext } : {}),
-        ...(event.agentSent ? { agentSent: event.agentSent } : {}),
-        ...(event.attachmentPaths?.length
-          ? { attachmentPaths: event.attachmentPaths }
-          : {}),
-        ...(event.attachmentPromptContexts?.length
-          ? { attachmentPromptContexts: event.attachmentPromptContexts }
-          : {}),
-      };
-      const keepUnwrittenPrompt = (): boolean => {
-        const { acceptedInputId } = event;
-        if (acceptedInputId === undefined) return false;
-        if (event.terminalPlanImplementation) return false;
-        if (event.autoResume) return false;
-        if (owner === undefined || !ownsLocalSend(owner)) return false;
-        const tab = get().worktreeChats[key]?.tabs.find(
-          (entry) => entry.id === event.chatId,
-        );
-        if (!isEditableChatTab(tab) || !isClaudeTerminalBackedChatTab(tab))
-          return false;
-        if (isTerminalPromptSettled(tab, acceptedInputId)) return false;
-        set((state) =>
-          updateChatTab(state, key, event.chatId, (entry) =>
-            queueKeptTerminalPrompt(entry, acceptedInputId, 'unavailable', {
-              text: event.text,
-              fileReferences: event.fileReferences,
-              ...(options.attachmentPaths && {
-                attachmentPaths: options.attachmentPaths,
-              }),
-              ...(options.attachmentPromptContexts && {
-                attachmentPromptContexts: options.attachmentPromptContexts,
-              }),
-              ...(event.agentSent && { agentSent: event.agentSent }),
-              inputMode,
-              dispatchOptions: {
-                ...toQueuedDispatchOptions(options, false),
-                localAccountEpoch: owner,
-              },
-            }),
-          ),
-        );
-        retryKeptTerminalPrompt(target, acceptedInputId);
-        return true;
-      };
       await get().sendMessage(
         event.text,
         event.fileReferences,
-        target,
-        inputMode,
         {
-          ...options,
-          ...(event.acceptedInputId !== undefined &&
-            !event.terminalPlanImplementation && { localAccountEpoch: owner }),
-          onPreDispatchRejected: () => {
-            if (!keepUnwrittenPrompt()) reportRejection();
-          },
+          projectId: event.projectId,
+          worktreeId: event.worktreeId,
+          chatId: event.chatId,
+        },
+        event.inputMode ?? 'typed',
+        {
+          ...(!fromAgent ? { initiationSource: 'automation' } : {}),
+          ...(!fromAgent && event.automationName
+            ? { automationName: event.automationName }
+            : {}),
+          userMessageId: event.userMessageId,
+          ...(event.terminalPlanImplementation
+            ? { terminalPlanImplementation: true }
+            : {}),
+          onPreDispatchRejected: reportRejection,
           onDispatchRejected: reportRejection,
+          ...(event.acceptedInputId !== undefined
+            ? { acceptedInputId: event.acceptedInputId }
+            : {}),
+          ...(event.hiddenContext
+            ? { hiddenContext: event.hiddenContext }
+            : {}),
+          ...(event.agentSent ? { agentSent: event.agentSent } : {}),
+          ...(event.attachmentPaths?.length
+            ? { attachmentPaths: event.attachmentPaths }
+            : {}),
+          ...(event.attachmentPromptContexts?.length
+            ? { attachmentPromptContexts: event.attachmentPromptContexts }
+            : {}),
         },
       );
     })().catch((error: unknown) => {
@@ -5226,6 +4784,12 @@ export const createMessagingSlice: StateCreator<
   },
 });
 
+/**
+ * Every cloud send takes its chat's next place in order when it is called,
+ * before anything waits (CAN-6828). A send already holding a live place, as
+ * New task's message or a re-dispatch does, keeps it. A place no dispatch
+ * claimed by the time the send returns is dropped.
+ */
 export const createOrderedMessagingSlice: StateCreator<
   ChatState,
   [],
@@ -5233,7 +4797,6 @@ export const createOrderedMessagingSlice: StateCreator<
   ChatMessagingSlice
 > = (set, get, store) => {
   const slice = createMessagingSlice(set, get, store);
-  noticeUnsentTerminalPrompts(store);
   const send = slice.sendMessage;
   return {
     ...slice,
@@ -5244,33 +4807,12 @@ export const createOrderedMessagingSlice: StateCreator<
         (sel === null
           ? undefined
           : get().worktreeChats[worktreeKey(sel)]?.activeTabId);
-      if (sel === null || chatId === undefined)
+      if (
+        sel === null ||
+        chatId === undefined ||
+        !isWebCoreScope(sel.projectId)
+      )
         return send(text, fileReferences, target, inputMode, options);
-      if (!isWebCoreScope(sel.projectId)) {
-        const owner = options?.localAccountEpoch;
-        const release =
-          owner !== undefined &&
-          options?.userMessageId &&
-          options.pairedFence === undefined &&
-          !options.textKeptByCaller &&
-          isPersonalSend(options, inputMode)
-            ? holdLeavingSend({
-                projectId: sel.projectId,
-                worktreeId: sel.worktreeId,
-                chatId,
-                owner,
-                userMessageId: options.userMessageId,
-                text,
-                fileReferences,
-                attachmentPaths: options.attachmentPaths,
-              })
-            : undefined;
-        try {
-          return await send(text, fileReferences, target, inputMode, options);
-        } finally {
-          release?.();
-        }
-      }
       const held = options?.webCoreSendPress;
       const press =
         held !== undefined && isCloudSendPressed(held)

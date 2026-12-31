@@ -1,3 +1,13 @@
+/**
+ * Source records for the development core daemon and its owned-child addon
+ * (GA5, CAN-5540). A build writes `<artifact>.sources.json` beside its output:
+ * the artifact's SHA-256, the facts it was built for (Node, platform,
+ * identity) and the SHA-256 of every input it read. A dev run compares that
+ * record with the checkout, so a source change is never served by a stale
+ * binary without notice. Content hashes, not mtimes, decide freshness; an
+ * input modified while the build ran leaves no record, so the next run
+ * rebuilds.
+ */
 import { secretProtectionUnavailableReason } from './secret-protection-toolchain.mjs';
 import { createHash } from 'node:crypto';
 import {
@@ -35,6 +45,7 @@ export function hashFile(path) {
   }
 }
 
+/** Root-relative POSIX keys keep a record portable between checkouts. */
 function inputKey(root, path) {
   const relativePath = relative(root, path);
   if (relativePath.startsWith('..') || isAbsolute(relativePath)) return path;
@@ -45,6 +56,11 @@ function inputPath(root, key) {
   return isAbsolute(key) ? key : resolve(root, key);
 }
 
+/**
+ * Every regular source file under `directory`, recursively. node-gyp `build/`
+ * output is not a source: the Windows daemon build rebuilds
+ * `windows-pipe/build/` in place. Neither is Finder metadata.
+ */
 export function filesUnder(directory) {
   const files = [];
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -56,12 +72,17 @@ export function filesUnder(directory) {
   return files;
 }
 
+/**
+ * The files an esbuild metafile lists, resolved from `workingDirectory`.
+ * Entries in another namespace (`name:path`) are not files.
+ */
 export function metafileInputs(metafile, workingDirectory) {
   return Object.keys(metafile?.inputs ?? {})
     .filter((key) => !/^[^/\\]{2,}:/.test(key))
     .map((key) => resolve(workingDirectory, key));
 }
 
+/** Local modules a build script imports: its own source is an input. */
 export async function scriptInputs(root, entry) {
   const { build } = await import('esbuild');
   const result = await build({
@@ -78,6 +99,11 @@ export async function scriptInputs(root, entry) {
   return metafileInputs(result.metafile, root);
 }
 
+/**
+ * Writes the record after a successful build. Returns `{ written: false,
+ * changed }` without a record when an input changed at or after `startedAtMs`,
+ * since the build may have read either version.
+ */
 export function writeSourcesRecord({
   root,
   artifactPath,
@@ -143,7 +169,9 @@ export function writeSourcesRecord({
     if (createdTemp) {
       try {
         rmSync(temporary, { force: true });
-      } catch {}
+      } catch {
+        // Keep primary write/rename error.
+      }
     }
     throw error;
   }
@@ -205,10 +233,13 @@ function readRecord(recordPath) {
       )
     )
       return record;
-  } catch {}
+  } catch {
+    // An unreadable record is no record.
+  }
   return null;
 }
 
+/** Recorded source and companion paths for freshness watchers; none without a record. */
 export function recordedInputs({ root, artifactPath }) {
   const record = readRecord(sourcesRecordPath(artifactPath));
   return record
@@ -221,6 +252,7 @@ export function recordedInputs({ root, artifactPath }) {
     : [];
 }
 
+/** Deterministic text for comparing plain JSON facts. */
 function canonical(value) {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (isPlainObject(value))
@@ -231,6 +263,10 @@ function canonical(value) {
   return JSON.stringify(value) ?? 'undefined';
 }
 
+/**
+ * Compares an artifact with its record and the checkout: `missing` (no
+ * artifact), `stale` with a reason, or `fresh`. Never builds or writes.
+ */
 export function checkSourcesRecord({ root, artifactPath, facts }) {
   try {
     if (!lstatSync(artifactPath).isFile())
@@ -245,6 +281,8 @@ export function checkSourcesRecord({ root, artifactPath, facts }) {
       state: 'stale',
       reason: 'has no source record, so its sources are unknown',
     };
+  // An omitted development payload is current only while its prerequisite is
+  // still absent. Installing the toolchain triggers one build, not a dev loop.
   if (
     record.secretProtectionUnavailable &&
     record.secretProtectionUnavailable !== secretProtectionUnavailableReason()

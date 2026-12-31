@@ -15,9 +15,12 @@ import {
 
 const SUBSCRIBE = 'core.events.subscribe';
 const ACK = 'core.events.ack';
+/** The web core's default (CAN-4157), so both cores bound delivery alike. */
 const DEFAULT_MAX_IN_FLIGHT = 256;
+/** Matched entries held for one subscriber before its stream ends. */
 const DEFAULT_MAX_PENDING = 1_024;
 
+/** One journaled event; the module adds its cursor and id when it serves it. */
 export interface CoreEventRecord {
   readonly name: string;
   readonly scope: CanopyWorkspaceScope;
@@ -26,24 +29,32 @@ export interface CoreEventRecord {
 }
 
 export interface CoreEventsModuleOptions {
+  /** Its epoch must be the runtime's `daemonEpoch`: clients reject any other. */
   readonly journal: EventJournal<CoreEventRecord>;
+  /** Served families; a subscriber may name these or a dot-boundary refinement. */
   readonly families: readonly string[];
+  /** Events under a served family this core never emits; naming one is refused. */
   readonly unserved?: readonly string[];
+  /** Matched entries waiting for room before the stream ends; default 1,024. */
   readonly maxPending?: number;
 }
 
 interface Subscription {
+  /** Ack scoping: only the opening client instance acknowledges. */
   readonly owner: string;
   acknowledged: number;
   lastSent: number;
+  /** Sequences sent and not yet acknowledged, ascending. */
   readonly inFlight: number[];
   readonly pump: () => void;
 }
 
+/** Dot-boundary prefix: `core.workspace` matches `core.workspace.committed`. */
 function familyMatches(family: string, name: string): boolean {
   return name === family || name.startsWith(`${family}.`);
 }
 
+/** Field by field; an absent subscriber field matches every event. */
 function scopeMatches(
   wanted: CanopyWorkspaceScope | undefined,
   scope: CanopyWorkspaceScope,
@@ -58,6 +69,15 @@ function scopeMatches(
 const refusal = (payload: CanopyErrorPayload): CanopyOperationError =>
   new CanopyOperationError(payload);
 
+/**
+ * `core.events.subscribe` and `core.events.ack` over one host journal (W5e,
+ * CAN-5497). It conforms to the contract the web core landed first
+ * (CAN-4157): a null cursor is accepted as null and replays the journal's
+ * latest entry; a foreign, expired or future cursor ends the stream with
+ * `core.events.snapshotRequired`; at most `maxInFlight` items (default 256)
+ * wait for acknowledgement; an unknown, ended or foreign-epoch ack is
+ * `core.events.notFound`; an unserved family is `capability_unavailable`.
+ */
 export function createCoreEventsModule(
   options: CoreEventsModuleOptions,
 ): RuntimeModule {
@@ -95,6 +115,7 @@ export function createCoreEventsModule(
               message: 'The subscription was not found.',
               retry: { kind: 'never' },
             });
+          // Never backwards and never past delivery: answers what it holds.
           const sequence = Math.min(
             params.cursor.sequence,
             subscription.lastSent,
@@ -162,6 +183,7 @@ export function createCoreEventsModule(
                   occurredAt: event.occurredAt,
                   payload: { ...event.payload },
                 });
+                // The dispatcher ended the stream (buffer, caller or schema).
                 if (!sent) {
                   ended = true;
                   return;

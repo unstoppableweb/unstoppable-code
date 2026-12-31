@@ -4,52 +4,98 @@ import {
   findSecretSpans,
 } from './secret-redaction';
 
+/**
+ * CAN-9816: the screen for a Bot's wake check command (a routine's If
+ * Command), browser-safe so every host shares it. The proposal and its
+ * accept refuse what it refuses.
+ *
+ * Rule K: the secret check is a best-effort hint that asks the Bot to read
+ * credentials from the environment. Its contract is the named credential
+ * forms the golden table refuses and the forms it allows; a literal
+ * credential in any other form passes, so false negatives are expected.
+ * The guarantee is elsewhere: the person sees the exact command on the
+ * card and only their Apply writes it. The invisible-character check
+ * (rule D) is the one firm rule: it keeps what the person reads equal to
+ * what runs.
+ *
+ * Rule E: a refusal is a verdict only, never any of the command's text.
+ */
 export type WakeCheckScreen =
   | { readonly allowed: true }
   | {
       readonly allowed: false;
+      /** `secret` wins when the command has both. */
       readonly reason: 'secret' | 'invisible';
     };
 
+/**
+ * Rule D: characters that change what the person reads but not what the
+ * shell runs: format characters (bidirectional controls, zero-width
+ * characters), line and paragraph separators, and control characters other
+ * than tab and line breaks.
+ */
 const INVISIBLE = /(?![\t\n\r])[\p{Cf}\p{Zl}\p{Zp}\p{Cc}]/gu;
 
+/** Headers whose value may start with an auth scheme word. */
 const SCHEME_HEADERS: readonly string[] = [
   'authorization',
   'proxy-authorization',
 ];
 const SCHEME_WORD = /^(?:Bearer|Basic)$/i;
 
+/**
+ * One character of a shell word as bash builds it: a literal UTF-16 code
+ * unit, exactly one `$NAME` / `${NAME}` expansion (`env`), or any other
+ * expansion as written (`other`: a command substitution, a backtick, a
+ * positional or special parameter, `${…}` with an operator).
+ */
 type WordAtom =
   | { readonly literal: string }
   | { readonly env: string }
   | { readonly other: string };
 
+/** A shell word: its atoms, adjacent quoted and unquoted segments joined. */
 type ShellWord = readonly WordAtom[];
 
+/** Text inside a word that the shell runs as code, screened on its own. */
 interface NestedCode {
   readonly code: string;
+  /** Data that may be code (a quoted word, a comment): no syntax errors. */
   readonly lenient: boolean;
 }
 
+/**
+ * Rule G: one simple command as bash runs it. `words` is its argument list
+ * (leading `NAME=value` assignments first), redirections and their target
+ * words already removed.
+ */
 interface SimpleCommand {
   readonly words: ShellWord[];
+  /** A `<<` / `<<-` heredoc: its body is not read. */
   heredoc: boolean;
 }
 
 interface Tokenized {
+  /** Simple commands, split at `;`, `&`, `|`, parentheses and newlines. */
   readonly commands: readonly SimpleCommand[];
   readonly nested: readonly NestedCode[];
 }
 
 const BLANKS = new Set([' ', '\t', '\r']);
 const BREAKS = new Set([';', '&', '|', '(', ')', '\n']);
+/** A redirection's file descriptor word: `2>`, `{fd}>`, unquoted. */
 const FD_WORD = /(?:^|[\s;&|()<>])([0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\})$/;
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const NAME_HEAD = /[A-Za-z_]/;
 const NAME_CHAR = /[A-Za-z0-9_]/;
 const SPECIAL_PARAMETER = /[0-9@*#?$!-]/;
+/** Deeper nesting than any real wake check: refused, not followed. */
 const MAX_NESTING = 8;
 
+/**
+ * Where the construct opened before `from` closes: the index of `close` at
+ * depth zero, skipping quoted text and escapes; -1 when it never closes.
+ */
 function closingIndex(
   text: string,
   from: number,
@@ -93,6 +139,11 @@ const ANSI_C_ESCAPES: Readonly<Record<string, string>> = {
   '?': '?',
 };
 
+/**
+ * The value of an ANSI-C quoted string (`$'…'`) whose text starts at
+ * `from`, with bash's escapes, and the index of its closing quote; null
+ * when it never closes.
+ */
 function ansiCString(
   text: string,
   from: number,
@@ -125,6 +176,7 @@ function ansiCString(
         numeric[1] ?? numeric[0],
         numeric[1] === undefined ? 8 : 16,
       );
+      // A code point Unicode doesn't have stays as written: still literal.
       value +=
         code <= 0x10ffff ? String.fromCodePoint(code) : `\\${numeric[0]}`;
       index += 1 + numeric[0].length;
@@ -139,10 +191,18 @@ function ansiCString(
   return index < text.length ? { value, end: index } : null;
 }
 
+/**
+ * Rule S⁗: split `text` into words the way bash builds them: single,
+ * double, ANSI-C (`$'…'`) and locale (`$"…"`) quoting, backslash escapes,
+ * and adjacent segments joined into one word. Null when it can't be read
+ * (an unterminated quote or substitution); `lenient` (text that is data
+ * which may be code) closes those at the end instead.
+ */
 function tokenize(text: string, lenient: boolean): Tokenized | null {
   const commands: SimpleCommand[] = [{ words: [], heredoc: false }];
   const nested: NestedCode[] = [];
   let word: WordAtom[] | null = null;
+  /** Rule G: the next word is a redirection target, not an argument. */
   let target = false;
   const current = (): SimpleCommand | undefined =>
     commands[commands.length - 1];
@@ -158,6 +218,11 @@ function tokenize(text: string, lenient: boolean): Tokenized | null {
     if (word !== null) target = false;
     word = null;
   };
+  /**
+   * Rule G: a redirection operator at `index` (its `<`, `>` or `&>`); the
+   * index after the operator. Its file descriptor word and its target word
+   * never reach the argument list. Null when a target is missing.
+   */
   const redirection = (index: number): number | null => {
     const fd = FD_WORD.exec(text.slice(0, index));
     if (
@@ -169,6 +234,7 @@ function tokenize(text: string, lenient: boolean): Tokenized | null {
     )
       word = null;
     else endWord();
+    // Two operators in a row: the first has no target.
     if (target) return null;
     const operator =
       /^(?:&>>|&>|<<<|<<-|<<|<>|<&|>>|>\||>&|<|>)/.exec(
@@ -183,6 +249,7 @@ function tokenize(text: string, lenient: boolean): Tokenized | null {
     target = true;
     return index + operator.length;
   };
+  /** A `$…` expansion at `index` (the `$`); the index after it, or -1. */
   const expansion = (index: number): number => {
     const next = text[index + 1] ?? '';
     if (next === '(') {
@@ -218,6 +285,7 @@ function tokenize(text: string, lenient: boolean): Tokenized | null {
     add({ literal: '$' });
     return index + 1;
   };
+  /** A backtick substitution at `index`; the index after it, or -1. */
   const backtick = (index: number): number => {
     let end = index + 1;
     while (end < text.length && text[end] !== '`')
@@ -228,6 +296,7 @@ function tokenize(text: string, lenient: boolean): Tokenized | null {
     add({ other: text.slice(index, stop) });
     return stop;
   };
+  /** A double-quoted string whose text starts at `index`; the index after it, or -1. */
   const doubleQuoted = (from: number): number => {
     let index = from;
     word = word ?? [];
@@ -268,6 +337,7 @@ function tokenize(text: string, lenient: boolean): Tokenized | null {
       (character === '<' || character === '>') &&
       text[index + 1] === '('
     ) {
+      // Process substitution: a word whose text runs as code.
       const end = closingIndex(text, index + 2, '(', ')');
       if (end === -1 && !lenient) return null;
       const stop = end === -1 ? text.length : end + 1;
@@ -299,6 +369,7 @@ function tokenize(text: string, lenient: boolean): Tokenized | null {
         commands.push({ words: [], heredoc: false });
       index += 1;
     } else if (character === '#' && word === null) {
+      // A comment: not run, but shown, so its text is screened as well.
       const newline = text.indexOf('\n', index);
       const stop = newline === -1 ? text.length : newline;
       nested.push({ code: text.slice(index + 1, stop), lenient: true });
@@ -347,10 +418,12 @@ function tokenize(text: string, lenient: boolean): Tokenized | null {
   return { commands, nested };
 }
 
+/** The word with each expansion as one NUL, so its indexes are atom indexes. */
 function shapeOf(word: ShellWord): string {
   return word.map((atom) => ('literal' in atom ? atom.literal : '\0')).join('');
 }
 
+/** The word as text: `${NAME}` for an env expansion, others as written. */
 function textOf(word: ShellWord, hidden: ReadonlySet<number>): string {
   return word
     .map((atom, index) =>
@@ -377,12 +450,14 @@ function trimAtoms(word: ShellWord): ShellWord {
   return word.slice(start, end);
 }
 
+/** Rule S⁗: the one value a credential slot may hold. */
 function isSingleEnv(value: ShellWord): boolean {
   const trimmed = trimAtoms(value);
   const only = trimmed[0];
   return trimmed.length === 1 && only !== undefined && 'env' in only;
 }
 
+/** A header's credential part: after `Bearer ` / `Basic ` for a scheme header. */
 function credentialPart(name: string, value: ShellWord): ShellWord {
   const trimmed = trimAtoms(value);
   if (!SCHEME_HEADERS.includes(name.toLowerCase())) return trimmed;
@@ -391,14 +466,32 @@ function credentialPart(name: string, value: ShellWord): ShellWord {
 }
 
 const CREDENTIAL_NAME = `[A-Za-z0-9_-]*(?:${SECRET_ASSIGNMENT_KEYS_SOURCE}|${CREDENTIAL_HEADER_NAMES.join('|')})[A-Za-z0-9_-]*`;
+/**
+ * A credential name and its separator inside a word: `NAME=`, `name:`,
+ * `--password=`, `Authorization:`, also inside a longer name such as
+ * `DB_PASSWORD`.
+ */
 const CREDENTIAL_SLOT = new RegExp(
   `(?<![A-Za-z0-9_-])(${CREDENTIAL_NAME})[ \\t]*[=:]`,
   'gi',
 );
+/** A flag whose next word is a credential: `--password`, `--api-key`. */
 const CREDENTIAL_FLAG = new RegExp(`^-{1,2}${CREDENTIAL_NAME}$`, 'i');
 
+/**
+ * How a credential option's value is checked: `userPassword` splits at the
+ * first colon and checks the half after it (`user:password`,
+ * `cert:password`); `password` checks the whole value.
+ */
 type CredentialKind = 'userPassword' | 'password';
 
+/**
+ * Rule H: a program's short options. `takesValue` lists the letters that
+ * take a value (the rest of the word, or the next word when the rest is
+ * empty); any other letter is read as a flag without one. `credentials` is
+ * every short option the hint checks for that program (rule K: a hint, not
+ * a complete list).
+ */
 interface ShortOptions {
   readonly takesValue: string;
   readonly credentials: Readonly<Record<string, CredentialKind>>;
@@ -408,10 +501,12 @@ const MYSQL_OPTIONS: ShortOptions = {
   takesValue: 'DehPSu',
   credentials: { p: 'password' },
 };
+/** Any program not listed: `-u` takes `user:password`. */
 const DEFAULT_OPTIONS: ShortOptions = {
   takesValue: '',
   credentials: { u: 'userPassword' },
 };
+/** Rule H: the one table of credential short options. */
 const SHORT_OPTIONS: ReadonlyMap<string, ShortOptions> = new Map([
   [
     'curl',
@@ -426,17 +521,20 @@ const SHORT_OPTIONS: ReadonlyMap<string, ShortOptions> = new Map([
   ['mysqladmin', MYSQL_OPTIONS],
   ['sshpass', { takesValue: 'dfpP', credentials: { p: 'password' } }],
   ['redis-cli', { takesValue: 'adhinprsu', credentials: { a: 'password' } }],
+  // `-u` takes no value here.
   ['date', { takesValue: '', credentials: {} }],
   ['ls', { takesValue: '', credentials: {} }],
   ['sort', { takesValue: '', credentials: {} }],
   ['uniq', { takesValue: '', credentials: {} }],
 ]);
+/** Long options holding `user:password` for every program. */
 const LONG_USER_OPTIONS: readonly string[] = [
   '--user',
   '--proxy-user',
   '--cert',
   '--proxy-cert',
 ];
+/** Words before a command's program. */
 const PREFIX_WORDS = new Set([
   '!',
   '{',
@@ -454,6 +552,7 @@ const PREFIX_WORDS = new Set([
   'nohup',
 ]);
 
+/** A simple command's program, without its directory. */
 function programOf(words: readonly ShellWord[]): string {
   for (const word of words) {
     const shape = shapeOf(word);
@@ -464,6 +563,7 @@ function programOf(words: readonly ShellWord[]): string {
   return '';
 }
 
+/** A `user:password` value whose password half is not one env expansion. */
 function literalUserPassword(value: ShellWord): boolean {
   const colon = shapeOf(value).indexOf(':');
   if (colon === -1) return false;
@@ -471,6 +571,13 @@ function literalUserPassword(value: ShellWord): boolean {
   return password.length > 0 && !isSingleEnv(password);
 }
 
+/**
+ * Rule H: the argument list with each short-option group split the way the
+ * program reads it. At the first letter that takes a value, the group ends:
+ * a credential option becomes `-<letter>`, any other becomes `-<letter>`
+ * too, and a value in the same word becomes the next word. Groups the
+ * table can't read (an expansion, a `=`) stay as written.
+ */
 function splitShortOptions(
   words: readonly ShellWord[],
   options: ShortOptions,
@@ -501,6 +608,7 @@ function splitShortOptions(
   return argv;
 }
 
+/** The kind of credential option `shape` is, for `program`'s options. */
 function credentialOption(
   shape: string,
   options: ShortOptions,
@@ -510,6 +618,13 @@ function credentialOption(
   return short === undefined ? undefined : options.credentials[short];
 }
 
+/**
+ * Rule S⁗ for one simple command: true when a credential slot holds
+ * anything but one env expansion, or a word holds what
+ * {@link findSecretSpans} reports outside its allowed slots. Rule G: a
+ * command with a heredoc and any credential slot is refused, whatever the
+ * slot holds, since the heredoc body is not read.
+ */
 function commandHoldsLiteral(command: SimpleCommand, depth: number): boolean {
   const options =
     SHORT_OPTIONS.get(programOf(command.words)) ?? DEFAULT_OPTIONS;
@@ -525,6 +640,8 @@ function commandHoldsLiteral(command: SimpleCommand, depth: number): boolean {
       const start = match.index;
       let value: ShellWord = word.slice(start + match[0].length);
       if (trimAtoms(value).length === 0 && next !== undefined) {
+        // `password: value` across words: the value is the next word,
+        // after a scheme word for a scheme header.
         const scheme =
           SCHEME_HEADERS.includes(name.toLowerCase()) &&
           SCHEME_WORD.test(shapeOf(next));
@@ -543,11 +660,14 @@ function commandHoldsLiteral(command: SimpleCommand, depth: number): boolean {
       (heredoc || (next !== undefined && !isSingleEnv(next)))
     )
       return true;
+    // URL userinfo: `scheme://user:password@host`.
     for (const match of shape.matchAll(/:\/\/([^/?#@\s]*)@/g)) {
       const start = match.index + 3;
       const userinfo = word.slice(start, start + (match[1] ?? '').length);
       if (heredoc || literalUserPassword(userinfo)) return true;
     }
+    // Rule H: a credential option and its value, `-u` / `--user` split at
+    // the first colon whatever the username is.
     const long = LONG_USER_OPTIONS.find((name) => shape.startsWith(`${name}=`));
     const kind =
       long === undefined ? credentialOption(shape, options) : 'userPassword';
@@ -561,6 +681,7 @@ function commandHoldsLiteral(command: SimpleCommand, depth: number): boolean {
     )
       return true;
     if (findSecretSpans(textOf(word, allowed)).length > 0) return true;
+    // A word that may itself be code (`bash -c '…'`): screened as code.
     if (
       /[\s'"`\;&|()<>]/.test(shape.replace(/\0/g, '')) &&
       holdsLiteralCredential(textOf(word, new Set()), true, depth + 1)
@@ -570,6 +691,7 @@ function commandHoldsLiteral(command: SimpleCommand, depth: number): boolean {
   return false;
 }
 
+/** Rule S⁗ for shell text, its substitutions and comments included. */
 function holdsLiteralCredential(
   code: string,
   lenient: boolean,
@@ -586,6 +708,11 @@ function holdsLiteralCredential(
   );
 }
 
+/**
+ * Rules K, D and E, decided once for every surface: the secret hint
+ * (best-effort, rule K), the invisible-character rule (rule D) and a
+ * verdict that holds none of the command (rule E).
+ */
 export function screenWakeCheckCommand(command: string): WakeCheckScreen {
   const secret = holdsLiteralCredential(command, false, 0);
   const invisible = new RegExp(INVISIBLE.source, 'u').test(command);
@@ -593,6 +720,11 @@ export function screenWakeCheckCommand(command: string): WakeCheckScreen {
   return { allowed: false, reason: secret ? 'secret' : 'invisible' };
 }
 
+/**
+ * Rule D for display: the command with each invisible character as a
+ * `\u{…}` escape. Only for a surface that may already show the command
+ * word for word, such as the person's own current check on a card.
+ */
 export function escapeInvisibleCharacters(command: string): string {
   return command.replace(
     INVISIBLE,

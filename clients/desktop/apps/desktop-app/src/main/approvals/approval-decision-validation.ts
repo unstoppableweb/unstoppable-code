@@ -39,6 +39,11 @@ export function isApprovalRuleTarget(
   }
 }
 
+/**
+ * Runtime validation for renderer-originated approval decisions. With
+ * `hostTarget`, a remote controller's decision may leave a rule's target out:
+ * the host builds it from the request it settles (`resolveApproval`).
+ */
 export function isApprovalPromptDecision(
   value: unknown,
   options: { hostTarget?: boolean } = {},
@@ -73,6 +78,7 @@ export function isApprovalPromptDecision(
   ) {
     return false;
   }
+  // CAN-9953: only together with Allow once, so no tool rule comes with it.
   if (
     value.botAlwaysAllow !== undefined &&
     (value.botAlwaysAllow !== true ||
@@ -84,6 +90,7 @@ export function isApprovalPromptDecision(
   return true;
 }
 
+/** Whether two rule targets name the same thing, field by field. */
 export function sameApprovalRuleTarget(
   left: ApprovalRuleTarget,
   right: ApprovalRuleTarget,

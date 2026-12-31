@@ -71,10 +71,6 @@ export interface DeepLinkDeliveryDeps<
   ) => void;
   recordSettingsLinkDelivered: (windowId: number) => void;
   sendRemoteControlOpen: (webContents: TWebContents) => void;
-  sendLiveCollaborationOpen: (
-    webContents: TWebContents,
-    shareId: string,
-  ) => void;
   sendShareOpen: (
     webContents: TWebContents,
     link: DesktopShareDeepLink | DesktopShareUpdateRequiredDeepLink,
@@ -103,6 +99,10 @@ export function deliverOrgProjectDeepLink<
   deps: OrgProjectDeepLinkDeliveryDeps<TWebContents>,
 ): boolean {
   const target = deps.getMainWindow();
+  // A window that exists is not a window that can receive: IPC sent before
+  // the renderer's listener attaches goes nowhere and is not replayed. Same
+  // readiness gate the auto-archive notification buffer uses, so an
+  // undelivered result is retried from `notifyStartupUnlocked`.
   if (
     !deps.isMainWindowRendererReady() ||
     !target ||
@@ -133,6 +133,9 @@ export function deliverDeepLink<
     return true;
   }
   if (link.destination === 'org-project') {
+    // Authorization is asynchronous, so the result is delivered through the
+    // host's own buffer against whatever window is current then — this
+    // `window` may be gone by the time there is one.
     deps.handleOrgProjectDeepLink(link);
     return true;
   }
@@ -160,6 +163,8 @@ export function deliverDeepLink<
     return true;
   }
   if (link.destination === 'share-update-required') {
+    // CAN-10074: the closed notice rides the share channel. It carries nothing
+    // from the link, so no share handoff event is reported for it.
     if (!deps.isMainWindowRendererReady() || window.webContents.isDestroyed())
       return false;
     deps.sendShareOpen(window.webContents, link);
@@ -169,16 +174,13 @@ export function deliverDeepLink<
     deps.sendRemoteControlOpen(window.webContents);
     return true;
   }
-  if (link.destination === 'live-collaboration') {
-    if (!deps.isMainWindowRendererReady() || window.webContents.isDestroyed())
-      return false;
-    deps.sendLiveCollaborationOpen(window.webContents, link.shareId);
-    return true;
-  }
+  // Every destination is routed above; a new one must be added there, never
+  // fall through to a share link or to Remote Control.
   const unrouted: never = link;
   return unrouted;
 }
 
+/** A share link is the one navigation link without a `destination`. */
 function isShareLink(
   link: DesktopNavigationDeepLink,
 ): link is DesktopShareDeepLink {

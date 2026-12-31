@@ -7,6 +7,14 @@ export type CodeGraphEagerSeedResult =
   | { status: 'existing' | 'disabled' | 'no-compatible-source' }
   | { status: 'failed'; message: string };
 
+/**
+ * Installs a readable graph snapshot for callers without the automatic
+ * post-create setup lifecycle. Desktop-created worktrees defer graph work to
+ * the normal post-setup refresh so a large snapshot cannot extend their
+ * Git-pending gate. The daemon seeds it (CAN-9905): a `seed` build installs
+ * the compatible published bases, else the base worktree's graph, and
+ * builds nothing. An unreachable daemon or a refusal is a failed seed.
+ */
 export async function eagerSeedNewWorktreeCodeGraph(input: {
   workspaceId: string;
   worktreeId: string;

@@ -2,6 +2,7 @@ import type { JSX } from 'react';
 import { Notice, NoticeButton } from '@canopy/ui-shared/components';
 import type { CapabilityUnavailable } from '@canopy/protocol/capability-bundle';
 
+/** A capability removed from a chat because it is gone for good (REG-3042). */
 export interface CapabilityPrune {
   readonly kind: CapabilityUnavailable['ref']['kind'];
   readonly displayName?: string;
@@ -14,6 +15,11 @@ const UNNAMED: Record<CapabilityPrune['kind'], string> = {
   mcpServer: 'An MCP server',
 };
 
+/**
+ * "Dropbox was removed from this chat because it's no longer available.",
+ * naming at most two capabilities and counting the rest. A capability whose
+ * name the server could not recover reads by its kind, never by its key.
+ */
 export function capabilityPruneNoticeMessage(
   pruned: readonly CapabilityPrune[],
 ): string {
@@ -41,6 +47,11 @@ export function capabilityPruneNoticeMessage(
     : `${subject} were removed from this chat because they're no longer available.`;
 }
 
+/**
+ * The one-time notice for capabilities a save or a turn removed from a chat
+ * because they are gone for good. It takes the shape of the notice stack it
+ * is rendered in; the host decides when it shows and what Dismiss clears.
+ */
 export function CapabilityPruneNotice({
   pruned,
   onDismiss,

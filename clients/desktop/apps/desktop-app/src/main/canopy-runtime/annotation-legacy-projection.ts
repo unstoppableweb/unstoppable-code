@@ -20,6 +20,13 @@ import {
 import type { FileAnnotationDocument } from '@canopy/desktop-shared/types';
 import { readAnnotationFileRoots } from './core-annotation-adapter';
 
+/*
+ * The trusted host side of `core.annotation.*` for desktop callers that speak
+ * host file paths: the `file-annotations:*` IPC handlers and the agent comment
+ * tools. Host paths are projected to portable file references before a call
+ * reaches the dispatcher, and back to host paths for these callers.
+ */
+
 export function annotationCaller(
   caller: CanopyCallerDescriptor,
   access: 'read' | 'write',
@@ -36,6 +43,7 @@ export async function createHostAnnotationProjection(
   );
 }
 
+/** The valid entries of submitted collections, with their paths projected. */
 export function portableAnnotations(
   value: unknown,
   projection: AnnotationPathProjection,

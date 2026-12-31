@@ -18,6 +18,7 @@ const common: Esbuild.BuildOptions = {
   logLevel: 'silent',
 };
 
+/** Lazy per-suite companion; unrelated Jest suites build nothing. */
 export function daemonWorkerEntry(): string {
   if (!directory) {
     directory = mkdtempSync(join(tmpdir(), 'w5-source-'));
@@ -31,6 +32,7 @@ export function daemonWorkerEntry(): string {
   return join(directory, DAEMON_W5_WORKER_FILE);
 }
 
+/** Startup validation cases supply their build globals before entering main. */
 export function daemonBundleEntry(): string {
   daemonWorkerEntry();
   if (!mainEntry) {
@@ -47,6 +49,10 @@ export function daemonBundleEntry(): string {
   return mainEntry;
 }
 
+/**
+ * A bundled production entry with the mutation-fence golden's two test-only
+ * write grants. The source daemon, listener and lifetime are not replaced.
+ */
 export async function daemonGrantBundleEntry(): Promise<string> {
   daemonWorkerEntry();
   if (!grantMainEntry) {

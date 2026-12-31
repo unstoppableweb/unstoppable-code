@@ -1,5 +1,11 @@
 import type { SlashCommandOption } from '../types';
 
+/**
+ * Identity derivation and text helpers for slash-command search. The mobile
+ * app ports this file to Dart and checks both against shared JSON vectors, so
+ * any rule change here updates the vectors and the Dart port together.
+ */
+
 const TOKEN_SEPARATOR = /[\s:/_\-.,()]+/;
 const DESCRIPTION_SEPARATOR = /[^\p{L}\p{N}]+/u;
 
@@ -28,6 +34,7 @@ const STOPWORDS: ReadonlySet<string> = new Set([
   'please',
 ]);
 
+/** Identity strength, strongest first within a tier. */
 export const IDENTITY_STRENGTH = {
   member: 3,
   qualified: 2,
@@ -41,6 +48,7 @@ export interface SearchIdentity {
   strength: number;
 }
 
+/** Trims, lowercases and strips at most one leading `/` or `$`. */
 export function normalizeSearchText(value: string | undefined): string {
   if (!value) return '';
   const lowered = value.trim().toLowerCase();
@@ -55,6 +63,7 @@ export function tokenizeSearchText(value: string): string[] {
   return value.split(TOKEN_SEPARATOR).filter((token) => token.length > 0);
 }
 
+/** Query tokens without stopwords, unless only stopwords remain. */
 export function tokenizeSearchQuery(normalizedQuery: string): string[] {
   const tokens = tokenizeSearchText(normalizedQuery);
   const meaningful = tokens.filter((token) => !STOPWORDS.has(token));
@@ -80,6 +89,11 @@ function aliasStrength(alias: string): number {
     : IDENTITY_STRENGTH.member;
 }
 
+/**
+ * Plugin, member, qualified and display identities for one row. Explicit
+ * fields win over names inferred from `name` or `displayName`. The display
+ * name is the additional alias; conflicting inferred names are not identities.
+ */
 export function deriveSearchIdentities(
   command: SlashCommandOption,
 ): SearchIdentity[] {
@@ -111,6 +125,10 @@ export function deriveSearchIdentities(
   return identities;
 }
 
+/**
+ * True when `a` and `b` differ by exactly one insertion, deletion,
+ * substitution or adjacent transposition (optimal string alignment).
+ */
 export function isOneEditApart(a: string, b: string): boolean {
   if (a === b) return false;
   const lengthDelta = a.length - b.length;
@@ -132,6 +150,7 @@ export function isOneEditApart(a: string, b: string): boolean {
   return longer.slice(start + 1) === shorter.slice(start);
 }
 
+/** Shortest span containing `query` as an ordered subsequence, or null. */
 export function subsequenceSpan(text: string, query: string): number | null {
   if (!query) return null;
   let best: number | null = null;

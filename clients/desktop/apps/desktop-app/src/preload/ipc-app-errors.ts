@@ -10,6 +10,7 @@ interface LookupEntry {
   shape?: object;
   operationFailure?: object;
   coworkFolderMissing?: object;
+  /** Same-message failures disagreed, so no directive can be attributed. */
   conflicted: boolean;
   expiresAt: number;
 }
@@ -18,7 +19,12 @@ const entries = new Map<string, LookupEntry>();
 const MAX_ENTRIES = 128;
 const TTL_MS = 60_000;
 
-const CORRELATED_CHANNELS = new Set(['chat:read-archive', 'terminal:write']);
+/**
+ * Archived chat reads (CAN-9199 S39) can fail with the same stable copy and
+ * different machine semantics at once. Each such rejection gets its own
+ * preload-local correlation token, so its directive stays attributable.
+ */
+const CORRELATED_CHANNELS = new Set(['chat:read-archive']);
 let correlation = 0;
 
 function liveEntry(message: unknown): LookupEntry | undefined {
@@ -35,18 +41,26 @@ function liveEntry(message: unknown): LookupEntry | undefined {
   return entry;
 }
 
+/** Best effort, non-consuming lookup. Same-message collisions resolve to the
+ * most recent shape; callers must validate it and never use it as authority. */
 export function resolveIpcAppError(message: unknown): unknown {
   return liveEntry(message)?.shape;
 }
 
+/** Non-consuming like the shape, but a miss when same-message failures carry
+ * different semantics: a wrong retry directive is worse than none. */
 export function resolveIpcOperationFailure(message: unknown): unknown {
   return liveEntry(message)?.operationFailure;
 }
 
+/** Whether the miss above is a conflict: same-message failures carried
+ * advice that disagreed, so a retry gate must fail closed (CAN-8617). */
 export function hasIpcOperationFailureConflict(message: unknown): boolean {
   return liveEntry(message)?.conflicted === true;
 }
 
+/** Presentation context from the validated carrier, scoped to the submitted
+ * project. Electron's context bridge discards custom Error properties. */
 export function resolveIpcCoworkFolderMissing(
   message: string,
   workspaceId: string,
@@ -86,14 +100,8 @@ export function restoreIpcAppError(error: unknown): never {
   }
   let message = formatIpcLegacyError(decoded.channel, decoded.legacy);
   if (
-    isRecord(decoded.operationFailure) &&
-    (CORRELATED_CHANNELS.has(decoded.channel) ||
-      ((decoded.channel === 'chat:command' ||
-        decoded.channel === 'chat:archive-tab' ||
-        decoded.channel === 'chat:restore-archive') &&
-        'code' in decoded.operationFailure &&
-        typeof decoded.operationFailure.code === 'string' &&
-        decoded.operationFailure.code.startsWith('core.chat.close.')))
+    CORRELATED_CHANNELS.has(decoded.channel) &&
+    isRecord(decoded.operationFailure)
   ) {
     correlation = (correlation % 1_000_000) + 1;
     message = `${message} (ref ${correlation})`;
@@ -131,6 +139,8 @@ export function restoreIpcAppError(error: unknown): never {
         if (oldest !== undefined) entries.delete(oldest);
       }
     }
-  } catch {}
+  } catch {
+    // Lookup must never replace the restored rejection.
+  }
   throw new Error(message);
 }

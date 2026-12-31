@@ -1,3 +1,7 @@
+// Direct (device-relay) Remote Control harness: the web server and seeded
+// accounts from `harness/`, plus a real relay, a desktop signed in to the
+// relay with its API key, and the hosted pairing and computer routes. Shared
+// by the hosted MCP golden and the browser direct-web golden. Test-only.
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,22 +16,34 @@ import {
 import { withRemoteControlDbClient } from './harness/db.mjs';
 import { resolveRemoteControlWebBrandId } from './harness/web-server.mjs';
 
+/**
+ * Web server options for direct Remote Control: the relay it mints tokens
+ * for and the hosted MCP origin. The device and direct rollout flags need
+ * no opt-in: the harness runs without LaunchDarkly, where both default on
+ * (`launchDarklyDisabledDefaultValue: true`), and the production-mode stub
+ * serves the same disabled defaults.
+ */
 export function directWebServerOptions({ relay, env = {}, ...options }) {
   return {
     ...options,
     env: {
       DEVICE_RELAY_URL: relay.url,
       DEVICE_RELAY_TOKEN_SECRET: relay.secret,
+      // The OAuth issuer, MCP resources and the hosted routes' exact-origin
+      // check all use this origin; without it the default brand falls back
+      // to the local development port.
       CANOPY_WEB_MCP_CANONICAL_ORIGINS: `${resolveRemoteControlWebBrandId({ env })}=${REMOTE_CONTROL_WEB_ORIGIN}`,
       ...env,
     },
   };
 }
 
+/** The seeded account's browser session, for Node-side route calls. */
 export function sessionCookieHeader(seeded) {
   return `${seeded.cookie.name}=${seeded.cookie.value}`;
 }
 
+/** Headers a same-origin browser write carries (the routes check all of them). */
 export function sameOriginJsonHeaders(seeded) {
   return {
     Cookie: sessionCookieHeader(seeded),
@@ -58,6 +74,16 @@ export async function waitForRemoteControlState(
   );
 }
 
+/**
+ * Launches the E2E desktop pointed at the harness web server, signs it in
+ * with the seeded account's API key and turns Remote Control on, so it joins
+ * the relay as a controllable computer. Resolves once the relay reports it.
+ *
+ * `quit()` closes the app and keeps its data (its relay identity and
+ * pairings), so the computer goes offline; `relaunch()` starts it again on
+ * the same data and waits for it to rejoin the relay. Both update the
+ * returned handle's `electronApp`, `window` and `app` in place.
+ */
 export async function launchRemoteControlDesktop({
   relay,
   seeded,
@@ -80,6 +106,8 @@ export async function launchRemoteControlDesktop({
         version: 1,
         preferences: {
           onboardingCompleted: ['v1'],
+          // The bundled agent SDK's MCP proxy otherwise binds a fixed port
+          // another local app may hold.
           mcpProxyPort: 41000 + (Date.now() % 20000),
           ...desktopPreferences,
         },
@@ -94,6 +122,7 @@ export async function launchRemoteControlDesktop({
       ...running,
       userDataDir,
       demo,
+      /** Quits the app, keeping its data; the computer goes offline. */
       async quit() {
         if (!running) return;
         const stopping = running;
@@ -102,6 +131,10 @@ export async function launchRemoteControlDesktop({
           keepUserData: true,
         });
       },
+      /**
+       * Starts the app again on the same data and waits for the relay.
+       * `env` overrides the launch environment for this start only.
+       */
       async relaunch({ env: relaunchEnv = {} } = {}) {
         if (running) await handle.quit();
         running = await startSignedInDesktop({
@@ -169,6 +202,11 @@ async function startSignedInDesktop({ relay, seeded, env, userDataDir }) {
       .first()
       .waitFor({ state: 'visible', timeout: 30_000 });
 
+    // Relaunch keeps this user-data directory. The app's startup account
+    // refresh writes the stored account while this save validates the seeded
+    // key, so saveManualCanopyCloudAccount returns superseded ("changed while
+    // the API key was being validated"). That is the product's own try-again
+    // outcome; retry only that error.
     const supersededApiKeySave =
       /changed while the API key was being validated/;
     let saved = null;
@@ -216,6 +254,7 @@ async function startSignedInDesktop({ relay, seeded, env, userDataDir }) {
   }
 }
 
+/** Parses one `text/event-stream` body into `{ event, data }` records. */
 async function* readServerSentEvents(body) {
   const decoder = new TextDecoder();
   let buffered = '';
@@ -239,6 +278,12 @@ async function* readServerSentEvents(body) {
   }
 }
 
+/**
+ * Starts hosted pairing (`POST /api/v1/mcp/remotes/pair`) for one of the
+ * account's computers. A refusal resolves `{ ok: false, status, body }`; an
+ * admitted pairing resolves `{ ok: true, next(), abort() }`, where `next()`
+ * yields the stream's events in order (`code`, then `paired` or `failed`).
+ */
 export async function startHostedPairing(seeded, deviceId) {
   const abort = new AbortController();
   const response = await fetch(
@@ -283,6 +328,10 @@ export async function startHostedPairing(seeded, deviceId) {
   };
 }
 
+/**
+ * Waits for the desktop's pairing request prompt, checks it shows `code`
+ * for an agents (hosted) request, and answers it with the real buttons.
+ */
 export async function answerDesktopPairingPrompt(window, { code, approve }) {
   const prompt = window.getByTestId('remote-access-incoming-pairing-body');
   await prompt.waitFor({ state: 'visible', timeout: 30_000 });
@@ -303,6 +352,11 @@ export async function answerDesktopPairingPrompt(window, { code, approve }) {
     .click();
 }
 
+/**
+ * Pairs the account's hosted agents root with the desktop: starts the SSE
+ * pairing, approves the matching code on the desktop and returns the final
+ * event (`paired` with `remoteId`, or `failed` with `reason`).
+ */
 export async function pairHostedAgents({ seeded, desktop, approve = true }) {
   const pairing = await startHostedPairing(seeded, desktop.deviceId);
   if (!pairing.ok) {
@@ -322,6 +376,7 @@ export async function pairHostedAgents({ seeded, desktop, approve = true }) {
   return { code: first.data.code, result };
 }
 
+/** `GET /api/v1/external-agents/computers` as the signed-in account. */
 export async function listHostedComputers(seeded) {
   const response = await fetch(
     `${REMOTE_CONTROL_WEB_ORIGIN_LOOPBACK}/api/v1/external-agents/computers`,
@@ -330,6 +385,7 @@ export async function listHostedComputers(seeded) {
   return { status: response.status, body: await response.json() };
 }
 
+/** Hosted session/device slot leases held for an account, live or not. */
 export async function readHostedLeases(userId) {
   return withRemoteControlDbClient(async (client) => {
     const result = await client.query(
@@ -342,6 +398,7 @@ export async function readHostedLeases(userId) {
   });
 }
 
+/** The account's hosted pairing links (`agent_remote_identities`). */
 export async function readHostedLinks(userId) {
   return withRemoteControlDbClient(async (client) => {
     const result = await client.query(

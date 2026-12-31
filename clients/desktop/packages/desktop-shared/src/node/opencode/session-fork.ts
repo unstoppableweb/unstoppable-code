@@ -41,6 +41,7 @@ export interface OpenCodeSessionForkOptions extends RuntimeOptions {
   platform: PlatformOperatingSystem;
   source: { profileDir: string; cwd: string; sessionId: string };
   destination: { profileDir: string; cwd: string };
+  /** Trusted host publication remains inside the creator's rollback lifetime. */
   publish?: (fork: {
     sessionId: string;
     binding: OpenCodeCapabilityBinding;
@@ -68,6 +69,7 @@ function session(
     throw new Error('OpenCode native session identity does not match.');
   return value;
 }
+/** A returned ID alone never establishes ownership or permits native deletion. */
 function verifyNativeFork(
   value: unknown,
   id: string,
@@ -94,6 +96,7 @@ function verifyNativeFork(
   return value;
 }
 
+/** Refuse an attach that would normalize or replace the source's native grants. */
 function sourceDirectories(info: Record<string, unknown>): string[] {
   const stored = record(info.metadata)
     ? info.metadata['opencode.acp.additionalDirectories']
@@ -206,6 +209,7 @@ const deny = (): Promise<{ decision: 'deny' }> =>
   Promise.resolve({ decision: 'deny' });
 const ignore = (): void => undefined;
 
+/** Cleanup is bound to the verified fork, never the source or an arbitrary session. */
 export async function discardOpenCodeSessionFork(
   options: RuntimeOptions & {
     profileDir: string;
@@ -240,6 +244,7 @@ export async function discardOpenCodeSessionFork(
   });
 }
 
+/** Recheck provenance in the fresh owner before invoking its scoped mutation. */
 async function removeOpenCodeSessionForkWithVerification(
   options: RuntimeOptions & { profileDir: string; cwd: string },
   forkScope: OpenCodeForkScope & { forkSessionId: string },
@@ -265,6 +270,7 @@ async function removeOpenCodeSessionForkWithVerification(
   }
 }
 
+/** V2 owns the database and copies settled history and instruction snapshots. */
 export async function forkOpenCodeSession(
   options: OpenCodeSessionForkOptions,
 ): Promise<{ sessionId: string; binding: OpenCodeCapabilityBinding }> {
@@ -313,6 +319,8 @@ export async function forkOpenCodeSession(
   let cancellationTimer: ReturnType<typeof setTimeout> | undefined;
   const abortCreator = (): void => {
     if (creatingNativeFork) {
+      // Creation can commit before its response arrives. Keep its owner alive
+      // briefly so rollback receives the ID, without extending work forever.
       cancellationTimer ??= setTimeout(
         () => creator.abort(signal.reason),
         30000,
@@ -327,6 +335,7 @@ export async function forkOpenCodeSession(
   let forkId: string | undefined;
   let candidateId: string | undefined;
   try {
+    // Use the destination's private host configuration; source profile bytes stay untouched.
     runtime = await startOpenCodeRuntime({
       ...options,
       inferenceRoute: inference?.route,
@@ -360,6 +369,7 @@ export async function forkOpenCodeSession(
     creatingNativeFork = true;
     creationOutcomeUnknown = true;
     try {
+      // Do not cancel the ACP response independently of the bounded creator.
       const result = await runtime.client.forkSession({
         sessionId: options.source.sessionId,
         cwd: sourceCwd,
@@ -437,14 +447,18 @@ export async function forkOpenCodeSession(
   } catch (error) {
     const cleanupErrors: unknown[] = [];
     const liveRemovalErrors: unknown[] = [];
+    // A reused source is known not to be ours; it must never enter cleanup.
     if (candidateId === options.source.sessionId) candidateId = undefined;
     if (forkId && runtime && !signal.aborted) {
       try {
+        // Reuse the live owner: a failed receipt write may also prevent a new
+        // runtime from writing its private configuration.
         await runtime.manageFork(forkId, 'remove');
         forkId = undefined;
         candidateId = undefined;
       } catch (removeError) {
         liveRemovalErrors.push(removeError);
+        // Close this owner before retrying with the bounded cleanup owner below.
       }
     }
     try {
@@ -453,6 +467,8 @@ export async function forkOpenCodeSession(
       cleanupErrors.push(closeError);
     }
     try {
+      // The native response can precede cancellable metadata verification.
+      // Restrict the new owner to that candidate, then verify before deletion.
       if (candidateId) {
         await removeOpenCodeSessionForkWithVerification(
           {
@@ -481,6 +497,8 @@ export async function forkOpenCodeSession(
         : undefined;
     try {
       if (recovery) {
+        // This diagnostic is not a native-fork receipt and grants no authority.
+        // Keep the private profile until ownership and deletion are established.
         await writeFile(
           join(options.destination.profileDir, 'native-fork-recovery.json'),
           JSON.stringify(recovery),

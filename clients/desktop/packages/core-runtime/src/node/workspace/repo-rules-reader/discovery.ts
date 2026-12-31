@@ -30,9 +30,14 @@ import {
   validRelativePath,
 } from './safety';
 
+/** Worker-owned trusted checkout descriptor. Never crosses IPC. */
 export type RepoCheckout = RepoRuleCheckout;
 export type RulesRead = RepoRulesRead;
 
+/**
+ * A scan's candidate listing of one checkout: its index paths, then the
+ * untracked paths Git does not ignore. Only rule paths are kept.
+ */
 export interface RepoRulesFileListing {
   tracked(root: string): Promise<string[]>;
   untracked(root: string): Promise<string[]>;
@@ -91,6 +96,11 @@ function stripWindowsLongPrefix(value: string): string {
   return value;
 }
 
+/**
+ * Normalize a `readlink` target for a root instruction alias inside `root` into
+ * `'AGENTS.md'` or `'CLAUDE.md'` when it directly resolves to one of those root
+ * files without parent traversal; otherwise return `null`.
+ */
 export function normalizeInstructionAliasTarget(
   root: string,
   target: string,
@@ -128,6 +138,7 @@ async function instructionBodies(root: string): Promise<string[]> {
       if (!(await isProjectInstructionFileReadable(root, name))) continue;
       let path: InstructionFileName = name;
       const entryPath = join(root, name);
+      // The existing helper permits exactly one alias to the other root file.
       const entry = await lstat(
         await safePath(root, name).catch(() => entryPath),
       );
@@ -140,7 +151,9 @@ async function instructionBodies(root: string): Promise<string[]> {
         path = target;
       }
       result.push(await readBounded(root, path));
-    } catch {}
+    } catch {
+      /* Optional duplicate evidence never makes rules unreadable. */
+    }
   }
   return result;
 }
@@ -170,7 +183,9 @@ async function referencesMissing(
       try {
         if ((await lstat(await safePath(repo.root, path))).isFile())
           found = true;
-      } catch {}
+      } catch {
+        /* Metadata only; never open the reference. */
+      }
     }
     if (!found) return true;
   }
@@ -246,6 +261,11 @@ async function collect(
   }
   return result;
 }
+/**
+ * Keeps the first spelling of each physical file, in input order. Aliases are
+ * resolved through the filesystem rather than by folding distinct file names,
+ * so review offers exactly the spellings session reads use.
+ */
 async function firstSpellings(
   root: string,
   paths: string[],
@@ -273,6 +293,8 @@ export async function discoverRules(
   return collect(
     repos,
     async (repo) => {
+      // Sessions prefer index spellings, so they come first before aliases
+      // are folded.
       const [tracked, untracked] = await Promise.all([
         listing.tracked(repo.root),
         listing.untracked(repo.root),
@@ -318,6 +340,7 @@ async function enumerate(
       )
         .split(sep)
         .join('/');
+      // Match scanning's rule-location policy against physical directory names.
       if (!isRulePath(`${actualDir}/rule.mdc`)) continue;
       handle = await opendir(join(canonicalRoot, actualDir));
     } catch (e) {
@@ -345,6 +368,7 @@ async function enumerate(
     if (validRelativePath(path) && (await eligible(repo.root, path, state)))
       candidates.push(path);
   }
+  // Tracked paths come first, preserving the IDs offered by review.
   return sorted(await firstSpellings(repo.root, candidates));
 }
 export async function readSessionRules(
@@ -358,6 +382,12 @@ export async function readSessionRules(
     false,
   );
 }
+/**
+ * The repository IDs whose checkout root no longer exists, within the same
+ * 32-repository bound as a session read (CAN-6368). Any other failure, such
+ * as a root it may not reach, leaves the repository to the session read,
+ * which reports it as unavailable.
+ */
 export async function missingCheckouts(
   repos: RepoCheckout[],
 ): Promise<string[]> {

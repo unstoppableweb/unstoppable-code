@@ -5,9 +5,11 @@ import {
 
 export function getWorktreeBranchDisplayName(params: {
   rawBranch: string;
+  /** The worktree's generated name (`worktreeNameOf(row)`), not its ID. */
   worktreeName: string;
   hasMultipleBranches: boolean;
   getBranchDisplayName: (branchName: string) => string;
+  /** Name for a generated default branch; defaults to "New Task". */
   defaultDisplayName?: string;
 }): string {
   if (params.hasMultipleBranches) {

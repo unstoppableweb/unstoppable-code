@@ -71,8 +71,11 @@ type DataModelFlowInstance = ReactFlowInstance<
 
 export interface PlanDataModelDiffDiagramProps {
   artifact: PlanDiagramArtifact<DataModelDiffDiagram> | undefined;
+  /** Trigger on-demand generation/refresh of the diagrams. */
   onGenerate?: () => void;
+  /** True while a generation run is in flight. */
   isGenerating?: boolean;
+  /** Stage a comment anchored to the selected entity. */
   onAddNodeComment?: (input: AddNodeCommentInput) => void;
   commentsReadOnly?: boolean;
 }
@@ -80,6 +83,7 @@ export interface PlanDataModelDiffDiagramProps {
 type PrimaryView = 'current' | 'planned' | 'diff';
 type DiffPresentation = 'unified' | 'split';
 
+/** A relationship touching the selected entity, summarized for the detail panel. */
 interface RelationshipSummary {
   id: string;
   label?: string;
@@ -128,6 +132,7 @@ const CARDINALITY_LABELS: Record<DataModelCardinality, string> = {
   unknown: '',
 };
 
+/** A single field row inside an entity node, with its entity-scoped diff tone. */
 function FieldRow({
   field,
   change,
@@ -154,6 +159,7 @@ function FieldRow({
   );
 }
 
+/** Custom React Flow node: entity header + scrollable field rows, diff tones. */
 function DataModelEntityNodeView({
   data,
 }: NodeProps<DataModelFlowNode>): JSX.Element {
@@ -183,7 +189,7 @@ function DataModelEntityNodeView({
             {style.label}
           </Badge>
         )}
-        <span className="min-w-0 truncate text-xs font-medium fg-primary">
+        <span className="min-w-0 truncate text-xs font-semibold fg-primary">
           {data.name}
         </span>
         {data.kind && <Badge size="compact">{data.kind}</Badge>}
@@ -498,6 +504,7 @@ function DataModelFlowGraph({
   );
 }
 
+/** Lowercased searchable text for an entity node. */
 function nodeSearchText(data: DataModelEntityNodeData): string {
   const fieldText = data.fields
     .map((field) => `${field.name} ${field.type ?? ''}`)
@@ -508,6 +515,7 @@ function nodeSearchText(data: DataModelEntityNodeData): string {
   } ${fileText}`.toLowerCase();
 }
 
+/** Merge the search outline state into a layout's nodes for rendering. */
 function withSearchState(
   nodes: DataModelFlowNode[],
   matchIds: Set<string>,
@@ -527,6 +535,11 @@ function withSearchState(
   });
 }
 
+/**
+ * Builds entityId -> display name across both current and planned graphs, so the
+ * selected-entity detail can resolve the other end of each relationship even
+ * when one side only exists in one graph.
+ */
 function buildEntityNameMap(data: DataModelDiffDiagram): Map<string, string> {
   const byId = new Map<string, string>();
   for (const entity of data.current.entities) {
@@ -538,6 +551,7 @@ function buildEntityNameMap(data: DataModelDiffDiagram): Map<string, string> {
   return byId;
 }
 
+/** All relationships (union of current+planned) deduped by id. */
 function unionRelationships(
   data: DataModelDiffDiagram,
 ): DataModelRelationship[] {
@@ -574,6 +588,15 @@ function relationshipSummariesFor(
   return summaries;
 }
 
+/**
+ * Renders the persisted Current/Planned/Diff data model (ERD) diagram. A primary
+ * toggle picks Current, Planned, or Diff; in Diff a secondary toggle switches
+ * between a single annotated Unified graph and stacked Current/Planned Split
+ * graphs. Entity nodes show field rows with key/type metadata and entity-scoped
+ * field-level diff tones; relationship edges carry labels/cardinality. Surfaces
+ * the same loading / updating / error states as the logic diagram, and exposes a
+ * `DiagramSearchHandle` so the Explore modal search can highlight/reveal nodes.
+ */
 export const PlanDataModelDiffDiagram = forwardRef<
   DiagramSearchHandle,
   PlanDataModelDiffDiagramProps
@@ -622,6 +645,7 @@ export const PlanDataModelDiffDiagram = forwardRef<
     return computeDataModelLayout(unified, changeMaps);
   }, [data]);
 
+  // Relationship lookup for the selected-entity detail panel, derived once.
   const entityNameById = useMemo(
     () => (data ? buildEntityNameMap(data) : new Map<string, string>()),
     [data],
@@ -639,6 +663,7 @@ export const PlanDataModelDiffDiagram = forwardRef<
     [data],
   );
 
+  // Base nodes for the currently-visible view, fed to the search handle.
   const visibleNodes = useMemo<DataModelFlowNode[]>(() => {
     if (primaryView === 'current') {
       return currentLayout.nodes;
@@ -658,6 +683,10 @@ export const PlanDataModelDiffDiagram = forwardRef<
     unifiedLayout.nodes,
   ]);
 
+  // Keep the latest visible nodes and live React Flow instances in refs so the
+  // imperative search handle (deps `[]`) always reads fresh values. The split
+  // view mounts two graphs, so instances are tracked as a set scoped to the
+  // current view mode.
   const nodesRef = useRef<DataModelFlowNode[]>(visibleNodes);
   nodesRef.current = visibleNodes;
   const instanceScopeKey = `${primaryView}:${presentation}`;
@@ -737,6 +766,16 @@ export const PlanDataModelDiffDiagram = forwardRef<
             }
           }
         };
+        // The entity may not exist in whichever primary view/presentation
+        // this diagram is currently showing (e.g. an added entity revealed
+        // while "Current" is the active view — it only exists in "Planned").
+        // The Diff/Unified presentation is the only one guaranteed to
+        // contain every current+planned entity
+        // (`buildUnifiedDataModelGraph` unions both by id), so switch to it
+        // first and defer centering a frame so the freshly-mounted graph has
+        // registered its (scope-reset) React Flow instance — mirrors the
+        // tab-switch reveal deferral in `CodeReviewDiagramsPanel`'s
+        // `revealNodeRequest` effect.
         const visibleInCurrentView = nodesRef.current.some(
           (candidate) => candidate.id === nodeId,
         );
@@ -807,6 +846,8 @@ export const PlanDataModelDiffDiagram = forwardRef<
     setSelected(null);
   }, []);
 
+  // Idle: no artifact has ever been generated for this plan, and nothing is in
+  // flight. Offer an explicit Generate action instead of a misleading spinner.
   if (artifact === undefined && !isGenerating) {
     return (
       <div
@@ -835,6 +876,8 @@ export const PlanDataModelDiffDiagram = forwardRef<
     );
   }
 
+  // Loading: actively generating (or optimistically requested) with no prior
+  // data to show.
   if (
     !data &&
     (isGenerating || status === 'pending' || status === 'generating')
@@ -852,6 +895,7 @@ export const PlanDataModelDiffDiagram = forwardRef<
     );
   }
 
+  // Error with no usable prior data.
   if (status === 'error' && !data) {
     return (
       <div

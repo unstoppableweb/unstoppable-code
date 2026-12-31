@@ -1,6 +1,12 @@
+/** Open or reveal the Subagents singleton and bound subagent-chat panels. */
 import { isSubagentChatPanelInstance } from '@canopy/protocol';
 import type { SubagentChatKind } from '@canopy/agent-transcript';
-import { makeWorktreePanelKey } from '@/stores/panelLayoutStore';
+import {
+  findPanelByInstanceKey,
+  getPanelInstanceKey,
+  makeWorktreePanelKey,
+  type PanelInstanceLocation,
+} from '@/stores/panelLayoutStore';
 import {
   openContentPanel,
   type ContentPanelIntent,
@@ -8,16 +14,25 @@ import {
   type ContentPanelOrigin,
 } from './chat-panel-sync';
 import {
+  subagentChatPanelInstanceKey,
   subagentChatPanelSeed,
   subagentsPanelSeed,
 } from './subagent-panel-identity';
-import type { SubagentChatPanelTarget } from './subagent-panel-identity';
+import type {
+  SubagentChatPanelIdentity,
+  SubagentChatPanelTarget,
+} from './subagent-panel-identity';
 
 export interface SubagentPanelScope {
   readonly projectId: string;
   readonly worktreeId: string;
 }
 
+/**
+ * `auto` places content beside its origin chat or by the shared auto policy;
+ * a group intent targets one group, including an auxiliary layout when named.
+ * Existing panels are revealed where they live for either intent.
+ */
 export type SubagentPanelIntent =
   | 'auto'
   | { readonly groupId: string; readonly layoutKey?: string };
@@ -42,6 +57,31 @@ function toContentIntent(
     : { kind: 'group', groupId: intent.groupId, layoutKey: intent.layoutKey };
 }
 
+/** Find the worktree's Subagents singleton in its main or auxiliary layout. */
+export function findSubagentsPanel(
+  scope: SubagentPanelScope,
+): PanelInstanceLocation | null {
+  return findPanelByInstanceKey(
+    worktreeKeyOf(scope),
+    getPanelInstanceKey({ kind: 'subagents', instance: undefined }),
+  );
+}
+
+/** Find a subagent chat by its root-chat/subagent pair anywhere in the family. */
+export function findSubagentChatPanel(
+  scope: SubagentPanelScope,
+  target: SubagentChatPanelIdentity,
+): PanelInstanceLocation | null {
+  return findPanelByInstanceKey(
+    worktreeKeyOf(scope),
+    subagentChatPanelInstanceKey(target),
+  );
+}
+
+/**
+ * Open the worktree's Subagents singleton, or reveal it wherever it already
+ * lives in the layout family. It is never moved to the requested group.
+ */
 export function openSubagentsPanel(
   scope: SubagentPanelScope,
   options: OpenSubagentPanelOptions = {},
@@ -56,6 +96,11 @@ export function openSubagentsPanel(
   );
 }
 
+/**
+ * Open one bound subagent chat, or reveal the same `(rootChatId,
+ * subagentId)` panel wherever it already lives in the worktree's layout
+ * family. Invalid bindings fail before the layout store is consulted.
+ */
 export function openSubagentChatPanel(
   scope: SubagentPanelScope,
   target: {

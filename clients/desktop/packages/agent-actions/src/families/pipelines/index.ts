@@ -108,10 +108,15 @@ function runResultJson(
   };
 }
 
+/** The one answer for a workflow the caller can't read, seen or not. */
 export function pipelineHistoryNotFoundMessage(pipelineId: string): string {
   return `Workflow ${pipelineId} was not found.`;
 }
 
+/**
+ * The actor's chat, only when the port supplied one. A chat the reader may
+ * not read is absent, never an empty object, and so is a delegate's ID.
+ */
 function historyChatJson(chat: AgentPipelineHistoryChat | undefined): {
   chat?: AgentJson;
 } {
@@ -177,6 +182,11 @@ function historyJson(history: AgentPipelineHistory): AgentJson {
   };
 }
 
+/**
+ * `pipeline.history`: a read with no receipt and no limit. The family
+ * builds the result from the port's projected fields only, so nothing else
+ * the host holds reaches the caller.
+ */
 async function pipelineHistoryResponse<H>(
   port: AgentPipelinesPort<H>,
   action: PipelineHistoryAction,
@@ -192,6 +202,10 @@ async function pipelineHistoryResponse<H>(
   return agentActionResult(call, action.type, historyJson(result.history));
 }
 
+/**
+ * A start that did not run: the attempt is abandoned instead of recorded, so
+ * a rejection can be retried and an uncertain key stays uncertain.
+ */
 class PipelineRunRejected extends Error {
   constructor(readonly response: AgentActionToolResult) {
     super('pipeline.run rejected');
@@ -218,6 +232,18 @@ function pipelineRunResponse(
   );
 }
 
+/**
+ * `pipeline.run`: start one pipeline run where the calling chat is, or with
+ * `scope: 'global'` in a scratch folder with no project. The payload never
+ * names a project, task, or owner; the host takes them from the call. A
+ * global run accepts only a dispatch with no task inputs or watchers, which
+ * the schema refuses before the port runs. Repeated delivery of one tool
+ * call returns its recorded run; a rejection is not recorded, and a call
+ * whose earlier attempt may have started a run refuses instead of starting
+ * another. A new tool call starts a new run. Runs
+ * are not counted against the agent action limits. A host that starts runs
+ * only in the cloud (`pipelineRunLocations`) advertises the cloud row.
+ */
 export function createPipelinesActionFamily<H>(options: {
   port: AgentPipelinesPort<H>;
   receipts: AgentActionReceiptStore<H>;
@@ -254,6 +280,8 @@ export function createPipelinesActionFamily<H>(options: {
               ok: true,
               parentDepth: 0,
               write: async (attempt): Promise<AgentActionToolResult> => {
+                // An earlier attempt may have started a run; never start
+                // another under the same call.
                 if (attempt.uncertain)
                   throw new PipelineRunRejected(
                     agentActionToolResult(

@@ -5,6 +5,7 @@ import type {
   SharedCollectionComparisonDetail,
 } from '@canopy/protocol/collections';
 
+/** The members of a local collection that an update summary compares. */
 export interface CollectionLocalMembers {
   revision?: string;
   updatedAt?: string;
@@ -17,9 +18,11 @@ export interface CollectionUpdateSummaryInput {
   live?: SharedCollectionDocument;
   localCounts: { skills: number; plugins: number };
   liveCounts?: { skills: number; plugins: number };
+  /** Collection sharer attribution, as displayed by the collection inventory. */
   sharerName?: string;
 }
 
+/** How a host loads the two sides of a collection update. */
 export interface CollectionUpdatePorts {
   readonly contextKey?: string;
   readonly refreshKey?: string | number;
@@ -46,9 +49,14 @@ interface MemberIdentity {
   kind: MemberKind;
 }
 
+// Bundled source IDs are aliases for the single app-bundled skill namespace.
+// If multiple bundled namespaces are introduced, preserve their identities here
+// and in liveIdentities instead of folding them into builtin:app.
 function localIdentities(
   local: CollectionLocalMembers,
 ): MemberIdentity[] | null {
+  // Imported custom skills need provenance that these refs do not carry. Never
+  // guess their identity from a display name or remove a legitimate suffix.
   if (
     local.skills.some(
       (ref) =>
@@ -59,22 +67,26 @@ function localIdentities(
   )
     return null;
   return [
-    ...local.skills.map((ref): MemberIdentity => ({
-      key: JSON.stringify([
-        'skill',
-        ref.sourceId === 'builtin' || /^builtin[:/][^:/]+$/.test(ref.sourceId)
-          ? 'builtin:app'
-          : ref.sourceId,
-        ref.skillName,
-      ]),
-      name: ref.skillName,
-      kind: 'skill',
-    })),
-    ...local.plugins.map((ref): MemberIdentity => ({
-      key: JSON.stringify(['plugin', ref.marketplaceId, ref.pluginName]),
-      name: ref.pluginName,
-      kind: 'plugin',
-    })),
+    ...local.skills.map(
+      (ref): MemberIdentity => ({
+        key: JSON.stringify([
+          'skill',
+          ref.sourceId === 'builtin' || /^builtin[:/][^:/]+$/.test(ref.sourceId)
+            ? 'builtin:app'
+            : ref.sourceId,
+          ref.skillName,
+        ]),
+        name: ref.skillName,
+        kind: 'skill',
+      }),
+    ),
+    ...local.plugins.map(
+      (ref): MemberIdentity => ({
+        key: JSON.stringify(['plugin', ref.marketplaceId, ref.pluginName]),
+        name: ref.pluginName,
+        kind: 'plugin',
+      }),
+    ),
   ];
 }
 
@@ -125,19 +137,25 @@ function memberChanges(
   const changes: MemberChange[] = [
     ...[...newMembers.values()]
       .filter((member) => !oldMembers.has(member.key))
-      .map((member): MemberChange => ({
-        verb: 'added',
-        kind: member.kind,
-        name: member.name,
-      })),
+      .map(
+        (member): MemberChange => ({
+          verb: 'added',
+          kind: member.kind,
+          name: member.name,
+        }),
+      ),
     ...[...oldMembers.values()]
       .filter((member) => !newMembers.has(member.key))
-      .map((member): MemberChange => ({
-        verb: 'removed',
-        kind: member.kind,
-        name: member.name,
-      })),
+      .map(
+        (member): MemberChange => ({
+          verb: 'removed',
+          kind: member.kind,
+          name: member.name,
+        }),
+      ),
   ];
+  // Same display name with different source identities cannot be explained by
+  // a named summary. Case/whitespace aliases are likewise not exact matches.
   const labels = changes.map(
     (member) => `${member.kind}:${member.name.trim().toLowerCase()}`,
   );
@@ -165,11 +183,16 @@ function describeChanges(changes: readonly MemberChange[]): string {
     if (kinds.length) clauses.push([verb, kinds.join(' and ')]);
   }
   const parts = clauses.map((clause) => clause.join(' '));
+  // Two verbs that each list two kinds read better split by a comma.
   return parts.join(
     clauses.every((clause) => !clause[1]?.includes(' and ')) ? ' and ' : ', ',
   );
 }
 
+/**
+ * Describe observed membership changes and attribute them to the collection
+ * sharer. Aggregate totals cannot prove changed-item counts.
+ */
 export function summarizeCollectionUpdate(
   input: CollectionUpdateSummaryInput,
 ): string {

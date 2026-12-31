@@ -43,6 +43,7 @@ import { Disclosure } from '../../primitives/Disclosure';
 import { StatusLabel } from '../../primitives/StatusLabel';
 import { Fact, FactList } from '../../primitives/FactList';
 
+/** Header status while the delegate's request waits in its parent's queue. */
 export const DELEGATED_AGENT_WAITING_ON_PARENT_LABEL = 'Waiting for the parent';
 
 const DELEGATION_METADATA_CLASSNAME = `flex flex-col gap-2 ${CHAT_META_TEXT_CLASS}`;
@@ -55,11 +56,29 @@ export interface DelegatedAgentCardProps {
   executionMode: 'foreground' | 'background';
   children?: ReactNode;
   onCopyNativeSessionId?: (id: string) => void;
+  /** Opens this managed subagent's chat from its expanded details. */
   onOpenChat?: () => void;
+  /** Reports committed expansion changes and a final collapse on unmount. */
   onExpandedChange?: (expanded: boolean) => void;
+  /**
+   * Stops this delegation and the tasks it started. Resolves `true` once the
+   * host accepted the stop, keeping the control in its working state until
+   * the row settles; `false` or a rejection re-enables it (the host reports
+   * the failure). Hosts that cannot stop a delegation omit it.
+   */
   onStop?: () => Promise<boolean>;
+  /** Whether tasks this delegation started are still queued or running. */
   hasLiveDescendants?: boolean;
+  /**
+   * Reads an isolated delegate's changes from its retained worktree. Hosts
+   * that cannot read the worktree omit it.
+   */
   onLoadChanges?: () => Promise<DelegationWorkspaceChanges>;
+  /**
+   * The host reports that this delegate's request to its parent is queued
+   * and not yet claimed. A live card shows one status line; the request
+   * itself is never rendered. Hosts without a delegation queue omit it.
+   */
   waitingOnParent?: boolean;
 }
 
@@ -69,6 +88,7 @@ type ChangesState =
   | { readonly kind: 'loaded'; readonly changes: DelegationWorkspaceChanges }
   | { readonly kind: 'failed' };
 
+/** An isolated delegate's changes, read from Git only when asked for. */
 function DelegatedAgentChanges({
   load,
 }: {
@@ -162,7 +182,10 @@ export function delegatedAgentRouteMetadata(
   runtimeId?: string;
 } {
   const route = snapshot.routeSnapshot;
+  // A host with no route snapshot of its own may report the runtime model.
   const reported = route ? undefined : snapshot.reportedRoute;
+  // Without a route, a host's label for the requested model names it, with
+  // its id beside it as a route's selected model shows.
   const requestedLabel = snapshot.requestedModelLabel;
   const requestedId =
     requestedLabel === undefined ? undefined : snapshot.requestedModelId;
@@ -191,12 +214,22 @@ export function delegatedAgentRouteMetadata(
   };
 }
 
+/**
+ * What a route field reads before its host reports one: `Preparing` while
+ * the delegate hasn't started, `Not reported` once it has, for a host that
+ * never reports its route (cloud chats run delegates on Core's route).
+ */
 export function delegatedAgentUnroutedLabel(
   snapshot: Pick<AgentDelegationSnapshot, 'status'>,
 ): string {
   return snapshot.status === 'pending' ? 'Preparing' : 'Not reported';
 }
 
+/**
+ * A delegate's Usage line (CAN-7043): its token counts once reported, then
+ * its cost. A cost with no counts yet says so rather than showing zeros.
+ * Undefined when nothing is known, so the line is hidden.
+ */
 export function delegatedAgentUsageText(
   usage: AgentDelegationUsage | undefined,
 ): string | undefined {
@@ -213,6 +246,7 @@ export function delegatedAgentUsageText(
   return parts.length === 0 ? undefined : parts.join(' · ');
 }
 
+/** Shared desktop and Portal presentation; native actions are explicitly supplied by the host. */
 export const DelegatedAgentCard = memo(function DelegatedAgentCard({
   snapshot,
   parentHarnessId,
@@ -233,6 +267,7 @@ export const DelegatedAgentCard = memo(function DelegatedAgentCard({
   const queued = snapshot.status === 'pending' && snapshot.phase === 'queued';
   const running = !queued && live;
   const [stopSent, setStopSent] = useState(false);
+  // A settled row drops the control; a later follow-up run starts fresh.
   useEffect(() => {
     if (!live) setStopSent(false);
   }, [live]);
@@ -254,6 +289,8 @@ export const DelegatedAgentCard = memo(function DelegatedAgentCard({
     delegatedAgentRouteMetadata(snapshot);
   const usageText = delegatedAgentUsageText(snapshot.usage);
   const sameModel = selected === runtime && selectedId === runtimeId;
+  // A direct child of this chat gains nothing from "Depth 1 · Parent: This
+  // chat"; lineage is shown only for nested delegates.
   const nested =
     snapshot.parentDelegationId !== undefined || (snapshot.depth ?? 1) > 1;
   const sameThinking =
@@ -267,6 +304,7 @@ export const DelegatedAgentCard = memo(function DelegatedAgentCard({
       <AgentBlockCard
         dataTestId="agent-block-shared"
         subagentType={
+          // An unreported harness is left out once the delegate has started.
           route?.harnessId === undefined && snapshot.status !== 'pending'
             ? selected
             : `${selected} · ${route?.harnessId ?? 'Preparing'}`
@@ -303,6 +341,7 @@ export const DelegatedAgentCard = memo(function DelegatedAgentCard({
             >
               <span
                 data-testid="delegated-agent-lineage"
+                // The parent's description is conversation content.
                 className={`${REPLAY_BLOCK_CLASS} min-w-0 truncate fg-secondary`}
               >
                 {`Depth ${snapshot.depth ?? 1} · Parent: ${snapshot.parentDescription ?? snapshot.parentDelegationId ?? 'This chat'}`}

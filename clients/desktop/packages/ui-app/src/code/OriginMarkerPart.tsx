@@ -11,10 +11,14 @@ import {
   ChatRebaseResolutionMarker,
   ChatRevertMarker,
   ClaudeTerminalSyncWarningNotice,
-  SessionRestartNotice,
 } from '@canopy/ui-shared/components';
 import { triggerDisplayName } from './activity/remote-control-hooks-section-mapper';
 
+/**
+ * A paired computer's origin or change marker (CAN-9201), drawn with the
+ * shared markers the desktop transcript uses. The hook shows by the name
+ * desktop gives it (CAN-9379), as plain text: the web has no Hooks page.
+ */
 export function OriginMarkerPart({
   kind,
   data,
@@ -46,15 +50,6 @@ export function OriginMarkerPart({
       return (
         <ClaudeTerminalSyncWarningNotice
           {...(marker.message !== undefined ? { message: marker.message } : {})}
-        />
-      );
-    case 'session_restart':
-      return (
-        <SessionRestartNotice
-          {...(marker.provider !== undefined
-            ? { provider: marker.provider }
-            : {})}
-          timestamp={timestamp}
         />
       );
     case 'revert':

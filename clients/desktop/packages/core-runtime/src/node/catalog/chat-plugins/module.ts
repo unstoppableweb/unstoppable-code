@@ -28,6 +28,7 @@ function requireDesktopPeer(caller: {
   }
 }
 
+/** Typed refusals; never an error message, which can name host paths. */
 async function guarded<T>(work: () => Promise<T>): Promise<T> {
   try {
     return await work();
@@ -59,6 +60,10 @@ async function guarded<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * CAN-9911: serves `core.catalog.chatPlugin.*` from core-daemon, the sole
+ * writer of `<data>/chat-plugins`, to the launching desktop's peer only.
+ */
 export function createChatPluginModule(options: ChatPluginStoreOptions): {
   readonly module: RuntimeModule;
   readonly store: ChatPluginStore;

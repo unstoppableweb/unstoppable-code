@@ -1,3 +1,5 @@
+// Browser Lab interaction case `menus` (CAN-1570).
+
 const ENTRY_PATH = '/browser-lab/menus';
 
 const PAGE_CONTROLS = [

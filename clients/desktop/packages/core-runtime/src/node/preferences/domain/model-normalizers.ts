@@ -33,6 +33,7 @@ import { DEFAULT_PREFERENCES } from './defaults';
 import { isRecord, normalizeBoolean } from './field-normalizers';
 import { preferencesNormalizationEnvironment } from './normalization-environment';
 
+/** Canonical id of a model the installed facts call available, or null. */
 function resolveAvailableModel(model: unknown): ChatModel | null {
   if (typeof model !== 'string') return null;
   const facts = preferencesNormalizationEnvironment();
@@ -190,6 +191,12 @@ const BOT_PROVIDERS: readonly AgentProviderType[] = [
   ...BOT_ONLY_PROVIDERS,
 ];
 
+/**
+ * The Default Bot model map (BOTS-03): the chat map's shape, plus the
+ * Cursor, Copilot and OpenCode entries the Orchestrator model can name, so a
+ * seeded Orchestrator choice on those providers is kept. Absent stays
+ * absent: an unseeded map is never filled in here.
+ */
 export function normalizeDefaultBotModel(
   data: PreferencesInput,
   chatDefaults: ModelDefaultsByProvider,
@@ -227,6 +234,15 @@ export function normalizeDefaultBotModel(
   };
 }
 
+/**
+ * Normalizes one persisted surface key.
+ *
+ * A key that is simply ABSENT never had a user choice, so it takes the product
+ * default. A key that is PRESENT but malformed is corrupt persisted state, and
+ * resolving corruption *upward* to Full Access would silently escalate a user
+ * who had chosen Ask — so it fails closed instead (CAN-3055). Keeping these two
+ * cases distinct is the whole point; do not collapse them back onto `fallback`.
+ */
 function normalizeApprovalDefaultKey(
   value: Record<string, unknown>,
   key: keyof ApprovalDefaults,
@@ -244,9 +260,15 @@ export function normalizeApprovalDefaults(
   fallback: ApprovalDefaults,
 ): ApprovalDefaults {
   if (value === undefined) {
+    // Never persisted: no user choice was ever made, so take the product
+    // default. This is the fresh-install path.
     return { ...fallback };
   }
   if (!isRecord(value)) {
+    // Present but not even an object (`null`, a string, an array, a number):
+    // corrupt persisted state, exactly like a malformed per-key value. Falling
+    // back to the product default here would resolve corruption UPWARD to Full
+    // Access and silently escalate a user who had chosen Ask (CAN-3055).
     return createFailClosedApprovalDefaults();
   }
   const normalized = { ...fallback };
@@ -317,9 +339,26 @@ export function normalizeDefaultProvider(
 function isLaneScopeRecord(
   value: unknown,
 ): value is { chat?: unknown; worktree?: unknown } {
+  // Arrays must NOT qualify. `typeof [] === 'object'`, so a corrupt
+  // `lastResolvedDefaultLaneByScope: []` used to pass here and — now that an
+  // empty-but-present map means "deliberate full erasure" — would be persisted
+  // as one instead of falling through to the legacy-scalar migration, silently
+  // discarding lane stickiness the file still carried.
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/**
+ * Normalize the per-scope resolved-lane map, seeding each scope from the legacy
+ * scope-agnostic `lastResolvedDefaultLane` so an existing preferences file
+ * keeps its lane stickiness across the upgrade.
+ *
+ * The seed is a MIGRATION, so it only applies when the per-scope map is absent
+ * (or unusable) entirely. Once the map exists, an absent slot is a deliberate
+ * erasure — `default-model-lane-resolver.ts` drops a scope whose lane it
+ * CONFIRMED unavailable, from every scope at once, while the scalar can survive
+ * holding a different lane. Re-seeding from that scalar silently undid half the
+ * erase on the very next normalize, resurrecting a lane the user no longer has.
+ */
 export function normalizeLastResolvedLaneByScope(
   raw: unknown,
   legacy: unknown,
@@ -331,12 +370,25 @@ export function normalizeLastResolvedLaneByScope(
   const readScope = (key: 'chat' | 'worktree'): BillingLane | undefined => {
     const value = scopes[key];
     if (isBillingLane(value)) return value;
+    // An ABSENT slot in a map that EXISTS is a deliberate erasure, not a gap to
+    // migrate. A CORRUPT slot still falls through to the legacy seed below —
+    // the resolver never writes one, so that can only come from a damaged file.
     if (hasScopeRecord && value === undefined) return undefined;
     return isBillingLane(legacy) ? legacy : undefined;
   };
   const chat = readScope('chat');
   const worktree = readScope('worktree');
   if (!chat && !worktree) {
+    // A FULLY erased map must survive as an empty-but-present marker.
+    // Normalization runs on the WRITE path too, so returning `{}` here dropped
+    // the key before it ever reached disk — making a deliberate erasure
+    // indistinguishable from "this file predates the map". The next read then
+    // took the migration branch above and re-seeded BOTH scopes from the
+    // surviving scalar, resurrecting the lane that was just erased.
+    //
+    // The scalar is usually cleared in the same atomic write
+    // (`flushResolvedLanePersistence`), which hid this for the common case —
+    // but not when the scalar holds a DIFFERENT lane than the one erased.
     return hasScopeRecord ? { lastResolvedDefaultLaneByScope: {} } : {};
   }
   return {
@@ -374,7 +426,7 @@ interface NormalizedRuntimeLimits {
   claudeSessionIdleTimeoutMinutes: number;
   maxActiveChatTurns: number | null;
   maxActivePipelineExecutions: number | null;
-  memoryHoldEnabled: boolean;
+  memoryPressureGuardEnabled: boolean;
   bypassCodexAppServerIdleTimeoutUnderCriticalPressure: boolean;
   memoryPressureWarningThresholdBytes: number;
   memoryPressureCriticalThresholdBytes: number;
@@ -415,6 +467,7 @@ export function normalizePersistableModelSelectionOrDefault(
   );
 }
 
+/** Whether a stored model names a local (Ollama) model, available or not. */
 export function isLocalModelChoice(model: unknown): boolean {
   const stored = normalizePersistableModelSelection(model);
   return (
@@ -423,6 +476,14 @@ export function isLocalModelChoice(model: unknown): boolean {
   );
 }
 
+/**
+ * A task model that can be local (Settings, Models): summaries, plan
+ * diagrams, Git writing, the Orchestrator. A local (Ollama) choice that is
+ * unavailable right now (Ollama not running, the model removed) is kept at
+ * runtime: the task's run refuses it rather than send chat text, diffs or
+ * plans to the hosted default. Any other unavailable model falls back to the
+ * default.
+ */
 export function normalizeTaskModelSelectionOrDefault(
   model: unknown,
   fallback: string,
@@ -436,9 +497,23 @@ export function normalizeTaskModelSelectionOrDefault(
 }
 
 interface UserSelectedModelOptions {
+  /**
+   * Keep a chosen model that is not available right now instead of swapping
+   * in the default. For features whose model choice is a data boundary (local
+   * memory may be kept on a local model on purpose): their runs refuse an
+   * unavailable model rather than send data to another provider.
+   */
   keepUnavailableChoice?: boolean;
 }
 
+/**
+ * A model preference the user may leave on its default. Persisted data keeps
+ * the stored value as written. At runtime the model follows the
+ * provider-aware default until the user picks one, so a default never names a
+ * provider this install cannot run and later default changes reach it; a
+ * chosen model that is no longer available falls back to the default too,
+ * unless `keepUnavailableChoice` keeps it.
+ */
 export function normalizeUserSelectedModel(
   model: unknown,
   setByUser: unknown,
@@ -464,6 +539,7 @@ export function normalizeUserSelectedModel(
     : { model: selected, setByUser: true };
 }
 
+/** Pipeline Advisor accepts every currently executable model. */
 function normalizePersistablePipelineAdvisorModel(
   model: unknown,
   validation: ModelSelectionValidation,
@@ -681,9 +757,9 @@ export function normalizeRuntimeLimits(
       DEFAULT_PREFERENCES.maxActivePipelineExecutions,
       100,
     ),
-    memoryHoldEnabled: normalizeBoolean(
-      data?.memoryHoldEnabled,
-      DEFAULT_PREFERENCES.memoryHoldEnabled,
+    memoryPressureGuardEnabled: normalizeBoolean(
+      data?.memoryPressureGuardEnabled,
+      DEFAULT_PREFERENCES.memoryPressureGuardEnabled,
     ),
     bypassCodexAppServerIdleTimeoutUnderCriticalPressure: normalizeBoolean(
       data?.bypassCodexAppServerIdleTimeoutUnderCriticalPressure,

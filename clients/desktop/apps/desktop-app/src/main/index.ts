@@ -1,27 +1,24 @@
+// Must stay first: files created before it get the wrong owner (CAN-10357).
 import './lifecycle/user-default-owner';
 import './lifecycle/build-storage-startup';
+// Must stay before every import that can open a connection (local-only
+// builds only; docs/local-only-build.md).
 import './local-only/install-egress-guard';
 import { startHeapGuard } from './lib/heap-guard';
-import { startMemoryLog } from './memory-log';
-import { getCrashReports } from './crash-reports';
 import {
   isWorkflowScopedMessageBlocked,
   setWorkflowScopeSelectedOwnerReader,
-  workflowScopePinnedOwner,
 } from './pipeline-editor/workflow-scope-access';
+import { setChatRunningTurnReader } from './pipeline-editor/editor-turns';
 import { setOutboundMessageGate } from './lib/web-contents-send';
 import { prepareCanopySecureStorage } from '@canopy/desktop-shared/node/build-storage-startup';
 import { startWorkEntryAutoDeleteScheduler } from './lib/work-entry-auto-delete';
 import { windowAgentInterfacePort } from './agent-host-adapters/window-agent-interface-port';
 import { reportStartupStepFailure, runStartupStep } from './lib/startup-step';
-import {
-  holdHookChatNotices,
-  replayHookChatPlaceholders,
-} from './lib/hook-chat-placeholders';
+import { replayHookChatPlaceholders } from './lib/hook-chat-placeholders';
 import { BRAND } from '@canopy/brand/current';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { TurnBinding } from '@canopy/protocol/canopy-core';
-import type { LiveShareViewerEvent } from '@canopy/protocol/live-share';
 import type { TurnLifecycleProvider } from '@canopy/core-runtime/node/agent/session';
 import {
   deliverWatcherMessageToChat,
@@ -61,7 +58,6 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'path';
 import { advertiseWindowsDefaultBrowserCapabilities } from './browser/windows-default-browser-capabilities';
 import { reportShareHandoffEvent } from './canopy-cloud/share-handoff-events';
-import { hasChatCommandsInFlight } from './canopy-runtime/chat-commands-in-flight';
 import { installCoreChatProjections } from './canopy-runtime/core-chat-projections';
 import {
   allowsRendererClipboardWrite,
@@ -87,33 +83,15 @@ import {
   startBotHeldStarts,
 } from './bots/bot-work-limit';
 import { startBotTriggerReplies } from './bots/bot-trigger-reply';
-import { notifyShownChatsChanged } from './ipc/chat-interest-registry';
 import { registerBotDecisionOverrideHandler } from './ipc/bot-decision-override';
 import { registerBotApprovalHandlers } from './ipc/bot-approvals';
-import { registerBotWorkHandlers } from './ipc/bot-work';
-import { registerBotDecisionsHandlers } from './ipc/bot-decisions';
 import {
-  isBotDecisionsEnabled,
-  isPhoneBotDecisionsEnabled,
-} from './bots/bot-decisions-rollout';
-import { registerBotWorkBrowserReadHandler } from './ipc/bot-work-browser-read';
-import { registerBotSignInsHandlers } from './ipc/bot-sign-ins';
-import { onBotSignInNeeded } from './bots/bot-sign-in-needed';
-import { isBotWorkEnabled } from './bots/bot-work-rollout';
-import {
-  answerBotDecisionInDaemon,
   disposeDaemonBotsRoute,
-  getBotModeInDaemon,
   getLegacyTaskMigrationInDaemon,
-  listBotDecisionsInDaemon,
-  listBotSignInsInDaemon,
-  listBotWorkInDaemon,
   listLegacyTaskMigrationsInDaemon,
   notifyBotDeliveriesStartupUnlocked,
   readBotAlwaysAllow,
-  readBotDecisionArtifactInDaemon,
   registerDaemonBotOwnerHandler,
-  resolveBotSignInInDaemon,
   runLegacyTaskMigrationInDaemon,
   setBotAlwaysAllow,
 } from './lib/daemon-bots-route';
@@ -133,7 +111,6 @@ import {
   listBotScheduleSources,
   registerBotSchedulesBrowserReadHandler,
 } from './ipc/bot-schedules-browser-read';
-import { registerBotModeBrowserReadHandler } from './ipc/bot-mode-browser-read';
 import { createMainBotModeChangeRecorder } from './bots/bot-mode-change-row';
 import { registerBotAvatarGenerationHandlers } from './ipc/bot-avatar-generation';
 import { registerBotShareFixHandler } from './ipc/bot-share-fix';
@@ -152,7 +129,6 @@ import {
   showsCustomBotAfterRequest,
   takeBotFirstPrompt,
 } from './bots/bot-window-target';
-import { botWindowChatReads } from './bots/bot-window-chat-reads';
 import {
   createDesktopRuntime,
   installDesktopAgentSessionRuntime,
@@ -173,9 +149,17 @@ import {
   settleDaemonGitWrites,
 } from './canopy-runtime/electron-daemon-git-write-access';
 import {
+  registerDesktopDaemonHookPauseRoute,
+  settleDaemonHookPauses,
+} from './canopy-runtime/electron-daemon-hook-pause-access';
+import {
   registerDesktopDaemonBranchRenameRoute,
   settleDaemonBranchRenames,
 } from './canopy-runtime/electron-daemon-branch-rename-access';
+import {
+  registerDesktopDaemonHookSettingsRoute,
+  settleDaemonHookSettingsSaves,
+} from './canopy-runtime/electron-daemon-hook-settings-access';
 import { registerDesktopDaemonOperationListRoute } from './canopy-runtime/electron-daemon-operation-access';
 import { registerDesktopDaemonPullRequestWriteRoute } from './canopy-runtime/electron-daemon-pull-request-write-access';
 import {
@@ -205,10 +189,8 @@ import {
 } from './deep-link/org-project-deep-link-host';
 import { resolveDeepLinkSchemes } from './deep-link/deep-link-schemes';
 import { registerAllIpcHandlers } from './ipc';
-import { installCopilotVaultConnection } from './copilot/connection';
 import { setApprovalOwnerResolver } from './ipc/approvals';
 import { RENDERER_RELAY_GRANTS } from './ipc/canopy-core-relay';
-import { installChildViewFocusRestore } from './lib/child-view-focus-restore';
 import { pinIsolateSandboxedIframes } from './lib/chromium-feature-switches';
 import { runStartupCrashDumpSweepWithDeps } from './observability/startup-crash-dump-sweep';
 import { bindConfiguredPromptFilesystemDispatcher } from './lib/configured-prompt-resolution';
@@ -272,7 +254,7 @@ import { broadcastPipelineExecutionEvent } from './pipelines/pipeline-execution-
 import { pauseAllActivePipelineExecutions } from './pipelines/pipeline-execution-registry';
 import { checkpointPipelinesThroughLocalWorker } from './pipelines/pipeline-worker-dispatch';
 import { startPipelineTransientRetries } from './pipelines/transient-retry-startup';
-import { getLiveShare, initializeLiveShare, stopLiveShare } from './live-share';
+import { initializeLiveShare } from './live-share';
 import {
   flushRemoteWebPreviewConsent,
   getRemoteControlRuntime,
@@ -282,7 +264,6 @@ import {
 } from './remote-control/electron-remote-control';
 import {
   remoteBridgeControllerKind,
-  remoteBridgeOwnerDevice,
   resolveRemoteBridgeSender,
 } from './remote-control/host/bridge-window';
 import {
@@ -318,13 +299,15 @@ import {
   stopResumeQueue,
 } from './services/resume-queue-host';
 import { initializeSidebarItemGroups } from './services/sidebar-item-groups-service';
+// Imported directly (not via the ./ipc barrel) so the module cycle
+// index → ipc barrel → snapshot handler cannot leave this binding
+// undefined when the before-quit cleanup path runs.
 import {
   capturePreviousMainCrashes,
   createMainCrashDeliveryReceipts,
   createForeignCrashDumpFilter,
   flushDesktopInstrumentation,
 } from '@canopy/desktop-instrumentation/electron/main';
-import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 import {
@@ -412,6 +395,7 @@ import {
   hasAgentSessionRuntime,
   getChatTurnConcurrencySnapshot,
   getChildToolLiveness,
+  getProviderTurnUserMessageId,
   getTurnLifecycleProducer,
   updateClaudeSessionIdleTimeoutMinutes,
 } from '@canopy/core-runtime/node/agent/session';
@@ -437,11 +421,6 @@ import {
   resolveAppAdvisorWindowLayout,
   shouldRemakeAppAdvisorWindow,
 } from './app-advisor/floating-layout';
-import {
-  APP_ADVISOR_CHATS_WAIT_MS,
-  mayRemakeAppAdvisorWindow,
-} from './app-advisor/window-remake';
-import { projectChatsWork } from './canopy-runtime/chats-working';
 import { getAppAdvisorWatcherService } from './app-advisor/watchers';
 import { decideMainWindowOpenAction } from './lib/main-window-open-policy';
 import { whenInitiatedPresentationReady } from './app-advisor/initiated-presentation-registration';
@@ -453,11 +432,7 @@ import {
   APP_ADVISOR_SELECTION_COMMAND_TYPES,
   createLatestWindowSelection,
 } from './app-advisor/latest-window-selection';
-import {
-  commandForSender,
-  isPromptSenderGone,
-} from './app-advisor/prompt-sender';
-import { shutdownArchiveIoRunner } from './archive/desktop-archive-io-runner';
+import { shutdownArchiveIoRunner } from './archive/archive-io-runner';
 import { shutdownSignInRuns } from './sign-in-runs/sign-in-runs';
 import {
   prewarmProviderNativeAuthStatus,
@@ -488,8 +463,11 @@ import {
 } from './browser/default-browser-registration';
 import { getCanopyCloudBaseUrl } from './canopy-cloud/config';
 import { subscribeSharedItemSubscriptionFlush } from './canopy-cloud/shared-item-subscriptions';
+import {
+  closeChatSearchService,
+  getChatSearchService,
+} from './chat-search/service';
 import { installTurnStateAudit } from './observability/turn-state-audit';
-import { followDaemonChatTurnAudits } from './canopy-runtime/daemon-chat-turn-audit-route';
 import { installTurnStateInvariantGuard } from './observability/turn-state-invariant-guard';
 import { killAllBuilds } from './code-graph/build-runner';
 import { getDesktopGenerationQueue } from './code-graph/merged-generation-queue';
@@ -533,6 +511,7 @@ import { installBotMemoryFolderCommit } from './memory/local/bot-memory-folder-c
 import { installOrchestratorPrimaryProvisioning } from './bots/orchestrator-primary';
 import { subscribeTurnFeedbackFlush } from './feedback/turn-feedback-client';
 import { getClaudeTerminalSessionService } from './integration/claude-terminal-session-service';
+import { getClaudeWorkerSessionService } from './integration/claude-worker-session-service';
 import { redeliverPendingAppAdvisorAskUserRequests } from './ipc/app-advisor';
 import {
   nudgeCoworkWorkEntrySidebar,
@@ -550,7 +529,6 @@ import { shutdownOpenCodeConnections } from './ipc/opencode-connection';
 import { shutdownAntigravityRuntimeInstalls } from './ipc/antigravity-runtime';
 import {
   reprobeAndApplyCanopyCloudEnforcedSettings,
-  startModelGatewayCustodyKeyChangeBroadcasts,
   stopSettingsWriteRefreshRetries,
 } from './ipc/settings';
 import { cancelAllDiscoveries } from './ipc/worktree-discovery';
@@ -576,8 +554,8 @@ import {
   detachMemorySync,
 } from './lib/daemon-memory-sync-route';
 import {
-  refreshAgentModelsAndPublish,
   refreshAgentModelsAtStartup,
+  refreshAgentModelsFromStore,
 } from './lib/agent-models';
 import { incrementGuestSessionCountOnLaunchWithDeps } from './canopy-cloud/guest-session-count';
 import { migrateAppAdvisorChatsToWorkEntries } from './lib/app-advisor-work-entry-migration';
@@ -608,6 +586,8 @@ import { shutdownBackgroundHelperQueue } from './lib/background-helper-queue';
 import { stopAllOutputPolling } from './lib/bg-output-poller';
 import { scheduleMissingBundledBinaryReport } from './lib/bundled-binary-report';
 import { loadCanopyCloudAccount } from './lib/canopy-cloud-account-store';
+import { readChatArchivesFile } from './lib/chat-archives';
+import { readChatTabsFile } from './lib/chat-tabs-reader';
 import { syncWorktreeChatBadgesFromWrite } from './lib/chat-badge-sync';
 import { startChatStorageActivityDiagnostics } from './lib/chat-storage-activity-diagnostics';
 import { setCodeGraphPreferences } from './lib/code-graph-availability';
@@ -624,6 +604,7 @@ import { applyHostAuthorityGates } from './lib/preference-commit-effects';
 import { subscribeHostAuthority } from './lib/preference-host-authority';
 import {
   listWorkEntries,
+  resolveWorkEntryForChat,
   syncWorkEntrySummaryFromWrite,
 } from './lib/cowork-work-entries';
 import { migrateCoworkChatsToWorkEntries } from './lib/cowork-work-entry-migration';
@@ -645,11 +626,9 @@ import {
   cancelDeferredPresentation,
   hasDeferredPresentation,
   isAppFrontmost,
-  presentMainWindowForAgent,
   presentWhenForegroundAllowed,
   setMainWindowResolver,
 } from './lib/main-window-focus';
-import { setBotWindowResolver } from './lib/chat-window';
 import {
   loadModelsFromPackageJson,
   refreshModelsForFeatureFlags,
@@ -705,15 +684,13 @@ import {
   rendererContentsOf,
   type RendererSurfaceWindow,
 } from './lib/renderer-surface';
-import {
-  collectPanelLayoutFlushTargets,
-  flushRendererPanelLayouts,
-  settlePanelLayoutsBeforeLeaving,
-} from './lib/panel-layout-quit-flush';
 import { stopAllRunningShellScripts } from './lib/script-runner';
 import { stopAllRunChecks } from './app-advisor/run-check-runner';
 import { recordRendererOriginDiagnostic as recordRendererOriginDiagnosticWithRecorder } from './renderer-origin/renderer-origin-diagnostics';
-import { discardStaleSessionImportArtifacts } from './lib/session-import-artifacts-cleanup';
+import {
+  discardAllStagedSessionImports,
+  discardStaleSessionImportArtifacts,
+} from './lib/session-transfer';
 import {
   initializeSharedPlanStartup,
   stopAllPlanRealtimeSubscriptions,
@@ -746,7 +723,6 @@ import {
 import {
   noteUpdateInstallQuit,
   stopOwnDaemonBeforeUpdateInstall,
-  stopOwnedDaemonIfCleanupDidNot,
 } from './canopy-runtime/own-daemon-update-stop';
 import {
   ipcWindowLabel,
@@ -779,7 +755,6 @@ import {
 } from './lib/workspace-activity';
 import { stopWorkspaceApprovalsManifestWatchers } from './lib/workspace-approvals-manifest';
 import { getWorkspaceContextService } from './lib/workspace-context-service';
-import { createStartupWindowWait } from './lib/startup-window-wait';
 import { workspaceStartup } from './lib/workspace-startup';
 import { isWorkspaceTargetRuntimeStartReserved } from './lib/workspace-target-exclusion';
 import {
@@ -805,11 +780,7 @@ import {
   shouldQuitOnAllWindowsClosed,
   syncActivationTray,
 } from './lifecycle/background-presence';
-import {
-  drainChatStateThenShutdown,
-  settleQueuedChatCommands,
-} from './lifecycle/chat-state-quit-drain';
-import { QuitPreparation } from './lifecycle/quit-preparation';
+import { drainChatStateThenShutdown } from './lifecycle/chat-state-quit-drain';
 import { maybeDiscloseCloseToTray } from './lifecycle/close-to-tray-disclosure';
 import {
   disposeGlobalFocusShortcutService,
@@ -821,14 +792,12 @@ import { stopLinuxCrashpadHandlers } from './lifecycle/linux-crashpad-cleanup';
 import { createMainWindowRecreation } from './lifecycle/main-window-recreation';
 import {
   DrainedProcessExitGuard,
-  handleRepeatedQuitEvent,
   RuntimeCleanupStages,
   settleBestEffortCleanup,
   type RuntimeCleanupDiagnostic,
 } from './lifecycle/runtime-cleanup';
 import { buildShutdownCleanupError } from './lifecycle/runtime-cleanup-errors';
 import { createUnsavedCloseGuard } from './lifecycle/unsaved-close-guard';
-import { exitWhenWindowsSessionEnds } from './lifecycle/windows-session-end';
 import { getMcpHttpProxyService } from './mcp/http-proxy-service';
 import { startCuratedMcpRefresh } from './mcp/refresh-scheduler';
 import { flushPendingUsage as flushPendingLocalMemoryUsage } from './memory/local/usage';
@@ -944,7 +913,10 @@ import {
   stopSkillSuggestions,
 } from './skill-suggestions';
 import { registerSkillHandlers } from './skills';
-import { scheduleDeferredStartupBackgroundTasks } from './startup-background-tasks';
+import {
+  scheduleDeferredStartupBackgroundTasks,
+  shutdownDeferredStartupStreamRepair,
+} from './startup-background-tasks';
 import {
   terminalPersistenceStore,
   terminalWorktreeExists,
@@ -955,7 +927,6 @@ import {
   startUpdater,
   stopUpdater,
   reportWorkflowDirtyState,
-  installsUpdateOnQuit,
   isInstalledUpdateRelaunchReady,
 } from './updater';
 import { createInstalledUpdateNotifier } from './updater/installed-update-notification';
@@ -969,10 +940,6 @@ import {
   type TerminalTransactionTracker,
 } from './updater/terminal-transactions';
 import { getVoiceService } from './voice/service';
-import {
-  hasRegisteredSqliteStores,
-  shutdownRegisteredStores,
-} from '@canopy/core-runtime/node/sqlite-store/shutdown';
 import { shutdownW5CommitLogHost } from './w5-commit-log/commit-log-host';
 import { recordDesktopInstanceEvent } from './lifecycle/desktop-instance-diagnostics';
 import {
@@ -986,13 +953,13 @@ import {
   registerLocalOnlyEgressHostSources,
 } from './local-only/egress-host-sources';
 import { drainEgressLog } from './local-only/egress-log';
-import {
-  startTerminalBrowserRouting,
-  stopTerminalBrowserRouting,
-} from './terminal-browser';
 
 registerLocalOnlyEgressHostSources();
 
+// Electron's Linux singleton implementation forwards the launcher activation
+// token natively and installs it before `second-instance`. Electron has already
+// removed XDG_ACTIVATION_TOKEN from the environment before this JS runs; an
+// additionalData relay of process.env would lose the token (CAN-5820).
 const hasSingleInstanceLock = __CANOPY_E2E__ || app.requestSingleInstanceLock();
 recordDesktopInstanceEvent({
   event: hasSingleInstanceLock ? 'owner-acquired' : 'contender-rejected',
@@ -1006,13 +973,26 @@ if (hasSingleInstanceLock) {
   installSplitLockFencePublisher();
 
   installCoreChatProjections({
+    search: () => getChatSearchService(),
+    // The daemon's chat host owns child search dirtiness once it hosts chats.
+    subscribeChildSearchDirty: (listener) =>
+      getAdmittedChatStateService()?.subscribeChildSearchDirty(listener) ??
+      ((): void => undefined),
+    // A canonical chat command holds the target reservation until this durable
+    // watermark completes, so Auto Delete cannot enter between the journal
+    // commit and its activity update.
     touchTargetAfterCommit: (projectId, worktreeId) =>
       touchWorkspaceTargetAfterCommit(projectId, worktreeId),
     steps: {
+      // Keep the worktree's persisted chat badge summary current so sidebar
+      // badges render at startup without hydrating full transcripts.
       syncBadges: syncWorktreeChatBadgesFromWrite,
       syncWorkEntrySummary: syncWorkEntrySummaryFromWrite,
       logRetry: logMainProcessWarn,
       publishRuntimeStatus: handleChatTabsWritten,
+      // Portal chat-summary/todo/MCP projections and the cowork sidebar nudge
+      // follow every canonical materialization (throttled per scope) now that
+      // the renderer-driven save choke point is gone.
       publishScope: (projectId, worktreeId, data, delta) =>
         projectChatTabsMaterialization(
           () => mainWindow,
@@ -1026,12 +1006,24 @@ if (hasSingleInstanceLock) {
     },
   });
 
+  // Observability's first initialization prunes audit days; install its reader first.
   registerCostRetentionGuard();
 }
 
 let mainWindow: BrowserWindow | null = null;
 let mainWindowRendererReady = false;
+/**
+ * The main window's page crashed or a main-frame reload committed, and its
+ * renderer has not come back up. App Advisor raises its own chat
+ * notifications meanwhile. Sub-frame loads (an HTML file preview's iframe)
+ * leave it, and `mainWindowRendererReady`, alone.
+ */
 let mainWindowPageDown = false;
+/**
+ * Set when the main window's page goes down, cleared by the next page's first
+ * dock report: until then the dock rectangle is the old page's, so App
+ * Advisor's docked browser panels stay hidden.
+ */
 let appAdvisorDockAwaitingReport = false;
 
 function linkContextMenuDeps(contents: WebContents): LinkContextMenuDeps {
@@ -1044,11 +1036,26 @@ function linkContextMenuDeps(contents: WebContents): LinkContextMenuDeps {
   });
 }
 let pendingAutoArchiveNotifications: AutoArchiveNotification[] = [];
+/**
+ * The full App Advisor window. Without early access its own page is the App
+ * Advisor renderer. Under early access the renderer is a view's page
+ * (`appAdvisorViewContents`), which `appAdvisorHost` moves between this
+ * window and a floating panel in the main window (see `advisor-host.ts`);
+ * sends addressed to this window still reach the renderer
+ * (`hostRendererInView`).
+ */
 let appAdvisorWindow: BrowserWindow | null = null;
+/**
+ * Read once, when the view is made: a view's `webContents` reads `undefined`
+ * once its page is destroyed, which at quit happens before the window's
+ * `closed`.
+ */
 let appAdvisorViewContents: WebContents | null = null;
+/** The Bot page's view while it is hosted in one (CAN-9868 on-screen). */
 let appAdvisorView: WebContentsView | null = null;
 let appAdvisorHost: AppAdvisorViewHost<WebContentsView, BrowserWindow> | null =
   null;
+/** Transparent native surfaces, each owned by the renderer that opened it. */
 const overlayLayerHost = new OverlayLayerHost({
   routeAppLink: (url): Promise<unknown> =>
     routeSafeNavigation({
@@ -1058,11 +1065,14 @@ const overlayLayerHost = new OverlayLayerHost({
         : null,
       source: 'app-link',
     }),
+  // Layers join lazily; an already-floating Advisor must still stay above.
   onLayerAttached: (window): void => {
     appAdvisorHost?.raise(window);
   },
 });
+/** The interface zoom the floating panel is sized for. */
 let appAdvisorPanelZoom = 1;
+/** The floating panel's size (CSS px at 100%), as the user last left it. */
 let appAdvisorFloatingSize: AppAdvisorFloatingSize =
   APP_ADVISOR_FLOATING_DEFAULT_SIZE;
 let windowStateSaveTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -1070,6 +1080,7 @@ let appAdvisorWindowStateSaveTimeout: ReturnType<typeof setTimeout> | null =
   null;
 let pendingAppAdvisorWindowCommands: AppAdvisorWindowCommand[] = [];
 let appAdvisorWindowCreating: Promise<BrowserWindow> | null = null;
+/** Early access: the floating panel is minimized to its bubble. */
 let appAdvisorMinimized = false;
 let appAdvisorWindowReady = false;
 let rendererRecoveryReloadPending = false;
@@ -1081,9 +1092,13 @@ function workAreaForBounds(
   return resolveWorkAreaForBounds(bounds, screen);
 }
 let appIsQuitting = false;
+// Asks the main-window renderer before a close or quit drops unsaved workflow
+// edits (CAN-4072). Inert until the renderer reports dirty state.
 const unsavedCloseGuard = createUnsavedCloseGuard({
   onDirtyChange: (): void => reportWorkflowDirtyState(),
   revealWindow: (): void => {
+    // The user just asked to close or quit, so bringing the window forward
+    // is theirs to expect; a hidden window would hold an invisible prompt.
     focusMainWindow({ steal: true, moveTop: true });
   },
   sendRequest: (request): boolean => {
@@ -1099,25 +1114,24 @@ const unsavedCloseGuard = createUnsavedCloseGuard({
     return true;
   },
 });
-let stopLiveArtifactsOnQuit: (() => void) | null = null;
 let runtimeCleanupPromise: Promise<void> | null = null;
 let packageTransactionTracker: TerminalTransactionTracker | null = null;
 let drainedProcessExitGuard: DrainedProcessExitGuard | null = null;
 let desktopCanopyRuntime: DesktopCanopyDispatcher | null = null;
 let closeChatStatePush: (() => void) | null = null;
 let closeCanopyCloudSessionStatusPush: (() => void) | null = null;
+/** E2E builds only: the daemon-backed W5 store arm a performance launch chose. */
 let w5StoreArm: W5StoreArmHandle | null = null;
 const DESKTOP_CANOPY_RUNTIME_SHUTDOWN_TIMEOUT_MS = 750;
+/** How long quit waits for queued Ledger lifecycle steps before storage stops. */
 const LEDGER_LIFECYCLE_DRAIN_TIMEOUT_MS = 2_000;
 let signalExitStarted = false;
-let installingUpdate = false;
 let cancelStartupBackgroundTasks: (() => void) | null = null;
 let stopMainEventLoopMonitor: (() => void) | null = null;
 let stopChatStorageActivityDiagnostics:
   | ((options?: { flush?: boolean }) => void)
   | null = null;
 let uninstallFeatureFlagRecoveryTriggers: (() => void) | null = null;
-let stopDaemonChatTurnAudits: (() => void) | null = null;
 let disposeTurnFeedbackFlush: (() => void) | null = null;
 let disposeSharedItemSubscriptionFlush: (() => void) | null = null;
 let stopArchivedContainerRetention: (() => void) | null = null;
@@ -1131,7 +1145,6 @@ let disposeCuratedMcpRefresh: (() => void) | null = null;
 let disposeOnboardingProfileSync: (() => void) | null = null;
 let disposeLocalModelGatewayPolicySync: (() => void) | null = null;
 let disposeModelGatewayStaleKeyCleanup: (() => void) | null = null;
-let disposeModelGatewayCustodyKeyChangeBroadcasts: (() => void) | null = null;
 let disposeLocalModelGatewayMigration: (() => void) | null = null;
 let usageAnalyticsOptOutPing: ReturnType<
   typeof startProductionUsageAnalyticsOptOutPing
@@ -1173,6 +1186,10 @@ interface E2eChatEventPayload {
   turnUserMessageId?: string;
 }
 
+/**
+ * Give deterministic Electron specs the same commit-before-broadcast ingress
+ * as real providers. The build-time gate removes this seam from production.
+ */
 async function installE2eChatEventIngestor(): Promise<void> {
   if (!__CANOPY_E2E__) return;
   const {
@@ -1243,6 +1260,8 @@ async function installE2eChatEventIngestor(): Promise<void> {
       return { ...result, liveWindows: getVisualPreviewWindowCount() };
     },
   });
+  // Scalar-only route diagnostics for held-sink Electron checks. The handler
+  // is absent from release builds and never exposes provider event payloads.
   ipcMain.removeHandler(E2E_PROVIDER_EVENT_PRESSURE_CHANNEL);
   ipcMain.handle(
     E2E_PROVIDER_EVENT_PRESSURE_CHANNEL,
@@ -1269,6 +1288,9 @@ async function installE2eChatEventIngestor(): Promise<void> {
       });
     },
   );
+  // The performance harness times this round trip to judge main's
+  // responsiveness (CAN-6935). It does no app work and, registered outside
+  // registerIpcHandler, records no work counter.
   ipcMain.removeHandler('canopy:e2e:liveness-ping');
   ipcMain.handle('canopy:e2e:liveness-ping', (): void => undefined);
   Object.defineProperty(globalThis, '__CANOPY_E2E_HOLD_CHAT_TURN__', {
@@ -1281,12 +1303,18 @@ async function installE2eChatEventIngestor(): Promise<void> {
     }): Promise<void> => {
       const { getChatQueueService, isMainChatQueueAdmitted } =
         await import('./services/chat-queue-service');
+      // A daemon-owned chat queue has no main queue to hold (CAN-9199 CQ-1).
       if (!isMainChatQueueAdmitted()) return;
       const queue = getChatQueueService();
+      // Model the host gate held by a dispatched turn, without a live provider.
+      // Normal completion and Stop release it through the production queue.
       queue.invalidatePendingInputOperations(target);
       queue.confirmTurnRevived(target, target.turnUserMessageId);
     },
   });
+  // Canonical root turns start and end only from lifecycle receipts (turn-state
+  // phase 35c5d), which injected chat events lack. Publish a provider
+  // session's receipts for an injected turn through the production producer.
   Object.defineProperty(globalThis, '__CANOPY_E2E_PUBLISH_TURN_LIFECYCLE__', {
     configurable: true,
     value: async (input: {
@@ -1301,6 +1329,7 @@ async function installE2eChatEventIngestor(): Promise<void> {
     }): Promise<void> => {
       const { setE2eInjectedTurnLive } =
         await import('./lib/e2e-injected-turns');
+      // The injected turn stands in for a provider session's live host.
       setE2eInjectedTurnLive(input, input.phase === 'start');
       const producer = getTurnLifecycleProducer(
         input.providerType ?? 'claude',
@@ -1338,10 +1367,15 @@ async function installE2eChatEventIngestor(): Promise<void> {
     value: broadcastPipelineExecutionEvent,
   });
   const { AsyncResource } = process.getBuiltinModule('async_hooks');
+  // Exercise the real scoped and App Advisor main dispatch paths with captured
+  // fixture identities; the build-time gate removes this seam from production.
   Object.defineProperty(globalThis, '__CANOPY_E2E_BROWSER_DOWNLOADS__', {
     configurable: true,
     value: () => getBrowserService()?.downloads.listActive() ?? [],
   });
+  // Final-review fixtures retain the actual service/IPC path and are removed
+  // from production by the enclosing build-time gate. Only one captured
+  // profile may be armed; every wrapper restores itself within 30 seconds.
   let createDiagnostics: ReturnType<typeof observeBrowserCreate> | undefined;
   let createDiagnosticToken: string | undefined;
   let createDiagnosticScope:
@@ -1589,6 +1623,8 @@ async function installE2eChatEventIngestor(): Promise<void> {
       return { armed: true, entered: false };
     },
   });
+  // Hold one fixture profile's restoration without changing maintenance
+  // admission or exposing the BrowserService instance to the test runner.
   let browserRestoreBarrier:
     | { profileId: string; entered: boolean; release: () => void }
     | undefined;
@@ -1640,6 +1676,7 @@ async function installE2eChatEventIngestor(): Promise<void> {
         service.resumeProfileViews = async function (
           ...args: Parameters<typeof original>
         ): Promise<void> {
+          // captureProfileViews returns { snapshot, bounds, visible } records.
           if (
             !args[0].some(
               (tab) =>
@@ -1672,6 +1709,8 @@ async function installE2eChatEventIngestor(): Promise<void> {
       return { armed: true, entered: barrier.entered };
     },
   });
+  // Hold every browser session creation so UI automation can observe a tab
+  // that is placed and loading before its backend session exists.
   let browserCreateGate: { entered: number; release: () => void } | undefined;
   Object.defineProperty(globalThis, '__CANOPY_E2E_BROWSER_CREATE_GATE__', {
     configurable: true,
@@ -1724,6 +1763,8 @@ async function installE2eChatEventIngestor(): Promise<void> {
       return { armed: true, entered: armed.entered };
     },
   });
+  // The browser context regression needs an actual authenticated HTTP ingress.
+  // Expose only a synthetic seeded route, never the service or arbitrary owners.
   const browserMcpFixtureSessions = new Set<string>();
   Object.defineProperty(globalThis, '__CANOPY_E2E_BROWSER_MCP_ROUTE__', {
     configurable: true,
@@ -1797,6 +1838,9 @@ async function installE2eChatEventIngestor(): Promise<void> {
       };
     },
   });
+  // A Canopy action that asks for approval needs a live session for the chat
+  // that called it. Specs run no provider session, so they register a real
+  // one for a chat, with a mode, here.
   const approvalFixtureSessions = new Map<string, { dispose(): void }>();
   Object.defineProperty(globalThis, '__CANOPY_E2E_APPROVAL_SESSION__', {
     configurable: true,
@@ -1808,6 +1852,7 @@ async function installE2eChatEventIngestor(): Promise<void> {
             worktreeId: string;
             chatId: string;
             mode: string;
+            /** The worktree whose root Auto treats as the workspace. */
             root: { projectId: string; worktreeId: string };
           }
         | { kind: 'dispose'; id: string },
@@ -1837,12 +1882,14 @@ async function installE2eChatEventIngestor(): Promise<void> {
           projectId: input.projectId,
           worktreeId: input.worktreeId,
           chatId: input.chatId,
+          // As the fixture's route declares (CAN-10162 C4).
           chatTurn: false,
           provider: 'claude',
           workspaceRoot,
           mode,
           sessionRules: [],
           getWindow: () =>
+            // Default Bot only: E2E App Advisor fixtures attach to its window.
             input.projectId === APP_ADVISOR_PROJECT_ID
               ? (getAppAdvisorWindow() ?? mainWindow)
               : mainWindow,
@@ -1853,6 +1900,9 @@ async function installE2eChatEventIngestor(): Promise<void> {
   });
   Object.defineProperty(globalThis, '__CANOPY_E2E_DISPATCH_BROWSER_ACTION__', {
     configurable: true,
+    // Inspector calls can arrive inside another browser command's ALS scope.
+    // Capture the clean startup boundary once, while preserving each command's
+    // own runtime-generation checks inside the real dispatchers.
     value: AsyncResource.bind(
       async (input: {
         action: AppAdvisorBrowserAction;
@@ -1909,6 +1959,7 @@ async function installE2eChatEventIngestor(): Promise<void> {
       await runChatLearningPassForE2e(input);
     },
   });
+  // Ledger panel specs seed entries through the desktop dispatcher.
   Object.defineProperty(globalThis, '__CANOPY_E2E_LEDGER__', {
     configurable: true,
     value: {
@@ -1923,6 +1974,8 @@ async function installE2eChatEventIngestor(): Promise<void> {
   Object.defineProperty(globalThis, E2E_CHAT_EVENT_INGESTOR_KEY, {
     configurable: true,
     value: async (event: E2eChatEventPayload): Promise<void> => {
+      // Injected events stand in for a provider session, so feed main's own
+      // live background-task reducer the same way a real session does.
       applyE2eIngestedLiveBackgroundTaskEvent(
         event.projectId,
         event.worktreeId,
@@ -2003,43 +2056,32 @@ function startDesktopInstrumentation(): void {
 const crashDeliveryReceipts = createMainCrashDeliveryReceipts(() =>
   join(app.getPath('crashDumps'), 'canopy-crash-delivered'),
 );
-async function runStartupCrashDumpSweep(): Promise<void> {
-  try {
-    await runStartupCrashDumpSweepWithDeps({
-      getHostOperatingSystem: hostOperatingSystem,
-      getCrashDumpsDir: () => app.getPath('crashDumps'),
-      getExePath: () => app.getPath('exe'),
-      readPolicy: nativeCrashAnnotation.readPolicy,
-      receipts: crashDeliveryReceipts,
-      sweepStartupCrashDumps,
-      capturePreviousMainCrashes,
-      createForeignCrashDumpFilter,
-      recordCrashDumpClassification,
-      recordDiagnostic: (diagnostic) => {
-        getObservabilityService().recordAppDiagnostic(diagnostic);
-      },
-    });
-  } finally {
-    await getCrashReports()
-      .prime()
-      .then((outcome) => {
-        if (outcome === 'repaired')
-          logMainProcessWarn(
-            '[crash-reports] Replaced a damaged decisions file; crashes before now will not be offered',
-          );
-      })
-      .catch((error: unknown) => {
-        logMainProcessWarn(
-          '[crash-reports] Could not prime crash reports',
-          error,
-        );
-      });
-  }
+function runStartupCrashDumpSweep(): Promise<void> {
+  return runStartupCrashDumpSweepWithDeps({
+    getHostOperatingSystem: hostOperatingSystem,
+    getCrashDumpsDir: () => app.getPath('crashDumps'),
+    getExePath: () => app.getPath('exe'),
+    readPolicy: nativeCrashAnnotation.readPolicy,
+    receipts: crashDeliveryReceipts,
+    sweepStartupCrashDumps,
+    capturePreviousMainCrashes,
+    createForeignCrashDumpFilter,
+    recordCrashDumpClassification,
+    recordDiagnostic: (diagnostic) => {
+      getObservabilityService().recordAppDiagnostic(diagnostic);
+    },
+  });
 }
 
 const W5_REFUSAL_FLUSH_TIMEOUT_MS = 1_000;
 
+/**
+ * TRANSITIONAL (CAN-3797 Q3): startup refuses while data maintenance holds the
+ * data folder. Final copy waits until maintenance is user-facing (CAN-4498);
+ * remove with the W5 host cohort. Nothing has started yet, so exit directly.
+ */
 function exitForW5HostRefusal(message: string): void {
+  // A modal alert would block headless E2E launches, which assert the exit.
   if (!__CANOPY_E2E__)
     dialog.showErrorBox(`Couldn't open ${BRAND.displayName}`, message);
   let exited = false;
@@ -2048,6 +2090,8 @@ function exitForW5HostRefusal(message: string): void {
     exited = true;
     app.exit(1);
   };
+  // Exit once stderr flushes: pipe writes are asynchronous on macOS, and
+  // app.exit() drops a pending one. The timer bounds a stalled stderr.
   const flushTimeout = setTimeout(exit, W5_REFUSAL_FLUSH_TIMEOUT_MS);
   process.stderr.write(`${message}\n`, (): void => {
     clearTimeout(flushTimeout);
@@ -2092,16 +2136,19 @@ function getMainWindow(): BrowserWindow | null {
 }
 
 setMainWindowResolver(getMainWindow);
-setBotWindowResolver(getAppAdvisorWindow);
 
 function unlockStartupWork(): void {
   if (startupUnlocked || appIsQuitting) return;
   startupUnlocked = true;
 
   recordRealisticStartupPerformanceEvent('startup:unlock');
+  // Persisted auto-delete arms wait for startup recovery: the resume queue
+  // starts just before this, so interrupted turns count as busy first.
   workEntryAutoDeleteScheduler ??= startWorkEntryAutoDeleteScheduler();
 
   recordRealisticStartupPerformanceEvent('startup:automations:requested');
+  // Rebind items of projects moved before rebinding existed, before the
+  // first scheduled run; a failed sweep never holds back the schedules.
   void getBackgroundExecutionContextRebinder()
     .repairRecordedOwnershipChanges()
     .catch((error: unknown): void => {
@@ -2111,17 +2158,22 @@ function unlockStartupWork(): void {
       );
       reportStartupStepFailure('service.background_binding_repair', error);
     })
+    // CAN-4174: the window reaction listens before the first run is sent.
     .then((): Promise<void> => whenInitiatedPresentationReady())
-    .then((): Promise<void> =>
-      getAutomationsService()
-        .start()
-        .catch((error: unknown): Promise<void> => {
-          reportStartupStepFailure('service.automations', error);
-          return getAutomationsService().whenStarted();
-        }),
+    .then(
+      (): Promise<void> =>
+        getAutomationsService()
+          .start()
+          .catch((error: unknown): Promise<void> => {
+            // The scheduler retries on its own (the daemon may still be
+            // starting); conversion waits for the start that succeeds.
+            reportStartupStepFailure('service.automations', error);
+            return getAutomationsService().whenStarted();
+          }),
     )
     .then((): void => {
       recordRealisticStartupPerformanceEvent('startup:automations:completed');
+      // CAN-5479: converts the remaining chat automations once released.
       if (!appIsQuitting)
         startChatAutomationMigration({ service: getAutomationsService() });
     })
@@ -2142,8 +2194,19 @@ function unlockStartupWork(): void {
       console.error('Failed to initialize shared plan startup:', error);
       reportStartupStepFailure('service.shared_plan', error);
     });
+  // Chat search schema 11 (CAN-8244): the index earlier builds wrote, at its
+  // old path, can hold workflow assistant chat text. Delete it every launch;
+  // the live index has its own path, so this opens nothing and races nothing.
+  const chatSearch = getChatSearchService();
+  void chatSearch.purgeStaleStorage().catch((error: unknown): void => {
+    logMainProcessError('Failed to purge an old chat search index:', error);
+  });
   initializeResourceMonitorService(() => mainWindow);
   recordRealisticStartupPerformanceEvent('startup:resource-monitor:started');
+  // Beachballs are main-thread stalls that process CPU averages cannot show.
+  // Record each window with a long stall or sustained jank in app-events, with
+  // what main was doing: its utilization, thread-pool probe latency, chat
+  // commits, running turns, and background code-graph generation.
   stopMainEventLoopMonitor = startMainEventLoopMonitor({
     readCommitCount: chatStorageCommitTotal,
     onStall: (stall): void => {
@@ -2162,6 +2225,8 @@ function unlockStartupWork(): void {
       );
     },
   });
+  // About once a minute while chat storage is active: per-scope summaries in
+  // session-events and an aggregate without identifiers in app-events.
   stopChatStorageActivityDiagnostics = startChatStorageActivityDiagnostics();
   recordRealisticStartupPerformanceEvent(
     'startup:codex-capability-gc:requested',
@@ -2216,18 +2281,13 @@ function unlockStartupWork(): void {
     () => mainWindow,
     () => {
       installedUpdateNotifier.beginRelaunch();
+      // CAN-8315: only this quit stops this build's daemon (see cleanup).
       noteUpdateInstallQuit();
-      installingUpdate = true;
-      return cleanupRuntimeResources('app-quit')
-        .catch((error: unknown) => {
-          logMainProcessWarn(
-            '[shutdown] Installing the update after a shutdown step failed',
-            error,
-          );
-        })
-        .then(async (): Promise<void> => {
-          await stopOwnedDaemonIfCleanupDidNot();
-        });
+      return cleanupRuntimeResources('app-quit').catch(() => {
+        // Cleanup has crossed irreversible process-lifetime gates. The app
+        // cannot safely remain open or retry the memoized cleanup promise.
+        app.exit(0);
+      });
     },
     {
       installedUpdateNotifier,
@@ -2243,6 +2303,8 @@ function unlockStartupWork(): void {
           transactionProcessNames,
           onIdle: onReadinessChange,
           onBusyChange: (busy): void => {
+            // Idle gets its own callback. A busy edge must also withdraw an
+            // existing timer, even when the transaction ends before it fires.
             if (busy) onReadinessChange();
           },
         });
@@ -2264,14 +2326,28 @@ function unlockStartupWork(): void {
     },
   );
   disposeOnboardingProfileSync ??= startOnboardingProfileSync();
+  // A device AI gateway set up while signed out moves to the account that
+  // signs in, when that account has none.
   disposeLocalModelGatewayMigration ??= startLocalModelGatewayMigration();
+  // Flush turn ratings queued while signed out (CAN-1521). Sign-in is the
+  // trigger that makes rate-as-guest → sign in work.
   disposeTurnFeedbackFlush ??= subscribeTurnFeedbackFlush();
+  // Upload install subscriptions when a non-guest account signs in or
+  // switches (CAN-2334).
   disposeSharedItemSubscriptionFlush ??= subscribeSharedItemSubscriptionFlush();
   disposeCuratedMcpRefresh = startCuratedMcpRefresh();
+  // Plugins installed before a provider was connected reach it once its
+  // sign-in is confirmed (CAN-3639). Deferred with the other background work;
+  // a provider the startup prewarm already confirmed is replayed on subscribe.
   disposeProviderPluginBackfill ??= startProviderPluginBackfill({
     subscribe: subscribeConfirmedProviderAuth,
   });
+  // Cloud chats reach this computer's allowed MCP servers (CAN-6176); it
+  // holds nothing until a server is allowed.
   disposeCloudReachBack ??= startCloudReachBack();
+  // A sign-in to a different Claude or Codex account ends session-scoped AI
+  // Credits routing (CAN-4200). Startup replay covers a switch made while the
+  // app was closed.
   disposeNativeAccountChangeTracking ??= startNativeAccountChangeTracking({
     subscribe: subscribeConfirmedProviderAuth,
     clearRoutingCaches: (): void => {
@@ -2279,23 +2355,34 @@ function unlockStartupWork(): void {
       clearAiCreditsRoutingModeCache();
     },
   });
+  // One app-wide usage-limit lock per provider with one check every five
+  // minutes while a limit is on (CAN-9814). It resumes a saved schedule.
   disposeProviderUsageLock ??= startProviderUsageLock();
+  // A Bot workflow run paused on a usage limit resumes once its provider
+  // clears (CAN-9815). Attached right after the lock starts, before any
+  // release can happen.
   disposeBotRunUsageResume ??= startAppBotRunUsageResume(getMainWindow);
+  // CAN-10390 R6: a restarting Bot task keeps its slot in the held pump.
   setRestartPendingTasks(restartPendingTasks);
+  // Bot trigger events waiting on a usage limit or a restart are sent once
+  // it clears and once the lock has started (CAN-10217).
   disposeBotTriggerDelivery ??= startBotTriggerDelivery();
+  // CAN-10682: a Bot pause or resume a restart interrupted is finished.
   void import('./bots/bot-pause')
     .then(({ getBotPauseService }) => getBotPauseService().reconcile())
     .catch((error: unknown) =>
       logMainProcessWarn('[bots] Could not finish a Bot pause', error),
     );
-  void import('./pipelines/browser-step-restart')
-    .then(({ continueAnsweredBrowserSteps }) => continueAnsweredBrowserSteps())
-    .catch((error: unknown) =>
-      reportMainAppError(error, { source: 'workflow_browser_step_restart' }),
-    );
+  // New Gmail mail for Bots with a Gmail trigger: every 10 minutes, at start
+  // and on resume, while the release and Bot modes switches are on
+  // (CAN-10505).
   disposeGmailTriggerPoller ??= startGmailTriggerPoller(powerMonitor);
+  // Bot tasks whose first message waits for a free slot (CAN-10290).
   disposeBotHeldStarts ??= startBotHeldStarts();
+  // Linear answers still to post back after a restart (CAN-10221).
   disposeBotTriggerReplies ??= startBotTriggerReplies();
+  // Anonymous Bot usage events and the daily inventory, only while Usage
+  // analytics is on (CAN-10679).
   disposeBotUsageEvents ??= startBotUsageEvents();
 }
 
@@ -2303,6 +2390,11 @@ function getAppAdvisorWindow(): BrowserWindow | null {
   return appAdvisorWindow;
 }
 
+/**
+ * App Advisor's renderer page as a window-like surface: the window itself,
+ * or under early access the view it hosts. For code that matches a renderer
+ * by identity (IPC callers) rather than sending to it.
+ */
 function getAppAdvisorRendererSurface(): RendererSurfaceWindow | null {
   const win = appAdvisorWindow;
   if (!win || win.isDestroyed()) return null;
@@ -2321,6 +2413,11 @@ function isAppAdvisorVisible(): boolean {
   return win !== null && !win.isDestroyed() && win.isVisible();
 }
 
+/**
+ * CAN-9868: the Bot page is drawn on screen: open, its view drawn (a docked
+ * page the main window has left or covered is set invisible), and the window
+ * holding it shown and not minimised. Keyboard focus plays no part.
+ */
 function isAppAdvisorOnScreen(): boolean {
   if (!isAppAdvisorVisible()) return false;
   const holder = appAdvisorInMainWindow() ? mainWindow : appAdvisorWindow;
@@ -2335,6 +2432,10 @@ function isAppAdvisorFocused(): boolean {
   return win !== null && !win.isDestroyed() && win.isFocused();
 }
 
+/**
+ * The early access layout, from where the host has the renderer: hidden, the
+ * layout it last showed, which its page keeps rendering.
+ */
 function currentAppAdvisorLayout(): AppAdvisorWindowLayout {
   return appAdvisorHost?.layout ?? 'full';
 }
@@ -2363,6 +2464,12 @@ function flushPendingAppAdvisorWindowState(): Promise<void> {
   return cancelDebouncedAppAdvisorWindowStateAndFlush(appAdvisorWindow);
 }
 
+/**
+ * Lets queued Ledger lifecycle steps finish before Ledger storage shuts down,
+ * which would otherwise reject them. Bounded, and it never fails quit: the
+ * next startup pass settles whatever is left. Resolves at once when no
+ * lifecycle step ever ran.
+ */
 async function drainLedgerLifecycle(): Promise<void> {
   let cancelTimeout = (): void => undefined;
   const timeout = new Promise<void>((resolve) => {
@@ -2372,6 +2479,7 @@ async function drainLedgerLifecycle(): Promise<void> {
   try {
     await Promise.race([whenLedgerLifecycleIdle(), timeout]);
   } catch {
+    // Best effort: an unexpected lifecycle rejection must not fail quit.
   } finally {
     cancelTimeout();
   }
@@ -2379,48 +2487,122 @@ async function drainLedgerLifecycle(): Promise<void> {
 
 let runtimeCleanupComplete = false;
 let startupRecoveryPromise: Promise<void> | null = null;
-let cancelStartupWindowWait: (() => void) | null = null;
 
 const panelLayoutFlushedClosingWindows = new WeakSet<BrowserWindow>();
+/** Windows whose close waits on the panel-layout flush or its prompt. */
 const panelLayoutSettlingClosingWindows = new WeakSet<BrowserWindow>();
 let panelLayoutQuitCheckInFlight = false;
 
-function getQuitPanelLayoutFlushTargets(): ReturnType<
-  typeof collectPanelLayoutFlushTargets
-> {
-  return collectPanelLayoutFlushTargets(mainWindow, appAdvisorViewContents);
+/**
+ * The page that renders a window's panel layouts. The Orchestrator's window
+ * keeps its own page blank, so it never loads and never answers a script, and
+ * renders in `appAdvisorViewContents` instead (CAN-10658). A crashed page
+ * would not answer either, and holds no layout left to save.
+ */
+function panelLayoutRendererContents(
+  win: BrowserWindow | null,
+): WebContents | null {
+  if (win === null || win.isDestroyed()) return null;
+  const contents =
+    win === appAdvisorWindow && appAdvisorViewContents !== null
+      ? appAdvisorViewContents
+      : win.webContents;
+  return contents.isDestroyed() || contents.isCrashed() ? null : contents;
 }
 
-async function confirmLeavingWithUnsavedPanelLayouts(
-  parentWindows: readonly (BrowserWindow | null)[],
-  reason: 'close' | 'quit',
-): Promise<boolean> {
-  const parent = parentWindows.find(
-    (win): win is BrowserWindow =>
-      win !== null && !win.isDestroyed() && win.isVisible(),
+/**
+ * Flushes every live renderer's dirty panel layouts to core-daemon. Resolves
+ * `committed` only when each renderer confirmed every save; a rejected save,
+ * a renderer that could not be asked, or a daemon that did not answer within
+ * `timeoutMs` is `uncommitted` (CAN-9905).
+ */
+async function flushRendererPanelLayouts(
+  windows: readonly (BrowserWindow | null)[],
+  timeoutMs = 2_000,
+): Promise<'committed' | 'uncommitted'> {
+  const renderers = windows
+    .map(panelLayoutRendererContents)
+    .filter((contents): contents is WebContents => contents !== null);
+  if (renderers.length === 0) return 'committed';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<'uncommitted'>((resolve) => {
+    timer = setTimeout(() => resolve('uncommitted'), timeoutMs);
+  });
+  const flushed = Promise.all(
+    renderers.map(async (contents): Promise<boolean> => {
+      try {
+        const outcome: unknown = await contents.executeJavaScript(
+          'typeof window.__canopyFlushPanelLayoutsBeforeQuit === "function" ? window.__canopyFlushPanelLayoutsBeforeQuit() : undefined',
+        );
+        // A renderer without the bridge holds no layout to lose.
+        return (
+          outcome === undefined ||
+          (typeof outcome === 'object' &&
+            outcome !== null &&
+            'committed' in outcome &&
+            outcome.committed === true)
+        );
+      } catch {
+        return false;
+      }
+    }),
+  ).then((committed) =>
+    committed.every(Boolean) ? 'committed' : ('uncommitted' as const),
   );
-  const options: Electron.MessageBoxOptions = {
-    type: 'warning',
-    buttons: ['Try again', reason === 'quit' ? 'Quit anyway' : 'Close anyway'],
-    defaultId: 0,
-    cancelId: 0,
-    noLink: true,
-    message: "Couldn't save how your tabs are arranged",
-    detail:
-      reason === 'quit'
-        ? 'Your chats and files are safe. If you quit now, your tabs reopen as they were before your last change.'
-        : 'Your chats and files are safe. If you close now, your tabs reopen as they were before your last change.',
-  };
-  const { response } = parent
-    ? await dialog.showMessageBox(parent, options)
-    : await dialog.showMessageBox(options);
-  if (response === 0) return false;
+  try {
+    return await Promise.race([flushed, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
-  logMainProcessWarn(
-    "Leaving with an unsaved panel layout change at the user's request.",
-    { reason },
-  );
-  return true;
+/**
+ * Before a window close or a quit: flushes the renderers' panel layouts and,
+ * while core-daemon has not confirmed the last change, keeps the window and
+ * asks the user to try again or leave without it, so a stalled daemon never
+ * drops the last layout edit silently (CAN-9905). Resolves once the layouts
+ * are saved or the user chose to leave.
+ */
+async function settlePanelLayoutsBeforeLeaving(
+  windows: readonly (BrowserWindow | null)[],
+  reason: 'close' | 'quit',
+): Promise<void> {
+  for (;;) {
+    if ((await flushRendererPanelLayouts(windows)) === 'committed') return;
+    const parent = windows.find(
+      (win): win is BrowserWindow =>
+        win !== null && !win.isDestroyed() && win.isVisible(),
+    );
+    const options: Electron.MessageBoxOptions = {
+      type: 'warning',
+      buttons: [
+        'Try again',
+        reason === 'quit' ? 'Quit anyway' : 'Close anyway',
+      ],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+      // A person only asked to leave: say what they lose (the tab
+      // arrangement) and what they keep, without the storage mechanism.
+      message: "Couldn't save how your tabs are arranged",
+      // Chats and files persist apart from the layout, so only the
+      // arrangement is at stake.
+      detail:
+        reason === 'quit'
+          ? 'Your chats and files are safe. If you quit now, your tabs reopen as they were before your last change.'
+          : 'Your chats and files are safe. If you close now, your tabs reopen as they were before your last change.',
+    };
+    const { response } = parent
+      ? await dialog.showMessageBox(parent, options)
+      : await dialog.showMessageBox(options);
+    if (response !== 0) {
+      logMainProcessWarn(
+        "Leaving with an unsaved panel layout change at the user's request.",
+        { reason },
+      );
+      return;
+    }
+  }
 }
 
 async function cleanupRuntimeResources(
@@ -2430,58 +2612,55 @@ async function cleanupRuntimeResources(
     return runtimeCleanupPromise;
   }
 
+  // Set before any await: the usage-analytics opt-out ping reads it before
+  // every step, so no new request starts once quit begins.
   appIsQuitting = true;
-  const preparation = new QuitPreparation((error): void =>
-    logMainProcessWarn('[shutdown] Preparatory stage failed', error),
-  );
+  disposeDaemonStartDiagnostics();
+  workspaceStartup.cancel();
+  stopPreferencesGenerationStamp();
+  stopSettingsWriteRefreshRetries();
+  stopMainEventLoopMonitor?.();
+  stopMainEventLoopMonitor = null;
+  stopPersonalCatalogSync();
+  stopCloudProjectBinding();
+  beginDaemonOwnerQuit();
+  stopCloudProjectSetupSweep();
+  stopResumeQueue();
+  beginSplitTemporaryWorkspaceShutdown();
+  cancelPendingW5FlipHandoff();
+  // CAN-10106: no automatic background service retry starts a new setup
+  // during the drains; existing sessions keep serving them.
+  getElectronDaemonHealth().endAutomaticRetry();
   let diagnosticsOpen = true;
+  abortLifecycleGitWrites();
   const reportCleanup = (event: RuntimeCleanupDiagnostic): void => {
+    // The file sink survives observability disposal and the updater's direct
+    // cleanup path (which runs before Electron emits before-quit).
     logMainProcessInfo('[shutdown]', event);
     if (diagnosticsOpen) getObservabilityService().recordAppDiagnostic(event);
   };
   const stages = new RuntimeCleanupStages(reportCleanup, reason);
-  preparation.step(
-    () => disposeDaemonStartDiagnostics(),
-    () => workspaceStartup.cancel(),
-    () => stopPreferencesGenerationStamp(),
-    () => stopSettingsWriteRefreshRetries(),
-    () => {
-      stopMainEventLoopMonitor?.();
-      stopMainEventLoopMonitor = null;
-    },
-    () => stopPersonalCatalogSync(),
-    () => stopCloudProjectBinding(),
-    () => stopLiveArtifactsOnQuit?.(),
-    () => stopLiveShare(),
-    () => beginDaemonOwnerQuit(),
-    () => stopCloudProjectSetupSweep(),
-    () => stopResumeQueue(),
-    () => beginSplitTemporaryWorkspaceShutdown(),
-    () => cancelStartupWindowWait?.(),
-    () =>
-      preparation.settle(
-        (async (): Promise<void> => {
-          try {
-            if (hasChatCommandsInFlight())
-              await settleQueuedChatCommands(stages);
-          } finally {
-            cancelPendingW5FlipHandoff();
-          }
-        })(),
-      ),
-    () => getElectronDaemonHealth().endAutomaticRetry(),
-  );
-  preparation.step(() => abortLifecycleGitWrites());
   const exitGuard = new DrainedProcessExitGuard({
     exit: (): void => app.exit(0),
     report: reportCleanup,
     reason,
-    continuesAfterTimeout: (): boolean => installingUpdate,
-    settleAtLimit: (): Promise<void> => settleQueuedChatCommands(stages),
   });
   drainedProcessExitGuard = exitGuard;
   runtimeCleanupPromise = stages.run('runtime', async (): Promise<void> => {
-    preparation.step(() => disposeGlobalFocusShortcutService());
+    // A failed preparatory stage must not skip the recovery drains or the
+    // provider stops below; it fails the runtime stage once teardown finishes.
+    const preparationFailures: unknown[] = [];
+    const deferPreparationFailure = (stage: Promise<unknown>): Promise<void> =>
+      stage.then(
+        () => undefined,
+        (error: unknown): void => {
+          logMainProcessWarn('[shutdown] Preparatory stage failed', error);
+          preparationFailures.push(error);
+        },
+      );
+    // Release the OS-level chord first: nothing below depends on it and a
+    // registration must never outlive the process that owns the callback.
+    disposeGlobalFocusShortcutService();
     await settleBestEffortCleanup(
       stages.run('foreign-activity', () =>
         Promise.race([
@@ -2490,147 +2669,129 @@ async function cleanupRuntimeResources(
         ]),
       ),
     );
-    preparation.step(
-      () => stopSuggestionsGateHydration(),
-      () => stopSkillSuggestions(),
-    );
+    stopSuggestionsGateHydration();
+    stopSkillSuggestions();
     await settleBestEffortCleanup(
       stages.run('local-memory-usage', flushPendingLocalMemoryUsage),
     );
     await settleBestEffortCleanup(
       stages.run('remote-web-preview-consent', flushRemoteWebPreviewConsent),
     );
-    await preparation.settle(stages.run('resume-queue', flushResumeQueue));
-    preparation.step(() => setLedgerPendingTitleScheduler(undefined));
-    await preparation.settle(
+    await deferPreparationFailure(stages.run('resume-queue', flushResumeQueue));
+    setLedgerPendingTitleScheduler(undefined);
+    await deferPreparationFailure(
       stages.run(
         'ledger-pending-titles',
         shutdownDesktopPendingTitleOrchestrator,
       ),
     );
-    preparation.step(() => shutdownBackgroundHelperQueue());
-    const windowStateFlush = preparation.settle(
-      stages.run('window-state', flushPendingWindowState),
+    shutdownBackgroundHelperQueue();
+    const windowStateFlush = stages.run(
+      'window-state',
+      flushPendingWindowState,
     );
-    const appAdvisorWindowStateFlush = preparation.settle(
-      stages.run('advisor-window-state', flushPendingAppAdvisorWindowState),
+    const appAdvisorWindowStateFlush = stages.run(
+      'advisor-window-state',
+      flushPendingAppAdvisorWindowState,
     );
-    preparation.step(
-      () => stopAllPlanRealtimeSubscriptions(),
-      () => disposeDesktopSessionSnapshotHandlers(),
-      () => stopOrgEnforcedSettingsSync(),
-      () => {
-        disposeOnboardingProfileSync?.();
-        disposeOnboardingProfileSync = null;
-      },
-      () => {
-        disposeLocalModelGatewayMigration?.();
-        disposeLocalModelGatewayMigration = null;
-      },
-      () => {
-        disposeLocalModelGatewayPolicySync?.();
-        disposeLocalModelGatewayPolicySync = null;
-      },
-      () => {
-        disposeModelGatewayStaleKeyCleanup?.();
-        disposeModelGatewayStaleKeyCleanup = null;
-      },
-      () => {
-        disposeModelGatewayCustodyKeyChangeBroadcasts?.();
-        disposeModelGatewayCustodyKeyChangeBroadcasts = null;
-      },
-      () => {
-        disposeCuratedMcpRefresh?.();
-        disposeCuratedMcpRefresh = null;
-      },
-      () => {
-        disposeProviderPluginBackfill?.();
-        disposeProviderPluginBackfill = null;
-      },
-      () => {
-        disposeCloudReachBack?.();
-        disposeCloudReachBack = null;
-      },
-      () => {
-        disposeNativeAccountChangeTracking?.();
-        disposeNativeAccountChangeTracking = null;
-      },
-      () => {
-        disposeBotRunUsageResume?.();
-        disposeBotRunUsageResume = null;
-      },
-      () => {
-        disposeGmailTriggerPoller?.();
-        disposeGmailTriggerPoller = null;
-      },
-      () => {
-        disposeBotTriggerDelivery?.();
-        disposeBotTriggerDelivery = null;
-      },
-      () => {
-        disposeBotHeldStarts?.();
-        disposeBotHeldStarts = null;
-      },
-      () => {
-        disposeBotTriggerReplies?.();
-        disposeBotTriggerReplies = null;
-      },
-      () => {
-        disposeBotUsageEvents?.();
-        disposeBotUsageEvents = null;
-      },
-      () => {
-        disposeProviderUsageLock?.();
-        disposeProviderUsageLock = null;
-      },
-      () => {
-        disposeProviderAccountConnectTelemetry?.();
-        disposeProviderAccountConnectTelemetry = null;
-      },
-      () => setAiGatewayCatalogRetryHandler(undefined),
-      () => {
-        aiGatewayModelCatalogService?.dispose();
-        aiGatewayModelCatalogService = null;
-      },
-      () => setCodexGatewayProxyDiagnosticSink(undefined),
+    stopAllPlanRealtimeSubscriptions();
+    disposeDesktopSessionSnapshotHandlers();
+    stopOrgEnforcedSettingsSync();
+    disposeOnboardingProfileSync?.();
+    disposeOnboardingProfileSync = null;
+    disposeLocalModelGatewayMigration?.();
+    disposeLocalModelGatewayMigration = null;
+    disposeLocalModelGatewayPolicySync?.();
+    disposeLocalModelGatewayPolicySync = null;
+    disposeModelGatewayStaleKeyCleanup?.();
+    disposeModelGatewayStaleKeyCleanup = null;
+    disposeCuratedMcpRefresh?.();
+    disposeCuratedMcpRefresh = null;
+    disposeProviderPluginBackfill?.();
+    disposeProviderPluginBackfill = null;
+    disposeCloudReachBack?.();
+    disposeCloudReachBack = null;
+    disposeNativeAccountChangeTracking?.();
+    disposeNativeAccountChangeTracking = null;
+    disposeBotRunUsageResume?.();
+    disposeBotRunUsageResume = null;
+    disposeGmailTriggerPoller?.();
+    disposeGmailTriggerPoller = null;
+    disposeBotTriggerDelivery?.();
+    disposeBotTriggerDelivery = null;
+    disposeBotHeldStarts?.();
+    disposeBotHeldStarts = null;
+    disposeBotTriggerReplies?.();
+    disposeBotTriggerReplies = null;
+    disposeBotUsageEvents?.();
+    disposeBotUsageEvents = null;
+    disposeProviderUsageLock?.();
+    disposeProviderUsageLock = null;
+    disposeProviderAccountConnectTelemetry?.();
+    disposeProviderAccountConnectTelemetry = null;
+    setAiGatewayCatalogRetryHandler(undefined);
+    aiGatewayModelCatalogService?.dispose();
+    aiGatewayModelCatalogService = null;
+    // Detach the module-scope proxy diagnostic sink before the observability
+    // service is disposed; otherwise a late in-flight proxy failure keeps
+    // pushing records into a torn-down service during shutdown.
+    setCodexGatewayProxyDiagnosticSink(undefined);
+    // Snapshot every active target before producer teardown. Hook/script/PTY
+    // stop APIs can return before their asynchronous exit notifications, so
+    // this final watermark must be initiated while their registries are intact.
+    const activeTargetTouchFlush = stages.run(
+      'active-target-touch',
+      touchActiveAutoArchiveTargets,
     );
-    const activeTargetTouchFlush = preparation.settle(
-      stages.run('active-target-touch', touchActiveAutoArchiveTargets),
-    );
-    await preparation.settle(
+    // Disarm the scheduler and drain any active sweep before services used by
+    // Auto Delete begins shutting down. Activity subscriptions stay attached
+    // until producers have emitted their final inactivity watermarks below.
+    await deferPreparationFailure(
       stages.run('work-entry-auto-delete', () =>
         workEntryAutoDeleteScheduler?.stop(),
       ),
     );
-    await preparation.settle(
+    await deferPreparationFailure(
       stages.run('auto-archive', () => autoArchiveScheduler?.stopScheduling()),
     );
-    preparation.step(() => {
-      cancelStartupBackgroundTasks?.();
-      cancelStartupBackgroundTasks = null;
-    });
-    preparation.step(
-      () => getAutomationsService().stop(),
-      () => getAppAdvisorWatcherService().shutdown(),
+    // Stream repair owns the same durable ports as live delegation actors.
+    // Disarm the gate and drain its current scope before watcher/chat teardown.
+    cancelStartupBackgroundTasks?.();
+    cancelStartupBackgroundTasks = null;
+    await deferPreparationFailure(
+      stages.run(
+        'delegation-startup-repair',
+        shutdownDeferredStartupStreamRepair,
+      ),
     );
+    // Stop schedulers before closing admission and checkpointing active work.
+    getAutomationsService().stop();
+    getAppAdvisorWatcherService().shutdown();
     const localWatcherShutdown = settleBestEffortCleanup(
       stages.run('watcher-drain', () => getAppAdvisorWatcherService().drain()),
     );
-    preparation.step(() => holdHooksForShutdown());
+    holdHooksForShutdown();
     if (startupRecoveryPromise)
-      await preparation.settle(
+      await deferPreparationFailure(
         stages.run('startup-recovery', () => startupRecoveryPromise),
       );
+    // Before chat and runtime teardown can end or fail a daemon host step in
+    // flight, such as an agent-reply wait: its run should pause, not settle
+    // on a quit (CAN-6033).
     await stages.bestEffort('daemon-host-steps', async (): Promise<void> => {
       const owner = await import('./pipelines/daemon-pipeline-owner');
       owner.stopDaemonPipelineOwnerSettlement();
     });
+    // The checkpoint goes through core while its runtime still runs; with
+    // none, nothing could have started a run, so only admission closes.
     const pipelinePauseFrom = Date.now();
     const pipelinePause = stages.run('pipeline-recovery', () =>
       desktopCanopyRuntime
         ? checkpointPipelinesThroughLocalWorker()
         : pauseAllActivePipelineExecutions(),
     );
+    // CAN-10055 R3: only a checkpoint that completed opens a clean-quit
+    // window, whose Bot run pauses the next launch may resume.
     const pipelinePauseTo = pipelinePause.then(
       () => Date.now(),
       () => undefined,
@@ -2638,10 +2799,16 @@ async function cleanupRuntimeResources(
     const splitBackgroundDrain = stages
       .run('split-background', drainSplitTemporaryWorkspaceBackgroundPhases)
       .catch(() => undefined);
+    // Stop in-flight Add project clones so git's helpers do not outlive the
+    // app. Clone jobs remove their partial checkouts; clones without a job
+    // keep theirs, reserved for launch recovery.
     const cloneJobsShutdown = stages
       .run('clone-jobs', shutdownCloneJobs)
       .catch(() => undefined);
-    preparation.step(() => getPipelineAdvisorService().shutdown(reason));
+    const stagedSessionImportCleanup = stages
+      .run('session-imports', discardAllStagedSessionImports)
+      .catch(() => undefined);
+    getPipelineAdvisorService().shutdown(reason);
     await stages
       .run('delegation', shutdownDelegationLifecycle)
       .catch((error: unknown) => {
@@ -2660,41 +2827,50 @@ async function cleanupRuntimeResources(
         recordInterrupted: true,
       }),
     );
+    // Provider event routes and runtime transports must survive both drains.
     const recoveryDrainResults = await Promise.allSettled([
       pipelinePause,
       localWatcherShutdown,
       chatShutdown,
       claudeTerminalShutdown,
     ]);
-    let copilotShutdown: Promise<unknown> = Promise.resolve();
-    preparation.step(() => {
-      copilotShutdown = shutdownCopilotConnections();
-    });
-    preparation.step(() => stopAllOutputPolling());
+    // First provider stop: Copilot closes admission and revokes runtimes, then
+    // drains rotations alongside the other provider stops in the stage below.
+    const copilotShutdown = shutdownCopilotConnections();
+    // Session teardown performs the bounded final output drain. Clear any
+    // orphan pollers only after that drain has had access to their state.
+    stopAllOutputPolling();
     const recoveryDrainFailures = recoveryDrainResults.filter(
       (result) => result.status === 'rejected',
     );
+    // A fatal exit's cleanup is no clean quit: its pauses stay offered.
     const cleanQuitTo = await pipelinePauseTo;
     if (reason === 'app-quit' && cleanQuitTo !== undefined)
       await stages.bestEffort('bot-run-restart-window', () =>
         recordBotRunCleanQuit([pipelinePauseFrom, cleanQuitTo]),
       );
+    // Stop every Codex app-server (pooled and one-shot) with a bounded,
+    // awaited SIGTERM → SIGKILL escalation. The pool's own force-kill timers
+    // are unref'd and die with the main process, and the app-servers are
+    // spawned detached — without this sweep a slow-to-exit app-server
+    // survives quit as an orphan holding the shared Codex state DB, wedging
+    // every Codex session and marketplace call in the next app launch.
     const codexRuntimeShutdown = stages
       .run('codex-runtime', shutdownCodexRuntimeService)
       .catch(() => undefined);
-    const cursorShutdown = preparation.settle(
-      stages.run('cursor-connections', () =>
-        Promise.race([
-          Promise.allSettled([
-            shutdownCursorApprovalChecks(),
-            shutdownCursorConnections(),
-            copilotShutdown,
-            shutdownOpenCodeConnections(),
-            shutdownAntigravityRuntimeInstalls(),
-          ]),
-          new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
+    // Bounded: a Connect that is mid-extraction or a running approval check
+    // stops on abort, but quit must never wait on either indefinitely.
+    const cursorShutdown = stages.run('cursor-connections', () =>
+      Promise.race([
+        Promise.allSettled([
+          shutdownCursorApprovalChecks(),
+          shutdownCursorConnections(),
+          copilotShutdown,
+          shutdownOpenCodeConnections(),
+          shutdownAntigravityRuntimeInstalls(),
         ]),
-      ),
+        new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
+      ]),
     );
     const codexProcessTermination = codexRuntimeShutdown.then(() =>
       stages
@@ -2713,34 +2889,29 @@ async function cleanupRuntimeResources(
     const archiveIoTermination = stages
       .run('archive-io', shutdownArchiveIoRunner)
       .catch(() => undefined);
-    preparation.step(
-      () => cancelAllDiscoveries(),
-      () => stopAllRunningShellScripts(),
-      () => stopAllRunChecks(),
-      () => {
-        disposeTurnFeedbackFlush?.();
-        disposeTurnFeedbackFlush = null;
-      },
-      () => {
-        disposeSharedItemSubscriptionFlush?.();
-        disposeSharedItemSubscriptionFlush = null;
-      },
-      () => {
-        stopArchivedContainerRetention?.();
-        stopArchivedContainerRetention = null;
-      },
-      () => {
-        stopSlackInterestProfileSync?.();
-        stopSlackInterestProfileSync = null;
-      },
-    );
+    cancelAllDiscoveries();
+    stopAllRunningShellScripts();
+    stopAllRunChecks();
+    disposeTurnFeedbackFlush?.();
+    disposeTurnFeedbackFlush = null;
+    disposeSharedItemSubscriptionFlush?.();
+    disposeSharedItemSubscriptionFlush = null;
+    stopArchivedContainerRetention?.();
+    stopArchivedContainerRetention = null;
+    stopSlackInterestProfileSync?.();
+    stopSlackInterestProfileSync = null;
+    // Kill any in-flight/queued off-main code-graph build workers so quitting
+    // Canopy can never leave a `code-graph-build` utilityProcess orphaned or
+    // still writing to a worktree's graph.db after the app exits. Kills are
+    // issued synchronously here; the returned promise (killed workers have
+    // exited, with a bounded per-worker fallthrough — it never rejects) is
+    // awaited just before `getCodeGraphWorktreeLifecycle().closeAll()` below so
+    // no worker is left racing that close.
     const codeGraphBaseTeardown = stages
       .run('code-graph-base', shutdownCodeGraphBaseMaintenance)
       .catch(() => undefined);
-    const codeGraphWorkerTeardown = preparation.settle(
-      codeGraphBaseTeardown.then(() =>
-        stages.run('code-graph-builds', killAllBuilds),
-      ),
+    const codeGraphWorkerTeardown = codeGraphBaseTeardown.then(() =>
+      stages.run('code-graph-builds', killAllBuilds),
     );
     const codeGraphReadTeardown = stages
       .run('code-graph-readers', shutdownCodeGraphReadWorkers)
@@ -2748,36 +2919,45 @@ async function cleanupRuntimeResources(
     const codeGraphFingerprintTeardown = stages
       .run('code-graph-fingerprints', shutdownCodeGraphFingerprintWorkers)
       .catch(() => undefined);
+    // Cancel any in-progress OAuth connect/login flows so their loopback
+    // servers and 10-minute timeouts don't outlive shutdown. Dynamic import
+    // mirrors the ipc/settings.ts pattern and keeps these modules off
+    // index.ts's static graph; best-effort so a failed import can't block quit.
     void (async (): Promise<void> => {
       try {
         const { cancelCanopyCloudOAuthLogin } =
           await import('./canopy-cloud/oauth-login');
         cancelCanopyCloudOAuthLogin();
-      } catch {}
+      } catch {
+        // best-effort: never block shutdown on a cancel failure
+      }
     })();
-    preparation.step(
-      () => getGitHubBroker().shutdown(),
-      () => stopWorktreeBranchWatchers(),
-      () => stopWorktreesFileWatchers(),
-      () => stopWorkspaceApprovalsManifestWatchers(),
+    getGitHubBroker().shutdown();
+    stopWorktreeBranchWatchers();
+    stopWorktreesFileWatchers();
+    stopWorkspaceApprovalsManifestWatchers();
+    const browserShutdown = stages.run('browser', () =>
+      getBrowserService()?.shutdown(),
     );
-    const browserShutdown = preparation.settle(
-      stages.run('browser', () => getBrowserService()?.shutdown()),
+    const claudeWorkerShutdown = stages.run('claude-worker-sessions', () =>
+      getClaudeWorkerSessionService().shutdown(),
     );
-    preparation.step(() =>
-      terminalPersistenceStore.markAllLiveTerminalsExited(
-        reason === 'app-quit' ? 'app-quit' : 'fatal-exit',
-      ),
+    terminalPersistenceStore.markAllLiveTerminalsExited(
+      reason === 'app-quit' ? 'app-quit' : 'fatal-exit',
     );
+    // Flush any renderer-debounced panel-layout snapshots before teardown so
+    // the last grid mutation reaches main and core-daemon before windows unload
+    // and daemon sessions close (CAN-9905).
     if (reason === 'app-quit') {
       await stages.bestEffort('panel-layout-renderer-flush', () =>
-        flushRendererPanelLayouts(getQuitPanelLayoutFlushTargets()),
+        flushRendererPanelLayouts([mainWindow, appAdvisorWindow]),
       );
     }
-    preparation.step(
-      () => panelLayoutPersistenceStore.flushAllSync(),
-      () => workerTerminal.killAll({ reason }),
-    );
+    panelLayoutPersistenceStore.flushAllSync();
+    workerTerminal.killAll({ reason });
+    // D4: daemon terminals end before this app's daemon session closes.
+    // The daemon's record stamps its live terminals with the quit first
+    // (bounded), so none reads as lost next launch (CAN-7051).
     const daemonTerminalsTeardown = stages
       .run('daemon-terminals', async () => {
         await terminalPersistenceStore.shutdownDaemonTerminals(
@@ -2786,33 +2966,17 @@ async function cleanupRuntimeResources(
         await workerTerminal.daemonTerminals?.killAll({ reason });
       })
       .catch(() => undefined);
-    preparation.step(
-      () => getDesktopInventorySyncService().dispose(),
-      () => {
-        uninstallFeatureFlagRecoveryTriggers?.();
-        uninstallFeatureFlagRecoveryTriggers = null;
-      },
-    );
-    await preparation.settle(
-      stages.run('labs-experiments', disposeLabsExperimentsService),
-    );
-    await preparation.settle(
-      stages.run('feature-flags', disposeFeatureFlagService),
-    );
-    preparation.step(() => destroyBackgroundTray());
-    await preparation.settle(
-      stages.run('activation-journey', shutdownActivationJourney),
-    );
-    preparation.step(
-      () => getVoiceService().shutdown(),
-      () => shutdownSignInRuns(),
-    );
-    await preparation.settle(
-      stages.run('ollama', () => getOllamaService().shutdown('app-quit')),
-    );
-    await preparation.settle(
-      stages.run('account-proxy-local', shutdownLocalAccountProxyAtQuit),
-    );
+    getDesktopInventorySyncService().dispose();
+    uninstallFeatureFlagRecoveryTriggers?.();
+    uninstallFeatureFlagRecoveryTriggers = null;
+    await stages.run('labs-experiments', disposeLabsExperimentsService);
+    await stages.run('feature-flags', disposeFeatureFlagService);
+    destroyBackgroundTray();
+    await stages.run('activation-journey', shutdownActivationJourney);
+    getVoiceService().shutdown();
+    shutdownSignInRuns();
+    await stages.run('ollama', () => getOllamaService().shutdown('app-quit'));
+    await stages.run('account-proxy-local', shutdownLocalAccountProxyAtQuit);
     await splitBackgroundDrain;
     await codexRuntimeShutdown;
     await pipelineProcessTermination;
@@ -2820,6 +2984,7 @@ async function cleanupRuntimeResources(
     await providerProcessTermination;
     await archiveIoTermination;
     await cursorShutdown;
+    await stagedSessionImportCleanup;
     await cloneJobsShutdown;
     await stages
       .run('codex-plugin-worker', shutdownCodexPluginMaterializationWorker)
@@ -2829,9 +2994,10 @@ async function cleanupRuntimeResources(
       .run('codex-catalog', cleanupGatewayCompatibleCodexCatalog)
       .catch(() => undefined);
     await browserShutdown;
-    preparation.step(() => childToolsSettlement?.stop());
-    await preparation.settle(
-      stages.run('child-tools-settlement', () => childToolsSettlement?.drain()),
+    await claudeWorkerShutdown;
+    childToolsSettlement?.stop();
+    await stages.run('child-tools-settlement', () =>
+      childToolsSettlement?.drain(),
     );
     childToolsSettlement = null;
     try {
@@ -2850,17 +3016,36 @@ async function cleanupRuntimeResources(
     desktopCanopyRuntime = null;
     setDesktopCanopyRuntime(null);
     await daemonTerminalsTeardown;
+    // CAN-4731: a routed Git write settles before its daemon session closes.
     await stages.bestEffort('daemon-git-writes', settleDaemonGitWrites);
+    // CAN-8885: so does a routed hook pause.
+    await stages.bestEffort('daemon-hook-pauses', settleDaemonHookPauses);
+    // CAN-3820: so does a routed branch rename.
     await stages.bestEffort('daemon-branch-renames', settleDaemonBranchRenames);
+    // CAN-4413: so does a routed hook settings save.
+    await stages.bestEffort(
+      'daemon-hook-settings',
+      settleDaemonHookSettingsSaves,
+    );
+    // CAN-9905: drain accepted panel-layout saves before daemon sessions close.
     await stages.bestEffort('daemon-panel-layout-saves', () =>
       panelLayoutPersistenceStore.drainPendingSaves(),
     );
+    // The Agent Ledger store and journals live on the daemon (CAN-9905
+    // LG-2a), so the Ledger stops before its daemon session closes below.
+    // Ledger tools depend on the Ledger storage, so they unbind before the
+    // Ledger stages: a tool call made during quit gets the typed
+    // ledger_runtime_unavailable refusal.
+    // Sync next, so a purge waiting at quit does not wait on the network.
     bindLedgerToolsDispatcher(null);
     await stages.run('ledger-sync', () => stopLedgerSync());
     await stages.run('ledger-lifecycle', () => drainLedgerLifecycle());
     await stages
       .run('ledger-storage', () => shutdownLedgerStorageHost())
       .catch(() => undefined);
+    // A resolved blocker queues a clear and flushes immediately. Drain the
+    // attention tracker before telemetry closes ingress and daemon connections
+    // close so pending clears are not skipped or dropped.
     const attentionTracker = getAttentionTracker();
     attentionTracker.dispose();
     await stages
@@ -2869,7 +3054,10 @@ async function cleanupRuntimeResources(
     await stages.bestEffort(
       'electron-daemon-connections',
       async (): Promise<void> => {
+        // Stop Bot event reconnects, Labs gate mirroring, and fallback drain
+        // before closing the owner session (CAN-9910).
         await disposeDaemonBotsRoute();
+        // The owner subscription closes before the shared sessions (CAN-5771).
         await import('./pipelines/daemon-pipeline-owner')
           .then((owner) => owner.disposeDaemonPipelineOwnerSettlement())
           .catch(() => undefined);
@@ -2881,8 +3069,12 @@ async function cleanupRuntimeResources(
       },
     );
     bindConfiguredPromptFilesystemDispatcher(null);
+    // The last chat-storage summary counts the commits made while chat state
+    // drained, and is recorded before observability is disposed below.
     stopChatStorageActivityDiagnostics?.({ flush: true });
     stopChatStorageActivityDiagnostics = null;
+    // Keep activity subscriptions alive until every producer has stopped so
+    // terminal/session teardown can publish its final inactivity watermark.
     await activeTargetTouchFlush;
     await stages.run('workspace-touches', flushWorkspaceTargetTouches);
     autoArchiveScheduler?.disposeActivitySubscriptions();
@@ -2897,12 +3089,12 @@ async function cleanupRuntimeResources(
         getCodeGraphWorktreeLifecycle().closeAll(),
       )
       .catch(() => undefined);
+    await stages
+      .run('chat-search', closeChatSearchService)
+      .catch(() => undefined);
     await stages.run('memory-sync', () => detachMemorySync());
-    const sqliteShutdown = shutdownRegisteredStores(stages);
-    if (sqliteShutdown) {
-      await sqliteShutdown.catch(() => undefined);
-      exitGuard.markSqliteShutdownSettled();
-    }
+    // After every W5 writer above (including the workspace touch flush), so
+    // no commit is refused or cut off at quit.
     if (__CANOPY_E2E__ && w5StoreArm) {
       const arm = w5StoreArm;
       await stages
@@ -2912,15 +3104,19 @@ async function cleanupRuntimeResources(
     await stages
       .run('w5-commit-log', () => shutdownW5CommitLogHost())
       .catch(() => undefined);
+    // A flip build's W5 sessions outlive the Files route until here.
     await stages.bestEffort('w5-daemon-handoff', disposeW5FlipHandoff);
+    // CAN-8315: after every daemon session closed, so its stop starts no
+    // reconnect or respawn, and before the main log closes. A no-op unless
+    // the updater's install hook began this quit.
     await stages.bestEffort(
       'own-daemon-update-stop',
       stopOwnDaemonBeforeUpdateInstall,
     );
+    // Also closes the desktop integration server, which aliases this service.
     await stages.bestEffort('mcp-proxy', () =>
       getMcpHttpProxyService().shutdown(),
     );
-    await stages.bestEffort('terminal-browser', stopTerminalBrowserRouting);
     await stages.bestEffort('gateway-proxy', () =>
       getCodexGatewayProxyService().shutdown(),
     );
@@ -2945,27 +3141,37 @@ async function cleanupRuntimeResources(
       appAdvisorWindow.close();
     }
     await stages.run('preferences', flushPreferencesWrites);
+    // Stop auto-reshares before observability disposes (it unsubscribes from
+    // the observability event stream and clears pending debounce timers).
     getSharedRunAutoUpdater().shutdown();
+    // Stop relaying shared-run comment updates and focus polls (CAN-10301 A2).
     getSharedRunCommentRelay().shutdown();
+    // Unsubscribes from observability and cancels pending signal retries.
     disposeProductActivityReporter();
+    // Scheduling halted when quit began (`appIsQuitting`); this waits for a
+    // request already sent and the marker write after its 2xx, so a relaunch
+    // the same UTC day doesn't count again.
     await stages.bestEffort('usage-analytics-optout-ping', () =>
       usageAnalyticsOptOutPing?.stop(),
     );
+    // Drain pending telemetry before observability disposes its sidecars.
     await stages
       .run('telemetry-outbox', () => getTelemetrySyncService().dispose())
       .catch(() => undefined);
-    stopDaemonChatTurnAudits?.();
     await stages.run('observability', () => {
       diagnosticsOpen = false;
       return getObservabilityService().dispose();
     });
     const shutdownCleanupError = buildShutdownCleanupError(
       recoveryDrainFailures,
-      preparation.failures,
+      preparationFailures,
       formatUnknownError,
     );
     if (shutdownCleanupError) throw shutdownCleanupError;
   });
+  // Datadog starts Electron's Crashpad handler. On Linux it can outlive all
+  // windows and app-owned children. Stop it last, on success or cleanup failure,
+  // while the single-instance lock still protects this crash database.
   runtimeCleanupPromise = runtimeCleanupPromise.finally(
     async (): Promise<void> => {
       const hostOs = hostOperatingSystem();
@@ -2981,10 +3187,15 @@ async function cleanupRuntimeResources(
   );
   runtimeCleanupPromise = runtimeCleanupPromise.then(
     async (): Promise<void> => {
+      // The OUTER runtime stage has emitted completed, including after observability.
+      // A local-only build's blocked-egress lines land before quit (never rejects).
       await drainEgressLog();
       await drainMainProcessLogging();
+      runtimeCleanupComplete = true;
+      exitGuard.markCleanupComplete();
     },
     async (error: unknown): Promise<never> => {
+      // Include the outer failed diagnostic and the final error before closing ingress.
       // eslint-disable-next-line no-console
       console.error(
         'Application shutdown could not save interrupted work:',
@@ -2995,20 +3206,7 @@ async function cleanupRuntimeResources(
       throw error;
     },
   );
-  runtimeCleanupPromise = exitGuard
-    .settleCleanup(stages, runtimeCleanupPromise)
-    .finally((): void => {
-      runtimeCleanupComplete = true;
-    });
   return runtimeCleanupPromise;
-}
-
-function settleQueuedChatCommandsBeforeExit(): Promise<void> {
-  return settleQueuedChatCommands(
-    new RuntimeCleanupStages((event): void => {
-      logMainProcessInfo('[shutdown]', event);
-    }, 'fatal-exit'),
-  );
 }
 
 function exitAfterSignalCleanup(exitCode: number): void {
@@ -3019,14 +3217,11 @@ function exitAfterSignalCleanup(exitCode: number): void {
   signalExitStarted = true;
   void (async (): Promise<void> => {
     try {
-      await Promise.all([
-        settleQueuedChatCommandsBeforeExit(),
-        Promise.race([
-          cleanupRuntimeResources('fatal-exit').catch(() => undefined),
-          new Promise<void>((resolve) => {
-            setTimeout(resolve, 1000);
-          }),
-        ]),
+      await Promise.race([
+        cleanupRuntimeResources('fatal-exit').catch(() => undefined),
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 1000);
+        }),
       ]);
     } finally {
       process.exit(exitCode);
@@ -3046,12 +3241,18 @@ if (hasSingleInstanceLock) {
   });
 
   process.on('uncaughtException', (error: Error): void => {
+    // EPIPE occurs when the Claude CLI subprocess dies and the SDK tries to write
+    // to its closed stdin pipe. This is safe to continue after — the session's
+    // normal error handling will detect the dead subprocess and clean up.
     if (getErrorCode(error) === 'EPIPE' && getErrorSyscall(error) === 'write') {
       // eslint-disable-next-line no-console
       console.warn('Ignored EPIPE from dead subprocess pipe:', error.message);
       return;
     }
 
+    // For all other uncaught exceptions, log and crash (default Node.js behavior).
+    // Once an uncaughtException handler is registered, Node.js no longer terminates
+    // automatically — we must call process.exit for truly fatal errors.
     // eslint-disable-next-line no-console
     console.error('Fatal uncaught exception in main process:', error);
     recordMainProcessError(
@@ -3061,17 +3262,17 @@ if (hasSingleInstanceLock) {
     );
     void (async (): Promise<void> => {
       try {
-        await Promise.all([
-          settleQueuedChatCommandsBeforeExit(),
-          Promise.race([
-            Promise.allSettled([
-              cleanupRuntimeResources('fatal-exit'),
-              flushDesktopInstrumentation(),
-            ]),
-            new Promise<void>((resolve) => {
-              setTimeout(resolve, 1000);
-            }),
+        await Promise.race([
+          Promise.allSettled([
+            cleanupRuntimeResources('fatal-exit'),
+            // The error above is already queued for PostHog; start its flush
+            // now rather than after the earlier cleanup stages, so it can
+            // finish inside the exit deadline. Idempotent with the stage's.
+            flushDesktopInstrumentation(),
           ]),
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 1000);
+          }),
         ]);
       } finally {
         process.exit(1);
@@ -3085,13 +3286,6 @@ if (hasSingleInstanceLock) {
 
   process.on('SIGTERM', (): void => {
     exitAfterSignalCleanup(143);
-  });
-
-  app.on('browser-window-created', (_event, window): void => {
-    exitWhenWindowsSessionEnds(window, {
-      hasChatCommandsInFlight,
-      exit: () => exitAfterSignalCleanup(0),
-    });
   });
 }
 
@@ -3179,6 +3373,12 @@ function getAppAdvisorWindowState(): AppAdvisorWindowState {
   };
 }
 
+/**
+ * Resizes the floating panel from its own drag handles (early access). The
+ * size is untrusted renderer input, so anything but finite numbers is
+ * ignored; the rest is clamped to the allowed range, and the bounds cap it
+ * to the main window.
+ */
 function setAppAdvisorFloatingSize(size: unknown): AppAdvisorWindowState {
   if (
     typeof size === 'object' &&
@@ -3206,17 +3406,26 @@ function setAppAdvisorFloatingSize(size: unknown): AppAdvisorWindowState {
   return getAppAdvisorWindowState();
 }
 
+/** Whether App Advisor's page shows in the main window (panel or page). */
 function appAdvisorInMainWindow(): boolean {
   const placement = appAdvisorHost?.placement;
   return placement === 'floating' || placement === 'docked';
 }
 
+/** Counts dock requests, so a capture that resolves late never wins. */
 let appAdvisorDockRequestSeq = 0;
 
 function isFiniteDockNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
+/**
+ * The main window's page reports where the docked Orchestrator page goes (its
+ * content area, in the page's CSS px) and whether it may show. `request` is
+ * untrusted renderer input, accepted only from the main window's page.
+ * Before hiding the page for an overlay, the page asks for a still frame of
+ * it to show in its place.
+ */
 async function setAppAdvisorDock(
   sender: WebContents,
   request: unknown,
@@ -3253,6 +3462,8 @@ async function setAppAdvisorDock(
     ) {
       return { state: getAppAdvisorWindowState() };
     }
+    // The page reports CSS px; the view is placed in window DIPs, which
+    // differ under the interface scale's zoom.
     const zoom = main.webContents.getZoomFactor();
     dipRect = {
       x: Math.round(rect.x * zoom),
@@ -3273,7 +3484,11 @@ async function setAppAdvisorDock(
     try {
       const image = await contents.capturePage();
       if (!image.isEmpty()) frame = image.toDataURL();
-    } catch {}
+    } catch {
+      // No frame: the page shows its background meanwhile.
+    }
+    // A newer request (a closed page's teardown, a reopened page) arrived
+    // during the capture: its state stands.
     if (seq !== appAdvisorDockRequestSeq) {
       return { state: getAppAdvisorWindowState() };
     }
@@ -3282,19 +3497,37 @@ async function setAppAdvisorDock(
   host.setDock(dipRect, visible);
   appAdvisorDockAwaitingReport = false;
   refreshAppAdvisorBrowserPlacement();
+  // Leaving or covering the docked page changes whether it is on screen.
   if (isAppAdvisorOnScreen() !== wasOnScreen) broadcastAppAdvisorWindowState();
   return { state: getAppAdvisorWindowState(), ...(frame ? { frame } : {}) };
 }
 
+/**
+ * The main page crashed or a main-frame reload committed. Main waits for the
+ * new renderer before it delivers app links or notifications to it, and App
+ * Advisor raises its own chat notifications until the page is back. Not on
+ * `did-start-loading`: sub-frame loads (agent visuals, HTML previews) fire it
+ * too, and treating them as a reload sent every later chat link to the system
+ * browser.
+ */
 function markMainWindowPageDown(): void {
   mainWindowRendererReady = false;
   mainWindowPageDown = true;
-  holdHookChatNotices();
+  // Docked browser panels sit over the main page, which no longer draws the
+  // Orchestrator page under them; they show again once the next page reports
+  // where the docked page goes.
   appAdvisorDockAwaitingReport = true;
   refreshAppAdvisorBrowserPlacement();
   broadcastAppAdvisorWindowState();
 }
 
+/**
+ * Where App Advisor's browser panels go: docked, the page is a view in the
+ * main window, so its panels join it there, offset to its place and hidden
+ * while it is (or while a reloaded main page has not reported the dock yet).
+ * Everywhere else they stay in App Advisor's own window, whose page fills it
+ * (the floating panel shows no browser panels).
+ */
 function appAdvisorBrowserViewPlacement(
   host: BrowserWindow,
 ): BrowserViewPlacement | null {
@@ -3308,6 +3541,7 @@ function appAdvisorBrowserViewPlacement(
   };
 }
 
+/** Moves App Advisor's browser panels after its page moved or resized. */
 function refreshAppAdvisorBrowserPlacement(): void {
   const host = appAdvisorWindow;
   if (!host || host.isDestroyed()) return;
@@ -3315,7 +3549,6 @@ function refreshAppAdvisorBrowserPlacement(): void {
 }
 
 function broadcastAppAdvisorWindowState(): void {
-  notifyShownChatsChanged();
   const state = getAppAdvisorWindowState();
   sendToWindowDetailed(
     mainWindow,
@@ -3329,9 +3562,7 @@ function broadcastAppAdvisorWindowState(): void {
   );
 }
 
-function sendAppAdvisorWindowCommand(requested: AppAdvisorWindowCommand): void {
-  const command = commandForSender(requested, getWorkspaceContextService());
-  if (command === null) return;
+function sendAppAdvisorWindowCommand(command: AppAdvisorWindowCommand): void {
   if (
     appAdvisorWindow &&
     !appAdvisorWindow.isDestroyed() &&
@@ -3345,6 +3576,8 @@ function sendAppAdvisorWindowCommand(requested: AppAdvisorWindowCommand): void {
     return;
   }
 
+  // Selection intents are mutually exclusive — a newer one supersedes any
+  // pending selection of every kind, not just its own type.
   if (APP_ADVISOR_SELECTION_COMMAND_TYPES.has(command.type)) {
     pendingAppAdvisorWindowCommands = pendingAppAdvisorWindowCommands.filter(
       (entry) => !APP_ADVISOR_SELECTION_COMMAND_TYPES.has(entry.type),
@@ -3353,73 +3586,81 @@ function sendAppAdvisorWindowCommand(requested: AppAdvisorWindowCommand): void {
   pendingAppAdvisorWindowCommands.push(command);
 }
 
+// The custom Bot first prompts this process handed to a Bot window, so a
+// double or retried open sends each once (CAN-10624).
 const botFirstPromptClaims = createBotFirstPromptClaims();
 
+// The latest open request's selection wins in this computer's Bot window,
+// also when an older request resolves its Bot last (CAN-8917).
 const beginAppAdvisorWindowSelection = createLatestWindowSelection(
   sendAppAdvisorWindowCommand,
 );
 
+/**
+ * Sends the renderer what an open request selects. Resolves to whether it
+ * selects an archived chat, which only the full window shows.
+ */
 async function sendAppAdvisorWindowRequestCommands(
   request?: AppAdvisorWindowOpenRequest,
   sendCommand: (
     command: AppAdvisorWindowCommand,
   ) => void = sendAppAdvisorWindowCommand,
-  pairedSender = false,
 ): Promise<{
   readonly archivedChat: boolean;
   readonly customBot: boolean;
 }> {
   let archivedChat = false;
-  const departed = (): boolean =>
-    isPromptSenderGone(request, getWorkspaceContextService());
-  if (departed()) return { archivedChat, customBot: false };
+  // Whether a command moves the renderer off the Bot it shows, to the
+  // default Bot (CAN-9934).
   let leavesShownBot = false;
   const send = (command: AppAdvisorWindowCommand): void => {
     if (!appAdvisorWindowCommandKeepsShownBot(command)) leavesShownBot = true;
     sendCommand(command);
   };
-  const botTarget = await admitBotWindowTarget(
-    request,
-    {
-      assertBotAvailable: async (projectId) => {
-        const { assertBotTurnHomeAvailable } = await import('./bots/bot-home');
-        return assertBotTurnHomeAvailable(projectId);
-      },
-      ensurePrimary: async (customBotId) => {
-        const [{ ensureBotPrimaryReady }, { captureLocalBotEffectAdmission }] =
-          await Promise.all([
-            import('./bots/primary-provisioning'),
-            import('./bots/bot-effect-admission'),
-          ]);
-        await ensureBotPrimaryReady(
-          customBotId,
-          captureLocalBotEffectAdmission(customBotId),
-        );
-      },
-      readSavedProjectName: async (projectId) => {
-        const { readSavedProjectName } = await import('./bots/identity-block');
-        return readSavedProjectName(projectId);
-      },
-      readPrimaryChatId: async (customBotId) => {
-        const { readPersonSendPrimaryChatId } =
-          await import('./bots/bot-chat-scope');
-        return readPersonSendPrimaryChatId(customBotId);
-      },
-      firstPromptHeld: async (customBotId, chatId, userMessageId) => {
-        const { agentSendHeld } =
-          await import('./agent-messaging/send-orchestration');
-        return agentSendHeld(
-          {
-            projectId: projectIdForBotId(customBotId),
-            worktreeId: BOT_PRIMARY_SCOPE_ID,
-            chatId,
-          },
-          { commandId: `bot-first-prompt-${userMessageId}`, userMessageId },
-        );
-      },
+  // BOTS-09: one renderer hosts every Bot. A named Bot is admitted first
+  // (fail closed) and shown before anything else the request selects.
+  const botTarget = await admitBotWindowTarget(request, {
+    assertBotAvailable: async (projectId) => {
+      const { assertBotTurnHomeAvailable } = await import('./bots/bot-home');
+      return assertBotTurnHomeAvailable(projectId);
     },
-    pairedSender,
-  );
+    ensurePrimary: async (customBotId) => {
+      const [{ ensureBotPrimaryReady }, { captureLocalBotEffectAdmission }] =
+        await Promise.all([
+          import('./bots/primary-provisioning'),
+          import('./bots/bot-effect-admission'),
+        ]);
+      await ensureBotPrimaryReady(
+        customBotId,
+        captureLocalBotEffectAdmission(customBotId),
+      );
+    },
+    readSavedProjectName: async (projectId) => {
+      const { readSavedProjectName } = await import('./bots/identity-block');
+      return readSavedProjectName(projectId);
+    },
+    readPrimaryChatId: async (customBotId) => {
+      const { readPersonSendPrimaryChatId } =
+        await import('./bots/bot-chat-scope');
+      return readPersonSendPrimaryChatId(customBotId);
+    },
+    firstPromptHeld: async (customBotId, chatId, userMessageId) => {
+      const { agentSendHeld } =
+        await import('./agent-messaging/send-orchestration');
+      // A command ID no chat command has: no receipt answers for it, so the
+      // check reads the chat's queue and transcript.
+      return agentSendHeld(
+        {
+          projectId: projectIdForBotId(customBotId),
+          worktreeId: BOT_PRIMARY_SCOPE_ID,
+          chatId,
+        },
+        { commandId: `bot-first-prompt-${userMessageId}`, userMessageId },
+      );
+    },
+  });
+  // A chat or Task the request names lives in the workspace of the Bot it
+  // names, the default Bot's when it names none (CAN-8614).
   const selectionProjectId = botWindowSelectionProjectId(botTarget);
   const customBotSelection = selectionProjectId !== APP_ADVISOR_PROJECT_ID;
   if (request?.userMessageId && !request.chatId) {
@@ -3445,7 +3686,18 @@ async function sendAppAdvisorWindowRequestCommands(
     ({ archived: archivedChat } = await resolveBotWindowChat(
       selectionProjectId,
       request.chatId,
-      botWindowChatReads(isBotsExperimentEnabled),
+      {
+        resolveWorkEntryForChat,
+        readLiveChatIds: async (projectId, scopeId) =>
+          (await readChatTabsFile(projectId, scopeId)).tabs
+            .filter((tab) => tab.kind !== 'file')
+            .map((tab) => tab.id),
+        readArchivedChatIds: async (projectId, scopeId) =>
+          (await readChatArchivesFile(projectId, scopeId)).archived.map(
+            (entry) => entry.tab.id,
+          ),
+        orchestratorPrimaryScope: isBotsExperimentEnabled,
+      },
     ));
     selections.push({
       type: 'select_chat',
@@ -3470,14 +3722,25 @@ async function sendAppAdvisorWindowRequestCommands(
     }
     selections.push({ type: 'select_entry', entryId: request.workEntryId });
   }
+  // A custom Bot's new Task rides on its `select_bot` too, so the renderer
+  // makes it in that Bot's workspace rather than showing the Orchestrator
+  // first, as a bare `new_entry` does (CAN-8682).
   const newEntryPlacement = botWindowNewEntryPlacement(request, botTarget);
   if (newEntryPlacement === 'select') {
     selections.push({ type: 'new_entry' });
   }
+  // A custom Bot's own Archived and deleted overview rides on its
+  // `select_bot` too; admission refused it beside anything else (CAN-9797).
   if (customBotSelection && request?.archivedOverview !== undefined) {
     selections.push({ type: 'open_archived_overview' });
   }
+  // Settings name their Bot on `open_settings` instead: selecting it would
+  // move the window off the chat it shows (CAN-7405).
   const opensSettings = request?.openSettings === true;
+  // A custom Bot's chat or Task rides on its `select_bot`, which shows the
+  // Bot on it instead of its Primary: a newer held selection replaces every
+  // held one, so separate commands could lose the Bot (CAN-8614).
+  // Admission refuses a custom Bot's chat or Task beside `openSettings`.
   const botSelection = customBotSelection
     ? selections[selections.length - 1]
     : undefined;
@@ -3488,22 +3751,20 @@ async function sendAppAdvisorWindowRequestCommands(
       ...(botTarget.contextProject === undefined
         ? {}
         : { contextProject: botTarget.contextProject }),
-      ...(request?.forBotWork === true ? { forBotWork: true } : {}),
       ...(botSelection === undefined ? {} : { select: botSelection }),
     });
   if (botSelection === undefined) {
     for (const command of selections) send(command);
   }
-  if (departed()) return { archivedChat, customBot: customBotSelection };
-  const taken = takeBotFirstPrompt(botTarget, botFirstPromptClaims);
-  const firstPrompt =
-    taken && commandForSender(taken, getWorkspaceContextService());
+  // After the Bot shows on its Primary. Claimed at this send, never earlier.
+  const firstPrompt = takeBotFirstPrompt(botTarget, botFirstPromptClaims);
   if (firstPrompt !== null) send(firstPrompt);
   if (request?.archivedContainer) {
     const { containerId, tab, chatId, planId } = request.archivedContainer;
     validateId(containerId, 'containerId');
     if (chatId) validateId(chatId, 'chatId');
     if (planId) validateId(planId, 'planId');
+    // Throws on an unknown/uncommitted container, mirroring the chatId path.
     await readArchivedContainerManifest(APP_ADVISOR_PROJECT_ID, containerId);
     send({
       type: 'open_archived_container',
@@ -3528,6 +3789,9 @@ async function sendAppAdvisorWindowRequestCommands(
     });
   }
   if (request?.archiveWorkEntryId !== undefined) {
+    // The Bot renderer's store owns the Orchestrator's chats, so it runs the
+    // archive and moves its open chat off it (CAN-9018). A custom `botId`
+    // beside it was refused above.
     validateId(request.archiveWorkEntryId, 'archiveWorkEntryId');
     const entries = await listWorkEntries(APP_ADVISOR_PROJECT_ID);
     if (!entries.some((entry) => entry.id === request.archiveWorkEntryId)) {
@@ -3544,6 +3808,7 @@ async function sendAppAdvisorWindowRequestCommands(
     send({
       type: 'open_settings',
       ...(botTarget === null ? {} : { botId: botTarget.botId }),
+      // CAN-10290: one allowed control, for a custom Bot's settings only.
       ...(botTarget !== null &&
       botTarget.botId !== APP_ADVISOR_BOT_ID &&
       request?.settingsFocus === 'workAtOnce'
@@ -3555,65 +3820,58 @@ async function sendAppAdvisorWindowRequestCommands(
     const chatId = request.quickPromptChatId ?? randomUUID();
     const userMessageId = request.quickPromptUserMessageId ?? randomUUID();
     validateId(userMessageId, 'quickPromptUserMessageId');
+    // A targeted Work Entry, a new tab beside the Orchestrator's Primary
+    // while Bots are on (CAN-9023), or a Work Entry created for the prompt.
     const { resolveQuickPromptTarget } =
       await import('./app-advisor/quick-prompt-target');
-    if (departed()) return { archivedChat, customBot: customBotSelection };
     const { entryId, removeEntryOnFailure, replaceActiveEmpty } =
       await resolveQuickPromptTarget(request, chatId);
-    const command = commandForSender(
-      {
-        type: 'send_quick_prompt',
-        promptOwner: request.promptOwner,
-        text: request.quickPromptFileReferences?.length
-          ? request.quickPrompt
-          : request.quickPrompt.trim(),
-        ...(request.quickPromptFileReferences?.length
-          ? { fileReferences: request.quickPromptFileReferences }
-          : {}),
-        ...(request.quickPromptPlanMode !== undefined
-          ? { planMode: request.quickPromptPlanMode }
-          : {}),
-        entryId,
-        removeEntryOnFailure,
-        replaceActiveEmpty,
-        ...(request.quickPromptTitle?.trim()
-          ? { title: request.quickPromptTitle.trim() }
-          : {}),
-        chatId,
-        userMessageId,
-        ...(request.quickPromptModel
-          ? { model: request.quickPromptModel }
-          : {}),
-        ...(request.quickPromptProviderType
-          ? { providerType: request.quickPromptProviderType }
-          : {}),
-        ...(request.quickPromptModelConfig
-          ? { modelConfig: request.quickPromptModelConfig }
-          : {}),
-        ...(request.quickPromptThinkingLevel
-          ? { thinkingLevel: request.quickPromptThinkingLevel }
-          : {}),
-        ...(request.quickPromptPluginSelections
-          ? { pluginSelections: request.quickPromptPluginSelections }
-          : {}),
-        ...(request.quickPromptPackageOverlay
-          ? { packageOverlay: request.quickPromptPackageOverlay }
-          : {}),
-        ...(request.quickPromptApprovalMode
-          ? { approvalMode: request.quickPromptApprovalMode }
-          : {}),
-        ...(request.quickPromptInitiationSource
-          ? { initiationSource: request.quickPromptInitiationSource }
-          : {}),
-        ...(request.quickPromptAutomationName
-          ? { automationName: request.quickPromptAutomationName }
-          : {}),
-      },
-      getWorkspaceContextService(),
-    );
-    if (command === null)
-      return { archivedChat, customBot: customBotSelection };
-    send(command);
+    send({
+      type: 'send_quick_prompt',
+      // Resolved file-reference offsets belong to the untrimmed prompt.
+      text: request.quickPromptFileReferences?.length
+        ? request.quickPrompt
+        : request.quickPrompt.trim(),
+      ...(request.quickPromptFileReferences?.length
+        ? { fileReferences: request.quickPromptFileReferences }
+        : {}),
+      ...(request.quickPromptPlanMode !== undefined
+        ? { planMode: request.quickPromptPlanMode }
+        : {}),
+      entryId,
+      removeEntryOnFailure,
+      replaceActiveEmpty,
+      ...(request.quickPromptTitle?.trim()
+        ? { title: request.quickPromptTitle.trim() }
+        : {}),
+      chatId,
+      userMessageId,
+      ...(request.quickPromptModel ? { model: request.quickPromptModel } : {}),
+      ...(request.quickPromptProviderType
+        ? { providerType: request.quickPromptProviderType }
+        : {}),
+      ...(request.quickPromptModelConfig
+        ? { modelConfig: request.quickPromptModelConfig }
+        : {}),
+      ...(request.quickPromptThinkingLevel
+        ? { thinkingLevel: request.quickPromptThinkingLevel }
+        : {}),
+      ...(request.quickPromptPluginSelections
+        ? { pluginSelections: request.quickPromptPluginSelections }
+        : {}),
+      ...(request.quickPromptPackageOverlay
+        ? { packageOverlay: request.quickPromptPackageOverlay }
+        : {}),
+      ...(request.quickPromptApprovalMode
+        ? { approvalMode: request.quickPromptApprovalMode }
+        : {}),
+      ...(request.quickPromptInitiationSource
+        ? { initiationSource: request.quickPromptInitiationSource }
+        : {}),
+      ...(request.quickPromptAutomationName
+        ? { automationName: request.quickPromptAutomationName }
+        : {}),
+    });
   }
   return {
     archivedChat,
@@ -3665,7 +3923,9 @@ function isAllowedRendererFrameNavigation(url: string): boolean {
     if (is.dev && devServerUrl) {
       return parsed.origin === new URL(devServerUrl).origin;
     }
-  } catch {}
+  } catch {
+    // Malformed URL — fall through to block
+  }
   return false;
 }
 
@@ -3683,6 +3943,7 @@ function markAppAdvisorWindowRendererReady(
   appAdvisorWindowReady = true;
   flushPendingAppAdvisorWindowCommands();
   scheduleAppAdvisorAskUserRedelivery(win);
+  // The main window shows a Bot as opening until its page is up (CAN-8917).
   broadcastAppAdvisorWindowState();
   return getAppAdvisorWindowState();
 }
@@ -3742,6 +4003,8 @@ function configureSafeNavigation(
   overlayLayerWindow?: BrowserWindow,
 ): void {
   win.webContents.setWindowOpenHandler((details) => {
+    // A page that hosts Browser views in `overlayLayerWindow` may open its
+    // own recognized same-origin layers there, as the main renderer does.
     if (overlayLayerWindow && !overlayLayerWindow.isDestroyed()) {
       const slot = decideOverlayLayerWindowOpen(
         details,
@@ -3770,7 +4033,9 @@ function configureSafeNavigation(
               })
         ).catch(() => undefined);
       }
-    } catch {}
+    } catch {
+      // Malformed URL — do not open
+    }
     return { action: 'deny' };
   });
 
@@ -3781,7 +4046,9 @@ function configureSafeNavigation(
         if (new URL(url).origin === new URL(devServerUrl).origin) {
           return;
         }
-      } catch {}
+      } catch {
+        // Malformed URL — fall through to block
+      }
     }
     event.preventDefault();
     const safeSchemes = new Set(['http:', 'https:', 'mailto:']);
@@ -3794,7 +4061,9 @@ function configureSafeNavigation(
           source: 'app-link',
         }).catch(() => undefined);
       }
-    } catch {}
+    } catch {
+      // Malformed URL — do not open
+    }
   });
 
   win.webContents.on('will-frame-navigate', (details): void => {
@@ -3805,6 +4074,10 @@ function configureSafeNavigation(
   });
 }
 
+/**
+ * Destroys the App Advisor window and waits for its `closed` cleanup, so a
+ * replacement starts from no window.
+ */
 function destroyAppAdvisorWindow(win: BrowserWindow): Promise<void> {
   return new Promise((resolve) => {
     win.once('closed', () => resolve());
@@ -3812,6 +4085,10 @@ function destroyAppAdvisorWindow(win: BrowserWindow): Promise<void> {
   });
 }
 
+/**
+ * Early access: resolves once App Advisor's page has painted `layout` at
+ * `size` (DIP), or after {@link APP_ADVISOR_PAINT_WAIT_MS}.
+ */
 function whenAppAdvisorPainted(
   contents: WebContents,
   layout: AppAdvisorWindowLayout,
@@ -3839,22 +4116,23 @@ function whenAppAdvisorPainted(
 async function createAppAdvisorWindowIfMissing(
   openLayout?: AppAdvisorWindowLayout,
 ): Promise<BrowserWindow> {
-  const openWindow = (): BrowserWindow | null =>
+  const existing =
     appAdvisorWindow && !appAdvisorWindow.isDestroyed()
       ? appAdvisorWindow
       : null;
-  const remake = await mayRemakeAppAdvisorWindow(
-    () =>
-      openWindow() !== null &&
-      shouldRemakeAppAdvisorWindow({
-        hostsView: appAdvisorHost !== null,
-        earlyAccess: true,
-        visible: isAppAdvisorVisible(),
-        unsentDraft: getLatestAppAdvisorWindowUiState().hasUnsentDraft === true,
-      }),
-    () => projectChatsWork(APP_ADVISOR_PROJECT_ID, APP_ADVISOR_CHATS_WAIT_MS),
-  );
-  const existing = openWindow();
+  // The early access switch changed since the window was made: a hidden,
+  // idle window is remade in the current mode, either way.
+  const remake =
+    existing !== null &&
+    shouldRemakeAppAdvisorWindow({
+      hostsView: appAdvisorHost !== null,
+      earlyAccess: true,
+      visible: isAppAdvisorVisible(),
+      turnsActive: agentSessionRuntime().hasActiveChatTurnsForProject(
+        APP_ADVISOR_PROJECT_ID,
+      ),
+      unsentDraft: getLatestAppAdvisorWindowUiState().hasUnsentDraft === true,
+    });
   if (existing && !remake) {
     return existing;
   }
@@ -3906,6 +4184,7 @@ async function createAppAdvisorWindowIfMissing(
         sandbox: false,
         contextIsolation: true,
         spellcheck: true,
+        // Interface scale as a uniform zoom, in effect before the first paint.
         ...uiZoomWebPreferences(preferences.uiScale),
       },
     };
@@ -3916,6 +4195,13 @@ async function createAppAdvisorWindowIfMissing(
     }
 
     const win = new BrowserWindow(windowOptions);
+    // The renderer is a view that `appAdvisorHost` moves
+    // between this window and a floating panel in the main window, so the
+    // page (and its chats) survives every move. This window's own page stays
+    // blank and hosts App Advisor's browser panels.
+    // Its page renders the layout it opens in from its first frame: floating
+    // unless asked for the full window, or without a main window to float
+    // in.
     const initialLayout: AppAdvisorWindowLayout =
       openLayout === 'full' || !mainWindow || mainWindow.isDestroyed()
         ? 'full'
@@ -3928,6 +4214,7 @@ async function createAppAdvisorWindowIfMissing(
         additionalArguments: [appAdvisorInitialLayoutArgument(initialLayout)],
       },
     });
+    // The only read of the view's page (see `appAdvisorViewContents`).
     const contents = view?.webContents ?? win.webContents;
     const rendererSurface: RendererSurfaceWindow = view
       ? {
@@ -3935,8 +4222,15 @@ async function createAppAdvisorWindowIfMissing(
           webContents: contents,
         }
       : win;
+    // Transparent behind the page: the floating panel rounds its own corners
+    // in CSS, so they match the shadow the main window draws behind it (a
+    // native corner clip uses a different curve). The full layout's page
+    // paints its own background.
     view?.setBackgroundColor('#00000000');
     if (view) {
+      // The page lives in the view, which no `browser-window-created` hook
+      // reaches: give it the windows' input guards and text-field menu, the
+      // menu over whichever window holds the page when it opens.
       attachInputGuardsToContents(contents);
       attachEditableContextMenuToContents(contents, () =>
         appAdvisorInMainWindow() ? mainWindow : win,
@@ -3974,16 +4268,22 @@ async function createAppAdvisorWindowIfMissing(
           whenAppAdvisorPainted(contents, layout, size),
       });
       appAdvisorHost = host;
+      // Hidden until opened, where it opens: at the floating panel's place
+      // in the main window, else in the hidden full window like the page it
+      // replaces.
       if (initialLayout === 'full' || !host.park()) host.showFull();
       registerUiZoomContents(contents, (zoom): void => {
         appAdvisorPanelZoom = zoom;
         host.refit();
       });
+      // The panel's focus follows its page, not the main window's.
       contents.on('focus', broadcastAppAdvisorWindowState);
       contents.on('blur', broadcastAppAdvisorWindowState);
     }
     registerIpcSurface(contents, 'app-advisor');
+    // Later interface-scale changes rescale the minimum from its 100% value.
     registerUiZoomMinimumSize(win, APP_ADVISOR_MIN_SIZE);
+    // The header row zooms as a whole, so the lights follow its centre line.
     registerUiZoomWindowButtons(win, appAdvisorWindowButtonPosition);
     appAdvisorWindow = win;
     appAdvisorWindowReady = false;
@@ -4024,6 +4324,7 @@ async function createAppAdvisorWindowIfMissing(
         if (view && !contents.isDestroyed()) contents.close();
         appAdvisorViewContents = null;
         appAdvisorView = null;
+        // CAN-9868: the next Bot page starts with no selection.
         sendToWindowDetailed(
           mainWindow,
           IPC_CHANNELS.appAdvisorWindowUiStateChanged,
@@ -4039,6 +4340,10 @@ async function createAppAdvisorWindowIfMissing(
       broadcastAppAdvisorWindowState();
     });
 
+    // The full Orchestrator page sits under its own Browser views, so its
+    // toasts lift into a notifications layer above them, as the main
+    // window's do. The layer lives in this window: the page has Browser
+    // views only here.
     configureSafeNavigation(rendererSurface, view ? win : undefined);
     if (view) {
       overlayLayerHost.observeWindow(win);
@@ -4132,6 +4437,7 @@ async function createAppAdvisorWindowIfMissing(
           appIsQuitting ||
           win.isDestroyed() ||
           contents.isDestroyed() ||
+          // The renderer-scheme fail-safe is reloading this window.
           rendererOrigin.fallbackInProgress()
         ) {
           return;
@@ -4173,10 +4479,15 @@ async function createAppAdvisorWindowIfMissing(
     });
 
     if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
+      // The page loads in the panel's view under early access, else in the
+      // window itself, as before.
       await (view ? contents : win).loadURL(
         appAdvisorDevServerUrl(process.env['ELECTRON_RENDERER_URL']),
       );
     } else {
+      // Today's file:// page, or the renderer scheme behind Settings →
+      // Labs → "Open windows faster". Either way the load waits for
+      // any storage copy between the two origins to finish.
       await rendererOrigin.loadWindow({
         surface: 'app-advisor',
         window: view
@@ -4201,6 +4512,13 @@ async function createAppAdvisorWindowIfMissing(
   return appAdvisorWindowCreating;
 }
 
+/**
+ * Early access: puts the App Advisor renderer where an open request leaves it
+ * (see `resolveAppAdvisorWindowLayout` and `placeAppAdvisorView`). Returns
+ * the layout, `superseded` when a newer open or a close replaced this open,
+ * so the caller shows nothing, or null when the window was made without
+ * early access (the window is the renderer, always full).
+ */
 async function applyAppAdvisorWindowLayout(
   win: BrowserWindow,
   requested: AppAdvisorWindowLayout | undefined,
@@ -4212,21 +4530,32 @@ async function applyAppAdvisorWindowLayout(
     requested,
     current: currentAppAdvisorLayout(),
     visible: isAppAdvisorVisible(),
+    // The live switch: turned off since this window was made, and it was
+    // not remade (it was showing or running a turn), App Advisor goes back
+    // to its full window.
     earlyAccess: true,
   });
   return placeAppAdvisorView(host, layout, {
     hideFullWindow: async (): Promise<void> => {
       if (!win.isVisible()) return;
       await cancelDebouncedAppAdvisorWindowStateAndFlush(win);
+      // A newer open may have shown the full window meanwhile.
       if (stillWanted()) win.hide();
     },
     stillWanted,
   });
 }
 
+/**
+ * Counts App Advisor opens and closes. A presentation waiting for the person
+ * to come back is dropped when a newer open or a close has happened since,
+ * so a stale request never shows an emptied or closed window.
+ */
 let appAdvisorPresentationGeneration = 0;
+/** The generation of the latest App Advisor show that had to wait. */
 let appAdvisorWaitingGeneration: number | null = null;
 
+/** Whether the latest App Advisor open is still waiting for the person. */
 function isAppAdvisorOpenWaiting(): boolean {
   if (appAdvisorWaitingGeneration !== appAdvisorPresentationGeneration) {
     return false;
@@ -4239,12 +4568,21 @@ function isAppAdvisorOpenWaiting(): boolean {
   );
 }
 
+/**
+ * Every close of App Advisor (its close button, a close request, the window
+ * going away) wins over an open still waiting for the person to come back,
+ * in the separate window or in the main window's panel.
+ */
 function dropWaitingAppAdvisorPresentation(win: BrowserWindow): void {
   appAdvisorPresentationGeneration += 1;
   appAdvisorWaitingGeneration = null;
   cancelDeferredPresentation(win);
 }
 
+/**
+ * Shows the main window for the floating panel inside it, without taking OS
+ * focus from another app for a background request (CAN-1993).
+ */
 function presentAppAdvisorPanel(
   request: AppAdvisorWindowOpenRequest | undefined,
   stillWanted: () => boolean,
@@ -4253,6 +4591,10 @@ function presentAppAdvisorPanel(
   if (!main || main.isDestroyed() || !shouldShowUiAutomationWindow()) {
     return 'dropped';
   }
+  // A request that arrives while the person is in another app did not come
+  // from their own input here, whether or not it says `background`. It
+  // waits for them to come back: restoring or showing the window now, even
+  // inactive, would put it in front of the app they are using.
   return presentWhenForegroundAllowed(
     main,
     (): void => {
@@ -4267,19 +4609,17 @@ function presentAppAdvisorPanel(
   );
 }
 
-function isDesktopBotWorkOn(): boolean {
-  return isBotsExperimentEnabled() && isBotWorkEnabled();
-}
-
 async function openAppAdvisorWindow(
   request?: AppAdvisorWindowOpenRequest,
 ): Promise<AppAdvisorWindowState> {
-  if (request?.forBotWork === true && !isDesktopBotWorkOn())
-    return getAppAdvisorWindowState();
+  // Taken before any await: from here on, a presentation an older open
+  // left waiting is stale, whichever window it targets.
   appAdvisorPresentationGeneration += 1;
   const presentation = appAdvisorPresentationGeneration;
   const stillWanted = (): boolean =>
     presentation === appAdvisorPresentationGeneration;
+  // Once a newer open or a close replaced this one, it sends no selection,
+  // the same check that skips its placement below (CAN-9542).
   const selection = beginAppAdvisorWindowSelection(request, stillWanted);
   const win = await createAppAdvisorWindowIfMissing(
     appAdvisorRequestedLayout(request),
@@ -4288,8 +4628,13 @@ async function openAppAdvisorWindow(
     request,
     selection.send,
   );
+  // A newer open of any kind, or a close, decided what shows, and this
+  // one sent no selection once it was replaced (CAN-9542). A newer ensure only drops this
+  // one's selection; this open still places the window (CAN-8917).
   if (!stillWanted()) return getAppAdvisorWindowState();
   appAdvisorMinimized = false;
+  // A custom Bot opens only on the docked page, never in the floating panel
+  // or the separate window (CAN-8614, CAN-9934).
   const layout = await applyAppAdvisorWindowLayout(
     win,
     botWindowLayout(
@@ -4301,12 +4646,24 @@ async function openAppAdvisorWindow(
     ),
     stillWanted,
   );
-  if (layout === 'floating' || layout === 'docked') {
+  if (layout === 'superseded') {
+    // A close (or another open) replaced this one before it showed the
+    // view; that move decided what shows.
+  } else if (layout === 'floating' || layout === 'docked') {
     if (presentAppAdvisorPanel(request, stillWanted) === 'waiting') {
       appAdvisorWaitingGeneration = presentation;
+      // The waiting show reveals the main window without this open's own
+      // callback; its panel's state goes out when that happens.
       mainWindow?.once('show', broadcastAppAdvisorWindowState);
     }
-  } else if (layout !== 'superseded' && shouldShowUiAutomationWindow()) {
+  } else if (shouldShowUiAutomationWindow()) {
+    // Keep UI-automation windows hidden/unfocused (still scriptable) so both
+    // E2E and unpackaged release-like suites stay headless by default.
+    // CAN-1993: an agent or automation that asks for the window while the
+    // user is in another application, whether or not it says `background`,
+    // waits for them to come back. `show()` is `activateIgnoringOtherApps:YES`
+    // on macOS, and `restore()` or `showInactive()` would still put the
+    // window in front of their app.
     const outcome = presentWhenForegroundAllowed(
       win,
       (): void => {
@@ -4336,6 +4693,8 @@ async function openAppAdvisorWindow(
 async function ensureAppAdvisorWindow(
   request?: AppAdvisorWindowOpenRequest,
 ): Promise<AppAdvisorWindowState> {
+  // An ensure drops an older request's stale selection but never cancels a
+  // pending open's placement: it does not show the window (CAN-8917).
   const selection = beginAppAdvisorWindowSelection(request);
   await createAppAdvisorWindowIfMissing();
   await sendAppAdvisorWindowRequestCommands(request, selection.send);
@@ -4347,9 +4706,12 @@ async function closeAppAdvisorWindow(
 ): Promise<AppAdvisorWindowCloseResult> {
   const win = appAdvisorWindow;
   if (!win || win.isDestroyed()) {
+    // An open still making the window is replaced too (CAN-9542).
     appAdvisorPresentationGeneration += 1;
     return { open: false, focused: false, layout: 'full' };
   }
+  // CAN-9059: Back's close checks placement here, synchronously with the
+  // hide below, so it never hides a panel or window that replaced the dock.
   const refusal = appAdvisorDockOnlyCloseRefusal({
     options,
     placement: appAdvisorHost?.placement ?? 'full',
@@ -4384,12 +4746,24 @@ async function toggleAppAdvisorWindow(
   if (isAppAdvisorVisible()) {
     return closeAppAdvisorWindow();
   }
+  // An open still waiting for the person counts as open: toggling again
+  // closes it, through the same path as any close, instead of queueing
+  // another. The waiting entry leaves once it runs.
+  // A minimized one is not waiting on the toggle: this toggle comes from the
+  // person, so it opens (restores) it.
   if (isAppAdvisorOpenWaiting() && appAdvisorWindow?.isMinimized() !== true) {
     return closeAppAdvisorWindow();
   }
   return openAppAdvisorWindow({ ...request, focus: true });
 }
 
+/**
+ * Re-asserts the persisted interface scale as the window's zoom after a
+ * (re)load. `webPreferences.zoomFactor` already zooms the first navigation,
+ * but Chromium also remembers a per-origin zoom level from earlier sessions
+ * and prefers it at navigation time, so an externally edited or restored
+ * `preferences.json` would otherwise not take effect until the next save.
+ */
 function reassertUiZoomAfterLoad(win: BrowserWindow): void {
   void readPreferencesFile()
     .then((prefs) => {
@@ -4398,6 +4772,7 @@ function reassertUiZoomAfterLoad(win: BrowserWindow): void {
     .catch(() => undefined);
 }
 
+/** {@link reassertUiZoomAfterLoad} for a page hosted in a view. */
 function reassertUiZoomAfterLoadForContents(contents: WebContents): void {
   void readPreferencesFile()
     .then((prefs) => {
@@ -4427,7 +4802,13 @@ function createWindowWithState(preferences: PreferencesData): void {
     height: Math.max(validatedBounds?.height ?? 900, minimum.height),
     minWidth: minimum.width,
     minHeight: minimum.height,
+    // A hidden native Wayland surface may never receive the frame that emits
+    // ready-to-show. Map Linux windows on creation so cold activation can paint.
     show: hostOperatingSystem() === 'linux' && shouldShowUiAutomationWindow(),
+    // The window is opaque with no native material. Its native background is
+    // what shows before first paint and in the strip a live resize grows into
+    // before the next frame, so it starts on the selected theme rather than
+    // Chromium's white canvas; `trackAppWindowBackground` keeps it there.
     backgroundColor: getMainWindowStartupBackgroundColor(
       preferences.theme,
       nativeTheme.shouldUseDarkColors,
@@ -4447,6 +4828,7 @@ function createWindowWithState(preferences: PreferencesData): void {
       contextIsolation: true,
       spellcheck: true,
       ...getUiAutomationWindowWebPreferences(),
+      // Interface scale as a uniform zoom, in effect before the first paint.
       ...uiZoomWebPreferences(preferences.uiScale),
     },
   };
@@ -4470,13 +4852,21 @@ function createWindowWithState(preferences: PreferencesData): void {
   registerIpcSurface(mainWindow.webContents, 'main');
   overlayLayerHost.observeWindow(mainWindow);
   overlayLayerHost.observeOpener(mainWindow.webContents);
+  // A crashed, reloaded or destroyed renderer holds no edits and cannot answer
+  // a pending unsaved-changes prompt, so the guard lets close and quit through.
   const releaseUnsavedCloseGuard = (): void => {
     unsavedCloseGuard.handleRendererGone();
   };
   mainWindow.webContents.on('render-process-gone', releaseUnsavedCloseGuard);
+  // A full navigation (a reload) replaces the renderer and its edits, so a
+  // pending prompt resolves as proceed. `did-navigate-in-page` keeps the
+  // renderer, and with it the edits and the guard, so it is not listened to.
   mainWindow.webContents.on('did-navigate', releaseUnsavedCloseGuard);
   mainWindow.webContents.once('destroyed', releaseUnsavedCloseGuard);
+  // Later interface-scale changes rescale the minimum from its 100% value.
   registerUiZoomMinimumSize(mainWindow, MAIN_WINDOW_MIN_SIZE);
+  // Outside the zoom band where the titlebar row can hold the lights' fixed
+  // centre, the row gives way and the lights move onto it instead.
   registerUiZoomWindowButtons(mainWindow, macWindowButtonPosition);
 
   if (preferences.windowMaximized) {
@@ -4486,30 +4876,63 @@ function createWindowWithState(preferences: PreferencesData): void {
     mainWindow.setFullScreen(true);
   }
 
+  // Window state tracking
   attachMainWindowStateTracking(mainWindow, {
     getCurrentWindow: () => mainWindow,
     debouncedSaveWindowState,
     saveWindowState,
   });
+  // Abandonment anchor for the activation journey (CAN-1967). Focus is the
+  // cheapest reliable "user is here" signal; the mutator is monotonic so a
+  // burst of focus events costs one write at most.
   mainWindow.on('focus', () => {
+    // Skip entirely while the journey is dark (a local-only build). The
+    // write is throttled to once a minute but it is now fsynced, and paying
+    // that on every install for a feature that cannot fire is not worth an
+    // anchor nobody reads.
     if (!isActivationJourneyEnabled()) return;
+    // A changed anchor can make an abandonment campaign schedulable for the
+    // first time, so the journey has to re-derive -- the first focus of a
+    // fresh install lands after the journey's initial evaluation.
     void recordActivity(new Date().toISOString()).then((result) => {
       if (result.changed) requestActivationRecompute();
     });
   });
 
+  // The docked page and floating panel are on screen only while the main
+  // window is (CAN-9868).
   mainWindow.on('minimize', broadcastAppAdvisorWindowState);
   mainWindow.on('restore', broadcastAppAdvisorWindowState);
   mainWindow.on('hide', broadcastAppAdvisorWindowState);
   mainWindow.on('show', broadcastAppAdvisorWindowState);
 
+  // Once: Electron also emits `ready-to-show` on this window for the first
+  // paint of every page in a view attached to it (Browser tabs, the floating
+  // Orchestrator, overlay layers). Showing again then is
+  // `activateIgnoringOtherApps:YES` on macOS, which pulled the app in front
+  // of the one the person was using whenever an agent loaded a page.
   mainWindow.once('ready-to-show', () => {
+    // Linux is already mapped; do not undo a user's hide during startup.
+    // Under UI automation, keep the window hidden so the suite runs truly
+    // headless. Hidden Linux automation uses an offscreen compositor so
+    // animation frames continue without a mapped X11 window.
+    //
+    // CANOPY_E2E_SHOW_WINDOW=1 opts a single run back into a visible window so a
+    // seeded scenario can be looked at and clicked by hand. Only reachable from
+    // an E2E or unpackaged release-like launch, and off unless explicitly set.
     if (hostOperatingSystem() === 'linux' || !shouldShowUiAutomationWindow()) {
       return;
     }
     mainWindow?.show();
   });
 
+  // Close-to-tray must intercept `close`, not `closed`. Electron fires the
+  // window's `closed` before the app's `window-all-closed`, so the quit below
+  // used to run first and made the tray branch in `window-all-closed`
+  // unreachable -- the app quit on Windows regardless of the preference, after
+  // showing a balloon promising it had not. Hiding instead of destroying also
+  // keeps `mainWindow` non-null, which is what `focusMainWindow()`, the
+  // `second-instance` handler, and the tray's open action all assume.
   mainWindow.on('close', (event) => {
     if (appIsQuitting) return;
     let closesToTray = true;
@@ -4523,6 +4946,8 @@ function createWindowWithState(preferences: PreferencesData): void {
     ) {
       closesToTray = false;
     }
+    // Hiding to the tray keeps the renderer and its edits, so only a real
+    // close asks about unsaved changes.
     const closingWindow = mainWindow;
     if (
       unsavedCloseGuard.intercept(
@@ -4543,23 +4968,15 @@ function createWindowWithState(preferences: PreferencesData): void {
       if (
         closingWindow &&
         !closingWindow.isDestroyed() &&
+        !closingWindow.webContents.isDestroyed() &&
         !panelLayoutFlushedClosingWindows.has(closingWindow)
       ) {
         event.preventDefault();
+        // A second close while the flush or its prompt is pending waits for
+        // the same answer instead of slipping past it.
         if (panelLayoutSettlingClosingWindows.has(closingWindow)) return;
         panelLayoutSettlingClosingWindows.add(closingWindow);
-        void settlePanelLayoutsBeforeLeaving(
-          () =>
-            collectPanelLayoutFlushTargets(
-              closingWindow,
-              !closingWindow.isDestroyed() &&
-                appAdvisorView &&
-                closingWindow.contentView.children.includes(appAdvisorView)
-                ? appAdvisorViewContents
-                : null,
-            ),
-          () => confirmLeavingWithUnsavedPanelLayouts([closingWindow], 'close'),
-        )
+        void settlePanelLayoutsBeforeLeaving([closingWindow], 'close')
           .catch((): void => undefined)
           .finally(() => {
             panelLayoutSettlingClosingWindows.delete(closingWindow);
@@ -4579,9 +4996,11 @@ function createWindowWithState(preferences: PreferencesData): void {
   mainWindow.on('closed', () => {
     mainWindow = null;
     mainWindowRendererReady = false;
-    holdHookChatNotices();
+    // This listener runs before the floating host's own closed listener.
     if (appAdvisorHost?.layout === 'floating') appAdvisorHost.dispose();
+    // No renderer is left to place a link (CAN-2632).
     setLinkBrowserTargetAvailable(false);
+    // App Advisor now raises its own chat notifications.
     broadcastAppAdvisorWindowState();
     if (
       !appIsQuitting &&
@@ -4649,6 +5068,8 @@ function createWindowWithState(preferences: PreferencesData): void {
     return decision.response;
   });
 
+  // Harden every panel aux window the allow-path above creates: deny-all
+  // nested window.open, pin navigation to about:blank, validate bounds.
   mainWindow.webContents.on('did-create-window', (childWindow, details) => {
     if (isPanelAuxWindowFrameName(details.frameName)) {
       registerIpcSurface(childWindow.webContents, 'aux');
@@ -4669,6 +5090,7 @@ function createWindowWithState(preferences: PreferencesData): void {
   mainWindow.webContents.on('did-finish-load', (): void => {
     if (mainWindow) reassertUiZoomAfterLoad(mainWindow);
   });
+  // Branch enrollment's fallback when no projects:load follows first paint.
   mainWindow.webContents.once('did-finish-load', (): void => {
     setTimeout((): void => {
       void workspaceStartup.wait().then(
@@ -4681,14 +5103,18 @@ function createWindowWithState(preferences: PreferencesData): void {
   });
 
   mainWindow.webContents.on('will-navigate', (event, url): void => {
+    // Allow dev server reloads in development
     const devServerUrl = process.env['ELECTRON_RENDERER_URL'];
     if (is.dev && devServerUrl) {
       try {
         if (new URL(url).origin === new URL(devServerUrl).origin) {
           return;
         }
-      } catch {}
+      } catch {
+        // Malformed URL — fall through to block
+      }
     }
+    // Block all other navigations — open safe external URLs in the system browser
     event.preventDefault();
     const safeSchemes = new Set(['http:', 'https:', 'mailto:']);
     try {
@@ -4702,10 +5128,14 @@ function createWindowWithState(preferences: PreferencesData): void {
           source: 'app-link',
         }).catch(() => undefined);
       }
-    } catch {}
+    } catch {
+      // Malformed URL — do not open
+    }
   });
 
   mainWindow.webContents.on('will-frame-navigate', (details): void => {
+    // Opaque and srcdoc frames (agent visuals, HTML previews) may only load
+    // their srcdoc; see subframe-navigation-guard.
     if (
       isAllowedMainWindowFrameNavigation(
         details,
@@ -4752,6 +5182,10 @@ function createWindowWithState(preferences: PreferencesData): void {
 
   mainWindow.webContents.on('render-process-gone', (_event, details): void => {
     markMainWindowPageDown();
+    // A crashed renderer leaves any split lock held in the plan-review phase
+    // with an empty renderer mirror and no UI to clear it. Release every idle
+    // split lock (locks with a main-side execute in flight are kept — that run
+    // survives the crash and its approve settle releases them).
     releaseIdleSplitLocksForRendererLifecycle();
 
     getExecutionObservabilityIngest().recordAppDiagnostic(
@@ -4782,6 +5216,7 @@ function createWindowWithState(preferences: PreferencesData): void {
       if (appIsQuitting || !mainWindow || mainWindow.isDestroyed()) {
         return;
       }
+      // The renderer-scheme fail-safe is reloading this window on file://.
       if (rendererOrigin.fallbackInProgress()) return;
       if (mainWindow.webContents.isDestroyed()) {
         return;
@@ -4794,13 +5229,31 @@ function createWindowWithState(preferences: PreferencesData): void {
       getObservabilityService().recordAppDiagnostic(
         buildRendererReloadDiagnostic('started'),
       );
+      // A gone renderer leaves the window blank; reloading mirrors the manual
+      // Cmd+R recovery while preserving the main process and worktree sessions.
       mainWindow.webContents.reload();
     }, 250);
   });
 
   mainWindow.webContents.on('did-navigate', (): void => {
+    // `did-navigate` only fires once a main-frame, cross-document navigation
+    // has actually COMMITTED (manual Cmd+R, recovery reload, or dev-server
+    // HMR full reload) — same-document (in-page) navigations, subframe
+    // navigations, and navigations that get prevented/cancelled never emit
+    // it, so unlike `did-start-navigation` there is no `isMainFrame`/
+    // `isSameDocument` payload to check here; the event itself already
+    // encodes that guard. This is the more precise seam: it is immune to a
+    // navigation that starts but is prevented (e.g. by a will-navigate
+    // handler) from ever releasing a lock a still-live renderer still holds.
+    // The renderer's mirrored split-lock set is reset by a committed reload,
+    // so release every idle split lock here to keep lock state truthful.
+    // Locks with a main-side execute in flight are kept (that run survives
+    // the reload; approve's settle releases them).
     releaseIdleSplitLocksForRendererLifecycle();
+    // The reloaded renderer republishes its link target once it starts. Not
+    // on `did-start-loading`, which sub-frame loads also fire (CAN-2632).
     setLinkBrowserTargetAvailable(false);
+    // Also clears renderer readiness until the new page reports startup.
     markMainWindowPageDown();
   });
 
@@ -4819,12 +5272,23 @@ function createWindowWithState(preferences: PreferencesData): void {
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
     void mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL']);
   } else {
+    // Today's file:// page, or the renderer scheme behind Settings →
+    // Labs → "Open windows faster". Either way the load waits for any
+    // storage copy between the two origins to finish, so a window the tray
+    // or the global shortcut opens during startup loads on the final origin.
     void rendererOrigin.loadWindow({ surface: 'main', window: mainWindow });
   }
 }
 
+/** The renderer output directory both windows load from. */
 const RENDERER_DIR = join(__dirname, '../renderer');
 
+/**
+ * Per-installation record of the renderer origin, kept beside the storage it
+ * describes: Chromium's origin-keyed storage lives in Electron's
+ * `sessionData` (the `userData` directory at ready; E2E's later `userData`
+ * redirect does not move it). App metadata, never a worktree checkout.
+ */
 function rendererOriginRecordFile(): string {
   return join(app.getPath('sessionData'), RENDERER_ORIGIN_RECORD_FILE);
 }
@@ -4841,11 +5305,17 @@ function recordRendererOriginDiagnostic(event: RendererOriginDiagnostic): void {
   recordRendererOriginDiagnosticWithRecorder(getObservabilityService(), event);
 }
 
+/**
+ * The renderer's origin for this launch: today's `file://`, or the
+ * privileged code-cache scheme when Settings → Labs → "Open windows
+ * faster" is on. See `renderer-origin/renderer-origin-controller.ts`.
+ */
 const rendererOrigin = createRendererOriginController({
   rendererDir: RENDERER_DIR,
   store: rendererOriginRecordStore,
   createBridge: () => createElectronOriginStorageBridge(RENDERER_DIR),
   registerSchemeHandler: registerElectronRendererSchemeHandler,
+  // Each window's existing file:// load, unchanged.
   loadFile: async (target) => {
     if (target.surface === 'main') {
       await target.window.loadFile(
@@ -4882,6 +5352,14 @@ function incrementGuestSessionCountOnLaunch(): Promise<void> {
   });
 }
 
+// --- Share deep links (CAN-2361) -----------------------------------------
+// Wired before `whenReady`: macOS can emit `open-url` before ready resolves,
+// and the Windows/Linux cold-start URL arrives in this process's argv. The
+// scheme is the brand's internalName (same token as the mobile OAuth
+// callback scheme); parsing/validation live in
+// `@canopy/protocol/share-deep-link` and buffering in
+// `./deep-link/deep-link-service`.
+
 const DEEP_LINK_SCHEMES: readonly string[] = resolveDeepLinkSchemes(
   BRAND.internalName,
   getCanopyReleaseFlavor(),
@@ -4897,6 +5375,17 @@ function focusMainWindowForDeepLink(): void {
   }
 }
 
+/**
+ * Recreate the main window from saved preferences when none exists (macOS
+ * keeps the app alive windowless), and bring it to the front on the OS focus
+ * shortcut (CAN-1963). The single-flight creation and the focus-after-create
+ * rules live in `lifecycle/main-window-recreation.ts` (see its tests for the
+ * duplicate-window race); this only binds them to process-level window
+ * state. `steal` is deliberate for the shortcut — the user just pressed a
+ * chord that means "switch to this app now". The E2E build keeps its window
+ * hidden, so it records the trigger without showing anything unless the run
+ * opted into a visible window.
+ */
 const mainWindowRecreation = createMainWindowRecreation<PreferencesData>({
   getMainWindow: (): BrowserWindow | null => mainWindow,
   readPreferences: readPreferencesFile,
@@ -4916,6 +5405,11 @@ const ensureMainWindowFromPreferences = mainWindowRecreation.ensureMainWindow;
 const handleGlobalFocusShortcutTrigger =
   mainWindowRecreation.handleFocusShortcutTrigger;
 
+/**
+ * The Orchestrator window's Workflows panel opens a new workflow draft for
+ * its Bot in the main window, where the editor lives (CAN-7371). Queue before
+ * yielding so newer navigation wins during window transitions.
+ */
 async function openAppAdvisorWorkflowDraft(
   sender: WebContents,
   botId: string,
@@ -4927,11 +5421,18 @@ async function openAppAdvisorWorkflowDraft(
   if (!mainWindow || mainWindow.isDestroyed()) {
     await ensureMainWindowFromPreferences();
   }
+  // A floating view sits above the main renderer.
   if (appAdvisorHost?.placement === 'floating') {
     await closeAppAdvisorWindow({ minimize: true });
   }
 }
 
+/**
+ * A Bot proposal card's Set up opens the New Bot setup in the main window,
+ * where it lives (CAN-10626). The card shows in a Bot's view or, docked, over
+ * the main window; the request comes checked from the IPC handler. Queued
+ * before yielding, as a workflow draft is, so newer navigation wins.
+ */
 async function openNewBotSetup(
   sender: WebContents,
   request: NewBotSetupRequest,
@@ -4949,11 +5450,16 @@ async function openNewBotSetup(
   if (!mainWindow || mainWindow.isDestroyed()) {
     await ensureMainWindowFromPreferences();
   }
+  // A floating view sits above the main renderer.
   if (appAdvisorHost?.placement === 'floating') {
     await closeAppAdvisorWindow({ minimize: true });
   }
 }
 
+/**
+ * A paired computer's window switching back to this computer. No `steal`: the
+ * user is already in this app.
+ */
 function showMainWindowFromRemoteWindow(): void {
   mainWindowRecreation.showMainWindow((): void => {
     focusMainWindow();
@@ -4971,6 +5477,10 @@ const { appActivationWindows, bringAppWindowForward } =
   });
 
 function registerDeepLinkProtocolClient(): void {
+  // E2E launches must not mutate the developer machine's OS handler
+  // registrations, and dev on macOS must not point LaunchServices at the
+  // generic Electron binary (which would steal the scheme from an installed
+  // packaged build).
   if (__CANOPY_E2E__) return;
   if (process.platform === 'darwin' && !app.isPackaged) return;
   if (process.defaultApp) {
@@ -4989,7 +5499,18 @@ function registerDeepLinkProtocolClient(): void {
   }
 }
 
+// Single-instance lock: Windows/Linux deliver deep links to a *second*
+// process's argv, which must forward to the running instance instead of
+// booting a parallel app. Skipped for E2E builds — the lock keys on the
+// userData dir, which E2E only redirects per-run *after* ready (see the
+// `__CANOPY_E2E__` block inside whenReady), so parallel harness instances
+// would collide on the default OS profile here.
+
 if (!hasSingleInstanceLock) {
+  // Losing the lock means another instance owns this profile: quit without
+  // running any further module-scope setup (protocol registration, argv
+  // handling, whenReady work) — `quit()` is asynchronous, so everything
+  // below stays gated on `hasSingleInstanceLock`.
   app.quit();
 } else {
   app.on('second-instance', (_event, argv): void => {
@@ -5010,6 +5531,8 @@ if (!hasSingleInstanceLock) {
 
   registerDeepLinkProtocolClient();
   handleProtocolArgv(process.argv, DEEP_LINK_SCHEMES);
+  // Must precede ready. Registers privileges only; the scheme serves
+  // nothing until a launch that uses it registers the handler.
   registerRendererSchemePrivileges();
 
   setOrgProjectDeepLinkSender((event): boolean =>
@@ -5063,19 +5586,15 @@ if (!hasSingleInstanceLock) {
         }),
       sendRemoteControlOpen: (webContents) =>
         sendToWebContents(webContents, IPC_CHANNELS.deepLinkRemoteControlOpen),
-      sendLiveCollaborationOpen: (webContents, shareId) => {
-        sendToWebContents(webContents, IPC_CHANNELS.liveShareEvent, {
-          type: 'openShare',
-          shareId,
-        } satisfies LiveShareViewerEvent);
-        void getLiveShare()?.viewer.refreshSoon();
-      },
       sendShareOpen: (webContents, payload) =>
         sendToWebContents(webContents, IPC_CHANNELS.deepLinkShareOpen, payload),
       reportShareHandoffEvent,
     }),
   );
 
+  // Returning from browser checkout (CAN-4028). The link is a refresh hint:
+  // the renderer re-reads access from the server and decides everything from
+  // that answer. Nothing here grants access or names a model to select.
   setBillingReturnSender((link): boolean =>
     deliverBillingReturnDeepLink(link, {
       getMainWindow: () => mainWindow,
@@ -5101,6 +5620,9 @@ if (!hasSingleInstanceLock) {
   );
 }
 
+// -------------------------------------------------------------------------
+
+// Before ready: agent visuals run in their own process, not the app's.
 if (hasSingleInstanceLock) {
   pinIsolateSandboxedIframes(app.commandLine);
   configureLinuxSecureStorage(app.commandLine, {
@@ -5110,13 +5632,34 @@ if (hasSingleInstanceLock) {
       ? process.env.CANOPY_LINUX_PASSWORD_STORE
       : undefined,
   });
+  // E2E test isolation: redirect Electron's `userData` root at the per-run
+  // `CANOPY_DATA_DIR`. `app.getPath('userData')`-based state — notably
+  // `portal-state.json`, which persists the portal `viewMode` — otherwise
+  // lives in the shared `~/Library/Application Support/<name>` directory and
+  // leaks across test runs (a spec that switches to chats mode poisons
+  // `viewMode: 'standalone-chats'` for every later portal spec, hiding the
+  // workspace rail). Gated on the E2E build so production/dev keep the default
+  // OS userData location; the harness always launches with a fresh
+  // `CANOPY_DATA_DIR`, so each test starts from clean state.
+  // It must run before ready: the network service starts with the userData
+  // seen then, and on macOS its sandbox cannot write a root assigned later
+  // (only the system temp directory), so cookies never reached disk.
   if (__CANOPY_E2E__) {
+    // `CANOPY_E2E_USER_DATA_DIR` is the fallback for specs that must blank
+    // `CANOPY_DATA_DIR` to exercise real brand-candidate data-dir resolution
+    // (CAN-2271): without it those launches would share the default OS
+    // profile directory with concurrently running E2E instances.
     const e2eUserDataDir =
       process.env.CANOPY_DATA_DIR || process.env.CANOPY_E2E_USER_DATA_DIR;
     if (e2eUserDataDir && existsSync(e2eUserDataDir)) {
       app.setPath('userData', e2eUserDataDir);
     }
   }
+  // After the final `userData` (which `crashDumps` derives from) and before
+  // any renderer or utility process. Dumps stay local; feedback bundles can
+  // include them. The system crash handler stays on (the retired Datadog SDK
+  // turned it off) so macOS DiagnosticReports keeps its `.ips` files.
+  // Add the version marker only after this launch has read an allow policy.
   crashReporter.start({
     submitURL: '',
     uploadToServer: false,
@@ -5137,6 +5680,7 @@ async function terminalScopeExists(
     target.worktreeId,
   );
   if (exists !== false) return exists;
+  // These scopes have no canonical worktree row. Their host projection must exist.
   const { isCoworkWorkspace } = await import('./lib/workspace-registry');
   if (
     !isBotProjectId(target.projectId) &&
@@ -5153,11 +5697,14 @@ async function terminalScopeExists(
 
 void app.whenReady().then(async (): Promise<void> => {
   if (!hasSingleInstanceLock) return;
+  // Before any window loads, so its frames know the scheme (CAN-10565).
   registerLiveShareMediaSchemeHandler();
-  installChildViewFocusRestore(app);
   try {
     await installDesktopAgentSessionRuntime();
   } catch (error) {
+    // Without the agent runtimes no session can run; fail visibly instead of
+    // leaving startup stalled with no window. The refusal also writes the
+    // message to stderr for diagnostics.
     exitForW5HostRefusal(
       `Agent runtimes failed to load: ${
         error instanceof Error ? error.message : String(error)
@@ -5166,7 +5713,7 @@ void app.whenReady().then(async (): Promise<void> => {
     return;
   }
   startHeapGuard();
-  startMemoryLog();
+  // Before any memory work starts, so no Bot memory commit runs by path.
   installBotMemoryFolderCommit();
   try {
     await prepareCanopySecureStorage();
@@ -5178,9 +5725,13 @@ void app.whenReady().then(async (): Promise<void> => {
     );
     return;
   }
+  // Local-only egress guard: read the gateway and GitHub caches now that the
+  // secure folder is in place. A no-op in a normal build.
   void primeLocalOnlyEgressHostCaches();
   recordDesktopInstanceEvent({ event: 'app-ready' });
+  // Before W5 recovery and every service that builds worktree paths.
   installDesktopWorktreeRowSource();
+  // Windows hear about account changes made here, too (CAN-8160).
   broadcastCanopyCloudAccountChanges();
   let recoveryRefusal: { kind: 'refused'; message: string } | undefined;
   try {
@@ -5197,6 +5748,7 @@ void app.whenReady().then(async (): Promise<void> => {
           : 'Deletion recovery evidence is unavailable.',
     };
   }
+  // Permanent desktop/delete and root presence precede ordinary daemon-backed W5 I/O.
   const w5Host =
     recoveryRefusal ??
     (await admitDesktopW5Host(getCanopyDataDir()).catch(
@@ -5212,6 +5764,9 @@ void app.whenReady().then(async (): Promise<void> => {
     exitForW5HostRefusal(w5Host.message);
     return;
   }
+  // TRANSITIONAL (CAN-5543): a flip build hands W5 to the daemon on every
+  // launch; W5 calls wait for it, the rest of startup does not. A no-op with
+  // legacy rows. Remove at W15.
   const w5Handoff = startW5FlipHandoff({ admission: w5Host });
   installExecutionAccountingHost({
     wakeLock: getWakeLockService(),
@@ -5223,6 +5778,8 @@ void app.whenReady().then(async (): Promise<void> => {
     },
   });
   if (__CANOPY_E2E__) {
+    // CAN-5532: validate either explicit arm, including on flip builds.
+    // An unset selection loads no module.
     const w5StoreArmName = process.env.CANOPY_PERFORMANCE_W5_STORE;
     if (w5StoreArmName) {
       const { startW5StoreArm } =
@@ -5237,6 +5794,7 @@ void app.whenReady().then(async (): Promise<void> => {
   }
   initializeSidebarItemGroups();
   if (__CANOPY_E2E__) {
+    // The performance harness's J1 journey reads when main became ready.
     const { markE2eStartup } = await import('./lib/e2e-startup-marks');
     markE2eStartup('mainReady');
   }
@@ -5245,17 +5803,27 @@ void app.whenReady().then(async (): Promise<void> => {
   await discardStaleSessionImportArtifacts().catch(() => undefined);
   if (__CANOPY_E2E__) {
     await installE2eChatEventIngestor();
+    // The performance harness reads and resets the work counters here.
     installWorkCountersQuery();
   }
+  // Read the renderer origin record now, off the critical path, so the
+  // origin decision before the first window costs nothing extra.
   if (!(is.dev && process.env['ELECTRON_RENDERER_URL'])) {
     rendererOrigin.startRecordProbe();
   }
+  // Custom menu without a plain CmdOrCtrl+R reload accelerator so Ctrl+R
+  // reaches the integrated terminal (CAN-338).
   installApplicationMenu();
 
   if (movePackagedMacAppToApplicationsIfNeeded()) {
     return;
   }
 
+  // Classify a profile as fresh or existing before any startup service can
+  // create preferences.json as a side effect (notably Ollama detection).
+  // Capture before any migration writes the fully normalized preference
+  // object; apply preference-writing migrations only after model registries
+  // are ready to validate legacy selections accurately.
   let preferenceMigrationSnapshots:
     | Awaited<ReturnType<typeof capturePreferenceMigrationSnapshots>>
     | undefined;
@@ -5269,9 +5837,12 @@ void app.whenReady().then(async (): Promise<void> => {
     preferenceMigrationSnapshots?.chatSummaryModelSelection;
   const localMemoryModelSnapshot =
     preferenceMigrationSnapshots?.localMemoryModel;
+  // Before any gated flow starts: an unreadable stored account fails closed.
   await initializeStartupUsageDataPolicy();
   observeNativeCrashPolicy();
   startDesktopInstrumentation();
+  // Waits for the policy to settle on the selected context, then sends at
+  // most one anonymous ping per UTC day while Usage analytics is off.
   usageAnalyticsOptOutPing ??= startProductionUsageAnalyticsOptOutPing(
     () => appIsQuitting,
   );
@@ -5279,10 +5850,15 @@ void app.whenReady().then(async (): Promise<void> => {
   setCodexGatewayProxyDiagnosticSink((record) => {
     getObservabilityService().recordSessionDiagnostic(record);
   });
+  // Lets a push tap open the chat on this computer (CAN-7218). Never loads
+  // the relay key; null until remote control has started.
   setTelemetryRelayDeviceIdSource(
     (): string | null =>
       getRemoteControlRuntime()?.service.loadedDeviceId() ?? null,
   );
+  // A turn that armed a watcher or wakeup for its own chat, still waiting to
+  // fire or deliver, is not the end of its work, so its completion sends no
+  // push. One that already fired into the same turn leaves nothing to wait on.
   setTelemetryTurnWakeSource(async (turn): Promise<boolean> => {
     const from = Date.parse(turn.startedAt);
     const to =
@@ -5302,12 +5878,32 @@ void app.whenReady().then(async (): Promise<void> => {
     // eslint-disable-next-line no-console
     console.error('Failed to initialize telemetry sync service:', error);
   });
+  // Counts chat-turn starts as basic usage (CAN-3561). Gated by the member's
+  // Active use count choice and the selected organization's usage-data
+  // policy, not by activity sharing: it is analytics and sends no content.
   initializeProductActivityReporter();
+  // Keep already-shared chats' runs current: re-share (idempotent) as new
+  // conversation turns finish, so shared sessions stay live without a manual
+  // re-share. Subscribes to observability turn completions — independent of the
+  // telemetry-sharing opt-in, since sharing carries its own consent.
   getSharedRunAutoUpdater().start();
+  // Learn about comments teammates leave on already-shared runs (CAN-397):
+  // core-daemon polls them (CAN-10301 A2); main relays its updates to the
+  // windows and asks for an early poll on window focus.
   getSharedRunCommentRelay().start();
+  // Resolve the user's login-shell PATH in the background now so the first
+  // terminal/agent spawn never blocks on (or falls back around) the
+  // multi-second interactive shell init. Lookups launch through the
+  // execution host port, like the pipeline and code-graph hosts.
   setLoginShellProbe(createPortLoginShellProbe(getExecutionHostPort()));
   const loginShellPathPrewarm = prewarmLoginShellPath();
+  // Log any promised bundle member that is not staged, once the PATH used for
+  // the macOS development fallback is known.
   scheduleMissingBundledBinaryReport(loginShellPathPrewarm);
+  // Reap Codex app-server orphans left by a previous run of this instance.
+  // A leftover app-server holds the shared Codex state DB and wedges every
+  // app-server this run spawns (chat sessions and marketplace calls alike).
+  // PIDs are verified to still be Codex app-servers before being killed.
   recordDesktopInstanceEvent({
     event: 'provider-cleanup-started',
     provider: 'codex',
@@ -5319,6 +5915,8 @@ void app.whenReady().then(async (): Promise<void> => {
       console.warn('Failed to reap stale Codex app-server processes:', error);
     },
   );
+  // Reap Claude CLIs a crashed run left behind (they run detached). Each PID
+  // must still match its recorded start time and executable before a kill.
   recordDesktopInstanceEvent({
     event: 'provider-cleanup-started',
     provider: 'claude',
@@ -5339,6 +5937,8 @@ void app.whenReady().then(async (): Promise<void> => {
     });
   });
   stopArchivedContainerRetention ??= startArchivedContainerRetentionScheduler();
+  // The Slack interest profile (CAN-9803): shared only while Slack listening
+  // is on; the first sync waits a minute. Loaded off the startup path.
   void import('./slack-interest/desktop-sync')
     .then(({ startSlackInterestProfileSync }) => {
       stopSlackInterestProfileSync ??= startSlackInterestProfileSync();
@@ -5350,11 +5950,24 @@ void app.whenReady().then(async (): Promise<void> => {
       });
     });
   setAutoArchiveResultListener(publishAutoArchiveNotification);
+  // Repeat-task skill suggestions (CAN-385): recording taps, idle scans and
+  // the live kill switch. Nothing scans at startup.
   void initializeSuggestionsGate();
   startSkillSuggestions();
+  // Warm the AI Credits routing-mode cache so the first session spawn reflects
+  // the persisted always-on/on-quota mode without a blocking disk read.
   prewarmAiCreditsRoutingMode();
   prewarmAiCreditsAvailability();
+  // Warm the Claude native-auth cache (Codex stays lazy — see the function's
+  // doc comment). Since a confirmed missing native login decides between AI
+  // Credits routing (any mode except `off`) and a `no_billing_source` refusal
+  // (`off`, CAN-7062), every Claude spawn awaits an auth probe;
+  // prewarming keeps a cold probe off the first message.
   prewarmProviderNativeAuthStatus();
+  // Codex prewarm is opt-in on POSITIVE evidence only. `!== 'claude-native'`
+  // also matched `undefined` — every first-ever launch — so a brand-new
+  // install, and every credits-only/Ollama user, spawned a Codex app-server at
+  // startup for a probe they may never need.
   void readPreferencesFile()
     .then((preferences) => {
       if (shouldPrewarmCodexNativeAuthAtStartup(preferences)) {
@@ -5363,12 +5976,16 @@ void app.whenReady().then(async (): Promise<void> => {
     })
     .catch(() => undefined);
 
+  // Set the dev Dock icon on macOS. Packaged builds keep the bundle icon:
+  // a static setIcon would replace the system-rendered Icon Composer icon
+  // (light, dark, and tinted) for the life of the process.
   if (process.platform === 'darwin' && app.dock) {
     if (is.dev) {
       const iconPath = getIconPath();
       try {
         app.dock.setIcon(iconPath);
       } catch (error) {
+        // Icon loading is non-critical; the .app bundle icon is used by default
         // eslint-disable-next-line no-console
         console.warn('Failed to set dock icon, falling back to bundle icon.', {
           iconPath,
@@ -5379,17 +5996,30 @@ void app.whenReady().then(async (): Promise<void> => {
   }
 
   app.on('browser-window-created', (_, window) => {
+    // Replaces optimizer.watchWindowShortcuts, whose packaged-build handler
+    // preventDefault()ed Ctrl/Cmd+R before xterm could see it (CAN-338).
     attachWindowInputGuards(window);
+    // Cut/Copy/Paste/Select All on right-click in text fields (CAN-3378).
     attachEditableContextMenu(window);
+    // Copy link / Open in browser / Open in external browser (CAN-2632).
     attachLinkContextMenu(window, linkContextMenuDeps(window.webContents));
   });
 
+  // Core-daemon runs the one feature flag evaluator (CAN-9905): a failed or
+  // timed-out LaunchDarkly start leaves every flag on its
+  // enabled-but-unavailable fallback, and the daemon retries with backoff and
+  // logs the outage. Focus and power resume ask it to retry early (CAN-3511).
+  // Main mirrors its state; consumers below react through snapshot
+  // broadcasts.
   await loadCanopyCloudAccount().catch((error: unknown): void => {
+    // Account storage is optional for startup; Labs uses the cached account
+    // until the existing account recovery path publishes a newer snapshot.
     logMainProcessWarn(
       '[labs-experiments] Startup account read failed.',
       error,
     );
   });
+  // Seed the durable account/local state before Early access consumers start.
   getLabsExperimentsService();
   installChatLearningFlagSource({
     isEnabled: () =>
@@ -5399,10 +6029,7 @@ void app.whenReady().then(async (): Promise<void> => {
     subscribe: (listener) =>
       getFeatureFlagService().onSnapshotChanged(listener),
   });
-  const startupWindowWait = createStartupWindowWait();
-  cancelStartupWindowWait = startupWindowWait.cancel;
-  if (!(await startupWindowWait.hold(initializeFeatureFlagService())))
-    getFeatureFlagService().assumeUnavailable();
+  await initializeFeatureFlagService();
   installClaudeModAdmissionHost();
   void initializeLabsExperimentsService();
   installPostHogOperationCaptureGate(getFeatureFlagService());
@@ -5410,6 +6037,8 @@ void app.whenReady().then(async (): Promise<void> => {
     () => getFeatureFlagService().refreshContext(),
     getLastBuiltFeatureFlagIdentity,
   );
+  // Subscribed once the capture flag is known: the auth feed replays a
+  // sign-in the startup prewarm already confirmed (CAN-4015).
   disposeProviderAccountConnectTelemetry ??=
     startProviderAccountConnectTelemetry({
       subscribeProviderAuth: subscribeConfirmedProviderAuth,
@@ -5419,30 +6048,27 @@ void app.whenReady().then(async (): Promise<void> => {
     getFeatureFlagService(),
     { app, powerMonitor },
   );
-  const retryBackgroundService = (): void =>
-    getElectronDaemonHealth().retryNow();
-  powerMonitor.on('resume', retryBackgroundService);
-  powerMonitor.on('unlock-screen', retryBackgroundService);
-  void initializeObservabilityService()
-    .then((service): void => {
-      stopDaemonChatTurnAudits = followDaemonChatTurnAudits(
-        () => service,
-        async (scopeId) => (await workflowScopePinnedOwner(scopeId)) !== null,
-      );
-    })
-    .catch((error: unknown): void => {
-      // eslint-disable-next-line no-console
-      console.error('Failed to initialize observability service:', error);
-      reportStartupStepFailure('service.observability', error);
-    });
+  // Provider usage can read native credentials. Resolve rollout flags first,
+  // then keep those optional reads off the first-window critical path.
+  void initializeObservabilityService().catch((error: unknown): void => {
+    // eslint-disable-next-line no-console
+    console.error('Failed to initialize observability service:', error);
+    reportStartupStepFailure('service.observability', error);
+  });
   scheduleCostIndexStartup();
+  // The Personal/organization context must be restored before the first
+  // renderer read; it only touches the account store and one small JSON file.
+  // Usage-data prohibitions apply by the selected context from here on.
   attachUsageDataPolicyToWorkspaceContext(getWorkspaceContextService());
-  await startupWindowWait.hold(getWorkspaceContextService().initialize());
+  await getWorkspaceContextService().initialize();
+  // Context resolution may leave the effective booleans unchanged.
   nativeCrashAnnotation.refresh();
   const initialFeatureFlags = getFeatureFlagService().getSnapshot().values;
   loadModelsFromPackageJson(initialFeatureFlags);
   try {
     let initialCatalogHydrated = false;
+    // CAN-9909: core-daemon owns the catalog refresh and its cache; main
+    // reads the cache once, then applies what the daemon publishes.
     const service = createAiGatewayModelCatalogFollower({
       route: gatewayCatalogDaemonRoute,
       serverOrigin: getCanopyCloudBaseUrl(),
@@ -5450,10 +6076,14 @@ void app.whenReady().then(async (): Promise<void> => {
       onCatalog: async (catalog): Promise<void> => {
         updateAiGatewayModelCatalog(catalog);
         refreshModelHarnessAssignments();
-        if (initialCatalogHydrated)
-          await refreshAgentModelsAndPublish(broadcastModelRegistryUpdated);
+        if (initialCatalogHydrated) {
+          await refreshAgentModelsFromStore();
+          broadcastModelRegistryUpdated();
+        }
       },
       onStatus: (status): void => {
+        // Before hydration completes the first registry read carries the
+        // status; afterwards the renderer learns of changes by broadcast.
         if (setAiGatewayCatalogStatus(status) && initialCatalogHydrated) {
           broadcastModelRegistryUpdated();
         }
@@ -5462,28 +6092,40 @@ void app.whenReady().then(async (): Promise<void> => {
     aiGatewayModelCatalogService = service;
     setAiGatewayCatalogStatus(service.getStatus());
     setAiGatewayCatalogRetryHandler(() => service.retry());
+    // Await one small asynchronous disk read before persisted model
+    // preferences are validated. Following the daemon begins only after it.
     await service.hydrate();
     initialCatalogHydrated = true;
     service.start();
   } catch (error) {
+    // Native package-owned models remain available when cloud configuration or
+    // cached catalog hydration is unavailable.
     // eslint-disable-next-line no-console
     console.warn('Failed to initialize the AI Gateway model catalog.', error);
     aiGatewayModelCatalogService?.dispose();
     aiGatewayModelCatalogService = null;
+    // No service means no fetch is ever attempted (for example, a build with
+    // no cloud origin). Report no status rather than a failure.
     setAiGatewayCatalogStatus(undefined);
     setAiGatewayCatalogRetryHandler(undefined);
   }
   if (isOllamaSupportedOnPlatform()) {
-    await startupWindowWait.hold(
-      loginShellPathPrewarm.then(() => getOllamaService().initialize()),
-    );
+    // Ollama performs a single installation-detection pass during
+    // initialization. Wait for the already-started prewarm at this boundary
+    // so Finder-launched macOS apps see login-shell-only installations.
+    await loginShellPathPrewarm;
+    await getOllamaService().initialize();
   }
-  await startupWindowWait.hold(initializeModelHarnessRegistry());
+  await initializeModelHarnessRegistry();
   setModelHarnessAssignmentController(modelHarnessAssignmentController);
-  await startupWindowWait.hold(
-    refreshAgentModelsAtStartup(broadcastModelRegistryUpdated),
-  );
+  // A daemon outage must not keep the main window from opening (CAN-9909).
+  await refreshAgentModelsAtStartup(broadcastModelRegistryUpdated);
   const preferences = await readPreferencesFile();
+  // Decide this launch's renderer origin now, moving origin-keyed storage
+  // first when the experiment changed since the last launch (off and never
+  // used: no work). Every app window waits for this decision, including one
+  // the tray or the global shortcut opens, so it starts before the startup
+  // steps below and cannot be stranded by one of them.
   const rendererOriginDecided: Promise<unknown> =
     is.dev && process.env['ELECTRON_RENDERER_URL']
       ? Promise.resolve()
@@ -5496,12 +6138,16 @@ void app.whenReady().then(async (): Promise<void> => {
     preferences.oneWindowEnabled,
     arePreferencesUnconfirmed(),
   );
+  // Under a daemon-owned row the host authority drives the switch and the
+  // suggestions gate, not only commits (CAN-8593).
   subscribeHostAuthority(applyHostAuthorityGates);
   applyHostAuthorityGates();
   setCodeGraphPreferences(preferences.codeGraph);
   const admittedChatState = getAdmittedChatStateService();
   if (admittedChatState) {
+    // Canonical turn state decides the audit entries of turns no dispatcher started.
     installTurnStateAudit(getObservabilityService(), admittedChatState);
+    // Committed turn state and its timer rows must agree (turn-state phase 43c).
     installTurnStateInvariantGuard(
       (diagnostic) =>
         getObservabilityService().recordSessionDiagnostic(diagnostic),
@@ -5511,18 +6157,25 @@ void app.whenReady().then(async (): Promise<void> => {
   getFeatureFlagService().onSnapshotChanged((snapshot) => {
     refreshModelsForFeatureFlags(snapshot.values);
     refreshModelHarnessAssignments();
-    void refreshAgentModelsAndPublish(broadcastModelRegistryUpdated);
+    void refreshAgentModelsFromStore().then(() =>
+      broadcastModelRegistryUpdated(),
+    );
 
     setLedgerSyncEnabled(
       snapshot.values[CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key] === true,
     );
   });
+  // Before the IPC handlers, which read the service through its throwing
+  // getter as soon as a renderer asks for the status.
   initializeGlobalFocusShortcutService({
     onTrigger: handleGlobalFocusShortcutTrigger,
     onStatusChanged: (status): void => {
       sendToAllWindows(IPC_CHANNELS.globalFocusShortcutStatusChanged, status);
     },
   });
+  // Launch at sign-in (CAN-3449) only reads or writes the OS on request, so
+  // constructing it here adds no startup work. Unpackaged builds report it
+  // unsupported rather than registering the bare Electron binary.
   initializeLaunchAtLoginService({
     electronRegistrar: app,
     platform: process.platform,
@@ -5573,32 +6226,38 @@ void app.whenReady().then(async (): Promise<void> => {
     daemonFilesRoute: getDesktopDaemonFilesRoute,
     daemonEntryRoute: getDesktopDaemonEntryRoute,
     daemonFilesRouteTarget: isDesktopDaemonFilesRouteTarget,
+    // CAN-7646 enables CAN-7155 Seam A cached reads on flip builds outside Windows.
     workspaceServices: createDesktopW5CachedWorkspaceServices(),
-    chatAttachmentPreviewRoute: {
-      tellAccount: async (): Promise<unknown> => {
-        const { getWorkspaceContextInDaemon } =
-          await import('./canopy-runtime/daemon-workspace-items-route');
-        return getWorkspaceContextService().withSelectionLock(() =>
-          getWorkspaceContextInDaemon(() =>
-            Promise.reject(
-              new Error('The selected account is only told to core-daemon.'),
-            ),
-          ),
-        );
-      },
-    },
   });
   setDesktopCanopyRuntime(desktopCanopyRuntime);
+  // CAN-9905 LG-3a: answer the daemon's Ledger host requests and relay its
+  // changes; the streams reattach on their own until quit.
   startLedgerHostResponder();
+  // CAN-8885: main's unwired hook pauses go to the daemon where selected.
+  registerDesktopDaemonHookPauseRoute();
+  // CAN-3820: main's unwired branch renames go to the daemon where selected.
   registerDesktopDaemonBranchRenameRoute();
+  // CAN-4413: the local window's own hook saves go to the daemon where selected.
+  registerDesktopDaemonHookSettingsRoute();
+  // CAN-9238: the transient-retry readers list operations on the daemon where
+  // it holds the operation ledger.
   registerDesktopDaemonOperationListRoute();
+  // CAN-9827: a window's pull request create and base update go to the
+  // daemon where selected; merge stays in process.
   registerDesktopDaemonPullRequestWriteRoute();
+  // CAN-8244 phase 01f2: a workflow assistant scope's chat data leaves main
+  // only toward its pinned owner, decided on every outbound message.
   setWorkflowScopeSelectedOwnerReader(
     () => getWorkspaceContextService().getState().context,
+    // The renderer receives this same revision even in the Personal projection.
     () => getWorkspaceContextService().getState().revision,
     (run) => getWorkspaceContextService().withSelectionLock(run),
   );
   setOutboundMessageGate(isWorkflowScopedMessageBlocked);
+  // Phase 01f3b: a question a Pipeline Editor turn asks is its owner's.
+  setChatRunningTurnReader((chat) =>
+    getProviderTurnUserMessageId(chat.projectId, chat.worktreeId, chat.chatId),
+  );
   void import('./lib/script-run-startup-reap').then(
     ({ startDesktopScriptRunStartupReap }) =>
       startDesktopScriptRunStartupReap(),
@@ -5637,6 +6296,7 @@ void app.whenReady().then(async (): Promise<void> => {
     getChatQueueService: getStartupChatQueue,
     isMainChatQueueAdmitted: isStartupChatQueueAdmitted,
   } = await import('./services/chat-queue-service');
+  // Once core-daemon owns chats, main builds no queue (CAN-9199 CQ-1).
   const startupChatQueueAdmitted = isStartupChatQueueAdmitted();
   if (startupChatQueueAdmitted) getStartupChatQueue().holdDrainsForStartup();
   const activeDesktopCanopyRuntime = desktopCanopyRuntime;
@@ -5647,19 +6307,27 @@ void app.whenReady().then(async (): Promise<void> => {
       await import('./e2e-fixtures/lifetime-limit-fixture');
     await seedDelegationLifetimeLimitFixture();
   }
-  const startWorkflowRetries = (): void =>
-    startPipelineTransientRetries(activeDesktopCanopyRuntime, getMainWindow);
-  if (!startupWindowWait.overran()) startWorkflowRetries();
+  if (__CANOPY_E2E__ && process.env.CANOPY_E2E_SEED_STREAM_FIXTURE) {
+    // The fixture seeds main's own chat store, so a flipped build skips it.
+    const seedChatState = getAdmittedChatStateService();
+    if (seedChatState) {
+      const { seedDelegationStreamFixture } =
+        await import('./e2e-fixtures/delegation-stream-fixture');
+      await seedDelegationStreamFixture(seedChatState);
+    }
+  }
+  startPipelineTransientRetries(activeDesktopCanopyRuntime, getMainWindow);
   closeCanopyCloudSessionStatusPush = subscribeCanopyCloudSessionStatus(
     (): void => {
       sendToAllWindows(IPC_CHANNELS.settingsCanopyCloudSessionStatusChanged);
     },
   );
+  // In-process terminal record writes earlier runs left queued drain once the
+  // daemon's record authority is reachable, and on every reconnect (CAN-7051).
   terminalPersistenceStore.start(terminalScopeExists);
   getElectronDaemonHealth().onStatusChanged((status) => {
     if (status.state === 'ok') void terminalPersistenceStore.drainAll(true);
   });
-  installCopilotVaultConnection();
   closeChatStatePush = registerAllIpcHandlers(
     {
       getMainWindow,
@@ -5694,17 +6362,25 @@ void app.whenReady().then(async (): Promise<void> => {
         getAdmittedChatStateService()?.setScopePinProvider(provider) ??
         ((): void => undefined),
       isMainWindowRendererReady: (): boolean => mainWindowRendererReady,
+      // Browser views < overlay layers < floating App Advisor.
       onBrowserViewAttached: (window: BrowserWindow): void => {
         overlayLayerHost.raise(window);
         appAdvisorHost?.raise(window);
       },
       resolveBrowserViewPlacement: appAdvisorBrowserViewPlacement,
       unsavedCloseGuard,
+      // Deep-link unlock is intentionally outside unlockStartupWork's
+      // idempotence guard: every fresh renderer process sends this IPC once,
+      // so a link buffered while the app sat windowless is retried when a new
+      // window's renderer comes up.
       notifyStartupUnlocked: (): void => {
         startResumeQueue();
         mainWindowRendererReady = true;
         mainWindowPageDown = false;
+        // The main window mirrors App Advisor's notifications again.
         broadcastAppAdvisorWindowState();
+        // A fresh main window page gets the Bot page's last report, since it
+        // reports only on a change (CAN-9868).
         sendToWindowDetailed(
           getMainWindow(),
           IPC_CHANNELS.appAdvisorWindowUiStateChanged,
@@ -5714,6 +6390,7 @@ void app.whenReady().then(async (): Promise<void> => {
         unlockStartupWork();
         notifyBotDeliveriesStartupUnlocked();
         void getAppAdvisorWatcherService().reconcileAtStartup();
+        // BOTS-56: a Bot left archiving by a quit or crash is active again.
         void import('./bots/archive-host')
           .then(({ getBotArchiveService }) =>
             getBotArchiveService().recoverInterrupted(),
@@ -5735,6 +6412,8 @@ void app.whenReady().then(async (): Promise<void> => {
           );
         notifyDeepLinkStartupUnlocked();
         flushPendingOrgProjectDeepLink();
+        // Same retry rationale as deep links: a campaign click buffered while
+        // the app sat windowless is delivered once a renderer comes up.
         notifyCampaignClickStartupUnlocked();
       },
     },
@@ -5776,6 +6455,7 @@ void app.whenReady().then(async (): Promise<void> => {
             getAppAdvisorRendererSurface(),
           ],
           resolveRemoteBridgeSender,
+          // Exactly the two window pages, on this launch's origin.
           packagedRendererUrls: rendererOrigin.trustedRendererPageUrls(),
           devServerUrl: is.dev
             ? process.env['ELECTRON_RENDERER_URL']
@@ -5783,6 +6463,8 @@ void app.whenReady().then(async (): Promise<void> => {
         }),
     },
   );
+  // A paired computer mirrors the main window, so its bridge answers the
+  // approval prompts that window shows. App Advisor prompts stay local.
   setApprovalOwnerResolver((sender) => {
     const win = getMainWindow();
     return win &&
@@ -5796,6 +6478,9 @@ void app.whenReady().then(async (): Promise<void> => {
   registerExecutionHandlers(() => mainWindow);
   registerPluginHandlers();
   registerSkillHandlers();
+  // CAN-8133: the Bot proposal card answers only from this computer's own
+  // app windows: the same admission as the desktop caller, minus bridges.
+  // Every Bot route below shares this one check.
   const isOwnAppWindowSender = (
     event: Parameters<typeof isLocalAppWindowSender>[0],
   ): boolean =>
@@ -5813,44 +6498,13 @@ void app.whenReady().then(async (): Promise<void> => {
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: () => isBotsExperimentEnabled() && isBotModesEnabled(),
   });
-  registerBotWorkHandlers({
-    isTrustedSender: isOwnAppWindowSender,
-    isEnabled: isDesktopBotWorkOn,
-    showPanel: (request): void => {
-      const pageShown =
-        isAppAdvisorVisible() && currentAppAdvisorLayout() !== 'floating';
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        if (request.entryPoint === 'agent_action') presentMainWindowForAgent();
-        else focusMainWindow();
-        sendToWebContents(
-          mainWindow.webContents,
-          IPC_CHANNELS.botWorkPanelOpen,
-          request,
-        );
-      } else if (!pageShown) return;
-      sendAppAdvisorWindowCommand({
-        type: 'open_bot_work',
-        botId: request.botId,
-        itemId: request.itemId,
-        keepSelection: request.entryPoint === 'agent_action',
-        pageShown,
-      });
-    },
-  });
+  // CAN-10159: a Bot chat's "Waiting for you" rows.
   registerBotApprovalHandlers({
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: () => isBotsExperimentEnabled() && isBotModesEnabled(),
   });
-  registerBotDecisionsHandlers({
-    isTrustedSender: isOwnAppWindowSender,
-    ownerDevice: (event) => remoteBridgeOwnerDevice(event.sender),
-    isEnabled: isBotDecisionsEnabled,
-    isPhoneEnabled: isPhoneBotDecisionsEnabled,
-    list: listBotDecisionsInDaemon,
-    answer: answerBotDecisionInDaemon,
-    readArtifact: readBotDecisionArtifactInDaemon,
-  });
   registerDaemonBotOwnerHandler();
+  // CAN-9912 D3-2: the daemon's live-state fence, drain, release and commit.
   void registerDaemonLiveStateOwnerHandler();
   registerBotCreateHandler({
     isTrustedSender: isOwnAppWindowSender,
@@ -5859,10 +6513,12 @@ void app.whenReady().then(async (): Promise<void> => {
     createTemplateRoutine: createBotTemplateRoutine,
     resolveTemplate: resolveCuratedBotTemplate,
   });
+  // CAN-10030: Fix flagged Bot instruction lines before a share.
   registerBotShareFixHandler({
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: isBotsExperimentEnabled,
   });
+  // CAN-9910: Share, Publish update, Stop sharing and Add shared Bot are core-daemon's.
   registerBotShareHandlers({ isTrustedSender: isOwnAppWindowSender });
   registerBotShareImportHandlers({
     isTrustedSender: isOwnAppWindowSender,
@@ -5887,8 +6543,10 @@ void app.whenReady().then(async (): Promise<void> => {
     isTriggersEnabled: isBotTriggersEnabled,
     readAlwaysAllow: readBotAlwaysAllow,
     setAlwaysAllow: setBotAlwaysAllow,
+    // CAN-10204: a mode save leaves its row in the Bot's Primary chat.
     isBotModesEnabled,
     recordBotModeChange: createMainBotModeChangeRecorder(),
+    // CAN-10427: the Orchestrator's own mode, in preferences.
     orchestratorBotMode: {
       read: async () =>
         (await import('./bots/bot-mode')).readOrchestratorBotMode(),
@@ -5898,20 +6556,27 @@ void app.whenReady().then(async (): Promise<void> => {
         ),
     },
   });
+  // CAN-10466: a custom Bot's triggers for web Remote Control's read-only
+  // Bot settings.
   registerBotTriggersBrowserReadHandler({
     isBrowserBridge: (event) =>
       remoteBridgeControllerKind(event.sender) === 'browser',
     isBotsEnabled: isBotsExperimentEnabled,
     isTriggersEnabled: isBotTriggersEnabled,
     readSettings: readBotTriggersThrough(getDesktopCanopyRuntime),
+    // CAN-10506: the Gmail poller's status, read only.
     readGmailStatus: readGmailTriggerStatus,
   });
+  // CAN-10506: the Gmail poller's status and check now for this computer's
+  // own windows.
   registerBotGmailStatusHandlers({
     isTrustedSender: isOwnAppWindowSender,
     isBotsEnabled: isBotsExperimentEnabled,
     read: readGmailTriggerStatus,
     check: checkGmailTriggersNow,
   });
+  // CAN-10512: a custom Bot's schedules for web Remote Control's read-only
+  // Bot settings.
   registerBotSchedulesBrowserReadHandler({
     isBrowserBridge: (event) =>
       remoteBridgeControllerKind(event.sender) === 'browser',
@@ -5920,38 +6585,11 @@ void app.whenReady().then(async (): Promise<void> => {
     timeZone: computerTimeZone,
     now: () => new Date(),
   });
-  registerBotWorkBrowserReadHandler({
-    isBrowserBridge: (event) =>
-      remoteBridgeControllerKind(event.sender) === 'browser',
-    isEnabled: isDesktopBotWorkOn,
-    list: (botId) => listBotWorkInDaemon({ botId, status: 'all' }),
-  });
-  registerBotModeBrowserReadHandler({
-    isBrowserBridge: (event) =>
-      remoteBridgeControllerKind(event.sender) === 'browser',
-    isEnabled: () => isBotsExperimentEnabled() && isBotModesEnabled(),
-    read: getBotModeInDaemon,
-  });
-  registerBotSignInsHandlers({
-    isTrustedSender: isOwnAppWindowSender,
-    isBrowserBridge: (event) =>
-      remoteBridgeControllerKind(event.sender) === 'browser',
-    isEnabled: isBotsExperimentEnabled,
-    list: listBotSignInsInDaemon,
-    resolve: resolveBotSignInInDaemon,
-  });
-  onBotSignInNeeded((event): void => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    sendToWebContents(
-      mainWindow.webContents,
-      IPC_CHANNELS.botSignInNeeded,
-      event,
-    );
-  });
   registerBotAvatarGenerationHandlers({
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: isBotsExperimentEnabled,
   });
+  // CAN-10625: describe a typed New Bot job; nothing is written.
   registerBotJobSuggestionHandler({
     isTrustedSender: isOwnAppWindowSender,
     isEnabled: isBotsExperimentEnabled,
@@ -5978,7 +6616,8 @@ void app.whenReady().then(async (): Promise<void> => {
     accelerator: preferences.globalFocusShortcut,
   });
   await getDefaultBrowserRegistrationService().refresh();
-  void startTerminalBrowserRouting();
+  // Register how to build the tray unconditionally, so enabling close-to-tray
+  // later in Settings can create one without restarting the app.
   setTrayOptions({
     icon: getIconPath(),
     appName: BRAND.displayName,
@@ -5989,9 +6628,18 @@ void app.whenReady().then(async (): Promise<void> => {
       app.quit();
     },
   });
+  // Without a tray there is no way back to a windowless app, so fall back to
+  // quit-on-close rather than stranding the user in a running-but-invisible
+  // process.
   if (!syncActivationTray()) {
     setCloseToTrayPreference(false);
   }
+  // Seed the codex app-server pool with the persisted idle timeout. Preference
+  // side effects only run on save, so without this the pool (and every
+  // connection created this launch) would run on the built-in default until
+  // the user next touched preferences. Claude and Codex share one idle
+  // timeout, stored under claudeSessionIdleTimeoutMinutes (the value
+  // agentProcessIdleTimeoutMinutes reads, agent-idle-timeout.ts).
   getCodexRuntimeService()
     .admin()
     .updateIdleTimeoutMinutes(preferences.claudeSessionIdleTimeoutMinutes);
@@ -6004,29 +6652,25 @@ void app.whenReady().then(async (): Promise<void> => {
   app.on('activate', () => {
     bringAppWindowForward(resolveAppActivationTarget(appActivationWindows()));
   });
+  // Keep workspace reads, migrations and recovered execution behind the handoff,
+  // not the first window. Renderers wait for this entire sequence before mounting.
   async function finishWorkspaceStartup(): Promise<void> {
     await w5Handoff;
     if (appIsQuitting) return;
-    if (startupWindowWait.overran()) {
-      await startupWindowWait.catchUp(() => {
-        refreshModelsForFeatureFlags(
-          getFeatureFlagService().getSnapshot().values,
-        );
-        refreshModelHarnessAssignments();
-        return refreshAgentModelsAndPublish(broadcastModelRegistryUpdated);
-      });
-      if (appIsQuitting) return;
-      startWorkflowRetries();
-    }
     installOrgDefaultCoworkProvisioning();
     await getForeignActivityCarryoverService().initialize();
     if (appIsQuitting) return;
+    // The catalog follows the context service: it refreshes on every switch.
     await getOrgProjectCatalogService().initialize();
     if (appIsQuitting) return;
     startPersonalCatalogSync();
     startCloudProjectBinding();
     startCloudProjectSetupSweep();
+    // The shared session snapshot projects catalog placeholder rows, so catalog,
+    // context, and flag changes must mark it stale like local mutations do.
     installOrgProjectSnapshotInvalidation();
+    // Subscribes and schedules only: the first run is debounced well past first
+    // paint, runs in the background, and nothing is scheduled with the flag off.
     startOrgProjectAutoConversion();
     void getOrgProjectMaterialization()
       .sweepInterruptedSetups()
@@ -6046,6 +6690,11 @@ void app.whenReady().then(async (): Promise<void> => {
           error: error instanceof Error ? error.message : String(error),
         });
       });
+    // Every preference update normalizes the complete merged object, including
+    // persisted model ids. Run preference-writing migrations only after the
+    // package, gateway, Ollama, harness, and Agent model registries are ready so
+    // an upgrade cannot mistake valid saved selections for unknown models and
+    // replace them with provider defaults.
     if (appIsQuitting) return;
     await runStartupStep('migration.approval_defaults', async () => {
       await migrateApprovalDefaultsToFullAccess(
@@ -6067,20 +6716,32 @@ void app.whenReady().then(async (): Promise<void> => {
       });
     }
     if (appIsQuitting) return;
+    // Before the first re-probe, so its baseline is the stored account and a
+    // gateway removed while the app was closed is seen at that refresh.
     disposeModelGatewayStaleKeyCleanup ??= startModelGatewayStaleKeyCleanup();
-    disposeModelGatewayCustodyKeyChangeBroadcasts ??=
-      startModelGatewayCustodyKeyChangeBroadcasts();
+    // Preference normalization validates persisted model ids against the model
+    // registries above. The org-enforced sync can perform a partial preference
+    // write during its immediate startup pass, so it must not start while those
+    // registries are still empty or a valid saved model will be replaced by the
+    // hard-coded provider fallback.
+    // The background sync only needs the side effect; its boolean return (did the
+    // per-org billing state actually refresh?) is for callers that delete data on
+    // a lapse verdict.
     startOrgEnforcedSettingsSync(
       async (): Promise<void> => {
         await reprobeAndApplyCanopyCloudEnforcedSettings();
       },
       { app, powerMonitor },
     );
+    // Signed out the re-probe never applies, so the device AI gateway reaches
+    // the catalog through its own pass, after the model registries above.
     disposeLocalModelGatewayPolicySync ??= startLocalModelGatewayPolicySync();
     if (appIsQuitting) return;
     await runStartupStep('migration.app_managed_chats', async () => {
       await migrateAppManagedChatWorkspaces();
       if (appIsQuitting) return;
+      // App-managed path migration must land first so the legacy global chat
+      // file is split from its final app-workspaces location.
       await migrateAppAdvisorChatsToWorkEntries();
     });
     if (appIsQuitting) return;
@@ -6093,10 +6754,14 @@ void app.whenReady().then(async (): Promise<void> => {
     });
     if (appIsQuitting) return;
     await runStartupStep('migration.cowork_work_entries', async () => {
+      // After the cowork migration + map cache: splits each cowork workspace's
+      // flat chats/home.json into per-entry tab files.
       await migrateCoworkChatsToWorkEntries();
     });
     if (appIsQuitting) return;
     await runStartupStep('migration.default_cowork_name', async () => {
+      // After the cowork migrations, so the default workspace exists in the
+      // index before its name is reconciled with the sidebar's Chats section.
       await migrateDefaultCoworkWorkspaceName();
     });
     if (appIsQuitting) return;
@@ -6111,6 +6776,8 @@ void app.whenReady().then(async (): Promise<void> => {
     await runStartupStep('migration.sidebar_remote_control', async () => {
       await migrateSidebarRemoteControlVisible();
     });
+    // Must follow the Remote Control migration: it upgrades a legacy default
+    // layout to the current default, whose More pages this one then moves.
     if (appIsQuitting) return;
     await runStartupStep('migration.sidebar_more_pages', async () => {
       await migrateSidebarMorePagesToMain();
@@ -6127,13 +6794,18 @@ void app.whenReady().then(async (): Promise<void> => {
     await runStartupStep('migration.built_in_browser_links', async () => {
       await migrateOpenAppLinksInBuiltInBrowserDefault();
     });
+    // CAN-10121: replicas can be large, so their removal never holds startup.
     void runStartupStep(
       'migration.shared_container_leftovers',
       removeSharedContainerLeftovers,
     );
     if (appIsQuitting) return;
+    // BOTS-20 (CAN-7420): after the Orchestrator's chat migrations above, so
+    // its Primary scope is written only once its Work Entries are in place.
+    // Does nothing while Bots are off; never blocks startup.
     installOrchestratorPrimaryProvisioning();
     if (appIsQuitting) return;
+    // CAN-5154: a profile without a generation record gets one in the background.
     void startPreferencesGenerationStamp();
     if (appIsQuitting) return;
     try {
@@ -6145,12 +6817,14 @@ void app.whenReady().then(async (): Promise<void> => {
       );
       reportStartupStepFailure('service.copilot_recovery', error);
     }
+    // Re-check after the reaper: quit may already be past its startup-recovery stage.
     if (appIsQuitting) return;
     await (async (): Promise<void> => {
       await staleCodexCleanup;
       if (appIsQuitting) return;
       await recoverInterruptedWorkAtStartup();
     })().catch((error: unknown): void => {
+      // Keep unreadable items intact so opening them or a later startup can retry.
       // eslint-disable-next-line no-console
       console.error('Failed to recover interrupted work at startup:', error);
       reportStartupStepFailure('service.interrupted_work_recovery', error);
@@ -6166,25 +6840,30 @@ void app.whenReady().then(async (): Promise<void> => {
           error,
         );
       });
+      // The sweep reports no event for a workflow it finds ended (CAN-9951).
       void getAutomationsService().reconcileWorkflowRuns();
     }
     if (appIsQuitting) return;
-    void import('./pipelines/chat-resume-continues-run')
-      .then(({ continueNotedRunsAtStartup }) =>
-        continueNotedRunsAtStartup(getMainWindow),
-      )
-      .catch((error: unknown) =>
-        reportMainAppError(error, { source: 'chat_resume_workflow_run' }),
-      );
+    // Queued chats recovered at startup drain once core accepts turns and the
+    // chat dispatch hooks (Auto model routing among them) are installed
+    // (CAN-4112); no window is needed.
     if (appIsQuitting) return;
     if (startupChatQueueAdmitted)
       getStartupChatQueue().releaseStartupDrainHold();
+    // Git HEAD observation runs in main, independent of the renderer. Every
+    // build, E2E included, enrolls at the first projects:load or the
+    // first-paint fallback, so perf measures the production trigger (CAN-4899).
     startWorktreeBranchObserver({
       dispatcher: activeDesktopCanopyRuntime,
       getWindow: getMainWindow,
     });
+    // Device-to-device remote control: idle until the user allows incoming
+    // control or pairs a computer to control. A failure here must not block
+    // startup.
     if (appIsQuitting) return;
     try {
+      // Live share (CAN-10120) rides Remote Control's relay; compose it
+      // first so the relay can carry it.
       const liveShare = initializeLiveShare({ getMainWindow });
       initializeRemoteControl({
         liveShare: liveShare.hosting,
@@ -6192,7 +6871,11 @@ void app.whenReady().then(async (): Promise<void> => {
         showMainWindow: showMainWindowFromRemoteWindow,
         iconPath: getIconPath(),
         isAppQuitting: (): boolean => appIsQuitting,
+        // A controller's App Advisor window opens on the same data as this
+        // computer's: the commands resolve here and run in its window.
         appAdvisorRequestCommands: sendAppAdvisorWindowRequestCommands,
+        // The main window's API for paired computers (CAN-7761) holds
+        // windowless sessions only while the one-window switch is on.
         oneWindow: {
           isEnabled: isOneWindowEnabled,
           onChange: onOneWindowEnabledChanged,
@@ -6201,18 +6884,6 @@ void app.whenReady().then(async (): Promise<void> => {
     } catch (error) {
       logMainProcessError('Remote control failed to start', error);
       reportStartupStepFailure('service.remote_control', error);
-    }
-    if (!appIsQuitting) {
-      void import('./lib/daemon-live-artifacts-route')
-        .then((liveArtifacts): void => {
-          if (appIsQuitting) return;
-          stopLiveArtifactsOnQuit = liveArtifacts.stopLiveArtifacts;
-          liveArtifacts.startLiveArtifacts();
-          powerMonitor.on('resume', liveArtifacts.wakeLiveArtifacts);
-        })
-        .catch((error: unknown): void => {
-          logMainProcessError('Live artifacts failed to start', error);
-        });
     }
     if (!appIsQuitting) {
       workspaceStartup.complete();
@@ -6232,8 +6903,17 @@ void app.whenReady().then(async (): Promise<void> => {
     throw error;
   }
   if (appIsQuitting) return;
+  // The scheduler runs its first sweep immediately. Start it only after the
+  // initial renderer exists so completion and failure notifications cannot be
+  // discarded during startup.
   autoArchiveScheduler ??= startAutoArchiveScheduler();
+  // Count this launch toward the guest-upgrade nudge threshold when the saved
+  // credential is a guest credential (CAN-936, WS3). Fire-and-forget so it never
+  // delays window creation; main-process placement avoids renderer double-count.
   void incrementGuestSessionCountOnLaunch();
+  // Activation notification journey (CAN-1967). Fire-and-forget so scheduling
+  // never delays window creation; the scheduler re-derives everything from
+  // persisted wall-clock, so a late start costs nothing.
   void initializeActivationJourney({
     getMainWindow: () => mainWindow,
     createMainWindow: () => {
@@ -6245,11 +6925,23 @@ void app.whenReady().then(async (): Promise<void> => {
     },
     focusMainWindow,
   }).catch(() => undefined);
+  // The proxy on this device starts in the background when it is the
+  // connection and set to start with the app; nothing here waits on it.
+  // After the first window, where it used to start once its rollout flag
+  // arrived.
   void import('./account-proxy/service')
     .then(({ initializeLocalAccountProxy }) => initializeLocalAccountProxy())
     .catch(() => undefined);
+  // Cloud inventory sync (CAN-2830) follows Allow incoming and this device's
+  // inventory sync switch (CAN-5986). The gate stays closed until Remote
+  // Control's first settings read reports both, and re-applies on every
+  // state broadcast. Both listeners replay the latest value to a late
+  // subscriber and live for the process: after dispose the service ignores
+  // them.
   wireDesktopInventorySync(getDesktopInventorySyncService());
   getDesktopInventorySyncService().start();
+  // Agent Ledger sync (LD01, LD02): a scheduled check only; it reads nothing
+  // until then, and nothing at all before the Ledger database exists.
   setLedgerSyncProhibitionHandler((): void => {
     void reprobeAndApplyCanopyCloudEnforcedSettings().catch(() => undefined);
   });
@@ -6258,11 +6950,9 @@ void app.whenReady().then(async (): Promise<void> => {
       CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key,
     ),
   );
-  attachMemorySync(async (): Promise<void> => {
-    const { serveChatLearningOwnerRequests } =
-      await import('./lib/daemon-memory-chats-learn-route');
-    serveChatLearningOwnerRequests();
-  });
+  // Cloud memory sync (CAN-5185): runs only for an account carrying
+  // memory-sync-v1, and waits out the launch quiet period before any request.
+  attachMemorySync();
   setLedgerPendingTitleScheduler(enqueueDesktopPendingTitle);
   startDesktopPendingTitleOrchestrator({
     isEnabled: (): boolean =>
@@ -6281,15 +6971,14 @@ void app.whenReady().then(async (): Promise<void> => {
 if (hasSingleInstanceLock) {
   app.on('before-quit', (event): void => {
     if (appIsQuitting) {
-      if (runtimeCleanupComplete) return;
-      handleRepeatedQuitEvent(
-        event,
-        drainedProcessExitGuard,
-        hasRegisteredSqliteStores,
-      );
+      if (drainedProcessExitGuard?.handleRepeatedQuit()) return;
+      if (!runtimeCleanupComplete) event.preventDefault();
       return;
     }
 
+    // Before cleanup crosses its one-way gates, give unsaved workflow edits a
+    // chance. The updater's quit-and-install and fatal exits run cleanup first,
+    // so they arrive here already quitting and are never held.
     if (
       unsavedCloseGuard.intercept(
         event,
@@ -6304,14 +6993,12 @@ if (hasSingleInstanceLock) {
     }
 
     event.preventDefault();
+    // Before cleanup's one-way gates: a layout change core-daemon has not
+    // confirmed keeps the app open until it saves or the user quits anyway
+    // (CAN-9905). A repeated quit while asking waits for that answer.
     if (panelLayoutQuitCheckInFlight) return;
     panelLayoutQuitCheckInFlight = true;
-    void settlePanelLayoutsBeforeLeaving(getQuitPanelLayoutFlushTargets, () =>
-      confirmLeavingWithUnsavedPanelLayouts(
-        [mainWindow, appAdvisorWindow],
-        'quit',
-      ),
-    )
+    void settlePanelLayoutsBeforeLeaving([mainWindow, appAdvisorWindow], 'quit')
       .catch((): void => undefined)
       .then((): Promise<void> => {
         panelLayoutQuitCheckInFlight = false;
@@ -6320,17 +7007,14 @@ if (hasSingleInstanceLock) {
           timestamp: new Date().toISOString(),
           kind: 'before_quit',
         });
-        if (installsUpdateOnQuit()) {
-          noteUpdateInstallQuit();
-          installingUpdate = true;
-        }
         return cleanupRuntimeResources('app-quit');
       })
-      .finally(() => stopOwnedDaemonIfCleanupDidNot())
       .then((): void => {
         app.quit();
       })
       .catch(() => {
+        // Cleanup closes one-way admission gates and tears down process-lifetime
+        // services. Continuing to run would leave a permanently wedged window.
         app.exit(0);
       });
   });
@@ -6338,6 +7022,9 @@ if (hasSingleInstanceLock) {
 
 if (hasSingleInstanceLock)
   app.on('window-all-closed', () => {
+    // Windows historically quit here, which meant a closed window ended every
+    // scheduled campaign and background task. Close-to-tray keeps the app
+    // resident; macOS is unchanged and never quits on this event.
     if (
       shouldQuitOnAllWindowsClosed({
         platform: process.platform,
@@ -6347,8 +7034,16 @@ if (hasSingleInstanceLock)
       app.quit();
       return;
     }
+    // No disclosure here: whenever close-to-tray is active the window's `close`
+    // handler prevents the close, so this event never fires in that state. Every
+    // other non-darwin case quit above.
   });
 
+/**
+ * Drives desktop inventory sync from Remote Control (CAN-5986): the gate
+ * from the state, the restored or user-confirmed opt-out from the setting,
+ * and the delete marker and status back into Remote Control.
+ */
 function wireDesktopInventorySync(
   inventory: ReturnType<typeof getDesktopInventorySyncService>,
 ): void {

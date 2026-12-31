@@ -33,8 +33,15 @@ import {
   transcriptSessionFilterSelects,
 } from './transcripts-views-parts';
 
+/**
+ * The Transcripts pages' loading skeletons: each view's own parts with
+ * plain sample data, under an inert copy of the view tabs, so the loaded
+ * view replaces them in place. Nothing here starts a request.
+ */
+
 const noop = (): void => undefined;
 
+/** Plain sample rows the loading skeleton measures. */
 const SAMPLE_EVENTS: readonly OrgTranscriptAccessEvent[] = [0, 1, 2].map(
   (index) => ({
     id: `00000000-0000-4000-8000-00000000000${index}`,
@@ -50,6 +57,7 @@ const SAMPLE_EVENTS: readonly OrgTranscriptAccessEvent[] = [0, 1, 2].map(
   }),
 );
 
+/** Access history while its first page loads. */
 export function AccessEventsSkeleton(): JSX.Element {
   return (
     <Skeleton loading label="Loading access history">
@@ -62,6 +70,7 @@ export function AccessEventsSkeleton(): JSX.Element {
   );
 }
 
+/** A session's turns while its first page loads. */
 export function TranscriptTurnsSkeleton(): JSX.Element {
   return (
     <Skeleton loading label="Loading transcript">
@@ -73,6 +82,8 @@ export function TranscriptTurnsSkeleton(): JSX.Element {
   );
 }
 
+// The table draws its own sample rows while loading and never calls a
+// column's render, so the cells need no privacy class here.
 const SESSION_COLUMNS = transcriptSessionColumns('');
 
 const EXPORT_COLUMNS: ReadonlyArray<DataTableColumn<OrgTranscriptExport>> =
@@ -81,6 +92,10 @@ const EXPORT_COLUMNS: ReadonlyArray<DataTableColumn<OrgTranscriptExport>> =
     render: () => null,
   }));
 
+/**
+ * Sessions before the first page: the filter bar as it first shows (every
+ * filter at "All", Export off) above the table's own loading rows.
+ */
 function TranscriptSessionsSkeleton(): JSX.Element {
   return (
     <div className="flex flex-col gap-4">
@@ -111,6 +126,10 @@ function TranscriptSessionsSkeleton(): JSX.Element {
   );
 }
 
+/**
+ * Exports before the first page: the table's loading rows, then the view's
+ * tail (its load-more sentinel and note).
+ */
 function TranscriptExportsSkeleton(): JSX.Element {
   return (
     <div className="flex flex-col gap-4">
@@ -134,6 +153,7 @@ function organizationRoute(route: SettingsRoute): OrganizationSettingsRoute {
   return route;
 }
 
+/** `organization.transcripts`: the route's view (Sessions by default). */
 export function organizationTranscriptsLoadingBody(
   route: SettingsRoute,
 ): JSX.Element {
@@ -147,10 +167,16 @@ export function organizationTranscriptsLoadingBody(
   );
 }
 
+/**
+ * `organization.transcripts.session`: the breadcrumb and header with
+ * measured placeholders for the branch and its details, over one sample
+ * turn. The page's column frames it.
+ */
 export function organizationTranscriptSessionLoadingBody(
   route: SettingsRoute,
 ): JSX.Element {
   return (
+    // Nested in the route's column, this renders only the column's gaps.
     <SettingsPageColumn>
       <TranscriptSessionHeader
         organizationId={organizationRoute(route).organizationId}

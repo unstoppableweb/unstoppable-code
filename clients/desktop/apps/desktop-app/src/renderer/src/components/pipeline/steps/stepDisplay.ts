@@ -1,6 +1,7 @@
 import type { Step } from '@canopy/execution-engine/types/pipeline';
 import type { PipelineStepKind } from '@canopy/ui-app';
 
+/** A step's kind is neutral; an incomplete step needs attention. */
 export function stepKind(step: Step): PipelineStepKind {
   if (step.uses) return 'action';
   if (step.run) return 'script';

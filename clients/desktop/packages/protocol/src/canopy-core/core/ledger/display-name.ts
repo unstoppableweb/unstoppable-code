@@ -1,6 +1,13 @@
 import { LEDGER_LIMITS } from './limits';
 import { LedgerDisplayNameSchema } from './schemas';
 
+/*
+ * Actor display names: what a writer registers an actor under. Every Ledger
+ * writer normalizes a host-supplied name the same way before it is stored or
+ * synced: the desktop's actor directory and the web core's cloud writer
+ * (CAN-6422).
+ */
+
 function replaceControlCharacters(value: string): string {
   let result = '';
   for (const character of value) {
@@ -13,6 +20,7 @@ function replaceControlCharacters(value: string): string {
   return result;
 }
 
+/** A single-line display name within the Ledger limit, or the fallback. */
 export function toLedgerDisplayName(value: string, fallback: string): string {
   const singleLine = replaceControlCharacters(value).replace(/\s+/g, ' ');
   const bounded = Array.from(singleLine.trim())

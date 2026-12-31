@@ -14,36 +14,15 @@ import type { StateCreator } from 'zustand';
 import type {
   ApprovalMode,
   ApprovalRequestEvent,
-  ApprovalsApi,
-  HookChatTabStartedEvent,
-  HookChatQueuedMessage,
 } from '@canopy/desktop-shared/types';
-import type { ChatTab } from '../types';
 import type { ChatState, ChatApprovalsSlice } from '../state';
 import {
   approvalDefaultCacheKey,
-  confirmFirstChatMode,
   getApprovalDefaultsGeneration,
-  isNarrowerApprovalMode,
-  recordPendingFirstChatPick,
-  savedChatMode,
 } from '../approval-defaults';
-import {
-  inFlightTabCreation,
-  pendingTabCreation,
-} from '../pending-tab-creation';
-import { pendingQueuedHookEdits } from '../queued-hook-edits';
-import {
-  codexSpeedFields,
-  hasPendingLocalCodexSpeedWrite,
-  tabRequestedCodexSpeed,
-} from '../codex-speed';
-import { APPROVAL_MODES } from '@canopy/protocol/approval-policy';
-import { isWebCoreScope } from '@/lib/chat-authority';
-import { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/desktop-shared/types';
+import { pendingTabCreation } from '../pending-tab-creation';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { trackProductEvent } from '@canopy/ui-app/product-events';
 import {
   chatBackendFor,
   isCapabilityUnavailable,
@@ -52,121 +31,10 @@ import {
 import { dispatchPairedApprovalResponse } from '../paired-computer';
 import type { PairedFenceToken } from '../paired-computer/account-generation';
 
-function waitingForHook(tab: ChatTab): boolean {
-  return tab.queuedHookPlaceholder === true && !tab.queuedHookChatCreated;
-}
-
-function mergeQueuedApproval(
-  tab: ChatTab,
-  status: Pick<HookChatQueuedMessage, 'queueId' | 'statusOrder' | 'reason'> & {
-    approvalMode?: ApprovalMode;
-  },
-): ChatTab {
-  if (
-    !waitingForHook(tab) ||
-    !tab.queuedMessages.some(
-      (row) => row.queuedHookQueueId === status.queueId,
-    ) ||
-    (tab.queuedHookStatusOrder !== undefined &&
-      (status.statusOrder === undefined ||
-        status.statusOrder <= tab.queuedHookStatusOrder))
-  )
-    return tab;
-  return {
-    ...tab,
-    queuedHookStatusOrder: status.statusOrder,
-    approvalMode: status.approvalMode,
-    queuedMessages: tab.queuedMessages.map((row) =>
-      row.queuedHookQueueId === status.queueId
-        ? { ...row, reason: status.reason }
-        : row,
-    ),
-  };
-}
-
-export function refreshQueuedHookStatus(
-  tab: ChatTab,
-  event: HookChatTabStartedEvent,
-  replay?: {
-    snapshot: ChatTab;
-    get: () => ChatState;
-    pendingPlan: boolean;
-    pendingModel?: boolean;
-  },
-): ChatTab {
-  const message = event.queuedMessage;
-  if (
-    !message ||
-    !waitingForHook(tab) ||
-    tab.id !== event.chatId ||
-    !tab.queuedMessages.some((row) => row.queuedHookQueueId === message.queueId)
-  )
-    return tab;
-  const merged = mergeQueuedApproval(tab, {
-    ...message,
-    approvalMode: event.tab.approvalMode,
-  });
-  const refreshed =
-    merged === tab
-      ? tab
-      : {
-          ...merged,
-          queuedMessages: merged.queuedMessages.map((row) =>
-            row.queuedHookQueueId === message.queueId
-              ? { ...row, forceLocked: message.forceLocked }
-              : row,
-          ),
-        };
-  if (!replay || event.queuedHookStatusOnly) return refreshed;
-  const { snapshot, pendingModel } = replay;
-  const pending = pendingQueuedHookEdits(
-    replay.get,
-    `${worktreeKey(event)}/${event.chatId}`,
-  );
-  const keepSpeed =
-    pendingModel ||
-    hasPendingLocalCodexSpeedWrite(
-      event.projectId,
-      event.worktreeId,
-      event.chatId,
-    );
-  const keepThinking = pendingModel || pending?.thinkingLevel;
-  const setup = pendingModel ? tab : snapshot;
-  return {
-    ...refreshed,
-    planMode: replay.pendingPlan ? tab.planMode : snapshot.planMode,
-    interfaceMode: pending?.interfaceMode
-      ? tab.interfaceMode
-      : setup.interfaceMode,
-    model: setup.model,
-    providerType: setup.providerType,
-    executionHarness: setup.executionHarness,
-    thinkingLevel: keepThinking ? tab.thinkingLevel : snapshot.thinkingLevel,
-    thinkingLevelExplicit: keepThinking
-      ? tab.thinkingLevelExplicit
-      : snapshot.thinkingLevelExplicit,
-    modelConfig: pendingModel
-      ? tab.modelConfig
-      : {
-          ...snapshot.modelConfig,
-          ...(keepThinking ? { thinkingLevel: tab.thinkingLevel } : {}),
-          ...(keepSpeed ? codexSpeedFields(tabRequestedCodexSpeed(tab)) : {}),
-        },
-    fastModeExplicit: keepSpeed
-      ? tab.fastModeExplicit
-      : snapshot.fastModeExplicit,
-    codexFastModeEnabled: keepSpeed
-      ? tab.codexFastModeEnabled
-      : snapshot.codexFastModeEnabled,
-    pluginSelections: pending?.pluginSelections
-      ? tab.pluginSelections
-      : snapshot.pluginSelections,
-    deferredToolsAllowed: pending?.deferredToolsAllowed
-      ? tab.deferredToolsAllowed
-      : snapshot.deferredToolsAllowed,
-  };
-}
-
+/**
+ * Keeps a still-live card at its current revision after a refused answer,
+ * unless it was settled or re-delivered at a newer revision meanwhile.
+ */
 function refreshedApproval(
   state: ChatState,
   live: ApprovalRequestEvent,
@@ -183,6 +51,7 @@ function refreshedApproval(
   };
 }
 
+/** `'unread'` when the live check failed. */
 async function liveApprovalEvent(
   scope: ChatBackendScope,
   requestId: string,
@@ -203,17 +72,14 @@ interface InFlightApprovalDefaultFetch {
   promise?: Promise<ApprovalMode>;
 }
 
+// De-dupes concurrent `fetchApprovalDefault` callers for the same projectId
+// and defaults generation. Invalidating defaults makes an older request stale,
+// so the next caller starts a fresh lookup instead of inheriting its fallback.
 const inFlightApprovalDefaultFetches = new Map<
   string,
   InFlightApprovalDefaultFetch
 >();
-interface ApprovalModeChain {
-  restoreReason?: () => void;
-  mode: ApprovalMode;
-  tail: Promise<void>;
-  waiters: Array<(outcome: Promise<void>) => void>;
-}
-const approvalModeTransitions = new Map<string, ApprovalModeChain>();
+const approvalModeTransitions = new Map<string, Promise<void>>();
 
 function approvalModeTransitionKey(
   projectId: string,
@@ -233,17 +99,37 @@ export function pendingApprovalModeTransitions(
     worktreeId,
     chatId,
   );
-  const chain = approvalModeTransitions.get(transitionKey);
-  if (!chain) return undefined;
-  return new Promise<void>((resolve) => {
-    chain.waiters.push(resolve);
-  });
+  const firstTransition = approvalModeTransitions.get(transitionKey);
+  if (!firstTransition) return undefined;
+
+  return (async (): Promise<void> => {
+    let awaitedTransition: Promise<void> | undefined;
+    while (true) {
+      const latestTransition = approvalModeTransitions.get(transitionKey);
+      if (!latestTransition || latestTransition === awaitedTransition) return;
+      awaitedTransition = latestTransition;
+      try {
+        await latestTransition;
+      } catch (error: unknown) {
+        const supersedingTransition =
+          approvalModeTransitions.get(transitionKey);
+        if (
+          !supersedingTransition ||
+          supersedingTransition === latestTransition
+        ) {
+          throw error;
+        }
+      }
+    }
+  })();
 }
 
 function approvalTimerOwnerId(pending: ApprovalRequestEvent): string {
   return pending.timerPauseOwnerId ?? `approval:${pending.requestId}`;
 }
 
+// Releases only this approval's timer ownership. Another approval or ask-user
+// prompt can continue holding the same timer pause.
 function resumeApprovalTurnTimer(
   state: ChatState,
   pending: ApprovalRequestEvent | undefined,
@@ -329,6 +215,11 @@ export const createApprovalsSlice: StateCreator<
         },
       };
     });
+    // Like any other live chat activity, a prompt for an unopened worktree
+    // hydrates it: the sidebar names the blocked chat from its tab.
+    // `hydratedKeys` alone is the right gate. The hydration helper only
+    // loads unhydrated keys, and idle unload clears the key together with
+    // its `worktreeChats` entry.
     if (
       !hydratedKeys.has(key) &&
       !isSyntheticChatTarget(event.projectId, event.worktreeId) &&
@@ -354,6 +245,14 @@ export const createApprovalsSlice: StateCreator<
   },
 
   handleApprovalAutoResolved: (event): void => {
+    // Main already settled the request as approved and committed the
+    // transcript record. The renderer's job is only to take the card down,
+    // release this approval's hold on the turn timer, and show the block.
+    //
+    // The pending entry may legitimately be missing (a hydrate or a racing
+    // cancel could have dropped it first), so unlike `handleApprovalCancelled`
+    // this does not bail on that: the event carries the full chat identity so
+    // the resolution message still lands on the right tab.
     const pending = get().pendingApprovals[event.requestId];
     set((state) => {
       const nextPendingApprovals = { ...state.pendingApprovals };
@@ -369,6 +268,8 @@ export const createApprovalsSlice: StateCreator<
           let tabsChanged = false;
           const tabs = wc.tabs.map((tab) => {
             if (tab.id !== event.chatId) return tab;
+            // Main mints the message id, so a duplicate delivery or a later
+            // hydrate that already carries the block is a no-op.
             if (tab.messages.some((existing) => existing.id === message.id)) {
               return tab;
             }
@@ -383,6 +284,8 @@ export const createApprovalsSlice: StateCreator<
 
       return { pendingApprovals: nextPendingApprovals, worktreeChats };
     });
+    // Deliberately no persistence call of any kind: main committed this block
+    // durably before it sent the event, and chat durability is main-owned.
   },
 
   respondToApproval: async (
@@ -394,6 +297,8 @@ export const createApprovalsSlice: StateCreator<
     if (!pending) {
       return;
     }
+    // A paired computer's approval is answered only by a press, under the
+    // fence it minted, and a secret one only denied (CAN-8566).
     const paired = isPairedComputerId(pending.projectId);
     const fence: PairedFenceToken | undefined = paired
       ? pairedFence
@@ -423,6 +328,9 @@ export const createApprovalsSlice: StateCreator<
           ? await dispatchPairedApprovalResponse(fence, request)
           : await chatBackendFor(pending).approvals.respond(request);
     } catch (error) {
+      // An answer its computer didn't answer in time may have settled
+      // there: the view is read again under the unconfirmed notice. Loaded
+      // here, since the module reads the store this slice is part of.
       if (fence !== undefined)
         void import('../paired-call-timeout').then((timeouts) =>
           timeouts.isPairedCallTimeout(error)
@@ -431,15 +339,10 @@ export const createApprovalsSlice: StateCreator<
         );
       return;
     }
-    if (resolved)
-      trackProductEvent('Tool request answered', {
-        decision: decision.behavior,
-        request_kind: pending.details.kind,
-        secret_input: pending.secretInput !== undefined,
-        paired_computer: paired,
-      });
     if (!resolved) {
       const live = await liveApprovalEvent(pending, requestId);
+      // A paired card stays until its computer's list confirms it settled:
+      // the next press asks again under its own fence (CAN-8566).
       if (live === 'unread' && fence !== undefined) return;
       if (live !== undefined && live !== 'unread') {
         set((state) => refreshedApproval(state, live));
@@ -479,16 +382,13 @@ export const createApprovalsSlice: StateCreator<
           : {}),
       });
     } catch (cause) {
+      // Preserve IPC linkage with the caught value. appErrorException emits only
+      // catalog summary/code and permitted native frames, never transport messages or secrets.
       reportClientAppError(cause);
       return;
     }
+    // A refused response leaves the card for another try or Deny.
     if (!resolved) return;
-    trackProductEvent('Tool request answered', {
-      decision: 'allow',
-      request_kind: pending.details.kind,
-      secret_input: true,
-      paired_computer: false,
-    });
     set((state) => {
       const nextPendingApprovals = { ...state.pendingApprovals };
       delete nextPendingApprovals[requestId];
@@ -561,7 +461,7 @@ export const createApprovalsSlice: StateCreator<
     });
   },
 
-  setTabApprovalMode: async (target, mode, source): Promise<void> => {
+  setTabApprovalMode: async (target, mode): Promise<void> => {
     const sel = target
       ? { projectId: target.projectId, worktreeId: target.worktreeId }
       : get().selectedWorktree;
@@ -576,15 +476,11 @@ export const createApprovalsSlice: StateCreator<
     if (!tab) return;
     if (tab.kind === 'file') return;
 
-    const pendingPick =
-      source !== 'restore' &&
-      !isWebCoreScope(sel.projectId) &&
-      sel.projectId !== PIPELINE_EDITOR_PROJECT_ID &&
-      !isPairedComputerId(sel.projectId) &&
-      recordPendingFirstChatPick(sel, chatId, mode, get());
-    const shownBeforeSaving =
-      pendingPick || tab.approvalModeProvisional === true;
-    if (shownBeforeSaving) {
+    // A pick on a starter still showing its provisional (cached) mode wins
+    // over the pending fresh lookup (CAN-6957): take the mode now and clear
+    // the marker, so canonical creation commits the user's choice and the
+    // lookup no longer replaces it.
+    if (tab.approvalModeProvisional === true) {
       set((state) => {
         const currentWc = state.worktreeChats[key];
         if (!currentWc) return state;
@@ -613,65 +509,35 @@ export const createApprovalsSlice: StateCreator<
       sel.worktreeId,
       chatId,
     );
-    const previous = approvalModeTransitions.get(transitionKey);
-    if (source === 'restore' && previous) return;
-    const waitingForCreation =
-      pendingPick ||
-      tab.pendingInitialCreation === true ||
-      inFlightTabCreation(sel.projectId, sel.worktreeId, chatId) !== undefined;
-    const orderedHook =
-      waitingForHook(tab) && tab.queuedHookStatusOrder !== undefined;
-    const chain: ApprovalModeChain =
-      previous && !orderedHook
-        ? previous
-        : {
-            mode,
-            tail: Promise.resolve(),
-            waiters: previous?.waiters ?? [],
-            restoreReason: previous?.restoreReason,
-          };
-    const isCurrent = (): boolean =>
-      approvalModeTransitions.get(transitionKey) === chain;
-    const isLatest = (): boolean => isCurrent() && chain.tail === transition;
-    const untilChatCreated = async (): Promise<void> => {
-      const creation = pendingTabCreation(
-        sel.projectId,
-        sel.worktreeId,
-        chatId,
-      );
-      if (creation && (await creation) !== 'accepted')
-        throw new Error('Cannot update a chat that was not created.');
-    };
-    const transition: Promise<void> = chain.tail
+    const previousTransition =
+      approvalModeTransitions.get(transitionKey) ?? Promise.resolve();
+    const transition = previousTransition
       .catch(() => undefined)
       .then(async (): Promise<void> => {
-        if (orderedHook) {
-          const latest = approvalModeTransitions.get(transitionKey);
-          if (
-            !latest ||
-            (latest !== chain &&
-              APPROVAL_MODES.indexOf(mode) >=
-                APPROVAL_MODES.indexOf(latest.mode))
-          )
-            return;
-        } else {
-          if (!isCurrent()) return;
-          const eagerCreation = pendingEagerChatCreation({ ...sel, chatId });
-          if (eagerCreation && !(await eagerCreation)) {
+        const eagerCreation = pendingEagerChatCreation({ ...sel, chatId });
+        if (eagerCreation && !(await eagerCreation)) {
+          throw new Error('Cannot update a chat that was not created.');
+        }
+        const pendingCreation = pendingTabCreation(
+          sel.projectId,
+          sel.worktreeId,
+          chatId,
+        );
+        if (pendingCreation) {
+          const disposition = await pendingCreation;
+          if (disposition !== 'accepted') {
             throw new Error('Cannot update a chat that was not created.');
           }
-          await untilChatCreated();
-          if (!isCurrent()) return;
         }
-        if (source === 'restore') mode = 'ask';
-        if ((waitingForCreation || source === 'restore') && !isLatest()) return;
         const currentTab = get().worktreeChats[key]?.tabs.find(
           (entry) => entry.id === chatId,
         );
         if (!currentTab || currentTab.kind === 'file') return;
         const previousMode = currentTab.approvalMode;
 
-        const updateTab = (update: (current: ChatTab) => ChatTab): void => {
+        const applyRendererMode = (
+          nextMode: ApprovalMode | undefined,
+        ): void => {
           set((state) => {
             const currentWc = state.worktreeChats[key];
             if (!currentWc) return state;
@@ -679,10 +545,10 @@ export const createApprovalsSlice: StateCreator<
               (entry) => entry.id === chatId,
             );
             if (!latestTab || latestTab.kind === 'file') return state;
-            const updated = update(latestTab);
-            if (updated === latestTab) return state;
             const updatedTabs = currentWc.tabs.map((entry) =>
-              entry === latestTab ? updated : entry,
+              entry.id === chatId
+                ? { ...entry, approvalMode: nextMode }
+                : entry,
             );
             const updatedWorktree = { ...currentWc, tabs: updatedTabs };
             return {
@@ -694,116 +560,27 @@ export const createApprovalsSlice: StateCreator<
           });
         };
 
-        const waitingRow = orderedHook
-          ? currentTab.queuedMessages.find((row) => row.queuedHookQueueId)
-          : undefined;
-        const timer = waitingRow
-          ? setTimeout(() => {
-              if (!isCurrent() || chain.restoreReason) return;
-              const pending = {
-                ...waitingRow,
-                reason: 'Saving approval mode…',
-              };
-              const swap = (
-                from: ChatTab['queuedMessages'][number],
-                to: ChatTab['queuedMessages'][number],
-              ): void =>
-                updateTab((current) =>
-                  current.queuedHookPlaceholder &&
-                  current.queuedMessages.includes(from)
-                    ? {
-                        ...current,
-                        queuedMessages: current.queuedMessages.map((row) =>
-                          row === from ? to : row,
-                        ),
-                      }
-                    : current,
-                );
-              chain.restoreReason = (): void => swap(pending, waitingRow);
-              swap(waitingRow, pending);
-            }, 500)
-          : undefined;
-        const saveMode = (): ReturnType<ApprovalsApi['setMode']> =>
-          chatBackendFor(sel).approvals.setMode({
+        try {
+          await chatBackendFor(sel).approvals.setMode({
             projectId: sel.projectId,
             worktreeId: sel.worktreeId,
             chatId,
             mode,
             ...(previousMode ? { previousMode } : {}),
           });
-        let hookCancelled = false;
-        try {
-          const reply = await saveMode();
-          const committed = reply?.chatApprovalMode;
-          if (committed && isCurrent()) {
-            updateTab((current) =>
-              waitingForHook(current)
-                ? {
-                    ...current,
-                    queuedHookChatCreated: true,
-                    approvalMode: committed,
-                  }
-                : current,
-            );
-            return;
-          }
-          const status = reply?.queuedHookStatus;
-          if (status) {
-            updateTab((current) => mergeQueuedApproval(current, status));
-            return;
-          }
-          hookCancelled = reply !== undefined;
         } catch (error: unknown) {
-          if (
-            !isCurrent() ||
-            (!waitingForHook(tab) && isCapabilityUnavailable(error))
-          )
-            return;
-          const saved = savedChatMode(key, chatId);
-          if (
-            shownBeforeSaving &&
-            isLatest() &&
-            saved &&
-            isNarrowerApprovalMode(saved, mode)
-          )
-            updateTab((current) =>
-              current.approvalMode === mode
-                ? { ...current, approvalMode: saved }
-                : current,
-            );
+          // An authority that serves no approval mode keeps the tab's mode.
+          if (isCapabilityUnavailable(error)) return;
           throw error;
-        } finally {
-          if (timer !== undefined) clearTimeout(timer);
         }
-        if (!isCurrent()) return;
-        if (waitingForHook(tab)) {
-          const latest = get().worktreeChats[key]?.tabs.find(
-            (entry) => entry.id === chatId,
-          );
-          if (!latest) return;
-          if (waitingForHook(latest)) {
-            if (latest.queuedHookStatusOrder !== undefined) return;
-          } else {
-            if (!hookCancelled || latest.queuedHookChatCreated) return;
-            await untilChatCreated();
-            if (!isCurrent()) return;
-            await saveMode();
-            if (!isCurrent()) return;
-          }
-        }
-        confirmFirstChatMode(key, chatId, mode);
-        if ((!waitingForCreation && source !== 'restore') || isLatest())
-          updateTab((current) => ({ ...current, approvalMode: mode }));
+        applyRendererMode(mode);
       });
-    chain.tail = transition;
-    approvalModeTransitions.set(transitionKey, chain);
+    approvalModeTransitions.set(transitionKey, transition);
     try {
       await transition;
     } finally {
-      if (isLatest()) {
+      if (approvalModeTransitions.get(transitionKey) === transition) {
         approvalModeTransitions.delete(transitionKey);
-        chain.restoreReason?.();
-        for (const settle of chain.waiters.splice(0)) settle(transition);
       }
     }
   },
@@ -814,18 +591,6 @@ export const createApprovalsSlice: StateCreator<
     options,
   ): Promise<ApprovalMode> => {
     const cacheKey = approvalDefaultCacheKey(projectId, worktreeId);
-    const withFallback = async (
-      result: Promise<ApprovalMode>,
-    ): Promise<ApprovalMode> => {
-      try {
-        return await result;
-      } catch {
-        if (options?.rejectOnFailure) return result;
-        return options?.forceFresh
-          ? 'ask'
-          : (get().approvalDefaultsCache[cacheKey] ?? 'ask');
-      }
-    };
     const generation = getApprovalDefaultsGeneration();
     const inFlight = inFlightApprovalDefaultFetches.get(cacheKey);
     if (
@@ -833,13 +598,16 @@ export const createApprovalsSlice: StateCreator<
       (inFlight?.forceFresh || inFlight?.generation === generation) &&
       inFlight.promise
     ) {
-      return withFallback(inFlight.promise);
+      return inFlight.promise;
     }
 
     const request: InFlightApprovalDefaultFetch = {
       generation,
       forceFresh: options?.forceFresh === true,
     };
+    // Publish the request before invoking IPC. A test double or unavailable
+    // bridge can throw synchronously, and the catch path must still recognize
+    // this as the current request instead of recursively starting fresh work.
     inFlightApprovalDefaultFetches.set(cacheKey, request);
 
     const fetchPromise = (async (): Promise<ApprovalMode> => {
@@ -863,7 +631,6 @@ export const createApprovalsSlice: StateCreator<
           if (options?.forceFresh === true) {
             return await get().fetchApprovalDefault(projectId, worktreeId, {
               forceFresh: true,
-              rejectOnFailure: true,
             });
           }
           return get().approvalDefaultsCache[cacheKey] ?? 'ask';
@@ -875,7 +642,7 @@ export const createApprovalsSlice: StateCreator<
           },
         }));
         return mode;
-      } catch (error) {
+      } catch {
         const currentGeneration = getApprovalDefaultsGeneration();
         const latestRequest = inFlightApprovalDefaultFetches.get(cacheKey);
         if (generation !== currentGeneration || latestRequest !== request) {
@@ -889,11 +656,10 @@ export const createApprovalsSlice: StateCreator<
           if (options?.forceFresh === true) {
             return await get().fetchApprovalDefault(projectId, worktreeId, {
               forceFresh: true,
-              rejectOnFailure: true,
             });
           }
         }
-        throw error;
+        return get().approvalDefaultsCache[cacheKey] ?? 'ask';
       } finally {
         if (inFlightApprovalDefaultFetches.get(cacheKey) === request) {
           inFlightApprovalDefaultFetches.delete(cacheKey);
@@ -902,6 +668,6 @@ export const createApprovalsSlice: StateCreator<
     })();
 
     request.promise = fetchPromise;
-    return withFallback(fetchPromise);
+    return fetchPromise;
   },
 });

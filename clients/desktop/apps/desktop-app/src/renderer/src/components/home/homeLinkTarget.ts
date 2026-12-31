@@ -6,53 +6,29 @@ import {
 import type {
   BranchEntry,
   GitHubRepoSummary,
+  LinearTicketSearchResult,
   ProbeCloneDestinationResponse,
   RepoSlug,
   ResolvePullRequestResponse,
   SidebarItem,
 } from '@canopy/desktop-shared/types';
-import {
-  issueTrackerLabel,
-  issueTrackerSearchFailureMessage,
-  issueTrackerSearchFailureNeedsConnection,
-  JIRA_ISSUE_TRACKER,
-  jiraIssueUrl,
-  LINEAR_ISSUE_TRACKER,
-  type IssueTrackerIssueSummary,
-  type IssueTrackerSearchFailure,
-  type IssueTrackerSearchResponse,
-} from '@canopy/protocol/issue-trackers';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import type { IssueTrackerConnection } from '@canopy/protocol/canopy-core/core/integration/issue-tracker-provider-id';
 import { extractIpcErrorMessage, extractIpcErrorName } from '@/lib/errors';
-import {
-  isIssueNamed,
-  issueSite,
-  matchIssue,
-  severalIssuesMessage,
-  type WantedIssue,
-} from '@/lib/issueTrackers';
-import {
-  isJiraOffered,
-  offeredIssueTrackers,
-  otherIssueTrackerShapes,
-} from '@/lib/offeredIssueTrackers';
 import { workspaceRepoPathForCreateFrom } from '@/lib/createFromSource';
-import {
-  isProjectIssueTrackerUndecided,
-  issueTrackerOf,
-  projectsUsingIssueTracker,
-} from '@/lib/projectIssueTracker';
-import { loadOrganizationIssueTrackers } from '@/stores/organizationIssueTrackerStore';
 import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
 import type { HomeBranchTarget } from '@/stores/homeComposerStore';
-import {
-  chosenHomeLinkStartPoint,
-  homeLinkChoicesFor,
-  type HomeLinkChoices,
-} from './homeLinkChoices';
+
+/**
+ * CAN-3606: a supported link in a chat-mode Home draft proposes a worktree
+ * destination. This module owns the pure selection, read-only resolution, and
+ * accepted-send materialization. Host effects arrive through injected deps so
+ * preview never changes the selected workspace, branch, or context.
+ */
 
 export const HOME_LINK_RESOLVE_DEBOUNCE_MS = 300;
+
+// ---------------------------------------------------------------------------
+// Selection
+// ---------------------------------------------------------------------------
 
 export type HomeLinkSelection =
   | { kind: 'none'; referenceKeys: string[] }
@@ -60,6 +36,10 @@ export type HomeLinkSelection =
       kind: 'single';
       key: string;
       reference: CreateFromLinkReference;
+      /**
+       * A Linear identifier typed without its URL. Ordinary prose (`GPT-4`)
+       * shares the shape; the user can dismiss the intent to send ordinary prose.
+       */
       bareIdentifier: boolean;
       referenceKeys: string[];
     }
@@ -71,15 +51,17 @@ export type HomeLinkSelection =
       referenceKeys: string[];
     };
 
+/**
+ * Picks the link the draft would use. Dismissed references are ignored, a
+ * chosen reference wins among several, and several distinct candidates are
+ * never narrowed silently.
+ */
 export function selectHomeLink(
   text: string,
   dismissedKeys: readonly string[],
   chosenKey: string | null,
 ): HomeLinkSelection {
-  const extracted = extractCreateFromReferences(
-    text,
-    otherIssueTrackerShapes(),
-  );
+  const extracted = extractCreateFromReferences(text);
   const referenceKeys = extracted.references.map((reference) => reference.key);
   const incompleteKey = `incomplete:${text}`;
   if (!extracted.complete) referenceKeys.push(incompleteKey);
@@ -98,7 +80,7 @@ export function selectHomeLink(
       kind: 'single',
       key: chosen.key,
       reference: chosen,
-      bareIdentifier: isBareIdentifier(chosen),
+      bareIdentifier: isBareLinearIdentifier(text, chosen),
       referenceKeys,
     };
   }
@@ -109,7 +91,7 @@ export function selectHomeLink(
       kind: 'single',
       key: active[0].key,
       reference: active[0],
-      bareIdentifier: isBareIdentifier(active[0]),
+      bareIdentifier: isBareLinearIdentifier(text, active[0]),
       referenceKeys,
     };
   }
@@ -122,14 +104,16 @@ export function selectHomeLink(
   };
 }
 
-function isBareIdentifier(reference: CreateFromLinkReference): boolean {
-  return reference.kind === 'issue' && reference.providerId === null;
-}
-
-type LinkedIssueReference = Extract<CreateFromLinkReference, { kind: 'issue' }>;
-
-function isOneSitesIssue({ key, site }: LinkedIssueReference): boolean {
-  return Boolean(site) && key.endsWith(`@${site}`);
+function isBareLinearIdentifier(
+  text: string,
+  reference: CreateFromLinkReference,
+): boolean {
+  if (reference.kind !== 'linear') return false;
+  // Identifiers are `[A-Z][A-Z0-9]*-\d+`, so they are regex-safe.
+  return !new RegExp(
+    `linear\\.app/[^\\s/]+/issue/${reference.identifier}(?![0-9])`,
+    'i',
+  ).test(text);
 }
 
 export function describeHomeLinkReference(
@@ -140,13 +124,12 @@ export function describeHomeLinkReference(
       return `${reference.owner}/${reference.repo}#${reference.number}`;
     case 'repository':
       return `${reference.owner}/${reference.repo}`;
-    case 'issue':
-      return isOneSitesIssue(reference)
-        ? `${reference.identifier} (${reference.site})`
-        : reference.identifier;
+    case 'linear':
+      return reference.identifier;
   }
 }
 
+/** Dismissals only outlive edits while their reference stays in the draft. */
 export function pruneDismissedHomeLinkKeys(
   dismissedKeys: readonly string[],
   referenceKeys: readonly string[],
@@ -155,12 +138,15 @@ export function pruneDismissedHomeLinkKeys(
   return dismissedKeys.filter((key) => present.has(key));
 }
 
+// ---------------------------------------------------------------------------
+// Resolution
+// ---------------------------------------------------------------------------
+
 export type HomeLinkPendingBranch =
   | { kind: 'default-branch' }
   | { kind: 'pr'; number: number; url: string }
   | {
-      kind: 'issue';
-      providerId: string;
+      kind: 'linear-issue';
       identifier: string;
       title: string;
       branchName: string;
@@ -174,12 +160,6 @@ export interface HomeLinkRepository {
   isArchived: boolean;
 }
 
-export interface HomeLinkStartPoints {
-  issueKey: string;
-  selectedKey: string;
-  options: { key: string; label: string }[];
-}
-
 export type HomeLinkPlan =
   | {
       kind: 'existing-project';
@@ -188,35 +168,18 @@ export type HomeLinkPlan =
       branchTarget: HomeBranchTarget;
       repositoryKey?: string;
       repoPath?: string;
-      issueContext?: HomeLinkIssueContext;
-      startPoints?: HomeLinkStartPoints;
-      issueFrom?: HomeLinkIssueSite;
+      linearIssue?: HomeLinkIssueContext;
     }
   | {
       kind: 'create-project';
       repository: HomeLinkRepository;
       pending: HomeLinkPendingBranch;
-      issueContext?: HomeLinkIssueContext;
-      startPoints?: HomeLinkStartPoints;
-      choices?: HomeLinkChoices;
-      issueFrom?: HomeLinkIssueSite;
-      origin?: HomeLinkOrigin;
+      linearIssue?: HomeLinkIssueContext;
     };
 
-export interface HomeLinkIssueSite {
-  identifier: string;
-  site: string;
-  linkSite?: string;
-}
-
-export interface HomeLinkOrigin {
-  site: string | null;
-  keepsIssue: boolean;
-}
-
 export type HomeLinkIssueContext = Pick<
-  IssueTrackerIssueSummary,
-  'providerId' | 'id' | 'identifier' | 'title' | 'description' | 'url'
+  LinearTicketSearchResult,
+  'identifier' | 'title' | 'description' | 'url'
 >;
 
 export function homeLinkPromptWithIssueContext(
@@ -227,7 +190,7 @@ export function homeLinkPromptWithIssueContext(
   return [
     prompt,
     '',
-    `${issueTrackerLabel(issue.providerId)} issue ${issue.identifier}: ${issue.title}`,
+    `Linear issue ${issue.identifier}: ${issue.title}`,
     issue.url,
     issue.description ?? '',
   ].join('\n');
@@ -236,29 +199,21 @@ export function homeLinkPromptWithIssueContext(
 export type HomeLinkAction =
   | { kind: 'retry' }
   | { kind: 'connect-github' }
+  /** Offer the GitHub sign-in, for a credential failure (CAN-4466). */
   | { kind: 'sign-in-github' }
-  | { kind: 'connect-issue-tracker'; providerId: string }
+  | { kind: 'connect-linear' }
   | { kind: 'choose-project' }
-  | {
-      kind: 'use-project';
-      workspaceId: string;
-      label: string;
-      leavesLinks?: true;
-    }
-  | { kind: 'add-new-project'; issueProjectId?: string }
-  | { kind: 'choose-attachment'; issueKey: string; key: string; label: string }
+  | { kind: 'use-project'; workspaceId: string; label: string }
+  | { kind: 'add-new-project' }
+  | { kind: 'choose-attachment'; key: string; label: string }
   | { kind: 'switch-context'; workspaceId: string; label: string }
   | { kind: 'choose-reference'; key: string; label: string };
 
-interface HomeLinkBlock {
-  status: 'blocked';
-  message: string;
-  actions: HomeLinkAction[];
-}
-
-type HomeLinkOutcome = { status: 'ready'; plan: HomeLinkPlan } | HomeLinkBlock;
-
-export type HomeLinkResolution = HomeLinkOutcome | { status: 'inactive' };
+export type HomeLinkResolution =
+  | { status: 'ready'; plan: HomeLinkPlan }
+  /** Not a worktree intent after all; send as the draft would otherwise. */
+  | { status: 'inactive' }
+  | { status: 'blocked'; message: string; actions: HomeLinkAction[] };
 
 export type HomeLinkTargetState =
   | { status: 'idle' }
@@ -266,6 +221,11 @@ export type HomeLinkTargetState =
       status: 'resolving';
       key: string;
       fingerprint: string;
+      /**
+       * The last destination shown for this same link, kept while an edit
+       * re-checks it so the project picker does not flicker. Display only:
+       * sending always waits for a current `ready` plan.
+       */
       previousPlan?: HomeLinkPlan;
     }
   | { status: 'inactive'; key: string; fingerprint: string }
@@ -281,7 +241,6 @@ export type HomeLinkTargetState =
       fingerprint: string;
       message: string;
       actions: HomeLinkAction[];
-      previousPlan?: HomeLinkPlan;
     }
   | {
       status: 'submitting';
@@ -296,16 +255,26 @@ export const IDLE_HOME_LINK_TARGET: HomeLinkTargetState = { status: 'idle' };
 
 export interface HomeLinkResolveContext {
   workspaceId: string | null;
+  /** True only when the user picked the project, not MRU or fallback. */
   workspaceSelectionExplicit: boolean;
+  /**
+   * An agent's link create: a selected project that isn't connected to the
+   * link's repository yields to the one project that is, once fresh reads
+   * of both origins confirm it (CAN-9787).
+   */
   selectionYieldsToRepositoryMatch?: boolean;
+  /** Projects in the selected Personal/organization scope. */
   projects: readonly SidebarItem[];
+  /** Projects the user can reach only by switching context. */
   otherScopeProjects: readonly SidebarItem[];
+  /** A new project is Personal; organization scopes cannot create one here. */
   canCreatePersonalProject: boolean;
-  choices?: HomeLinkChoices | null;
-  onIssueTrackerChecked?: () => void;
+  chosenAttachmentKey?: string | null;
+  chosenAttachmentReferenceKey?: string | null;
 }
 
 export interface HomeLinkResolveDeps {
+  /** `fresh` skips the cached slug; the read replaces the cache entry. */
   getRepoSlug: (
     repoPath: string,
     options?: { fresh: true },
@@ -314,14 +283,11 @@ export interface HomeLinkResolveDeps {
     repoPath: string,
     reference: string,
   ) => Promise<ResolvePullRequestResponse>;
-  searchIssues: (
-    query: string,
-    projectId: string | null,
-    providerId?: string,
-  ) => Promise<IssueTrackerSearchResponse>;
+  searchLinearIssues: (query: string) => Promise<LinearTicketSearchResult[]>;
   listUserGitHubRepos: () => Promise<GitHubRepoSummary[]>;
 }
 
+/** Inputs whose change makes an earlier resolution stale. */
 export function homeLinkFingerprint(input: {
   key: string;
   mode: string;
@@ -329,9 +295,6 @@ export function homeLinkFingerprint(input: {
   workspaceSelectionExplicit: boolean;
   scopeKey: string;
   projectsSignature: string;
-  issueTracker: IssueTrackerConnection | null;
-  issueTrackerUndecided: boolean;
-  jiraOffered: boolean;
   connectionGeneration: number;
   retryGeneration: number;
   draftRevision?: string;
@@ -343,9 +306,6 @@ export function homeLinkFingerprint(input: {
     input.workspaceSelectionExplicit,
     input.scopeKey,
     input.projectsSignature,
-    input.issueTracker,
-    input.issueTrackerUndecided,
-    input.jiraOffered,
     input.connectionGeneration,
     input.retryGeneration,
     input.draftRevision,
@@ -361,7 +321,6 @@ export function homeLinkProjectsSignature(
         project.id,
         workspaceRepoPathForCreateFrom(project) ?? '',
         JSON.stringify(project.owner),
-        JSON.stringify(project.issueTracker),
         project.name,
       ].join(':'),
     )
@@ -374,58 +333,30 @@ function slugKey(slug: RepoSlug): string {
 
 interface ProjectMatches {
   matches: SidebarItem[];
+  /** A code project whose origin could not be read. */
   unknown: boolean;
-  failedProjects: SidebarItem[];
+  unknownProjects: SidebarItem[];
 }
 
-type RepositoryRead = { key: string | null } | { failed: true };
-
-async function readRepository(
-  project: SidebarItem,
-  deps: Pick<HomeLinkResolveDeps, 'getRepoSlug'>,
-  fresh = false,
-): Promise<RepositoryRead> {
-  const repoPath = workspaceRepoPathForCreateFrom(project);
-  if (repoPath === null) return { key: null };
-  try {
-    const slug = await (fresh
-      ? deps.getRepoSlug(repoPath, { fresh: true })
-      : deps.getRepoSlug(repoPath));
-    return { key: slug ? slugKey(slug) : null };
-  } catch {
-    return { failed: true };
-  }
-}
-
+/**
+ * A project's repository key; null when it has no checkout, no GitHub origin
+ * or an unreadable one. `fresh` reads origin past the slug cache.
+ */
 async function readRepositoryKey(
   project: SidebarItem,
   deps: Pick<HomeLinkResolveDeps, 'getRepoSlug'>,
   fresh = false,
 ): Promise<string | null> {
-  const read = await readRepository(project, deps, fresh);
-  return 'failed' in read ? null : read.key;
-}
-
-function unreadableRepository(
-  project: SidebarItem,
-  otherActions: readonly HomeLinkAction[] = [],
-): HomeLinkBlock {
-  return blocked(
-    `Couldn’t read ${projectName(project)}’s repository. Try again.`,
-    [{ kind: 'retry' }, ...otherActions],
-  );
-}
-
-function unreadableSelection(
-  project: SidebarItem,
-  matches: readonly SidebarItem[] = [],
-): HomeLinkBlock {
-  return unreadableRepository(
-    project,
-    matches.length > 0
-      ? projectChoiceActions(matches)
-      : [{ kind: 'choose-project' }],
-  );
+  const repoPath = workspaceRepoPathForCreateFrom(project);
+  if (repoPath === null) return null;
+  try {
+    const slug = await (fresh
+      ? deps.getRepoSlug(repoPath, { fresh: true })
+      : deps.getRepoSlug(repoPath));
+    return slug ? slugKey(slug) : null;
+  } catch {
+    return null;
+  }
 }
 
 async function findProjectsForRepository(
@@ -433,31 +364,38 @@ async function findProjectsForRepository(
   repositoryKey: string,
   deps: Pick<HomeLinkResolveDeps, 'getRepoSlug'>,
 ): Promise<ProjectMatches> {
-  const readable = projects.filter(
-    (project) => workspaceRepoPathForCreateFrom(project) !== null,
-  );
-  const entries: { project: SidebarItem; read: RepositoryRead }[] = [];
-  for (let offset = 0; offset < readable.length; offset += 8) {
+  const entries: Array<{ project: SidebarItem; key: string | null } | null> =
+    [];
+  for (let offset = 0; offset < projects.length; offset += 8) {
     entries.push(
       ...(await Promise.all(
-        readable.slice(offset, offset + 8).map(async (project) => ({
-          project,
-          read: await readRepository(project, deps),
-        })),
+        projects
+          .slice(offset, offset + 8)
+          .map(
+            async (
+              project,
+            ): Promise<{ project: SidebarItem; key: string | null } | null> =>
+              workspaceRepoPathForCreateFrom(project) === null
+                ? null
+                : { project, key: await readRepositoryKey(project, deps) },
+          ),
       )),
     );
   }
-  const projectsWhere = (
-    matches: (read: RepositoryRead) => boolean,
-  ): SidebarItem[] =>
-    entries.filter(({ read }) => matches(read)).map(({ project }) => project);
-  const failedProjects = projectsWhere((read) => 'failed' in read);
+  const resolved = entries.filter(
+    (entry): entry is { project: SidebarItem; key: string | null } =>
+      entry !== null,
+  );
   return {
-    matches: projectsWhere(
-      (read) => 'key' in read && read.key === repositoryKey,
-    ),
-    unknown: entries.some(({ read }) => 'failed' in read || read.key === null),
-    failedProjects,
+    matches: resolved
+      .filter((entry) => entry.key === repositoryKey)
+      .map((entry) => entry.project),
+    // A null slug is a project without a GitHub origin or an unreadable one;
+    // either way it is not proof the repository is absent.
+    unknown: resolved.some((entry) => entry.key === null),
+    unknownProjects: resolved
+      .filter((entry) => entry.key === null)
+      .map((entry) => entry.project),
   };
 }
 
@@ -468,27 +406,32 @@ function projectName(project: SidebarItem): string {
 function projectChoiceActions(
   projects: readonly SidebarItem[],
 ): HomeLinkAction[] {
-  return projects.map((project): HomeLinkAction => ({
-    kind: 'use-project',
-    workspaceId: project.id,
-    label: `Use ${projectName(project)}`,
-  }));
+  return projects.map(
+    (project): HomeLinkAction => ({
+      kind: 'use-project',
+      workspaceId: project.id,
+      label: `Use ${projectName(project)}`,
+    }),
+  );
 }
 
 function blocked(
   message: string,
   actions: HomeLinkAction[] = [],
-): HomeLinkBlock {
+): HomeLinkResolution {
   return { status: 'blocked', message, actions };
 }
 
-function classifyGitHubError(error: unknown): HomeLinkBlock {
+function classifyGitHubError(error: unknown): HomeLinkResolution {
   const message = extractIpcErrorMessage(error);
   if (/rate limit|429|too many requests/i.test(message)) {
     return blocked('GitHub is rate limiting requests. Try again shortly.', [
       { kind: 'retry' },
     ]);
   }
+  // Offline catalog copy says "connection"; that is not a login failure.
+  // "log in" is the copy's wording since 2026-12-02; "sign in" stays for
+  // older hosts and GitHub's own text.
   if (
     /auth|token|credential|connect(?!ion)|401|sign in|log in/i.test(message)
   ) {
@@ -516,7 +459,7 @@ async function branchTargetForExistingProject(
   if (pending.kind === 'default-branch') {
     return { ok: true, branchTarget: { kind: 'new-worktree' } };
   }
-  if (pending.kind === 'issue') {
+  if (pending.kind === 'linear-issue') {
     return { ok: true, branchTarget: pending };
   }
   const repoPath = workspaceRepoPathForCreateFrom(project);
@@ -548,7 +491,7 @@ async function readyForProject(
   pending: HomeLinkPendingBranch,
   deps: HomeLinkResolveDeps,
   repositoryKey?: string,
-): Promise<HomeLinkOutcome> {
+): Promise<HomeLinkResolution> {
   const result = await branchTargetForExistingProject(project, pending, deps);
   if (!result.ok) return blocked(result.message, [{ kind: 'retry' }]);
   return {
@@ -564,25 +507,33 @@ async function readyForProject(
   };
 }
 
+/**
+ * The only place an agent's link create leaves the selected project
+ * (CAN-9787). Cached slugs can be minutes old, so both origins are read
+ * again: the link goes to `candidate` only when the selection is freshly a
+ * non-match and the candidate freshly a match. An unreadable or changed
+ * origin blocks with a retry; the fresh reads refresh the cache, so the
+ * retry resolves against current origins.
+ */
 async function yieldSelectionToRepositoryMatch(
   selected: SidebarItem,
   candidate: SidebarItem,
   repository: ParsedGitHubRepositoryReference,
   pending: HomeLinkPendingBranch,
   deps: HomeLinkResolveDeps,
-): Promise<HomeLinkOutcome> {
-  const [selectedRead, candidateKey] = await Promise.all([
-    readRepository(selected, deps, true),
+): Promise<HomeLinkResolution> {
+  const [selectedKey, candidateKey] = await Promise.all([
+    readRepositoryKey(selected, deps, true),
     readRepositoryKey(candidate, deps, true),
   ]);
-  if ('failed' in selectedRead) {
-    return unreadableSelection(
-      selected,
-      candidateKey === repository.repositoryKey ? [candidate] : [],
-    );
-  }
-  if (selectedRead.key === repository.repositoryKey) {
+  if (selectedKey === repository.repositoryKey) {
     return readyForProject(selected, pending, deps, repository.repositoryKey);
+  }
+  if (selectedKey === null) {
+    return blocked(
+      `Couldn’t read ${projectName(selected)}’s repository. Try again.`,
+      [{ kind: 'retry' }],
+    );
   }
   if (candidateKey !== repository.repositoryKey) {
     return blocked(
@@ -598,9 +549,9 @@ async function resolveRepositoryDestination(
   pending: HomeLinkPendingBranch,
   context: HomeLinkResolveContext,
   deps: HomeLinkResolveDeps,
-): Promise<HomeLinkOutcome> {
+): Promise<HomeLinkResolution> {
   const repoLabel = `${repository.owner}/${repository.repo}`;
-  const { matches, unknown, failedProjects } = await findProjectsForRepository(
+  const { matches, unknown, unknownProjects } = await findProjectsForRepository(
     context.projects,
     repository.repositoryKey,
     deps,
@@ -636,8 +587,15 @@ async function resolveRepositoryDestination(
       deps,
     );
   }
-  if (explicitCodeProject && failedProjects.includes(explicitCodeProject)) {
-    return unreadableSelection(explicitCodeProject, matches);
+  if (
+    context.selectionYieldsToRepositoryMatch === true &&
+    explicitCodeProject &&
+    unknownProjects.includes(explicitCodeProject)
+  ) {
+    return blocked(
+      `Couldn’t read ${projectName(explicitCodeProject)}’s repository. Try again.`,
+      [{ kind: 'retry' }],
+    );
   }
   if (explicitCodeProject) {
     return blocked(
@@ -670,11 +628,13 @@ async function resolveRepositoryDestination(
   if (elsewhere.matches.length > 0) {
     return blocked(
       `${repoLabel} is already a project in another context. Switch context to use it.`,
-      elsewhere.matches.map((project): HomeLinkAction => ({
-        kind: 'switch-context',
-        workspaceId: project.id,
-        label: `Switch context for ${projectName(project)}`,
-      })),
+      elsewhere.matches.map(
+        (project): HomeLinkAction => ({
+          kind: 'switch-context',
+          workspaceId: project.id,
+          label: `Switch context for ${projectName(project)}`,
+        }),
+      ),
     );
   }
   if (elsewhere.unknown) {
@@ -696,6 +656,8 @@ async function resolveRepositoryDestination(
   } catch (error: unknown) {
     return classifyGitHubError(error);
   }
+  // The listing is capped and cached, so absence is not proof of denied
+  // access. Cloning remains the authoritative access check.
   const summary = summaries.find(
     (candidate) => candidate.fullName.toLowerCase() === repoLabel,
   );
@@ -725,630 +687,137 @@ async function resolveRepositoryDestination(
   };
 }
 
-type IssueLookup =
-  | { status: 'found'; issue: IssueTrackerIssueSummary }
-  | { status: 'blocked' | 'missing'; resolution: HomeLinkBlock };
-
-function issueBranchOf(
-  issue: IssueTrackerIssueSummary,
-): Extract<HomeLinkPendingBranch, { kind: 'issue' }> {
-  return {
-    kind: 'issue',
-    providerId: issue.providerId,
+async function resolveLinearDestination(
+  identifier: string,
+  context: HomeLinkResolveContext,
+  deps: HomeLinkResolveDeps,
+): Promise<HomeLinkResolution> {
+  let results: LinearTicketSearchResult[];
+  try {
+    results = await deps.searchLinearIssues(identifier);
+  } catch (error: unknown) {
+    const message = extractIpcErrorMessage(error);
+    return blocked(
+      message,
+      /connect|auth|credential|token/i.test(message)
+        ? [{ kind: 'connect-linear' }, { kind: 'retry' }]
+        : [{ kind: 'retry' }],
+    );
+  }
+  const issue = results.find(
+    (candidate) => candidate.identifier.toUpperCase() === identifier,
+  );
+  if (!issue) {
+    return blocked(
+      `Couldn’t find ${identifier} in Linear. Check that Linear is connected and you can open the issue.`,
+      [{ kind: 'connect-linear' }, { kind: 'retry' }],
+    );
+  }
+  const linearBranch: HomeLinkPendingBranch = {
+    kind: 'linear-issue',
     identifier: issue.identifier,
     title: issue.title,
     branchName: issue.branchName,
   };
-}
-
-function issueContextOf(issue: IssueTrackerIssueSummary): HomeLinkIssueContext {
-  return {
-    providerId: issue.providerId,
-    id: issue.id,
+  const linearIssue: HomeLinkIssueContext = {
     identifier: issue.identifier,
     title: issue.title,
     description: issue.description,
     url: issue.url,
   };
-}
-
-function issueSiteToName(
-  issue: IssueTrackerIssueSummary,
-  origin: HomeLinkOrigin | undefined,
-  isKept: boolean,
-): { issueFrom?: HomeLinkIssueSite } {
-  const site = issueSite(issue);
-  if (site === null) return {};
-  const linkSite =
-    origin && origin.site !== null && origin.site !== site
-      ? { linkSite: origin.site }
-      : undefined;
-  return isKept || linkSite || issue.providerId !== LINEAR_ISSUE_TRACKER.id
-    ? { issueFrom: { identifier: issue.identifier, site, ...linkSite } }
-    : {};
-}
-
-function isOnlyOnLinkSite(
-  linked: Pick<IssueTrackerIssueSummary, 'url'>,
-  other: Pick<IssueTrackerIssueSummary, 'url'>,
-  origin: HomeLinkOrigin | undefined,
-): boolean {
-  const linkSite = origin?.site;
-  const otherSite = issueSite(other);
-  return (
-    Boolean(linkSite) &&
-    issueSite(linked) === linkSite &&
-    otherSite !== null &&
-    otherSite !== linkSite
-  );
-}
-
-function issueKeyOf(
-  issue: Pick<IssueTrackerIssueSummary, 'providerId' | 'id'>,
-): string {
-  return `${issue.providerId}:${issue.id}`;
-}
-
-function isSameIssue(
-  a: Pick<IssueTrackerIssueSummary, 'providerId' | 'id'>,
-  b: Pick<IssueTrackerIssueSummary, 'providerId' | 'id'>,
-): boolean {
-  return issueKeyOf(a) === issueKeyOf(b);
-}
-
-async function lookUpLinkedIssue(
-  providerId: string,
-  identifier: string,
-  projectId: string | null,
-  deps: HomeLinkResolveDeps,
-  wanted: WantedIssue,
-  keepsToProject = false,
-): Promise<IssueLookup> {
-  const connect: HomeLinkAction = { kind: 'connect-issue-tracker', providerId };
-  const link =
-    providerId === JIRA_ISSUE_TRACKER.id && wanted.onlySite && wanted.site
-      ? jiraIssueUrl(wanted.site, identifier)
-      : null;
-  let response: IssueTrackerSearchResponse;
-  try {
-    response = await deps.searchIssues(
-      link ?? identifier,
-      projectId,
-      keepsToProject ? undefined : providerId,
-    );
-  } catch (error: unknown) {
-    const message = extractIpcErrorMessage(error);
-    return {
-      status: 'blocked',
-      resolution: blocked(
-        message,
-        /connect|auth|credential|token/i.test(message)
-          ? [connect, { kind: 'retry' }]
-          : [{ kind: 'retry' }],
-      ),
-    };
-  }
-  const match = matchIssue(
-    response.issues.filter(
-      (candidate) =>
-        candidate.providerId === providerId &&
-        isIssueNamed(candidate, identifier),
-    ),
-    wanted,
-  );
-  if (match.status === 'one') return { status: 'found', issue: match.issue };
-  if (match.status === 'several') {
-    return {
-      status: 'blocked',
-      resolution: blocked(severalIssuesMessage(identifier, match.issues)),
-    };
-  }
-  const failure = response.failures.find(
-    (candidate) => candidate.providerId === providerId,
-  );
-  if (failure) {
-    return {
-      status: 'blocked',
-      resolution: blocked(
-        issueTrackerSearchFailureMessage(failure),
-        issueTrackerSearchFailureNeedsConnection(failure)
-          ? [connect, { kind: 'retry' }]
-          : [{ kind: 'retry' }],
-      ),
-    };
-  }
-  const label = issueTrackerLabel(providerId);
-  return {
-    status: 'missing',
-    resolution: blocked(
-      `Couldn’t find ${identifier} in ${label}. Check that ${label} is connected and you can open the issue.`,
-      [connect, { kind: 'retry' }],
-    ),
-  };
-}
-
-function issueProjectIdOf(context: HomeLinkResolveContext): string | null {
-  if (context.workspaceSelectionExplicit) return context.workspaceId;
-  const decision = context.choices?.project;
-  return decision?.kind === 'add-repository' &&
-    context.projects.some((project) => project.id === decision.projectId)
-    ? decision.projectId
-    : null;
-}
-
-async function resolveIssueDestination(
-  providerId: string,
-  identifier: string,
-  wanted: WantedIssue,
-  chosenByProject: boolean,
-  context: HomeLinkResolveContext,
-  deps: HomeLinkResolveDeps,
-): Promise<HomeLinkResolution> {
-  const lookedUpProjectId = issueProjectIdOf(context);
-  const lookup = await lookUpLinkedIssue(
-    providerId,
-    identifier,
-    lookedUpProjectId,
-    deps,
-    wanted,
-    chosenByProject,
-  );
-  if (lookup.status === 'missing' && chosenByProject)
-    return { status: 'inactive' };
-  if (lookup.status !== 'found') return lookup.resolution;
-  return planFoundIssue(
-    lookup.issue,
-    lookedUpProjectId,
-    context,
-    deps,
-    chosenByProject
-      ? undefined
-      : { site: wanted.site ?? null, keepsIssue: wanted.onlySite === true },
-  );
-}
-
-function trackerNames(
-  providerIds: readonly string[],
-  joiner: 'and' | 'or',
-): string {
-  return providerIds.map(issueTrackerLabel).join(` ${joiner} `);
-}
-
-function connectActions(
-  failures: readonly IssueTrackerSearchFailure[],
-): HomeLinkAction[] {
-  return [
-    ...failures
-      .filter(issueTrackerSearchFailureNeedsConnection)
-      .map(({ providerId }): HomeLinkAction => ({
-        kind: 'connect-issue-tracker',
-        providerId,
-      })),
-    { kind: 'retry' },
-  ];
-}
-
-function unresolvedIssueKey(
-  identifier: string,
-  failures: readonly IssueTrackerSearchFailure[],
-): HomeLinkBlock {
-  const unchecked = failures.filter(({ reason }) => reason !== 'not-connected');
-  if (unchecked.length > 0)
-    return blocked(
-      unchecked.map(issueTrackerSearchFailureMessage).join(' '),
-      connectActions(failures),
-    );
-  const searched = offeredIssueTrackers()
-    .map(({ id }) => id)
-    .filter((id) => !failures.some(({ providerId }) => providerId === id));
-  return searched.length === 0
-    ? blocked(
-        `Connect ${trackerNames(
-          failures.map(({ providerId }) => providerId),
-          'or',
-        )} to look up ${identifier}.`,
-        connectActions(failures),
-      )
-    : blocked(
-        `Couldn’t find ${identifier} in ${trackerNames(searched, 'or')}. Check that you can open the issue.`,
-        connectActions(failures),
-      );
-}
-
-async function resolveUnchosenIssueKey(
-  identifier: string,
-  context: HomeLinkResolveContext,
-  deps: HomeLinkResolveDeps,
-): Promise<HomeLinkResolution> {
-  const projectId = issueProjectIdOf(context);
-  let response: IssueTrackerSearchResponse;
-  try {
-    response = await deps.searchIssues(identifier, projectId);
-  } catch (error: unknown) {
-    reportClientAppError(error);
-    return blocked(extractIpcErrorMessage(error), [{ kind: 'retry' }]);
-  }
-  const { failures } = response;
-  const issues = response.issues.filter((issue) =>
-    isIssueNamed(issue, identifier),
-  );
-  const claimants = [...new Set(issues.map(({ providerId }) => providerId))];
-  if (claimants.length > 1)
-    return blocked(
-      `${identifier} is an issue in ${trackerNames(claimants, 'and')}. Use the issue’s link to choose one.`,
-    );
-  const match = matchIssue(issues);
-  if (match.status === 'none') return unresolvedIssueKey(identifier, failures);
-  const unchecked = failures.find(
-    ({ providerId, reason }) =>
-      reason !== 'not-connected' && !claimants.includes(providerId),
-  );
-  if (unchecked)
-    return blocked(
-      `${identifier} is an issue in ${trackerNames(claimants, 'and')}, but ${issueTrackerLabel(unchecked.providerId)} couldn’t be checked for it. ${issueTrackerSearchFailureMessage(unchecked)}`,
-      connectActions([unchecked]),
-    );
-  return match.status === 'several'
-    ? blocked(severalIssuesMessage(identifier, match.issues))
-    : planFoundIssue(match.issue, projectId, context, deps);
-}
-
-async function planIssueOfProject(
-  issue: IssueTrackerIssueSummary,
-  projectId: string,
-  context: HomeLinkResolveContext,
-  deps: HomeLinkResolveDeps,
-  origin: HomeLinkOrigin | undefined,
-): Promise<HomeLinkOutcome> {
-  const resolution = await planFoundIssue(
-    issue,
-    projectId,
-    {
-      ...context,
-      workspaceId: projectId,
-      workspaceSelectionExplicit: true,
-      selectionYieldsToRepositoryMatch: false,
-    },
-    deps,
-    origin,
-  );
-  if (
-    resolution.status !== 'blocked' ||
-    context.workspaceSelectionExplicit ||
-    !resolution.actions.some((action) => action.kind === 'use-project')
-  )
-    return resolution;
-  return {
-    ...resolution,
-    actions: [...resolution.actions, { kind: 'choose-project' }],
-  };
-}
-
-interface IssueStartPoint {
-  key: string;
-  repository: ParsedGitHubRepositoryReference | null;
-  pending: HomeLinkPendingBranch;
-  isLinked: boolean;
-}
-
-type LinkedRepository = Extract<
-  CreateFromLinkReference,
-  { kind: 'pr' | 'repository' }
->;
-
-function linkedRepositoriesOf(
-  issue: IssueTrackerIssueSummary,
-): LinkedRepository[] {
-  if (issue.attachmentsComplete !== true) return [];
-  const links = new Map<string, LinkedRepository>();
-  for (const attachment of issue.attachments ?? [])
-    for (const reference of extractCreateFromReferences(attachment.url)
-      .references)
-      if (reference.kind !== 'issue') links.set(reference.key, reference);
-  return [...links.values()];
-}
-
-function issueStartPoints(
-  issue: IssueTrackerIssueSummary,
-  links: readonly LinkedRepository[],
-): IssueStartPoint[] {
-  const issueBranch = issueBranchOf(issue);
-  const pullRequests = links.flatMap((link): IssueStartPoint[] =>
-    link.kind === 'pr'
-      ? [
-          {
-            key: link.key,
-            repository: link,
-            pending: { kind: 'pr', number: link.number, url: link.url },
-            isLinked: true,
-          },
-        ]
-      : [],
-  );
-  const repositories = new Map(links.map((link) => [link.repositoryKey, link]));
-  if (repositories.size === 0)
-    return [
-      {
-        key: 'issue-branch',
-        repository: null,
-        pending: issueBranch,
-        isLinked: false,
-      },
-      {
-        key: 'new-branch',
-        repository: null,
-        pending: { kind: 'default-branch' },
-        isLinked: false,
-      },
-    ];
-  const branches = [...repositories.values()].map(
-    (repository): IssueStartPoint => ({
-      key: repository.repositoryKey,
-      repository,
-      pending: issueBranch,
-      isLinked: !pullRequests.some(
-        (pullRequest) =>
-          pullRequest.repository?.repositoryKey === repository.repositoryKey,
-      ),
-    }),
-  );
-  return [
-    ...pullRequests,
-    ...branches,
-    ...branches.map(({ key, repository }): IssueStartPoint => ({
-      key: `new:${key}`,
-      repository,
-      pending: { kind: 'default-branch' },
-      isLinked: false,
-    })),
-  ];
-}
-
-function linkedStartPointLabel({
-  repository,
-  pending,
-}: IssueStartPoint): string {
-  const repoLabel = repository ? `${repository.owner}/${repository.repo}` : '';
-  return pending.kind === 'pr' ? `${repoLabel}#${pending.number}` : repoLabel;
-}
-
-function startPointLabel(
-  { repository, pending }: IssueStartPoint,
-  destination: IssueStartPoint,
-): string {
-  const elsewhere =
-    repository &&
-    repository.repositoryKey !== destination.repository?.repositoryKey
-      ? ` in ${repository.owner}/${repository.repo}`
-      : '';
-  switch (pending.kind) {
-    case 'pr':
-      return `PR #${pending.number}${elsewhere}`;
-    case 'issue':
-      return `Branch ${pending.branchName}${elsewhere}`;
-    case 'default-branch':
-      return `New branch from the default branch${elsewhere}`;
-  }
-}
-
-function startPointsToOffer(
-  issue: IssueTrackerIssueSummary,
-  startPoints: readonly IssueStartPoint[],
-  selected: IssueStartPoint,
-  keepsToRepository: boolean,
-): HomeLinkStartPoints {
-  return {
-    issueKey: issueKeyOf(issue),
-    selectedKey: selected.key,
-    options: startPoints
-      .filter(
-        (startPoint) =>
-          startPoint.repository?.repositoryKey ===
-            selected.repository?.repositoryKey ||
-          (startPoint.isLinked && !keepsToRepository),
-      )
-      .map((startPoint) => ({
-        key: startPoint.key,
-        label: startPointLabel(startPoint, selected),
-      })),
-  };
-}
-
-async function offerWaysOut(
-  pendingOutcome: Promise<HomeLinkOutcome>,
-  explicitProject: SidebarItem | undefined,
-  issueProjectId: string | null,
-  start: IssueStartPoint,
-): Promise<HomeLinkOutcome> {
-  const outcome = await pendingOutcome;
-  if (outcome.status !== 'blocked') return outcome;
-  const addsProject = outcome.actions.some(
-    ({ kind }) => kind === 'add-new-project',
-  );
-  const usesProjects = outcome.actions.some(
-    ({ kind }) => kind === 'use-project',
-  );
-  if (!addsProject && !usesProjects) return outcome;
-  if (outcome.actions.some(({ kind }) => kind === 'retry')) return outcome;
-  const actions = outcome.actions.filter(
-    ({ kind }) => kind !== 'add-new-project',
-  );
-  let { message } = outcome;
-  if (explicitProject) {
-    const link = linkedStartPointLabel(start);
-    const useProject = `Use ${projectName(explicitProject)}`;
-    const nameIsTaken = actions.some(
-      (action) => action.kind === 'use-project' && action.label === useProject,
-    );
-    const label = nameIsTaken ? `${useProject} without ${link}` : useProject;
-    if (!nameIsTaken) message += ` “${label}” starts without ${link}.`;
-    actions.push({
-      kind: 'use-project',
-      workspaceId: explicitProject.id,
-      label,
-      leavesLinks: true,
-    });
-  }
-  if (addsProject)
-    actions.push({
-      kind: 'add-new-project',
-      ...(issueProjectId === null ? {} : { issueProjectId }),
-    });
-  return { ...outcome, message, actions };
-}
-
-async function planFoundIssue(
-  issue: IssueTrackerIssueSummary,
-  lookedUpProjectId: string | null,
-  context: HomeLinkResolveContext,
-  deps: HomeLinkResolveDeps,
-  origin?: HomeLinkOrigin,
-): Promise<HomeLinkOutcome> {
-  const { providerId } = issue;
-  const identifier = issue.identifier.toUpperCase();
-  const selected = context.projects.find(
-    (project) => project.id === context.workspaceId,
-  );
-  const explicitProject =
-    context.workspaceSelectionExplicit && selected?.type !== 'cowork'
-      ? selected
-      : undefined;
-
   async function withIssueContext(
-    pendingResolution: Promise<HomeLinkOutcome>,
-    startPoints: HomeLinkStartPoints,
-  ): Promise<HomeLinkOutcome> {
+    pendingResolution: Promise<HomeLinkResolution>,
+  ): Promise<HomeLinkResolution> {
     const resolution = await pendingResolution;
-    if (resolution.status !== 'ready') return resolution;
-    const { plan } = resolution;
-    const keepsIssue = origin?.keepsIssue === true;
-    if (plan.kind === 'create-project')
-      return {
-        ...resolution,
-        plan: {
-          ...plan,
-          issueContext: issueContextOf(issue),
-          startPoints,
-          ...(context.choices ? { choices: context.choices } : {}),
-          ...issueSiteToName(issue, origin, keepsIssue),
-          ...(origin ? { origin } : {}),
-        },
-      };
-    const withLinkedIssue = (isKept: boolean): HomeLinkOutcome => ({
-      ...resolution,
-      plan: {
-        ...plan,
-        issueContext: issueContextOf(issue),
-        startPoints,
-        ...issueSiteToName(issue, origin, isKept),
-      },
-    });
-    if (keepsIssue || plan.workspaceId === lookedUpProjectId)
-      return withLinkedIssue(keepsIssue);
-    const destination = await lookUpLinkedIssue(
-      providerId,
-      identifier,
-      plan.workspaceId,
-      deps,
-      { id: issue.id, site: origin?.site },
-    );
-    if (destination.status !== 'found') return destination.resolution;
-    if (!isSameIssue(destination.issue, issue))
-      return isOnlyOnLinkSite(issue, destination.issue, origin)
-        ? withLinkedIssue(true)
-        : planIssueOfProject(
-            destination.issue,
-            plan.workspaceId,
-            context,
-            deps,
-            origin,
-          );
-    return {
-      ...resolution,
-      plan: {
-        ...plan,
-        branchTarget:
-          plan.branchTarget.kind === 'issue'
-            ? issueBranchOf(destination.issue)
-            : plan.branchTarget,
-        issueContext: issueContextOf(destination.issue),
-        startPoints,
-        ...issueSiteToName(destination.issue, origin, false),
-      },
-    };
+    return resolution.status === 'ready'
+      ? { ...resolution, plan: { ...resolution.plan, linearIssue } }
+      : resolution;
   }
 
-  let links = linkedRepositoriesOf(issue);
-  const decision = context.choices?.project;
-  if (
-    explicitProject &&
-    decision?.kind === 'use-project' &&
-    decision.projectId === explicitProject.id &&
-    decision.leavesLinks
-  ) {
-    const read = await readRepository(explicitProject, deps);
-    if ('failed' in read) return unreadableSelection(explicitProject);
-    links = links.filter((link) => link.repositoryKey === read.key);
+  const prs = new Map<
+    string,
+    Extract<CreateFromLinkReference, { kind: 'pr' }>
+  >();
+  const repositories = new Map<string, ParsedGitHubRepositoryReference>();
+  for (const attachment of issue.attachments ?? []) {
+    for (const reference of extractCreateFromReferences(attachment.url)
+      .references) {
+      if (reference.kind === 'linear') continue;
+      repositories.set(reference.repositoryKey, reference);
+      if (reference.kind === 'pr') prs.set(reference.key, reference);
+    }
   }
-  const startPoints = issueStartPoints(issue, links);
-  const linked = startPoints.filter((startPoint) => startPoint.isLinked);
-  const chosen = chosenHomeLinkStartPoint(
-    context.choices,
-    issueKeyOf(issue),
-    startPoints,
-  );
-  if (!chosen && linked.length > 1) {
-    return blocked(
-      `${identifier} links to more than one ${linked.filter(({ pending }) => pending.kind === 'pr').length > 1 ? 'pull request' : 'repository'}. Choose which to use.`,
-      linked.map((startPoint): HomeLinkAction => ({
-        kind: 'choose-attachment',
-        issueKey: issueKeyOf(issue),
-        key: startPoint.key,
-        label: linkedStartPointLabel(startPoint),
-      })),
+  const complete = issue.attachmentsComplete === true;
+
+  if (complete && (prs.size > 1 || repositories.size > 1)) {
+    const candidates = Array.from(prs.values());
+    const prRepos = new Set(
+      candidates.map((candidate) => candidate.repositoryKey),
     );
-  }
-  const start = chosen ?? linked[0] ?? startPoints[0];
-  const offered = startPointsToOffer(
-    issue,
-    startPoints,
-    start,
-    explicitProject !== undefined,
-  );
-  if (start.repository) {
-    return withIssueContext(
-      offerWaysOut(
+    const choices: CreateFromLinkReference[] = [
+      ...candidates,
+      ...Array.from(repositories.values())
+        .filter((repository) => !prRepos.has(repository.repositoryKey))
+        .map(
+          (repository): CreateFromLinkReference => ({
+            ...repository,
+            kind: 'repository',
+            key: repository.repositoryKey,
+          }),
+        ),
+    ];
+    const chosen = choices.find(
+      (choice) =>
+        choice.key === context.chosenAttachmentKey &&
+        context.chosenAttachmentReferenceKey === `linear:${identifier}`,
+    );
+    if (chosen && chosen.kind !== 'linear') {
+      return withIssueContext(
         resolveRepositoryDestination(
-          start.repository,
-          start.pending,
+          chosen,
+          chosen.kind === 'pr'
+            ? { kind: 'pr', number: chosen.number, url: chosen.url }
+            : linearBranch,
           context,
           deps,
         ),
-        explicitProject,
-        lookedUpProjectId,
-        start,
-      ),
-      offered,
-    );
-  }
-  if (explicitProject) {
-    return withIssueContext(
-      readyForProject(explicitProject, start.pending, deps),
-      offered,
-    );
-  }
-  const taskProjects = context.projects.filter(
-    (project) => project.type !== 'cowork',
-  );
-  await loadOrganizationIssueTrackers(taskProjects);
-  const trackedBy = projectsUsingIssueTracker(taskProjects, issue);
-  if (trackedBy.length > 0) {
+      );
+    }
     return blocked(
-      trackedBy.length === 1
-        ? `${projectName(trackedBy[0])} uses ${issueTrackerLabel(providerId)}. Use it for ${identifier}, or choose another project.`
-        : `Choose a project for ${identifier}. These projects use ${issueTrackerLabel(providerId)}.`,
-      [...projectChoiceActions(trackedBy), { kind: 'choose-project' }],
+      `${identifier} links to more than one ${prs.size > 1 ? 'pull request' : 'repository'}. Choose which to use.`,
+      choices.map(
+        (choice): HomeLinkAction => ({
+          kind: 'choose-attachment',
+          key: choice.key,
+          label: describeHomeLinkReference(choice),
+        }),
+      ),
     );
+  }
+  const [repository] = Array.from(repositories.values());
+  const [pr] = Array.from(prs.values());
+  if (complete && repository) {
+    return withIssueContext(
+      resolveRepositoryDestination(
+        repository,
+        pr ? { kind: 'pr', number: pr.number, url: pr.url } : linearBranch,
+        context,
+        deps,
+      ),
+    );
+  }
+
+  // No unique repository evidence: an explicitly chosen code project is the
+  // user's answer. A lone or inherited project is never proof of ownership.
+  const selected = context.projects.find(
+    (project) => project.id === context.workspaceId,
+  );
+  if (
+    context.workspaceSelectionExplicit &&
+    selected !== undefined &&
+    selected.type !== 'cowork'
+  ) {
+    return withIssueContext(readyForProject(selected, linearBranch, deps));
   }
   return blocked(
     `Choose a project for ${identifier}. Its links don’t identify one repository.`,
@@ -1356,6 +825,7 @@ async function planFoundIssue(
   );
 }
 
+/** Several distinct candidates always need the user's choice. */
 export function ambiguousHomeLinkResolution(
   selection: Extract<HomeLinkSelection, { kind: 'ambiguous' }>,
 ): HomeLinkResolution {
@@ -1365,14 +835,17 @@ export function ambiguousHomeLinkResolution(
         ? 'This draft is too long to check for links. Shorten it or dismiss this suggestion.'
         : 'This draft has more links than can be checked. Choose one or dismiss this suggestion.'
       : 'This message has more than one link. Choose which to use for the worktree.',
-    selection.references.map((reference): HomeLinkAction => ({
-      kind: 'choose-reference',
-      key: reference.key,
-      label: describeHomeLinkReference(reference),
-    })),
+    selection.references.map(
+      (reference): HomeLinkAction => ({
+        kind: 'choose-reference',
+        key: reference.key,
+        label: describeHomeLinkReference(reference),
+      }),
+    ),
   );
 }
 
+/** Read-only: never clones, registers, selects, or switches context. */
 export async function resolveHomeLink(
   selection: HomeLinkSelection,
   context: HomeLinkResolveContext,
@@ -1400,52 +873,20 @@ export async function resolveHomeLink(
         context,
         deps,
       );
-    case 'issue': {
-      const choices = homeLinkChoicesFor(context.choices, selection.key);
-      const issueContext = { ...context, choices };
-      const issueProjectId = issueProjectIdOf(issueContext);
-      const selected = selection.bareIdentifier
-        ? context.projects.find((project) => project.id === issueProjectId)
-        : undefined;
-      if (selected) await loadOrganizationIssueTrackers([selected], 'none');
-      context.onIssueTrackerChecked?.();
-      if (selected && isProjectIssueTrackerUndecided(selected.id))
-        return blocked(
-          `Couldn’t check which issue tracker ${projectName(selected)} uses.`,
-          [{ kind: 'retry' }, { kind: 'choose-project' }],
-        );
-      const chosen = issueTrackerOf(selected);
-      if (selection.bareIdentifier && chosen === null && isJiraOffered())
-        return resolveUnchosenIssueKey(
-          reference.identifier,
-          issueContext,
-          deps,
-        );
-      const linkedTo = reference.providerId ?? LINEAR_ISSUE_TRACKER.id;
-      return resolveIssueDestination(
-        chosen?.providerId ?? linkedTo,
-        reference.identifier,
-        chosen
-          ? { site: chosen.site }
-          : {
-              site: reference.site,
-              onlySite:
-                linkedTo !== LINEAR_ISSUE_TRACKER.id ||
-                isOneSitesIssue(reference),
-            },
-        chosen !== null,
-        issueContext,
-        deps,
-      );
-    }
+    case 'linear':
+      return resolveLinearDestination(reference.identifier, context, deps);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Display
+// ---------------------------------------------------------------------------
 
 function describeBranchTarget(target: HomeBranchTarget): string {
   switch (target.kind) {
     case 'pr':
       return `PR #${target.number} (${target.headRefName})`;
-    case 'issue':
+    case 'linear-issue':
       return `${target.identifier} (${target.branchName})`;
     case 'branch':
       return target.branchName;
@@ -1461,47 +902,35 @@ function describePending(pending: HomeLinkPendingBranch): string {
       return 'the default branch';
     case 'pr':
       return `PR #${pending.number}`;
-    case 'issue':
+    case 'linear-issue':
       return `${pending.identifier} (${pending.branchName})`;
   }
-}
-
-function describeIssueSite({
-  issueFrom,
-}: Pick<HomeLinkPlan, 'issueFrom'>): string[] {
-  if (!issueFrom || !isJiraOffered()) return [];
-  const { identifier, site, linkSite } = issueFrom;
-  return [
-    `Uses ${identifier} from ${site}.`,
-    ...(linkSite ? [`The link names ${linkSite}.`] : []),
-  ];
 }
 
 export function describeHomeLinkPlan(plan: HomeLinkPlan): {
   label: string;
   detail?: string;
 } {
-  const siteDetail = describeIssueSite(plan);
   if (plan.kind === 'existing-project') {
     return {
       label: `New worktree on ${describeBranchTarget(plan.branchTarget)} in ${plan.workspaceName}`,
-      ...(siteDetail.length > 0 ? { detail: siteDetail.join(' ') } : {}),
     };
   }
   const repoLabel = `${plan.repository.owner}/${plan.repository.repo}`;
-  const adds = `Adds ${repoLabel} as a Personal project${
-    plan.repository.isArchived ? ' (archived repository)' : ''
-  }${plan.pending.kind === 'pr' ? '. Validates the PR after checkout before creating the worktree.' : ''}`;
   return {
     label: `New worktree on ${describePending(plan.pending)} in ${repoLabel}`,
-    detail:
-      siteDetail.length > 0
-        ? [adds.endsWith('.') ? adds : `${adds}.`, ...siteDetail].join(' ')
-        : adds,
+    detail: `Adds ${repoLabel} as a Personal project${
+      plan.repository.isArchived ? ' (archived repository)' : ''
+    }${plan.pending.kind === 'pr' ? '. Validates the PR after checkout before creating the worktree.' : ''}`,
   };
 }
 
+// ---------------------------------------------------------------------------
+// Materialization
+// ---------------------------------------------------------------------------
+
 export interface HomeLinkMaterializeDeps extends HomeLinkResolveDeps {
+  /** Current projects in the selected scope, read fresh at submission. */
   getProjects: () => readonly SidebarItem[];
   canCreatePersonalProject: () => boolean;
   getDefaultCloneDirectory: () => Promise<string>;
@@ -1509,7 +938,9 @@ export interface HomeLinkMaterializeDeps extends HomeLinkResolveDeps {
     remoteUrl: string;
     destinationDir: string;
   }) => Promise<ProbeCloneDestinationResponse>;
+  /** Registers an existing checkout and reloads projects. */
   addLocalRepo: (repoPath: string) => Promise<string | null>;
+  /** Clones as a tracked clone job and reloads projects. */
   addRemoteRepo: (
     remoteUrl: string,
     destinationDir: string,
@@ -1529,18 +960,16 @@ export type HomeLinkMaterializeResult =
       workspaceId: string;
       branchTarget: HomeBranchTarget;
       branches: BranchEntry[];
-      issueContext?: HomeLinkIssueContext;
     }
   | {
       ok: false;
       message: string;
       retryable: boolean;
+      /** The clone failed on GitHub credentials that a sign-in can fix. */
       githubAuthFailure?: true;
-      connectIssueTracker?: string;
-      needsChoice?: true;
-      actions?: HomeLinkAction[];
     };
 
+/** Repositories this renderer is currently adding, to stop duplicate sends. */
 const repositoriesBeingAdded = new Set<string>();
 
 async function finishWithProject(
@@ -1568,7 +997,7 @@ async function finishWithProject(
     };
   }
   let branches: BranchEntry[] = [];
-  if (result.branchTarget.kind === 'issue') {
+  if (result.branchTarget.kind === 'linear-issue') {
     try {
       branches = await deps.listBranches(project.id);
     } catch {
@@ -1583,84 +1012,11 @@ async function finishWithProject(
   };
 }
 
-const ACTIONS_WITHOUT_A_CHOICE: ReadonlySet<HomeLinkAction['kind']> = new Set([
-  'retry',
-  'connect-github',
-  'sign-in-github',
-  'connect-issue-tracker',
-]);
-
-function blockedMaterialize(block: HomeLinkBlock): HomeLinkMaterializeResult {
-  const connect = block.actions.find(
-    (action) => action.kind === 'connect-issue-tracker',
-  );
-  const needsChoice = block.actions.some(
-    (action) => !ACTIONS_WITHOUT_A_CHOICE.has(action.kind),
-  );
-  return {
-    ok: false,
-    message: block.message,
-    retryable: block.actions.some((action) => action.kind === 'retry'),
-    actions: block.actions,
-    ...(connect ? { connectIssueTracker: connect.providerId } : {}),
-    ...(needsChoice ? { needsChoice } : {}),
-  };
-}
-
-async function finishWithExistingProject(
-  project: SidebarItem,
-  plan: Extract<HomeLinkPlan, { kind: 'create-project' }>,
-  deps: HomeLinkMaterializeDeps,
-): Promise<HomeLinkMaterializeResult> {
-  const { pending, issueContext, origin } = plan;
-  if (!issueContext) return finishWithProject(project, pending, deps, false);
-  const keepIssue = async (): Promise<HomeLinkMaterializeResult> => {
-    const kept = await finishWithProject(project, pending, deps, false);
-    return kept.ok ? { ...kept, issueContext } : kept;
-  };
-  if (origin?.keepsIssue) return keepIssue();
-  const lookup = await lookUpLinkedIssue(
-    issueContext.providerId,
-    issueContext.identifier.toUpperCase(),
-    project.id,
-    deps,
-    { id: issueContext.id, site: origin?.site },
-  );
-  if (lookup.status !== 'found') return blockedMaterialize(lookup.resolution);
-  if (!isSameIssue(lookup.issue, issueContext)) {
-    if (isOnlyOnLinkSite(issueContext, lookup.issue, origin))
-      return keepIssue();
-    const resolution = await planIssueOfProject(
-      lookup.issue,
-      project.id,
-      {
-        workspaceId: project.id,
-        workspaceSelectionExplicit: false,
-        projects: [project],
-        otherScopeProjects: [],
-        canCreatePersonalProject: false,
-        choices: plan.choices,
-      },
-      deps,
-      origin,
-    );
-    if (resolution.status === 'blocked') return blockedMaterialize(resolution);
-    const replanned = await materializeHomeLinkPlan(resolution.plan, deps);
-    return replanned.ok
-      ? { ...replanned, issueContext: resolution.plan.issueContext }
-      : replanned;
-  }
-  const result = await finishWithProject(
-    project,
-    pending.kind === 'issue' ? issueBranchOf(lookup.issue) : pending,
-    deps,
-    false,
-  );
-  return result.ok
-    ? { ...result, issueContext: issueContextOf(lookup.issue) }
-    : result;
-}
-
+/**
+ * Turns an accepted plan into an explicit `{ workspaceId, branchTarget }`.
+ * Reuses a project registered since preview; never deletes a project or a
+ * checkout it registered when a later step fails.
+ */
 export async function materializeHomeLinkPlan(
   plan: HomeLinkPlan,
   deps: HomeLinkMaterializeDeps,
@@ -1683,14 +1039,13 @@ export async function materializeHomeLinkPlan(
       };
     }
     const repoPath = workspaceRepoPathForCreateFrom(project);
-    const read = plan.repositoryKey
-      ? await readRepository(project, deps)
-      : null;
-    if (read && 'failed' in read)
-      return blockedMaterialize(unreadableRepository(project));
     if (
       (plan.repoPath && plan.repoPath !== repoPath) ||
-      (read && read.key !== plan.repositoryKey)
+      (plan.repositoryKey &&
+        (!repoPath ||
+          slugKey(
+            (await deps.getRepoSlug(repoPath)) ?? { owner: '', repo: '' },
+          ) !== plan.repositoryKey))
     ) {
       return {
         ok: false,
@@ -1712,7 +1067,7 @@ export async function materializeHomeLinkPlan(
       );
     }
     let branches: BranchEntry[] = [];
-    if (plan.branchTarget.kind === 'issue') {
+    if (plan.branchTarget.kind === 'linear-issue') {
       try {
         branches = await deps.listBranches(project.id);
       } catch {
@@ -1753,7 +1108,7 @@ export async function materializeHomeLinkPlan(
       retryable: true,
     };
   if (recheck.matches.length === 1) {
-    return finishWithExistingProject(recheck.matches[0], plan, deps);
+    return finishWithProject(recheck.matches[0], pending, deps, false);
   }
   if (recheck.matches.length > 1) {
     return {
@@ -1804,7 +1159,7 @@ export async function materializeHomeLinkPlan(
       deps,
     );
     if (latest.matches.length === 1)
-      return await finishWithExistingProject(latest.matches[0], plan, deps);
+      return await finishWithProject(latest.matches[0], pending, deps, false);
     if (latest.unknown || latest.matches.length > 1)
       return {
         ok: false,
@@ -1834,6 +1189,8 @@ export async function materializeHomeLinkPlan(
       deps.onProgress?.(`Adding ${repoLabel}…`);
       workspaceId = await deps.addLocalRepo(probe.reusablePath);
     } else {
+      // A conflicting directory is never overwritten: the clone backend
+      // chooses a de-duplicated destination for an occupied name.
       deps.onProgress?.(`Cloning ${repoLabel}…`);
       const jobId = deps.createJobId();
       const cancel = (): void => {

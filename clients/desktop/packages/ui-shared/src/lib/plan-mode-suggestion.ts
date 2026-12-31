@@ -1,10 +1,23 @@
+/**
+ * The composer's plan-mode suggestion heuristic (CAN-4008): does a draft read
+ * like a long, multi-step task? Intentionally simple and English-oriented.
+ * Long ordinary prose alone does not qualify; pasted unfenced logs and
+ * punctuation can still produce false positives. Matching is linear in the
+ * input length.
+ */
+
+/** A long prompt qualifies with at least this many sequencing signals. */
 export const PLAN_MODE_SUGGESTION_LONG_WORDS = 80;
 export const PLAN_MODE_SUGGESTION_LONG_STEP_SIGNALS = 3;
+/** A shorter prompt qualifies with at least this many list items. */
 export const PLAN_MODE_SUGGESTION_LIST_WORDS = 40;
 export const PLAN_MODE_SUGGESTION_LIST_ITEMS = 3;
+/** More nonempty sentences than this add one sequencing signal. */
 export const PLAN_MODE_SUGGESTION_SENTENCES = 4;
+/** Quiet time after the last text change before a draft is evaluated. */
 export const PLAN_MODE_SUGGESTION_DEBOUNCE_MS = 600;
 
+/** Longest first, so `and then` is one signal rather than a `then`. */
 const SEQUENCE_PHRASES: readonly string[] = [
   'after that',
   'once that',
@@ -27,6 +40,7 @@ export interface PlanModeSuggestionSignals {
   stepSignals: number;
 }
 
+/** Lines outside fenced code. An unclosed fence excludes the rest. */
 function proseLines(text: string): string[] {
   const lines: string[] = [];
   let fence: string | null = null;
@@ -76,6 +90,7 @@ function isSentenceTerminator(char: string): boolean {
   return char === '.' || char === '!' || char === '?';
 }
 
+/** Count words, list items, and sequencing signals outside fenced code. */
 export function countPlanModeSuggestionSignals(
   text: string,
 ): PlanModeSuggestionSignals {
@@ -92,6 +107,8 @@ export function countPlanModeSuggestionSignals(
     const marker = LIST_MARKER.exec(line);
     const listItem = marker !== null;
     if (listItem) listItems += 1;
+    // A list marker's own `1.` is neither a sentence terminator nor a
+    // phrase boundary, and a phrase leading a counted item is not counted.
     const content = listItem ? line.slice(marker[0].length) : line;
     let atBoundary = !listItem;
     for (let index = 0; index < content.length; index += 1) {
@@ -119,6 +136,7 @@ export function countPlanModeSuggestionSignals(
   };
 }
 
+/** Whether a composer draft reads like a long, multi-step task. */
 export function isLongMultiStepPrompt(text: string): boolean {
   const { words, listItems, stepSignals } =
     countPlanModeSuggestionSignals(text);
@@ -130,12 +148,14 @@ export function isLongMultiStepPrompt(text: string): boolean {
   );
 }
 
+/** Match the composer's effective provider presentation; keep host rules shared. */
 export function isPlanModeReadOnly(provider: string | undefined): boolean {
   return (
     provider === 'cursor' || provider === 'copilot' || provider === 'opencode'
   );
 }
 
+/** Snapshot the composer's effective gates for accepted-send lesson retirement. */
 export function isGenuinePlanModeUse({
   planMode,
   planReadOnly,

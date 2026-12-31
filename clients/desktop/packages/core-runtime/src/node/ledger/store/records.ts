@@ -24,6 +24,7 @@ import {
   type LedgerScopeRecord,
 } from './types';
 
+/** A structural stand-in for a protocol schema's `safeParse`. */
 interface LedgerParseIssue {
   readonly path: readonly PropertyKey[];
 }
@@ -51,6 +52,10 @@ function issueField(
     .join('.');
 }
 
+/**
+ * Validates caller input with a protocol schema. Failures report the first
+ * offending field under `prefix` as `INVALID_INPUT`.
+ */
 export function parseLedgerInput<Output>(
   parser: LedgerParser<Output>,
   value: unknown,
@@ -67,6 +72,7 @@ function failInput(prefix: string, issue: LedgerParseIssue | undefined): never {
   });
 }
 
+/** Parses stored JSON with a protocol schema; failure is a storage fault. */
 export function parseStoredRecord<Output>(
   parser: LedgerParser<Output>,
   json: string,
@@ -82,8 +88,14 @@ export function parseStoredEntry(json: string): LedgerEntry {
   return parseStoredRecord(LedgerEntrySchema, json);
 }
 
+/**
+ * The parent column of every global container. Its item column is the owner
+ * key, so all global Ledgers of one owner are incarnations of one container,
+ * told apart by their minted creation time.
+ */
 export const LEDGER_GLOBAL_PARENT_ID = 'global';
 
+/** Identity columns of a container tuple. */
 export interface LedgerContainerColumns {
   readonly kind: LedgerContainer['kind'];
   readonly parentId: string;
@@ -127,6 +139,7 @@ function malformedScope(): LedgerStoreError {
   });
 }
 
+/** A stored owner key, only in the exact form `ledgerGlobalOwnerKey` writes. */
 function globalOwnerFromKey(ownerKey: string): LedgerGlobalOwner {
   const parsed = parseLedgerGlobalOwner(ownerKey);
   if (!parsed.ok || ledgerGlobalOwnerKey(parsed.owner) !== ownerKey) {
@@ -146,6 +159,7 @@ function fromContainerColumns(
     case 'cowork_entry':
       return { kind, workspaceId: parentId, entryId: itemId };
     case 'advisor_entry':
+      // Default Bot only: advisor_entry pins its parent ID to this literal.
       if (parentId !== 'app-advisor') throw malformedScope();
       return { kind, appWorkspaceId: parentId, entryId: itemId };
     case 'global':
@@ -176,9 +190,11 @@ function actorKind(value: string): LedgerActorKind {
   return kind;
 }
 
+/** Columns selected for every scope read. */
 export const LEDGER_SCOPE_COLUMNS =
   'ledger_id, authority_id, container_kind, container_parent_id, container_item_id, container_created_at, account_id, lifecycle_state, sequence, created_at';
 
+/** A scope row with its sequence as a number for arithmetic. */
 export interface LedgerScopeState {
   readonly ledgerId: string;
   readonly sequence: number;
@@ -210,6 +226,7 @@ export function scopeFromRow(row: LedgerSqlRow): LedgerScopeState {
   };
 }
 
+/** Columns selected for every actor read. */
 export const LEDGER_ACTOR_COLUMNS =
   'actor_id, ledger_id, kind, authority_id, origin_key, display_name, created_at';
 

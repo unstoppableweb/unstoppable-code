@@ -1,3 +1,7 @@
+// Scripted conversations and host tool execution for the Codex probe.
+// The mock resolves the next scripted step from the request history
+// (`openAiStepCursor: 'completed-scenario-tool-calls'`), so a turn is a list of
+// steps keyed by a `[Canopy-C...]` marker in the user text.
 import { randomBytes } from 'node:crypto';
 import {
   BROWSER_AGENT_TOOL_NAMES,
@@ -9,6 +13,7 @@ import {
   pageSentinel,
 } from '../shared/synthetic-page.mjs';
 
+/** The tool loop every browser epoch runs, in order. */
 export const EPOCH_TOOL_SCRIPT = Object.freeze([
   { tool: 'observe', input: {} },
   { tool: 'read_text', input: { maxCharacters: 6000 } },
@@ -34,6 +39,7 @@ export function newNonce() {
   return randomBytes(6).toString('hex');
 }
 
+/** Marker key; also the registerScenario key. */
 export function markerFor(kind, nonce = newNonce()) {
   if (!/^[a-z0-9-]{1,24}$/.test(kind))
     throw new Error(`invalid marker kind ${kind}`);
@@ -44,6 +50,7 @@ function scenarioOf(steps) {
   return { llm: { openAiStepCursor: 'completed-scenario-tool-calls', steps } };
 }
 
+/** One scripted native tool loop, then a closing text step. */
 export function browserLoopScenario() {
   return scenarioOf([
     ...EPOCH_TOOL_SCRIPT.map(({ tool, input }) => ({
@@ -54,16 +61,25 @@ export function browserLoopScenario() {
   ]);
 }
 
+/** Coding positive control: one text turn. */
 export function codingScenario() {
   return scenarioOf([
     { text: 'Coding control complete.', stopReason: 'end_turn' },
   ]);
 }
 
+/** Induced failure: the first model response fails (non-retryable usage-limit shape). */
 export function failureScenario() {
   return scenarioOf([{ error: 'usage_limit' }]);
 }
 
+/**
+ * Host tool executor for one epoch. Validates arguments exactly as a gateway
+ * would, returns the synthetic observation for `observe`, a 6,000-character
+ * text page for `read_text` and small JSON receipts otherwise.
+ *
+ * @param {{ epoch: number, nonce: string, onCall?: (entry: object) => void | Promise<void> }} options
+ */
 export function createEpochToolHost({ epoch, nonce, onCall }) {
   const sentinel = pageSentinel(epoch, nonce);
   const allowed = new Set(BROWSER_AGENT_TOOL_NAMES);

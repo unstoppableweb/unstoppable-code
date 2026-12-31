@@ -11,8 +11,13 @@ import type {
   AppAdvisorActionResponse,
   AppAdvisorJson,
 } from '@canopy/desktop-shared/types';
-import { storedNameInRequest } from '../approvals/daemon-turn-requests';
 
+/**
+ * CAN-6005: App Advisor's memory actions, in Electron main through the
+ * core.memory maintenance operations. A rebuild, a restore and an import go
+ * ahead only after a person confirms, and a rebuild or restore replaces only
+ * the memory the person was asked about.
+ */
 export const ADVISOR_MEMORY_ACTION_TYPES = [
   'memory.consolidate_now',
   'memory.import_external',
@@ -43,6 +48,7 @@ interface ConsolidationStatus {
   lastConsolidatedAt: string | null;
 }
 
+/** The core.memory maintenance operations as the advisor chat; tests substitute them. */
 export interface AdvisorMemoryActionHost {
   consolidate(target: MemoryTarget): Promise<ConsolidationStatus>;
   listSnapshots(target: MemoryTarget): Promise<MemorySnapshotListResult>;
@@ -78,7 +84,9 @@ export interface AdvisorMemoryActionHost {
     deferred: number;
     errors: string[];
   }>;
+  /** A listed project's name, for a question; null when the desktop lists none. */
   projectName(workspaceId: string): Promise<string | null>;
+  /** One AskUserQuestion; only a person's answer can confirm. */
   confirm(
     question: string,
     options: { confirm: string; decline: string },
@@ -100,6 +108,7 @@ function failure(
   return { ok: false, error: { code, message, retryable } };
 }
 
+/** The memory the action names: the user's, or one named project's. */
 function targetOf(
   action: { scope: 'user' | 'workspace'; workspaceId?: string },
   missingProjectMessage: string,
@@ -120,7 +129,7 @@ async function memoryName(
 ): Promise<string> {
   if (target.scope === 'user') return 'your user memory';
   const name = await host.projectName(target.workspaceId);
-  return `the memory of the project "${await storedNameInRequest(name ?? target.workspaceId)}"`;
+  return `the memory of the project "${name ?? target.workspaceId}"`;
 }
 
 function refused(answer: Exclude<PersonConfirmation, 'confirmed'>): Response {
@@ -234,6 +243,8 @@ async function importExternal(
 ): Promise<Response> {
   const { digest, sources } = await host.importSources(action.workspaceId);
   if (sources.length > 0) {
+    // The question names every file it reads (M2), by label only, never its
+    // content.
     const listed = sources.map((source) => `- ${source.label}`);
     const answer = await host.confirm(
       [

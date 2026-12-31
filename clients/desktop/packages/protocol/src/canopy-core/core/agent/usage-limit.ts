@@ -9,14 +9,31 @@ import { CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS } from './resume-queue'
 
 export * from './resume-queue';
 
+/*
+ * The usage-limited chats registry (CAN-9909) on core-daemon, its single
+ * writer on macOS, Linux and Windows: `<data>/usage-limited-chats.json`
+ * (`usage_limited_chats`) and its two resume authorization side files
+ * (`usage_limit_resume_authorizations`). Electron main records, clears and
+ * lists interrupted chats through these operations as the launching
+ * desktop's proven peer and never writes the files itself. Callers name
+ * chats by their IDs, never a path. Every operation is an instruction: main
+ * reaches them on its delegation control lane, and the reads (`list`,
+ * `hasCodexAuthenticationGrant`) are inherently idempotent.
+ */
+
+/** Only the launching desktop's proven peer holds it. */
 export const CORE_AGENT_USAGE_LIMIT_GRANTS = {
   host: 'core.agent.usageLimit.host',
 } as const;
 
+/** Entries one list answers and one batch records: far more than are ever interrupted at once. */
 export const CORE_AGENT_USAGE_LIMIT_MAX_ENTRIES = 1024;
+/** UTF-16 code units of a display snapshot (chat title, workspace name). */
 export const CORE_AGENT_USAGE_LIMIT_MAX_LABEL = 1024;
+/** UTF-16 code units of an ID, an account email or a resume claim key. */
 export const CORE_AGENT_USAGE_LIMIT_MAX_ID = 512;
 export const CORE_AGENT_USAGE_LIMIT_MAX_CLAIM_KEY = 4096;
+/** Keys one resume claim call names. */
 export const CORE_AGENT_USAGE_LIMIT_MAX_KEYS = 64;
 
 const ERROR_CODES = [
@@ -38,6 +55,8 @@ export const CoreAgentUsageLimitEntrySchema = z.strictObject({
   projectId: IdSchema,
   worktreeId: IdSchema,
   chatId: IdSchema,
+  // Any provider is recorded; only claude, codex, ollama and cursor entries
+  // are read back, as before the move.
   provider: z.enum([
     'claude',
     'codex',
@@ -93,8 +112,11 @@ const common = {
   error: errorSchema,
 } as const;
 
+// Records, claims and clears are decided inside the daemon's write chain;
+// none is replayed after a lost reply.
 export const CORE_AGENT_USAGE_LIMIT_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
+    // A strict read: an unreadable registry is `unreadable`, never empty.
     'core.agent.usageLimit.list': defineCanopyInstruction({
       ...common,
       idempotency: 'inherent',
@@ -163,6 +185,7 @@ export const CORE_AGENT_USAGE_LIMIT_INSTRUCTION_DEFINITIONS =
             .array(
               z.strictObject({
                 target: CoreAgentUsageLimitTargetSchema,
+                /** The resume queue's interruption id: the entry's `detectedAt`. */
                 interruptionId: z.string().max(CORE_AGENT_USAGE_LIMIT_MAX_ID),
               }),
             )

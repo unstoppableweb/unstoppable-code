@@ -6,6 +6,24 @@ import type {
 } from './index';
 import { normalizePersonalOrganizationId } from '../workspace-context';
 import { normalizeUuid } from '../workspace-owner';
+// ---------------------------------------------------------------------------
+// Tolerant org-enforced settings parsing.
+//
+// Single source of truth for turning untrusted JSON (an OAuth token response, a
+// decrypted account file, or a refreshed account payload) into the structured
+// `CanopyOrgEnforcedSettings[]` wire shape. Enforcement is optional everywhere,
+// so parsing is tolerant rather than strict: unknown policy kinds and malformed
+// entries are normalized without throwing, which keeps a single bad field from
+// failing an otherwise-valid login or account read. Recognizable enforcement
+// boundaries retain a degraded marker so malformed policy fails closed.
+//
+// No I/O and no Electron, so it is shared by the daemon's key sign-in and
+// every desktop parse site
+// (`oauth-login`, `canopy-cloud-account-store`, `ipc/settings`) and passes
+// `pnpm run check:electron-boundary`. Adding a future enforced-policy kind means
+// adding one branch to `normalizeOrgEnforcedPolicy` here — every parse site then
+// understands it automatically.
+// ---------------------------------------------------------------------------
 
 import type {
   CanopyOrgEnforcedPolicy,
@@ -30,6 +48,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Coerce an untrusted scope map with a strict `=== true` per key. Anything that
+ * is not literally `true` (absent, `null`, `'true'`, `1`) reads as not-set.
+ */
 function normalizeScopeMap(value: unknown): TelemetryEnforcedScopeMap {
   const scopes = isRecord(value) ? value : {};
   return {
@@ -40,6 +62,11 @@ function normalizeScopeMap(value: unknown): TelemetryEnforcedScopeMap {
   };
 }
 
+/**
+ * Read a model id list defensively. A non-array, or an array holding anything
+ * that is not a string, yields only the usable string ids (an empty list when
+ * nothing is usable) rather than discarding the surrounding policy.
+ */
 function readModelIds(value: unknown): string[] {
   if (!Array.isArray(value)) {
     return [];
@@ -117,6 +144,13 @@ function readGatewayModels(value: unknown): ModelGatewayModel[] | null {
   return models;
 }
 
+/**
+ * Normalize a single enforced policy. Returns `null` for non-records and
+ * unknown policy kinds so callers can filter them out.
+ *
+ * A recognized-but-malformed `model-policy` is NOT dropped: see the fail-closed
+ * note below.
+ */
 export function normalizeOrgEnforcedPolicy(
   value: unknown,
 ): CanopyOrgEnforcedPolicy | null {
@@ -124,6 +158,11 @@ export function normalizeOrgEnforcedPolicy(
     return null;
   }
   if (value.kind === 'telemetry-sync') {
+    // `prohibitedScopes` is absent on policies from an org that does not
+    // enforce its full data-sharing configuration, and on any policy minted by
+    // a server that predates two-way enforcement. Absent ⇒ `undefined` (nothing
+    // prohibited), NOT an all-false map — the distinction keeps a missing field
+    // from reading as a deliberate policy downstream.
     const prohibitedScopes =
       'prohibitedScopes' in value && isRecord(value.prohibitedScopes)
         ? normalizeScopeMap(value.prohibitedScopes)
@@ -135,6 +174,11 @@ export function normalizeOrgEnforcedPolicy(
     };
   }
   if (value.kind === 'model-policy') {
+    // Fail CLOSED on a malformed model policy. Dropping it (returning null)
+    // would leave the member completely unrestricted, which is the opposite of
+    // every other degraded path in this feature. A policy whose arrays cannot
+    // be trusted normalizes to "nothing reviewed", and an id absent from the
+    // reviewed snapshot is blocked — so garbage denies rather than permits.
     return {
       kind: 'model-policy',
       blockedModelIds: readModelIds(value.blockedModelIds),
@@ -153,7 +197,9 @@ export function normalizeOrgEnforcedPolicy(
     ) {
       return null;
     }
+    // A kind this client doesn't know reads as none: the URL decides.
     const gatewayKind = parseAiGatewayKind(value.gatewayKind);
+    // The gateway row's UUID; anything else is dropped.
     const gatewayId = normalizeUuid(value.gatewayId);
     return {
       kind: 'model-gateway',
@@ -171,6 +217,8 @@ export function normalizeOrgEnforcedPolicy(
     };
   }
   if (value.kind === 'usage-data') {
+    // Prohibitions only narrow, so a missing or malformed flag reads as
+    // "not prohibited" and unknown keys from a newer server are ignored.
     const prohibited = isRecord(value.prohibited) ? value.prohibited : {};
     return {
       kind: 'usage-data',
@@ -186,6 +234,11 @@ export function normalizeOrgEnforcedPolicy(
   return null;
 }
 
+/**
+ * Normalize a full `enforcedSettings` array. Non-arrays, entries missing the
+ * org id/name, and unknown policies are dropped, so the result is always a
+ * well-formed (possibly empty) list.
+ */
 export function normalizeOrgEnforcedSettings(
   value: unknown,
 ): CanopyOrgEnforcedSettings[] {
@@ -337,6 +390,11 @@ export interface ModelGatewayAccountFields {
   organizationModelGatewayConfigs?: OrganizationModelGatewayConfig[];
 }
 
+/**
+ * The account's gateway fields: the Personal routing projection and the saved
+ * configurations behind it. Personal is never included in organization
+ * consent or the enforcing union.
+ */
 export function modelGatewayAccountFields(
   value: unknown,
 ): ModelGatewayAccountFields {
@@ -381,6 +439,7 @@ function personalGatewayConfigField(
     return undefined;
   if (raw.baseUrl === null)
     return { organizationId, enabled: false, baseUrl: null };
+  // An unparseable URL is unknown, never "removed".
   const baseUrl = normalizeModelGatewayBaseUrl(raw.baseUrl);
   return baseUrl
     ? { organizationId, enabled: raw.enabled, baseUrl }
@@ -389,6 +448,10 @@ function personalGatewayConfigField(
 
 const GATEWAY_URL_FINGERPRINT = /^[0-9a-f]{64}$/;
 
+/**
+ * One malformed entry makes the whole list unknown: an organization missing
+ * from it reads as a removed gateway, so a partial list is never kept.
+ */
 function organizationGatewayConfigsField(
   raw: unknown,
 ): OrganizationModelGatewayConfig[] | undefined {
@@ -424,6 +487,11 @@ function organizationGatewayConfigsField(
   return configs;
 }
 
+/**
+ * Every gateway of an organization, the default first (CAN-10011). One
+ * malformed entry drops the list, so a gateway missing from it is never read
+ * as removed; the fields beside it still describe the default.
+ */
 function organizationGatewayFingerprints(
   raw: unknown,
 ): OrganizationModelGatewayFingerprint[] | undefined {
@@ -477,6 +545,11 @@ function personalGatewayRouteFields(
   };
 }
 
+/**
+ * Every switched-on Personal gateway, the default first (CAN-10011). Read
+ * only beside a valid `personalModelGateway`, whose gateway it must start
+ * with; any malformed entry drops the list, and routing keeps the default.
+ */
 function personalGatewayRoutes(
   value: Record<string, unknown>,
   defaultGatewayId: string | undefined,
@@ -503,6 +576,8 @@ function personalGatewayRoutes(
     seen.add(policy.gatewayId);
     routes.push({ ...policy, organizationId: entry.organizationId });
   }
+  // Every consumer (routing, the key store's legacy slot) reads the first
+  // entry as the default, so a list that disagrees is dropped here.
   if (
     defaultGatewayId === undefined ||
     routes[0]?.gatewayId !== defaultGatewayId
@@ -511,6 +586,7 @@ function personalGatewayRoutes(
   return routes;
 }
 
+/** Preserve uncertainty before the tolerant shared normalizer drops bad rows. */
 export function cloudModelPolicySnapshotUnavailable(value: unknown): boolean {
   return (
     !Array.isArray(value) ||

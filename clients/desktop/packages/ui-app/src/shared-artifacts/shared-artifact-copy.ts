@@ -1,13 +1,17 @@
 import type {
-  LiveArtifactOfflineReason,
   SharedArtifactKind,
   SharedArtifactReportReason,
   SharedArtifactSiteRefusalReason,
 } from '@canopy/protocol/shared-artifacts';
 import { ARTIFACTS_PAGE_TITLE } from './page-labels';
 
+/**
+ * Every shared artifact string (CAN-8017). The UI noun is "artifact"
+ * (docs/shared-artifacts.md). Error copy never repeats server text.
+ */
 export const SHARED_ARTIFACT_COPY = {
   noun: 'artifact',
+  // States
   loading: 'Loading artifact…',
   unavailableTitle: 'Artifacts aren’t available here',
   unavailableBody: 'This app can’t open shared artifacts yet.',
@@ -15,10 +19,15 @@ export const SHARED_ARTIFACT_COPY = {
   unsharedBody:
     'Its link stops working for everyone. Your file or visual isn’t changed.',
   signInTitle: 'Log in to view this artifact',
+  // The page can't tell a team artifact from a missing one, so the sentence
+  // covers both without saying which. Kept to two lines under the empty
+  // state's art.
   signInBody:
     'Log in with an account in a team or organization that has access.',
   signInAction: 'Log in',
   noAccessTitle: 'You don’t have access to this artifact',
+  // One combined state: "not allowed" and "doesn't exist" are
+  // indistinguishable by design, and the owner is never named.
   noAccessBody:
     'It may have been removed, or the link may be mistyped. Ask the person who shared it for access.',
   loadFailed: 'Couldn’t load this artifact. Try again.',
@@ -27,38 +36,48 @@ export const SHARED_ARTIFACT_COPY = {
     `It was removed for ${reason}. Only people who manage this artifact can see this notice.`,
   pausedNotice:
     'Public link paused. Public sharing is turned off, so only your audience can open this artifact.',
+  // Content
   contentFailed: 'Couldn’t show this artifact. Try again.',
   contentTooLarge: 'This artifact is too large to show here.',
   contentMismatch:
     'This artifact changed while it was loading. Try again to see the latest version.',
   contentTooLargeForFrame: 'This artifact is too large to show in the preview.',
+  // Site pages (CAN-8079). Shown only after the viewer has access, so it
+  // never tells a signed-out viewer which pages a private site has.
   sitePageNotFoundTitle: 'Page not found',
   sitePageNotFoundBody: 'This artifact doesn’t have a page at this address.',
   sitePageNotFoundAction: 'Go to the first page',
+  // The viewer's header (CAN-8229)
+  // "Share" is the verb, "artifact" the noun (CAN-8222): the byline says
+  // who shared it, not who made the artifact.
   bylineYou: 'Shared by you',
   bylineBy: (name: string): string => `Shared by ${name}`,
   bylineUpdatedAutomatically: (when: string): string =>
     `updated automatically ${when}`,
   bylineUpdatedAutomaticallyAlone: (when: string): string =>
     `Updated automatically ${when}`,
+  // In place of the author for anyone outside the owner's audience.
   userGeneratedCaption: 'Content is user-generated and unverified',
   madeWith: (brand: string): string => `Made with ${brand}`,
   homeLabel: (brand: string): string => `${brand} home`,
   signedInAs: (name: string): string => `Signed in as ${name}`,
   pagesMenuLabel: 'Pages',
   shareAction: 'Share artifact',
+  // The Share control on a visual or a file (CAN-8018).
   shareAsArtifact: 'Share as artifact',
   shareUnavailable: 'Open the desktop app to share this as an artifact',
+  // An index.html's Share menu and a folder's row (CAN-8079).
   shareThisFile: 'Share this file',
   shareFolderAsSite: 'Share folder as a site',
+  // The ⋯ menu: the menu names the artifact, so its rows don't.
   menuFullScreen: 'Full screen',
   menuCopyLink: 'Copy link',
-  menuRename: 'Rename',
   menuUpdate: 'Update',
   menuReport: 'Report',
   menuTakeDown: 'Take down',
   linkCopied: 'Link copied',
   linkCopyFailed: 'Couldn’t copy the link. Try again.',
+  // Report
   reportTitle: 'Report artifact',
   reportReasonLabel: 'Reason',
   reportDetailLabel: 'Details (optional)',
@@ -69,18 +88,11 @@ export const SHARED_ARTIFACT_COPY = {
   reportDone: 'Done',
   reportDetailTooLong: (max: number): string =>
     `Use ${max} characters or fewer.`,
-  renameTitle: 'Rename artifact',
-  renameLabel: 'Name',
-  renameSubmit: 'Rename',
-  renameBusy: 'Renaming…',
-  renameEmpty: 'Enter a name.',
-  renameFailed: "Couldn't rename this artifact. Try again.",
-  renameTakenDown: "This artifact was taken down, so it can't be renamed.",
-  renameNotAllowed: 'You can no longer rename this artifact.',
-  renameSignedOut: 'Log in again to rename this artifact.',
-  renameUnavailable: "Renaming artifacts isn't available right now.",
+  // Share
   stopSharingLabel: 'Stop sharing artifact',
   stopSharingTitle: 'Stop sharing this artifact?',
+  // Decided 2026-11-28 (CAN-8222): say the link stops working and the
+  // person's own file or visual is untouched, never "delete".
   stopSharingBody:
     'The link stops working for everyone, including anyone with the public link. Your file or visual isn’t changed. You can’t undo this.',
   stopSharingBusy: 'Stopping…',
@@ -91,6 +103,7 @@ export const SHARED_ARTIFACT_COPY = {
   quotaExceeded:
     'There isn’t enough artifact storage left for this audience. Delete an artifact and try again.',
   takenDownFailure: 'This artifact was taken down, so it can’t be shared.',
+  // Takedown (CAN-8018): org Owners and Admins, and platform admins.
   takedownAction: 'Take down artifact',
   takedownTitle: 'Take down this artifact?',
   takedownBody:
@@ -112,9 +125,11 @@ export const SHARED_ARTIFACT_COPY = {
   takedownRateLimited:
     'Too many changes in a short time. Wait a moment, then try again.',
   takedownSignedOut: 'Log in again to take down or restore this artifact.',
+  // Creating and updating (CAN-8018)
   defaultTitle: 'Untitled artifact',
   draftSharingLabel: 'Sharing',
   draftKind: (kind: string): string => `${kind} artifact`,
+  // A folder shared as a site (CAN-8079): every page goes, ignored or not.
   draftSiteNote:
     'Every HTML page in this folder is shared, including files Git ignores.',
   createPublicLinkAction: 'Create public link',
@@ -131,6 +146,8 @@ export const SHARED_ARTIFACT_COPY = {
     'Couldn’t check whether this was shared before. Try again so you don’t share it twice.',
   lookupRetry: 'Try again',
   tooLarge: 'This is too large to share. Artifacts can be up to 8 MB.',
+  // Shared CSS, scripts and images are copied into every page, so a site
+  // passes 8 MB sooner than its files on disk suggest (CAN-8079).
   siteTooLarge:
     'This site is too large to share. A site can be up to 8 MB once its stylesheets, scripts and images are added to each page.',
   unsupportedContent:
@@ -145,12 +162,16 @@ export const SHARED_ARTIFACT_COPY = {
   sharingUnavailable: 'Sharing artifacts isn’t available right now.',
   signedOut: 'Log in again to share this artifact.',
   offline: 'Couldn’t reach the server. Check your connection and try again.',
+  // Public link
   publicLinkLabel: 'Public link',
   publicLinkDescription: 'Anyone with the link can view this artifact.',
+  // Personal accounts hit this too, so it names no organization.
   publicLinkNotAllowed: 'Public links are turned off for this artifact.',
   publicLinkFailed: 'Couldn’t change the public link. Try again.',
   publicSharingDisabled:
     'Public links were turned off while you were here. Only your audience can open this artifact.',
+  // A draft in org work (CAN-8225): nothing was created, so no audience.
+  // Also answers the global links switch, so it doesn't claim the org chose.
   draftPublicSharingDisabled:
     'Public links are turned off, so nothing was shared. If your organization doesn’t allow them, ask an Owner or Admin.',
   makePublicTitle: 'Make this artifact public?',
@@ -163,15 +184,18 @@ export const SHARED_ARTIFACT_COPY = {
     'Anyone with the public link will see the new version right away. Check that it doesn’t contain private data.',
   republishConfirm: 'Update public artifact',
   republishBusy: 'Updating…',
+  // The Artifacts page (CAN-8227), on desktop and the web
   pageTitle: ARTIFACTS_PAGE_TITLE,
   pageDescription:
     'Pages, documents and images you shared, and ones shared with you.',
   pageUnavailable: 'Log in to your account to see your artifacts.',
+  // Lists
   listLabel: 'Artifacts',
   listEmptyOrganizationPublic: 'This organization has no public artifacts.',
   listFailed: 'Couldn’t load artifacts. Try again.',
   listLoadMore: 'Load more artifacts',
   listLoadMoreFailed: 'Couldn’t load more artifacts. Try again.',
+  // The gallery (CAN-8227)
   galleryTabAll: 'All',
   galleryTabYours: 'Yours',
   galleryTabSharedWithYou: 'Shared with you',
@@ -184,6 +208,8 @@ export const SHARED_ARTIFACT_COPY = {
   galleryEmptyTitle: 'No artifacts yet',
   galleryEmptyBody:
     'Ask for a page, doc or chart in a chat, then choose Share. Or right-click a file or folder and choose Share as artifact.',
+  // A host that can't publish (the web) says where artifacts come from
+  // instead of steps it can't take (CAN-8232).
   galleryEmptyBodyCreateElsewhere:
     'Artifacts are shared from the desktop app. Once you share one there, it shows up here.',
   galleryEmptyAction: 'Start a chat',
@@ -191,6 +217,8 @@ export const SHARED_ARTIFACT_COPY = {
   galleryEmptySharedWithYouTitle: 'Nothing is shared with you yet',
   galleryEmptySharedWithYouBody:
     'When a teammate shares an artifact with your team or organization, it shows up here.',
+  // Generic on purpose: search matches author names, so echoing the query
+  // could put a person's name in session replay (CAN-8232).
   galleryNoMatchesQuery: 'No artifacts match your search',
   galleryNoMatchesFilter: 'No artifacts match this filter',
   galleryClearFilters: 'Clear filters',
@@ -199,11 +227,13 @@ export const SHARED_ARTIFACT_COPY = {
   galleryResultCount: (shown: number, total: number): string =>
     `${shown} of ${total}`,
   galleryUpdatedAutomatically: 'Updated automatically',
+  /** A relative time under a minute, or an invalid or future one. */
   galleryJustNow: 'just now',
   galleryTakenDown: 'Taken down',
   galleryViewCount: (count: number): string =>
     count === 1 ? '1 view' : `${count.toLocaleString()} views`,
   galleryByAuthor: (name: string): string => `by ${name}`,
+  /** A site's page count beside its kind: "Site · 3 pages" (CAN-8231). */
   galleryPageCount: (count: number): string =>
     count === 1 ? '1 page' : `${count.toLocaleString()} pages`,
   galleryMoreActions: (title: string): string => `More actions for ${title}`,
@@ -214,6 +244,8 @@ export const SHARED_ARTIFACT_COPY = {
   galleryUpdateFromSource: 'Update from file or folder',
   galleryStopSharing: 'Stop sharing',
   galleryStopSharingConfirm: 'Stop sharing',
+  // Update found no source, so each reason gets its own message (CAN-8323).
+  // Each fits in two of the toast's three lines, so an edit has room to grow.
   gallerySourceMissing: {
     chatVisual: 'Artifacts shared from a chat visual can’t be updated.',
     notFound:
@@ -222,6 +254,7 @@ export const SHARED_ARTIFACT_COPY = {
   galleryUpdatingBadge: 'Updating…',
   galleryPartialFailure:
     'Couldn’t load some artifacts, so this list may be incomplete. Try again.',
+  // Who can open an artifact, as its Share icon names it (CAN-8222).
   audienceNotShared: 'Not shared',
   audienceSharedWith: (name: string): string => `Shared with ${name}`,
   audienceTeam: 'Shared with a team',
@@ -229,9 +262,11 @@ export const SHARED_ARTIFACT_COPY = {
   audiencePublic: 'Anyone with the link',
   badgePublic: 'Public',
   badgePaused: 'Public link paused',
+  // Organization setting
   allowPublicTitle: 'Allow public artifacts',
   allowPublicDescription:
     'Members can share artifacts with anyone who has the link. Turning this off pauses existing public links.',
+  // An automation's "Keep an artifact updated" option (CAN-8019)
   autoUpdateLabel: 'Keep an artifact updated',
   autoUpdateDescription:
     'Each run can publish new content to one artifact you shared, without asking first. Its link stays the same.',
@@ -248,6 +283,7 @@ export const SHARED_ARTIFACT_COPY = {
   autoUpdateStoppedTitle: 'Updates stopped',
   autoUpdateStoppedBody:
     'This schedule can’t update the artifact anymore. The artifact may have been deleted, you may no longer be able to edit it, or an agent changed the workflow since you set this up.',
+  // The old grant can still work if the revoke request did not reach the server.
   autoUpdateReselectionTitle: 'Updates may still be running',
   autoUpdateReselectionBody:
     'Choose the artifact again or turn updates off, then save.',
@@ -258,8 +294,10 @@ export const SHARED_ARTIFACT_COPY = {
     'Couldn’t check this artifact right now. Runs will still try to update it.',
   autoUpdateSaveFailed:
     'The workflow saved, but it couldn’t be set up to update this artifact. Save again to try again.',
+  // A superseded request discards the submitted choice, so saving alone cannot retry it.
   autoUpdateChoiceSuperseded:
     "Couldn't apply the artifact choice because the schedule or workflow changed. Review the saved schedule and choose the artifact again before saving.",
+  // Interrupted replacements leave the previous grant refused until a new choice.
   autoUpdateReselectAfterFailure:
     'The workflow saved. To finish setting up artifact updates, choose the artifact again and save.',
   autoUpdateWorkflowSource:
@@ -278,10 +316,15 @@ export const SHARED_ARTIFACT_KIND_LABELS: Readonly<
   site: 'Site',
 };
 
+/** The page a site refusal names, or a generic subject when none did. */
 function sitePageSubject(page: string | null): string {
   return page === null ? 'A page' : `The page ${page}`;
 }
 
+/**
+ * Why a folder couldn't be shared as a site (CAN-8079), one sentence per
+ * local refusal detail, naming the page that failed when there was one.
+ */
 export const SHARED_ARTIFACT_SITE_REFUSAL_COPY: Readonly<
   Record<SharedArtifactSiteRefusalReason, (page: string | null) => string>
 > = {
@@ -320,6 +363,7 @@ export const SHARED_ARTIFACT_REPORT_REASON_LABELS: Readonly<
   other: 'Something else',
 };
 
+/** The takedown reason as it reads inside a sentence. */
 export const SHARED_ARTIFACT_TAKEDOWN_REASON_PHRASES: Readonly<
   Record<SharedArtifactReportReason, string>
 > = {
@@ -330,78 +374,3 @@ export const SHARED_ARTIFACT_TAKEDOWN_REASON_PHRASES: Readonly<
   spam: 'spam',
   other: 'a policy violation',
 };
-
-export const LIVE_ARTIFACT_COPY = {
-  noun: 'live artifact',
-  kindLabel: 'Live artifact',
-  online: 'Online',
-  offline: 'Offline',
-  panelOnline: 'The app is online. People with access can open it now.',
-  panelOffline:
-    'The app is offline. People who open the link see that it’s offline until it’s back.',
-  panelConnecting:
-    'Connecting the app… People with access can open it once it’s online.',
-  panelOfflineTitle: 'The app is offline',
-  lastOnline: (when: string): string => `Last online ${when}.`,
-  panelChecking: 'Checking this app’s link…',
-  panelMoving: 'Moving the link to this port…',
-  buttonOffline: (access: string): string => `${access} · app offline`,
-  openingLabel: 'Opening the app',
-  publicConfirmNote:
-    'They can also use every feature of the app, not only view it.',
-  publicLinkOffForInactivity:
-    'The public link turned off after the app was offline for 30 days. Choose Anyone with the link to turn it back on.',
-  stopSharingSubject: 'app',
-  shareFailed: 'Couldn’t share the app. Try again.',
-  shareAction: 'Share as a live artifact',
-  shareThisApp: 'Share this app',
-  moveHere: (title: string, port: number): string =>
-    `Move “${title}” here from port ${port}`,
-  moveMenuLabel: 'Share this app',
-  moved: 'Link moved to this port',
-  defaultTitle: (port: number): string => `App on port ${port}`,
-  offlineTitle: 'This app is offline',
-  offlineBody:
-    'The computer it runs on isn’t serving it right now. Try again later.',
-  offlineRetry: 'Try again',
-  handoffFailedTitle: 'The app didn’t open',
-  handoffFailedBody: 'Something went wrong on the way to the app.',
-  handoffFailedRetry: 'Try again',
-  runningTitle: 'This app is running',
-  runningBody: 'Open it to carry on where you left off.',
-  openAction: 'Open the app',
-} as const;
-
-export const LIVE_ARTIFACT_OFFLINE_REASON_COPY = {
-  notListening: (port: number): string => `Nothing is running on port ${port}.`,
-  appListener: (port: number): string =>
-    `Port ${port} belongs to the desktop app now.`,
-  notInWorkspace: (port: number): string =>
-    `The app on port ${port} isn't from this workspace.`,
-  otherProgram: (port: number): string =>
-    `A different app is running on port ${port} now.`,
-  ownershipUnavailable: (port: number): string =>
-    `The app on port ${port} couldn't be checked.`,
-  disabled: (): string => "Live artifacts aren't available right now.",
-  unreachable: (): string => "The sharing service can't be reached. Retrying…",
-  replaced: (): string =>
-    'Another connection took over this link. Retrying in a minute.',
-  budgetExceeded: (): string =>
-    "This hour's data allowance is used up. Sharing resumes within the hour.",
-} as const satisfies Record<
-  LiveArtifactOfflineReason,
-  (port: number) => string
->;
-
-export const LIVE_ARTIFACT_REFUSAL_COPY = {
-  disabled: 'Live artifacts aren’t available right now.',
-  tooMany:
-    'You’ve reached the most live artifacts you can share. Stop sharing one to share another.',
-  notConnected: 'The app is offline right now.',
-  notListening:
-    'Nothing is running on this port right now. Start the app, then try again.',
-  appListener: 'This port belongs to the desktop app, so it can’t be shared.',
-  portInUse: 'Another live artifact already shares this port.',
-  ownershipUnavailable:
-    'The app on this port couldn’t be checked. Try again in a moment.',
-} as const;

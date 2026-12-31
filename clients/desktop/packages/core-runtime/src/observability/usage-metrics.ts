@@ -1,3 +1,5 @@
+// Usage metrics and audit history filters over stored records. Pure: callers
+// pass the events, the request and the retention setting.
 import type {
   AgentAuditEntry,
   AgentAuditHistoryRequest,
@@ -18,6 +20,7 @@ import { isStartedAtInsideRange } from './audit-days';
 import { renamedLabelsForEventType } from './audit-labels';
 import { AGENT_AUDIT_TOOL_COUNT_KEYS } from './audit-records';
 
+/** Usage events older than this are dropped on load and pruned from disk. */
 export const USAGE_EVENT_RETENTION_DAYS = 365;
 
 export function matchesHistoryRequest(
@@ -174,6 +177,7 @@ function computeUsageStats(values: number[]): UsageStats | undefined {
     return undefined;
   }
   const sorted = [...values].sort((left, right) => left - right);
+  // Nearest-rank percentile over the sorted sample set.
   const percentile = (p: number): number =>
     sorted[Math.max(0, Math.ceil((p / 100) * sorted.length) - 1)] ?? 0;
   const total = sorted.reduce((sum, value) => sum + value, 0);
@@ -554,6 +558,8 @@ export function buildUsageMetricsResponse(
       }
       if (event.toolCounts) {
         for (const category of AGENT_AUDIT_TOOL_COUNT_KEYS) {
+          // Persisted usage events from before a category was added lack that
+          // key, so guard against a non-numeric read to avoid NaN totals.
           const count = event.toolCounts[category];
           if (typeof count !== 'number' || count <= 0) {
             continue;

@@ -17,9 +17,16 @@ import type {
   WorktreeDiscardTargetKind,
 } from '@canopy/protocol/remote-control/shell/worktree-discard';
 
+/**
+ * CAN-5336: every sentence of the worktree discard confirmation, shared by
+ * desktop and the web Portal. The description supplies the facts; this module
+ * owns the words.
+ */
+
 export const WORKTREE_DISCARD_DISCONNECTED_WARNING =
   'If the repository is on a disconnected drive or share, reconnect it and try again instead.';
 
+/** A batch row's reason for a discardable worktree: the batch never discards. */
 export function worktreeDiscardBatchPointer(
   description: WorktreeDiscardDescription,
 ): string {
@@ -31,7 +38,7 @@ export function worktreeDiscardBatchPointer(
 const TARGET_LABELS: Record<WorktreeDiscardTargetKind, string> = {
   'live-checkout': 'Worktree folder',
   'git-quarantine': 'Quarantined checkout',
-  'files-only-recovery': 'Archive folder',
+  'files-only-recovery': 'Recovery copy',
   'recreated-checkout-path': "Folder at the worktree's location",
   'retained-archive': 'Archived worktree',
 };
@@ -41,7 +48,7 @@ const DELETED_DATA_LABELS: Record<WorktreeDiscardDeletedData, string> = {
   plans: 'plans',
   attachments: 'attachments',
   'cost-history': 'cost history',
-  'retained-payload-copy': 'saved archive files',
+  'retained-payload-copy': 'saved archive copy',
 };
 
 function joinList(items: readonly string[]): string {
@@ -52,19 +59,8 @@ function joinList(items: readonly string[]): string {
 const AT_RISK_KINDS: readonly WorktreeDiscardTargetKind[] = [
   'git-quarantine',
   'files-only-recovery',
-  'recreated-checkout-path',
   'retained-archive',
 ];
-
-const deletesFilesOutsideRepositories = ({
-  sources,
-  targets,
-}: WorktreeDiscardDescription): boolean =>
-  sources.every(
-    ({ repoId }) => !/^__(?:single_repo|workspace_root)__$/.test(repoId),
-  ) &&
-  targets.length > 0 &&
-  targets.every(({ kind }) => kind !== 'retained-archive');
 
 function targetLabels(
   descriptions: readonly WorktreeDiscardDescription[],
@@ -78,6 +74,12 @@ function targetLabels(
   return Array.from(labels);
 }
 
+/**
+ * Names each at-risk folder by the label its row shows, so the warning reads
+ * as a note on those rows rather than a rule about quarantines in general.
+ * Project deletion passes every worktree it discards, so one warning covers
+ * them all.
+ */
 export function worktreeDiscardOnlyCopyWarning(
   descriptions: readonly WorktreeDiscardDescription[],
 ): string | null {
@@ -87,6 +89,8 @@ export function worktreeDiscardOnlyCopyWarning(
   const rest = descriptions.filter(
     (description) => !unverified.includes(description),
   );
+  // An unverified archive puts the checkout it would remove at risk, wherever
+  // that checkout now is; the archive itself is what couldn't be checked.
   const checkouts = targetLabels(
     unverified,
     (kind) => kind !== 'retained-archive',
@@ -103,19 +107,20 @@ export function worktreeDiscardOnlyCopyWarning(
     sentences.push(
       `The ${joinList(atRisk)} may hold edits that aren't saved anywhere else.`,
     );
-  if (rest.some(deletesFilesOutsideRepositories))
-    sentences.push(
-      "Any files outside the project's repositories are deleted too and aren't saved anywhere else.",
-    );
   return sentences.length > 0 ? sentences.join(' ') : null;
 }
 
 export interface WorktreeDiscardPathRow {
   readonly label: string;
   readonly path: string;
+  /** Edits the folder holds that the discard deletes with it. */
   readonly details?: readonly string[];
 }
 
+/**
+ * A multi-repo checkout also deletes its healthy siblings' checkouts, so their
+ * uncommitted changes are named (CAN-4995 parent risk).
+ */
 function uncommittedDetails(target: WorktreeDiscardTarget): string[] {
   const repositories = target.repositories ?? [];
   const named = (flag: boolean | 'unknown'): string[] =>
@@ -141,10 +146,13 @@ function uncommittedDetails(target: WorktreeDiscardTarget): string[] {
 
 export interface WorktreeDiscardCopy {
   readonly confirmLabel: string;
+  /** What is deleted for good, and what is kept, in one paragraph. */
   readonly lead: string;
   readonly targets: readonly WorktreeDiscardPathRow[];
+  /** Present when a quarantine or a retained archive is among the targets. */
   readonly onlyCopyWarning: string | null;
   readonly missingSources: readonly WorktreeDiscardPathRow[];
+  /** Only beside a missing source, the one case a disconnected drive explains. */
   readonly disconnectedWarning: string | null;
 }
 
@@ -170,7 +178,6 @@ function discardLead(description: WorktreeDiscardDescription): string {
 export function worktreeDiscardCopy(
   description: WorktreeDiscardDescription,
 ): WorktreeDiscardCopy {
-  const mismatch = description.refusal?.reason === 'evidence-mismatch';
   const missingSources = description.sources
     .filter(
       (source) =>
@@ -182,10 +189,10 @@ export function worktreeDiscardCopy(
       path: source.path,
     }));
   return {
+    // The missing source is named in the body; the action stays the title's
+    // verb and noun.
     confirmLabel: 'Discard worktree',
-    lead: mismatch
-      ? "The saved worktree details don't match."
-      : discardLead(description),
+    lead: discardLead(description),
     targets: description.targets.map((target) => {
       const details = uncommittedDetails(target);
       return {
@@ -197,14 +204,11 @@ export function worktreeDiscardCopy(
     onlyCopyWarning: worktreeDiscardOnlyCopyWarning([description]),
     missingSources,
     disconnectedWarning:
-      missingSources.length === 0
-        ? null
-        : mismatch
-          ? 'If the repository is on a disconnected drive or share, reconnect it before discarding.'
-          : WORKTREE_DISCARD_DISCONNECTED_WARNING,
+      missingSources.length > 0 ? WORKTREE_DISCARD_DISCONNECTED_WARNING : null,
   };
 }
 
+/** Why a confirmed discard didn't run; the dialog stays open. */
 export function worktreeDiscardRefusalCopy(
   reason: WorktreeDiscardRefusal | 'changed',
   retry?: WorktreeDiscardRetry,
@@ -212,8 +216,6 @@ export function worktreeDiscardRefusalCopy(
   switch (reason) {
     case 'changed':
       return "This worktree changed. Review what's deleted, then discard again.";
-    case 'evidence-mismatch':
-      return "Couldn't discard this worktree safely. Check whether another worktree uses the same folder.";
     case 'busy':
       return 'Something is still running in this worktree. Stop it, then try again.';
     case 'retry-available':
@@ -239,6 +241,7 @@ export function worktreeDiscardRefusalCopy(
 export const WORKTREE_DISCARD_FAILED =
   "Couldn't discard this worktree. Try again.";
 
+/** Batches only point at recovery; they never open or confirm extra removals. */
 export function worktreeRecoveryBatchPointer(
   recovery: WorktreeRecoveryDescription,
 ): string {
@@ -259,6 +262,7 @@ const RECOVERY_ASSET_LABELS: Record<
   chats: 'Chats',
 };
 
+/** Presence is not completeness or restorability; unknown is never absent. */
 export function worktreeRecoveryRetainedFact(
   key: keyof WorktreeRecoveryDescription['retained'],
   asset: WorktreeRecoveryAsset,
@@ -280,6 +284,7 @@ export function worktreeRecoveryRetainedFact(
     : 'Chats are still saved.';
 }
 
+/** Preservation and withdrawal never promise to undo earlier scripts or stopped sessions. */
 export function worktreeRecoveryResultCopy(
   result:
     | WorktreeRecoveryFinishResult
@@ -333,15 +338,10 @@ export function worktreeRecoveryResultCopy(
           : 'Separate cleanup is still pending.')
       );
     case 'refused':
-      if ('check' in result && result.check === 'chats-not-saved')
-        return "Couldn't finish the archive because the newest chats couldn't be saved in it. Nothing was deleted.";
-      if ('check' in result && result.check === 'payload-not-saved')
-        return "Couldn't finish the archive because the newest attachments and plans couldn't be saved in it. Nothing more was deleted.";
-      if ('check' in result && result.check === 'archive-restored')
-        return "Couldn't finish the archive because it was already restored. Nothing was deleted, and you can still read the chats.";
       return `Couldn't ${verb}. Check again to review the current options. No completion has been confirmed.`;
     case 'interrupted':
       if ('moved' in result && result.moved) {
+        // CAN-7284: Set aside itself finishes a set-aside folder; a single file needs support.
         if (isRecordFolderCopy(result.moved))
           return WORKTREE_RECOVERY_SET_ASIDE_PARTWAY;
         return 'The record was moved, but the move could not be confirmed as saved. Check Details for both file names and folders. Quit the app and ask support before putting it back.';
@@ -351,6 +351,7 @@ export function worktreeRecoveryResultCopy(
           return WORKTREE_RECOVERY_SET_ASIDE_PARTWAY;
         return 'The move could not be confirmed. A quarantine reservation may remain and keep saved recovery material protected. Check Details and ask support before changing it.';
       }
+      // Only a set-aside folder move is interrupted with neither (CAN-7284).
       if (action === 'set-aside') return WORKTREE_RECOVERY_SET_ASIDE_PARTWAY;
       return `The attempt to ${verb} was interrupted. Check again before continuing; some changes may already have been applied.`;
   }
@@ -365,15 +366,29 @@ const RECOVERY_ACTION_VERBS = {
   'set-aside': 'set the record aside',
 };
 
+/**
+ * CAN-7014: the undo is a manual move while the app is quit (decision q-26
+ * 3a), so the result says how. "The app" keeps the copy brand-neutral.
+ * Other recovery evidence stays in place and may still block removal.
+ */
 export const WORKTREE_RECOVERY_SET_ASIDE_DONE =
   "Record set aside. Other recovery records may still block archiving or deleting this worktree. Nothing else was moved or deleted. To undo, quit the app. Details lists both folders and the file's original and quarantined names. Move the file back to the journal folder using its original filename, not its quarantined filename. If the original name is occupied, leave the file in place and ask support. Never replace an existing journal.";
 
+/**
+ * CAN-7284: several copies move into a set-aside folder that holds a record of
+ * them. Putting that record into the journal folder would block recovery, so
+ * the undo moves back only the listed files and then deletes the folder. Names
+ * are checked before anything moves: a copy rewritten mid-move can be listed
+ * twice, in two folders.
+ */
 export const WORKTREE_RECOVERY_SET_ASIDE_FOLDER_DONE =
   "Record set aside. Other recovery records may still block archiving or deleting this worktree. Nothing else was moved or deleted. To undo, quit the app. Details lists each file's original name and the set-aside folder it's in. Before moving anything, check those names. If one is listed twice or is already used in the journal folder, leave everything in place and ask support. Otherwise move only the listed files back to the journal folder under their original names, then delete their set-aside folder.";
 
+/** CAN-7284: an interrupted record-folder move is finished by the same action. */
 export const WORKTREE_RECOVERY_SET_ASIDE_PARTWAY =
   'Setting the record aside stopped partway. Nothing else was moved or deleted. Check again, and if Set aside record is still offered, select it to finish.';
 
+/** A record-folder copy is reported as `<folder>/<name>`; CAN-7014's single file has no folder. */
 function isRecordFolderCopy(copy: { quarantinedName: string }): boolean {
   return copy.quarantinedName.includes('/');
 }
@@ -390,6 +405,7 @@ function retainedRecoveryCopy(result: {
     : ' No saved recovery material remains.';
 }
 
+/** Unknown delivery is not a refusal or completion, and is never retried automatically. */
 export function worktreeRecoveryUnconfirmedCopy(
   action:
     | 'keep-worktree'

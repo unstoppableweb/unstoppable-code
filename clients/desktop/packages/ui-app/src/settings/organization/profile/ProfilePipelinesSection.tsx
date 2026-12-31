@@ -18,9 +18,16 @@ import { joinClassNames } from '../join-class-names';
 interface ProfilePipelinesSectionProps {
   orgId: string;
   userId: string;
+  /** Display name of the subject, used in the empty-state copy. */
   memberName: string;
 }
 
+/**
+ * The member's TEAM/ORGANIZATION-shared pipelines in this org, newest-updated
+ * first. The web Portal has no pipeline detail route today, so rows are
+ * read-only info cards (name + description) rather than links. Visible to every
+ * org member regardless of the usage-stats threshold.
+ */
 export function ProfilePipelinesSection({
   orgId,
   userId,

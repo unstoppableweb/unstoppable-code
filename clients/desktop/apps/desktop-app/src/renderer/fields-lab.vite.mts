@@ -6,6 +6,12 @@ const configDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(configDir, '../../../..');
 const selectedBrandId = process.env.CANOPY_BRAND ?? 'canopy';
 
+/**
+ * Localhost lab for trying every shared form field state by hand
+ * (`FieldsLabPage`): `pnpm exec vite --config
+ * apps/desktop-app/src/renderer/fields-lab.vite.mts`, then
+ * http://127.0.0.1:5186/fields-lab.html (`?view=states` for the grid).
+ */
 export default defineConfig({
   root: configDir,
   appType: 'spa',
@@ -18,6 +24,7 @@ export default defineConfig({
     fs: {
       allow: [repoRoot],
     },
+    // Build output, specs, and Playwright artifacts never affect the lab.
     watch: {
       ignored: [
         '**/out/**',

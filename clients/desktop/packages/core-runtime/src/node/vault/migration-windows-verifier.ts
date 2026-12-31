@@ -15,17 +15,29 @@ import type {
 type Role = 'launcher' | 'daemon';
 type Expectations = Extract<MigrationPlatformExpectations, { os: 'win32' }>;
 
+/**
+ * Host-only adapter from CAN-5855's package-admission generation, produced by
+ * core-platform's Windows preparation. Native-preparation is not admission.
+ * Direct implementations are qualification fixtures only; never IPC.
+ */
 export interface PreparedWindowsMigrationTrust {
   readonly expectations: Expectations;
+  /**
+   * Pins held BEFORE launch, including the package's code/native dependencies.
+   * The command line is the exact supported packaged role invocation, not a
+   * payload claim. An image hash or an unauthenticated sidecar is insufficient.
+   */
   image(role: Role): {
     readonly fileId: string;
     readonly digest: string;
     readonly commandLine: string;
   };
+  /** Checks retained pins, authenticated package/update observation and trust. */
   current(): boolean;
   onInvalidate(retire: () => void): () => void;
 }
 
+/** Host-only observation of W1's retained, correctly oriented process handle. */
 export interface WindowsMigrationCapture {
   readonly role: Role;
   readonly identity: MigrationWindowsProcessIdentity;
@@ -36,6 +48,11 @@ export interface WindowsMigrationCapture {
   readonly digest: string;
   readonly commandLine: string;
   readonly signing: MigrationWindowsArtifact['signing'];
+  /**
+   * CAN-5865 Unit A, read at capture: whether this process and the peer carry
+   * the hardened process DACL. Fresh opens only: handles taken earlier, and
+   * the window inside CreateProcessW, stay open (Stage 0b R4–R6).
+   */
   readonly custody?: {
     readonly localHardened: boolean;
     readonly peerHardened: boolean;
@@ -64,6 +81,8 @@ type Evidence =
 function isWindowsEvidence(
   parsed: MigrationLauncherEvidence | MigrationDestinationEvidence | null,
 ): parsed is Evidence {
+  // The shared parsers validate every field. Their legacy { os } variant
+  // spans two OS tags, so checking the tag alone cannot narrow that union.
   return parsed !== null && parsed.os === 'win32' && 'peer' in parsed;
 }
 
@@ -106,9 +125,17 @@ function trustState(trust: PreparedWindowsMigrationTrust, role: Role): string {
   ]);
 }
 
+/**
+ * W2 verifier consumed by disabled W3 composition; no principal or session here.
+ * Matching image/invocation is not proof of Electron main: CAN-5762 must
+ * disable runAsNode (or W3 supply a role proof) before W3/V6 enablement.
+ * Kernel opener identity is NOT last-writer evidence. Hostile same-user explicit
+ * DuplicateHandle co-holding is unqualified; CAN-5865 blocks W3/V6 enablement.
+ */
 export function createWindowsMigrationVerifier(options: {
   readonly trust: PreparedWindowsMigrationTrust;
   readonly capture: (channel: object) => WindowsMigrationCapture | null;
+  /** Qualification only: refuse unless both ends carry the hardened DACL. */
   readonly requireCustody?: boolean;
 }): WindowsMigrationVerifier {
   const spent = new WeakSet<object>();
@@ -131,6 +158,7 @@ export function createWindowsMigrationVerifier(options: {
     try {
       capture.close();
     } catch {
+      /* Retirement must continue for other pins. */
     } finally {
       retiring = wasRetiring;
     }
@@ -163,6 +191,8 @@ export function createWindowsMigrationVerifier(options: {
     let retained = false;
     try {
       if (!options.trust.current()) return refuse('trust-unavailable');
+      // Copy authenticated policy before any native observation; invalidate on
+      // every lookup as well, never only at initial verification.
       const state = trustState(options.trust, role);
       const policy = options.trust.expectations;
       if (policy.os !== 'win32') return refuse('trust-unavailable');
@@ -192,6 +222,8 @@ export function createWindowsMigrationVerifier(options: {
         capture.fileId !== image.fileId
       )
         return refuse('image');
+      // Conservatively reject quote-spliced switches too; this guard is not
+      // Electron-main role proof while the runAsNode fuse is enabled (CAN-5762).
       if (
         capture.commandLine !== image.commandLine ||
         (role === 'launcher' &&
@@ -281,7 +313,9 @@ export function createWindowsMigrationVerifier(options: {
           entries.get(handle) === item
         )
           return item.evidence;
-      } catch {}
+      } catch {
+        /* Unreadable host facts retire all verified peers. */
+      }
       retire();
       return null;
     },
@@ -296,7 +330,9 @@ export function createWindowsMigrationVerifier(options: {
       retire();
       try {
         unsubscribe();
-      } catch {}
+      } catch {
+        /* Already closed. */
+      }
     },
   });
 }

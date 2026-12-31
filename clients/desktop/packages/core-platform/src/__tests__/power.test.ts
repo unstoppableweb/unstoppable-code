@@ -18,6 +18,7 @@ const flush = (): Promise<void> =>
   new Promise((resolve) => setImmediate(resolve));
 
 interface FakeChild extends PlatformExecutionProcess {
+  /** Writes stdout bytes, or ends stdout with `null`. */
   emit(text: string | null): void;
   exit(outcome: Partial<PlatformExecutionOutcome>): void;
   readonly terminations: string[];

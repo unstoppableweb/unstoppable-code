@@ -28,9 +28,7 @@ interface RetryEntry<Prompt> {
   nextRetryAt: number | null;
   timer: ChatRetryTimerCancel | null;
   pinnedPrompt: Prompt | null;
-  originUserMessageId: string | null;
   pendingRetryUserMessageId: string | null;
-  sendAccepted: boolean;
   recentFailureEvents: unknown[];
   sawAgentActivity: boolean;
 }
@@ -41,20 +39,12 @@ interface RecentAttemptEvents {
 }
 
 interface PendingRetryStart {
-  originUserMessageId: string | null;
   target: ChatRetryTarget;
   provider: AgentProviderType;
   generation: number;
 }
 
 const MAX_RECENT_FAILURE_EVENTS = 30;
-
-export class ChatRetryHeldError extends Error {
-  constructor() {
-    super('The automatic retry waits for background work to end.');
-    this.name = 'ChatRetryHeldError';
-  }
-}
 
 function chatKey(target: ChatRetryTarget): string {
   return `${target.projectId}/${target.worktreeId}/${target.chatId}`;
@@ -67,6 +57,13 @@ function appendRecentEvent(events: unknown[], eventData: unknown): void {
   }
 }
 
+/**
+ * The chat transient-retry scheduler (CAN-7735, CAN-6995 S4r): a failed turn
+ * the failure policy calls transient is sent again after a delay, a bounded
+ * number of times, until a turn succeeds, fails for another reason, or the
+ * chat moves on. It holds its entries in memory and reaches its host only
+ * through `ports`.
+ */
 export function createChatTransientRetryScheduler<Prompt>(
   ports: ChatRetrySchedulerPorts<Prompt>,
   policy: ChatRetrySchedulerPolicy<Prompt>,
@@ -219,20 +216,20 @@ export function createChatTransientRetryScheduler<Prompt>(
         clearLiveEntry(key, entry);
         return;
       }
+      // Dispatch options are rebuilt from the persisted tab immediately before
+      // every retry. Keep terminal guards, banner state, and outcome
+      // classification aligned with the provider that request will dispatch.
       entry.provider = input.provider(entry.provider);
       if (entry.provider === 'claude' && input.terminalBacked) {
         clearLiveEntry(key, entry);
         return;
       }
 
-      entry.pinnedPrompt = input.mustContinue
-        ? policy.continuePrompt
-        : (entry.pinnedPrompt ?? input.resumePrompt());
+      entry.pinnedPrompt ??= input.resumePrompt();
       if (!isLiveEntry(key, generation, entry)) return;
 
       const userMessageId = ports.newUserMessageId();
       entry.pendingRetryUserMessageId = userMessageId;
-      entry.sendAccepted = false;
       entry.recentFailureEvents = [];
       entry.sawAgentActivity = false;
       entry.nextRetryAt = null;
@@ -246,8 +243,7 @@ export function createChatTransientRetryScheduler<Prompt>(
           userMessageId,
           () => isLiveEntry(key, generation, entry),
         );
-        if (isLiveEntry(key, generation, entry)) entry.sendAccepted = true;
-      } catch (error) {
+      } catch {
         const liveEntry = retryEntries.get(key);
         if (
           liveEntry &&
@@ -255,10 +251,7 @@ export function createChatTransientRetryScheduler<Prompt>(
           liveEntry.phase === 'awaiting_outcome' &&
           liveEntry.pendingRetryUserMessageId === userMessageId
         ) {
-          if (error instanceof ChatRetryHeldError) {
-            liveEntry.pendingRetryUserMessageId = null;
-            armRetryTimer(key, liveEntry, bumpGeneration(key));
-          } else clearLiveEntry(key, liveEntry);
+          clearLiveEntry(key, liveEntry);
         }
       }
     } catch {
@@ -274,18 +267,12 @@ export function createChatTransientRetryScheduler<Prompt>(
     provider: AgentProviderType,
     events: readonly unknown[],
     sawAgentActivity: boolean,
-    originUserMessageId: string | null,
   ): void {
     if (!isTransientFailure(target, provider, events)) return;
 
     const key = chatKey(target);
     const generation = bumpGeneration(key);
-    pendingRetryStarts.set(key, {
-      target,
-      provider,
-      generation,
-      originUserMessageId,
-    });
+    pendingRetryStarts.set(key, { target, provider, generation });
     notifyRetryActivity(target, true);
     void (async (): Promise<void> => {
       try {
@@ -311,9 +298,7 @@ export function createChatTransientRetryScheduler<Prompt>(
           nextRetryAt: null,
           timer: null,
           pinnedPrompt: sawAgentActivity ? policy.continuePrompt : null,
-          originUserMessageId,
           pendingRetryUserMessageId: null,
-          sendAccepted: false,
           recentFailureEvents: [],
           sawAgentActivity: false,
         };
@@ -358,8 +343,6 @@ export function createChatTransientRetryScheduler<Prompt>(
     if (status === 'cancelled' || status === 'interrupted') return null;
 
     const generation = bumpGeneration(key);
-    entry.originUserMessageId =
-      eventUserMessageId ?? entry.pendingRetryUserMessageId;
     entry.pendingRetryUserMessageId = null;
     if (status === 'success') {
       deleteEntryWithoutGenerationBump(key, entry, true);
@@ -376,6 +359,8 @@ export function createChatTransientRetryScheduler<Prompt>(
       return attention;
     }
     if (sawAgentActivity) {
+      // Progress changes what to send, never the bounded retry budget. Replaying
+      // the pinned original prompt after work could repeat completed actions.
       entry.pinnedPrompt = policy.continuePrompt;
     }
     if (entry.attempt >= policy.maxAttempts) {
@@ -405,6 +390,9 @@ export function createChatTransientRetryScheduler<Prompt>(
       return null;
     }
 
+    // A transient terminal event starts an async preference read. Ignore the
+    // provider's immediate synthetic follow-up terminal while that read is in
+    // flight so it cannot invalidate the reserved generation.
     if (pendingRetryStarts.has(key)) return null;
 
     const eventUserMessageId = ports.failurePolicy.turnUserMessageId(eventData);
@@ -438,7 +426,6 @@ export function createChatTransientRetryScheduler<Prompt>(
       provider,
       recentAttempt.events,
       recentAttempt.sawAgentActivity,
-      eventUserMessageId,
     );
     return attention;
   }
@@ -472,7 +459,6 @@ export function createChatTransientRetryScheduler<Prompt>(
     if (pending && !disposed) {
       const pendingEntry: RetryEntry<Prompt> = {
         target: pending.target,
-        originUserMessageId: pending.originUserMessageId,
         provider: pending.provider,
         phase: 'scheduled',
         attempt: 1,
@@ -480,7 +466,6 @@ export function createChatTransientRetryScheduler<Prompt>(
         timer: null,
         pinnedPrompt: null,
         pendingRetryUserMessageId: null,
-        sendAccepted: false,
         recentFailureEvents: [],
         sawAgentActivity: false,
       };
@@ -489,6 +474,7 @@ export function createChatTransientRetryScheduler<Prompt>(
     return cancelledRetryDispatch;
   }
 
+  /** Collect matching live and pending entries before cancellation mutates maps. */
   function cancelMatching(
     matches: (target: ChatRetryTarget) => boolean,
     reason: string,
@@ -509,14 +495,6 @@ export function createChatTransientRetryScheduler<Prompt>(
     }
   }
 
-  function isWaiting(entry: RetryEntry<Prompt>): boolean {
-    return (
-      entry.phase === 'scheduled' ||
-      entry.phase === 'dispatching' ||
-      (entry.phase === 'awaiting_outcome' && !entry.sendAccepted)
-    );
-  }
-
   return {
     noteTurnEvent,
     snapshot: (): ChatRetrySnapshotEntry[] =>
@@ -524,6 +502,7 @@ export function createChatTransientRetryScheduler<Prompt>(
         ...entry.target,
         state: retryStateData(entry, true),
       })),
+    /** Includes a retry whose async admission has begun but has no entry yet. */
     hasActive: (target): boolean => {
       const key = chatKey(target);
       const entry = retryEntries.get(key);
@@ -532,13 +511,6 @@ export function createChatTransientRetryScheduler<Prompt>(
         (entry !== undefined && entry.phase !== 'exhausted')
       );
     },
-    hasWaiting: (matches): boolean =>
-      Array.from(pendingRetryStarts.values()).some(({ target }) =>
-        matches(target),
-      ) ||
-      Array.from(retryEntries.values()).some(
-        (entry) => isWaiting(entry) && matches(entry.target),
-      ),
     awaitsOutcomeOf: (target, userMessageId): boolean => {
       const entry = retryEntries.get(chatKey(target));
       return (
@@ -546,21 +518,9 @@ export function createChatTransientRetryScheduler<Prompt>(
         entry.pendingRetryUserMessageId === userMessageId
       );
     },
-    cancelForTurn: (target, userMessageId): boolean => {
-      const key = chatKey(target);
-      const entry = retryEntries.get(key);
-      if (entry?.phase === 'exhausted') return false;
-      if (
-        entry?.pendingRetryUserMessageId !== userMessageId &&
-        entry?.originUserMessageId !== userMessageId &&
-        pendingRetryStarts.get(key)?.originUserMessageId !== userMessageId
-      )
-        return false;
-      cancel(target, 'stop');
-      return true;
-    },
     cancel,
     cancelMatching,
+    /** Observe retry work independently of the state the host emits. */
     subscribeActivity: (listener): (() => void) => {
       retryActivityListeners.add(listener);
       for (const entry of Array.from(retryEntries.values())) {

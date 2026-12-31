@@ -1,3 +1,5 @@
+// Imported by path, not from the package barrel, so routes that never open
+// the team flow do not carry its store.
 export {
   type AdditionalOrganizationInvite,
   createBrowserUpgradeRecovery,

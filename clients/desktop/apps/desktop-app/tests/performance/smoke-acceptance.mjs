@@ -19,6 +19,8 @@ export function usesLocalSmokePolicy(result) {
   );
 }
 
+// Unknown failures remain hard failures. Only the five known tail-latency
+// ceilings move out of the local workload gate; liveness and timeouts do not.
 export function smokeWorkloadCompleted(scenario) {
   if (
     !Number.isFinite(scenario.durationMs) ||
@@ -126,6 +128,8 @@ export function assessSmokeRun(result) {
     measurement,
     absoluteLatency,
     relativeRegression: 'not-measured',
+    // A completed local smoke satisfies the routine check only. It is not
+    // performance acceptance, including when its absolute observations pass.
     localCheckPassed: workload === 'pass',
     performanceAccepted: false,
     reasons,
@@ -229,6 +233,12 @@ export function formatSmokeAcceptance(acceptance) {
   ];
 }
 
+/**
+ * Cleanup is part of workload correctness, including on a contended host.
+ * `run` closes the app in its `finally` through `closeScenario`, which records
+ * the failure instead of throwing, so it cannot replace the pending record or
+ * error and discard the evidence attached to it.
+ */
 export async function settlePerformanceScenario(name, run) {
   let cleanupError;
   const closeScenario = async (close) => {

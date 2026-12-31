@@ -1,3 +1,10 @@
+// Test-only hosted and browser controllers that speak the real Remote Control
+// protocol (`@canopy/remote-session`) to a real desktop through the real
+// relay. They let a spec present exactly the credentials the hosted service
+// or a browser owner would, and
+// then deliberately misuse them (forbidden channels, expired delegations,
+// another account's computer) to prove the desktop and relay refuse. Nothing
+// here is reachable from production code.
 import { createDecipheriv, hkdfSync } from 'node:crypto';
 import { REMOTE_PROTOCOL_VERSION } from '@canopy/protocol/remote-control';
 import {
@@ -12,6 +19,7 @@ import {
 } from '@canopy/remote-session';
 import { withRemoteControlDbClient } from './harness/db.mjs';
 
+/** The harness web server's SECRET_ENCRYPTION_KEY_V1 (see web-server.mjs). */
 const HARNESS_MASTER_KEY = Buffer.alloc(32, 1);
 const AAD_FIELD_SEPARATOR = '\u001f';
 const RELAY_READY_TIMEOUT_MS = 15_000;
@@ -22,6 +30,11 @@ export const HOSTED_TEST_CONTROLLER = {
   minVersion: REMOTE_PROTOCOL_VERSION,
 };
 
+/**
+ * Opens an envelope sealed by `apps/web/src/lib/crypto/envelope-encryption.ts`
+ * with the harness's deterministic test key: salt(16) | nonce(12) | tag(16) |
+ * ciphertext, AES-256-GCM under HKDF(master, salt, `${version}<US>${aad}`).
+ */
 function openHarnessEnvelope(envelope, keyVersion, aad) {
   const bytes = Buffer.from(envelope, 'base64');
   const salt = bytes.subarray(0, 16);
@@ -46,6 +59,10 @@ function openHarnessEnvelope(envelope, keyVersion, aad) {
   ]).toString('utf8');
 }
 
+/**
+ * The account's hosted root identity, unsealed from the test database the way
+ * the hosted service does it. Null until the account has created one.
+ */
 export async function loadHostedRootIdentity(userId) {
   const row = await withRemoteControlDbClient(async (client) => {
     const result = await client.query(
@@ -70,6 +87,10 @@ export async function loadHostedRootIdentity(userId) {
   return identity;
 }
 
+/**
+ * Connects one identity to the relay as a device of `userExternalId`, with a
+ * token the spec signs itself. Resolves once the relay says `ready`.
+ */
 export async function connectTestRelayDevice({
   relay,
   userExternalId,
@@ -128,6 +149,12 @@ export async function connectTestRelayDevice({
   return { client, sessions, identity, stop };
 }
 
+/**
+ * Opens a delegated hosted session to `host` exactly as the hosted service
+ * does (fresh ephemeral identity, root-signed hello1 delegation), except that
+ * the spec chooses `expiresAt`. Resolves with the connection, or rejects with
+ * the handshake refusal.
+ */
 export async function openDelegatedTestSession({
   relay,
   userExternalId,
@@ -142,6 +169,7 @@ export async function openDelegatedTestSession({
     userExternalId,
     identity,
   });
+  // A first-party caller (CAN-7604) is named in a signed v2 delegation.
   const delegation = await signHostedDelegation(
     root,
     identity.publicKey,
@@ -179,6 +207,12 @@ export async function openDelegatedTestSession({
   };
 }
 
+/**
+ * One raw delegated `control` handshake, without the controller's own expiry
+ * check, so the desktop alone decides whether `delegation` is acceptable.
+ * Resolves `{ ok: true }` when the desktop accepted (the session is closed
+ * again at once) or `{ ok: false, message }` with its refusal.
+ */
 export async function attemptDelegatedHandshake({
   relay,
   userExternalId,
@@ -213,6 +247,10 @@ export async function attemptDelegatedHandshake({
   }
 }
 
+/**
+ * The browser profile the web owner presents (`webControllerProfile('browser')`),
+ * including its exact worktree base-branch offer (CAN-7437).
+ */
 export const BROWSER_TEST_CONTROLLER = {
   kind: 'browser',
   version: { protocolVersion: REMOTE_PROTOCOL_VERSION, appVersion: 'web' },
@@ -220,6 +258,13 @@ export const BROWSER_TEST_CONTROLLER = {
   exactWorktreeBaseBranch: true,
 };
 
+/**
+ * A test-driven browser-kind controller: a fresh identity on the relay as a
+ * `browser` device of `userExternalId`, paired with `hostDeviceId` by the
+ * desktop's pairing link (`proofSecret`, the link's 32 decoded bytes), the
+ * way the web owner pairs. Resolves `{ device, pairing, openSession(), stop() }`;
+ * `openSession()` opens a control session held to the browser profile.
+ */
 export async function pairTestBrowserController({
   relay,
   userExternalId,
@@ -271,6 +316,7 @@ export async function pairTestBrowserController({
   }
 }
 
+/** Settles `promise` into `{ ok, value | error }` so refusals can be asserted. */
 export async function settle(promise) {
   try {
     return { ok: true, value: await promise };

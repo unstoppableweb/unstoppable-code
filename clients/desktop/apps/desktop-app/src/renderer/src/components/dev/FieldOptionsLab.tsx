@@ -6,6 +6,13 @@ import {
   TextInput,
 } from '@canopy/ui-shared/components';
 
+/**
+ * The shared `TextInput`, `TextArea`, and `Select` (question forms lab,
+ * "Fields" view) in every state, on both surfaces a field lands on: inside
+ * the raised tertiary question card and on an ordinary base page. Tab
+ * through them, or click one, to see the real neutral focus state.
+ */
+
 const ENVIRONMENTS = [
   { value: 'staging', label: 'Staging' },
   { value: 'production', label: 'Production' },

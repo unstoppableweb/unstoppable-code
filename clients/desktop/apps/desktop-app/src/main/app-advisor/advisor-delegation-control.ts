@@ -31,32 +31,31 @@ export function isAdvisorDelegationControlAction(
   );
 }
 
-export type AdvisorStopAllOutcome = Pick<StopAllOutcome, 'stopped'> &
-  Partial<Pick<StopAllOutcome, 'delegationIds'>>;
-
+/** The main owners an App Advisor delegation stop uses (CAN-6000). */
 export interface AdvisorDelegationControlHost {
-  stopInDaemon(
-    target: ManagedDelegationChatTarget,
-    delegationId: string,
-  ): Promise<AgentDelegationResult<unknown> | null>;
+  /** The chat's delegation as its broker reports it; null when the chat has none by that id. */
   inspect(
     target: ManagedDelegationChatTarget,
     delegationId: string,
   ): Promise<AgentDelegationResult<AgentDelegationSnapshot | null>>;
+  /** The operation id of the live core.agent.subagent.run behind a delegation generation. */
   findLiveRun(delegationId: string, runGeneration: number): string | null;
+  /** Whether the ledger records the operation as a core.agent.subagent.run. */
   isSubagentRun(operationId: string): Promise<boolean>;
+  /** core.operation.cancel as the advisor chat, with only core.operation.cancel. */
   cancelOperation(operationId: string): Promise<void>;
+  /** The broker's user stop, for a delegation with no live run. */
   stopWithoutRun(
     target: ManagedDelegationChatTarget,
     delegationId: string,
   ): Promise<AgentDelegationResult<unknown>>;
+  /** The chat's fenced stop-all. */
   stopAll(
     target: ManagedDelegationChatTarget,
     stopRoot: StopAllRootStop,
-  ): Promise<AgentDelegationResult<AdvisorStopAllOutcome>>;
+  ): Promise<AgentDelegationResult<StopAllOutcome>>;
 }
 
-export const NO_SUCH_DELEGATION = 'This chat has no delegation with that id.';
 const NOT_SUBAGENT_RUN = 'Only a delegate run can be stopped this way.';
 
 function refused(message: string): AgentDelegationResult<never> {
@@ -66,6 +65,11 @@ function refused(message: string): AgentDelegationResult<never> {
   };
 }
 
+/**
+ * Cancels an operation only when the ledger records it as a
+ * core.agent.subagent.run: the advisor's core.operation.cancel reaches no
+ * other kind of operation, whichever id main resolved.
+ */
 export async function cancelSubagentRun(
   operationId: string,
   host: Pick<AdvisorDelegationControlHost, 'isSubagentRun' | 'cancelOperation'>,
@@ -87,6 +91,7 @@ export async function cancelSubagentRun(
   return { ok: true, value: undefined };
 }
 
+/** Stops a delegation through its live run's core.operation.cancel, or `fallback` with no live run. */
 function stopDelegation(
   snapshot: Pick<AgentDelegationSnapshot, 'delegationId' | 'runGeneration'>,
   host: AdvisorDelegationControlHost,
@@ -149,26 +154,24 @@ async function run(
           ok: true,
           result: {
             stopped: result.value.stopped,
-            ...(result.value.delegationIds && {
-              delegationIds: [...result.value.delegationIds],
-            }),
+            delegationIds: [...result.value.delegationIds],
           },
         }
       : failure(result.error);
   }
-  let stopped = await host.stopInDaemon(target, action.delegationId);
-  if (!stopped) {
-    const inspected = await host.inspect(target, action.delegationId);
-    if (!inspected.ok) return failure(inspected.error);
-    if (!inspected.value)
-      return {
-        ok: false,
-        error: { code: 'not_found', message: NO_SUCH_DELEGATION },
-      };
-    stopped = await stopDelegation(inspected.value, host, () =>
-      host.stopWithoutRun(target, action.delegationId),
-    );
-  }
+  const inspected = await host.inspect(target, action.delegationId);
+  if (!inspected.ok) return failure(inspected.error);
+  if (!inspected.value)
+    return {
+      ok: false,
+      error: {
+        code: 'not_found',
+        message: 'This chat has no delegation with that id.',
+      },
+    };
+  const stopped = await stopDelegation(inspected.value, host, () =>
+    host.stopWithoutRun(target, action.delegationId),
+  );
   return stopped.ok
     ? {
         ok: true,
@@ -177,6 +180,14 @@ async function run(
     : failure(stopped.error);
 }
 
+/**
+ * App Advisor's delegation stops in Electron main (CAN-6000): a delegate
+ * with a live run is stopped by core.operation.cancel on its
+ * core.agent.subagent.run, which stops it through the broker's bound user
+ * stop; one with no live run (queued or idle) through that user stop
+ * directly. Stop-all keeps the chat's fence and rounds, stopping each live
+ * subtree's top delegation the same way.
+ */
 export async function dispatchAdvisorDelegationControl(
   action: AdvisorDelegationControlAction,
   host: AdvisorDelegationControlHost,

@@ -68,8 +68,15 @@ import {
   type TypedCardProps,
 } from './team-feed-card-shell';
 
+// Web's `components/team/team-feed-cards` re-exports the provider from here.
 export { FeedActorProfileLinksProvider } from './team-feed-card-shell';
 
+/**
+ * A pull request's check and review states as the shared badges, the ones
+ * PR rows use elsewhere (Daniil, 2026-11-30). The feed sends GitHub's states
+ * lower-cased (`passing`, `changes_requested`, ...). "None" draws nothing:
+ * a PR with no checks or reviews yet has nothing to report.
+ */
 const FEED_CHECK_STATUS: Readonly<
   Record<string, 'success' | 'failure' | 'pending' | 'neutral'>
 > = {
@@ -102,10 +109,21 @@ function feedReviewStatus(
 interface FeedItemCardProps {
   item: FeedItem;
   orgId: string;
+  /** Highlight + scroll target when the card is the permalink anchor. */
   highlighted?: boolean;
+  /**
+   * The org member matching `item.actor.userId`, when resolvable. Drives the
+   * avatar image + initials; `null`/absent falls back to the actor's
+   * `displayName` (or `'?'`) so removed/unknown actors still render a placeholder.
+   */
   member?: OrganizationMember | null;
 }
 
+/**
+ * Dispatches a hydrated {@link FeedItem} to its per-type card. Every card shares
+ * the {@link FeedCardShell} chrome (icon, title, attribution, relative time, and
+ * a copy-permalink affordance) so the feed reads consistently.
+ */
 function FeedItemCardImpl({
   item,
   orgId,
@@ -215,9 +233,18 @@ function FeedItemCardImpl({
   }
 }
 
+/**
+ * `mergeLiveFeedItem` preserves the object reference of every unchanged item, so
+ * a default shallow comparator lets settled cards bail out of re-render while the
+ * live SSE stream rebuilds the list array. Only the changed row (and its inner
+ * typed card and markdown body re-renders, instead of the whole visible feed.
+ */
 export const FeedItemCard = memo(FeedItemCardImpl);
 FeedItemCard.displayName = 'FeedItemCard';
 
+// Resolve the destination for a merged-PR plan chip. A shared plan takes
+// precedence over an implemented plan; a plan with neither id renders as a
+// plain, non-linked chip.
 function planChipHref(item: PrMergedFeedItem): string | null {
   if (item.sharedPlanId) {
     return `/plans/${encodeURIComponent(item.sharedPlanId)}`;
@@ -227,6 +254,11 @@ function planChipHref(item: PrMergedFeedItem): string | null {
   }
   return null;
 }
+
+// ---------------------------------------------------------------------------
+// Per-type cards. The chrome and the plain cards live in
+// `team-feed-card-shell`.
+// ---------------------------------------------------------------------------
 
 function PrOpenedCard({
   item,
@@ -468,6 +500,13 @@ function RunSharedCard({
   );
 }
 
+/**
+ * The desktop flattens structured `WorktreeSummaryData` into a single string via
+ * `mapWorktreeSummaryToText()` in `packages/desktop-shared/src/lib/telemetry-mapping.ts`,
+ * which emits the title on the first line followed by the description + highlights.
+ * We recover that structure by splitting on the first newline. If the desktop
+ * serialization order ever changes, this split must change too.
+ */
 function splitWorktreeSummary(summary: string): {
   title: string;
   body: string;
@@ -495,6 +534,8 @@ function WorktreeUpdatedCard({
   const [overflows, setOverflows] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
 
+  // Parse markdown only when the body text changes, not when local
+  // expanded/overflows state toggles (which still re-renders this card).
   const renderedBody = useMemo(() => <Markdown>{body}</Markdown>, [body]);
 
   useLayoutEffect(() => {
@@ -503,6 +544,7 @@ function WorktreeUpdatedCard({
       setOverflows(false);
       return;
     }
+    // Measure overflow while clamped so short summaries skip the toggle.
     if (!expanded) {
       setOverflows(node.scrollHeight > node.clientHeight + 1);
     }
@@ -521,7 +563,7 @@ function WorktreeUpdatedCard({
         <div className="flex flex-col gap-1.5">
           <div className="flex flex-col gap-1.5">
             <p className="truncate font-mono text-xs">{item.branchName}</p>
-            {title && <p className="font-medium fg-primary">{title}</p>}
+            {title && <p className="font-semibold fg-primary">{title}</p>}
           </div>
           {body && (
             <div className="flex flex-col gap-1">
@@ -556,6 +598,7 @@ function WorktreeUpdatedCard({
 
 type SummaryHistoryStatus = 'idle' | 'loading' | 'loaded' | 'error';
 
+/** Plain sample versions the history skeleton measures. */
 const SAMPLE_HISTORY_ENTRIES: readonly WorktreeSummaryHistoryEntry[] = [
   {
     id: 'sample-history-1',
@@ -569,6 +612,7 @@ const SAMPLE_HISTORY_ENTRIES: readonly WorktreeSummaryHistoryEntry[] = [
   },
 ];
 
+/** Earlier summary versions, newest first. */
 function SummaryHistoryEntries({
   entries,
 }: {
@@ -603,6 +647,13 @@ function SummaryHistoryEntries({
   );
 }
 
+/**
+ * On-demand "History" disclosure under a {@link WorktreeUpdatedCard}. The live
+ * card advances in place, so the full snapshot timeline is fetched lazily the
+ * first time the viewer expands it — keeping the feed page payload lean. Entries
+ * arrive newest-first; each row reuses {@link splitWorktreeSummary} for the same
+ * title/body split as the live card.
+ */
 function WorktreeSummaryHistory({
   orgId,
   itemId,
@@ -614,15 +665,26 @@ function WorktreeSummaryHistory({
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<SummaryHistoryStatus>('idle');
   const [entries, setEntries] = useState<WorktreeSummaryHistoryEntry[]>([]);
+  // Keyset cursor for the next page; null once the timeline is exhausted.
   const [nextCursor, setNextCursor] = useState<string | null>(null);
+  // Lightweight flag for a "Load more" fetch. Unlike the full-panel `'loading'`
+  // status, this keeps the already-rendered entries visible while paging.
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreFailed, setLoadMoreFailed] = useState(false);
+  // Synchronous in-flight gate. `open`/`status` in the callback closure are
+  // stale until React re-renders, so two fast clicks could both observe
+  // `status === 'idle'` and start duplicate fetches. The ref is updated
+  // synchronously and reset in `finally`, so a transient error still allows a
+  // later retry. Shared with `loadMore` so a click cannot overlap the initial
+  // fetch or another in-flight page.
   const fetchInFlightRef = useRef(false);
 
   const toggle = useCallback(async (): Promise<void> => {
     const next = !open;
     setOpen(next);
     if (!next) {
+      // Clear any stale paging error so reopening starts in a clean state
+      // while keeping the already-loaded entries intact.
       setLoadMoreFailed(false);
       return;
     }
@@ -661,6 +723,7 @@ function WorktreeSummaryHistory({
       setEntries((prev) => [...prev, ...response.entries]);
       setNextCursor(response.nextCursor);
     } catch {
+      // Keep the already-loaded entries visible; surface a retryable message.
       setLoadMoreFailed(true);
     } finally {
       fetchInFlightRef.current = false;
@@ -759,6 +822,8 @@ function AgentSessionCard({
       member={member}
       icon={<Bot size={16} />}
       title="ran an agent session"
+      // Set by the server only for an owner when the session has a shared
+      // transcript (docs/organization-transcripts.md).
       internalLink={
         item.transcriptSessionId === undefined
           ? undefined

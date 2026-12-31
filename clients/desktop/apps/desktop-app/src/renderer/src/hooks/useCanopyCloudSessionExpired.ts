@@ -7,6 +7,7 @@ import { readCanopyCloudAccountChangeReason } from '@/lib/canopyCloudAccountChan
 
 export type CanopyCloudSessionExpiry = 'none' | 'hosted' | 'manual';
 
+/** How to fix a rejected credential, from one account read. */
 export function sessionExpiryOf(
   account: CanopyCloudAccountPublicState,
 ): CanopyCloudSessionExpiry {
@@ -21,6 +22,11 @@ export function sessionExpiryOf(
     : 'hosted';
 }
 
+/**
+ * Whether main holds a definitive rejection of the current non-guest
+ * credential, and how to fix it. A failed read proves nothing, so it keeps the
+ * known state, unless the account just changed and that state no longer applies.
+ */
 export function useCanopyCloudSessionExpired(): CanopyCloudSessionExpiry {
   const [expiry, setExpiry] = useState<CanopyCloudSessionExpiry>('none');
 
@@ -47,10 +53,16 @@ export function useCanopyCloudSessionExpired(): CanopyCloudSessionExpiry {
         })
         .catch(settleUnread);
     };
+    // Also fires for same-account refreshes and failed re-probes, which say
+    // nothing about the credential this state describes.
     const onAccountChanged = (event: Event): void => {
+      // A legacy notification is not evidence that this credential changed.
       refresh(readCanopyCloudAccountChangeReason(event) === 'identity');
     };
 
+    // Subscribe first, so a change during the initial read is not missed. The
+    // push only rereads: dispatching the account event would invalidate
+    // identity-scoped caches that a session rejection leaves valid.
     const unsubscribe = api.onCanopyCloudSessionStatus((): void => {
       refresh(false);
     });

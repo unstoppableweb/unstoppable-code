@@ -1,3 +1,8 @@
+/**
+ * Content-free lifecycle replay adapter for the Codex app-server JSON-RPC
+ * boundary used by Electron's stdio fixtures. This is test harness code, not a
+ * production Codex client.
+ */
 import { statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -163,6 +168,7 @@ function isRequestUserInputResult(value) {
   );
 }
 
+/** Read opt-in, content-free overrides for replay scenarios. */
 export function readCodexReplayScenarioOptions(env = process.env) {
   const raw = env.CANOPY_LIFECYCLE_REPLAY_SCENARIO_OPTIONS;
   if (raw === undefined) return {};
@@ -475,6 +481,7 @@ function methodFromType(type) {
   return { kind, method };
 }
 
+/** Resolve one of the finite Codex lifecycle templates to a JSON-RPC method. */
 export function resolveCodexReplayTemplate(frame) {
   if (!isRecord(frame) || typeof frame.template !== 'string') {
     throw new TypeError('Codex replay frame requires a template');
@@ -621,7 +628,9 @@ function resolveCwd(candidate) {
   if (typeof candidate === 'string' && path.isAbsolute(candidate)) {
     try {
       if (statSync(candidate).isDirectory()) return candidate;
-    } catch {}
+    } catch {
+      // Fall through to the known-existing temporary directory.
+    }
   }
   return os.tmpdir();
 }
@@ -913,6 +922,10 @@ function materializeResult(method, frame, ids, context) {
   return { result };
 }
 
+/**
+ * Materialize a validated recorded frame using only its finite shape/fields
+ * and caller-supplied live IDs. Useful for content-free dry-run coverage.
+ */
 export function materializeCodexFrame(frame, { ids = {}, context = {} } = {}) {
   const { kind, method } = resolveCodexReplayTemplate(frame);
   if (kind === 'response')
@@ -925,6 +938,73 @@ export function materializeCodexFrame(frame, { ids = {}, context = {} } = {}) {
     return { kind, method, params };
   }
   throw new Error(`Unsupported Codex replay envelope kind ${kind}`);
+}
+
+/** Dry-run every frame in a fixture with deterministic live aliases. */
+export function dryRunCodexFixture(fixture, { cwd = os.tmpdir() } = {}) {
+  const aliases = new Map();
+  let next = 0;
+  let nextChild = 0;
+  const legacyAgentThreads = new Map();
+  const rootThreadId = 'codex-dry-run-root-thread';
+  const outputs = [];
+  const getId = (kind, alias) => {
+    if (alias === undefined) return undefined;
+    const key = `${kind}:${alias}`;
+    if (!aliases.has(key)) {
+      next += 1;
+      aliases.set(
+        key,
+        kind === 'request' ? next : `codex-dry-run-${kind}-${next}`,
+      );
+    }
+    return aliases.get(key);
+  };
+  const allSteps = [];
+  const collect = (steps) => {
+    for (const step of steps) {
+      if (step.kind === 'group') step.lanes.forEach(collect);
+      else allSteps.push(step);
+    }
+  };
+  collect(fixture.steps);
+  const threadAlias = allSteps.find(
+    (step) => step.kind === 'frame' && step.type === 'response:thread/start',
+  )?.ids?.thread;
+  if (threadAlias) aliases.set(`thread:${threadAlias}`, rootThreadId);
+  for (const { step, index } of scheduleSteps(fixture)) {
+    if (step.kind !== 'frame') continue;
+    const ids = {};
+    for (const kind of ID_KINDS) {
+      if (step.ids?.[kind] !== undefined)
+        ids[kind] = getId(kind, step.ids[kind]);
+    }
+    if (step.shape?.[0] === 'subAgentActivity') {
+      let childId;
+      if (step.ids?.agentThread !== undefined) {
+        childId = getId('thread', step.ids.agentThread);
+      } else {
+        const legacyKey =
+          step.ids?.item === undefined
+            ? `${step.lane}:frame:${index}`
+            : `${step.lane}:item:${idKey(step.ids.item)}`;
+        childId = legacyAgentThreads.get(legacyKey);
+        if (childId === undefined) {
+          childId = `codex-dry-run-child-thread-${++nextChild}`;
+          legacyAgentThreads.set(legacyKey, childId);
+        }
+      }
+      if (childId === rootThreadId)
+        throw new Error('Dry-run subagent thread aliases the root');
+      ids.agentThread = childId;
+    }
+    const value = materializeCodexFrame(step, {
+      ids,
+      context: { rootThreadId, cwd },
+    });
+    outputs.push({ index, frame: step, value });
+  }
+  return outputs;
 }
 
 function timeoutPromise(ms, description) {
@@ -979,6 +1059,7 @@ function isSummaryContext(context) {
   );
 }
 
+/** Create a Codex replay controller for a fake JSON-RPC stdio server. */
 export function createCodexReplay({
   env = process.env,
   send,
@@ -1057,6 +1138,8 @@ export function createCodexReplay({
       const alias = expected[kind];
       if (alias === undefined) continue;
       let live = resolve(kind, alias);
+      // A response frame's request alias must bind to the real client request,
+      // not to a generated placeholder. It is assigned after matching below.
       if (
         kind === 'request' &&
         frame.type.startsWith('response:') &&
@@ -1094,6 +1177,7 @@ export function createCodexReplay({
       ) {
         live = bootstrapRecord.threadId;
       }
+      // A start that joins the active turn keeps that turn's live id.
       if (
         kind === 'turn' &&
         live === undefined &&
@@ -1300,6 +1384,8 @@ export function createCodexReplay({
       (scenarioOptions.threadId === undefined ||
         scenarioOptions.threadId === params.threadId)
     ) {
+      // Opt-in only: the immutable recording still materializes null by
+      // default. This live id belongs to the emitted frame, not the skeleton.
       item.processId = scenarioOptions.syntheticProcessId;
     }
     if (
@@ -1369,7 +1455,7 @@ export function createCodexReplay({
   }
 
   function notifyBootstrapWaiters() {
-    for (let index = 0; index < bootstrapWaiters.length;) {
+    for (let index = 0; index < bootstrapWaiters.length; ) {
       const waiter = bootstrapWaiters[index];
       const records = bootstrapList(waiter.method);
       const match = records.findIndex((record) => {
@@ -1412,7 +1498,9 @@ export function createCodexReplay({
   function reportError(error) {
     try {
       onError(error instanceof Error ? error : new Error(String(error)));
-    } catch {}
+    } catch {
+      /* Keep the harness fail-closed. */
+    }
   }
 
   function startReplay() {

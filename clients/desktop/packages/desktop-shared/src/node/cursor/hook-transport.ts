@@ -5,6 +5,9 @@ import {
   type ServerResponse,
 } from 'node:http';
 
+// The pinned CLI sends a Write's whole post-edit file as its hook input, so
+// allow large files while bounding the complete UTF-8 JSON request, including
+// metadata and escaping overhead, independently from the small response.
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 
@@ -27,10 +30,12 @@ export interface CursorHookDecision {
   stopTurn?: boolean;
 }
 
+/** Approval outcome plus an optional rewritten tool input, forwarded only on allow. */
 export interface CursorHookOutcome extends CursorHookDecision {
   updatedInput?: Record<string, unknown>;
 }
 
+/** Authenticated, bounded callback transport. Policy is owned by the caller. */
 export async function createCursorHookTransport(
   authorize: (payload: unknown) => Promise<CursorHookOutcome>,
   onRevoke: () => void,
@@ -132,6 +137,9 @@ export async function createCursorHookTransport(
         }
         bytes += chunk.length;
         if (bytes > maxRequestBytes) {
+          // Drain without retaining an oversized body. Returning from the
+          // iterator destroys the socket before its denial can flush. The
+          // request timeout and connection bound still apply while draining.
           chunks.length = 0;
           continue;
         }
@@ -141,6 +149,9 @@ export async function createCursorHookTransport(
         respond(res, 'deny', { status: 413 });
         return;
       }
+      // The Cursor runtime on Windows prefixes hook stdin with a UTF-8
+      // byte-order mark, which strict JSON parsing rejects. The standalone
+      // hook drops it too; this covers a hook script that forwards it.
       const payload: unknown = JSON.parse(
         Buffer.concat(chunks)
           .toString('utf8')
@@ -204,6 +215,12 @@ export async function createCursorHookTransport(
   };
 }
 
+/**
+ * Standalone Node hook; all failures produce an explicit denial. An allow may
+ * carry the host's rewritten `updated_input`, which the CLI applies before
+ * executing the tool. A leading UTF-8 byte-order mark, which the Cursor
+ * runtime on Windows writes before the JSON, is dropped before forwarding.
+ */
 export const CURSOR_HOOK_SCRIPT = String.raw`
 const http = require('node:http');
 const fs = require('node:fs');

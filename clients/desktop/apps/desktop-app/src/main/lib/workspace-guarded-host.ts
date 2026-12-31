@@ -1,9 +1,12 @@
 import {
   CoreWorkspacePluginsUpdateResultSchema,
   CoreWorktreeCommandResultSchema,
+  CoreWorktreeHooksSetPausedResultSchema,
+  type CanopyCallerDescriptor,
   type CanopyWorkspaceScope,
   type CoreWorkspacePluginsUpdateResult,
   type CoreWorktreeCommandResult,
+  type CoreWorktreeHooksSetPausedResult,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type {
@@ -16,6 +19,8 @@ import {
   CoreGuardedRefusedError,
   type CoreGuardedRefusal,
 } from '@canopy/core-runtime/node/workspace/guarded-wire-errors';
+import { hooksChange } from '@canopy/core-runtime/node/w5/workspace-metadata/hook-change';
+import type { ScriptHookSettingsSource } from '@canopy/core-runtime/node/w5/workspace-metadata/settings';
 import type { WorktreeData } from '@canopy/desktop-shared/types';
 import { fingerprintW5File } from '@canopy/core-runtime/node/w5/commit-log/fingerprint';
 import {
@@ -36,24 +41,52 @@ import { W5FileWriteRefusedError } from './w5-commit-log-file-store';
 import { currentW5CommitScope } from './w5-commit-scope';
 import type { W5WireDecisionCall } from './w5-single-decision-operation';
 import { admitWorkspace } from './workspace-metadata-host';
-import { readWorkspaceConfig } from './workspace-persistence';
+import {
+  isStoredHookAction,
+  readWorkspaceConfig,
+} from './workspace-persistence';
 import {
   updateWorkspacePlugins,
   WorkspacePluginsRefusedError,
   type WorkspacePluginsUpdateOutcome,
   type WorkspacePluginsUserChange,
 } from './workspace-plugin-defaults';
+import { forwardedIdempotencyKey } from './daemon-workspace-metadata-route';
+import { sendWorkspaceRetentionUpdate } from './daemon-worktree-settings-route';
+import { WorkspaceRetentionRefusedError } from './workspace-retention';
+import {
+  ScriptHookSettingsRefusedError,
+  setWorktreeHooksPaused,
+  updateWorkspaceHooks,
+} from './workspace-script-hook-settings';
 import {
   moveWorktree,
   updateWorktree,
   worktreeDataFromW5Outcome,
+  w5WorktreeOutcomeFromRow,
   WorktreeUpdateRefusedError,
 } from './worktree-update';
+
+/*
+ * The desktop host behind the registered guarded commands (W7b-1b,
+ * CAN-5549; W7b-1c, CAN-5568). An IPC projection's call runs the host
+ * request its projection carries, unchanged (`workspace-guarded-dispatch.ts`).
+ * Any other caller is a wire call: it reaches the same W5d2 boundary with
+ * receipts that name its principal (`daemon:<principalId>:<source>`),
+ * addressing that runs before any reservation (RR5), and the page's result.
+ */
 
 const SCOPE_UNAVAILABLE_MESSAGE = 'The selected worktree scope is unavailable.';
 const WORKTREE_NOT_FOUND_MESSAGE = 'Worktree not found.';
 const REVISION_UNVERIFIED_MESSAGE =
   "This worktree's revision can't be verified, so nothing was changed.";
+
+/** A wire caller's settings source, as W7a's metadata host names it. */
+function settingsSource(
+  caller: CanopyCallerDescriptor,
+): ScriptHookSettingsSource {
+  return caller.interfaceKind === 'portal' ? 'portal' : 'desktop';
+}
 
 function wireCall<Outcome>(
   call: CoreWorkspaceGuardedCall,
@@ -62,10 +95,17 @@ function wireCall<Outcome>(
   return { principalId: call.caller.principalId, ...options };
 }
 
+/** A desktop refusal as the core refusal the wire maps, when it has one. */
 function coreRefusal(error: unknown): CoreGuardedRefusal | undefined {
-  if (error instanceof WorktreeUpdateRefusedError) return error.reason;
+  if (
+    error instanceof WorktreeUpdateRefusedError ||
+    error instanceof WorkspaceRetentionRefusedError
+  )
+    return error.reason;
   if (error instanceof WorkspacePluginsRefusedError)
     return error.reason === 'invalid-change' ? 'invalid-request' : error.reason;
+  // `identity-changed` is a staged Cowork creation's; no settings save
+  // raises it, so it stays untyped.
   if (
     error instanceof CoworkWorkspaceRecordRefusedError &&
     error.reason !== 'identity-changed'
@@ -74,6 +114,10 @@ function coreRefusal(error: unknown): CoreGuardedRefusal | undefined {
   return undefined;
 }
 
+/**
+ * Runs a wire call's boundary, reporting its desktop refusals as the core
+ * refusal the wire maps; the boundary's error stays the runtime cause.
+ */
 async function wireRefusals<T>(command: () => Promise<T>): Promise<T> {
   try {
     return await command();
@@ -96,6 +140,11 @@ function resultUnavailable(
   });
 }
 
+/**
+ * #9's result: the saved outcome, with the default selections in their
+ * persisted shape. One the page cannot carry is refused inside the decision,
+ * before it commits (`admitOutcome`).
+ */
 function pluginsResult(
   outcome: WorkspacePluginsUpdateOutcome,
 ): CoreWorkspacePluginsUpdateResult {
@@ -107,6 +156,7 @@ function pluginsResult(
   return result.data;
 }
 
+/** The page's change, as the desktop boundary takes it. */
 function pluginsChange(
   change: CoreWorkspaceHostPluginsChange,
 ): WorkspacePluginsUserChange {
@@ -136,6 +186,11 @@ function pluginsChange(
   }
 }
 
+/**
+ * #22's result: the saved outcome's row as `core.worktree.get` projects it
+ * (D-2), without a revision or write time. A row the result cannot carry is
+ * refused inside the decision, before it commits (`admitOutcome`).
+ */
 function worktreeResult(
   workspaceId: string,
   worktree: WorktreeData,
@@ -147,6 +202,16 @@ function worktreeResult(
   return result.data;
 }
 
+function pausedResult(outcome: unknown): CoreWorktreeHooksSetPausedResult {
+  const result = CoreWorktreeHooksSetPausedResultSchema.safeParse(outcome);
+  if (!result.success) throw resultUnavailable();
+  return result.data;
+}
+
+/**
+ * The selected scope, as `core.worktree.get` checks it: a field this host
+ * cannot select is refused, and another worktree's id is not this one.
+ */
 function checkWorktreeScope(
   worktreeId: string,
   scope: CanopyWorkspaceScope | undefined,
@@ -169,6 +234,11 @@ function checkWorktreeScope(
     throw new CoreGuardedRefusedError('not-found', WORKTREE_NOT_FOUND_MESSAGE);
 }
 
+/**
+ * The workspace of an unscoped worktree id, found as `core.worktree.get`
+ * finds it: in a code workspace (of the organization, when one is selected),
+ * and refused when more than one has it.
+ */
 async function resolveWorktreeWorkspace(
   worktreeId: string,
   organizationId: string | undefined,
@@ -196,6 +266,7 @@ async function resolveWorktreeWorkspace(
   return match;
 }
 
+/** RR5 for a scoped #22: the workspace, in the selected organization. */
 async function admitScopedWorkspace(
   workspaceId: string,
   organizationId: string | undefined,
@@ -207,6 +278,16 @@ async function admitScopedWorkspace(
     throw new CoreGuardedRefusedError('not-found', WORKTREE_NOT_FOUND_MESSAGE);
 }
 
+/**
+ * DP-1 for #22's required revision, as the row's `core.worktree.get` read
+ * decides it: a row the read cannot find is `not-found`, and one whose
+ * revision it withholds for any reason but `no-revision` is refused, so the
+ * counter is compared only where the read would publish it and a refusal
+ * never carries it. `no-revision` (a verified list whose row has no
+ * committed revision) proceeds, and the commit-log check accepts only `0`.
+ * Returns the verified list's fingerprint, which the decision's preimage
+ * must match (`admitVerifiedList`).
+ */
 async function admitRevisionProvenance(
   workspaceId: string,
   worktreeId: string,
@@ -228,6 +309,13 @@ async function admitRevisionProvenance(
   );
 }
 
+/**
+ * Inside the decision, before it commits: the list it rewrites must be the
+ * one `admitRevisionProvenance` verified, so an edit outside the commit log
+ * between the two is refused as a concurrent write (the preflight then holds
+ * that preimage until the commit). A decision that writes nothing has
+ * nothing to check.
+ */
 function admitVerifiedList(
   workspaceId: string,
   fingerprint: string | null,
@@ -267,18 +355,43 @@ function revisioned(expectedRevision: number | undefined): {
   return expectedRevision === undefined ? {} : { expectedRevision };
 }
 
-export type DesktopWorkspaceGuardedHost = Omit<
-  CoreWorkspaceGuardedHost,
-  'updateHooks' | 'updateRetention' | 'setWorktreeHooksPaused'
->;
-
-export const desktopWorkspaceGuardedHost: DesktopWorkspaceGuardedHost = {
+export const desktopWorkspaceGuardedHost: CoreWorkspaceGuardedHost = {
+  async updateHooks(input, call) {
+    // Main captures its own context; only the daemon takes one from its peer.
+    if (input.hookExecutionContext !== undefined)
+      throw new ScriptHookSettingsRefusedError(
+        'invalid-request',
+        "Couldn't save these hooks because the change named its own account. Try again.",
+      );
+    const projection = takeWorkspaceMetadataProjection(
+      'core.workspace.hooks.update',
+    );
+    if (projection) {
+      await runWorkspaceMetadataProjection(projection);
+      return;
+    }
+    await updateWorkspaceHooks(
+      {
+        workspaceId: input.workspaceId,
+        ...revisioned(input.expectedRevision),
+        change: hooksChange(input.change, isStoredHookAction),
+        source: settingsSource(call.caller),
+        idempotencyKey: call.idempotencyKey,
+      },
+      // An unknown workspace has no manifest (as #6 and #8 refuse it).
+      wireCall(call, {
+        admitAddress: () =>
+          admitWorkspace(input.workspaceId, 'configuration-unavailable'),
+      }),
+    );
+  },
   async updatePlugins(input, call) {
     const projection = takeWorkspaceMetadataProjection(
       'core.workspace.plugins.update',
     );
     if (projection) {
       const outcome = await runWorkspaceMetadataProjection(projection);
+      // The IPC caller keeps the full host outcome, including legacy selections.
       return {
         workspaceId: outcome.workspaceId,
         written: outcome.written,
@@ -292,6 +405,7 @@ export const desktopWorkspaceGuardedHost: DesktopWorkspaceGuardedHost = {
             workspaceId: input.workspaceId,
             ...revisioned(input.expectedRevision),
             change: pluginsChange(input.change),
+            // One source for every wire change, so a key names one caller.
             source: 'workspace_settings',
             idempotencyKey: call.idempotencyKey,
           },
@@ -327,18 +441,40 @@ export const desktopWorkspaceGuardedHost: DesktopWorkspaceGuardedHost = {
         );
     return { workspaceId: outcome.workspaceId };
   },
+  // #11 is decided only by the daemon (CAN-4414): a wire caller (the renderer
+  // relay, an agent) the dispatcher admitted with `core.workspace.write` is
+  // forwarded on main's session with its own key, scoped to its principal.
+  // The daemon's decided result is returned as its receipt stored it, so a
+  // same-key replay answers the original decision.
+  updateRetention(input, call) {
+    return wireRefusals(() =>
+      sendWorkspaceRetentionUpdate({
+        workspaceId: input.workspaceId,
+        ...revisioned(input.expectedRevision),
+        patch: input.patch,
+        idempotencyKey: forwardedIdempotencyKey(
+          call.caller,
+          call.idempotencyKey,
+        ),
+      }),
+    );
+  },
   async updateWorktree(input, call) {
     const projection = takeWorkspaceMetadataProjection('core.worktree.update');
     if (projection) {
+      // The IPC caller never reads the wire result.
       await runWorkspaceMetadataProjection(projection);
       throw new WorkspaceMetadataProjectionAnswered();
     }
     const { scope, worktreeId } = input;
     checkWorktreeScope(worktreeId, scope);
     const scoped = scope?.workspaceId;
+    // Unscoped, the workspace is part of the request's fingerprint, so it is
+    // resolved before the receipt lookup.
     const workspaceId =
       scoped ??
       (await resolveWorktreeWorkspace(worktreeId, scope?.organizationId));
+    // Set by each attempt's admission; a replay admits nothing.
     let verifiedList: string | null | undefined;
     const { worktree } = await wireRefusals(() =>
       updateWorktree(
@@ -347,6 +483,7 @@ export const desktopWorkspaceGuardedHost: DesktopWorkspaceGuardedHost = {
           worktreeId,
           expectedRevision: input.expectedRevision,
           patch: desktopWorktreePatch(input.patch),
+          // Schema revision 2 (CAN-9912): the boundary's own host fields.
           ...(input.expectedCreatedAt !== undefined && {
             expectedCreatedAt: input.expectedCreatedAt,
           }),
@@ -356,6 +493,7 @@ export const desktopWorkspaceGuardedHost: DesktopWorkspaceGuardedHost = {
           idempotencyKey: call.idempotencyKey,
         },
         wireCall(call, {
+          // A new key only: a saved outcome replays without either check.
           admitAddress: async (): Promise<void> => {
             verifiedList = undefined;
             if (scoped !== undefined)
@@ -398,5 +536,39 @@ export const desktopWorkspaceGuardedHost: DesktopWorkspaceGuardedHost = {
         }),
       ),
     );
+  },
+  async setWorktreeHooksPaused(input, call) {
+    const projection = takeWorkspaceMetadataProjection(
+      'core.worktree.hooks.setPaused',
+    );
+    if (projection) {
+      await runWorkspaceMetadataProjection(projection);
+      throw new WorkspaceMetadataProjectionAnswered();
+    }
+    const outcome = await setWorktreeHooksPaused(
+      {
+        workspaceId: input.workspaceId,
+        worktreeId: input.worktreeId,
+        ...revisioned(input.expectedRevision),
+        change: input.change,
+        source: settingsSource(call.caller),
+        idempotencyKey: call.idempotencyKey,
+      },
+      wireCall(call, {
+        admitAddress: () => admitWorkspace(input.workspaceId, 'not-found'),
+        admitOutcome: (decided) => {
+          pausedResult(decided);
+        },
+      }),
+    );
+    return pausedResult({
+      ...outcome,
+      worktree: {
+        ...w5WorktreeOutcomeFromRow(outcome.worktree),
+        ...(outcome.worktree.pausedHookKeys === undefined
+          ? {}
+          : { pausedHookKeys: outcome.worktree.pausedHookKeys }),
+      },
+    });
   },
 };

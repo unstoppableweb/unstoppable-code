@@ -12,7 +12,6 @@ export {
   type SharedArtifactAutoUpdateSaveFailure,
   type SharedArtifactAutoUpdateValue,
 } from './SharedArtifactAutoUpdateField';
-export { SharedArtifactRenameDialog } from './SharedArtifactRenameDialog';
 export { SharedArtifactReportDialog } from './SharedArtifactReportDialog';
 export {
   SharedArtifactShareDialog,
@@ -63,7 +62,6 @@ export {
   SHARED_ARTIFACT_REPORT_REASON_LABELS,
 } from './shared-artifact-copy';
 export {
-  canRenameSharedArtifact,
   deriveSharedArtifactViewerState,
   isOutsideSharedArtifactAudience,
   isSharedArtifactEffectivelyPublic,
@@ -82,32 +80,3 @@ export {
   type SharedArtifactViewer as SharedArtifactViewerFacts,
   type SharedArtifactsHost,
 } from './shared-artifacts-host';
-export {
-  LIVE_ARTIFACT_SHARE_TEST_ID,
-  LiveArtifactShareButton,
-  type LiveArtifactSharePage,
-  type LiveArtifactShareRequest,
-} from './LiveArtifactShareButton';
-export { LiveArtifactSourceShareDialog } from './LiveArtifactSourceShareDialog';
-export {
-  liveArtifactPagePort,
-  publishLiveArtifactChange,
-  type LiveArtifactLocalStatus,
-  liveArtifactShareContext,
-  type LiveArtifactShareContext,
-} from './live-artifact-share-state';
-export { liveArtifactHandoffAction } from './LiveArtifactViewer';
-export {
-  LIVE_ARTIFACT_SHARE_ACCESS,
-  SHARED_ARTIFACT_PANEL_COPY,
-  sharedArtifactShareUnavailable,
-} from './SharedArtifactSharePanel';
-export {
-  LIVE_ARTIFACT_COPY,
-  LIVE_ARTIFACT_OFFLINE_REASON_COPY,
-} from './shared-artifact-copy';
-export {
-  SharedArtifactAccessKeys,
-  applyLiveArtifactAccess,
-  sharedArtifactAccess,
-} from './shared-artifact-access';

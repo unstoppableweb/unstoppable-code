@@ -1,8 +1,24 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
+/*
+ * CAN-9199 S37: the standalone (cowork) chat-history archive read, shared by
+ * the desktop `standalone-chat:read-archive` channel and, once the
+ * `chat_history_legacy` ownership row lands, `core.chat.history.archive.get`.
+ *
+ * Only the plain reads live here. Opening a legacy snapshot migrates it into
+ * chat_storage_v2 (`store.migrate()`), and the unified fallback admits the
+ * scope through the chat state repository. Both are writes, so they stay
+ * behind {@link StandaloneHistoryArchiveStoragePort}, which the host injects.
+ * Electron main injects its in-process storage today. Nothing serves this
+ * from the daemon until the L3 agent-host flip, the store.migrate ruling and
+ * the chat_history_legacy row land.
+ */
+
+/** The summary text a reader gets when an archive has no readable summary. */
 export const STANDALONE_HISTORY_SUMMARY_UNAVAILABLE = 'Summary not available.';
 
+/** One id segment of a chat-history path: no separators, never `.`/`..`. */
 function assertPathSegment(value: string, label: string): void {
   if (
     value.length === 0 ||
@@ -13,6 +29,10 @@ function assertPathSegment(value: string, label: string): void {
     throw new Error(`Invalid standalone history ${label}`);
 }
 
+/**
+ * `{workspacesRoot}/{workspaceId}/chat-history/{chatId}/summary.md`, the
+ * layout desktop `getWorkspaceChatHistorySummaryFilePath` writes.
+ */
 export function standaloneHistorySummaryFilePath(
   workspacesRoot: string,
   workspaceId: string,
@@ -29,6 +49,11 @@ export function standaloneHistorySummaryFilePath(
   );
 }
 
+/**
+ * An archived chat's summary. A missing or unreadable summary, or an id that
+ * is not one path segment (nothing is read then), reads as
+ * {@link STANDALONE_HISTORY_SUMMARY_UNAVAILABLE}, as it always has.
+ */
 export async function readStandaloneHistorySummary(
   workspacesRoot: string,
   workspaceId: string,
@@ -44,10 +69,12 @@ export async function readStandaloneHistorySummary(
   }
 }
 
+/** The archived tab fields this read itself looks at. */
 export interface StandaloneHistoryArchiveTab {
   readonly description?: string;
 }
 
+/** A legacy standalone archive snapshot (`conversation.json`, version 1). */
 export interface StandaloneHistoryArchiveSnapshot<
   Tab extends StandaloneHistoryArchiveTab,
 > {
@@ -58,6 +85,7 @@ export interface StandaloneHistoryArchiveSnapshot<
   tab: Tab;
 }
 
+/** An archive entry of the unified cowork chat scope. */
 export interface StandaloneHistoryUnifiedArchive<
   Tab extends StandaloneHistoryArchiveTab,
 > {
@@ -65,20 +93,33 @@ export interface StandaloneHistoryUnifiedArchive<
   tab: Tab;
 }
 
+/**
+ * The storage this read needs from its host. Both reads may write (the
+ * legacy snapshot migrates, the unified scope is admitted), so the host
+ * decides which process does them.
+ */
 export interface StandaloneHistoryArchiveStoragePort<
   Tab extends StandaloneHistoryArchiveTab,
 > {
+  /** The cowork workspace a legacy standalone project id now lives in. */
   workspaceId(projectId: string): string;
+  /** The worktree scope that holds the project's pre-entry archives. */
   archiveWorktreeId(projectId: string): string;
+  /** The chat's legacy snapshot page, or null when there is none. */
   openSnapshot(
     projectId: string,
     chatId: string,
   ): Promise<StandaloneHistoryArchiveSnapshot<Tab> | null>;
+  /** The chat's entry in the unified archive scope, or null. */
   readUnifiedArchive(
     workspaceId: string,
     worktreeId: string,
     chatId: string,
   ): Promise<StandaloneHistoryUnifiedArchive<Tab> | null>;
+  /**
+   * The chat's summary text for a legacy standalone project id (see
+   * {@link readStandaloneHistorySummary}).
+   */
   readSummary(projectId: string, chatId: string): Promise<string>;
 }
 
@@ -87,6 +128,7 @@ export interface StandaloneHistoryArchiveRequest {
   chatId: string;
 }
 
+/** Mirrors desktop `StandaloneArchiveReadResponse`. */
 export interface StandaloneHistoryArchiveReadResult<
   Tab extends StandaloneHistoryArchiveTab,
 > {
@@ -101,6 +143,10 @@ export interface StandaloneHistoryArchiveReadResult<
   legacySummaryOnly: boolean;
 }
 
+/**
+ * One standalone archive: the legacy snapshot when it exists, else the
+ * unified cowork archive entry, else the summary alone.
+ */
 export async function readStandaloneHistoryArchive<
   Tab extends StandaloneHistoryArchiveTab,
 >(

@@ -1,5 +1,4 @@
 import { pipelineRepairShareTargetSchema } from '../capability-package-repair';
-import { BotDecisionIdSchema } from '../canopy-core/core/bots/decisions';
 import type { UnifiedEntryRef } from '../unified-entry';
 import { AGENT_ARTIFACT_CHANGED_FIELDS } from './index';
 import type {
@@ -12,7 +11,6 @@ import type {
   AgentArtifactCarryByTurn,
   AgentArtifactCarryReceiptV1,
   AgentArtifactNavigationRequest,
-  AppNavigationRequest,
   AgentArtifactReceiptV1,
   AgentResourceErrorCode,
   AutomationArtifactReceiptV1,
@@ -22,6 +20,7 @@ import type {
   PipelineArtifactReceiptV1,
   PipelineRunArtifactReceiptV1,
   SkillArtifactReceiptV1,
+  SkillViewerDeepLink,
 } from './index';
 import {
   GITHUB_WORKFLOW_JOB_CONCLUSIONS,
@@ -43,12 +42,24 @@ export const AGENT_ARTIFACT_TEXT_LIMITS = {
   actionKind: 100,
   targetSummary: 500,
   aliases: 20,
+  /** GitHub job status strings are short; bound them in case GitHub grows one. */
   githubJobStatus: 40,
 } as const;
 
+/**
+ * Upper bound on embedded GitHub job cursors. Matches the broker's own
+ * 500-job limit so a receipt never has to truncate a run the watcher can
+ * observe, while a malformed record cannot balloon the chat file.
+ */
 export const MAX_GITHUB_WORKFLOW_RECEIPT_JOBS = 500;
+/** Bounds for an embedded workflow definition graph; larger ones are dropped. */
 export const MAX_GITHUB_WORKFLOW_RECEIPT_GRAPH_JOBS = 200;
 export const MAX_GITHUB_WORKFLOW_RECEIPT_GRAPH_NAMES = 500;
+/**
+ * Aggregate persistence budget for carried run snapshots. The revisioned chat
+ * command envelope is capped at 1 MiB, so carry uses at most half of it and
+ * leaves room for command metadata plus future tab-setting fields.
+ */
 export const MAX_AGENT_ARTIFACT_CARRY_BYTES = 512 * 1024;
 
 const RESOURCE_ERROR_CODES: ReadonlySet<string> = new Set([
@@ -155,6 +166,12 @@ export function agentArtifactCarryIdentity(
     : receipt.dedupeKey;
 }
 
+/**
+ * True when two carry receipts describe the same observed state, so a
+ * re-record can be skipped. Pipeline runs read live state from the execution
+ * store, so their identity plus creation time is enough; GitHub runs embed
+ * their snapshot, so any observed change counts.
+ */
 export function isSameAgentArtifactCarryReceipt(
   current: AgentArtifactCarryReceiptV1,
   next: AgentArtifactCarryReceiptV1,
@@ -180,6 +197,10 @@ export function isSameAgentArtifactCarryReceipt(
   );
 }
 
+/**
+ * The newest observation in a GitHub run snapshot: the run's own, or a later
+ * one of its jobs. An older snapshot never replaces a newer one.
+ */
 export function latestGitHubRunObservation(run: {
   readonly observedAt: string;
   readonly jobs?: readonly { readonly observedAt: string }[];
@@ -209,6 +230,7 @@ function githubRunId(value: unknown): string | undefined {
     : undefined;
 }
 
+/** Only GitHub.com `https` page URLs are safe to hand to the OS browser. */
 function githubHtmlUrl(value: unknown): string | undefined {
   const normalized = boundedString(value, AGENT_ARTIFACT_TEXT_LIMITS.identity);
   if (!normalized) return undefined;
@@ -339,21 +361,6 @@ function isSourceQualifiedDedupeKey(
     parts.length >= 4 &&
     parts.slice(2).every((part) => part.length > 0)
   );
-}
-
-export function normalizeAppNavigationRequest(
-  value: unknown,
-): AppNavigationRequest | null {
-  if (!isRecord(value) || value.kind !== 'bot_decision') {
-    return normalizeAgentArtifactNavigationRequest(value);
-  }
-  const decisionId = navigationString(
-    value.decisionId,
-    AGENT_ARTIFACT_TEXT_LIMITS.identity,
-  );
-  return decisionId && BotDecisionIdSchema.safeParse(decisionId).success
-    ? { kind: 'bot_decision', decisionId }
-    : null;
 }
 
 export function normalizeAgentArtifactNavigationRequest(
@@ -546,6 +553,41 @@ export function normalizeAgentArtifactNavigationRequest(
     default:
       return null;
   }
+}
+
+/** Accept current tagged links and the legacy untagged installed-skill shape. */
+export function normalizeSkillViewerDeepLink(
+  value: unknown,
+): SkillViewerDeepLink | null {
+  if (!isRecord(value)) return null;
+  if (value.kind === 'shared') {
+    const skillId = boundedString(
+      value.skillId,
+      AGENT_ARTIFACT_TEXT_LIMITS.identity,
+    );
+    return skillId ? { kind: 'shared', skillId } : null;
+  }
+  if (value.kind !== undefined && value.kind !== 'installed') return null;
+  const sourceId = boundedString(
+    value.sourceId,
+    AGENT_ARTIFACT_TEXT_LIMITS.identity,
+  );
+  const skillName = boundedString(
+    value.skillName,
+    AGENT_ARTIFACT_TEXT_LIMITS.name,
+  );
+  const filePath = optionalBoundedString(
+    value.filePath,
+    AGENT_ARTIFACT_TEXT_LIMITS.identity,
+  );
+  return sourceId && skillName && filePath !== null
+    ? {
+        kind: 'installed',
+        sourceId,
+        skillName,
+        ...(filePath ? { filePath } : {}),
+      }
+    : null;
 }
 
 function receiptBase(
@@ -925,6 +967,11 @@ function serializePipelineRunReceipt(
   };
 }
 
+/**
+ * Validate an embedded definition graph. Returns undefined when absent, null
+ * when malformed or oversized (the receipt then omits it rather than failing,
+ * since the graph is display-only).
+ */
 function normalizeGitHubDefinitionGraph(
   value: unknown,
 ): GitHubWorkflowDefinitionGraph | null | undefined {
@@ -1056,6 +1103,7 @@ function serializeGitHubWorkflowRunReceipt(
   };
 }
 
+/** Validate and serialize only known receipt versions/kinds and safe fields. */
 export function serializeAgentArtifactReceipt(
   value: unknown,
 ): AgentArtifactReceiptV1 | null {
@@ -1080,6 +1128,49 @@ export function serializeAgentArtifactReceipt(
     default:
       return null;
   }
+}
+
+export function isAgentArtifactReceiptV1(
+  value: unknown,
+): value is AgentArtifactReceiptV1 {
+  const normalized = serializeAgentArtifactReceipt(value);
+  if (!normalized || !isRecord(value)) return false;
+  // A normalizer may drop malformed array entries. A type guard must not
+  // assert that the original, unnormalized arrays already have that shape.
+  if (
+    value.aliases !== undefined &&
+    (!Array.isArray(value.aliases) ||
+      !value.aliases.every((alias) => typeof alias === 'string'))
+  )
+    return false;
+  if (
+    value.changedFields !== undefined &&
+    (!Array.isArray(value.changedFields) ||
+      !value.changedFields.every(
+        (field) =>
+          typeof field === 'string' &&
+          (AGENT_ARTIFACT_CHANGED_FIELDS as readonly string[]).includes(field),
+      ))
+  )
+    return false;
+  try {
+    return Object.entries(normalized).every(
+      ([key, field]) => JSON.stringify(field) === JSON.stringify(value[key]),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** True for the receipt kinds a chat may carry from turn to turn. */
+export function isAgentArtifactCarryReceiptV1(
+  value: unknown,
+): value is AgentArtifactCarryReceiptV1 {
+  const receipt = serializeAgentArtifactReceipt(value);
+  return (
+    receipt !== null &&
+    (receipt.kind === 'pipeline_run' || receipt.kind === 'github_workflow_run')
+  );
 }
 
 export function serializeAgentArtifactReceipts(
@@ -1132,6 +1223,14 @@ function githubCarryWithoutJobs(
   return withoutJobs;
 }
 
+/**
+ * Hydrate optional carry metadata, dropping malformed receipts, unknown
+ * versions, duplicate executions or runs, and keys outside the copied
+ * transcript. Newer turns win the aggregate persistence budget. GitHub run
+ * summaries are retained first, then upgraded with jobs and definition graphs
+ * while space remains, so trimming never removes the run card merely because
+ * its display-only snapshot is large.
+ */
 export function normalizeAgentArtifactCarryByTurn(
   value: unknown,
   owningUserMessageIds?: ReadonlySet<string>,
@@ -1172,6 +1271,11 @@ export function normalizeAgentArtifactCarryByTurn(
   }
   if (normalizedEntries.length === 0) return undefined;
 
+  // The serialized size of the selection is kept as a running total, so each
+  // step measures one receipt instead of the whole carry (CAN-9294). It
+  // equals the byte length of the result's JSON: `{}`, plus `"turnId":[]`
+  // for each turn with a receipt, the receipts themselves, and the commas
+  // between turns and between one turn's receipts.
   const selected = new Map<string, AgentArtifactCarryReceiptV1[]>();
   let selectedBytes = jsonByteLength({});
   let selectedTurns = 0;
@@ -1183,6 +1287,7 @@ export function normalizeAgentArtifactCarryByTurn(
     full: GitHubWorkflowRunArtifactReceiptV1;
   }> = [];
 
+  // Preserve compact run cards for as many recent turns as possible first.
   for (let index = normalizedEntries.length - 1; index >= 0; index -= 1) {
     const [turnId, receipts] = normalizedEntries[index];
     const selectedReceipts: AgentArtifactCarryReceiptV1[] = [];
@@ -1217,6 +1322,7 @@ export function normalizeAgentArtifactCarryByTurn(
     if (selectedReceipts.length > 0) selected.set(turnId, selectedReceipts);
   }
 
+  // Spend remaining space on the richest snapshots from the newest turns.
   for (const upgrade of githubUpgrades) {
     const variants = [
       upgrade.full,
@@ -1266,6 +1372,7 @@ export function normalizeAgentArtifactNavigationError(
   };
 }
 
+/** Normalize any resource-layer failure to the closed, JSON-safe error model. */
 export function normalizeAgentResourceError(
   value: unknown,
   fallbackCode: AgentResourceErrorCode = 'validation_failed',
@@ -1315,6 +1422,7 @@ export function mergeLatestAgentArtifacts(
         matchingIndexes.push(index);
       }
     });
+    // Latest mutation wins and takes the item's last-seen position.
     for (let index = matchingIndexes.length - 1; index >= 0; index -= 1) {
       const matchingIndex = matchingIndexes[index];
       if (matchingIndex !== undefined) result.splice(matchingIndex, 1);
@@ -1347,6 +1455,7 @@ export function normalizeChangedFields(
   );
 }
 
+/** No network access: validates only the supplied locator. */
 export function normalizeCapabilityHttpsUrl(value: unknown): string | null {
   if (
     typeof value !== 'string' ||
@@ -1367,6 +1476,7 @@ export function normalizeCapabilityHttpsUrl(value: unknown): string | null {
   }
 }
 
+/** Catalog entries that name the same item on every computer. */
 const PORTABLE_CAPABILITY_ENTRY_TYPES: ReadonlySet<UnifiedEntryRef['type']> =
   new Set<UnifiedEntryRef['type']>([
     'marketplace-plugin',
@@ -1379,6 +1489,13 @@ const PORTABLE_CAPABILITY_ENTRY_TYPES: ReadonlySet<UnifiedEntryRef['type']> =
     'curated-automation',
   ]);
 
+/**
+ * Whether a receipt's destination names the same item on every computer, so
+ * a chat from another computer may open it on this one (CAN-9383): a shared
+ * skill, agent or pipeline, a marketplace, shared or curated catalog entry, or
+ * an https link. Anything local to the computer the chat ran on, unknown or
+ * malformed is not.
+ */
 export function isPortableAgentArtifactTarget(value: unknown): boolean {
   const target = normalizeAgentArtifactNavigationRequest(value);
   if (!target) return false;
@@ -1395,6 +1512,8 @@ export function isPortableAgentArtifactTarget(value: unknown): boolean {
     case 'capability_entry':
       return PORTABLE_CAPABILITY_ENTRY_TYPES.has(target.entry.type);
     case 'external_url': {
+      // A loopback host would resolve to this computer, never the one the
+      // chat ran on, so such a link isn't the same item here.
       const url = normalizeCapabilityHttpsUrl(target.url);
       return url !== null && !isLoopbackHost(new URL(url).hostname);
     }
@@ -1403,7 +1522,9 @@ export function isPortableAgentArtifactTarget(value: unknown): boolean {
   }
 }
 
+/** localhost and its subdomains, 127.0.0.0/8 (also IPv4-mapped), ::1, :: and 0.0.0.0. */
 function isLoopbackHost(hostname: string): boolean {
+  // A fully qualified name's trailing dots name the same host.
   const host = hostname
     .toLowerCase()
     .replace(/^\[|\]$/g, '')
@@ -1413,7 +1534,9 @@ function isLoopbackHost(hostname: string): boolean {
     host.endsWith('.localhost') ||
     /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
     host === '::1' ||
+    // The IPv6 wildcard, as 0.0.0.0 is IPv4's.
     host === '::' ||
+    // An IPv4-mapped 127.0.0.0/8 address (::ffff:7f00:1 for 127.0.0.1).
     /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host) ||
     host === '0.0.0.0'
   );
@@ -1421,6 +1544,7 @@ function isLoopbackHost(hostname: string): boolean {
 
 function normalizeCapabilityEntry(value: unknown): UnifiedEntryRef | null {
   if (!isRecord(value) || typeof value.type !== 'string') return null;
+  // Copy the documented locator fields only; never accept routes or renderer actions.
   const fields: Record<string, readonly string[]> = {
     'curated-plugin': ['key'],
     'curated-pipeline': ['key'],
@@ -1438,6 +1562,8 @@ function normalizeCapabilityEntry(value: unknown): UnifiedEntryRef | null {
     'shared-automation': ['automationId'],
     'curated-automation': ['key'],
   };
+  // Only the catalog's own types: a type naming an inherited property such
+  // as `toString` is no entry, and must not reach the field loop (CAN-9383).
   if (!Object.prototype.hasOwnProperty.call(fields, value.type)) return null;
   const keys = fields[value.type];
   if (!keys) return null;
@@ -1683,6 +1809,11 @@ function unwrapActionSuccessResult(
   return undefined;
 }
 
+/**
+ * Extract the result object from a successful `{ ok: true, result }` action
+ * envelope, unwrapping JSON-string, MCP content, and ACP ToolCallContent
+ * envelopes emitted by ACP providers.
+ */
 export function parseActionSuccessResult(
   output: string,
 ): Record<string, unknown> | undefined {
@@ -1717,6 +1848,10 @@ function addAcpToolAliases(
   names.add(`${server}: ${displayName}`);
 }
 
+/**
+ * Exact raw tool names owned by the app action-dispatch, capability, and
+ * workflow-editor servers for the given brand namespaces.
+ */
 export function buildTrustedArtifactDispatchToolNames(
   namespaces: readonly string[] = KNOWN_APP_TOOL_NAMESPACES,
 ): ReadonlySet<string> {
@@ -1772,6 +1907,11 @@ function parseDirectActionSuccessResult(
   }
 }
 
+/**
+ * Canonical success envelopes only; legacy input inference stays desktop-only.
+ * Wrapped MCP/ACP envelopes are only unwrapped when `toolName` identifies a
+ * trusted app-owned dispatch tool; untrusted non-empty tool names yield none.
+ */
 export function extractCanonicalAgentArtifacts(
   output: string,
   toolName?: string,

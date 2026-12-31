@@ -14,20 +14,39 @@ import {
 } from '../../../storage';
 import { renameWithRetry } from '../store/atomic-install';
 
+/*
+ * The project workflow share-link catalog,
+ * `<data>/pipelines/.project-share-links.json` (row
+ * pipeline_project_share_links), and its reconcile against a discovered
+ * project. Moved from Electron main's pipeline-service (CAN-9910 S1): the core
+ * daemon is its only writer on macOS, Linux and Windows, and composes this
+ * store with discovery (apps/core-daemon/src/pipeline-projects.ts). Electron
+ * main never imports it; it reaches every read and write over
+ * `core.pipeline.project.*`. The file keeps main's format byte for byte, so
+ * no migration runs.
+ */
+
 export const PROJECT_PIPELINE_SHARE_LINKS_WRITER_MODULE =
   'packages/core-runtime/src/node/pipeline/project/share-links-store.ts';
 
 export interface ProjectPipelineShareLink {
   remote: ShareRemoteMetadata;
+  /** Filesystem identity of the checkout/worktree root. */
   rootIdentity: string;
+  /** Filesystem identity used to follow a Pipeline when it is renamed. */
   fileIdentity: string;
 }
 
 export interface ProjectPipelineShareLinksOptions {
+  /** The daemon's data root; never taken from a caller. */
   readonly dataRoot: string;
+  /** The brand's project pipelines folders under a checkout root. */
   readonly projectPipelinesDirCandidates: (root: string) => string[];
+  /** Flushes a folder so a rename in it persists. */
   readonly flushDirectorySync: (directory: string) => void;
+  /** The host the write is decided for (row legacy platforms). */
   readonly platform?: StorageHostPlatform;
+  /** Where a write whose folder flush failed is reported. */
   readonly warn?: (message: string, error: unknown) => void;
 }
 
@@ -103,6 +122,11 @@ function parseProjectPipelineShareLink(
   };
 }
 
+/**
+ * The catalog, or `{}` when the file is missing. Anything else that is not a
+ * valid catalog throws, and every writer reads first, so an unreadable
+ * catalog is never written over (CAN-7058).
+ */
 function readProjectPipelineShareLinks(
   dataRoot: string,
 ): Record<string, ProjectPipelineShareLink> {
@@ -145,6 +169,8 @@ function writeProjectPipelineShareLinks(
   );
   const filePath = projectPipelineShareLinksFilePath(options.dataRoot);
   const folder = path.dirname(filePath);
+  // The catalog's own folder, created owner-only by its own writer, never
+  // through the definitions store (CAN-7524).
   fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
   const tempPath = path.join(
     folder,
@@ -167,12 +193,15 @@ function writeProjectPipelineShareLinks(
     if (!installed) {
       try {
         fs.unlinkSync(tempPath);
-      } catch {}
+      } catch {
+        // The sibling may never have been created.
+      }
     }
   }
   try {
     options.flushDirectorySync(folder);
   } catch (error) {
+    // Installed; only its persistence across a crash is unknown.
     options.warn?.(
       '[pipelines] Project share links installed, but their folder flush failed.',
       new StorageOutcomeUnknownError(
@@ -184,6 +213,11 @@ function writeProjectPipelineShareLinks(
   }
 }
 
+/**
+ * Persist the author-side cloud link for a read-only project definition.
+ * Throws when the file is outside a project pipelines folder, cannot be
+ * read, or the catalog is unreadable.
+ */
 export function setProjectPipelineShareLink(
   options: ProjectPipelineShareLinksOptions,
   filePath: string,
@@ -199,6 +233,7 @@ export function setProjectPipelineShareLink(
   writeProjectPipelineShareLinks(options, links);
 }
 
+/** Add persisted author-side links to project definitions during discovery. */
 export function attachProjectPipelineShareLinks(
   options: ProjectPipelineShareLinksOptions,
   pipelines: PipelineInfo[],
@@ -212,6 +247,7 @@ export function attachProjectPipelineShareLinks(
   try {
     links = readProjectPipelineShareLinks(options.dataRoot);
   } catch {
+    // A damaged optional link catalog must not hide runnable project YAML.
     return pipelines;
   }
   let rootIdentity: string;
@@ -288,6 +324,9 @@ export function attachProjectPipelineShareLinks(
         changed = true;
       }
     } else if (link.fileIdentity !== fileIdentity) {
+      // Editors commonly replace a file atomically. The unchanged project
+      // root plus exact logical path keeps the binding valid while refreshing
+      // the identity used for a later rename.
       link = { ...link, fileIdentity };
       links[key] = link;
       changed = true;
@@ -307,11 +346,21 @@ export function attachProjectPipelineShareLinks(
   if (changed) {
     try {
       writeProjectPipelineShareLinks(options, links);
-    } catch {}
+    } catch {
+      // Link reconciliation is best effort; discovery must still return the
+      // runnable project definitions and any links already matched in memory.
+    }
   }
   return hydrated;
 }
 
+/**
+ * Read-only variant of {@link attachProjectPipelineShareLinks}: matches exact
+ * logical paths first (preserving aliases and `/var` vs `/private/var` checkout
+ * spellings), then uniquely matches unmatched file identities within the same
+ * checkout identity so renames keep their binding without ever duplicating a
+ * link onto a symlink alias or writing to disk.
+ */
 export function attachProjectPipelineShareLinksReadOnly(
   options: ProjectPipelineShareLinksOptions,
   pipelines: PipelineInfo[],
@@ -375,6 +424,8 @@ export function attachProjectPipelineShareLinksReadOnly(
   const matchedByPath = new Map<string, ShareRemoteMetadata>();
   const unmatchedPaths: string[] = [];
 
+  // Pass 1: exact logical-path matches first so a symlink alias can never
+  // steal a link owned by the canonical logical path.
   for (const filePath of allPaths) {
     let matchedKey: string | undefined;
     let matchedLink: ProjectPipelineShareLink | undefined;
@@ -398,6 +449,9 @@ export function attachProjectPipelineShareLinksReadOnly(
     }
   }
 
+  // Pass 2: uniquely match renamed files by file identity within the same
+  // checkout identity, refusing ambiguous links or multiple aliases sharing
+  // the same file identity.
   const identityByUnmatchedPath = new Map<string, string>();
   const unmatchedPathCountByIdentity = new Map<string, number>();
   for (const filePath of unmatchedPaths) {
@@ -408,7 +462,9 @@ export function attachProjectPipelineShareLinksReadOnly(
         fileIdentity,
         (unmatchedPathCountByIdentity.get(fileIdentity) ?? 0) + 1,
       );
-    } catch {}
+    } catch {
+      // Unreadable candidate stays unmatched.
+    }
   }
 
   for (const filePath of unmatchedPaths) {
@@ -435,6 +491,13 @@ export function attachProjectPipelineShareLinksReadOnly(
   });
 }
 
+/**
+ * Read the recorded author-side link for one project definition, without
+ * reconciling the catalog. Only the exact path in the same project root
+ * matches; rename migration and identity refresh stay with discovery, so a
+ * single read can never move another file's link (CAN-10127). A damaged
+ * catalog or an unreadable root reads as no link, as in discovery.
+ */
 export function getProjectPipelineShareLink(
   options: ProjectPipelineShareLinksOptions,
   filePath: string,
@@ -452,6 +515,7 @@ export function getProjectPipelineShareLink(
   }
 }
 
+/** Clear every project definition linked to a deleted cloud share. */
 export function clearProjectPipelineShareLinksByRemoteId(
   options: ProjectPipelineShareLinksOptions,
   remoteId: string,
@@ -472,6 +536,7 @@ export type ProjectPipelineShareLinkCatalogStatus =
   | 'missing'
   | 'damaged';
 
+/** Every recorded link, for diagnostics; never writes. */
 export function listProjectPipelineShareLinks(
   options: ProjectPipelineShareLinksOptions,
 ): {

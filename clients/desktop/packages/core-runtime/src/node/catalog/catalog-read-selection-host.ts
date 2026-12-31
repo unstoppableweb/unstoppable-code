@@ -50,6 +50,14 @@ import {
 import { createCoreCatalogHandlers } from './handlers';
 import { CatalogMutationRuns } from './mutation-runs';
 
+/*
+ * The catalog snapshot and selection reads and writes (CAN-4123), over ports,
+ * for core-daemon (CAN-9911 T05). The selection merge rules arrive as
+ * `CatalogSelectionPolicy`: today the desktop-shared functions, which
+ * core-runtime does not import; the daemon reaches them through its one named
+ * exception (Ruling 00:27).
+ */
+
 export interface CatalogCollectionMembers {
   skills: { sourceId: string; skillName: string }[];
   plugins: { marketplaceId: string; pluginName: string }[];
@@ -61,13 +69,16 @@ export interface CatalogReadSelectionPorts<
 > extends CatalogChatSelectionPorts<P> {
   readSnapshotSources(): Promise<CatalogSnapshotSources>;
   readCollection(id: string): Promise<CatalogCollectionMembers | null>;
+  /** The policy for one snapshot, given the sources that snapshot read. */
   readInstalledItemPolicy(sources: CatalogSnapshotSources): Promise<{
     isDisabled(ref: InstalledItemRef): boolean;
   }>;
   updatePreferences(
     updater: (latest: P) => Partial<P> | null,
   ): Promise<{ previous: P; next: P }>;
+  /** Tells sessions the global defaults changed; a failure is only logged. */
   afterGlobalSelectionChanged(next: P): Promise<void>;
+  /** `core.workspace.plugins.update` for the selection's caller, under the host's grant rule. */
   dispatchWorkspacePluginsUpdate?(
     params: CoreWorkspacePluginsUpdateParams,
     caller: CanopyCallerDescriptor,
@@ -92,6 +103,7 @@ const sourceLabel = (label: string): Pick<CatalogEntry, 'sourceLabel'> => ({
   sourceLabel: clipCatalogText(label, CatalogEntrySchema.shape.name.maxLength),
 });
 
+/** The entry's selection ref, when every part fits the schema. */
 function selectionRef<T extends Record<string, string>>(
   ref: T,
 ): { selectionRef: T } | Record<string, never> {
@@ -129,6 +141,7 @@ function globalRead(
   };
 }
 
+/** Workspace defaults without the legacy bundle ids `core.workspace.plugins.update` does not take. */
 function withoutBundleIds({
   bundleIds,
   ...selections
@@ -137,6 +150,7 @@ function withoutBundleIds({
   return selections;
 }
 
+/** W5 keys are at most 512 characters; a longer namespaced key is hashed. */
 const W5_IDEMPOTENCY_KEY_MAX = 512;
 
 function boundedWorkspaceKey(key: string): string {
@@ -163,6 +177,11 @@ export type CatalogReadSelectionHost = Pick<
   | 'replaceWorkspaceSelection'
 >;
 
+/**
+ * The snapshot and the global, workspace and chat selections over `ports`.
+ * `layerIdOf` names the workspace a chat's layers read (Electron main folds
+ * worktree-scoped plugin defaults into one id).
+ */
 export function createCatalogReadSelectionHost<
   P extends CatalogSelectionPreferences,
 >(
@@ -215,29 +234,31 @@ export function createCatalogReadSelectionHost<
       })),
     );
     const entries: CatalogEntry[] = [
-      ...sources.skills.map((skill): CatalogEntry => ({
-        entryId: skillEntryId(skill),
-        kind: 'skill',
-        ...labels(skill.name, skill.description),
-        ...sourceLabel(skill.source),
-        source: skill.builtIn === true ? 'bundled' : 'user',
-        content: {
+      ...sources.skills.map(
+        (skill): CatalogEntry => ({
+          entryId: skillEntryId(skill),
           kind: 'skill',
-          entrypoint: null,
-          ...selectionRef({
+          ...labels(skill.name, skill.description),
+          ...sourceLabel(skill.source),
+          source: skill.builtIn === true ? 'bundled' : 'user',
+          content: {
+            kind: 'skill',
+            entrypoint: null,
+            ...selectionRef({
+              sourceId: skill.sourceId,
+              skillName: skill.skillName,
+            }),
+          },
+          availability: policyRead.isDisabled({
+            kind: 'skill',
             sourceId: skill.sourceId,
             skillName: skill.skillName,
-          }),
-        },
-        availability: policyRead.isDisabled({
-          kind: 'skill',
-          sourceId: skill.sourceId,
-          skillName: skill.skillName,
-        })
-          ? 'disabled'
-          : 'available',
-        ...stamp,
-      })),
+          })
+            ? 'disabled'
+            : 'available',
+          ...stamp,
+        }),
+      ),
       ...sources.plugins.map((plugin): CatalogEntry => {
         const facts = sources.pluginFacts.get(pluginEntryId(plugin));
         return {
@@ -278,69 +299,76 @@ export function createCatalogReadSelectionHost<
           ...stamp,
         };
       }),
-      ...sources.mcpServers.map((server): CatalogEntry => ({
-        entryId: mcpServerEntryId(server),
-        kind: 'mcp_server',
-        ...labels(server.serverName, server.description),
-        ...sourceLabel(server.serverName),
-        source: 'user',
-        content: {
+      ...sources.mcpServers.map(
+        (server): CatalogEntry => ({
+          entryId: mcpServerEntryId(server),
           kind: 'mcp_server',
-          transport: server.transport === 'command' ? 'stdio' : 'http',
-          commandRef: null,
-          url: null,
-          authIntegrationId: server.connectionId ?? null,
-          ...(server.connectionState === undefined
-            ? {}
-            : { connectionState: server.connectionState }),
-          ...(server.enabledTools === undefined
-            ? {}
-            : { enabledTools: server.enabledTools }),
-          ...(server.configName
-            ? {
-                configName: clipCatalogText(server.configName, MEMBER_NAME_MAX),
-              }
-            : {}),
-          ...selectionRef({
-            serverId: server.serverId,
-            configId: server.configId,
-          }),
-        },
-        availability: mcpAvailability(
-          server,
-          policyRead.isDisabled({
-            kind: 'mcp-config',
-            serverId: server.serverId,
-            configId: server.configId,
-          }),
-        ),
-        ...stamp,
-      })),
-      ...collections.map(({ collection, members }): CatalogEntry => ({
-        entryId: collectionEntryId(collection.id),
-        kind: 'collection',
-        ...labels(collection.name, collection.description),
-        source: 'user',
-        content: {
+          ...labels(server.serverName, server.description),
+          ...sourceLabel(server.serverName),
+          source: 'user',
+          content: {
+            kind: 'mcp_server',
+            transport: server.transport === 'command' ? 'stdio' : 'http',
+            commandRef: null,
+            url: null,
+            authIntegrationId: server.connectionId ?? null,
+            ...(server.connectionState === undefined
+              ? {}
+              : { connectionState: server.connectionState }),
+            ...(server.enabledTools === undefined
+              ? {}
+              : { enabledTools: server.enabledTools }),
+            ...(server.configName
+              ? {
+                  configName: clipCatalogText(
+                    server.configName,
+                    MEMBER_NAME_MAX,
+                  ),
+                }
+              : {}),
+            ...selectionRef({
+              serverId: server.serverId,
+              configId: server.configId,
+            }),
+          },
+          availability: mcpAvailability(
+            server,
+            policyRead.isDisabled({
+              kind: 'mcp-config',
+              serverId: server.serverId,
+              configId: server.configId,
+            }),
+          ),
+          ...stamp,
+        }),
+      ),
+      ...collections.map(
+        ({ collection, members }): CatalogEntry => ({
+          entryId: collectionEntryId(collection.id),
           kind: 'collection',
-          entryIds: members
-            ? selectionEntryIds({
-                skillRefs: members.skills,
-                pluginRefs: members.plugins,
-                mcpServerRefs: members.mcpServers ?? [],
-              })
-            : [],
-        },
-        availability: policyRead.isDisabled({
-          kind: 'collection',
-          collectionId: collection.id,
-        })
-          ? 'disabled'
-          : members === null
-            ? 'missing'
-            : 'available',
-        ...stamp,
-      })),
+          ...labels(collection.name, collection.description),
+          source: 'user',
+          content: {
+            kind: 'collection',
+            entryIds: members
+              ? selectionEntryIds({
+                  skillRefs: members.skills,
+                  pluginRefs: members.plugins,
+                  mcpServerRefs: members.mcpServers ?? [],
+                })
+              : [],
+          },
+          availability: policyRead.isDisabled({
+            kind: 'collection',
+            collectionId: collection.id,
+          })
+            ? 'disabled'
+            : members === null
+              ? 'missing'
+              : 'available',
+          ...stamp,
+        }),
+      ),
     ];
     const read: CatalogSnapshotRead = {
       entries,
@@ -384,6 +412,7 @@ export function createCatalogReadSelectionHost<
             conflict = true;
             return null;
           }
+          // `Partial<P>` from the one field the global selection owns.
           const patch: Partial<P> = {};
           patch.globalPluginSelections = { ...current, ...refs };
           return patch;
@@ -442,6 +471,7 @@ export function createCatalogReadSelectionHost<
         },
         _meta: {
           idempotencyKey: boundedWorkspaceKey(request.idempotencyKey),
+          // Main's legacy-chat preparation; the guarded write refuses without it.
           pluginDefaultsPreimage: request.pluginDefaultsPreimage,
         },
       });
@@ -454,6 +484,7 @@ export function createCatalogReadSelectionHost<
         throw new CatalogHostRefusedError('workspace-unavailable');
       let committed: CoreWorkspacePluginsUpdateResult;
       try {
+        // The port applies its host's own grant rule to the caller.
         committed = await ports.dispatchWorkspacePluginsUpdate(
           parsed.data,
           request.caller,
@@ -469,6 +500,7 @@ export function createCatalogReadSelectionHost<
         throw error;
       }
       const after = await readWorkspace(request.workspaceId);
+      // A replayed W5 receipt reports the defaults that request committed.
       return committed.defaultPluginSelections
         ? {
             ...after,
@@ -483,6 +515,13 @@ export function createCatalogReadSelectionHost<
   };
 }
 
+/** The operations a catalog read and selection module serves (CAN-9911 T05). */
+export const CATALOG_READ_SELECTION_OPERATIONS = [
+  'core.catalog.snapshot.get',
+  'core.catalog.selection.get',
+  'core.catalog.selection.update',
+] as const;
+
 const notServedHere = (): Promise<never> =>
   Promise.reject(
     new CanopyOperationError({
@@ -492,10 +531,20 @@ const notServedHere = (): Promise<never> =>
     }),
   );
 
+/**
+ * `core.catalog.snapshot.get`, `.selection.get` and `.selection.update` over
+ * `host`, with selection changes recorded in `operations` (CAN-9911 T05).
+ */
 export function createCatalogReadSelectionModule(options: {
   host: CatalogReadSelectionHost;
   operations: OperationServicePort;
+  /** A grant every caller must also hold; refused `permission_denied` without it. */
   requiredGrant?: CanopyCallerDescriptor['grants'][number];
+  /**
+   * `core.catalog.entry.publish` for a plugin without a package, its revision
+   * checked against this module's snapshot (CAN-9911 S-E3a); absent, the
+   * publish is declined.
+   */
   pluginPublish?: Required<
     Pick<CoreCatalogHost, 'findPlugin' | 'publishPlugin'>
   >;
@@ -529,6 +578,7 @@ export function createCatalogReadSelectionModule(options: {
       installPlugin: notServedHere,
       ...pluginPublish,
     },
+    // Electron's ledger owner session registers the catalog mutation domain.
     runs: new CatalogMutationRuns({
       operations: options.operations,
       ownerRegistered: true,
@@ -570,6 +620,9 @@ export function createCatalogReadSelectionModule(options: {
         ),
         'core.catalog.entry.publish': admitted(
           (params: Parameters<typeof publish>[0], context) => {
+            // Without a publish host, and for a skill, a plugin with a
+            // package or a collection (Electron main's), declined before the
+            // run records the key.
             if (
               !pluginPublish ||
               params.kind !== 'plugin' ||

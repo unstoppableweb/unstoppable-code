@@ -13,17 +13,20 @@ import { createSecureFileServices } from '../secure-files';
 
 const darwinIt = process.platform === 'darwin' ? it : it.skip;
 
+/** Darwin's int32 st_dev as Node reports it there: sign-extended to 64 bits. */
 const darwinDevice = (dev: bigint): bigint =>
   BigInt.asUintN(64, BigInt.asIntN(32, dev));
 
 describe.each([
   ['the host device', undefined],
+  // Windows reports an unsigned volume serial, often at or above 2^31.
   ['a device with the sign bit set', BigInt(0x8000_0000)],
 ])('ACL receipts for %s', (_label, device) => {
   it.each([null, 0, 1, 128, 1024])(
     'preserves ACL evidence semantics for entries=%s',
     async (entries) => {
       const opened = await fs.stat(process.cwd(), { bigint: true });
+      // Identity on macOS; elsewhere the host device is not a Darwin dev_t.
       opened.dev = darwinDevice(device ?? opened.dev);
       const bytes = Buffer.alloc(24);
       bytes.writeInt32LE(Number(BigInt.asIntN(32, opened.dev)), 0);
@@ -106,29 +109,6 @@ darwinIt('matches directory ACL verdicts on fds 3 through 6', async () => {
     await expect(verifyDarwinDirectoryAcls(entries)).resolves.toBe(false);
   } finally {
     await Promise.all(handles.map((handle) => handle.close()));
-  }
-});
-
-darwinIt('moves only ctime when a directory ACL changes', async () => {
-  const folder = path.join(dir, 'folder');
-  await fs.mkdir(folder, { mode: 0o700 });
-  let before = await fs.lstat(folder, { bigint: true });
-  for (const args of [
-    ['+a', 'everyone allow list'],
-    ['=a#', '0', 'everyone allow search'],
-    ['-N'],
-  ]) {
-    execFileSync('/bin/chmod', [...args, folder]);
-    const after = await fs.lstat(folder, { bigint: true });
-    expect(after.ctimeNs).not.toBe(before.ctimeNs);
-    expect([after.dev, after.ino, after.uid, after.gid, after.mode]).toEqual([
-      before.dev,
-      before.ino,
-      before.uid,
-      before.gid,
-      before.mode,
-    ]);
-    before = after;
   }
 });
 

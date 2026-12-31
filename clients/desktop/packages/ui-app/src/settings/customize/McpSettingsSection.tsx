@@ -22,6 +22,7 @@ import {
   type CustomizeSettingsPort,
 } from './customize-settings-port';
 
+/** The counts the loading line is measured from: a typical summary. */
 const SAMPLE_SUMMARY = { installed: 3, active: 1 };
 
 function McpServersLine({
@@ -69,6 +70,7 @@ function McpSettingsContent({
   const state = useSnapshotState();
   return (
     <SettingsRowsSection title="Installed MCP servers">
+      {/* Only a synced copy carries a pause (web); desktop never sets it. */}
       {state.kind === 'ready' && state.syncPaused ? (
         <SyncedInventoryPausedNotice deviceName={state.syncPaused.deviceName} />
       ) : null}
@@ -94,6 +96,12 @@ function McpSettingsContent({
   );
 }
 
+/**
+ * Settings → MCP servers: how many are installed and active, read-only, with
+ * the way into Customize. Shared by desktop Settings and web account settings;
+ * the host supplies the snapshot and the hand-off through
+ * `CustomizeSettingsPortProvider`.
+ */
 export function McpSettingsSection(): JSX.Element | null {
   const port = useCustomizeSettingsPort();
   return port === null ? null : <McpSettingsContent port={port} />;

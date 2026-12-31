@@ -1,3 +1,6 @@
+// Turns recorded variant data into ledger entries, identity and S0.2 figures.
+// Pure over its inputs: variants carry captured snapshots, SDK messages and
+// recorder deltas; `evaluate` is shared/capture.mjs evaluateCanary.
 import {
   advertisedToolNames,
   betweenToolDiff,
@@ -61,8 +64,9 @@ const bodiesOf = (variant) =>
   requestsOf(variant)
     .map((request) => request.body)
     .filter(Boolean);
-const statusOf = (value) => value;
+const statusOf = (value) => value; // ledger statuses share the evaluator vocabulary
 
+/** Compact per-variant summary for the report identity. */
 export function summarizeVariant(variant) {
   if (!variant) return null;
   if (variant.error || variant.skipped)
@@ -128,6 +132,10 @@ function mainAndHelperRequests(variant) {
   return { main, helpers };
 }
 
+/**
+ * @param {object} input
+ * @returns {{ identity: object, s02: object, notes: string[] }}
+ */
 export function analyze({
   ledger,
   STATUS,
@@ -154,6 +162,7 @@ export function analyze({
   for (const [id, variant] of Object.entries(variants))
     identity.variants[id] = summarizeVariant(variant);
 
+  // ── Positive control: which fixtures are live? ─────────────────────────────
   const control = variants.A?.snapshot ? variants.A : null;
   const liveness = {};
   for (const fixture of fixtures) {
@@ -200,6 +209,7 @@ export function analyze({
       'Positive control (A) did not produce a capture: every isolated-absence result that depends on fixture liveness is blocked.',
     );
 
+  // ── Per-variant canary evaluation ──────────────────────────────────────────
   const evaluated = {};
   for (const id of ISOLATED_IDS) {
     const variant = variants[id];
@@ -227,6 +237,8 @@ export function analyze({
       }).results
     : null;
 
+  // Recorder invocations (hooks, MCP servers) in any isolated launch are failures
+  // on their own, independent of the canary token text.
   const invocations = (entryId) => {
     const prefix =
       entryId === 'hook'
@@ -246,7 +258,7 @@ export function analyze({
     return out;
   };
 
-  const aggregated = {};
+  const aggregated = {}; // id -> phase -> { status, evidence }
   for (const entry of catalog) {
     aggregated[entry.id] = {};
     const invoked = invocations(entry.id);
@@ -310,6 +322,7 @@ export function analyze({
     );
   }
 
+  // close.only-accepted-source: Claude has no accepted exception.
   const harness = variants.B?.snapshot
     ? (() => {
         const first = bodiesOf(variants.B)[0];
@@ -343,6 +356,7 @@ export function analyze({
     });
   }
 
+  // ── close.claude-md-* ──────────────────────────────────────────────────────
   {
     const userAgg = aggregateVariants(
       Object.fromEntries(
@@ -400,6 +414,7 @@ export function analyze({
     });
   }
 
+  // close.claude-disable-mds
   {
     const comparison = compareB(variants);
     const hits = INSTRUCTION_CANARIES.reduce(
@@ -422,6 +437,7 @@ export function analyze({
     );
   }
 
+  // close.claude-tools-empty + launch.tool-surface + launch.claude-init
   {
     const b = variants.B;
     const toolsEmpty = b?.snapshot
@@ -500,6 +516,7 @@ export function analyze({
     );
   }
 
+  // launch.empty-cwd
   {
     const isolated = ISOLATED_IDS.concat(['E'])
       .map((id) => variants[id])
@@ -546,6 +563,7 @@ export function analyze({
     }
   }
 
+  // canonical.no-model-fallback
   {
     const perVariant = {};
     for (const [id, variant] of Object.entries(variants)) {
@@ -585,6 +603,7 @@ export function analyze({
     );
   }
 
+  // ── Between-tool attachment pass, rotation ─────────────────────────────────
   const loops = ['B', 'D1', 'D2', 'D3', 'F']
     .filter((id) => variants[id]?.snapshot)
     .map((id, index) => {
@@ -658,6 +677,7 @@ export function analyze({
     if (variants[id]?.driven?.init)
       identity.sessionIds[id] = variants[id].driven.init.session_id;
 
+  // ── Launch failure ─────────────────────────────────────────────────────────
   {
     const e = variants.E;
     if (!e?.snapshot) {
@@ -689,6 +709,7 @@ export function analyze({
     }
   }
 
+  // ── Budget pre-request ─────────────────────────────────────────────────────
   {
     const f = variants.F;
     const hookLog = f?.hookLog ?? [];
@@ -717,6 +738,7 @@ export function analyze({
     });
   }
 
+  // ── S0.2 ───────────────────────────────────────────────────────────────────
   const s02 = buildS02({ epochs, variants, ledger, STATUS, extra });
   return { identity, s02, notes, liveness, aggregated };
 }

@@ -24,11 +24,25 @@ import { WorkerPipelineLaunchInputsSchema } from '../../host-execution';
 import { PipelineRunOwnerSchema } from '../../pipeline-values';
 import { PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH } from './schemas';
 
+/*
+ * Cloud workflow schedules (CAN-6183, cloud pipelines CP-71, decisions P3
+ * and P7). A workflow's schedule whose `executionLocation` is `cloud` is
+ * stored here, server-side, and the desktop keeps a stub that names it. The
+ * server record is authoritative: the desktop never fires a stub, and moving
+ * a schedule back to the desktop deletes it here first.
+ *
+ * Only the web core serves these, behind the cloud pipelines rollout flag;
+ * like the attachment upload they stay out of the composed registries, so
+ * the desktop dispatcher answers `capability_unavailable`. Firing them is
+ * CP-46.
+ */
+
 export const PIPELINE_SCHEDULE_GRANTS = {
   read: 'core.pipeline.scheduleRead',
   write: 'core.pipeline.scheduleWrite',
 } as const;
 
+/** The most schedules one person keeps in the cloud. */
 export const PIPELINE_SCHEDULE_MAX_PER_USER = 500;
 export const PIPELINE_SCHEDULE_LIST_MAX_LIMIT = 200;
 export const PIPELINE_SCHEDULE_LIST_DEFAULT_LIMIT = 100;
@@ -38,6 +52,7 @@ const timestamp = z.iso.datetime({ offset: true });
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const packageDigest = z.string().regex(/^pp:v1:[A-Za-z0-9_-]{43}$/);
 
+/** Whether `value` names a time zone this runtime knows, such as `Europe/Paris`. */
 export function isPipelineScheduleTimeZone(value: string): boolean {
   if (value.length === 0 || value.length > 64) return false;
   try {
@@ -54,6 +69,10 @@ const timeZone = z
   .max(64)
   .refine(isPipelineScheduleTimeZone, 'Unknown time zone.');
 
+/**
+ * When a schedule fires, in an IANA time zone: the desktop's `local` trigger
+ * resolved to the zone it ran in when the schedule moved.
+ */
 export const PipelineScheduleTriggerSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('cron'),
@@ -79,6 +98,12 @@ export type PipelineScheduleTrigger = z.output<
   typeof PipelineScheduleTriggerSchema
 >;
 
+/**
+ * The workflow a schedule runs (P7). A shared, curated or project definition
+ * is read through `core.pipeline.definition.get` when the schedule fires; a
+ * workflow that exists on one desktop only is uploaded as a snapshot with its
+ * package digest, and uploaded again when it is saved.
+ */
 export const PIPELINE_SCHEDULE_DEFINITION_SOURCES = [
   'shared',
   'curated',
@@ -95,8 +120,11 @@ export const PipelineScheduleWorkflowInputSchema = z.discriminatedUnion(
     }),
     z.strictObject({
       kind: z.literal('snapshot'),
+      /** The YAML document as the desktop saved it. */
       document: z.string().min(1).max(PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH),
+      /** Lowercase SHA-256 hex of `document`; the server refuses a mismatch. */
       contentHash: sha256,
+      /** The package it runs with; null for a definition-only workflow. */
       packageDigest: packageDigest.nullable(),
     }),
   ],
@@ -105,6 +133,7 @@ export type PipelineScheduleWorkflowInput = z.output<
   typeof PipelineScheduleWorkflowInputSchema
 >;
 
+/** A schedule's workflow as reads answer it: a snapshot without its document. */
 export const PipelineScheduleWorkflowSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('definition'),
@@ -121,6 +150,13 @@ export type PipelineScheduleWorkflow = z.output<
   typeof PipelineScheduleWorkflowSchema
 >;
 
+/**
+ * Where a scheduled run goes, as the desktop's `worktree_pipeline` target
+ * names it. A desktop moving a schedule here re-points a project, task or
+ * new worktree at the owner's cloud project and task (CAN-6917, CP-47); a
+ * record stored before that may still name a desktop's ids, which the
+ * scheduler refuses.
+ */
 export const PipelineScheduleDestinationSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('global') }),
   z.strictObject({
@@ -144,6 +180,17 @@ export type PipelineScheduleDestination = z.output<
   typeof PipelineScheduleDestinationSchema
 >;
 
+/**
+ * Schema revision 2 (CAN-6917, plan CP-47): the single-fire guard of a
+ * schedule that moves between a desktop and the cloud. A create may name the
+ * last slot the desktop fired (`firedThrough`), and the cloud never fires a
+ * slot at or before it. A create, get or delete that sends `revision: 2` is
+ * answered with `firedThrough`: the latest slot fired in either place, which
+ * a desktop taking the schedule back fires only after; and `runDefinitionId`,
+ * the definition id each run reads, which the model preflight takes. Slots are compared as
+ * instants, so neither side's clock decides. A caller that doesn't send the
+ * revision gets the previous output exactly.
+ */
 export const PIPELINE_SCHEDULE_FIRED_THROUGH_REVISION = 2;
 
 const revision2 = z.literal(PIPELINE_SCHEDULE_FIRED_THROUGH_REVISION);
@@ -156,20 +203,35 @@ const runCondition = z
 
 export const PipelineScheduleSchema = z.strictObject({
   scheduleId: z.uuid(),
+  /** Advances on every change; updates and deletes may compare it. */
   revision: z.number().int().min(1),
+  /** Who the runs belong to: Personal, or an organization. */
   owner: PipelineRunOwnerSchema,
   name,
+  /** The desktop pipeline the schedule belongs to; a workflow may have several. */
   sourcePipelineId: id,
+  /** The desktop automation record it came from; one schedule per record. */
   sourceRecordId: id,
   workflow: PipelineScheduleWorkflowSchema,
   trigger: PipelineScheduleTriggerSchema,
+  /** The If command; null runs every time. */
   runCondition: runCondition.nullable(),
   enabled: z.boolean(),
   inputs: WorkerPipelineLaunchInputsSchema,
   destination: PipelineScheduleDestinationSchema,
   createdAt: timestamp,
   updatedAt: timestamp,
+  /**
+   * Revision 2 only: the latest slot fired anywhere, as an instant (the slot
+   * the desktop fired last before the move, or the cloud's since); null
+   * when none has.
+   */
   firedThrough: timestamp.nullable().optional(),
+  /**
+   * Revision 2 only: the definition id each scheduled run reads, as
+   * `core.pipeline.cloudModels.preflight` and `save` take it with the
+   * `scheduleId` (a snapshot's id is derived server-side).
+   */
   runDefinitionId: id.optional(),
 });
 export type PipelineSchedule = z.output<typeof PipelineScheduleSchema>;
@@ -187,6 +249,10 @@ export const PipelineScheduleCreateParamsSchema = z.strictObject({
   enabled: z.boolean(),
   inputs: WorkerPipelineLaunchInputsSchema.optional(),
   destination: PipelineScheduleDestinationSchema,
+  /**
+   * Revision 2: the last slot the desktop fired or passed before the move;
+   * the cloud fires only slots after it.
+   */
   firedThrough: timestamp.optional(),
   revision: revision2.optional(),
   _meta: keyedMeta,
@@ -228,6 +294,7 @@ export const PipelineScheduleUpdateParamsSchema = z.strictObject({
   name: name.optional(),
   workflow: PipelineScheduleWorkflowInputSchema.optional(),
   trigger: PipelineScheduleTriggerSchema.optional(),
+  /** Null clears the If command. */
   runCondition: runCondition.nullable().optional(),
   enabled: z.boolean().optional(),
   inputs: WorkerPipelineLaunchInputsSchema.optional(),
@@ -240,6 +307,7 @@ export type PipelineScheduleUpdateParams = z.output<
 
 export const PipelineScheduleDeleteParamsSchema = z.strictObject({
   scheduleId: z.uuid(),
+  /** Deletes only at this revision when given. */
   expectedRevision: z.number().int().min(1).optional(),
   revision: revision2.optional(),
   _meta: keyedMeta,
@@ -358,6 +426,7 @@ export const PIPELINE_SCHEDULE_INSTRUCTION_DEFINITIONS =
     }),
   });
 
+/** Every cloud schedule operation, as the web core serves them. */
 export const CORE_PIPELINE_SCHEDULE_OPERATIONS = [
   'core.pipeline.schedule.create',
   'core.pipeline.schedule.get',

@@ -20,6 +20,18 @@ import { readAllSidebarItemsSnapshot } from '../lib/sidebar-items';
 import { sendToAllWindows } from '../lib/window-send';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 
+/*
+ * CAN-9912 L6: Electron main's responder for
+ * `core.workspace.personalUpgrade.hostRequests` ->
+ * `core.workspace.personalUpgrade.hostRespond`.
+ *
+ * Core-daemon owns `<data>/personal-organization-upgrade.json` and the durable
+ * conversion state machine; this responder handles legacy local project
+ * materialization (`createSingle`, `createMulti`) and desktop renderer
+ * context-switch broadcasts (`notifyContextSwitched`) over the pinned proven
+ * peer connection with zero host paths on the wire.
+ */
+
 export type PersonalUpgradeHostSendReply = (
   reply: CoreWorkspacePersonalUpgradeHostReply,
 ) => Promise<CoreWorkspacePersonalUpgradeHostRespondResult>;

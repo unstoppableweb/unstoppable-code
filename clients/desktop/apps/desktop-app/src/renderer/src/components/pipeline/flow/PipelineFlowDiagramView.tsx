@@ -62,6 +62,10 @@ const STATUS_TONE: Record<
   none: 'neutral',
 };
 
+/**
+ * A node's status mark: the shared status glyph, or nothing for a node with
+ * no run yet (the definition view), so an unrun workflow carries no marks.
+ */
 function FlowStatusGlyph({
   status,
   size,
@@ -81,6 +85,9 @@ interface FlowInteraction {
 
 const FlowInteractionContext = createContext<FlowInteraction>({});
 
+/**
+ * Matrix summary lines rendered inside one authored logical DAG node.
+ */
 function MatrixSummaryBody({
   jobId,
   summary,
@@ -149,7 +156,7 @@ function PipelineJobNodeView({
         }}
       >
         <FlowStatusGlyph status={data.status} size={14} />
-        <span className="min-w-0 flex-1 truncate text-xs font-medium fg-primary">
+        <span className="min-w-0 flex-1 truncate text-xs font-semibold fg-primary">
           {data.label}
         </span>
         {data.matrix !== undefined && (
@@ -195,6 +202,7 @@ function PipelineJobNodeView({
             );
           })}
           {data.canAddStep === true && onAddStep && (
+            // `nodrag` keeps React Flow from treating the press as a drag.
             <div className="nodrag flex shrink-0">
               <Button
                 variant="ghost"
@@ -223,10 +231,28 @@ function PipelineJobNodeView({
 
 const NODE_TYPES: NodeTypes = { pipelineJob: PipelineJobNodeView };
 
+/**
+ * Space a fitted graph keeps from the diagram's edges. The left side also
+ * reserves the zoom controls' column (a 15px inset plus 26px buttons, and a
+ * gutter), so no fitted node sits under them at any width.
+ */
 const PIPELINE_FLOW_FIT_VIEW_OPTIONS: FitViewOptions = {
   padding: { top: '16px', right: '16px', bottom: '16px', left: '56px' },
 };
 
+/**
+ * Fits the graph again whenever the diagram's own size changes: a panel
+ * resized, its job list collapsed, a hidden panel shown at a new width.
+ * React Flow fits once, when the nodes are first measured, so a graph fitted
+ * at one width is otherwise cut off at another. It reads the size React Flow
+ * already observes, and fitting moves only the viewport, never the size, so
+ * it cannot loop. A new run state at the same size does not refit, so a
+ * user's own zoom survives live updates.
+ *
+ * Not gated on `useNodesInitialized`: with controlled nodes and no
+ * `onNodesChange`, that flag only turns true on a later node update. React
+ * Flow queues the fit and applies it once the nodes are measured.
+ */
 function FitViewOnResize(): null {
   const width = useStore((state) => state.width);
   const height = useStore((state) => state.height);
@@ -263,8 +289,17 @@ export function PipelineFlowDiagram({
   selection?: PipelineFlowSelection;
   onSelectJob?: (jobId: string) => void;
   onSelectStep?: (jobId: string, stepIndex: number) => void;
+  /**
+   * An editable flow (CAN-4319): the selected job offers `Add step` under its
+   * steps.
+   */
   onAddStep?: (jobId: string) => void;
+  /** An editable flow with no jobs offers its first one. */
   onAddFirstJob?: () => void;
+  /**
+   * An empty flow points at the assistant beside it (CAN-4319): its first
+   * action puts the cursor in the assistant's composer.
+   */
   onAskAssistant?: () => void;
 }): JSX.Element {
   const addStepJobId = onAddStep ? selection?.jobId : undefined;

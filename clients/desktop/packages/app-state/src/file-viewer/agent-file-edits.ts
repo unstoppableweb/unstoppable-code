@@ -5,6 +5,11 @@ import type {
   RemoteControlChatPart,
 } from '@canopy/protocol/remote-control/shell';
 
+/**
+ * The project/worktree scope an agent edit belongs to. Hosts project chat
+ * events with canonical ids, local ids, or both; a file session matches when
+ * its request ids appear in both lists. An empty list never matches.
+ */
 export interface AgentFileEditScope {
   readonly projectIds: readonly string[];
   readonly worktreeIds: readonly string[];
@@ -12,14 +17,18 @@ export interface AgentFileEditScope {
   readonly repoId?: string;
 }
 
+/** One successfully completed agent tool call and the paths it wrote. */
 export interface AgentFileEdit {
   readonly scope: AgentFileEditScope;
   readonly paths: readonly string[];
 }
 
+/** A path from a tool input, normalized for comparison. */
 export interface NormalizedEditPath {
+  /** Forward-slash path with `.`/`..` segments resolved lexically. */
   readonly path: string;
   readonly absolute: boolean;
+  /** Windows drive paths compare case-insensitively. */
   readonly caseInsensitive: boolean;
 }
 
@@ -27,9 +36,11 @@ const FILE_PATH_TOOLS = new Set(['Edit', 'MultiEdit', 'Write']);
 const NOTEBOOK_TOOLS = new Set(['NotebookEdit']);
 const PATCH_TOOLS = new Set(['apply_patch', 'functions.apply_patch']);
 const FILE_CHANGE_TOOL = 'file_change';
+/** Nested agent blocks carry their own tool parts; bound the walk. */
 const MAX_PART_DEPTH = 4;
 const DEFAULT_MAX_TRACKED_CALLS = 512;
 
+/** Whether a tool name is one this module can resolve paths for. */
 export function isAgentFileEditTool(toolName: string): boolean {
   return (
     FILE_PATH_TOOLS.has(toolName) ||
@@ -39,6 +50,12 @@ export function isAgentFileEditTool(toolName: string): boolean {
   );
 }
 
+/**
+ * Normalize a tool-input path lexically: backslashes become `/`, repeated
+ * separators collapse, and `.`/`..` segments resolve. Returns `null` for an
+ * empty path or a relative path that climbs above its start, which cannot be
+ * matched safely.
+ */
 export function normalizeEditPath(raw: string): NormalizedEditPath | null {
   const slashed = turnFilePath(raw);
   if (!slashed || slashed.split('/').includes('..')) return null;
@@ -51,6 +68,11 @@ export function normalizeEditPath(raw: string): NormalizedEditPath | null {
   };
 }
 
+/**
+ * Whether `target` names the file at `relativePath`: the paths are equal, or
+ * `target` ends with it at a segment boundary. Callers resolve ambiguity when
+ * several sessions match.
+ */
 export function editPathMatchesRelativePath(
   target: NormalizedEditPath,
   relativePath: string,
@@ -63,6 +85,8 @@ export function editPathMatchesRelativePath(
     : relative.path;
   return left === right || (target.absolute && left.endsWith(`/${right}`));
 }
+
+// --- Tool input parsing ------------------------------------------------------
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -79,6 +103,7 @@ function parseJson(
   }
 }
 
+/** Index just past a JSON string literal starting at `start`, or -1. */
 function skipJsonString(input: string, start: number): number {
   let index = start + 1;
   while (index < input.length) {
@@ -99,6 +124,7 @@ function skipWhitespace(input: string, start: number): number {
   return index;
 }
 
+/** Index just past one JSON value starting at `start`, or -1 when truncated. */
 function skipJsonValue(input: string, start: number): number {
   const first = input[start];
   if (first === '"') return skipJsonString(input, start);
@@ -133,6 +159,11 @@ function decodeJsonString(literal: string): string | null {
   return parsed.ok && typeof parsed.value === 'string' ? parsed.value : null;
 }
 
+/**
+ * Read one top-level string field from a JSON object that may be truncated.
+ * Only a complete, correctly decoded string at depth one counts, so a
+ * `file_path` inside document content can never be mistaken for the target.
+ */
 function readTopLevelStringField(input: string, field: string): string | null {
   let found: string | null = null;
   let seen = false;
@@ -188,12 +219,14 @@ function patchText(input: string): { text: string; complete: boolean } | null {
     }
     return null;
   }
+  // A truncated JSON wrapper cannot be decoded safely.
   if (input.trimStart().startsWith('{')) return null;
   return { text: input, complete: input.includes('*** End Patch') };
 }
 
 function linePaths(text: string, pattern: RegExp, complete: boolean): string[] {
   const lines = text.split('\n');
+  // A cut-off final line may hold only part of a path.
   if (!complete && !text.endsWith('\n')) lines.pop();
   const paths: string[] = [];
   for (const line of lines) {
@@ -204,6 +237,11 @@ function linePaths(text: string, pattern: RegExp, complete: boolean): string[] {
   return paths;
 }
 
+/**
+ * Paths a supported edit tool writes, from its projected `input` string. Old
+ * and new paths of a patch move are both included so a viewer on the old
+ * path is checked too. Malformed or ambiguous inputs yield no paths.
+ */
 export function extractAgentEditPaths(
   toolName: string,
   input: unknown,
@@ -235,6 +273,8 @@ export function extractAgentEditPaths(
   return [];
 }
 
+// --- Completion tracking -----------------------------------------------------
+
 interface TrackedCall {
   input: unknown;
   paths: readonly string[] | null;
@@ -245,11 +285,17 @@ interface TrackedCall {
 }
 
 export interface AgentFileEditTrackerOptions {
+  /** Upper bound on remembered tool calls; the oldest are evicted first. */
   readonly maxTrackedCalls?: number;
+  /**
+   * Completions in messages last updated before this epoch-ms time are
+   * history, not fresh writes, and are recorded without being reported.
+   */
   readonly notBeforeMs?: number;
 }
 
 export interface AgentFileEditTracker {
+  /** Record one chat event; returns edits that completed successfully in it. */
   ingest(event: ChatMessageEvent): readonly AgentFileEdit[];
   clear(): void;
 }
@@ -274,6 +320,7 @@ function eventScope(event: ChatMessageEvent): AgentFileEditScope | null {
   };
 }
 
+/** Tool parts of a message, including those nested in agent blocks. */
 function collectToolParts(
   parts: readonly RemoteControlChatPart[] | undefined,
   depth: number,
@@ -303,6 +350,13 @@ function messageTimestamp(message: RemoteControlChatMessage): number {
   return Math.max(message.createdAtMs, message.updatedAtMs ?? 0);
 }
 
+/**
+ * Pair `Edit`/`MultiEdit`/`Write`/`NotebookEdit`/patch tool uses with their
+ * explicitly successful results across incremental `chat.message` events.
+ * State is keyed by scope, chat, and tool-use id, and bounded. Each
+ * affected path is reported at most once per call, even when patch input
+ * continues arriving after its successful result.
+ */
 export function createAgentFileEditTracker(
   options: AgentFileEditTrackerOptions = {},
 ): AgentFileEditTracker {
@@ -380,6 +434,7 @@ export function createAgentFileEditTracker(
           continue;
         }
         const isError = isRecord(part.data) ? part.data.isError : undefined;
+        // Only an explicit success counts; an error status wins over data.
         if (isError === true || failedMessage) {
           callFor(key).handled = true;
           continue;

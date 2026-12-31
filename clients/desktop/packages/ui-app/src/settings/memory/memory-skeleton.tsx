@@ -32,10 +32,17 @@ import {
   SourceTranscriptPanel,
 } from './source-transcript-panel';
 
+/**
+ * The Memory pages' loading skeletons: each view's own parts with plain
+ * sample data inside `Skeleton`, under an inert copy of the view tabs, so
+ * the loaded view replaces them in place. Nothing here starts a request.
+ */
+
 const noop = (): void => undefined;
 
 const SAMPLE_TIME = '2026-01-01T12:00:00.000Z';
 
+/** A plain transcript the loading skeletons measure: two short messages. */
 export const SAMPLE_SOURCE_TRANSCRIPT: ExplorerSourceTranscript = {
   restricted: false,
   evidenceQuote: null,
@@ -67,6 +74,7 @@ export const SAMPLE_SOURCE_TRANSCRIPT: ExplorerSourceTranscript = {
   ],
 };
 
+/** A plain fact with one source, of the fact page's shape. */
 const SAMPLE_FACT_DETAIL: ExplorerFactDetail = {
   id: 'memory-fact-skeleton',
   factText: 'Integration tests run against the staging database.',
@@ -83,6 +91,10 @@ const SAMPLE_FACT_DETAIL: ExplorerFactDetail = {
   supersessionChain: [],
 };
 
+/**
+ * The Facts view while its first read settles: the mode switch and search
+ * card above sample cards, drawn as bars.
+ */
 export function FactCorpusSkeleton(): JSX.Element {
   const initial = INITIAL_FACT_CORPUS_FILTERS;
   return (
@@ -114,6 +126,7 @@ export function FactCorpusSkeleton(): JSX.Element {
   );
 }
 
+/** `organization.memory.facts` */
 export function organizationMemoryFactsLoadingBody(): JSX.Element {
   return (
     <MemoryViewFrame view="facts">
@@ -122,6 +135,10 @@ export function organizationMemoryFactsLoadingBody(): JSX.Element {
   );
 }
 
+/**
+ * `organization.memory.graph`: the filter and retrieval cards as bars over
+ * the graph area's spinner (a canvas has nothing to measure).
+ */
 export function organizationMemoryGraphLoadingBody(): JSX.Element {
   const filters = DEFAULT_ENTITY_GRAPH_FILTERS;
   return (
@@ -149,6 +166,7 @@ export function organizationMemoryGraphLoadingBody(): JSX.Element {
             />
           </Stack>
         </Skeleton>
+        {/* Inside the route's visible skeleton: no second delay. */}
         <GraphAreaLoading delayMs={0} />
       </Stack>
     </MemoryViewFrame>
@@ -183,6 +201,7 @@ const SAMPLE_CONFIG: ExplorerMemoryConfigSnapshot = {
   judgeModel: 'sample-model',
 };
 
+/** `organization.memory.ops` */
 export function organizationMemoryOpsLoadingBody(): JSX.Element {
   return (
     <MemoryViewFrame view="ops">
@@ -205,6 +224,10 @@ export function organizationMemoryOpsLoadingBody(): JSX.Element {
   );
 }
 
+/**
+ * `organization.memory.fact`: the way back to Facts, then the fact beside
+ * its source transcript.
+ */
 export function organizationMemoryFactLoadingBody(
   route: SettingsRoute,
 ): JSX.Element {

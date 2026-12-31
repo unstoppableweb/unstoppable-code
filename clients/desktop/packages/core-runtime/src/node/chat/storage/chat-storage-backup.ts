@@ -1,5 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, readdir, realpath } from 'node:fs/promises';
+import {
+  lstat,
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { dirname, join, posix, resolve } from 'node:path';
 
 import {
@@ -19,15 +28,21 @@ import {
   syncFile,
   whenMissing,
 } from '../../file-set-backup';
-import {
-  confinedFsAt,
-  rethrowConfinementError,
-  type ConfinedFs,
-} from './confined-fs';
+
+/*
+ * Backup and tested restore of the chat store (CAN-7167): every scope's
+ * chat_storage_v2 folder and its chat_storage_manifests file, under the data
+ * root and each workspace, taken and restored together while the chat writer
+ * is stopped. A format 4 checkpoint marker names absolute paths, so a restore
+ * only ever puts each scope back where it was, under the same data root.
+ * Dormant: no production code calls it, and it issues records only while the
+ * rows are required_before_flip.
+ */
 
 export const CHAT_STORAGE_ROLLBACK_MIGRATION = 'restoreChatStorageBackup';
 export const CHAT_STORAGE_BACKUPS_FOLDER = 'backups/chat-storage';
 
+/** The two rows, each with the folder name it has in every workspace root. */
 const ROWS = [
   { id: 'chat_storage_v2', folder: 'chat-storage-v2' },
   { id: 'chat_storage_manifests', folder: 'chat-storage-manifests' },
@@ -46,6 +61,7 @@ export type ChatStorageBackupErrorCode =
   | 'DATA_ROOT_MOVED'
   | 'NO_RECORDS';
 
+/** A refusal this module adds to the file-set backup's own. */
 export class ChatStorageBackupError extends Error {
   public readonly code: ChatStorageBackupErrorCode;
 
@@ -57,26 +73,39 @@ export class ChatStorageBackupError extends Error {
 }
 
 interface FamilyOptions {
+  /** The data root the chat store and its backups live in. */
   readonly dataRoot: string;
+  /** Trusted host proof that a path is outside every checkout. */
   readonly isOutsideCheckouts: (dataRootRelativePath: string) => boolean;
+  /** The host's folder flush; any answer but `flushed` refuses. */
   readonly syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>;
+  /** Host fact: a file flush needs a handle opened for writing (Windows). */
   readonly flushRequiresWriteHandle: boolean;
+  /** Runs `operation` with every chat writer of the data root stopped. */
   readonly quiesce: <T>(operation: () => Promise<T>) => Promise<T>;
+  /** Free bytes on the data root's volume, read before anything is written. */
   readonly freeBytes: (path: string) => Promise<number>;
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly clock?: () => number;
 }
 
 export interface ChatStorageBackupOptions extends FamilyOptions {
+  /** The backup's folder name under {@link CHAT_STORAGE_BACKUPS_FOLDER}. */
   readonly name: string;
 }
 
+/** What a confirmed restore is about to replace, logged before any change. */
 export interface ChatStorageNewerLoss {
   readonly backupPath: string;
+  /** Data-root-relative folders that differ from the backup. */
   readonly folders: readonly string[];
 }
 
 export interface ChatStorageRestoreOptions extends FamilyOptions {
+  /**
+   * Restores over chats changed since the backup, moving the current folders
+   * aside. Only a person's explicit confirmation sets it.
+   */
   readonly acceptNewerLoss?: {
     readonly confirmedBy: 'person';
     readonly log: (loss: ChatStorageNewerLoss) => void;
@@ -84,12 +113,15 @@ export interface ChatStorageRestoreOptions extends FamilyOptions {
 }
 
 export interface ChatStorageRestoreResult {
+  /** Data-root-relative folders this run replaced or removed. */
   readonly restored: readonly string[];
+  /** Data-root-relative folder holding the folders moved aside, if any. */
   readonly setAside?: string;
 }
 
 type Flush = (folder: string) => Promise<void>;
 
+/** One row's folders by data-root-relative path, each with its digest. */
 type Subtrees = ReadonlyMap<string, string>;
 
 function unverified(message: string): FileSetBackupError {
@@ -103,6 +135,12 @@ function confirmedFlush(syncDirectory: FamilyOptions['syncDirectory']): Flush {
   };
 }
 
+/**
+ * Creates `folder` and any missing ancestors below `anchor`, then flushes the
+ * parent of every folder from just below `anchor` down to `folder`, top down,
+ * whether or not this call created it. The path is durable before anything is
+ * moved into it, even when an earlier run created it and its flush failed.
+ */
 async function makeFolder(
   folder: string,
   anchor: string,
@@ -115,8 +153,7 @@ async function makeFolder(
       throw unverified(`${folder} is not inside ${anchor}.`);
     chain.unshift(path);
   }
-  if (chain.length > 0)
-    await confinedFsAt(top).mkdir(folder, { recursive: true });
+  await mkdir(folder, { recursive: true });
   for (const path of chain) await flush(dirname(path));
 }
 
@@ -142,6 +179,11 @@ function assertRequiredBeforeFlip(rows: readonly StorageOwnershipRow[]): void {
   }
 }
 
+/**
+ * The data-root-relative path of `folder` in every workspace root under
+ * `root` that has it: the root itself and each workspace. Symbolic links are
+ * refused, so nothing outside the data root is read or replaced.
+ */
 async function findFolders(root: string, folder: string): Promise<string[]> {
   const found: string[] = [];
   const consider = async (relative: string): Promise<void> => {
@@ -169,6 +211,7 @@ async function findFolders(root: string, folder: string): Promise<string[]> {
   return found;
 }
 
+/** Each of a row's folders under `root`, with the digest of its contents. */
 async function rowSubtrees(root: string, folder: string): Promise<Subtrees> {
   const subtrees = new Map<string, string>();
   for (const relative of await findFolders(root, folder))
@@ -179,6 +222,7 @@ async function rowSubtrees(root: string, folder: string): Promise<Subtrees> {
   return subtrees;
 }
 
+/** The bytes a row's folders hold under `root`. */
 async function rowBytes(root: string, folder: string): Promise<number> {
   let total = 0;
   for (const relative of await findFolders(root, folder))
@@ -186,6 +230,7 @@ async function rowBytes(root: string, folder: string): Promise<number> {
   return total;
 }
 
+/** The bytes the files under `path` hold. */
 async function treeBytes(path: string): Promise<number> {
   const manifest = await fileSetManifest(path);
   if (manifest.kind !== 'directory') return 0;
@@ -194,6 +239,7 @@ async function treeBytes(path: string): Promise<number> {
   return total;
 }
 
+/** A row's digest binds the data root it was taken from and every folder's digest. */
 function rowDigest(dataRoot: string, subtrees: Subtrees): string {
   return createHash('sha256')
     .update(
@@ -208,25 +254,28 @@ function rowDigest(dataRoot: string, subtrees: Subtrees): string {
 }
 
 async function writeDurably(
-  files: ConfinedFs,
   path: string,
   text: string,
   flush: Flush,
   writeHandle: boolean,
 ): Promise<void> {
   const temporary = `${path}.${randomUUID()}.tmp`;
-  await files.writeFile(temporary, text, { flag: 'wx' });
+  await writeFile(temporary, text, { flag: 'wx' });
   await syncFile(temporary, writeHandle);
-  await files.rename(temporary, path);
+  await rename(temporary, path);
   await flush(dirname(path));
 }
 
+/**
+ * Removes earlier backup folders that never got their records, and restore
+ * test copies: what a backup that crashed part-way leaves behind. Set-aside
+ * and staging folders beside a backup belong to a restore and are kept.
+ */
 async function removeUnfinishedBackups(
-  files: ConfinedFs,
   folder: string,
   flush: Flush,
 ): Promise<void> {
-  const names = await files.readdir(folder).catch(whenMissing<string[]>([]));
+  const names = await readdir(folder).catch(whenMissing<string[]>([]));
   let removed = false;
   for (const name of names) {
     if (!BACKUP_NAME.test(name) && !RESTORE_TEST.test(name)) continue;
@@ -235,12 +284,21 @@ async function removeUnfinishedBackups(
       (await isOccupied(join(folder, name, RECORDS)))
     )
       continue;
-    await files.rm(join(folder, name), { recursive: true, force: true });
+    await rm(join(folder, name), { recursive: true, force: true });
     removed = true;
   }
   if (removed) await flush(folder);
 }
 
+/**
+ * Take a verified backup of the chat store into
+ * `<CHAT_STORAGE_BACKUPS_FOLDER>/<name>` and return its two `namespace_backup`
+ * records. With every chat writer stopped, it refuses before writing when the
+ * volume can't hold the copy and its restore test; copies and flushes each
+ * folder; checks the source unchanged and the copy equal to it; restore-tests
+ * the copy into a scratch folder; and writes the records last, so a folder
+ * without them is never restorable and the next backup removes it.
+ */
 export async function backupChatStorage(
   options: ChatStorageBackupOptions,
 ): Promise<readonly NamespaceBackupRecord[]> {
@@ -257,9 +315,8 @@ export async function backupChatStorage(
   return options.quiesce(async () => {
     const root = options.dataRoot;
     const dataRoot = await realpath(root);
-    const files = confinedFsAt(dataRoot);
     const base = await resolveInsideDataRoot(root, backupPath);
-    await removeUnfinishedBackups(files, dirname(base), flush);
+    await removeUnfinishedBackups(dirname(base), flush);
     if (await isOccupied(base))
       throw unverified('The backup path already exists.');
     let bytes = 0;
@@ -275,9 +332,9 @@ export async function backupChatStorage(
     for (const { id, folder } of ROWS)
       before.set(id, await rowSubtrees(root, folder));
     try {
-      await files.mkdir(base, { recursive: true });
+      await mkdir(base, { recursive: true });
       for (const { id } of ROWS) {
-        await files.mkdir(join(base, id), { recursive: true });
+        await mkdir(join(base, id), { recursive: true });
         for (const relative of before.get(id)?.keys() ?? []) {
           const source = hostPath(root, relative);
           const target = hostPath(join(base, id), relative);
@@ -328,7 +385,7 @@ export async function backupChatStorage(
           )
             throw unverified('The restore test does not match the chats.');
         } finally {
-          await files.rm(scratch, { recursive: true, force: true });
+          await rm(scratch, { recursive: true, force: true });
         }
         const digest = rowDigest(dataRoot, wanted);
         const row = rows.find((candidate) => candidate.id === id);
@@ -351,14 +408,12 @@ export async function backupChatStorage(
         );
       }
       await writeDurably(
-        files,
         join(base, ORIGIN),
         JSON.stringify({ version: 1, dataRoot }),
         flush,
         writeHandle,
       );
       await writeDurably(
-        files,
         join(base, RECORDS),
         JSON.stringify(records),
         flush,
@@ -366,20 +421,23 @@ export async function backupChatStorage(
       );
       return records;
     } catch (error) {
-      await files
-        .rm(base, { recursive: true, force: true })
-        .catch(() => undefined);
+      // The next backup removes a folder this cleanup leaves behind.
+      await rm(base, { recursive: true, force: true }).catch(() => undefined);
       throw error;
     }
   });
 }
 
+/** An unfinished restore: where it moves folders aside and stages copies. */
 interface Journal {
+  /** Each row's folders and digests before the restore began. */
   readonly before: ReadonlyMap<RowId, Subtrees>;
+  /** Data-root-relative folders beside the backup folder. */
   readonly aside: string;
   readonly staging: string;
 }
 
+/** Whether `relative` is a place {@link findFolders} can report for `folder`. */
 function isRowFolder(relative: string, folder: string): boolean {
   if (relative === folder) return true;
   const [container = '', workspace = '', last, ...rest] = relative.split('/');
@@ -398,11 +456,10 @@ function isBeside(path: string, prefix: string, suffix: RegExp): boolean {
 }
 
 async function readJournal(
-  files: ConfinedFs,
   path: string,
   backupPath: string,
 ): Promise<Journal | undefined> {
-  const text = await files.readFile(path, 'utf8').catch(whenMissing(undefined));
+  const text = await readFile(path, 'utf8').catch(whenMissing(undefined));
   if (text === undefined) return undefined;
   const another = unverified('Another restore from this backup is unfinished.');
   let value: unknown;
@@ -437,7 +494,6 @@ async function readJournal(
 }
 
 async function writeJournal(
-  files: ConfinedFs,
   path: string,
   journal: Journal,
   flush: Flush,
@@ -447,7 +503,6 @@ async function writeJournal(
   for (const [id, subtrees] of journal.before)
     before[id] = Object.fromEntries(subtrees);
   await writeDurably(
-    files,
     path,
     JSON.stringify({
       version: 1,
@@ -460,10 +515,11 @@ async function writeJournal(
   );
 }
 
-async function readRecords(files: ConfinedFs, base: string): Promise<unknown> {
-  const text = await files
-    .readFile(join(base, RECORDS), 'utf8')
-    .catch(whenMissing(undefined));
+/** The records a finished backup wrote, or none. */
+async function readRecords(base: string): Promise<unknown> {
+  const text = await readFile(join(base, RECORDS), 'utf8').catch(
+    whenMissing(undefined),
+  );
   if (text === undefined)
     throw new ChatStorageBackupError(
       'NO_RECORDS',
@@ -476,13 +532,12 @@ async function readRecords(files: ConfinedFs, base: string): Promise<unknown> {
   }
 }
 
-async function readOrigin(files: ConfinedFs, base: string): Promise<string> {
+async function readOrigin(base: string): Promise<string> {
   const unreadable = unverified('The backup’s origin can’t be read.');
   let value: unknown;
   try {
-    value = JSON.parse(await files.readFile(join(base, ORIGIN), 'utf8'));
-  } catch (error) {
-    rethrowConfinementError(error);
+    value = JSON.parse(await readFile(join(base, ORIGIN), 'utf8'));
+  } catch {
     throw unreadable;
   }
   if (
@@ -494,6 +549,13 @@ async function readOrigin(files: ConfinedFs, base: string): Promise<string> {
   return value.dataRoot;
 }
 
+/**
+ * Puts one row's folders back as the backup has them. A folder that differs
+ * is moved aside by rename, on the same volume, and the backup's copy is
+ * staged, checked and renamed into place. A folder already as in the backup is
+ * skipped, and one a stopped run already moved aside is only installed, so a
+ * rerun resumes.
+ */
 async function placeRow(
   root: string,
   copyRoot: string,
@@ -505,7 +567,6 @@ async function placeRow(
   flush: Flush,
   writeHandle: boolean,
 ): Promise<string[]> {
-  const files = confinedFsAt(root);
   const changed: string[] = [];
   const now = await rowSubtrees(root, folder);
   const keptNow = await rowSubtrees(aside, folder);
@@ -529,17 +590,18 @@ async function placeRow(
         hostPath(root, CHAT_STORAGE_BACKUPS_FOLDER),
         flush,
       );
-      await files.rename(live, kept);
+      await rename(live, kept);
       await flush(dirname(kept));
       await flush(dirname(live));
     } else if (keptAlready) {
+      // A stopped run moved it aside; make that move durable before installing.
       await flush(dirname(hostPath(aside, relative)));
       if (await isOccupied(dirname(live))) await flush(dirname(live));
     }
     if (wanted !== undefined) {
       const source = hostPath(copyRoot, relative);
       const staged = hostPath(staging, relative);
-      await files.rm(staged, { recursive: true, force: true });
+      await rm(staged, { recursive: true, force: true });
       const folders = await copyFileSet(
         source,
         staged,
@@ -550,7 +612,7 @@ async function placeRow(
       if (fileSetDigest(await fileSetManifest(staged)) !== wanted)
         throw unverified(`The staged ${relative} does not match its backup.`);
       await makeFolder(dirname(live), root, flush);
-      await files.rename(staged, live);
+      await rename(staged, live);
       await flush(dirname(live));
     }
     changed.push(relative);
@@ -558,6 +620,14 @@ async function placeRow(
   return changed;
 }
 
+/**
+ * The rollback migration the chat store's records name. With every chat
+ * writer stopped, it checks the backup against both records, refuses a data
+ * root other than the one the backup was taken from (format 4 markers name
+ * absolute paths), and refuses chats changed since the backup unless a person
+ * confirmed the loss. Replaced folders are moved aside beside the backup,
+ * never deleted, and a journal there makes an interrupted restore resume.
+ */
 export async function restoreChatStorageBackup(
   records: readonly NamespaceBackupRecord[],
   options: ChatStorageRestoreOptions,
@@ -601,13 +671,11 @@ export async function restoreChatStorageBackup(
   return options.quiesce(async () => {
     const root = options.dataRoot;
     const dataRoot = await realpath(root);
-    const files = confinedFsAt(dataRoot);
-    const liveFiles = confinedFsAt(root);
     const base = await resolveInsideDataRoot(root, backupPath);
-    const written = await readRecords(files, base);
+    const written = await readRecords(base);
     if (JSON.stringify(written) !== JSON.stringify(records))
       throw unverified('The backup’s records are not these records.');
-    const origin = await readOrigin(files, base);
+    const origin = await readOrigin(base);
     if (origin !== dataRoot)
       throw new ChatStorageBackupError(
         'DATA_ROOT_MOVED',
@@ -621,10 +689,10 @@ export async function restoreChatStorageBackup(
       backup.set(id, copy);
     }
     const journalPath = join(base, RESTORE_JOURNAL);
-    let journal = await readJournal(files, journalPath, backupPath);
+    let journal = await readJournal(journalPath, backupPath);
     if (journal !== undefined) {
       const leftover = hostPath(root, journal.staging);
-      await liveFiles.rm(leftover, { recursive: true, force: true });
+      await rm(leftover, { recursive: true, force: true });
       await flush(dirname(leftover));
     }
     const now = new Map<RowId, Subtrees>();
@@ -699,7 +767,7 @@ export async function restoreChatStorageBackup(
           aside,
           staging: `${backupPath}.restore-${randomUUID()}`,
         };
-        await writeJournal(files, journalPath, journal, flush, writeHandle);
+        await writeJournal(journalPath, journal, flush, writeHandle);
       }
       for (const { id, folder } of ROWS)
         restored.push(
@@ -737,9 +805,9 @@ export async function restoreChatStorageBackup(
     }
     for (const parent of [...parents].sort()) await flush(parent);
     const staging = hostPath(root, journal.staging);
-    await liveFiles.rm(staging, { recursive: true, force: true });
+    await rm(staging, { recursive: true, force: true });
     await flush(dirname(staging));
-    await files.rm(journalPath, { force: true });
+    await rm(journalPath, { force: true });
     await flush(base);
     return (await isOccupied(hostPath(root, journal.aside)))
       ? { restored, setAside: journal.aside }

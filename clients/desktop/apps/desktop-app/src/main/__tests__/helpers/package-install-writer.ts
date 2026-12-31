@@ -1,4 +1,5 @@
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
+// Test-only adapter for seeding isolated ledgers and driving crash qualification.
 import {
   ensurePrivateLockDirectory,
   withOwnerLockFile,
@@ -42,6 +43,10 @@ export async function upsertCapabilityPackageInstall(
   await writerFor(storePath).upsert(record);
 }
 
+/**
+ * Records fallback provenance without replacing a package install that won
+ * the same owner race; the check runs under the ledger lock.
+ */
 export async function insertCapabilityPackageInstallIfAbsent(
   storePath: string,
   record: CapabilityPackageInstallRecordV1,
@@ -49,6 +54,10 @@ export async function insertCapabilityPackageInstallIfAbsent(
   return writerFor(storePath).insertIfAbsent(record);
 }
 
+/**
+ * Moves an install's local content pin from `expected` to `next` while it
+ * still pins `expected`; true when the pin moved.
+ */
 export async function repinCapabilityPackageInstallLocalContent(
   storePath: string,
   owner: CapabilityPackageInstallOwner,
@@ -58,6 +67,17 @@ export async function repinCapabilityPackageInstallLocalContent(
   return writerFor(storePath).repinLocalContent(owner, expected, next);
 }
 
+export async function removePipelinePackageInstall(
+  storePath: string,
+  localPipelineId: string,
+): Promise<void> {
+  return removeCapabilityPackageInstall(storePath, {
+    kind: 'pipeline',
+    localPipelineId,
+  });
+}
+
+/** Compare-and-swap of one owner's row, in process (see the writer). */
 export async function restoreCapabilityPackageInstall(
   storePath: string,
   owner: CapabilityPackageInstallOwner,
@@ -67,6 +87,7 @@ export async function restoreCapabilityPackageInstall(
   return writerFor(storePath).restore(owner, expected, replacement);
 }
 
+/** One-write package release, in process (see the writer). */
 export async function releasePackageInstalls(
   storePath: string,
   packageDigest: string,

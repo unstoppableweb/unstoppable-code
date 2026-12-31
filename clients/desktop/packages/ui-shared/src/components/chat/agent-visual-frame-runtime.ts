@@ -6,6 +6,7 @@ import {
 
 type FrameEntry = {
   element: HTMLElement;
+  /** Admitted before other frames: an expanded visual or a panel entry. */
   prioritized: boolean;
   intersecting: boolean;
   allowed: boolean;
@@ -31,11 +32,12 @@ function readTheme(ownerDocument: Document): AgentVisualTheme {
   const variables: Record<string, string> = {};
   for (const name of AGENT_VISUAL_THEME_VARIABLES) {
     const value = styles.getPropertyValue(name).trim();
-    if (!value) continue;
-    variables[name] = name.startsWith('--font-')
-      ? value.replace(/[\r\n]/g, ' ')
-      : value;
+    if (value) variables[name] = value;
   }
+  // Both hosts mark the app's resolved theme with the `dark` class on the
+  // root (Tailwind's class variant), including when it follows the system;
+  // an explicit `color-scheme` is the fallback. The system preference alone
+  // never decides, because the app can be light while the system is dark.
   const scheme = styles.colorScheme;
   const appearance =
     ownerDocument.documentElement.classList.contains('dark') ||
@@ -95,6 +97,8 @@ function getRegistry(ownerDocument: Document): Registry {
   return registry;
 }
 
+/** The registry outlives its observer, so the first visual after the last one
+ * unmounted creates a new observer. */
 function ensureObserver(ownerDocument: Document, registry: Registry): void {
   const view = ownerDocument.defaultView;
   if (
@@ -165,6 +169,7 @@ export function subscribeAgentVisualTheme(
     }
     registry.media = view?.matchMedia?.('(prefers-color-scheme: dark)') ?? null;
     registry.media?.addEventListener('change', registry.refreshTheme);
+    // Nothing observed the theme while unsubscribed; catch up before use.
     registry.refreshTheme();
   }
   return () => {

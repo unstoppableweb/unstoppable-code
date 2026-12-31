@@ -7,11 +7,19 @@ import {
 } from '../shared-messaging';
 import { CoreChatTurnCancelErrorSchema } from './commands-messaging';
 
+/*
+ * CAN-9199 L2-2 (CAN-10156): `core.chat.botDecision.override`, the desktop
+ * `bots:decision-override` channel: one Override per RecordDecision call,
+ * checked and appended in one chat-state transaction (a repeat answers
+ * `already`). Only Electron main's IPC calls it, never a relay or agent.
+ */
+
 const id = z.string().min(1).max(256);
 
 export const CoreChatBotDecisionOverrideParamsSchema = z.strictObject({
   scope: z.strictObject({ workspaceId: id, worktreeId: id }),
   chatId: id,
+  // Provider call IDs (`toolu_…`, `codex-…`) are not app IDs; bounded only.
   toolUseId: z.string().min(1).max(256),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });

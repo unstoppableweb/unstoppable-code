@@ -85,6 +85,7 @@ function isSafeTranscriptPath(transcriptPath: string): boolean {
   );
 }
 
+/** Same containment/shape test on either native path dialect, including Windows. */
 export function isSafeWorkflowTranscriptPath(
   root: string,
   transcriptPath: string,
@@ -186,6 +187,7 @@ function entryMatchesWorktree(
   projectId: string,
   worktreeId: string,
 ): boolean {
+  // A record saved under the worktree's older ID is the worktree's too.
   return (
     entry.projectId === projectId &&
     entry.worktreeId !== undefined &&
@@ -235,7 +237,9 @@ async function removeDirectoryIfEmpty(dirPath: string): Promise<void> {
     if (entries.length === 0) {
       await rmdir(dirPath);
     }
-  } catch {}
+  } catch {
+    // Directory may not exist or may have become non-empty.
+  }
 }
 
 export async function purgeWorktreeEntriesFromSnapshot(
@@ -289,6 +293,7 @@ export async function purgeWorktreeEntriesFromSnapshot(
 
   const nextSnapshot: Record<string, unknown> = {
     ...parsed,
+    // A carried-forward workflow row is written content-free, like a flush.
     recentEntries: keptEntries.map(contentFreeSnapshotRow),
   };
   const tempPath = `${snapshotPath}.tmp`;
@@ -308,6 +313,8 @@ export async function purgePersistedWorktreeObservabilityData(
   projectId: string,
   worktreeId: string,
 ): Promise<void> {
+  // Usage metrics are intentionally excluded from per-worktree purge. They are
+  // local-only aggregate events and deletion metrics must survive archive.
   const auditDir = getAgentObservabilityAuditDir();
   let filenames: string[] = [];
   try {
@@ -340,6 +347,7 @@ export async function purgePersistedWorktreeObservabilityData(
         continue;
       }
       if (!persistedValueMatchesWorktree(parsed, projectId, worktreeId)) {
+        // A carried-forward workflow row is written content-free.
         keptLines.push(contentFreeAuditLine(trimmed, parsed));
         continue;
       }
@@ -442,7 +450,9 @@ export async function purgePersistedWorktreeObservabilityData(
         if (isWorkflowAuditTranscript(identity))
           legacyTarget = getAgentObservabilityTranscriptFilePath(identity);
         if (entry.transcriptPath === legacyTarget) target = legacyTarget;
-      } catch {}
+      } catch {
+        // Invalid scope/identity is never a deletion authority.
+      }
       if (
         !target ||
         target !== entry.transcriptPath ||
@@ -479,11 +489,17 @@ export async function purgePersistedWorktreeObservabilityData(
     await rewriteJsonlFile(filePath, `${keptLines.join('\n')}\n`);
   }
 
+  // Sealed scopes are keyed by worktree id alone; an ordinary project's
+  // worktree that shares the id must never sweep a workflow scope.
   if (projectId === PIPELINE_EDITOR_PROJECT_ID)
     await purgeWorkflowScopeTranscripts(worktreeId).catch(() => {});
   await purgeWorktreeEntriesFromSnapshot(projectId, worktreeId);
 }
 
+/**
+ * Removes a worktree's persisted session diagnostics only. core-daemon
+ * writes that log (CAN-9905), so it purges it too.
+ */
 export async function purgePersistedWorktreeSessionDiagnostics(
   projectId: string,
   worktreeId: string,

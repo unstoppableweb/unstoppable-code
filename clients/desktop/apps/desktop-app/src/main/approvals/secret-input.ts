@@ -7,6 +7,7 @@ import {
   cancelApproval,
 } from './pending-approvals';
 
+/** Key references live only for this callback's probe/storage lifetime. */
 export async function requestSecretInputApproval<T>(options: {
   sessionKey: string;
   event: Omit<ApprovalRequestEvent, 'requestId' | 'secretInput'>;
@@ -34,12 +35,15 @@ export async function requestSecretInputApproval<T>(options: {
           label: 'API key',
         },
       },
+      // No tool policy applies to a secret prompt: a policy change shows it
+      // again at the new revision and never decides it (CAN-4129).
       revalidate: () => Promise.resolve('prompt'),
       onRegistered: (id) => {
         requestId = id;
         registerApprovalSecretConsumer(id, (secret) => {
           if (options.signal.aborted) return;
           operation = options.consume(secret);
+          // Attach immediately; an asynchronous storage refusal must not become an unhandled rejection.
           void operation.catch(() => undefined);
         });
         if (options.signal.aborted) cancel();

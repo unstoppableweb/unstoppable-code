@@ -4,9 +4,14 @@ export const CANOPY_PLANES = ['core', 'worker'] as const;
 
 export type CanopyPlane = (typeof CANOPY_PLANES)[number];
 
+/**
+ * A coarse compile-time filter for universal names. Runtime schemas enforce the
+ * complete grammar and closed registries provide exact operation-name unions.
+ */
 export type PlaneQualifiedName<P extends CanopyPlane = CanopyPlane> =
   `${P}.${string}.${string}`;
 
+/** Rejects missing and doubled plane prefixes at registry definition sites. */
 export type ValidPlaneQualifiedName<
   Name extends string,
   P extends CanopyPlane = CanopyPlane,
@@ -19,9 +24,7 @@ export type ValidPlaneQualifiedName<
 
 const PLANE_QUALIFIED_NAME_PATTERN = /^(core|worker)(\.[a-z][A-Za-z0-9]*){2,}$/;
 
-export function isSinglyPlaneQualified(
-  value: unknown,
-): value is PlaneQualifiedName {
+function isSinglyPlaneQualified(value: unknown): value is PlaneQualifiedName {
   if (typeof value !== 'string') return false;
   if (!PLANE_QUALIFIED_NAME_PATTERN.test(value)) return false;
   const [, secondSegment] = value.split('.');

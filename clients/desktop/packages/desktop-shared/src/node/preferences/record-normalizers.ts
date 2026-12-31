@@ -1,3 +1,4 @@
+/** Compatibility path: these normalizers live in `@canopy/core-runtime/node/preferences/domain`. */
 export {
   normalizeWindowBounds,
   normalizeAppAdvisorDialogBounds,

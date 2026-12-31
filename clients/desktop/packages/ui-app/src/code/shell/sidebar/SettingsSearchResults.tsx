@@ -4,17 +4,23 @@ import type { JSX, ReactNode } from 'react';
 import { HighlightedText, SidebarNavRow } from '@canopy/ui-shared/components';
 import { SidebarPageNavGroup } from './SidebarPageNav';
 
+/** A tab of the settings rail, as search lists it. */
 export interface SettingsSearchTab {
   readonly id: string;
   readonly label: string;
   readonly icon: ReactNode;
+  /** Other words a person might search for the tab by. */
   readonly keywords?: string;
 }
 
+/** One setting search can find, on the tab that holds it. */
 export interface SettingsSearchEntry {
+  /** Unique across the catalog. */
   readonly id: string;
   readonly label: string;
+  /** The tab that holds it (`SettingsSearchTab.id`). */
   readonly tabId: string;
+  /** Other words a person might search for it by, such as a description. */
   readonly keywords?: string;
 }
 
@@ -23,6 +29,11 @@ export interface SettingsSearchMatches {
   readonly settings: readonly SettingsSearchEntry[];
 }
 
+/**
+ * The tabs and settings whose names or keywords contain the query, ignoring
+ * case and surrounding space, in catalog order. An empty query matches
+ * nothing.
+ */
 export function searchSettings(
   tabs: readonly SettingsSearchTab[],
   entries: readonly SettingsSearchEntry[],
@@ -43,6 +54,10 @@ export function searchSettings(
   };
 }
 
+/**
+ * Where the query appears in `text`, ignoring case: every occurrence, as the
+ * character indices `HighlightedText` marks.
+ */
 export function settingsSearchMatchIndices(
   text: string,
   query: string,
@@ -62,14 +77,26 @@ export function settingsSearchMatchIndices(
 }
 
 export interface SettingsSearchResultsProps {
+  /** The tabs this host offers, in rail order. */
   readonly tabs: readonly SettingsSearchTab[];
   readonly matches: SettingsSearchMatches;
+  /** The search text, so each result marks the letters it matched. */
   readonly query: string;
   readonly onOpenTab: (tab: SettingsSearchTab) => void;
   readonly onOpenSetting: (entry: SettingsSearchEntry) => void;
+  /** Test-id prefix for the result groups and rows. */
   readonly testIdPrefix: string;
 }
 
+/**
+ * Search results in the settings rail, in place of its groups, one group per
+ * page in rail order: the page itself as a row with its icon, then the
+ * settings on it that match, as rows without an icon whose names line up
+ * with the page's. A page shows when its own name matches or when it holds a
+ * matching setting, so the page row works as the group's heading and its
+ * way in. The letters that match the query are marked in every row.
+ * Choosing a setting opens its page and brings the setting into view.
+ */
 export function SettingsSearchResults({
   tabs,
   matches,
@@ -94,6 +121,8 @@ export function SettingsSearchResults({
     (tab) => matchedTabIds.has(tab.id) || holdingTabIds.has(tab.id),
   );
   return (
+    // With the first group's own `pt-1`, the list starts `pt-2` below the
+    // field: the gap the scope picker keeps when no search is under way.
     <div className="flex flex-col pt-1">
       {shownTabs.map((tab) => (
         <SidebarPageNavGroup
@@ -120,6 +149,7 @@ export function SettingsSearchResults({
             .map((entry) => (
               <SidebarNavRow
                 key={entry.id}
+                // The empty slot keeps the name on the page name's column.
                 icon={null}
                 className="text-left"
                 data-testid={`${testIdPrefix}search-setting-${entry.id}`}

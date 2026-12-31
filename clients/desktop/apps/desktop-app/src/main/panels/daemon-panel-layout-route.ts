@@ -31,6 +31,17 @@ import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-hos
 import { getDaemonOwnerSession } from '../canopy-runtime/electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/**
+ * Electron main's daemon route for default panel layout templates and
+ * per-worktree layout mode persistence (CAN-9905). core-daemon owns the
+ * stores (`@canopy/core-runtime/node/panels/daemon-panel-layout`); this route
+ * only forwards `core.panelLayout.*` on main's shared session.
+ *
+ * Selected on macOS, Linux, and Windows (`win32: true`). Fails closed with
+ * `unavailable` (or `capability_unavailable` when the daemon does not offer the
+ * operation) with zero in-process fallback so core-daemon remains the sole
+ * desktop writer.
+ */
 export const DAEMON_PANEL_LAYOUT_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -109,6 +120,8 @@ function shutdownQuiescedError(): CanopyOperationError {
   });
 }
 
+// Created on first use, so importing the route opens nothing. Health reports
+// panel layouts under the worktree settings consumer.
 let routeSessions: ElectronDaemonRouteSessions<ElectronDaemonClient> | null =
   null;
 const sessions = (): ElectronDaemonRouteSessions<ElectronDaemonClient> =>
@@ -119,8 +132,8 @@ const sessions = (): ElectronDaemonRouteSessions<ElectronDaemonClient> =>
     selected: selectDaemonPanelLayout,
     unavailable: unavailableError,
     notOffered: notOfferedError,
-    connections: () => getElectronDaemonConnections(),
-    filesContext: () => getElectronDaemonFilesContext(),
+    connections: getElectronDaemonConnections,
+    filesContext: getElectronDaemonFilesContext,
     sameDataRoot: (root) => isSameDataRoot(root, getDataDir()),
     health: {
       isLatched: () => getElectronDaemonHealth().isLatched(),
@@ -134,10 +147,16 @@ const sessions = (): ElectronDaemonRouteSessions<ElectronDaemonClient> =>
     isAnotherBuild: isAdmittedAnotherBuildDaemon,
   }));
 
+/** Monotonic generation incremented on each late owner-credential adoption or lease recovery. */
 export function getDaemonPanelLayoutOwnerAdoptedGeneration(): number {
   return sessions().ownerAdoptedGeneration();
 }
 
+/**
+ * Subscribe to panel-layout recovery notifications: late owner-credential
+ * adoption, late-settling offered sessions, or same-connection lease
+ * reacquisition on a session advertising panel-layout operations.
+ */
 export function onDaemonPanelLayoutOwnerAdopted(
   listener: () => void,
 ): () => void {
@@ -165,6 +184,13 @@ function trackDaemonSave<T>(pending: Promise<T>): Promise<T> {
   return pending;
 }
 
+/**
+ * Quiesces new panel-layout save admission (during shutdown drain) and waits
+ * for all accepted daemon saves in flight or queued to reach daemon
+ * acknowledgement or their own per-RPC deadline before main disposes daemon
+ * sessions. An explicit `timeoutMs` bounds the wait without permanently
+ * quiescing admission (used by tests).
+ */
 export async function settleDaemonPanelLayoutSaves(
   timeoutMs?: number,
 ): Promise<void> {
@@ -226,6 +252,10 @@ async function withWorktreeLayoutQueue<T>(
   }
 }
 
+/**
+ * Cancels any pre-RPC worktree layout saves still waiting in the route queue
+ * for a worktree whose data directory is about to be removed.
+ */
 export function cancelPendingWorktreePanelLayoutWrites(
   workspaceId: string,
   worktreeId: string,
@@ -262,6 +292,8 @@ async function withDefaultSurfaceQueue<T>(
 export async function loadDefaultPanelLayoutInDaemon(
   surface: PanelLayoutSurface,
 ): Promise<SerializablePanelLayoutFile | null> {
+  // Share the per-surface queue with saves so a load cannot overtake an
+  // earlier save while that save is awaiting data-root or session checks.
   return withDefaultSurfaceQueue(surface, async () => {
     const result = await sessions().run(OP_DEFAULT_GET, (session, options) =>
       session.query(OP_DEFAULT_GET, { surface }, options),
@@ -285,6 +317,8 @@ export async function saveDefaultPanelLayoutInDaemon(
     throw invalidLayoutError('Invalid panel layout.');
   }
   const normalized = normalizePanelLayoutForWire(validated);
+  // Queue per surface before async data-root and session checks so concurrent
+  // saves and loads reach core-daemon in strict arrival order.
   await trackDaemonSave(
     withDefaultSurfaceQueue(surface, async () => {
       const result = await sessions().run(OP_DEFAULT_SAVE, (session, options) =>
@@ -409,6 +443,8 @@ export async function saveWorktreePanelLayoutInDaemon(
       try {
         result = await sessions().run(OP_WORKTREE_SAVE, (session, options) => {
           if ((worktreeLayoutCancelGeneration.get(key) ?? 0) !== cancelGen) {
+            // Throw a route-local sentinel so the shared daemon connection
+            // wrapper does not rewrite a local cancellation to `unavailable`.
             throw new WorktreeLayoutSaveCancelled();
           }
           return session.instruction(
@@ -436,20 +472,22 @@ export async function saveWorktreePanelLayoutInDaemon(
 export async function deleteWorktreePanelLayoutInDaemon(
   workspaceId: string,
   worktreeId: string,
-  assertCanRemove?: () => void,
 ): Promise<void> {
   await withWorktreeLayoutQueue(workspaceId, worktreeId, async () => {
-    await sessions().run(OP_WORKTREE_DELETE, (session, options) => {
-      assertCanRemove?.();
-      return session.instruction(
+    await sessions().run(OP_WORKTREE_DELETE, (session, options) =>
+      session.instruction(
         OP_WORKTREE_DELETE,
         { workspaceId, worktreeId },
         options,
-      );
-    });
+      ),
+    );
   });
 }
 
+/**
+ * Daemon-owned cleanup unlink of a deleted worktree's `panel-layout.json`
+ * under an active `dataCleanup` fence hold and captured `storageKey`.
+ */
 export async function cleanupWorktreePanelLayoutInDaemon(
   workspaceId: string,
   worktreeId: string,
@@ -464,4 +502,24 @@ export async function cleanupWorktreePanelLayoutInDaemon(
       ),
     );
   });
+}
+
+/** Tests only: override the bounded wait for owner credential handover. */
+export function setDaemonPanelLayoutHandoverBoundMsForTests(ms: number): void {
+  sessions().setHandoverBoundMsForTests(ms);
+}
+
+/** Tests only: override the per-RPC deadline for panel layout daemon calls. */
+export function setDaemonPanelLayoutRpcTimeoutMsForTests(ms: number): void {
+  sessions().setRpcTimeoutMsForTests(ms);
+}
+
+/** Tests only: abort and reset the shared main-process panel layout session. */
+export function resetDaemonPanelLayoutSessionForTests(): void {
+  defaultSurfaceQueues.clear();
+  worktreeLayoutQueues.clear();
+  worktreeLayoutCancelGeneration.clear();
+  pendingDaemonSaves.clear();
+  savesQuiesced = false;
+  sessions().resetForTests();
 }

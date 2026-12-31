@@ -8,6 +8,10 @@ export function registerStaleChatCatchUpResetHandler(
   scopeCatchUpResetHandler = handler;
 }
 
+/**
+ * Clears failed catch-up error entries for a reconnected scope so still-focused
+ * stale tabs retry catch-up once the scope refresh finishes.
+ */
 export function clearFailedStaleChatCatchUpForScope(
   projectId: string,
   worktreeId: string,

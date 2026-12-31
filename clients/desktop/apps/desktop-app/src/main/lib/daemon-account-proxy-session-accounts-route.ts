@@ -16,6 +16,7 @@ import {
   registerAccountProxySessionRecordSink,
   type AccountProxyAccountLookup,
   type AccountProxyRecordedSessionResponse,
+  type AccountProxySessionSnapshot,
 } from '../account-proxy/attribution';
 import {
   getElectronDaemonConnections,
@@ -24,6 +25,20 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/*
+ * `account-proxy:session-accounts` on core-daemon (CAN-9912 L6 row 33):
+ * core-daemon holds the bounded LRU session-account attribution store and
+ * answers `core.integration.accountProxy.sessionAccounts.list` as the
+ * launching desktop's proven peer on macOS, Linux and Windows. While the
+ * loopback broker runs in Electron main (CAN-6997), main forwards each
+ * recorded response through `core.integration.accountProxy.sessionAccounts.record`
+ * and replays a session snapshot on demand if core-daemon restarted or was
+ * unavailable when an earlier response arrived.
+ *
+ * Unavailable daemon: `list` rejects with no in-process fallback.
+ */
+
+/** Every desktop platform routes; nothing here is POSIX-only. */
 export const DAEMON_ACCOUNT_PROXY_SESSION_ACCOUNTS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -32,8 +47,10 @@ export const DAEMON_ACCOUNT_PROXY_SESSION_ACCOUNTS_PLATFORMS: Readonly<
   win32: true,
 };
 
+/** Bounds each daemon call so a stalled daemon never hangs the chat UI. */
 export const DAEMON_ACCOUNT_PROXY_SESSION_ACCOUNTS_CALL_TIMEOUT_MS = 10_000;
 
+/** Bounds background queued records if the daemon stays offline. */
 const MAX_PENDING_RECORDS = 500;
 const UNADDRESSABLE_SESSION_PREFIX = 'ephemeral:';
 
@@ -56,6 +73,7 @@ export interface AccountProxySessionAccountsDaemonRoute {
     sessionId: string,
     lookupAccount?: AccountProxyAccountLookup,
   ): Promise<AccountProxySessionAccount[]>;
+  /** Waits for currently queued background records to settle (for tests). */
   flush(): Promise<void>;
 }
 
@@ -67,8 +85,9 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-export function selectDaemonAccountProxySessionAccounts(): boolean {
-  const platform = hostPlatform();
+export function selectDaemonAccountProxySessionAccounts(
+  platform: PlatformOperatingSystem | null = hostPlatform(),
+): boolean {
   return (
     platform !== null &&
     DAEMON_ACCOUNT_PROXY_SESSION_ACCOUNTS_PLATFORMS[platform] &&
@@ -76,6 +95,7 @@ export function selectDaemonAccountProxySessionAccounts(): boolean {
   );
 }
 
+/** One owner for every call, so calls share one session. */
 const owner = new AbortController();
 
 function withinBound<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -106,6 +126,7 @@ async function runOnDefaultDaemon<T>(
     client: AccountProxySessionAccountsDaemonClient,
     signal: AbortSignal,
   ) => Promise<T>,
+  timeoutMs = DAEMON_ACCOUNT_PROXY_SESSION_ACCOUNTS_CALL_TIMEOUT_MS,
 ): Promise<T> {
   if (!selectDaemonAccountProxySessionAccounts())
     throw new Error(
@@ -113,7 +134,7 @@ async function runOnDefaultDaemon<T>(
     );
   const signal = AbortSignal.any([
     owner.signal,
-    AbortSignal.timeout(DAEMON_ACCOUNT_PROXY_SESSION_ACCOUNTS_CALL_TIMEOUT_MS),
+    AbortSignal.timeout(timeoutMs),
   ]);
   return withinBound(
     (async (): Promise<T> => {
@@ -161,8 +182,13 @@ export function createAccountProxySessionAccountsDaemonRoute(options: {
       signal: AbortSignal,
     ) => Promise<T>,
   ) => Promise<T>;
+  readonly getSnapshot?: (
+    sessionId: string,
+  ) => AccountProxySessionSnapshot | null;
+  readonly publisherId?: string;
 }): AccountProxySessionAccountsDaemonRoute {
-  const publisherId = randomUUID();
+  const publisherId = options.publisherId ?? randomUUID();
+  const getSnapshot = options.getSnapshot ?? getAccountProxySessionSnapshot;
 
   let nextSeq = 0;
   let knownStoreInstanceId: string | null = null;
@@ -173,6 +199,10 @@ export function createAccountProxySessionAccountsDaemonRoute(options: {
   const pendingRecords: AccountProxyRecordedSessionResponse[] = [];
   let drainScheduled = false;
 
+  // Single serialized write queue for this publisher: every background record
+  // and every atomic snapshot replay runs strictly one at a time, allocating
+  // `seq` inside the critical section so daemon arrival order matches `seq`
+  // monotonically and replays never interleave with background drains.
   let writeChain: Promise<void> = Promise.resolve();
   const withWriteLock = <T>(fn: () => Promise<T>): Promise<T> => {
     const run = writeChain.then(fn, fn);
@@ -231,7 +261,7 @@ export function createAccountProxySessionAccountsDaemonRoute(options: {
 
   const needsSync = (sessionId: string): boolean => {
     if (sessionId.startsWith(UNADDRESSABLE_SESSION_PREFIX)) return false;
-    const snapshot = getAccountProxySessionSnapshot(sessionId);
+    const snapshot = getSnapshot(sessionId);
     if (snapshot === null || snapshot.accounts.length === 0) return false;
     const syncedVersion = syncedVersionBySession.get(sessionId) ?? 0;
     return gappedSessions.has(sessionId) || syncedVersion < snapshot.version;
@@ -259,6 +289,9 @@ export function createAccountProxySessionAccountsDaemonRoute(options: {
     );
     const sameInstance = observeStoreInstance(result.storeInstanceId);
     if (!sameInstance || !result.recorded) {
+      // A daemon restart or unexpected deduplication (`recorded: false`) on a
+      // non-ephemeral session must trigger a snapshot replay on the next list
+      // rather than falsely marking the session synced.
       markGapped(event.sessionId);
       return;
     }
@@ -287,6 +320,8 @@ export function createAccountProxySessionAccountsDaemonRoute(options: {
       try {
         await sendRecordLocked(next);
       } catch {
+        // Mark this session as having a gap so the next list replays its
+        // authoritative local snapshot cleanly instead of losing counts.
         markGapped(next.sessionId);
       }
     }
@@ -323,13 +358,17 @@ export function createAccountProxySessionAccountsDaemonRoute(options: {
     const existing = inFlightSyncBySession.get(sessionId);
     if (existing) return existing;
     const sync = withWriteLock(async () => {
+      // Drain queued records first inside the same critical section so we
+      // never interleave a streaming record with an atomic snapshot replay.
       await drainPendingLocked();
-      const snapshot = getAccountProxySessionSnapshot(sessionId);
+      const snapshot = getSnapshot(sessionId);
       if (snapshot === null || snapshot.accounts.length === 0) return;
       const syncedVersion = syncedVersionBySession.get(sessionId) ?? 0;
       if (!gappedSessions.has(sessionId) && syncedVersion >= snapshot.version)
         return;
 
+      // Any queued records up to `snapshot.version` are already folded into
+      // this snapshot and must not be re-applied afterward.
       dropPendingUpToVersion(sessionId, snapshot.version);
 
       const seq = (nextSeq += 1);
@@ -442,6 +481,7 @@ const defaultRoute = createAccountProxySessionAccountsDaemonRoute({
   runOnDaemon: (run) => runOnDefaultDaemon(run),
 });
 
+/** Forwards one recorded proxy response to core-daemon's attribution store. */
 export function recordAccountProxySessionResponseInDaemon(
   event: AccountProxyRecordedSessionResponse,
 ): void {
@@ -453,6 +493,7 @@ registerAccountProxySessionRecordSink(
   recordAccountProxySessionResponseInDaemon,
 );
 
+/** Reads a chat session's proxy accounts from core-daemon; no in-process fallback. */
 export function listAccountProxySessionAccountsFromDaemon(
   sessionId: string,
   lookupAccount?: AccountProxyAccountLookup,

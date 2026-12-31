@@ -1,17 +1,22 @@
 import {
+  CANOPY_STREAM_DEFINITIONS,
   CORE_CHAT_EVENTS_INITIATED_REVISION,
-  type CANOPY_STREAM_DEFINITIONS,
   type CanopyErrorPayload,
   type CanopyStreamCursor,
+  type CanopyStreamItem,
 } from '@canopy/protocol/canopy-core';
-import type { ChatStateChangedEvent } from '@canopy/desktop-shared/types';
+import type {
+  ChatStateChangedEvent,
+  ChatStateCommandPort,
+} from '@canopy/desktop-shared/types';
 import type {
   CanopyDispatcherStreamHandlerMap,
   CanopyHandlerContext,
 } from '@canopy/core-runtime';
+import { projectPortableChatEvent as projectEvent } from '@canopy/core-runtime/node/chat/state/services/chat-event-projection';
+import type { ChatEventReplayLog } from '@canopy/core-runtime/node/chat/state/services/chat-event-replay-log';
 import { unservedRevision } from './core-chat-read-adapter';
 import type { ChatEventsRoute } from './daemon-chat-events-route';
-import { daemonOnly } from './daemon-chat-session';
 import {
   assertWorkflowChatScopeAccess,
   isWorkflowChatScope,
@@ -20,6 +25,8 @@ import {
   workflowScopeOfRequest,
 } from '../pipeline-editor/workflow-scope-access';
 
+const LIVE_WINDOW = 128;
+const MAX_CURSOR_ALIASES = 128;
 type EventsHandler = Pick<
   CanopyDispatcherStreamHandlerMap<typeof CANOPY_STREAM_DEFINITIONS>,
   'core.chat.events'
@@ -40,38 +47,252 @@ function snapshotRequired(message: string): CanopyErrorPayload {
 }
 
 export function createCoreChatEventsAdapter(
-  route: ChatEventsRoute,
+  getPort: () => ChatStateCommandPort | null,
+  // Runs before emit so synchronous (onFrame) consumers can resolve the event;
+  // the returned callback receives the assigned cursor, or null if not emitted.
   captureEvent: (
     event: ChatStateChangedEvent,
     context: CanopyHandlerContext,
   ) => ((cursor: CanopyStreamCursor | null) => void) | void,
-): { handlers: EventsHandler } {
+  replay: ChatEventReplayLog,
+  /** CAN-9199 S26: where the agent host route selects the daemon, it serves the stream. */
+  daemonRoute?: ChatEventsRoute,
+): { handlers: EventsHandler; closeLegacy: () => void } {
+  const history: Array<{
+    cursors: Array<{
+      daemonEpoch: string;
+      sequence: number;
+      scopeKey: string;
+    }>;
+    event: ChatStateChangedEvent;
+  }> = [];
+  let active = 0;
+  let legacyActiveUnsubscribe: (() => void) | undefined;
+  let legacyStrandedUnsubscribe: (() => void) | undefined;
+  let legacyClosed = false;
+  const legacyBacklog: ChatStateChangedEvent[] = [];
+  const portableMemos = {
+    standIn: new WeakMap<
+      ChatStateChangedEvent,
+      CanopyStreamItem<'core.chat.events'> | null
+    >(),
+    initiated: new WeakMap<
+      ChatStateChangedEvent,
+      CanopyStreamItem<'core.chat.events'> | null
+    >(),
+  };
+  const portableItem = (
+    event: ChatStateChangedEvent,
+    initiated: boolean,
+  ): CanopyStreamItem<'core.chat.events'> | null => {
+    const portable = initiated
+      ? portableMemos.initiated
+      : portableMemos.standIn;
+    const memo = portable.get(event);
+    if (memo !== undefined) return memo;
+    const parsed = CANOPY_STREAM_DEFINITIONS['core.chat.events'].item.safeParse(
+      projectEvent(event, initiated),
+    );
+    const item = parsed.success ? parsed.data : null;
+    portable.set(event, item);
+    return item;
+  };
+  const openScoped = (
+    scope: { projectId: string; worktreeId: string },
+    cursor: CanopyStreamCursor | null,
+    initiated: boolean,
+    sink: Parameters<EventsHandler['core.chat.events']>[2],
+  ): Promise<() => void> => {
+    if (!replay.attach()) throw new Error('Chat state service is unavailable.');
+    const resumed = replay.resume(scope, cursor);
+    if (resumed.kind === 'snapshot_required') {
+      sink.end('error', snapshotRequired(OPEN_SNAPSHOT_MESSAGE));
+      return Promise.resolve((): void => undefined);
+    }
+    const epoch = resumed.epoch;
+    let position = cursor ? cursor.sequence : null;
+    let ended = false;
+    let unlisten = (): void => undefined;
+    const endLost = (): void => {
+      if (ended) return;
+      ended = true;
+      unlisten();
+      sink.end('error', snapshotRequired(LIVE_SNAPSHOT_MESSAGE));
+    };
+    const deliver = (event: ChatStateChangedEvent): void => {
+      if (ended) return;
+      if (position !== null && event.revision <= position) return;
+      if (position !== null && event.baseRevision > position) return endLost();
+      const item = portableItem(event, initiated);
+      if (!item) return endLost();
+      // Before emitting: onFrame runs synchronously and may publish the next batch.
+      position = event.revision;
+      if (
+        sink.emitAt({ daemonEpoch: epoch, sequence: event.revision }, item) ===
+        null
+      ) {
+        ended = true;
+        unlisten();
+      }
+    };
+    // Follow before replaying: a batch published from a replayed frame's
+    // callback waits behind the replay instead of bypassing this stream.
+    let replaying = true;
+    const pending: ChatStateChangedEvent[] = [];
+    unlisten = replay.follow(scope, {
+      event: (event, eventEpoch) => {
+        if (eventEpoch !== epoch) endLost();
+        else if (replaying) pending.push(event);
+        else deliver(event);
+      },
+      reset: endLost,
+    });
+    for (const event of resumed.events) deliver(event);
+    for (let index = 0; index < pending.length; index += 1)
+      deliver(pending[index]);
+    replaying = false;
+    return Promise.resolve((): void => {
+      ended = true;
+      unlisten();
+    });
+  };
   return {
+    closeLegacy: (): void => {
+      legacyClosed = true;
+      legacyActiveUnsubscribe?.();
+      legacyStrandedUnsubscribe?.();
+      legacyActiveUnsubscribe = undefined;
+      legacyStrandedUnsubscribe = undefined;
+      legacyBacklog.length = 0;
+      if (active === 0) history.length = 0;
+    },
     handlers: {
       'core.chat.events': withVisibleWorkflowChatEvents(
         (params, context, sink): Promise<() => void> => {
+          // Revision 4 only (CAN-4174), served but not advertised. Revisions 2,
+          // 3 and 5 carry a cloud chat's meters, sandbox and agent work
+          // (CAN-6746), and revision 6's chatId narrows a cloud chat's
+          // recipient stream (CAN-6924), which desktop lacks.
           if (
             (params.revision !== undefined &&
               params.revision !== CORE_CHAT_EVENTS_INITIATED_REVISION) ||
             (params.scope !== 'all' && params.scope.chatId !== undefined)
           )
             return Promise.reject(unservedRevision());
-          if (!route.selected())
-            return Promise.reject(daemonOnly('core.chat.events'));
-          return route.open(params, context, sink, (event) =>
-            captureEvent(event, context),
-          );
+          if (daemonRoute?.selected())
+            return daemonRoute.open(params, context, sink, (event) =>
+              captureEvent(event, context),
+            );
+          const initiated =
+            params.revision === CORE_CHAT_EVENTS_INITIATED_REVISION;
+          if (params.scope !== 'all')
+            return openScoped(
+              params.scope,
+              params.cursor ?? null,
+              initiated,
+              sink,
+            );
+          const port = getPort();
+          if (!port) throw new Error('Chat state service is unavailable.');
+          const legacy =
+            context.caller.clientInstanceId === LEGACY_CHAT_PUSH_CLIENT;
+          const scopeKey = 'all';
+          if (legacy) {
+            legacyStrandedUnsubscribe?.();
+            legacyStrandedUnsubscribe = undefined;
+          }
+          active += 1;
+          let replaying = true;
+          const pending: ChatStateChangedEvent[] = [];
+          const deliver = (
+            event: ChatStateChangedEvent,
+          ): CanopyStreamCursor | null => {
+            const item = CANOPY_STREAM_DEFINITIONS[
+              'core.chat.events'
+            ].item.parse(projectEvent(event, initiated));
+            const settleCapture = captureEvent(event, context);
+            const cursor = sink.emit(item, (assignedCursor) => {
+              settleCapture?.(assignedCursor);
+              const existing = history.find((entry) => entry.event === event);
+              if (existing) {
+                existing.cursors.push({ ...assignedCursor, scopeKey });
+                if (existing.cursors.length > MAX_CURSOR_ALIASES)
+                  existing.cursors.shift();
+              } else {
+                history.push({
+                  cursors: [{ ...assignedCursor, scopeKey }],
+                  event,
+                });
+                if (history.length > LIVE_WINDOW) history.shift();
+              }
+            });
+            if (!cursor) settleCapture?.(null);
+            return cursor;
+          };
+          const unsubscribe = port.subscribe((event) => {
+            if (!history.some((entry) => entry.event === event)) {
+              history.push({ cursors: [], event });
+              if (history.length > LIVE_WINDOW) history.shift();
+            }
+            if (replaying) pending.push(event);
+            else if (deliver(event) === null && legacy)
+              legacyBacklog.push(event);
+          });
+          if (legacy) legacyActiveUnsubscribe = unsubscribe;
+          const cursor = params.cursor;
+          if (cursor) {
+            const index = history.findIndex((entry) =>
+              entry.cursors.some(
+                (issued) =>
+                  issued.daemonEpoch === cursor.daemonEpoch &&
+                  issued.sequence === cursor.sequence &&
+                  issued.scopeKey === scopeKey,
+              ),
+            );
+            if (index < 0) {
+              sink.end('error', snapshotRequired(OPEN_SNAPSHOT_MESSAGE));
+            } else {
+              for (const entry of history.slice(index + 1))
+                deliver(entry.event);
+            }
+          }
+          replaying = false;
+          const backlog = legacy ? legacyBacklog.splice(0) : [];
+          for (const event of [...backlog, ...pending]) {
+            if (deliver(event) === null && legacy) legacyBacklog.push(event);
+          }
+          return Promise.resolve(() => {
+            if (legacy && !legacyClosed && !context.signal.aborted) {
+              legacyActiveUnsubscribe = undefined;
+              legacyStrandedUnsubscribe = unsubscribe;
+            } else unsubscribe();
+            active -= 1;
+            if (active === 0 && !legacyStrandedUnsubscribe) history.length = 0;
+          });
         },
       ),
     },
   };
 }
 
+const LEGACY_CHAT_PUSH_CLIENT = 'electron-main-chat-push';
+// Main's own consumers of every scope's events, which never leave main:
+// the legacy chat push, whose window delivery passes the outbound gate, and
+// the Orchestrator's reaction to Bot chat initiations.
 const MAIN_CHAT_EVENT_CONSUMERS: ReadonlySet<string> = new Set([
-  'electron-main-chat-push',
+  LEGACY_CHAT_PUSH_CLIENT,
   'electron-main-initiated-presentation',
 ]);
 
+/**
+ * CAN-8244 phase 01f2: `core.chat.events` without the events of workflow
+ * assistant scopes the selected owner may not see. A workflow scope's own
+ * stream is checked before it opens and ends with snapshotRequired as soon
+ * as its owner is no longer selected, so the client reads a fresh, checked
+ * snapshot. A stream of every scope leaves out each hidden scope's events
+ * as they are emitted. Main's legacy chat push is not filtered here: its
+ * window delivery passes the outbound message gate.
+ */
 export function withVisibleWorkflowChatEvents(
   open: EventsHandler['core.chat.events'],
 ): EventsHandler['core.chat.events'] {
@@ -107,6 +328,10 @@ export function withVisibleWorkflowChatEvents(
     }
     if (MAIN_CHAT_EVENT_CONSUMERS.has(context.caller.clientInstanceId))
       return open(params, context, sink);
+    // A stream that left out a workflow event is bound to the owner selected
+    // when it did: its later cursors skipped that event, so they never
+    // resume under another owner, and the stream ends with snapshotRequired
+    // once another owner is selected. A stream that hid nothing is unbound.
     const resumedFrom = params.cursor ?? null;
     const resumedOwner =
       resumedFrom === null
@@ -119,6 +344,7 @@ export function withVisibleWorkflowChatEvents(
       sink.end('error', snapshotRequired(OPEN_SNAPSHOT_MESSAGE));
       return (): void => undefined;
     }
+    // Bound at the first left-out event, to the owner selected then.
     let owner = resumedOwner;
     let skipped = resumedOwner !== undefined;
     let ended = false;
@@ -171,6 +397,7 @@ export function withVisibleWorkflowChatEvents(
   };
 }
 
+/** Cursors issued past a left-out workflow event, with their owner. */
 const skippingCursorOwners = new Map<string, string>();
 const MAX_SKIPPING_CURSORS = 1_024;
 

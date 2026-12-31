@@ -26,8 +26,18 @@ export interface CanopyStartupClaimOwner {
 export type CanopyStartupProcessInspection =
   | { readonly kind: 'alive'; readonly startIdentity: string }
   | { readonly kind: 'dead' | 'unknown' };
+/** A stranded startup guard this port removed, as closed codes only. */
 export interface CanopyStartupGuardRecovery {
+  /**
+   * `owner_recorded`: a guard naming its holder; `unreadable`: a torn guard
+   * file; `legacy`: a directory guard, which records no holder.
+   */
   readonly format: 'owner_recorded' | 'unreadable' | 'legacy';
+  /**
+   * `before_boot`: the unreadable guard was written before this boot;
+   * `age_bound`: the directory is at least 30 s old and no recorded claim or
+   * daemon owner is running (CAN-8679 D1).
+   */
   readonly proof:
     | 'absent'
     | 'start_identity_changed'
@@ -41,36 +51,50 @@ export interface CanopyStartupClaimOptions {
     pid: number,
     signal?: AbortSignal,
   ) => Promise<CanopyStartupProcessInspection>;
+  /** Called after this port removed a guard whose holder is gone; must not throw. */
   readonly onGuardRecovered?: (recovery: CanopyStartupGuardRecovery) => void;
+  /** Wall-clock boot time in ms; defaults to now minus the OS uptime. */
   readonly bootTimeMs?: () => number;
+  /** Wall-clock time in ms for a directory guard's age; defaults to `Date.now`. */
   readonly wallClockMs?: () => number;
 }
 export interface CanopyStartupClaimAcquireOptions {
+  /** Replaces a claim whose owner is proven departed: absent, or a changed start identity. */
   readonly recoverDeparted?: boolean;
+  /** Supervisor-held token from a failed attempt whose child cleanup was confirmed. */
   readonly recoverOwnHandle?: object;
 }
 export interface CanopyStartupClaimRecovery {
+  /** The departed lineage marked a bind at a path it had verified empty. */
   readonly endpointBound: boolean;
 }
 export type CanopyStartupClaimResult =
   | {
       readonly kind: 'acquired';
       readonly handle: object;
+      /** Present only when this acquisition replaced a departed owner's claim. */
       readonly recovered?: CanopyStartupClaimRecovery;
     }
   | { readonly kind: 'held' }
   | {
       readonly kind: 'ambiguous';
+      /** Why the guarded claim I/O could not be proven; absent otherwise. */
       readonly cause?: CanopyStartupClaimAmbiguity;
+      /** Raw errno name of the I/O failure, when it had one. */
       readonly errno?: string;
+      /** With `stale_guard` only: what held the guard when the wait ran out. */
       readonly guardHolder?: CanopyStartupGuardHolder;
     };
+/**
+ * `live`: a running holder; `unknown`: its holder could not be inspected;
+ * `legacy`: a directory guard that records no holder; `unreadable`: a guard
+ * file whose holder cannot be read.
+ */
 export type CanopyStartupGuardHolder =
   | 'live'
   | 'unknown'
   | 'legacy'
-  | 'unreadable'
-  | 'unchecked';
+  | 'unreadable';
 export type CanopyStartupClaimAmbiguity =
   | 'stale_guard'
   | 'guard_io'
@@ -84,6 +108,7 @@ export interface CanopyStartupClaimIdentity {
   readonly claimId: string;
 }
 export interface CanopyStartupClaimReleaseOptions {
+  /** Launchers cannot clean up an endpoint marked by a departed lineage. */
   readonly preserveEndpointBind?: boolean;
 }
 export interface CanopyStartupClaimPort {
@@ -101,6 +126,7 @@ export interface CanopyStartupClaimPort {
   ): Promise<CanopyStartupClaimReleaseResult>;
   identity(handle: object): Promise<CanopyStartupClaimIdentity | null>;
   verify(claim: CanopyStartupClaimIdentity): Promise<boolean>;
+  /** The current owner records that it is about to bind at a path it verified empty. */
   markEndpointBind(handle: object): Promise<boolean>;
 }
 
@@ -120,6 +146,11 @@ const recordSchema = handleSchema.extend({
 });
 type ClaimHandle = z.infer<typeof handleSchema>;
 type ClaimRecord = z.infer<typeof recordSchema>;
+/**
+ * The guard file names its holder. Later versions keep `pid`, `startIdentity`
+ * and `nonce`; extra fields are allowed. The nonce names reclaim markers, so it
+ * must stay a UUID.
+ */
 const guardRecordSchema = ownerSchema.extend({
   version: z.number().int().min(2),
   nonce: z.uuid(),
@@ -135,6 +166,7 @@ type HolderState = 'live' | 'unknown' | DepartureProof;
 type GuardAcquisition =
   | {
       readonly kind: 'held';
+      /** Absent for the directory guard of a filesystem without hard links. */
       readonly nonce?: string;
       readonly reclaimed: boolean;
     }
@@ -146,7 +178,7 @@ type GuardAcquisition =
       readonly guardHolder?: CanopyStartupGuardHolder;
     };
 type GuardObservation =
-  | { readonly kind: 'absent' | 'changed' | 'other' }
+  | { readonly kind: 'absent' | 'other' }
   | { readonly kind: 'owned'; readonly record: GuardRecord }
   | {
       readonly kind: 'unreadable';
@@ -156,34 +188,64 @@ type GuardObservation =
   | {
       readonly kind: 'legacy';
       readonly key: string;
+      /** The later of its birth and modification times. */
       readonly changedAtMs: number;
     };
+/** Total budget for contention before `stale_guard`, as before CAN-8679. */
 const GUARD_WAIT_MS = 2_000;
 const GUARD_RETRY_MS = 5;
+/** A dead holder costs one `kill(pid, 0)`; real contention lasts a few ms. */
 const GUARD_OBSERVE_MS = 25;
 const HOLDER_REINSPECT_MS = 500;
 const INSPECTION_CACHE_LIMIT = 64;
+/** Slack for a wall clock stepped after boot (CAN-8679 plan §4). */
 const BOOT_CLOCK_SLACK_MS = 5 * 60_000;
+/**
+ * D1 (c), matching CAN-5736's INCOMPLETE_OWNER_GRACE_MS: a directory guard's
+ * holder keeps it for milliseconds. Accepted residual: a holder suspended by
+ * system sleep inside that window, with mixed versions sharing the data root.
+ */
 const LEGACY_GUARD_GRACE_MS = 30_000;
+/**
+ * fsync the guard before linking it (~4 ms per guarded call on APFS). Without
+ * it a power loss can publish an empty guard, which blocks starts until a boot
+ * more than 5 minutes after it was written.
+ */
 const FLUSH_GUARD = true;
 const GUARD_RELEASE_ATTEMPTS = 5;
 const GUARD_RELEASE_RETRY_MS = 10;
+/**
+ * Bounds marker scans that keep losing to concurrent reclaimers. Generations
+ * proven dead don't count: the caller's wait deadline bounds those.
+ */
 const RECLAIM_MARKER_ATTEMPTS = 64;
+/** `link` errnos that mean "no hard links here" once nothing is at the target. */
 const LINK_UNSUPPORTED = new Set(['ENOTSUP', 'ENOSYS', 'EPERM', 'EXDEV']);
 const GUARD_NAME = 'startup-claim.guard';
 const GUARD_TEMPORARY = /^\.startup-claim\.guard-([0-9a-f-]{36})\.tmp$/;
 const RECLAIM_MARKER = /^startup-claim\.guard\.reclaim-(.+)-\d+$/;
+/** Old builds name their record temporaries the same way. */
 const RECORD_TEMPORARY = /^\.startup-claim-[0-9a-f-]{36}\.tmp$/;
+/**
+ * True where opens can't refuse a link: Windows has no `O_NOFOLLOW` (no
+ * FILE_FLAG_OPEN_REPARSE_POINT), so an open can follow a link that replaced
+ * the file after `lstat`. Read at call time: importers' jest mocks of
+ * `node:fs/promises` may omit `constants` (as in CAN-4100).
+ */
 function openFollowsLinks(): boolean {
   return constants.O_NOFOLLOW === undefined;
 }
+/**
+ * Never follows a link, and never blocks on a planted FIFO. Windows has
+ * neither flag: `readRegularFile` rejects links before opening instead.
+ */
 function noFollowReadFlags(): number {
   return openFollowsLinks()
     ? constants.O_RDONLY
     : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 }
 type RegularFileRead =
-  | { readonly kind: 'other' | 'changed' }
+  | { readonly kind: 'other' }
   | { readonly kind: 'directory'; readonly stats: BigIntStats }
   | {
       readonly kind: 'file';
@@ -211,6 +273,19 @@ function errnoOf(error: unknown): string | undefined {
     return undefined;
   return typeof error.code === 'string' ? error.code : undefined;
 }
+/**
+ * Reads `path` only if it is a regular file, through one handle that must be
+ * the file `lstat` saw: a link is never read, and never opened where the
+ * platform can refuse it. Throws when `path` is absent.
+ *
+ * Accepted Windows residual (CAN-8679): a link swapped in between `lstat` and
+ * `open` is followed (possibly to an SMB share) before the identity check
+ * refuses it. Only the guard, markers, record and daemon descriptor, which
+ * must be read, come here on Windows. Planting a link takes write access to the caller-verified,
+ * user-owned runtime directory (another account has it only where CAN-7915
+ * admitted a foreign trustee, with a warning) plus symlink rights (admin or
+ * Developer Mode). Revisit if Node gains FILE_FLAG_OPEN_REPARSE_POINT opens.
+ */
 async function readRegularFile(path: string): Promise<RegularFileRead> {
   const seen = await lstat(path, { bigint: true });
   if (seen.isDirectory()) return { kind: 'directory', stats: seen };
@@ -219,14 +294,14 @@ async function readRegularFile(path: string): Promise<RegularFileRead> {
   try {
     handle = await open(path, noFollowReadFlags());
   } catch (error) {
+    // A link replaced the file after `lstat`.
     if (hasCode(error, 'ELOOP')) return { kind: 'other' };
     throw error;
   }
   try {
     const stats = await handle.stat({ bigint: true });
-    if (stats.dev !== seen.dev || stats.ino !== seen.ino)
-      return { kind: 'changed' };
-    if (!stats.isFile()) return { kind: 'other' };
+    if (!stats.isFile() || stats.dev !== seen.dev || stats.ino !== seen.ino)
+      return { kind: 'other' };
     return { kind: 'file', stats, text: await handle.readFile('utf8') };
   } finally {
     await handle.close();
@@ -242,7 +317,7 @@ const ambiguous = (
   ...(errno && { errno }),
   ...(guardHolder && { guardHolder }),
 });
-function isDeparture(state: HolderState | 'cut_off'): state is DepartureProof {
+function isDeparture(state: HolderState): state is DepartureProof {
   return state === 'absent' || state === 'start_identity_changed';
 }
 function sameOwner(
@@ -252,6 +327,22 @@ function sameOwner(
   return left.pid === right.pid && left.startIdentity === right.startIdentity;
 }
 
+/**
+ * Caller supplies canonical dataRoot and an existing private dataRoot/runtime
+ * directory, verified through host permissions (including ACLs). All cooperating
+ * processes must use this helper; the directory must remain private/stable.
+ * Handles are bearer capabilities: trusted supervisor only, never argv.
+ * An exclusively linked guard file that names its holder serializes record
+ * access. A guard whose holder is proven gone (q-57: absent pid or changed start
+ * identity) is reclaimed; a live or uninspectable holder keeps it. A directory
+ * guard records no holder: it is reclaimed once 30 s old if neither the claim
+ * record nor the daemon descriptor names a running owner (CAN-8679 D1 (c)).
+ * Crashed claims still need offline repair unless the caller opts into
+ * departed-owner recovery.
+ * Release after handoff requires the supervisor to confirm child exit first.
+ * This helper never touches an endpoint; it inspects processes only through
+ * the injected `inspectProcess`.
+ */
 export function createCanopyStartupClaimPort(
   options: CanopyStartupClaimOptions,
 ): CanopyStartupClaimPort {
@@ -265,16 +356,25 @@ export function createCanopyStartupClaimPort(
   const runtimeDirectory = join(dataRoot, 'runtime');
   const guardPath = join(runtimeDirectory, GUARD_NAME);
   const recordPath = join(runtimeDirectory, 'startup-claim.json');
+  /** The published daemon descriptor (core-runtime's publication). */
   const descriptorPath = join(runtimeDirectory, 'core.json');
   const portCreatedAtMs = Date.now();
+  /** Each port sweeps once, so garbage outlives at most the processes started before it. */
   let swept = false;
+  /** Nonces never return, so a departed holder stays departed. */
   const departed = new Map<string, DepartureProof>();
   const inspected = new Map<
     string,
     { readonly state: 'live' | 'unknown'; readonly at: number }
   >();
+  /**
+   * Per reclaim key, the lowest marker generation not yet proven dead. A
+   * proven-dead marker leaves only in a sweep, once its key's guard is gone
+   * for good, so a walk slower than one wait resumes on the next.
+   */
   const reclaimFrom = new Map<string, number>();
 
+  /** Hard-links a complete file into place; never exposes a partial write. */
   async function publish(
     temporary: string,
     target: string,
@@ -284,6 +384,8 @@ export function createCanopyStartupClaimPort(
       return 'published';
     } catch (error) {
       if (hasCode(error, 'EEXIST')) return 'exists';
+      // An errno alone can't tell contention from a filesystem without hard
+      // links (exFAT and FAT report ENOTSUP either way): check the target.
       try {
         await lstat(target);
         return 'exists';
@@ -296,6 +398,11 @@ export function createCanopyStartupClaimPort(
       throw error;
     }
   }
+  /**
+   * Without hard links (q-34's directory guard), a reclaim marker is copied
+   * exclusively instead. A reclaimer killed mid-copy leaves a torn marker,
+   * which blocks its key until a reboot.
+   */
   async function copyMarker(
     temporary: string,
     marker: string,
@@ -308,10 +415,12 @@ export function createCanopyStartupClaimPort(
       throw error;
     }
   }
+  /** `holder.nonce` keys the caches, so it must never name another process. */
   async function holderState(
     holder: CanopyStartupClaimOwner & { readonly nonce: string },
     signal?: AbortSignal,
-  ): Promise<HolderState | 'cut_off'> {
+  ): Promise<HolderState> {
+    // This process is alive; inspecting it could spawn a process (ps).
     if (sameOwner(holder, owner)) return 'live';
     const known = departed.get(holder.nonce);
     if (known) return known;
@@ -328,9 +437,12 @@ export function createCanopyStartupClaimPort(
             : 'start_identity_changed';
       else state = observed.kind === 'dead' ? 'absent' : 'unknown';
     } catch {
-      if (signal?.aborted) return 'cut_off';
+      // An aborted inspection says nothing about the holder: don't cache it.
+      if (signal?.aborted) return 'unknown';
       state = 'unknown';
     }
+    // Long-lived hosts see a new nonce per contended call; a cleared cache only
+    // costs a repeat inspection, which reaches the same answer.
     if (inspected.size >= INSPECTION_CACHE_LIMIT) inspected.clear();
     if (departed.size >= INSPECTION_CACHE_LIMIT) departed.clear();
     if (state === 'live' || state === 'unknown')
@@ -341,9 +453,14 @@ export function createCanopyStartupClaimPort(
     }
     return state;
   }
+  /** Only a write that predates this boot by more than the clock slack is abandoned. */
   function predatesBoot(mtimeMs: number): boolean {
     return mtimeMs < bootTimeMs() - BOOT_CLOCK_SLACK_MS;
   }
+  /**
+   * Guards, markers and guard temporaries share one format and one reading
+   * rule; `record` is null when the file is torn.
+   */
   async function readGuardFile(path: string): Promise<
     | Exclude<RegularFileRead, { readonly kind: 'file' }>
     | {
@@ -367,6 +484,8 @@ export function createCanopyStartupClaimPort(
   }
   const tornKey = (stats: BigIntStats): string =>
     `torn_${stats.ino}_${stats.mtimeNs}`;
+  // Birth time stays put if the directory's entries change; it is 0 where the
+  // filesystem doesn't record one.
   const legacyKey = (stats: BigIntStats): string =>
     `legacy_${stats.ino}_${stats.birthtimeNs > 0n ? stats.birthtimeNs : stats.mtimeNs}`;
   async function observeGuard(): Promise<GuardObservation> {
@@ -381,7 +500,6 @@ export function createCanopyStartupClaimPort(
             Number(read.stats.mtimeMs),
           ),
         };
-      if (read.kind === 'changed') return { kind: 'changed' };
       if (read.kind !== 'file') return { kind: 'other' };
       if (read.record) return { kind: 'owned', record: read.record };
       return {
@@ -401,6 +519,7 @@ export function createCanopyStartupClaimPort(
     const stats = await lstat(guardPath, { bigint: true });
     return stats.isDirectory() ? legacyKey(stats) : null;
   }
+  /** The owners the claim record and the daemon descriptor name, when present. */
   async function recordedOwners(): Promise<CanopyStartupClaimOwner[]> {
     const owners: CanopyStartupClaimOwner[] = [];
     const record = await read();
@@ -417,6 +536,10 @@ export function createCanopyStartupClaimPort(
     owners.push(ownerSchema.parse(JSON.parse(descriptor.text)));
     return owners;
   }
+  /**
+   * D1 (c): no claim or daemon owner a legacy holder could be serving is
+   * running. Unreadable or unparseable evidence keeps the guard.
+   */
   async function recordedOwnersGone(signal?: AbortSignal): Promise<boolean> {
     let owners: CanopyStartupClaimOwner[];
     try {
@@ -436,6 +559,7 @@ export function createCanopyStartupClaimPort(
     }
     return true;
   }
+  /** Whether the marker's owner is proven gone; `null` when the marker vanished. */
   async function markerOwnerGone(
     marker: string,
     signal?: AbortSignal,
@@ -449,6 +573,17 @@ export function createCanopyStartupClaimPort(
       return hasCode(error, 'ENOENT') ? null : false;
     }
   }
+  /**
+   * Removes a stranded guard identified by `key` (CAN-8679, ported from
+   * CAN-5736's `tryReclaimStaleLock` in core-platform's owner-lock-file.ts).
+   * Reclaimers serialize on `<guard>.reclaim-<key>-<k>` markers: publishing
+   * marker k requires every lower marker's owner to be proven gone, so at most
+   * one live reclaimer compares and unlinks. Unlike that lock, the marker is
+   * linked complete (no ownerless window) and keys never repeat, so a late
+   * compare can never remove a newer guard. `temporary` is this caller's own
+   * guard record and doubles as the marker's owner record. `remove` deletes
+   * the guard: `unlink` for a file, `rmdir` for a directory.
+   */
   async function reclaim(
     key: string,
     stillStranded: () => Promise<boolean>,
@@ -458,6 +593,8 @@ export function createCanopyStartupClaimPort(
   ): Promise<boolean> {
     let index = reclaimFrom.get(key) ?? 0;
     let contended = 0;
+    // Dead reclaimers' markers never count against the attempt budget, or a
+    // full budget of them would refuse every later start.
     while (contended < RECLAIM_MARKER_ATTEMPTS) {
       const marker = `${guardPath}.reclaim-${key}-${index}`;
       let published: Awaited<ReturnType<typeof publish>>;
@@ -473,9 +610,13 @@ export function createCanopyStartupClaimPort(
         if (gone === false) break;
         if (gone === true) index += 1;
         else contended += 1;
+        // Only the walk past markers stops at the deadline; a holder proven
+        // gone as it fires still gets its first publish.
         if (signal?.aborted) break;
         continue;
       }
+      // From here to the unlink, ignore the caller's signal: an abandoned
+      // marker of a live owner would block every later reclaim of this key.
       try {
         if (!(await stillStranded())) {
           reclaimFrom.delete(key);
@@ -487,6 +628,8 @@ export function createCanopyStartupClaimPort(
       } catch {
         return false;
       } finally {
+        // No compare needed: another creator of this name exists only after a
+        // sweep, once the key's guard is gone for good.
         await unlink(marker).catch(ignore);
       }
     }
@@ -499,21 +642,24 @@ export function createCanopyStartupClaimPort(
   function reportRecovery(recovery: CanopyStartupGuardRecovery): void {
     try {
       onGuardRecovered?.(recovery);
-    } catch {}
+    } catch {
+      // Telemetry never changes the claim outcome.
+    }
   }
+  /** Reclaims the observed guard when its holder is proven gone. */
   async function recoverObserved(
     seen: GuardObservation,
     temporary: string,
     signal?: AbortSignal,
   ): Promise<{
     readonly reclaimed: boolean;
-    readonly holder: CanopyStartupGuardHolder;
+    readonly holder?: CanopyStartupGuardHolder;
   }> {
     switch (seen.kind) {
       case 'absent':
-      case 'changed':
-        return { reclaimed: false, holder: 'unchecked' };
+        return { reclaimed: false };
       case 'legacy': {
+        // Ages reset when relocation copies runtime/, which only delays this.
         if (
           wallClockMs() - seen.changedAtMs < LEGACY_GUARD_GRACE_MS ||
           !(await recordedOwnersGone(signal))
@@ -532,6 +678,8 @@ export function createCanopyStartupClaimPort(
       case 'other':
         return { reclaimed: false, holder: 'unknown' };
       case 'unreadable': {
+        // Guards are flushed before they are linked, so only a machine crash
+        // tears one, and a reboot follows.
         if (!predatesBoot(seen.mtimeMs))
           return { reclaimed: false, holder: 'unreadable' };
         const reclaimed = await reclaim(
@@ -548,8 +696,6 @@ export function createCanopyStartupClaimPort(
       case 'owned': {
         const { nonce } = seen.record;
         const state = await holderState(seen.record, signal);
-        if (state === 'cut_off')
-          return { reclaimed: false, holder: 'unchecked' };
         if (state === 'live' || state === 'unknown')
           return { reclaimed: false, holder: state };
         const reclaimed = await reclaim(
@@ -561,10 +707,19 @@ export function createCanopyStartupClaimPort(
         );
         if (reclaimed)
           reportRecovery({ format: 'owner_recorded', proof: state });
+        // Not reclaimed: a live or uninspectable marker owner is mid-reclaim.
         return { reclaimed, holder: 'unknown' };
       }
     }
   }
+  /**
+   * Removes what killed processes left, while holding the guard keyed `held`
+   * (empty for a directory guard):
+   * markers of other keys can never be used again (their guard is gone for
+   * good), and only guard holders write record temporaries. Returns the other
+   * guard temporaries that predate this port (none on Windows); their owners
+   * must be inspected.
+   */
   async function sweep(held: string): Promise<string[]> {
     let names: string[];
     try {
@@ -583,6 +738,9 @@ export function createCanopyStartupClaimPort(
         (temporaryNonce !== undefined && departed.has(temporaryNonce))
       )
         await unlink(path).catch(ignore);
+      // Windows never opens another process's temporary (see
+      // `openFollowsLinks`): a temporary never blocks a start, and a
+      // departed holder's is removed by name above.
       else if (
         temporaryNonce !== undefined &&
         temporaryNonce !== held &&
@@ -590,14 +748,22 @@ export function createCanopyStartupClaimPort(
       )
         suspects.push(path);
     }
+    // A live contender's temporary is younger than this port; skipping it
+    // avoids spawning a process inspection on the startup path.
     const stale: string[] = [];
     for (const path of suspects) {
       try {
         if ((await lstat(path)).mtimeMs < portCreatedAtMs) stale.push(path);
-      } catch {}
+      } catch {
+        // Vanished: its owner removed it.
+      }
     }
     return stale;
   }
+  /**
+   * Outside the guard: removes guard temporaries whose owners are proven gone.
+   * A live contender's temporary is never removed, so its next `link` works.
+   */
   async function sweepTemporaries(
     paths: readonly string[],
     caller?: AbortSignal,
@@ -611,12 +777,15 @@ export function createCanopyStartupClaimPort(
         const read = await readGuardFile(path);
         if (read.kind !== 'file') continue;
         const { record } = read;
+        // Torn: its writer was killed mid-write, and only a reboot proves it.
         const gone = record
           ? record.nonce === nonce &&
             isDeparture(await holderState(record, signal))
           : predatesBoot(Number(read.stats.mtimeMs));
         if (gone) await unlink(path);
-      } catch {}
+      } catch {
+        // Vanished or unreadable now: leave it for a later sweep.
+      }
     }
   }
   async function publishDirectoryGuard(): Promise<'published' | 'exists'> {
@@ -633,13 +802,15 @@ export function createCanopyStartupClaimPort(
     temporary: string,
     signal?: AbortSignal,
   ): Promise<GuardAcquisition> {
+    // Allow filesystem/scheduler contention within the supervisor's cleanup budget.
     const deadline = performance.now() + GUARD_WAIT_MS;
     let nextObservation = performance.now() + GUARD_OBSERVE_MS;
     let directoryGuard = false;
     let unsupported = false;
     let reclaimed = false;
-    let holder: CanopyStartupGuardHolder = 'unchecked';
-    let checkedNonce: string | undefined;
+    let holder: CanopyStartupGuardHolder = 'unknown';
+    // Host inspection can take seconds (ps, Windows process table): keep it
+    // inside the wait budget.
     let inspection: AbortSignal | undefined;
     const inspectionSignal = (): AbortSignal => {
       if (inspection) return inspection;
@@ -660,6 +831,10 @@ export function createCanopyStartupClaimPort(
         return { kind: 'failed', cause: 'guard_io', errno: errnoOf(error) };
       }
       if (outcome === 'unsupported') {
+        // A guard removed between `link` and `lstat` (a Windows delete-pending
+        // name) looks the same once; only a repeat means no hard links.
+        // q-34: then rather the anonymous directory guard (legacy class, D1)
+        // than no startup at all.
         if (unsupported) directoryGuard = true;
         unsupported = true;
         continue;
@@ -671,15 +846,8 @@ export function createCanopyStartupClaimPort(
       if (performance.now() >= nextObservation) {
         const seen = await observeGuard();
         const step = await recoverObserved(seen, temporary, inspectionSignal());
-        const nonce = seen.kind === 'owned' ? seen.record.nonce : undefined;
-        if (
-          step.holder !== 'unchecked' ||
-          nonce === undefined ||
-          nonce !== checkedNonce
-        ) {
-          holder = step.holder;
-          checkedNonce = nonce;
-        }
+        if (step.holder) holder = step.holder;
+        // One publish attempt follows every reclaim, even past the deadline.
         if (step.reclaimed) {
           reclaimed = true;
           continue;
@@ -709,6 +877,7 @@ export function createCanopyStartupClaimPort(
       createdAt: new Date().toISOString(),
     };
     try {
+      // Flushed before it is linked, so a published guard is never torn.
       await writeFile(temporary, JSON.stringify(record), {
         flag: 'wx',
         mode: 0o600,
@@ -724,6 +893,7 @@ export function createCanopyStartupClaimPort(
       await unlink(temporary).catch(ignore);
     }
   }
+  /** Removes only this acquisition's guard; anything else fails closed. */
   async function releaseGuard(
     held: Extract<GuardAcquisition, { kind: 'held' }>,
   ): Promise<{ readonly errno?: string } | null> {
@@ -741,6 +911,8 @@ export function createCanopyStartupClaimPort(
         await unlink(guardPath);
         return null;
       } catch (error) {
+        // A leaked own guard blocks this process until it exits: retry
+        // transient read errors and Windows sharing violations briefly.
         if (hasCode(error, 'ENOENT') || attempt >= GUARD_RELEASE_ATTEMPTS)
           return { errno: errnoOf(error) };
         await delay(GUARD_RELEASE_RETRY_MS);
@@ -759,12 +931,14 @@ export function createCanopyStartupClaimPort(
     let stale: readonly string[] = [];
     if (held.reclaimed || !swept) {
       swept = true;
+      // A directory guard holds no key, so every marker's guard is gone.
       stale = await sweep(held.nonce ?? '');
     }
     let result: T;
     try {
       result = await operation();
     } catch (error) {
+      // Uncertain I/O fails closed.
       result = fallback('record_io', errnoOf(error));
     }
     const failure = await releaseGuard(held);
@@ -780,6 +954,7 @@ export function createCanopyStartupClaimPort(
       if (hasCode(error, 'ENOENT')) return null;
       throw error;
     }
+    // Every build writes the record by rename or link: anything else is foreign.
     if (file.kind !== 'file')
       throw new Error('Startup claim is not a regular file.');
     const record = recordSchema.parse(JSON.parse(file.text));
@@ -823,6 +998,7 @@ export function createCanopyStartupClaimPort(
     });
     return temporary;
   }
+  // Recovery evidence must survive a crash mid-write: replace by rename, never truncate.
   async function replaceRecord(record: ClaimRecord): Promise<void> {
     const temporary = await writeRecordTemporary(record);
     try {
@@ -832,12 +1008,14 @@ export function createCanopyStartupClaimPort(
       throw error;
     }
   }
+  /** A kill mid-write leaves no torn record (CAN-8679): link a complete file. */
   async function createRecord(record: ClaimRecord): Promise<void> {
     const temporary = await writeRecordTemporary(record);
     try {
       const published = await publish(temporary, recordPath);
       if (published === 'exists')
         throw new Error('A startup claim appeared under the guard.');
+      // The guard already excludes every other writer, and the record was absent.
       if (published === 'unsupported') await rename(temporary, recordPath);
     } finally {
       await unlink(temporary).catch(ignore);
@@ -877,6 +1055,7 @@ export function createCanopyStartupClaimPort(
         async () => {
           if (signal?.aborted) return { kind: 'ambiguous' };
           const current = await read();
+          // A concurrent release/adoption requires the launcher to re-probe.
           if (
             !current ||
             !matches(current, snapshot.record) ||
@@ -896,6 +1075,7 @@ export function createCanopyStartupClaimPort(
             (state === 'departed' && !acquireOptions.recoverDeparted)
           )
             return { kind: 'ambiguous' };
+          // Token rotation also fences late adoption from a confirmed failed launch.
           const handle = freshHandle();
           const endpointBound = current.endpointBound === true;
           await replaceRecord({
@@ -921,6 +1101,7 @@ export function createCanopyStartupClaimPort(
         const parsed = handleSchema.parse(handle);
         if (signal?.aborted) return { kind: 'ambiguous' };
         const record = await read();
+        // Token proof allows crash-after-spawn adoption without launcher liveness.
         if (
           !record ||
           !matches(record, parsed) ||
@@ -929,6 +1110,7 @@ export function createCanopyStartupClaimPort(
           signal?.aborted
         )
           return { kind: 'ambiguous' };
+        // Launchers never bind, so a marker before handoff is the departed lineage's.
         const departedBind =
           record.endpointBound === true &&
           sameOwner(record.owner, record.launcher) &&
@@ -960,6 +1142,7 @@ export function createCanopyStartupClaimPort(
         const record = await read();
         if (!record || !matches(record, parsed.data)) return 'not_owner';
         if (signal?.aborted) return 'ambiguous';
+        // After adoption, only the child can discard its endpoint recovery proof.
         if (
           record.endpointBound &&
           (preserveEndpointBind || !sameOwner(record.owner, owner))
@@ -991,6 +1174,7 @@ export function createCanopyStartupClaimPort(
     );
     if (!snapshot) return null;
     try {
+      // Host inspection can spawn a process; never hold the filesystem guard here.
       if (!(await live(snapshot))) return null;
       return await guarded<ClaimRecord | null>(
         () => null,

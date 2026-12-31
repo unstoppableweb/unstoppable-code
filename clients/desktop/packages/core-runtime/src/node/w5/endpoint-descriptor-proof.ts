@@ -11,12 +11,20 @@ import type {
 import { isErrnoException } from './maintenance-guards';
 import { W5MaintenanceRefusedError } from './maintenance-types';
 
+/** Shared by W5 maintenance and the exclusive offline maintenance window. */
 export interface W5EndpointDescriptorProof {
+  /** Refuses `endpoint-unavailable` unless a refused socket is proven stale. */
   requireStaleSocket(
     address: PlatformUnixSocketAddress,
     identity: PlatformEndpointPathIdentity,
   ): Promise<void>;
+  /** `runtime/core.json`, or undefined when absent; never repairs or removes it. */
   readDescriptor(): Promise<Buffer | undefined>;
+  /**
+   * Refuses `endpoint-unavailable` for a descriptor that is not this root's
+   * core endpoint, `identity-unprovable` while its owner is unverifiable, and
+   * `liveOwner` (default `identity-unprovable`) while it is live.
+   */
   verifyDescriptor(descriptorBytes: Buffer | undefined): Promise<void>;
 }
 
@@ -26,11 +34,14 @@ function refuse(
   throw new W5MaintenanceRefusedError(reason);
 }
 
+/** Decisions only: callers hold the startup claim and own any unlink. */
 export function createW5EndpointDescriptorProof(options: {
   readonly runtime: string;
+  /** The `core` endpoint address the descriptor must name. */
   readonly address: PlatformUnixSocketAddress | PlatformNamedPipeAddress;
   readonly platform: Pick<PlatformServices, 'supervision' | 'secureFiles'>;
   readonly recoveredEndpointBind?: boolean;
+  /** The exclusive window reports a live daemon as `host-active`. */
   readonly liveOwner?: 'identity-unprovable' | 'host-active';
   readonly signal?: AbortSignal;
 }): W5EndpointDescriptorProof {

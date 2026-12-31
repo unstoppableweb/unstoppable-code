@@ -1,10 +1,15 @@
 import { readCoworkFolderMissing } from '@canopy/protocol/canopy-core';
-import { isOneTimeChatPrompt } from '@canopy/desktop-shared/types';
-import { localSendOwner } from './chat/local-send-owner';
-import {
-  resolveSendIdentity,
-  useWorkspaceContextStore,
-} from './workspaceContextStore';
+import { useWorkspaceContextStore } from './workspaceContextStore';
+// Renderer-side mirror of the persisted automations (triggered activities)
+// list. The main-process automations service is the source of truth: this
+// store hydrates from `window.api.automations.list()` and stays in sync via
+// the `automations:changed` broadcast, never deriving the visible set
+// locally.
+//
+// Mutation actions proxy directly to `window.api.automations.*` so the
+// renderer doesn't need to maintain optimistic state — the broadcast picks
+// up the new snapshot on success. Mutation failures are surfaced through
+// `mutationError` so consumer UIs can render them inline.
 
 import { create } from 'zustand';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
@@ -29,29 +34,70 @@ export interface AutomationsStore {
   recentRuns: ScheduledActivityRun[];
   loading: boolean;
   hydrated: boolean;
+  /** Ordering of the last complete snapshot applied to activities. */
   appliedSnapshotRevision: number;
+  /** Snapshot/hydration error message (network/IPC). */
   error: string | null;
+  /**
+   * Most recent mutation error, cleared every time a new mutation succeeds.
+   * Consumers render this inline near the action that triggered it.
+   */
   mutationError: string | null;
+  /**
+   * Lazily mount the `automations:changed` subscription. Returns an
+   * unsubscribe handle so `useEffect` cleanup can detach the underlying IPC
+   * listener on unmount. Safe to call from multiple components — each call
+   * mounts its own listener so unmounts stay symmetric.
+   */
   subscribeBridge: () => () => void;
+  /**
+   * Snapshot the persisted list. Reveal navigation may join the latest load
+   * for the current context instead of requesting another snapshot. Ordinary
+   * refreshes still fetch anew so later broadcasts are never discarded.
+   */
   hydrate: (options?: { joinInFlight?: boolean }) => Promise<void>;
+  /** Forward a create request to the main process. */
   createActivity: (
     request: AutomationCreateRequest,
   ) => Promise<AutomationMutationResponse>;
+  /** Forward an update request to the main process. */
   updateActivity: (
     request: AutomationUpdateRequest,
   ) => Promise<AutomationMutationResponse>;
+  /**
+   * Move a workflow schedule to the cloud or back (CAN-6917). The answer
+   * may ask for a cloud place or models; the caller shows that, not the
+   * page-level `mutationError`.
+   */
   moveSchedule: (
     request: AutomationScheduleMoveRequest,
   ) => Promise<AutomationScheduleMoveResponse>;
+  /**
+   * Forward a delete request to the main process. `keepPipeline` keeps a
+   * workflow page whose last schedule this is; `workflow` deletes the whole
+   * workflow page this record schedules (CAN-5782).
+   */
   deleteActivity: (
     id: string,
     options?: Omit<AutomationDeleteRequest, 'id'>,
   ) => Promise<AutomationMutationResponse>;
+  /** Forward a run-now request to the main process. */
   runNow: (id: string) => Promise<AutomationMutationResponse>;
+  /** Cancel a run that has not dispatched its action yet. */
   cancelRun: (runId: string) => Promise<AutomationMutationResponse>;
+  /**
+   * Approve the previewed version of a changed shared pipeline. Errors are
+   * returned to the caller (the review modal shows them inline) rather than
+   * surfaced through the page-level `mutationError`.
+   */
   approveSharedPipelineReview: (
     request: ApproveAutomationSharedPipelineReviewRequest,
   ) => Promise<ApproveAutomationSharedPipelineReviewResponse>;
+  /**
+   * Clear any pending mutationError. Mutation calls also clear this on entry,
+   * but the action lets a closing form/modal drop the inline error without
+   * triggering another IPC roundtrip.
+   */
   clearMutationError: () => void;
 }
 
@@ -65,9 +111,15 @@ function resourceContextGeneration(): number | undefined {
     : undefined;
 }
 
+// Renderer-only completion signals, partitioned by context generation. A
+// caller in a new context must not await an old context's discarded snapshot.
 const pendingHydrations = new Map<number | undefined, Promise<void>>();
+// A newer load or bridge snapshot supersedes older responses, even within
+// the same context. Late refreshes must not erase a just-installed row or
+// roll back its live enabled state.
 let snapshotRevision = 0;
 
+/** Includes in-flight requests that may have captured an older list. */
 export function automationSnapshotRequestRevision(): number {
   return snapshotRevision;
 }
@@ -123,6 +175,8 @@ export const useAutomationsStore = create<AutomationsStore>((set, get) => ({
   hydrate: async (options): Promise<void> => {
     const api = getApi();
     if (!api?.list) {
+      // Renderer is mounted without the preload bridge (e.g. unit tests). Mark
+      // the store hydrated so consumers stop waiting on the spinner.
       set({ hydrated: true, loading: false, error: null });
       return;
     }
@@ -165,6 +219,9 @@ export const useAutomationsStore = create<AutomationsStore>((set, get) => ({
     pendingHydrations.set(generation, request);
     try {
       await request;
+      // A discarded response is not completion for a reveal. Follow the
+      // replacement load already in flight, without starting another request
+      // or waiting on snapshots from a different context.
       if (options?.joinInFlight) {
         let completed = request;
         let replacement = pendingHydrations.get(generation);
@@ -185,18 +242,6 @@ export const useAutomationsStore = create<AutomationsStore>((set, get) => ({
     }
   },
   createActivity: async (request): Promise<AutomationMutationResponse> => {
-    if (request.composerOwner === undefined && isOneTimeChatPrompt(request)) {
-      const owner = localSendOwner('');
-      if (owner !== undefined) {
-        const composerOwner = await resolveSendIdentity(owner);
-        if (
-          composerOwner === null ||
-          owner !== useWorkspaceContextStore.getState().accountEpoch
-        )
-          return { ok: false, error: 'Could not schedule message.' };
-        request = { ...request, composerOwner };
-      }
-    }
     return await runMutation(set, (api) => api.create(request));
   },
   updateActivity: async (request): Promise<AutomationMutationResponse> => {
@@ -219,6 +264,7 @@ export const useAutomationsStore = create<AutomationsStore>((set, get) => ({
     try {
       return await api.moveSchedule(request);
     } catch (error: unknown) {
+      // Main answers its refusals; a throw is the IPC failing.
       reportClientAppError(error);
       return {
         ok: false,

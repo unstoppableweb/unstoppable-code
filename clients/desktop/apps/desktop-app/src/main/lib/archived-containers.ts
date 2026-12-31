@@ -1,5 +1,6 @@
 import type { ArchiveChatCapture } from '../canopy-runtime/daemon-chat-scope-route';
 import { ChatStorageV2 } from './chat-storage-v2';
+// The desktop shim loads the chat storage host ports first (CAN-9199 S6b-2).
 import {
   waitForActiveArchiveCaptureWriters,
   withArchiveCaptureReservation,
@@ -9,42 +10,28 @@ import {
   restoreArchivedWorkspaceRootPayload,
   type ArchivedWorkspaceRepositoryRelocation,
 } from './archived-workspace-root-payload';
-import {
-  CHAT_MIGRATION_SCRATCH_PREFIX,
-  migrateLegacyChatScope,
-} from '../services/chat-state-v2-repository';
+import { migrateLegacyChatScope } from '../services/chat-state-v2-repository';
 import {
   ChatStateV2Backend,
   type ChatReadSelection,
 } from '../services/chat-state-v2-backend';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { CHAT_STORAGE_WRITER_NAMESPACES } from '@canopy/core-runtime/node/agent/hosting';
 import { archiveStorageRevision } from '@canopy/core-runtime/node/archive/storage-revision';
-import {
-  STORAGE_OWNERSHIP,
-  type StorageOwnershipRow,
-} from '@canopy/core-runtime/storage';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
   access,
-  chmod,
-  copyFile,
   lstat,
   mkdir,
   open,
   readFile,
   readdir,
-  readlink,
-  rename,
   rm,
   stat,
-  writeFile,
 } from 'node:fs/promises';
-import { createReadStream, type Dirent } from 'node:fs';
-import { pipeline } from 'node:stream/promises';
-import { basename, dirname, extname, join, relative, resolve } from 'node:path';
+import type { Dirent } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import {
   IPC_CHANNELS,
@@ -57,7 +44,6 @@ import {
   type TrackedPlansFile,
 } from '@canopy/desktop-shared/types';
 import { isArchivedContainerExpired } from '@canopy/desktop-shared/lib/archive-retention';
-import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import {
   isArchivedContainerManifest,
   listArchivedContainerManifestsIn,
@@ -78,9 +64,7 @@ import {
   readContainedFile,
   resolveContainedRealPath,
 } from './path-safety';
-import { errorKindForLog } from './error-properties';
 import { logMainProcessWarn } from './main-process-logging';
-import { truncateToUtf8Bytes } from './standalone-workspace-files';
 import {
   getArchivedContainerAttachmentsDir,
   getArchivedContainerChatArchivesPath,
@@ -99,14 +83,12 @@ import {
   getDataDir,
   isAppManagedChatWorkspace,
 } from './paths';
-import { isArchiveDeletionAside } from '@canopy/core-runtime/node/identifiers';
 import { trackedPlansFileUnder } from '@canopy/core-runtime/node/plans';
 import { renameWithRetry } from './atomic-file';
 import { isErrnoException } from './type-guards';
 import { validateId } from './validation';
 import { sendToAllWindows } from './window-send';
 import { isTrackedPlansFile } from './plan-persistence';
-import { WorktreeArchiveRefusedError } from './worktree-archive-refusal';
 import { rebaseArchivedManifestRepositoryPaths } from './archived-container-root-migration';
 import {
   assertArchivedGitStatePurgeable,
@@ -116,7 +98,6 @@ import {
   releaseArchivedGitState,
   repinArchivedGitState,
 } from './archived-container-git';
-import { statOrAbsent } from './archived-container-recovery';
 import {
   prepareArchiveStorageTarget,
   publishArchiveInDaemon,
@@ -125,12 +106,10 @@ import {
   requireArchivePurgeDaemon,
   setArchivedContainerLockedInDaemon,
 } from './daemon-archive-storage-route';
-import { runArchiveIoRequest } from '../archive/desktop-archive-io-runner';
-import {
-  isWorkspaceWorktreeCurrent,
-  readWorkspaceWorktreesDetailed,
-} from './workspace-persistence';
+import { runArchiveIoRequest } from '../archive/archive-io-runner';
+import { isWorkspaceWorktreeCurrent } from './workspace-persistence';
 import { readMcpServersBefore } from './inherited-plugin-defaults-normalization';
+import { readDestructiveRecoveryProtection } from './w5-destructive-recovery';
 import { readWorkEntriesFile } from './cowork-work-entries-file';
 import { isWorkEntryWorkspace } from './workspace-registry';
 import { requestDesktopSessionSnapshotInvalidation } from '../services/desktop-session-snapshot-invalidation';
@@ -158,6 +137,7 @@ export interface ArchivedContainerCaptureBase {
   chatArchives: ArchivedChatsFile;
   chatFilePresent: boolean;
   chatArchivesFilePresent: boolean;
+  /** For the manifest: see `ArchivedContainerManifestBase.projectMcpServers`. */
   projectMcpServers?: ArchivedProjectMcpServer[];
 }
 
@@ -193,6 +173,7 @@ export async function withArchivedContainerOperationLock<T>(
   );
 }
 
+/** Ownership expires even for async descendants that outlive the operation. */
 export function isArchivedWorkspaceOperationLockHeld(
   projectId: string,
 ): boolean {
@@ -233,6 +214,7 @@ export async function withArchivedWorkspaceOperationLock<T>(
   );
 }
 
+/** Read and validate a JSON file in place; missing or corrupt → null. */
 export async function assertArchivedContainerSourceGeneration(
   projectId: string,
   containerId: string,
@@ -382,6 +364,9 @@ async function writeSyncedFileAtomic(
       try {
         await publish();
       } catch (error) {
+        // Rename the one-use stage away before allowing a rollback. A late
+        // daemon rename then cannot succeed. If it already won the race,
+        // verify the exact image and finish the directory sync ourselves.
         const revoked = `${tempPath}.revoked`;
         try {
           await renameWithRetry(tempPath, revoked);
@@ -409,6 +394,7 @@ async function writeSyncedFileAtomic(
     if (!renamed) await rm(tempPath, { force: true }).catch(() => undefined);
   }
 }
+
 async function writeAppendIntentLocked(
   projectId: string,
   containerId: string,
@@ -458,6 +444,8 @@ async function writeManifestFileLocked(
     manifest.projectId,
     manifest.id,
   );
+  // A custom Bot's archives sit in its folder (CAN-7448): every manifest
+  // write (capture, lock, recovery, disk usage) runs the Bot storage guard.
   await guardBotStorage(manifest.projectId, [filePath]);
   const containerDir = dirname(filePath);
   const containersRoot = dirname(containerDir);
@@ -472,6 +460,8 @@ async function writeManifestFileLocked(
   const stageId = randomUUID();
   const tempPath = join(containerDir, `.container-${stageId}.tmp`);
   await mkdir(containerDir, { recursive: true });
+  // A Windows confined read holds the manifest without delete sharing.
+  // Keep the mutation lock and staged file through bounded sharing retries.
   const content = `${JSON.stringify(manifest, null, 2)}\n`;
   await writeSyncedFileAtomic(
     tempPath,
@@ -529,6 +519,22 @@ async function reconcileCommittedAppendLocked(options: {
   await clearAppendIntent(options.projectId, options.containerId);
 }
 
+/**
+ * Stages a capture directory and copies the required chat payloads.
+ *
+ * A committed manifest for the same container id means a previous delete
+ * attempt already archived it and failed later (its live files may already be
+ * gone) — that data is preserved and fresh copies merge over it, so retrying
+ * a failed delete can never destroy the only surviving transcripts. Without a
+ * committed manifest, managed payloads are recreated from scratch while staged
+ * executions and workspace-root files are preserved: cleanup may already have
+ * removed their live copies before a manifest commit failed.
+ *
+ * With `appendToCommittedCapture` (CAN-9637), a committed manifest for the
+ * same incarnation marks that live cleanup may have started: the retry only
+ * appends to the published chat capture and adds missing payload files, so
+ * it can finish without replacing anything the archive already holds.
+ */
 export async function beginArchivedContainerCapture(
   projectId: string,
   containerId: string,
@@ -539,7 +545,10 @@ export async function beginArchivedContainerCapture(
     captureChats?: ArchiveChatCapture;
     expectedCreatedAt?: string;
     appendToCommittedCapture?: boolean;
-    retryWorktreeFenceRelease?: true;
+    /**
+     * The worktree captured, when its container is not named by its ID: an
+     * archive a build before UUID IDs began sits under the row's old name.
+     */
     sourceWorktreeId?: string;
   },
 ): Promise<ArchivedContainerCaptureBase> {
@@ -558,6 +567,8 @@ export async function beginArchivedContainerCapture(
       options.expectedCreatedAt,
     );
   }
+  // Defer the scheduler-backed service until archive capture establishes its
+  // deletion fence; listing archived containers does not need this graph.
   const { getAppAdvisorWatcherService } =
     await import('../app-advisor/watchers');
   let costPrepared = false;
@@ -566,11 +577,18 @@ export async function beginArchivedContainerCapture(
       projectId,
       sourceWorktreeId,
     );
+    // Lazy to break the archived-container/chat-state initialization cycle:
+    // chat-state cleanup and archive capture call back into this module.
     const { getChatStateService } =
-      await import('../services/chat-state-access');
+      await import('../services/chat-state-service');
     await prepareEntryCostArchive(projectId, sourceWorktreeId);
     costPrepared = true;
+    // Before the chats are copied: a fill after this read pins them first,
+    // and those pins give them the same accounts under these defaults.
     const projectMcpServers = await readMcpServersBefore(projectId);
+    // captureStorageScope flushes under the same lease as the copy. A separate
+    // pre-flush would reject retries after source deletion, even when a durable
+    // capture already holds the complete transcript.
     return await withWorkspaceMutationLock(projectId, async () => {
       await waitForActiveArchiveCaptureWriters(directory, {
         cancelUnclaimed: true,
@@ -578,6 +596,10 @@ export async function beginArchivedContainerCapture(
       let committed: ArchivedContainerManifest | undefined;
       try {
         const rawCommitted = await readManifestFileRaw(projectId, containerId);
+        // If an earlier append left .append-intent.json behind (crash or
+        // sharing error on container.json), persist its reconciliation to
+        // container.json BEFORE replacing or clearing the intent so a refused
+        // or no-op retry can never lose the earlier append's metadata.
         const prior = await reconcileManifestWithPendingIntent(
           projectId,
           containerId,
@@ -599,6 +621,8 @@ export async function beginArchivedContainerCapture(
       if (!committed) {
         await resetIncompleteCapture(projectId, containerId, expectedCreatedAt);
       }
+      // Only this incarnation's unrestored archive is appended to; any other
+      // committed capture keeps failing closed on a conflict.
       const append =
         options?.appendToCommittedCapture === true &&
         committed !== undefined &&
@@ -640,7 +664,10 @@ export async function beginArchivedContainerCapture(
                 projectMcpServers,
                 beforeCounts,
               });
-            } catch {}
+            } catch {
+              // Keep .append-intent.json on disk so readers still reconcile
+              // counts and MCP defaults, and preserve the capture failure.
+            }
           }
           throw error;
         }
@@ -683,6 +710,10 @@ export async function beginArchivedContainerCapture(
           ))
       )
         throw new Error('The archived chats do not match the capture receipt.');
+      // Chats a retry adds over a committed capture saw these defaults; the
+      // chats already there saw the committed ones. A retry that added none
+      // keeps the committed record; otherwise only a record both saw stays,
+      // and no record reads as an older archive's (CAN-7661).
       const addedChats =
         committed !== undefined &&
         (capturedState.tabsFile.tabs.filter(
@@ -721,12 +752,15 @@ export async function beginArchivedContainerCapture(
         projectId,
         sourceWorktreeId,
       );
+      // BOTS-49: copying out of a custom Bot's folder needs an active Bot
+      // (or, BOTS-27, one a delete archived), and no source may reach
+      // through a link. A source outside the Bot
+      // folder (the tracked plans file) is unchanged.
       await guardBotArchiveCapturePaths(projectId, [
         summarySource,
         trackedPlansSource,
         attachmentsSource,
       ]);
-      const keepFiles = append && committed?.kind !== 'worktree';
       await runArchiveIoRequest({
         version: 1,
         type: 'copy-payload',
@@ -747,7 +781,7 @@ export async function beginArchivedContainerCapture(
                 containerId,
               ),
               missingSource: 'ignore',
-              keepExisting: keepFiles,
+              keepExisting: append,
             },
             {
               kind: 'file',
@@ -772,6 +806,8 @@ export async function beginArchivedContainerCapture(
           ],
         },
       });
+      // Cost is optional and the cost index's own (CAN-9905): core-daemon
+      // keeps the sealed copy in its root, and a failure leaves the archive whole.
       await captureEntryCostArchive(projectId, sourceWorktreeId, containerId);
 
       if (options?.captureWorkspaceRootFiles) {
@@ -829,20 +865,10 @@ export async function beginArchivedContainerCapture(
       };
     });
   } catch (error) {
-    const retry = options?.retryWorktreeFenceRelease;
-    await getAppAdvisorWatcherService()
-      .releaseLocalScopeFence(
-        projectId,
-        sourceWorktreeId,
-        retry ? { retryOnFailure: true } : undefined,
-      )
-      .catch((releaseError: unknown) => {
-        if (!retry)
-          logMainProcessWarn(
-            'Could not release the watcher fence or rescan after a failed initial capture.',
-            errorKindForLog(releaseError),
-          );
-      });
+    await getAppAdvisorWatcherService().releaseLocalScopeFence(
+      projectId,
+      sourceWorktreeId,
+    );
     throw error;
   } finally {
     if (costPrepared) await finishEntryCostArchive(projectId, sourceWorktreeId);
@@ -870,6 +896,11 @@ export async function countArchivedContainerExecutions(
   ).length;
 }
 
+/** Atomically publishes a staged capture. This is the archive commit point. */
+// The sidebar's presentation count (`countCommittedContainersCached`) treats
+// a container whose manifest it has seen as committed until a purge forgets
+// it: never remove this manifest without its directory except through a
+// purge.
 export async function commitArchivedContainer(
   manifest: ArchivedContainerManifest,
   operation?: ArchivePublicationOperation,
@@ -901,6 +932,10 @@ export async function commitArchivedContainer(
           { strict: true },
         );
         if (prior.hasIntent && prior.changed) {
+          // Preserve caller field updates (lock/unlock, diskUsage, restoreStaging)
+          // while merging the strictly reconciled counts and MCP defaults so a
+          // stale pre-wait or pre-reconciliation read can never drop an earlier
+          // committed append before clearing .append-intent.json.
           const { projectMcpServers: _staleMcp, ...callerFields } = manifest;
           void _staleMcp;
           toWrite = {
@@ -936,6 +971,8 @@ async function readManifestFileRaw(
     containerId,
     filePath,
   );
+  // Archives made before the internal data-root migration still record the
+  // old root; every reader sees their repository paths on the current root.
   return rebaseArchivedManifestRepositoryPaths(parsed);
 }
 
@@ -1002,6 +1039,9 @@ async function readManifestFile(
   containerId: string,
 ): Promise<ArchivedContainerManifest> {
   const rebased = await readManifestFileRaw(projectId, containerId);
+  // If Electron crashed mid-append after the daemon selected a retry batch
+  // into chat-storage-v2, .append-intent.json remains and lets readers
+  // observe consistent counts and MCP defaults without mutating on read.
   return (
     await reconcileManifestWithPendingIntent(projectId, containerId, rebased)
   ).manifest;
@@ -1021,6 +1061,11 @@ export async function readArchivedContainerManifest(
   return manifest;
 }
 
+/**
+ * The manifest even after its retention window has lapsed, for callers acting
+ * on an archive that is being removed, or redoing the archive that committed
+ * it. Everywhere else an expired archive stays hidden.
+ */
 export async function readArchivedContainerManifestIncludingExpired(
   projectId: string,
   containerId: string,
@@ -1043,10 +1088,15 @@ export async function listArchivedContainerManifests(
   );
 }
 
+/**
+ * Enumerates every archive directory as deletion-critical state. Unlike the
+ * renderer-facing list, this fails closed when any directory is incomplete,
+ * corrupt, or no longer matches its durable identity. `skipping` names
+ * directories a caller removes before the deletion reads them (CAN-5337).
+ */
 export async function listArchivedContainerManifestsStrict(
   projectId: string,
   skipping: ReadonlySet<string> = new Set(),
-  passMissingRecords = false,
 ): Promise<ArchivedContainerManifest[]> {
   validateId(projectId, 'projectId');
   await waitForWorkspaceMutation(projectId);
@@ -1054,15 +1104,8 @@ export async function listArchivedContainerManifestsStrict(
   for (const entry of await safeReadDir(
     getArchivedContainersRootDir(projectId),
   )) {
-    if (
-      !entry.isDirectory() ||
-      skipping.has(entry.name) ||
-      isArchiveDeletionAside(entry.name)
-    )
-      continue;
+    if (!entry.isDirectory() || skipping.has(entry.name)) continue;
     validateId(entry.name, 'containerId');
-    const record = getArchivedContainerManifestPath(projectId, entry.name);
-    if (passMissingRecords && !(await statOrAbsent(record))) continue;
     manifests.push(await readManifestFile(projectId, entry.name));
   }
   return manifests.sort((left, right) =>
@@ -1073,6 +1116,12 @@ export async function listArchivedContainerManifestsStrict(
 export async function listArchivedContainers(
   projectId: string,
 ): Promise<ArchivedContainerSummary[]> {
+  // Keep retention enforcement at the storage boundary so direct callers do
+  // not accidentally expose expired containers. This unlocked pass only
+  // detects expiry: the sweep lists again under the archive operation lock,
+  // since a restore may commit `restoredTo` after this read. The dynamic
+  // import avoids a module-initialization cycle: the retention sweep itself
+  // uses the manifest and purge primitives from this module.
   const now = Date.now();
   const manifests = await listArchivedContainerManifests(projectId);
   const live = manifests.filter(
@@ -1086,12 +1135,20 @@ export async function listArchivedContainers(
     const expiredIds = manifests
       .filter((manifest) => isArchivedContainerExpired(manifest, now))
       .map((manifest) => manifest.id);
+    // A purge that just failed is retried by the periodic sweep, not on every
+    // listing: each attempt takes the archive operation lock and rereads
+    // every manifest.
     if (hasExpiredPurgeToAttempt(projectId, expiredIds)) {
       await purgeExpiredArchivedContainersForWorkspace(projectId, now, {
         skipRecentFailures: true,
       });
     }
   }
+  // Archives that predate disk-usage measurement (or whose post-commit
+  // measurement never landed) are measured lazily in the background; the
+  // result commits into the manifest and re-broadcasts so the UI fills in.
+  // Dynamic import: the measurement module imports this module's commit and
+  // lock primitives.
   const needsMeasurement = live.some(
     (manifest) =>
       manifest.diskUsage === undefined ||
@@ -1116,6 +1173,14 @@ export async function listArchivedContainers(
   return Promise.all(live.map(archivedContainerSummaryWithCost));
 }
 
+/**
+ * Counts committed containers without parsing manifests — the sidebar calls
+ * this for every workspace on each projects load. A directory counts once its
+ * `container.json` exists; a corrupt-but-present manifest is still counted
+ * here even though `listArchivedContainerManifests` would skip it.
+ * Presentation reads may opt out of waiting for captures, accepting a count
+ * that changes at commit. Lifecycle/deletion decisions must use the default.
+ */
 export async function countArchivedContainers(
   projectId: string,
   { waitForMutation = true }: { waitForMutation?: boolean } = {},
@@ -1132,18 +1197,24 @@ export async function countArchivedContainers(
       validateId(entry.name, 'containerId');
       await access(getArchivedContainerManifestPath(projectId, entry.name));
       count += 1;
-    } catch {}
+    } catch {
+      // Manifest-less (uncommitted/janitor-pending) directories are invisible.
+    }
   }
   return count;
 }
 
 interface CommittedContainerCount {
+  /** The archive root's identity when `committed` was listed. */
   rootIdentity: string;
+  /** Containers seen committed; a committed manifest is never removed alone. */
   committed: Set<string>;
 }
 const committedContainerCounts = new Map<string, CommittedContainerCount>();
+/** Bumped by each forget, so a count that overlapped it is not kept. */
 const committedContainerCountGenerations = new Map<string, number>();
 
+/** Forget a workspace's cached presentation count (a purge may have run). */
 function forgetCommittedContainerCount(projectId: string): void {
   committedContainerCounts.delete(projectId);
   committedContainerCountGenerations.set(
@@ -1152,6 +1223,18 @@ function forgetCommittedContainerCount(projectId: string): void {
   );
 }
 
+/**
+ * The presentation count (`waitForMutation: false`) without re-checking every
+ * committed container on each sidebar read. The archive root is still listed
+ * on every read (one `readdir`), so an added or removed container directory
+ * shows at once however coarse the volume's timestamps. A container seen
+ * committed is not probed again: a committed manifest is only ever removed
+ * with its directory, by a purge, which forgets this cache. Directories not
+ * yet seen committed are probed each read, so a commit shows on the next one.
+ * A changed root identity (a recreated root) starts over. Sidebar discovery
+ * used to probe every container on every read, one `access` per archived
+ * worktree (2026-12-07).
+ */
 async function countCommittedContainersCached(
   projectId: string,
 ): Promise<number> {
@@ -1162,6 +1245,7 @@ async function countCommittedContainersCached(
     const stats = await stat(root, { bigint: true });
     rootIdentity = `${stats.dev}:${stats.ino}:${stats.birthtimeNs}`;
   } catch {
+    // No archive root (none yet, or the workspace is gone): keep nothing.
     committedContainerCounts.delete(projectId);
     return 0;
   }
@@ -1183,8 +1267,12 @@ async function countCommittedContainersCached(
     try {
       await access(getArchivedContainerManifestPath(projectId, entry.name));
       committed.add(entry.name);
-    } catch {}
+    } catch {
+      // Manifest-less (uncommitted/janitor-pending) directories are invisible.
+    }
   }
+  // A purge that ran meanwhile may have left a directory without its
+  // manifest: keep nothing from this count.
   if ((committedContainerCountGenerations.get(projectId) ?? 0) === generation)
     committedContainerCounts.set(projectId, { rootIdentity, committed });
   else committedContainerCounts.delete(projectId);
@@ -1226,6 +1314,7 @@ function logArchivedContainerRefusal(
   projectId: string,
   containerId: string,
 ): void {
+  // Reason codes and ids only: never file content, a path or a link target.
   logMainProcessWarn(
     '[archived-containers] Refused a path inside a container',
     {
@@ -1237,6 +1326,10 @@ function logArchivedContainerRefusal(
   );
 }
 
+/**
+ * Reads a file an archived-container reader resolved, refusing a symbolic
+ * link anywhere from the container directory down to the file (CAN-7346).
+ */
 export async function readArchivedContainerFile(
   projectId: string,
   containerId: string,
@@ -1256,6 +1349,10 @@ export async function readArchivedContainerFile(
   }
 }
 
+/**
+ * Every removal below runs through the container directory, so a container
+ * directory that is a symbolic link would point them at its target instead.
+ */
 async function assertArchivedContainerDirectoryNotLinked(
   projectId: string,
   containerId: string,
@@ -1294,30 +1391,17 @@ function archivedChatStorage(
   );
 }
 
-function archivedChatWriterRows(): readonly StorageOwnershipRow[] {
-  return STORAGE_OWNERSHIP.filter(
-    (row) => row.id === 'archived_containers',
-  ).flatMap((row) =>
-    CHAT_STORAGE_WRITER_NAMESPACES.map((id) => ({ ...row, id })),
-  );
-}
-
-async function removeAbandonedUpgradeScratch(
-  containerDirectory: string,
-): Promise<void> {
-  const names = await readdir(containerDirectory);
-  for (const name of names)
-    if (name.startsWith(CHAT_MIGRATION_SCRATCH_PREFIX))
-      await rm(join(containerDirectory, name), {
-        recursive: true,
-        force: true,
-      }).catch(() => undefined);
-}
-
+/** Direct upgrade of old archive containers uses the same streaming migration
+ * as live scopes. Once selected, v2 is the only archive transcript authority.
+ */
 export async function getArchivedContainerChatStorage(
   projectId: string,
   containerId: string,
 ): Promise<ChatStorageV2> {
+  // A legacy read writes native storage. Keep it inside the same lifecycle
+  // fence as restore/purge so deletion cannot race migration or be followed
+  // by a migration recreating the removed container. This lock is reentrant
+  // for restore callers that already own the workspace operation.
   return withArchivedWorkspaceOperationLock(projectId, async () => {
     await waitForActiveArchiveCaptureWriters(
       getArchivedContainerDir(projectId, containerId),
@@ -1329,28 +1413,27 @@ export async function getArchivedContainerChatStorage(
     if (manifest.restoredTo)
       throw new Error('Archived chat payloads have already been restored');
     const store = archivedChatStorage(projectId, containerId);
-    await removeAbandonedUpgradeScratch(
-      getArchivedContainerDir(projectId, containerId),
-    );
-    await migrateLegacyChatScope(
-      store,
-      {
-        tabs: getArchivedContainerChatsPath(projectId, containerId),
-        archives: getArchivedContainerChatArchivesPath(projectId, containerId),
-        journal: join(
-          getArchivedContainerDir(projectId, containerId),
-          'chat-journal.jsonl',
-        ),
-      },
-      {
-        ownershipRows: archivedChatWriterRows(),
-        scratchParent: getArchivedContainerDir(projectId, containerId),
-      },
-    );
+    await migrateLegacyChatScope(store, {
+      tabs: getArchivedContainerChatsPath(projectId, containerId),
+      archives: getArchivedContainerChatArchivesPath(projectId, containerId),
+      journal: join(
+        getArchivedContainerDir(projectId, containerId),
+        'chat-journal.jsonl',
+      ),
+    });
     return store;
   });
 }
 
+/**
+ * Read-only membership check for a replay: whether the archive's native
+ * storage holds the chat, as a tab or an archived transcript. It reads only
+ * the authority manifest and the committed indexes, through the storage's
+ * lease-free reader, never through the chat state backend, whose load can
+ * resume an interrupted migration and its cleanup. So it writes nothing. An
+ * archive without a v2 manifest (legacy storage, or a migration that never
+ * published) answers false, and callers fail safe.
+ */
 export async function archivedContainerHoldsChatReadOnly(
   projectId: string,
   containerId: string,
@@ -1364,6 +1447,11 @@ export async function archivedContainerHoldsChatReadOnly(
   return counts.chatIds.includes(chatId) || counts.archiveIds.includes(chatId);
 }
 
+/**
+ * Whether the archive's chats are already in native v2 storage (CAN-9908):
+ * reads only the authority manifest, so it writes nothing. A legacy archive
+ * is migrated by its first read in main, the archive's only writer.
+ */
 export async function archivedContainerChatsAreNative(
   projectId: string,
   containerId: string,
@@ -1395,18 +1483,23 @@ export async function readArchivedContainerChatArchives(
     .archivesFile;
 }
 
+/** Missing or corrupt captured plans degrade to an empty file, like live reads. */
 export async function readArchivedContainerTrackedPlans(
   projectId: string,
   containerId: string,
-): Promise<TrackedPlansFile | null> {
+): Promise<TrackedPlansFile> {
   await readArchivedContainerManifest(projectId, containerId);
   return readCapturedTrackedPlansFile(projectId, containerId);
 }
 
+/**
+ * The captured plans file without the manifest gate, for purges that already
+ * hold the workspace mutation lock and may run after the archive expired.
+ */
 async function readCapturedTrackedPlansFile(
   projectId: string,
   containerId: string,
-): Promise<TrackedPlansFile | null> {
+): Promise<TrackedPlansFile> {
   const filePath = getArchivedContainerTrackedPlansPath(projectId, containerId);
   let contents: string;
   try {
@@ -1420,159 +1513,26 @@ async function readCapturedTrackedPlansFile(
   try {
     const parsed: unknown = JSON.parse(contents);
     if (isTrackedPlansFile(parsed)) return parsed;
-  } catch {}
-  return null;
-}
-
-async function sourceHash(path: string): Promise<string> {
-  const hash = createHash('sha256');
-  await pipeline(createReadStream(path), hash);
-  return hash.digest('hex');
-}
-const NOT_ADDED =
-  "Couldn't add the newest attachments and plans to this worktree's archive, so they were kept here. Try again.";
-const missingAsUndefined = (error: unknown): undefined => {
-  if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
-};
-async function addBeside(
-  to: string,
-  root: string,
-  from: Buffer | string,
-  hash?: string,
-): Promise<void> {
-  const beside = join(root, `.${randomUUID()}.adding`);
-  await mkdir(dirname(to), { recursive: true });
-  if (typeof from === 'string') await copyFile(from, beside);
-  else await writeFile(beside, from);
-  if (hash && hash !== (await sourceHash(beside))) throw new Error('Changed');
-  await chmod(beside, 0o600);
-  const handle = await open(beside, 'r+');
-  await handle.sync().finally(() => handle.close());
-  await rename(beside, to);
-}
-async function firstFree(
-  names: (n: number) => string,
-  same: (name: string) => Promise<boolean | undefined> | boolean | undefined,
-): Promise<string | undefined> {
-  for (let n = 0; ; n += 1) {
-    const found = await same(names(n));
-    if (found === undefined) return names(n);
-    if (found) return undefined;
+  } catch {
+    // Corrupt capture: fall through to the empty file.
   }
-}
-function plansOf(bytes: Buffer): TrackedPlansFile | undefined {
-  try {
-    const parsed: unknown = JSON.parse(bytes.toString('utf8'));
-    if (isTrackedPlansFile(parsed)) return parsed;
-  } catch {}
-  return undefined;
-}
-export async function addMissingToArchive(
-  project: string,
-  worktree: string,
-  container = worktree,
-): Promise<void> {
-  const from = getWorktreeAttachmentsDir(project, worktree);
-  const into = getArchivedContainerAttachmentsDir(project, container);
-  const root = dirname(into);
-  const plansPath = getArchivedContainerTrackedPlansPath(project, container);
-  const sourcePlans = trackedPlansFileUnder(getDataDir(), project, worktree);
-  const seen = (plan: object): object => ({ ...plan, share: 0, updatedAt: 0 });
-  const code = (bytes: Buffer): string =>
-    createHash('sha256').update(bytes).digest('hex').slice(0, 8);
-  const { hasConfirmedWorktreeDataHold } =
-    await import('./worktree-data-purge-queue');
-  if (!hasConfirmedWorktreeDataHold(project, worktree))
-    throw new WorktreeArchiveRefusedError('payload-not-saved', NOT_ADDED);
-  await withWorkspaceMutationLock(project, async () => {
-    try {
-      const present = await lstat(from).catch(missingAsUndefined);
-      const listed = present
-        ? await readdir(from, { recursive: true, withFileTypes: true })
-        : [];
-      for (const entry of listed) {
-        if (entry.isDirectory()) continue;
-        const file = join(entry.parentPath, entry.name);
-        const at = join(into, relative(from, file));
-        if (!entry.isFile()) {
-          const link = await readlink(file);
-          if ((await readlink(at).catch(missingAsUndefined)) === link) continue;
-          throw new Error(`${entry.name} is no file`);
-        }
-        const size = (await stat(file)).size;
-        const hash = await sourceHash(file);
-        const same = async (path: string): Promise<boolean | undefined> =>
-          (await lstat(path).catch(missingAsUndefined))?.isFile() &&
-          (await stat(path)).size === size &&
-          (await sourceHash(path)) === hash;
-        const ext = extname(at);
-        const named = (n: number): string => {
-          const tag = `-${hash.slice(0, 8)}${n > 1 ? `-${n}` : ''}${ext}`;
-          const stem = truncateToUtf8Bytes(
-            basename(at, ext),
-            255 - Buffer.byteLength(tag),
-          );
-          return n ? join(dirname(at), `${stem}${tag}`) : at;
-        };
-        const to = await firstFree(named, same);
-        if (to !== undefined) await addBeside(to, root, file, hash);
-      }
-      const fresh = await readFile(sourcePlans).catch(missingAsUndefined);
-      const known = await readFile(plansPath).catch(missingAsUndefined);
-      if (!fresh || known?.equals(fresh)) return;
-      const kept = known ? plansOf(known) : undefined;
-      if (known && !(kept && plansOf(fresh))) {
-        const to = await firstFree(
-          (n) => join(into, `later-plans-${n + 1}.json`),
-          async (path) =>
-            (await lstat(path).catch(missingAsUndefined))?.isFile() &&
-            (await stat(path)).size === fresh.length &&
-            (await readFile(path)).equals(fresh),
-        );
-        if (to !== undefined) await addBeside(to, root, fresh);
-        return;
-      }
-      const bare = (p: object): object => ({
-        ...seen(p),
-        id: 0,
-        sourceFilePath: 0,
-      });
-      const plain = { share: undefined, sourceFilePath: undefined };
-      const saved = kept?.plans ?? [];
-      const added: TrackedPlansFile['plans'] = [];
-      for (const plan of (kept && plansOf(fresh)?.plans) ?? []) {
-        const tag = `${plan.id}-${code(Buffer.from(JSON.stringify(seen(plan))))}`;
-        const id = await firstFree(
-          (n) => (n ? `${tag}${n > 1 ? `-${n}` : ''}` : plan.id),
-          (id) => {
-            const old = [...saved, ...added].find((p) => p.id === id);
-            return old && isDeepStrictEqual(bare(old), bare(plan));
-          },
-        );
-        if (id === undefined) continue;
-        added.push(id === plan.id ? plan : { ...plan, ...plain, id });
-      }
-      if (kept && !added.length) return;
-      const plans = [...saved, ...added];
-      const text = JSON.stringify({ ...kept, plans });
-      await addBeside(plansPath, root, kept ? Buffer.from(text) : fresh);
-      const { getChatSearchService } = await import('../chat-search/service');
-      getChatSearchService().archivedContainerUpdated(project, container);
-    } catch (error) {
-      logMainProcessWarn(
-        `Couldn't add the payload of ${container}`,
-        errorKindForLog(error),
-      );
-      throw new WorktreeArchiveRefusedError('payload-not-saved', NOT_ADDED);
-    }
-  });
+  return { version: 1, plans: [] };
 }
 
 export function broadcastArchivedContainersChanged(workspaceId: string): void {
   sendToAllWindows(IPC_CHANNELS.archivedContainersChanged, { workspaceId });
+  // A retained container's count decides whether a temporary workspace still
+  // lists; the shared rail reads that from the session snapshot.
   requestDesktopSessionSnapshotInvalidation('archived-containers');
 }
 
+/**
+ * Locks or unlocks a committed container. Locking stamps `lockedAt` so the
+ * retention sweep skips it; unlocking clears the stamp and restarts the full
+ * `retentionDays` window from the unlock time (never the original archive
+ * time). Expired-but-unlocked containers are invisible everywhere else, so
+ * they cannot be locked either.
+ */
 export async function setArchivedContainerLocked(
   projectId: string,
   containerId: string,
@@ -1607,6 +1567,8 @@ export async function setArchivedContainerLocked(
       });
       const committed = await readManifestFile(projectId, containerId);
       if (!result.changed) return archivedContainerSummaryWithCost(committed);
+      // Break the archived-container ↔ chat-search initialization cycle; the
+      // search service imports archive enumeration during startup.
       const { getChatSearchService } = await import('../chat-search/service');
       getChatSearchService().archivedContainerUpdated(projectId, containerId);
       broadcastArchivedContainersChanged(projectId);
@@ -1615,17 +1577,25 @@ export async function setArchivedContainerLocked(
   );
 }
 
+/**
+ * CAN-5338: a user-confirmed discard of a retained archive whose permanent
+ * deletion cannot finish. The abandoned Git validation is skipped and refs are
+ * released best effort, never re-pinned; everything else is the ordinary
+ * purge's. Reached only through {@link purgeArchivedContainerForDiscard}.
+ */
 interface ArchivedContainerDiscardPurge {
+  /** The container directory's stat identity the user confirmed. */
   readonly expectedIdentity: { dev: number; ino: number; birthtimeMs: number };
+  /** Releases what it can and never throws. */
   readonly releaseGitState: (gitState: ArchivedGitState) => Promise<void>;
 }
 
 interface ArchivePurgeOptions {
+  /** Only the explicit IPC command uses delete. Internal purges stay on storage. */
   operation?: 'core.archive.container.delete';
   onlyIfDeleted?: boolean;
   preserveLegacyChats?: boolean;
   discard?: ArchivedContainerDiscardPurge;
-  assertCanRemove?: () => void;
 }
 
 async function purgeArchivedContainerWithoutOperationLock(
@@ -1633,6 +1603,7 @@ async function purgeArchivedContainerWithoutOperationLock(
   containerId: string,
   options?: ArchivePurgeOptions,
 ): Promise<boolean> {
+  // A purge that stops partway can leave a directory without its manifest.
   try {
     return await purgeArchivedContainerDirectory(
       projectId,
@@ -1644,40 +1615,15 @@ async function purgeArchivedContainerWithoutOperationLock(
   }
 }
 
-export async function findWorktreeWithId(
-  projectId: string,
-  containerId: string,
-): Promise<'listed' | 'not-listed' | 'unknown'> {
-  const unknown = (reason: string): 'unknown' => {
-    logMainProcessWarn(
-      '[archived-containers] Could not tell if a worktree still has the ID of an archive, so its old chats are not removed',
-      { reason, projectId, containerId },
-    );
-    return 'unknown';
-  };
-  try {
-    const { worktrees, authority } = await readWorkspaceWorktreesDetailed(
-      projectId,
-      { persistRemovalCleanup: false },
-    );
-    if (
-      worktrees.some((row) => isSavedReferenceOfWorktreeRow(row, containerId))
-    )
-      return 'listed';
-    return authority === 'ok' ? 'not-listed' : unknown(authority);
-  } catch (error) {
-    return unknown(errorKindForLog(error));
-  }
-}
-
 async function purgeArchivedContainerDirectory(
   projectId: string,
   containerId: string,
   options?: ArchivePurgeOptions,
 ): Promise<boolean> {
   const discard = options?.discard;
-  let assertCanRemove = options?.assertCanRemove;
   const directory = getArchivedContainerDir(projectId, containerId);
+  // Nothing of a custom Bot's archive is removed through a link, or for a Bot
+  // that is gone or hidden by Labs (CAN-7448). An archived Bot passes.
   await guardBotStorage(projectId, [directory]);
   let manifest: ArchivedContainerManifest;
   try {
@@ -1693,10 +1639,10 @@ async function purgeArchivedContainerDirectory(
   let stagedGitState: ArchivedGitState | null = null;
   if (manifest.version === 3) {
     if (manifest.recovery.gitCleanupPending) {
+      // Intentional local import breaks the archive/recovery initialization
+      // cycle; build:e2e verifies this module resolves in packaged bytecode.
       const { finishArchivedContainerRecovery } =
         await import('./archived-container-recovery');
-      assertCanRemove?.();
-      assertCanRemove = undefined;
       await finishArchivedContainerRecovery(manifest, {
         discardingArchive: true,
         ...(discard ? { abandonVerification: true } : {}),
@@ -1729,8 +1675,12 @@ async function purgeArchivedContainerDirectory(
     }
   }
   if (manifest.version === 2 && !discard) {
+    // The manifest is the durable identity record for retained refs. If it
+    // cannot be verified, preserve both the archive and refs for recovery.
     await assertArchivedGitStatePurgeable(manifest);
   }
+  // Archived-changes reads wait for the workspace mutation lock. Drain and
+  // hold them before acquiring that lock so purge cannot deadlock with a read.
   const resumeArchivedChanges = await invalidateArchivedContainerChanges(
     projectId,
     containerId,
@@ -1738,13 +1688,11 @@ async function purgeArchivedContainerDirectory(
   );
   try {
     return await withWorkspaceMutationLock(projectId, async () => {
-      assertCanRemove?.();
       await waitForActiveArchiveCaptureWriters(
         getArchivedContainerDir(projectId, containerId),
         { cancelUnclaimed: true },
       );
       const target = await prepareArchiveStorageTarget(manifest);
-      assertCanRemove?.();
       let directoryRemovalStarted = false;
       try {
         const gitState =
@@ -1765,6 +1713,8 @@ async function purgeArchivedContainerDirectory(
             );
           }
         }
+        // Keep the existing search-index ordering contract: purge documents
+        // while the committed container is still readable, then remove it.
         const { getChatSearchService } = await import('../chat-search/service');
         try {
           await getChatSearchService().worktreeContainerPurged(
@@ -1772,15 +1722,18 @@ async function purgeArchivedContainerDirectory(
             containerId,
           );
         } catch (error) {
+          // The archive is canonical and the search index is rebuildable. A
+          // worker shutdown or saturated derived-index queue must not abort the
+          // durable purge or cause released Git refs to be re-pinned.
           // eslint-disable-next-line no-console
           console.error('Failed to remove archived chat search rows:', error);
         }
-        const worktreeWithId =
-          manifest.kind === 'worktree' && options?.preserveLegacyChats !== true
-            ? await findWorktreeWithId(projectId, manifest.id)
-            : 'listed';
-        const removesLegacyChats = worktreeWithId === 'not-listed';
-        if (removesLegacyChats) {
+        if (
+          manifest.kind === 'worktree' &&
+          options?.preserveLegacyChats !== true
+        ) {
+          // Deferred to keep archive enumeration free of review-chat service
+          // initialization; packaged build coverage verifies this chunk.
           const { removeCodeReviewChatsForWorktree } =
             await import('./code-review-cleanup');
           const warnings = await removeCodeReviewChatsForWorktree(
@@ -1789,7 +1742,15 @@ async function purgeArchivedContainerDirectory(
           );
           if (warnings.length) throw new Error(warnings.join('\n'));
         }
-        if (worktreeWithId !== 'listed' && manifest.restoredTo !== undefined) {
+        if (
+          manifest.kind === 'worktree' &&
+          options?.preserveLegacyChats !== true &&
+          manifest.restoredTo !== undefined
+        ) {
+          // A restored archive's legacy plan chats belong to the restored
+          // worktree. Restore commits `restoredTo` before it moves their
+          // registry rows, so finish that (owner-checked, idempotent) move
+          // instead of reclaiming them; a failure keeps the archive.
           const { transferPlanExploreTargets } =
             await import('./plan-explore-registry');
           await transferPlanExploreTargets(
@@ -1797,11 +1758,17 @@ async function purgeArchivedContainerDirectory(
             { projectId, worktreeId: manifest.restoredTo.id },
           );
         }
-        if (removesLegacyChats && manifest.restoredTo === undefined) {
+        if (
+          manifest.kind === 'worktree' &&
+          options?.preserveLegacyChats !== true &&
+          manifest.restoredTo === undefined
+        ) {
+          // Archiving kept the worktree's legacy plan chats; reclaim them from
+          // the captured plan ids (plus the registry sweep). Deferred like the
+          // review cleanup: it pulls in live session teardown.
           const planIds = (
-            (await readCapturedTrackedPlansFile(projectId, containerId))
-              ?.plans ?? []
-          ).map((plan) => plan.id);
+            await readCapturedTrackedPlansFile(projectId, containerId)
+          ).plans.map((plan) => plan.id);
           const { removePlanExploreChatsForWorktree } =
             await import('./plan-explore-cleanup');
           const planWarnings = await removePlanExploreChatsForWorktree(
@@ -1813,6 +1780,8 @@ async function purgeArchivedContainerDirectory(
         }
         directoryRemovalStarted = true;
         if (discard) {
+          // The confirmed directory only. The manifest goes last, so a crash
+          // leaves an archive that still lists, and a retry finishes it.
           const current = await lstat(directory);
           if (
             !current.isDirectory() ||
@@ -1823,6 +1792,20 @@ async function purgeArchivedContainerDirectory(
             throw new Error(
               'The archived worktree changed identity; it was preserved.',
             );
+          await runArchiveIoRequest({
+            version: 1,
+            type: 'reset-directory',
+            requestId: randomUUID(),
+            operationId: `archive:${projectId}:${containerId}:discard-contents`,
+            projectId,
+            containerId,
+            expectedCreatedAt: manifest.createdAt,
+            input: {
+              path: directory,
+              allowedRoot: getArchivedContainersRootDir(projectId),
+              preserveNames: ['container.json'],
+            },
+          });
         }
         await purgeArchivedContainerInDaemon(
           target,
@@ -1845,6 +1828,7 @@ async function purgeArchivedContainerDirectory(
           : true;
         const gitStateToRepin =
           manifest.version === 2 ? manifest.gitState : stagedGitState;
+        // A discard never re-pins: its abandoned refs may name a gone source.
         if (gitStateToRepin && archiveStillExists && !discard) {
           await repinArchivedGitState(gitStateToRepin).catch((repinError) => {
             // eslint-disable-next-line no-console
@@ -1867,16 +1851,19 @@ async function purgeArchivedContainerDirectory(
 export async function purgeArchivedContainer(
   projectId: string,
   containerId: string,
-  options?: Pick<
-    ArchivePurgeOptions,
-    'onlyIfDeleted' | 'operation' | 'assertCanRemove'
-  >,
+  options?: Pick<ArchivePurgeOptions, 'onlyIfDeleted' | 'operation'>,
 ): Promise<boolean> {
   return withArchivedContainerOperationLock(projectId, containerId, () =>
     purgeArchivedContainerWithoutOperationLock(projectId, containerId, options),
   );
 }
 
+/**
+ * CAN-5338: the retained archive discard's purge, for a caller that already
+ * holds the container operation lock. Only `retained-archive-discard.ts` may
+ * import it (see the import-boundary test): the retention sweep, restore and
+ * Auto Delete keep the ordinary purge and its Git validation.
+ */
 export async function purgeArchivedContainerForDiscard(
   projectId: string,
   containerId: string,
@@ -1887,12 +1874,109 @@ export async function purgeArchivedContainerForDiscard(
   });
 }
 
+/** Called only by restore while it already owns the container operation lock. */
 export async function purgeArchivedContainerAfterRestore(
   projectId: string,
   containerId: string,
 ): Promise<boolean> {
   return purgeArchivedContainerWithoutOperationLock(projectId, containerId, {
     preserveLegacyChats: true,
+  });
+}
+
+/** Caller holds the workspace archive operation lock throughout the sweep. */
+export async function removeIncompleteArchivedContainers(
+  projectId: string,
+  olderThanMs: number,
+  now = Date.now(),
+): Promise<number> {
+  validateId(projectId, 'projectId');
+  return withWorkspaceMutationLock(projectId, async () => {
+    let removed = 0;
+    const recoveryProtection =
+      await readDestructiveRecoveryProtection(projectId);
+    for (const entry of await safeReadDir(
+      getArchivedContainersRootDir(projectId),
+    )) {
+      if (!entry.isDirectory()) continue;
+      try {
+        validateId(entry.name, 'containerId');
+      } catch {
+        continue;
+      }
+      const manifestPath = getArchivedContainerManifestPath(
+        projectId,
+        entry.name,
+      );
+      const manifestInfo = await stat(manifestPath).catch((error: unknown) => {
+        if (isErrnoException(error) && error.code === 'ENOENT') return null;
+        throw error;
+      });
+      // The janitor owns only disposable manifest-less staging directories. A
+      // corrupt committed manifest is hidden from listings but preserved for
+      // manual recovery. Likewise, staged executions or workspace-root files
+      // may be the only surviving copies after cleanup succeeded but the
+      // manifest commit failed.
+      if (manifestInfo) continue;
+      const directory = getArchivedContainerDir(projectId, entry.name);
+      // A failed copy or publication can leave the only remaining checkout
+      // bytes here. Neither a missing manifest nor age makes them disposable.
+      if (
+        (await safeReadDir(join(directory, 'recovery-files'))).length > 0 ||
+        (await stat(join(directory, 'recovery.staged.json')).catch(
+          (error: unknown) => {
+            if (isErrnoException(error) && error.code === 'ENOENT') return null;
+            throw error;
+          },
+        ))
+      )
+        continue;
+      if (
+        (
+          await safeReadDir(
+            getArchivedContainerExecutionsDir(projectId, entry.name),
+          )
+        ).length > 0 ||
+        (
+          await safeReadDir(
+            getArchivedContainerWorkspaceRootDir(projectId, entry.name),
+          )
+        ).length > 0
+      ) {
+        continue;
+      }
+      const info = await stat(directory).catch(() => null);
+      if (!info || now - info.mtimeMs < olderThanMs) continue;
+      if (recoveryProtection.protects(entry.name)) {
+        continue;
+      }
+      const stagedGitState = await readFile(
+        getArchivedContainerGitStateStagedPath(projectId, entry.name),
+        'utf8',
+      ).catch((error: unknown) => {
+        if (isErrnoException(error) && error.code === 'ENOENT') return null;
+        throw error;
+      });
+      if (stagedGitState !== null) {
+        let mayRemove = false;
+        try {
+          mayRemove = await discardIncompleteArchivedGitCapture(
+            projectId,
+            entry.name,
+          );
+        } catch {
+          // Invalid, ready, or teardown-bearing state is recovery material.
+          mayRemove = false;
+        }
+        if (!mayRemove) continue;
+      }
+      await waitForActiveArchiveCaptureWriters(directory, {
+        cancelUnclaimed: true,
+      });
+      await rm(directory, { recursive: true, force: true });
+      removed += 1;
+    }
+    return removed;
   });
 }
 
@@ -1944,6 +2028,8 @@ export async function removeArchivedContainerPayloadsAfterPartialRestore(
       },
     ),
   ]);
+  // Defer the disk-usage module to break its initialization cycle back through
+  // archived-container manifest persistence in this module.
   const { scheduleArchivedContainerDiskUsage } =
     await import('./archived-container-disk-usage');
   scheduleArchivedContainerDiskUsage(projectId, containerId, {

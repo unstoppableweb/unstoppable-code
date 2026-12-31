@@ -13,17 +13,20 @@ import { registerIpcHandler } from './register';
 export function registerWorktreeAttachmentHandlers(
   runtime: WorkspaceItemsIpcRuntime,
 ): void {
+  // core.workspace.item.import into the worktree's own attachments folder.
   registerIpcHandler<
     [WorktreeImportAttachmentsRequest],
     WorktreeImportAttachmentsResponse
   >(IPC_CHANNELS.worktreeImportAttachments, async (event, req) => {
     validateId(req.projectId, 'projectId');
     validateId(req.worktreeId, 'worktreeId');
+    // CAN-4105: the read-only viewer is refused, as on workspace-items.
     assertWritableScope(req.projectId);
     const caller = runtime.resolveCaller(event);
 
     const hasClipboardItems =
       req.clipboardItems && req.clipboardItems.length > 0;
+    // The native chooser stays in this host handler; only its picks travel.
     const selectedFilePaths =
       req.filePaths.length > 0 || hasClipboardItems
         ? req.filePaths

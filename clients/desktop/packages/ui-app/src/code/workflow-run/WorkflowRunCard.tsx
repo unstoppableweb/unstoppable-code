@@ -20,16 +20,21 @@ import {
 export interface WorkflowRunCardProps {
   workflowName: string;
   summary: string;
+  /** The step's identity; a turn summary lands on its row by this id. */
   toolUseId?: string;
+  /** The run has an id the host can read it by. */
   launched: boolean;
+  /** The run is on another computer that this host can't read it from. */
   detailsElsewhere: boolean;
   run: WorkflowRunCardState | null;
   loading: boolean;
   markdownOptions?: ComponentProps<typeof WorkflowRunView>['markdownOptions'];
   renderAgentTranscript?: WorkflowAgentTranscriptRenderer;
+  /** Shown under the card, such as the step's full-output control. */
   footer?: ReactNode;
 }
 
+/** A chat's workflow step: a header row that expands to the run's agents. */
 export function WorkflowRunCard({
   workflowName,
   summary,

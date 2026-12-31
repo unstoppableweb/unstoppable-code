@@ -6,13 +6,21 @@ import { isRecord } from '@canopy/execution-engine/node/lib/type-guards';
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * The host's PID file (CAN-6995). The registry encodes and decodes it; the
+ * host reads and writes the file under its own data root, so Electron main
+ * and the daemon each persist where their resolver says.
+ */
 export interface ClaudeProcessPidStore {
+  /** The file's text; rejects when it is missing or unreadable. */
   read(): Promise<string>;
+  /** Replaces the file's text. */
   write(text: string): Promise<void>;
 }
 
 let pidStore: ClaudeProcessPidStore | undefined;
 
+/** Binds the registry to its host's PID file store, once at import. */
 export function configureClaudeProcessRegistry(options: {
   readonly store: ClaudeProcessPidStore;
 }): void {
@@ -25,10 +33,23 @@ function boundPidStore(): ClaudeProcessPidStore {
   return pidStore;
 }
 
+/**
+ * Persisted identity of the Claude CLIs the Claude process host started, so
+ * the next launch can reap CLIs a crash left behind. The host spawns them
+ * detached (their own process groups), so they outlive a crashed Electron
+ * main or host. Mirrors the Codex app-server registry
+ * (`codex-app-server-process-registry.ts`).
+ *
+ * CLI argv carries bearer tokens, so only the executable path is persisted
+ * and compared, never the arguments.
+ */
 export interface HostedClaudeProcessRecord {
   pid: number;
+  /** Wall-clock time the host took immediately before spawning. */
   startedAtMs: number;
+  /** argv[0]: the CLI executable path. */
   executable: string;
+  /** The owning chat, when a chat session or its delegated run spawned it. */
   sessionKey?: string;
   sessionInstanceId?: string;
   delegationId?: string;
@@ -39,24 +60,43 @@ interface ClaudeProcessPidsFile {
   processes: HostedClaudeProcessRecord[];
 }
 
+/** What the OS reports for a live PID. `commandLine` stays in memory only. */
 export interface ObservedProcessIdentity {
   commandLine: string;
+  /** The latest time the process can have started. */
   startedAtMs: number;
+  /**
+   * The earliest, when the probe only bounds the start: `ps` reports whole
+   * seconds of elapsed time, measured at an unknown moment of the probe.
+   */
   earliestStartedAtMs?: number;
 }
 
+/** Process operations, injectable for tests. */
 export interface ClaudeProcessIdentityOps {
   readProcessIdentity(pid: number): Promise<ObservedProcessIdentity | null>;
   killProcessTree(pid: number): Promise<void>;
 }
 
+/**
+ * How far an observed start time may sit from the recorded one. `ps` reports
+ * elapsed time in whole seconds and a spawn can stall; a reused PID would have
+ * to start within this window and run the same executable to be mistaken.
+ */
 const START_TIME_TOLERANCE_MS = 5_000;
+/** Bounds the startup sweep against a corrupt or runaway file. */
 const MAX_PERSISTED_RECORDS = 1_024;
 
 const currentRun = new Map<number, HostedClaudeProcessRecord>();
+/**
+ * PIDs registered while a sweep runs, kept after they exit: the previous
+ * run's CLI must have died to free a PID this run spawned under.
+ */
 const registeredDuringSweeps = new Set<Set<number>>();
 let persistQueue: Promise<void> = Promise.resolve();
 let previousRunRecords: Promise<HostedClaudeProcessRecord[]> | null = null;
+// Opt-in (enabled once at app startup) so unit tests that spawn through the
+// runner never write a pid file into a real data dir.
 let pidPersistenceEnabled = false;
 
 function isPositiveInteger(value: unknown): value is number {
@@ -119,8 +159,13 @@ function queuePersist(): void {
   persistQueue = persistQueue.then(persistCurrentRun).catch(() => undefined);
 }
 
+/**
+ * Turn on pid-file persistence for this process, once at app startup. The
+ * previous run's file is read before this run's first write can replace it.
+ */
 export function enableClaudeProcessPidPersistence(): void {
   if (pidPersistenceEnabled) return;
+  // Reads and writes swallow their failures, so an unbound store fails here.
   boundPidStore();
   pidPersistenceEnabled = true;
   const previous = readPersistedRecords();
@@ -129,6 +174,7 @@ export function enableClaudeProcessPidPersistence(): void {
   if (currentRun.size > 0) queuePersist();
 }
 
+/** Track a hosted Claude CLI once the host reports its PID. */
 export function registerHostedClaudeProcess(
   record: HostedClaudeProcessRecord,
 ): void {
@@ -138,42 +184,9 @@ export function registerHostedClaudeProcess(
   queuePersist();
 }
 
+/** Stop tracking a hosted Claude CLI once it exited or was SIGKILLed. */
 export function unregisterHostedClaudeProcess(pid: number): void {
   if (currentRun.delete(pid)) queuePersist();
-}
-
-const PROCESS_EXIT_POLL_MS = 500;
-
-const endedByForce = new WeakSet<HostedClaudeProcessRecord>();
-
-async function killHostedClaudeProcess(
-  record: HostedClaudeProcessRecord,
-): Promise<void> {
-  if (endedByForce.has(record)) return;
-  endedByForce.add(record);
-  const observed = await defaultReadProcessIdentity(record.pid);
-  if (
-    observed &&
-    isSameHostedClaudeProcess(record, observed) &&
-    currentRun.get(record.pid) === record
-  )
-    await defaultProcessOps.killProcessTree(record.pid);
-  else endedByForce.delete(record);
-}
-
-export async function endHostedClaudeProcesses(
-  sessionInstanceId: string,
-): Promise<void> {
-  for (;;) {
-    const left = Array.from(currentRun.values()).filter(
-      (record) => record.sessionInstanceId === sessionInstanceId,
-    );
-    if (left.length === 0) return;
-    await Promise.all(left.map(killHostedClaudeProcess));
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, PROCESS_EXIT_POLL_MS);
-    });
-  }
 }
 
 function commandLineStartsWithExecutable(
@@ -187,9 +200,15 @@ function commandLineStartsWithExecutable(
   const exe = normalize(executable);
   if (exe.length === 0) return false;
   if (line === exe || line.startsWith(`${exe} `)) return true;
+  // Windows quotes an executable path that contains spaces.
   return windows && (line === `"${exe}"` || line.startsWith(`"${exe}" `));
 }
 
+/**
+ * Whether a live PID is still the recorded CLI: it started when the host
+ * spawned it and runs the same executable. Argv beyond argv[0] is never
+ * compared because it is never persisted.
+ */
 export function isSameHostedClaudeProcess(
   record: HostedClaudeProcessRecord,
   observed: ObservedProcessIdentity,
@@ -211,6 +230,7 @@ export function isSameHostedClaudeProcess(
   );
 }
 
+/** Parses `ps -o etime=` (`[[dd-]hh:]mm:ss`) into seconds. */
 export function parseElapsedSeconds(etime: string): number | null {
   const match = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(etime.trim());
   if (!match) return null;
@@ -222,6 +242,11 @@ export function parseElapsedSeconds(etime: string): number | null {
   );
 }
 
+/**
+ * Splits `ps -o etime= -o args=` output into its two columns. `ps` measured
+ * the elapsed time between `beforeMs` and `afterMs`, so a slow probe widens
+ * the start-time bounds instead of shifting them.
+ */
 export function parsePsIdentity(
   stdout: string,
   beforeMs: number,
@@ -288,6 +313,7 @@ async function defaultReadProcessIdentity(
     ]);
     return parsePsIdentity(stdout, beforeMs, Date.now());
   } catch {
+    // `ps`/PowerShell fail when the PID no longer exists: nothing to reap.
     return null;
   }
 }
@@ -298,6 +324,12 @@ const defaultProcessOps: ClaudeProcessIdentityOps = {
     killProcessGroupByPid(pid, 'SIGKILL', { timeoutMs: 5_000 }),
 };
 
+/**
+ * Kill Claude CLIs a previous run of this app instance (same data dir) left
+ * running. Each persisted PID is killed only while it still matches the
+ * recorded start time and executable, so a reused PID is spared. Returns the
+ * reaped records.
+ */
 export async function reapStaleClaudeProcesses(
   ops: ClaudeProcessIdentityOps = defaultProcessOps,
 ): Promise<HostedClaudeProcessRecord[]> {
@@ -318,6 +350,7 @@ export async function reapStaleClaudeProcesses(
         observed = null;
       }
       if (!observed || !isSameHostedClaudeProcess(record, observed)) continue;
+      // Recheck: this run may have spawned under the PID during the probe.
       if (hostedByThisRun(record.pid)) continue;
       await ops.killProcessTree(record.pid);
       reaped.push(record);
@@ -325,11 +358,13 @@ export async function reapStaleClaudeProcesses(
   } finally {
     registeredDuringSweeps.delete(registeredDuringSweep);
   }
+  // Rewrite the file so it reflects only this run's live CLIs.
   queuePersist();
   await persistQueue;
   return reaped;
 }
 
+/** Test-only: reset module state between tests. */
 export function resetClaudeProcessRegistryForTests(): void {
   currentRun.clear();
   registeredDuringSweeps.clear();
@@ -338,6 +373,7 @@ export function resetClaudeProcessRegistryForTests(): void {
   pidPersistenceEnabled = false;
 }
 
+/** Test-only: await queued pid-file writes. */
 export function flushClaudeProcessPidPersistenceForTests(): Promise<void> {
   return persistQueue;
 }

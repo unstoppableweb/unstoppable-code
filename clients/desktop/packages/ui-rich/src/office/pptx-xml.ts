@@ -1,5 +1,11 @@
 import { DOMParser } from '@xmldom/xmldom';
 
+/**
+ * Minimal DrawingML/PresentationML helpers for the PPTX preview parser. Web
+ * Workers have no `DOMParser`, so parts are parsed with xmldom and navigated
+ * by local name; prefixes are not significant for the structures read here.
+ */
+
 export const R_NS =
   'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 
@@ -15,6 +21,11 @@ export interface PptxXmlBudget {
   structureMarkers: number;
 }
 
+/**
+ * Like XLSX admission, count every literal '<' before the vendor parser can
+ * allocate nodes. Include ignored structures, comments and attribute content;
+ * this conservative bound does not trust namespaces or the XML grammar.
+ */
 function admitStructure(bytes: Uint8Array, budget: PptxXmlBudget): void {
   let markers = 0;
   for (const byte of bytes) {
@@ -45,6 +56,7 @@ function tagEnd(text: string, start: number): number {
   throw new Error('Malformed presentation XML: unterminated tag.');
 }
 
+/** Bound recursive DOM navigation, respecting XML's non-element sections. */
 function admitDepth(text: string): void {
   let depth = 0;
   let offset = 0;
@@ -83,6 +95,7 @@ function isElement(node: Node): node is Element {
   return node.nodeType === ELEMENT_NODE;
 }
 
+/** Parse one XML part, rejecting DTDs so no entity expansion can occur. */
 export function parseXmlPart(
   bytes: Uint8Array,
   budget: PptxXmlBudget = { structureMarkers: 0 },
@@ -155,6 +168,7 @@ export function attr(
     : undefined;
 }
 
+/** Relationship id attribute (`r:id`, `r:embed`), whatever its prefix. */
 export function relAttr(
   node: Element | undefined,
   name: string,
@@ -183,6 +197,7 @@ export function boolAttr(
   return raw === '1' || raw === 'true';
 }
 
+/** Concatenated text of every descendant `t` element. */
 export function descendantText(node: Element): string {
   let text = '';
   for (const entry of childElements(node)) {
@@ -195,7 +210,9 @@ export function descendantText(node: Element): string {
 }
 
 export interface PptxThemeContext {
+  /** Scheme slot (`dk1`, `accent1`, …) to `RRGGBB`. */
   readonly scheme: ReadonlyMap<string, string>;
+  /** Master colour map (`tx1` → `dk1`, …). */
   readonly colorMap: ReadonlyMap<string, string>;
   readonly majorFont?: string;
   readonly minorFont?: string;
@@ -344,6 +361,11 @@ function hexByte(value: number): string {
   return clampByte(value).toString(16).padStart(2, '0');
 }
 
+/**
+ * Resolve the colour carried by a fill-like element (`a:solidFill`,
+ * `a:fontRef`, a gradient stop, …) to a CSS colour, applying the common
+ * luminance, tint, shade and alpha modifiers.
+ */
 export function resolveColor(
   container: Element | undefined,
   theme: PptxThemeContext,

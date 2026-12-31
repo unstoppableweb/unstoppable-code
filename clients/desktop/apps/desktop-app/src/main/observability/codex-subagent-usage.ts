@@ -40,6 +40,7 @@ interface CodexSubagentRecord {
 }
 
 export interface CodexSubagentUsageTrackerOptions {
+  /** The chat keeps a bounded baseline horizon; a pipeline step is one entry. */
   historyLimit?: number;
 }
 
@@ -196,6 +197,9 @@ function tokenDelta(
   last: Partial<CodexSubagentTokens> | undefined,
 ): Partial<CodexSubagentTokens> {
   if (!previous) {
+    // `total` can include work from before this audit entry was observed. The
+    // first seen snapshot therefore contributes only its response-local
+    // `last`, while `total` becomes the dedupe baseline for later snapshots.
     return last ?? {};
   }
 
@@ -205,6 +209,8 @@ function tokenDelta(
     const previousValue = previous[field];
     if (currentValue === undefined) continue;
     if (previousValue === undefined || currentValue < previousValue) {
+      // A newly visible field or cumulative reset must not make a lifetime
+      // total look like new work. The provider's `last` is the safe fallback.
       delta[field] = last?.[field] ?? 0;
       continue;
     }
@@ -223,6 +229,14 @@ function readSubagentTurnId(
   return turnId;
 }
 
+/**
+ * Bounded per-chat (or per-open-pipeline-step) Codex child metadata and token
+ * baselines. It deliberately retains only IDs, bounded display metadata,
+ * requested/actual model ids, and numeric token counters — never prompts.
+ * Chat baselines deduplicate within the most-recent 256 child-thread history
+ * and fallback-only turn ids. Evicted children start a new dedupe horizon and
+ * use `last` on first sighting.
+ */
 export class CodexSubagentUsageTracker {
   private readonly children = new Map<string, CodexSubagentRecord>();
   private readonly historyLimit: number;
@@ -238,6 +252,7 @@ export class CodexSubagentUsageTracker {
     );
   }
 
+  /** `previous` carries a reopened entry's earlier child usage forward. */
   beginEntry(previous: readonly AgentAuditSubagentUsage[] = []): void {
     this.active = true;
     for (const child of Array.from(this.children.values())) {
@@ -419,6 +434,9 @@ export class CodexSubagentUsageTracker {
           !child.pendingUsageObserved,
       )?.[0];
       if (oldestIdleThreadId === undefined) return undefined;
+      // Baselines dedupe while a child is resident in this bounded chat
+      // history. Once evicted, the next sighting uses only `last` rather than
+      // replaying `total`, so the lost history can never charge lifetime use.
       this.children.delete(oldestIdleThreadId);
     }
     const child: CodexSubagentRecord = {

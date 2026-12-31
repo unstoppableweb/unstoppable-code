@@ -9,6 +9,7 @@ import {
   CORE_PULL_REQUEST_SPLIT_WORKFLOW_GRANTS,
   type CanopyCallerDescriptor,
   type CorePullRequestSplitInputs,
+  type CorePullRequestSplitExecutionEntry,
   type CorePullRequestSplitLockEntry,
   type CorePullRequestSplitLockStateGetResult,
   type CorePullRequestSplitWorkflowApproveResult,
@@ -25,6 +26,40 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/*
+ * Pull request split workflow coordination and lockdown client for core-daemon
+ * (CAN-9912 L6): routes `lockState.get`, `start`, `approve`, `cancel`, `exit`
+ * and `discard` as the launching desktop's proven peer on macOS, Linux and
+ * Windows (`win32: true`).
+ *
+ * Unavailable daemon: the six direct daemon RPC helpers reject with no
+ * in-process fallback. `readSplitLockStateSnapshot` unions
+ * `readSplitLockStateFromDaemon` with Electron main's host-local lock mirror
+ * (which also tracks temporary-workspace splits and boot reconciliation taken
+ * without `splitWorkflow.start`) and returns that host-local mirror when the
+ * daemon read fails (in-memory host state, not a backend fallback; zero disk
+ * writes).
+ * Every call propagates a wire `_meta.deadlineAt` matching the local timeout
+ * bound. `start` and `approve` attach a caller-owned `acquisitionId` (minted
+ * when omitted) so:
+ * - replaying with the same `acquisitionId` returns the same committed result
+ *   and `runId` idempotently;
+ * - `reconcileSplitWorkflowAcquisitionInDaemon` reads `lockState.get` to match
+ *   `acquisitionId` / `executionAcquisitionId` / `activeExecutions` and recover
+ *   any committed `runId`;
+ * - `releaseAbandonedSplitWorkflowAcquisitionInDaemon` sends an acknowledged
+ *   `exit({ acquisitionId, settled: true })` to release an abandoned
+ *   acquisition without disturbing another caller's lock or execution (invoked
+ *   automatically when a route-minted acquisition times out after dispatch).
+ *
+ * Wired from `apps/desktop-app/src/main/ipc/github.ts` for all six
+ * `github:split-*` IPC handlers (`github:split-lock-state`,
+ * `github:split-pr-cancel`, `github:split-pr-discard`,
+ * `github:split-workflow-exit`, `github:split-workflow-start`, and
+ * `github:split-workflow-approve`).
+ */
+
+/** Every desktop platform routes; nothing here is POSIX-only. */
 export const DAEMON_SPLIT_WORKFLOW_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -33,16 +68,34 @@ export const DAEMON_SPLIT_WORKFLOW_PLATFORMS: Readonly<
   win32: true,
 };
 
+/** A stalled daemon fails the call after this rather than hanging the UI. */
 export const DAEMON_SPLIT_WORKFLOW_CALL_TIMEOUT_MS = 15_000;
 
+/** Bound for acknowledged abandonment release after a timed-out mutation. */
 export const DAEMON_SPLIT_WORKFLOW_CLEANUP_TIMEOUT_MS = 5_000;
 
 export interface DaemonSplitWorkflowCallOptions {
   readonly timeoutMs?: number;
 }
 
-export interface DaemonSplitWorkflowAcquireOptions {
+export interface DaemonSplitWorkflowAcquireOptions extends DaemonSplitWorkflowCallOptions {
+  /**
+   * Whether to automatically send an acknowledged `exit({ acquisitionId,
+   * settled: true })` when a dispatched `start` or `approve` fails with an
+   * ambiguous/timeout error. Defaults to `true` when the route minted
+   * `acquisitionId` internally, and `false` when the caller supplied its own
+   * `acquisitionId` for manual reconciliation or replay.
+   */
   readonly releaseOnTimeout?: boolean;
+  /** Optional timeout bound (ms) for the automatic abandonment release call. */
+  readonly cleanupTimeoutMs?: number;
+}
+
+export interface DaemonSplitWorkflowReconciliation {
+  readonly acquisitionId: string;
+  readonly lock: CorePullRequestSplitLockEntry | null;
+  readonly execution: CorePullRequestSplitExecutionEntry | null;
+  readonly runId: string | null;
 }
 
 export class DaemonSplitWorkflowAbandonedError extends Error {
@@ -100,8 +153,9 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-export function selectDaemonSplitWorkflow(): boolean {
-  const platform = hostPlatform();
+export function selectDaemonSplitWorkflow(
+  platform: PlatformOperatingSystem | null = hostPlatform(),
+): boolean {
   return (
     platform !== null &&
     DAEMON_SPLIT_WORKFLOW_PLATFORMS[platform] &&
@@ -109,6 +163,7 @@ export function selectDaemonSplitWorkflow(): boolean {
   );
 }
 
+/** One owner for every call, so calls share one proven-peer session. */
 const owner = new AbortController();
 
 function withinBound<T>(
@@ -134,6 +189,20 @@ function withinBound<T>(
   });
 }
 
+function resolvedTimeoutMs(
+  timeoutMs: number | undefined,
+  fallback: number = DAEMON_SPLIT_WORKFLOW_CALL_TIMEOUT_MS,
+): number {
+  if (
+    timeoutMs === undefined ||
+    !Number.isFinite(timeoutMs) ||
+    timeoutMs <= 0
+  ) {
+    return fallback;
+  }
+  return timeoutMs;
+}
+
 async function withSplitWorkflowClient<T>(
   label: string,
   grants: readonly CanopyCallerDescriptor['grants'][number][],
@@ -149,8 +218,7 @@ async function withSplitWorkflowClient<T>(
   if (!selectDaemonSplitWorkflow()) {
     throw new Error('The PR split workflow is not routed to core-daemon here.');
   }
-  const timeoutMs =
-    callOptions?.timeoutMs ?? DAEMON_SPLIT_WORKFLOW_CALL_TIMEOUT_MS;
+  const timeoutMs = resolvedTimeoutMs(callOptions?.timeoutMs);
   const deadlineAt = new Date(Date.now() + timeoutMs).toISOString();
   const signal = AbortSignal.any([
     owner.signal,
@@ -194,6 +262,19 @@ export interface SplitLockStateSnapshotDeps {
   ) => Promise<CorePullRequestSplitLockStateGetResult>;
 }
 
+/**
+ * Snapshot the combined split-lock state for `github:split-lock-state`.
+ *
+ * Returns the union of `core-daemon`'s `core.pullRequest.splitWorkflow.lockState.get`
+ * result and Electron main's host-local lock mirror (`getSplitLockedWorktrees`),
+ * because main also acquires split locks without `splitWorkflow.start` (for
+ * temporary-workspace splits and boot reconciliation) and keeps them across
+ * renderer reloads. Uses the daemon entry's `executing` flag whenever the
+ * daemon reports that worktree, else `hasInFlightExecute`. If the daemon call
+ * fails (unhealthy, unreachable, or slow), returns the host-local lock mirror
+ * without rejecting (host-local in-memory state, not a backend fallback; zero
+ * disk writes).
+ */
 export async function readSplitLockStateSnapshot(
   deps: SplitLockStateSnapshotDeps,
   options?: DaemonSplitWorkflowCallOptions,
@@ -203,7 +284,10 @@ export async function readSplitLockStateSnapshot(
   try {
     const state = await readDaemon(options);
     daemonLocks = state.locked;
-  } catch {}
+  } catch {
+    // Daemon unavailable or slow: degrade to host-local lock mirror so
+    // renderer hydration preserves active local locks without rejecting.
+  }
 
   const merged = new Map<string, SplitLockStateResponse['locked'][number]>();
   for (const entry of daemonLocks) {
@@ -260,11 +344,44 @@ export function readSplitLockStateFromDaemon(
   );
 }
 
-function releaseAbandonedSplitWorkflowAcquisitionInDaemon(params: {
-  readonly projectId: string;
-  readonly worktreeId: string;
-  readonly acquisitionId: string;
-}): Promise<CorePullRequestSplitWorkflowExitResult> {
+export async function reconcileSplitWorkflowAcquisitionInDaemon(
+  params: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly acquisitionId: string;
+  },
+  options?: DaemonSplitWorkflowCallOptions,
+): Promise<DaemonSplitWorkflowReconciliation> {
+  const state = await readSplitLockStateFromDaemon(options);
+  const lock =
+    state.locked.find(
+      (entry) =>
+        entry.workspaceId === params.projectId &&
+        (entry.acquisitionId === params.acquisitionId ||
+          entry.executionAcquisitionId === params.acquisitionId),
+    ) ?? null;
+  const execution =
+    state.activeExecutions.find(
+      (entry) =>
+        entry.workspaceId === params.projectId &&
+        entry.acquisitionId === params.acquisitionId,
+    ) ?? null;
+  return {
+    acquisitionId: params.acquisitionId,
+    lock,
+    execution,
+    runId: execution?.runId ?? lock?.runId ?? null,
+  };
+}
+
+export function releaseAbandonedSplitWorkflowAcquisitionInDaemon(
+  params: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly acquisitionId: string;
+  },
+  options?: DaemonSplitWorkflowCallOptions,
+): Promise<CorePullRequestSplitWorkflowExitResult> {
   return exitSplitWorkflowInDaemon(
     {
       projectId: params.projectId,
@@ -272,7 +389,12 @@ function releaseAbandonedSplitWorkflowAcquisitionInDaemon(params: {
       acquisitionId: params.acquisitionId,
       settled: true,
     },
-    { timeoutMs: DAEMON_SPLIT_WORKFLOW_CLEANUP_TIMEOUT_MS },
+    {
+      timeoutMs: resolvedTimeoutMs(
+        options?.timeoutMs,
+        DAEMON_SPLIT_WORKFLOW_CLEANUP_TIMEOUT_MS,
+      ),
+    },
   );
 }
 
@@ -285,6 +407,7 @@ async function handleAbandonedAcquisitionError(
   },
   dispatched: boolean,
   shouldAutoRelease: boolean,
+  cleanupTimeoutMs: number | undefined,
 ): Promise<never> {
   if (!dispatched || !isAmbiguousMutationError(error)) {
     throw error;
@@ -305,7 +428,12 @@ async function handleAbandonedAcquisitionError(
     });
   }
   try {
-    await releaseAbandonedSplitWorkflowAcquisitionInDaemon(params);
+    await releaseAbandonedSplitWorkflowAcquisitionInDaemon(params, {
+      timeoutMs: resolvedTimeoutMs(
+        cleanupTimeoutMs,
+        DAEMON_SPLIT_WORKFLOW_CLEANUP_TIMEOUT_MS,
+      ),
+    });
     throw new DaemonSplitWorkflowAbandonedError(message, {
       acquisitionId: params.acquisitionId,
       releasedAcquisition: true,
@@ -342,7 +470,7 @@ export async function startSplitWorkflowInDaemon(
     return await withSplitWorkflowClient(
       'the split workflow start',
       [CORE_PULL_REQUEST_SPLIT_WORKFLOW_GRANTS.write],
-      undefined,
+      options,
       (client, signal, deadlineAt) => {
         dispatched = true;
         return client.instruction(
@@ -370,22 +498,29 @@ export async function startSplitWorkflowInDaemon(
       },
       dispatched,
       shouldAutoRelease,
+      options?.cleanupTimeoutMs,
     );
   }
 }
 
-export async function approveSplitWorkflowInDaemon(params: {
-  readonly projectId: string;
-  readonly worktreeId: string;
-  readonly operation?: string;
-}): Promise<CorePullRequestSplitWorkflowApproveResult> {
-  const acquisitionId = randomUUID();
+export async function approveSplitWorkflowInDaemon(
+  params: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly operation?: string;
+    readonly acquisitionId?: string;
+  },
+  options?: DaemonSplitWorkflowAcquireOptions,
+): Promise<CorePullRequestSplitWorkflowApproveResult> {
+  const acquisitionId = params.acquisitionId ?? randomUUID();
+  const shouldAutoRelease =
+    options?.releaseOnTimeout ?? params.acquisitionId === undefined;
   let dispatched = false;
   try {
     return await withSplitWorkflowClient(
       'the split workflow approval',
       [CORE_PULL_REQUEST_SPLIT_WORKFLOW_GRANTS.write],
-      undefined,
+      options,
       (client, signal, deadlineAt) => {
         dispatched = true;
         return client.instruction(
@@ -411,25 +546,33 @@ export async function approveSplitWorkflowInDaemon(params: {
         acquisitionId,
       },
       dispatched,
-      true,
+      shouldAutoRelease,
+      options?.cleanupTimeoutMs,
     );
   }
 }
 
-export function cancelSplitPrInDaemon(params: {
-  readonly projectId: string;
-  readonly worktreeId: string;
-}): Promise<CorePullRequestSplitWorkflowCancelResult> {
+export function cancelSplitPrInDaemon(
+  params: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly acquisitionId?: string;
+  },
+  options?: DaemonSplitWorkflowCallOptions,
+): Promise<CorePullRequestSplitWorkflowCancelResult> {
   return withSplitWorkflowClient(
     'the split workflow cancel',
     [CORE_PULL_REQUEST_SPLIT_WORKFLOW_GRANTS.write],
-    undefined,
+    options,
     (client, signal, deadlineAt) =>
       client.instruction(
         'core.pullRequest.splitWorkflow.cancel',
         {
           projectId: params.projectId,
           worktreeId: params.worktreeId,
+          ...(params.acquisitionId !== undefined
+            ? { acquisitionId: params.acquisitionId }
+            : {}),
         },
         { signal, metadata: { deadlineAt } },
       ),
@@ -472,24 +615,20 @@ export function discardSplitPrInDaemon(
     readonly projectId: string;
     readonly worktreeId: string;
   },
-  options?: DaemonSplitWorkflowCallOptions & {
-    readonly assertCanRemove?: () => void;
-  },
+  options?: DaemonSplitWorkflowCallOptions,
 ): Promise<SplitPrDiscardResponse> {
   return withSplitWorkflowClient(
     'the split map discard',
     [CORE_PULL_REQUEST_SPLIT_WORKFLOW_GRANTS.write],
     options,
-    (client, signal, deadlineAt) => {
-      options?.assertCanRemove?.();
-      return client.instruction(
+    (client, signal, deadlineAt) =>
+      client.instruction(
         'core.pullRequest.splitWorkflow.discard',
         {
           projectId: params.projectId,
           worktreeId: params.worktreeId,
         },
         { signal, metadata: { deadlineAt } },
-      );
-    },
+      ),
   );
 }

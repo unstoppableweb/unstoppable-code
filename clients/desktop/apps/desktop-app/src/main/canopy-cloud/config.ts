@@ -7,6 +7,8 @@ const CLOUD_DISPLAY_NAME = `${BRAND.displayName} Cloud`;
 export type CanopyCloudConfigErrorCode =
   | 'base-url-not-configured'
   | 'api-key-required'
+  // The local-only build profile (docs/local-only-build.md) turns the cloud
+  // off. Callers treat it like any other config error: the feature is off.
   | 'local-only-build';
 
 export class CanopyCloudConfigError extends Error {
@@ -25,6 +27,13 @@ function getBuildTimeBaseUrl(): string {
     : '';
 }
 
+/**
+ * E2E-only runtime override for the cloud base URL. The Playwright portal
+ * suite boots a real web server on a per-run port, so the E2E build must be
+ * able to re-point Canopy Cloud at launch time. Gated on the build-time
+ * `__CANOPY_E2E__` constant so production builds dead-code-eliminate the
+ * branch and never honor the env var (enforced by check:no-e2e-seams).
+ */
 function getE2eRuntimeBaseUrlOverride(): string {
   if (__CANOPY_E2E__) {
     return process.env.CANOPY_E2E_CLOUD_BASE_URL ?? '';
@@ -70,13 +79,25 @@ export function assertCanopyCloudBaseUrlProtocol(baseUrl: string): void {
   );
 }
 
+/**
+ * Whether `error` is the cloud chokepoint's local-only refusal. Handlers that
+ * the renderer calls on a timer or on mount use it to return their "off"
+ * answer instead of reporting an unexpected error on every call.
+ */
 export function isCloudOffInLocalOnlyBuild(error: unknown): boolean {
   return (
     error instanceof CanopyCloudConfigError && error.code === 'local-only-build'
   );
 }
 
+/** Whether this is a local-only build, where the cloud is off. */
+export function isCanopyCloudOffInLocalOnlyBuild(): boolean {
+  return isLocalOnlyBuild();
+}
+
 export function getCanopyCloudBaseUrl(): string {
+  // Local-only chokepoint, checked before the cache and the E2E override so
+  // the in-repo golden's mock server is never used as a cloud.
   if (isLocalOnlyBuild()) {
     throw new CanopyCloudConfigError(
       'local-only-build',

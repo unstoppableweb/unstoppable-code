@@ -1,3 +1,10 @@
+/**
+ * Draft for packages/code-graph/src/resolve/resolution-dependency-store.ts
+ *
+ * Uses the already-open graph writer and schema-v5 tables. This class never
+ * opens a database or starts a transaction: engine.ts remains the sole owner
+ * of the existing build transaction and publication boundary.
+ */
 import { createHash } from 'node:crypto';
 import {
   deleteMetadataValue,
@@ -307,6 +314,8 @@ function dependencyCoverageFor(
     }
     counts[resolver] = { rows: rowCount, sources: sourceCount };
   }
+  // Preserve the complete primary-key order while retaining only one batch.
+  // Dependency coverage can exceed the source-file closure cap by many rows.
   const firstBatch = db.prepare(`
     SELECT resolver, source_file_id, source_edge_id, dependency_kind,
       dependency_key, dependency_value
@@ -516,6 +525,11 @@ function incompleteCoverageResolvers(
   );
 }
 
+/**
+ * Writes dependency rows into the existing v5 table. Each source is reconciled
+ * independently, so only changed dependency values and removed keys are
+ * written. The only retained JS map is one source's old/new observation set.
+ */
 export class SqliteResolutionDependencyWriter implements ResolutionDependencyWriter {
   private activePass: ActiveResolverPass | null = null;
 
@@ -832,10 +846,14 @@ export class SqliteResolutionDependencyWriter implements ResolutionDependencyWri
           .length === 0
       );
     } catch {
+      // Malformed, truncated, or unknown resolver rows invalidate the marker.
+      // Compatibility is fail-closed and must never turn corruption into a
+      // trusted incremental graph.
       return false;
     }
   }
 
+  /** Snapshot/import/repository removal must call this in its writer transaction. */
   public clearRepository(repoId: string): void {
     this.db
       .prepare('DELETE FROM resolution_dependencies WHERE repository_id = ?')
@@ -846,6 +864,7 @@ export class SqliteResolutionDependencyWriter implements ResolutionDependencyWri
     );
   }
 
+  /** Any ordinary facts-only full reset invalidates capture until recaptured. */
   public invalidateMetadata(repoId: string): void {
     deleteMetadataValue(
       this.db,
@@ -853,6 +872,10 @@ export class SqliteResolutionDependencyWriter implements ResolutionDependencyWri
     );
   }
 
+  /**
+   * Engine integration must call this from its transaction `finally` block,
+   * including on rollback, so connection-local temp scopes never leak.
+   */
   public close(): void {
     this.db.exec(`
       DROP TABLE IF EXISTS temp.${VISITED_SOURCES_TEMP_TABLE};

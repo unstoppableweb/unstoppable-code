@@ -9,6 +9,7 @@ import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
 const noop = (): void => undefined;
 
+/** A host that never settles, so the lab stays on the step it shows. */
 const idleHost: AccountSignInHost = {
   runStep: () => new Promise(() => undefined),
   cancel: () => Promise.resolve(),

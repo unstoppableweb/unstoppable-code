@@ -29,22 +29,36 @@ import {
   type WorkspacePickerOption,
 } from './WorkspaceMultiSelectPicker';
 
+/**
+ * Which join flow the dialog shows: combine with other projects by creating
+ * new worktrees for their repos, or consume an existing worktree from another
+ * project. A host offers Existing worktrees only by passing its slot.
+ */
 export type AddRepositoryPickerMode = 'new-worktrees' | 'existing-worktrees';
 
+/** The host's Existing worktrees mode: its own picker and submit. */
 export interface AddRepositoryExistingWorktrees {
   readonly loading: boolean;
+  /** The picker, its loading card or its empty state. */
   readonly content: ReactNode;
   readonly canSubmit: boolean;
   readonly onSubmit: () => void;
   readonly onRefresh: () => void;
 }
 
+/**
+ * A combine the host saved earlier, still undecided or settling. While it is
+ * shown, the picker and Combine give way to its status and its own actions.
+ */
 export interface AddRepositorySavedAttempt {
   readonly intent: NoticeIntent;
   readonly title: string;
   readonly message: string;
+  /** Continue the same attempt; absent when only time or a cancel helps. */
   readonly onResume?: () => void;
+  /** The attempt is moving: Resume shows it is working. */
   readonly resuming: boolean;
+  /** Cancel the attempt and keep the worktree where it was. */
   readonly onCancel?: () => void;
   readonly cancelling: boolean;
 }
@@ -55,26 +69,45 @@ export interface AddRepositoryDialogProps<
   readonly onClose: () => void;
   readonly pickerMode: AddRepositoryPickerMode;
   readonly onPickerModeChange: (mode: AddRepositoryPickerMode) => void;
+  /** What Combine does on this host, under the mode pills. */
   readonly newWorktreesDescription: ReactNode;
   readonly workspaceOptions: readonly TOption[];
   readonly loadingOptions: boolean;
+  /** Reloads the options (and clears the selection). */
   readonly onRefreshOptions: () => void;
   readonly selectedWorkspaceIds: readonly string[];
   readonly onSelectedWorkspaceIdsChange: (ids: string[]) => void;
   readonly renderOptionIcon?: (option: TOption) => ReactNode;
   readonly onCombine: () => void;
+  /** Absent: the host offers New worktrees only, and no mode pills show. */
   readonly existingWorktrees?: AddRepositoryExistingWorktrees;
+  /** Shown under the picker once something is selected (e.g. Update mode). */
   readonly selectionAccessory?: ReactNode;
+  /** Host notices above the actions, e.g. what Combine pauses. */
   readonly notices?: ReactNode;
+  /** The host cannot accept a submit yet; its notices say why. */
   readonly submitBlocked?: boolean;
   readonly savedAttempt?: AddRepositorySavedAttempt;
   readonly submitting: boolean;
+  /**
+   * The dialog's failure, above its actions: an authored sentence, or a
+   * structured error that shows its catalog copy and recovery.
+   */
   readonly errorMessage: string | AppError | null;
+  /** The raw reason behind `Copy details`, never rendered. */
   readonly errorDetails?: string;
+  /** Repeats the failed step, only when doing so can fix it. */
   readonly onErrorRetry?: () => void;
+  /** The host's raw-detail policy for a structured error. */
   readonly errorDisplayPolicy?: AppErrorDisplayPolicy;
+  /** The host's `Report this`, rendered only beside a defect. */
   readonly renderErrorReportAction?: (error: AppError) => ReactNode;
+  /** The dismiss button's label; `Cancel` by default. */
   readonly dismissLabel?: string;
+  /**
+   * Dismissing stays possible while submitting: a host whose combine is
+   * saved server-side keeps it going after the dialog closes.
+   */
   readonly dismissWhileSubmitting?: boolean;
 }
 
@@ -92,6 +125,12 @@ const PICKER_MODE_OPTIONS: readonly SegmentedControlOption<AddRepositoryPickerMo
     },
   ];
 
+/**
+ * The Add project dialog of a worktree's Add repository action: the mode
+ * pills, the project picker with its loading and empty states, the actions
+ * and the error. Hosts own the candidate reads, the combine itself and the
+ * navigation afterwards; they gate modes by the slots they pass.
+ */
 export function AddRepositoryDialog<TOption extends WorkspacePickerOption>({
   onClose,
   pickerMode,
@@ -123,6 +162,8 @@ export function AddRepositoryDialog<TOption extends WorkspacePickerOption>({
   const cancelAttemptRef = useRef<HTMLButtonElement | null>(null);
   const dismissRef = useRef<HTMLButtonElement | null>(null);
   const attemptNoticeRef = useRef<HTMLDivElement | null>(null);
+  // The picker gives way to a saved attempt: focus moves to its first enabled
+  // action (or the notice itself) instead of staying on a control that is gone.
   const showsAttempt = savedAttempt !== undefined;
   useEffect(() => {
     if (!showsAttempt) return;
@@ -159,6 +200,7 @@ export function AddRepositoryDialog<TOption extends WorkspacePickerOption>({
   const hasSelection = existingMode
     ? existingWorktrees.canSubmit
     : selectedWorkspaceIds.length > 0;
+  // A host whose combine is not saved server-side cannot be dismissed mid-run.
   const dismissLocked = submitting && !dismissWhileSubmitting;
   const submitDisabled =
     submitting ||
@@ -311,6 +353,7 @@ export function AddRepositoryDialog<TOption extends WorkspacePickerOption>({
         {!savedAttempt && hasSelection ? selectionAccessory : null}
         {notices}
 
+        {/* Command output can name paths and branches. */}
         <ErrorBanner
           errorSource="add-repo-to-worktree-modal-error"
           className=""

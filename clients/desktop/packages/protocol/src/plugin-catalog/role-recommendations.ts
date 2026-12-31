@@ -1,8 +1,13 @@
 import type { ProfileRoleId } from './index';
 
+/** Default used by Getting Started when the user has not saved a role. */
 export const DEFAULT_PLUGIN_RECOMMENDATION_ROLE: ProfileRoleId =
   'software-engineer';
 
+/**
+ * Outcome-oriented plugin shortlists shared by Getting Started and plugin
+ * discovery. Names are stable curated-catalog names, not display labels.
+ */
 export const ROLE_PLUGIN_RECOMMENDATIONS: Readonly<
   Record<ProfileRoleId, readonly string[]>
 > = {

@@ -8,6 +8,8 @@ export interface ProjectAppearance {
   readonly color?: string;
 }
 
+// Local display choices only. Desktop already saves colors in workspace
+// metadata. A cloud creation color is a fallback until settings are saved.
 const prefix = 'canopy:project-badge:v1:';
 const cache = new Map<string, ProjectAppearance | undefined>();
 const subscribers = new Set<() => void>();
@@ -23,7 +25,9 @@ function read(key: string): ProjectAppearance | undefined {
           color: WORKSPACE_COLOR_PALETTE.find((value) => value === color),
         };
       }
-    } catch {}
+    } catch {
+      // Storage can be unavailable in a restricted browser.
+    }
     cache.set(key, choice);
   }
   return cache.get(key);
@@ -44,11 +48,14 @@ function subscribe(notify: () => void): () => void {
   };
 }
 
+// Local project IDs can be reused after deletion.
 export function clearProjectAppearance(id: string): void {
   const key = prefix + id;
   try {
     localStorage.removeItem(key);
-  } catch {}
+  } catch {
+    // At least forget the previous project's icon in this window.
+  }
   cache.set(key, undefined);
   subscribers.forEach((notify) => notify());
 }
@@ -62,7 +69,9 @@ export function saveProjectAppearance(
   const glyph = choice.glyph ?? 'folder';
   try {
     localStorage.setItem(key, glyph + '/' + (choice.color ?? ''));
-  } catch {}
+  } catch {
+    // Keep the choice in this window for the session.
+  }
   cache.set(key, { ...choice, glyph });
   subscribers.forEach((notify) => notify());
 }

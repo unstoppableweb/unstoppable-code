@@ -13,6 +13,22 @@ import { boundedRecord } from '../../bounded-record';
 import { inherentOperationErrorSchema } from '../shared';
 import { SelectionRefOwnerSchema } from '../../../plugins/selection-ref-owner';
 
+// ---------------------------------------------------------------------------
+// Desktop Invocable Inventory on core-daemon (CAN-9911).
+//
+// `core-daemon` is the single writer of `<data>/invocable-inventory-cache.json`.
+// It builds, caches, and filters the desktop slash-invocable inventory from
+// local skills, plugins-cache.json, installed-item disable policy, and
+// inherited Cursor capabilities, and resolves per-tab invocation tokens.
+//
+// Only Electron main's proven peer holds
+// `core.catalog.invocableInventory.manage`; renderer windows, the CLI, the
+// Remote Control bridge, and other same-user peers never receive this grant.
+// Portable DTOs carry zero host paths: project-scoped Claude plugin settings
+// arrive as a canonical path SHA-256 hash plus boolean enable overrides.
+// ---------------------------------------------------------------------------
+
+/** Only the launching desktop's proven peer holds this grant. */
 export const CORE_CATALOG_INVOCABLE_INVENTORY_GRANT =
   'core.catalog.invocableInventory.manage' as const;
 
@@ -208,6 +224,13 @@ export const InvocableInventoryTombstonesSchema = z.strictObject({
     .optional(),
 });
 
+/**
+ * Path-free project scope for Claude Code project/local plugin settings:
+ * `projectPathHash` is the SHA-256 of the canonicalized checkout root so the
+ * daemon can match `installed_plugins.json` entries without receiving any host
+ * path, and `enabledPlugins` carries the merged `.claude/settings.local.json`
+ * over `.claude/settings.json` boolean overrides.
+ */
 export const InvocableInventoryClaudeProjectScopeSchema = z.strictObject({
   projectPathHash: sha256Hex,
   enabledPlugins: boundedRecord(
@@ -218,8 +241,11 @@ export const InvocableInventoryClaudeProjectScopeSchema = z.strictObject({
 
 export const CatalogInvocableInventoryLoadParamsSchema = z.strictObject({
   providerType: InvocableInventoryProviderSchema.nullable(),
+  /** When false, returns the persisted/in-memory cache without kicking off a rebuild. */
   allowBackgroundRebuild: z.boolean().optional(),
+  /** When true, omits disabled-item filtering (used by raw cache readers). */
   includeDisabled: z.boolean().optional(),
+  /** Optional host-observed disabled plugins (for example Codex CLI state). */
   extraDisabledPluginRefs: z
     .array(InvocableInventoryPluginRefSchema)
     .max(MAX_EXTRA_DISABLED_PLUGIN_REFS)
@@ -233,12 +259,18 @@ export const CatalogInvocableInventoryLoadResultSchema = z.strictObject({
   rebuilding: z.boolean(),
   builtAt: timestampText.optional(),
   inheritedFingerprint: sha256Hex.optional(),
+  /** True when a background inherited-Cursor fingerprint check was scheduled. */
   inheritedRecheckPending: z.boolean().optional(),
 });
 
 export const CatalogInvocableInventoryRefreshParamsSchema = z.strictObject({
   reason: z.string().min(1).max(128).optional(),
+  /**
+   * When false, awaits an already-running rebuild or returns the current cache
+   * if fresh instead of forcing a new rebuild. Defaults to true.
+   */
   force: z.boolean().optional(),
+  /** Optional host-observed disabled plugins (for example Codex CLI state). */
   extraDisabledPluginRefs: z
     .array(InvocableInventoryPluginRefSchema)
     .max(MAX_EXTRA_DISABLED_PLUGIN_REFS)
@@ -264,6 +296,7 @@ export const CatalogInvocableInventoryResolveParamsSchema = z.strictObject({
     .array(InvocableInventoryPluginRefSchema)
     .max(MAX_EXTRA_DISABLED_PLUGIN_REFS)
     .optional(),
+  /** Skill keys (`<sourceId>/<skillName>`) excluded by host workspace/org context. */
   excludedSkillKeys: z.array(shortText).max(MAX_EXCLUDED_SKILLS).optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
@@ -275,16 +308,23 @@ export const CatalogInvocableInventoryResolveResultSchema = z.strictObject({
 
 const chatIdText = z.string().min(1).max(256);
 
+/** One chat's composer `/` menu (CAN-9911): its canonical scope, never a host path. */
 export const CatalogInvocableInventoryChatListParamsSchema = z.strictObject({
   scope: z.strictObject({ workspaceId: chatIdText, worktreeId: chatIdText }),
   chatId: chatIdText,
+  /**
+   * Whether the worktree's saved discovery is read: false for a standalone
+   * chat (a Work Entry) and for a caller without the worktree read.
+   */
   readWorktreeDiscovery: z.boolean(),
+  /** Refused when it is not the chat's own inventory provider. */
   providerType: InvocableInventoryProviderSchema.optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
 const optionText = z.string().max(65_536);
 
+/** One menu row, in desktop menu order (the Remote Control editor row). */
 export const InvocableInventoryChatOptionSchema = z.strictObject({
   name: z.string().min(1).max(65_536),
   description: optionText.optional(),
@@ -305,7 +345,9 @@ export const CatalogInvocableInventoryChatListResultSchema = z.strictObject({
   stale: z.boolean(),
   rebuilding: z.boolean(),
   builtAt: timestampText.optional(),
+  /** Rows were cut to fit the Remote Control result budget. */
   truncated: z.literal(true).optional(),
+  /** Mods the chat's discovery forecast to skip; dropped first when over budget. */
   skippedMods: z
     .array(z.strictObject({ pluginId: shortText, reason: boundedText }))
     .max(MAX_SELECTION_ITEMS)
@@ -320,6 +362,7 @@ export const CatalogInvocableInventoryChatResolveParamsSchema = z.strictObject({
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
+/** The row's insert text; `enable` (own selections plus the row, and what they extend) when not yet run. */
 export const CatalogInvocableInventoryChatResolveResultSchema = z.strictObject({
   insertText: z.string().min(1).max(1_024),
   invocationKey: z.string().min(1).max(1_024),

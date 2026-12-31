@@ -19,6 +19,8 @@ import {
 } from '../supervision/owned-child';
 
 const linux = process.platform === 'linux';
+// The native suite fails rather than skips on both POSIX hosts: its build in
+// beforeAll throws when the addon cannot be built.
 const posix = linux || process.platform === 'darwin';
 const posixDescribe = posix ? describe : describe.skip;
 const os: 'darwin' | 'linux' = linux ? 'linux' : 'darwin';
@@ -28,8 +30,14 @@ const BUILD = path.resolve(
 );
 const MODULE = path.resolve(__dirname, '../supervision/owned-child.ts');
 const ENV = { PATH: '/usr/bin:/bin' };
+// `$1` receives the descendant PID; the descendant ignores SIGTERM.
 const TREE = `trap '' TERM; /bin/sh -c 'trap "" TERM; n=0; while [ ! -f "$1" ] && [ "$n" -lt 600 ]; do /bin/sleep 0.05; n=$((n+1)); done' sh "$2" & echo $! > "$1";`;
 
+/**
+ * Test-only addon: leak() opens /dev/null without FD_CLOEXEC; subreaper()
+ * (Linux) makes the caller adopt orphans it never reaps, as a container's
+ * PID 1 or a CLI running as PID 1 does.
+ */
 const PROBE = `#include <node_api.h>
 #include <fcntl.h>
 #ifdef __linux__
@@ -74,6 +82,7 @@ NAPI_MODULE_INIT() {
 
 let dir = '';
 let addon = '';
+/** Fixture PIDs; the fallback stop below only ever targets these. */
 const fixtures = new Set<number>();
 const stops = new Map<number, string>();
 const rawCleanups = new Set<() => unknown>();
@@ -88,6 +97,11 @@ function present(pid: number): boolean {
   }
 }
 
+/**
+ * Independent observation; '' once the PID is gone (reaped, not a zombie).
+ * `start` names one process: a reused PID has another. Linux reads /proc,
+ * which minimal images have without `ps`.
+ */
 function ps(pid: number, column: 'stat' | 'pgid' | 'start'): string {
   if (linux) return proc(pid)[{ stat: 0, pgid: 2, start: 19 }[column]] ?? '';
   try {
@@ -101,6 +115,11 @@ function ps(pid: number, column: 'stat' | 'pgid' | 'start'): string {
   }
 }
 
+/**
+ * Linux /proc/<pid>/stat fields after the command name, in one read: state,
+ * ppid, pgrp, ... num_threads (index 17), itrealvalue, starttime (19).
+ * Empty once the PID is gone.
+ */
 function proc(pid: number): string[] {
   try {
     const text = readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -110,6 +129,7 @@ function proc(pid: number): string[] {
   }
 }
 
+/** Linux: gone, or a zombie none of whose threads still runs. */
 function finished(pid: number): boolean {
   const fields = proc(pid);
   return (
@@ -126,16 +146,23 @@ async function until(check: () => boolean, ms = 3000): Promise<void> {
   }
 }
 
+/** Already absent, not even a zombie: a released root is reaped. */
 function gone(pid: number): void {
   expect(ps(pid, 'stat')).toBe('');
   expect(present(pid)).toBe(false);
 }
 
+/**
+ * A stopped group member. Darwin cleanup waits for the group to be reaped;
+ * Linux cleanup ignores exited members, whose reaping is up to whichever
+ * process adopted them.
+ */
 function dead(pid: number): void {
   if (linux) expect(finished(pid)).toBe(true);
   else gone(pid);
 }
 
+/** Still to clean up: on Linux until it exits, on Darwin until it is reaped. */
 const lingering = (pid: number): boolean =>
   linux ? !finished(pid) : present(pid);
 
@@ -155,6 +182,7 @@ async function descendantOf(file: string): Promise<number> {
 }
 
 let probeFile = '';
+/** Builds PROBE once per suite and returns its path. */
 function probe(): string {
   if (probeFile) return probeFile;
   const source = path.join(dir, 'probe.c');
@@ -179,6 +207,10 @@ function probe(): string {
   return out;
 }
 
+/**
+ * Test-only executable: its main thread exits and a sibling thread runs until
+ * the file named by argv[1] exists, at most 30 s.
+ */
 const THREADED = `#define _POSIX_C_SOURCE 200809L
 #include <pthread.h>
 #include <time.h>
@@ -209,6 +241,7 @@ function threaded(): string {
 const services = (): Runtime.PlatformOwnedChildServices =>
   createOwnedChildServices({ os, nativePath: addon });
 
+/** Spawns `sh -c "<TREE> <tail>"`; returns the owned root and its descendant. */
 async function tree(
   tail: string,
 ): Promise<[Runtime.PlatformOwnedChild, number]> {
@@ -250,6 +283,7 @@ function thrown(run: () => unknown): unknown {
 beforeAll(() => {
   dir = mkdtempSync(path.join(tmpdir(), 'owned-child-'));
   if (!posix) return;
+  // A per-suite output: parallel suites never share a build file.
   addon = path.join(dir, 'core-owned-child.node');
   execFileSync(process.execPath, [BUILD, '--out', addon], { stdio: 'pipe' });
 }, 60_000);
@@ -258,11 +292,14 @@ afterEach(async () => {
   for (const child of Array.from(children))
     await child.terminate().catch(() => undefined);
   children.clear();
+  // Fixture-owned files request self-exit; no post-reap PID is signal authority.
   stops.forEach((file) => writeFileSync(file, ''));
   rawCleanups.forEach((cleanup) => {
     try {
       cleanup();
-    } catch {}
+    } catch {
+      /* already released */
+    }
   });
   rawCleanups.clear();
   await until(() => Array.from(fixtures).every((pid) => !lingering(pid)));
@@ -384,6 +421,7 @@ describe('unsupported hosts', () => {
 });
 
 posixDescribe(`${os} owned child`, () => {
+  // macOS too: an Endpoint Security exec denial surfaces only as EPERM.
   it('reports closed spawn errnos for absent and non-executable roots', async () => {
     const absent = await rejection(() =>
       services().spawn({
@@ -435,6 +473,7 @@ posixDescribe(`${os} owned child`, () => {
     let closeStderr = (): void => closeSync(fd);
     rawCleanups.add(() => closeStderr());
 
+    // No Socket (and therefore no libuv read) exists until after root exit.
     await until(() => get(native.observe(handle), 'state') === 'exited');
     expect(native.observe(handle)).toEqual({
       state: 'exited',
@@ -466,6 +505,7 @@ posixDescribe(`${os} owned child`, () => {
     });
     children.add(child);
     expect(child.stderr).toBeDefined();
+    // Adapter coverage: Socket may buffer before this listener is attached.
     await expect(child.exited).resolves.toEqual({ code: 7, signal: null });
     const chunks: Buffer[] = [];
     const ended = new Promise<void>((resolve, reject) => {
@@ -481,10 +521,12 @@ posixDescribe(`${os} owned child`, () => {
   it('holds an exited root until its TERM-ignoring group is gone', async () => {
     const [child, descendant] = await tree('exit 17');
     await expect(child.exited).resolves.toEqual({ code: 17, signal: null });
+    // Root exited but unreaped: its PID, and so its group ID, stays reserved.
     expect(ps(child.pid, 'stat')).toMatch(/^Z/);
     expect(ps(descendant, 'pgid')).toBe(String(child.pid));
     expect(present(descendant)).toBe(true);
 
+    // libuv reaps only its own children, never this root.
     for (let round = 0; round < 8; round++)
       await new Promise<void>((resolve, reject) =>
         spawn('/bin/sh', ['-c', 'exit 0'])
@@ -523,6 +565,7 @@ posixDescribe(`${os} owned child`, () => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(present(child.pid) && present(descendant)).toBe(true);
 
+    // The daemon's own later exit, simulated through fixture control.
     const stop = stops.get(descendant);
     if (!stop) throw new Error('missing fixture control');
     writeFileSync(stop, '');
@@ -531,6 +574,7 @@ posixDescribe(`${os} owned child`, () => {
   });
 
   it('refuses to commit an exited root and rolls back its group', async () => {
+    // Root exit between readiness and commit must not disown its group.
     const [child, descendant] = await tree('exit 0');
     await child.exited;
     expect(thrown(() => child.commit())).toEqual(typed('failed_precondition'));
@@ -541,6 +585,7 @@ posixDescribe(`${os} owned child`, () => {
   });
 
   it('restores default signal dispositions in the root', async () => {
+    // Node ignores SIGPIPE; a shell cannot un-ignore an inherited ignore.
     const child = await services().spawn({
       executable: '/bin/sh',
       args: ['-c', 'kill -PIPE $$; exit 0'],
@@ -604,6 +649,9 @@ posixDescribe(`${os} owned child`, () => {
   });
 
   it('passes the root no descriptor above stderr', async () => {
+    // Node marks the descriptors it creates or inherits CLOEXEC, so only
+    // native code (Electron, another addon) leaves one inheritable: this probe
+    // stands in for it.
     const native = { exports: {} };
     process.dlopen(native, probe());
     const call = (name: string, ...args: unknown[]): unknown => {
@@ -614,6 +662,7 @@ posixDescribe(`${os} owned child`, () => {
     const leaked = Number(call('leak'));
     try {
       expect(leaked).toBeGreaterThan(2);
+      // FD_CLOEXEC is clear: a plain posix_spawn would pass it on.
       expect(call('flags', leaked)).toBe(0);
       const out = path.join(dir, 'fds');
       const child = await services().spawn({
@@ -629,6 +678,7 @@ posixDescribe(`${os} owned child`, () => {
       });
       children.add(child);
       await expect(child.exited).resolves.toEqual({ code: 0, signal: null });
+      // stderr is visible to the check; the leaked descriptor is not.
       expect(readFileSync(out, 'utf8')).toBe('0 1\n');
     } finally {
       closeSync(leaked);
@@ -648,12 +698,14 @@ posixDescribe(`${os} owned child`, () => {
     expect(started).not.toBe('');
     writeFileSync(stop, '');
     await expect(child.exited).resolves.toEqual({ code: 0, signal: null });
+    // Exited yet unreaped: the same process, not absence or a successor.
     expect(ps(child.pid, 'stat')).toMatch(/^Z/);
     expect(ps(child.pid, 'start')).toBe(started);
     await child.terminate();
     gone(child.pid);
   });
 
+  // Linux lists the group from /proc; Darwin's listing is a kernel snapshot.
   const linuxIt = linux ? it : it.skip;
 
   linuxIt(
@@ -695,6 +747,7 @@ posixDescribe(`${os} owned child`, () => {
       const [root, descendant] = stdout.split(' ').map(Number);
       fixtures.add(root);
       fixtures.add(descendant);
+      // The killed descendant was left a zombie of the host, yet the stop held.
       expect([code, stdout.split(' ').slice(2).join(' ')]).toEqual([
         0,
         'adopted',
@@ -705,6 +758,8 @@ posixDescribe(`${os} owned child`, () => {
   linuxIt(
     'stops the members of an exited uncommitted root before reaping it',
     async () => {
+      // A /proc scan can miss a process forked during it, so the group is
+      // signaled before an empty scan is trusted.
       const module = { exports: {} };
       process.dlopen(module, addon);
       const native: Record<string, (...args: unknown[]) => unknown> =
@@ -725,6 +780,7 @@ posixDescribe(`${os} owned child`, () => {
       stops.delete(member);
       await until(() => get(native.observe(handle), 'state') === 'exited');
       expect(present(member)).toBe(true);
+      // No stopGroup: release alone ends the member and then reaps the root.
       await until(() => native.release(handle) === true);
       dead(member);
     },
@@ -733,6 +789,8 @@ posixDescribe(`${os} owned child`, () => {
   linuxIt(
     'counts a member whose exited main thread leaves a live thread',
     async () => {
+      // /proc lists only the thread-group leader, which turns zombie while
+      // its other threads still run.
       const program = threaded();
       const module = { exports: {} };
       process.dlopen(module, addon);
@@ -758,6 +816,7 @@ posixDescribe(`${os} owned child`, () => {
       fixtures.add(Number(get(spawned, 'pid')));
       rawCleanups.add(() => native.rollbackSync(handle));
       const member = await descendantOf(file);
+      // Zombie leader, one other thread.
       await until(() => {
         const fields = proc(member);
         return fields[0] === 'Z' && fields[17] === '2';
@@ -812,6 +871,7 @@ posixDescribe(`${os} owned child`, () => {
     };
     const copy = path.join(dir, 'second.node');
     copyFileSync(addon, copy);
+    // Same file twice (two service compositions) and a separately built copy.
     const loads = [load(addon), load(addon), load(copy)];
     const handleOf = (
       native: Record<string, (...args: unknown[]) => unknown>,
@@ -846,6 +906,7 @@ posixDescribe(`${os} owned child`, () => {
             'ERR_OWNED_CHILD_HANDLE',
           );
       });
+      // Later loads left earlier handles valid.
       expect(native.observe(handles[n])).toEqual({ state: 'running' });
     });
     loads.forEach((native, n) => {
@@ -858,6 +919,7 @@ posixDescribe(`${os} owned child`, () => {
       );
     });
 
+    // Native refusal, independent of the adapter's own exit observation.
     const [native] = loads;
     const handleSpawn = native.spawn(
       '/bin/sh',
@@ -868,6 +930,9 @@ posixDescribe(`${os} owned child`, () => {
     const handle = handleOf(native, handleSpawn);
     await until(() => get(native.observe(handle), 'state') === 'exited');
     expect(code(() => native.commit(handle))).toBe('ERR_OWNED_CHILD_EXITED');
+    // A group left with only its exited root has nothing to stop; Darwin
+    // refuses a group signal to it with EPERM rather than ESRCH, and Linux
+    // signals the zombie root successfully.
     expect(ps(Number(get(handleSpawn, 'pid')), 'stat')).toMatch(/^Z/);
     expect(native.members(handle)).toBe(0);
     expect(code(() => native.stopGroup(handle))).toBe(true);
@@ -882,6 +947,7 @@ posixDescribe(`${os} owned child`, () => {
         .spawn({ executable: '/bin/sh', args: ['-c', ${JSON.stringify(TREE)} + ' ' + tail, 'sh', file, file + '.stop'], environment: { PATH: '/usr/bin:/bin' } });
       process.stdout.write(String(child.pid));
       const { readFileSync } = await import('node:fs');
+      // The shell creates the file before writing the PID: wait for the PID.
       const written = () => { try { return /^[0-9]+$/.test(readFileSync(file, 'utf8').trim()); } catch { return false; } };
       while (!written()) await new Promise((r) => setTimeout(r, 10));
       if (mode.startsWith('commit')) child.commit();
@@ -938,16 +1004,7 @@ posixDescribe(`${os} owned child`, () => {
       async (mode) => {
         const { code, root, descendant } = await host('wait', mode);
         expect(code).toBe(mode === 'commit' ? 0 : 3);
-        let state = '';
-        await until(() => {
-          state = ps(root, 'stat');
-          return /^S/.test(state);
-        }).catch((cause: unknown) => {
-          throw new Error(
-            `Expected daemon ${root} to sleep, last state: ${state || '<missing>'}`,
-            { cause },
-          );
-        });
+        expect(ps(root, 'stat')).toMatch(/^S/);
         expect(present(descendant)).toBe(true);
         const stop = stops.get(descendant);
         if (!stop) throw new Error('missing fixture control');
@@ -1281,6 +1338,8 @@ describe('controlled native failures', () => {
       expect(b.native.spawn).not.toHaveBeenCalled();
     });
 
+    // CAN-5771 D19: the plain Windows spawn carries the owner handoff on its
+    // private stdin pipe, as on POSIX; no launcher channel is involved.
     it.each([
       [
         'an owner handoff',
@@ -1292,6 +1351,7 @@ describe('controlled native failures', () => {
       'passes %s on stdin to the plain native spawn once',
       async (_, stdin) => {
         const b = backend('win32');
+        // A channel-capable backend: the plain spawn still never uses it.
         const spawnChannel = jest.fn();
         Object.assign(b.native, {
           spawnChannel,
@@ -1471,6 +1531,7 @@ describe('controlled native failures', () => {
       expect(b.native.spawn).not.toHaveBeenCalled();
     });
 
+    // L1 intentionally extends the native launch contract, not admission.
     it('refuses missing channel exports without claiming ownership loss', async () => {
       const b = backend('linux');
       await expect(b.services.spawnWithChannel(request)).rejects.toMatchObject({

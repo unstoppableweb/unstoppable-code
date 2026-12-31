@@ -78,6 +78,7 @@ async function requirePrivateRuntime(
   }
 }
 
+/** Restart intent only. Never open the W5 log while a normal daemon may still be exiting. */
 async function writeRecoveryRequest(dataRoot: string): Promise<void> {
   const runtime = join(dataRoot, 'runtime');
   const file = await open(
@@ -96,6 +97,7 @@ async function writeRecoveryRequest(dataRoot: string): Promise<void> {
   await flushDirectory(runtime);
 }
 
+/** One private cold invocation. No ordinary graph, publication, lease or SHARED presence. */
 export async function runDaemonW5Recovery(
   options: DaemonW5RecoveryOptions,
 ): Promise<void> {
@@ -142,6 +144,7 @@ export async function runDaemonW5Recovery(
   let failed = false;
   try {
     const endpointName = `w5-recovery-${options.nonce}`;
+    // A socket on POSIX; Windows binds the owner-only named pipe.
     const bound =
       endpoints.semantics === 'filesystem-socket'
         ? await endpoints.bind(endpoints.address({ dataRoot, endpointName }))
@@ -158,6 +161,7 @@ export async function runDaemonW5Recovery(
       },
       principalFor: () => 'interface',
       phaseDeadlineMs: 5000,
+      // The whole drain, abort grace included, ends inside the phase (CAN-9910).
       shutdownTimeoutMs: 4000,
       modules: [
         defineRuntimeModule({
@@ -191,6 +195,7 @@ export async function runDaemonW5Recovery(
                   await writeRecoveryRequest(dataRoot);
                   return { state: 'prepared' } as const;
                 } catch {
+                  // Includes exclusive-create collisions and uncertain flushes.
                   return {
                     state: 'refused',
                     reason: 'request-unavailable',
@@ -219,6 +224,8 @@ export async function runDaemonW5Recovery(
                     request,
                     {
                       os: options.os,
+                      // Windows has no host registration: the startup claim and
+                      // EXCLUSIVE root presence fence every current host (CAN-10396).
                       ...(options.os === 'win32' && {
                         windowsFence: WINDOWS_FENCE,
                       }),
@@ -322,6 +329,7 @@ export async function runDaemonW5Recovery(
     } catch (error) {
       errors.push(error);
     }
+    // Drain/cancel handlers before confirming that their last cold worker exited.
     try {
       if (runtime) {
         const report = await runtime.shutdown('W5 recovery ended');
@@ -340,11 +348,13 @@ export async function runDaemonW5Recovery(
     }
     if (host && host.runningWorkerCount !== 0)
       errors.push(new W5MaintenanceRefusedError('writer-exit-unconfirmed'));
+    // Any unconfirmed cleanup keeps admission held; no ordinary serving follows.
     if (errors.length === 1) throw errors[0];
     if (errors.length > 1)
       throw Object.assign(new Error('Recovery cleanup is uncertain.'), {
         errors,
       });
+    // Cold recovery may have removed the inherited socket under exclusion.
     const preserveEndpointBind =
       inheritedEndpointBind &&
       (endpoints.semantics === 'filesystem-socket'

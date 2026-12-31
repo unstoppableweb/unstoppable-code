@@ -31,6 +31,14 @@ import { assertWritableScope } from '../lib/read-only-scope';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
 
+/*
+ * `file-annotations:*` compatibility handlers: host-path projections of the
+ * `core.annotation.*` operations on the desktop dispatcher. Each handler keeps
+ * its existing input checks and errors and calls with only the grant its
+ * operation needs. The core.annotation adapter publishes each committed write
+ * to the windows these handlers serve.
+ */
+
 type AnnotationDispatcher = Pick<
   DesktopCanopyDispatcher,
   'query' | 'instruction'
@@ -46,6 +54,7 @@ function validateScope(request: { projectId: string; worktreeId: string }): {
   return { projectId: request.projectId, worktreeId: request.worktreeId };
 }
 
+/** The renderer's base revision; a malformed one is refused, not ignored. */
 function expectedRevision(value: unknown): number | undefined {
   if (value === undefined) return undefined;
   if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
@@ -53,6 +62,7 @@ function expectedRevision(value: unknown): number | undefined {
   throw new Error('Invalid expectedRevision');
 }
 
+/** A write that was installed but whose folder flush failed after. */
 function isOutcomeUnknown(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError &&
@@ -98,6 +108,8 @@ export async function saveFileAnnotationsForIpc(
     throw new Error('Invalid file annotation document.');
   }
   const projection = await createHostAnnotationProjection(scope);
+  // Prove the data-root spelling before exact projection. Otherwise a
+  // second live alias would turn an in-project path into a host handle.
   const incoming = await annotationDataRootPaths(
     getDataDir(),
     hostPlatformOperatingSystem(),
@@ -124,6 +136,8 @@ export async function saveFileAnnotationsForIpc(
     return toHostFileAnnotationDocument(document, projection);
   } catch (error) {
     if (!isOutcomeUnknown(error)) throw error;
+    // Answered as data, which neither preload's error cache nor Remote
+    // Control can drop: the save is installed but its flush failed.
     const stored = await dispatcher
       .query(
         'core.annotation.document.get',
@@ -131,6 +145,9 @@ export async function saveFileAnnotationsForIpc(
         { caller: annotationCaller(caller, 'read') },
       )
       .catch(() => undefined);
+    // Unreadable too: answer what was sent at the revision it was based on, so
+    // the hook retires the edit and its next save's revision check is refused
+    // and re-reads, instead of replaying the edit over a newer write.
     return {
       ...(stored
         ? toHostFileAnnotationDocument(stored.document, projection)
@@ -175,6 +192,10 @@ export async function appendFileAnnotationsForIpc(
     return toHostFileAnnotationDocument(document, projection);
   } catch (error) {
     if (!isOutcomeUnknown(error)) throw error;
+    // Installed but not flushed: answer the stored document, so the caller
+    // reports it applied and has no reason to retry it with fresh ids.
+    // shortcut: if this re-read fails too it rejects as before, and a retry
+    // can duplicate; see CAN-7920.
     const stored = await dispatcher
       .query(
         'core.annotation.document.get',

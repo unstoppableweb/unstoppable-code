@@ -48,11 +48,21 @@ import {
 } from '@canopy/protocol/memory-sync';
 import { z } from 'zod';
 
+/*
+ * The memory sync HTTP API (design §7) as the engine calls it. The host
+ * supplies the raw request (base URL, bearer key, fetch); this module adds the
+ * protocol headers, refuses to send what the contract would refuse, checks
+ * every answer against its schema, and turns every failure into what the
+ * engine should do next. Nothing here throws.
+ */
+
 export interface MemorySyncHttpRequest {
   method: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  /** Path and query, from `MEMORY_SYNC_ROUTES`. */
   path: string;
   headers: Readonly<Record<string, string>>;
   body?: string;
+  /** A longer answer is refused unread. */
   maxResponseBytes: number;
   timeoutMs: number;
   signal?: AbortSignal;
@@ -60,18 +70,25 @@ export interface MemorySyncHttpRequest {
 
 export interface MemorySyncHttpResponse {
   status: number;
+  /** The parsed JSON body; undefined when there was none or it was not JSON. */
   body: unknown;
   retryAfterMs?: number;
 }
 
+/** Rejects when the request did not complete (network, timeout, abort). */
 export type MemorySyncHttp = (
   request: MemorySyncHttpRequest,
 ) => Promise<MemorySyncHttpResponse>;
 
+/** Why a call failed, as what the engine does about it. */
 export type MemorySyncFailure =
+  /** The network, the server, ingest switched off, a rate limit: wait. */
   | { kind: 'retry'; code: string; retryAfterMs?: number }
+  /** The device session is unknown: register again, then retry. */
   | { kind: 'register'; code: MemorySyncErrorCode }
+  /** The cursor is gone: take a snapshot. */
   | { kind: 'snapshot'; code: MemorySyncErrorCode }
+  /** A compare-and-set or lease refusal: pull, then decide. */
   | {
       kind: 'conflict';
       code: MemorySyncErrorCode;
@@ -79,12 +96,19 @@ export type MemorySyncFailure =
       noteIds?: readonly string[];
       retryAfterMs?: number;
     }
+  /** Sync is off for the account: replicas pause and keep working. */
   | { kind: 'paused'; code: MemorySyncErrorCode }
+  /** The project keeps its memory on its devices. */
   | { kind: 'device_only'; code: MemorySyncErrorCode }
+  /** The scope was deleted from the cloud. */
   | { kind: 'scope_deleted'; code: MemorySyncErrorCode }
+  /** This engine must stop: another session, another account, no access. */
   | { kind: 'stop'; code: string }
+  /** The server needs a newer client (426). */
   | { kind: 'update_required'; minimumProtocolVersion?: number }
+  /** Memory sync is not available to this account (404, rollout off). */
   | { kind: 'unavailable' }
+  /** The server refused the request as it is; sending it again won't help. */
   | { kind: 'refused'; code: string };
 
 export type MemorySyncResult<Value> =
@@ -151,6 +175,7 @@ function failureForError(
   }
 }
 
+/** What a non-2xx answer asks of the engine. */
 export function memorySyncFailureForResponse(
   response: MemorySyncHttpResponse,
 ): MemorySyncFailure {
@@ -161,6 +186,7 @@ export function memorySyncFailureForResponse(
     response.retryAfterMs === undefined
       ? {}
       : { retryAfterMs: response.retryAfterMs };
+  // Rollout off: the routes answer 404 without a code.
   if (status === 404) return { kind: 'unavailable' };
   if (status === 401 || status === 403) {
     return { kind: 'stop', code: 'unauthorized' };
@@ -178,6 +204,7 @@ const SMALL_RESPONSE_MAX_BYTES = 1024 * 1024;
 
 export interface MemorySyncTransport {
   readonly accountId: string;
+  /** The device session writes carry; set by registration. */
   setDeviceSession(sessionId: string | null): void;
   register(
     request: MemoryDeviceRegisterRequest,
@@ -195,9 +222,11 @@ export interface MemorySyncTransport {
   ): Promise<
     MemorySyncResult<z.output<typeof MemorySyncSettingsResponseSchema>>
   >;
+  /** The account's per-project modes (design §22). */
   projectSettings(
     signal?: AbortSignal,
   ): Promise<MemorySyncResult<MemoryProjectSettingList>>;
+  /** Sets "keep memory on this device" for one project, on every device. */
   setProjectSetting(
     projectId: string,
     mode: 'sync' | 'device_only',
@@ -263,9 +292,14 @@ export interface MemorySyncTransport {
     request: z.output<typeof MemoryRestoreRequestSchema>,
     signal?: AbortSignal,
   ): Promise<MemorySyncResult<MemoryCommitResponse>>;
+  /**
+   * "Delete from the cloud": every scope and device of the account, and
+   * sync off. The device session ends with it.
+   */
   purge(signal?: AbortSignal): Promise<MemorySyncResult<unknown>>;
 }
 
+/** A 204 has no body; any 2xx answer is the acknowledgement. */
 const NoContentSchema = z.unknown();
 
 interface CallSpec<Response> {
@@ -274,9 +308,11 @@ interface CallSpec<Response> {
   body?: unknown;
   requestSchema?: z.ZodType;
   responseSchema: z.ZodType<Response>;
+  /** Writes carry the device session once there is one. */
   write: boolean;
   maxResponseBytes?: number;
   timeoutMs?: number;
+  /** An answer about something else is no answer. */
   accept?: (value: Response) => boolean;
 }
 
@@ -580,6 +616,7 @@ export function createMemorySyncTransport(
         },
         signal,
       );
+      // The purge deletes the account's devices, this session among them.
       if (purged.ok) deviceSessionId = null;
       return purged;
     },

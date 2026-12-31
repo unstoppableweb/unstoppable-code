@@ -54,12 +54,18 @@ import { Tooltip } from '@canopy/ui-shared';
 import { Button } from '@canopy/ui-shared/components';
 import { CloseIcon as AppCatalogCloseIcon } from '@canopy/ui-shared/icons/AppIcons';
 
+/**
+ * What Settings' trigger list needs beyond the document (CAN-5782): whether
+ * a package installed it, and how many workflow pages run it as a step. The
+ * editor's document projection carries neither.
+ */
 export interface PipelineSettingsTriggerFacts {
   readonly packageInstalled: boolean;
   readonly workflowCallers: number;
 }
 
 interface PipelineSettingsPanelProps {
+  /** The pipeline list's facts for the trigger list (CAN-5782). */
   triggerFacts?: PipelineSettingsTriggerFacts;
   pipeline: Pipeline;
   onUpdateField: (field: keyof Pipeline, value: unknown) => void;
@@ -67,7 +73,9 @@ interface PipelineSettingsPanelProps {
   onUpdateEnv: (env: Record<string, PipelineScalar>) => void;
   onClose?: () => void;
   readonly?: boolean;
+  /** Saved identity of the open pipeline; null for unsaved drafts. */
   pipelineInfo?: PipelineInfo | null;
+  /** Project directory when editing a project pipeline. */
   cwd?: string;
   relatedDataRevision: number;
   returnToEntryId?: string;
@@ -91,6 +99,10 @@ interface ExecutionScopeOption {
   hint: string;
 }
 
+// NOTE: This is the *execution* scope (where a pipeline can be shown/run), not
+// the Cloud *sharing* scope (Private/Team/Organization). The label is
+// deliberately "Execution Scope" so it never collides with the sharing-scope
+// UI.
 const EXECUTION_SCOPE_OPTIONS: ExecutionScopeOption[] = [
   {
     scope: 'global',
@@ -132,6 +144,11 @@ const TRIGGER_OPTIONS: TriggerOption[] = [
   },
 ];
 
+/**
+ * Whether the panel offers a trigger. A package-installed pipeline isn't
+ * offered `workflow`, since its package checks the YAML it installed
+ * (CAN-5782); one that declares it can still remove it.
+ */
 function isOfferedTrigger(
   type: PipelineTriggerType,
   activeTriggerTypes: readonly PipelineTriggerType[],
@@ -144,6 +161,11 @@ function isOfferedTrigger(
   );
 }
 
+/**
+ * The triggers after a row's toggle (CAN-5782). Turning Workflow or Manual
+ * on starts its inputs from the other's, so schedules keep resolving their
+ * saved inputs whichever trigger they run as.
+ */
 export function toggledTriggers(
   on: Pipeline['on'],
   type: PipelineTriggerType,
@@ -151,6 +173,8 @@ export function toggledTriggers(
   const active = getTriggerTypes(on);
   if (active.includes(type)) {
     const remaining = active.filter((t) => t !== type);
+    // A pipeline keeps at least one trigger; removing the last would leave
+    // a bare Manual without its inputs.
     return remaining.length === 0 ? on : setTriggerTypes(on, remaining);
   }
   const next = setTriggerTypes(on, [...active, type]);
@@ -194,6 +218,9 @@ export function PipelineSettingsPanel({
   const packageInstalled =
     triggerFacts?.packageInstalled === true ||
     pipelineInfo?.distributionMode === 'package';
+  // CAN-5782: turning Workflow on for a pipeline other workflows run as a
+  // child asks first: their runs started from a schedule or the Workflows
+  // page then run it as Workflow too.
   const workflowCallers =
     triggerFacts?.workflowCallers ?? pipelineInfo?.workflowCallers ?? 0;
   const [confirmWorkflow, setConfirmWorkflow] = useState(false);
@@ -217,6 +244,7 @@ export function PipelineSettingsPanel({
     const next = checked
       ? [...selectedScopes, scope]
       : selectedScopes.filter((s) => s !== scope);
+    // Enforce at least one scope selected: refuse to clear the final scope.
     if (next.length === 0) return;
     onUpdateField('scope', toPipelineScopeValue(next));
   }
@@ -277,6 +305,7 @@ export function PipelineSettingsPanel({
 
       <div className="flex-1 overflow-auto">
         <div className="flex flex-col px-4 py-5 gap-8">
+          {/* General */}
           <section className="flex flex-col gap-4">
             <Heading className="" level={3} variant="title">
               General
@@ -318,6 +347,7 @@ export function PipelineSettingsPanel({
             </Stack>
           </section>
 
+          {/* Triggers */}
           <section className="flex flex-col gap-4">
             <Heading className="" level={3} variant="title">
               Triggers
@@ -377,6 +407,7 @@ export function PipelineSettingsPanel({
             ) : null}
           </section>
 
+          {/* Execution Scope */}
           <section
             className="flex flex-col gap-4"
             data-testid="pipeline-execution-scope"
@@ -392,6 +423,8 @@ export function PipelineSettingsPanel({
             <ChoiceList aria-label="Execution scope">
               {EXECUTION_SCOPE_OPTIONS.map((option) => {
                 const isSelected = selectedScopes.includes(option.scope);
+                // Prevent unchecking the final scope so at least one always
+                // remains selected.
                 const isLastSelected =
                   isSelected && selectedScopes.length === 1;
                 const disabled = readonly || isLastSelected;
@@ -421,6 +454,7 @@ export function PipelineSettingsPanel({
             </ChoiceList>
           </section>
 
+          {/* Trigger Inputs */}
           {activeTriggerTypes.length > 0 && (
             <section className="flex flex-col gap-4">
               <Stack gap="tight">
@@ -447,6 +481,7 @@ export function PipelineSettingsPanel({
             </section>
           )}
 
+          {/* Plugin Collections */}
           <section className="flex flex-col gap-4">
             <Stack gap="tight">
               <Heading className="" level={3} variant="title">
@@ -465,6 +500,7 @@ export function PipelineSettingsPanel({
             />
           </section>
 
+          {/* Model Aliases */}
           <section className="flex flex-col gap-4">
             <Stack gap="tight">
               <Heading className="" level={3} variant="title">
@@ -485,6 +521,7 @@ export function PipelineSettingsPanel({
             />
           </section>
 
+          {/* Environment Variables */}
           <section className="flex flex-col gap-4">
             <Heading className="" level={3} variant="title">
               Environment variables
@@ -496,6 +533,7 @@ export function PipelineSettingsPanel({
             />
           </section>
 
+          {/* Run Defaults */}
           <section className="flex flex-col gap-4">
             <Heading className="" level={3} variant="title">
               Run defaults

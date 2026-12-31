@@ -10,6 +10,16 @@ import {
 import { readLocalMemoryEnabledPreference } from '../lib/preferences-store';
 import { runPortableHelper } from '../lib/daemon-helper-request-route';
 
+/*
+ * CAN-9910: the automation editor's cron generator. `cron_generation` is in
+ * `HELPER_DAEMON_KINDS`, so core-daemon runs the model call: main sends the
+ * prompts, schema and the model choices it read from its preferences as one
+ * plain-data `worker.agent.helper.request`, and checks the answer here. Proxy
+ * routes lease the selected loopback endpoint for this request. Main
+ * keeps the observed task: its route and the run's usage, but no prompt or
+ * transcript, which stay with the helper host.
+ */
+
 export interface GenerateCronExpressionInput {
   description: string;
   model: string;
@@ -20,6 +30,7 @@ export interface GenerateCronExpressionResult {
   expression: string;
 }
 
+/** How long one generation may take on the helper host. */
 const CRON_GENERATION_TIMEOUT_MS = 180_000;
 
 const CRON_GENERATION_SCHEMA = {

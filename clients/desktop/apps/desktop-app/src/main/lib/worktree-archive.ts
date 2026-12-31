@@ -9,6 +9,7 @@ import {
   type ArchiveFailureTelemetryOptions,
 } from './archive-failure-telemetry';
 import { WorktreeArchiveRefusedError } from './worktree-archive-refusal';
+import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
   assertNoDestructiveRecovery,
   assertNoLegacyArchiveRecovery,
@@ -35,17 +36,24 @@ import { access } from 'node:fs/promises';
 import type {
   ArchiveWorktreeResponse,
   ArchivedContainerManifest,
+  CheckWorktreeRemovalAdmissionRequest,
+  CheckWorktreeRemovalAdmissionResponse,
 } from '@canopy/desktop-shared/types';
 import { assertWorktreeRemovalAdmitted } from './worktree-discard-admission';
-import { listArchivedContainerManifests } from './archived-containers';
+import {
+  listArchivedContainerManifests,
+  readArchivedContainerManifest,
+} from './archived-containers';
+import type {
+  W5ArchiveEvidencePort,
+  W5ArchiveEvidenceTypes,
+} from '@canopy/core-runtime/node/w5/lifecycle-effect-ports';
 import { isWorktreeArchiveSourceUnavailable } from './archived-container-recovery';
 import { recordWorktreeCrudTelemetry } from './desktop-telemetry';
 import { getWorkspaceWorktreeDir } from './paths';
-import { withCause } from './rebase-resolution-launch-error';
 import { validateId } from './validation';
 import {
   WorkspaceTargetAutoArchiveExcludedError,
-  WorkspaceTargetHoldError,
   withWorkspaceTargetAutoArchiveLease,
 } from './workspace-target-exclusion';
 import {
@@ -60,14 +68,17 @@ import {
 import {
   archiveMultiRepoWorktree,
   archiveSingleRepoWorktree,
-  findSharedWorktreeCheckout,
+  findWorktreeArchiveSourceRefusal,
+  WORKTREE_ARCHIVE_SOURCE_UNAVAILABLE_MESSAGE,
 } from './worktree-service';
 
+/** The caller of an archive, recorded in worktree CRUD telemetry. */
 export type WorktreeArchiveSource =
   | 'single_repo'
   | 'multi_repo'
   | 'portal'
   | 'workspace_delete'
+  /** A registered archive or Delete wire call (W7b-2a/2b). */
   | 'desktop_canopy_client';
 
 export interface WorktreeArchiveRequest {
@@ -76,19 +87,34 @@ export interface WorktreeArchiveRequest {
   worktreeId: string;
   source: WorktreeArchiveSource;
   archiveTrigger?: ArchiveTrigger;
+  /** Refuse unless the project is of this kind (the IPC channels are per kind). */
   expectedKind?: 'single-repo' | 'multi-repo';
+  /** The incarnation the caller saw; a repeat matches only that one. */
   expectedCreatedAt?: string;
   expectedBranchName?: string;
   deleteBranch?: boolean;
+  /** Commit the retained archive with retention locking already enabled. */
   lockAfterArchive?: boolean;
+  /** Delete without retention only when the worktree path is missing. */
+  deleteWithoutRetentionIfMissing?: boolean;
   remainingWorktreeOrder?: readonly string[];
   expectedRemainingWorktreeOrder?: readonly string[];
+  /** Single-repo only: must match the project's repository. */
   repoPath?: string;
+  /**
+   * Run the configured teardown scripts inside the archive, under an
+   * exclusive lease that keeps new runtimes out of the worktree; a failure
+   * message names this operation. A worktree already being deleted or
+   * starting a runtime is refused as `busy`.
+   */
   teardownOperation?: string;
-  assertCanRemove?: () => void;
 }
 
 export type WorktreeArchiveOutcome = ArchiveWorktreeResponse & {
+  /**
+   * `already-archived`: the worktree was archived or deleted before, so this
+   * call had no effect (CAN-3799 B5).
+   */
   status: 'archived' | 'already-archived';
 };
 
@@ -122,6 +148,11 @@ async function checkoutExists(
   }
 }
 
+/**
+ * Whether a worktree that is no longer in the list was archived before: a
+ * retained archive holds it, or this process deleted it without retention.
+ * Unreadable or incomplete archive directories are skipped.
+ */
 async function wasArchived(
   request: Pick<
     WorktreeArchiveRequest,
@@ -147,6 +178,12 @@ async function wasArchived(
   );
 }
 
+/**
+ * Run an archive with the configured teardown scripts, as Auto Delete does:
+ * the lease refuses a worktree that is starting a runtime or already being
+ * deleted, and keeps new runtimes out until the archive ends, while the
+ * teardown it owns may still start its scripts.
+ */
 async function archiveWithTeardown(
   workspaceId: string,
   worktreeId: string,
@@ -162,6 +199,7 @@ async function archiveWithTeardown(
       worktreeId,
       () =>
         archive(async (executionId) => {
+          // Loaded on use, as Auto Delete does: the script runner is heavy.
           const { electronTeardownPort } =
             await import('./auto-archive-teardown');
           await electronTeardownPort.runTeardown({
@@ -176,16 +214,26 @@ async function archiveWithTeardown(
     );
   } catch (error) {
     if (error instanceof WorkspaceTargetAutoArchiveExcludedError) {
-      if ('cause' in error) throw error.cause;
       throw new WorktreeArchiveRefusedError(
         'busy',
-        "Couldn't archive or delete this worktree because another action may still be running for it. Try again in a moment.",
+        'A worktree is busy. Retry after it finishes.',
       );
     }
     throw error;
   }
 }
 
+/**
+ * The typed in-process worktree archive boundary (CAN-3811), behind the
+ * renderer's single- and multi-repo archive channels and the Portal's
+ * `portal.worktree.archive`. It checks the project kind, the split and
+ * delegation safeguards, and whether the worktree still exists before any
+ * effect, then runs the desktop archive lifecycle with live cleanup: a
+ * retained container unless the caller asked for a deletion without
+ * retention. A repeat of a completed archive succeeds with no effect, and an
+ * unknown worktree is refused (CAN-3799 B5). An optional row revision applies
+ * only to the first transition (CAN-3805); restore stays on the archive.
+ */
 export function archiveWorktree(
   request: WorktreeArchiveRequest,
   telemetry?: ArchiveFailureTelemetryOptions,
@@ -205,8 +253,14 @@ export function archiveWorktree(
   );
 }
 
+/** Names a manual archive in a teardown failure message. */
 export const MANUAL_ARCHIVE_TEARDOWN_OPERATION = 'Archive';
 
+/**
+ * Maps an archive channel's `runTeardown` opt-in to the archive's own
+ * teardown (CAN-4098): the scripts then run after admission, so a refused
+ * archive runs none. A sender that omits it gets no teardown, as before.
+ */
 export function archiveTeardownOption(
   runTeardown: unknown,
 ): Pick<WorktreeArchiveRequest, 'teardownOperation'> {
@@ -215,10 +269,10 @@ export function archiveTeardownOption(
   return { teardownOperation: MANUAL_ARCHIVE_TEARDOWN_OPERATION };
 }
 
+/** Explicit keyed deletion; existing internal callers keep no container. */
 export interface WorktreeDeleteRequest
-  extends
-    Omit<WorktreeArchiveRequest, 'lockAfterArchive' | 'assertCanRemove'>,
-    W5BoundaryOptions {
+  extends Omit<WorktreeArchiveRequest, 'lockAfterArchive'>, W5BoundaryOptions {
+  /** P-1(i): retain an unlocked container, as the desktop Delete button does. */
   retainAsArchivedContainer?: boolean;
 }
 
@@ -226,6 +280,7 @@ const archiveOutcomeSchema = destructiveArchiveOutcomeSchema.extend({
   status: z.enum(['archived', 'already-archived']),
 });
 
+/** A wire call addresses only after receipt lookup and before reservation. */
 export interface WorktreeDeleteWireCall {
   readonly caller: string;
   readonly archiveTrigger?: ArchiveTrigger;
@@ -326,6 +381,8 @@ async function deleteWorktreeAdmitted(
           const pending = await admitLifecycleJournals(attempt, () =>
             readDestructiveRecovery(request.workspaceId, request.worktreeId),
           );
+          // Retained repeats skip a stale revision: the transition checks it
+          // only while the live incarnation is still present (A3(a)).
           if (
             retainAsArchivedContainer !== true &&
             (!pending || pending.state === 'completed')
@@ -376,6 +433,8 @@ async function archiveWorktreeTransition(
     logMainProcessWarn('Could not read Auto Delete attention', error);
     return [];
   });
+  // Read-only journal refusals release a keyed reservation; the locked
+  // service's own refusals follow its fences and keep it.
   const journals = <T>(read: () => Promise<T>): Promise<T> =>
     admitLifecycleJournals(attempt, read);
   const unfinished = await journals(() =>
@@ -383,6 +442,8 @@ async function archiveWorktreeTransition(
   );
   const needsCleanupRecovery =
     unfinished !== null && unfinished.state !== 'completed';
+  // The locked service validates recovery before any effects; ordinary admission
+  // and completed-outcome replay keep the existing refusal behavior.
   if (!needsCleanupRecovery)
     await journals(() => assertNoDestructiveRecovery(workspaceId, worktreeId));
   const recovery = await journals(() =>
@@ -393,18 +454,21 @@ async function archiveWorktreeTransition(
     ),
   );
   const { config, authority } = await readWorkspaceConfigDetailed(workspaceId);
+  // An unreadable config reads as a default multi-repo one, so only an
+  // authoritative read decides the kind; otherwise the caller's channel does,
+  // and the archive lifecycle reports the unreadable config itself.
   const kind =
     authority === 'ok' ? config.type : (request.expectedKind ?? config.type);
   if (kind === 'cowork') {
     throw new WorktreeArchiveRefusedError(
       'unsupported-workspace',
-      "Couldn't archive or delete this worktree because it belongs to a chat project.",
+      'Cannot archive a worktree in a cowork project.',
     );
   }
   if (request.expectedKind !== undefined && kind !== request.expectedKind) {
     throw new WorktreeArchiveRefusedError(
       'kind-mismatch',
-      "Couldn't archive or delete this worktree because its project changed in the meantime. Reload and try again.",
+      'Cannot archive the worktree because the project is not the expected kind.',
     );
   }
   const rows = await readWorkspaceWorktrees(workspaceId, {
@@ -426,6 +490,8 @@ async function archiveWorktreeTransition(
     );
   };
   if (!current && !needsCleanupRecovery) {
+    // A row can leave the list while its checkout stays, as a needs-repair
+    // rollback does; the archive lifecycle still tears that checkout down.
     if (!(await checkoutExists(workspaceId, worktreeId))) {
       if (recovery || (await wasArchived(request))) {
         await resolveAttention(
@@ -441,10 +507,7 @@ async function archiveWorktreeTransition(
           status: 'already-archived',
         };
       }
-      throw new WorktreeArchiveRefusedError(
-        'not-found',
-        "Couldn't archive or delete this worktree because it wasn't found. Check the list.",
-      );
+      throw new WorktreeArchiveRefusedError('not-found', 'Worktree not found.');
     }
   } else if (
     request.expectedCreatedAt !== undefined &&
@@ -452,6 +515,8 @@ async function archiveWorktreeTransition(
     !needsCleanupRecovery &&
     (recovery || (await wasArchived(request)))
   ) {
+    // The caller's incarnation is archived; a newer one under the same id is
+    // left alone.
     await resolveAttention(request.expectedCreatedAt);
     return {
       ...(recovery?.state === 'completed'
@@ -471,10 +536,15 @@ async function archiveWorktreeTransition(
   ) {
     throw new WorktreeArchiveRefusedError(
       'not-found',
-      "Couldn't archive or delete this worktree because it changed in the meantime. Check the list and try again.",
+      `Worktree ${worktreeNameOf(current)} changed after archive was requested`,
     );
   }
 
+  // The guards apply only to a call that runs the archive lifecycle: a retry
+  // for an archived incarnation has no effect, whatever a newer one is doing.
+  // Split PR lockdown: removing the checkout under a running or review-phase
+  // split would strand the split map and its branches.
+  // Read-only refusals release a keyed reservation for a retry.
   const admit = (check: () => void): void =>
     attempt ? attempt.validate(check) : check();
   admit(() => {
@@ -485,6 +555,8 @@ async function archiveWorktreeTransition(
     );
   });
 
+  // Archive journals may advance the row during teardown. The caller revision
+  // guards the first transition, before those internal operations and effects.
   if (!needsCleanupRecovery)
     await checkW5ExpectedRevision(
       { kind: 'worktree', workspaceId, worktreeId },
@@ -516,6 +588,12 @@ async function archiveWorktreeTransition(
     ...(request.lockAfterArchive !== undefined
       ? { lockAfterArchive: request.lockAfterArchive }
       : {}),
+    ...(request.deleteWithoutRetentionIfMissing !== undefined
+      ? {
+          deleteWithoutRetentionIfMissing:
+            request.deleteWithoutRetentionIfMissing,
+        }
+      : {}),
     ...(request.remainingWorktreeOrder !== undefined
       ? { remainingWorktreeOrder: request.remainingWorktreeOrder }
       : {}),
@@ -524,9 +602,6 @@ async function archiveWorktreeTransition(
           expectedRemainingWorktreeOrder:
             request.expectedRemainingWorktreeOrder,
         }
-      : {}),
-    ...(request.assertCanRemove
-      ? { assertCanRemove: request.assertCanRemove }
       : {}),
     sourceAdmission: 'required' as const,
     observabilityMode: 'live-service' as const,
@@ -538,6 +613,7 @@ async function archiveWorktreeTransition(
   const archive = (
     runAutoArchiveTeardown?: (executionId: string) => Promise<void>,
   ): Promise<ArchiveWorktreeResponse> => {
+    // After the teardown lease is admitted: a busy refusal touches nothing.
     const teardown = runAutoArchiveTeardown ? { runAutoArchiveTeardown } : {};
     return kind === 'multi-repo'
       ? archiveMultiRepoWorktree(
@@ -556,24 +632,16 @@ async function archiveWorktreeTransition(
         );
   };
   const { teardownOperation } = request;
-  const response = await (
+  const response =
     teardownOperation === undefined
-      ? archive()
-      : archiveWithTeardown(
+      ? await archive()
+      : await archiveWithTeardown(
           workspaceId,
           worktreeId,
           kind === 'multi-repo',
           teardownOperation,
           archive,
-        )
-  ).catch((error: unknown) => {
-    if (error instanceof WorkspaceTargetHoldError)
-      throw withCause(
-        new WorktreeArchiveRefusedError('busy', error.message),
-        error,
-      );
-    throw error;
-  });
+        );
   if (response.success)
     await resolveAttention(
       request.expectedCreatedAt ?? current?.createdAt ?? unfinished?.createdAt,
@@ -586,6 +654,46 @@ async function archiveWorktreeTransition(
   return { status: 'archived', ...response };
 }
 
+/**
+ * The source admission {@link archiveWorktree} and {@link deleteWorktree} run
+ * (CAN-5158), read-only, for several worktrees at once, so the renderer can
+ * refuse before its own removal effects (CAN-5333). It reserves nothing: the
+ * archive admits again. Other refusals stay with the archive.
+ */
+export async function checkWorktreeRemovalAdmission(
+  request: CheckWorktreeRemovalAdmissionRequest,
+): Promise<CheckWorktreeRemovalAdmissionResponse> {
+  const { workspaceId, worktreeIds } = request;
+  validateId(workspaceId, 'workspaceId');
+  worktreeIds.forEach((id, index) => {
+    validateId(id, `worktreeIds[${index}]`);
+  });
+  if (worktreeIds.length === 0) return { status: 'admitted' };
+  const { config, authority } = await readWorkspaceConfigDetailed(workspaceId);
+  // The same kind decision as the archive transition.
+  const kind =
+    authority === 'ok' ? config.type : (request.expectedKind ?? config.type);
+  if (kind === 'cowork') return { status: 'admitted' };
+  const refused = await findWorktreeArchiveSourceRefusal(
+    workspaceId,
+    worktreeIds,
+    kind,
+  );
+  return refused === undefined
+    ? { status: 'admitted' }
+    : {
+        status: 'refused',
+        worktreeId: refused,
+        reason: 'source-unavailable',
+        message: WORKTREE_ARCHIVE_SOURCE_UNAVAILABLE_MESSAGE,
+      };
+}
+
+/**
+ * Read-only admission for {@link archiveWorkspaceWorktrees} (CAN-4985):
+ * whether a worktree it would archive needs a source repository that Git
+ * cannot open.
+ */
 export async function hasWorkspaceWorktreeWithUnavailableSource(
   workspaceId: string,
   kind: 'single-repo' | 'multi-repo',
@@ -607,19 +715,13 @@ export async function hasWorkspaceWorktreeWithUnavailableSource(
   return false;
 }
 
-export async function hasWorkspaceWorktreeWithSharedCheckout(
-  workspaceId: string,
-): Promise<boolean> {
-  const rows = await readWorkspaceWorktrees(workspaceId, {
-    persistRemovalCleanup: false,
-  });
-  const shared = await findSharedWorktreeCheckout(
-    workspaceId,
-    rows.map((row) => row.uuid),
-  );
-  return shared !== undefined;
-}
-
+/**
+ * Read-only admission for {@link archiveWorkspaceWorktrees} (CAN-4985): each
+ * archive refuses an interrupted legacy archive before its lifecycle, and so
+ * does this, for every worktree at once. A later worktree's refusal would
+ * otherwise follow an earlier one's effects and leave the deletion's journal
+ * requiring recovery.
+ */
 export async function assertWorkspaceWorktreesHaveNoLegacyArchiveRecovery(
   workspaceId: string,
 ): Promise<void> {
@@ -632,17 +734,21 @@ export async function assertWorkspaceWorktreesHaveNoLegacyArchiveRecovery(
     });
 }
 
+/**
+ * Archive every worktree still in a code project's list before the project is
+ * deleted (CAN-3799 B2), with its teardown scripts, live cleanup and a
+ * retained archive, as an archive from the app does. A failure stops the
+ * deletion before anything else is removed; worktrees archived before it stay
+ * restorable. A worktree that left the list meanwhile is skipped.
+ */
 export async function archiveWorkspaceWorktrees(
   workspaceId: string,
   kind: 'single-repo' | 'multi-repo',
-  assertCanRemove?: () => void,
-): Promise<boolean> {
-  let archived = false;
+): Promise<void> {
   for (const worktree of await readWorkspaceWorktrees(workspaceId)) {
     try {
-      const { status } = await archiveWorktree(
+      await archiveWorktree(
         {
-          ...(assertCanRemove && !archived ? { assertCanRemove } : {}),
           workspaceId,
           worktreeId: worktree.uuid,
           source: 'workspace_delete',
@@ -652,7 +758,6 @@ export async function archiveWorkspaceWorktrees(
         },
         { telemetryParent: 'inherit' },
       );
-      if (status === 'archived') archived = true;
     } catch (error) {
       if (
         error instanceof WorktreeArchiveRefusedError &&
@@ -663,5 +768,31 @@ export async function archiveWorkspaceWorktrees(
       throw error;
     }
   }
-  return archived;
 }
+
+// ---------------------------------------------------------------------------
+// CAN-4098 L6a: core-runtime's archive evidence port over today's archive
+// functions, unchanged. The capture port sits beside the archive body it
+// serves, in worktree-service.ts (CAN-4737 D1a).
+// ---------------------------------------------------------------------------
+
+interface ElectronArchiveEvidenceTypes extends W5ArchiveEvidenceTypes {
+  readonly manifest: ArchivedContainerManifest;
+  readonly removalAdmissionRequest: CheckWorktreeRemovalAdmissionRequest;
+  readonly removalAdmissionResponse: CheckWorktreeRemovalAdmissionResponse;
+}
+
+export const electronArchiveEvidencePort: W5ArchiveEvidencePort<ElectronArchiveEvidenceTypes> =
+  {
+    wasArchived,
+    checkWorktreeRemovalAdmission,
+    hasWorkspaceWorktreeWithUnavailableSource,
+    assertNoLegacyArchiveRecovery: (target, options) =>
+      assertNoLegacyArchiveRecovery(
+        target.workspaceId,
+        target.worktreeId,
+        options,
+      ),
+    readManifest: readArchivedContainerManifest,
+    listManifests: listArchivedContainerManifests,
+  };

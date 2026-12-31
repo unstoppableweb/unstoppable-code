@@ -31,8 +31,23 @@ import type { DesktopIpcCallerResolver } from './file-tree';
 import { planCaller, validateScope } from './plans';
 import { registerIpcHandler } from './register';
 
+/*
+ * The detected-plans channels project `core.plan.detected.*` (CAN-4165 PR
+ * 5b), which remote windows and Remote Control still use. A channel write's
+ * window hears of it from the channel, as before; the publisher announces a
+ * write from another binding, the main window's relay included (PR 7c). The
+ * channel's push runs where the adapter announces the write, in that
+ * worktree's order, so it never lands after a newer reconciled list; a write
+ * whose outcome was uncertain is announced by that reconciliation instead
+ * (CAN-9910).
+ */
+
 type PlanDispatcher = Pick<DesktopCanopyDispatcher, 'query' | 'instruction'>;
 
+/**
+ * The channel always answered the writer's own refusal of a damaged file,
+ * and the other refusals as the tracked-plans channels do.
+ */
 async function projected<Result>(
   call: () => Promise<Result>,
   pushDetected?: DetectedPlansChannelPush,
@@ -56,6 +71,7 @@ export async function listDetectedPlansForIpc(
   request: DetectedPlansListRequest,
 ): Promise<DetectedPlanEntry[]> {
   const scope = validateScope(request);
+  // Cowork workspaces have no detected-plan storage (worktree-only feature).
   if (isCoworkWorkspace(scope.projectId)) return [];
   return projected(
     async () =>
@@ -77,6 +93,7 @@ export async function scanDetectedPlansForIpc(
 ): Promise<DetectedPlansScanResponse> {
   const scope = validateScope(request);
   validateId(request.chatId, 'chatId');
+  // Nothing is detected where nothing is stored (worktree-only feature).
   if (isCoworkWorkspace(scope.projectId))
     return { entries: [], newlyDetected: [] };
   return projected(async () => {

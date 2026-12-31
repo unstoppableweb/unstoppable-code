@@ -19,10 +19,13 @@ import {
   withTimeout,
 } from './page-model-cdp';
 
+/** Missing-layout style reads per build, across every frame. */
 export const MAX_MISSING_LAYOUT_STYLE_NODES = 1_000;
+/** The supplement is optional: past this, unread candidates count as hidden. */
 export const STYLE_SUPPLEMENT_TIMEOUT_MS = 2_000;
 const MAX_STYLE_REQUEST_CONCURRENCY = 20;
 
+/** A read style, or `'unknown'` when the read was capped or failed. */
 export type StyleOutcome = PageModelStyleRead | 'unknown';
 
 export interface StyleSupplement {
@@ -31,6 +34,11 @@ export interface StyleSupplement {
   durationMs: number;
 }
 
+/**
+ * Visits a frame's own nodes in document order: light children and open or
+ * closed shadow roots. User-agent shadow roots and child frame documents are
+ * not part of the frame's model.
+ */
 export function forEachFrameNode(
   document: DomTreeNode,
   visit: (node: DomTreeNode) => void,
@@ -50,6 +58,11 @@ export function forEachFrameNode(
   }
 }
 
+/**
+ * Interactive elements without a layout box: exactly the nodes the
+ * projection could emit as rows whose own `display`/`visibility` the snapshot
+ * did not report. Elements hidden by attribute are hidden either way.
+ */
 export function styleCandidates(context: FrameContext): DomTreeNode[] {
   const candidates: DomTreeNode[] = [];
   forEachFrameNode(context.document, (node) => {
@@ -92,6 +105,10 @@ function decodeComputedStyleResponse(
     : { display, visibility };
 }
 
+/**
+ * Fallback when the host has no isolated context for a frame. `CSS.enable`
+ * keeps the session reporting style-sheet changes, so it is disabled again.
+ */
 async function readStylesThroughCSS(
   deps: PageModelDeps,
   context: FrameContext,
@@ -180,6 +197,14 @@ async function readFrameStyles(
   return readStylesThroughCSS(deps, context, nodes, deadline);
 }
 
+/**
+ * Reads `display`/`visibility` for interactive nodes the snapshot gave no
+ * layout box, so the preload's own-style hidden rule still applies (a child
+ * of `display: none` keeps its own display; a `display: contents` wrapper is
+ * visible). The main frame's candidates take the per-build budget first.
+ * A candidate that is capped or fails is `'unknown'`: its own row counts as
+ * hidden, its descendants are unaffected.
+ */
 export async function readMissingLayoutStyles(
   deps: PageModelDeps,
   contexts: FrameContext[],

@@ -29,6 +29,7 @@ const shipped = (args: string[]): Promise<{ stdout: string; stderr: string }> =>
     timeout: 4000,
   });
 
+// Not Node stand-ins: the source-built helper under its shipped recipe.
 describe('shipped Windows identity helper', () => {
   beforeAll(async () => {
     if (process.platform !== 'win32') return;
@@ -117,6 +118,7 @@ describe('shipped Windows identity helper', () => {
     });
     expect(results.refused[1]).toEqual(expect.any(Error));
     expect(results.retry).toBe(sid);
+    // Refused launches are failed observations, never safe closure.
     expect(report).toMatchObject({ started: 7, pending: 0 });
     expect(witness.accepts(report)).toBe(false);
     const clean = createWindowsClosureWitness();
@@ -162,6 +164,7 @@ it.each(['deadline', 'stdout', 'stderr', 'abort'] as const)(
         ? `process.${mode}.write('x'.repeat(131072));setInterval(()=>{},1000)`
         : "process.stdout.write('ready\\n');setInterval(()=>{},1000)";
     try {
+      // Consume early failures while waiting for the independent startup receipt.
       const result = runWindowsProcess(
         process.execPath,
         4242,
@@ -170,6 +173,8 @@ it.each(['deadline', 'stdout', 'stderr', 'abort'] as const)(
           child = execFile(
             file,
             ['-e', script],
+            // Only project the fixture cwd on POSIX; Windows uses the exact
+            // production options. Admission, buffers and termination stay real.
             process.platform === 'win32'
               ? options
               : { ...options, cwd: dirname(process.execPath) },
@@ -203,6 +208,7 @@ it.each(['deadline', 'stdout', 'stderr', 'abort'] as const)(
       expect(await result).toEqual(
         mode === 'abort' ? reason : expect.any(Error),
       );
+      // Prove production termination before the finally block's emergency kill.
       await bounded(closed);
       if (mode === 'stdout' || mode === 'stderr')
         expect(callbackError).toMatchObject({
@@ -216,6 +222,7 @@ it.each(['deadline', 'stdout', 'stderr', 'abort'] as const)(
         });
       }
     } finally {
+      // A killed flag is deliberately not closure evidence.
       if (child?.exitCode === null && child.signalCode === null) child.kill();
       await bounded(closed);
     }

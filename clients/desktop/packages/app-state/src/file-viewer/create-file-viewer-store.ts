@@ -6,10 +6,7 @@ import type {
   RemoteControlFilePreview,
   RemoteControlFileReadPayload,
 } from '@canopy/protocol/remote-control/shell';
-import {
-  FileReadRefusedError,
-  isFileSaveConflictError,
-} from '@canopy/app-core';
+import { isFileSaveConflictError } from '@canopy/app-core';
 import { useCanopyClientStore } from '../CanopyClientProvider';
 import {
   CLIENT_STORE_ACTIVATE,
@@ -31,52 +28,127 @@ import {
   type OverlapRegion,
 } from './three-way-conflicts';
 
+/** Neutral view mode; the concrete renderer maps preview/table to the file kind. */
 export type FileViewMode = 'raw' | 'preview' | 'table';
 
+/** Async lifecycle of a file or diff read/save. */
 export type FileViewerStatus = 'idle' | 'loading' | 'saving' | 'error';
 
+/** One open file, keyed by {@link fileViewerKey}. */
 export interface FileViewerSession {
   readonly key: string;
+  /** Session incarnation. Absent on an initial/legacy snapshot means zero. */
   readonly generation?: number;
+  /** The read request that identifies this file (routing + relative path). */
   readonly request: RemoteControlFileReadPayload;
+  /** Last server-confirmed content/version; `null` until the first read lands. */
   readonly preview: RemoteControlFilePreview | null;
+  /** Current (possibly edited) buffer contents. */
   readonly content: string;
+  /** True when `content` differs from the last confirmed `preview.content`. */
   readonly dirty: boolean;
   readonly viewMode: FileViewMode;
   readonly status: FileViewerStatus;
   readonly error: string | null;
+  /** Capability resolved for this session's project at open time. */
   readonly canEdit: boolean;
+  /**
+   * Set when the file changed on disk while the buffer had unsaved edits.
+   * The buffer and its save baseline stay untouched until the user chooses.
+   */
   readonly externalChange?: FileExternalChange | null;
+  /**
+   * True once disk is known to differ from the save baseline, whether or not
+   * the notice is still visible. Only an accepted read or a successful save
+   * that establishes a new baseline clears it, so Discard and undo know to
+   * load the disk version. Absent means false.
+   */
   readonly baselineStale?: boolean;
+  /**
+   * Increments each time a background or explicit read replaces the
+   * confirmed content with different content. Initial loads and identical
+   * reads leave it unchanged, so hosts can announce real reloads only.
+   */
   readonly reloadRevision?: number;
+  /**
+   * Local edit/discard/reload generation. Feedback can observe intent even
+   * when intermediate dirty or reloading states batch into one render.
+   */
   readonly bufferRevision?: number;
+  /**
+   * Set when a save was refused because the document changed after editing
+   * began and the changes could not be combined automatically. The buffer
+   * and its baseline stay untouched until the user picks a recovery action.
+   */
   readonly saveConflict?: FileSaveConflict | null;
+  /** The last save that combined the user's edits with a newer version. */
   readonly savedMerge?: FileSavedMerge | null;
+  /**
+   * A newer disk version the next save would combine with the unsaved
+   * buffer. Display state only: the save still detects the stale baseline
+   * and merges or stops at the conflict notice. Absent means none.
+   */
   readonly combinableChange?: FileCombinableChange | null;
+  /**
+   * The passages the buffer and a newer complete version both changed,
+   * awaiting a choice for each. Present only alongside the
+   * {@link externalChange} or {@link saveConflict} it explains.
+   */
   readonly overlap?: FileOverlapComparison | null;
+  /**
+   * Increments when a passage choice settles a comparison with a mix of both
+   * versions, so hosts can announce it. Settling to exactly the newer
+   * version advances {@link reloadRevision} instead.
+   */
   readonly overlapResolvedRevision?: number;
 }
 
+/**
+ * One comparison of overlapping passages, bound to the exact snapshot it
+ * analyzed: the save baseline, the buffer, and the newer version. Choices
+ * apply only while all three are unchanged and only with this `token`.
+ */
 export interface FileOverlapComparison {
+  /** Session incarnation, so hosts reset presentation identity after reopen. */
   readonly generation: number;
+  /** Identifies this analysis; a choice presenting another token is ignored. */
   readonly token: string;
+  /** The save baseline the buffer was edited from (the session's preview). */
   readonly base: RemoteControlFilePreview;
+  /** The buffer analyzed. */
   readonly ours: string;
+  /** The exact complete newer version compared. */
   readonly latest: RemoteControlFilePreview;
   readonly regions: readonly OverlapRegion[];
+  /** One entry per region; `null` until that passage is chosen. */
   readonly choices: readonly (OverlapChoice | null)[];
 }
 
+/** A disk change detected while a session had unsaved edits. */
 export interface FileExternalChange {
+  /** True while Show latest is reading the disk version. */
   readonly reloading: boolean;
+  /** Recoverable failure from the last Show latest attempt. */
   readonly error: string | null;
+  /** Who made the change, when a reported write identifies it. */
   readonly source?: FileChangeSource | null;
 }
 
+/**
+ * What invalidated a session. `unknown` re-checks disk without attributing
+ * the version it finds.
+ */
 export type FileChangeSource = 'agent-edit' | 'unknown';
 
+/** Which entry point started a save. Autosave never moves focus. */
 export type FileSaveOrigin = 'user' | 'autosave';
 
+/**
+ * Why a save stopped at the conflict notice: overlapping changes, a merge
+ * that was not attempted (size, binary, incomplete content), an unreadable
+ * latest version, a version that changed again during recovery, or newer
+ * typing that arrived while recovery was in flight.
+ */
 export type FileSaveConflictReason =
   | 'overlap'
   | 'merge-skipped'
@@ -84,34 +156,50 @@ export type FileSaveConflictReason =
   | 'changed-again'
   | 'newer-edits';
 
+/** Pending save-conflict recovery for one session. */
 export interface FileSaveConflict {
   readonly reason: FileSaveConflictReason;
+  /** Who made the newer version, when it is a known attributed version. */
   readonly source: FileChangeSource | null;
   readonly origin: FileSaveOrigin;
+  /**
+   * The complete newer version this notice represents. Save my version
+   * replaces exactly this version; `null` until one has been read.
+   */
   readonly latest: RemoteControlFilePreview | null;
+  /** The recovery action in flight, if any. */
   readonly resolving: 'overwrite' | 'reload' | null;
+  /** Recoverable failure from the last recovery action. */
   readonly error: FileSaveConflictActionError | null;
+  /** Increments for each explicit user save request that reached the notice. */
   readonly focusRequest: number;
 }
 
+/** A recovery action failure, mapped to copy by the host UI. */
 export type FileSaveConflictActionError =
   | { readonly kind: 'latest-unavailable' }
   | { readonly kind: 'save-failed'; readonly message: string };
 
+/** A completed save that combined the user's edits with a newer version. */
 export interface FileSavedMerge {
   readonly revision: number;
   readonly source: FileChangeSource | null;
 }
 
+/** A newer version detected while editing that Save would combine. */
 export interface FileCombinableChange {
+  /** Who made the version, when a reported write identifies it. */
   readonly source: FileChangeSource | null;
   readonly version: string;
 }
 
+/** Options for {@link FileViewerState.saveFile}. */
 export interface FileSaveOptions {
+  /** Defaults to `user`. */
   readonly origin?: FileSaveOrigin;
 }
 
+/** One open diff, keyed by {@link diffViewerKey}. */
 export interface DiffViewerSession {
   readonly key: string;
   readonly request: RemoteControlDiffReadPayload;
@@ -123,62 +211,147 @@ export interface DiffViewerSession {
 export interface FileViewerState {
   readonly files: Readonly<Record<string, FileViewerSession>>;
   readonly diffs: Readonly<Record<string, DiffViewerSession>>;
+  /** Key of the most recently opened file, or `null`. */
   readonly activeFileKey: string | null;
+  /** Key of the most recently opened diff, or `null`. */
   readonly activeDiffKey: string | null;
+  /**
+   * Whether this host can write files. Derived once from
+   * `capabilities.fileSystemAccess === 'read-write'`; web relays report `read`.
+   */
   readonly canEdit: boolean;
 
+  /**
+   * Read a file into a session and mark it active; resolves to its key.
+   * Actions are declared as function-typed properties (not method syntax) so
+   * hosts can select them off a snapshot (`useStore((s) => s.openFile)`)
+   * without tripping `@typescript-eslint/unbound-method` — none of them use
+   * `this`.
+   */
   openFile: (request: RemoteControlFileReadPayload) => Promise<string>;
+  /** Update the editor buffer for a file (recomputes `dirty`). */
   updateContent: (key: string, content: string) => void;
+  /**
+   * Persist the buffer. Rejects locally (no command) when `canEdit` is false.
+   * A stale-version refusal reads the latest version and attempts one
+   * automatic three-way merge; otherwise the session gains
+   * {@link FileViewerSession.saveConflict}. Resolves true only when the
+   * current buffer is clean afterwards.
+   */
   saveFile: (key: string, options?: FileSaveOptions) => Promise<boolean>;
+  /**
+   * Revert to the confirmed content, reading disk when the baseline is stale.
+   * A pending save conflict retains the draft until that read succeeds;
+   * ignored while a save is in flight.
+   */
   discardEdits: (key: string) => void;
+  /** Switch a file's view mode. */
   setViewMode: (key: string, viewMode: FileViewMode) => void;
+  /** Drop a file session. */
   closeFile: (key: string) => void;
-  withdrawFiles: (
-    reasonFor: (
-      request: RemoteControlFileReadPayload,
-    ) => string | null | undefined,
-  ) => void;
+  /**
+   * After a file or folder was renamed on disk (`from.relativePath` to
+   * `toRelativePath`, in the same root), moves every open session at or under
+   * it to its new path, keeping unsaved edits, their baseline and any
+   * conflict. A session busy reading or saving stays where it is. Answers the
+   * old keys of the sessions it moved.
+   */
   renamePath: (
     from: RemoteControlFileReadPayload,
     toRelativePath: string,
   ) => ReadonlySet<string>;
+  /**
+   * Check an open session against disk without activating it. A clean
+   * session takes the disk version; a dirty one keeps its buffer and baseline
+   * and gains {@link FileViewerSession.externalChange} when disk differs.
+   */
   refreshFile: (key: string) => Promise<void>;
+  /**
+   * Invalidate a session after a completed write. Coalesces with an
+   * in-flight read or save: one follow-up read runs once it settles.
+   */
   markFileChanged: (key: string, source?: FileChangeSource) => void;
+  /**
+   * Replace a dirty buffer with the disk version (Show latest). Applies only
+   * when the buffer is unchanged since the action began; a failure keeps the
+   * edits and the notice with a retryable error.
+   */
   reloadFromDisk: (key: string) => Promise<boolean>;
+  /**
+   * Hide the notice (Keep my edits, or Decide later for a comparison before
+   * saving). The save baseline and {@link FileViewerSession.baselineStale}
+   * are unchanged: dismissal does not acknowledge that the baseline is
+   * current. A deferred comparison discards its partial choices and returns
+   * only for a newer version or through Save.
+   */
   dismissExternalChange: (key: string) => void;
+  /**
+   * Choose which wording one overlapping passage keeps. Ignored unless
+   * `token` names the session's current comparison and its snapshot still
+   * matches. The last choice installs the combined buffer with the compared
+   * version as its baseline; it never writes the file.
+   */
   chooseOverlapVersion: (
     key: string,
     token: string,
     passageIndex: number,
     choice: OverlapChoice,
   ) => void;
+  /**
+   * Save my version: replace the version the conflict notice represents with
+   * the current buffer through a conditional write. Without a usable version
+   * it reads one first and waits for another activation; a newer version
+   * keeps the notice for renewed consent. Resolves true once clean.
+   */
   overwriteWithEdits: (key: string) => Promise<boolean>;
+  /** Invalidate every open session an agent edit resolves to. */
   notifyFileChanged: (edit: AgentFileEdit) => void;
+  /** Read a diff into a session and mark it active; resolves to its key. */
   openDiff: (request: RemoteControlDiffReadPayload) => Promise<string>;
+  /** Drop a diff session. */
   closeDiff: (key: string) => void;
 }
 
+/**
+ * Stable session key for a file read request (multi-repo safe).
+ *
+ * `fileRootLocalId` takes precedence over `repoId` to mirror the protocol's own
+ * resolution rule (`RemoteControlFileReadPayload`: "setting both is permitted but
+ * `fileRootLocalId` wins"). Keying on the field the server actually resolves
+ * against prevents two distinct files from collapsing onto one session.
+ */
 export function fileViewerKey(request: RemoteControlFileReadPayload): string {
   const root = request.fileRootLocalId ?? request.repoId ?? '';
   return `${request.projectId}:${request.worktreeId}:${root}:${request.relativePath}`;
 }
 
+/** Stable session key for a diff read request. */
 export function diffViewerKey(request: RemoteControlDiffReadPayload): string {
   return `${request.workspaceId}:${request.worktreeId}:${request.repoId ?? ''}:${request.path ?? ''}:${request.source ?? 'combined'}`;
 }
 
+/**
+ * Tolerance for host/client clock skew when separating fresh agent writes from
+ * transcript history replayed after the store activates.
+ */
 const AGENT_EDIT_REPLAY_TOLERANCE_MS = 2 * 60 * 1000;
 
+/** Extract a human-readable message from an unknown thrown value. */
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
+/** Confirmed mtime of a preview in ms, or NaN when it is unavailable. */
 function previewMtimeMs(
   preview: RemoteControlFilePreview | null | undefined,
 ): number {
   return preview?.modifiedAt ? Date.parse(preview.modifiedAt) : Number.NaN;
 }
 
+/**
+ * Whether a read can serve as a merge input or an overwrite baseline: the
+ * complete text of the file with a usable version.
+ */
 function isCompleteTextVersion(preview: RemoteControlFilePreview): boolean {
   return (
     !preview.truncated &&
@@ -187,6 +360,10 @@ function isCompleteTextVersion(preview: RemoteControlFilePreview): boolean {
   );
 }
 
+/**
+ * Whether a save of `content`, edited from `base`, would combine with
+ * `latest` automatically: the same check the stale-save recovery applies.
+ */
 function savesCombine(
   base: RemoteControlFilePreview,
   content: string,
@@ -199,6 +376,11 @@ function savesCombine(
   );
 }
 
+/**
+ * Choices to keep for a re-analysis of the same baseline and newer version:
+ * only passages whose base, ours, and theirs text each match exactly one old
+ * and one new passage keep their choice. Ambiguous matches start over.
+ */
 function carriedChoices(
   previous: FileOverlapComparison,
   regions: readonly OverlapRegion[],
@@ -227,6 +409,12 @@ function carriedChoices(
   });
 }
 
+/**
+ * Create a file/diff viewer store bound to a single {@link CanopyClient}.
+ * Reads go through `client.query('file.read' | 'diff.read')`; saves through
+ * `client.command('file.save')`, gated on the host's `fileSystemAccess`
+ * capability. Wrapped by {@link createClientStore} for per-client memoization.
+ */
 export function createFileViewerStore(
   client: CanopyClient,
 ): ClientStore<FileViewerState> {
@@ -250,6 +438,9 @@ export function createFileViewerStore(
       });
     };
 
+    // Monotonic per-key generation. `closeFile` bumps it so an in-flight
+    // read/save that resolves after the session was closed (or closed and
+    // reopened under the same key) cannot repopulate or patch the replacement.
     const generations = new Map<string, number>();
     const currentGeneration = (key: string): number =>
       generations.get(key) ?? 0;
@@ -257,24 +448,51 @@ export function createFileViewerStore(
       generations.set(key, currentGeneration(key) + 1);
     };
 
+    // A re-read of an open session keeps the previous content editable, so an
+    // edit or a save can land while it is in flight. Each read takes a token
+    // and only the latest read for a key may settle the session. A save
+    // advances the key's save epoch: a read that started before it must not
+    // replace the saved buffer or baseline. An edit made during a read wins
+    // while it is still unsaved when the read lands, and keeps the baseline it
+    // was made against so a later save still detects a newer disk version.
     let readTokenCounter = 0;
     const latestReadTokens = new Map<string, number>();
     const saveEpochs = new Map<string, number>();
     const currentSaveEpoch = (key: string): number => saveEpochs.get(key) ?? 0;
+    // Per-canonical-key in-flight save transactions so concurrent save entries
+    // (Cmd/Ctrl+S spam, autosave racing an explicit Save, close-save) collapse
+    // onto one physical `file.save`, and a later explicit save while one is in
+    // flight issues at most one follow-up when newer content stays dirty.
     const inFlightSaves = new Map<
       string,
       { generation: number; promise: Promise<boolean> }
     >();
 
+    // Reads currently running per key (any mode), and invalidations that
+    // arrived while a read or save was busy. A pending invalidation runs one
+    // coalesced follow-up read once the key settles, so the latest write is
+    // never lost and repeated events do not stack reads.
+    // The value records whether the read carries an unchecked write.
     const readsInFlight = new Map<string, boolean>();
+    // The newest read started per key, so an open that coalesces with a read
+    // already in flight can wait for the content that read applies.
     const latestReads = new Map<string, Promise<boolean>>();
     const pendingInvalidations = new Set<string>();
+    // Source of each pending invalidation; mixed sources become unknown.
     const pendingSources = new Map<string, FileChangeSource>();
     const bufferRevisions = new Map<string, number>();
+    // The confirmed version a dirty session was edited from, recorded when a
+    // read finds disk has moved past it. A combinable change needs no recovery
+    // choice, so undo and discard use this to load the newer version. Identity with
+    // the session's current preview means the baseline is still stale.
     const staleBaselines = new Map<string, RemoteControlFilePreview>();
     const baselineKnownStale = (session: FileViewerSession): boolean =>
       session.preview !== null &&
       staleBaselines.get(session.key) === session.preview;
+    // The newer version a dirty session's last accepted read found, with the
+    // baseline it was compared against. Valid only while that baseline is
+    // still the session's preview, so typing can re-check combinability
+    // without another read.
     const latestVersions = new Map<
       string,
       {
@@ -283,6 +501,7 @@ export function createFileViewerStore(
         source: FileChangeSource | null;
       }
     >();
+    // Keep the same object for a repeated version so readers see no churn.
     const combinableChangeFor = (
       previous: FileCombinableChange | null | undefined,
       version: string,
@@ -291,6 +510,8 @@ export function createFileViewerStore(
       previous?.version === version && previous.source === source
         ? previous
         : { version, source };
+    // The version a reported agent write produced. Attribution belongs to that
+    // version only, so a conflict against any other version reads as unknown.
     const attributions = new Map<
       string,
       { source: FileChangeSource; version: string }
@@ -309,24 +530,6 @@ export function createFileViewerStore(
         key,
         previous === undefined || previous === source ? source : 'unknown',
       );
-    };
-
-    const withdrawContent = (key: string, reason: string | null): boolean => {
-      if (get().files[key]?.dirty !== false) return false;
-      invalidateGeneration(key);
-      readsInFlight.delete(key);
-      staleBaselines.delete(key);
-      latestVersions.delete(key);
-      patchFile(key, {
-        generation: currentGeneration(key),
-        preview: null,
-        content: '',
-        status: reason === null ? 'idle' : 'error',
-        error: reason,
-        externalChange: null,
-        baselineStale: false,
-      });
-      return true;
     };
 
     const releaseLoading = (key: string): void => {
@@ -350,6 +553,13 @@ export function createFileViewerStore(
       );
     };
 
+    // `open` settles a read started by openFile (which set the loading
+    // sentinel and activated the key); `refresh` checks disk in the
+    // background without touching status or activation; `reload` replaces a
+    // dirty buffer for Show latest. A read that carries an `invalidation`
+    // was started for a reported write from that source; if a save
+    // supersedes it, the write is re-checked once the save settles. Resolves
+    // true when it applied.
     const readSession = (
       key: string,
       mode: 'open' | 'refresh' | 'reload',
@@ -364,6 +574,9 @@ export function createFileViewerStore(
       return read;
     };
 
+    // Waits for the key's read in flight and at most one follow-up it starts
+    // for a write reported meanwhile, so the caller sees current content
+    // without waiting out a file that keeps changing.
     const settleReadsInFlight = async (key: string): Promise<void> => {
       for (let round = 0; round < 2; round += 1) {
         const read = latestReads.get(key);
@@ -394,23 +607,21 @@ export function createFileViewerStore(
       const bufferRevision = bufferRevisions.get(key) ?? 0;
       let preview: RemoteControlFilePreview | null = null;
       let failure: string | null = null;
-      let refused = false;
       try {
         preview = await client.query('file.read', session.request);
       } catch (error) {
         failure = errorMessage(error, 'Failed to read file.');
-        refused = error instanceof FileReadRefusedError;
       }
+      // A close (and possible reopen) or disposal during the read invalidates
+      // this completion; a newer read owns the session.
       if (currentGeneration(key) !== generation) return false;
+      // A reported agent write is attributed to the version it produced,
+      // even when a newer read supersedes this one.
       if (preview !== null && invalidation === 'agent-edit') {
         recordAttribution(key, preview.version, invalidation);
       }
       if (latestReadTokens.get(key) !== readToken) return false;
       readsInFlight.delete(key);
-      if (refused && withdrawContent(key, failure ?? 'Failed to read file.')) {
-        flushPendingInvalidation(key);
-        return false;
-      }
       const applied = settleRead(key, mode, {
         preview,
         failure,
@@ -429,6 +640,7 @@ export function createFileViewerStore(
       source: FileChangeSource,
     ): void => {
       attributions.set(key, { source, version });
+      // A conflict already showing this version learns who made it.
       const conflict = get().files[key]?.saveConflict;
       if (conflict?.latest?.version === version && conflict.source === null) {
         patchConflict(key, { source });
@@ -444,9 +656,18 @@ export function createFileViewerStore(
       patchFile(key, { saveConflict: { ...conflict, ...patch } });
     };
 
+    // --- Overlap comparisons ---------------------------------------------
+    // Each published comparison takes a fresh token; only the key's live
+    // token accepts choices, so a stale rendered click, a closed-and-reopened
+    // file, or a disposed store cannot reuse consent.
     let overlapTokenCounter = 0;
     const liveOverlapTokens = new Map<string, string>();
+    // The newer version a pre-save comparison was deferred for (Decide
+    // later). An unchanged re-read keeps it hidden; Save or a newer version
+    // brings it back.
     const deferredOverlaps = new Map<string, string>();
+    // An output guard can reject a choice even though each input fits. Do
+    // not republish that exact unresolvable snapshot on the next read.
     const rejectedOverlaps = new Map<string, FileOverlapComparison>();
 
     type OverlapOutcome =
@@ -457,6 +678,12 @@ export function createFileViewerStore(
       | { readonly kind: 'clean'; readonly content: string }
       | { readonly kind: 'skipped' };
 
+    /**
+     * Compare a buffer edited from `base` with the complete newer `latest`.
+     * Re-analyzing the same snapshot returns `previous` unchanged, so choices
+     * and the reveal survive repeated reads; a different newer version starts
+     * every choice over.
+     */
     const analyzeOverlap = (
       key: string,
       base: RemoteControlFilePreview | null,
@@ -519,10 +746,16 @@ export function createFileViewerStore(
       };
     };
 
+    /** Drop a session's comparison without touching its recovery notice. */
     const clearOverlapState = (key: string): void => {
       liveOverlapTokens.delete(key);
     };
 
+    /**
+     * Install `content` over the compared newer version as the new save
+     * baseline in one update, clearing the recovery it settles. Never writes:
+     * the next save is an ordinary conditional write against `latest`.
+     */
     const adoptLatestWith = (
       key: string,
       content: string,
@@ -558,6 +791,7 @@ export function createFileViewerStore(
       });
     };
 
+    /** Whether a comparison still describes the session it is attached to. */
     const overlapIsCurrent = (
       session: FileViewerSession,
       overlap: FileOverlapComparison,
@@ -584,6 +818,7 @@ export function createFileViewerStore(
         result;
       const saveRaced = currentSaveEpoch(key) !== saveEpoch;
 
+      // Failed superseded reads must retain their write invalidation too.
       if (saveRaced && invalidation !== null)
         queueInvalidation(key, invalidation);
       if (preview === null) {
@@ -616,6 +851,8 @@ export function createFileViewerStore(
           }
           if (mode === 'reload' || current.saveConflict) return false;
         }
+        // Keep the last visible content. A clean session shows a recoverable
+        // error; unsaved edits keep their buffer and existing status.
         if (!saveRaced) {
           patchFile(key, {
             status: 'error',
@@ -627,6 +864,8 @@ export function createFileViewerStore(
         return false;
       }
 
+      // A save landed during the read: its result may be newer than what was
+      // read. Never apply it; a reported write is re-checked after the save.
       if (saveRaced) {
         releaseLoading(key);
         if (mode === 'reload') {
@@ -644,6 +883,9 @@ export function createFileViewerStore(
         return false;
       }
 
+      // A reported write after this read started still needs checking. Keep
+      // recovery visible and do not apply or announce superseded bytes. The
+      // queued read retains reload semantics unless typing cancelled it.
       if (
         pendingInvalidations.has(key) &&
         (current.baselineStale === true || current.externalChange)
@@ -660,6 +902,8 @@ export function createFileViewerStore(
       }
 
       const diskChanged = preview.content !== current.preview?.content;
+      // Count only replacements of shown content; initial loads and
+      // identical reads must not announce a reload.
       const nextRevision =
         (current.reloadRevision ?? 0) +
         (current.preview !== null && diskChanged ? 1 : 0);
@@ -667,6 +911,8 @@ export function createFileViewerStore(
         invalidation === 'agent-edit'
           ? invalidation
           : sourceForVersion(key, preview.version);
+      // A reload canceled by typing still discovered a version. Keep it for
+      // subsequent eligibility checks without replacing the draft/baseline.
       if (current.dirty || mode === 'reload') {
         if (diskChanged && current.preview !== null) {
           staleBaselines.set(key, current.preview);
@@ -689,8 +935,10 @@ export function createFileViewerStore(
           });
           return false;
         }
+        // Typing during the read wins: keep the edits and the notice.
         if ((bufferRevisions.get(key) ?? 0) !== bufferRevision) {
           if (current.saveConflict) {
+            // Recovery stays available against the version just read.
             const latest = isCompleteTextVersion(preview)
               ? preview
               : current.saveConflict.latest;
@@ -735,6 +983,10 @@ export function createFileViewerStore(
       }
 
       if (current.dirty) {
+        // Never replace unsaved edits or advance their baseline. A disk change
+        // the next save would combine automatically needs only an explanation,
+        // while overlapping changes need a recovery choice. A pending
+        // save conflict already owns recovery, so it is not duplicated.
         releaseLoading(key);
         if (current.overlap) {
           settleOverlapRead(key, preview, source);
@@ -750,6 +1002,8 @@ export function createFileViewerStore(
                 null,
               )
             : null;
+        // A newer clean result settles the deferred decision and lets the
+        // normal autosave policy resume against that exact newer baseline.
         if (
           outcome?.kind === 'clean' &&
           deferredOverlaps.has(key) &&
@@ -776,6 +1030,7 @@ export function createFileViewerStore(
           outcome?.kind === 'conflicts' &&
           !current.externalChange?.reloading
         ) {
+          // Decide later holds until Save or a newer version.
           if (deferredOverlaps.get(key) === preview.version) {
             clearOverlapState(key);
             return false;
@@ -802,6 +1057,8 @@ export function createFileViewerStore(
           externalChange = { reloading: false, error: null, source };
           patchFile(key, { externalChange });
         }
+        // Explain the combine Save will perform; a notice that asks for a
+        // choice owns the state instead.
         patchFile(key, {
           combinableChange:
             diskChanged &&
@@ -836,6 +1093,11 @@ export function createFileViewerStore(
       return true;
     };
 
+    /**
+     * A read while a comparison is showing. The same newer version keeps it
+     * (and its choices); a different one re-compares from scratch, settles
+     * cleanly, or falls back to whole-document recovery.
+     */
     const settleOverlapRead = (
       key: string,
       preview: RemoteControlFilePreview,
@@ -909,6 +1171,9 @@ export function createFileViewerStore(
       }
     };
 
+    // --- Save transaction and conflict recovery ---------------------------
+
+    /** Read the latest version for recovery without settling the session. */
     const readLatest = async (
       request: RemoteControlFileReadPayload,
     ): Promise<RemoteControlFilePreview | null> => {
@@ -919,6 +1184,10 @@ export function createFileViewerStore(
       }
     };
 
+    /**
+     * Stop at the conflict notice: the buffer and its baseline stay as they
+     * are. `focus` counts an explicit user request for the notice.
+     */
     const setConflict = (
       key: string,
       conflict: {
@@ -927,6 +1196,7 @@ export function createFileViewerStore(
         origin: FileSaveOrigin;
         focus: boolean;
         source?: FileChangeSource | null;
+        /** The passages to choose between, when the versions compare. */
         comparison?: FileOverlapComparison | null;
       },
     ): void => {
@@ -935,6 +1205,7 @@ export function createFileViewerStore(
       const dirty = current.content !== (current.preview?.content ?? '');
       if (!conflict.comparison) clearOverlapState(key);
       if (!dirty) {
+        // Undo returned to the baseline meanwhile: nothing left to recover.
         patchFile(key, {
           status: 'idle',
           error: null,
@@ -971,6 +1242,10 @@ export function createFileViewerStore(
       });
     };
 
+    /**
+     * Settle a write of `snapshotContent`. Typing during the round trip keeps
+     * the newer buffer, which was derived from the snapshot now saved.
+     */
     const applySavedSnapshot = (
       key: string,
       preview: RemoteControlFilePreview,
@@ -1012,6 +1287,7 @@ export function createFileViewerStore(
       }
     };
 
+    /** Adopt a version that holds both the user's edits and newer changes. */
     const applyMergedVersion = (
       key: string,
       preview: RemoteControlFilePreview,
@@ -1057,6 +1333,12 @@ export function createFileViewerStore(
       currentGeneration(snapshot.key) !== snapshot.generation ||
       !get().files[snapshot.key];
 
+    /**
+     * The document changed again during recovery. A complete newer version is
+     * compared with the current buffer: disjoint changes settle into the
+     * buffer without a write, overlaps get passage choices, and anything else
+     * keeps whole-document recovery.
+     */
     const settleChangedAgain = (
       key: string,
       newer: RemoteControlFilePreview | null,
@@ -1078,6 +1360,7 @@ export function createFileViewerStore(
               current.overlap,
             );
       if (latest !== null && outcome?.kind === 'clean') {
+        // Recovery ends here: the next save is an ordinary conditional write.
         adoptLatestWith(key, outcome.content, latest);
         patchFile(key, { status: 'idle', error: null });
         return;
@@ -1091,6 +1374,11 @@ export function createFileViewerStore(
       });
     };
 
+    /**
+     * After a stale-version refusal: read the latest version once, try one
+     * three-way merge, and issue at most one conditional follow-up write.
+     * Resolves true when a version holding the edits was committed.
+     */
     const recoverFromStaleSave = async (
       snapshot: SaveSnapshot,
     ): Promise<boolean> => {
@@ -1112,6 +1400,7 @@ export function createFileViewerStore(
         !isCompleteTextVersion(latest) ||
         !isCompleteTextVersion(snapshot.base)
       ) {
+        // Incomplete content can neither be merged nor replaced safely.
         setConflict(key, {
           reason: 'merge-skipped',
           latest: isCompleteTextVersion(latest) ? latest : null,
@@ -1120,6 +1409,7 @@ export function createFileViewerStore(
         });
         return false;
       }
+      // Never fold a moving buffer into the merge.
       if ((bufferRevisions.get(key) ?? 0) !== snapshot.bufferRevision) {
         setConflict(key, { reason: 'newer-edits', latest, origin, focus });
         return false;
@@ -1142,6 +1432,9 @@ export function createFileViewerStore(
         return false;
       }
       const source = sourceForVersion(key, latest.version);
+      // Recovery also discovers versions used by pending feedback. Retain it
+      // before the write so typing follows this version even if saving fails.
+      // A newer accepted read or baseline replacement still wins.
       if (
         get().files[key]?.preview === snapshot.base &&
         latestVersions.get(key) === retainedBeforeRead
@@ -1155,6 +1448,7 @@ export function createFileViewerStore(
         }
       }
       if (merge.content === latest.content) {
+        // The newer version already holds these edits: adopt it unwritten.
         applyMergedVersion(key, latest, source);
         return true;
       }
@@ -1170,6 +1464,7 @@ export function createFileViewerStore(
       } catch (error) {
         if (isStale(snapshot)) return false;
         if (!isFileSaveConflictError(error)) {
+          // Not an overlap: keep the edits and report the write failure.
           const current = get().files[key];
           const known = latestVersions.get(key);
           patchFile(key, {
@@ -1192,6 +1487,7 @@ export function createFileViewerStore(
           });
           return false;
         }
+        // Changed again: compare the newest version and stop.
         const newer = await readLatest(request);
         if (isStale(snapshot)) return false;
         settleChangedAgain(key, newer, origin, focus);
@@ -1199,6 +1495,9 @@ export function createFileViewerStore(
       }
       if (isStale(snapshot)) return true;
       if ((bufferRevisions.get(key) ?? 0) !== snapshot.bufferRevision) {
+        // Typing during the merged write: keep the newer buffer and the
+        // baseline it was derived from. The committed merge is the version
+        // recovery now replaces or shows; never mark the newer buffer clean.
         setConflict(key, {
           reason: 'newer-edits',
           latest: saved,
@@ -1209,6 +1508,8 @@ export function createFileViewerStore(
         return true;
       }
       if (latest.content === snapshot.base.content) {
+        // Only version metadata changed: the write saved the user's edits,
+        // but combined no newer text. Do not announce a combined save.
         applySavedSnapshot(key, saved, snapshot.content);
       } else {
         applyMergedVersion(key, saved, source);
@@ -1216,6 +1517,7 @@ export function createFileViewerStore(
       return true;
     };
 
+    /** One save of `snapshot.content`, recovering from a stale version. */
     const runSave = async (snapshot: SaveSnapshot): Promise<boolean> => {
       const { key } = snapshot;
       let saved: RemoteControlFilePreview;
@@ -1227,10 +1529,14 @@ export function createFileViewerStore(
           expectedModifiedAtMs: previewMtimeMs(snapshot.base),
         });
       } catch (error) {
+        // A close (and possible reopen) during the write invalidates it.
         if (isStale(snapshot)) return false;
         if (isFileSaveConflictError(error)) {
           return recoverFromStaleSave(snapshot);
         }
+        // Leave content, preview, and mtime unchanged; keep dirty so a
+        // retry re-sends the same confirmed mtime and a conflict stays
+        // fail-closed until a fresh read/save advances it.
         patchFile(key, {
           status: 'error',
           error: errorMessage(error, 'Failed to save file.'),
@@ -1238,11 +1544,18 @@ export function createFileViewerStore(
         });
         return false;
       }
+      // The session may have been closed (and possibly reopened) while the
+      // write was in flight; a stale completion must not patch the
+      // replacement session.
       if (isStale(snapshot)) return true;
       applySavedSnapshot(key, saved, snapshot.content);
       return true;
     };
 
+    /**
+     * Register a save-like write as the key's in-flight transaction so other
+     * save entry points and recovery actions serialize behind it.
+     */
     const runTransaction = (
       key: string,
       generation: number,
@@ -1275,6 +1588,8 @@ export function createFileViewerStore(
           if (inFlightSaves.get(key) === transaction) {
             inFlightSaves.delete(key);
           }
+          // A write reported during the save waits for it; neither success
+          // nor failure may drop that invalidation.
           if (currentGeneration(key) === generation) {
             flushPendingInvalidation(key);
           }
@@ -1284,6 +1599,7 @@ export function createFileViewerStore(
       return transaction.promise;
     };
 
+    /** A committed write counts as saved only when the buffer is clean. */
     const savedAndClean = (
       key: string,
       generation: number,
@@ -1293,6 +1609,10 @@ export function createFileViewerStore(
       (currentGeneration(key) !== generation ||
         get().files[key]?.dirty !== true);
 
+    // Agent-edit subscription lifecycle (CLIENT_STORE_ACTIVATE/DISPOSE): one
+    // `chat.message` subscription per provider-scoped store. Completions in
+    // messages older than activation (minus clock-skew tolerance) are
+    // transcript history, not fresh writes.
     let unsubscribeChat: (() => void) | null = null;
     let editTracker: AgentFileEditTracker | null = null;
     lifecycle.activate = (): void => {
@@ -1303,6 +1623,8 @@ export function createFileViewerStore(
       editTracker = tracker;
       unsubscribeChat = client.subscribe('chat.message', (event) => {
         if (!event.message.parts?.length) return;
+        // Keep bounded use/result correlation even before a file opens: a
+        // session may open while the agent's write is still running.
         const edits = tracker.ingest(event);
         if (edits.length === 0) return;
         const state = get();
@@ -1315,6 +1637,7 @@ export function createFileViewerStore(
       unsubscribeChat = null;
       editTracker?.clear();
       editTracker = null;
+      // Late reads and saves must not apply after disposal.
       for (const session of Object.values(get().files)) {
         invalidateGeneration(session.key);
         patchFile(session.key, {
@@ -1356,6 +1679,12 @@ export function createFileViewerStore(
           client.capabilitiesFor?.(request.projectId) ?? client.capabilities;
         const sessionCanEdit =
           sessionCapabilities.fileSystemAccess === 'read-write';
+        // Re-opening a session with an in-flight read or save just focuses
+        // it: re-reading would duplicate work or drop the 'saving' sentinel
+        // (and let the save's post-resolve write win a race). A read in
+        // flight is awaited, so the open resolves with current content.
+        // Unsaved edits are never replaced; an explicit open only checks
+        // disk for them.
         if (
           existing &&
           (existing.dirty ||
@@ -1390,6 +1719,10 @@ export function createFileViewerStore(
                 preview: null,
                 content: '',
                 dirty: false,
+                // Newly created sessions default to the rendered view; hosts
+                // that persist a per-tab mode (desktop) pass a controlled
+                // `viewMode` prop that overrides this, and FileViewer forces
+                // raw for kinds with no preview and normalizes CSV to 'table'.
                 viewMode: 'preview',
                 status: 'loading',
                 error: null,
@@ -1416,12 +1749,17 @@ export function createFileViewerStore(
         if (!prev) {
           return;
         }
+        // Clear a stale save error the moment the buffer actually changes so the
+        // editor stops showing a previous failure against the new draft. An
+        // active `saving` sentinel is preserved (a concurrent write continues).
         const contentChanged = content !== prev.content;
         if (contentChanged) {
           bufferRevisions.set(key, (bufferRevisions.get(key) ?? 0) + 1);
         }
         const clearError = contentChanged && prev.status === 'error';
         const dirty = content !== (prev.preview?.content ?? '');
+        // Typing can turn a combinable change into an overlap and back; the
+        // save-time check still decides, so only the explanation follows.
         const latest = latestVersions.get(key);
         const recheck =
           dirty &&
@@ -1448,6 +1786,11 @@ export function createFileViewerStore(
           combinableChange,
           ...(clearError ? { status: 'idle', error: null } : {}),
         });
+        // Typing retires the shown comparison's token at once, then compares
+        // the new buffer with the same newer version: unchanged passages keep
+        // their choice, edited ones need a new one, and a buffer that no
+        // longer overlaps settles into that version. Undo back to the
+        // baseline re-checks disk below instead.
         if (prev.overlap && contentChanged && !dirty) {
           clearOverlapState(key);
           patchFile(key, { overlap: null });
@@ -1460,12 +1803,17 @@ export function createFileViewerStore(
             prev.overlap,
           );
           if (outcome.kind === 'clean' && prev.externalChange?.reloading) {
+            // Typing cancels the reload without adopting the older comparison.
+            // The pending read still owns the newer version and recovery.
             clearOverlapState(key);
             patchFile(key, { overlap: null });
           } else if (outcome.kind === 'clean') {
             adoptLatestWith(key, outcome.content, prev.overlap.latest);
           } else if (outcome.kind === 'conflicts') {
             patchFile(key, { overlap: outcome.comparison });
+            // Typing can remove the last undecided region while every
+            // remaining passage still has valid consent. Apply those choices
+            // through the same final-resolution path as a button activation.
             if (outcome.comparison.choices.every((entry) => entry !== null)) {
               const choice = outcome.comparison.choices[0];
               if (choice != null) {
@@ -1485,6 +1833,9 @@ export function createFileViewerStore(
           }
           return;
         }
+        // Undo can return to a baseline already known to be stale. Re-check
+        // it without activating the file; retain recovery until it succeeds.
+        // A save conflict has nothing left to save once the buffer is clean.
         if (
           prev.dirty &&
           !dirty &&
@@ -1509,6 +1860,8 @@ export function createFileViewerStore(
         if (!session) {
           return false;
         }
+        // A clean session has nothing to persist; report success without a
+        // command so no redundant write follows a just-completed save.
         if (!session.dirty) {
           return true;
         }
@@ -1520,6 +1873,9 @@ export function createFileViewerStore(
           return false;
         }
         if (origin === 'autosave' && deferredOverlaps.has(key)) return false;
+        // An unresolved comparison pauses autosave. An explicit save turns a
+        // comparison shown before saving into the save-time one, keeping its
+        // choices, without writing: the versions are already known to overlap.
         if (session.overlap && !session.saveConflict) {
           if (origin === 'user') {
             setConflict(key, {
@@ -1533,6 +1889,9 @@ export function createFileViewerStore(
           }
           return false;
         }
+        // A pending conflict waits for an explicit choice: an explicit save
+        // re-exposes the notice without restarting the merge or implying
+        // overwrite consent, and autosave never retries it.
         if (session.saveConflict) {
           if (origin === 'user') {
             patchConflict(key, {
@@ -1542,6 +1901,10 @@ export function createFileViewerStore(
           return false;
         }
 
+        // Share one physical write across concurrent callers for this key. A
+        // later caller awaits the active transaction and — only if newer content
+        // is still dirty when it settles and the session was not closed —
+        // initiates at most one follow-up save.
         const active = inFlightSaves.get(key);
         if (active) {
           return active.promise.then((ok) => {
@@ -1568,6 +1931,9 @@ export function createFileViewerStore(
           });
         }
 
+        // Fail closed: an editable dirty session without a parseable confirmed
+        // mtime must not issue an unversioned write, which could silently
+        // overwrite an external edit. Retain the buffer and surface guidance.
         const base = session.preview;
         if (base === null || Number.isNaN(previewMtimeMs(base))) {
           patchFile(key, {
@@ -1590,7 +1956,9 @@ export function createFileViewerStore(
 
         saveEpochs.set(key, currentSaveEpoch(key) + 1);
 
+        // A superseded read's unchecked write must survive either Save result.
         if (readsInFlight.get(key) === true) pendingInvalidations.add(key);
+        // A read in flight can no longer apply; a later open starts fresh.
         readsInFlight.delete(key);
         patchFile(key, { status: 'saving', error: null });
 
@@ -1602,6 +1970,8 @@ export function createFileViewerStore(
 
       discardEdits(key): void {
         const prev = get().files[key];
+        // Discarding during a save would drop edits the save is writing and
+        // could not start the read a stale baseline needs.
         if (!prev || prev.status === 'saving') {
           return;
         }
@@ -1632,6 +2002,8 @@ export function createFileViewerStore(
           });
           return;
         }
+        // Discard drops the draft, but keeps recovery and errors until the
+        // latest disk version is read successfully. Typing during that read wins.
         patchFile(key, {
           content,
           dirty: false,
@@ -1646,6 +2018,9 @@ export function createFileViewerStore(
       },
 
       closeFile(key): void {
+        // Invalidate any in-flight read/save so a late completion cannot
+        // repopulate or patch a session reopened under the same key, and drop
+        // the dedup entry so a reopened session starts a fresh transaction.
         invalidateGeneration(key);
         inFlightSaves.delete(key);
         latestReadTokens.delete(key);
@@ -1674,20 +2049,13 @@ export function createFileViewerStore(
         });
       },
 
-      withdrawFiles(reasonFor): void {
-        for (const { key, request, preview } of Object.values(get().files)) {
-          const reason = reasonFor(request);
-          if (reason === undefined || (reason === null && preview !== null))
-            continue;
-          withdrawContent(key, reason);
-        }
-      },
-
       renamePath(from, toRelativePath): ReadonlySet<string> {
         const root = fileViewerKey({ ...from, relativePath: '' });
         const prefix = `${from.relativePath}/`;
         const files = { ...get().files };
         const moved = new Map<string, string>();
+        // Each per-key record follows its session, so a moved draft keeps the
+        // baseline it was edited from and any conflict or overlap it showed.
         const move = <V>(map: Map<string, V>, at: string, to: string): void => {
           const value = map.get(at);
           if (value === undefined) return;
@@ -1699,11 +2067,13 @@ export function createFileViewerStore(
           if (
             fileViewerKey({ ...session.request, relativePath: '' }) !== root ||
             (path !== from.relativePath && !path.startsWith(prefix)) ||
+            // A read or write in flight still targets the old path.
             session.status === 'loading' ||
             session.status === 'saving' ||
             readsInFlight.has(session.key) ||
             inFlightSaves.has(session.key) ||
             latestReads.has(session.key) ||
+            // So is a save-conflict recovery's read.
             (session.saveConflict?.resolving ?? null) !== null
           )
             continue;
@@ -1711,6 +2081,7 @@ export function createFileViewerStore(
             toRelativePath + path.slice(from.relativePath.length);
           const request = { ...session.request, relativePath };
           const key = fileViewerKey(request);
+          // Never overwrite a session already open at the new path.
           if (files[key] !== undefined) continue;
           move(generations, session.key, key);
           move(latestReadTokens, session.key, key);
@@ -1735,6 +2106,9 @@ export function createFileViewerStore(
                     relativePath,
                 }
               : old;
+          // Baselines match by identity, so every record holding the old
+          // preview must hold the new one, or the moved draft's stale,
+          // overlap and combinable checks would stop matching.
           const rebase = <
             V extends { readonly base: RemoteControlFilePreview },
           >(
@@ -1776,6 +2150,8 @@ export function createFileViewerStore(
       async refreshFile(key): Promise<void> {
         const session = get().files[key];
         if (!session) return;
+        // An in-flight read already reflects this request; a save settles
+        // first and then re-checks.
         if (session.status === 'saving') {
           queueInvalidation(key, 'unknown');
           return;
@@ -1814,6 +2190,7 @@ export function createFileViewerStore(
           bufferRevision: bufferRevisions.get(key) ?? 0,
           combinableChange: null,
         });
+        // Always read fresh content; never show a cached conflict version.
         if (session.saveConflict) {
           patchConflict(key, { resolving: 'reload', error: null });
         } else {
@@ -1846,6 +2223,7 @@ export function createFileViewerStore(
         const generation = currentGeneration(key);
         const latest = conflict.latest;
         if (latest === null || !isCompleteTextVersion(latest)) {
+          // Expose the version first; replacing it takes another activation.
           patchConflict(key, { resolving: 'overwrite', error: null });
           const fetched = await readLatest(session.request);
           if (currentGeneration(key) !== generation) return false;
@@ -1880,6 +2258,8 @@ export function createFileViewerStore(
           async (): Promise<boolean> => {
             let saved: RemoteControlFilePreview;
             try {
+              // Conditional on the version the notice represents: consent
+              // covers that version only, never a newer one.
               saved = await client.command('file.save', {
                 ...session.request,
                 content: snapshotContent,
@@ -1966,6 +2346,7 @@ export function createFileViewerStore(
         const complete = choices.filter(
           (entry): entry is OverlapChoice => entry !== null,
         );
+        // A partial choice records intent only; the buffer is untouched.
         if (complete.length !== choices.length) {
           patchFile(key, { overlap: { ...overlap, choices } });
           return;
@@ -1981,6 +2362,8 @@ export function createFileViewerStore(
           return;
         }
         if (resolution.kind === 'invalid') {
+          // The snapshot no longer yields these passages: compare again and
+          // ask for fresh choices.
           const outcome = analyzeOverlap(
             key,
             session.preview,
@@ -1997,6 +2380,7 @@ export function createFileViewerStore(
             return;
           }
         }
+        // The combined result cannot be produced: whole-document recovery.
         rejectedOverlaps.set(key, overlap);
         clearOverlapState(key);
         if (session.saveConflict) {
@@ -2030,6 +2414,8 @@ export function createFileViewerStore(
             editPathMatchesRelativePath(target, session.request.relativePath),
           );
           if (matches.length === 0) continue;
+          // Suffix fallback is safe only for one root/path identity. Several
+          // sessions for that identity may all refresh; distinct roots skip.
           const identities = new Set(
             matches.map((session) => {
               const path =
@@ -2119,8 +2505,22 @@ export function createFileViewerStore(
   return store;
 }
 
+/**
+ * Single private symbol backing BOTH file-viewer hooks so they always resolve
+ * the same provider-scoped store instance. Registering under a second symbol
+ * (or a second `createClientStore`/`useCanopyClientStore` call) would mint a
+ * distinct store and split ownership of the file buffer — the exact failure
+ * mode CAN-1426 exists to prevent.
+ */
 const fileViewerStoreKey = Symbol('file-viewer-store');
 
+/**
+ * Provider-bound imperative handle to the shared file/diff viewer store. The
+ * desktop session controller attaches this exact instance so shortcuts,
+ * autosave, and close guards operate on the same buffer the FileViewer edits.
+ * Returns `ClientStore<FileViewerState>` (a `UseBoundStore<StoreApi<...>>`),
+ * which satisfies the controller's `attachStore(store: StoreApi<...>)`.
+ */
 export function useFileViewerStoreApi(): ClientStore<FileViewerState> {
   return useCanopyClientStore<FileViewerState>(
     fileViewerStoreKey,
@@ -2128,6 +2528,12 @@ export function useFileViewerStoreApi(): ClientStore<FileViewerState> {
   );
 }
 
+/**
+ * Selector hook for the shared file/diff viewer store, bound to the ambient
+ * {@link CanopyClient} from `CanopyClientProvider`. Derived from
+ * {@link useFileViewerStoreApi} so the two hooks can never resolve different
+ * store instances.
+ */
 export function useFileViewerStore<TSelected>(
   selector: (state: FileViewerState) => TSelected,
 ): TSelected {

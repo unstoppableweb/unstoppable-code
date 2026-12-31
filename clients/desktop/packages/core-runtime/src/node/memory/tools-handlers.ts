@@ -1,6 +1,5 @@
 import { existsSync, watch, type FSWatcher } from 'node:fs';
-import { stat } from 'node:fs/promises';
-import { basename, dirname, resolve, sep } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import type {
   CanopyCallerDescriptor,
   CanopyOperationCode,
@@ -14,28 +13,34 @@ import type {
   MemorySearchResult,
 } from '@canopy/protocol/canopy-core';
 import { isBotProjectId, type BotId } from '@canopy/protocol/chat-targets';
-import {
-  MEMORY_SYNC_OUTBOX_FILENAME,
-  MEMORY_SYNC_PRIVATE_DIRNAME,
-  MEMORY_SYNC_STATE_FILENAME,
-} from '@canopy/protocol/memory-sync';
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import { KeyedOutcomes } from '../operations/keyed-outcomes';
 
+/** Whose memory: the user's own, one named workspace, or one Bot. */
 export type LocalMemoryScopeRequest = ExplorerMemoryTarget;
 
 export type LocalMemoryPolicy =
   | { kind: 'unscoped' }
+  /**
+   * A Bot's chat: its own Bot scope, resolved from the calling chat's
+   * project ID (never from a tool argument).
+   */
   | { kind: 'bot'; botId: BotId }
   | { kind: 'blocked'; workspaceId: string }
   | {
       kind: 'scoped';
       workspaceId: string;
       privateMemory: boolean;
+      /** The organization project the workspace belongs to, when it has one. */
       owner?: { organizationId: string; projectId: string };
     };
 
+/**
+ * One turn of a Bot's own chat, as the Bot memory admission sees it: the Bot
+ * from the memory policy, the chat's project ID, and the chat the calling
+ * executor names in its caller descriptor.
+ */
 export interface BotMemoryTurn {
   botId: BotId;
   projectId: string;
@@ -68,6 +73,11 @@ export interface MemorySearchHit {
   savedAt?: string;
 }
 
+/**
+ * Bot memory is not admitted: the Bot was deleted, never existed, its
+ * registry cannot be read, or the `bots` experiment is off. One answer for
+ * every case, so a refusal never says whether a Bot exists (CAN-8146).
+ */
 export class BotMemoryUnavailableError extends Error {
   constructor() {
     super('Choose a memory workspace.');
@@ -75,19 +85,27 @@ export class BotMemoryUnavailableError extends Error {
   }
 }
 
+/** The project memory one pinned read may use, checked at that read. */
 export interface BotPinnedMemoryProject {
   projectId: string;
   workspaceId: string;
 }
 
 export interface BotPinnedMemoryAccess {
+  /** The Bot's pinned project IDs in pin order, none when not admitted. */
   pinnedProjects(botId: BotId): Promise<readonly string[]>;
+  /**
+   * The project's memory when the Bot may read it now, or null. Every check
+   * runs on every call, and any failure is null (fail closed).
+   */
   access(
     botId: BotId,
     projectId: string,
   ): Promise<BotPinnedMemoryProject | null>;
 }
 
+/** Storage operations injected into the portable `core.memory.*` handlers. */
+/** `accountId`: the request's `replicaAccountId` (revision 2, CAN-9910). */
 export interface CoreMemoryStorePort {
   saveNote(
     scope: LocalMemoryScopeRequest,
@@ -101,11 +119,6 @@ export interface CoreMemoryStorePort {
     query: string,
     accountId?: string,
   ): Promise<MemorySearchHit[]>;
-  unmatchedWords?(
-    scopes: readonly LocalMemoryScopeRequest[],
-    query: string,
-    accountId?: string,
-  ): Promise<string[] | undefined>;
   readFile(
     scope: LocalMemoryScopeRequest,
     fileKey: string,
@@ -123,10 +136,16 @@ export interface CoreMemoryStorePort {
     accountId?: string,
     routing?: number,
   ): Promise<void>;
+  /**
+   * Refuses (throws) once `accountId` is no longer the signed-in account, or
+   * replica routing changed since `routing` ({@link routingMark}).
+   */
   confirmAccount?(accountId: string, routing?: number): Promise<void>;
+  /** The replica routing version a named read starts under. */
   routingMark?(): number;
 }
 
+/** Policy and admission answers injected into the portable `core.memory.*` handlers. */
 export interface CoreMemoryPolicyPort {
   enabled(): Promise<boolean>;
   policy(location: {
@@ -152,13 +171,27 @@ export function localMemoryScopeKey(scope: LocalMemoryScopeRequest): string {
   }
 }
 
+/**
+ * What a Bot's pinned-project memory read checks, each answered now (BOTS-25
+ * phase 03, D29, R3-D08).
+ */
 export interface BotPinnedMemoryDependencies {
+  /** The memory policy admits the Bot's own memory: Bots on, Bot not deleted. */
   botAdmitted(botId: BotId): Promise<boolean>;
+  /** The Bot's pins to saved local projects, from the Bot registry snapshot. */
   pinnedProjectIds(botId: BotId): Promise<readonly string[]>;
+  /** The project's own memory policy, as its chats resolve it. */
   projectPolicy(projectId: string): Promise<LocalMemoryPolicy>;
+  /** The signed-in account belongs to the organization now. */
   organizationMember(organizationId: string): Promise<boolean>;
 }
 
+/**
+ * A Bot reads the memory of a project it is pinned to, read-only, when all of
+ * these hold at the read: the Bot's own memory is admitted, the pin is still
+ * there, the project's memory policy is `scoped` with private memory off, and
+ * for an organization project the account still belongs to the organization.
+ */
 export function createBotPinnedMemoryAccess(
   dependencies: BotPinnedMemoryDependencies,
 ): BotPinnedMemoryAccess {
@@ -205,7 +238,9 @@ export function createBotPinnedMemoryAccess(
 export interface CoreMemoryHandlersOptions {
   readonly policy: CoreMemoryPolicyPort;
   readonly store: CoreMemoryStorePort;
+  /** The local authority ID accepted for `agent-action:<chatId>` callers. */
   readonly trustedAuthorityId: string;
+  /** Called after a note is appended so open windows / streams learn of the change. */
   readonly onScopeChanged?: (scope: LocalMemoryScopeRequest) => void;
 }
 
@@ -262,8 +297,13 @@ const POLICY_UNAVAILABLE = (): CanopyOperationError =>
     'Project memory is unavailable because its configuration could not be read.',
   );
 
+/**
+ * Every Bot memory refusal shares one answer so a refusal never tells causes
+ * apart (CAN-8146).
+ */
 const BOT_MEMORY_UNAVAILABLE = POLICY_UNAVAILABLE;
 
+/** The default Bot's answer while the `bots` experiment is off (R7-D06). */
 const BOT_MEMORY_OFF = (): CanopyOperationError =>
   refused(
     'core.memory.disabled',
@@ -299,6 +339,9 @@ function chatLocation(scope: CanopyWorkspaceScope): {
 
 type AdmittedPolicy = Exclude<LocalMemoryPolicy, { kind: 'blocked' }>;
 
+/**
+ * The chat an agent-action executor names, or null for any other caller.
+ */
 export function memoryExecutorChatId(
   caller: CanopyCallerDescriptor,
   trustedAuthorityId: string,
@@ -411,19 +454,11 @@ async function pinnedSearch(
   return results;
 }
 
-const NOTICE_WORDS_MAX = 512;
-
-function emptySearchNotice(unmatchedWords: readonly string[]): string {
-  if (unmatchedWords.length === 0)
-    return 'Each word appears somewhere in memory, but no file matches enough of them. Search again with fewer words.';
-  const words = unmatchedWords.join(', ');
-  const shown =
-    words.length > NOTICE_WORDS_MAX
-      ? `${words.slice(0, NOTICE_WORDS_MAX)}…`
-      : words;
-  return `These words match nothing in memory: ${shown}. Search again with other words.`;
-}
-
+/**
+ * Portable `core.memory.search`, `core.memory.entry.get`,
+ * `core.memory.scopes.list`, and `core.memory.entry.append` handlers
+ * (CAN-9910 M1b), shared by `core-daemon` and Electron main's fallback path.
+ */
 export function createCoreMemoryHandlers(
   options: CoreMemoryHandlersOptions,
 ): CoreMemoryHandlers {
@@ -449,7 +484,12 @@ export function createCoreMemoryHandlers(
     }
   }
 
+  // A Bot save refused when it was about to commit is not kept for its key,
+  // as a refusal at admission is not: a retry is admitted again, and writes
+  // once if the Bot is admitted by then. Nor is a named save's refusal.
   const botCommitRefusals = new WeakSet<object>();
+  // A named call (`replicaAccountId`) needs a store that confirms the
+  // account: refused up front elsewhere, rechecked before it answers.
   const confirmNamed = async (
     accountId: string | undefined,
     routing?: number,
@@ -482,7 +522,7 @@ export function createCoreMemoryHandlers(
   return {
     queries: {
       'core.memory.search': async (params, context) => {
-        const routing = store.routingMark?.();
+        const routing = store.routingMark?.(); // before policy; named only
         await confirmNamed(params.replicaAccountId, routing);
         const policy = await admittedPolicy(
           policyPort,
@@ -537,29 +577,13 @@ export function createCoreMemoryHandlers(
           policy.kind === 'bot'
             ? await pinnedSearch(policyPort, store, policy.botId, params.query)
             : [];
-        const unmatchedWords =
-          hits.length === 0 && policy.kind !== 'bot'
-            ? await store.unmatchedWords?.(
-                scopes,
-                params.query,
-                params.replicaAccountId,
-              )
-            : undefined;
+        // A named read answers only if still confirmed after every await.
         await confirmNamed(params.replicaAccountId, routing);
-        return {
-          hits: [...hits.map(wireHit), ...pinned],
-          ...(unmatchedWords && {
-            page: {
-              nextCursor: null,
-              incomplete: false,
-              notice: emptySearchNotice(unmatchedWords),
-            },
-          }),
-        };
+        return { hits: [...hits.map(wireHit), ...pinned] };
       },
 
       'core.memory.entry.get': async (params, context) => {
-        const routing = store.routingMark?.();
+        const routing = store.routingMark?.(); // before policy; named only
         await confirmNamed(params.replicaAccountId, routing);
         const policy = await admittedPolicy(
           policyPort,
@@ -613,6 +637,7 @@ export function createCoreMemoryHandlers(
           }
         }
         if (content === undefined) {
+          // A miss answers a signed-out account as a hit would.
           await confirmNamed(params.replicaAccountId, routing);
           throw new CanopyOperationError({
             kind: 'not_found',
@@ -653,7 +678,7 @@ export function createCoreMemoryHandlers(
 
     instructions: {
       'core.memory.entry.append': async (params, context) => {
-        const routing = store.routingMark?.();
+        const routing = store.routingMark?.(); // named: saved, seeded under it
         await confirmNamed(params.replicaAccountId, routing);
         const botAdmission = isBotProjectId(params.scope.workspaceId ?? '')
           ? await admittedPolicy(
@@ -732,6 +757,7 @@ export function createCoreMemoryHandlers(
           );
           return { memory: params.memory, fileKey };
         });
+        // A replayed (cached) save answers a signed-out account as a new one.
         await confirmNamed(params.replicaAccountId, routing);
         return outcome;
       },
@@ -739,7 +765,9 @@ export function createCoreMemoryHandlers(
   };
 }
 
+/** Trailing debounce collapsing internal writes and OS fs.watch bursts. */
 export const MEMORY_SCOPE_WATCH_DEBOUNCE_MS = 300;
+/** Backoff for re-establishing a watcher that errored: 1 s doubling to 30 s. */
 export const MEMORY_SCOPE_WATCH_RETRY_MIN_MS = 1_000;
 export const MEMORY_SCOPE_WATCH_RETRY_MAX_MS = 30_000;
 
@@ -750,6 +778,7 @@ export interface MemoryScopeWatchRegistryOptions {
   readonly assertBotScopeContained?: (scopeDir: string) => Promise<void>;
   readonly isBotScopeEnabled?: () => boolean;
   readonly isBotScopeAdmitted?: (botId: BotId) => Promise<boolean>;
+  /** True on case-sensitive filesystems (Linux); injected from PlatformServices. */
   readonly caseSensitivePaths?: boolean;
   readonly debounceMs?: number;
   readonly retryMinMs?: number;
@@ -769,6 +798,13 @@ export interface MemoryScopeWatchRegistry {
     onDropped?: () => void,
   ): Promise<() => void>;
   notifyChanged(target: LocalMemoryScopeRequest): void;
+  /**
+   * Re-resolves each watched user and project scope's folder: a moved scope
+   * is rewatched at its new folder and announced as changed. One that cannot
+   * resolve now keeps its subscribers with its folder watch suspended, and is
+   * reopened and announced once it resolves, even to the same folder. Bot
+   * scopes are untouched.
+   */
   retargetScopes(): void;
   dropBotWatches(): void;
   close(): void;
@@ -786,7 +822,7 @@ interface ScopeWatchEntry {
   watchers: Map<string, FSWatcher>;
   listeners: Set<ScopeWatchSubscriber>;
   retry: { timer: ReturnType<typeof setTimeout>; delayMs: number } | null;
-  route: number;
+  /** Routing is unsettled: nothing is watched until `retargetScopes`. */
   suspended?: boolean;
 }
 
@@ -811,13 +847,11 @@ function rawFilename(filename: string | Buffer | null): string {
       : '';
 }
 
-const FOLDER_SEPARATOR = sep === '\\' ? /[\\/]/ : /\//;
-
-function isUnseenMemoryWrite(filename: string | Buffer | null): boolean {
+function isDerivedCacheFile(filename: string | Buffer | null): boolean {
   const raw = rawFilename(filename);
   if (raw === '') return false;
   const segments = raw
-    .split(FOLDER_SEPARATOR)
+    .split(/[\\/]/)
     .filter((segment) => segment.length > 0 && segment !== '.');
   if (segments.length === 0) return false;
   if (
@@ -826,8 +860,7 @@ function isUnseenMemoryWrite(filename: string | Buffer | null): boolean {
         segment === '.usage.lock' ||
         segment.startsWith('.usage.lock.') ||
         segment === '.lock' ||
-        segment.startsWith('.lock.') ||
-        segment === MEMORY_SYNC_PRIVATE_DIRNAME,
+        segment.startsWith('.lock.'),
     )
   ) {
     return true;
@@ -837,22 +870,9 @@ function isUnseenMemoryWrite(filename: string | Buffer | null): boolean {
     name === '.search-index.json' ||
     name === '.inbox-manifest.json' ||
     name === '.usage.invalid' ||
-    name === MEMORY_SYNC_STATE_FILENAME ||
-    name === MEMORY_SYNC_OUTBOX_FILENAME ||
     name.startsWith('.memory-unlocked-') ||
-    name.startsWith('.memory-write-') ||
-    name.startsWith('.memory-retire-') ||
     (name.startsWith('usage.json.') && name.endsWith('.tmp'))
   );
-}
-
-async function folderIdentity(directory: string): Promise<string | null> {
-  try {
-    const { dev, ino } = await stat(directory, { bigint: true });
-    return `${dev}:${ino}`;
-  } catch {
-    return null;
-  }
 }
 
 function isParentEventRelevantToScope(
@@ -873,6 +893,10 @@ function isParentEventRelevantToScope(
   return true;
 }
 
+/**
+ * Portable, Electron-free filesystem watcher and debounced change fan-out for
+ * local memory scopes (`core.memory.scope.events`, CAN-9910 M1b).
+ */
 export function createMemoryScopeWatchRegistry(
   options: MemoryScopeWatchRegistryOptions,
 ): MemoryScopeWatchRegistry {
@@ -906,19 +930,16 @@ export function createMemoryScopeWatchRegistry(
     entry.watchers.delete(directory);
     try {
       watcher.close();
-    } catch {}
+    } catch {
+      // Already closed by the runtime after an error.
+    }
   }
 
-  function leaveRoute(entry: ScopeWatchEntry): void {
+  function releaseEntry(key: string, entry: ScopeWatchEntry): void {
     clearRetry(entry);
     for (const directory of Array.from(entry.watchers.keys())) {
       closeWatcher(entry, directory);
     }
-    entry.route += 1;
-  }
-
-  function releaseEntry(key: string, entry: ScopeWatchEntry): void {
-    leaveRoute(entry);
     if (entries.get(key) === entry) entries.delete(key);
   }
 
@@ -937,7 +958,9 @@ export function createMemoryScopeWatchRegistry(
       for (const subscriber of droppedSubscribers) {
         try {
           subscriber.onDropped?.();
-        } catch {}
+        } catch {
+          // A failing drop hook never blocks cleanup of remaining subscribers.
+        }
       }
     }
   }
@@ -951,7 +974,9 @@ export function createMemoryScopeWatchRegistry(
     for (const subscriber of Array.from(entry.listeners)) {
       try {
         subscriber.listener(item);
-      } catch {}
+      } catch {
+        // A failing listener never blocks delivery to other subscribers.
+      }
     }
   }
 
@@ -1001,63 +1026,39 @@ export function createMemoryScopeWatchRegistry(
   ): void {
     if (closed || entry.watchers.has(directory)) return;
     let watcher: FSWatcher;
-    let identity: Promise<string | null> | null = null;
-    const report = (filename: string | Buffer | null): void => {
-      if (closed) return;
-      const key = localMemoryScopeKey(entry.target);
-      if (entries.get(key) !== entry) return;
-      if (entry.watchers.get(directory) !== watcher) return;
-      if (entry.listeners.size === 0) return;
-      if (
-        directory !== entry.scopeDir &&
-        !isParentEventRelevantToScope(
-          entry.scopeDir,
-          filename,
-          caseSensitivePaths,
-        )
-      ) {
-        return;
-      }
-      if (entry.target.scope === 'bot' && !isBotAllowed(entry.target)) {
-        dropBotScope(key);
-        return;
-      }
-      if (
-        directory !== entry.scopeDir &&
-        entry.watchers.has(entry.scopeDir) &&
-        (entry.target.scope === 'bot' || fsExists(entry.scopeDir))
-      ) {
-        return;
-      }
-      notifyChanged(entry.target);
-    };
     try {
       watcher = fsWatch(
         directory,
         { persistent: false, recursive },
-        (event, filename): void => {
-          if (isUnseenMemoryWrite(filename)) return;
+        (_event, filename): void => {
+          if (closed) return;
+          if (isDerivedCacheFile(filename)) return;
+          const key = localMemoryScopeKey(entry.target);
+          if (entries.get(key) !== entry) return;
+          if (entry.watchers.get(directory) !== watcher) return;
+          if (entry.listeners.size === 0) return;
           if (
-            event !== 'change' ||
-            directory !== entry.scopeDir ||
-            entry.target.scope === 'bot' ||
-            rawFilename(filename) !== basename(directory)
+            directory !== entry.scopeDir &&
+            !isParentEventRelevantToScope(
+              entry.scopeDir,
+              filename,
+              caseSensitivePaths,
+            )
           ) {
-            report(filename);
             return;
           }
-          const before = identity;
-          const now = folderIdentity(directory);
-          identity = now;
-          const { route } = entry;
-          void Promise.all([before, now]).then(([previous, current]) => {
-            if (current !== null && current === previous) return;
-            if (
-              entry.route === route &&
-              entries.get(localMemoryScopeKey(entry.target)) === entry
-            )
-              notifyChanged(entry.target);
-          });
+          if (entry.target.scope === 'bot' && !isBotAllowed(entry.target)) {
+            dropBotScope(key);
+            return;
+          }
+          if (
+            directory !== entry.scopeDir &&
+            entry.watchers.has(entry.scopeDir) &&
+            (entry.target.scope === 'bot' || fsExists(entry.scopeDir))
+          ) {
+            return;
+          }
+          notifyChanged(entry.target);
         },
       );
     } catch (error) {
@@ -1150,6 +1151,7 @@ export function createMemoryScopeWatchRegistry(
   function notifyChanged(target: LocalMemoryScopeRequest): void {
     if (closed) return;
     const key = localMemoryScopeKey(target);
+    // A suspended scope announces nothing; its recovery is announced instead.
     if (entries.get(key)?.suspended) return;
     if (target.scope === 'bot' && !isBotAllowed(target)) {
       dropBotScope(key);
@@ -1226,13 +1228,15 @@ export function createMemoryScopeWatchRegistry(
           watchers: new Map(),
           listeners: new Set(),
           retry: null,
-          route: 0,
         };
         entries.set(key, entry);
       }
       const resumed = entry.suspended === true;
       if (resumed || entry.scopeDir !== scopeDir) {
-        leaveRoute(entry);
+        for (const directory of Array.from(entry.watchers.keys())) {
+          closeWatcher(entry, directory);
+        }
+        clearRetry(entry);
         entry.scopeDir = scopeDir;
         entry.suspended = false;
       }
@@ -1270,7 +1274,13 @@ export function createMemoryScopeWatchRegistry(
           reconcileWatchersNow(entry);
           continue;
         }
-        leaveRoute(entry);
+        for (const directory of Array.from(entry.watchers.keys())) {
+          closeWatcher(entry, directory);
+        }
+        clearRetry(entry);
+        // Fail closed without ending the streams: no folder is watched and
+        // no pending change is delivered while the routing is unsettled, and
+        // the watch reopens when it settles.
         entry.suspended = scopeDir === null;
         if (scopeDir === null) {
           const key = localMemoryScopeKey(entry.target);

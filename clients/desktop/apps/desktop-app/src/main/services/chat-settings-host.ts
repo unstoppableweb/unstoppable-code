@@ -1,23 +1,21 @@
 import type {
   AgentModelConfig,
-  AgentProviderType,
   ChatCommandRequest,
   ChatCommandResult,
+  ChatStateCommandPort,
   ChatTabSettingsPatch,
   PersistedChatTab,
   ThinkingLevel,
 } from '@canopy/desktop-shared/types';
 import { withCodexSpeed } from '@canopy/execution-engine/lib/codex-speed';
 import type { CodexSpeed } from '@canopy/execution-engine/lib/codex-speed';
-import { logMainProcessWarn } from '../lib/main-process-logging';
 import type {
-  ChatSettingsCommitPort,
   CoreChatModelChange,
-  CoreChatModelRepair,
   CoreChatSettingsHost,
   CoreChatSettingsTarget,
 } from '../canopy-runtime/core-chat-command-adapter';
 
+/** Applies one committed setting to a chat's live work (session, queued hook chat, restart hold). */
 export interface ChatSettingsLiveEffects {
   planMode(target: CoreChatSettingsTarget, enabled: boolean): Promise<void>;
   thinkingLevel(
@@ -28,60 +26,32 @@ export interface ChatSettingsLiveEffects {
 }
 
 export interface ChatSettingsHostDependencies {
+  /** The per-chat lock model, thinking and speed changes already share. */
   withChatSettingsLock<T>(
     target: CoreChatSettingsTarget,
     work: () => Promise<T>,
   ): Promise<T>;
+  /** The canonical tab, or undefined when the chat has none or it cannot be read. */
   readTab(
     target: CoreChatSettingsTarget,
   ): Promise<PersistedChatTab | undefined>;
   effects: ChatSettingsLiveEffects;
   changeModel(
     change: CoreChatModelChange,
-    port: ChatSettingsCommitPort,
+    port: ChatStateCommandPort,
   ): Promise<ChatCommandResult>;
-  applyModel(
-    target: CoreChatSettingsTarget,
-    model: string,
-    providerType: AgentProviderType,
-  ): Promise<void>;
 }
 
+/**
+ * Whether a replayed model change was replaced by a newer one. A chat with no
+ * canonical tab (a queued hook chat) answers `already_applied` too, and still
+ * takes the requested model.
+ */
 export function isModelChangeSuperseded(
   tab: PersistedChatTab | undefined,
   model: string,
 ): boolean {
   return tab !== undefined && tab.model !== model;
-}
-
-const MAX_MODEL_REPAIR_PASSES = 3;
-
-export async function repairLiveModel(
-  dependencies: Pick<ChatSettingsHostDependencies, 'readTab' | 'applyModel'>,
-  { target, model, providerType }: CoreChatModelRepair,
-): Promise<void> {
-  let applied: string | undefined;
-  for (let pass = 0; pass < MAX_MODEL_REPAIR_PASSES; pass += 1) {
-    const tab =
-      (await dependencies.readTab(target)) ??
-      (await dependencies.readTab(target));
-    if (!tab) {
-      logMainProcessWarn(
-        '[chat-settings] A repeated model change was not checked against the saved chat: it could not be read.',
-      );
-      return;
-    }
-    if (tab.model === undefined) return;
-    const current =
-      applied === undefined ? tab.model !== model : tab.model === applied;
-    if (current) return;
-    applied = tab.model;
-    await dependencies.applyModel(
-      target,
-      applied,
-      tab.providerType ?? providerType,
-    );
-  }
 }
 
 export function createCoreChatSettingsHost(
@@ -94,6 +64,8 @@ export function createCoreChatSettingsHost(
         let modelConfig: AgentModelConfig | undefined;
         let markExplicitEffort = false;
         if (thinkingLevel !== undefined || speed !== undefined) {
+          // The canonical reducer merges the caller's changed fields with
+          // the settings it sees at publication.
           modelConfig = {};
           if (thinkingLevel !== undefined) {
             const current = await dependencies.readTab(target);
@@ -128,6 +100,8 @@ export function createCoreChatSettingsHost(
             patch,
           },
         };
+        // Another computer's change commits with its guards (its pairing,
+        // checked again as it publishes).
         const result = await (change.remote
           ? port.command(request, change.remote.executionOptions)
           : port.command(request));
@@ -137,28 +111,24 @@ export function createCoreChatSettingsHost(
           result.outcome !== 'not_found'
         )
           return result;
+        // Another computer's change reaches the live session only in the call
+        // whose commit applied it, under that commit's pairing check: one for
+        // a chat with no tab saved nothing, and a retry of one already saved
+        // answers already_applied and changes nothing live (CAN-8142). An
+        // effect that threw is repaired by the next change or a restart.
         if (
           (change.remote || thinkingLevel === 'persistent') &&
           result.outcome !== 'applied'
         )
           return result;
-        let tab =
+        const tab =
           result.outcome === 'not_found'
             ? undefined
             : await dependencies.readTab(target);
-        if (!tab && result.outcome === 'already_applied') {
-          tab = await dependencies.readTab(target);
-          if (!tab)
-            logMainProcessWarn(
-              '[chat-settings] A repeated change was not applied to the live session: its chat could not be read.',
-            );
-        }
         const isCurrent = (
           matches: (tab: PersistedChatTab) => boolean,
         ): boolean =>
-          tab === undefined
-            ? result.outcome !== 'already_applied'
-            : matches(tab);
+          result.outcome === 'not_found' || (tab !== undefined && matches(tab));
         if (
           planMode !== undefined &&
           isCurrent((tab) => (tab.planMode === true) === planMode)
@@ -166,11 +136,7 @@ export function createCoreChatSettingsHost(
           await dependencies.effects.planMode(target, planMode);
         if (
           thinkingLevel !== undefined &&
-          isCurrent(
-            (tab) =>
-              (tab.modelConfig?.thinkingLevel ?? tab.thinkingLevel) ===
-              thinkingLevel,
-          )
+          isCurrent((tab) => tab.modelConfig?.thinkingLevel === thinkingLevel)
         )
           await dependencies.effects.thinkingLevel(target, thinkingLevel);
         if (
@@ -181,9 +147,5 @@ export function createCoreChatSettingsHost(
         return result;
       }),
     changeModel: (change, port) => dependencies.changeModel(change, port),
-    repairModel: (repair) =>
-      dependencies.withChatSettingsLock(repair.target, () =>
-        repairLiveModel(dependencies, repair),
-      ),
   };
 }

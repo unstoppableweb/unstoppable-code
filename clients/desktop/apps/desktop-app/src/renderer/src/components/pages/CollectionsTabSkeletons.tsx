@@ -7,6 +7,13 @@ import {
   type CollectionReadViewModel,
 } from '@canopy/ui-app/capability';
 
+/**
+ * Loading states for a collection's detail. Each renders the loaded parts
+ * with plain samples inside `Skeleton`, so skullet measures them into bars
+ * and the loaded collection replaces the skeleton in place. Wrap each in
+ * `DelayedLoadingPlaceholder` so a fast read never flashes it.
+ */
+
 const noop = (): void => undefined;
 
 const SAMPLE_COLLECTION: CollectionReadViewModel = {
@@ -47,6 +54,7 @@ const SAMPLE_MEMBERS: CollectionReadResolvedMember[] = [
   },
 ];
 
+/** A collection's read view: name, description, and its member groups. */
 export function CollectionReadDetailSkeleton({
   label,
   testId,
@@ -64,6 +72,7 @@ export function CollectionReadDetailSkeleton({
   );
 }
 
+/** A shared collection's editor: its name and description fields. */
 export function CollectionEditorFieldsSkeleton({
   label,
   testId,

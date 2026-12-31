@@ -1,4 +1,6 @@
 import { assertStorageWriteAllowed, STORAGE_OWNERSHIP } from '../../storage';
+// Explicit commit-log modules only: the commit-log index loads node:sqlite,
+// which only the worker opens.
 import type { W5ProcessFileLock } from './commit-log/apply';
 import type {
   W5CaptureRequest,
@@ -46,6 +48,7 @@ import type { W5StorageTarget } from './storage-target';
 
 export { W5FileWriteRefusedError } from './commit-log/errors';
 
+/** A caller precondition refused by SQLite, distinct from a file conflict. */
 export class W5RevisionConflictError extends Error {
   readonly reason = 'revision-conflict';
   constructor(
@@ -59,7 +62,9 @@ export class W5RevisionConflictError extends Error {
 }
 
 export interface W5ReservationInput {
+  /** Exclusive workspace creation claim; worktree reservations omit it. */
   workspaceIdentity?: string;
+  /** Validated orphan records may be reclaimed only while both images match. */
   expectedWorkspaceRecords?: {
     manifest: string | null;
     worktrees: string | null;
@@ -70,12 +75,22 @@ export interface W5ReservationInput {
   diagnostics?: unknown;
 }
 
+/**
+ * The commit-log host calls the store makes. Hosts keep worker construction,
+ * startup, shutdown and root selection; this only names the calls.
+ */
 export interface W5CaptureOptions {
+  /** Read only an existing ready worker; never launch recovery. */
   launch?: 'never';
 }
 
 export interface W5CommitLogHostPort {
+  /** The W5 data root the host captures and writes under. */
   readonly root: string;
+  /**
+   * Views of one host (W5e attributed ports) name the host here, so every
+   * store over any of them shares its final-decision queue. Default: itself.
+   */
   readonly commitQueueKey?: object;
   recoveryReport(): Promise<W5HostRecoveryReport>;
   commit(request: W5CommitRequest): Promise<W5CommitOutcome>;
@@ -92,6 +107,7 @@ export interface W5CommitLogHostPort {
     reservationId: string,
     diagnostics: W5ReservationFailureDiagnostics,
   ): Promise<void>;
+  /** forCommit bypasses host-side ordinary read batching, when present. */
   revision(resource: W5Resource, forCommit?: boolean): Promise<number>;
   capture(
     request: W5CaptureRequest,
@@ -101,34 +117,59 @@ export interface W5CommitLogHostPort {
   captureForPreparation?(request: W5CaptureRequest): Promise<W5CaptureResult>;
 }
 
+/** One decision a store asked its host for, as its `onApplied` binding sees it. */
 export interface W5StoreDecision {
+  /** The files it named, with the contents it would write (null removes). */
   readonly files: readonly {
     readonly path: string;
     readonly contents: string | null;
   }[];
   readonly advance: readonly W5Resource[];
+  /**
+   * The host's outcome, or `failed` when preflight or the call threw;
+   * `maybeCommitted` unless the request certainly never became a commit.
+   */
   readonly outcome:
     | W5CommitOutcome
     | { readonly status: 'failed'; readonly maybeCommitted: boolean };
 }
 
+/** The host's late admission of one checked write its operation did not admit. */
 export type W5StorageWriteAdmission = <T>(
   target: W5StorageTarget,
   write: () => Promise<T>,
 ) => Promise<T>;
 
 export interface W5CommitLogFileStoreBindings {
+  /** For hosts without execution-owner exclusion. Never combine both layers. */
   processLock?: W5ProcessFileLock;
+  /**
+   * Resolved once per recovery attempt. Return the same object for the same
+   * host: stores sharing a host share its final-decision queue by identity.
+   */
   getHost: () => W5CommitLogHostPort | Promise<W5CommitLogHostPort>;
   warn: (message: string, context: Record<string, unknown>) => void;
+  /** Fresh file images from the host-selected disk or record-port reader. */
   readFile: (filePath: string, signal?: AbortSignal) => Promise<W5FileRead>;
+  /** Fresh reads that bypass pending record-port batches for writes. */
   readFileForCommit?: (
     filePath: string,
     signal?: AbortSignal,
   ) => Promise<W5FileRead>;
+  /** Admits every target a scope staged before its decision. */
   admit: W5StorageAdmission;
+  /** Admits an unscoped replace its operation did not admit. */
   admitWrite: W5StorageWriteAdmission;
+  /**
+   * The per-write ownership check; defaults to the target writer's. A
+   * daemon-backed store leaves it to its authority, which checks `daemon`.
+   */
   assertWrite?: (target: W5StorageTarget) => void;
+  /**
+   * Every decision's result, applied or not, reported synchronously before
+   * the process lock and final-decision queue release, so a cache sees its
+   * own writes before any later decision. A throw is logged, never raised.
+   */
   onApplied?: (decision: W5StoreDecision) => void;
 }
 
@@ -158,6 +199,7 @@ export interface W5CommitLogFileStore extends W5FileStore {
     | { status: 'captured'; capture: W5CaptureResult; root: string }
     | { status: 'unsupported' }
   >;
+  /** One serialized capture after launch recovery, with the root it is under. */
   capture?(
     request: W5CaptureRequest,
     signal?: AbortSignal,
@@ -165,6 +207,7 @@ export interface W5CommitLogFileStore extends W5FileStore {
 }
 
 export function w5ResourceKey(resource: W5Resource): string {
+  // Matches the commit log's key without loading its node:sqlite runtime.
   switch (resource.kind) {
     case 'workspaces':
       return 'workspaces';
@@ -177,6 +220,8 @@ export function w5ResourceKey(resource: W5Resource): string {
   }
 }
 
+// All stores using a host share its final decision queue. The worker itself
+// serializes requests; this also keeps the host's preflight in the same order.
 const commitQueues = new WeakMap<
   object,
   ReturnType<typeof createSerialQueue>
@@ -192,8 +237,13 @@ function commitQueue(
   return queue;
 }
 
+// Per path, this process's decisions that may have changed its file.
 const changedDecisions = new Map<string, number>();
 
+/**
+ * How many of this process's decisions naming `path` applied, or may have.
+ * Monotonic; a reader compares two values to see a write land between them.
+ */
 export function w5ChangedDecisionCount(path: string): number {
   return changedDecisions.get(path) ?? 0;
 }
@@ -212,6 +262,7 @@ function mayHaveChangedFiles(outcome: W5StoreDecision['outcome']): boolean {
   }
 }
 
+/** Runs `task` in `host`'s final-decision queue, which every store on it shares. */
 export function runInW5CommitQueue<T>(
   host: W5CommitLogHostPort,
   task: () => Promise<T>,
@@ -219,6 +270,7 @@ export function runInW5CommitQueue<T>(
   return commitQueue(host)(task);
 }
 
+/** The queued fingerprint preflight: refuses before any decision. */
 export async function preflightW5Files(
   readFile: (filePath: string) => Promise<W5FileRead>,
   files: readonly { path: string; previousFingerprint: string | null }[],
@@ -239,6 +291,7 @@ export async function preflightW5Files(
   }
 }
 
+/** One launch barrier shared by all three repositories using this store. */
 export function createW5CommitLogFileStore(
   bindings: W5CommitLogFileStoreBindings,
 ): W5CommitLogFileStore {
@@ -292,12 +345,17 @@ export function createW5CommitLogFileStore(
       return host;
     })();
     ready = attempt;
+    // Share each attempt, retaining only successful recovery. A later call
+    // can ask the host's replacement worker to recover after startup fails.
     void attempt.catch((): void => {
       if (ready === attempt) ready = undefined;
     });
     return attempt;
   }
 
+  // An unreachable authority may come back restarted, so the next call
+  // recovers again and reads that daemon's recovery warnings (CAN-5542).
+  // Only the recovery the failed call rode is forgotten, never a newer one.
   const forgetRecoveryIfUnreachable = (
     attempt: Promise<W5CommitLogHostPort> | undefined,
     error: unknown,
@@ -332,6 +390,8 @@ export function createW5CommitLogFileStore(
     }
   }
 
+  // Only final preflight/decision/application is serialized. This queue
+  // never acquires repository locks and is never held while work runs.
   async function commitFiles(
     options: W5CommitOptions,
     files: readonly W5ObservedFile[],
@@ -346,6 +406,8 @@ export function createW5CommitLogFileStore(
       return;
     const queuedHost = await recover();
     await commitQueue(queuedHost)(async (): Promise<void> => {
+      // A preceding queued commit can invalidate recovery while this scope
+      // waits. Finish the replacement worker's recovery before preflight.
       const host = await recover();
       const changes = files.map(({ path, contents, previousRaw }) => ({
         path,
@@ -399,6 +461,8 @@ export function createW5CommitLogFileStore(
             status: 'failed',
             maybeCommitted: sent && !(error instanceof W5CommitRefusedError),
           });
+          // A failed worker call may have left a durable, unapplied decision.
+          // The next read/queued preflight must await recovery again.
           ready = undefined;
           if (
             error instanceof W5CommitRefusedError &&
@@ -416,6 +480,7 @@ export function createW5CommitLogFileStore(
           throw error;
         }
         report(outcome);
+        // Returned, not thrown: the worker answered, so recovery stays valid.
         if (outcome.status === 'conflict') {
           if (!isW5CommitOutcome(outcome))
             throw new Error('Invalid W5 conflict outcome');
@@ -450,6 +515,7 @@ export function createW5CommitLogFileStore(
     const scope = currentW5CommitScope();
     if (!scope) throw new Error('Missing W5 commit scope');
     for (const { path } of options.locks ?? []) {
+      // Nested scopes retain the first observation or staged preimage.
       if (scope.observed.has(path) || scope.files.has(path)) continue;
       const read = await store.read(path);
       if (read.state === 'unreadable')
@@ -488,6 +554,8 @@ export function createW5CommitLogFileStore(
       if (scope.store !== store)
         throw new Error('A W5 scope cannot span stores');
       scope.storage.set(storage.namespace, storage);
+      // Preserve the fingerprint of the first read, while subsequent writes
+      // read their own staged image. Keep the original rolling backup.
       for (const file of files) {
         const staged = scope.files.get(file.path);
         if (
@@ -584,6 +652,7 @@ export function createW5CommitLogFileStore(
     capture: async (request, signal) => {
       signal?.throwIfAborted();
       return onHost(async (host) => {
+        // Recovery is shared with ordinary reads/writes; only this capture stops.
         signal?.throwIfAborted();
         return {
           capture: await host.capture(request, signal),

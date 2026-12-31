@@ -21,14 +21,34 @@ import {
 } from './speech-protocol';
 import { trimSilence } from './trim-silence';
 
+/**
+ * The paid cloud voice in desktop main (`core.voice.speech.synthesize` on the
+ * web core). The speech worker asks main for each phrase (`synthesize`);
+ * main asks the web core, as the signed-in account, and answers the worker
+ * with the audio or `fallback`. Main is the authority on a session's
+ * fallback: once one phrase falls back, every later phrase of the session is
+ * answered `fallback` at once, with no request.
+ *
+ * Timeouts form a ladder: the web core's gateway call 10 s, each request here
+ * 15 s, each phrase (its parts included) 18 s, and the worker's backstop
+ * 20 s. Nothing retries.
+ *
+ * A phrase's delivery cue becomes the model's markup here, on the request
+ * text only: the worker, captions and the local voice keep the clean words,
+ * so a phrase that falls back is spoken without it.
+ *
+ * Text and audio are never logged; log lines carry reason codes only.
+ */
+
+/** Why a session switched to the local voice. */
 export type CloudSpeechFallbackReason =
   | 'unfunded'
   | 'policy_blocked'
-  | 'payer_unknown'
   | 'unavailable';
 
 const REQUEST_TIMEOUT_MS = 15_000;
 const PHRASE_TIMEOUT_MS = 18_000;
+/** One phrase the worker asks for. */
 interface CloudSpeechPhrase {
   readonly id: string;
   readonly epoch: number;
@@ -36,9 +56,11 @@ interface CloudSpeechPhrase {
   readonly cue?: VoiceDeliveryCue;
 }
 
+/** Phrase ids leave room for a `-<part>` suffix within the 80-character pattern. */
 const PHRASE_ID_MAX = 76;
 const PHRASE_ID_MIN = 8;
 
+/** One web core connection that offers the operation. */
 export interface CloudSpeechConnection {
   synthesize(
     params: VoiceSpeechSynthesizeParams,
@@ -47,10 +69,15 @@ export interface CloudSpeechConnection {
   close(): void;
 }
 
+/**
+ * Opens a connection to the web core as the signed-in account. Null when the
+ * web core does not offer the operation; rejects when it can't connect.
+ */
 type OpenCloudSpeechConnection = (
   signal: AbortSignal,
 ) => Promise<CloudSpeechConnection | null>;
 
+/** Ends a phrase without a fallback: the session cancelled or closed. */
 class CloudSpeechCancelled extends Error {
   constructor() {
     super('Cloud speech request cancelled');
@@ -58,13 +85,15 @@ class CloudSpeechCancelled extends Error {
   }
 }
 
-export class CloudSpeechFallback extends Error {
+/** A phrase the cloud voice can't speak, and why. */
+class CloudSpeechFallback extends Error {
   constructor(readonly reason: CloudSpeechFallbackReason) {
     super(`Cloud speech fell back (${reason})`);
     this.name = 'CloudSpeechFallback';
   }
 }
 
+/** Little-endian signed 16-bit PCM, base64, as mono Float32 samples. */
 function pcm16Base64ToFloat32(base64: string): Float32Array {
   const bytes = Buffer.from(base64, 'base64');
   const count = Math.floor(bytes.length / 2);
@@ -74,8 +103,16 @@ function pcm16Base64ToFloat32(base64: string): Float32Array {
   return samples;
 }
 
-function splitCloudSpeechText(text: string): string[] {
-  const max = CLOUD_SPEECH_MAX_TEXT;
+/**
+ * `text` in parts of at most `max` UTF-16 code units (the protocol's unit),
+ * each cut at the last sentence end, then the last space, before the limit,
+ * or hard when there is neither; never inside a surrogate pair. Parts that
+ * are empty or only whitespace are dropped.
+ */
+function splitCloudSpeechText(
+  text: string,
+  max: number = CLOUD_SPEECH_MAX_TEXT,
+): string[] {
   const parts: string[] = [];
   let rest = text.trim();
   while (rest.length > max) {
@@ -88,6 +125,7 @@ function splitCloudSpeechText(text: string): string[] {
     if (cut <= 0) {
       cut = max;
       const code = rest.charCodeAt(cut - 1);
+      // Never split a surrogate pair.
       if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
     }
     const part = rest.slice(0, cut).trim();
@@ -98,6 +136,11 @@ function splitCloudSpeechText(text: string): string[] {
   return parts;
 }
 
+/**
+ * The billing phrase id for a worker phrase: `p<epoch>-<id>`, zero-padded to
+ * the pattern's minimum. A worker id the pattern can't carry, or too long to
+ * leave room for a part suffix, is replaced by its digest.
+ */
 function cloudPhraseId(epoch: number, workerId: string): string {
   const id = `p${epoch}-${workerId}`.padEnd(PHRASE_ID_MIN, '0');
   if (id.length <= PHRASE_ID_MAX && CLOUD_SPEECH_ID_PATTERN.test(id)) return id;
@@ -108,14 +151,24 @@ function cloudPhraseId(epoch: number, workerId: string): string {
 interface CloudSpeechSessionDeps {
   readonly config: CloudTtsConfig;
   readonly surface: () => VoiceSpeechSurface;
+  /** The billing session id, minted in main; matches the protocol pattern. */
   readonly sessionId: string;
+  /** The work-owner claim (`personal`, `org:<uuid>`) for the next phrase. */
   workOwner(): Promise<string | undefined>;
   open: OpenCloudSpeechConnection;
+  /** Answers the worker. */
   reply(command: SpeechWorkerCommand): void;
+  /** The session's first fallback; called once. */
   onFallback(reason: CloudSpeechFallbackReason): void;
   log(message: string, fields: Record<string, string | number>): void;
+  readonly requestTimeoutMs?: number;
+  readonly phraseTimeoutMs?: number;
 }
 
+/**
+ * One read aloud's or call's cloud voice. It opens its web core connection
+ * on first use and closes it with the session.
+ */
 export class CloudSpeechSession {
   private connection: Promise<CloudSpeechConnection | null> | null = null;
   private readonly lifetime = new AbortController();
@@ -125,22 +178,34 @@ export class CloudSpeechSession {
 
   constructor(private readonly deps: CloudSpeechSessionDeps) {}
 
+  /** Whether the session has switched to the local voice. */
   get fallenBack(): boolean {
     return this.fallenBackReason !== null;
   }
 
+  /**
+   * Opens the connection now, so the first phrase (often the short line
+   * that answers the person's first request) doesn't wait for it. A failed
+   * open is retried by that phrase, which falls back as before.
+   */
   warm(): void {
     if (this.closed || this.fallenBack) return;
     const opening = this.open();
     opening.catch(() => {
+      // Only this attempt: a later one the first phrase started stays.
       if (this.connection === opening) this.connection = null;
     });
   }
 
+  /** The worker's `synthesize`: answers it with audio or `fallback`. */
   synthesize(event: CloudSpeechPhrase): void {
     void this.answer(event);
   }
 
+  /**
+   * A cancel epoch (a stop, an interruption): drops the requests in flight.
+   * The worker drops their phrases anyway; they never fall back.
+   */
   cancel(): void {
     for (const controller of this.inFlight)
       controller.abort(new CloudSpeechCancelled());
@@ -176,7 +241,7 @@ export class CloudSpeechSession {
     this.inFlight.add(controller);
     const deadline = setTimeout(
       () => controller.abort(new CloudSpeechFallback('unavailable')),
-      PHRASE_TIMEOUT_MS,
+      this.deps.phraseTimeoutMs ?? PHRASE_TIMEOUT_MS,
     );
     try {
       const audio = await this.phrase(event, controller.signal);
@@ -216,6 +281,7 @@ export class CloudSpeechSession {
           : cause instanceof Error
             ? cause.name
             : 'unknown',
+      // The web core's typed refusal, never its message.
       ...(cause instanceof CanopyClientError
         ? {
             kind: cause.payload.kind,
@@ -225,6 +291,7 @@ export class CloudSpeechSession {
           }
         : {}),
     });
+    // The session's other requests can't be played now.
     for (const controller of this.inFlight)
       controller.abort(new CloudSpeechFallback(reason));
     this.deps.onFallback(reason);
@@ -241,6 +308,7 @@ export class CloudSpeechSession {
   ): Promise<{ samples: Float32Array; sampleRate: number }> {
     const { config } = this.deps;
     const model = findCloudSpeechModel(config.modelId);
+    // The tag opens the first part; the limit applies to the text sent.
     const parts = splitCloudSpeechText(
       model === undefined
         ? event.text
@@ -265,7 +333,10 @@ export class CloudSpeechSession {
           phraseId: parts.length === 1 ? phraseId : `${phraseId}-${index}`,
           ...(workOwner === undefined ? {} : { workOwner }),
         },
-        AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
+        AbortSignal.any([
+          signal,
+          AbortSignal.timeout(this.deps.requestTimeoutMs ?? REQUEST_TIMEOUT_MS),
+        ]),
       );
       if (result.kind === 'unavailable')
         throw new CloudSpeechFallback(
@@ -298,6 +369,7 @@ function abortReason(signal: AbortSignal): Error {
   return reason instanceof Error ? reason : new CloudSpeechCancelled();
 }
 
+/** `promise`, or the signal's abort reason once it aborts first. */
 function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(abortReason(signal));
   return new Promise<T>((resolve, reject) => {
@@ -317,14 +389,27 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 interface CloudSpeechAvailabilityDeps {
+  /**
+   * The signed-in account's id, or null when signed out. A local-only build
+   * never has a signed-in cloud account, so it never connects either.
+   */
   accountId(): Promise<string | null>;
+  /** Whether the web core's manifest has the operation; rejects on failure. */
   check(): Promise<boolean>;
+  /** Calls `listener` on every account change; returns its removal. */
   onAccountChange(listener: () => void): () => void;
   now(): number;
+  readonly ttlMs?: number;
 }
 
 const AVAILABILITY_TTL_MS = 60_000;
 
+/**
+ * Whether the cloud voice can speak now: signed in (a local-only build never
+ * is) and the web core offers the operation. One cached answer per account for
+ * about a minute, cleared on an account change; a check that fails is not
+ * cached and counts as unavailable.
+ */
 export class CloudSpeechAvailability {
   private cached: {
     readonly accountId: string;
@@ -335,12 +420,22 @@ export class CloudSpeechAvailability {
     readonly accountId: string;
     readonly result: Promise<boolean>;
   } | null = null;
+  private readonly listeners = new Set<() => void>();
 
   constructor(private readonly deps: CloudSpeechAvailabilityDeps) {
     deps.onAccountChange(() => {
       this.cached = null;
       this.checking = null;
+      for (const listener of this.listeners) listener();
     });
+  }
+
+  /** Calls `listener` when the answer may have changed (an account change). */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return (): void => {
+      this.listeners.delete(listener);
+    };
   }
 
   async available(): Promise<boolean> {
@@ -350,7 +445,7 @@ export class CloudSpeechAvailability {
     if (
       cached !== null &&
       cached.accountId === accountId &&
-      this.deps.now() - cached.at < AVAILABILITY_TTL_MS
+      this.deps.now() - cached.at < (this.deps.ttlMs ?? AVAILABILITY_TTL_MS)
     )
       return cached.available;
     if (this.checking?.accountId === accountId) return this.checking.result;
@@ -374,6 +469,10 @@ export class CloudSpeechAvailability {
     return checking.result;
   }
 
+  /**
+   * {@link available}, waiting at most `ms` (a session starting on a cold
+   * check starts with the local voice; the check still fills the cache).
+   */
   availableWithin(ms: number): Promise<boolean> {
     return new Promise((resolve) => {
       const timer = setTimeout(() => resolve(false), ms);
@@ -385,8 +484,14 @@ export class CloudSpeechAvailability {
   }
 }
 
+/** How long a session waits for a cold availability check. */
 export const CLOUD_SPEECH_START_WAIT_MS = 1_500;
 
+/**
+ * The cloud voice config when the preferences choose a cloud model and it is
+ * available, else null (speak with the local voice). `local` is the local
+ * voice to fall back to.
+ */
 export function cloudTtsConfig(
   preferences: Pick<
     PreferencesData,

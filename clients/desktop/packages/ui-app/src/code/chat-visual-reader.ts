@@ -18,6 +18,7 @@ export type VisualRangeReader = (
   signal: AbortSignal,
 ) => Promise<VisualRangeResponse>;
 
+/** The range reader is transport-neutral; every returned slice must match the reference. */
 export async function readVisualRanges(
   readRange: VisualRangeReader,
   reference: PersistedVisualReference,
@@ -26,8 +27,10 @@ export async function readVisualRanges(
   const total = reference.byteLength;
   if (!Number.isSafeInteger(total) || total < 0)
     throw new Error('Invalid visual length.');
+  // Nothing is sized from the reference before the host has accepted it: the
+  // host refuses an oversized length on the first read.
   const pages: Uint8Array[] = [];
-  for (let offset = 0; offset < total || (total === 0 && offset === 0);) {
+  for (let offset = 0; offset < total || (total === 0 && offset === 0); ) {
     signal.throwIfAborted();
     const limit = Math.max(1, Math.min(VISUAL_RANGE_LIMIT, total - offset));
     const page = await readRange(offset, limit, signal);
@@ -55,6 +58,7 @@ export async function readVisualRanges(
   return result;
 }
 
+/** Verify the complete artifact before any untrusted HTML reaches a frame. */
 export async function verifyVisualDocument(
   bytes: Uint8Array,
   reference: PersistedVisualReference,
@@ -85,6 +89,7 @@ interface PendingVisual {
   waiters: number;
 }
 
+/** The host authorizes the whole reference, so every field is in the key. */
 export function chatVisualOwnerKey(owner: ChatVisualOwner): string {
   const { reference } = owner;
   return JSON.stringify([
@@ -94,6 +99,7 @@ export function chatVisualOwnerKey(owner: ChatVisualOwner): string {
   ]);
 }
 
+/** Content identity is not authority: an owner absent from an entry must be checked by the host. */
 export class ChatVisualDocumentCache {
   private entries = new Map<string, CachedVisual>();
   private pending = new Map<string, PendingVisual>();

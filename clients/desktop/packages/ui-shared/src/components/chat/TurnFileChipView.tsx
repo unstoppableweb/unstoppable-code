@@ -19,8 +19,10 @@ const filenameSegments = new Intl.Segmenter(undefined, {
 });
 
 export interface TurnFileChipReveal {
+  /** Accessible name naming the file, such as "Show report.csv in Finder". */
   readonly label: string;
   readonly tooltip: string;
+  /** Host-local file-manager name, such as "Open in Finder". */
   readonly actionLabel?: string;
   readonly onReveal: () => void;
 }
@@ -28,17 +30,34 @@ export interface TurnFileChipViewProps {
   readonly filename: string;
   readonly change?: 'updated';
   readonly opening?: boolean;
+  /** Host status (opening, an error). */
   readonly status?: string;
   readonly location?: string;
   readonly onOpen: () => void;
   readonly reveal?: TurnFileChipReveal;
+  /** Header content for a one-file summary, without the list row's insets. */
   readonly presentation?: 'row' | 'summary';
+  /**
+   * The file's Share button (CAN-8222): the state's glyph and `Share`, with
+   * who can open its artifact in the tooltip (CAN-8230). Absent while
+   * unknown or where the host can't share files. Hosts give it only to a
+   * card that is about this one file, never to a row in a card with several
+   * files (CAN-8327).
+   */
   readonly share?: {
     readonly state: ShareActionState;
+    /** Accessible name, e.g. `Share report.html`. */
     readonly ariaLabel: string;
+    /** Opens the share panel, anchored to the Share button when given. */
     readonly onShare: (anchor: HTMLButtonElement | null) => void;
   };
+  /**
+   * The host can share this file but doesn't know its state yet: the Share
+   * button's space is kept empty, so the state arriving while the chat
+   * scrolls doesn't move the row (CAN-8327). `share` wins once given.
+   */
   readonly shareReserved?: boolean;
+  /** The chip's element, for a host that reads its state near the viewport. */
   readonly elementRef?: Ref<HTMLDivElement>;
 }
 
@@ -78,6 +97,7 @@ function FileLabel({
   return (
     <span className="flex w-full min-w-0 items-center gap-3">
       <span className="flex min-w-0 flex-1 items-center gap-2">
+        {/* The type comes from the name, so replay blocks it as the name is masked. */}
         {icon && (
           <FileTypeIcon filename={filename} className={REPLAY_BLOCK_CLASS} />
         )}
@@ -96,6 +116,7 @@ function FileLabel({
   );
 }
 
+/** Separate preview/reveal controls preserve each host's routing and focus. */
 export const TurnFileChipView = memo(function TurnFileChipView({
   filename,
   change,
@@ -147,6 +168,7 @@ export const TurnFileChipView = memo(function TurnFileChipView({
           presentation: presentation === 'summary' ? 'summary' : 'detail',
         }}
       >
+        {/* A one-file summary shows the type in the card's tile instead. */}
         <FileLabel filename={filename} icon={presentation !== 'summary'} />
       </ControlButton>
       {status && (
@@ -168,6 +190,8 @@ export const TurnFileChipView = memo(function TurnFileChipView({
           {shownLocation}
         </span>
       )}
+      {/* The row's actions sit together at its end, above the open button,
+          never inside it: each is its own tab stop and never opens the file. */}
       {(shareSlotShown || revealShown) && (
         <span className="relative z-10 ml-auto flex min-w-0 max-w-1/2 shrink-0 items-center gap-1">
           {shareSlotShown && (

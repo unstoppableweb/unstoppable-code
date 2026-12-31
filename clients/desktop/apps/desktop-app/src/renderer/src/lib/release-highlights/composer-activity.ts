@@ -1,11 +1,23 @@
+/**
+ * DOM checks for composer activity that blocks automatic release highlights
+ * (CAN-5006). Every mounted composer counts, hidden ones included, so a draft
+ * left in an inactive tab still blocks.
+ */
+
+/** Chat composers (`ChatInput`) and the Home composer box. */
 export const COMPOSER_ROOT_SELECTOR =
   '[data-chat-composer-root], [data-testid="home-composer"]';
 
 const EDITOR_SELECTOR = '[data-chat-textarea]';
 
+/**
+ * Draft items rendered beside the editable text: inline file references and
+ * the staged attachment/selection strip above the editor.
+ */
 const DRAFT_ITEM_SELECTOR =
   '[data-testid="file-reference-pill"], [data-testid="attachment-strip"]';
 
+/** Slate's placeholder and the zero-width filler it renders for empty text. */
 const NON_DRAFT_TEXT_SELECTOR =
   '[data-slate-placeholder], [data-slate-zero-width]';
 
@@ -37,6 +49,11 @@ export function hasComposerDraft(doc: Document): boolean {
   return false;
 }
 
+/**
+ * Observe text and draft items inside mounted composer roots. A lightweight
+ * discovery observer notices roots added/removed during navigation; it never
+ * reads editor text or rescans existing composers for unrelated DOM changes.
+ */
 export function watchComposerDrafts(
   doc: Document,
   onChange: () => void,

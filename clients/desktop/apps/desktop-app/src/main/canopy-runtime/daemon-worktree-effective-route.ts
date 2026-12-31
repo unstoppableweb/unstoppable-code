@@ -13,6 +13,9 @@ import {
   onDaemonSharedFailClosed,
 } from './electron-daemon-worktree-access';
 
+// CAN-9912 (Ruling 23:09 option B): on binding-pending, main, the only W5
+// writer, binds through its own read (answer unused) and asks once more.
+
 export async function readWorktreeEffectiveInDaemon(
   params: CoreWorktreeEffectiveGetParams,
 ): Promise<CoreWorktreeEffectiveGetResult> {
@@ -24,6 +27,10 @@ export async function readWorktreeEffectiveInDaemon(
   return answer;
 }
 
+/**
+ * Asks; on binding-pending, `bind` has main write the binding by its own
+ * read, and the daemon is asked once more without binding.
+ */
 export async function askBindingOnce<
   Params extends { bindOrganizationHooks: boolean },
   Result,
@@ -49,6 +56,7 @@ export async function askBindingOnce<
           error,
         );
       await bind();
+      // Bound now: the stored local hooks are main's answer.
       params.bindOrganizationHooks = false;
     }
   }

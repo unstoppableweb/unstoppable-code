@@ -1,3 +1,4 @@
+// Keep the existing subpath compatible; input and echo masking share one module.
 export {
   isToolResultEchoTool,
   isToolResultTextEchoTool,

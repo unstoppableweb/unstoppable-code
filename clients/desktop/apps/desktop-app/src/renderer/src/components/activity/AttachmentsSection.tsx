@@ -1,3 +1,13 @@
+/**
+ * Attachments activity card — exposes the worktree's existing attachment
+ * directory (storage unchanged: `workspaces/{ws}/attachments/{worktreeId}`
+ * for code workspaces, the brand-managed attachments dir for cowork) as the
+ * shared section body's rows: each file's type icon, name, size and date. A
+ * click opens the file (an image or a video in the in-app viewer, a known
+ * document in its default app); each row reveals @-mention,
+ * reveal-in-file-manager and delete actions, and the section imports by picker
+ * and drop. No file's picture is read for the list.
+ */
 import { useCallback, useEffect, useMemo, type JSX } from 'react';
 import type { WorkspaceAttachmentItem } from '@canopy/desktop-shared/types';
 import {
@@ -33,7 +43,7 @@ import {
   createClipboardAttachments,
 } from '@/lib/chatAttachments';
 import { PREVIEWABLE_IMAGE_FILENAME, VIDEO_FILENAME } from '@/lib/file-type';
-import { raiseActivityFailure } from '@/stores/actionFailureStore';
+import { useGitHubStore } from '@/stores/githubStore';
 import { useWorkspaceItemsStore } from '@/stores/workspaceItemsStore';
 import { webCoreLocalId } from '@/lib/chat-authority';
 import type { ActivitySectionRenderProps } from './activity-sections';
@@ -48,6 +58,12 @@ import {
 
 const EMPTY_ATTACHMENTS: readonly WorkspaceAttachmentItem[] = [];
 
+/**
+ * Documents a row click may hand to their default app. A click opens only
+ * these: another file there could be a script, an app or a bare executable,
+ * which its default app (Terminal, for a `.command` or an extensionless
+ * binary) runs. Any other file stays where it is; its row's menu reveals it.
+ */
 const OPENS_IN_DEFAULT_APP =
   /\.(pdf|txt|md|markdown|rtf|csv|tsv|json|ya?ml|xml|log|docx?|xlsx?|pptx?|odt|ods|odp|pages|numbers|key|epub|mp3|m4a|wav|aiff?|flac|ogg|opus|aac|heic|heif|tiff?|psd|ai|eps|sketch|fig|zip)$/i;
 
@@ -57,6 +73,7 @@ function attachmentKind(filename: string): 'image' | 'video' | 'file' {
   return 'file';
 }
 
+/** Whether a click on a writable folder's row opens its file. */
 function opensOnClick(filename: string): boolean {
   return (
     attachmentKind(filename) !== 'file' || OPENS_IN_DEFAULT_APP.test(filename)
@@ -97,6 +114,10 @@ function useLocalAttachmentsHeaderChrome({
   };
 }
 
+/**
+ * A cloud chat scope's attachments are its chat's, on the web core
+ * (CAN-6175 R8d); every other scope's are this computer's attachment folder.
+ */
 export function AttachmentsSection(
   props: ActivitySectionRenderProps,
 ): JSX.Element {
@@ -111,6 +132,8 @@ function LocalAttachmentsSection({
   projectId,
   worktreeId,
 }: ActivitySectionRenderProps): JSX.Element {
+  // This computer's attachment folder needs no account, so the gate only
+  // fences work started before a scope switch.
   const gate = useDesktopFilesGuestGate(`${projectId}/${worktreeId}`, {
     requireAccount: false,
   });
@@ -130,6 +153,7 @@ function AuthenticatedAttachmentsSection({
 }: ActivitySectionRenderProps & {
   readonly gate: DesktopFilesGuestGate;
 }): JSX.Element {
+  // Read-only scopes list and open the attachments without import, drop, mention, reveal or delete.
   const readOnly = useWorkspaceIsReadOnly();
   const key = `${projectId}/${worktreeId}`;
   const frameless = useActivitySectionChrome() === 'frameless';
@@ -141,6 +165,10 @@ function AuthenticatedAttachmentsSection({
     subtitle: count > 0 ? `${count} file${count !== 1 ? 's' : ''}` : undefined,
     collapsedIconColor: count > 0 ? ('amber' as const) : ('muted' as const),
   };
+  const addToast = useGitHubStore((state) => state.addToast);
+  // Images and videos open in the in-app viewer, with the folder's other
+  // media beside them.
+  // A read-only folder's files may not be handed to another app.
   const mediaViewer = useDesktopMediaViewer(
     { projectId, worktreeId },
     { canOpenExternal: !readOnly },
@@ -153,18 +181,15 @@ function AuthenticatedAttachmentsSection({
   }, [projectId, worktreeId, gate]);
 
   const reportAttachmentImportFailure = useCallback((): void => {
-    raiseActivityFailure(
-      { projectId, worktreeId },
-      {
-        source: 'activity-attachment-import',
-        message: ATTACHMENT_IMPORT_ERROR_MESSAGE,
-      },
-    );
-  }, [projectId, worktreeId]);
+    addToast(ATTACHMENT_IMPORT_ERROR_MESSAGE, 'error', undefined, {
+      category: 'Chat',
+    });
+  }, [addToast]);
 
   const handleImport = useCallback((): void => {
     if (gate.interceptAttachment() || readOnly) return;
     const isCurrent = gate.captureAccess();
+    // Empty filePaths → the main process opens the file picker dialog.
     void useWorkspaceItemsStore
       .getState()
       .importAttachments(
@@ -192,7 +217,10 @@ function AuthenticatedAttachmentsSection({
         let filePath = '';
         try {
           filePath = window.api.getPathForFile(file);
-        } catch {}
+        } catch {
+          // Non-native browser File objects have no filesystem path. Import
+          // those from their bytes through the clipboard attachment channel.
+        }
         if (filePath) {
           filePaths.push(filePath);
         } else {
@@ -230,6 +258,7 @@ function AuthenticatedAttachmentsSection({
     [gate, readOnly, projectId, reportAttachmentImportFailure, worktreeId],
   );
 
+  // The collapsed card takes drops too; it isn't part of the body.
   const cardDrag = useAttachmentFileDrag({
     enabled: !readOnly,
     onFiles: importFiles,
@@ -237,10 +266,13 @@ function AuthenticatedAttachmentsSection({
 
   const source = useMemo((): AttachmentsSource => {
     const byFilename = new Map(
-      attachments.map((attachment) => [attachment.absolutePath, attachment]),
+      attachments.map((attachment) => [attachment.filename, attachment]),
     );
     const pathOf = (row: AttachmentListRow): string | undefined =>
       byFilename.get(row.id)?.absolutePath;
+    // A read-only folder's videos are read through the shared copy's byte
+    // reader, which serves its repositories only, so there the viewer holds
+    // its images; a video row there opens nothing.
     const media = attachments.filter((attachment) =>
       readOnly
         ? attachmentKind(attachment.filename) === 'image'
@@ -250,16 +282,20 @@ function AuthenticatedAttachmentsSection({
       scopeKey: key,
       load: {
         kind: 'ready',
-        rows: attachments.map((attachment): AttachmentListRow => ({
-          id: attachment.absolutePath,
-          filename: attachment.filename,
-          sizeBytes: attachment.sizeBytes,
-        })),
+        rows: attachments.map(
+          (attachment): AttachmentListRow => ({
+            id: attachment.filename,
+            filename: attachment.filename,
+            sizeBytes: attachment.sizeBytes,
+          }),
+        ),
       },
       detail: (row): string | undefined => {
         const attachment = byFilename.get(row.id);
         if (attachment === undefined) return undefined;
         const size = formatByteSize(attachment.sizeBytes);
+        // An attachment without a creation time shows the size alone, not
+        // "Invalid Date".
         const created = new Date(attachment.createdAt);
         if (Number.isNaN(created.getTime())) return size;
         const date = created.toLocaleDateString(undefined, {
@@ -271,6 +307,11 @@ function AuthenticatedAttachmentsSection({
         });
         return `${size} · ${date}`;
       },
+      // Images and videos open in the in-app viewer; known document types
+      // in their default app (OPENS_IN_DEFAULT_APP). A read-only folder
+      // may not hand a file to another app, and the app's file viewer has
+      // no root for that folder to read it through, so there only media
+      // opens.
       open: {
         canOpen: (row): boolean =>
           byFilename.has(row.id) &&
@@ -339,7 +380,6 @@ function AuthenticatedAttachmentsSection({
                 .deleteAttachment(
                   projectId,
                   worktreeId,
-                  row.filename,
                   row.id,
                   gate.captureAccess(),
                 ),

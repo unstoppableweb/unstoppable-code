@@ -54,8 +54,16 @@ export {
   isGitHubBrokerError,
 } from './errors';
 
+/**
+ * A credential lease from the host's credential port. Core never reads one:
+ * it only hands leases back to the port.
+ */
 type GitHubBrokerCredentialLease = object;
 
+/**
+ * The host's credential port as the broker sees it: leases only. There is no
+ * `authorize`, so no token or header reaches core.
+ */
 export interface GitHubBrokerCredentialLeases {
   readonly defaultLease: GitHubBrokerCredentialLease;
   verify(lease: GitHubBrokerCredentialLease): Promise<void>;
@@ -63,22 +71,32 @@ export interface GitHubBrokerCredentialLeases {
   isDefault(lease: GitHubBrokerCredentialLease): boolean;
 }
 
+/** The broker attempt a client request runs in, for the host's auth hook. */
 export interface GitHubBrokerAttemptView {
   readonly lease: GitHubBrokerCredentialLease;
   readonly signal: AbortSignal;
   readonly conditional: boolean;
   readonly conditionalEtag?: string;
+  /** The caller's check for this request; the transport makes it last. */
   readonly stands?: () => boolean;
+  /** False once the credentials have been reset since the attempt started. */
   isCurrent(): boolean;
 }
 
 export interface GitHubBrokerClientHooks {
+  /** The attempt the current request runs in, or undefined outside one. */
   attempt(): GitHubBrokerAttemptView | undefined;
+  /** Records a response that reached GitHub, for the current attempt. */
   observe(status: number | undefined, headers: GitHubHeaders | undefined): void;
 }
 
+/**
+ * The host's GitHub client, opaque to core: the broker only hands it to the
+ * caller's request function.
+ */
 export type GitHubBrokerClient = object;
 
+/** Builds the broker's one client, with the host's auth hook installed. */
 export interface GitHubBrokerClientFactory<TClient extends GitHubBrokerClient> {
   create(hooks: GitHubBrokerClientHooks): TClient;
 }
@@ -89,6 +107,7 @@ export interface CreateGitHubBrokerOptions<
   credentials: GitHubBrokerCredentialLeases;
   client: GitHubBrokerClientFactory<TClient>;
   invalidateTokenCache: () => void;
+  /** Required: the broker's spend summaries go to the host's log. */
   logMainProcessInfo: (message: string) => void;
 }
 
@@ -101,10 +120,28 @@ export interface GitHubBrokerRequestOptions<T = unknown> {
   isCachedData?: (value: unknown) => value is T;
   timeoutMs: number;
   signal?: AbortSignal;
+  /**
+   * A caller-selected credential lease from the credential port, authorized
+   * again for every request attempt. Omitted: the broker default.
+   */
   credential?: GitHubBrokerCredentialLease;
+  /**
+   * The quota bucket the request spends, checked before it is sent: `core`
+   * (the default) for REST, `graphql` for GraphQL, `search` for REST search.
+   */
   resource?: GitHubRateLimitResource;
+  /** Spend-summary label; unlabeled callers share one bucket. */
   caller?: string;
+  /**
+   * The caller's own check, handed to the transport with each attempt so it
+   * is made right before the request is sent (after any credential wait).
+   */
   requestStands?: () => boolean;
+  /**
+   * `false`: never share this read with another caller's in-flight one (the
+   * conditional cache still serves it). A guarded read must run its own
+   * request under its own check.
+   */
   coalesce?: false;
 }
 
@@ -155,7 +192,9 @@ export interface GitHubBroker<
   subscribeRateLimits(
     listener: (state: GitHubRateLimitState) => void,
   ): () => void;
+  /** GitHub's last reported quota and the requests sent this window. */
   getQuotaDiagnostics(): GitHubQuotaDiagnostics;
+  /** GitHub's latest count for one bucket, or undefined when none is known. */
   currentQuota(
     resource?: GitHubRateLimitResource,
     credential?: GitHubBrokerCredentialLease,
@@ -164,6 +203,7 @@ export interface GitHubBroker<
   shutdown(): void;
 }
 
+/** One scheduled attempt, visible to the host client's request hook. */
 interface GitHubRequestAttempt {
   signal: AbortSignal;
   generation: number;
@@ -258,6 +298,11 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
 }: CreateGitHubBrokerOptions<TClient>): GitHubBroker<TClient> {
   type Octokit = TClient;
 
+  /**
+   * Checks a lease within the caller's timeout and cancellation, for the checks
+   * that run outside a scheduled attempt: a stalled credential lookup rejects
+   * with `timeout` once `timeoutMs` passes and with `cancelled` on abort.
+   */
   function verifyWithin(
     lease: GitHubBrokerCredentialLease,
     timeoutMs: number,
@@ -378,12 +423,18 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
                   generation,
                   authenticationRefreshes,
                 );
+          // A write GitHub has applied is returned as it is: dropping or
+          // re-sending it would repeat or hide the write.
           if (options.operation === 'mutation') return result;
+          // A read, fresh, shared or replayed from the conditional cache on a
+          // 304, is handed over only while the caller's own lease still holds.
           await verifyWithin(
             leaseFor(options.credential),
             options.timeoutMs,
             options.signal,
           );
+          // A reset while that check ran means the read belongs to the previous
+          // credential: drop it and read again under the new one.
           if (generation !== this.credentialGeneration) {
             throw new GitHubBrokerCredentialResetError('credential_reset');
           }
@@ -481,6 +532,9 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
       generation: number,
       authenticationRefreshes: number,
     ): Promise<GitHubBrokerResult<T>> {
+      // Leases for the same credential share a scope, so a read one lease starts
+      // can be joined under another: each caller's own lease is checked before
+      // it joins (and, in execute, before the result is handed over).
       const lease = leaseFor(options.credential);
       await verifyWithin(lease, options.timeoutMs, options.signal);
       if (generation !== this.credentialGeneration) {
@@ -778,6 +832,8 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
           if (cacheKey && options.conditional) {
             const headers = normalizeGitHubHeaders(response.headers);
             const etag = headers.etag;
+            // Cached only while the lease that fetched it still holds, so
+            // nothing is cached on behalf of a lease revoked mid-flight.
             const leaseHolds = await verifyWithin(
               lease,
               options.timeoutMs,
@@ -969,6 +1025,12 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
       }
     }
 
+    /**
+     * Check the attempt's lease before the request runs, so a missing or
+     * revoked credential is refused before the request function runs, and
+     * return the broker's one client. The client holds no credential: the lease
+     * is authorized again for every HTTP request the attempt makes.
+     */
     private async prepareAttempt(
       generation: number,
       lease: GitHubBrokerCredentialLease,
@@ -1016,6 +1078,11 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
       this.abortSharedRequests(reason);
     }
 
+    /**
+     * Record one response that reached GitHub: its quota headers update the
+     * ledger and its cost is counted for the caller. A bucket GitHub reports
+     * empty pauses that bucket until it resets.
+     */
     private observeResponse(
       attempt: GitHubRequestAttempt,
       status: number | undefined,
@@ -1049,6 +1116,11 @@ export function createGitHubBroker<TClient extends GitHubBrokerClient>({
       }
     }
 
+    /**
+     * A primary limit pauses only the bucket GitHub reported, and the
+     * request's own bucket when they differ; secondary throttling pauses
+     * everything. Returns the paused bucket, or undefined for a global pause.
+     */
     private applyRateLimitPause(
       classification: GitHubRateLimitClassification,
       requestResource: GitHubRateLimitResource,

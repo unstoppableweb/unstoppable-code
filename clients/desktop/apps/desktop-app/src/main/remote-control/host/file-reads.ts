@@ -11,6 +11,10 @@ import {
 } from '../remote-protocol';
 
 export interface HostFileReadPolicy {
+  /**
+   * Fails unless this computer would open the file itself; returns the roots
+   * the file must be inside, or null when the request names no project.
+   */
   authorize: (target: RemoteFileTarget) => Promise<AuthorizedFileRoots | null>;
   maxBytes: number;
 }
@@ -19,6 +23,11 @@ export type HostFileReader = (
   params: FileReadParams,
 ) => Promise<FileReadResult>;
 
+/**
+ * Serves `file.read`: one part of a file a controller opens in its own
+ * default app. Every part is authorized and opened again, so a read never
+ * outlives the checks that allowed it.
+ */
 export function createHostFileReader(
   policy: HostFileReadPolicy,
 ): HostFileReader {

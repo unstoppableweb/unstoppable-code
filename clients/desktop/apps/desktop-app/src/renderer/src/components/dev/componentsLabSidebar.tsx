@@ -461,6 +461,11 @@ const MENU_GROUPS: readonly SidebarItemGroup[] = [
 
 const MENU_UNIT = { singular: 'task', plural: 'tasks' } as const;
 
+/**
+ * The menu entries the group builders (`sidebar-item-group-menu`) produce,
+ * drawn by the real worktree actions menu. Open each and pick an entry: the
+ * readout names the callback it ran.
+ */
 function SidebarGroupMenuSection(): JSX.Element {
   const [last, setLast] = useState('nothing picked yet');
   const say = (action: string) => (): void => setLast(action);
@@ -534,6 +539,8 @@ function SidebarGroupMenuSection(): JSX.Element {
             {items.length === 0 ? (
               <span className="text-xs fg-tertiary">(no entry)</span>
             ) : (
+              // The menu's trigger is placed against its row; this box
+              // stands in for the row, so the trigger stays in its cell.
               <div className="relative h-9 w-9">
                 <WorktreeActionsMenu
                   items={items}

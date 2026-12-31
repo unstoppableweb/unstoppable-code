@@ -41,6 +41,26 @@ const ERROR_MESSAGES: Readonly<Record<UsageFetchErrorKind, string>> = {
   unknown: 'Usage could not be read.',
 };
 
+interface DesktopUsageLimitsHostSources {
+  readonly getUsageOverview: () => AgentUsageOverview | null;
+  readonly getAccountProxyInventory: () => AccountProxyUsageProjectionInventory;
+  readonly getAccountProxyUsage: (
+    connectionId: string,
+    authIndex: string,
+  ) => AccountProxyUsageSnapshot | undefined;
+  readonly now: () => Date;
+}
+
+const desktopSources: DesktopUsageLimitsHostSources = {
+  getUsageOverview: () =>
+    peekObservabilityService()?.getUsageOverview() ?? null,
+  getAccountProxyInventory: getAccountProxyUsageProjectionInventory,
+  getAccountProxyUsage: (connectionId, authIndex) =>
+    peekObservabilityService()?.getAccountProxyUsage(connectionId, authIndex),
+  now: () => new Date(),
+};
+
+/** Code-point ordering is deterministic across host locales. */
 function compareKeys(
   left: readonly string[],
   right: readonly string[],
@@ -78,6 +98,7 @@ function withoutControlCharacters(value: string): string {
   }).join('');
 }
 
+/** Provider model/surface identifiers are not host paths. */
 function safeScopeText(
   value: string | null | undefined,
   maximum: number,
@@ -478,6 +499,7 @@ function openCodeAccounts(snapshot: OpenCodeAccountSnapshot | undefined): {
     compareKeys([left.id], [right.id]),
   );
   for (const [providerIndex, provider] of providers.entries()) {
+    // OpenCode exposes display metadata only, not a persistent account ID.
     const metadata = [...provider.accounts].sort((left, right) =>
       compareKeys([left.label, left.method], [right.label, right.method]),
     );
@@ -522,18 +544,20 @@ function sourceCompleteness(
     : 'partial';
 }
 
-function getPassiveUsageLimitsSnapshot(): UsageLimitsSnapshot {
+function getPassiveUsageLimitsSnapshot(
+  sources: DesktopUsageLimitsHostSources,
+): UsageLimitsSnapshot {
   let overview: AgentUsageOverview | null = null;
   let overviewReadFailed = false;
   try {
-    overview = peekObservabilityService()?.getUsageOverview() ?? null;
+    overview = sources.getUsageOverview();
   } catch {
     overviewReadFailed = true;
   }
 
   let proxyInventory: AccountProxyUsageProjectionInventory;
   try {
-    proxyInventory = getAccountProxyUsageProjectionInventory();
+    proxyInventory = sources.getAccountProxyInventory();
   } catch {
     proxyInventory = {
       state: 'unavailable',
@@ -558,6 +582,8 @@ function getPassiveUsageLimitsSnapshot(): UsageLimitsSnapshot {
     .sort();
   const nativeObservedAt =
     nativeTimestamps[nativeTimestamps.length - 1] ?? null;
+  // Failed discovery may have no account identity. It still affects source
+  // health even though it must not create an inventory account.
   const failedNativeSummary = overview?.providers.find(
     (summary) =>
       NATIVE_QUOTA_PROVIDERS.has(summary.provider) &&
@@ -582,7 +608,9 @@ function getPassiveUsageLimitsSnapshot(): UsageLimitsSnapshot {
     observedAt: nativeObservedAt,
     ...(nativeError === undefined ? {} : { error: nativeError }),
   };
+  let proxyUsageReadFailed = false;
   let proxyUsageError: UsageLimitsReadError | undefined;
+  // Private identities are used only to stabilize ties; never serialize them.
   const proxyInventoryAccounts = [...proxyInventory.accounts].sort(
     (left, right) =>
       compareKeys(
@@ -598,12 +626,13 @@ function getPassiveUsageLimitsSnapshot(): UsageLimitsSnapshot {
   const proxyAccounts = proxyInventoryAccounts.map((account, index) => {
     let cachedUsage: AccountProxyUsageSnapshot | undefined;
     try {
-      cachedUsage = peekObservabilityService()?.getAccountProxyUsage(
+      cachedUsage = sources.getAccountProxyUsage(
         account.connectionId,
         account.authIndex,
       );
     } catch {
       cachedUsage = undefined;
+      proxyUsageReadFailed = true;
       proxyUsageError ??= curatedError('service');
     }
     if (cachedUsage?.errorInfo !== undefined)
@@ -614,13 +643,21 @@ function getPassiveUsageLimitsSnapshot(): UsageLimitsSnapshot {
     return proxyAccount(account, index, proxyInventory, cachedUsage);
   });
   const accountProxyError = proxyUsageError ?? proxyError(proxyInventory);
+  const proxyHasReadError =
+    proxyUsageReadFailed || proxyUsageError !== undefined;
   const proxySource: UsageLimitSourceStatus = {
     source: 'account_proxy',
-    state: proxyUsageError !== undefined ? 'unavailable' : proxyInventory.state,
+    state: proxyHasReadError ? 'unavailable' : proxyInventory.state,
     observedAt: proxyInventory.observedAt,
-    ...(accountProxyError === undefined ? {} : { error: accountProxyError }),
+    ...(accountProxyError !== undefined
+      ? { error: accountProxyError }
+      : proxyUsageReadFailed
+        ? { error: curatedError('service') }
+        : {}),
   };
   const sourceStatuses = [nativeSource, proxySource, openCode.source];
+  // Stable sort preserves the privately ordered source identities for ties.
+  // Assign snapshot-local IDs only after ordering, never from credential keys.
   const accounts = [...native, ...proxyAccounts, ...openCode.accounts]
     .sort((left, right) =>
       compareKeys(
@@ -634,17 +671,21 @@ function getPassiveUsageLimitsSnapshot(): UsageLimitsSnapshot {
     }));
   return {
     schemaVersion: 1,
-    snapshotAt: new Date().toISOString(),
+    snapshotAt: sources.now().toISOString(),
     accounts,
     sources: sourceStatuses,
     completeness: sourceCompleteness(sourceStatuses),
   };
 }
 
-export function createDesktopUsageLimitsHost(): WorkerAgentUsageLimitsHost {
+/** Desktop passive usage host. It only peeks already-created memory caches. */
+export function createDesktopUsageLimitsHost(
+  sourceOverrides?: Partial<DesktopUsageLimitsHostSources>,
+): WorkerAgentUsageLimitsHost {
+  const sources = { ...desktopSources, ...sourceOverrides };
   return {
     authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
     targetId: CANOPY_IN_PROCESS_WORKER_TARGET_ID,
-    get: getPassiveUsageLimitsSnapshot,
+    get: () => getPassiveUsageLimitsSnapshot(sources),
   };
 }

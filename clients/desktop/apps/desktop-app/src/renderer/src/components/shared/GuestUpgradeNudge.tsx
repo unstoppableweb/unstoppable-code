@@ -8,10 +8,31 @@ import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
 import { isGuestAccount } from '@/hooks/useIsGuestCredential';
 
+/**
+ * In-code session threshold that gates the soft upgrade nudge (CAN-936, WS3).
+ * Intentionally a constant, not a feature flag: the nudge should fire after a
+ * guest has gotten enough value from the app to be worth prompting. It also
+ * doubles as the snooze interval — the nudge re-shows only after this many more
+ * guest sessions elapse.
+ */
 export const GUEST_UPGRADE_NUDGE_SESSION_THRESHOLD = 5;
 
 const CLOUD_NAME = `${brandText.appName} Cloud`;
 
+/**
+ * Motivated-moment nudge inviting a consented guest to sign in / upgrade after
+ * they've gotten value from the app (CAN-936, WS3). It is a dismissible banner
+ * mounted beside the other in-app notifications and never blocks the shell.
+ *
+ * Show gate: guest credential AND `guestSessionCount >= THRESHOLD` AND at least
+ * THRESHOLD sessions have elapsed since it was last shown (snooze). The snooze
+ * counter is persisted the moment the nudge renders, so ignoring it still
+ * silences it until another threshold of sessions passes. Dismiss hides it for
+ * the current launch (the snooze is already recorded on show).
+ *
+ * Sign-in routes through the shared cloud connect gate — the same
+ * `CloudSyncModal` every other WS3 prompt uses — not a bespoke OAuth call.
+ */
 export function GuestUpgradeNudge(): JSX.Element | null {
   const [visible, setVisible] = useState(false);
   const [dismissed, setDismissed] = useState(false);
@@ -38,13 +59,17 @@ export function GuestUpgradeNudge(): JSX.Element | null {
           sessionCountRef.current = count;
           setVisible(true);
         }
-      } catch {}
+      } catch {
+        // On any load failure the nudge simply does not show.
+      }
     })();
     return (): void => {
       cancelled = true;
     };
   }, []);
 
+  // Record the snooze as soon as the nudge is shown so it won't reappear until
+  // another threshold of guest sessions elapses, even if the user ignores it.
   useEffect(() => {
     if (!visible || persistedRef.current) return;
     persistedRef.current = true;
@@ -52,7 +77,9 @@ export function GuestUpgradeNudge(): JSX.Element | null {
       .savePreferences({
         guestUpgradeNudgeLastShownSessionCount: sessionCountRef.current,
       })
-      .catch(() => {});
+      .catch(() => {
+        // Best-effort — a failed save just means the nudge may re-show sooner.
+      });
   }, [visible]);
 
   const show = visible && !dismissed;
@@ -67,6 +94,9 @@ export function GuestUpgradeNudge(): JSX.Element | null {
     useCloudConnectGateStore.getState().requestConnect(
       {
         title: `Log in to ${CLOUD_NAME}`,
+        // No subheading: its first half repeated the panel's benefit rows and
+        // its second half ("already available") told a guest the headline perk
+        // needs no account. See `guest-cta-copy.ts` for the tone rules.
         subtitle: null,
         toastMessage: `You're all set. Your guest work is now synced to your account.`,
         guestBenefits: true,

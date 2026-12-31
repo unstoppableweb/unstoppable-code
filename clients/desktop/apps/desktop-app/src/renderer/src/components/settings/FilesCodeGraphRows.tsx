@@ -50,6 +50,18 @@ function isCodeGraphMode(value: string): value is CodeGraphPreferenceMode {
   return MODE_OPTIONS.some((option) => option.value === value);
 }
 
+/**
+ * Settings › Code Graph: where code graphs are generated (every
+ * project, the projects you pick, or nowhere), and the project picker while
+ * "Selected projects" is chosen. Two rows of the Code Graph page.
+ *
+ * Every save sends the *complete* `codeGraph` object (mode, selection and
+ * the generation timeout together): the preferences write path shallow-merges
+ * then re-normalizes, so a partial patch would reset the other sub-fields.
+ * The timeout has no row any more, so the stored value rides along as is.
+ * So the object is only ever the one the host has stored: until it is read
+ * the row shows no mode and takes no change.
+ */
 export function FilesCodeGraphRows(): JSX.Element {
   const projects = useProjectsStore((state) => state.projects);
   const {
@@ -62,6 +74,9 @@ export function FilesCodeGraphRows(): JSX.Element {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
 
+  // Code workspaces (single- and multi-repo, including temporary multi-repo),
+  // excluding cowork chat-only workspaces. A source-backed workspace whose
+  // only repository is the synthetic workspace root is still a code workspace.
   const workspaceOptions = useMemo<WorkspacePickerOption[]>(() => {
     return projects
       .filter((project) => {
@@ -95,6 +110,7 @@ export function FilesCodeGraphRows(): JSX.Element {
     async (next: CodeGraphPreferences): Promise<void> => {
       setSaveError(null);
       const result = await save(next, { codeGraph: next });
+      // A save that fails puts the row back on what is stored.
       if (!result.saved) setSaveError(SAVE_ERROR_MESSAGE);
     },
     [save],
@@ -124,6 +140,7 @@ export function FilesCodeGraphRows(): JSX.Element {
     [current, persistCodeGraph, saving],
   );
 
+  // Nothing read yet reports the defaults, as not loaded.
   const reported = codeGraph ?? DEFAULT_CODE_GRAPH_PREFERENCES;
   useCurrentUiStateReporter('settings.codeGraph', {
     loaded: codeGraph !== null,
@@ -157,6 +174,8 @@ export function FilesCodeGraphRows(): JSX.Element {
               id="settings-files-code-graph"
               options={MODE_OPTIONS}
               value={codeGraph === null ? null : codeGraph.mode}
+              // With no mode from the host the dropdown is empty, where it
+              // would otherwise draw its first option as the value.
               placeholder=""
               disabled={codeGraph === null || saving}
               onValueChange={handleSelectMode}

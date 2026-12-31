@@ -1,6 +1,7 @@
 import path from 'node:path';
 
 export interface LinuxColdPathIdentity {
+  /** Mountinfo superblock major:minor, not stat st_dev. */
   readonly device: string;
   readonly path: string;
 }
@@ -70,6 +71,7 @@ function under(file: string, root: string): boolean {
   return file === root || file.startsWith(root === '/' ? '/' : `${root}/`);
 }
 
+/** Same-namespace filesystem coordinates; realpath alone cannot collapse bind mounts. */
 export function createLinuxColdPathMapper(
   mountInfo: string,
 ): LinuxColdPathMapper {
@@ -103,6 +105,7 @@ export function createLinuxColdPathMapper(
       parentId: parent,
       order: mounts.length,
       point: decoded,
+      // nsfs bind mounts expose namespace handles, not filesystem subtrees.
       root:
         classifyLinuxColdTarget(decodedRoot) === 'kernel-object'
           ? null
@@ -158,6 +161,7 @@ export function createLinuxColdPathMapper(
     children.set(mount.parentId, siblings);
   }
   for (const siblings of children.values()) {
+    // Enter a covering ancestor first; later same-point siblings cover earlier ones.
     siblings.sort(
       (left, right) =>
         left.point.length - right.point.length || right.order - left.order,
@@ -233,6 +237,7 @@ export function createLinuxColdPathMapper(
         );
       const result = [coordinate(mount, file)];
       if (mount.filesystem !== 'btrfs') return result;
+      // maps has no mount ID; per-subvolume inodes cannot disambiguate covered positions.
       for (const entry of mounts) {
         if (entry.device !== device || !under(file, entry.point)) continue;
         const candidate = coordinate(entry, file);
@@ -247,6 +252,7 @@ export function createLinuxColdPathMapper(
     ): readonly LinuxColdPathIdentity[] => {
       if (visible(file).device !== device)
         throw new Error('Deleted mapping mount device is unresolved');
+      // No mount ID: include covered bind mounts, not only the visible pathname.
       return mounts
         .filter((mount) => mount.device === device && under(file, mount.point))
         .map((mount) => {

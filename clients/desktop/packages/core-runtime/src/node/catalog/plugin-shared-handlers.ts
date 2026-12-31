@@ -33,12 +33,21 @@ import type {
   CloudAccountResponse,
 } from '../cloud-account/request-port';
 
+/*
+ * CAN-9911 / CAN-6997: shared-plugin cloud CRUD on the core-daemon. Every
+ * request reaches Canopy Cloud through `CloudAccountRequestPort` (which fences
+ * credential generations, evicts on validated 401, blocks credential echoes,
+ * and never exposes raw tokens to handlers).
+ */
+
 export interface SharedPluginCloudPort {
   readonly requests: CloudAccountRequestPort;
   readonly apiPrefix: string;
+  /** Whose codes and wording failures carry; shared plugins by default. */
   readonly subject?: SharedCloudSubject;
 }
 
+/** The code prefix and noun a failure carries (CAN-9911 S2: skills too). */
 export interface SharedCloudSubject {
   readonly code: `core.${string}`;
   readonly noun: string;
@@ -54,6 +63,7 @@ type Params = Record<string, unknown>;
 const NEVER: CanopyRetryDirective = { kind: 'never' };
 const MAX_SERVER_ERROR_MESSAGE_LENGTH = 400;
 const MAX_SERVER_TOKEN_LENGTH = 128;
+// Matches the protocol's list `etag`: visible ASCII, no edge spaces.
 const ENTITY_TAG = /^[!-~](?:[ -~]*[!-~])?$/;
 
 function fail(
@@ -178,6 +188,10 @@ function mapCloudStatus(
   };
   const detail = parsed.message;
 
+  // Non-JSON or envelope-less 4xx responses (gateways, captive portals) are not
+  // authoritative auth/permission refusals: report as a connection failure.
+  // Never retry them, reads included: Electron main's in-process cloud reads
+  // retry only network failures and 502/503/504, never a 4xx (CAN-9911 P1-5).
   if (
     !parsed.validated &&
     status >= 400 &&
@@ -329,6 +343,7 @@ function mapPortRefusal(
         },
       );
     case 'unreachable':
+      // The port's own deadline stays distinct from a network failure.
       return refusal.timedOut
         ? fail('deadline_exceeded', 'Cloud request timed out.', {
             code: `${code}.cloudUnavailable`,
@@ -345,6 +360,7 @@ export interface CloudResultSchema<T> {
   safeParse(value: unknown): { success: true; data: T } | { success: false };
 }
 
+/** For the 204 ops: any 2xx body is discarded, as the in-process client does. */
 export const DISCARD_BODY: CloudResultSchema<null> = {
   safeParse: () => ({ success: true, data: null }),
 };
@@ -364,6 +380,11 @@ export interface CloudSendOptions {
   headers?: Readonly<Record<string, string>>;
 }
 
+/**
+ * Sends one signed cloud request through the CAN-6997 request port. Resolves
+ * with a 2xx response, or a 304 when `ifNoneMatch` was sent; every refusal or
+ * other status throws its typed error.
+ */
 export async function cloudSend(
   port: SharedPluginCloudPort,
   opts: CloudSendOptions,
@@ -436,6 +457,8 @@ export function parseCloudResult<T>(
 ): T {
   const parsed = result.safeParse(response.body);
   if (!parsed.success) {
+    // A 2xx body that breaks the op's result contract is a typed failure,
+    // never a pass-through. The cloud request was sent (httpStatus says so).
     throw fail(
       'internal',
       `Cloud returned an invalid shared ${noun} response.`,
@@ -457,6 +480,7 @@ export function parseCloudResult<T>(
 export async function cloudRequest<T>(
   port: SharedPluginCloudPort,
   opts: CloudSendOptions & {
+    /** The op's result contract for a 2xx body. */
     result: CloudResultSchema<T>;
   },
 ): Promise<T> {
@@ -528,6 +552,8 @@ export function createCoreCatalogPluginSharedModule(
       retryable: true,
       ...(ifNoneMatch !== undefined ? { ifNoneMatch } : {}),
     });
+    // 304 only comes back when the caller sent its cached ETag: the caller
+    // keeps its cached rows, as main's in-process conditional read does.
     if (response.status === 304) return { notModified: true };
     const page = parseCloudResult(response, PluginSharedListResultSchema);
     const etag = response.etag;

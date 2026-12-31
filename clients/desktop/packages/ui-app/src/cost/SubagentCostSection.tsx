@@ -14,6 +14,7 @@ export interface SubagentCostSectionProps {
   readonly client: CostClient;
   readonly navigator: CostNavigator;
   readonly scope: CostScopeRef;
+  /** The root chat. */
   readonly chatId: string;
   readonly subagentId: string;
 }
@@ -59,6 +60,7 @@ function SubagentCostSectionContent({
   return <p className="text-xs fg-tertiary">Loading cost…</p>;
 }
 
+/** Reads and displays one subagent's cost while the cost capability is enabled. */
 export function SubagentCostSection(
   props: SubagentCostSectionProps,
 ): JSX.Element | null {

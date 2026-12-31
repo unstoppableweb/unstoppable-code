@@ -1,7 +1,17 @@
-import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+/**
+ * CAN-4475 R0-F4 on the in-app host (CAN-7176): chat turns interrupted by a
+ * desktop quit are recorded for Resume, against the real interruption
+ * registry and resume queue files. A quit records each interrupted chat once
+ * as `app_shutdown` and keeps every existing usage and authentication
+ * reason. Recovery holds even if quit teardown never finishes: the next
+ * launch, composed as production composes it, finds the turn's durable
+ * running marker in chat storage and leaves exactly one `app_shutdown` entry
+ * for the chat. Pipeline runs are not chat interruptions: the quit leaves a
+ * queued pipeline resume byte-identical.
+ */
 import {
   link,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -12,100 +22,106 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
-import type { AgentSession } from '@canopy/core-runtime/node/agent/session';
-import {
-  ChatDeltaJournalWriter,
-  promoteToDeltaJournal,
-} from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer';
-import { CHAT_STORAGE_WRITER_NAMESPACES } from '@canopy/core-runtime/node/chat/storage/chat-writer-authority';
-import { createResumeQueueStore } from '@canopy/core-runtime/node/chat/usage-limited-chats-store';
-import { isRecord } from '@canopy/core-runtime/node/type-guards';
-import type * as StorageModule from '@canopy/core-runtime/storage';
-import {
-  STORAGE_OWNERSHIP,
-  StorageWriteRefusedError,
-  type StorageOwnershipRow,
-} from '@canopy/core-runtime/storage';
-import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
-import type * as SessionManagerModule from '@canopy/desktop-shared/node/agent/session/session-manager';
 import {
   CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
+  type PersistedChatTab,
   type ResumeQueueSnapshot,
   type UsageLimitedChatEntry,
 } from '@canopy/desktop-shared/types';
-import {
-  CORE_AGENT_RESUME_QUEUE_MAX_ERROR,
-  CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED,
-} from '@canopy/protocol/canopy-core';
 import type { AgentModelDefinition } from '@canopy/execution-engine/types/agent-models';
-import type * as ResumeQueueRouteModule from '../canopy-runtime/daemon-resume-queue-route';
+import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
+import { isRecord } from '@canopy/core-runtime/node/type-guards';
+import type { AgentSession } from '@canopy/core-runtime/node/agent/session';
+import type * as SessionManagerModule from '@canopy/desktop-shared/node/agent/session/session-manager';
 import {
-  acquireChatScopeWriterLock,
-  CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
-  ChatScopeWriterLockError,
-  chatScopeWriterLockPath,
-  holdsChatScopeWriterLock,
-  releaseChatScopeWriterLock,
-  removeChatScopeWriterLock,
-} from '../lib/chat-delta-journal/writer-lock';
-import '../lib/chat-storage-host-ports';
-import { ChatStorageV2 } from '../lib/chat-storage-v2';
-import type * as PathsModule from '../lib/paths';
-import { getResumeQueueFilePath } from '../lib/paths';
+  buildSessionKey,
+  destroyAllSessions,
+} from '@canopy/core-runtime/node/agent/session';
+import {
+  markTurnActive,
+  registerSession,
+} from '@canopy/desktop-shared/node/agent/session/session-manager';
 import type * as RegistryModule from '../lib/usage-limited-chats-registry';
 import {
-  getChatQueueService,
-  isMainChatQueueAdmitted,
-} from '../services/chat-queue-service';
-import type * as ChatStateModule from '../services/chat-state-service';
+  readUsageLimitedChats,
+  recordInterruptedChats,
+} from '../lib/usage-limited-chats-registry';
+import type * as PathsModule from '../lib/paths';
+import { getResumeQueueFilePath } from '../lib/paths';
+import { getChatQueueService } from '../services/chat-queue-service';
+import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { ChatStateService } from '../services/chat-state-service';
+import type { DeltaJournalBoundary } from '../lib/chat-delta-journal/writer';
 import {
-  ChatStateService,
-  type ChatStateServiceOptions,
-} from '../services/chat-state-service';
-import type * as RepositoryModule from '../services/chat-state-v2-repository';
-import type { ChatStateV2Repository } from '../services/chat-state-v2-repository';
-import { ResumeQueueService } from '../services/resume-queue-service';
-import { ResumeQueueStorage } from '../services/resume-queue-storage';
-import {
-  readPopulatedCache,
-  treeDigests,
-} from './helpers/chat-delta-journal-harness';
-import {
+  FORMATS,
+  RECORD,
+  STEPS,
   crashCases,
   delegationCrashCases,
   delegationReferenceStates,
+  expectCoverage,
   expectCrashImage,
+  expectDelegationCoverage,
   expectDelegationCrashImage,
   expectKilledImage,
-  gate,
+  keptCrashCases,
   killedCrashCases,
+  killedProof,
+  gate,
   observe,
   observeJournalSyncs,
   openAt,
   referenceStates,
   scope as r0Scope,
   settledYet,
-  STEPS,
   useR0Root,
   type DelegationObserved,
   type Format,
+  type Gate,
   type Observed,
 } from './helpers/chat-r0-commit-workload';
 import {
+  CHILD_PRELOAD,
   childWriterHost,
+  electronBinarySnapshot,
   liveChildGroups,
   reapChildWriters,
+  socketPathFor,
   startChildWriter,
 } from './helpers/chat-writer-child';
-import { runApp, type App, type Sender } from './helpers/quit-resume-app';
+import type * as ChatStateModule from '../services/chat-state-service';
+import type { ChatStateServiceOptions } from '../services/chat-state-service';
+import type * as RepositoryModule from '../services/chat-state-v2-repository';
+import { ResumeQueueStorage } from '../services/resume-queue-storage';
+import type * as ResumeQueueRouteModule from '../canopy-runtime/daemon-resume-queue-route';
+import type { CoreAgentResumeQueueSnapshot } from '@canopy/protocol/canopy-core';
 import {
-  openService,
-  serviceBundle,
-  until,
-  type Service,
-} from './helpers/quit-resume-service';
+  ChatDeltaJournalWriter,
+  promoteToDeltaJournal,
+} from '../lib/chat-delta-journal/writer';
+import {
+  CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
+  ChatScopeWriterLockError,
+  acquireChatScopeWriterLock,
+  chatScopeWriterLockPath,
+  holdsChatScopeWriterLock,
+  releaseChatScopeWriterLock,
+  removeChatScopeWriterLock,
+} from '../lib/chat-delta-journal/writer-lock';
+import { CHAT_STORAGE_WRITER_NAMESPACES } from '../lib/chat-writer-authority';
+import { ChatStorageV2 } from '../lib/chat-storage-v2';
+import {
+  STORAGE_OWNERSHIP,
+  StorageWriteRefusedError,
+  type StorageOwnershipRow,
+} from '@canopy/core-runtime/storage';
+import {
+  readPopulatedCache,
+  treeDigests,
+} from './helpers/chat-delta-journal-harness';
 
 jest.mock('../services/attention-tracker', () => ({
   getAttentionTracker: (): { mark: () => void; clear: () => void } => ({
@@ -127,228 +143,613 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  if (isMainChatQueueAdmitted()) getChatQueueService().resetForTests();
+  getChatQueueService().resetForTests();
   if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
   else process.env.CANOPY_DATA_DIR = previousDataDir;
   resetResolvedCanopyDataDirForTests();
   await rm(root, { recursive: true, force: true });
 });
 
-function inertHost(): ChatStateServiceOptions {
-  let ids = 0;
-  return {
-    now: (): number => 1_786_104_000_000,
-    createId: (): string => `event-${(ids += 1)}`,
-    dispatch: (): Promise<void> => Promise.resolve(),
-    authorizeSend: (): Promise<void> => Promise.resolve(),
-    approvePlanReview: (): Promise<boolean> => Promise.resolve(true),
-    withPlanReviewRevision: async <T>(
-      _request: unknown,
-      commit: () => Promise<T>,
-    ): Promise<{ accepted: true; result: T }> => ({
-      accepted: true,
-      result: await commit(),
-    }),
-    cleanupSession: (): Promise<void> => Promise.resolve(),
-    recordDiagnostic: (): void => undefined,
-  };
-}
-const lockCode = async (attempt: Promise<unknown>): Promise<unknown> => {
-  let current: unknown = await attempt.then(
-    () => undefined,
-    (error: unknown) => error,
-  );
-  for (let depth = 0; current && depth < 8; depth += 1) {
-    if (current instanceof ChatScopeWriterLockError) return current.code;
-    current =
-      typeof current === 'object' ? Reflect.get(current, 'cause') : undefined;
-  }
-  return undefined;
-};
-const outsideLocks = (path: string): boolean =>
-  readPopulatedCache(path) ||
-  path.split('/').includes(CHAT_SCOPE_WRITER_LOCKS_DIRECTORY);
+describe('CAN-4475 R0 qualification evidence (CAN-7176)', () => {
+  describe('R0-F1 acknowledgement', () => {
+    const scope = r0Scope;
+    // Real syncs dominate case time (CAN-6971).
+    const timeoutMs = 60_000;
 
-describe('a saved chat change', () => {
-  const at = useR0Root();
-  const references = new Map<Format, Observed[]>();
-  const reference = async (format: Format): Promise<Observed[]> => {
-    const known =
-      references.get(format) ??
-      (await referenceStates(join(at(), 'reference'), format));
-    references.set(format, known);
-    return known;
-  };
-  let delegations: DelegationObserved[] | undefined;
-  const posixIt = process.platform === 'win32' ? it.skip : it;
+    const root = useR0Root();
+    const formats = Object.keys(FORMATS) as Format[];
 
-  afterEach(reapChildWriters);
-  afterAll(() => expect(liveChildGroups()).toEqual([]));
-
-  it.each<Format>(['format 3', 'format 4'])(
-    'is confirmed and shown only once it is safely on disk, and applied once when retried (%s)',
-    async (format) => {
-      const order: string[] = [];
-      const reached = gate();
-      const hold = gate();
-      let watching = false;
-      observeJournalSyncs(order);
-      const repository = openAt(
-        join(at(), 'service'),
-        format,
-        async (point) => {
-          if (!watching || point !== 'record-written') return;
-          reached.open();
-          await hold.wait;
-        },
-      );
-      const service = new ChatStateService({ ...inertHost(), repository });
-      await service.command({
-        schemaVersion: 1,
-        commandId: 'create',
-        ...r0Scope,
-        command: {
-          type: 'chat.create_tab',
-          tabId: 'chat',
-          title: 'Chat',
-          providerType: 'claude',
-          model: 'claude-opus-4-6',
-        },
-      });
-      service.subscribe(() => order.push('shown'));
-      const envelope = {
-        schemaVersion: 1,
-        commandId: 'unread',
-        ...r0Scope,
-        command: { type: 'chat.mark_unread', chatId: 'chat', manual: true },
-      } as const;
-      order.length = 0;
-      watching = true;
-      const command = service.command(envelope);
-      await reached.wait;
-      expect(await settledYet(command)).toBe(false);
-      expect(order).toEqual([]);
-      hold.open();
-      const { outcome, revision } = await command;
-      expect(outcome).toBe('applied');
-      expect(order.slice(0, 2)).toEqual(['journal-synced', 'shown']);
-      expect(await service.command(envelope)).toMatchObject({
-        outcome: 'already_applied',
-        revision,
-      });
-      expect(await repository.getRevision(r0Scope)).toBe(revision);
-    },
-  );
-
-  it('waits for its own sync when it is made while another is being saved', async () => {
-    const order: string[] = [];
-    const reached = gate();
-    const hold = gate();
-    let watching = false;
-    observeJournalSyncs(order);
-    const repository = openAt(
-      join(at(), 'queued'),
-      'format 4',
-      async (point) => {
-        if (!watching || point !== 'record-written') return;
-        reached.open();
-        await hold.wait;
+    it.each(formats)(
+      'R0-F1 repository (%s): every acknowledged commit follows a completed fsync of its journal file',
+      async (format) => {
+        const events: string[] = [];
+        observeJournalSyncs(events);
+        const repository = openAt(join(root(), 'fsync'), format);
+        for (const step of STEPS) {
+          const before = events.length;
+          await repository.transact(scope, step.mutations, step.options);
+          events.push(`acknowledged:${step.id}`);
+          expect(events.slice(before, -1)).toContain('journal-synced');
+        }
       },
+      timeoutMs,
     );
-    const save = async (step: number): Promise<void> => {
-      const { mutations, options } = STEPS[step];
-      const saved = await repository.transact(r0Scope, mutations, options);
-      order.push(`saved ${saved.revision}`);
-    };
-    await save(0);
-    await save(1);
-    order.length = 0;
-    watching = true;
-    const first = save(2);
-    await reached.wait;
-    const saves = [first, save(3), save(4)];
-    for (const each of saves) expect(await settledYet(each)).toBe(false);
-    hold.open();
-    await Promise.all(saves);
-    const synced = (event: string): boolean => event === 'journal-synced';
-    expect(order.filter((event) => !synced(event))).toEqual([
-      'saved 3',
-      'saved 4',
-      'saved 5',
-    ]);
-    const beforeSecond = order.slice(0, order.indexOf('saved 4'));
-    expect(beforeSecond.filter(synced).length).toBeGreaterThan(1);
+
+    it.each(formats)(
+      'R0-F1 repository (%s): a commit held at record-written or record-synced has not resolved',
+      async (format) => {
+        const held = new Map<DeltaJournalBoundary, Gate>();
+        const reached = new Map<DeltaJournalBoundary, Gate>();
+        let watching = false;
+        const repository = openAt(
+          join(root(), 'ack'),
+          format,
+          async (point) => {
+            if (!watching) return;
+            reached.get(point)?.open();
+            await held.get(point)?.wait;
+          },
+        );
+        await repository.transact(scope, STEPS[0].mutations, STEPS[0].options);
+
+        for (const point of RECORD) {
+          held.set(point, gate());
+          reached.set(point, gate());
+        }
+        watching = true;
+        const commit = repository.transact(
+          scope,
+          STEPS[1].mutations,
+          STEPS[1].options,
+        );
+        await reached.get('record-written')?.wait;
+        expect(await settledYet(commit)).toBe(false);
+        held.get('record-written')?.open();
+        await reached.get('record-synced')?.wait;
+        expect(await settledYet(commit)).toBe(false);
+        held.get('record-synced')?.open();
+        expect((await commit).revision).toBe(2);
+      },
+      timeoutMs,
+    );
+
+    it(
+      'R0-F1 group commit (format 4): records queued behind a sync settle only after their own batch is synced, in revision order',
+      async () => {
+        const resolved: number[] = [];
+        let hold: Gate | undefined;
+        const held = gate();
+        let syncs = 0;
+        const repository = openAt(
+          join(root(), 'group'),
+          'format 4',
+          async (point) => {
+            if (point === 'record-written' && hold) {
+              const current = hold;
+              hold = undefined;
+              held.open();
+              await current.wait;
+            }
+            if (point === 'record-synced') syncs += 1;
+          },
+        );
+        await repository.transact(scope, STEPS[0].mutations, STEPS[0].options);
+        await repository.transact(scope, STEPS[1].mutations, STEPS[1].options);
+        syncs = 0;
+
+        const release = gate();
+        hold = release;
+        const commits = [
+          repository.transact(scope, STEPS[2].mutations, STEPS[2].options),
+        ];
+        await held.wait;
+        commits.push(
+          repository.transact(scope, STEPS[3].mutations, STEPS[3].options),
+          repository.transact(scope, STEPS[4].mutations, STEPS[4].options),
+        );
+        commits.forEach(
+          (commit, index) => void commit.then(() => resolved.push(index)),
+        );
+        for (const commit of commits)
+          expect(await settledYet(commit)).toBe(false);
+        release.open();
+        const revisions = (await Promise.all(commits)).map(
+          (commit) => commit.revision,
+        );
+        expect(revisions).toEqual([3, 4, 5]);
+        expect(resolved).toEqual([0, 1, 2]);
+        expect(syncs).toBeGreaterThanOrEqual(2);
+      },
+      timeoutMs,
+    );
+
+    it(
+      'R0-F1 service (format 4): the command result and its published change follow the sync, and a retried command returns its receipt without applying again',
+      async () => {
+        const order: string[] = [];
+        const hold = gate();
+        const reached = gate();
+        let watching = false;
+        const repository = openAt(
+          join(root(), 'service'),
+          'format 4',
+          async (point) => {
+            if (!watching) return;
+            order.push(point);
+            if (point === 'record-written') {
+              reached.open();
+              await hold.wait;
+            }
+          },
+        );
+        let ids = 0;
+        const service = new ChatStateService({
+          repository,
+          now: (): number => 1_786_104_000_000,
+          createId: (): string => `event-${(ids += 1)}`,
+          dispatch: (): Promise<void> => Promise.resolve(),
+          onInputPickup: (): Promise<void> => Promise.resolve(),
+          authorizeSend: (): Promise<void> => Promise.resolve(),
+          approvePlanReview: (): Promise<boolean> => Promise.resolve(true),
+          withPlanReviewRevision: async <T>(
+            _request: unknown,
+            commit: () => Promise<T>,
+          ): Promise<{ accepted: true; result: T }> => ({
+            accepted: true,
+            result: await commit(),
+          }),
+          cleanupSession: (): Promise<void> => Promise.resolve(),
+          recordDiagnostic: (): void => undefined,
+        });
+        const created = await service.command({
+          schemaVersion: 1,
+          commandId: 'create',
+          ...scope,
+          command: {
+            type: 'chat.create_tab',
+            tabId: 'chat',
+            title: 'Chat',
+            providerType: 'claude',
+            model: 'claude-opus-4-6',
+          },
+        });
+        expect(created.outcome).toBe('applied');
+        service.subscribe((event) => {
+          if (event.projectId === scope.projectId)
+            order.push(`published:${event.revision}`);
+        });
+
+        watching = true;
+        const envelope = {
+          schemaVersion: 1 as const,
+          commandId: 'cmd-unread',
+          ...scope,
+          command: {
+            type: 'chat.mark_unread' as const,
+            chatId: 'chat',
+            manual: true as const,
+          },
+        };
+        const command = service.command(envelope);
+        await reached.wait;
+        expect(await settledYet(command)).toBe(false);
+        expect(order.some((entry) => entry.startsWith('published:'))).toBe(
+          false,
+        );
+        hold.open();
+        const result = await command;
+        order.push(`acknowledged:${result.revision}`);
+        expect(result.outcome).toBe('applied');
+        const synced = order.indexOf('record-synced');
+        expect(synced).toBeGreaterThanOrEqual(0);
+        expect(order.indexOf(`published:${result.revision}`)).toBeGreaterThan(
+          synced,
+        );
+        expect(
+          order.indexOf(`acknowledged:${result.revision}`),
+        ).toBeGreaterThan(synced);
+
+        const retried = await service.command(envelope);
+        expect(retried).toMatchObject({
+          commandId: 'cmd-unread',
+          revision: result.revision,
+          outcome: 'already_applied',
+        });
+        expect(await repository.getRevision(scope)).toBe(result.revision);
+      },
+      timeoutMs,
+    );
   });
 
-  it.each([...crashCases('format 3'), ...crashCases('format 4')])(
-    'survives a crash if it was confirmed, and is otherwise all or nothing ($format, $step at $boundary, $image)',
-    async (crash) =>
-      expectCrashImage(at(), crash, await reference(crash.format)),
-  );
+  // The child writer listens on a Unix socket path and signals its process
+  // group, neither of which exists on Windows.
+  const posixDescribe = process.platform === 'win32' ? describe.skip : describe;
 
-  it.each(delegationCrashCases())(
-    "keeps a delegated agent's transcript whole after a crash ($step at $boundary)",
-    async (crash) => {
-      delegations ??= await delegationReferenceStates(join(at(), 'reference'));
-      await expectDelegationCrashImage(at(), crash, delegations);
-    },
-  );
+  posixDescribe('R0-F1 child writer', () => {
+    const scope = r0Scope;
+    // A child cold-starts in about 11 s (its loader transpiles the main graph)
+    // and in about 4 s once its cache is warm, but several times slower on a
+    // contended CI shard. The budget only bounds a hang; the helper's hard
+    // timeout must stay above it.
+    const timeoutMs = 120_000;
 
-  posixIt.each(killedCrashCases())(
-    'survives the app being killed ($step at $boundary)',
-    async (crash) =>
-      expectKilledImage(
-        at(),
-        crash,
-        await reference('format 4'),
-        childWriterHost,
-      ),
-    120_000,
-  );
+    const root = useR0Root();
+    let expected: Observed[] | undefined;
 
-  posixIt(
-    'comes from one app at a time: a second one is refused and changes nothing',
-    async () => {
-      const shared = join(at(), 'shared');
-      const writer = await startChildWriter({
-        root: shared,
-        socketDirectory: at(),
-        pauseStep: 'send',
-        pauseAt: 'record-written',
-      });
-      await writer.send(0);
-      const send = writer.send(1);
-      send.catch(() => undefined);
-      await writer.paused;
-      const held = await treeDigests(shared, outsideLocks);
-      const contender = openAt(shared, 'format 4');
+    // The child mocks electron: this proves the repository and journal under
+    // SIGKILL, not Electron's own process. The daemon writer's pass closes that.
+    const electronBefore = electronBinarySnapshot();
+
+    afterEach(async () => {
+      await reapChildWriters();
+    });
+
+    afterAll(() => {
+      expect(liveChildGroups()).toEqual([]);
+      expect(electronBinarySnapshot()).toEqual(electronBefore);
+    });
+
+    it(
+      'R0-F1 child writer: the preload refuses the electron package before it loads',
+      async () => {
+        // A stand-in package that only records being loaded, so a broken guard
+        // fails this test without the real package being reached or unpacked.
+        const fake = join(root(), 'fake');
+        const marker = join(root(), 'fake-electron-loaded');
+        await mkdir(join(fake, 'node_modules', 'electron'), {
+          recursive: true,
+        });
+        await writeFile(
+          join(fake, 'node_modules', 'electron', 'index.js'),
+          "require('node:fs').writeFileSync(process.env.R0_FAKE_ELECTRON_MARKER, 'loaded');\n",
+        );
+        const result = spawnSync(
+          process.execPath,
+          ['--import', CHILD_PRELOAD, '-e', "require('electron/index.js')"],
+          {
+            cwd: fake,
+            encoding: 'utf8',
+            env: { ...process.env, R0_FAKE_ELECTRON_MARKER: marker },
+          },
+        );
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(
+          'The child chat writer refuses the real electron package',
+        );
+        expect(existsSync(marker)).toBe(false);
+      },
+      timeoutMs,
+    );
+
+    it.each(['install.js', 'cli.js'])(
+      'R0-F1 child writer: the preload refuses the electron package %s before it loads',
+      async (file) => {
+        const fake = join(root(), 'fake');
+        const marker = join(root(), 'fake-electron-loaded');
+        await mkdir(join(fake, 'node_modules', 'electron'), {
+          recursive: true,
+        });
+        await writeFile(
+          join(fake, 'node_modules', 'electron', file),
+          "require('node:fs').writeFileSync(process.env.R0_FAKE_ELECTRON_MARKER, 'loaded');\n",
+        );
+        const result = spawnSync(
+          process.execPath,
+          ['--import', CHILD_PRELOAD, '-e', `require('electron/${file}')`],
+          {
+            cwd: fake,
+            encoding: 'utf8',
+            env: { ...process.env, R0_FAKE_ELECTRON_MARKER: marker },
+          },
+        );
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(
+          'The child chat writer refuses the real electron package',
+        );
+        expect(existsSync(marker)).toBe(false);
+      },
+      timeoutMs,
+    );
+
+    it(
+      'R0-F1 child writer: a socket path over the macOS limit fails with a clear error',
+      () => {
+        expect(() => socketPathFor(join('/', 'x'.repeat(120)))).toThrow(
+          /over the macOS limit of 103/,
+        );
+      },
+      timeoutMs,
+    );
+
+    it.each(['record-written', 'record-synced'])(
+      'R0-F1 child writer killed at %s, before its reply: the command is never acknowledged, the reopened scope holds it once, and a same-key retry is already applied',
+      async (boundary) => {
+        expected ??= await referenceStates(
+          join(root(), 'reference'),
+          'format 4',
+        );
+        const at = join(root(), 'w');
+        const writer = await startChildWriter({
+          root: at,
+          socketDirectory: root(),
+          pauseStep: 'send',
+          pauseAt: boundary,
+        });
+        expect(await writer.send(0)).toEqual({
+          step: 0,
+          revision: 1,
+          applied: true,
+        });
+        const send = writer.send(1);
+        send.catch(() => undefined);
+        expect(await writer.paused).toBe(boundary);
+        await writer.kill();
+        await expect(send).rejects.toThrow(/without replying|exited/);
+
+        // The record's bytes reached the file before the kill, so they survive
+        // the process: durable on reopen, though never acknowledged.
+        const reopened = openAt(at, 'format 4');
+        expect(await observe(reopened)).toEqual(expected[2]);
+        const retry = await reopened.transact(
+          scope,
+          STEPS[1].mutations,
+          STEPS[1].options,
+        );
+        expect(retry.applied).toBe(false);
+        expect(retry.revision).toBe(2);
+        expect(await observe(reopened)).toEqual(expected[2]);
+      },
+      timeoutMs,
+    );
+
+    it(
+      'R0-F1 child writer killed after its reply: the reopened scope is at the acknowledged revision',
+      async () => {
+        expected ??= await referenceStates(
+          join(root(), 'reference'),
+          'format 4',
+        );
+        const at = join(root(), 'w');
+        const writer = await startChildWriter({
+          root: at,
+          socketDirectory: root(),
+        });
+        await writer.send(0);
+        const reply = await writer.send(1);
+        expect(reply).toEqual({ step: 1, revision: 2, applied: true });
+        await writer.kill();
+
+        const reopened = openAt(at, 'format 4');
+        const state = await observe(reopened);
+        expect(state).toEqual(expected[reply.revision]);
+        expect(state.receiptRevision).toBe(reply.revision);
+      },
+      timeoutMs,
+    );
+
+    // CAN-6995: one chat writer per scope across processes. The child holds
+    // the scope's writer lock from its first commit; another process's writer
+    // fails WRITER_UNAVAILABLE having written nothing, and a SIGKILL releases
+    // the lock with the process, so the next writer recovers the scope.
+    it(
+      'CAN-6995 single writer: while the child writer is paused mid-write, a second process refuses typed and changes no byte; after the kill it recovers the command once',
+      async () => {
+        expected ??= await referenceStates(
+          join(root(), 'reference'),
+          'format 4',
+        );
+        const at = join(root(), 'w');
+        const writer = await startChildWriter({
+          root: at,
+          socketDirectory: root(),
+          pauseStep: 'send',
+          pauseAt: 'record-written',
+        });
+        await writer.send(0);
+        const send = writer.send(1);
+        send.catch(() => undefined);
+        expect(await writer.paused).toBe('record-written');
+        const held = await treeDigests(at, outsideWriterLocks);
+
+        // This test process is the second writer.
+        const contender = openAt(at, 'format 4');
+        const refused = await contender
+          .transact(scope, STEPS[2].mutations, STEPS[2].options)
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        expect(writerLockCode(refused)).toBe('WRITER_UNAVAILABLE');
+        expect(await treeDigests(at, outsideWriterLocks)).toEqual(held);
+        await contender.drainAll().catch(() => undefined);
+
+        await writer.kill();
+        await expect(send).rejects.toThrow(/without replying|exited/);
+        const reopened = openAt(at, 'format 4');
+        expect(await observe(reopened)).toEqual(expected[2]);
+        const retry = await reopened.transact(
+          scope,
+          STEPS[1].mutations,
+          STEPS[1].options,
+        );
+        expect(retry).toMatchObject({ applied: false, revision: 2 });
+      },
+      timeoutMs,
+    );
+
+    it(
+      'CAN-6995 single writer: while this process holds the scope, a child writer dies without writing a byte',
+      async () => {
+        const at = join(root(), 'w');
+        const holder = openAt(at, 'format 4');
+        await holder.transact(scope, STEPS[0].mutations, STEPS[0].options);
+        // The first commit took the scope's lock for this process.
+        const scopes = await scopeDirectoriesUnder(at);
+        expect(scopes).toHaveLength(1);
+        expect(await holdsChatScopeWriterLock(String(scopes[0]))).toBe(true);
+        const before = await treeDigests(at, outsideWriterLocks);
+        const writer = await startChildWriter({
+          root: at,
+          socketDirectory: root(),
+        });
+        await expect(writer.send(1)).rejects.toThrow(
+          /WRITER_UNAVAILABLE|Another process is writing|without replying|exited/,
+        );
+        await writer.kill();
+        expect(await treeDigests(at, outsideWriterLocks)).toEqual(before);
+        const commit = await holder.transact(
+          scope,
+          STEPS[1].mutations,
+          STEPS[1].options,
+        );
+        expect(commit).toMatchObject({ applied: true, revision: 2 });
+      },
+      timeoutMs,
+    );
+  });
+
+  describe('R0-F2 crash boundaries (format 3)', () => {
+    // Real syncs dominate case time (CAN-6971).
+    const timeoutMs = 60_000;
+
+    const root = useR0Root();
+    let expected: Observed[] | undefined;
+
+    it(
+      'R0-F2 coverage (format 3): the workload reaches every crashed boundary at its step',
+      async () => {
+        await expectCoverage(join(root(), 'coverage'), 'format 3');
+      },
+      timeoutMs,
+    );
+
+    it.each(crashCases('format 3'))(
+      'R0-F2 $format $step at $boundary ($image): acknowledged commands survive; in-flight is all or nothing; reopen is stable; retry converges',
+      async (crash) => {
+        expected ??= await referenceStates(
+          join(root(), 'reference'),
+          'format 3',
+        );
+        await expectCrashImage(root(), crash, expected);
+      },
+      timeoutMs,
+    );
+  });
+
+  describe('R0-F2 crash boundaries (format 4)', () => {
+    // Real syncs dominate case time (CAN-6971).
+    const timeoutMs = 60_000;
+
+    const root = useR0Root();
+    let expected: Observed[] | undefined;
+
+    it(
+      'R0-F2 coverage (format 4): the workload reaches every crashed boundary at its step',
+      async () => {
+        await expectCoverage(join(root(), 'coverage'), 'format 4');
+      },
+      timeoutMs,
+    );
+
+    it.each(crashCases('format 4'))(
+      'R0-F2 $format $step at $boundary ($image): acknowledged commands survive; in-flight is all or nothing; reopen is stable; retry converges',
+      async (crash) => {
+        expected ??= await referenceStates(
+          join(root(), 'reference'),
+          'format 4',
+        );
+        await expectCrashImage(root(), crash, expected);
+      },
+      timeoutMs,
+    );
+  });
+
+  posixDescribe('R0-F2 child writer SIGKILLed at a boundary (format 4)', () => {
+    // As the R0-F1 child writer: the budget only bounds a hang, and the
+    // helper's hard timeout stays above it.
+    const timeoutMs = 120_000;
+
+    const root = useR0Root();
+    let expected: Observed[] | undefined;
+
+    afterEach(async () => {
+      await reapChildWriters();
+    });
+
+    afterAll(() => {
+      expect(liveChildGroups()).toEqual([]);
+    });
+
+    it('R0-F2 child writer coverage: every kept format 4 boundary is either SIGKILLed or proven by its image copy alone', () => {
       expect(
-        await lockCode(
-          contender.transact(r0Scope, STEPS[2].mutations, STEPS[2].options),
+        keptCrashCases().map(
+          (crash) =>
+            `${crash.step} at ${crash.boundary}: ${killedProof(crash) ?? 'unplaced'}`,
         ),
-      ).toBe('WRITER_UNAVAILABLE');
-      expect(await treeDigests(shared, outsideLocks)).toEqual(held);
-      await contender.drainAll();
-      await writer.kill();
-      await expect(send).rejects.toThrow(/without replying|exited/);
+      ).toEqual([
+        'send at record-written: killed',
+        'send at record-synced: killed',
+        'stream-2 at record-written: killed',
+        'stream-2 at record-synced: killed',
+        'end at checkpoint-transcripts-applied: image copy only',
+        'end at checkpoint-metadata-staged: image copy only',
+        'end at checkpoint-publishing-marked: image copy only',
+        'end at checkpoint-descriptors-published: image copy only',
+        'end at checkpoint-registries-published: image copy only',
+        'end at checkpoint-catalog-published: image copy only',
+        'end at checkpoint-indexes-published: image copy only',
+        'end at checkpoint-journal-rotated: image copy only',
+        'end at checkpoint-removed-parents: image copy only',
+        'end at marker-removed: killed',
+      ]);
+      expect(
+        killedCrashCases().map((crash) => `${crash.step} at ${crash.boundary}`),
+      ).toEqual([
+        'send at record-written',
+        'send at record-synced',
+        'stream-2 at record-written',
+        'stream-2 at record-synced',
+        'end at marker-removed',
+      ]);
+    });
 
-      const holder = openAt(shared, 'format 4');
-      expect(await observe(holder)).toEqual((await reference('format 4'))[2]);
-      await holder.transact(r0Scope, STEPS[2].mutations, STEPS[2].options);
-      const before = await treeDigests(shared, outsideLocks);
-      await rm(join(at(), 'w.sock'));
-      const second = await startChildWriter({
-        root: shared,
-        socketDirectory: at(),
-      });
-      await expect(second.send(3)).rejects.toThrow(
-        /WRITER_UNAVAILABLE|Another process is writing|without replying|exited/,
-      );
-      await second.kill();
-      expect(await treeDigests(shared, outsideLocks)).toEqual(before);
-    },
-    120_000,
-  );
+    it.each(killedCrashCases())(
+      'R0-F2 child writer SIGKILLed at $step $boundary: acknowledged steps survive; the unacknowledged in-flight step reopens whole; reopen is stable; retry is already applied',
+      async (crash) => {
+        expected ??= await referenceStates(
+          join(root(), 'reference'),
+          'format 4',
+        );
+        await expectKilledImage(root(), crash, expected, childWriterHost);
+      },
+      timeoutMs,
+    );
+  });
+
+  describe('R0-F2 delegation crash boundaries', () => {
+    // Real syncs dominate case time (CAN-6971).
+    const timeoutMs = 60_000;
+
+    const root = useR0Root();
+    let expected: DelegationObserved[] | undefined;
+
+    it(
+      'R0-F2 delegation coverage: the delegated run reaches every crashed boundary at its step',
+      async () => {
+        await expectDelegationCoverage(join(root(), 'coverage'));
+      },
+      timeoutMs,
+    );
+
+    it.each(delegationCrashCases())(
+      'R0-F2 delegation $step at $boundary: acknowledged steps survive; in-flight is all or nothing; reopen is stable; retry converges',
+      async (crash) => {
+        expected ??= await delegationReferenceStates(join(root(), 'reference'));
+        await expectDelegationCrashImage(root(), crash, expected);
+      },
+      timeoutMs,
+    );
+  });
 });
 
 interface AppProcess {
@@ -359,29 +760,15 @@ interface AppProcess {
   paths: typeof PathsModule;
 }
 
+/**
+ * One app process: a fresh module registry, so no session, queue or chat
+ * state from an earlier process is visible, over the same data root.
+ */
 async function inProcess<T>(run: (app: AppProcess) => Promise<T>): Promise<T> {
   let outcome: { value: T } | undefined;
   await jest.isolateModulesAsync(async () => {
-    jest.doMock('@canopy/core-runtime/storage', () => {
-      const actual = jest.requireActual<typeof StorageModule>(
-        '@canopy/core-runtime/storage',
-      );
-      return {
-        __esModule: true,
-        ...actual,
-        get STORAGE_OWNERSHIP(): readonly StorageOwnershipRow[] {
-          const daemonRows = new Set<string>(
-            jest.requireActual<typeof HostingModule>(
-              '@canopy/core-runtime/node/agent/hosting',
-            ).CHAT_STORAGE_WRITER_NAMESPACES,
-          );
-          return actual.STORAGE_OWNERSHIP.filter(
-            ({ id }) => !daemonRows.has(id),
-          );
-        },
-      };
-    });
     const paths = await import('../lib/paths');
+    // Fresh modules have no row source; main installs one at startup.
     const uninstallRowSource = paths.installDesktopWorktreeRowSource();
     try {
       outcome = {
@@ -395,37 +782,64 @@ async function inProcess<T>(run: (app: AppProcess) => Promise<T>): Promise<T> {
         }),
       };
     } finally {
-      const { disposeElectronDaemonConnections } =
-        await import('../canopy-runtime/electron-daemon-access');
-      const { peekObservabilityService } = await import('../observability');
-      await disposeElectronDaemonConnections();
-      await peekObservabilityService()?.dispose();
       uninstallRowSource();
-      jest.dontMock('@canopy/core-runtime/storage');
     }
   });
   if (!outcome) throw new Error('The app process returned no result.');
   return outcome.value;
 }
 
+/** Inert host callbacks: nothing dispatches, authorizes or launches. */
+function inertHost(): ChatStateServiceOptions {
+  let ids = 0;
+  return {
+    now: (): number => 1_786_104_000_000,
+    createId: (): string => `event-${(ids += 1)}`,
+    dispatch: (): Promise<void> => Promise.resolve(),
+    onInputPickup: (): Promise<void> => Promise.resolve(),
+    authorizeSend: (): Promise<void> => Promise.resolve(),
+    approvePlanReview: (): Promise<boolean> => Promise.resolve(true),
+    withPlanReviewRevision: async <T>(
+      _request: unknown,
+      commit: () => Promise<T>,
+    ): Promise<{ accepted: true; result: T }> => ({
+      accepted: true,
+      result: await commit(),
+    }),
+    cleanupSession: (): Promise<void> => Promise.resolve(),
+    recordDiagnostic: (): void => undefined,
+  };
+}
+
+function entry(
+  chatId: string,
+  resumeReason: UsageLimitedChatEntry['resumeReason'],
+): UsageLimitedChatEntry {
+  return {
+    ...scope,
+    chatId,
+    provider: 'claude',
+    detectedAt: 1,
+    resumeReason,
+    workspaceName: 'Workspace',
+    chatTitle: chatId,
+  };
+}
+
 function standInSession(
-  register: typeof SessionManagerModule.registerSession,
+  register: typeof registerSession,
   key: string,
-  destroy: () => Promise<void>,
+  destroy: () => Promise<void> = (): Promise<void> => Promise.resolve(),
 ): void {
   const session: Partial<AgentSession> = {
     isDisposed: (): boolean => false,
     destroy,
     setApprovalMode: (): Promise<void> => Promise.resolve(),
   };
-  Reflect.apply(register, undefined, [
-    key,
-    session,
-    new AbortController(),
-    'claude',
-  ]);
+  register(key, session as AgentSession, new AbortController(), 'claude');
 }
 
+/** A relaunch composed as production composes it, with no injected repository. */
 function relaunch(worktreeId = scope.worktreeId): Promise<{
   status: string | undefined;
   entries: UsageLimitedChatEntry[];
@@ -444,80 +858,70 @@ function relaunch(worktreeId = scope.worktreeId): Promise<{
   });
 }
 
-async function runningChat({
-  chatState,
-  repositories,
-}: Pick<AppProcess, 'chatState' | 'repositories'>): Promise<{
-  app: ChatStateService;
-  repository: ChatStateV2Repository;
-}> {
-  const repository = new repositories.ChatStateV2Repository({
-    enableFormat4: true,
-  });
-  const app = new chatState.ChatStateService({
-    repository,
-    ...inertHost(),
-  });
-  const created = await app.command({
-    schemaVersion: 1,
-    commandId: 'create',
-    ...scope,
-    command: {
-      type: 'chat.create_tab',
-      tabId: 'chat-1',
-      title: 'Running chat',
-      providerType: 'claude',
-      model: 'claude-opus-4-6',
-    },
-  });
-  expect(created.outcome).toBe('applied');
-  await repository.transact(
-    scope,
-    [
-      {
-        type: 'message.upserted',
-        chatId: 'chat-1',
-        message: {
-          id: 'user-1',
-          role: 'user',
-          timestamp: 1,
-          blocks: [{ type: 'text', text: 'Question' }],
-        },
-      },
-    ],
-    { source: 'migration' },
-  );
-  await app.ingestProviderEvent({
-    ...scope,
-    chatId: 'chat-1',
-    mutationId: 'chat-1:user-1:accepted',
-    turnUserMessageId: 'user-1',
-    data: {
-      type: CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
-      canopy_turn_user_message_id: 'user-1',
-    },
-  });
-  await repository.transact(
-    scope,
-    [
-      {
-        type: 'runtime.patched',
-        chatId: 'chat-1',
-        runtime: {
-          status: 'streaming',
-          activeTurn: { userMessageId: 'user-1', startedAt: 1 },
-          queuedMessageIds: [],
-        },
-      },
-    ],
-    { source: 'provider' },
-  );
-  return { app, repository };
-}
-
+/** A quit during chat-1's accepted turn whose session teardown never finishes. */
 async function quitWithTeardownPending(): Promise<void> {
-  await inProcess(async ({ sessions, ...modules }) => {
-    const { repository } = await runningChat(modules);
+  await inProcess(async ({ chatState, repositories, sessions }) => {
+    const repository = new repositories.ChatStateV2Repository({
+      enableFormat4: true,
+    });
+    const app = new chatState.ChatStateService({
+      repository,
+      ...inertHost(),
+    });
+    const created = await app.command({
+      schemaVersion: 1,
+      commandId: 'create',
+      ...scope,
+      command: {
+        type: 'chat.create_tab',
+        tabId: 'chat-1',
+        title: 'Running chat',
+        providerType: 'claude',
+        model: 'claude-opus-4-6',
+      },
+    });
+    expect(created.outcome).toBe('applied');
+    await repository.transact(
+      scope,
+      [
+        {
+          type: 'message.upserted',
+          chatId: 'chat-1',
+          message: {
+            id: 'user-1',
+            role: 'user',
+            timestamp: 1,
+            blocks: [{ type: 'text', text: 'Question' }],
+          },
+        },
+      ],
+      { source: 'migration' },
+    );
+    await app.ingestProviderEvent({
+      ...scope,
+      chatId: 'chat-1',
+      mutationId: 'chat-1:user-1:accepted',
+      turnUserMessageId: 'user-1',
+      data: {
+        type: CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
+        canopy_turn_user_message_id: 'user-1',
+      },
+    });
+    await repository.transact(
+      scope,
+      [
+        {
+          type: 'runtime.patched',
+          chatId: 'chat-1',
+          runtime: {
+            status: 'streaming',
+            activeTurn: { userMessageId: 'user-1', startedAt: 1 },
+            queuedMessageIds: [],
+          },
+        },
+      ],
+      { source: 'provider' },
+    );
 
     const key = sessions.buildSessionKey(
       scope.projectId,
@@ -535,343 +939,126 @@ async function quitWithTeardownPending(): Promise<void> {
     sessions.markTurnActive(key, 'user-1');
     void sessions.destroyAllSessions({ recordInterrupted: true });
     await tearingDown;
+    // The process stops here, with quit teardown still pending.
     await repository.drainAll();
   });
 }
 
-async function expectInterruptedOnce(worktreeId?: string): Promise<void> {
-  const first = await relaunch(worktreeId);
+it('R0-F4 relaunch: a quit whose teardown never finishes still leaves exactly one app_shutdown entry after relaunch reconciliation', async () => {
+  await quitWithTeardownPending();
+
+  const first = await relaunch();
   expect(first.status).toBe('interrupted');
-  expect(first.entries).toEqual([
+  const recorded = first.entries.filter((item) => item.chatId === 'chat-1');
+  expect(recorded).toEqual([
     expect.objectContaining({
-      projectId: scope.projectId,
+      ...scope,
       chatId: 'chat-1',
       resumeReason: 'app_shutdown',
       interruptedUserMessageId: 'user-1',
     }),
   ]);
-  expect(await relaunch(worktreeId)).toEqual(first);
-}
 
-it('finds an interrupted chat after an update gives its worktree a new ID', async () => {
+  const second = await relaunch();
+  expect(second.status).toBe('interrupted');
+  expect(second.entries).toEqual(first.entries);
+});
+
+it('R0-F4 quit: each interrupted chat is recorded once as app_shutdown, existing reasons are kept, and a queued pipeline resume is untouched', async () => {
+  await recordInterruptedChats([
+    entry('limited', 'usage_limit'),
+    entry('signed-out', 'authentication'),
+  ]);
+  const queueFile = getResumeQueueFilePath();
+  const pipelineQueue: ResumeQueueSnapshot = {
+    version: 1,
+    revision: 1,
+    paused: false,
+    entries: [
+      {
+        id: 'pipeline-entry',
+        target: {
+          kind: 'pipeline',
+          executionId: 'execution',
+          statusReasonIds: ['reason-a'],
+        },
+        title: 'Workflow',
+        workspaceName: 'Workspace',
+        interruptionId: 'interruption-pipeline',
+        createdAt: 1,
+        status: 'waiting',
+      },
+    ],
+  };
+  await new ResumeQueueStorage().save(pipelineQueue);
+  const queueBytes = await readFile(queueFile);
+
+  const keyFor = (chatId: string): string =>
+    buildSessionKey(scope.projectId, scope.worktreeId, chatId);
+  standInSession(registerSession, keyFor('running'));
+  markTurnActive(keyFor('running'), 'user-run');
+  standInSession(registerSession, keyFor('limited'));
+  markTurnActive(keyFor('limited'), 'user-limited');
+  standInSession(registerSession, keyFor('idle'));
+
+  await destroyAllSessions({ recordInterrupted: true });
+
+  const entries = await readUsageLimitedChats(true);
+  const reasons = Object.fromEntries(
+    entries.map((item) => [item.chatId, item.resumeReason]),
+  );
+  expect(reasons).toEqual({
+    limited: 'usage_limit',
+    'signed-out': 'authentication',
+    running: 'app_shutdown',
+  });
+  expect(entries.filter((item) => item.chatId === 'running')).toHaveLength(1);
+  expect(await readFile(queueFile)).toEqual(queueBytes);
+});
+
+it('CAN-7153 R0-F4 relaunch: a quit while the worktree was keyed by its old name, relaunched with its UUID row, finds the chat in its old storage and leaves exactly one app_shutdown entry', async () => {
+  const LEGACY_UUID = '5b0d7c1e-3a2f-5e4d-9c8b-7a6f5e4d3c2b';
   await quitWithTeardownPending();
-  const uuid = '5b0d7c1e-3a2f-5e4d-9c8b-7a6f5e4d3c2b';
   await inProcess(async ({ paths }) => {
     const path = paths.getWorkspaceWorktreesFilePath(scope.projectId);
     await mkdir(dirname(path), { recursive: true });
-    const worktree = {
-      uuid,
-      displayName: 'renamed',
-      storageKey: scope.worktreeId,
-      branchName: 'renamed',
-      createdAt: new Date(0).toISOString(),
-    };
     await writeFile(
       path,
-      JSON.stringify({ version: 2, worktrees: [worktree] }),
-    );
-  });
-  await expectInterruptedOnce(uuid);
-});
-
-const queued = (
-  revision: number,
-  target: ResumeQueueSnapshot['entries'][number]['target'] = {
-    kind: 'chat',
-    ...scope,
-    chatId: 'queued',
-  },
-): ResumeQueueSnapshot => ({
-  version: 1,
-  revision,
-  paused: false,
-  entries: [
-    {
-      id: 'entry',
-      target,
-      title: 'Interrupted',
-      workspaceName: 'Workspace',
-      interruptionId: 'interruption',
-      createdAt: 1,
-      status: 'waiting',
-    },
-  ],
-});
-
-type SessionLifecycle = NonNullable<
-  Parameters<typeof SessionManagerModule.getOrCreateSession>[3]
->;
-
-async function startSession(
-  sessions: typeof SessionManagerModule,
-  chatId: string,
-  onEvent: (data: unknown, settled?: () => void) => Promise<void>,
-  lifecycle: SessionLifecycle,
-  onDestroy: (emit: (data: unknown) => void) => Promise<void>,
-): Promise<(data: unknown) => void> {
-  const host = await import('@canopy/core-runtime/node/agent/session');
-  const router =
-    await import('@canopy/desktop-shared/node/agent/session/session-event-router');
-  const { runInAgentWorker } =
-    await import('@canopy/desktop-shared/node/lib/agent-worker-context');
-  const { windowAgentInterfacePort } =
-    await import('../agent-host-adapters/window-agent-interface-port');
-  const key = sessions.buildSessionKey(
-    scope.projectId,
-    scope.worktreeId,
-    chatId,
-  );
-  let emit: (data: unknown) => void = (): void => undefined;
-  const realHost = host.agentSessionHostPort();
-  const overrides = {
-    ensureProviderAuthBaselineForSession: (): Promise<void> =>
-      Promise.resolve(),
-    isModelBlockedByStoredPolicy: (): Promise<boolean> =>
-      Promise.resolve(false),
-    assertTurnModelGatewayRoute: (): Promise<void> => Promise.resolve(),
-    previewAccountProxySessionRoute: (): Promise<boolean> =>
-      Promise.resolve(false),
-    workerProviderRuntimeFor: (): Promise<object> =>
-      Promise.resolve({
-        providerFor: () => ({
-          createSession: (
-            _options: unknown,
-            deliver: (data: unknown) => void | Promise<void>,
-          ): AgentSession => {
-            emit = (data): void => void deliver(data);
-            const session: Partial<AgentSession> = {
-              isDisposed: (): boolean => false,
-              destroy: () => onDestroy(emit),
-              setApprovalMode: (): Promise<void> => Promise.resolve(),
-            };
-            sessions.registerSession(
-              key,
-              session as AgentSession,
-              new AbortController(),
-              'claude',
-            );
-            return session as AgentSession;
-          },
-        }),
-      }),
-  };
-  host.resetAgentSessionHostPortForTests();
-  host.configureAgentSessionHostPort(
-    Object.create(
-      realHost,
-      Object.getOwnPropertyDescriptors(overrides),
-    ) as typeof realHost,
-  );
-  try {
-    await runInAgentWorker({ kind: 'turn', runId: `run-${chatId}` }, () =>
-      router.getOrCreateRoutedSession(
-        {
-          ...scope,
-          chatId,
-          cwd: root,
-          providerType: 'claude',
-          executionHarness: 'claude',
-          approvalMode: 'ask',
-          model: 'claude-opus-4-6',
-        },
-        onEvent,
-        windowAgentInterfacePort(() => null),
-        {
-          turnUserMessageId: 'user-1',
-          acceptTurnRoot: () => Promise.resolve({ accepted: true }),
-          drainEventsBeforeRemoval: () => Promise.resolve(),
-          ...lifecycle,
-        },
-      ),
-    );
-  } finally {
-    host.resetAgentSessionHostPortForTests();
-    host.configureAgentSessionHostPort(realHost);
-  }
-  sessions.markTurnActive(key, 'user-1');
-  return emit;
-}
-
-const settle = async (): Promise<void> => {
-  for (let turn = 0; turn < 50; turn += 1)
-    await new Promise<void>((resolve) => setImmediate(resolve));
-};
-
-describe('what a provider sends', () => {
-  const reply = (id: string, text: string): object => ({
-    type: 'assistant',
-    message: { id, role: 'assistant', content: [{ type: 'text', text }] },
-  });
-
-  it('is saved to the end of the reply when it arrives while the app is quitting', async () => {
-    await inProcess(async ({ sessions, ...modules }) => {
-      const { app } = await runningChat(modules);
-      const earlierWrite = Promise.withResolvers<void>();
-      let tail = Promise.resolve();
-      let sequence = 0;
-      let stopping = false;
-      const emit = await startSession(
-        sessions,
-        'chat-1',
-        (data, settled) => {
-          const mutationId = `chat-1:user-1:provider:${(sequence += 1)}`;
-          const wait = stopping ? earlierWrite.promise : undefined;
-          tail = tail
-            .then(async () => {
-              await wait;
-              await app.ingestProviderEventWithResult({
-                ...scope,
-                chatId: 'chat-1',
-                data,
-                mutationId,
-                providerType: 'claude',
-                turnUserMessageId: 'user-1',
-              });
-            })
-            .catch(() => undefined)
-            .finally(settled);
-          return tail;
-        },
-        {
-          drainEventsBeforeRemoval: () => {
-            if (stopping) earlierWrite.resolve();
-            return tail;
-          },
-        },
-        async (send) => {
-          stopping = true;
-          await new Promise<void>((resolve) => setImmediate(resolve));
-          send(reply('reply-end', 'The end.'));
-        },
-      );
-      emit(reply('reply-start', 'The start.'));
-      await sessions.destroyAllSessions({ recordInterrupted: true });
-      await app.drain();
-      earlierWrite.resolve();
-      await tail;
-    });
-
-    await inProcess(async ({ repositories }) => {
-      const repository = new repositories.ChatStateV2Repository({
-        enableFormat4: true,
-      });
-      const { messages } = await repository.page(scope, 'chat-1');
-      await repository.drainAll();
-      expect(
-        messages
-          .filter(({ role }) => role === 'assistant')
-          .map(({ blocks }) => blocks),
-      ).toEqual([
-        [expect.objectContaining({ type: 'text', text: 'The start.' })],
-        [expect.objectContaining({ type: 'text', text: 'The end.' })],
-      ]);
-    });
-  });
-
-  it('arrives complete, in order and in bounded memory when the chat falls behind', async () => {
-    const text = (piece: string): object => ({
-      type: 'stream_event',
-      event: {
-        type: 'content_block_delta',
-        index: 0,
-        delta: { type: 'text_delta', text: piece },
-      },
-    });
-    const output = (aggregated: string): object => ({
-      type: 'codex',
-      event: {
-        type: 'item.updated',
-        item: {
-          id: 'command-1',
-          type: 'command_execution',
-          aggregated_output: aggregated,
-        },
-      },
-    });
-    const large = {
-      type: 'user',
-      message: {
-        role: 'user',
-        content: [
+      JSON.stringify({
+        version: 2,
+        worktrees: [
           {
-            type: 'tool_result',
-            tool_use_id: 'tool-1',
-            content: 'review finding '.repeat(40 * 1024),
+            uuid: LEGACY_UUID,
+            displayName: 'renamed',
+            storageKey: scope.worktreeId,
+            branchName: 'renamed',
+            createdAt: new Date(0).toISOString(),
           },
         ],
-      },
-    };
-    const pieces = Array.from(
-      { length: 400 },
-      (_, index) => `${String(index).padStart(4, '0')}:${'x'.repeat(1019)}`,
+      }),
     );
-    const outputs = Array.from({ length: 60 }, (_, index) =>
-      `${String(index).padStart(2, '0')}`.repeat(16 * 1024),
-    );
-    await inProcess(async ({ sessions }) => {
-      const backlog =
-        await import('@canopy/core-runtime/node/heap-guard/chat-event-backlog');
-      const stream = async (
-        chatId: string,
-        events: object[],
-        perChatBytes?: number,
-      ): Promise<{ delivered: unknown[]; peak: number }> => {
-        backlog.chatEventBacklogTestExports.reset();
-        backlog.chatEventBacklogTestExports.setLimits(
-          perChatBytes === undefined
-            ? undefined
-            : { perChatBytes, totalBytes: 64 * 1024 * 1024 },
-        );
-        const saved = Promise.withResolvers<void>();
-        const delivered: unknown[] = [];
-        const emit = await startSession(
-          sessions,
-          chatId,
-          async (data) => {
-            delivered.push(data);
-            await saved.promise;
-          },
-          {},
-          () => Promise.resolve(),
-        );
-        for (const event of events) emit(event);
-        const peak = backlog.chatEventBacklogSnapshot().maxChatBytes;
-        saved.resolve();
-        await settle();
-        backlog.chatEventBacklogTestExports.reset();
-        return { delivered, peak };
-      };
-
-      const typed = await stream('typed', pieces.map(text), 512 * 1024);
-      const characters = typed.delivered.map((data) => {
-        const event = isRecord(data) ? data.event : undefined;
-        const delta = isRecord(event) ? event.delta : undefined;
-        return isRecord(delta) ? delta.text : undefined;
-      });
-      expect(characters.join('')).toBe(pieces.join(''));
-      expect(characters.length).toBeLessThan(pieces.length);
-
-      const limit = 1024 * 1024;
-      const command = await stream(
-        'command',
-        [...outputs.map(output), text('done')],
-        limit,
-      );
-      expect(command.delivered.slice(-2)).toEqual([
-        output(outputs.at(-1) ?? ''),
-        text('done'),
-      ]);
-      expect(command.peak).toBeLessThan(limit + 256 * 1024);
-
-      const unchanged = [text('before'), large, large, large, large];
-      expect((await stream('large', unchanged)).delivered).toEqual(unchanged);
-    });
   });
+
+  const first = await relaunch(LEGACY_UUID);
+  expect(first.status).toBe('interrupted');
+  expect(first.entries.filter((item) => item.chatId === 'chat-1')).toEqual([
+    expect.objectContaining({
+      chatId: 'chat-1',
+      resumeReason: 'app_shutdown',
+      interruptedUserMessageId: 'user-1',
+    }),
+  ]);
+
+  const second = await relaunch(LEGACY_UUID);
+  expect(second.status).toBe('interrupted');
+  expect(second.entries).toEqual(first.entries);
 });
 
-it('keeps the model chosen for a Claude chat the CLI moved to another one, and says so once, after a relaunch', async () => {
-  const agent: AgentModelDefinition = {
-    id: 'agent_model_lead',
+describe('CAN-11048 a Claude chat the CLI moved onto a fallback model, after a relaunch', () => {
+  const AGENT = 'agent_model_lead';
+  const ROUTE = `${AGENT}@opus[1m]`;
+  const LEAD: AgentModelDefinition = {
+    id: AGENT,
     name: 'Lead',
     baseModel: 'opus[1m]',
     instructions: 'Lead the team.',
@@ -879,567 +1066,838 @@ it('keeps the model chosen for a Claude chat the CLI moved to another one, and s
     createdAt: '2026-12-24T00:00:00.000Z',
     updatedAt: '2026-12-24T00:00:00.000Z',
   };
-  const route = `${agent.id}@opus[1m]`;
-  const useModels = async (): Promise<void> => {
+  const FALLBACK = {
+    type: 'system',
+    subtype: 'model_fallback',
+    trigger: 'last_resort',
+    original_model: 'claude-opus-5-6',
+    fallback_model: 'claude-opus-5-5',
+    content:
+      'Switched to Opus 5.5 because Opus 5.6 returned an error that could not be retried',
+    session_id: 'session-1',
+  };
+  const REFUSAL = {
+    type: 'system',
+    subtype: 'model_refusal_fallback',
+    trigger: 'refusal',
+    direction: 'retry',
+    scope: 'session',
+    original_model: 'claude-opus-5-6',
+    fallback_model: 'claude-opus-5-5',
+    request_id: null,
+    session_id: 'session-1',
+    uuid: 'refusal-1',
+  };
+  type Ingest = (data: Record<string, unknown>) => Promise<void>;
+  type Placement = 'turn start' | 'before result' | 'after result';
+
+  async function turn(
+    ingest: Ingest,
+    fallback?: Record<string, unknown>,
+    placement: Placement = 'turn start',
+  ): Promise<void> {
+    if (fallback && placement === 'turn start') await ingest(fallback);
+    await ingest({
+      type: 'assistant',
+      message: {
+        role: 'assistant',
+        model: 'claude-opus-5-5',
+        content: [{ type: 'text', text: 'Done' }],
+        usage: { input_tokens: 10, output_tokens: 2 },
+      },
+    });
+    if (fallback && placement === 'before result') await ingest(fallback);
+    await ingest({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: 'Done',
+      num_turns: 1,
+    });
+    if (fallback && placement === 'after result') await ingest(fallback);
+  }
+
+  async function twoFallbackTurns(ingest: Ingest): Promise<void> {
+    for (let index = 1; index <= 2; index += 1)
+      await turn(ingest, { ...FALLBACK, uuid: `fallback-${index}` });
+  }
+
+  async function refusedAfterResult(ingest: Ingest): Promise<void> {
+    await turn(ingest, REFUSAL, 'after result');
+    await turn(ingest);
+  }
+
+  const CHATS: [string, string, (ingest: Ingest) => Promise<void>][] = [
+    ['bare-agent', AGENT, twoFallbackTurns],
+    ['agent-route-late-refusal', ROUTE, refusedAfterResult],
+    ['plain-late-refusal', 'opus[1m]', refusedAfterResult],
+    ['agent-fallback', ROUTE, (ingest) => turn(ingest, FALLBACK)],
+    [
+      'agent-compacted',
+      ROUTE,
+      async (ingest) => {
+        await turn(ingest, FALLBACK, 'before result');
+        await ingest({
+          type: 'system',
+          subtype: 'compact_boundary',
+          session_id: 'session-1',
+          compact_metadata: { trigger: 'auto' },
+        });
+        await turn(ingest, { ...FALLBACK, uuid: 'fallback-after-compaction' });
+      },
+    ],
+  ];
+
+  interface Restored {
+    model: string | undefined;
+    notices: Record<string, unknown>[];
+  }
+  const restored = new Map<string, Restored>();
+  const nextSend = new Map<
+    string,
+    { sentModel?: string; runtimeModel: string; hasPersona?: boolean }
+  >();
+
+  async function useModels(): Promise<void> {
     const models = await import('@canopy/desktop-shared/types');
     models.initClaudeModels([
       { id: 'opus[1m]', label: 'Opus 5.6' },
       { id: 'claude-opus-5-5', label: 'Opus 5.5' },
     ]);
     models.initModelAliases({ 'claude-opus-5-6': 'opus[1m]' });
-    models.initAgentModels([{ ...agent, available: true }]);
-  };
-  const moved = (subtype: string, uuid: string): object => ({
-    type: 'system',
-    subtype,
-    trigger: 'last_resort',
-    direction: 'retry',
-    scope: 'session',
-    original_model: 'claude-opus-5-6',
-    fallback_model: 'claude-opus-5-5',
-    content: 'Switched to Opus 5.5',
-    session_id: 'session-1',
-    uuid,
-  });
-  const down = (uuid: string): object => moved('model_fallback', uuid);
-  const refusal = moved('model_refusal_fallback', 'refusal');
-  const reply = {
-    type: 'assistant',
-    message: {
-      role: 'assistant',
-      model: 'claude-opus-5-5',
-      content: [{ type: 'text', text: 'Done' }],
-      usage: { input_tokens: 10, output_tokens: 2 },
-    },
-  };
-  const end = {
-    type: 'result',
-    subtype: 'success',
-    is_error: false,
-    result: 'Done',
-    num_turns: 1,
-  };
-  const compacted = {
-    type: 'system',
-    subtype: 'compact_boundary',
-    session_id: 'session-1',
-    compact_metadata: { trigger: 'auto' },
-  };
-  const chats = [
-    ['agent', agent.id, down('1'), reply, end, down('2'), reply, end],
-    ['agent-refused', route, reply, end, refusal, reply, end],
-    ['plain-refused', 'opus[1m]', reply, end, refusal, reply, end],
-    ['agent-compacted', route, reply, down('1'), end, compacted, down('2')],
-  ] as const;
-  await inProcess(async ({ chatState, repositories }) => {
-    await useModels();
-    const repository = new repositories.ChatStateV2Repository({
-      enableFormat4: true,
-    });
-    const app = new chatState.ChatStateService({ repository, ...inertHost() });
-    for (const [chatId, model, ...events] of chats) {
-      await app.command({
-        schemaVersion: 1,
-        commandId: `create-${chatId}`,
-        ...scope,
-        command: {
-          type: 'chat.create_tab',
-          tabId: chatId,
-          title: chatId,
-          providerType: 'claude',
-          model,
-        },
-      });
-      for (const [index, event] of events.entries())
-        await app.ingestProviderEvent({
-          ...scope,
-          chatId,
-          mutationId: `${chatId}:${index}`,
-          data:
-            event === reply
-              ? {
-                  ...reply,
-                  message: { ...reply.message, id: `reply-${index}` },
-                }
-              : { ...event },
+    models.initAgentModels([{ ...LEAD, available: true }]);
+  }
+
+  function modelChangeNotices(
+    messages: PersistedChatTab['messages'],
+  ): Record<string, unknown>[] {
+    return messages.flatMap((message) =>
+      message.blocks.flatMap((block) => {
+        if (block.type !== 'tool_use' || block.toolName !== 'ClaudeModelChange')
+          return [];
+        const input: unknown = JSON.parse(block.input);
+        return isRecord(input) ? [input] : [];
+      }),
+    );
+  }
+
+  beforeAll(async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'can-11048-fallback-'));
+    const previous = process.env.CANOPY_DATA_DIR;
+    process.env.CANOPY_DATA_DIR = dataDir;
+    resetResolvedCanopyDataDirForTests();
+    try {
+      await inProcess(async ({ chatState, repositories }) => {
+        await useModels();
+        const repository = new repositories.ChatStateV2Repository({
+          enableFormat4: true,
         });
+        const app = new chatState.ChatStateService({
+          repository,
+          ...inertHost(),
+        });
+        let frame = 0;
+        for (const [chatId, model, script] of CHATS) {
+          const created = await app.command({
+            schemaVersion: 1,
+            commandId: `create-${chatId}`,
+            ...scope,
+            command: {
+              type: 'chat.create_tab',
+              tabId: chatId,
+              title: chatId,
+              providerType: 'claude',
+              model,
+            },
+          });
+          expect(created.outcome).toBe('applied');
+          await script(async (data) => {
+            frame += 1;
+            const message = data.message;
+            await app.ingestProviderEvent({
+              ...scope,
+              chatId,
+              mutationId: `${chatId}:frame-${frame}`,
+              data: isRecord(message)
+                ? { ...data, message: { ...message, id: `reply-${frame}` } }
+                : data,
+            });
+          });
+        }
+        await app.drain();
+        await repository.drainAll();
+      });
+
+      await inProcess(async ({ chatState, repositories }) => {
+        await useModels();
+        const repository = new repositories.ChatStateV2Repository({
+          enableFormat4: true,
+        });
+        const dispatched: (string | undefined)[] = [];
+        const app = new chatState.ChatStateService({
+          repository,
+          ...inertHost(),
+          dispatch: (request): Promise<void> => {
+            dispatched.push(request.model);
+            return Promise.resolve();
+          },
+          resolveSendModel: (): Promise<undefined> =>
+            Promise.resolve(undefined),
+        });
+        try {
+          for (const tab of (await app.getState(scope)).tabsFile.tabs)
+            restored.set(tab.id, {
+              model: tab.model,
+              notices: modelChangeNotices(
+                (await repository.page(scope, tab.id)).messages,
+              ),
+            });
+          const store = await import('../agents/agent-model-store');
+          const { resolveAgentModelRuntime } =
+            await import('../agents/agent-model-runtime');
+          const lookup = jest
+            .spyOn(store, 'getAgentModel')
+            .mockImplementation((id) =>
+              Promise.resolve(id === AGENT ? LEAD : null),
+            );
+          try {
+            for (const chatId of ['agent-fallback', 'agent-compacted']) {
+              const sent = await app.command({
+                schemaVersion: 1,
+                commandId: `send-${chatId}`,
+                ...scope,
+                command: {
+                  type: 'chat.send_message',
+                  chatId,
+                  userMessageId: `next-${chatId}`,
+                  text: 'Next step',
+                },
+              });
+              expect(sent.outcome).toBe('applied');
+              const sentModel = dispatched.at(-1);
+              const resolved = await resolveAgentModelRuntime({
+                projectId: scope.projectId,
+                model: sentModel ?? '',
+                systemPromptAppend: 'Workspace prompt.',
+              });
+              nextSend.set(chatId, {
+                sentModel,
+                runtimeModel: resolved.runtimeModel,
+                hasPersona:
+                  resolved.systemPromptAppend?.includes('Lead the team.'),
+              });
+            }
+          } finally {
+            lookup.mockRestore();
+          }
+        } finally {
+          await app.drain();
+          await repository.drainAll();
+        }
+      });
+    } finally {
+      if (previous === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previous;
+      resetResolvedCanopyDataDirForTests();
+      await rm(dataDir, { recursive: true, force: true });
     }
-    await app.drain();
-    await repository.drainAll();
   });
 
-  await inProcess(async ({ chatState, repositories }) => {
-    await useModels();
-    const repository = new repositories.ChatStateV2Repository({
-      enableFormat4: true,
-    });
-    const sent: (string | undefined)[] = [];
-    const app = new chatState.ChatStateService({
-      repository,
-      ...inertHost(),
-      dispatch: ({ model }): Promise<void> => {
-        sent.push(model);
-        return Promise.resolve();
-      },
-      resolveSendModel: (): Promise<undefined> => Promise.resolve(undefined),
-    });
-    const { tabs } = (await app.getState(scope)).tabsFile;
-    for (const [chatId, model] of chats) {
-      const { messages } = await repository.page(scope, chatId);
-      const notices = messages.flatMap(({ blocks }) =>
-        blocks.flatMap((block): unknown[] =>
-          block.type === 'tool_use' && block.toolName === 'ClaudeModelChange'
-            ? [JSON.parse(block.input)]
-            : [],
-        ),
-      );
-      expect([tabs.find(({ id }) => id === chatId)?.model, notices]).toEqual([
+  it.each([
+    ['a bare Agent', 'bare-agent', AGENT, 'model_fallback'],
+    [
+      'an Agent route refused after its result',
+      'agent-route-late-refusal',
+      ROUTE,
+      'model_refusal_fallback',
+    ],
+    [
+      'a plain chat refused after its result',
+      'plain-late-refusal',
+      'opus[1m]',
+      'model_refusal_fallback',
+    ],
+    [
+      'an Agent route told after its reply, then compacted',
+      'agent-compacted',
+      ROUTE,
+      'model_fallback',
+    ],
+  ])(
+    '%s keeps its model and shows the fallback once',
+    (_case, chatId, model, fallback) => {
+      expect(restored.get(chatId)).toEqual({
         model,
-        [
+        notices: [
           expect.objectContaining({
             previous_model: model,
             detected_model: 'claude-opus-5-5',
-            fallback: chatId.endsWith('refused')
-              ? 'model_refusal_fallback'
-              : 'model_fallback',
+            fallback,
           }),
         ],
-      ]);
-    }
-    await app.command({
-      schemaVersion: 1,
-      commandId: 'send',
-      ...scope,
-      command: {
-        type: 'chat.send_message',
-        chatId: 'agent-compacted',
-        userMessageId: 'next',
-        text: 'Next step',
-      },
-    });
-    expect(sent).toEqual([route]);
-    const store = await import('../agents/agent-model-store');
-    const { resolveAgentModelRuntime } =
-      await import('../agents/agent-model-runtime');
-    const lookup = jest.spyOn(store, 'getAgentModel').mockResolvedValue(agent);
-    const persona: unknown = expect.stringContaining(agent.instructions);
-    expect(
-      await resolveAgentModelRuntime({
-        projectId: scope.projectId,
-        model: sent[0] ?? '',
-        systemPromptAppend: 'Workspace prompt.',
-      }),
-    ).toMatchObject({
-      selectedModel: route,
-      runtimeModel: 'opus[1m]',
-      systemPromptAppend: persona,
-    });
-    lookup.mockRestore();
-    await app.drain();
-    await repository.drainAll();
-  });
+      });
+    },
+  );
+
+  it.each([
+    ['a fallback', 'agent-fallback'],
+    ['a fallback and a compaction', 'agent-compacted'],
+  ])(
+    "the next send after %s runs the Agent's route and persona",
+    (_case, chatId) => {
+      expect(nextSend.get(chatId)).toEqual({
+        sentModel: ROUTE,
+        runtimeModel: 'opus[1m]',
+        hasPersona: true,
+      });
+    },
+  );
 });
 
-describe('the right to write a chat', () => {
-  const workspace = (): string => join(root, 'chats');
-  const directoryIn = (base: string): string =>
-    join(base, 'chat-storage-v2', 'scope');
-  const directory = (): string => directoryIn(workspace());
-  afterEach(() => releaseChatScopeWriterLock(directory()));
+// CAN-6995 (chat host design §2.2 item 2): a writer asserts the chat storage
+// rows before it reads, locks or writes anything.
+describe('CAN-6995 chat writer authority', () => {
+  const daemonRows = (): StorageOwnershipRow[] => [
+    ...STORAGE_OWNERSHIP.filter(
+      (row) =>
+        !(CHAT_STORAGE_WRITER_NAMESPACES as readonly string[]).includes(row.id),
+    ),
+    ...CHAT_STORAGE_WRITER_NAMESPACES.map(
+      (id): StorageOwnershipRow => ({
+        id,
+        transitionOwner: 'daemon',
+        currentWriters: ['daemon'],
+        schemaVersion: 'none',
+        backupPolicy: 'none',
+      }),
+    ),
+  ];
 
-  it('belongs to the one process named as its owner', async () => {
-    const chatRows = new Set<string>(CHAT_STORAGE_WRITER_NAMESPACES);
-    const withoutChats = STORAGE_OWNERSHIP.filter(
-      ({ id }) => !chatRows.has(id),
-    );
-    const ownershipRows = STORAGE_OWNERSHIP.map((row): StorageOwnershipRow =>
-      chatRows.has(row.id)
-        ? {
-            id: row.id,
-            transitionOwner: 'daemon',
-            currentWriters: ['daemon'],
-            schemaVersion: 'none',
-            backupPolicy: 'none',
-          }
-        : row,
-    );
-    const store = new ChatStorageV2(workspace(), 'scope');
-    for (const [options, reason] of [
-      [{ writerPrincipal: 'electron_main', ownershipRows }, 'daemon_owned'],
-      [{ writerPrincipal: 'electron_main' }, 'daemon_owned'],
-      [
-        { writerPrincipal: 'daemon', ownershipRows: withoutChats },
+  it('refuses Electron main under a daemon row and the daemon without one, before touching the scope; admits only the row owner', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'chat-authority-'));
+    try {
+      const store = new ChatStorageV2(workspace, 'scope');
+      const locks = join(workspace, CHAT_SCOPE_WRITER_LOCKS_DIRECTORY);
+      const refusal = (error: unknown): unknown =>
+        error instanceof StorageWriteRefusedError
+          ? [error.namespaceId, error.writer, error.reason]
+          : error;
+      const open = (
+        options: Parameters<typeof ChatDeltaJournalWriter.open>[1],
+      ): Promise<unknown> =>
+        ChatDeltaJournalWriter.open(store, options).then(
+          () => 'opened',
+          refusal,
+        );
+
+      // A flipped row: Electron main is refused, typed.
+      expect(
+        await open({
+          writerPrincipal: 'electron_main',
+          ownershipRows: daemonRows(),
+        }),
+      ).toEqual(['chat_storage_v2', 'electron_main', 'daemon_owned']);
+      // No chat row (today's compiled table): the daemon is refused.
+      expect(await open({ writerPrincipal: 'daemon' })).toEqual([
+        'chat_storage_v2',
+        'daemon',
         'unknown_namespace',
-      ],
-    ] as const)
-      for (const attempt of [
-        (): Promise<ChatDeltaJournalWriter> =>
-          ChatDeltaJournalWriter.open(store, options),
-        (): Promise<void> => promoteToDeltaJournal(store, options),
-      ]) {
-        const refused = await attempt().catch((error: unknown) => error);
-        expect(refused).toBeInstanceOf(StorageWriteRefusedError);
-        expect(refused).toMatchObject({ reason });
-      }
-    expect(existsSync(workspace())).toBe(false);
-    for (const options of [
-      { writerPrincipal: 'daemon', ownershipRows },
-      { writerPrincipal: 'daemon' },
-      { writerPrincipal: 'electron_main', ownershipRows: withoutChats },
-    ] as const)
+      ]);
+      // The same for the entry points that write without a writer.
       await expect(
-        ChatDeltaJournalWriter.open(store, options),
-      ).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(await holdsChatScopeWriterLock(store.directory)).toBe(true);
-  });
+        promoteToDeltaJournal(store, { writerPrincipal: 'daemon' }),
+      ).rejects.toBeInstanceOf(StorageWriteRefusedError);
+      // Refused before the lock or any file.
+      expect(existsSync(locks)).toBe(false);
+      expect(existsSync(store.directory)).toBe(false);
 
-  it('waits for a busy lock, refuses one it cannot trust, and follows a moved folder', async () => {
-    const path = await chatScopeWriterLockPath(directory(), true);
-    const holdElsewhere = (at = path): DatabaseSync => {
-      const db = new DatabaseSync(at);
+      // Admitted principals get past authority and the lock; this scope
+      // has no manifest, so the open then fails reading it.
+      for (const admitted of [
+        { writerPrincipal: 'daemon' as const, ownershipRows: daemonRows() },
+        { writerPrincipal: 'electron_main' as const },
+      ]) {
+        const outcome = await open(admitted);
+        expect(outcome).toMatchObject({ code: 'ENOENT' });
+      }
+      expect(existsSync(join(locks, 'scope.lock'))).toBe(true);
+      expect(await holdsChatScopeWriterLock(store.directory)).toBe(true);
+    } finally {
+      await releaseChatScopeWriterLock(
+        join(workspace, 'chat-storage-v2', 'scope'),
+      );
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+  it('retries a busy writer lock after an async delay, takes it once the holder lets go, refuses WRITER_UNAVAILABLE while it never does, and never trusts a replaced lock file, and never writes the lock file in place', async () => {
+    const workspace = await mkdtemp(join(tmpdir(), 'chat-lock-'));
+    const scopeDirectory = join(workspace, 'chat-storage-v2', 'scope');
+    // A foreign connection stands in for another process's holder: SQLite
+    // contends between connections, so this process's held set is no help.
+    const path = await chatScopeWriterLockPath(scopeDirectory, true);
+    const foreign = (): DatabaseSync => {
+      const db = new DatabaseSync(path);
       try {
-        db.exec('PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT');
+        db.exec('PRAGMA locking_mode = EXCLUSIVE');
+        db.exec('BEGIN EXCLUSIVE');
+        db.exec('COMMIT');
         return db;
       } catch (error) {
         db.close();
         throw error;
       }
     };
-    const acquire = (timeoutMs: number): Promise<unknown> =>
-      acquireChatScopeWriterLock(directory(), { timeoutMs });
-    await acquire(100);
-    expect(() => holdElsewhere()).toThrow();
-    await releaseChatScopeWriterLock(directory());
-
-    await link(path, `${path}.999999.${randomUUID()}.tmp`);
-    await acquire(100);
-    expect(await readdir(dirname(path))).toEqual([basename(path)]);
-    await releaseChatScopeWriterLock(directory());
-
-    const stray = join(dirname(path), 'elsewhere');
-    await link(path, stray);
-    expect(await lockCode(acquire(100))).toBe('STORAGE_UNAVAILABLE');
-    await rm(stray);
-
-    const busy = holdElsewhere();
-    expect(await lockCode(acquire(100))).toBe('WRITER_UNAVAILABLE');
-    expect(await holdsChatScopeWriterLock(directory())).toBe(false);
-    setTimeout(() => busy.close(), 150);
-    await acquire(5_000);
-    expect(await holdsChatScopeWriterLock(directory())).toBe(true);
-
-    await rm(path);
-    const replacement = holdElsewhere();
-    expect(await holdsChatScopeWriterLock(directory())).toBe(false);
-    expect(await lockCode(acquire(100))).toBe('WRITER_UNAVAILABLE');
-    replacement.close();
-    await acquire(100);
-    await removeChatScopeWriterLock(directory());
-    expect(await readdir(dirname(path))).toEqual([]);
-    expect(await holdsChatScopeWriterLock(directory())).toBe(false);
-
-    await writeFile(path, '', { mode: 0o600 });
-    expect(await lockCode(acquire(100))).toBe('STORAGE_UNAVAILABLE');
-    await rm(path);
-
-    await mkdir(directory(), { recursive: true });
-    await acquire(100);
-    const moved = join(root, 'moved');
-    await rename(workspace(), moved);
     try {
-      const target = directoryIn(moved);
-      await acquireChatScopeWriterLock(target, { timeoutMs: 100 });
-      expect(await holdsChatScopeWriterLock(target)).toBe(true);
-      const movedLock = await chatScopeWriterLockPath(target);
-      expect(() => holdElsewhere(movedLock)).toThrow();
+      // Locking never writes the lock file: it is published complete, and
+      // later locks leave its size, mtime and directory unchanged. Only
+      // lstat and readdir here: opening a held lock file would release it.
+      await acquireChatScopeWriterLock(scopeDirectory);
+      const published = await lstat(path);
+      expect(published.size).toBeGreaterThanOrEqual(100);
+      await releaseChatScopeWriterLock(scopeDirectory);
+      await acquireChatScopeWriterLock(scopeDirectory);
+      const relocked = await lstat(path);
+      expect([relocked.size, relocked.mtimeMs, relocked.ino]).toEqual([
+        published.size,
+        published.mtimeMs,
+        published.ino,
+      ]);
+      expect(await readdir(dirname(path))).toEqual([basename(path)]);
+      await releaseChatScopeWriterLock(scopeDirectory);
+
+      // A creator that crashed after linking the published database leaves
+      // a second name for it: that name is removed and the lock taken. Any
+      // other hard link to the lock file is still refused.
+      await link(path, `${path}.999999.${randomUUID()}.tmp`);
+      await acquireChatScopeWriterLock(scopeDirectory);
+      expect(await readdir(dirname(path))).toEqual([basename(path)]);
+      await releaseChatScopeWriterLock(scopeDirectory);
+      const stray = join(dirname(path), 'elsewhere');
+      await link(path, stray);
+      const linked = await acquireChatScopeWriterLock(scopeDirectory).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(writerLockCode(linked)).toBe('STORAGE_UNAVAILABLE');
+      await rm(stray);
+      const stale = foreign();
+      // Never released: the retry delay runs out and the open refuses typed.
+      const refused = await acquireChatScopeWriterLock(scopeDirectory, {
+        timeoutMs: 100,
+      }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(writerLockCode(refused)).toBe('WRITER_UNAVAILABLE');
+      expect(await holdsChatScopeWriterLock(scopeDirectory)).toBe(false);
+      // Released while the open waits out its delay: the next retry wins.
+      setTimeout(() => stale.close(), 150);
+      await acquireChatScopeWriterLock(scopeDirectory, { timeoutMs: 5_000 });
+      expect(await holdsChatScopeWriterLock(scopeDirectory)).toBe(true);
+      // And now the holder keeps every other connection out.
+      expect(() => foreign()).toThrow();
+
+      // The file is unlinked and recreated while held, and another holder
+      // takes the new inode: this process must not trust its old connection.
+      await rm(path);
+      const replacement = foreign();
+      expect(await holdsChatScopeWriterLock(scopeDirectory)).toBe(false);
+      const replaced = await acquireChatScopeWriterLock(scopeDirectory, {
+        timeoutMs: 100,
+      }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(writerLockCode(replaced)).toBe('WRITER_UNAVAILABLE');
+      replacement.close();
+      await acquireChatScopeWriterLock(scopeDirectory);
+      expect(await holdsChatScopeWriterLock(scopeDirectory)).toBe(true);
+
+      // Deleting the scope removes its lock file and releases the lock.
+      await removeChatScopeWriterLock(scopeDirectory);
+      expect(await readdir(dirname(path))).not.toContain(basename(path));
+      expect(await holdsChatScopeWriterLock(scopeDirectory)).toBe(false);
+
+      // A lock file removed while an open waits is published again complete,
+      // never re-created empty where it is locked.
+      await acquireChatScopeWriterLock(scopeDirectory);
+      await releaseChatScopeWriterLock(scopeDirectory);
+      const waitedOn = foreign();
+      const waiting = acquireChatScopeWriterLock(scopeDirectory, {
+        timeoutMs: 5_000,
+      });
+      setTimeout(() => {
+        void rm(path).then(() => waitedOn.close());
+      }, 100);
+      await waiting;
+      expect((await lstat(path)).size).toBeGreaterThanOrEqual(100);
+      expect(await holdsChatScopeWriterLock(scopeDirectory)).toBe(true);
+
+      // A lock file that is not a complete database is never initialized in
+      // place: it is refused, typed, until someone removes it.
+      await releaseChatScopeWriterLock(scopeDirectory);
+      await rm(path);
+      await writeFile(path, '', { mode: 0o600 });
+      const empty = await acquireChatScopeWriterLock(scopeDirectory).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(writerLockCode(empty)).toBe('STORAGE_UNAVAILABLE');
     } finally {
-      await releaseChatScopeWriterLock(directoryIn(moved));
+      await releaseChatScopeWriterLock(scopeDirectory);
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps this process's lock when the root it wrote is renamed, as a migration publishes its staging", async () => {
+    const base = await mkdtemp(join(tmpdir(), 'chat-lock-rename-'));
+    const staging = join(base, 'staging');
+    const published = join(base, 'published');
+    const scopeAt = (root: string): string =>
+      join(root, 'chat-storage-v2', 'scope');
+    try {
+      await mkdir(scopeAt(staging), { recursive: true });
+      await acquireChatScopeWriterLock(scopeAt(staging));
+      await rename(staging, published);
+      // The same inode under a new path is the same lock: joined, not refused.
+      await acquireChatScopeWriterLock(scopeAt(published), { timeoutMs: 100 });
+      expect(await holdsChatScopeWriterLock(scopeAt(published))).toBe(true);
+      // And it still keeps every other connection out.
+      const other = new DatabaseSync(
+        await chatScopeWriterLockPath(scopeAt(published)),
+      );
+      try {
+        other.exec('PRAGMA busy_timeout = 0');
+        expect(() => other.exec('BEGIN EXCLUSIVE')).toThrow();
+      } finally {
+        other.close();
+      }
+    } finally {
+      await releaseChatScopeWriterLock(scopeAt(published));
+      await rm(base, { recursive: true, force: true });
     }
   });
 });
 
-describe('the queue of chats waiting to resume', () => {
-  const save = (snapshot: ResumeQueueSnapshot): Promise<void> =>
-    new ResumeQueueStorage().save(snapshot);
-  const load = (): Promise<ResumeQueueSnapshot | null> =>
-    new ResumeQueueStorage().load();
-  const onDisk = (): Promise<string> =>
-    readFile(getResumeQueueFilePath(), 'utf8');
+/**
+ * The digest leaves the lock files alone: SQLite holds a POSIX record lock,
+ * which this process loses when it closes any descriptor of the file, so
+ * reading a lock this process holds would release it.
+ */
+function outsideWriterLocks(relativePath: string): boolean {
+  return (
+    readPopulatedCache(relativePath) ||
+    relativePath.split('/').includes(CHAT_SCOPE_WRITER_LOCKS_DIRECTORY)
+  );
+}
 
-  it('is read from older versions and never lost to an outage, a bad save or a damaged file', async () => {
+/** Every chat scope directory under a data root. */
+async function scopeDirectoriesUnder(root: string): Promise<string[]> {
+  const found: string[] = [];
+  const walk = async (directory: string): Promise<void> => {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const path = join(directory, entry.name);
+      if (entry.name !== 'chat-storage-v2') {
+        await walk(path);
+        continue;
+      }
+      for (const scopeEntry of await readdir(path, { withFileTypes: true }))
+        if (scopeEntry.isDirectory()) found.push(join(path, scopeEntry.name));
+    }
+  };
+  await walk(root);
+  return found;
+}
+
+/** The writer lock error's code, wherever the repository wrapped it. */
+function writerLockCode(error: unknown): string | undefined {
+  for (let current = error, depth = 0; current && depth < 8; depth += 1) {
+    if (current instanceof ChatScopeWriterLockError) return current.code;
+    current =
+      typeof current === 'object' ? Reflect.get(current, 'cause') : undefined;
+  }
+  return undefined;
+}
+
+describe('CAN-9909 the resume queue on core-daemon', () => {
+  const queueFile = (): string => join(root, 'resume-queue.json');
+  const sampleSnapshot = (revision = 1): CoreAgentResumeQueueSnapshot => ({
+    version: 1,
+    revision,
+    paused: false,
+    entries: [
+      {
+        id: 'queue-entry-1',
+        target: {
+          kind: 'chat',
+          projectId: scope.projectId,
+          worktreeId: scope.worktreeId,
+          chatId: 'chat-daemon-resume-queue',
+        },
+        interruptionId: 'interruption-1',
+        title: 'Interrupted chat',
+        workspaceName: 'Workspace',
+        providers: ['claude'],
+        createdAt: 100,
+        status: 'waiting',
+      },
+    ],
+  });
+  const missing = (path: string): Promise<boolean> =>
+    readFile(path, 'utf8').then(
+      () => false,
+      (error: unknown) =>
+        typeof error === 'object' &&
+        error !== null &&
+        'code' in error &&
+        error.code === 'ENOENT',
+    );
+
+  it('Electron main never reads or writes resume-queue.json: with the daemon away, save and load reject and touch no file', async () => {
     const route = jest.requireMock<typeof ResumeQueueRouteModule>(
       '../canopy-runtime/daemon-resume-queue-route',
     );
-    const legacy = JSON.stringify(queued(3));
-    await writeFile(getResumeQueueFilePath(), legacy);
-    const away = jest
+    const send = jest
       .spyOn(route, 'sendResumeQueueCall')
       .mockRejectedValue(new Error('The background service is not running.'));
-    await expect(save(queued(4))).rejects.toThrow('not running');
-    await expect(load()).rejects.toThrow('not running');
-    away.mockRestore();
-    const { createDaemonResumeQueueRoute } = jest.requireActual<
-      typeof ResumeQueueRouteModule
-    >('../canopy-runtime/daemon-resume-queue-route');
-    const send = jest.fn(() => Promise.resolve({}));
-    await expect(
-      createDaemonResumeQueueRoute({
-        platform: 'win32',
-        reachable: () => false,
-        send,
-      })({ operation: 'core.agent.usageLimit.resumeQueue.load', params: {} }),
-    ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
-    expect(send).not.toHaveBeenCalled();
-    await expect(save(queued(-1))).rejects.toMatchObject({
-      payload: { kind: 'invalid_argument' },
-    });
-    const rows = STORAGE_OWNERSHIP.map((row): StorageOwnershipRow =>
-      row.id === 'resume_queue'
-        ? {
-            id: row.id,
-            transitionOwner: 'legacy',
-            currentWriters: ['electron_main'],
-            schemaVersion: 1,
-            backupPolicy: 'none',
-          }
-        : row,
-    );
-    await expect(
-      createResumeQueueStore({ dataRoot: root, platform: 'darwin', rows }).save(
-        { version: 1, revision: 4, paused: false, entries: [] },
-      ),
-    ).rejects.toBeInstanceOf(StorageWriteRefusedError);
-    expect(await onDisk()).toBe(legacy);
-    expect(await load()).toEqual(queued(3));
+    try {
+      const storage = new ResumeQueueStorage();
+      await expect(storage.save(sampleSnapshot())).rejects.toThrow(
+        'The background service is not running.',
+      );
+      expect(await missing(queueFile())).toBe(true);
 
-    await save(queued(5));
-    expect(await load()).toEqual(queued(5));
-    const damaged = '{"version":1,"revision":"bad"}';
-    await writeFile(getResumeQueueFilePath(), damaged);
-    await expect(load()).rejects.toThrow(
-      'Resume queue state is unsupported or corrupt.',
-    );
-    expect(await onDisk()).toBe(damaged);
+      const legacyBytes = JSON.stringify(sampleSnapshot(2));
+      await writeFile(queueFile(), legacyBytes);
+      await expect(storage.load()).rejects.toThrow(
+        'The background service is not running.',
+      );
+      expect(await readFile(queueFile(), 'utf8')).toBe(legacyBytes);
+      expect(send.mock.calls.map(([call]) => call.operation)).toEqual([
+        'core.agent.usageLimit.resumeQueue.save',
+        'core.agent.usageLimit.resumeQueue.load',
+      ]);
+    } finally {
+      send.mockRestore();
+    }
   });
 
-  it('shortens a long error and remembers the newest dismissals', async () => {
-    const long = 'x'.repeat(CORE_AGENT_RESUME_QUEUE_MAX_ERROR + 250);
-    await save({
-      ...queued(1),
-      error: long,
-      entries: [],
-      suppressedAutomaticResumes: Array.from(
-        { length: CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED + 5 },
-        (_, index) => ({
-          targetKey: `chat:project/worktree/chat-${index}`,
-          interruptionId: `int-${index}`,
-        }),
-      ),
+  it('the desktop route enables darwin, linux and win32 and fails closed before any send when unreachable or invalid', async () => {
+    const actual = jest.requireActual<typeof ResumeQueueRouteModule>(
+      '../canopy-runtime/daemon-resume-queue-route',
+    );
+    expect(actual.DAEMON_RESUME_QUEUE_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
     });
-    const saved = await load();
-    expect(saved?.error).toHaveLength(CORE_AGENT_RESUME_QUEUE_MAX_ERROR);
-    expect(saved?.suppressedAutomaticResumes).toHaveLength(
+    const sent: ResumeQueueRouteModule.ResumeQueueCall[] = [];
+    const offline = actual.createDaemonResumeQueueRoute({
+      platform: 'win32',
+      reachable: () => false,
+      send: (call) => {
+        sent.push(call);
+        return Promise.resolve({});
+      },
+    });
+    await expect(
+      offline({
+        operation: 'core.agent.usageLimit.resumeQueue.load',
+        params: {},
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'core.agent.usageLimit.unavailable',
+      },
+    });
+    expect(sent).toEqual([]);
+
+    const online = actual.createDaemonResumeQueueRoute({
+      platform: 'darwin',
+      reachable: () => true,
+      send: (call) => {
+        sent.push(call);
+        return Promise.resolve({ snapshot: null });
+      },
+    });
+    await expect(
+      online({
+        operation: 'core.agent.usageLimit.resumeQueue.save',
+        params: {
+          snapshot: {
+            version: 1,
+            revision: -1,
+            paused: false,
+            entries: [],
+          },
+        },
+      }),
+    ).rejects.toMatchObject({
+      payload: { kind: 'invalid_argument' },
+    });
+    expect(sent).toEqual([]);
+
+    await expect(
+      online({
+        operation: 'core.agent.usageLimit.resumeQueue.load',
+        params: {},
+      }),
+    ).resolves.toEqual({ snapshot: null });
+    expect(sent).toHaveLength(1);
+  });
+
+  it('a version 1 queue Electron main wrote reads back through the daemon, corrupt bytes stay intact, and legacy rows refuse writes', async () => {
+    const { createResumeQueueStore } =
+      await import('@canopy/core-runtime/node/chat/usage-limited-chats-store');
+    const legacy = sampleSnapshot(3);
+    await writeFile(queueFile(), JSON.stringify(legacy));
+
+    const storage = new ResumeQueueStorage();
+    expect(await storage.load()).toEqual(legacy);
+
+    const row = STORAGE_OWNERSHIP.find(
+      (candidate) => candidate.id === 'resume_queue',
+    );
+    expect(row?.transitionOwner).toBe('daemon');
+    expect(row?.currentWriters).toEqual(['daemon']);
+
+    const legacyRows: StorageOwnershipRow[] = [
+      ...STORAGE_OWNERSHIP.filter(
+        (candidate) => candidate.id !== 'resume_queue',
+      ),
+      {
+        id: 'resume_queue',
+        transitionOwner: 'legacy',
+        currentWriters: ['electron_main'],
+        schemaVersion: 1,
+        backupPolicy: 'none',
+      },
+    ];
+    const refused = createResumeQueueStore({
+      dataRoot: root,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      rows: legacyRows,
+    });
+    await expect(refused.save(sampleSnapshot(4))).rejects.toBeInstanceOf(
+      StorageWriteRefusedError,
+    );
+    expect(JSON.parse(await readFile(queueFile(), 'utf8'))).toEqual(legacy);
+
+    const updated = sampleSnapshot(5);
+    await storage.save(updated);
+    expect(await storage.load()).toEqual(updated);
+
+    const corrupt = '{"version":1,"revision":"bad"}';
+    await writeFile(queueFile(), corrupt);
+    await expect(storage.load()).rejects.toThrow(
+      'Resume queue state is unsupported or corrupt.',
+    );
+    expect(await readFile(queueFile(), 'utf8')).toBe(corrupt);
+  });
+
+  it('trims over-long errors and caps >2,000 suppressions on save, and surfaces typed invalid_argument from the route', async () => {
+    const {
+      CORE_AGENT_RESUME_QUEUE_MAX_ERROR,
+      CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED,
+    } = await import('@canopy/protocol/canopy-core');
+    const { CanopyOperationError } = await import('@canopy/core-runtime');
+    const { ResumeQueueService } =
+      await import('../services/resume-queue-service');
+    const storage = new ResumeQueueStorage();
+
+    const longError = 'x'.repeat(CORE_AGENT_RESUME_QUEUE_MAX_ERROR + 250);
+    const overSuppressed = Array.from(
+      { length: CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED + 5 },
+      (_, index) => ({
+        targetKey: `chat:project/worktree/chat-${index}`,
+        interruptionId: `int-${index}`,
+      }),
+    );
+    const base = sampleSnapshot(6);
+    await storage.save({
+      ...base,
+      error: longError,
+      suppressedAutomaticResumes: overSuppressed,
+      entries: base.entries.map((item) => ({ ...item, error: longError })),
+    });
+    const loaded = await storage.load();
+    expect(loaded?.error).toHaveLength(CORE_AGENT_RESUME_QUEUE_MAX_ERROR);
+    expect(loaded?.entries[0]?.error).toHaveLength(
+      CORE_AGENT_RESUME_QUEUE_MAX_ERROR,
+    );
+    expect(loaded?.suppressedAutomaticResumes).toHaveLength(
       CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED,
     );
-    expect(saved?.suppressedAutomaticResumes?.[0]?.interruptionId).toBe(
+    expect(loaded?.suppressedAutomaticResumes?.[0]?.interruptionId).toBe(
       'int-5',
     );
+    expect(
+      loaded?.suppressedAutomaticResumes?.[
+        CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED - 1
+      ]?.interruptionId,
+    ).toBe(`int-${CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED + 4}`);
 
+    // Invalid shapes bypass any local Zod parse and fail with the route's typed invalid_argument.
+    let invalidError: unknown;
+    try {
+      await storage.save({ ...base, revision: -1 });
+    } catch (error) {
+      invalidError = error;
+    }
+    expect(invalidError).toBeInstanceOf(CanopyOperationError);
+    expect(invalidError).toMatchObject({
+      payload: { kind: 'invalid_argument' },
+    });
+
+    // ResumeQueueService also bounds dispatch errors and suppressions where they are created.
+    await storage.save({
+      ...base,
+      revision: 7,
+      entries: [],
+      suppressedAutomaticResumes: loaded?.suppressedAutomaticResumes,
+    });
     const service = new ResumeQueueService({
-      load,
-      save,
+      load: (): Promise<ResumeQueueSnapshot | null> => storage.load(),
+      save: (next): Promise<void> => storage.save(next),
       dispatch: (): Promise<'resumed' | 'skipped'> =>
-        Promise.reject(new Error(long)),
+        Promise.reject(new Error(longError)),
       reconcile: (): Promise<{ status: 'waiting' }> =>
         Promise.resolve({ status: 'waiting' }),
       now: (): number => 200,
-      changed: (): undefined => undefined,
+      changed: (): void => undefined,
     });
     await service.enqueue([
       {
-        target: { kind: 'chat', ...scope, chatId: 'failing' },
+        target: {
+          kind: 'chat',
+          projectId: scope.projectId,
+          worktreeId: scope.worktreeId,
+          chatId: 'chat-long-error',
+        },
         accountProxyConnectionId: 'conn-1',
-        interruptionId: 'failing',
-        title: 'Failing chat',
+        interruptionId: 'int-long-error',
+        title: 'Long error chat',
         workspaceName: 'Workspace',
       },
     ]);
     await service.tick();
-    const [failed] = service.snapshot().entries;
-    expect(failed.status).toBe('failed');
-    expect(failed.error).toHaveLength(CORE_AGENT_RESUME_QUEUE_MAX_ERROR);
+    const failedEntry = service
+      .snapshot()
+      .entries.find((item) => item.interruptionId === 'int-long-error');
+    expect(failedEntry?.status).toBe('failed');
+    expect(failedEntry?.error).toHaveLength(CORE_AGENT_RESUME_QUEUE_MAX_ERROR);
+
     await service.control('stop');
-    const { suppressedAutomaticResumes } = await service.control('dismiss');
-    expect(suppressedAutomaticResumes).toHaveLength(
+    const dismissed = await service.control('dismiss');
+    expect(dismissed.suppressedAutomaticResumes).toHaveLength(
       CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED,
     );
-    expect(suppressedAutomaticResumes?.at(-1)?.interruptionId).toBe('failing');
+    expect(
+      dismissed.suppressedAutomaticResumes?.[
+        CORE_AGENT_RESUME_QUEUE_MAX_SUPPRESSED - 1
+      ]?.interruptionId,
+    ).toBe('int-long-error');
   });
-});
-
-const posixDescribe = process.platform === 'win32' ? describe.skip : describe;
-
-posixDescribe('an answer that was cut off', () => {
-  const STARTED_BY = {
-    person: ['person', 'full-access'],
-    agent: ['agent', 'ask'],
-    schedule: ['schedule', 'ask'],
-    'wake-up': ['agent', 'ask'],
-  } as const satisfies Record<string, readonly [Sender, string]>;
-  const CHATS = Object.keys(STARTED_BY) as (keyof typeof STARTED_BY)[];
-  const STOPPED = 'stopped';
-
-  const says = async (
-    app: App,
-    chatId: string,
-    text: string,
-  ): Promise<number> =>
-    (await app.messages(chatId)).filter(({ blocks }) =>
-      blocks.some((block) => block.type === 'text' && block.text === text),
-    ).length;
-  const untilStatus = (
-    service: Service,
-    status: string,
-    chatIds: readonly string[],
-  ): Promise<unknown> =>
-    until(`${chatIds.join(', ')} to be ${status}`, async () => {
-      const now = await service.statuses();
-      return chatIds.every((chatId) => now[chatId] === status);
-    });
-
-  const answerEveryone = async (app: App, service: Service): Promise<void> => {
-    const chats = [
-      ...Object.entries(STARTED_BY),
-      [STOPPED, ['person', 'ask']] as const,
-    ];
-    await Promise.all(
-      chats.map(([chatId]) => app.createChat(chatId, 'full-access')),
-    );
-    await Promise.all(
-      chats.map(([chatId, [sender, mode]]) => app.send(sender, chatId, mode)),
-    );
-    await untilStatus(service, 'completed', ['wake-up']);
-    service.wake('wake-up');
-    for (const chatId of [...CHATS, STOPPED])
-      await until(`the start of the answer in ${chatId}`, () =>
-        says(app, chatId, `Working on ${chatId}`),
-      );
-    await app.stop(STOPPED);
-    await untilStatus(service, 'cancelled', [STOPPED]);
-  };
-
-  const resumeOnce = async (
-    app: App,
-    service: Service,
-    cutOff: typeof CHATS,
-  ): Promise<void> => {
-    let offers = await app.offers();
-    await until('every offer', async () => {
-      offers = await app.offers();
-      return offers.length >= cutOff.length;
-    }).catch(() => undefined);
-    const before = service.prompts.length;
-    service.finishAnswers();
-    const presses = await Promise.all(
-      cutOff.map(async (chatId) => {
-        const first = await app.resume(chatId);
-        const second = await app.resume(chatId);
-        return [chatId, first.resumedCount, second.resumedCount];
-      }),
-    );
-    await untilStatus(
-      service,
-      'completed',
-      cutOff.filter((_chatId, index) => presses[index]?.[1] === 1),
-    );
-    expect({
-      offers: [...offers].sort(),
-      presses,
-      turns: service.prompts.slice(before).sort(),
-      asked: [...service.cards].sort(),
-      offersLeft: await app.offers(),
-    }).toEqual({
-      offers: [...cutOff].sort(),
-      presses: cutOff.map((chatId) => [chatId, 1, 0]),
-      turns: [...cutOff].sort(),
-      asked: cutOff.filter((chatId) => STARTED_BY[chatId][1] === 'ask').sort(),
-      offersLeft: [],
-    });
-    for (const chatId of cutOff)
-      expect(await says(app, chatId, `Finished ${chatId}`)).toBe(1);
-  };
-
-  const VOUCHED_BY_THE_APP = CHATS.filter((chatId) => chatId !== 'wake-up');
-
-  const whenServiceRestarts =
-    (restart: (service: Service) => Promise<void>) =>
-    (service: Service): Promise<void> =>
-      runApp(service, async (app) => {
-        await answerEveryone(app, service);
-        await restart(service);
-        await app.reconnect();
-        await resumeOnce(app, service, CHATS);
-      });
-
-  let opened: Service | undefined;
-  beforeAll(serviceBundle, 60_000);
-  afterEach(async () => {
-    await opened?.close();
-    opened = undefined;
-  });
-
-  it.each<[string, (service: Service) => Promise<void>]>([
-    [
-      'after Canopy was quit',
-      async (service): Promise<void> => {
-        await runApp(service, async (app) => {
-          await answerEveryone(app, service);
-          await app.quit();
-          await untilStatus(service, 'interrupted', VOUCHED_BY_THE_APP);
-        });
-        await service.stop('app-quit');
-        await service.start();
-        await runApp(service, (app) => resumeOnce(app, service, CHATS));
-      },
-    ],
-    [
-      'after Canopy crashed, while a wake-up goes on without it',
-      async (service): Promise<void> => {
-        await runApp(service, async (app) => {
-          await answerEveryone(app, service);
-          await app.vanish();
-          await untilStatus(service, 'interrupted', VOUCHED_BY_THE_APP);
-        });
-        await runApp(service, async (app) => {
-          await resumeOnce(app, service, VOUCHED_BY_THE_APP);
-          await untilStatus(service, 'streaming', ['wake-up']);
-        });
-      },
-    ],
-    [
-      'after the background service crashed',
-      whenServiceRestarts(async (service) => {
-        await service.crash();
-        await service.start();
-      }),
-    ],
-    [
-      'after the background service was updated',
-      whenServiceRestarts(async (service) => {
-        await service.stop('update');
-        await service.start('next');
-      }),
-    ],
-  ])(
-    'is offered and resumed once, whoever started it, unless it was stopped, %s',
-    async (_when, cutOff) => {
-      const service = await openService();
-      opened = service;
-      process.env.CANOPY_DATA_DIR = service.dataRoot;
-      resetResolvedCanopyDataDirForTests();
-      await service.start();
-      await cutOff(service);
-    },
-    180_000,
-  );
 });

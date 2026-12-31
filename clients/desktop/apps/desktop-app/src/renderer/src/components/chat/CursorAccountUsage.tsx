@@ -5,6 +5,7 @@ import { useObservabilityStore } from '@/stores/observabilityStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useUsageRefreshOnOpen } from './usageRefreshOnOpen';
 
+/** Mounted only while the composer popup is open; reuses the live account store. */
 export function CursorAccountUsage(): JSX.Element | null {
   const provider = useObservabilityStore(
     useShallow((state) =>
@@ -50,6 +51,8 @@ export function CursorAccountUsage(): JSX.Element | null {
           ? (provider.accountLabel ?? provider.accountEmail)
           : undefined
       }
+      // Cursor reports the bare tier (`Pro`); name the product with it, as
+      // the Claude and ChatGPT plan labels do.
       plan={
         authenticated && provider.subscriptionLabel
           ? /^cursor\b/i.test(provider.subscriptionLabel)

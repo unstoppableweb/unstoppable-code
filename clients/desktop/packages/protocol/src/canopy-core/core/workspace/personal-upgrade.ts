@@ -10,6 +10,11 @@ import {
 
 const workspaceId = z.string().min(1).max(512);
 
+/**
+ * A personal code project eligible for preview before upgrading a Personal
+ * account to a Team (CAN-9912). Carries only portable project metadata — no
+ * host paths, checkout URLs, or credentials cross the wire.
+ */
 export const CoreWorkspacePersonalUpgradeProjectSchema = z.strictObject({
   workspaceId,
   name: z.string(),
@@ -37,6 +42,11 @@ export const CoreWorkspacePersonalUpgradeErrorSchema =
     retry: CanopyQueryRetryDirectiveSchema,
   });
 
+/**
+ * Served by core-daemon only (CAN-9912): lists personal single-repo and
+ * multi-repo workspaces eligible for Team upgrade preview from the daemon's
+ * W5 workspace index, manifests, worktree lists, and archived container roots.
+ */
 export const CORE_WORKSPACE_PERSONAL_UPGRADE_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.workspace.personalUpgrade.list': defineCanopyQuery({

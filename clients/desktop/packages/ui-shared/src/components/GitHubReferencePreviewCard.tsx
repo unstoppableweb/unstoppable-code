@@ -28,6 +28,7 @@ export type GitHubReferencePreviewCardView =
       readonly status: 'ready';
       readonly preview: GitHubPreview;
       readonly checkedAt: number;
+      /** A stale value is showing while it refreshes, or after a failed refresh. */
       readonly stale: boolean;
     }
   | {
@@ -62,8 +63,14 @@ function repositoryFacts(preview: GitHubRepositoryPreview): string[] {
   return facts;
 }
 
+/**
+ * How a ready item card is laid out. `classic` is the label and title, body
+ * excerpt, and facts line; `status` leads with the state pill, then the
+ * title, then the author and the change size.
+ */
 export type GitHubReferencePreviewCardLayout = 'classic' | 'status';
 
+/** The item as the sidebar's PR glyph reads it. */
 function pullStatus(preview: GitHubItemPreview): WorktreeRowPrStatus {
   const open = preview.state === 'open';
   const pull = preview.pull;
@@ -76,6 +83,7 @@ function pullStatus(preview: GitHubItemPreview): WorktreeRowPrStatus {
   };
 }
 
+/** The glyph, ink and label an item's status row leads with. */
 export function gitHubItemStatus(preview: GitHubItemPreview): {
   kind: string;
   label: string;
@@ -101,6 +109,7 @@ export function gitHubItemStatus(preview: GitHubItemPreview): {
   return { kind, ...PR_STATUS_LINES[kind] };
 }
 
+/** The running-checks spinner in the glyph's place. */
 function ChecksRunningGlyph(): JSX.Element {
   return <CometSpinner sizePx={12} />;
 }
@@ -111,6 +120,7 @@ function StatusLayoutItemCard({
   checkedAt,
 }: {
   preview: GitHubItemPreview;
+  /** A cached value is showing: name when it was checked, not updated. */
   stale: boolean;
   checkedAt: number;
 }): JSX.Element {
@@ -163,6 +173,8 @@ function StatusLayoutItemCard({
       }
       title={preview.title}
       note={
+        // A cached card that couldn't refresh says so on its own line, so
+        // the header keeps the status whole.
         stale ? (
           <span
             className="-mt-1 text-2xs fg-tertiary"
@@ -181,6 +193,11 @@ function StatusLayoutItemCard({
 
 const FILE_COUNT_FORMAT = new Intl.NumberFormat('en-US');
 
+/**
+ * The status card while its item loads: the real card with a pull request's
+ * sample data, which skullet measures into a skeleton, so the card keeps its
+ * size when the data arrives.
+ */
 function StatusLayoutItemSkeleton({
   itemNumber,
 }: {
@@ -201,6 +218,7 @@ function StatusLayoutItemSkeleton({
   );
 }
 
+/** A pull request of typical length, for the loading card's shape. */
 const SAMPLE_REPOSITORY: GitHubRepositoryPreview = {
   kind: 'repository',
   owner: 'owner',
@@ -240,15 +258,21 @@ function sampleItem(itemNumber: number): GitHubItemPreview {
   };
 }
 
+/** Informational hover card for one GitHub repository, issue, or pull request reference. */
 export function GitHubReferencePreviewCard({
   label,
   view,
   layout = 'classic',
   itemNumber,
 }: {
+  /** Display identity: `#1234`, `owner/repo#1234`, or `owner/repo`. */
   label: string;
   view: GitHubReferencePreviewCardView;
   layout?: GitHubReferencePreviewCardLayout;
+  /**
+   * The issue or pull request number, when the reference names one. While it
+   * loads, the status layout shows the card's shape around it.
+   */
   itemNumber?: number;
 }): JSX.Element {
   if (
@@ -259,6 +283,9 @@ export function GitHubReferencePreviewCard({
     return <StatusLayoutItemSkeleton itemNumber={itemNumber} />;
   }
   if (view.status === 'loading' && layout !== 'status') {
+    // The classic card with sample data of the reference's kind (a number
+    // names an issue or pull request, none a repository), measured into a
+    // skeleton, so the card keeps its size when the preview arrives.
     return (
       <Skeleton
         loading
@@ -315,6 +342,8 @@ export function GitHubReferencePreviewCard({
       data-testid="github-reference-preview-card"
     >
       {preview.kind === 'item' ? (
+        // Inline flow, not flex: a long `owner/repo#1234` label wraps with the
+        // title instead of squeezing it.
         <div className="min-w-0 break-words">
           <span
             className={`${REPLAY_BLOCK_CLASS} pr-1.5 font-mono text-2xs fg-secondary`}

@@ -86,6 +86,8 @@ function isJsonSafeValueInternal(value: unknown): value is PipelineJsonValue {
       return false;
     }
 
+    // Active-path detection must win over completed-node reuse so aliases can
+    // never hide a cycle. Completed nodes are otherwise safe to skip globally.
     if (active.has(frame.value)) {
       return false;
     }
@@ -102,6 +104,8 @@ function isJsonSafeValueInternal(value: unknown): value is PipelineJsonValue {
       return false;
     }
 
+    // Snapshot each unique container once. Besides bounding alias traversal,
+    // this prevents enumerable accessors from being re-read per incoming edge.
     const children = snapshotJsonChildren(frame.value);
     if (!children) {
       return false;

@@ -18,13 +18,21 @@ import type { WorkspaceConfigNormalizer } from './workspace-config-normalizer';
 
 type Repo = Result['repos'][number];
 
+/** The daemon's ports for `core.workspace.coworkFileIndex.get` (CAN-9912). */
 export interface CoworkFileIndexPorts {
+  /** The folder desktop main's `getCoworkWorkspaceRootDir` names. */
   readonly folder: (workspaceId: string) => Promise<string>;
   readonly inputs: (
     signal: AbortSignal,
   ) => Promise<Pick<FilesystemSearchInputs, 'matcher'>>;
 }
 
+/**
+ * The Cowork folder as desktop main's workspace registry names it: an
+ * indexed project's recorded `externalPath`, else its managed `home` folder
+ * (also for a project that is missing, unindexed or not Cowork, whose walk
+ * then finds nothing, as main's did).
+ */
 export function createCoworkFolderReader(options: {
   readonly dataRoot: string;
   readonly normalizer: Pick<
@@ -54,8 +62,15 @@ export function createCoworkFolderReader(options: {
   };
 }
 
+/**
+ * Home's Cowork file index on core-daemon (CAN-9912, Ruling 08:25): the
+ * folder walked as desktop main walked it, one uncapped root with no Git
+ * ignore listing and no read boundary, paged below one frame. A folder that
+ * does not exist answers no files. The caller also needs the Files read.
+ */
 export function createCoworkFileIndexHandler(
   ports: CoworkFileIndexPorts,
+  /** Tests only: a smaller page. */
   limits: { pageFiles?: number; pageBytes?: number } = {},
 ): (
   params: { workspaceId: string; cursor?: string },

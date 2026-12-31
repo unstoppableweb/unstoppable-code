@@ -13,6 +13,7 @@ export interface CursorRuntimeInstallState {
   version: string;
 }
 
+/** Cheap file presence check: no hashing, no process, no preferences. */
 export async function cursorRuntimeInstalled(
   options: {
     root?: string;

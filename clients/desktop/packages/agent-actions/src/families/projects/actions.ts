@@ -11,16 +11,19 @@ import {
   projectsSteerQueuedMessageActionSchema,
 } from './messages';
 
+/** The discovery subset of {@link PROJECT_ACTION_TYPES}. */
 export const PROJECT_DISCOVERY_TYPES = [
   'projects.list',
   'projects.list_tasks',
   'projects.list_task_chats',
 ] as const;
+/** The read subset of {@link PROJECT_ACTION_TYPES}. */
 export const PROJECT_READ_TYPES = [
   'projects.get_last_user_message',
   'projects.get_last_agent_response',
   'projects.read_history',
 ] as const;
+/** The write subset of {@link PROJECT_ACTION_TYPES}. */
 export const PROJECT_WRITE_TYPES = [
   'projects.send_message',
   'projects.steer_queued_message',
@@ -54,8 +57,11 @@ export const PROJECT_READ_PAGE_SIZE_DEFAULT = 20;
 export const PROJECT_READ_PAGE_SIZE_MAX = 100;
 export const PROJECT_READ_MESSAGE_MAX_CHARS = 8000;
 
+/** A chat's provider; the host's own provider union must equal it. */
 export type ProjectChatProviderType = Exclude<ModelCatalogProvider, 'unknown'>;
 
+// Compiler-enforced exhaustive projections of the protocol unions. Providers
+// and execution harnesses are independent registries.
 const PROJECT_CHAT_PROVIDER_TYPES: Record<ProjectChatProviderType, true> = {
   claude: true,
   codex: true,
@@ -108,6 +114,7 @@ const pageAndSearchFields = {
     .min(1)
     .max(PROJECT_DISCOVERY_PAGE_SIZE_MAX)
     .default(PROJECT_DISCOVERY_PAGE_SIZE_DEFAULT),
+  // Cursors are opaque: reject blank strings without rewriting their bytes.
   cursor: z
     .string()
     .min(1)
@@ -200,6 +207,8 @@ export const projectsListTaskChatsActionSchema = z.strictObject({
   order: orderSchema.default('desc'),
 });
 
+// Public opaque IDs share discovery validation, not the narrower core scope
+// domain. Canonical resource resolution decides scope validity without aliases.
 const addressFields = {
   projectId: idSchema,
   taskId: idSchema,
@@ -275,6 +284,7 @@ export type ProjectReadAction = z.output<typeof projectReadActionSchema>;
 export type ProjectWriteAction = z.output<typeof projectWriteActionSchema>;
 export type ProjectAction = z.output<typeof projectActionSchema>;
 
+/** The first issue of a failed parse, as `path: message`. */
 export function firstIssueMessage(error: z.ZodError, fallback: string): string {
   const issue = error.issues[0];
   const path = issue?.path.map(String).join('.') || 'action';

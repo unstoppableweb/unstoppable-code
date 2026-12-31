@@ -5,8 +5,8 @@ import {
   handleCloudRequest,
 } from '../mock-server/routes/cloud.mjs';
 import {
+  CLOUD_RUN_OPERATIONS,
   cloudRunManifestOperations,
-  loadCloudRunOperations,
 } from './cloudPipelinesManifest.js';
 import {
   HOST_OPERATIONS,
@@ -15,6 +15,10 @@ import {
 
 const CONNECTIONS = '/api/cloud/core/connections';
 const START = 'core.pipeline.execution.start';
+/**
+ * The JSON-RPC code for each error kind, as `CANOPY_JSON_RPC_ERROR_CODES`
+ * has it (not imported, so the Electron lane loads one protocol copy).
+ */
 const JSON_RPC_ERROR_CODES = {
   invalid_argument: -32602,
   unauthenticated: -32001,
@@ -34,11 +38,25 @@ const PREFLIGHT = 'core.pipeline.cloudModels.preflight';
 const MANIFEST = 'core.runtime.manifest.get';
 const HASH = 'a'.repeat(64);
 
+/**
+ * Per-test Cloud for cloud workflow runs (CAN-6187): a fake web core over the
+ * real POST + SSE binding, one curated workflow, and the suite's Cloud
+ * routes for everything else. There is no cloud runner yet, so a start is
+ * only recorded.
+ *
+ * The web core answers `core.runtime.initialize` for the signed-in mock
+ * account, reports every cloud run operation available once
+ * `state.cloudRuns` is on, lists one model step for the preflight until
+ * choices are saved, and records every start the desktop sends.
+ *
+ * Cloud runs themselves (CAN-6326) come from `cloudRuns`: seeded runs whose
+ * reads, events and controls go over the connection's SSE pushes, as on the
+ * web core (see `scripts/lib/fake-cloud-runs-web-core.mjs`).
+ */
 export async function startCloudPipelinesWebCore({
   workflowName,
   rawPipeline,
 }) {
-  const cloudRunOperations = await loadCloudRunOperations();
   const key = 'cloud-run-on';
   const hash = createHash('sha256').update(rawPipeline).digest('hex');
   const summary = {
@@ -63,6 +81,17 @@ export async function startCloudPipelinesWebCore({
     createdAt: '2026-11-01T00:00:00.000Z',
     updatedAt: '2026-11-01T00:00:00.000Z',
   };
+  /**
+   * `starts` are the recorded runs; `refusedStarts` the starts refused
+   * because a model step had no confirmed cloud model (recording nothing).
+   * `preparing` is how many more starts at a pushed branch answer that its
+   * cloud worktree is being set up (CAN-6869), recording nothing;
+   * `preparingStarts` are those starts. `heldStarts` are starts held by
+   * `holdNextStart` whose answer was lost (CAN-6869). `signedOut` is how
+   * many more starts answer that the caller isn't signed in, recording
+   * nothing.
+   * @type {{ cloudRuns: boolean, starts: object[], refusedStarts: object[], preflights: object[], preparing: number, preparingStarts: object[], heldStarts: object[], signedOut: number }}
+   */
   const state = {
     cloudRuns: false,
     starts: [],
@@ -73,10 +102,13 @@ export async function startCloudPipelinesWebCore({
     heldStarts: [],
     signedOut: 0,
   };
+  /** The next start's gate: it waits, then its answer is lost. */
   let held = null;
+  // A cloud run's cost too (CAN-6881), for runs seeded with one.
   const cloudRuns = createFakeCloudRuns({
-    operations: [...cloudRunOperations, 'core.cost.cloudRun.get'],
+    operations: [...CLOUD_RUN_OPERATIONS, 'core.cost.cloudRun.get'],
   });
+  /** connectionId -> { sse: ServerResponse | null, pending: object[], push } */
   const connections = new Map();
   const openConnection = () => {
     const connection = {
@@ -161,9 +193,10 @@ export async function startCloudPipelinesWebCore({
               ...HOST_OPERATIONS,
               ...(state.cloudRuns
                 ? [
-                    ...cloudRunOperations.filter(
+                    ...CLOUD_RUN_OPERATIONS.filter(
                       (name) => !name.endsWith('.events'),
                     ),
+                    // A cloud run's cost (CAN-6881).
                     'core.cost.cloudRun.get',
                   ]
                 : []),
@@ -191,15 +224,13 @@ export async function startCloudPipelinesWebCore({
             protocolVersions: [1],
             state: 'ready',
           },
-          operations: cloudRunManifestOperations(
-            state.cloudRuns,
-            cloudRunOperations,
-          ),
+          operations: cloudRunManifestOperations(state.cloudRuns),
           generatedAt: new Date().toISOString(),
         };
       case PREFLIGHT:
         state.preflights.push(params);
         return preflight(params);
+      // What the relay host calls for its session (CAN-6326).
       case 'core.client.lease.acquire':
         return {
           leaseId: randomUUID(),
@@ -227,6 +258,8 @@ export async function startCloudPipelinesWebCore({
       case 'core.events.unsubscribe':
         return { unsubscribed: cloudRuns.unsubscribe(params.subscriptionId) };
       case START: {
+        // A pushed branch's cloud worktree still being set up: nothing is
+        // recorded, and the caller sends the same start again (CAN-6869).
         if (params.checkout !== undefined && state.preparing > 0) {
           state.preparing -= 1;
           state.preparingStarts.push(params);
@@ -239,6 +272,7 @@ export async function startCloudPipelinesWebCore({
             },
           };
         }
+        // Signed out since the start was first sent: nothing is recorded.
         if (state.signedOut > 0) {
           state.signedOut -= 1;
           return {
@@ -249,6 +283,8 @@ export async function startCloudPipelinesWebCore({
             },
           };
         }
+        // As the run service does: a model step with no confirmed cloud
+        // model refuses the start and records nothing.
         if (params.modelChoices === undefined) {
           state.refusedStarts.push(params);
           return {
@@ -315,6 +351,7 @@ export async function startCloudPipelinesWebCore({
     },
   });
 
+  /** The web core's POST + SSE binding: connections, calls and pushes. */
   const handleWebCore = async (request, response, url) => {
     if (!authorized(request)) {
       send(response, 401, { error: 'unauthorized' });
@@ -340,6 +377,7 @@ export async function startCloudPipelinesWebCore({
       send(response, 200, {});
       return;
     }
+    // The connection's pushes: stream items, held until the stream opens.
     if (request.method === 'GET' && leg === 'events') {
       response.writeHead(200, {
         'content-type': 'text/event-stream',
@@ -364,6 +402,8 @@ export async function startCloudPipelinesWebCore({
       response.writeHead(202).end();
       return;
     }
+    // A held start waits for its release, then answers as a lost response
+    // would reach the caller: unavailable, the outcome unknown.
     const lost = message.method === START && held !== null;
     if (lost) {
       const gate = held;
@@ -375,6 +415,7 @@ export async function startCloudPipelinesWebCore({
     const result = lost
       ? {
           error: {
+            // No code: the start declares none for a lost answer.
             kind: 'unavailable',
             message: 'The cloud stopped answering.',
             retry: { kind: 'never' },
@@ -391,6 +432,8 @@ export async function startCloudPipelinesWebCore({
               jsonrpc: '2.0',
               id: message.id,
               error: {
+                // The JSON-RPC code for the payload's kind, as the wire
+                // requires.
                 code: JSON_RPC_ERROR_CODES[result.error.kind] ?? -32603,
                 message: result.error.message,
                 data: result.error,
@@ -400,6 +443,7 @@ export async function startCloudPipelinesWebCore({
     );
   };
 
+  /** The curated catalog, with this test's one workflow. */
   const handleCurated = (request, response, url) => {
     if (!authorized(request)) {
       send(response, 401, { error: 'Invalid API key' });
@@ -438,6 +482,10 @@ export async function startCloudPipelinesWebCore({
     curatedId: `curated:${key}`,
     state,
     cloudRuns,
+    /**
+     * Holds the next start until `release()`, then loses its answer; it
+     * records nothing. `arrived` settles once that start is in.
+     */
     holdNextStart() {
       let arrived = () => {};
       let release = () => {};

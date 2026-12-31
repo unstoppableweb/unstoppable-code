@@ -2,14 +2,28 @@ import { useEffect, useState, type JSX, type MouseEvent } from 'react';
 import { SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } from '@/stores/sidebarStore';
 
 export interface SidebarResizeHandleProps {
+  /** Latest raw candidate width (px), at most once per drag frame plus release. */
   onResize: (widthPx: number) => void;
+  /** Current sidebar width (px), reflected via `aria-valuenow`. */
   width: number;
   minWidth?: number;
   maxWidth?: number;
+  /** Stable selector for hosts that render more than one sidebar surface. */
   testId?: string;
+  /**
+   * Called with `true` when a drag starts and `false` when it ends. Lets
+   * `AppSidebar` disable the width transition while dragging so the sidebar
+   * edge tracks the pointer instead of rubber-banding behind it.
+   */
   onDragStateChange?: (dragging: boolean) => void;
 }
 
+/**
+ * Right-edge drag handle for the sidebar. The sidebar is left-anchored, so
+ * `event.clientX` approximates the candidate width directly. The raw value
+ * is passed straight to `onResize` — `useSidebarStore`'s `setWidth` action is
+ * the single clamp, so there is no local clamping here.
+ */
 export function SidebarResizeHandle({
   onResize,
   width,

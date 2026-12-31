@@ -5,6 +5,17 @@ import {
 } from '@canopy/ui-app/file-kind';
 import { initialFileTabViewMode } from './initial-view-mode';
 
+/**
+ * Renderer-session memory of the last Source/Formatted/Table choice per file,
+ * so reopening a closed file tab from any entry point restores that choice.
+ *
+ * Lifetime: module scope. Closing a tab keeps the entry; a renderer restart
+ * drops every entry. Open tabs keep their own persisted mode, so this only
+ * decides how a *new* tab starts. `diff` is never remembered: it needs a
+ * comparison context and is not a reading preference.
+ */
+
+/** The canonical identity of a file within one worktree. */
 export interface FileViewModeIdentity {
   readonly projectId: string | undefined;
   readonly worktreeId: string | undefined;
@@ -16,10 +27,17 @@ type RememberedFileViewMode = Exclude<FileTabViewMode, 'diff'>;
 interface RememberedEntry {
   readonly mode: RememberedFileViewMode;
   readonly sequence: number;
+  /** The tab whose user choice set this entry; absent for close snapshots. */
   readonly chosenInTabId?: string;
+  /** A snapshot can precede acknowledgement of an earlier choice. */
   readonly snapshotInTabId?: string;
 }
 
+/**
+ * When the observation happened and which tab it came from. Capture
+ * `sequence` when the choice is observed (a click, or the start of a close) so
+ * a slow close cannot overwrite a choice the user made after it.
+ */
 export interface FileViewModeObservation {
   readonly sequence: number;
   readonly tabId: string;
@@ -30,10 +48,12 @@ let lastSequence = 0;
 
 function memoryKey(identity: FileViewModeIdentity): string | null {
   const { projectId, worktreeId, absolutePath } = identity;
+  // A missing part must never collapse distinct files onto one shared key.
   if (!projectId || !worktreeId || !absolutePath) return null;
   return JSON.stringify([projectId, worktreeId, absolutePath]);
 }
 
+/** A monotonically increasing observation stamp. */
 export function nextFileViewModeSequence(): number {
   lastSequence += 1;
   return lastSequence;
@@ -45,6 +65,7 @@ function remember(
   observation: FileViewModeObservation,
   origin: 'choice' | 'snapshot',
 ): void {
+  // Absent modes and `diff` never erase an earlier choice.
   if (mode === undefined || mode === 'diff') return;
   const key = memoryKey(identity);
   if (key === null) return;
@@ -56,6 +77,8 @@ function remember(
   ) {
     return;
   }
+  // A choice applied in this tab is authoritative over its reading snapshot,
+  // which may predate the choice's committed delta.
   if (origin === 'snapshot' && existing?.chosenInTabId === observation.tabId) {
     return;
   }
@@ -68,6 +91,7 @@ function remember(
   });
 }
 
+/** Remember a view mode the user successfully applied in an open tab. */
 export function rememberFileViewModeChoice(
   identity: FileViewModeIdentity,
   mode: FileTabViewMode,
@@ -76,6 +100,10 @@ export function rememberFileViewModeChoice(
   remember(identity, mode, observation, 'choice');
 }
 
+/**
+ * Remember the mode a file tab held when its close succeeded, covering tabs
+ * initialized or restored without a toggle.
+ */
 export function rememberClosedFileViewMode(
   identity: FileViewModeIdentity,
   mode: FileTabViewMode | undefined,
@@ -84,6 +112,10 @@ export function rememberClosedFileViewMode(
   remember(identity, mode, observation, 'snapshot');
 }
 
+/**
+ * Preserve an initialized/restored reading mode when Diff is accepted. A
+ * committed choice from this tab wins over this potentially older snapshot.
+ */
 export function rememberFileViewModeBeforeDiff(
   identity: FileViewModeIdentity,
   mode: FileTabViewMode | undefined,
@@ -109,6 +141,7 @@ function isModeValidForFile(
   return initialFileTabViewMode(absolutePath) === mode;
 }
 
+/** The remembered mode for the file, or `undefined` if none fits its kind. */
 export function readRememberedFileViewMode(
   identity: FileViewModeIdentity,
 ): RememberedFileViewMode | undefined {
@@ -121,6 +154,11 @@ export function readRememberedFileViewMode(
     : undefined;
 }
 
+/**
+ * The mode a new or newly assigned file tab starts in: an explicit caller mode,
+ * then the remembered compatible choice, then the file kind's default.
+ * `undefined` keeps the host's raw fallback.
+ */
 export function resolveNewFileTabViewMode(
   identity: FileViewModeIdentity,
   explicitMode?: FileTabViewMode,

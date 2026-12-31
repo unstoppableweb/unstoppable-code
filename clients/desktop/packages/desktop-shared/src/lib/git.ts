@@ -19,13 +19,6 @@ import {
   rejectGitDiffFailure,
 } from './git-diff-failure';
 import { getGitExecutableCommand } from './git-executable';
-import {
-  branchTrackingArgs,
-  detachedBranchTracking,
-  observeGitBranchTracking,
-  parseBranchTracking,
-  type GitBranchTracking,
-} from './git-branch-tracking';
 
 const execFileAsync = promisify(execFile);
 const MAX_BUFFER_BYTES = 1024 * 1024 * 8;
@@ -33,6 +26,7 @@ const MAX_UNTRACKED_FILES = 200;
 const MAX_UNTRACKED_FILE_BYTES = 512_000;
 const MAX_UNCOMMITTED_DIFF_CHARS = 50_000;
 const REMOTE_DEFAULT_BRANCH_TIMEOUT_MS = 30_000;
+// 60s TTL avoids repeated probes while bounding stale default-branch results.
 const REMOTE_DEFAULT_BRANCH_CACHE_TTL_MS = 60_000;
 
 interface RemoteDefaultBranchCacheEntry {
@@ -182,6 +176,8 @@ export async function getRemoteHeadBranch(
   return parseRemoteHeadOutput(output);
 }
 
+// CAN-7169: the remote names its HEAD, so only a valid branch name is a
+// default; anything else counts as no remote default.
 function parseRemoteHeadOutput(output: string): GitRefName | null {
   const name = output.match(/^ref: refs\/heads\/([^\t\r\n]+)\tHEAD\r?$/m)?.[1];
   return name === undefined
@@ -189,6 +185,7 @@ function parseRemoteHeadOutput(output: string): GitRefName | null {
     : parseRemoteDefaultBranch(name, 'remote-head');
 }
 
+// Local origin/HEAD comes from a clone or set-head, so it is remote-derived too.
 function parseOriginHeadRef(ref: string): GitRefName | null {
   const name = ref.replace(/\r?\n$/, '').replace('refs/remotes/origin/', '');
   return name === '' ? null : parseRemoteDefaultBranch(name, 'origin-head');
@@ -215,6 +212,10 @@ export async function getLocalRemoteHeadBranch(
   }
 }
 
+/**
+ * Points the local origin/HEAD at a validated branch the remote reported,
+ * passed after `--` (CAN-7169).
+ */
 export async function setLocalRemoteHeadBranch(
   repoPath: string,
   branch: GitRefName,
@@ -236,6 +237,8 @@ export async function getRemoteDefaultBranch(
     signal: options.signal,
     timeoutMs: options.timeoutMs ?? REMOTE_DEFAULT_BRANCH_TIMEOUT_MS,
   };
+  // A cancellable local-only read owns its subprocesses. Sharing an
+  // in-flight resolution would leave those subprocesses running on abort.
   if (options.allowNetwork === false && options.signal) {
     return resolveRemoteDefaultBranch(repoPath, options, gitOptions);
   }
@@ -249,7 +252,10 @@ export async function getRemoteDefaultBranch(
       )) || repoPath;
   } catch (error) {
     if (options.signal?.aborted === true) throw error;
+    // Preserve the helper's best-effort behavior for invalid/unreadable repos.
   }
+  // A local-only or local-first result must not suppress a later caller that
+  // requires remote verification, so the resolution policy is part of the key.
   const resolutionPolicy =
     options.allowNetwork !== false && options.preferRemote === true
       ? 'remote-first'
@@ -276,6 +282,7 @@ export async function getRemoteDefaultBranch(
     { timeoutMs: REMOTE_DEFAULT_BRANCH_TIMEOUT_MS },
   )
     .then((value) => {
+      // Negative results are not cached so transient remote failures retry.
       if (value !== null) {
         remoteDefaultBranchCache.set(cacheKey, {
           value,
@@ -304,6 +311,7 @@ async function resolveRemoteDefaultBranch(
       if (remoteHead) return remoteHead;
     } catch (error) {
       if (options.signal?.aborted === true) throw error;
+      // Remote HEAD could not be queried; fall back to local metadata.
     }
   }
 
@@ -317,6 +325,7 @@ async function resolveRemoteDefaultBranch(
     if (branch) return branch;
   } catch (error) {
     if (options.signal?.aborted === true) throw error;
+    // origin/HEAD not set
   }
 
   if (options.allowNetwork !== false && options.preferRemote !== true) {
@@ -330,6 +339,7 @@ async function resolveRemoteDefaultBranch(
       if (remoteHead) return remoteHead;
     } catch (error) {
       if (options.signal?.aborted === true) throw error;
+      // Remote HEAD could not be queried; try conventional local refs.
     }
   }
 
@@ -345,33 +355,14 @@ async function resolveRemoteDefaultBranch(
       return candidate;
     } catch (error) {
       if (options.signal?.aborted === true) throw error;
+      // Not found, try next
     }
   }
 
   return null;
 }
 
-async function readBranchTracking(
-  repoPath: string,
-): Promise<GitBranchTracking | null> {
-  const branch = await readCurrentBranch(repoPath);
-  if (branch === 'HEAD') return detachedBranchTracking();
-  return parseBranchTracking(
-    branch,
-    await runGitRaw(branchTrackingArgs(branch), repoPath),
-  );
-}
-
-function branchTracking(repoPath: string): Promise<GitBranchTracking | null> {
-  return observeGitBranchTracking(repoPath, () => readBranchTracking(repoPath));
-}
-
 export async function getCurrentBranch(worktreePath: string): Promise<string> {
-  const tracking = await branchTracking(worktreePath);
-  return tracking ? tracking.branch : readCurrentBranch(worktreePath);
-}
-
-async function readCurrentBranch(worktreePath: string): Promise<string> {
   const prefix = 'refs/heads/';
   try {
     const ref = (
@@ -404,7 +395,9 @@ async function getRebaseHeadBranch(
       if (branch && branch !== 'HEAD') {
         return branch;
       }
-    } catch {}
+    } catch {
+      // Try the other rebase backend path.
+    }
   }
   return null;
 }
@@ -479,6 +472,11 @@ export async function pushBranch(repoPath: string): Promise<void> {
   await runGit(['push', '-u', 'origin', 'HEAD'], repoPath);
 }
 
+/**
+ * Pushes exactly `headSha` to `branch` on origin, never whatever HEAD is by
+ * then, and tracks it there as `push -u` would. Tracking is best effort once
+ * the push landed.
+ */
 export async function pushCommitToBranch(
   repoPath: string,
   branch: string,
@@ -494,7 +492,9 @@ export async function pushCommitToBranch(
       ['branch', `--set-upstream-to=refs/remotes/origin/${branch}`, branch],
       repoPath,
     );
-  } catch {}
+  } catch {
+    // Left untracked; the next push sets it again.
+  }
 }
 
 export async function hasUncommittedChanges(
@@ -510,8 +510,6 @@ export async function hasUncommittedChanges(
 export async function hasRemoteTrackingBranch(
   repoPath: string,
 ): Promise<boolean> {
-  const tracking = await branchTracking(repoPath);
-  if (tracking) return tracking.hasUpstream;
   try {
     await runGit(['rev-parse', '--abbrev-ref', '@{upstream}'], repoPath);
     return true;
@@ -526,12 +524,11 @@ export async function hasBranchBeenPushedToRemote(
   return (await readBranchPublication(repoPath)) === true;
 }
 
+/** Null means the probe failed, rather than a confirmed missing remote ref. */
 export async function readBranchPublication(
   repoPath: string,
 ): Promise<boolean | null> {
   try {
-    const tracking = await branchTracking(repoPath);
-    if (tracking) return tracking.branch === 'HEAD' ? null : tracking.published;
     const branch = await getCurrentBranch(repoPath);
     if (!branch || branch === 'HEAD') return null;
     try {
@@ -554,8 +551,6 @@ export async function readBranchPublication(
 }
 
 export async function hasUnpushedCommits(repoPath: string): Promise<boolean> {
-  const tracking = await branchTracking(repoPath);
-  if (tracking) return tracking.aheadOfUpstream;
   try {
     const output = await runGit(
       ['rev-list', '@{u}..HEAD', '--count'],
@@ -568,13 +563,15 @@ export async function hasUnpushedCommits(repoPath: string): Promise<boolean> {
 }
 
 export async function hasUnpulledCommits(repoPath: string): Promise<boolean> {
-  const tracking = await branchTracking(repoPath);
-  if (tracking && tracking.behindPublished !== null)
-    return tracking.behindPublished;
   try {
     const branch = await getCurrentBranch(repoPath);
     if (!branch || branch === 'HEAD') return false;
 
+    // Only count commits against this branch's own remote-tracking ref, not
+    // `@{u}`. A worktree created via `git worktree add -b foo <path> origin/main`
+    // inherits `origin/main` as its upstream until the branch is pushed with
+    // `-u`, which makes `HEAD..@{u}` count unrelated base-branch commits and
+    // would falsely trigger the Pull option.
     const remoteRef = `refs/remotes/origin/${branch}`;
     try {
       await runGit(['show-ref', '--verify', '--quiet', remoteRef], repoPath);
@@ -608,6 +605,11 @@ export async function commitWithMessage(
   return runGit(['rev-parse', 'HEAD'], repoPath);
 }
 
+/**
+ * Return a content hash of canopy.json in the given repo/worktree path.
+ * Uses `git hash-object` on the working-copy file so the hash reflects
+ * uncommitted edits. Returns `null` when the file does not exist.
+ */
 export async function getCanopyJsonHash(
   repoPath: string,
 ): Promise<string | null> {
@@ -621,6 +623,11 @@ export async function getCanopyJsonHash(
   }
 }
 
+/**
+ * Best-effort unborn-branch check. `rev-parse --verify --quiet HEAD` exits 1
+ * for an unborn branch (and also for an unresolvable ref); any other failure
+ * is not evidence of an unborn branch and rejects.
+ */
 async function isHeadUnborn(repoPath: string): Promise<boolean> {
   try {
     await runGitRaw(['rev-parse', '--verify', '--quiet', 'HEAD'], repoPath);
@@ -638,6 +645,14 @@ async function isHeadUnborn(repoPath: string): Promise<boolean> {
   }
 }
 
+/**
+ * Output of a read whose result is only used up to a bound. A `maxBuffer`
+ * overflow means there is more output than the caller needs, so the captured
+ * prefix stands in for it, provided `usePartial` finds it already holds all
+ * the caller would read (it returns `null` otherwise). Any other failure, or
+ * an overflow that did not capture enough (for example stderr overflowing),
+ * rejects.
+ */
 async function readBoundedOutput(
   read: () => Promise<string>,
   usePartial: (partial: string) => string | null,
@@ -660,6 +675,7 @@ function usableDiffPrefix(partial: string): string | null {
     : null;
 }
 
+/** Complete lines of an overflowed listing; the last line may be cut mid-name. */
 function usableUntrackedListing(partial: string): string | null {
   const complete = partial.slice(0, partial.lastIndexOf('\n') + 1);
   return complete.split('\n').filter(Boolean).length >= MAX_UNTRACKED_FILES
@@ -667,6 +683,14 @@ function usableUntrackedListing(partial: string): string | null {
     : null;
 }
 
+/**
+ * Uncommitted changes as a diff, capped for prompt use. A failed git read
+ * rejects with `GitDiffUnavailableError` instead of returning an empty diff
+ * that reads as "no changes". A read that overflows the output buffer is not
+ * a failure: only the first `MAX_UNCOMMITTED_DIFF_CHARS` are used, so the
+ * captured prefix is truncated like any other oversized diff. An unborn
+ * branch has no tracked diff, so only its untracked files are listed.
+ */
 export async function getUncommittedDiff(repoPath: string): Promise<string> {
   const [trackedDiff, untrackedOutput] = await rejectGitDiffFailure(() =>
     Promise.all([
@@ -732,7 +756,9 @@ export async function getUncommittedDiff(repoPath: string): Promise<string> {
           return result.slice(0, MAX_UNCOMMITTED_DIFF_CHARS);
         }
       }
-    } catch {}
+    } catch {
+      // Best effort. Skip unreadable files.
+    }
   }
 
   return result;

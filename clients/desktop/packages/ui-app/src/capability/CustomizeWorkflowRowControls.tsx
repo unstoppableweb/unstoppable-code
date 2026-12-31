@@ -11,11 +11,16 @@ import type { CustomizeWorkflowAvailability } from './customizeWorkflowActions';
 export interface CustomizeWorkflowRowControlsProps {
   readonly entry: UnifiedPluginEntry;
   readonly availability: CustomizeWorkflowAvailability;
+  /** An action on this row is in flight; every control is disabled. */
   readonly busy: boolean;
   readonly onRun: () => void;
   readonly onToggle: () => void;
 }
 
+/**
+ * A Customize Workflows row's inline control (CAN-4845): an automation's
+ * on/off switch or a pipeline's Run, in the aligned status slot.
+ */
 export function CustomizeWorkflowRowControls({
   entry,
   availability,
@@ -27,6 +32,7 @@ export function CustomizeWorkflowRowControls({
   let control: JSX.Element | null = null;
   if (entry.kind === 'automation' && enabled !== undefined) {
     control = (
+      // The accessible name says the state; the tooltip says what a press does.
       <Tooltip
         label={
           availability.toggle.available

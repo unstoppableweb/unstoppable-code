@@ -16,6 +16,20 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/*
+ * Pull request split map client on core-daemon (CAN-9912 L6): reads, writes,
+ * and deletes `workspace_split_maps` through `core.pullRequest.splitMap.{read,
+ * write,delete}` as the launching desktop's proven peer on macOS, Linux and
+ * Windows (`win32: true`).
+ *
+ * Unavailable daemon: every call rejects. There is no in-process fallback.
+ *
+ * `lib/split-pr-persistence.ts` delegates `readSplitPrMap`, `writeSplitPrMap`,
+ * and `deleteSplitPrMapForWorktree` here, making core-daemon the sole writer
+ * of `workspace_split_maps`.
+ */
+
+/** Every desktop platform routes; nothing here is POSIX-only. */
 export const DAEMON_SPLIT_PR_MAP_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -24,12 +38,18 @@ export const DAEMON_SPLIT_PR_MAP_PLATFORMS: Readonly<
   win32: true,
 };
 
+/** A stalled daemon fails the read after this rather than hanging the panel. */
 export const DAEMON_SPLIT_PR_MAP_CALL_TIMEOUT_MS = 10_000;
 
 const SPLIT_MAP_READ_OPERATION = 'core.pullRequest.splitMap.read' as const;
 const SPLIT_MAP_WRITE_OPERATION = 'core.pullRequest.splitMap.write' as const;
 const SPLIT_MAP_DELETE_OPERATION = 'core.pullRequest.splitMap.delete' as const;
 
+/**
+ * Typed refusal code when an attached daemon does not advertise the required
+ * `core.pullRequest.splitMap.read` contract revision (e.g. a surviving daemon
+ * from an earlier build that would return null for long-command checkpoints).
+ */
 export const DAEMON_SPLIT_PR_MAP_UNSUPPORTED_REVISION_CODE =
   'core.pullRequest.splitMap.unsupportedRevision' as const;
 
@@ -70,8 +90,9 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-export function selectDaemonSplitPrMap(): boolean {
-  const platform = hostPlatform();
+export function selectDaemonSplitPrMap(
+  platform: PlatformOperatingSystem | null = hostPlatform(),
+): boolean {
   return (
     platform !== null &&
     DAEMON_SPLIT_PR_MAP_PLATFORMS[platform] &&
@@ -79,6 +100,7 @@ export function selectDaemonSplitPrMap(): boolean {
   );
 }
 
+/** One owner for every call, so calls share one session. */
 const owner = new AbortController();
 
 function withinBound<T>(
@@ -144,6 +166,7 @@ async function withSplitMapClient<T>(
   );
 }
 
+/** Reads a worktree's split map on core-daemon; null when it has none. */
 export function readSplitPrMapFromDaemon(
   projectId: string,
   worktreeId: string,
@@ -166,6 +189,7 @@ export function readSplitPrMapFromDaemon(
   );
 }
 
+/** Writes a worktree's split map on core-daemon (sole writer of `workspace_split_maps`). */
 export function writeSplitPrMapToDaemon(
   projectId: string,
   worktreeId: string,
@@ -184,6 +208,7 @@ export function writeSplitPrMapToDaemon(
   );
 }
 
+/** Deletes a worktree's split map on core-daemon. */
 export function deleteSplitPrMapFromDaemon(
   projectId: string,
   worktreeId: string,

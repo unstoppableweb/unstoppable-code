@@ -22,12 +22,7 @@ import {
   useDelegationPagesStore,
   useWorkspaceCapabilities,
 } from '@canopy/app-state';
-import {
-  Button,
-  CopyDetailsButton,
-  Notice,
-  NoticeButton,
-} from '@canopy/ui-shared/components';
+import { Button, Notice, NoticeButton } from '@canopy/ui-shared/components';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   ToolOutputReaderContext,
@@ -48,6 +43,7 @@ import {
 import { TranscriptReadHostContext } from './transcript-read-host-context';
 export type { DelegationChildRowEntry } from './delegation-child-rows';
 
+/** Unknown store markers also fail closed rather than showing inline rows. */
 export function isStreamBackedDelegation(
   transcriptStore: string | undefined,
 ): boolean {
@@ -61,8 +57,11 @@ export interface DelegationChildPagesProps {
   readonly delegationId: string;
   readonly runGeneration: number;
   readonly hint?: { readonly epoch: number; readonly streamRevision?: number };
+  /** What a view that can't read the messages says instead. */
   readonly unavailableLabel?: string;
+  /** The card's result, which the rows do not repeat. */
   readonly finalText?: string;
+  /** Return one keyed element per entry, in order (including empty rows). */
   readonly renderRows?: (
     entries: readonly DelegationChildRowEntry[],
     display?: DelegationChildRowDisplay,
@@ -91,6 +90,7 @@ type ReadableProps = DelegationChildPagesProps & {
   readonly renderRows: NonNullable<DelegationChildPagesProps['renderRows']>;
 };
 
+/** Mount only when expanded; hosts without a renderer keep the same notice. */
 export const DelegationChildPages = memo(function DelegationChildPages(
   props: DelegationChildPagesProps,
 ): JSX.Element {
@@ -140,6 +140,7 @@ interface WindowPage {
 }
 interface WindowState {
   readonly pages: readonly WindowPage[];
+  /** Only opaque cursor breadcrumbs, never retained page bodies. */
   readonly newer: readonly string[];
 }
 interface Anchor {
@@ -186,11 +187,13 @@ function ChildWindow({
     }),
     [source.scope.chatId, delegationId, runGeneration],
   );
+  // The window key includes the complete serialized source and epoch. Retain
+  // the supplied object untouched for that keyed lifetime, including host-only
+  // provenance. An equal-by-value new source neither remounts nor refetches.
   const [stableSource] = useState(source);
   const [window, setWindow] = useState<WindowState>({ pages: [], newer: [] });
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [failedReason, setFailedReason] = useState<string>();
   const container = useRef<HTMLDivElement>(null);
   const anchor = useRef<Anchor | undefined>(undefined);
   const pending = useRef<AbortController | undefined>(undefined);
@@ -322,7 +325,6 @@ function ChildWindow({
       if (!result.ok) {
         setLoading(false);
         setFailed(result.kind !== 'cancelled');
-        setFailedReason(result.reason);
         return;
       }
       const nextPage: WindowPage = {
@@ -356,7 +358,6 @@ function ChildWindow({
           ) {
             setLoading(false);
             setFailed(older.ok || older.kind !== 'cancelled');
-            setFailedReason(older.ok ? undefined : older.reason);
             return;
           }
           pages = [{ cursor: earlier, page: older.value }, ...pages];
@@ -468,6 +469,8 @@ function ChildWindow({
     ...window.pages.map((item) => item.page.transcriptRevision),
   );
 
+  // Same-revision paging preserves the reader. A hint or resolved revision
+  // change revokes full bodies; the live row lookup also fences eviction.
   const reader = useMemo<ToolOutputReader>(
     () =>
       async (identity, offset, signal): Promise<ToolOutputPage> => {
@@ -504,6 +507,8 @@ function ChildWindow({
               identity.kind === 'row' ? identity.field : 'output',
             ),
           );
+        // A paged row can resolve a newer block revision before its card hint.
+        // Carry that UI-local fence into body flight identity, never transport.
         const blockRevision =
           'streamRevision' in identity &&
           typeof identity.streamRevision === 'number' &&
@@ -623,19 +628,14 @@ function ChildWindow({
           intent="neutral"
           surface="none"
           actions={
-            <>
-              {failedReason ? (
-                <CopyDetailsButton details={failedReason} />
-              ) : null}
-              <NoticeButton
-                disabled={loading}
-                onClick={() => {
-                  void load('newest', true);
-                }}
-              >
-                Try again
-              </NoticeButton>
-            </>
+            <NoticeButton
+              disabled={loading}
+              onClick={() => {
+                void load('newest', true);
+              }}
+            >
+              Try again
+            </NoticeButton>
           }
         >
           {source.standaloneHistory && source.archivedContainerId

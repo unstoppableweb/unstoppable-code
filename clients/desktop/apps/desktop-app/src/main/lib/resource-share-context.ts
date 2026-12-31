@@ -36,6 +36,7 @@ export async function assertResourceShareDestination(request: {
     : { kind: 'personal' };
 }
 
+/** Prevent an organization-owned share from being moved outside its owner. */
 export async function assertResourceShareTransition(
   sourceOwner: unknown,
   destination: WorkspaceContext,

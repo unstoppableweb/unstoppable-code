@@ -19,10 +19,15 @@ export type HelperProcessStdio =
     ];
 
 export interface HelperProcessOptions {
+  /** Diagnostic process name forwarded to Electron's `utilityProcess.fork`. */
   readonly serviceName?: string;
+  /** Child environment; inherits `process.env` when omitted. */
   readonly env?: NodeJS.ProcessEnv;
+  /** Node flags for the child. Plain Node defaults to `[]` (never inherits parent flags); Electron applies its own default. */
   readonly execArgv?: readonly string[];
+  /** Child working directory; inherits `process.cwd()` when omitted. */
   readonly cwd?: string;
+  /** Stdio configuration for stdin/stdout/stderr; IPC is always attached. */
   readonly stdio?: HelperProcessStdio;
 }
 
@@ -72,6 +77,9 @@ function isIpcSender(value: unknown): value is IpcSender {
 }
 
 function isElectronRuntime(): boolean {
+  // `process.versions.electron` is also set when the Electron binary runs as
+  // plain Node (`ELECTRON_RUN_AS_NODE=1`), where `utilityProcess` does not
+  // exist. Only the Electron main process has it.
   return (
     typeof process.versions.electron === 'string' &&
     process.versions.electron.length > 0 &&
@@ -131,7 +139,11 @@ class NodeForkHelperProcess extends EventEmitter implements HelperProcess {
       if (this.disconnected || !child.connected) {
         this.finishExit(numericCode);
       } else {
+        // Wait for the IPC pipe to drain and emit `disconnect` so every
+        // message the child sent before exiting is delivered before `exit`.
         this.pendingExitCode = numericCode;
+        // A descendant holding the IPC fd open would keep `disconnect` from
+        // ever arriving; settle anyway once the pipe has had time to drain.
         setTimeout(
           () => this.finishExit(numericCode),
           EXIT_DRAIN_GRACE_MS,
@@ -144,6 +156,8 @@ class NodeForkHelperProcess extends EventEmitter implements HelperProcess {
       if (this.listenerCount('error') > 0) {
         this.emit('error', error);
       }
+      // A spawn failure emits `error` without `exit`; report exit 1 so callers
+      // waiting on `exit` always settle.
       if (!this.spawned) {
         this.disconnected = true;
         this.finishExit(1);
@@ -164,12 +178,16 @@ class NodeForkHelperProcess extends EventEmitter implements HelperProcess {
   }
 
   public postMessage(message: unknown): void {
+    // Like utilityProcess.postMessage, a closed channel drops the message.
     if (this.exited || !this.child.connected) return;
+    // ChildProcess.send is typed for Serializable only; accept any value here.
     const target: unknown = this.child;
     if (!isIpcSender(target)) return;
     target.send(message, (error: Error | null): void => {
       if (!error || this.exited) return;
       if (this.listenerCount('error') > 0) this.emit('error', error);
+      // A broken pipe means no reply can arrive: end the child so exit-based
+      // failure paths in the runners settle their pending requests.
       this.child.kill();
     });
   }
@@ -193,6 +211,11 @@ class NodeForkHelperProcess extends EventEmitter implements HelperProcess {
   }
 }
 
+/**
+ * Forks a helper worker under plain Node via `child_process.fork`, preserving
+ * `utilityProcess.fork` message (V8 structured clone), env, execArgv, cwd,
+ * stdio, kill, and numeric exit-code semantics.
+ */
 export function forkNodeHelperProcess(
   modulePath: string,
   args: readonly string[] = [],
@@ -212,6 +235,12 @@ export function forkNodeHelperProcess(
   return new NodeForkHelperProcess(child);
 }
 
+/**
+ * Forks a helper worker script. Under plain Node this uses `child_process.fork`
+ * with V8 advanced serialization; under Electron it delegates to
+ * `utilityProcess.fork` so packaged builds with `RunAsNode` disabled and
+ * workers inside `app.asar` continue working unchanged.
+ */
 export function forkHelperProcess(
   modulePath: string,
   args: readonly string[] = [],
@@ -236,6 +265,7 @@ export function forkHelperProcess(
           }
         : {}),
     };
+    // Loaded only under Electron: plain Node has no 'electron' module to load.
     const electron: unknown = createRequire(__filename)('electron');
     if (!isUtilityProcessModule(electron)) {
       throw new Error('Electron utilityProcess is unavailable.');

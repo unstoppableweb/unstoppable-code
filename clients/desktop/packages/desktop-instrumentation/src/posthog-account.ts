@@ -1,3 +1,4 @@
+/** Only domain metadata crosses this boundary; never pass an account or email. */
 export interface PostHogAccountSource {
   getSnapshot(): Promise<string | null>;
   onSnapshotChanged(listener: (domain: string | null) => void): () => void;
@@ -9,6 +10,7 @@ export interface PostHogAccountTracker {
   dispose(): void;
 }
 
+/** ASCII DNS names (including punycode), excluding IP literals and prose. */
 export function normalizePostHogEmailDomain(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const domain = value.trim().toLowerCase();
@@ -33,6 +35,7 @@ export function getPostHogEmailDomain(email?: string): string | null {
   );
 }
 
+/** Subscribe before reading so a delayed snapshot cannot restore an old account. */
 export function createPostHogAccountTracker(
   source: PostHogAccountSource | undefined,
   onChanged: () => void,
@@ -47,7 +50,9 @@ export function createPostHogAccountTracker(
     domain = next;
     try {
       onChanged();
-    } catch {}
+    } catch {
+      /* Telemetry must not affect account changes. */
+    }
   };
   const unsubscribe = source?.onSnapshotChanged((next) => {
     revision++;
@@ -75,7 +80,9 @@ export function createPostHogAccountTracker(
       disposed = true;
       try {
         unsubscribe?.();
-      } catch {}
+      } catch {
+        /* Disposal remains best-effort. */
+      }
     },
   };
 }

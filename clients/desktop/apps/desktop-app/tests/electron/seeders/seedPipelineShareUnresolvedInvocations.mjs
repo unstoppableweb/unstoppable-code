@@ -1,11 +1,24 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { writeJson } from './fsHelpers.mjs';
 import { seedStoredPipeline } from './seedStoredPipeline.mjs';
 
+/**
+ * Fixture for the publisher's "wall of red" case: a pipeline whose prompts mix
+ * path-shaped tokens (`/collect.py`, `/notes/report.md`) that are not commands
+ * at all, a genuinely unresolvable command used by two steps, one command that
+ * really does resolve and package, and a packaged skill carrying a `.git/config`
+ * that can never be exported.
+ *
+ * `.git/config` is the security row on purpose: the export-denied check needs no
+ * symlink, no platform-specific mode bits, and no fake credential, so the row is
+ * identical on macOS and Windows.
+ */
+
 export const UNRESOLVED_INVOCATION_PIPELINE_ID = 'unresolved-invocation-share';
 export const UNRESOLVED_TOKEN = '/repair-diffs';
 export const IGNORED_PATH_TOKEN = '/collect.py';
+export const TRANSITIVE_UNRESOLVED_TOKEN = '$review:gone';
 const MARKETPLACE_ID = 'e2e/import-market';
 const PLUGIN_NAME = 'review';
 
@@ -31,6 +44,7 @@ export function seedPipelineShareUnresolvedInvocations(userDataDir) {
   mkdirSync(commandsDir, { recursive: true });
 
   writeFileSync(path.join(deployDir, 'SKILL.md'), deploySkillSource(true));
+  // Never exportable, and never dismissible.
   writeFileSync(
     path.join(deployGitDir, 'config'),
     '[core]\n\trepositoryformatversion = 0\n',
@@ -221,6 +235,58 @@ export function seedPipelineShareUnresolvedInvocations(userDataDir) {
       '        with:',
       '          model: gpt-5.6-sol',
       `          prompt: Run $${PLUGIN_NAME}:deploy.`,
+      '',
+    ].join('\n'),
+  });
+}
+
+/** Remove the two real non-dismissible findings while keeping the prompt miss. */
+export function clearPipelineShareSecurityAndFrontmatterProblems(userDataDir) {
+  const deployDir = path.join(
+    userDataDir,
+    'fixtures',
+    'import-plugin',
+    'skills',
+    'deploy',
+  );
+  rmSync(path.join(deployDir, '.git', 'config'));
+  writeFileSync(path.join(deployDir, 'SKILL.md'), deploySkillSource(false));
+}
+
+export const EXPRESSION_MODEL_PIPELINE_ID = 'expression-model-share';
+
+/**
+ * A pipeline whose step model is chosen at run time by a `providers` choice
+ * input, through an expression containing whitespace. The prompt picks a
+ * Claude command for "Claude only" and plain text for "Codex only", so the
+ * analysis resolves `/open-pr` only for the Claude variant. Reuses the
+ * import-plugin fixture above for the `/open-pr` command.
+ */
+export function seedPipelineShareExpressionModel(userDataDir) {
+  seedPipelineShareUnresolvedInvocations(userDataDir);
+  seedStoredPipeline({
+    userDataDir,
+    id: EXPRESSION_MODEL_PIPELINE_ID,
+    name: 'Expression Model Share',
+    description: 'Picks its model from a providers input at run time',
+    yaml: [
+      'name: Expression Model Share',
+      'description: Picks its model from a providers input at run time',
+      'on:',
+      '  dispatch:',
+      '    inputs:',
+      '      providers:',
+      '        type: choice',
+      '        default: Claude only',
+      '        options: [Claude only, Codex only]',
+      'jobs:',
+      '  ship:',
+      '    steps:',
+      '      - id: open_pr',
+      '        uses: builtin/agent-prompt',
+      '        with:',
+      `          model: \${{ parseJson('{"Claude only":"opus","Codex only":"$sol"}')[inputs.providers] }}`,
+      `          prompt: \${{ parseJson('{"Claude only":"Run /open-pr.","Codex only":"Open a pull request."}')[inputs.providers] }}`,
       '',
     ].join('\n'),
   });

@@ -27,11 +27,18 @@ interface PreviewSearchContextValue {
 export const PreviewSearchContext =
   createContext<PreviewSearchContextValue | null>(null);
 
+/**
+ * `inline` (default) renders the find drawer and owns Cmd/Ctrl+F. `headless`
+ * renders no drawer and ignores the shortcut: the host drives the search
+ * through `controlled` from its own find UI (desktop's floating find bar).
+ */
 export type PreviewSearchPresentation = 'inline' | 'headless';
 
+/** Host-owned search state for the `headless` presentation. */
 export interface PreviewSearchControlled {
   open: boolean;
   query: string;
+  /** Active match; the host wraps it modulo the reported `totalCount`. */
   index: number;
 }
 
@@ -41,13 +48,16 @@ interface FilePreviewSearchProps {
   searchShortcutActive: boolean;
   header: ReactNode;
   children: ReactNode;
+  /** Reset search on a view change without remounting the header controls. */
   resetKey?: string;
   control?: { operation: 'open' | 'close'; revision: number };
   onControlApplied?: (revision: number) => void;
   onStateChange?: (state: PreviewSearchState) => void;
   presentation?: PreviewSearchPresentation;
   controlled?: PreviewSearchControlled;
+  /** Headless only: the HTML preview asked to open or close the search. */
   onSearchRequest?: (operation: 'open' | 'close') => void;
+  /** A key pressed anywhere inside the viewer (its Save shortcut). */
   onViewerKeyDown?: (event: ReactKeyboardEvent<HTMLDivElement>) => void;
 }
 
@@ -107,8 +117,13 @@ export function FilePreviewSearch({
       ? controlled.query
       : ''
     : queryState;
+  // A count belongs to the query it was scanned for: until the debounced scan
+  // of a new query lands there are no matches, so a host stepping in that
+  // window shows the new query's first match instead of skipping past it.
   const count = counted.query === query ? counted.total : 0;
   const controlledIndex = controlled?.index ?? 0;
+  // The host's index can outlive a shrinking match count; clamp it like
+  // `report` clamps the inline index.
   const index = headless
     ? count > 0 && controlledIndex >= count
       ? 0
@@ -230,6 +245,8 @@ export function FilePreviewSearch({
     };
   }, [opened, remote]);
 
+  // The host identifies the focused file panel even when its tab/header owns
+  // focus. Descendant shortcuts still work without a host (e.g. web previews).
   useEffect(() => {
     if (!enabled || !searchShortcutActive || headless) return;
     const doc = rootRef.current?.ownerDocument;

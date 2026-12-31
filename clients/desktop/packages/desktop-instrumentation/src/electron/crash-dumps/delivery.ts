@@ -39,6 +39,7 @@ interface MainCrashDeliveryReceipts {
   retryPending(): void;
 }
 
+/** Records acknowledged dump UUIDs independently of the filesystem clock. */
 export function createMainCrashDeliveryReceipts(
   getPath: () => string,
 ): MainCrashDeliveryReceipts {
@@ -53,7 +54,9 @@ export function createMainCrashDeliveryReceipts(
   function retryPending(): void {
     try {
       writePending();
-    } catch {}
+    } catch {
+      // Keep the acknowledged IDs in memory for another write attempt.
+    }
   }
 
   return {
@@ -91,6 +94,7 @@ export interface MainCrashAnnotation {
   readonly resumeAfterOptIn: () => void;
 }
 
+/** Process-local marker. Startup never authorizes a marker before policy loads. */
 export function createMainCrashAnnotation(
   readPolicy: () => MainCrashCapturePolicy,
   writeMarker: (eligible: boolean) => void,
@@ -115,7 +119,9 @@ export function createMainCrashAnnotation(
     try {
       writeMarker(eligible);
       marked = eligible;
-    } catch {}
+    } catch {
+      // A Crashpad failure must not block the shared preference save.
+    }
   }
 
   return {

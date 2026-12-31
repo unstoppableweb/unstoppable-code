@@ -1,4 +1,10 @@
 import { parsePipelineAgentAliasRoute } from '@canopy/pipeline-interop/agent-alias-model';
+// Automation form state: the `FormState` the automation editor works on, the
+// helpers that move it between selections, and the pure conversions to and
+// from the wire (`activityToFormState`, `buildTrigger`, `buildAction`,
+// `buildAutomationMutationRequest`). Kept free of React so every host (the
+// Automations page, the side panel, the full-page editor) shares one form
+// contract. `AutomationsPage` re-exports the original names.
 
 import type {
   AgentModelConfig,
@@ -27,7 +33,6 @@ import {
 import { emptyPluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { canonicalizeAgentModelConfig } from '@canopy/execution-engine/lib/codex-speed';
 import { CHAT_LABEL, ORCHESTRATOR_LABEL } from '@canopy/protocol';
-import { isUsageResumeCheck } from '@canopy/protocol/automations';
 import {
   APP_ADVISOR_BOT_ID,
   BOT_PRIMARY_SCOPE_ID,
@@ -69,7 +74,16 @@ import type { AutomationPipelineTargetKind } from '@canopy/protocol/automations'
 
 type ActionType = AutomationAction['type'];
 type TriggerKind = AutomationTrigger['kind'];
+/**
+ * Top-level action selector value. `app_advisor` maps 1:1 to the
+ * `app_advisor_prompt` wire type; `project` covers the unified
+ * workspace-targeted actions (`worktree_prompt`, `worktree_pipeline`,
+ * `standalone_prompt`) whose concrete wire type is derived from the selected
+ * workspace kind plus the Chat/Pipeline mode; `global` is a
+ * `worktree_pipeline` that runs with no project.
+ */
 export type ActionCategory = 'app_advisor' | 'workspace' | 'global';
+/** Chat vs Pipeline mode of the `project` action category. */
 export type WorkspaceActionMode = 'chat' | 'pipeline';
 type WorktreePipelineAction = Extract<
   AutomationAction,
@@ -80,6 +94,7 @@ type PromptAction = Extract<
   { type: 'app_advisor_prompt' | 'standalone_prompt' | 'worktree_prompt' }
 >;
 
+/** A worktree's label in the automation form and action descriptions. */
 export function getAutomationWorktreeLabel(worktree: {
   displayName: string;
   branchName: string;
@@ -105,9 +120,26 @@ export interface FormState {
   prompt: string;
   workspaceId: string;
   baseWorktreeId: string;
+  /**
+   * Existing worktree that receives a new chat each run (`worktree_prompt`).
+   * Authored through the "Existing chat" Run-in mode with "New chat" picked.
+   */
   existingWorktreeId: string;
+  /**
+   * Existing Work Entry that receives a new chat each run (`standalone_prompt`
+   * and `app_advisor_prompt`). Authored like `existingWorktreeId`.
+   */
   workEntryId: string;
+  /**
+   * The Bot an `app_advisor_prompt` runs in (BOTS-15): '' or the default
+   * Bot's ID for the default Bot, otherwise a custom Bot's ID. A custom Bot
+   * starts a new task each run and joins no sidebar group.
+   */
   botId: string;
+  /**
+   * '' = no group; otherwise the sidebar group label new containers join.
+   * Only serialized in new_chat mode for the three prompt action types.
+   */
   sidebarGroupName: string;
   baseBranch?: string;
   model: ChatModel | undefined;
@@ -115,8 +147,17 @@ export interface FormState {
   fastMode: boolean | undefined;
   plugins: ShareablePluginRef[];
   pluginSelections: ChatTabPluginSelections;
+  /**
+   * The writes a prompt automation's runs may make on its project's shared
+   * connections (CAN-6252): tool names by connection id. Absent allows none.
+   */
   sharedConnectionWrites?: Record<string, string[]>;
+  /**
+   * CAN-8019: "Keep an artifact updated". Absent is off; `artifactId: null`
+   * is on with nothing chosen yet, which can't be saved.
+   */
   artifactRepublish?: { artifactId: string | null; reselected?: true };
+  /** The binding main stored, for the editor's states and the update request. */
   artifactRepublishStored?: AutomationArtifactRepublishBinding;
   planMode: boolean | undefined;
   approvalMode?: ApprovalMode;
@@ -136,25 +177,54 @@ export interface FormState {
   pipelinePluginCollectionIds?: string[];
   modelConfig?: WorktreePipelineAction['modelConfig'];
   chatProjectId: string;
+  // `worktree_session_prompt` (management/edit modal) fields. The target
+  // identity, trigger, prompt, and payload are readonly here; edits happen
+  // inline from the target chat's queued-message UI.
   worktreeSessionTarget?: WorktreeSessionTarget;
   fileReferences?: FileReference[];
   attachmentPaths?: string[];
   attachmentPromptContexts?: ChatAttachmentPromptContext[];
   inputMode?: 'typed' | 'voice';
   purpose?: 'usage_limit_resume' | 'scheduled_send';
+  /**
+   * A usage-limit watcher's guard (CAN-7483). Preserved verbatim so a form
+   * save never turns a usage check into an ordinary timed resume.
+   */
   resumeWhen?: 'provider_usage_clear';
   usageResumeInterruption?: UsageLimitResumeInterruption;
+  /**
+   * True when the original session-prompt payload came from the chat composer
+   * or usage-limit flow. Kept independently of `actionType` so a Run-in mode
+   * toggle cannot accidentally unlock fields that remain chat-owned until the
+   * user saves the new destination mode.
+   */
   chatAuthoredPayload: boolean;
   ifCommand: string;
   targetRequirement?: ScheduledActivity['targetRequirement'];
+  /**
+   * Local pipelines a prompt automation runs, so sharing packages them.
+   * Undefined until the automation has or the author adds one.
+   */
   pipelineDependencies?: AutomationPipelineDependency[];
   installed: boolean;
+  /**
+   * Where a `worktree_pipeline` runs. A legacy action with no saved `target`
+   * loads as `new_worktree` with `pipelineTargetExplicit` false, which runs
+   * in the project folder on a cowork project.
+   */
   pipelineTargetKind: AutomationPipelineTargetKind;
+  /** Existing worktree or Work Entry for a `task` destination; '' otherwise. */
   pipelineTaskId: string;
+  /**
+   * Whether the saved action carries `target`. An unchanged legacy action
+   * saves without one; choosing a destination makes it explicit.
+   */
   pipelineTargetExplicit: boolean;
+  /** The saved owner of an existing automation; read-only here. */
   executionContext?: string;
 }
 
+/** The prompt actions whose editor offers pipeline dependencies. */
 export function actionTypeTakesPipelineDependencies(
   actionType: AutomationAction['type'],
 ): boolean {
@@ -173,6 +243,7 @@ function savedPipelineDependencies(
     : [];
 }
 
+/** The `dependencies` a create writes: only a non-empty list. */
 function createDependenciesField(state: FormState): {
   dependencies?: AutomationDependencies;
 } {
@@ -180,6 +251,11 @@ function createDependenciesField(state: FormState): {
   return pipelines.length > 0 ? { dependencies: { pipelines } } : {};
 }
 
+/**
+ * The `dependencies` an edit writes. An edit that loaded or changed the list
+ * always sends it, `null` clearing it (including when the action is no
+ * longer a prompt).
+ */
 function updateDependenciesField(state: FormState): {
   dependencies?: AutomationDependencies | null;
 } {
@@ -235,6 +311,7 @@ export function emptyFormState(): FormState {
   };
 }
 
+/** The destination fields a saved pipeline action loads as. */
 function pipelineTargetFormFields(
   action: AutomationAction,
 ): Pick<
@@ -509,6 +586,11 @@ export function activityToFormState(activity: ScheduledActivity): FormState {
   return base;
 }
 
+/**
+ * A one-time moment that has passed. The form's Time field shows it while the
+ * picked moment is past, so a refused Save's same reason isn't repeated
+ * under the form (CAN-8559).
+ */
 export const FUTURE_TIME_ERROR = 'Choose a future time.';
 
 export function buildTrigger(state: FormState): {
@@ -542,6 +624,11 @@ export function buildTrigger(state: FormState): {
   };
 }
 
+/**
+ * Map a wire action type onto the top-level action selector. Returns
+ * `undefined` for the edit-only variants (`worktree_session_prompt`,
+ * `pipeline_execution_resume`) that the selector never represents.
+ */
 export function actionCategoryForType(
   actionType: ActionType,
 ): ActionCategory | undefined {
@@ -556,19 +643,30 @@ export function actionCategoryForType(
   return undefined;
 }
 
+/** Chat vs Pipeline mode implied by a workspace-category wire action type. */
 export function workspaceActionModeForType(
   actionType: ActionType,
 ): WorkspaceActionMode {
   return actionType === 'worktree_pipeline' ? 'pipeline' : 'chat';
 }
 
+/**
+ * True for a `worktree_session_prompt` that continues an App Advisor chat
+ * (or is still picking one). Those belong to the App Advisor target.
+ */
 export function isAppAdvisorSessionPrompt(state: FormState): boolean {
   return (
     state.actionType === 'worktree_session_prompt' &&
+    // Default Bot only: this category serializes as app_advisor_prompt.
     state.worktreeSessionTarget?.workspaceId === APP_ADVISOR_PROJECT_ID
   );
 }
 
+/**
+ * Action-aware replacement for {@link actionCategoryForType}. A
+ * `worktree_session_prompt` belongs to whichever target owns its chat: App
+ * Advisor for App Advisor Work Entries, Project otherwise.
+ */
 export function automationFormActionCategory(
   state: FormState,
 ): ActionCategory | undefined {
@@ -584,6 +682,12 @@ export function automationFormActionCategory(
   return actionCategoryForType(state.actionType);
 }
 
+/**
+ * The Run-in mode the current form state expresses. Deliberately mirrors the
+ * shared `getAutomationChatRunMode` derivation, but reads form state — which
+ * has no assembled action yet — so the selector stays live mid-edit. The
+ * `AutomationsPage` test pins the two in agreement across every variant.
+ */
 export function automationFormChatRunMode(
   state: FormState,
 ): AutomationChatRunMode | undefined {
@@ -605,6 +709,12 @@ export function automationFormChatRunMode(
   }
 }
 
+/**
+ * The "Existing chat" destination the form state expresses, in the picker's
+ * shape: a specific chat, or `chatId: ''` for a new chat in an existing
+ * worktree / Work Entry. `undefined` when the form targets no existing
+ * container.
+ */
 export function automationFormChatTarget(
   state: FormState,
 ): WorktreeSessionTarget | undefined {
@@ -640,12 +750,26 @@ export function automationFormChatTarget(
   }
 }
 
+/**
+ * Apply an "Existing chat" destination to the form. A specific chat continues
+ * it (`worktree_session_prompt`); "New chat" (`chatId: ''`) opens a new chat
+ * each run in the chosen container through the new-chat action of its kind
+ * (`worktree_prompt.existingWorktreeId`, or `workEntryId` on
+ * `standalone_prompt` / `app_advisor_prompt`). A missing container parks a
+ * container-less session target so the picker stays scoped to `workspaceId`;
+ * `buildAction` refuses to serialize it.
+ *
+ * `workspaceId` is the picker scope: a project id, or `APP_ADVISOR_PROJECT_ID`.
+ * App Advisor destinations leave the project fields alone so a round trip
+ * through the App Advisor target can restore the selected project.
+ */
 export function applyChatTargetSelection(
   state: FormState,
   workspaceId: string,
   isCowork: boolean,
   target: WorktreeSessionTarget | undefined,
 ): FormState {
+  // Default Bot only: app_advisor_prompt carries the singleton bot_id.
   const isAppAdvisor = workspaceId === APP_ADVISOR_PROJECT_ID;
   const cleared: FormState = {
     ...state,
@@ -685,11 +809,18 @@ export function applyChatTargetSelection(
     actionType: 'worktree_prompt',
     workspaceId,
     existingWorktreeId: target.worktreeId,
+    // Provisioning sources are mutually exclusive with an existing worktree.
     baseWorktreeId: '',
     baseBranch: '',
   };
 }
 
+/**
+ * Flip the Run-in mode of the App Advisor target. "New chat each run" creates
+ * a Work Entry per run; "Existing chat" starts with no Work Entry picked;
+ * "Primary chat" posts into the Bot's Primary chat (CAN-10659), the only
+ * selection that writes the Bot's {@link BOT_PRIMARY_SCOPE_ID} scope.
+ */
 export function applyAppAdvisorRunModeSelection(
   state: FormState,
   runMode: AutomationChatRunMode,
@@ -715,12 +846,17 @@ export function applyAppAdvisorRunModeSelection(
     workEntryId: runMode === 'primary_chat' ? BOT_PRIMARY_SCOPE_ID : '',
     ...(runMode === 'primary_chat' ? { sidebarGroupName: '' } : {}),
     worktreeSessionTarget:
+      // Default Bot only: this action can clear only the singleton target.
       state.worktreeSessionTarget?.workspaceId === APP_ADVISOR_PROJECT_ID
         ? undefined
         : state.worktreeSessionTarget,
   };
 }
 
+/**
+ * The custom Bot the form's `app_advisor_prompt` runs in, or `undefined` for
+ * the default Bot (and for every other action).
+ */
 export function automationFormCustomBotId(state: FormState): BotId | undefined {
   return state.actionType === 'app_advisor_prompt' &&
     state.botId !== APP_ADVISOR_BOT_ID &&
@@ -729,6 +865,14 @@ export function automationFormCustomBotId(state: FormState): BotId | undefined {
     : undefined;
 }
 
+/**
+ * Pick the Bot the prompt runs in ('' for the default Bot). A custom Bot
+ * posts to its Primary chat or starts a new task each run, and joins no
+ * sidebar group: it keeps New chat each run when the form has it and
+ * otherwise moves to Primary chat (CAN-10659), which is relative to the Bot,
+ * so it carries across picks. The default Bot keeps the form's chat state,
+ * so re-picking it changes nothing.
+ */
 export function applyAutomationFormBot(
   state: FormState,
   botId: string,
@@ -748,6 +892,11 @@ export function applyAutomationFormBot(
   return { ...next, sidebarGroupName: '' };
 }
 
+/**
+ * The Run in mode a Bot target starts in (CAN-10659): its Primary chat while
+ * Bots are on, since a Primary exists only then; otherwise the mode the form
+ * already had, as before.
+ */
 export function botTargetRunMode(
   botsOn: boolean,
   current: AutomationChatRunMode | undefined,
@@ -756,6 +905,12 @@ export function botTargetRunMode(
   return current === 'existing_chat' ? 'existing_chat' : 'new_chat';
 }
 
+/**
+ * The Run in choices of a Bot target, in order (CAN-10659): Primary chat
+ * first while Bots are on, or whenever the form already posts there so a
+ * saved schedule always shows its destination; then New chat each run; then
+ * Existing chat, a Work Entry of the default Bot only.
+ */
 export function botRunInModes(
   botsOn: boolean,
   state: FormState,
@@ -769,6 +924,15 @@ export function botRunInModes(
   return modes;
 }
 
+/**
+ * The Existing chat destination status after a Bot pick moves the form from
+ * `before` to `after`. Only the picker knows whether a destination is still
+ * there, and it reports again only when the destination changes, so a pick
+ * that keeps the same destination (re-picking the default Bot) keeps the
+ * last status it reported: an unavailable chat still blocks Save. A pick
+ * that leaves Existing chat needs no destination; one that changes it waits
+ * for the picker.
+ */
 export function chatTargetStatusAfterBotPick(
   before: FormState,
   after: FormState,
@@ -785,6 +949,10 @@ export function chatTargetStatusAfterBotPick(
     : 'incomplete';
 }
 
+/**
+ * Change the form target to App Advisor. Sidebar groups are scoped separately
+ * from project workspaces, so a project group's label must not carry across.
+ */
 export function applyAppAdvisorActionCategorySelection(
   state: FormState,
   runMode: AutomationChatRunMode,
@@ -795,6 +963,7 @@ export function applyAppAdvisorActionCategorySelection(
       actionType: 'app_advisor_prompt',
       existingWorktreeId: '',
       workEntryId: '',
+      // The target starts at the default Bot; the Bot picker changes it.
       botId: '',
       sidebarGroupName: '',
     },
@@ -802,21 +971,39 @@ export function applyAppAdvisorActionCategorySelection(
   );
 }
 
+/**
+ * True when the session prompt's payload was authored from the chat composer
+ * or the usage-limit banner rather than this form. Those edits belong in the
+ * target chat's queued-message UI, so prompt + attachments stay read-only —
+ * but the Run-in selector and destination picker remain editable, which is
+ * what lets an existing automation be re-pointed without recreating it.
+ */
 export function hasChatAuthoredPayload(state: FormState): boolean {
   return state.chatAuthoredPayload;
 }
 
+/**
+ * CAN-9862: the chat of a usage check ("Resume chat when … is back"), found
+ * by the same test as main's `isUsageResumeAction`; `undefined` for any other
+ * automation. The check was made for one chat's interruption and main
+ * refuses a save that changes its chat, so the form shows this destination
+ * read-only instead of the Target controls.
+ */
 export function usageCheckFormTarget(
   state: FormState,
 ): WorktreeSessionTarget | undefined {
-  return isUsageResumeCheck({
-    type: state.actionType,
-    resumeWhen: state.resumeWhen,
-  })
+  return state.actionType === 'worktree_session_prompt' &&
+    state.resumeWhen === 'provider_usage_clear'
     ? state.worktreeSessionTarget
     : undefined;
 }
 
+/**
+ * The workspace a workspace-category form state targets. `standalone_prompt`
+ * stores the cowork workspace id in `chatProjectId` (cowork workspaces ARE
+ * the standalone chat projects); `worktree_session_prompt` carries it on the
+ * session target; the worktree actions use `workspaceId`.
+ */
 export function selectedAutomationWorkspaceId(state: FormState): string {
   if (state.actionType === 'standalone_prompt') return state.chatProjectId;
   if (state.actionType === 'worktree_session_prompt') {
@@ -825,15 +1012,23 @@ export function selectedAutomationWorkspaceId(state: FormState): string {
   return state.workspaceId;
 }
 
+/**
+ * Sidebar group scope that new containers created by this form state join;
+ * undefined when the action does not create a new prompt container or has no
+ * selected project/workspace.
+ */
 export function automationFormSidebarGroupScope(
   state: FormState,
 ): SidebarItemGroupScope | undefined {
   switch (state.actionType) {
     case 'app_advisor_prompt':
+      // A custom Bot's workspace has no sidebar groups yet.
       return state.workEntryId || automationFormCustomBotId(state)
         ? undefined
         : { appAdvisor: true };
     case 'worktree_prompt':
+      // A worktree branched from a base worktree joins that worktree's branch
+      // stack, and stack children follow their root instead of joining groups.
       return state.existingWorktreeId ||
         state.baseWorktreeId ||
         !state.workspaceId
@@ -879,6 +1074,17 @@ export function clearedPipelineSelection(): Pick<
   };
 }
 
+/**
+ * Re-derive the wire action type from a workspace + Chat/Pipeline mode
+ * selection and store the workspace id in the field the derived type reads
+ * (`chatProjectId` for `standalone_prompt`, `workspaceId` otherwise).
+ *
+ * `selected` is the resolved workspace (or `null` when nothing is selected or
+ * the stored id no longer resolves to a sidebar workspace). Changing the
+ * workspace clears the base-worktree and pipeline configuration — both are
+ * scoped to the previous workspace — while a pure mode toggle preserves them
+ * so flipping Chat/Pipeline is non-destructive.
+ */
 export function applyWorkspaceActionSelection(
   state: FormState,
   mode: WorkspaceActionMode,
@@ -899,6 +1105,11 @@ export function applyWorkspaceActionSelection(
       : {}),
   };
   if (mode === 'chat' && runMode === 'existing_chat') {
+    // A worktree / Work Entry / chat destination is workspace-scoped, so a
+    // workspace switch drops it rather than saving an automation that
+    // deterministically fails at dispatch. The workspace-only target that
+    // replaces it keeps the Project select populated while the user picks the
+    // rest.
     const preserved =
       !workspaceChanged && automationFormActionCategory(state) === 'workspace'
         ? automationFormChatTarget(state)
@@ -927,6 +1138,13 @@ export function applyWorkspaceActionSelection(
   };
 }
 
+/**
+ * The pipeline destination once a project is (re)selected. A task belongs to
+ * one project, so a project change drops it. Leaving "No project" restores
+ * the default project destination (no saved `target`), which adapts to the
+ * project kind; an explicit new worktree each run never applies to a cowork
+ * project, so it becomes the project folder.
+ */
 function projectPipelineTarget(
   state: FormState,
   workspaceChanged: boolean,
@@ -955,6 +1173,12 @@ function projectPipelineTarget(
   };
 }
 
+/**
+ * Change the form target to a pipeline with no project. Project-only fields
+ * are cleared (the project, base worktree, repository, and run restriction),
+ * and so is a project pipeline, which needs a project. Name, schedule, and a
+ * pipeline that can run anywhere carry over.
+ */
 export function applyGlobalPipelineSelection(state: FormState): FormState {
   const projectPipeline = state.pipelineSource === 'project';
   return {
@@ -978,6 +1202,10 @@ export function applyGlobalPipelineSelection(state: FormState): FormState {
   };
 }
 
+/**
+ * Choose where a pipeline on a project runs. Choosing makes the destination
+ * explicit, except re-choosing what a legacy action already does.
+ */
 export function applyPipelineRunInSelection(
   state: FormState,
   kind: Exclude<AutomationPipelineTargetKind, 'global'>,
@@ -989,10 +1217,15 @@ export function applyPipelineRunInSelection(
     pipelineTargetKind: kind,
     pipelineTargetExplicit: true,
     pipelineTaskId: kind === 'task' ? state.pipelineTaskId : '',
+    // A base worktree only seeds a new worktree each run.
     ...(kind === 'new_worktree' ? {} : { baseWorktreeId: '', baseBranch: '' }),
   };
 }
 
+/**
+ * The destination a pipeline on a project displays. A legacy action runs in
+ * the project folder on a cowork project and in a new worktree otherwise.
+ */
 export function displayedPipelineRunIn(
   state: Pick<FormState, 'pipelineTargetKind' | 'pipelineTargetExplicit'>,
   isCowork: boolean,
@@ -1003,6 +1236,19 @@ export function displayedPipelineRunIn(
   return kind;
 }
 
+/**
+ * Flip the Run-in mode without losing the rest of the form (CAN-2937 §4.5).
+ *
+ * Explicit chat settings stay in FormState across mode switches. Existing
+ * chats inherit live settings for fields the user has not configured; an
+ * explicit override is applied by the canonical runtime dispatch.
+ *
+ * Name, enabled, trigger, `ifCommand`, prompt, and the selected workspace all
+ * survive in both directions. Attachments and file references remain in form
+ * state so the chat-authored read-only gate survives the toggle, but
+ * `buildAction` deliberately omits them from `new_chat` wire actions. The form
+ * warns inline before save.
+ */
 export function applyChatRunModeSelection(
   state: FormState,
   runMode: AutomationChatRunMode,
@@ -1012,6 +1258,11 @@ export function applyChatRunModeSelection(
   return applyWorkspaceActionSelection(state, 'chat', selected, runMode);
 }
 
+/**
+ * A prompt action's allowed writes on its project's shared connections
+ * (CAN-6252), left out when none are allowed. Kept for a chat-authored
+ * payload too, whose other settings stay the chat's.
+ */
 function sharedConnectionWritesPayload(state: FormState): {
   sharedConnectionWrites?: Record<string, string[]>;
 } {
@@ -1043,6 +1294,8 @@ function buildPromptChatSettings(
     | 'approvalMode'
   >
 > {
+  // One canonical record: an exact speed always wins over the form's legacy
+  // boolean, and both are written together.
   const modelConfig = canonicalizeAgentModelConfig({
     ...state.chatModelConfig,
     ...(state.thinkingLevel !== undefined
@@ -1064,6 +1317,10 @@ function buildPromptChatSettings(
   };
 }
 
+/**
+ * One string field of a stored model alias preference. Preferences arrive as
+ * `Record<string, unknown>` on the action, so each field is read defensively.
+ */
 function modelAliasPreferenceField(
   preference: unknown,
   key: 'mode' | 'base' | 'plugin_collection_id' | 'agent_id',
@@ -1075,6 +1332,11 @@ function modelAliasPreferenceField(
   return typeof value === 'string' ? value : undefined;
 }
 
+/**
+ * Why a model alias can't run with the preferences a run would use:
+ * `unconfigured` when it has neither a choice nor a default, and the other
+ * kinds when a choice is set but can't be used.
+ */
 export interface ModelAliasBlock {
   readonly alias: PipelineModelAlias;
   readonly kind:
@@ -1085,12 +1347,14 @@ export interface ModelAliasBlock {
     | 'agent_model';
 }
 
+/** The first of `aliases` that `preferences` leave unable to run, if any. */
 export function findModelAliasBlock(
   aliases: readonly PipelineModelAlias[],
   preferences: Readonly<Record<string, unknown>> | undefined,
   pluginCollectionIds: ReadonlySet<string>,
 ): ModelAliasBlock | undefined {
   for (const alias of aliases) {
+    // Own keys only: an alias named like an Object property isn't set.
     const preference: unknown =
       preferences !== undefined &&
       Object.prototype.hasOwnProperty.call(preferences, alias.id)
@@ -1109,6 +1373,7 @@ export function findModelAliasBlock(
         preference,
         'plugin_collection_id',
       );
+      // Trimmed, as the executor reads it.
       if (
         pluginCollectionId &&
         !pluginCollectionIds.has(pluginCollectionId.trim())
@@ -1125,6 +1390,7 @@ export function findModelAliasBlock(
       typeof preference === 'object' &&
       preference !== null
     ) {
+      // Trimmed, as the write validator and the executor read it.
       const parsed = parsePipelineAgentAliasRoute({
         agent_id: agentId.trim(),
         base: Reflect.get(preference, 'base'),
@@ -1135,6 +1401,7 @@ export function findModelAliasBlock(
   return undefined;
 }
 
+/** The reason the picked pipeline's model aliases block a save, if any. */
 export function getPipelineModelAliasBlockingError(
   state: FormState,
 ): string | undefined {
@@ -1222,6 +1489,8 @@ export function buildAction(state: FormState): {
       return {
         action: {
           type: 'app_advisor_prompt',
+          // A custom Bot posts to its Primary chat or starts a new task each
+          // run, with no sidebar group.
           ...(customBotId ? { botId: customBotId } : {}),
           ...(state.workEntryId &&
           (!customBotId || isBotPrimaryChatEntry(state.workEntryId))
@@ -1262,6 +1531,8 @@ export function buildAction(state: FormState): {
         action: {
           type: 'worktree_prompt',
           workspaceId: state.workspaceId,
+          // Provisioning modes are mutually exclusive: an existing-worktree
+          // target wins over any stale source selection.
           ...(state.existingWorktreeId
             ? { existingWorktreeId: state.existingWorktreeId }
             : state.baseWorktreeId
@@ -1301,6 +1572,7 @@ export function buildAction(state: FormState): {
       }
       {
         const modelAliasPreferences = getFilteredModelAliasPreferences(state);
+        // A base worktree only seeds a new worktree each run.
         const seedsWorktree = state.pipelineTargetKind === 'new_worktree';
         return {
           action: {
@@ -1343,6 +1615,9 @@ export function buildAction(state: FormState): {
       }
     }
     case 'worktree_session_prompt':
+      // The "Existing chat" Run-in mode (CAN-2937). `purpose` and the
+      // attachment payload of a chat-composer-authored activity are preserved
+      // verbatim; the form can re-point the target and edit the prompt.
       if (
         !state.worktreeSessionTarget?.worktreeId ||
         !state.worktreeSessionTarget.chatId
@@ -1382,9 +1657,14 @@ export function buildAction(state: FormState): {
   }
 }
 
+/** A write list past what a scheduled claim carries (CAN-6252). */
 export const AUTOMATION_SHARED_WRITES_TOO_MANY_ERROR =
   "That's more write actions than a scheduled run can carry. Allow fewer.";
 
+/**
+ * Whether the form's allowed writes are past what a scheduled run carries:
+ * at most 64 tools on each of at most 16 connections, in 2 KB.
+ */
 export function automationSharedWritesTooMany(state: FormState): boolean {
   const writes = state.sharedConnectionWrites;
   return writes !== undefined && !isSharedConnectionWriteList(writes);
@@ -1393,6 +1673,10 @@ export function automationSharedWritesTooMany(state: FormState): boolean {
 export const AUTOMATION_PIPELINE_TASK_REQUIRED_ERROR =
   'Pick a task to run the workflow in.';
 
+/**
+ * The destination fields of a saved pipeline action. A pipeline with no
+ * project omits `workspaceId`; an unchanged legacy action omits `target`.
+ */
 function pipelineTargetPayload(
   state: FormState,
 ): Pick<WorktreePipelineAction, 'target' | 'workspaceId'> {
@@ -1408,6 +1692,13 @@ function pipelineTargetPayload(
   };
 }
 
+/**
+ * Shared-pipeline binding for a pipeline picked in the edit form. Re-picking
+ * the same shared pipeline keeps the existing install pin, so content the
+ * user never reviewed still hits the scheduler's pin check (and its review
+ * flow) instead of silently running unpinned. A different pipeline starts
+ * unpinned, matching a fresh selection.
+ */
 export function resolveRepickedSharedPipeline(
   previous: WorktreePipelineAction['sharedPipeline'],
   info: { source: string; serverId?: string; remoteId?: string },
@@ -1426,6 +1717,12 @@ export function resolveRepickedSharedPipeline(
   return next;
 }
 
+/**
+ * A one-time trigger that has already fired successfully and has no upcoming
+ * run left is moved out of the primary table into the collapsed
+ * "Previously Triggered" section, so the active trigger list stays focused on
+ * activities that can still run.
+ */
 export function isPreviouslyTriggeredOneTime(
   activity: ScheduledActivity,
   now = Date.now(),
@@ -1442,6 +1739,7 @@ export function isPreviouslyTriggeredOneTime(
   return !Number.isFinite(nextRunAtMs) || nextRunAtMs <= now;
 }
 
+/** A form field a failed save points at, so a host can reveal it. */
 export type AutomationFormField =
   | 'cronExpression'
   | 'oneTimeDate'
@@ -1451,6 +1749,11 @@ export type AutomationFormField =
   | 'pipeline'
   | 'chatTarget';
 
+/**
+ * The editor section a field lives in. `trigger` holds the schedule, its
+ * cron and one-time inputs and the If Command; everything else is
+ * `definition`.
+ */
 export type AutomationFormSection = 'definition' | 'trigger';
 
 export type AutomationMutationRequestResult =
@@ -1459,6 +1762,7 @@ export type AutomationMutationRequestResult =
   | {
       ok: false;
       error: string;
+      /** The first blocking field, when one can be named. */
       field?: AutomationFormField;
       section: AutomationFormSection;
     };
@@ -1470,6 +1774,7 @@ function triggerErrorField(state: FormState): AutomationFormField {
   return 'oneTimeDate';
 }
 
+/** The field behind `buildAction`'s error, checked in the same order. */
 function actionErrorField(state: FormState): AutomationFormField | undefined {
   if (state.actionType === 'pipeline_execution_resume') return undefined;
   if (
@@ -1498,9 +1803,18 @@ function actionErrorField(state: FormState): AutomationFormField | undefined {
   return undefined;
 }
 
+/**
+ * The create or update request a form state saves as, or the first reason it
+ * cannot be saved yet. Shared by every automation editor so they save the
+ * same fields: a create carries the target requirement when one is set, and
+ * an edit of an automation the user authored (not installed from a share)
+ * always sends it, so clearing it is saved too.
+ */
 export function buildAutomationMutationRequest(
   formState: FormState,
 ): AutomationMutationRequestResult {
+  // An action that can't hold a binding saves without the choice, and
+  // turns a stored binding off.
   const state = withEligibleArtifactRepublish(formState);
   const triggerResult = buildTrigger(state);
   if (!triggerResult.trigger) {
@@ -1548,6 +1862,9 @@ export function buildAutomationMutationRequest(
     };
   }
   if (!state.id) {
+    // `mode === 'edit'` always carries an id when set via
+    // `activityToFormState`; refuse the impossible-but-typed `undefined`
+    // instead of asserting.
     return {
       ok: false,
       error: 'This workflow could not be saved. Close it and try again.',
@@ -1573,6 +1890,7 @@ export function buildAutomationMutationRequest(
   };
 }
 
+/** CAN-8019: the action types whose runs can republish (A7: not Orchestrator's). */
 const ARTIFACT_REPUBLISH_ACTION_TYPES: ReadonlySet<FormState['actionType']> =
   new Set([
     'worktree_prompt',
@@ -1581,6 +1899,11 @@ const ARTIFACT_REPUBLISH_ACTION_TYPES: ReadonlySet<FormState['actionType']> =
     'worktree_pipeline',
   ]);
 
+/**
+ * CAN-8019: whether the form's action can hold an artifact binding, as main's
+ * `isArtifactRepublishEligible` decides it: a native chat automation, or a
+ * workflow saved in this app (`pipelineSource: 'user'`).
+ */
 export function isArtifactRepublishEligibleForm(state: FormState): boolean {
   return (
     ARTIFACT_REPUBLISH_ACTION_TYPES.has(state.actionType) &&
@@ -1589,6 +1912,11 @@ export function isArtifactRepublishEligibleForm(state: FormState): boolean {
   );
 }
 
+/**
+ * CAN-8014: drops the artifact choice once the action can't hold a binding,
+ * so the disabled option never keeps a choice it can't turn off. The stored
+ * binding stays, so saving turns it off.
+ */
 export function withEligibleArtifactRepublish(state: FormState): FormState {
   if (!state.artifactRepublish || isArtifactRepublishEligibleForm(state))
     return state;
@@ -1597,6 +1925,13 @@ export function withEligibleArtifactRepublish(state: FormState): FormState {
   return next;
 }
 
+/**
+ * CAN-8014: the form's own change rule. While a workflow is being picked (no
+ * workflow chosen yet, for example after the base worktree changed), the
+ * choice waits instead of being dropped, so re-picking the same workflow
+ * keeps a stored binding. A definite ineligible action drops it at once. The
+ * save request always applies the strict rule.
+ */
 export function withArtifactRepublishForFormChange(
   state: FormState,
 ): FormState {
@@ -1605,6 +1940,7 @@ export function withArtifactRepublishForFormChange(
   return withEligibleArtifactRepublish(state);
 }
 
+/** CAN-8019: a new automation's chosen artifact, when the option is on. */
 function createArtifactRepublishField(
   state: FormState,
 ): Pick<AutomationCreateRequest, 'artifactRepublish'> {
@@ -1612,6 +1948,12 @@ function createArtifactRepublishField(
   return artifactId ? { artifactRepublish: { artifactId } } : {};
 }
 
+/**
+ * CAN-8019: an edit sends the option only when it changed: `null` turns a
+ * stored binding off, and an artifact is sent when it differs from the
+ * stored one or the person selects the refused artifact again. Omitted
+ * keeps the binding as it is.
+ */
 function updateArtifactRepublishField(
   state: FormState,
 ): Pick<AutomationUpdateRequest, 'artifactRepublish'> {
@@ -1623,6 +1965,7 @@ function updateArtifactRepublishField(
   return { artifactRepublish: { artifactId } };
 }
 
+/** Sorted keys, `undefined` dropped, so equal values serialize equally. */
 function stableSnapshotValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stableSnapshotValue);
   if (typeof value !== 'object' || value === null) return value;
@@ -1636,6 +1979,7 @@ function stableSnapshotValue(value: unknown): unknown {
   return out;
 }
 
+/** Carry only edits made after submission onto the saved form. */
 export function rebaseAutomationFormEdits<T extends FormState>(
   saved: T,
   submitted: T,
@@ -1653,6 +1997,7 @@ export function rebaseAutomationFormEdits<T extends FormState>(
       rebased[key] = draft[key];
   }
   if (draft.triggerKind !== submitted.triggerKind) {
+    // The draft may reuse timing fields that the submitted kind did not save.
     if (draft.triggerKind === 'one_time') {
       rebased.oneTimeDate = draft.oneTimeDate;
       rebased.oneTimeTime = draft.oneTimeTime;
@@ -1663,6 +2008,15 @@ export function rebaseAutomationFormEdits<T extends FormState>(
   return rebased;
 }
 
+/**
+ * A stable serialization of a form state for dirty checks: two states that
+ * would save the same automation compare equal. Keys are sorted, `undefined`
+ * and absent fields match, and representations the form treats as the same
+ * value collapse: the chat model settings fold into the one record a save
+ * writes, and empty prompt references and plugin selections match their
+ * absence. The picked pipeline's alias and plugin collection metadata only
+ * validate the selection and are never saved, so they are left out.
+ */
 export function automationFormSnapshot(state: FormState): string {
   const modelConfig = canonicalizeAgentModelConfig({
     ...state.chatModelConfig,
@@ -1696,8 +2050,17 @@ export function automationFormSnapshot(state: FormState): string {
   );
 }
 
+/**
+ * The form state a new automation opens with. Without a seed it is a
+ * pipeline workflow with no project; with one it targets the seed's project
+ * in Chat mode, and a non-Cowork seed with a worktree opens in "Existing
+ * chat" with a new chat on that worktree each run, instead of provisioning a
+ * fresh one. A seed's name and prompt prefill those fields.
+ */
 export function automationDraftFromSeed(seed?: AutomationDraftSeed): FormState {
   if (!seed) return applyGlobalPipelineSelection(emptyFormState());
+  // A Bot's workspace opens a prompt for that Bot (BOTS-15), posting to its
+  // Primary chat (CAN-10659): the seed comes only from a Bot, so Bots are on.
   if ('botId' in seed)
     return applyAutomationFormBot(
       applyAppAdvisorActionCategorySelection(emptyFormState(), 'primary_chat'),
@@ -1723,6 +2086,10 @@ export function automationDraftFromSeed(seed?: AutomationDraftSeed): FormState {
     : state;
 }
 
+/**
+ * The custom Bot a workflow's Bot input names, or undefined for the default
+ * Bot (an empty value or the Orchestrator's id).
+ */
 export function customBotOfInput(
   value: string | undefined,
 ): string | undefined {
@@ -1731,8 +2098,13 @@ export function customBotOfInput(
     : value;
 }
 
+/** The Bots a Bot picker offers: `null` while Bots aren't available. */
 export type BotPickerBots = ReturnType<typeof deriveWorkflowTargetBots>;
 
+/**
+ * Whether the Bot picker shows anything (BOTS-15): the picker while Bots are
+ * on, or the notice for a custom Bot that is no longer active.
+ */
 export function botPickerShown(
   bots: BotPickerBots,
   customBotId: string | undefined,

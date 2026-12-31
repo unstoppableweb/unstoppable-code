@@ -45,6 +45,16 @@ function isLlmProviderUsageLimitBannerState(
   );
 }
 
+/**
+ * Read-compat: extract the legacy `claudeUsageLimitBanner` /
+ * `dismissedClaudeUsageLimitBannerKey` keys from a raw persisted tab object
+ * written before the `LlmProvider*` rename, so tabs already on disk keep
+ * showing their most recent usage-limit banner state. `raw` is treated as
+ * `unknown` here (not the renamed `PersistedChatTab` type, which no longer
+ * declares the legacy keys) so the lookup works regardless of the caller's
+ * static type. Exported so other tab-hydration paths (e.g. `chatStore.ts`'s
+ * `fromPersistedTab`) can apply the same compat mapping.
+ */
 export function readLegacyUsageLimitBannerFields(raw: unknown): {
   banner?: LlmProviderUsageLimitBannerState;
   dismissedKey?: string;
@@ -62,6 +72,10 @@ export function readLegacyUsageLimitBannerFields(raw: unknown): {
   return { banner, dismissedKey };
 }
 
+/** Persisted extension fields only, never a spread of renderer runtime state.
+ * Reference extensions use the Ref/Refs suffix and remain opaque here. Neither
+ * projection changes blocks or their bodies, so the references remain coherent.
+ */
 export function persistedRowExtensionFields(
   row: object,
 ): Record<string, unknown> {
@@ -83,6 +97,14 @@ export function persistedRowExtensionFields(
   );
 }
 
+/**
+ * Hydrate a single persisted tab into a live ChatTab.
+ *
+ * This is the per-tab mapping logic previously embedded inside
+ * `fromPersistedTabs` in chatStore.ts, extracted so it can be reused by
+ * standalone-chat resume/duplicate flows and anywhere else that needs to
+ * materialise a ChatTab from persisted data.
+ */
 export function hydratePersistedChatTab(
   pt: PersistedChatTab,
   defaults?: {
@@ -90,6 +112,7 @@ export function hydratePersistedChatTab(
     model?: ChatModel;
     thinkingLevel?: ThinkingLevel;
     modelConfig?: AgentModelConfig;
+    /** @deprecated Use modelConfig.speed. Read after the default record. */
     codexFastModeEnabled?: boolean;
   },
 ): ChatTab {
@@ -108,6 +131,12 @@ export function hydratePersistedChatTab(
     pt.agentArtifactCarryByTurn,
     userMessageIds,
   );
+  // Resolve the persisted model against the registry, but preserve an
+  // unresolved id as-is instead of rewriting it to the default: flag-gated
+  // models (e.g. LaunchDarkly-gated entries) hydrate before the registry is
+  // flag-initialized, and coercing here would permanently rewrite the tab on
+  // every relaunch. Display falls back to the raw id and send-time
+  // `resolveKnownModel` gating still protects the agent invocation.
   const validModel = pt.model
     ? (resolveKnownModel(pt.model) ?? pt.model)
     : defaults?.model;
@@ -123,6 +152,7 @@ export function hydratePersistedChatTab(
       (pt.providerType === 'opencode' ? 'opencode' : undefined),
   );
 
+  // Restore providerType from persisted data; derive from model if absent
   const providerType: AgentProviderType | undefined =
     pt.providerType ??
     (validModel ? getProviderForModel(validModel) : undefined);
@@ -138,10 +168,21 @@ export function hydratePersistedChatTab(
         }))
       : undefined;
 
+  // Migrate any legacy persisted thinking level uniformly across providers
+  // (`auto -> high`); fall back to the provided default (or 'high') when the
+  // persisted field is missing / unrecognized. After normalization, route the
+  // level through `normalizeThinkingForProvider` so provider-specific clamping
+  // (handled in the backend for wire values) is reflected in the hydrated UI
+  // state too.
   const persistedModelConfig = normalizeAgentModelConfig(
     pt.modelConfig,
     'chat',
   );
+  // Records are read speed-first, the tab's own record (speed, its boolean,
+  // then the legacy tab alias) before the default record (speed, its boolean,
+  // then the deprecated default alias). A persisted Ultra fast therefore
+  // hydrates as Ultra fast, and an explicit legacy choice on the tab still
+  // beats an Ultra fast default. Any speed on the tab's record is explicit.
   const persistedSpeed = readCodexSpeedRecord(
     persistedModelConfig,
     pt.codexFastModeEnabled,
@@ -177,6 +218,9 @@ export function hydratePersistedChatTab(
     undefined,
   );
 
+  // Read-compat: prefer the new key, fall back to the legacy
+  // `claudeUsageLimitBanner` / `dismissedClaudeUsageLimitBannerKey` keys for
+  // tabs persisted before the `LlmProvider*` rename.
   const legacyUsageLimitBanner = readLegacyUsageLimitBannerFields(pt);
   const llmProviderUsageLimitBanner =
     pt.llmProviderUsageLimitBanner ?? legacyUsageLimitBanner.banner;
@@ -204,6 +248,7 @@ export function hydratePersistedChatTab(
       id: msg.id,
       role: msg.role,
       ...(msg.hidden ? { hidden: true } : {}),
+      // A Bot's `[SILENCE]` reply keeps its quiet note after a reload (BOTS-05).
       ...(msg.silent === true
         ? {
             silent: true,
@@ -213,7 +258,13 @@ export function hydratePersistedChatTab(
       blocks: msg.blocks,
       timestamp: msg.timestamp,
       ...(msg.parentToolUseId ? { parentToolUseId: msg.parentToolUseId } : {}),
+      // Provider-neutral grouping link. Codex `codex_agent_call` subagent
+      // messages stamp `parentBlockId` so the renderer can re-group them under
+      // the owning `codex_agent` display block on rehydrate without relying on
+      // tool-name heuristics.
       ...(msg.parentBlockId ? { parentBlockId: msg.parentBlockId } : {}),
+      // Codex protocol thread/turn ids — preserved verbatim so the reducer's
+      // grouping logic continues to work after a cold reload.
       ...(msg.codexThreadId ? { codexThreadId: msg.codexThreadId } : {}),
       ...(msg.codexTurnId ? { codexTurnId: msg.codexTurnId } : {}),
       ...(msg.attachmentPaths?.length
@@ -312,11 +363,18 @@ export function hydratePersistedChatTab(
     ...(usage ? { usage } : {}),
     ...(pt.agentUsage ? { agentUsage: pt.agentUsage } : {}),
     ...(pt.turnDiffs ? { turnDiffs: pt.turnDiffs } : {}),
+    // Carry the chat-interface surface preference (Canopy-native vs. managed
+    // Claude Code terminal) through the persistence round trip. Missing
+    // values fall through and are treated as `'canopy'` by callers.
     ...(pt.interfaceMode ? { interfaceMode: pt.interfaceMode } : {}),
     ...(pt.claudeTerminal ? { claudeTerminal: pt.claudeTerminal } : {}),
   };
 }
 
+/**
+ * Clone a persisted tab with a fresh ID, optionally clearing messages and/or
+ * session state. Useful for "resume archived chat" and "duplicate chat" flows.
+ */
 export function clonePersistedChatTabForResume(
   pt: PersistedChatTab,
   overrides?: { clearMessages?: boolean; clearSession?: boolean },

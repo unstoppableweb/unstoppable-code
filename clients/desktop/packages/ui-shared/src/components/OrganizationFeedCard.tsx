@@ -10,6 +10,7 @@ interface OrganizationFeedCardProps extends Omit<
   readonly highlighted?: boolean;
 }
 
+/** Activity card with enough intrinsic height for deferred feed rendering. */
 export function OrganizationFeedCard({
   tone = 'default',
   highlighted = false,
@@ -22,6 +23,9 @@ export function OrganizationFeedCard({
   const highlightClass = highlighted
     ? 'ring-2 ring-line-accent ring-offset-2 ring-offset-base'
     : '';
+  // Deferred layout keeps long feeds responsive. Find-in-page may miss
+  // off-screen content until Chromium lays out its card. The intrinsic
+  // estimate reduces scroll drift when jumping to an unloaded permalink.
   return (
     <article
       {...props}
@@ -30,6 +34,7 @@ export function OrganizationFeedCard({
   );
 }
 
+/** Activity glyph over a feed actor's avatar. The card text names the event. */
 export function OrganizationFeedActivityMark({
   tone = 'default',
   children,

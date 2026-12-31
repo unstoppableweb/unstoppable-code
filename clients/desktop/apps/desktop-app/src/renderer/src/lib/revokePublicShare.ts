@@ -5,6 +5,16 @@ import {
 } from '@canopy/ui-shared/lib/marketplace-unshare';
 import { readSharedResourceErrorStatus } from './sharedResourceErrors';
 
+/**
+ * Removes only the public link of an account share, for the Shared by you
+ * public-link row (CAN-4842); the account share stays. `shareId` is the key
+ * `unshareMarketplaceResource` sends for the same kind: the summary `id` for
+ * skills, collections and agents, and the plugin's `externalId`, which the
+ * plugin revoke channel takes as its `remoteId` like the delete channel does.
+ *
+ * The plugin channel answers with an `IPCResult` instead of rejecting, so a
+ * resolved failure is turned into a rejection here and never reads as success.
+ */
 export async function revokeMarketplacePublicShare(
   kind: SharedLinkKind,
   shareId: string,

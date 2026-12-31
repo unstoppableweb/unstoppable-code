@@ -10,6 +10,7 @@ export interface CompletedRootMigration {
   completedAtMs: number;
 }
 
+/** `privacy`: the closed cause of the first private-path check that refused. */
 export class CompletedRootMigrationUnverifiedError extends Error {
   override readonly name = 'CompletedRootMigrationUnverifiedError';
   constructor(readonly privacy: PlatformPermissionCause | undefined) {
@@ -19,11 +20,13 @@ export class CompletedRootMigrationUnverifiedError extends Error {
   }
 }
 
+// Migration is cold-only: evidence cannot change while an admitted host runs.
 const migrations = new Map<
   string,
   Promise<CompletedRootMigration | undefined>
 >();
 
+/** Only the validated journal can authorize a retained-root path replacement. */
 export async function getCompletedRootMigration(): Promise<
   CompletedRootMigration | undefined
 > {

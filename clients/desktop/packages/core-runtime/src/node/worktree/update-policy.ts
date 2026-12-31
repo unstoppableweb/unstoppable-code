@@ -1,17 +1,40 @@
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
 import { isValidId } from '../identifiers';
 
+/**
+ * The patch policy of `core.worktree.update` and the move arithmetic of
+ * `core.worktree.reorder` (CAN-4097). The host keeps the W5 runner, revision
+ * checks and the registry writer; it passes each row through these.
+ */
+
 export type WorktreeBranchGroupingOverride = 'group' | 'ungroup';
 
+/**
+ * The client-patchable worktree metadata of `core.worktree.update` (CAN-3799).
+ * Each property replaces one persisted field; `null` clears it. Lifecycle,
+ * activity, badges, Git and PR observations, health, discovery and paused
+ * hooks are owned by other operations and cannot be patched here.
+ */
 export interface WorktreeMetadataPatch {
+  /** Trimmed display label; `null` or a blank label clears it. */
   label?: string | null;
   hidden?: boolean;
   pinned?: boolean;
   branchGroupingOverride?: WorktreeBranchGroupingOverride | null;
+  /**
+   * Single-repository base branch. `null` is persisted as the clear, so a
+   * stale whole-list save cannot bring the old base back. Setting it clears
+   * the merge-retarget grouping parent.
+   */
   trackedBaseBranch?: string | null;
+  /**
+   * Per-repository base branches keyed by repository id; `null` clears that
+   * repository's base. Setting any clears the merge-retarget grouping parent.
+   */
   trackedRepoBaseBranches?: Readonly<Record<string, string | null>>;
 }
 
+/** The persisted row fields a metadata patch reads and writes. */
 export interface WorktreeMetadataRow {
   label?: string;
   labelSource?: 'generated' | 'manual';
@@ -41,6 +64,10 @@ export type WorktreeUpdateRefusal =
   | 'not-found'
   | 'worktrees-unavailable';
 
+/**
+ * An admission check refused the update before anything was written. The
+ * name stays `Error` so the message a renderer sees is unchanged.
+ */
 export class WorktreeUpdateRefusedError extends Error {
   constructor(
     readonly reason: WorktreeUpdateRefusal,
@@ -68,6 +95,11 @@ function refuseUnknownPatchFields(entries: Record<string, unknown>): void {
     refuse('invalid-patch', 'Unknown worktree patch field');
 }
 
+/**
+ * Checks a patch from an untrusted caller and returns its normalized form.
+ * Renderer data reaches the boundary unchecked, so every field is read as
+ * `unknown` here.
+ */
 export function admitWorktreeMetadataPatch(
   patch: WorktreeMetadataPatch,
 ): WorktreeMetadataPatch {
@@ -110,6 +142,8 @@ export function admitWorktreeMetadataPatch(
     }
     const admittedBases: Record<string, string | null> = {};
     for (const [repoId, base] of Object.entries(bases)) {
+      // Source-backed workspaces address the workspace root through the
+      // synthetic root repository id, which is not a plain slug.
       if (repoId !== WORKSPACE_ROOT_REPO_ID && !isValidId(repoId))
         refuse(
           'invalid-patch',
@@ -125,11 +159,17 @@ export function admitWorktreeMetadataPatch(
   return admitted;
 }
 
+/**
+ * Applies an admitted patch with the desktop's persistence conventions:
+ * absent and false flags omit their key, and the row is returned unchanged
+ * (the same object) when the patch matches it, so no write happens.
+ */
 export function applyWorktreeMetadataPatch<Row extends WorktreeMetadataRow>(
   worktree: Row,
   patch: WorktreeMetadataPatch,
 ): Row {
   const row: Row = { ...worktree };
+  // The copy, edited through the fields this policy owns.
   const next: WorktreeMetadataRow = row;
   let changed = false;
 
@@ -145,6 +185,10 @@ export function applyWorktreeMetadataPatch<Row extends WorktreeMetadataRow>(
       next.label = label;
       changed = true;
     }
+    // Every caller of this patch is a person or an explicit agent action, so
+    // automatic naming stops for this row. A label with no source is manual;
+    // a cleared one records that choice. Clearing a row that never had a
+    // label leaves it eligible.
     if (label) {
       if (next.labelSource !== undefined || next.labelProvisional) {
         delete next.labelSource;
@@ -222,6 +266,8 @@ export function applyWorktreeMetadataPatch<Row extends WorktreeMetadataRow>(
       changed = true;
     }
   }
+  // A user-chosen base replaces the visual parent an automatic merge
+  // retarget left behind.
   if (retargetsBase && next.branchGroupingParentWorktreeId !== undefined) {
     delete next.branchGroupingParentWorktreeId;
     changed = true;
@@ -230,6 +276,11 @@ export function applyWorktreeMetadataPatch<Row extends WorktreeMetadataRow>(
   return changed ? row : worktree;
 }
 
+/**
+ * Moves one visible row onto another's position, keeping hidden rows in
+ * their slots. `found` is false when either row is unknown or hidden; a move
+ * onto itself, like a refused one, returns the same list.
+ */
 export function moveVisibleWorktree<
   Row extends { uuid: string; hidden?: boolean },
 >(
@@ -262,6 +313,11 @@ export function moveVisibleWorktree<
   };
 }
 
+/**
+ * A list in a caller's order: each named row, once, in the order given, then
+ * every unnamed row in its stored order. An id not in the list takes no slot.
+ * Returns `worktrees` itself when nothing moved.
+ */
 export function reorderWorktreesById<Row extends { uuid: string }>(
   worktrees: Row[],
   worktreeOrder: readonly string[] | undefined,

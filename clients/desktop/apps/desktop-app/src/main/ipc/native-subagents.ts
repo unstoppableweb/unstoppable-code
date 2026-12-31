@@ -33,10 +33,17 @@ function parseRequest(raw: unknown): NativeSubagentInterruptRequest {
   validateId(projectId, 'projectId');
   validateId(worktreeId, 'worktreeId');
   validateId(chatId, 'chatId');
+  // Claude Task tool_use ids include provider characters such as `_`; Codex
+  // receiver thread ids are UUID-like. The bounded transcript-anchor validator
+  // accepts both formats while rejecting paths, whitespace and controls.
   validateMessageAnchorId(subagentId, 'subagentId');
   return { projectId, worktreeId, chatId, subagentKind, subagentId };
 }
 
+/**
+ * Interrupt a provider child without widening to its root chat: through
+ * core-daemon where selected, otherwise in process.
+ */
 export async function interruptNativeSubagent(
   raw: unknown,
 ): Promise<NativeSubagentInterruptResult> {

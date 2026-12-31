@@ -1,7 +1,6 @@
 import type { AgentActionErrorCode } from '@canopy/agent-actions';
 import { botMonitorActionSchema } from '@canopy/agent-actions/families/bots/actions';
 import { firstIssueMessage } from '@canopy/agent-actions/families/projects/actions';
-import type { ProjectTask } from '@canopy/desktop-shared/lib/project-tasks';
 import type { AppAdvisorActionResponse } from '@canopy/desktop-shared/types';
 import {
   APP_ADVISOR_BOT_ID,
@@ -19,10 +18,11 @@ import {
   startBotMonitorInDaemon,
   stopBotMonitorActionInDaemon,
 } from '../../lib/daemon-bots-route';
-import { listDiscoverableTasks } from '../chats-list';
+import { isDiscoverableWorkEntry, isDiscoverableWorktree } from '../chats-list';
 import { DiscoveryError } from '../errors';
 import type { ProjectDiscoveryCaller } from '../index';
 import { requireAuthorizedProject } from '../owner-policy';
+import { readProjectEntries, readProjectWorktrees } from '../sources';
 import { monitoredWorktreeLabel } from './monitor-titles';
 
 type Response = Omit<AppAdvisorActionResponse, 'requestId'>;
@@ -50,6 +50,7 @@ const MONITOR_ERRORS: Record<
   },
 };
 
+/** The task's title, when the caller can discover the task; null when not. */
 async function discoverableTaskTitle(
   projectId: string,
   taskId: string,
@@ -61,20 +62,35 @@ async function discoverableTaskTitle(
       'execution_failed',
       'Project inventory could not be read.',
     );
-  const task = (
-    await listDiscoverableTasks(project.projectId, project.type)
-  ).find(({ id }) => id === taskId);
-  return task
-    ? { projectId: project.projectId, title: monitoredTaskTitle(task) }
+  if (project.type === 'cowork') {
+    const entry = (await readProjectEntries(project.projectId)).entries.find(
+      (candidate) =>
+        candidate.id === taskId && isDiscoverableWorkEntry(candidate),
+    );
+    return entry
+      ? {
+          projectId: project.projectId,
+          title: entry.title ?? entry.summary?.title ?? entry.id,
+        }
+      : null;
+  }
+  const worktree = (await readProjectWorktrees(project.projectId)).find(
+    (candidate) =>
+      candidate.uuid === taskId && isDiscoverableWorktree(candidate),
+  );
+  return worktree
+    ? {
+        projectId: project.projectId,
+        title: monitoredWorktreeLabel(worktree),
+      }
     : null;
 }
 
-function monitoredTaskTitle(task: ProjectTask): string {
-  return task.runsIn === 'worktree'
-    ? monitoredWorktreeLabel(task.record)
-    : (task.record.title ?? task.record.summary?.title ?? task.id);
-}
-
+/**
+ * bots.monitor.* for a Bot's own chats (BOTS-21). The calling Bot comes from
+ * the trusted chat address, never from the payload; project agents, the
+ * default Bot and pipelines are refused.
+ */
 export async function dispatchBotMonitorAction(
   action: unknown,
   caller: ProjectDiscoveryCaller,
@@ -124,6 +140,7 @@ export async function dispatchBotMonitorAction(
           taskId: request.taskId,
         }),
       };
+    // A Bot monitors project tasks, never another Bot's.
     if (isBotProjectId(request.projectId))
       return failure('not_found', 'Task was not found.');
     const task = await discoverableTaskTitle(

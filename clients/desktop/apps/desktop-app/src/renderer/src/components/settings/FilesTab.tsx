@@ -44,6 +44,10 @@ import {
   pageLoadFailure,
 } from './stored-preference-reads';
 
+/**
+ * Generate a stable id for a new custom glob without depending on the
+ * presence of `crypto.randomUUID()` in older Electron renderer contexts.
+ */
 function makeCustomGlobId(): string {
   if (
     typeof globalThis.crypto !== 'undefined' &&
@@ -56,10 +60,19 @@ function makeCustomGlobId(): string {
 
 const SAVE_ERROR_MESSAGE = 'Unable to save Do not index settings.';
 
+// Thrown and caught here, never shown: it sends a save whose reply held
+// stand-ins down the failed-save path.
 const UNCONFIRMED_SAVE = 'The save was not confirmed.';
 
+/** Where the Changed files filter's "Edit labels" lands on this tab. */
 const LABELS_SECTION_TEST_ID = 'settings-files-labels-section';
 
+/**
+ * Settings › Files (redesign 2026-11-23): auto save, what search leaves
+ * out, file labels, plan files, and the apps in the "Open in" menu. It
+ * absorbs the former Applications and Plan detection pages; every change
+ * saves at once. Code Graph has its own page again (Settings IA, 2026-11-30).
+ */
 export function FilesTab(): JSX.Element {
   const labelsSectionExpandRequest = useFileLabelsStore(
     (s) => s.labelsSectionExpandRequest,
@@ -75,6 +88,8 @@ export function FilesTab(): JSX.Element {
     undefined,
   );
 
+  // The labels list is always on the tab now: a request to open it (the
+  // Changed files filter's Settings entry) brings it into view.
   useEffect(() => {
     if (consumeLabelsSectionExpandRequest()) {
       useNavigationStore
@@ -86,6 +101,8 @@ export function FilesTab(): JSX.Element {
   useEffect((): (() => void) => {
     let cancelled = false;
     const api: CanopyApi = window.api;
+    // Read again (the page coming back into view), the page keeps what it
+    // shows until the new values land.
     setState((current) =>
       current.status === 'ready' ? current : { status: 'loading' },
     );
@@ -95,6 +112,8 @@ export function FilesTab(): JSX.Element {
           lastSavedFileIndexingRef.current = nextState.fileIndexing;
           latestCommittedSaveIdRef.current = latestSaveRequestIdRef.current;
         }
+        // A read that fails once the page has its values keeps them: the
+        // globs and labels are written whole, from what the host stored.
         setState((current) =>
           nextState.status === 'error' && current.status === 'ready'
             ? current
@@ -112,15 +131,28 @@ export function FilesTab(): JSX.Element {
       if (prev.status !== 'ready') return prev;
       return { ...prev, autoSaveEnabled: next };
     });
+    // Reflect immediately in the runtime preference so the desktop session
+    // controller reacts (scheduling/cancelling autosave) before the persisted
+    // preference round-trips.
     useFileTabUiStore.getState().setAutoSaveEnabled(next);
     const api: CanopyApi = window.api;
-    void api.savePreferences({ fileAutoSave: next }).catch(() => {});
+    void api.savePreferences({ fileAutoSave: next }).catch(() => {
+      // Persistence may fail if userData is unavailable. The runtime store
+      // already reflects the user's choice for this session.
+    });
   }, []);
 
+  /**
+   * Apply a `fileIndexing` change locally + persist. On success, invalidate
+   * every cached file index/tree so the new exclusions take effect on the
+   * next fetch. On failure, surface a `saveStatus: 'error'` and keep the
+   * UI rolled back to whatever the previous saved state was.
+   */
   const persistFileIndexing = useCallback(
     async (next: FileIndexingPreferences): Promise<void> => {
       const requestId = latestSaveRequestIdRef.current + 1;
       latestSaveRequestIdRef.current = requestId;
+      // Optimistic update so the UI reflects the toggle immediately.
       setState((prev) => {
         if (prev.status !== 'ready') return prev;
         return {
@@ -134,6 +166,7 @@ export function FilesTab(): JSX.Element {
 
       try {
         const reply = await window.api.savePreferences({ fileIndexing: next });
+        // A reply that holds stand-ins confirms nothing was stored.
         if (!holdsStoredPreferences(reply)) throw new Error(UNCONFIRMED_SAVE);
         if (requestId > latestCommittedSaveIdRef.current) {
           latestCommittedSaveIdRef.current = requestId;
@@ -146,6 +179,8 @@ export function FilesTab(): JSX.Element {
           if (prev.status !== 'ready') return prev;
           return { ...prev, saveStatus: 'idle' };
         });
+        // Drop every cached file index/tree so the new exclusions are
+        // applied the next time anything is fetched.
         useFileListStore.getState().invalidateAll();
       } catch {
         if (requestId !== latestSaveRequestIdRef.current) {
@@ -216,6 +251,12 @@ export function FilesTab(): JSX.Element {
     [persistFileIndexing, state],
   );
 
+  /**
+   * Persist a Labels change. The editor owns its local mirror (matching the
+   * BranchDisplayMappings model), so failures surface an inline error banner
+   * rather than rolling the editor back. The runtime store updates
+   * immediately so the changed-file surfaces re-classify without a reload.
+   */
   const persistFileLabels = useCallback(
     async (labels: FileLabelBucket[]): Promise<void> => {
       setState((prev) => {
@@ -322,6 +363,11 @@ interface DoNotIndexSectionProps {
   onRemoveCustomGlob: (id: string) => void;
 }
 
+/**
+ * Do not index: the twelve built-in globs as one quiet multi dropdown, your
+ * own patterns as a list, and Add pattern, which opens its field in a
+ * dialog.
+ */
 function DoNotIndexSection({
   builtinRows,
   customRows,

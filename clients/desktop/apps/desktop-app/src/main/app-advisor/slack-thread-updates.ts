@@ -24,21 +24,37 @@ import {
   type ChatTurnStateScope,
 } from '../services/chat-turn-state-handoff';
 
+/**
+ * The desktop half of Slack work tracking: after a turn in an Orchestrator
+ * Slack tab ends, tell the web to check that tab's tracked requests soon,
+ * and remember whether the web answered that it supports this. The Slack
+ * turn guidance switches to its tracking text only once it has.
+ */
+
+/** Turn ends in one chat closer together than this send one wake. */
 export const SLACK_THREAD_UPDATES_DEBOUNCE_MS = 5_000;
 
+/** While the web says it doesn't support wakes, at most one per this. */
 export const SLACK_THREAD_UPDATES_REPROBE_MS = 10 * 60_000;
 
 export type SlackThreadUpdatesSupport = 'unknown' | 'supported' | 'unsupported';
 
+/**
+ * Whether the web the signed-in account uses takes thread-update wakes.
+ * In memory only: `unknown` at start and after the cloud origin or account
+ * changes; the latest definite answer wins.
+ */
 export class SlackThreadUpdatesSupportMemory {
   private identity: string | null = null;
   private value: SlackThreadUpdatesSupport = 'unknown';
+  /** When the last wake was sent while the web said unsupported. */
   private lastUnsupportedSendAt: number | undefined;
 
   public get support(): SlackThreadUpdatesSupport {
     return this.value;
   }
 
+  /** Forgets the answer when `identity` isn't the one it was given for. */
   public observeIdentity(identity: string | null): void {
     if (identity === this.identity) return;
     this.identity = identity;
@@ -50,6 +66,7 @@ export class SlackThreadUpdatesSupportMemory {
     this.lastUnsupportedSendAt = undefined;
   }
 
+  /** Whether a wake may be sent now; while unsupported, one per re-probe. */
   public maySend(now: number): boolean {
     if (this.value !== 'unsupported') return true;
     return (
@@ -58,11 +75,13 @@ export class SlackThreadUpdatesSupportMemory {
     );
   }
 
+  /** A wake is being sent for `identity` at `now`. */
   public sending(identity: string, now: number): void {
     if (identity === this.identity && this.value === 'unsupported')
       this.lastUnsupportedSendAt = now;
   }
 
+  /** A definite answer for `identity`, ignored once the identity changed. */
   public answered(
     identity: string,
     support: Exclude<SlackThreadUpdatesSupport, 'unknown'>,
@@ -77,23 +96,31 @@ export class SlackThreadUpdatesSupportMemory {
 
 const supportMemory = new SlackThreadUpdatesSupportMemory();
 
+/**
+ * Whether the web has said it takes thread-update wakes, so an update turn's
+ * status markers reach a worker that strips and applies them.
+ */
 export function slackThreadUpdatesSupported(): boolean {
   return supportMemory.support === 'supported';
 }
 
+/** What the notifier reads and calls; Electron main's by default. */
 export interface SlackThreadUpdatesNotifierHost {
   onTurnStateCommitted(
     listener: (commit: ChatTurnStateCommit) => void,
   ): () => void;
+  /** The signed-in account changed (any notification; identity is compared). */
   onAccountChanged(
     listener: (entry: CanopyCloudAccountEntry | null) => void,
   ): () => void;
+  /** The Slack requests flag is on and the build allows the wake. */
   wakeAllowed(): boolean;
   isSlackChat(
     projectId: string,
     worktreeId: string,
     chatId: string,
   ): Promise<boolean>;
+  /** The cloud credentials, or null when signed out or cloud is off. */
   credentials(): Promise<CanopyCloudCredentialContext | null>;
   readonly client: SlackThreadUpdatesClient;
   readonly memory: SlackThreadUpdatesSupportMemory;
@@ -107,6 +134,7 @@ function digest(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
+/** Who the wake goes to: the cloud origin and the account, never the key. */
 function credentialIdentity(context: CanopyCloudCredentialContext): string {
   const accountId = context.account?.id.trim();
   return `${context.baseUrl}\u0000${
@@ -124,6 +152,11 @@ function entryIdentity(entry: CanopyCloudAccountEntry | null): string | null {
     : `key:${digest(entry.apiKey)}`;
 }
 
+/**
+ * Sends a debounced wake after each turn end in an Orchestrator Slack tab.
+ * The acknowledgment turn's wake is what first tells the desktop the web
+ * supports updates, so every turn end counts, not only watcher turns.
+ */
 export class SlackThreadUpdatesNotifier {
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly inFlight = new Set<Promise<void>>();
@@ -152,11 +185,14 @@ export class SlackThreadUpdatesNotifier {
     this.timers.clear();
   }
 
+  /** Resolves once every wake sent so far has settled; for tests. */
   public async settled(): Promise<void> {
     while (this.inFlight.size > 0) await Promise.all([...this.inFlight]);
   }
 
   private observe(commit: ChatTurnStateCommit): void {
+    // Chat commits outside the Orchestrator and the Bots do no extra work: a
+    // custom Bot's Slack conversation is a Slack tab too (CAN-9804).
     if (!isBotProjectId(commit.scope.projectId)) return;
     if (!chatTurnEnded(commit) || !this.host.wakeAllowed()) return;
     const scope: ChatTurnStateScope = { ...commit.scope };
@@ -165,6 +201,7 @@ export class SlackThreadUpdatesNotifier {
       scope.worktreeId,
       scope.chatId,
     ]);
+    // Trailing edge: the last turn end in a burst is always sent.
     const previous = this.timers.get(key);
     if (previous !== undefined) this.host.clearTimer(previous);
     this.timers.set(
@@ -179,6 +216,7 @@ export class SlackThreadUpdatesNotifier {
     );
   }
 
+  /** Fire and forget: every failure is logged by kind and dropped. */
   private async send(scope: ChatTurnStateScope): Promise<void> {
     try {
       if (!this.host.wakeAllowed()) return;
@@ -236,6 +274,7 @@ function defaultHost(
     isSlackChat: isSlackConversationsChat,
     credentials: () =>
       resolveCanopyCloudCredentialContext().catch((error: unknown) => {
+        // Signed out or cloud off; anything else is logged by the caller.
         if (
           error instanceof CanopyCloudClientError &&
           (error.code === 'cloud-not-configured' ||
@@ -263,6 +302,7 @@ function defaultHost(
 
 let installed: SlackThreadUpdatesNotifier | null = null;
 
+/** Starts main's notifier once, on the chat state's turn commits. */
 export function installSlackThreadUpdatesNotifier(
   onTurnStateCommitted: SlackThreadUpdatesNotifierHost['onTurnStateCommitted'],
 ): void {

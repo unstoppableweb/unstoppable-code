@@ -1,3 +1,8 @@
+// Predict a terminal's cols/rows before its pane exists, so a new PTY starts
+// at the size its pane will fit to. A shell draws its first prompt at the
+// start size; a later resize only reaches it as SIGWINCH, which can leave that
+// prompt wrapped for the wrong width.
+
 import '@xterm/xterm/css/xterm.css';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
@@ -7,6 +12,13 @@ import {
 } from './terminal-geometry';
 import { proposeUsableTerminalSize } from './terminal-resize-guard';
 
+/**
+ * The size a terminal pane filling `area` fits to. A hidden xterm with the
+ * pane's geometry options opens in a pane-style host over the whole area (which
+ * must be a positioned element) and its fit is returned as proposed. Null when
+ * the area is hidden or too small, or xterm cannot measure. The probe is
+ * disposed either way.
+ */
 export function measureTerminalDimensions(
   area: HTMLElement,
 ): { cols: number; rows: number } | null {
@@ -40,6 +52,11 @@ const PROBE_SIZE_PX = 400;
 
 let cachedCellSize: { widthPx: number; heightPx: number } | null = null;
 
+// Mount a throwaway xterm off-screen, read the ratio between its fixed probe
+// size and the proposed cols/rows to derive per-cell pixel dimensions. Cached
+// after the first successful measurement. The ratio includes the fit's
+// scrollbar allowance and rounding, so it only estimates; a pane's own size
+// comes from `measureTerminalDimensions`.
 function measureCellSize(): { widthPx: number; heightPx: number } | null {
   if (cachedCellSize !== null) {
     return cachedCellSize;
@@ -80,6 +97,10 @@ function measureCellSize(): { widthPx: number; heightPx: number } | null {
   return cachedCellSize;
 }
 
+/**
+ * Estimates cols/rows for a pixel size that has no pane to measure, such as
+ * the desktop composer's terminal drawer.
+ */
 export function computeColsRowsForPixels(
   widthPx: number,
   heightPx: number,

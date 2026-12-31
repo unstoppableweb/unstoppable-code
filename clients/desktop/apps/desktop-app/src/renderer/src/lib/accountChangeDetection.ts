@@ -22,10 +22,17 @@ function planType(
     return value;
   }
 
+  // Claude's auth payload reports Max and Team at lower resolution than the
+  // OAuth credential store. A failed credential read can therefore make the
+  // same account alternate between `max` and an enriched rate-limit tier (or
+  // between `team` and `team-premium`). Do not infer an account change from a
+  // value that cannot identify the underlying plan/seat precisely.
   if (value === 'max' || value === 'team') {
     return null;
   }
 
+  // The enriched Max tier is not a contractual string. Canonicalize the known
+  // forms so equivalent precise representations compare equal.
   const slug = value.replace(/[\s_]+/g, '-');
   if (slug.includes('max')) {
     if (/(?:^|\D)20x?(?:\D|$)/.test(slug)) {
@@ -38,6 +45,13 @@ function planType(
   return slug;
 }
 
+/**
+ * True when `after` is a verified login that resolves to a different account
+ * than `before`. Subscription accounts compare by normalized email and, when
+ * both statuses expose it, plan type. This treats the same email on a different
+ * subscription/seat plan as a new quota source. Other (API-key/bedrock) logins
+ * fall back to the auth fingerprint (label + detail).
+ */
 export function isDifferentProviderAccount(
   provider: AgentProviderType,
   before: AgentProviderAuthStatus | null,

@@ -47,7 +47,7 @@ import { useActiveChatTabRenderState, useChatStore } from '@/stores/chatStore';
 import { useGlobalPluginDefaultsStore } from '@/stores/globalPluginDefaultsStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useModelCatalogStore } from '@/stores/modelCatalogStore';
-import { raiseActivityFailure } from '@/stores/actionFailureStore';
+import { useGitHubStore } from '@/stores/githubStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import {
   editChatPlugins,
@@ -106,6 +106,8 @@ function selectedRows(
       source: 'Collection',
       selection: { ...empty, collectionIds: [id] },
     })),
+    // A project's shared connection is listed in the MCP servers card, with
+    // its state, instead (CAN-6246).
     ...(selections.mcpServerRefs ?? [])
       .filter((ref) => ref.owner?.type !== 'organization')
       .map((ref) => ({
@@ -124,6 +126,7 @@ const INHERITED_DEFAULT_LABELS: Record<InheritedDefaultLayer, string> = {
   global: 'Global default',
 };
 
+/** Re-render when any layer `chatPluginEditingState` reads changes. */
 function useChatPluginLayerSubscriptions(
   projectId: string,
   worktreeId: string,
@@ -144,11 +147,19 @@ function useChatPluginLayerSubscriptions(
       state.projects.find((project) => project.id === projectId)
         ?.disabledGlobalPluginSelections,
   );
+  // The organization's shared set (CAN-6237); also starts its read when no
+  // other surface has.
   useOrganizationLayer(projectId, worktreeId);
 }
 
 const NO_USAGE: readonly InvocableMentionTarget[] = [];
 
+/**
+ * The skills and commands the active chat used, for the "Used in this chat"
+ * group. The transcript is read only while the chat is settled: a streaming
+ * turn keeps that chat's last settled answer instead of re-deriving it on
+ * every token, and switching chats never shows another chat's rows.
+ */
 function useChatSkillUsage(
   projectId: string,
   worktreeId: string,
@@ -156,6 +167,7 @@ function useChatSkillUsage(
   const chatId = useChatStore(
     (state) => state.worktreeChats[`${projectId}/${worktreeId}`]?.activeTabId,
   );
+  // `null` while streaming, so streamed text never re-renders the rail.
   const settledMessages = useChatStore((state): ChatMessage[] | null => {
     const chats = state.worktreeChats[`${projectId}/${worktreeId}`];
     const tab = chats?.tabs.find((item) => item.id === chats.activeTabId);
@@ -205,6 +217,10 @@ export function useChatPluginsHasContent(
   );
 }
 
+/**
+ * One used skill or command. Every used item gets a row, shareable or not; a
+ * plugin-owned row names its plugin and its Share opens that plugin's dialog.
+ */
 function UsedInvocableRow({
   target,
   data,
@@ -215,6 +231,8 @@ function UsedInvocableRow({
   hostAvailable: boolean;
 }): JSX.Element {
   const rowRef = useRef<HTMLDivElement | null>(null);
+  // `null` for a Cursor chat's inherited home-folder row: the user's own file,
+  // used in this chat, but not a Canopy resource that can be shared.
   const shareTarget = shareTargetFromEnableRef(target.entry.enableRef);
   const pluginName =
     shareTarget?.kind === 'plugin'
@@ -266,6 +284,8 @@ function UsedInvocableRow({
                   From {pluginName}
                 </span>
               ) : null}
+              {/* DESIGN.md's plain-metadata rule has a bounded exception here:
+                Used in this chat uses a quiet audience pill on line two. */}
               {sharedAudience ? (
                 <Badge
                   data-testid="chat-used-invocable-audience"
@@ -306,6 +326,10 @@ export type ChatPluginCardRow = AddedPluginItem & {
   readonly inheritedLayer: InheritedDefaultLayer | undefined;
 };
 
+/**
+ * The Customize page of a selected item, from its row id: a plugin
+ * (`plugin:<marketplace>/<name>`) or a skill (`skill:<source>/<name>`).
+ */
 function pluginRowEntryId(id: string): string | null {
   const colon = id.indexOf(':');
   const slash = id.lastIndexOf('/');
@@ -332,6 +356,11 @@ function pluginRowEntryId(id: string): string | null {
   return null;
 }
 
+/**
+ * Opens a selected item in Customize: its own page where the id names one,
+ * else (an MCP server, whose page id depends on where it is configured)
+ * Customize searched for its name.
+ */
 function openPluginRow(row: ChatPluginCardRow): void {
   const entryId = pluginRowEntryId(row.id);
   useNavigationStore
@@ -343,6 +372,10 @@ function openPluginRow(row: ChatPluginCardRow): void {
     );
 }
 
+/**
+ * The bundled logo of a curated catalog plugin (`plugin:curated/cloud/unslop`),
+ * so it shows its tile before, or without, the catalog's own logo URL.
+ */
 function curatedPluginRowLogo(id: string): string | undefined {
   if (!id.startsWith('plugin:')) return undefined;
   const slash = id.lastIndexOf('/');
@@ -355,6 +388,7 @@ function curatedPluginRowLogo(id: string): string | undefined {
     : undefined;
 }
 
+/** The row's one short state: why it is here, or that it can't run. */
 function pluginRowState(row: ChatPluginCardRow): string | null {
   if (row.locked) return 'Required';
   if (row.installedDisabled) return 'Disabled';
@@ -362,6 +396,7 @@ function pluginRowState(row: ChatPluginCardRow): string | null {
   return null;
 }
 
+/** A used skill or command in the card: its name, and Share where it can be. */
 function UsedInvocableCardRow({
   target,
   data,
@@ -381,6 +416,7 @@ function UsedInvocableCardRow({
     <li data-testid="chat-used-invocable-row">
       <ActivityCardItem
         icon={
+          // Its first letter in a circle, like the selected rows above.
           <McpServerLogo
             size={16}
             shape="circle"
@@ -413,6 +449,11 @@ function UsedInvocableCardRow({
   );
 }
 
+/**
+ * Plugins inside the Activity card: one row per selected plugin, skill or
+ * MCP server with its short state, then what the chat used. Remove stays on
+ * a right-click menu.
+ */
 export function ChatPluginsCardBody({
   rows,
   used,
@@ -430,6 +471,7 @@ export function ChatPluginsCardBody({
   disabled: boolean;
   error: string | null;
   onRemove: (id: string) => void;
+  /** Each row's own picture: its logo, or its first letter in a circle. */
   renderIcon: (row: ChatPluginCardRow) => ReactNode;
 }): JSX.Element {
   const visible = rows;
@@ -544,6 +586,7 @@ export function ChatPluginsSection({
         return [id.slice(0, slash + 1) + id.slice(slash + 1).toLowerCase(), id];
       }),
     );
+    // Decoration reads existing metadata only; never refresh provider catalogs.
     void window.plugins
       .loadMarketplacesCacheOnly()
       .then((result) => {
@@ -568,7 +611,9 @@ export function ChatPluginsSection({
         setLogoUrls(urls);
         setDisplayNames(names);
       })
-      .catch(() => {});
+      .catch(() => {
+        // A missing catalog is non-fatal: retain the plugin placeholder.
+      });
     return (): void => {
       cancelled = true;
     };
@@ -585,6 +630,7 @@ export function ChatPluginsSection({
     let cancelled = false;
     if (selectedMcpRefs === '[]') return;
     const refs = mcpRefsRef.current;
+    // Use the same local index as the picker; do not refresh integrations.
     void window.mcpServers
       .loadIndex()
       .then((index) => {
@@ -613,7 +659,9 @@ export function ChatPluginsSection({
         }
         setMcpMetadata(metadata);
       })
-      .catch(() => {});
+      .catch(() => {
+        // Keep the existing fallback when local metadata is unavailable.
+      });
     return (): void => {
       cancelled = true;
     };
@@ -640,7 +688,9 @@ export function ChatPluginsSection({
           ),
         );
       })
-      .catch(() => {});
+      .catch(() => {
+        // Keep the readable fallback if the local index is unavailable.
+      });
     return (): void => {
       cancelled = true;
     };
@@ -701,13 +751,13 @@ export function ChatPluginsSection({
     if (!target || disabled) return;
     setError(null);
     if (!requestComposerAction({ scope: 'chat', ...target }, 'plugins')) {
-      raiseActivityFailure(
-        { projectId, worktreeId },
-        {
-          source: 'activity-add-plugins',
-          message: 'Open this chat to add plugins.',
-        },
-      );
+      useGitHubStore
+        .getState()
+        .addToast('Open this chat to add plugins.', 'error', undefined, {
+          forceInApp: true,
+          projectId,
+          worktreeId,
+        });
     }
   };
   const removeRow = (id: string): void => {
@@ -723,6 +773,9 @@ export function ChatPluginsSection({
       )
       .finally(() => setPending(false));
   };
+  // One picture per row in both the card and the panel: the item's logo
+  // (bundled for curated plugins, else the catalog's), or its first letter
+  // in a circle, so rows never repeat the section's own icon.
   const renderPluginAvatar = (item: AddedPluginItem): JSX.Element => {
     const bundledLogo = curatedPluginRowLogo(item.id);
     const logoUrl = mcpMetadata[item.id]?.logoUrl ?? logoUrls[item.id];

@@ -39,6 +39,7 @@ type DocumentProseProps = Omit<ComponentPropsWithRef<'div'>, 'className'> & {
   collapsed?: boolean;
 };
 
+/** Styles rendered plan and workflow documents, including their code blocks. */
 export function DocumentProse({
   variant = 'published',
   replay,

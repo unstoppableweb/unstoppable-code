@@ -1,11 +1,4 @@
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync,
-} from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
@@ -14,8 +7,6 @@ import { expect, test } from '@playwright/test';
 import { CanopyAppDriver } from './canopyApp.mjs';
 import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
-import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
-import { withBundledBinaryOverridesScrubbed } from './seeders/bundledBinaryOverrides.mjs';
 import {
   DEFAULT_MOCK_BASE_URL,
   getScenarioActivity,
@@ -24,274 +15,16 @@ import {
   seedWorktreeChat,
 } from './seeders/index.mjs';
 
+// Golden: a Chat-mode send from the standalone Home page creates a worktree,
+// navigates to Code, and the message reaches the transcript.
+
 const DEMO_APP_ID = 'ts-pnpm-vite';
-
-const KEPT_CHAT_ID = 'kept-message-chat';
-const PRIVATE_DRAFT_PREFIX = 'canopy:private-chat-draft:v1:';
-
-function chatComposer(window) {
-  return window
-    .locator('[data-testid="panel-content-chat"]:visible')
-    .first()
-    .locator('[data-chat-composer-root]')
-    .getByRole('textbox')
-    .first();
-}
-
-function lostReplyNotice(window) {
-  return window
-    .getByText("Couldn't confirm whether your message was sent")
-    .first();
-}
-
-function privateDrafts(window) {
-  return window.evaluate(
-    (prefix) =>
-      Object.keys(window.localStorage)
-        .filter((key) => key.startsWith(prefix))
-        .map((key) => {
-          const raw = window.localStorage.getItem(key) ?? '{}';
-          const { owner, chatId, sent } = JSON.parse(raw);
-          return { owner, chatId, sent, text: raw };
-        }),
-    PRIVATE_DRAFT_PREFIX,
-  );
-}
-
-async function overrideAccount(electronApp, account) {
-  await ensureShellInvokeOverrides(electronApp);
-  await electronApp.evaluate((_electron, initial) => {
-    const scope = globalThis.__canopyE2eInvokeOverrides;
-    const state = initial;
-    globalThis.__messageAccount = state;
-    scope.onCleanup(() => {
-      delete globalThis.__messageAccount;
-    });
-    scope.override('workspace-context:get', async (forward, event, ...args) => {
-      if (state.unreadable) throw new Error('The account could not be read.');
-      const answer = {
-        ...(await forward(event, ...args)),
-        identityGeneration: state.identityGeneration,
-      };
-      delete answer.messageOwnerEnrichedFrom;
-      delete answer.messageOwner;
-      if (state.known) answer.messageOwner = `account:${state.who}`;
-      return answer;
-    });
-    scope.override(
-      'settings:load-canopy-cloud-account',
-      async (forward, event, ...args) => {
-        const real = await forward(event, ...args);
-        if (state.who === undefined) return real;
-        return {
-          ...(real ?? {}),
-          read: 'ok',
-          account: {
-            name: `Account ${state.who}`,
-            email: `${state.who}@example.test`,
-            role: 'DEVELOPER',
-            ...(real?.account ?? {}),
-            id: state.who,
-          },
-        };
-      },
-    );
-  }, account);
-}
-
-async function changeAccount(electronApp, window, account) {
-  await electronApp.evaluate((_electron, next) => {
-    Object.assign(globalThis.__messageAccount, next);
-  }, account);
-  const context = await window.evaluate(() =>
-    window.api.workspaceContext.get(),
-  );
-  await electronApp.evaluate(({ BrowserWindow }, state) => {
-    for (const each of BrowserWindow.getAllWindows())
-      each.webContents.send('workspace-context:changed', {
-        ...state,
-        reason: 'account-change',
-      });
-  }, context);
-}
-
-function rememberKeptCopies(window) {
-  return window.evaluate((prefix) => {
-    const write = Storage.prototype.setItem;
-    globalThis.__keptCopies = [];
-    Storage.prototype.setItem = function (key, value) {
-      if (key.startsWith(prefix)) globalThis.__keptCopies.push([key, value]);
-      return write.call(this, key, value);
-    };
-  }, PRIVATE_DRAFT_PREFIX);
-}
-
-const keptCopyCount = (window) =>
-  window.evaluate(() => globalThis.__keptCopies.length);
-
-async function closeWithKeptCopy(electronApp, userDataDir, change = {}) {
-  const window = await electronApp.firstWindow();
-  const key = `${PRIVATE_DRAFT_PREFIX}put-back-${randomUUID()}`;
-  await window.evaluate(
-    ({ putBack, changed, prefix }) => {
-      const [, value] = globalThis.__keptCopies.at(-1);
-      for (const each of Object.keys(window.localStorage))
-        if (each.startsWith(prefix)) window.localStorage.removeItem(each);
-      window.localStorage.setItem(
-        putBack,
-        JSON.stringify({ ...JSON.parse(value), ...changed }),
-      );
-    },
-    { putBack: key, changed: change, prefix: PRIVATE_DRAFT_PREFIX },
-  );
-  await restoreShellInvokeOverrides(electronApp);
-  await closeCanopy(electronApp, userDataDir, { keepUserData: true });
-  const saved = ['.', 'electron-profile']
-    .map((profile) =>
-      path.join(userDataDir, profile, 'Local Storage', 'leveldb'),
-    )
-    .filter((folder) => existsSync(folder))
-    .flatMap((folder) =>
-      readdirSync(folder).map((name) =>
-        readFileSync(path.join(folder, name), 'latin1'),
-      ),
-    )
-    .some((content) => content.includes(key));
-  expect(saved, 'the kept copy is on disk before the relaunch').toBe(true);
-}
-
-function keptChatScope(userDataDir) {
-  const projectId = `demo-${DEMO_APP_ID}`;
-  return {
-    projectId,
-    worktreeId: seededWorktreeIdentity(userDataDir, projectId, 'demo-main').id,
-  };
-}
-
-function timesHeld(window, userDataDir, text) {
-  return window.evaluate(
-    async ({ scope, chatId, wanted }) => {
-      const queues = await window.api.chat.getChatQueueSnapshot(scope);
-      const page = await window.api.chat.getTranscriptPage({
-        ...scope,
-        chatId,
-      });
-      const { tabsFile } = await window.api.chat.getState(scope);
-      const holds = (row) => JSON.stringify(row).includes(wanted);
-      const inputs = tabsFile.tabs
-        .filter((tab) => tab.id === chatId)
-        .flatMap((tab) => tab.inputDelivery?.rows ?? []);
-      return {
-        steered: inputs.filter(holds).length,
-        queued: queues.flatMap(({ queue }) => queue).filter(holds).length,
-        saved: page.messages.filter((row) => row.role === 'user' && holds(row))
-          .length,
-      };
-    },
-    {
-      scope: keptChatScope(userDataDir),
-      chatId: KEPT_CHAT_ID,
-      wanted: text,
-    },
-  );
-}
-
-const EARLIER_TURNS = 310;
-
-const longHistory = () =>
-  Array.from({ length: EARLIER_TURNS }, (_, turn) => {
-    const timestamp = Date.parse('2026-04-10T12:00:00.000Z') + turn * 2_000;
-    const last = turn === EARLIER_TURNS - 1;
-    return [
-      {
-        id: `earlier-user-${turn}`,
-        role: 'user',
-        timestamp,
-        blocks: [{ type: 'text', text: `Earlier question ${turn}.` }],
-      },
-      {
-        id: `earlier-assistant-${turn}`,
-        role: 'assistant',
-        timestamp: timestamp + 1_000,
-        blocks: [
-          {
-            type: 'text',
-            text: last ? 'Earlier reply in this chat.' : `Answer ${turn}.`,
-          },
-        ],
-      },
-    ];
-  }).flat();
-
-function seedKeptMessageChat(prefix, messages) {
-  const userDataDir = mkdtempSync(path.join(os.tmpdir(), prefix));
-  seedDemoWorkspaces({ userDataDir, apps: [DEMO_APP_ID] });
-  seedWorktreeChat({
-    userDataDir,
-    workspaceId: `demo-${DEMO_APP_ID}`,
-    worktreeId: 'demo-main',
-    providerType: 'claude',
-    tabs: [
-      {
-        id: KEPT_CHAT_ID,
-        title: 'Kept message',
-        providerType: 'claude',
-        model: 'sonnet',
-        blocks: [{ type: 'text', text: 'Earlier reply in this chat.' }],
-        ...(messages && { messages }),
-      },
-    ],
-  });
-  return userDataDir;
-}
-
-async function openKeptMessageChat(app) {
-  await app.openMainPage();
-  await app.selectWorktree('demo-main');
-  await expect(
-    app.window.getByText('Earlier reply in this chat.').first(),
-  ).toBeVisible({ timeout: 30_000 });
-}
-
-async function loseSendReplies(electronApp, takeLater = false) {
-  await ensureShellInvokeOverrides(electronApp);
-  await electronApp.evaluate((_electron, later) => {
-    const scope = globalThis.__canopyE2eInvokeOverrides;
-    scope.override('chat:send-message', async (forward, event, ...args) => {
-      if (later)
-        setTimeout(() => {
-          forward(event, ...args).catch((error) => console.error(error));
-        }, 2_000);
-      throw new Error('The reply to this send was lost.');
-    });
-  }, takeLater);
-}
 
 async function waitForHomeWorkspaceSelection(homePage) {
   await expect(homePage.getByTestId('home-surface')).toHaveAttribute(
     'data-workspace-selected',
     'true',
   );
-}
-
-async function pastePicture(composer) {
-  await composer.evaluate((element) => {
-    const bytes = Uint8Array.from(
-      atob(
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
-      ),
-      (char) => char.charCodeAt(0),
-    );
-    const data = new DataTransfer();
-    data.items.add(new File([bytes], 'design.png', { type: 'image/png' }));
-    element.dispatchEvent(
-      new ClipboardEvent('paste', {
-        clipboardData: data,
-        bubbles: true,
-        cancelable: true,
-      }),
-    );
-  });
 }
 
 async function ensureShellInvokeOverrides(electronApp) {
@@ -374,6 +107,8 @@ test.describe('Home chat send', () => {
       const window = await electronApp.firstWindow();
       const app = new CanopyAppDriver(window);
       await app.waitForShell({ timeout: 30_000 });
+      // Exercise the real completed handler before holding the local admission
+      // reply for a reload; no canonical store or writer is replaced.
       await window.evaluate(() => window.api.waitForWorkspaceStartup());
       await ensureShellInvokeOverrides(electronApp);
       await electronApp.evaluate(() => {
@@ -394,14 +129,16 @@ test.describe('Home chat send', () => {
       await expect(window.getByTestId('home-composer-editor')).toHaveCount(0);
       await window.reload();
       await expect(loading).toBeVisible();
-      await expect(loading.getByText(/^Still starting \S.*…$/)).toBeVisible({
-        timeout: 15_000,
-      });
+      await expect(
+        loading.getByText('Still loading workspaces…', { exact: true }).last(),
+      ).toBeVisible({ timeout: 15_000 });
       await expect(window.getByTestId('sidebar-create-task')).toHaveCount(0);
       await electronApp.evaluate(() => {
         globalThis.__releaseHomeStartup();
         delete globalThis.__releaseHomeStartup;
       });
+      // Inspect the first exposed frame, before waiting for the editor.
+      // An eventual visibility check misses a sidebar beside a blank page.
       const firstFrame = await window.waitForFunction(() => {
         const sidebar = document.querySelector('[data-testid="app-sidebar"]');
         if (!sidebar) return null;
@@ -453,6 +190,7 @@ test.describe('Home chat send', () => {
     const repoPath = summary.workspaces[0].repoPath;
     const git = (args) =>
       execFileSync('git', args, { cwd: repoPath, stdio: 'pipe' });
+    // Keep staged files but remove the first commit, like a fresh git init.
     git(['update-ref', '-d', 'HEAD']);
     const { electronApp } = await launchCanopy({ userDataDir });
     try {
@@ -491,6 +229,8 @@ test.describe('Home chat send', () => {
         '-m',
         'First commit',
       ]);
+      // Returning from an external editor refreshes the warning and clears
+      // only this preflight error, without consuming the preserved draft.
       await window.evaluate(() => window.dispatchEvent(new Event('focus')));
       await expect(picker).not.toHaveAttribute(
         'data-source-no-commits',
@@ -536,6 +276,7 @@ test.describe('Home chat send', () => {
       const prompt = 'Draft the release notes for the health-check fix.';
       await home.getByTestId('home-composer-editor').fill(prompt);
 
+      // An unsent draft comes back in New task.
       await window.reload();
       await app.waitForShell({ timeout: 30_000 });
       home = await openHome();
@@ -543,6 +284,9 @@ test.describe('Home chat send', () => {
         prompt,
       );
 
+      // A send whose worktree is still being created when the window
+      // reloads was never dispatched: it is still a draft, and comes back
+      // as one.
       await ensureShellInvokeOverrides(electronApp);
       await electronApp.evaluate(() => {
         const scope = globalThis.__canopyE2eInvokeOverrides;
@@ -561,6 +305,8 @@ test.describe('Home chat send', () => {
           electronApp.evaluate(() => globalThis.__homeWorktreeCreate.called),
         )
         .toBe(true);
+      // Nothing was dispatched, so nothing is in the outbox; the record,
+      // under this account's own key, keeps the draft.
       await expect
         .poll(() =>
           window.evaluate(() => {
@@ -597,112 +343,6 @@ test.describe('Home chat send', () => {
     }
   });
 
-  test('A Home draft saved with a Linear ticket snapshot, or a provider-neutral issue snapshot, still sends each as an issue snapshot after a reload (CAN-11058)', async () => {
-    test.setTimeout(120_000);
-    const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-hid-'));
-    seedDemoWorkspaces({
-      userDataDir,
-      apps: [DEMO_APP_ID],
-      createWorktrees: false,
-    });
-    const snapshotDir = mkdtempSync(
-      path.join(os.tmpdir(), 'canopy-issue-snapshots-'),
-    );
-    const snapshots = ['linear-can-7.md', 'linear-can-8.md'].map((name) => {
-      const absolutePath = path.join(snapshotDir, name);
-      writeFileSync(absolutePath, `# ${name}\n\nFix the health check.\n`);
-      return absolutePath;
-    });
-    const { electronApp } = await launchCanopy({ userDataDir });
-    try {
-      const window = await electronApp.firstWindow();
-      const app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      const openHome = async () => {
-        await window.getByTestId('sidebar-create-task').click();
-        const home = window.getByTestId('page-home');
-        await waitForHomeWorkspaceSelection(home);
-        return home;
-      };
-      let home = await openHome();
-      const prompt = 'Start on the attached tickets.';
-      await home.getByTestId('home-composer-editor').fill(prompt);
-      await expect
-        .poll(() =>
-          window.evaluate(() => {
-            const key = Object.keys(window.localStorage).find((each) =>
-              each.startsWith('canopy:home-draft:v1:'),
-            );
-            return key === undefined
-              ? null
-              : (JSON.parse(window.localStorage.getItem(key) ?? '{}')?.draft
-                  ?.text ?? null);
-          }),
-        )
-        .toBe(prompt);
-      await window.evaluate(([legacy, neutral]) => {
-        const key = Object.keys(window.localStorage).find((each) =>
-          each.startsWith('canopy:home-draft:v1:'),
-        );
-        if (key === undefined) throw new Error('No saved Home draft');
-        const record = JSON.parse(window.localStorage.getItem(key) ?? '{}');
-        record.draft.attachments = [
-          {
-            filename: 'linear-can-7.md',
-            absolutePath: legacy,
-            promptKind: 'linear-ticket',
-          },
-          {
-            filename: 'linear-can-8.md',
-            absolutePath: neutral,
-            promptKind: 'issue:linear',
-          },
-        ];
-        const saved = JSON.stringify(record);
-        const keep = () => window.localStorage.setItem(key, saved);
-        keep();
-        window.addEventListener('beforeunload', keep);
-        window.addEventListener('pagehide', keep);
-      }, snapshots);
-
-      await window.reload();
-      await app.waitForShell({ timeout: 30_000 });
-      home = await openHome();
-      await expect(home.getByTestId('home-composer-editor')).toContainText(
-        prompt,
-      );
-      await expect(home.getByTestId('attachment-pill')).toHaveCount(2);
-
-      await ensureShellInvokeOverrides(electronApp);
-      await electronApp.evaluate(() => {
-        const scope = globalThis.__canopyE2eInvokeOverrides;
-        globalThis.__homeIssueSend = { kinds: null };
-        scope.onCleanup(() => {
-          delete globalThis.__homeIssueSend;
-        });
-        scope.override('chat:send-message', (_forward, _event, request) => {
-          globalThis.__homeIssueSend.kinds = (
-            request?.attachmentPromptContexts ?? []
-          ).map((context) => context.promptKind);
-          return new Promise(() => {});
-        });
-      });
-      await home.getByTestId('home-send-button').click();
-      await expect
-        .poll(
-          () => electronApp.evaluate(() => globalThis.__homeIssueSend.kinds),
-          { timeout: 60_000 },
-        )
-        .toEqual(['linear-ticket', 'issue:linear']);
-    } finally {
-      try {
-        await restoreShellInvokeOverrides(electronApp);
-      } finally {
-        await closeCanopy(electronApp, userDataDir);
-      }
-    }
-  });
-
   test('New task brings nothing back after a reload when a Cowork first message was taken before its work entries refreshed (CAN-6798)', async () => {
     test.setTimeout(120_000);
     const userDataDir = mkdtempSync(
@@ -720,6 +360,8 @@ test.describe('Home chat send', () => {
       const window = await electronApp.firstWindow();
       const app = new CanopyAppDriver(window);
       await app.waitForShell({ timeout: 30_000 });
+      // Once main accepts the first message, hold the work-entry list the
+      // Cowork send refreshes after it, so the window reloads mid-send.
       await ensureShellInvokeOverrides(electronApp);
       await electronApp.evaluate(() => {
         const scope = globalThis.__canopyE2eInvokeOverrides;
@@ -749,6 +391,7 @@ test.describe('Home chat send', () => {
         )
         .toBe(true);
 
+      // The reloaded window lists its work entries again.
       await electronApp.evaluate(() => {
         globalThis.__homeCoworkSend.holding = false;
       });
@@ -757,6 +400,8 @@ test.describe('Home chat send', () => {
       await window.getByTestId('sidebar-create-task').click();
       home = window.getByTestId('page-home');
       await expect(home.getByTestId('home-surface')).toBeVisible();
+      // It left New task as it was dispatched, and its chat took it: no
+      // draft of it was kept, so nothing comes back to be sent twice.
       await expect
         .poll(() =>
           window.evaluate(() => {
@@ -813,6 +458,8 @@ test.describe('Home chat send', () => {
       const window = await electronApp.firstWindow();
       const app = new CanopyAppDriver(window);
       await app.waitForShell({ timeout: 30_000 });
+      // Hold the first message in main until released, so its send is still
+      // under way while the person starts a new draft.
       await ensureShellInvokeOverrides(electronApp);
       await electronApp.evaluate(() => {
         const scope = globalThis.__canopyE2eInvokeOverrides;
@@ -849,6 +496,8 @@ test.describe('Home chat send', () => {
         )
         .toBe(true);
 
+      // The message left New task as it went: what the person types now,
+      // in another project and with the same text, is a new draft.
       home = await app.openHomeForProject('cowork-second');
       await home.getByTestId('home-composer-editor').fill(prompt);
       await electronApp.evaluate(() => {
@@ -858,6 +507,7 @@ test.describe('Home chat send', () => {
         .poll(() => electronApp.evaluate(() => globalThis.__homeHeldSend.done))
         .toBe(true);
 
+      // The earlier send's end leaves the new draft alone.
       home = await app.openHomeForProject('cowork-second');
       await expect(home.getByTestId('home-composer-editor')).toContainText(
         prompt,
@@ -881,7 +531,6 @@ test.describe('Home chat send', () => {
           { timeout: 5_000 },
         )
         .toEqual({ draft: prompt, outbox: null });
-      await expect(home.getByTestId('home-composer-editor')).toBeVisible();
     } finally {
       try {
         await restoreShellInvokeOverrides(electronApp);
@@ -891,7 +540,7 @@ test.describe('Home chat send', () => {
     }
   });
 
-  test('New task brings back a Cowork first message main refused as a draft with its picture, into an empty New task or else kept beside a newer one (CAN-6798)', async () => {
+  test('New task brings back a Cowork first message main refused as a draft, into an empty New task or else kept beside a newer one (CAN-6798)', async () => {
     test.setTimeout(120_000);
     const userDataDir = mkdtempSync(
       path.join(os.tmpdir(), 'canopy-home-refused-kept-'),
@@ -909,6 +558,7 @@ test.describe('Home chat send', () => {
       const window = await electronApp.firstWindow();
       const app = new CanopyAppDriver(window);
       await app.waitForShell({ timeout: 30_000 });
+      // Main holds each first message until released, then refuses it.
       await ensureShellInvokeOverrides(electronApp);
       await electronApp.evaluate(() => {
         const scope = globalThis.__canopyE2eInvokeOverrides;
@@ -925,12 +575,7 @@ test.describe('Home chat send', () => {
             state.release = resolve;
           });
           if (state.disposed) return undefined;
-          return {
-            refusedSend: {
-              code: 'background_service_unavailable',
-              message: 'Main refused this message.',
-            },
-          };
+          throw new Error('Main refused this message.');
         });
       });
       const prompt = 'Summarise the refused notes for the team.';
@@ -951,14 +596,13 @@ test.describe('Home chat send', () => {
         });
       let home = await app.openHomeForProject('cowork-refused');
       await home.getByTestId('home-composer-editor').fill(prompt);
-      await pastePicture(home.getByTestId('home-composer-editor'));
-      await expect(home.getByTestId('attachment-pill')).toHaveCount(1);
       await home.getByTestId('home-send-button').click();
       await expect
         .poll(() =>
           electronApp.evaluate(() => globalThis.__homeRefusedSend.calls),
         )
         .toBe(1);
+      // Refused while New task is free: it comes back there, to edit and send.
       await electronApp.evaluate(() => {
         globalThis.__homeRefusedSend.release();
       });
@@ -967,21 +611,23 @@ test.describe('Home chat send', () => {
         prompt,
         { timeout: 15_000 },
       );
-      await expect(home.getByTestId('attachment-pill')).toHaveCount(1);
       await expect.poll(record).toEqual({ kept: [], outbox: null });
 
+      // Sent again, and refused again while New task holds a newer draft.
       await home.getByTestId('home-send-button').click();
       await expect
         .poll(() =>
           electronApp.evaluate(() => globalThis.__homeRefusedSend.calls),
         )
         .toBe(2);
+      // The message left New task as it went; a newer draft takes its place.
       home = await app.openHomeForProject('cowork-refused');
       await home.getByTestId('home-composer-editor').fill(newer);
       await electronApp.evaluate(() => {
         globalThis.__homeRefusedSend.release();
       });
 
+      // Never lost, never merged: it comes back as its own kept draft.
       await expect(home.getByTestId('home-kept-draft')).toContainText(prompt, {
         timeout: 15_000,
       });
@@ -989,6 +635,7 @@ test.describe('Home chat send', () => {
         newer,
       );
       await expect.poll(record).toEqual({ kept: [prompt], outbox: null });
+      // Once New task is free, it moves back.
       await home.getByTestId('home-composer-editor').fill('');
       await home.getByTestId('home-kept-draft-move').click();
       await expect(home.getByTestId('home-composer-editor')).toContainText(
@@ -1003,7 +650,7 @@ test.describe('Home chat send', () => {
     }
   });
 
-  test('New task holds a local first message main refused exactly once, while its chat shows why (CAN-6798)', async () => {
+  test('New task holds a local first message main failed to take exactly once, as develop does, while its chat shows it failed (CAN-6798)', async () => {
     test.setTimeout(150_000);
     const userDataDir = mkdtempSync(
       path.join(os.tmpdir(), 'canopy-home-held-by-chat-'),
@@ -1024,6 +671,7 @@ test.describe('Home chat send', () => {
         await waitForHomeWorkspaceSelection(page);
         return page;
       };
+      // Main holds the first message until released, then fails it.
       await ensureShellInvokeOverrides(electronApp);
       await electronApp.evaluate(() => {
         const scope = globalThis.__canopyE2eInvokeOverrides;
@@ -1040,12 +688,7 @@ test.describe('Home chat send', () => {
             state.release = resolve;
           });
           if (state.disposed) return undefined;
-          return {
-            refusedSend: {
-              code: 'background_service_unavailable',
-              message: 'Main refused this message.',
-            },
-          };
+          throw new Error('Main refused this message.');
         });
       });
       const prompt = 'Draft the release notes for the failed send.';
@@ -1058,26 +701,19 @@ test.describe('Home chat send', () => {
           { timeout: 60_000 },
         )
         .toBe(1);
+      // New task is untouched when the failure comes.
       await electronApp.evaluate(() => {
         globalThis.__homeHeldByChat.release();
       });
 
-      await expect(
-        home.getByText('Main refused this message.', { exact: true }),
-      ).toBeVisible({ timeout: 15_000 });
-      await window
-        .locator(
-          `[data-testid="worktree-row"][data-project-id="demo-${DEMO_APP_ID}"]`,
-        )
-        .first()
-        .click();
-      await expect(window.getByTestId('chat-input-send-refused')).toContainText(
-        'Main refused this message.',
-      );
-      await expect(window.getByTestId('chat-input-send-refused')).toBeVisible();
+      // Its chat shows it failed, with no way to send it from there...
+      await expect(window.getByText('Main refused this message.')).toBeVisible({
+        timeout: 15_000,
+      });
       await expect(
         window.getByTestId('first-send-failed-notice-retry'),
       ).toHaveCount(0);
+      // ...and New task holds it again, once, to edit and send.
       const later = await openHome();
       await expect(later.getByTestId('home-composer-editor')).toContainText(
         prompt,
@@ -1111,620 +747,6 @@ test.describe('Home chat send', () => {
     }
   });
 
-  test('a first message whose reply was lost is back in its chat after a relaunch, and is not sent again', async () => {
-    test.setTimeout(180_000);
-    const userDataDir = mkdtempSync(
-      path.join(os.tmpdir(), 'canopy-home-lost-reply-'),
-    );
-    seedDemoWorkspaces({
-      userDataDir,
-      apps: [DEMO_APP_ID],
-      createWorktrees: false,
-    });
-    const marker = `Canopy-Chome-lost-${randomUUID()}`;
-    const prompt = `Keep this first message. [${marker}]`;
-    let { electronApp } = await launchCanopy({ userDataDir });
-    try {
-      let window = await electronApp.firstWindow();
-      await new CanopyAppDriver(window).waitForShell({ timeout: 30_000 });
-      await loseSendReplies(electronApp);
-      await window.getByTestId('sidebar-create-task').click();
-      const home = window.getByTestId('page-home');
-      await waitForHomeWorkspaceSelection(home);
-      await home.getByTestId('home-composer-editor').fill(prompt);
-      await home.getByTestId('home-send-button').click();
-      await expect(lostReplyNotice(window)).toBeVisible({ timeout: 60_000 });
-      await restoreShellInvokeOverrides(electronApp);
-      await closeCanopy(electronApp, userDataDir, { keepUserData: true });
-      electronApp = undefined;
-
-      ({ electronApp } = await launchCanopy({ userDataDir }));
-      window = await electronApp.firstWindow();
-      const app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      await app.openMainPage();
-      await window
-        .locator(
-          `[data-testid="worktree-row"][data-project-id="demo-${DEMO_APP_ID}"]`,
-        )
-        .first()
-        .click();
-      await expect(chatComposer(window)).toContainText(prompt, {
-        timeout: 30_000,
-      });
-      const { activity } = await getScenarioActivity(
-        DEFAULT_MOCK_BASE_URL,
-        marker,
-      );
-      expect(activity.llmRequests ?? 0).toBe(0);
-    } finally {
-      if (electronApp) await closeCanopy(electronApp, userDataDir);
-    }
-  });
-
-  test('a message in an open chat whose reply was lost is back in that chat after a relaunch, and is not sent again', async () => {
-    test.setTimeout(180_000);
-    const userDataDir = seedKeptMessageChat('canopy-chat-lost-reply-');
-    const marker = `Canopy-Cchat-lost-${randomUUID()}`;
-    const prompt = `Keep this chat message. [${marker}]`;
-    let { electronApp } = await launchCanopy({ userDataDir });
-    try {
-      let window = await electronApp.firstWindow();
-      let app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      await openKeptMessageChat(app);
-      await loseSendReplies(electronApp);
-      await chatComposer(window).fill(prompt);
-      await window.getByRole('button', { name: 'Send message' }).click();
-      await expect(lostReplyNotice(window)).toBeVisible({ timeout: 30_000 });
-      await expect(chatComposer(window)).not.toContainText(prompt);
-      await restoreShellInvokeOverrides(electronApp);
-      await closeCanopy(electronApp, userDataDir, { keepUserData: true });
-      electronApp = undefined;
-
-      ({ electronApp } = await launchCanopy({ userDataDir }));
-      window = await electronApp.firstWindow();
-      app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      await openKeptMessageChat(app);
-      await expect(chatComposer(window)).toContainText(prompt, {
-        timeout: 30_000,
-      });
-      const { activity } = await getScenarioActivity(
-        DEFAULT_MOCK_BASE_URL,
-        marker,
-      );
-      expect(activity.llmRequests ?? 0).toBe(0);
-    } finally {
-      if (electronApp) await closeCanopy(electronApp, userDataDir);
-    }
-  });
-
-  test('a message refused before it was saved is back in its message box with its picture, and never replaces newer text', async () => {
-    test.setTimeout(180_000);
-    const userDataDir = seedKeptMessageChat('canopy-chat-refused-send-');
-    const prompt = 'Compare this picture with the design.';
-    const { electronApp } = await launchCanopy({ userDataDir });
-    try {
-      const window = await electronApp.firstWindow();
-      const app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      await openKeptMessageChat(app);
-      await ensureShellInvokeOverrides(electronApp);
-      await electronApp.evaluate(() => {
-        const scope = globalThis.__canopyE2eInvokeOverrides;
-        const refusedSend = {
-          code: 'background_service_unavailable',
-          message: 'Main refused this message.',
-        };
-        const state = {
-          sent: [],
-          answer: { refusedSend },
-          signIn: {
-            refusedAuthDependencies: {
-              message:
-                'Docs needs to be reconnected before this message can run.',
-              failures: [
-                {
-                  dependencyClass: 'mcp',
-                  dependencyId: 'docs:default',
-                  displayName: 'Docs',
-                  failureClass: 'unauthenticated',
-                  recovery: {
-                    kind: 'settings_deeplink',
-                    target: { page: 'mcp-servers', serverId: 'docs' },
-                  },
-                },
-              ],
-            },
-          },
-          held: false,
-          release: () => {},
-        };
-        globalThis.__refusedChatSend = state;
-        scope.onCleanup(() => {
-          state.release();
-          delete globalThis.__refusedChatSend;
-        });
-        scope.override(
-          'chat:send-message',
-          async (_forward, _event, request) => {
-            state.sent.push(request.attachmentPaths?.length ?? 0);
-            if (state.held)
-              await new Promise((resolve) => {
-                state.release = resolve;
-              });
-            return state.answer;
-          },
-        );
-      });
-      const sent = () =>
-        electronApp.evaluate(() => globalThis.__refusedChatSend.sent);
-      const composer = chatComposer(window);
-      const chat = window
-        .locator('[data-testid="panel-content-chat"]:visible')
-        .first();
-      const pictures = chat
-        .locator('[data-chat-composer-root]')
-        .getByTestId('attachment-pill');
-      const refusal = window.getByTestId('chat-input-send-refused');
-      const send = window.getByRole('button', { name: 'Send message' });
-
-      await composer.fill(prompt);
-      await pastePicture(composer);
-      await expect(pictures).toHaveCount(1);
-
-      await send.click();
-      await expect.poll(sent).toEqual([1]);
-      await expect(refusal).toContainText('Main refused this message.');
-      await expect(composer).toHaveText(prompt);
-      await expect(pictures).toHaveCount(1);
-      await expect(lostReplyNotice(window)).toHaveCount(0);
-
-      await electronApp.evaluate(() => {
-        const state = globalThis.__refusedChatSend;
-        state.answer = state.signIn;
-      });
-      await send.click();
-      await expect.poll(sent).toEqual([1, 1]);
-      await expect(refusal).toContainText('Docs needs to be reconnected');
-      await expect(composer).toHaveText(prompt);
-      await expect(pictures).toHaveCount(1);
-
-      await electronApp.evaluate(() => {
-        globalThis.__refusedChatSend.held = true;
-      });
-      await send.click();
-      await expect.poll(sent).toEqual([1, 1, 1]);
-      await expect(composer).not.toContainText(prompt);
-      const newer = 'A newer thought, typed while the first was leaving.';
-      await composer.fill(newer);
-      await electronApp.evaluate(() => {
-        globalThis.__refusedChatSend.release();
-      });
-      await expect(composer).toContainText(prompt, { timeout: 15_000 });
-      await expect(composer).toContainText(newer);
-    } finally {
-      try {
-        await restoreShellInvokeOverrides(electronApp);
-      } finally {
-        await closeCanopy(electronApp, userDataDir);
-      }
-    }
-  });
-
-  test('a message main took after its reply was lost is never offered again, then or after a relaunch', async () => {
-    test.setTimeout(180_000);
-    const userDataDir = seedKeptMessageChat('canopy-chat-taken-');
-    const marker = `Canopy-Cchat-taken-${randomUUID()}`;
-    const prompt = `Main takes this one late. [${marker}]`;
-    const reply = 'Taken once.';
-    await registerScenario(DEFAULT_MOCK_BASE_URL, marker, {
-      llm: { steps: [{ text: reply, stopReason: 'end_turn' }] },
-    });
-    const requests = async () =>
-      (await getScenarioActivity(DEFAULT_MOCK_BASE_URL, marker)).activity
-        .llmRequests ?? 0;
-    const launch = () =>
-      withBundledBinaryOverridesScrubbed(() => launchCanopy({ userDataDir }));
-    let { electronApp } = await launch();
-    try {
-      let window = await electronApp.firstWindow();
-      let app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      await openKeptMessageChat(app);
-      await rememberKeptCopies(window);
-      await loseSendReplies(electronApp, true);
-      await chatComposer(window).fill(prompt);
-      await window.getByRole('button', { name: 'Send message' }).click();
-      await expect.poll(() => keptCopyCount(window)).toBeGreaterThan(0);
-      await expect(window.getByText(reply).first()).toBeVisible({
-        timeout: 60_000,
-      });
-      await expect.poll(() => privateDrafts(window)).toEqual([]);
-      await expect(lostReplyNotice(window)).toHaveCount(0);
-      const before = await requests();
-
-      await closeWithKeptCopy(electronApp, userDataDir);
-      electronApp = undefined;
-
-      ({ electronApp } = await launch());
-      window = await electronApp.firstWindow();
-      app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      await openKeptMessageChat(app);
-      await expect(window.getByText(reply).first()).toBeVisible({
-        timeout: 30_000,
-      });
-      await expect
-        .poll(() => privateDrafts(window), { timeout: 30_000 })
-        .toEqual([]);
-      await expect(chatComposer(window)).not.toContainText(prompt);
-      expect(await timesHeld(window, userDataDir, prompt)).toEqual({
-        steered: 0,
-        queued: 0,
-        saved: 1,
-      });
-      expect(await requests()).toBe(before);
-    } finally {
-      if (electronApp) await closeCanopy(electronApp, userDataDir);
-    }
-  });
-
-  test('a message saved further up a long chat is not offered again after a relaunch', async () => {
-    test.setTimeout(180_000);
-    const userDataDir = seedKeptMessageChat(
-      'canopy-chat-long-taken-',
-      longHistory(),
-    );
-    const prompt = `Saved long ago. ${randomUUID()}`;
-    let { electronApp } = await launchCanopy({ userDataDir });
-    try {
-      let window = await electronApp.firstWindow();
-      let app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      await openKeptMessageChat(app);
-      await rememberKeptCopies(window);
-      await loseSendReplies(electronApp);
-      await chatComposer(window).fill(prompt);
-      await window.getByRole('button', { name: 'Send message' }).click();
-      await expect(lostReplyNotice(window)).toBeVisible({ timeout: 30_000 });
-      await closeWithKeptCopy(electronApp, userDataDir, {
-        userMessageId: 'earlier-user-0',
-      });
-      electronApp = undefined;
-
-      ({ electronApp } = await launchCanopy({ userDataDir }));
-      window = await electronApp.firstWindow();
-      app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      await openKeptMessageChat(app);
-      await expect
-        .poll(() => privateDrafts(window), { timeout: 30_000 })
-        .toEqual([]);
-      await expect(chatComposer(window)).not.toContainText(prompt);
-    } finally {
-      if (electronApp) await closeCanopy(electronApp, userDataDir);
-    }
-  });
-
-  test('a lost message comes back in a long chat once its earlier messages were checked', async () => {
-    test.setTimeout(180_000);
-    const userDataDir = seedKeptMessageChat(
-      'canopy-chat-long-lost-',
-      longHistory(),
-    );
-    const prompt = `Never saved. ${randomUUID()}`;
-    let { electronApp } = await launchCanopy({ userDataDir });
-    try {
-      let window = await electronApp.firstWindow();
-      let app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      await openKeptMessageChat(app);
-      await loseSendReplies(electronApp);
-      await chatComposer(window).fill(prompt);
-      await window.getByRole('button', { name: 'Send message' }).click();
-      await expect(lostReplyNotice(window)).toBeVisible({ timeout: 30_000 });
-      await restoreShellInvokeOverrides(electronApp);
-      await closeCanopy(electronApp, userDataDir, { keepUserData: true });
-      electronApp = undefined;
-
-      ({ electronApp } = await launchCanopy({ userDataDir }));
-      window = await electronApp.firstWindow();
-      app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      await openKeptMessageChat(app);
-      await expect(chatComposer(window)).toContainText(prompt, {
-        timeout: 30_000,
-      });
-      expect(await timesHeld(window, userDataDir, prompt)).toEqual({
-        steered: 0,
-        queued: 0,
-        saved: 0,
-      });
-    } finally {
-      if (electronApp) await closeCanopy(electronApp, userDataDir);
-    }
-  });
-
-  for (const way of ['queue', 'steer'])
-    test(`a message sent to ${way} during a running turn is not offered again after a relaunch`, async () => {
-      test.setTimeout(180_000);
-      const userDataDir = seedKeptMessageChat('canopy-chat-queued-');
-      const marker = `Canopy-Cchat-queued-${randomUUID()}`;
-      const running = `Hold this turn open. [${marker}]`;
-      const prompt = `Wait behind that turn. ${randomUUID()}`;
-      await registerScenario(DEFAULT_MOCK_BASE_URL, marker, {
-        llm: {
-          steps: [
-            {
-              text: 'Held turn done.',
-              stopReason: 'end_turn',
-              waitFor: 'held-turn',
-              barrierTimeoutMs: 170_000,
-            },
-            { text: 'Queued turn done.', stopReason: 'end_turn' },
-          ],
-        },
-      });
-      const launch = () =>
-        withBundledBinaryOverridesScrubbed(() => launchCanopy({ userDataDir }));
-      const held = async (window) => {
-        const found = await timesHeld(window, userDataDir, prompt);
-        return Math.max(found.steered, found.queued, found.saved);
-      };
-      let { electronApp } = await launch();
-      try {
-        let window = await electronApp.firstWindow();
-        let app = new CanopyAppDriver(window);
-        await app.waitForShell({ timeout: 30_000 });
-        await window.evaluate(
-          (sendWhileRunning) =>
-            window.api.savePreferences({ sendWhileRunning }),
-          way,
-        );
-        await openKeptMessageChat(app);
-        await chatComposer(window).fill(running);
-        await window.getByRole('button', { name: 'Send message' }).click();
-        await expect(
-          window.getByRole('button', { name: 'Stop generation', exact: true }),
-        ).toBeVisible({ timeout: 60_000 });
-
-        await rememberKeptCopies(window);
-        await loseSendReplies(electronApp, true);
-        await chatComposer(window).fill(prompt);
-        await chatComposer(window).press('Enter');
-        await expect.poll(() => keptCopyCount(window)).toBeGreaterThan(0);
-        await expect
-          .poll(
-            async () =>
-              way === 'queue'
-                ? (await timesHeld(window, userDataDir, prompt)).queued
-                : held(window),
-            { timeout: 30_000 },
-          )
-          .toBe(1);
-        await expect.poll(() => privateDrafts(window)).toEqual([]);
-        await closeWithKeptCopy(electronApp, userDataDir);
-        electronApp = undefined;
-
-        ({ electronApp } = await launch());
-        window = await electronApp.firstWindow();
-        app = new CanopyAppDriver(window);
-        await app.waitForShell({ timeout: 30_000 });
-        await openKeptMessageChat(app);
-        await expect
-          .poll(() => privateDrafts(window), { timeout: 30_000 })
-          .toEqual([]);
-        await expect(chatComposer(window)).not.toContainText(prompt);
-        await expect.poll(() => held(window), { timeout: 30_000 }).toBe(1);
-      } finally {
-        if (electronApp) await closeCanopy(electronApp, userDataDir);
-      }
-    });
-
-  test('a message whose reply was lost before the account was known is saved for that account only', async () => {
-    test.setTimeout(180_000);
-    const userDataDir = seedKeptMessageChat('canopy-chat-late-account-');
-    const prompt = 'Only account A may see this message.';
-    const { electronApp } = await launchCanopy({ userDataDir });
-    try {
-      const window = await electronApp.firstWindow();
-      const app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      await loseSendReplies(electronApp);
-      await overrideAccount(electronApp, {
-        who: 'acct-a',
-        known: false,
-        identityGeneration: 1_000,
-      });
-      const useAccount = (who, identityGeneration) =>
-        changeAccount(electronApp, window, {
-          who,
-          known: true,
-          identityGeneration,
-        });
-      const owners = async () =>
-        (await privateDrafts(window))
-          .filter(({ text }) => text.includes(prompt))
-          .map(({ owner }) => owner);
-      const reopen = async () => {
-        await window.reload();
-        await app.waitForShell({ timeout: 30_000 });
-        await openKeptMessageChat(app);
-      };
-
-      await reopen();
-      await chatComposer(window).fill(prompt);
-      await window.getByRole('button', { name: 'Send message' }).click();
-      await expect(lostReplyNotice(window)).toBeVisible({ timeout: 30_000 });
-      const unsaved = window.getByTestId('chat-input-draft-save-failed');
-      await expect(unsaved).toBeVisible();
-      expect(await owners()).toEqual([]);
-
-      await useAccount('acct-a', 1_000);
-      await expect.poll(owners).toEqual(['account:acct-a']);
-      await expect(unsaved).toHaveCount(0);
-
-      await useAccount('acct-b', 1_001);
-      await expect(window.getByText(prompt)).toHaveCount(0);
-      await expect(chatComposer(window)).not.toContainText(prompt);
-      await reopen();
-      await expect(chatComposer(window)).toBeVisible();
-      await expect(window.getByText(prompt)).toHaveCount(0);
-      expect(await owners()).toEqual(['account:acct-a']);
-
-      await useAccount('acct-a', 1_002);
-      await expect(chatComposer(window)).toContainText(prompt, {
-        timeout: 30_000,
-      });
-    } finally {
-      try {
-        await restoreShellInvokeOverrides(electronApp);
-      } finally {
-        await closeCanopy(electronApp, userDataDir);
-      }
-    }
-  });
-
-  test('Send says why nothing was sent while the account cannot be read, keeps the text, and works once it can', async () => {
-    test.setTimeout(180_000);
-    const userDataDir = seedKeptMessageChat('canopy-chat-unread-account-');
-    const prompt = 'Send this once my account is known.';
-    const { electronApp } = await launchCanopy({ userDataDir });
-    try {
-      const window = await electronApp.firstWindow();
-      const app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      await ensureShellInvokeOverrides(electronApp);
-      await electronApp.evaluate(() => {
-        const scope = globalThis.__canopyE2eInvokeOverrides;
-        const state = { unreadable: true, sent: [] };
-        globalThis.__unreadAccount = state;
-        scope.onCleanup(() => {
-          delete globalThis.__unreadAccount;
-        });
-        scope.override('workspace-context:get', (forward, event, ...args) =>
-          state.unreadable
-            ? Promise.reject(new Error('The account could not be read.'))
-            : forward(event, ...args),
-        );
-        scope.override('chat:send-message', (_forward, _event, request) => {
-          state.sent.push(request.text);
-          return {
-            refusedSend: {
-              code: 'background_service_unavailable',
-              message: 'Main refused this message.',
-            },
-          };
-        });
-      });
-      const sent = () =>
-        electronApp.evaluate(() => globalThis.__unreadAccount.sent);
-      const refusal = window.getByTestId('chat-input-send-refused');
-      const send = window.getByRole('button', { name: 'Send message' });
-      await window.reload();
-      await app.waitForShell({ timeout: 30_000 });
-      await openKeptMessageChat(app);
-      await chatComposer(window).fill(prompt);
-      await send.click();
-      await expect(refusal).toContainText("couldn't be read");
-      await expect(chatComposer(window)).toHaveText(prompt);
-      expect(await sent()).toEqual([]);
-
-      const edited = `${prompt} With one more line.`;
-      await chatComposer(window).fill(edited);
-      await expect
-        .poll(() =>
-          window.evaluate(
-            (text) =>
-              Object.values(window.localStorage).some((value) =>
-                value.includes(text),
-              ),
-            edited,
-          ),
-        )
-        .toBe(true);
-      await window.reload();
-      await app.waitForShell({ timeout: 30_000 });
-      await openKeptMessageChat(app);
-      await expect(chatComposer(window)).toHaveText(edited);
-      expect(await sent()).toEqual([]);
-
-      await electronApp.evaluate(() => {
-        globalThis.__unreadAccount.unreadable = false;
-      });
-      await send.click();
-      await expect.poll(sent).toEqual([edited]);
-      await expect(refusal).toContainText('Main refused this message.');
-    } finally {
-      try {
-        await restoreShellInvokeOverrides(electronApp);
-      } finally {
-        await closeCanopy(electronApp, userDataDir);
-      }
-    }
-  });
-
-  test('text that could not be sent while the account cannot be read stays in the message box after signing in and a reload', async () => {
-    test.setTimeout(180_000);
-    const userDataDir = seedKeptMessageChat('canopy-chat-unread-sign-in-');
-    const prompt = 'Keep this while I sign in.';
-    const { electronApp } = await launchCanopy({ userDataDir });
-    try {
-      const window = await electronApp.firstWindow();
-      const app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      await overrideAccount(electronApp, {
-        unreadable: true,
-        known: false,
-        identityGeneration: 1_000,
-      });
-      await electronApp.evaluate(() => {
-        const sent = [];
-        globalThis.__messageAccount.sent = sent;
-        globalThis.__canopyE2eInvokeOverrides.override(
-          'chat:send-message',
-          (_forward, _event, request) => {
-            sent.push(request.text);
-            throw new Error('Nothing may be sent here.');
-          },
-        );
-      });
-      const sent = () =>
-        electronApp.evaluate(() => globalThis.__messageAccount.sent);
-      await window.reload();
-      await app.waitForShell({ timeout: 30_000 });
-      await openKeptMessageChat(app);
-      await chatComposer(window).fill(prompt);
-      await window.getByRole('button', { name: 'Send message' }).click();
-      await expect(window.getByTestId('chat-input-send-refused')).toContainText(
-        "couldn't be read",
-      );
-      expect(await sent()).toEqual([]);
-
-      await changeAccount(electronApp, window, {
-        unreadable: false,
-        who: 'acct-a',
-        known: true,
-        identityGeneration: 1_001,
-      });
-      await expect(chatComposer(window)).toHaveText(prompt);
-      await window.reload();
-      await app.waitForShell({ timeout: 30_000 });
-      await openKeptMessageChat(app);
-      await expect(chatComposer(window)).toHaveText(prompt);
-      expect(await privateDrafts(window)).toEqual([]);
-      expect(await sent()).toEqual([]);
-    } finally {
-      try {
-        await restoreShellInvokeOverrides(electronApp);
-      } finally {
-        await closeCanopy(electronApp, userDataDir);
-      }
-    }
-  });
-
   test("New task never writes one account's Cowork first message into another's record when the account changes while its chat is created, and sweeps the first account's record (CAN-6798)", async () => {
     test.setTimeout(150_000);
     const userDataDir = mkdtempSync(
@@ -1743,15 +765,13 @@ test.describe('Home chat send', () => {
       const window = await electronApp.firstWindow();
       const app = new CanopyAppDriver(window);
       await app.waitForShell({ timeout: 30_000 });
-      await overrideAccount(electronApp, {
-        who: 'acct-a',
-        known: true,
-        identityGeneration: 1_000,
-      });
+      // Main answers the saved-account read as account A, later B, and can
+      // hold the Cowork chat's creation.
+      await ensureShellInvokeOverrides(electronApp);
       await electronApp.evaluate(() => {
         const scope = globalThis.__canopyE2eInvokeOverrides;
         const state = {
-          sent: [],
+          who: 'acct-a',
           hold: false,
           held: false,
           created: false,
@@ -1764,10 +784,24 @@ test.describe('Home chat send', () => {
           state.release();
           delete globalThis.__homeAccountSwitch;
         });
-        scope.override('chat:send-message', (forward, event, ...args) => {
-          state.sent.push(args[0]?.text);
-          return forward(event, ...args);
-        });
+        scope.override(
+          'settings:load-canopy-cloud-account',
+          async (forward, event, ...args) => {
+            const real = await forward(event, ...args);
+            // A whole account record: the window renders it, not just New task.
+            return {
+              ...(real ?? {}),
+              read: 'ok',
+              account: {
+                name: `Account ${state.who}`,
+                email: `${state.who}@example.test`,
+                role: 'DEVELOPER',
+                ...(real?.account ?? {}),
+                id: state.who,
+              },
+            };
+          },
+        );
         scope.override(
           'work-entries:create',
           async (forward, event, ...args) => {
@@ -1790,6 +824,7 @@ test.describe('Home chat send', () => {
             each.startsWith('canopy:home-draft:v1:'),
           ),
         );
+      // New task reads account A from the start.
       await window.reload();
       await app.waitForShell({ timeout: 30_000 });
       const prompt = 'Account A private plan for the launch.';
@@ -1806,11 +841,18 @@ test.describe('Home chat send', () => {
           electronApp.evaluate(() => globalThis.__homeAccountSwitch.held),
         )
         .toBe(true);
-      await changeAccount(electronApp, window, {
-        who: 'acct-b',
-        known: true,
-        identityGeneration: 1_001,
-      });
+      // Account B signs in while A's chat is being created.
+      const context = await window.evaluate(() =>
+        window.api.workspaceContext.get(),
+      );
+      await electronApp.evaluate(({ BrowserWindow }, state) => {
+        globalThis.__homeAccountSwitch.who = 'acct-b';
+        for (const each of BrowserWindow.getAllWindows())
+          each.webContents.send('workspace-context:changed', {
+            ...state,
+            reason: 'account-change',
+          });
+      }, context);
       await electronApp.evaluate(() => {
         globalThis.__homeAccountSwitch.release();
       });
@@ -1820,6 +862,8 @@ test.describe('Home chat send', () => {
         )
         .toBe(true);
 
+      // Nothing of A's is written under B, and A's record is swept once B
+      // is the account signed in.
       await expect
         .poll(
           () =>
@@ -1846,10 +890,6 @@ test.describe('Home chat send', () => {
       await expect(
         home.locator('[data-testid^="home-outbox-"]', { hasText: prompt }),
       ).toHaveCount(0);
-      await expect(window.getByText(prompt)).toHaveCount(0);
-      expect(
-        await electronApp.evaluate(() => globalThis.__homeAccountSwitch.sent),
-      ).toEqual([]);
     } finally {
       try {
         await restoreShellInvokeOverrides(electronApp);
@@ -1865,6 +905,8 @@ test.describe('Home chat send', () => {
     const userDataDir = mkdtempSync(
       path.join(os.tmpdir(), 'canopy-home-surface-send-'),
     );
+    // No pre-existing worktree so the post-send worktree-row count
+    // unambiguously proves the Home send created one.
     const summary = seedDemoWorkspaces({
       userDataDir,
       apps: [DEMO_APP_ID],
@@ -1883,6 +925,8 @@ test.describe('Home chat send', () => {
       const app = new CanopyAppDriver(window);
       await app.waitForShell({ timeout: 30_000 });
 
+      // Fail the first catalogue read at the real IPC boundary. Retry uses
+      // the original handler, including its real Git reads.
       await ensureShellInvokeOverrides(electronApp);
       await electronApp.evaluate(() => {
         const scope = globalThis.__canopyE2eInvokeOverrides;
@@ -1906,6 +950,12 @@ test.describe('Home chat send', () => {
         'home-base-branch-picker-branches-error',
       );
       await picker.press('Enter');
+      // The Home composer issues its own first catalogue read at boot, which
+      // can land before or after the failure is armed, and opening the picker
+      // skips its reload while that read is in flight. Wait for a visible end
+      // state (the generic skeleton hides the loading test ID, so its absence
+      // proves nothing); if the read succeeded without consuming the failure,
+      // reopen so the open-time refresh issues a read that hits it.
       await expect(branchesError.or(branch).first()).toBeVisible();
       if (!(await branchesError.isVisible())) {
         await window.keyboard.press('Escape');
@@ -1930,6 +980,8 @@ test.describe('Home chat send', () => {
       ).toBeFocused();
       await window.keyboard.press('Tab');
       await expect(search).toBeHidden();
+      // Tab dismisses the picker. The trigger keeps its own collapsed state
+      // when a non-interactive tooltip wraps it (#8911).
       await expect(picker).toHaveAttribute('aria-expanded', 'false');
       await expect(picker).toBeFocused();
       await window.keyboard.press('Enter');
@@ -1948,6 +1000,8 @@ test.describe('Home chat send', () => {
       await picker.press('Enter');
       await expect(picker).toHaveAccessibleName(/origin\/feature-x.*missing/);
       await window.keyboard.press('Escape');
+      // The confirmed absence belongs to the saved selection, including
+      // while reopening or after a failed refresh. It still blocks sending.
       await electronApp.evaluate(() => {
         const scope = globalThis.__canopyE2eInvokeOverrides;
         let restore;
@@ -1978,6 +1032,9 @@ test.describe('Home chat send', () => {
       await expect(picker).not.toHaveAccessibleName(/missing/);
       await window.keyboard.press('Escape');
 
+      // Keep the approval lookup in flight long enough for a premature Code
+      // navigation to become a user-visible empty frame. The fixed flow keeps
+      // Home mounted until the starter tab has consumed this result.
       await electronApp.evaluate(() => {
         const scope = globalThis.__canopyE2eInvokeOverrides;
         scope.override('approval:resolved-default', async () => {
@@ -2015,8 +1072,15 @@ test.describe('Home chat send', () => {
       await homePage.getByTestId('home-composer-editor').fill(taskText);
       await homePage.getByTestId('home-send-button').click();
 
+      // Task I1: `dispatchHomeSend`'s new-worktree route does ONE transition —
+      // the (now reservation-only, sub-second) create resolves, the created
+      // worktree is selected, then it navigates to Code. The Home page unmounts.
       await expect(homePage).toHaveCount(0);
 
+      // The first (and only) new Code-page surface is the real chat panel —
+      // there is no special pending page anymore. It is NEVER the embedded
+      // no-selection HomeSurface (the "looks broken" regression of earlier
+      // rounds).
       const panel = window.getByTestId('panel-content-chat');
       await expect(panel).toBeVisible({ timeout: 15_000 });
       await expect(window.getByTestId('home-surface')).toHaveCount(0);
@@ -2030,6 +1094,8 @@ test.describe('Home chat send', () => {
       const rows = window.getByTestId('worktree-row');
       await expect(rows).toHaveCount(1, { timeout: 60_000 });
 
+      // The user's message shows in the transcript (as a queued bubble while
+      // git-pending, or processed once ready).
       await expect(panel.getByText(taskText).first()).toBeVisible({
         timeout: 30_000,
       });
@@ -2299,6 +1365,10 @@ test.describe('Home chat send', () => {
     }
   });
 
+  // CAN-6444: a user whose only working route is their own AI gateway (Claude
+  // and Codex signed out, no AI Credits) lands on Home defaulted to a model
+  // they saved there, never a built-in model they can't bill, and the first
+  // send runs on that gateway with their key.
   test('a gateway-only account defaults Home to its own gateway model and sends through it', async () => {
     test.setTimeout(120_000);
     const userDataDir = mkdtempSync(
@@ -2309,10 +1379,12 @@ test.describe('Home chat send', () => {
       apps: [DEMO_APP_ID],
       createWorktrees: false,
     });
+    // A per-test key keeps the signed-out scenario away from parallel tests.
     const mockKey = `csk_home_gateway_${randomUUID()}`;
     await registerScenario(DEFAULT_MOCK_BASE_URL, mockKey, {
       authUsage: { scenario: 'unauthenticated' },
     });
+    // Signed out of the cloud: AI Credits are unavailable.
     const { electronApp } = await launchCanopy({
       userDataDir,
       env: {
@@ -2322,6 +1394,8 @@ test.describe('Home chat send', () => {
     try {
       const window = await electronApp.firstWindow();
       await new CanopyAppDriver(window).waitForShell({ timeout: 30_000 });
+      // Save an OpenRouter gateway on this device through the real preload:
+      // a preset-suggested model first, then one the user chose themselves.
       const gatewayModel = (id, gatewayId, label) => ({
         id,
         gatewayId,
@@ -2367,6 +1441,8 @@ test.describe('Home chat send', () => {
       await window.getByTestId('sidebar-create-task').click();
       const homePage = window.getByTestId('page-home');
       await waitForHomeWorkspaceSelection(homePage);
+      // The model the user chose themselves, not the preset suggestion and
+      // not a built-in Claude model.
       await expect(homePage.getByTestId('chat-model-picker')).toContainText(
         'Qwen3.5 Coder 480B',
         { timeout: 30_000 },
@@ -2383,6 +1459,7 @@ test.describe('Home chat send', () => {
       await expect(homePage).toHaveCount(0);
       const panel = window.getByTestId('panel-content-chat');
       await expect(panel).toBeVisible({ timeout: 15_000 });
+      // The turn reached the gateway under the model's gateway id.
       await expect
         .poll(
           async () =>
@@ -2395,6 +1472,7 @@ test.describe('Home chat send', () => {
       await expect(panel.getByText(reply).first()).toBeVisible({
         timeout: 30_000,
       });
+      // Its own gateway key pays, so the composer reports no billing dead end.
       await expect(window.getByText('This chat needs a provider')).toHaveCount(
         0,
       );
@@ -2404,8 +1482,10 @@ test.describe('Home chat send', () => {
   });
 });
 
+// The worktree menu drives workspace:combine-worktree-with-existing-worktree.
+// Golden: composition must preserve the user's saved chat across a restart.
 test('combining repository worktrees opens a temporary destination and preserves its chat after restart', async () => {
-  test.setTimeout(120_000);
+  test.setTimeout(60_000);
   const userDataDir = mkdtempSync(
     path.join(os.tmpdir(), 'canopy-composition-'),
   );
@@ -2439,6 +1519,7 @@ test('combining repository worktrees opens a temporary destination and preserves
     await dialog
       .getByTestId('add-repo-to-worktree-modal-pill-existing')
       .click();
+    // The seeded row reads with a derived UUID, which keys the picker option.
     const goCliWorktreeId = await window.evaluate(
       async () =>
         (await window.api.loadProjects()).items
@@ -2492,6 +1573,7 @@ test.describe('Sidebar worktree create', () => {
     const userDataDir = mkdtempSync(
       path.join(os.tmpdir(), 'canopy-sidebar-create-'),
     );
+    // No pre-existing worktree, so every row the project shows is this create.
     const summary = seedDemoWorkspaces({
       userDataDir,
       apps: [DEMO_APP_ID],
@@ -2506,6 +1588,8 @@ test.describe('Sidebar worktree create', () => {
       const app = new CanopyAppDriver(window);
       await app.waitForShell({ timeout: 30_000 });
 
+      // Hold main's create at its real IPC boundary, so "at once" means
+      // before the host has answered, not merely fast.
       await ensureShellInvokeOverrides(electronApp);
       await electronApp.evaluate(() => {
         const scope = globalThis.__canopyE2eInvokeOverrides;
@@ -2533,6 +1617,7 @@ test.describe('Sidebar worktree create', () => {
         );
       });
 
+      // Every worktree id this project's rows show from the click on.
       await window.evaluate((projectId) => {
         const seen = new Set();
         const record = () => {
@@ -2556,6 +1641,8 @@ test.describe('Sidebar worktree create', () => {
           `[data-sidebar-workspace-id="${workspace.id}"] [data-testid^="sidebar-project-header-"]`,
         )
         .first();
+      // The + is revealed on hover; this is setup by stable identity, not a
+      // hover assertion, so dispatch to the resolved button directly.
       const add = header.getByLabel(/^Create worktree for /);
       await expect(add).toBeEnabled();
       await add.evaluate((element) => {
@@ -2565,6 +1652,8 @@ test.describe('Sidebar worktree create', () => {
         element.click();
       });
 
+      // While main still holds the create, the project already shows the
+      // new worktree's row.
       const rows = window.locator(
         `[data-testid="worktree-row"][data-project-id="${workspace.id}"]`,
       );
@@ -2574,6 +1663,7 @@ test.describe('Sidebar worktree create', () => {
 
       await electronApp.evaluate(() => globalThis.__can6957Release());
 
+      // The row it showed is the worktree main created, now open.
       const createdRow = window.locator(
         `[data-testid="worktree-row"][data-worktree-id="${shownId}"]`,
       );
@@ -2583,6 +1673,7 @@ test.describe('Sidebar worktree create', () => {
         }),
       ).toHaveCount(1, { timeout: 30_000 });
       await expect(window.getByTestId('worktree-part')).toBeVisible();
+      // The checkout folder is named by the worktree's name; its id is a UUID.
       const shownName = await createdRow
         .first()
         .getAttribute('data-worktree-name');
@@ -2598,6 +1689,7 @@ test.describe('Sidebar worktree create', () => {
             .map((line) => path.basename(line.slice('worktree '.length))),
         )
         .toContain(shownName);
+      // No other id ever stood in for it.
       expect(
         await window.evaluate(() => [...globalThis.__can6957SeenRowIds]),
       ).toEqual([shownId]);

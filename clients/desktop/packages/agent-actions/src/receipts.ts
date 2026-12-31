@@ -3,20 +3,70 @@ import type { AgentActionToolResult } from './tools/definition';
 
 export interface AgentActionReceiptAttempt {
   idempotencyKey: string;
+  /**
+   * SHA-256 of the canonical request the key covers. A key held with another
+   * fingerprint is a conflict, never a replay.
+   */
   fingerprint: string;
+  /** One run of `runIdempotentWrite`; unique across processes. */
   attemptId: string;
 }
 
 export interface AgentActionReceiptRecord extends AgentActionReceiptAttempt {
+  /** The complete tool result the original call returned. */
   result: AgentActionToolResult;
 }
 
+/**
+ * What an attempt found for its key: the committed result to return, a
+ * claim this attempt now owns and may write under, or another attempt's
+ * claim still in flight, under which it must not write. A claim on an
+ * uncertain key (`uncertain: true`) tells the attempt that an earlier
+ * attempt's write may have happened.
+ */
 export type AgentActionReceiptClaim =
   | { status: 'committed'; result: AgentActionToolResult }
   | { status: 'claimed'; uncertain: boolean }
   | { status: 'in_progress' }
   | { status: 'conflict' };
 
+/**
+ * The committed results of idempotent writes, and the single-flight claim
+ * that keeps one attempt per key writing at a time. A retried call returns
+ * the recorded result unchanged, including inline watcher outcomes and
+ * `delivery`, without running anything again.
+ *
+ * - `claim` atomically reports `conflict` when the key's recorded result,
+ *   live claim, or uncertain mark carries another fingerprint, otherwise
+ *   returns the recorded result, or claims the key for the attempt when no
+ *   other attempt holds it (`uncertain` reports whether the key is
+ *   uncertain), or reports `in_progress` while another attempt's claim is
+ *   held.
+ * - `record` stores the result with its fingerprint and ends the claim. The
+ *   first recorded result for a key is kept; a later record leaves it
+ *   unchanged. A recorded result replaces the key's uncertain mark.
+ * - `abandon` ends the claim of an attempt whose write definitely did not
+ *   happen, only when that attempt owns it. It never clears an uncertain
+ *   mark: the earlier write may still have happened.
+ * - `markUncertain` is for an attempt whose write may have happened (its
+ *   outcome is unknown). It marks the key uncertain with the attempt's
+ *   fingerprint, and ends the attempt's claim when that attempt owns it. An
+ *   uncertain key is sticky until a result is recorded: only an attempt with
+ *   the same fingerprint may claim it again, and any other request under the
+ *   key is a `conflict`. Marking a key that already has a recorded result
+ *   changes nothing.
+ *
+ * A store shared by several processes must expire a claim whose attempt
+ * stopped without recording or abandoning (a lease longer than any write),
+ * so a crashed attempt does not block its key; an expired claim leaves the
+ * key's fingerprint as an uncertain mark, since that attempt may have
+ * written. A store keeps an uncertain mark at least as long as it keeps
+ * recorded results. Idempotency keys name their
+ * calling workspace, chat, and actor; a store must still scope what it
+ * holds to the trusted calling workspace and chat (`call.scope`) and actor
+ * (`call.actorKey`, or the host's user), and never answer one chat or actor
+ * with another's result.
+ */
 export interface AgentActionReceiptStore<H> {
   claim(
     input: AgentActionReceiptAttempt,
@@ -38,6 +88,13 @@ export interface AgentActionReceiptStore<H> {
 
 const DEFAULT_MAX_RECEIPTS = 1000;
 
+/**
+ * Process-local receipts for a single host process, scoped by calling
+ * workspace, chat, actor, and idempotency key, with each request's
+ * fingerprint. Claims last until their attempt records, abandons, or marks
+ * its key uncertain. The oldest results and uncertain marks are each
+ * dropped past `maxEntries`, after which a retry runs as a new write.
+ */
 export function createInMemoryAgentActionReceipts<H>(
   options: { maxEntries?: number } = {},
 ): AgentActionReceiptStore<H> {

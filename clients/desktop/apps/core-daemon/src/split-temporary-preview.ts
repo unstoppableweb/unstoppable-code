@@ -70,6 +70,15 @@ function isPlanRecord(value: unknown): value is SplitPreviewPlanRecord {
   );
 }
 
+/**
+ * Composes `core.workspace.splitTemporary.preview` on `core-daemon` (CAN-9912).
+ *
+ * Strictly read-only: reads W5 workspace records, canonical V2/V1 chat tabs,
+ * archives, and transcript attachments (via `core-runtime`), tracked plans,
+ * full `ExecutionSummary` records (via `listExecutionSummaries`, matched on
+ * `worktreeId` only), attachment filenames, and Git common directories via the
+ * daemon's trusted `GitRepositoryReader`.
+ */
 export function createDaemonSplitTemporaryPreviewModule(
   options: DaemonSplitTemporaryPreviewModuleOptions,
 ): RuntimeModule {

@@ -12,6 +12,12 @@ export interface DevPageDef {
   readonly enabled: () => boolean;
 }
 
+/**
+ * The development-only reference pages, in tab order. Each keeps its own
+ * page id and gate (see the `*-page-flag.ts` files), so deep links and
+ * `navigation.go_to_page` still reach them; the sidebar shows one "Dev pages"
+ * entry and this shell adds the tabs that switch between them.
+ */
 const DEV_PAGES: readonly DevPageDef[] = [
   {
     page: 'notice-states',
@@ -51,14 +57,24 @@ export function isDevPage(page: NavigationPage): boolean {
   return DEV_PAGES.some((def) => def.page === page);
 }
 
+/**
+ * Gate metadata for one dev page, or `undefined` for any other page. The
+ * navigation availability policy reads the gates through this registry so it
+ * never restates them.
+ */
 export function getDevPageDef(page: NavigationPage): DevPageDef | undefined {
   return DEV_PAGES.find((def) => def.page === page);
 }
 
+/** Dev pages this build shows, in tab order. */
 export function enabledDevPages(): readonly DevPageDef[] {
   return DEV_PAGES.filter((def) => def.enabled());
 }
 
+/**
+ * Where the sidebar's "Dev pages" entry goes: the dev page last open in this
+ * session, else the first one this build shows. `null` when none is enabled.
+ */
 export function devPagesEntryTarget(): NavigationPage | null {
   const enabled = enabledDevPages();
   return (
@@ -68,6 +84,7 @@ export function devPagesEntryTarget(): NavigationPage | null {
   );
 }
 
+/** Records the dev page on screen so the More entry can return to it. */
 export function rememberDevPage(page: NavigationPage): void {
   lastDevPage = page;
 }

@@ -10,7 +10,6 @@ import {
 } from 'react';
 import { PageTitlebar } from '../shared/PageTitlebar';
 import { PageContent } from '../shared/PageContent';
-import { trackProductEvent } from '@canopy/ui-app/product-events';
 import type {
   AgentAuditEntry,
   AgentAuditEventType,
@@ -96,6 +95,7 @@ function formatMetric(entry: AgentAuditEntry): string {
   return `${totalTokens.toLocaleString()} tokens`;
 }
 
+/** The Status filter's values, in order. */
 const AUDIT_TRAIL_STATUSES: readonly AgentAuditStatus[] = [
   'running',
   'success',
@@ -142,6 +142,7 @@ function displayLabelForEntry(entry: AgentAuditEntry): string {
       return `${CHAT_LABEL} ${CHAT_UNIT_LABEL.toLowerCase()}`;
     case 'chat_summary':
       return `${CHAT_UNIT_LABEL} summary`;
+    // Entries recorded before the rename stored "App Advisor" as their label.
     case 'app_advisor':
       return ORCHESTRATOR_LABEL;
     default:
@@ -149,6 +150,18 @@ function displayLabelForEntry(entry: AgentAuditEntry): string {
   }
 }
 
+/**
+ * Opens an audited worktree chat: switches to its live tab when one still
+ * exists, otherwise hands off to the worktree tab bar's read-only archive
+ * transcript viewer.
+ *
+ * The distinction is load-bearing. Archived chats are removed from the active
+ * tab list, and `switchTab` sets `activeTabId` unconditionally and persists it,
+ * so calling it with an archived id both fails to open the chat and leaves the
+ * worktree pointing at a tab that no longer exists. Archive-origin handoff
+ * summaries hit exactly this path, since the archive flow intentionally leaves
+ * its source chat archived. Mirrors `ForkedFromLink`'s navigation.
+ */
 function openWorktreeChatOrArchive(
   projectId: string,
   worktreeId: string,
@@ -160,6 +173,8 @@ function openWorktreeChatOrArchive(
     chatStore.switchTab(chatId, { projectId, worktreeId });
     return;
   }
+  // A frame's delay lets the freshly selected worktree's tab bar mount its
+  // listener before the request fires.
   requestAnimationFrame(() => {
     window.dispatchEvent(
       new CustomEvent(WORKTREE_CHAT_OPEN_ARCHIVE_TRANSCRIPT_EVENT, {
@@ -169,6 +184,11 @@ function openWorktreeChatOrArchive(
   });
 }
 
+/**
+ * Inspect a worktree-chat entry: select its worktree on the main page, open
+ * its plan's Plan panel beside the entry's chat when it links a plan, then
+ * open that chat.
+ */
 async function openWorktreeChatLink(
   linkTarget: AgentAuditLinkTarget,
 ): Promise<void> {
@@ -179,6 +199,7 @@ async function openWorktreeChatLink(
   chatStore.selectWorktree(projectId, worktreeId);
   const tabsLoaded = await chatStore.ensureSelectedWorktreeTabsLoaded();
   if (planId) {
+    // The worktree is already on screen, so the opener only places the panel.
     await openTrackedPlan(
       { projectId, worktreeId, planId },
       { navigate: false, ...(chatId ? { origin: { chatTabId: chatId } } : {}) },
@@ -189,6 +210,14 @@ async function openWorktreeChatLink(
   }
 }
 
+/**
+ * Display label for every audit event type. Exhaustive by construction, so a
+ * new `AgentAuditEventType` is a compile error here and its filter option is
+ * generated automatically. Previously the parser was compile-safe but the
+ * `<option>` list was hand-maintained, so a new type could be recorded and
+ * displayed while remaining impossible to filter for — the drift that hid
+ * `automation_if_command_generation`.
+ */
 const EVENT_TYPE_FILTER_LABELS: Record<AgentAuditEventType, string> = {
   worktree_chat: `${WORKTREE_LABEL} ${CHAT_UNIT_LABEL.toLowerCase()}`,
   standalone_chat: `${CHAT_LABEL} ${CHAT_UNIT_LABEL.toLowerCase()}`,
@@ -280,6 +309,10 @@ function IdentifierRow({
   );
 }
 
+/**
+ * The speed a turn requested. Audit entries hold only request evidence, so
+ * the row never claims the requested speed was served.
+ */
 function RequestedSpeedRow({ entry }: { entry: AgentAuditEntry }): JSX.Element {
   const speed = formatRequestedSpeed(entry);
   return (
@@ -297,6 +330,14 @@ interface AuditDurationProps {
   className?: string;
 }
 
+/**
+ * Renders an audit entry's elapsed duration, always computed from the
+ * start/stop timestamps rather than the persisted `durationMs`. For running
+ * entries it ticks once per second by falling back to "now"; finished entries
+ * (success/failure/cancelled/interrupted) render a static `startedAt` →
+ * `completedAt` value. Reuses the shared pipeline timing helpers so audit
+ * durations match the formatting used elsewhere in the activity UI.
+ */
 function AuditDuration({ entry, className }: AuditDurationProps): JSX.Element {
   const isRunning = entry.status === 'running' && !entry.completedAt;
   const [now, setNow] = useState(() => Date.now());
@@ -338,6 +379,7 @@ interface AuditEntryCardProps {
   onInspect: () => void;
 }
 
+/** One audit entry: its run, status, timing, counts, and actions. */
 function AuditEntryCard({
   entry,
   onOpenTranscript,
@@ -351,7 +393,7 @@ function AuditEntryCard({
           <Stack gap="tight">
             <div className="flex flex-wrap items-center gap-2">
               <ModelProviderIcon provider={entry.provider} size="sm" />
-              <span className="text-s font-medium fg-primary">
+              <span className="text-s font-semibold fg-primary">
                 {displayLabelForEntry(entry)}
               </span>
               <Badge>{entry.provider}</Badge>
@@ -429,6 +471,11 @@ function AuditEntryCard({
 
 const noop = (): void => undefined;
 
+/**
+ * Entries that have not arrived: `AuditEntryCard` itself, rendered from
+ * plain samples inside the measured `Skeleton`, so the bars sit where the
+ * entries will.
+ */
 function AuditEntryListSkeleton(): JSX.Element {
   return (
     <Skeleton
@@ -523,6 +570,7 @@ export function AuditTrailPage(): JSX.Element {
     setLoadingTranscript(false);
   });
 
+  // Transcript content search
   const transcriptContentRef = useRef<HTMLDivElement>(null);
   const transcriptSearchInputRef = useRef<HTMLInputElement>(null);
   const transcriptSearchExecutor = useMemo(
@@ -541,6 +589,7 @@ export function AuditTrailPage(): JSX.Element {
   transcriptSearchExecutorRef.current = transcriptSearchExecutor;
   const transcriptSearch = useContentSearch(transcriptSearchExecutorRef);
 
+  // Cmd+F focuses transcript search input when modal is open
   useEffect(() => {
     if (!transcriptEntry) return;
     function handleKeyDown(e: KeyboardEvent): void {
@@ -575,6 +624,11 @@ export function AuditTrailPage(): JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [eventType, initialize, provider, refreshHistory, search, status]);
 
+  // History is paginated globally, so a selected context can have no entries
+  // in the first page even though matching entries exist later. Continue
+  // loading until one visible page is filled or the global history is
+  // exhausted. The active-request guard prevents a filter change from using a
+  // cursor that belongs to the previous request while refreshHistory starts.
   useEffect(() => {
     if (
       contextFilter !== 'context' ||
@@ -600,6 +654,7 @@ export function AuditTrailPage(): JSX.Element {
     visibleHistoryEntries.length,
   ]);
 
+  // Infinite scroll via IntersectionObserver
   const sentinelRef = useRef<HTMLDivElement>(null);
   const loadMoreRef = useRef(loadMoreHistory);
   loadMoreRef.current = loadMoreHistory;
@@ -656,11 +711,6 @@ export function AuditTrailPage(): JSX.Element {
       const csv = entriesToCsv(exportEntries);
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
       downloadCsv(csv, `canopy-audit-${timestamp}.csv`);
-      trackProductEvent('Audit trail exported', {
-        entry_count: exportEntries.length,
-        context_filter: contextFilter,
-        has_search: search.trim().length > 0,
-      });
     } finally {
       setExporting(false);
     }
@@ -686,12 +736,18 @@ export function AuditTrailPage(): JSX.Element {
     }
 
     if (linkTarget.kind === 'standalone-chat') {
+      // `projectId` carries the cowork workspace id on entries persisted
+      // after the cowork rekeying. Entries persisted before that rekeying
+      // only have `worktreeId` set to the legacy chat-project id; that
+      // fallback is best-effort and degrades to a no-op switch if the id no
+      // longer resolves to a chat project.
       const workspaceId = linkTarget.projectId ?? linkTarget.worktreeId;
       if (!workspaceId) {
         return;
       }
       await useStandaloneChatStore.getState().switchChatProject(workspaceId);
       if (linkTarget.chatId) {
+        // selectChat resolves which Work Entry owns the chat and selects it.
         await useStandaloneChatStore.getState().selectChat(linkTarget.chatId);
       }
       useNavigationStore.getState().navigate('chat');
@@ -699,6 +755,13 @@ export function AuditTrailPage(): JSX.Element {
     }
 
     if (linkTarget.kind === 'app-advisor') {
+      // Open / focus the standalone App Advisor window and forward the
+      // chatId so the App Advisor renderer's `select_chat` command
+      // subscription can select the requested tab once it finishes
+      // loading. Audit-trail links never originate from inside the App
+      // Advisor surface itself, so a fire-and-forget IPC is sufficient
+      // here; window-state sync arrives via the broadcast subscription
+      // mounted in `App.tsx`.
       void window.api.appAdvisor.openWindow({
         focus: true,
         ...(linkTarget.chatId ? { chatId: linkTarget.chatId } : {}),
@@ -710,6 +773,9 @@ export function AuditTrailPage(): JSX.Element {
       linkTarget.kind === 'pipeline-execution' &&
       linkTarget.pipelineExecutionId
     ) {
+      // The run (possibly a child run, which opens as its own panel) opens in
+      // its recorded owner's layout. The entry's scope is not passed as a
+      // hint: Cowork entries record the legacy workspace-id shape.
       await openPipelineExecutionFromUi({
         executionId: linkTarget.pipelineExecutionId,
       });
@@ -883,6 +949,8 @@ export function AuditTrailPage(): JSX.Element {
               <EmptyState title="No audit entries yet." />
             )}
 
+            {/* More entries on their way below the loaded ones, as the
+                list scrolls: a busy load-more keeps its verb. */}
             {loadingHistory && visibleHistoryEntries.length > 0 && (
               <div className="flex justify-center py-4 text-s fg-secondary">
                 <LoadingIndicator />

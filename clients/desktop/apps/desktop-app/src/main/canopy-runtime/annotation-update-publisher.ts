@@ -18,17 +18,28 @@ import {
   toHostFileAnnotationDocument,
 } from './annotation-legacy-projection';
 
+/*
+ * `file-annotations:updated`, published by the core.annotation adapter once a
+ * write has committed, whichever binding dispatched it. Renderers receive the
+ * host-path document. A write through the `file-annotations:*` IPC projection
+ * reaches the windows that projection serves; any other write (agent tools,
+ * renderer relay) reaches every window.
+ */
+
 type UpdateWindows = () => ReadonlyArray<SendableBrowserWindow | null>;
 
 const ipcUpdateWindows = new AsyncLocalStorage<UpdateWindows>();
 
+/** Runs an IPC projection's write so its update reaches `windows`. */
 export function withFileAnnotationsUpdateWindows<Result>(
   windows: UpdateWindows,
   write: () => Promise<Result>,
 ): Promise<Result> {
+  // Async, so a synchronous throw (an untrusted sender) still rejects.
   return ipcUpdateWindows.run(windows, async () => write());
 }
 
+/** Never throws: the write it announces is already durable. */
 export async function publishFileAnnotationsUpdated(
   scope: AnnotationScope,
   document: CanonicalFileAnnotationDocument,

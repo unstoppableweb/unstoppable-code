@@ -2,14 +2,18 @@ import { randomUUID } from 'node:crypto';
 import type { PlanExitRequestEvent } from '@canopy/desktop-shared/types';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
+/**
+ * Commit a provider plan proposal before its renderer notification. The local
+ * dynamic import intentionally breaks the session-manager/chat-state-service
+ * cycle: provider sessions call this seam, while chat-state reconciliation
+ * lazily consults the session manager for live-host state.
+ */
 export async function commitPendingPlanExit(
   event: PlanExitRequestEvent,
 ): Promise<void> {
   try {
-    const { openDaemonPlanReview } =
-      await import('../canopy-runtime/daemon-chat-plan-review-route');
-    if (!(await openDaemonPlanReview(event)))
-      throw new Error('The plan chat is no longer available.');
+    const { getChatStateService } = await import('./chat-state-service');
+    await getChatStateService().commitPlanExit(event);
   } catch (error) {
     logMainProcessWarn(
       `[chat-state] Failed to persist plan exit ${event.requestId}`,
@@ -26,39 +30,11 @@ interface OpenCodePlanProposalRequest {
   plan: string;
   userMessageId?: string;
   isCurrent: () => boolean;
+  /** Shows the committed plan-exit request; the session's interface port. */
   presentPlanExit: (event: PlanExitRequestEvent) => void;
 }
 
-interface OpenCodeReviewStore {
-  takeBack(): Promise<{ readonly planId?: string } | null>;
-  open(event: PlanExitRequestEvent): Promise<boolean>;
-}
-
-async function daemonReviewStore(
-  request: OpenCodePlanProposalRequest,
-): Promise<OpenCodeReviewStore> {
-  const { assertPlanFits, openDaemonPlanReview, withdrawDaemonPlanReview } =
-    await import('../canopy-runtime/daemon-chat-plan-review-route');
-  assertPlanFits({ plan: request.plan });
-  return {
-    async takeBack() {
-      const taken = await withdrawDaemonPlanReview(request, request.isCurrent);
-      if (!taken || taken.outcome === 'not_in_plan_mode') return null;
-      return taken.outcome === 'withdrawn' ? { planId: taken.planId } : {};
-    },
-    open: (event) =>
-      openDaemonPlanReview(
-        {
-          ...event,
-          ...(request.userMessageId !== undefined && {
-            turnUserMessageId: request.userMessageId,
-          }),
-        },
-        request.isCurrent,
-      ),
-  };
-}
-
+/** Publish only after transcript drain and a checked canonical review commit. */
 export async function publishOpenCodePlanProposal(
   request: OpenCodePlanProposalRequest,
 ): Promise<void> {
@@ -70,11 +46,20 @@ export async function publishOpenCodePlanProposal(
   const { buildPlanFileSystemInstruction } =
     await import('../lib/plan-system-instructions');
   const { getAttentionTracker } = await import('./attention-tracker');
-  const store = await daemonReviewStore(request);
+  const { getChatStateService } = await import('./chat-state-service');
+  const service = getChatStateService();
   const scope = {
     projectId: request.projectId,
     worktreeId: request.worktreeId,
   };
+  const state = await service.getState(scope);
+  const tab = state.tabsFile.tabs.find((entry) => entry.id === request.chatId);
+  if (!tab || !tab.planMode || !request.isCurrent()) return;
+  const existingPlanId =
+    tab.trackedPlanSource === 'opencode' &&
+    tab.trackedPlanReviewStatus !== 'dismissed'
+      ? tab.trackedPlanId
+      : undefined;
   const planRequest = {
     ...scope,
     chatId: request.chatId,
@@ -83,12 +68,24 @@ export async function publishOpenCodePlanProposal(
     reviewStatus: 'pending' as const,
     initiationSource: 'user' as const,
   };
-  const taken = await store.takeBack();
-  if (!taken) return;
-  const updated = taken.planId
+  // The plan and chat stores do not share a transaction. Remove the old
+  // approval before changing its file, so cancellation cannot approve content
+  // that was never published for review. A failed save stays read-only.
+  if (
+    existingPlanId &&
+    !(await service.retirePlanReview({
+      ...scope,
+      chatId: request.chatId,
+      planId: existingPlanId,
+      expectedUserMessageId: request.userMessageId,
+      isCurrent: request.isCurrent,
+    }))
+  )
+    return;
+  const updated = existingPlanId
     ? await planModeTrackedPlans.updateTrackedPlan({
         ...planRequest,
-        planId: taken.planId,
+        planId: existingPlanId,
         approvedAt: null,
         dismissedAt: null,
       })
@@ -98,12 +95,6 @@ export async function publishOpenCodePlanProposal(
   const instruction = await buildPlanFileSystemInstruction({
     ...scope,
     planId: plan.id,
-  }).catch((error: unknown) => {
-    logMainProcessWarn(
-      `[chat-state] Failed to prepare the plan file for plan ${plan.id}`,
-      error,
-    );
-    return null;
   });
   if (!request.isCurrent()) return;
   const event: PlanExitRequestEvent = {
@@ -117,7 +108,12 @@ export async function publishOpenCodePlanProposal(
     toolInput: { plan: request.plan, source: 'opencode' },
     ...(instruction ? { pendingSystemInstructions: [instruction] } : {}),
   };
-  if (!(await store.open(event))) return;
+  const applied = await service.commitPlanExit(event, {
+    requirePlanMode: true,
+    expectedUserMessageId: request.userMessageId,
+    isCurrent: request.isCurrent,
+  });
+  if (!applied) return;
   request.presentPlanExit(event);
   getAttentionTracker().mark({
     ...scope,

@@ -15,6 +15,7 @@ export interface RemoteControlMobileAppPromoProps {
   'data-testid'?: string;
 }
 
+/** Deliberate download offer shared by both Remote Control hosts. */
 export function RemoteControlMobileAppPromo({
   brandDisplayName,
   links,

@@ -20,6 +20,11 @@ interface ActiveRun {
 
 interface OutputChunk {
   stream: 'stdout' | 'stderr';
+  /**
+   * Pending bytes as the appended pieces, joined only when a message is
+   * sent. Concatenating on every append copied the whole pending batch each
+   * time, so many small appends cost a batch-sized copy apiece.
+   */
   parts: Buffer[];
   bytes: number;
 }
@@ -211,5 +216,6 @@ if (channel) {
     (code) => channel.exit(code),
     channel,
   );
+  // A launcher that can no longer be reached cancels the runs, as shutdown does.
   channel.onDisconnect(() => void host.shutdown());
 }

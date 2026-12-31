@@ -1,3 +1,7 @@
+// Synthetic page observations at the experiment's structural bound
+// (100 controls, 6,000 visible-text characters), validated against the
+// portable observation schema. Each observation embeds a unique sentinel so
+// rotation tests can prove an earlier page never reaches a new session.
 import { createHash } from 'node:crypto';
 import {
   BROWSER_AGENT_CONTRACT_VERSION,
@@ -45,6 +49,11 @@ function hex32(value) {
   return createHash('sha256').update(value).digest('hex').slice(0, 32);
 }
 
+/**
+ * Build one observation.
+ *
+ * @param {{ sentinel: string, epoch: number, step: number, controls?: number, textCharacters?: number, omittedCharacters?: number, delegationId?: string }} options
+ */
 export function buildSyntheticObservation({
   sentinel,
   epoch,
@@ -124,10 +133,12 @@ export function buildSyntheticObservation({
   return BrowserAgentObservationSchema.parse(observation);
 }
 
+/** Serialized observation text as a tool result would carry it. */
 export function observationToolText(observation) {
   return JSON.stringify(observation);
 }
 
+/** A per-epoch page sentinel (matches the capture canary pattern). */
 export function pageSentinel(epoch, nonce) {
   return `BAP0_PAGE_E${epoch}_${nonce}`;
 }

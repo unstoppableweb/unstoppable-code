@@ -16,8 +16,21 @@ import {
 } from '../errors';
 import type { GitHubRepositoryPageRequest } from './GitHubRepositoryMultiPicker';
 
+// ---------------------------------------------------------------------------
+// The code review approval policy of one owner (an organization or the
+// signed-in person), over the six `*.github.reviewApprovals.*` settings
+// operations. The owner picks the operation names; the host never matters.
+//
+// Every change applies optimistically and sends the whole policy. One save is
+// in flight at a time: a change made meanwhile is sent after it, from the
+// latest state, so two controls never overwrite each other. A failed save
+// rolls back to the last policy the server confirmed and drops any change
+// queued behind it.
+// ---------------------------------------------------------------------------
+
 export const REVIEW_APPROVALS_ERROR_SCOPE = 'settings.github.reviewApprovals';
 
+/** The policy routes' own codes, as fixed local copy. Never server text. */
 export const REVIEW_APPROVALS_KNOWN_ERRORS: readonly KnownSettingsError[] = [
   { serverCode: 'not_connected', copy: 'Connect GitHub first.' },
   {
@@ -78,15 +91,20 @@ function listPolicyRepositories(
 }
 
 export interface ReviewApprovalPolicyController {
+  /** `loading` until the first read answers. */
   readonly status: 'loading' | 'ready' | 'error';
   readonly available: boolean;
+  /** The policy as shown: the server's, plus any change not yet confirmed. */
   readonly policy: ReviewApprovalPolicy | null;
   readonly scopeLabel: string | null;
   readonly saving: boolean;
   readonly loadError: SettingsFailure | null;
   readonly saveError: SettingsFailure | null;
+  /** Reads the policy again after a failed read. */
   readonly reload: () => void;
+  /** Applies a change optimistically and saves the whole policy. */
   readonly update: (change: Partial<ReviewApprovalPolicy>) => void;
+  /** Sends the change that failed to save again. */
   readonly retrySave: () => void;
   readonly listRepositories: (
     request: GitHubRepositoryPageRequest,
@@ -114,11 +132,14 @@ export function useReviewApprovalPolicy(
   const [saveError, setSaveError] = useState<SettingsFailure | null>(null);
   const [reloadCount, setReloadCount] = useState(0);
 
+  /** The last policy the server confirmed. */
   const confirmed = useRef<ReviewApprovalPolicy | null>(null);
+  /** The policy as shown, read synchronously by `update`. */
   const latest = useRef<ReviewApprovalPolicy | null>(null);
   const failedPolicy = useRef<ReviewApprovalPolicy | null>(null);
   const inFlight = useRef(false);
   const dirty = useRef(false);
+  /** Bumped per owner and on unmount, so a stale answer is dropped. */
   const generation = useRef(0);
 
   const apply = (next: ReviewApprovalPolicy | null): void => {
@@ -176,6 +197,7 @@ export function useReviewApprovalPolicy(
         failedPolicy.current = null;
         setAvailable(result.available);
         setScopeLabel(result.scopeLabel);
+        // A change made meanwhile stays shown; it is sent next.
         if (!dirty.current) apply(result.policy);
         inFlight.current = false;
         if (dirty.current) pump();

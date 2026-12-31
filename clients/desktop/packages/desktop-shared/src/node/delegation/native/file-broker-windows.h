@@ -1,3 +1,8 @@
+/* Windows counterpart of openat(O_NOFOLLOW). Each NtCreateFile call names
+ * exactly one component relative to the previous directory HANDLE. Reparse
+ * points, hard links, devices, UNC paths, and alternate streams fail closed.
+ * https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntcreatefile
+ */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winternl.h>
@@ -39,20 +44,22 @@ static bool safe_long_name(HANDLE handle) {
 #define BROKER_FILE_CREATE 2
 #define BROKER_OPTIONS_DIRECTORY 0x1
 #define BROKER_OPTIONS_FILE 0x40
-#define BROKER_OPTIONS_SYNC_REPARSE (0x20  | 0x200000 )
-#define BROKER_STATUS_NOT_FOUND ((NTSTATUS)0xC0000034L)
+#define BROKER_OPTIONS_SYNC_REPARSE (0x20 /* synchronous */ | 0x200000 /* open reparse itself */)
+#define BROKER_STATUS_NOT_FOUND ((NTSTATUS)0xC0000034L) /* STATUS_OBJECT_NAME_NOT_FOUND */
 
+/* One component relative to root, never following reparse points. */
 static NTSTATUS nt_open(HANDLE root, const wchar_t *name, ACCESS_MASK access, ULONG share, ULONG disposition, ULONG options, HANDLE *opened) {
   *opened = BAD_HANDLE;
   size_t length = wcslen(name);
-  if (!length || length >= PATH_BOUND) return (NTSTATUS)0xC0000033L;
+  if (!length || length >= PATH_BOUND) return (NTSTATUS)0xC0000033L; /* STATUS_OBJECT_NAME_INVALID */
+  // Resolve only the system DLL already loaded by Windows, never PATH or CWD.
   HMODULE module = GetModuleHandleW(L"ntdll.dll");
   broker_nt_create create = module ? (broker_nt_create)(void *)GetProcAddress(module, "NtCreateFile") : NULL;
-  if (!create) return (NTSTATUS)0xC0000001L;
+  if (!create) return (NTSTATUS)0xC0000001L; /* STATUS_UNSUCCESSFUL */
   UNICODE_STRING relative = { (USHORT)(length * sizeof(wchar_t)), (USHORT)(length * sizeof(wchar_t)), (PWSTR)name };
   OBJECT_ATTRIBUTES attributes = {0};
   attributes.Length = sizeof(OBJECT_ATTRIBUTES); attributes.RootDirectory = root;
-  attributes.ObjectName = &relative; attributes.Attributes = 0x40 ;
+  attributes.ObjectName = &relative; attributes.Attributes = 0x40 /* OBJ_CASE_INSENSITIVE */;
   IO_STATUS_BLOCK io;
   NTSTATUS status = create(opened, access, &attributes, &io, NULL, FILE_ATTRIBUTE_NORMAL, share, disposition, options | BROKER_OPTIONS_SYNC_REPARSE, NULL, 0);
   if (status < 0) *opened = BAD_HANDLE;
@@ -62,7 +69,7 @@ static NTSTATUS nt_open(HANDLE root, const wchar_t *name, ACCESS_MASK access, UL
 static broker_handle open_component(HANDLE root, wchar_t *name, bool directory, bool policy) {
   HANDLE opened;
   if (nt_open(root, name, (directory ? FILE_LIST_DIRECTORY : FILE_READ_DATA) | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, BROKER_FILE_OPEN ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, BROKER_FILE_OPEN /* never create */,
       directory ? BROKER_OPTIONS_DIRECTORY : BROKER_OPTIONS_FILE, &opened) < 0) return BAD_HANDLE;
   BY_HANDLE_FILE_INFORMATION info;
   if (!safe_info(opened, directory, &info) || (policy && !safe_long_name(opened))) { CloseHandle(opened); return BAD_HANDLE; }
@@ -94,6 +101,7 @@ static broker_handle open_relative(HANDLE root, const char *path, bool directory
 
 static broker_handle open_root(const wchar_t *path) {
   size_t length = wcslen(path);
+  // Local drive roots only. No UNC, device namespace, drive-relative path or ADS.
   if (length < 3 || length >= PATH_BOUND || !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/')) return BAD_HANDLE;
   wchar_t drive[] = { path[0], L':', L'\\', 0 };
   if (GetDriveTypeW(drive) != DRIVE_FIXED) return BAD_HANDLE;
@@ -107,6 +115,8 @@ static broker_handle open_root(const wchar_t *path) {
   HANDLE root = descend_wide(slash, parts, true, false); CloseHandle(slash); return root;
 }
 
+/* Reads the whole regular file into a new buffer the caller frees. A file
+ * that grows past its size while being read is refused. */
 static bool read_bytes(HANDLE file, char **bytes, size_t *used) {
   BY_HANDLE_FILE_INFORMATION info;
   *bytes = NULL; *used = 0;
@@ -162,6 +172,13 @@ static bool list_bytes(HANDLE directory, char *bytes, size_t *used) {
   free(buffer); return ok;
 }
 
+/* Rename/delete information classes and flags, declared locally so the layout
+ * does not depend on the SDK's NTDDI_VERSION guards. POSIX semantics replace or
+ * delete a name even while another handle (ours) holds the file.
+ * Renames go through NtSetInformationFile with the parent directory HANDLE as
+ * RootDirectory. kernel32's SetFileInformationByHandle(FileRenameInfoEx)
+ * treats a relative FileName as a Win32 path against the process's current
+ * directory, which would move the staged file outside the pinned root. */
 #define BROKER_FILE_RENAME_INFORMATION_EX 65
 #define BROKER_FILE_DISPOSITION_INFO_EX ((FILE_INFO_BY_HANDLE_CLASS)21)
 #define BROKER_RENAME_REPLACE_IF_EXISTS 0x1
@@ -178,6 +195,7 @@ static bool same_file(HANDLE a, HANDLE b) {
     x.nFileIndexLow == y.nFileIndexLow && x.nNumberOfLinks == 1 && y.nNumberOfLinks == 1;
 }
 
+/* The name still resolves to the handle we checked, and holds the expected bytes. */
 static bool target_unchanged(HANDLE directory, const wchar_t *leaf, HANDLE file, const char *expected, long old_size) {
   char *previous = NULL;
   size_t used = 0; LARGE_INTEGER zero = {0};
@@ -196,7 +214,7 @@ static bool name_absent(HANDLE directory, const wchar_t *leaf) {
   NTSTATUS status = nt_open(directory, leaf, FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
     BROKER_FILE_OPEN, 0, &probe);
   if (status >= 0) { CloseHandle(probe); return false; }
-  return status == BROKER_STATUS_NOT_FOUND;
+  return status == BROKER_STATUS_NOT_FOUND; /* Access denied and every other failure fail closed. */
 }
 
 static bool rename_in_place(HANDLE staged, HANDLE directory, const wchar_t *leaf, bool replace) {
@@ -208,7 +226,7 @@ static bool rename_in_place(HANDLE staged, HANDLE directory, const wchar_t *leaf
   broker_rename_info *info = calloc(1, size);
   if (!info) return false;
   info->Flags = BROKER_RENAME_POSIX_SEMANTICS | (replace ? BROKER_RENAME_REPLACE_IF_EXISTS : 0);
-  info->RootDirectory = directory;
+  info->RootDirectory = directory; /* the leaf resolves relative to the verified parent */
   info->FileNameLength = (ULONG)(length * sizeof(wchar_t));
   memcpy(info->FileName, leaf, length * sizeof(wchar_t));
   IO_STATUS_BLOCK io;
@@ -221,6 +239,10 @@ static bool delete_handle(HANDLE file) {
   return SetFileInformationByHandle(file, BROKER_FILE_DISPOSITION_INFO_EX, &flags, sizeof flags) != 0;
 }
 
+/* Windows counterpart of the POSIX write_bytes contract: compare-and-swap
+ * replace, create-only, and delete, relative to the pinned root, with a flushed
+ * same-directory staging file. The byte-range lock is mandatory on Windows, so
+ * other writers cannot change the target between comparison and commit. */
 static bool write_bytes_windows(HANDLE root, const char *path, const char *expected, long old_size, const char *replacement, long new_size) {
   static unsigned temporary_sequence = 0;
   wchar_t wide[PATH_BOUND];
@@ -252,7 +274,7 @@ static bool write_bytes_windows(HANDLE root, const char *path, const char *expec
     int length = snprintf(narrow, sizeof narrow, ".canopy-write-%lu-%u", (unsigned long)GetCurrentProcessId(), ++temporary_sequence);
     HANDLE staged = BAD_HANDLE;
     if (length > 0 && (size_t)length < sizeof narrow && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, narrow, -1, temporary, 96) &&
-        nt_open(directory, temporary, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE, 0 ,
+        nt_open(directory, temporary, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE, 0 /* exclusive */,
           BROKER_FILE_CREATE, BROKER_OPTIONS_FILE, &staged) >= 0) {
       size_t written = 0;
       while (written < (size_t)new_size) {
@@ -263,6 +285,7 @@ static bool write_bytes_windows(HANDLE root, const char *path, const char *expec
       bool staged_ok = written == (size_t)new_size && FlushFileBuffers(staged);
       if (staged_ok)
         staged_ok = old_size >= 0 ? target_unchanged(directory, leaf, file, expected, old_size) : name_absent(directory, leaf);
+      /* A create never replaces: a concurrent creator makes the rename fail. */
       if (staged_ok) ok = rename_in_place(staged, directory, leaf, old_size >= 0);
       if (!ok) delete_handle(staged);
       CloseHandle(staged);

@@ -37,6 +37,19 @@ import {
 import { resolveAutomationPipelineTarget } from '@canopy/desktop-shared/lib/automation-pipeline-target';
 import { workflowPageIdForActivity } from './edit-target';
 
+/**
+ * The desktop Runs feed (CAN-3981): one projection over the stores the
+ * renderer already loads. Pure, so every relationship rule is unit-tested:
+ *
+ * - An automation row is built from its `ScheduledActivityRun`, never
+ *   inferred from a pipeline execution.
+ * - A `worktree_pipeline` run owns the execution it created: that execution
+ *   supplies the row's live status and actions and is left out of the
+ *   Pipeline rows. A `pipeline_execution_resume` run references an execution
+ *   started elsewhere, so the execution keeps its own Pipeline row.
+ */
+
+/** Names the feed shows; each returns `undefined` when the target is gone. */
 export interface RunFeedNames {
   readonly project: (projectId: string) => string | undefined;
   readonly worktree: (
@@ -48,32 +61,70 @@ export interface RunFeedNames {
     worktreeId: string,
     chatId: string,
   ) => string | undefined;
+  /**
+   * A custom Bot's display name (CAN-8596), from the window's Bot directory.
+   * `undefined` while Bots is off or the Bot is deleted.
+   */
   readonly bot: (botId: string) => string | undefined;
+  /**
+   * A workflow's name by its ID, for a schedule that stored only the ID.
+   * Optional: a caller without the workflow list leaves it out.
+   */
   readonly pipeline?: (pipelineId: string) => string | undefined;
+  /** Where a watcher reports, such as `canopy · Inbox chat`. */
   readonly watcherDestination: (
     watcher: AppAdvisorWatcherSummary,
   ) => string | undefined;
 }
 
 export interface RunFeedInput {
+  /** Every retained execution, from the global execution projection. */
   readonly executions: readonly ExecutionSummary[];
+  /**
+   * The executions were listed. While they are still loading, or the listing
+   * failed, a missing execution says nothing about what is retained. Defaults
+   * to `true`.
+   */
   readonly executionsKnown?: boolean;
+  /** The hot window, then any older pages loaded with Load more. */
   readonly runs: readonly ScheduledActivityRun[];
+  /** Every activity, in or out of the current context. */
   readonly activities: readonly ScheduledActivity[];
+  /** Active and completed watchers. */
   readonly watchers: readonly AppAdvisorWatcherSummary[];
+  /** Scope rules from `useAutomationScope`; the feed adds none of its own. */
   readonly activityInScope: (activity: ScheduledActivity) => boolean;
+  /**
+   * Scope for a run whose activity was deleted. The run carries no target of
+   * its own, so the host decides (Personal keeps them, as it keeps
+   * executions with no project).
+   */
   readonly orphanRunInScope: (run: ScheduledActivityRun) => boolean;
   readonly executionInScope: (execution: ExecutionSummary) => boolean;
+  /**
+   * The signed-in account's cloud runs (CAN-6326), present only while the
+   * feed may list them. Their rows say they ran in the cloud, and every
+   * pipeline row then says where it ran.
+   */
   readonly cloudRuns?: readonly WorkerPipelineExecutionView[];
   readonly cloudRunInScope?: (view: WorkerPipelineExecutionView) => boolean;
   readonly watcherInScope: (watcher: AppAdvisorWatcherSummary) => boolean;
+  /**
+   * Actions the existing execution handlers allow for one execution
+   * (`lib/execution-actions.ts` gates). The feed never decides these.
+   */
   readonly executionActions: (
     execution: ExecutionSummary,
   ) => readonly WorkflowRunAction[];
+  /** Whether an automation run's destination still opens, and why not. */
   readonly automationRunResult: (
     run: ScheduledActivityRun,
     activity: ScheduledActivity | undefined,
   ) => WorkflowRunResult;
+  /**
+   * Whether an automation run's result names a chat (CAN-5381): a pipeline
+   * run records the chat it sent to once its execution ends.
+   */
   readonly automationRunOpensChat?: (run: ScheduledActivityRun) => boolean;
   readonly names: RunFeedNames;
 }
@@ -109,6 +160,7 @@ function automationRunStarter(run: ScheduledActivityRun): WorkflowRunStarter {
     case 'manual':
       return 'run-now';
     case undefined:
+      // Runs recorded before `trigger` existed carry only `manual`.
       return run.manual ? 'run-now' : 'schedule';
   }
 }
@@ -121,7 +173,9 @@ function executionStarter(execution: ExecutionSummary): WorkflowRunStarter {
   });
 }
 
+/** Where a pipeline automation with no project runs. */
 const PIPELINE_NO_PROJECT_LABEL = 'No project';
+/** A stored pipeline destination the validator would reject. */
 const PIPELINE_DESTINATION_UNAVAILABLE_LABEL = 'Unavailable destination';
 
 function joinWhere(
@@ -137,6 +191,8 @@ function pipelineAutomationWhere(
   names: RunFeedNames,
 ): string | undefined {
   const destination = resolveAutomationPipelineTarget(action);
+  // Stored data the validator rejects keeps its row; nothing picks a
+  // fallback project for it.
   if (!destination) return PIPELINE_DESTINATION_UNAVAILABLE_LABEL;
   switch (destination.kind) {
     case 'global':
@@ -144,6 +200,7 @@ function pipelineAutomationWhere(
     case 'project':
       return names.project(destination.workspaceId);
     case 'task':
+      // A Work Entry or removed worktree has no name here; never show its ID.
       return joinWhere(
         names.project(destination.workspaceId),
         names.worktree(destination.workspaceId, destination.taskId) ??
@@ -191,16 +248,22 @@ function automationRunWhere(
   }
 }
 
+/** One action in the three tenses a run's detail line needs. */
 interface ActionPhrases {
   readonly running: string;
   readonly done: string;
   readonly failed: string;
 }
 
+/** An Ask action's Bot other than the default Bot (BOTS-15). */
 function isCustomBot(botId: string | undefined): botId is string {
   return botId !== undefined && botId !== APP_ADVISOR_BOT_ID;
 }
 
+/**
+ * Asking a Bot. A custom Bot the window cannot name (Bots off, or the Bot
+ * deleted) is "a Bot", never the Orchestrator.
+ */
 function askPhrases(target: string): ActionPhrases {
   return {
     running: `Asking ${target}`,
@@ -209,6 +272,7 @@ function askPhrases(target: string): ActionPhrases {
   };
 }
 
+/** The recorded result is all that is known once the automation is deleted. */
 function deletedAutomationPhrases(run: ScheduledActivityRun): ActionPhrases {
   if (run.result?.pipelineExecutionId) {
     return {
@@ -262,6 +326,7 @@ function automationActionPhrases(
       };
     }
     case 'worktree_pipeline': {
+      // Never show the workflow's ID: with no name known, say "a workflow".
       const name = action.pipelineName ?? names.pipeline?.(action.pipelineId);
       if (name === undefined) {
         return {
@@ -285,6 +350,7 @@ function automationActionPhrases(
   }
 }
 
+/** What the run did, as a present, past or failed phrase. */
 function describeAutomationAction(
   action: AutomationAction | undefined,
   run: ScheduledActivityRun,
@@ -310,10 +376,17 @@ function describeSkip(run: ScheduledActivityRun): string {
     case 'host_unavailable':
       return AUTOMATION_HOST_UNAVAILABLE_SKIP_MESSAGE.replace(/\.$/u, '');
     case undefined:
+      // CAN-5782: a schedule the workflow refused records why as its error.
       return run.error ?? 'Skipped, so nothing ran';
   }
 }
 
+/**
+ * A refused start in place of the raw guard message, which tells someone
+ * watching to wait; nobody waits on a scheduled run (CAN-9578). A lost
+ * access keeps its error, which already names the fix and says whether the
+ * automation was turned off.
+ */
 const FAILURE_REASON_DETAIL: Readonly<
   Partial<Record<AutomationFailureReason, string>>
 > = {
@@ -321,7 +394,6 @@ const FAILURE_REASON_DETAIL: Readonly<
   memory_pressure: "Couldn't start: memory was low",
   service_unavailable:
     "Couldn't start: the app's background service wasn't running",
-  no_credits: "Couldn't finish: out of credits",
 };
 
 function describeMissed(run: ScheduledActivityRun): string {
@@ -331,6 +403,10 @@ function describeMissed(run: ScheduledActivityRun): string {
   return `The app was not running. ${String(omitted)}${more} more missed`;
 }
 
+/**
+ * The detail line, in the order the run happened: the If command gate when
+ * there is one, then the action and its outcome.
+ */
 function automationRunDetail(
   run: ScheduledActivityRun,
   activity: ScheduledActivity | undefined,
@@ -370,6 +446,11 @@ function automationRunDetail(
   return parts.join(' · ');
 }
 
+/**
+ * CAN-10162 R5: a run a Bot's mode stopped waits on the person: it names
+ * the Bot and its mode instead of reading as an error. Any other failure
+ * in the run keeps it an error (`executionBotModeBlock`).
+ */
 function botModeAttention(
   execution: ExecutionSummary | undefined,
 ): WorkflowRunRow['attention'] | undefined {
@@ -448,6 +529,7 @@ function automationRowResult(
   hasLiveExecution: boolean,
   input: RunFeedInput,
 ): WorkflowRunResult {
+  // A skipped or missed run did nothing, so it has nothing to open.
   if (status === 'skipped' || status === 'missed') return { available: false };
   if (outputGone) {
     return { available: false, reason: 'The run output is no longer kept.' };
@@ -466,6 +548,12 @@ function buildAutomationRow(
   const executionId = run.result?.pipelineExecutionId;
   const linked =
     executionId !== undefined ? executionsById.get(executionId) : undefined;
+  // Only the run that created the execution owns it. The run record does not
+  // say which action it ran, so the automation's action decides while it has
+  // one of the two pipeline actions. Start times are not used then: a retry
+  // restarts a resumed execution's clock, after its resume run. Once the
+  // automation is deleted or runs something else, an execution that started
+  // no earlier than the run is taken as the one it created.
   const owns =
     executionId !== undefined &&
     (activity?.action.type === 'worktree_pipeline' ||
@@ -479,6 +567,13 @@ function buildAutomationRow(
     execution === undefined &&
     recorded !== 'running' &&
     input.executionsKnown !== false;
+  // While the linked execution is retained it is the live source of truth:
+  // the automation's own record keeps the first end of its workflow, and only
+  // `running` while that workflow is paused (CAN-9951). A run that ended
+  // without updating the artifact its automation keeps up to date failed
+  // though its workflow succeeded (CAN-10634), so its record wins, even over
+  // a later resume or retry of that execution: the scheduled run itself
+  // didn't publish.
   const status: WorkflowRunStatus =
     execution && run.failureReason !== 'artifact_not_published'
       ? workflowRunStatusFromPipeline(execution.status)
@@ -517,6 +612,7 @@ function buildAutomationRow(
       : {}),
     actions: mergeActions(
       botModeActions(execution),
+      // Hide is the execution's own flag; this row is the automation's run.
       execution
         ? input
             .executionActions(execution)
@@ -526,9 +622,11 @@ function buildAutomationRow(
       status === 'failure' && run.failureReason === 'workflow_limit'
         ? ['edit-limit']
         : [],
+      // The row opens its execution, so the chat it sent to is an action.
       execution && input.automationRunOpensChat?.(run) === true
         ? ['go-to-chat']
         : [],
+      // A workflow schedule's run opens its Workflow page (CAN-5782).
       activity && workflowPageIdForActivity(activity) !== undefined
         ? ['open-workflow']
         : [],
@@ -548,6 +646,8 @@ function buildPipelineRow(
   execution: ExecutionSummary,
   input: RunFeedInput,
 ): WorkflowPipelineRunRow {
+  // A run with no project says so; a recorded project that is gone keeps the
+  // missing-project rendering.
   const project =
     execution.project_id === undefined
       ? NO_PROJECT_LABEL
@@ -614,6 +714,7 @@ function buildWatcherRow(
       state === 'delivery-failed'
         ? (watcher.deliveryError ?? 'The result could not be delivered')
         : undefined,
+    // A cancelled watcher is deleted, so it simply leaves the feed.
     actions:
       state === 'watching'
         ? ['cancel', 'inspect', 'go-to-chat']
@@ -622,6 +723,7 @@ function buildWatcherRow(
   };
 }
 
+/** Runs by id, first occurrence wins, so a Load more page never duplicates. */
 export function mergeAutomationRuns(
   ...pages: readonly (readonly ScheduledActivityRun[])[]
 ): ScheduledActivityRun[] {
@@ -637,6 +739,7 @@ export function mergeAutomationRuns(
   return merged;
 }
 
+/** The feed's rows for the current context: active first, then newest. */
 export function buildWorkflowRunRows(
   input: RunFeedInput,
 ): readonly WorkflowRunRow[] {
@@ -666,6 +769,8 @@ export function buildWorkflowRunRows(
   }
 
   for (const execution of input.executions) {
+    // A sub-pipeline is part of its parent's run, and a hidden run was
+    // dismissed by the user.
     if (execution.parent_execution_id !== undefined) continue;
     if (execution.hidden === true) continue;
     if (ownedExecutionIds.has(execution.id)) continue;
@@ -687,6 +792,12 @@ export function buildWorkflowRunRows(
   return sortWorkflowRunRows(rows);
 }
 
+/**
+ * An automation's Runs section in the edit shell (CAN-4072): the feed rows
+ * for its own runs, in the feed's order. A run that started a pipeline
+ * already carries that execution's status and actions; a resume run's
+ * execution belongs to the pipeline that started it.
+ */
 export function runsForAutomation(
   rows: readonly WorkflowRunRow[],
   activityId: string,
@@ -696,6 +807,13 @@ export function runsForAutomation(
   );
 }
 
+/**
+ * The activities Load more fans out to: those with a run in the loaded
+ * window, and those that have run before. The hot window is one list shared
+ * by every automation, so a frequent one can push another's runs out of it;
+ * `lastResult` says that automation still has history. One that never ran is
+ * left out.
+ */
 export function activitiesWithRunHistory(
   runs: readonly ScheduledActivityRun[],
   activities: readonly ScheduledActivity[],
@@ -709,13 +827,21 @@ export function activitiesWithRunHistory(
   );
 }
 
+/** Older runs are fetched per automation, this many automations at a time. */
 const LOAD_MORE_CONCURRENCY = 3;
 const LOAD_MORE_PAGE_SIZE = 50;
+/** How many pages one Load more reads while every run is already listed. */
 const LOAD_MORE_MAX_ROUNDS = 5;
 
 export interface OlderAutomationRunsRequest {
+  /** The automations whose history may hold older runs. */
   readonly activities: readonly ScheduledActivity[];
+  /**
+   * Each automation's next page: absent before its first page, `null` once
+   * its history is fully read. Updated in place as pages arrive.
+   */
   readonly cursors: Map<string, string | null>;
+  /** Runs the feed already lists. */
   readonly listedRunIds: ReadonlySet<string>;
   readonly listRuns: (request: {
     activityId: string;
@@ -727,6 +853,12 @@ export interface OlderAutomationRunsRequest {
   }>;
 }
 
+/**
+ * Reads the next page of each automation's run history. An automation's
+ * first page repeats runs the hot window already lists, so this keeps paging
+ * until a run that is not listed yet arrives, every history is fully read, or
+ * a page fails. A failed page keeps its cursor, so it is asked for again.
+ */
 export async function loadOlderAutomationRuns({
   activities,
   cursors,
@@ -763,6 +895,7 @@ export async function loadOlderAutomationRuns({
           loaded.push(...response.runs);
           cursors.set(activity.id, response.nextCursor);
         } catch {
+          // One automation's history failing leaves the others loadable.
           failed = true;
         }
       }

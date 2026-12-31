@@ -20,6 +20,7 @@ export function validateCursor(
   if (cursor !== undefined) cursors.assertLive(cursor, binding);
 }
 
+/** Sorted enum filters have set semantics; normalize them before binding. */
 function normalized(value: unknown): AppAdvisorJson {
   if (value === null || typeof value === 'string' || typeof value === 'boolean')
     return value;
@@ -78,6 +79,7 @@ export function pageRows<T>(
   return { ...page, items: page.items.map((item) => item.row) };
 }
 
+/** DTOs have optional fields; omit undefined exactly as JSON serialization does. */
 export function toDiscoveryJson(value: unknown): AppAdvisorJson {
   const cloned: unknown = JSON.parse(JSON.stringify(value));
   return jsonValue(cloned);

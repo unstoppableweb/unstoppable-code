@@ -16,6 +16,7 @@ function isLocalRendererRequest(url: string): boolean {
   return url.startsWith('file:') || isRendererSchemeUrl(url);
 }
 
+/** The recorder reads these options after init and after every rate update. */
 export type PostHogSessionRecordingOptions = Readonly<
   NonNullable<PostHogConfig['session_recording']>
 >;
@@ -26,11 +27,14 @@ export function buildPostHogSessionRecordingOptions(
   return Object.freeze({
     maskAllInputs: true,
     maskInputFn: (): string => '********',
+    // Route every text node through recordReplayText, which redacts
+    // credentials and otherwise records the text.
     maskTextSelector: '*',
     maskTextFn: recordReplayText,
     maskAllElementAttributes: false,
     maskAttributeFn: maskReplayAttribute,
     slimDOMOptions: Object.freeze({ comment: true }),
+    // Pinned so renderer markers and the recorder cannot drift apart.
     blockClass: POSTHOG_REPLAY_BLOCK_CLASS,
     blockSelector:
       'webview, iframe, canvas, video, input[type="file"], input[type="hidden"], .monaco-aria-container',
@@ -52,6 +56,8 @@ export function buildPostHogSessionRecordingOptions(
             name: isPostHogRoute(route) ? route : POSTHOG_MAIN_ROUTE,
           };
         }
+        // Local renderer files, whether loaded from file:// or from the
+        // renderer scheme, are not network requests worth recording.
         if (
           (typeof request.name === 'string' &&
             isLocalRendererRequest(request.name)) ||

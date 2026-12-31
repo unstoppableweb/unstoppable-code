@@ -26,6 +26,15 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
 import { getDaemonOwnerSession } from './electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/*
+ * The usage-limited chats registry on core-daemon, its single writer
+ * (CAN-9909). Electron main's lib/usage-limited-chats-registry.ts keeps its
+ * exported API and sends every read and write here, as the launching
+ * desktop's proven peer: chat IDs and bounded display labels, never a path.
+ * Fails closed, typed: every refusal is a CanopyOperationError, never a file
+ * fallback.
+ */
+
 type Definitions = typeof CORE_AGENT_USAGE_LIMIT_INSTRUCTION_DEFINITIONS;
 type ResumeQueueOperations =
   keyof typeof CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS;
@@ -34,6 +43,7 @@ export type UsageLimitOperation = Exclude<
   ResumeQueueOperations
 >;
 
+/** One call, its params typed by its operation. */
 export type UsageLimitCall = {
   [N in UsageLimitOperation]: {
     readonly operation: N;
@@ -41,12 +51,16 @@ export type UsageLimitCall = {
   };
 }[UsageLimitOperation];
 
+/** Every desktop platform routes; Windows main is its daemon's proven peer. */
 export const DAEMON_USAGE_LIMITED_CHATS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
+/** A cold daemon start fits inside it; a stalled one never holds a caller. */
 export const DAEMON_USAGE_LIMITED_CHATS_CALL_TIMEOUT_MS = 30_000;
 
+// Shown where a resume or record surfaces its error: what failed, why, then
+// what to do (docs/ux-writing/errors.md).
 const NOT_SAVED = "Couldn't update interrupted chats.";
 
 function unavailable(message: string, cause?: unknown): CanopyOperationError {
@@ -70,14 +84,18 @@ function hostPlatform(): PlatformOperatingSystem | null {
 }
 
 export interface DaemonUsageLimitedChatsRouteOptions {
+  readonly platform?: PlatformOperatingSystem | null;
   readonly reachable: () => boolean;
+  /** Sends one validated call on main's route session. */
   readonly send: (call: UsageLimitCall) => Promise<unknown>;
 }
 
+/** Checks a call before any send; the caller validates the reply. */
 export function createDaemonUsageLimitedChatsRoute(
   options: DaemonUsageLimitedChatsRouteOptions,
 ): (call: UsageLimitCall) => Promise<unknown> {
-  const platform = hostPlatform();
+  const platform =
+    options.platform === undefined ? hostPlatform() : options.platform;
   return async (call) => {
     if (platform === null || !DAEMON_USAGE_LIMITED_CHATS_PLATFORMS[platform])
       throw new CanopyOperationError({
@@ -103,6 +121,7 @@ export function createDaemonUsageLimitedChatsRoute(
   };
 }
 
+/** Main's shared-lane route session; the daemon refuses a late call. */
 export function usageLimitedChatsSender(
   host: Omit<
     ElectronDaemonRouteSessionOptions<ElectronDaemonClient>,
@@ -221,6 +240,8 @@ export function usageLimitedChatsSender(
           },
         );
       } catch (error) {
+        // Only a busy refusal (refused before any send) waits; idle() answers
+        // false for anything else and once the deadline passes.
         const busy =
           error instanceof CanopyOperationError ? error.runtimeCause : null;
         if (
@@ -236,6 +257,10 @@ export function usageLimitedChatsSender(
 
 let route: ((call: UsageLimitCall) => Promise<unknown>) | undefined;
 
+/**
+ * Sends one usage-limited chats call to core-daemon. The reply is unchecked
+ * here; each caller parses it with its operation's result schema.
+ */
 export function sendUsageLimitedChatsCall(
   call: UsageLimitCall,
 ): Promise<unknown> {
@@ -246,6 +271,7 @@ export function sendUsageLimitedChatsCall(
       connections: getElectronDaemonConnections,
       filesContext: getElectronDaemonFilesContext,
       sameDataRoot: (root) => isSameDataRoot(root, getDataDir()),
+      // A registry call has no in-process fallback to note.
       health: {
         isLatched: () => getElectronDaemonHealth().isLatched(),
         enableConsumer: () => undefined,

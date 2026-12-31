@@ -17,6 +17,13 @@ import {
 } from '@/lib/bots/desktop-bot-mode';
 import { useBotDisplayName } from '@/lib/bots/useBotDisplayName';
 
+/**
+ * CAN-10162 R5: the Bot mode dialog that "Review Bot mode" opens, over the
+ * current page, from a workflow's toast, run or schedule. It is the Bot's
+ * own dialog: the person picks the mode there, and the schedules the mode
+ * keeps from running on their own update as they choose. Mount once per
+ * window.
+ */
 export function DesktopBotModeReviewHost(): JSX.Element | null {
   const enabled = useDesktopBotModesEnabled();
   const request = useBotModeReviewRequest();
@@ -65,6 +72,7 @@ function BotModeReviewDialog({
   );
 }
 
+/** The schedules `mode` keeps from running on their own; nothing if none. */
 export function DesktopBotModeImpact({
   botId,
   mode,

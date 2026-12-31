@@ -9,6 +9,11 @@ import type {
   AgentStartChatReceipt,
 } from '../../port/environment-port';
 
+/*
+ * Portable result DTOs. They are type aliases, not interfaces, so they are
+ * assignable to AgentJson; absent values are null rather than omitted.
+ */
+
 export type AgentWorkspaceResult = {
   workspace: {
     workspaceId: string;
@@ -42,6 +47,7 @@ export type AgentChatListResult = {
     state: AgentChatState;
     modelId: string | null;
     isCurrent: boolean;
+    /** False when chat.send_message cannot reach this chat. */
     messageable: boolean;
   }[];
   nextCursor: string | null;
@@ -55,6 +61,7 @@ export type AgentChatGetResult = {
     state: AgentChatState;
     modelId: string | null;
     lastResponse: string | null;
+    /** False when chat.send_message cannot reach this chat. */
     messageable: boolean;
   };
 };
@@ -67,6 +74,10 @@ export type AgentModelListResult = {
     available: boolean;
     isDefault: boolean;
     thinkingLevels: string[] | null;
+    /**
+     * The other execution harnesses a new chat may run this model on, for
+     * chat.create's `executionHarness`; null when the host offers none.
+     */
     harnessChoices:
       | {
           harness: string;
@@ -182,6 +193,10 @@ export function chatGetResult(chat: AgentChatDetail): AgentChatGetResult {
   };
 }
 
+/**
+ * Thinking levels a model declares: an empty list when it declares that it
+ * supports none, null when the host does not know.
+ */
 export function modelThinkingLevels(
   model: ModelCatalogOption,
 ): string[] | null {

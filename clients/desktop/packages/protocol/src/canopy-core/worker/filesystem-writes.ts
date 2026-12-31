@@ -25,17 +25,32 @@ const KeyedMetaSchema = CanopyRequestMetadataSchema.extend({
   idempotencyKey: ID,
 });
 
+/** Wakes a sleeping cloud sandbox (CAN-6114); a local root is always awake. */
 const WAKE = z.boolean().optional();
 
+/**
+ * `worker.filesystem.file.write` revision 3 and `directory.create` revision 2
+ * (CAN-9912): the request may name the paired Remote Control device it was
+ * sent for. A host advertises them only when its guard admits that origin.
+ * File write revision 3 also keeps revision 2's shared replace lock.
+ */
 export const WORKER_FILESYSTEM_FILE_WRITE_BRIDGE_ORIGIN_REVISION = 3;
 export const WORKER_FILESYSTEM_DIRECTORY_CREATE_BRIDGE_ORIGIN_REVISION = 2;
 
+/**
+ * The paired controller a routed save or create was sent for (CAN-9912), the
+ * same shape a routed file revert names. Main fills it from the IPC sender it
+ * resolved to that device's bridge, never from renderer input. The daemon
+ * admits it only from a session holding `worker.filesystem.bridgeOrigin`. It
+ * names a caller and carries no grants.
+ */
 export const WorkerFilesystemRemoteDeviceOriginSchema =
   WorkerGitRemoteDeviceOriginSchema;
 export type WorkerFilesystemRemoteDeviceOrigin = z.output<
   typeof WorkerFilesystemRemoteDeviceOriginSchema
 >;
 
+/** The scope `directory.create` and `entry.copy` take: no execution ids. */
 const CreateScopeSchema = CanopyWorkspaceScopeSchema.pick({
   organizationId: true,
   workspaceId: true,
@@ -51,10 +66,13 @@ const FileWriteBase = {
   content: z.string().max(16_777_216).nullable().optional(),
   sourceArtifactId: z.string().nullable().optional(),
   executable: z.boolean().optional(),
+  /** Revision 3: the paired controller this write was sent for. */
   origin: WorkerFilesystemRemoteDeviceOriginSchema.optional(),
   _meta: KeyedMetaSchema,
 };
 
+// The catalog's if/then: replacing a file needs its version; creating forbids
+// one. Only a create wakes: the cloud's save never does (CAN-6114).
 export const WorkerFilesystemFileWriteParamsSchema = z.union([
   z.strictObject({
     ...FileWriteBase,
@@ -89,6 +107,7 @@ export const WorkerFilesystemDirectoryCreateParamsSchema = z.strictObject({
   createParents: z.boolean(),
   expectedAbsent: z.literal(true),
   wake: WAKE,
+  /** Revision 2: the paired controller this create was sent for. */
   origin: WorkerFilesystemRemoteDeviceOriginSchema.optional(),
   _meta: KeyedMetaSchema,
 });
@@ -159,6 +178,7 @@ export const WorkerFilesystemEntryCopyResultSchema = z.strictObject({
   sourceRelativePath: PATH,
   destinationFileRootId: ID,
   requestedDestinationRelativePath: PATH,
+  /** Where the copy landed; `increment` may pick another free name. */
   destinationRelativePath: PATH,
   copiedEntryCount: z.number().int().min(1),
   version: VERSION,
@@ -210,6 +230,12 @@ function keyedError<
   });
 }
 
+/**
+ * The `worker.filesystem.entry.delete` and `.move` codes. The first three are
+ * the catalog's; the rest are the desktop host's guards (CAN-4101), which its
+ * explorer projection maps back to legacy messages. A host emits only those
+ * it checks.
+ */
 export const WORKER_FILESYSTEM_ENTRY_ERROR_CODES = [
   'worker.filesystem.entry.invalidState',
   'worker.filesystem.entry.revisionConflict',
@@ -231,6 +257,10 @@ export type WorkerFilesystemEntryErrorCode =
 
 const ENTRY_ERROR = keyedError([...WORKER_FILESYSTEM_ENTRY_ERROR_CODES]);
 
+/**
+ * The `worker.filesystem.entry.copy` codes: the catalog's eight, then the
+ * desktop host's two guards it has no code for (CAN-4101).
+ */
 export const WORKER_FILESYSTEM_ENTRY_COPY_ERROR_CODES = [
   'worker.filesystem.root.notFound',
   'worker.filesystem.source.notFound',
@@ -247,6 +277,12 @@ export const WORKER_FILESYSTEM_ENTRY_COPY_ERROR_CODES = [
 export type WorkerFilesystemEntryCopyErrorCode =
   (typeof WORKER_FILESYSTEM_ENTRY_COPY_ERROR_CODES)[number];
 
+/**
+ * The `worker.filesystem.file.write` codes: the catalog's three, then the
+ * path and root codes `directory.create` declares, plus `root.excluded`
+ * (CAN-4100) and the daemon's paired-origin refusal (CAN-9912). A host emits
+ * only those it checks.
+ */
 export const WORKER_FILESYSTEM_FILE_WRITE_ERROR_CODES = [
   'worker.filesystem.file.invalidState',
   'worker.filesystem.file.revisionConflict',
@@ -262,6 +298,11 @@ export const WORKER_FILESYSTEM_FILE_WRITE_ERROR_CODES = [
 export type WorkerFilesystemFileWriteErrorCode =
   (typeof WORKER_FILESYSTEM_FILE_WRITE_ERROR_CODES)[number];
 
+/**
+ * The `worker.filesystem.directory.create` codes: the catalog's six, then
+ * `root.excluded` for the desktop host's other-root guard (CAN-4100), then
+ * the daemon's paired-origin refusal (CAN-9912).
+ */
 export const WORKER_FILESYSTEM_DIRECTORY_CREATE_ERROR_CODES = [
   'worker.filesystem.root.notFound',
   'worker.filesystem.path.invalid',
@@ -276,6 +317,9 @@ export const WORKER_FILESYSTEM_DIRECTORY_CREATE_ERROR_CODES = [
 export type WorkerFilesystemDirectoryCreateErrorCode =
   (typeof WORKER_FILESYSTEM_DIRECTORY_CREATE_ERROR_CODES)[number];
 
+// Served by the web core (CAN-4159) and the desktop dispatcher (CAN-4100).
+// Composed into WORKER_INSTRUCTION_DEFINITIONS (CAN-5518); the daemon
+// registers both, with no production grant and fail-closed write admission.
 export const WORKER_FILESYSTEM_WRITE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.filesystem.file.write': defineCanopyInstruction({
@@ -302,6 +346,10 @@ export const WORKER_FILESYSTEM_WRITE_INSTRUCTION_DEFINITIONS =
     }),
   });
 
+// Composed into WORKER_INSTRUCTION_DEFINITIONS (CAN-5502) so the daemon's
+// core+worker profile admits them; the daemon serves one only once its Files
+// module declares it with a handler. The desktop dispatcher serves
+// all three (CAN-4101); the web core serves delete and move (CAN-4159).
 export const WORKER_FILESYSTEM_ENTRY_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.filesystem.entry.delete': defineCanopyInstruction({

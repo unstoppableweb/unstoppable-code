@@ -29,7 +29,6 @@ const scenarios = [
   'Removal pending',
   'Removal unknown',
   'Removal refused',
-  'Removal held by an older version',
   'Removal complete',
   'Uninstall pending',
   'Uninstall complete',
@@ -127,15 +126,6 @@ function fixture(
       force: async (request) => {
         if (scenario === 'Removal error') return fail();
         if (scenario === 'Removal busy') await pending();
-        if (scenario === 'Removal held by an older version')
-          return {
-            serverId: request.serverId,
-            status: 'refused',
-            custody: false,
-            credentials: false,
-            index: 'pending',
-            savesHeld: 'olderApp',
-          };
         const complete =
           scenario === 'Removal complete' ||
           scenario === 'Uninstall pending' ||
@@ -166,8 +156,11 @@ function fixture(
   };
 }
 
+/** Exercise real disclosure, validation, focus, confirmation and async states without IPC. */
 export function McpRemovalSpecimen(): JSX.Element {
   const [scenario, setScenario] = useState<Scenario>(scenarios[0]);
+  // Repair accepts requests only with a port, so the unavailable fixture
+  // opens with one and loses it once the panel lists servers.
   const [repairOff, setRepairOff] = useState(false);
   const client = useMemo(
     () =>
@@ -176,12 +169,14 @@ export function McpRemovalSpecimen(): JSX.Element {
       }),
     [scenario, repairOff],
   );
+  // Repair shows only when a failed delete asks for it, so each fixture asks.
   const [requests, setRequests] = useState(0);
   const [accepted, setAccepted] = useState(true);
   const request = (): void => {
     setRepairOff(false);
     setRequests((count) => count + 1);
   };
+  // Runs after the panel's listener takes the port this render gave it.
   useEffect(() => {
     setAccepted(requestMcpRemovalRepair(fixtureServerId(scenario)));
   }, [scenario, requests]);

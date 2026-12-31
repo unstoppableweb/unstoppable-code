@@ -1,5 +1,15 @@
 import type { PipelinePackageDismissalScope } from '@canopy/protocol/canopy-core';
 
+/**
+ * The dismissal store's scope key for a typed scope (CAN-9910 S6).
+ * Byte-identical to the keys Electron main's package analysis builds:
+ * - saved pipeline id or draft YAML sha-256 hex,
+ * - `automation:<activityId>` or draft YAML sha-256 hex,
+ * - `skill:<sourceId>:<skillName>`,
+ * - `<kind>:<id>` for step-less subjects (`collection`, `agent`, `blueprint`, `plugin-reference`),
+ * prefixed with `worktree:<project>:<worktree>:<repo>:` inside a worktree
+ * (with an absent repository written as empty).
+ */
 export function pipelinePackageDismissalScopeKey(
   scope: PipelinePackageDismissalScope,
 ): string {

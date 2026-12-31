@@ -1,6 +1,14 @@
+/*
+ * A paired task's terminals from that computer (CAN-7779), untrusted: each
+ * reply becomes a fresh record of its known fields, bounded, or is dropped.
+ */
+
+/** The host engine's live shell limit (`DEFAULT_MAX_LIVE_TERMINALS`). */
 const LIST_LIMIT = 128;
+/** As much output as one read answers. */
 export const PAIRED_TERMINAL_READ_MAX_BYTES = 64 * 1024;
 
+/** A terminal id as the host mints it: a plain token, never a path. */
 const isPairedTerminalId = (value: unknown): value is string =>
   typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value);
 
@@ -20,10 +28,12 @@ export interface PairedTerminalRead {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** Bytes from any realm: the context bridge and structured clone make them. */
 const isBytes = (value: unknown): value is Uint8Array =>
   ArrayBuffer.isView(value) &&
   Object.prototype.toString.call(value) === '[object Uint8Array]';
 
+/** One read's reply for `fromSeq`, kept without a copy, or null. */
 export function pairedTerminalRead(
   value: unknown,
   fromSeq: number,
@@ -44,6 +54,7 @@ export function pairedTerminalRead(
   return { data, nextSeq, truncatedBefore, exited };
 }
 
+/** One of the task's listed or spawned shells, or null. */
 export function pairedTerminalEntry(
   value: unknown,
   scope: { readonly projectId: string; readonly worktreeId: string },
@@ -61,6 +72,7 @@ export function pairedTerminalEntry(
   return { id: value.id, shellBasename: shellBasename.slice(0, 64), createdAt };
 }
 
+/** A task's shells, or null for holes or a row outside `scope` (CAN-9407). */
 export function pairedTerminalList(
   value: unknown,
   scope: { readonly projectId: string; readonly worktreeId: string },

@@ -8,9 +8,12 @@ import {
 } from '@canopy/protocol/remote-control/shell';
 import type { ProjectRepository } from '@canopy/ui-shared/components';
 
+/** Identify equivalent HTTPS/SSH GitHub addresses without displaying credentials. */
 export function projectRepository(input: string): ProjectRepository | null {
   const url = normalizeRepositoryCloneUrl(input);
   if (!url || /[\s\\]/.test(url)) return null;
+  // Keep SCP-style SSH logins for Git only. Exclude drive paths, helper
+  // syntax (host::command), URL credentials and query strings.
   if (/^(?:[a-z]|https?|git|ssh|file):\/(?!\/)/i.test(url)) return null;
   const scp = /^(?:[\w.][\w.-]*@)?([\w][\w.-]*):\/?([^/:@?#][^@?#]*)$/.exec(
     url,
@@ -50,6 +53,7 @@ export function projectRepository(input: string): ProjectRepository | null {
   };
 }
 
+/** A workspace's own source repository cannot join a temporary worktree. */
 export function canCombineProject(project: SidebarItem): boolean {
   return (
     project.type === 'single-repo' ||

@@ -13,6 +13,11 @@ import { getDefaultShellTypeForCurrentProcess } from '@canopy/execution-engine/n
 
 export type { StoredPipelineDefinitionPortOptions };
 
+/**
+ * The bundled and user definitions of the local pipeline store. The port and
+ * its writer live with the store in core-runtime (CAN-5092); this binds them
+ * to this process's store.
+ */
 export function createStoredPipelineDefinitionPort(
   options: StoredPipelineDefinitionPortOptions = {},
 ): PipelineDefinitionSourcePort {
@@ -22,6 +27,7 @@ export function createStoredPipelineDefinitionPort(
   );
 }
 
+/** Writes the user definitions of this process's local pipeline store. */
 export function createStoredPipelineDefinitionWriter(
   options: StoredPipelineDefinitionPortOptions = {},
 ): StoredPipelineDefinitionWriter {
@@ -31,6 +37,7 @@ export function createStoredPipelineDefinitionWriter(
   );
 }
 
+/** The local host's normalization inputs, such as its default shell. */
 export function localPipelineNormalizeOptions(): ReturnType<
   NonNullable<PipelineDefinitionServiceOptions['normalizeOptions']>
 > {

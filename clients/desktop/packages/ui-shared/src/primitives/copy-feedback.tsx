@@ -5,19 +5,37 @@ import {
   type UseCopyToClipboardOptions,
 } from './copy-to-clipboard';
 
+/** The announcement after a successful copy. */
 export const COPIED_ANNOUNCEMENT = 'Copied';
 
 export interface UseAnnouncedCopyOptions extends UseCopyToClipboardOptions {
+  /**
+   * Announced when the clipboard write fails or rejects. Without one, a
+   * failure stays silent, as it did before announcements (CAN-5354).
+   */
   failureAnnouncement?: string;
 }
 
 export interface UseAnnouncedCopyResult {
+  /** True while the copied confirmation should show. */
   copied: boolean;
+  /** True while the failure feedback should show. */
   failed: boolean;
+  /** The live region's current text; empty between announcements. */
   announcement: string;
+  /** Copies `text`. Never rejects: a rejected write counts as a failure. */
   copy: (text: string, ownerDocument?: Document) => Promise<boolean>;
 }
 
+/**
+ * {@link useCopyToClipboard} plus the text of a polite live region that says
+ * `Copied` after every successful copy, repeat copies included, and the
+ * caller's failure message when the write fails (CAN-4704, CAN-5354).
+ *
+ * The region is emptied and refilled in separate updates: changing invisible
+ * whitespace is not an announcement, so a repeat copy would otherwise stay
+ * silent. Pending timers clear on unmount.
+ */
 export function useAnnouncedCopy({
   failureAnnouncement,
   copiedDurationMs = DEFAULT_COPIED_DURATION_MS,
@@ -94,6 +112,11 @@ export function useAnnouncedCopy({
   return { copied, failed, announcement, copy };
 }
 
+/**
+ * The visually hidden polite status beside a copy control. Its parent must be
+ * positioned: an unpositioned `sr-only` span escapes a scroller and grows the
+ * nearest positioned ancestor instead.
+ */
 export function CopyStatusRegion({
   announcement,
   dataTestId,

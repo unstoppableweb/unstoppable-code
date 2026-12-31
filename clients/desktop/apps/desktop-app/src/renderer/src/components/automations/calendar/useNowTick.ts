@@ -1,5 +1,16 @@
 import { useEffect, useState } from 'react';
 
+/**
+ * Returns a `Date` that advances once per minute, aligned to the minute
+ * boundary so the now-line jumps exactly when the wall clock ticks over.
+ *
+ * Initialized synchronously to `new Date()` so the first paint is already
+ * correct. The interval is cleared on unmount.
+ *
+ * IMPORTANT: this value drives only the red now-indicator. It must NOT feed the
+ * occurrence `useMemo` — keying expansion on `now` would re-enumerate every
+ * minute. Callers key that memo on the window times instead.
+ */
 export function useNowTick(): Date {
   const [now, setNow] = useState<Date>(() => new Date());
 

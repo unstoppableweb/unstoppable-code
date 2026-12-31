@@ -14,7 +14,7 @@ import {
   createDaemonMemorySession,
   toMemoryOperationError,
 } from '../lib/daemon-memory-session';
-import { selectDaemonSearchRoute } from './daemon-search-route';
+import { routesRepositoryChatToDaemon } from './daemon-chat-archive-route';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
 const session = createDaemonMemorySession(
@@ -23,29 +23,32 @@ const session = createDaemonMemorySession(
   [MEMORY_GRANTS.read],
 );
 
-function selected(
+async function selected(
   scope: MemoryChatSearchParams['scope'],
   caller: CanopyCallerDescriptor,
-): boolean {
-  return (
-    caller.principalId === 'desktop-agent-memory' &&
-    caller.clientInstanceId === 'desktop-main' &&
-    caller.interfaceKind === 'mcp' &&
-    caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID &&
-    scope.targetId === undefined &&
-    (scope.authorityId === undefined ||
-      scope.authorityId === LOCAL_DESKTOP_AUTHORITY_ID) &&
-    selectDaemonSearchRoute() === 'daemon'
-  );
+): Promise<boolean> {
+  if (
+    caller.principalId !== 'desktop-agent-memory' ||
+    caller.clientInstanceId !== 'desktop-main' ||
+    caller.interfaceKind !== 'mcp' ||
+    caller.authorityId !== LOCAL_DESKTOP_AUTHORITY_ID ||
+    scope.targetId !== undefined ||
+    (scope.authorityId !== undefined &&
+      scope.authorityId !== LOCAL_DESKTOP_AUTHORITY_ID)
+  )
+    return false;
+  return routesRepositoryChatToDaemon(scope.workspaceId, scope.worktreeId);
 }
 
+// The peer session is shared. Bind its opaque handles to the original tool
+// caller too, before a second caller can use the peer's grant.
 export function routeMemoryChats(
   local: MemoryChatsHandlers,
 ): MemoryChatsHandlers {
   const owners = new Map<string, { caller: string; expiresAt: number }>();
   return {
     'core.memory.chats.search': async (params, context) => {
-      if (!selected(params.scope, context.caller))
+      if (!(await selected(params.scope, context.caller)))
         return local['core.memory.chats.search'](params, context);
       const scope = { ...params.scope };
       delete scope.authorityId;
@@ -76,7 +79,7 @@ export function routeMemoryChats(
       }
     },
     'core.memory.chats.excerpt': async (params, context) => {
-      if (!selected(params.scope, context.caller))
+      if (!(await selected(params.scope, context.caller)))
         return local['core.memory.chats.excerpt'](params, context);
       const owner = owners.get(params.matchId);
       if (owner && owner.expiresAt <= Date.now()) {

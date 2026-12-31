@@ -18,7 +18,6 @@ import {
 } from '@canopy/execution-engine/node/lib/connector-read-helper-launch';
 import {
   WORKER_AGENT_HELPER_REQUEST_VERSION,
-  isBotHelperKind,
   isLeasedHelperKind,
   WorkerAgentHelperUsageSchema,
   type HelperDaemonKind,
@@ -52,7 +51,6 @@ import {
   ensureDaemonAgentOwnerSettlement,
   getDaemonPipelineOwnerClient,
 } from '../canopy-runtime/electron-daemon-owner';
-import { isDaemonSelfCustodyHelperError } from '../canopy-runtime/daemon-agent-custody';
 import {
   DaemonHelperUnavailableError,
   daemonServesBrokeredHelper,
@@ -78,20 +76,59 @@ import { withHelperProxyTicket } from './helper-proxy-ticket';
 import { getDataDir } from './paths';
 import { isRecord } from './type-guards';
 
+/*
+ * Electron main's portable helper requests (CAN-9909 H, Ruling 19:45).
+ * A kind in `HELPER_DAEMON_KINDS` runs on core-daemon: main sends the whole
+ * request as plain data on its owner connection, answers the daemon's policy
+ * and route lookups on the same connection, picks the answer with the
+ * caller's predicate, and never runs the helper itself.
+ *
+ * Generators, Split PR and New Bot job suggestions lease an owner-selected
+ * loopback route for one daemon call; New Bot jobs always run in the daemon.
+ * The other kinds retain their compatibility path.
+ *
+ * For those other kinds only: The account proxy, a model gateway
+ * and AI Credits route through a loopback proxy main holds, and their env
+ * never leaves main (QR-4), so the daemon cannot run them. For those routes
+ * main runs the same request through its own structured helper host, the
+ * one branch naming and local memory use. A Claude helper launches as the
+ * daemon's Claude helper does (isolated-helper-launch.ts); a Codex helper
+ * runs report-only with no MCP server, on main's usual Codex environment,
+ * since a proxy's Codex provider block may read its credential from it.
+ * Nothing crosses to the daemon, and the route's
+ * credentials and billing stay where they were.
+ *
+ * CAN-9909: a daemon launched with credential custody (`brokeredHelpers`)
+ * advertises `worker.agent.helper.run`; only then main sends the funding
+ * expectation instead, and that daemon authorizes the work and opens its
+ * own route. The shipped launch supplies no custody yet, so main keeps
+ * running these routes (compatibility debt in the CAN-9909 checkpoint).
+ *
+ * There is no other fallback: an unreachable daemon, a refused request or a
+ * platform the route does not serve fails the call typed.
+ */
+
+/** Where main sends listed helper kinds to the daemon: every platform. */
 export const DAEMON_HELPER_REQUEST_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
-export type InMainHelperDaemonKind = keyof typeof IN_MAIN_KIND;
+/** Kinds that may still run in main on proxy/gateway/AI Credits routes (QR-4). */
+export type InMainHelperDaemonKind = Exclude<
+  HelperDaemonKind,
+  'gmail_trigger_poll' | 'bot_job_suggestion'
+>;
 
+/** The request as a caller builds it; the wire schema checks the JSON. */
 export type DaemonHelperRequest = Omit<
   WorkerAgentHelperRequestParams,
   'version' | '_meta' | 'schema' | 'kind' | 'connectorRead'
 > & {
-  readonly kind: Exclude<HelperDaemonKind, 'gmail_trigger_poll'>;
+  readonly kind: InMainHelperDaemonKind | 'bot_job_suggestion';
   readonly schema: Readonly<Record<string, unknown>>;
 };
 
+/** A connector-read portable helper request (`gmail_trigger_poll`): daemon-only. */
 export type DaemonConnectorReadHelperRequest = Omit<
   WorkerAgentHelperRequestParams,
   'version' | '_meta' | 'schema' | 'kind' | 'connectorRead'
@@ -106,32 +143,49 @@ export type DaemonConnectorReadHelperRequest = Omit<
   };
 };
 
+/**
+ * A route whose loopback env stays in main, so main runs the helper, unless
+ * the daemon advertises the brokered run; then only its name crosses.
+ */
 export type MainOnlyHelperRoute =
   | 'account-proxy'
   | 'model-gateway'
   | 'ai-credits';
 
+/**
+ * A caller's observed task (CAN-9910: the automation generators). Its route
+ * is marked on the task once resolved, and the run's usage, from the daemon's
+ * reply, is handed back for the task's end.
+ */
 export interface PortableHelperAudit {
   readonly taskKey: string;
   readonly onUsage: (usage: WorkerAgentHelperUsage) => void;
 }
 
+/** One run's answer and usage. */
 interface PortableHelperRun<T> {
   readonly value: T | null;
   readonly usage: WorkerAgentHelperUsage | undefined;
 }
 
+/** The stored policy refusal in main; it never leaves this module. */
 const POLICY_REFUSED = 'The stored model policy blocks this helper model.';
 
+/**
+ * Each listed kind as main's structured helper host records it. A literal
+ * map, so check-helper-model-calls can read which kinds this module runs.
+ */
 const IN_MAIN_KIND = {
+  bot_avatar_generation: 'bot_avatar_generation',
+  bot_share_fix: 'bot_share_fix',
   slack_relevance: 'slack_relevance',
   slack_agent_routing: 'slack_agent_routing',
-} as const satisfies Partial<{ readonly [K in HelperDaemonKind]: K }>;
+} as const satisfies Partial<{ readonly [K in InMainHelperDaemonKind]: K }>;
 
-function canRunInMain(kind: HelperDaemonKind): kind is InMainHelperDaemonKind {
-  return Object.prototype.hasOwnProperty.call(IN_MAIN_KIND, kind);
-}
-
+/**
+ * What a failure log may say about a helper error: its name, typed code and
+ * refusal reason. Never its message, which can carry provider text.
+ */
 function helperFailureLogFields(
   error: unknown,
 ): Readonly<Record<string, string>> {
@@ -159,13 +213,14 @@ function mainOnlyRoute(invocation: {
   return undefined;
 }
 
+/** Runs the request on main's structured helper host, on main's route. */
 async function runHelperInMain<T>(
   request: DaemonHelperRequest,
   isResult: (value: unknown) => value is T,
   signal: AbortSignal,
 ): Promise<PortableHelperRun<T>> {
   try {
-    if (!canRunInMain(request.kind))
+    if (isLeasedHelperKind(request.kind))
       throw new DaemonHelperUnavailableError('daemon-unreachable');
     const { value, usage } = await runStructuredHelperThroughWorker<T>({
       kind: IN_MAIN_KIND[request.kind],
@@ -179,6 +234,7 @@ async function runHelperInMain<T>(
         workspaceId: request.workspaceId,
       }),
       ...(request.workOwner !== undefined && { workOwner: request.workOwner }),
+      // Report-only in the data root, as the daemon runs it.
       cwd: getDataDir(),
       systemPrompt: request.systemPrompt,
       userMessage: request.userMessage,
@@ -197,6 +253,8 @@ async function runHelperInMain<T>(
     if (
       !signal.aborted &&
       error instanceof Error &&
+      // By name: a jest isolated module graph or a second bundle copy has its
+      // own class, as the daemon matches HelperWorkerUnavailableError.
       error.name === 'HelperPolicyBlockedError'
     )
       throw new CanopyOperationError({
@@ -209,6 +267,11 @@ async function runHelperInMain<T>(
   }
 }
 
+/**
+ * The owner connection, only when its daemon serves the brokered run. Any
+ * failure to reach it leaves the route with main, as before the daemon had
+ * a brokered run; it is never a retry after a brokered call was sent.
+ */
 async function brokeredHelperOwner(): Promise<
   Awaited<ReturnType<typeof getDaemonPipelineOwnerClient>> | undefined
 > {
@@ -228,14 +291,17 @@ async function runHelperOnDaemon<T>(
   let os: PlatformOperatingSystem | undefined;
   try {
     os = hostPlatformOperatingSystem();
-  } catch {}
+  } catch {
+    // An unknown platform is not served.
+  }
   if (!os || !DAEMON_HELPER_REQUEST_PLATFORMS[os])
     throw new DaemonHelperUnavailableError('platform-unserved');
   let candidates: readonly unknown[];
   let usage: WorkerAgentHelperUsage;
   try {
     signal.throwIfAborted();
-    await ensureDaemonAgentOwnerSettlement(() => true, { forHelper: true });
+    // The daemon asks for policy and route on this subscription.
+    await ensureDaemonAgentOwnerSettlement(() => true);
     const client = await getDaemonPipelineOwnerClient();
     signal.throwIfAborted();
     ({ candidates, usage } = await client.instruction(
@@ -260,15 +326,25 @@ async function runHelperOnDaemon<T>(
           reported.data,
         );
     }
-    throw signal.aborted ||
-      error instanceof CanopyClientError ||
-      isDaemonSelfCustodyHelperError(error)
+    throw signal.aborted || error instanceof CanopyClientError
       ? error
       : new DaemonHelperUnavailableError('daemon-unreachable');
   }
   return { value: candidates.find(isResult) ?? null, usage };
 }
 
+/**
+ * Runs one listed helper kind: the first answer `isResult` accepts, or null.
+ * Main first resolves the route itself, so a provider nothing can pay for
+ * refuses here (`HelperNoBillingSourceError`). Generators, Split PR and New
+ * Bot jobs keep this exact invocation for a proxy route. The remaining proxy
+ * kinds use the daemon's brokered run when it advertises one, otherwise the
+ * desktop helper host. A
+ * failure other than the caller's cancel is logged once, here, with its
+ * kind, route and code, never the prompt or the provider's text. With
+ * `audit`, the route is marked on the caller's observed task and the run's
+ * usage is handed to it.
+ */
 export async function runPortableHelper<T>(
   request: DaemonHelperRequest,
   isResult: (value: unknown) => value is T,
@@ -277,7 +353,7 @@ export async function runPortableHelper<T>(
 ): Promise<T | null> {
   let route: MainOnlyHelperRoute | 'daemon' | 'unresolved' = 'unresolved';
   try {
-    if (isBotHelperKind(request.kind)) {
+    if (request.kind === 'bot_job_suggestion') {
       signal.throwIfAborted();
       const invocation = await resolveHelperInvocation(
         request.model,
@@ -367,7 +443,8 @@ export async function runPortableHelper<T>(
   } catch (error) {
     if (audit && error instanceof StructuredHelperQueryError)
       audit.onUsage(error.usage);
-    if (isBotHelperKind(request.kind)) {
+    // The window logs a fixed outcome only, even if a provider puts job text in its error name.
+    if (request.kind === 'bot_job_suggestion') {
       if (
         error instanceof CanopyClientError &&
         error.payload.code === 'worker.agent.helperPolicyBlocked'
@@ -406,6 +483,10 @@ function watchConnectorReadAccount(
   };
 }
 
+/**
+ * Evaluate both policies from one readable account. The ordinary UI readers
+ * can independently fall back to markers, which cannot authorize a poll.
+ */
 async function resolveReconciledCloudCustodyForConnectorRead(
   client: Awaited<ReturnType<typeof getDaemonPipelineOwnerClient>>,
   model: string,
@@ -414,6 +495,9 @@ async function resolveReconciledCloudCustodyForConnectorRead(
   entry: CanopyCloudAccountEntry | null,
 ): Promise<DaemonCloudAccountCustodyBinding> {
   const record = entry && readCloudAccountRecord(entry);
+  // Bind live custody resolution to this exact daemon instance via its
+  // handshake identity (`runtimeId` + `daemonEpoch`) without requiring
+  // custody RPC grants on the owner connection.
   const daemonRef = {
     signal: client.signal,
     ...(client.identity !== undefined ? { identity: client.identity } : {}),
@@ -477,12 +561,17 @@ export async function runPortableConnectorReadHelper<T>(
     let os: PlatformOperatingSystem | undefined;
     try {
       os = hostPlatformOperatingSystem();
-    } catch {}
+    } catch {
+      // An unknown platform is not served.
+    }
     if (!os || !DAEMON_HELPER_REQUEST_PLATFORMS[os])
       throw new DaemonHelperUnavailableError('platform-unserved');
     let result: WorkerAgentHelperRequestResult;
     let client: Awaited<ReturnType<typeof getDaemonPipelineOwnerClient>>;
     try {
+      // Connector-read kinds (`gmail_trigger_poll`) evaluate stored policy and
+      // native-Claude routing locally on core-daemon, so this route neither
+      // awaits nor uses `worker.agent.hostRequests`.
       client = await getDaemonPipelineOwnerClient();
     } catch (error) {
       if (signal?.aborted) throw error;
@@ -507,6 +596,9 @@ export async function runPortableConnectorReadHelper<T>(
         policyRefusalMessage,
         initial.entry,
       );
+      // The store holds this queue through install, cleanup and notification.
+      // No new grant can use the old cache during a pending install. Neither
+      // daemon reconciliation nor the actual instruction holds the queue.
       const admission = await withCanopyCloudAccountFence(async () => {
         const latest = await readCanopyCloudAccountWithStatus({ cache: false });
         if (

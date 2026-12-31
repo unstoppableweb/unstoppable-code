@@ -97,8 +97,14 @@ interface ActiveAdvisor {
   shuttingDown: boolean;
   initialized: boolean;
   oneShot: boolean;
+  /**
+   * Automatic monitoring covers failed runs only (CAN-10327): no turn runs
+   * until the run ends, and then one final turn only when it failed.
+   */
   failedOnly: boolean;
+  /** This advisor has written its snapshot at least once. */
   persisted: boolean;
+  /** This advisor has begun writing its snapshot (CAN-9910). */
   writeStarted: boolean;
   activeTaskKey?: string;
   abortController?: AbortController;
@@ -110,19 +116,32 @@ export function getPipelineAdvisorService(): PipelineAdvisorService {
 
 export class PipelineAdvisorService {
   private readonly active = new Map<string, ActiveAdvisor>();
+  /** Listeners notified the instant main begins writing a run's snapshot. */
   private readonly writeListeners = new Map<
     string,
     Set<(snapshot: PipelineAdvisorSnapshot) => void>
   >();
+  /** Follows core-daemon's snapshot of a run main took but does not write. */
   private handoverFollow?: (
     executionId: string,
     getWindow: () => BrowserWindow | null,
   ) => void;
 
+  /**
+   * Whether this process watches the run now. A live run's watcher stays in
+   * Electron main until the watcher handover (CAN-9910 run-advisor S2): its
+   * manual turn runs here, so the run keeps one snapshot writer.
+   */
   isWatching(executionId: string): boolean {
     return this.active.has(executionId);
   }
 
+  /**
+   * Notifies `listener` whenever this process begins writing `executionId`'s
+   * snapshot, before the write hits disk. Returns a cleanup that removes the
+   * listener and drops empty map entries so long-lived sessions retain nothing
+   * once follows end (CAN-9910 run-advisor S1).
+   */
   onWriteStart(
     executionId: string,
     listener: (snapshot: PipelineAdvisorSnapshot) => void,
@@ -141,6 +160,11 @@ export class PipelineAdvisorService {
     };
   }
 
+  /**
+   * Sets how a watch that writes nothing follows core-daemon's snapshot of
+   * the run it took over (CAN-9910): read-only, through the daemon's
+   * redacted advisor reads, until it settles or main writes.
+   */
   setHandoverFollow(
     follow: (
       executionId: string,
@@ -287,6 +311,9 @@ export class PipelineAdvisorService {
     }
 
     if (active.failedOnly) {
+      // A failed-runs-only watch has not loaded its snapshot yet. The manual
+      // turn runs now and the watch keeps waiting for a failure after it.
+      // Busy while loading, so a second request or the run's end waits.
       active.running = true;
       try {
         active.snapshot = await this.loadOrCreateSnapshot(
@@ -295,6 +322,7 @@ export class PipelineAdvisorService {
         );
       } catch (error) {
         active.running = false;
+        // A run that ended while loading must still get its failure review.
         if (active.finalPending) {
           active.finalPending = false;
           this.requestFinalTurn(active);
@@ -302,12 +330,16 @@ export class PipelineAdvisorService {
         throw error;
       }
       active.running = false;
+      // A run that ended while loading left finalPending, which afterTurn
+      // runs once this manual turn is done.
       if (active.shuttingDown) {
         return active.snapshot;
       }
     }
 
     const state = await this.getFreshState(active);
+    // A setup refused while this read was pending retired the entry; saving
+    // its placeholder would let a later Run start on it (CAN-4706).
     if (active.shuttingDown || this.active.get(active.executionId) !== active) {
       return active.snapshot;
     }
@@ -372,6 +404,7 @@ export class PipelineAdvisorService {
     if (!preferences.pipelineAdvisorEnabled) {
       active.shuttingDown = true;
       this.active.delete(active.executionId);
+      // A review core-daemon ran before the hand-over still settles in view.
       if (!active.writeStarted && !active.running) {
         this.handoverFollow?.(active.executionId, active.getWindow);
       }
@@ -379,6 +412,9 @@ export class PipelineAdvisorService {
     }
 
     if (preferences.pipelineAdvisorAutomaticRuns === 'failed') {
+      // Nothing is written or run until the run ends; requestFinalTurn then
+      // runs one turn only if it failed. Until then a review core-daemon ran
+      // before the hand-over still settles in view.
       active.failedOnly = true;
       if (!active.writeStarted && !active.running) {
         this.handoverFollow?.(active.executionId, active.getWindow);
@@ -457,6 +493,8 @@ export class PipelineAdvisorService {
         pipelineStartedAt: active.getState().started_at,
         provider: resolvedHarness,
         model,
+        // Settings no longer offers this level, so the saved value is the
+        // default; clamp it here to what the chosen model supports.
         thinkingLevel: thinkingLevelForChosenModel(
           model,
           preferences.pipelineAdvisorThinkingLevel,
@@ -533,6 +571,8 @@ export class PipelineAdvisorService {
     if (active.failedOnly && !options.manual) {
       if (kind !== 'final' || state.status !== 'failure') {
         if (kind === 'final') {
+          // A manual turn earlier in this run left a snapshot waiting; settle
+          // it without another turn.
           if (active.persisted) {
             active.snapshot = {
               ...active.snapshot,
@@ -554,6 +594,7 @@ export class PipelineAdvisorService {
       active.running = true;
       try {
         const preferences = await readPreferencesFile();
+        // Monitoring turned off while the run went on: no review.
         if (!preferences.pipelineAdvisorEnabled) {
           this.active.delete(active.executionId);
           return;
@@ -596,6 +637,7 @@ export class PipelineAdvisorService {
         pipelineStatus: state.status,
         digest,
       });
+    // Replaced by the real digest once the model, and so its window, is known.
     let userPrompt = buildPrompt('(The run digest was not built.)');
     const startedAt = new Date().toISOString();
     const taskKey = `pipeline-advisor:${state.id}:${kind}:${startedAt}`;
@@ -716,6 +758,7 @@ export class PipelineAdvisorService {
             : undefined,
         ...(invocation.aiCreditsRouted ? { aiCreditsRouted: true } : {}),
       });
+      // A proxy account served the turn, not the user's own login (CAN-4030).
       if (invocation.accountProxyRouted) {
         observability.markObservedTaskAccountProxyRouted(taskKey);
       }
@@ -803,6 +846,8 @@ export class PipelineAdvisorService {
         seedTranscript(active.snapshot.provider);
       }
       turnUsage = readHelperUsage(error) ?? turnUsage;
+      // A run keeps its advisor model, so a window too small for the digest
+      // fails every later turn too: end this watch with the failure.
       const unrecoverable =
         error instanceof PipelineAdvisorContextTooSmallError;
       active.snapshot = applyAdvisorFailure(
@@ -852,6 +897,7 @@ export class PipelineAdvisorService {
       return;
     }
     if (active.failedOnly) {
+      // Back to waiting for the run to end; no periodic turns.
       return;
     }
     if (active.oneShot) {
@@ -898,6 +944,7 @@ export class PipelineAdvisorService {
       active.executionId,
       active.runtime.executionsDir,
     ).catch(() => null);
+    // A watched run's handle knows it ended before its state file may say so.
     if (
       !stored ||
       (active.handle &&
@@ -909,6 +956,12 @@ export class PipelineAdvisorService {
     return stored;
   }
 
+  /**
+   * A setup refused because main hasn't read the model harness assignments
+   * (CAN-4706) shows its failure but saves nothing and retires the entry: a
+   * saved placeholder would let a manual Run start on it. The next Run sets
+   * up again and is refused until the assignments are read.
+   */
   private retireRefusedSetup(active: ActiveAdvisor, error: unknown): boolean {
     if (findModelHarnessAssignmentsRefusal(error) === undefined) return false;
     active.shuttingDown = true;
@@ -919,6 +972,8 @@ export class PipelineAdvisorService {
   }
 
   private async persistAndEmit(active: ActiveAdvisor): Promise<void> {
+    // Marked and notified first: a daemon read in flight is never relayed
+    // after this, and initialize never starts a hand-over follow afterward.
     active.writeStarted = true;
     const listeners = this.writeListeners.get(active.executionId);
     if (listeners) {
@@ -947,6 +1002,11 @@ export function emitAdvisorEvent(
   sendToWindow(getWindow(), PIPELINE_CHANNELS.ADVISOR_EVENT, event);
 }
 
+/**
+ * The context window of the route that runs the advisor: an organization
+ * gateway's listed window, else the model catalog's for the native or AI
+ * Credits route. Unknown windows fall back to a conservative size.
+ */
 function advisorContextWindow(
   selectedModel: string,
   runtimeModel: string,
@@ -996,6 +1056,8 @@ function createAuditEntry(args: {
     projectId: args.state.project_id,
     worktreeId: args.state.worktree_id,
     pipelineId: args.state.pipeline_id,
+    // Names the run in cost views when the advisor is its only cost, as for a
+    // workflow with no agent steps (CAN-10327).
     pipelineName: args.state.pipeline_snapshot.name,
     pipelineExecutionId: args.state.id,
     linkTarget: {

@@ -6,7 +6,7 @@ import {
   ActivityCardItem,
   ActivityCardLinkAction,
   ActivityCardNote,
-  ActivityActionRow,
+  ActivityCardRunAction,
   ActivityCardShowMore,
   ActivityCardState,
   ActivityCardStopAction,
@@ -58,6 +58,8 @@ export interface ScriptsSectionScript {
   readonly scriptKey: string;
   readonly scriptName: string;
   readonly label: string;
+  /** Grouped-row label override, precomputed by the host (desktop uses
+   * getScriptDisplayName so multi-segment names title-case correctly). */
   readonly displayName: string;
   readonly command: string;
   readonly lifecycle: string;
@@ -85,15 +87,27 @@ export interface ScriptsSectionRun {
   readonly hasDevServerHits: boolean;
   readonly cancelable?: boolean;
   readonly startError?: string;
+  /**
+   * A run a restart left running, whose process could not be proven its own
+   * (CAN-6482). Only a user's Stop ends it, through `onStopOrphan`.
+   */
   readonly orphan?: ScriptsSectionRunOrphan;
+  /** A lost run whose record names no process: it may still be running. */
   readonly lostFrom?: 'unrecorded';
 }
 
 export interface ScriptsSectionRunOrphan {
+  /** The recorded process, when the record has one. */
   readonly pid?: number;
+  /**
+   * `recorded`: a Stop proves the process before every signal, so it needs
+   * no confirmation; `unverifiable`: the record has only a PID, so the user
+   * confirms a warning first.
+   */
   readonly identity: 'recorded' | 'unverifiable';
 }
 
+/** How a user's Stop of an orphaned run ended (`worker.script.execution.stop`). */
 export type ScriptsSectionOrphanStopOutcome =
   | 'stopped'
   | 'still_running'
@@ -102,19 +116,28 @@ export type ScriptsSectionOrphanStopOutcome =
   | 'unverifiable'
   | 'group_remains';
 
+/** One live process of an orphaned run's group, as the user confirms it (CAN-6601). */
 export interface ScriptsSectionOrphanGroupMember {
   readonly pid: number;
   readonly startIdentity: string;
+  /** Epoch milliseconds. */
   readonly startedAt: number;
+  /** The executable's name, never its arguments. */
   readonly command: string;
 }
 
+/**
+ * An orphaned run's group once its leader has exited
+ * (`worker.script.execution.groupMembers`). `offerable`: every member can be
+ * tied to the run, so a confirmed group Force stop may be offered.
+ */
 export interface ScriptsSectionOrphanGroup {
   readonly state: 'listed' | 'not_group' | 'unverifiable';
   readonly offerable: boolean;
   readonly members: readonly ScriptsSectionOrphanGroupMember[];
 }
 
+/** What a confirmed group Force stop did (CAN-6601). */
 export interface ScriptsSectionOrphanGroupStop {
   readonly outcome: 'stopped' | 'still_running' | 'unverifiable';
   readonly members: readonly {
@@ -137,24 +160,42 @@ export interface ScriptsSectionWorkspaceLifecycleGroup {
 }
 
 export interface ScriptsSectionBodyProps {
-  readonly separateLaunch?: boolean;
   readonly identityKey: string;
   readonly entries: readonly ScriptsSectionEntry[];
   readonly runs: Readonly<Record<string, ScriptsSectionRun>>;
   readonly onRun?: (entry: ScriptsSectionEntry) => Promise<void>;
   readonly onStop?: (scriptKey: string) => void | Promise<void>;
+  /**
+   * Stops an orphaned run's recorded process on the user's request. `force`
+   * follows a Stop that left an unverifiable record's process running.
+   * `confirmed` says the user accepted the warning. Hosts that can't stop
+   * one leave it unset, and the run shows without the action.
+   */
   readonly onStopOrphan?: (
     scriptKey: string,
     request: { readonly mode: 'stop' | 'force'; readonly confirmed: boolean },
   ) => Promise<ScriptsSectionOrphanStopOutcome>;
+  /**
+   * Lists the live processes of an orphaned run's group after a Stop found
+   * its leader gone (`group_remains`, CAN-6601). With
+   * `onForceStopOrphanGroup`, the row then offers a confirmed group Force
+   * stop; hosts without either leave the run as it is.
+   */
   readonly onListOrphanGroup?: (
     scriptKey: string,
   ) => Promise<ScriptsSectionOrphanGroup>;
+  /** Force stops exactly the members the user confirmed (CAN-6601). */
   readonly onForceStopOrphanGroup?: (
     scriptKey: string,
     members: readonly ScriptsSectionOrphanGroupMember[],
   ) => Promise<ScriptsSectionOrphanGroupStop>;
+  /**
+   * Removes a lost run's record and output (`lostFrom`), on the user's
+   * request. It never signals a process.
+   */
   readonly onRemoveRun?: (scriptKey: string) => Promise<void>;
+  /** Second arg is the resolved visible row label (group children use the
+   * display-name override) so hosts can build matching aria labels. */
   readonly renderSourceInfoButton?: (
     entry: ScriptsSectionEntry,
     label: string,
@@ -170,10 +211,6 @@ export interface ScriptsSectionBodyProps {
     run: ScriptsSectionRun,
     onClose: () => void,
     onStop?: () => void,
-  ) => ReactNode;
-  readonly renderLiveOutput?: (
-    scriptKey: string,
-    renderLines: (lines: readonly string[]) => ReactNode,
   ) => ReactNode;
   readonly groupWorkspaceLifecycles?: boolean;
 }
@@ -319,7 +356,6 @@ function toggle<TValue extends string>(
 }
 
 export function ScriptsSectionBody({
-  separateLaunch = false,
   identityKey,
   entries,
   runs,
@@ -335,11 +371,11 @@ export function ScriptsSectionBody({
   renderOutputModal = (run, onClose, onStop): JSX.Element => (
     <ScriptOutputModal run={run} onClose={onClose} onStop={onStop} />
   ),
-  renderLiveOutput,
   groupWorkspaceLifecycles = true,
 }: ScriptsSectionBodyProps): JSX.Element {
   const compact = useActivityItemDensity() === 'compact';
   const inCard = useInActivityCard();
+  /** The card keeps project setup scripts behind one row until opened. */
   const [setupExpanded, setSetupExpanded] = useState(false);
   const [confirmingKey, setConfirmingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -351,16 +387,20 @@ export function ScriptsSectionBody({
   const [expandedLifecycles, setExpandedLifecycles] = useState<
     Set<ScriptsSectionLifecycle>
   >(() => new Set());
+  /** The orphaned run whose Stop or Force stop awaits the user's confirmation. */
   const [confirmingOrphan, setConfirmingOrphan] = useState<{
     readonly scriptKey: string;
     readonly mode: 'stop' | 'force';
   } | null>(null);
+  /** Unverifiable runs whose Stop left the process running: Force stop is next. */
   const [forceOffered, setForceOffered] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  /** Runs whose Stop found the leader gone and its group running (CAN-6601). */
   const [groupOffered, setGroupOffered] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  /** The group members awaiting the user's confirmation of a group Force stop. */
   const [confirmingGroup, setConfirmingGroup] = useState<{
     readonly scriptKey: string;
     readonly members: readonly ScriptsSectionOrphanGroupMember[];
@@ -371,6 +411,8 @@ export function ScriptsSectionBody({
   const groupStoppable =
     onListOrphanGroup !== undefined && onForceStopOrphanGroup !== undefined;
 
+  // Guards only the gap before the host shows the run as active (web relay):
+  // desktop's onRun settles when the script ends, so the key must not wait.
   const pendingRuns = useRef(new Set<string>());
   useEffect((): void => {
     setConfirmingKey(null);
@@ -394,6 +436,7 @@ export function ScriptsSectionBody({
       }
     }
   }, [entries, runs, identityKey]);
+  // Cancel unmounts the card, so focus goes back to the Run that opened it.
   const runButtons = useRef(new Map<string, HTMLButtonElement>());
   const [returnFocusKey, setReturnFocusKey] = useState<string | null>(null);
   useEffect((): void => {
@@ -479,6 +522,12 @@ export function ScriptsSectionBody({
       })
       .finally((): void => setBusyKey(null));
   };
+  /**
+   * Reads the group's members (CAN-6601): a confirmation when every one can
+   * be tied to the run, otherwise a notice that lists them and offers
+   * nothing. A group that has emptied is stopped through the record, which
+   * records the run lost.
+   */
   const requestGroupStop = (
     scriptKey: string,
     run: ScriptsSectionRun,
@@ -487,6 +536,7 @@ export function ScriptsSectionBody({
     setError(null);
     setNotice(null);
     setBusyKey(scriptKey);
+    // An emptied group hands the row to a Stop, which owns the busy state.
     let handedToStop = false;
     void onListOrphanGroup(scriptKey)
       .then((group): void => {
@@ -557,6 +607,7 @@ export function ScriptsSectionBody({
       return;
     }
     const mode = forceOffered.has(scriptKey) ? 'force' : 'stop';
+    // A full record is proven before every signal, so it needs no confirm.
     if (run.orphan.identity === 'recorded' && mode === 'stop') {
       stopOrphan(scriptKey, run, 'stop', false);
       return;
@@ -594,6 +645,7 @@ export function ScriptsSectionBody({
       }
       details={
         entry.script.command ? (
+          // Script command lines can carry arguments and secrets.
           <Surface variant="sunken" corner="8" className="overflow-hidden">
             <CodeBlock
               variant="command"
@@ -663,6 +715,8 @@ export function ScriptsSectionBody({
       {removingKey !== null && runs[removingKey] !== undefined && (
         <ConfirmDialog
           title={`Remove run “${runs[removingKey].label}”?`}
+          // Removing never signals a process: say so, since the run may still
+          // be running.
           message="Its output will be deleted. If its process is still running, it keeps running."
           confirmLabel="Remove run"
           busyLabel="Removing…"
@@ -677,6 +731,9 @@ export function ScriptsSectionBody({
   );
 
   if (inCard) {
+    // The Activity card's form: one row per script, its state on the left
+    // (the terminal icon while idle) and Run or Stop on the right; finished
+    // runs under a Completed label. A run's row opens its output.
     const cardEntry = (
       entry: ScriptsSectionEntry,
       label: string,
@@ -745,29 +802,43 @@ export function ScriptsSectionBody({
           />
         );
       }
-      const icon = entry.script.interactive ? (
-        <TerminalBorderedIcon />
-      ) : (
-        <TerminalIcon />
-      );
-      return onRun ? (
-        <ActivityActionRow
-          key={key}
-          testId="activity-scripts-entry"
-          icon={icon}
-          label={label}
-          title={label}
-          disabled={entry.runDisabled}
-          onClick={(): void =>
-            entry.confirmBeforeRun ? setConfirmingKey(key) : runEntry(entry)
-          }
-        />
-      ) : (
+      return (
         <ActivityCardItem
           key={key}
           testId="activity-scripts-entry"
-          icon={icon}
+          icon={
+            entry.script.interactive ? (
+              <TerminalBorderedIcon
+                data-testid="interactive-script-icon"
+                aria-hidden="true"
+              />
+            ) : (
+              <TerminalIcon
+                data-testid="default-script-icon"
+                aria-hidden="true"
+              />
+            )
+          }
           label={label}
+          title={label}
+          actions={
+            onRun ? (
+              <ActivityCardRunAction
+                label={
+                  entry.script.interactive
+                    ? `Run ${label} in terminal`
+                    : `Run ${label}`
+                }
+                disabled={entry.runDisabled}
+                testId="activity-scripts-run"
+                onClick={(): void =>
+                  entry.confirmBeforeRun
+                    ? setConfirmingKey(key)
+                    : runEntry(entry)
+                }
+              />
+            ) : undefined
+          }
         />
       );
     };
@@ -775,25 +846,15 @@ export function ScriptsSectionBody({
       const run = runs[entry.script.scriptKey];
       return run !== undefined && isActive(run.status);
     };
+    // Project and repository scripts sit behind "Project setup scripts",
+    // the way the panel collapses them; a running one stays in view.
     const mainItems: JSX.Element[] = [];
     const setupItems: JSX.Element[] = [];
     const place = (entry: ScriptsSectionEntry, label: string): void => {
-      if (
-        separateLaunch &&
-        entry.script.scriptName === 'launch' &&
-        !isRunning(entry)
-      )
-        return;
       (isRunning(entry) ? mainItems : setupItems).push(cardEntry(entry, label));
     };
     for (const row of rows) {
       if (row.kind === 'entry') {
-        if (
-          separateLaunch &&
-          row.entry.script.scriptName === 'launch' &&
-          !isRunning(row.entry)
-        )
-          continue;
         mainItems.push(cardEntry(row.entry, row.entry.script.label));
       } else if (row.kind === 'workspace-lifecycle') {
         place(row.group.entry, row.group.entry.script.label);
@@ -830,25 +891,12 @@ export function ScriptsSectionBody({
                 : run.exitCode === null
                   ? 'Stopped'
                   : `Exit ${run.exitCode}`;
-      const test =
-        separateLaunch &&
-        entries.find(
-          ({ script }) =>
-            script.scriptKey === scriptKey && script.scriptName === 'test',
-        );
-      const ResultRow = test ? ActivityActionRow : ActivityCardItem;
       return (
-        <ResultRow
+        <ActivityCardItem
           key={`completed-${run.label}-${run.startedAt}`}
           testId="activity-scripts-completed-run"
           icon={<StatusGlyph state={glyph} />}
-          label={
-            test
-              ? test.script.repoName
-                ? `${test.script.repoName} · Test results`
-                : 'Test results'
-              : run.label
-          }
+          label={run.label}
           title={
             run.lostFrom === 'unrecorded'
               ? `${run.label}: started by an earlier version, may still be running`
@@ -872,7 +920,7 @@ export function ScriptsSectionBody({
           >
             {state}
           </ActivityCardState>
-        </ResultRow>
+        </ActivityCardItem>
       );
     });
     const confirming = entries.find(
@@ -880,8 +928,7 @@ export function ScriptsSectionBody({
     );
     return (
       <div className="flex flex-col" data-testid="activity-scripts-body">
-        {!separateLaunch &&
-          mainItems.length === 0 &&
+        {mainItems.length === 0 &&
           setupItems.length === 0 &&
           completedItems.length === 0 && (
             <ActivityCardNote testId="activity-scripts-empty">
@@ -945,19 +992,6 @@ export function ScriptsSectionBody({
     );
   }
 
-  const renderOutputTail = (lines: readonly string[]): JSX.Element => (
-    <AnsiOutput
-      lines={lines}
-      variant="tail"
-      maxRenderLines={12}
-      truncateLines
-    />
-  );
-  const liveOutput = (scriptKey: string, run: ScriptsSectionRun): ReactNode =>
-    renderLiveOutput
-      ? renderLiveOutput(scriptKey, renderOutputTail)
-      : renderOutputTail(run.outputLines);
-
   const renderEntry = (
     entry: ScriptsSectionEntry,
     labelOverride?: string,
@@ -974,6 +1008,8 @@ export function ScriptsSectionBody({
           dataTestId="activity-scripts-entry"
           stopDataTestId="activity-scripts-stop-orphan"
           statusContent={
+            // The restart is the user's own; "process" stays the plain word
+            // for what Stop ends (UX writing: voice).
             <>
               {run.label} · Still running from before a restart
               {run.orphan.pid !== undefined
@@ -999,7 +1035,14 @@ export function ScriptsSectionBody({
               <ExternalIcon size={14} />
             </Button>
           }
-          body={liveOutput(key, run)}
+          body={
+            <AnsiOutput
+              lines={run.outputLines}
+              variant="tail"
+              maxRenderLines={12}
+              truncateLines
+            />
+          }
         />
       );
     }
@@ -1046,7 +1089,16 @@ export function ScriptsSectionBody({
               ? renderDevServerControl(run, true)
               : undefined
           }
-          body={entry.script.interactive ? undefined : liveOutput(key, run)}
+          body={
+            entry.script.interactive ? undefined : (
+              <AnsiOutput
+                lines={run.outputLines}
+                variant="tail"
+                maxRenderLines={12}
+                truncateLines
+              />
+            )
+          }
         />
       );
     }
@@ -1103,7 +1155,15 @@ export function ScriptsSectionBody({
   };
 
   return (
-    <div className="flex flex-col gap-3" data-testid="activity-scripts-body">
+    <div
+      // The desktop-native body rendered the list, error banner, and
+      // completed disclosure as DIRECT children of the ui-shared
+      // PanelSection (space-y-3); this wrapper must replicate that spacing
+      // between them or the rail loses the 12px gaps (CAN-1698 capture
+      // evidence).
+      className="flex flex-col gap-3"
+      data-testid="activity-scripts-body"
+    >
       {rows.length === 0 && completedRuns.length === 0 && (
         <EmptyStateRow
           testId="activity-scripts-empty"
@@ -1155,6 +1215,8 @@ export function ScriptsSectionBody({
                           }
                           aria-expanded={expanded}
                           aria-label={`Project ${group.lifecycle} scripts`}
+                          // The 28px control overhangs the row's text line
+                          // rather than growing it.
                           className="-my-1.5"
                         >
                           <ChevronIcon open={expanded} />
@@ -1214,8 +1276,11 @@ export function ScriptsSectionBody({
                   setExpandedRepos((previous) => toggle(previous, group.repoId))
                 }
                 aria-expanded={expanded}
-                presentation="disclosure-inline"
-                appearance={{ extent: 'fill' }}
+                presentation={
+                  compact
+                    ? 'activity-group-disclosure-compact'
+                    : 'activity-group-disclosure'
+                }
                 data-testid="activity-scripts-repo-toggle"
               >
                 <ChevronIcon open={expanded} />
@@ -1271,7 +1336,9 @@ export function ScriptsSectionBody({
               run.status === 'success'
                 ? 'Success'
                 : run.lostFrom === 'unrecorded'
-                  ? 'Started by an earlier version, may still be running'
+                  ? // Coordinator's wording (12 Nov 2026): the record names no
+                    // process, so it may still be running.
+                    'Started by an earlier version, may still be running'
                   : run.startError
                     ? 'Failed to start'
                     : run.timedOut
@@ -1297,6 +1364,8 @@ export function ScriptsSectionBody({
                         iconOnly
                         onClick={(): void => setEnlargedKey(scriptKey)}
                         aria-label={`Enlarge ${run.label} output`}
+                        // The 28px control overhangs the card's text line
+                        // rather than growing it.
                         className="-my-1.5"
                       >
                         <ExternalIcon size={14} />
@@ -1339,6 +1408,7 @@ export function ScriptsSectionBody({
   );
 }
 
+/** What a finished Stop of an orphaned run tells the user, or null for none. */
 function orphanStopNotice(
   outcome: ScriptsSectionOrphanStopOutcome,
   orphan: ScriptsSectionRunOrphan | undefined,
@@ -1365,6 +1435,7 @@ function orphanStopNotice(
   }
 }
 
+/** Members the app can't tie to the run: listed, with no action (coordinator, 12 Nov 2026). */
 function unprovenGroupNotice(
   members: readonly ScriptsSectionOrphanGroupMember[],
 ): ReactNode {
@@ -1388,6 +1459,7 @@ function unprovenGroupNotice(
   );
 }
 
+/** What a group Force stop tells the user, or null once the run's processes are all gone. */
 function groupStopNotice(result: ScriptsSectionOrphanGroupStop): string | null {
   if (result.outcome === 'unverifiable')
     return 'The app can’t read this run’s processes, so nothing was stopped.';
@@ -1403,6 +1475,10 @@ function groupStopNotice(result: ScriptsSectionOrphanGroupStop): string | null {
   return `Some of this run’s processes are still running.${skippedNote}`;
 }
 
+/**
+ * The warning before a Stop that can't be proven first: an unverifiable
+ * record's Stop, and every Force stop (coordinator decision, 12 Nov 2026).
+ */
 function OrphanStopDialog({
   run,
   mode,
@@ -1438,6 +1514,11 @@ function OrphanStopDialog({
   );
 }
 
+/**
+ * The confirmation of a group Force stop (CAN-6601): each process with its
+ * PID, command and start time, and the warning that the app can't verify
+ * them (coordinator decision, 12 Nov 2026).
+ */
 function OrphanGroupStopDialog({
   members,
   busy,
@@ -1486,6 +1567,7 @@ function OrphanGroupStopDialog({
   );
 }
 
+/** The grouped box a row sits in, except in the compact list, which has none. */
 function BoxUnlessCompact({
   compact,
   children,

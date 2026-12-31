@@ -35,12 +35,20 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { daemonSkillShareNudges } from './skill-share-nudge';
 
+// Repeat-task skill suggestions (CAN-9911): the single writer of
+// skill-suggestions.json and the holder of the per-chat pending banners,
+// reached only by Electron main's proven peer. Main's scanner, backfill,
+// purges and live turn matching are typed instructions; none of them reads,
+// modifies and writes the file itself.
+
 export interface DaemonSkillSuggestionOptions {
   readonly platform: PlatformOperatingSystem;
+  /** The share nudge's pending check; both now live in this daemon. */
   isShareNudgePending: (origin: SkillSuggestionOrigin) => boolean;
   warn?: (message: string) => void;
 }
 
+/** Deleted workspaces remembered so a late scan commit cannot revive them. */
 const PURGED_WORKSPACES_MAX = 1024;
 
 function refuseUnlessPeer(context: CanopyHandlerContext): void {
@@ -52,6 +60,7 @@ function refuseUnlessPeer(context: CanopyHandlerContext): void {
     });
 }
 
+// No suggestion text, partitions or prompt content in errors.
 function failed(error: unknown): CanopyOperationError {
   return new CanopyOperationError(
     {
@@ -85,6 +94,7 @@ function createDaemonSkillSuggestions(
   dataRoot: string,
   options: DaemonSkillSuggestionOptions,
 ): { readonly module: RuntimeModule } {
+  // Main's gate: nothing is surfaced, matched or scanned until it arrives.
   const daemonId = randomUUID();
   let configured = false;
   let enabled = false;
@@ -101,6 +111,7 @@ function createDaemonSkillSuggestions(
     now: Date.now,
     isShareNudgePending: options.isShareNudgePending,
     memberOrganizations: (): ReadonlyMap<string, string> => organizations,
+    // A turn captured before its workspace's deletion never counts after it.
     admitsTurn: (turn): boolean =>
       !namesPurged(turn.origin.projectId, turn.partition),
   });
@@ -108,12 +119,18 @@ function createDaemonSkillSuggestions(
     refuseUnlessPeer(context);
     if (!configured) throw unconfigured();
   };
+  /**
+   * A gated write lands only under the gate main observed: open, and the
+   * same epoch. Re-checked inside the serialized write, so a gate change
+   * that arrives while the write is queued discards it.
+   */
   const admits = (observed: number): boolean =>
     configured && enabled && observed === epoch;
   const toMap = (
     list: ReadonlyArray<{ id: string; name: string }>,
   ): ReadonlyMap<string, string> =>
     new Map(list.map((entry) => [entry.id, entry.name]));
+  /** A gated write; `applied` is false when the gate refused it. */
   async function gatedWrite(
     observed: number,
     mutate: (draft: SkillSuggestionsFile) => boolean,
@@ -126,6 +143,8 @@ function createDaemonSkillSuggestions(
     });
     return { applied };
   }
+  // Workspaces deleted since this daemon started: a scan that read its
+  // rows before the deletion never brings their data back (CAN-9911).
   const purgedWorkspaces = new Set<string>();
   const remember = (workspaceId: string): void => {
     purgedWorkspaces.delete(workspaceId);
@@ -144,6 +163,7 @@ function createDaemonSkillSuggestions(
         purgedWorkspaces.has(privateId))
     );
   }
+  /** Purged or cut suggestions lose every banner and snapshot. */
   const dropTouched = (ids: readonly string[]): void => {
     if (ids.length === 0) return;
     surfacing.dropPendingForSuggestions(ids);
@@ -195,6 +215,9 @@ function createDaemonSkillSuggestions(
           context,
         ) => {
           requireConfigured(context);
+          // Not gated: pending resolutions still drain while it is closed.
+          // A restart drops the in-memory ticket. Only honor a delivery
+          // from a different instance, under the original gate epoch.
           const canRecover =
             request.source === 'banner' &&
             recovery &&
@@ -225,6 +248,7 @@ function createDaemonSkillSuggestions(
           const moved = params.enabled !== enabled || params.epoch !== epoch;
           enabled = params.enabled;
           epoch = params.epoch;
+          // A gate change (or a new main) drops every pending banner.
           if (moved || params.reset) surfacing.clearAll();
           return {};
         },
@@ -255,6 +279,7 @@ function createDaemonSkillSuggestions(
           requireConfigured(context);
           return guarded(() =>
             gatedWrite(observed, (draft) => {
+              // A deleted workspace's private partition gets no scan time.
               if (namesPurged(null, partition)) return false;
               draft.lastScanAt[partition] = at;
               return true;
@@ -276,11 +301,13 @@ function createDaemonSkillSuggestions(
                 suggestions,
               );
               if (stored.length === 0) return false;
+              // The scan may have read rows of a workspace deleted since.
               touchedIds = purgeWorkspaces(
                 draft,
                 purgedWorkspaces,
                 Date.now(),
               ).touchedIds;
+              // Only suggestions still open count: a purge may expire one.
               const kept = new Set(
                 draft.suggestions
                   .filter((entry) => entry.state === 'confirmed')
@@ -315,6 +342,8 @@ function createDaemonSkillSuggestions(
           context,
         ) => {
           requireConfigured(context);
+          // A preference-off reset during main's append is never undone:
+          // it moved the epoch, so this advance is refused.
           return guarded(() =>
             gatedWrite(observed, (draft) => {
               draft.backfill = {
@@ -345,6 +374,7 @@ function createDaemonSkillSuggestions(
           context,
         ) => {
           requireConfigured(context);
+          // Not gated: the preference is off when this runs.
           const changed = await guarded(() =>
             registry.update((draft) => resetForPreferenceOff(draft)),
           );
@@ -356,6 +386,8 @@ function createDaemonSkillSuggestions(
           context,
         ) => {
           requireConfigured(context);
+          // Not gated: deletions whose purge never reached this daemon (an
+          // outage, then a quit) are caught up whatever the gate.
           const live = new Set(liveWorkspaceIds);
           let touchedIds: string[] = [];
           let missing: string[] = [];
@@ -377,6 +409,7 @@ function createDaemonSkillSuggestions(
         ) => {
           requireConfigured(context);
           remember(workspaceId);
+          // Not gated: a deleted workspace's data goes whatever the gate.
           let result: WorkspacesPurge = {
             suggestionsRemoved: 0,
             matchesRemoved: 0,
@@ -412,19 +445,23 @@ function createDaemonSkillSuggestions(
   return { module };
 }
 
+/** The module, the peer-only grant and the lease-bound operations. */
 export const daemonSkillSuggestions = {
   create: createDaemonSkillSuggestions,
   callerGrants: [CORE_CATALOG_SKILL_SUGGESTION_GRANTS.host],
   operations: CORE_CATALOG_SKILL_SUGGESTION_OPERATIONS,
 } as const;
 
+/**
+ * Share nudges and skill suggestions together: a banner is never surfaced
+ * over a chat's pending share nudge, checked in this daemon.
+ */
 export function createDaemonSkillNudgeModules(
   dataRoot: string,
   platform: PlatformOperatingSystem,
 ): {
   readonly skillShareNudges: RuntimeModule;
   readonly skillSuggestions: RuntimeModule;
-  readonly uses: ReturnType<typeof daemonSkillShareNudges.create>['uses'];
 } {
   const nudges = daemonSkillShareNudges.create(dataRoot);
   return {
@@ -433,6 +470,5 @@ export function createDaemonSkillNudgeModules(
       platform,
       isShareNudgePending: nudges.hasPending,
     }).module,
-    uses: nudges.uses,
   };
 }

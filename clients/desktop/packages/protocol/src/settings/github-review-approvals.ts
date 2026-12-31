@@ -1,3 +1,18 @@
+// ---------------------------------------------------------------------------
+// Code review approval policy: whether the GitHub App approves a pull request
+// when a packaged code review passes. One model for both owners: an
+// organization (set by its owners and admins) and a person (covering only
+// repositories on their own GitHub account). Browser-safe.
+//
+// Six settings operations over three routes, built by one factory so both
+// scopes share schemas and request shapes:
+//   account.github.reviewApprovals.{read,update,repositories}
+//   organization.github.reviewApprovals.{read,update,repositories}
+// plus `account.github.reviewApprovals.readiness`: whether the signed-in
+// person's passing reviews can approve in one repository under a run owner,
+// which drives the "Link GitHub" calls to action.
+// ---------------------------------------------------------------------------
+
 import { z } from 'zod';
 import {
   defineSettingsRead,
@@ -15,11 +30,12 @@ import { settingsRouteIdSchema } from './routes';
 export type ReviewApprovalOwner =
   | {
       kind: 'organization';
-      organizationId: string;
+      /** Organization external id. */ organizationId: string;
     }
   | { kind: 'personal' };
 
 export interface ReviewApprovalRepository {
+  /** GitHub's immutable repository id, as a canonical decimal string. */
   id: string;
   fullName: string;
 }
@@ -31,12 +47,15 @@ export type ReviewApprovalRepoScope =
 export const REVIEW_APPROVAL_MIN_SCORE_MIN = 1;
 export const REVIEW_APPROVAL_MIN_SCORE_MAX = 10;
 export const REVIEW_APPROVAL_DEFAULT_MIN_SCORE = 8;
+/** Most repositories one policy can select. */
 export const REVIEW_APPROVAL_MAX_REPOSITORIES = 200;
 
 export interface ReviewApprovalPolicy {
   enabled: boolean;
+  /** Integer 1-10. */
   minScore: number;
   repoScope: ReviewApprovalRepoScope;
+  /** Kept whatever `repoScope` is, so switching to All and back keeps it. */
   repositories: ReviewApprovalRepository[];
 }
 
@@ -48,11 +67,14 @@ export const DEFAULT_REVIEW_APPROVAL_POLICY: ReviewApprovalPolicy = {
 };
 
 export interface ReviewApprovalPolicyReadResult {
+  /** False while the rollout flag is off: render nothing. */
   available: boolean;
   policy: ReviewApprovalPolicy;
+  /** GitHub login of the org installation or the person; null when not connected. */
   scopeLabel: string | null;
 }
 
+/** The whole policy, not a patch. The server resolves repository names. */
 export interface ReviewApprovalPolicyUpdateInput {
   owner: ReviewApprovalOwner;
   enabled: boolean;
@@ -61,6 +83,10 @@ export interface ReviewApprovalPolicyUpdateInput {
   repositoryIds: string[];
 }
 
+/**
+ * Server codes (`code` in the error body, `serverCode` on the settings error)
+ * the policy routes answer with besides the generic settings failures.
+ */
 export const REVIEW_APPROVAL_POLICY_ERROR_CODES = [
   'unavailable',
   'not_connected',
@@ -69,6 +95,7 @@ export const REVIEW_APPROVAL_POLICY_ERROR_CODES = [
 export type ReviewApprovalPolicyErrorCode =
   (typeof REVIEW_APPROVAL_POLICY_ERROR_CODES)[number];
 
+/** A canonical positive decimal GitHub id (no leading zeros). */
 export const ReviewApprovalRepositoryIdSchema = z
   .string()
   .regex(/^[1-9][0-9]{0,19}$/);
@@ -107,6 +134,10 @@ export const ReviewApprovalPolicyReadResultSchema = z.strictObject({
   scopeLabel: z.string().max(256).nullable(),
 });
 
+/**
+ * Whole-policy update. Distinctness and the 200 bound are checked on the
+ * distinct set, so the route refuses more than 200 distinct ids.
+ */
 export const ReviewApprovalPolicyUpdateInputSchema = z.strictObject({
   owner: ReviewApprovalOwnerSchema,
   enabled: z.boolean(),
@@ -118,10 +149,12 @@ export const ReviewApprovalPolicyUpdateInputSchema = z.strictObject({
     .refine((ids) => new Set(ids).size === ids.length, 'duplicate id'),
 });
 
+/** The policy route, shared by both owners. */
 export const REVIEW_APPROVAL_POLICY_PATH =
   '/api/v1/github/review-approval-policy';
 export const REVIEW_APPROVAL_POLICY_REPOSITORIES_PATH = `${REVIEW_APPROVAL_POLICY_PATH}/repositories`;
 
+/** The owner as GET query parameters. */
 export function reviewApprovalOwnerQuery(
   owner: ReviewApprovalOwner,
 ): Record<string, string> {
@@ -130,6 +163,10 @@ export function reviewApprovalOwnerQuery(
     : { owner: 'personal' };
 }
 
+/**
+ * Parse the owner from GET query parameters, or `null` when malformed. The
+ * route answers a malformed owner as a bad request.
+ */
 export function parseReviewApprovalOwnerQuery(
   params: URLSearchParams,
 ): ReviewApprovalOwner | null {
@@ -145,6 +182,21 @@ export function parseReviewApprovalOwnerQuery(
   return parsed.success ? parsed.data : null;
 }
 
+// --- Readiness -------------------------------------------------------------
+
+/**
+ * Readiness states, in the order the server decides them:
+ * - `unavailable`: the flag or Cloud Git is off, or the run owner isn't an
+ *   organization the person can use (not a member, personal, no installation).
+ * - `off`: a personal run owner, or the organization's policy is off.
+ * - `not_covered`: the repository is outside the installation or the policy.
+ * - `connect_github`: the person hasn't linked GitHub.
+ * - `reconnect_github`: their linked GitHub account needs sign-in again.
+ * - `ready`: linked; approvals still need write access, checked at publish.
+ *
+ * A client treats any other state as "show nothing": the result schema is
+ * lenient so a later state can't break an older client.
+ */
 export const REVIEW_APPROVAL_READINESS_STATES = [
   'unavailable',
   'off',
@@ -166,15 +218,22 @@ export function isReviewApprovalReadinessState(
 
 export interface ReviewApprovalReadiness {
   state: ReviewApprovalReadinessState;
+  /**
+   * The organization's display name, for the notice body. Null for
+   * `unavailable` and for a personal run owner, so a non-member never learns
+   * an organization's name or policy.
+   */
   organizationName: string | null;
 }
 
+/** `personal`, or `org:<uuid>`: the run's execution owner, as `publish` takes it. */
 export const ReviewApprovalRunOwnerSchema = z
   .string()
   .regex(
     /^(?:personal|org:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/,
   );
 
+/** A GitHub owner or repository name (the `publish` operation's pattern). */
 export const ReviewApprovalGitHubNameSchema = z
   .string()
   .regex(/^[A-Za-z0-9._-]{1,100}$/);
@@ -188,6 +247,7 @@ export type ReviewApprovalReadinessInput = z.infer<
   typeof ReviewApprovalReadinessInputSchema
 >;
 
+/** Lenient on purpose: unknown keys are dropped and any state string parses. */
 export const ReviewApprovalReadinessResultSchema = z.object({
   state: z.string().max(64),
   organizationName: z.string().max(256).nullable(),
@@ -199,6 +259,7 @@ export type ReviewApprovalReadinessResult = z.infer<
 export const REVIEW_APPROVAL_READINESS_PATH =
   '/api/v1/github/review-approval-readiness';
 
+/** The readiness input as GET query parameters. */
 export function reviewApprovalReadinessQuery(
   input: ReviewApprovalReadinessInput,
 ): Record<string, string> {
@@ -209,6 +270,7 @@ export function reviewApprovalReadinessQuery(
   };
 }
 
+/** Parse the readiness input from GET query parameters, or `null` when malformed. */
 export function parseReviewApprovalReadinessQuery(
   params: URLSearchParams,
 ): ReviewApprovalReadinessInput | null {
@@ -331,6 +393,7 @@ export interface OrganizationReviewApprovalOperations {
   >;
 }
 
+/** The personal-scope operations, spread into the account table. */
 export function accountReviewApprovalOperations(): AccountReviewApprovalOperations {
   const owner: ReviewApprovalOwner = { kind: 'personal' };
   return {
@@ -367,6 +430,7 @@ export function accountReviewApprovalOperations(): AccountReviewApprovalOperatio
   };
 }
 
+/** The three organization-scope operations, spread into the organization table. */
 export function organizationReviewApprovalOperations(): OrganizationReviewApprovalOperations {
   const ownerOf = (input: { organizationId: string }): ReviewApprovalOwner => ({
     kind: 'organization',
@@ -394,6 +458,16 @@ export function organizationReviewApprovalOperations(): OrganizationReviewApprov
   };
 }
 
+// --- Code review launches ---------------------------------------------------
+
+/**
+ * Whether a pipeline definition publishes a GitHub review: the code review
+ * launch shows the "Link GitHub" notice for a definition with a step that
+ * uses `builtin/github-publish-review`, whatever its preset id. Structural,
+ * so the desktop launch modal and the web cloud run dialog read the same
+ * answer from whatever definition shape they hold;
+ * `builtin/./github-publish-review` normalizes as the resolver does.
+ */
 const PUBLISH_REVIEW_ACTION = 'github-publish-review';
 const BUILTIN_PREFIX = 'builtin/';
 
@@ -410,6 +484,10 @@ function publishesReview(step: unknown): boolean {
   return segments.length === 1 && segments[0] === PUBLISH_REVIEW_ACTION;
 }
 
+/**
+ * True when any job has a step that uses `builtin/github-publish-review`.
+ * Takes any definition shape (a parsed or normalized document).
+ */
 export function pipelineDefinitionPublishesReview(
   definition: unknown,
 ): boolean {

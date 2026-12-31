@@ -43,26 +43,60 @@ import {
 } from './workspace-items';
 import { workspaceTextItemsFolder } from './workspace-text-item-paths';
 
+/*
+ * CAN-9912: the daemon's notes and prompts store for code workspaces, the one
+ * writer of `workspace_notes` and `workspace_prompts`. Moved from Electron
+ * main's lib/workspace-items.ts with its format unchanged:
+ *
+ *   <dataRoot>/workspaces/<workspaceId>/notes/<name>.md   + notes/index.json
+ *   <dataRoot>/workspaces/<workspaceId>/prompts/<name>.md + prompts/index.json
+ *
+ * The index (version 1) keeps each item's title, times and origin worktree
+ * (a stable ID plus a branch name snapshot). A list reconciles the folder
+ * with the index: a hand-dropped `.md` file is adopted without an origin, an
+ * entry whose file is gone is dropped, and a stale branch snapshot is
+ * refreshed from the live worktree, all written back only while this daemon
+ * may write the store.
+ *
+ * It serves only a code workspace the W5 index lists. A Cowork workspace's
+ * items live in its own folder and a Bot's in its home; both stay with
+ * Electron main (CAN-4735), so every such scope answers `kindUnavailable`
+ * here, as does an app-managed or unlisted ID. A write needs the store's
+ * ownership row to admit the daemon and the host's file ports.
+ */
+
 const INDEX_FILENAME = 'index.json';
 
+/** The storage ownership row of each kind's store. */
 const STORE = {
   note: 'workspace_notes',
   prompt: 'workspace_prompts',
 } as const satisfies Record<CoreWorkspaceTextItemKind, string>;
 
+/** The file effects the daemon composes from core-platform. */
 export interface DaemonWorkspaceTextItemFilePorts {
+  /**
+   * Installs `data` at `target` as Electron main did: a complete, synced
+   * sibling renamed over it, then its folder flushed; a replaced file keeps
+   * its mode and owner (core-platform's `installItemFile`).
+   */
   readonly installItemFile: (
     target: string,
     data: string,
     beforeRename: () => Promise<void>,
   ) => Promise<void>;
+  /** Flushes a folder so its entries persist (core-platform's `flushDirectory`). */
   readonly flushDirectory: (folder: string) => Promise<void>;
 }
 
 export interface DaemonWorkspaceTextItemsHostOptions {
+  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
+  /** Without them every write is refused as `capability_unavailable`. */
   readonly files?: DaemonWorkspaceTextItemFilePorts;
+  /** The ownership rows writes are admitted against; the compiled ones by default. */
   readonly ownership?: readonly StorageOwnershipRow[];
+  /** The daemon's OS, for a row still legacy on some platforms. */
   readonly platform?: StorageHostPlatform;
 }
 
@@ -113,6 +147,7 @@ function storeUnavailable(): CanopyOperationError {
   });
 }
 
+// Markdown already changed. Replaying a create could allocate a second name.
 function indexUpdateFailed(error: unknown): never {
   throw new WorkspaceItemAppliedError(
     {
@@ -144,6 +179,7 @@ function parseIndexEntry(value: unknown): IndexEntry | null {
   return entry;
 }
 
+/** The index's own entry: an ID such as `constructor` never resolves to an inherited key. */
 function indexEntry(
   index: Record<string, IndexEntry>,
   id: string,
@@ -162,11 +198,14 @@ async function readIndex(
 }> {
   const path = join(dir, INDEX_FILENAME);
   let version: string | null = null;
+  // Match the opened index, including absence, before every rename attempt.
   const beforeRename = async (): Promise<void> => {
     if ((await fileVersion(path)) !== version) throw storeUnavailable();
   };
   let parsed: unknown;
   try {
+    // Only absence starts a new index. A refused link or failed read must
+    // stop reconciliation and edits before either file is replaced.
     parsed = await withContainedFile(dataRoot, path, async (handle) => {
       version = versionOf(await handle.stat({ bigint: true }));
       const value: unknown = JSON.parse(await handle.readFile('utf8'));
@@ -216,6 +255,7 @@ function resolveOrigin(
       },
       liveBranchName: live.branchName,
     };
+  // The origin worktree is gone; without a snapshot its branch is unknown.
   if (entry.originBranchName === undefined) return { origin: {} };
   return {
     origin: {
@@ -230,6 +270,7 @@ function versionOf(info: BigIntStats): string {
   return `${info.dev}:${info.ino}:${info.mode}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 }
 
+/** Changes with any write to or replacement of the file; null only when absent. */
 async function fileVersion(path: string): Promise<string | null> {
   try {
     return versionOf(await lstat(path, { bigint: true }));
@@ -239,6 +280,7 @@ async function fileVersion(path: string): Promise<string | null> {
   }
 }
 
+/** Reads a regular file's bytes and times; a link or folder is not an item. */
 async function readItemFile(
   path: string,
 ): Promise<{ raw: Buffer; birthtime: Date; mtime: Date }> {
@@ -251,6 +293,7 @@ async function readItemFile(
   return { raw, birthtime: info.birthtime, mtime: info.mtime };
 }
 
+/** The first free `<base>[-n].md` in `dir`, or the existing path when it is that name. */
 async function resolveUniqueName(
   dir: string,
   baseName: string,
@@ -274,8 +317,10 @@ async function resolveUniqueName(
 
 const READ_ATTEMPTS = 3;
 
+/** Folders this process confirmed durable. */
 const confirmedFolders: ConfirmedFolders = new Map();
 
+/** The notes and prompts host the daemon's `core.workspace.item.*` serves. */
 export function createDaemonWorkspaceTextItemsHost(
   options: DaemonWorkspaceTextItemsHostOptions,
 ): CoreWorkspaceTextItemsHost {
@@ -293,6 +338,8 @@ export function createDaemonWorkspaceTextItemsHost(
     scope: CoreWorkspaceItemAdmittedScope,
     kind: CoreWorkspaceTextItemKind,
   ): string {
+    // The router only asks for a workspace-level scope; anything else, or a
+    // Cowork, Bot or app-managed workspace, is not this store's.
     if (scope.scopeClass !== 'code' || scope.worktreeId !== null)
       throw itemUnavailable(kind);
     const dir = workspaceTextItemsFolder(dataRoot, scope.workspaceId, kind);
@@ -300,11 +347,13 @@ export function createDaemonWorkspaceTextItemsHost(
     return dir;
   }
 
+  /** The store's folder once the W5 index lists the workspace as a code workspace. */
   async function servedFolder(
     scope: CoreWorkspaceItemAdmittedScope,
     kind: CoreWorkspaceTextItemKind,
   ): Promise<string> {
     const dir = folder(scope, kind);
+    // Never read or write through a link planted on the way to the store.
     for (const path of [
       workspacesRoot,
       join(workspacesRoot, scope.workspaceId),
@@ -405,14 +454,18 @@ export function createDaemonWorkspaceTextItemsHost(
       if (read.authority !== 'ok') return byId;
       for (const row of read.worktrees)
         byId.set(row.uuid, { uuid: row.uuid, branchName: row.branchName });
+      // Current IDs were inserted first, so they win over another row's alias.
       for (const row of read.worktrees)
         for (const reference of worktreeSavedReferencesOfRow(row))
           if (!byId.has(reference))
             byId.set(reference, { uuid: row.uuid, branchName: row.branchName });
-    } catch {}
+    } catch {
+      // Origins are decoration; an unreadable list leaves them as stored.
+    }
     return byId;
   }
 
+  /** Whether the store holds a file named exactly `<name>.md` (not a case-folded spelling). */
   async function isStoredName(dir: string, name: string): Promise<boolean> {
     try {
       return (await readdir(dir)).includes(`${name}.md`);
@@ -435,6 +488,7 @@ export function createDaemonWorkspaceTextItemsHost(
         .filter((entry) => entry.isFile() && entry.name.endsWith('.md'))
         .map((entry) => entry.name);
     } catch (error) {
+      // No successful scan means no evidence that any item was removed.
       if (errnoCode(error) === 'ENOENT') return [];
       throw storeUnavailable();
     }
@@ -447,12 +501,15 @@ export function createDaemonWorkspaceTextItemsHost(
       try {
         file = await readItemFile(join(dir, filename));
       } catch {
+        // A file that cannot be read now is left out of the list, as main's
+        // list did, but keeps its index entry until it is gone.
         const kept = indexEntry(stored, id);
         if (kept !== undefined) nextIndex[id] = kept;
         continue;
       }
       let entry = indexEntry(stored, id);
       if (entry === undefined) {
+        // Adopt a hand-dropped Markdown file, without an origin.
         entry = {
           id,
           filename,
@@ -486,6 +543,7 @@ export function createDaemonWorkspaceTextItemsHost(
       indexDirty ||
       Object.keys(stored).length !== Object.keys(nextIndex).length
     ) {
+      // Best-effort write-behind, and only while this daemon may write.
       if (files && writeRefusal(kind) === null)
         await writeIndex(dir, nextIndex, files, beforeRename).catch(
           () => undefined,
@@ -541,6 +599,8 @@ export function createDaemonWorkspaceTextItemsHost(
         if (isMissing(error)) return null;
         throw error;
       }
+      // The revision bytes must be the version the content came from, or an
+      // update at that revision could overwrite an edit the caller never saw.
       if (before === (await fileVersion(path)))
         return (await isStoredName(dir, name)) ? document : null;
       if (attempt === READ_ATTEMPTS)
@@ -563,6 +623,7 @@ export function createDaemonWorkspaceTextItemsHost(
       const { items: stored, beforeRename } = await readIndex(dataRoot, dir);
       const existing =
         input.name !== null ? indexEntry(stored, input.name) : undefined;
+      // A stored but never indexed item is edited in place, not duplicated.
       const existingPath =
         existing !== undefined
           ? join(dir, existing.filename)
@@ -585,6 +646,7 @@ export function createDaemonWorkspaceTextItemsHost(
         kind === 'prompt'
           ? `---\ntitle: ${JSON.stringify(title)}\ntags: []\n---\n${input.content}`
           : input.content;
+      // An edit the user may not make is refused before anything is written.
       if (target.absolutePath === existingPath)
         await access(target.absolutePath, constants.W_OK).catch(
           (error: unknown) => {
@@ -601,6 +663,7 @@ export function createDaemonWorkspaceTextItemsHost(
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
       };
+      // An edit keeps its origin; a new item records the live worktree it came from.
       if (existing?.originWorktreeId !== undefined) {
         entry = {
           ...entry,
@@ -626,6 +689,9 @@ export function createDaemonWorkspaceTextItemsHost(
       await writeIndex(dir, stored, ports, beforeRename).catch(
         indexUpdateFailed,
       );
+      // A rename commits in data-safe order: the new file, then its index
+      // entry, and only once both are flushed the original goes. A failure
+      // before this point leaves the previous copy in place.
       if (renamedFrom !== undefined) {
         await rm(renamedFrom, { force: true });
         await ports.flushDirectory(dir);
@@ -637,6 +703,8 @@ export function createDaemonWorkspaceTextItemsHost(
       const dir = await servedFolder(scope, kind);
       const path = join(dir, `${name}.md`);
       if (dirname(path) !== dir) throw new Error(`Invalid ${kind} id`);
+      // Before the unlink, so a folder chain that cannot be made durable
+      // fails the delete with nothing changed.
       await ensureFolder(dir, ports);
       const { items: stored, beforeRename } = await readIndex(dataRoot, dir);
       await beforeRename();

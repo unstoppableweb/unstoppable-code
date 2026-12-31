@@ -72,6 +72,10 @@ import {
 } from '@canopy/desktop-shared/lib/cost-read/proxy-account-labels';
 
 const CURRENT_GENERATION = 3;
+/**
+ * Each slice runs on Electron main between yields, and a keystroke crosses
+ * main several times, so a slice is kept under a millisecond of indexing.
+ */
 const MAX_AUDIT_SLICE_BYTES = 64 * 1024;
 const OPEN_REFRESH_STALE_MS = 2 * 60 * 1000;
 
@@ -82,6 +86,7 @@ interface ScopeState {
   readonly originalChats: Map<string, string>;
   readonly recordLocationsByEntryId: Map<string, Map<string, RecordLocation>>;
   readonly sealedEntryIds: Set<string>;
+  /** Updated in place: a week of helper lines upserts these records over and over. */
   unattached: MutableCostUnattachedFile;
   originalUnattached: string | null;
   readonly touchedChats: Set<string>;
@@ -263,6 +268,7 @@ function latestActivity(
   }
   collect(unattached.records);
   collectAggregate(unattached.sealedUnattached);
+  // Sealed pipeline records live on only as run views, which carry no end time.
   if (unattached.sealedRunsLastActivityAt !== undefined)
     values.push(unattached.sealedRunsLastActivityAt);
   if (values.length === 0) return null;
@@ -270,6 +276,7 @@ function latestActivity(
   return values[values.length - 1] ?? null;
 }
 
+/** The latest activity once `records` join the already sealed pipeline runs. */
 function sealedRunActivity(
   previous: string | undefined,
   records: readonly CostTurnRecord[],
@@ -291,6 +298,7 @@ function sealedRunActivityField(
   return latest === undefined ? {} : { sealedRunsLastActivityAt: latest };
 }
 
+/** Some filesystems report 0 for every file; that is no identity at all. */
 function knownInode(value: unknown): number | undefined {
   return typeof value === 'number' && value !== 0 ? value : undefined;
 }
@@ -330,6 +338,10 @@ function resultOk<Value>(value: Value): CostViewResult<Value> {
   return frozen({ status: 'ok', value });
 }
 
+/**
+ * The local cost projection. Audit lines are the source of truth; all writes
+ * are content-free per-entry files and the global cursor is committed last.
+ */
 export class CostIndexStore {
   private activeRefresh: Promise<CostRefreshReceipt> | null = null;
   private writerTail: Promise<void> = Promise.resolve();
@@ -341,22 +353,46 @@ export class CostIndexStore {
   private replayVersion = 0;
   private replayTimer: ReturnType<typeof setTimeout> | null = null;
   private replayTask: Promise<void> | null = null;
+  /**
+   * Whether a pass this session has read every audit line from the start. A
+   * file still missing after one belongs to a scope with no cost, so reads stop
+   * requesting replays and no longer report the first build as running.
+   */
   private fullScanCompleted = false;
   private routeGeneration = 0;
+  /** Scopes that read a missing file before the full scan finished. */
   private readonly scopesAwaitingFullScan = new Map<string, CostScopeRef>();
   private readonly scopedRefreshAt = new Map<string, number>();
   private retainedFillTimer: ReturnType<typeof setTimeout> | null = null;
   private retainedFillRunning = false;
   private retainedFillTask: Promise<void> | null = null;
   private retainedFillFailed = false;
+  /**
+   * Retired scope keys with the incarnation that was retired, or `null` when
+   * the entry was already gone. A worktree id can be reused in the same
+   * session; the fence applies to the retired incarnation only.
+   */
   private readonly retiredScopes = new Map<
     string,
     { readonly incarnation: string | null; readonly retiredAtMs: number }
   >();
+  /** Scopes whose files a restore is replacing; fenced whatever their identity. */
   private readonly restoringScopes = new Set<string>();
   private readonly sealedScopes = new Set<string>();
+  /**
+   * Live entries an archive in this process has sealed and not yet reopened.
+   * A live entry sealed on disk without one is an archive that was interrupted.
+   */
   private readonly archivingScopes = new Set<string>();
+  /**
+   * Entries where work finished while no view was showing them. Their next
+   * `open` refresh runs even inside the open window, after a flush.
+   */
   private readonly staleScopes = new Set<string>();
+  /**
+   * The scheduler marks scopes stale from its startup pass on. Before it, work
+   * that finished went unrecorded, so every `open` refresh runs.
+   */
   private finishedWorkTracked = false;
   private lateEntriesDropped = 0;
 
@@ -406,6 +442,7 @@ export class CostIndexStore {
     }
   }
 
+  /** Labels never block a view: one that cannot be read leaves them empty. */
   private async readProxyAccountLabels(): Promise<ReadonlyMap<string, string>> {
     try {
       return (await this.host.readProxyAccountLabels?.()) ?? new Map();
@@ -550,14 +587,20 @@ export class CostIndexStore {
     }
   }
 
+  /**
+   * Work finished in an entry that no view is showing. Nothing is read now;
+   * the entry's next `open` refresh is not skipped.
+   */
   public markScopeStale(scope: CostScopeRef): void {
     if (scope.kind === 'entry') this.staleScopes.add(costScopeKey(scope));
   }
 
+  /** Scoped passes leave the global checkpoint unchanged for the next full scan. */
   public refreshInternal(
     trigger: CostInternalTrigger,
     scope?: CostScopeRef,
   ): Promise<CostRefreshReceipt> {
+    // Only the scheduler queues `startup`, as it subscribes to finished work.
     if (trigger === 'startup') this.finishedWorkTracked = true;
     if (this.activeRefresh !== null) {
       this.enqueueRefresh({
@@ -588,6 +631,7 @@ export class CostIndexStore {
     return this.activeRefresh;
   }
 
+  /** Wait for refreshes, scheduled repair/fill work, and the final writer barrier. */
   public async waitForIdle(): Promise<void> {
     for (;;) {
       const refresh = this.activeRefresh;
@@ -615,6 +659,9 @@ export class CostIndexStore {
     readonly trigger: CostInternalTrigger;
     readonly scope?: CostScopeRef;
   }): void {
+    // One global pass covers every queued scope. It keeps the strongest
+    // trigger among the requests it stands in for, so a folded manual or
+    // archive request still flushes observability before it reads.
     const global = this.pendingRefreshes.get('*');
     if (request.scope === undefined) {
       let strongest: { trigger: CostInternalTrigger } = {
@@ -658,6 +705,11 @@ export class CostIndexStore {
     return first[1];
   }
 
+  /**
+   * Called by audit retention before unlinking a day file; this never flushes
+   * observability. Resolves with the identity of the file it consumed
+   * completely, or null when the file may still hold unread lines.
+   */
   public async catchUpAndSealDay(
     dayFilename: string,
   ): Promise<AuditDayFileIdentity | null> {
@@ -720,6 +772,8 @@ export class CostIndexStore {
     const key = costScopeKey(scope);
     if (scope.kind === 'entry') this.archivingScopes.add(key);
     if (this.sealedScopes.has(key)) return;
+    // Fence first, then drain the current writer. This closes the gap between
+    // archive's refresh and its capture/removal operation.
     this.sealedScopes.add(key);
     await this.activeRefresh;
     const location = await this.host.resolveScope(scope);
@@ -756,9 +810,16 @@ export class CostIndexStore {
     });
   }
 
+  /**
+   * Undo the temporary archive seal when the surrounding transaction rolls
+   * back (or after its retained copy is durable). Aggregates and tombstones
+   * remain compacted, but the canonical live identity becomes writable again.
+   */
   public async resumeScope(scope: CostScopeRef): Promise<void> {
     if (scope.kind !== 'entry') return;
     const key = costScopeKey(scope);
+    // Main can unwind before capture called sealScope. Never create a
+    // fence for that case, or lift a retirement or restore fence.
     if (!this.archivingScopes.has(key)) return;
     this.sealedScopes.add(key);
     let sameEntry = false;
@@ -781,6 +842,8 @@ export class CostIndexStore {
             this.sealedScopes.delete(key);
             return;
           }
+          // Never unseal a copied/reused directory under a different canonical
+          // incarnation. The lifecycle caller may be unwinding an old operation.
           if (
             summary.incarnation !== location.incarnation ||
             summary.projectId !== scope.projectId ||
@@ -798,15 +861,21 @@ export class CostIndexStore {
         });
       });
     } catch (error) {
+      // The reopen did not land, but the entry is still the sealed one: lift
+      // the fence so the next load reopens it instead of dropping its turns.
       if (sameEntry) this.sealedScopes.delete(key);
       throw error;
     } finally {
+      // The archive is over either way. A seal still on disk is now an
+      // interrupted one.
       this.archivingScopes.delete(key);
     }
   }
 
+  /** Fence the scope before cleanup, then wait until every in-flight writer has finished. */
   public async retireScope(scope: CostScopeRef): Promise<void> {
     const key = costScopeKey(scope);
+    // Fence at once; the incarnation is filled in after the lookup.
     const retiredAtMs = this.now().getTime();
     this.retiredScopes.set(key, { incarnation: null, retiredAtMs });
     this.routeGeneration += 1;
@@ -828,10 +897,15 @@ export class CostIndexStore {
     await this.withWriterLock(() => Promise.resolve());
   }
 
+  /** Wait out the refresh in flight. Its failure belongs to its own caller. */
   private async drainActiveRefresh(): Promise<void> {
     await this.activeRefresh?.catch(() => undefined);
   }
 
+  /**
+   * Whether this location is the incarnation that was retired. A new entry
+   * that took the same id lifts both fences and is indexed like any other.
+   */
   private isRetired(location: CostScopeLocation): boolean {
     const key = costScopeKey(location.scope);
     if (this.restoringScopes.has(key)) return true;
@@ -861,6 +935,7 @@ export class CostIndexStore {
     };
   }
 
+  /** Copy retained JSON back under the restored live identity and reopen its writer. */
   public async restoreScope(
     directory: string,
     scope: CostScopeRef,
@@ -869,6 +944,7 @@ export class CostIndexStore {
     if (scope.kind !== 'entry')
       throw new Error('Restore destination must be a live entry');
     const key = costScopeKey(scope);
+    // Fence readers and writers until the restored files are in place.
     this.restoringScopes.add(key);
     this.sealedScopes.add(key);
     this.routeGeneration += 1;
@@ -908,6 +984,7 @@ export class CostIndexStore {
           };
           await writeSummaryFile(location.directory, rewritten);
         }
+        // Lifted under the lock, so the next writer finds the entry open.
         this.sealedScopes.delete(key);
         this.archivingScopes.delete(key);
         this.retiredScopes.delete(key);
@@ -915,6 +992,8 @@ export class CostIndexStore {
         this.routeGeneration += 1;
       });
     } finally {
+      // A restore that fails leaves an entry without its earlier cost, never
+      // a fenced one: files of another incarnation are discarded on load.
       this.restoringScopes.delete(key);
       this.routeGeneration += 1;
       this.sealedScopes.delete(key);
@@ -922,6 +1001,7 @@ export class CostIndexStore {
     }
   }
 
+  /** Fast stat-only check used by the idle scheduler. */
   public async hasAuditGrowth(): Promise<boolean> {
     const checkpoint = await this.readCheckpoint();
     let filenames: string[];
@@ -941,6 +1021,8 @@ export class CostIndexStore {
         throw error;
       }
       const cursor = checkpoint?.audit[filename];
+      // A trailing partial JSONL line sits behind the byte cursor. Wait for
+      // stat growth instead of rescanning that same partial line every tick.
       if (fileStats.size > (cursor?.size ?? 0)) {
         return true;
       }
@@ -1003,6 +1085,7 @@ export class CostIndexStore {
     }
     for (const changed of pass.changed)
       emitUpdate(changed.scope, changed.revision);
+    // Views of a scope the replay confirmed empty reload out of `building`.
     for (const scope of confirmedScopes) emitUpdate(scope, 0);
     const summary = pass.changed[pass.changed.length - 1];
     return {
@@ -1012,11 +1095,17 @@ export class CostIndexStore {
     };
   }
 
+  /**
+   * Consume audit slices for one live scope only. The global cursor is not
+   * advanced: a later idle/startup pass safely consumes every other scope.
+   */
   private async performScopedRefresh(
     trigger: CostInternalTrigger,
     scope: CostScopeRef,
   ): Promise<CostRefreshReceipt> {
     const key = costScopeKey(scope);
+    // A turn refresh runs as the turn's entry is queued, and a stale scope has
+    // entries queued since its last read: both need them on disk first.
     if (
       trigger === 'manual' ||
       trigger === 'archive' ||
@@ -1109,6 +1198,9 @@ export class CostIndexStore {
       !this.isRetired(location) &&
       !this.sealedScopes.has(key)
     ) {
+      // The replay found nothing for this entry. An empty summary records
+      // that, so the next refresh reads only what was appended since instead
+      // of every audit file again.
       state = { ...this.emptyScopeState(location), forceWrite: false };
     }
     let summary: CostSummaryFile | null = null;
@@ -1133,6 +1225,8 @@ export class CostIndexStore {
   ): Promise<RefreshPassResult> {
     const { files: fileRecords, present } =
       await this.listAuditFiles(currentCheckpoint);
+    // A cursor for a day file that is gone (retention deleted it) has nothing
+    // left to resume; keeping it would grow the checkpoint forever.
     const audit: Record<string, CostIndexCheckpoint['audit'][string]> =
       Object.fromEntries(
         Object.entries(currentCheckpoint.audit).filter(([filename]) =>
@@ -1240,9 +1334,11 @@ export class CostIndexStore {
       audit,
       lastRefresh: currentCheckpoint.lastRefresh,
     };
+    // This result object is not written until all scope files and summaries are durable.
     return { checkpoint, changed, linesRead, forceReplay };
   }
 
+  /** The day files to read, and the names of every day file that exists. */
   private async listAuditFiles(checkpoint: CostIndexCheckpoint): Promise<{
     readonly files: AuditFile[];
     readonly present: ReadonlySet<string>;
@@ -1378,6 +1474,9 @@ export class CostIndexStore {
       location.scope.kind === 'entry' &&
       !this.archivingScopes.has(costScopeKey(location.scope))
     ) {
+      // Only an archive seals a live entry, and it reopens the entry when it
+      // ends. This one never did (the app exited, or the reopen failed), so
+      // reopen it here, before any turn is dropped as arriving after the seal.
       summary = reopenedSummary(summary);
       await writeSummaryFile(location.directory, summary);
       emitUpdate(location.scope, summary.revision);
@@ -1479,6 +1578,8 @@ export class CostIndexStore {
     });
     const previous = state.unattached.records[record.entryId];
     if (previous !== undefined && sameJson(previous, record)) return;
+    // In place, as chat records are: copying every record on each upsert grew
+    // a week's index build with the number of helper records.
     state.unattached.records[record.entryId] = record;
     state.unattachedTouched = true;
   }
@@ -1575,6 +1676,7 @@ export class CostIndexStore {
       left.chatId.localeCompare(right.chatId),
     );
     const sealedAt = metadata.sealedAt ?? state.summary?.sealedAt;
+    // A rebuild never drops the boundary of an entry's partial history.
     const coverageStart =
       metadata.coverageStart ?? state.summary?.coverageStart;
     const current = buildSummary(state.location, chats, state.unattached, {
@@ -1673,6 +1775,8 @@ export class CostIndexStore {
       unattachedRecords.length === 0
         ? state.unattached.sealedUnattached
         : aggregateRecords(
+            // Pipeline work is folded into sealedRuns, never counted twice
+            // in the entry's unattached-helper aggregate.
             unattachedRecords.filter((record) => record.pipeline === undefined),
             state.unattached.sealedUnattached ?? emptyChatAggregate(),
           );
@@ -1711,6 +1815,8 @@ export class CostIndexStore {
           const state = loaded.state;
           let changed = false;
           const newlySealed: CostTurnRecord[] = [];
+          // A turn still running keeps its record. Its completion updates the
+          // same id in this day's file, and a later pass seals it.
           const sealsNow = (record: CostTurnRecord): boolean =>
             record.day === day && record.status !== 'running';
           for (const [chatId, file] of Array.from(state.chatFiles.entries())) {
@@ -1897,6 +2003,7 @@ export class CostIndexStore {
       this.retainedFillRunning = true;
       void this.fillInitialRetainedScopes(coverageStart)
         .catch(() => {
+          // Leave the checkpoint incomplete; a later full pass retries.
           this.retainedFillFailed = true;
         })
         .finally((): void => {
@@ -2073,6 +2180,8 @@ export class CostIndexStore {
         audit: {},
       };
     }
+    // A later release wrote this one. Its cursors mean nothing here, so every
+    // remaining day file is read again, but the history it built is kept.
     const preserved = read.newer?.preserved;
     return {
       version: 1,
@@ -2139,16 +2248,22 @@ export class CostIndexStore {
     return summary;
   }
 
+  /** Files consumed before a lost write are rebuilt once from the audit. */
   private replayForMissing(scope: CostScopeRef): void {
     if (this.fullScanCompleted) return;
     this.scopesAwaitingFullScan.set(costScopeKey(scope), scope);
     if (scope.kind !== 'retained') this.scheduleReplay();
   }
 
+  /**
+   * A retained scope is sealed: a replay never writes it, so its unreadable
+   * file is kept aside (once) and read as missing without any audit work.
+   */
   private replayForCorrupt(scope: CostScopeRef): void {
     if (scope.kind !== 'retained') this.scheduleReplay();
   }
 
+  /** Returns the scopes whose views should reload now that the scan is done. */
   private completeFullScan(): CostScopeRef[] {
     this.fullScanCompleted = true;
     this.routeGeneration += 1;
@@ -2157,6 +2272,7 @@ export class CostIndexStore {
     return scopes;
   }
 
+  /** An empty scope is building only until a full scan finds nothing for it. */
   private async missingSummaryState(): Promise<{
     readonly building: boolean;
     readonly updatedAt: string | null;
@@ -2169,6 +2285,11 @@ export class CostIndexStore {
     };
   }
 
+  /**
+   * A summary on disk with no activity. It is written only after the entry's
+   * audit was read and nothing was found, so the entry is known to be empty
+   * in every app session, not only the one whose scan set the flag above.
+   */
   private async emptySummaryState(): Promise<{
     readonly building: boolean;
     readonly updatedAt: string | null;
@@ -2180,6 +2301,7 @@ export class CostIndexStore {
     };
   }
 
+  /** A public read never scans the audit; it queues one asynchronous repair. */
   private scheduleReplay(): void {
     this.replayRequested = true;
     this.replayVersion += 1;
@@ -2192,7 +2314,9 @@ export class CostIndexStore {
     this.replayTimer = setTimeout((): void => {
       this.replayTimer = null;
       void this.refreshInternal('idle')
-        .catch(() => {})
+        .catch(() => {
+          // Keep replayRequested set so the next read/open/idle pass retries.
+        })
         .finally((): void => {
           complete();
           if (this.replayTask === task) this.replayTask = null;
@@ -2209,6 +2333,7 @@ export class CostIndexStore {
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
 
+  /** All per-entry files, summaries, checkpoints and compactions have one writer. */
   private async withWriterLock<Value>(
     action: () => Promise<Value>,
   ): Promise<Value> {
@@ -2235,6 +2360,7 @@ export class CostIndexStore {
   }
 }
 
+/** The same summary as a live, writable one: aggregates and tombstones stay. */
 function reopenedSummary(summary: CostSummaryFile): CostSummaryFile {
   return {
     version: summary.version,
@@ -2313,4 +2439,6 @@ function emitUpdate(scope: CostScopeRef, revision: number): void {
   emitCostUpdated({ scopes: [scope], revision });
 }
 
-export function resetCostIndexStoreForTest(): void {}
+export function resetCostIndexStoreForTest(): void {
+  // Test-only hook intentionally doesn't touch durable files.
+}

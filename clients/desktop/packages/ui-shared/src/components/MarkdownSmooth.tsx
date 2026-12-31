@@ -22,6 +22,12 @@ import {
   useSmoothStreamingText,
 } from './streaming-text-pacing';
 
+/**
+ * A streaming document under Smooth streaming (Labs): paced in whole words,
+ * each new stretch fading in. `Markdown` renders it for a document that
+ * mounts streaming with the switch on, for the document's lifetime, so the
+ * end of the stream never re-mounts the reply. Loaded as its own chunk.
+ */
 export function SmoothMarkdown({
   children: source,
   options,
@@ -30,6 +36,7 @@ export function SmoothMarkdown({
   alreadyOnScreen,
 }: MarkdownProps & {
   readonly tools: SmoothMarkdownTools;
+  /** It was there before the reader arrived: only what follows is paced. */
   readonly alreadyOnScreen: boolean;
 }): JSX.Element {
   const { compiler, prepareMarkdownRender, textRule } = tools;
@@ -40,7 +47,13 @@ export function SmoothMarkdown({
     alreadyOnScreen,
   );
   const [fade] = useState(() => new StreamingWordFade(alreadyOnScreen));
+  // Bumped once the newest stretch has faded in, to turn its spans back into
+  // plain text when no further beat would.
   const [settleRender, setSettleRender] = useState(0);
+  // The text is still arriving: it changed within the last moment of a
+  // stream. Hosts mark a whole turn as streaming, so a block that arrived
+  // whole and finished its reveal must not keep hiding what follows an
+  // unclosed mark until the turn ends.
   const [growing, setGrowing] = useState(!alreadyOnScreen);
   const settledSource = useRef(alreadyOnScreen ? source : null);
   useEffect(() => {
@@ -57,14 +70,19 @@ export function SmoothMarkdown({
     );
     return (): void => window.clearTimeout(timer);
   }, [source, streaming]);
+  // Still streaming as far as the reader can see: more text is arriving, or
+  // the paced reveal has not reached the whole text yet.
   const revealing = growing || children.length < source.length;
   const singleDollarMath = useSingleDollarMathEnabled();
   const rendered = useMemo(() => {
+    // Prepared afresh for each compile: its render rule counts the Mermaid
+    // and math blocks it renders, and a settle pass must not count them twice.
     const prepared = prepareMarkdownRender(children, options, revealing);
     const baseRule = prepared.options.renderRule;
     fade.beginRender(performance.now());
     return compiler(prepared.markdown, {
       ...prepared.options,
+      // Hide an unclosed `**` or backtick until its closing mark is shown.
       optimizeForStreaming: revealing,
       renderRule(next, node, renderChildren, state): ReactNode {
         if (node.type !== textRule) {
@@ -73,6 +91,8 @@ export function SmoothMarkdown({
             : next();
         }
         if (!baseRule) return fade.renderText(node.text);
+        // The configured rule may rewrite text (soft line breaks become
+        // `<br>`s); fade the strings it returns and keep everything else.
         let deferred = false;
         const output = baseRule(
           () => {
@@ -91,6 +111,7 @@ export function SmoothMarkdown({
         );
       },
     });
+    // `settleRender` re-renders the settled spans as plain text.
   }, [
     children,
     compiler,
@@ -102,6 +123,8 @@ export function SmoothMarkdown({
     singleDollarMath,
     textRule,
   ]);
+  // The turn's footer waits for the text: drawn once the paced reveal has
+  // reached the whole text and its last stretch has faded in.
   const reportDrawing = useTextDrawingReport();
   const shownAll = children.length >= source.length;
   useLayoutEffect(() => {

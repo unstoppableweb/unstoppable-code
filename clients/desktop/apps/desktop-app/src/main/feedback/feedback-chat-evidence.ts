@@ -10,10 +10,14 @@ function mayContainVerification(bytes: Buffer): boolean {
   return (
     bytes.includes(`"${BLOCK_FIELD}"`) ||
     bytes.includes(`"${EVENT_FIELD}"`) ||
-    bytes.includes('\\u00')
+    bytes.includes('\\u00') // An escaped ASCII character in a JSON key.
   );
 }
 
+/**
+ * On torn/corrupt input we can't validate a complete URL. Withhold only if
+ * there is evidence of a verification member, not just prose or a JSON escape.
+ */
 function hasPartialVerificationMember(bytes: Buffer): boolean {
   if (!mayContainVerification(bytes)) return false;
   const text = bytes
@@ -26,6 +30,7 @@ function hasPartialVerificationMember(bytes: Buffer): boolean {
   );
 }
 
+/** Inspect members, not text that quotes a member name or mentions a URL. */
 function checkRecord(bytes: Buffer): 'clean' | 'sensitive' | 'unreadable' {
   if (!mayContainVerification(bytes)) return 'clean';
   let sensitive = false;
@@ -58,18 +63,23 @@ export async function chatEvidenceHasVerification(
         hasPartialVerificationMember(bytes.subarray(validEnd))
       );
     } catch {
+      // Recovery evidence may have damaged headers between intact frames.
       return true;
     }
   }
 
+  // Legacy aggregate JSON, sidecars and recovery copies may be pretty-printed.
+  // Raw audit events, canonical rows and pending transactions are JSONL.
   if (!path.endsWith('.jsonl')) {
     const result = checkRecord(bytes);
     if (result !== 'unreadable') return result === 'sensitive';
     if (path.endsWith('.json')) return true;
   }
-  for (let start = 0; start < bytes.length;) {
+  for (let start = 0; start < bytes.length; ) {
     const newline = bytes.indexOf(10, start);
     const end = newline === -1 ? bytes.length : newline;
+    // A marked but unparseable row may contain a partial challenge. Don't
+    // mistake a failed decode for a clean record.
     const row = bytes.subarray(start, end);
     const result = checkRecord(row);
     if (
@@ -82,6 +92,14 @@ export async function chatEvidenceHasVerification(
   return false;
 }
 
+/**
+ * Project transfers also encounter raw migration backups too large for a
+ * whole-buffer JSON parse. For oversized opaque evidence, withhold a file
+ * only when it has both a verification member and a challenge URL member.
+ * They need not be adjacent: a torn journal may separate them. This can
+ * withhold unrelated members in one backup; canonical rows are projected
+ * separately and never subject to this evidence filter.
+ */
 export async function chatEvidenceFileHasVerification(
   path: string,
 ): Promise<boolean> {
@@ -94,6 +112,8 @@ export async function chatEvidenceFileHasVerification(
   let challenge = false;
   for await (const chunk of createReadStream(path, { encoding: 'latin1' })) {
     const raw = encodedTail + chunk;
+    // A JSON escape can straddle read boundaries. Retain the unfinished
+    // suffix, not the whole string or the whole evidence file.
     encodedTail = /\\(?:u[\da-fA-F]{0,3})?$/.exec(raw)?.[0] ?? '';
     const decoded = raw
       .slice(0, raw.length - encodedTail.length)

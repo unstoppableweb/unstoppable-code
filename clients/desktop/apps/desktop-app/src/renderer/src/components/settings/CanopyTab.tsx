@@ -145,6 +145,7 @@ function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Unable to create folder.';
 }
 
+// Settings never show the update server's error text.
 const VERSION_LIST_ERROR = "Couldn't load versions. Try again.";
 const TARGET_UPDATE_ERROR = "Couldn't start this update. Try again.";
 
@@ -156,8 +157,16 @@ function waitForNextPaint(): Promise<void> {
   });
 }
 
+/** A sample version the loading skeleton measures in a version's place. */
 const SAMPLE_VERSION = '1.2.30';
 
+/**
+ * What happens when a new version is out: the two stored update choices
+ * (`automaticUpdateChecks`, `autoDownloadUpdates`) as one. Download and
+ * notify is both on; Notify only checks without downloading; Off checks
+ * only when asked, and keeps the stored download choice for when checks
+ * come back on.
+ */
 type AutomaticUpdates = 'download' | 'notify' | 'off';
 
 const AUTOMATIC_UPDATES_LABELS: Record<AutomaticUpdates, string> = {
@@ -166,6 +175,7 @@ const AUTOMATIC_UPDATES_LABELS: Record<AutomaticUpdates, string> = {
   off: 'Off',
 };
 
+/** Linux downloads by hand or through its package manager, never here. */
 function automaticUpdatesOptions(): readonly AutomaticUpdates[] {
   return window.platform === 'linux'
     ? ['notify', 'off']
@@ -184,6 +194,12 @@ function readAutomaticUpdates(
 
 function noop(): void {}
 
+/**
+ * Import projects. Its destination, the "Add project" flow, has no import
+ * entry yet, so it stays on General (Settings redesign, 2026-11-23). It names the tools found on this computer; until
+ * the presence check answers, or when it can't, the button reads "other
+ * tools" and the description lists every tool the import reads.
+ */
 function ImportProjectsRow(): JSX.Element {
   const [detected, setDetected] = useState<ExternalProjectProvider[] | null>(
     null,
@@ -235,6 +251,14 @@ function ImportProjectsRow(): JSX.Element {
 export function CanopyTab({
   view = 'device',
 }: {
+  /**
+   * `about` is the About page: the version, updates, what's new, tips and
+   * the legal notices. `device` is this computer's rows for the Advanced
+   * page (open at sign-in, import, the data folder notice), as a fragment.
+   * One component, because both read this page's app state. The General tab
+   * these came from is gone (2026-11-25): dictation is on Shortcuts and the
+   * Feed switch on Permissions.
+   */
   readonly view?: 'device' | 'about';
 } = {}): JSX.Element {
   const linuxCopy = linuxUpdateCopy(brand, __CANOPY_RELEASE_FLAVOR__);
@@ -261,6 +285,8 @@ export function CanopyTab({
     message: string;
     code?: AppErrorCode;
   } | null>(null);
+  // A local-only build (docs/local-only-build.md) has no update feed, so the
+  // update controls are hidden and the Version row says why.
   const localOnlyBuild = isLocalOnlyBuild();
   const targetedUpdatesEnabled =
     !localOnlyBuild &&
@@ -272,6 +298,7 @@ export function CanopyTab({
   const archCopy = linuxPackageStatus
     ? linuxUpdateCopy(brand, linuxPackageStatus.channel).pacman
     : null;
+  // CAN-6964 Q1 (Anna, 2026-12-01): only when Update available, as on Ubuntu.
   const showArchUpdateCommand = updateState.phase === 'available';
   const aptCopy =
     window.localPlatform === 'linux' && updateState.info?.manualDownload
@@ -313,6 +340,7 @@ export function CanopyTab({
   useEffect(() => {
     setSystemUpdaterPending(false);
   }, [updateOffer]);
+  // Release notes come from the hosted app; a local-only build has none.
   const releaseNotesEnabled = useCloudAccountAvailable();
   const releaseEntries = useReleaseHighlightsStore((state) => state.entries);
   useEffect(() => {
@@ -337,7 +365,9 @@ export function CanopyTab({
   const [dataDirSplashVisible, setDataDirSplashVisible] = useState(false);
   const [versionPickerOpen, setVersionPickerOpen] = useState(false);
   const [versionSearch, setVersionSearch] = useState('');
+  // Each list request takes the next number; only the latest updates the picker.
   const versionRequest = useRef(0);
+  // The query the shown rows came from; Load more continues it, not the draft.
   const submittedVersionSearch = useRef('');
   const [versionItems, setVersionItems] = useState<TargetUpdateVersionItem[]>(
     [],
@@ -379,6 +409,7 @@ export function CanopyTab({
     } else {
       invalidateVersionRequests();
     }
+    // Load when the modal opens only; searches are submitted explicitly.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [versionPickerOpen]);
 
@@ -424,6 +455,8 @@ export function CanopyTab({
       autoDownloadUpdates,
     };
     const checks = next !== 'off';
+    // Off keeps the stored download choice for when checks come back on;
+    // Linux never downloads here, so its Notify only leaves it alone too.
     const download =
       next === 'off' || window.platform === 'linux'
         ? null
@@ -468,6 +501,7 @@ export function CanopyTab({
         limit: 20,
       });
       if (request !== versionRequest.current) return;
+      // Only a search that succeeds replaces the rows Load more continues.
       submittedVersionSearch.current = query;
       setVersionItems((current) =>
         options?.append ? [...current, ...result.items] : result.items,
@@ -550,6 +584,11 @@ export function CanopyTab({
           dataTestId="settings-version-and-updates"
         >
           <SettingsGroup>
+            {/* Every platform: the Linux timers call the same check. A change
+                applies at the updater's next tick; turning checks back on does
+                not check at once. The manual check below still works. A
+                local-only build has no update feed, so the row is not shown
+                there. */}
             {!localOnlyBuild && (
               <SettingsRow
                 label="Automatic updates"
@@ -610,6 +649,10 @@ export function CanopyTab({
                       >
                         Local-only build
                       </Badge>
+                      {/* Names what a person would otherwise look for and not
+                          find in this build: sign-in, cloud features, update
+                          checks, and usage data. Updates are named because the
+                          update controls are hidden in this row. */}
                       <span data-testid="settings-local-only-build">
                         Accounts, cloud features, updates, and usage data are
                         off in this build.
@@ -640,9 +683,9 @@ export function CanopyTab({
                       size="compact"
                       onClick={() => {
                         setManualCheckRequested(true);
-                        void window.api.update
-                          .checkForUpdates()
-                          .catch(() => {});
+                        void window.api.update.checkForUpdates().catch(() => {
+                          // Update failures are surfaced through the update store.
+                        });
                       }}
                       disabled={updateState.phase === 'checking'}
                       data-testid="settings-update-check"
@@ -1108,6 +1151,7 @@ export function CanopyTab({
                 data-testid="settings-canopy-whats-new"
               />
             )}
+            {/* Shows only once a tip has been dismissed. */}
             <ShowTipsAgainRow />
           </SettingsGroup>
         </SettingsSection>
@@ -1254,6 +1298,7 @@ export function CanopyTab({
             busyLabel="Starting…"
             busy={targetUpdatePending}
             errorMessage={versionError}
+            // The version banner records this failure.
             errorRecordingDisabled
             destructive
             onConfirm={(): void => {
@@ -1269,6 +1314,8 @@ export function CanopyTab({
     );
   }
 
+  // The `device` view: this computer's rows for the Advanced page, with the
+  // data folder notice and its dialogs. A fragment, so it joins that page.
   return (
     <>
       {dataDirStatus?.source === 'fallback' && (
@@ -1351,6 +1398,7 @@ export function CanopyTab({
           busyLabel="Creating…"
           busy={dataDirPending}
           errorMessage={dataDirError}
+          // The banner above records this failure.
           errorRecordingDisabled
           onConfirm={(): void => {
             void handleCreatePrimaryDataDir();
@@ -1362,6 +1410,10 @@ export function CanopyTab({
         />
       )}
 
+      {/* While the data folder is created and the app restarts, the loading
+          screen covers the whole window on the shared window page: nothing
+          behind it takes a press or focus, and Escape cannot close Settings
+          underneath it. */}
       <WindowPage
         open={dataDirSplashVisible}
         onClose={noop}
@@ -1374,10 +1426,12 @@ export function CanopyTab({
   );
 }
 
+/** The About page (`legal` section): {@link CanopyTab} in its `about` view. */
 export function AboutTab(): JSX.Element {
   return <CanopyTab view="about" />;
 }
 
+/** This computer's rows on the Advanced page: {@link CanopyTab}'s `device` view. */
 export function DeviceSettingsSections(): JSX.Element {
   return <CanopyTab view="device" />;
 }

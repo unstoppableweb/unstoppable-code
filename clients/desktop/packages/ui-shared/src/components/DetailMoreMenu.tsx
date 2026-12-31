@@ -28,15 +28,24 @@ import { Tooltip } from '../primitives/Tooltip';
 export interface DetailMoreMenuItem {
   readonly id: string;
   readonly label: string;
+  /** The row's leading icon, as on every action menu row. */
   readonly icon: ReactNode;
   readonly testId: string;
   readonly onSelect: () => void;
   readonly disabled?: boolean;
+  /** Shown beneath a disabled item, so every user sees what to do. */
   readonly reason?: string;
+  /** Delete, Remove: last, below a divider, in the destructive tone. */
   readonly destructive?: boolean;
+  /** Starts a new group below a divider (overlays.md: removal rows last). */
   readonly separatorBefore?: boolean;
 }
 
+/**
+ * One menu from a page's own rows and the rows its body contributes. The
+ * page's rows keep the order it chose; the body's join just above the page's
+ * first destructive row, so its Delete, Unshare or Remove stays last.
+ */
 export function orderDetailMoreItems(
   own: readonly DetailMoreMenuItem[],
   contributed: readonly DetailMoreMenuItem[],
@@ -52,15 +61,33 @@ export function orderDetailMoreItems(
 }
 
 export interface DetailMoreMenuProps {
+  /** The item's name, for the trigger's and menu's accessible names. */
   readonly name: string;
+  /** Visible items in menu order; a destructive item belongs last. */
   readonly items: readonly DetailMoreMenuItem[];
   readonly triggerTestId: string;
   readonly menuTestId: string;
+  /**
+   * The trigger's size: `compact`, the 28px circle a page header's actions
+   * use. The deprecated `control` square is gone.
+   */
   readonly size?: 'compact';
+  /**
+   * `secondary` (default) for a detail's action bar; `ghost` for a
+   * header whose other controls are ghost, such as a Home section's.
+   */
   readonly variant?: 'secondary' | 'ghost';
+  /** Where the menu opens; a trigger at a right edge opens it leftwards. */
   readonly placement?: 'bottom-left' | 'bottom-right';
 }
 
+/**
+ * The ⋯ More menu that leads a detail's action bar: rarer actions, with the
+ * destructive one last below a divider (the host still confirms it). A
+ * disabled item with a reason shows the reason beneath it, so keyboard and
+ * pointer users both see what to do. Renders nothing when no item applies,
+ * so the bar never shows an empty menu.
+ */
 export function DetailMoreMenu({
   name,
   items,
@@ -72,6 +99,7 @@ export function DetailMoreMenu({
 }: DetailMoreMenuProps): JSX.Element | null {
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLSpanElement | null>(null);
+  // Escape refocuses this; the anchor span itself can't take focus.
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuId = useId();
   if (items.length === 0) return null;
@@ -120,10 +148,18 @@ export function DetailMoreMenu({
   );
 }
 
+/**
+ * Puts focus on a closing menu's trigger before its row runs, so a dialog the
+ * row opens returns focus there rather than to the row that is going away.
+ */
 export function focusMenuTrigger(anchor: HTMLElement | null): void {
   anchor?.querySelector('button')?.focus({ preventScroll: true });
 }
 
+/**
+ * The rows of a ⋯ More menu, for a menu that owns its own trigger (such as
+ * the installed item's Uninstall menu) and adds host rows above its own.
+ */
 export function DetailMoreMenuRows({
   items,
   onClose,
@@ -157,6 +193,8 @@ export function DetailMoreMenuRows({
               {item.label}
             </MenuItem>
             {explained ? (
+              // Only menu items may be children of a menu, so the reason is
+              // hidden from the tree and read through `aria-describedby`.
               <MenuLabel
                 id={reasonId}
                 aria-hidden="true"
@@ -176,12 +214,19 @@ const NO_ITEMS: readonly DetailMoreMenuItem[] = [];
 
 interface DetailMoreItemsValue {
   readonly items: readonly DetailMoreMenuItem[];
+  /** The body menu that lists the rows; the first mounted one. */
   readonly recipient: string | null;
   readonly claim: (menuId: string) => () => void;
 }
 
 const DetailMoreItemsContext = createContext<DetailMoreItemsValue | null>(null);
 
+/**
+ * Rows a detail host adds to the ⋯ More menu its body declares (a plugin's
+ * Update beside the Status row's Uninstall), so the bar keeps one menu and at
+ * most three visible actions. A body can declare several menus (one per
+ * configuration of an account server); the rows join only one of them.
+ */
 export function DetailMoreItemsProvider({
   items,
   children,
@@ -206,6 +251,7 @@ export function DetailMoreItemsProvider({
   );
 }
 
+/** The host rows a body's own ⋯ More menu lists above its own. */
 export function useDetailMoreItems(): readonly DetailMoreMenuItem[] {
   const menuId = useId();
   const host = useContext(DetailMoreItemsContext);
@@ -222,6 +268,10 @@ type ContributeDetailMoreItems = (
 const DetailMoreItemsContributionContext =
   createContext<ContributeDetailMoreItems | null>(null);
 
+/**
+ * Host side: collects the ⋯ rows its bodies contribute (a web install
+ * panel's Reinstall), so the host lists them with its own rows in one menu.
+ */
 export function useDetailMoreItemContributions(): {
   readonly items: readonly DetailMoreMenuItem[];
   readonly contribute: ContributeDetailMoreItems;
@@ -255,6 +305,12 @@ export function DetailMoreItemsContributionProvider({
   );
 }
 
+/**
+ * Body side: offers rows to the enclosing host's ⋯ More menu. Returns false
+ * outside such a host, so the body keeps showing the action itself. Rows are
+ * re-sent only when what they show changes; selecting one always runs the
+ * latest handler.
+ */
 export function useContributeDetailMoreItems(
   key: string,
   items: readonly DetailMoreMenuItem[],
@@ -262,6 +318,8 @@ export function useContributeDetailMoreItems(
   const contribute = useContext(DetailMoreItemsContributionContext);
   const latest = useRef(items);
   latest.current = items;
+  // What a row shows, minus its icon: a row whose icon changes on its own
+  // (a spinner) must also change its label (Reinstalling…) to be re-sent.
   const signature = items
     .map((item) =>
       [

@@ -1,7 +1,6 @@
 import type {
   DictationModelFailure,
   DictationModelState,
-  SpeechModelProxy,
 } from '@canopy/protocol/canopy-core';
 
 import { CanopyOperationError } from '../runtime/errors';
@@ -13,6 +12,13 @@ import {
   type StoredSpeechModel,
 } from './ports';
 
+/**
+ * One model kind in the shared speech model store: the recognition model
+ * (`core.dictation.*`) or the synthesis model (`core.voice.*`). A slot
+ * installs, cancels and removes only its own kind's files, so removing the
+ * voices never deletes the recognition model Linux dictation loads, and a
+ * new recognition model never deletes the voices.
+ */
 export interface SpeechModelSlotStatus<Model> {
   readonly state: DictationModelState;
   readonly model: Model | null;
@@ -32,32 +38,39 @@ export interface SpeechModelSlotOptions<
 > {
   readonly host: CoreDictationHost;
   readonly model: Entry;
+  /** Whether a stored model id belongs to this slot, in any version. */
   readonly owns: (id: string) => boolean;
   readonly publicModel: (entry: Entry) => Model;
+  /** The refusal for a host with no feature that needs this model now. */
   readonly unsupported: () => CanopyOperationError;
+  /** The error code a build with no download location reports. */
   readonly sourceUnavailableCode: `core.${string}.${string}`;
+  /** What the status says when the download location is missing. */
   readonly sourceUnavailableMessage: string;
 }
 
 export interface SpeechModelSlot<Model> {
   status(): Promise<SpeechModelSlotStatus<Model>>;
+  /**
+   * `user`: download unless installed or already downloading. `launch`:
+   * download only to replace an older installed model of this kind.
+   */
   install(
     trigger: 'user' | 'launch',
     context: CanopyHandlerContext,
-    proxies?: readonly SpeechModelProxy[],
   ): Promise<SpeechModelSlotStatus<Model>>;
+  /** Stops the download; its partial files stay for the next install. */
   cancel(context: CanopyHandlerContext): Promise<SpeechModelSlotStatus<Model>>;
+  /** Deletes every file of this kind, installed or partial. */
   remove(context: CanopyHandlerContext): Promise<SpeechModelSlotStatus<Model>>;
-  removeRetired(
-    retired: readonly string[],
-    context: CanopyHandlerContext,
-  ): Promise<SpeechModelSlotStatus<Model>>;
+  /** Settles when no install is running. For shutdown and tests. */
   idle(): Promise<void>;
 }
 
 const REMOTE_PRINCIPAL_PREFIX = 'remote-device:';
 const MESSAGE_LIMIT = 1_024;
 
+/** What an install in progress reports. */
 type Job = {
   readonly controller: AbortController;
   done: Promise<void>;
@@ -83,6 +96,12 @@ function refuseRemote(context: CanopyHandlerContext): void {
   if (!context.caller.principalId.startsWith(REMOTE_PRINCIPAL_PREFIX)) {
     return;
   }
+  // A download of hundreds of megabytes, or deleting the model, is for the
+  // person at this computer to start. One exception is deliberate: a paired
+  // phone that asks for a voice call while the models are missing makes the
+  // desktop download them as Electron main's own caller, so a call works
+  // without setup at the computer (CAN-8781). Settings → Voice shows that
+  // download as it runs.
   throw new CanopyOperationError({
     kind: 'permission_denied',
     message: 'Only someone at this computer can change its speech model.',
@@ -90,6 +109,11 @@ function refuseRemote(context: CanopyHandlerContext): void {
   });
 }
 
+/**
+ * Core owns which model version a slot uses, when to download it, and which
+ * copies to remove: an older model of the slot's kind is removed only after
+ * its replacement verified. The host owns the files.
+ */
 export function createSpeechModelSlot<Entry extends StoredSpeechModel, Model>(
   options: SpeechModelSlotOptions<Entry, Model>,
 ): SpeechModelSlot<Model> {
@@ -102,6 +126,9 @@ export function createSpeechModelSlot<Entry extends StoredSpeechModel, Model>(
     revision += 1;
   };
 
+  // Install, cancel and remove run one at a time, so two callers (the launch
+  // check and a click, or two windows) can't both start a download, and a
+  // removal can't race an install that is still deciding.
   let queue: Promise<unknown> = Promise.resolve();
   function serial<T>(run: () => Promise<T>): Promise<T> {
     const next = queue.then(run, run);
@@ -125,6 +152,10 @@ export function createSpeechModelSlot<Entry extends StoredSpeechModel, Model>(
         revision,
       };
     }
+    // An install, cancel or removal that settles during the reads leaves an
+    // answer from before it beside its newer revision (a model reported
+    // missing just as it arrives), so read again until the slot holds still.
+    // Only a running job bumps without settling, and it reports itself.
     let seen: number;
     let installed: boolean;
     let stored: string[];
@@ -159,12 +190,14 @@ export function createSpeechModelSlot<Entry extends StoredSpeechModel, Model>(
     return { ...base, state: 'notInstalled', progress: null, failure: null };
   }
 
+  /** Removes every file of this slot's kind except `keep`'s. */
   async function removeOthers(keep: string | null): Promise<void> {
     for (const id of await storedIds()) {
       if (id !== keep) await host.remove(id);
     }
   }
 
+  /** Stops a running install and waits for it to settle. */
   async function stopJob(): Promise<void> {
     const running = job;
     if (!running) return;
@@ -172,7 +205,7 @@ export function createSpeechModelSlot<Entry extends StoredSpeechModel, Model>(
     await running.done;
   }
 
-  function start(proxies: readonly SpeechModelProxy[] | undefined): void {
+  function start(): void {
     const current: Job = {
       controller: new AbortController(),
       progress: {
@@ -189,12 +222,12 @@ export function createSpeechModelSlot<Entry extends StoredSpeechModel, Model>(
       try {
         await host.install(model, {
           signal: current.controller.signal,
-          ...(proxies && { proxies }),
           onProgress: (progress) => {
             current.progress = progress;
             bump();
           },
         });
+        // Only now that the new model verified does an older one go.
         await removeOthers(model.id);
       } catch (error) {
         if (!current.controller.signal.aborted) failure = failureOf(error);
@@ -207,13 +240,17 @@ export function createSpeechModelSlot<Entry extends StoredSpeechModel, Model>(
 
   return {
     status,
-    install: (trigger, context, proxies) => {
+    install: (trigger, context) => {
       refuseRemote(context);
       if (!host.supported()) throw options.unsupported();
       return serial(async () => {
         if (job) return status();
         if (await host.isInstalled(model)) return status();
         if (trigger === 'launch') {
+          // First use waits for someone to ask. A launch only replaces an
+          // older model that is verified and installed (not a partial
+          // download), so an app update that changed the model fetches the
+          // new one before the person next uses it.
           const installed = (await host.installedModelIds()).filter(owns);
           if (!installed.some((id) => id !== model.id)) return status();
         }
@@ -230,13 +267,15 @@ export function createSpeechModelSlot<Entry extends StoredSpeechModel, Model>(
             retry: { kind: 'never' },
           });
         }
-        start(proxies);
+        start();
         return status();
       });
     },
     cancel: (context) => {
       refuseRemote(context);
       if (!host.supported()) throw options.unsupported();
+      // Stops the download only: its partial files stay for the next
+      // install to resume, and an older model stays installed.
       return serial(async () => {
         await stopJob();
         return status();
@@ -250,20 +289,6 @@ export function createSpeechModelSlot<Entry extends StoredSpeechModel, Model>(
         await removeOthers(null);
         failure = null;
         bump();
-        return status();
-      });
-    },
-    removeRetired: (retired, context) => {
-      refuseRemote(context);
-      if (!host.supported()) throw options.unsupported();
-      return serial(async () => {
-        if (job) return status();
-        const stored = await storedIds();
-        const doomed = retired.filter(
-          (id) => id !== model.id && stored.includes(id),
-        );
-        for (const id of doomed) await host.remove(id);
-        if (doomed.length > 0) bump();
         return status();
       });
     },

@@ -1,7 +1,20 @@
 import type { MarketplaceSource } from '@canopy/app-core/client';
 
+/**
+ * The Marketplaces page (CAN-6814, behind the `customize-discovery` Labs
+ * experiment): pure helpers over the existing marketplace source contract.
+ * Nothing here reads or writes marketplace data.
+ */
+
+/** Who publishes a source, as the page's tag names it. */
 export type MarketplaceSourceTag = 'Official' | 'Canopy';
 
+/**
+ * `Official` for the Claude and Codex first-party marketplaces, as the host
+ * confirmed them from their source (`officialProvider`), `Canopy` for the
+ * marketplaces Canopy ships. Other sources carry no tag: the contract has no
+ * team or community fact to name them by.
+ */
 export function marketplaceSourceTag(
   source: Pick<MarketplaceSource, 'officialProvider' | 'kind'>,
 ): MarketplaceSourceTag | undefined {
@@ -10,12 +23,17 @@ export function marketplaceSourceTag(
   return undefined;
 }
 
+/** The first-party provider whose logo a source shows, when it has one. */
 export function marketplaceSourceProvider(
   source: Pick<MarketplaceSource, 'officialProvider'>,
 ): 'Claude' | 'Codex' | undefined {
   return source.officialProvider;
 }
 
+/**
+ * How many of a source's plugins are installed for any harness, or
+ * `undefined` when the host reports no install state (cloud sources).
+ */
 export function marketplaceSourceInstalledCount(
   source: Pick<MarketplaceSource, 'plugins'>,
 ): number | undefined {
@@ -31,13 +49,20 @@ export function marketplaceSourceInstalledCount(
   return known ? count : undefined;
 }
 
+/**
+ * Updates per source id, from the host. Hosts that cannot detect updates pass
+ * none, so the banner stays hidden and rows show no update state.
+ */
 export type MarketplaceSourceUpdateCounts = Readonly<Record<string, number>>;
 
 export interface MarketplaceUpdatesSummary {
+  /** Updates across every listed source. */
   readonly updates: number;
+  /** Listed sources with at least one update, in list order. */
   readonly sourceIds: readonly string[];
 }
 
+/** What the updates banner says; `undefined` hides it. */
 export function marketplaceUpdatesSummary(
   sources: readonly Pick<MarketplaceSource, 'id'>[],
   counts: MarketplaceSourceUpdateCounts | undefined,

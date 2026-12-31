@@ -1,5 +1,7 @@
 import type * as monaco from 'monaco-editor';
 
+/** Monarch grammars and editor settings for the math-focused source languages. */
+
 export const LATEX_LANGUAGE_ID = 'latex';
 export const BIBTEX_LANGUAGE_ID = 'bibtex';
 export const LEAN_LANGUAGE_ID = 'lean';
@@ -22,6 +24,7 @@ const latexMathEnvironments: string[] = [
 const latexVerbatimEnvironments: string[] = ['verbatim', 'verbatim*'];
 const latexListingEnvironments: string[] = ['lstlisting', 'minted'];
 
+// Prose stays in the default foreground so commands and math stand out.
 export const latexLanguage: monaco.languages.IMonarchLanguage = {
   defaultToken: '',
   ignoreCase: false,
@@ -158,6 +161,7 @@ export const latexLanguage: monaco.languages.IMonarchLanguage = {
       [/[^\s\\$%{}\[\]()]+/, 'string.math'],
       [/\s+/, 'white'],
     ],
+    // Stop at every backslash so an indented `\end{…}` still closes the body.
     verbatim: [
       [/\\end\{$S2\}/, { token: 'delimiter', next: '@pop' }],
       [/[^\\]+/, 'string'],
@@ -496,6 +500,7 @@ export const leanLanguage: monaco.languages.IMonarchLanguage = {
         /#(?:check|eval|print|reduce|exit|synth|help|lint)\b/,
         'annotation.directive',
       ],
+      // Raw strings have no escapes: r"..." and r#"..."#.
       [/r"/, { token: 'string.quote', next: '@rawString' }],
       [/r(#+)"/, { token: 'string.quote', next: '@rawHashString.$1' }],
       [/"/, { token: 'string.quote', next: '@string' }],
@@ -513,6 +518,7 @@ export const leanLanguage: monaco.languages.IMonarchLanguage = {
             '@tactics': 'type.tactic',
             '@types': 'type',
             '@keywords': 'keyword',
+            // Uncolored, so keywords and tactics stand out from names.
             '@default': 'identifier',
           },
         },
@@ -520,6 +526,7 @@ export const leanLanguage: monaco.languages.IMonarchLanguage = {
       [/[()\[\]{}⟨⟩]/, '@brackets'],
       [/[.,;:]/, 'delimiter'],
       [/\s+/, 'white'],
+      // Unmatched Lean/Mathlib notation stays neutral; only sorry/admit are red.
       [/./, 'identifier'],
     ],
     blockComment: [
@@ -625,6 +632,7 @@ const mathLanguages: MathLanguageRegistration[] = [
   },
 ];
 
+/** Register the math languages only when Monaco has not registered them yet. */
 export function registerMathLanguages(monacoApi: {
   languages: Pick<
     typeof monaco.languages,

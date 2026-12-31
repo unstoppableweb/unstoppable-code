@@ -4,6 +4,7 @@ import {
   onModelGatewayDeviceUseDrift,
   readModelGatewayDeviceOptOutsStrict,
   setModelGatewayUsedOnThisComputer,
+  type ModelGatewayDeviceUseRoute,
 } from '../canopy-runtime/electron-daemon-model-gateway-device-use-access';
 import { refreshLocalModelGatewayPolicy } from '../services/org-enforced-settings';
 import { registerIpcHandler } from './register';
@@ -23,15 +24,29 @@ function parseSetInput(
   return organizationId ? { organizationId, used: input.used } : null;
 }
 
-export function registerModelGatewayDeviceUseHandlers(): void {
+export interface RegisterModelGatewayDeviceUseHandlersOptions {
+  readonly route?: ModelGatewayDeviceUseRoute;
+  readonly refreshPolicy?: () => Promise<unknown>;
+}
+
+/** "Use on this computer" for the Personal AI gateway (CAN-7644 / CAN-9913). */
+export function registerModelGatewayDeviceUseHandlers(
+  options: RegisterModelGatewayDeviceUseHandlersOptions = {},
+): void {
+  const route = options.route;
+  const refreshPolicy =
+    options.refreshPolicy ??
+    ((): Promise<unknown> => refreshLocalModelGatewayPolicy());
+  // A save that committed after its reply was lost reaches policy on the next
+  // daemon read that finds it.
   onModelGatewayDeviceUseDrift(() => {
-    void refreshLocalModelGatewayPolicy().catch(() => undefined);
+    void refreshPolicy().catch(() => undefined);
   });
 
   registerIpcHandler(
     IPC_CHANNELS.modelGatewayDeviceUseRead,
     async (): Promise<string[]> => [
-      ...(await readModelGatewayDeviceOptOutsStrict()),
+      ...(await readModelGatewayDeviceOptOutsStrict(route)),
     ],
   );
 
@@ -44,9 +59,10 @@ export function registerModelGatewayDeviceUseHandlers(): void {
         await setModelGatewayUsedOnThisComputer(
           parsed.organizationId,
           parsed.used,
+          route,
         )
       )
-        await refreshLocalModelGatewayPolicy();
+        await refreshPolicy();
     },
   );
 }

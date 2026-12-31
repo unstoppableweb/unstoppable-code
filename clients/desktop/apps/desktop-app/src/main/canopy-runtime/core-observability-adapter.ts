@@ -32,6 +32,19 @@ import {
   selectDaemonAuditEvents,
 } from './daemon-observability-audit-events-route';
 
+/*
+ * Registers `core.observability.*` (CAN-4137) over the observability service
+ * Electron main hosts, which is the single writer of the audit and usage
+ * stores (CAN-4136, CAN-5078). Every client reads the same records through the
+ * dispatcher. The service loads on the first call, never when the runtime is
+ * built. The audit events stream is core-daemon's (CAN-9905): main publishes
+ * its changes there and forwards the daemon's stream, keeping workflow scope
+ * isolation and owner-bound cursors here; while the daemon can't serve it,
+ * main's one in-process audit journal does.
+ */
+
+type ReadModelResolver = () => Promise<ObservabilityReadModel>;
+
 async function loadObservabilityReadModel(): Promise<ObservabilityReadModel> {
   const { getObservabilityService } = await import('../observability');
   const service = getObservabilityService();
@@ -42,8 +55,17 @@ async function loadObservabilityReadModel(): Promise<ObservabilityReadModel> {
   );
 }
 
+/** The most rows the service returns per history read. */
 const HISTORY_READ_LIMIT = 200;
 
+/**
+ * CAN-8244 phase 01f2: every `core.observability.*` read leaves out the rows
+ * of workflow assistant scopes the selected owner may not see. Transcript
+ * reads are checked where the service resolves the row's scope. Updates pass
+ * through unfiltered, because the audit journal they feed replays rows to
+ * whoever is selected later; the audit events stream filters each item as
+ * it is emitted instead.
+ */
 export function withWorkflowScopeAccess(
   model: ObservabilityReadModel,
 ): ObservabilityReadModel {
@@ -55,6 +77,11 @@ export function withWorkflowScopeAccess(
         recentEntries: withoutHiddenWorkflowEntries(overview.recentEntries),
       };
     },
+    // The overview is filtered synchronously, so the pinned owners of its
+    // workflow rows are looked up first, from the unfiltered rows: a cold
+    // cache never hides the pinned owner's own rows. The lookup runs inside
+    // the model's read, so rows a write or purge changes meanwhile are
+    // read again rather than returned.
     readAuditOverview: async () => {
       const lookUpOwners = (
         overview: ReturnType<ObservabilityReadModel['loadAuditOverview']>,
@@ -72,14 +99,21 @@ export function withWorkflowScopeAccess(
       };
     },
     loadHistory: async (request): Promise<AgentAuditHistoryResponse> => {
+      // Pages are picked and their cursor built from every row, so hidden
+      // rows are skipped here: pages are filled from the following ones,
+      // and the cursor names the last visible row, never a hidden one.
       const first = await model.loadHistory(request);
       const wanted = first.entries.length;
       const entries: AgentAuditEntry[] = await visibleWorkflowEntries(
         first.entries,
       );
+      // A page filled from several reads is decided for one owner: a switch
+      // between them refuses the page rather than mixing two owners' rows.
       const owner = selectedWorkflowOwnerKeyNow();
       let next = first.nextCursor;
       while (entries.length < wanted && next !== undefined) {
+        // Each read scans the persisted audit files, so refills read the
+        // largest page the service serves.
         const page = await model.loadHistory({
           ...request,
           cursor: next,
@@ -114,6 +148,11 @@ type AuditEventsSink = Parameters<
 >[2];
 type AuditEventsItem = Parameters<AuditEventsSink['emitAt']>[1];
 
+/**
+ * One audit events item without the workflow rows the selected owner may not
+ * see. Overviews are filtered too: core-daemon's holds every row main
+ * published (CAN-9905); main's own journal already reads a filtered one.
+ */
 export function visibleAuditEventsItem(item: AuditEventsItem): AuditEventsItem {
   switch (item.kind) {
     case 'entries':
@@ -146,6 +185,7 @@ const AUDIT_SNAPSHOT_REQUIRED: CanopyErrorPayload = {
   },
 };
 
+/** A journal cursor as the client sees it: bound to the selected owner. */
 function ownerCursor(
   cursor: CanopyStreamCursor,
   owner: string,
@@ -156,6 +196,10 @@ function ownerCursor(
   };
 }
 
+/**
+ * The journal cursor a client resumes from, or null when it was issued
+ * under another owner and the client must start again from an overview.
+ */
 function journalCursor(
   cursor: CanopyStreamCursor,
   owner: string,
@@ -168,6 +212,13 @@ function journalCursor(
   };
 }
 
+/**
+ * The audit events sink for a stream opened under one owner. Each item's
+ * hidden workflow rows are left out as it is emitted, live or replayed, and
+ * an item left with no row is skipped. Cursors carry the owner, so a cursor
+ * that skipped another owner's rows never resumes under that owner, and the
+ * stream ends with snapshotRequired as soon as another owner is selected.
+ */
 function withVisibleAuditEvents(
   sink: AuditEventsSink,
   owner: string,
@@ -210,7 +261,11 @@ function withVisibleAuditEvents(
   };
 }
 
-export function createCoreObservabilityAdapter(): CoreObservabilityHandlers {
+export function createCoreObservabilityAdapter(
+  readModel: ReadModelResolver = loadObservabilityReadModel,
+): CoreObservabilityHandlers {
+  // The handlers read through the workflow scope wrapper; the service's own
+  // model is kept for the owner lookups below.
   let loaded: Promise<{
     service: ObservabilityReadModel;
     handlers: CoreObservabilityHandlers;
@@ -219,7 +274,7 @@ export function createCoreObservabilityAdapter(): CoreObservabilityHandlers {
     service: ObservabilityReadModel;
     handlers: CoreObservabilityHandlers;
   }> => {
-    loaded ??= loadObservabilityReadModel().then((service) => ({
+    loaded ??= readModel().then((service) => ({
       service,
       handlers: createCoreObservabilityHandlers(
         withWorkflowScopeAccess(service),
@@ -229,6 +284,10 @@ export function createCoreObservabilityAdapter(): CoreObservabilityHandlers {
   };
   const resolve = async (): Promise<CoreObservabilityHandlers> =>
     (await load()).handlers;
+  // The stream's opening overview is filtered synchronously, so the pinned
+  // owners of its workflow rows are looked up first, from the unfiltered
+  // rows: a cold cache never hides the pinned owner's own rows from an
+  // overview it then has no reason to read again.
   const resolveWithOverviewOwners =
     async (): Promise<CoreObservabilityHandlers> => {
       const { service, handlers } = await load();
@@ -253,13 +312,16 @@ export function createCoreObservabilityAdapter(): CoreObservabilityHandlers {
             context,
           );
         const { caller } = context;
-        if (!(
-          (caller.clientInstanceId === 'local-memory-usefulness' &&
-            caller.principalId === 'local-desktop-user' &&
-            caller.interfaceKind === 'desktop' &&
-            caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID) ||
-          isDaemonRoutableCaller(caller)
-        ))
+        if (
+          readModel !== loadObservabilityReadModel ||
+          !(
+            (caller.clientInstanceId === 'local-memory-usefulness' &&
+              caller.principalId === 'local-desktop-user' &&
+              caller.interfaceKind === 'desktop' &&
+              caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID) ||
+            isDaemonRoutableCaller(caller)
+          )
+        )
           return local();
         const { getObservabilityService } = await import('../observability');
         return readAuditTranscriptOnDaemon(
@@ -273,6 +335,7 @@ export function createCoreObservabilityAdapter(): CoreObservabilityHandlers {
           params,
           context,
         ),
+      // The overview's owners are looked up on the rows it reads.
       'core.observability.summary.get': async (params, context) =>
         (await resolve()).queries['core.observability.summary.get'](
           params,
@@ -288,9 +351,14 @@ export function createCoreObservabilityAdapter(): CoreObservabilityHandlers {
           throw new CanopyOperationError(AUDIT_SNAPSHOT_REQUIRED);
         const journalParams = { ...params, cursor: resumed };
         const visible = withVisibleAuditEvents(sink, owner);
-        if (selectDaemonAuditEvents()) {
+        if (
+          readModel === loadObservabilityReadModel &&
+          selectDaemonAuditEvents()
+        ) {
           const { getObservabilityService } = await import('../observability');
           const service = getObservabilityService();
+          // The daemon holds the rows main published, so their owners are
+          // looked up from main's own overview before it is filtered.
           await resolveWorkflowScopeOwners(
             service.loadAuditOverview().recentEntries,
           );

@@ -28,12 +28,29 @@ import {
 import { STORAGE_TRANSFER_PATH } from '@canopy/protocol/settings/storage-paths';
 import type { SettingsBridgeSession } from './settings-session';
 
+/**
+ * Main-process execution of `SETTINGS_OPERATIONS` entries over the isolated
+ * settings session. Callers validate the operation name and input against
+ * the table first; this module builds the request from the table entry only,
+ * so no URL, method, header, identity, or upload target comes from the
+ * renderer. Response bodies are never logged.
+ */
+
+/** Mirrors `CANOPY_CLOUD_REQUEST_TIMEOUT_MS` in `client.ts`. */
 const REQUEST_TIMEOUT_MS = 15_000;
+/**
+ * The bounded cloud read retry policy from `client.ts`
+ * (`withBoundedCloudReadRetry`): two retries after 400 ms and 1.5 s, on a
+ * transport failure or 502/503/504, honoring `Retry-After` up to 5 s. That
+ * helper is private to the Bearer-key transport, so the policy is mirrored
+ * here for session requests. Writes are never retried.
+ */
 const READ_RETRY_DELAYS_MS: readonly number[] = [400, 1_500];
 const MAX_RETRY_AFTER_MS = 5_000;
 const RETRYABLE_READ_STATUSES: ReadonlySet<number> = new Set([502, 503, 504]);
 const UPLOAD_TIMEOUT_MS = 60_000;
 const MAX_ERROR_MESSAGE_LENGTH = 300;
+/** Headers a signed upload target may not make main send to storage. */
 const FORBIDDEN_UPLOAD_HEADERS: ReadonlySet<string> = new Set([
   'authorization',
   'proxy-authorization',
@@ -42,10 +59,16 @@ const FORBIDDEN_UPLOAD_HEADERS: ReadonlySet<string> = new Set([
   'host',
 ]);
 
+/** Feed reconnect backoff, mirroring `resilient-event-stream.ts` on web. */
 const FEED_RETRY_BASE_MS = 1_000;
 const FEED_RETRY_MAX_MS = 60_000;
 const FEED_RETRY_AFTER_MAX_MS = 10 * 60_000;
+/**
+ * Most feed events held for delivery at once. Beyond it the oldest are
+ * dropped and the subscriber is told to refetch (`reconnected`).
+ */
 export const SETTINGS_FEED_MAX_PENDING_EVENTS = 200;
+/** Largest single SSE frame (characters) before the connection is reset. */
 export const SETTINGS_FEED_MAX_FRAME_CHARS = 1024 * 1024;
 const SEEN_EVENT_IDS_CAP = 1_000;
 
@@ -124,6 +147,7 @@ function boundedString(value: unknown, max: number): string | undefined {
     : undefined;
 }
 
+/** A server's user-facing message and machine code from a JSON error body. */
 async function readErrorDetail(
   response: Response,
 ): Promise<{ message?: string; serverCode?: string }> {
@@ -166,10 +190,15 @@ type AttemptResult =
     };
 
 interface SendPolicy {
+  /** A mutation: never retried; an unknown outcome is `uncertain`. */
   write: boolean;
+  /** Retry transient failures with the bounded read policy. */
   retry: boolean;
+  /** Better Auth endpoint: send `Origin`. */
   auth: boolean;
+  /** A 404 means the server predates hosted settings. */
   missingMeansUnsupported: boolean;
+  /** A 401 rejects a typed credential; the session stays ready. */
   rejectedCredentialOn401: boolean;
   signal?: AbortSignal;
 }
@@ -308,6 +337,10 @@ function validatedResult(name: SettingsOperationName, json: unknown): unknown {
   return validated.result;
 }
 
+/**
+ * Execute one table entry with already-validated input. Returns the
+ * schema-validated result or throws {@link SettingsOperationError}.
+ */
 export async function executeSettingsOperation(
   session: SettingsBridgeSession,
   name: SettingsOperationName,
@@ -333,18 +366,38 @@ export async function executeSettingsOperation(
   return validatedResult(name, json);
 }
 
+/**
+ * Read an organization's Bot mode settings (CAN-10152) through the member
+ * config read, validated by `orgBotModePolicyFromConfig`. For an organization
+ * context only: a Personal organization has no such settings and its config
+ * read is refused. Throws {@link SettingsOperationError} when the read fails,
+ * which means "unknown", not "not set".
+ */
 export async function readOrgBotModePolicy(
   session: SettingsBridgeSession,
   organizationId: string,
+  options: { signal?: AbortSignal } = {},
 ): Promise<OrgBotModePolicy> {
+  // Already schema-validated by `executeSettingsOperation`; parsed again
+  // only to type it.
   const config = organizationConfigDetailSchema.parse(
-    await executeSettingsOperation(session, 'organization.settings.config', {
-      organizationId,
-    }),
+    await executeSettingsOperation(
+      session,
+      'organization.settings.config',
+      { organizationId },
+      options,
+    ),
   );
   return orgBotModePolicyFromConfig(config);
 }
 
+/**
+ * Signed upload targets are https storage on another origin, or the
+ * server's own storage relay route (a self-hosted server on `local` or `s3`
+ * storage, CAN-7960). No other path on the backend origin is accepted. The
+ * relay is gated by its signed `token` only; `putToStorage` sends it no
+ * account credentials.
+ */
 function storageTarget(uploadUrl: string, backendOrigin: string): URL {
   let url: URL;
   try {
@@ -383,6 +436,9 @@ async function putToStorage(
     headers['Content-Type'] = contentType;
   const timeout = timeoutSignal(signal, UPLOAD_TIMEOUT_MS);
   try {
+    // Plain Node fetch: no cookie jar and no account credentials, even when
+    // the target is the server's own storage relay. The bytes go only to the
+    // signed storage target.
     const response = await fetch(target, {
       method: 'PUT',
       headers,
@@ -425,6 +481,8 @@ async function executeUpload(
     throw settingsError('failed', { serverCode: 'unsupported_type' });
   const signal = options.signal;
   const signedJson = await sendJson(session, upload.sign(validatedInput), {
+    // Signing changes nothing the user sees, so its failures are not
+    // `uncertain`; it is still not retried.
     write: false,
     retry: false,
     auth: false,
@@ -455,13 +513,20 @@ export interface SettingsFeedStream {
   close(): void;
 }
 
+export interface SettingsFeedStreamOptions {
+  /** Jitter source in [0, 1] for the reconnect backoff. */
+  random?: () => number;
+}
+
 type ReadOutcome = 'ended' | 'oversize';
 
+/** Index and length of the first complete line break, or null. */
 function lineBreak(buffer: string): { index: number; length: number } | null {
   for (let index = 0; index < buffer.length; index += 1) {
     const char = buffer[index];
     if (char === '\n') return { index, length: 1 };
     if (char === '\r') {
+      // A trailing CR may be the first half of CRLF; wait for more input.
       if (index === buffer.length - 1) return null;
       return { index, length: buffer[index + 1] === '\n' ? 2 : 1 };
     }
@@ -469,10 +534,21 @@ function lineBreak(buffer: string): { index: number; length: number } | null {
   return null;
 }
 
+/**
+ * Subscribe to an organization's feed, or a wallet's `credit.pool` signals,
+ * over SSE in the isolated session. Frames are validated, deduplicated by
+ * `sequence` and `eventId`, and delivered in order; a credit signal carries
+ * no balance, only a reason to read the wallet again. `state` reports
+ * connecting/open/reconnecting/disabled; `reconnected` follows every open
+ * after an interruption so the subscriber refetches. 401 stops with
+ * `expired`, 403 with `forbidden`, 404 without an error (no access or
+ * streams off, as on web).
+ */
 export function openSettingsFeedStream(
   session: SettingsBridgeSession,
   scope: SettingsSubscriptionScope,
   handlers: { onEvent(event: SettingsEvent): void },
+  options: SettingsFeedStreamOptions = {},
 ): SettingsFeedStream {
   const organizationId = scope.organizationId;
   const feed = scope.kind === 'organization-feed';
@@ -482,6 +558,7 @@ export function openSettingsFeedStream(
       : settingsCreditPoolStreamPath(scope.organizationId);
   const frameEvent = feed ? 'feed.item' : 'credit.pool';
   const owner = organizationId === undefined ? {} : { organizationId };
+  const random = options.random ?? Math.random;
   const seenEventIds = new Set<string>();
   let lastSequence =
     scope.kind === 'organization-feed' ? scope.lastSequence : undefined;
@@ -497,7 +574,9 @@ export function openSettingsFeedStream(
     if (closed) return;
     try {
       handlers.onEvent(event);
-    } catch {}
+    } catch {
+      // A subscriber failure must not end the stream.
+    }
   };
 
   const setState = (
@@ -538,7 +617,7 @@ export function openSettingsFeedStream(
     );
     failures += 1;
     const delay = Math.max(
-      step * (0.5 + 0.5 * Math.random()),
+      step * (0.5 + 0.5 * random()),
       Math.min(retryAfterMs, FEED_RETRY_AFTER_MAX_MS),
     );
     retryTimer = setTimeout(() => {
@@ -547,6 +626,7 @@ export function openSettingsFeedStream(
     }, delay);
   };
 
+  /** The frame as a settings event with its envelope cursor, or null. */
   const parseFrame = (
     json: unknown,
   ): { sequence: number; eventId: string; event: SettingsEvent } | null => {

@@ -5,36 +5,36 @@ import {
   dirname,
   isAbsolute,
   join,
-  normalize,
   parse,
   resolve,
   sep,
 } from 'node:path';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
-import type { ApprovalPathReading } from '@canopy/protocol/approval-policy';
 import type { ApprovalCheck } from '../../types';
 import {
   recursiveForcedRemoveOperations,
   commandPathOperations,
 } from '../../lib/approval-engine';
 import {
-  agentPathSpellings,
-  hasUnclearSpelling,
   resolveExistingAncestorPath as resolvePath,
   isPathCaseInsensitiveAt,
 } from './paths';
-import { projectRunFileReadings } from './project-run-file-links';
 
+/** Links a dangling chain is followed through before it adds nothing. */
 const MAX_LINK_HOPS = 8;
+/** Missing or dangling folders one entry walks past before it stops. */
 const MAX_DANGLING_DETOURS = 64;
 
+/** A session's protected entries and where each pointed when built. */
 interface SessionEntries {
   names: string[];
   startTargets: Map<string, string>;
 }
 
+/** One entry's walk: the check's shared folder lookups and its own budget. */
 interface LinkWalk {
   realFolder: (folder: string) => Promise<string | undefined>;
+  /** Whether another missing or dangling folder may be walked past. */
   detour: () => boolean;
 }
 
@@ -54,6 +54,8 @@ function expandDestructiveOperandTilde(
   if (operand === '~+' || operand.startsWith('~+/')) {
     return join(effectiveCwd, operand.slice(3));
   }
+  // `~-` is derived from shell-maintained OLDPWD state, which can change
+  // within a command chain. The approval layer cannot reproduce it safely.
   if (operand === '~-' || operand.startsWith('~-/')) {
     return undefined;
   }
@@ -84,6 +86,7 @@ export function createApprovalCanonicalizer(
   resolveExistingAncestorPathFrom = resolvePath,
   pathCaseInsensitiveAt = isPathCaseInsensitiveAt,
   writeOnlyPaths: () => Promise<string[]> = () => Promise.resolve([]),
+  /** The same files by their own paths, followed on every check (CAN-8920). */
   originals: {
     fileWrite: () => string[];
     writeOnly: () => string[];
@@ -142,6 +145,7 @@ export function createApprovalCanonicalizer(
     );
   }
 
+  /** Built once per session, like `canonicalProtectedFileWritePaths`. */
   function canonicalProtectedFileWriteOnlyPaths(): Promise<string[]> {
     canonicalProtectedFileWriteOnlyPathsPromise ??=
       sessionEntries(writeOnlyPaths());
@@ -154,6 +158,7 @@ export function createApprovalCanonicalizer(
     );
   }
 
+  /** The session's entries and where each pointed when they were built. */
   async function sessionEntries(
     entries: Promise<string[]>,
   ): Promise<SessionEntries> {
@@ -171,6 +176,15 @@ export function createApprovalCanonicalizer(
     return { names, startTargets };
   }
 
+  /**
+   * The session's entries, built once, plus what each check finds now
+   * (CAN-8920). Where each entry pointed at the session's start stays
+   * protected. An entry that is a link now adds where it points; a glob or
+   * missing entry adds nothing, and its own name still matches. Each original
+   * path adds where it points and its name under the folder it sits in now,
+   * so a link made or pointed elsewhere mid-session, at the file or at a
+   * parent folder, is still protected.
+   */
   async function withLinkTargets(
     entries: Promise<SessionEntries>,
     originalEntries: Promise<SessionEntries>,
@@ -178,6 +192,7 @@ export function createApprovalCanonicalizer(
     const [session, originals] = await Promise.all([entries, originalEntries]);
     const { names } = session;
     const originalPaths = originals.names;
+    // Scoped to this one check: originals share folders, and a folder may move.
     const folders = new Map<string, Promise<string | undefined>>();
     const realFolder = (folder: string): Promise<string | undefined> => {
       let resolved = folders.get(folder);
@@ -187,6 +202,9 @@ export function createApprovalCanonicalizer(
       }
       return resolved;
     };
+    // Each entry's own budget bounds dangling folder links that lead into
+    // each other; the kernel refuses to write through such a loop (ELOOP),
+    // so stopping adds nothing.
     const walk = (): LinkWalk => {
       let detours = MAX_DANGLING_DETOURS;
       return { realFolder, detour: () => (detours -= 1) >= 0 };
@@ -210,6 +228,9 @@ export function createApprovalCanonicalizer(
       new Set([
         ...names,
         ...originalPaths,
+        // Where each pointed at the session's start stays protected, as before
+        // CAN-8920: a running provider may still read it, say through a
+        // workspace folder renamed or replaced under it.
         ...session.startTargets.values(),
         ...originals.startTargets.values(),
         ...added.flat(),
@@ -217,9 +238,15 @@ export function createApprovalCanonicalizer(
     );
   }
 
+  /**
+   * `path`'s name under the folder a write to it would land in now: the
+   * folder's real path or, past a dangling link on the way, where that
+   * link's chain ends.
+   */
   async function folderNames(path: string, walk: LinkWalk): Promise<string[]> {
     const folder = dirname(path);
     const name = basename(path);
+    // A write can't pass through a missing folder's `.` or `..`.
     if (folder === path || name === '.' || name === '..') return [];
     const real = await walk.realFolder(folder);
     const landing =
@@ -233,6 +260,11 @@ export function createApprovalCanonicalizer(
     return folders.map((resolved) => join(resolved, name));
   }
 
+  /**
+   * Where `entry` points now. A dangling chain adds each link on the way and
+   * the file a write through it would create, as named under its resolved
+   * folder; a chain longer than `MAX_LINK_HOPS` adds nothing.
+   */
   async function linkTargets(entry: string, walk: LinkWalk): Promise<string[]> {
     const target = await realpath(entry).catch(() => undefined);
     if (target !== undefined) return [target];
@@ -242,10 +274,13 @@ export function createApprovalCanonicalizer(
       const next = await readlink(path).catch(() => undefined);
       if (next === undefined) return hops;
       if (hop === MAX_LINK_HOPS) return [];
+      // Left unnormalised: native realpath follows each link before its `..`,
+      // as the kernel does, where path.resolve would drop it by string.
       const raw = isAbsolute(next) ? next : `${dirname(path)}${sep}${next}`;
       const name = basename(raw);
       if (name === '.' || name === '..') return hops;
       const folder = await walk.realFolder(dirname(raw));
+      // A missing folder: the file a write creating it would make.
       if (folder === undefined) {
         return walk.detour()
           ? [...hops, ...(await folderNames(raw, walk))]
@@ -262,59 +297,6 @@ export function createApprovalCanonicalizer(
       pathCaseInsensitiveAt,
     );
     return pathCaseInsensitivePromise;
-  }
-
-  async function pathReading(
-    path: string,
-    folder = workspaceRootPath,
-  ): Promise<ApprovalPathReading> {
-    const [resolvedPath, resolvedFolder] = await Promise.all([
-      resolveExistingAncestorPath(path, folder),
-      resolveExistingAncestorPath(dirname(path), folder),
-    ]);
-    const name = basename(path);
-    return {
-      path,
-      ...(resolvedPath ? { resolvedPath } : {}),
-      ...(resolvedFolder && name
-        ? { resolvedNamePath: join(resolvedFolder, name) }
-        : {}),
-    };
-  }
-
-  function pathReadings(path: string): Promise<ApprovalPathReading[]> {
-    return Promise.all(
-      agentPathSpellings(path).map((each) => pathReading(each)),
-    );
-  }
-
-  async function stepwiseReading(
-    path: string,
-    folder: string,
-  ): Promise<ApprovalPathReading> {
-    const { root } = parse(path);
-    let current = await resolveExistingAncestorPath(root || folder);
-    const separator = hostOperatingSystem() === 'win32' ? /[\\/]/ : sep;
-    for (const segment of path.slice(root.length).split(separator)) {
-      if (current === undefined) return { path };
-      current = await resolveExistingAncestorPath(segment, current);
-    }
-    return { path, ...(current ? { resolvedPath: current } : {}) };
-  }
-
-  async function readReadings(
-    path: string | null,
-    folder = workspaceRootPath,
-  ): Promise<ApprovalPathReading[]> {
-    if (path === null) return [{ path: '' }];
-    return Promise.all(
-      agentPathSpellings(path).flatMap((spelling) => [
-        pathReading(spelling, folder),
-        ...(normalize(spelling) === spelling
-          ? []
-          : [stepwiseReading(spelling, folder)]),
-      ]),
-    );
   }
 
   async function canonicalizeCheck(
@@ -395,6 +377,7 @@ export function createApprovalCanonicalizer(
       };
     }
     if (approvalCheck.kind === 'browser-upload') {
+      // Upload paths keep the case they were asked for, so rules need the drive's.
       return {
         check: approvalCheck,
         workspaceRoot: workspaceRootPath,
@@ -402,30 +385,17 @@ export function createApprovalCanonicalizer(
       };
     }
     if (approvalCheck.kind === 'tool') {
+      // Only this branch may set `resolvedReadPath`; drop a caller's copy so
+      // Auto never trusts a canonical path main did not resolve.
       const { toolName, readPath } = approvalCheck;
-      const unclearReadPath =
-        approvalCheck.unclearReadPath === undefined &&
-        readPath !== undefined &&
-        hasUnclearSpelling(readPath)
-          ? readPath
-          : approvalCheck.unclearReadPath;
-      if (unclearReadPath !== undefined) {
-        const [readings, caseInsensitive] = await Promise.all([
-          readReadings(unclearReadPath, approvalCheck.readFolder),
-          pathCaseInsensitive(),
-        ]);
-        return {
-          check: { kind: 'tool', toolName, unclearReadPath, readings },
-          workspaceRoot: workspaceRootPath,
-          pathCaseInsensitive: caseInsensitive,
-        };
-      }
       if (readPath === undefined) {
         return {
           check: { kind: 'tool', toolName },
           workspaceRoot: workspaceRootPath,
         };
       }
+      // A dangling or unreadable link leaves `resolvedReadPath` unset, so Auto
+      // has no canonical target and the read prompts.
       const [resolvedReadPath, workspaceRoot, caseInsensitive] =
         await Promise.all([
           resolveExistingAncestorPath(readPath),
@@ -447,52 +417,29 @@ export function createApprovalCanonicalizer(
     if (approvalCheck.kind !== 'file-write') {
       return { check: approvalCheck, workspaceRoot: workspaceRootPath };
     }
-    const [written, workspaceRoot, caseInsensitive] = await Promise.all([
-      pathReadings(approvalCheck.path),
-      canonicalWorkspaceRoot(),
-      pathCaseInsensitive(),
-    ]);
-    const readings = [
-      ...written,
-      ...(workspaceRoot
-        ? await projectRunFileReadings(workspaceRoot, written, {
-            isGrant: approvalCheck.isGrant === true,
-            caseInsensitive,
-          })
-        : []),
-    ];
-    const isGrant =
-      approvalCheck.isGrant === undefined
-        ? {}
-        : { isGrant: approvalCheck.isGrant };
-    const [{ resolvedPath, resolvedNamePath }] = readings;
-    if (readings.length > 1) {
-      const everyResolved = readings.every(
-        (reading) => reading.resolvedPath !== undefined,
-      );
-      return {
-        check: {
-          kind: 'file-write',
-          path: approvalCheck.path,
-          ...isGrant,
-          ...(everyResolved ? { resolvedPath, resolvedNamePath } : {}),
-          readings,
-        },
-        ...(workspaceRoot
-          ? { workspaceRoot, pathCaseInsensitive: caseInsensitive }
-          : {}),
-      };
-    }
+    const [resolvedPath, resolvedFolder, workspaceRoot, caseInsensitive] =
+      await Promise.all([
+        resolveExistingAncestorPath(approvalCheck.path),
+        resolveExistingAncestorPath(dirname(approvalCheck.path)),
+        canonicalWorkspaceRoot(),
+        pathCaseInsensitive(),
+      ]);
+    const name = basename(approvalCheck.path);
+    // Only this branch sets `resolvedNamePath`; a caller's copy is dropped.
     const writeCheck: ApprovalCheck = {
       kind: 'file-write',
       path: approvalCheck.path,
-      ...isGrant,
+      ...(approvalCheck.isGrant === undefined
+        ? {}
+        : { isGrant: approvalCheck.isGrant }),
       ...(resolvedPath
         ? { resolvedPath }
         : approvalCheck.resolvedPath === undefined
           ? {}
           : { resolvedPath: approvalCheck.resolvedPath }),
-      ...(resolvedNamePath ? { resolvedNamePath } : {}),
+      ...(resolvedFolder && name
+        ? { resolvedNamePath: join(resolvedFolder, name) }
+        : {}),
     };
     return {
       check: writeCheck,

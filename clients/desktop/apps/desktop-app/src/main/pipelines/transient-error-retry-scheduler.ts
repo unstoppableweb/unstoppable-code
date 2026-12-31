@@ -28,7 +28,6 @@ import {
   type OperationOrigin,
   type OperationRecord,
 } from '@canopy/protocol/canopy-core';
-import { isOtherAppCopyRefusal } from '../canopy-runtime/daemon-owner-refusal';
 import { peekDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { pipelineExecutionOwnerOf } from './pipeline-operation-owner';
@@ -36,6 +35,17 @@ import type {
   ResumePipelineExecutionFromMainRequest,
   ResumePipelineExecutionFromMainResult,
 } from './pipeline-resume-service';
+
+/*
+ * Automatic retries of a pipeline paused because its provider was
+ * temporarily unavailable (CAN-4175). Each scheduled retry is one
+ * `core.initiatedWork.run` with the `pipeline.transient-retry` system origin:
+ * the ledger records which pause it resumes, which attempt it is, when it is
+ * due and how many attempts each step had used, so a restart resumes an
+ * accepted retry at its original time and a later pause keeps counting.
+ * Which pauses are retried, the delay table, the per-step limit and what
+ * stops a retry are unchanged.
+ */
 
 interface PipelineRetryPreferences {
   autoRetryTransientErrorsPipelines: boolean;
@@ -48,8 +58,14 @@ interface PipelineRetryEntry {
   scheduledReasonIds: string[];
   scheduledSignatures: string[];
   token: number;
+  /** A retry run is recorded for this pause and has not finished. */
   pending: boolean;
+  /** Starts the recorded run when it is due. */
   timer: ReturnType<typeof setTimeout> | null;
+  /**
+   * Ends the recorded run while it waits for its due time, giving back the
+   * place it holds on the execution's target.
+   */
   dropAccepted: (() => Promise<void>) | null;
 }
 
@@ -71,28 +87,53 @@ export interface TransientErrorRetrySchedulerDependencies {
   ) => Promise<ResumePipelineExecutionFromMainResult>;
   readPreferences: () => Promise<PipelineRetryPreferences>;
   engine: TransientRetryEngine;
+  /** This execution's initiated-work runs, newest first. */
   listRetryRuns: (executionId: string) => Promise<OperationRecord[]>;
+  /** The stored execution, for recovery after a restart. */
   readExecution: (executionId: string) => Promise<ExecutionState | null>;
+  /**
+   * This execution's resume and recovery controls, as core recorded them
+   * before dispatching each: a retry's own carries its run's origin.
+   */
   listExecutionControls: (executionId: string) => Promise<OperationRecord[]>;
+  /** Stored executions paused now, for the startup re-arm. */
   listPausedExecutions: () => Promise<ExecutionState[]>;
+  /** The app's window, for retries that start after a restart. */
   getWindow: () => BrowserWindow | null;
 }
 
 const SOURCE = INITIATED_WORK_PIPELINE_TRANSIENT_RETRY_SOURCE;
+/** How core records an operation a restart interrupted. */
 const INTERRUPTED_RUN_CODE = 'core.operation.interrupted';
 const RETRY_CANCEL = {
   reason: 'The pending automatic retry no longer applies.',
   requestedBy: 'desktop-pipeline-transient-retry',
 };
-export const PIPELINE_REFUSED_RETRY_DELAY_MS = 300_000;
-
+/** One scheduler's state; each `PipelineTransientRetries` owns its own. */
 interface RetryState {
   entries: Map<string, PipelineRetryEntry>;
   deps: TransientErrorRetrySchedulerDependencies | null;
   recovered: Promise<void>;
   tokenCounter: number;
+  /**
+   * Each execution's transitions run one at a time, in the order they arrive:
+   * a pause, a terminal event, a manual resume, a due retry, recovery and the
+   * startup re-arm. A step that waits (the preference read, the ledger write)
+   * keeps its lane, so what it read still holds when it acts, and the entry's
+   * token says which pause a step belongs to. Only the abort signal and the
+   * resume itself act outside a lane; the resume calls back into the
+   * scheduler.
+   */
   lanes: Map<string, Promise<void>>;
+  /**
+   * An execution's epoch moves on when something supersedes its pause: a
+   * terminal event, a manual resume or a pause for other reasons. It moves on
+   * when that arrives, not when its step runs, so a step waiting in the lane
+   * (or inside one, on a read) sees that it no longer applies and does
+   * nothing.
+   */
   epochs: Map<string, number>;
+  /** The reasons a recovery or the startup re-arm is restoring, by execution. */
   restoring: Map<string, readonly string[]>;
 }
 
@@ -116,6 +157,8 @@ function inLane<T>(
   step: () => T | Promise<T>,
 ): Promise<T> {
   const prior = s.lanes.get(executionId);
+  // An idle lane runs its step at once, so an event's effect is visible
+  // before the caller broadcasts it.
   const result = prior
     ? prior.then(step)
     : new Promise<T>((resolve) => {
@@ -191,6 +234,10 @@ function cancelRetryRun(s: RetryState, entry: PipelineRetryEntry): void {
   ).catch(() => undefined);
 }
 
+/**
+ * Cancel a run that was accepted but not started, then hand it to the engine
+ * so the place it reserved on its target is given back.
+ */
 async function dropAcceptedRun(
   engine: TransientRetryEngine,
   operationId: string,
@@ -220,6 +267,11 @@ function withRetryDisplay<T extends { id: string; transient_retry?: unknown }>(
     : { ...state, transient_retry: display };
 }
 
+/**
+ * When a retry's run ends cancelled (through core, or before it resumed), its
+ * pause keeps the recorded retry, so it is not scheduled again, but the
+ * countdown goes.
+ */
 function clearCountdownWhenCancelled(
   s: RetryState,
   executionId: string,
@@ -326,12 +378,18 @@ function clearScheduledBatch(s: RetryState, entry: PipelineRetryEntry): void {
 type StepAttempts =
   InitiatedWorkPipelineTransientRetryOriginContext['stepAttempts'];
 
+/** The most steps a retry's context records; the resume takes 256 reasons. */
 const MAX_RECORDED_STEPS = 256;
 
+/** A step's identity in a retry's context, a fixed size however long its IDs. */
 function stepDigest(signature: string): string {
   return createHash('sha256').update(signature).digest('hex').slice(0, 16);
 }
 
+/**
+ * The steps this retry resumes first, then the others with the most attempts
+ * used, up to the context's limit.
+ */
 function stepAttemptsOf(
   attempts: Map<string, number>,
   scheduledSignatures: readonly string[],
@@ -357,6 +415,7 @@ function stepAttemptsOf(
     }));
 }
 
+/** The execution's steps by digest: its paused steps and every job's steps. */
 function stepsByDigest(state: ExecutionState): Map<string, string> {
   const steps = new Map<string, string>();
   const add = (jobId: string, stepId: string): void => {
@@ -413,6 +472,10 @@ function ended(
   };
 }
 
+/**
+ * One retry's work: resume the pause. A run recovered after a restart first
+ * waits out what is left of its delay.
+ */
 async function runRetry(
   s: RetryState,
   executionId: string,
@@ -476,30 +539,10 @@ async function runRetry(
       transientRetryOwnToken: token,
       getWindow,
     });
-  } catch (error) {
+  } catch {
     await inLane(s, executionId, () => {
-      const entry = s.entries.get(executionId);
-      if (entry?.token !== token) return undefined;
-      if (!isOtherAppCopyRefusal(error)) {
+      if (s.entries.get(executionId)?.token === token)
         deleteEntry(s, executionId, { cancelRun: false });
-        return undefined;
-      }
-      for (const signature of entry.scheduledSignatures)
-        entry.attempts.set(
-          signature,
-          Math.max(0, (entry.attempts.get(signature) ?? 0) - 1),
-        );
-      entry.pending = false;
-      entry.token = nextToken(s);
-      return scheduleRetry(
-        s,
-        executionId,
-        entry.token,
-        epoch,
-        getWindow,
-        `after-${control.operationId}`,
-        PIPELINE_REFUSED_RETRY_DELAY_MS,
-      );
     });
     return ended('failed', startedAt);
   }
@@ -519,9 +562,14 @@ interface RetryPlan {
   attempt: number;
   notBefore: number;
   priorAttempts: Map<string, number>;
+  /** Distinguishes a re-armed retry from an earlier run for the same pause. */
   occurrenceSuffix?: string;
 }
 
+/**
+ * Record the retry as accepted, not started, then start it when it is due,
+ * so a restart before then finds it queued and resumes it.
+ */
 async function submitRetry(
   s: RetryState,
   entry: PipelineRetryEntry,
@@ -541,6 +589,8 @@ async function submitRetry(
     notBefore: new Date(plan.notBefore).toISOString(),
     stepAttempts: stepAttemptsOf(plan.priorAttempts, entry.scheduledSignatures),
   };
+  // A digest of the pause's reasons keeps the key within the ID limit however
+  // many reasons the pause has.
   const reasonsDigest = createHash('sha256')
     .update([...statusReasonIds].sort().join(','))
     .digest('hex');
@@ -601,6 +651,10 @@ async function submitRetry(
   }
 }
 
+/**
+ * Schedule the pause's retry from the attempts its steps have used: read the
+ * preference, then record the run with its due time.
+ */
 async function scheduleRetry(
   s: RetryState,
   executionId: string,
@@ -608,7 +662,6 @@ async function scheduleRetry(
   epoch: number,
   getWindow: () => BrowserWindow | null,
   occurrenceSuffix?: string,
-  delayAfterRefusal?: number,
 ): Promise<void> {
   const dependencies = s.deps;
   if (!dependencies) return;
@@ -626,8 +679,7 @@ async function scheduleRetry(
         (signature) => liveEntry.attempts.get(signature) ?? 0,
       ),
     );
-    const delay =
-      delayAfterRefusal ?? PIPELINE_TRANSIENT_RETRY_DELAYS_MS[attempt];
+    const delay = PIPELINE_TRANSIENT_RETRY_DELAYS_MS[attempt];
     if (delay === undefined) return;
     const notBefore = Date.now() + delay;
     liveEntry.display = {
@@ -691,6 +743,7 @@ function handlePaused(
   const scheduledReasonIds = Array.from(
     new Set(scheduledReasons.map((reason) => reason.id)),
   );
+  // The same pause seen again keeps the retry already recorded for it.
   if (
     existing?.pending &&
     scheduledReasonIds.length > 0 &&
@@ -747,6 +800,7 @@ function pausedEventOf(state: ExecutionState): ExecutionEvent {
   };
 }
 
+/** Restart recovery for this source's runs: resume, reconcile or end. */
 function createResumer(s: RetryState): InitiatedWorkResumer<null> {
   return {
     targetKey: (operation) =>
@@ -774,6 +828,8 @@ function createResumer(s: RetryState): InitiatedWorkResumer<null> {
       if (!context || !dependencies) return { status: 'lost' };
       const state = await dependencies.readExecution(context.executionId);
       if (pausedOn(state, context.statusReasonIds)) return { status: 'lost' };
+      // A resume that went ahead moved the execution off these reasons, so
+      // the run records the execution and a later pause counts its attempt.
       const outcome: InitiatedWorkRunRecord = {
         disposition: 'ran',
         gates: [],
@@ -785,6 +841,11 @@ function createResumer(s: RetryState): InitiatedWorkResumer<null> {
   };
 }
 
+/**
+ * Recover a queued retry in its execution's lane: end it when the execution
+ * moved on, the preference is off or a newer pause has its own retry;
+ * otherwise restore its entry and resume it once it is due.
+ */
 async function recoverRetry(
   s: RetryState,
   dependencies: TransientErrorRetrySchedulerDependencies,
@@ -823,6 +884,7 @@ async function recoverRetry(
       };
     scheduledSignatures.push(signature);
   }
+  // A pause seen while recovery ran has its own retry; leave it in place.
   const current = s.entries.get(context.executionId);
   if (
     current &&
@@ -835,6 +897,7 @@ async function recoverRetry(
   const token = nextToken(s);
   const entry: PipelineRetryEntry = {
     lastEvent: pausedEventOf(state),
+    // A restart resets the attempt count, as it does on develop.
     attempts: new Map<string, number>(),
     scheduledReasonIds: [...context.statusReasonIds],
     scheduledSignatures,
@@ -875,6 +938,7 @@ async function recoverRetry(
   };
 }
 
+/** The execution's latest retry run. */
 async function latestRetryRun(
   s: RetryState,
   executionId: string,
@@ -890,6 +954,11 @@ async function latestRetryRun(
   );
 }
 
+/**
+ * Startup: schedule a retry for each paused execution that has none, from
+ * attempt 1, as develop does after a restart. A pause whose latest retry was
+ * cancelled stays without one.
+ */
 async function rearm(s: RetryState): Promise<void> {
   const dependencies = s.deps;
   if (!dependencies) return;
@@ -900,6 +969,9 @@ async function rearm(s: RetryState): Promise<void> {
       .filter((run) => isRetryRun(run.origin))
       .map((run) => run.targetKey),
   );
+  // The epochs the scan's snapshots belong to: anything that supersedes an
+  // execution while the scan runs, or while an earlier execution is
+  // re-armed, leaves its snapshot stale, so it is skipped.
   const scannedEpochs = new Map(s.epochs);
   for (const state of await dependencies.listPausedExecutions()) {
     if (state.parent_execution_id || state.status !== 'paused') continue;
@@ -907,6 +979,8 @@ async function rearm(s: RetryState): Promise<void> {
     const epoch = scannedEpochs.get(state.id) ?? 0;
     const reasons = transientReasonsOf(state).map((reason) => reason.id);
     s.restoring.set(state.id, reasons);
+    // One execution's failed read, such as a daemon refusal (CAN-9238), skips
+    // that execution only: the scan re-arms the rest.
     await inLane(s, state.id, () =>
       rearmExecution(s, dependencies, state, live, epoch),
     )
@@ -922,6 +996,10 @@ async function rearm(s: RetryState): Promise<void> {
   }
 }
 
+/**
+ * Whether a retry run's resume began: core records the resume, with the
+ * run's own origin and occurrence, before it dispatches it.
+ */
 async function resumeBegan(
   dependencies: TransientErrorRetrySchedulerDependencies,
   executionId: string,
@@ -935,6 +1013,7 @@ async function resumeBegan(
   );
 }
 
+/** The startup re-arm for one paused execution, in its lane. */
 async function rearmExecution(
   s: RetryState,
   dependencies: TransientErrorRetrySchedulerDependencies,
@@ -947,6 +1026,7 @@ async function rearmExecution(
   const latest = await latestRetryRun(s, state.id);
   if (!isCurrent(s, state.id, epoch)) return;
   const context = latest ? retryContextOf(latest.origin) : null;
+  // The latest retry, when it was for the pause the execution is in now.
   const samePause =
     latest &&
     context?.statusReasonIds.every((id) =>
@@ -954,7 +1034,12 @@ async function rearmExecution(
     )
       ? latest
       : null;
+  // A cancelled retry stays cancelled for the pause it was for.
   if (samePause?.status === 'cancelled') return;
+  // A retry a restart interrupted after its resume began may be what stopped
+  // the app, so its pause is not tried again: develop never retries after a
+  // restart. One interrupted before its resume began (while it waited out
+  // its delay, or in recovery) is re-armed.
   if (
     samePause?.status === 'failed' &&
     samePause.error?.code === INTERRUPTED_RUN_CODE &&
@@ -962,6 +1047,7 @@ async function rearmExecution(
   )
     return;
   if (!isCurrent(s, state.id, epoch)) return;
+  // A new retry for the same pause needs its own occurrence.
   await handlePaused(
     s,
     pausedEventOf(state),
@@ -983,6 +1069,7 @@ function noteEvent(
   void inLane(s, event.executionId, () => {
     const existing = s.entries.get(event.executionId);
     if (existing) existing.lastEvent = event;
+    // An ending clears the retry in lane order, whatever arrived after it.
     if (isTerminalEvent(event)) {
       deleteEntry(s, event.executionId);
       return undefined;
@@ -994,6 +1081,11 @@ function noteEvent(
   }).catch(() => undefined);
 }
 
+/**
+ * Whether an event supersedes the pause being retried or restored: a
+ * terminal event or a pause for other reasons does; the same pause seen
+ * again does not.
+ */
 function supersedes(s: RetryState, event: ExecutionEvent): boolean {
   if (isTerminalEvent(event)) return true;
   if (event.type !== 'execution.paused') return false;
@@ -1017,9 +1109,12 @@ function cancelPending(
   executionId: string,
   ownToken?: number,
 ): void {
+  // A retry's own resume does not cancel it; anything else supersedes it.
   const current = s.entries.get(executionId);
   if (current && ownToken !== undefined && ownToken === current.token) return;
   supersede(s, executionId);
+  // The reset runs in lane order even when a later pause has moved the epoch
+  // on, so that pause starts from a fresh attempt count.
   void inLane(s, executionId, () => {
     const entry = s.entries.get(executionId);
     if (!entry || ownToken === entry.token) return;
@@ -1027,16 +1122,23 @@ function cancelPending(
   }).catch(() => undefined);
 }
 
+/** What the host supplies when the scheduler starts; the runtime gives the engine. */
 export type TransientRetryHost = Omit<
   TransientErrorRetrySchedulerDependencies,
   'engine'
 >;
 
+/**
+ * A pipeline's automatic transient retries, owned by the desktop runtime and
+ * started from main before IPC registration (CAN-4175). All of the
+ * scheduler's state lives on the instance.
+ */
 export class PipelineTransientRetries {
   private readonly s = createRetryState();
 
   constructor(private readonly engine: TransientRetryEngine) {}
 
+  /** Register restart recovery for this source and run the startup re-arm. */
   start(host: TransientRetryHost): void {
     this.s.deps = { ...host, engine: this.engine };
     this.engine.registerResumer('system', createResumer(this.s), {
@@ -1045,6 +1147,7 @@ export class PipelineTransientRetries {
     this.s.recovered = rearm(this.s).catch(() => undefined);
   }
 
+  /** Resolves once restart recovery and the startup re-arm have run. */
   whenRecovered(): Promise<void> {
     return this.s.recovered;
   }
@@ -1064,6 +1167,17 @@ export class PipelineTransientRetries {
 
   cancelPending(executionId: string, ownToken?: number): void {
     cancelPending(this.s, executionId, ownToken);
+  }
+
+  /** Tests only: forget everything, as the process ending does. */
+  resetForTests(): void {
+    this.s.entries.clear();
+    this.s.lanes.clear();
+    this.s.epochs.clear();
+    this.s.restoring.clear();
+    this.s.deps = null;
+    this.s.recovered = Promise.resolve();
+    this.s.tokenCounter = 0;
   }
 }
 

@@ -1,3 +1,11 @@
+// The account proxy's own Codex catalog, for Ultra fast on proxied Codex
+// turns (CAN-4302). CLIProxyAPI answers `GET /v1/models?client_version=` with
+// the Codex `/models` wire catalog of the models its accounts serve, and
+// clears `service_tiers` for a model any non-Codex account also serves. The
+// tiers are the proxy's, not one account's: if the proxy moves a request to an
+// account that refuses the tier, that refusal becomes a temporary denial on
+// the proxy route, and nothing is retried at another speed.
+
 import { isRecord } from '../lib/type-guards';
 import { parseCodexSpeedCatalogWireModel } from '@canopy/execution-engine/lib/codex-speed-availability';
 import type { CodexSpeedCatalogModel } from '@canopy/execution-engine/types/codex-speed-capabilities';
@@ -17,6 +25,7 @@ const REQUEST_TIMEOUT_MS = 5_000;
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_MODELS = 2_000;
 
+/** Reads at most {@link MAX_RESPONSE_BYTES}, counting bytes as they arrive. */
 async function readBoundedText(response: Response): Promise<string> {
   const reader = response.body?.getReader();
   if (!reader) return '';
@@ -35,6 +44,7 @@ async function readBoundedText(response: Response): Promise<string> {
   return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
+/** The models of a Codex `/models` wire catalog body. */
 export function parseAccountProxyCodexCatalog(
   body: unknown,
 ): CodexSpeedRouteCatalogFetch {
@@ -46,6 +56,9 @@ export function parseAccountProxyCodexCatalog(
     const model = parseCodexSpeedCatalogWireModel(entry);
     if (model) models.push(model);
   }
+  // An account with a model prefix publishes each model again as
+  // `<prefix>/<model>`, a route to that account alone (CAN-10365); it is the
+  // same model, not another one to list.
   const slugs = new Set(models.map((model) => model.model));
   const own = models.filter((model) => {
     const slash = model.model.indexOf('/');
@@ -54,6 +67,10 @@ export function parseAccountProxyCodexCatalog(
   return { models: own, truncated: body.models.length > MAX_MODELS };
 }
 
+/**
+ * Read the proxy's Codex catalog with this device's client key, or null when
+ * the proxy would not take Codex work now.
+ */
 export async function fetchAccountProxyCodexCatalog(): Promise<CodexSpeedRouteCatalogFetch | null> {
   const target = await getAccountProxyRouteTarget('codex');
   if (!target) return null;
@@ -61,6 +78,7 @@ export async function fetchAccountProxyCodexCatalog(): Promise<CodexSpeedRouteCa
     target.clientKey === null
       ? ACCOUNT_PROXY_OPEN_SERVER_TOKEN
       : revealAccountProxyClientKey(target.clientKey);
+  // The proxy on this device stopped after the target was read.
   if (token === null) return null;
   const url = new URL(`${target.connection.url}/v1/models`);
   url.searchParams.set('client_version', __DEP_CODEX_CLI__);
@@ -90,6 +108,7 @@ export async function fetchAccountProxyCodexCatalog(): Promise<CodexSpeedRouteCa
   return parseAccountProxyCodexCatalog(body);
 }
 
+/** Make the proxy's catalog the account proxy route's speed catalog. */
 export function registerAccountProxyCodexSpeedCatalog(): void {
   setCodexSpeedRouteCatalogSource('account-proxy', {
     key: () => accountProxySettingsSignature('codex'),

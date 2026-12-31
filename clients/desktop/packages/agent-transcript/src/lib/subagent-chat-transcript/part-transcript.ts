@@ -21,6 +21,11 @@ function partText(part: RemoteControlChatPart): string | undefined {
   return typeof text === 'string' ? text : undefined;
 }
 
+/**
+ * Rebuild the public agent-sender attribution from its compact, string-safe
+ * wire fields (see `agentSentWireFields`). Malformed or mixed sender-kind
+ * fields yield no attribution.
+ */
 function partAgentSent(
   part: RemoteControlChatPart,
 ): ChatAgentSentInfo | undefined {
@@ -77,6 +82,7 @@ function partAgentSent(
     });
   }
   if (senderKind === 'pipeline') {
+    // Every present key is copied so the parser refuses mixed variants.
     const sender: Record<string, unknown> = { kind: 'pipeline' };
     for (const [wireKey, key] of PIPELINE_WIRE_KEYS) {
       if (wireKey in data) sender[key] = data[wireKey];
@@ -102,6 +108,7 @@ const PIPELINE_WIRE_KEYS = [
   ['agentSentChatId', 'chatId'],
 ] as const;
 
+/** Who wrote an authored child message, from its flat wire fields. */
 function partAuthor(
   part: RemoteControlChatPart,
 ):
@@ -125,6 +132,14 @@ function partAuthor(
   return undefined;
 }
 
+/**
+ * A subagent's transcript from Portal chat parts: the latest observation of
+ * each run, in run order, each led by its prompt (placed after the authored
+ * follow-up that started it), its truncation notice, its child parts, and its
+ * final answer when no child part already shows it. A node with no observed
+ * run shows its prompt. Hosts pass a native Claude agent's part, or a
+ * single-receiver Codex agent's part, as its only run.
+ */
 export function buildRemoteControlSubagentChatTranscript(input: {
   readonly tree: SubagentTree;
   readonly node: SubagentNode;

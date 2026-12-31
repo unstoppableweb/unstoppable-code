@@ -53,6 +53,7 @@ import {
   type Ref,
 } from 'react';
 
+/** What a new worktree starts from. */
 export type BaseBranchTarget =
   | { kind: 'default' }
   | { kind: 'worktree'; worktreeId: string }
@@ -74,7 +75,9 @@ export type BaseBranchPickerBranchState =
 export interface BaseBranchPickerWorktree {
   id: string;
   branchName: string;
+  /** Row text; defaults to the branch name. */
   label?: string;
+  /** Secondary line, e.g. a label that tells duplicate branch names apart. */
   description?: string;
 }
 
@@ -90,24 +93,33 @@ export interface BaseBranchPickerPullRequests {
   state: 'idle' | 'loading' | 'ready' | 'error';
   items: readonly BaseBranchPickerPullRequest[];
   error: string | null;
+  /** Called while the PRs tab is open and the state is `idle`. */
   onLoad: () => void;
 }
 
 export interface BaseBranchPickerProps {
   value: BaseBranchTarget;
+  /** The selected ref was absent from a complete catalogue. */
   selectedBranchMissing?: boolean;
   onChange: (target: BaseBranchTarget) => void;
   worktrees: readonly BaseBranchPickerWorktree[];
   branches: BaseBranchPickerBranchState;
+  /** Shown on the branch error state when present. */
   onRetryBranches?: () => void;
+  /** Called each time the menu opens, so a host can refresh its data. */
   onOpen?: () => void;
+  /** Adds the PRs tab. */
   pullRequests?: BaseBranchPickerPullRequests;
+  /** A pinned row that selects the `default` target. */
   defaultOption?: { label: string };
   disabled?: boolean;
   testIdPrefix: string;
   triggerVariant: 'capsule' | 'field';
+  /** Classes on the positioning wrapper. */
   className?: string;
+  /** Trigger leading icon; defaults to the branch or PR glyph. */
   triggerIcon?: ReactNode;
+  /** Hover tip on the trigger. */
   tooltip?: ReactNode;
   tooltipTestId?: string;
 }
@@ -121,6 +133,7 @@ const TAB_DEFINITIONS = [
   { id: 'branches', label: 'Branches', ariaLabel: 'Branches' },
 ] as const;
 
+/** Announced while a tab's skeleton rows stand in for it. */
 const TAB_LOADING_LABELS: Record<BasePickerTab, string> = {
   worktrees: 'Loading worktrees',
   prs: 'Loading pull requests',
@@ -182,6 +195,7 @@ const SEARCH_PLACEHOLDERS: Record<BasePickerTab, string> = {
 
 const DEFAULT_OPTION_KEY = 'default';
 
+/** Branch names cannot contain `:`, so these keys never collide. */
 export function baseBranchTargetKey(target: BaseBranchTarget): string {
   if (target.kind === 'default') return DEFAULT_OPTION_KEY;
   if (target.kind === 'worktree') return `worktree:${target.worktreeId}`;
@@ -189,6 +203,7 @@ export function baseBranchTargetKey(target: BaseBranchTarget): string {
   return `branch:${target.branchName}:${target.isRemote ? 'remote' : 'local'}`;
 }
 
+/** Exact branch identity for Portal creation and saved submissions (v2). */
 export function baseBranchRef(
   target: Extract<BaseBranchTarget, { kind: 'branch' }>,
 ): string {
@@ -202,6 +217,7 @@ function tabForTarget(target: BaseBranchTarget): BasePickerTab | null {
   return null;
 }
 
+/** Splits a branch with both refs into separate local and remote choices. */
 function branchChoicesFor(branches: readonly BranchOption[]): BranchChoice[] {
   return branches.flatMap<BranchChoice>((branch) => {
     const hasBothRefs = branch.hasLocalRef && branch.hasRemoteRef;
@@ -218,6 +234,7 @@ function branchChoiceLabel(branch: BranchChoice): string {
   return branch.isRemote ? `origin/${branch.name}` : branch.name;
 }
 
+/** One pickable row of the menu. */
 type PickerRow =
   | { kind: 'default'; label: string }
   | { kind: 'worktree'; worktree: BaseBranchPickerWorktree }
@@ -271,6 +288,7 @@ function rowTestId(row: PickerRow, testIdPrefix: string): string {
   );
 }
 
+/** Memoized so moving the active row does not redraw every row's tooltip. */
 const BaseBranchPickerRowContent = memo(function BaseBranchPickerRowContent({
   row,
   selected,
@@ -307,6 +325,7 @@ const BaseBranchPickerRowContent = memo(function BaseBranchPickerRowContent({
         <PickerOptionLabel>{rowLabel(row)}</PickerOptionLabel>
         {row.kind === 'pr' ? (
           <PickerOptionDescription>
+            {/* Session replay blocks the author's login. */}
             <span className={REPLAY_BLOCK_CLASS}>{row.pr.authorLogin}</span>
           </PickerOptionDescription>
         ) : null}
@@ -316,11 +335,13 @@ const BaseBranchPickerRowContent = memo(function BaseBranchPickerRowContent({
   );
 });
 
+/** What the rendered tab says besides its rows. */
 type TabStatus =
   | { kind: 'skeleton'; testIdSuffix: 'skeleton' | 'branches-loading' }
   | { kind: 'message'; text: string; testIdSuffix?: 'branches-truncated' }
   | { kind: 'branches-error'; message: string };
 
+/** `sourceRowCount` leaves out the pinned default row. */
 function resolveTabStatus(
   tab: BasePickerTab,
   rowsReady: boolean,
@@ -368,6 +389,7 @@ function resolveTabStatus(
     : null;
 }
 
+/** The content of a `PickerState`, inside or below the list. */
 function BaseBranchPickerTabState({
   status,
   tab,
@@ -385,6 +407,7 @@ function BaseBranchPickerTabState({
 }): JSX.Element {
   if (status.kind === 'skeleton') {
     return (
+      // Skeleton rows draw their own insets, so they cancel the state's.
       <div className="-m-2 min-w-0 flex-1">
         <BaseBranchPickerLoadingRows
           tab={tab}
@@ -429,14 +452,24 @@ function BaseBranchPickerTabState({
   );
 }
 
+/**
+ * A key pressed during an IME composition belongs to the input method. Stopping
+ * it here also keeps Escape from the menu's document-level dismissal.
+ */
 function keepCompositionKeysInField(
   event: KeyboardEvent<HTMLInputElement>,
 ): void {
+  // Safari reports a composition's keys with keyCode 229.
   if (event.nativeEvent.isComposing || event.keyCode === 229) {
     event.stopPropagation();
   }
 }
 
+/**
+ * The base picker for a new worktree: an existing worktree, a pull request, or
+ * a local or remote branch. Hosts supply data and callbacks; a source the host
+ * cannot offer has no tab.
+ */
 export function BaseBranchPicker({
   value,
   selectedBranchMissing = false,
@@ -458,6 +491,9 @@ export function BaseBranchPicker({
   const [open, setOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<BasePickerTab>('branches');
   const [search, setSearch] = useState('');
+  // The tab whose rows are on screen. Each branch row mounts its own tooltip,
+  // so a large repository's list is slow to render; the picker opens on
+  // skeleton rows and swaps the list in once the menu has painted.
   const [renderedTab, setRenderedTab] = useState<BasePickerTab | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -483,6 +519,8 @@ export function BaseBranchPicker({
   )
     ? 'branches'
     : 'worktrees';
+  // A tab that disappears (for example, branch support is lost) falls back
+  // to one that is still offered.
   const shownTab: BasePickerTab = visibleTabs.some(
     (tab) => tab.id === activeTab,
   )
@@ -537,6 +575,7 @@ export function BaseBranchPicker({
   useEffect((): (() => void) | undefined => {
     if (!open || renderedTab === shownTab) return undefined;
     let secondFrame = 0;
+    // Two frames: the first runs before the skeleton paints, the second after.
     const firstFrame = requestAnimationFrame((): void => {
       secondFrame = requestAnimationFrame((): void => setRenderedTab(shownTab));
     });
@@ -557,10 +596,9 @@ export function BaseBranchPicker({
     if (shownTab === 'worktrees') {
       return [
         ...pinned,
-        ...filteredWorktrees.map((worktree): PickerRow => ({
-          kind: 'worktree',
-          worktree,
-        })),
+        ...filteredWorktrees.map(
+          (worktree): PickerRow => ({ kind: 'worktree', worktree }),
+        ),
       ];
     }
     if (shownTab === 'prs') {
@@ -592,6 +630,8 @@ export function BaseBranchPicker({
   );
   const selectedKey = baseBranchTargetKey(value);
 
+  // A move belongs to its tab, query and visible rows. Forget removed rows so
+  // a later refresh cannot revive a move the resolver has already discarded.
   const [moved, setMoved] = useState<{
     readonly key: string | null;
     readonly tab: BasePickerTab;
@@ -611,6 +651,7 @@ export function BaseBranchPicker({
     rowsByKey.has(moved.key)
       ? moved.key
       : null;
+  // Keep the pinned default reachable by navigation, but start on a match.
   const activeKey = search.trim()
     ? (movedKey ?? keys.find((key) => key !== DEFAULT_OPTION_KEY) ?? null)
     : resolvePickerSearchActiveKey(keys, movedKey, selectedKey);
@@ -784,6 +825,7 @@ export function BaseBranchPicker({
         aria-label="Select base branch"
         data-testid={menuId}
       >
+        {/* Pulled in so the 16px field inset meets the rows' 12px glyph rail. */}
         <SearchField
           ref={searchRef}
           size="lg"
@@ -793,6 +835,7 @@ export function BaseBranchPicker({
           clearOnEscape={false}
           onKeyDownCapture={(event) => {
             keepCompositionKeysInField(event);
+            // Menu dismisses on unhandled Tab.
             const next = tabRefs.current.get(shownTab) ?? retryRef.current;
             if (
               !event.defaultPrevented &&
@@ -809,6 +852,7 @@ export function BaseBranchPicker({
           aria-label={placeholder}
           role="combobox"
           aria-autocomplete="list"
+          // The listbox stays mounted, even empty, for as long as this field.
           aria-expanded
           aria-controls={listId}
           aria-activedescendant={
@@ -877,6 +921,8 @@ export function BaseBranchPicker({
           className="flex min-h-0 flex-col"
           data-testid={`${testIdPrefix}-list`}
         >
+          {/* Keep the controlled empty listbox mounted without reserving space
+              for the primitive's empty-state padding. Status belongs below it. */}
           <div
             className={
               rows.length === 0

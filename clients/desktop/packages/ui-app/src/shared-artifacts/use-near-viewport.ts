@@ -1,5 +1,16 @@
 import { useEffect, useState } from 'react';
 
+/**
+ * True once `element` has come within `margin` of the viewport, and from
+ * then on. The visual cards, file chips and gallery tiles wait for it before
+ * reading anything (CAN-8230, CAN-8231, CAN-8241), so a long chat or gallery
+ * doesn't read every card's state on open. Without IntersectionObserver it
+ * is true at once.
+ *
+ * Every element a window watches at one margin shares one observer
+ * (CAN-8327), so a chat with hundreds of file chips runs one intersection
+ * pass per frame, and the chips that come near together update together.
+ */
 export function useNearViewport(
   element: HTMLElement | null,
   margin: string,
@@ -19,11 +30,17 @@ export function useNearViewport(
 
 interface SharedObserver {
   readonly observer: IntersectionObserver;
+  /** What each watched element calls once it comes near. */
   readonly callbacks: Map<Element, Set<() => void>>;
 }
 
 const observers = new WeakMap<Window, Map<string, SharedObserver>>();
 
+/**
+ * Calls `onNear` once `element` comes within `margin` of `view`'s viewport.
+ * Returns the function that stops watching; an element that came near is no
+ * longer watched. The observer goes away with its last element.
+ */
 function watchNearViewport(
   view: Window & typeof globalThis,
   element: Element,

@@ -14,11 +14,19 @@ import { useWorkflowRunRowActions, WorkflowRunsList } from './WorkflowRunsList';
 
 export interface WorkflowsRunsTabProps {
   readonly feed: WorkflowRunFeed;
+  /** Each is omitted when the action is unavailable here. */
+  /** Starts a run; absent when the Library has nothing to run. */
   readonly onRunWorkflow?: () => void;
   readonly onNewWorkflow?: () => void;
+  /** The Library's rows, previewed while there are no runs (CAN-4311). */
   readonly library?: Pick<WorkflowLibraryData, 'rows' | 'targets'>;
 }
 
+/**
+ * Workflows → Runs (CAN-3981): pipeline runs, automation runs and watchers in
+ * one feed. Every action goes to the handler that already owns it, and always
+ * carries the row's own id.
+ */
 export function WorkflowsRunsTab({
   feed,
   onRunWorkflow,
@@ -32,6 +40,7 @@ export function WorkflowsRunsTab({
   const librarySort = useWorkflowsViewStore((state) => state.librarySort);
   const rowActions = useWorkflowRunRowActions(feed);
 
+  // Older pages hold automation runs, and cloud runs while they are listed.
   const hasMore =
     (feed.hasMore &&
       (filters.kind === null || filters.kind === 'automation')) ||
@@ -41,6 +50,8 @@ export function WorkflowsRunsTab({
   const targets = library?.targets;
   const openLibraryRow = useCallback(
     (row: WorkflowLibraryRow): void => {
+      // A local pipeline is revealed: the Library clears its filters, pages
+      // to the row and marks it. Anything else is found by its name.
       const target = targets?.get(row.key);
       if (target?.kind === 'pipeline' && target.pipeline.source !== 'project') {
         useNavigationStore

@@ -14,6 +14,7 @@ import { formatUsagePercent } from './usage-indicator-meter';
 import { Heading } from '../primitives/Heading';
 import { Stack, type SpaceRole } from '../primitives/Stack';
 
+/** One displayable plan limit window, as every usage surface receives it. */
 export interface UsageLimitCard {
   key: string;
   title: string;
@@ -52,10 +53,16 @@ function formatSpendMoney(
   }).format(amount);
 }
 
+/**
+ * A window turns red from here. Orange starts at the shared alert warning
+ * threshold (80%); the Usage meters turn red earlier than the 98% alert so
+ * the window that matters stands out before it blocks work.
+ */
 export const USAGE_METER_DANGER_THRESHOLD = 95;
 
 export type UsageLevel = 'normal' | 'warning' | 'danger';
 
+/** Meters stay neutral; only a window near its limit gets colour. */
 export function usageLevel(usedPercent: number): UsageLevel {
   if (usedPercent >= USAGE_METER_DANGER_THRESHOLD) return 'danger';
   if (usedPercent >= USAGE_ALERT_WARNING_THRESHOLD) return 'warning';
@@ -76,6 +83,11 @@ function startOfDayMs(ms: number): number {
   return day.getTime();
 }
 
+/**
+ * When a window resets, in words: `today at 5:10 AM`, `tomorrow at 7:00 AM`,
+ * `Thu at 6:15 PM` within the week, otherwise the date (`Nov 8`). Null for a
+ * missing or unreadable time.
+ */
 export function formatUsageResetPhrase(
   resetsAt: string | number | undefined,
   nowMs: number,
@@ -105,6 +117,10 @@ export function formatUsageResetPhrase(
   });
 }
 
+/**
+ * A plan as a group heading names it, without the provider in front:
+ * `Max 20x` under Claude rather than `Claude Max 20x`.
+ */
 export function usagePlanLabel(
   providerLabel: string,
   plan: string | null | undefined,
@@ -118,6 +134,7 @@ export function usagePlanLabel(
     : trimmed;
 }
 
+/** `Updated just now`, `Updated 3m ago`; null before the first read. */
 export function formatUsageUpdatedPhrase(
   updatedAt: string | number | null | undefined,
   nowMs: number,
@@ -131,6 +148,7 @@ export function formatUsageUpdatedPhrase(
   return `Updated ${formatRelativeTime(updatedMs, nowMs)}`;
 }
 
+/** The newest of several read times, or null when none is readable. */
 export function newestUsageUpdate(
   times: ReadonlyArray<string | number | null | undefined>,
 ): number | null {
@@ -152,6 +170,11 @@ function isResetPassed(
   return Number.isFinite(resetMs) && resetMs <= nowMs;
 }
 
+/**
+ * How far through its window a limit is, 0–100, for the triangle under its
+ * meter: usage left of the triangle is on pace to last the window. Undefined
+ * without a reset time and window length, or once the reset has passed.
+ */
 export function usageWindowElapsedPercent(
   window: Pick<UsageLimitCard, 'resetsAt' | 'windowDurationMs'>,
   nowMs: number,
@@ -167,6 +190,7 @@ export function usageWindowElapsedPercent(
   return Math.max(0, Math.min(100, percent));
 }
 
+/** The thin meter and its percent, coloured only near the limit. */
 function UsageLevelMeter({
   usedPercent,
   elapsedPercent,
@@ -175,9 +199,11 @@ function UsageLevelMeter({
   valueText,
 }: {
   usedPercent: number;
+  /** Where the window-elapsed triangle sits under the bar, if known. */
   elapsedPercent?: number;
   level: UsageLevel;
   label: string;
+  /** What the meter means in words, for assistive technology. */
   valueText: string;
 }): JSX.Element {
   return (
@@ -198,6 +224,7 @@ function UsageLevelMeter({
             viewBox="0 0 8 5"
             className="absolute top-full mt-0.5 -translate-x-1/2 fill-fg-quaternary"
             style={{ left: `${elapsedPercent}%` }}
+            // The meter's value text names the elapsed share with its window.
             aria-hidden="true"
             data-testid="usage-window-elapsed"
           >
@@ -206,6 +233,8 @@ function UsageLevelMeter({
         )}
       </span>
       <span
+        // The compact button's label size; only the meter fill carries the level. An
+        // unused window's 0% steps back to tertiary.
         className={`w-9 shrink-0 text-right text-xs tabular-nums ${
           formatUsagePercent(usedPercent) === '0%'
             ? 'fg-tertiary'
@@ -219,9 +248,14 @@ function UsageLevelMeter({
   );
 }
 
+/**
+ * The box a usage group's rows live in, the same secondary surface with a
+ * hairline edge as a settings group. Every direct child is one row.
+ */
 export const USAGE_ROW_GROUP_CLASS =
   '@container/usage-group flex min-w-0 flex-col divide-y rounded-lg bg-secondary px-4 ring-[length:var(--border-hairline)] ring-inset ring-line-base *:min-h-13 *:py-3';
 
+/** Rows without the box, for a disclosure inside another row. */
 const USAGE_ROW_PLAIN_CLASS =
   '@container/usage-group flex min-w-0 flex-col *:min-h-11 *:py-2';
 
@@ -231,6 +265,7 @@ export function UsageRowList({
   testId,
 }: {
   children: ReactNode;
+  /** Drop the box for rows nested inside another surface's row. */
   plain?: boolean;
   testId?: string;
 }): JSX.Element {
@@ -244,7 +279,13 @@ export function UsageRowList({
   );
 }
 
+/**
+ * The `·` between a provider and its plan in a group heading, with about two spaces of air
+ * on each side: one real space plus inset, never doubled space characters.
+ */
 function UsageSeparator(): JSX.Element {
+  // The real spaces keep copied text and textContent `A · B`; the inset
+  // doubles the gap each side.
   return (
     <>
       {' '}
@@ -259,12 +300,21 @@ interface UsageRowContentProps {
   title: ReactNode;
   detail?: ReactNode;
   trailing?: ReactNode;
+  /**
+   * `action` for a button (an account action, View…): narrow, it drops to a
+   * third line under the quiet line instead of sharing the name's line.
+   */
   trailingKind?: 'meter' | 'action';
 }
 
+// Narrow (side panel, Portal): the name and the trailing meter or action
+// share the first line and the quiet line runs the full width under them.
+// Wide (page): the quiet line stays under the name and the trailing content
+// is centred on both lines.
 const USAGE_ROW_LAYOUT_CLASS =
   'grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3.5 text-s';
 
+/** A row's name, quiet line and trailing content, as phrasing content. */
 function UsageRowContent({
   title,
   detail,
@@ -282,10 +332,14 @@ function UsageRowContent({
         </span>
       ) : null}
       {trailing && trailingKind === 'action' ? (
+        // 12px under the quiet line, and 4px more under it so the button sits
+        // 16px from the card's bottom edge, the same as its left inset.
         <span className="col-start-1 row-start-3 flex justify-self-start pb-1 pt-3 @md/usage-group:col-start-2 @md/usage-group:row-span-2 @md/usage-group:row-start-1 @md/usage-group:py-0">
           {trailing}
         </span>
       ) : trailing ? (
+        // One line tall on line 1 so a 28px button never pushes the quiet line
+        // further from the name than a meter does (the settings row gap).
         <span className="col-start-2 row-start-1 flex h-lh shrink-0 items-center gap-2 @md/usage-group:row-span-2 @md/usage-group:h-auto">
           {trailing}
         </span>
@@ -294,6 +348,10 @@ function UsageRowContent({
   );
 }
 
+/**
+ * One row: a name with one quiet line under it, and an optional meter,
+ * value or action on the trailing edge.
+ */
 export function UsageRow({
   testId,
   ...content
@@ -305,6 +363,11 @@ export function UsageRow({
   );
 }
 
+/**
+ * A window's status in words once it is red: `Limit reached` at 100%,
+ * otherwise `Almost at the limit`. Null below the red threshold, for an
+ * unlimited or unreported window, and once its reset time has passed.
+ */
 export function usageWindowStatus(
   window: UsageLimitCard,
   nowMs: number,
@@ -316,6 +379,7 @@ export function usageWindowStatus(
   return used >= 100 ? 'Limit reached' : 'Almost at the limit';
 }
 
+/** The meter's value in words: `98% used, Almost at the limit, resets …`. */
 function windowMeterValueText(
   window: UsageLimitCard,
   usedPercent: number,
@@ -333,6 +397,7 @@ function windowMeterValueText(
     .join(', ');
 }
 
+/** A window's reset, credit and state facts, in one line. */
 function windowDetail(window: UsageLimitCard, nowMs: number): string {
   if (window.unlimited) return 'Unlimited';
   const parts: string[] = [];
@@ -340,6 +405,8 @@ function windowDetail(window: UsageLimitCard, nowMs: number): string {
     parts.push('Reset time has passed');
   } else {
     const status = usageWindowStatus(window, nowMs);
+    // Only a reached limit says so in words; the meter's colour shows the
+    // approach (its value text still names it for assistive technology).
     if (status === 'Limit reached') parts.push(status);
     const reset = formatUsageResetPhrase(window.resetsAt, nowMs);
     if (reset)
@@ -385,6 +452,11 @@ function windowDetail(window: UsageLimitCard, nowMs: number): string {
   return parts.join(' · ');
 }
 
+/**
+ * One limit window: its name, when it resets in words, a thin neutral meter
+ * and the percent used. Only a window from 80% turns orange, from 95% red.
+ * A window whose reset time has passed keeps its last value, uncoloured.
+ */
 export function UsageWindowRow({
   window,
   nowMs,
@@ -425,6 +497,9 @@ export function UsageWindowRow({
   );
 }
 
+/**
+ * A group's heading: the provider name and its plan, in one quiet line.
+ */
 export function UsageGroupHeading({
   title,
   provider,
@@ -433,11 +508,14 @@ export function UsageGroupHeading({
   headingId,
 }: {
   title: string;
+  /** Provider id whose brand mark leads the heading (`claude`, `codex`). */
   provider?: string;
   plan?: string | null;
   planTestId?: string;
   headingId?: string;
 }): JSX.Element {
+  // The mark is a flex item centred on the line box, not inline text, so it
+  // never sits on the baseline below the words' centre.
   return (
     <div className="flex h-6 min-w-0 items-center px-0.5">
       <Heading level={2} variant="label" id={headingId} className="min-w-0">
@@ -466,6 +544,7 @@ export function UsageGroupHeading({
   );
 }
 
+/** A provider's section: its heading, then whatever rows the host supplies. */
 export function UsageGroup({
   title,
   provider,
@@ -481,6 +560,7 @@ export function UsageGroup({
   planTestId?: string;
   testId?: string;
   children: ReactNode;
+  /** Own the gaps between host rows when those rows have no outer margins. */
   childrenGap?: SpaceRole;
 }): JSX.Element {
   const headingId = useId();
@@ -508,6 +588,11 @@ export function UsageGroup({
   );
 }
 
+/**
+ * One provider: a row per limit window, then the host's rows (accounts go
+ * last), then anything that sits under the box, such as an error. Every
+ * window always shows.
+ */
 export function UsageProviderGroup({
   title,
   provider,
@@ -521,13 +606,17 @@ export function UsageProviderGroup({
   testId,
 }: {
   title: string;
+  /** Provider id whose brand mark leads the heading. */
   provider?: string;
   plan?: string | null;
   planTestId?: string;
   windows: readonly UsageLimitCard[];
   nowMs: number;
+  /** Rows after the windows, such as the account row. */
   rows?: ReactNode;
+  /** Content under the box: errors, notes, retained snapshots. */
   footer?: ReactNode;
+  /** Own the existing 6px boundary before a margin-free account snapshot footer. */
   separateFooter?: boolean;
   testId?: string;
 }): JSX.Element {
@@ -557,6 +646,7 @@ export function UsageProviderGroup({
           planTestId={planTestId}
           headingId={headingId}
         />
+        {/* Notices under the box take its corners. */}
         {separateFooter ? (
           <div className="flex flex-col gap-1.5">
             {body}
@@ -573,29 +663,30 @@ export function UsageProviderGroup({
   );
 }
 
+/** The one refresh control a usage surface has, a quiet round icon button. */
 export function UsageRefreshButton({
   refreshing,
   disabled = false,
   onRefresh,
   label = 'Refresh usage',
-  tooltip,
   testId = 'usage-refresh',
 }: {
   refreshing: boolean;
   disabled?: boolean;
   onRefresh: () => void;
   label?: string;
-  tooltip?: string;
   testId?: string;
 }): JSX.Element {
   return (
-    <Tooltip label={tooltip ?? label}>
+    <Tooltip label={label}>
       <Button
         variant="ghost"
         size="compact"
         iconOnly
         aria-label={label}
         aria-busy={refreshing || undefined}
+        // aria-disabled, not disabled, while refreshing: the focused button
+        // stays in the Tab order instead of dropping focus to the page.
         aria-disabled={refreshing || undefined}
         busyAppearance="preserved"
         disabled={disabled}
@@ -608,6 +699,10 @@ export function UsageRefreshButton({
   );
 }
 
+/**
+ * When the usage was last read, with the refresh control beside it: the
+ * status line a usage panel shows above its groups.
+ */
 export function UsageUpdatedLine({
   updatedAt,
   nowMs,

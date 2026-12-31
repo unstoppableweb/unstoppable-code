@@ -5,16 +5,25 @@ import { CanopyChannelIdSchema } from './frames';
 
 export { CanopyTransportError };
 
+/**
+ * 8 MiB: the catalog's largest bounded payload (a 4 MiB
+ * `worker.artifact.download` chunk) base64-encoded plus its envelope.
+ */
 export const CANOPY_DEFAULT_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 
+/**
+ * 512 MiB: about V8's longest string, so any JSON message one process can
+ * encode at all fits once a peer reassembles message parts.
+ */
 export const CANOPY_MAX_MESSAGE_BYTES = 512 * 1024 * 1024;
 
 const HEADER_BYTES = 4;
-const JSON_OBJECT_TAG = 0x7b;
-const JSON_ARRAY_TAG = 0x5b;
+const JSON_OBJECT_TAG = 0x7b; // '{'
+const JSON_ARRAY_TAG = 0x5b; // '['
 const CHANNEL_DATA_TAG = 0x00;
 const MESSAGE_PART_TAG = 0x01;
 const MESSAGE_PART_FINAL = 0x01;
+/** Tag and flags ahead of a message part's bytes. */
 const MESSAGE_PART_OVERHEAD_BYTES = 2;
 
 function frameError(
@@ -25,9 +34,11 @@ function frameError(
 }
 
 export type CanopyDecodedFrame =
+  /** A JSON object, or an array the connection rejects as a batch. */
   | {
       readonly type: 'json';
       readonly value: object;
+      /** Encoded body size, for byte-based buffering limits. */
       readonly byteLength: number;
     }
   | {
@@ -47,6 +58,10 @@ function withLengthPrefix(body: Buffer, maxFrameBytes: number): Buffer {
   return Buffer.concat([header, body]);
 }
 
+/**
+ * True only for values `JSON.stringify` encodes without loss or throwing.
+ * Reads property descriptors, so no getter runs during validation.
+ */
 function isJsonSafe(value: unknown, ancestors: Set<object>): boolean {
   if (value === null || typeof value === 'string' || typeof value === 'boolean')
     return true;
@@ -56,8 +71,10 @@ function isJsonSafe(value: unknown, ancestors: Set<object>): boolean {
   const isArray = Array.isArray(value);
   if (!isArray && prototype !== Object.prototype && prototype !== null)
     return false;
+  // JSON.stringify drops symbol keys, and an array's non-index keys.
   if (Object.getOwnPropertySymbols(value).length) return false;
   const names = Object.getOwnPropertyNames(value);
+  // Dense indices plus `length`; JSON.stringify sends a hole as null.
   if (isArray && names.length !== value.length + 1) return false;
   const keys = isArray
     ? Array.from({ length: value.length }, (_, index) => String(index))
@@ -67,6 +84,7 @@ function isJsonSafe(value: unknown, ancestors: Set<object>): boolean {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (!descriptor?.enumerable || descriptor.get || descriptor.set)
       return false;
+    // Object properties set to `undefined` are dropped, as the JSON shape intends.
     return (
       (!isArray && descriptor.value === undefined) ||
       isJsonSafe(descriptor.value, ancestors)
@@ -76,13 +94,17 @@ function isJsonSafe(value: unknown, ancestors: Set<object>): boolean {
   return safe;
 }
 
+/** Proxy traps can throw during inspection or serialization. */
 function stringifyJsonSafe(value: object): string {
   try {
     if (isJsonSafe(value, new Set())) return JSON.stringify(value);
-  } catch {}
+  } catch {
+    // Reported below as not JSON-safe.
+  }
   throw frameError('invalid_argument', 'Frame is not JSON-safe.');
 }
 
+/** `u32` big-endian body length, then the UTF-8 JSON object. */
 export function encodeCanopyJsonFrame(
   value: object,
   maxFrameBytes = CANOPY_DEFAULT_MAX_FRAME_BYTES,
@@ -95,6 +117,12 @@ export function encodeCanopyJsonFrame(
   );
 }
 
+/**
+ * One JSON object as a single frame when it fits, else as consecutive message
+ * parts (`u32` length, `0x01`, flags, UTF-8 bytes; the last part's flags are
+ * `0x01`) of at most `maxMessageBytes` in all. Returned as one buffer so a
+ * single write keeps the parts together.
+ */
 export function encodeCanopyJsonMessage(
   value: object,
   maxFrameBytes = CANOPY_DEFAULT_MAX_FRAME_BYTES,
@@ -125,6 +153,7 @@ export function encodeCanopyJsonMessage(
   return Buffer.concat(frames);
 }
 
+/** `u32` length, `0x00`, `u8` channel-id length, ASCII channel id, raw bytes. */
 export function encodeCanopyChannelDataFrame(
   channelId: string,
   bytes: Uint8Array,
@@ -172,68 +201,30 @@ function decodeBody(body: Buffer): CanopyDecodedFrame {
   return decodeJson(body);
 }
 
-const NO_BYTES = Buffer.alloc(0);
-
-class JoinedBytes {
-  private storage: Buffer = NO_BYTES;
-  private start = 0;
-  private end = 0;
-
-  get length(): number {
-    return this.end - this.start;
-  }
-
-  view(): Buffer {
-    return this.storage.subarray(this.start, this.end);
-  }
-
-  adopt(bytes: Buffer): void {
-    this.storage = bytes;
-    this.start = 0;
-    this.end = bytes.length;
-  }
-
-  append(bytes: Uint8Array, expected = Infinity): void {
-    const length = this.length + bytes.length;
-    if (this.end + bytes.length > this.storage.length) {
-      const doubled = this.length * 2;
-      const room = length <= expected ? Math.min(doubled, expected) : doubled;
-      this.move(Math.max(length, room));
-    }
-    this.storage.set(bytes, this.end);
-    this.end += bytes.length;
-  }
-
-  consume(count: number): void {
-    this.start += count;
-    if (this.length === 0) this.adopt(NO_BYTES);
-    else if (this.length * 4 <= this.storage.length) this.move(this.length);
-  }
-
-  private move(capacity: number): void {
-    const held = this.view();
-    const storage = Buffer.allocUnsafeSlow(capacity);
-    storage.set(held, 0);
-    this.storage = storage;
-    this.start = 0;
-    this.end = held.length;
-  }
-}
-
+/**
+ * Reassembles frames across arbitrary chunk boundaries, and a message's parts
+ * into its one JSON frame. Any error is fatal to the connection: the stream
+ * position can no longer be trusted.
+ */
 export class CanopyFrameDecoder {
-  private readonly pending = new JoinedBytes();
+  private chunks: Buffer[] = [];
+  private buffered = 0;
   private bodyLength: number | null = null;
-  private readonly message = new JoinedBytes();
+  private parts: Buffer[] = [];
+  private partBytes = 0;
 
   constructor(
     private readonly maxFrameBytes = CANOPY_DEFAULT_MAX_FRAME_BYTES,
+    /** Parts of one message may total this much; one frame unless raised. */
     private maxMessageBytes = maxFrameBytes,
   ) {}
 
+  /** Raises or lowers the message cap for parts not yet joined. */
   setMaxMessageBytes(bytes: number): void {
     this.maxMessageBytes = bytes;
   }
 
+  /** Appends and decodes every complete frame. */
   push(chunk: Uint8Array): CanopyDecodedFrame[] {
     this.append(chunk);
     const frames: CanopyDecodedFrame[] = [];
@@ -242,37 +233,33 @@ export class CanopyFrameDecoder {
     return frames;
   }
 
+  /** Buffers bytes without decoding, so a paused reader holds raw bytes only. */
   append(chunk: Uint8Array): void {
-    if (this.pending.length === 0)
-      this.pending.adopt(
-        Buffer.from(chunk.buffer, chunk.byteOffset, chunk.length),
-      );
-    else
-      this.pending.append(
-        chunk,
-        this.bodyLength === null ? undefined : HEADER_BYTES + this.bodyLength,
-      );
+    this.chunks.push(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.length));
+    this.buffered += chunk.length;
   }
 
+  /** Decodes the next complete frame, or returns null until more bytes arrive. */
   nextFrame(): CanopyDecodedFrame | null {
     for (let body = this.nextBody(); body; body = this.nextBody()) {
       if (body[0] !== MESSAGE_PART_TAG) {
-        if (this.message.length)
+        if (this.parts.length)
           throw frameError('invalid_argument', 'Message parts interleaved.');
         return decodeBody(body);
       }
       if (body.length <= MESSAGE_PART_OVERHEAD_BYTES)
         throw frameError('invalid_argument', 'Empty message part.');
-      const part = body.subarray(MESSAGE_PART_OVERHEAD_BYTES);
-      if (this.message.length + part.length > this.maxMessageBytes)
+      this.partBytes += body.length - MESSAGE_PART_OVERHEAD_BYTES;
+      if (this.partBytes > this.maxMessageBytes)
         throw frameError(
           'resource_exhausted',
           `Message exceeds the ${this.maxMessageBytes}-byte cap.`,
         );
-      this.message.append(part, this.maxMessageBytes);
+      this.parts.push(Buffer.from(body.subarray(MESSAGE_PART_OVERHEAD_BYTES)));
       if (body[1] === MESSAGE_PART_FINAL) {
-        const message = this.message.view();
-        this.message.consume(message.length);
+        const message = Buffer.concat(this.parts, this.partBytes);
+        this.parts = [];
+        this.partBytes = 0;
         return decodeJson(message);
       }
     }
@@ -281,8 +268,10 @@ export class CanopyFrameDecoder {
 
   private nextBody(): Buffer | null {
     if (this.bodyLength === null) {
-      if (this.pending.length < HEADER_BYTES) return null;
-      const length = this.pending.view().readUInt32BE(0);
+      if (this.buffered < HEADER_BYTES) return null;
+      const length = this.flatten().readUInt32BE(0);
+      // Checked before buffering the body so an oversized peer cannot force
+      // the allocation.
       if (length > this.maxFrameBytes)
         throw frameError(
           'resource_exhausted',
@@ -292,10 +281,18 @@ export class CanopyFrameDecoder {
       this.bodyLength = length;
     }
     const frameEnd = HEADER_BYTES + this.bodyLength;
-    if (this.pending.length < frameEnd) return null;
-    const body = this.pending.view().subarray(HEADER_BYTES, frameEnd);
-    this.pending.consume(frameEnd);
+    if (this.buffered < frameEnd) return null;
+    const all = this.flatten();
+    const rest = all.subarray(frameEnd);
+    this.chunks = rest.length ? [rest] : [];
+    this.buffered = rest.length;
     this.bodyLength = null;
-    return body;
+    return all.subarray(HEADER_BYTES, frameEnd);
+  }
+
+  private flatten(): Buffer {
+    if (this.chunks.length !== 1)
+      this.chunks = [Buffer.concat(this.chunks, this.buffered)];
+    return this.chunks[0];
   }
 }

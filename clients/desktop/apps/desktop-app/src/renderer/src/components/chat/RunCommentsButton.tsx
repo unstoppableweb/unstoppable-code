@@ -9,6 +9,11 @@ import {
 import { MessageIcon as AppCatalogMessageIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { formatBadgeCount } from '@canopy/ui-shared/lib';
 
+/**
+ * Turn-footer affordance opening the shared-run comments panel (CAN-397), with
+ * an unread badge fed by the main-process comment poller. Only rendered for a
+ * chat that has actually been shared as a run.
+ */
 export function RunCommentsButton({
   projectId,
   worktreeId,
@@ -44,6 +49,7 @@ export function RunCommentsButton({
           aria-label={label}
           data-testid={testId}
           data-unread-count={String(unreadCount)}
+          // Footer rows keep the unread accent instead of the muted icon look.
           data-attention={unreadCount > 0 ? '' : undefined}
         >
           <AppCatalogMessageIcon aria-hidden="true" />

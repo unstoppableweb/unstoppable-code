@@ -1,5 +1,5 @@
-import { createWatcherBotFenceLock } from './watcher-bot-fence';
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import {
@@ -8,13 +8,17 @@ import {
   type RuntimeModule,
 } from '@canopy/core-runtime';
 import {
+  createDefaultBotRecord,
+  parseRegistryFile,
+  withBotFileLock,
+} from '@canopy/core-runtime/node/bots/registry-store';
+import {
   createDaemonHookQueue,
-  type DaemonHookQueue,
-  type DaemonHookQueueOptions,
+  type DaemonHookHostActions,
 } from '@canopy/core-runtime/node/initiated-work/daemon-hook-queue';
-import type { CommandWatcherHost } from '@canopy/core-runtime/node/initiated-work/unattended-command-watchers';
 import {
   createWatcherStoreModule,
+  type WatcherBotFenceCheckResult,
   type WatcherControlHost,
   type WatcherSchedulerHost,
   type WatcherStore,
@@ -24,30 +28,40 @@ import {
   type PipelineOwnerChannel,
 } from '@canopy/core-runtime/node/pipeline';
 import { PipelineOwnerScopeFullError } from '@canopy/core-runtime/node/pipeline/execution/host-requests';
+import type {
+  OperationService,
+  OperationServicePort,
+} from '@canopy/core-runtime/node/operations';
 import { readNodeW5File } from '@canopy/core-runtime/node/w5/file-store';
 import { createW5RecordImageReaders } from '@canopy/core-runtime/node/w5/record-image-repositories';
-import {
-  readEveryWorktreeRow,
-  worktreeCheckoutName,
-  worktreeRowFor,
-} from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { worktreeCheckoutName } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { worktreeCheckoutRootOfManifest } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
+import { isBotLive } from '@canopy/protocol/bot-liveness';
 import {
   CANOPY_OUTCOME_UNKNOWN_CODE,
   WORKER_PIPELINE_OWNER_SERVED_REVISIONS,
-  workerPipelineOwnerRequestRevision,
   type WatcherAgentOwnerOutcome,
   type WatcherReport,
   type WorkerPipelineOwnerRequest,
   type WorkerPipelineOwnerResult,
 } from '@canopy/protocol/canopy-core';
+import { APP_ADVISOR_BOT_ID, isBotId } from '@canopy/protocol/chat-targets';
 import type { DaemonBotsCoreBundle } from './bots';
 import { desktopSharedWorkspaceConfigNormalizer } from './canopy-json-source';
 
+/**
+ * `core.initiatedWork.chatClaim.*` and `core.initiatedWork.queue.*` over the
+ * daemon's operation ledger (CAN-9909 H2 Part A): the daemon writes the hook
+ * queue files and registers the three child kinds itself. The checkout is
+ * read from the workspace manifest only to accept legacy saved paths.
+ * `hostActions` lets the daemon's hook runner ask the owner to launch a chat
+ * or workflow action (CAN-9913 H1).
+ */
 export function createDaemonHookQueueModule(options: {
   readonly canonicalDataRoot: string;
-  readonly operations: DaemonHookQueueOptions['operations'];
-}): DaemonHookQueue {
+  readonly operations: OperationServicePort &
+    Pick<OperationService, 'cancelQueuedPipeline'>;
+}): { module: RuntimeModule; hostActions: DaemonHookHostActions } {
   const workspaces = join(options.canonicalDataRoot, 'workspaces');
   const manifests = createW5RecordImageReaders({
     root: () => workspaces,
@@ -57,17 +71,9 @@ export function createDaemonHookQueueModule(options: {
     dataRoot: options.canonicalDataRoot,
     operations: options.operations,
     checkoutDir: async (workspaceId, worktreeId) => {
-      const manifest = await manifests.read(workspaceId);
-      if (manifest.authority === 'unreadable')
-        throw manifest.error ?? new Error('The workspace could not be read.');
-      if (
-        !worktreeRowFor(workspaceId, worktreeId) &&
-        !readEveryWorktreeRow(workspaceId)
-      )
-        throw new Error('The worktree list could not be read.');
       const { config } =
         desktopSharedWorkspaceConfigNormalizer.normalizeWorkspaceConfig(
-          manifest,
+          await manifests.read(workspaceId),
         );
       return join(
         workspaces,
@@ -89,6 +95,7 @@ type WatcherOwner = Pick<
   'broker' | 'ownerSubscribed' | 'onOwnerChange' | 'onOwnerEpochEnd'
 >;
 
+/** CAN-9910 advwatch S3: owner channel adapter for `owner.watcher.scheduler.tick`. */
 export function createWatcherSchedulerHost(
   owner: WatcherOwner,
   deadlineMs = 120_000,
@@ -197,21 +204,18 @@ function unwrapWatcherAgentOutcome(
   });
 }
 
+/**
+ * CAN-9910: owner channel adapter for `core.initiatedWork.watcher.{list,create,delete}`,
+ * `firingHold.{set,release}`, and `delivery.acknowledge` in scope `core:watchers`.
+ */
 export function createWatcherControlHost(
   owner: WatcherOwner,
   deadlineMs = 60_000,
 ): WatcherControlHost {
   const { broker, ownerSubscribed: isSub } = owner;
-  const serves = (request: {
-    readonly action: WatcherControlOwnerAction;
-    readonly botTurn?: unknown;
-  }): boolean =>
+  const serves = (action: WatcherControlOwnerAction): boolean =>
     isSub() &&
-    broker.servesOwner(
-      request.action,
-      workerPipelineOwnerRequestRevision(request) ??
-        WORKER_PIPELINE_OWNER_SERVED_REVISIONS[request.action],
-    );
+    broker.servesOwner(action, WORKER_PIPELINE_OWNER_SERVED_REVISIONS[action]);
 
   async function raiseWatcherOwner(
     request: Extract<
@@ -227,7 +231,7 @@ export function createWatcherControlHost(
     if (signal.aborted) {
       throw watcherOperationCancelled(signal.reason);
     }
-    if (!serves(request)) {
+    if (!serves(request.action)) {
       throw watcherOwnerUnavailable();
     }
     const envelope: Parameters<typeof broker.raiseOwner>[0] = {
@@ -248,7 +252,7 @@ export function createWatcherControlHost(
         new Error('The desktop watcher owner epoch ended.'),
       );
     });
-    if (!serves(request)) {
+    if (!serves(request.action)) {
       offEpoch();
       throw watcherOwnerUnavailable();
     }
@@ -295,7 +299,7 @@ export function createWatcherControlHost(
       if (
         ownerEpochAbort.signal.aborted ||
         error instanceof PipelineHostUnavailableError ||
-        !serves(request)
+        !serves(request.action)
       ) {
         throw watcherOwnerUnavailable(error);
       }
@@ -343,7 +347,6 @@ export function createWatcherControlHost(
           action: 'owner.watcher.agent.list',
           recipient: params.recipient,
           searchJson: JSON.stringify(params.search),
-          ...(params.botTurn && { botTurn: params.botTurn }),
         },
         signal,
       );
@@ -377,7 +380,6 @@ export function createWatcherControlHost(
             ? { createdBy: params.createdBy }
             : {}),
           chatTurn: params.chatTurn === true,
-          ...(params.botTurn && { botTurn: params.botTurn }),
         },
         signal,
         { mutating: true, markDispatched },
@@ -466,13 +468,19 @@ export function createWatcherControlHost(
   };
 }
 
+/**
+ * Sole writer of `<dataRoot>/app-advisor-watchers.json` and
+ * `<dataRoot>/app-advisor-watchers-canonical.json` (CAN-9910 advwatch S2).
+ * Verifies cross-process Q2 Bot fences against the daemon's own Bots registry
+ * and Labs gate immediately before each atomic rename.
+ */
 export function createDaemonWatcherStoreModule(options: {
   readonly canonicalDataRoot: string;
   readonly os: PlatformOperatingSystem;
   readonly botsBundle: DaemonBotsCoreBundle;
   readonly owner?: WatcherOwner;
-  readonly commandChecks?: CommandWatcherHost;
 }): { readonly module: RuntimeModule; readonly store: WatcherStore } {
+  const botsFilePath = join(options.canonicalDataRoot, 'bots.json');
   const host = options.owner && createWatcherSchedulerHost(options.owner);
   const controlHost = options.owner && createWatcherControlHost(options.owner);
   return createWatcherStoreModule({
@@ -480,26 +488,126 @@ export function createDaemonWatcherStoreModule(options: {
     platform: options.os,
     ...(host && { scheduler: { host } }),
     ...(controlHost && { controlHost }),
-    ...(host &&
-      options.commandChecks && {
-        commandWatchers: {
-          host: options.commandChecks,
-          presence: host,
-          options: {
-            warn: (message: string): void => {
-              process.stderr.write(
-                `${JSON.stringify({ level: 'warn', message })}\n`,
-              );
-            },
-          },
-        },
-      }),
     flushDirectory: async (directoryPath) => {
       await flushDirectory(directoryPath, { os: options.os });
     },
-    withBotFenceLock: createWatcherBotFenceLock(
-      options.canonicalDataRoot,
-      options.botsBundle.gate,
-    ),
+    withBotFenceLock: (fences, runUnderFence) =>
+      withBotFileLock(botsFilePath, async () => {
+        const evaluate = async (): Promise<WatcherBotFenceCheckResult> => {
+          const needsGateOrRegistry = fences.some(
+            (fence) =>
+              fence.botId !== APP_ADVISOR_BOT_ID || fence.primary !== undefined,
+          );
+          if (!needsGateOrRegistry) return { status: 'ok' };
+          let gateState: 'enabled' | 'disabled' | 'unavailable';
+          try {
+            gateState = options.botsBundle.gate.refreshState
+              ? await options.botsBundle.gate.refreshState()
+              : (await options.botsBundle.gate.refresh())
+                ? 'enabled'
+                : 'disabled';
+          } catch {
+            return {
+              status: 'unavailable',
+              message: 'Bot experiment state could not be read.',
+            };
+          }
+          if (gateState === 'unavailable') {
+            return {
+              status: 'unavailable',
+              message: 'Bot experiment state is unavailable.',
+            };
+          }
+          if (gateState !== 'enabled') {
+            return { status: 'mismatch', failed: fences };
+          }
+          let raw: string | null;
+          try {
+            raw = await readFile(botsFilePath, 'utf8');
+          } catch (error: unknown) {
+            if (
+              typeof error === 'object' &&
+              error !== null &&
+              'code' in error &&
+              error.code === 'ENOENT'
+            ) {
+              raw = null;
+            } else {
+              return {
+                status: 'unavailable',
+                message: 'Bot registry could not be read.',
+              };
+            }
+          }
+          const records = new Map<
+            string,
+            ReturnType<typeof createDefaultBotRecord>
+          >();
+          if (raw === null) {
+            const defaultBot = createDefaultBotRecord();
+            records.set(defaultBot.botId, defaultBot);
+          } else {
+            let parsedJson: unknown;
+            try {
+              parsedJson = JSON.parse(raw);
+            } catch {
+              return {
+                status: 'unavailable',
+                message: 'Bot registry is unreadable.',
+              };
+            }
+            const parsed = parseRegistryFile(parsedJson);
+            if (parsed.kind !== 'valid') {
+              return {
+                status: 'unavailable',
+                message: 'Bot registry is unreadable.',
+              };
+            }
+            for (const record of parsed.records) {
+              records.set(record.botId, record);
+            }
+            if (!records.has(APP_ADVISOR_BOT_ID)) {
+              const defaultBot = createDefaultBotRecord();
+              records.set(defaultBot.botId, defaultBot);
+            }
+          }
+          const failed = [];
+          for (const fence of fences) {
+            if (!isBotId(fence.botId)) {
+              failed.push(fence);
+              continue;
+            }
+            if (
+              fence.botId === APP_ADVISOR_BOT_ID &&
+              fence.primary === undefined
+            ) {
+              continue;
+            }
+            const record = records.get(fence.botId);
+            if (!record) {
+              failed.push(fence);
+              continue;
+            }
+            if (
+              fence.botId !== APP_ADVISOR_BOT_ID &&
+              (record.kind !== 'custom' || !isBotLive(record))
+            ) {
+              failed.push(fence);
+              continue;
+            }
+            if (
+              fence.primary !== undefined &&
+              (record.primaryChatId !== fence.primary.chatId ||
+                record.primaryRevision !== fence.primary.revision)
+            ) {
+              failed.push(fence);
+            }
+          }
+          return failed.length > 0
+            ? { status: 'mismatch', failed }
+            : { status: 'ok' };
+        };
+        return runUnderFence(await evaluate());
+      }),
   });
 }

@@ -14,14 +14,30 @@ import {
 } from '@canopy/agent-transcript/transcript-storage';
 import type { TranscriptFieldPreparation } from './chat-state-contracts';
 
+/**
+ * Format 4 ingest preparation for final Codex tool bodies.
+ *
+ * Main ingest streams the canonical body of a final `function_call_output`,
+ * `mcp_tool_call` or `dynamic_tool_call` item through the scope transaction's
+ * `transcriptFields` port, then hands the shared reducer a bounded preview
+ * and its reference. Main never builds or joins the whole structured body,
+ * and it yields to the event loop while serializing. Without the port
+ * (format 2 and 3 scopes, older repositories) nothing is prepared and
+ * ingest is unchanged.
+ */
+
+/** Must equal the marker of the artifact preview builder. */
 const PREVIEW_MARKER = '\n[Full output stored separately]\n';
+/** Code units kept from the start: enough for the head byte budget. */
 const HEAD_KEEP_CHARS = TOOL_OUTPUT_PREVIEW_HEAD_BYTES + 2;
+/** Code units kept from the end: more than any tail budget, plus a pair. */
 const TAIL_KEEP_CHARS = TOOL_OUTPUT_INLINE_BYTES + 2;
 const YIELD_AFTER_CHARS = 256 * 1024;
 const YIELD_AFTER_MS = 8;
 
 export interface CodexFieldPreparationOptions {
   signal?: AbortSignal;
+  /** Test seam; defaults to one `setImmediate` turn. */
   yieldToEventLoop?: () => Promise<void>;
 }
 
@@ -37,6 +53,7 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }
 
+/** The same head as the artifact preview builder. */
 function utf8Prefix(value: string, bytes: number): string {
   let end = 0;
   let used = 0;
@@ -51,6 +68,11 @@ function utf8Prefix(value: string, bytes: number): string {
   return value.slice(0, end);
 }
 
+/**
+ * The artifact preview of a body from its first and last code units. Equal
+ * to the whole-string builder: its head never reads past `HEAD_KEEP_CHARS`
+ * and its tail never reaches the start of a `TAIL_KEEP_CHARS` suffix.
+ */
 export function transcriptFieldPreviewFromEnds(
   start: string,
   end: string,
@@ -72,6 +94,7 @@ export function transcriptFieldPreviewFromEnds(
   return head + PREVIEW_MARKER + end.slice(tailStart);
 }
 
+/** UTF-8 length, head and tail of a body seen chunk by chunk. */
 class BodyObserver {
   public bytes = 0;
   public codeUnits = 0;
@@ -81,6 +104,8 @@ class BodyObserver {
 
   public add(chunk: string): void {
     if (chunk.length === 0) return;
+    // Buffer counts an unpaired surrogate as three bytes. A pair split across
+    // chunks counts as two of those, but encodes as four bytes.
     let bytes = Buffer.byteLength(chunk, 'utf8');
     const splitPair = this.endsWithHigh && isLowSurrogate(chunk.charCodeAt(0));
     if (splitPair) bytes -= 2;
@@ -99,6 +124,7 @@ class BodyObserver {
         : this.tail.slice(-(TAIL_KEEP_CHARS - chunk.length)) + chunk;
   }
 
+  /** Whether the body ended on an unpaired high surrogate. */
   public get pendingHigh(): boolean {
     return this.endsWithHigh;
   }
@@ -108,6 +134,11 @@ class BodyObserver {
   }
 }
 
+/**
+ * Whether `chunk` holds an unpaired surrogate. `previousUnpairedHigh` means
+ * the prior chunk ended on a high surrogate that this chunk does not pair;
+ * `startsPaired` means its first code unit completes the prior chunk's pair.
+ */
 function hasUnpairedSurrogate(
   chunk: string,
   previousUnpairedHigh: boolean,
@@ -193,6 +224,8 @@ async function prepareBody(
     return next.value;
   };
   const observer = new BodyObserver();
+  // Small bodies stay inline. Hold chunks only until the body crosses the
+  // inline budget; that prefix is bounded by the budget plus one chunk.
   const prefix: string[] = [];
   for (;;) {
     signal?.throwIfAborted();
@@ -241,6 +274,13 @@ async function prepareBody(
   );
 }
 
+/**
+ * Prepare the final output body of one Codex event for the reducer. Returns
+ * undefined when there is no port or the event has no final output body.
+ * Bodies over the inline budget are published through the port; smaller
+ * bodies are returned whole. Publication runs under the caller's scope
+ * transaction, so its rollback covers a later failure.
+ */
 export async function prepareCodexItemFields(
   port: TranscriptFieldPreparation | undefined,
   chatId: string,
@@ -263,6 +303,9 @@ export async function prepareCodexItemFields(
     );
   } catch (error) {
     if (!state.failed || options.signal?.aborted) throw error;
+    // An unreadable provider value (a throwing getter) makes the chunked
+    // normalizer throw where the synchronous one applies its bounded
+    // fallback. Publish that synchronous text instead, so both stay equal.
     const whole = body.whole();
     output = await prepareBody(
       port,

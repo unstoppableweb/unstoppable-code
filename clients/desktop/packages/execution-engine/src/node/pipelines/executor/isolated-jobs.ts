@@ -1,3 +1,32 @@
+// ---------------------------------------------------------------------------
+// Read-only jobs in sandboxes of their own (CAN-6892, plan CP-65).
+//
+// A job that declares `isolation: read_only` only reads its workspace. When
+// its runtime has an isolated job port (a cloud runner's pipeline host), the
+// executor hands each of its variants to the port instead of running the
+// steps here: the port runs the variant in a sandbox of its own, cut from the
+// commit this workspace is at, and returns the job's result with the files
+// its outputs name. The executor's scheduling around the call is unchanged:
+// a variant holds its `max_parallel` slot while the port runs it, a
+// `fail_fast` cancel aborts the call, and its outputs merge as a local
+// variant's do. Without a port (desktop, the CLI, the daemon's own launches)
+// the job runs here as any job does.
+//
+// The two sides:
+//
+// - `runIsolatedJob` (the parent): pins the commit, packs the files under the
+//   run's folders that the variant's needs, inputs and environment name,
+//   calls the port, writes the files the variant returns where this run keeps
+//   its own, and records the result with every path moved to this run's
+//   folders. A workspace with changes that are not committed can't be cut
+//   from a commit, so its variants run here, as does a variant the port
+//   can't place.
+// - `runIsolatedJobVariant` (the child, in the variant's sandbox): checks the
+//   checkout is at the commit, writes the request's files, runs the job, and
+//   refuses any step that changes the checkout: the step fails, the job ends
+//   failed, and nothing the step wrote leaves the sandbox.
+// ---------------------------------------------------------------------------
+
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants, promises as fsp } from 'node:fs';
@@ -24,9 +53,18 @@ import {
 import { runJob, type RunJobOptions } from './job-runner';
 import { createPendingStep } from './retry-utils';
 
+/** The most files a variant's request or result may carry. */
 export const ISOLATED_JOB_MAX_FILES = 1_000;
+/** The most bytes those files may hold, in all. */
 export const ISOLATED_JOB_MAX_FILE_BYTES = 64 * 1024 * 1024;
 
+/**
+ * The folders a side of the call keeps its files in: `workspace` is the
+ * checkout's root, the others the runtime's executions and temporary roots
+ * and the run's output folder. They never cross the port: a path under one
+ * crosses as the same path under the wire's root of that name
+ * (`isolated-root:workspace/src/a.ts`), and each side reads it under its own.
+ */
 interface PipelineIsolatedJobRoots {
   readonly workspace: string;
   readonly executionsDir: string;
@@ -34,6 +72,7 @@ interface PipelineIsolatedJobRoots {
   readonly outputDir: string;
 }
 
+/** The roots paths cross the port under. */
 const WIRE_ROOTS: PipelineIsolatedJobRoots = {
   workspace: 'isolated-root:workspace',
   executionsDir: 'isolated-root:executions',
@@ -41,28 +80,42 @@ const WIRE_ROOTS: PipelineIsolatedJobRoots = {
   outputDir: 'isolated-root:output',
 };
 
+/** A file one side sends the other, at its path under the wire's roots. */
 export interface PipelineIsolatedJobFile {
   readonly path: string;
   readonly contentBase64: string;
+  /** Set for a file someone may run, which is written executable. */
   readonly executable?: true;
 }
 
+/** One variant of a read-only job, as the port runs it. */
 export interface PipelineIsolatedJobRequest {
   readonly version: 1;
+  /** The run's execution id; the variant runs under it. */
   readonly executionId: string;
+  /** The variant's physical job id. */
   readonly jobId: string;
   readonly logicalJobId: string;
+  /** The commit the parent's workspace is at, with nothing uncommitted. */
   readonly commit: string;
   readonly job: NormalizedJob;
   readonly matrix?: MatrixContext;
+  /** The working folder, under the wire's workspace root. */
   readonly cwd: string;
   readonly needs: Record<string, ExpressionNeedsState>;
   readonly inputs: Record<string, PipelineInputValue>;
+  /** The job's environment, without secrets: the variant's runtime has its own. */
   readonly env: Record<string, string>;
   readonly canopy?: ExpressionCanopyContext;
+  /** The files under the run's folders that the request's values name. */
   readonly files: readonly PipelineIsolatedJobFile[];
 }
 
+/**
+ * What the port did. `unavailable` runs the variant in the parent's sandbox
+ * instead, as a run with no port would; `completed` carries the variant's
+ * result and the files it names, their paths under the wire's roots.
+ */
 export type PipelineIsolatedJobOutcome =
   | {
       readonly kind: 'completed';
@@ -71,6 +124,11 @@ export type PipelineIsolatedJobOutcome =
     }
   | { readonly kind: 'unavailable'; readonly reason: string };
 
+/**
+ * Runs read-only job variants in sandboxes of their own (CAN-6892). An abort
+ * of `signal` (a cancel, `fail_fast`, a checkpoint) must stop the variant and
+ * settle the call; the executor then records the variant cancelled.
+ */
 export interface PipelineIsolatedJobPort {
   run(
     request: PipelineIsolatedJobRequest,
@@ -78,6 +136,11 @@ export interface PipelineIsolatedJobPort {
   ): Promise<PipelineIsolatedJobOutcome>;
 }
 
+/**
+ * Where a variant placed as a child run of its own gets its request and
+ * hands its outcome (CAN-6892 part 2): the child run's owner, which holds
+ * both for the parent.
+ */
 export interface PipelineIsolatedJobVariantSource {
   request(
     jobId: string,
@@ -90,6 +153,10 @@ export interface PipelineIsolatedJobVariantSource {
   ): Promise<void>;
 }
 
+// ---------------------------------------------------------------------------
+// Moving paths between sides
+// ---------------------------------------------------------------------------
+
 type RootPair = readonly [from: string, to: string];
 
 const ROOT_KEYS = [
@@ -99,6 +166,7 @@ const ROOT_KEYS = [
   'outputDir',
 ] as const;
 
+/** A side's folders, resolved. */
 function resolvedRoots(
   roots: PipelineIsolatedJobRoots,
 ): PipelineIsolatedJobRoots {
@@ -110,6 +178,7 @@ function resolvedRoots(
   };
 }
 
+/** Root pairs, longest source first, so a nested root wins over its parent. */
 function rootPairs(
   from: PipelineIsolatedJobRoots,
   to: PipelineIsolatedJobRoots,
@@ -119,6 +188,13 @@ function rootPairs(
   );
 }
 
+/** `value` with each root it names moved to the other side's. */
+/**
+ * `value` with each root it names moved to the other side's: a root followed
+ * by a separator, the end, or a character no path name ends a word with
+ * (space, quote, bracket, comma), so `/run/out` in `{"dir":"/run/out"}`
+ * moves and `/run/outputs` doesn't.
+ */
 function movePaths(value: string, pairs: readonly RootPair[]): string {
   let moved = value;
   for (const [from, to] of pairs) {
@@ -228,6 +304,11 @@ function moveReportOutputs(
   };
 }
 
+/**
+ * A variant's step as the parent records it: its state, outputs and log,
+ * with paths moved. What only the variant's own host can act on (recovery
+ * checkpoints, chat sends, child executions, Ledger sessions) stays there.
+ */
 function moveStep(step: StepResult, pairs: readonly RootPair[]): StepResult {
   const reportOutputs = moveReportOutputs(step.report_outputs, pairs);
   return {
@@ -244,6 +325,7 @@ function moveStep(step: StepResult, pairs: readonly RootPair[]): StepResult {
     ...(step.error === undefined
       ? {}
       : { error: movePaths(step.error, pairs) }),
+    // Closed values only: a value outside the closed sets is dropped.
     ...(isExecutionFailureOrigin(step.failure_origin)
       ? { failure_origin: step.failure_origin }
       : {}),
@@ -268,9 +350,6 @@ function moveStep(step: StepResult, pairs: readonly RootPair[]): StepResult {
     ...(step.agent_harness === undefined
       ? {}
       : { agent_harness: step.agent_harness }),
-    ...(step.agent_account_type === undefined
-      ? {}
-      : { agent_account_type: step.agent_account_type }),
     ...(step.agent_model === undefined
       ? {}
       : { agent_model: step.agent_model }),
@@ -290,6 +369,7 @@ function moveSteps(
   );
 }
 
+/** A job result with its paths moved, keeping what `moveStep` keeps. */
 function moveJob(job: JobResult, pairs: readonly RootPair[]): JobResult {
   const reportOutputs = moveReportOutputs(job.report_outputs, pairs);
   return {
@@ -328,6 +408,7 @@ function moveJob(job: JobResult, pairs: readonly RootPair[]): JobResult {
   };
 }
 
+/** The event's files, plan and task, with their paths moved. */
 function moveEvent(
   event: CanopyEventData,
   pairs: readonly RootPair[],
@@ -352,6 +433,7 @@ function moveEvent(
   };
 }
 
+/** The files the event names. */
 function eventPaths(event: CanopyEventData): string[] {
   return [
     event.plan_ready?.plan_path,
@@ -360,6 +442,11 @@ function eventPaths(event: CanopyEventData): string[] {
   ].filter((value): value is string => value !== undefined && value !== '');
 }
 
+/**
+ * The run's canopy context with its event's paths moved and without its
+ * pipeline data folder, which is the parent's own state: a variant's
+ * sandbox has its own, or none.
+ */
 function portableCanopy(
   canopy: ExpressionCanopyContext | undefined,
   pairs: readonly RootPair[],
@@ -375,9 +462,15 @@ function portableCanopy(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+/** Every string a value holds. */
 function* stringsOf(value: unknown): Generator<string> {
   if (typeof value === 'string') {
     yield value;
+    // A structured output is JSON text: the strings in it count too.
     const trimmed = value.trim();
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       let parsed: unknown;
@@ -399,6 +492,7 @@ function* stringsOf(value: unknown): Generator<string> {
   }
 }
 
+/** The real path of the deepest folder of `folder` that exists. */
 async function existingAncestor(folder: string): Promise<string> {
   let current = path.resolve(folder);
   for (;;) {
@@ -410,12 +504,14 @@ async function existingAncestor(folder: string): Promise<string> {
   }
 }
 
+/** The run folders' real paths, or their paths when they don't exist yet. */
 function realFolders(bases: readonly string[]): Promise<string[]> {
   return Promise.all(
     bases.map((base) => fsp.realpath(base).catch(() => path.resolve(base))),
   );
 }
 
+/** The run folders a side may send files from and write them to. */
 function fileRoots(roots: PipelineIsolatedJobRoots): readonly string[] {
   return [roots.executionsDir, roots.tempRootDir, roots.outputDir];
 }
@@ -424,6 +520,10 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * The paths `text` names under `bases`: the whole text when it is one, and
+ * each one it holds, up to a space, quote or separator.
+ */
 function* pathsIn(text: string, bases: readonly string[]): Generator<string> {
   const trimmed = text.trim();
   if (path.isAbsolute(trimmed)) yield trimmed;
@@ -436,12 +536,14 @@ function* pathsIn(text: string, bases: readonly string[]): Generator<string> {
   }
 }
 
+/** Text a file holds, or null for one that isn't UTF-8 text. */
 function textOf(content: Buffer): string | null {
   if (content.includes(0)) return null;
   const text = content.toString('utf8');
   return Buffer.from(text, 'utf8').equals(content) ? text : null;
 }
 
+/** `content` with the paths a text file names moved; other files as they are. */
 function moveContent(content: Buffer, pairs: readonly RootPair[]): Buffer {
   const text = textOf(content);
   return text === null ? content : Buffer.from(movePaths(text, pairs), 'utf8');
@@ -451,6 +553,7 @@ class FileBudget {
   private count = 0;
   private bytes = 0;
 
+  /** Takes every file, by its encoded content's size. */
   takeAll(files: readonly PipelineIsolatedJobFile[]): void {
     for (const file of files)
       this.take(Buffer.byteLength(file.contentBase64, 'base64'));
@@ -472,6 +575,7 @@ class FileBudget {
   }
 }
 
+/** Whether a file found to send is left out, before it counts to the budget. */
 type SkipFile = (filePath: string) => Promise<boolean>;
 
 async function addFile(
@@ -482,6 +586,7 @@ async function addFile(
   skip: SkipFile | undefined,
 ): Promise<void> {
   if (files.has(filePath)) return;
+  // A link is never followed: it could name a file outside the run's folders.
   const stat = await fsp.lstat(filePath).catch(() => null);
   if (!stat) return;
   if (stat.isDirectory()) {
@@ -491,6 +596,8 @@ async function addFile(
     return;
   }
   if (!stat.isFile()) return;
+  // The path as written is in a run folder; a link on the way could still
+  // lead out of it. Only a file really inside one is sent.
   const real = await fsp.realpath(filePath).catch(() => null);
   if (real === null || !realBases.some((base) => isPathInside(base, real)))
     return;
@@ -503,10 +610,21 @@ async function addFile(
   });
 }
 
+/**
+ * The files and folders under `roots`' run folders that `value`'s strings
+ * name, whole or within them, JSON text included. A folder sends every file
+ * in it. Each file crosses at its wire path, a text file with the paths it
+ * names moved to the wire's roots too.
+ */
 async function collectFiles(
   value: unknown,
   roots: PipelineIsolatedJobRoots,
   toWire: readonly RootPair[],
+  /**
+   * The run folders a value may name whole to send what is in them. The
+   * environment names the run's output folder for every step, so it walks
+   * none; a value a job set (an output, an input) walks any.
+   */
   walkFolders: readonly string[],
   skip?: SkipFile,
 ): Promise<PipelineIsolatedJobFile[]> {
@@ -538,6 +656,7 @@ async function collectFiles(
   }));
 }
 
+/** Writes the other side's files at their paths here; each must land in a run folder. */
 async function writeFiles(
   files: readonly PipelineIsolatedJobFile[],
   pairs: readonly RootPair[],
@@ -561,6 +680,8 @@ async function writeFiles(
       pairs,
     );
     budget.take(content.byteLength);
+    // The deepest folder already there must really be in a run folder, or
+    // on the way to one not made yet, before any folder is made under it.
     const realBases = await realFolders(bases);
     const ancestor = await existingAncestor(path.dirname(target));
     if (
@@ -573,6 +694,9 @@ async function writeFiles(
       );
     }
     await fsp.mkdir(path.dirname(target), { recursive: true });
+    // The check above is on the path as written: a link on the way (one an
+    // earlier step left in a run folder) could still lead out. The folder
+    // must really be in a run folder, and the file is never a link.
     const folder = await fsp.realpath(path.dirname(target));
     if (!realBases.some((base) => isPathInside(base, folder))) {
       throw new Error(
@@ -580,6 +704,8 @@ async function writeFiles(
       );
     }
     const destination = path.join(folder, path.basename(target));
+    // A file that is already here as sent stays as it is: other variants
+    // may be reading it.
     const mode = file.executable ? 0o700 : 0o600;
     const existing = await fsp.lstat(destination).catch(() => null);
     if (
@@ -589,6 +715,8 @@ async function writeFiles(
       const current = await fsp.readFile(destination).catch(() => null);
       if (current?.equals(content)) continue;
     }
+    // Written beside it and renamed over it, so no reader sees part of it;
+    // the rename replaces a link rather than following it.
     const temporary = path.join(
       folder,
       `.${path.basename(target)}.${randomUUID()}.isolated`,
@@ -603,6 +731,7 @@ async function writeFiles(
     );
     try {
       await handle.writeFile(content);
+      // The process's umask may have narrowed the mode it was created with.
       await handle.chmod(mode);
     } finally {
       await handle.close();
@@ -610,6 +739,10 @@ async function writeFiles(
     await fsp.rename(temporary, destination);
   }
 }
+
+// ---------------------------------------------------------------------------
+// The workspace
+// ---------------------------------------------------------------------------
 
 function git(cwd: string, args: readonly string[]): Promise<string | null> {
   return new Promise((resolve) => {
@@ -629,9 +762,14 @@ function git(cwd: string, args: readonly string[]): Promise<string | null> {
 interface WorkspaceState {
   readonly root: string;
   readonly commit: string;
+  /** Each uncommitted change as porcelain `XY path`, sorted. */
   readonly changes: readonly string[];
 }
 
+/**
+ * The checkout's root, its commit, and what in it is uncommitted, leaving
+ * out the run's own folders should they lie inside it.
+ */
 async function workspaceState(
   cwd: string,
   runFolders: readonly string[],
@@ -666,6 +804,10 @@ function sameChanges(left: WorkspaceState, right: WorkspaceState): boolean {
   );
 }
 
+// ---------------------------------------------------------------------------
+// The parent side
+// ---------------------------------------------------------------------------
+
 function failedJob(
   options: RunJobOptions,
   message: string,
@@ -685,6 +827,7 @@ function failedJob(
       completed_at: now,
     };
   }
+  // As here: a failure leaves the steps after it pending, a cancel cancels them.
   for (const step of rest) {
     steps[step.id] =
       conclusion === 'failure'
@@ -709,6 +852,10 @@ function failedJob(
   return options.jobResult;
 }
 
+/**
+ * A failed job's conclusion as `runJob` finalizes it: a job that tolerates
+ * failure (`continue_on_error`) concludes success, so its dependents run.
+ */
 function toleratedConclusion(
   options: RunJobOptions,
   outcome: 'failure' | 'cancelled',
@@ -718,6 +865,10 @@ function toleratedConclusion(
     : outcome;
 }
 
+/**
+ * The job's definition alone: an executor's job also carries the variant's
+ * materialized matrix (host paths included), which the request sends moved.
+ */
 function jobDefinition(job: NormalizedJob): NormalizedJob {
   return {
     name: job.name,
@@ -746,6 +897,11 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Runs one variant of a read-only job through `port`, or here when its
+ * workspace can't be cut from a commit or the port can't place it. Records
+ * the variant's result in `options.jobResult` as `runJob` would.
+ */
 export async function runIsolatedJob(
   options: RunJobOptions,
   port: PipelineIsolatedJobPort,
@@ -766,6 +922,8 @@ export async function runIsolatedJob(
   });
   const toWire = rootPairs(roots, WIRE_ROOTS);
   const fromWire = rootPairs(WIRE_ROOTS, roots);
+  // An event file outside the checkout and the run's folders can't reach
+  // another sandbox: such a variant runs here.
   const reachable = [roots.workspace, ...fileRoots(roots)];
   const eventFiles = options.canopy ? eventPaths(options.canopy.event) : [];
   if (
@@ -775,6 +933,9 @@ export async function runIsolatedJob(
     )
   )
     return runJob(options);
+  // The files the variant needs: what its needs, inputs, matrix and event
+  // name, and what its environment names under the run's folders. More than
+  // a variant can carry runs it here.
   let files: PipelineIsolatedJobFile[];
   try {
     const named = await collectFiles(
@@ -796,6 +957,8 @@ export async function runIsolatedJob(
   } catch {
     return runJob(options);
   }
+  // The variant starts afresh in its sandbox: its steps show pending until
+  // it answers. An unavailable port puts the job back as it was.
   const pristine = structuredClone(options.jobResult);
   options.jobResult.started_at ??= new Date().toISOString();
   options.jobResult.status = 'running';
@@ -820,6 +983,7 @@ export async function runIsolatedJob(
         ...(options.matrix
           ? { matrix: moveMatrix(options.matrix, toWire) }
           : {}),
+        // git names the checkout by its real path; so does the folder here.
         cwd: movePaths(
           await fsp
             .realpath(options.cwd)
@@ -866,6 +1030,7 @@ export async function runIsolatedJob(
     await options.saveState();
     return result;
   }
+  // A cancel while the files were written still cancels the variant.
   if (options.signal.aborted) {
     const result = failedJob(options, '', 'cancelled');
     await options.saveState();
@@ -875,6 +1040,8 @@ export async function runIsolatedJob(
   const variant = moveJob(outcome.job, fromWire);
   Object.assign(options.jobResult, {
     ...variant,
+    // The job's steps in order; one the variant never reached stays
+    // pending, as it would here.
     steps: Object.fromEntries(
       options.job.steps.map((step) => [
         step.id,
@@ -885,6 +1052,9 @@ export async function runIsolatedJob(
     completed_at: variant.completed_at ?? new Date().toISOString(),
   });
   if (variant.status === 'paused') {
+    // A variant pauses only in its own sandbox, which the parent can't resume.
+    // The step that paused it (paused itself, or one that asked to pause and
+    // succeeded) carries the reason.
     const pausedId = Object.entries(outcome.job.steps).find(
       ([, step]) => step.status === 'paused' || step.pause_requested === true,
     )?.[0];
@@ -930,6 +1100,11 @@ export async function runIsolatedJob(
   return options.jobResult;
 }
 
+// ---------------------------------------------------------------------------
+// The child side
+// ---------------------------------------------------------------------------
+
+/** The message a step that changed a read-only job's checkout fails with. */
 export const READ_ONLY_WORKSPACE_WRITE_MESSAGE =
   "This step changed the workspace, which a read-only job may not do; its changes stay in the job's own sandbox";
 
@@ -955,13 +1130,26 @@ export interface IsolatedJobVariantContext extends Pick<
   | 'pipelinePackageOverlay'
   | 'pipelinePackageBindings'
 > {
+  /** The variant's own checkout. */
   readonly workspace: string;
+  /** The variant's own output folder. */
   readonly outputDir: string;
+  /** The variant's own pipeline data folder, when its sandbox has one. */
   readonly pipelineDataDir?: string;
+  /**
+   * The execution the variant's steps run as: a child run of its own
+   * (part 2), whose owner answers its model routes and Ledger under that
+   * id, with its output folder that execution's. The request's, the
+   * parent's, by default.
+   */
   readonly executionId?: string;
-  readonly launchSecrets: RunJobOptions['launchSecrets'];
 }
 
+/**
+ * Runs one read-only job variant in the sandbox the port placed it in (the
+ * child side). The checkout must be at the request's commit; a step that
+ * changes it fails and ends the job failed.
+ */
 export async function runIsolatedJobVariant(
   request: PipelineIsolatedJobRequest,
   context: IsolatedJobVariantContext,
@@ -969,6 +1157,7 @@ export async function runIsolatedJobVariant(
   return (await runVariant(request, context)).outcome;
 }
 
+/** The variant's outcome, and its result with this sandbox's own paths. */
 async function runVariant(
   request: PipelineIsolatedJobRequest,
   context: IsolatedJobVariantContext,
@@ -996,6 +1185,9 @@ async function runVariant(
     tempRootDir: context.runtime.tempRootDir,
     outputDir: context.outputDir,
   });
+  // Run as an execution of its own, its steps' temporary folder is that
+  // execution's: it crosses as the parent's, so the parent reads its files
+  // where its own variant would have written them.
   const runAs = context.executionId ?? request.executionId;
   const ownTemp: readonly RootPair[] =
     runAs === request.executionId
@@ -1015,6 +1207,8 @@ async function runVariant(
     ...rootPairs(roots, WIRE_ROOTS),
   ];
   await writeFiles(request.files, inbound, roots);
+  // What the request delivered, as delivered: an input the variant left as
+  // it was is not sent back.
   const delivered = new Map(
     await Promise.all(
       request.files.map(async (file): Promise<[string, string | null]> => {
@@ -1056,7 +1250,6 @@ async function runVariant(
     cwd: movePaths(request.cwd, inbound),
     env: moveRecord(request.env, inbound),
     secretEnv: context.secretEnv,
-    launchSecrets: context.launchSecrets,
     runtime: context.runtime,
     repoPath: roots.workspace,
     ...(context.scope ? { scope: context.scope } : {}),
@@ -1112,11 +1305,13 @@ async function runVariant(
     },
   });
   if (refused) {
+    // A refused write fails the job whatever its continue_on_error says.
     jobResult.status = 'failure';
     jobResult.conclusion = 'failure';
     jobResult.outcome = 'failure';
   }
   const result = moveJob(jobResult, toWire);
+  // An input left as it was delivered never counts to the return budget.
   const returned = await collectFiles(
     moveJob(jobResult, []),
     roots,
@@ -1133,6 +1328,13 @@ async function runVariant(
   };
 }
 
+/**
+ * Runs this child run's one job as the variant its owner holds (CAN-6892
+ * part 2): reads the request, runs it in this sandbox as
+ * `runIsolatedJobVariant` does, as this run, and hands the outcome back.
+ * The run's own record keeps the variant's steps; a variant that asked to
+ * pause is recorded failed, since a variant's run never pauses.
+ */
 export async function runIsolatedJobAsVariant(
   options: RunJobOptions,
   source: PipelineIsolatedJobVariantSource,
@@ -1148,10 +1350,12 @@ export async function runIsolatedJobAsVariant(
     const ran = await runVariant(request, {
       runtime: options.runtime,
       signal: options.signal,
+      // Its steps run as this run, whose owner answers its model routes and
+      // Ledger; its output folder is this run's, so what they write there
+      // returns to the parent's.
       executionId: options.executionId,
       workspace: options.repoPath ?? options.cwd,
       outputDir: run.outputDir,
-      launchSecrets: options.launchSecrets,
       ...(pipelineDataDir === undefined ? {} : { pipelineDataDir }),
       ...(options.secretEnv ? { secretEnv: options.secretEnv } : {}),
       ...(options.modelConfig ? { modelConfig: options.modelConfig } : {}),
@@ -1211,6 +1415,7 @@ export async function runIsolatedJobAsVariant(
   return options.jobResult;
 }
 
+/** A file's SHA-256 and whether it is executable, or null when it can't be read. */
 async function fileDigest(filePath: string): Promise<string | null> {
   const [content, stat] = await Promise.all([
     fsp.readFile(filePath).catch(() => null),

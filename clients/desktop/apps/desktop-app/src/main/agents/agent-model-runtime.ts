@@ -1,4 +1,3 @@
-import { appendAgentInstructions } from '@canopy/protocol/agents';
 import { isSelectableAgentOverrideModel } from '@canopy/execution-engine/model-catalog';
 import {
   AgentModelSelectionError,
@@ -37,6 +36,22 @@ export interface ResolvedAgentModelRuntime {
   pluginSelections: ChatTabPluginSelections | undefined;
 }
 
+function appendAgentInstructions(
+  existing: string | undefined,
+  instructions: string,
+): string | undefined {
+  const trimmed = instructions.trim();
+  if (!trimmed) {
+    return existing;
+  }
+  const agentBlock = `You are now a user defined agent with these additional instructions: ${trimmed}`;
+  return existing ? `${existing}\n\n${agentBlock}` : agentBlock;
+}
+
+/**
+ * An organization's Agent copy runs only in a workspace whose organization
+ * set holds it (CAN-6237, phase 10a).
+ */
 async function assertAgentAllowedInProject(
   agent: AgentModelDefinition,
   projectId: string | undefined,
@@ -55,7 +70,16 @@ export async function resolveAgentModelRuntime(options: {
   pluginSelections?: ChatTabPluginSelections;
   providerType?: AgentProviderType;
   executionHarness?: ModelHarness;
+  /**
+   * Opt-in for callers that retain their own route (delegation, discovery):
+   * the workspace whose default a bare inheriting Agent runs on. Chats pin a
+   * route id instead, so their turns never re-resolve the default.
+   */
   inheritDefaultFrom?: { projectId?: string };
+  /**
+   * The work owner, when the caller knows it: a bare AI gateway id saved
+   * before gateway ids were namespaced runs on the owner's own gateway row.
+   */
   owner?: WorkOwner;
 }): Promise<ResolvedAgentModelRuntime> {
   const ownerModel = (model: string): string =>
@@ -79,6 +103,7 @@ export async function resolveAgentModelRuntime(options: {
     };
   }
 
+  // Keep the requested route for identity and persistence; only execution uses its concrete base.
   const route = parseAgentRouteModelId(options.model);
   const agentId = route?.agentId ?? options.model;
   const agent = await getAgentModel(agentId, options.projectId);

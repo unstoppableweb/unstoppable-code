@@ -1,8 +1,8 @@
-export const DELEGATION_PROFILE_SOURCES = Object.freeze([
-  'packages/desktop-shared/src/node/delegation/codex-command-environment.ts',
-  'apps/core-daemon/src/agent-delegated-children.ts',
-]);
+// Drift guard: the probe re-declares the production delegation spawn profile
+// instead of importing route-runtime.ts (Electron-coupled). This module reads
+// that source text and proves the copy still matches.
 
+/** The profile the probe uses; must equal the production delegation profile. */
 export const PROBE_CONFIG_ARGS = Object.freeze([
   '-c',
   'features.hooks=false',
@@ -10,6 +10,7 @@ export const PROBE_CONFIG_ARGS = Object.freeze([
   'features.apps=false',
 ]);
 
+/** Extract the literal string array returned by `delegationCodexConfigArgs`. */
 export function extractDelegationConfigArgs(source) {
   const match =
     /export function delegationCodexConfigArgs\(\): string\[\] \{\s*return \[([^\]]*)\];/.exec(
@@ -21,12 +22,15 @@ export function extractDelegationConfigArgs(source) {
   );
 }
 
+/**
+ * @returns {{ status: 'pass'|'fail', extracted: string[]|null, problems: string[] }}
+ */
 export function checkDelegationProfileDrift(source) {
   const problems = [];
   const extracted = extractDelegationConfigArgs(source);
   if (!extracted)
     problems.push(
-      'delegationCodexConfigArgs literal not found in codex-command-environment.ts',
+      'delegationCodexConfigArgs literal not found in route-runtime.ts',
     );
   else if (JSON.stringify(extracted) !== JSON.stringify(PROBE_CONFIG_ARGS))
     problems.push(

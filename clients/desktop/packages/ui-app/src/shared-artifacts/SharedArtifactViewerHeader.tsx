@@ -1,10 +1,7 @@
 'use client';
 
 import { useRef, useState, type JSX, type ReactNode } from 'react';
-import type {
-  LiveArtifact,
-  SharedArtifact,
-} from '@canopy/protocol/canopy-core';
+import type { SharedArtifact } from '@canopy/protocol/canopy-core';
 import {
   SHARED_ARTIFACT_SITE_ENTRY_PATH,
   type SharedArtifactSitePage,
@@ -30,16 +27,19 @@ import type {
   SharedArtifactViewer,
 } from './shared-artifacts-host';
 
+/**
+ * The byline (CAN-8229) for someone in the owner's audience; an outside
+ * viewer gets the user-generated caption instead, never the author. The
+ * person who shared it reads "Shared by you", a teammate "Shared by {name}", and
+ * a revision a republish grant published adds when it did. Null when there
+ * is nothing to say.
+ */
 export function sharedArtifactByline(
-  artifact:
-    | Pick<SharedArtifact, 'createdBy' | 'latestRevision'>
-    | Pick<LiveArtifact, 'createdBy'>,
+  artifact: Pick<SharedArtifact, 'createdBy' | 'latestRevision'>,
   viewer: SharedArtifactViewer,
   now: number,
 ): string | null {
-  const { createdBy } = artifact;
-  const latestRevision =
-    'latestRevision' in artifact ? artifact.latestRevision : undefined;
+  const { createdBy, latestRevision } = artifact;
   const name = createdBy.name?.trim() ?? '';
   const author =
     createdBy.userId !== null && createdBy.userId === viewer.userId
@@ -47,13 +47,14 @@ export function sharedArtifactByline(
       : name === ''
         ? null
         : SHARED_ARTIFACT_COPY.bylineBy(name);
-  if (latestRevision?.republish === undefined) return author;
+  if (latestRevision.republish === undefined) return author;
   const when = formatArtifactRelativeTime(latestRevision.createdAt, now);
   return author === null
     ? SHARED_ARTIFACT_COPY.bylineUpdatedAutomaticallyAlone(when)
     : `${author} · ${SHARED_ARTIFACT_COPY.bylineUpdatedAutomatically(when)}`;
 }
 
+/** The brand mark, linking to the host's home page. */
 function HomeLink({
   chrome,
 }: {
@@ -80,6 +81,7 @@ function HomeLink({
   );
 }
 
+/** The signed-in viewer's avatar. */
 function ViewerAvatar({
   viewer,
 }: {
@@ -99,6 +101,12 @@ function ViewerAvatar({
   );
 }
 
+/**
+ * The viewer's one slim bar, about 44px high: home on the left with whatever
+ * the state puts beside it, the viewer's avatar and the state's actions on
+ * the right. Every state shows it, so the page keeps its place while the
+ * artifact loads or when it can't be opened.
+ */
 export function SharedArtifactViewerBar({
   chrome,
   viewer,
@@ -107,6 +115,7 @@ export function SharedArtifactViewerBar({
 }: {
   readonly chrome: SharedArtifactChromeHost | undefined;
   readonly viewer: SharedArtifactViewer;
+  /** The title and byline, for a loaded artifact. */
   readonly children?: ReactNode;
   readonly actions?: ReactNode;
 }): JSX.Element {
@@ -128,12 +137,18 @@ export function SharedArtifactViewerBar({
   );
 }
 
+/**
+ * A site's title as the page switcher (CAN-8229): the title with ▾ opens its
+ * pages, the current one checked. A one-page site, or any other kind, shows
+ * the title alone.
+ */
 export function SharedArtifactViewerTitle({
   title,
   pages,
   sitePage,
 }: {
   readonly title: string;
+  /** A site's pages; null for any other kind or until it has loaded. */
   readonly pages: readonly SharedArtifactSitePage[] | null;
   readonly sitePage: SharedArtifactSitePageHost;
 }): JSX.Element {
@@ -207,6 +222,7 @@ export function SharedArtifactViewerTitle({
   );
 }
 
+/** The byline, or the user-generated caption, beside the title. */
 export function SharedArtifactViewerByline({
   byline,
   outside,
@@ -227,6 +243,7 @@ export function SharedArtifactViewerByline({
   );
 }
 
+/** The ⋯ menu: Full screen, Copy link, Update, Report and Take down. */
 export function SharedArtifactViewerMoreMenu({
   title,
   items,
@@ -246,6 +263,11 @@ export function SharedArtifactViewerMoreMenu({
   );
 }
 
+/**
+ * Below the content, for anyone outside the owner's audience: on a narrow
+ * window the caption moves here from the bar, and a signed-out visitor gets
+ * the "Made with" link.
+ */
 export function SharedArtifactViewerFooter({
   chrome,
   outside,

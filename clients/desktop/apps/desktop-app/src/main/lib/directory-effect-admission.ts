@@ -17,7 +17,9 @@ import { dirname, resolve, sep } from 'node:path';
 interface Boundary {
   epoch: number;
   owners: Set<symbol>;
+  /** Owners whose removal has no answer yet. */
   uncertain: Set<symbol>;
+  /** Cleanup callbacks released once an uncertain removal settles. */
   uncertainSettlementCallbacks: Set<() => void>;
 }
 
@@ -45,6 +47,7 @@ export function captureDirectoryEffects(
   return { directory: resolve(directory), epoch };
 }
 
+/** Whether a deletion over the directory began or settled since capture. */
 export function directoryDeletionSince(
   admission: DirectoryEffectAdmission,
 ): boolean {
@@ -57,9 +60,8 @@ export function directoryDeletionSince(
   return false;
 }
 
-export function directoryEffectsAdmitted(
-  admission: DirectoryEffectAdmission,
-): boolean {
+/** Check at execution. Releasing a deletion never revalidates an old callback. */
+function epochCurrent(admission: DirectoryEffectAdmission): boolean {
   if (directoryDeletionSince(admission)) return false;
   for (const [directory, boundary] of boundaries)
     if (contains(directory, admission.directory) && boundary.owners.size > 0)
@@ -72,10 +74,18 @@ export const DIRECTORY_EFFECT_DRAIN_BOUND_MS = 2_000;
 interface IssuedEffect {
   admission: DirectoryEffectAdmission;
   settled: Promise<void>;
+  /** Set by the first drain: later drains never grant the effect a new window. */
   drainDeadline?: number;
 }
 const issued = new Set<IssuedEffect>();
 
+export function directoryEffectsAdmitted(
+  admission: DirectoryEffectAdmission,
+): boolean {
+  return epochCurrent(admission);
+}
+
+/** Only issued local filesystem work, never RPCs, outbox IO or queued callbacks. */
 export async function drainDirectoryEffects(directory: string): Promise<void> {
   const target = resolve(directory);
   const now = Date.now();
@@ -116,6 +126,7 @@ function codeOf(error: unknown): unknown {
     : undefined;
 }
 
+/** Unknown counts as present: an uncompensated install leaks, never loses. */
 async function pathExists(path: string): Promise<boolean> {
   try {
     await lstat(path);
@@ -125,6 +136,11 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
+/**
+ * Inode numbers are reused at once on Linux, and birthtimes are coarse or
+ * absent there: only an inode this lease still holds open proves the path
+ * names what it created. Anything else is a possible successor's, and leaks.
+ */
 async function stillPinned(pin: FileHandle, path: string): Promise<boolean> {
   const [pinned, current] = await Promise.all([
     pin.stat({ bigint: true }),
@@ -151,14 +167,30 @@ export interface DirectoryMutationLease {
   rename: (source: string, target: string) => Promise<void>;
 }
 
-export async function mutateDirectory(
+/**
+ * An async mutation owns only the files and empty folders it newly created and
+ * identified while still admitted, never what it renames or replaces.
+ */
+export function mutateDirectory(
   admission: DirectoryEffectAdmission,
   write: (lease: DirectoryMutationLease) => Promise<void>,
-  stillOwned: () => boolean,
+  stillOwned: () => boolean = () => true,
 ): Promise<boolean> {
-  const current = (): boolean =>
-    directoryEffectsAdmitted(admission) && stillOwned();
-  if (!current()) return false;
+  return runDirectoryMutation(
+    admission,
+    () => directoryEffectsAdmitted(admission) && stillOwned(),
+    () => epochCurrent(admission) && stillOwned(),
+    write,
+  );
+}
+
+async function runDirectoryMutation(
+  admission: DirectoryEffectAdmission,
+  admit: () => boolean,
+  current: () => boolean,
+  write: (lease: DirectoryMutationLease) => Promise<void>,
+): Promise<boolean> {
+  if (!admit()) return false;
   let finish: () => void = () => undefined;
   const effect: IssuedEffect = {
     admission,
@@ -184,6 +216,7 @@ export async function mutateDirectory(
             path = dirname(path)
           ) {
             const handle = await pin(path);
+            // A lookup that revocation crossed may see a successor's folder.
             if (!current()) {
               await handle?.close();
               break;
@@ -196,11 +229,13 @@ export async function mutateDirectory(
       },
       async install(path, bytes, options) {
         check();
+        // Unlinking a replacement would lose the bytes it replaced as well.
         const creates = !(await pathExists(path));
         await writeFileAtomically(path, bytes, {
           ...options,
           beforeInstall: async (temporaryPath) => {
             await options.beforeInstall?.(temporaryPath);
+            // A rename retry installs the same staged inode.
             if (creates && !files.has(path)) {
               const handle = await open(temporaryPath, 'r');
               files.set(path, handle);
@@ -210,6 +245,8 @@ export async function mutateDirectory(
         });
         check();
       },
+      // A rename moves bytes the lease did not create: never compensated, so a
+      // set-aside copy survives revocation (leak, never lose).
       async rename(source, target) {
         check();
         await rename(source, target);
@@ -222,6 +259,8 @@ export async function mutateDirectory(
     if (current()) throw error;
     return false;
   } finally {
+    // A revoked lease may outlive the deletion bound. Never recursively remove:
+    // other data and changed inodes belong to somebody else (leak, never block).
     const revoked = !current();
     for (const [path, handle] of files) {
       try {
@@ -251,6 +290,10 @@ export async function mutateDirectory(
 export function beginDirectoryDeletion(directory: string): {
   settle: (outcome: DirectoryDeletionOutcome) => void;
   retainUntilUncertainSettled: (callback: () => void) => void;
+  writeEvidence: (
+    path: string,
+    write: (lease: DirectoryMutationLease) => Promise<void>,
+  ) => Promise<boolean>;
 } {
   const target = resolve(directory);
   const owner = Symbol();
@@ -263,6 +306,7 @@ export function beginDirectoryDeletion(directory: string): {
   boundary.epoch = ++epoch;
   boundary.owners.add(owner);
   boundaries.set(target, boundary);
+  let evidenceActive = true;
   const retainedCallbacks: Array<() => void> = [];
   return {
     retainUntilUncertainSettled(callback) {
@@ -274,7 +318,11 @@ export function beginDirectoryDeletion(directory: string): {
     },
     settle(outcome) {
       if (!boundary.owners.has(owner)) return;
+      evidenceActive = false;
       boundary.epoch = ++epoch;
+      // Only uncertainty keeps exclusion. Settled deletion never refuses reuse;
+      // old callbacks remain revoked by the epoch. A process restart clears
+      // unresolved local owners; boot retirement replay acquires no new fence.
       if (outcome === 'uncertain') {
         boundary.uncertain.add(owner);
         for (const callback of retainedCallbacks) {
@@ -286,12 +334,26 @@ export function beginDirectoryDeletion(directory: string): {
       for (const callback of retainedCallbacks) {
         try {
           callback();
-        } catch {}
+        } catch {
+          // Settlement must release every retained callback even if one throws.
+        }
       }
       retainedCallbacks.length = 0;
       boundary.owners.delete(owner);
       boundary.uncertain.delete(owner);
+      // A later removal of the same directory answers every unanswered one.
       if (outcome !== 'abandoned') answer(boundary);
+    },
+    writeEvidence(path, write) {
+      // Exact deletion-owned evidence, before removal; ordinary writers get no bypass.
+      if (!evidenceActive || resolve(path, '..') !== target)
+        throw new Error('Directory deletion evidence owner expired');
+      return runDirectoryMutation(
+        captureDirectoryEffects(target),
+        () => evidenceActive,
+        () => evidenceActive,
+        write,
+      );
     },
   };
 }
@@ -304,11 +366,14 @@ function answer(boundary: Boundary): void {
   for (const callback of callbacks) {
     try {
       callback();
-    } catch {}
+    } catch {
+      // Settlement must release every remaining callback even if one throws.
+    }
   }
   boundary.epoch = ++epoch;
 }
 
+/** For proof that no unanswered removal of the directory ever applied. */
 export function answerUncertainDirectoryDeletions(directory: string): void {
   const boundary = boundaries.get(resolve(directory));
   if (boundary) answer(boundary);

@@ -49,14 +49,18 @@ export async function runRouterAction(
     );
     const text = await resolveText(env.INPUT_TEXT, env.INPUT_TEXT_FILE);
     const routes = parseRouterRoutes(env.INPUT_ROUTES);
+    // Parsed on every model, so invalid inputs fail the same way.
     const requestedMaxTurns = parseMaxTurns(env.INPUT_MAX_TURNS);
     const permissionPreset = parsePermissionPreset(env.INPUT_PERMISSION_PRESET);
     const hostResultFile = getBrandEnv(env, HOST_HELPER_MODEL_RESULT_ENV);
     if (hostResultFile) {
+      // The host already ran this step's model turn on its own harness and
+      // wrote the redacted transcript to the step log (CAN-6702).
       const hostResult = parseHostHelperModelResult(
         await readFile(hostResultFile, 'utf8'),
       );
       const structured = hostResult.structured;
+      // As on the Claude path, a missing structured result fails the step.
       if (
         typeof structured !== 'object' ||
         structured === null ||
@@ -118,6 +122,7 @@ export async function runRouterAction(
   });
 }
 
+/** The structured field as text, as the earlier `String(value ?? '')` read it. */
 function fieldText(value: unknown): string {
   if (value === undefined || value === null) return '';
   if (
@@ -142,10 +147,33 @@ function writeRouterOutputs(
       ? Object.fromEntries(Object.entries(structured))
       : {};
 
+  // The model's reply, from a Claude turn in this subprocess (which
+  // inherits `secretEnv`) or from the host turn, can echo a pipeline
+  // secret, and if it echoes one back into its
+  // reasoning, these outputs write straight to disk, bypassing the
+  // parent process's stdout-level `SecretValueRedactor` entirely.
+  // `result.structured` isn't enforced against the `enum: routes`/number
+  // schema constraints below the SDK's own best-effort parsing (a
+  // fallback path can pull it from the model's raw text or an
+  // unvalidated tool call), so `route` is redacted the same as
+  // `reasoning` rather than trusted to only ever be one of `routes`, and
+  // `confidence` is coerced through `Number(...)` (matching
+  // quality-gate's `score`) so a smuggled string can't pass through
+  // verbatim.
+  // `redactNormalizedText`, not plain `redactValues`, for both fields: a
+  // secret whose internal whitespace the agent reformatted while echoing
+  // it only exact-matches after normalizing reconstitutes it (see its doc
+  // comment in agent-prompt/logic.ts).
   setOutput(
     'route',
     redactNormalizedText(fieldText(parsed.route), secretValues),
   );
+  // Three things have to hold: the output stays a finite number (a downstream
+  // `if:` expression reading `NaN` is worse than reading `0`), a non-numeric
+  // model value never reaches the output verbatim, and a configured value the
+  // model answers AS a number is not written either — coercion alone keeps
+  // `Number(123456)` intact. `redactedFiniteNumber` masks the textual form
+  // first and falls back to the documented finite `0`.
   setOutput(
     'confidence',
     String(redactedFiniteNumber(parsed.confidence, secretValues)),
@@ -154,6 +182,11 @@ function writeRouterOutputs(
     'reasoning',
     redactNormalizedText(fieldText(parsed.reasoning), secretValues),
   );
+  // `transcript.serialize()` is already structurally redacted
+  // record-by-record via `createTranscriptCapture` — a further raw
+  // substring pass here would risk corrupting valid JSON via a
+  // coincidental match against the transcript's own structure (see
+  // `redactSerializedJsonLine`'s doc comment in `lib/redaction.ts`).
   setOutputPathOrWriteFile(
     'transcript_file',
     getBrandEnv(env, 'LOG_FILE'),

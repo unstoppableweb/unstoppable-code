@@ -44,7 +44,9 @@ export async function writeWindowStateToPreferences(
 ): Promise<void> {
   try {
     await writePreferences(state);
-  } catch {}
+  } catch {
+    // Window state is opportunistic; a later preference save can recreate it.
+  }
 }
 
 export function saveWindowStateWithWriter(

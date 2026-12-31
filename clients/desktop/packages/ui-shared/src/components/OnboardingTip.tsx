@@ -7,36 +7,79 @@ import { Button } from '../primitives/Button';
 import { ComposerDrawerSection } from './ComposerDrawer';
 import { Notice, NoticeButton } from '../primitives/Notice';
 
+/**
+ * Where a tip sits. `inline` heads a page or panel body as its own card;
+ * `composer` is a section of the chat composer's top `ComposerDrawer`.
+ */
 export type OnboardingTipPlacement = 'inline' | 'composer';
 
+/** An optional verb that does what the tip describes (`Open Library`). */
 export interface OnboardingTipAction {
+  /** A node, so a private part (an account login) can be replay-blocked. */
   readonly label: ReactNode;
   readonly onClick: () => void;
   readonly testId?: string;
+  /** Names the subject when several tips share a verb (`Connect: Linear`). */
   readonly ariaLabel?: string;
+  /** The verb's work is running: the button stays, but a click does nothing. */
   readonly busy?: boolean;
+  /** Shown while busy under the `text` loading style. */
   readonly busyText?: string;
+  /** `primary` when the verb is the tip's point (`Star on GitHub`). */
   readonly variant?: 'primary' | 'secondary';
 }
 
 export interface OnboardingTipProps {
   readonly placement: OnboardingTipPlacement;
+  /** The feature's own glyph, drawn in the quiet tertiary ink. */
   readonly icon: ReactNode;
+  /** What the user might not know, in a few words. No "Tip:" prefix. */
   readonly title: ReactNode;
+  /** One sentence. */
   readonly children: ReactNode;
+  /** Acting on the tip; the host dismisses the tip when it runs. */
   readonly action?: OnboardingTipAction;
+  /** Got it and the close button both call this. */
   readonly onDismiss: () => void;
+  /**
+   * How a `composer` tip draws. `drawer` (default): a section of the
+   * composer's `ComposerDrawer`. `notice`: the shared composer `Notice`, a
+   * banner of its own above the drawer (Compact queue's tabbed drawer).
+   */
   readonly appearance?: 'drawer' | 'notice';
+  /**
+   * The text dismiss button's label. `null` leaves only the close button,
+   * for a tip whose action is the point (`Connect`) rather than the reading.
+   */
   readonly dismissLabel?: string | null;
+  /** The close button's accessible name when it needs the tip's subject. */
   readonly dismissAriaLabel?: string;
+  /**
+   * Keeps the title and the sentence to one line each, ending in an
+   * ellipsis, for copy that carries a user-supplied name.
+   */
   readonly truncate?: boolean;
+  /**
+   * Where a tip of several steps is (`1 of 3`), shown beside its buttons.
+   * Inline placement only.
+   */
   readonly progress?: string;
+  /** Announce a draft-triggered tip politely without moving focus. */
   readonly announce?: boolean;
+  /** Placement only (margins); the surface and type are owned here. */
   readonly className?: string;
   readonly 'data-testid'?: string;
+  /** Host markers on the tip's outer element (`data-connector-offer`). */
   readonly [dataAttribute: `data-${string}`]: string | undefined;
 }
 
+/**
+ * The one onboarding tip (CAN-4904): a title, one sentence, a "Got it"
+ * capsule and a close button that is always visible, never only on hover.
+ * Hosts decide which tip shows and remember dismissals; this component only
+ * draws one. Capsule controls throughout: the close button is the shared
+ * 28px icon circle and every action is the shared 28px pill.
+ */
 export function OnboardingTip({
   placement,
   icon,
@@ -121,6 +164,9 @@ export function OnboardingTip({
   );
 
   if (placement === 'composer' && appearance === 'notice') {
+    // A banner of its own: the composer notice, its glyph in the quiet ink,
+    // the tip's verb and Got it (unless the tip drops it) as the notice's
+    // actions, then its close.
     return (
       <Notice
         intent="neutral"
@@ -167,6 +213,9 @@ export function OnboardingTip({
   }
 
   if (placement === 'composer') {
+    // A section of the composer's drawer, above its background work: the
+    // drawer draws the surface, and the glyph sits in the column the
+    // background header's glyph uses, so the two read as one drawer.
     return (
       <ComposerDrawerSection
         {...dataAttributes}
@@ -194,6 +243,8 @@ export function OnboardingTip({
     );
   }
 
+  // The close button sits 8px from the top and right edges, so its circle
+  // nests in the card's corner instead of crossing it.
   return (
     <div
       {...dataAttributes}

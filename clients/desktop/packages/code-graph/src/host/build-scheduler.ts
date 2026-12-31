@@ -27,6 +27,15 @@ import type {
 
 export type { CodeGraphBuildState } from '../types/code-graph-tools';
 
+/*
+ * The code-graph build scheduler: worktree and workspace-base builds, eager
+ * seeds and summary repairs share one queue with priority classes, a
+ * first-build class with aging, user reorder, single-flight per key, the
+ * concurrency lanes and the single-writer fences. It is host-neutral: the
+ * host that composes it launches build hosts and supplies every host fact
+ * through `CodeGraphBuildSchedulerHost`.
+ */
+
 export type CodeGraphSummaryRepairResult =
   | {
       ok: true;
@@ -69,6 +78,8 @@ type CodeGraphWorkerResponse =
   | CodeGraphWorkerSummaryRepairResponse
   | CodeGraphWorkerEagerSeedResponse;
 
+// --- Typed failure --------------------------------------------------------
+
 export type CodeGraphWorkerBuildErrorReason =
   | 'timeout'
   | 'canceled'
@@ -78,6 +89,13 @@ export type CodeGraphWorkerBuildErrorReason =
   | 'post-failed'
   | 'malformed-response';
 
+/**
+ * Every runner failure path rejects with this typed error (never a bare
+ * string, never a hung promise) so callers can distinguish a user-driven
+ * `cancel` (`reason: 'canceled'`) from a genuine failure. A `ok:false` worker
+ * response is NOT an error — it resolves normally so the caller sees the
+ * worker's own message.
+ */
 export class CodeGraphWorkerBuildError extends Error {
   public readonly reason: CodeGraphWorkerBuildErrorReason;
 
@@ -88,8 +106,24 @@ export class CodeGraphWorkerBuildError extends Error {
   }
 }
 
+// --- Runner ---------------------------------------------------------------
+
+// Full builds are capped at two worker processes, but user-idle worktree and
+// maintenance builds share one background slot. The second full-build slot is
+// reserved for an agent-requested build so an interactive tool request does
+// not wait behind a multi-minute parser. Eager seed-only requests use one
+// separate lane: creation must not wait behind a multi-minute parser,
+// while still preventing a burst of worktree creation from spawning unbounded
+// snapshot workers. A single hung operation must never block its lane, so a
+// worker that produces no response within the watchdog window is killed and
+// rejected.
 export const CODE_GRAPH_BUILD_CONCURRENCY_CAP = 2;
 const BACKGROUND_BUILD_CONCURRENCY_CAP = 1;
+// Keep a restored workspace with many stale graphs from turning the single
+// background lane into a continuous native/SQLite CPU train. This mirrors the
+// process-wide background-helper queue's inter-task yield while remaining
+// short enough for indexing to make steady progress. Agent builds use the
+// reserved foreground slot and never wait for this cooldown.
 const DEFAULT_BACKGROUND_BUILD_INTER_TASK_DELAY_MS = 500;
 const EAGER_SEED_CONCURRENCY_CAP = 1;
 const SUMMARY_REPAIR_TIMEOUT_MS = 5 * 60 * 1_000;
@@ -105,12 +139,23 @@ export interface CodeGraphBuildQueueMetadata {
   trigger: string;
 }
 
+/**
+ * Queue classes, highest first. `first-build` is a worktree build for a graph
+ * that has never been published; it queues ahead of ordinary `worktree`
+ * refreshes and `maintenance` base builds, but behind `agent` builds. It still
+ * uses the single background slot and is never preempted.
+ */
 export type CodeGraphBuildPriority =
   | 'agent'
   | 'first-build'
   | 'worktree'
   | 'maintenance';
 
+/**
+ * Aging bound for queued refreshes: a queued `worktree` refresh lets at most
+ * this many first builds move ahead of it. Later first builds queue behind
+ * it, so repeated worktree creation cannot starve a refresh.
+ */
 export const CODE_GRAPH_FIRST_BUILD_OVERTAKE_LIMIT = 3;
 
 export interface CodeGraphBuildSchedulingOptions {
@@ -129,9 +174,13 @@ interface BuildRecord {
   watchdog: NodeJS.Timeout | undefined;
   started: boolean;
   settled: boolean;
+  /** True once the child's 'exit' event has fired — rejectRecord skips exit-
+   * wait registration then (nothing left to wait for; registering would make
+   * a later cancelBuild ride the full fallthrough window pointlessly). */
   childExited: boolean;
   pendingResolution?: CodeGraphWorkerResponse;
   priority: CodeGraphBuildPriority;
+  /** First builds that have moved ahead of this queued refresh (aging). */
   firstBuildsAhead: number;
   metadata: CodeGraphBuildQueueMetadata;
   queuedAt: number;
@@ -139,13 +188,23 @@ interface BuildRecord {
   timeoutMs: number | null;
   pendingRejection: CodeGraphWorkerBuildError | undefined;
   followUp: PendingBuildFollowUp | undefined;
+  /** Whether the worker should run in the OS background policy on spawn. */
   backgroundPolicy: boolean;
+  /** The background policy was applied to the spawned worker. */
   backgroundPolicyApplied: boolean;
+  /**
+   * The worker published the graph and answered (`derivedPending`); it keeps
+   * the key, its slot and its database while it finishes derived analysis.
+   * Set together with `publishedResponse` and `drained`.
+   */
   draining: boolean;
   publishedResponse: CodeGraphWorkerBuildResponse | undefined;
+  /** Resolves when a drain ends, however it ends. */
   drained: Promise<void> | undefined;
   endDrain: (() => void) | undefined;
+  /** Cleanup or teardown ended the drain: nothing waiting on it may start. */
   drainCanceled: boolean;
+  /** Hidden derived repairs share all writer slots/fences, not source UI state. */
   completed: boolean;
   lastBuildStatus: CodeGraphBuildStatus | undefined;
 }
@@ -212,11 +271,20 @@ const PRIORITY_RANK: Readonly<Record<CodeGraphBuildPriority, number>> = {
   agent: 3,
 };
 
+/**
+ * Whether a settled worker response leaves the key with a published graph:
+ * a successful build, or an eager seed that installed or found one.
+ */
 function responsePublishesGraph(response: CodeGraphWorkerResponse): boolean {
   if (!response.ok) return false;
   return !('status' in response) || response.status !== 'no-compatible-source';
 }
 
+/**
+ * Scheduling for a request that runs after an earlier operation on the same
+ * key. Once that operation published the graph, a queued first build is an
+ * ordinary refresh.
+ */
 function schedulingAfter(
   response: CodeGraphWorkerResponse,
   scheduling: CodeGraphBuildSchedulingOptions | undefined,
@@ -342,6 +410,7 @@ function isEagerSeedRequest(
   return request.operation === 'eager-seed';
 }
 
+/** A build response whose worker goes on to finish derived analysis. */
 function isPublishedWithDerivedPending(
   response: CodeGraphWorkerResponse,
 ): response is CodeGraphWorkerBuildResponse {
@@ -359,18 +428,27 @@ interface BuildAttemptIdentity {
   id: string | null;
 }
 
+/** Eager seeds use their own lane, so their queue position never matters. */
 function isAgingRefresh(record: BuildRecord): boolean {
   return record.priority === 'worktree' && isSourceBuildRequest(record.request);
 }
 
+// Bounded wait for a killed worker's 'exit' event. Cancellation callers
+// (worktree cleanup, app quit) await this so the worker's file descriptors —
+// including its sqlite DatabaseSync handle on graph.db — are actually
+// released before they close engines or remove the worktree-data directory.
+// The bound guarantees a zombie worker can never hang cleanup or quit.
 const CHILD_EXIT_WAIT_MS = 5_000;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** A launched build host, as the scheduler drives it. */
 export interface CodeGraphBuildHostProcess {
+  /** Set from `spawn`; correlation only. */
   readonly pid: number | undefined;
+  /** Throws once the host can no longer receive messages. */
   postMessage(message: unknown): void;
   kill(): boolean;
   on(event: 'spawn', listener: () => void): this;
@@ -385,25 +463,36 @@ export interface CodeGraphBuildHostProcess {
   ): this;
 }
 
+/** A read of a retained summary projection; `error` is what a failure throws. */
 export type CodeGraphSummaryProjectionRead =
   | { ok: true; value: ReadCodeGraphSummaryProjectionResult }
   | { ok: false; error: Error };
 
+/** Where a worktree's summary repair runs. */
 export interface CodeGraphSummaryRepairPlace {
   worktreeRootPath: string;
   repositories: readonly CodeGraphRepositoryInput[];
   resourcesDir: string;
 }
 
+/** Every host fact and effect the scheduler needs. */
 export interface CodeGraphBuildSchedulerHost {
+  /** Launches one build host with its entry and memory budget; throws when it can't. */
   launchBuildHost(): CodeGraphBuildHostProcess;
+  /** Accounts for a launched build until its host exits, however it ends. */
   trackBuildHost(buildId: string, exited: Promise<void>): void;
+  /** Lowers a spawned host's priority, entering the OS background policy when asked. */
   applyProcessPriority(pid: number, options: { background: boolean }): void;
+  /** Takes a running host out of the OS background policy once an agent waits on it. */
   leaveBackgroundPolicy(pid: number): void;
   isWorkspaceAvailable(workspaceId: string): boolean;
+  /** The generation timeout, read as each build starts. */
   generationTimeoutMs(): number;
+  /** Source builds that may run at once; eager seeds have their own lane. */
   concurrencyCap(): number;
+  /** The database path a worktree's summary repair must name. */
   worktreeDbPath(workspaceId: string, worktreeId: string): string;
+  /** Runs `operation` while the host's graph service keeps the worktree's database closed. */
   withWorktreeClosed<T>(
     workspaceId: string,
     worktreeId: string,
@@ -420,6 +509,7 @@ export interface CodeGraphBuildSchedulerHost {
   }): Promise<CodeGraphSummaryProjectionRead>;
 }
 
+/** A queue entry with the scheduling class it holds. */
 export interface CodeGraphBuildQueueStatusEntry extends CodeGraphQueueEntry {
   priority: CodeGraphBuildPriority;
 }
@@ -447,12 +537,25 @@ export interface CodeGraphBuildCancelOptions {
   message?: string;
 }
 
+/** One scheduler per host process; see the module comment. */
 export interface CodeGraphBuildScheduler {
+  /**
+   * Enqueue a code-graph build for one worktree or base key.
+   *
+   * Single-flight per `key` and operation: equivalent calls share one promise.
+   * A stronger build request upgrades a queued record before it starts, or
+   * schedules one serialized follow-up when the existing worker has already
+   * started. Different operations for one key serialize because their
+   * response shapes differ and both can write the same database. Total
+   * concurrency is capped; background work uses one slot and an agent
+   * request may use another. Every terminal path settles the promise.
+   */
   runBuild(
     key: string,
     request: CodeGraphWorkerBuildRequest,
     scheduling?: CodeGraphBuildSchedulingOptions,
   ): Promise<CodeGraphWorkerBuildResponse>;
+  /** {@link runBuild} with the attempt identity single-flight callers report. */
   beginBuild(
     key: string,
     request: CodeGraphWorkerBuildRequest,
@@ -468,7 +571,13 @@ export interface CodeGraphBuildScheduler {
   ): Promise<CodeGraphSummaryRepairResult>;
   isSummaryRepairActive(key: string): boolean;
   queueSnapshot(): CodeGraphGenerationQueueSnapshot;
+  /** {@link queueSnapshot} with each entry's scheduling class. */
   queueStatus(): CodeGraphBuildQueueStatus;
+  /**
+   * Cancels a queued or running queue entry, as {@link cancel} does for its
+   * key, and resolves with the state it was in once its host has exited;
+   * `null` when no such entry is queued or running.
+   */
   cancelQueueItem(
     queueItemId: string,
   ): Promise<CodeGraphQueueEntry['status'] | null>;
@@ -481,10 +590,18 @@ export interface CodeGraphBuildScheduler {
   reconcileAvailability(
     isAvailable: (workspaceId: string) => boolean,
   ): Promise<void>;
+  /** Cancels a queued or running build for `key`; resolves once its host has exited. */
   cancel(key: string, options?: CodeGraphBuildCancelOptions): Promise<void>;
+  /** Cancels every build; resolves once every host has exited. */
   cancelAll(): Promise<void>;
+  /** Replaces the single build-status listener; `null` clears it. */
   setBuildStatusListener(listener: CodeGraphBuildStatusListener | null): void;
+  /**
+   * Adds an observer that sees each build status right after that listener,
+   * in the same tick. Returns its removal.
+   */
   observeBuildStatus(observer: CodeGraphBuildStatusListener): () => void;
+  /** Replaces the single queue listener; `null` clears it. */
   setQueueListener(listener: CodeGraphGenerationQueueListener | null): void;
   readonly testHooks: {
     readonly defaultBackgroundBuildInterTaskDelayMs: number;
@@ -496,7 +613,9 @@ export interface CodeGraphBuildScheduler {
 export function createCodeGraphBuildScheduler(
   host: CodeGraphBuildSchedulerHost,
 ): CodeGraphBuildScheduler {
+  // Every in-flight build (queued OR running), keyed `${workspaceId}/${worktreeId}`.
   const builds = new Map<string, BuildRecord>();
+  // FIFO of records that have not yet been spawned (waiting for a free slot).
   const queue: BuildRecord[] = [];
   let activeBuildCount = 0;
   let activeBackgroundBuildCount = 0;
@@ -561,6 +680,8 @@ export function createCodeGraphBuildScheduler(
     },
   };
 
+  // Optional listeners so the host can broadcast a "graph building" indicator
+  // and the queue without this scheduler knowing anything about its windows.
   let statusListener: CodeGraphBuildStatusListener | null = null;
   let queueListener: CodeGraphGenerationQueueListener | null = null;
 
@@ -587,6 +708,7 @@ export function createCodeGraphBuildScheduler(
     };
   }
 
+  /** Visible records in dispatch order: running first, then queued. */
   function visibleRecordsInDispatchOrder(): BuildRecord[] {
     const running = Array.from(builds.values())
       .filter(
@@ -633,15 +755,21 @@ export function createCodeGraphBuildScheduler(
     const status = queueEntry(record).status;
     const child = record.child;
     await cancelBuild(record.key);
+    // cancelBuild's bounded exit wait is not proof of exit; wait for this
+    // build's own host, as the repair fences do.
     if (child !== undefined && !record.childExited)
       await registerActualWriterExit(record.key, child);
     return status;
   }
 
+  /** True while a worktree graph build is queued or running. Read-side tooling
+   * uses this to distinguish an in-progress refresh from a genuinely absent
+   * graph during the brief pre-install window. */
   function isCodeGraphBuildPending(key: string): boolean {
     return builds.has(key) || supersessions.has(key);
   }
 
+  /** Source-generation state intentionally ignores hidden repairs and drains. */
   function getCodeGraphSourceBuildState(key: string): CodeGraphBuildState {
     const record = builds.get(key);
     if (
@@ -652,6 +780,9 @@ export function createCodeGraphBuildScheduler(
     ) {
       return record.started ? 'running' : 'queued';
     }
+    // Includes a real source waiting behind repair/drain/supersession. Derived
+    // drain alone has no source waiter and remains idle, while scheduler pending
+    // deliberately keeps its existing broader lifecycle predicate.
     return (pendingSourceAdmissions.get(key) ?? 0) > 0 ? 'queued' : 'idle';
   }
 
@@ -679,7 +810,9 @@ export function createCodeGraphBuildScheduler(
     }
     try {
       queueListener(getCodeGraphGenerationQueueSnapshot());
-    } catch {}
+    } catch {
+      // Renderer notification failures must never corrupt runner bookkeeping.
+    }
   }
 
   function invalidQueueRequest(message: string): CodeGraphBuildQueueError {
@@ -740,13 +873,21 @@ export function createCodeGraphBuildScheduler(
     return getCodeGraphGenerationQueueSnapshot();
   }
 
+  /**
+   * Notify the status listener, if any. A throwing listener must never break a
+   * build — every call site below is a step in the build lifecycle, so an
+   * uncaught exception here would corrupt build bookkeeping for an unrelated
+   * reason.
+   */
   function emitBuildStatus(key: string, status: CodeGraphBuildStatus): void {
     if (statusListener === null) {
       return;
     }
     try {
       statusListener(key, status);
-    } catch {}
+    } catch {
+      // A misbehaving listener must never take down a code-graph build.
+    }
   }
 
   function setRecordBuildStatus(
@@ -760,17 +901,24 @@ export function createCodeGraphBuildScheduler(
     emitBuildStatus(record.key, status);
   }
 
+  // Status observers (CAN-9073) ride the single listener slot: while any is
+  // registered the slot holds notifyBuildStatus, which calls the host's own
+  // listener first. setBuildStatusListener still replaces only that listener.
   const statusObservers = new Set<CodeGraphBuildStatusListener>();
   let hostStatusListener: CodeGraphBuildStatusListener | null = null;
 
   function notifyBuildStatus(key: string, status: CodeGraphBuildStatus): void {
     try {
       hostStatusListener?.(key, status);
-    } catch {}
+    } catch {
+      // A misbehaving listener must never take down a code-graph build.
+    }
     for (const observer of Array.from(statusObservers)) {
       try {
         observer(key, status);
-      } catch {}
+      } catch {
+        // Nor may an observer, and it never stops the others.
+      }
     }
   }
 
@@ -785,6 +933,22 @@ export function createCodeGraphBuildScheduler(
     };
   }
 
+  // --- Deferred derived analysis (the drain) ----------------------------------
+  //
+  // A worktree build that defers derived analysis answers its caller when the
+  // graph is published, then its worker keeps running derived analysis. The
+  // record stays in `builds` with its started slot until the worker reports
+  // completion or exits, so cancellation, teardown, the watchdog and the
+  // single-writer rule cover the drain exactly as they cover the build.
+  //
+  // A later build for the same key never waits for a drain: it supersedes it.
+  // The draining worker is killed (its uncommitted analysis rolls back; the
+  // graph keeps reporting stale derived data) and the new build starts only
+  // after that worker exits, so two writers never overlap. Every build
+  // requested while the exit is pending chains on the same wait and then
+  // coalesces into one record. That build defers derived analysis again, so
+  // analysis runs once, on the latest graph.
+
   const supersessions = new Map<string, Supersession>();
 
   function beginDrain(
@@ -797,6 +961,8 @@ export function createCodeGraphBuildScheduler(
       record.endDrain = resolve;
     });
     record.completed = true;
+    // Facts are published; the drain still holds the writer slot but is no
+    // longer a source-generation state for summary consumers.
     setRecordBuildStatus(record, 'idle');
     record.resolve(response);
   }
@@ -840,6 +1006,20 @@ export function createCodeGraphBuildScheduler(
     });
   }
 
+  /**
+   * Enqueue a code-graph build for one worktree.
+   *
+   * Single-flight per `key` and operation: equivalent calls share one promise.
+   * A stronger build request upgrades a queued record before it starts, or
+   * schedules one serialized follow-up when the existing worker has already
+   * started. Different operations for
+   * one key serialize because their response shapes differ and both can write the
+   * same database. Total concurrency is capped at two workers; background work
+   * uses one slot and an agent request may use the second. Every terminal path —
+   * response, worker exit, watchdog timeout,
+   * cancellation, spawn/post failure — settles the promise, so no code path can
+   * leave a hung promise.
+   */
   function runCodeGraphWorkerBuild(
     key: string,
     request: CodeGraphWorkerBuildRequest,
@@ -848,7 +1028,9 @@ export function createCodeGraphBuildScheduler(
     return beginCodeGraphWorkerBuild(key, request, scheduling).promise;
   }
 
+  /** Additive attempt identity for callers that need to report single-flight. */
   const pendingBuildIdentities = new Map<string, Set<BuildAttemptIdentity>>();
+  /** Bind real follow-up reservations, but do not expose their correlation id. */
   function bindBuildIdentity(
     requestedId: string | undefined,
     reservedId: string,
@@ -891,6 +1073,9 @@ export function createCodeGraphBuildScheduler(
     const promise = isRepairRequest(request)
       ? queued
       : trackSourceAdmission(key, queued);
+    // Deferred drain/supersession routes adopt the actual record only when their
+    // enqueue runs. Keep this cell with the returned handle, not in a global
+    // settled-record map; callers read it after settlement (including failure).
     void promise.then(
       () => pendingBuildIdentities.delete(requestedId),
       () => pendingBuildIdentities.delete(requestedId),
@@ -914,6 +1099,11 @@ export function createCodeGraphBuildScheduler(
     );
   }
 
+  /**
+   * Routes a request for a key whose worker is draining derived analysis, or
+   * whose drain is being superseded (see "the drain" above); undefined when
+   * neither applies.
+   */
   function routeAroundDrain(
     key: string,
     existing: BuildRecord | undefined,
@@ -951,6 +1141,10 @@ export function createCodeGraphBuildScheduler(
         ? scheduling
         : schedulingAfter(published, scheduling);
     if (isEagerSeedRequest(request)) {
+      // The graph exists; an eager seed would only confirm it, which is not
+      // worth discarding the analysis for. It runs once the drain has ended and
+      // its worker has exited, so two writers never overlap, and not at all
+      // when cleanup or teardown ended the drain.
       const drainRecord = existing;
       return (drainRecord.drained ?? Promise.resolve())
         .then(() =>
@@ -1051,6 +1245,9 @@ export function createCodeGraphBuildScheduler(
         isSummaryRepairRequest(existing.request) &&
         !isRepairRequest(request)
       ) {
+        // A queued hidden repair has not acquired an execution slot/Engine. Let
+        // this source join the ordinary source order (including manual order),
+        // but retain the repair's original promise and every coalesced waiter.
         const index = queue.indexOf(existing);
         if (index >= 0) queue.splice(index, 1);
         builds.delete(key);
@@ -1105,6 +1302,9 @@ export function createCodeGraphBuildScheduler(
             followUpId,
           );
         const promise = existing.promise.then(admitSource, (error: unknown) => {
+          // Maintenance failure is not the independent source's result. Only
+          // typed worker failures may release this reservation; explicit stop
+          // reasons and unknown errors must still reject every waiting caller.
           if (!(error instanceof CodeGraphWorkerBuildError)) throw error;
           switch (error.reason) {
             case 'worker-exit':
@@ -1112,6 +1312,8 @@ export function createCodeGraphBuildScheduler(
             case 'timeout':
             case 'spawn-failed':
             case 'post-failed':
+              // Never treat the bounded cleanup timeout as writer authority.
+              // enqueue/startBuild retains the normal availability guard.
               return waitForActualWriterExits(key).then(admitSource);
             default:
               throw error;
@@ -1122,6 +1324,11 @@ export function createCodeGraphBuildScheduler(
         return promise;
       }
       if (!sameRequestKind(existing.request, request)) {
+        // Build and eager-seed responses have incompatible shapes. Preserve
+        // same-operation single-flight behavior, but serialize a different
+        // operation for the same database instead of handing its caller the
+        // existing operation's promise. A rejected operation also rejects the
+        // dependent request, so cancellation/teardown cannot spawn fresh work.
         return existing.promise.then<CodeGraphWorkerResponse>((response) => {
           const next = schedulingAfter(response, scheduling);
           return isEagerSeedRequest(request)
@@ -1129,6 +1336,10 @@ export function createCodeGraphBuildScheduler(
             : enqueueCodeGraphWorkerRequest(key, request, next, requestedId);
         });
       }
+      // An agent now waits on this record, directly or through a follow-up. A
+      // running background worker leaves the OS background policy so its
+      // throttled disk I/O does not stretch that wait; lane accounting stays
+      // unchanged.
       if (requestedPriority === 'agent' && existing.started) {
         existing.backgroundPolicy = false;
         if (
@@ -1290,12 +1501,19 @@ export function createCodeGraphBuildScheduler(
     return promise;
   }
 
+  /**
+   * Raises a still-queued single-flight record to a stronger requested class.
+   * Both callers keep the same promise and no second worker/database writer is
+   * created; a running record cannot be moved and needs no promotion.
+   */
   function promoteQueuedRecord(
     existing: BuildRecord,
     requestedPriority: CodeGraphBuildPriority,
   ): void {
     if (existing.started) return;
     if (requestedPriority === 'agent') {
+      // An agent asking for a build must not remain stranded behind background
+      // work that already queued the same single-flight key.
       existing.priority = 'agent';
       const queueIndex = queue.indexOf(existing);
       if (!manualQueueOrder && queueIndex > 0) {
@@ -1310,11 +1528,16 @@ export function createCodeGraphBuildScheduler(
       requestedPriority === 'first-build' &&
       PRIORITY_RANK[existing.priority] < PRIORITY_RANK['first-build']
     ) {
+      // The key has no published graph after all: its queued refresh is a
+      // first build. It moves up to the first-build position unless the user
+      // fixed the order, and never later: aging may already have put it ahead
+      // of that position.
       existing.priority = 'first-build';
       const queueIndex = queue.indexOf(existing);
       if (!manualQueueOrder && queueIndex >= 0) {
         queue.splice(queueIndex, 1);
         const index = Math.min(firstBuildInsertionIndex(), queueIndex);
+        // Only the refreshes it now overtakes age.
         for (const passed of queue.slice(index, queueIndex)) {
           if (isAgingRefresh(passed)) passed.firstBuildsAhead += 1;
         }
@@ -1325,6 +1548,12 @@ export function createCodeGraphBuildScheduler(
     }
   }
 
+  /**
+   * Queues a first build behind agent builds, earlier first builds, and every
+   * refresh that has already let {@link CODE_GRAPH_FIRST_BUILD_OVERTAKE_LIMIT}
+   * first builds pass it; it goes ahead of the remaining refreshes and
+   * maintenance builds. Each refresh it passes ages by one.
+   */
   function insertFirstBuild(record: BuildRecord): void {
     const index = firstBuildInsertionIndex();
     for (const passed of queue.slice(index)) {
@@ -1333,6 +1562,7 @@ export function createCodeGraphBuildScheduler(
     queue.splice(index, 0, record);
   }
 
+  /** Where a new first build joins the queue; see {@link insertFirstBuild}. */
   function firstBuildInsertionIndex(): number {
     let index = 0;
     queue.forEach((candidate, position) => {
@@ -1399,6 +1629,12 @@ export function createCodeGraphBuildScheduler(
     return Promise.all(waits).then(() => undefined);
   }
 
+  /**
+   * Resolves once `child` has emitted 'exit' (fds released), or after
+   * {@link CHILD_EXIT_WAIT_MS} as a fallthrough so callers can never hang on a
+   * worker that refuses to die. Resolves immediately when there is no child
+   * (queued-only record). Never rejects.
+   */
   function waitForChildExit(
     child: CodeGraphBuildHostProcess | undefined,
   ): Promise<void> {
@@ -1421,8 +1657,22 @@ export function createCodeGraphBuildScheduler(
     });
   }
 
+  // Exit waits for killed-but-not-yet-exited workers, keyed by build key.
+  // Killing a worker retains its record/held slots until the bounded exit
+  // fence; a later cancelBuild for the same
+  // key must return the still-pending exit wait instead of resolving vacuously.
+  // Registration happens inside rejectRecord, so EVERY kill path — explicit
+  // cancel, app teardown, watchdog timeout, malformed-response, post-failed —
+  // leaves an entry behind. Two production sequences depend on this: worktree
+  // cleanup's awaited `cancelBuild(key)` arriving one line after the
+  // scheduler's fire-and-forget cancel killed the same worker, and a cleanup
+  // arriving just after a watchdog/protocol kill whose record is already gone.
+  // Entries self-clear once the exit (or the bounded fallthrough) fires.
   const pendingExitWaits = new Map<string, Promise<void>>();
 
+  // Actual writer liveness is independent from the legacy bounded cleanup wait.
+  // Only an observed child exit clears this map; a 5s cleanup timeout is never
+  // authority to admit a new repair writer into this owner/key.
   const unconfirmedWriterExits = new Map<
     string,
     Map<CodeGraphBuildHostProcess, Promise<void>>
@@ -1456,6 +1706,14 @@ export function createCodeGraphBuildScheduler(
     }
   }
 
+  /**
+   * Records the exit wait for a child being killed. Called from
+   * {@link rejectRecord} — the single registration point every kill path flows
+   * through (exactly once per record, guarded by `record.settled`). Any wait
+   * already pending for the same key (an earlier-killed worker still exiting)
+   * is folded in, so the stored entry always covers every killed-but-live
+   * worker for the key.
+   */
   function registerExitWait(
     key: string,
     child: CodeGraphBuildHostProcess,
@@ -1469,6 +1727,8 @@ export function createCodeGraphBuildScheduler(
             () => undefined,
           );
     const tracked: Promise<void> = exitWait.then(() => {
+      // Only clear our own entry — a newer kill for the same key may have
+      // replaced it with a wait that also covers a newer child.
       if (pendingExitWaits.get(key) === tracked) {
         pendingExitWaits.delete(key);
       }
@@ -1600,10 +1860,22 @@ export function createCodeGraphBuildScheduler(
     );
   }
 
+  /**
+   * True while an admitted summary repair for `key` has not settled. A request
+   * that was refused, or that arrived during the cooldown after a failed
+   * attempt, leaves nothing working on the summary.
+   */
   function isCodeGraphSummaryRepairActive(key: string): boolean {
     return summaryRepairAttempts.has(key);
   }
 
+  /**
+   * The service close gate is registered before this operation admits a runner
+   * repair. Seeded source calls acquire that gate before runner admission too;
+   * they cannot hold a runner record while waiting behind this operation. Source
+   * calls for completed graphs bypass the gate but serialize on this runner key.
+   * Never reserve a repair runner record before acquiring the service close gate.
+   */
   function requestCodeGraphSummaryRepair(
     input: CodeGraphSummaryRepairRequest,
   ): Promise<CodeGraphSummaryRepairResult> {
@@ -1732,6 +2004,8 @@ export function createCodeGraphBuildScheduler(
                   'Code graph generation is unavailable for this project.',
               };
             }
+            // Resolver awaits allow another completed-graph source to enter the
+            // runner. Join it (including the drain) before the authoritative read.
             if (
               !(await waitForCurrentSourceWriter(input.key, rememberSource))
             ) {
@@ -1790,6 +2064,8 @@ export function createCodeGraphBuildScheduler(
               projection.state === 'missing' ||
               projection.state === 'error'
             ) {
+              // No existing authorized database, or a real read failure: neither is
+              // permission to create/bootstrap a replacement writer or mask failure.
               return {
                 ok: false,
                 attemptId: null,
@@ -1798,6 +2074,9 @@ export function createCodeGraphBuildScheduler(
                   'The retained code-graph summary could not be verified.',
               };
             }
+            // No await between the cancel/readiness checks and same-key admission.
+            // A racing source during the readonly read is serialized by enqueue;
+            // the Engine method rechecks ready and may no-op after that publication.
             const response = await enqueueCodeGraphWorkerRequest(
               input.key,
               {
@@ -1855,12 +2134,14 @@ export function createCodeGraphBuildScheduler(
           }
         },
       )
-      .catch((): CodeGraphSummaryRepairResult => ({
-        ok: false,
-        attemptId: null,
-        reason: 'worker-failed',
-        message: 'The retained code-graph writer could not be closed.',
-      }));
+      .catch(
+        (): CodeGraphSummaryRepairResult => ({
+          ok: false,
+          attemptId: null,
+          reason: 'worker-failed',
+          message: 'The retained code-graph writer could not be closed.',
+        }),
+      );
     attempt.promise = promise;
     summaryRepairAttempts.set(input.key, attempt);
     void promise.then((outcome) => {
@@ -1881,6 +2162,28 @@ export function createCodeGraphBuildScheduler(
     return promise;
   }
 
+  /**
+   * Cancel a queued or running build for `key`. A running worker is killed and
+   * the in-flight promise rejects with `reason: 'canceled'`; a still-queued
+   * build is dropped without ever spawning. Unknown keys are a no-op.
+   *
+   * Cancellation is marked synchronously; live writer slots/record settlement
+   * for new repair records are held until observed exit (no timeout proof).
+   * The returned promise also awaits
+   * canceled repair preparation, and resolves once the killed worker has EXITED —
+   * i.e. its DatabaseSync handle on graph.db is released — so worktree cleanup
+   * can safely close engines and remove the database afterwards. Cancels are
+   * exit-wait-preserving across ALL kill paths: a key whose record is already
+   * gone (an earlier cancel, the watchdog, or a protocol-failure kill) but
+   * whose worker has not exited yet returns that still-pending wait (see
+   * {@link pendingExitWaits}) rather than resolving vacuously, and a worker
+   * that answered but has not exited yet is stopped and waited for the same
+   * way. Resolves
+   * immediately for keys with no live worker, preparing repair or pending exit, never
+   * rejects, and falls through after {@link CHILD_EXIT_WAIT_MS} so no caller
+   * can hang on a zombie non-repair worker. Repair cleanup deliberately remains
+   * pending until observed exit: no new writer is authorized by that timer.
+   */
   function cancelBuild(
     key: string,
     options?: {
@@ -1907,15 +2210,19 @@ export function createCodeGraphBuildScheduler(
     };
     const supersession = supersessions.get(key);
     if (supersession !== undefined) {
+      // Builds waiting for a superseded drain to exit must not start.
       supersession.canceled = true;
     }
     const record = builds.get(key);
+    // A worker answers before it exits, so one whose record is gone may still
+    // hold the database.
     for (const child of unconfirmedWriterExits.get(key)?.keys() ?? []) {
       if (child === record?.child) continue;
       void registerExitWait(key, child);
       killChild(child);
     }
     if (record !== undefined) {
+      // An eager seed waiting on this drain must not start.
       if (record.draining) record.drainCanceled = true;
       if (
         record.pendingRejection !== undefined &&
@@ -1923,6 +2230,10 @@ export function createCodeGraphBuildScheduler(
       ) {
         return cleanupFence();
       }
+      // Even after a worker failure, an explicit stop must remain authoritative
+      // for a reserved source follow-up while the repair writer is exiting.
+      // rejectRecord registers the exit wait (when a live child is killed);
+      // read it back below rather than registering a duplicate here.
       rejectRecord(
         record,
         new CodeGraphWorkerBuildError(
@@ -1934,6 +2245,14 @@ export function createCodeGraphBuildScheduler(
     return cleanupFence();
   }
 
+  /**
+   * Reject and tear down every in-flight and queued build. Called on app
+   * teardown so no worker outlives the desktop app. Kills are issued
+   * synchronously; the returned promise resolves once every killed worker has
+   * exited (each with the same bounded {@link CHILD_EXIT_WAIT_MS} fallthrough
+   * as {@link cancelBuild}) — including workers killed by EARLIER cancels or
+   * watchdog/protocol kills that have not exited yet — and never rejects.
+   */
   function killAllBuilds(): Promise<void> {
     const repairExitFences = Array.from(builds.values())
       .filter((record) => isRepairRequest(record.request))
@@ -1944,6 +2263,8 @@ export function createCodeGraphBuildScheduler(
     for (const supersession of Array.from(supersessions.values())) {
       supersession.canceled = true;
     }
+    // Reject queued (never-spawned) builds first, so freeing a running slot
+    // below can never pump a worker into existence just to kill it.
     for (const record of Array.from(queue)) {
       rejectRecord(
         record,
@@ -1965,6 +2286,9 @@ export function createCodeGraphBuildScheduler(
     }
     clearBackgroundBuildPumpTimer();
     backgroundBuildReadyAt = 0;
+    // Every kill above registered its exit wait via rejectRecord; the map now
+    // holds one folded entry per key, covering both the workers just killed
+    // and any killed earlier (cancel/watchdog/protocol) that have not exited.
     return Promise.all([
       ...Array.from(pendingExitWaits.values()),
       ...repairExitFences,
@@ -2046,10 +2370,19 @@ export function createCodeGraphBuildScheduler(
         activeBackgroundBuildCount += 1;
       }
     }
+    // The ONLY not-running -> running transition for this key: a coalesced
+    // second matching operation for the same key returns the existing record's
+    // promise without ever reaching `startBuild`, and a
+    // still-queued record only reaches here once, right when it actually
+    // forks a worker. Emitted even if the fork below fails — a failed spawn
+    // still attempted to start the build and immediately settles (emitting
+    // 'idle' via `finalize`), so the pair is always balanced.
     setRecordBuildStatus(record, 'building');
     if (isVisibleQueueRecord(record)) emitQueueSnapshot();
 
     if (isSummaryRepairRequest(record.request)) {
+      // Held total/background slots cover this bounded admission read too. A
+      // confirmed publication can satisfy a queued repair without Engine.open.
       const watchdog = setTimeout(
         () =>
           rejectRecord(
@@ -2112,6 +2445,7 @@ export function createCodeGraphBuildScheduler(
   function forkBuild(record: BuildRecord, executionTimeoutMs: number): void {
     let child: CodeGraphBuildHostProcess;
     try {
+      // Repair cancellation retains the record and slots through actual exit.
       child = host.launchBuildHost();
     } catch (error) {
       rejectRecord(
@@ -2125,16 +2459,24 @@ export function createCodeGraphBuildScheduler(
     }
     record.child = child;
     void registerActualWriterExit(record.key, child);
+    // Core accounting counts the build until its worker exits, however it ends.
     host.trackBuildHost(
       record.id,
       new Promise<void>((resolve) => {
         child.once('exit', () => resolve());
       }),
     );
+    // A host's `pid` stays undefined until it emits `spawn`, so the
+    // priority is applied from that event. Background generation enters the
+    // Darwin background band (lowest CPU priority and throttled disk I/O);
+    // agent-requested builds and eager creation seeds have a waiting caller and
+    // only lower their CPU priority.
     record.backgroundPolicy =
       record.priority !== 'agent' && !isEagerSeedRequest(record.request);
     child.once('spawn', () => {
       if (record.settled || record.pendingRejection !== undefined) {
+        // A host refuses a kill before it launches. Keep actual-exit
+        // ownership and land a canceled or failed build's kill on spawn.
         killChild(child);
         return;
       }
@@ -2146,6 +2488,9 @@ export function createCodeGraphBuildScheduler(
       }
     });
 
+    // Watchdog and event handlers are wired BEFORE the request is posted so a
+    // worker that responds (or dies) synchronously can never race ahead of its
+    // own handlers.
     const timeoutMs = isRepairRequest(record.request)
       ? Math.max(
           1,
@@ -2172,6 +2517,8 @@ export function createCodeGraphBuildScheduler(
         return;
       }
       if (record.draining) {
+        // The derived completion (or anything else) ends the drain; the
+        // caller already has its answer.
         if (!record.settled) finalize(record);
         return;
       }
@@ -2183,6 +2530,8 @@ export function createCodeGraphBuildScheduler(
         resolveRecord(record, message);
         return;
       }
+      // rejectRecord kills the worker; a worker that speaks a broken protocol is
+      // terminated rather than left running.
       rejectRecord(
         record,
         new CodeGraphWorkerBuildError(
@@ -2193,6 +2542,8 @@ export function createCodeGraphBuildScheduler(
     });
 
     child.on('exit', (code: number) => {
+      // Mark first so rejectRecord skips exit-wait registration — the child is
+      // already gone; there is nothing left to wait for.
       record.childExited = true;
       if (
         record.pendingResolution !== undefined &&
@@ -2201,6 +2552,8 @@ export function createCodeGraphBuildScheduler(
         resolveRecord(record, record.pendingResolution);
         return;
       }
+      // A message-first exit finds the record already settled (no-op). Reaching
+      // here while unsettled means the worker died before responding.
       rejectRecord(
         record,
         record.pendingRejection ??
@@ -2214,6 +2567,7 @@ export function createCodeGraphBuildScheduler(
     try {
       child.postMessage(requestWithQueueWait(record));
     } catch (error) {
+      // rejectRecord kills the worker we just spawned but could not hand work to.
       rejectRecord(
         record,
         new CodeGraphWorkerBuildError(
@@ -2224,6 +2578,7 @@ export function createCodeGraphBuildScheduler(
     }
   }
 
+  /** Stamps the time a build waited in the queue into its timing prelude. */
   function requestWithQueueWait(record: BuildRecord): CodeGraphWorkerRequest {
     const request = record.request;
     if (
@@ -2254,8 +2609,12 @@ export function createCodeGraphBuildScheduler(
       record.child !== undefined &&
       !record.childExited
     ) {
+      // A terminal repair response does not release the owned writer lifecycle:
+      // retain both slots/promise until observed worker exit, including close failures.
       if (record.pendingResolution !== undefined) return;
       record.pendingResolution = response;
+      // Keep the execution watchdog armed: response-without-exit is not success.
+      // Only the actual 'exit' handler below can complete this writer lifecycle.
       return;
     }
     record.completed = true;
@@ -2270,6 +2629,8 @@ export function createCodeGraphBuildScheduler(
     if (record.settled) {
       return;
     }
+    // Never release a running repair's total/background slots before its exit
+    // fence. Only the actual exit handler can set childExited.
     if (record.child !== undefined && !record.childExited) {
       if (isRepairRequest(record.request)) {
         rejectRecordAfterChildExit(record, error);
@@ -2277,6 +2638,8 @@ export function createCodeGraphBuildScheduler(
       }
       void registerExitWait(record.key, record.child);
     }
+    // A canceled/timed-out/malformed running build must have its worker killed;
+    // resolveRecord's own success path lets the worker exit on its own.
     if (!record.childExited) killChild(record.child);
     finalize(record);
     record.reject(error);
@@ -2288,6 +2651,9 @@ export function createCodeGraphBuildScheduler(
   ): void {
     if (record.settled) return;
     if (record.pendingRejection !== undefined) {
+      // The first explicit cancellation/availability decision is sticky, but
+      // takes precedence over an earlier protocol/watchdog failure. Do not kill
+      // twice or release the repair record/slots before observed writer exit.
       if (
         isRepairRequest(record.request) &&
         record.pendingRejection.reason !== 'canceled' &&
@@ -2320,11 +2686,18 @@ export function createCodeGraphBuildScheduler(
     killChild(child);
     void exitWait.then(() => {
       if (record.settled) return;
+      // Preserve legacy non-repair bounded finalization without claiming an
+      // actual exit. unconfirmedWriterExits continues fencing every new repair.
       finalize(record);
       record.reject(error);
     });
   }
 
+  // Idempotent bookkeeping shared by both terminal paths: clear the watchdog,
+  // drop the record from the in-flight map and the pending queue, free the
+  // concurrency slot if the build had started, then pump the queue. Callers
+  // resolve/reject AFTER this so a synchronous downstream reaction (e.g. issuing
+  // another build) sees consistent state.
   function finalize(record: BuildRecord): void {
     record.settled = true;
     record.endDrain?.();
@@ -2361,6 +2734,15 @@ export function createCodeGraphBuildScheduler(
         }
       }
     }
+    // Single-flight (see `runCodeGraphWorkerBuild`) guarantees at most one
+    // record per key at any time, so deleting `record.key` from `builds` and
+    // `queue` above is exactly "no running build and nothing queued for this
+    // key" — the precise not-running condition, whether this record ever
+    // started (watchdog/error/worker-exit) or was canceled while still
+    // queued. Emitted for every terminal path: resolveRecord and rejectRecord
+    // both route through here. Emitted BEFORE `pumpQueue()` so this record's
+    // own idle transition is always reported before any side effect of
+    // freeing its concurrency slot (e.g. starting another key's queued build).
     setRecordBuildStatus(record, 'idle');
     if (isVisibleQueueRecord(record)) emitQueueSnapshot();
     pumpQueue();
@@ -2372,7 +2754,9 @@ export function createCodeGraphBuildScheduler(
     }
     try {
       child.kill();
-    } catch {}
+    } catch {
+      // The worker may already be gone; killing a dead process is harmless.
+    }
   }
 
   return {

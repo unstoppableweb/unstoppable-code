@@ -47,8 +47,6 @@ export function createRemoteControlApi(
       ipc.invoke(IPC_CHANNELS.remoteControlOpenMachine, deviceId),
     setAllowIncoming: (allow) =>
       ipc.invoke(IPC_CHANNELS.remoteControlSetAllowIncoming, allow),
-    setComputerName: (name) =>
-      ipc.invoke(IPC_CHANNELS.remoteControlSetComputerName, name),
     setAllowRemoteUpdates: (allow) =>
       ipc.invoke(IPC_CHANNELS.remoteControlSetAllowRemoteUpdates, allow),
     setAllowWebPreview: (allow) =>
@@ -57,6 +55,8 @@ export function createRemoteControlApi(
       ipc.invoke(IPC_CHANNELS.remoteControlSetInventorySyncEnabled, enabled),
     openPairingWindow: () =>
       ipc.invoke(IPC_CHANNELS.remoteControlOpenPairingWindow),
+    closePairingWindow: () =>
+      ipc.invoke(IPC_CHANNELS.remoteControlClosePairingWindow),
     onPairingEvent: (listener) => {
       const handler = (
         _event: IpcRendererEvent,
@@ -107,6 +107,12 @@ function safeFileName(name: string): string {
   return trimmed.length > 0 ? trimmed.slice(0, 200) : 'attachment';
 }
 
+/**
+ * Files dropped in a remote window live on this computer, so the computer
+ * being controlled cannot open them by path. Each is uploaded first, one at a
+ * time so a large selection holds one file in memory, and the paths returned
+ * are where the uploads landed there.
+ */
 export async function uploadFilesToRemote(
   ipc: Pick<PreloadIpcRenderer, 'invoke'>,
   files: ReadonlyArray<File>,

@@ -13,6 +13,7 @@ import { EyeIcon } from '@canopy/ui-shared/icons/AppIcons';
 import type { ComponentsLabEntry } from './componentsLabCatalog';
 import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
+// Relative to when the lab loads, so the rows' ages read as written here.
 const NOW = Date.now();
 const minutesAgo = (minutes: number): string =>
   new Date(NOW - minutes * 60_000).toISOString();
@@ -204,6 +205,7 @@ function AgentActivitySheet(): JSX.Element {
   );
 }
 
+/** A turn's Agent activity, for the components lab. */
 export const AGENT_ACTIVITY_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   {
     id: 'agent-activity',

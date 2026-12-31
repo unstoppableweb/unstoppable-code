@@ -13,6 +13,7 @@ import {
   memoryActionSchema,
 } from './actions';
 
+/** Aliases dispatch the same validated tools and port as the named MCP tools. */
 export function createMemoryActionFamily<H>(
   tools: AgentActionMemoryTools<H>,
 ): AgentActionFamily<H> {

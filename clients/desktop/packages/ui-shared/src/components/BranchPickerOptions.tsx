@@ -14,9 +14,12 @@ import {
 } from '../primitives/PickerParts';
 import { Tooltip } from '../primitives/Tooltip';
 
+/** Local-only branch provenance tooltip. */
 const LOCAL_BRANCH_TOOLTIP = 'Local branch';
+/** Remote-only branch provenance tooltip. */
 const REMOTE_BRANCH_TOOLTIP = 'Remote branch';
 
+/** The test id of a branch's row; `hasBothRefs` names which ref it selects. */
 export function branchPickerOptionTestId(
   testIdPrefix: string,
   branch: BranchOption,
@@ -29,11 +32,17 @@ export function branchPickerOptionTestId(
 }
 
 export interface BranchPickerOptionContentProps {
+  /**
+   * One selectable ref. A branch with both refs is passed twice, once with
+   * only its local ref and once with only its remote ref.
+   */
   branch: BranchOption;
   selected: boolean;
+  /** Prefix for the icon and provenance badge test ids. */
   testIdPrefix: string;
 }
 
+/** A branch row's content: `origin/<name>` for a remote ref, with a provenance badge. */
 export function BranchPickerOptionContent({
   branch,
   selected,
@@ -76,10 +85,12 @@ export function BranchPickerOptionContent({
 
 export interface WorktreePickerOptionContentProps {
   label: string;
+  /** Secondary line, e.g. the worktree label that tells duplicates apart. */
   description?: string;
   selected: boolean;
 }
 
+/** The content of a row for an existing worktree a new worktree can start from. */
 export function WorktreePickerOptionContent({
   label,
   description,

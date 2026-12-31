@@ -5,33 +5,33 @@ import {
   readAiGatewayModelCatalogCache,
   refreshAiGatewayModelCatalog,
 } from '@canopy/core-runtime/node/model-gateway-catalog/store';
-import type { AiGatewayModelCatalogResponse } from '@canopy/protocol/ai-gateway-models';
 import type { DaemonCloudEndpoint } from '@canopy/core-runtime/node/cloud-account/daemon';
 import {
   createCoreModelGatewayCatalogModule,
   type CoreModelGatewayCatalogModule,
 } from '@canopy/core-runtime/node/model-gateway-catalog';
 
+/*
+ * CAN-9909: the daemon owns the AI Gateway model catalog refresh (TTL timer,
+ * backoff, Retry) and is the desktop's one writer of the shared catalog
+ * cache. The fetch is the build's public, credential-free catalog route, as
+ * the curated blueprint catalog uses the same endpoint without Cloud account
+ * activation. Electron main follows `core.model.gatewayCatalog.events`; the
+ * desktop CLI keeps its own refresh behind the same cross-process lock.
+ */
+
+/** The same path as execution-engine `getAiGatewayModelCatalogCacheFilePath`. */
 export function daemonGatewayCatalogCacheFilePath(dataRoot: string): string {
   return join(dataRoot, '.cache', 'model-catalog', 'ai-gateway-v1.json');
 }
 
+/**
+ * The catalog fetch on the configured server only: a redirect is refused,
+ * never followed to another origin (a self-host build's server may not hand
+ * the daemon to a third party), and no credential is ever attached.
+ */
 function sameOriginFetch(fetcher: typeof fetch): typeof fetch {
   return (input, init) => fetcher(input, { ...init, redirect: 'error' });
-}
-
-export async function readDaemonGatewayCatalog(options: {
-  readonly dataRoot: string;
-  readonly cloud: DaemonCloudEndpoint | null;
-}): Promise<AiGatewayModelCatalogResponse | null> {
-  const { cloud, dataRoot } = options;
-  if (!cloud) return null;
-  const { entry } = await readAiGatewayModelCatalogCache({
-    cacheFilePath: daemonGatewayCatalogCacheFilePath(dataRoot),
-    serverOrigin: cloud.baseUrl,
-    brandApiNamespace: cloud.apiNamespace,
-  });
-  return entry?.catalog ?? null;
 }
 
 export function createDaemonModelGatewayCatalog(options: {

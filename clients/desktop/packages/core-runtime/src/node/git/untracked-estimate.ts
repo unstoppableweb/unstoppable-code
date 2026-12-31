@@ -6,11 +6,16 @@ import {
   type GitUntrackedEstimate,
 } from './change-set';
 
+/**
+ * Files larger than this are skipped so artifacts cannot inflate line counts
+ * or stall a changed-files listing.
+ */
 export const GIT_UNTRACKED_ESTIMATE_MAX_FILE_BYTES = 512_000;
 export const GIT_UNTRACKED_ESTIMATE_MAX_FILES =
   GIT_CHANGE_SET_MAX_UNTRACKED_FILES;
 const MAX_CONCURRENT_READS = 16;
 const MAX_INSERTIONS = 100_000;
+/** Git's binary heuristic: a NUL byte within the first 8000 bytes. */
 const BINARY_SNIFF_BYTES = 8000;
 
 const NO_CHANGE: GitUntrackedEstimate = { insertions: 0, binary: false };
@@ -71,6 +76,7 @@ async function estimateOne(filePath: string): Promise<GitUntrackedEstimate> {
         .subarray(0, Math.min(totalBytesRead, BINARY_SNIFF_BYTES))
         .includes(0)
     )
+      // Binary, as git classifies it: it has no lines to count.
       return { insertions: 0, binary: true };
     const content = buffer.toString('utf8', 0, totalBytesRead);
     return {
@@ -85,15 +91,27 @@ async function estimateOne(filePath: string): Promise<GitUntrackedEstimate> {
   }
 }
 
+/** `child` is `root` or below it; both are real paths. */
 function isWithin(root: string, child: string): boolean {
   const rel = relative(root, child);
   return rel === '' || (rel.split(sep)[0] !== '..' && !isAbsolute(rel));
 }
 
 export interface GitUntrackedEstimateOptions {
+  /**
+   * Count a file only when its parent directory resolves inside `root`, so a
+   * directory swapped for a symbolic link after Git listed it is not read.
+   * The final component is never followed either way.
+   */
   readonly confined?: boolean;
 }
 
+/**
+ * Line counts for untracked files, which `git diff --numstat` never lists
+ * because they have no HEAD side, so an added file shows `+N` like a tracked
+ * one. Unreadable files count as 0 rather than failing the whole listing;
+ * the total is capped after every read, in listing order.
+ */
 export async function estimateGitUntrackedChanges(
   root: string,
   files: readonly string[],
@@ -115,17 +133,22 @@ export async function estimateGitUntrackedChanges(
         let count = NO_CHANGE;
         try {
           const filePath = join(root, file);
+          // An unresolvable root skips the file without claiming it escaped.
           if (realRoot === undefined) count = await estimateOne(filePath);
           else if (realRoot !== null)
             count = isWithin(realRoot, await realpath(dirname(filePath)))
               ? await estimateOne(filePath)
               : CONFINED;
-        } catch {}
+        } catch {
+          // Unreadable files count as zero without failing the whole listing.
+        }
         counts[index] = count;
       }
     },
   );
   await Promise.all(workers);
+  // Apply the ceiling after reads finish so filesystem timing cannot change
+  // which files contribute to the displayed aggregate.
   let remaining = MAX_INSERTIONS;
   return counts.map((change) => {
     const insertions = Math.min(change.insertions, remaining);

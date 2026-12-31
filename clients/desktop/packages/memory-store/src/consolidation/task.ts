@@ -43,18 +43,6 @@ import {
 } from '@canopy/memory-consolidation/input-budget';
 import { memoryConsolidationInputHashParts } from '@canopy/memory-consolidation/input-hash';
 import {
-  consolidationTokenBudget,
-  DEFAULT_CONSOLIDATION_CONTEXT_WINDOW_TOKENS,
-  MAX_CONSOLIDATION_PASSES_PER_RUN,
-  type ConsolidationTokenBudget,
-} from '@canopy/memory-consolidation/model-budget';
-import { CONSOLIDATION_SCHEMA } from '@canopy/memory-consolidation/output';
-import {
-  CONSOLIDATION_SYSTEM_PROMPT,
-  consolidationFileTokens,
-  consolidationPromptBaseTokens,
-} from '@canopy/memory-consolidation/prompt';
-import {
   inspectMemoryLinks,
   mergeUnresolvedMemoryLinks,
 } from '@canopy/memory-consolidation/link-health';
@@ -94,7 +82,6 @@ import {
   assertMemoryWriteAdmitted,
   ensureOwnerOnlyMemoryDir,
   isMemoryMarkdownFileName,
-  LocalMemoryWriteAdmissionError,
   moveWithoutReplacing,
   readMemoryFileBytes,
   readMemoryText,
@@ -124,6 +111,11 @@ import {
 import { readConsolidationState, type ConsolidationTaskResult } from './state';
 import { deleteStaleUsageRows } from './usage-cleanup';
 
+/**
+ * Thrown by a host model callback when Electron reports the helper provider is
+ * signed out with no billing source (CAN-7062). Rethrown on a failed run so the
+ * caller records `skipped` without consuming any input.
+ */
 export class HelperNoBillingSourceSignalError extends Error {
   constructor(message: string) {
     super(message);
@@ -131,6 +123,11 @@ export class HelperNoBillingSourceSignalError extends Error {
   }
 }
 
+/**
+ * Thrown by a host model callback when Electron re-checks preferences/model
+ * policy inside the background helper queue and refuses execution (for example,
+ * local memory was disabled while the task waited in queue).
+ */
 export class HelperRefusedSignalError extends Error {
   readonly result: 'skipped' | 'failed';
 
@@ -148,9 +145,13 @@ export interface RunDeviceLocalConsolidationOptions {
   ) => Promise<MemoryConsolidationModelResponse>;
   readonly shouldContinue?: () => boolean | Promise<boolean>;
   readonly snapshotBeforeWrite?: boolean;
+  /**
+   * Whether topic usage is fully visible to this process when validating prune
+   * candidates. Set `false` when another process (for example, Electron chat
+   * recall's `recordUsageSoon` batch) may hold unflushed topic usage so
+   * pruning is conservatively vetoed. Defaults to `true`.
+   */
   readonly allowTopicPruning?: boolean;
-  readonly contextWindowTokens?: number;
-  readonly reportedContextWindowTokens?: number;
   readonly now?: Date;
   readonly warn?: (message: string, code: string) => void;
 }
@@ -233,7 +234,6 @@ interface ConsolidationInputCandidate {
 interface ConsolidationInputBatch {
   files: ConsolidationInputFile[];
   omitted: ConsolidationInputOmission;
-  usedTokens: number;
 }
 
 interface ConsolidationImportInputBatch extends ConsolidationInputBatch {
@@ -338,9 +338,6 @@ async function selectFilesWithinBudget(options: {
   usage: Map<string, MemoryUsageEntry>;
   candidates: ConsolidationInputCandidate[];
   budgetBytes: number;
-  budgetTokens: number;
-  firstFileBudgetTokens?: number;
-  tokenCost: (file: ConsolidationInputFile) => number;
   maxFiles: number;
   accepts?: (file: ConsolidationInputFile) => boolean;
   onOverBudget: 'stop' | 'skip';
@@ -351,7 +348,6 @@ async function selectFilesWithinBudget(options: {
     totalBytes: 0,
   };
   let includedBytes = 0;
-  let includedTokens = 0;
   const omitRemaining = (fromIndex: number): void => {
     for (const remaining of options.candidates.slice(fromIndex)) {
       omitted.fileCount += 1;
@@ -384,23 +380,12 @@ async function selectFilesWithinBudget(options: {
     );
     if (file === null || options.accepts?.(file) === false) continue;
     const costBytes = promptEntryCostBytes(file);
-    const costTokens = options.tokenCost(file);
-    const fileBudgetTokens = Math.max(
-      options.budgetTokens,
-      options.firstFileBudgetTokens ?? 0,
-    );
-    const roomTokens =
-      files.length === 0 ? fileBudgetTokens : options.budgetTokens;
-    if (
-      includedBytes + costBytes > options.budgetBytes ||
-      includedTokens + costTokens > roomTokens
-    ) {
+    if (includedBytes + costBytes > options.budgetBytes) {
       omitted.fileCount += 1;
       omitted.totalBytes += costBytes;
       if (
         options.onOverBudget === 'stop' &&
-        promptEntryFitsBudget(file, options.budgetBytes) &&
-        costTokens <= fileBudgetTokens
+        promptEntryFitsBudget(file, options.budgetBytes)
       ) {
         omitRemaining(index + 1);
         break;
@@ -409,17 +394,14 @@ async function selectFilesWithinBudget(options: {
     }
     files.push(file);
     includedBytes += costBytes;
-    includedTokens += costTokens;
   }
-  return { files, omitted, usedTokens: includedTokens };
+  return { files, omitted };
 }
 
 async function readInboxFiles(
   scopeDir: string,
   usage: Map<string, MemoryUsageEntry>,
   names: string[],
-  budgetTokens: number,
-  firstFileBudgetTokens: number,
   accepts?: (file: ConsolidationInputFile) => boolean,
 ): Promise<ConsolidationInputBatch> {
   const candidates = await inspectInputFiles(
@@ -433,9 +415,6 @@ async function readInboxFiles(
     candidates,
     ...(accepts ? { accepts } : {}),
     budgetBytes: INBOX_INPUT_BUDGET_BYTES,
-    budgetTokens,
-    firstFileBudgetTokens,
-    tokenCost: (file) => consolidationFileTokens(file, 'inbox'),
     maxFiles: MAX_INBOX_FILES_PER_RUN,
     onOverBudget: 'stop',
   });
@@ -444,7 +423,6 @@ async function readInboxFiles(
 async function readTopicFiles(
   scopeDir: string,
   usage: Map<string, MemoryUsageEntry>,
-  budgetTokens: number,
 ): Promise<ConsolidationInputBatch> {
   const topicsDir = join(scopeDir, 'topics');
   let names: string[];
@@ -460,7 +438,6 @@ async function readTopicFiles(
       return {
         files: [],
         omitted: { fileCount: 0, totalBytes: 0 },
-        usedTokens: 0,
       };
     }
     throw error;
@@ -479,8 +456,6 @@ async function readTopicFiles(
     usage,
     candidates: [...inspected].sort(compareUsageForRetention),
     budgetBytes: TOPICS_INPUT_BUDGET_BYTES,
-    budgetTokens,
-    tokenCost: (file) => consolidationFileTokens(file, 'topic'),
     maxFiles: Number.POSITIVE_INFINITY,
     onOverBudget: 'skip',
   });
@@ -506,8 +481,6 @@ async function readImportFiles(
   scopeDir: string,
   usage: Map<string, MemoryUsageEntry>,
   pending: PendingSources,
-  budgetTokens: number,
-  firstFileBudgetTokens: number,
   accepts?: (file: ConsolidationInputFile) => boolean,
 ): Promise<ConsolidationImportInputBatch> {
   warnAboutUnusableImports(pending);
@@ -542,9 +515,6 @@ async function readImportFiles(
     candidates: oldestFirst,
     ...(accepts ? { accepts } : {}),
     budgetBytes: IMPORTS_INPUT_BUDGET_BYTES,
-    budgetTokens,
-    firstFileBudgetTokens,
-    tokenCost: (file) => consolidationFileTokens(file, 'import'),
     maxFiles: Number.POSITIVE_INFINITY,
     onOverBudget: 'stop',
   });
@@ -582,6 +552,11 @@ function sha256Hex(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex');
 }
 
+/**
+ * A synced run may consume only the notes the cloud holds as pending: a note
+ * still queued for sync, kept on this device, or an import never sent stays
+ * for a later run.
+ */
 function consumablePending(
   pending: PendingSources,
   consumable: ReadonlyMap<string, LocalMemorySyncedNote> | undefined,
@@ -598,6 +573,11 @@ function consumablePending(
   };
 }
 
+/**
+ * Whether a file holds the note the cloud holds pending under its key: an
+ * inbox note by the ID in its content, an import by the hash of its body. A
+ * file replaced after the listing was read is left for a later run.
+ */
 function holdsConsumableNote(
   consumable: ReadonlyMap<string, LocalMemorySyncedNote>,
 ): (file: ConsolidationInputFile) => boolean {
@@ -610,35 +590,13 @@ function holdsConsumableNote(
   };
 }
 
-export function consolidationInputTokenBudget(
-  contextWindowTokens: number | undefined,
-  reportedContextWindowTokens?: number,
-): ConsolidationTokenBudget {
-  return consolidationTokenBudget({
-    ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
-    ...(reportedContextWindowTokens !== undefined
-      ? { reportedContextWindowTokens }
-      : {}),
-    systemPrompt: CONSOLIDATION_SYSTEM_PROMPT,
-    schema: CONSOLIDATION_SCHEMA,
-  });
-}
-
-const PENDING_SECTION_SHARE = 0.5;
-
 export async function collectConsolidationInput(
   scopeDir: string,
   options: {
     readonly allowTopicPruning?: boolean;
     consumable?: ReadonlyMap<string, LocalMemorySyncedNote>;
-    readonly contextWindowTokens?: number;
-    readonly reportedContextWindowTokens?: number;
   } = {},
 ): Promise<ConsolidationInput> {
-  const tokenBudget = consolidationInputTokenBudget(
-    options.contextWindowTokens,
-    options.reportedContextWindowTokens,
-  );
   const memoryMd = await readTextOrEmpty(scopeDir, join(scopeDir, 'MEMORY.md'));
   const complete = await readLocalMemoryState(scopeDir);
   const state = await readConsolidationState(scopeDir);
@@ -666,41 +624,16 @@ export async function collectConsolidationInput(
     options.consumable === undefined
       ? undefined
       : holdsConsumableNote(options.consumable);
-  const indexWithinLimits = isMemoryIndexWithinLimits(memoryMd);
-  let roomTokens = Math.max(
-    0,
-    tokenBudget.promptTokens -
-      consolidationPromptBaseTokens({
-        memoryMd,
-        topicFiles: [],
-        inboxFiles: [],
-        importFiles: [],
-        linkHealth,
-        inputHash: '',
-        indexWithinLimits,
-        usageTrackingSince: effectiveTrackingSince,
-      }),
-  );
   const inbox = await readInboxFiles(
     scopeDir,
     usage,
     pending.inboxFiles,
-    Math.floor(roomTokens * PENDING_SECTION_SHARE),
-    roomTokens,
     accepts,
   );
   const inboxFiles = inbox.files;
-  roomTokens -= inbox.usedTokens;
-  const imports = await readImportFiles(
-    scopeDir,
-    usage,
-    pending,
-    Math.floor(roomTokens * PENDING_SECTION_SHARE),
-    roomTokens,
-    accepts,
-  );
+  const imports = await readImportFiles(scopeDir, usage, pending, accepts);
   const importFiles = imports.files;
-  roomTokens -= imports.usedTokens;
+  const indexWithinLimits = isMemoryIndexWithinLimits(memoryMd);
   if (
     inboxFiles.length === 0 &&
     importFiles.length === 0 &&
@@ -729,11 +662,10 @@ export async function collectConsolidationInput(
       }),
       indexWithinLimits,
       usageTrackingSince: effectiveTrackingSince,
-      tokenBudget,
     };
   }
 
-  const topics = await readTopicFiles(scopeDir, usage, roomTokens);
+  const topics = await readTopicFiles(scopeDir, usage);
   const topicFiles = topics.files;
   return {
     memoryMd,
@@ -755,7 +687,6 @@ export async function collectConsolidationInput(
     }),
     indexWithinLimits,
     usageTrackingSince: effectiveTrackingSince,
-    tokenBudget,
   };
 }
 
@@ -1130,6 +1061,12 @@ async function writableEditRevision(
   }
 }
 
+/**
+ * Runs one device-local consolidation pass over `options.scopeDir` using
+ * `@canopy/memory-consolidation/run`, delegating model generation to the
+ * injected `options.model` port and applying results under the cross-process
+ * scope write lock with a pre-write snapshot and compensating rollback.
+ */
 export async function runDeviceLocalConsolidation(
   options: RunDeviceLocalConsolidationOptions,
 ): Promise<ConsolidationTaskResult> {
@@ -1148,12 +1085,6 @@ export async function runDeviceLocalConsolidation(
   const priorState = await readLocalMemoryState(options.scopeDir);
   const input = await collectConsolidationInput(options.scopeDir, {
     allowTopicPruning,
-    ...(options.contextWindowTokens !== undefined
-      ? { contextWindowTokens: options.contextWindowTokens }
-      : {}),
-    ...(options.reportedContextWindowTokens !== undefined
-      ? { reportedContextWindowTokens: options.reportedContextWindowTokens }
-      : {}),
   });
 
   const apply: MemoryConsolidationPorts['apply'] = async (plan) => {
@@ -1266,182 +1197,13 @@ export async function runDeviceLocalConsolidation(
   };
 }
 
-function carriedFiles(result: ConsolidationTaskResult): number {
-  return (
-    (result.carriedOver?.inboxFiles ?? 0) +
-    (result.carriedOver?.importFiles ?? 0)
-  );
-}
-
-const MAX_WINDOW_HALVINGS = 2;
-
-const reducedWindows = new Map<
-  string,
-  { window: number; halvings: number; floor?: true }
->();
-
-function windowKey(scopeDir: string, reportedWindow: number): string {
-  return `${scopeDir}\0${reportedWindow}`;
-}
-
-export function consolidationWindowFor(
-  scopeDir: string,
-  contextWindowTokens: number | undefined,
-): { readonly window: number; readonly reportedWindow: number } {
-  const reportedWindow =
-    contextWindowTokens ?? DEFAULT_CONSOLIDATION_CONTEXT_WINDOW_TOKENS;
-  return {
-    window:
-      reducedWindows.get(windowKey(scopeDir, reportedWindow))?.window ??
-      reportedWindow,
-    reportedWindow,
-  };
-}
-
-export function recordConsolidationWindow(
-  scopeDir: string,
-  contextWindowTokens: number | undefined,
-  result: ConsolidationTaskResult,
-): boolean {
-  const { window, reportedWindow } = consolidationWindowFor(
-    scopeDir,
-    contextWindowTokens,
-  );
-  const key = windowKey(scopeDir, reportedWindow);
-  const reduced = reducedWindows.get(key);
-  if (
-    result.status === 'clean' ||
-    (result.status === 'success' && carriedFiles(result) === 0)
-  ) {
-    return reducedWindows.delete(key);
-  }
-  if (result.status !== 'failed') return false;
-  if (result.budgetRefused === true) {
-    if (reduced === undefined || reduced.halvings === 0) return false;
-    reducedWindows.set(key, {
-      window: Math.min(reportedWindow, reduced.window * 2),
-      halvings: reduced.halvings - 1,
-      floor: true,
-    });
-    return true;
-  }
-  if (result.requestFailed !== true || reduced?.floor === true) return false;
-  const halvings = reduced?.halvings ?? 0;
-  if (halvings >= MAX_WINDOW_HALVINGS) return false;
-  reducedWindows.set(key, {
-    window: Math.floor(window / 2),
-    halvings: halvings + 1,
-  });
-  return true;
-}
-
-export async function runDeviceLocalConsolidationPasses(
-  options: RunDeviceLocalConsolidationOptions & { readonly maxPasses?: number },
-): Promise<ConsolidationTaskResult & { readonly passes: number }> {
-  const maxPasses = Math.max(
-    1,
-    options.maxPasses ?? MAX_CONSOLIDATION_PASSES_PER_RUN,
-  );
-  const warn =
-    options.warn ??
-    ((message: string, code: string): void => {
-      process.emitWarning(message, { code });
-    });
-  let passes = 0;
-  let committed = false;
-  const runPass = async (): Promise<ConsolidationTaskResult> => {
-    for (;;) {
-      const { window, reportedWindow } = consolidationWindowFor(
-        options.scopeDir,
-        options.contextWindowTokens,
-      );
-      let next: ConsolidationTaskResult;
-      try {
-        next = await runDeviceLocalConsolidation({
-          ...options,
-          ...(window < reportedWindow
-            ? {
-                contextWindowTokens: window,
-                reportedContextWindowTokens: reportedWindow,
-              }
-            : {}),
-          ...(committed ? { snapshotBeforeWrite: false } : {}),
-        });
-      } catch (error) {
-        if (!committed || error instanceof LocalMemoryWriteAdmissionError)
-          throw error;
-        next = {
-          status: 'failed',
-          reason: error instanceof Error ? error.message : String(error),
-        };
-      }
-      const steppedBack =
-        next.status === 'failed' &&
-        next.budgetRefused === true &&
-        window < reportedWindow;
-      const changed = recordConsolidationWindow(
-        options.scopeDir,
-        options.contextWindowTokens,
-        next,
-      );
-      if (steppedBack && changed) continue;
-      passes += 1;
-      return next;
-    }
-  };
-
-  let result = await runPass();
-  committed = result.status === 'success';
-  let budgetLimited = false;
-  let stoppedEarly = false;
-  while (passes < maxPasses && result.status === 'success') {
-    const carried = carriedFiles(result);
-    if (carried === 0) break;
-    if ((result.consumedFiles ?? 0) === 0) {
-      budgetLimited = true;
-      break;
-    }
-    if (options.shouldContinue && !(await options.shouldContinue())) {
-      stoppedEarly = true;
-      break;
-    }
-    const next = await runPass();
-    if (next.status === 'partial') {
-      result = next;
-      break;
-    }
-    if (next.status !== 'success') {
-      stoppedEarly = true;
-      if (next.status !== 'clean' && next.status !== 'cancelled')
-        warn(
-          `Local memory consolidation pass ${passes} did not finish (${next.reason ?? next.status}); ${carried} pending notes or imports wait for the next run`,
-          'LOCAL_MEMORY_CONSOLIDATION_PASS_STOPPED',
-        );
-      break;
-    }
-    result =
-      result.notice !== undefined && next.notice === undefined
-        ? { ...next, notice: result.notice }
-        : next;
-    if (carriedFiles(next) >= carried) {
-      budgetLimited = true;
-      break;
-    }
-  }
-  const left = result.status === 'success' ? carriedFiles(result) : 0;
-  if (left > 0 && budgetLimited)
-    warn(
-      `Local memory consolidation left ${left} pending notes or imports that didn't fit the model's context window this run`,
-      'LOCAL_MEMORY_CONSOLIDATION_CARRIED_OVER',
-    );
-  else if (left > 0 && !stoppedEarly && passes >= maxPasses)
-    warn(
-      `Local memory consolidation reached its ${maxPasses}-pass limit; ${left} pending notes or imports wait for the next run`,
-      'LOCAL_MEMORY_CONSOLIDATION_PASS_LIMIT',
-    );
-  return { ...result, passes };
-}
-
+/**
+ * The document changes a complete commit of `output` over `prior` makes: a
+ * put for every new or changed document and a delete for every topic the
+ * output dropped or pruned (design §12.1 step 5). Documents are compared and
+ * sent as the cloud holds them, with LF line endings: what a run keeps from
+ * the replica may have been saved with CRLF.
+ */
 function consolidationChanges(
   prior: LocalMemoryState,
   output: ConsolidationOutput,
@@ -1469,6 +1231,8 @@ function consolidationChanges(
   for (const topic of target.topicFiles) {
     const identity = topicIdentity(topic.filename);
     targetIdentities.add(identity);
+    // A topic keeps its identity across a change of case; the cloud
+    // replaces the version of that identity, so one put is the change.
     const before = priorTopics.get(identity);
     const content = normalizeMemoryDocumentContent(topic.content);
     if (
@@ -1487,6 +1251,7 @@ function consolidationChanges(
   return changes;
 }
 
+/** Whether the cloud would refuse a change as holding a secret (design §10.5). */
 function holdsSecret(change: MemoryDocumentChange): boolean {
   return (
     change.op === 'put' &&
@@ -1494,11 +1259,17 @@ function holdsSecret(change: MemoryDocumentChange): boolean {
   );
 }
 
+/** A note a synced run read, as it read it: by file key, its ID and content hash. */
 type PinnedInputs = ReadonlyMap<
   string,
   { noteId: string; contentHash: string }
 >;
 
+/**
+ * The identity of every note and import in a synced run's input, taken
+ * before generation from what the prompt holds, so the commit consumes
+ * exactly those notes whatever their files hold by then.
+ */
 function pinInputs(
   input: ConsolidationInput,
   consumable: ReadonlyMap<string, LocalMemorySyncedNote>,
@@ -1528,6 +1299,10 @@ function consumedNoteIds(
   );
 }
 
+/**
+ * Whether a pinned input is still the note it was, pending in the cloud as
+ * far as this replica knows, with the bytes the run read.
+ */
 async function pinnedInputCurrent(
   scopeDir: string,
   fileKey: string,
@@ -1546,6 +1321,11 @@ async function pinnedInputCurrent(
   );
 }
 
+/**
+ * Prune candidates the cloud's usage also shows unused (design §15), under
+ * the local rule: the cloud must have tracked uses for the whole unused
+ * window, and a use on any device keeps a topic.
+ */
 function unusedAcrossDevices(
   usage: MemoryUsageAggregate,
   candidates: ConsolidationInputFile[],
@@ -1569,7 +1349,6 @@ function unusedAcrossDevices(
 export interface SyncModel {
   model: string;
   thinkingLevel?: string;
-  contextWindowTokens?: number;
   generate: MemoryConsolidationPorts['model'];
   shouldContinue: () => boolean;
 }
@@ -1586,23 +1365,14 @@ export async function consolidateReplica(
   );
   if (editRevision == null) return { status: 'cancelled', reason: 'cancelled' };
   const priorState = await readLocalMemoryState(scopeDir);
-  const { window, reportedWindow } = consolidationWindowFor(
-    scopeDir,
-    model.contextWindowTokens,
-  );
   const input = await collectConsolidationInput(scopeDir, {
     consumable: synced.consumable,
     allowTopicPruning: false,
-    ...(window < reportedWindow
-      ? {
-          contextWindowTokens: window,
-          reportedContextWindowTokens: reportedWindow,
-        }
-      : model.contextWindowTokens !== undefined
-        ? { contextWindowTokens: model.contextWindowTokens }
-        : {}),
   });
   const pinned = pinInputs(input, synced.consumable);
+  // The local path's checks, for a commit the cloud cannot make stale: no
+  // edit through the app, no other change to the index or a topic, and every
+  // note the run read still pending here with the bytes it read.
   const inputsCurrent =
     (consolidation: LocalMemorySyncedConsolidation) => (): Promise<boolean> =>
       withMemoryWriteLock(scopeDir, async () => {
@@ -1629,6 +1399,9 @@ export async function consolidateReplica(
       : [];
     const consumed = consumedNoteIds(plan, pinned);
     if (changes.length === 0 && consumed.length === 0) return true;
+    // The output is redacted, but the index line and sources a run keeps
+    // come from the replica as it is, which may hold a local edit never
+    // committed for its secret: nothing with a secret leaves the device.
     if (changes.some(holdsSecret)) {
       throw new Error(LOCAL_MEMORY_SYNCED_SECRET_MESSAGE);
     }
@@ -1652,20 +1425,8 @@ export async function consolidateReplica(
     return true;
   };
 
-  let refused = false;
-  const result = await runMemoryConsolidation(input, {
-    model: async (request) => {
-      try {
-        return await model.generate(request);
-      } catch (error) {
-        if (
-          error instanceof HelperNoBillingSourceSignalError ||
-          error instanceof HelperRefusedSignalError
-        )
-          refused = true;
-        throw error;
-      }
-    },
+  return runMemoryConsolidation(input, {
+    model: model.generate,
     shouldContinue: () => synced.shouldContinue() && model.shouldContinue(),
     listScopeTopics: () => readScopeTopicInventory(scopeDir),
     confirmPrunable: async (candidates) =>
@@ -1682,9 +1443,6 @@ export async function consolidateReplica(
     warn: (_message, code) => process.emitWarning(code),
     now: () => new Date(),
   });
-  if (!refused)
-    recordConsolidationWindow(scopeDir, model.contextWindowTokens, result);
-  return result;
 }
 
 export async function previewMemoryMerge(

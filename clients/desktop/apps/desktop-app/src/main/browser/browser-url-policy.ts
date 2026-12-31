@@ -1,3 +1,4 @@
+import type { ScriptDevServerOpenTarget } from '@canopy/desktop-shared/scripts';
 import {
   isAllowedInAppBrowserUrl,
   isSafeExternalBrowserUrl,
@@ -17,12 +18,25 @@ export function normalizeSafeExternalBrowserUrl(rawUrl: string): string | null {
 }
 
 export {
+  classifyInAppBrowserInput,
   isAllowedInAppBrowserUrl,
   isFileBrowserUrl,
   isSafeExternalBrowserUrl,
   normalizeBrowserUrlInput,
   sameBrowserUrl,
+  type InAppBrowserInputVerdict,
 } from '@canopy/desktop-shared/lib/browser-url-policy';
+
+export function shouldOpenDevServerHitInApp(args: {
+  url: string;
+  openTarget: ScriptDevServerOpenTarget;
+  localServersOnly: boolean;
+}): boolean {
+  if (args.openTarget === 'external') {
+    return false;
+  }
+  return isAllowedInAppBrowserUrl(args.url, args.localServersOnly);
+}
 
 export type AppLinkTarget =
   | 'in-app'
@@ -30,6 +44,10 @@ export type AppLinkTarget =
   | 'external-blocked-by-local-only'
   | 'settings';
 
+/**
+ * Resolves ordinary app-content links. Callers keep authentication and
+ * explicit external-browser actions on their separate fail-closed path.
+ */
 export function resolveAppLinkTarget(args: {
   url: string;
   openAppLinksInBuiltInBrowser: boolean;

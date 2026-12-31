@@ -7,6 +7,13 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { CanopyCoreRelayApi } from '../../../shared/canopy-core-relay';
 import { requestWebCore } from '@/lib/files/web-core-file-source';
 
+/*
+ * A cloud chat's attachments for the activity rail (CAN-6175 R8d): listed
+ * with `core.artifact.list` and deleted with `worker.artifact.delete` over the
+ * web core relay, by the chat's web core id. Their bytes never cross the
+ * relay; main saves them (`cloudChats.downloadFile`, CAN-6587).
+ */
+
 export interface CloudChatAttachmentRow {
   readonly attachmentId: string;
   readonly filename: string;
@@ -24,10 +31,12 @@ export type CloudChatAttachmentList =
 
 type CoreArtifactListResult = z.output<typeof CoreArtifactListResultSchema>;
 
+/** One page holds a message's limit many times over; a chat rarely needs two. */
 const PAGE_LIMIT = 100;
 const MAX_PAGES = 10;
 
 const lists = new Map<string, CloudChatAttachmentList>();
+/** The newest read of each chat, so an older answer never replaces it. */
 const reads = new Map<string, number>();
 const listeners = new Set<() => void>();
 let readCount = 0;
@@ -37,6 +46,7 @@ function publish(chatId: string, list: CloudChatAttachmentList): void {
   for (const listener of listeners) listener();
 }
 
+/** A chat's attachments as last read, or undefined before the first read. */
 export function cloudChatAttachmentList(
   chatId: string,
 ): CloudChatAttachmentList | undefined {
@@ -52,6 +62,7 @@ export function subscribeCloudChatAttachmentLists(
   };
 }
 
+/** The attachment id of an `att:<chatId>:<attachmentId>` artifact of `chatId`. */
 function attachmentIdOf(chatId: string, artifactId: string): string | null {
   const prefix = `att:${chatId}:`;
   if (!artifactId.startsWith(prefix)) return null;
@@ -59,6 +70,10 @@ function attachmentIdOf(chatId: string, artifactId: string): string | null {
   return id === '' ? null : id;
 }
 
+/**
+ * Reads a chat's attachments, newest first. The rows already shown stay
+ * while it reads; a failed read shows the error until the next one.
+ */
 export async function refreshCloudChatAttachments(
   relay: CanopyCoreRelayApi,
   chatId: string,
@@ -98,11 +113,13 @@ export async function refreshCloudChatAttachments(
     }
     if (reads.get(chatId) === read) publish(chatId, { kind: 'ready', rows });
   } catch (error) {
+    // The section shows the error with Try again; record why it failed.
     reportClientAppError(error);
     if (reads.get(chatId) === read) publish(chatId, { kind: 'error' });
   }
 }
 
+/** Reads a chat's attachments unless they were read or are being read. */
 export function ensureCloudChatAttachments(
   relay: CanopyCoreRelayApi,
   chatId: string,
@@ -110,6 +127,7 @@ export function ensureCloudChatAttachments(
   if (!lists.has(chatId)) void refreshCloudChatAttachments(relay, chatId);
 }
 
+/** Deletes one of a chat's attachments, then reads the list again. */
 export async function deleteCloudChatAttachment(
   relay: CanopyCoreRelayApi,
   chatId: string,
@@ -124,6 +142,7 @@ export async function deleteCloudChatAttachment(
   await refreshCloudChatAttachments(relay, chatId);
 }
 
+/** A chat gained an attachment elsewhere (the composer): reread a shown list. */
 export function cloudChatAttachmentAdded(
   relay: CanopyCoreRelayApi,
   chatId: string,

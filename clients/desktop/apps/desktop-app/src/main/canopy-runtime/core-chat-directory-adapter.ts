@@ -14,6 +14,7 @@ import {
 import { type CanopyHandlerContext } from '@canopy/core-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
+/** Where a scope's chats are read; defaults to Electron main's chat state. */
 export interface CoreChatDirectoryHost {
   readTabs(projectId: string, worktreeId: string): Promise<ChatTabsFile>;
   readArchives(

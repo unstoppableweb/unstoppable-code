@@ -16,6 +16,14 @@ import {
   type CorePullRequestHost,
 } from './core-pull-request';
 
+/**
+ * `core.pullRequest.get`, `.list` and `.mergeQueue.get`, and `.create`,
+ * `.update` and `.merge`, for a host that reaches GitHub itself (CAN-4109):
+ * the daemon composes it over its own request handle. Refresh, align base
+ * and review publishing stay with the desktop dispatcher, and the three
+ * writes need only `core.pullRequest.lifecycle.write`, which admits nothing
+ * else.
+ */
 export function createCorePullRequestModule(
   host: CorePullRequestHost,
 ): RuntimeModule {

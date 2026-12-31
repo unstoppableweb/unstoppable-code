@@ -20,16 +20,7 @@ import {
   isAppAdvisorBotChatToolKey,
   isAppAdvisorDecisionToolKey,
   isAppAdvisorMemoryToolKey,
-  isAppAdvisorWorkToolKey,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
-import {
-  LIST_WORK_DESCRIPTION,
-  LIST_WORK_JSON_SCHEMA,
-  SUGGEST_DESCRIPTION,
-  SUGGEST_JSON_SCHEMA,
-  TRACK_WORK_DESCRIPTION,
-  TRACK_WORK_JSON_SCHEMA,
-} from '@canopy/agent-actions/tools/bot-work';
 import {
   RECORD_DECISION_DESCRIPTION,
   RECORD_DECISION_JSON_SCHEMA,
@@ -141,9 +132,6 @@ const descriptions = {
   run_approved_action: RUN_APPROVED_ACTION_DESCRIPTION,
   run_check: RUN_CHECK_DESCRIPTION,
   record_decision: RECORD_DECISION_DESCRIPTION,
-  track_work: TRACK_WORK_DESCRIPTION,
-  list_work: LIST_WORK_DESCRIPTION,
-  suggest: SUGGEST_DESCRIPTION,
 } as const;
 
 const schemas = {
@@ -180,21 +168,44 @@ const schemas = {
   run_approved_action: runApprovedActionJsonSchema,
   run_check: runCheckJsonSchema,
   record_decision: RECORD_DECISION_JSON_SCHEMA,
-  track_work: TRACK_WORK_JSON_SCHEMA,
-  list_work: LIST_WORK_JSON_SCHEMA,
-  suggest: SUGGEST_JSON_SCHEMA,
 } as const;
 
 export function buildAppAdvisorDynamicToolSpecs(
   options: {
+    /**
+     * Adds AddLedgerEntry, SearchLedgerEntries and UpdateLedgerEntry under
+     * their App Advisor names. Set only for a session that passed the Ledger
+     * exposure gate; dynamic tools are fixed when a thread starts, so every
+     * call re-checks the gate. Defaults to false.
+     */
     includeLedger?: boolean;
+    /**
+     * Adds SaveMemory, SearchMemory and ReadMemory. Set only for a Bot chat
+     * session that started while the `bots` experiment was on (BOTS-25
+     * phase 02c); the memory adapter checks admission on every call.
+     * Defaults to false.
+     */
     includeMemory?: boolean;
+    /**
+     * Adds RecordDecision. Set only for a Bot chat session that started with
+     * the Bot modes switch on (CAN-10156); the tool re-reads the switch on
+     * every call. Defaults to false.
+     */
     includeDecision?: boolean;
-    includeWork?: boolean;
+    /**
+     * GetCurrentUiState is advertised only while the main window's interface
+     * lease serves it (CAN-4131). Defaults to true.
+     */
     includeUiState?: boolean;
+    /**
+     * ShowFiles is advertised only while an interface lease serves it
+     * (CAN-4133). Defaults to true.
+     */
     includeShowFiles?: boolean;
   } = {},
 ): DynamicToolSpec[] {
+  // RunCheck only while the Bot modes switch is on (CAN-10170); every call
+  // checks the switch again.
   const includeRunCheck = isBotModesEnabled();
   return APP_ADVISOR_TOOL_ENTRIES.filter(
     (entry) =>
@@ -205,8 +216,6 @@ export function buildAppAdvisorDynamicToolSpecs(
         !isAppAdvisorBotChatToolKey(entry.canonicalKey)) &&
       (options.includeDecision === true ||
         !isAppAdvisorDecisionToolKey(entry.canonicalKey)) &&
-      (options.includeWork === true ||
-        !isAppAdvisorWorkToolKey(entry.canonicalKey)) &&
       (options.includeUiState !== false ||
         entry.canonicalKey !== 'get_current_ui_state') &&
       (options.includeShowFiles !== false ||
@@ -220,7 +229,8 @@ export function buildAppAdvisorDynamicToolSpecs(
   );
 }
 
-export const CODEX_DISPATCH_IMAGE_BUDGET_BYTES = Math.floor(
+/** The raw image bytes left once a dispatch result's text has its share. */
+const CODEX_DISPATCH_IMAGE_BUDGET_BYTES = Math.floor(
   ((VISUAL_PREVIEW_BUDGETS.codexResponseBytes -
     VISUAL_PREVIEW_BUDGETS.codexTextBytes -
     2048) *
@@ -238,7 +248,6 @@ export async function handleAppAdvisorDynamicToolCall(
     | 'interfaceTools'
     | 'memoryTools'
     | 'decisionTool'
-    | 'workTools'
   >,
 ): Promise<DynamicToolCallResponse> {
   const canonicalKey = getCanonicalAppAdvisorToolKey(params.tool);
@@ -260,6 +269,9 @@ export async function handleAppAdvisorDynamicToolCall(
     runtime,
     {
       toolUseId: `codex-${params.callId}`,
+      // CAN-7749: an image a DispatchAction returns (only slack_thread.open_file
+      // does) is fitted to its share of Codex's response limit, as
+      // preview_visual's screenshot is.
       ...(canonicalKey === 'dispatch_action'
         ? { imageBudgetBytes: CODEX_DISPATCH_IMAGE_BUDGET_BYTES }
         : {}),
@@ -270,14 +282,8 @@ export async function handleAppAdvisorDynamicToolCall(
       ...(isAppAdvisorDecisionToolKey(canonicalKey) && context?.decisionTool
         ? { decisionTool: true }
         : {}),
-      ...((isAppAdvisorWorkToolKey(canonicalKey) ||
-        canonicalKey === 'ask_user_question') &&
-      context?.workTools
-        ? {
-            workTools: true,
-            invocationId: `codex:${params.threadId}:${params.turnId}:${params.callId}`,
-          }
-        : {}),
+      // Codex resends the same thread, turn and call IDs for one call, so a
+      // Ledger key derived from them dedupes its retries and replays.
       ...(isAppAdvisorLedgerToolKey(canonicalKey)
         ? {
             invocationId: `codex:${params.threadId}:${params.turnId}:${params.callId}`,
@@ -287,6 +293,8 @@ export async function handleAppAdvisorDynamicToolCall(
           }
         : isAppAdvisorMemoryToolKey(canonicalKey)
           ? {
+              // A save's idempotency key derives from the call, so a resent
+              // call writes once.
               invocationId: `codex:${params.threadId}:${params.turnId}:${params.callId}`,
               ...(context?.memoryTools
                 ? { memoryTools: context.memoryTools }
@@ -294,6 +302,8 @@ export async function handleAppAdvisorDynamicToolCall(
             }
           : canonicalKey === 'run_approved_action'
             ? {
+                // The approved call runs in this call's context (CAN-10157),
+                // so it gets the session tools its own call would.
                 invocationId: `codex:${params.threadId}:${params.turnId}:${params.callId}`,
                 imageBudgetBytes: CODEX_DISPATCH_IMAGE_BUDGET_BYTES,
                 ...(context?.ledgerRuntime
@@ -321,6 +331,8 @@ export async function handleAppAdvisorDynamicToolCall(
     { type: 'inputText' as const, text: result.text },
     { type: 'inputImage' as const, imageUrl: result.imageDataUrl },
   ];
+  // Codex rejects a response over its limit, so swap the image for a note
+  // rather than lose the whole result.
   if (
     Buffer.byteLength(JSON.stringify({ success, contentItems }), 'utf8') >
     VISUAL_PREVIEW_BUDGETS.codexResponseBytes

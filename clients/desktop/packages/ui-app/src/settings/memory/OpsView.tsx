@@ -45,6 +45,9 @@ export function OpsView({
   const client = useSettingsClient();
   const errorCopy = useMemoryErrorCopy();
   const [status, setStatus] = useState<ExplorerIngestJobStatus | 'ALL'>('ALL');
+  // Status selection refetches from the status-aware endpoint — the initial
+  // server payload is only the first page, so filtering it client-side would
+  // hide older jobs of the selected status while counts still report them.
   const [filteredJobs, setFilteredJobs] = useState<ExplorerIngestJob[] | null>(
     null,
   );

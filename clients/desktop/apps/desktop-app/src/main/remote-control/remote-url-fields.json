@@ -3,9 +3,6 @@
   "projected": {
     "app-advisor:get-state": ["url"],
     "app-advisor:settings-view": ["sourceUrl", "url"],
-    "bots:decisions:answer": ["url"],
-    "bots:decisions:list": ["url"],
-    "bots:work:read": ["url"],
     "chat-project:blueprints-list": ["url"],
     "chat-project:blueprints-refresh": ["url"],
     "chat-project:create": ["url"],
@@ -16,7 +13,6 @@
     "chat:session-import-inspect": ["remoteUrl"],
     "clone-jobs:changed": ["remoteUrl"],
     "clone-jobs:list": ["remoteUrl"],
-    "issue-tracker:search-issues": ["url"],
     "mcp-servers:list-detected": ["url"],
     "mcp-servers:load-server": ["authorizationUrl", "tokenUrl", "url"],
     "mcp-servers:save-server": ["authorizationUrl", "tokenUrl", "url"],
@@ -47,11 +43,14 @@
     "workspace:combine-worktree-with-workspace": ["manifestUrl", "url"],
     "workspace:create": ["manifestUrl", "url"],
     "workspace:create-new": ["manifestUrl", "url"],
+    "workspace:create-temporary-from-repos": ["manifestUrl", "url"],
+    "workspace:create-temporary-worktree-from-repos": ["manifestUrl", "url"],
     "workspace:create-temporary-worktree-from-workspaces": [
       "manifestUrl",
       "url"
     ],
     "workspace:import-from-repo": ["manifestUrl", "url"],
+    "workspace:init-git": ["url"],
     "workspace:promote-temporary": ["manifestUrl", "url"],
     "workspace:read-settings-data": ["manifestUrl", "remoteUrl", "url"],
     "workspace:reference-repo-status-event": ["remoteUrl"],
@@ -101,7 +100,6 @@
         "github:resolve-pull-request",
         "github:search-pull-requests",
         "reference-preview:github",
-        "reference-preview:issue",
         "reference-preview:linear-issue",
         "settings:search-linear-issues"
       ]
@@ -146,7 +144,6 @@
         "archived-containers:refresh-pull-requests",
         "desktop:session-snapshot",
         "github:create-pr",
-        "github:get-pr-state",
         "github:merge-pr",
         "github:pr-status-event",
         "github:split-pr-get-map",
@@ -160,6 +157,8 @@
         "workspace:combine-worktree-with-workspace",
         "workspace:create",
         "workspace:create-new",
+        "workspace:create-temporary-from-repos",
+        "workspace:create-temporary-worktree-from-repos",
         "workspace:create-temporary-worktree-from-workspaces",
         "workspace:import-from-repo",
         "workspace:promote-temporary",
@@ -256,6 +255,24 @@
         "preferences:synced",
         "terminal:get-settings",
         "terminal:update-settings"
+      ]
+    },
+    {
+      "field": "newDataUrl",
+      "reason": "data: URI holding image or file content already in the payload, not a location.",
+      "channels": [
+        "activity:file-diff",
+        "activity:turn-file-diff",
+        "archived-containers:read-change-diff"
+      ]
+    },
+    {
+      "field": "oldDataUrl",
+      "reason": "data: URI holding image or file content already in the payload, not a location.",
+      "channels": [
+        "activity:file-diff",
+        "activity:turn-file-diff",
+        "archived-containers:read-change-diff"
       ]
     },
     {
@@ -407,7 +424,7 @@
     {
       "field": "assigneeAvatarUrl",
       "reason": "Display link (logo, documentation, author, policy, support, pricing, install or avatar) from a catalog or service, or one a user saved with a server or pipeline; shown, never used to authenticate or clone.",
-      "channels": ["reference-preview:issue", "reference-preview:linear-issue"]
+      "channels": ["reference-preview:linear-issue"]
     },
     {
       "field": "sourceUrl",
@@ -548,19 +565,19 @@
     {
       "field": "url",
       "merge": "kept-or-refused",
-      "reason": "A saved MCP server's URL or OAuth endpoint. One the controller sent back exactly as it got it keeps the stored value, byte for byte; a changed one is refused while the stored value held a credential, so it never reaches a new URL (core-daemon's mergeMcpControllerServerUrls, inside its locked save turn).",
+      "reason": "A saved MCP server's URL or OAuth endpoint. One the controller sent back exactly as it got it keeps the stored value, byte for byte; a changed one is refused while the stored value held a credential, so it never reaches a new URL (mergeControllerServerUrls, inside the server's lease).",
       "channels": ["mcp-servers:save-server"]
     },
     {
       "field": "authorizationUrl",
       "merge": "kept-or-refused",
-      "reason": "A saved MCP server's URL or OAuth endpoint. One the controller sent back exactly as it got it keeps the stored value, byte for byte; a changed one is refused while the stored value held a credential, so it never reaches a new URL (core-daemon's mergeMcpControllerServerUrls, inside its locked save turn).",
+      "reason": "A saved MCP server's URL or OAuth endpoint. One the controller sent back exactly as it got it keeps the stored value, byte for byte; a changed one is refused while the stored value held a credential, so it never reaches a new URL (mergeControllerServerUrls, inside the server's lease).",
       "channels": ["mcp-servers:save-server"]
     },
     {
       "field": "tokenUrl",
       "merge": "kept-or-refused",
-      "reason": "A saved MCP server's URL or OAuth endpoint. One the controller sent back exactly as it got it keeps the stored value, byte for byte; a changed one is refused while the stored value held a credential, so it never reaches a new URL (core-daemon's mergeMcpControllerServerUrls, inside its locked save turn).",
+      "reason": "A saved MCP server's URL or OAuth endpoint. One the controller sent back exactly as it got it keeps the stored value, byte for byte; a changed one is refused while the stored value held a credential, so it never reaches a new URL (mergeControllerServerUrls, inside the server's lease).",
       "channels": ["mcp-servers:save-server"]
     },
     {

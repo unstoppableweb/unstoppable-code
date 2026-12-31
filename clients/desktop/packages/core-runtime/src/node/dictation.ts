@@ -14,11 +14,7 @@ import { dirname, join, posix, relative } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
-import type { SpeechModelProxy } from '@canopy/protocol/canopy-core';
 import {
-  DEV_SPEECH_MODEL_BASE_URL_SUFFIX,
-  RELEASE_SPEECH_MODEL_BASE_URL,
-  RELEASE_VOICE_MODEL_BASE_URL,
   SpeechModelInstallError,
   type CoreDictationHost,
   type SpeechModelFile,
@@ -26,35 +22,73 @@ import {
   type StoredSpeechModel,
 } from '../dictation';
 
+/*
+ * Stores speech models: one recognition model for dictation and voice mode
+ * (CAN-8627), legacy Linux helper copies during migration (CAN-7231), and
+ * the synthesis model voice features speak with (CAN-8467):
+ *
+ *   <models dir>/<model id>/            a verified model, with .verified.json
+ *   <models dir>/.staging/<model id>/   a download in progress
+ *
+ * Files download into staging, each is checked against its pinned sha256,
+ * and only then does the directory move into place in one rename. A
+ * recognition model's files sit directly in its directory; a synthesis
+ * model's keep their paths (`kokoro/...`, `en_us/...`). Nothing is ever given
+ * a directory whose marker doesn't match this version's manifest, so a
+ * partial or corrupt download never reaches the helper or the engine.
+ *
+ * core-daemon is the single writer of `<dataRoot>/dictation/models` (CAN-9909).
+ * Electron main imports only the read-only verifier (`isVerifiedSpeechModelInstalled`)
+ * when handing verified directories to native speech/synthesis workers.
+ */
+
+/** The marker that says a directory holds a verified copy of one model. */
 export const VERIFIED_MARKER = '.verified.json';
 const STAGING_DIR = '.staging';
 const PARTIAL_SUFFIX = '.partial';
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** Report download progress at most this often. */
 const PROGRESS_INTERVAL_MS = 250;
 
-export {
-  DEV_SPEECH_MODEL_BASE_URL_SUFFIX,
-  RELEASE_SPEECH_MODEL_BASE_URL,
-  RELEASE_VOICE_MODEL_BASE_URL,
-};
+/**
+ * Where release builds download the speech recognition model from.
+ *
+ * Moonshine's own server is an interim exception to D5 of
+ * docs/planning/2026-11-13-linux-dictation (CAN-7286, 2026-11-18). Every
+ * file is still checked against the size and sha256 pinned in the manifest,
+ * and redirects from this location are refused (`speechModelRedirectMode`).
+ */
+export const RELEASE_SPEECH_MODEL_BASE_URL: string | null =
+  'https://download.moonshine.ai/model';
+
+/**
+ * Where the voices (the synthesis model) download from: Moonshine's own
+ * `tts/` location, under the same interim exception and with the same
+ * checks as the recognition model (CAN-8467). Redirects are refused.
+ */
+export const RELEASE_VOICE_MODEL_BASE_URL = 'https://download.moonshine.ai/tts';
+
+/** The development-only override, named `<BRAND>_DEV_SPEECH_MODEL_BASE_URL`. */
+export const DEV_SPEECH_MODEL_BASE_URL_SUFFIX = 'DEV_SPEECH_MODEL_BASE_URL';
 
 const ALLOWED_OVERRIDE_SCHEMES = new Set(['https:', 'http:', 'file:']);
 
 export type SpeechModelFetch = (
   url: string,
-  init: {
-    headers: Record<string, string>;
-    signal: AbortSignal;
-    proxies?: readonly SpeechModelProxy[];
-  },
+  init: { headers: Record<string, string>; signal: AbortSignal },
 ) => Promise<Response>;
 
 export interface SpeechModelStoreHostOptions {
+  /** Whether a feature on this host needs the store's model now. */
   readonly supported: () => boolean;
+  /** Canonical app data root containing `modelsDir`, used to anchor symlink checks. */
   readonly dataRoot?: string;
+  /** `<data dir>/dictation/models`, shared by every speech model. */
   readonly modelsDir: string;
+  /** The download location, or null when this build has none. */
   readonly baseUrl: string | null;
+  /** Fetches with the host's network and egress settings. */
   readonly fetch: SpeechModelFetch;
 }
 
@@ -68,6 +102,12 @@ interface VerifiedMarker {
   readonly verifiedAt: string;
 }
 
+/**
+ * The speech model's download location. Unpackaged builds and internal
+ * builds honor the development override (`<BRAND>_DEV_SPEECH_MODEL_BASE_URL`),
+ * which may be an `https:`, `http:` or `file:` URL laid out like Moonshine's
+ * own (`<model>/<version>/<file>`). Stable and RC builds ignore it.
+ */
 export function resolveSpeechModelBaseUrl(
   input: {
     readonly env?: Readonly<Record<string, string | undefined>>;
@@ -103,11 +143,18 @@ export function resolveSpeechModelBaseUrl(
       ) {
         return override;
       }
-    } catch {}
+    } catch {
+      // Not a URL: ignore it.
+    }
   }
   return RELEASE_SPEECH_MODEL_BASE_URL;
 }
 
+/**
+ * How the speech model download treats redirects. The release location
+ * refuses them, so the download never leaves that HTTPS host. Development
+ * overrides keep following them.
+ */
 export function speechModelRedirectMode(
   baseUrl: string | null,
 ): 'error' | 'follow' {
@@ -131,6 +178,12 @@ function checkName(name: string): string {
   return name;
 }
 
+/**
+ * Where `file` sits in the model's directory: its name alone for a
+ * recognition model, its whole path for a synthesis model. Every path
+ * segment must be a plain file name, so nothing lands outside the
+ * directory.
+ */
 function installedPath(
   model: Pick<StoredSpeechModel, 'source'>,
   file: Pick<SpeechModelFile, 'path'>,
@@ -229,6 +282,7 @@ async function assertNotHardLinkedOrSymlink(path: string): Promise<void> {
     }
   } catch (error) {
     if (error instanceof SpeechModelInstallError) throw error;
+    // Absent file is fine.
   }
 }
 
@@ -252,6 +306,7 @@ function isAbort(error: unknown, signal: AbortSignal): boolean {
   );
 }
 
+/** A `file:` download location, for local development only. */
 async function* fileChunks(
   path: string,
   start: number,
@@ -327,10 +382,18 @@ async function readMarker(directory: string): Promise<VerifiedMarker | null> {
         verifiedAt: 'verifiedAt' in parsed ? String(parsed.verifiedAt) : '',
       };
     }
-  } catch {}
+  } catch {
+    // Missing or unreadable: not verified.
+  }
   return null;
 }
 
+/**
+ * Read-only check that `<modelsDir>/<entry.id>` holds a verified copy of
+ * `entry` matching its manifest sizes and marker. Performs zero writes; safe
+ * for Electron main to call before handing a directory to native speech
+ * engines while `core-daemon` owns all mutations.
+ */
 export async function isVerifiedSpeechModelInstalled(
   modelsDir: string,
   entry: StoredSpeechModel,
@@ -350,6 +413,8 @@ export async function isVerifiedSpeechModelInstalled(
     ) {
       return false;
     }
+    // The marker's own check stands for the content; a missing or
+    // truncated file still disqualifies the directory.
     if (
       (await sizeOf(join(directory, installedPath(entry, file)))) !==
       file.sizeBytes
@@ -387,12 +452,14 @@ export function createSpeechModelStoreHost(
     offset: number,
     fileSize: number,
     signal: AbortSignal,
-    proxies: readonly SpeechModelProxy[] | undefined,
     onBytes: (count: number, restarted: boolean) => void,
   ): Promise<void> {
     let append: boolean;
     let chunks: AsyncGenerator<Uint8Array>;
     let responseBody: ReadableStream<Uint8Array> | null = null;
+    // A failed write also stops the read: the pipeline can't settle while
+    // the source waits on a stalled network read, and only cancelling the
+    // reader releases it.
     const stopReading = new AbortController();
     const readSignal = AbortSignal.any([signal, stopReading.signal]);
     if (url.startsWith('file:')) {
@@ -434,13 +501,11 @@ export function createSpeechModelStoreHost(
         offset > 0 ? { Range: `bytes=${offset}-` } : {};
       let response: Response;
       try {
-        response = await options.fetch(url, {
-          headers,
-          signal,
-          ...(proxies && { proxies }),
-        });
+        response = await options.fetch(url, { headers, signal });
       } catch (error) {
         if (isAbort(error, signal)) throw abortError();
+        // The fetch adapter's own refusal (a local-only build) already says
+        // what to do.
         if (error instanceof SpeechModelInstallError) throw error;
         throw new SpeechModelInstallError(
           'network',
@@ -453,6 +518,7 @@ export function createSpeechModelStoreHost(
       if (offset > 0 && response.status === 206 && rangeStart === offset) {
         append = true;
       } else if (offset > 0 && response.status === 206) {
+        // A range from somewhere else: drop it and fetch the whole file.
         await response.body?.cancel().catch(() => {});
         const relParent = relative(modelsDir, dirname(partial));
         const parentSegments =
@@ -462,12 +528,13 @@ export function createSpeechModelStoreHost(
         await assertNoSymlinksFromRoot(modelsDir, dataRoot, parentSegments);
         await rm(partial, { force: true });
         onBytes(-offset, true);
-        await download(url, partial, 0, fileSize, signal, proxies, onBytes);
+        await download(url, partial, 0, fileSize, signal, onBytes);
         return;
       } else if (
         response.status === 200 ||
         (response.status === 206 && rangeStart === 0)
       ) {
+        // The whole file: a server that ignored the range starts it again.
         append = false;
         onBytes(-offset, true);
       } else {
@@ -483,6 +550,8 @@ export function createSpeechModelStoreHost(
           'The speech model download returned no data.',
         );
       }
+      // A captive portal or proxy page answers with something else entirely;
+      // catch it before it is written over the partial file.
       const length = response.headers.get('content-length');
       const remaining = fileSize - (append ? offset : 0);
       if (length !== null && Number(length) !== remaining) {
@@ -495,6 +564,9 @@ export function createSpeechModelStoreHost(
       responseBody = response.body;
       chunks = responseChunks(response.body, readSignal);
     }
+    // A failure reading the download is a network failure; anything the
+    // pipeline reports otherwise came from writing the file.
+    // Never write past the file's pinned size, whatever the source sends.
     const limit = fileSize - (append ? offset : 0);
     async function* counted(): AsyncGenerator<Uint8Array> {
       let written = 0;
@@ -524,6 +596,9 @@ export function createSpeechModelStoreHost(
     }
     let pipelineStarted = false;
     try {
+      // Re-verify ancestor links and open without following symlinks right
+      // before writing, and reject hard-linked staging targets BEFORE any
+      // truncation happens.
       const relParent = relative(modelsDir, dirname(partial));
       const parentSegments =
         relParent && !relParent.startsWith('..')
@@ -549,6 +624,8 @@ export function createSpeechModelStoreHost(
         if (!append && openedInfo.size > 0) {
           await handle.truncate(0);
         }
+        // The pipeline settles on a write error (a full disk, say) or an
+        // abort as well as at the end, so an install can always be cancelled.
         output = handle.createWriteStream({ autoClose: true });
       } catch (openError) {
         await handle.close().catch(() => {});
@@ -572,11 +649,7 @@ export function createSpeechModelStoreHost(
 
   async function install(
     entry: StoredSpeechModel,
-    {
-      signal,
-      proxies,
-      onProgress,
-    }: Parameters<CoreDictationHost['install']>[1],
+    { signal, onProgress }: Parameters<CoreDictationHost['install']>[1],
   ): Promise<void> {
     if (!baseUrl) {
       throw new SpeechModelInstallError(
@@ -597,6 +670,8 @@ export function createSpeechModelStoreHost(
       );
     }
 
+    // Count what an earlier attempt already has, so progress and resume
+    // start from there.
     let received = 0;
     for (const file of entry.files) {
       const name = installedPath(entry, file);
@@ -613,6 +688,8 @@ export function createSpeechModelStoreHost(
       totalBytes: entry.sizeBytes,
     };
     let reportedAt = 0;
+    // A report held back by the interval still goes out when the interval
+    // ends, so a download that stalls after a burst shows what it has.
     let trailing: ReturnType<typeof setTimeout> | null = null;
     const flush = (): void => {
       if (trailing) clearTimeout(trailing);
@@ -657,6 +734,8 @@ export function createSpeechModelStoreHost(
         if (await isUnsafeStagedFile(finished)) {
           await rm(finished, { force: true });
         }
+        // Re-verify any previously staged single-link regular file before reusing
+        // it so local tampering or external hard links cannot bypass sha256.
         if ((await regularFileSizeOf(finished)) === file.sizeBytes) {
           let existingDigest: string | null = null;
           try {
@@ -693,7 +772,6 @@ export function createSpeechModelStoreHost(
             offset,
             file.sizeBytes,
             signal,
-            proxies,
             (count) => {
               received += count;
               report('downloading', false);
@@ -724,6 +802,7 @@ export function createSpeechModelStoreHost(
           );
         }
         if (digest !== file.sha256) {
+          // Start the file over next time; never keep bytes that failed.
           await rm(partial, { force: true });
           received -= file.sizeBytes;
           report('downloading', true);
@@ -771,6 +850,7 @@ export function createSpeechModelStoreHost(
           await markerHandle.close();
         }
         await rename(markerTmp, markerPath);
+        // A directory left at the target without a matching marker is stale.
         await assertNoSymlinksFromRoot(modelsDir, dataRoot, []);
         await rm(target, { recursive: true, force: true });
         await rename(staging, target);
@@ -791,6 +871,8 @@ export function createSpeechModelStoreHost(
     sourceConfigured: () => options.supported() && baseUrl !== null,
     isInstalled,
     installedModelIds: async () => {
+      // A directory counts only when its marker names it: a model some
+      // version verified, not a leftover.
       const ids: string[] = [];
       for (const id of await listIds(modelsDir)) {
         if ((await readMarker(join(modelsDir, id)))?.id === id) ids.push(id);

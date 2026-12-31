@@ -5,6 +5,13 @@ import { Notice } from '../../primitives/Notice';
 import { Surface } from '../../primitives/Surface';
 import { TranscriptEventMarker } from './TranscriptEventRow';
 
+/**
+ * Transcript markers that say where a chat came from or what changed it: a
+ * hook or automation start, a rebase or pull request workflow, a rollback, a
+ * Claude Code sync warning. Pure display from plain data, so the desktop and
+ * a web Remote Control chat draw them the same (CAN-9201).
+ */
+
 function markerTime(timestamp: number): string {
   return new Date(timestamp).toLocaleTimeString([], {
     hour: 'numeric',
@@ -12,6 +19,11 @@ function markerTime(timestamp: number): string {
   });
 }
 
+/**
+ * The "Chat initiated by … hook" banner. `hookControl` replaces the plain hook
+ * name, for a host that can open the hook (the desktop's Hooks link); without
+ * it the name is plain text.
+ */
 export const ChatHookStartedBanner = memo(function ChatHookStartedBanner({
   hookName,
   timestamp,
@@ -34,6 +46,7 @@ export const ChatHookStartedBanner = memo(function ChatHookStartedBanner({
   );
 });
 
+/** A chat an automation started. */
 export function ChatAutomationStartedMarker({
   activityName,
   timestamp,
@@ -52,6 +65,7 @@ export function ChatAutomationStartedMarker({
   );
 }
 
+/** A fork whose latest Claude Code terminal output couldn't be synced. */
 export function ClaudeTerminalSyncWarningNotice({
   message,
 }: {
@@ -69,6 +83,7 @@ export function ClaudeTerminalSyncWarningNotice({
   );
 }
 
+/** Files rolled back to an earlier turn. */
 export function ChatRevertMarker({
   fileCount,
   timestamp,
@@ -84,6 +99,7 @@ export function ChatRevertMarker({
   );
 }
 
+/** A chat started to resolve rebase or stash-pop conflicts. */
 export function ChatRebaseResolutionMarker({
   kind,
   repoName,
@@ -108,6 +124,11 @@ export function ChatRebaseResolutionMarker({
   );
 }
 
+/**
+ * Banner copy for a chat a GitHub action started. A marker persisted by a
+ * newer build can carry a kind this build does not know, so the fallback stays
+ * neutral instead of claiming a specific cause.
+ */
 function pullRequestWorkflowCopy(
   kind: string,
   target: string,
@@ -141,6 +162,7 @@ function pullRequestWorkflowCopy(
   }
 }
 
+/** A chat a GitHub pull request workflow started. */
 export function ChatPullRequestWorkflowMarker({
   kind,
   repoName,

@@ -17,12 +17,27 @@ import {
   type CanopyCloudCredentialContext,
 } from './client';
 
+/**
+ * Desktop chat-turn activity signal (CAN-3561): one best-effort POST per
+ * observed chat-turn start, so desktop activity is counted whatever the
+ * activity-sharing scopes are set to. The payload is a hashed turn key and,
+ * when resolvable, the owning organization's ID. Never a prompt, model,
+ * project, worktree, chat, path, code, or file name.
+ *
+ * Nothing here is durable: a signal that fails both attempts is dropped, and
+ * the turn is then counted only if ambient telemetry ingest later uploads it.
+ */
+
 const DESKTOP_CLIENT_SURFACE: ClientSurface = 'desktop';
 const REQUEST_TIMEOUT_MS = 10_000;
 const RETRY_DELAY_MS = 30_000;
 const RETRY_JITTER_MS = 5_000;
 
 const retryTimers = new Set<NodeJS.Timeout>();
+/**
+ * Bumped whenever retries are cleared, so a request that was already in flight
+ * at disposal cannot schedule a retry afterwards.
+ */
 let retryGeneration = 0;
 
 export interface DesktopChatTurnActivityInput {
@@ -38,6 +53,11 @@ function surfaceHeaders(): Record<string, string> {
   };
 }
 
+/**
+ * Network failures, timeouts, and 5xx responses are worth one more attempt.
+ * Missing credentials, an unconfigured cloud, and every 4xx are terminal: that
+ * covers an older server's 404 and the rate limiter's 429.
+ */
 function isRetryable(error: unknown): boolean {
   if (!(error instanceof CanopyCloudClientError)) return false;
   if (error.code === 'network-error') return true;
@@ -79,10 +99,16 @@ function scheduleRetry(
     retryTimers.delete(timer);
     void send(body, credentialContext, false, generation);
   }, delayMs);
+  // A pending retry must never hold the app open at quit.
   timer.unref();
   retryTimers.add(timer);
 }
 
+/**
+ * The server answers 400 for an empty, whitespace-only, or overlength
+ * organization ID, which would drop the whole count. Ownership never blocks
+ * the signal, so an ID outside the contract is left out instead.
+ */
 function sendableOrganizationId(value: string | undefined): string | undefined {
   if (value === undefined) return undefined;
   if (value.trim().length === 0) return undefined;
@@ -92,6 +118,7 @@ function sendableOrganizationId(value: string | undefined): string | undefined {
   return value;
 }
 
+/** Never rejects: the signal is best-effort and must not affect a chat turn. */
 export async function reportDesktopChatTurnActivity(
   input: DesktopChatTurnActivityInput,
 ): Promise<void> {
@@ -105,11 +132,19 @@ export async function reportDesktopChatTurnActivity(
         ? { turnKey: input.turnKey }
         : { turnKey: input.turnKey, organizationExternalId };
     const credentialContext = await resolveCanopyCloudCredentialContext();
+    // Cleared while the credentials resolved (Active use count turned off,
+    // or the reporter was disposed): nothing is sent.
     if (generation !== retryGeneration) return;
     await send(JSON.stringify(request), credentialContext, true, generation);
-  } catch {}
+  } catch {
+    // Dropped: ambient telemetry ingest remains the fallback count.
+  }
 }
 
+/**
+ * Cancels every scheduled retry and any report still resolving credentials.
+ * Called when the reporter is disposed or Active use count turns off.
+ */
 export function clearProductActivityRetryTimers(): void {
   retryGeneration += 1;
   retryTimers.forEach((timer) => clearTimeout(timer));

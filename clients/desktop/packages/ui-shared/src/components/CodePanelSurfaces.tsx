@@ -44,9 +44,18 @@ export function AgentActivityPanel(
   return <section {...props} className="flex flex-col px-3" />;
 }
 
+/**
+ * The worktree top bar's frame. It measures its own width and tells the
+ * labels inside whether the bar is compact (`top-bar-compact.ts`), so Launch
+ * and Create PR fold on one width and unfold only past a margin.
+ * `@container/topbar` stays for the priority tiers and as the labels'
+ * fallback before that first measurement.
+ */
 export function WorktreeTopBarSurface(
   props: Omit<ComponentPropsWithoutRef<'div'>, 'className'>,
 ): JSX.Element {
+  // Shed controls and folding labels follow a window drag frame by frame
+  // instead of easing behind it (`window-resize-marker.ts`).
   useEffect(() => retainWindowResizeMarker(window), []);
   const [compact, ref] = useTopBarCompactMeasurement();
   return (

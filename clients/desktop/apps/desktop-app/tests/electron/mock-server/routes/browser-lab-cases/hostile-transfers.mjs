@@ -85,6 +85,7 @@ const HOSTILE_SCRIPT = `(() => {
         try {
           repeatInput.click();
         } catch {
+          // Count the blocked attempt just like the successful call.
         }
       }
       repeatStatus.dataset.browserLabChooserAttempts = String(attempts);

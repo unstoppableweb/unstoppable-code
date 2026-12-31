@@ -5,11 +5,16 @@ export type ConsolidationRunKind = 'consolidation' | 'rebuild';
 export interface ConsolidationRunTracker {
   isRunning(scopeDir: string): boolean;
   isRebuilding(scopeDir: string): boolean;
+  /** Reserves the scope; returns false when another run already owns it. */
   begin(scopeDir: string, kind?: ConsolidationRunKind): boolean;
   end(scopeDir: string): void;
   reset(): void;
 }
 
+/**
+ * Per-scope single-run guard keyed by resolved scope directory so the same
+ * scope cannot run two consolidations or rebuilds concurrently.
+ */
 export function createConsolidationRunTracker(): ConsolidationRunTracker {
   const running = new Map<string, ConsolidationRunKind>();
   return {

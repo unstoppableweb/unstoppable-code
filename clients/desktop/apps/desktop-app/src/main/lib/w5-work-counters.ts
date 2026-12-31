@@ -4,11 +4,28 @@ import type { W5RecordPortTransport } from '@canopy/core-runtime/node/w5/record-
 import { CanopyErrorPayloadSchema } from '@canopy/protocol/canopy-core';
 import { recordW5Work } from '@canopy/desktop-shared/node/work-counters';
 
+/*
+ * CAN-5532: W5 store work counters, counted in every build. They compare the
+ * in-process store with the daemon-backed one: reads by record class and
+ * source, host captures and commits, and record-port calls, each with its
+ * microsecond total. Counting never changes what the counted call does.
+ */
+
+/**
+ * CAN-7064: the `w5` keys that split logical work from the captures that
+ * served it and the bytes decoded from them. The new keys use prefixes no
+ * CAN-5532 or CAN-6944 key uses, so caller attribution never charges them.
+ */
 export const W5_AGGREGATE_KEYS = {
+  /** One `runW5ReadView` query. */
   queryReadView: 'logical.query.readView',
+  /** One `prepareW5ReadBinding` query. */
   queryPreparation: 'logical.query.preparation',
+  /** One record read sent to the daemon record port (CAN-5532). */
   recordReads: 'read.backend.capture',
+  /** One capture call over the record port (CAN-5532). */
   portCaptures: 'port.capture',
+  /** One capture by an in-process host (CAN-5532). */
   hostCaptures: 'host.capture',
   portCapturedBytes: 'captured.port.bytes',
   hostCapturedBytes: 'captured.host.bytes',
@@ -17,6 +34,11 @@ export const W5_AGGREGATE_KEYS = {
   indexDecodedBytes: 'decoded.index.bytes',
 } as const;
 
+/**
+ * Decoded size of the present images in a capture. A record-port
+ * result is counted before the port validates it, so a malformed one counts
+ * as 0 instead of throwing.
+ */
 export function w5PresentImageBytes(capture: {
   readonly files: readonly {
     readonly state: string;
@@ -36,6 +58,7 @@ export function w5PresentImageBytes(capture: {
 
 export type W5RecordFileClass = 'index' | 'manifest' | 'worktrees' | 'other';
 
+/** The W5 record class a store path names, by its file name. */
 export function w5RecordFileClass(filePath: string): W5RecordFileClass {
   switch (basename(filePath)) {
     case 'index.json':
@@ -65,6 +88,10 @@ async function timed<T>(key: string, call: () => Promise<T>): Promise<T> {
 
 const countedHosts = new WeakMap<W5CommitLogHostPort, W5CommitLogHostPort>();
 
+/**
+ * `host` with its captures, commits and revision reads counted. One view per
+ * host, sharing the host's final-decision queue (`commitQueueKey`).
+ */
 export function countingW5HostPort(
   host: W5CommitLogHostPort,
 ): W5CommitLogHostPort {
@@ -123,6 +150,8 @@ export function countingW5HostPort(
         W5_AGGREGATE_KEYS.hostCapturedBytes,
         w5PresentImageBytes(result),
       );
+      // The history each capture's chain evidence aggregates (CAN-5562):
+      // every retained decision of each captured path, and the log's size.
       recordW5Work(
         'host.capture.chainDecisions',
         result.log.chains.reduce((sum, chain) => sum + chain.decisions, 0),
@@ -135,6 +164,11 @@ export function countingW5HostPort(
   return view;
 }
 
+/**
+ * The counter keys of one failed record-port call: its error kind, and for a
+ * typed authority refusal its code and, when it names one, its reason (such
+ * as `writeRefused.unlisted_writer`).
+ */
 export function w5PortFailureKeys(method: string, error: unknown): string[] {
   const payload =
     typeof error === 'object' && error !== null && 'payload' in error
@@ -158,6 +192,7 @@ export function w5PortFailureKeys(method: string, error: unknown): string[] {
   return keys;
 }
 
+/** `transport` with every call, its failures and its time counted. */
 export function countingW5RecordPortTransport(
   transport: W5RecordPortTransport,
 ): W5RecordPortTransport {

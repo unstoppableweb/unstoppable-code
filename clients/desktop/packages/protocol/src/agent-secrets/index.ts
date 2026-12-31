@@ -9,7 +9,6 @@ export {
   agentSecretRedactionPlaceholder,
   agentSecretValueForms,
   redactAgentSecretValues,
-  SecretValueMatcher,
   SecretValueRedactor,
   type AgentSecretValues,
 } from './redactor';

@@ -1,6 +1,7 @@
 import { concatBytes, copyBytes, utf8, type Bytes } from './bytes';
 import { RemoteSessionError } from './errors';
 
+/** WebCrypto, from `globalThis.crypto` in browsers, workers and Node 22+. */
 export function subtleCrypto(): SubtleCrypto {
   const subtle = globalThis.crypto?.subtle;
   if (!subtle) {
@@ -39,6 +40,7 @@ export async function hmacSha256(
   return new Uint8Array(await subtle.sign('HMAC', hmacKey, copyBytes(data)));
 }
 
+/** RFC 5869 HKDF-SHA256, identical to Node's `hkdfSync('sha256', …)`. */
 export async function hkdfSha256(
   inputKeyMaterial: Uint8Array,
   salt: Uint8Array,

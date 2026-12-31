@@ -29,6 +29,14 @@ import { getDaemonOwnerSession } from '../canopy-runtime/electron-daemon-owner';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/**
+ * Electron main's native provider auth state on core-daemon (CAN-9909 A3).
+ * The daemon is the one writer of that state on macOS, Linux and Windows,
+ * over main's proven peer. No writable copy is kept in process (main keeps
+ * only a read-only mirror of the daemon's revisions): an unreachable or
+ * latched daemon throws {@link ProviderAuthOwnerUnavailableError}, and an
+ * observation already sent is never replayed.
+ */
 export const DAEMON_PROVIDER_AUTH_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -46,6 +54,7 @@ export function selectDaemonProviderAuth(): boolean {
   );
 }
 
+/** The daemon could not take or confirm the call; main records nothing. */
 export class ProviderAuthOwnerUnavailableError extends Error {
   constructor() {
     super("The app's background service couldn't record the sign-in check.");
@@ -77,8 +86,10 @@ function noteUnavailable(operation: string, reason: string): void {
   });
 }
 
+/** How long a call waits for owner adoption, as the CAN-9905 routes do. */
 const OWNER_ADOPTION_BOUND_MS = 5_000;
 let ownerAdoption: Promise<boolean> | null = null;
+/** Daemons that withheld the route after adoption, by {@link daemonKey}. */
 const unofferedAfterAdoption = new Set<string>();
 
 function daemonKey(identity: {
@@ -88,6 +99,13 @@ function daemonKey(identity: {
   return `${identity.runtimeId}:${identity.daemonEpoch}`;
 }
 
+/**
+ * A daemon that outlived the app that launched it (CAN-5862) offers the
+ * provider auth state only to its launching desktop's proven peer. Adopts
+ * that daemon's owner credential, once for concurrent calls and within a
+ * bound, so the next handshake proves this app. A late adoption still lands:
+ * the next call's handshake carries it.
+ */
 function adoptSurvivingDaemonOwner(): Promise<boolean> {
   ownerAdoption ??= (async (): Promise<boolean> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -152,15 +170,24 @@ async function acquireSession(
             error.payload.kind !== 'cancelled'
           )
             throw error;
+          // Another call still holds the stale session: the next one
+          // replaces it.
           noteUnavailable(operation, 'session busy after owner adoption');
           throw new ProviderAuthOwnerUnavailableError();
         }
       };
       entry = await reprobe(entry);
+      // The pool can hand back a session a concurrent call opened before the
+      // adoption landed, whose handshake lacks the adopted proof. Naming it
+      // once more yields one opened after the adoption: a fresh handshake,
+      // or a session this route's replacing gets opened, which only run
+      // once an adoption has landed. Only that answer is remembered below.
       if (!entry.client.manifest.has(kind, operation))
         entry = await reprobe(entry);
     }
     if (!entry.client.manifest.has(kind, operation)) {
+      // Withheld even from this app's adopted proof (another build): stop
+      // replacing the session on every call.
       if (adopted && daemonKey(entry.client.identity) === daemon)
         unofferedAfterAdoption.add(daemon);
       noteUnavailable(operation, 'operation not advertised');
@@ -220,6 +247,7 @@ export function readProviderAuthStateOnDaemon(): Promise<CoreProviderAuthSnapsho
   );
 }
 
+/** Fail-closed answer when core-daemon is unreachable or latched. */
 function claudeOwnerUnavailableStatus(): CoreProviderAuthStatus {
   return {
     authenticated: false,
@@ -230,6 +258,10 @@ function claudeOwnerUnavailableStatus(): CoreProviderAuthStatus {
   };
 }
 
+/**
+ * Answers `settings:claude-auth-status` solely through `core-daemon`
+ * (`core.providerAuth.claude.status`). Never falls back to probing in process.
+ */
 export async function readClaudeAuthStatusOnDaemon(
   options: {
     readonly forceRefresh?: boolean;
@@ -254,6 +286,11 @@ export async function readClaudeAuthStatusOnDaemon(
   }
 }
 
+/**
+ * Answers `settings:codex-auth-status` solely through `core-daemon`
+ * (`core.providerAuth.codex.status`). An unreachable owner is inconclusive,
+ * never a local probe or a logout; a typed refusal propagates, as for Claude.
+ */
 export async function readCodexAuthStatusOnDaemon(
   options: { readonly forceRefresh?: boolean },
   snapshotSink: ProviderAuthSnapshotSink,
@@ -285,9 +322,15 @@ export async function readCodexAuthStatusOnDaemon(
 const REATTACH_MIN_MS = 500;
 const REATTACH_MAX_MS = 30_000;
 
+/**
+ * Follows `core.providerAuth.events` while main runs. Each (re)attach calls
+ * `onAttached` so the caller reads the state again; a dropped stream
+ * reattaches with backoff. Never falls back to anything in process.
+ */
 export function followProviderAuthEventsOnDaemon(handlers: {
   readonly onItem: (item: CoreProviderAuthEventsItem) => void;
   readonly onAttached: () => void;
+  /** The stream dropped; main's mirror may miss revisions until reattached. */
   readonly onDetached: () => void;
 }): () => void {
   let closed = false;
@@ -315,6 +358,7 @@ export function followProviderAuthEventsOnDaemon(handlers: {
 
   function attach(): void {
     if (closed || connecting || active) return;
+    // A latched daemon: wait quietly instead of logging every retry.
     if (!selectDaemonProviderAuth()) {
       scheduleReattach();
       return;
@@ -350,6 +394,7 @@ export function followProviderAuthEventsOnDaemon(handlers: {
           detach();
           scheduleReattach();
         });
+        // Subscribing drains buffered frames synchronously, including end.
         if (active?.close !== close) {
           unsubscribe();
           return;
@@ -362,6 +407,8 @@ export function followProviderAuthEventsOnDaemon(handlers: {
       })
       .finally(() => {
         connecting = false;
+        // The peer can abort before the stream's abort listener exists, or
+        // while a disposal retry is waiting for this attempt to finish.
         if (!active && timer === undefined) scheduleReattach();
       });
   }

@@ -25,6 +25,20 @@ import {
   cleanupFixture,
 } from './helpers/runnerContract.mjs';
 
+// Live pipeline output is intentionally exercised with real child processes,
+// persisted log sidecars, main-to-renderer output events, and the production
+// Pipeline Runs UI. Filesystem barriers distinguish partial live streams
+// from completed persisted logs without relying on elapsed time.
+//
+// This golden protects the user-visible seams of pipeline process isolation:
+//   - the Pipeline Runs card and DAG progress dot update while a job is active;
+//   - the open run panel receives new output without being reopened;
+//   - raw output has an exact, duplicate-free marker set both live and after
+//     the running -> terminal transition, then still does after reopening;
+//   - an active run can be cancelled from its panel and retried in place;
+//   - stdout, stderr, partial lines and exit failures survive completion;
+//   - cancellation reaps cooperative and SIGTERM-resistant owned descendants.
+
 const WORKTREE_BRANCH = 'demo-main';
 const FIXTURE_DIR = path.join('.canopy', 'e2e-pipeline-live-output');
 const PLAIN_PIPELINE_NAME = 'E2E Live Plain Output';
@@ -216,6 +230,7 @@ async function openRunningJob(window, runCard, jobId, jobName) {
     timeout: 30_000,
   });
   await jobDot.click();
+  // The job link opens the run's panel at that job.
   await expectPipelineRunPanel(
     window,
     (await runCard.getAttribute('data-testid')).replace(
@@ -327,6 +342,8 @@ test.describe('live pipeline output and controls', () => {
         'release\n',
       );
 
+      // The already-open panel receives the second phase live. The same
+      // transition also forces a fresh persisted-log read at completion.
       await expect(output).toContainText('E2E_PLAIN_COMPLETE', {
         timeout: 30_000,
       });
@@ -398,6 +415,8 @@ test.describe('live pipeline output and controls', () => {
       );
       await retryButton.click();
 
+      // Retry reuses the execution id and keeps the panel open. Verify the
+      // second process streams into that live surface before it terminates.
       await expect(runCard).toHaveAttribute('data-run-status', 'running', {
         timeout: 30_000,
       });

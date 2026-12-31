@@ -1,3 +1,4 @@
+/** Wire semantics and derivation rules are versioned independently of content. */
 export const HARNESS_COMPATIBILITY_VERSION = 1;
 export const HARNESS_COMPATIBILITY_RULES_VERSION = 1;
 
@@ -101,6 +102,11 @@ function parseResult(value: unknown): HarnessCompatibilityResult | undefined {
   }
 }
 
+/**
+ * Read JSON metadata without rejecting the containing catalog item. Unknown
+ * versions are absent; a bad harness result never poisons its valid siblings.
+ * This returns a sanitized copy: a boolean guard cannot remove invalid data.
+ */
 export function parseHarnessCompatibility(
   value: unknown,
 ): HarnessCompatibility | undefined {

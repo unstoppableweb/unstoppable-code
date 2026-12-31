@@ -1,3 +1,14 @@
+// ---------------------------------------------------------------------------
+// A cloud delegate's child pages over the web core (CAN-6303).
+//
+// The shared `DelegationChildPages` reads a delegate's rows through
+// `CanopyClient.transcripts`; a cloud delegate is a chat of its own, which
+// `core.chat.transcript.page` serves for its parent's owner by a delegation
+// target. Field bodies and block pages are not read here: a cut row keeps
+// its preview, as the capabilities (`delegationBlockReads` off) say. Each
+// host passes the invoker that reaches its web core.
+// ---------------------------------------------------------------------------
+
 import type {
   DelegationPage,
   TranscriptReadClient,
@@ -7,6 +18,7 @@ import type {
 import { parseCoreChatChildPage } from '@canopy/protocol/canopy-core';
 import type { CoreCoworkInvoker } from './invoker';
 
+/** A source chat on the web core: its project, task and own id. */
 export interface WebCoreTranscriptScope {
   readonly workspaceId: string;
   readonly worktreeId: string;
@@ -24,6 +36,11 @@ function aborted(signal: AbortSignal): Promise<{ readonly aborted: true }> {
   });
 }
 
+/**
+ * The transcript reads of cloud chats. `scopeFor` maps the reader's local
+ * source to the chat's web core ids; null (a chat the web core doesn't
+ * serve) and a missing invoker read as unavailable.
+ */
 export function createWebCoreTranscriptReadClient(deps: {
   readonly invoker: () => CoreCoworkInvoker | null;
   readonly scopeFor: (
@@ -69,9 +86,6 @@ export function createWebCoreTranscriptReadClient(deps: {
             reply.error.kind === 'not_found'
               ? 'unavailable'
               : 'failed',
-          ...(reply.error.retry.kind === 'never'
-            ? { reason: reply.error.message }
-            : {}),
         };
       const page = parseCoreChatChildPage(reply.value);
       return page === undefined

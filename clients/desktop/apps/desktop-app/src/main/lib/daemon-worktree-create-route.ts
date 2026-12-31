@@ -11,7 +11,6 @@ import {
   type WorktreeCreationRefusal,
 } from '@canopy/core-runtime/node/worktree/create-orchestration';
 import {
-  CORE_WORKTREE_CREATE_SCHEMA_REVISION,
   CoreWorktreeCreateParamsSchema,
   CoreWorktreeCreateResultSchema,
   CoreWorktreeCreateUnservedDetailsSchema,
@@ -33,20 +32,55 @@ import type {
 import { daemonGitRequestExecution } from '../canopy-runtime/daemon-git-environment';
 import { isDaemonRoutableWindowCaller } from '../canopy-runtime/daemon-routable-caller';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
-import type {
-  DeferredWorktreeSetupSettlement,
-  DeferredWorktreeSetupTarget,
-} from './deferred-worktree-setup';
 import { isWritableScope } from './read-only-scope';
 import type {
   SingleRepoWorktreeCreationOutcome,
   WorktreeCreationRequest,
 } from './worktree-creation';
 import type { WorktreeGitReadyHookEvent } from './worktree-git-ready-hooks';
-import type { WorktreeGitSetupOutcome } from './worktree-git-setup';
 import type { WorktreeMembershipRow } from './worktree-lifecycle-signals';
 import type { CreateWorktreeServiceOptions } from './worktree-service';
 
+/**
+ * `core.worktree.create` from Electron main to core-daemon (CAN-9912 / CAN-10304).
+ *
+ * Eligible synchronous single-repository worktree creates from local desktop
+ * windows route to the daemon's W5 hosted `core.worktree.create` module on
+ * macOS, Linux, and Windows (`win32: true`), including populated workspaces
+ * whose caller-known `existingWorktreeIds` names are already present in the
+ * persisted worktree list (`worktrees.json`) that the daemon authoritatively
+ * reserves. Requests the daemon does not serve yet stay in Electron main
+ * before daemon selection: deferred Git setup (`deferGitSetup: true`, until
+ * daemon C1b adds deferred checkout and completion/failure/cancellation
+ * eventing), multi-repository projects pending `#14790`, caller-keyed creates
+ * (`idempotencyKey` or `receiptCaller`, which keep main's W5 keyed receipt
+ * boundary and `w5DaemonReceiptCaller` isolation), UUID claims (daemon C1a's
+ * `isStorageClean` returns `false` per D18; name claims still route),
+ * `baseWorktreeId`, `sidebarItemGroupId`, Bot work-limit holds,
+ * `claimedWorktreeName`, caller-only unpersisted `existingWorktreeIds` names,
+ * `defaultBranchNaming: 'worktree-id'`, qualified/offline base branch
+ * controls, or pre-effect `capability_unavailable` refusals matching
+ * `CoreWorktreeCreateUnservedDetailsSchema` (including `field-unserved` for
+ * `localSandbox`).
+ *
+ * Once selected and registered, a latched daemon, one unreachable before send,
+ * or a daemon that omits `core.worktree.create` fails closed (`unavailable`,
+ * `same_idempotency_key`, `effects: 'none'`) rather than falling back in
+ * process. Nothing runs in process after a send: transport disconnect
+ * (`client.signal.aborted`), non-aborted transport errors, uncertain daemon
+ * errors, result parse or `afterWrite` failures, or an unreadable committed
+ * row answer `mayHaveCompleted` with the transmitted idempotency key (never
+ * fabricating identity) and retain the prepared daemon request scoped to the
+ * originating submission so a retry replays that exact key instead of creating
+ * a second worktree.
+ *
+ * Per CAN-10304 C1a, synchronous routed creates complete Git checkout before
+ * answering (`setupPhase: 'git-ready'`). Desktop completion hooks (panel layout
+ * seeding, effective scripts/hooks resolution, `beforeGitReady`, `onGitReady`,
+ * `publishWorktreeGitReady`, usage recording, `onGitSetupSettled`, and
+ * non-blocking detached `startProjectPostCreateSetup`) run before returning so
+ * post-create setup scripts never block `onGitReady` or navigation.
+ */
 export const DAEMON_WORKTREE_CREATE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -57,9 +91,6 @@ export const DAEMON_WORKTREE_CREATE_PLATFORMS: Readonly<
 
 const WORKTREE_CREATE = 'core.worktree.create' as const;
 
-export const DESKTOP_WORKTREE_CREATE_CLIENT_ID =
-  'electron-main:worktree-create';
-
 export const WORKTREE_CREATE_DAEMON_UNAVAILABLE_CODE =
   'core.worktree.create.daemonUnavailable';
 export const WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE =
@@ -67,6 +98,11 @@ export const WORKTREE_CREATE_OUTCOME_UNKNOWN_CODE =
 
 const callerContext = new AsyncLocalStorage<CanopyCallerDescriptor>();
 
+/**
+ * Binds the current IPC caller around a projected `core.worktree.create` call
+ * so `createWorktreeFromSelection` can check caller eligibility without
+ * changing its public request shape.
+ */
 export function runWithWorktreeCreateCaller<T>(
   caller: CanopyCallerDescriptor,
   run: () => Promise<T>,
@@ -90,8 +126,7 @@ export interface DaemonWorktreeCreateClient {
     },
   ) => Promise<CoreWorktreeCreateResult>;
   readonly signal: AbortSignal;
-  readonly manifest: Pick<ElectronDaemonClient['manifest'], 'has'> &
-    Partial<Pick<ElectronDaemonClient['manifest'], 'schemaRevisions'>>;
+  readonly manifest: Pick<ElectronDaemonClient['manifest'], 'has'>;
 }
 
 export interface DaemonWorktreeCreateAfterWriteContext {
@@ -100,76 +135,88 @@ export interface DaemonWorktreeCreateAfterWriteContext {
 }
 
 export interface DaemonWorktreeCreateRouteOptions {
+  /** Test-only; production reads the host's platform. */
   readonly platform?: PlatformOperatingSystem | null;
+  /** False while the daemon is latched unreachable: no attach is tried. */
   readonly reachable?: () => boolean;
+  /** Main's own proven-peer session; throws an unreachable daemon as such. */
   readonly session: () => Promise<DaemonWorktreeCreateClient>;
+  /** Why an error means no daemon was reached, or null. */
   readonly unreachableReason: (
     error: unknown,
   ) => BackgroundServiceUnreachableReason | null;
   readonly onFallback?: (reason: BackgroundServiceUnreachableReason) => void;
+  /** Optional per-request Git execution override (defaults to repository-write). */
   readonly execution?: () => CanopyHostExecution;
+  /** Snapshots worktree membership rows before a routed create for delta signals. */
   readonly readMembership?: (
     workspaceId: string,
   ) => Promise<readonly WorktreeMembershipRow[]>;
+  /**
+   * Reads the persisted worktree display names from `worktrees.json` so
+   * populated workspaces carrying `existingWorktreeIds` route when every
+   * caller-known non-UUID name is already authoritatively reserved on disk.
+   */
   readonly readExistingWorktreeNames?: (
     workspaceId: string,
   ) => Promise<ReadonlySet<string>>;
+  /** Invalidates main's W5 worktree read cache and runs list side effects. */
   readonly afterWrite: (
     workspaceId: string,
     context?: DaemonWorktreeCreateAfterWriteContext,
   ) => Promise<void>;
+  /** Reads the committed worktree row authoritatively after a daemon create. */
   readonly readCreatedRow: (
     workspaceId: string,
     worktreeId: string,
   ) => Promise<WorktreeData | undefined>;
+  /** Seeds initial panel layout mode before exposing the new worktree. */
   readonly seedPanelLayoutMode?: (
     workspaceId: string,
     worktreeId: string,
     options: CreateWorktreeServiceOptions,
   ) => Promise<void>;
+  /** Resolves effective scripts and hooks for the created checkout. */
   readonly resolveWorktreeEffective?: (
     workspaceId: string,
     worktreeId: string,
   ) => Promise<WorktreeEffectiveOverrides | undefined>;
-  readonly deferredSetup?: {
-    readonly begin: (
-      target: DeferredWorktreeSetupTarget,
-    ) => (outcome: WorktreeGitSetupOutcome) => void;
-    readonly follow: (
-      target: DeferredWorktreeSetupTarget,
-      onSettled: (settlement: DeferredWorktreeSetupSettlement) => Promise<void>,
-    ) => void;
-    readonly resolvePendingEffective: (
-      workspaceId: string,
-    ) => Promise<WorktreeEffectiveOverrides | undefined>;
-  };
+  /** Eagerly seeds the code graph when no post-create setup script runs. */
   readonly afterCheckout?: (
     workspaceId: string,
     worktreeId: string,
   ) => Promise<void>;
+  /** Defers code-graph refresh until detached post-create setup settles. */
   readonly deferCodeGraphRefresh?: (
     workspaceId: string,
     worktreeId: string,
   ) => () => void;
+  /** Projects running-setup state until detached post-create setup settles. */
   readonly beginReadyProjection?: (
     workspaceId: string,
     worktreeId: string,
   ) => () => void;
+  /** Publishes the main-process git-ready hook to desktop subscribers. */
   readonly publishGitReady?: (event: WorktreeGitReadyHookEvent) => void;
+  /** Records the worktree-created usage metric event (best-effort). */
   readonly recordCreatedUsage?: (
     workspaceId: string,
     worktreeId: string,
     createdAt: string,
   ) => Promise<void>;
+  /**
+   * Starts post-create setup scripts DETACHED (never awaited before returning
+   * or before `onGitReady`). Returns true when detached setup was scheduled.
+   */
   readonly startPostCreateSetup?: (params: {
     readonly workspaceId: string;
     readonly worktreeId: string;
     readonly branchName: string;
     readonly options: CreateWorktreeServiceOptions;
-    readonly claim?: DeferredWorktreeSetupTarget;
     readonly onFailure: () => void;
     readonly onSettled: () => void;
   }) => boolean;
+  /** Called with each routed create's settlement so shutdown can drain it. */
   readonly track?: (pending: Promise<unknown>) => void;
 }
 
@@ -262,7 +309,6 @@ const CREATION_REFUSAL_REASONS: readonly WorktreeCreationRefusal[] = [
   'configuration-unavailable',
   'bot-work-limit',
   'bot-work-limit-unreadable',
-  'origin-unchecked',
 ];
 
 function isCreationRefusalReason(
@@ -314,6 +360,11 @@ function mapDaemonCreateError(error: unknown): unknown {
     : error;
 }
 
+/**
+ * Error kinds that prove the daemon refused before creating or with a definite
+ * terminal outcome, assuming `client.signal.aborted` was already ruled out.
+ * `unavailable`, `internal`, and `resource_exhausted` leave the outcome unknown.
+ */
 const DEFINITE_DAEMON_ERROR_KINDS: ReadonlySet<CanopyErrorPayload['kind']> =
   new Set([
     'invalid_argument',
@@ -349,18 +400,27 @@ function canRouteSingleRepoCreate(
   if (MUTATION_FENCE_RESERVED_WORKSPACE_IDS.has(request.workspaceId))
     return false;
   if (!isWritableScope(request.workspaceId)) return false;
+  // Keyed calls keep main's W5 keyed receipt boundary and per-principal
+  // `w5DaemonReceiptCaller` isolation so pre-effect fallbacks and retries
+  // never cross incompatible receipt namespaces or fingerprints.
   if (
     request.idempotencyKey !== undefined ||
     request.receiptCaller !== undefined
   ) {
     return false;
   }
+  // Daemon C1a's `isStorageClean` returns `false` (D18), so UUID claims would
+  // silently lose desktop's honor-when-clean semantics; name claims still route.
   if (
     options.claimedWorktreeId !== undefined &&
     isWorktreeUuid(options.claimedWorktreeId)
   ) {
     return false;
   }
+  // Main-only lifecycle controls not on the wire protocol stay in process.
+  // Deferred Git setup (`deferGitSetup: true`) stays on Electron main until
+  // daemon C1b adds deferred checkout plus completion/failure/cancellation
+  // eventing (daemon C1a runs Git inline with `deferred: false`).
   if (options.deferGitSetup === true) return false;
   if (options.createdBy !== undefined) return false;
   if (options.claimedWorktreeName !== undefined) return false;
@@ -425,6 +485,8 @@ function submissionIdentityOf(
   request: WorktreeCreationRequest,
   serviceOptions: CreateWorktreeServiceOptions,
 ): string {
+  // An untagged invocation is always a new submission. In particular two
+  // default creates have identical branch and base selections.
   if (request.submissionId === undefined) return randomUUID();
   return createHash('sha256')
     .update(
@@ -463,13 +525,6 @@ function buildWireParams(
   }
   const parsed = CoreWorktreeCreateParamsSchema.safeParse(candidate);
   return parsed.success ? parsed.data : null;
-}
-
-function servesDeferredSetup(client: DaemonWorktreeCreateClient): boolean {
-  return (
-    (client.manifest.schemaRevisions?.get(WORKTREE_CREATE) ?? 1) >=
-    CORE_WORKTREE_CREATE_SCHEMA_REVISION
-  );
 }
 
 function outcomeFromCommittedRow(
@@ -513,6 +568,7 @@ function outcomeFromCommittedRow(
   };
 }
 
+/** Constructing the route makes no daemon contact. */
 export function createDaemonWorktreeCreateRoute(
   options: DaemonWorktreeCreateRouteOptions,
 ): DaemonWorktreeCreateRoute {
@@ -543,6 +599,8 @@ export function createDaemonWorktreeCreateRoute(
 
   return {
     async createSingleRepo(request, serviceOptions, caller) {
+      // Keep deferred Git setup and other unroutable shapes on main BEFORE
+      // daemon selection so deferred requests never depend on daemon health.
       if (!canRouteSingleRepoCreate(request, serviceOptions)) return undefined;
       if (!selected) return undefined;
       if (!isDaemonRoutableWindowCaller(caller)) return undefined;
@@ -599,24 +657,10 @@ export function createDaemonWorktreeCreateRoute(
         throw error;
       }
 
+      // Fail closed when the selected daemon omits core.worktree.create: never
+      // fall back to in-process creation or Git.
       if (!client.manifest.has('operations', WORKTREE_CREATE)) {
         throw daemonUnavailable(idempotencyKey, 'operation_unadvertised');
-      }
-
-      if (held?.params.setup !== undefined && !servesDeferredSetup(client)) {
-        throw mayHaveCompleted(idempotencyKey);
-      }
-      if (
-        held === undefined &&
-        request.deferGitSetupOnMain === true &&
-        options.deferredSetup !== undefined &&
-        servesDeferredSetup(client)
-      ) {
-        params = {
-          ...params,
-          revision: CORE_WORKTREE_CREATE_SCHEMA_REVISION,
-          setup: 'deferred',
-        };
       }
 
       let attempt: UnresolvedCreateSubmission;
@@ -665,6 +709,9 @@ export function createDaemonWorktreeCreateRoute(
             execution,
           });
         } catch (error) {
+          // Check transport abortion BEFORE classifying errors: CanopyClient's
+          // shutdown aborts client.signal before failing pending calls and can
+          // surface `cancelled`. Post-dispatch disconnect is always uncertain.
           if (client.signal.aborted) {
             await runAfterWrite(request.workspaceId, { previousMembership });
             throw mayHaveCompleted(idempotencyKey);
@@ -672,6 +719,8 @@ export function createDaemonWorktreeCreateRoute(
           const payload = payloadOf(error);
           if (payload && isPreEffectUnserved(payload)) {
             if (held !== undefined) {
+              // An earlier attempt was sent under this key; never fall back in
+              // process where a second worktree could be created.
               await runAfterWrite(request.workspaceId, { previousMembership });
               throw mayHaveCompleted(idempotencyKey);
             }
@@ -694,6 +743,9 @@ export function createDaemonWorktreeCreateRoute(
           throw mayHaveCompleted(idempotencyKey);
         }
 
+        // Result validation, cache invalidation, and authoritative committed
+        // row read all run under unknown-outcome protection so a post-commit
+        // exception never escapes without the reconciliation key.
         const parsedResult = CoreWorktreeCreateResultSchema.safeParse(raw);
         if (!parsedResult.success) {
           await runAfterWrite(request.workspaceId, { previousMembership });
@@ -712,6 +764,8 @@ export function createDaemonWorktreeCreateRoute(
           throw mayHaveCompleted(idempotencyKey);
         }
 
+        // Require an authoritative committed row read: never fabricate
+        // createdAt or displayName on read failure or absence.
         let persistedRow: WorktreeData | undefined;
         try {
           persistedRow = parsed.worktreeId
@@ -749,203 +803,99 @@ export function createDaemonWorktreeCreateRoute(
           serviceOptions,
         );
 
-        const announceReady = async (
-          row: WorktreeData,
-          readyBranchName: string,
-          worktreeEffective: WorktreeEffectiveOverrides | undefined,
-          releaseCodeGraphRefresh: (() => void) | undefined,
-        ): Promise<void> => {
-          const endReadyProjection = startPostCreateSetup
-            ? options.beginReadyProjection?.(request.workspaceId, worktreeId)
-            : undefined;
-          const releaseHolds = (): void => {
-            releaseCodeGraphRefresh?.();
-            endReadyProjection?.();
-          };
+        const worktreeEffective = startPostCreateSetup
+          ? await options
+              .resolveWorktreeEffective?.(request.workspaceId, worktreeId)
+              .catch(() => undefined)
+          : undefined;
 
-          if (!startPostCreateSetup) {
-            await options
-              .afterCheckout?.(request.workspaceId, worktreeId)
-              .catch(() => undefined);
-          }
+        const outcome = outcomeFromCommittedRow(
+          parsed,
+          persistedRow,
+          worktreeEffective,
+        );
 
-          const gitReadyEvent: WorktreeGitReadyEvent = {
-            projectId: request.workspaceId,
-            worktreeId,
-            branchName: readyBranchName,
-            ...(worktreeEffective !== undefined && { worktreeEffective }),
-          };
-
-          if (serviceOptions.beforeGitReady) {
-            try {
-              await serviceOptions.beforeGitReady(gitReadyEvent);
-            } catch (error) {
-              releaseHolds();
-              serviceOptions.onGitFailed?.({
-                projectId: request.workspaceId,
-                worktreeId,
-                error: error instanceof Error ? error.message : String(error),
-              });
-              serviceOptions.onGitSetupSettled?.({
-                projectId: request.workspaceId,
-                worktreeId,
-                outcome: 'failed',
-              });
-              throw error;
-            }
-          }
-
-          serviceOptions.onGitReady?.(gitReadyEvent);
-          options.publishGitReady?.({
-            ...gitReadyEvent,
-            workspaceKind: 'single-repo',
-          });
-
-          void options
-            .recordCreatedUsage?.(
-              request.workspaceId,
-              worktreeId,
-              row.createdAt,
-            )
-            ?.catch(() => undefined);
-
-          const setupStarted =
-            startPostCreateSetup &&
-            options.startPostCreateSetup?.({
-              workspaceId: request.workspaceId,
-              worktreeId,
-              branchName: readyBranchName,
-              options: serviceOptions,
-              ...(params.setup !== undefined && {
-                claim: {
-                  workspaceId: request.workspaceId,
-                  worktreeId,
-                  createdAt: row.createdAt,
-                },
-              }),
-              onFailure: () => {
-                releaseCodeGraphRefresh?.();
-              },
-              onSettled: () => {
-                endReadyProjection?.();
-              },
-            }) === true;
-
-          if (!setupStarted) {
-            releaseHolds();
-          }
-
-          serviceOptions.onGitSetupSettled?.({
-            projectId: request.workspaceId,
-            worktreeId,
-            outcome: 'ready',
-          });
+        const releaseCodeGraphRefresh = startPostCreateSetup
+          ? options.deferCodeGraphRefresh?.(request.workspaceId, worktreeId)
+          : undefined;
+        const endReadyProjection = startPostCreateSetup
+          ? options.beginReadyProjection?.(request.workspaceId, worktreeId)
+          : undefined;
+        const releaseHolds = (): void => {
+          releaseCodeGraphRefresh?.();
+          endReadyProjection?.();
         };
 
-        const resolveEffective = async (): Promise<
-          WorktreeEffectiveOverrides | undefined
-        > =>
-          startPostCreateSetup
-            ? await options
-                .resolveWorktreeEffective?.(request.workspaceId, worktreeId)
-                .catch(() => undefined)
-            : undefined;
-        const holdCodeGraphRefresh = (): (() => void) | undefined =>
-          startPostCreateSetup
-            ? options.deferCodeGraphRefresh?.(request.workspaceId, worktreeId)
-            : undefined;
+        if (!startPostCreateSetup) {
+          await options
+            .afterCheckout?.(request.workspaceId, worktreeId)
+            .catch(() => undefined);
+        }
 
-        const { deferredSetup } = options;
-        if (
-          deferredSetup !== undefined &&
-          parsed.setupPhase === 'git-pending' &&
-          persistedRow.setupPhase !== 'git-ready'
-        ) {
-          const pendingEffective = startPostCreateSetup
-            ? await deferredSetup
-                .resolvePendingEffective(request.workspaceId)
-                .catch(() => undefined)
-            : undefined;
-          const target: DeferredWorktreeSetupTarget = {
-            workspaceId: request.workspaceId,
-            worktreeId,
-            createdAt: persistedRow.createdAt,
-          };
-          const releaseCodeGraphRefresh = holdCodeGraphRefresh();
-          const settleGitSetup = deferredSetup.begin(target);
-          deferredSetup.follow(target, async (settlement) => {
-            if (settlement.state === 'stopped') {
-              releaseCodeGraphRefresh?.();
-              return;
-            }
-            await runAfterWrite(request.workspaceId);
-            if (settlement.state === 'ready') {
-              try {
-                await announceReady(
-                  settlement.row,
-                  settlement.row.branchName,
-                  await resolveEffective(),
-                  releaseCodeGraphRefresh,
-                );
-                settleGitSetup('ready');
-              } catch {
-                settleGitSetup('failed');
-              }
-              return;
-            }
-            releaseCodeGraphRefresh?.();
-            settleGitSetup(settlement.state);
-            if (settlement.state === 'failed') {
-              const { healthIssue } = settlement.row;
-              serviceOptions.onGitFailed?.({
-                projectId: request.workspaceId,
-                worktreeId,
-                error:
-                  healthIssue?.gitError ??
-                  healthIssue?.message ??
-                  'Worktree setup failed.',
-                ...(healthIssue !== undefined && { healthIssue }),
-                ...(healthIssue?.failureReason !== undefined && {
-                  failureReason: healthIssue.failureReason,
-                }),
-                ...(healthIssue?.sourceRepoId !== undefined && {
-                  sourceRepoId: healthIssue.sourceRepoId,
-                }),
-              });
-            }
+        const gitReadyEvent: WorktreeGitReadyEvent = {
+          projectId: request.workspaceId,
+          worktreeId,
+          branchName,
+          ...(worktreeEffective !== undefined && { worktreeEffective }),
+        };
+
+        if (serviceOptions.beforeGitReady) {
+          try {
+            await serviceOptions.beforeGitReady(gitReadyEvent);
+          } catch (error) {
+            releaseHolds();
+            serviceOptions.onGitFailed?.({
+              projectId: request.workspaceId,
+              worktreeId,
+              error: error instanceof Error ? error.message : String(error),
+            });
             serviceOptions.onGitSetupSettled?.({
               projectId: request.workspaceId,
               worktreeId,
-              outcome: settlement.state,
+              outcome: 'failed',
             });
-          });
-          return outcomeFromCommittedRow(
-            parsed,
-            persistedRow,
-            pendingEffective,
-          );
+            throw error;
+          }
         }
 
-        const settled: CoreWorktreeCreateResult =
-          parsed.setupPhase === 'git-pending'
-            ? {
-                ...parsed,
-                setupPhase: 'git-ready',
-                branchName: persistedRow.branchName,
-              }
-            : parsed;
-        const worktreeEffective = await resolveEffective();
-        const outcome = outcomeFromCommittedRow(
-          settled,
-          persistedRow,
-          worktreeEffective,
-        );
-        await announceReady(
-          persistedRow,
-          settled.branchName ?? branchName,
-          worktreeEffective,
-          holdCodeGraphRefresh(),
-        );
+        serviceOptions.onGitReady?.(gitReadyEvent);
+        options.publishGitReady?.({
+          ...gitReadyEvent,
+          workspaceKind: 'single-repo',
+        });
+
+        void options
+          .recordCreatedUsage?.(
+            request.workspaceId,
+            worktreeId,
+            persistedRow.createdAt,
+          )
+          ?.catch(() => undefined);
+
+        const setupStarted =
+          startPostCreateSetup &&
+          options.startPostCreateSetup?.({
+            workspaceId: request.workspaceId,
+            worktreeId,
+            branchName,
+            options: serviceOptions,
+            onFailure: () => {
+              releaseCodeGraphRefresh?.();
+            },
+            onSettled: () => {
+              endReadyProjection?.();
+            },
+          }) === true;
+
+        if (!setupStarted) {
+          releaseHolds();
+        }
+
+        serviceOptions.onGitSetupSettled?.({
+          projectId: request.workspaceId,
+          worktreeId,
+          outcome: 'ready',
+        });
 
         return outcome;
       })();

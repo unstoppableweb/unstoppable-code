@@ -13,33 +13,66 @@ export function isChatComposerFocusRequest(value: unknown): value is {
     typeof value.markHandled === 'function'
   );
 }
+/**
+ * Editor selection → composer context (CAN-1250).
+ *
+ * A selection captured in the file editor becomes a pending "context chip" on
+ * the chat composer instead of pasted text. This module owns the shared chip
+ * shape, the document-level events that route capture/reveal between the
+ * editor panels and the visible composer, freshness checking against the live
+ * buffer, and the send-time serialization into structured blocks the agent can
+ * parse.
+ */
 
+/** One captured editor selection staged on a chat tab's composer. */
 export interface EditorSelectionContext {
   id: string;
   projectId: string;
   worktreeId: string;
+  /** Absolute path on disk — used for reveal routing and freshness checks. */
   absolutePath: string;
+  /** Repo-root-relative path shown to the user and sent to the agent. */
   displayPath: string;
+  /** File root / repo id when the workspace has multiple roots. */
   repoId?: string;
+  /** 1-based range with Monaco's exclusive end column. */
   startLine: number;
   startColumn: number;
   endLine: number;
   endColumn: number;
+  /** Exact selected text at capture time. */
   text: string;
   language?: string;
+  /** The editor buffer had unsaved edits when the selection was captured. */
   capturedDirty: boolean;
+  /** Server-confirmed file revision (mtime ISO string) at capture, if known. */
   capturedModifiedAt?: string;
 }
 
+/**
+ * How a captured selection relates to the file's current content:
+ * - `fresh`: the captured range still matches.
+ * - `stale`: the file changed under the captured range.
+ * - `missing`: the file content is unavailable (deleted/unreadable).
+ * - `checking`: the fallback disk read has not completed yet.
+ */
 export type SelectionFreshness = 'fresh' | 'stale' | 'missing' | 'checking';
 
+/** A selection paired with its last computed freshness for serialization. */
 export interface SelectionWithFreshness {
   selection: EditorSelectionContext;
   freshness: SelectionFreshness;
 }
 
+/**
+ * A captured selection before an id is assigned. Editor surfaces stage these
+ * directly on the chat store (`addPendingEditorSelection`) — the default panel
+ * layout tabs the editor and the composer into the same leaf, so a visible
+ * composer cannot be assumed at capture time.
+ */
 export type AddEditorSelectionDetail = Omit<EditorSelectionContext, 'id'>;
 
+/** Requests that the active file editor stage its current selection. */
 export const SEND_EDITOR_SELECTION_TO_CHAT_EVENT =
   'canopy:send-editor-selection-to-chat';
 
@@ -61,6 +94,7 @@ export function shouldHandleChatTextInsertion(
     : detail.targetTabId === composerTabId;
 }
 
+/** Synchronous acknowledgement used by the App Advisor action dispatcher. */
 export interface SendEditorSelectionToChatDetail {
   tabId: string;
   markHandled: () => void;
@@ -78,8 +112,10 @@ export function isSendEditorSelectionToChatDetail(
   );
 }
 
+/** Dispatched by the composer chips to reveal a range in the file's editor. */
 export const REVEAL_EDITOR_RANGE_EVENT = 'canopy:reveal-editor-range';
 
+/** Payload for the `canopy:reveal-editor-range` document event. */
 export interface RevealEditorRangeDetail {
   absolutePath: string;
   startLine: number;
@@ -88,20 +124,30 @@ export interface RevealEditorRangeDetail {
   endColumn: number;
 }
 
+/**
+ * Reveals requested while the target file's editor is not mounted (or not yet
+ * loaded) are stashed per path. The composer dispatches the reveal event AND
+ * stashes here; a mounted editor with content handles the event directly and
+ * consumes the stash, while a later-mounting editor picks the stash up once
+ * its content is ready.
+ */
 const pendingEditorRangeReveals = new Map<string, RevealEditorRangeDetail>();
 
+/** Stash a reveal request for editors that mount (or load) later. */
 export function stashPendingEditorRangeReveal(
   detail: RevealEditorRangeDetail,
 ): void {
   pendingEditorRangeReveals.set(detail.absolutePath, detail);
 }
 
+/** Read the stashed reveal for a path without consuming it. */
 export function peekPendingEditorRangeReveal(
   absolutePath: string,
 ): RevealEditorRangeDetail | null {
   return pendingEditorRangeReveals.get(absolutePath) ?? null;
 }
 
+/** Take (and clear) the stashed reveal for a path. */
 export function consumePendingEditorRangeReveal(
   absolutePath: string,
 ): RevealEditorRangeDetail | null {
@@ -110,12 +156,24 @@ export function consumePendingEditorRangeReveal(
   return detail;
 }
 
+/** Minimal structural view of a chat tab for capture-target resolution. */
 export interface SelectionTargetTabLike {
   id: string;
   kind?: string;
   readOnly?: boolean;
 }
 
+/**
+ * Resolve which chat tab a captured selection should stage on:
+ * 1. the active tab, when it is an editable chat tab;
+ * 2. the explicitly tracked `lastActiveEditableChatId`, when it still
+ *    resolves to an editable chat tab;
+ * 3. the first editable chat tab in tab order — legacy persisted files
+ *    predate `lastActiveEditableChatId`, and capture silently failing while a
+ *    chat tab exists reads as "Send to Chat does nothing" (CAN-1250).
+ *
+ * Returns `null` only when the worktree has no editable chat tab at all.
+ */
 export function resolveSelectionTargetTabId(args: {
   tabs: readonly SelectionTargetTabLike[];
   activeTabId: string;
@@ -139,6 +197,11 @@ export function resolveSelectionTargetTabId(args: {
   return args.tabs.find(isEditableChatTab)?.id ?? null;
 }
 
+/**
+ * Monaco ranges use an exclusive end column. When a multiline selection ends
+ * at column 1, that final line contributes no selected text and must not be
+ * presented as part of the inclusive user/model-facing line range.
+ */
 function formatSelectionLines(
   selection: Pick<
     EditorSelectionContext,
@@ -154,6 +217,7 @@ function formatSelectionLines(
     : `${selection.startLine}-${inclusiveEndLine}`;
 }
 
+/** `App.tsx:2-3` (or `App.tsx:5` for a single-line selection). */
 export function formatSelectionLabel(
   selection: Pick<
     EditorSelectionContext,
@@ -165,6 +229,11 @@ export function formatSelectionLabel(
   return `${filename}:${formatSelectionLines(selection)}`;
 }
 
+/**
+ * Compare a captured selection against the file's current content. Monaco uses
+ * 1-based columns with an exclusive end column, so extract that exact range
+ * rather than searching the surrounding lines for the captured text.
+ */
 export function computeSelectionFreshness(
   selection: Pick<
     EditorSelectionContext,
@@ -256,6 +325,10 @@ export function computeSelectionFreshness(
     : 'stale';
 }
 
+/**
+ * True when an equivalent selection (same file, same range, same text) is
+ * already staged — used to keep repeated ⌘L presses from stacking duplicates.
+ */
 export function isDuplicateSelection(
   existing: readonly EditorSelectionContext[],
   candidate: Omit<EditorSelectionContext, 'id'>,
@@ -271,6 +344,11 @@ export function isDuplicateSelection(
   );
 }
 
+/**
+ * Append a captured selection to a tab's staged list, assigning it an id.
+ * Duplicates (same file, range, and text) return the original list unchanged
+ * so repeated ⌘L presses do not stack identical chips.
+ */
 export function appendSelectionToList(
   existing: readonly EditorSelectionContext[] | undefined,
   detail: AddEditorSelectionDetail,
@@ -314,6 +392,11 @@ function serializeSelectionBlock(entry: SelectionWithFreshness): string {
   return `<code_selection ${attributes.join(' ')}>\n${escapeXmlText(selection.text)}\n</code_selection>`;
 }
 
+/**
+ * Append staged selections to the outgoing message text as structured blocks.
+ * The composer draft itself is never mutated — this runs on the already
+ * serialized text at send time, mirroring prompt-mention expansion.
+ */
 export function appendSelectionContextBlocks(
   text: string,
   selections: readonly SelectionWithFreshness[],

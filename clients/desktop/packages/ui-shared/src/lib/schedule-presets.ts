@@ -1,3 +1,11 @@
+/**
+ * The schedule presets a Bot's schedules offer (CAN-10489): Every hour on
+ * the hour, Every day, Every weekday, Every week on one day, or a Custom
+ * cron. A view over the trigger Setup's presets (`cron-presets.ts`), so a
+ * preset is read from a cron only when writing it back gives the same text
+ * and anything else opens as Custom with its text unchanged. Pure; safe for
+ * web and desktop.
+ */
 import type { BotSchedule } from '@canopy/protocol/bots/bot-schedules';
 import { describeFiveFieldCron } from './cron-description';
 import {
@@ -16,6 +24,7 @@ export type SchedulePreset =
     }
   | {
       readonly kind: 'weekly';
+      /** 0 (Sunday) to 6. */
       readonly day: number;
       readonly hour: number;
       readonly minute: number;
@@ -51,6 +60,7 @@ function asCronPreset(preset: SchedulePreset): CronPreset {
   }
 }
 
+/** The cron text a preset writes, or null when its values are out of range. */
 export function cronForPreset(preset: SchedulePreset): string | null {
   return writeCronPreset(asCronPreset(preset));
 }
@@ -62,6 +72,10 @@ function isWeekdays(days: readonly number[]): boolean {
   );
 }
 
+/**
+ * The preset a stored cron opens on: one of the four when it writes the
+ * same text back, otherwise Custom with the text as stored.
+ */
 export function presetForCron(expression: string): SchedulePreset {
   const read = readCronPreset(expression);
   switch (read.kind) {
@@ -88,13 +102,16 @@ export function presetForCron(expression: string): SchedulePreset {
 export type ScheduleDescription =
   | {
       readonly kind: 'cron';
+      /** Null when the cron has no confident description. */
       readonly words: string | null;
       readonly expression: string;
+      /** Show the cron itself: no words, or not one of the presets. */
       readonly showCron: boolean;
     }
   | { readonly kind: 'once'; readonly runAt: string }
   | { readonly kind: 'unknown' };
 
+/** What a schedule row says about when it runs. */
 export function describeSchedule(schedule: BotSchedule): ScheduleDescription {
   switch (schedule.kind) {
     case 'cron': {

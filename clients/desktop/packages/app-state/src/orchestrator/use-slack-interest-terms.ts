@@ -11,6 +11,15 @@ import type {
 } from '@canopy/protocol/remote-control/slack-interest-terms';
 import { useOptionalCanopyClient } from '../CanopyClientProvider';
 
+/**
+ * An agent's Slack tab (CAN-9847), as the settings dialog shows it.
+ * `hidden`: no tab, because the host doesn't serve the terms or Slack isn't
+ * enabled on the computer (and while the first read runs, so the tab never
+ * appears only to vanish). `notListening`: Slack is offered on the computer
+ * but it isn't listening, so the tab shows how to connect and no terms.
+ * `failed`: the read failed; Try again re-reads. `unreadable`: the
+ * computer's block list can't be read.
+ */
 export type SlackInterestTermsView =
   | { readonly status: 'hidden' }
   | { readonly status: 'notListening' }
@@ -21,6 +30,7 @@ export type SlackInterestTermsView =
       readonly terms: readonly SlackInterestListedTerm[];
     };
 
+/** Why the latest removal didn't happen. */
 export type SlackInterestTermRemoveFailure = Extract<
   SlackInterestTermRemoveOutcome,
   'refused' | 'failed' | 'unsupported'
@@ -28,7 +38,9 @@ export type SlackInterestTermRemoveFailure = Extract<
 
 export interface SlackInterestTermsControls {
   readonly view: SlackInterestTermsView;
+  /** A read is running (the first one, or Try again). */
   readonly loading: boolean;
+  /** The text of the term being removed, if any. */
   readonly removing: string | null;
   readonly removeFailure: SlackInterestTermRemoveFailure | null;
   readonly remove: (text: string) => void;
@@ -40,6 +52,13 @@ function agentKey(agent: SlackInterestAgent | undefined): string | null {
   return agent.kind === 'bot' ? `bot:${agent.botId}` : 'orchestrator';
 }
 
+/**
+ * The terms an agent contributes to the Slack interest profile of the
+ * computer it runs on, through `CanopyClient.slackInterestTerms`, and the
+ * removal of one. A removed term leaves the list at once. Without the
+ * `slackInterestTerms` capability, the member, or an agent, the view stays
+ * hidden and nothing is called.
+ */
 export function useSlackInterestTerms(
   agent: SlackInterestAgent | undefined,
 ): SlackInterestTermsControls {
@@ -58,7 +77,9 @@ export function useSlackInterestTerms(
   const [removing, setRemoving] = useState<string | null>(null);
   const [removeFailure, setRemoveFailure] =
     useState<SlackInterestTermRemoveFailure | null>(null);
+  /** Only the latest read publishes. */
   const generation = useRef(0);
+  /** Moves on when the agent changes or the hook unmounts. */
   const agentGeneration = useRef(0);
 
   const read = useCallback((): void => {
@@ -113,10 +134,12 @@ export function useSlackInterestTerms(
       setRemoving(text);
       setRemoveFailure(null);
       void terms.remove(current, text).then((outcome) => {
+        // Another agent's tab (or none) is showing now: nothing to update.
         if (at !== agentGeneration.current) return;
         setRemoving(null);
         switch (outcome) {
           case 'removed':
+            // Hidden at once; the read after it catches any other change.
             setView((shown) =>
               shown.status === 'terms'
                 ? {

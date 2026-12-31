@@ -16,6 +16,19 @@ import {
   type WebCoreBindingOptions,
 } from './web-core-connection';
 
+/**
+ * Waking a cloud chat's sandbox for its Files panel (CAN-6724).
+ *
+ * The renderer relay strips `wake` and never carries the same-origin wake
+ * proof, so a renderer can't wake (and bill) a sandbox. Opening Files on a
+ * sleeping chat asks main instead, naming the chat. Main wakes only a chat
+ * the asking window follows (its `core.chat.events` stream is open on the
+ * window's relay session), one wake per chat at a time, with one waking
+ * `worker.filesystem.directory.list` on a connection of its own: the only
+ * request desktop sends with the wake proof. The web core then checks the
+ * chat's owner and the spend gate, as for the web's own wake.
+ */
+
 const WAKE_TIMEOUT_MS = 120_000;
 
 const targetSchema = z.strictObject({
@@ -24,13 +37,16 @@ const targetSchema = z.strictObject({
   worktreeId: z.string().min(1).max(512),
 });
 
+/** Wakes one chat's sandbox, or throws the web core's refusal. */
 export type CloudFilesWaker = (chatId: string) => Promise<void>;
 
 export interface CloudFilesWakeOptions {
+  /** `canopyDesktopCloudChats`, evaluated in main. */
   readonly isEnabled: () => boolean;
   readonly wake: CloudFilesWaker;
 }
 
+/** The renderer-facing reason for a failed wake. */
 function wakeFailure(
   error: unknown,
 ): Exclude<CloudChatFilesWakeResult, { ok: true }>['reason'] {
@@ -50,6 +66,11 @@ function wakeFailure(
   return 'refused';
 }
 
+/**
+ * One wake per call, for a chat the asking window follows (`follows`, from
+ * that window's relay session). A second call for the same chat while one
+ * runs shares it rather than starting another.
+ */
 export function createCloudFilesWake(
   options: CloudFilesWakeOptions,
 ): (
@@ -64,6 +85,7 @@ export function createCloudFilesWake(
     const chatId = parsed.success ? cloudChatIdOfKey(parsed.data.key) : null;
     if (!parsed.success || chatId === null || !validIds(parsed.data))
       return Promise.resolve({ ok: false, reason: 'rejected' });
+    // A cloud chat's task is the chat: its key and task name the same one.
     if (parsed.data.worktreeId !== chatId)
       return Promise.resolve({ ok: false, reason: 'rejected' });
     if (!follows(chatId))
@@ -85,6 +107,10 @@ export function createCloudFilesWake(
   };
 }
 
+/**
+ * Wakes on a connection of its own, the only one that carries the wake
+ * proof: the chat's roots, then its first root's listing with `wake`.
+ */
 export function createWebCoreFilesWaker(
   binding: WebCoreBindingOptions,
   clientVersion: string,

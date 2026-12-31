@@ -15,6 +15,7 @@ import {
   sanitizeCapabilityRepairText,
   type CapabilityRepairSubject,
   type CapabilityPackageAnalyzeInput,
+  type CapabilityPackageAnalysisResult,
 } from '@canopy/protocol/capability-package-repair';
 import type { PipelinePackageAnalysisSummary } from '@canopy/protocol/pipelines';
 import type {
@@ -46,8 +47,12 @@ export interface DesktopCapabilityPackageDeps {
   analyzeSkillCapabilityPackage: typeof PackageAnalysis.analyzeSkillCapabilityPackage;
   analyzePackageRequest: typeof PackageAnalysis.analyzePackageRequest;
   cancelPackageAnalysis: (analysisId: string) => void | Promise<void>;
+  projectAnalysis?: (
+    summary: PipelinePackageAnalysisSummary,
+  ) => CapabilityPackageAnalysisResult;
 }
 
+/** Uses the existing unmigrated sharing services; grants and writers stay there. */
 export function createDesktopCapabilityPackagePort(
   deps: DesktopCapabilityPackageDeps,
 ): AgentCapabilityPackagePort<CanopyInjectedToolRuntime> {
@@ -62,6 +67,7 @@ export function createDesktopCapabilityPackagePort(
           new Error('Dependency analysis did not complete.'),
         );
       try {
+        // Validate even when the port is called without the shared surface.
         const subject = capabilityRepairSubjectSchema.parse(input.subject);
         const context = capabilityRepairAnalysisContextSchema
           .optional()
@@ -180,6 +186,7 @@ export function createDesktopCapabilityPackagePort(
               pipelineFilePath: file,
               ...(subject.repoId ? { repoId: subject.repoId } : {}),
             };
+            // Content comes from the same authorized source read below.
           }
           await deps.assertPipelineShareSourceContext(sourcePipeline);
           const rawPipeline =
@@ -217,7 +224,9 @@ export function createDesktopCapabilityPackagePort(
             { persistDismissals: false },
           );
         }
-        result = projectCapabilityPackageAnalysis(summary);
+        result = (deps.projectAnalysis ?? projectCapabilityPackageAnalysis)(
+          summary,
+        );
         if (result.state !== 'failed' && deps.createArtifacts)
           result = {
             ...result,
@@ -233,6 +242,8 @@ export function createDesktopCapabilityPackagePort(
           try {
             await deps.cancelPackageAnalysis(summary.analysisId);
           } catch {
+            // Never report readiness after a failed read-only lifecycle.
+            // The original analysis/projection failure remains authoritative.
             if (result.state !== 'failed')
               result = failedCapabilityPackageAnalysis(
                 new Error(
@@ -247,6 +258,7 @@ export function createDesktopCapabilityPackagePort(
   };
 }
 
+// Load the service graph only when this action runs, never at tool discovery or startup.
 let productionPort:
   | Promise<AgentCapabilityPackagePort<CanopyInjectedToolRuntime>>
   | undefined;

@@ -1,3 +1,22 @@
+/**
+ * CAN-10571 (CAN-10551 slice 4b): the templates New Bot creates from, read
+ * from the curated catalog first and the bundled list last.
+ *
+ * - R11: an entry is used only when its content passes the catalog
+ *   validator again and its SHA-256 over the canonical JSON equals its
+ *   `contentHash`. The check runs on every read, the cached page included,
+ *   so nothing is trusted from an earlier process; a failing entry is
+ *   dropped and the rest still serve.
+ * - R12: a template resolves only at the content version the person saw:
+ *   the verified catalog entry at that version first, then the bundled one
+ *   (the dialog still shows the bundled list until CAN-10551 slice 5, and a
+ *   later change removes it), else it is refused.
+ * - The page is cached per credential identity in
+ *   `<data>/curated-bot-templates/pages.json` and refreshed at most every
+ *   five minutes, one read at a time. An outage serves the cached page; a
+ *   refusal (signed out, 4xx, an invalid page) hides it, leaving the
+ *   bundled list. An account switch during the read refuses the template.
+ */
 import { createHash } from 'node:crypto';
 import {
   validateBotTemplateContent,
@@ -20,6 +39,7 @@ import {
 export const CURATED_BOT_TEMPLATE_CACHE_TTL_MS = 5 * 60_000;
 const QUERY = 'limit=100';
 
+/** What a Bot made from a template records, and the routines it adds. */
 export interface ResolvedBotTemplate {
   readonly snapshot: BotTemplateProvenance;
   readonly routines: readonly BotTemplateRoutine[];
@@ -30,6 +50,7 @@ export type BotTemplateResolver = (ref: {
   readonly version: number;
 }) => Promise<ResolvedBotTemplate | undefined>;
 
+/** A page as sent: its entries are checked on every read. */
 interface StoredPage {
   version: 1;
   data: unknown[];
@@ -56,6 +77,7 @@ const integer = (value: unknown, min: number, max: number): value is number =>
   value >= min &&
   value <= max;
 
+/** R11: the entry as the catalog validator reads it, or null. */
 function verifiedEntry(row: unknown): CuratedBotTemplateSummary | null {
   if (
     !record(row) ||
@@ -93,6 +115,7 @@ function verifiedEntries(page: StoredPage): CuratedBotTemplateSummary[] {
   return page.data.flatMap((row) => verifiedEntry(row) ?? []);
 }
 
+/** The bundled template `ref` names, as the resolver answers it. */
 export function bundledBotTemplate(ref: {
   readonly id: string;
   readonly version: number;
@@ -124,8 +147,11 @@ function catalogTemplate(
 }
 
 export interface CuratedBotTemplateCatalogDependencies {
+  /** The account to read under; throws when there is none. */
   context: () => Promise<CanopyCloudCredentialContext>;
+  /** One catalog page, as the cloud sent it. */
   fetchPage: (context: CanopyCloudCredentialContext) => Promise<unknown>;
+  /** Throws when the account is no longer `context`'s. */
   assertCurrent: (context: CanopyCloudCredentialContext) => Promise<void>;
   filePath: () => string;
   now?: () => number;
@@ -159,6 +185,7 @@ export function createCuratedBotTemplateResolver(
       page = await dependencies.fetchPage(context);
     } catch (error) {
       await dependencies.assertCurrent(context);
+      // A refusal hides the cached page until a read succeeds again.
       return cached && catalogOutage(error)
         ? verifiedEntries(cached.response)
         : [];
@@ -171,6 +198,7 @@ export function createCuratedBotTemplateResolver(
     return verifiedEntries(page);
   }
 
+  /** The verified entries, or null when the account changed mid-read. */
   async function entries(): Promise<CuratedBotTemplateSummary[] | null> {
     let context: CanopyCloudCredentialContext;
     try {
@@ -192,6 +220,7 @@ export function createCuratedBotTemplateResolver(
     }
     try {
       const found = await pending;
+      // A shared read answers for its own account only.
       await dependencies.assertCurrent(context);
       return found;
     } catch {

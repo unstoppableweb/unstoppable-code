@@ -19,6 +19,14 @@ import { ChatIcon, FileIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { Bar, type Act } from '../../../../../vendor/stageshow/kit';
 import { LabStage, LabWindow, NameWithin } from './componentsLabStage';
 
+/*
+ * Stageshow stages for the unified controls: each is one short story told
+ * with the real shared component inside a Canopy window. Every stage plays
+ * once and holds its payoff; its poster is the frame that tells the story on
+ * its own. Real strings are kept to what the story is about; the rest is
+ * the kit's placeholder `Bar`.
+ */
+
 function focusTarget(name: string): void {
   document
     .querySelector<HTMLElement>(
@@ -34,6 +42,8 @@ function blurTarget(name: string): void {
     )
     ?.blur();
 }
+
+// --- Button: hover, press, busy, done ---------------------------------------
 
 type ButtonScene = { busy: boolean; done: boolean };
 
@@ -72,6 +82,9 @@ export function ButtonStage(): JSX.Element {
               <Bar w={300} h={7} tone={3} />
               <Bar w={220} h={7} tone={3} />
             </div>
+            {/* Primary last, the row left-aligned: the busy and done labels
+                change only the primary's own width, so nothing beside it
+                moves. */}
             <div className="flex items-center gap-2">
               <Button data-target="button-cancel">Cancel</Button>
               <Button
@@ -100,6 +113,8 @@ export function ButtonStage(): JSX.Element {
     </LabStage>
   );
 }
+
+// --- ListRow: hover travels down the list, a click selects ------------------
 
 const CHATS = [
   { id: 'notes', title: 'Release notes draft', time: '2m' },
@@ -154,6 +169,8 @@ export function ListRowStage(): JSX.Element {
     </LabStage>
   );
 }
+
+// --- Markers: a run finishes on its own -------------------------------------
 
 type MarkersScene = { finished: boolean };
 
@@ -219,6 +236,8 @@ export function MarkersStage(): JSX.Element {
     </LabStage>
   );
 }
+
+// --- Chip: hover, the remove control, gone ----------------------------------
 
 type ChipScene = {
   look: 'rest' | 'hover' | 'remove-hover';
@@ -293,6 +312,8 @@ export function ChipStage(): JSX.Element {
   );
 }
 
+// --- TabBar: hover, then a switch -------------------------------------------
+
 type PipelineTab = 'overview' | 'runs' | 'settings';
 type TabScene = { tab: PipelineTab };
 
@@ -320,6 +341,8 @@ export function TabBarStage(): JSX.Element {
       {(s, _rect, layout): JSX.Element => (
         <LabWindow title="Code review">
           <div className="canopy-lab-body">
+            {/* In the phone column the tab list hugs its tabs, so its rule
+                ends with them instead of running on past the last one. */}
             <div className={layout === 'compact' ? 'w-fit' : undefined}>
               <NameWithin name="tab-runs" text="Runs">
                 <TabBar
@@ -371,6 +394,8 @@ export function TabBarStage(): JSX.Element {
   );
 }
 
+// --- SegmentedControl: the surface slides to Dark ---------------------------
+
 type Mode = 'light' | 'dark' | 'system';
 type SegmentedScene = { mode: Mode };
 
@@ -406,6 +431,8 @@ export function SegmentedControlStage(): JSX.Element {
                     <SegmentedControl
                       label="Appearance"
                       value={s.mode}
+                      // The phone window has no room for the row's label
+                      // beside a control-width picker of three.
                       width={layout === 'compact' ? 'content' : 'control'}
                       onChange={noop}
                       options={[
@@ -439,6 +466,8 @@ export function SegmentedControlStage(): JSX.Element {
   );
 }
 
+// --- Fields: an error after submit, cleared by the edit ---------------------
+
 type FieldScene = {
   branch: string;
   error: boolean;
@@ -463,6 +492,7 @@ async function fieldScript(a: Act<FieldScene>): Promise<void> {
   await a.click();
   focusTarget('branch-field');
   a.mark('fix');
+  // Only the spaces change: the edit drops the error at once.
   a.put({ branch: 'fix-sidebar zoom', error: false });
   await a.wait(220);
   a.put({ branch: 'fix-sidebar-zoom' });
@@ -495,6 +525,8 @@ export function FieldsStage(): JSX.Element {
       {(s): JSX.Element => (
         <LabWindow title="New branch">
           <div className="canopy-lab-body">
+            {/* The error gets a lane from the start, so when it arrives the
+                button under the field stays where it is. */}
             <div style={{ minHeight: 86 }}>
               <FormField
                 label="Branch name"

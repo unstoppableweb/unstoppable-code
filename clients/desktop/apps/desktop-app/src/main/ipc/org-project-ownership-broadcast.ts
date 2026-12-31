@@ -6,6 +6,7 @@ import {
 import { sendToWebContents } from '../lib/web-contents-send';
 import { logMainProcessError } from '../lib/main-process-logging';
 
+/** Both materialization and access-loss reuse the existing ownership event. */
 export function broadcastOrgProjectOwnershipChanged(
   event: OrgProjectOwnershipChangedEvent,
 ): void {

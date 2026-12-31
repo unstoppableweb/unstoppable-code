@@ -1,3 +1,12 @@
+// Materialize skill trees for other package subjects that still use the
+// desktop package cache. Shared skill packages go directly to the daemon
+// through installSkillPackageInDaemon.
+// The `<data>/pipeline-package-installs.json` ledger row is written through
+// `core.pipeline.packageInstalls.upsert` on `core-daemon` (CAN-9910), and a
+// failed install restores the previous row through
+// `core.pipeline.packageInstalls.restore`.
+// ---------------------------------------------------------------------------
+
 import {
   PackagePublishRefusedError,
   openPackagePublishGate,
@@ -25,6 +34,7 @@ import type {
 import type { PipelinePackageDownload } from '../pipelines/canopy-server-client';
 import {
   materializeSkillPackageInDaemon,
+  removeMaterializedSkillFolderInDaemon,
   rollbackSkillPackageInDaemon,
 } from '../lib/daemon-skill-write-route';
 import { assertSkillContextSnapshot } from './resource-lanes';
@@ -48,7 +58,9 @@ function assertNewSkillFolderName(value: string, field: string): void {
   if (value.startsWith('.')) throw new Error(`Invalid ${field}`);
 }
 
+/** One worst-case bounded cloud read (about 110 s) plus a margin. */
 export const MATERIALIZATION_CHECK_BUDGET_MS = 120_000;
+/** The serialized checks ran out of time; nothing was written. */
 export class MaterializationCheckTimeoutError extends Error {}
 
 export interface InstallSubjectCapabilityPackageRequest {
@@ -65,7 +77,9 @@ export interface InstallSubjectCapabilityPackageRequest {
   onSkillFolderReserved?(folder: ReservedSkillFolder): Promise<void>;
   serializeMaterialization?: <T>(run: () => Promise<T>) => Promise<T>;
   checkBeforeMaterialization?(expired: () => boolean): Promise<void>;
+  /** The caller's cancel: sent with the materialize request and checked in the publish gate. */
   signal?: AbortSignal;
+  /** The caller's deadline (epoch ms): the daemon stops copying at it and rolls back. */
   deadlineAtMs?: number;
   primarySkill?: {
     localName: string;
@@ -76,6 +90,7 @@ export interface InstallSubjectCapabilityPackageRequest {
   };
 }
 
+/** A local skill folder an install is about to write a packaged tree into. */
 export interface ReservedSkillFolder {
   resourceId: string;
   localName: string;
@@ -92,9 +107,11 @@ export interface InstallSubjectCapabilityPackageResult {
   }>;
   uninstalledResourceLabels: string[];
   keptLocalFiles: string[];
+  /** Kept files the bounded result left out (CAN-9911 NEW-SEC-1). */
   keptLocalFilesTruncated: boolean;
 }
 
+/** How a publish gate refusal crosses the wire (kept distinct). */
 async function publishRefusalReason(
   error: unknown,
 ): Promise<PackagePublishRefusedError['reason']> {
@@ -160,7 +177,13 @@ export async function installSubjectCapabilityPackage(
 
   await serialize(async () => {
     try {
+      // CAN-9911: the daemon calls this gate with every folder reserved
+      // (empty) and before it copies any file: the share is rechecked after
+      // its queue and hosted lookups, and every receipt is recorded first.
       let approved = false;
+      // The gate's own refusal (a share conflict, a hosted outage): rethrown
+      // as is when the daemon reports the refused publish, so the caller's
+      // typed outcome survives the round trip.
       let gateError: unknown;
       const gate = openPackagePublishGate(async (folders) => {
         try {
@@ -189,6 +212,7 @@ export async function installSubjectCapabilityPackage(
           await request.checkBeforeMaterialization(() => false);
         }
         for (const folder of folders) {
+          // The file lists are the verified manifest tree this install sent.
           const reservedResource = bound.find(
             (resource) => resource.id === folder.resourceId,
           );
@@ -260,6 +284,7 @@ export async function installSubjectCapabilityPackage(
       } finally {
         gate.close();
       }
+      // A daemon that published without asking is refused (fail closed).
       if (!approved)
         throw new Error('The skill package was published without approval.');
 
@@ -322,6 +347,7 @@ export async function installSubjectCapabilityPackage(
         if (restored) {
           ledgerConfirmed = true;
         } else {
+          // Fine only if our write never landed and the ledger still holds previous.
           const unchanged = await restorePackageInstallInDaemon(
             wrote.owner,
             previous,
@@ -338,6 +364,9 @@ export async function installSubjectCapabilityPackage(
           }
         }
       } catch (restoreError) {
+        // The restore's outcome is unknown. A visible previous row proves
+        // nothing: a renamed but unflushed upsert, or one still in flight,
+        // can land after this read. Keep the skill files (fail closed).
         rollbackErrors.push(restoreError);
       }
       if (!ledgerConfirmed) {
@@ -361,6 +390,8 @@ export async function installSubjectCapabilityPackage(
       ...(request.rollbackFinalization
         ? [Promise.resolve().then(() => request.rollbackFinalization?.())]
         : []),
+      // A token the daemon no longer holds, or files it had to keep, is an
+      // incomplete rollback, never a silent success.
       ...(token !== null
         ? [
             rollbackSkillPackageInDaemon(token).then((rolledBack) => {
@@ -426,6 +457,14 @@ function preferredTree(
     resource.trees.find((tree) => tree.provider === 'claude') ??
     resource.trees[0]
   );
+}
+
+export function removeMaterializedSkillFolder(
+  localName: string,
+  files: readonly { path: string; sha256: string }[],
+): Promise<'removed' | 'kept' | 'missing'> {
+  assertSafeSkillFolderName(localName, 'skillName');
+  return removeMaterializedSkillFolderInDaemon(localName, files);
 }
 
 async function withinCheckBudget<T>(

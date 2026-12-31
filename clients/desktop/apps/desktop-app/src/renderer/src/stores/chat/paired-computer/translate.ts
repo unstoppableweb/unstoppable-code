@@ -9,17 +9,12 @@ import {
 } from '@canopy/protocol/remote-control/channels';
 import {
   isDeliveryEditToken,
-  isQueuedMessageStallReason,
-  queuedMessageStallAllowsStartNow,
   isQueuedMessageSteerRefusal,
   type RemoteControlChatTabPluginSelections,
   type SendWhileRunning,
 } from '@canopy/protocol/remote-control/shell';
 import {
   CardStateV2Schema,
-  CORE_CHAT_EVENT_TAB_IDENTITY_FIELDS,
-  CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY,
-  CORE_CHAT_HOST_ONLY_TAB_FIELDS,
   type CardStateV2,
   type ChatPlanReviewApproval,
 } from '@canopy/protocol/canopy-core';
@@ -129,6 +124,7 @@ export interface PairedExactCancelRequest {
   readonly expectedUserMessageId: string;
 }
 
+/** The acknowledgements a window sends for a chat it showed (CAN-7866). */
 export type PairedReadStateCommandType =
   | 'chat.mark_read'
   | 'chat.dismiss_attention';
@@ -140,12 +136,17 @@ export type PairedReadStateCommandEnvelope = ChatCommandEnvelope<{
   transcriptRevision: number;
 }>;
 
+/** A paired chat's Mark as unread, the person's own mark (CAN-8515). */
 export type PairedMarkUnreadCommandEnvelope = ChatCommandEnvelope<{
   type: 'chat.mark_unread';
   chatId: string;
   manual: true;
 }>;
 
+/**
+ * A new chat on the paired computer (CAN-8567): only its id, so that
+ * computer gives it its own defaults, as for a chat started there.
+ */
 export type PairedCreateChatCommandEnvelope = ChatCommandEnvelope<{
   type: 'chat.create_tab';
   tabId: string;
@@ -153,10 +154,15 @@ export type PairedCreateChatCommandEnvelope = ChatCommandEnvelope<{
 
 const MAX_ONE_WINDOW_SEND_TEXT_LENGTH = 200_000;
 
+/** A revision from the other computer: a whole number, never negative. */
 function isPairedRevision(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+/**
+ * Typed refusal matching `isCapabilityUnavailable`: the paired-computer
+ * one-window boundary does not serve this member yet.
+ */
 export function pairedComputerUnavailable(
   member: string,
 ): Error & { readonly code: 'capability_unavailable' } {
@@ -166,6 +172,11 @@ export function pairedComputerUnavailable(
   );
 }
 
+/**
+ * Qualifies a plain local ID arriving from `deviceId`. Rejects any value that
+ * is already authority-qualified so a paired computer can never inject IDs
+ * targeting another computer or authority.
+ */
 export function qualifyPairedId(deviceId: string, localId: string): string {
   if (localId === '') return '';
   if (parseAuthorityQualifiedId(localId) !== null) {
@@ -267,6 +278,12 @@ function pickRecordFields(
   return out;
 }
 
+/**
+ * A workflow launch receipt from that computer, rebuilt with only its task
+ * and run ids and summary (CAN-8572): its card reads the run on that
+ * computer by the chat's ids, so no dir or script path crosses. A receipt
+ * with no run id that's a run's stays the placeholder.
+ */
 function sanitizePairedWorkflowReceiptText(text: string): string {
   if (!isWorkflowLaunchReceipt(text)) return text;
   const { taskId, runId, summary } = parseWorkflowReceipt(text);
@@ -348,6 +365,7 @@ function makeUnsupportedPairedBlock(): PersistedMessageBlock {
   };
 }
 
+/** `{ [key]: value }`, or nothing when the value is absent. */
 function optional<K extends string, V>(
   key: K,
   value: V | undefined,
@@ -357,6 +375,7 @@ function optional<K extends string, V>(
   return out;
 }
 
+/** A field's type, or the only values it may hold. */
 type FieldType =
   | readonly string[]
   | 'string'
@@ -366,6 +385,7 @@ type FieldType =
   | 'number?'
   | 'boolean?';
 
+/** Whether each named field has its type; a `?` type may be absent. */
 function hasFieldTypes(
   value: object,
   fields: Readonly<Record<string, FieldType>>,
@@ -381,6 +401,7 @@ function hasFieldTypes(
   });
 }
 
+/** A list of records, each with its fields' types, as a block's rows must be. */
 function isRowList(
   value: unknown,
   fields: Readonly<Record<string, FieldType>> = {},
@@ -391,6 +412,10 @@ function isRowList(
   );
 }
 
+/**
+ * The fields each display-only kind reads, with their types (CAN-8572): a
+ * block from that computer whose fields don't match stays a placeholder.
+ */
 const PAIRED_DISPLAY_BLOCK_FIELDS: Readonly<
   Partial<Record<string, Readonly<Record<string, FieldType>>>>
 > = {
@@ -398,7 +423,6 @@ const PAIRED_DISPLAY_BLOCK_FIELDS: Readonly<
   automation_info: { activityName: 'string?', timestamp: 'number' },
   pending_setup_info: { timestamp: 'number' },
   claude_terminal_sync_warning: { message: 'string?', timestamp: 'number' },
-  session_restart_info: { provider: 'string?', timestamp: 'number' },
   account_proxy_switch: {
     account: 'string',
     previousAccount: 'string?',
@@ -452,6 +476,7 @@ const PAIRED_DISPLAY_BLOCK_FIELDS: Readonly<
   },
 };
 
+/** A record whose every entry is a record that passes `check`. */
 function isRecordOfRecords(
   value: unknown,
   check: (entry: Record<string, unknown>) => boolean = () => true,
@@ -462,6 +487,7 @@ function isRecordOfRecords(
   );
 }
 
+/** A record with each value mapped. */
 function mapValues<V, W>(
   record: Record<string, V>,
   map: (value: V) => W,
@@ -510,10 +536,16 @@ function copyPairedAuthRecovery(
   }
 }
 
+/**
+ * A block's sign-in failures, each copied field by field (CAN-9186). Every
+ * well-formed one is kept, valid or not, so the card reads the same verdict
+ * as on that computer.
+ */
 function copyPairedAuthFailures(block: {
   authFailure?: unknown;
   authFailures?: unknown;
 }): AuthDependencyFailure[] | undefined {
+  // Bounded: a real turn lists a few dependencies.
   const listed: readonly unknown[] = Array.isArray(block.authFailures)
     ? block.authFailures.slice(0, MAX_PAIRED_AUTH_FAILURES)
     : [];
@@ -538,19 +570,29 @@ function sanitizePairedApprovalMode(
     : undefined;
 }
 
+/** Marks a paired saved image by its block position, never its path (CAN-9186). */
 export const PAIRED_IMAGE_PATH_PREFIX = 'paired-image:';
 
+/** The block position a paired image's marker names, or undefined. */
 export function pairedImageBlockOrdinal(path: string): number | undefined {
   if (!path.startsWith(PAIRED_IMAGE_PATH_PREFIX)) return undefined;
   const ordinal = Number(path.slice(PAIRED_IMAGE_PATH_PREFIX.length));
   return Number.isSafeInteger(ordinal) && ordinal >= 0 ? ordinal : undefined;
 }
 
+/**
+ * Rebuilds every incoming persisted message block from a per-type allowlist.
+ * Drops `path` on image blocks (a saved one keeps only its position marker),
+ * external output/text/input refs, visual/artifact refs, unsupported block
+ * kinds, and any unknown peer-supplied keys.
+ */
 function sanitizePairedBlock(
   deviceId: string,
   block: PersistedMessageBlock,
   ordinal?: number,
 ): PersistedMessageBlock {
+  // A string type naming one of the table's own kinds, never an inherited
+  // key such as `__proto__`.
   const type: unknown = block.type;
   if (typeof type !== 'string') return makeUnsupportedPairedBlock();
   const fields = Object.prototype.hasOwnProperty.call(
@@ -621,6 +663,7 @@ function sanitizePairedBlock(
       if (block.providerErrorDetails !== undefined) {
         sanitized.providerErrorDetails = block.providerErrorDetails;
       }
+      // Failure cards, which say where to act or act on that computer.
       const authFailures = copyPairedAuthFailures(block);
       if (authFailures) sanitized.authFailures = authFailures;
       if (isClaudeAiCreditsFallbackErrorCode(block.errorCode))
@@ -672,11 +715,15 @@ function sanitizePairedBlock(
       }
       const authFailures = copyPairedAuthFailures(block);
       if (authFailures) sanitized.authFailures = authFailures;
+      // Its full output, read from that computer by ids (CAN-9186).
       if (isPersistedToolOutputReference(block.fullOutputRef)) {
         sanitized.fullOutputRef = { ...block.fullOutputRef };
       }
+      // Its visual, read from that computer by ids (CAN-9383).
       const visual = CoreChatVisualReferenceSchema.safeParse(block.visualRef);
       if (visual.success) sanitized.visualRef = visual.data;
+      // The capabilities its tool made, as their receipts (CAN-9383): a
+      // chat here opens only the ones that aren't local to that computer.
       const receipts = serializeAgentArtifactReceipts(block.agentArtifacts);
       if (receipts.length > 0) sanitized.agentArtifacts = receipts;
       return sanitized;
@@ -739,6 +786,11 @@ function sanitizePairedBlock(
           : [],
       };
     }
+    // Display-only markers, rebuilt from their fields (CAN-8572). Host paths
+    // (a reference's absolutePath, a compaction's transcriptPath, a revert's
+    // tree refs and summary path) stay on that computer, session ids are
+    // scoped to it, and a block whose nested rows aren't records stays a
+    // placeholder.
     case 'hook_info':
       return {
         type: 'hook_info',
@@ -758,12 +810,6 @@ function sanitizePairedBlock(
         type: 'claude_terminal_sync_warning',
         timestamp: block.timestamp,
         ...optional('message', block.message),
-      };
-    case 'session_restart_info':
-      return {
-        type: 'session_restart_info',
-        timestamp: block.timestamp,
-        ...optional('provider', block.provider),
       };
     case 'account_proxy_switch':
       return {
@@ -816,6 +862,7 @@ function sanitizePairedBlock(
         totalDeletions: block.totalDeletions,
       };
     case 'claude_mods_skipped':
+      // Plugin ids and skip reasons as that computer's own transcript checks them.
       if (!isClaudeModsSkippedBlock(block)) return makeUnsupportedPairedBlock();
       return {
         type: 'claude_mods_skipped',
@@ -827,6 +874,7 @@ function sanitizePairedBlock(
       const parsed = approvalSafetyDeniedInfoSchema.safeParse(block);
       return parsed.success ? parsed.data : makeUnsupportedPairedBlock();
     }
+    // Renders nothing; the activation record stays on that computer.
     case 'mcp_activation':
       return { type: 'mcp_activation', record: null };
     case 'file_references':
@@ -842,6 +890,7 @@ function sanitizePairedBlock(
       return {
         type: 'file_references',
         references: block.references.map((reference) => ({
+          // A path from that computer's disk reads as its last name.
           displayPath: /^([\\/]|[A-Za-z]:)/.test(reference.displayPath)
             ? (reference.displayPath.split(/[\\/]/).pop() ?? '')
             : reference.displayPath,
@@ -887,6 +936,8 @@ function sanitizePairedBlock(
         ...optional('sourceEventId', block.sourceEventId),
       };
     }
+    // Thread ids stay as that computer sent them, as the same chat's
+    // messages carry them (`codexThreadId`), so the two still match.
     case 'codex_agent_call':
       if (
         !Array.isArray(block.receiverThreadIds) ||
@@ -929,6 +980,7 @@ function sanitizePairedBlock(
         prompt: block.prompt,
         ...optional('model', block.model),
         ...optional('reasoningEffort', block.reasoningEffort),
+        // Each thread's record rebuilt from its known fields alone.
         agentsStates: mapValues(block.agentsStates, ({ status, message }) => ({
           status,
           ...optional('message', message),
@@ -960,6 +1012,13 @@ function sanitizePairedBlock(
   }
 }
 
+/**
+ * A delegated card's state from that computer (CAN-9185), which a loaded
+ * stream card overlays, so it shows when the delegation settles: bounded by
+ * its schema, without host output references, and with its delegation ids
+ * scoped to that computer. One that fails is undefined, and its change
+ * doesn't cross, so the card keeps what it showed.
+ */
 function pairedCardState(
   deviceId: string,
   value: unknown,
@@ -1008,10 +1067,19 @@ function pairedCardState(
   };
 }
 
+/**
+ * A delegated agent's card from that computer (CAN-9185), through the bounded
+ * projection web Remote Control's cards use, with its delegation ids scoped to
+ * that computer. Host references (`partialTextRef`, `finalTextRef`) never
+ * cross, and tool and turn ids stay as the chat's own blocks carry them.
+ */
 function sanitizePairedDelegatedAgentBlock(
   deviceId: string,
   block: Extract<PersistedMessageBlock, { type: 'delegated_agent_call' }>,
 ): PersistedMessageBlock {
+  // A stream card settled by its overlay keeps only its selected model; its
+  // route is rebuilt from that so the reopened chat still shows the card
+  // (CAN-9414).
   const routed =
     block.routeSnapshot === undefined &&
     block.requestedModelId === undefined &&
@@ -1043,8 +1111,12 @@ function sanitizePairedDelegatedAgentBlock(
     typeof fields[key] === 'string' ? fields[key] : '';
   const { runGeneration } = card;
   const { sequence, createdAt } = fields;
+  // Ids come from the block itself: the projection shortens strings in a large
+  // card, and the card matches its tool call and delegation by the full id.
   const { parentTurnId, parentToolCallId } = block;
   const children: unknown = block.childDelegationIds;
+  // Every delegation id is scoped to that computer; one that can't be (such
+  // as one already scoped to another authority) never crosses.
   const delegationId = scopedPairedId(deviceId, block.delegationId);
   const parentDelegationId =
     block.parentDelegationId === undefined
@@ -1106,6 +1178,12 @@ const PAIRED_MESSAGE_OPTIONAL_KEYS = [
   'claudeUuid',
 ] as const satisfies readonly (keyof PersistedChatMessage)[];
 
+/**
+ * Rebuilds a peer-supplied chat message from an explicit allowlist.
+ * Drops `attachmentPaths`, `attachmentPromptContexts`, `blocksRef`, and any
+ * unknown peer-supplied fields so local preview handlers never read a path
+ * supplied by another computer.
+ */
 export function sanitizePairedMessage(
   deviceId: string,
   message: PersistedChatMessage,
@@ -1138,7 +1216,6 @@ const PAIRED_QUEUED_MESSAGE_OPTIONAL_KEYS = [
   'waitingReason',
   'heldRemoteSenderLabel',
   'retryBlockedReason',
-  'heldUntilRetry',
   'retryable',
   'blockedByBackgroundWork',
   'restartHeldChanges',
@@ -1158,19 +1235,13 @@ function sanitizePairedQueuedMessage(
   for (const key of PAIRED_QUEUED_MESSAGE_OPTIONAL_KEYS) {
     copyOwnField(entry, sanitized, key);
   }
+  // A paired computer's code joins only from the closed set, beside the
+  // reason it explains (CAN-9857).
   if (
     sanitized.waitingReason === 'steer_unavailable' &&
     isQueuedMessageSteerRefusal(entry.steerRefusal)
   ) {
     sanitized.steerRefusal = entry.steerRefusal;
-  }
-  const stallReason = entry.queueStall?.reason;
-  if (isQueuedMessageStallReason(stallReason)) {
-    sanitized.queueStall =
-      entry.queueStall?.canStartNow === true &&
-      queuedMessageStallAllowsStartNow(stallReason)
-        ? { reason: stallReason, canStartNow: true }
-        : { reason: stallReason };
   }
   return sanitized;
 }
@@ -1348,7 +1419,9 @@ const PAIRED_TRANSCRIPT_DESCRIPTOR_OPTIONAL_KEYS = [
   'lastAssistantPreview',
 ] as const satisfies readonly (keyof TranscriptDescriptor)[];
 
+/** At most this many rows of a todo list cross from another computer. */
 const PAIRED_TODO_LIMIT = 200;
+/** A todo's id and text cross at most this long. */
 const PAIRED_TODO_TEXT_LIMIT = 4_000;
 
 function isTodoStatus(status: unknown): status is TodoItem['status'] {
@@ -1357,6 +1430,11 @@ function isTodoStatus(status: unknown): status is TodoItem['status'] {
   );
 }
 
+/**
+ * A chat's todo list from another computer, which the Activity's Agent tasks
+ * show (CAN-7777): only rows with a string id and text and a known status,
+ * each bounded, and at most {@link PAIRED_TODO_LIMIT} of them.
+ */
 function sanitizePairedTodos(value: unknown): TodoItem[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const todos: TodoItem[] = [];
@@ -1491,6 +1569,7 @@ function sanitizePairedApprovalFileChange(
   };
 }
 
+/** An app-action card's Details rows, kept only in the protocol's shape. */
 function pairedApprovalFacts(facts: unknown): {
   facts?: { label: string; value: string }[];
 } {
@@ -1674,6 +1753,12 @@ function copyOwnPatchField<K extends keyof ChatTabMetadataPatch>(
   }
 }
 
+/**
+ * A paired chat's delivery list (CAN-8532), with only what its rows show and
+ * its actions name. That computer's attachment paths, hidden context, sender
+ * provenance, settings and session targets stay there, and a delegation's
+ * delivery to its parent never crosses.
+ */
 function sanitizePairedInputDelivery(value: unknown): InputLedger | undefined {
   if (!isInputLedger(value)) return undefined;
   const rows = value.rows.filter(
@@ -1709,7 +1794,10 @@ function sanitizePairedInputDelivery(value: unknown): InputLedger | undefined {
       ...(row.notDelivered !== undefined
         ? { notDelivered: { ...row.notDelivered } }
         : {}),
+      // What marks it stays there; only the answer crosses.
       ...(isHostOnlyInputRequest(payload) ? { hostOnly: true as const } : {}),
+      // The open editor's session (CAN-8815), only as that computer's guard
+      // issued it.
       ...(isDeliveryEditToken(row.editToken)
         ? { editToken: row.editToken }
         : {}),
@@ -1731,9 +1819,11 @@ function sanitizePairedInputDelivery(value: unknown): InputLedger | undefined {
         ...(payload.initiationSource !== undefined
           ? { initiationSource: payload.initiationSource }
           : {}),
+        // Read as text where it's classified; anything else stays there.
         ...(typeof payload.automationName === 'string'
           ? { automationName: payload.automationName }
           : {}),
+        // The count shows; the paths are that computer's.
         ...(payload.attachmentPaths?.length
           ? { attachmentPaths: payload.attachmentPaths.map(() => '') }
           : {}),
@@ -1748,6 +1838,13 @@ function sanitizePairedInputDelivery(value: unknown): InputLedger | undefined {
   };
 }
 
+/**
+ * The plan card's fields from another computer (CAN-8569), each parsed: a
+ * waiting plan's text, source and review mode only, its request, the
+ * tracked plan's id, source and review, and whether a proposal is
+ * outstanding. With them the chat's `interfaceMode`, which says whether that
+ * computer runs it in a Claude Code terminal.
+ */
 type PairedPlanFields = Pick<
   PersistedChatTab,
   | 'pendingPlanExit'
@@ -1790,6 +1887,7 @@ const PAIRED_PLAN_REVIEW_STATUSES = [
   'dismissed',
 ] as const;
 const PAIRED_INTERFACE_MODES = ['canopy', 'claude-code', 'auto'] as const;
+/** The longest waiting plan text this window keeps from another computer. */
 const PAIRED_PLAN_TEXT_LIMIT = 1_000_000;
 
 function oneOf<T>(values: readonly T[], value: unknown): T | undefined {
@@ -1800,6 +1898,10 @@ function isPairedIdText(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 256;
 }
 
+/**
+ * An id from that computer (a plan's or a session's), scoped to it. One that can't carry a scope (with `:` or `/`, such as an imported
+ * plan's) is left out, never kept unscoped (CAN-8739).
+ */
 function scopedPairedId(deviceId: string, value: unknown): string | undefined {
   return isPairedIdText(value) && !/[:/]/.test(value)
     ? qualifyPairedId(deviceId, value)
@@ -1825,6 +1927,8 @@ function pairedPlanFields(
       plan.reviewMode = exit.reviewMode;
     fields.pendingPlanExit = plan;
   }
+  // Scoped to that computer, like its other ids, so its plan never answers
+  // to a local plan's request or tracked plan (CAN-8739).
   const requestId = scopedPairedId(deviceId, value.pendingPlanExitRequestId);
   if (requestId !== undefined) fields.pendingPlanExitRequestId = requestId;
   const trackedPlanId = scopedPairedId(deviceId, value.trackedPlanId);
@@ -1843,6 +1947,11 @@ function pairedPlanFields(
   return fields;
 }
 
+/**
+ * Rebuilds a peer-supplied tab.metadata_patched payload from an explicit
+ * allowlist of mutable tab fields so identity keys like `id` and host-only
+ * fields can never overwrite local tab state.
+ */
 function sanitizePairedTabMetadataPatch(
   deviceId: string,
   patch: ChatTabMetadataPatch,
@@ -1855,6 +1964,7 @@ function sanitizePairedTabMetadataPatch(
   copyOwnPatchField(patch, sanitized, 'pinned');
   copyOwnPatchField(patch, sanitized, 'unread');
   copyOwnPatchField(patch, sanitized, 'unreadMarkedManually');
+  // The marker this window's acknowledgement names (CAN-7866).
   if (isPairedRevision(patch.markerRevision))
     sanitized.markerRevision = patch.markerRevision;
   copyOwnPatchField(patch, sanitized, 'planMode');
@@ -1866,7 +1976,6 @@ function sanitizePairedTabMetadataPatch(
   copyOwnPatchField(patch, sanitized, 'modelSelectionMode');
   copyOwnPatchField(patch, sanitized, 'providerType');
   copyOwnPatchField(patch, sanitized, 'executionHarness');
-  copyOwnPatchField(patch, sanitized, 'executionHarnessExplicitlyChosen');
   copyOwnPatchField(patch, sanitized, 'capturedHarness');
   copyOwnPatchField(patch, sanitized, 'autoRoutedModels');
   copyOwnPatchField(patch, sanitized, 'usage');
@@ -1898,8 +2007,10 @@ function sanitizePairedTabMetadataPatch(
   }
   if (isPlainRecord(patch)) {
     Object.assign(sanitized, pairedPlanFields(deviceId, patch));
+    // A cleared field stays cleared, so a resolved plan's card goes away.
     for (const key of PAIRED_PLAN_KEYS)
       if (patch[key] === null) sanitized[key] = null;
+    // A plan id left out clears the one this window holds (CAN-8739).
     for (const key of ['pendingPlanExitRequestId', 'trackedPlanId'] as const)
       if (typeof patch[key] === 'string' && sanitized[key] === undefined)
         sanitized[key] = null;
@@ -1907,6 +2018,11 @@ function sanitizePairedTabMetadataPatch(
   return sanitized;
 }
 
+/**
+ * Rebuilds a peer-supplied tab from an explicit allowlist of keys rendered by
+ * the paired view. Host-only metadata (turnDiffs, filePath, plan recovery,
+ * workflow carry, drafts) and any unknown peer fields are dropped by default.
+ */
 const PAIRED_TAB_PASSTHROUGH_KEYS = [
   'customTitle',
   'automaticTitleState',
@@ -1924,7 +2040,6 @@ const PAIRED_TAB_PASSTHROUGH_KEYS = [
   'modelSelectionMode',
   'providerType',
   'executionHarness',
-  'executionHarnessExplicitlyChosen',
   'capturedHarness',
   'autoRoutedModels',
   'usage',
@@ -1936,36 +2051,6 @@ const PAIRED_TAB_PASSTHROUGH_KEYS = [
   'lastAcceptedUserMessageId',
   'latestRevisionNumber',
 ] as const satisfies readonly (keyof PersistedChatTab)[];
-
-const PAIRED_NEVER_KEPT_TAB_FIELDS: ReadonlySet<string> = new Set([
-  'pendingPlanExit',
-  'pendingPlanExitRequestId',
-  'trackedPlanSource',
-] satisfies readonly (keyof PersistedChatTab)[]);
-
-const PAIRED_UNREAD_TAB_FIELDS: ReadonlySet<string> = new Set(
-  [...PAIRED_TAB_PASSTHROUGH_KEYS, ...PAIRED_PLAN_KEYS].filter(
-    (key) =>
-      !(CORE_CHAT_EVENT_TAB_IDENTITY_FIELDS as readonly string[]).includes(
-        key,
-      ) &&
-      !CORE_CHAT_HOST_ONLY_TAB_FIELDS.has(key) &&
-      !PAIRED_NEVER_KEPT_TAB_FIELDS.has(key),
-  ),
-);
-
-const PAIRED_UNREAD_TAB_FIELDS_LIMIT = 1_024;
-
-function pairedUnreadTabFields(marker: unknown): string[] | undefined {
-  if (!Array.isArray(marker) || marker.length > PAIRED_UNREAD_TAB_FIELDS_LIMIT)
-    return undefined;
-  const names = new Set<string>();
-  for (const name of marker as unknown[]) {
-    if (typeof name === 'string' && PAIRED_UNREAD_TAB_FIELDS.has(name))
-      names.add(name);
-  }
-  return [...names].sort();
-}
 
 export function qualifyPersistedTab(
   deviceId: string,
@@ -2002,11 +2087,6 @@ export function qualifyPersistedTab(
   if (inputDelivery !== undefined) qualified.inputDelivery = inputDelivery;
   if (isPlainRecord(tab))
     Object.assign(qualified, pairedPlanFields(deviceId, tab));
-  const unread = pairedUnreadTabFields(
-    Reflect.get(tab, CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY),
-  );
-  if (unread !== undefined)
-    Reflect.set(qualified, CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY, unread);
   return qualified;
 }
 
@@ -2172,6 +2252,8 @@ export function qualifyChatStateChange(
         runtime: sanitizePairedRuntimeState(change.runtime, deviceId),
       };
     case 'delegation.card_state_updated': {
+      // One that can't cross whole is left out, never thrown on, so the rest
+      // of the commit still arrives and the card keeps what it showed.
       const chatId = scopedPairedId(deviceId, change.chatId);
       const delegationId = scopedPairedId(deviceId, change.delegationId);
       const cardState = pairedCardState(deviceId, change.cardState);
@@ -2221,18 +2303,11 @@ export function qualifyChatStateChange(
         presentation: change.presentation,
         acceptedAt: change.acceptedAt,
       };
-    case 'tab.upserted': {
-      const upserted: ChatStateChange = {
+    case 'tab.upserted':
+      return {
         type: 'tab.upserted',
         tab: qualifyPersistedTab(deviceId, change.tab),
       };
-      const unread = pairedUnreadTabFields(
-        Reflect.get(change, CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY),
-      );
-      if (unread !== undefined)
-        Reflect.set(upserted, CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY, unread);
-      return upserted;
-    }
     case 'tab.removed':
       return {
         type: 'tab.removed',
@@ -2421,12 +2496,13 @@ function sanitizePairedRecordBlock(deviceId: string, value: unknown): unknown {
           : [],
       };
     }
+    // A live terminal sync's display-only markers, as a transcript's are
+    // (CAN-8572): each from its typed fields, a compaction's session scoped.
     case 'compaction_info':
     case 'hook_info':
     case 'automation_info':
     case 'pending_setup_info':
     case 'claude_terminal_sync_warning':
-    case 'session_restart_info':
     case 'account_proxy_switch':
     case 'rebase_resolution_info':
     case 'builtin_gh_chat_info': {
@@ -2570,6 +2646,11 @@ const PAIRED_CODEX_EVENT_FIELDS = [
 
 const PAIRED_STREAM_EVENT_FIELDS = ['type', 'index', 'delta', 'usage'] as const;
 
+/**
+ * Rebuilds live paired ChatEvent payloads from a per-event-type allowlist.
+ * Drops turn_diff, claude_terminal_transcript_sync turnDiffs/transcriptPath,
+ * peer filesystem paths, and any unknown event types or extra fields.
+ */
 function sanitizePairedEventData(deviceId: string, data: unknown): unknown {
   if (!isPlainRecord(data)) {
     return {};
@@ -2661,6 +2742,8 @@ function sanitizePairedEventData(deviceId: string, data: unknown): unknown {
         'task_type',
         'last_tool_name',
         'usage',
+        // The stop the host writes at session end, which backs no row
+        // (CAN-9401).
         'canopy_synthetic',
       ]);
     case 'claude_terminal_transcript_sync': {
@@ -2705,8 +2788,6 @@ function sanitizePairedEventData(deviceId: string, data: unknown): unknown {
       }
       return out;
     }
-    case 'canopy_chat_notice':
-      return pickRecordFields(data, ['type', 'text']);
     case 'text_delta':
     case 'thinking_delta':
       return pickRecordFields(data, ['type', 'text', 'delta', 'index']);
@@ -2727,6 +2808,9 @@ export function qualifyChatStateChangedEvent(
       continue;
     }
     const qualified = qualifyChatStateChange(deviceId, change);
+    // Active tab selection on paired computers is window-local; keep the
+    // commit revision continuous without letting the paired host steal this
+    // controller window's selected chat or panel focus.
     if (qualified === null || qualified.type === 'tab.active_changed') continue;
     changes.push(qualified);
   }
@@ -2917,6 +3001,13 @@ export function generateOneWindowId(): string {
   return `ow-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/**
+ * Builds the exact `chat:command` envelope allowed by `ONE_WINDOW_CHAT_COMMAND_FIELDS`
+ * (`chat.send_message` with text only; no origin, no revision guards, no settings),
+ * plus a request to steer the running turn when the send asked for one
+ * (CAN-10289). Main leaves that out toward a computer that did not announce
+ * `steerIntent`.
+ */
 export function buildOneWindowSendCommandEnvelope(input: {
   readonly target: PairedDeviceTarget;
   readonly text: string;
@@ -2947,6 +3038,7 @@ export function buildOneWindowSendCommandEnvelope(input: {
       chatId: target.chatId,
       userMessageId,
       text,
+      // The one-window shape: an ID-sized turn id, or no request at all.
       ...(input.sendWhileRunning === 'steer' &&
       typeof input.steerTurnId === 'string' &&
       isHostedId(input.steerTurnId)
@@ -2956,6 +3048,7 @@ export function buildOneWindowSendCommandEnvelope(input: {
   };
 }
 
+/** The exact `chat.create_tab` the one-window allowlist takes (CAN-8567). */
 export function buildOneWindowCreateChatEnvelope(
   target: PairedDeviceTarget,
 ): PairedCreateChatCommandEnvelope {
@@ -2968,6 +3061,11 @@ export function buildOneWindowCreateChatEnvelope(
   };
 }
 
+/**
+ * Builds the exact read or attention acknowledgement allowed by
+ * `ONE_WINDOW_CHAT_COMMAND_FIELDS` (CAN-7866): the chat, and the marker and
+ * committed transcript revisions this window saw of it, both required.
+ */
 export function buildOneWindowReadStateCommandEnvelope(input: {
   readonly target: PairedDeviceTarget;
   readonly type: PairedReadStateCommandType;
@@ -2994,6 +3092,10 @@ export function buildOneWindowReadStateCommandEnvelope(input: {
   };
 }
 
+/**
+ * Builds the exact Mark as unread allowed by `ONE_WINDOW_CHAT_COMMAND_FIELDS`
+ * (CAN-8515): the chat, as the person's own mark.
+ */
 export function buildOneWindowMarkUnreadCommandEnvelope(
   target: PairedDeviceTarget,
 ): PairedMarkUnreadCommandEnvelope {
@@ -3006,6 +3108,10 @@ export function buildOneWindowMarkUnreadCommandEnvelope(
   };
 }
 
+/**
+ * Builds the exact `chat:cancel` request allowed by `ONE_WINDOW_REQUEST_FIELDS`
+ * (every field required, naming the running turn by `expectedUserMessageId`).
+ */
 export function buildOneWindowCancelRequest(input: {
   readonly target: PairedDeviceTarget;
   readonly expectedUserMessageId: string;
@@ -3021,6 +3127,13 @@ export function buildOneWindowCancelRequest(input: {
   };
 }
 
+/**
+ * The exact `chat:model-change` request `ONE_WINDOW_REQUEST_FIELDS` allows
+ * (CAN-8345): the chat, the model and its harness. It never names the
+ * harness lock, which the paired computer takes from its saved chat, or a
+ * transcript notice; a move to another provider carries
+ * `providerSwitchConfirmed` only when the person confirmed it here.
+ */
 export interface PairedModelChangeRequest {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -3057,6 +3170,10 @@ export function buildOneWindowModelChangeRequest(input: {
   };
 }
 
+/**
+ * A paired plan approval in that computer's own ids (CAN-8739): the card's
+ * request and tracked plan are scoped to the device that sent them.
+ */
 export function pairedPlanApprovalIds(
   deviceId: string,
   approval: ChatPlanReviewApproval,
@@ -3068,6 +3185,7 @@ export function pairedPlanApprovalIds(
   return { ...approval, requestId: request.localId, planId: plan.localId };
 }
 
+/** A paired tool approval's answer (CAN-8566), in that computer's ids. */
 export interface PairedApprovalResponseRequest {
   readonly requestId: string;
   readonly projectId: string;
@@ -3082,6 +3200,11 @@ export interface PairedApprovalResponseRequest {
   readonly policyRevision?: number;
 }
 
+/**
+ * Allow once or Deny (with its reason and stop) for one paired request.
+ * Never a rule: its scope and target stay on that computer (CAN-8629). An
+ * Allow names the revision of the card it answers.
+ */
 export function buildOneWindowApprovalResponse(input: {
   readonly target: PairedDeviceTarget;
   readonly requestId: string;
@@ -3118,6 +3241,11 @@ export function buildOneWindowApprovalResponse(input: {
   };
 }
 
+/**
+ * A paired question's answer (CAN-8566) in that computer's ids, with only the
+ * fields a hosted answer allows: never who answered, which that computer
+ * stamps itself.
+ */
 export function buildOneWindowAnswerQuestionEnvelope(input: {
   readonly target: PairedDeviceTarget;
   readonly questionId: string;
@@ -3158,6 +3286,10 @@ export type PairedModelSelectionPatchEnvelope = ChatCommandEnvelope<{
   patch: { modelSelectionMode: 'auto' | null };
 }>;
 
+/**
+ * The `chat:command` settings patch `ONE_WINDOW_CHAT_COMMAND_FIELDS` allows
+ * for Auto (CAN-8345): `modelSelectionMode` alone, 'auto' or null.
+ */
 export function buildOneWindowModelSelectionPatchEnvelope(input: {
   readonly target: PairedDeviceTarget;
   readonly mode: 'auto' | 'manual';
@@ -3175,6 +3307,10 @@ export function buildOneWindowModelSelectionPatchEnvelope(input: {
   };
 }
 
+/**
+ * A paired chat's plugin choice in the hosted shape (CAN-8379): references
+ * into that computer's own catalog, each with only its two ids.
+ */
 export interface PairedPluginSelections {
   collectionIds: string[];
   skillRefs: { sourceId: string; skillName: string }[];
@@ -3186,9 +3322,9 @@ export type PairedPluginSelectionsPatchEnvelope = ChatCommandEnvelope<{
   type: 'chat.patch_tab_settings';
   tabId: string;
   patch: { pluginSelections: PairedPluginSelections };
-  basedOnChatPlugins: { pluginSelections: PairedPluginSelections };
 }>;
 
+/** Each distinct `first` and `second` id pair, or null if one isn't a string. */
 function idPairs(
   list: unknown,
   first: string,
@@ -3201,11 +3337,20 @@ function idPairs(
     const a: unknown = Reflect.get(entry, first);
     const b: unknown = Reflect.get(entry, second);
     if (typeof a !== 'string' || typeof b !== 'string') return null;
+    // Owner variants share their ids; the host restores each of them.
     pairs.set(`${a}\u0000${b}`, [a, b]);
   }
   return [...pairs.values()];
 }
 
+/**
+ * A chat's plugin selections, from this window's picker or from that
+ * computer's own chat, in the hosted shape (CAN-8379): each ref with only its
+ * two ids, and legacy `bundleIds` folded into `collectionIds`. No owner,
+ * try-it or MCP auth field is kept. Null when what is left isn't a hosted
+ * selection, such as an id longer than a command may carry. No selection is
+ * an empty one.
+ */
 export function pairedPluginSelections(
   value: unknown,
 ): PairedPluginSelections | null {
@@ -3254,14 +3399,18 @@ export function pairedPluginSelections(
   return isHostedPluginSelections(selections) ? selections : null;
 }
 
+/**
+ * The `chat:command` settings patch `ONE_WINDOW_CHAT_COMMAND_FIELDS` allows
+ * for plugins (CAN-8379): the picker's choice in the hosted shape, so no
+ * owner, try-it or legacy field reaches that computer. Null when it isn't a
+ * hosted selection. That computer keeps its saved MCP auth routes.
+ */
 export function buildOneWindowPluginSelectionsPatchEnvelope(input: {
   readonly target: PairedDeviceTarget;
   readonly selections: RemoteControlChatTabPluginSelections;
-  readonly shown: RemoteControlChatTabPluginSelections;
 }): PairedPluginSelectionsPatchEnvelope | null {
   const pluginSelections = pairedPluginSelections(input.selections);
-  const shown = pairedPluginSelections(input.shown);
-  if (pluginSelections === null || shown === null) return null;
+  if (pluginSelections === null) return null;
   return {
     schemaVersion: 1,
     commandId: generateOneWindowId(),
@@ -3271,11 +3420,14 @@ export function buildOneWindowPluginSelectionsPatchEnvelope(input: {
       type: 'chat.patch_tab_settings',
       tabId: input.target.chatId,
       patch: { pluginSelections },
-      basedOnChatPlugins: { pluginSelections: shown },
     },
   };
 }
 
+/**
+ * One thinking or speed setting from another computer's window (CAN-8142):
+ * exactly one per patch, as the one-window allowlist requires.
+ */
 export type PairedChatModeSetting =
   | { readonly thinkingLevel: ThinkingLevel }
   | { readonly speed: CodexSpeed };
@@ -3288,6 +3440,10 @@ export type PairedModesPatchEnvelope = ChatCommandEnvelope<{
   };
 }>;
 
+/**
+ * The `chat:command` settings patch the one-window `modes` capability allows
+ * (CAN-8142): a `modelConfig` of exactly one of thinking level or speed.
+ */
 export function buildOneWindowModesPatchEnvelope(input: {
   readonly target: PairedDeviceTarget;
   readonly setting: PairedChatModeSetting;

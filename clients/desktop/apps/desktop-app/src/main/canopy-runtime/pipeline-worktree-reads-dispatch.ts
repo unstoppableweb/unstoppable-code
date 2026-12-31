@@ -13,6 +13,11 @@ import { isPipelineExecutionNotFound } from '../lib/daemon-pipeline-execution-se
 import { getDesktopCanopyRuntime } from './desktop-runtime-access';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
+/**
+ * Trusted Electron main caller for worktree-scoped pipeline and execution read
+ * IPC handlers, admitted by the desktop Canopy dispatcher under
+ * `core.pipeline.execution.read` before forwarding to `core-daemon`.
+ */
 export const PIPELINE_WORKTREE_READ_DESKTOP_CALLER: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
   clientInstanceId: 'electron-main-pipeline-worktree-reads',

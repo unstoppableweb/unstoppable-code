@@ -41,7 +41,6 @@ import {
   priorClaudeInstallationOwners,
   readClaudePluginFacet,
   mergeProviderPluginFacets,
-  nextPluginScanTurn,
   nowIso,
   isRecord,
 } from './marketplace-facets';
@@ -101,6 +100,9 @@ function mergeMarketplaceScanSource(
       incoming.codexMarketplaceName ?? existing.codexMarketplaceName,
     codexInstalledRoot:
       incoming.codexInstalledRoot ?? existing.codexInstalledRoot,
+    // Later Codex discovery is authoritative over a persisted cache row. This
+    // keeps a freshly detected scan-only source sticky without preventing a
+    // future manifest from advertising newly added Claude compatibility.
     codexScanOnly: incoming.codexScanOnly ?? existing.codexScanOnly,
     listingIndex: incoming.listingIndex ?? existing.listingIndex,
     sourceType,
@@ -435,17 +437,15 @@ async function scanClaudeMarketplace(input: {
   };
 }
 
-async function codexFacets(
+function codexFacets(
   input: MarketplaceScanRow['codex'],
-): Promise<PluginProviderFacet[]> {
+): PluginProviderFacet[] {
   if (!input.accepted) return [];
-  const facets: PluginProviderFacet[] = [];
-  for (const location of input.locations) {
-    await nextPluginScanTurn();
+  return input.locations.map((location) => {
     const manifest = readPluginJson(
       path.join(location.installRoot, '.codex-plugin', 'plugin.json'),
     );
-    facets.push({
+    return {
       provider: 'codex',
       mode: 'native',
       name: manifestText(manifest?.name) ?? location.pluginName,
@@ -463,9 +463,8 @@ async function codexFacets(
       details: scanPluginDetails(location.installRoot, manifest, {
         manifestKind: 'codex',
       }),
-    });
-  }
-  return facets;
+    };
+  });
 }
 
 async function assembleMarketplace(
@@ -480,7 +479,7 @@ async function assembleMarketplace(
   const { locations, ...facts } = input.codex;
   const codex = {
     ...facts,
-    facets: await codexFacets(input.codex),
+    facets: codexFacets(input.codex),
     status: providerStatus('codex', {
       ...facts,
       pluginCount: facts.accepted ? locations.length : 0,

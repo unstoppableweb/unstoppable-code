@@ -41,6 +41,23 @@ import {
   queryOllamaOnDaemon,
 } from './daemon-ollama-route';
 
+// ---------------------------------------------------------------------------
+// Electron main's view of the local Ollama server (CAN-9909 P1).
+//
+// core-daemon is the one writer of the managed `ollama serve` process, its
+// port and the model cache (`core.ollama.*`). This module keeps the service
+// API main's callers already use, and holds only a read mirror: the last
+// state the daemon reported, which feeds the synchronous readers (the model
+// registry, the Ollama-only default, billing readiness) and main's model
+// list. It also keeps what only main can do: the build's Ollama gate, the
+// window broadcasts, provider-connection analytics and Remote Control's deny
+// registry for the managed server's port and process (CAN-7679).
+// ---------------------------------------------------------------------------
+
+/**
+ * Where the daemon's installer downloads Ollama from, for the local-only
+ * egress check main makes before it asks for an install.
+ */
 const OLLAMA_INSTALLER_URLS: Partial<Record<PlatformOperatingSystem, string>> =
   {
     darwin: 'https://ollama.com/download/Ollama-darwin.zip',
@@ -72,9 +89,11 @@ interface OllamaBroadcastHandlers {
   pullProgress?: (progress: OllamaPullProgress) => void;
   installProgress?: (progress: OllamaInstallProgress) => void;
   modelRegistryUpdated?: () => void;
+  /** The daemon's `providerModelsChanged` (CAN-9905): main ends sessions. */
   providerModelsChanged?: (removedModel: string | undefined) => void;
 }
 
+/** The daemon refused a delete: saved settings still use the model. */
 export class OllamaModelInUseError extends Error {
   constructor(
     message: string,
@@ -99,15 +118,18 @@ export interface OllamaService {
   initialize(): Promise<void>;
   getState(): Promise<OllamaState>;
   getCachedModels(): OllamaModelEntry[];
+  /**
+   * Cache-only read of the installed models for billing readiness and the
+   * Ollama-only default. `undefined` until the daemon's first answer; `[]`
+   * when Ollama is unsupported, or in managed mode without a validated
+   * executable. Never probes the server.
+   */
   peekInstalledModels(): OllamaModelEntry[] | undefined;
   broadcastModelRegistryUpdated(): void;
   setBroadcastHandlers(handlers: OllamaBroadcastHandlers): void;
   refreshModels(opts?: { allowStart?: boolean }): Promise<OllamaState>;
   pullModel(rawModelId: unknown): Promise<OllamaState>;
-  deleteModel(
-    rawModelId: unknown,
-    assertCanRemove?: () => void,
-  ): Promise<OllamaState>;
+  deleteModel(rawModelId: unknown): Promise<OllamaState>;
   setConfiguration(update: OllamaConfigurationUpdate): Promise<OllamaState>;
   redetectInstallation(options?: { force?: boolean }): Promise<OllamaState>;
   setExecutablePath(path: string): Promise<OllamaState>;
@@ -120,7 +142,7 @@ export interface OllamaService {
   ): Promise<OllamaConnectionTestResult>;
   handleUserEnvironmentChanged(): Promise<void>;
   ensureServerRunning(reason: EnsureReason): Promise<void>;
-  shutdown(reason: 'app-quit'): Promise<void>;
+  shutdown(reason: 'port-changed' | 'app-quit'): Promise<void>;
   assertInstalled(rawModelId: unknown): Promise<void>;
   assertAnthropicCompatibleApi(): Promise<void>;
   assertResponsesCompatibleApi(): Promise<void>;
@@ -153,6 +175,7 @@ function normalizeModelName(rawModelId: unknown): string {
   return model;
 }
 
+/** The daemon's refusal as main's callers have always seen it. */
 function rethrow(error: unknown): never {
   if (error instanceof OllamaDaemonRefusal) {
     if (
@@ -195,6 +218,7 @@ function cloneModels(models: readonly OllamaModelEntry[]): OllamaModelEntry[] {
   return structuredClone([...models]);
 }
 
+/** The daemon's state in main's types; the wire schema mirrors them. */
 function fromWire(state: CoreOllamaSnapshot['state']): OllamaState {
   return state as OllamaState;
 }
@@ -208,14 +232,23 @@ class DaemonOllamaService implements OllamaService {
   private readonly installListeners = new Set<
     (progress: OllamaInstallProgress) => void
   >();
-  private readonly pullListeners = new Set<
-    (progress: OllamaPullProgress) => void
-  >();
   private stopEvents: (() => void) | null = null;
   private initialization: Promise<void> | null = null;
+  /** Remote Control's deny registry for the configured managed port. */
   private reservedPort: { port: number; release: () => void } | null = null;
+  /**
+   * Each managed server the daemon reported running, by process id: its
+   * process and its port stay in the deny registry until the daemon reports
+   * its exit, whatever the configured port is by then (CAN-7679).
+   */
   private readonly managedProcesses = new Map<number, () => void>();
+  /**
+   * One set per state read in flight: the process ids a `managedProcess`
+   * fact touched meanwhile, whose newer fact the read's snapshot must not
+   * override.
+   */
   private readonly processReads = new Set<Set<number>>();
+  /** Whether `core.ollama.events` is attached, so the mirror is live. */
   private eventsAttached = false;
 
   initialize(): Promise<void> {
@@ -238,6 +271,9 @@ class DaemonOllamaService implements OllamaService {
     try {
       await this.readSnapshot();
     } catch (error) {
+      // Startup waits here: a daemon that is not up yet leaves the mirror
+      // empty (`peekInstalledModels()` stays undefined) until the events
+      // stream attaches and reads the state.
       logMainProcessWarn('Ollama state is not available yet', {
         error: error instanceof Error ? error.message : String(error),
       });
@@ -248,6 +284,8 @@ class DaemonOllamaService implements OllamaService {
     if (this.stopEvents) return;
     this.stopEvents = followOllamaEventsOnDaemon({
       onItem: (item) => this.onEvent(item),
+      // A (re)attached stream starts live: read the state it may have missed,
+      // and tell the model registry when the model list changed meanwhile.
       onAttached: () => {
         this.eventsAttached = true;
         const before = JSON.stringify(this.snapshot?.state.models ?? null);
@@ -290,6 +328,12 @@ class DaemonOllamaService implements OllamaService {
     }
   }
 
+  /**
+   * Brings the deny registry in line with the managed servers the daemon
+   * reports live (CAN-7679), for start and exit facts missed while the
+   * events stream was detached or the daemon restarted. A process a fact
+   * touched during the read keeps what that newer fact said.
+   */
   private reconcileManagedProcesses(
     live: readonly { pid: number; port: number }[],
     touched: ReadonlySet<number>,
@@ -301,6 +345,7 @@ class DaemonOllamaService implements OllamaService {
       if (!touched.has(pid) && !ports.has(pid)) this.releaseManagedProcess(pid);
   }
 
+  /** Remote Control denies this managed server's process and port. */
   private holdManagedProcess(pid: number, port: number): void {
     if (this.managedProcesses.has(pid)) return;
     const forgetProcess = registerCanopyProcess(pid);
@@ -316,6 +361,7 @@ class DaemonOllamaService implements OllamaService {
     this.managedProcesses.delete(pid);
   }
 
+  /** Records a state the daemon reported; the stream's status also broadcasts. */
   private apply(
     snapshot: {
       state: OllamaState;
@@ -345,6 +391,11 @@ class DaemonOllamaService implements OllamaService {
     );
   }
 
+  /**
+   * Remote Control never tunnels to the managed server (CAN-7679): main
+   * holds the configured managed port from every state it reads, and the
+   * daemon's process facts add the process.
+   */
   private holdManagedPort(state: OllamaState): void {
     const port = state.mode === 'managed' ? state.port : null;
     if (this.reservedPort?.port === port) return;
@@ -365,15 +416,15 @@ class DaemonOllamaService implements OllamaService {
         );
         return;
       case 'pullProgress':
-        for (const listener of Array.from(this.pullListeners))
-          listener(item.progress);
         this.broadcasts.pullProgress?.(item.progress);
         return;
       case 'installProgress':
         for (const listener of Array.from(this.installListeners)) {
           try {
             listener(item.progress);
-          } catch {}
+          } catch {
+            // A failing progress listener never stops the others.
+          }
         }
         return;
       case 'modelRegistryUpdated':
@@ -421,6 +472,8 @@ class DaemonOllamaService implements OllamaService {
     try {
       return await this.readSnapshot();
     } catch (error) {
+      // A read only: while the daemon can't answer, readiness checks see the
+      // last state it reported. Nothing runs or is written in process.
       if (
         this.snapshot &&
         (error instanceof OllamaDaemonUnavailableError ||
@@ -457,6 +510,8 @@ class DaemonOllamaService implements OllamaService {
       rethrow(error);
     }
     if (this.eventsAttached) return state;
+    // Without the stream, this write's status and model-list events are
+    // missed: read the whole state (installed models included) now.
     try {
       state = await this.readSnapshot(true);
       if (JSON.stringify(state.models) !== before)
@@ -469,12 +524,23 @@ class DaemonOllamaService implements OllamaService {
     return state;
   }
 
+  /**
+   * Runs a call that may start the managed server (CAN-7679). Before it is
+   * sent, main reserves the exact managed port it read from the daemon, for
+   * the call's whole run, and sends that port; the daemon starts a server
+   * only on it, so Remote Control denies the listener from before it binds.
+   * Without a state read yet, main reads one first and sends nothing when it
+   * can't. A daemon whose port moved refuses with nothing started; main then
+   * reads the state, reserves the port it names and sends once more.
+   */
   private async withReservedPort(
     operation: string,
     send: (reservedPort: number | null) => Promise<CoreOllamaSnapshot['state']>,
   ): Promise<CoreOllamaSnapshot['state']> {
     if (!this.snapshot) await this.readSnapshot();
     for (let attempt = 0; ; attempt += 1) {
+      // After app quit began, neither the first send nor the retry after the
+      // state re-read reserves a port or sends (Run 6 R6-E).
       assertOllamaStartAllowed(operation);
       const port = this.reservedPort?.port ?? null;
       const release = port === null ? undefined : reserveLoopbackPort(port);
@@ -505,53 +571,26 @@ class DaemonOllamaService implements OllamaService {
     );
   }
 
-  async pullModel(rawModelId: unknown): Promise<OllamaState> {
+  pullModel(rawModelId: unknown): Promise<OllamaState> {
     const model = normalizeModelName(rawModelId);
-    let last: OllamaPullProgress | null = null;
-    const watch = (progress: OllamaPullProgress): void => {
-      if (progress.model === model) last = progress;
-    };
-    const end = (error?: string): void => {
-      const shown = ((): OllamaPullProgress | null => last)();
-      if (shown && !shown.done)
-        this.broadcasts.pullProgress?.({
-          ...shown,
-          done: true,
-          ...(error !== undefined ? { error } : {}),
-        });
-    };
-    this.pullListeners.add(watch);
-    try {
-      const state = await this.write(() =>
-        this.withReservedPort('core.ollama.model.install', (reservedPort) =>
-          instructOllamaOnDaemon('core.ollama.model.install', {
-            model,
-            reservedPort,
-          }),
-        ),
-      );
-      end();
-      return state;
-    } catch (error) {
-      end(error instanceof Error ? error.message : String(error));
-      throw error;
-    } finally {
-      this.pullListeners.delete(watch);
-    }
+    return this.write(() =>
+      this.withReservedPort('core.ollama.model.install', (reservedPort) =>
+        instructOllamaOnDaemon('core.ollama.model.install', {
+          model,
+          reservedPort,
+        }),
+      ),
+    );
   }
 
-  deleteModel(
-    rawModelId: unknown,
-    assertCanRemove?: () => void,
-  ): Promise<OllamaState> {
+  deleteModel(rawModelId: unknown): Promise<OllamaState> {
     const model = normalizeModelName(rawModelId);
     return this.write(() =>
       this.withReservedPort('core.ollama.model.remove', (reservedPort) =>
-        instructOllamaOnDaemon(
-          'core.ollama.model.remove',
-          { model, reservedPort },
-          assertCanRemove,
-        ),
+        instructOllamaOnDaemon('core.ollama.model.remove', {
+          model,
+          reservedPort,
+        }),
       ),
     );
   }
@@ -582,6 +621,9 @@ class DaemonOllamaService implements OllamaService {
   async install(
     onProgress?: (progress: OllamaInstallProgress) => void,
   ): Promise<OllamaState> {
+    // The daemon does not run main's socket egress guard, so a local-only or
+    // self-host build that doesn't allow the download host refuses here,
+    // before anything is sent.
     const installerUrl = OLLAMA_INSTALLER_URLS[hostPlatformOperatingSystem()];
     const blocked = installerUrl
       ? await localOnlyBlockedHost(installerUrl)
@@ -590,39 +632,13 @@ class DaemonOllamaService implements OllamaService {
       throw new Error(
         `This local-only build blocks ${blocked}. Add it to allowedHosts in local-only.json, then try again.`,
       );
-    let running = false;
-    const watch = (progress: OllamaInstallProgress): void => {
-      running = progress.phase !== 'success' && progress.phase !== 'failure';
-      onProgress?.(progress);
-    };
-    const end = (error: string | undefined): void => {
-      if (!running) return;
-      watch(
-        error === undefined
-          ? { phase: 'success', message: 'Ollama was installed successfully.' }
-          : {
-              phase: 'failure',
-              message: 'Ollama installation could not be completed.',
-              error,
-            },
-      );
-    };
-    this.installListeners.add(watch);
+    if (onProgress) this.installListeners.add(onProgress);
     try {
-      const state = await this.write(() =>
+      return await this.write(() =>
         instructOllamaOnDaemon('core.ollama.install', {}),
       );
-      end(
-        state.installation.ready
-          ? undefined
-          : (state.installation.error ?? 'Ollama is not installed.'),
-      );
-      return state;
-    } catch (error) {
-      end(error instanceof Error ? error.message : String(error));
-      throw error;
     } finally {
-      this.installListeners.delete(watch);
+      if (onProgress) this.installListeners.delete(onProgress);
     }
   }
 
@@ -696,15 +712,24 @@ class DaemonOllamaService implements OllamaService {
     });
   }
 
-  async shutdown(reason: 'app-quit'): Promise<void> {
+  /**
+   * App quit stops the managed server, as before (Ruling 19:45 R6). A daemon
+   * that can't take it has nothing main could stop in process.
+   */
+  async shutdown(reason: 'port-changed' | 'app-quit'): Promise<void> {
+    if (reason !== 'app-quit') return;
+    // Synchronous, before any await: a start-capable call in flight (a
+    // port-not-reserved retry waiting on its state re-read) sends nothing
+    // once quit began (Run 6 R6-E).
     markOllamaQuitting();
     if (!isOllamaSupportedOnPlatform()) return;
     this.stopEvents?.();
     this.stopEvents = null;
     this.eventsAttached = false;
-    if (this.snapshot === null) return;
     try {
-      await instructOllamaOnDaemon('core.ollama.shutdown', { reason });
+      await instructOllamaOnDaemon('core.ollama.shutdown', {
+        reason: 'app-quit',
+      });
     } catch (error) {
       logMainProcessWarn('Ollama shutdown was not confirmed', {
         error: error instanceof Error ? error.message : String(error),

@@ -34,6 +34,7 @@ import { DEFAULT_USAGE_RANGE_MS } from './UsageRangeSelect';
 
 const noop = (): void => undefined;
 
+/** A plain sample member: a name, an email and a join date. */
 const SAMPLE_MEMBER: MemberProfileHeader = {
   id: 'sample-member',
   name: 'Sample member',
@@ -43,8 +44,15 @@ const SAMPLE_MEMBER: MemberProfileHeader = {
   memberSinceIso: '2026-01-01T12:00:00.000Z',
 };
 
+/** The organization's usage-stats threshold when it was never changed. */
 const DEFAULT_USAGE_STATS_MIN_ROLE = 'ADMIN';
 
+/**
+ * Whether the viewer may see usage, as the page's `viewerCanViewStats`
+ * says: from the cached organization detail when a tab loaded it, else the
+ * viewer's bootstrap role against the default threshold. Knowing neither, it
+ * assumes they may, which draws the larger page.
+ */
 function useViewerCanViewStats(orgId: string): boolean {
   const detail = useOptionalSettingsStore(
     (state) => state.organizationDetails[orgId],
@@ -55,6 +63,7 @@ function useViewerCanViewStats(orgId: string): boolean {
   return canViewUsageStats(model.viewerRole, DEFAULT_USAGE_STATS_MIN_ROLE);
 }
 
+/** The Overview as its sections first render: usage, then the activity. */
 function OverviewSkeleton({
   orgId,
   canViewStats,
@@ -86,6 +95,7 @@ function OverviewSkeleton({
   );
 }
 
+/** The most expensive sessions as `ProfileRunsSection` first renders. */
 function ExpensiveSessionsSkeleton({
   canViewStats,
 }: {
@@ -124,6 +134,7 @@ function TabSkeleton({
     case 'overview':
       return <OverviewSkeleton orgId={orgId} canViewStats={canViewStats} />;
     case 'digests':
+      // Another member's digests: the viewer's own profile is not known yet.
       return (
         <ProfileDigestsSkeleton
           orgId={orgId}
@@ -153,6 +164,11 @@ function TabSkeleton({
   }
 }
 
+/**
+ * The tab comes from `?tab=`, as the page reads it. A `digests` link
+ * assumes the profile offers Digests: the page falls back to Overview only
+ * when it doesn't, which only the page data says.
+ */
 function MemberLoadingBody({ orgId }: { readonly orgId: string }): JSX.Element {
   const searchParams = useSettingsSearchParams();
   const tabParam = searchParams.get('tab');
@@ -179,6 +195,12 @@ function MemberLoadingBody({ orgId }: { readonly orgId: string }): JSX.Element {
   );
 }
 
+/**
+ * The `organization.member` route's loading body: the profile's back link
+ * and header measured from a sample member, its tabs (inert) as themselves,
+ * and the `?tab=` view as its sections first render, so the page replaces
+ * it in place.
+ */
 export function OrganizationMemberLoadingBody(
   route: SettingsRoute,
 ): JSX.Element {

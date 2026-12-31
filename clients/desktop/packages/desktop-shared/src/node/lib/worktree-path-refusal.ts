@@ -8,6 +8,7 @@ export class InvalidWorktreePathError extends Error {
   }
 }
 
+/** Git reads a path that starts with '-' as an option, so refuse it first. */
 export function refuseOptionLikeWorktreePath(worktreePath: string): void {
   if (worktreePath.startsWith('-')) throw new InvalidWorktreePathError();
 }

@@ -27,6 +27,7 @@ interface JobRecord {
   digest: string;
   irreversible: boolean;
   job: BrowserDataJob;
+  /** Adapter-validated internal intent. Never returned by list/get. */
   intent: unknown;
 }
 interface JobIndex {
@@ -164,6 +165,7 @@ const digest = (value: unknown): string =>
     .update(JSON.stringify(canonical(value)))
     .digest('hex');
 
+/** Durable receipts and original actor identity; never infer a job owner from current focus. */
 export class BrowserDataJobs {
   private nextCompaction = 0;
   constructor(
@@ -261,6 +263,7 @@ export class BrowserDataJobs {
         'This browser job result has expired. Use a new request ID.',
       );
   }
+  /** Compact results, retaining identity/digest and completed publication evidence forever. */
   async compact(): Promise<void> {
     await withProfileWriter(this.root, async () => {
       const index = await this.index(),
@@ -313,6 +316,7 @@ export class BrowserDataJobs {
       this.nextCompaction = this.now() + 3600_000;
     });
   }
+  /** Completed inventory stays readable after its public job receipt expires. */
   async completed(
     id: string,
     profileId: string,
@@ -364,6 +368,7 @@ export class BrowserDataJobs {
         cancellable: true,
       };
       validateJob(job);
+      // Index first: a crash may leave an empty reservation, but cannot hide an intent.
       if (!index.ids.includes(jobId)) index.ids.push(jobId);
       await writeProfileJson(join(this.root, 'index.json'), index);
       await writeProfileJson(this.file(jobId), {
@@ -422,6 +427,7 @@ export class BrowserDataJobs {
     }
     return { jobs, ...(cursor < ids.length ? { nextOffset: cursor } : {}) };
   }
+  /** Trusted adapter only, never IPC. Updates never replace captured identity/input. */
   async update(
     id: string,
     expected: BrowserDataJobStatus[],
@@ -470,6 +476,7 @@ export class BrowserDataJobs {
     });
   }
   async cancel(id: string, actor: BrowserDataActor): Promise<BrowserDataJob> {
+    // Recheck under the writer: a queued cancellation cannot undo a commit.
     return withProfileWriter(this.root, async () => {
       const record = await this.record(id);
       if (!record) fail();
@@ -491,11 +498,13 @@ export class BrowserDataJobs {
       return structuredClone(job);
     });
   }
+  /** Trusted adapter read; the record and intent never cross IPC. */
   async getForExecution(id: string): Promise<JobRecord | undefined> {
     const record = await this.record(id);
     if (record) this.expired(record);
     return record;
   }
+  /** Internal startup iterator. Caller validates each intent before recovery. */
   async recoveryRecords(): Promise<JobRecord[]> {
     const result: JobRecord[] = [];
     for (const id of (await this.index()).ids) {

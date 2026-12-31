@@ -1,9 +1,17 @@
+/**
+ * Tracks the delegate runs whose cards are mounted and expanded in this
+ * renderer. Multiple cards can share one run identity, so declarations keep
+ * the run until the final card releases it.
+ */
 import { useEffect } from 'react';
 import type { ChatInterestRunRef } from '@canopy/desktop-shared/types';
 
 export interface RunInterestRegistry {
+  /** Register one card's interest and return its idempotent release. */
   readonly register: (ref: ChatInterestRunRef) => () => void;
+  /** The distinct registered runs, copied and in deterministic order. */
   readonly list: () => readonly ChatInterestRunRef[];
+  /** Subscribe to distinct-run set changes, not reference-count changes. */
   readonly subscribe: (listener: () => void) => () => void;
 }
 
@@ -87,13 +95,16 @@ export function createRunInterestRegistry(): RunInterestRegistry {
   };
 }
 
+/** Shared by every chat interest tracker in this renderer. */
 export const expandedRunRegistry: RunInterestRegistry =
   createRunInterestRegistry();
 
+/** Register a mounted expanded card in this renderer's shared registry. */
 export function registerExpandedRun(ref: ChatInterestRunRef): () => void {
   return expandedRunRegistry.register(ref);
 }
 
+/** Register the expanded run for this card, releasing it on every exit. */
 export function useExpandedRunInterest(
   ref: ChatInterestRunRef | null,
   expanded: boolean,

@@ -1,3 +1,24 @@
+/**
+ * Discovers the skills and commands the pinned Cursor CLI would load from the
+ * user's own home folders, so a Cursor chat inherits them the way a Claude or
+ * Codex chat inherits its native configuration
+ * (docs/planning/2026-10-05-cursor-inherited-capabilities/design.md).
+ *
+ * Roots, in the CLI's order: `~/.cursor/skills`, the Claude configuration
+ * directory's `skills`, the Codex home's `skills`, `~/.grok/skills`,
+ * `~/.agents/skills`; commands under `~/.cursor/commands` and the Claude
+ * configuration directory's `commands`; then the skills and commands of every
+ * plugin the Cursor app downloaded to
+ * `~/.cursor/plugins/cache/<marketplace>/<plugin>/<version>/` whose download
+ * completed (`.cache-complete`), newest completed version per plugin. These
+ * are the user's own configuration, so a linked entry is followed to its
+ * canonical directory (the materializer copies from there). A cached plugin's
+ * members must stay inside that plugin's canonical directory, by manifest
+ * path and by link; one that leads outside is skipped and reported. Only
+ * `readdir`, `lstat`, `realpath`, a plugin manifest, and the SKILL.md or
+ * command file itself are read. A plugin's MCP servers and hooks are not
+ * read here.
+ */
 import { createHash } from 'node:crypto';
 import type { Dirent, Stats } from 'node:fs';
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
@@ -12,29 +33,40 @@ import {
 } from '../../lib/cursor-capabilities';
 
 export interface InheritedCursorRoots {
+  /** The real user home (`os.homedir()`), or the test harness override. */
   userHome: string;
+  /** The Claude configuration directory, relocated or `~/.claude`. */
   claudeConfigDir: string;
+  /** The Codex home, relocated or `~/.codex`. */
   codexHome: string;
 }
 
 export interface InheritedCursorSkill {
   origin: InheritedCursorOrigin;
+  /** `<marketplace>/<plugin>` when the skill is a cached Cursor plugin member. */
   plugin?: string;
+  /** Folder name as found; the CLI keys skills on it. */
   name: string;
+  /** Canonical (realpath) directory containing SKILL.md. */
   sourceDir: string;
   description: string;
+  /** `user-invocable: false` in the frontmatter keeps the row out of menus. */
   userInvocable: boolean;
 }
 
 export interface InheritedCursorCommand {
   origin: InheritedCursorCommandOrigin;
+  /** `<marketplace>/<plugin>` when the command is a cached Cursor plugin member. */
   plugin?: string;
+  /** File stem as found. */
   name: string;
+  /** File content, unmodified: the CLI parses no frontmatter. */
   markdown: string;
   description: string;
 }
 
 export interface InheritedCursorSkipped {
+  /** `~/.claude/skills/<name>` style, for the once-per-session notice. */
   label: string;
   reason: string;
 }
@@ -42,13 +74,22 @@ export interface InheritedCursorSkipped {
 export interface InheritedCursorCapabilities {
   skills: InheritedCursorSkill[];
   commands: InheritedCursorCommand[];
+  /** Entries found but not usable; the session reports them once. */
   skipped: InheritedCursorSkipped[];
+  /**
+   * SHA-256 over the sorted (kind, origin, plugin, name, canonical path,
+   * size, mtime) of every SKILL.md and command file found. No content is read
+   * for it; the inventory uses it to notice a changed set.
+   */
   fingerprint: string;
 }
 
+/** Maximum bytes read from a single inherited SKILL.md or command markdown file. */
 const MAX_MARKDOWN_READ_BYTES = 128 * 1024;
+/** Maximum bytes read from a cached Cursor plugin manifest. */
 const MAX_INHERITED_MANIFEST_BYTES = 512 * 1024;
 
+/** Codex's own built-in skill names, which the CLI hides under `.codex/skills`. */
 const HIDDEN_CODEX_BUILTIN_SKILLS = new Set([
   'imagegen',
   'openai-docs',
@@ -58,6 +99,7 @@ const HIDDEN_CODEX_BUILTIN_SKILLS = new Set([
   'skill-installer',
 ]);
 
+/** Where a cached Cursor plugin declares itself, in the order the CLI tries. */
 const PLUGIN_MANIFESTS = [
   '.cursor-plugin/plugin.json',
   '.claude-plugin/plugin.json',
@@ -128,6 +170,7 @@ function commandRoots(
   ];
 }
 
+/** Sorted entries of a directory; a missing one is simply empty. */
 async function listEntries(
   dir: string,
   label: string,
@@ -152,12 +195,18 @@ function firstHeading(markdown: string): string | null {
   return match ? match[1] : null;
 }
 
+/** One scan's shared accumulators. */
 interface Collector {
   skills: InheritedCursorSkill[];
   commands: InheritedCursorCommand[];
   skipped: InheritedCursorSkipped[];
   rows: FingerprintRow[];
+  /** Canonical skill directories already taken: the earlier root wins. */
   seenDirs: Set<string>;
+  /**
+   * Command files already taken, so a manifest that lists a file the
+   * conventional folder already holds adds nothing.
+   */
   seenFiles: Set<string>;
 }
 
@@ -166,6 +215,12 @@ interface SkillRoot {
   origin: InheritedCursorOrigin;
   plugin?: string;
   rootLabel: string;
+  /**
+   * Canonical directory every member must stay inside (a cached plugin's).
+   * Plugin content is third-party: a manifest path or a link that leaves the
+   * plugin would put any local file into the chat. Home folders have no
+   * bound; their links are the user's own configuration.
+   */
   within?: string;
 }
 
@@ -174,6 +229,7 @@ interface CommandRoot {
   origin: InheritedCursorCommandOrigin;
   plugin?: string;
   rootLabel: string;
+  /** See `SkillRoot.within`. */
   within?: string;
 }
 
@@ -186,6 +242,7 @@ function isInside(base: string, candidate: string): boolean {
 
 const OUTSIDE_PLUGIN = 'leads outside its plugin';
 
+/** Every skill folder directly under `root.dir`. */
 async function collectSkills(
   collector: Collector,
   root: SkillRoot,
@@ -203,6 +260,7 @@ async function collectSkills(
   }
 }
 
+/** One skill folder, `<root.dir>/<name>`, holding `SKILL.md`. */
 async function collectSkillEntry(
   collector: Collector,
   root: SkillRoot,
@@ -289,6 +347,7 @@ async function collectSkillEntry(
   ]);
 }
 
+/** Every `*.md` file directly under `root.dir`. */
 async function collectCommands(
   collector: Collector,
   root: CommandRoot,
@@ -303,6 +362,7 @@ async function collectCommands(
   }
 }
 
+/** One command file, `<root.dir>/<fileName>`; only `*.md` counts. */
 async function collectCommandFile(
   collector: Collector,
   root: CommandRoot,
@@ -392,6 +452,12 @@ async function collectCommandFile(
   ]);
 }
 
+/**
+ * Every plugin the Cursor app downloaded whose download completed, with its
+ * newest completed version. The app records which plugins are installed
+ * only in its own state database, keyed by numeric ids that nothing on disk
+ * maps to these folders, so a completed download is the install signal.
+ */
 async function cachedCursorPlugins(
   roots: InheritedCursorRoots,
   skipped: InheritedCursorSkipped[],
@@ -440,6 +506,17 @@ async function cachedCursorPlugins(
   return found;
 }
 
+/**
+ * Where a cached plugin keeps its skills and commands: the conventional
+ * `skills/` and `commands/` folders, plus whatever its manifest
+ * (`.cursor-plugin/plugin.json`, else `.claude-plugin/plugin.json`, else
+ * `plugin.json`) lists under `skills` and `commands`, a string or a list.
+ * Listed paths add to the conventional folders, the way Claude Code reads a
+ * plugin manifest, and may name a folder of members, a single skill folder,
+ * or a command file. A listed path that leads outside the plugin (`dir` is
+ * canonical) is skipped and reported. A missing or unreadable manifest
+ * leaves the conventional folders.
+ */
 async function pluginMemberPaths(
   dir: string,
   label: string,
@@ -460,7 +537,9 @@ async function pluginMemberPaths(
       const parsed: unknown = JSON.parse(await readFile(realManifest, 'utf8'));
       if (isRecord(parsed)) manifest = parsed;
       break;
-    } catch {}
+    } catch {
+      // Try the next manifest location.
+    }
   }
   const listed = (value: unknown): string[] =>
     typeof value === 'string'
@@ -472,6 +551,9 @@ async function pluginMemberPaths(
     const seen = new Set<string>();
     const paths: string[] = [];
     for (const relative of relatives) {
+      // `resolve` drops a trailing slash (`./skills/`), so the conventional
+      // folder and its listed spelling are one path. It also settles `..`
+      // and absolute paths, which is what the containment check needs.
       const absolute = resolve(dir, relative);
       if (!isInside(dir, absolute)) {
         skipped.push({
@@ -492,6 +574,10 @@ async function pluginMemberPaths(
   };
 }
 
+/**
+ * A listed skill path: one skill when the folder holds `SKILL.md` itself,
+ * else a folder of skills. A missing path adds nothing.
+ */
 async function collectSkillsAt(
   collector: Collector,
   root: Omit<SkillRoot, 'dir'>,
@@ -520,7 +606,9 @@ async function collectSkillsAt(
   let holdsSkill = false;
   try {
     holdsSkill = (await lstat(join(target, 'SKILL.md'))).isFile();
-  } catch {}
+  } catch {
+    // Not a skill folder itself; read it as a folder of skills below.
+  }
   if (holdsSkill)
     await collectSkillEntry(
       collector,
@@ -530,6 +618,10 @@ async function collectSkillsAt(
   else await collectSkills(collector, { ...root, dir: target });
 }
 
+/**
+ * A listed command path: one file, or a folder of files. A missing path adds
+ * nothing.
+ */
 async function collectCommandsAt(
   collector: Collector,
   root: Omit<CommandRoot, 'dir'>,
@@ -606,12 +698,15 @@ export async function discoverInheritedCursorCapabilities(
       }),
     });
   }
+  // Cached Cursor plugins come after the user's own folders, so a skill the
+  // user wrote keeps its id over a plugin's skill of the same name.
   for (const cached of await cachedCursorPlugins(roots, collector.skipped)) {
     const rootLabel = inheritedCursorRootLabel({
       kind: 'inherited_skill',
       origin: 'cursor-plugin',
       plugin: cached.plugin,
     });
+    // The canonical plugin directory bounds every member it contributes.
     let within: string;
     try {
       within = await realpath(cached.dir);

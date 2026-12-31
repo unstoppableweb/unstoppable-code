@@ -4,6 +4,10 @@ import { requestAutomationProjectCreation } from '@/stores/automationInstallCont
 import { InstallSharedAutomationModal } from './InstallSharedAutomationModal';
 import type { PendingAutomationUpdate } from './useAutomationUpdateSource';
 
+/**
+ * The install wizard applying a loaded update to one installed copy, as the
+ * Marketplace detail's Update does (CAN-4845).
+ */
 export function AutomationUpdateModal({
   update,
   onClose,
@@ -20,7 +24,10 @@ export function AutomationUpdateModal({
       staleActivities={[update.activity]}
       workspaces={workspaces}
       onClose={onClose}
-      onDone={(): void => {}}
+      onDone={(): void => {
+        // The automations store refreshes through the service broadcast, and
+        // the row recomputes from it.
+      }}
     />
   );
 }

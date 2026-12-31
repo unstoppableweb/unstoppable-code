@@ -10,6 +10,7 @@ export {
   type AppAdvisorProjectAgentAccessOwnerOption,
 } from '@canopy/desktop-shared/lib/app-advisor-project-agent-access';
 
+/** Coerce a possibly absent or malformed value to a fresh, complete preference. */
 export function coerceAppAdvisorProjectAgentAccess(
   value: unknown,
 ): AppAdvisorProjectAgentAccess {
@@ -28,6 +29,7 @@ function projectOwnerEquals(
   );
 }
 
+/** Compare access settings by mode and ordered owner identities. */
 export function appAdvisorProjectAgentAccessEquals(
   left: AppAdvisorProjectAgentAccess,
   right: AppAdvisorProjectAgentAccess,

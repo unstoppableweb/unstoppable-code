@@ -35,6 +35,7 @@ function isChatEventMessage(value: unknown): value is ChatEventMessage {
   );
 }
 
+/** 128 random bits as lowercase hex, the desktop preload's reset epoch. */
 function randomEpoch(): string {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
@@ -44,11 +45,28 @@ function randomEpoch(): string {
 }
 
 export interface ChatEventSourceOptions {
+  /**
+   * Host-local `chat:event-output-reset`. The host encodes growing outputs
+   * per receiving page; a new decoder asks it to start over. This is never
+   * sent over the transport: a reset is local to the page that decodes, so a
+   * transport that already delivers decoded events (the desktop preload)
+   * omits it, and the decoder then passes full events through unchanged.
+   */
   readonly requestOutputReset?: (epoch: string) => Promise<void>;
   readonly newEpoch?: () => string;
+  /**
+   * The transport already delivers decoded events (the desktop preload
+   * decodes once per page). The adapter then only fans out, so the page keeps
+   * one decoder and one copy of each growing output.
+   */
   readonly decoded?: boolean;
 }
 
+/**
+ * One `chat:event` listener for the client, however many subscribers, with
+ * the desktop preload's output decoding: an event the decoder cannot rebuild
+ * is dropped, never shown with a wrong output.
+ */
 export function createChatEventSource(
   channels: ChannelClient,
   options: ChatEventSourceOptions = {},
@@ -93,12 +111,21 @@ export interface ChatMessageSubscriptionOptions {
   readonly now: () => string;
 }
 
+/**
+ * `chat.message`: project raw runtime chat events into whole Portal messages,
+ * exactly as the desktop renderer adapter did.
+ */
 export function subscribeChatMessages(
   options: ChatMessageSubscriptionOptions,
   handler: (event: DomainEventMap['chat.message']) => void,
   filter?: SubscriptionFilter,
 ): Unsubscribe {
   const turnSequenceByChat = new Map<string, number>();
+  // Cursor streams patches against one assistant message per turn; fold them
+  // per chat and drop the fold at the terminal event. A turn that never ends
+  // keeps its projector for this subscription's life: size-based eviction
+  // would silently corrupt an open chat's fold, and no deletion signal
+  // reaches this subscription (see the desktop history of this handler).
   const cursorPatchesByChat = new Map<string, CursorAssistantPatchProjector>();
   return options.subscribeChatEvents((event) => {
     const isCowork =

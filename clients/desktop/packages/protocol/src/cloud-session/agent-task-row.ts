@@ -11,12 +11,15 @@ import {
   type AgentTaskStopReason,
 } from './agent-task';
 
+/** The model a task runs, as Core names it. */
 export interface AgentTaskModelRef {
   readonly id: string;
   readonly label?: string;
+  /** Declared context window in tokens, when the source carries one. */
   readonly contextWindow?: number;
 }
 
+/** A task's token usage; every field optional and non-negative. */
 export interface AgentTaskUsage {
   readonly inputTokens?: number;
   readonly outputTokens?: number;
@@ -28,6 +31,11 @@ export interface AgentTaskUsage {
   readonly contextWindow?: number;
 }
 
+/**
+ * One agent task (a subagent or a background shell), as Agentic Core's
+ * `AgentTaskRef` (REG-3067) reads once parsed. Tolerant: an enum value this
+ * build does not know is `'unknown'`. Timestamps are epoch ms.
+ */
 export interface AgentTaskRow {
   readonly taskId: string;
   readonly parentTaskId: string | null;
@@ -47,19 +55,30 @@ export interface AgentTaskRow {
   readonly stopReason: AgentTaskStopReason | null;
   readonly background: boolean;
   readonly usage: AgentTaskUsage | null;
+  /** Exact decimal USD string, as Core sends it. */
   readonly costUsd: string | null;
   readonly summary: string | null;
+  /**
+   * The latest progress line of a running background agent or task
+   * (REG-3081). Absent on rows from an older Core.
+   */
   readonly progress?: string | null;
   readonly outputTail: string | null;
   readonly error: { readonly code: string; readonly message: string } | null;
+  /**
+   * Whether Core can stop the task now (REG-3079). Absent on rows from an
+   * older Core, which offers no stop.
+   */
   readonly stoppable?: boolean;
   readonly createdAtMs: number | null;
   readonly startedAtMs: number | null;
   readonly updatedAtMs: number | null;
   readonly completedAtMs: number | null;
+  /** Per-task monotonic decimal string; a lower value is an older upsert. */
   readonly stateVersion: string;
 }
 
+/** The most task rows a chat carries, as the cloud task fold bounds them. */
 export const AGENT_TASK_ROW_LIMIT = 256;
 
 const DECIMAL_STRING = /^\d+$/;
@@ -76,6 +95,7 @@ const NATIVE_ID_KEYS = [
   'toolName',
 ] as const;
 
+/** A task's harness-native ids, keeping only non-empty strings. */
 export function readAgentTaskNativeIds(
   raw: Record<string, unknown> | null | undefined,
 ): AgentTaskNativeIds {
@@ -139,6 +159,11 @@ const rowSchema = z.object({
   background: z.boolean(),
 });
 
+/**
+ * One task row in its parsed JSON form (what a parsed row serializes to), or
+ * undefined when it is malformed or names an enum value outside the known
+ * ones and `'unknown'`.
+ */
 export function parseAgentTaskRow(value: unknown): AgentTaskRow | undefined {
   const parsed = rowSchema.safeParse(value);
   if (!parsed.success) return undefined;
@@ -191,6 +216,7 @@ export function parseAgentTaskRow(value: unknown): AgentTaskRow | undefined {
   };
 }
 
+/** The well-formed rows of a task list, at most {@link AGENT_TASK_ROW_LIMIT}. */
 export function parseAgentTaskRows(value: unknown): readonly AgentTaskRow[] {
   if (!Array.isArray(value)) return [];
   const rows: AgentTaskRow[] = [];

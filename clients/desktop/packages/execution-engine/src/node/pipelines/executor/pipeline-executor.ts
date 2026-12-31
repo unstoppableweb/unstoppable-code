@@ -19,7 +19,6 @@ import {
   readSandboxWorktree,
 } from '@canopy/core-platform/local-sandbox/store';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
-import { FileSizeLimitError } from '@canopy/execution-engine/node/lib/contained-file';
 import { validateId } from '@canopy/execution-engine/node/lib/validation';
 import type { Pipeline } from '@canopy/execution-engine/types/pipeline';
 import { normalizeAgentModelConfig } from '@canopy/execution-engine/execution-types';
@@ -41,23 +40,17 @@ import {
   type ExpressionNeedsState,
 } from './execution-context';
 import { assertGoogleAvailableForRun } from './antigravity-preflight';
-import { refuseRetryBesideRunningChild } from './child-retry';
-import { hasControlReceipt, recordControlReceipt } from './control-receipt';
 import {
   evaluateCondition,
   evaluateTemplateValue,
   interpolateExpression,
   referencesPhysicalJobContext,
 } from './expression-evaluator';
-import { interpolateKeptText } from '../../../pipelines/inline-child-workflow';
 import {
-  childExecutionIdsOf,
   clearPhysicalJobBlockers,
   CURRENT_EXECUTION_STATE_VERSION,
-  claimedRevision,
   clearExecutionCancellation,
   executionPersistFailureCode,
-  finishExecutionCancellation,
   isExecutionOwnerWriteRefusal,
   isExecutionStateWriteRefusal,
   findResumePoint,
@@ -69,21 +62,10 @@ import {
   prepareExecutionResume,
   prepareMatrixJobRetryState,
   prepareRetryState,
-  readEndingChildren,
-  replayInitiator,
   requestExecutionCancellation,
   recoverInterruptedState,
   saveExecutionState,
 } from './execution-state';
-import {
-  ExecutionControlAlreadyAppliedError,
-  ExecutionRunChangedError,
-} from './run-claim';
-import {
-  assertPairedRunContinues,
-  notePairedStop,
-  pairedStartRefusal,
-} from './paired-run-continue';
 import {
   forgetUnsavedSettledState,
   saveSettledStateLater,
@@ -96,7 +78,6 @@ import {
 } from './execution-failure';
 import { runJob, type RunJobOptions } from './job-runner';
 import { runIsolatedJob, runIsolatedJobAsVariant } from './isolated-jobs';
-import { createPipelineLaunchSecrets } from './launch-secrets';
 import {
   commitMatrixExpansion,
   isJobGroupTerminal,
@@ -106,10 +87,6 @@ import {
   refreshAllJobGroups,
   refreshJobGroup,
 } from '@canopy/execution-engine/node/pipelines/executor/job-scheduler';
-import {
-  getExecutionOutputDir,
-  getGlobalExecutionWorkspaceDir,
-} from './child-folder';
 import {
   applyPauseResponses,
   sortPauseCheckpoints,
@@ -170,6 +147,7 @@ import type {
   ResolvedPipelineExecutionTarget,
 } from '@canopy/execution-engine/types/pipeline';
 
+/** The run the executor was asked to act on is not in the store. */
 export class PipelineExecutionNotFoundError extends Error {
   constructor(executionId: string) {
     super(`Execution "${executionId}" not found`);
@@ -193,7 +171,6 @@ import { createPipelineStepDrain } from './step-drain';
 import { pipelineCapacityGateFor } from './capacity-gate';
 import {
   claimPipelineOwner,
-  isKnownOrphanedExecution,
   pipelineOwnerFence,
   pipelineOwnerFields,
 } from '@canopy/execution-engine/node/pipelines/executor/owner-fence';
@@ -203,7 +180,6 @@ import {
 } from './pipeline-ledger';
 
 const EXTERNAL_CANCEL_POLL_MS = 250;
-const CANCEL_WINDOW_POLLS = 60;
 
 function formatScopes(scopes: readonly PipelineExecutionScope[]): string {
   return scopes.join(', ');
@@ -247,6 +223,7 @@ function repoPathForReplayTarget(
   return explicitRepoPath ?? persistedRepoPath;
 }
 
+/** Recover only the original selected target of a legacy top-level execution. */
 function replayExecutionCheckoutRoot(
   state: ExecutionState,
   options: Pick<ExecutionOptions, 'executionCheckoutRoot'>,
@@ -258,6 +235,8 @@ function replayExecutionCheckoutRoot(
     return state.execution_checkout_root;
   if (options.executionCheckoutRoot !== undefined)
     return options.executionCheckoutRoot;
+  // A child's target may have been narrowed by with.cwd. Explicit null marks
+  // an unknown boundary, rather than a legacy record that can be recovered.
   if (
     state.execution_checkout_root === undefined &&
     !state.parent_execution_id &&
@@ -345,10 +324,26 @@ async function resolveReplayScopeAndTarget(
   };
 }
 
-const RUN_ID_IN_USE =
-  "Couldn't start the workflow because the run ID is already in use. Choose a different ID for a new run.";
+function getExecutionOutputDir(
+  executionsDir: string,
+  executionId: string,
+): string {
+  return path.join(executionsDir, executionId);
+}
 
-export { getExecutionOutputDir, getGlobalExecutionWorkspaceDir };
+/**
+ * Working folder of a top-level run with no project: `workspace/` inside the
+ * execution directory, deleted with it.
+ */
+export function getGlobalExecutionWorkspaceDir(
+  executionsDir: string,
+  executionId: string,
+): string {
+  return path.join(
+    getExecutionOutputDir(executionsDir, executionId),
+    'workspace',
+  );
+}
 
 interface TopLevelGlobalRunFacts {
   scope?: PipelineExecutionScope;
@@ -358,6 +353,10 @@ interface TopLevelGlobalRunFacts {
   target?: ResolvedPipelineExecutionTarget;
 }
 
+/**
+ * Whether a run gets its own scratch folder. Shared by main and the executor
+ * so both compute the same `cwd`. Global children keep the parent's folder.
+ */
 export function isTopLevelGlobalRun(facts: TopLevelGlobalRunFacts): boolean {
   return (
     facts.scope === 'global' &&
@@ -368,6 +367,11 @@ export function isTopLevelGlobalRun(facts: TopLevelGlobalRunFacts): boolean {
   );
 }
 
+/**
+ * The scratch folder of a top-level global run, without creating it: the
+ * host's kept workspace when it named one (CAN-6317), else one inside the
+ * execution folder.
+ */
 function topLevelGlobalWorkspaceDir(
   facts: TopLevelGlobalRunFacts & {
     executionsDir: string;
@@ -479,21 +483,9 @@ export async function cleanupExecutionTempDir(
   await fsp.rm(ownedDir, { recursive: true, force: true }).catch(() => {});
 }
 
-type PlanFileReader = Pick<ExecutionRuntime, 'readPlanFile'>;
-
-function readPlanFile(
-  filePath: string,
-  runtime: PlanFileReader,
-): Promise<Buffer> {
-  return runtime.readPlanFile?.(filePath) ?? fsp.readFile(filePath);
-}
-
-async function hashFile(
-  filePath: string,
-  runtime: PlanFileReader,
-): Promise<string | undefined> {
+async function hashFile(filePath: string): Promise<string | undefined> {
   try {
-    const content = await readPlanFile(filePath, runtime);
+    const content = await fsp.readFile(filePath);
     return createHash('sha256').update(content).digest('hex');
   } catch {
     return undefined;
@@ -508,73 +500,30 @@ function getEventPlanPath(
 
 async function hashPlanFile(
   state: ExecutionState,
-  runtime: PlanFileReader,
 ): Promise<string | undefined> {
   const planPath = getEventPlanPath(state.event_data);
   if (!planPath) {
     return undefined;
   }
-  return hashFile(planPath, runtime);
+  return hashFile(planPath);
 }
 
 function cloneState(state: ExecutionState): ExecutionState {
   return structuredClone(state);
 }
 
-type ReplayClaimOptions = Pick<
-  ExecutionOptions,
-  'admitStart' | 'claimRevision' | 'portalCommandId' | 'runtime'
->;
-
-async function loadReplayState(
-  executionId: string,
-  options: ReplayClaimOptions,
-): ReturnType<typeof loadExecutionStateRevision> {
-  const stored = await loadExecutionStateRevision(
-    executionId,
-    options.runtime.executionsDir,
-  );
-  if (stored && options.claimRevision !== undefined) {
-    if (hasControlReceipt(stored.state, options.portalCommandId))
-      throw new ExecutionControlAlreadyAppliedError(stored.state);
-    if (stored.revision !== claimedRevision(options.claimRevision))
-      throw new ExecutionRunChangedError(executionId);
-  }
-  if (stored) await assertPairedRunContinues(stored.state, options.runtime);
-  return stored;
-}
-
-function installReplay(
+function recordRemoteControlCommandReceipt(
   state: ExecutionState,
-  options: ReplayClaimOptions,
-  expectedRevision: string | undefined,
-): Promise<boolean> {
-  return saveExecutionStateIfUnchanged(
-    state,
-    options.runtime.executionsDir,
-    expectedRevision,
-    {
-      cancellation: 'clear_before',
-      ...(options.admitStart ? { beforeInstall: options.admitStart } : {}),
-    },
+  commandId: string | undefined,
+): void {
+  if (!commandId) return;
+  const previous = (state.portal_command_ids ?? []).filter(
+    (candidate) => candidate !== commandId,
   );
+  state.portal_command_ids = [...previous, commandId];
 }
 
-async function claimReplay(
-  state: ExecutionState,
-  options: ReplayClaimOptions,
-): Promise<void> {
-  if (await installReplay(state, options, options.claimRevision)) return;
-  const current = await loadExecutionState(
-    state.id,
-    options.runtime.executionsDir,
-  );
-  if (current && hasControlReceipt(current, options.portalCommandId))
-    throw new ExecutionControlAlreadyAppliedError(current);
-  throw new ExecutionRunChangedError(state.id);
-}
-
-export async function loadSharedPipelineSnapshotFromCache(
+async function loadSharedPipelineSnapshotFromCache(
   state: Pick<ExecutionState, 'id' | 'shared_pipeline_source'>,
 ): Promise<Pipeline> {
   const cachedPipelinePath = state.shared_pipeline_source?.cachedPipelinePath;
@@ -594,22 +543,6 @@ export async function loadSharedPipelineSnapshotFromCache(
   }
 
   return parsePipelineText(rawPipeline);
-}
-
-export async function sharedRetrySource(
-  state: ExecutionState,
-  checkedCopy?: Pipeline,
-): Promise<ExecutionState> {
-  if (!state.shared_pipeline_source) return state;
-  const pipelineSnapshot = normalizePipeline(
-    checkedCopy ?? (await loadSharedPipelineSnapshotFromCache(state)),
-    { defaultShell: getDefaultShellTypeForCurrentProcess() },
-  );
-  return {
-    ...state,
-    pipeline_snapshot: pipelineSnapshot,
-    job_definitions: rematerializeJobDefinitions(state, pipelineSnapshot),
-  };
 }
 
 export { isKnownOrphanedExecution } from '@canopy/execution-engine/node/pipelines/executor/owner-fence';
@@ -704,6 +637,8 @@ function markRemainingJobsCancelled(state: ExecutionState): void {
                 }
               : attempt,
         );
+        // The step's log and the child run it started stay linked, so a
+        // cancelled run still leads to what its interrupted step produced.
         job.steps[step.id] = {
           status: 'cancelled',
           conclusion: 'cancelled',
@@ -749,7 +684,7 @@ function markPendingInputStepsCancelled(state: ExecutionState): void {
   state.pending_pauses = [];
 }
 
-export function syncPendingPauseForJob(
+function syncPendingPauseForJob(
   state: ExecutionState,
   physicalJobId: string,
 ): void {
@@ -767,6 +702,8 @@ export function syncPendingPauseForJob(
     return;
   }
   const [stepId, step] = pausedStep;
+  // A run-pipeline step's child pause is offered as the step's own, under the
+  // child's checkpoint id, so an answer on the parent names the child's pause.
   const childPause = step.child_pause;
   const existing = state.pending_pauses.find(
     (checkpoint) =>
@@ -818,6 +755,7 @@ function buildCanopyFromState(state: ExecutionState): ExpressionCanopyContext {
   };
 }
 
+/** The asset context main resolved for this run, when it resolved one. */
 function pipelineAssetContextFromOptions(
   options: Pick<
     ExecutionOptions,
@@ -898,12 +836,10 @@ async function materializeEventData(
     await fsp.writeFile(taskPath, taskText, 'utf8');
   }
 
-  let planPath = taskReady.plan_path;
-  if (!planPath || planPath.trim().length === 0) {
-    planPath = path.join(outputDir, 'plan.md');
-    if (taskReady.plan_text !== undefined)
-      await fsp.writeFile(planPath, taskReady.plan_text, 'utf8');
-  }
+  const planPath =
+    taskReady.plan_path && taskReady.plan_path.trim().length > 0
+      ? taskReady.plan_path
+      : path.join(outputDir, 'plan.md');
 
   return {
     task_ready: {
@@ -915,7 +851,6 @@ async function materializeEventData(
 
 async function buildRerunContext(
   eventData: CanopyEventInput | undefined,
-  runtime: PlanFileReader,
 ): Promise<ExecutionRerunContext | undefined> {
   const planReady = eventData?.plan_ready;
   if (planReady) {
@@ -934,9 +869,7 @@ async function buildRerunContext(
     }
 
     try {
-      const planText = (
-        await readPlanFile(planReady.plan_path, runtime)
-      ).toString('utf8');
+      const planText = await fsp.readFile(planReady.plan_path, 'utf8');
       return {
         event_data: {
           plan_ready: {
@@ -945,6 +878,7 @@ async function buildRerunContext(
         },
       };
     } catch {
+      // Plan file unavailable — proceed without rerun metadata
       return undefined;
     }
   }
@@ -959,9 +893,6 @@ async function buildRerunContext(
       event_data: {
         task_ready: {
           task_text: taskReady.task_text,
-          ...(taskReady.plan_text !== undefined && {
-            plan_text: taskReady.plan_text,
-          }),
         },
       },
     };
@@ -972,9 +903,7 @@ async function buildRerunContext(
   }
 
   try {
-    const taskText = (
-      await readPlanFile(taskReady.task_path, runtime)
-    ).toString('utf8');
+    const taskText = await fsp.readFile(taskReady.task_path, 'utf8');
     return {
       event_data: {
         task_ready: {
@@ -983,13 +912,13 @@ async function buildRerunContext(
       },
     };
   } catch {
+    // Task file unavailable — proceed without rerun metadata
     return undefined;
   }
 }
 
 async function derivePlanContent(
   eventData: CanopyEventInput | undefined,
-  runtime: PlanFileReader,
 ): Promise<string | null> {
   const planReady = eventData?.plan_ready;
   if (!planReady) {
@@ -1005,7 +934,7 @@ async function derivePlanContent(
   }
 
   try {
-    return (await readPlanFile(planReady.plan_path, runtime)).toString('utf8');
+    return await fsp.readFile(planReady.plan_path, 'utf8');
   } catch {
     return null;
   }
@@ -1018,23 +947,23 @@ interface ExecutionPlanArtifact {
 
 async function readExecutionPlanArtifact(
   state: Pick<ExecutionState, 'event_data' | 'plan_hash_after'>,
-  runtime: PlanFileReader,
 ): Promise<ExecutionPlanArtifact | null> {
+  if (state.plan_hash_after === undefined) {
+    return null;
+  }
+
   const planPath = getEventPlanPath(state.event_data);
   if (!planPath) {
     return null;
   }
 
   try {
-    const content = (await readPlanFile(planPath, runtime)).toString('utf8');
-    return state.plan_hash_after === undefined
-      ? null
-      : {
-          content,
-          path: planPath,
-        };
-  } catch (error) {
-    if (error instanceof FileSizeLimitError) throw error;
+    const content = await fsp.readFile(planPath, 'utf8');
+    return {
+      content,
+      path: planPath,
+    };
+  } catch {
     return null;
   }
 }
@@ -1042,6 +971,7 @@ async function readExecutionPlanArtifact(
 async function resolvePlanIdForExecution(
   executionId: string,
   options: ExecutionOptions,
+  /** A run owner's plan write that failed; the run still starts (CAN-7118). */
   onPlanPersistFailure: (error: unknown) => void,
 ): Promise<string | undefined> {
   if (options.planId) {
@@ -1073,11 +1003,13 @@ async function resolvePlanIdForExecution(
     return undefined;
   }
 
-  const content = await derivePlanContent(options.eventData, options.runtime);
+  const content = await derivePlanContent(options.eventData);
   if (!content) {
     return undefined;
   }
 
+  // An owner that can't keep the plan now doesn't stop the run: its end
+  // keeps the plan it wrote (keepRunPlanFromExecution).
   if (runPlans) {
     return (
       await runPlans
@@ -1103,6 +1035,13 @@ async function resolvePlanIdForExecution(
   return trackedPlan.id;
 }
 
+// Link an execution to its already-tracked plan as soon as the run starts.
+// "Implemented" plans really mean "implementation started", so the link (and the
+// derived implementationStartedAt telemetry signal) should appear in the web
+// feed while the pipeline is still active rather than only once it settles. The
+// terminal-state upsert remains the fallback and still handles final approval
+// and content changes. Linking is idempotent — the persistence layer dedupes
+// execution ids — and is a no-op when the plan no longer exists locally.
 async function linkExecutionToExistingPlan(
   executionId: string,
   planId: string,
@@ -1111,6 +1050,8 @@ async function linkExecutionToExistingPlan(
 ): Promise<void> {
   const runPlans = options.runtime.runPlanPersistence;
   if (runPlans) {
+    // A link the owner refuses or can't record doesn't stop the run, as a
+    // tracked plan that no longer exists doesn't.
     await runPlans
       .updatePlan({ planId, approve: false, starting: true })
       .catch(onPlanPersistFailure);
@@ -1139,12 +1080,17 @@ async function resolvePlanPersistence(
   return import('@canopy/execution-engine/node/lib/plan-persistence');
 }
 
+/**
+ * The terminal plan upsert for a run whose owner keeps its plan (CAN-6327),
+ * as `upsertTrackedPlanFromExecution` does it for desktop's tracked plans:
+ * a run with no plan keeps the one it wrote, and a run with one records
+ * what it changed and approves it.
+ */
 async function keepRunPlanFromExecution(
   state: ExecutionState,
   runPlans: ExecutionRunPlanPersistence,
-  runtime: PlanFileReader,
 ): Promise<void> {
-  const artifact = await readExecutionPlanArtifact(state, runtime);
+  const artifact = await readExecutionPlanArtifact(state);
   if (!state.planId) {
     if (!artifact) {
       return;
@@ -1167,6 +1113,10 @@ async function keepRunPlanFromExecution(
   });
 }
 
+/**
+ * A plan write that failed stays non-fatal (CAN-7118): the run keeps the
+ * first failure's closed code and tells its host.
+ */
 function notePlanPersistFailure(
   state: ExecutionState,
   runtime: ExecutionRuntime,
@@ -1176,19 +1126,24 @@ function notePlanPersistFailure(
   state.plan_persist_failure_code ??= code;
 }
 
+/**
+ * The run's terminal plan write. Each terminal path awaits it before the
+ * run's status turns terminal: a run read serves the live state until then,
+ * so a reader that sees the run end also sees its plan kept (CAN-6392).
+ */
 async function upsertTrackedPlanFromExecution(
   state: ExecutionState,
   runtime: ExecutionRuntime,
 ): Promise<void> {
   if (runtime.runPlanPersistence) {
-    await keepRunPlanFromExecution(state, runtime.runPlanPersistence, runtime);
+    await keepRunPlanFromExecution(state, runtime.runPlanPersistence);
     return;
   }
   if (!state.project_id || !state.worktree_id) {
     return;
   }
 
-  const artifact = await readExecutionPlanArtifact(state, runtime);
+  const artifact = await readExecutionPlanArtifact(state);
   if (!state.planId) {
     if (!artifact) {
       return;
@@ -1234,6 +1189,10 @@ async function upsertTrackedPlanFromExecution(
     projectId: state.project_id,
     worktreeId: state.worktree_id,
     planId: state.planId,
+    source: 'pipeline',
+    reviewStatus: 'approved',
+    approvedAt,
+    dismissedAt: null,
     linkedExecutionId: state.id,
   });
 }
@@ -1330,10 +1289,18 @@ export function findPendingInputs(
   );
 }
 
+export function formatPendingInputCheckpoint(
+  _state: ExecutionState,
+  input: NonNullable<ExecutionState['pending_input']>,
+): string {
+  return `${input.job_id}.${input.step_id}`;
+}
+
 export function cancelRecoveredExecutionState(
   state: ExecutionState,
 ): ExecutionState {
   const cancelledState = recoverInterruptedState(state);
+  // The incarnation that recorded a save failure reported it (CAN-7095).
   delete cancelledState.persist_failure_code;
   markRemainingJobsCancelled(cancelledState);
   refreshAllJobGroups(cancelledState);
@@ -1382,6 +1349,11 @@ export function groupJobsByTier(
   return tiers;
 }
 
+/**
+ * Background admission belongs to one live attempt. A pause releases it and
+ * no resume or retry re-admits it, whatever paused or ended the attempt
+ * (including crash recovery, which never passes through the run loop).
+ */
 function revokeReplayedSurvival(state: ExecutionState): void {
   const assessment = state.survival_assessment;
   if (assessment?.disposition !== 'continues') return;
@@ -1458,8 +1430,6 @@ export function createInitialState(
     parent_step_id: options.parentStepId,
     parent_attempt: options.parentAttempt,
     parent_iteration: options.parentIteration,
-    ...(options.parentExecutionId !== undefined &&
-      options.depth !== undefined && { nesting_depth: options.depth }),
     trigger_source: options.triggerSource,
     initiation_source: options.initiationSource,
     ...(options.initiator === undefined
@@ -1539,6 +1509,13 @@ export function buildNeedsContext(
   );
 }
 
+/**
+ * Installs a run's start or resume image unless a cancel finalized the run
+ * first (CAN-7703), and returns that cancelled state instead. `install` takes
+ * the revision to replace, or none for an unconditional save. A store it
+ * cannot read, or that keeps changing, gets the unconditional save starts
+ * always made.
+ */
 async function installUnlessCancelled(
   executionId: string,
   executionsDir: string,
@@ -1570,7 +1547,6 @@ function executeState(
   const normalizedPipeline = state.pipeline_snapshot;
   const abortController = new AbortController();
   const currentState = state;
-  const depth = Math.max(options.depth ?? 0, state.nesting_depth ?? 0);
   let completionResolve!: (state: ExecutionState) => void;
   let completionReject!: (error: unknown) => void;
   const completionPromise = new Promise<ExecutionState>((resolve, reject) => {
@@ -1602,10 +1578,18 @@ function executeState(
     });
   };
 
+  /**
+   * The owner fence closed (CAN-6198): this incarnation's lease lapsed or a
+   * newer one took the run. The loop stops and writes nothing more; the
+   * newer incarnation runs the work again from what was saved.
+   */
   const ownerFence = pipelineOwnerFence().fenced;
   let fenced = false;
+  // A failure an earlier incarnation recorded was reported when it settled,
+  // and this incarnation's saves replace the state that one could not save.
   delete currentState.persist_failure_code;
   forgetUnsavedSettledState(currentState.id, options.runtime.executionsDir);
+  /** Settles once every queued save has; it never rejects (CAN-7095). */
   let persistQueue = Promise.resolve();
   const installSnapshot = async (
     snapshot: ExecutionState,
@@ -1644,9 +1628,13 @@ function executeState(
       );
     } catch (error) {
       if (refused) throw error;
+      // The first failure is kept: later saves carry it, and the run's
+      // settle reports it. A fenced incarnation records nothing.
       if (!fenced)
         currentState.persist_failure_code ??=
           executionPersistFailureCode(error);
+      // The settle reports a failed save; the executor's catch must not
+      // report it again as an engine failure (CAN-7118).
       markRunStateSaveError(error);
       throw error;
     }
@@ -1657,14 +1645,23 @@ function executeState(
   ): Promise<void> => {
     const save = persistQueue.then(async () => {
       mutator?.();
+      // A settled pause releases the supervisor's setup authority; revoke
+      // readiness in the same durable pause image.
       if (type === 'execution.paused') revokeReplayedSurvival(currentState);
       const snapshot = cloneState(currentState);
       await installSnapshot(snapshot);
+      // A save admitted before the fence closed reports nothing (CAN-6198).
       if (!fenced) emitEvent(type, snapshot);
     });
+    // Its caller sees this save's failure; the next save still runs.
     persistQueue = save.catch(() => undefined);
     return save;
   };
+  /**
+   * The run's first save. A cancel can finalize the pending image its caller
+   * saved before this installs (CAN-7703); the run then starts nothing and
+   * resolves that cancelled image.
+   */
   const persistStart = (): Promise<ExecutionState | null> => {
     const start = persistQueue.then(
       async (): Promise<ExecutionState | null> => {
@@ -1789,8 +1786,14 @@ function executeState(
   let authenticationPause:
     | { attemptId: string; existingReasons: Set<string> }
     | undefined;
+  /** Reasons that predate an owner-loss pause; the rest it relabels (CAN-6102). */
   let ownerLossPause: { existingReasons: Set<string> } | undefined;
+  /** Reasons that predate a core-loss pause; the rest it relabels (CAN-6481). */
   let coreLossPause: { existingReasons: Set<string> } | undefined;
+  /**
+   * A graceful checkpoint for a host rollover (CAN-6199): the reasons that
+   * predate it, which it leaves alone, and when its drain gives up waiting.
+   */
   let rolloverPause:
     | {
         existingReasons: Set<string>;
@@ -1800,13 +1803,9 @@ function executeState(
         stopped: boolean;
       }
     | undefined;
-  const launchSecrets = createPipelineLaunchSecrets(
-    currentState,
-    () => persistState(),
-    options.launchSecrets,
-  );
   const stepDrain = createPipelineStepDrain();
   const capacityGate = pipelineCapacityGateFor(options.runtime.resourceMonitor);
+  /** Stops the run's remaining work; its interrupted jobs pause once they stop. */
   const stopAtCheckpoint = (): void => {
     const nonTerminalJobs = new Set(
       Object.entries(currentState.jobs)
@@ -1822,9 +1821,12 @@ function executeState(
     if (!rolloverPause || rolloverPause.stopped) return;
     rolloverPause.stopped = true;
     clearTimeout(rolloverPause.timer);
+    // Even once the run stopped taking live resumes: a live-resumed job may
+    // still wait in the drain. Its work stops before its callers' cleanup runs.
     if (!abortController.signal.aborted) stopAtCheckpoint();
     for (const stop of rolloverPause.onCheckpoint) stop();
   };
+  /** The drain's end: whatever still runs then is checkpointed (CAN-6199). */
   const rolloverDeadline = (ms: number): ReturnType<typeof setTimeout> =>
     setTimeout(checkpointRollover, ms);
   const settleRollover = (): void => {
@@ -1863,6 +1865,7 @@ function executeState(
         normalizedJob.env,
       ),
       pipelineFileDir: currentState.pipeline_file_dir,
+      // A resumed run keeps the source its definition was read from.
       ...((options.pipelineSource ?? currentState.pipeline_source)
         ? {
             pipelineSource:
@@ -1873,14 +1876,13 @@ function executeState(
         ? { inlinePipelineResource: options.inlinePipelineResource }
         : {}),
       secretEnv: options.secretEnv,
-      launchSecrets,
       runtime: options.runtime,
       repoPath: currentState.repo_path,
       executionCheckoutRoot: currentState.execution_checkout_root ?? null,
       scope: currentState.scope,
       target: currentState.target,
       modelConfig: currentState.model_config,
-      depth,
+      depth: options.depth,
       needs,
       inputs: currentState.inputs,
       canopy: buildCanopyFromState(currentState),
@@ -1929,17 +1931,24 @@ function executeState(
         ? {
             capacity: {
               gate: capacityGate,
+              // A host whose budget names a chat reserve shares its sandbox
+              // with chats (a worktree's or a Cowork project's, CAN-6672),
+              // and every run on it leaves the reserve to them.
               keepChatReserve: true,
             },
           }
         : {}),
     };
+    // A read-only job's variants run in sandboxes of their own where the
+    // runtime places them (a cloud runner, CAN-6892); elsewhere, here.
     const outputDir = getExecutionOutputDir(
       options.runtime.executionsDir,
       currentState.id,
     );
+    // A variant's own run (CAN-6892 part 2) runs the request its owner
+    // holds instead of its definition's job.
     const isolatedVariant = options.runtime.isolatedVariant;
-    if (isolatedVariant && depth === 0)
+    if (isolatedVariant && (options.depth ?? 0) === 0)
       return runIsolatedJobAsVariant(jobOptions, isolatedVariant, {
         outputDir,
       });
@@ -2045,6 +2054,9 @@ function executeState(
 
   const drainLiveResumes = async (settleFailures: boolean): Promise<void> => {
     while (liveResumeRequests.size > 0 || pendingLiveJobRuns.size > 0) {
+      // Invalid or stale resume requests are reported to their caller without
+      // failing an otherwise healthy execution. They still need to settle
+      // before finalization because accepted requests can enqueue job runs.
       await Promise.allSettled(Array.from(liveResumeRequests));
       const pendingRuns = Array.from(pendingLiveJobRuns);
       const results = await Promise.allSettled(pendingRuns);
@@ -2079,10 +2091,12 @@ function executeState(
     >,
   ): Promise<ExecutionState> => {
     authorization?.admitStart?.();
+    // CAN-9910: every live resume validates and prepares against the state
+    // the resumes queued before it saved, so two overlapping resumes never
+    // both consume one checkpoint or restore one the other consumed.
     let reasonsBeforeResume: PipelineStatusReason[] = [];
     const selectedJobIds = new Set<string>();
     const saveResume = persistQueue.then(async () => {
-      await assertPairedRunContinues(currentState, options.runtime);
       authorization?.admitStart?.();
       const staleStatusReasonId = statusReasonIds.find(
         (id) => !currentState.status_reasons.some((reason) => reason.id === id),
@@ -2116,6 +2130,7 @@ function executeState(
           `Cannot resume "${currentState.id}": execution is waiting for input answers`,
         );
       }
+      // A child's approval resumes with its own reason, not as this run's pause.
       const pauseReasonIds = new Set(
         currentState.status_reasons
           .filter(
@@ -2163,6 +2178,10 @@ function executeState(
         ...pauseResponses,
         ...implicitActionPauseResponses,
       ];
+      // Answers and reasons are applied to copies, and the run takes them only
+      // once both are, so a refusal of either leaves the run as it was. A job
+      // an answer requeued can still take a reason of the same resume, such as
+      // its child's approval beside its child's input (CAN-6868).
       let resumed: ExecutionState = currentState;
       const answeredJobIds = new Set<string>();
       if (allPauseResponses.length > 0) {
@@ -2204,7 +2223,9 @@ function executeState(
       if (initiationSource !== undefined) {
         snapshot.initiation_source = initiationSource;
       }
-      recordControlReceipt(snapshot, portalCommandId);
+      recordRemoteControlCommandReceipt(snapshot, portalCommandId);
+      // What this resume consumed and added, taken before the install
+      // yields: a sibling job may record its own pause meanwhile (CAN-9910).
       const pauseIds = new Set(
         currentState.pending_pauses.map((pause) => pause.id),
       );
@@ -2253,11 +2274,13 @@ function executeState(
       if (initiationSource !== undefined) {
         currentState.initiation_source = initiationSource;
       }
-      recordControlReceipt(currentState, portalCommandId);
+      recordRemoteControlCommandReceipt(currentState, portalCommandId);
       if (!fenced) emitEvent('execution.updated', cloneState(snapshot));
     });
     persistQueue = saveResume.catch(() => undefined);
     await saveResume;
+    // The resume is saved: agents paused on the checkpoints it consumed run
+    // again, so the host stops offering them as Ledger owners.
     await notePipelineLedgerResuming(
       options.runtime.pipelineLedger,
       currentState.id,
@@ -2268,6 +2291,7 @@ function executeState(
         `Execution "${currentState.id}" was cancelled before its paused jobs could resume`,
       );
     }
+    // Secrets are never persisted: the resumed and later jobs read them here.
     if (authorization?.secretEnv !== undefined)
       options.secretEnv = authorization.secretEnv;
     for (const jobId of Array.from(selectedJobIds)) {
@@ -2293,6 +2317,7 @@ function executeState(
       return handle.pauseForShutdown();
     },
     pauseForOwnerLoss: async () => {
+      // A pause already under way keeps its own reason.
       if (
         acceptingLiveResumes &&
         !abortController.signal.aborted &&
@@ -2307,6 +2332,7 @@ function executeState(
       return handle.pauseForShutdown();
     },
     pauseForCoreLoss: async () => {
+      // A pause already under way keeps its own reason.
       if (
         acceptingLiveResumes &&
         !abortController.signal.aborted &&
@@ -2326,6 +2352,7 @@ function executeState(
         return completionPromise;
       const deadlineAt = Date.now() + drainMs;
       if (rolloverPause) {
+        // A second checkpoint joins the first; it may only bring it forward.
         if (rolloverPause.stopped) {
           onCheckpoint?.();
           return completionPromise;
@@ -2437,6 +2464,7 @@ function executeState(
       portalCommandId,
       authorization,
     ) => {
+      // A run draining for a checkpoint starts no new work (CAN-6199).
       if (
         !acceptingLiveResumes ||
         abortController.signal.aborted ||
@@ -2505,6 +2533,7 @@ function executeState(
           abortExecution();
         }
       } catch {
+        // A failed read is retried on the next cancellation tick.
       } finally {
         cancelCheckInFlight = false;
       }
@@ -2536,11 +2565,8 @@ function executeState(
         completionResolve(cloneState(currentState));
         return;
       }
-      const refusal = await pairedStartRefusal(currentState, options.runtime);
-      if (refusal !== null) {
-        if (!abortController.signal.aborted) currentState.error = refusal;
-        abortExecution();
-      }
+      // Before any job: a run that still needs Google fails now, not hours
+      // later when its Google step is reached (CAN-6703).
       await assertGoogleAvailableForRun(
         currentState,
         options.runtime,
@@ -2621,6 +2647,8 @@ function executeState(
           group.conclusion = 'failure';
           group.error = error instanceof Error ? error.message : String(error);
           group.completed_at = new Date().toISOString();
+          // A matrix that names too many variants or a bad expression fails
+          // with a plain `Error`; any other class is the engine's (CAN-7118).
           if (executionFailureCode(error) !== 'Error') {
             currentState.failure_origin = 'engine';
             currentState.failure_code = reportExecutionEngineError(
@@ -2724,7 +2752,7 @@ function executeState(
             Object.entries(definition.env ?? {}).map(([key, value]) => [
               key,
               typeof value === 'string'
-                ? interpolateKeptText(value, expressionContext)
+                ? interpolateExpression(value, expressionContext)
                 : value,
             ]),
           ),
@@ -2961,6 +2989,8 @@ function executeState(
         await drainLiveResumes(false);
       }
 
+      // Close the resume gate before the final drain so no new recovery work
+      // can be accepted after the executor has decided to finalize.
       acceptingLiveResumes = false;
       await drainLiveResumes(abortController.signal.aborted);
 
@@ -2969,10 +2999,7 @@ function executeState(
         return;
       }
 
-      currentState.plan_hash_after = await hashPlanFile(
-        currentState,
-        options.runtime,
-      );
+      currentState.plan_hash_after = await hashPlanFile(currentState);
 
       if (shutdownJobs) {
         pauseInterruptedExecution(currentState, shutdownJobs);
@@ -3038,12 +3065,12 @@ function executeState(
         refreshAllJobGroups(currentState);
         currentState.report_outputs = collectReportOutputs(currentState);
         await persistState('execution.paused');
+        // A concurrent cancel remains durable until terminal settlement.
         completionResolve(cloneState(currentState));
         return;
       }
 
       if (abortController.signal.aborted) {
-        const childIds = childExecutionIdsOf(currentState);
         currentState.pending_pauses = [];
         markRemainingJobsCancelled(currentState);
         refreshAllJobGroups(currentState);
@@ -3054,25 +3081,16 @@ function executeState(
           notePlanPersistFailure(currentState, options.runtime, error);
         });
         currentState.report_outputs = collectReportOutputs(currentState);
-        await notePairedStop(currentState, options.runtime);
         currentState.status = 'cancelled';
         currentState.completed_at = new Date().toISOString();
         endExecutionPause(currentState, currentState.completed_at);
         currentState.pending_input = undefined;
         currentState.status_reasons = [];
-        if (childIds.length > 0)
-          await requestExecutionCancellation(
-            currentState.id,
-            options.runtime.executionsDir,
-            childIds,
-          );
         await persistState('execution.cancelled');
-        await finishLiveCancellation(
+        await clearExecutionCancellation(
           currentState.id,
-          options.runtime,
-          childIds.length > 0,
-          (child) => emitEvent('execution.cancelled', child),
-        );
+          options.runtime.executionsDir,
+        ).catch(() => undefined);
         completionResolve(cloneState(currentState));
         return;
       }
@@ -3170,10 +3188,9 @@ function executeState(
         completionResolve(cloneState(currentState));
         return;
       }
-      currentState.plan_hash_after = await hashPlanFile(
-        currentState,
-        options.runtime,
-      ).catch(() => undefined);
+      currentState.plan_hash_after = await hashPlanFile(currentState).catch(
+        () => undefined,
+      );
       await upsertTrackedPlanFromExecution(currentState, options.runtime).catch(
         (error: unknown) => {
           notePlanPersistFailure(currentState, options.runtime, error);
@@ -3182,6 +3199,10 @@ function executeState(
       currentState.report_outputs = collectReportOutputs(currentState);
       currentState.error =
         error instanceof Error ? error.message : String(error);
+      // The engine failed the run, not a step: kept and told by closed
+      // code only, never the error's text (CAN-7118). A plain `Error` is one
+      // of the engine's own refusals (a `continue_on_error` that is not a
+      // boolean, say): neither reported nor labelled engine, as in a step.
       if (
         !isRunStateSaveError(error) &&
         executionFailureCode(error) !== 'Error'
@@ -3202,12 +3223,18 @@ function executeState(
         () => null,
         (reason: unknown) => ({ reason }),
       );
+      // Its state could not be saved, so its event was not sent (CAN-7095):
+      // the run's hosts still learn that it failed, and why it was not
+      // saved, rather than keep showing it running, and the store is
+      // corrected once it can be written. A run that is another owner's, or
+      // fenced, is neither reported nor written from here.
       if (unsaved && !fenced && !isExecutionOwnerWriteRefusal(unsaved.reason)) {
         const failedState = cloneState(currentState);
         emitEvent('execution.failed', failedState);
         saveSettledStateLater({
           state: failedState,
           executionsDir: options.runtime.executionsDir,
+          // This run stops listening to the fence once it settles.
           abandoned: () => fenced || ownerFence.aborted,
         });
       }
@@ -3217,9 +3244,14 @@ function executeState(
       ).catch(() => {});
       completionReject(error);
     } finally {
+      // Preserve the existing lifecycle contract: completion waiters observe
+      // resource cleanup and onExecutionSettled before their promise resumes.
+      // The serialized writer may yield even when it has no queued work.
       resourceHandle?.unregister();
       stopExternalCancelPolling();
       ownerFence.removeEventListener('abort', stopFenced);
+      // A fenced run did not settle: the incarnation that took it owns its
+      // lifecycle and its temporary files.
       if (!fenced)
         options.runtime.lifecycle?.onExecutionSettled?.(currentState);
       await stateWriter.flush();
@@ -3319,10 +3351,7 @@ export async function executePipeline(
       planPersistFailureCode ??= code;
     },
   );
-  const rerunContext = await buildRerunContext(
-    executionOptions.eventData,
-    executionOptions.runtime,
-  );
+  const rerunContext = await buildRerunContext(executionOptions.eventData);
   const materializedEventData = await materializeEventData(
     executionOptions.eventData
       ? {
@@ -3344,6 +3373,8 @@ export async function executePipeline(
     getExecutionOutputDir(executionOptions.runtime.executionsDir, executionId),
     { recursive: true },
   );
+  // Created with the execution directory, once the start can no longer fail
+  // validation.
   if (globalWorkspaceDir !== undefined)
     await fsp.mkdir(globalWorkspaceDir, { recursive: true });
   const state = createInitialState(
@@ -3377,20 +3408,16 @@ export async function executePipeline(
       executionOptions.pipelinePackage.manifest,
     );
   }
-  state.plan_hash_before = await hashPlanFile(state, executionOptions.runtime);
+  state.plan_hash_before = await hashPlanFile(state);
+  // Checked before entering the save and re-checked under the execution write
+  // lock immediately before each atomic file install attempt (CAN-9910).
   executionOptions.admitStart?.();
-  const installed = await saveExecutionStateIfUnchanged(
-    state,
-    executionOptions.runtime.executionsDir,
-    executionOptions.createOnly ? null : undefined,
-    {
-      cancellation: 'clear_before',
-      ...(executionOptions.admitStart
-        ? { beforeInstall: executionOptions.admitStart }
-        : {}),
-    },
-  );
-  if (!installed) throw new Error(RUN_ID_IN_USE);
+  await saveExecutionState(state, executionOptions.runtime.executionsDir, {
+    cancellation: 'clear_before',
+    ...(executionOptions.admitStart
+      ? { beforeInstall: executionOptions.admitStart }
+      : {}),
+  });
   await executionOptions.beforeStart?.(cloneState(state));
   return executeState(state, executionOptions);
 }
@@ -3401,7 +3428,10 @@ export async function resumePipeline(
     pipelineId?: string;
   },
 ): Promise<ExecutionHandle> {
-  const stored = await loadReplayState(executionId, options);
+  const stored = await loadExecutionStateRevision(
+    executionId,
+    options.runtime.executionsDir,
+  );
   const loadedState = stored
     ? await resolveReplayLocation(stored.state, options.runtime)
     : null;
@@ -3599,11 +3629,9 @@ export async function resumePipeline(
   recoveredState.planId = loadedState.planId;
   recoveredState.initiation_source =
     options.initiationSource ?? loadedState.initiation_source;
-  recoveredState.initiator = replayInitiator(
-    loadedState.initiator,
-    options.initiator,
-  );
+  recoveredState.initiator = options.initiator ?? loadedState.initiator;
   recoveredState.agent_origin = options.agentOrigin ?? loadedState.agent_origin;
+  // A replay keeps every Bot that started the run and adds its own (CAN-10162).
   recoveredState.bot_mode_origins = unionStoredBotModeOrigins(
     loadedState.bot_mode_origins,
     options.botModeOrigins,
@@ -3621,21 +3649,32 @@ export async function resumePipeline(
     recoveredState.child_pipeline_authorizations =
       options.childPipelineAuthorizations;
   }
-  recordControlReceipt(recoveredState, options.portalCommandId);
+  recordRemoteControlCommandReceipt(recoveredState, options.portalCommandId);
   revokeReplayedSurvival(recoveredState);
+  // Checked before entering the save and re-checked under the execution write
+  // lock immediately before each atomic install / CAS retry attempt (CAN-9910).
   options.admitStart?.();
-  if (options.claimRevision !== undefined) {
-    await claimReplay(recoveredState, options);
-  } else {
-    const cancelledFirst = await installUnlessCancelled(
-      executionId,
-      options.runtime.executionsDir,
-      (expectedRevision) =>
-        installReplay(recoveredState, options, expectedRevision),
-      stored?.revision,
-    );
-    if (cancelledFirst) refuseSettled(cancelledFirst.status);
-  }
+  const cancelledFirst = await installUnlessCancelled(
+    executionId,
+    options.runtime.executionsDir,
+    (expectedRevision) =>
+      saveExecutionStateIfUnchanged(
+        recoveredState,
+        options.runtime.executionsDir,
+        expectedRevision,
+        {
+          cancellation: 'clear_before',
+          ...(options.admitStart ? { beforeInstall: options.admitStart } : {}),
+        },
+      ),
+    stored?.revision,
+  );
+  // A cancel that finalized the pause after it was read refuses this resume
+  // as one read after it would.
+  if (cancelledFirst) refuseSettled(cancelledFirst.status);
+  // The resume is saved: agents paused on the checkpoints it consumed run
+  // again, so the host stops offering them as Ledger owners. A nested
+  // pipeline's checkpoints are consumed when its own resume runs.
   await notePipelineLedgerResuming(
     options.runtime.pipelineLedger,
     executionId,
@@ -3667,20 +3706,34 @@ export async function retryPipelineExecution(
     | 'parentExecutionId'
     | 'parentStepId'
     | 'parentAttempt'
-  > & { readonly checkedSharedCopy?: Pipeline },
+  >,
 ): Promise<ExecutionHandle> {
-  const stored = await loadReplayState(executionId, options);
-  const loadedState = stored
-    ? await resolveReplayLocation(stored.state, options.runtime)
+  const storedState = await loadExecutionState(
+    executionId,
+    options.runtime.executionsDir,
+  );
+  const loadedState = storedState
+    ? await resolveReplayLocation(storedState, options.runtime)
     : null;
   if (!loadedState) {
     throw new PipelineExecutionNotFoundError(executionId);
   }
 
-  const retrySourceState = await sharedRetrySource(
-    loadedState,
-    options.checkedSharedCopy,
-  );
+  let retrySourceState = loadedState;
+  if (loadedState.shared_pipeline_source) {
+    const pipelineSnapshot = normalizePipeline(
+      await loadSharedPipelineSnapshotFromCache(loadedState),
+      { defaultShell: getDefaultShellTypeForCurrentProcess() },
+    );
+    retrySourceState = {
+      ...loadedState,
+      pipeline_snapshot: pipelineSnapshot,
+      job_definitions: rematerializeJobDefinitions(
+        loadedState,
+        pipelineSnapshot,
+      ),
+    };
+  }
   const replayTarget = await resolveReplayScopeAndTarget(
     retrySourceState,
     options,
@@ -3720,18 +3773,14 @@ export async function retryPipelineExecution(
       ? replayTarget.target.worktree_id
       : loadedState.worktree_id;
   retryState.planId = loadedState.planId;
-  retryState.plan_hash_before = await hashPlanFile(retryState, options.runtime);
+  retryState.plan_hash_before = await hashPlanFile(retryState);
   const pipelinePackageOverlay = await loadPipelinePackageExecutionOverlay(
     retryState.pipeline_package_snapshot,
   );
-  recordControlReceipt(retryState, options.portalCommandId);
+  recordRemoteControlCommandReceipt(retryState, options.portalCommandId);
   if (options.executionContext !== undefined)
     retryState.execution_context = options.executionContext;
-  if (options.initiator !== undefined)
-    retryState.initiator = replayInitiator(
-      loadedState.initiator,
-      options.initiator,
-    );
+  if (options.initiator !== undefined) retryState.initiator = options.initiator;
   if (options.agentOrigin !== undefined)
     retryState.agent_origin = options.agentOrigin;
   retryState.bot_mode_origins = unionStoredBotModeOrigins(
@@ -3743,14 +3792,12 @@ export async function retryPipelineExecution(
   if (options.childPipelineAuthorizations !== undefined)
     retryState.child_pipeline_authorizations =
       options.childPipelineAuthorizations;
-  await refuseRetryBesideRunningChild(
-    loadedState,
-    retryState,
-    options.runtime.executionsDir,
-  );
   revokeReplayedSurvival(retryState);
   options.admitStart?.();
-  await claimReplay(retryState, options);
+  await saveExecutionState(retryState, options.runtime.executionsDir, {
+    cancellation: 'clear_before',
+    ...(options.admitStart ? { beforeInstall: options.admitStart } : {}),
+  });
   return executeState(retryState, {
     ...options,
     executionId,
@@ -3777,9 +3824,12 @@ export async function retryMatrixJobExecution(
     | 'parentAttempt'
   >,
 ): Promise<ExecutionHandle> {
-  const stored = await loadReplayState(request.executionId, options);
-  const loadedState = stored
-    ? await resolveReplayLocation(stored.state, options.runtime)
+  const storedState = await loadExecutionState(
+    request.executionId,
+    options.runtime.executionsDir,
+  );
+  const loadedState = storedState
+    ? await resolveReplayLocation(storedState, options.runtime)
     : null;
   if (!loadedState) {
     throw new PipelineExecutionNotFoundError(request.executionId);
@@ -3809,14 +3859,10 @@ export async function retryMatrixJobExecution(
     options.repoPath,
     loadedState.repo_path,
   );
-  retryState.plan_hash_before = await hashPlanFile(retryState, options.runtime);
+  retryState.plan_hash_before = await hashPlanFile(retryState);
   if (options.executionContext !== undefined)
     retryState.execution_context = options.executionContext;
-  if (options.initiator !== undefined)
-    retryState.initiator = replayInitiator(
-      loadedState.initiator,
-      options.initiator,
-    );
+  if (options.initiator !== undefined) retryState.initiator = options.initiator;
   if (options.agentOrigin !== undefined)
     retryState.agent_origin = options.agentOrigin;
   retryState.bot_mode_origins = unionStoredBotModeOrigins(
@@ -3828,18 +3874,15 @@ export async function retryMatrixJobExecution(
   if (options.childPipelineAuthorizations !== undefined)
     retryState.child_pipeline_authorizations =
       options.childPipelineAuthorizations;
+  revokeReplayedSurvival(retryState);
+  options.admitStart?.();
+  await saveExecutionState(retryState, options.runtime.executionsDir, {
+    cancellation: 'clear_before',
+    ...(options.admitStart ? { beforeInstall: options.admitStart } : {}),
+  });
   const pipelinePackageOverlay = await loadPipelinePackageExecutionOverlay(
     retryState.pipeline_package_snapshot,
   );
-  recordControlReceipt(retryState, options.portalCommandId);
-  await refuseRetryBesideRunningChild(
-    loadedState,
-    retryState,
-    options.runtime.executionsDir,
-  );
-  revokeReplayedSurvival(retryState);
-  options.admitStart?.();
-  await claimReplay(retryState, options);
   return executeState(retryState, {
     ...options,
     executionId: request.executionId,
@@ -3890,9 +3933,7 @@ function buildRerunEventInput(
   state: ExecutionState,
 ): CanopyEventInput | undefined {
   if (state.event_name === 'task_ready') {
-    const task = state.rerun_context?.event_data?.task_ready;
-    const taskText = task?.task_text;
-    const planText = task?.plan_text;
+    const taskText = state.rerun_context?.event_data?.task_ready?.task_text;
     if (!taskText) {
       throw new Error(
         `Execution "${state.id}" cannot be rerun because its original task input was not preserved`,
@@ -3902,7 +3943,6 @@ function buildRerunEventInput(
     return {
       task_ready: {
         task_text: taskText,
-        ...(planText !== undefined && { plan_text: planText }),
       },
     };
   }
@@ -3945,9 +3985,12 @@ export async function rerunPipelineExecution(
     sharedPipelineSource?: ExecutionState['shared_pipeline_source'];
   },
 ): Promise<ExecutionHandle> {
-  const stored = await loadReplayState(sourceExecutionId, options);
-  const sourceState = stored
-    ? await resolveReplayLocation(stored.state, options.runtime)
+  const storedState = await loadExecutionState(
+    sourceExecutionId,
+    options.runtime.executionsDir,
+  );
+  const sourceState = storedState
+    ? await resolveReplayLocation(storedState, options.runtime)
     : null;
   if (!sourceState) {
     throw new PipelineExecutionNotFoundError(sourceExecutionId);
@@ -3967,6 +4010,7 @@ export async function rerunPipelineExecution(
     options.runtime.executionsDir,
     executionId,
   );
+  // Probe before the replay target creates a global run's scratch folder.
   let outputDirExisted = false;
   if (
     !options.sharedPipelineSource &&
@@ -3992,6 +4036,7 @@ export async function rerunPipelineExecution(
       pipeline_snapshot: rerunPipelineSnapshot,
     },
     options,
+    // A rerun is a new top-level run with its own folder.
     { executionId, parentExecutionId: undefined, prepareWorkspace: false },
   );
   const globalWorkspaceDir = await bindPipelineSandbox(
@@ -4054,16 +4099,19 @@ export async function rerunPipelineExecution(
       scope: replayTarget.scope,
       target: replayTarget.target,
       executionCheckoutRoot: replayExecutionCheckoutRoot(sourceState, options),
-      ...(sourceState.pipeline_file_dir !== stored?.state.pipeline_file_dir
+      ...(sourceState.pipeline_file_dir !== storedState?.pipeline_file_dir
         ? {
             pipelineFileDir:
               options.pipelineFileDir ?? sourceState.pipeline_file_dir,
           }
         : {}),
+      // A rerun resolves child workflows from the checkout the source run's
+      // definition came from (CAN-7513).
       ...(options.pipelineSource === undefined &&
       sourceState.pipeline_source !== undefined
         ? { pipelineSource: sourceState.pipeline_source }
         : {}),
+      // A rerun works in the source run's kept workspace (CAN-6317).
       ...(globalWorkspaceDir !== undefined &&
       globalWorkspaceDir !== topLevelScratch
         ? { globalWorkspaceDir }
@@ -4092,7 +4140,7 @@ export async function rerunPipelineExecution(
           : sourceState.worktree_id,
       initiationSource:
         options.initiationSource ?? sourceState.initiation_source,
-      initiator: replayInitiator(sourceState.initiator, options.initiator),
+      initiator: options.initiator ?? sourceState.initiator,
       agentOrigin: options.agentOrigin ?? sourceState.agent_origin,
       botModeOrigins: unionStoredBotModeOrigins(
         sourceState.bot_mode_origins,
@@ -4102,6 +4150,8 @@ export async function rerunPipelineExecution(
       runtime: options.runtime,
       sharedPipelineSource,
       curatedPipelineSource: sourceState.curated_pipeline_source,
+      // A rerun keeps the source run's asset paths unless main resolved them
+      // again for this run.
       ...(pipelineAssetContextFromOptions(options) === undefined &&
       sourceState.pipeline_assets
         ? {
@@ -4149,7 +4199,7 @@ export async function rerunPipelineExecution(
         ),
       });
   }
-  state.plan_hash_before = await hashPlanFile(state, options.runtime);
+  state.plan_hash_before = await hashPlanFile(state);
   let pipelinePackageOverlay: PipelinePackageCapabilityOverlay | undefined;
   try {
     pipelinePackageOverlay = await loadPipelinePackageExecutionOverlay(
@@ -4166,16 +4216,10 @@ export async function rerunPipelineExecution(
     throw error;
   }
   options.admitStart?.();
-  const installed = await saveExecutionStateIfUnchanged(
-    state,
-    options.runtime.executionsDir,
-    null,
-    {
-      cancellation: 'clear_before',
-      ...(options.admitStart ? { beforeInstall: options.admitStart } : {}),
-    },
-  );
-  if (!installed) throw new Error(RUN_ID_IN_USE);
+  await saveExecutionState(state, options.runtime.executionsDir, {
+    cancellation: 'clear_before',
+    ...(options.admitStart ? { beforeInstall: options.admitStart } : {}),
+  });
   return executeState(state, {
     ...options,
     executionId,
@@ -4190,10 +4234,16 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * The cancelled image of a paused or pending run: its unfinished jobs and
+ * input steps cancelled, its open pause window closed, and its reasons
+ * cleared. Completed steps, logs and child links stay.
+ */
 export function cancelPausedExecutionState(
   state: ExecutionState,
 ): ExecutionState {
   const cancelledState = cloneState(state);
+  // The incarnation that recorded a save failure reported it (CAN-7095).
   delete cancelledState.persist_failure_code;
   markPendingInputStepsCancelled(cancelledState);
   markRemainingJobsCancelled(cancelledState);
@@ -4201,16 +4251,31 @@ export function cancelPausedExecutionState(
   cancelledState.report_outputs = collectReportOutputs(cancelledState);
   cancelledState.status = 'cancelled';
   cancelledState.completed_at = new Date().toISOString();
+  // Cancelling from `paused` closes the open pause window, so the run's
+  // final duration never bills the wait as work.
   endExecutionPause(cancelledState, cancelledState.completed_at);
   cancelledState.pending_input = undefined;
   cancelledState.status_reasons = [];
   return cancelledState;
 }
 
+/** A run that has ended: success, failure or cancelled. */
 export function isTerminalExecutionStatus(
   status: ExecutionState['status'],
 ): boolean {
   return status === 'success' || status === 'failure' || status === 'cancelled';
+}
+
+/** The child runs a run's steps and reasons name. */
+export function childExecutionIdsOf(state: ExecutionState): string[] {
+  const ids = new Set<string>();
+  for (const job of Object.values(state.jobs))
+    for (const step of Object.values(job.steps))
+      if (step.child_execution_id) ids.add(step.child_execution_id);
+  for (const reason of state.status_reasons)
+    if (reason.source.child_execution_id)
+      ids.add(reason.source.child_execution_id);
+  return [...ids];
 }
 
 export async function cancelPipelineExecution(
@@ -4218,7 +4283,11 @@ export async function cancelPipelineExecution(
   runtime: ExecutionRuntime,
   options?: {
     allowRecoveredFallback?: boolean;
-    windowElapsed?: boolean;
+    /**
+     * Told of each child run, at any depth, that a paused run's cancel also
+     * cancelled, so its host can report it as it reports the run. A running
+     * child is only asked to stop and reports through its own executor.
+     */
     onDescendantSettled?: (state: ExecutionState) => void;
   },
 ): Promise<ExecutionState> {
@@ -4229,59 +4298,19 @@ export async function cancelPipelineExecution(
     allowRecoveredFallback,
     options?.onDescendantSettled,
     new Set([executionId]),
-    options?.windowElapsed ? 0 : CANCEL_WINDOW_POLLS,
   );
   if (
     !allowRecoveredFallback &&
     (settled.status === 'running' || settled.status === 'pending')
   ) {
+    // Archive teardown requires proof that the owning executor settled. Keep
+    // both its live state and durable cancellation marker intact so the live
+    // executor retains authority to publish its eventual terminal state.
     throw new Error(
       `Execution "${executionId}" did not settle after cancellation`,
     );
   }
   return settled;
-}
-
-export async function finishInterruptedCancellation(
-  executionId: string,
-  runtime: ExecutionRuntime,
-): Promise<void> {
-  const state = await settleCancelledExecution(
-    executionId,
-    runtime,
-    true,
-    undefined,
-    new Set([executionId]),
-    0,
-    { interruptedOnly: true },
-  );
-  if (state.status === 'paused' || state.status === 'pending')
-    throw new Error(
-      `Execution "${executionId}" did not settle after cancellation`,
-    );
-}
-
-async function finishLiveCancellation(
-  executionId: string,
-  runtime: ExecutionRuntime,
-  hasChildren: boolean,
-  onDescendantSettled: (state: ExecutionState) => void,
-): Promise<void> {
-  try {
-    if (hasChildren)
-      await settleCancelledExecution(
-        executionId,
-        runtime,
-        true,
-        onDescendantSettled,
-        new Set([executionId]),
-        CANCEL_WINDOW_POLLS,
-        { interruptedOnly: true },
-      );
-    else await clearExecutionCancellation(executionId, runtime.executionsDir);
-  } catch (error) {
-    reportExecutionEngineError(runtime, error, 'execution');
-  }
 }
 
 async function settleCancelledExecution(
@@ -4290,14 +4319,12 @@ async function settleCancelledExecution(
   allowRecoveredFallback: boolean,
   onDescendantSettled: ((state: ExecutionState) => void) | undefined,
   visited: Set<string>,
-  polls: number,
-  {
-    waitForLive = true,
-    interruptedOnly = false,
-  }: {
-    readonly waitForLive?: boolean;
-    readonly interruptedOnly?: boolean;
-  } = {},
+  /**
+   * False for a cascaded child: a paused or pending child is finalized, and a
+   * running one is only asked to stop, so the parent's cancel never waits on
+   * it. Its own executor settles it from the request.
+   */
+  waitForLive = true,
 ): Promise<ExecutionState> {
   const loadedState = await loadExecutionState(
     executionId,
@@ -4307,94 +4334,16 @@ async function settleCancelledExecution(
     throw new PipelineExecutionNotFoundError(executionId);
   }
 
-  const isUnfinishedChild = async (childId: string): Promise<boolean> => {
-    try {
-      const child = await loadExecutionState(childId, runtime.executionsDir);
-      return (
-        child?.parent_execution_id === executionId &&
-        !isTerminalExecutionStatus(child.status)
-      );
-    } catch (error) {
-      reportExecutionEngineError(runtime, error, 'execution');
-      return true;
-    }
-  };
-  const finishEnding = async (childIds: readonly string[]): Promise<void> => {
-    await cancelUnfinishedChildren(childIds);
-    for (const childId of childIds)
-      if (await isUnfinishedChild(childId)) return;
-    await finishExecutionCancellation(
-      executionId,
-      runtime.executionsDir,
-      (ended) => cleanupExecutionTempDir(ended, runtime),
-    );
-  };
-  const cancelUnfinishedChildren = async (
-    childIds: readonly string[],
-  ): Promise<void> => {
-    for (const childId of childIds) {
-      if (visited.has(childId)) continue;
-      visited.add(childId);
-      try {
-        const child = await loadExecutionState(childId, runtime.executionsDir);
-        if (
-          !child ||
-          child.parent_execution_id !== executionId ||
-          (isTerminalExecutionStatus(child.status) &&
-            !(
-              child.status === 'cancelled' &&
-              (await readEndingChildren(childId, runtime.executionsDir))
-            ))
-        )
-          continue;
-        const orphaned = await isKnownOrphanedExecution(child);
-        const settledChild = await settleCancelledExecution(
-          childId,
-          runtime,
-          allowRecoveredFallback || orphaned,
-          onDescendantSettled,
-          visited,
-          orphaned ? 0 : polls,
-          { waitForLive: orphaned },
-        );
-        if (settledChild.status === 'cancelled')
-          onDescendantSettled?.(settledChild);
-      } catch (error) {
-        reportExecutionEngineError(runtime, error, 'execution');
-        await requestExecutionCancellation(
-          childId,
-          runtime.executionsDir,
-        ).catch((requestError: unknown) => {
-          reportExecutionEngineError(runtime, requestError, 'execution');
-        });
-      }
-    }
-  };
-
   if (loadedState.status === 'cancelled') {
-    const childIds = await readEndingChildren(
-      executionId,
-      runtime.executionsDir,
-    );
-    if (childIds) await finishEnding(childIds);
-    else if (!interruptedOnly)
-      await clearExecutionCancellation(executionId, runtime.executionsDir);
+    await clearExecutionCancellation(executionId, runtime.executionsDir);
     return loadedState;
   }
-  if (
-    interruptedOnly &&
-    (!(await readEndingChildren(executionId, runtime.executionsDir)) ||
-      (loadedState.status === 'running' &&
-        !(await isKnownOrphanedExecution(loadedState))))
-  )
-    return loadedState;
 
   if (loadedState.status === 'success' || loadedState.status === 'failure') {
     await clearExecutionCancellation(executionId, runtime.executionsDir);
     return loadedState;
   }
 
-  let requested = interruptedOnly;
   const finalizePaused = async (): Promise<ExecutionState | undefined> => {
     const observed = await loadExecutionStateRevision(
       executionId,
@@ -4405,53 +4354,80 @@ async function settleCancelledExecution(
     if (loadedState.status !== 'paused' && loadedState.status !== 'pending')
       return undefined;
     const cancelledState = cancelPausedExecutionState(loadedState);
-    await notePairedStop(cancelledState, runtime);
-    const childIds = childExecutionIdsOf(loadedState);
     try {
-      await requestExecutionCancellation(
-        executionId,
-        runtime.executionsDir,
-        childIds,
-      );
       if (
         !(await saveExecutionStateIfUnchanged(
           cancelledState,
           runtime.executionsDir,
           observed.revision,
-          { durable: true },
+          {
+            cancellation: 'clear_after',
+            durable: true,
+          },
         ))
       )
         return undefined;
+      runtime.lifecycle?.onExecutionStart?.(loadedState);
+      runtime.lifecycle?.onExecutionSettled?.(cancelledState);
+      await cleanupExecutionTempDir(cancelledState, runtime);
     } catch (error) {
-      if (isExecutionStateWriteRefusal(error, 'owned_by_other_process'))
-        return undefined;
-      const saved = await loadExecutionState(
-        executionId,
-        runtime.executionsDir,
-      ).catch(() => null);
-      if (!requested && saved?.status !== 'cancelled')
-        await clearExecutionCancellation(
-          executionId,
-          runtime.executionsDir,
-        ).catch(() => undefined);
-      throw error;
+      if (!isExecutionStateWriteRefusal(error, 'owned_by_other_process'))
+        throw error;
+      return undefined;
     }
-    runtime.lifecycle?.onExecutionStart?.(loadedState);
-    runtime.lifecycle?.onExecutionSettled?.(cancelledState);
-    await finishEnding(childIds);
+    await cancelUnfinishedChildren(loadedState);
     return cancelledState;
+  };
+  // A paused run's child waits on its parent; once the parent is cancelled
+  // nothing could take its result, so it is cancelled too (any depth).
+  const cancelUnfinishedChildren = async (
+    parent: ExecutionState,
+  ): Promise<void> => {
+    for (const childId of childExecutionIdsOf(parent)) {
+      if (visited.has(childId)) continue;
+      visited.add(childId);
+      // The parent's cancel stands whatever its child's does; a child that
+      // cannot be read or cancelled stays as it is, visible, and is reported.
+      try {
+        const child = await loadExecutionState(childId, runtime.executionsDir);
+        if (
+          !child ||
+          child.parent_execution_id !== parent.id ||
+          isTerminalExecutionStatus(child.status)
+        )
+          continue;
+        const settledChild = await settleCancelledExecution(
+          childId,
+          runtime,
+          allowRecoveredFallback,
+          onDescendantSettled,
+          visited,
+          false,
+        );
+        if (settledChild.status === 'cancelled')
+          onDescendantSettled?.(settledChild);
+      } catch (error) {
+        reportExecutionEngineError(runtime, error, 'execution');
+        // Its durable request stays, so the next orphan recovery or cancel
+        // of that child settles it.
+        await requestExecutionCancellation(
+          childId,
+          runtime.executionsDir,
+        ).catch((requestError: unknown) => {
+          reportExecutionEngineError(runtime, requestError, 'execution');
+        });
+      }
+    }
   };
   if (loadedState.status === 'paused' || loadedState.status === 'pending') {
     const cancelled = await finalizePaused();
     if (cancelled) return cancelled;
-    if (interruptedOnly) return loadedState;
   }
 
   await requestExecutionCancellation(executionId, runtime.executionsDir);
-  requested = true;
   if (!waitForLive) return loadedState;
 
-  for (let attempt = 0; attempt < polls; attempt += 1) {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
     await sleep(EXTERNAL_CANCEL_POLL_MS);
     const currentState = await loadExecutionState(
       executionId,
@@ -4460,6 +4436,8 @@ async function settleCancelledExecution(
     if (!currentState) {
       throw new PipelineExecutionNotFoundError(executionId);
     }
+    // A checkpoint may finish after the initial running read. Finalize that
+    // pause under the same owner and revision fences, not a stale snapshot.
     if (currentState.status === 'paused' || currentState.status === 'pending') {
       const cancelled = await finalizePaused();
       if (cancelled) return cancelled;
@@ -4486,6 +4464,8 @@ async function settleCancelledExecution(
   if (latestState.status === 'paused') {
     const cancelled = await finalizePaused();
     if (cancelled) return cancelled;
+    // A foreign owner or concurrent resume keeps the newer revision. Report
+    // its actual state without withdrawing the durable cancellation request.
     const current = await loadExecutionState(
       executionId,
       runtime.executionsDir,
@@ -4496,23 +4476,25 @@ async function settleCancelledExecution(
 
   if (latestState.status === 'running' || latestState.status === 'pending') {
     if (!allowRecoveredFallback) return latestState;
+    // A running owner in another live process keeps authority over its state.
+    // Its durable cancellation request stays in place; once that process exits,
+    // orphan recovery or a later cancel settles the run. An owner in this process
+    // may still be force-finalized after the cooperative window.
     const cancelledState = cancelRecoveredExecutionState(latestState);
-    await notePairedStop(cancelledState, runtime);
-    const childIds = childExecutionIdsOf(latestState);
     try {
-      await requestExecutionCancellation(
-        executionId,
-        runtime.executionsDir,
-        childIds,
-      );
       if (
         !(await saveExecutionStateIfUnchanged(
           cancelledState,
           runtime.executionsDir,
           latest.revision,
-          { durable: true },
+          {
+            cancellation: 'clear_after',
+            durable: true,
+          },
         ))
       ) {
+        // A resumed/re-checkpointed incarnation keeps its state and the
+        // cancellation marker; a stale recovered image cannot replace it.
         const current = await loadExecutionState(
           executionId,
           runtime.executionsDir,
@@ -4527,7 +4509,7 @@ async function settleCancelledExecution(
     }
     runtime.lifecycle?.onExecutionStart?.(latestState);
     runtime.lifecycle?.onExecutionSettled?.(cancelledState);
-    await finishEnding(childIds);
+    await cleanupExecutionTempDir(cancelledState, runtime);
     return cancelledState;
   }
 

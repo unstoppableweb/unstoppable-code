@@ -13,11 +13,21 @@ import type { ChatTab } from '@/stores/chat/types';
 import { workspaceReadinessIssueKey } from '@/lib/workspaceReadinessIssueKey';
 import { shouldShowWorktreeMergedState } from '@/lib/worktreeMergedState';
 
+/**
+ * Store-free helpers for launched readiness fixes (CAN-5500). A record is a
+ * renderer UI projection of "this readiness issue was launched into that
+ * worktree chat"; the worktree, PR, chat and audit data it points at stay
+ * main-owned and authoritative. A record proves a destination exists, never
+ * that the agent succeeded.
+ */
 export interface LaunchedReadinessFix {
   workspaceId: string;
+  /** `workspaceReadinessIssueKey(issue)`. */
   issueKey: string;
   issueCode: WorkspaceReadinessIssueCode;
+  /** Audited worktree the fix branched from; absent for the reference checkout. */
   baseWorktreeId?: string;
+  /** The launched fix worktree. */
   worktreeId: string;
   chatId: string;
   launchedAt: string;
@@ -43,12 +53,29 @@ export type LaunchedReadinessFixes = Readonly<
   Record<string, LaunchedReadinessFix>
 >;
 
+/**
+ * Scoped identity of one launch: workspace, audit target and issue. A JSON
+ * tuple cannot collide on delimiters, and `null` for the reference checkout
+ * cannot collide with any worktree id.
+ */
 export function workspaceReadinessLaunchKey(
   workspaceId: string,
   baseWorktreeId: string | undefined,
   issueKey: string,
 ): string {
   return JSON.stringify([workspaceId, baseWorktreeId ?? null, issueKey]);
+}
+
+export function workspaceReadinessLaunchKeyForIssue(
+  workspaceId: string,
+  baseWorktreeId: string | undefined,
+  issue: WorkspaceReadinessIssue,
+): string {
+  return workspaceReadinessLaunchKey(
+    workspaceId,
+    baseWorktreeId,
+    workspaceReadinessIssueKey(issue),
+  );
 }
 
 export function launchedReadinessFixKey(record: LaunchedReadinessFix): string {
@@ -59,6 +86,7 @@ export function launchedReadinessFixKey(record: LaunchedReadinessFix): string {
   );
 }
 
+/** Whether two records are the same launch, not merely the same issue. */
 export function isSameLaunchedReadinessFix(
   left: LaunchedReadinessFix,
   right: LaunchedReadinessFix,
@@ -116,6 +144,11 @@ function parseRecord(value: unknown): LaunchedReadinessFix | null {
   };
 }
 
+/**
+ * Reads the stored container. Malformed JSON, an unsupported version or a bad
+ * container yields no records; malformed records are skipped individually.
+ * Never throws.
+ */
 export function parseLaunchedReadinessFixes(
   raw: string | null,
 ): LaunchedReadinessFixes {
@@ -150,6 +183,7 @@ export function serializeLaunchedReadinessFixes(
   });
 }
 
+/** Records launched from one audit target, keyed like the store. */
 export function launchedReadinessFixesForTarget(
   records: LaunchedReadinessFixes,
   workspaceId: string,
@@ -168,6 +202,11 @@ export function launchedReadinessFixesForTarget(
   );
 }
 
+/**
+ * Records a successful, complete audit of their exact target no longer
+ * reports. Pass the snapshot taken when the audit began so a launch written
+ * during the audit is never judged against an older result.
+ */
 export function resolvedLaunchedReadinessFixes(
   snapshot: readonly LaunchedReadinessFix[],
   reportedIssues: readonly WorkspaceReadinessIssue[],
@@ -178,21 +217,30 @@ export function resolvedLaunchedReadinessFixes(
 
 export interface WorkspaceReadinessLaunchInventory {
   projects: readonly SidebarItem[];
+  /** Last successful list before optimistic renderer removals. */
   completeProjects?: readonly SidebarItem[];
+  /** When that read began; older reads cannot retire a newer launch. */
   readStartedAt?: number;
+  /** The latest projects list read succeeded and no reload is in flight. */
   complete: boolean;
+  /** Workspaces whose last load failed; their rows are last-known, not current. */
   failedWorkspaceIds: ReadonlySet<string>;
+  /** Live PR status by `${workspaceId}/${worktreeId}`; absent falls back to the persisted snapshot. */
   prStatuses: Readonly<Record<string, WorktreePrStatus | null>>;
 }
 
 export interface SavedReadinessLaunchIdentity {
+  /** The existing storage key; it is never rebuilt from a current row ID. */
   key: string;
+  /** The persisted record exactly as saved. */
   record: LaunchedReadinessFix;
 }
 
 export interface CurrentReadinessLaunchRoute {
   workspaceId: string;
+  /** Current base row ID when the saved base row is still present. */
   baseWorktreeId?: string;
+  /** Current launched-worktree row ID. */
   worktreeId: string;
   worktree: WorktreeData;
 }
@@ -205,6 +253,11 @@ export type WorkspaceReadinessLaunchResolution =
     }
   | { kind: 'not-live'; saved: SavedReadinessLaunchIdentity };
 
+/**
+ * One inventory's saved-reference index. Construct once for a component or
+ * selector pass, then use it to resolve records and base-target keys without
+ * scanning every worktree per launch.
+ */
 export interface WorkspaceReadinessLaunchResolver {
   findWorktree(
     workspaceId: string,
@@ -227,6 +280,11 @@ export interface WorkspaceReadinessLaunchResolver {
   ): readonly WorkspaceReadinessLaunchResolution[];
 }
 
+/**
+ * Indexes both current IDs and the browser-safe IDs saved by records. The
+ * stored record/key remain untouched; only the returned route uses live row
+ * IDs.
+ */
 export function createWorkspaceReadinessLaunchResolver(
   projects: readonly SidebarItem[],
 ): WorkspaceReadinessLaunchResolver {
@@ -330,6 +388,7 @@ export function createWorkspaceReadinessLaunchResolver(
   };
 }
 
+/** Where a launch routes: its current row when listed, else its saved destination. */
 export function readinessLaunchRoute(
   launch: WorkspaceReadinessLaunchResolution,
 ): { workspaceId: string; worktreeId: string } {
@@ -344,6 +403,20 @@ export function readinessLaunchRoute(
       };
 }
 
+export function findLaunchWorktree(
+  projects: readonly SidebarItem[],
+  workspaceId: string,
+  worktreeId: string,
+): WorktreeData | undefined {
+  const resolver = createWorkspaceReadinessLaunchResolver(projects);
+  return resolver.findWorktree(workspaceId, worktreeId);
+}
+
+/**
+ * Whether authoritative evidence retires a record: its workspace or fix
+ * worktree is absent from a complete list, or the fix worktree merged. A
+ * loading, failed or partial list never establishes absence.
+ */
 export function isLaunchedReadinessFixObsolete(
   record: LaunchedReadinessFix,
   inventory: WorkspaceReadinessLaunchInventory,
@@ -396,11 +469,19 @@ export interface LaunchedReadinessFixStatusInput {
         | 'pendingUserMessages'
       >
     | undefined;
+  /** The fix worktree's chat tabs have hydrated in this renderer. */
   chatsHydrated: boolean;
+  /** The launcher's send for this record has not settled yet. */
   sendPending: boolean;
+  /** The launcher's send for this record failed. */
   sendFailed: boolean;
 }
 
+/**
+ * Display state for a retained record. Persisted identity is trusted; running
+ * status is not, so an unhydrated chat after a restart reads as `unknown`
+ * rather than idle.
+ */
 export function resolveLaunchedReadinessFixStatus({
   worktree,
   tab,
@@ -425,6 +506,7 @@ export function resolveLaunchedReadinessFixStatus({
   return chatsHydrated ? 'chat-missing' : 'unknown';
 }
 
+/** Short noun naming what a launched fix configures. */
 export function workspaceReadinessLaunchNoun(
   issue: Pick<WorkspaceReadinessIssue, 'code' | 'title'>,
 ): string {
@@ -440,6 +522,7 @@ export function workspaceReadinessLaunchNoun(
   }
 }
 
+/** The worktree's nonempty label, otherwise its branch name. */
 export function launchDestinationLabel(
   worktree: Pick<WorktreeData, 'label' | 'branchName'> | undefined,
 ): string | undefined {

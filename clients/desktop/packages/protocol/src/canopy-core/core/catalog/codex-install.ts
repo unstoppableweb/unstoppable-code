@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+// Provider paths and app-server responses stay on the owning host. The peer
+// names a checked listing by digest, never by a supplied filesystem path.
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const name = z
   .string()
@@ -16,6 +18,8 @@ export const CodexPluginCommandSchema = z.discriminatedUnion('kind', [
     kind: z.literal('install'),
     pluginName: name,
     marketplace: digest,
+    // A managed marketplace/add checks the registration alone. A list-based
+    // decision also pins the selected provider row, including its version.
     listing: digest.optional(),
   }),
   z.strictObject({ ...attempt, kind: z.literal('uninstall'), pluginId: name }),

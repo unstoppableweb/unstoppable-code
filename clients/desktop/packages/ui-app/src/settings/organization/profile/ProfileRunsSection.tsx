@@ -17,11 +17,22 @@ import { useMemberUsage } from './useMemberUsage';
 interface ProfileRunsSectionProps {
   orgId: string;
   userId: string;
+  /**
+   * Whether the viewer clears the org's `usageStatsMinRole`. When false the
+   * whole tab is the restricted notice — runs are cost data and stay gated.
+   */
   viewerCanViewStats: boolean;
+  /** Owners with the transcript browser on get a transcript link per row. */
   viewerCanViewTranscripts?: boolean;
   memberName: string;
 }
 
+/**
+ * Runs tab: the subject's most expensive agent runs for a selectable range,
+ * gated on the org's usage-stats threshold (same gate as the Overview headline
+ * stats). This is the deeper cost breakdown that used to sit on the Overview
+ * before the activity feed took that spot.
+ */
 export function ProfileRunsSection({
   orgId,
   userId,

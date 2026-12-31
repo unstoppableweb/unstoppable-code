@@ -25,15 +25,30 @@ import {
   type CoreClientWindowRight,
 } from '@canopy/protocol/canopy-core';
 
+/** How long an issued ticket can be presented; checked on presentation only. */
 const WINDOW_TICKET_TTL_MS = 60_000;
+/** Unpresented tickets one issuing lease may hold at once. */
 const WINDOW_MAX_OUTSTANDING_TICKETS = 16;
+/** Issue replies kept per lease for keyed replay; the oldest goes first. */
 const MAX_ISSUE_REPLAYS = 64;
+/** Window instances one lease may hold, and terminals one window may be granted. */
 const WINDOW_MAX_PER_LEASE = 256;
 const WINDOW_MAX_GRANTS = 1024;
+/**
+ * Attachments one window may hold at once: room for the renderer's budget of
+ * 6, while two windows still fit the 16 host slots main's mirror of up to 48
+ * terminals leaves free.
+ */
 const WINDOW_MAX_ATTACHMENTS = 8;
 
 const WINDOW_PRINCIPAL_PREFIX = 'desktop-window:';
 
+/**
+ * Everything a window connection is served (CAN-8039): attach, write and
+ * resize on the terminals it is granted, dropping its own attachments
+ * (CAN-8067), runtime reads, and its own lease. Not create, kill, release,
+ * restore, get, list, events, the record, tools or window admission itself.
+ */
 export const WINDOW_OPERATIONS: ReadonlySet<string> = new Set([
   'worker.terminal.attach',
   'worker.terminal.write',
@@ -46,14 +61,24 @@ export const WINDOW_OPERATIONS: ReadonlySet<string> = new Set([
   'core.client.lease.release',
   'core.client.capabilities.register',
 ]);
+// Note: approval-pending operations are NOT in WINDOW_OPERATIONS.
+// All approval interactions go through the main-process IPC bridge
+// (CAN-6995 S4); windows never call the daemon approval broker directly.
 
 const WINDOW_CALLER_GRANTS: ReadonlySet<string> = new Set([
   'core.runtime.read',
   'core.client.manage',
   WORKER_TERMINAL_GRANTS.read,
   WORKER_TERMINAL_GRANTS.write,
+  // Approval grants are intentionally absent; they are scoped to the main
+  // desktop peer only (connectionCaller). Windows use the IPC bridge.
 ]);
 
+/**
+ * The caller a window connection runs as: the caller its connection would
+ * otherwise get, narrowed to the window grants it already holds, so a ticket
+ * never adds a right. The guard then limits it to its granted terminals.
+ */
 export function windowConnectionCaller(
   base: CanopyCallerDescriptor,
   { windowInstanceId }: CanopyControlWindowIdentity,
@@ -76,6 +101,7 @@ function denied(): CanopyOperationError {
   return new CanopyOperationError(DENIED);
 }
 
+// Code-free, as the control plane's own lease refusals are.
 function leaseRequired(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'not_found',
@@ -128,16 +154,22 @@ interface IssueReplay {
 }
 
 interface DaemonWindowAdmission {
+  /** Serves `core.client.window.*` on the daemon's core. */
   readonly module: RuntimeModule;
+  /** The control plane's `windowTickets` option. */
   readonly tickets: CanopyWindowTicketVerifier;
+  /** Refuses a window's forwarded write or resize without its right. */
   readonly instructionGuard: (
     ...args: Parameters<RuntimeInstructionGuard>
   ) => void;
+  /** Refuses a window's forwarded attach without its right, and ends it on revoke. */
   readonly streamGuard: RuntimeStreamGuard;
+  /** A client lease ended: its tickets and every window it issued end. */
   leaseEnded(leaseId: string): void;
 }
 
 interface DaemonWindowAdmissionOptions {
+  /** Test seam; production presents tickets for {@link WINDOW_TICKET_TTL_MS}. */
   readonly ticketTtlMs?: number;
   readonly now?: () => number;
 }
@@ -161,6 +193,15 @@ const RIGHT_FOR: Readonly<Record<string, CoreClientWindowRight>> = {
   'worker.terminal.attach': 'attach',
 };
 
+/**
+ * The daemon's window admission (CAN-8039). Electron main's ordinary
+ * connection issues single-use tickets and grants each window rights on
+ * specific terminals; both belong to the issuing client lease. A ticket
+ * admits one connection as `desktop-window:<windowInstanceId>`. Grants are
+ * keyed by window instance, so a reconnecting window needs a new ticket but
+ * keeps its grants. Only window principals are checked; every other caller
+ * passes unchanged. Tickets expire on presentation, with no timer.
+ */
 export function createDaemonWindowAdmission(
   options: DaemonWindowAdmissionOptions = {},
 ): DaemonWindowAdmission {
@@ -172,10 +213,12 @@ export function createDaemonWindowAdmission(
   const endedListeners = new Set<(windowInstanceId: string) => void>();
 
   const leaseOf = (context: CanopyHandlerContext): string => {
+    // The host binds these operations to a lease; refused without one.
     if (!context.lease) throw leaseRequired();
     return context.lease.leaseId;
   };
 
+  /** This lease's window, created on first use; another lease's is refused. */
   const ownWindow = (
     leaseId: string,
     windowInstanceId: string,
@@ -258,6 +301,7 @@ export function createDaemonWindowAdmission(
       if (at >= ticket.expiresAt) tickets.delete(ticketId);
       else outstanding += 1;
     }
+    // Checked first, so a refused issue claims no window instance.
     if (outstanding >= WINDOW_MAX_OUTSTANDING_TICKETS)
       throw exhausted('Too many window tickets wait to be presented.');
     ownWindow(leaseId, params.windowInstanceId);
@@ -294,12 +338,16 @@ export function createDaemonWindowAdmission(
     params: CoreClientWindowGrantParams,
   ): { grantId: string } => {
     const record = ownWindow(leaseId, params.windowInstanceId);
+    // Exactly the rights main asks for: the daemon can't tell a Claude
+    // terminal from a shell (a restored one reads `interactive`), so Q-F's
+    // attach-and-resize-only rule is main's grant policy, not checked here.
     const rights = new Set(params.rights);
     const existing = record.grants.get(params.terminalId);
     if (!existing && record.grants.size >= WINDOW_MAX_GRANTS)
       throw exhausted('This window holds too many terminal grants.');
     const grantId = existing?.grantId ?? randomUUID();
     record.grants.set(params.terminalId, { grantId, rights });
+    // A narrowed grant ends the attachments it no longer allows.
     if (!rights.has('attach'))
       endAttachments(
         record,
@@ -358,6 +406,7 @@ export function createDaemonWindowAdmission(
         if (!parsed.success) return null;
         const ticket = tickets.get(parsed.data.ticketId);
         if (!ticket) return null;
+        // Single use: consumed whatever the outcome.
         tickets.delete(parsed.data.ticketId);
         const secret = Buffer.from(parsed.data.secret);
         if (
@@ -398,6 +447,7 @@ export function createDaemonWindowAdmission(
         throw denied();
       const record = windows.get(windowInstanceId);
       if (!record) throw denied();
+      // Never retried blindly: room frees only when this window ends one.
       if (record.attachments.size >= WINDOW_MAX_ATTACHMENTS)
         throw exhausted('This window has too many terminal attachments.');
       const attachment: Attachment = {

@@ -11,6 +11,7 @@ interface InstalledShareSource {
   readonly contentHash: string | undefined;
 }
 
+/** One source per receipted shared copy, deduplicated by share. */
 function installedShareSources(
   skills: readonly Pick<
     InstalledSkillInfo,
@@ -45,6 +46,13 @@ function canReadSharedSkills(
   );
 }
 
+/**
+ * Current source hashes of receipted shared skill copies (CAN-5309), keyed by
+ * share id, so a Customize row can show the same Update available as the
+ * installed detail (`useInstalledShareProvenance`). Re-resolves when a receipt
+ * advances, the account changes or the workspace context switches. A failed
+ * read, a signed-out account or a missing capability leaves the share out.
+ */
 export function useInstalledShareSourceHashes(
   skills: readonly Pick<
     InstalledSkillInfo,
@@ -62,6 +70,7 @@ export function useInstalledShareSourceHashes(
   const sources = installedShareSources(skills);
   const sourcesRef = useRef(sources);
   sourcesRef.current = sources;
+  // Receipt hashes are in the key, so a committed update reads again.
   const sourcesKey = JSON.stringify(sources);
   const canRead = canReadSharedSkills(account);
   const scopeKey = `${account?.account?.id ?? ''}|${accountEpoch}|${contextKey}|${canRead}`;
@@ -71,6 +80,8 @@ export function useInstalledShareSourceHashes(
     let cancelled = false;
     const scopeChanged = scopeRef.current !== scopeKey;
     scopeRef.current = scopeKey;
+    // A new account or context starts empty. A changed source list keeps the
+    // hashes still listed while it reads again, so other rows' pills stay.
     const listed = new Set(sourcesRef.current.map((s) => s.remoteId));
     setHashes((prev) => {
       const kept = scopeChanged

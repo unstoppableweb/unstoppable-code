@@ -42,6 +42,7 @@ function areClaudeModsSkippedEntries(value: unknown[]): boolean {
   return true;
 }
 
+/** Validate the path-free persisted Claude Mods skipped block shape. */
 export function isClaudeModsSkippedBlock(
   value: unknown,
 ): value is ClaudeModsSkippedBlock {

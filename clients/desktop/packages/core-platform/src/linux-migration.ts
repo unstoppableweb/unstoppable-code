@@ -29,12 +29,16 @@ import {
   type OwnedChildLaunch,
 } from './supervision/owned-child';
 
+/** No runtime flag or package-check exit can open production admission. */
 export const LINUX_MIGRATION_PRODUCTION_ENABLED = false;
+// No CAN-5762 runAsNode entry: packaging asserts the shipped executable's
+// RunAsNode fuse is off (scripts/lib/desktop-node-fuses.mjs).
 export const LINUX_MIGRATION_PRODUCTION_BLOCKERS = Object.freeze([
   'V6 genuine signed-package and authenticated update qualification',
   'V6 bidirectional admission and session/root binding',
 ]);
 
+/** Candidate form only: no genuine production package is qualified by L3. */
 export const LINUX_MIGRATION_INSTALL_FORM = 'system-deb' as const;
 type Role = 'launcher' | 'daemon';
 type Member = 'launcher' | 'daemon' | 'code' | 'native' | 'peer';
@@ -50,12 +54,14 @@ export type PreparedLinuxMigrationPackage =
   HostLocalCapability<'package-admission'>;
 
 export interface LinuxMigrationQualificationPolicy {
+  /** Test injection, never an installed sidecar or a product eligibility claim. */
   readonly source: 'injected-test-policy';
   readonly installForm: string;
   readonly packageReport: unknown;
   readonly expectations: PreparedLinuxMigrationTrust['expectations'];
   readonly files: Readonly<Record<Member, PinSpec>>;
   readonly argv: Readonly<Record<Role, readonly string[]>>;
+  /** Host-owned authenticated update observation in the eventual V6 producer. */
   readonly current: () => boolean;
 }
 interface PreparedEntry {
@@ -63,6 +69,9 @@ interface PreparedEntry {
   readonly peerPath: () => string;
 }
 const prepared = new WeakMap<object, PreparedEntry>();
+// dlopen caches descriptor pathnames, and N-API images cannot be safely unloaded.
+// Keep one descriptor per mapped inode for the process lifetime so that pathname
+// can never alias a later image. Unmapped package pins still retire normally.
 const mappedPeers = new Map<string, HeldPin>();
 function fileId(pin: HeldPin): string {
   return `${pin.stat.dev}:${pin.stat.ino}`;
@@ -147,6 +156,12 @@ function currentPin(pin: HeldPin): boolean {
   );
 }
 
+/**
+ * L3 fixture producer only. Uses CAN-5855's package-admission generation, not
+ * native-preparation or serializable metadata. V6 must replace the injected
+ * policy with authenticated complete package/dependency and update observations.
+ * Fixture trees are user-owned; this is NOT a production immutable-tree proof.
+ */
 export function prepareLinuxMigrationQualification(
   policy: LinuxMigrationQualificationPolicy,
 ): {
@@ -172,7 +187,9 @@ export function prepareLinuxMigrationQualification(
     for (const retire of [...listeners]) {
       try {
         retire();
-      } catch {}
+      } catch {
+        /* Continue retiring other channels. */
+      }
     }
     listeners.clear();
     for (const pin of pins) {
@@ -180,6 +197,7 @@ export function prepareLinuxMigrationQualification(
     }
   };
   try {
+    // Copy policy before native load; later caller mutation cannot change pins.
     const expectations = Object.freeze({
       ...policy.expectations,
       package: Object.freeze({ ...policy.expectations.package }),
@@ -217,7 +235,9 @@ export function prepareLinuxMigrationQualification(
           generation.accepts(capability)
         )
           return true;
-      } catch {}
+      } catch {
+        /* Unreadable observations permanently withdraw trust. */
+      }
       invalidate();
       return false;
     };
@@ -241,6 +261,7 @@ export function prepareLinuxMigrationQualification(
       },
     });
     if (!current()) return null;
+    // Linux dlopen resolves the held inode, not a replaceable installation name.
     prepared.set(capability, { trust, peerPath: (): string => peerPath(peer) });
     return Object.freeze({ capability, invalidate });
   } catch {
@@ -258,6 +279,9 @@ export interface LinuxMigrationComposition extends LinuxMigrationVerifier {
   connect(launcherPid: number): OwnedChildChannel;
 }
 
+/** Disabled host qualification: L1 custody + prepared package trust + L2 receipts.
+ * No principal, migration session, published endpoint or production caller.
+ */
 export function createLinuxMigrationComposition(
   capability: unknown,
 ): LinuxMigrationComposition | null {

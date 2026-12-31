@@ -17,6 +17,12 @@ export type CodexNativeBackgroundWork =
       itemId: string;
       processId: string;
       spawnedByTurnId?: string;
+      /**
+       * Codex gives every command a processId at start, so a running command
+       * is foreground while the turn that started it is still open. It turns
+       * background when that turn completes or Codex lists it as a background
+       * terminal.
+       */
       foreground?: true;
     };
 
@@ -50,10 +56,6 @@ export interface CodexBackgroundWorkRegistry {
     records: readonly CodexBackgroundTerminalRecord[],
   ): boolean;
   failReconciliation(token: CodexBackgroundReconciliationToken): void;
-  adoptChildren(
-    children: readonly Extract<CodexNativeBackgroundWork, { kind: 'child' }>[],
-  ): void;
-  knowChildren(parents: ReadonlyMap<string, string>): void;
   retireEpoch(): void;
   subscribe(listener: (snapshot: CodexBackgroundSnapshot) => void): () => void;
 }
@@ -97,12 +99,6 @@ const CHILD_LIFECYCLE_EVIDENCE_LIMIT = 256;
 const COMMAND_ITEM_MEMORY_LIMIT = 4_096;
 const DEFAULT_PAGE_LIMIT = 100;
 const DEFAULT_MAX_PAGES = 1_000;
-const ADDRESSING_TOOLS: ReadonlySet<string> = new Set([
-  'sendinput',
-  'resumeagent',
-  'sendmessage',
-  'followuptask',
-]);
 
 export function encodeCodexBackgroundWorkId(parts: readonly string[]): string {
   return JSON.stringify(parts) ?? '[]';
@@ -110,12 +106,8 @@ export function encodeCodexBackgroundWorkId(parts: readonly string[]): string {
 
 export function createCodexBackgroundWorkRegistry(options: {
   rootThreadId: () => string | undefined;
-  claimChild?: (threadId: string) => boolean;
   newEpoch?: () => string;
 }): CodexBackgroundWorkRegistry {
-  const mayTrack = (threadId: string): boolean =>
-    options.claimChild?.(threadId) ?? true;
-
   const readRootThreadId = (): string => {
     try {
       const threadId = options.rootThreadId();
@@ -148,7 +140,6 @@ export function createCodexBackgroundWorkRegistry(options: {
     Extract<CodexNativeBackgroundWork, { kind: 'child' }>
   >();
   const childLifecycleEvidence = new Map<string, 'live' | 'ended'>();
-  const unnamedChildTurns = new Map<string, string>();
   const terminals = new Map<string, TerminalWorkEntry>();
   const completedHistory = new Map<string, true>();
   const completedTurns = new Map<string, true>();
@@ -193,7 +184,6 @@ export function createCodexBackgroundWorkRegistry(options: {
     threadId: string,
     state: 'live' | 'ended',
   ): void => {
-    if (state === 'ended') unnamedChildTurns.delete(threadId);
     childLifecycleEvidence.delete(threadId);
     childLifecycleEvidence.set(threadId, state);
     while (childLifecycleEvidence.size > CHILD_LIFECYCLE_EVIDENCE_LIMIT) {
@@ -202,15 +192,6 @@ export function createCodexBackgroundWorkRegistry(options: {
         break;
       }
       childLifecycleEvidence.delete(oldest.value);
-    }
-  };
-
-  const rememberUnnamedChildTurn = (threadId: string, turnId: string): void => {
-    unnamedChildTurns.delete(threadId);
-    unnamedChildTurns.set(threadId, turnId);
-    for (const oldest of unnamedChildTurns.keys()) {
-      if (unnamedChildTurns.size <= CHILD_LIFECYCLE_EVIDENCE_LIMIT) break;
-      unnamedChildTurns.delete(oldest);
     }
   };
 
@@ -328,7 +309,9 @@ export function createCodexBackgroundWorkRegistry(options: {
     for (const listener of Array.from(listeners)) {
       try {
         listener(makeSnapshot());
-      } catch {}
+      } catch {
+        // Observers must never influence provider state or one another.
+      }
     }
   };
 
@@ -372,17 +355,16 @@ export function createCodexBackgroundWorkRegistry(options: {
   ): Extract<CodexNativeBackgroundWork, { kind: 'child' }> => {
     const previous = children.get(threadId)?.work;
     const historical = childHistory.get(threadId);
-    const turnId =
-      details.turnId ??
-      previous?.turnId ??
-      unnamedChildTurns.get(threadId) ??
-      historical?.turnId;
     return {
       kind: 'child',
       id: encodeCodexBackgroundWorkId(['child', threadId]),
       threadId,
       parentThreadId,
-      ...(turnId ? { turnId } : {}),
+      ...((details.turnId ?? previous?.turnId ?? historical?.turnId)
+        ? {
+            turnId: details.turnId ?? previous?.turnId ?? historical?.turnId,
+          }
+        : {}),
       ...((details.spawnedByTurnId ??
       previous?.spawnedByTurnId ??
       historical?.spawnedByTurnId)
@@ -463,18 +445,6 @@ export function createCodexBackgroundWorkRegistry(options: {
       rememberChildLifecycle(threadId, 'live');
     }
     return changed;
-  };
-
-  const noteAddressedChild = (
-    threadId: string,
-    parentThreadId: string,
-  ): boolean => {
-    if (threadId === rootThreadId || !isKnownParentThread(parentThreadId))
-      return false;
-    if (childLifecycleEvidence.get(threadId) === 'live')
-      return setChild(threadId, parentThreadId);
-    rememberChildCompletion(makeChildWork(threadId, parentThreadId));
-    return false;
   };
 
   const makeTerminalWork = (
@@ -588,6 +558,8 @@ export function createCodexBackgroundWorkRegistry(options: {
         terminalCompletionKey(observation.threadId, observation.itemId),
       )
     ) {
+      // A delayed duplicate start is not a live edge. Do not let replay
+      // resurrect it after the live observation already rejected it.
       return false;
     }
     const pending = reconciliations.get(observation.threadId);
@@ -634,6 +606,8 @@ export function createCodexBackgroundWorkRegistry(options: {
       }
     }
 
+    // Retain compatibility with older protocol fixtures that placed the field
+    // directly on Thread, while preferring the app-server source metadata.
     return readEitherString(thread, 'parentThreadId', 'parent_thread_id');
   };
 
@@ -690,33 +664,21 @@ export function createCodexBackgroundWorkRegistry(options: {
         'agentThreadId',
         'agent_thread_id',
       );
-      if (!childThreadId || !mayTrack(childThreadId)) return false;
-      const kind = normalizeType(readString(item, 'kind'));
-      return (kind === 'interacted' || kind === 'interrupted') &&
-        !isKnownParentThread(childThreadId)
-        ? noteAddressedChild(childThreadId, parentThreadId)
-        : setSpawnedChild(childThreadId, parentThreadId, { spawnedByTurnId });
+      return childThreadId
+        ? setSpawnedChild(childThreadId, parentThreadId, { spawnedByTurnId })
+        : false;
     }
-    if (itemType !== 'collabagenttoolcall') return false;
-    const tool = normalizeType(readString(item, 'tool'));
-    if (ADDRESSING_TOOLS.has(tool)) {
-      for (const childThreadId of readStringArray(
-        item,
-        'receiverThreadIds',
-        'receiver_thread_ids',
-      ))
-        if (mayTrack(childThreadId) && !isKnownParentThread(childThreadId))
-          changed =
-            noteAddressedChild(childThreadId, parentThreadId) || changed;
-      return changed;
+    if (
+      itemType !== 'collabagenttoolcall' ||
+      normalizeType(readString(item, 'tool')) !== 'spawnagent'
+    ) {
+      return false;
     }
-    if (tool !== 'spawnagent') return false;
     for (const childThreadId of readStringArray(
       item,
       'receiverThreadIds',
       'receiver_thread_ids',
     )) {
-      if (!mayTrack(childThreadId)) continue;
       changed =
         setSpawnedChild(childThreadId, parentThreadId, {
           spawnedByTurnId,
@@ -818,7 +780,6 @@ export function createCodexBackgroundWorkRegistry(options: {
     const current = children.get(threadId)?.work;
     const historical = childHistory.get(threadId);
     const previous = current ?? historical;
-    if (!previous) rememberUnnamedChildTurn(threadId, turnId);
     return previous
       ? setChild(threadId, previous.parentThreadId, {
           turnId,
@@ -850,8 +811,7 @@ export function createCodexBackgroundWorkRegistry(options: {
       return removeChild(threadId);
     }
     const historical = childHistory.get(threadId);
-    const known = unnamedChildTurns.get(threadId) ?? historical?.turnId;
-    if (known && known !== turnId) {
+    if (historical?.turnId && historical.turnId !== turnId) {
       return false;
     }
     rememberChildLifecycle(threadId, 'ended');
@@ -988,22 +948,6 @@ export function createCodexBackgroundWorkRegistry(options: {
       );
     },
 
-    adoptChildren(adopted): void {
-      const rootChanged = syncRootThreadId();
-      for (const work of adopted) {
-        rememberChildLifecycle(work.threadId, 'live');
-        children.set(work.threadId, { work: { ...work } });
-      }
-      if (rootChanged || adopted.length > 0) commitVisibleChange();
-    },
-
-    knowChildren(parents): void {
-      syncRootThreadId();
-      for (const [threadId, parentThreadId] of parents)
-        if (!children.has(threadId))
-          rememberChildCompletion(makeChildWork(threadId, parentThreadId));
-    },
-
     beginReconciliation(threadId: string): CodexBackgroundReconciliationToken {
       if (threadId.length === 0) {
         throw new Error('Codex background reconciliation requires a thread id');
@@ -1068,6 +1012,8 @@ export function createCodexBackgroundWorkRegistry(options: {
         );
         const prior = previousThreadTerminals.get(work.id);
         if (prior?.work.foreground) {
+          // Codex lists only terminals that outlived their command call, so a
+          // listed terminal is background even if its start was foreground.
           const listed = { ...prior.work };
           delete listed.foreground;
           terminals.set(work.id, { work: listed });
@@ -1123,7 +1069,6 @@ export function createCodexBackgroundWorkRegistry(options: {
         children.size > 0 ||
         childHistory.size > 0 ||
         childLifecycleEvidence.size > 0 ||
-        unnamedChildTurns.size > 0 ||
         terminals.size > 0 ||
         completedHistory.size > 0 ||
         completedTurns.size > 0 ||
@@ -1132,7 +1077,6 @@ export function createCodexBackgroundWorkRegistry(options: {
       children.clear();
       childHistory.clear();
       childLifecycleEvidence.clear();
-      unnamedChildTurns.clear();
       terminals.clear();
       completedHistory.clear();
       completedTurns.clear();

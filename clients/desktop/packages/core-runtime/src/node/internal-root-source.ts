@@ -1,6 +1,7 @@
 import { isAbsolute, resolve } from 'node:path';
 import { isWithin } from './relocation/transition';
 
+/** Lexical only: completed startup must never reopen the retained source. */
 export function internalRootSourceIsSeparate(
   source: string,
   protectedPaths: readonly string[],

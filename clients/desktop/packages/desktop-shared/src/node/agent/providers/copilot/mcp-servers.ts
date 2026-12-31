@@ -24,6 +24,7 @@ function isMcpArguments(value: unknown): value is string[] {
   );
 }
 
+/** Explicit per-turn server selection; SDK discovery and built-in servers remain disabled. */
 export function buildCopilotMcpServers(input: {
   mode?: 'default' | 'app-advisor';
   mainUrl?: string;
@@ -40,6 +41,10 @@ export function buildCopilotMcpServers(input: {
     names.ui,
     cursorCanopyMcpServerNames('app-advisor').main,
   ]);
+  // Sessions disable the runtime's built-ins by name, so a selected server
+  // sharing one could never run and might be mistaken for the built-in.
+  // Leave it out rather than fail the turn: plugins can supply these names.
+  // The app's own names above stay fatal, since they would shadow app tools.
   const builtIn = new Set<string>(COPILOT_BUILTIN_MCP_SERVERS);
   for (const [name, raw] of Object.entries(input.definitions)) {
     if (reserved.has(name))

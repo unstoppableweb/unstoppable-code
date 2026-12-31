@@ -1,3 +1,8 @@
+// The production device relay (apps/device-relay: configuration, logger and
+// server) for the Remote Control runs, bound to loopback only. Production
+// `main` listens on every interface; a harness relay on a developer's
+// machine must not. Bundled and started by `startDeviceRelay` in
+// desktops.mjs, which supplies PORT and DEVICE_RELAY_TOKEN_SECRET.
 import { parseDeviceRelayEnvironment } from '../../../../device-relay/src/config.ts';
 import { createLogger } from '../../../../device-relay/src/logger.ts';
 import { createDeviceRelayServer } from '../../../../device-relay/src/server.ts';

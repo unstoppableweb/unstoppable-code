@@ -1,11 +1,13 @@
-import { parseHomePullRequestReference } from '@canopy/protocol/portable-tasks/pull-request-reference';
-import {
-  findIssueLink,
-  mapIssueKeys,
-  type IssueReferenceShape,
-} from '@canopy/protocol/reference-previews';
+/**
+ * Pure parsing/detection helpers for the "Create worktree from ..." flow
+ * (ECW-8121). Detects whether free-form user input refers to a Linear issue,
+ * a GitHub pull request, or a branch name. It relies only on browser-safe
+ * protocol helpers, so it is usable from renderer, main, and tests alike.
+ */
 
-export type CreateFromMode = 'new' | 'branch' | 'pr' | 'issue';
+import { parseHomePullRequestReference } from '@canopy/protocol/portable-tasks/pull-request-reference';
+
+export type CreateFromMode = 'new' | 'branch' | 'pr' | 'linear';
 
 export type CreateFromSource = Exclude<CreateFromMode, 'new'>;
 
@@ -15,12 +17,11 @@ export interface DetectedReference {
 }
 
 const LINEAR_IDENTIFIER_RE = /^[A-Z][A-Z0-9]*-\d+$/;
-const LINEAR_PROVIDER_ID = 'linear';
-const NO_OTHER_TRACKERS: readonly IssueReferenceShape[] = [];
 
 export interface ParsedGitHubRepositoryReference {
   owner: string;
   repo: string;
+  /** Case-insensitive GitHub origin identity, without a branch or PR. */
   repositoryKey: string;
   url: string;
 }
@@ -35,16 +36,11 @@ export type CreateFromLinkReference =
       number: number;
       key: string;
     })
-  | {
-      kind: 'issue';
-      providerId: string | null;
-      identifier: string;
-      key: string;
-      site?: string;
-    };
+  | { kind: 'linear'; identifier: string; key: string };
 
 export interface ExtractedCreateFromReferences {
   references: CreateFromLinkReference[];
+  /** False means callers must not assume the returned targets are unique. */
   complete: boolean;
 }
 
@@ -56,6 +52,8 @@ const TRAILING_URL_PUNCTUATION_RE = /[)\]},.;:!]+$/;
 
 function legacyReferenceUrls(input: string): string[] {
   const urls = Array.from(input.matchAll(URL_IN_TEXT_RE), (match) => match[0]);
+  // Retain the branch picker's existing scheme-less input, with an anchored
+  // host check so paths and lookalike hosts cannot impersonate these services.
   if (/^(?:github\.com|linear\.app)\//i.test(input)) {
     urls.unshift(`https://${input}`);
   }
@@ -109,6 +107,7 @@ function githubRepositoryFromUrl(
   };
 }
 
+/** A tree URL identifies the repository; its ref is deliberately discarded. */
 export function parseGitHubRepositoryReference(
   input: string,
 ): ParsedGitHubRepositoryReference | null {
@@ -127,17 +126,11 @@ function parseLinkReference(input: string): CreateFromLinkReference | null {
   if (!url) return null;
   if (url.hostname === 'linear.app') {
     const match = url.pathname.match(
-      /^\/([^/]+)\/issue\/([A-Za-z][A-Za-z0-9]*-\d+)(?:\/[^/]+)?\/?$/,
+      /^\/[^/]+\/issue\/([A-Za-z][A-Za-z0-9]*-\d+)(?:\/[^/]+)?\/?$/,
     );
     if (!match) return null;
-    const identifier = match[2].toUpperCase();
-    return {
-      kind: 'issue',
-      providerId: LINEAR_PROVIDER_ID,
-      identifier,
-      key: `linear:${identifier}`,
-      site: match[1].toLowerCase(),
-    };
+    const identifier = match[1].toUpperCase();
+    return { kind: 'linear', identifier, key: `linear:${identifier}` };
   }
   const repository = githubRepositoryFromUrl(url);
   if (!repository) return null;
@@ -159,178 +152,79 @@ function parseLinkReference(input: string): CreateFromLinkReference | null {
   return { ...repository, kind: 'repository', key: repository.repositoryKey };
 }
 
-export type ScannedIssueReference =
-  | { kind: 'issue-key'; identifier: string; key: string }
-  | {
-      kind: 'issue-link';
-      providerId: string;
-      identifier: string;
-      site: string;
-      key: string;
-    };
-
 export interface ReferenceOccurrence {
   start: number;
+  /** Exclusive offset into the scanned text. */
   end: number;
-  reference: CreateFromLinkReference | ScannedIssueReference;
+  reference: CreateFromLinkReference;
+  /** The matched URL, with its query and fragment, for navigation. */
   originalUrl?: string;
+  /** Lowercase workspace from a Linear URL; a bare identifier has none. */
+  linearWorkspaceSlug?: string;
 }
 
 export interface ScannedReferenceOccurrences {
   occurrences: ReferenceOccurrence[];
+  /** False means some occurrences were dropped and callers must not decorate. */
   complete: boolean;
 }
 
 const STANDALONE_IDENTIFIER_RE =
   /(?:^|[^A-Za-z0-9_./@-])([A-Za-z][A-Za-z0-9]*-\d+)(?![A-Za-z0-9_/@-]|\.[A-Za-z0-9_])/g;
 
-function issueLinkOccurrence(
-  url: string,
-  shapes: readonly IssueReferenceShape[],
-): ScannedIssueReference | null {
-  const link = findIssueLink(url, shapes);
-  return link
-    ? {
-        kind: 'issue-link',
-        providerId: link.providerId,
-        identifier: link.identifier,
-        site: link.site,
-        key: `${link.providerId}:${link.identifier}`,
-      }
-    : null;
-}
-
-function legacyLinkOf(value: string): CreateFromLinkReference | null {
-  const legacy = parseLinkReference(value);
-  return legacy && legacy.kind !== 'issue' ? legacy : null;
-}
-
-function collectIssueOccurrences(
-  text: string,
-  shapes: readonly IssueReferenceShape[],
-): ReferenceOccurrence[] {
+/** URL occurrences first, then standalone identifiers; each in text order. */
+function collectReferenceOccurrences(text: string): ReferenceOccurrence[] {
   const occurrences: ReferenceOccurrence[] = [];
+  // Mask every URL, including unsupported hosts, before looking for bare issue
+  // identifiers: an identifier embedded in an unrelated URL is not standalone.
   const withoutUrls = text.replace(
     URL_IN_TEXT_RE,
     (value: string, start: number): string => {
-      const originalUrl = value.replace(TRAILING_URL_PUNCTUATION_RE, '');
-      const reference =
-        issueLinkOccurrence(originalUrl, shapes) ?? legacyLinkOf(value);
+      const reference = parseLinkReference(value);
       if (reference) {
+        const originalUrl = value.replace(TRAILING_URL_PUNCTUATION_RE, '');
         occurrences.push({
           start,
           end: start + originalUrl.length,
           reference,
           originalUrl,
+          ...(reference.kind === 'linear'
+            ? {
+                linearWorkspaceSlug: new URL(originalUrl).pathname
+                  .split('/')[1]
+                  .toLowerCase(),
+              }
+            : {}),
         });
       }
       return ' '.repeat(value.length);
     },
   );
-  occurrences.push(
-    ...mapIssueKeys(
-      withoutUrls,
-      shapes,
-      (start, end, identifier): ReferenceOccurrence => ({
-        start,
-        end,
-        reference: { kind: 'issue-key', identifier, key: `key:${identifier}` },
-      }),
-    ),
-  );
+  for (const match of Array.from(
+    withoutUrls.matchAll(STANDALONE_IDENTIFIER_RE),
+  )) {
+    const identifier = match[1].toUpperCase();
+    const end = match.index + match[0].length;
+    occurrences.push({
+      start: end - match[1].length,
+      end,
+      reference: { kind: 'linear', identifier, key: `linear:${identifier}` },
+    });
+  }
   return occurrences;
 }
 
-function otherTrackerLinkOf(
-  value: string,
-  otherTrackers: readonly IssueReferenceShape[],
-): CreateFromLinkReference | null {
-  const link = findIssueLink(
-    value.replace(TRAILING_URL_PUNCTUATION_RE, ''),
-    otherTrackers,
-  );
-  return (
-    link && {
-      kind: 'issue',
-      providerId: link.providerId,
-      identifier: link.identifier,
-      key: `${link.providerId}:${link.identifier}`,
-      site: link.site,
-    }
-  );
-}
-
-function standaloneIdentifiers(
-  text: string,
-  otherTrackers: readonly IssueReferenceShape[],
-): string[] {
-  const linear = Array.from(text.matchAll(STANDALONE_IDENTIFIER_RE), (match) =>
-    match[1].toUpperCase(),
-  );
-  const others = mapIssueKeys(
-    text,
-    otherTrackers,
-    (_start, _end, identifier) => identifier,
-  ).filter((identifier) =>
-    otherTrackers.some((tracker) => tracker.isIssueIdentifier(identifier)),
-  );
-  return [...new Set([...linear, ...others])];
-}
-
-function collectCreateFromReferences(
-  text: string,
-  otherTrackers: readonly IssueReferenceShape[],
-): CreateFromLinkReference[] {
-  const references: CreateFromLinkReference[] = [];
-  const withoutUrls = text.replace(URL_IN_TEXT_RE, (value: string): string => {
-    const reference =
-      parseLinkReference(value) ?? otherTrackerLinkOf(value, otherTrackers);
-    if (reference) references.push(reference);
-    return ' '.repeat(value.length);
-  });
-  for (const identifier of standaloneIdentifiers(withoutUrls, otherTrackers)) {
-    references.push({
-      kind: 'issue',
-      providerId: null,
-      identifier,
-      key: `linear:${identifier}`,
-    });
-  }
-  return references;
-}
-
-type LinkedIssue = Extract<CreateFromLinkReference, { kind: 'issue' }>;
-
-function separateIssueSites(
-  references: readonly CreateFromLinkReference[],
-): CreateFromLinkReference[] {
-  const linked = new Map<string, Map<string, LinkedIssue>>();
-  for (const reference of references) {
-    if (reference.kind !== 'issue' || reference.site === undefined) continue;
-    const places =
-      linked.get(reference.identifier) ?? new Map<string, LinkedIssue>();
-    places.set(`${reference.key}@${reference.site}`, reference);
-    linked.set(reference.identifier, places);
-  }
-  return references.flatMap((reference): CreateFromLinkReference[] => {
-    if (reference.kind !== 'issue') return [reference];
-    const places = linked.get(reference.identifier);
-    if (places === undefined) return [reference];
-    if (places.size === 1) return [...places.values()];
-    return reference.site === undefined
-      ? []
-      : [{ ...reference, key: `${reference.key}@${reference.site}` }];
-  });
-}
-
+/**
+ * Every supported reference occurrence with its source offsets, for
+ * decorating rendered text. Repeated references are all kept.
+ */
 export function scanReferenceOccurrences(
   text: string,
-  issueShapes: readonly IssueReferenceShape[],
 ): ScannedReferenceOccurrences {
   if (text.length > MAX_REFERENCE_TEXT_LENGTH) {
     return { occurrences: [], complete: false };
   }
-  const occurrences = collectIssueOccurrences(text, issueShapes).sort(
+  const occurrences = collectReferenceOccurrences(text).sort(
     (left, right) => left.start - right.start,
   );
   return {
@@ -339,17 +233,18 @@ export function scanReferenceOccurrences(
   };
 }
 
+/**
+ * Parse without fetching URLs or choosing between competing targets. Equivalent
+ * URLs share a key. A PR subsumes only its own repository reference.
+ */
 export function extractCreateFromReferences(
   text: string,
-  otherTrackers: readonly IssueReferenceShape[] = NO_OTHER_TRACKERS,
 ): ExtractedCreateFromReferences {
   if (text.length > MAX_REFERENCE_TEXT_LENGTH) {
     return { references: [], complete: false };
   }
   const references = new Map<string, CreateFromLinkReference>();
-  for (const reference of separateIssueSites(
-    collectCreateFromReferences(text, otherTrackers),
-  )) {
+  for (const { reference } of collectReferenceOccurrences(text)) {
     references.set(reference.key, reference);
   }
   const prRepositories = new Set(
@@ -376,15 +271,20 @@ export function parseLinearIdentifier(input: string): string | null {
 
   for (const url of legacyReferenceUrls(trimmed)) {
     const reference = parseLinkReference(url);
-    if (reference?.kind === 'issue') return reference.identifier;
+    if (reference?.kind === 'linear') return reference.identifier;
   }
 
   return null;
 }
 
+/**
+ * Classify free-form input. Linear wins over PR (identifiers are unambiguous),
+ * PR wins over branch (URLs and numeric refs are near-unambiguous), and
+ * anything else is treated as a branch name. The UI lets the user override
+ * the detected mode via the mode pills.
+ */
 export function detectCreateFromReference(
   input: string,
-  otherTrackers: readonly IssueReferenceShape[] = NO_OTHER_TRACKERS,
 ): DetectedReference | null {
   const trimmed = input.trim();
   if (trimmed.length === 0) {
@@ -393,14 +293,7 @@ export function detectCreateFromReference(
 
   const linearIdentifier = parseLinearIdentifier(trimmed);
   if (linearIdentifier) {
-    return { mode: 'issue', value: linearIdentifier };
-  }
-
-  if (
-    findIssueLink(trimmed, otherTrackers) ||
-    otherTrackers.some((tracker) => tracker.isIssueIdentifier(trimmed))
-  ) {
-    return { mode: 'issue', value: trimmed };
+    return { mode: 'linear', value: linearIdentifier };
   }
 
   if (parseHomePullRequestReference(trimmed)) {

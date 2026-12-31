@@ -32,6 +32,7 @@ interface RetrievalPreviewProps {
   orgId: string;
 }
 
+// Also reused by the graph page's GraphRetrievalPanel.
 export function gateSummary(preview: ExplorerRetrievalPreview): string {
   if (preview.gatePassed) {
     return `${preview.facts.length} fact${preview.facts.length === 1 ? '' : 's'} would be injected into the agent turn.`;

@@ -3,6 +3,11 @@ import {
   type SubagentReference,
 } from '@canopy/agent-transcript';
 
+/**
+ * Splits a leading subagent reference from its blank-line-separated body.
+ * Desktop bubble renderers use this helper too so both transcript surfaces
+ * keep the same parsing and fallback behavior.
+ */
 export function splitSubagentReference(text: string): {
   readonly reference: SubagentReference | null;
   readonly body: string;

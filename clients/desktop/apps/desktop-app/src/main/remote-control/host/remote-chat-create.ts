@@ -1,4 +1,8 @@
-import { modelDefaultsScope } from '@canopy/core-runtime/node/preferences/domain';
+/**
+ * What a remote controller's new chat is born with, and what a remote send
+ * reports back. Shared by the hosted controller (CAN-5985), agent messaging
+ * and Portal's create while Portal still runs.
+ */
 import { listPersonalGatewayDefaultModels } from '@canopy/desktop-shared/lib/org-model-gateway';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import {
@@ -47,7 +51,6 @@ import {
 import { getCurrentModelGatewayIndex } from '../../lib/model-gateway-state';
 import { raceWithTimeout } from '../../memory/memory-context';
 import { isCopilotRuntimeAvailable } from '../../copilot/runtime-availability';
-import { readCopilotServiceRefusal } from '../../copilot/service-refusal';
 import { isCursorRuntimeAvailable } from '../../cursor/runtime-availability';
 import {
   approvalCompatibleDefaultProvider,
@@ -70,31 +73,19 @@ import { isWorkspaceTargetRemovalPending } from '../../lib/workspace-target-excl
 import { isOpenCodeRuntimeAvailable } from '../../opencode/runtime-availability';
 import { hasWorkspaceDeletionLease } from '../../services/split-lock-service';
 
-async function daemonSendDelivery(
-  target: { projectId: string; worktreeId: string; chatId: string },
-  userMessageId: string,
-): Promise<'accepted' | 'queued' | undefined> {
-  const [{ daemonMessageDelivery }, { mainHostedTurnFor }] = await Promise.all([
-    import('../../canopy-runtime/daemon-chat-message-lookup'),
-    import('../../canopy-runtime/daemon-chat-provider-event-route'),
-  ]);
-  const queued = mainHostedTurnFor(target, userMessageId)?.queuedAtSend;
-  if (queued !== undefined) return queued ? 'queued' : 'accepted';
-  return daemonMessageDelivery(target, userMessageId);
-}
-
+/**
+ * The committed user message and whether it started its turn or waits behind
+ * the running one, for remote writers to report. The message is already
+ * committed, so a failed queue lookup only omits `delivery`.
+ */
 export async function sendReceiptFields(
   target: { projectId: string; worktreeId: string; chatId: string },
   userMessageId: string | undefined,
 ): Promise<{ userMessageId?: string; delivery?: 'accepted' | 'queued' }> {
   if (!userMessageId) return {};
   try {
-    const { getChatQueueService, isMainChatQueueAdmitted } =
-      await import('../../services/chat-queue-access');
-    if (!isMainChatQueueAdmitted()) {
-      const delivery = await daemonSendDelivery(target, userMessageId);
-      return { userMessageId, ...(delivery !== undefined && { delivery }) };
-    }
+    const { getChatQueueService } =
+      await import('../../services/chat-queue-service');
     const queue = getChatQueueService();
     const queued =
       queue.holdsUserMessage(target, userMessageId) &&
@@ -106,10 +97,7 @@ export async function sendReceiptFields(
 }
 
 export type RemoteCreateTabSeed =
-  | {
-      noDispatchableModel: 'billing-lane' | 'policy-allowance' | 'both';
-      signInProvider?: 'claude' | 'codex' | 'either';
-    }
+  | { noDispatchableModel: 'billing-lane' | 'policy-allowance' | 'both' }
   | Pick<
       Extract<ChatCommand, { type: 'chat.create_tab' }>,
       | 'model'
@@ -121,12 +109,15 @@ export type RemoteCreateTabSeed =
       | 'subscriptionBillingOverride'
     >;
 
+/** A model a remote client chose for a chat it is creating (New Task). */
 export interface RemoteCreateTabModel {
   model: ChatModel;
   providerType?: AgentProviderType;
+  /** The harness the request chose; the model's default when omitted. */
   executionHarness?: ModelHarness;
 }
 
+/** Billing defaults for a remotely created tab on `providerType`. */
 function remoteCreateTabBillingSeed(
   providerType: AgentProviderType | undefined,
   billingFramework: string | undefined,
@@ -154,8 +145,30 @@ function remoteCreateTabBillingSeed(
     : {};
 }
 
+/**
+ * Bound on the one credits read the remembered seed waits for. Creating a tab
+ * must never hang on the cloud: past this, the remembered choice is kept and
+ * the session's typed `no_billing_source` refusal is the backstop.
+ */
 const REMEMBERED_CREDITS_SEED_READ_BOUND_MS = 1_500;
 
+/**
+ * The remembered billing choice a remotely created tab is seeded with: the
+ * stored `lastChatBillingFramework`, except a remembered `'ai-credits'` when
+ * the credits read for this workspace's owner has SETTLED as ineligible
+ * (billing setup gate, 2026-11-25). Mirrors the renderer's
+ * `rememberedBillingSeed`: a Personal gateway stands in for AI Credits on the
+ * same lane and keeps the seed; an unknown, degraded, failed or slow read
+ * keeps it. The stored preference is never rewritten, so the choice seeds
+ * again once credits are eligible.
+ *
+ * One divergence: the renderer counts a Personal gateway only for Personal
+ * work (`isOrgGatewayExcluded`), while this keeps the seed whenever one is
+ * listed, so it never pays the owner and credits reads for that user. An
+ * organization chat created this way at a settled zero balance keeps the
+ * credits seed, and main's typed No billing source refusal answers its first
+ * turn.
+ */
 async function rememberedRemoteBillingFramework(
   projectId: string,
   remembered: string | undefined,
@@ -168,6 +181,7 @@ async function rememberedRemoteBillingFramework(
     ).length > 0
   )
     return remembered;
+  // `null` on a failed or slow read, which keeps the remembered choice.
   const answer = await raceWithTimeout(
     resolveInvocationWorkOwner({ projectId }).then((owner) =>
       getAiCreditsRoutingContextWithStatus({ owner }),
@@ -182,9 +196,19 @@ async function rememberedRemoteBillingFramework(
     : remembered;
 }
 
+/**
+ * The defaults a remotely created tab is born with. Mirrors what the desktop
+ * renderer's own `+` button seeds (`appendNewTab`): the scoped default model
+ * and the deferred-tools default. Project default plugins are not copied in;
+ * the chat inherits them live at each turn. Interface mode is intentionally
+ * left unset — its default is gated on a
+ * renderer-owned flag and a missing value already hydrates as the native
+ * chat, which is the only mode a remote client can drive.
+ */
 interface ResolvedRemoteCreateTabSeed {
   seed: RemoteCreateTabSeed;
   rememberLane?: () => void;
+  /** The default lane resolved onto AI Credits, not a Personal gateway. */
   defaultLaneBillsAiCredits?: true;
 }
 
@@ -193,9 +217,9 @@ async function resolveRemoteCreateTabSeedWithOptions(
   requested: RemoteCreateTabModel | undefined,
   options: {
     approvalCompatibleDefault?: boolean;
-    workOwner?: WorkOwner;
     deferLanePersistence: boolean;
     preferences?: PreferencesData;
+    /** Captured when the create started, so writes order by start. */
     deferredLaneVersion?: number;
     accountProxyReadiness?: AccountProxyReadiness;
   },
@@ -207,6 +231,10 @@ async function resolveRemoteCreateTabSeedWithOptions(
       ? preferences.deferredToolsStandaloneChatsEnabled
       : preferences.deferredToolsWorktreeChatsEnabled) ?? true;
   if (requested) {
+    // An explicit choice, as the desktop New Task creates its tab with the
+    // composer's model. No `defaultStampModel`: a later default change must
+    // not reconcile the user's pick away. The send preflight still judges the
+    // model's billing lanes before the first message commits.
     const providerType =
       requested.providerType ?? getProviderForModel(requested.model);
     return {
@@ -233,37 +261,28 @@ async function resolveRemoteCreateTabSeedWithOptions(
       },
     };
   }
-  const laneScope = modelDefaultsScope({ coworkProject: cowork });
+  const laneScope = cowork ? 'chat' : 'worktree';
   const laneVersion = options.deferLanePersistence
     ? (options.deferredLaneVersion ?? captureDeferredDefaultLaneVersion())
     : undefined;
   const resolution = await resolveLaneAwareDefaultSelection(
     preferences,
     laneScope,
-    {
-      workspaceId: projectId,
-      ...(options.workOwner && { workOwner: options.workOwner }),
-    },
+    // Same workspace the eventual session spawn resolves its Canopy
+    // Environments credentials for.
+    { workspaceId: projectId },
     options.approvalCompatibleDefault
       ? approvalCompatibleDefaultProvider(preferences, laneScope)
       : undefined,
     undefined,
+    // Creating a tab is not a statement about the user's default model, so
+    // it must not stamp the Portal catalog projection (a debounced
+    // preferences write).
     false,
     !options.deferLanePersistence,
     options.accountProxyReadiness,
   );
   if (resolution.outcome === 'no-dispatchable-model') {
-    const natives = resolution.lanesNeeded.filter(
-      (lane) => lane === 'claude-native' || lane === 'codex-native',
-    );
-    const signInProvider =
-      natives.length === 0
-        ? undefined
-        : natives.length > 1
-          ? ('either' as const)
-          : natives[0] === 'codex-native'
-            ? ('codex' as const)
-            : ('claude' as const);
     return {
       seed: {
         noDispatchableModel:
@@ -271,18 +290,20 @@ async function resolveRemoteCreateTabSeedWithOptions(
           (resolution.missing === 'both' && !resolution.hasPolicyAllowedLane)
             ? 'policy-allowance'
             : resolution.missing,
-        ...(resolution.missing === 'billing-lane' &&
-        signInProvider !== undefined
-          ? { signInProvider }
-          : {}),
       },
     };
   }
   const { selection } = resolution;
   const model = resolveKnownModel(selection.model) ?? selection.model;
+  // `getProviderForModel`, not `requireProviderForModel`: a gateway or custom
+  // model whose catalog has not hydrated yet is still a valid default, and
+  // dispatch derives the provider again from the model at send time. Failing
+  // the create here turned a resolvable default into a dead `+` button.
   const providerType = getProviderForModel(model);
   const billingSeed = remoteCreateTabBillingSeed(
     providerType,
+    // A resolved credits lane force-seeds credits, as before; only the
+    // remembered choice is judged against a settled ineligible balance.
     resolution.lane === 'ai-credits' && !resolution.provisional
       ? 'ai-credits'
       : await rememberedRemoteBillingFramework(
@@ -323,7 +344,7 @@ async function resolveRemoteCreateTabSeedWithOptions(
 export async function resolveRemoteCreateTabSeed(
   projectId: string,
   requested?: RemoteCreateTabModel,
-  options?: { approvalCompatibleDefault?: boolean; workOwner?: WorkOwner },
+  options?: { approvalCompatibleDefault?: boolean },
 ): Promise<RemoteCreateTabSeed> {
   const { seed } = await resolveRemoteCreateTabSeedWithOptions(
     projectId,
@@ -357,30 +378,23 @@ async function admitRemoteCreateTabModel(
         preferences: options?.preferences,
       },
     );
-    await assertAgentModelAdmission(
-      model,
-      {
-        ...target,
-        executionHarness:
-          requested.executionHarness ?? getExecutionHarnessForModel(model),
-      },
-      { askOnce: true },
-    );
+    await assertAgentModelAdmission(model, {
+      ...target,
+      executionHarness:
+        requested.executionHarness ?? getExecutionHarnessForModel(model),
+    });
   } catch (error) {
     if (error instanceof AgentModelSelectionError) {
       return { outcome: 'refused', reason: error.message };
     }
     throw error;
   }
-  const workOwner = await resolveAiCreditsScopeOwner(
-    {
-      kind: 'work',
-      projectId: target.projectId,
-      worktreeId: target.worktreeId,
-      chatId: target.chatId,
-    },
-    { askOnce: true },
-  );
+  const workOwner = await resolveAiCreditsScopeOwner({
+    kind: 'work',
+    projectId: target.projectId,
+    worktreeId: target.worktreeId,
+    chatId: target.chatId,
+  });
   const effectiveModel = resolveOwnerGatewayModelId(
     model,
     workOwner ?? undefined,
@@ -433,9 +447,7 @@ async function admitRemoteCreateTabModel(
   ) {
     return {
       outcome: 'refused',
-      reason:
-        (await readCopilotServiceRefusal())?.message ??
-        'Connect Copilot in the desktop app to use it here.',
+      reason: 'Connect Copilot in the desktop app to use it here.',
     };
   }
   if (
@@ -451,6 +463,8 @@ async function admitRemoteCreateTabModel(
     options?.requireRunnableModel &&
     (provider === 'antigravity' || harness === 'antigravity')
   ) {
+    // A connected account with no Antigravity runtime installed would save a
+    // tab whose first send can't launch.
     if (
       !(await isAntigravityConnectionEnabled()) ||
       (await antigravityRuntimeStatus().catch(() => null))?.installed !== true
@@ -486,6 +500,11 @@ async function admitRemoteCreateTabModel(
   return { outcome: 'admitted', model: effectiveModel };
 }
 
+/**
+ * Why a remote client may not create a chat on `requested`: a runtime that is
+ * not connected, or a model the work owner's policy blocks. Null when it may.
+ * Shared by Portal's create and the hosted controller's (CAN-5985).
+ */
 export async function remoteCreateTabModelRefusal(
   target: { projectId: string; worktreeId: string; chatId: string },
   requested: RemoteCreateTabModel,
@@ -494,6 +513,10 @@ export async function remoteCreateTabModelRefusal(
   return admission.outcome === 'refused' ? admission.reason : null;
 }
 
+/**
+ * The refusal for a create seed that has no model to run, as Portal's create
+ * reports it: never a modelless tab.
+ */
 export function remoteCreateTabNoModelMessage(
   missing: 'billing-lane' | 'policy-allowance' | 'both',
 ): string {
@@ -502,9 +525,22 @@ export function remoteCreateTabNoModelMessage(
     : 'No model is available for a new chat. Add a billing source, then try again.';
 }
 
+/**
+ * Host-side seeding and model preflight for a one-window session's new chat
+ * (CAN-7907). Runs only for a fresh command ID (after receipt lookup), so
+ * retried AI Credits creates return the saved receipt without re-seeding.
+ * Reads preferences via `readPreferencesFileDetailed()` (no recovery writes)
+ * and reads the default lane without saving preferences; any remembered lane
+ * is returned in `onCommitted` so the caller writes it only after the guarded
+ * create commits.
+ */
 export const ONE_WINDOW_CREATE_TARGET_UNAVAILABLE_REASON =
   'This workspace or task is no longer available on the host computer.';
 
+/**
+ * Synchronous check for in-flight host deletion signals on a one-window
+ * create target, used at the final synchronous publication boundary.
+ */
 export function isOneWindowCreateTargetActive(scope: {
   projectId: string;
   worktreeId: string;
@@ -515,6 +551,11 @@ export function isOneWindowCreateTargetActive(scope: {
   );
 }
 
+/**
+ * Read-only check that a one-window `chat.create_tab` target names a
+ * currently registered workspace and worktree (or Work Entry) on this host.
+ * Fails closed on missing or unreadable registries and writes nothing.
+ */
 export async function isOneWindowCreateTargetRegistered(scope: {
   projectId: string;
   worktreeId: string;
@@ -558,9 +599,17 @@ export async function isOneWindowCreateTargetRegistered(scope: {
 
 interface OneWindowAccountProxyRoutes {
   readiness: AccountProxyReadiness;
+  /** The proxy routes Claude or Codex but couldn't be confirmed. */
   unconfirmed: boolean;
 }
 
+/**
+ * Refreshes a stale account-proxy snapshot before a one-window create picks
+ * its default lane, then reads each harness's route once (CAN-7907). The lane
+ * resolver and the AI Credits guard both use this one read, so the snapshot
+ * can't expire between them. The owner is resolved as the lane resolver
+ * resolves it: the workspace's, else the navigation context's.
+ */
 async function readOneWindowAccountProxyRoutes(
   projectId: string,
 ): Promise<OneWindowAccountProxyRoutes> {
@@ -586,6 +635,13 @@ async function readOneWindowAccountProxyRoutes(
   };
 }
 
+/**
+ * A retryable refusal for a default the preflight couldn't settle. That
+ * includes a default lane on AI Credits while the proxy is unconfirmed: it may
+ * have skipped a working proxy, so the create is refused instead of billing
+ * paid credits without a word, and a retry after the proxy's next refresh
+ * works.
+ */
 const ONE_WINDOW_DEFAULT_MODEL_UNAVAILABLE_REASON =
   'The default model could not be loaded. Try creating the chat again.';
 
@@ -593,6 +649,7 @@ export async function prepareOneWindowCreateTab(
   scope: { projectId: string; worktreeId: string },
   command: Extract<ChatCommand, { type: 'chat.create_tab' }>,
 ): Promise<PreparedChatCreateTabResult> {
+  // Before any await, so a remembered lane orders by when the create started.
   const deferredLaneVersion = captureDeferredDefaultLaneVersion();
   if (!(await isOneWindowCreateTargetRegistered(scope))) {
     return {
@@ -620,6 +677,8 @@ export async function prepareOneWindowCreateTab(
   };
   const planModeField =
     typeof command.planMode === 'boolean' ? { planMode: command.planMode } : {};
+  // The controller's plugin selections replace the seed's, as a hosted
+  // controller's do (CAN-7868).
   const pluginSelectionsField =
     command.pluginSelections === undefined
       ? {}

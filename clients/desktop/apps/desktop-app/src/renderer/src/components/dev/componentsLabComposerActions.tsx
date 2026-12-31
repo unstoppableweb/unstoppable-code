@@ -73,9 +73,6 @@ export function ComposerActionsSpecimen(): JSX.Element {
               armed
             />
           </SpecimenCell>
-          <SpecimenCell label="Stop sent">
-            <ComposerSendButton kind="stop" onStop={demoAction} stopSent />
-          </SpecimenCell>
           <SpecimenCell label="Updating model">
             <ComposerSendButton kind="stop" onStop={demoAction} pending />
           </SpecimenCell>

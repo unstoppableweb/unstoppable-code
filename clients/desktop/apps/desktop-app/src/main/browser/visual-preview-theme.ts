@@ -24,13 +24,13 @@ export async function resolveVisualPreviewTheme(
     const preferences = await readPreferencesFile();
     if (isThemeName(preferences.theme)) theme = preferences.theme;
     if (preferences.colorMode !== 'system') appearance = preferences.colorMode;
-  } catch {}
+  } catch {
+    // The preview is optional; damaged or unavailable preferences use defaults.
+  }
   appearance = requested ?? appearance;
   return sanitizeAgentVisualTheme({
     appearance,
-    variables: (
-      AGENT_VISUAL_THEME_DEFAULTS[BRAND.id] ??
-      AGENT_VISUAL_THEME_DEFAULTS.canopy
-    )[theme][appearance],
+    variables: (AGENT_VISUAL_THEME_DEFAULTS[BRAND.id] ??
+      AGENT_VISUAL_THEME_DEFAULTS.canopy)[theme][appearance],
   });
 }

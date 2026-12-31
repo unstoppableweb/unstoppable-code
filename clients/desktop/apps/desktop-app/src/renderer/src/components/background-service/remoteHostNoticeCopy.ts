@@ -13,6 +13,11 @@ export interface RemoteHostUnavailableCopy {
   readonly includesCommand: boolean;
 }
 
+/**
+ * Copy explaining why a paired computer's sidebar rows could not load while
+ * its background service is unavailable or workspace changes are blocked.
+ * Static copy only so replay and autocapture stay safe.
+ */
 export function describeRemoteHostUnavailable(
   notices: RemoteHostNotices | null,
 ): RemoteHostUnavailableCopy | null {
@@ -64,6 +69,11 @@ export function describeRemoteHostUnavailable(
   return null;
 }
 
+/**
+ * Body copy for Home's "Couldn’t prepare this chat" notice. Explains a paired
+ * computer's background-service outage or blocked workspace recovery when
+ * present; falls back to the default copy otherwise.
+ */
 export function homeUnavailableChatMessage(
   notices: RemoteHostNotices | null,
 ): string {

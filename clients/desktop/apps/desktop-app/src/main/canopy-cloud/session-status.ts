@@ -5,6 +5,7 @@ import {
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 import type { CanopyCloudAccountEntry } from '../lib/canopy-cloud-account-store';
 
+/** Process-local fences. Neither these tokens nor credentials cross IPC. */
 export type CanopyCloudSessionProbe = CloudAccountSessionProbe;
 
 type Credential = Pick<
@@ -50,6 +51,7 @@ export function isCanopyCloudSessionProbeSuperseded(
   return status.isSuperseded(probe);
 }
 
+/** Called only inside the account store's matched, serialized boundary. */
 export function recordCanopyCloudSessionProbe(
   probe: CanopyCloudSessionProbe,
   entry: CanopyCloudAccountEntry,
@@ -58,6 +60,7 @@ export function recordCanopyCloudSessionProbe(
   status.record(probe, entry, outcome);
 }
 
+/** After readable credential state changes, including same-key replacement. */
 export function resetCanopyCloudSessionCredential(): void {
   status.resetCredential();
 }

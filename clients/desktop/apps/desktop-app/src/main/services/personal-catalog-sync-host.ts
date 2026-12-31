@@ -84,6 +84,7 @@ async function readCatalogGeneration(
     })
     .parse(response);
 }
+/** Accountless only when enrollment began signed out; otherwise bound to the enrolling account. */
 const pendingRestoreSchema = z
   .object({
     version: z.literal(1),
@@ -113,6 +114,7 @@ async function bindPendingRestore(
   }
   if (!marker || token !== epoch) return;
   if (marker.accountId !== undefined && marker.accountId !== accountId) {
+    // Another account's enrollment intent never authorizes restoring this one.
     await rm(pendingRestoreFile(), { force: true });
     return;
   }
@@ -270,6 +272,7 @@ async function sync(): Promise<void> {
   await current.enqueue(payloads);
   await current.flush();
 }
+/** Resolves once this sync and any refresh requested while it ran settle. */
 export function refreshPersonalCatalogSync(): Promise<void> {
   if (running) {
     refreshPending = true;
@@ -291,6 +294,8 @@ export async function personalCatalogPreferenceChanged(): Promise<void> {
   service = null;
   owner = null;
   old?.dispose();
+  // Serialize local mutations only: a later toggle fences this work immediately
+  // and never waits for the preceding toggle's remote generation request.
   const local = preferenceChanges.then(async (): Promise<void> => {
     if (token !== epoch) return;
     await old?.disable();
@@ -355,3 +360,7 @@ export function stopPersonalCatalogSync(): void {
   unsubscribe?.();
   unsubscribe = null;
 }
+
+export const personalCatalogSyncHostTestExports: {
+  sync: () => Promise<void>;
+} = { sync };

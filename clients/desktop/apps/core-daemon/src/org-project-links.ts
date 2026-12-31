@@ -17,6 +17,13 @@ import {
 import type { CanopyJsonSourcePort } from '@canopy/core-runtime/node/script/canopy-json-port';
 import type { DaemonWorkspaceContextStore } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
 
+/*
+ * CAN-10302: compose `core.orgProject.links.*` over the daemon's catalog, its
+ * workspace context store, the W5 workspace records and its Git reader. The
+ * daemon is the one writer of `<dataRoot>/org-project-links.json`.
+ * CAN-9912: also compose `core.orgProject.folder.inspect` over the same
+ * catalog, W5 records, Git reader and `canopyJson`.
+ */
 const ORG_PROJECT_LINKS_SERVICES = new WeakMap<
   RuntimeModule,
   Pick<OrgProjectLinksService, 'list'>
@@ -33,10 +40,10 @@ export function createDaemonOrgProjectLinksModule(options: {
   readonly workspaceContext: DaemonWorkspaceContextStore;
   readonly dataRoot: string;
   readonly os: string | null;
+  /** The bundled composition's Git reader; split mode has none. */
   readonly git: () => GitRepositoryReader | undefined;
   readonly gitTimeoutMs: number;
   readonly canopyJson: CanopyJsonSourcePort;
-  readonly beginDismissal?: () => () => void;
 }): RuntimeModule {
   const git = options.git;
   const service = createOrgProjectLinksService({
@@ -70,17 +77,8 @@ export function createDaemonOrgProjectLinksModule(options: {
         'core.orgProject.links.list': (params) => service.list(params),
       },
       instructions: {
-        'core.orgProject.links.decide': async (params, context) => {
-          const finish =
-            params.decision === 'dismiss'
-              ? options.beginDismissal?.()
-              : undefined;
-          try {
-            return await service.decide(params, context.signal);
-          } finally {
-            finish?.();
-          }
-        },
+        'core.orgProject.links.decide': (params, context) =>
+          service.decide(params, context.signal),
       },
       streams: {},
     },

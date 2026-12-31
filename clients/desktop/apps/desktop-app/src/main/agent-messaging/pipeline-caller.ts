@@ -4,11 +4,14 @@ import { PipelineHostRefusal } from '@canopy/execution-engine/pipelines/host-act
 import type { ProjectOwnerContext } from '@canopy/desktop-shared/types';
 import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
 
+// The shared caller, which the web host binds for cloud projects too.
 export type { PipelineTrustedCaller } from '@canopy/agent-actions';
 
+/** Throws `PipelineHostRefusal('owner_context_unavailable')` for an unparseable owner. */
 export function pipelineTrustedCaller(
   caller: PipelineHostActionCaller,
 ): PipelineTrustedCaller {
+  // Same default as the host owner check (`callerOwner` in pipeline-owner-policy).
   const parsed = parseWorkspaceContext(caller.executionContext ?? 'personal');
   if (parsed === null)
     throw new PipelineHostRefusal(

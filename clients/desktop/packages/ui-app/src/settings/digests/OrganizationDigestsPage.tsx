@@ -6,6 +6,11 @@ import { teamPagePropsFromData } from '../organization/team-page-props';
 import type { SettingsPageProps } from '../pages/page-props';
 import { OrganizationDigestArchive } from './OrganizationDigestArchive';
 
+/**
+ * `/organization/[orgId]/digests`: the organization's digest archive inside
+ * the organization page shell. A lapsed organization has no archive
+ * (`archive` is `null`) and the shell renders its lapsed panel instead.
+ */
 export function OrganizationDigestsPage({
   page,
 }: SettingsPageProps<'organization.digests'>): JSX.Element {

@@ -55,6 +55,10 @@ const PLANS_CAPABILITY = 'plans-crud-v1';
 const DEFAULT_SYNC_DEBOUNCE_MS = 1_000;
 const DEFAULT_BASE_RETRY_MS = 5_000;
 const DEFAULT_MAX_RETRY_MS = 5 * 60 * 1_000;
+/**
+ * Retries of a sync whose snapshot is saved but whose comments are not read
+ * back: bounded, so an endpoint that keeps failing leaves the share `error`.
+ */
 const MAX_FINISH_RETRIES = 5;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_ERROR_MESSAGE_LENGTH = 500;
@@ -116,12 +120,19 @@ export interface SharedPlanSyncCoordinatorOptions {
   ) => PlanEngine;
   readonly writeScope: (scope: PlanScopeIds) => PlanScopeIds;
   readonly supportedScope: (scope: PlanScopeIds) => Promise<void>;
+  /** Acquires the worktree mutation fence before a Cloud write and returns its release. */
   readonly admitFence?: (scope: PlanScopeIds) => () => void;
+  /** Reserves a monotonic comment refresh order before sending a Cloud write. */
   readonly nextCommentRefreshOrder?: () => number;
+  /** Drains any in-flight comment refresh for `(scope, planId)` before unshare writes. */
   readonly drainCommentRefreshes?: (
     scope: PlanScopeIds,
     planId: string,
   ) => Promise<void>;
+  /**
+   * Ordered, unshare-fenced remote comment merge shared with
+   * `core.plan.comments.refresh` so all comment sources serialize per plan.
+   */
   readonly mergeRemoteComments?: (input: {
     readonly scope: PlanScopeIds;
     readonly planId: string;
@@ -140,6 +151,7 @@ export interface SharedPlanSyncCoordinatorOptions {
   ) => Promise<{
     plan: StoredPlan | null;
     changed: boolean;
+    /** The threads Cloud answered, as read (before salvage). */
     remoteThreads?: unknown;
   }>;
 }
@@ -183,6 +195,10 @@ function withCurrentOwner(plan: StoredPlan): StoredPlan {
   return worktreeId === plan.worktreeId ? plan : { ...plan, worktreeId };
 }
 
+/**
+ * Strip legacy absolute `sourceFilePath` values (written by early import builds)
+ * before a stored plan crosses the wire in a share result or event.
+ */
 function toPortableStoredPlan(plan: StoredPlan): Record<string, unknown> {
   const current = withCurrentOwner(plan);
   const rawSourceFilePath = current['sourceFilePath'];
@@ -342,6 +358,7 @@ function fixedHttpErrorMessage(status: number, validated: boolean): string {
   return 'Could not reach Canopy Cloud. Check your connection and try again.';
 }
 
+/** Fixed, path-free error message safe to store in `lastSyncError` and stream events. */
 function safeSyncErrorMessage(error: unknown): string {
   if (error instanceof CanopyOperationError) {
     const details = isRecord(error.payload.details)
@@ -524,6 +541,8 @@ function mapCloudRefusal(
   writeAttempted: boolean,
   stage: NonNullable<PlanShareErrorDetails['stage']>,
 ): CanopyOperationError {
+  // Only refusals that occur after the HTTP request leaves the host may have
+  // reached Cloud; pre-send custody/policy refusals never sent a write.
   const mayHaveSent =
     writeAttempted &&
     (refusal.reason === 'unreachable' ||
@@ -668,6 +687,12 @@ function isFinishStageError(error: unknown): boolean {
   );
 }
 
+/**
+ * Where a plan's background sync is. `waiting` sits on its debounce or retry
+ * timer (or, `held`, behind an unshare), `queued` is in the plan's queue,
+ * `running` is the one op the queue runs, and `stopped` ended on a terminal
+ * failure whose `error` status may still be unrecorded.
+ */
 type SyncPhase = 'waiting' | 'queued' | 'running' | 'stopped';
 
 interface SyncStop {
@@ -677,20 +702,40 @@ interface SyncStop {
   attempts: number;
 }
 
+/**
+ * A plan's background sync, queued by an edit and retried as itself. It owns
+ * its context (signal, account epoch, bound account), its retry budgets and
+ * its read-first flag: no other op resets them. Only a new edit after it
+ * stopped, a successful share or unshare, or an account change replaces it.
+ */
 interface SyncOp {
   readonly signal: AbortSignal;
   readonly accountEpoch: number;
   account?: BoundAccount;
   phase: SyncPhase;
   timer?: ReturnType<typeof setTimeout>;
+  /** Paused by a queued or running unshare; resumed if the unshare fails. */
   held: boolean;
+  /** Pre-Cloud and publish retries since its last success (backoff). */
   attempts: number;
+  /** Finish retries spent: its write is saved, its comments unread. */
   finishAttempts: number;
+  /**
+   * Read Cloud's comments back before publishing any: a merge from Cloud
+   * meanwhile is then never mistaken for a local edit.
+   */
   readFirst: boolean;
+  /** An edit arrived while it ran: it runs again. */
   dirty: boolean;
   stop?: SyncStop;
 }
 
+/**
+ * A plan update whose outcome is unknown (no reply, a timeout, a 5xx, an
+ * unexpected 2xx, or a 2xx whose body could not be read). The next share or
+ * sync of that plan reads Cloud's snapshot hash before anything else, so a
+ * write is never acknowledged unread nor replayed blind.
+ */
 interface UncertainWrite {
   readonly remoteId: string;
   readonly expectedSnapshotHash: string;
@@ -712,6 +757,11 @@ type LaneEntry =
   | { readonly kind: 'sync'; readonly op: SyncOp }
   | { readonly kind: 'status'; readonly op: SyncOp };
 
+/**
+ * One plan's serialized work: shares, unshares, sync attempts and status
+ * retries run one at a time, in order. Supersession is a queue decision, made
+ * where an op ends, never a counter another op can bump mid-flight.
+ */
 interface PlanLane {
   readonly key: string;
   readonly ref: SyncRef;
@@ -721,8 +771,11 @@ interface PlanLane {
   unshare?: LaneUnshare;
   uncertain?: UncertainWrite;
   boundAccount?: ConfirmedShareOwner;
+  /** The local comments Cloud is known to hold (pushed or read back). */
   lastPushedCommentHash?: string;
+  /** Edits seen, so a share supersedes only syncs queued before it read. */
   edits: number;
+  /** Writes outside the queue (an edit's `pending` status). */
   readonly side: Set<Promise<unknown>>;
 }
 
@@ -750,8 +803,14 @@ export function createSharedPlanSyncCoordinator(
   const eventLog: ShareEventLogEntry[] = [];
 
   const lanes = new Map<string, PlanLane>();
+  /**
+   * Finish errors raised after the PUT's share state (its snapshot hash) was
+   * saved: a retry starts from that hash, so it is safe to arm one.
+   */
   const afterSavedShare = new WeakSet<object>();
+  /** Plan writes whose outcome on Cloud is unknown: reconciled, never assumed. */
   const uncertainOutcomes = new WeakSet<object>();
+  /** Refusals before any Cloud write (a held worktree fence): retried, never a stop. */
   const fenceRefusals = new WeakSet<object>();
   const listeners = new Set<
     (event: PlanShareEvent, cursor: CanopyStreamCursor) => void
@@ -780,6 +839,8 @@ export function createSharedPlanSyncCoordinator(
       accountEpoch += 1;
       for (const lane of lanes.values()) {
         const op = lane.sync;
+        // Its work ends with the account, so its status may still read
+        // `pending` or `syncing`, or a stop may be unrecorded.
         const unsettled =
           op !== undefined &&
           !(op.phase === 'stopped' && op.stop?.recorded === true);
@@ -797,7 +858,14 @@ export function createSharedPlanSyncCoordinator(
     },
   );
 
+  /**
+   * A share whose background sync an account change ended is left `error`,
+   * never `pending` or `syncing` with nothing queued: queued after that sync,
+   * it records the end once the sync has stopped. New work since records its
+   * own outcome.
+   */
   async function recordAccountMoved(lane: PlanLane): Promise<void> {
+    // An edit's `pending` write issued before the change lands first.
     await Promise.allSettled([...lane.side]);
     if (lane.sync || disposed) return;
     await writeShareState(lane.ref, (share) =>
@@ -855,7 +923,9 @@ export function createSharedPlanSyncCoordinator(
       }
       // eslint-disable-next-line no-console -- surface finish-stage local persistence cause when no logger is injected
       console.warn(message);
-    } catch {}
+    } catch {
+      // Logging must never replace the user-facing operation error.
+    }
   }
 
   function disposedError(): CanopyOperationError {
@@ -885,9 +955,15 @@ export function createSharedPlanSyncCoordinator(
     for (const listener of listeners) {
       try {
         listener(event, cursor);
-      } catch {}
+      } catch {
+        // One listener failing must not block other subscribers or writes.
+      }
     }
   }
+
+  // ---------------------------------------------------------------------
+  // The per-plan queue
+  // ---------------------------------------------------------------------
 
   function enqueue(lane: PlanLane, entry: LaneEntry): void {
     lane.queue.push(entry);
@@ -895,6 +971,7 @@ export function createSharedPlanSyncCoordinator(
   }
 
   async function pump(lane: PlanLane): Promise<void> {
+    // Later tick: the caller's synchronous bookkeeping lands first.
     await Promise.resolve();
     try {
       for (
@@ -931,6 +1008,7 @@ export function createSharedPlanSyncCoordinator(
     if (disposed) return Promise.reject(disposedError());
     let begin = (): void => undefined;
     let abandon: (error: CanopyOperationError) => void = () => undefined;
+    // Settles when the queue reaches this op, or rejects if it never will.
     const turn = new Promise<void>((resolve, reject) => {
       begin = resolve;
       abandon = reject;
@@ -954,6 +1032,7 @@ export function createSharedPlanSyncCoordinator(
     return Math.min(baseRetryMs * 2 ** Math.max(0, attempt - 1), maxRetryMs);
   }
 
+  /** Arms a sync op's next run, or holds it behind a pending unshare. */
   function armSync(lane: PlanLane, op: SyncOp, delayMs: number): void {
     clearTimeout(op.timer);
     op.timer = undefined;
@@ -981,6 +1060,7 @@ export function createSharedPlanSyncCoordinator(
     op.timer = timer;
   }
 
+  /** Arms a stopped op's unrecorded `error` status write (not sync work). */
   function armStatus(lane: PlanLane, op: SyncOp): void {
     const stop = op.stop;
     if (!stop || stop.recorded) return;
@@ -1021,11 +1101,14 @@ export function createSharedPlanSyncCoordinator(
       held: false,
       attempts: 0,
       finishAttempts: 0,
+      // A replaced op that still had to read Cloud back passes that on: its
+      // comments may have been merged from Cloud since its last publish.
       readFirst: replaced?.readFirst ?? false,
       dirty: false,
     };
   }
 
+  /** New local work for a plan's background sync: queue it or coalesce it. */
   function scheduleEdit(lane: PlanLane, account?: BoundAccount): void {
     const op = lane.sync;
     if (!op || op.phase === 'stopped' || isStale(op)) {
@@ -1038,8 +1121,10 @@ export function createSharedPlanSyncCoordinator(
     if (account && !op.account) op.account = account;
     if (op.phase === 'waiting') armSync(lane, op, debounceMs);
     else if (op.phase === 'running') op.dirty = true;
+    // `queued`: it reads the latest plan when it runs.
   }
 
+  /** Pauses background work while an unshare is queued or running. */
   function holdBackground(lane: PlanLane): void {
     const op = lane.sync;
     if (!op || !op.timer) return;
@@ -1111,8 +1196,13 @@ export function createSharedPlanSyncCoordinator(
         armStatus(lane, op);
       return;
     }
+    // Written, or the share it was for is gone: either way nothing is left.
     stop.recorded = true;
   }
+
+  // ---------------------------------------------------------------------
+  // Plan store and Cloud helpers
+  // ---------------------------------------------------------------------
 
   async function withWorktreeFence<T>(
     scope: PlanScopeIds,
@@ -1338,6 +1428,9 @@ export function createSharedPlanSyncCoordinator(
       if (disposed || lane.unshare) {
         throw new CommentMergeSkipped('Plan is being unshared');
       }
+      // Fail closed either way. A changed account is moved custody (its
+      // change also ends this sync's context); a read that is not `ready`
+      // may be transient, so it fails the merge as a retried finish error.
       if (now.kind !== 'ready') {
         throw new Error('The Cloud account could not be read');
       }
@@ -1395,6 +1488,11 @@ export function createSharedPlanSyncCoordinator(
     }
   }
 
+  /**
+   * Reads Cloud's comments back into the plan and acknowledges them when the
+   * merge left what Cloud holds. A failure is a retried finish error, never a
+   * silent `synced`.
+   */
   async function readCommentsBack(
     lane: PlanLane,
     account: VerifiedAccount,
@@ -1427,6 +1525,11 @@ export function createSharedPlanSyncCoordinator(
     }
   }
 
+  /**
+   * The comments a background PUT answered, merged under its held fence. A
+   * failure is recorded under that same fence, so a worktree hold waiting
+   * behind it can never leave the share `synced` over unsaved comments.
+   */
   async function mergeBackgroundComments(
     lane: PlanLane,
     op: SyncOp,
@@ -1460,6 +1563,13 @@ export function createSharedPlanSyncCoordinator(
     }
   }
 
+  /**
+   * The comments a merge from Cloud left locally are Cloud's: nothing in them
+   * is a local edit to publish. Recording their hash keeps a later sync (a
+   * finish retry included) from sending them back in a PUT, which would
+   * reapply thread status over a teammate's newer resolve or reopen. A local
+   * edit the merge kept, or one made after it, still differs and is published.
+   */
   function adoptMergedComments(
     lane: PlanLane,
     plan: StoredPlan,
@@ -1468,6 +1578,12 @@ export function createSharedPlanSyncCoordinator(
     const tracked = toTrackedPlan(plan);
     if (!tracked) return;
     const local = toWireCommentThreads(tracked.commentThreads);
+    // Only when the merge left what Cloud holds, in everything a PUT could
+    // change (threads, their status, which comments exist; Cloud keeps a
+    // comment's first body once its id exists): a reply or
+    // status change the merge kept (saved while the PUT was in flight) is not
+    // on Cloud, so it must still be published. Timestamps and anchor state
+    // the desktop keeps or recomputes are not compared.
     if (publishableComments(local) === publishableComments(remoteThreads))
       lane.lastPushedCommentHash = commentThreadsHash(local);
   }
@@ -1492,6 +1608,12 @@ export function createSharedPlanSyncCoordinator(
     return salvaged ? toWireCommentThreads(salvaged) : null;
   }
 
+  /**
+   * Marks a share `synced` once its PUT's snapshot and comments are saved,
+   * only while it still names that remote and snapshot. A refusal (a worktree
+   * hold) is a retried finish error, so the share never strands `pending` or
+   * `syncing` without a timer.
+   */
   async function markSynced(
     ref: SyncRef,
     remoteId: string,
@@ -1572,6 +1694,8 @@ export function createSharedPlanSyncCoordinator(
     });
     if (reply.kind === 'refused') {
       const refusal = mapCloudRefusal(reply, true, 'publish');
+      // Sent, with no readable answer (or cut off while in flight): Cloud
+      // may hold the write or not.
       throw reply.reason === 'unreachable' ||
         reply.reason === 'invalid_response' ||
         reply.reason === 'revoked'
@@ -1586,8 +1710,11 @@ export function createSharedPlanSyncCoordinator(
         true,
         'publish',
       );
+      // A server failure may follow its commit.
       throw reply.status >= 500 ? uncertain(error) : error;
     }
+    // Cloud answers a plan write 200 or 201 with the plan it saved; any other
+    // 2xx, or a body that is not that plan, proves nothing either way.
     const detail =
       reply.status === 200 || reply.status === 201
         ? parseSharedPlanDetail(reply.body)
@@ -1604,6 +1731,7 @@ export function createSharedPlanSyncCoordinator(
     return { detail, commentsOmitted: reply.omittedJsonFields === true };
   }
 
+  /** A plan update (PUT); an unknown outcome is kept on the lane to reconcile. */
   async function sendPlanUpdate(
     lane: PlanLane,
     input: {
@@ -1641,6 +1769,8 @@ export function createSharedPlanSyncCoordinator(
         signal: input.signal,
       });
     } catch (error) {
+      // Anything but a definite answer (a cancel or abort included) leaves
+      // the outcome unknown.
       if (
         !(error instanceof CanopyOperationError) ||
         uncertainOutcomes.has(error)
@@ -1648,10 +1778,20 @@ export function createSharedPlanSyncCoordinator(
         record(input.parts.snapshotHash);
       throw error;
     }
+    // Applied, but kept unsettled until the caller saves Cloud's answer: a
+    // failed save is then reconciled, never resent with the old hash.
     record(sent.detail.snapshotHash);
     return sent;
   }
 
+  /**
+   * Settles an update whose outcome is unknown, before any other write of the
+   * plan: Cloud's snapshot hash says whether it committed. Committed, the
+   * share saves Cloud's state and reads comments back before publishing any;
+   * not committed, the update is simply sent again; a third snapshot is a
+   * conflict. A comment-only update leaves the snapshot unchanged, so it is
+   * settled by reading the comments back.
+   */
   async function reconcileUncertain(
     lane: PlanLane,
     account: VerifiedAccount,
@@ -1760,6 +1900,9 @@ export function createSharedPlanSyncCoordinator(
     if (reply.kind === 'refused') {
       throw mapCloudRefusal(reply, true, 'publish');
     }
+    // Only a validated Cloud JSON 404 envelope under proven creator custody
+    // confirms the hosted copy is gone: Cloud returns the same 404 for another
+    // creator's live plan, and unvalidated proxy/HTML 404s are never proof.
     if (
       input.allowValidated404 &&
       reply.status === 404 &&
@@ -1778,6 +1921,11 @@ export function createSharedPlanSyncCoordinator(
     }
   }
 
+  // ---------------------------------------------------------------------
+  // Background sync
+  // ---------------------------------------------------------------------
+
+  /** One attempt of a background sync; it throws to retry or stop. */
   async function syncAttempt(lane: PlanLane, op: SyncOp): Promise<void> {
     const { ref } = lane;
     const scope = scopeOf(ref);
@@ -1824,6 +1972,8 @@ export function createSharedPlanSyncCoordinator(
     try {
       await writeShareStatus(ref, 'syncing');
     } catch (cause) {
+      // Nothing was sent: a refusal here (a held worktree fence, which the
+      // daemon answers failed_precondition) is retried, never a stop.
       const refusal = shareError(
         'unavailable',
         'This worktree is temporarily locked. Try again in a moment.',
@@ -1834,6 +1984,7 @@ export function createSharedPlanSyncCoordinator(
       throw refusal;
     }
 
+    // At most twice: a read-back first, then what it left to publish.
     for (let pass = 0; pass < 2; pass += 1) {
       if (isStale(op)) return;
       const latest = toTrackedPlan(await readPlan(scope, ref.planId));
@@ -1880,8 +2031,10 @@ export function createSharedPlanSyncCoordinator(
       if (pass === 0) {
         await readCommentsBack(lane, account, op.signal, false);
         op.readFirst = false;
+        // A read-back left something unpublished: publish it in this attempt.
         if (unpublished || op.dirty) continue;
       }
+      // A queued unshare decides first; should it fail, this op runs again.
       if (lane.unshare) {
         op.dirty = true;
         return;
@@ -1897,6 +2050,7 @@ export function createSharedPlanSyncCoordinator(
     }
   }
 
+  /** Sends a background update and settles its reply. */
   async function publish(
     lane: PlanLane,
     op: SyncOp,
@@ -1928,6 +2082,10 @@ export function createSharedPlanSyncCoordinator(
         };
       }
       if (disposed) return { result, commentsOmitted };
+      // Always persist the confirmed snapshot hash and remote revision, even
+      // with an unshare queued: if its DELETE fails, the next sync must start
+      // from the new hash instead of hitting 409. The status stays `pending`
+      // here; `synced` is written only once the reply's comments are saved.
       let othersPending = false;
       let updated: StoredPlan | null;
       try {
@@ -1964,6 +2122,8 @@ export function createSharedPlanSyncCoordinator(
           { writeSent: true, stage: 'finish' },
         );
       }
+      // Cloud acknowledged these comments: a retry after a failed merge or
+      // read-back reads them instead of replaying this PUT.
       lane.lastPushedCommentHash = commentHash;
       lane.uncertain = undefined;
       if (!commentsOmitted && !isStale(op)) {
@@ -1974,6 +2134,8 @@ export function createSharedPlanSyncCoordinator(
           account,
           commentOrder,
         );
+        // A queued unshare leaves the share `pending`: this op runs again
+        // should that unshare fail.
         if (lane.unshare) op.dirty = true;
         if (
           merged &&
@@ -1993,6 +2155,7 @@ export function createSharedPlanSyncCoordinator(
       return { result, commentsOmitted };
     });
     if (isStale(op) || !written.commentsOmitted) return;
+    // The reply omitted comments: read them back, then mark `synced`.
     if (lane.unshare) {
       op.dirty = true;
       return;
@@ -2007,6 +2170,7 @@ export function createSharedPlanSyncCoordinator(
       );
   }
 
+  /** Records a failed attempt and decides, once, whether its op retries or stops. */
   async function handleSyncError(
     lane: PlanLane,
     op: SyncOp,
@@ -2017,6 +2181,7 @@ export function createSharedPlanSyncCoordinator(
     try {
       latest = toTrackedPlan(await readPlan(scopeOf(ref), ref.planId));
     } catch {
+      // The plan could not be read: retry the attempt, decide then.
       if (lane.sync !== op || isStale(op)) return;
       op.attempts += 1;
       armSync(lane, op, backoffMs(op.attempts));
@@ -2050,16 +2215,21 @@ export function createSharedPlanSyncCoordinator(
         };
       });
     } catch {
+      // The status write met the same held fence: a retry is armed even for
+      // a stop, so the share never strands `syncing`.
       recorded = false;
     }
     if (lane.sync !== op || isStale(op)) return;
     if (stop) {
       if (op.dirty) {
+        // An edit arrived during the failed attempt: that is new work.
         const next = newSyncOp(op.account, op);
         lane.sync = next;
         armSync(lane, next, debounceMs);
         return;
       }
+      // A stop stays a stop: only its unrecorded `error` status is retried,
+      // never the sync, which could resend a committed write.
       op.phase = 'stopped';
       op.stop = { remoteId, lastSyncError, recorded, attempts: 0 };
       armStatus(lane, op);
@@ -2072,6 +2242,10 @@ export function createSharedPlanSyncCoordinator(
     op.attempts += 1;
     armSync(lane, op, op.dirty ? debounceMs : backoffMs(op.attempts));
   }
+
+  // ---------------------------------------------------------------------
+  // Foreground share and unshare
+  // ---------------------------------------------------------------------
 
   function ownerRefusal(
     plan: TrackedPlanData,
@@ -2115,6 +2289,8 @@ export function createSharedPlanSyncCoordinator(
     assertShareScopeTarget(params);
     const lane = laneFor(canonicalRef(scope, params.planId));
     if (lane.unshare) throw unsharingConflict();
+    // Every check that can refuse runs before the share is queued, so a
+    // refused share never touches the plan's queued work.
     const plan = toTrackedPlan(await readPlan(scope, params.planId));
     if (!plan) return null;
     const expectedAccountId =
@@ -2153,6 +2329,7 @@ export function createSharedPlanSyncCoordinator(
     if (before.share && !createsShareFor(before, shareScope)) {
       const refusal = ownerRefusal(before, false, account);
       if (refusal) throw refusal;
+      // An earlier update whose outcome is unknown is settled first.
       try {
         await reconcileUncertain(lane, account, signal);
       } catch (error) {
@@ -2211,6 +2388,9 @@ export function createSharedPlanSyncCoordinator(
           : {};
         const shareCreatorId =
           remote.createdBy.id || (createsShare ? account.accountId : undefined);
+        // A stored creator holds only for the remote it was proven on: a POST
+        // that replaced the share (another scope or account) answers a new
+        // remote ID whose creator is this reply's.
         const keptOwnerAccountId =
           plan.share?.remoteId === remote.id
             ? plan.share.ownerAccountId
@@ -2268,8 +2448,11 @@ export function createSharedPlanSyncCoordinator(
             { writeSent: true, stage: 'finish' },
           );
         }
+        // Cloud's answer is saved: nothing about this update is unknown.
         lane.uncertain = undefined;
 
+        // This share published the plan as it read it: background sync work
+        // queued before that read is superseded; an edit since is not.
         const op = lane.sync;
         if (op && op.phase !== 'running' && lane.edits === editsSeen)
           dropSync(lane, op);
@@ -2313,6 +2496,8 @@ export function createSharedPlanSyncCoordinator(
     await supportedScope(scope);
     const expectedAccountId =
       context.metadata.expectedCloudAccountId?.trim() || undefined;
+    // Verify caller account custody BEFORE joining an existing unshare so a
+    // mismatched or signed-out caller cannot piggyback on another unshare.
     const verifiedAccount = await resolveVerifiedAccount(
       expectedAccountId,
       'access',
@@ -2333,6 +2518,7 @@ export function createSharedPlanSyncCoordinator(
         { writeSent: false, stage: 'prepare' },
       );
     }
+    // Refused before it is queued: another account's share is never paused.
     const initialOwnerAccountId = confirmedOwnerFor(
       lane,
       toTrackedPlan(await readPlan(scope, params.planId))?.share,
@@ -2376,6 +2562,7 @@ export function createSharedPlanSyncCoordinator(
     token.entry = entry;
     lane.unshare = entry;
     holdBackground(lane);
+    // Abandoned (dispose) or settled, the lane is no longer unsharing.
     promise.then(
       () => {
         if (lane.unshare === entry) lane.unshare = undefined;
@@ -2451,6 +2638,7 @@ export function createSharedPlanSyncCoordinator(
             signal,
           });
         }
+        // Cloud's copy is gone: everything queued for it ends here.
         if (lane.boundAccount?.remoteId === planShare.remoteId)
           lane.boundAccount = undefined;
         lane.lastPushedCommentHash = undefined;
@@ -2487,6 +2675,12 @@ export function createSharedPlanSyncCoordinator(
     }
   }
 
+  /**
+   * A failed unshare leaves the plan's background work exactly as it found
+   * it: the paused sync resumes as itself (its budgets and read-first flag),
+   * a stopped sync stays stopped (only its unrecorded status is retried), and
+   * only a share left unsynced with nothing queued gets a new sync.
+   */
   function resumeAfterFailedUnshare(
     lane: PlanLane,
     restoreSyncStatus: TrackedPlanShareState['syncStatus'] | undefined,
@@ -2527,6 +2721,7 @@ export function createSharedPlanSyncCoordinator(
     );
     lane.edits += 1;
     if (lane.unshare) {
+      // Kept, paused: it runs only if the unshare fails.
       scheduleEdit(lane);
       return false;
     }

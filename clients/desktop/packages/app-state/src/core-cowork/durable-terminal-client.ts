@@ -23,19 +23,28 @@ import {
   type DurableTerminalConnection,
 } from './durable-pty-client';
 
+/** As the desktop PTY host keeps for a terminal's first mount. */
 const REPLAY_MAX_BYTES = 256 * 1024;
+/** As the web runtime holds while a durable shell is still connecting. */
 const PENDING_INPUT_MAX_BYTES = 64 * 1024;
 const SHELL = '/bin/bash';
 
+/**
+ * What links a panel's terminal to its shell across a reload (CAN-6939): the
+ * panel binds `sessionId`, which this client mints, while the web core names
+ * the shell `shellTerminalId`, known once the shell exists.
+ */
 export interface DurableTerminalRecord {
   readonly sessionId: string;
   readonly projectId: string;
   readonly worktreeId: string;
+  /** The chat whose sandbox runs the shell. */
   readonly chatId: string;
   readonly shellTerminalId: string | null;
   readonly createdAt: number;
 }
 
+/** Where a host keeps the records; none means nothing outlives the page. */
 export interface DurableTerminalRecordStore {
   list(projectId: string, worktreeId: string): readonly DurableTerminalRecord[];
   put(record: DurableTerminalRecord): void;
@@ -43,10 +52,22 @@ export interface DurableTerminalRecordStore {
 }
 
 export interface DurableTerminalClientOptions {
+  /** The current web core connection, read at every call. */
   readonly connection: () => DurableTerminalConnection | undefined;
+  /** The cloud chat whose sandbox a work entry's terminals run in. */
   readonly chatIdOf: (worktreeId: string) => string | null;
+  /**
+   * Live terminals at once. Each holds one relay stream, and the relay's
+   * stream cap is shared with chat streams.
+   */
   readonly maxTerminals: number;
   readonly records?: DurableTerminalRecordStore;
+  /**
+   * The terminal ids the host's panels bind for a work entry, saved or
+   * live. Only a bound terminal is brought back: a record no panel binds is
+   * a closed tab's, and goes. A bound one that no record brings back shows
+   * as ended, with its restart, rather than loading forever.
+   */
   readonly boundTerminalIds?: (
     projectId: string,
     worktreeId: string,
@@ -56,14 +77,10 @@ export interface DurableTerminalClientOptions {
 }
 
 export interface DurableTerminalClient extends TerminalClient {
+  /** Whether this client spawned `terminalId` and still tracks it. */
   owns(terminalId: string): boolean;
+  /** Kills every live terminal: the binding ended. */
   dispose(): void;
-}
-
-interface PendingInput {
-  readonly bytes: Uint8Array<ArrayBuffer>;
-  readonly resolve: () => void;
-  readonly reject: (error: unknown) => void;
 }
 
 interface Entry {
@@ -71,21 +88,27 @@ interface Entry {
   readonly pty: DurablePtyClient;
   readonly replay: Uint8Array[];
   replayBytes: number;
+  /** Bytes of output delivered so far: the last byte's sequence number. */
   seq: number;
   exited: boolean;
-  readonly pendingInput: PendingInput[];
-  readonly keyedWrites: Map<string, Promise<void>>;
+  /** Input typed before the shell opened; `DurablePtyClient` drops it until then. */
+  pendingInput: Uint8Array<ArrayBuffer> | null;
+  /** This terminal's write receipts, as the local terminal service keeps them. */
+  readonly writtenKeys: Set<string>;
 }
 
 interface Ended {
   readonly session: TerminalSession;
   readonly exitCode: number | null;
   readonly signal: string | null;
+  /** The output it held when it ended, for a pane that attaches later. */
   readonly replay: Uint8Array;
   readonly seq: number;
+  /** The same output as lines, which hydration reports. */
   readonly scrollbackLines: readonly string[];
 }
 
+/** As the shared terminal store keeps a persisted terminal's history. */
 const SCROLLBACK_MAX_LINES = 5000;
 
 function joined(chunks: readonly Uint8Array[], length: number): Uint8Array {
@@ -110,6 +133,17 @@ type Listener<K extends TerminalEventName> = {
   readonly filter?: SubscriptionFilter;
 };
 
+/**
+ * The shared terminal slice's client for cloud chat work entries (CAN-6175
+ * R10): one durable shell per terminal on the web core's `worker.terminal.*`
+ * operations, through `DurablePtyClient`. With a record store, a later page
+ * reattaches each of a work entry's own shells from its record (CAN-6939);
+ * there is no saved scrollback beyond what the web core replays.
+ * `terminal.restore` starts a fresh shell in a terminal that ended without
+ * the user closing it. The panel's layout lives in memory for the binding's
+ * lifetime.
+ */
+/** Runs `run` now; a throw becomes the promise's rejection. */
 function settle<T>(run: () => T): Promise<T> {
   return new Promise<T>((resolve) => {
     resolve(run());
@@ -123,9 +157,14 @@ export function createDurableTerminalClient(
   const now = options.now ?? ((): number => Date.now());
   const encoder = new TextEncoder();
   const entries = new Map<string, Entry>();
+  // Shells that ended without the user closing them: a restart brings a fresh
+  // shell up in the same terminal (CAN-6732), so they stay this client's.
   const ended = new Map<string, Ended>();
+  // Terminals brought back from records, which hydration reports.
   const reattached = new Set<string>();
+  // Shells past the cap at a reload, by terminal: a restart resumes them.
   const held = new Map<string, string>();
+  /** Ends a held shell, which has no client of its own to end it. */
   const killHeld = (terminalId: string): void => {
     const shell = held.get(terminalId);
     held.delete(terminalId);
@@ -151,6 +190,7 @@ export function createDurableTerminalClient(
   const listeners: { [K in TerminalEventName]: Set<Listener<K>> } = {
     'terminal.output': new Set(),
     'terminal.exit': new Set(),
+    // No command tracking yet: never emitted.
     'terminal.running-changed': new Set(),
   };
 
@@ -171,13 +211,13 @@ export function createDurableTerminalClient(
   ): void => {
     if (entry.exited) return;
     entry.exited = true;
-    for (const { resolve } of entry.pendingInput.splice(0)) resolve();
     entries.delete(entry.session.id);
     if (signal !== TERMINAL_USER_CLOSE_SIGNAL)
       ended.set(entry.session.id, {
         session: entry.session,
         exitCode,
         signal,
+        // A shell can end before its pane attaches; its history stays.
         ...history(joined(entry.replay, entry.replayBytes), entry.seq),
       });
     const event: DomainEventMap['terminal.exit'] = {
@@ -198,6 +238,10 @@ export function createDurableTerminalClient(
     return entry;
   };
 
+  /**
+   * Starts a durable shell for `session` in the chat. The create is only
+   * started here, and a refused one ends the terminal through its close.
+   */
   const record = (
     session: TerminalSession,
     chatId: string,
@@ -233,8 +277,9 @@ export function createDurableTerminalClient(
         if (!entry) return;
         const shell = entry.pty.resume;
         if (shell && !resume) record(session, chatId, shell.terminalId);
-        for (const { bytes, resolve, reject } of entry.pendingInput.splice(0))
-          entry.pty.write(bytes).then(resolve, reject);
+        if (!entry.pendingInput) return;
+        entry.pty.write(entry.pendingInput);
+        entry.pendingInput = null;
       },
       onData: (bytes): void => {
         const entry = slot.entry;
@@ -258,9 +303,12 @@ export function createDurableTerminalClient(
         const entry = slot.entry;
         if (!entry) return;
         if (reason.kind === 'exit') emitExit(entry, reason.code, null);
+        // The sandbox sleeps, which a sent message wakes: the relay carries
+        // no wake of its own (CAN-6690).
         else if (reason.kind === 'sandbox-asleep')
           emitExit(entry, null, TERMINAL_SANDBOX_ASLEEP_SIGNAL);
         else {
+          // Its shell is gone for good: nothing is left to reattach to.
           if (reason.kind === 'connection-lost' && reason.gone)
             options.records?.remove(session.id);
           emitExit(entry, null, TERMINAL_CONNECTION_LOST_SIGNAL);
@@ -274,8 +322,8 @@ export function createDurableTerminalClient(
       replayBytes: 0,
       seq: 0,
       exited: false,
-      pendingInput: [],
-      keyedWrites: new Map(),
+      pendingInput: null,
+      writtenKeys: new Set(),
     };
     slot.entry = entry;
     entries.set(session.id, entry);
@@ -284,22 +332,14 @@ export function createDurableTerminalClient(
     return session;
   };
 
-  const send = (
-    entry: Entry,
-    bytes: Uint8Array<ArrayBuffer>,
-  ): Promise<void> => {
-    if (entry.pty.state === 'open') return entry.pty.write(bytes);
-    const waiting = entry.pendingInput.reduce(
-      (total, pending) => total + pending.bytes.length,
-      0,
-    );
-    if (waiting + bytes.length > PENDING_INPUT_MAX_BYTES)
-      throw new Error('Terminal is still connecting. Try again.');
-    return new Promise((resolve, reject) => {
-      entry.pendingInput.push({ bytes, resolve, reject });
-    });
-  };
-
+  /**
+   * Brings back a work entry's own terminals from their records, once per
+   * client (CAN-6939). Only a record of this project and work entry, in the
+   * chat it names now, reattaches, and only to the one shell it names; the
+   * web core refuses another chat's terminal, and nothing else running in
+   * the sandbox is adopted. Any other record, and a bound terminal with no
+   * record at all, ends with its restart.
+   */
   const reattach = (projectId: string, worktreeId: string): void => {
     const scopeKey = JSON.stringify([projectId, worktreeId]);
     if (reattachedScopes.has(scopeKey)) return;
@@ -333,6 +373,7 @@ export function createDurableTerminalClient(
         tracked(saved.sessionId)
       )
         continue;
+      // No panel binds it: its tab was closed.
       if (!binds(saved.sessionId)) {
         options.records?.remove(saved.sessionId);
         continue;
@@ -355,8 +396,10 @@ export function createDurableTerminalClient(
         });
         continue;
       }
+      // Past the cap: still this work entry's shell, which a restart resumes.
       if (ours && saved.shellTerminalId !== null)
         held.set(session.id, saved.shellTerminalId);
+      // No shell of this work entry's chat to come back to.
       if (!ours) options.records?.remove(saved.sessionId);
       end(session);
     }
@@ -388,6 +431,8 @@ export function createDurableTerminalClient(
       const inScope = (session: TerminalSession): boolean =>
         session.projectId === args.projectId &&
         session.worktreeId === args.worktreeId;
+      // A reattached terminal reaches the panel here, live or ended, so a
+      // panel bound to it never waits on a session that never comes.
       const terminals = [...reattached].flatMap((id) => {
         const live = entries.get(id);
         if (live && inScope(live.session))
@@ -463,6 +508,7 @@ export function createDurableTerminalClient(
     'terminal.attach': ({ terminalId }) =>
       settle(() => {
         const entry = entries.get(terminalId);
+        // A shell that ended before its pane attached: its output, read-only.
         const gone = entry ? undefined : ended.get(terminalId);
         if (gone)
           return { session: gone.session, replay: gone.replay, seq: gone.seq };
@@ -473,27 +519,37 @@ export function createDurableTerminalClient(
           seq: current.seq,
         };
       }),
-    'terminal.write': async ({ terminalId, data, idempotencyKey }) => {
-      const entry = live(terminalId);
-      const earlier =
-        idempotencyKey === undefined
-          ? undefined
-          : entry.keyedWrites.get(idempotencyKey);
-      if (earlier) {
-        await earlier;
-        return 'already_written';
-      }
-      const sent = send(entry, encoder.encode(data));
-      if (idempotencyKey !== undefined)
-        entry.keyedWrites.set(idempotencyKey, sent);
-      await sent;
-      return 'written';
-    },
+    'terminal.write': ({ terminalId, data, idempotencyKey }) =>
+      settle<CommandMap['terminal.write']['result']>(() => {
+        const entry = live(terminalId);
+        if (
+          idempotencyKey !== undefined &&
+          entry.writtenKeys.has(idempotencyKey)
+        )
+          return 'already_written';
+        const bytes = encoder.encode(data);
+        if (entry.pty.state === 'open') entry.pty.write(bytes);
+        else {
+          const previous = entry.pendingInput ?? new Uint8Array();
+          if (previous.length + bytes.length > PENDING_INPUT_MAX_BYTES)
+            throw new Error('Terminal is still connecting. Try again.');
+          const pending = new Uint8Array(previous.length + bytes.length);
+          pending.set(previous);
+          pending.set(bytes, previous.length);
+          entry.pendingInput = pending;
+        }
+        // Only once the bytes are sent or held, so a refused write can retry.
+        if (idempotencyKey !== undefined) entry.writtenKeys.add(idempotencyKey);
+        return 'written';
+      }),
     'terminal.resize': ({ terminalId, cols, rows }) =>
       settle(() => {
         live(terminalId).pty.resize({ cols, rows });
       }),
+    // The user closed it: the exit reaches the panel now, even while the
+    // web core is unreachable, and the shell's own exit is not reported again.
     'terminal.kill': ({ terminalId }) => {
+      // Closed after its shell ended: it is not restarted again.
       killHeld(terminalId);
       ended.delete(terminalId);
       options.records?.remove(terminalId);
@@ -504,6 +560,9 @@ export function createDurableTerminalClient(
       }
       return Promise.resolve();
     },
+    // A shell that ended without the user closing it, such as one refused
+    // while the sandbox slept, restarts as a fresh shell in the same
+    // terminal (CAN-6732). Nothing of the old shell is kept.
     'terminal.restore': ({ terminalId, cols, rows }) => {
       const session = ended.get(terminalId)?.session;
       if (session === undefined)
@@ -519,6 +578,7 @@ export function createDurableTerminalClient(
             `A cloud chat can have at most ${options.maxTerminals} open terminals.`,
           ),
         );
+      // A shell left past the cap at a reload is resumed, not replaced.
       const shell = held.get(terminalId);
       held.delete(terminalId);
       return Promise.resolve(
@@ -536,6 +596,7 @@ export function createDurableTerminalClient(
       forgetTerminalIds,
       ...layout
     }) => {
+      // terminal.kill drops a closed terminal's history; a layout save never does.
       void forgetTerminalIds;
       layouts.set(`${projectId}/${worktreeId}`, layout);
       return Promise.resolve();

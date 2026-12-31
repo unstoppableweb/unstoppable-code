@@ -1,3 +1,9 @@
+// Test-only probe for the Windows owned-child suite; never staged or shipped.
+// Reports the calling process's job, console and handle count, and inspects
+// or ends one process by PID only at a recorded creation time. For CAN-5865
+// it also reports the access fresh opens get and the caller's own handles,
+// holds an inheritable sentinel a child can look for, and switches the
+// caller's SeDebugPrivilege.
 #ifndef _WIN32
 #error "owned-child probe is Windows-only"
 #endif
@@ -48,6 +54,7 @@ static void set(napi_env env, napi_value object, const char *key,
   napi_set_named_property(env, object, key, value);
 }
 
+// FILETIME ticks as decimal text: exact beyond 2^53.
 static napi_value make_ticks(napi_env env, const FILETIME *time) {
   char text[32];
   unsigned long long ticks =
@@ -90,6 +97,8 @@ static napi_value handle_count(napi_env env, napi_callback_info info) {
   return make_number(env, count);
 }
 
+// Opens DELETE access without setting a disposition. A mapped image can deny
+// replacement after exit; this probes sharing without waiting for image teardown.
 static napi_value delete_access(napi_env env, napi_callback_info info) {
   size_t argc = 1, length = 0, copied = 0;
   napi_value arg;
@@ -119,6 +128,10 @@ static napi_value delete_access(napi_env env, napi_callback_info info) {
   return make_number(env, error);
 }
 
+// jobInfo() -> { inJob, limitFlags, activeProcesses, totalProcesses,
+//   assignedProcesses, pids, console: { window, visible } }
+// Job fields are null outside a job or when a query fails. The job is the
+// caller's immediate job when it is nested.
 static napi_value job_info(napi_env env, napi_callback_info info) {
   (void)info;
   napi_value out;
@@ -170,6 +183,7 @@ static napi_value job_info(napi_env env, napi_callback_info info) {
   return out;
 }
 
+// inspect(pid) -> { name, created, running } | null when no process has it.
 static napi_value inspect(napi_env env, napi_callback_info info) {
   DWORD pid;
   if (!pid_arg(env, info, 1, &pid, NULL)) return NULL;
@@ -205,6 +219,8 @@ static napi_value inspect(napi_env env, napi_callback_info info) {
   return out;
 }
 
+// terminate(pid, created) -> true only when that PID still names the process
+// created at `created` and it was ended through the same handle.
 static napi_value terminate(napi_env env, napi_callback_info info) {
   DWORD pid;
   napi_value expected;
@@ -232,6 +248,7 @@ static napi_value terminate(napi_env env, napi_callback_info info) {
   return make_bool(env, ended);
 }
 
+// CAN-5865 Unit A: the access a handle grants, from the kernel.
 typedef NTSTATUS(NTAPI *query_object_fn)(HANDLE, OBJECT_INFORMATION_CLASS,
                                          PVOID, ULONG, PULONG);
 typedef NTSTATUS(NTAPI *query_process_fn)(HANDLE, PROCESSINFOCLASS, PVOID,
@@ -253,6 +270,7 @@ static bool granted(HANDLE handle, ULONG *mask) {
   return true;
 }
 
+// { granted } for an opened handle, else { error } (5 is a refusal).
 static napi_value opened(napi_env env, HANDLE handle) {
   napi_value out;
   napi_create_object(env, &out);
@@ -277,6 +295,7 @@ static bool access_arg(napi_env env, napi_value value, DWORD *access) {
   return true;
 }
 
+// openProcess(pid, access) -> { granted } | { error }: a fresh open.
 static napi_value open_process(napi_env env, napi_callback_info info) {
   DWORD pid, access;
   napi_value rest;
@@ -285,6 +304,8 @@ static napi_value open_process(napi_env env, napi_callback_info info) {
   return opened(env, OpenProcess(access, FALSE, pid));
 }
 
+// openPrimaryThread(pid, access) -> { granted } | { error } | null: a fresh
+// open of the process's earliest-created live thread.
 static napi_value open_primary_thread(napi_env env, napi_callback_info info) {
   DWORD pid, access;
   napi_value rest;
@@ -350,6 +371,9 @@ static bool type_is(HANDLE handle, const wchar_t *name) {
          wcsncmp(type->TypeName.Buffer, name, chars) == 0;
 }
 
+// retainedAccess(pid) -> { process: [mask], thread: [mask], unknownThreads,
+// unknownProcesses }: this process's own handles to `pid` and its threads. A
+// handle that cannot name its process (no query right) counts as unknown.
 static napi_value retained_access(napi_env env, napi_callback_info info) {
   DWORD pid;
   if (!pid_arg(env, info, 1, &pid, NULL)) return NULL;
@@ -405,6 +429,9 @@ static napi_value retained_access(napi_env env, napi_callback_info info) {
   return out;
 }
 
+// CAN-5865 I8: an inheritable sentinel that only a handle list keeps out of a
+// child. Inheritance keeps the handle value, so the child looks there.
+// inheritableEvent() -> { handle, name }: a named event this process holds.
 static napi_value inheritable_event(napi_env env, napi_callback_info info) {
   static LONG serial = 0;
   size_t argc = 0;
@@ -433,17 +460,22 @@ static napi_value inheritable_event(napi_env env, napi_callback_info info) {
   return out;
 }
 
+// Handle values fit pid_arg's 1..0xFFFFFFFF range.
 static HANDLE handle_value(napi_env env, napi_callback_info info) {
   DWORD value = 0;
   return pid_arg(env, info, 1, &value, NULL) ? (HANDLE)(uintptr_t)value
                                              : NULL;
 }
 
+// closeHandle(handle) -> whether it closed.
 static napi_value close_handle(napi_env env, napi_callback_info info) {
   HANDLE handle = handle_value(env, info);
   return handle ? make_bool(env, CloseHandle(handle) != 0) : NULL;
 }
 
+// eventName(handle) -> the object name ('' if unnamed) when this process's
+// handle at that value is an event, else null. Only events are named here:
+// a name query can block on a synchronous pipe.
 static napi_value event_name(napi_env env, napi_callback_info info) {
   HANDLE handle = handle_value(env, info);
   if (!handle) return NULL;
@@ -452,6 +484,7 @@ static napi_value event_name(napi_env env, napi_callback_info info) {
       (query_object_fn)(void *)ntdll_export("NtQueryObject");
   ULONG_PTR buffer[256];
   memset(buffer, 0, sizeof buffer);
+  // ObjectNameInformation (1) is absent from winternl.h.
   if (!query || query(handle, (OBJECT_INFORMATION_CLASS)1, buffer,
                       (ULONG)sizeof buffer, NULL) < 0)
     return make_null(env);
@@ -490,6 +523,9 @@ static bool debug_privilege_state(LUID luid, bool *held, bool *enabled) {
   return ok;
 }
 
+// CAN-5865: debugPrivilege([enabled]) -> { held, enabled }, read back from
+// this process's token after setting the state when `enabled` is given and
+// the privilege is held. Children copy the state at creation.
 static napi_value debug_privilege(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value arg;
@@ -513,6 +549,7 @@ static napi_value debug_privilege(napi_env env, napi_callback_info info) {
     ok = OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES,
                           &token) != 0;
     if (ok) {
+      // ERROR_NOT_ALL_ASSIGNED comes with a nonzero return.
       ok = AdjustTokenPrivileges(token, FALSE, &change, 0, NULL, NULL) &&
            GetLastError() == ERROR_SUCCESS;
       error = ok ? ERROR_SUCCESS : GetLastError();

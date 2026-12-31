@@ -16,7 +16,6 @@ export {
 } from './bots-model';
 export {
   botPinsOutsideScope,
-  botPinsWithUnreadOwner,
   botScopePinProjects,
   needsBotScopeChoice,
   scopeBots,

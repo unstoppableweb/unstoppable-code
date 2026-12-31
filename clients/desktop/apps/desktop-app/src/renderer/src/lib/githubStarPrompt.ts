@@ -9,6 +9,13 @@ import { reportRendererConsoleError } from './renderer-error-logging';
 
 let store: GitHubStarPromptStore | null = null;
 
+/**
+ * One renderer scope, sharing the main-owned preference authority across
+ * windows. Null on a brand without a source repository, and in a window that
+ * cannot open the system browser (one showing another computer, whose
+ * preferences would also take the counts): nothing counts or shows, and no
+ * store is created.
+ */
 export function getGitHubStarPromptStore(): GitHubStarPromptStore | null {
   if (store !== null) return store;
   if (getBrandSourceRepository() === null) return null;
@@ -22,6 +29,8 @@ export function getGitHubStarPromptStore(): GitHubStarPromptStore | null {
       const record = normalizeGitHubStarPromptRecord(prefs.githubStarPrompt);
       if (!record)
         throw new Error('GitHub star prompt preferences are unavailable.');
+      // Main defaults the record on read. Saving through its merge queue
+      // commits initialization without replacing prefs.
       return { record, persisted: initialized };
     },
     save: async (record) => {

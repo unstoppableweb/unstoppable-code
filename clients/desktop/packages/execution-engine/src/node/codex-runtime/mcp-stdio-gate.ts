@@ -8,7 +8,9 @@ export type {
   CodexStdioMcpToolCallTransform,
   McpToolCallTranslation,
 } from './mcp-tool-call-transform';
+import type { McpAvailabilityObserver } from './mcp-availability-observer';
 
+/** A refusal whose text the caller may read; `false` uses the generic denial. */
 export interface McpToolCallRefusal {
   readonly refusal: string;
 }
@@ -19,8 +21,16 @@ export type CodexStdioMcpToolCallGate = (call: {
   signal: AbortSignal;
 }) => Promise<boolean | McpToolCallRefusal>;
 
+/**
+ * Rewrites one `tools/list` result page before the caller receives it. A
+ * throw answers that request with an error instead of the upstream list.
+ * `reader` is fixed for one relayed connection. Notices carry no result and
+ * never change what the caller receives: `requested` reports a list request
+ * as it is forwarded and returns a ticket, which the page or failure that
+ * answers it carries as `ticket`; `failed` reports a list that ended without
+ * a page, and `closed` the connection closing.
+ */
 export type CodexStdioMcpToolListTransform = (page: {
-  grant?: number;
   cursor?: string;
   result: unknown;
   reader?: string;
@@ -30,6 +40,7 @@ export type CodexStdioMcpToolListTransform = (page: {
   ticket?: unknown;
 }) => unknown;
 
+/** Sends a notice; its failure never changes what the caller receives. */
 async function notifyList(
   transform: CodexStdioMcpToolListTransform,
   page: {
@@ -49,27 +60,40 @@ async function notifyList(
 }
 
 const MAX_PENDING_TOOL_LISTS = 64;
+/** How long an unanswered list keeps its slot, matching the HTTP proxy. */
 const PENDING_TOOL_LIST_TTL_MS = 60_000;
+/**
+ * How many expired requests one connection remembers, and for how long, so a
+ * late answer is refused instead of relayed unrewritten.
+ */
 const MAX_RETIRED_TOOL_LISTS = 256;
+/** Longest list request id and cursor a connection tracks. */
 const MAX_TOOL_LIST_ID_CHARS = 256;
 const MAX_TOOL_LIST_CURSOR_CHARS = 16 * 1024;
 const RETIRED_TOOL_LIST_TTL_MS = 10 * 60_000;
 
+/** Lists one connection forwarded: pending, and expired unanswered. */
 interface ToolLists {
   readonly pending: Map<string, PendingToolList>;
+  /** Expired request keys, until each record ages out. */
   readonly retired: Map<string, number>;
 }
 
 interface PendingToolList {
   readonly cursor?: string;
   readonly expires: number;
+  /** The ticket the transform issued as the request was forwarded. */
   ticket?: Promise<unknown>;
 }
 
+// Match the HTTP MCP proxy's request bound. JSONL framing also prevents a denied
+// response from being inserted halfway through an upstream response.
 const MAX_FRAME_BYTES = 2 * 1024 * 1024;
 
+/** Client frames read ahead while a local search is answered, at most. */
 const MAX_READ_AHEAD_BYTES = 2 * MAX_FRAME_BYTES;
 
+/** True when `frame` is an MCP cancellation of the request `id`. */
 function cancels(frame: Buffer, id: string | number): boolean {
   try {
     const message: unknown = JSON.parse(frame.toString('utf8'));
@@ -130,6 +154,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** `true` allows; a string is the refusal text; `false` is the generic denial. */
 function approved(
   gate: CodexStdioMcpToolCallGate,
   toolName: string,
@@ -144,6 +169,7 @@ function approved(
     const onAbort = (): void => finish(false);
     if (signal.aborted) return finish(false);
     signal.addEventListener('abort', onAbort, { once: true });
+    // Exceptions and rejected approvals never cross the untrusted transport.
     void Promise.resolve()
       .then(() => gate({ toolName, arguments: args, signal }))
       .then(
@@ -164,6 +190,10 @@ function requestKey(id: string | number): string {
   return `${typeof id}:${String(id)}`;
 }
 
+/**
+ * Moves requests past their deadline from pending to retired and returns
+ * them, each once, so whatever waited on them can end. Ages out old records.
+ */
 function expireToolLists(
   { pending, retired }: ToolLists,
   now: number,
@@ -175,6 +205,7 @@ function expireToolLists(
     if (entry.expires <= now) {
       pending.delete(pendingKey);
       retired.set(pendingKey, now + RETIRED_TOOL_LIST_TTL_MS);
+      // Past the bound the oldest record is forgotten first.
       if (retired.size > MAX_RETIRED_TOOL_LISTS) {
         const oldest = retired.keys().next().value;
         if (oldest !== undefined) retired.delete(oldest);
@@ -184,6 +215,10 @@ function expireToolLists(
   return expired;
 }
 
+/**
+ * Records a `tools/list` request whose answer the relay must rewrite. Only an
+ * answerable list (with an id) can be rewritten before it reaches the caller.
+ */
 function admitToolList(
   params: unknown,
   id: string | number | null,
@@ -193,6 +228,8 @@ function admitToolList(
   const cursor = isRecord(params) ? params.cursor : undefined;
   if (id === null || (cursor !== undefined && typeof cursor !== 'string'))
     return 'invalid';
+  // Pending and expired records keep the id and cursor: both are bounded,
+  // as the HTTP proxy bounds them.
   if (
     String(id).length > MAX_TOOL_LIST_ID_CHARS ||
     (cursor?.length ?? 0) > MAX_TOOL_LIST_CURSOR_CHARS
@@ -202,6 +239,8 @@ function admitToolList(
   const key = requestKey(id);
   const now = Date.now();
   expired.push(...expireToolLists(lists, now));
+  // While an expired request is remembered its id is not reused: one stream
+  // carries every answer, so a late one could not be told from a newer one.
   if (
     pending.has(key) ||
     retired.has(key) ||
@@ -215,6 +254,7 @@ function admitToolList(
   return 'admitted';
 }
 
+/** Applies the transform to the response of a pending `tools/list` request. */
 async function rewriteToolList(
   frame: Buffer,
   { pending, retired }: ToolLists,
@@ -236,6 +276,9 @@ async function rewriteToolList(
   const key = requestKey(message.id);
   const entry = pending.get(key);
   if (entry === undefined) {
+    // A list answering a request that already expired unanswered has no page
+    // to become: it is refused, not relayed unrewritten. Any other answer
+    // under a reused id passes.
     if (
       retired.has(key) &&
       isRecord(message.result) &&
@@ -247,6 +290,8 @@ async function rewriteToolList(
   const cursor = entry.cursor;
   pending.delete(key);
   const ticket = await entry.ticket;
+  // Its deadline passed before the sweep reached it: it expires now, once,
+  // and its answer is refused as any late answer is.
   if (entry.expires <= Date.now()) {
     await notifyList(transform, {
       ...(cursor === undefined ? {} : { cursor }),
@@ -293,12 +338,18 @@ function unusableToolList(id: string | number): string {
   );
 }
 
+/**
+ * MCP `arguments` is an optional object. A route that rewrites tool lists
+ * (Antigravity) also reads `null` as no arguments, as its HTTP proxy route
+ * does; other harnesses keep refusing it. The frame is forwarded as sent.
+ */
 function validArguments(value: unknown, listTransform: boolean): boolean {
   return (
     value === undefined || isRecord(value) || (listTransform && value === null)
   );
 }
 
+/** Only explicit selected routes use this gate; ordinary chat relays stay raw. */
 export async function relayGovernedMcpStdio(options: {
   input: Readable;
   upstreamInput: Writable;
@@ -307,6 +358,7 @@ export async function relayGovernedMcpStdio(options: {
   gate?: CodexStdioMcpToolCallGate;
   toolCallTransform?: CodexStdioMcpToolCallTransform;
   toolListTransform?: CodexStdioMcpToolListTransform;
+  observer?: McpAvailabilityObserver;
   signal: AbortSignal;
 }): Promise<void> {
   const { input, upstreamInput, upstreamOutput, output, gate, signal } =
@@ -315,6 +367,7 @@ export async function relayGovernedMcpStdio(options: {
   const toolLists: ToolLists = { pending: new Map(), retired: new Map() };
   const pendingToolLists = toolLists.pending;
   const reader = randomUUID();
+  // An expired request was never answered: retire what waited on it.
   const notifyExpired = (expired: readonly PendingToolList[]): void => {
     if (!transform) return;
     for (const entry of expired)
@@ -327,6 +380,7 @@ export async function relayGovernedMcpStdio(options: {
         });
       })();
   };
+  // Expires unanswered requests on time, not only when another list arrives.
   let sweep: NodeJS.Timeout | undefined;
   const scheduleSweep = (): void => {
     if (sweep || !transform) return;
@@ -346,6 +400,7 @@ export async function relayGovernedMcpStdio(options: {
     );
     sweep.unref();
   };
+  // Client frames, with any read ahead while a search was being answered.
   const source = frames(input)[Symbol.asyncIterator]();
   const ahead: IteratorResult<Buffer>[] = [];
   let aheadBytes = 0;
@@ -360,6 +415,9 @@ export async function relayGovernedMcpStdio(options: {
     reading = undefined;
     return pending;
   };
+  // A local search is answered here, so its cancellation is too: frames
+  // sent while it is being answered are read ahead (kept in order, and
+  // bounded), and a cancellation of it is consumed and its answer withheld.
   const answerUnlessCancelled = async <T>(
     requestId: string | number,
     work: Promise<T>,
@@ -437,9 +495,11 @@ export async function relayGovernedMcpStdio(options: {
               ? await answerUnlessCancelled(id, translation)
               : { value: await translation, cancelled: false };
             signal.throwIfAborted();
+            // The client cancelled it: nothing is answered or forwarded.
             if (cancelled) continue;
             invalid = prepared.kind === 'invalid';
             if (prepared.kind === 'local') {
+              // Still current as it is written, or withheld as unavailable.
               await writeFrame(
                 output,
                 (prepared.current && !prepared.current()
@@ -479,6 +539,7 @@ export async function relayGovernedMcpStdio(options: {
             !invalid &&
             isRecord(params) &&
             typeof params.name === 'string' &&
+            // Missing approval must fail closed even for a malformed caller.
             gate !== undefined &&
             (await approved(gate, params.name, params.arguments ?? {}, signal));
         } else if (
@@ -497,6 +558,7 @@ export async function relayGovernedMcpStdio(options: {
             decided === 'admitted' && id !== null
               ? pendingToolLists.get(requestKey(id))
               : undefined;
+          // Ordered by when the list was asked for, not when it is answered.
           if (entry)
             entry.ticket = notifyList(transform, {
               ...(entry.cursor === undefined ? {} : { cursor: entry.cursor }),
@@ -505,11 +567,15 @@ export async function relayGovernedMcpStdio(options: {
             });
         }
         signal.throwIfAborted();
-        if (allowed === true) await writeFrame(upstreamInput, wire, signal);
-        else
+        if (allowed === true) {
+          options.observer?.request(request);
+          await writeFrame(upstreamInput, wire, signal);
+        } else
           await writeFrame(
             output,
             JSON.stringify(
+              // A gate's refusal text is a tool result the model reads, the same
+              // shape the HTTP proxy answers; other denials stay protocol errors.
               typeof allowed === 'string'
                 ? {
                     jsonrpc: '2.0',
@@ -537,6 +603,7 @@ export async function relayGovernedMcpStdio(options: {
       }
       upstreamInput.end();
     } finally {
+      // As a for-await loop would: an early exit closes the client reader.
       void source.return(undefined).catch(() => undefined);
     }
   };
@@ -547,16 +614,37 @@ export async function relayGovernedMcpStdio(options: {
           ? await rewriteToolList(upstreamFrame, toolLists, transform, reader)
           : upstreamFrame;
       await writeFrame(output, frame, signal);
+      if (options.observer) {
+        try {
+          const message: unknown = JSON.parse(
+            typeof frame === 'string' ? frame : frame.toString('utf8'),
+          );
+          options.observer.response(message);
+        } catch {
+          /* Invalid traffic cannot establish readiness. */
+        }
+      }
     }
     output.end();
   };
-  const ignoreError = (): void => undefined;
-  upstreamOutput.once('error', ignoreError);
+  const closeObserver = (): void => options.observer?.close();
+  // The request stream can remain open after the server disconnects or the
+  // owner cancels. Readiness must not wait for both relay loops to settle.
+  upstreamOutput.once('end', closeObserver);
+  upstreamOutput.once('close', closeObserver);
+  upstreamOutput.once('error', closeObserver);
+  signal.addEventListener('abort', closeObserver, { once: true });
+  if (signal.aborted) closeObserver();
   try {
     await Promise.all([requests(), responses()]);
   } finally {
     clearTimeout(sweep);
-    upstreamOutput.removeListener('error', ignoreError);
+    upstreamOutput.removeListener('end', closeObserver);
+    upstreamOutput.removeListener('close', closeObserver);
+    upstreamOutput.removeListener('error', closeObserver);
+    signal.removeEventListener('abort', closeObserver);
+    closeObserver();
+    // This connection's traversals cannot continue.
     if (transform)
       await notifyList(transform, { reader, failed: true, closed: true });
   }

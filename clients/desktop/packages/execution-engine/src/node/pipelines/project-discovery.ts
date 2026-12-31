@@ -16,10 +16,18 @@ import type { PipelineInfo } from '@canopy/protocol/pipelines';
 import { getProjectPipelinesDirCandidates } from '../../pipelines/config-paths';
 import { getDefaultShellTypeForCurrentProcess } from './default-shell';
 
+/*
+ * Project workflow discovery bound to this build's brand folders and host
+ * shell, for Electron main and the CLI (CAN-9910 S1). The scans here only
+ * read; the discoveries that also reconcile the project share-link catalog
+ * run in the core daemon (`core.pipeline.project.discover`).
+ */
+
 export {
   getCreatedAt,
   getProjectPipelineId,
   loadProjectPipelineFromDisk,
+  PROJECT_PIPELINE_FILE_LIMITS,
   ProjectPipelineFileRefusal,
   UNATTENDED_PROJECT_DISCOVERY_LIMITS,
   validateProjectCheckoutRoot,
@@ -28,6 +36,11 @@ export type {
   BoundedProjectPipelineDiscovery,
   BoundedProjectPipelineDocument,
   DiscoverProjectPipelinesLimits,
+  DiscoverProjectPipelinesOptions,
+  DiscoveryValidation,
+  ProjectPipelineDiscovery,
+  ProjectPipelineFileLimits,
+  ProjectPipelineFileRefusalReason,
 } from '@canopy/core-runtime/node/pipeline/project/discovery';
 
 export const PROJECT_PIPELINE_DISCOVERY_HOST: ProjectPipelineDiscoveryHost = {
@@ -35,6 +48,7 @@ export const PROJECT_PIPELINE_DISCOVERY_HOST: ProjectPipelineDiscoveryHost = {
   defaultShell: getDefaultShellTypeForCurrentProcess,
 };
 
+/** One read-only scan; see the core-runtime module. */
 export function discoverProjectPipelineFiles(
   cwd: string,
   limits: DiscoverProjectPipelinesLimits | undefined,

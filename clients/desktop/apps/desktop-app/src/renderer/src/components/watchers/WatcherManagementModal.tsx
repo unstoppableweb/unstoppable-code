@@ -1,3 +1,14 @@
+// Modal that lists every watcher matching a surface (pipeline card,
+// pipeline detail, chat panel, or the Automations Watchers tab) and exposes
+// the per-watcher actions the user can take: jump to the subscribing chat
+// and delete (with an optional "notify subscribing chat" checkbox).
+//
+// The modal does not hydrate the watcher store itself — the caller owns
+// subscription and passes a fresh snapshot in via `watchers`. When a delete
+// succeeds, the App Advisor watcher broadcast removes the row from the next
+// snapshot the caller passes in; the modal therefore only needs to maintain
+// per-row confirmation state.
+
 import {
   useCallback,
   useEffect,
@@ -30,13 +41,8 @@ import type {
   AppAdvisorWatcherTarget,
   AppAdvisorWatcherTriggerType,
 } from '@canopy/desktop-shared/types';
-import {
-  WATCHER_DELETED_CHAT_NOT_TOLD,
-  WATCHER_STOPPED_REMOVAL_QUEUED,
-} from '@canopy/desktop-shared/types/local-watchers';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import {
-  readWatcherListed,
   useAppAdvisorWatchersStore,
   type AppAdvisorWatchersStore,
 } from '@/stores/appAdvisorWatchersStore';
@@ -61,11 +67,19 @@ import {
   type WatcherRecipientGroup,
 } from './WatcherRecipientPicker';
 
+/**
+ * Opt-in configuration enabling the modal's "Add a watcher" section. When
+ * present the modal renders a recipient picker plus an optional follow-up
+ * instruction field that creates a watcher with the supplied trigger/target and
+ * the chosen recipient as destination.
+ */
 export interface WatcherManagementModalAddConfig {
   trigger: AppAdvisorWatcherTriggerType;
   target: AppAdvisorWatcherTarget;
   recipientGroups: WatcherRecipientGroup[];
+  /** Heading for the add section. Defaults to "Add a watcher". */
   heading?: string;
+  /** Helper text under the heading. */
   description?: string;
 }
 
@@ -74,52 +88,26 @@ export interface WatcherManagementModalProps {
   emptyMessage: string;
   watchers: AppAdvisorWatcherSummary[];
   onClose: () => void;
+  /**
+   * Optional override for the jump-to-chat action. The default behavior is
+   * {@link jumpToWatcherSubscriberChat}; the Automations Watchers tab passes
+   * its own implementation so it can keep the page open while emitting an
+   * inline row-level error.
+   */
   onJumpToChat?: (
     watcher: AppAdvisorWatcherSummary,
   ) => { ok: true } | { ok: false; error: string };
+  /** When provided, renders the "Add a watcher" section. */
   add?: WatcherManagementModalAddConfig;
+  /** When true, each row exposes an inline edit-follow-up affordance. */
   allowEditFollowUp?: boolean;
+  /** Document that owns the invoking surface, including auxiliary windows. */
   ownerDocument?: Document;
 }
 
 interface RowJumpError {
   watcherId: string;
   message: string;
-}
-
-interface DeleteFailure {
-  readonly message: string;
-  readonly row?: AppAdvisorWatcherSummary;
-  readonly stays: boolean;
-}
-
-function settleDeleteFailures(
-  failures: ReadonlyMap<string, DeleteFailure>,
-  watchers: readonly AppAdvisorWatcherSummary[],
-): ReadonlyMap<string, DeleteFailure> {
-  const next = new Map(failures);
-  let changed = false;
-  for (const [id, failure] of Array.from(failures)) {
-    const row = watchers.find((watcher) => watcher.id === id);
-    if (failure.stays ? !row : row && row !== failure.row) {
-      changed = true;
-      if (row) next.set(id, { ...failure, row });
-      else next.delete(id);
-    }
-  }
-  return changed ? next : failures;
-}
-
-const DELETE_FAILED = 'Could not delete watcher.';
-
-function deleteFailureCopy(message: string): {
-  error: string;
-  details?: string;
-} {
-  return message === WATCHER_DELETED_CHAT_NOT_TOLD ||
-    message === WATCHER_STOPPED_REMOVAL_QUEUED
-    ? { error: message }
-    : { error: DELETE_FAILED, details: message };
 }
 
 export function WatcherManagementModal({
@@ -151,43 +139,7 @@ export function WatcherManagementModal({
   confirmingDeleteRef.current = confirmingDeleteId;
   const [notifySubscriber, setNotifySubscriber] = useState(false);
   const [jumpError, setJumpError] = useState<RowJumpError | null>(null);
-  const watchersRef = useRef(watchers);
-  watchersRef.current = watchers;
-  const [deleteFailures, setDeleteFailures] = useState<
-    ReadonlyMap<string, DeleteFailure>
-  >(() => new Map());
-  const unlistedDeleteFailures = Array.from(deleteFailures).filter(
-    ([watcherId, { stays }]) =>
-      !stays && !watchers.some((watcher) => watcher.id === watcherId),
-  );
-  const clearDeleteFailure = useCallback((watcherId: string): void => {
-    setDeleteFailures((current) => {
-      if (!current.has(watcherId)) return current;
-      const next = new Map(current);
-      next.delete(watcherId);
-      return next;
-    });
-  }, []);
-  useEffect(() => {
-    setDeleteFailures((current) => settleDeleteFailures(current, watchers));
-  }, [watchers]);
-  const askedFailuresRef = useRef(new WeakSet<DeleteFailure>());
-  useEffect(() => {
-    for (const [watcherId, failure] of Array.from(deleteFailures)) {
-      if (!failure.row || failure.stays) continue;
-      if (askedFailuresRef.current.has(failure)) continue;
-      askedFailuresRef.current.add(failure);
-      void readWatcherListed(failure.row).then((listed) => {
-        if (listed !== true) return;
-        setDeleteFailures((current) =>
-          current.get(watcherId) === failure &&
-          watchersRef.current.some(({ id }) => id === watcherId)
-            ? new Map(current).set(watcherId, { ...failure, stays: true })
-            : current,
-        );
-      });
-    }
-  }, [deleteFailures]);
+  // Row-aligned current titles, so a renamed subscribing chat shows its name.
   const liveDestinationTitles = useChatSidebarStore(
     useShallow((s) =>
       watchers.map((watcher) =>
@@ -196,12 +148,14 @@ export function WatcherManagementModal({
     ),
   );
 
+  // Add-section state.
   const [addRecipient, setAddRecipient] =
     useState<AppAdvisorWatcherDestination | null>(null);
   const [addFollowUp, setAddFollowUp] = useState('');
   const [addError, setAddError] = useState<string | null>(null);
   const [addBusy, setAddBusy] = useState(false);
 
+  // Per-row follow-up edit state.
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
@@ -226,6 +180,8 @@ export function WatcherManagementModal({
     });
     setAddBusy(false);
     if (result.ok) {
+      // Reset the picker: the just-added destination is removed from the
+      // available recipients, so clear the selection back to the placeholder.
       setAddRecipient(null);
       setAddFollowUp('');
       setAddError(null);
@@ -272,6 +228,9 @@ export function WatcherManagementModal({
     ...(modalChatId ? { chatId: modalChatId } : {}),
   });
 
+  // If the row currently in confirmation state disappears (delete broadcast
+  // or filter change), reset the local UI state so we never confirm-delete
+  // against a stale id.
   useEffect(() => {
     if (
       confirmingDeleteId &&
@@ -297,30 +256,21 @@ export function WatcherManagementModal({
         setNotifySubscriber(false);
         return;
       }
+      // Second click — actually perform the delete with the current notify
+      // selection. Success is acknowledged by the next watcher snapshot
+      // (which drops the row); failures surface in `deleteErrors`.
       const requestedNotify = notifySubscriber;
-      clearDeleteFailure(watcherId);
       void deleteWatcher(watcherId, {
         notifySubscriber: requestedNotify,
       }).then((result) => {
-        if (!result.ok) {
-          const row = watchersRef.current.find(({ id }) => id === watcherId);
-          const failure: DeleteFailure = {
-            message: result.error,
-            ...(row ? { row } : {}),
-            stays: false,
-          };
-          setDeleteFailures((current) =>
-            new Map(current).set(watcherId, failure),
-          );
-          return;
-        }
-        if (confirmingDeleteRef.current === watcherId) {
+        // Another row may have been armed while this delete was settling.
+        if (result.ok && confirmingDeleteRef.current === watcherId) {
           setConfirmingDeleteId(null);
           setNotifySubscriber(false);
         }
       });
     },
-    [clearDeleteFailure, confirmingDeleteId, deleteWatcher, notifySubscriber],
+    [confirmingDeleteId, deleteWatcher, notifySubscriber],
   );
 
   const handleCancelDelete = useCallback((): void => {
@@ -335,6 +285,10 @@ export function WatcherManagementModal({
         : jumpToWatcherSubscriberChat(watcher);
       if (result.ok) {
         setJumpError(null);
+        // For the App Advisor / management button case we close the modal so
+        // the user can see the destination chat they just jumped to. The
+        // Automations page passes its own onJumpToChat that returns ok and
+        // also closes the page-level modal it owns.
         onClose();
       } else {
         setJumpError({ watcherId: watcher.id, message: result.error });
@@ -371,7 +325,7 @@ export function WatcherManagementModal({
               data-testid="watcher-management-add-section"
             >
               <Stack gap="tight">
-                <div className="text-xs font-medium fg-secondary">
+                <div className="text-xs font-semibold fg-secondary">
                   {add.heading ?? 'Add a watcher'}
                 </div>
                 {add.description && (
@@ -429,16 +383,6 @@ export function WatcherManagementModal({
             </Surface>
           )}
           <div className="flex min-h-0 flex-col">
-            {unlistedDeleteFailures.map(([watcherId, { message }]) => (
-              <ErrorBanner
-                key={watcherId}
-                errorSource="watcher-management-modal"
-                testId={`watcher-management-delete-failure-${watcherId}`}
-                {...deleteFailureCopy(message)}
-                onDismiss={(): void => clearDeleteFailure(watcherId)}
-                dismissTestId={`watcher-management-delete-failure-dismiss-${watcherId}`}
-              />
-            ))}
             {watchers.length === 0 ? (
               <p
                 className="text-s fg-secondary"
@@ -459,9 +403,7 @@ export function WatcherManagementModal({
                     ? watcherOwnerDelegateDisplay(watcher.ownerDelegate)
                     : null;
                   const isConfirming = confirmingDeleteId === watcher.id;
-                  const deleteError =
-                    deleteFailures.get(watcher.id)?.message ??
-                    deleteErrors[watcher.id];
+                  const deleteError = deleteErrors[watcher.id];
                   const rowJumpError =
                     jumpError?.watcherId === watcher.id
                       ? jumpError.message
@@ -749,7 +691,7 @@ export function WatcherManagementModal({
                               errorSource="watcher-management-modal"
                               className=""
                               testId={`watcher-management-delete-error-${watcher.id}`}
-                              error={deleteFailureCopy(deleteError).error}
+                              error="Could not delete watcher."
                             />
                           )}
                           {rowJumpError && (

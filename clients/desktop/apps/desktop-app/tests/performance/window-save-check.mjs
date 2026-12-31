@@ -1,3 +1,6 @@
+// Run release-like smoke file-explorer with CANOPY_PERF_WINDOW_SAVE=1.
+// Keep stdout beside each --output arm.json as arm.log. Supply two alternating
+// pairs: node window-save-check.mjs base1.json head1.json base2.json head2.json
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { percentile } from './statistics.mjs';
@@ -7,6 +10,8 @@ function readRun(file) {
   const [scenario] = report.scenarios;
   assert.equal(report.benchmarkKind, 'release-like');
   assert.equal(report.profile, 'smoke');
+  // The driver checkout can differ from the bundles it launches: qualify the
+  // measured build.
   const build = report.source.measuredBuild;
   assert.match(build?.commit ?? '', /^[0-9a-f]{40}$/);
   assert.equal(build.dirty, false);
@@ -56,6 +61,7 @@ console.log({ develop, head });
 const limits = {
   median: head.p50 <= 2,
   tail: head.p99 <= develop.p99 * 1.1,
+  // The regression was an increased scenario working-set delta in both pairs.
   workingSet: !head.growthMb.every((mb, i) => mb > develop.growthMb[i]),
 };
 console.log(limits);

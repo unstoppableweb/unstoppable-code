@@ -17,6 +17,8 @@ import { lstat } from 'node:fs/promises';
 import { resolveWorkspaceWorktreeDir } from '../lib/workspace-persistence';
 import { KeyedAsyncLock } from '../lib/keyed-async-lock';
 
+// Serialize admission, not disposal: a renderer save can need the archive lock
+// while disposal drains the browser queues. Exclusive claims last to settlement.
 const retirementAdmissions = new KeyedAsyncLock();
 const exclusiveRetirements = new Set<string>();
 
@@ -24,6 +26,11 @@ async function recordTaskBrowserRetirement(
   projectId: string,
   worktreeId: string,
   exclusiveOwnerCreatedAt?: string,
+  /**
+   * Whether the task had a browser slot before this retirement. A new
+   * retirement decides it in the repository transaction that marks the slot
+   * pending, so a concurrent first browser open is either seen or refused.
+   */
   observeSlotExisted?: (existed: boolean) => void,
 ): Promise<string | null> {
   const service = getBrowserProfileService();
@@ -60,6 +67,8 @@ async function recordTaskBrowserRetirement(
         },
       );
       if (observeSlotExisted) {
+        // No new retirement was recorded (one was already pending or done),
+        // so the slot is there and its browser may have been used.
         if (slotExisted === undefined) {
           const slot = await service.repository.getTask(owner.scope);
           slotExisted =
@@ -83,6 +92,8 @@ export async function prepareTaskBrowserRetirement(
   projectId: string,
   worktreeId: string,
   exclusiveOwnerCreatedAt?: string,
+  /** Runs right before live views are disposed; a throw aborts the prepared
+   * retirement with no disposal. Remote callers recheck authorization here. */
   beforeDispose?: () => void,
 ): Promise<string | null> {
   const id = await recordTaskBrowserRetirement(
@@ -93,6 +104,8 @@ export async function prepareTaskBrowserRetirement(
   try {
     if (id) {
       beforeDispose?.();
+      // Disposal first settles in-flight opens; check again right before it
+      // cancels downloads and closes views.
       await (beforeDispose
         ? getBrowserService()?.disposeWorktreeViews(
             projectId,
@@ -108,6 +121,7 @@ export async function prepareTaskBrowserRetirement(
   return id;
 }
 
+/** Called at the verified Git commit or after entry/index removal, before purge. */
 export async function commitTaskBrowserRetirement(
   projectId: string,
   worktreeId: string,
@@ -168,10 +182,26 @@ export async function abortTaskBrowserRetirement(
   exclusiveRetirements.delete(operationId);
 }
 
+/**
+ * Rollback of a newly created import/restore destination owns only that
+ * destination. `decide` runs after the browser retirement is recorded and
+ * before any view is disposed or download cancelled (or right away when the
+ * owner has no browser to retire); a throw from it settles the retirement
+ * based on whether the owner row still remains (aborting only while it does)
+ * and disposes nothing. Once `decide` commits owner removal, disposal errors
+ * never abort retirement or skip `removeOwner` cleanup: retirement is still
+ * settled as `owner_removed` and cleanup still runs.
+ */
 export async function withBrowserTaskOwnerRemoval<T>(
   projectId: string,
   worktreeId: string,
   removeOwner: () => Promise<T>,
+  /**
+   * Runs once the retirement is recorded (new browser opens and downloads for
+   * the task are refused from then on) and before anything is disposed.
+   * `browserUsed` says the task had a browser slot before the retirement: a
+   * browser was opened for it, so it may hold downloads or saved files.
+   */
   decide?: (browser: { readonly browserUsed: boolean }) => Promise<void>,
 ): Promise<T> {
   if (!decide) {
@@ -203,6 +233,8 @@ export async function withBrowserTaskOwnerRemoval<T>(
     await settleFailedTaskBrowserRetirement(operationId);
     throw error;
   }
+  // The owner row is now removed. Never abort retirement if view disposal
+  // rejects; still run sidecar cleanup and settle retirement as owner_removed.
   let disposalError: { readonly error: unknown } | undefined;
   if (operationId) {
     try {
@@ -240,6 +272,7 @@ export async function withBrowserTaskOwnerRemoval<T>(
   return settledResult.value;
 }
 
+/** A failed archive may already have committed Git quarantine. Never infer rollback from a thrown error. */
 export async function settleFailedTaskBrowserRetirement(
   operationId: string | null,
 ): Promise<void> {
@@ -249,6 +282,7 @@ export async function settleFailedTaskBrowserRetirement(
     (entry) => entry.operationId === operationId,
   );
   if (!pending) return;
+  // Keep the saved scope as the journal identity; project IDs only for routing.
   const ids = browserTaskOwnerIds(pending.scope);
   const owner = await resolveRetainedBrowserTaskOwner(
     service.dataRoot,
@@ -278,7 +312,9 @@ export async function settleFailedTaskBrowserRetirement(
       );
       return;
     }
-    if (staged?.teardown) return;
+    if (staged?.teardown) return; // An incomplete quarantine requires the existing Git recovery path.
+    // Recovery can run before anything read this project's manifest, which
+    // names the checkout root; when it still can't, both roots are checked.
     try {
       await lstat(
         await resolveWorkspaceWorktreeDir(
@@ -288,7 +324,7 @@ export async function settleFailedTaskBrowserRetirement(
       );
     } catch {
       return;
-    }
+    } // Removal without a receipt is uncertain; keep the fence.
   }
   await abortTaskBrowserRetirement(operationId);
 }
@@ -335,11 +371,14 @@ export async function prepareWorkspaceBrowserRetirement(
   return prepared;
 }
 
+/** Covers external registry reconciliation and removal of failed import/restore destinations. */
 export async function retireRemovedBrowserTask(
   projectId: string,
   worktreeId: string,
 ): Promise<void> {
   const service = getBrowserProfileService();
+  // Read only this owner's slots. Every archive calls this under the metadata
+  // lease, and listing reads one file per task the install has ever had.
   let slot: BrowserTaskSlot | null = null;
   for (const scope of browserTaskScopesForOwnerIds(projectId, worktreeId)) {
     const candidate = await service.repository.getTask(scope);

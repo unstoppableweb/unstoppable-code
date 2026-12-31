@@ -9,12 +9,13 @@ export type AccountProxyQuotaWait = (
   failure: Pick<AgentFailureClassification, 'resets_at'>,
   signal?: AbortSignal,
 ) => Promise<void>;
-const shutdown = new AbortController();
+let shutdown = new AbortController();
 
 export function stopAccountProxyQuotaWaits(): void {
   shutdown.abort(new Error('The application is shutting down.'));
 }
 
+/** Cancel this waiter without cancelling inventory shared by other work. */
 function readStatusForWait(
   options: Parameters<typeof getAccountProxyStatus>[0],
   signal: AbortSignal,
@@ -44,6 +45,7 @@ function readStatusForWait(
   });
 }
 
+/** Shared management cache; the caller keeps its native session and work state. */
 export async function waitForAccountProxyCapacity(
   provider: 'claude' | 'codex',
   connectionId: string,
@@ -124,4 +126,8 @@ export function createAccountProxyQuotaWait(
   if (!connectionId) return undefined;
   return (failure, signal): Promise<void> =>
     waitForAccountProxyCapacity(provider, connectionId, failure, signal);
+}
+
+export function resetAccountProxyQuotaWaitsForTests(): void {
+  shutdown = new AbortController();
 }

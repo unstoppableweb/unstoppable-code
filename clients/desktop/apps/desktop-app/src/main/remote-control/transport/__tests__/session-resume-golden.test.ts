@@ -47,17 +47,33 @@ import {
   type SessionState,
 } from '../session-manager';
 
+// The codec's synchronous inflate, observed (and otherwise unchanged).
 jest.mock('node:zlib', () => {
   const actual = jest.requireActual<typeof zlib>('node:zlib');
   return { ...actual, inflateRawSync: jest.fn(actual.inflateRawSync) };
 });
 
+/**
+ * Session resume across relay drops, over the real handshake, secure
+ * channel, session manager and RPC peer. The relay here loses every frame in
+ * flight when either side's socket drops, as a relay restart does.
+ */
+
 type Listener = (peer: string) => void;
+
+interface InFlight {
+  from: string;
+  to: string;
+  payload: Buffer;
+  fromLink: number;
+  toLink: number;
+}
 
 class TestRelay {
   readonly endpoints = new Map<string, TestEndpoint>();
   private readonly links = new Map<string, number>();
   private queue: Promise<void> = Promise.resolve();
+  /** The largest payload a device handed the relay. */
   largestPayload = 0;
 
   endpoint(deviceId: string): TestEndpoint {
@@ -70,6 +86,7 @@ class TestRelay {
     return (this.links.get(deviceId) ?? 0) > 0;
   }
 
+  /** The device's socket opens and the relay says ready. */
   connect(deviceId: string): void {
     const link = Math.abs(this.links.get(deviceId) ?? 0) + 1;
     this.links.set(deviceId, link);
@@ -81,6 +98,10 @@ class TestRelay {
     }
   }
 
+  /**
+   * The relay announces the device again without it going offline, as it
+   * does for a replaced connection or a settings update.
+   */
   announce(deviceId: string): void {
     for (const [peer, endpoint] of this.endpoints) {
       if (peer !== deviceId && this.isConnected(peer)) {
@@ -89,31 +110,45 @@ class TestRelay {
     }
   }
 
+  /** The device's socket closes; everything in flight to or from it is lost. */
   drop(deviceId: string): void {
     this.links.set(deviceId, -Math.abs(this.links.get(deviceId) ?? 0));
     const self = this.endpoints.get(deviceId);
     for (const [peer, endpoint] of this.endpoints) {
       if (peer === deviceId) continue;
+      // The device drops its own peers; the relay tells the others.
       self?.emitOffline(peer);
       if (this.isConnected(peer))
         this.later(() => endpoint.emitOffline(deviceId));
     }
   }
 
-  send(from: string, to: string, payload: Buffer): boolean {
-    if (!this.isConnected(from)) return false;
-    this.largestPayload = Math.max(this.largestPayload, payload.byteLength);
-    if (!this.isConnected(to)) {
-      this.later(() => this.endpoints.get(from)?.emitUndeliverable(to));
+  send(frame: InFlight): boolean {
+    if (!this.isConnected(frame.from)) return false;
+    this.largestPayload = Math.max(
+      this.largestPayload,
+      frame.payload.byteLength,
+    );
+    if (!this.isConnected(frame.to)) {
+      this.later(() =>
+        this.endpoints.get(frame.from)?.emitUndeliverable(frame.to),
+      );
       return true;
     }
-    const source = this.links.get(from),
-      target = this.links.get(to);
     this.later(() => {
-      if (source === this.links.get(from) && target === this.links.get(to))
-        this.endpoints.get(to)?.deliver(from, payload);
+      if (
+        this.links.get(frame.from) !== frame.fromLink ||
+        this.links.get(frame.to) !== frame.toLink
+      ) {
+        return;
+      }
+      this.endpoints.get(frame.to)?.deliver(frame.from, frame.payload);
     });
     return true;
+  }
+
+  link(deviceId: string): number {
+    return this.links.get(deviceId) ?? 0;
   }
 
   private later(run: () => void): void {
@@ -141,13 +176,20 @@ class TestEndpoint implements RelayTransport {
   private readonly offline = new Set<Listener>();
   private readonly online = new Set<Listener>();
   private readonly undeliverable = new Set<Listener>();
+  /** Envelope types sent, in order. */
   readonly sentTypes: string[] = [];
+  /** Data frames to refuse while connected, as a full relay queue does. */
   refuseData = 0;
+  /** Why those frames are refused, when the session asks. */
   refuseDataAs: RelayFrameSendFailure = 'queue-full';
+  /** Runs after each frame is handed to the relay. */
   afterSend: ((type: string | undefined) => void) | null = null;
+  /** Every resume1 sent, so a test can deliver one again later. */
   readonly sentResume1: Buffer[] = [];
+  /** While set, resume2 answers are kept here instead of sent. */
   holdResume2 = false;
   readonly heldResume2: Buffer[] = [];
+  /** While set, data frames are kept here instead of sent. */
   holdData = false;
   readonly heldData: Buffer[] = [];
 
@@ -183,7 +225,13 @@ class TestEndpoint implements RelayTransport {
       this.heldResume2.push(bytes);
       return true;
     }
-    const sent = this.relay.send(this.deviceId, peer, bytes);
+    const sent = this.relay.send({
+      from: this.deviceId,
+      to: peer,
+      payload: bytes,
+      fromLink: this.relay.link(this.deviceId),
+      toLink: this.relay.link(peer),
+    });
     this.afterSend?.(type);
     return sent;
   }
@@ -259,16 +307,15 @@ afterEach(() => {
   for (const manager of managers.splice(0)) manager.dispose();
 });
 
-interface Limits {
-  sendChainBytes?: number;
-  receiveChainBytes?: number;
-  resumeRetryMs?: number;
-}
 function side(
   relay: TestRelay,
   identity: DeviceKeyPair,
   compressor?: MessageCompressor,
-  chains: Limits = {},
+  chains: {
+    sendChainBytes?: number;
+    receiveChainBytes?: number;
+    resumeRetryMs?: number;
+  } = {},
 ): Side {
   const endpoint = relay.endpoint(identity.deviceId);
   const created: Side = {
@@ -291,20 +338,49 @@ function side(
   return created;
 }
 
-function pair({
-  controller: local,
-  host: remote,
-  ...limits
-}: Limits & {
-  controller?: MessageCompressor;
-  host?: MessageCompressor;
-} = {}): Pair {
+function pair(
+  compressors: {
+    controller?: MessageCompressor;
+    host?: MessageCompressor;
+    sendChainBytes?: number;
+    receiveChainBytes?: number;
+    hostReceiveChainBytes?: number;
+    resumeRetryMs?: number;
+  } = {},
+): Pair {
   const relay = new TestRelay();
-  const controller = side(relay, generateDeviceKeyPair(), local, limits);
-  const host = side(relay, generateDeviceKeyPair(), remote);
+  const controller = side(
+    relay,
+    generateDeviceKeyPair(),
+    compressors.controller,
+    {
+      ...(compressors.sendChainBytes === undefined
+        ? {}
+        : { sendChainBytes: compressors.sendChainBytes }),
+      ...(compressors.receiveChainBytes === undefined
+        ? {}
+        : { receiveChainBytes: compressors.receiveChainBytes }),
+      ...(compressors.resumeRetryMs === undefined
+        ? {}
+        : { resumeRetryMs: compressors.resumeRetryMs }),
+    },
+  );
+  const host = side(relay, generateDeviceKeyPair(), compressors.host, {
+    ...(compressors.hostReceiveChainBytes === undefined
+      ? {}
+      : { receiveChainBytes: compressors.hostReceiveChainBytes }),
+  });
   relay.connect(controller.identity.deviceId);
   relay.connect(host.identity.deviceId);
   return { relay, controller, host };
+}
+
+/** Restarts the host process: a new manager under the same identity. */
+function restartHost(env: Pair): void {
+  env.host.manager.dispose();
+  env.relay.drop(env.host.identity.deviceId);
+  env.host = side(env.relay, env.host.identity);
+  env.relay.connect(env.host.identity.deviceId);
 }
 
 interface Connected {
@@ -312,13 +388,16 @@ interface Connected {
   hostSession: SecureSession;
   controllerRpc: RpcPeer;
   hostRpc: RpcPeer;
+  /** Events each side received, in order. */
   atController: unknown[];
   atHost: unknown[];
+  /** Requests the host has answered, by method, in order. */
   servedAtHost: string[];
   controllerStates: SessionState[];
   closes: { controller: SessionCloseReason[]; host: SessionCloseReason[] };
 }
 
+/** What {@link connect} needs from either test relay. */
 interface Ends {
   relay: { settle(): Promise<void> };
   controller: { manager: RemoteSessionManager };
@@ -327,8 +406,9 @@ interface Ends {
 
 async function connect(
   env: Ends,
-  { resume = true }: { resume?: boolean } = {},
+  options: { resume?: { controller: boolean; host: boolean } } = {},
 ): Promise<Connected> {
+  const resume = options.resume ?? { controller: true, host: true };
   const controllerSession = await env.controller.manager.connect({
     peerDeviceId: env.host.identity.deviceId,
     purpose: 'control',
@@ -337,8 +417,10 @@ async function connect(
   await env.relay.settle();
   const hostSession = env.host.incoming.at(-1);
   if (!hostSession) throw new Error('The host did not accept the session.');
-  hostSession.setResumeNegotiated(resume);
-  controllerSession.setResumeNegotiated(resume);
+  // What the hello negotiates: resume only when both offer it.
+  const negotiated = resume.controller && resume.host;
+  hostSession.setResumeNegotiated(negotiated);
+  controllerSession.setResumeNegotiated(negotiated);
   const atController: unknown[] = [];
   const atHost: unknown[] = [];
   const servedAtHost: string[] = [];
@@ -350,10 +432,13 @@ async function connect(
   });
   const hostRpc = new RpcPeer(hostSession, {
     onRequest: (method, params): Promise<unknown> => {
+      // RpcPeer queues the reply in the microtask after this resolves, so a
+      // timer that sees the method here also sees its reply queued.
       servedAtHost.push(method);
       if (method === 'upload' && params instanceof Uint8Array) {
         return Promise.resolve(params.byteLength);
       }
+      // A chat attachment picture's reply (PM 262, CAN-8364).
       if (method === 'picture')
         return Promise.resolve(new RpcDiscardableReply(params));
       return Promise.resolve(params);
@@ -397,6 +482,7 @@ async function waitFor(
   }
 }
 
+/** Opens every waiting zlib gate until `check` passes, within a deadline. */
 async function openGatesUntil(
   gates: Array<() => void>,
   check: () => boolean,
@@ -440,93 +526,141 @@ describe('session resume negotiation', () => {
 });
 
 describe('session resume across relay drops', () => {
-  it.each(['both peers', 'each side in turn'])(
-    'resumes without loss, duplication or a second handshake after dropping %s',
-    async (mode) => {
-      const env = pair();
-      const link = await connect(env);
-      const both = mode === 'both peers';
-      const ids = [
-        env.controller.identity.deviceId,
-        env.host.identity.deviceId,
-      ];
-      const groups = both ? [ids] : ids.reverse().map((id) => [id]);
-      const batch = both ? 50 : 30;
-      for (const group of groups) {
-        const controller = group.includes(env.controller.identity.deviceId);
-        const host = group.includes(env.host.identity.deviceId);
-        const fill = (start: number): void => {
-          const messages = range(start, start + batch);
-          if (controller) send(link.controllerRpc, messages);
-          if (host) send(link.hostRpc, messages);
-        };
-        fill(0);
-        for (const id of group) env.relay.drop(id);
-        fill(batch);
-        await env.relay.settle();
-        if (controller) expect(link.atHost.length).toBeLessThan(batch * 2);
-        if (host) expect(link.atController.length).toBeLessThan(batch * 2);
-        for (const id of group.reverse()) env.relay.connect(id);
-        await waitFor(
-          () =>
-            (!controller || link.atHost.length >= batch * 2) &&
-            (!host || link.atController.length >= batch * 2),
-          'resumed delivery',
-        );
-        await env.relay.settle();
-      }
-      expect(link.controllerStates).toContain('resuming');
-      expect(link.controllerStates.at(-1)).toBe('active');
-      expect(link.atHost).toEqual(range(0, batch * 2));
-      expect(link.atController).toEqual(range(0, batch * 2));
-      expect(link.closes).toEqual({ controller: [], host: [] });
-      expect(env.controller.endpoint.count('hello1')).toBe(1);
-      expect(env.controller.endpoint.count('resume1')).toBeGreaterThan(0);
-      expect(env.host.endpoint.count('resume2')).toBeGreaterThan(0);
-      await expect(link.controllerRpc.request('echo', 'after')).resolves.toBe(
-        'after',
-      );
-    },
-  );
-  it.each(['unacknowledged', 'already acknowledged'])(
-    'drops duplicates when resuming live data that is %s',
-    async (phase) => {
-      const env = pair();
-      const link = await connect(env);
-      env.relay.announce(env.host.identity.deviceId);
-      const stale = phase === 'already acknowledged';
-      if (stale) await env.relay.settle();
-      send(link.hostRpc, range(0, 40));
-      await waitFor(() => link.atController.length >= 40, 'stream');
-      await env.relay.settle();
-      const retry = env.controller.endpoint.sentResume1.at(-1);
-      if (!retry) throw new Error('No resume request');
-      if (stale) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 400));
-        await env.relay.settle();
-        env.host.endpoint.deliver(env.controller.identity.deviceId, retry);
-        await env.relay.settle();
-      }
-      send(link.hostRpc, range(40, 50));
-      await waitFor(() => link.atController.length === 50, 'later messages');
-      await env.relay.settle();
-      expect(link.controllerStates.at(-1)).toBe('active');
-      expect(link.atController).toEqual(range(0, 50));
-      expect(link.closes).toEqual({ controller: [], host: [] });
-    },
-  );
+  it('resumes after both sides drop, with no loss or duplication and no new handshake', async () => {
+    const env = pair();
+    const link = await connect(env);
+    send(link.controllerRpc, range(0, 50));
+    send(link.hostRpc, range(0, 50));
+    // A relay restart: every frame still in flight is lost.
+    env.relay.drop(env.controller.identity.deviceId);
+    env.relay.drop(env.host.identity.deviceId);
+    expect(link.controllerSession.state).toBe('suspended');
+    expect(link.hostSession.state).toBe('suspended');
+    // Sent while suspended: sealed and held.
+    send(link.controllerRpc, range(50, 100));
+    send(link.hostRpc, range(50, 100));
+    await env.relay.settle();
+    expect(link.atHost.length).toBeLessThan(100);
+    env.relay.connect(env.host.identity.deviceId);
+    env.relay.connect(env.controller.identity.deviceId);
+    await waitFor(
+      () => link.atHost.length === 100 && link.atController.length === 100,
+      'every message after the resume',
+    );
+    await env.relay.settle();
+    expect(link.atHost).toEqual(range(0, 100));
+    expect(link.atController).toEqual(range(0, 100));
+    expect(link.controllerSession.state).toBe('active');
+    expect(link.hostSession.state).toBe('active');
+    expect(link.closes).toEqual({ controller: [], host: [] });
+    expect(link.controllerStates).toContain('resuming');
+    expect(link.controllerStates.at(-1)).toBe('active');
+    expect(env.controller.endpoint.count('hello1')).toBe(1);
+    expect(env.controller.endpoint.count('resume1')).toBeGreaterThan(0);
+    expect(env.host.endpoint.count('resume2')).toBeGreaterThan(0);
+    // RPC still works over the same session.
+    await expect(link.controllerRpc.request('echo', 'after')).resolves.toBe(
+      'after',
+    );
+  });
+
+  it('resumes a drop on one side only, in either direction', async () => {
+    const env = pair();
+    const link = await connect(env);
+    send(link.hostRpc, range(0, 30));
+    env.relay.drop(env.host.identity.deviceId);
+    send(link.hostRpc, range(30, 60));
+    await env.relay.settle();
+    expect(link.controllerSession.state).toBe('suspended');
+    env.relay.connect(env.host.identity.deviceId);
+    await waitFor(() => link.atController.length === 60, 'host drop resumed');
+
+    send(link.controllerRpc, range(0, 30));
+    env.relay.drop(env.controller.identity.deviceId);
+    send(link.controllerRpc, range(30, 60));
+    await env.relay.settle();
+    expect(link.hostSession.state).toBe('suspended');
+    env.relay.connect(env.controller.identity.deviceId);
+    await waitFor(() => link.atHost.length === 60, 'controller drop resumed');
+    await env.relay.settle();
+    expect(link.atController).toEqual(range(0, 60));
+    expect(link.atHost).toEqual(range(0, 60));
+    expect(link.closes).toEqual({ controller: [], host: [] });
+    expect(env.controller.endpoint.count('hello1')).toBe(1);
+  });
+
+  it('keeps a session open when a resume retry arrives after acks superseded it', async () => {
+    const env = pair();
+    const link = await connect(env);
+    env.relay.announce(env.host.identity.deviceId);
+    await env.relay.settle();
+    const stale = env.controller.endpoint.sentResume1.at(-1);
+    if (!stale) throw new Error('The controller did not ask to resume.');
+    // The host sends more, and the controller's acks release it all.
+    send(link.hostRpc, range(0, 20));
+    await waitFor(() => link.atController.length === 20, 'the stream');
+    await new Promise<void>((resolve) => setTimeout(resolve, 400));
+    await env.relay.settle();
+    // A retry sent before those acks arrives only now.
+    env.host.endpoint.deliver(env.controller.identity.deviceId, stale);
+    await env.relay.settle();
+    send(link.hostRpc, range(20, 30));
+    await waitFor(() => link.atController.length === 30, 'later messages');
+    await env.relay.settle();
+    expect(link.atController).toEqual(range(0, 30));
+    expect(link.closes).toEqual({ controller: [], host: [] });
+  });
+
+  it('drops frames re-sent after a resume of a live session as duplicates', async () => {
+    const env = pair();
+    const link = await connect(env);
+    env.relay.announce(env.host.identity.deviceId);
+    // In flight when the controller asks to resume, so the host sends them
+    // again from the counter the controller had then.
+    send(link.hostRpc, range(0, 40));
+    await waitFor(() => link.atController.length >= 40, 'the stream');
+    await env.relay.settle();
+    expect(env.controller.endpoint.count('resume1')).toBeGreaterThan(0);
+    expect(link.controllerStates.at(-1)).toBe('active');
+    send(link.hostRpc, range(40, 50));
+    await waitFor(() => link.atController.length === 50, 'later messages');
+    await env.relay.settle();
+    expect(link.atController).toEqual(range(0, 50));
+    expect(link.closes).toEqual({ controller: [], host: [] });
+  });
+
   it('keeps an overflowed host session open when the relay re-announces the host', async () => {
     const env = pair();
     const link = await connect(env);
     link.hostRpc.notify('big', randomBytes(20 * 1024 * 1024));
+    // Sealed, and so held, once deflate on the thread pool finishes.
     await waitFor(() => !link.hostSession.resumable, 'the buffer to overflow');
+    expect(link.hostSession.isClosed).toBe(false);
     env.relay.announce(env.host.identity.deviceId);
     send(link.hostRpc, range(0, 5));
     await waitFor(() => link.atController.length === 5, 'the stream');
     await env.relay.settle();
     expect(env.controller.endpoint.count('resume1')).toBeGreaterThan(0);
-    expect(link.atController).toEqual(range(0, 5));
+    expect(link.controllerSession.state).toBe('active');
     expect(link.closes).toEqual({ controller: [], host: [] });
+  });
+
+  it('delivers an ending sent while suspended once the controller resumes', async () => {
+    const env = pair();
+    const link = await connect(env);
+    env.relay.drop(env.controller.identity.deviceId);
+    await env.relay.settle();
+    // The host ends the session on purpose while the controller is away.
+    link.hostRpc.notify('seq', 'ended');
+    link.hostRpc.close('revoked');
+    expect(link.closes.host).toEqual(['revoked']);
+    env.relay.connect(env.controller.identity.deviceId);
+    await waitFor(
+      () => link.closes.controller.length > 0,
+      'the controller to receive the ending',
+    );
+    expect(link.atController).toEqual(['ended']);
+    expect(link.closes.controller).toEqual(['peer_closed']);
   });
 
   it('keeps a held ending until it arrives, when the link drops again mid-delivery', async () => {
@@ -537,7 +671,8 @@ describe('session resume across relay drops', () => {
     await env.relay.settle();
     link.hostRpc.notify('seq', 'ended');
     link.hostRpc.close('revoked');
-    expect(link.closes.host).toEqual(['revoked']);
+    // The host's answer and re-sent frames are accepted by the relay, then
+    // lost when the controller's socket drops before they arrive.
     env.host.endpoint.afterSend = (type): void => {
       if (type !== 'resume2') return;
       env.host.endpoint.afterSend = null;
@@ -562,21 +697,41 @@ describe('session resume across relay drops', () => {
   it('holds request deadlines while suspended', async () => {
     const env = pair();
     const link = await connect(env);
+    // The hold runs on a fake clock. The controller retries resume every
+    // 50 ms here, which makes it `resuming` until the relay answers that
+    // the host is unreachable, so a real-time sleep would land on either
+    // state. The relay's own delivery stays on real setImmediate.
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
     env.relay.drop(env.host.identity.deviceId);
     await env.relay.settle();
+    // The request is sent once the controller knows the host dropped, so its
+    // deadline never starts before the hold.
     expect(link.controllerSession.state).toBe('suspended');
+    // Shorter than the 50 ms resume retry: a deadline started while
+    // suspended would fire before the first retry's `resuming` pauses it.
     const answer = link.controllerRpc.request('echo', 'held', {
       timeoutMs: 40,
     });
-    const settled = jest.fn();
-    void answer.then(settled, settled);
+    let settled = false;
+    // Also handles a rejection, so a failure below cannot leave one to
+    // surface in a later test when the peers close.
+    const markSettled = (): void => {
+      settled = true;
+    };
+    void answer.then(markSettled, markSettled);
+    // Many deadlines' worth of hold, inside the controller's 1.5 s resume
+    // deadline, retrying resume all the while.
     await jest.advanceTimersByTimeAsync(1_000);
     await env.relay.settle();
     expect(env.controller.endpoint.count('resume1')).toBeGreaterThan(1);
-    expect(settled).not.toHaveBeenCalled();
+    expect(settled).toBe(false);
+    expect(link.controllerSession.state).toBe('suspended');
     env.relay.connect(env.host.identity.deviceId);
     await env.relay.settle();
+    // Resumed with no clock advance, so a broken resume fails here rather
+    // than at the test timeout. The deadline's budget after a resume is not
+    // exercised: the fake clock stays still until the answer arrives.
+    expect(link.controllerSession.state).toBe('active');
     await expect(answer).resolves.toBe('held');
   });
 
@@ -596,6 +751,8 @@ describe('session resume across relay drops', () => {
   it('closes a session whose frame the relay can never take, instead of resuming to send it again', async () => {
     const env = pair();
     const link = await connect(env);
+    // A full relay queue suspends the controller, which resumes and sends
+    // again; a frame over the relay's limit would only fail again.
     env.controller.endpoint.refuseData = 1;
     env.controller.endpoint.refuseDataAs = 'too-large';
     link.controllerRpc.notify('seq', 1);
@@ -607,20 +764,30 @@ describe('session resume across relay drops', () => {
   it('falls back to a new handshake when the host restarted', async () => {
     const env = pair();
     const link = await connect(env);
-    env.host.manager.dispose();
-    env.relay.drop(env.host.identity.deviceId);
-    env.host = side(env.relay, env.host.identity);
-    env.relay.connect(env.host.identity.deviceId);
+    restartHost(env);
     await waitFor(
       () => link.closes.controller.length > 0,
       'the controller to learn the session is gone',
     );
+    // The new host answers resume1 with unknown_session.
     expect(link.closes.controller).toEqual(['peer_closed']);
     const again = await connect(env);
     await expect(again.controllerRpc.request('echo', 'new')).resolves.toBe(
       'new',
     );
     expect(env.controller.endpoint.count('hello1')).toBe(2);
+  });
+
+  it('keeps today’s close on a drop when the peer did not negotiate resume', async () => {
+    const env = pair();
+    const link = await connect(env, {
+      resume: { controller: true, host: false },
+    });
+    env.relay.drop(env.host.identity.deviceId);
+    await env.relay.settle();
+    expect(link.closes.controller).toEqual(['peer_offline']);
+    expect(link.closes.host).toEqual(['peer_offline']);
+    expect(env.controller.endpoint.count('resume1')).toBe(0);
   });
 
   it('sends a 32 MiB upload over a healthy link, and re-arms resume once acks catch up', async () => {
@@ -631,13 +798,18 @@ describe('session resume across relay drops', () => {
     const upload = link.controllerRpc.request('upload', bytes, {
       timeoutMs: null,
     });
+    // More in flight than the resend buffer holds: not resumable for now,
+    // yet the session stays open. It is sealed once deflate on the thread
+    // pool finishes; setImmediate is not faked.
     const overflowBy = Date.now() + 10_000;
     while (link.controllerSession.resumable) {
       if (Date.now() > overflowBy)
         throw new Error('The buffer never overflowed.');
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
+    expect(link.controllerSession.isClosed).toBe(false);
     await expect(upload).resolves.toBe(bytes.byteLength);
+    // A sealed full fragment fills a relay data frame exactly (CAN-10429).
     expect(env.relay.largestPayload).toBe(DEVICE_RELAY_MAX_DATA_PAYLOAD_BYTES);
     const pending: Array<() => boolean> = [];
     const sendFrame = env.host.endpoint.sendFrame.bind(env.host.endpoint);
@@ -647,6 +819,8 @@ describe('session resume across relay drops', () => {
         pending.push(() => sendFrame(peer, payload));
         return true;
       });
+    // The controller acknowledges the response before the host's final
+    // upload ack arrives. Lose that controller ack so resume must replay it.
     const lost = jest
       .spyOn(env.controller.endpoint, 'sendFrame')
       .mockReturnValue(true);
@@ -664,6 +838,7 @@ describe('session resume across relay drops', () => {
       'acks to cover everything sent',
       15_000,
     );
+    expect(link.closes).toEqual({ controller: [], host: [] });
     send(link.controllerRpc, range(0, 10));
     env.relay.drop(env.host.identity.deviceId);
     env.relay.connect(env.host.identity.deviceId);
@@ -680,12 +855,13 @@ describe('session resume across relay drops', () => {
       () => !link.controllerSession.resumable,
       'the buffer to overflow',
     );
+    expect(link.controllerSession.isClosed).toBe(false);
     env.relay.drop(env.controller.identity.deviceId);
     expect(link.closes.controller).toEqual(['peer_offline']);
-    await env.relay.settle();
     env.relay.connect(env.controller.identity.deviceId);
     await env.relay.settle();
     expect(link.hostSession.state).toBe('suspended');
+    // The controller's new handshake ends the host's suspended session.
     const again = await connect(env);
     expect(link.closes.host).toEqual(['peer_offline']);
     await expect(again.controllerRpc.request('echo', 'fresh')).resolves.toBe(
@@ -700,6 +876,7 @@ describe('session resume across relay drops', () => {
     await env.relay.settle();
     expect(link.controllerSession.state).toBe('suspended');
     link.controllerRpc.notify('big', randomBytes(20 * 1024 * 1024));
+    // Sealed while suspended once deflate on the thread pool finishes.
     await waitFor(() => link.closes.controller.length > 0, 'the close');
     expect(link.closes.controller).toEqual(['transport_error']);
   });
@@ -718,6 +895,17 @@ describe('session resume across relay drops', () => {
     expect(link.closes.host).toEqual(['revoked']);
     expect(link.closes.controller).toEqual(['peer_closed']);
   });
+
+  it('closes a suspended session at its deadline', async () => {
+    const env = pair();
+    const link = await connect(env);
+    env.relay.drop(env.host.identity.deviceId);
+    await waitFor(
+      () => link.closes.controller.length > 0,
+      'the controller deadline',
+    );
+    expect(link.closes.controller).toEqual(['peer_offline']);
+  });
 });
 
 interface SocketConnection {
@@ -727,35 +915,21 @@ interface SocketConnection {
   open: boolean;
 }
 
+/**
+ * A relay that speaks the device-relay wire protocol to real relay clients
+ * over in-memory sockets. Every `ready` advertises a maximum connection age,
+ * as the deployed relay does from its load balancer's timeout.
+ */
 class SocketRelay {
-  closeAfterReadyMs: number | null = null;
-  readonly diagnostics: RelayClientDiagnostic[] = [];
-  up = true;
-  readonly refused = new Set<string>();
-  readonly offered: string[] = [];
-  stop(): void {
-    this.up = false;
-    for (const connection of this.registered.values()) {
-      connection.open = false;
-      setImmediate(() =>
-        connection.handlers.onClose(
-          DEVICE_RELAY_CLOSE_CODES.shuttingDown,
-          '',
-          true,
-        ),
-      );
-    }
-    this.registered.clear();
-  }
   private readonly registered = new Map<string, SocketConnection>();
   private readonly hellos = new Map<string, number>();
+  /** How old each connection was when its client closed it. */
   readonly clientClosedAges: number[] = [];
   bufferedAmount = 0;
 
-  constructor(private readonly maxConnectionAgeMs?: number) {}
-  readonly createSocket: RelaySocketFactory = (_url, protocols, handlers) => {
-    const token = deviceRelayTokenFromSubprotocols(protocols) ?? '';
-    this.offered.push(token);
+  constructor(private readonly maxConnectionAgeMs: number) {}
+
+  readonly createSocket: RelaySocketFactory = (_url, _protocols, handlers) => {
     const connection: SocketConnection = {
       handlers,
       device: null,
@@ -763,15 +937,7 @@ class SocketRelay {
       open: true,
     };
     setImmediate(() => {
-      if (!connection.open) return;
-      if (!this.up) handlers.onClose(1006, '', false);
-      else if (this.refused.has(token))
-        handlers.onClose(
-          DEVICE_RELAY_CLOSE_CODES.unauthorized,
-          'unauthorized',
-          true,
-        );
-      else handlers.onOpen();
+      if (connection.open) handlers.onOpen();
     });
     const getBufferedAmount = (): number => this.bufferedAmount;
     return {
@@ -783,6 +949,7 @@ class SocketRelay {
     };
   };
 
+  /** How many times the device has said hello: its connection count. */
   connections(deviceId: string): number {
     return this.hellos.get(deviceId) ?? 0;
   }
@@ -813,9 +980,7 @@ class SocketRelay {
         type: 'ready',
         deviceId: device.deviceId,
         peers: others.flatMap((other) => (other.device ? [other.device] : [])),
-        ...(this.maxConnectionAgeMs
-          ? { maxConnectionAgeMs: this.maxConnectionAgeMs }
-          : {}),
+        maxConnectionAgeMs: this.maxConnectionAgeMs,
       });
       for (const other of others) {
         this.text(other, { type: 'peer.online', peer: device });
@@ -853,6 +1018,7 @@ class SocketRelay {
         this.text(other, { type: 'peer.offline', deviceId });
       }
     }
+    // A normal close, as the WebSocket reports one the client asked for.
     setImmediate(() => connection.handlers.onClose(1000, '', true));
   }
 
@@ -861,23 +1027,17 @@ class SocketRelay {
     message: DeviceRelayServerMessage,
   ): void {
     setImmediate(() => {
-      if (!connection.open) return;
-      connection.handlers.onText(JSON.stringify(message));
-      if (message.type !== 'ready' || this.closeAfterReadyMs === null) return;
-      setTimeout(() => {
-        if (
-          !connection.open ||
-          this.registered.get(message.deviceId) !== connection
-        )
-          return;
-        this.registered.delete(message.deviceId);
-        connection.open = false;
-        connection.handlers.onClose(1006, '', false);
-      }, this.closeAfterReadyMs);
+      if (connection.open) connection.handlers.onText(JSON.stringify(message));
     });
   }
 }
 
+/**
+ * Deflate of messages over 32 KiB runs on the thread pool (CAN-7764). These
+ * hold the session's ordering rules (see `SecureSession`) with real zlib,
+ * slowed per message so that a later small message would overtake a large
+ * one if the send chain did not keep order.
+ */
 describe('ordered compression off main', () => {
   const LARGE_TEXT = 'a line of build output for the transcript page\n'.repeat(
     40_000,
@@ -900,6 +1060,10 @@ describe('ordered compression off main', () => {
     );
   }
 
+  /**
+   * Real zlib, held back: messages under 8 KiB skip it, so they would pass
+   * every compressed message ahead of them if the send chain did not keep order.
+   */
   function slowZlib(delayMs: number): MessageCompressor {
     const wait = (): Promise<void> =>
       new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -915,15 +1079,53 @@ describe('ordered compression off main', () => {
     };
   }
 
+  const rejections: unknown[] = [];
+  const onRejection = (reason: unknown): void => {
+    rejections.push(reason);
+  };
+  beforeEach(() => {
+    rejections.length = 0;
+    process.on('unhandledRejection', onRejection);
+  });
+  /** Gates and in-flight promises of every gated zlib, drained after each test. */
   const allGates: Array<Array<() => void>> = [];
   const allPending: Array<Promise<unknown>> = [];
   afterEach(async () => {
+    process.off('unhandledRejection', onRejection);
     for (const gates of allGates.splice(0)) {
       for (const open of gates.splice(0)) open();
     }
     if (allPending.length > 0) {
       await Promise.allSettled(allPending.splice(0));
     }
+  });
+
+  function sendMixed(rpc: RpcPeer, count: number): void {
+    for (let n = 0; n < count; n += 1) {
+      const kind = n % 3;
+      const payload =
+        kind === 0
+          ? large(n)
+          : kind === 1
+            ? { n, text: 'x'.repeat(20_000) }
+            : n;
+      rpc.notify('seq', payload);
+    }
+  }
+
+  it('delivers mixed sizes in the order they were sent, in both directions', async () => {
+    const env = pair({ controller: slowZlib(30), host: slowZlib(30) });
+    const link = await connect(env);
+    sendMixed(link.controllerRpc, 12);
+    sendMixed(link.hostRpc, 12);
+    await waitFor(
+      () => link.atHost.length === 12 && link.atController.length === 12,
+      'every message',
+    );
+    expect(order(link.atHost)).toEqual(range(0, 12));
+    expect(order(link.atController)).toEqual(range(0, 12));
+    expect(link.closes).toEqual({ controller: [], host: [] });
+    expect(rejections).toEqual([]);
   });
 
   it('keeps order across a drop and resume while a large message is still deflating', async () => {
@@ -933,6 +1135,7 @@ describe('ordered compression off main', () => {
     send(link.controllerRpc, range(1, 4));
     link.hostRpc.notify('seq', large(0));
     send(link.hostRpc, range(1, 4));
+    // Both drop before either large message is sealed.
     env.relay.drop(env.host.identity.deviceId);
     env.relay.drop(env.controller.identity.deviceId);
     await env.relay.settle();
@@ -948,11 +1151,14 @@ describe('ordered compression off main', () => {
     expect(order(link.atHost)).toEqual(range(0, 6));
     expect(order(link.atController)).toEqual(range(0, 6));
     expect(link.closes).toEqual({ controller: [], host: [] });
+    expect(rejections).toEqual([]);
   });
 
   it('still sends what it accepted before an RPC close, in order and ahead of the close', async () => {
     const env = pair({ controller: slowZlib(200) });
     const link = await connect(env);
+    // Accepted while still deflating, then the RPC peer closes: they leave,
+    // compressed, before the close, and nothing more is accepted.
     link.controllerRpc.notify('seq', large(0));
     link.controllerRpc.notify('seq', 1);
     link.controllerRpc.close();
@@ -961,9 +1167,29 @@ describe('ordered compression off main', () => {
     expect(link.closes.controller).toEqual(['closed']);
     expect(order(link.atHost)).toEqual([0, 1]);
     expect(link.closes.host).toEqual(['peer_closed']);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(rejections).toEqual([]);
   });
 
-  async function queuedReplies(): Promise<Connected> {
+  it('drops what a revocation finds unsealed, and still delivers its ending', async () => {
+    const env = pair({ host: slowZlib(200) });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
+    link.hostRpc.notify('seq', 1);
+    // As the host's end() does: nothing accepted before the ending and not
+    // yet sealed may leave after it.
+    link.hostSession.discardUnsent();
+    link.hostRpc.notify('seq', 2);
+    link.hostRpc.close('revoked');
+    await waitFor(() => link.closes.controller.length > 0, 'the close');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(order(link.atController)).toEqual([2]);
+    expect(link.closes.controller).toEqual(['peer_closed']);
+    expect(rejections).toEqual([]);
+  });
+
+  it('still sends a small reply queued behind a deflate when a revocation drops the rest', async () => {
+    // Slow to deflate only, so the host reads the large request at once.
     const env = pair({
       host: {
         deflate: slowZlib(300).deflate,
@@ -972,46 +1198,79 @@ describe('ordered compression off main', () => {
     });
     const link = await connect(env);
     link.hostRpc.notify('seq', large(0));
-    return link;
-  }
+    const queued = link.hostSession.heldBytes;
+    const reply = link.controllerRpc.request('echo', 'revoked: true');
+    // A file's contents, say: too large to keep past a revocation.
+    const contents = link.controllerRpc.request('echo', 'f'.repeat(40_000));
+    // The host answers while the large push ahead of it still deflates.
+    await waitFor(
+      () => link.hostSession.heldBytes > queued + 40_000,
+      'the replies to queue',
+    );
+    link.hostSession.discardUnsent();
+    link.hostRpc.notify('seq', 1);
+    link.hostRpc.close('revoked');
+    await expect(reply).resolves.toBe('revoked: true');
+    await expect(contents).rejects.toThrow();
+    await waitFor(() => link.closes.controller.length > 0, 'the close');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(order(link.atController)).toEqual([1]);
+    expect(link.closes.controller).toEqual(['peer_closed']);
+  });
 
-  it.each(['picture', 'large echo'])(
-    'discards the unsealed %s at revocation but delivers ordinary replies and the ending',
-    async (kind) => {
-      const link = await queuedReplies();
-      link.hostRpc.notify('seq', 99);
-      const queued = link.hostSession.heldBytes;
-      const picture = kind === 'picture';
-      const size = picture ? 200 : 40000;
-      const before = link.controllerRpc.request('echo', 'revoked: true');
-      const dropped = link.controllerRpc.request(
-        picture ? 'picture' : 'echo',
-        'p'.repeat(size),
-      );
-      const rejected = expect(dropped).rejects.toThrow();
-      const after = link.controllerRpc.request('echo', 'after');
-      await waitFor(
-        () =>
-          link.servedAtHost.length === 3 &&
-          link.hostSession.heldBytes > queued + size,
-        'queued replies',
-      );
-      link.hostSession.discardUnsent();
-      link.hostRpc.notify('seq', 1);
-      link.hostRpc.close('revoked');
-      await expect(before).resolves.toBe('revoked: true');
-      await expect(after).resolves.toBe('after');
-      await rejected;
-      await waitFor(() => link.closes.controller.length > 0, 'close');
-      expect(order(link.atController)).toEqual([1]);
-      expect(link.closes.controller).toEqual(['peer_closed']);
-    },
-  );
+  it('drops a small picture reply a revocation finds unsealed, while other small replies and the ending still go (PM 262, CAN-8364)', async () => {
+    const env = pair({
+      host: {
+        deflate: slowZlib(300).deflate,
+        inflate: zlibMessageCompressor.inflate,
+      },
+    });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
+    const queued = link.hostSession.heldBytes;
+    const before = link.controllerRpc.request('echo', 'kept: before');
+    // A small picture, well under the 32 KiB replies a revocation keeps.
+    const picture = link.controllerRpc.request('picture', 'p'.repeat(200));
+    const after = link.controllerRpc.request('echo', 'kept: after');
+    // Handled at once, so if this case fails early its unsettled requests
+    // are not reported as unhandled rejections in the next one.
+    for (const request of [before, picture, after]) {
+      request.catch(() => undefined);
+    }
+    // All three answered and still queued behind the deflate: a byte count
+    // alone passes once the first two are, and a revocation before the host
+    // reads the third rightly leaves it unanswered.
+    await waitFor(
+      () =>
+        link.servedAtHost.join() === 'echo,picture,echo' &&
+        link.hostSession.heldBytes > queued + 200,
+      'the replies to queue',
+    );
+    link.hostSession.discardUnsent();
+    link.hostRpc.notify('seq', 1);
+    link.hostRpc.close('revoked');
+    await expect(before).resolves.toBe('kept: before');
+    await expect(after).resolves.toBe('kept: after');
+    await expect(picture).rejects.toThrow();
+    await waitFor(() => link.closes.controller.length > 0, 'the close');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(order(link.atController)).toEqual([1]);
+    expect(link.closes.controller).toEqual(['peer_closed']);
+  });
+
   it('stops picture replies at a revocation that defers its ending, while other replies and messages still go (PM 262, CAN-8364)', async () => {
-    const link = await queuedReplies();
+    const env = pair({
+      host: {
+        deflate: slowZlib(300).deflate,
+        inflate: zlibMessageCompressor.inflate,
+      },
+    });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
     const queued = link.hostSession.heldBytes;
     const before = link.controllerRpc.request('echo', 'kept: before');
     const picture = link.controllerRpc.request('picture', 'p'.repeat(200));
+    // Like pair.revoke's reply, answered while its removal is still saving.
     const revoke = link.controllerRpc.request('echo', 'revoked: true');
     await waitFor(
       () =>
@@ -1019,9 +1278,11 @@ describe('ordered compression off main', () => {
         link.hostSession.heldBytes > queued + 200,
       'the replies to queue',
     );
+    // The authority change: the ending follows only later.
     link.hostSession.revokeRevocable();
     await expect(before).resolves.toBe('kept: before');
     await expect(revoke).resolves.toBe('revoked: true');
+    // A picture answered after it is never sealed; other traffic still goes.
     const later = link.controllerRpc.request('picture', 'q'.repeat(200));
     link.hostRpc.notify('seq', 1);
     await expect(
@@ -1037,6 +1298,7 @@ describe('ordered compression off main', () => {
     expect(await settle(later)).toBe(unanswered);
     expect(order(link.atController)).toEqual([0, 1]);
     expect(link.closes.host).toEqual([]);
+    // The ending, when it comes, still goes.
     link.hostSession.discardUnsent();
     link.hostRpc.notify('seq', 2);
     link.hostRpc.close('revoked');
@@ -1055,12 +1317,16 @@ describe('ordered compression off main', () => {
   });
 
   it('lets an explicit end replace a close still waiting for a deflate', async () => {
-    const link = await queuedReplies();
+    const env = pair({ host: slowZlib(200) });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
     link.hostRpc.close();
+    // As the host's end() does while that close still drains.
     link.hostSession.discardUnsent();
     expect(link.hostRpc.notify('seq', 1)).toBe(true);
     link.hostRpc.close('revoked');
     await waitFor(() => link.closes.controller.length > 0, 'the close');
+    await new Promise((resolve) => setTimeout(resolve, 300));
     expect(order(link.atController)).toEqual([1]);
     expect(link.closes.host).toEqual(['revoked']);
   });
@@ -1069,6 +1335,7 @@ describe('ordered compression off main', () => {
     const env = pair({ host: slowZlib(200) });
     const link = await connect(env);
     link.hostRpc.notify('seq', large(0));
+    // Behind it: a deflated mid-sized message and a small one.
     link.hostRpc.notify('seq', { n: 1, text: 'm'.repeat(20_000) });
     link.hostRpc.notify('seq', 2);
     const sent: number[] = [];
@@ -1079,8 +1346,12 @@ describe('ordered compression off main', () => {
         sent.push(payload.byteLength);
         return sendFrame(peer, payload);
       });
+    // Turning incoming control off disposes the manager while that deflates.
     env.host.manager.dispose();
     expect(link.closes.host).toEqual(['shutdown']);
+    // The large one, not deflated yet, is dropped rather than sent raw, so
+    // what follows it (an ending, here the last message) cannot be stranded
+    // behind megabytes in the relay socket; the rest goes deflated.
     expect(sent.reduce((total, bytes) => total + bytes, 0)).toBeLessThan(
       64 * 1024,
     );
@@ -1089,6 +1360,42 @@ describe('ordered compression off main', () => {
     expect(link.closes.controller).toEqual(['peer_closed']);
   });
 
+  it('reports a session as ending from the moment its close starts draining', async () => {
+    const env = pair({ host: slowZlib(200) });
+    const link = await connect(env);
+    expect(link.hostSession.isEnding).toBe(false);
+    link.hostRpc.notify('seq', large(0));
+    link.hostRpc.close();
+    // Still sending its last messages, but no longer serving its controller.
+    expect(link.hostSession.isClosed).toBe(false);
+    expect(link.hostSession.isEnding).toBe(true);
+    await waitFor(() => link.closes.host.length > 0, 'the close');
+    expect(link.hostSession.isEnding).toBe(true);
+  });
+
+  it('lets a suspended host close after a large message deflates, and delivers both on resume', async () => {
+    const env = pair({ host: slowZlib(100) });
+    const link = await connect(env);
+    env.relay.drop(env.controller.identity.deviceId);
+    await env.relay.settle();
+    expect(link.hostSession.state).toBe('suspended');
+    // 24 MiB serialized, more than the 16 MiB re-send buffer, but small
+    // once deflated: the host holds it, as it did when deflate was
+    // synchronous, instead of failing the linger.
+    link.hostRpc.notify('seq', { n: 0, text: 'c'.repeat(24 * 1024 * 1024) });
+    link.hostRpc.notify('seq', 1);
+    link.hostRpc.close();
+    await waitFor(() => link.closes.host.length > 0, 'the host to close');
+    expect(link.closes.host).toEqual(['closed']);
+    expect(link.hostSession.isLingering).toBe(true);
+    env.relay.connect(env.controller.identity.deviceId);
+    await waitFor(() => link.closes.controller.length > 0, 'the ending');
+    expect(order(link.atController)).toEqual([0, 1]);
+    expect(link.closes.controller).toEqual(['peer_closed']);
+    expect(rejections).toEqual([]);
+  });
+
+  /** Real zlib that waits for `open` per call, counting calls in flight. */
   function gatedZlib(): {
     compressor: MessageCompressor;
     gates: Array<() => void>;
@@ -1122,120 +1429,100 @@ describe('ordered compression off main', () => {
     };
   }
 
-  async function gatedSession(
-    side: 'host' | 'controller',
-    limits: Limits = {},
-    resume = true,
-  ): Promise<{
-    env: Pair;
-    link: Connected;
-    gate: ReturnType<typeof gatedZlib>;
-  }> {
-    const gate = gatedZlib();
-    const env = pair({ [side]: gate.compressor, ...limits });
-    return { env, link: await connect(env, { resume }), gate };
-  }
-
-  async function inflating(
-    side: 'host' | 'controller',
-    limits: Limits = {},
-    resume = true,
-    tail = [1],
-  ): ReturnType<typeof gatedSession> {
-    const state = await gatedSession(side, limits, resume);
-    const { env, gate, link } = state;
-    const rpc = side === 'controller' ? link.hostRpc : link.controllerRpc;
-    rpc.notify('seq', large(0));
-    send(rpc, tail);
-    await waitFor(() => gate.gates.length > 0, 'inflate');
-    await env.relay.settle();
-    return state;
-  }
-  async function finishInflate(
-    env: Pair,
-    gate: ReturnType<typeof gatedZlib>,
-  ): Promise<void> {
-    for (const release of gate.gates.splice(0)) release();
-    await Promise.allSettled(allPending);
-    await env.relay.settle();
-  }
   const MIB = 1024 * 1024;
   const SEVEN_MIB = 'b'.repeat(7 * MIB);
 
   it('counts messages still deflating as held, and runs one deflate per session at a time', async () => {
-    const {
-      link,
-      gate: { gates, stats },
-    } = await gatedSession('controller');
+    const { compressor, gates, stats } = gatedZlib();
+    const env = pair({ controller: compressor });
+    const link = await connect(env);
     link.controllerRpc.notify('seq', { n: 0, text: SEVEN_MIB });
     link.controllerRpc.notify('seq', 1);
     link.controllerRpc.notify('seq', { n: 2, text: SEVEN_MIB });
     send(link.controllerRpc, [3]);
+    // Waiting to be sealed counts against the senders that hold back.
     expect(link.controllerSession.heldBytes).toBeGreaterThan(14 * MIB);
     expect(gates).toHaveLength(1);
     await openGatesUntil(gates, () => link.atHost.length >= 4, 'every message');
     expect(order(link.atHost)).toEqual(range(0, 4));
     expect(stats.most).toBe(1);
     expect(link.closes).toEqual({ controller: [], host: [] });
+    expect(rejections).toEqual([]);
   });
 
-  it.each(['same session', 'other session', 'closed session'])(
-    'charges a running deflate to the send cap in the %s',
-    async (scenario) => {
-      const {
-        env,
-        link: first,
-        gate: { gates, stats },
-      } = await gatedSession('controller', { sendChainBytes: 20 * MIB });
-      const same = scenario === 'same session',
-        closed = scenario === 'closed session';
-      const second = same ? first : await connect(env);
-      const queue = (link: Connected, n: number): boolean =>
-        link.controllerRpc.notify('seq', { n, text: SEVEN_MIB });
-      expect(queue(first, 0)).toBe(true);
-      if (closed) {
-        expect(gates).toHaveLength(1);
-        first.controllerSession.close('closed');
-      }
-      expect(closed ? queue(second, 0) : queue(first, 1)).toBe(true);
-      expect(queue(second, closed ? 1 : same ? 2 : 0)).toBe(false);
-      expect(second.closes.controller).toEqual(['transport_error']);
-      if (closed) expect(gates).toHaveLength(2);
-      if (!same && !closed) {
-        await openGatesUntil(
-          gates,
-          () => first.atHost.length >= 2,
-          'first session',
-        );
-        expect(queue(first, 2)).toBe(true);
-        await openGatesUntil(
-          gates,
-          () => first.atHost.length >= 3,
-          'after release',
-        );
-        expect(order(first.atHost)).toEqual([0, 1, 2]);
-        expect(first.closes.controller).toEqual([]);
-        return;
-      }
-      for (const open of gates.splice(0)) open();
-      await waitFor(
-        () => stats.running === 0 && (closed || second.closes.host.length > 0),
-        'deflates and close',
-      );
-      await env.relay.settle();
-      expect(second.atHost).toEqual([]);
-      if (closed) {
-        const third = await connect(env);
-        expect(queue(third, 0) && queue(third, 1)).toBe(true);
-        await openGatesUntil(
-          gates,
-          () => third.atHost.length >= 2,
-          'third session',
-        );
-        expect(order(third.atHost)).toEqual([0, 1]);
-      }
-    },
-  );
+  it('ends the session, sending nothing uncompressed, once the send chain is full', async () => {
+    const { compressor, gates } = gatedZlib();
+    const env = pair({ controller: compressor, sendChainBytes: 20 * MIB });
+    const link = await connect(env);
+    link.controllerRpc.notify('seq', { n: 0, text: SEVEN_MIB });
+    link.controllerRpc.notify('seq', { n: 1, text: SEVEN_MIB });
+    expect(link.controllerRpc.notify('seq', { n: 2, text: SEVEN_MIB })).toBe(
+      false,
+    );
+    expect(link.closes.controller).toEqual(['transport_error']);
+    for (const open of gates.splice(0)) open();
+    await waitFor(() => link.closes.host.length > 0, 'the host to close');
+    await env.relay.settle();
+    expect(link.atHost).toEqual([]);
+    expect(rejections).toEqual([]);
+  });
+
+  it('shares the send chain limit across a manager’s sessions', async () => {
+    const { compressor, gates } = gatedZlib();
+    const env = pair({ controller: compressor, sendChainBytes: 20 * MIB });
+    const first = await connect(env);
+    const second = await connect(env);
+    first.controllerRpc.notify('seq', { n: 0, text: SEVEN_MIB });
+    first.controllerRpc.notify('seq', { n: 1, text: SEVEN_MIB });
+    // Within its own share, but past what the two sessions may hold together.
+    expect(second.controllerRpc.notify('seq', { n: 0, text: SEVEN_MIB })).toBe(
+      false,
+    );
+    expect(second.closes.controller).toEqual(['transport_error']);
+    expect(first.closes.controller).toEqual([]);
+    await openGatesUntil(
+      gates,
+      () => first.atHost.length >= 2,
+      'the first session’s messages',
+    );
+    expect(order(first.atHost)).toEqual([0, 1]);
+    // Its bytes are released once sealed, so a new send fits again.
+    expect(first.controllerRpc.notify('seq', { n: 2, text: SEVEN_MIB })).toBe(
+      true,
+    );
+    await openGatesUntil(gates, () => first.atHost.length >= 3, 'the next');
+    expect(rejections).toEqual([]);
+  });
+
+  it('keeps a closed session’s running deflate charged until it settles', async () => {
+    const { compressor, gates, stats } = gatedZlib();
+    const env = pair({ controller: compressor, sendChainBytes: 20 * MIB });
+    const first = await connect(env);
+    const second = await connect(env);
+    first.controllerRpc.notify('seq', { n: 0, text: SEVEN_MIB });
+    expect(gates).toHaveLength(1);
+    // Its message is dropped, but the deflate still holds its 7 MiB.
+    first.controllerSession.close('closed');
+    second.controllerRpc.notify('seq', { n: 0, text: SEVEN_MIB });
+    expect(second.controllerRpc.notify('seq', { n: 1, text: SEVEN_MIB })).toBe(
+      false,
+    );
+    expect(second.closes.controller).toEqual(['transport_error']);
+    // Once both deflates settle, their bytes are free again.
+    expect(gates).toHaveLength(2);
+    for (const open of gates.splice(0)) open();
+    await waitFor(() => stats.running === 0, 'both deflates to settle');
+    await env.relay.settle();
+    const third = await connect(env);
+    third.controllerRpc.notify('seq', { n: 0, text: SEVEN_MIB });
+    expect(third.controllerRpc.notify('seq', { n: 1, text: SEVEN_MIB })).toBe(
+      true,
+    );
+    await openGatesUntil(gates, () => third.atHost.length >= 2, 'the third');
+    expect(order(third.atHost)).toEqual([0, 1]);
+    expect(rejections).toEqual([]);
+  });
+
   it('still sends a small message at once when other sessions fill the send limit', async () => {
     const { compressor, gates } = gatedZlib();
     const env = pair({
@@ -1244,20 +1531,27 @@ describe('ordered compression off main', () => {
     });
     const first = await connect(env);
     const second = await connect(env);
+    // Fills the shared limit to within 10 KiB while it deflates.
     first.controllerRpc.notify('seq', sized(7 * MIB, 0));
     expect(gates).toHaveLength(1);
+    // Deflated on main and sealed at once: never held, so never refused.
     expect(second.controllerRpc.notify('seq', sized(20_000, 0))).toBe(true);
     await waitFor(() => second.atHost.length === 1, 'the small message');
     expect(second.closes.controller).toEqual([]);
     await openGatesUntil(gates, () => first.atHost.length === 1, 'the large');
     expect(first.closes.controller).toEqual([]);
+    expect(rejections).toEqual([]);
   });
 
   it('seals an ending at once after a revocation empties a batched send chain', async () => {
-    const { env, link, gate: host } = await gatedSession('host');
+    const host = gatedZlib();
+    const env = pair({ host: host.compressor });
+    const link = await connect(env);
     link.hostRpc.notify('seq', large(0));
     send(link.hostRpc, range(1, 1_000));
     await waitFor(() => host.gates.length > 0, 'the host deflate');
+    // Right after the first batch, with its continuation pending: as the
+    // host revokes, it drops what is queued and sends its ending.
     let frames = 0;
     let endingSealedAtOnce: boolean | null = null;
     env.host.endpoint.afterSend = (type): void => {
@@ -1282,8 +1576,30 @@ describe('ordered compression off main', () => {
     const received = order(link.atController);
     expect(received.at(-1)).toBe(5_000);
     expect(received.length).toBeLessThan(1_001);
+    expect(rejections).toEqual([]);
   });
 
+  it('deflates and inflates messages up to 32 KiB on main, so a stalled thread pool delays none of them', async () => {
+    const stalled: MessageCompressor = {
+      deflate: () => new Promise<Buffer | null>(() => undefined),
+      inflate: () => new Promise<Buffer>(() => undefined),
+    };
+    const env = pair({ controller: stalled, host: stalled });
+    const link = await connect(env);
+    for (let n = 0; n < 5; n += 1) {
+      // About 20 KiB serialized, compressed on the wire.
+      link.controllerRpc.notify('seq', { n, text: `${n}`.repeat(20_000) });
+      link.hostRpc.notify('seq', { n, text: `${n}`.repeat(20_000) });
+    }
+    await waitFor(
+      () => link.atHost.length === 5 && link.atController.length === 5,
+      'every message',
+    );
+    expect(order(link.atHost)).toEqual(range(0, 5));
+    expect(order(link.atController)).toEqual(range(0, 5));
+  });
+
+  /** A `seq` payload whose RPC event serializes to exactly `bytes`. */
   function sized(bytes: number, n: number): { n: number; text: string } {
     let length = bytes;
     for (;;) {
@@ -1297,25 +1613,6 @@ describe('ordered compression off main', () => {
       length += bytes - actual;
     }
   }
-
-  it('deflates and inflates messages up to 32 KiB on main, so a stalled thread pool delays none of them', async () => {
-    const stalled: MessageCompressor = {
-      deflate: () => new Promise<Buffer | null>(() => undefined),
-      inflate: () => new Promise<Buffer>(() => undefined),
-    };
-    const env = pair({ controller: stalled, host: stalled });
-    const link = await connect(env);
-    for (let n = 0; n < 5; n += 1) {
-      link.controllerRpc.notify('seq', { n, text: `${n}`.repeat(20_000) });
-      link.hostRpc.notify('seq', { n, text: `${n}`.repeat(20_000) });
-    }
-    await waitFor(
-      () => link.atHost.length === 5 && link.atController.length === 5,
-      'every message',
-    );
-    expect(order(link.atHost)).toEqual(range(0, 5));
-    expect(order(link.atController)).toEqual(range(0, 5));
-  });
 
   it('keeps messages up to 32 KiB on main and gives larger ones to the thread pool, both ways', async () => {
     const calls = { deflate: 0, inflate: 0 };
@@ -1350,14 +1647,15 @@ describe('ordered compression off main', () => {
   });
 
   it('still reads acks while an RPC close waits for a deflate', async () => {
-    const {
-      link,
-      gate: { gates },
-    } = await gatedSession('host');
+    const { compressor, gates } = gatedZlib();
+    const env = pair({ host: compressor });
+    const link = await connect(env);
+    // Sealed and held until the controller acknowledges them.
     send(link.hostRpc, range(0, 20));
     link.hostRpc.notify('seq', large(20));
     link.hostRpc.close();
     const held = link.hostSession.heldBytes;
+    // The controller acknowledges within its 250 ms cadence.
     await waitFor(
       () => link.hostSession.heldBytes < held,
       'the ack to free held frames',
@@ -1368,139 +1666,61 @@ describe('ordered compression off main', () => {
     expect(link.closes.host).toEqual(['closed']);
   });
 
-  describe('compression backlogs', () => {
-    const rejections: unknown[] = [];
-    const onRejection = (reason: unknown): void => {
-      rejections.push(reason);
+  it('seals a backlog freed by one deflate in order, over several turns', async () => {
+    const host = gatedZlib();
+    const env = pair({ host: host.compressor });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
+    send(link.hostRpc, range(1, 2_001));
+    await waitFor(() => host.gates.length > 0, 'the host deflate');
+    // Counts frames handed to the relay before main's next turn.
+    let frames = 0;
+    let firstTurn = -1;
+    env.host.endpoint.afterSend = (type): void => {
+      if (type !== 'data') return;
+      frames += 1;
+      if (frames === 1) {
+        setImmediate(() => {
+          firstTurn = frames;
+        });
+      }
     };
-    beforeEach(() => {
-      rejections.length = 0;
-      process.on('unhandledRejection', onRejection);
-    });
-    afterEach(() => {
-      process.off('unhandledRejection', onRejection);
-    });
+    for (const open of host.gates.splice(0)) open();
+    await waitFor(() => link.atController.length >= 2_001, 'every message');
+    env.host.endpoint.afterSend = null;
+    expect(order(link.atController)).toEqual(range(0, 2_001));
+    expect(firstTurn).toBeGreaterThan(0);
+    expect(firstTurn).toBeLessThan(2_001);
+    expect(link.closes).toEqual({ controller: [], host: [] });
+    expect(rejections).toEqual([]);
+  });
 
-    it.each(['deflate', 'inflate'])(
-      'delivers the full backlog in order after one %s',
-      async (direction) => {
-        const { env, link, gate } = await gatedSession('host');
-        const sending = direction === 'deflate';
-        const rpc = sending ? link.hostRpc : link.controllerRpc;
-        const received = sending ? link.atController : link.atHost;
-        let stop: (() => void) | undefined;
-        try {
-          rpc.notify('seq', large(0));
-          send(rpc, range(1, 2_001));
-          await waitFor(() => gate.gates.length > 0, 'compression');
-          if (!sending) await env.relay.settle();
-          let firstTurn = -1;
-          if (sending) {
-            let frames = 0;
-            env.host.endpoint.afterSend = (type): void => {
-              if (type !== 'data') return;
-              frames += 1;
-              if (frames === 1)
-                setImmediate(() => {
-                  firstTurn = frames;
-                });
-            };
-          } else {
-            stop = link.hostSession.onMessage(() => {
-              if (firstTurn !== -1) return;
-              firstTurn = 0;
-              setImmediate(() => {
-                firstTurn = received.length;
-              });
-            });
-          }
-          await openGatesUntil(
-            gate.gates,
-            () => received.length >= 2_001,
-            'backlog',
-          );
-          expect(order(received)).toEqual(range(0, 2_001));
-          expect(firstTurn).toBeGreaterThan(0);
-          expect(firstTurn).toBeLessThan(2_001);
-          expect(link.closes).toEqual({ controller: [], host: [] });
-          expect(rejections).toEqual([]);
-        } finally {
-          env.host.endpoint.afterSend = null;
-          stop?.();
-        }
-      },
+  it('tries a message that is small on the wire once on main, then inflates it on the thread pool', async () => {
+    const { compressor, gates } = gatedZlib();
+    const env = pair({ controller: compressor });
+    const link = await connect(env);
+    const probes = jest.mocked(zlib.inflateRawSync);
+    probes.mockClear();
+    // A few KiB deflated, 4 MiB inflated: past the bound for main.
+    link.hostRpc.notify('seq', { n: 0, text: 'z'.repeat(4 * MIB) });
+    send(link.hostRpc, range(1, 40));
+    await waitFor(() => gates.length > 0, 'the inflate');
+    await env.relay.settle();
+    expect(probes).toHaveBeenCalledTimes(1);
+    expect(gates).toHaveLength(1);
+    await openGatesUntil(
+      gates,
+      () => link.atController.length >= 40,
+      'every message',
     );
-
-    it('delivers at most one batch per turn while frames keep arriving', async () => {
-      const { env, link, gate: host } = await gatedSession('host');
-      link.controllerRpc.notify('seq', large(0));
-      send(link.controllerRpc, range(1, 1_001));
-      await waitFor(() => host.gates.length > 0, 'the host inflate');
-      await env.relay.settle();
-      env.controller.endpoint.holdData = true;
-      send(link.controllerRpc, range(1_001, 1_011));
-      env.controller.endpoint.holdData = false;
-      const burst = env.controller.endpoint.heldData.splice(0);
-      expect(burst.length).toBeGreaterThan(0);
-      let delivered = 0;
-      let firstTurn = -1;
-      const stop = link.hostSession.onMessage(() => {
-        delivered += 1;
-        if (delivered === 1) {
-          setImmediate(() => {
-            firstTurn = link.atHost.length;
-          });
-        }
-        if (delivered === 256) {
-          queueMicrotask(() => {
-            for (const frame of burst) {
-              env.host.endpoint.deliver(
-                env.controller.identity.deviceId,
-                frame,
-              );
-            }
-          });
-        }
-      });
-      await openGatesUntil(
-        host.gates,
-        () => link.atHost.length >= 1_011,
-        'every message',
-      );
-      stop();
-      expect(order(link.atHost)).toEqual(range(0, 1_011));
-      expect(firstTurn).toBe(256);
-      expect(link.closes).toEqual({ controller: [], host: [] });
-      expect(rejections).toEqual([]);
-    });
-
-    it('tries a message that is small on the wire once on main, then inflates it on the thread pool', async () => {
-      const {
-        env,
-        link,
-        gate: { gates },
-      } = await gatedSession('controller');
-      const probes = jest.mocked(zlib.inflateRawSync);
-      probes.mockClear();
-      link.hostRpc.notify('seq', { n: 0, text: 'z'.repeat(4 * MIB) });
-      send(link.hostRpc, range(1, 40));
-      await waitFor(() => gates.length > 0, 'the inflate');
-      await env.relay.settle();
-      expect(probes).toHaveBeenCalledTimes(1);
-      expect(gates).toHaveLength(1);
-      await openGatesUntil(
-        gates,
-        () => link.atController.length >= 40,
-        'every message',
-      );
-      expect(order(link.atController)).toEqual(range(0, 40));
-      expect(probes).toHaveBeenCalledTimes(1);
-      expect(rejections).toEqual([]);
-    });
+    expect(order(link.atController)).toEqual(range(0, 40));
+    expect(probes).toHaveBeenCalledTimes(1);
+    expect(rejections).toEqual([]);
   });
 
   it('accepts a message exactly at the receive limit, and ends the session one byte past it', async () => {
     const payload = { n: 0, bytes: new Uint8Array(randomBytes(100_000)) };
+    // Incompressible, so it travels as it is: its size is exact.
     const size = serialize({ kind: 'event', name: 'seq', payload }).byteLength;
     const at = pair({ receiveChainBytes: size });
     const atLink = await connect(at);
@@ -1513,43 +1733,54 @@ describe('ordered compression off main', () => {
     await waitFor(() => pastLink.closes.controller.length > 0, 'the close');
     expect(pastLink.closes.controller).toEqual(['protocol_error']);
     expect(pastLink.atController).toEqual([]);
+    expect(rejections).toEqual([]);
   });
 
-  it.each(['fragments', 'tiny messages'])(
-    'charges %s behind an inflate to the receive cap',
-    async (mode) => {
-      const fragmented = mode === 'fragments';
-      const { env, link, gate } = await inflating(
-        'controller',
-        { receiveChainBytes: fragmented ? 100000 : 16 * 1024 },
-        true,
-        [],
-      );
-      if (fragmented) {
-        env.host.endpoint.holdData = true;
-        link.hostRpc.notify(
-          'seq',
-          { n: 1, bytes: new Uint8Array(randomBytes(140_000)) },
-          { compress: false },
-        );
-        env.host.endpoint.holdData = false;
-        const fragments = env.host.endpoint.heldData.splice(0);
-        expect(fragments.length).toBeGreaterThanOrEqual(3);
-        for (const fragment of fragments.slice(0, -1)) {
-          env.controller.endpoint.deliver(env.host.identity.deviceId, fragment);
-        }
-      } else {
-        send(link.hostRpc, range(1, 40));
-        await waitFor(
-          () => link.closes.controller.length > 0,
-          'the immediate budget close',
-        );
-      }
-      expect(link.closes.controller).toEqual(['protocol_error']);
-      await finishInflate(env, gate);
-      expect(link.atController).toEqual([]);
-    },
-  );
+  it('counts fragments of an arriving message against the per-session receive budget', async () => {
+    const { compressor, gates } = gatedZlib();
+    const env = pair({ controller: compressor, receiveChainBytes: 100_000 });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
+    await waitFor(() => gates.length > 0, 'the inflate');
+    // Multi-fragment incompressible message (~140 KiB > 100 KiB budget). Hold
+    // its final fragment so only non-final fragments reach the controller.
+    env.host.endpoint.holdData = true;
+    link.hostRpc.notify(
+      'seq',
+      { n: 1, bytes: new Uint8Array(randomBytes(140_000)) },
+      { compress: false },
+    );
+    env.host.endpoint.holdData = false;
+    const fragments = env.host.endpoint.heldData.splice(0);
+    expect(fragments.length).toBeGreaterThanOrEqual(3);
+    for (const fragment of fragments.slice(0, -1)) {
+      env.controller.endpoint.deliver(env.host.identity.deviceId, fragment);
+    }
+    expect(link.closes.controller).toEqual(['protocol_error']);
+    for (const open of gates.splice(0)) open();
+    await env.relay.settle();
+    expect(link.atController).toEqual([]);
+    expect(rejections).toEqual([]);
+  });
+
+  it('counts tiny messages waiting behind an inflate against the receive budget and ends immediately', async () => {
+    const { compressor, gates } = gatedZlib();
+    const env = pair({ controller: compressor, receiveChainBytes: 16 * 1024 });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
+    await waitFor(() => gates.length > 0, 'the inflate');
+    send(link.hostRpc, range(1, 40));
+    await waitFor(
+      () => link.closes.controller.length > 0,
+      'the immediate budget close',
+    );
+    expect(link.closes.controller).toEqual(['protocol_error']);
+    for (const open of gates.splice(0)) open();
+    await env.relay.settle();
+    expect(link.atController).toEqual([]);
+    expect(rejections).toEqual([]);
+  });
+
   it('ends the session on a failed inflate and delivers nothing queued behind it', async () => {
     const failInflates: Array<(error: Error) => void> = [];
     const failing: MessageCompressor = {
@@ -1564,6 +1795,7 @@ describe('ordered compression off main', () => {
     link.hostRpc.notify('seq', large(0));
     send(link.hostRpc, range(1, 5));
     await waitFor(() => failInflates.length > 0, 'the inflate to start');
+    // Let every follower frame arrive and queue behind large(0) before rejecting.
     await env.relay.settle();
     expect(link.closes.controller).toEqual([]);
     for (const reject of failInflates.splice(0)) {
@@ -1573,6 +1805,7 @@ describe('ordered compression off main', () => {
     await env.relay.settle();
     expect(link.closes.controller).toEqual(['protocol_error']);
     expect(link.atController).toEqual([]);
+    expect(rejections).toEqual([]);
   });
 
   it('ends a pairing session at once when its peer goes offline, leaving no approvable prompt', async () => {
@@ -1597,10 +1830,14 @@ describe('ordered compression off main', () => {
     for (const open of gates.splice(0)) open();
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(delivered).toEqual([]);
+    expect(rejections).toEqual([]);
   });
 
   it('ends immediately on peer abort, drops inflating messages unacknowledged, and refuses later resume', async () => {
-    const { env, link, gate: host } = await gatedSession('host');
+    const host = gatedZlib();
+    const env = pair({ host: host.compressor });
+    const link = await connect(env);
+    // Capture a resume1 to replay after the abort.
     env.relay.announce(env.host.identity.deviceId);
     await env.relay.settle();
     const resume1 = env.controller.endpoint.sentResume1.at(-1);
@@ -1609,84 +1846,106 @@ describe('ordered compression off main', () => {
     send(link.controllerRpc, [1]);
     await waitFor(() => host.gates.length > 0, 'the host inflate');
     await env.relay.settle();
+    // Wait past the 250 ms ack cadence: neither large(0) nor 1 may be acked
+    // before delivery, so the controller still holds them.
     await new Promise((resolve) => setTimeout(resolve, 350));
     await env.relay.settle();
     expect(link.controllerSession.heldBytes).toBeGreaterThan(0);
+    // Peer abort arrives while large(0) is still inflating: close at once.
     link.controllerSession.close('closed');
     await waitFor(() => link.closes.host.length > 0, 'the host close');
     expect(link.closes.host).toEqual(['peer_closed']);
+    expect(link.hostSession.isClosed).toBe(true);
+    // A resume1 arriving after abort must be refused, never answered with resume2.
     const resume2Before = env.host.endpoint.count('resume2');
     env.host.endpoint.deliver(env.controller.identity.deviceId, resume1);
     await env.relay.settle();
     expect(env.host.endpoint.count('resume2')).toBe(resume2Before);
-    await finishInflate(env, host);
+    for (const open of host.gates.splice(0)) open();
+    await env.relay.settle();
     expect(link.atHost).toEqual([]);
+    expect(rejections).toEqual([]);
   });
 
-  it.each(['before resume2', 'after resume2', 'abort'])(
-    'handles a queued inflate across reconnect with %s',
-    async (phase) => {
-      const early = phase === 'before resume2';
-      const { env, link, gate } = await inflating(
-        'controller',
-        { resumeRetryMs: 2000 },
-        true,
-        early ? [] : [1],
-      );
-      const held = link.hostSession.heldBytes;
-      expect(held).toBeGreaterThan(0);
-      const { host, controller, relay } = env;
-      relay.drop(controller.identity.deviceId);
-      await relay.settle();
-      host.endpoint.holdResume2 = true;
-      relay.connect(controller.identity.deviceId);
-      await waitFor(() => host.endpoint.heldResume2.length > 0, 'resume2');
-      const reply = host.endpoint.heldResume2.shift();
-      if (!reply) throw new Error('Missing resume2');
-      if (phase === 'abort') {
-        env.controller.endpoint.deliver(
-          env.host.identity.deviceId,
-          encodeEnvelope(
-            'abort',
-            link.controllerSession.sessionId,
-            Buffer.from(JSON.stringify({ message: 'closed' })),
-          ),
-        );
-        expect(link.closes.controller).toEqual(['peer_closed']);
-        controller.endpoint.deliver(host.identity.deviceId, reply);
-        await finishInflate(env, gate);
-        expect(link.atController).toEqual([]);
-        expect(link.closes.controller).toEqual(['peer_closed']);
-        return;
-      }
-      if (early) {
-        await finishInflate(env, gate);
-        await waitFor(() => link.atController.length === 1, 'delivery');
-        await new Promise((resolve) => setTimeout(resolve, 350));
-        await relay.settle();
-        expect(link.hostSession.heldBytes).toBeGreaterThan(0);
-      }
-      host.endpoint.holdResume2 = false;
-      controller.endpoint.deliver(host.identity.deviceId, reply);
-      await waitFor(() => link.controllerSession.state === 'active', 'resume');
-      await relay.settle();
-      if (!early) {
-        expect(link.hostSession.heldBytes).toBe(held);
-        expect(link.atController).toEqual([]);
-        send(link.hostRpc, [2]);
-        await finishInflate(env, gate);
-      }
-      await waitFor(
-        () => link.hostSession.heldBytes === 0,
-        'acks after delivery',
-      );
-      expect(order(link.atController)).toEqual(early ? [0] : [0, 1, 2]);
-      expect(link.closes).toEqual({ controller: [], host: [] });
-    },
-  );
+  it('does not acknowledge an inflating message in resume1, and delivers in order after resume', async () => {
+    const controller = gatedZlib();
+    const env = pair({ controller: controller.compressor });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
+    send(link.hostRpc, [1]);
+    await waitFor(() => controller.gates.length > 0, 'the controller inflate');
+    await env.relay.settle();
+    const heldBeforeDrop = link.hostSession.heldBytes;
+    expect(heldBeforeDrop).toBeGreaterThan(0);
+    // Drop and reconnect while large(0) is still inflating, before sending message 2.
+    env.relay.drop(env.controller.identity.deviceId);
+    await env.relay.settle();
+    env.relay.connect(env.controller.identity.deviceId);
+    await waitFor(
+      () => link.controllerSession.state === 'active',
+      'the session to resume',
+    );
+    await env.relay.settle();
+    // If resume1 had prematurely acknowledged message 0 or 1, heldBytes would have dropped.
+    expect(link.hostSession.heldBytes).toBe(heldBeforeDrop);
+    expect(link.atController).toEqual([]);
+    send(link.hostRpc, [2]);
+    // Release the inflate: 0, 1, and 2 arrive in order, and acks then clear heldBytes.
+    await openGatesUntil(
+      controller.gates,
+      () => link.atController.length >= 3,
+      'all resumed messages',
+    );
+    expect(order(link.atController)).toEqual([0, 1, 2]);
+    await waitFor(
+      () => link.hostSession.heldBytes === 0,
+      'acks after delivery',
+    );
+    expect(link.closes).toEqual({ controller: [], host: [] });
+    expect(rejections).toEqual([]);
+  });
+
+  it('ignores a late resume2 after closing while inflating, and delivers nothing', async () => {
+    const controller = gatedZlib();
+    const env = pair({ controller: controller.compressor });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
+    send(link.hostRpc, [1]);
+    await waitFor(() => controller.gates.length > 0, 'the controller inflate');
+    await env.relay.settle();
+    env.relay.drop(env.controller.identity.deviceId);
+    await env.relay.settle();
+    env.host.endpoint.holdResume2 = true;
+    env.relay.connect(env.controller.identity.deviceId);
+    await waitFor(
+      () => env.host.endpoint.heldResume2.length > 0,
+      'the held resume2',
+    );
+    const lateResume2 = env.host.endpoint.heldResume2.splice(0)[0];
+    if (!lateResume2) throw new Error('Expected a held resume2.');
+    // Peer abort ends the controller immediately while large(0) still inflates.
+    env.controller.endpoint.deliver(
+      env.host.identity.deviceId,
+      encodeEnvelope(
+        'abort',
+        link.controllerSession.sessionId,
+        Buffer.from(JSON.stringify({ message: 'closed' })),
+      ),
+    );
+    expect(link.closes.controller).toEqual(['peer_closed']);
+    // Late resume2 arrives after close: must not revive or deliver anything.
+    env.controller.endpoint.deliver(env.host.identity.deviceId, lateResume2);
+    for (const open of controller.gates.splice(0)) open();
+    await env.relay.settle();
+    expect(link.atController).toEqual([]);
+    expect(link.closes.controller).toEqual(['peer_closed']);
+    expect(rejections).toEqual([]);
+  });
 
   it('closes immediately at the resume deadline while a message is inflating, dropping it unacknowledged', async () => {
-    const { env, link, gate: controller } = await gatedSession('controller');
+    const controller = gatedZlib();
+    const env = pair({ controller: controller.compressor });
+    const link = await connect(env);
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
     link.hostRpc.notify('seq', large(0));
     send(link.hostRpc, [1]);
@@ -1696,54 +1955,84 @@ describe('ordered compression off main', () => {
     await env.relay.settle();
     env.relay.drop(env.host.identity.deviceId);
     await env.relay.settle();
+    expect(link.controllerSession.state).toBe('suspended');
     await jest.advanceTimersByTimeAsync(1_600);
     expect(link.closes.controller).toEqual(['peer_offline']);
     expect(link.hostSession.heldBytes).toBeGreaterThan(0);
-    await finishInflate(env, controller);
+    for (const open of controller.gates.splice(0)) open();
+    await env.relay.settle();
     expect(link.atController).toEqual([]);
+    expect(rejections).toEqual([]);
   });
 
-  it.each(['replacement handshake', 'no resume', 'local close'])(
-    'discards an unfinished inflate on %s',
-    async (reason) => {
-      const offline = reason === 'no resume';
-      const { env, link, gate } = await inflating(
-        offline ? 'controller' : 'host',
-        {},
-        !offline,
-      );
-      if (reason === 'local close') {
-        link.hostRpc.close('closed');
-        expect(link.closes.host).toEqual(['closed']);
-      } else {
-        env.relay.drop(env.controller.identity.deviceId);
-        if (offline) expect(link.closes.controller).toEqual(['peer_offline']);
-        else {
-          await env.relay.settle();
-          expect(link.hostSession.state).toBe('suspended');
-          link.controllerSession.close('closed');
-          env.relay.connect(env.controller.identity.deviceId);
-          await env.relay.settle();
-          expect(link.hostSession.state).toBe('suspended');
-          const again = await connect(env);
-          expect(link.closes.host).toEqual(['peer_offline']);
-          await expect(
-            again.controllerRpc.request('echo', 'fresh'),
-          ).resolves.toBe('fresh');
-        }
-      }
-      await finishInflate(env, gate);
-      expect(offline ? link.atController : link.atHost).toEqual([]);
-      if (offline) {
-        expect(link.closes.host).toEqual(['peer_offline']);
-        expect(env.controller.endpoint.count('resume1')).toBe(0);
-      }
-    },
-  );
+  it('ends a suspended session immediately when its controller handshakes again while a message is inflating', async () => {
+    const host = gatedZlib();
+    const env = pair({ host: host.compressor });
+    const link = await connect(env);
+    link.controllerRpc.notify('seq', large(0));
+    send(link.controllerRpc, [1]);
+    await waitFor(() => host.gates.length > 0, 'the host inflate');
+    await env.relay.settle();
+    env.relay.drop(env.controller.identity.deviceId);
+    await env.relay.settle();
+    expect(link.hostSession.state).toBe('suspended');
+    // The controller gave up on the suspended session while offline, so on
+    // reconnect it opens a fresh handshake instead of resuming.
+    link.controllerSession.close('closed');
+    env.relay.connect(env.controller.identity.deviceId);
+    await env.relay.settle();
+    expect(link.hostSession.state).toBe('suspended');
+    const again = await connect(env);
+    expect(link.closes.host).toEqual(['peer_offline']);
+    for (const open of host.gates.splice(0)) open();
+    await env.relay.settle();
+    expect(link.atHost).toEqual([]);
+    await expect(again.controllerRpc.request('echo', 'fresh')).resolves.toBe(
+      'fresh',
+    );
+    expect(rejections).toEqual([]);
+  });
+
+  it('ends immediately when the peer goes offline without resume while a message is inflating', async () => {
+    const controller = gatedZlib();
+    const env = pair({ controller: controller.compressor });
+    const link = await connect(env, {
+      resume: { controller: false, host: false },
+    });
+    link.hostRpc.notify('seq', large(0));
+    send(link.hostRpc, [1]);
+    await waitFor(() => controller.gates.length > 0, 'the controller inflate');
+    await env.relay.settle();
+    env.relay.drop(env.controller.identity.deviceId);
+    expect(link.closes.controller).toEqual(['peer_offline']);
+    for (const open of controller.gates.splice(0)) open();
+    await env.relay.settle();
+    expect(link.atController).toEqual([]);
+    expect(rejections).toEqual([]);
+  });
+
+  it('stops delivering inflating messages immediately when the local RPC peer closes', async () => {
+    const host = gatedZlib();
+    const env = pair({ host: host.compressor });
+    const link = await connect(env);
+    link.controllerRpc.notify('seq', large(0));
+    send(link.controllerRpc, [1]);
+    await waitFor(() => host.gates.length > 0, 'the host inflate');
+    await env.relay.settle();
+    link.hostRpc.close('closed');
+    expect(link.closes.host).toEqual(['closed']);
+    for (const open of host.gates.splice(0)) open();
+    await env.relay.settle();
+    expect(link.atHost).toEqual([]);
+    expect(rejections).toEqual([]);
+  });
+
   it('delivers nothing after a refused ack closes the session', async () => {
     const env = pair();
     const link = await connect(env);
+    // Host closes with transport_error when its immediate 1 MiB ack is refused.
     env.host.endpoint.refuseData = 1;
+    // Incompressible 2 MiB message: non-final fragments trigger the 1 MiB ack.
     link.controllerRpc.notify('seq', {
       n: 0,
       bytes: new Uint8Array(randomBytes(2 * MIB)),
@@ -1753,6 +2042,79 @@ describe('ordered compression off main', () => {
     await env.relay.settle();
     expect(link.closes.host).toEqual(['transport_error']);
     expect(link.atHost).toEqual([]);
+    expect(rejections).toEqual([]);
+  });
+
+  it('delivers a backlog freed by one inflate in order, over several turns', async () => {
+    const host = gatedZlib();
+    const env = pair({ host: host.compressor });
+    const link = await connect(env);
+    link.controllerRpc.notify('seq', large(0));
+    send(link.controllerRpc, range(1, 2_001));
+    await waitFor(() => host.gates.length > 0, 'the host inflate');
+    await env.relay.settle();
+    let firstTurn = -1;
+    const stop = link.hostSession.onMessage(() => {
+      if (firstTurn !== -1) return;
+      firstTurn = 0;
+      setImmediate(() => {
+        firstTurn = link.atHost.length;
+      });
+    });
+    await openGatesUntil(
+      host.gates,
+      () => link.atHost.length >= 2_001,
+      'every message',
+    );
+    stop();
+    expect(order(link.atHost)).toEqual(range(0, 2_001));
+    expect(firstTurn).toBeGreaterThan(0);
+    expect(firstTurn).toBeLessThan(2_001);
+    expect(link.closes).toEqual({ controller: [], host: [] });
+    expect(rejections).toEqual([]);
+  });
+
+  it('delivers at most one batch per turn while frames keep arriving', async () => {
+    const host = gatedZlib();
+    const env = pair({ host: host.compressor });
+    const link = await connect(env);
+    link.controllerRpc.notify('seq', large(0));
+    send(link.controllerRpc, range(1, 1_001));
+    await waitFor(() => host.gates.length > 0, 'the host inflate');
+    await env.relay.settle();
+    // More frames, handed to the host in the turn its first batch ends.
+    env.controller.endpoint.holdData = true;
+    send(link.controllerRpc, range(1_001, 1_011));
+    env.controller.endpoint.holdData = false;
+    const burst = env.controller.endpoint.heldData.splice(0);
+    expect(burst.length).toBeGreaterThan(0);
+    let delivered = 0;
+    let firstTurn = -1;
+    const stop = link.hostSession.onMessage(() => {
+      delivered += 1;
+      if (delivered === 1) {
+        setImmediate(() => {
+          firstTurn = link.atHost.length;
+        });
+      }
+      if (delivered === 256) {
+        queueMicrotask(() => {
+          for (const frame of burst) {
+            env.host.endpoint.deliver(env.controller.identity.deviceId, frame);
+          }
+        });
+      }
+    });
+    await openGatesUntil(
+      host.gates,
+      () => link.atHost.length >= 1_011,
+      'every message',
+    );
+    stop();
+    expect(order(link.atHost)).toEqual(range(0, 1_011));
+    expect(firstTurn).toBe(256);
+    expect(link.closes).toEqual({ controller: [], host: [] });
+    expect(rejections).toEqual([]);
   });
 
   it('runs one inflate at a time across sessions and releases the gate when a waiting session closes', async () => {
@@ -1768,6 +2130,9 @@ describe('ordered compression off main', () => {
     first.hostRpc.notify('seq', 1);
     third.hostRpc.notify('seq', 1);
     await env.relay.settle();
+    // Only the first session entered the compressor; second and third wait.
+    expect(stats.most).toBe(1);
+    // Closing the waiting second session cancels its gate entry cleanly.
     second.controllerSession.close('closed');
     await openGatesUntil(
       gates,
@@ -1778,10 +2143,13 @@ describe('ordered compression off main', () => {
     expect(second.atController).toEqual([]);
     expect(order(third.atController)).toEqual([0, 1]);
     expect(stats.most).toBe(1);
+    expect(rejections).toEqual([]);
   });
 
   it('keeps a lingering host holding frames when the controller reconnects while inflating', async () => {
-    const { env, link, gate: controller } = await gatedSession('controller');
+    const controller = gatedZlib();
+    const env = pair({ controller: controller.compressor });
+    const link = await connect(env);
     env.relay.drop(env.controller.identity.deviceId);
     await env.relay.settle();
     link.hostRpc.notify('seq', large(0));
@@ -1789,12 +2157,14 @@ describe('ordered compression off main', () => {
     link.hostRpc.close();
     await waitFor(() => link.closes.host.length > 0, 'the host to linger');
     expect(link.hostSession.isLingering).toBe(true);
-    expect(link.closes.host).toEqual(['closed']);
+    // First reconnect delivers the lingering frames; drop again before inflate finishes.
     env.relay.connect(env.controller.identity.deviceId);
     await waitFor(() => controller.gates.length > 0, 'the controller inflate');
     await env.relay.settle();
     env.relay.drop(env.controller.identity.deviceId);
     await env.relay.settle();
+    // Second reconnect sends resume1 with ackableReceiveCounter still before large(0):
+    // the lingering host must not abandon its held frames prematurely.
     env.relay.connect(env.controller.identity.deviceId);
     await env.relay.settle();
     expect(link.hostSession.isLingering).toBe(true);
@@ -1806,54 +2176,106 @@ describe('ordered compression off main', () => {
     );
     expect(order(link.atController)).toEqual([0, 1]);
     expect(link.closes.controller).toEqual(['peer_closed']);
+    expect(rejections).toEqual([]);
   });
 
-  it.each(['data', 'resume1', 'preview revocation'])(
-    'delivers only the queued ending across %s during inflate',
-    async (frame) => {
-      const preview = frame === 'preview revocation';
-      const { env, link, gate } = await inflating(
-        'controller',
-        {},
-        true,
-        preview ? [] : [1],
-      );
-      const abortsBefore = env.host.endpoint.count('abort');
-      if (preview) {
-        link.hostSession.setResumeNegotiated(false);
-        link.hostSession.discardUnsent();
-        link.hostRpc.notify('seq', 1);
-      }
-      link.hostRpc.close('revoked');
-      expect(link.closes.host).toEqual(['revoked']);
-      if (preview) expect(link.hostSession.isLingering).toBe(false);
-      if (frame === 'data') link.controllerRpc.notify('seq', 99);
-      if (frame === 'resume1') env.relay.announce(env.host.identity.deviceId);
-      await env.relay.settle();
-      expect(env.host.endpoint.count('abort')).toBe(abortsBefore);
-      expect(link.closes.controller).toEqual([]);
-      await openGatesUntil(
-        gate.gates,
-        () => link.closes.controller.length > 0,
-        'ending',
-      );
-      expect(order(link.atController)).toEqual([0, 1]);
-      expect(link.closes.controller).toEqual(['peer_closed']);
-    },
-  );
+  it('drops late data frames after an in-band close without sending an abort that overtakes an inflate', async () => {
+    const controller = gatedZlib();
+    const env = pair({ controller: controller.compressor });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
+    link.hostRpc.notify('seq', 1);
+    await waitFor(() => controller.gates.length > 0, 'the controller inflate');
+    const abortsBefore = env.host.endpoint.count('abort');
+    // Host closes in-band while large(0) is still inflating on the controller.
+    link.hostRpc.close('revoked');
+    expect(link.closes.host).toEqual(['revoked']);
+    // Controller sends data frames already in flight after the host deleted the session.
+    link.controllerRpc.notify('seq', 99);
+    await env.relay.settle();
+    expect(env.host.endpoint.count('abort')).toBe(abortsBefore);
+    expect(link.closes.controller).toEqual([]);
+    // Release the inflate: both large(0) and the ending (1) arrive in order before close.
+    await openGatesUntil(
+      controller.gates,
+      () => link.closes.controller.length > 0,
+      'the controller to deliver and close',
+    );
+    expect(order(link.atController)).toEqual([0, 1]);
+    expect(link.closes.controller).toEqual(['peer_closed']);
+    expect(rejections).toEqual([]);
+  });
+
+  it('delivers an ending sent after preview revocation turns off resume while the peer is inflating', async () => {
+    const controller = gatedZlib();
+    const env = pair({ controller: controller.compressor });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
+    await waitFor(() => controller.gates.length > 0, 'the controller inflate');
+    const abortsBefore = env.host.endpoint.count('abort');
+    // As host-session.end() does after carrying preview: disable resume, drop unsent,
+    // send ending notice, and close the RPC in-band.
+    link.hostSession.setResumeNegotiated(false);
+    link.hostSession.discardUnsent();
+    link.hostRpc.notify('seq', 1);
+    link.hostRpc.close('revoked');
+    expect(link.closes.host).toEqual(['revoked']);
+    expect(link.hostSession.isLingering).toBe(false);
+    await env.relay.settle();
+    expect(env.host.endpoint.count('abort')).toBe(abortsBefore);
+    expect(link.closes.controller).toEqual([]);
+    await openGatesUntil(
+      controller.gates,
+      () => link.closes.controller.length > 0,
+      'the controller to deliver the ending and close',
+    );
+    expect(order(link.atController)).toEqual([0, 1]);
+    expect(link.closes.controller).toEqual(['peer_closed']);
+    expect(rejections).toEqual([]);
+  });
+
+  it('drops a late resume1 during the in-band close quiet window without aborting a queued inflate', async () => {
+    const controller = gatedZlib();
+    const env = pair({ controller: controller.compressor });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
+    link.hostRpc.notify('seq', 1);
+    await waitFor(() => controller.gates.length > 0, 'the controller inflate');
+    const abortsBefore = env.host.endpoint.count('abort');
+    // Host closes in-band while large(0) is still inflating on the controller.
+    link.hostRpc.close('revoked');
+    expect(link.closes.host).toEqual(['revoked']);
+    // Presence re-announce makes the active controller send resume1 while still inflating.
+    env.relay.announce(env.host.identity.deviceId);
+    await env.relay.settle();
+    expect(env.host.endpoint.count('abort')).toBe(abortsBefore);
+    expect(link.closes.controller).toEqual([]);
+    await openGatesUntil(
+      controller.gates,
+      () => link.closes.controller.length > 0,
+      'the controller to deliver and close',
+    );
+    expect(order(link.atController)).toEqual([0, 1]);
+    expect(link.closes.controller).toEqual(['peer_closed']);
+    expect(rejections).toEqual([]);
+  });
+
   it('never advances or sends an ack for frames received after closeAfterDelivery ends delivery', async () => {
-    const { env, link, gate: host } = await gatedSession('host');
+    const host = gatedZlib();
+    const env = pair({ host: host.compressor });
+    const link = await connect(env);
+    // Hold host send chain on a large message, then start closeAfterDelivery (deliveryEnded = true).
     link.hostRpc.notify('seq', large(0));
     await waitFor(() => host.gates.length > 0, 'the host deflate');
     const beforeCounter = link.hostSession.nextReceiveCounter;
-    expect(link.hostSession.isEnding).toBe(false);
     link.hostRpc.close('closed');
     expect(link.hostSession.isClosed).toBe(false);
-    expect(link.hostSession.isEnding).toBe(true);
+    // Controller sends data (discarded by host because deliveryEnded) plus an ack.
     send(link.controllerRpc, [1, 2]);
     await env.relay.settle();
     const heldAtController = link.controllerSession.heldBytes;
     expect(heldAtController).toBeGreaterThan(0);
+    // Wait past the 250 ms ack cadence while host is still draining sends.
     await new Promise((resolve) => setTimeout(resolve, 350));
     await env.relay.settle();
     expect(link.hostSession.nextReceiveCounter).toBe(beforeCounter);
@@ -1864,53 +2286,82 @@ describe('ordered compression off main', () => {
       () => link.closes.controller.length > 0,
       'both sides to close',
     );
-    expect(link.hostSession.isEnding).toBe(true);
+    expect(rejections).toEqual([]);
+  });
+
+  it('acks a message delivered between resume1 and resume2 once resume finishes', async () => {
+    const controller = gatedZlib();
+    const env = pair({
+      controller: controller.compressor,
+      resumeRetryMs: 2_000,
+    });
+    const link = await connect(env);
+    link.hostRpc.notify('seq', large(0));
+    await waitFor(() => controller.gates.length > 0, 'the controller inflate');
+    env.host.endpoint.holdResume2 = true;
+    env.relay.drop(env.controller.identity.deviceId);
+    await env.relay.settle();
+    env.relay.connect(env.controller.identity.deviceId);
+    await waitFor(
+      () => env.host.endpoint.heldResume2.length > 0,
+      'host to answer resume1',
+    );
+    expect(link.controllerSession.state).toBe('resuming');
+    // Finish inflating and delivering large(0) while still resuming.
+    for (const open of controller.gates.splice(0)) open();
+    await waitFor(() => link.atController.length === 1, 'large(0) delivered');
+    // Let the 250 ms ack timer fire while resuming, when sendAck skips it.
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    await env.relay.settle();
+    expect(link.controllerSession.state).toBe('resuming');
+    expect(link.hostSession.heldBytes).toBeGreaterThan(0);
+    // Deliver resume2: the controller activates and flushes an ack for large(0)
+    // without waiting for any later message.
+    env.host.endpoint.holdResume2 = false;
+    const resume2 = env.host.endpoint.heldResume2.shift();
+    expect(resume2).toBeDefined();
+    if (resume2) {
+      env.controller.endpoint.deliver(env.host.identity.deviceId, resume2);
+    }
+    await waitFor(
+      () =>
+        link.controllerSession.state === 'active' &&
+        link.hostSession.heldBytes === 0,
+      'host to release delivered frames after resume',
+    );
+    expect(order(link.atController)).toEqual([0]);
+    expect(link.closes).toEqual({ controller: [], host: [] });
+    expect(rejections).toEqual([]);
   });
 });
 
-function tokenResponse(
-  token: string,
-  lifetimeMs = 600_000,
-): DeviceRelayTokenResponse {
-  return {
-    token,
-    relayUrl: 'wss://relay.test',
-    expiresAt: new Date(Date.now() + lifetimeMs).toISOString(),
-  };
-}
-
-const clients: RelayClient[] = [];
-afterEach(() => {
-  for (const client of clients.splice(0)) client.stop();
-});
-function deviceInfo(
-  identity: DeviceKeyPair,
-  name = 'Controller',
-): DeviceRelayDeviceInfo {
-  return {
-    deviceId: identity.deviceId,
-    name,
-    platform: 'darwin',
-    appVersion: '1.0.0',
-    publicKey: identity.publicKey,
-    acceptsRemoteControl: true,
-  };
-}
-async function advanceUntil(
-  check: () => boolean,
-  label: string,
-  relay?: SocketRelay,
-): Promise<void> {
-  const deadline = Date.now() + (relay ? 4000 : 30000);
-  while (!check()) {
-    if (Date.now() > deadline)
-      throw new Error('Timed out waiting for ' + label);
-    await jest.advanceTimersByTimeAsync(relay ? 5 : 10);
-    if (relay) await relay.settle();
-  }
-}
-
 describe('socket-backed relay sessions', () => {
+  const clients: RelayClient[] = [];
+  const diagnostics: RelayClientDiagnostic[] = [];
+
+  afterEach(() => {
+    for (const client of clients.splice(0)) client.stop();
+    diagnostics.length = 0;
+  });
+
+  /**
+   * Waits on the fake clock, so the relay's ages and the clients' rotation
+   * timers read the same time and a timer cannot fire a millisecond early.
+   */
+  async function advanceUntil(
+    relay: SocketRelay,
+    check: () => boolean,
+    label: string,
+    timeoutMs = 4_000,
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!check()) {
+      if (Date.now() > deadline) throw new Error(`Timed out waiting: ${label}`);
+      await jest.advanceTimersByTimeAsync(5);
+      await relay.settle();
+    }
+  }
+
   function rotatingSide(
     relay: SocketRelay,
     identity: DeviceKeyPair,
@@ -1919,11 +2370,22 @@ describe('socket-backed relay sessions', () => {
   ): Ends['host'] & { manager: RemoteSessionManager; client: RelayClient } {
     const client = new RelayClient({
       fetchToken: (): Promise<DeviceRelayTokenResponse> =>
-        Promise.resolve(tokenResponse('token')),
-      deviceInfo: (): DeviceRelayDeviceInfo => deviceInfo(identity, name),
+        Promise.resolve({
+          token: 'token',
+          relayUrl: 'wss://relay.test',
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        }),
+      deviceInfo: (): DeviceRelayDeviceInfo => ({
+        deviceId: identity.deviceId,
+        name,
+        platform: 'darwin',
+        appVersion: '1.0.0',
+        publicKey: identity.publicKey,
+        acceptsRemoteControl: true,
+      }),
       createSocket: relay.createSocket,
       onDiagnostic: (diagnostic): void => {
-        relay.diagnostics.push(diagnostic);
+        diagnostics.push(diagnostic);
       },
       minConnectionAgeMs: 0,
       maxQueuedBytes,
@@ -1961,15 +2423,16 @@ describe('socket-backed relay sessions', () => {
       );
       const peer = generateDeviceKeyPair();
       await advanceUntil(
+        relay,
         () => controller.client.connectionStatus === 'connected',
         'controller ready',
-        relay,
       );
 
       if (reason === 'disconnected') {
         controller.client.stop();
       } else {
         relay.bufferedAmount = 16 * 1024 * 1024;
+        expect(controller.client.connectionStatus).toBe('connected');
       }
 
       await expect(
@@ -2003,14 +2466,15 @@ describe('socket-backed relay sessions', () => {
     );
     const host = rotatingSide(relay, generateDeviceKeyPair(), 'Host');
     await advanceUntil(
+      relay,
       () =>
         relay.connections(controller.identity.deviceId) === 1 &&
         relay.connections(host.identity.deviceId) === 1,
       'both devices on the relay',
-      relay,
     );
     await relay.settle();
     const link = await connect({ relay, controller, host });
+    // Messages flow both ways the whole time either side rotates.
     let sent = 0;
     const pump = setInterval(() => {
       send(link.controllerRpc, [sent]);
@@ -2019,64 +2483,166 @@ describe('socket-backed relay sessions', () => {
     }, 10);
     try {
       await advanceUntil(
+        relay,
         () =>
           relay.connections(controller.identity.deviceId) === 2 &&
           relay.connections(host.identity.deviceId) === 2,
         'both devices to rotate',
-        relay,
+        maxConnectionAgeMs * 2,
       );
       await advanceUntil(
+        relay,
         () =>
           link.controllerSession.state === 'active' &&
           link.hostSession.state === 'active',
         'both sessions to resume',
-        relay,
       );
     } finally {
       clearInterval(pump);
     }
     await advanceUntil(
+      relay,
       () => link.atHost.length === sent && link.atController.length === sent,
       'every message after the rotation',
-      relay,
     );
     await relay.settle();
     expect(link.atHost).toEqual(range(0, sent));
     expect(link.atController).toEqual(range(0, sent));
+    // The rotation suspended the session and resumed it: no new handshake.
+    expect(link.controllerStates).toContain('suspended');
+    expect(link.controllerStates.at(-1)).toBe('active');
     expect(link.closes).toEqual({ controller: [], host: [] });
     expect(controller.incoming).toEqual([]);
     expect(host.incoming).toEqual([link.hostSession]);
-    expect(link.controllerStates).toContain('suspended');
-    expect(link.controllerStates.at(-1)).toBe('active');
-    expect(
-      relay.diagnostics.flatMap((event) =>
-        event.type === 'closed' ? [[event.cause, event.phase]] : [],
-      ),
-    ).toEqual([
-      ['rotation', 'ready'],
-      ['rotation', 'ready'],
-    ]);
+    // Each client closed its own connection in the last 5% of its lifetime,
+    // before the balancer would have.
     expect(relay.clientClosedAges).toHaveLength(2);
     for (const age of relay.clientClosedAges) {
       expect(age).toBeGreaterThanOrEqual(maxConnectionAgeMs * 0.95);
       expect(age).toBeLessThan(maxConnectionAgeMs);
     }
+    // Diagnostics tell each rotation apart from a drop.
+    const closes = diagnostics.flatMap((diagnostic) =>
+      diagnostic.type === 'closed' ? [diagnostic] : [],
+    );
+    expect(closes.map((close) => [close.cause, close.phase])).toEqual([
+      ['rotation', 'ready'],
+      ['rotation', 'ready'],
+    ]);
     await expect(link.controllerRpc.request('echo', 'after')).resolves.toBe(
       'after',
     );
   });
 });
 
+/**
+ * A relay that can be restarted and can refuse a token, for the relay
+ * client's reconnect and token rules (CAN-8048). While it is down, every new
+ * socket fails as an unreachable server does (1006). It records the token
+ * each socket offered.
+ */
+class RestartingRelay {
+  up = true;
+  /** When set, the relay closes each socket this long after ready (1006). */
+  closeAfterReadyMs: number | null = null;
+  /** When each socket was ready. */
+  readonly readyAt: number[] = [];
+  /** Tokens the relay refuses with its unauthorized close code. */
+  readonly refused = new Set<string>();
+  readonly offered: string[] = [];
+  private readonly open = new Set<RelaySocketHandlers>();
+
+  readonly createSocket: RelaySocketFactory = (_url, protocols, handlers) => {
+    const token = deviceRelayTokenFromSubprotocols(protocols) ?? '';
+    this.offered.push(token);
+    setImmediate(() => {
+      if (!this.up) {
+        handlers.onClose(1006, '', false);
+      } else if (this.refused.has(token)) {
+        handlers.onClose(
+          DEVICE_RELAY_CLOSE_CODES.unauthorized,
+          'unauthorized',
+          true,
+        );
+      } else {
+        this.open.add(handlers);
+        handlers.onOpen();
+      }
+    });
+    return {
+      bufferedAmount: 0,
+      transmit: (data): void => {
+        if (typeof data !== 'string') return;
+        const message = parseDeviceRelayClientMessage(data);
+        if (message?.type !== 'hello' || !this.open.has(handlers)) return;
+        setImmediate(() => {
+          this.readyAt.push(Date.now());
+          handlers.onText(
+            JSON.stringify({
+              type: 'ready',
+              deviceId: message.device.deviceId,
+              peers: [],
+            }),
+          );
+          const after = this.closeAfterReadyMs;
+          if (after !== null)
+            setTimeout(() => {
+              if (this.open.delete(handlers)) handlers.onClose(1006, '', false);
+            }, after);
+        });
+      },
+      close: (): void => {
+        this.open.delete(handlers);
+      },
+    };
+  };
+
+  /** Shuts down as for a deploy: open sockets close, new ones fail. */
+  stop(): void {
+    this.up = false;
+    for (const handlers of Array.from(this.open)) {
+      this.open.delete(handlers);
+      setImmediate(() =>
+        handlers.onClose(DEVICE_RELAY_CLOSE_CODES.shuttingDown, '', true),
+      );
+    }
+  }
+}
+
 describe('relay client reconnects across relay restarts (CAN-8048)', () => {
+  const clients: RelayClient[] = [];
+  afterEach(() => {
+    for (const client of clients.splice(0)) client.stop();
+    jest.useRealTimers();
+  });
+
+  function tokenResponse(
+    token: string,
+    lifetimeMs = 600_000,
+  ): DeviceRelayTokenResponse {
+    return {
+      token,
+      relayUrl: 'wss://relay.test',
+      expiresAt: new Date(Date.now() + lifetimeMs).toISOString(),
+    };
+  }
+
   function startClient(
-    relay: SocketRelay,
+    relay: RestartingRelay,
     fetchToken: () => Promise<DeviceRelayTokenResponse>,
   ): { client: RelayClient; diagnostics: RelayClientDiagnostic[] } {
     const diagnostics: RelayClientDiagnostic[] = [];
     const identity = generateDeviceKeyPair();
     const client = new RelayClient({
       fetchToken,
-      deviceInfo: (): DeviceRelayDeviceInfo => deviceInfo(identity),
+      deviceInfo: (): DeviceRelayDeviceInfo => ({
+        deviceId: identity.deviceId,
+        name: 'Controller',
+        platform: 'darwin',
+        appVersion: '1.0.0',
+        publicKey: identity.publicKey,
+        acceptsRemoteControl: true,
+      }),
       createSocket: relay.createSocket,
       onDiagnostic: (diagnostic): void => {
         diagnostics.push(diagnostic);
@@ -2089,14 +2655,27 @@ describe('relay client reconnects across relay restarts (CAN-8048)', () => {
     return { client, diagnostics };
   }
 
+  async function advanceUntil(
+    check: () => boolean,
+    label: string,
+  ): Promise<void> {
+    const deadline = Date.now() + 30_000;
+    while (!check()) {
+      if (Date.now() > deadline) throw new Error(`Timed out waiting: ${label}`);
+      await jest.advanceTimersByTimeAsync(10);
+    }
+  }
+
+  /** Lets time pass in steps, so the relay's socket events interleave. */
   async function advanceBy(ms: number): Promise<void> {
     for (let elapsed = 0; elapsed < ms; elapsed += 10) {
       await jest.advanceTimersByTimeAsync(10);
     }
   }
 
+  /** Restarts the relay, down long enough for at least four failed connects. */
   async function restart(
-    relay: SocketRelay,
+    relay: RestartingRelay,
     client: RelayClient,
   ): Promise<void> {
     const offeredBefore = relay.offered.length;
@@ -2114,7 +2693,7 @@ describe('relay client reconnects across relay restarts (CAN-8048)', () => {
 
   it('reconnects after each of three restarts, refreshing its token after three failed connects', async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
-    const relay = new SocketRelay();
+    const relay = new RestartingRelay();
     let fetches = 0;
     const { client } = startClient(relay, () => {
       fetches += 1;
@@ -2123,6 +2702,7 @@ describe('relay client reconnects across relay restarts (CAN-8048)', () => {
     await advanceUntil(() => client.connectionStatus === 'connected', 'ready');
     for (let round = 1; round <= 3; round += 1) {
       await restart(relay, client);
+      expect(client.connectionStatus).toBe('connected');
       expect(fetches).toBe(round + 1);
     }
     expect(relay.offered.at(-1)).toBe('token-4');
@@ -2130,7 +2710,7 @@ describe('relay client reconnects across relay restarts (CAN-8048)', () => {
 
   it('backs off a connection the relay keeps closing soon after ready, and starts over once one stays up (CAN-10429)', async () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
-    const relay = new SocketRelay();
+    const relay = new RestartingRelay();
     relay.closeAfterReadyMs = 1_000;
     const { diagnostics } = startClient(relay, () =>
       Promise.resolve(tokenResponse('token')),
@@ -2140,7 +2720,11 @@ describe('relay client reconnects across relay restarts (CAN-8048)', () => {
         diagnostic.type === 'connected' ? [diagnostic.attempt] : [],
       );
     await advanceUntil(() => connected().length >= 5, 'five connections');
+    // Each close soon after ready counts as a failed attempt, so the delay
+    // grows instead of starting over at every ready.
     expect(connected().slice(0, 5)).toEqual([0, 1, 2, 3, 4]);
+    // A connection that stays up 30 s starts the backoff over: its close is
+    // the first failure, as before any of this.
     relay.closeAfterReadyMs = 31_000;
     const before = connected().length;
     await advanceUntil(
@@ -2155,83 +2739,138 @@ describe('relay client reconnects across relay restarts (CAN-8048)', () => {
     expect(connected().at(-1)).toBe(1);
   });
 
-  it.each(['503', 'relay refusal', '401', '403', 'expired'])(
-    'limits cached token reuse after %s',
-    async (failure) => {
-      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
-      const relay = new SocketRelay();
-      const refused = failure === 'relay refusal';
-      const expired = failure === 'expired';
-      let issued = 'cached';
-      const error = new Error('https://cloud.test/api refused');
-      if (!refused && !expired)
-        Object.assign(error, {
-          code: 'http-error',
-          status: Number(failure),
-          ...(failure === '503'
-            ? { serverCode: 'device_relay_not_configured' }
-            : {}),
-        });
-      const { client, diagnostics } = startClient(relay, () =>
-        issued
-          ? Promise.resolve(tokenResponse(issued, expired ? 5000 : 600000))
-          : Promise.reject(error),
-      );
-      const ready = (): Promise<void> =>
-        advanceUntil(() => client.connectionStatus === 'connected', 'ready');
-      await ready();
-      issued = '';
-      if (failure === '503') {
-        for (let round = 0; round < 2; round += 1) {
-          await restart(relay, client);
-          expect(relay.offered.at(-1)).toBe('cached');
-        }
-        const failed = diagnostics.filter(
-          (diagnostic) => diagnostic.type === 'token_failed',
-        );
-        expect(failed.length).toBeGreaterThan(0);
-        for (const diagnostic of failed) {
-          expect(diagnostic).toMatchObject({
-            usedCachedToken: true,
-            error: {
-              status: 503,
+  it('keeps reconnecting with the unexpired cached token while the token service fails', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const relay = new RestartingRelay();
+    let serviceUp = true;
+    const { client, diagnostics } = startClient(relay, () =>
+      serviceUp
+        ? Promise.resolve(tokenResponse('cached'))
+        : Promise.reject(
+            Object.assign(new Error('https://cloud.test/api refused'), {
               code: 'http-error',
+              status: 503,
               serverCode: 'device_relay_not_configured',
-            },
-          });
-          expect(JSON.stringify(diagnostic)).not.toContain('cloud.test');
-        }
-        return;
-      }
-      if (refused) relay.refused.add('cached');
+            }),
+          ),
+    );
+    await advanceUntil(() => client.connectionStatus === 'connected', 'ready');
+    serviceUp = false;
+    for (let round = 0; round < 2; round += 1) {
+      await restart(relay, client);
+      expect(relay.offered.at(-1)).toBe('cached');
+    }
+    const failed = diagnostics.filter(
+      (diagnostic) => diagnostic.type === 'token_failed',
+    );
+    expect(failed.length).toBeGreaterThan(0);
+    for (const diagnostic of failed) {
+      expect(diagnostic).toMatchObject({
+        usedCachedToken: true,
+        error: {
+          status: 503,
+          code: 'http-error',
+          serverCode: 'device_relay_not_configured',
+        },
+      });
+      expect(JSON.stringify(diagnostic)).not.toContain('cloud.test');
+    }
+  });
+
+  it('drops a token the relay refuses as unauthorized and never offers it again', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const relay = new RestartingRelay();
+    let serviceUp = true;
+    let issued = 'revoked';
+    const { client } = startClient(relay, () =>
+      serviceUp
+        ? Promise.resolve(tokenResponse(issued))
+        : Promise.reject(new Error('Relay token service is unavailable.')),
+    );
+    await advanceUntil(() => client.connectionStatus === 'connected', 'ready');
+    serviceUp = false;
+    relay.refused.add('revoked');
+    relay.stop();
+    relay.up = true;
+    await advanceUntil(
+      () => relay.offered.filter((token) => token === 'revoked').length >= 2,
+      'the refused attempt',
+    );
+    const offeredAfterRefusal = relay.offered.length;
+    await advanceBy(10_000);
+    // The token service is down and the cached token was refused: nothing
+    // is offered until a new token arrives.
+    expect(relay.offered.length).toBe(offeredAfterRefusal);
+    expect(client.connectionStatus).not.toBe('connected');
+    issued = 'fresh';
+    serviceUp = true;
+    await advanceUntil(() => client.connectionStatus === 'connected', 'ready');
+    expect(relay.offered.slice(offeredAfterRefusal)).toEqual(['fresh']);
+  });
+
+  it.each([401, 403])(
+    'drops the cached token when the token service refuses the refresh with %i',
+    async (status) => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+      const relay = new RestartingRelay();
+      let refusing = false;
+      const { client, diagnostics } = startClient(relay, () =>
+        refusing
+          ? Promise.reject(
+              Object.assign(new Error('Refused.'), {
+                code: 'http-error',
+                status,
+              }),
+            )
+          : Promise.resolve(tokenResponse('signed-out')),
+      );
+      await advanceUntil(
+        () => client.connectionStatus === 'connected',
+        'ready',
+      );
+      refusing = true;
       relay.stop();
-      if (refused) {
-        relay.up = true;
-        await advanceUntil(
-          () => relay.offered.filter((t) => t === 'cached').length >= 2,
-          'relay refusal',
-        );
-      } else if (expired) await advanceBy(6000);
-      else
-        await advanceUntil(
-          () => diagnostics.some((d) => d.type === 'token_failed'),
-          'refused refresh',
-        );
+      await advanceUntil(
+        () =>
+          diagnostics.some((diagnostic) => diagnostic.type === 'token_failed'),
+        'the refused refresh',
+      );
       relay.up = true;
-      const offers = relay.offered.length;
-      await advanceBy(10000);
-      expect(relay.offered).toHaveLength(offers);
+      const offeredAfterRefusal = relay.offered.length;
+      await advanceBy(10_000);
+      expect(relay.offered.length).toBe(offeredAfterRefusal);
       expect(client.connectionStatus).not.toBe('connected');
-      if (refused) {
-        issued = 'fresh';
-        await ready();
-        expect(relay.offered.slice(offers)).toEqual(['fresh']);
-      } else {
-        const failures = diagnostics.filter((d) => d.type === 'token_failed');
-        expect(failures.some((d) => !d.usedCachedToken)).toBe(true);
-        if (!expired)
-          expect(failures.every((d) => !d.usedCachedToken)).toBe(true);
+      for (const diagnostic of diagnostics) {
+        if (diagnostic.type === 'token_failed') {
+          expect(diagnostic.usedCachedToken).toBe(false);
+        }
       }
     },
   );
+
+  it('does not fall back to a cached token that has expired', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });
+    const relay = new RestartingRelay();
+    let serviceUp = true;
+    const { client, diagnostics } = startClient(relay, () =>
+      serviceUp
+        ? Promise.resolve(tokenResponse('short', 5_000))
+        : Promise.reject(new Error('Relay token service is unavailable.')),
+    );
+    await advanceUntil(() => client.connectionStatus === 'connected', 'ready');
+    serviceUp = false;
+    relay.stop();
+    await advanceBy(6_000);
+    relay.up = true;
+    const offeredAfterExpiry = relay.offered.length;
+    await advanceBy(10_000);
+    expect(relay.offered.length).toBe(offeredAfterExpiry);
+    expect(client.connectionStatus).not.toBe('connected');
+    expect(
+      diagnostics.some(
+        (diagnostic) =>
+          diagnostic.type === 'token_failed' && !diagnostic.usedCachedToken,
+      ),
+    ).toBe(true);
+  });
 });

@@ -4,32 +4,57 @@ import {
   type WorktreeCreationRefusal,
 } from './create-orchestration';
 
+/** The workspace kinds that have Git worktrees. */
 export type WorktreeCreationWorkspaceKind = 'single-repo' | 'multi-repo';
 
+/**
+ * The loose branch and base fields of the worktree create service request.
+ * {@link resolveWorktreeCreationSelection} turns them into one typed
+ * selection and refuses the combinations the service cannot honor.
+ */
 export interface WorktreeSelectionFields {
+  /** Create this new branch. */
   branchName?: string;
+  /** Check out an existing local or remote branch instead of creating one. */
   existingBranch?: string;
+  /**
+   * Internal archive-restore allowlist for repositories that may reuse
+   * `existingBranch`. Repositories outside this list must still lack the
+   * branch immediately before Git setup.
+   */
   existingBranchRepoPaths?: readonly string[];
+  /**
+   * Check out this branch when it exists locally or on origin; otherwise
+   * create it. The backend resolves this immediately before Git setup.
+   */
   suggestedBranch?: string;
   baseWorktreeId?: string;
   baseBranch?: string;
+  /** Internal per-repository base map used by archive restore. */
   baseBranchesByRepo?: Record<string, string>;
 }
 
+/** Which branch the new worktree checks out. */
 export type WorktreeBranchSelection =
+  /** A new branch named `<worktree id>-<epoch ms>`. */
   | { kind: 'default' }
   | { kind: 'new'; branchName: string }
   | {
       kind: 'existing';
       branchName: string;
+      /** Archive restore only: the repositories that may reuse the branch. */
       restoreRepoPaths?: readonly string[];
     }
+  /** Reuse the branch when it exists, otherwise create it. */
   | { kind: 'suggested'; branchName: string };
 
+/** Where a new branch starts and which base the worktree tracks. */
 export type WorktreeBaseSelection =
   | { kind: 'repository-default' }
   | { kind: 'branch'; baseBranch: string }
+  /** The current branch (or per-repository branches) of another worktree. */
   | { kind: 'worktree'; baseWorktreeId: string }
+  /** Multi-repository only: a base branch or commit per repository id. */
   | { kind: 'per-repository'; baseBranches: Readonly<Record<string, string>> };
 
 export interface WorktreeCreationSelection {
@@ -37,6 +62,8 @@ export interface WorktreeCreationSelection {
   base: WorktreeBaseSelection;
 }
 
+// The refusals live in core's create orchestration (CAN-4097 L5-2b); this
+// module keeps exporting them, so its importers are unchanged.
 export {
   refuseWorktreeCreation,
   WorktreeCreationRefusedError,
@@ -117,6 +144,8 @@ function resolveBaseSelection(
       'baseBranchesByRepo cannot be combined with baseBranch or baseWorktreeId',
     );
   }
+  // An existing branch is checkout intent and may still carry a tracked
+  // base branch; a base worktree derives that tracked base itself.
   if (
     fields.baseWorktreeId &&
     (fields.baseBranch || branch.kind === 'existing')
@@ -138,6 +167,12 @@ function resolveBaseSelection(
   return { kind: 'repository-default' };
 }
 
+/**
+ * Resolves the service's loose branch and base fields into one typed
+ * selection for a workspace kind. Every invalid combination is refused with
+ * the message the service and its IPC adapters already used. Pure: it runs
+ * before anything is read or reserved.
+ */
 export function resolveWorktreeCreationSelection(
   fields: WorktreeSelectionFields,
   workspaceKind: WorktreeCreationWorkspaceKind,
@@ -146,6 +181,7 @@ export function resolveWorktreeCreationSelection(
   return { branch, base: resolveBaseSelection(fields, workspaceKind, branch) };
 }
 
+/** The service request fields for a typed selection. */
 export function projectWorktreeCreationSelection(
   selection: WorktreeCreationSelection,
 ): WorktreeSelectionFields {
@@ -167,6 +203,7 @@ export function projectWorktreeCreationSelection(
   return fields;
 }
 
+/** The requested branch name of each branch intent, as the service uses them. */
 export function requestedBranchNames(branch: WorktreeBranchSelection): {
   explicitBranch: string | null;
   existingBranch: string | null;

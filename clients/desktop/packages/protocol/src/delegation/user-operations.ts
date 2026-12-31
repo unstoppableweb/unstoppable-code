@@ -1,6 +1,7 @@
 import type { AgentDelegationSnapshot } from './index';
 import type { AgentDelegationTranscriptItem } from './transcript';
 
+/** Portable projections for the unmigrated desktop delegation viewer. */
 export interface ManagedDelegationTreeEntry {
   snapshot: AgentDelegationSnapshot;
   description: string;
@@ -27,9 +28,11 @@ export interface ManagedDelegationTranscriptPage {
   };
   snapshot: AgentDelegationSnapshot;
   runGeneration: number;
+  /** The run's transcript revision, which advances when any item changes. */
   revision: number;
   items: AgentDelegationTranscriptItem[];
   hasMore: boolean;
+  /** No items: the run's revision is not newer than the request's `sinceRevision`. */
   unchanged?: true;
 }
 export interface ManagedDelegationWorktreeSummary {

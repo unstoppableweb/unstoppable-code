@@ -52,11 +52,13 @@ import { requestSecretInputApproval } from '../approvals/secret-input';
 import { cancelApproval } from '../approvals/pending-approvals';
 import { accountUsesDeviceModelGateway } from '@canopy/desktop-shared/lib/org-model-gateway';
 import type { CanopyCloudAccountEntry } from '../lib/canopy-cloud-account-store';
-import { LOCAL_MODEL_GATEWAY_ACCOUNT_ID } from '../lib/local-model-gateway-store';
 import {
-  readModelGatewayDeviceSnapshot,
-  updateModelGatewayDevice,
-} from '../canopy-runtime/model-gateway-custody-callers';
+  getLocalModelGatewayOrganizationId,
+  LOCAL_MODEL_GATEWAY_ACCOUNT_ID,
+  readLocalModelGateway,
+  readLocalModelGatewayKind,
+  updateLocalModelGateway,
+} from '../lib/local-model-gateway-store';
 import {
   isModelGatewayUsedOnThisComputer,
   setModelGatewayUsedOnThisComputer,
@@ -70,7 +72,15 @@ interface DiscoveryReceipt {
   sessionKey: string;
   expiresAt: number;
   models: DiscoveredGatewayModel[];
+  /**
+   * The gateway the discovery is bound to (CAN-10012): one of the owner's,
+   * `new` for a gateway to add, or absent for the default.
+   */
   gateway?: string;
+  /**
+   * A new gateway's key, held in main's memory only until update adds the
+   * gateway and keeps it in that gateway's slot, or the receipt expires.
+   */
   pendingApiKey?: string;
 }
 const discoveries = new Map<string, DiscoveryReceipt>();
@@ -86,16 +96,25 @@ type GatewayPatch = Extract<
 
 interface GatewayRead {
   gateway: PersonalAiGatewayConfig | null;
+  /** The preset a custom gateway URL belongs to. */
   gatewayKind: AiGatewayKind | null;
+  /** Hosted Personal only: where the gateway is used. */
   useOn?: { useInCloudChats: boolean; useOnThisComputer: boolean };
+  /** The device choice could not be read; `useOn` shows it as off. */
   deviceChoiceUnknown?: true;
 }
 
+/**
+ * Where one action's gateway lives. The approval flow is the same for both;
+ * only storage differs: the account's hosted gateway, or the device gateway
+ * while the account names no Personal organization.
+ */
 interface GatewayBackend {
   readonly accountId: string;
   readonly organizationId: string;
   readonly scope: AiGatewayScope;
   authorize(intent: GatewayIntent): Promise<void>;
+  /** Abort when the account, Personal organization or device scope changes. */
   onScopeChange(abort: () => void): () => void;
   readConfig(signal: AbortSignal): Promise<GatewayRead>;
   connect(
@@ -108,7 +127,12 @@ interface GatewayBackend {
     },
     signal: AbortSignal,
   ): Promise<AiGatewayConnectionResult>;
+  /** The owner's gateways, or null where the server keeps only one. */
   readList(signal: AbortSignal): Promise<AiGatewayList | null>;
+  /**
+   * A list write through the settings service, whose follow-up for a
+   * `remove` deletes that gateway's key on this computer (best effort).
+   */
   writeList(change: GatewayListWrite): Promise<AiGatewayList>;
   write(input: {
     expectedRevision: string;
@@ -118,6 +142,7 @@ interface GatewayBackend {
   }): Promise<void>;
 }
 
+/** One write to an owner's gateway list (CAN-10011 operations). */
 type GatewayListWrite =
   | {
       kind: 'create';
@@ -144,6 +169,7 @@ interface GatewayListFields {
   enabled?: boolean;
 }
 
+/** The name an approval shows for one gateway: its name, else its host. */
 function gatewayTitle(gateway: AiGatewayEntry): string {
   const host = new URL(gateway.baseUrl).hostname;
   return gateway.displayName && gateway.displayName !== host
@@ -151,6 +177,7 @@ function gatewayTitle(gateway: AiGatewayEntry): string {
     : host;
 }
 
+/** A Personal update names the gateway kind `kind`. */
 function personalGatewayPatch(
   patch: Omit<GatewayPatch, 'addDiscovered' | 'useOnThisComputer'>,
 ): Omit<GatewayPatch, 'addDiscovered' | 'useOnThisComputer' | 'gatewayKind'> & {
@@ -213,6 +240,8 @@ async function hostedGatewayBackend(
             gatewayKind: personalAiGatewayKindSchema,
           })
           .parse(value);
+        // Unknown while the background service is down: off, as routing
+        // treats it. Saving a change still needs the service.
         const usedHere = await isModelGatewayUsedOnThisComputer(
           organizationId,
         ).catch(() => null);
@@ -390,12 +419,13 @@ async function hostedGatewayBackend(
   };
 }
 
+/** The device gateway: Personal scope only, with nothing sent off the device. */
 async function deviceGatewayBackend(
   action: AiGatewayAction,
 ): Promise<GatewayBackend> {
   if (action.scope.kind !== 'personal')
     throw new Error('Signed-in account required');
-  const { organizationId } = await readModelGatewayDeviceSnapshot();
+  const organizationId = await getLocalModelGatewayOrganizationId();
   if (
     'expectedOrganizationId' in action.scope &&
     action.scope.expectedOrganizationId !== organizationId
@@ -415,10 +445,12 @@ async function deviceGatewayBackend(
       subscribeCanopyCloudAccountChanges((next) => {
         if (!accountUsesDeviceModelGateway(next)) abort();
       }),
-    readConfig: async () => {
-      const device = await readModelGatewayDeviceSnapshot();
-      return { gateway: device.gateway, gatewayKind: device.gatewayKind };
-    },
+    readConfig: async () => ({
+      gateway: await readLocalModelGateway(),
+      gatewayKind: await readLocalModelGatewayKind(),
+    }),
+    // The device gateway stays single (CAN-10010): no gateway id, and a
+    // connect always keeps the key.
     connect: ({ baseUrl, kind, apiKey }, signal) =>
       connectDeviceGateway(
         {
@@ -434,7 +466,7 @@ async function deviceGatewayBackend(
       Promise.reject(new Error("This computer's AI gateway is a single one.")),
     write: async ({ expectedRevision, patch, models, replaceModels }) => {
       await requireDeviceScope();
-      await updateModelGatewayDevice({
+      await updateLocalModelGateway({
         expectedOrganizationId: organizationId,
         expectedRevision,
         ...personalGatewayPatch(patch),
@@ -447,6 +479,12 @@ async function deviceGatewayBackend(
 const SINGLE_GATEWAY_SERVER =
   'This account keeps one AI gateway per owner. Omit gatewayId and newGateway.';
 
+/**
+ * `models` plus the receipt's discovered models it doesn't have, with IDs
+ * unique across the owner's gateways (`reservedIds`). Discovery lists whole
+ * catalogs, but a gateway saves at most MODEL_GATEWAY_MAX_MODELS: a preset
+ * falls back to its suggestions.
+ */
 function addDiscoveredModels(
   current: PersonalAiGatewayConfig['models'],
   receipt: DiscoveryReceipt,
@@ -488,6 +526,8 @@ export async function executeDesktopAiGateway(
 ): Promise<AgentJson> {
   const read = await readCanopyCloudAccountWithStatus();
   if (read.status !== 'ok') throw new Error('Signed-in account required');
+  // Only the Personal scope can be the device gateway. An organization's
+  // gateway stays hosted, including before the Personal id arrives.
   const useDevice =
     action.scope.kind === 'personal' &&
     accountUsesDeviceModelGateway(read.entry);
@@ -532,6 +572,7 @@ export async function executeDesktopAiGateway(
         gateway,
         ...(gateway && gatewayKind ? { gatewayKind } : {}),
         ...useOn,
+        // Every gateway of the owner, the default first (CAN-10012).
         ...(list
           ? {
               gateways: list.gateways,
@@ -567,6 +608,8 @@ export async function executeDesktopAiGateway(
         )
           throw new Error("Adding another AI gateway isn't available.");
       }
+      // A new gateway's key has no slot until update adds the gateway, so a
+      // keyless connect is refused before anything is probed.
       let connectedKey: string | undefined;
       const result = await requestSecretInputApproval({
         sessionKey,
@@ -630,6 +673,7 @@ export async function executeDesktopAiGateway(
     const cancel = (): void => {
       if (approvalId) cancelApproval(approvalId, 'gateway_update_cancelled');
     };
+    /** Ask the person to approve exactly this change. */
     const approve = async (title: string): Promise<boolean> => {
       signal.addEventListener('abort', cancel, { once: true });
       try {
@@ -646,6 +690,8 @@ export async function executeDesktopAiGateway(
               inputSummary: title,
             },
           },
+          // No tool policy applies to this prompt: a policy change shows it
+          // again at the new revision and never decides it (CAN-4129).
           revalidate: () => Promise.resolve('prompt'),
           onRegistered: (id) => {
             approvalId = id;
@@ -659,6 +705,7 @@ export async function executeDesktopAiGateway(
         signal.removeEventListener('abort', cancel);
       }
     };
+    /** A discovery bound to this account, scope, session, gateway and URL. */
     const discoveryFor = (
       gateway: string | undefined,
       baseUrl: string | null,
@@ -682,6 +729,7 @@ export async function executeDesktopAiGateway(
       const list = await backend.readList(signal);
       if (!list) throw new Error(SINGLE_GATEWAY_SERVER);
       const { addDiscovered, makeDefault, ...fields } = action.patch;
+      // Model ids stay unique across the owner's gateways.
       const reservedIds = (exceptGatewayId?: string): string[] =>
         list.gateways.flatMap((gateway) =>
           gateway.gatewayId === exceptGatewayId
@@ -715,6 +763,7 @@ export async function executeDesktopAiGateway(
         const host = new URL(receipt.baseUrl).hostname;
         const title = `Add AI gateway ${name && name !== host ? `${name} (${host})` : host} with ${models.length} models${fields.enabled === false ? '; leave it off' : ''}?`;
         if (!(await approve(title))) {
+          // A denied add drops the key it held, not only on expiry.
           receipt.pendingApiKey = undefined;
           if (action.discoveryId) discoveries.delete(action.discoveryId);
           return { status: 'denied' };
@@ -745,6 +794,7 @@ export async function executeDesktopAiGateway(
         const apiKey = receipt.pendingApiKey;
         receipt.pendingApiKey = undefined;
         if (action.discoveryId) discoveries.delete(action.discoveryId);
+        // Keep the key in the new gateway's own slot on this computer.
         let keySaved = false;
         if (created && apiKey) {
           const connected = await backend
@@ -753,6 +803,8 @@ export async function executeDesktopAiGateway(
                 baseUrl: created.baseUrl,
                 ...(created.kind ? { kind: created.kind } : {}),
                 apiKey,
+                // By id even for a first gateway: the cached account may
+                // still name another default.
                 gatewayId: created.gatewayId,
               },
               signal,
@@ -848,6 +900,7 @@ export async function executeDesktopAiGateway(
         ...(fields.enabled === undefined || fields.enabled === target.enabled
           ? []
           : [enabled ? 'turn it on' : 'turn it off']),
+        // The kind picks the protocol and discovery the gateway is used with.
         ...(kind === undefined || kind === (target.kind ?? null)
           ? []
           : [
@@ -905,8 +958,10 @@ export async function executeDesktopAiGateway(
     let models = patch.models ?? current?.models ?? [];
     let reusedReceipt: DiscoveryReceipt | undefined;
     if (addDiscovered) {
+      // The default's discovery only: another gateway's names its gatewayId.
       const receipt = discoveryFor(undefined, baseUrl);
       reusedReceipt = receipt;
+      // Models discovered the Bob way save as Bob unless the patch says.
       if (receipt.kind && patch.gatewayKind === undefined)
         patch = { ...patch, gatewayKind: receipt.kind };
       const list = await backend.readList(signal).catch(() => null);
@@ -929,6 +984,9 @@ export async function executeDesktopAiGateway(
       (patch.useInCloudChats === false || useOnThisComputer === false)
     )
       throw new Error('Use only my AI gateway applies everywhere');
+    // Clearing the URL of a configured gateway removes it, so say so rather
+    // than "Save AI gateway with 0 models". Removal implies disabling, so
+    // that change isn't listed; any other policy change still shows.
     const removing = baseUrl === null && Boolean(current?.baseUrl);
     const useOnChanges = [
       ...(patch.useInCloudChats === undefined ||
@@ -939,6 +997,7 @@ export async function executeDesktopAiGateway(
               ? 'use in cloud chats'
               : "don't use in cloud chats",
           ]),
+      // An unknown current choice always lists the requested one.
       ...(useOnThisComputer === undefined ||
       (useOnThisComputer === useOn?.useOnThisComputer && !deviceChoiceUnknown)
         ? []
@@ -973,6 +1032,9 @@ export async function executeDesktopAiGateway(
     signal.throwIfAborted();
     if (reusedReceipt && reusedReceipt.expiresAt < Date.now())
       throw new Error('Stale gateway discovery');
+    // "This computer" is saved on this desktop only, before the hosted write:
+    // if the background service refuses it, nothing hosted has moved, so the
+    // same action can be retried as is. It is idempotent on a retry.
     const deviceChanged =
       useOnThisComputer === undefined
         ? undefined
@@ -982,6 +1044,7 @@ export async function executeDesktopAiGateway(
           );
     try {
       signal.throwIfAborted();
+      // "This computer" is saved here only, so a change to it alone sends nothing.
       if (Object.keys(patch).length > 0 || addDiscovered === true)
         await backend.write({
           expectedRevision: action.expectedRevision,
@@ -990,10 +1053,13 @@ export async function executeDesktopAiGateway(
           replaceModels: addDiscovered === true,
         });
     } finally {
+      // The device choice is committed even when the hosted write fails or
+      // the action is cancelled, so gateway policy follows it either way.
       if (deviceChanged !== undefined) {
         const { refreshLocalModelGatewayPolicy } =
           await import('../services/org-enforced-settings');
         await refreshLocalModelGatewayPolicy();
+        // The key is unchanged, but its "This computer" status is not.
         if (deviceChanged) {
           const { sendToAllWindows } = await import('../lib/window-send');
           sendToAllWindows(

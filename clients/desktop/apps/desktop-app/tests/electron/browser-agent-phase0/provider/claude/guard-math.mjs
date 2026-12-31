@@ -1,10 +1,16 @@
+// Pure arithmetic for the S0.2 context-guard recommendation. All token figures
+// are byte-ratio ESTIMATES (no tokenizer is available against the loopback
+// mock) and are labelled `estimate: true`.
+
 export const REQUEST_TOKEN_BUDGET = 16_000;
 export const TASK_LIMITS = Object.freeze({
   actions: 50,
   inferenceRequests: 100,
   activeWorkMs: 600_000,
 });
+/** Bytes-per-token ratios used as a conservative and a typical estimate. */
 export const BYTES_PER_TOKEN = Object.freeze({ conservative: 3, typical: 4 });
+/** Headroom kept below the budget so estimator error cannot cross it. */
 export const GUARD_HEADROOM = 0.9;
 
 export function median(values) {
@@ -18,6 +24,7 @@ export function median(values) {
     : (sorted[middle - 1] + sorted[middle]) / 2;
 }
 
+/** Token estimates for a byte count. Never a measurement. */
 export function estimateTokens(bytes) {
   return {
     estimate: true,
@@ -27,6 +34,7 @@ export function estimateTokens(bytes) {
   };
 }
 
+/** How many observations of `perObservationBytes` fit after `fixedBytes` of overhead. */
 export function observationsThatFit({
   fixedBytes,
   perObservationBytes,
@@ -42,6 +50,10 @@ export function observationsThatFit({
   );
 }
 
+/**
+ * Per-observation growth from a growth series: deltas large enough to carry an
+ * observation (filters out small acks).
+ */
 export function observationGrowth(series, minBytes = 5_000) {
   const deltas = series
     .map((entry) => entry.deltaBytes)
@@ -53,6 +65,11 @@ export function observationGrowth(series, minBytes = 5_000) {
   };
 }
 
+/**
+ * Provisional per-page guard and epoch cap, or `unresolved` with the reason.
+ *
+ * @param {{ fixedBytes: number | null, growth: { median: number | null }, coldStartMs: number[] }} input
+ */
 export function recommendGuard({ fixedBytes, growth, coldStartMs = [] }) {
   const basis = {
     synthetic: true,
@@ -104,7 +121,7 @@ export function recommendGuard({ fixedBytes, growth, coldStartMs = [] }) {
     };
   }
   const actionsPerEpoch = Math.min(conservative, TASK_LIMITS.actions);
-  const requestsPerEpoch = actionsPerEpoch + 1;
+  const requestsPerEpoch = actionsPerEpoch + 1; // first request + one per action, final answer included
   const epochsForActions = Math.ceil(TASK_LIMITS.actions / actionsPerEpoch);
   const requestsForActions = epochsForActions * requestsPerEpoch;
   const rotations = Math.max(0, epochsForActions - 1);

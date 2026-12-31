@@ -53,6 +53,7 @@ const exhausted = (): CanopyOperationError =>
     retry: { kind: 'never' },
   });
 
+/** Metadata declarations never install operations or change caller grants. */
 export function createCanopyLeaseRegistrations(leases: CanopyLeaseRegistry): {
   register(
     connectionId: string,
@@ -77,7 +78,9 @@ export function createCanopyLeaseRegistrations(leases: CanopyLeaseRegistry): {
     stream.owner = null;
     try {
       close?.();
-    } catch {}
+    } catch {
+      /* One failed disposer must not strand other registrations. */
+    }
     stream.controller.abort(missing());
   };
   const requireOwner = (
@@ -118,7 +121,9 @@ export function createCanopyLeaseRegistrations(leases: CanopyLeaseRegistry): {
       listeners.forEach((listener) => {
         try {
           listener(event);
-        } catch {}
+        } catch {
+          /* Isolate observers. */
+        }
       });
     }
   });
@@ -132,6 +137,8 @@ export function createCanopyLeaseRegistrations(leases: CanopyLeaseRegistry): {
           : DEFAULT_LEASE_STREAM_LIMIT;
       for (const [index, stream] of Array.from(group.streams).entries()) {
         if (stream.owner !== null && stream.owner !== holder) stop(stream);
+        // A resumed lease can change interface kind; retained slots must not
+        // bypass its new bound, even when the connection stays the same.
         if (lease && index >= limit) {
           group.streams.delete(stream);
           stop(stream);
@@ -189,6 +196,7 @@ export function createCanopyLeaseRegistrations(leases: CanopyLeaseRegistry): {
     },
     beginStream(connectionId, method, requestId): StreamRegistration {
       const { leaseId, group, streamLimit } = requireOwner(connectionId);
+      // Reopen one detached logical subscription; the new request owns its cursor and delivery handle.
       const retained = Array.from(group.streams).find(
         (stream) => stream.owner === null && stream.method === method,
       );
@@ -212,7 +220,9 @@ export function createCanopyLeaseRegistrations(leases: CanopyLeaseRegistry): {
           if (!live()) {
             try {
               close();
-            } catch {}
+            } catch {
+              /* Report the expired registration, including a failed disposer. */
+            }
             throw missing();
           }
           stream.close = close;

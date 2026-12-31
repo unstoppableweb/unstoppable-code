@@ -21,10 +21,20 @@ function resolveRepoPath(
   return resolveWorktreeCwd(request.projectId, request.worktreeId);
 }
 
+/**
+ * The checkout a worktree branch request targets: the worktree root for an
+ * absent `repoId` or `WORKSPACE_ROOT_REPO_ID`, otherwise that member's
+ * checkout under the worktree, shared with its group when it shares one.
+ */
 export function resolveWorktreeRepoPath(request: WorktreeRepoRequest): string {
   return resolveRepoPath(request, resolveWorkspaceMemberCheckoutDir);
 }
 
+/**
+ * Develop's checkout for fetch, pull, merge, commit and push: a member's own
+ * `repos/<repoId>`, never the shared checkout. Shared-alias writes of these
+ * are CAN-8383.
+ */
 export function resolveWorktreeOwnRepoPath(
   request: WorktreeRepoRequest,
 ): string {

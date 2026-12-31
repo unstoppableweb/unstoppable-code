@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { formatSource } from '../lib/format-source.mjs';
+import prettier from 'prettier';
 import { WEB_THEME_IDS, checkWebThemeUsage } from './check-web-theme-usage.mjs';
 import { generateThemeFromRecipe } from './theme-generator.mjs';
 import {
@@ -46,6 +46,7 @@ function declarations(source) {
   );
 }
 
+/** Brand packs override the default recipe; named themes remain shared. */
 export function renderAgentVisualThemeDefaults(recipes) {
   const htmlSource = readFileSync(visualHtmlPath, 'utf8');
   const namesSource = htmlSource.match(
@@ -56,6 +57,8 @@ export function renderAgentVisualThemeDefaults(recipes) {
     (match) => match[1],
   );
   const base = declarations(readFileSync(canopyTokensPath, 'utf8'));
+  // These font hooks depend on host app font registration, which does not
+  // exist in the isolated preview. Resolve to the same fallback stacks.
   base['--font-sans'] = base['--font-sans'].replace(
     "var(--font-inter, 'Inter')",
     "'Inter'",
@@ -65,6 +68,7 @@ export function renderAgentVisualThemeDefaults(recipes) {
     "'JetBrains Mono'",
   );
   const table = {};
+  // Directory order differs by filesystem; the table must not.
   for (const brandId of readdirSync(brandsPath).sort()) {
     let brand;
     try {
@@ -101,6 +105,9 @@ export function renderAgentVisualThemeDefaults(recipes) {
       }
     }
   }
+  // Electron main bundles this table for its visual preview, so each name and
+  // each value every theme shares is written once. Named recipes are identical
+  // for every brand, so they are written once too.
   const tables = Object.values(table).flatMap((themes) =>
     Object.values(themes).flatMap((theme) => [theme.light, theme.dark]),
   );
@@ -153,6 +160,13 @@ export const AGENT_VISUAL_THEME_DEFAULTS: Readonly<Record<string, Readonly<Recor
 `;
 }
 
+/**
+ * A theme's selector for one color mode. Besides the document itself, a part
+ * of the page can show a mode of its own (the System color mode preview in
+ * Settings, Appearance, which draws light and dark side by side): it carries
+ * `data-color-scope="light"` or `"dark"`, plus the theme's `data-theme` for a
+ * named theme, and takes that mode's tokens whatever the document's mode.
+ */
 function selectorFor(themeId, dark = false) {
   if (themeId === 'default')
     return dark
@@ -220,9 +234,13 @@ async function main() {
   const recipes = JSON.parse(readFileSync(recipePath, 'utf8'));
   const rendered = renderThemeTokens(recipes);
   const webRendered = renderThemeTokens(recipes, { themeIds: WEB_THEME_IDS });
-  const visualRendered = formatSource(
-    visualOutputPath,
+  const visualRendered = await prettier.format(
     renderAgentVisualThemeDefaults(recipes),
+    {
+      parser: 'typescript',
+      singleQuote: true,
+      trailingComma: 'all',
+    },
   );
   if (process.argv.includes('--check')) {
     const stale = [

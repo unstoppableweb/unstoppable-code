@@ -1,6 +1,15 @@
 import type { ResolvedPipelinePluginCollectionSnapshot } from '@canopy/execution-engine/types/pipeline';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 
+/*
+ * A daemon run's plugin collections (CAN-5832): its core resolves them at
+ * launch, as its executor would at start, and the host answers the
+ * executor's resolver from that snapshot. Selection references only; a
+ * snapshot that carries MCP configuration is refused. One that names a
+ * standalone MCP server is kept: an SDK step drops those servers in process
+ * too, and this host never reads them (CAN-6011, CAN-6277).
+ */
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -76,6 +85,7 @@ function parseSnapshot(
   };
 }
 
+/** A launch's snapshots, or null when any does not parse. */
 export function parseLaunchPluginCollections(
   value: Readonly<Record<string, unknown>>,
 ): Record<string, ResolvedPipelinePluginCollectionSnapshot> | null {

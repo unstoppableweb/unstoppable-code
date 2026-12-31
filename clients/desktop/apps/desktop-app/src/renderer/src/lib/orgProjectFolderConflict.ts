@@ -10,6 +10,10 @@ import { useProjectsStore } from '@/stores/projectsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { organizationProjectsAvailable } from '@/hooks/useCanopyOrgProjectsEnabled';
 
+/**
+ * A Personal → Existing folder pick that exactly matches a local checkout an
+ * organization owns (CAN-3648). It names the binding only; it grants nothing.
+ */
 export interface OrgFolderConflict {
   readonly workspaceId: string;
   readonly owner: WorkspaceOwnerBinding;
@@ -22,12 +26,18 @@ interface OrgFolderConflictTarget {
   readonly projectName: string;
 }
 
+/**
+ * What the dialog may offer. Organization names come only from current
+ * membership, and project names only from a usable catalog entry, so denied
+ * and unknown outcomes never carry a project name or id.
+ */
 export type OrgFolderConflictResolution =
   | ({ readonly status: 'ready' } & OrgFolderConflictTarget)
   | ({ readonly status: 'unfinished' } & OrgFolderConflictTarget)
   | {
       readonly status: 'denied';
       readonly reason: 'feature-disabled' | 'not-member' | 'unavailable';
+      /** Present only for a current member. */
       readonly organizationName: string | null;
     }
   | { readonly status: 'unknown' }
@@ -41,7 +51,9 @@ type OrgFolderConflictStore = {
 };
 
 interface ResolveOptions {
+  /** The caller's own request guard (dialog alive, folder unchanged). */
   readonly isCurrent: () => boolean;
+  /** Ask the host to re-query instead of joining a load already in flight. */
   readonly refresh?: boolean;
 }
 
@@ -55,6 +67,11 @@ function boundTo(conflict: OrgFolderConflict): (item: SidebarItem) => boolean {
     item.owner.bindingGeneration === conflict.owner.bindingGeneration;
 }
 
+/**
+ * Decides whether the organization project behind a conflicting folder can be
+ * opened. Store state is read live after every await; cached catalog data is
+ * never treated as authorization.
+ */
 export async function resolveOrgFolderConflict(
   conflict: OrgFolderConflict,
   store: OrgFolderConflictStore,
@@ -111,10 +128,9 @@ export async function resolveOrgFolderConflict(
     const readProject = (): OrgProjectSummary | undefined =>
       store
         .getState()
-        .snapshots[key]?.projects.find(
-          (item) =>
-            item.id === projectId && item.organizationId === organizationId,
-        );
+        .snapshots[
+          key
+        ]?.projects.find((item) => item.id === projectId && item.organizationId === organizationId);
     const catalogFailure = (): OrgFolderConflictResolution | null => {
       const access = accessFailure();
       if (access !== null) return access;
@@ -150,6 +166,8 @@ export async function resolveOrgFolderConflict(
             item.owner.organizationId === organizationId &&
             item.owner.projectId === projectId,
         );
+    // A missing or ambiguous row can be stale renderer state. Reload once,
+    // then refuse any remaining ambiguity rather than choosing a target.
     if (sameProject().length !== 1 || !sameProject().some(bound)) {
       await useProjectsStore.getState().loadProjects({ silent: true });
       if (!current()) return { status: 'superseded' };
@@ -158,6 +176,8 @@ export async function resolveOrgFolderConflict(
     if (candidates.length !== 1 || !candidates.some(bound))
       return { status: 'unknown' };
 
+    // Workspace loading can also deliver catalog/access updates. Authorize and
+    // read readiness again from live state after the last asynchronous step.
     const finalFailure = catalogFailure();
     if (finalFailure !== null) return finalFailure;
     const project = readProject();

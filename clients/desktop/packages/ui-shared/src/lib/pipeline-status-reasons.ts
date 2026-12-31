@@ -4,7 +4,6 @@ export interface PipelineStatusReason {
   readonly provider?: string;
   readonly code: string;
   readonly resets_at?: string;
-  readonly account_scope?: string;
 }
 
 export interface PipelineStatusReasonGroup {
@@ -12,18 +11,6 @@ export interface PipelineStatusReasonGroup {
   reasons: PipelineStatusReason[];
   heading: string;
   helper: string;
-}
-
-function ranOutOfAiCredits(reason: PipelineStatusReason): boolean {
-  return (
-    reason.code === 'credits_depleted' && reason.account_scope === 'ai_credits'
-  );
-}
-
-function ranOutOfNativeCredits(reason: PipelineStatusReason): boolean {
-  return (
-    reason.code === 'credits_depleted' && reason.account_scope === 'native'
-  );
 }
 
 function providerLabel(reason: PipelineStatusReason): string {
@@ -43,9 +30,6 @@ export function formatPipelineReasonResetTime(iso: string): string {
   }).format(new Date(iso));
 }
 
-export const PIPELINE_RESUME_HELPER =
-  'Resume this run when you are ready. Completed steps will be retained.';
-
 export function pipelineStatusReasonCopy(reason: PipelineStatusReason): {
   heading: string;
   helper: string;
@@ -53,44 +37,37 @@ export function pipelineStatusReasonCopy(reason: PipelineStatusReason): {
   if (reason.kind === 'provider_sign_in')
     return {
       heading: 'Paused for Codex login.',
-      helper: PIPELINE_RESUME_HELPER,
+      helper:
+        'Resume this run when you are ready. Completed steps will be retained.',
     };
   if (reason.kind === 'app_shutdown')
     return {
       heading: 'Application stopped.',
-      helper: PIPELINE_RESUME_HELPER,
+      helper:
+        'Resume this run when you are ready. Completed steps will be retained.',
     };
+  // A remote owner that stayed away past its lease or stopped answering
+  // (CAN-6102), and a run checkpointed so its host could roll over (CAN-6199).
   if (reason.kind === 'owner_lost')
     return {
       heading: 'Paused when the connection to this run was lost.',
-      helper: PIPELINE_RESUME_HELPER,
+      helper:
+        'Resume this run when you are ready. Completed steps will be retained.',
     };
   if (reason.kind === 'host_rollover')
     return {
       heading: 'Paused while the machine running it was replaced.',
-      helper: PIPELINE_RESUME_HELPER,
+      helper:
+        'Resume this run when you are ready. Completed steps will be retained.',
     };
+  // The background service hosting the run stopped unexpectedly (CAN-6481).
   if (reason.kind === 'core_lost')
     return {
       heading: 'Paused when the background service stopped',
-      helper: PIPELINE_RESUME_HELPER,
+      helper:
+        'Resume this run when you are ready. Completed steps will be retained.',
     };
   const provider = providerLabel(reason);
-  if (ranOutOfAiCredits(reason))
-    return {
-      heading: 'Out of credits.',
-      helper: 'Buy credits or choose another model, then resume this run.',
-    };
-  if (ranOutOfNativeCredits(reason))
-    return {
-      heading: `${provider} credits ran out.`,
-      helper: `Add credits to your ${provider} account or switch accounts, then resume this run.`,
-    };
-  if (reason.code === 'credits_depleted')
-    return {
-      heading: 'Credits ran out.',
-      helper: 'Add credits or choose another model, then resume this run.',
-    };
   if (reason.kind === 'provider_authentication_required') {
     return {
       heading: `${provider} authentication is required.`,
@@ -150,11 +127,7 @@ export function groupPipelineStatusReasons(
 ): PipelineStatusReasonGroup[] {
   const grouped = new Map<string, PipelineStatusReason[]>();
   for (const reason of reasons ?? []) {
-    const scope =
-      reason.code === 'credits_depleted'
-        ? `:${reason.account_scope ?? 'unknown'}`
-        : '';
-    const key = `${reason.kind}:${reason.provider ?? 'pipeline'}:${reason.code}${scope}`;
+    const key = `${reason.kind}:${reason.provider ?? 'pipeline'}:${reason.code}`;
     const existing = grouped.get(key);
     if (existing) {
       existing.push(reason);
@@ -196,9 +169,6 @@ export function compactPipelineStatusReasonLabel(
   if (reason.kind === 'host_rollover') return 'Machine replaced';
   if (reason.kind === 'core_lost') return 'Background service stopped';
   if (reason.kind === 'input_required') return 'Needs input';
-  if (ranOutOfAiCredits(reason)) return 'Out of credits';
-  if (ranOutOfNativeCredits(reason)) return `${provider} credits ran out`;
-  if (reason.code === 'credits_depleted') return 'Credits ran out';
   if (reason.kind === 'provider_usage_limit') return `${provider} usage limit`;
   if (reason.kind === 'provider_authentication_required') {
     return `${provider} login required`;

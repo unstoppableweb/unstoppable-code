@@ -19,8 +19,13 @@ import {
   DigestRequestIntro,
 } from './digest-request-form-view';
 
+// The digests pages before their data arrives, each drawn from its own
+// parts with sample digests inside `Skeleton`. Text a page always shows (its
+// headings, the request form's intro, the back links) stays as itself.
+
 const noop = (): void => undefined;
 
+/** Two plain archive rows: a cadence and period line over a headline. */
 const SAMPLE_DIGESTS: readonly DigestListItem[] = [
   {
     externalId: 'sample-digest-1',
@@ -46,6 +51,7 @@ const SAMPLE_DIGESTS: readonly DigestListItem[] = [
   },
 ];
 
+/** The request form as it first draws: no dates chosen yet. */
 function RequestFormSample(): JSX.Element {
   return (
     <DigestRequestSurface testId="sample-digest-request">
@@ -68,6 +74,10 @@ function RequestFormSample(): JSX.Element {
   );
 }
 
+/**
+ * A digests archive (`AccountDigestsPage`, `OrganizationDigestArchive`):
+ * the request form where the viewer may request one, then Past digests.
+ */
 function DigestArchiveSkeleton({
   request,
 }: {
@@ -92,10 +102,16 @@ function DigestArchiveSkeleton({
   );
 }
 
+/** `/account/digests`: the request form always shows here. */
 export function accountDigestsLoadingBody(): JSX.Element {
   return <DigestArchiveSkeleton request />;
 }
 
+/**
+ * An organization's Digests tab. Only editors get the request form, and the
+ * viewer's role isn't known yet; most members aren't editors, so it is left
+ * out.
+ */
 export function organizationDigestsLoadingBody(): JSX.Element {
   return <DigestArchiveSkeleton request={false} />;
 }
@@ -118,6 +134,10 @@ const SAMPLE_REPORT: DigestReportData = {
   variant: 'FULL',
 };
 
+/**
+ * The sample body as the shared `Markdown` renderer draws a few paragraphs:
+ * plain markup, so the loading frame never loads that renderer.
+ */
 const SAMPLE_REPORT_BODY = (
   <>
     <p>This week you shipped the checkout retry fix.</p>
@@ -126,6 +146,7 @@ const SAMPLE_REPORT_BODY = (
   </>
 );
 
+/** The report and its older, newer and settings links. */
 function DigestReportSample({
   settings,
 }: {
@@ -147,6 +168,10 @@ function DigestReportSample({
   );
 }
 
+/**
+ * `DigestDetailHeader` without its share controls, which read and change
+ * sharing: the back link, and a sample Share where the trigger shows.
+ */
 function DigestDetailHeaderSample({
   share,
 }: {
@@ -169,6 +194,7 @@ function DigestDetailHeaderSample({
   );
 }
 
+/** `/account/digests/[digestId]`: the owner may always share it. */
 export function accountDigestLoadingBody(): JSX.Element {
   return (
     <Skeleton loading label="Loading digest">
@@ -180,6 +206,10 @@ export function accountDigestLoadingBody(): JSX.Element {
   );
 }
 
+/**
+ * An organization digest. Share and the settings link are for editors, and
+ * the viewer's role isn't known yet, so they are left out.
+ */
 export function organizationDigestLoadingBody(): JSX.Element {
   return (
     <SettingsPageColumn as="main">
@@ -195,6 +225,7 @@ export function organizationDigestLoadingBody(): JSX.Element {
   );
 }
 
+/** A member's featured digest: back to their profile, then the report. */
 export function organizationMemberDigestLoadingBody(): JSX.Element {
   return (
     <SettingsPageColumn>

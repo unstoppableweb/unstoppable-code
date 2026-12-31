@@ -1,13 +1,17 @@
+// The automation form's fields: name, enabled, trigger, If Command, target,
+// prompt or pipeline, and the notices under them, plus the pipeline picker
+// they open. Hosts draw the chrome around it: `ActivityFormPanel` puts it in
+// a modal with a footer, and a full-page editor can mount one body per
+// section (`fieldGroup`) over the same `FormState`.
+
 import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
 import {
   AutomationSendAs,
   AutomationSharedWrites,
+  withAutomationSendAs,
   withAutomationSharedWrites,
 } from '@canopy/ui-app/capability';
-import {
-  useAutomationSendAs,
-  withPinnedAutomationSendAs,
-} from './useAutomationSendAs';
+import { useAutomationSendAs } from './useAutomationSendAs';
 import {
   ANSWER_SAVE_STARTED,
   shownElement,
@@ -167,42 +171,102 @@ import {
   scheduleCronSyntaxProblem,
 } from '@/lib/scheduleNextRuns';
 
+/**
+ * Which fields a body renders. `definition` is everything except the trigger
+ * block; `trigger` is the schedule kind, the cron or one-time inputs with the
+ * cron generator, and the If Command ("Only run if").
+ */
 export type ActivityFormFieldGroup = 'all' | 'definition' | 'trigger';
 
+/**
+ * Why the form changed. `mount` marks a normalization a field made on its own
+ * before the user touched this body (for example the prompt editor settling
+ * its value), so a host can take its clean baseline after it. Everything the
+ * user does is `user`.
+ */
 export interface ActivityFormChangeMeta {
   origin: 'mount' | 'user';
 }
 
+/** How long cron typing pauses before it's scanned for runs. */
 const CRON_SCAN_DELAY_MS = 150;
 
 export interface ActivityFormBodyHandle {
+  /**
+   * Runs the checks the Save button runs (a pending prompt editor or an
+   * unresolved chat destination blocks it), then calls `onSubmit`. Also drops
+   * a cron or If Command generation still in flight.
+   */
   submit: () => Promise<void>;
 }
 
 export interface ActivityFormBodyProps {
   state: FormState;
   saving: boolean;
+  /** Every project, so a saved target resolves even outside the context. */
   projects: ReturnType<typeof useProjectsStore.getState>['projects'];
+  /**
+   * Personal/organization scope (CAN-3448). The Project picker offers only
+   * projects in the selected context; omit to offer every project.
+   */
   scope?: Pick<
     AutomationScope,
     'context' | 'projectsInContext' | 'labelForWorkspace' | 'memberOfWorkspace'
   > &
     Partial<Pick<AutomationScope, 'ownerLabel'>>;
+  /**
+   * A failed save (for example, turning on an automation whose target is in
+   * another context), shown under the fields. With two bodies mounted, pass it
+   * to one of them.
+   */
   error?: string | null;
   ownerDocument?: Document;
   onChange: (next: FormState, meta: ActivityFormChangeMeta) => void;
+  /** Called by `handleRef.submit()` once the form's own checks pass. */
   onSubmit?: () => void | Promise<void>;
+  /** Defaults to `all`. */
   fieldGroup?: ActivityFormFieldGroup;
+  /**
+   * Whether this body is on screen. A host that keeps it mounted while
+   * hidden (another section) passes false: its cron isn't scanned then.
+   * Defaults to true.
+   */
   active?: boolean;
+  /** Defaults to true. A host that shows Enabled itself can hide it here. */
   showEnabledField?: boolean;
   handleRef?: Ref<ActivityFormBodyHandle>;
+  /**
+   * Whether Save can run, ignoring `saving`: false while the prompt editor is
+   * pending or invalid, the chat destination is unresolved, or a pipeline
+   * model alias still needs configuring. Reported on mount and on change. A
+   * `trigger` body has no such checks and always reports true.
+   */
   onSubmitAvailabilityChange?: (canSubmit: boolean) => void;
+  /** Whether the visible composer contains a change it couldn't serialize. */
   onUncommittedPromptChange?: (hasUncommittedEdit: boolean) => void;
+  /**
+   * Draws the host's frame around the fields and notices. Without it they
+   * render in a root that carries `data-testid="automations-form-body"`. The
+   * pipeline picker always renders after the frame.
+   */
   renderFrame?: (content: ReactNode) => ReactNode;
+  /**
+   * The schedule can't run now, so its next run time doesn't show
+   * (CAN-8150). A one-time time in the past still says so.
+   */
   hideNextRun?: boolean;
+  /**
+   * Where the schedule runs, which its times' zone follows: this computer
+   * unless the host says otherwise (a workflow schedule moved to the cloud).
+   */
   runsIn?: ScheduleRunsIn;
 }
 
+/**
+ * Chat | Pipeline selector for the `project` action category: a rounded-full
+ * bordered pill with a primary-filled active segment and visible labels next
+ * to the icons.
+ */
 interface WorkspaceActionModeControlProps {
   value: WorkspaceActionMode;
   onChange: (value: WorkspaceActionMode) => void;
@@ -211,11 +275,13 @@ interface WorkspaceActionModeControlProps {
 
 const RUNS_ON_THIS_COMPUTER: ScheduleRunsIn = { kind: 'local' };
 
+/** A project's Run in choices; a Bot's come from `botRunInModes`. */
 const WORKSPACE_RUN_IN_MODES: readonly AutomationChatRunMode[] = [
   'new_chat',
   'existing_chat',
 ];
 
+/** A repeating schedule's times: every quarter hour, plus the one it has. */
 function botScheduleTimeOptions(keep: string): SelectOption[] {
   return buildTimeSlotOptions({ keep: [keep] });
 }
@@ -303,6 +369,11 @@ function InterfaceModeControl({
   );
 }
 
+/**
+ * The folder a multi-repo project-folder run uses, as main resolves it: the
+ * chosen repository, else the project's source root. With neither, the picker
+ * preselects the first repository, so discovery starts there.
+ */
 function projectFolderRepoPath(
   project: Pick<MultiRepoSidebarItem, 'repos' | 'sourceRepoPath'>,
   repoId: string | undefined,
@@ -314,6 +385,11 @@ function projectFolderRepoPath(
   );
 }
 
+/**
+ * Resolve the cowork workspace root (managed `home/` or attached external
+ * folder) for the pipeline picker's cwd. Returns `undefined` while loading,
+ * when no workspace is provided, or when resolution fails.
+ */
 function useCoworkRootCwd(workspaceId: string | undefined): string | undefined {
   const [cwd, setCwd] = useState<string | undefined>(undefined);
   useEffect(() => {
@@ -357,6 +433,9 @@ export function ActivityFormBody({
   hideNextRun = false,
   runsIn = RUNS_ON_THIS_COMPUTER,
 }: ActivityFormBodyProps): JSX.Element {
+  // CAN-8014: an action change that leaves the artifact option unavailable
+  // also drops its choice, so the disabled option holds no selection. A
+  // workflow being picked keeps it until one is chosen.
   const reportChange = useCallback(
     (next: FormState, meta: ActivityFormChangeMeta): void =>
       reportFormChange(withArtifactRepublishForFormChange(next), meta),
@@ -364,6 +443,8 @@ export function ActivityFormBody({
   );
   const showDefinition = fieldGroup !== 'trigger';
   const showTrigger = fieldGroup !== 'definition';
+  // Until the user interacts with this body, a change a child field reports
+  // on its own is a mount normalization, not an edit.
   const userInteractedRef = useRef(false);
   const markUserInteraction = useCallback((): void => {
     userInteractedRef.current = true;
@@ -385,6 +466,8 @@ export function ActivityFormBody({
   const selectedWorkspaceId = selectedAutomationWorkspaceId(state);
   const selectedProject = projects.find((p) => p.id === selectedWorkspaceId);
   const pickerProjects = scope?.context ? scope.projectsInContext : projects;
+  // A saved target outside the selected context stays selected (never
+  // dropped or swapped); the note says where it runs.
   const selectedOutsideContext =
     selectedProject !== undefined &&
     !pickerProjects.some((project) => project.id === selectedProject.id);
@@ -409,7 +492,10 @@ export function ActivityFormBody({
   const isCoworkPipeline =
     state.actionType === 'worktree_pipeline' && selectedIsCowork;
   const isGlobalPipeline = actionCategory === 'global';
+  // Where a pipeline on a project runs; a legacy cowork action shows Project
+  // folder, which is what it does.
   const pipelineRunIn = displayedPipelineRunIn(state, selectedIsCowork);
+  // A task saved before UUID IDs names its worktree by its old ID.
   const pipelineTaskId =
     selectedProjectWorktrees.find((worktree) =>
       isSavedReferenceOfWorktreeRow(worktree, state.pipelineTaskId),
@@ -420,9 +506,15 @@ export function ActivityFormBody({
     pipelineTaskId
       ? pipelineTaskId
       : undefined;
+  // A task run discovers its project pipelines in that task, never another
+  // worktree, so the picker waits for a task.
   const pipelineDiscoveryWorktreeId =
     pipelineRunIn === 'task' ? pipelineTaskWorktreeId : baseWorktree?.uuid;
+  // The working directory chosen in the open picker, before it is saved.
   const [pickerRepoId, setPickerRepoId] = useState<string | undefined>();
+  // A project-folder run on a code project needs no worktree; its project
+  // pipelines are discovered in the folder main runs it in: the selected
+  // repository on a multi-repo project, else the project's source root.
   const codeProjectFolderCwd =
     state.actionType === 'worktree_pipeline' &&
     pipelineRunIn === 'project' &&
@@ -439,6 +531,8 @@ export function ActivityFormBody({
               : state.repoId,
           )
       : undefined;
+  // That run uses one of the project's own repositories, not a worktree's, so
+  // it offers them even when the project has no worktree.
   const codeProjectFolderRepoChoices: PipelineRepoChoice[] | undefined =
     state.actionType === 'worktree_pipeline' &&
     pipelineRunIn === 'project' &&
@@ -464,6 +558,8 @@ export function ActivityFormBody({
       : undefined,
     selectedProject?.type,
   );
+  // The pipeline picker and the prompt editor live in the definition fields,
+  // so a trigger-only body skips the reads that feed them.
   const pipelineWorktreeContext = usePipelineWorktreeContext(
     showDefinition &&
       state.actionType === 'worktree_pipeline' &&
@@ -497,9 +593,13 @@ export function ActivityFormBody({
         ? (state.executionContext ?? 'personal')
         : undefined,
     ) ?? 'Personal';
+  // The selected destination's verdict on the picked pipeline. `null` until
+  // the action can be built (no pipeline picked yet).
   const [pipelineTargetStatus, setPipelineTargetStatus] = useState<
     AutomationTargetResolution['status'] | null
   >(null);
+  // An explicit destination saves only once the picked pipeline is verified
+  // to run there; a legacy destination keeps its existing save rules.
   const pipelineTargetBlocked =
     showDefinition &&
     state.actionType === 'worktree_pipeline' &&
@@ -601,6 +701,8 @@ export function ActivityFormBody({
   const [ifCommandGenerating, setIfCommandGenerating] = useState(false);
   const [ifCommandWarning, setIfCommandWarning] = useState<string | null>(null);
   const latestStateRef = useRef(state);
+  // The cron and If command generators' requests: dropped when this form
+  // unmounts, a save starts, or their field changes.
   const generations = useFieldRequests();
 
   useEffect(() => {
@@ -611,33 +713,37 @@ export function ActivityFormBody({
     state.actionType === 'worktree_session_prompt';
   const sidebarGroupScope = automationFormSidebarGroupScope(state);
   const chatRunMode = automationFormChatRunMode(state);
+  // CAN-2937: the read-only gate is keyed on whether the payload was authored
+  // from chat, not on the action type, so a form-authored existing-chat
+  // automation round-trips and a composer-authored one can still be
+  // re-pointed (Run-in + picker stay interactive below).
   const formReadOnly = hasChatAuthoredPayload(state);
+  // CAN-8559: the Time field shows a passed one-time moment's reason, so a
+  // refused Save's same reason isn't shown again under the form; once a
+  // future time is picked, it no longer applies.
   const timeFieldShowsError =
     showTrigger && !formReadOnly && state.triggerKind === 'one_time';
   const shownError =
     error === FUTURE_TIME_ERROR && timeFieldShowsError ? null : error;
   const destinationOnlyEdit = hasChatAuthoredPayload(state);
-  const {
-    connectors: sendAsConnectors,
-    connections: sendAsConnections,
-    ready: sendAsReady,
-    accountsFailed: sendAsAccountsFailed,
-    discoveryFailed: sendAsDiscoveryFailed,
-    retryAccounts: retrySendAsAccounts,
-  } = useAutomationSendAs(
+  // "Send as" for each connector the prompt uses that the person holds
+  // several accounts of (CAN-6233): a scheduled run never picks one, so Save
+  // waits for a choice. A chat-authored payload can't change its plugins, so
+  // it is never held up here; the run's own check still applies.
+  const sendAsConnectors = useAutomationSendAs(
     state.pluginSelections,
     previewTab?.pluginSelections,
     showDefinition &&
       (state.actionType === 'app_advisor_prompt' ||
         workspaceActionMode === 'chat'),
-    { canonicalizeLegacyRefs: true, requireUsableAccounts: true },
   );
-  const sendAsReadFailed = sendAsAccountsFailed || sendAsDiscoveryFailed;
   const sendAsBlocked =
     !formReadOnly &&
-    sendAsReady &&
-    !sendAsReadFailed &&
     sendAsConnectors.some((connector) => connector.value === null);
+  // "Allowed write actions" on an organization project's shared connections
+  // (CAN-6252): a scheduled run reads from them and writes only through the
+  // tools allowed here. It never holds up Save; a list that can't load just
+  // offers nothing to allow, so the run writes nothing.
   const sharedWrites = useAutomationSharedWrites(
     selectedProject?.owner,
     showDefinition &&
@@ -647,7 +753,9 @@ export function ActivityFormBody({
       selectedProject?.owner?.type === 'organization',
   );
   const isAppAdvisorTarget = actionCategory === 'app_advisor';
+  // BOTS-15: with Bots on, the Orchestrator target is any Bot.
   const botsOn = useSharedBotsSnapshot().status === 'ready';
+  // The picker's scope: App Advisor Work Entries, or the selected project.
   const chatTargetWorkspaceId = isAppAdvisorTarget
     ? APP_ADVISOR_PROJECT_ID
     : selectedWorkspaceId;
@@ -661,6 +769,12 @@ export function ActivityFormBody({
     useState<AutomationChatTargetStatus>(
       chatRunMode === 'existing_chat' ? 'incomplete' : 'ready',
     );
+  // Both non-ready states block Save, but "you have not picked one yet" and
+  // "the one you picked is gone" are different problems and read differently.
+  // The destination picker is a definition field; a trigger-only body never
+  // mounts it, so it never waits on it.
+  // CAN-9862: a usage check's destination is read-only, so the picker that
+  // reports this status isn't shown for it and never holds up Save.
   const usageCheckTarget = usageCheckFormTarget(state);
   const chatTargetBlocked =
     showDefinition &&
@@ -675,6 +789,9 @@ export function ActivityFormBody({
   const droppedAttachmentCount =
     (state.attachmentPaths?.length ?? 0) + (state.fileReferences?.length ?? 0);
 
+  // The cron's syntax as it's typed; whether it ever runs, and when next,
+  // from one stepped scan once typing pauses, and only while these fields
+  // show (CAN-7836 phase 07): a hidden form never scans.
   const cronText = state.triggerKind === 'cron' ? state.cronExpression : null;
   const cronSyntaxError = useMemo(
     () => (cronText === null ? null : scheduleCronSyntaxProblem(cronText)),
@@ -720,6 +837,9 @@ export function ActivityFormBody({
     return dt;
   }, [scannedNext, state.oneTimeDate, state.oneTimeTime, state.triggerKind]);
 
+  // The time picker lists every quarter hour, plus the time the form opened
+  // with and the current one, so a saved time off the quarter hour (9:07)
+  // stays selectable. Earlier today has passed: those slots can't be chosen.
   const [openedOneTimeTime, setOpenedOneTimeTime] = useState(state.oneTimeTime);
   if (!openedOneTimeTime && state.oneTimeTime) {
     setOpenedOneTimeTime(state.oneTimeTime);
@@ -739,6 +859,8 @@ export function ActivityFormBody({
     key: K,
     value: FormState[K],
   ): void => {
+    // A write to the timing or the command, changed or not, drops a
+    // generated answer asked for before it.
     if (key === 'cronExpression' || key === 'triggerKind')
       touchField('automation-cron');
     if (key === 'ifCommand') touchField('automation-if-command');
@@ -756,6 +878,8 @@ export function ActivityFormBody({
 
   const handleActionCategoryChange = (category: ActionCategory): void => {
     if (category === actionCategory) return;
+    // The Run-in mode carries across targets; an existing destination does
+    // not, because worktrees and Work Entries belong to one target.
     if (chatRunMode === 'existing_chat') setChatTargetStatus('incomplete');
     if (category === 'global') {
       onChange(applyGlobalPipelineSelection(state));
@@ -770,6 +894,11 @@ export function ActivityFormBody({
       );
       return;
     }
+    // Re-enter the workspace category in Chat mode, restoring whichever
+    // workspace selection survived the round trip through App Advisor. An
+    // existing-chat automation parks its workspace on the session target, so
+    // that is the third place worth looking.
+    // A pipeline with no project stays a pipeline on the chosen project.
     onChange(
       applyWorkspaceActionSelection(
         state,
@@ -909,6 +1038,8 @@ export function ActivityFormBody({
     [handleSubmitForm],
   );
 
+  // `origin` is the control it was asked from: an answer that arrives while
+  // it's hidden (another section) is dropped, never applied unseen.
   const handleGenerateCron = useCallback(
     async (origin: Element): Promise<void> => {
       const description = cronAssistantText.trim();
@@ -916,6 +1047,8 @@ export function ActivityFormBody({
       setCronAssistantOpen(false);
       setCronGenerationWarning(null);
       setCronGenerating(true);
+      // Applies only to the cron it was asked for: one changed since, here
+      // or in the Designer's Setup over the same form, keeps its edit.
       const request = generations.request(
         'automation-cron',
         () => latestStateRef.current.cronExpression,
@@ -925,6 +1058,8 @@ export function ActivityFormBody({
         const response = await window.api.automations.generateCron({
           description,
         });
+        // The save's check, in steps, before it's decided whether the
+        // answer still applies: nothing waits between that and the write.
         const generated = response.ok ? response.expression.trim() : '';
         const validationError = response.ok
           ? (scheduleCronSyntaxProblem(generated) ??
@@ -972,6 +1107,8 @@ export function ActivityFormBody({
       setIfCommandAssistantOpen(false);
       setIfCommandWarning(null);
       setIfCommandGenerating(true);
+      // As the cron's: a command changed since, from any control, keeps its
+      // edit.
       const request = generations.request(
         'automation-if-command',
         () => latestStateRef.current.ifCommand,
@@ -1035,6 +1172,7 @@ export function ActivityFormBody({
     !composerBlocked &&
     !sendAsBlocked &&
     !pipelineTargetBlocked;
+  // Before paint, so a host's Save button never shows a stale state.
   useLayoutEffect(() => {
     onSubmitAvailabilityChange?.(canSubmit);
   }, [canSubmit, onSubmitAvailabilityChange]);
@@ -1084,6 +1222,8 @@ export function ActivityFormBody({
     [onChange, state],
   );
 
+  // Any input inside the fields counts, including menus the fields portal
+  // out, since React events bubble through portals.
   const interactionCapture = {
     onPointerDownCapture: markUserInteraction,
     onClickCapture: markUserInteraction,
@@ -1094,11 +1234,14 @@ export function ActivityFormBody({
     onDropCapture: markUserInteraction,
   };
 
+  // Which zone a repeating schedule's times are in: this computer's, named.
   const cronTimeZoneNote = scheduleTimeZoneNote(
     runsIn,
     Intl.DateTimeFormat().resolvedOptions().timeZone,
   );
 
+  // Today's cron field and its generator: the whole schedule with Bots
+  // off, and Custom in the Bot preset picker with Bots on (CAN-10511).
   const cronField = (
     <Stack gap={cronGenerating ? 'tight' : 'inline'}>
       <FormField label="Cron expression">
@@ -1401,6 +1544,8 @@ export function ActivityFormBody({
                     data-testid="automations-form-if-command"
                     className="min-w-0 flex-1"
                   />
+                  {/* A 36px cell centers the 28px button 4px below the
+                          field's top edge, level with its first line. */}
                   <span className="flex h-9 shrink-0 items-center">
                     <Tooltip label="Generate if command">
                       <Button
@@ -1466,6 +1611,8 @@ export function ActivityFormBody({
             )}
           </>
         )}
+        {/* CAN-8019: a workflow's schedule is edited with the trigger
+            fields alone, and the binding belongs to that schedule. */}
         {!showDefinition && state.actionType === 'worktree_pipeline' && (
           <AutomationArtifactRepublishField
             state={state}
@@ -1473,6 +1620,8 @@ export function ActivityFormBody({
             onChange={onFieldChange}
           />
         )}
+        {/* A usage-limit resume runs one paused run where it is: only its
+            name changes (CAN-4224). Choosing a target would replace it. */}
         {showDefinition && state.actionType !== 'pipeline_execution_resume' && (
           <>
             {usageCheckTarget ? (
@@ -1648,6 +1797,9 @@ export function ActivityFormBody({
               )}
             {showPrompt && (
               <Field label="Prompt">
+                {/* The composite field's six-pixel child rhythm previously
+                    added to the note/mode margin. Keep those control-internal
+                    distances on their parent while the label keeps its gap. */}
                 <div
                   className={
                     state.actionType === 'worktree_prompt' &&
@@ -1732,29 +1884,24 @@ export function ActivityFormBody({
                       token: createAutomationPromptVariableToken(variable.name),
                     }))}
                   />
-                  {!formReadOnly && sendAsReadFailed && (
-                    <ErrorBanner
-                      error={
-                        sendAsAccountsFailed
-                          ? "Couldn't load your connected accounts."
-                          : "Couldn't check which accounts this automation uses."
-                      }
-                      errorSource="automation-form-send-as-accounts"
-                      testId="automation-form-send-as-error"
-                      onRetry={retrySendAsAccounts}
-                    />
-                  )}
                   <AutomationSendAs
-                    connectors={sendAsReadFailed ? [] : sendAsConnectors}
+                    connectors={sendAsConnectors}
                     disabled={saving || formReadOnly}
                     onChange={(serverKey, configId) => {
+                      const connector = sendAsConnectors.find(
+                        (entry) => entry.serverKey === serverKey,
+                      );
+                      // The choice replaces every other ref of the connector,
+                      // so the run acts as this account alone.
                       onFieldChange({
                         ...state,
-                        pluginSelections: withPinnedAutomationSendAs(
+                        pluginSelections: withAutomationSendAs(
                           state.pluginSelections,
                           serverKey,
                           configId,
-                          sendAsConnections,
+                          (connector?.accounts ?? []).map(
+                            (account) => account.configId,
+                          ),
                         ),
                       });
                     }}
@@ -1814,6 +1961,7 @@ export function ActivityFormBody({
                   />
                 </Field>
               )}
+            {/* CAN-8019: keep a shared artifact updated from each run. */}
             <AutomationArtifactRepublishField
               state={state}
               disabled={saving || formReadOnly}
@@ -1903,6 +2051,8 @@ export function ActivityFormBody({
                                 {row.key}
                               </span>
                               <span
+                                // Input values can carry the automation's prompt;
+                                // keys stay recorded.
                                 className={`${POSTHOG_REPLAY_BLOCK_CLASS} truncate fg-primary`}
                               >
                                 {row.value || '(empty)'}
@@ -1974,6 +2124,7 @@ export function ActivityFormBody({
             emptyMessage:
               'No compatible workflows. Choose another destination or create a compatible workflow.',
           }}
+          // A pipeline with no project discovers no project pipelines.
           cwd={
             isGlobalPipeline
               ? undefined
@@ -2000,8 +2151,14 @@ export function ActivityFormBody({
   );
 }
 
+/** The read-only schedule's pickers are disabled, so they never change. */
 function ignoreReadOnlyChange(): void {}
 
+/**
+ * One labelled field of the automation form. A single control takes the
+ * shared `FormField` through a render prop; a composite editor (buttons and
+ * fields together) is a named group with the same label.
+ */
 function Field({
   label,
   children,
@@ -2029,6 +2186,7 @@ function SegmentedControl<T extends string>({
   disabled = false,
 }: {
   label: string;
+  /** `undefined` renders with no segment selected (edit-only action types). */
   value: T | undefined;
   options: Array<{ label: string; value: T }>;
   onChange: (value: T) => void;

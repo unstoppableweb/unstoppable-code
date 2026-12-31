@@ -33,6 +33,7 @@ const KIND_LABELS: readonly { kind: UnifiedEntryKind; label: string }[] = [
   { kind: 'blueprint', label: 'Project template' },
 ];
 
+/** MarketplaceTypeLabel and CuratedSourceLabel: every kind, long text. */
 export function MarketplaceLabelsSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -67,6 +68,7 @@ export function MarketplaceLabelsSpecimen(): JSX.Element {
   );
 }
 
+/** McpConnectionStatusBadge: every status, with and without the provider suffix. */
 export function McpStatusSpecimen(): JSX.Element {
   return (
     <SpecimenPanel title="Cached connection health">
@@ -123,6 +125,7 @@ function Rows({ children }: { readonly children: JSX.Element }): JSX.Element {
   );
 }
 
+/** McpServerCardRow and McpRowSettings in every layout and destination. */
 export function McpServerCardRowSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -264,6 +267,7 @@ const SHARED_ROW = {
   canConnect: false,
 } as const satisfies Partial<McpServersSectionItem>;
 
+/** Shared connection rows: every state, both sharers, a long name. */
 const SHARED_CONNECTION_ROWS: readonly McpServersSectionItem[] = [
   {
     ...SHARED_ROW,
@@ -299,6 +303,7 @@ const SHARED_CONNECTION_ROWS: readonly McpServersSectionItem[] = [
   },
 ];
 
+/** McpServersSectionBody's shared connection rows (CAN-6246). */
 export function McpSharedConnectionRowsSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -313,6 +318,8 @@ export function McpSharedConnectionRowsSpecimen(): JSX.Element {
             loading={false}
             error={null}
             connectingKey={null}
+            // Feeds only the proxy toggle, which shared rows never show. The
+            // Storybook catalog builds this file without the renderer alias.
             brandAppName=""
             proxyLogo={null}
             onOpenDetails={noop}

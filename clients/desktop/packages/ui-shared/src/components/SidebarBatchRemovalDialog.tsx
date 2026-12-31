@@ -39,6 +39,7 @@ export type SidebarBatchRemovalDialogRowStatus =
   | 'failed'
   | 'skipped';
 
+/** Local work a row's removal takes with it, as the host reports it. */
 export interface SidebarBatchRemovalDialogLocalWork {
   readonly insertions?: number;
   readonly deletions?: number;
@@ -48,16 +49,21 @@ export interface SidebarBatchRemovalDialogLocalWork {
 
 export interface SidebarBatchRemovalDialogRow {
   readonly key: string;
+  /** The target's selection key; used to collapse retried attempts in summaries. */
   readonly targetKey?: string;
   readonly projectName: string;
   readonly label: string;
   readonly branchName?: string;
   readonly localWork?: SidebarBatchRemovalDialogLocalWork;
+  /** Results phase. */
   readonly status?: SidebarBatchRemovalDialogRowStatus;
+  /** The mode used for this attempt when it differs from the dialog-wide mode. */
   readonly removalMode?: SidebarBatchRemovalDialogMode;
+  /** Why the row failed or was skipped. */
   readonly reason?: string;
 }
 
+/** A selected row that can't be removed right now, with why. */
 export interface SidebarBatchRemovalDialogExcludedRow {
   readonly key: string;
   readonly projectName: string;
@@ -69,18 +75,34 @@ export interface SidebarBatchRemovalDialogExcludedRow {
 export interface SidebarBatchRemovalDialogProps {
   readonly mode: SidebarBatchRemovalDialogMode;
   readonly phase: SidebarBatchRemovalDialogPhase;
+  /** The rows the batch removes, in the order it runs them. */
   readonly rows: readonly SidebarBatchRemovalDialogRow[];
+  /** Listed under Not included; they don't count toward the title. */
   readonly excluded: readonly SidebarBatchRemovalDialogExcludedRow[];
+  /** One-line retention outcome for the included rows. */
   readonly retentionSummary: string;
   readonly retentionDetail: string;
+  /**
+   * The host's warning when included rows have local work, or its own
+   * wording for what the removal does with saved changes.
+   */
   readonly warning?: string;
+  /** Schedules the removal would break, shown above the rows. */
   readonly scheduleWarning?: ReactNode;
+  /** Keeps Confirm disabled while the host still reads those schedules. */
   readonly confirmPending?: boolean;
+  /**
+   * One keep-local-branch switch, applied to every included row. Without
+   * it the confirm offers one `Archive N <unit>` / `Delete N <unit>`.
+   */
   readonly branchChoice: boolean;
+  /** Names the rows in the title, the confirm, and the empty copy. */
   readonly unitLabel: SidebarBatchUnitLabel;
   readonly testId?: string;
   readonly onCancel: () => void;
+  /** `deleteBranch` is set only where `branchChoice` is offered. */
   readonly onConfirm: (deleteBranch?: boolean) => void;
+  /** Closes the results phase. */
   readonly onDone: () => void;
 }
 
@@ -191,6 +213,7 @@ function rowTargetKey(row: SidebarBatchRemovalDialogRow): string {
   return row.targetKey ?? row.key;
 }
 
+/** Latest attempt per target; older retries stay in the detail list only. */
 function latestAttemptRows(
   rows: readonly SidebarBatchRemovalDialogRow[],
 ): readonly SidebarBatchRemovalDialogRow[] {
@@ -259,6 +282,7 @@ function batchResultsCounts(
   };
 }
 
+/** Screen-reader summary while rows are still finishing. */
 function resultSummary(
   mode: SidebarBatchRemovalDialogMode,
   rows: readonly SidebarBatchRemovalDialogRow[],
@@ -435,6 +459,7 @@ interface ConfirmSummaryProps {
   readonly testId: string;
 }
 
+/** What the removal does: the warning and retention. */
 function ConfirmSummary({
   mode,
   nothingRemovable,
@@ -540,6 +565,7 @@ interface ConfirmActionsProps {
   readonly onConfirm: (deleteBranch?: boolean) => void;
 }
 
+/** Cancel, then one Archive/Delete action. */
 function ConfirmActions({
   mode,
   count,
@@ -579,6 +605,12 @@ function ConfirmActions({
   );
 }
 
+/**
+ * Bulk removal of sidebar rows (CAN-3975): worktrees, chats, or App Advisor
+ * entries. One confirm for the selection, then what happened to each row.
+ * Pure display; the rail runs the batch in the background and feeds each
+ * row's status back for the results.
+ */
 export function SidebarBatchRemovalDialog({
   mode,
   phase,
@@ -598,6 +630,8 @@ export function SidebarBatchRemovalDialog({
 }: SidebarBatchRemovalDialogProps): JSX.Element {
   const cancelRef = useRef<HTMLButtonElement | null>(null);
   const doneRef = useRef<HTMLButtonElement | null>(null);
+  // Confirm unmounts with the confirm phase; Done takes focus so it never
+  // falls to the page behind the modal.
   useEffect(() => {
     if (phase === 'results') doneRef.current?.focus();
   }, [phase]);
@@ -606,6 +640,8 @@ export function SidebarBatchRemovalDialog({
   const verb = mode === 'archive' ? 'Archive' : 'Delete';
   const count = rows.length;
   const nothingRemovable = count === 0;
+  // Rows with local work lead in the confirm, so the warning names what the
+  // user sees first. Results keep the batch's own order.
   const orderedRows =
     phase === 'confirm'
       ? [
@@ -623,6 +659,8 @@ export function SidebarBatchRemovalDialog({
     phase === 'results' ? resultsDialogLead(mode, unitLabel, rows) : undefined;
   const close = phase === 'results' ? onDone : onCancel;
   return (
+    // The dialog portals to <body>, but React still bubbles its clicks to the
+    // rail that opened it; stop them here so they never reach a row.
     <div className="contents" onClick={(event) => event.stopPropagation()}>
       <DialogModal
         title={title}
@@ -638,6 +676,7 @@ export function SidebarBatchRemovalDialog({
         onClose={close}
       >
         <div className="flex flex-col gap-4" data-phase={phase}>
+          {/* The results title changes as rows finish; read it out. */}
           <p role="status" className="sr-only">
             {phase === 'results' ? resultSummary(mode, rows) : ''}
           </p>

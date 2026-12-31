@@ -24,6 +24,7 @@ import {
   APP_ERROR_VIEW_POSTHOG_EVENT,
 } from '../app-error-telemetry';
 
+/** Events that follow Error reports rather than Usage analytics. */
 const POSTHOG_ERROR_EVENTS: ReadonlySet<string> = new Set([
   '$exception',
   APP_ERROR_POSTHOG_EVENT,
@@ -57,6 +58,13 @@ export function createPostHogRuntimeController(
   let autocaptureEnabled = false;
   const requestEpochs = new WeakMap<object, number>();
 
+  // posthog-js 1.434.8 checks consent at capture(), but not when a queued
+  // batch/retry is dispatched. These typed SDK seams cover batch flush,
+  // retries (including responses arriving after opt-out), and unload beacons.
+  // Keep the real-SDK Electron test when upgrading the pinned dependency.
+  // Batches can't be split by category, so the transport only blocks when
+  // both categories are off; `allowsEvent` filters at capture time and any
+  // narrowing bumps the epoch so earlier batches are dropped.
   const allowsRequest = (request: { data?: unknown }): boolean => {
     if (draining || (!captureEnabled && !errorCaptureEnabled)) return false;
     const data = request.data;
@@ -67,6 +75,7 @@ export function createPostHogRuntimeController(
     }
     return true;
   };
+  // Preserve exact method identity so disposal can undo this SDK patch.
   // eslint-disable-next-line @typescript-eslint/unbound-method
   const send = sdk._send_request;
   const guardedSend: typeof sdk._send_request = (request): void => {
@@ -104,6 +113,9 @@ export function createPostHogRuntimeController(
     }
   };
 
+  // The SDK re-reads autocapture options on every click and starts or stops
+  // dead-click observation and heatmap listeners on each set_config. Turning
+  // heatmaps off discards their unsent buffer.
   const publishConfig = (): void => {
     sdk.set_config({
       session_recording: { ...pinnedOptions, sampleRate: sessionRate / 100 },
@@ -115,6 +127,8 @@ export function createPostHogRuntimeController(
     });
   };
 
+  // Only the recorder receives this response. Other SDK products/config
+  // are unaffected.
   const sendRecorderRemoteConfig = (
     sessionRecording: RemoteConfig['sessionRecording'],
   ): void => {
@@ -136,6 +150,7 @@ export function createPostHogRuntimeController(
   };
 
   const startReplay = (): void => {
+    // The SDK persists this response, then samples the persisted local rate.
     supplyReplayConfig();
     sdk.startSessionRecording();
   };
@@ -153,18 +168,26 @@ export function createPostHogRuntimeController(
     publishConfig();
     keepReplayCurrent();
   };
+  // Register before startReplay installs the recorder's own rotation listener.
   const unsubscribeSession = sdk.onSessionId(handleNewSession);
   const unsubscribeAdopted = onAdopted?.(handleNewSession);
 
   const stopReplay = (): void => {
+    // Unlike stop(), this discards pending compression work.
     sendRecorderRemoteConfig(false);
     sdk.stopSessionRecording();
   };
 
   const update = (flags?: PostHogRuntimeFlags): void => {
     const next = resolvePostHogRuntimePolicy(config, flags);
+    // Replay turning off drops the recordings already queued, like a category.
+    // The drain can't split batches, so it also drops queued product and
+    // error events: deliberate, and safe in the direction that matters.
     const replayNarrowed =
       captureEnabled && sessionRate > 0 && next.sessionReplaySampleRate === 0;
+    // Publish lower caps immediately; the SDK retains its sampling decision
+    // until the next session. Zero additionally stops an active recording.
+    // Higher caps wait for the next session.
     sessionRate = Math.min(sessionRate, next.sessionReplaySampleRate);
     policy = next;
     autocaptureEnabled = next.autocaptureEnabled;
@@ -177,8 +200,12 @@ export function createPostHogRuntimeController(
     errorCaptureEnabled = next.errorCaptureEnabled;
     publishConfig();
     if (narrowed) {
+      // Queued batches can't be split by category: drop both kinds.
       epoch++;
       if (!captureEnabled) stopReplay();
+      // unload empties the queues by beaconing them synchronously, building
+      // fresh batch objects the epoch check has never seen; refuse every
+      // dispatch while it runs so the guards above discard them.
       draining = true;
       try {
         sdk._requestQueue?.unload();

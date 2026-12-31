@@ -1,45 +1,43 @@
+/**
+ * Bot modes (CAN-10151): main's one read of a Bot's effective mode, for
+ * enforcement (S3/S4) and instructions (S5). It reads the stored values on
+ * every call (nothing is cached) and decides through `resolveBotMode`, the
+ * one resolver in `@canopy/protocol/bots/bot-mode`.
+ *
+ * Callers pass the workspace context current at the action and resolve again
+ * at the write or send: a context change between two calls is seen by the
+ * second. A stored value that cannot be read is not set, so the mode falls
+ * through to the next source; `source` says which one decided. An
+ * organization policy that cannot be read is `UNKNOWN_ORG_BOT_MODE_POLICY`.
+ */
 import {
-  parseStoredBotMode,
+  parseBotMode,
   resolveBotMode,
   UNKNOWN_ORG_BOT_MODE_POLICY,
   type BotMode,
-  type BotModeResolverInput,
   type EffectiveBotMode,
   type OrgBotModePolicy,
 } from '@canopy/protocol/bots/bot-mode';
 import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
-import type { PreferencesData } from '@canopy/desktop-shared/types';
-import {
-  arePreferencesUnconfirmed,
-  peekPreferencesLoadError,
-  readPreferencesFile,
-  readPreferencesFileDetailed,
-} from '../lib/preferences-store';
-import { logMainProcessWarn } from '../lib/main-process-logging';
+import { readPreferencesFile } from '../lib/preferences-store';
 import { readBotSettings } from './bot-settings';
 
 export interface BotModeReaders {
+  /** The Bot's own mode as stored (`null` or garbage is "use default"). */
   readonly readBotMode: (botId: BotId) => Promise<unknown>;
+  /** The person's default as stored. */
   readonly readPersonalDefault: () => Promise<unknown>;
+  /** The organization's policy, validated. Rejects when it can't be read. */
   readonly readOrgPolicy: (organizationId: string) => Promise<OrgBotModePolicy>;
-  readonly isLimitKnown: (botId: BotId) => Promise<boolean>;
 }
 
-export function shareRunningRead<T>(
-  running: Map<string, Promise<T>>,
-  key: string,
-  read: () => Promise<T>,
-): Promise<T> {
-  const current = running.get(key);
-  if (current !== undefined) return current;
-  const started = read().finally(() => running.delete(key));
-  running.set(key, started);
-  return started;
-}
-
-const runningPolicyReads = new Map<string, Promise<OrgBotModePolicy>>();
-
+/**
+ * The organization's default and maximum Bot mode (CAN-10152), read through
+ * the signed-in account's member config read. Signed out, offline or any
+ * failed read rejects: the policy is unknown, not "not set". Loaded lazily so
+ * this module stays light for its callers.
+ */
 export async function readSignedInOrgBotModePolicy(
   organizationId: string,
 ): Promise<OrgBotModePolicy> {
@@ -51,95 +49,47 @@ export async function readSignedInOrgBotModePolicy(
     ]);
   const accountId = (await getCanopyCloudCredentials()).account?.id;
   if (!accountId) throw new Error('Signed-in account required.');
-  return shareRunningRead(
-    runningPolicyReads,
-    `${accountId}\n${organizationId.toLowerCase()}`,
-    async () =>
-      settingsClient.readOrgBotModePolicy(
-        await settingsSession.acquireSettingsBridgeSession(accountId),
-        organizationId,
-      ),
-  );
+  const session = await settingsSession.acquireSettingsBridgeSession(accountId);
+  return settingsClient.readOrgBotModePolicy(session, organizationId);
 }
 
-async function readPreferenceMode(
-  key: 'appAdvisorBotMode' | 'defaultBotMode',
-): Promise<BotMode | undefined> {
-  const mode = parseStoredBotMode((await readPreferencesFile())[key]);
-  if (
-    mode === undefined &&
-    (arePreferencesUnconfirmed() || peekPreferencesLoadError() !== null)
-  )
-    throw new Error('Preferences could not be read.');
-  return mode;
-}
-
+/**
+ * CAN-10427: the Orchestrator's own mode as stored; `undefined` when not
+ * set. It has no settings file, so it keeps it in the `appAdvisorBotMode`
+ * preference, which only `saveOrchestratorBotMode` writes.
+ */
 export async function readOrchestratorBotMode(): Promise<BotMode | undefined> {
-  return readPreferenceMode('appAdvisorBotMode');
+  return parseBotMode((await readPreferencesFile()).appAdvisorBotMode);
 }
 
+/**
+ * A custom Bot's mode is in its settings file; the Orchestrator, which has
+ * none, keeps its own in preferences (CAN-10427).
+ */
 async function readStoredBotMode(botId: BotId): Promise<unknown> {
   if (botId === APP_ADVISOR_BOT_ID) return readOrchestratorBotMode();
   return (await readBotSettings(botId)).botMode;
 }
 
-export const DEFAULT_BOT_MODE_READERS: BotModeReaders = {
+const DEFAULT_READERS: BotModeReaders = {
   readBotMode: readStoredBotMode,
-  readPersonalDefault: () => readPreferenceMode('defaultBotMode'),
+  readPersonalDefault: async () => (await readPreferencesFile()).defaultBotMode,
   readOrgPolicy: readSignedInOrgBotModePolicy,
-  isLimitKnown: async (botId) =>
-    (await import('./bot-owner-scope')).isBotModeLimitKnown(botId),
 };
 
-async function readStrictModePreferences(): Promise<PreferencesData> {
-  const { preferences, authority } = await readPreferencesFileDetailed();
-  if (authority === 'unreadable')
-    throw new Error('The saved Bot approval preferences could not be read.');
-  return preferences;
-}
-
-export const STRICT_BOT_MODE_READERS: BotModeReaders = {
-  ...DEFAULT_BOT_MODE_READERS,
-  readBotMode: async (botId) => {
-    if (botId === APP_ADVISOR_BOT_ID)
-      return (await readStrictModePreferences()).appAdvisorBotMode;
-    const { getBotSettingsInDaemon } = await import('../lib/daemon-bots-route');
-    return (await getBotSettingsInDaemon({ botId })).botMode;
-  },
-  readPersonalDefault: async () =>
-    (await readStrictModePreferences()).defaultBotMode,
-};
-
-interface StoredModeRead {
-  readonly value: unknown;
-  readonly failed: boolean;
-}
-
-async function readStoredMode(
-  read: () => Promise<unknown>,
-  strictPolicy = false,
-): Promise<StoredModeRead> {
+/** A read that fails is "not set", like a garbled value. */
+async function readOrNotSet<T>(read: () => Promise<T>): Promise<T | undefined> {
   try {
-    return { value: await read(), failed: false };
-  } catch (error) {
-    if (strictPolicy) throw error;
-    logMainProcessWarn('[bots] stored mode not read', error);
-    return { value: undefined, failed: true };
+    return await read();
+  } catch {
+    return undefined;
   }
 }
 
-async function isLimitKnown(
-  botId: BotId,
-  readers: BotModeReaders,
-): Promise<boolean> {
-  try {
-    return await readers.isLimitKnown(botId);
-  } catch (error) {
-    logMainProcessWarn('[bots] organization mode limit not known', error);
-    return false;
-  }
-}
-
+/**
+ * A policy that can't be read is unknown, not "not set": it caps the mode at
+ * the built-in default (`UNKNOWN_ORG_BOT_MODE_POLICY`), never autopilot.
+ */
 async function readOrgPolicyOrUnknown(
   read: () => Promise<OrgBotModePolicy>,
 ): Promise<OrgBotModePolicy> {
@@ -153,36 +103,23 @@ async function readOrgPolicyOrUnknown(
 export async function getEffectiveBotMode(
   botId: BotId,
   context: WorkspaceContext,
-  readers: BotModeReaders | undefined = undefined,
-  options: {
-    readonly strictOrgPolicy?: boolean;
-    readonly strictPolicy?: boolean;
-  } = {},
+  readers: BotModeReaders = DEFAULT_READERS,
+  /**
+   * Rejects when the organization's policy can't be read, instead of capping
+   * at the unknown policy: for a caller that must not act on a guess.
+   */
+  options: { readonly strictOrgPolicy?: boolean } = {},
 ): Promise<EffectiveBotMode> {
-  const { strictPolicy } = options;
-  const source =
-    readers ??
-    (strictPolicy ? STRICT_BOT_MODE_READERS : DEFAULT_BOT_MODE_READERS);
   const [botMode, personalDefault, orgPolicy] = await Promise.all([
-    readStoredMode(() => source.readBotMode(botId), strictPolicy),
-    readStoredMode(() => source.readPersonalDefault(), strictPolicy),
+    readOrNotSet(() => readers.readBotMode(botId)),
+    readOrNotSet(() => readers.readPersonalDefault()),
     context.kind === 'organization'
-      ? strictPolicy || options.strictOrgPolicy === true
-        ? source.readOrgPolicy(context.organizationId)
+      ? options.strictOrgPolicy === true
+        ? readers.readOrgPolicy(context.organizationId)
         : readOrgPolicyOrUnknown(() =>
-            source.readOrgPolicy(context.organizationId),
+            readers.readOrgPolicy(context.organizationId),
           )
       : Promise.resolve(undefined),
   ]);
-  const input: BotModeResolverInput = {
-    context,
-    botMode: botMode.value,
-    personalDefault: personalDefault.value,
-    orgPolicy,
-    readFailed: botMode.failed || personalDefault.failed,
-  };
-  const effective = resolveBotMode(input);
-  if (effective.source !== 'built-in' || (await isLimitKnown(botId, source)))
-    return effective;
-  return resolveBotMode({ ...input, readFailed: true });
+  return resolveBotMode({ context, botMode, personalDefault, orgPolicy });
 }

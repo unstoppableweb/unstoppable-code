@@ -1,3 +1,4 @@
+/** Renderer-only file-open intent; it carries no persisted state or transport. */
 export interface FilePanelOpenIntent {
   readonly worktreeKey: string;
   readonly fileTabId: string;

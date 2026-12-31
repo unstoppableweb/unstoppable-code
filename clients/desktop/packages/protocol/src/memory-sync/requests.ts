@@ -79,6 +79,10 @@ export const MemoryProjectSettingResponseSchema = z.strictObject({
   mode: MemorySyncModeSchema,
 });
 
+/**
+ * Every project the account chose a mode for (design §22). A project not
+ * listed follows the account's `defaultProjectScope`.
+ */
 export const MemoryProjectSettingListResponseSchema = z.strictObject({
   projects: z
     .array(MemoryProjectSettingResponseSchema)
@@ -140,6 +144,11 @@ export const MemoryScopeResolveResponseSchema = z.strictObject({
   created: z.boolean(),
 });
 
+/**
+ * One page of a snapshot pinned at `revision` and `cursor`: the documents at
+ * that revision and the notes pending at that cursor. After the last page the
+ * replica pulls changes from `cursor`.
+ */
 export const MemorySnapshotPageSchema = z.strictObject({
   scopeId: MemoryScopeIdSchema,
   revision: MemoryRevisionSchema,
@@ -150,10 +159,18 @@ export const MemorySnapshotPageSchema = z.strictObject({
 });
 export type MemorySnapshotPage = z.output<typeof MemorySnapshotPageSchema>;
 
+/** The UTF-8 length of a value's JSON encoding, as a page is measured. */
 export function memorySyncJsonBytes(value: unknown): number {
   return new TextEncoder().encode(JSON.stringify(value)).length;
 }
 
+/**
+ * Whether a server filling a changes page adds an entry of `entryBytes`
+ * encoded bytes to a page that already holds `entryCount` entries totalling
+ * `entriesBytes`. The first entry of a page always goes in, so every accepted
+ * revision can be delivered; later entries only while the page stays within
+ * `changesPageTargetBytes`.
+ */
 export function memoryChangesPageHasRoom(
   page: { readonly entryCount: number; readonly entriesBytes: number },
   entryBytes: number,
@@ -169,6 +186,11 @@ export function memoryChangesPageHasRoom(
   );
 }
 
+/**
+ * A page is within the target, or holds a single entry within the hard
+ * maximum. The hard maximum is derived from the commit request maximum, so a
+ * revision the server accepted always fits one page.
+ */
 export function isMemoryChangesPageWithinBytes(page: {
   readonly changes: readonly unknown[];
 }): boolean {
@@ -207,6 +229,11 @@ export type MemoryChangePageProblem =
   | 'change_after_next_cursor'
   | 'empty_page_with_more';
 
+/**
+ * Checks a page against the cursor it was requested with. A replica that
+ * applied a page failing these checks could skip or replay changes, so any
+ * problem means: stop, and take a snapshot.
+ */
 export function checkMemoryChangesPage(
   requestCursor: string,
   page: MemoryChangesPage,
@@ -398,6 +425,12 @@ export const MemoryCommitRequestSchema = z
       inputHash: MemorySha256Schema.nullable(),
       consolidation: MemoryConsolidationMeasurementSchema.optional(),
     }),
+    /**
+     * Topics this commit deletes because nothing used them (design §15).
+     * The server refuses the commit with `memory_notes_changed` when any of
+     * them was used since the usage aggregate the holder pruned from, so a
+     * use from another device after the lease grant keeps the topic.
+     */
     prunedTopicPaths: z
       .array(MemoryDocumentPathSchema)
       .max(MEMORY_SYNC_LIMITS.commitChangesMax)

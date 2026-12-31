@@ -14,6 +14,7 @@ export function isW5FileConflict(value: unknown): value is W5FileConflict {
   );
 }
 
+/** Persisted evidence is untrusted. Missing or unsupported fields prove nothing. */
 export function isCleanConflictEvidence(
   value: unknown,
 ): value is { conflicts: W5FileConflict[]; written: string[] } {
@@ -30,9 +31,15 @@ export function isCleanConflictEvidence(
   );
 }
 
+/** An OS error a write can hit and later succeed past, once space or handles free up. */
 const TRANSIENT_WRITE_ERROR =
   /^(?:ENOSPC|EDQUOT|EIO|EMFILE|ENFILE|EAGAIN|EBUSY): /;
 
+/**
+ * Persisted evidence of an apply that stopped on a transient I/O error before
+ * it wrote any file and found no conflict (CAN-5680). Nothing reached the
+ * files, so applying the commit again is the same as its first attempt.
+ */
 export function isTransientUnwrittenFailureEvidence(
   value: unknown,
 ): value is { conflicts: []; written: []; error: string } {
@@ -50,6 +57,7 @@ export function isTransientUnwrittenFailureEvidence(
   );
 }
 
+/** Only the unscoped list repository uses this operation; it never reserves effects. */
 export const W5_LAUNCH_HEAL_OPERATIONS: readonly string[] = [
   'w5.worktree_list.write',
 ];

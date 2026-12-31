@@ -3,6 +3,7 @@ import { desktopExecutionSecretReader } from './reader';
 
 let grants: ExecutionSecretGrants | null = null;
 
+/** The desktop's execution secret grants; Electron main is the owner until V6. */
 export function getDesktopExecutionSecrets(): ExecutionSecretGrants {
   return (grants ??= new ExecutionSecretGrants({
     reader: desktopExecutionSecretReader,

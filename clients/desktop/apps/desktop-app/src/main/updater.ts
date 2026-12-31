@@ -1,6 +1,6 @@
 import { load } from 'js-yaml';
 import { join } from 'node:path';
-import { app, autoUpdater as nativeUpdater } from 'electron';
+import { app } from 'electron';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import { linuxUpdateCopy } from '@canopy/desktop-shared/lib/linux-update-copy';
@@ -70,7 +70,6 @@ import {
   getBrandUpdateChannelFilename,
   getBrandUpdateChannelName,
 } from './updater/brand-github-provider';
-import { downloadUntilMacCanInstall } from './updater/mac-native-update';
 import { sendToWindow, type SendableBrowserWindow } from './lib/window-send';
 import { getCanopyReleaseFlavor } from './lib/app-identity';
 import { isLocalOnlyBuild, isSelfHostBuild } from './local-only/profile';
@@ -83,6 +82,8 @@ import {
   subscribeChatSessionActivity,
 } from '@canopy/core-runtime/node/agent/session';
 
+// Accessing electron-updater.autoUpdater constructs a native installer. Linux
+// must never access that getter, including at module load or shutdown.
 function getAutoUpdater(): typeof electronUpdater.autoUpdater {
   ensureDistributionAllowsUpdates();
   if (hostPlatformOperatingSystem() === 'linux')
@@ -98,10 +99,19 @@ const STABLE_UPDATE_ERROR = `${BRAND.displayName} updates are temporarily unavai
 const STABLE_FEED_UNCONFIGURED_ERROR = `${BRAND.displayName} updates are not configured for this build.`;
 const UNPACKAGED_BUILD_ERROR = `App updates are only available in packaged ${BRAND.displayName} builds.`;
 const SOURCE_BUILD_UPDATE_ERROR = `App updates are disabled in source-built ${BRAND.displayName}. Rebuild from source to update.`;
+// Local-only builds (docs/local-only-build.md) are source builds with every
+// hosted service off, including the update feed.
 const LOCAL_ONLY_BUILD_UPDATE_ERROR = `App updates are off in a local-only ${BRAND.displayName} build. Rebuild from source to update.`;
+// The distribution identity is bundled at compile time. A runtime environment
+// variable must never turn a source installation into an official updater client.
 const IS_SOURCE_BUILD =
   typeof __CANOPY_SOURCE_BUILD__ === 'boolean' && __CANOPY_SOURCE_BUILD__;
 
+/**
+ * A source installation, or a self-host build (always built from source and
+ * pointed at the operator's own server). Both report the `source_build`
+ * reason; self-host adds no reason code, so Remote Control is unchanged.
+ */
 function isSourceDistribution(): boolean {
   return IS_SOURCE_BUILD || isSelfHostBuild();
 }
@@ -142,6 +152,7 @@ interface UpdaterOptions {
     'onObserved' | 'onDetected' | 'onBaselineRestored' | 'dispose'
   >;
   isPackageTransactionRunning?: () => boolean;
+  /** Host supplies the routed terminal port without loading the PTY graph here. */
   startPackageTransactionTracking?: (
     processNames: readonly string[],
     onReadinessChange: () => void,
@@ -162,6 +173,10 @@ let startupTimer: ReturnType<typeof setTimeout> | null = null;
 let periodicTimer: ReturnType<typeof setInterval> | null = null;
 let deferredInstallIdleTimer: ReturnType<typeof setTimeout> | null = null;
 let checkInFlight: Promise<void> | null = null;
+// The check behind checkInFlight: whether a manual request started or joined
+// it, whether it replaces a result a package rollback invalidates (targeted
+// version checks do not), and the package epoch its current Linux attempt
+// captured after the preflight.
 type UpdateCheckRun = {
   manual: boolean;
   replacesInvalidated: boolean;
@@ -169,8 +184,6 @@ type UpdateCheckRun = {
 };
 let activeCheck: UpdateCheckRun | null = null;
 let downloadInFlight: Promise<void> | null = null;
-let macDownloadedInfo: UpdaterInfoLike | null = null;
-let macInstallsOnQuit = false;
 let installInFlight: Promise<void> | null = null;
 let unsubscribeChatSessionActivity: (() => void) | null = null;
 let activeTargetUpdate: TargetUpdateInfo | null = null;
@@ -188,9 +201,21 @@ let linuxInstalledPackageWatchStart: Promise<void> | null = null;
 let stopLinuxInstalledPackageRegistration: (() => void) | null = null;
 let startPackageTransactionTracking: UpdaterOptions['startPackageTransactionTracking'];
 let stopPackageTransactionTracking: (() => void) | null = null;
+/**
+ * Cached GitHub token used to configure the electron-updater feed URL.
+ * Resolving the token can shell out to `gh` and inspect the keychain, which
+ * is slow enough to be visibly painful before each check/download. We keep
+ * the resolved token across calls and only re-resolve after an explicit
+ * invalidation (e.g. an auth error from the updater).
+ */
 let cachedGitHubToken: string | null = null;
 let configuredGitHubFeedKey: string | null = null;
 let stableFeedConfigured = false;
+/**
+ * Latest renderer-reported busy state. `true` means at least one agent has an
+ * in-flight turn. Defaults to `true` at startup so we never trigger a deferred
+ * install before the renderer has had a chance to report.
+ */
 let rendererBusy = true;
 const stateListeners = new Set<() => void>();
 
@@ -267,6 +292,10 @@ function ensureTargetedUpdatesSupported(): void {
   }
 }
 
+/**
+ * On Linux the installed package architecture, not the process, names the
+ * feed (`latest-linux.yml` for x64, `latest-linux-arm64.yml` for arm64).
+ */
 function getExpectedGitHubMetadataAssetName(
   linuxArchitecture: LinuxPackageArchitecture | null = null,
 ): string {
@@ -354,17 +383,26 @@ function isStrictTargetTagForCurrentFlavor(tag: string): boolean {
       : false;
 }
 
+/**
+ * The oldest release a targeted update may install, by flavor. CAN-4735:
+ * builds before v1.24.0 read version 2 annotation files as empty and replace
+ * them on their first write. internal-514 is the first internal build with
+ * v1.24.0's code.
+ */
 const TARGET_UPDATE_SUPPORT_FLOOR = {
   internal: { tag: 'internal-514', label: 'internal-514' },
   rc: { tag: 'v1.24.0-rc.1', label: '1.24.0' },
 } as const;
 
+/** The floor `tag` is below, or `null` when it is a supported target. */
 function supportFloorAbove(tag: string): string | null {
   if (RELEASE_FLAVOR !== 'internal' && RELEASE_FLAVOR !== 'rc') return null;
   const floor = TARGET_UPDATE_SUPPORT_FLOOR[RELEASE_FLAVOR];
+  // A tag that can't be compared is refused, not installed.
   return (compareTargetVersions(tag, floor.tag) ?? -1) < 0 ? floor.label : null;
 }
 
+/** A target below the support floor; every platform shows its message. */
 class SupportFloorError extends Error {}
 
 function isReleaseForCurrentFlavor(release: GitHubReleaseApiInfo): boolean {
@@ -417,6 +455,8 @@ function sendToRenderer(event: UpdateEvent): void {
 
 function setState(nextState: UpdateState, event?: UpdateEvent): void {
   const wasPending = updateState.installPending ?? false;
+  // Only a suspended Linux package relaunch retains intent outside downloaded.
+  // Every other transition keeps the existing implicit cancellation behavior.
   const suspendedPackage =
     nextState.phase === 'idle' && hasLinuxInstalledUpdate(nextState);
   if (nextState.phase !== 'downloaded' && !suspendedPackage && wasPending) {
@@ -463,6 +503,8 @@ function isDeferredInstallReady(): boolean {
     (!hasLinuxInstalledUpdate() ||
       linuxInstalledPackageWatch?.isRelaunchReady() === true) &&
     !rendererBusy &&
+    // Main includes live non-ambient provider background work and delegations,
+    // even after the renderer settles the foreground turn.
     !hasActiveChatWork() &&
     !isWorkflowDirty() &&
     !isPackageTransactionRunning()
@@ -484,6 +526,7 @@ function maybeRunDeferredInstall(): void {
       return;
     }
     void runInstallUpdate('deferred').catch((error: unknown) => {
+      // The updater state/event already captures the failure.
       reportUpdaterFailure('install_deferred', error);
     });
   }, DEFERRED_INSTALL_IDLE_DEBOUNCE_MS);
@@ -497,6 +540,8 @@ async function runInstallUpdate(
   const linuxRelaunch = hasLinuxInstalledUpdate();
   const generation = updaterGeneration;
   if (linuxRelaunch) {
+    // Re-check at the handoff, outside handleUpdaterError: safety refusals
+    // must leave the relaunch prompt and any queued restart intact.
     const blocked = linuxRelaunchBlockReason();
     if (blocked) {
       if (source === 'deferred') return;
@@ -510,6 +555,8 @@ async function runInstallUpdate(
 
   const installation = (async (): Promise<void> => {
     if (linuxRelaunch) {
+      // Keep the captured route: a baseline/unsettled callback may withdraw
+      // downloaded while this async read runs. Never fall into an installer.
       const result = await linuxInstalledPackageWatch?.readNow();
       const blocked =
         generation !== updaterGeneration
@@ -518,9 +565,13 @@ async function runInstallUpdate(
             (result !== 'installed-changed' || !hasLinuxInstalledUpdate()
               ? linuxUpdateCopy(BRAND, RELEASE_FLAVOR).relaunchWaitForPackage
               : null));
+      // Safety refusals are not installer errors and must not discard intent.
       if (blocked) {
         if (source === 'deferred') return;
         if (generation === updaterGeneration) {
+          // Core already returned its running receipt. A safety refusal is
+          // not an installer failure: acknowledge it with the actual ready
+          // or withdrawn snapshot, preserving any queued relaunch intent.
           const state: UpdateState = { ...updateState, message: blocked };
           setState(state, { type: 'install-refused', state });
         }
@@ -534,6 +585,8 @@ async function runInstallUpdate(
         app.relaunch();
         if (beforeInstallUpdate) await beforeInstallUpdate();
         app.quit();
+        // quit begins an asynchronous lifecycle. Consume this queued handoff
+        // before a late package poll or activity event can schedule it again.
         setInstallPending(false);
         return;
       }
@@ -550,6 +603,8 @@ async function runInstallUpdate(
   try {
     await installation;
   } finally {
+    // A handoff can finish synchronously when no cleanup hook was supplied.
+    // Clear only after assigning the flight, never inside its IIFE.
     if (installInFlight === installation) {
       installInFlight = null;
       if (linuxRelaunch && generation === updaterGeneration)
@@ -588,8 +643,12 @@ type UpdaterFailureStage =
   | 'event_error';
 
 const reportedUpdaterFailures = new Set<string>();
+/** electron-updater emits `error` and rejects with the same error object, so
+ * one failure is reported under the first stage that sees it. */
 const reportedUpdaterErrors = new WeakSet<object>();
 
+/** Report a background updater failure once per session per stage and closed
+ * Windows code. Only the fixed source and frames leave, never the message. */
 function reportUpdaterFailure(
   stage: UpdaterFailureStage,
   error: unknown,
@@ -604,7 +663,9 @@ function reportUpdaterFailure(
   reportedUpdaterFailures.add(source);
   try {
     reportMainAppError(error, { source });
-  } catch {}
+  } catch {
+    // Reporting must never change updater behavior.
+  }
 }
 
 function handleUpdaterError(
@@ -618,6 +679,8 @@ function handleUpdaterError(
     shouldMaskStableBackendError(resolvedMessage) &&
     windowsUpdateErrorMessage(error) === null;
   const message = shouldMask ? STABLE_UPDATE_ERROR : resolvedMessage;
+  // Force a fresh token resolve on the next attempt so an expired or revoked
+  // token doesn't keep returning cached failures.
   invalidateGitHubAuthCache();
   setState(
     {
@@ -670,6 +733,11 @@ interface LinuxPackageInstall {
   source: PackageManagedLinuxInstallSource;
 }
 
+/**
+ * Resolves the install source and package architecture once per operation;
+ * callers thread them through every release decision so one check never
+ * mixes architectures.
+ */
 async function ensureLinuxPackage(): Promise<LinuxPackageInstall> {
   const source = app.isPackaged
     ? await detectLinuxInstallSource(linuxInstallRoots())
@@ -688,6 +756,7 @@ async function ensureLinuxPackage(): Promise<LinuxPackageInstall> {
   return { architecture, source };
 }
 
+/** The package manager, not this app, chooses which version gets installed. */
 function refusePackageManagerTarget(install: LinuxPackageInstall): void {
   if (install.source.kind === 'pacman')
     throw new UnsupportedLinuxUpdateError(
@@ -712,6 +781,7 @@ async function linuxUpdateInfo(
   };
 }
 
+/** Includes suspended candidates so their local intent survives feed checks. */
 function hasLinuxInstalledUpdate(state: UpdateState = updateState): boolean {
   return (
     hostPlatformOperatingSystem() === 'linux' &&
@@ -816,6 +886,8 @@ async function startLinuxInstalledPackageWatch(): Promise<void> {
         { type: 'downloaded', info },
       );
       notificationCandidate = { rawVersion, version: info.version };
+      // The renderer's downloaded event cannot carry pending across a
+      // suspended snapshot with info. Restore its queued badge explicitly.
       if (wasSuspended && updateState.installPending)
         sendToRenderer({ type: 'install-pending', pending: true });
     },
@@ -826,13 +898,23 @@ async function startLinuxInstalledPackageWatch(): Promise<void> {
       setInstallPending(false);
       setState({ phase: 'idle' });
       installedUpdateNotifier?.onBaselineRestored();
+      // Existing cancellation event also invalidates the renderer's installed
+      // prompt. Send after idle (even if never queued) so getState sees reset.
       sendToRenderer({ type: 'install-pending', pending: false });
+      // An update check in flight handles this itself: one still in its
+      // preflight publishes a fresh result, and one past it discards its
+      // pre-restoration result and runs the replacement inside the same
+      // check, so its callers settle with that outcome (startUpdateCheck).
       if (activeCheck?.replacesInvalidated) return;
+      // Otherwise let any targeted check retire, then start a fresh check
+      // instead of coalescing onto checkInFlight.
       const pendingCheck = checkInFlight;
       void (async (): Promise<void> => {
         try {
           await pendingCheck;
-        } catch {}
+        } catch {
+          // The old check owns its own error report.
+        }
         if (generation === updaterGeneration) await runAutomaticCheck();
       })().catch((error: unknown) => {
         reportUpdaterFailure('check_periodic', error);
@@ -854,8 +936,12 @@ async function startLinuxInstalledPackageWatch(): Promise<void> {
           message: linuxUpdateCopy(BRAND, RELEASE_FLAVOR)
             .relaunchWaitForPackage,
         });
+        // As on baseline restoration, invalidate the old renderer prompt.
+        // Main/core retain pending intent in the authoritative idle snapshot.
         sendToRenderer({ type: 'install-pending', pending: false });
       }
+      // Keep the candidate for unchanged rechecks: a pending preference read
+      // may have deferred its decision while package readiness was unsettled.
       if (candidate !== null && isInstalledUpdateRelaunchReady()) {
         void installedUpdateNotifier?.onDetected(
           candidate.rawVersion,
@@ -880,6 +966,7 @@ function ensureLinuxInstalledPackageWatch(): Promise<void> {
         logMainProcessWarn('Installed package watcher could not start', error);
       })
       .finally(() => {
+        // Keep update checks as a secondary registration retry path.
         if (generation === updaterGeneration && !linuxInstalledPackageWatch)
           linuxInstalledPackageWatchStart = null;
       });
@@ -922,6 +1009,8 @@ async function checkPacmanRepository(
   let result: PacmanRepositoryResult;
   let available: boolean | undefined;
   try {
+    // Neither the repository reader nor OpenPGP is loaded on other platforms
+    // or install sources. The version helpers are pure but share this lazy path.
     const reader = await import('./updater/linux-pacman-repository');
     if (stale()) return 'stale';
     const version = await import('./updater/pacman-version');
@@ -1007,8 +1096,13 @@ async function checkLinuxUpdates(
   request?: TargetUpdateRequest,
   generation = updaterGeneration,
 ): Promise<void> {
+  // Local package state must win before even a checking event is emitted.
+  // Keep this outside the feed-error catch so a relaunch refusal stays ready.
   await readLinuxInstalledPackage();
   if (generation !== updaterGeneration || hasLinuxInstalledUpdate()) return;
+  // Capture the epoch only after the preflight. A rollback it observed has
+  // already reset the state, and this request must still run; later package
+  // changes invalidate the discovery below.
   const packageEpoch = linuxInstalledPackageEpoch;
   if (activeCheck) activeCheck.packageEpoch = packageEpoch;
   const stale = (): boolean =>
@@ -1201,6 +1295,7 @@ function releaseMatchesQuery(
 
 const MAX_LINUX_RELEASE_PAGES = 10;
 
+/** GitHub's publication order is not version order. Scan before selecting. */
 async function findLatestLinuxTargetRelease(
   architecture: LinuxPackageArchitecture,
 ): Promise<TargetUpdateVersionItem | null> {
@@ -1225,6 +1320,7 @@ async function findLatestLinuxTargetRelease(
     if (result.nextCursor === null) return latest;
     page = result.nextCursor;
   }
+  // An incomplete scan cannot establish the highest compatible version.
   throw new Error(linuxUpdateCopy(BRAND, RELEASE_FLAVOR).unavailable);
 }
 
@@ -1273,6 +1369,7 @@ async function listTargetUpdateVersionsImpl(
         'release-list',
       );
     } catch (error) {
+      // Keep what earlier pages found; the cursor retries the failed page.
       if (items.length > 0) return { items, nextCursor: String(page) };
       throw error;
     }
@@ -1295,6 +1392,11 @@ async function listTargetUpdateVersionsImpl(
       }
     }
     nextCursor = result.nextCursor;
+    // Releases come newest first, so a page wholly below the floor ends this
+    // scan; the cursor still lets Load more pass an out-of-order old-line
+    // page. A page with none of this flavor's releases says nothing. A search
+    // that has found nothing keeps scanning within the loop's bounds, so a
+    // match past an old-line page doesn't come back as an empty result.
     if (
       inFlavor > 0 &&
       belowFloor === inFlavor &&
@@ -1323,6 +1425,7 @@ async function getTargetReleaseInfo(
   }
   const floor = supportFloorAbove(normalizedTag);
   if (floor !== null) {
+    // "File comments" is the UI's name for the annotations those builds overwrite.
     throw new SupportFloorError(
       `Couldn't switch to ${normalizedTag}. Versions before ${floor} can lose your file comments, so choose ${floor} or newer.`,
     );
@@ -1424,11 +1527,19 @@ async function shouldAutoDownloadUpdates(): Promise<boolean> {
   }
 }
 
+/**
+ * Automatic checks follow the "Check for updates automatically" preference,
+ * read on every timer tick so a change applies without a restart. A read
+ * failure keeps checking. Manual checks never consult it.
+ */
 async function shouldCheckAutomatically(): Promise<boolean> {
   try {
     const preferences = await readPreferencesFile();
     return preferences.automaticUpdateChecks;
   } catch {
+    // Unlike usage data, an update check carries no usage data and keeps
+    // security fixes arriving, so an unreadable choice falls back to the
+    // default rather than closing.
     return true;
   }
 }
@@ -1456,30 +1567,9 @@ async function maybeStartBackgroundDownload(): Promise<void> {
   try {
     await downloadUpdate();
   } catch (error) {
+    // Errors are surfaced through the updater state stream.
     reportUpdaterFailure('download_background', error);
   }
-}
-
-function markUpdateDownloaded(info: UpdaterInfoLike): void {
-  const normalizedInfo = normalizeUpdateInfo(info);
-  setState(
-    {
-      phase: 'downloaded',
-      info: normalizedInfo,
-      target: activeTargetUpdate ?? updateState.target,
-      checkedAt: new Date().toISOString(),
-    },
-    { type: 'downloaded', info: normalizedInfo },
-  );
-}
-
-async function downloadMacUpdate(
-  download: () => Promise<unknown>,
-): Promise<void> {
-  await downloadUntilMacCanInstall(nativeUpdater, download);
-  const info = macDownloadedInfo;
-  macDownloadedInfo = null;
-  if (info) markUpdateDownloaded(info);
 }
 
 function ensureListenersRegistered(): void {
@@ -1494,6 +1584,8 @@ function ensureListenersRegistered(): void {
   autoUpdater.allowPrerelease =
     RELEASE_FLAVOR === 'internal' || RELEASE_FLAVOR === 'rc';
   if (hostPlatformOperatingSystem() === 'win32') {
+    // The stable CDN returns a full EXE for multipart ranges. Avoid the
+    // differential/fallback path sharing a temporary installer destination.
     autoUpdater.disableDifferentialDownload = true;
     if ('verifyUpdateCodeSignature' in autoUpdater) {
       autoUpdater.verifyUpdateCodeSignature = createWindowsUpdateVerifier();
@@ -1554,17 +1646,17 @@ function ensureListenersRegistered(): void {
 
   autoUpdater.on('update-downloaded', (info: UpdaterInfoLike) => {
     if (hostPlatformOperatingSystem() === 'linux') return;
-    if (hostPlatformOperatingSystem() === 'darwin') {
-      macDownloadedInfo = info;
-      return;
-    }
-    markUpdateDownloaded(info);
+    const normalizedInfo = normalizeUpdateInfo(info);
+    setState(
+      {
+        phase: 'downloaded',
+        info: normalizedInfo,
+        target: activeTargetUpdate ?? updateState.target,
+        checkedAt: new Date().toISOString(),
+      },
+      { type: 'downloaded', info: normalizedInfo },
+    );
   });
-
-  if (hostPlatformOperatingSystem() === 'darwin')
-    nativeUpdater.on('update-downloaded', () => {
-      macInstallsOnQuit = true;
-    });
 
   autoUpdater.on('error', (error: unknown) => {
     if (hostPlatformOperatingSystem() === 'linux') return;
@@ -1583,6 +1675,7 @@ function scheduleInitialCheck(): void {
   startupTimer = setTimeout(() => {
     startupTimer = null;
     void runAutomaticCheck().catch((error: unknown) => {
+      // The service state/event already captures the failure.
       reportUpdaterFailure('check_initial', error);
     });
   }, INITIAL_CHECK_DELAY_MS);
@@ -1606,6 +1699,7 @@ function scheduleAutomaticChecks(): void {
 
   periodicTimer = setInterval(() => {
     void runAutomaticCheck().catch((error: unknown) => {
+      // The service state/event already captures the failure.
       reportUpdaterFailure('check_periodic', error);
     });
   }, PERIODIC_CHECK_INTERVAL_MS);
@@ -1617,6 +1711,10 @@ export function startUpdater(
   options?: UpdaterOptions,
 ): void {
   getWindowRef = getWindow;
+  // Do not even construct electron-updater for source builds: doing so can
+  // register its apply-on-quit hook independently of our manual install path.
+  // Keep only the window reference so manual actions can explain the policy.
+  // Local-only and self-host builds never schedule an update check either.
   if (isSourceDistribution() || isLocalOnlyBuild()) return;
   updaterActive = true;
   beforeInstallUpdate = beforeInstall ?? null;
@@ -1690,6 +1788,10 @@ export async function checkForUpdates(): Promise<void> {
   return startUpdateCheck(true);
 }
 
+/**
+ * Whether a package change after the attempt's preflight discarded its result
+ * and nothing replaced it: the package is back to the running version.
+ */
 function invalidatedByRollback(
   check: UpdateCheckRun,
   generation: number,
@@ -1720,6 +1822,12 @@ async function startUpdateCheck(manual: boolean): Promise<void> {
   checkInFlight = (async (): Promise<void> => {
     try {
       if (hostPlatformOperatingSystem() === 'linux') {
+        // A package rollback after the preflight invalidates the attempt's
+        // result. Run the replacement inside this check, so every caller,
+        // including a manual request that joined after the rollback, settles
+        // with its outcome. Without a manual request, the replacement follows
+        // the automatic-check preference. Read the manual flag only after
+        // that await, so a request that joins during it is not missed.
         for (;;) {
           check.packageEpoch = null;
           await checkLinuxUpdates(undefined, generation);
@@ -1808,6 +1916,10 @@ export async function checkForVersion(
   return checkInFlight;
 }
 
+/**
+ * Throws the refusal `downloadUpdate` would reject with, synchronously, so a
+ * caller can refuse before it starts a download it does not wait for.
+ */
 export function assertDownloadAllowed(): void {
   ensureDistributionAllowsUpdates();
   refuseLinuxInstall();
@@ -1842,16 +1954,14 @@ export async function downloadUpdate(): Promise<void> {
       try {
         if (hostPlatformOperatingSystem() === 'win32')
           await cleanupWindowsUpdateTempFiles(getAutoUpdater());
-        const download = (): Promise<unknown> =>
-          getAutoUpdater().downloadUpdate();
-        if (hostPlatformOperatingSystem() === 'darwin')
-          await downloadMacUpdate(download);
-        else await download();
+        await getAutoUpdater().downloadUpdate();
       } catch (error) {
         if (hostPlatformOperatingSystem() === 'win32') {
           try {
             await cleanupWindowsUpdateTempFiles(getAutoUpdater());
           } catch (cleanupError) {
+            // Preserve the original failure while recording an unsuccessful
+            // cleanup; the next download's preflight will refuse a locked file.
             logMainProcessError(
               'Windows update failure cleanup failed',
               cleanupError,
@@ -1868,6 +1978,7 @@ export async function downloadUpdate(): Promise<void> {
   return downloadInFlight;
 }
 
+/** Throws, with the message people see, when an install cannot start now. */
 export function assertInstallAllowed(): void {
   ensureDistributionAllowsUpdates();
   refuseLinuxInstall(true);
@@ -1885,10 +1996,6 @@ export async function installUpdate(): Promise<void> {
   await runInstallUpdate('immediate');
 }
 
-export function installsUpdateOnQuit(): boolean {
-  return macInstallsOnQuit;
-}
-
 export function scheduleUpdate(): void {
   ensureDistributionAllowsUpdates();
   refuseLinuxInstall(true);
@@ -1904,6 +2011,7 @@ export function cancelScheduledUpdate(): void {
   setInstallPending(false);
 }
 
+/** Listens for every change to the update state, including install-pending. */
 export function onUpdateStateChange(listener: () => void): () => void {
   stateListeners.add(listener);
   return (): void => {
@@ -1911,10 +2019,12 @@ export function onUpdateStateChange(listener: () => void): () => void {
   };
 }
 
+/** Whether the main window reported running work, as deferred installs see it. */
 export function isRendererBusy(): boolean {
   return rendererBusy;
 }
 
+/** Whether this build installs its own updates, and why not when it can't. */
 export function getUpdateInstallSupport():
   | { supported: true }
   | { supported: false; reason: string; message: string } {
@@ -1957,6 +2067,7 @@ export function reportRendererBusyState(busy: boolean): void {
   maybeRunDeferredInstall();
 }
 
+/** Wakes a queued relaunch when workflow edits are saved, discarded or lost. */
 export function reportWorkflowDirtyState(): void {
   maybeRunDeferredInstall();
 }

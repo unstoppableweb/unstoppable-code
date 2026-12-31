@@ -1,11 +1,13 @@
 import { addAbortSignal, type Readable } from 'node:stream';
 
+/** Value-free marker set only by the trusted supervisor; the bearer rides stdin. */
 export const CLAIM_HANDOFF_ENV = 'CANOPY_DAEMON_CLAIM_HANDOFF';
 const CLAIM_HANDOFF_PROTOCOL = 'stdin-v1';
 export const CLAIM_HANDOFF_LIMITS = { maxBytes: 4096, timeoutMs: 2000 };
 
 export interface ClaimHandoffSource {
   readonly env: NodeJS.ProcessEnv;
+  /** Opened only when the marker is present; the reader then owns and closes it. */
   readonly openStream: () => Readable;
 }
 
@@ -34,6 +36,13 @@ async function readBounded(
   }
 }
 
+/**
+ * Without the marker this is a standalone start and the stream is never opened.
+ * With it, exactly one bounded JSON object up to EOF is the launcher's claim
+ * handle; the adoption port validates its root, token and owner. The marker is
+ * consumed so descendants never inherit it. Every rejection is the same fixed
+ * text so bearer bytes never reach stderr.
+ */
 export async function consumeClaimHandoff(
   { env, openStream }: ClaimHandoffSource,
   limits = CLAIM_HANDOFF_LIMITS,
@@ -65,13 +74,16 @@ export interface DaemonHandoff {
     readonly secret: string;
     readonly dataRootHash: string;
   };
+  /** `stdin-owner-v1` only (CAN-5771); 32 bytes. */
   readonly ownerSecret?: Uint8Array;
+  /** `stdin-owner-v2` only (CAN-6986): the launcher that holds the secret. */
   readonly ownerProcess?: {
     readonly pid: number;
     readonly startIdentity: string;
   };
 }
 
+/** The launcher's owner secret beside its claim handle (CAN-5771). */
 async function consumeOwnerHandoff(
   source: ClaimHandoffSource,
 ): Promise<DaemonHandoff> {
@@ -113,6 +125,11 @@ async function consumeOwnerHandoff(
   }
 }
 
+/**
+ * `stdin-owner-v2` (CAN-6986): the v1 secret plus the launcher's own process,
+ * so a later same-user desktop can take over only once that process is
+ * provably gone.
+ */
 async function consumeOwnerHandoffV2(
   source: ClaimHandoffSource,
 ): Promise<DaemonHandoff> {
@@ -167,6 +184,10 @@ async function consumeOwnerHandoffV2(
   }
 }
 
+/**
+ * A migration launch's owner (CAN-9055 B3-pre): the `stdin-owner-v1` secret,
+ * or the `stdin-owner-v2` secret and launcher process.
+ */
 function migrationOwner(
   owner: unknown,
 ): Pick<DaemonHandoff, 'ownerSecret' | 'ownerProcess'> {
@@ -198,6 +219,7 @@ function migrationOwner(
   };
 }
 
+/** Per-launch HMAC bearer, not identity; never a published token or environment value. */
 export async function consumeDaemonHandoff(
   source: ClaimHandoffSource,
 ): Promise<DaemonHandoff> {

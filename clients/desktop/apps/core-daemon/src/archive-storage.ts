@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, open, rename, unlink } from 'node:fs/promises';
+import { constants, type Stats } from 'node:fs';
+import { lstat, open, realpath, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import {
@@ -17,7 +18,11 @@ import {
 import { createDaemonArchiveWorkspaceNames } from '@canopy/core-runtime/node/archive/daemon-archive-reads';
 import { isDesktopPeerCaller } from '@canopy/core-runtime/runtime/dispatch-tag-scope';
 import { deriveCoreLifecycleOperationId } from '@canopy/core-runtime/node/workspace/lifecycle-commands';
-import { isValidId } from '@canopy/core-runtime/node/identifiers';
+import { archiveStorageRevision } from '@canopy/core-runtime/node/archive/storage-revision';
+import {
+  isValidId,
+  isWindowsDeviceName,
+} from '@canopy/core-runtime/node/identifiers';
 import { KeyedAsyncLock } from '@canopy/core-runtime/node/keyed-async-lock';
 import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
 import { renameReplacing } from '@canopy/core-runtime/node/rename-replacing';
@@ -43,20 +48,33 @@ import {
   type ArchiveContainerSummary,
   type ArchiveStorageTarget,
 } from '@canopy/protocol/canopy-core';
-import { removeConfinedArchiveContainerDirectory } from './archive-delete';
-import type { ArchivedManifest } from './archive-reads-source';
 import {
-  changed,
-  resolveTarget,
-  type ResolvedTarget,
-} from './archive-storage-target';
-import { expiredArchiveCleanupService } from './expired-work-entry-archives';
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  isBotProjectId,
+  PIPELINE_EDITOR_PROJECT_ID,
+  PLAN_EXPLORE_CHAT_PROJECT_ID,
+  SHARED_CONTAINER_VIEWER_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
+import { removeConfinedArchiveContainerDirectory } from './archive-delete';
+import {
+  isArchivedContainerManifest,
+  type ArchivedManifest,
+} from './archive-reads-source';
 
 interface StorageOptions {
   readonly dataRoot: string;
   readonly authorityId: string;
   readonly platform: PlatformOperatingSystem;
   readonly ownership?: readonly StorageOwnershipRow[];
+}
+
+function changed(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'conflict',
+    code: 'core.archive.revisionConflict',
+    message: 'The prepared archive changed.',
+    retry: { kind: 'after_refresh', resource: 'core.archive.container.list' },
+  });
 }
 
 function missing(): CanopyOperationError {
@@ -86,6 +104,106 @@ function checkActive(context: CanopyHandlerContext): void {
       message: 'Archive write cancelled.',
       retry: { kind: 'never' },
     });
+  }
+}
+
+// The legacy project registry may still route three historical sentinel IDs
+// under workspaces. Only the trusted peer supplies its resolved classification.
+function rootSegment({
+  workspaceId,
+  archiveId,
+  appManaged,
+}: ArchiveStorageTarget): string {
+  const fixed =
+    isBotProjectId(workspaceId) ||
+    workspaceId === SHARED_CONTAINER_VIEWER_PROJECT_ID;
+  const legacy =
+    workspaceId === PLAN_EXPLORE_CHAT_PROJECT_ID ||
+    workspaceId === CODE_REVIEW_CHAT_PROJECT_ID ||
+    workspaceId === PIPELINE_EDITOR_PROJECT_ID;
+  if (
+    ![workspaceId, archiveId].every(
+      (id) => isValidId(id) && !isWindowsDeviceName(id),
+    ) ||
+    (!legacy && appManaged !== fixed)
+  ) {
+    throw new CanopyOperationError({
+      kind: 'invalid_argument',
+      message: 'Invalid archive target.',
+      retry: { kind: 'never' },
+    });
+  }
+  return appManaged ? 'app-workspaces' : 'workspaces';
+}
+
+interface ResolvedTarget {
+  root: string;
+  archiveRootIdentity: Stats;
+  directory: string;
+  containerIdentity: Stats;
+  path: string;
+  manifest: ArchivedManifest;
+}
+async function resolveTarget(
+  dataRoot: string,
+  target: ArchiveStorageTarget,
+  filename = 'container.json',
+): Promise<ResolvedTarget> {
+  const { workspaceId, archiveId } = target;
+  const parent = join(dataRoot, rootSegment(target));
+  const workspace = join(parent, workspaceId);
+  const root = join(workspace, 'archived-containers');
+  const directory = join(root, archiveId);
+  for (const path of [parent, workspace, root, directory]) {
+    const stat = await lstat(path);
+    if (
+      !stat.isDirectory() ||
+      stat.isSymbolicLink() ||
+      (await realpath(path)) !== path
+    )
+      throw changed();
+  }
+  const archiveRootIdentity = await lstat(root);
+  const containerIdentity = await lstat(directory);
+  const path = join(directory, filename);
+  const file = await lstat(path);
+  if (!file.isFile() || file.isSymbolicLink()) throw changed();
+  const handle = await open(
+    path,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+  );
+  try {
+    const opened = await handle.stat();
+    if (
+      !opened.isFile() ||
+      opened.dev !== file.dev ||
+      opened.ino !== file.ino ||
+      opened.birthtimeMs !== file.birthtimeMs
+    )
+      throw changed();
+    const raw = await handle.readFile('utf8');
+    if (
+      archiveStorageRevision(containerIdentity, raw) !== target.expectedRevision
+    )
+      throw changed();
+    const manifest: unknown = JSON.parse(raw);
+    if (
+      !isArchivedContainerManifest(manifest) ||
+      manifest.id !== archiveId ||
+      manifest.projectId !== workspaceId ||
+      manifest.createdAt !== target.expectedCreatedAt
+    )
+      throw changed();
+    return {
+      root,
+      archiveRootIdentity,
+      directory,
+      containerIdentity,
+      path,
+      manifest,
+    };
+  } finally {
+    await handle.close();
   }
 }
 
@@ -122,6 +240,8 @@ async function setLocked(
       now + manifest.retentionDays * 86_400_000,
     ).toISOString();
   }
+  // Patch only retention fields. An interrupted append's intent remains
+  // authoritative for counts and MCP defaults until capture reconciles it.
   const temp = join(directory, `.container-${randomUUID()}.tmp`);
   checkActive(context);
   const handle = await open(temp, 'wx', 0o600);
@@ -175,8 +295,8 @@ async function removeArchive(
 
 export function createArchiveStorageHandlers(
   options: StorageOptions,
-  locks = new KeyedAsyncLock(),
 ): Handlers {
+  const locks = new KeyedAsyncLock();
   const reusedError = (): CanopyOperationError =>
     new CanopyOperationError({
       kind: 'conflict',
@@ -237,6 +357,8 @@ export function createArchiveStorageHandlers(
     write: (resolved: ResolvedTarget) => Promise<T>,
   ): Promise<T> {
     admit(context);
+    // Deadlines can change on retry. Only the target and requested effect
+    // belong in the idempotency fingerprint.
     const { _meta, ...target } = request;
     void _meta;
     return outcomes.run(context, target, () =>
@@ -262,6 +384,9 @@ export function createArchiveStorageHandlers(
       }),
     );
   }
+  // The host stages the exact reconciled image while holding the workspace
+  // lock. Only the daemon may publish it. A retry rechecks both the stage
+  // and the live preimage even after a Windows sharing violation.
   async function publish<T>(
     context: CanopyHandlerContext,
     workspaceId: string | undefined,
@@ -287,6 +412,7 @@ export function createArchiveStorageHandlers(
       expectedCreatedAt: createdAt,
       expectedRevision: revision,
     };
+    // Authority, grant and ownership refusals keep their own kinds.
     admit(context);
     try {
       return await outcomes.run(context, { request, publication }, () =>
@@ -301,6 +427,8 @@ export function createArchiveStorageHandlers(
           } catch (error) {
             if (!isErrnoException(error) || error.code !== 'ENOENT')
               throw error;
+            // A lost reply after rename can only replay the identical image
+            // in the original directory. Never install a replacement.
             const installed = await resolveTarget(options.dataRoot, target);
             return result(installed.manifest);
           }
@@ -342,6 +470,7 @@ export function createArchiveStorageHandlers(
         }),
       );
     } catch (error) {
+      // The public worktree and restore pages do not share storage codes.
       if (error instanceof CanopyOperationError && !error.payload.code)
         throw error;
       const conflict =
@@ -496,6 +625,8 @@ export function createArchiveStorageHandlers(
         },
       );
     },
+    // The launching peer holds the operation lock across preparation and
+    // commit. Never treat a bare ID, even from that peer, as a prepared write.
     'core.archive.container.update': async (params, context) => {
       const { workspaceId, archiveId, locked, prepared } = params;
       if (!prepared)
@@ -550,14 +681,11 @@ export function createDaemonArchiveStorageModule(
   options: StorageOptions,
   prepared: boolean,
 ): RuntimeModule {
-  const locks = new KeyedAsyncLock();
-  const handlers = createArchiveStorageHandlers(options, locks);
-  const services = [expiredArchiveCleanupService({ ...options, locks })];
+  const handlers = createArchiveStorageHandlers(options);
   if (prepared) {
     return defineRuntimeModule({
       name: 'core.archive.storage',
       plane: 'core',
-      services,
       definitions: {
         queries: {},
         instructions: {
@@ -574,7 +702,6 @@ export function createDaemonArchiveStorageModule(
   return defineRuntimeModule({
     name: 'core.archive.storage',
     plane: 'core',
-    services,
     definitions: {
       queries: {},
       instructions: CORE_ARCHIVE_STORAGE_INSTRUCTION_DEFINITIONS,

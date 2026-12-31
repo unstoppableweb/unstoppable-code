@@ -8,6 +8,10 @@ export type AntigravityChildAdmission =
 export const ANTIGRAVITY_DELEGATE_MODEL_REQUIRED =
   'Choose a Google subscription model.';
 
+/**
+ * The raw model a Google delegate may run: Google subscription (gemini-)
+ * models only. Discovery, route capture and the runner share this rule.
+ */
 export function antigravityDelegateRawModel(
   runtimeModelId: string,
 ): string | undefined {
@@ -19,10 +23,21 @@ export type AntigravityNativeDiscoveryIsolation =
   | { readonly qualified: true }
   | { readonly qualified: false; readonly reason: string };
 
+/**
+ * Whether native workspace discovery and built-in subagents are bounded.
+ * Every Antigravity session launches as a Canopy-defined custom agent that
+ * inherits nothing from the repository and exposes only host-gated tools. The
+ * qualification evidence is
+ * docs/planning/2026-11-12-antigravity-parity/evidence/isolation-1.5.17.json
+ * (written by scripts/antigravity/qualify-isolation.mjs): a child launched as
+ * the delegate runner launches it sees no repository markers and reports the
+ * bounded tool surface. Change this only with new qualification evidence.
+ */
 export function antigravityNativeDiscoveryIsolation(): AntigravityNativeDiscoveryIsolation {
   return { qualified: true };
 }
 
+/** Fail-closed admission for Antigravity as a managed child. */
 export function antigravityChildAdmission(): AntigravityChildAdmission {
   if (hostOperatingSystem() !== 'darwin')
     return {

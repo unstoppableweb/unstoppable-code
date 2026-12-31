@@ -1,3 +1,27 @@
+// Advisory usage counters for local memory files, persisted as a versioned
+// JSON file (`usage.json`) per memory scope directory.
+//
+// All I/O is asynchronous (`node:fs/promises`) so no memory tool call or
+// consolidation run performs blocking work on the Electron main event loop.
+// Writes are serialized through an in-memory promise chain per scope
+// directory so concurrent updates cannot lose counter bumps.
+//
+// Usage is advisory; content remains intact when counters fail. To keep that
+// contract safe for retention decisions, the store persists `trackingSince`:
+// the moment continuous usage tracking started for the scope. It is set when
+// the file is first created and reset whenever a corrupt or incompatible
+// file is recreated. Readers receive `trackingSince: null` when the store is
+// absent, unreadable, contains any invalid row, or belongs to a scope whose
+// last mutation failed to persist, which callers must treat as "usage
+// unknown — never prune", not as zero usage.
+//
+// Failed mutations fail closed: a lost counter bump would otherwise leave an
+// old zero-count row plus an intact tracking window on disk, which reads as
+// affirmative evidence of non-use for a file that was actually used. A
+// mutation failure therefore flags the scope in-memory (readers report
+// tracking unavailable), best-effort deletes the persisted store so the
+// fail-closed state survives a process restart, and the next successful
+// write recreates the store with a fresh tracking window.
 import { lstat, mkdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
@@ -22,6 +46,11 @@ export type MemoryUsageReplicaHook = (
 let usageReplicaHookProvider: (() => MemoryUsageReplicaHook | null) | null =
   null;
 
+/**
+ * Installs a host-supplied hook notified when non-Bot usage is recorded.
+ * Electron main binds this to its memory sync replica hooks (M3); the daemon
+ * leaves it unset for device-local scopes.
+ */
 export function setMemoryUsageReplicaHookProvider(
   provider: (() => MemoryUsageReplicaHook | null) | null,
 ): void {
@@ -95,12 +124,28 @@ function parseUsageFile(raw: string): UsageFile | null {
   for (const [fileKey, entry] of Object.entries(parsed.entries)) {
     const path = normalizeFilePath(fileKey);
     if (path === undefined || !isMemoryUsageEntry(entry)) {
+      // One invalid row poisons the whole store: dropping just that row
+      // would make it indistinguishable from "never used" while the retained
+      // tracking window still authorized pruning. Treat the file as corrupt
+      // so tracking reads as unavailable, and the next write recreates the
+      // store with a fresh tracking window (corrupt-recreate semantics).
       return null;
     }
     if (seenPaths.has(path)) {
+      // Two distinct on-disk keys normalizing to the same path (e.g.
+      // "topics/a.md" and "./topics/a.md") means the file was not produced
+      // by this writer, which only persists normalized keys. Letting the
+      // later row silently win would drop a row whose loss reads as "never
+      // used" while trackingSince stayed valid — the same hazard as any
+      // other invalid row, so the same corrupt-store handling applies.
       return null;
     }
     seenPaths.add(path);
+    // Rows written before topic identity was case-folded can hold one topic
+    // under two spellings (`topics/Build.md` from a listing, `topics/build.md`
+    // from an index link). They are one file on macOS and Windows, so the
+    // rows merge: every recorded use is kept, and the persisted store moves
+    // to the folded key on its next write.
     const identity = memoryFileIdentity(path);
     const existing = entries[identity];
     entries[identity] = existing
@@ -159,6 +204,7 @@ function mergeUsageEntries(
   };
 }
 
+/** A scope-relative path with separators and a leading `./` normalized. */
 function normalizeFilePath(fileKey: string): string | undefined {
   const normalized = fileKey.trim().replace(/\\/g, '/').replace(/^\.\//, '');
   if (
@@ -172,11 +218,17 @@ function normalizeFilePath(fileKey: string): string | undefined {
   return normalized;
 }
 
+/**
+ * The key a file's usage is stored and looked up under: its normalized path,
+ * with topics case-folded to their identity so every spelling of one topic
+ * shares a row.
+ */
 function normalizeFileKey(fileKey: string): string | undefined {
   const path = normalizeFilePath(fileKey);
   return path === undefined ? undefined : memoryFileIdentity(path);
 }
 
+/** The usage row for a file, whatever spelling of its key the caller has. */
 export function usageEntryFor(
   entries: ReadonlyMap<string, MemoryUsageEntry>,
   fileKey: string,
@@ -225,6 +277,7 @@ async function writeFileAtomically(
     });
     await assertMemoryAccessContained(scopeDir, temporaryPath);
     await assertMemoryAccessContained(scopeDir, filePath);
+    // Admission last: only microtasks between it and each rename attempt.
     const fence = async (): Promise<void> => {
       if (beforeRename) await beforeRename();
       if (admit) await admit();
@@ -236,7 +289,9 @@ async function writeFileAtomically(
       await assertMemoryAccessContained(scopeDir, temporaryPath);
       if (admit) await admit();
       await unlink(temporaryPath).catch(() => undefined);
-    } catch {}
+    } catch {
+      // A refused scope is not touched for cleanup.
+    }
     throw error;
   }
 }
@@ -259,8 +314,19 @@ async function loadUsageFileState(scopeDir: string): Promise<UsageFileState> {
   return file === null ? { kind: 'corrupt' } : { kind: 'present', file };
 }
 
+// Serializes mutations per scope directory so overlapping read-modify-write
+// cycles cannot lose updates. The chain tail never rejects; usage is
+// advisory, so persistence failures are swallowed after being contained —
+// but never silently: a failed mutation flags its scope in
+// `failedMutationScopes` so readers stop treating the stale persisted rows
+// as pruning evidence.
 const mutationChains = new Map<string, Promise<void>>();
 
+// Scopes whose most recent usage mutation failed to persist. While flagged,
+// `readUsage` reports tracking as unavailable (pruning stays disabled) and
+// the next mutation rebuilds the store from scratch with a fresh tracking
+// window instead of trusting anything written before the failure. A scope is
+// unflagged only by a subsequent successful full write.
 const failedMutationScopes = new Set<string>();
 
 async function isUsageInvalidPresent(scopeDir: string): Promise<boolean> {
@@ -274,6 +340,7 @@ async function isUsageInvalidPresent(scopeDir: string): Promise<boolean> {
     if (isNodeError(error, 'ENOENT') || isNodeError(error, 'ENOTDIR')) {
       return false;
     }
+    // Fail closed on unexpected stat errors (e.g. EACCES, EIO).
     return true;
   }
 }
@@ -289,6 +356,7 @@ async function writeUsageInvalidMarker(
     await writeFile(markerPath, '1', { flag: 'wx', mode: 0o600 });
   } catch (error) {
     if (error instanceof MemoryPathNotContainedError) throw error;
+    // EEXIST (already marked) or refusal/I/O error: in-memory flag still covers this process.
   }
 }
 
@@ -308,9 +376,14 @@ async function runUsageMutationBody(
     const diskState = await loadUsageFileState(scopeDir);
     const invalidated = await isUsageInvalidPresent(scopeDir);
     const flagged = failedMutationScopes.has(chainKey) || invalidated;
+    // Never fabricate or clear an invalidated/missing store on a delete-only
+    // mutation: returning leaves the fail-closed state intact for a real write.
     if (!options.createIfMissing && (diskState.kind === 'missing' || flagged)) {
       return;
     }
+    // After a failed mutation (in this process or across processes via
+    // `.usage.invalid`), treat the persisted store as corrupt so a genuinely
+    // fresh tracking window is written before clearing the invalidation marker.
     const state: UsageFileState = flagged ? { kind: 'corrupt' } : diskState;
     let file: UsageFile;
     if (state.kind === 'present') {
@@ -366,6 +439,8 @@ const USAGE_LOCK_STALE_MS = 15_000;
 const USAGE_LOCK_TIMEOUT_MS = 5_000;
 const USAGE_LOCK_RETRY_MIN_MS = 10;
 const USAGE_LOCK_RETRY_MAX_MS = 100;
+// Cross-process invalidation marker: written when a lock timeout or unlink
+// failure flags a scope fail-closed across processes.
 const USAGE_INVALID_FILENAME = '.usage.invalid';
 const USAGE_TRANSIENT_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
@@ -397,6 +472,11 @@ function isTransientUsageLockError(error: unknown): boolean {
   );
 }
 
+/**
+ * Short-lived takeover mutex (`<scopeDir>/.usage.lock.takeover`) serializing
+ * stale-lock cleanup and lock release so two processes never race to rename a
+ * live `.usage.lock` out from under its holder.
+ */
 async function withUsageTakeoverMutex<T>(
   scopeDir: string,
   deadline: number,
@@ -435,7 +515,9 @@ async function withUsageTakeoverMutex<T>(
           )
           .catch(() => undefined);
       }
-    } catch {}
+    } catch {
+      // Removed concurrently.
+    }
     if (Date.now() >= deadline) throw new UsageLockTimeoutError();
     await sleepMs(retryMs);
     retryMs = Math.min(retryMs * 2, USAGE_LOCK_RETRY_MAX_MS);
@@ -447,6 +529,13 @@ async function withUsageTakeoverMutex<T>(
   }
 }
 
+/**
+ * Dedicated token-owned cross-process mutex (`<scopeDir>/.usage.lock`)
+ * strictly nested below `<scopeDir>/.lock` (`withMemoryWriteLock`). Never
+ * acquires the document scope lock, eliminating any lock-order cycle when
+ * consolidation or cleanup flushes or reads usage while holding
+ * `withMemoryWriteLock`.
+ */
 async function withUsageFileLock<T>(
   scopeDir: string,
   critical: (verifyOwner: () => Promise<void>) => Promise<T>,
@@ -531,7 +620,9 @@ async function withUsageFileLock<T>(
                 () => undefined,
               );
             }
-          } catch {}
+          } catch {
+            // Contended or already cleaned up; retry with deadline/backoff below.
+          }
         },
         shouldContinue,
       );
@@ -660,6 +751,7 @@ function applyUsageCounts(
   shouldContinue?: UsageAdmission,
   replicaHook?: MemoryUsageReplicaHook,
 ): Promise<void> {
+  // A synced replica also sends its uses to the cloud (design §15).
   if (!isBotMemoryScopeDir(scopeDir)) {
     (replicaHook ?? usageReplicaHookProvider?.())?.(scopeDir, counts, usedAt);
   }
@@ -693,6 +785,7 @@ function applyUsageCounts(
   );
 }
 
+/** One citation and/or distinctive-term signal per delivered file per turn. */
 export async function recordUsageSignals(
   scopeDir: string,
   signals: readonly {
@@ -707,6 +800,7 @@ export async function recordUsageSignals(
     const key = normalizeFileKey(signal.fileKey);
     if (key === undefined) continue;
     const existing = positive.get(key);
+    // One positive use per file per turn, including aliases of the same topic.
     positive.set(key, {
       citationCount: Math.max(
         existing?.citationCount ?? 0,
@@ -720,6 +814,8 @@ export async function recordUsageSignals(
   }
   if (positive.size === 0) return;
   flushPendingUsageFor(scopeDir);
+  // Use the same mutation and replica hook as reads/injections. Detailed
+  // evidence stays local; sync receives only the existing generic use delta.
   await applyUsageCounts(
     scopeDir,
     new Map([...positive.keys()].map((key) => [key, 1])),
@@ -728,18 +824,29 @@ export async function recordUsageSignals(
   );
 }
 
+/** Delay before batched usage reaches disk; readers flush it first. */
 export const USAGE_BATCH_DELAY_MS = 2_000;
 
+/**
+ * File keys a use names but that are costly to find, such as the topics an
+ * index excerpt links. They are resolved when the batch is applied, never on
+ * the path that records the use.
+ */
 export type DeferredUsageKeys = () => Iterable<string>;
 
 interface PendingUsage {
   scopeDir: string;
   counts: Map<string, number>;
+  /** One entry per recorded use, each counted once when resolved. */
   deferred: DeferredUsageKeys[];
   usedAt: string;
   timer: ReturnType<typeof setTimeout>;
 }
 
+// Uses recorded on hot paths (memory injection on every chat turn) wait here
+// briefly so a burst of turns costs one usage.json write per scope. Every
+// mutation and read of a scope applies them first, so prune revalidation
+// never sees a store that is missing a recorded use.
 const pendingUsage = new Map<string, PendingUsage>();
 
 function flushPendingUsageFor(
@@ -756,6 +863,8 @@ function flushPendingUsageFor(
     try {
       fileKeys = normalizedUniqueKeys(resolveKeys());
     } catch {
+      // A use whose keys cannot be resolved still keeps the batch's other
+      // uses; it simply names nothing more.
       continue;
     }
     for (const fileKey of fileKeys) {
@@ -780,6 +889,14 @@ export async function flushPendingMemoryUsageForScope(
   await mutationChains.get(resolve(scopeDir));
 }
 
+/**
+ * Counts a use without waiting for the write, batching repeated uses of the
+ * same scope into one write after {@link USAGE_BATCH_DELAY_MS}.
+ * `deferredKeys` names more files of the same use (none of them in
+ * `fileKeys`), resolved only when the
+ * batch is applied (after the delay, or before any read or mutation of the
+ * scope), so the caller pays nothing to find them.
+ */
 export function recordUsageSoon(
   scopeDir: string,
   fileKeys: string[],
@@ -804,6 +921,7 @@ export function recordUsageSoon(
   }
 }
 
+/** Writes every batched use now; for shutdown. */
 export async function flushPendingUsage(): Promise<void> {
   const scopes = Array.from(
     pendingUsage.values(),
@@ -818,6 +936,7 @@ export async function flushPendingUsage(): Promise<void> {
   );
 }
 
+/** `replicaHook`, when given, takes the place of the host-wide provider. */
 export async function recordUsage(
   scopeDir: string,
   fileKeys: string[],
@@ -870,6 +989,8 @@ export async function deleteUsageEntries(
     .filter((fileKey): fileKey is string => fileKey !== undefined);
   if (normalizedKeys.length === 0) return;
   flushPendingUsageFor(scopeDir, shouldContinue);
+  // Deleting rows never restarts tracking for a healthy store; a missing
+  // store stays missing rather than being created just to delete from it.
   await enqueueUsageMutation(
     scopeDir,
     { createIfMissing: false, shouldContinue },
@@ -887,10 +1008,22 @@ export async function readUsage(
 ): Promise<MemoryUsageSnapshot> {
   const chainKey = resolve(scopeDir);
   if (options.flush !== false) flushPendingUsageFor(scopeDir);
+  // Join the per-scope mutation chain so any in-flight recordUsage write
+  // settles before the read. Without this, a prune revalidation could
+  // observe the pre-write zero-count snapshot for a topic whose usage bump
+  // is mid-write and archive a just-used file. The chain tail never
+  // rejects, and the failure flag is checked after it settles so a failed
+  // in-flight mutation is also seen.
   await (mutationChains.get(chainKey) ?? Promise.resolve());
   if (failedMutationScopes.has(chainKey)) {
+    // A mutation for this scope failed to persist, so the rows on disk may
+    // be missing a usage bump that actually happened. Fail closed: report
+    // tracking unavailable until a successful write rebuilds the store.
     return { trackingSince: null, entries: new Map() };
   }
+  // Check the cross-process invalidation marker: another process may have
+  // flagged its failure to acquire the lock (and thus lost usage bumps) in a
+  // form this process can observe even without sharing in-memory state.
   if (await isUsageInvalidPresent(scopeDir)) {
     return { trackingSince: null, entries: new Map() };
   }
@@ -899,6 +1032,9 @@ export async function readUsage(
     state.kind !== 'present' ||
     (options.flush === false && pendingUsage.has(chainKey))
   ) {
+    // Absent or unreadable usage data is "unknown", never "zero". Callers
+    // must not use this snapshot as pruning evidence; the next successful
+    // write recreates the store with a fresh trackingSince.
     return { trackingSince: null, entries: new Map() };
   }
   return {

@@ -34,6 +34,20 @@ import { isValidId } from '../identifiers';
 import { renameReplacing } from '../rename-replacing';
 import { worktreeStorageKey } from '../w5/worktree-storage-keys';
 
+/*
+ * `core.pullRequest.splitMap.{read,write,delete}` (CAN-9912 L6): core-daemon is
+ * the sole reader and writer of `<data>/workspaces/{}/split-maps/{}.json`
+ * (`workspace_split_maps`) on macOS, Linux and Windows. Missing, non-regular,
+ * unparseable or non version 1 files answer null on read, while an existing
+ * version 1 checkpoint that fails the closed wire schema or exceeds the file
+ * size bound fails with `failed_precondition`
+ * (`core.pullRequest.splitMap.incompatibleCheckpoint`) so callers never mistake
+ * an incompatible checkpoint for an absent map. Writes validate the closed
+ * schema and 8 MiB bound, enforce directory/file symlink confinement, and commit
+ * atomically via temp file + `renameReplacing`.
+ */
+
+/** The largest map file read or written; a larger file fails as incompatible. */
 export const SPLIT_MAP_FILE_MAX_BYTES =
   CORE_PULL_REQUEST_SPLIT_MAP_FILE_MAX_BYTES;
 
@@ -55,13 +69,25 @@ export interface SplitMapReader {
 }
 
 export interface SplitMapReaderOptions {
+  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
+  /** Host operating system for Windows-safe atomic rename retries. */
   readonly os?: PlatformOperatingSystem;
+  /** The worktree's owned-storage key; defaults to the W5 index lookup. */
   readonly storageKey?: (projectId: string, worktreeId: string) => string;
+  /** File read seam for tests; defaults to `node:fs/promises` `readFile`. */
   readonly readText?: (path: string) => Promise<string | null>;
+  /**
+   * Optional mutation-fence admission hook for writes. Returns a release
+   * function called after the atomic rename completes (or fails).
+   */
   readonly admitWrite?: (
     target: SplitMapReadTarget,
   ) => Promise<SplitMapMutationRelease> | SplitMapMutationRelease;
+  /**
+   * Optional mutation-fence admission hook for deletes. Returns a release
+   * function called after the confined unlink completes (or fails).
+   */
   readonly admitDelete?: (
     target: SplitMapReadTarget,
   ) => Promise<SplitMapMutationRelease> | SplitMapMutationRelease;
@@ -104,6 +130,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * The legacy reader's acceptance rule (`lib/split-pr-persistence.ts`
+ * `isSplitPrMapFile`), kept field for field so both agree on which files
+ * hold a map.
+ */
 function isLegacySplitPrMapFile(
   value: unknown,
 ): value is { version: 1; map: Record<string, unknown> } {
@@ -126,6 +157,14 @@ function isLegacySplitPrMapFile(
   );
 }
 
+/**
+ * Decodes a split map file. Returns null when the file is unparseable JSON or
+ * fails the legacy version 1 envelope/field check. When a file passes the
+ * legacy check (meaning an existing version 1 checkpoint is present) but fails
+ * the closed version 1 wire schema, throws a distinct `failed_precondition`
+ * (`core.pullRequest.splitMap.incompatibleCheckpoint`) error instead of
+ * returning null so resume and discard never mistake it for a missing map.
+ */
 export function decodeSplitMapFile(
   text: string,
 ): CorePullRequestSplitMap | null {
@@ -234,6 +273,7 @@ export function createSplitMapReader(
       } catch {
         return null;
       }
+      // A saved storage key is an id too; anything else never names a path.
       if (!isValidId(key)) return null;
       const path = join(
         options.dataRoot,
@@ -450,6 +490,7 @@ export function createSplitMapReader(
   };
 }
 
+/** `core.pullRequest.splitMap.{read,write,delete}` for the launching desktop's proven peer. */
 export function createCorePullRequestSplitMapModule(
   reader: SplitMapReader,
 ): RuntimeModule {

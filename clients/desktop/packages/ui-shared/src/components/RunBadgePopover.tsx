@@ -7,8 +7,11 @@ import { Stack } from '../primitives/Stack';
 export interface RunBadgeRow {
   id: string;
   label: string;
+  /** Status text rendered on the right of the row. */
   statusText: string;
+  /** Tailwind text-* class applied to `statusText`. */
   statusClass: string;
+  /** The leading dot's tone. */
   dotTone: DotTone;
 }
 
@@ -17,9 +20,16 @@ export interface RunBadgePopoverProps {
   rows: RunBadgeRow[];
   heading: string;
   emptyText: string;
+  /** Lets the badge that opened it name it in `aria-describedby`. */
   id?: string;
 }
 
+/**
+ * Shared popover body for the script (rocket) and hook badges. Both list the
+ * currently-active runs for a worktree with a label, a colored dot, and a
+ * status word, so they reuse one component differentiated only by `heading`
+ * and the empty-state copy.
+ */
 export function RunBadgePopover({
   anchorRect,
   rows,

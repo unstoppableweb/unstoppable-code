@@ -1,3 +1,17 @@
+/**
+ * The main-owned attempt journal of a `create-worktree` host step.
+ *
+ * The W5 creation receipt covers the creation only; this journal adds the
+ * effects after it (setup launch, script identities, grouping) and the
+ * complete terminal result, so a replay never relaunches setup or regroups
+ * and returns what the first attempt returned. It supplements worktree
+ * tracking and never replaces it.
+ *
+ * Stored at `<artifactsDir>/attempt.json`, written atomically (temp file and
+ * rename) through an in-process chain per file. Each phase is written before
+ * the effect it names. Unknown versions and corrupt records read as
+ * `corrupt`, which the adapter fails closed on.
+ */
 import { createHash } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import * as path from 'node:path';
@@ -10,6 +24,15 @@ import { isRecord } from '../lib/type-guards';
 
 export const ATTEMPT_JOURNAL_FILE = 'attempt.json';
 
+/**
+ * - `creating`: written before the creation call; W5 decides on replay.
+ * - `created`: the outcome is known (identifiers recorded); setup not admitted.
+ *   The only phase a replay resumes.
+ * - `setup_starting`: written before the setup runner launches.
+ * - `setup_running`: the runner resolved its scripts.
+ * - `finalized`: the terminal result is recorded.
+ * - `uncertain`: an effect's outcome couldn't be recorded; replay fails closed.
+ */
 export const ATTEMPT_PHASES = [
   'creating',
   'created',
@@ -19,13 +42,17 @@ export const ATTEMPT_PHASES = [
   'uncertain',
 ] as const;
 
+export type AttemptPhase = (typeof ATTEMPT_PHASES)[number];
+
 const attemptScriptSchema = z.object({
   scriptKey: z.string(),
   runId: z.string(),
   target: z.enum(['project', 'workspace-root', 'workspace-repo']),
   lifecycle: z.enum(['before-setup', 'setup', 'after-setup']),
   repoId: z.string().optional(),
+  /** The canonical log's project id (the store's key), when a log started. */
   logProjectId: z.string().optional(),
+  /** Artifact file name, relative to the artifacts dir; absent until copied. */
   logFile: z.string().optional(),
 });
 
@@ -66,10 +93,21 @@ const attemptRecordSchema = z.object({
       workspaceKind: z.enum(['single-repo', 'multi-repo']),
     })
     .optional(),
+  /** Whether setup scripts were configured, once the runner resolved them. */
   setupConfigured: z.boolean().optional(),
+  /**
+   * The runner settled, so `scripts` is the whole lifecycle. Without it a
+   * replay can't tell a finished lifecycle from one interrupted between
+   * scripts, and fails closed.
+   */
   setupSettled: z.boolean().optional(),
+  /**
+   * The settled runner reported failure itself (an error stopped the
+   * lifecycle), even if every recorded script succeeded.
+   */
   setupRunFailed: z.boolean().optional(),
   scripts: z.array(attemptScriptSchema),
+  /** The group outputs, once assignment ran; never assigned again on replay. */
   group: z.record(z.string(), z.string()).optional(),
   result: hostResultSchema.optional(),
 });
@@ -96,6 +134,7 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
+/** Canonical inputs, setup mode and group included; key order never matters. */
 export function createWorktreeRequestFingerprint(
   inputs: CreateWorktreeInputs,
 ): string {
@@ -154,6 +193,19 @@ export async function readAttemptRecord(
 
 const writeChains = new Map<string, Promise<void>>();
 
+/** Hook for crash-injection tests: runs before each journal write lands. */
+let beforeJournalWrite: ((record: AttemptRecord) => void) | undefined;
+
+export function setBeforeJournalWriteForTests(
+  hook: ((record: AttemptRecord) => void) | undefined,
+): void {
+  beforeJournalWrite = hook;
+}
+
+/**
+ * Writes the whole record atomically, serialized per file in this process.
+ * Resolves once the record is on disk; a failed write rejects.
+ */
 export function writeAttemptRecord(
   artifactsDir: string,
   record: AttemptRecord,
@@ -164,7 +216,9 @@ export function writeAttemptRecord(
   const next = previous
     .catch(() => undefined)
     .then(async () => {
+      beforeJournalWrite?.(snapshot);
       await mkdir(artifactsDir, { recursive: true });
+      // Durable: each phase must survive a crash before its effect runs.
       await writeFileAtomically(
         filePath,
         `${JSON.stringify(snapshot, null, 2)}\n`,

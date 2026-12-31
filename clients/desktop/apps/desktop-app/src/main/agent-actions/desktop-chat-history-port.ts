@@ -20,6 +20,7 @@ function scopeFor(host: CanopyInjectedToolRuntime): ChatHistoryToolScope {
     chatId: scope.chatId,
   };
 }
+/** The same memory-granted operations as the injected tools, with trusted root-chat scope. */
 export const desktopChatHistoryPort: AgentChatHistoryPort<CanopyInjectedToolRuntime> =
   {
     search: (input, call) =>

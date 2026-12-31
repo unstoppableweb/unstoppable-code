@@ -21,11 +21,16 @@ import {
   unshareTrackedPlanForWindow,
 } from '../ipc/plans';
 
+/** The organization the window's sidebar scopes to, if one. */
 export function selectedOrganizationId(): string | undefined {
   const context = getWorkspaceScopingContext();
   return context?.kind === 'organization' ? context.organizationId : undefined;
 }
 
+/**
+ * The account's own memberships: the workspace context's list is empty while
+ * the organization-projects rollout is off.
+ */
 export async function memberOrganizationIds(): Promise<ReadonlySet<string>> {
   const account = await loadCanopyCloudAccount();
   return new Set(
@@ -36,6 +41,13 @@ export async function memberOrganizationIds(): Promise<ReadonlySet<string>> {
 const PUBLISH_PUBLIC_LINK = 'Publish public link';
 const KEEP_PRIVATE = 'Keep it private';
 
+/**
+ * The main owners behind App Advisor's sharing actions (CAN-6003): the
+ * window's agent, plan and run sharing owners on the hosted clients, the
+ * window's organization context and memberships, the stored chat tabs, this
+ * chat's AskUserQuestion, and core.chat.update as the advisor chat with only
+ * core.chat.write for a run's sharedRun marker.
+ */
 export function mainAdvisorSharingActionHost(options: {
   chatId: string;
   idempotencyKey: string;

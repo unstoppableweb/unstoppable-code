@@ -11,6 +11,7 @@ function hasClosestMethod(value: unknown): value is ClosestCapableTarget {
   );
 }
 
+/** Whether an event target sits inside an integrated-terminal pane. */
 export function isTerminalTarget(target: EventTarget | null): boolean {
   if (!hasClosestMethod(target)) {
     return false;

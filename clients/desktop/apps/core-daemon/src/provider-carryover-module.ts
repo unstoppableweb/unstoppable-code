@@ -16,6 +16,16 @@ import {
   type ConfigProviderCarryoverGetResult,
 } from '@canopy/protocol/canopy-core';
 
+/*
+ * `core.config.providerCarryover.get` (CAN-9909): the confirmation under a
+ * provider's sign-in, counted on the daemon from the same discovery a chat
+ * runs. Claude and Cursor read the user's home folders and the daemon-owned
+ * plugin catalog; Codex asks Codex's own `skills/list` and `plugin/list`
+ * through the daemon's marketplace provider launcher. A read: nothing is
+ * written, and an unreadable source counts as nothing, as main's read did.
+ */
+
+/** The Codex calls the summary makes; absent where no launcher is selected. */
 export interface DaemonProviderCarryoverCodex {
   listCodexPlugins(): Promise<CodexPluginListLike>;
   listCodexSkills(): Promise<CodexSkillsListLike>;
@@ -24,6 +34,7 @@ export interface DaemonProviderCarryoverCodex {
 export interface DaemonProviderCarryoverOptions {
   readonly dataRoot: string;
   readonly environment?: Readonly<Record<string, string | undefined>>;
+  /** Bound after the marketplace launcher is composed. */
   readonly codex: () => DaemonProviderCarryoverCodex | undefined;
 }
 
@@ -50,6 +61,9 @@ export function createDaemonProviderCarryoverModule(
       roots: () => resolveInheritedCursorRoots(env),
       listCodexPlugins: () => codexPort(options).listCodexPlugins(),
       listCodexSkills: () => codexPort(options).listCodexSkills(),
+      // Main's cache-only marketplaces: an absent or legacy catalog matches
+      // nothing; an unreadable one throws and the count treats it as
+      // nothing too.
       marketplaces: async () => {
         const health = await readPluginCatalogUnobservedAsync(
           join(options.dataRoot, 'plugins-cache.json'),
@@ -60,6 +74,8 @@ export function createDaemonProviderCarryoverModule(
         );
       },
     });
+    // Bounded as the schema bounds them, so one long label never drops the
+    // whole summary.
     return {
       ...summary,
       attention: summary.attention
@@ -77,6 +93,8 @@ export function createDaemonProviderCarryoverModule(
     },
     handlers: {
       queries: {
+        // One read per provider at a time: a caller arriving while one runs
+        // shares its answer, so repeated calls never stack Codex launches.
         'core.config.providerCarryover.get': ({
           provider,
         }): Promise<ConfigProviderCarryoverGetResult> => {

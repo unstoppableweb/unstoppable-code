@@ -17,6 +17,7 @@ export interface InstallTarget {
 }
 
 export interface PluginOwnershipPort {
+  /** From the preference authority, never a second preferences file reader. */
   pendingUninstalls(): Promise<
     readonly { readonly target: InstalledItemRef }[]
   >;
@@ -24,6 +25,7 @@ export interface PluginOwnershipPort {
     HarnessInstallRecordStore<ItemHarnessInstalls>,
     'read' | 'update'
   >;
+  /** Shared with the companion claim coordinator. Fence even an in-flight Add. */
   noteDirectPluginAdd(key: string): void;
 }
 
@@ -47,6 +49,11 @@ export async function uninstallPending(
   );
 }
 
+/** A direct install takes ownership of a copy under every name it is known
+ * by (the listing name and, when the copy renames it, the installed manifest
+ * name). Advance each name's direct-add fence first, so an in-flight claim
+ * under either generation is refused, then drop matching links through the
+ * existing cross-process record fence, rechecking inside the update. */
 export async function releasePluginCompanions(
   ownership: PluginOwnershipPort,
   targets: readonly InstallTarget[],

@@ -1,3 +1,9 @@
+/**
+ * Paging through an MCP server's `tools/list`, shared by every transport the
+ * desktop probes (HTTP discovery and the stdio connection test), so both
+ * apply the same limits and validation.
+ */
+
 export const MCP_DISCOVERY_MAX_TOOLS = 10_000;
 export const MCP_DISCOVERY_MAX_TOOL_NAME_BYTES = 1024;
 export const MCP_DISCOVERY_MAX_TOOL_PAGES = 100;
@@ -27,15 +33,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export interface McpToolsPage {
+  /** The JSON-RPC response, or null when the transport returned none. */
   readonly message: Readonly<Record<string, unknown>> | null;
   readonly responseBytes: number;
 }
 
+/**
+ * Requests one `tools/list` page. `id` is the JSON-RPC request id and
+ * `timeoutMs` the time left before the listing's deadline.
+ */
 export type McpToolsPageRequest = (
   request: { jsonrpc: '2.0'; id: number; method: 'tools/list'; params: object },
   timeoutMs: number,
 ) => Promise<McpToolsPage>;
 
+/**
+ * Lists an initialized MCP server's tool names, following `nextCursor` within
+ * the page, tool, name, byte and duration limits.
+ */
 export async function listMcpToolNames(
   requestPage: McpToolsPageRequest,
   maxResponseBytes: number,

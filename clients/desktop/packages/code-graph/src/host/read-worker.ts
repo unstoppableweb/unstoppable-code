@@ -15,15 +15,24 @@ import {
   type CodeGraphWorktreeScope,
 } from './read-service';
 
+/*
+ * The read service as the worker the `worker.codeGraph` read handlers serve
+ * (CAN-4150): every failure becomes a closed outcome, so the handlers turn
+ * each refusal into its typed operation error. Electron main and the core
+ * daemon compose it over their own read service.
+ */
+
 export type CodeGraphReadWorkerOutcome<Value> =
   | { ok: true; value: Value }
   | { ok: false; refusal: CodeGraphReadFailure }
   | {
       ok: false;
       request: CodeGraphReadServiceErrorReason;
+      /** Fixed text naming what was wrong; never a path. */
       message: string;
     };
 
+/** The read kinds a query answers; anything else is an invalid response. */
 export type CodeGraphReadWorkerResultKind =
   | 'calls'
   | 'readonly-summary'
@@ -34,6 +43,7 @@ export type CodeGraphReadWorkerResultKind =
 
 export interface CodeGraphReadWorkerAnswer extends CodeGraphGraphState {
   presence: 'present' | 'absent';
+  /** The read host's value, before it crosses the boundary as JSON. */
   result: { kind: CodeGraphReadWorkerResultKind; value: unknown };
 }
 

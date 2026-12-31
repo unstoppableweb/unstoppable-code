@@ -1,12 +1,11 @@
-import { sidebarFailureMeta } from '@/lib/sidebar-failure-toast';
 import { useMemo } from 'react';
+import type { Descendant } from 'slate';
 import type { CanopyClient } from '@canopy/app-core';
 import {
   sidebarActivityStandaloneChatKey,
   sidebarActivityWorktreeChatKey,
   useSidebarActivityModeStore,
   type SidebarActivityEntry,
-  type SidebarActivityChatStatus,
 } from '@canopy/app-state';
 import {
   snapshotWorkspaceMatchesContext,
@@ -15,25 +14,12 @@ import {
 } from '@canopy/ui-app';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import type { WorktreeChatBadgeChatRef } from '@canopy/desktop-shared/types';
-import { latestChatTurnEnd } from '@canopy/desktop-shared/remote-control/last-turn-end';
-import { hasBackgroundWork } from '@canopy/desktop-shared/lib/background-work';
-import {
-  chatDelegationKey,
-  useDelegationActivityStore,
-  type DelegationActivityState,
-} from '@/stores/delegationActivityStore';
-import {
-  liveBackgroundTaskKey,
-  useLiveBackgroundTaskStore,
-  type LiveBackgroundTaskState,
-} from '@/stores/liveBackgroundTaskStore';
-import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
-import type { ChatState } from '@/stores/chat/state';
+import { draftHasContent } from '@/lib/chat-draft-content';
 import { reportRendererConsoleError } from '@/lib/renderer-error-logging';
 import { useChatStore } from '@/stores/chatStore';
 import { useGitHubStore } from '@/stores/githubStore';
 import { useNavigationStore } from '@/stores/navigationStore';
-import { useSidebarProjects } from './sidebar-projects';
+import { useProjectsStore } from '@/stores/projectsStore';
 import {
   getSidebarProjectEntries,
   useStandaloneChatStore,
@@ -44,10 +30,18 @@ import {
   useSidebarScopingContext,
 } from './useSidebarScopingContext';
 
+/**
+ * Desktop host for the shared sidebar Activity mode (CAN-390). The chat store
+ * keys tabs by `<project>/<worktree>` for Code worktrees and by
+ * `<project>/<work entry>` for Cowork, with tab ids equal to chat ids; these
+ * helpers translate that into Activity's scope-qualified keys.
+ */
+
 interface ActivityChatTab {
   readonly id: string;
   readonly kind?: string;
   readonly unread?: boolean;
+  readonly pendingAttachments?: readonly unknown[];
 }
 
 interface ActivityChatScopes {
@@ -62,6 +56,11 @@ interface ActivityChatScopes {
   >;
 }
 
+export interface DesktopActivityDraftState extends ActivityChatScopes {
+  readonly tabDrafts: Readonly<Record<string, Descendant[]>>;
+  readonly composerTextPresent: Readonly<Record<string, boolean>>;
+}
+
 export interface DesktopActivityUnreadState extends ActivityChatScopes {
   readonly persistedWorktreeBadges: Readonly<
     Record<
@@ -71,6 +70,7 @@ export interface DesktopActivityUnreadState extends ActivityChatScopes {
   >;
 }
 
+/** One Cowork project's work entries with their unread chat refs. */
 export interface DesktopActivityCoworkEntries {
   readonly projectId: string;
   readonly entries: readonly {
@@ -90,6 +90,7 @@ function splitScopeKey(
   };
 }
 
+/** Activity key of a chat-store tab, or `null` for an unparseable scope. */
 export function desktopChatScopeActivityKey(
   scopeKey: string,
   chatId: string,
@@ -102,87 +103,67 @@ export function desktopChatScopeActivityKey(
     : sidebarActivityWorktreeChatKey(scope.projectId, scope.scopeId, chatId);
 }
 
-type ActivityState = Pick<
-  ChatState,
-  | 'worktreeChats'
-  | 'persistedWorktreeBadges'
-  | 'pendingQuestions'
-  | 'pendingApprovals'
-  | 'pendingPlanExits'
->;
-
-export function desktopActivityStatuses(
-  state: ActivityState,
-  coworkProjectIds: ReadonlySet<string>,
-  delegations?: DelegationActivityState['byChat'],
-  backgroundTasks?: LiveBackgroundTaskState['byChat'],
-): ReadonlyMap<string, SidebarActivityChatStatus> {
-  const statuses = new Map<string, SidebarActivityChatStatus>();
-  function set(
-    scope: string,
-    chatId: string,
-    status: SidebarActivityChatStatus,
-  ): void {
-    const key = desktopChatScopeActivityKey(scope, chatId, coworkProjectIds);
-    if (key !== null) statuses.set(key, status);
-  }
-  for (const [scope, badges] of Object.entries(state.persistedWorktreeBadges)) {
-    if (state.worktreeChats[scope]) continue;
-    for (const chat of badges.approvalChats) set(scope, chat.chatId, 'plan');
-  }
-  for (const [scope, chats] of Object.entries(state.worktreeChats)) {
-    const target = splitScopeKey(scope);
-    if (!target) continue;
-    const { projectId, scopeId } = target;
-    for (const tab of chats.tabs) {
-      if (tab.kind !== undefined && tab.kind !== 'chat') continue;
-      if (
-        tab.pendingPlanExit ||
-        (tab.trackedPlanId && tab.trackedPlanReviewStatus === 'pending')
-      )
-        set(scope, tab.id, 'plan');
-      else if (
-        tab.status === 'streaming' ||
-        hasBackgroundWork(
-          delegations?.[chatDelegationKey(projectId, scopeId, tab.id)],
-          backgroundTasks?.[liveBackgroundTaskKey(projectId, scopeId, tab.id)]
-            ?.liveTasks ?? [],
-        )
-      )
-        set(scope, tab.id, 'working');
-      else if (
-        tab.status === 'error' ||
-        latestChatTurnEnd(tab)?.outcome === 'failed'
-      )
-        set(scope, tab.id, 'failed');
-      else set(scope, tab.id, 'idle');
-    }
-  }
-  for (const pending of Object.values(state.pendingPlanExits))
-    set(`${pending.projectId}/${pending.worktreeId}`, pending.chatId, 'plan');
-  for (const pending of Object.values(state.pendingApprovals)) {
-    if (pending.surface !== 'non-chat')
-      set(
-        `${pending.projectId}/${pending.worktreeId}`,
-        pending.chatId,
-        'approval',
-      );
-  }
-  for (const pending of Object.values(state.pendingQuestions)) {
-    if (
-      pending.answeredAt === undefined &&
-      pending.dismissedAt === undefined &&
-      pending.answers === undefined
-    )
-      set(
-        `${pending.projectId}/${pending.worktreeId}`,
-        pending.chatId,
-        'question',
-      );
-  }
-  return statuses;
+function tabHasDraft(
+  tab: ActivityChatTab,
+  state: DesktopActivityDraftState,
+): boolean {
+  if (state.composerTextPresent[tab.id] === true) return true;
+  if ((tab.pendingAttachments?.length ?? 0) > 0) return true;
+  const draft = state.tabDrafts[tab.id];
+  return draft !== undefined && draftHasContent(draft);
 }
 
+/**
+ * Keys of inventory chats holding unsent work: typed text or file references
+ * (saved or still in the open composer) or pending attachments. A draft whose
+ * chat cannot be matched to exactly one inventory row is dropped.
+ */
+export function collectDesktopDraftKeys(
+  state: DesktopActivityDraftState,
+  coworkProjectIds: ReadonlySet<string>,
+  inventoryKeysByChatId: ReadonlyMap<string, readonly string[]>,
+): Set<string> {
+  const keys = new Set<string>();
+  const matchedTabIds = new Set<string>();
+  for (const [scopeKey, scope] of Object.entries(state.worktreeChats)) {
+    for (const tab of scope.tabs) {
+      if (tab.kind !== undefined && tab.kind !== 'chat') continue;
+      // Saved composer state is keyed only by tab id. When ids collide, only
+      // attachments on this scoped tab prove that this particular chat has a draft.
+      const candidates = inventoryKeysByChatId.get(tab.id);
+      if (
+        candidates && candidates.length > 1
+          ? (tab.pendingAttachments?.length ?? 0) === 0
+          : !tabHasDraft(tab, state)
+      )
+        continue;
+      const key = desktopChatScopeActivityKey(
+        scopeKey,
+        tab.id,
+        coworkProjectIds,
+      );
+      if (key === null) continue;
+      matchedTabIds.add(tab.id);
+      if (inventoryKeysByChatId.get(tab.id)?.includes(key) === true)
+        keys.add(key);
+    }
+  }
+  // A saved draft whose scope is no longer hydrated still names its chat;
+  // it counts only when that chat id is unambiguous in the inventory.
+  for (const [tabId, draft] of Object.entries(state.tabDrafts)) {
+    if (matchedTabIds.has(tabId) || !draftHasContent(draft)) continue;
+    const candidates = inventoryKeysByChatId.get(tabId);
+    if (candidates?.length === 1) keys.add(candidates[0]);
+  }
+  return keys;
+}
+
+/**
+ * Live unread keys, newline-joined and sorted so a selector can return a
+ * stable primitive. Hydrated scopes are authoritative even when empty;
+ * persisted badges cover unhydrated worktrees, and Cowork entry metadata
+ * covers unhydrated work entries.
+ */
 export function desktopUnreadSignature(
   state: DesktopActivityUnreadState,
   cowork: readonly DesktopActivityCoworkEntries[],
@@ -224,6 +205,7 @@ export function desktopUnreadSignature(
   return keys.sort().join('\n');
 }
 
+/** The chat on screen, or `null` when no chat page shows one. */
 export function desktopActiveChatKey(
   state: ActivityChatScopes & {
     readonly selectedWorktree: {
@@ -281,10 +263,13 @@ function coworkEntriesOf(
 export async function loadDesktopSidebarActivityInventory(
   client: CanopyClient,
 ): Promise<SidebarActivityHostInventory> {
+  // Activity reads no chat's model catalog, which is about 115 KB a chat.
   const snapshot = await client.query('session.snapshot', {
     includeChatSummaries: true,
     compactChats: true,
   });
+  // Read the context, drafts, and unread state as of completion, not as of
+  // the click, so they agree with the inventory they classify.
   const context = getSidebarScopingContext();
   const inventory = {
     workspaces: snapshot.workspaces.filter((workspace) =>
@@ -294,6 +279,9 @@ export async function loadDesktopSidebarActivityInventory(
     standaloneChats: snapshot.standaloneChats,
     chatSummaries: snapshot.chatSummaries,
   };
+  // Cold Cowork projects may never have mounted their normal sidebar rows.
+  // Hydrate the existing canonical metadata store before freezing membership;
+  // otherwise an empty, unhydrated registry would incorrectly clear its dots.
   for (const workspace of inventory.workspaces) {
     if (workspace.type !== 'cowork') continue;
     const standalone = useStandaloneChatStore.getState();
@@ -301,6 +289,32 @@ export async function loadDesktopSidebarActivityInventory(
       await standalone.refreshWorkEntries(workspace.localId);
     else await standalone.loadSidebarProjectEntries(workspace.localId);
   }
+  const keysByChatId = new Map<string, string[]>();
+  const addKey = (chatId: string, key: string): void => {
+    const keys = keysByChatId.get(chatId);
+    if (keys === undefined) keysByChatId.set(chatId, [key]);
+    else keys.push(key);
+  };
+  for (const summary of inventory.chatSummaries) {
+    if (
+      summary.scope === 'worktree' &&
+      summary.workspaceLocalId !== undefined &&
+      summary.worktreeLocalId !== undefined
+    )
+      addKey(
+        summary.chatId,
+        sidebarActivityWorktreeChatKey(
+          summary.workspaceLocalId,
+          summary.worktreeLocalId,
+          summary.chatId,
+        ),
+      );
+  }
+  for (const chat of inventory.standaloneChats)
+    addKey(
+      chat.localId,
+      sidebarActivityStandaloneChatKey(chat.projectLocalId, chat.localId),
+    );
   const coworkProjectIds = new Set(
     inventory.workspaces
       .filter((workspace) => workspace.type === 'cowork')
@@ -313,6 +327,9 @@ export async function loadDesktopSidebarActivityInventory(
     coworkProjectIds,
   );
   const unreadKeys = new Set(unread === '' ? [] : unread.split('\n'));
+  // Startup hydration may not have reached a worktree that has no persisted
+  // badges yet. The live store knows nothing about that scope, so the
+  // snapshot's own unread flag decides its membership.
   for (const summary of inventory.chatSummaries) {
     if (
       summary.scope !== 'worktree' ||
@@ -338,24 +355,8 @@ export async function loadDesktopSidebarActivityInventory(
   return {
     inventory,
     unreadKeys,
+    draftKeys: collectDesktopDraftKeys(chat, coworkProjectIds, keysByChatId),
   };
-}
-
-function reportOpenFailure(
-  entry: SidebarActivityEntry,
-  message: string,
-  caught?: unknown,
-): void {
-  useGitHubStore.getState().addToast(
-    message,
-    'error',
-    undefined,
-    sidebarFailureMeta({
-      title: "Couldn't open the chat",
-      caught,
-      retry: () => openDesktopActivityChat(entry),
-    }),
-  );
 }
 
 function openDesktopActivityChat(entry: SidebarActivityEntry): void {
@@ -374,99 +375,32 @@ function openDesktopActivityChat(entry: SidebarActivityEntry): void {
         },
   )
     .then((result) => {
-      if (!result.ok) reportOpenFailure(entry, result.error);
+      if (!result.ok) useGitHubStore.getState().addToast(result.error, 'error');
     })
     .catch((error: unknown) => {
       reportRendererConsoleError('Opening an Activity chat failed', { error });
-      reportOpenFailure(entry, "It didn't load.", error);
+      useGitHubStore
+        .getState()
+        .addToast("Couldn't open the chat. Try again.", 'error', undefined, {
+          caught: error,
+        });
     });
-}
-
-function sameActivityInputs(
-  previous: ActivityState,
-  next: ActivityState,
-): boolean {
-  if (
-    previous.pendingQuestions !== next.pendingQuestions ||
-    previous.pendingApprovals !== next.pendingApprovals ||
-    previous.pendingPlanExits !== next.pendingPlanExits ||
-    previous.persistedWorktreeBadges !== next.persistedWorktreeBadges
-  )
-    return false;
-  if (previous.worktreeChats === next.worktreeChats) return true;
-  const keys = Object.keys(next.worktreeChats);
-  return (
-    keys.length === Object.keys(previous.worktreeChats).length &&
-    keys.every((key) => {
-      const before = previous.worktreeChats[key];
-      const after = next.worktreeChats[key];
-      if (before === after) return true;
-      if (!before || before.tabs.length !== after.tabs.length) return false;
-      return after.tabs.every((tab, index) => {
-        const prior = before.tabs[index];
-        return (
-          prior === tab ||
-          (prior.id === tab.id &&
-            prior.kind === tab.kind &&
-            prior.status === tab.status &&
-            prior.unread === tab.unread &&
-            prior.pendingPlanExit === tab.pendingPlanExit &&
-            prior.trackedPlanId === tab.trackedPlanId &&
-            prior.trackedPlanReviewStatus === tab.trackedPlanReviewStatus &&
-            prior.lastAcceptedUserMessageId === tab.lastAcceptedUserMessageId &&
-            prior.unacceptedTurnEnds === tab.unacceptedTurnEnds &&
-            prior.turnEnds === tab.turnEnds)
-        );
-      });
-    })
-  );
-}
-
-interface DesktopActivitySignals {
-  readonly liveChats: ReadonlyMap<string, SidebarActivityChatStatus>;
-  readonly unreadKeys: ReadonlySet<string>;
-  readonly knownScopes: ReadonlySet<string>;
-}
-
-function activitySelector(
-  cowork: readonly DesktopActivityCoworkEntries[],
-  coworkProjectIds: ReadonlySet<string>,
-  delegations: DelegationActivityState['byChat'] | undefined,
-  backgroundTasks: LiveBackgroundTaskState['byChat'] | undefined,
-): (state: ActivityState) => DesktopActivitySignals {
-  let previous: ActivityState | undefined;
-  let result: DesktopActivitySignals | undefined;
-  return (state: ActivityState): DesktopActivitySignals => {
-    const prior = previous;
-    previous = state;
-    if (result && prior && sameActivityInputs(prior, state)) return result;
-    const unread = desktopUnreadSignature(state, cowork, coworkProjectIds);
-    result = {
-      liveChats: desktopActivityStatuses(
-        state,
-        coworkProjectIds,
-        delegations,
-        backgroundTasks,
-      ),
-      unreadKeys: new Set(unread === '' ? [] : unread.split('\n')),
-      knownScopes: new Set([
-        ...Object.keys(state.worktreeChats),
-        ...Object.keys(state.persistedWorktreeBadges),
-      ]),
-    };
-    return result;
-  };
 }
 
 const EMPTY_KEYS: ReadonlySet<string> = new Set();
 
+/**
+ * The desktop Activity host. Live unread and active-chat subscriptions only
+ * do work while Activity is on, so the chat store's streaming updates cost
+ * nothing in the normal tree.
+ */
 export function useDesktopSidebarActivityHost(
   client: CanopyClient,
 ): SidebarActivityHost {
   const context = useSidebarScopingContext();
   const sessionKey = workspaceContextKey(context);
   const enabled = useSidebarActivityModeStore((state) => state.enabled);
-  const projects = useSidebarProjects();
+  const projects = useProjectsStore((state) => state.projects);
   const coworkProjectIds = useMemo(
     () => coworkProjectIdsOf(projects),
     [projects],
@@ -494,28 +428,11 @@ export function useDesktopSidebarActivityHost(
       workEntries,
     ],
   );
-  const delegations = useDelegationActivityStore((state) =>
-    enabled ? state.byChat : undefined,
+  const unreadSignature = useChatStore((state) =>
+    enabled ? desktopUnreadSignature(state, cowork, coworkProjectIds) : '',
   );
-  const backgroundTasks = useLiveBackgroundTaskStore((state) =>
-    enabled ? state.byChat : undefined,
-  );
-  const unseenFailedWorktrees = usePipelineRunsStore((state) =>
-    enabled ? state.unseenFailedPipelineWorktreeKeys : undefined,
-  );
-  const selectActivity = useMemo(
-    () =>
-      enabled
-        ? activitySelector(
-            cowork,
-            coworkProjectIds,
-            delegations,
-            backgroundTasks,
-          )
-        : (): undefined => undefined,
-    [enabled, cowork, coworkProjectIds, delegations, backgroundTasks],
-  );
-  const activity = useChatStore(selectActivity);
+  // Only the two pages that show a chat matter here; a move between other
+  // pages must not re-render the sidebar.
   const activePage = useNavigationStore((state) =>
     state.activePage === 'chat' || state.activePage === 'main'
       ? state.activePage
@@ -524,17 +441,21 @@ export function useDesktopSidebarActivityHost(
   const activeChatKey = useChatStore((state) =>
     enabled ? desktopActiveChatKey(state, activePage, coworkProjectIds) : null,
   );
+  const unreadKeys = useMemo(
+    (): ReadonlySet<string> =>
+      unreadSignature === ''
+        ? EMPTY_KEYS
+        : new Set(unreadSignature.split('\n')),
+    [sessionKey, unreadSignature],
+  );
   return useMemo(
     (): SidebarActivityHost => ({
       sessionKey,
       loadInventory: () => loadDesktopSidebarActivityInventory(client),
-      unreadKeys: activity?.unreadKeys ?? EMPTY_KEYS,
-      liveChats: activity?.liveChats,
-      unseenFailedWorktrees,
-      knownScopes: activity?.knownScopes,
+      unreadKeys,
       activeChatKey,
       onOpenChat: openDesktopActivityChat,
     }),
-    [activeChatKey, activity, client, sessionKey, unseenFailedWorktrees],
+    [activeChatKey, client, sessionKey, unreadKeys],
   );
 }

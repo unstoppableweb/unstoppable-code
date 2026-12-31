@@ -1,9 +1,13 @@
+// Probe a trusted, request-intercepted verification document. No site script or
+// network response may run, including an already-registered service worker.
 module.exports = async function verifyClosed(
   control,
   origin,
   topLevelOrigin = origin,
   progress = [],
 ) {
+  // Destroy the fixture-owned inert control on deadline; never leave a raced
+  // evaluation alive behind teardown. The enclosing native probe retains 60s.
   let destruction;
   const deadline = setTimeout(() => {
     progress.push({ stage: 'verification-deadline', origin });
@@ -130,6 +134,7 @@ module.exports = async function verifyClosed(
     progress.push({ stage: 'inspected' });
     return inspected.semantic;
   } finally {
+    // Keep the same deadline through inert navigation/Fetch cleanup as well.
     try {
       if (destruction) await destruction;
       if (!control.isDestroyed?.()) {

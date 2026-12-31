@@ -1,3 +1,11 @@
+/**
+ * Stages the bundled skills beside a standalone daemon (CAN-4483): the
+ * brand-rendered skills tree the desktop ships as `resources/skills`, copied
+ * to `<targetDir>/resources/skills`, where the daemon's skill list resolves
+ * it. The folder is always created, even with no skills, so a staged daemon
+ * tells "no bundled skills" apart from "not staged". Refuses a link or any
+ * entry other than a folder or a file: the daemon's reader would refuse it.
+ */
 import {
   cpSync,
   existsSync,
@@ -22,6 +30,7 @@ function assertPlainTree(dir, relativeName) {
   }
 }
 
+/** Copies `sourceDir` (absent: no skills) beside the daemon in `targetDir`; returns the copy. */
 export function stageDaemonBundledSkills({ sourceDir, targetDir }) {
   const destination = join(targetDir, ...DAEMON_BUNDLED_SKILLS_DIRECTORY);
   if (existsSync(sourceDir)) {

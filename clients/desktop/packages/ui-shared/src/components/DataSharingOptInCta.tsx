@@ -10,6 +10,12 @@ import {
 import { Notice, NoticeButton } from '../primitives/Notice';
 import { Button } from '../primitives/Button';
 
+// Every string below is the approved CAN-3383 copy (docs/ux-writing.md,
+// "Data-sharing opt-in hints"). Keep sentences short, keep dynamic names as
+// whole placeholders, and avoid the technical setting vocabulary the Privacy
+// tab uses (that tab keeps the precise names on purpose).
+
+/** Plain-language names for each kind of work an opt-in shares. */
 const SCOPE_PLAIN_LABELS: Record<DataSharingScopeKey, string> = {
   metadata: 'work stats',
   plans: 'plans',
@@ -17,6 +23,7 @@ const SCOPE_PLAIN_LABELS: Record<DataSharingScopeKey, string> = {
   transcripts: 'chats',
 };
 
+/** The invitation that heads each feature's hint and confirmation. */
 const FEATURE_HEADLINES: Record<DataSharingOptInFeature, string> = {
   'feed-activity': 'Share your work in the timeline.',
   statistics: 'Add your work to statistics.',
@@ -34,6 +41,7 @@ function orderScopes(
   return DATA_SHARING_SCOPE_ORDER.filter((scope) => wanted.has(scope));
 }
 
+/** `a`, `a and b`, `a, b, and c`: one placeholder in the sentence it joins. */
 export function formatDataSharingScopeList(
   scopes: readonly DataSharingScopeKey[],
 ): string {
@@ -43,16 +51,19 @@ export function formatDataSharingScopeList(
   return `${labels.slice(0, -1).join(', ')}, and ${labels[labels.length - 1]}`;
 }
 
+/** The headline for a feature's hint, confirmation sheet, and gallery entry. */
 export function dataSharingOptInHeadline(
   feature: DataSharingOptInFeature,
 ): string {
   return FEATURE_HEADLINES[feature];
 }
 
+/** Primary action label, shared by the inline hint and the sheet. */
 export function dataSharingOptInActionLabel(organizationName: string): string {
   return `Share with ${organizationName}`;
 }
 
+/** Copy the desktop confirmation sheet needs beyond the scope summary. */
 export const DATA_SHARING_OPT_IN_SHEET_COPY = {
   title: 'Review sharing',
   loading: 'Checking your sharing settings…',
@@ -63,6 +74,7 @@ export const DATA_SHARING_OPT_IN_SHEET_COPY = {
     `You already share this work with ${organizationName}.`,
 } as const;
 
+/** State copy, exported for the desktop notice gallery and the sheet. */
 export const DATA_SHARING_OPT_IN_STATE_COPY = {
   savedTitle: 'Sharing settings saved.',
   savedDetail:
@@ -77,6 +89,11 @@ export const DATA_SHARING_OPT_IN_STATE_COPY = {
     `Turn this on in the ${productName} desktop app.`,
   fallbackLink: 'Open Privacy settings',
 } as const;
+/**
+ * Copy for the personal audience: a personal shared project registers through
+ * the viewer's own ("Just me") target, so nothing reaches an organization and
+ * the organization, history, and policy lines do not apply.
+ */
 export const DATA_SHARING_OPT_IN_PERSONAL_COPY = {
   actionLabel: 'Turn on project data sharing',
   saves: (
@@ -95,6 +112,7 @@ const webReviewText = DATA_SHARING_OPT_IN_STATE_COPY.webReview;
 const FALLBACK_LINK = DATA_SHARING_OPT_IN_STATE_COPY.fallbackLink;
 const RETRY_LABEL = 'Try again';
 
+/** Recoverable failures that stay attached to the offer for a retry. */
 export type DataSharingOptInError =
   | 'save-failed'
   | 'application-failed'
@@ -108,6 +126,7 @@ const ERROR_TEXT: Record<DataSharingOptInError, string> = {
     "Couldn't confirm your organization's settings. Try again later.",
 };
 
+/** Recovery text for a failed save, shared by the hint and the sheet. */
 export function dataSharingOptInErrorText(
   error: DataSharingOptInError,
 ): string {
@@ -117,13 +136,25 @@ export function dataSharingOptInErrorText(
 export interface DataSharingOptInScopeSummaryProps {
   organizationName: string;
   productName: string;
+  /** Kinds of work this action turns on, in any order. */
   allowedScopes: readonly DataSharingScopeKey[];
+  /** Requested kinds the organization's policy keeps from being shared. */
   skippedScopes?: readonly DataSharingScopeKey[];
+  /**
+   * Unchanged kinds that start reaching the organization as a consequence
+   * (a recap setting already at organization visibility, waiting on stats).
+   */
   additionalScopes?: readonly DataSharingScopeKey[];
   dataTestId?: string;
   className?: string;
 }
 
+/**
+ * The consent disclosure: what is shared and with whom, that the settings
+ * cover every organization, that Personal and past private work stay private,
+ * and what policy keeps back. Shown before every inline save and in the
+ * desktop confirmation sheet.
+ */
 export function DataSharingOptInScopeSummary({
   organizationName,
   productName,
@@ -140,6 +171,8 @@ export function DataSharingOptInScopeSummary({
       text: `Shares your ${formatDataSharingScopeList(allowedScopes)} with ${organizationName} in ${productName}.`,
     });
   }
+  // What the organization's owners can do with it: the same disclosure the
+  // Privacy rows carry (`dataSharingOrganizationAccessNote`).
   const ownerVisible = orderScopes([
     ...allowedScopes,
     ...additionalScopes,
@@ -189,6 +222,7 @@ type SummaryInput = Omit<
   'organizationName' | 'productName' | 'dataTestId'
 >;
 
+/** How the offer is acted on; each platform supplies exactly one. */
 export type DataSharingOptInOfferAction =
   | {
       kind: 'desktop';
@@ -198,7 +232,9 @@ export type DataSharingOptInOfferAction =
     }
   | {
       kind: 'web';
+      /** Parameterized desktop confirmation link. */
       href: string;
+      /** Bare Privacy link kept for desktops that predate the confirmation. */
       fallbackHref: string;
       onActivate: () => void;
     }
@@ -206,11 +242,14 @@ export type DataSharingOptInOfferAction =
 
 interface DataSharingOptInBaseProps {
   feature: DataSharingOptInFeature;
+  /** Brand helper output, never a literal product name. */
   productName: string;
+  /** Defaults to `data-sharing-opt-in-<feature>`. */
   dataTestId?: string;
   className?: string;
 }
 
+/** The default audience: the organization that owns the work. */
 type DataSharingOptInOrganizationProps = DataSharingOptInBaseProps & {
   organizationName: string;
 } & (
@@ -225,6 +264,10 @@ type DataSharingOptInOrganizationProps = DataSharingOptInBaseProps & {
     | { state: 'managed' }
   );
 
+/**
+ * The personal audience: work with no organization, shared only with the
+ * viewer. Only the offer and saved states apply, and only a direct save.
+ */
 type DataSharingOptInPersonalProps = DataSharingOptInBaseProps & {
   audience: 'personal';
 } & (
@@ -263,9 +306,15 @@ function FallbackLink({
   );
 }
 
+/**
+ * Quiet, display-only hint shown where the viewer's own sharing choices keep
+ * an organization feature from receiving their work. It never fetches; each
+ * app supplies one adapter that resolves state and wires the action.
+ */
 export function DataSharingOptInCta(
   props: DataSharingOptInCtaProps,
 ): JSX.Element {
+  // `className` places the hint; the Notice owns everything inside it.
   if (props.className === undefined) return <OptInNotice {...props} />;
   return (
     <div className={props.className}>
@@ -333,6 +382,7 @@ function PersonalOptInNotice(
       onDismiss={onDismiss}
       dismissTestId={`${testId}-dismiss`}
       detail={error ? ERROR_TEXT[error] : undefined}
+      // The disclosure is a list, so the headline sits on its own line.
       title={dataSharingOptInHeadline(feature)}
       titleLayout="stacked"
     >
@@ -409,6 +459,9 @@ function OptInNotice(props: DataSharingOptInCtaProps): JSX.Element {
 
   const { action, summary, onDismiss } = props;
 
+  // Web and mobile only hand off to the desktop review, which shows the full
+  // disclosure before anything is saved. Here the hint stays one line: the
+  // invitation, where it continues, and at most one action.
   if (action.kind === 'web' || action.kind === 'mobile') {
     const webAction = action.kind === 'web' ? action : null;
     return (
@@ -450,6 +503,7 @@ function OptInNotice(props: DataSharingOptInCtaProps): JSX.Element {
     );
   }
 
+  // The desktop saves from this hint, so the full disclosure stays inline.
   const error = action.error ?? null;
   return (
     <Notice
@@ -477,6 +531,7 @@ function OptInNotice(props: DataSharingOptInCtaProps): JSX.Element {
       onDismiss={onDismiss}
       dismissTestId={`${testId}-dismiss`}
       detail={error ? ERROR_TEXT[error] : undefined}
+      // The disclosure is a list, so the headline sits on its own line.
       title={dataSharingOptInHeadline(feature)}
       titleLayout="stacked"
     >

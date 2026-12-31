@@ -28,6 +28,7 @@ function assertNotCancelled(signal: AbortSignal | undefined): void {
     );
 }
 
+/** Carries an in-process guard for one command through core.chat.update. */
 export function withWorkflowSettingsSelection<T>(
   request: WorkflowSettingsSelection,
   run: () => Promise<T>,

@@ -4,6 +4,7 @@ export function isOnboardingObject(
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Accept complete ISO date-times, canonicalizing offsets to UTC. */
 export function normalizeTimestamp(value: unknown): string | undefined {
   if (
     typeof value !== 'string' ||

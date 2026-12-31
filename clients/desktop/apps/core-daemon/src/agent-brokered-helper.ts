@@ -30,6 +30,7 @@ import {
 
 interface BrokeredHelperOptions {
   readonly credentials: HelperCredentialAuthority;
+  /** The stored organization model policy, for requested and served models. */
   readonly policy: HelperPolicyPreflight;
   readonly dataRoot: string;
   createHost(
@@ -58,6 +59,10 @@ function unavailable(): CanopyOperationError {
   });
 }
 
+/**
+ * A policy lookup that throws decides nothing: the helper is unavailable, not
+ * a failed model run, and it never launches.
+ */
 function failClosedPolicy(
   policy: HelperPolicyPreflight,
 ): HelperPolicyPreflight {
@@ -107,6 +112,13 @@ async function execute(
       policyRefusalMessage:
         'The organization model policy blocks this helper model.',
       signal,
+      // The desktop owns the predicate. Collect bounded candidates without
+      // recording prompt or response content on the private child operation.
+      // The agent host runner already returns at most this many candidates
+      // (helper-runner.ts), as for `worker.agent.helper.request`; an answer
+      // after that many rejected ones is not seen here. Main's in-process
+      // path, which serves these routes until a daemon has custody, applies
+      // the predicate directly and has no such bound.
       isResult: (value): value is unknown => {
         if (candidates.length < WORKER_AGENT_HELPER_REQUEST_CANDIDATES_MAX)
           candidates.push(value);
@@ -152,6 +164,8 @@ export function createBrokeredHelperRuntime(
   options: BrokeredHelperOptions,
 ): BrokeredHelperRuntime {
   const lifetime = new AbortController();
+  // Each host binds a single funding expectation. The shared private worker
+  // finds the staging host by run id, even with simultaneous dissimilar calls.
   let worker = options.fallback;
   const policy = failClosedPolicy(options.policy);
   function bind(
@@ -179,6 +193,8 @@ export function createBrokeredHelperRuntime(
     'account-proxy': bind('account-proxy'),
     'ai-credits': bind('ai-credits'),
   };
+  // Each reply can carry up to four full candidates. Keep the replay window
+  // small and scoped to this daemon lifetime.
   const outcomes = new KeyedOutcomes<BrokeredHelperResult>({
     reusedError: helperIdempotencyKeyReusedError,
     max: 16,

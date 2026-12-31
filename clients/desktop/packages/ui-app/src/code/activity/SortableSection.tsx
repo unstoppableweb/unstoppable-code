@@ -17,6 +17,13 @@ import {
   type SpaceRole,
 } from '@canopy/ui-shared/components';
 
+/**
+ * One draggable activity section: a `@dnd-kit` sortable wrapper around the
+ * shared {@link PanelSection}. Pointer activation is passed through
+ * `PanelSection.headerProps` (its opaque bag) so the shared display component
+ * never imports dnd-kit. Keyboard activation uses a separate focus-revealed
+ * handle instead of wrapping the disclosure/action buttons in a sortable role.
+ */
 export interface SortableSectionProps {
   readonly id: string;
   readonly hiddenWhileMounted?: boolean;
@@ -30,6 +37,7 @@ export interface SortableSectionProps {
   readonly defaultCollapsed?: boolean;
   readonly collapsible?: boolean;
   readonly keepBodyMountedWhenCollapsed?: boolean;
+  /** Each new value expands the collapsed section (a host reveal). */
   readonly expandRequest?: number;
   readonly actionCard?: boolean;
   readonly dataTestId?: string;
@@ -84,6 +92,10 @@ export function SortableSection({
     transition,
     opacity: isDragging ? 0.4 : 1,
   };
+  // Action cards contain a real full-card button. Keep pointer dragging on the
+  // wrapper, but do not add dnd-kit's keyboard button semantics around that
+  // button: nested interactive roles make Space/Enter ambiguous between the
+  // action and sortable keyboard activation.
   const sortablePointerDown = listeners?.onPointerDown;
   const pointerDragListener: {
     readonly onPointerDown?: PointerEventHandler<HTMLDivElement>;
@@ -122,7 +134,7 @@ export function SortableSection({
         <>
           <ControlButton
             ref={setActivatorNodeRef}
-            presentation="panel-keyboard-drag"
+            presentation="section-keyboard-reorder"
             {...keyboardDragHandleProps}
           />
           {children}

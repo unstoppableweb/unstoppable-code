@@ -91,22 +91,12 @@ export function ProgressSpecimen(): JSX.Element {
       </SpecimenPanel>
       <SpecimenPanel
         title="ProgressRing"
-        hint="16px and 24px rings with a 2px stroke"
+        hint="16px with a 2px stroke, inside a small control"
       >
         <SpecimenGrid min={120}>
           {TONES.map((tone) => (
             <SpecimenCell key={tone} label={`tone ${tone}`}>
-              <div className="flex items-center gap-3">
-                <ProgressRing
-                  value={tone === 'neutral' ? 30 : 70}
-                  tone={tone}
-                />
-                <ProgressRing
-                  size="large"
-                  value={tone === 'neutral' ? 30 : 70}
-                  tone={tone}
-                />
-              </div>
+              <ProgressRing value={tone === 'neutral' ? 30 : 70} tone={tone} />
             </SpecimenCell>
           ))}
         </SpecimenGrid>

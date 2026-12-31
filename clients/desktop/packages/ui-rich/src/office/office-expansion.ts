@@ -3,6 +3,7 @@ import type { OfficeArchiveData } from './office-archive';
 
 const CHUNK_BYTES = 16 * 1024;
 
+/** Verify admitted ZIP sizes while streaming and discarding expanded bytes. */
 export function assertOfficeArchiveExpansion(
   entries: readonly OfficeArchiveData[],
   onChunk?: (chunk: Uint8Array) => void,
@@ -38,6 +39,7 @@ export function assertOfficeArchiveExpansion(
   }
 }
 
+/** Expand one admitted entry, enforcing the same size checks as above. */
 export function expandOfficeArchiveEntry(entry: OfficeArchiveData): Uint8Array {
   const output = new Uint8Array(entry.expandedSize);
   let offset = 0;

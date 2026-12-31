@@ -288,6 +288,7 @@ async function manifest(
     qualifyMigrationGroup(path, stat);
     const windows = await observeMigrationNode(path, stat, host);
     internalRootMigrationProgress('inspected manifest entry');
+    // Sync filesystem calls avoid lost threadpool completions; yield for the watchdog.
     inspected += 1;
     if (inspected % 256 === 0) await setImmediate();
     const mode = stat.mode & 0o7777;
@@ -317,6 +318,7 @@ async function manifest(
       const target = readlinkSync(path);
       row((gid) => ['link', ...metadata(gid), target]);
     } else if (stat.isDirectory()) {
+      // Directory sizes are filesystem-specific, unlike file and symlink sizes.
       row((gid) => [
         'directory',
         relative,
@@ -329,6 +331,10 @@ async function manifest(
         await visitProjected(join(relative, child), included);
       if (durable) await flushEntry(path);
     } else if (stat.isFile()) {
+      // Source hard links are copied as independent files; inode/link counts
+      // intentionally do not participate in the source/copy fingerprint.
+      // Only small W5 log/receipt records get byte hashes; never scan worktree
+      // contents or opaque credential payloads. Other changes are metadata-only.
       const critical =
         relative.startsWith(`w5${sep}`) && stat.size <= 16 * 1024 * 1024;
       const content = critical
@@ -351,6 +357,7 @@ async function manifest(
         } else await flushEntry(path);
       }
     } else if (!(stat.isSocket() && relative.startsWith(`runtime${sep}`)))
+      // Sockets carry no recoverable data; C must discard stale runtime state.
       refuseLayout(`Special file: ${path}`);
     entries += 1;
     internalRootMigrationProgress(
@@ -361,6 +368,7 @@ async function manifest(
     included = included && !projection?.omitted(relative);
     if (included) return visit(relative, true);
     return visit(relative, false).catch((error: unknown): void => {
+      // Preserve projected-copy refusal precedence over omitted-source errors.
       unfilteredError ??= { error };
     });
   }
@@ -397,6 +405,7 @@ async function preflightInternalRootPaths(
     excluded.some((path) => isWithin(path, join(identity.source, relative)));
   const os = hostOperatingSystem();
   const rootDevice = lstatSync(identity.source).dev;
+  // Windows native custody deliberately refuses paths of 240 UTF-16 units.
   const pathLimit = os === 'darwin' ? 1024 : os === 'win32' ? 240 : 4096;
   const projectedRoots = [
     join(identity.coordination, 'staging'),
@@ -515,6 +524,7 @@ async function inspectRoot(
     await qualifyCopyVolume(identity.source, identity.destination);
   const live = inspectDestination ? identity.destination : identity.source;
   const exists = inspectDestination ? destination : source;
+  // Native Windows custody refuses long entries before it can enumerate the rest.
   if (preflightPaths && !inspectDestination && source)
     await preflightInternalRootPaths(identity, abandonedPaths);
   const tree: TreeManifest = exists
@@ -611,6 +621,7 @@ function lifecycleEvidencePath(
   );
 }
 
+/** Keep the on-disk v7 plan readable by installed internal-478 validators. */
 export async function saveInternalRootJournal(
   journal: InternalRootJournal,
   host: InternalRootFilesystemHost = DEFAULT_FILESYSTEM_HOST,
@@ -648,6 +659,7 @@ export async function saveInternalRootJournal(
       ...(abandonedPaths === undefined ? {} : { abandonedPaths }),
       ...(abandonedCheckouts === undefined ? {} : { abandonedCheckouts }),
     };
+    // Never replace evidence still referenced by the last durable journal.
     if (await statIfPresent(path)) {
       if (
         !isDeepStrictEqual(await readPrivateMigrationJson(path, host), evidence)
@@ -727,6 +739,8 @@ export async function readInternalRootJournal(
         'journal-unsupported',
         'Nonempty coordination directory without a recognized journal; retain it for recovery.',
       );
+    // A killed first save has no authoritative journal yet. Retain private
+    // staging files as inert bytes; this read may precede coordination.
     for (const name of names.filter(
       (name) =>
         isInternalRootCleanupStagingName(name) || isJournalStagingName(name),
@@ -848,6 +862,7 @@ async function readJournalFile(
   }
 }
 
+/** Only selections survive restart; the old plan must never drive new repairs. */
 export async function readInternalRootAbandonmentPlan(
   identity: InternalRootIdentity,
   journal: InternalRootJournal | null,
@@ -894,6 +909,7 @@ function retainedEvidencePath(
   );
 }
 
+/** Caller holds coordination and cold proof; checkOnly precedes external restoration. */
 export async function preserveUnpublishedInternalRoot(
   journal: InternalRootJournal,
   host: InternalRootFilesystemHost = DEFAULT_FILESYSTEM_HOST,
@@ -927,6 +943,7 @@ export async function preserveUnpublishedInternalRoot(
     const expected = sealed
       ? journal.publicationIdentity
       : journal.stagingIdentity;
+    // An interrupted re-clone can replace unsealed private staging's inode.
     const unsealedPrivate =
       !sealed &&
       (path === join(identity.coordination, 'staging') ||
@@ -990,6 +1007,7 @@ export async function preserveUnpublishedInternalRoot(
     await flush(identity.coordination);
   }
   await privateDirectory(retained, host);
+  // Keep opt-ins durable until the new settled repair plan replaces them.
   if (journal.repairPlan) {
     const marker = join(retained, 'restart.json');
     await durableJson(
@@ -1020,6 +1038,7 @@ export async function preserveUnpublishedInternalRoot(
     await flush(dirname(path));
     await flush(retained);
   }
+  // Readers accept sidecars here if preservation stops before the journal move.
   for (const name of await readdir(identity.coordination)) {
     if (
       !/^external-[a-f0-9]{64}\.preimage$/.test(name) &&
@@ -1050,6 +1069,7 @@ export async function preserveUnpublishedInternalRoot(
   );
 }
 
+/** APFS-only primitive; portable construction is explicitly selected by build. */
 export async function cloneInternalRoot(
   source: string,
   destination: string,
@@ -1061,13 +1081,14 @@ export async function cloneInternalRoot(
   if (
     hostOperatingSystem() !== 'darwin' ||
     from.dev !== parent.dev ||
-    filesystem.type !== 26
+    filesystem.type !== 26 // Darwin APFS statfs f_type (not the on-disk NX magic).
   )
     throw new InternalRootMigrationRefused(
       'clone-unavailable',
       'Destination staging requires macOS APFS on the source volume. No full-copy fallback is supported.',
     );
   try {
+    // Verbose progress and the stall watchdog bound hangs, not total clone time.
     const child = spawn(
       '/bin/cp',
       ['-c', '-R', '-p', '-v', source, destination],
@@ -1077,6 +1098,8 @@ export async function cloneInternalRoot(
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
+    // Verbose output proves the clone is advancing without retaining paths or
+    // buffering megabytes of file names in the operator process.
     let outputBytes = 0;
     child.stdout.on('data', (chunk: Buffer) => {
       outputBytes += chunk.length;
@@ -1109,6 +1132,8 @@ export async function cloneInternalRoot(
       });
     });
   } catch (error) {
+    // BSD cp may report skipped Unix sockets with exit 1. They have no destination
+    // payload; accept ONLY that diagnostic, then verify the full data manifest.
     const stderr: unknown =
       typeof error === 'object' && error !== null && 'stderr' in error
         ? error.stderr
@@ -1140,10 +1165,12 @@ export async function cloneInternalRoot(
   }
 }
 
+/** Deterministic private location, never an ordinary resolver candidate. */
 export function internalRootStaging(identity: InternalRootIdentity): string {
   return `${identity.destination}.migration-staging`;
 }
 
+/** A sibling is ours only after its exact inode has been durably journaled. */
 export async function validateInternalRootStaging(
   identity: InternalRootIdentity,
   journal: InternalRootJournal | null,
@@ -1253,6 +1280,7 @@ async function readExternalMetadata(
       before.size > 1024 * 1024
     )
       refuseExternalRecovery('Unsafe or oversized external metadata.');
+    // Bound the read itself, not just a racy pre-read stat.
     const buffer = Buffer.alloc(1024 * 1024 + 1);
     let size = 0;
     while (size < buffer.length) {
@@ -1344,6 +1372,7 @@ function refuseExternalRecovery(detail: string): never {
   );
 }
 
+/** Small opaque metadata copies only; never a root backup or credential decoder. */
 export async function captureInternalRootExternal(
   journal: InternalRootJournal,
   host: InternalRootFilesystemHost = DEFAULT_FILESYSTEM_HOST,
@@ -1382,12 +1411,16 @@ export async function sealInternalRootExternal(
   const entries: InternalRootExternalSnapshot[] = [];
   for (const entry of journal.externalSnapshots) {
     await readPreimage(journal, entry, host);
+    // C syncs replacement contents; B also makes their directory entries durable
+    // before the journal can seal these external postimages for publication.
     if (
       hostOperatingSystem() === 'win32' &&
       windowsFilesystem(host).inspect(entry.path).attributes & 1
     ) {
       const windows = windowsFilesystem(host);
       if (!windows.hasReadonlyCopyFlush(entry.path)) {
+        // Unchanged readonly backlinks need no new content flush. A changed
+        // postimage must carry the private replacement's retained flush receipt.
         const original = await readExternalMetadata(entry.path, host);
         if (
           externalFingerprint(original.bytes, original.mode) !== entry.preimage
@@ -1407,6 +1440,7 @@ export async function sealInternalRootExternal(
   return entries;
 }
 
+/** Missing admin records are not evidence of a changed backlink after Git prunes them. */
 function existingExternalFiles(journal: InternalRootJournal): string[] {
   const existing: string[] = [];
   for (const path of journal.externalFiles) {
@@ -1453,6 +1487,7 @@ function existingExternalFiles(journal: InternalRootJournal): string[] {
   return existing;
 }
 
+/** Carry the files, but do not pretend a checkout whose Git index was pruned still works. */
 export async function isPrunedInternalRootCheckout(
   path: string,
 ): Promise<boolean> {
@@ -1501,6 +1536,7 @@ async function externalRestoreJournal(
     const image = projected.find((image) => image.path === entry.path);
     let mode = entry.mode;
     if (!entry.postimage && image && hostOperatingSystem() !== 'win32') {
+      // Older POSIX writers let umask strip bits from unsealed postimages.
       const maskedMode = entry.mode & ~process.umask();
       if ((await readExternalMetadata(entry.path)).mode === maskedMode)
         mode = maskedMode;
@@ -1533,6 +1569,7 @@ async function inspectExternalRestore(
   );
   if (!journal.externalSnapshots)
     refuseExternalRecovery('Missing external preimages.');
+  // Validate every file before writing any, including mixed unsealed repair images.
   for (const entry of journal.externalSnapshots) {
     await readPreimage(journal, entry, host);
     const { bytes, mode } = await readExternalMetadata(entry.path, host);
@@ -1606,6 +1643,7 @@ export async function restoreInternalRootExternal(
   }
 }
 
+/** Capacity estimate credits only recorded trees the next build will discard. */
 export async function internalRootBuildSpace(
   identity: InternalRootIdentity,
   bytes: number,
@@ -1613,6 +1651,7 @@ export async function internalRootBuildSpace(
   host: InternalRootFilesystemHost = DEFAULT_FILESYSTEM_HOST,
 ): Promise<InternalRootSpace> {
   const space = await internalRootCopySpace(identity.destination, bytes);
+  // APFS payload blocks can be shared with the source; deletion need not free them.
   if (
     !journal ||
     hostOperatingSystem() === 'darwin' ||
@@ -1655,6 +1694,7 @@ export async function internalRootBuildSpace(
       return total;
     }
     if (!stat.isFile() || stat.nlink !== 1) return 0;
+    // Windows construction refuses sparse/compressed files; POSIX reports allocated blocks.
     return hostOperatingSystem() === 'win32' ? stat.size : stat.blocks * 512;
   };
   let reclaimed = 0;
@@ -1679,6 +1719,7 @@ async function removeTreeWithProgress(path: string): Promise<void> {
           !ownedMigrationNode(opened)
         )
           refuseLayout(`Staging directory replaced or not owned: ${path}`);
+        // Only validated disposable copies need write access for child removal.
         await handle.chmod((opened.mode & 0o7777) | 0o200);
       } finally {
         await handle.close();
@@ -1719,6 +1760,7 @@ export async function buildInternalRoot(
         'recovery-required',
         'Both private clone and sibling staging exist. Preserve both for recovery.',
       );
+    // Re-enter private coordination before discarding a partial repaired tree.
     await renameMigrationDirectory(
       sibling,
       staging,
@@ -1851,6 +1893,7 @@ export async function buildInternalRoot(
   };
 }
 
+/** Called only after the clone's inode is durable in the non-moving journal. */
 export async function exposeInternalRootStaging(
   journal: InternalRootJournal,
   host: InternalRootFilesystemHost = DEFAULT_FILESYSTEM_HOST,
@@ -1879,6 +1922,7 @@ export async function exposeInternalRootStaging(
   await flush(dirname(to));
 }
 
+/** Seal the repaired staging tree only if it is still the clone we built. */
 export async function sealInternalRoot(
   journal: InternalRootJournal,
   publicationIdentity: string,
@@ -1894,9 +1938,11 @@ export async function sealInternalRoot(
       'destination-exists',
       'Staging was replaced during repair. Preserve the journal and request recovery.',
     );
+  // clonefile/cp exit alone does not durably publish every nested entry.
   return (await manifest(staging, true, host)).fingerprint;
 }
 
+/** Revalidate a sealed tree on BOTH sides of the publication crash window. */
 export async function internalRootPublicationRoot(
   journal: InternalRootJournal,
   host: InternalRootFilesystemHost = DEFAULT_FILESYSTEM_HOST,
@@ -1935,6 +1981,7 @@ export async function internalRootPublicationRoot(
       'source-changed',
       `Sealed tree ${JSON.stringify(path)} changed during publication. Preserve both roots and the journal for teammate-assisted recovery.`,
     );
+  // The recursive scan can be long; do not use its pre-scan path observations.
   if (
     !matchesInternalRootNodeIdentity(
       await inodeAt(path, await statIfPresent(path)),
@@ -1973,6 +2020,7 @@ export async function publishInternalRoot(
   await flush(journal.identity.coordination);
 }
 
+/** Only an explicitly journaled rebuild may discard the previous destination. */
 export async function discardInternalRootDestination(
   journal: InternalRootJournal,
   checkOnly = false,
@@ -1989,7 +2037,7 @@ export async function discardInternalRootDestination(
     );
   const path = to ? destination : discarded;
   const stat = to ?? old;
-  if (!stat) return;
+  if (!stat) return; // Interrupted deletion; rebuild intent is already durable.
   if (
     !matchesInternalRootNodeIdentity(
       await migrationNodeIdentity(path, stat),
@@ -2009,6 +2057,7 @@ export async function discardInternalRootDestination(
     );
   if (checkOnly) return;
   if (to) {
+    // Never leave a partially deleted resolver candidate after interrupted rm.
     await renameMigrationDirectory(
       destination,
       discarded,
@@ -2055,6 +2104,7 @@ async function replaceMigrationFile(
     );
 }
 
+/** Shared with classification in the repair composition; no lexical slash test. */
 export { isWithin as isWithinInternalRoot } from '@canopy/core-runtime/node/relocation/transition';
 
 async function renameMigrationDirectory(

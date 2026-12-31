@@ -6,12 +6,17 @@ import { getDataDir } from '../lib/paths';
 import { loadSkills } from './skill-service';
 import { filterStoredSkillContexts } from './skill-install-context';
 
+/** Read-only projection; package installation retains its existing writer. */
 export async function listDesktopPublisherSkills(): Promise<
   DesktopPublisherSkill[]
 > {
   return overlayPublisherSkillInstalls(await listPublisherSkills());
 }
 
+/**
+ * Main's own install records over the public rows, read only. Core-daemon's
+ * `core.catalog.skill.publisher.list` answers the rows (CAN-9911).
+ */
 export async function overlayPublisherSkillInstalls(
   rows: PublisherSkillSummary[],
 ): Promise<DesktopPublisherSkill[]> {
@@ -45,6 +50,8 @@ export async function overlayPublisherSkillInstalls(
         : row;
     });
   } catch {
+    // A local inventory failure must not hide public discovery. Details still
+    // resolve/detect the chosen skill through the existing install controller.
     return rows;
   }
 }

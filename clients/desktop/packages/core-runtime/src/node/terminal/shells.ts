@@ -16,6 +16,8 @@ export interface ResolvedTerminalShell {
 }
 
 const LINUX_ACCOUNT_SHELL_TTL_MS = 5 * 60_000;
+// Shells qualified for `-l` login startup. Anything else (nologin, tcsh, …)
+// is not launched as the Default until it has been qualified.
 const LINUX_SUPPORTED_DEFAULT_SHELLS = new Set(['bash', 'zsh', 'fish']);
 
 export function getErrnoDetail(
@@ -69,6 +71,7 @@ export function terminalShellBasename(
     : basename(filePath);
 }
 
+/** Why a Linux shell path cannot be launched, or null when it can. */
 function linuxShellFailure(shell: string): string | null {
   if (!path.posix.isAbsolute(shell) || /[\0\r\n]/.test(shell)) {
     return 'is not an absolute path';
@@ -96,6 +99,7 @@ function isUsableLinuxDefaultShell(
 
 interface LinuxShellLookup {
   shell: string | null;
+  /** First candidate that exists but cannot be launched, with its reason. */
   problem: string | null;
 }
 
@@ -113,6 +117,11 @@ function markExactlyOneDefaultProfile(
   }));
 }
 
+/**
+ * Shell selection for terminals: profiles, the default shell and the shell a
+ * restored terminal restarts with. One instance per host shares the Linux
+ * account-shell cache between every engine on that host.
+ */
 export class TerminalShells {
   private linuxAccountShellCache: {
     shell: string | undefined;
@@ -159,6 +168,8 @@ export class TerminalShells {
     if (this.linuxAccountShellRefresh !== null) {
       return this.linuxAccountShellRefresh;
     }
+    // A reset bumps the generation: a lookup that finishes afterwards neither
+    // writes the cache nor clears its successor's in-flight slot.
     const generation = this.linuxAccountShellGeneration;
     const refresh: Promise<void> = this.host
       .accountShell()
@@ -176,6 +187,13 @@ export class TerminalShells {
     return refresh;
   }
 
+  /**
+   * Cache-only read of the account's login shell: it never blocks. An absent
+   * or expired entry starts one background bounded `getent` lookup (the same
+   * one the login-shell PATH uses); the previous value, even a stale or
+   * failed one, is returned meanwhile. Entry points that choose a user
+   * default await {@link prewarm} first so this is warm when they spawn.
+   */
   private cachedLinuxAccountShell(): string | undefined {
     if (
       this.linuxAccountShellCache === null ||
@@ -186,6 +204,11 @@ export class TerminalShells {
     return this.linuxAccountShellCache?.shell;
   }
 
+  /**
+   * Warm the account-shell cache before a Default terminal is chosen. A no-op
+   * off supported Linux architectures and when `$SHELL` already names a usable shell. Never
+   * rejects.
+   */
   public async prewarm(): Promise<void> {
     if (
       !this.host.linuxLoginShellsSupported() ||
@@ -202,6 +225,7 @@ export class TerminalShells {
     await this.refreshLinuxAccountShell();
   }
 
+  /** @internal — exposed for testing only */
   public resetForTests(): void {
     this.linuxAccountShellGeneration += 1;
     this.linuxAccountShellCache = null;
@@ -261,6 +285,7 @@ export class TerminalShells {
     return { shell, args: ['-l'], shellBasename: this.basename(shell) };
   }
 
+  /** The shell a restored terminal restarts with. */
   public persisted(session: TerminalSession): ResolvedTerminalShell {
     const shellBasename = session.shellBasename || this.basename(session.shell);
     if (this.host.platform() === 'win32') {
@@ -275,6 +300,8 @@ export class TerminalShells {
     }
 
     if (this.host.linuxLoginShellsSupported()) {
+      // Restart/restore keeps the shell the terminal was launched with; a shell
+      // that has since been removed is reported, never swapped for another.
       const failure = linuxShellFailure(session.shell);
       if (failure !== null) {
         throw unavailableShellError(
@@ -298,6 +325,7 @@ export class TerminalShells {
     return { shell, args: ['-l'], shellBasename: this.basename(shell) };
   }
 
+  /** The shell a new terminal with this profile starts. */
   public profile(
     profileId: TerminalShellProfileId | undefined,
   ): ResolvedTerminalShell {
@@ -395,6 +423,7 @@ export class TerminalShells {
     return markExactlyOneDefaultProfile(profiles);
   }
 
+  /** Actual default shell used to render reviewed terminal command arguments. */
   public defaultShellBasename(): string {
     return this.profile(undefined).shellBasename;
   }

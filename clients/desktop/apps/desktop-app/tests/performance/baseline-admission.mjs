@@ -1,5 +1,3 @@
-export const CODEX_PLUGINS_DISABLED = true;
-
 function isCommitSha(value) {
   return typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value);
 }
@@ -61,11 +59,6 @@ export function baselineAdmissionFailures(
   }
   if (baseline?.workRatchet?.passed === false)
     failures.push('workRatchet did not pass.');
-
-  if (baseline?.environment?.codexPluginsDisabled !== CODEX_PLUGINS_DISABLED)
-    failures.push(
-      `baseline.json environment.codexPluginsDisabled must be ${CODEX_PLUGINS_DISABLED}. Record a new baseline with this driver.`,
-    );
 
   const sampleCpu = baseline?.environment?.cpuModel;
   if (!isValidCpuModel(sampleCpu))

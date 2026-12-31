@@ -35,11 +35,13 @@ const UNAVAILABLE: Extract<
   { kind: 'unavailable' }
 > = { kind: 'unavailable' };
 
+/** The App Advisor view of the sheet: the in-flight phase, else the state. */
 function reportedState(
   phase: DataSharingOptInPhase,
   resolution: DataSharingOptInResolution,
 ): string {
   if (phase.kind !== 'idle') return phase.kind;
+  // A deliberate link ignores dismissals, so this only guards the type.
   return resolution.kind === 'dismissed' ? 'needs-opt-in' : resolution.kind;
 }
 
@@ -48,6 +50,10 @@ interface DataSharingOptInSheetProps {
   onClose: () => void;
 }
 
+/**
+ * Confirmation for a web privacy opt-in link. It shows the authoritative
+ * disclosure and saves only on Share; Cancel, Escape, and close write nothing.
+ */
 export function DataSharingOptInSheet({
   request,
   onClose,
@@ -56,6 +62,7 @@ export function DataSharingOptInSheet({
   const { resolution, phase, enable } = useDataSharingOptIn({
     feature,
     organizationId,
+    // A deliberate link ignores passive dismissals.
     passive: false,
   });
   const saving = phase.kind === 'saving';
@@ -70,6 +77,8 @@ export function DataSharingOptInSheet({
     queued,
   });
 
+  // Without authoritative state the sheet cannot disclose accurately, so it
+  // hands off to Privacy settings without saving.
   const unavailable =
     phase.kind !== 'saved' && resolution.kind === 'unavailable';
   useEffect(() => {
@@ -168,6 +177,8 @@ function SheetContent({
       </SheetLayout>
     );
   }
+  // Web links always name an organization, so a personal resolution never
+  // reaches this sheet; it renders like any other unresolved state.
   const organizationResolution =
     (resolution.kind === 'needs-opt-in' || resolution.kind === 'shared') &&
     resolution.audience === 'personal'
@@ -205,6 +216,7 @@ function SheetContent({
         </SheetLayout>
       );
     default:
+      // Loading stays here rather than redirecting before state is known.
       return (
         <SheetLayout actions={<SheetButton kind="cancel" onClick={onClose} />}>
           <p
@@ -287,6 +299,11 @@ function ReviewContent({
   );
 }
 
+/**
+ * Mounted once at the App root; shows the active opt-in request, if any. A
+ * request that arrives while the organization requirement notice is open
+ * stays pending and shows once the notice is dismissed.
+ */
 export function DataSharingOptInSheetHost(): JSX.Element | null {
   const request = useNavigationStore((state) => state.pendingPrivacyOptIn);
   const consume = useNavigationStore((state) => state.consumePrivacyOptIn);

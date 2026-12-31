@@ -3,14 +3,28 @@ import { chatTabLabel } from '@canopy/protocol';
 import { compareWorkspaces } from './workspace-sections-model';
 import { sidebarRowLabel, workspaceLayout } from './worktree-status';
 
+/**
+ * Pure model behind the Remote Control sidebar chat search (CAN-1990).
+ *
+ * The sidebar tree shows workspaces → worktrees (Code) and cowork chats;
+ * individual worktree chat tabs are not sidebar rows, so search flattens the
+ * full chat inventory — worktree chat summaries plus standalone/cowork chats —
+ * into result candidates that retain their owning-workspace context. Matching
+ * is deliberately title-only: the ticket scopes search to chat discovery, not
+ * transcript content.
+ */
+
+/** Minimal workspace shape needed to label and order search results. */
 export interface SidebarChatSearchWorkspace {
   readonly localId?: string;
   readonly name: string;
   readonly order?: number;
   readonly type?: 'single-repo' | 'multi-repo' | 'cowork';
+  /** Placement axis — decides whether this workspace owns standalone chats. */
   readonly layout?: RemoteControlWorkspaceLayout;
 }
 
+/** Minimal worktree shape needed to label worktree-chat results. */
 export interface SidebarChatSearchWorktree {
   readonly localId: string;
   readonly workspaceLocalId?: string;
@@ -18,6 +32,7 @@ export interface SidebarChatSearchWorktree {
   readonly label?: string;
 }
 
+/** Minimal standalone/cowork chat shape consumed from the sidebar snapshot. */
 export interface SidebarChatSearchStandaloneChat {
   readonly localId: string;
   readonly projectLocalId?: string;
@@ -27,6 +42,10 @@ export interface SidebarChatSearchStandaloneChat {
   readonly archived?: boolean;
 }
 
+/**
+ * Worktree chat summary input. `order`/`createdAt` mirror the desktop
+ * chat-tab ordering keys so results list tabs in tab-bar order.
+ */
 export interface SidebarChatSearchWorktreeChat {
   readonly chatId: string;
   readonly title: string;
@@ -61,6 +80,12 @@ export interface SidebarChatSearchInventory {
   readonly worktreeChats: readonly SidebarChatSearchWorktreeChat[];
 }
 
+/**
+ * Desktop chat-tab ordering: explicit `order` first (tabs carrying an order
+ * sort before ones without, keeping optimistic placeholders last), then
+ * `createdAt`, then `chatId`. Mirrors the web shell's
+ * `selectWorktreeChatSummaries` comparator.
+ */
 function compareWorktreeChats(
   a: SidebarChatSearchWorktreeChat,
   b: SidebarChatSearchWorktreeChat,
@@ -77,6 +102,16 @@ function compareWorktreeChats(
   return byCreated !== 0 ? byCreated : a.chatId.localeCompare(b.chatId);
 }
 
+/**
+ * Flatten the sidebar inventory into search candidates in sidebar order:
+ * workspaces by their persisted order, worktrees in snapshot order within
+ * each workspace, chats in tab-bar order within each worktree. Cowork
+ * workspaces contribute their non-archived standalone chats; chats without a
+ * `projectLocalId` fall to the primary (first-ordered) cowork workspace. When
+ * no cowork workspace exists, the legacy `Default` folder takes EVERY active
+ * standalone chat (project-bound or not) — matching
+ * `StandaloneChatsSidebarSection`'s grouping.
+ */
 export function buildSidebarChatSearchCandidates(
   inventory: SidebarChatSearchInventory,
 ): SidebarChatSearchResult[] {
@@ -90,6 +125,10 @@ export function buildSidebarChatSearchCandidates(
       },
     ),
   );
+  // Ownership of unparented standalone chats belongs to the first FLAT
+  // workspace. A cloud workspace classifies as `cowork` but keeps its chats in
+  // `worktrees`, so it must never win this election and absorb desktop's
+  // unparented chats (REG-2819).
   const primaryCoworkId = orderedWorkspaces.find(
     (workspace) => workspaceLayout(workspace) === 'flat',
   )?.localId;
@@ -149,6 +188,9 @@ export function buildSidebarChatSearchCandidates(
   }
 
   if (primaryCoworkId === undefined) {
+    // The flat Default section shows EVERY active standalone chat when no
+    // cowork workspace exists — including project-bound ones whose workspace
+    // is absent from the snapshot — so search must too.
     for (const chat of activeStandaloneChats) {
       results.push({
         kind: 'standalone-chat',
@@ -163,6 +205,11 @@ export function buildSidebarChatSearchCandidates(
   return results;
 }
 
+/**
+ * Case-insensitive title filter. A blank (or whitespace-only) query returns
+ * no results — hosts treat that as "search inactive" and show the grouped
+ * tree instead.
+ */
 export function filterSidebarChatSearchResults(
   candidates: readonly SidebarChatSearchResult[],
   query: string,

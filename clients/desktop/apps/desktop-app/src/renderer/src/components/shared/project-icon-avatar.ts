@@ -27,6 +27,7 @@ export function clearCachedProjectAvatar(
   loadedAvatarUrls.delete(avatarUrl);
 }
 
+/** Resolve remotes serially so rendering a large sidebar cannot fan out Git. */
 export function resolveProjectAvatarUrl(
   repoPath: string,
 ): Promise<string | null> {

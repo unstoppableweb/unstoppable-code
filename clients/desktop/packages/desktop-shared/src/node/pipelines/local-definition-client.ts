@@ -26,6 +26,13 @@ import {
   localPipelineNormalizeOptions,
 } from './definition-sources';
 
+/*
+ * The CLI's in-process definitions client, apart from the store ports
+ * Electron main shares (CAN-9910): it alone guards organization copies here,
+ * so main never loads that guard. The CLI selects it only behind a row that
+ * would not admit the daemon, which no compiled row does.
+ */
+
 export type LocalPipelineDefinitionClient = InProcessCanopyClient<
   typeof PIPELINE_DEFINITION_QUERY_DEFINITIONS,
   typeof PIPELINE_DEFINITION_INSTRUCTION_DEFINITIONS
@@ -33,8 +40,15 @@ export type LocalPipelineDefinitionClient = InProcessCanopyClient<
 
 const ORGANIZATION_COPY_REFUSAL = `This workflow came from an organization. Change it in the ${BRAND.displayName} app.`;
 
+/**
+ * Core pipeline definitions over the local store, in process, for a host
+ * without the desktop dispatcher, such as the CLI. It serves the bundled and
+ * user sources and writes the user one; project, curated and shared
+ * definitions need the desktop, as do saved owners and enablement.
+ */
 export function createLocalPipelineDefinitionClient(input: {
   interfaceKind: 'cli' | 'test';
+  /** The local data root's authority, which the desktop serves too. */
   authorityId?: string;
 }): LocalPipelineDefinitionClient {
   const authorityId = input.authorityId ?? 'local-desktop';

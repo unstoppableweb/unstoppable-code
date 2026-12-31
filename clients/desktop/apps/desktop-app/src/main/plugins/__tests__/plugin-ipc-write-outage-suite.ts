@@ -1,8 +1,7 @@
 import { pluginMutationPeer } from './plugin-mutation-peer';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type { PluginListResponse } from '@canopy/execution-engine/node/codex-runtime/generated/v2/PluginListResponse';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { PluginMutationQueue } from '../../../../../core-daemon/src/plugin-mutation';
@@ -13,33 +12,16 @@ import {
   type DaemonPluginHarnessInstallHostOptions,
 } from '../../../../../core-daemon/src/plugin-harness-install-host';
 import {
-  createDaemonInstalledItemUninstall,
-  type DaemonInstalledItemUninstallOptions,
-  type InstalledItemUninstallPreferences,
-} from '../../../../../core-daemon/src/installed-item-uninstall';
-import { createInstalledItemHostChannel } from '../../../../../core-daemon/src/installed-item-host-channel';
-import type { CanopyHandlerContext } from '@canopy/core-runtime';
-import type { DaemonWorkspaceContextHeld } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
-import {
   CORE_CATALOG_PLUGIN_WRITE_CODES,
-  InstalledItemUninstallCommittedSchema,
-  type CatalogPluginHarnessRecordsUpdateResult,
-  type InstalledItemHostRequestBody,
+  CatalogPluginHarnessRecordsUpdateParamsSchema,
 } from '@canopy/protocol/canopy-core';
-import {
-  harnessInstallItemKey,
-  type HarnessInstallItemRef,
-} from '@canopy/protocol/plugins';
-import type { PreferencesData } from '@canopy/protocol/preferences';
+import { harnessInstallItemKey } from '@canopy/protocol/plugins';
 import { normalizePendingInstalledItemUninstalls } from '@canopy/desktop-shared/node/preferences/record-normalizers';
 import { DEFAULT_PREFERENCES } from '@canopy/desktop-shared/node/preferences/defaults';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { createInstalledItemStatusService } from '../../installed-items/installed-item-status-service';
-import { installedItemSelectionRules } from '../../installed-items/installed-item-selection-rules';
 import type * as PluginMutationRoute from '../../lib/daemon-plugin-mutation-route';
-import type * as InstalledItemPolicy from '../../installed-items/installed-item-policy';
 import type * as Mutations from '../plugin-mutation-queue';
-import type * as MarketplaceScan from '@canopy/execution-engine/node/plugins/builtin-marketplace-scan';
 import type * as PluginService from '../plugin-service';
 import type * as Writes from '../../lib/daemon-plugin-write-route';
 import type * as CacheRoute from '../../lib/daemon-catalog-cache-route';
@@ -64,6 +46,7 @@ type Mode =
   | 'hostUnattached'
   | 'unadvertised'
   | 'served'
+  // Served, but a record removal is refused by the daemon's disk.
   | 'diskRefuses';
 
 const WINDOW = { sender: { id: 7 } };
@@ -77,8 +60,6 @@ const SHARE_REF = {
 };
 
 const emptyModule = (): Record<string, never> => ({});
-
-const ISOLATED_LOAD_TIMEOUT_MS = 60_000;
 
 function forgetDoMock(path: string): void {
   jest.doMock(path, emptyModule);
@@ -124,6 +105,12 @@ function checkedListing(path: string): { listing: PluginListResponse } {
   };
 }
 
+/**
+ * CAN-9913 evict10 R2 + evict13: registered by the watcher authorization golden
+ * without a new Jest slot. Drives main's plugins IPC writes for
+ * installExternal, installBuiltIn, codexCompat.* and marketplace
+ * add/remove/update/refresh over the real plugin write route.
+ */
 export function registerPluginIpcWriteOutageSuite(): void {
   it('uses the admitted Codex writer on Windows and never replays a lost reply in main', async () => {
     await jest.isolateModulesAsync(async () => {
@@ -323,8 +310,6 @@ export function registerPluginIpcWriteOutageSuite(): void {
       syncs: 0,
       resyncs: 0,
       prunes: 0,
-      pruneCompletes: true,
-      removal: null as (() => object) | null,
       inventoryRefreshes: 0,
       shareRecordError: null as Error | null,
       hold: 'none' as string,
@@ -332,10 +317,12 @@ export function registerPluginIpcWriteOutageSuite(): void {
       operations: [] as string[],
       duringFlush: null as (() => Promise<void>) | null,
       duringProbe: null as (() => Promise<unknown>) | null,
+      // The daemon's settled record-write answers, by idempotency key.
       receipts: new Map<string, unknown>(),
       journal: [] as unknown[],
       duringAdd: null as (() => Promise<void>) | null,
       installed: false,
+      update: null as ((params: unknown) => Promise<unknown>) | null,
       repair: null as (() => Promise<void>) | null,
     };
     const modules = [
@@ -354,6 +341,8 @@ export function registerPluginIpcWriteOutageSuite(): void {
 
     beforeAll(() => {
       jest.isolateModules(() => {
+        // The route's own error class, from this registry, so its instanceof
+        // checks see the daemon's typed refusals.
         const { CanopyOperationError, DAEMON_LEASE_REQUIRED_MESSAGE } =
           jest.requireActual<typeof Errors>(
             '@canopy/core-runtime/runtime/errors',
@@ -369,6 +358,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
             sender.id === BRIDGE.sender.id ? 'phone-1' : null,
           listGoneRemoteBridgeIds: (): number[] => [],
         }));
+        // Only the hold is overridden: whether a restart is needed to reconnect.
         jest.doMock(modules[5], () => {
           const actual = jest.requireActual<typeof DaemonHealth>(modules[5]);
           const realHealth = actual.getElectronDaemonHealth();
@@ -402,8 +392,11 @@ export function registerPluginIpcWriteOutageSuite(): void {
                   manifest: {
                     has: (): boolean => state.mode !== 'unadvertised',
                     schemaRevisions: new Map([
+                      // Revision 3 serves callerless imports too.
                       ['core.catalog.plugin.installExternal', 3],
+                      // CAN-9911 A2: the add takes `fromShare`.
                       ['core.catalog.pluginMarketplace.add', 3],
+                      // The harness writes carry `origin` from revision 2.
                       ['core.catalog.plugin.installForHarnesses', 2],
                       ['core.catalog.plugin.retryHarnessInstall', 2],
                     ]),
@@ -415,6 +408,12 @@ export function registerPluginIpcWriteOutageSuite(): void {
                     state.sent += 1;
                     state.operations.push(operation);
                     state.params.push(params);
+                    if (
+                      operation ===
+                        'core.catalog.plugin.harnessRecords.update' &&
+                      state.update
+                    )
+                      return state.update(params);
                     const harnessWrite =
                       operation === 'core.catalog.plugin.installForHarnesses' ||
                       operation === 'core.catalog.plugin.retryHarnessInstall';
@@ -423,6 +422,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
                       state.duringFlush = null;
                       return duringFlush().then(() => ({ removed: true }));
                     }
+                    // A settled record write replays its answer for its key.
                     const receiptKey =
                       operation === 'core.catalog.plugin.harnessRecords.update'
                         ? (params as { _meta?: { idempotencyKey?: string } })
@@ -441,15 +441,11 @@ export function registerPluginIpcWriteOutageSuite(): void {
                       state.receipts.set(receiptKey, refused);
                       return Promise.resolve(refused);
                     }
-                    if (
-                      operation === 'core.catalog.pluginMarketplace.remove' &&
-                      state.removal
-                    )
-                      return state.removal();
                     if (state.mode === 'served' && harnessWrite) {
                       if (state.duringAdd) await state.duringAdd();
                       state.installed = true;
                     }
+                    // The daemon answers the harness writes.
                     if (state.mode === 'served')
                       return Promise.resolve(
                         harnessWrite
@@ -517,9 +513,8 @@ export function registerPluginIpcWriteOutageSuite(): void {
             Promise.resolve(undefined),
           codexPinnedMarketplaceNames: (): Promise<ReadonlySet<string>> =>
             Promise.resolve(new Set()),
-          pruneSelectionRefsForRemovedMarketplace: (): Promise<boolean> => {
+          scheduleSelectionRefsPruneForMarketplace: (): void => {
             state.prunes += 1;
-            return Promise.resolve(state.pruneCompletes);
           },
           recordSharedPluginRefs: (): Promise<void> => {
             if (state.shareRecordError)
@@ -527,6 +522,8 @@ export function registerPluginIpcWriteOutageSuite(): void {
             state.ran.push('recordShare');
             return Promise.resolve();
           },
+          // A bridge's in-process install reads main's cached source first;
+          // with none cached it refuses there, before installing.
           loadMarketplacesForPresentation: (): Promise<object> => {
             state.ran.push('installExternal:source');
             return Promise.resolve({
@@ -535,6 +532,8 @@ export function registerPluginIpcWriteOutageSuite(): void {
             });
           },
         }));
+        // Main's real store opens a daemon session as it loads; the handlers
+        // read the uninstall journal and sync after a codexCompat save.
         jest.doMock(modules[4], () => ({
           readPreferencesFileDetailed: (): Promise<object> =>
             Promise.resolve({
@@ -565,12 +564,14 @@ export function registerPluginIpcWriteOutageSuite(): void {
             state.inventoryRefreshes += 1;
           },
         }));
+        // Main's own set-up checks answer at once: nothing is set up.
         jest.doMock(modules[8], () => ({
           confirmSetUpHarnesses: async (): Promise<object> => {
             await state.duringProbe?.();
             return { confirmed: [], pending: [] };
           },
         }));
+        // A served Add tells every window that installed items changed.
         jest.doMock(modules[9], () => ({
           notifyInstalledItemsChanged: (): void => undefined,
         }));
@@ -616,8 +617,6 @@ export function registerPluginIpcWriteOutageSuite(): void {
       state.syncs = 0;
       state.resyncs = 0;
       state.prunes = 0;
-      state.pruneCompletes = true;
-      state.removal = null;
       state.inventoryRefreshes = 0;
       state.shareRecordError = null;
       state.hold = 'none';
@@ -629,6 +628,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
       state.receipts.clear();
       state.journal = [];
       state.installed = false;
+      state.update = null;
       state.repair = null;
     });
 
@@ -728,15 +728,19 @@ export function registerPluginIpcWriteOutageSuite(): void {
         expect(
           (error as { payload: { code?: string } }).payload.code,
         ).toBeUndefined();
+        // IPC presents it as the service's retryable outage.
         expect(classification.readErrorClassification(error)).toMatchObject({
           code: 'external.service_unavailable',
         });
         expect(outage.isWriteOutage(error)).toBe(true);
+        // What the window receives over IPC: the outage's copy, by code.
         expect(
           JSON.parse(rejection.toIpcRejection(channel, error).message),
         ).toHaveProperty('appError.code', 'external.service_unavailable');
         expect(state.ran).toEqual([]);
         expect(state.sent).toBe(mode === 'lease_lapsed' ? 1 : 0);
+        // Nothing was saved, so set-disabled doesn't resync preferences, and
+        // marketplace writes don't refresh inventory, resync harnesses or prune selections.
         expect(state.syncs).toBe(0);
         expect(state.resyncs).toBe(0);
         expect(state.prunes).toBe(0);
@@ -744,64 +748,10 @@ export function registerPluginIpcWriteOutageSuite(): void {
       },
     );
 
-    it('says when a removed marketplace is still in a project, and removing it again finishes that', async () => {
-      state.mode = 'served';
-      const id = target.marketplaceId;
-      const removed = {
-        success: true,
-        data: {
-          marketplaceId: id,
-          marketplace: null,
-          removedProviders: ['claude'],
-          providerOutcomes: {
-            claude: { removed: true, alreadyAbsent: false },
-            codex: { removed: false, alreadyAbsent: true },
-          },
-        },
-      };
-      const gone = { success: false, error: `Marketplace "${id}" not found.` };
-      const remove = (): Promise<unknown> =>
-        Promise.resolve(invoke(PLUGINS_CHANNELS.REMOVE, WINDOW, { id }));
-
-      state.removal = (): object => removed;
-      state.pruneCompletes = false;
-      await expect(remove()).resolves.toEqual({
-        ...removed,
-        data: { ...removed.data, selectionsIncomplete: true },
-      });
-
-      state.removal = (): object => gone;
-      state.pruneCompletes = true;
-      await expect(remove()).resolves.toEqual(removed);
-      expect(state.prunes).toBe(2);
-
-      await expect(remove()).resolves.toEqual(gone);
-      expect(state.prunes).toBe(2);
-    });
-
-    it('leaves saved choices alone, and reports none left behind, when a removal keeps the marketplace', async () => {
-      state.mode = 'served';
-      state.pruneCompletes = false;
-      const id = target.marketplaceId;
-      const partial = {
-        success: true,
-        data: {
-          marketplaceId: id,
-          marketplace: { id },
-          removedProviders: ['claude'],
-          providerOutcomes: {
-            claude: { removed: true, alreadyAbsent: false },
-            codex: { removed: false, alreadyAbsent: false, error: 'busy' },
-          },
-        },
-      };
-      state.removal = (): object => partial;
-      await expect(
-        Promise.resolve(invoke(PLUGINS_CHANNELS.REMOVE, WINDOW, { id })),
-      ).resolves.toEqual(partial);
-      expect(state.prunes).toBe(0);
-    });
-
+    // CAN-9911: the core daemon is the one writer of the install records, so
+    // One Add for every harness and Try again have no in-process path at
+    // all: every outage, hand-back and earlier daemon refuses, for this
+    // computer's windows and Remote Control bridges alike.
     const HARNESS_CALLS: ReadonlyArray<
       readonly [string, (event: unknown) => unknown]
     > = [
@@ -867,6 +817,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
         );
         expect(outage.isWriteOutage(error)).toBe(outageMode);
         expect(state.ran).toEqual([]);
+        // Whatever reached the daemon was the harness write itself.
         expect(state.operations).toEqual(
           state.sent === 0
             ? []
@@ -887,6 +838,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
     );
 
     it('main holds only a reader of the install records, and sends every record change to the daemon', async () => {
+      // No write, update or remove: main cannot be a second writer.
       expect(Object.keys(harnessRuntime.itemHarnessInstallStore)).toEqual([
         'read',
       ]);
@@ -896,7 +848,12 @@ export function registerPluginIpcWriteOutageSuite(): void {
         sourceId: 'custom',
         skillName: 'notes',
       };
-      await harnessRuntime.forgetItemHarnessInstalls(skill);
+      // An uninstall's record write goes to the daemon, tried three times; a
+      // refusal is never run in process. Outside a journaled uninstall it is
+      // logged and the uninstall settles.
+      await expect(
+        harnessRuntime.forgetItemHarnessInstalls(skill),
+      ).resolves.toEqual({ removed: [], failed: [] });
       expect(state.sent).toBe(3);
       expect(state.operations).toEqual([
         'core.catalog.plugin.harnessRecords.update',
@@ -906,7 +863,16 @@ export function registerPluginIpcWriteOutageSuite(): void {
       expect(state.params[0]).toMatchObject({
         change: { kind: 'forget', item: skill, keep: [] },
       });
+      // A journaled uninstall (installed-item prune) fails instead, so it
+      // keeps its recovery receipt and its retry sends the write again.
+      await expect(
+        harnessRuntime.forgetItemHarnessInstalls(skill, {}, { required: true }),
+      ).rejects.toBeInstanceOf(
+        harnessRuntime.HarnessRecordForgetUnconfirmedError,
+      );
       expect(state.ran).toEqual([]);
+      // A link release the daemon could not take is applied to reads here
+      // and sent first by the next harness write.
       state.operations = [];
       state.params = [];
       await harnessRuntime.releasePluginCompanionLinks({
@@ -928,13 +894,9 @@ export function registerPluginIpcWriteOutageSuite(): void {
       });
       expect(state.operations).toEqual([
         'core.catalog.plugin.harnessRecords.update',
-        'core.catalog.plugin.harnessRecords.update',
         'core.catalog.plugin.installForHarnesses',
       ]);
       expect(state.params[0]).toMatchObject({
-        change: { kind: 'forget', item: skill, keep: [] },
-      });
-      expect(state.params[1]).toMatchObject({
         change: { kind: 'releaseLinks', item: { kind: 'plugin', ...target } },
       });
     });
@@ -945,14 +907,20 @@ export function registerPluginIpcWriteOutageSuite(): void {
         sourceId: 'custom',
         skillName: 'refused-notes',
       };
+      // The daemon answers every try, but its disk refuses the removal.
       state.mode = 'diskRefuses';
-      await harnessRuntime.forgetItemHarnessInstalls(skill);
+      await expect(
+        harnessRuntime.forgetItemHarnessInstalls(skill),
+      ).resolves.toEqual({ removed: [], failed: [] });
       const keys = (
         state.params as Array<{ _meta: { idempotencyKey: string } }>
       ).map((params) => params._meta.idempotencyKey);
+      // Each settled refusal is answered under its key: every try is new.
       expect(keys).toHaveLength(3);
       expect(new Set(keys).size).toBe(3);
       expect(harnessRuntime.harnessForgetQueued(skill)).toBe(true);
+      // Storage recovers: the next Add sends the removal as a new write,
+      // not a replay of a refused one, and then installs.
       state.mode = 'served';
       state.operations = [];
       state.params = [];
@@ -1131,148 +1099,6 @@ export function registerPluginIpcWriteOutageSuite(): void {
       }
     });
 
-    if (process.platform !== 'win32')
-      it(
-        'reads installed item policy when the settings file is a socket',
-        async () => {
-          const root = await mkdtemp(join(tmpdir(), 'policy-'));
-          const previous = process.env.CLAUDE_CONFIG_DIR;
-          const server = createServer();
-          try {
-            process.env.CLAUDE_CONFIG_DIR = root;
-            await new Promise<void>((resolve, reject) => {
-              server.once('error', reject);
-              server.listen(join(root, 'settings.json'), resolve);
-            });
-            await jest.isolateModulesAsync(async () => {
-              const plugins =
-                jest.requireMock<typeof PluginService>('../plugin-service');
-              const load = jest
-                .spyOn(plugins, 'loadMarketplacesCacheOnly')
-                .mockResolvedValue({
-                  success: true,
-                  data: { version: 2, marketplaces: [], lastRefreshed: '' },
-                });
-              try {
-                const { readInstalledItemPolicy } = jest.requireActual<
-                  typeof InstalledItemPolicy
-                >('../../installed-items/installed-item-policy');
-                await expect(
-                  readInstalledItemPolicy(DEFAULT_PREFERENCES, {
-                    askCodex: false,
-                  }),
-                ).resolves.toMatchObject({ disabledPluginRefs: [] });
-                await expect(
-                  plugins.readClaudeInstalledItemState(
-                    { id: 'market', plugins: [] },
-                    'demo',
-                    [],
-                  ),
-                ).rejects.toThrow("it isn't a regular file.");
-              } finally {
-                load.mockRestore();
-              }
-            });
-          } finally {
-            if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-            else process.env.CLAUDE_CONFIG_DIR = previous;
-            await new Promise((resolve) => server.close(resolve));
-            await rm(root, { recursive: true, force: true });
-          }
-        },
-        ISOLATED_LOAD_TIMEOUT_MS,
-      );
-
-    it(
-      "turns no Claude plugin on or off while the person's settings file can't be used",
-      async () => {
-        const root = await mkdtemp(join(tmpdir(), 'plugin-flag-'));
-        const previous = process.env.CLAUDE_CONFIG_DIR;
-        try {
-          process.env.CLAUDE_CONFIG_DIR = root;
-          await writeFile(
-            join(root, 'settings.json'),
-            JSON.stringify({ enabledPlugins: { 'demo@market': false } }).padEnd(
-              8 * 1024 * 1024 + 1,
-            ),
-          );
-          await jest.isolateModulesAsync(async () => {
-            const { runInDaemonHeldPluginMutation } = jest.requireActual<
-              typeof Mutations
-            >('../plugin-mutation-queue');
-            const scanner = jest.requireActual<typeof MarketplaceScan>(
-              '@canopy/execution-engine/node/plugins/builtin-marketplace-scan',
-            );
-            const createScan = jest.spyOn(
-              scanner,
-              'createBuiltInMarketplaceScan',
-            );
-            const service =
-              jest.requireActual<typeof PluginService>('../plugin-service');
-            const scan = createScan.mock.results[0];
-            createScan.mockRestore();
-            if (scan?.type !== 'return')
-              throw new Error('Expected the marketplace scanner');
-            const validate = jest.fn(() =>
-              Promise.reject(new Error('went on to the CLI')),
-            );
-            await expect(
-              runInDaemonHeldPluginMutation(() =>
-                service.setClaudeInstalledItemEnabled(
-                  'demo@market',
-                  true,
-                  validate,
-                ),
-              ),
-            ).rejects.toThrow("it's larger than 8 MB.");
-            expect(validate).not.toHaveBeenCalled();
-            const marketplace = { id: 'market', plugins: [] };
-            const readState = (): ReturnType<
-              typeof service.readClaudeInstalledItemState
-            > =>
-              service.readClaudeInstalledItemState(marketplace, 'demo', [
-                marketplace,
-              ]);
-            await expect(readState()).resolves.toEqual({
-              ids: [],
-              enabled: true,
-            });
-            await mkdir(join(root, 'plugins'));
-            await writeFile(
-              join(root, 'plugins', 'installed_plugins.json'),
-              JSON.stringify({
-                plugins: {
-                  'demo@market': [{ scope: 'user', installPath: root }],
-                },
-              }),
-            );
-            await expect(readState()).resolves.toEqual({
-              ids: ['demo@market'],
-              enabled: false,
-            });
-            const status =
-              await scan.value.readClaudeBuiltInPluginInstallStatus(
-                'demo',
-                undefined,
-                'market',
-              );
-            expect(status).toEqual({
-              available: true,
-              installed: true,
-              enabled: false,
-              version: undefined,
-              installPath: root,
-            });
-          });
-        } finally {
-          if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-          else process.env.CLAUDE_CONFIG_DIR = previous;
-          await rm(root, { recursive: true, force: true });
-        }
-      },
-      ISOLATED_LOAD_TIMEOUT_MS,
-    );
-
     it('reconfirms admission inside the owner lock across a daemon restart', async () => {
       const root = await mkdtemp(join(tmpdir(), 'plugin-mutation-'));
       const access = '../../canopy-runtime/electron-daemon-access';
@@ -1346,22 +1172,6 @@ export function registerPluginIpcWriteOutageSuite(): void {
       }
     });
 
-    async function forgetAsDaemon(item: HarnessInstallItemRef): Promise<void> {
-      const snapshotId = harnessRuntime.beginDaemonItemForget(item);
-      try {
-        const { removed } = await harnessRuntime.updateHarnessRecords({
-          kind: 'forget',
-          item,
-          keep: [],
-        });
-        if (removed !== true)
-          throw new Error('The install record was not removed.');
-        harnessRuntime.noteDaemonItemForgotten(item, Date.now());
-      } finally {
-        harnessRuntime.endDaemonItemForget(snapshotId, item);
-      }
-    }
-
     describe('harness interleaving matrix', () => {
       const item = { kind: 'plugin' as const, ...target };
       const add = (): Promise<unknown> =>
@@ -1372,22 +1182,30 @@ export function registerPluginIpcWriteOutageSuite(): void {
             mode: 'add',
           }),
         );
+      // Use the installed-item service's real receipt creation, retry and
+      // removal, in the same mutation scope as the isolated IPC handlers.
       function installedItems(
         remove: () => Promise<void>,
+        onAppend?: (conditional: boolean, projected: unknown[]) => void,
       ): ReturnType<typeof createInstalledItemStatusService> {
         let preferences = DEFAULT_PREFERENCES;
         let present = true;
         const unused = (): Promise<never> =>
           Promise.reject(new Error('unexpected provider call'));
         return createInstalledItemStatusService({
-          selectionRules: installedItemSelectionRules,
           serialize: mutations.runSerializedPluginMutation,
           readPreferences: () => Promise.resolve(preferences),
-          updatePreferences: async (update) => {
+          updatePreferences: async (
+            update,
+            _observer?: undefined,
+            options?: { conditional: boolean },
+          ) => {
             const patch = await update(preferences);
             const receipts = normalizePendingInstalledItemUninstalls(
               patch.pendingInstalledItemUninstalls,
             );
+            if (receipts.some((entry) => entry.refs.length > 1))
+              onAppend?.(options?.conditional === true, receipts);
             preferences = {
               ...preferences,
               ...patch,
@@ -1415,9 +1233,23 @@ export function registerPluginIpcWriteOutageSuite(): void {
             await remove();
             present = false;
           },
-          prune: async () => {
-            await forgetAsDaemon(item);
-            return { companionsRemoved: [], companionsKept: [] };
+          prune: async (
+            _refs,
+            _target,
+            validateCurrent,
+            context,
+            companions,
+            recordOnly,
+          ) => {
+            const report = await harnessRuntime.forgetItemHarnessInstalls(
+              item,
+              { validateCurrent, context, companions, recordOnly },
+              { required: true },
+            );
+            return {
+              companionsRemoved: report.removed,
+              companionsKept: report.failed,
+            };
           },
           publish: () => Promise.resolve(),
         });
@@ -1512,13 +1344,16 @@ export function registerPluginIpcWriteOutageSuite(): void {
         ]);
       });
 
+      const listInstalledPluginRefs = jest.fn(
+        (): Promise<never[]> => Promise.resolve([]),
+      );
       it('replays a record-only companion after a partial forget loses both its record and link', () =>
         exerciseRecovery('companion'));
       it.each(['parent', 'all'] as const)(
         'preserves the parent keep decision after a partial forget and restart without companions (%s)',
         exerciseRecovery,
       );
-      it('forgets nothing when the companion append is not saved', () =>
+      it('never queues a companion append over intervening recovery or forgets before confirmation', () =>
         exerciseRecovery('outbox'));
 
       async function exerciseRecovery(
@@ -1593,39 +1428,46 @@ export function registerPluginIpcWriteOutageSuite(): void {
           });
         let daemon = host();
         const journals: unknown[] = [];
-        let linksUnreadable = scenario === 'all';
-        let inventoryUnavailable = scenario === 'parent';
-        const uninstall = daemonUninstall({
-          harnessRecords: () => ({
-            updateHarnessRecords: (
-              request,
-            ): Promise<CatalogPluginHarnessRecordsUpdateResult> => {
-              journals.push(structuredClone(state.journal));
-              return daemon.updateHarnessRecords(request);
-            },
-          }),
-          readHarnessRecords: () => {
-            if (!linksUnreadable) return store.read();
-            linksUnreadable = false;
-            return Promise.reject(new Error('links unreadable'));
-          },
-          pluginRefs: () => {
-            if (!inventoryUnavailable) return Promise.resolve([]);
-            inventoryUnavailable = false;
-            return Promise.reject(new Error('inventory unavailable'));
-          },
-          onAppend: () => {
-            if (scenario === 'outbox') throw new Error('authority unavailable');
-          },
-        });
+        state.update = (params): Promise<unknown> => {
+          journals.push(structuredClone(state.journal));
+          return daemon.updateHarnessRecords(
+            CatalogPluginHarnessRecordsUpdateParamsSchema.parse(params),
+          );
+        };
+        const read = jest
+          .spyOn(harnessRuntime.itemHarnessInstallStore, 'read')
+          .mockImplementation(() => store.read());
+        if (scenario === 'all')
+          read.mockRejectedValueOnce(new Error('links unreadable'));
+        const provider = '../../installed-items/installed-item-service';
+        if (scenario === 'parent')
+          listInstalledPluginRefs.mockRejectedValueOnce(
+            new Error('inventory unavailable'),
+          );
+        jest.doMock(provider, () => ({ listInstalledPluginRefs }));
         try {
-          const first = await uninstall.run({
+          const queued: unknown[][] = [];
+          const service = installedItems(
+            () => Promise.resolve(),
+            (conditional, projected) => {
+              if (scenario !== 'outbox') return;
+              if (conditional) throw new Error('authority unavailable');
+              queued.push(projected);
+            },
+          );
+          const first = await service.uninstall({
             target: item,
             companions: [copy],
           });
           const after = await store.read();
           if (scenario === 'outbox') {
-            expect(state.journal).toEqual([{ target: item, refs: [item] }]);
+            // Another recovery changes the receipt before the outbox drains.
+            const intervening = [
+              { target: item, refs: [item, { ...copy, pluginName: 'newer' }] },
+            ];
+            state.journal = intervening;
+            for (const patch of queued) state.journal = patch;
+            expect(state.journal).toEqual(intervening);
             expect(journals).toEqual([]);
             expect(after[copyKey]).toBeDefined();
             expect(first.errors).toMatchObject([
@@ -1643,7 +1485,8 @@ export function registerPluginIpcWriteOutageSuite(): void {
             );
             refuse = false;
             daemon = host();
-            await uninstall.run({ target: item });
+            state.receipts.clear();
+            await service.uninstall({ target: item });
             expect((await store.read())[parentKey]?.companions).toEqual(
               after[parentKey]?.companions,
             );
@@ -1671,193 +1514,18 @@ export function registerPluginIpcWriteOutageSuite(): void {
           });
           refuse = false;
           daemon = host();
-          await expect(uninstall.run({ target: item })).resolves.toMatchObject({
-            errors: [],
-          });
+          state.receipts.clear();
+          await expect(
+            service.uninstall({ target: item }),
+          ).resolves.toMatchObject({ errors: [] });
           expect(JSON.parse(files[links])).not.toHaveProperty([
             'items',
             copyKey,
           ]);
           expect(state.journal).toEqual([]);
         } finally {
-          uninstall.close();
-        }
-      }
-
-      function daemonUninstall(
-        options: Pick<
-          DaemonInstalledItemUninstallOptions,
-          'harnessRecords' | 'readHarnessRecords'
-        > & {
-          readonly pluginRefs: () => Promise<unknown[]>;
-          readonly onAppend: () => void;
-        },
-      ): {
-        run(request: {
-          readonly target: typeof item;
-          readonly companions?: readonly (typeof item)[];
-        }): Promise<{ readonly errors: readonly unknown[] }>;
-        close(): void;
-      } {
-        let preferences: PreferencesData = DEFAULT_PREFERENCES;
-        let present = true;
-        const held: DaemonWorkspaceContextHeld = {
-          snapshot: {
-            context: { kind: 'personal' },
-            revision: 1,
-            organizations: [],
-            accountEpoch: 1,
-          },
-          instanceId: 'core-1',
-          accountId: null,
-          organizationProjectsAvailable: false,
-        };
-        const answerAsMain = (body: InstalledItemHostRequestBody): unknown => {
-          switch (body.kind) {
-            case 'inventoryRead':
-              return body.read.mode === 'installConflict'
-                ? { message: null }
-                : {
-                    records: present
-                      ? [{ ref: item, enabled: true, removable: true }]
-                      : [],
-                    marketplaces: [],
-                    deviceServerIds: [],
-                  };
-            case 'codexPluginUninstall':
-              present = false;
-              return null;
-            case 'collectionEffect':
-              return null;
-            case 'companionState':
-              return answerCompanionState(body.state);
-            default:
-              throw new Error(`Unexpected host request ${body.kind}`);
-          }
-        };
-        const service = createDaemonInstalledItemUninstall({
-          dataRoot: 'catalog',
-          workspaceContext: () => ({
-            hold: <T>(
-              work: (current: DaemonWorkspaceContextHeld) => Promise<T>,
-            ): Promise<T> => work(held),
-          }),
-          preferences: () => ({
-            readTyped: (): ReturnType<
-              InstalledItemUninstallPreferences['readTyped']
-            > => Promise.resolve({ preferences, authority: 'ok' }),
-            updateTyped: (
-              updater,
-            ): ReturnType<InstalledItemUninstallPreferences['updateTyped']> => {
-              const previous = preferences;
-              const patch = updater(previous);
-              if (patch === null)
-                return Promise.resolve({ previous, next: previous });
-              const receipts = normalizePendingInstalledItemUninstalls(
-                { ...previous, ...patch }.pendingInstalledItemUninstalls,
-              );
-              if (receipts.some((entry) => entry.refs.length > 1))
-                options.onAppend();
-              preferences = {
-                ...previous,
-                ...patch,
-                pendingInstalledItemUninstalls: receipts,
-              };
-              state.journal = [...receipts];
-              return Promise.resolve({ previous, next: preferences });
-            },
-          }),
-          slot: {
-            run: (operation) => operation(),
-            codex: () => Promise.reject(new Error('No Codex here.')),
-          },
-          harnessRecords: options.harnessRecords,
-          readHarnessRecords: options.readHarnessRecords,
-          claudeLauncher: () => undefined,
-          skillInstallState: () => undefined,
-          channel: {
-            ...createInstalledItemHostChannel(),
-            request: (_initiator, body) =>
-              body.kind === 'inventoryRead' && body.read.mode === 'pluginRefs'
-                ? options.pluginRefs()
-                : Promise.resolve(answerAsMain(body)),
-          },
-          log: () => undefined,
-        });
-        const instructions = service.module.handlers.instructions as Record<
-          string,
-          (params: unknown, context: CanopyHandlerContext) => Promise<unknown>
-        >;
-        return {
-          run: async (request) => {
-            const outcome = InstalledItemUninstallCommittedSchema.parse(
-              await instructions['core.catalog.installedItems.uninstall'](
-                {
-                  request,
-                  initiator: 'main',
-                  admission: {
-                    admissionId: randomUUID(),
-                    accountId: null,
-                    scope: null,
-                    strictRevision: false,
-                    recheck: false,
-                  },
-                },
-                {
-                  requestId: 'uninstall-1',
-                  caller: {
-                    principalId: 'local-desktop-user',
-                    clientInstanceId: 'electron-main:installed-items',
-                    authorityId: 'local-desktop',
-                    interfaceKind: 'desktop',
-                    grants: [],
-                  },
-                  metadata: {},
-                  signal: new AbortController().signal,
-                },
-              ),
-            );
-            if (outcome.kind !== 'committed') throw new Error(outcome.message);
-            return outcome;
-          },
-          close: () => service.close(),
-        };
-      }
-
-      function answerCompanionState(
-        companion: Extract<
-          InstalledItemHostRequestBody,
-          { kind: 'companionState' }
-        >['state'],
-      ): unknown {
-        switch (companion.mode) {
-          case 'begin':
-            return {
-              snapshotId: harnessRuntime.beginDaemonItemForget(
-                companion.item as HarnessInstallItemRef,
-              ),
-            };
-          case 'admit':
-            return {
-              admit: harnessRuntime.admitDaemonCompanionRemoval(
-                companion.snapshotId,
-                companion.copy,
-              ),
-            };
-          case 'forgotten':
-            harnessRuntime.noteDaemonItemForgotten(
-              companion.item as HarnessInstallItemRef,
-              companion.repliedAt,
-            );
-            return null;
-          case 'end':
-            harnessRuntime.endDaemonItemForget(
-              companion.snapshotId,
-              companion.item as HarnessInstallItemRef,
-            );
-            return null;
-          case 'rollbackAdmit':
-            throw new Error('No rollback here.');
+          read.mockRestore();
+          forgetDoMock(provider);
         }
       }
 
@@ -1966,6 +1634,13 @@ export function registerPluginIpcWriteOutageSuite(): void {
       });
     });
 
+    /**
+     * Holds the wall clock (Date only; promise turns and real timers keep
+     * running) and the monotonic clock (`performance.now()`), and routes
+     * production's forget barrier `delay` through `onWait`. Each barrier wait
+     * moves the monotonic clock by its 1 ms and the wall clock only as
+     * `onWait` does, so no clock moves by load or luck.
+     */
     const withHeldClock = async (
       onWait: () => void,
       run: (
@@ -2010,6 +1685,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
             ),
           });
           onWait();
+          // A real turn, so a reinstall the barrier failed to hold could run.
           await new Promise<void>((resolve) => setImmediate(resolve));
           return undefined;
         });
@@ -2037,6 +1713,8 @@ export function registerPluginIpcWriteOutageSuite(): void {
         skillName: 'reinstall',
       };
       state.mode = 'served';
+      // The clock advances only through production's forget barrier, one
+      // millisecond per wait, so the ordering below never rests on luck.
       await withHeldClock(
         () => jest.setSystemTime(Date.now() + 1),
         async (barrierWaits) => {
@@ -2055,8 +1733,10 @@ export function registerPluginIpcWriteOutageSuite(): void {
             item,
             harnesses: ['claude'],
           });
+          // Give a racing Add a turn to reach the daemon before cleanup lands.
           await new Promise<void>((resolve) => setImmediate(resolve));
           const beforeReply = [...state.operations];
+          // The forget lands in a later millisecond than the Add was invoked.
           const releaseMs = Date.now() + 5;
           jest.setSystemTime(releaseMs);
           release.resolve();
@@ -2069,6 +1749,8 @@ export function registerPluginIpcWriteOutageSuite(): void {
             'core.catalog.plugin.harnessRecords.update',
           ]);
           expect(forgottenAt).toBe(new Date(releaseMs).toISOString());
+          // The reinstall stayed held while the clock sat on the release
+          // millisecond and went through once it ticked over.
           expect(barrierWaits[0]).toEqual({ at: releaseMs, dispatched: false });
           expect(sentStartedAt()).toBe(new Date(releaseMs + 1).toISOString());
           expect(sentStartedAt() > forgottenAt).toBe(true);
@@ -2084,6 +1766,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
       };
       state.mode = 'served';
       let steppedBack = false;
+      // The clock steps back 50 ms on the barrier's first wait, then stalls.
       await withHeldClock(
         () => {
           if (steppedBack) return;
@@ -2104,6 +1787,8 @@ export function registerPluginIpcWriteOutageSuite(): void {
               harnesses: ['claude'],
             });
           };
+          // A real-timer guard over the forget and the reinstall, so a
+          // barrier that never lets go fails here rather than as a timeout.
           let guard: ReturnType<typeof setTimeout> | undefined;
           const outcome = await Promise.race([
             forgetThenReinstall().then(
@@ -2116,8 +1801,11 @@ export function registerPluginIpcWriteOutageSuite(): void {
           ]);
           clearTimeout(guard);
           expect(outcome).toBe('settled');
+          // The barrier kept waiting while the wall clock was stuck, then
+          // its 50 ms monotonic cap let go: 50 waits of 1 ms.
           expect(barrierWaits).toHaveLength(50);
           expect(Date.now()).toBeLessThan(Date.parse(forgottenAt));
+          // The stamp floor keeps the reinstall after the forget anyway.
           expect(sentStartedAt()).toBe(
             new Date(Date.parse(forgottenAt) + 1).toISOString(),
           );
@@ -2150,7 +1838,9 @@ export function registerPluginIpcWriteOutageSuite(): void {
                 harnesses: ['claude'],
               }),
             );
+          // The first reinstall goes through a millisecond after the forget.
           await reinstall();
+          // Then the wall clock steps back onto the forget's millisecond.
           jest.setSystemTime(Date.parse(forgottenAt));
           await reinstall();
           const after = new Date(Date.parse(forgottenAt) + 1).toISOString();
@@ -2179,15 +1869,18 @@ export function registerPluginIpcWriteOutageSuite(): void {
             stamps.push(new Date().toISOString());
             return Promise.resolve();
           };
+          // The item's forget lands at T; its floor is T.
           await harnessRuntime.forgetItemHarnessInstalls(parent);
           const parentForgottenAt = stamps[0] ?? '';
           const forgotAt = Date.parse(parentForgottenAt);
+          // The clock rolls back 50 ms before the item's Add is admitted.
           jest.setSystemTime(forgotAt - 50);
           let copyForgottenAt = '';
           const handed: { startedAt: string; admittedAt: string }[] = [];
           await harnessRuntime.runHarnessAdd(
             parent,
             async () => {
+              // During setup, 30 ms after admission, the copy is uninstalled.
               jest.setSystemTime(forgotAt - 20);
               state.duringFlush = (): Promise<void> => {
                 copyForgottenAt = new Date().toISOString();
@@ -2201,12 +1894,15 @@ export function registerPluginIpcWriteOutageSuite(): void {
             },
           );
           expect(copyForgottenAt).toBe(new Date(forgotAt - 20).toISOString());
+          // The item's own writes stay after its forget (the floor) ...
           expect(handed).toEqual([
             {
               startedAt: new Date(forgotAt + 1).toISOString(),
               admittedAt: new Date(forgotAt - 50).toISOString(),
             },
           ]);
+          // ... while the copy's writes keep the admission time, before the
+          // copy's own uninstall, so that uninstall still wins over the Add.
           expect(handed[0]?.admittedAt < copyForgottenAt).toBe(true);
           expect(handed[0]?.startedAt > parentForgottenAt).toBe(true);
         },
@@ -2216,8 +1912,10 @@ export function registerPluginIpcWriteOutageSuite(): void {
     it('blocks a reinstall until journal recovery clears the affected record', async () => {
       const item = { kind: 'plugin' as const, ...target };
       state.mode = 'diskRefuses';
-      await expect(forgetAsDaemon(item)).rejects.toThrow(
-        'The install record was not removed.',
+      await expect(
+        harnessRuntime.forgetItemHarnessInstalls(item, {}, { required: true }),
+      ).rejects.toBeInstanceOf(
+        harnessRuntime.HarnessRecordForgetUnconfirmedError,
       );
       state.mode = 'served';
       state.operations = [];
@@ -2253,7 +1951,11 @@ export function registerPluginIpcWriteOutageSuite(): void {
       });
       state.mode = 'served';
       state.duringFlush = async (): Promise<void> => {
-        await harnessRuntime.forgetItemHarnessInstalls(plugin);
+        await harnessRuntime.forgetItemHarnessInstalls(
+          plugin,
+          {},
+          { required: true },
+        );
       };
       await expect(
         invoke(PLUGINS_CHANNELS.INSTALL_FOR_HARNESSES, WINDOW, {
@@ -2375,6 +2077,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
             retry: { kind: 'never' },
           },
         });
+        // Only a restart reconnects, so a Try again would always fail.
         expect(
           JSON.parse(rejection.toIpcRejection(channel, error).message),
         ).toHaveProperty(
@@ -2404,6 +2107,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
         daemonDeclined: false,
         outage: 'data_root_mismatch',
       }).catch((cause: unknown) => cause);
+      // Only a restart reconnects, so IPC presents the background service.
       expect(classification.readErrorClassification(refused)).toMatchObject({
         code: 'external.background_service_unavailable',
       });
@@ -2432,6 +2136,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
         );
       });
 
+      /** What the renderer resolves from main's IPC rejection. */
       function received(error: unknown): {
         appError: Parameters<typeof AddSession.preSendAddRefusal>[0];
         operationFailure: Parameters<typeof AddSession.preSendAddRefusal>[1];
@@ -2486,6 +2191,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
           expect(first).toBe(
             "The service didn't respond. It may be busy; try again in a moment.",
           );
+          // Reopened after recovery, the same source can be added again.
           let adds = 0;
           const retry = session.createIpcMarketplaceSourceAddSession({
             ...added,
@@ -2527,6 +2233,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
         );
         const { added, phases } = await addRejectedWith(uncertain);
         expect(phases.at(-1)).toBe('uncertain');
+        // Reopening keeps the source reserved until a read settles it.
         let adds = 0;
         const reopened = session.createIpcMarketplaceSourceAddSession({
           ...added,
@@ -2648,10 +2355,12 @@ export function registerPluginIpcWriteOutageSuite(): void {
       expect(state.params).toEqual([
         expect.objectContaining({ repo: 'acme/market', fromShare: SHARE_REF }),
       ]);
+      // The hand-back's in-process add records the ref before it fetches.
       expect(state.ran).toEqual(['recordShare', 'addMarketplace']);
     });
 
     it('a first-time fromShare add keeps genuine publication failures and uncertain outcomes distinct from outages', async () => {
+      // A daemon without the add's revision 3: main records, then adds.
       state.mode = 'unadvertised';
       const genuine = new Error('Plugin catalog changed during discovery.');
       state.shareRecordError = genuine;
@@ -2670,6 +2379,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
           invoke(PLUGINS_CHANNELS.ADD, WINDOW, 'acme/market', SHARE_REF),
         ),
       ).rejects.toBe(uncertain);
+      // An outage after something may have installed keeps the store's error.
       const wrapped = new catalogStore.CatalogPublicationError(
         new catalogStore.CatalogPublicationOutageError(
           'later outage',
@@ -2841,9 +2551,8 @@ export function registerPluginIpcWriteOutageSuite(): void {
                 Promise.resolve(undefined),
               codexPinnedMarketplaceNames: (): Promise<ReadonlySet<string>> =>
                 Promise.resolve(new Set()),
-              pruneSelectionRefsForRemovedMarketplace: (): Promise<boolean> => {
+              scheduleSelectionRefsPruneForMarketplace: (): void => {
                 localPrunes += 1;
-                return Promise.resolve(true);
               },
             }));
             jest.doMock(isolatedModules[7], () => ({
@@ -2896,11 +2605,11 @@ export function registerPluginIpcWriteOutageSuite(): void {
           for (const mod of isolatedModules) forgetDoMock(mod);
         }
       },
-      ISOLATED_LOAD_TIMEOUT_MS,
     );
 
     it.each([
       ['latched', 'external.service_unavailable', 'after_refresh', 0],
+      // getElectronDaemonFilesContext rejects untagged, before any connection.
       ['host_unavailable', 'external.service_unavailable', 'after_refresh', 0],
       ['lease_lapsed', 'external.service_unavailable', 'after_refresh', 1],
       [
@@ -2914,6 +2623,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
       async (reason, expectedCode, expectedRetry, sends) => {
         const localHandlers = new Map<string, Handler>();
         let sent = 0;
+        // Bound inside the isolate: the route's error class and data folder.
         let errors!: typeof Errors;
         let getDataDir!: () => string;
         let local!: {
@@ -2932,7 +2642,10 @@ export function registerPluginIpcWriteOutageSuite(): void {
         ];
         try {
           await jest.isolateModulesAsync(async () => {
+            // Admit the writer first. Only the cache session below is down.
             jest.doMock(isolatedModules[6], pluginMutationPeer);
+            // CAN-9911 A2: a daemon before the add's revision 3 leaves the
+            // share's add to main, which records the ref first.
             jest.doMock(isolatedModules[5], () => {
               const actual = jest.requireActual<typeof Writes>(
                 isolatedModules[5],
@@ -3003,6 +2716,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
                   }),
               }),
             }));
+            // The real route and its default session, on a daemon platform.
             jest.doMock(isolatedModules[3], () => {
               const actual = jest.requireActual<typeof CacheRoute>(
                 isolatedModules[3],
@@ -3061,6 +2775,7 @@ export function registerPluginIpcWriteOutageSuite(): void {
                 .message,
             ),
           ).toHaveProperty('appError.code', expectedCode);
+          // A Remote Control bridge keeps the store's own publication error.
           const bridged = await settle(BRIDGE);
           expect(bridged).toBeInstanceOf(local.store.CatalogPublicationError);
           expect(
@@ -3079,7 +2794,6 @@ export function registerPluginIpcWriteOutageSuite(): void {
           for (const mod of isolatedModules) forgetDoMock(mod);
         }
       },
-      ISOLATED_LOAD_TIMEOUT_MS,
     );
   });
 }

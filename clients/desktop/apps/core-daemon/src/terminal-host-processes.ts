@@ -36,6 +36,7 @@ function assertPid(pid: number): void {
     throw new Error('Invalid owned process id.');
 }
 
+/** taskkill from System32, never a PATH lookup. */
 export function windowsTaskkillPath(): string {
   return join(
     process.env.SystemRoot ?? 'C:\\Windows',
@@ -44,6 +45,12 @@ export function windowsTaskkillPath(): string {
   );
 }
 
+/**
+ * Windows `drainOwned` implementation: fails closed whenever `taskkill /t /f`
+ * does not confirm tree termination (for example, if the root exited before
+ * `taskkill` could enumerate its children, or access denied / timeout), so
+ * callers retain cleanup ownership and retire the host's Job Object.
+ */
 export function createWindowsDrainOwned(
   opts: {
     readonly runTaskkill?: (pid: number) => Promise<boolean>;
@@ -80,6 +87,7 @@ export function createWindowsDrainOwned(
       );
     }
     const deadline = now() + timeoutMs;
+    // Once the root reports exit, never probe a possibly reused PID.
     while (isOwned() && isAlive(pid)) {
       if (now() >= deadline)
         throw new Error('An owned terminal process did not exit.');
@@ -99,6 +107,12 @@ export interface TerminalHostProcessGroupTracker {
   readonly flushBeforeStop: (boundMs?: number) => Promise<void>;
 }
 
+/**
+ * Arms the execution-host stop handshake on POSIX so SIGTERM / host retirement
+ * gives pending leader-exit handoffs and group proofs a bounded chance to
+ * publish `ownExecutionHostProcessGroup` before the worker thread exits and
+ * the shell runs its final verified PGID kill sweep (CAN-9909).
+ */
 export function armTerminalHostStopHandshake(
   tracker: Pick<TerminalHostProcessGroupTracker, 'flushBeforeStop'>,
   opts: {
@@ -128,6 +142,13 @@ export function armTerminalHostStopHandshake(
   });
 }
 
+/**
+ * Anchors POSIX PTY process groups at `pty.spawn()` while the leader is
+ * unreaped, reports proven `(pid, startTime)` members to the execution-host
+ * shell for host teardown, and supplies the spawn-time proof to the daemon
+ * supervisor so surviving descendants stay provable even if the leader exits
+ * before the daemon reads the process table (CAN-9909).
+ */
 export function createTerminalHostProcessGroupTracker(
   opts: {
     readonly platform?: NodeJS.Platform;
@@ -212,6 +233,8 @@ export function createTerminalHostProcessGroupTracker(
           !life.drained &&
           (!life.exited || life.handoffPending || life.handoffUnresolved)
         ) {
+          // Leader exit handoff (or recovery after an unreadable scan) has not
+          // settled on a readable table yet: keep shell ownership anchored.
           continue;
         }
         activeLifetimes.delete(pgid);
@@ -231,10 +254,10 @@ export function createTerminalHostProcessGroupTracker(
       clearRefreshTimerIfIdle();
     },
   });
-  const readBounded = (pid: number): Promise<ProcessGroupTable | null> => {
+  const readBounded = (): Promise<ProcessGroupTable | null> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     return Promise.race([
-      readTable([pid]).catch(() => null),
+      readTable().catch(() => null),
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), PROCESS_TABLE_READ_BOUND_MS);
         timer.unref?.();
@@ -249,7 +272,7 @@ export function createTerminalHostProcessGroupTracker(
     attempts: number,
   ): Promise<ProcessGroupTable | null> => {
     for (let attempt = 0; attempt < attempts; attempt += 1) {
-      const snapshot = await readBounded(pid);
+      const snapshot = await readBounded();
       if (snapshot !== null) return snapshot;
       if (activeLifetimes.get(pid) !== life || life.drained) return null;
       if (attempt + 1 < attempts && handoffRetryDelayMs > 0) {
@@ -275,6 +298,9 @@ export function createTerminalHostProcessGroupTracker(
       const table = await readHandoffTable(pid, life, attempts);
       if (activeLifetimes.get(pid) !== life || life.drained) return;
       if (table === null) {
+        // An unreadable or timed-out scan proves nothing: keep the lifetime
+        // unresolved and preserve shell ownership so the next readable tick
+        // can adopt surviving helpers or release cleanly once proven gone.
         life.handoffPending = false;
         life.handoffUnresolved = true;
         scheduleRefresh();
@@ -284,6 +310,11 @@ export function createTerminalHostProcessGroupTracker(
       const current = table.get(pid);
       if (current && current.size > 0) {
         const currentLeaderStart = current.get(pid);
+        // If the leader PID is absent (our leader just exited while descendants
+        // kept pgid `pid` non-empty continuously) or still matches our recorded
+        // leader start time, adopt the surviving members so shell/daemon teardown
+        // can still prove and SIGKILL the group. A mismatched leader start time
+        // means the group emptied and the PID was recycled: never adopt it.
         const recycledLeader =
           currentLeaderStart !== undefined &&
           (leaderStart === undefined || currentLeaderStart !== leaderStart);
@@ -435,6 +466,8 @@ export function createTerminalHostProcessGroupTracker(
             ))
           )
             return;
+          // Loop again so any leader-exit handoff or spawn proof queued while
+          // the final refresh awaited is also awaited within `deadline`.
           continue;
         }
         break;

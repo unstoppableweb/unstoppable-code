@@ -67,6 +67,7 @@ const LINEAR_SET_UP: BotTriggerSettings = {
   },
 };
 
+/** Every Linear connection state the Triggers tab draws (CAN-10221). */
 const LINEAR_STATES: readonly {
   readonly id: string;
   readonly label: string;
@@ -175,6 +176,15 @@ const LINEAR_STATES: readonly {
   },
 ];
 
+/**
+ * One panel over local state; changes apply through the same
+ * `applyBotTriggerChange` the settings writer uses.
+ */
+/**
+ * A Linear connection in one state, over local state: Install Linear app
+ * opens nothing and goes to "connecting"; Try again and the move confirm
+ * behave as on a real tab. The silent label shows as a status line.
+ */
 function useLabLinearConnection(
   initial: LinearConnectionState | undefined,
   refusal: LinearConnectRefusal | null,
@@ -202,6 +212,7 @@ function useLabLinearConnection(
   };
 }
 
+/** A Bot's Slack terms, every origin, enough to wrap (CAN-10305). */
 const LAB_SLACK_TERMS: readonly SlackInterestListedTerm[] = [
   { text: 'Design Review', kind: 'name', origin: 'botName' },
   {
@@ -218,6 +229,7 @@ const LAB_SLACK_TERMS: readonly SlackInterestListedTerm[] = [
   { text: 'design-system', kind: 'name', origin: 'repo' },
 ];
 
+/** The Bot's Slack settings over in-memory terms; Remove takes a moment. */
 function LabSlackTerms({
   id,
   initial,
@@ -272,13 +284,17 @@ function TriggersSample({
   readonly refusal?: LinearConnectRefusal | null;
   readonly botName?: string;
   readonly slack?: ReactNode;
+  /** This computer isn't set up yet, and setting it up succeeds or fails. */
   readonly computerSetup?: 'succeeds' | 'fails';
+  /** The template the Bot was made from (CAN-10493). */
   readonly createdFromTemplate?: BotTemplateProvenance | null;
+  /** Starts with no pinned project and a lab switch that pins one. */
   readonly pinnable?: boolean;
 }): JSX.Element {
   const [triggers, setTriggers] = useState(initial);
   const [pinned, setPinned] = useState(!pinnable);
   const [paired, setPaired] = useState(computerSetup === undefined);
+  // Lab only: a made-up setup that takes a moment; nothing leaves the lab.
   const thisComputer = useMemo((): BotThisComputerSetupHost | undefined => {
     if (computerSetup === undefined) return undefined;
     return {
@@ -299,6 +315,8 @@ function TriggersSample({
   }, [computerSetup]);
   const { linear, ensured } = useLabLinearConnection(linearState, refusal);
   const [urls, setUrls] = useState(0);
+  // As the settings writer: a template's setup applies only while the Bot
+  // records that suggestion.
   const change = (next: BotTriggerChange): void =>
     setTriggers((current) =>
       current === null ||
@@ -306,6 +324,7 @@ function TriggersSample({
         ? current
         : applyBotTriggerChange(current, next, new Date().toISOString()),
     );
+  // A made-up URL per Create or Regenerate; nothing leaves the lab.
   const webhookId = triggers?.webhook?.webhookId ?? null;
   const webhook: BotWebhookHost = {
     url:
@@ -365,10 +384,12 @@ function TriggersSample({
   );
 }
 
+/** What a Bot made from this template records (CAN-10493). */
 function labTemplate(id: string): BotTemplateProvenance | null {
   return botTemplateProvenance({ id, version: 1 }) ?? null;
 }
 
+/** This lab computer's made-up relay device, for the Telegram tab. */
 const LAB_DEVICE = 'lab-device-here';
 
 const LAB_TELEGRAM_COMPUTERS: AccountTelegramLinks['computers'] = [
@@ -416,6 +437,7 @@ function labTelegramRead(
   };
 }
 
+/** Every Telegram link state the Triggers tab draws (CAN-10499). */
 const TELEGRAM_STATES: readonly {
   readonly id: string;
   readonly label: string;
@@ -424,7 +446,9 @@ const TELEGRAM_STATES: readonly {
   readonly readOnly?: boolean;
   readonly answers?: BotTelegramTrigger['answers'];
   readonly loadFailed?: boolean;
+  /** How Connect Telegram shows; no Connect when absent. */
   readonly connect?: 'idle' | 'waiting' | 'failed';
+  /** Send Telegram here failed last time. */
   readonly moveFailed?: boolean;
 }[] = [
   {
@@ -560,6 +584,10 @@ const TELEGRAM_STATES: readonly {
   },
 ];
 
+/**
+ * The Telegram tab over a made-up link read, through the real status rules;
+ * the switch, Turn on and Open Connections change only this lab.
+ */
 function TelegramTriggersSample({
   id,
   read,
@@ -656,6 +684,12 @@ function TelegramTriggersSample({
   );
 }
 
+/**
+ * The Telegram tab through the real hook over an in-memory cloud: Set up
+ * this computer, Connect Telegram (Start lands three seconds after the deep
+ * link "opens"), Send Telegram here and Turn on each flip the tab by itself
+ * (CAN-10612, T6/T7). Nothing leaves the lab.
+ */
 function LiveTelegramSample({
   start,
 }: {
@@ -805,6 +839,11 @@ function labLink(
   };
 }
 
+/**
+ * The real Linear connection hook over an in-memory cloud: Install Linear
+ * app starts a (pretend) Linear connection, and the buttons change what the cloud
+ * answers next, read again as a window focus does.
+ */
 function LiveLinearSample(): JSX.Element {
   const cloud = useRef<AccountLinearLinks>({
     available: true,
@@ -813,6 +852,7 @@ function LiveLinearSample(): JSX.Element {
     computers: LAB_COMPUTERS,
     connectPending: false,
   });
+  // A cloud slower than the tab's 3-second poll, as staging was (CAN-10457).
   const [slow, setSlow] = useState(false);
   const slowRef = useRef(slow);
   useEffect(() => {
@@ -821,6 +861,7 @@ function LiveLinearSample(): JSX.Element {
   const port = useMemo<LinearConnectionPort>(
     () => ({
       readLinks: (): Promise<AccountLinearLinks> => {
+        // The answer is what the cloud held when the read was sent.
         const answer = cloud.current;
         return new Promise((resolve) =>
           window.setTimeout(() => resolve(answer), slowRef.current ? 5000 : 0),
@@ -854,6 +895,8 @@ function LiveLinearSample(): JSX.Element {
   const [triggers, setTriggers] = useState<BotTriggerSettings | null>(
     EMPTY_BOT_TRIGGER_SETTINGS,
   );
+  // Each answer ends the browser step, as the callback does; the tab
+  // finds it by its own reads (no focus event), as after a real approval.
   const answer = (links: AccountLinearLinks['links']): void => {
     cloud.current = { ...cloud.current, links, connectPending: false };
   };

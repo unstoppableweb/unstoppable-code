@@ -24,6 +24,7 @@ interface HostedClaudeProcess {
   sigkillEscalation: NodeJS.Timeout | null;
 }
 
+/** How long a child may ignore a softer signal before its group is SIGKILLed. */
 const SIGKILL_ESCALATION_MS = 5_000;
 
 type KillChildProcessGroup = (
@@ -33,6 +34,11 @@ type KillChildProcessGroup = (
 
 let killGroup: KillChildProcessGroup | undefined;
 
+/**
+ * Binds the host process's process-group kill (CAN-6995): the desktop
+ * worker entry binds Electron main's before it serves. An unbound host
+ * refuses to start instead of choosing a kill.
+ */
 export function configureClaudeProcessHostWorker(options: {
   readonly killChildProcessGroup: KillChildProcessGroup;
 }): void {
@@ -59,6 +65,7 @@ function isRequest(value: unknown): value is ClaudeProcessHostRequest {
 }
 
 export interface ClaudeProcessHostHandle {
+  /** The host's shutdown: SIGKILL every tracked CLI group, report shutdown-complete, exit. Idempotent. */
   shutdown(): Promise<void>;
 }
 
@@ -205,6 +212,8 @@ export function startClaudeProcessHost(
         state.stdoutEnded = true;
         finishClosedProcess(request.requestId, state);
       };
+      // Teardown can race with forwarded stdin writes or unread stdout. The
+      // child lifecycle events below remain the source of terminal status.
       child.stdin?.on('error', () => undefined);
       child.stdout?.on('error', finishStdout);
       child.stderr?.on('error', () => undefined);
@@ -225,10 +234,15 @@ export function startClaudeProcessHost(
           });
         }
       });
+      // `on`, not `once`: a tracked child can fail more than one signal, and an
+      // unhandled 'error' would crash this host and orphan every child.
       let errorReported = false;
       child.on('error', (error) => {
         if (active.get(request.requestId) !== state || errorReported) return;
         errorReported = true;
+        // With a pid the child was spawned, and an error (a signal it could
+        // not be sent) does not mean it exited. Keep it tracked, killable and
+        // in shutdown's sweep until its exit arrives.
         if (child.pid !== undefined) {
           post({
             type: 'error',
@@ -277,6 +291,9 @@ export function startClaudeProcessHost(
   const shutdown = async (): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    // On Windows the hosted roots belong to this utility's job object. Keep
+    // them alive until taskkill has walked their trees, before exiting closes
+    // the job. Bound parallel cleanup below the main host's six-second wait.
     await Promise.allSettled(
       Array.from(active.values(), (state) => {
         if (state.child.pid !== undefined) {
@@ -308,6 +325,9 @@ export function startClaudeProcessHost(
     } else if (payload.type === 'kill') {
       const state = active.get(payload.requestId);
       if (state) {
+        // Once a caller aborts, unread output is no longer observable. Stop
+        // waiting for consumer credit so a paused stream cannot withhold the
+        // process exit and leave its request/pid tracked indefinitely.
         const alreadyExited = state.close !== null;
         discardStdout(payload.requestId, state);
         if (!alreadyExited)
@@ -333,10 +353,13 @@ export function startClaudeProcessHost(
   return { shutdown };
 }
 
+/** Serves the host over a launched channel; a lost launcher shuts it down (CAN-4116). */
 export function serveClaudeProcessHost(
   channel: ConnectedExecutionHostChannel,
 ): ClaudeProcessHostHandle {
   const host = startClaudeProcessHost(channel, (code) => channel.exit(code));
+  // A launcher that can no longer be reached leaves no one to stop the
+  // CLIs, which run in their own process groups.
   channel.onDisconnect(() => {
     void host.shutdown();
   });

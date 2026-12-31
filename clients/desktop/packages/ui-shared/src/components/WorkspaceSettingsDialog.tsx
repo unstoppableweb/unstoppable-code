@@ -15,7 +15,6 @@ import {
   MAX_ARCHIVE_RETENTION_DAYS,
 } from '@canopy/protocol/archive-retention';
 import { WORKSPACE_LABEL } from '@canopy/protocol';
-import { projectDeletionWarning } from '../lib/project-deletion-discard-copy';
 import { Button } from '../primitives/Button';
 import { ColorSwatchPicker } from './ColorSwatchPicker';
 import { ProjectSettingsWindow } from './ProjectSettingsWindow';
@@ -77,6 +76,7 @@ export interface WorkspaceSettingsContentCopy {
 export interface WorkspaceSettingsDangerCopy {
   readonly title?: string;
   readonly description?: ReactNode;
+  /** Shown while the removal awaits confirmation. */
   readonly confirmDescription?: ReactNode;
   readonly triggerLabel?: string;
   readonly confirmLabel?: string;
@@ -107,15 +107,28 @@ export interface WorkspaceSettingsDialogProps {
   }[];
   readonly modelsLoading?: boolean;
   readonly modelsError?: string;
+  /**
+   * The subtitle naming the project. A node, so a host can keep a
+   * user-authored name out of session replay.
+   */
   readonly workspaceName: ReactNode;
   readonly projectIdentity?: Omit<ProjectAvatarBadgeProps, 'color'>;
   readonly initialValues: WorkspaceSettingsValues;
+  /**
+   * What the deletion retention field keeps: chats (the default, for chat
+   * projects) or worktrees (a code project, as desktop project settings word
+   * it).
+   */
   readonly retentionNoun?: 'chats' | 'worktrees';
   readonly tabs?: readonly WorkspaceSettingsTab[];
   readonly showDescription?: boolean;
   readonly tabLabels?: Partial<Record<WorkspaceSettingsTab, string>>;
   readonly claudeMdCopy?: WorkspaceSettingsContentCopy;
   readonly extraTabs?: readonly WorkspaceSettingsExtraTab[];
+  /**
+   * Tab to open on. Used by entry points that route straight to one tab (the
+   * sidebar's `Share template` item). Ignored when it names no visible tab.
+   */
   readonly initialTab?: string;
   readonly dangerCopy?: WorkspaceSettingsDangerCopy;
   readonly dangerVariant?: 'destructive' | 'warning';
@@ -128,12 +141,10 @@ export interface WorkspaceSettingsDialogProps {
     readonly key: string;
     readonly label: string;
   }>;
+  /** Host content after the lifecycle commands on the Scripts tab. */
   readonly scriptsAccessory?: ReactNode;
   readonly onSave: (values: WorkspaceSettingsValues) => Promise<void>;
-  readonly onBeforeDelete?: () =>
-    | Promise<'clear' | 'deleted' | 'cancelled'>
-    | undefined;
-  readonly onDelete?: () => Promise<void | 'cancelled'>;
+  readonly onDelete?: () => Promise<void>;
   readonly onClose: () => void;
   readonly testIds?: WorkspaceSettingsDialogTestIds;
 }
@@ -156,6 +167,7 @@ const TAB_LABELS: Readonly<
   details: { id: 'details', label: 'General' },
   'claude-md': { id: 'claude-md', label: 'CLAUDE.md' },
   scripts: { id: 'scripts', label: 'Scripts' },
+  // Removing lives in the last rows of General, not in a tab of its own.
   danger: { id: 'danger', label: 'Danger' },
 };
 
@@ -163,6 +175,12 @@ function isBuiltInTabId(id: string): id is WorkspaceSettingsTab {
   return Object.prototype.hasOwnProperty.call(TAB_LABELS, id);
 }
 
+/**
+ * A host's settings failure that carries a server's reason. `message` is our
+ * own sentence and renders; `details` is the raw reason, which never renders
+ * and is offered through `Copy details` (settings never show server text).
+ * Hosts throw a plain `Error` for copy of their own, such as validation.
+ */
 export class WorkspaceSettingsFailure extends Error {
   readonly details: string | undefined;
 
@@ -187,6 +205,7 @@ function failureFrom(error: unknown, fallback: string): DialogFailure {
     : { message };
 }
 
+// Keep the full page in place while hosted projects resolve their settings.
 export function WorkspaceSettingsPending({
   onClose,
   error,
@@ -246,7 +265,6 @@ export function WorkspaceSettingsDialog({
   scriptPhases = WORKSPACE_SCRIPT_PHASES,
   scriptsAccessory,
   onSave,
-  onBeforeDelete,
   onDelete,
   onClose,
   testIds,
@@ -267,6 +285,7 @@ export function WorkspaceSettingsDialog({
     ...builtInTabs,
     ...validExtraTabs.map(({ id, label }) => ({ id, label })),
   ];
+  // The old Danger tab now opens General, where removing lives.
   const requestedTab = initialTab === 'danger' ? 'details' : initialTab;
   const [activeTab, setActiveTab] = useState<string>(
     (requestedTab !== undefined &&
@@ -350,6 +369,7 @@ export function WorkspaceSettingsDialog({
     (!Number.isInteger(deletionRetentionDays) ||
       deletionRetentionDays < MIN_ARCHIVE_RETENTION_DAYS ||
       deletionRetentionDays > MAX_ARCHIVE_RETENTION_DAYS);
+  // Shown after a save attempt, then cleared as soon as the value is fixed.
   const showRetentionError = retentionErrorShown && retentionInvalid;
   const displayedRetentionDays = Number.isFinite(deletionRetentionDays)
     ? deletionRetentionDays
@@ -367,9 +387,14 @@ export function WorkspaceSettingsDialog({
   };
   const activeExtraTab = validExtraTabs.find((tab) => tab.id === activeTab);
 
+  // Saving deliberately does NOT close the dialog. These settings span several
+  // tabs and switching tabs does not persist anything, so closing on Save made
+  // every multi-tab edit a reopen-and-save-again loop. The dialog stays put and
+  // confirms in place until the user goes back.
   const save = async (): Promise<void> => {
     if (working || !trimmedName) return;
     if (retentionInvalid) {
+      // The error shows under its field, so bring that page forward.
       setFailure(null);
       setRetentionErrorShown(true);
       setActiveTab('details');
@@ -395,6 +420,7 @@ export function WorkspaceSettingsDialog({
           ? { deletionRetentionDays }
           : {}),
       });
+      // Once metadata owns the color, a cleared swatch must stay cleared.
       if (
         projectIdentity.workspaceId &&
         appearance?.color &&
@@ -428,6 +454,8 @@ export function WorkspaceSettingsDialog({
     }
   };
 
+  // Enter saves from the dialog's own single-line fields. Not a <form>: host
+  // pages (plugin pickers, repositories) would inherit its Enter and submit.
   const saveOnEnter = (event: KeyboardEvent<HTMLInputElement>): void => {
     if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
     event.preventDefault();
@@ -439,11 +467,7 @@ export function WorkspaceSettingsDialog({
     setDeleting(true);
     setFailure(null);
     try {
-      if ((await onDelete()) === 'cancelled') {
-        setDeleting(false);
-        setConfirming(false);
-        return;
-      }
+      await onDelete();
       onClose();
     } catch (deleteError: unknown) {
       setFailure(
@@ -455,13 +479,6 @@ export function WorkspaceSettingsDialog({
       setDeleting(false);
       setConfirming(false);
     }
-  };
-
-  const startDelete = async (): Promise<void> => {
-    const review = onBeforeDelete?.();
-    const outcome = review ? await review : 'clear';
-    if (outcome === 'deleted') onClose();
-    else if (outcome === 'clear') setConfirming(true);
   };
 
   const showManage =
@@ -491,6 +508,8 @@ export function WorkspaceSettingsDialog({
     />
   );
 
+  // Removing is the quiet last row of General: a danger text button that
+  // confirms in place, never a titled card of its own.
   const removeRows = showManage ? (
     <>
       <div data-testid={testIds?.danger}>
@@ -499,9 +518,7 @@ export function WorkspaceSettingsDialog({
           title={dangerCopy?.title ?? `Delete ${WORKSPACE_LABEL.toLowerCase()}`}
           description={
             confirming
-              ? dangerCopy
-                ? (dangerCopy.confirmDescription ?? dangerCopy.description)
-                : projectDeletionWarning(projectIdentity.kind)
+              ? (dangerCopy?.confirmDescription ?? "This can't be undone.")
               : (dangerCopy?.description ??
                 `Removes it and every worktree, chat and summary it owns on the desktop.`)
           }
@@ -513,7 +530,7 @@ export function WorkspaceSettingsDialog({
           variant={dangerVariant}
           triggerDisabled={working}
           confirming={confirming}
-          onConfirmStart={() => void startDelete()}
+          onConfirmStart={() => setConfirming(true)}
           onConfirmCancel={() => setConfirming(false)}
           onConfirm={() => void remove()}
           isWorking={deleting}
@@ -729,6 +746,7 @@ export function WorkspaceSettingsDialog({
                         }
                         onChange={(event) => {
                           setJustSaved(false);
+                          // An edit clears the error until the next save.
                           setRetentionErrorShown(false);
                           setDeletionRetentionDays(event.target.valueAsNumber);
                         }}
@@ -750,6 +768,7 @@ export function WorkspaceSettingsDialog({
             </SettingsRowsGroup>
           )}
           {activeTab === 'claude-md' && (
+            // The editor fills the page, so its insets match on every side.
             <div className="flex min-h-48 flex-1 flex-col py-2">
               <InstructionsEditor
                 value={content}

@@ -1,3 +1,6 @@
+// Pure SVG icon components shared between the desktop renderer and the web
+// portal. Icons in this barrel must be free of window.api, Zustand stores,
+// Next router/server actions, Prisma, Electron, and Node-only imports.
 export * from './AgentAssistantIcon';
 export * from './FileTypeIcon';
 export * from './AppAdvisorIcon';
@@ -48,10 +51,8 @@ export * from './InfoIcon';
 export * from './InputIcon';
 export * from './LabelIcon';
 export * from './LayoutDashboardIcon';
-export * from './IssueTrackerIcon';
-export * from './JiraLogo';
 export * from './LinearLogo';
-export * from './IssueStatusIcons';
+export * from './LinearStatusIcons';
 export * from './LinkedInLogo';
 export * from './LinuxPlatformIcon';
 export * from './LoginIcon';
@@ -138,5 +139,3 @@ export {
 } from './AppIcons';
 
 export { CloseIcon, ForwardIcon } from './AppIcons';
-
-export { LaunchIcon } from './LaunchIcon';

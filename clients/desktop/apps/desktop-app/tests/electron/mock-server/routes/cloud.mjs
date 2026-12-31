@@ -15,9 +15,24 @@ import {
 } from '../control-plane.mjs';
 import { AI_GATEWAY_MODEL_CATALOG } from './ai-gateway-catalog.mjs';
 
+// Required, not imported: the core.featureFlag protocol reaches this module
+// too, and Playwright loads that as CommonJS through web-core-wire.ts. An ESM
+// import here would load the same source a second way and empty the lane
+// (CAN-6351).
 const { EXTRACTED_EARLY_ACCESS_EXPERIMENT_IDS, migrateExtractedLabsChoices } =
   createRequire(import.meta.url)('@canopy/protocol/experiments');
 
+// Canopy Cloud surface for the shared UI-automation mock server.
+//
+// The shared server (see ../start.mjs) runs once for the whole Playwright suite
+// (Doc 4 §0); these routes are stateless and keyed by the request's Bearer API
+// key so concurrent tests/workers don't collide.
+
+/**
+ * The account every guest the mock mints signs in as. A production build with
+ * guest mode on mints one at launch, so release-like fixtures that must belong
+ * to the signed-in account use it.
+ */
 export const MOCK_GUEST_ACCOUNT_ID = 'guest-account-e2e';
 
 const CLOUD_CAPABILITIES = [
@@ -47,6 +62,7 @@ const CLOUD_CAPABILITIES = [
   'shared-container-owner-departures-v1',
 ];
 
+/** The account `/api/v1/<ns>/account` reports unless a scenario renames it. */
 export const CLOUD_ACCOUNT = {
   id: 'account-e2e',
   name: 'Portal E2E',
@@ -54,6 +70,11 @@ export const CLOUD_ACCOUNT = {
   role: 'ADMIN',
 };
 
+// Mirrors DEFAULT_DIGEST_PREFERENCES in @canopy/protocol/digests, which is the
+// single source of truth for the real web service, the web route validators,
+// and the desktop cloud client. This fixture is plain ESM loaded by the E2E
+// harness outside the TS build graph, so it restates the value rather than
+// importing it; keep the two in sync if a cadence is ever added.
 const DEFAULT_DIGEST_PREFERENCES = {
   daily: false,
   weekly: false,
@@ -63,6 +84,11 @@ const DEFAULT_DIGEST_PREFERENCES = {
 };
 
 const MEMORY_FEEDBACK_CLOUD_API_KEY = 'csk_memory_feedback_e2e';
+/**
+ * Same memory-eligible account as `MEMORY_FEEDBACK_CLOUD_API_KEY`, on its own
+ * key so a spec can count this key's `/memory/search` requests without another
+ * spec's searches landing in the same counters (CAN-3457).
+ */
 const MEMORY_OWNER_CLOUD_API_KEY = 'csk_memory_owner_e2e';
 const MEMORY_CLOUD_API_KEYS = new Set([
   MEMORY_FEEDBACK_CLOUD_API_KEY,
@@ -72,10 +98,23 @@ const MEMORY_FEEDBACK_ORGANIZATION_ID = '33333333-3333-4333-8333-333333333333';
 const MEMORY_FEEDBACK_ORGANIZATION_NAME = 'Acme Memory';
 const MODEL_POLICY_CLOUD_API_KEY = 'csk_model_policy_e2e';
 const MODEL_POLICY_ORGANIZATION_ID = '11111111-1111-4111-8111-111111111111';
+/**
+ * Signs in as a member of an org that REQUIRES every telemetry-sync scope at
+ * organization visibility, so the one-time opt-in modal has nothing the member
+ * can set and renders in its read-only, acknowledge-only form.
+ */
 const TELEMETRY_ALL_LOCKED_CLOUD_API_KEY = 'csk_telemetry_all_locked_e2e';
+// A real UUID: telemetry policy is resolved per organization external id
+// (CAN-3459), and ids that are not UUIDs are skipped. Specs select this id as
+// the workspace context, so keep it in sync with `privacy-settings.spec.mjs`
+// and `cloud-sign-in-modal.spec.mjs`.
 const TELEMETRY_ALL_LOCKED_ORG_ID = 'e2e1a0c4-7d3b-4c2a-9f10-0000000c3459';
 const NOW = '2026-06-18T00:00:00.000Z';
 
+/**
+ * Each shared skill a desktop created in this process, as sent (CAN-6176):
+ * a spec reads it to tell a cancelled cloud-copy consent from an allowed one.
+ */
 export const sharedSkillCreates = [];
 const SCOPED_LINKS_CLOUD_API_KEY = 'csk_brady_scoped_links_e2e';
 const SCOPED_LINKS_ORGANIZATION = {
@@ -133,6 +172,10 @@ const AGENT_PUBLIC_SHARE = {
 const AUTOMATION_SHARE_ID = 'c1f5d3a2-7b6e-4c2d-9a1b-0e8f7d6c5b4a';
 const AUTOMATION_PUBLIC_SHARE_ID = '9e8d7c6b-5a4f-4e3d-8c2b-1a0f9e8d7c6b';
 const AUTOMATION_SCOPED_CONTENT_HASH = 'd1'.repeat(32);
+// Server fixture: the desktop consumes this opaque path without constructing it.
+// A real 64-hex digest: the desktop only sends `expectedAutomationContentHash`
+// when `isSharedAutomationContentHash` accepts the value, so a placeholder
+// string would make the pin silently untestable.
 const AUTOMATION_PUBLIC_CONTENT_HASH = 'a1'.repeat(32);
 const AUTOMATION_PUBLIC_SHARE = {
   externalId: AUTOMATION_PUBLIC_SHARE_ID,
@@ -164,6 +207,12 @@ let sharedAutomationDocument = {
 };
 let automationPublicSnapshot = null;
 let automationPublicPackage = null;
+// A public skill share that carries a capability package: its SKILL.md, a
+// supporting file, and a runnable script, in the Claude and Codex trees a
+// real share publishes. Built in canonical key order with pre-sorted arrays,
+// so `JSON.stringify` is the canonical form and the digest is the one the
+// desktop recomputes before installing. Drives
+// `skills-install-capability-package.spec.mjs`.
 const SKILL_PACKAGE_PUBLIC_SHARE_ID = '7c4e2a91-3b5d-4f6e-8a1c-9d0b2e4f6a83';
 const SKILL_PACKAGE_RAW = [
   '---',
@@ -210,6 +259,7 @@ const SKILL_PACKAGE_TREE_BYTES = SKILL_PACKAGE_FILES.reduce(
 const SKILL_PACKAGE_MANIFEST = {
   version: 1,
   pipelineContentHash: SKILL_PACKAGE_CONTENT_HASH,
+  // One resource per provider over the same folder, as the analyzer emits.
   resources: [
     { provider: 'claude', invocationKey: '/release-notes' },
     { provider: 'codex', invocationKey: '$release-notes' },
@@ -278,14 +328,24 @@ const CAN3310_PACKAGE_SUMMARY = {
 };
 const CAN3310_AGENT_API_KEY = 'csk_can3310_agent_package_e2e';
 const CAN3310_COLLECTION_API_KEY = 'csk_can3310_collection_package_e2e';
+// A UUID like every real shared collection id: the share resolver behind the
+// install review (CAN-3710) rejects anything else.
 const CAN3310_COLLECTION_ID = 'c3310000-0000-4000-8000-0000000000c1';
 const can3310SharedAgents = new Map();
 const can3310SharedCollections = new Map();
 const can3310CollectionPackages = new Map();
 
+// The Shared tab lists what this account can see. Before CAN-3135 nothing
+// drove that list, so it was hard-coded empty; the public-link row now lives
+// on the shared-automation preview, which is only reachable from a listed
+// row.
 let sharedAutomationCreated = false;
+// The capability package committed with the scoped automation share. A share
+// whose pipeline only needs setup requirements (no files) still carries a
+// requirements-only package, which the install wizard downloads and verifies.
 let sharedAutomationPackage = null;
 
+/** The public snapshot's package summary: per-resource steps and sizes. */
 function publicAutomationPackageSummary({ digest, manifest }) {
   return {
     digest,
@@ -337,6 +397,8 @@ function sharedAutomationDetail(automation, publicShare) {
     canDelete: true,
     publicShare,
     automation,
+    // A committed package makes this a package share, which the install
+    // wizard verifies before it offers Install.
     ...(sharedAutomationPackage
       ? {
           distributionMode: 'package',
@@ -362,6 +424,11 @@ function isVisibleSharedCollection(collection) {
   return collection?.owner?.type !== 'user';
 }
 
+/**
+ * Applies the audience a create request asked for, as the real server does:
+ * a team or organization share is owned by that target, anything else stays
+ * a user-owned private row. Names come from the scenario's membership.
+ */
 function withRequestedAudience(detail, body, scenario) {
   const teams = scenario?.cloud?.teams ?? [];
   const organizations = scenario?.cloud?.organizations ?? [];
@@ -401,6 +468,7 @@ function withRequestedAudience(detail, body, scenario) {
   return detail;
 }
 
+/** Filters a scenario's membership list by the picker's `q` query. */
 function matchingTargets(targets, url) {
   const query = (url.searchParams.get('q') ?? '').trim().toLowerCase();
   return query
@@ -557,6 +625,8 @@ const SHARED_PIPELINES = [
     triggerTypes: ['plan_ready'],
     createdBy: { id: 'account-e2e', name: 'Portal E2E' },
     shareScope: 'team',
+    // A team owner always carries its organization (the protocol requires
+    // it); the pipeline scope badge reads its name.
     owner: {
       type: 'team',
       id: 'team-e2e',
@@ -623,6 +693,7 @@ const MARKETPLACE_SHARED_SKILL = {
   id: 'marketplace-review-skill',
   name: 'Marketplace Review Skill',
   description: 'Reviews a release before publishing.',
+  // Bare SHA-256 hex: CatalogSkillShareLinkSchema requires /^[a-f0-9]{64}$/.
   contentHash: createHash('sha256')
     .update(MARKETPLACE_SHARED_SKILL_RAW)
     .digest('hex'),
@@ -763,6 +834,23 @@ function readJsonBody(request) {
   });
 }
 
+// Agent Ledger mirror (phase 13). Per-key state: the sequence each scope's
+// mirror holds. A scenario's `cloud.ledger` slice decides how it answers:
+//
+//   ledger.ingest: 'accept' (default) | 'disabled' | 'prohibited'
+//     'disabled' answers as the ingest kill switch does (503, retry later);
+//     'prohibited' as a summaries prohibition does (403, never).
+//   ledger.push:   'accept' (default) | 'stale_writer'
+//     'stale_writer' refuses every push as from a superseded writer (409).
+//   ledger.feed:   the mirror's read side, for the Feed (phase 14):
+//     { mine, teammates, actors, entries } | 'unavailable'
+//     `mine` and `teammates` are search rows (`LedgerMirrorEntry`) for each
+//     audience, `actors` their labels, `entries` the entry responses by ID;
+//     'unavailable' answers every read as a server outage (503). A search
+//     applies its filters as the mirror does (`matchesLedgerSearch`).
+//
+// Activity: `ledgerRegister` and `ledgerPush` count requests, `ledgerEvents`
+// the events the mirror applied, `ledgerSearch` the Feed's searches.
 const ledgerMirrors = new Map();
 
 function ledgerMirrorScopes(key) {
@@ -784,6 +872,7 @@ function ledgerError(response, status, code, retry, headers = {}) {
   );
 }
 
+/** Answers a refused ingest; true when the request was refused. */
 function refuseLedgerIngest(response, ledger) {
   if (ledger.ingest === 'disabled') {
     ledgerError(response, 503, 'ledger_ingest_disabled', 'later', {
@@ -798,6 +887,7 @@ function refuseLedgerIngest(response, ledger) {
   return false;
 }
 
+/** Newest change first, as the mirror's `updated_desc` search orders. */
 function byNewestChange(left, right) {
   if (left.updatedAt !== right.updatedAt) {
     return left.updatedAt < right.updatedAt ? 1 : -1;
@@ -805,6 +895,7 @@ function byNewestChange(left, right) {
   return left.entryId < right.entryId ? 1 : -1;
 }
 
+/** The lowercased words of a row's title, content and highlights. */
 function ledgerRowWords(row) {
   return [row.title, row.content, ...(row.highlights ?? [])]
     .filter((text) => typeof text === 'string')
@@ -814,6 +905,11 @@ function ledgerRowWords(row) {
     .filter((word) => word.length > 0);
 }
 
+/**
+ * Whether a search row passes the request's filters, as the mirror applies
+ * them: each word of the query matches the start of a word of the entry, and
+ * an owner or author of `self` is the account's own user.
+ */
 function matchesLedgerSearch(row, body) {
   if (body?.includeArchived !== true && row.scopeArchived) return false;
   if (Array.isArray(body?.types) && !body.types.includes(row.type)) {
@@ -846,6 +942,7 @@ function matchesLedgerSearch(row, body) {
 
 const LEDGER_MIRROR_CAPABILITIES_HEADER = 'x-canopy-ledger-capabilities';
 
+/** Whether this mirror read requested the version 2 operations fields. */
 function hasLedgerOperationsCapability(request) {
   const header = Object.entries(request.headers ?? {}).find(
     ([name]) => name.toLowerCase() === LEDGER_MIRROR_CAPABILITIES_HEADER,
@@ -864,6 +961,7 @@ function hasOwn(object, key) {
   return Object.prototype.hasOwnProperty.call(object ?? {}, key);
 }
 
+/** Whether a push carries a field only an operations version (3 or 4) can. */
 function ledgerPushNeedsOperationsVersion(events) {
   return (Array.isArray(events) ? events : []).some((event) => {
     const payload = event?.payload;
@@ -878,6 +976,7 @@ function ledgerPushNeedsOperationsVersion(events) {
   });
 }
 
+/** Copy an entry response into the strict version 1 shape. */
 function withoutLedgerOperationsFields(entryResponse) {
   const entry = entryResponse?.entry;
   const { parentEntryId: _parentEntryId, ...v1Entry } = entry ?? {};
@@ -900,6 +999,7 @@ function withoutLedgerOperationsFields(entryResponse) {
   };
 }
 
+/** Whether a row's parent chain reaches a requested root. */
 function isLedgerDescendantOf(row, rootEntryId, rowsById) {
   let current = row;
   const visited = new Set();
@@ -913,6 +1013,7 @@ function isLedgerDescendantOf(row, rootEntryId, rowsById) {
   return false;
 }
 
+/** The mirror's search and entry reads; true when the request was one. */
 async function handleLedgerReadRequest(request, response, pathname) {
   const isSearch =
     request.method === 'POST' && pathname === '/api/v1/ledger/search';
@@ -1024,6 +1125,8 @@ async function handleLedgerRequest(request, response, pathname) {
     });
     return true;
   }
+  // Versions 1 and 2 are plain task and global batches; 3 and 4 carry
+  // operation fields.
   if (
     ![1, 2, 3, 4].includes(body?.schemaVersion) ||
     (body.schemaVersion <= 2 && ledgerPushNeedsOperationsVersion(body.events))
@@ -1078,10 +1181,17 @@ function readBinaryBody(request) {
   });
 }
 
+// Collapse any `/api/v1/<namespace>` prefix to the canonical `/api/v1/canopy`
+// so brand-specific namespaces resolve to the same handlers.
 function normalizeApiNamespace(pathname) {
   if (pathname.startsWith('/api/v1/ai-credits/')) {
     return pathname;
   }
+  // These desktop probe endpoints live at top-level `/api/v1/*` paths (not
+  // brand-namespaced), so preserve them rather than collapsing the segment.
+  // Feedback is the same shape: `feedback` is a resource segment, not a brand,
+  // so collapsing it would rewrite `/api/v1/feedback/reports` to
+  // `/api/v1/canopy/reports` and 404 the route below.
   if (
     pathname === '/api/v1/entitlements' ||
     pathname === '/api/v1/mobile-activation' ||
@@ -1107,17 +1217,47 @@ function normalizeApiNamespace(pathname) {
   return pathname.replace(/^\/api\/v1\/[^/]+/, '/api/v1/canopy');
 }
 
+// Dedicated key for the subscription-status pill spec. Only this key gets a
+// billing grant from `/api/v1/entitlements`; every other key keeps the default
+// 404 (unlinked account) so the data-sync privacy-gate specs are unaffected.
 const SUBSCRIPTION_PILL_TRIAL_KEY = 'csk_subscription_pill_e2e';
 const SUBSCRIPTION_PILL_BUSINESS_TRIAL_KEY =
   'csk_subscription_pill_business_e2e';
 
+// Dedicated key for CAN-1939. Every other valid key resolves false so specs
+// can transition from eligible to activated without involving live services.
 const MOBILE_ACTIVATION_KEY = 'csk_mobile_activation_e2e';
 
+// Dedicated key for the Usage page AI Credits tile spec. Since native billing
+// (CAN-1557) the tile's plan chip is fed by `loadCanopyCloudEntitlements`
+// (`/api/v1/entitlements`) via `useSubscriptionStatus`, not the AI-credits
+// subscription route, so this key gets a paid `Pro` grant. Every other key
+// still 404s (unlinked) so the privacy-gate specs are unaffected.
 const USAGE_AI_CREDITS_TILE_KEY = 'csk_usage_ai_credits_tile_e2e';
 
+// Dedicated keys for the CAN-2311 lapsed-org specs. `/api/v1/canopy/account`
+// answers each of them with the SAME two orgs and a different per-org
+// entitlement mix, because the whole contract under test is per-org: the lapsed
+// org must be named and blocked while the healthy one is untouched. Only these
+// keys get `orgBillingStates`; every other key keeps the key absent entirely,
+// which is the "older server" shape and must degrade to today's ungated
+// behavior.
+//
+// Keeping the org ids/names fixed across the three fixtures is what makes the
+// mid-session refresh spec meaningful: swapping the connected key is a pure
+// change of BILLING STATE for orgs the account already belongs to, i.e. exactly
+// the "org lapsed / org restored while the app is open" transition the banner's
+// account-changed subscription exists to notice.
 const ORG_LAPSED_KEY = 'csk_org_lapsed_e2e';
+// Same two orgs, both entitled: the "admin already restored the org" snapshot.
 const ORG_RESTORED_KEY = 'csk_org_restored_e2e';
+// Same two orgs, with the OTHER one lapsed. Used to prove a dismissal is scoped
+// to the org set it was taken against rather than muting the banner outright.
 const ORG_OTHER_LAPSED_KEY = 'csk_org_lapsed_other_e2e';
+// Empty personal wallet covered by an org credit pool. Distinct from the lapse
+// fixtures above: this org is HEALTHY and funding, which is what makes the
+// AI-Credits banner render at all (`resolveChatBillingFramework` needs
+// `personalEligible || orgSpendable`, and this key has only the org half).
 const ORG_FUNDED_CREDITS_KEY = 'csk_org_funded_credits_e2e';
 const ORG_FUNDED_ID = '66666666-6666-4666-8666-666666666666';
 const ORG_FUNDED_ORGANIZATIONS = [
@@ -1128,6 +1268,8 @@ const ORG_FUNDED_ORGANIZATIONS = [
     updatedAt: '2026-01-01T00:00:00.000Z',
   },
 ];
+// `OrgAiCreditsSpendable` with real headroom — the org pool the gateway would
+// debit once the member's personal wallet is empty.
 const ORG_FUNDED_SPENDABLE = {
   hasSpendableHeadroom: true,
   hasBalanceNow: true,
@@ -1138,6 +1280,17 @@ const ORG_FUNDED_SPENDABLE = {
   hasPaymentMethodOnFile: true,
   billingActive: true,
 };
+/**
+ * CAN-3463: the balance endpoint reports only the pool of the organization
+ * that owns the work, named by the `x-canopy-work-owner` header. With an
+ * `aiCreditsOrgPools` scenario (`{ [orgId]: orgName }` of FUNDED pools) the
+ * mock honors that header like the real server: an owning org with a funded
+ * pool gets `orgPool`; Personal, a missing header, or an unfunded org gets
+ * none. Without the scenario the response is unchanged.
+ * @param {import('node:http').IncomingMessage} request
+ * @param {Record<string, string> | undefined} pools
+ * @returns {Record<string, unknown>}
+ */
 function scopedOrgPoolFor(request, pools) {
   if (!pools || typeof pools !== 'object') return {};
   const header = request.headers['x-canopy-work-owner'];
@@ -1162,10 +1315,21 @@ const NO_ORG_SPENDABLE = {
   hasPaymentMethodOnFile: false,
   billingActive: false,
 };
+// Brand-agnostic: the desktop builds this path from `BRAND.web.apiNamespace`
+// (`desktop-app` for the canopy brand), so match the namespace segment rather
+// than pinning one brand's value into the mock.
 const ORG_CREDITS_SPENDABLE_PATH =
   /^\/api\/v1\/[^/]+\/organizations\/([^/]+)\/billing\/credits\/spendable$/;
 const ORG_LAPSED_ID = '44444444-4444-4444-8444-444444444444';
 const ORG_HEALTHY_ID = '55555555-5555-4555-8555-555555555555';
+// CAN-2349: deterministic account whose org credit pool exists but has no
+// spendable headroom, driving the recovery modal's contact-admin branch.
+//
+// The id MUST stay distinct from every other org id above. Its spendable route
+// is registered ahead of the generic `ORG_CREDITS_SPENDABLE_PATH` handler and
+// 404s any other bearer, so sharing an id with a funding org (as this briefly
+// did with `ORG_FUNDED_ID`) silently strips that org's headroom and the
+// AI-Credits banner stops rendering.
 const MODEL_RECOVERY_CONTACT_ADMIN_KEY = 'csk_model_recovery_contact_admin_e2e';
 const MODEL_RECOVERY_CONTACT_ADMIN_ORG_ID =
   '77777777-7777-4777-8777-777777777777';
@@ -1212,6 +1376,10 @@ const ORG_BILLING_STATE_FIXTURES = new Map([
   [ORG_RESTORED_KEY, ORG_RESTORED_BILLING_STATES],
   [ORG_OTHER_LAPSED_KEY, ORG_OTHER_LAPSED_BILLING_STATES],
 ]);
+// Must be a well-formed `CanopyOrganizationSummary` (id/name/createdAt/updatedAt)
+// or the desktop's `normalizeOrganizations` drops the entry and the account
+// reads as belonging to no org at all — which would quietly disable the very
+// org-scoped reads the fixture exists to exercise.
 const ORG_LAPSED_ORGANIZATIONS = [
   {
     id: ORG_LAPSED_ID,
@@ -1227,6 +1395,13 @@ const ORG_LAPSED_ORGANIZATIONS = [
   },
 ];
 
+// Accept any `csk_`-prefixed key so each test can use its own per-test key.
+/**
+ * Device relay token (device-to-device remote access). A spec opts in by
+ * registering `cloud.deviceRelay: { url, secret, userId }` and running
+ * `apps/device-relay` with the same secret; the token format matches
+ * `apps/web/src/lib/device-relay/token.ts`.
+ */
 function handleDeviceRelayToken(request, response, body) {
   if (!hasValidAuth(request)) {
     jsonResponse(response, 401, { error: 'Invalid API key.' });
@@ -1264,6 +1439,10 @@ function hasValidAuth(request) {
   return /^Bearer\s+csk_/.test(authorization);
 }
 
+/**
+ * Handle a Canopy Cloud request. Returns `true` if the request matched a cloud
+ * route (and a response was written), `false` otherwise.
+ */
 export async function handleCloudRequest(request, response, url) {
   const pathname = normalizeApiNamespace(url.pathname);
   if (request.method === 'GET' && pathname === '/api/v1/mcp-servers/curated') {
@@ -1288,7 +1467,10 @@ export async function handleCloudRequest(request, response, url) {
     handleDeviceRelayToken(request, response, await readJsonBody(request));
     return true;
   }
+  // CAN-3633's client-layout tests create real shares in an isolated keyed
+  // scenario. Other fixtures keep the existing static responses below.
   const scenario = getScenario(keyFromBearer(request));
+  // CAN-3662: complete account choice sets, isolated by fixture credential.
   if (
     pathname === '/api/v1/experiments/choices' ||
     pathname.startsWith('/api/v1/experiments/choices/')
@@ -1306,6 +1488,7 @@ export async function handleCloudRequest(request, response, url) {
       });
       return true;
     }
+    // Mirror the account service's one-time extraction before either API verb.
     const previousChoices = configured.choices ?? {};
     configured.choices =
       request.headers['x-labs-experiments-version'] === '2'
@@ -1317,6 +1500,7 @@ export async function handleCloudRequest(request, response, url) {
     choicesScenario.cloud.experiments = configured;
     const delayMs =
       request.method === 'GET' ? configured.getDelayMs : configured.putDelayMs;
+    // Capture GET state before delaying, to reproduce a stale GET versus PUT.
     const captured = { ...(configured.choices ?? {}) };
     if (delayMs > 0) await delay(delayMs);
     const failure =
@@ -1684,6 +1868,8 @@ export async function handleCloudRequest(request, response, url) {
   if (await handleLedgerRequest(request, response, pathname)) return true;
   if (await handleLedgerReadRequest(request, response, pathname)) return true;
 
+  // Publisher scenarios supply their own catalog; ordinary UI tests see the
+  // same empty response as an environment where publisher seeds are disabled.
   if (method === 'GET' && url.pathname === '/api/v1/marketplace/skills') {
     jsonResponse(response, 200, { skills: [] });
     return true;
@@ -1700,6 +1886,9 @@ export async function handleCloudRequest(request, response, url) {
       'csk_workspace_template_e2e',
       CAN3310_COLLECTION_API_KEY,
     ].includes(keyFromBearer(request));
+    // Packaged automation pipelines and their file assets have no fixture
+    // fallback, so the mock always asks for their bytes; a recipient can only
+    // install them from blobs the author actually uploaded.
     const missingBlobs = Array.from(
       new Set(
         (body?.manifest?.resources ?? [])
@@ -1797,6 +1986,8 @@ export async function handleCloudRequest(request, response, url) {
       const delayMs = getScenario(key)?.cloud?.orgProjectValidationDelayMs;
       if (typeof delayMs === 'number' && delayMs > 0) await delay(delayMs);
     }
+    // A slow catalog widens the window in which the desktop has asked for a
+    // context but holds no answer yet (CAN-3388).
     const catalogDelayMs = getScenario(key)?.cloud?.orgProjectCatalogDelayMs;
     if (typeof catalogDelayMs === 'number' && catalogDelayMs > 0)
       await delay(catalogDelayMs);
@@ -1804,6 +1995,11 @@ export async function handleCloudRequest(request, response, url) {
     jsonResponse(response, 200, { data, revision: 'r1', nextCursor: null });
     return true;
   }
+  // CAN-3489: opening the desktop Add project dialog re-reads the
+  // organization's repositories from GitHub. `createdRepositories` stands in
+  // for repositories created on GitHub since the last read: each is listed in
+  // that organization's catalog once, as seeding would. `status` scripts the
+  // answer (`refreshed` by default).
   if (
     method === 'POST' &&
     pathname === '/api/v1/projects/repositories/refresh'
@@ -1837,6 +2033,9 @@ export async function handleCloudRequest(request, response, url) {
     }
     const key = keyFromBearer(request);
     let scenario = getScenario(key);
+    // Unregistered credentials share a frozen fallback. Stateful ensure calls
+    // need their own scenario so they cannot crash or leak across credentials.
+    // Registering resets the key's activity, so carry over what it recorded.
     if (scenario === DEFAULT_SCENARIO && key) {
       const earlierActivity = getScenarioActivity(key);
       scenario = {};
@@ -1887,6 +2086,9 @@ export async function handleCloudRequest(request, response, url) {
     jsonResponse(response, 200, project);
     return true;
   }
+  // CAN-3453/CAN-3534: a member creates a private Cowork or Code project.
+  // The legacy Cowork controls stay supported while the member-project controls
+  // can select either of the Code conflict responses.
   if (method === 'POST' && pathname === '/api/v1/projects/member') {
     if (!hasValidAuth(request)) {
       jsonResponse(response, 401, { error: 'Invalid API key.' });
@@ -1976,9 +2178,11 @@ export async function handleCloudRequest(request, response, url) {
       state: 'ACTIVE',
       revision: 1,
       authorizationVersion: 1,
+      // The web route grants the creator a default-listed user grant.
       defaultListed: true,
       preference: 'FOLLOW_DEFAULTS',
       listed: true,
+      // The creator administers their own member project (CAN-3453).
       capabilities: { administer: true, use: true, manageCloud: false },
       instance: null,
     };
@@ -2007,6 +2211,10 @@ export async function handleCloudRequest(request, response, url) {
     jsonResponse(response, 200, project);
     return true;
   }
+  // CAN-3532: a member's private multi-repo project for a Personal multi-repo
+  // project the desktop converts. Every id must be a single-repository
+  // project of that organization's catalog; the same local project always
+  // gets the same definition. Counted as `orgMemberMultiRepoCreate`.
   if (method === 'POST' && pathname === '/api/v1/projects/member/multi-repo') {
     if (!hasValidAuth(request)) {
       jsonResponse(response, 401, { error: 'Invalid API key.' });
@@ -2065,6 +2273,7 @@ export async function handleCloudRequest(request, response, url) {
       memberOwned: true,
       topology: 'multi-repo',
       location: 'LOCAL',
+      // A project made from Add project starts empty (CAN-3546).
       repository: holders[0]?.repository ?? null,
       repositoryProjectIds: [...body.repositoryProjectIds],
       state: 'ACTIVE',
@@ -2081,6 +2290,9 @@ export async function handleCloudRequest(request, response, url) {
     jsonResponse(response, 200, project);
     return true;
   }
+  // CAN-3546: settings replaced the repositories of the member's own
+  // multi-repo project. The same organization-catalog rule as create; the
+  // latest list is kept on the row. Counted as `orgMemberMultiRepoUpdate`.
   const memberMultiRepoMatch = pathname.match(
     /^\/api\/v1\/projects\/member\/multi-repo\/([^/]+)$/,
   );
@@ -2167,6 +2379,8 @@ export async function handleCloudRequest(request, response, url) {
       return true;
     }
     const body = await readJsonBody(request);
+    // Totals include the organization's default Chats claim (#4159); the
+    // per-project counters let a spec count only the project it drives.
     const recordProjectActivity = (field) => {
       recordScenarioActivity(key, field);
       recordScenarioActivity(key, `${field}:${project.id}`);
@@ -2183,6 +2397,8 @@ export async function handleCloudRequest(request, response, url) {
       const delayMs = getScenario(key)?.cloud?.orgProjectClaimDelayMs;
       if (typeof delayMs === 'number' && delayMs > 0) await delay(delayMs);
       if (body?.reclaim !== undefined) {
+        // CAN-3129: replace exactly the named lapsed claim, as the server
+        // does. Anything else is the server's own 409, never a fresh claim.
         recordProjectActivity('orgProjectReclaim');
         const target = body.reclaim;
         const current = project.instance;
@@ -2233,6 +2449,12 @@ export async function handleCloudRequest(request, response, url) {
       const instance = project.instance;
       if (instanceMatch[2] === 'complete') {
         recordProjectActivity('orgProjectComplete');
+        // CAN-3129 knobs. `orgProjectClaimLapses` answers that many
+        // completions as a claim whose 15-minute lease ran out;
+        // `orgProjectSupersedeOnComplete` has another claim of this device
+        // move the fence on first. The server answers both with the same 409.
+        // Only catalog projects: the organization's default Chats claim
+        // completes through this route too and must not consume them.
         const catalogProject = Object.values(cloud?.orgProjects ?? {})
           .flat()
           .includes(project);
@@ -2277,6 +2499,11 @@ export async function handleCloudRequest(request, response, url) {
     }
     return true;
   }
+  // CAN-3561: the desktop chat-turn activity signal. Scenarios opt in with
+  // `cloud.recordProductActivity`; the label carries the declared client
+  // surface, the owner organization (or `none`), and the hashed turn key.
+  // Other keys keep the unhandled route, which the desktop drops like an older
+  // server's 404, so their recorded activity is unchanged.
   if (
     method === 'POST' &&
     pathname === '/api/v1/product-activity/turns' &&
@@ -2292,6 +2519,9 @@ export async function handleCloudRequest(request, response, url) {
     jsonResponse(response, 202, { accepted: true });
     return true;
   }
+  // CAN-3515: record where ambient telemetry is delivered, per worktree and
+  // destination, for scenarios that opt in with `cloud.recordTelemetryIngest`.
+  // Other keys keep the unhandled route, so their queues behave as before.
   if (
     method === 'POST' &&
     pathname === '/api/v1/canopy/telemetry/ingest' &&
@@ -2352,6 +2582,9 @@ export async function handleCloudRequest(request, response, url) {
     });
     return true;
   }
+  // CAN-3418: moving a converted checkout's uploaded Personal activity to the
+  // organization, and returning it on move back. Records the call and the
+  // checkout it named; the mock keeps no telemetry to move.
   const activityTransferMatch = pathname.match(
     /^\/api\/v1\/(?:canopy\/)?projects\/([^/]+)\/activity-transfer(\/reverse)?$/,
   );
@@ -2371,6 +2604,7 @@ export async function handleCloudRequest(request, response, url) {
       key,
       `${reverse ? 'orgProjectActivityReturn' : 'orgProjectActivityMove'}:${activityTransferMatch[1]}:${body?.localWorkspaceId}`,
     );
+    // CAN-3517: a repair move names the kinds the member withholds.
     if (Array.isArray(body?.withheldKinds)) {
       recordScenarioActivity(
         key,
@@ -2384,6 +2618,8 @@ export async function handleCloudRequest(request, response, url) {
     });
     return true;
   }
+  // CAN-3517: returning a Personal checkout's activity that was uploaded to
+  // an organization before CAN-3515. Records the call and the checkout.
   if (
     method === 'POST' &&
     /^\/api\/v1\/(?:canopy\/)?projects\/personal\/activity-return$/.test(
@@ -2591,6 +2827,9 @@ export async function handleCloudRequest(request, response, url) {
     return true;
   }
 
+  // Account notification preferences (CAN-2334). Unprefixed like the real
+  // v1 route; PATCH is partial and the scenario keeps what was written so a
+  // later GET can tell a persisted value from an optimistic one.
   if (
     pathname === '/api/v1/account/notification-preferences' &&
     (method === 'GET' || method === 'PATCH')
@@ -2635,6 +2874,10 @@ export async function handleCloudRequest(request, response, url) {
     return true;
   }
 
+  // "Artifacts shared with me" emails: its own resource, like the real v1
+  // route. Available and on by default; `artifactShareEmails.unavailable`
+  // answers 404 as the real route does with shared artifacts off. The
+  // scenario keeps what was written.
   if (
     pathname ===
       '/api/v1/account/notification-preferences/artifact-share-emails' &&
@@ -2698,6 +2941,9 @@ export async function handleCloudRequest(request, response, url) {
       return true;
     }
     const body = await readJsonBody(request);
+    // Anchors are optional-with-default on the wire so already-shipped desktop
+    // builds that omit them keep saving successfully; mirrors
+    // `parseDigestPreferences` in @canopy/protocol/digests.
     const weeklyAnchorDay =
       body?.weeklyAnchorDay ?? DEFAULT_DIGEST_PREFERENCES.weeklyAnchorDay;
     const monthlyAnchorDay =
@@ -2727,6 +2973,10 @@ export async function handleCloudRequest(request, response, url) {
       weeklyAnchorDay,
       monthlyAnchorDay,
     };
+    // The one place this route keeps state: a later GET must return what was
+    // just written, or a spec cannot tell a persisted anchor apart from an
+    // optimistic one that never left the renderer. Scoped to a registered
+    // scenario so the default (unregistered) scenario stays stateless.
     const scenario = getScenario(scenarioKey);
     if (scenarioKey && scenario.cloud) {
       scenario.cloud.digestPreferences = persisted;
@@ -2745,6 +2995,14 @@ export async function handleCloudRequest(request, response, url) {
   }
 
   if (method === 'POST' && pathname === '/api/v1/canopy/desktop-auth/guest') {
+    // Unauthenticated device-scoped guest-mint route (CAN-934 / CAN-936, WS3).
+    // Returns a `csk_`-prefixed guest key so the desktop saves a
+    // `credentialSource: 'guest'` credential. The guest-upgrade-nudge spec uses
+    // this to seed guest state before asserting the contextual sign-in prompt.
+    //
+    // A spec that needs its own guest scenario seeds its device id and
+    // registers `{ guestToken }` under `guest-device:<clientDeviceId>`, so it
+    // never rewrites the `csk_guest_e2e` scenario parallel specs share.
     const body = await readJsonBody(request);
     const deviceGuestToken =
       typeof body?.clientDeviceId === 'string'
@@ -2772,6 +3030,12 @@ export async function handleCloudRequest(request, response, url) {
   }
 
   if (method === 'POST' && pathname === '/api/v1/canopy/desktop-auth/token') {
+    // The desktop sign-in's code exchange (its loopback flow). A runner that
+    // answers the browser step itself, such as the release-like perf
+    // scenarios, which start as the mock's guest, signs a production bundle
+    // in here as a real account: any authorization code is accepted. The key
+    // names the same account `GET /account` reports, so a later account
+    // refresh keeps the signed-in state.
     const body = await readJsonBody(request);
     if (typeof body?.code !== 'string' || body.code.length === 0) {
       jsonResponse(response, 400, { error: 'code is required.' });
@@ -2799,15 +3063,10 @@ export async function handleCloudRequest(request, response, url) {
       jsonResponse(response, 400, { error: 'redirectPath is required.' });
       return true;
     }
-    const authLinkKey = keyFromBearer(request);
-    const { authLinkHttpStatus, authLinkDelayMs } =
-      getScenario(authLinkKey).cloud ?? {};
-    if (typeof authLinkHttpStatus === 'number') {
-      jsonResponse(response, authLinkHttpStatus, { error: 'Unavailable.' });
-      return true;
-    }
-    recordScenarioActivity(authLinkKey, `authLinkMint:${body.redirectPath}`);
-    if (typeof authLinkDelayMs === 'number') await delay(authLinkDelayMs);
+    recordScenarioActivity(
+      keyFromBearer(request),
+      `authLinkMint:${body.redirectPath}`,
+    );
     jsonResponse(response, 200, {
       url: `${url.origin}/api/v1/canopy/auth-link/consume?code=e2e-auth-link`,
     });
@@ -2822,6 +3081,7 @@ export async function handleCloudRequest(request, response, url) {
     const scenarioKey = keyFromBearer(request);
     const cloudScenario = getScenario(scenarioKey).cloud;
     recordScenarioActivity(scenarioKey, 'accountProbe');
+    // CAN-6997: revoke an already provisioned account while Electron is absent.
     if (cloudScenario?.accountHttpStatus === 401) {
       jsonResponse(response, 401, { error: 'Credential revoked.' });
       return true;
@@ -2835,7 +3095,11 @@ export async function handleCloudRequest(request, response, url) {
       '',
     );
     const accountPayload = {
+      // A scenario may name the account, such as with the UUID a Ledger
+      // spec needs for its scopes to sync.
       account: { ...CLOUD_ACCOUNT, ...(cloudScenario?.account ?? {}) },
+      // Models an account the server has not yet minted `org-projects-v1`
+      // for while the desktop flag is already on (a rollout in progress).
       ...(cloudScenario?.withholdOrgProjectsCapability === true
         ? {
             capabilities: CLOUD_CAPABILITIES.filter(
@@ -2845,9 +3109,14 @@ export async function handleCloudRequest(request, response, url) {
         : {}),
       ...(bearer === SUBSCRIPTION_PILL_TRIAL_KEY
         ? {
+            // This dedicated fixture lacks data_sync_control (entitlements
+            // below), which no longer gates Privacy, so the pill spec asserts
+            // Privacy offers no upgrade.
             capabilities: CLOUD_CAPABILITIES,
           }
         : {}),
+      // The scoped-links account shares to the organization its picker
+      // lists, so it reports that membership.
       ...(bearer === SCOPED_LINKS_CLOUD_API_KEY
         ? { organizations: [SCOPED_LINKS_ORGANIZATION], teams: [] }
         : {}),
@@ -2920,12 +3189,16 @@ export async function handleCloudRequest(request, response, url) {
                 updatedAt: NOW,
               },
             ],
+            // CAN-3457: every eligible org, plus the deprecated single id
+            // older desktops read.
             memorySearchOrganizationExternalIds: [
               MEMORY_FEEDBACK_ORGANIZATION_ID,
             ],
             memorySearchOrganizationExternalId: MEMORY_FEEDBACK_ORGANIZATION_ID,
           }
         : {}),
+      // CAN-2311: only the org-billing keys carry per-org billing state, so
+      // every other spec keeps the key-absent (older server) shape.
       ...(ORG_BILLING_STATE_FIXTURES.has(bearer)
         ? {
             organizations: ORG_LAPSED_ORGANIZATIONS,
@@ -2944,12 +3217,15 @@ export async function handleCloudRequest(request, response, url) {
             ],
           }
         : {}),
+      // The org-funded key needs a member org for the desktop to ask about
+      // spendable headroom at all; no `orgBillingStates` (nothing is lapsed).
       ...(bearer === ORG_FUNDED_CREDITS_KEY
         ? { organizations: ORG_FUNDED_ORGANIZATIONS }
         : {}),
       ...(cloudScenario?.personalModelGateway
         ? { personalModelGateway: cloudScenario.personalModelGateway }
         : {}),
+      // Every switched-on Personal gateway, the default first (CAN-10011).
       ...(Array.isArray(cloudScenario?.personalModelGateways)
         ? { personalModelGateways: cloudScenario.personalModelGateways }
         : {}),
@@ -2971,9 +3247,15 @@ export async function handleCloudRequest(request, response, url) {
       ...(Array.isArray(cloudScenario?.organizations)
         ? { organizations: cloudScenario.organizations }
         : {}),
+      // Share dialogs disable Team when the account belongs to no team, so a
+      // spec that shares to a team seeds its membership here.
       ...(Array.isArray(cloudScenario?.teams)
         ? { teams: cloudScenario.teams }
         : {}),
+      // Symmetric with `organizations` above (CAN-2551). Without this, the
+      // hardcoded `teamsEntitled: true` default is the only value a spec can
+      // ever observe, so a "billing-lapsed" spec would pass vacuously against
+      // unmodified code. Unset leaves every existing spec untouched.
       ...(Array.isArray(cloudScenario?.orgBillingStates)
         ? { orgBillingStates: cloudScenario.orgBillingStates }
         : {}),
@@ -3026,6 +3308,9 @@ export async function handleCloudRequest(request, response, url) {
     return true;
   }
 
+  // Per-org credit-pool spend gate. Only the org-funded key reports headroom;
+  // every other key (including the lapse fixtures, which must keep reporting no
+  // coverage) gets the all-false payload.
   const spendableMatch =
     method === 'GET' ? ORG_CREDITS_SPENDABLE_PATH.exec(pathname) : null;
   if (spendableMatch) {
@@ -3037,6 +3322,11 @@ export async function handleCloudRequest(request, response, url) {
       /^Bearer\s+/,
       '',
     );
+    // CAN-3463: a scenario can fund or empty each organization's pool
+    // independently, so a two-org fixture can prove only the OWNER org's pool
+    // is ever probed. `'funded'` has headroom; `'empty'` carries the pool
+    // capability with no headroom (the contact-admin state); an object is
+    // returned verbatim. Orgs absent from the map report no coverage.
     const spendableById = getScenario(bearer).cloud?.orgSpendableById;
     if (spendableById && typeof spendableById === 'object') {
       const entry = spendableById[spendableMatch[1]];
@@ -3063,6 +3353,11 @@ export async function handleCloudRequest(request, response, url) {
     return true;
   }
 
+  // Feedback report creation (CAN-2682). Returns only `reportId` — no
+  // `uploadUrl`/`filePath` — so `submitFeedback` skips the diagnostics upload
+  // and commit entirely. Specs that reach here uncheck "Include diagnostics"
+  // first, so no bundle is built either; the point is to drive the modal's
+  // success branch, not to exercise the attachment pipeline.
   if (pathname === '/api/v1/feedback/reports') {
     if (!hasValidAuth(request)) {
       jsonResponse(response, 401, { error: 'Invalid API key.' });
@@ -3073,6 +3368,9 @@ export async function handleCloudRequest(request, response, url) {
       return true;
     }
     const body = await readJsonBody(request);
+    // Mirror the real route's validation surface closely enough that a
+    // renderer regression sending a bad type or an empty description fails
+    // here rather than silently rendering success.
     if (body?.type !== 'bug' && body?.type !== 'idea') {
       jsonResponse(response, 400, { error: 'Invalid feedback report type.' });
       return true;
@@ -3111,6 +3409,8 @@ export async function handleCloudRequest(request, response, url) {
       '',
     );
     const body = await readJsonBody(request);
+    // CAN-3457: count every search, and which org it targeted, so specs can
+    // prove a chat searches only the org that owns its project.
     recordScenarioActivity(bearer, 'memorySearch');
     const searchedOrganization =
       typeof body?.organizationExternalId === 'string'
@@ -3185,12 +3485,20 @@ export async function handleCloudRequest(request, response, url) {
     if (typeof entitlementsDelayMs === 'number' && entitlementsDelayMs > 0) {
       await delay(entitlementsDelayMs);
     }
+    // Per-scenario entitlements body. Re-registering the scenario swaps it
+    // mid-session, which is how the private-by-default spec moves one signed-in
+    // account between paid and free (lapsed) without switching keys.
     const scenarioEntitlements = getScenario(scenarioKey).cloud?.entitlements;
     if (scenarioEntitlements && typeof scenarioEntitlements === 'object') {
       jsonResponse(response, 200, scenarioEntitlements);
       return true;
     }
+    // Reuse `scenarioKey` rather than re-parsing the Authorization header: it
+    // is the same value, and keeping token parsing in one place avoids the two
+    // helpers drifting.
     const bearer = scenarioKey;
+    // The Usage tile key resolves to an active paid `Pro` subscription so the
+    // tile's native plan chip renders `Pro`.
     if (bearer === USAGE_AI_CREDITS_TILE_KEY) {
       jsonResponse(response, 200, {
         plan: { key: 'pro', displayName: 'Pro' },
@@ -3202,6 +3510,9 @@ export async function handleCloudRequest(request, response, url) {
       });
       return true;
     }
+    // Only the dedicated subscription-pill key gets a billing grant. Every other
+    // key resolves like an unlinked account (404), matching the pre-existing
+    // fall-through so the data-sync privacy-gate specs keep their behavior.
     if (
       bearer !== SUBSCRIPTION_PILL_TRIAL_KEY &&
       bearer !== SUBSCRIPTION_PILL_BUSINESS_TRIAL_KEY
@@ -3209,6 +3520,15 @@ export async function handleCloudRequest(request, response, url) {
       jsonResponse(response, 404, { error: 'No linked account.' });
       return true;
     }
+    // A real active-trial entitlement: trials grant the Business catalog plan,
+    // so the footer shows `Business` while upgrade clicks must ignore the
+    // manageable org and resolve to pricing. This exercises the
+    // plan/trial/billingManageableOrg wire fields end-to-end through the real
+    // entitlements client + IPC seam.
+    //
+    // `capabilities: []` withholds `data_sync_control`, which no longer gates
+    // Settings → Privacy: the pill spec asserts Privacy shows no upgrade
+    // prompt for this free-capability trial.
     const endsAt = new Date(Date.now() + 12 * 86_400_000).toISOString();
     const scenarioPresentation =
       getScenario(scenarioKey).cloud?.billingPresentation;
@@ -3239,6 +3559,12 @@ export async function handleCloudRequest(request, response, url) {
               trialEndsAt: endsAt,
               action: 'subscribe',
             },
+      // Per-scenario override of the whole presentation (CAN-2590). The default
+      // above is USER-owned, which is the realistic shape for this key and is
+      // exactly why the Remote Control paywall must NOT name its plan beside a
+      // lapsed org's id. That default leaves the plan-named branch unreachable
+      // in automation, so a spec that needs it can register an org-owned
+      // presentation instead of the mock growing a second signed-in key.
       ...(scenarioPresentation
         ? { billingPresentation: scenarioPresentation }
         : {}),
@@ -3293,17 +3619,32 @@ export async function handleCloudRequest(request, response, url) {
       });
       return true;
     }
+    // CAN-5026: `cloud.aiCreditsBalanceWaitFor` names a barrier every balance
+    // read waits on until the test releases it (`POST /__mock/barrier`), so a
+    // spec can observe the composer while the re-read is in flight. A reset
+    // or timed-out barrier still answers, so no request is left hanging.
     const holdFor = getScenario(bearer).cloud?.aiCreditsBalanceWaitFor;
     if (typeof holdFor === 'string' && holdFor.trim()) {
       await waitForBarrier(bearer, holdFor, 60_000).catch(() => {});
     }
     jsonResponse(response, 200, {
       email: CLOUD_ACCOUNT.email,
+      // CAN-2311/CAN-2349: every org-billing fixture has NO spendable personal
+      // balance, so its org state is what decides coverage. With the default
+      // eligible balance the lapsed and contact-admin branches would both stay
+      // silent. The RESTORED fixture keeps the same empty balance on purpose:
+      // the only thing that changes between lapsed and restored is
+      // `teamsEntitled`, so the banner disappearing can only be attributed to
+      // the org coming back.
       ...(ORG_BILLING_STATE_FIXTURES.has(bearer) ||
       bearer === MODEL_RECOVERY_CONTACT_ADMIN_KEY
         ? { credits: 0, eligible: false }
         : bearer === ORG_FUNDED_CREDITS_KEY
-          ? {
+          ? // Empty personal wallet, funded by the org's shared credit pool —
+            // the state the "0 credits" banner used to misreport. The default
+            // unkeyed response is deliberately untouched so no existing spec
+            // shifts.
+            {
               credits: 0,
               eligible: false,
               orgPool: { orgId: ORG_FUNDED_ID, orgName: 'Acme E2E' },
@@ -3318,6 +3659,18 @@ export async function handleCloudRequest(request, response, url) {
     return true;
   }
 
+  // Smart sign-in UD-link CTA account-match check (drives
+  // `UnstoppableDomainsLinkPrompt`). The response is keyed off the connected
+  // API key so specs can select outcome deterministically: a key containing
+  // `linked` reports an already-linked account (client suppresses the prompt),
+  // a key containing `match` (e.g. `csk_ud_link_prompt_match_e2e`, checked
+  // after the `nomatch` literal) reports an unlinked match (client opens the
+  // modal), and any other valid `csk_` key reports NO matching UD e-commerce
+  // account. No-match must be the default: the prompt modal overlays the app
+  // shell, so an opt-out default would block sidebar/menu clicks in every
+  // signed-in spec that does not know about this surface (exactly what broke
+  // ai-credits-handoff, subscription-status-pill, and split-pr when this
+  // route first shipped with match-by-default).
   if (method === 'GET' && pathname === '/api/v1/ai-credits/account-match') {
     if (!hasValidAuth(request)) {
       jsonResponse(response, 401, { error: 'Invalid API key.' });
@@ -3335,6 +3688,8 @@ export async function handleCloudRequest(request, response, url) {
       });
       return true;
     }
+    // `nomatch` contains the substring `match`; keep this branch first so an
+    // explicit no-match key never falls through to the matched branch.
     if (bearer.includes('nomatch')) {
       jsonResponse(response, 200, {
         linked: false,
@@ -3370,6 +3725,10 @@ export async function handleCloudRequest(request, response, url) {
       jsonResponse(response, 400, { error: 'invalid_target' });
       return true;
     }
+    // Both targets mint an authenticated magic-link handoff to the signed-in
+    // `/account/ai-credits` page (CAN-935); `purchase` adds `?purchase=1` so the
+    // account page auto-opens the purchase flow. The distinct redirect params
+    // let specs assert click-time resolution went through this route.
     const redirect =
       target === 'manage'
         ? '%2Faccount%2Fai-credits'
@@ -3537,6 +3896,9 @@ export async function handleCloudRequest(request, response, url) {
     }
     if (automationPublicShareMatch) {
       if (method === 'POST') {
+        // Re-publishing re-pins the snapshot, so a link carrying the previous
+        // pin resolves as `automation_share_changed` — the case the desktop
+        // landing must surface rather than silently installing stale content.
         const republished = automationPublicShare !== null;
         automationPublicShare = {
           ...AUTOMATION_PUBLIC_SHARE,
@@ -3549,6 +3911,8 @@ export async function handleCloudRequest(request, response, url) {
           automationPublicSnapshot.capabilityPackage?.digest ===
             sharedAutomationPackage.digest
         ) {
+          // A packaged pipeline (document version 5+) publishes the package
+          // committed with the scoped share, as the real server does.
           automationPublicPackage = {
             digest: sharedAutomationPackage.digest,
             manifest: sharedAutomationPackage.manifest,
@@ -3573,6 +3937,9 @@ export async function handleCloudRequest(request, response, url) {
       !automationDetailMatch &&
       Array.isArray(automationScenario?.sharedAutomations)
     ) {
+      // A scenario can list its own shared-automation summaries, e.g. shares
+      // published by different owners for context scoping (CAN-3448), and
+      // page them with `sharedAutomationsPageSize` (the cursor is an offset).
       const all = automationScenario.sharedAutomations;
       const pageSize = Number.isInteger(
         automationScenario.sharedAutomationsPageSize,
@@ -3662,6 +4029,8 @@ export async function handleCloudRequest(request, response, url) {
         automationPublicPackage = null;
       }
       if (method === 'PUT' && body?.revokePublicShare) {
+        // Like the real server, a narrower update that names the observed
+        // public link removes it in the same write.
         automationPublicShare = null;
         automationPublicSnapshot = null;
         automationPublicPackage = null;
@@ -3701,6 +4070,9 @@ export async function handleCloudRequest(request, response, url) {
       jsonResponse(response, 404, { error: 'Public share not found.' });
       return true;
     }
+    // Mirrors the real route (CAN-3135): pinless resolution stays permanently
+    // lenient for legacy links and released clients; a supplied pin that no
+    // longer matches is a 409.
     const expectedHashes = url.searchParams.getAll(
       'expectedAutomationContentHash',
     );
@@ -3758,6 +4130,7 @@ export async function handleCloudRequest(request, response, url) {
   );
   if (method === 'GET' && automationPublicPackageBlobMatch) {
     const [, shareId, blobHash] = automationPublicPackageBlobMatch;
+    // A published share package serves the author's uploaded blobs.
     const blob = automationPublicPackage?.blobs?.get(blobHash);
     if (
       shareId !== AUTOMATION_PUBLIC_SHARE_ID ||
@@ -3794,6 +4167,8 @@ export async function handleCloudRequest(request, response, url) {
       package: {
         digest: SKILL_PACKAGE_DIGEST,
         version: 1,
+        // The summary the web builds: provider twins in one row, each file
+        // counted once.
         resources: [
           {
             id: 'release-notes-claude',
@@ -3941,6 +4316,9 @@ export async function handleCloudRequest(request, response, url) {
       jsonResponse(response, 401, { error: 'Invalid API key.' });
       return true;
     }
+    // Like the real server, revoking deletes only the public-share row: a
+    // scenario agent that was user-owned becomes private-only, and the list
+    // filter above hides it.
     const scenarioAgent = getScenario(
       keyFromBearer(request),
     ).cloud?.sharedAgents?.find(
@@ -4246,6 +4624,7 @@ export async function handleCloudRequest(request, response, url) {
       });
       return true;
     }
+    // Count openings, not main's pinned authorization re-read during install.
     if (
       requestedShareId === WORKSPACE_TEMPLATE_RETRY_SHARE_ID &&
       expectedContentHash === null
@@ -4446,6 +4825,8 @@ export async function handleCloudRequest(request, response, url) {
     return true;
   }
 
+  // A desktop adding a skill to the cloud account (CAN-6176): recorded, so a
+  // spec can tell a cancelled consent from an allowed one.
   if (method === 'POST' && pathname === '/api/v1/canopy/skills') {
     if (!hasValidAuth(request)) {
       jsonResponse(response, 401, { error: 'Invalid API key.' });
@@ -4460,6 +4841,7 @@ export async function handleCloudRequest(request, response, url) {
       id: randomUUID(),
       name,
       description: '',
+      // Bare SHA-256 hex: CatalogSkillShareLinkSchema requires /^[a-f0-9]{64}$/.
       contentHash: createHash('sha256').update(rawSkill).digest('hex'),
       shareScope: 'private',
       owner: { type: 'user', id: CLOUD_ACCOUNT.id, name: CLOUD_ACCOUNT.name },
@@ -4474,6 +4856,8 @@ export async function handleCloudRequest(request, response, url) {
       return true;
     }
     const cloud = getScenario(keyFromBearer(request)).cloud;
+    // Opt-in: filter by the `q` search the way the real server does, so a
+    // spec can hide a skill from the inventory Customize lists.
     const query = cloud?.filterSharedSkillsByQuery
       ? (url.searchParams.get('q') ?? '').trim().toLowerCase()
       : '';
@@ -4755,6 +5139,8 @@ export async function handleCloudRequest(request, response, url) {
     return true;
   }
 
+  // Share-dialog pickers list the scenario's own membership (see
+  // seeders/shareMembership.mjs). Scenarios without membership fall through.
   if (
     method === 'GET' &&
     (pathname === '/api/v1/canopy/organizations' ||
@@ -4806,6 +5192,9 @@ export async function handleCloudRequest(request, response, url) {
     return true;
   }
 
+  // The Workflows tab lists curated pipeline templates beside shared ones.
+  // The default mock has none, so it returns an empty catalog instead of
+  // letting the detail route below 404 on the `curated` id (CAN-4261).
   if (method === 'GET' && pathname === '/api/v1/canopy/pipelines/curated') {
     if (!hasValidAuth(request)) {
       jsonResponse(response, 401, { error: 'Invalid API key.' });
@@ -4845,6 +5234,11 @@ export async function handleCloudRequest(request, response, url) {
     return true;
   }
 
+  // In-place YAML update for a scenario's own shared pipelines. Mirrors the
+  // server: an update that carries no freshly committed package upload
+  // detaches the share's package (it pins the previous content hash), turning
+  // it `definition_only`. Mutates only the caller's registered scenario, so
+  // concurrent workers never observe each other's edits.
   if (method === 'PUT' && pipelineDetailMatch) {
     if (!hasValidAuth(request)) {
       jsonResponse(response, 401, { error: 'Invalid API key.' });

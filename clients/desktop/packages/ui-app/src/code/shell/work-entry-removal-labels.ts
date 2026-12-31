@@ -4,6 +4,11 @@ import {
 } from '@canopy/protocol/ui-labels';
 import type { SidebarBatchUnitLabel } from '@canopy/ui-shared/components';
 
+/**
+ * Work Entry (chat) removal copy, shared by the single-row confirm and the
+ * bulk confirm so both say the same thing about what is kept.
+ */
+
 export type WorkEntryRemovalMode = 'archive' | 'delete';
 
 const CHAT = CHAT_UNIT_LABEL.toLowerCase();
@@ -14,19 +19,27 @@ export const WORK_ENTRY_BATCH_UNIT: SidebarBatchUnitLabel = {
   plural: CHATS,
 };
 
+/** Tooltip for the Archive affordance. */
 export const ARCHIVE_TOOLTIP = 'Kept until you delete it';
 
 function dayCount(days: number): string {
   return `${days} ${days === 1 ? 'day' : 'days'}`;
 }
 
+/** Tooltip for the Delete affordance: how long the deleted chat is kept. */
 export function deleteRetentionTooltip(days: number): string {
   return `Kept for ${dayCount(days)}, then removed`;
 }
 
 export interface WorkEntryRemovalLabels {
+  /**
+   * The single-row confirmation's action, a verb and noun. Its title repeats
+   * the verb as a question naming the chat: `Archive “Release notes”?`.
+   */
   readonly dialogConfirmLabel: string;
+  /** One sentence under the title: what happens to the chat. */
   readonly dialogBody: string;
+  /** Delete ends in losing the chat for good; Archive keeps it. */
   readonly dialogDestructive: boolean;
   readonly retentionSummary: string;
   readonly retentionDetail: string;
@@ -56,6 +69,11 @@ export function getWorkEntryRemovalLabels(
   };
 }
 
+/**
+ * Batch copy over the retention windows of the projects the batch covers.
+ * One distinct window reads as the single-row copy; archive copy never
+ * varies by window.
+ */
 export function getWorkEntryBatchCopy(
   mode: WorkEntryRemovalMode,
   retentionDaysByWorkspace: readonly number[],

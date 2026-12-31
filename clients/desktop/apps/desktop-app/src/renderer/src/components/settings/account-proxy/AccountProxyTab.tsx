@@ -56,18 +56,33 @@ function ErrorText({
   return <StatusLabel data-testid={testId}>{children}</StatusLabel>;
 }
 
+/**
+ * What the server form is shown for: setting up a server, or entering the
+ * key of the saved one (missing on this device, or Change key). What was
+ * typed starts over each time the form comes back or changes purpose.
+ */
 type ConnectFormPurpose = 'setup' | 'key';
 
+/** The server form's parts: its rows, its failure line, and its actions. */
 interface ConnectForm {
+  /** Server URL and Management key, as rows for the section's box. */
   readonly fields: JSX.Element;
+  /** A failure that is not about one field, as a line under the box. */
   readonly failure: JSX.Element | null;
+  /** Cancel (when it replaces a working connection) and Connect. */
   readonly actions: JSX.Element;
   readonly connecting: boolean;
 }
 
+/**
+ * Server URL and management key, with Connect in the dialog's footer. A
+ * failed attempt keeps the previous connection and puts the error under the
+ * field it belongs to. Null while `purpose` is: the form isn't shown.
+ */
 function useConnectForm(
   purpose: ConnectFormPurpose | null,
   initialUrl: string,
+  /** Offered when the form replaces a working connection (Change key). */
   onCancel: (() => void) | undefined,
 ): ConnectForm | null {
   const urlId = useId();
@@ -78,6 +93,8 @@ function useConnectForm(
   const [keyVisible, setKeyVisible] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<AccountProxyError | null>(null);
+  // The form starts over when it is shown again or for another purpose, as
+  // a form mounted afresh would.
   if (shownFor !== purpose) {
     setShownFor(purpose);
     setUrl(initialUrl);
@@ -154,6 +171,8 @@ function useConnectForm(
           )
         }
         control={
+          // Show and Hide sit inside the field, so the key field is the URL
+          // field's width and the two line up (Daniil, 2026-11-30).
           <SettingsTextField
             id={keyId}
             width="wide"
@@ -225,6 +244,7 @@ function ConnectionSection({
   onChangeKey,
 }: {
   readonly status: AccountProxyStatus;
+  /** The key form, while the saved server's key is being entered. */
   readonly form: ConnectForm | null;
   readonly onChangeKey: () => void;
 }): JSX.Element | null {
@@ -344,6 +364,10 @@ function RoutingSection({
   const serverAffinity = status.routing?.sessionAffinity;
   const local = status.connection?.kind === 'local';
   const whose = local ? "the proxy's" : "this server's";
+  // The proxy keeps a session on one account only when its own
+  // `routing.session-affinity` is on; this switch decides whether this
+  // device sends the session ids it keys on. With affinity off there is
+  // nothing to keep, so the switch is off and explains where to change it.
   const serverKeepsSessions = serverAffinity !== false;
   const keepDescription = serverKeepsSessions
     ? 'Switches accounts only when one reaches a limit.'
@@ -414,6 +438,10 @@ function RoutingSection({
 const SWITCH_FAILED = "Couldn't change the account proxy setting. Try again.";
 const DISCONNECT_FAILED = "Couldn't disconnect the account proxy. Try again.";
 
+/**
+ * The provider-terms warning. While the proxy is off it heads the dialog,
+ * so Settings search for the proxy lands on it.
+ */
 function TermsNotice({
   searchTarget = false,
 }: {
@@ -423,6 +451,8 @@ function TermsNotice({
     <SettingsSection
       dataTestId={searchTarget ? 'settings-account-proxy-section' : undefined}
     >
+      {/* Quiet lines, not boxed notices (Daniil, 2026-11-30): the terms
+          caution in the warning ink, the connectors note under it. */}
       <p className="text-caption text-pretty fg-warning">
         Using a subscription outside its provider's apps can break their terms
         and get it suspended.
@@ -435,6 +465,13 @@ function TermsNotice({
   );
 }
 
+/**
+ * Turns the proxy off without removing its connection, and back on. Shown
+ * while a connection is saved; with none there is nothing to turn off. Off,
+ * new turns don't route through the proxy and it is not read, so Disconnect
+ * is offered here too. A turn already running on a server connection keeps
+ * its route until it ends; the proxy on this device stops at once.
+ */
 function TurnedOnSection({
   status,
 }: {
@@ -444,6 +481,8 @@ function TurnedOnSection({
   const [saving, setSaving] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [failure, setFailure] = useState<InlineFailure | null>(null);
+  // One at a time: turning the proxy on while Disconnect is still revoking
+  // its key would make the connection being removed usable again.
   const busy = saving || disconnecting;
   const connection = status.connection;
   if (!connection) return null;
@@ -456,6 +495,8 @@ function TurnedOnSection({
       {accountProxyHost(connection.url)}
     </span>
   );
+  // Turning off stops the proxy on this device at once, ending its turns in
+  // progress; a turn already running on a server keeps its route until done.
   const description = on ? (
     local ? (
       <>Turn off to stop {where} and end turns using it. Keeps its setup.</>
@@ -555,6 +596,12 @@ function TurnedOnSection({
   );
 }
 
+/**
+ * Turns the proxy on when the computer reports it off with no connection:
+ * the user turned it off and then disconnected, or an older desktop paired
+ * over Remote Control still stores the retired Labs opt-in as off. Setup is
+ * refused until it is turned on.
+ */
 function TurnOnSection(): JSX.Element {
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<InlineFailure | null>(null);
@@ -609,10 +656,18 @@ function TurnOnSection(): JSX.Element {
   );
 }
 
+/**
+ * Settings, Providers: the account proxy (CAN-4019), in the dialog its
+ * Providers row opens while its flag is on. It is on unless the user turned
+ * it off: its connection, the accounts it shares and how it routes, or the
+ * switch that turns it back on. The server form's Connect is the dialog's
+ * footer action.
+ */
 export function AccountProxyProviderDialog({
   dataTestId,
   onClose,
 }: {
+  /** The opening row's test id; the dialog's is `<dataTestId>-dialog`. */
   readonly dataTestId: string;
   readonly onClose: () => void;
 }): JSX.Element {
@@ -624,6 +679,8 @@ export function AccountProxyProviderDialog({
     status?.available === true &&
     (local || status.state === 'connected' || status.state === 'error');
   useAccountProxyLiveRefresh(connected);
+  // Change key belongs to a saved server's connection: it ends with it, as
+  // it did when it lived in that section.
   const serverConnection =
     status?.available === true &&
     status.state !== 'not-configured' &&
@@ -664,6 +721,8 @@ export function AccountProxyProviderDialog({
       footer={form?.actions}
       busy={form?.connecting ?? false}
     >
+      {/* The flag served off hides the sections at once, before main has
+          reconciled the proxy's status. */}
       {shown ? (
         <AccountProxySections
           status={status}

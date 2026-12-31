@@ -30,7 +30,9 @@ type ResolveState =
 export interface ReviewSharedPipelineChangeModalProps {
   activity: ScheduledActivity;
   onClose: () => void;
+  /** Document hosting the overlay (panel pull-out windows pass their own). */
   ownerDocument?: Document;
+  /** Called after a successful approval, before the modal closes. */
   onApproved?: (activity: ScheduledActivity | undefined) => void;
 }
 
@@ -56,6 +58,12 @@ function pipelineDisplayName(activity: ScheduledActivity): string {
   );
 }
 
+/**
+ * Recipient review for a shared pipeline whose publisher saved a new version
+ * (CAN-3354). Shows the full current version and only re-pins on an explicit
+ * click, sending the exact install pin that was previewed so a second edit
+ * in the meantime fails closed in main.
+ */
 export function ReviewSharedPipelineChangeModal({
   activity,
   onClose,
@@ -116,6 +124,7 @@ export function ReviewSharedPipelineChangeModal({
     setSubmitting(null);
     if (!result.ok) {
       setError(result.error);
+      // The pipeline may have changed again; reload what the user reviews.
       setReloadToken((token) => token + 1);
       return;
     }

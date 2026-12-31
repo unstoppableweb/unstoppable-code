@@ -9,7 +9,7 @@ import {
   CanopyOperationError,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
-import { hashCanonicalSecureStorageDir } from '@canopy/core-runtime/node/user-environment/store';
+import { hashCanonicalSecureStorageDir } from '@canopy/core-runtime/node/user-environment';
 import { getEnvironmentConfigFilePath } from '@canopy/execution-engine/canopy-paths';
 import {
   CONFIG_GRANTS,
@@ -35,12 +35,26 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
 import { getDaemonOwnerSession } from './electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/*
+ * Environment configuration persistence on core-daemon (CAN-9905):
+ * Electron main prepares the version-2 `environments.json` payload (keeping
+ * `safeStorage` encryption keys strictly in Electron main) and sends it on
+ * main's proven peer `electron-main:config-updates` session via the shared
+ * single-writer route runner (`createElectronDaemonRouteSessions`). That gives
+ * bounded acquisition, shared owner handover + single reprobe when attaching
+ * to a surviving daemon, bounded RPC deadlines without tearing down the shared
+ * lease, and fail-closed typed errors. Electron main retains no local writer
+ * of `<secure>/environments.json`.
+ */
+
 const OPERATION = 'core.config.environment.save';
 
+/** All hosts; Windows main is its daemon's proven peer (CAN-5771 D19). */
 export const DAEMON_ENVIRONMENT_CONFIG_SAVE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
+/** Default bounded call timeout so a stalled daemon cannot wedge the save queue. */
 export const DAEMON_ENVIRONMENT_CONFIG_SAVE_TIMEOUT_MS = 15_000;
 
 export type DaemonEnvironmentConfigSaveClient = Pick<
@@ -54,6 +68,7 @@ export type DaemonEnvironmentConfigSaveSender = (
 ) => Promise<unknown>;
 
 export interface DaemonEnvironmentConfigSaveRouteOptions {
+  /** Test seam; production reads the host. */
   readonly platform?: PlatformOperatingSystem | null;
   readonly reachable?: () => boolean;
   readonly send: DaemonEnvironmentConfigSaveSender;
@@ -192,6 +207,17 @@ function isUnknownEffectsError(error: CanopyOperationError): boolean {
   );
 }
 
+/**
+ * Sends `core.config.environment.save` on main's shared-lane route session:
+ * - Reuses `electron-main:config-updates` (`core.config.read` + `core.config.write`).
+ * - When a reopened desktop attaches to a surviving daemon before owner handover
+ *   and the session does not offer the operation, performs one shared bounded
+ *   owner handover and reprobe, waiting for a busy shared socket to go idle
+ *   before dispatching so the write is sent at most once.
+ * - Bounds each RPC with `metadata.deadlineAt` and a per-call `AbortSignal`
+ *   without aborting the shared lease, and reports post-dispatch timeouts or
+ *   transport drops as `effects: 'unknown'`.
+ */
 export function environmentConfigSaveSender<
   C extends DaemonEnvironmentConfigSaveClient = ElectronDaemonClient,
 >(
@@ -276,7 +302,12 @@ export function environmentConfigSaveSender<
                   throw error;
                 }
                 if (isPostDispatchLeaseFencedReply(error)) {
+                  // A lease-expired or lease-moved reply can arrive from
+                  // control-plane after atomic replacement completed: surface
+                  // `effects: 'unknown'` so main reconciles disk without replay.
                   if (error.payload.kind === 'not_found') {
+                    // Let `sessions.run` mark lease recovery before outer catch
+                    // wraps the post-dispatch error as `outcomeUnknown`.
                     throw error;
                   }
                   throw outcomeUnknown(error);
@@ -315,6 +346,8 @@ export function environmentConfigSaveSender<
         if (!callerSignal) {
           return await runPromise;
         }
+        // Let caller cancellation break out promptly even if session setup is
+        // still pending, without closing the shared lease.
         void runPromise.catch(() => undefined);
         let onAbort: (() => void) | undefined;
         try {
@@ -374,6 +407,8 @@ export function environmentConfigSaveSender<
         if (callerSignal?.aborted) {
           throw cancelledBeforeSend(callerSignal.reason);
         }
+        // Only a pre-dispatch busy refusal waits for the shared socket to go
+        // idle; `idle()` answers false for any other cause or past deadline.
         const busy =
           error instanceof CanopyOperationError ? error.runtimeCause : null;
         if (
@@ -389,6 +424,7 @@ export function environmentConfigSaveSender<
   };
 }
 
+/** Constructing the route makes no daemon contact. */
 export function createDaemonEnvironmentConfigSaveRoute(
   options: DaemonEnvironmentConfigSaveRouteOptions,
 ): DaemonEnvironmentConfigSave {
@@ -430,8 +466,10 @@ export function createDaemonEnvironmentConfigSaveRoute(
 
 let route: DaemonEnvironmentConfigSave | undefined;
 
+/** The production route; loaded lazily by the environment config store. */
 export async function saveEnvironmentConfigInDaemon(
   params: ConfigEnvironmentSaveParams,
+  signal?: AbortSignal,
 ): Promise<ConfigEnvironmentSaveResult> {
   route ??= createDaemonEnvironmentConfigSaveRoute({
     reachable: () => !getElectronDaemonHealth().isLatched(),
@@ -452,6 +490,9 @@ export async function saveEnvironmentConfigInDaemon(
       isAnotherBuild: isAdmittedAnotherBuildDaemon,
     }),
   });
+  if (signal?.aborted) {
+    return route(params, signal);
+  }
   const os = hostPlatform();
   const expectedSecureRootHash =
     params.expectedSecureRootHash ??
@@ -459,5 +500,5 @@ export async function saveEnvironmentConfigInDaemon(
       dirname(getEnvironmentConfigFilePath()),
       os ? { os } : undefined,
     ));
-  return route({ ...params, expectedSecureRootHash });
+  return route({ ...params, expectedSecureRootHash }, signal);
 }

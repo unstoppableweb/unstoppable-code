@@ -1,22 +1,22 @@
-import { reuseEqualValue, sameJsonValue } from '@canopy/app-state';
+// Canonical committed-delta application (frontend plan, Phase 3).
+//
+// Applies materialized `ChatStateChange` values from a committed
+// `ChatStateChangedEvent` to the renderer's per-scope projection. The
+// changes carry canonical persisted shapes (tabs, messages, questions,
+// runtime, archive summaries); the renderer converts them for display with
+// the same converters hydration uses and derives only transient display data
+// (todo lists, file-tab labels). No provider-event reduction, no synthetic
+// lifecycle inference, and no persistence side effects happen here.
+
 import type {
   ArchivedChatSummary,
   ChatRuntimeState,
   ChatStateChange,
   ChatTabMetadataPatch,
   PersistedChatMessage,
-  PersistedChatTab,
   PersistedPendingQuestion,
 } from '@canopy/desktop-shared/types';
-import {
-  CORE_CHAT_EVENT_TAB_IDENTITY_FIELDS,
-  CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY,
-} from '@canopy/protocol/canopy-core';
-import {
-  isChatThinkingLevel,
-  isModelHarness,
-  resolveProviderModelConfig,
-} from '@canopy/desktop-shared/types';
+import { resolveProviderModelConfig } from '@canopy/desktop-shared/types';
 import {
   overlayStreamBackedDelegationCard,
   type DelegatedAgentCallBlock,
@@ -41,9 +41,7 @@ import {
   recordTranscriptPerformanceCounter,
 } from '@/lib/transcript-performance';
 import {
-  isSameChat,
   preservePendingUserMessages,
-  retirePendingSubmission,
   reconcilePendingTurn,
   reconcileQueueDispatch,
   presentDequeuedMessage,
@@ -60,11 +58,13 @@ import {
   rebaseTranscriptWindow,
 } from './transcript-reset';
 import { fromPersistedTab, relabelFileTabs } from './persisted-tabs';
-import { markFilePickUnread, resolveTabProviderType } from './tab-utils';
+import { resolveTabProviderType } from './tab-utils';
 import { followEditedRow } from './queue-mirror';
 import {
   preserveProvisionalFirstSendTitle,
   reconcileProvisionalTerminalFirstSend,
+  cancelProvisionalFirstSendQueue,
+  withdrawProvisionalFirstSendFromTab,
 } from './provisional-first-send';
 import {
   SENDING_LEASE_MS,
@@ -76,11 +76,13 @@ import {
   type WorktreeChatState,
 } from './types';
 
+/** The per-scope projection pieces committed deltas may modify. */
 export interface CanonicalScopeProjection {
   delegationStreamHints?: DelegationStreamScopeHints;
   chatState: WorktreeChatState;
   archives: ArchivedChatSummary[];
   runtimeByChatId: Record<string, ChatRuntimeState>;
+  /** Global pending-question record (keyed by requestId). */
   pendingQuestions: Record<string, PendingQuestion>;
 }
 
@@ -89,6 +91,11 @@ export interface CanonicalChangeContext {
   worktreeId: string;
 }
 
+/**
+ * Map canonical runtime state onto the renderer tab status. A
+ * completed/interrupted/cancelled/failed-terminal turn can never present a
+ * stale Stop button; a live turn keeps streaming controls.
+ */
 export function chatRuntimeStatusToTabStatus(
   runtime: ChatRuntimeState,
 ): ChatTab['status'] {
@@ -109,6 +116,25 @@ export function chatRuntimeStatusToTabStatus(
   }
 }
 
+/**
+ * Main owns the empty-completion verdict end to end: it is set when a provider
+ * reports success with no visible turn output, and cleared when late output
+ * reconciles the same turn or a new turn starts. The renderer mirrors it and
+ * never invents or expires it locally (CAN-2307).
+ *
+ * Shared by BOTH runtime→tab projections — the incremental `runtime.patched`
+ * change and the snapshot install's `applyRuntimeStatusesToTabs`. They must agree:
+ * a hydrate that skipped this would drop a live recovery notice on restart, and
+ * a refresh that skipped it would keep a stale one after main reconciled the
+ * turn, because `preserveRendererOnlyTabFields` carries the old value forward.
+ *
+ * Read only while the runtime is still `failed`, exactly as `error` is. Several
+ * of main's reducer branches — the Codex non-terminal ones in particular —
+ * return `{ ...base, status: 'streaming' }` and carry the settled turn's
+ * `error`/`emptyCompletionRecovery` forward with it. That was always invisible
+ * for `error`; without the same gate here the notice would offer Resume and Try
+ * again on top of a chat that is visibly streaming.
+ */
 export function emptyCompletionRecoveryForRuntime(
   runtime: ChatRuntimeState,
 ): ChatTab['emptyCompletionRecovery'] {
@@ -118,6 +144,10 @@ export function emptyCompletionRecoveryForRuntime(
     : undefined;
 }
 
+/**
+ * A lease for a send, resume or hook start the renderer shows as starting
+ * before canonical runtime reports it. It writes no tab status.
+ */
 export function createSendingLease(
   userMessageId: string,
   kind: SendingLease['kind'],
@@ -140,6 +170,13 @@ export function hasPendingSendingLease(
   return lease?.state === 'pending' && now < lease.deadline;
 }
 
+/**
+ * Whether canonical runtime ends a lease: it shows the leased turn running
+ * (acknowledged), or the chat failed or was cancelled after the lease was
+ * issued. A settled status from before the send (the stopped turn a new
+ * message follows) does not end it. A hook has no correlated user message, so
+ * any running turn counts.
+ */
 function runtimeEndsSendingLease(
   lease: SendingLease,
   runtime: ChatRuntimeState,
@@ -160,6 +197,7 @@ function runtimeEndsSendingLease(
   );
 }
 
+/** Drop the tab's lease when canonical runtime acknowledges or ends it. */
 export function settleSendingLease(
   tab: ChatTab,
   runtime: ChatRuntimeState | undefined,
@@ -176,6 +214,7 @@ export function settleSendingLease(
   return next;
 }
 
+/** Drop one lease, if it is still the tab's lease. */
 export function withoutSendingLease(
   tab: ChatTab,
   userMessageId: string,
@@ -186,6 +225,12 @@ export function withoutSendingLease(
   return next;
 }
 
+/**
+ * Mark a lease that reached its deadline without an acknowledgement expired.
+ * It stays on the tab as evidence of uncertain delivery until canonical
+ * runtime or the command reply settles it, or a newer send replaces it.
+ * Returns the same `worktreeChats` object when nothing changed.
+ */
 export function expireSendingLease(
   worktreeChats: Record<string, WorktreeChatState>,
   key: string,
@@ -219,6 +264,21 @@ export function expireSendingLease(
   };
 }
 
+/**
+ * Project canonical runtime state onto a batch of tabs, for the snapshot
+ * install path (hydrate and refresh). The incremental `runtime.patched` change
+ * below does the same thing one tab at a time; both live here so the two
+ * cannot drift — a field mirrored in only one of them either never reaches a
+ * freshly hydrated scope or never leaves a refreshed one.
+ */
+/**
+ * Whether a runtime status ends a tab's pending turn. A turn that ended with
+ * its prompt committed needs no provisional timer, even when no committed
+ * timer row follows (cloud chats). The optimistic prompt sits in `messages`
+ * from the send, so only its canonical echo (which leaves
+ * `pendingUserMessages`) commits it; a stale idle before that keeps the
+ * pending turn. A snapshot and a runtime patch apply the same rule.
+ */
 function pendingTurnStopped(
   tab: ChatTab,
   status: ReturnType<typeof chatRuntimeStatusToTabStatus>,
@@ -235,6 +295,7 @@ function pendingTurnStopped(
   );
 }
 
+/** The tab without its pending turn and that turn's provisional timer. */
 function withoutPendingTurn(tab: ChatTab): ChatTab {
   const timerId = tab.pendingTurn?.timerMessage.id;
   return {
@@ -244,6 +305,11 @@ function withoutPendingTurn(tab: ChatTab): ChatTab {
   };
 }
 
+/**
+ * The tab with its pending turn retired when its committed runtime has
+ * ended it. Every path that can commit the prompt applies it: a runtime
+ * patch, a snapshot, and a transcript page that carries the prompt's echo.
+ */
 export function retireFinishedPendingTurn(
   tab: ChatTab,
   runtime: ChatRuntimeState | undefined,
@@ -271,6 +337,10 @@ export function applyRuntimeStatusesToTabs(
       tab.lastEventAt,
       runtime.lastActivityAt,
     );
+    // A snapshot is the only way a scope learns about an empty-completion
+    // verdict raised while it was unhydrated, and — because
+    // `preserveRendererOnlyTabFields` carries the previous value forward on a
+    // refresh — the only way a reconciled one gets retired (CAN-2307).
     const emptyCompletionRecovery = emptyCompletionRecoveryForRuntime(runtime);
     if (
       tab.status === status &&
@@ -293,6 +363,12 @@ export function applyRuntimeStatusesToTabs(
   });
 }
 
+/**
+ * Activity timestamps are monotonic within a chat. A delayed canonical patch
+ * or refresh may describe an earlier point in the same live turn than the
+ * renderer has already observed; applying it verbatim can briefly resurrect
+ * stale elapsed-time UI such as the stuck-agent warning.
+ */
 export function latestChatActivityAt(
   current: number | undefined,
   incoming: number | undefined,
@@ -302,235 +378,28 @@ export function latestChatActivityAt(
   return Math.max(current, incoming);
 }
 
-function keepUnreadFile(previous: ChatTab, next: ChatTab): ChatTab {
-  if (next.kind !== 'file' || next.filePath || !previous.filePath) return next;
-  return {
-    ...next,
-    filePath: previous.filePath,
-    ...(previous.pendingFilePick !== undefined
-      ? { pendingFilePick: previous.pendingFilePick }
-      : {}),
-    description: previous.filePath,
-    fileViewMode: next.fileViewMode ?? previous.fileViewMode,
-    fileDiffContext: next.fileDiffContext ?? previous.fileDiffContext,
-  };
-}
-
-function keepManualUnreadMark(next: ChatTab): void {
-  if (next.unread !== true) delete next.unreadMarkedManually;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function unreadTabFieldsOf(marker: unknown): readonly string[] | undefined {
-  if (!Array.isArray(marker)) return undefined;
-  return marker.filter((key): key is string => typeof key === 'string');
-}
-
-const SWITCHED_PROVIDER_FIELDS: readonly string[] = [
-  'executionHarness',
-  'executionHarnessExplicitlyChosen',
-  'capturedHarness',
-  'sdkSessionId',
-  'globalInstructionsSnapshot',
-  'codexReconstructionSeedId',
-  'claudeForkSessionOnNextSend',
-  'forkedFrom',
-];
-
-function mergeCarriedModelConfig(
-  windowConfig: ChatTab['modelConfig'],
-  convertedConfig: ChatTab['modelConfig'],
-  carried: object,
-  namesThinkingLevel: boolean,
-): { config: ChatTab['modelConfig']; sentSpeed: boolean; answered: boolean } {
-  if (!namesThinkingLevel) {
-    const answeredConfig: ChatTab['modelConfig'] = { ...convertedConfig };
-    if (windowConfig?.contextWindow !== undefined)
-      answeredConfig.contextWindow = windowConfig.contextWindow;
-    return { config: answeredConfig, sentSpeed: false, answered: true };
-  }
-  const base: ChatTab['modelConfig'] = { ...windowConfig };
-  const sentConfig: unknown = Reflect.get(carried, 'modelConfig');
-  const sentSpeed = readCodexSpeedRecord(sentConfig);
-  if (sentSpeed !== undefined) Object.assign(base, codexSpeedFields(sentSpeed));
-  const sentThinking: unknown = Reflect.get(carried, 'thinkingLevel');
-  if (isChatThinkingLevel(sentThinking)) base.thinkingLevel = sentThinking;
-  return { config: base, sentSpeed: sentSpeed !== undefined, answered: false };
-}
-
-export function preserveUnreadSnapshotTabFields(
-  previous: ChatTab | undefined,
-  next: ChatTab,
-  unreadMarker: unknown = Reflect.get(
-    Object(next),
-    CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY,
-  ),
-  rawTab: unknown = undefined,
-): ChatTab {
-  if (!previous) return next;
-  const unread = unreadTabFieldsOf(unreadMarker);
-  if (unread === undefined) return next;
-  const carried: object = isRecord(rawTab) ? rawTab : next;
-  const switchedProvider =
-    next.providerType !== undefined &&
-    previous.providerType !== undefined &&
-    next.providerType !== previous.providerType;
-  const merged: ChatTab = { ...next };
-  for (const key of unread) {
-    if (
-      CORE_CHAT_EVENT_TAB_IDENTITY_FIELDS.includes(
-        key as (typeof CORE_CHAT_EVENT_TAB_IDENTITY_FIELDS)[number],
-      )
-    )
-      continue;
-    if (switchedProvider && SWITCHED_PROVIDER_FIELDS.includes(key)) continue;
-    if (
-      switchedProvider &&
-      key === 'codexFastModeEnabled' &&
-      next.providerType !== 'codex'
-    )
-      continue;
-    if (!isSafeChatTabMetadataKey(key)) continue;
-    if (!Object.prototype.hasOwnProperty.call(previous, key)) continue;
-    const value: unknown = Reflect.get(previous, key);
-    if (value === undefined) continue;
-    if (key === 'modelConfig') {
-      if (switchedProvider) continue;
-      const { config, sentSpeed, answered } = mergeCarriedModelConfig(
-        previous.modelConfig,
-        next.modelConfig,
-        carried,
-        unread.includes('thinkingLevel'),
-      );
-      merged.modelConfig = config;
-      if (answered) {
-        merged.thinkingLevel = next.thinkingLevel;
-        merged.fastModeExplicit = next.fastModeExplicit;
-        merged.codexFastModeEnabled = next.codexFastModeEnabled;
-        continue;
-      }
-      if (typeof config?.thinkingLevel === 'string')
-        merged.thinkingLevel = config.thinkingLevel;
-      const isCodex = merged.providerType === 'codex';
-      if (sentSpeed) {
-        merged.fastModeExplicit = true;
-        if (isCodex && typeof config?.fastMode === 'boolean')
-          merged.codexFastModeEnabled = config.fastMode;
-      } else {
-        merged.fastModeExplicit = previous.fastModeExplicit;
-        if (isCodex)
-          merged.codexFastModeEnabled = previous.codexFastModeEnabled;
-      }
-      continue;
-    }
-    if (Reflect.get(carried, key) !== undefined) continue;
-    if (key === 'filePath' && value === '') continue;
-    defineChatTabMetadataProperty(merged, key, value);
-    if (key === 'filePath' && previous.pendingFilePick !== undefined) {
-      merged.pendingFilePick = previous.pendingFilePick;
-      markFilePickUnread(previous.pendingFilePick);
-    }
-  }
-  if (!switchedProvider && merged.executionHarness === undefined) {
-    const sent: unknown = Reflect.get(carried, 'executionHarness');
-    if (isModelHarness(sent)) {
-      merged.executionHarness = sent;
-    } else if (unread.includes('executionHarness')) {
-      merged.executionHarness = previous.executionHarness;
-    }
-  }
-  if (
-    !switchedProvider &&
-    Reflect.get(carried, 'executionHarnessExplicitlyChosen') === undefined
-  ) {
-    const sameHarness =
-      merged.executionHarness !== undefined &&
-      merged.executionHarness === previous.executionHarness;
-    if (sameHarness) {
-      merged.executionHarnessExplicitlyChosen =
-        previous.executionHarnessExplicitlyChosen;
-    } else {
-      delete merged.executionHarnessExplicitlyChosen;
-    }
-  }
-  keepManualUnreadMark(merged);
-  return merged;
-}
-
-function preserveUnpushedTabFields(
-  previous: ChatTab | undefined,
-  next: ChatTab,
-  pushed: PersistedChatTab,
-  unreadMarker: unknown,
-): ChatTab {
-  if (!previous) return next;
-  const unread = unreadTabFieldsOf(unreadMarker);
-  if (unread === undefined) return next;
-  const switchedProvider =
-    pushed.providerType !== undefined &&
-    previous.providerType !== undefined &&
-    pushed.providerType !== previous.providerType;
-  const merged: ChatTab = { ...next };
-  let restored = 0;
-  let routingRestored = false;
-  for (const key of unread) {
-    if (switchedProvider && SWITCHED_PROVIDER_FIELDS.includes(key)) continue;
-    if (Object.prototype.hasOwnProperty.call(pushed, key)) continue;
-    if (!isSafeChatTabMetadataKey(key)) continue;
-    if (!Object.prototype.hasOwnProperty.call(previous, key)) continue;
-    const value: unknown = Reflect.get(previous, key);
-    if (value === undefined) continue;
-    defineChatTabMetadataProperty(merged, key, value);
-    restored += 1;
-    if (key === 'aiCreditsRouting') routingRestored = true;
-  }
-  if (pushed.filePath === '' && previous.filePath)
-    merged.filePath = previous.filePath;
-  if (
-    !pushed.filePath &&
-    merged.filePath &&
-    previous.pendingFilePick !== undefined
-  )
-    merged.pendingFilePick = previous.pendingFilePick;
-  if (
-    routingRestored &&
-    merged.aiCreditsRouting?.active === true &&
-    !Object.prototype.hasOwnProperty.call(pushed, 'aiCreditsRouted') &&
-    merged.aiCreditsRouted === undefined &&
-    previous.aiCreditsRouted !== undefined
-  ) {
-    merged.aiCreditsRouted = previous.aiCreditsRouted;
-    restored += 1;
-  }
-  if (Object.prototype.hasOwnProperty.call(pushed, 'unread'))
-    keepManualUnreadMark(merged);
-  if (restored > 0)
-    recordTranscriptPerformanceCounter(
-      'canonical_tab_fields_restored',
-      restored,
-    );
-  return merged;
-}
-
+/**
+ * Renderer-only presentation fields carried over when a canonical tab payload
+ * replaces an existing runtime tab. Canonical values always win for durable
+ * fields; these are the transient fields the renderer legitimately owns
+ * (composer attachments, local queue rows, live editing state).
+ */
 export function preserveRendererOnlyTabFields(
   previous: ChatTab | undefined,
   next: ChatTab,
 ): ChatTab {
   if (!previous) return next;
-  if (
-    !isSameChat(previous, next) &&
-    (previous.pendingUserMessages?.some((row) => row.localSend?.timerId) ||
-      previous.pendingQueueMessages?.length)
-  )
-    return next;
-  next = keepUnreadFile(previous, next);
   const incomingBodyless = next.transcriptLoaded === false;
   const authoritativeMessages = incomingBodyless ? [] : next.messages;
 
   if (incomingBodyless) {
+    // A body-less canonical tab (`messages: []`, not loaded) is metadata
+    // only. The rows and the window stay authoritative in the renderer:
+    // `message.upserted` keeps them current and `transcript.updated` moves
+    // the revision. Dropping the window here would strip the turn frames from
+    // rows that keep rendering, then discard every older page once the
+    // reload replaced them. Carry the descriptor's revision onto the window
+    // so an earlier-page request keeps matching main's expected revision.
     const nextRevision = next.transcript?.transcriptRevision;
     const window = previous.transcriptWindow;
     next = {
@@ -567,11 +436,6 @@ export function preserveRendererOnlyTabFields(
 
   const preserved: ChatTab = {
     ...next,
-    ...(next.turnDiffs === undefined &&
-    previous.turnDiffs !== undefined &&
-    previous.createdAt === next.createdAt
-      ? { turnDiffs: previous.turnDiffs }
-      : {}),
     ...(previous.thinkingLevelExplicit && previous.model === next.model
       ? { thinkingLevelExplicit: true }
       : {}),
@@ -584,14 +448,13 @@ export function preserveRendererOnlyTabFields(
       : { pairedReadAcknowledged: previous.pairedReadAcknowledged }),
     pendingUserMessages: previous.pendingUserMessages,
     pendingTurn: previous.pendingTurn,
-    turnSubmissions: previous.turnSubmissions,
     pendingQueueDispatch: previous.pendingQueueDispatch,
     pendingQueueMessages: previous.pendingQueueMessages,
     status: previous.status,
     error: previous.error,
     queuedMessages: previous.queuedMessages,
     ...(previous.queuedHookPlaceholder === true
-      ? { queuedHookPlaceholder: true, queuedHookChatCreated: true }
+      ? { queuedHookPlaceholder: true }
       : {}),
     ...(previous.queuedHookPlaceholder === true && previous.queuedHookInfo
       ? { queuedHookInfo: previous.queuedHookInfo }
@@ -627,6 +490,10 @@ export function preserveRendererOnlyTabFields(
     ...(previous.staleSessionResumeId !== undefined
       ? { staleSessionResumeId: previous.staleSessionResumeId }
       : {}),
+    // Projected from canonical RUNTIME state, which a tab payload does not
+    // carry. Dropping it here would silently retire the empty-completion
+    // recovery notice on the next unrelated tab upsert (CAN-2307), leaving the
+    // user back at a completed turn with nothing in it.
     ...(previous.emptyCompletionRecovery !== undefined
       ? { emptyCompletionRecovery: previous.emptyCompletionRecovery }
       : {}),
@@ -636,18 +503,25 @@ export function preserveRendererOnlyTabFields(
     ...(previous.stoppedTurnResume !== undefined
       ? { stoppedTurnResume: previous.stoppedTurnResume }
       : {}),
+    // Renderer-only: a refused cloud send never reaches canonical state.
     ...(previous.sendRefusal !== undefined
       ? { sendRefusal: previous.sendRefusal }
       : {}),
+    // Renderer-only: a cloud chat's Stop, for the turn it names (CAN-6592).
     ...(previous.cloudStop !== undefined
       ? { cloudStop: previous.cloudStop }
       : {}),
+    // Renderer-only optimistic send state; canonical runtime settles it.
     ...(previous.sendingLease !== undefined
       ? { sendingLease: previous.sendingLease }
       : {}),
+    // The route main reported for the live session. Main never commits it,
+    // so a canonical tab cannot carry it and must not drop it.
     ...(previous.accountProxyRouted !== undefined
       ? { accountProxyRouted: previous.accountProxyRouted }
       : {}),
+    // The Subagents picker's summary of an evicted transcript, kept until
+    // the transcript loads again.
     ...(previous.evictedSubagentRoot !== undefined &&
     next.transcriptLoaded === false
       ? { evictedSubagentRoot: previous.evictedSubagentRoot }
@@ -655,9 +529,7 @@ export function preserveRendererOnlyTabFields(
   };
   return reconcileProvisionalTerminalFirstSend(
     preservePendingUserMessages(
-      withoutDeliveredQueueRows(
-        preserveProvisionalFirstSendTitle(previous, preserved),
-      ),
+      preserveProvisionalFirstSendTitle(previous, preserved),
       preserved.messages,
       authoritativeMessages,
     ),
@@ -693,6 +565,14 @@ function withDerivedTodos(tab: ChatTab): ChatTab {
   return next;
 }
 
+/**
+ * How a message change projects the chat's TODO lists. `transcript` means a
+ * later `transcript.updated` change for the same chat in the same committed
+ * change list carries main's TODOs (`TranscriptDescriptor.todos`/`taskTodos`,
+ * folded over the whole transcript) and overwrites both fields, so deriving
+ * them here would be discarded work. `derive` keeps the renderer derivation
+ * for change lists main sent without a descriptor update.
+ */
 type TodoProjection = 'derive' | 'transcript';
 
 function updateTabMessages(
@@ -713,24 +593,12 @@ function updateTabMessages(
   return { ...chatState, tabs };
 }
 
-function withoutDeliveredQueueRows(tab: ChatTab): ChatTab {
-  const delivery = tab.inputDelivery;
-  if (!tab.pendingQueueMessages?.length || !delivery?.rows.length) return tab;
-  for (const entry of tab.pendingQueueMessages) {
-    if (delivery.rows.some((row) => row.id === entry.userMessageId))
-      tab = retirePendingSubmission(tab, entry.userMessageId);
-  }
-  return tab;
-}
-
 function applySettingsPatchToTab(
   tab: ChatTab,
   patch: ChatTabMetadataPatch,
   ctx: CanonicalChangeContext,
 ): ChatTab {
   const next: ChatTab = { ...tab };
-  if (tab.queuedHookPlaceholder && patch.approvalMode !== undefined)
-    next.queuedHookChatCreated = true;
   const {
     modelConfig,
     planMode,
@@ -749,7 +617,9 @@ function applySettingsPatchToTab(
     if (value === null) Reflect.deleteProperty(next, key);
     else defineChatTabMetadataProperty(next, key, value);
   }
-  if (metadata.unread !== undefined) keepManualUnreadMark(next);
+  // Mirrors main's reducer: only `chat.mark_unread` sets the manual flag, so
+  // any other unread write replaces the user's mark.
+  if (metadata.unread !== undefined) delete next.unreadMarkedManually;
   if (planMode !== undefined) next.planMode = planMode ?? false;
   if (proposalMode !== undefined) {
     next.proposalMode = proposalMode ?? 'optional';
@@ -757,20 +627,14 @@ function applySettingsPatchToTab(
   if (thinkingLevel !== undefined) {
     next.thinkingLevel = thinkingLevel ?? 'high';
   }
-  if (
-    tab.kind === 'file' &&
-    tab.filePath === '' &&
-    typeof metadata.title === 'string' &&
-    patchedFilePath === undefined
-  )
-    delete next.filePath;
+  // File viewers use description as the canonical full-path label.
   if (tab.kind === 'file' && patchedFilePath !== undefined) {
     next.description = patchedFilePath;
-    delete next.pendingFilePick;
   }
   if (modelConfig === null) {
     const providerType =
       patch.providerType ?? resolveTabProviderType(next) ?? 'claude';
+    // A cleared record falls back to the legacy tab alias, if main kept one.
     const resolved = resolveProviderModelConfig(
       providerType,
       {
@@ -785,6 +649,9 @@ function applySettingsPatchToTab(
   } else if (modelConfig !== undefined) {
     const providerType =
       patch.providerType ?? resolveTabProviderType(next) ?? 'claude';
+    // THE shared explicit-command merge: an exact speed wins, a legacy
+    // boolean without a speed replaces it (so `false` moves Ultra fast to
+    // Regular), and a thinking-only patch keeps the current speed.
     const mergedInput = mergeAgentModelConfig(tab.modelConfig, modelConfig);
     const resolved = resolveProviderModelConfig(
       providerType,
@@ -804,6 +671,8 @@ function applySettingsPatchToTab(
       patchedSpeed !== undefined &&
       hasPendingLocalCodexSpeedWrite(ctx.projectId, ctx.worktreeId, tab.id)
     ) {
+      // An echo of an earlier write must not undo a newer local speed; keep
+      // it as the fallback if the newest write is refused.
       recordCanonicalCodexSpeedWhilePending(
         ctx.projectId,
         ctx.worktreeId,
@@ -832,9 +701,7 @@ function applySettingsPatchToTab(
         (next.providerType === 'opencode' ? 'opencode' : undefined),
     );
   }
-  return next.inputDelivery !== tab.inputDelivery
-    ? withoutDeliveredQueueRows(next)
-    : next;
+  return next;
 }
 
 function toPendingQuestion(
@@ -884,6 +751,8 @@ function applyOneChange(
 ): CanonicalScopeProjection {
   switch (change.type) {
     case 'delegation.card_state_updated':
+      // Card state is descriptor metadata: it overlays a loaded stream card
+      // and never inserts a row. An unloaded card arrives merged when it loads.
       return {
         ...projection,
         chatState: updateTabMessages(
@@ -906,6 +775,9 @@ function applyOneChange(
                   change.cardState,
                   change.streamRevision,
                 );
+                // Desktop's child pages read stream revisions from the stream
+                // hints, so an update that only advances the stream keeps the
+                // block, and the tab, as they are.
                 if (sameCardExceptStreamRevision(block, overlaid)) return block;
                 blocksChanged = true;
                 return overlaid;
@@ -920,39 +792,13 @@ function applyOneChange(
         ),
       };
     case 'tab.upserted': {
-      const converted = fromPersistedTab(
-        change.tab,
-        undefined,
-        Reflect.get(change, CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY),
-      );
+      const converted = fromPersistedTab(change.tab);
       const tabs = projection.chatState.tabs.slice();
       const index = tabs.findIndex((tab) => tab.id === converted.id);
       if (index === -1) {
         tabs.push(converted);
       } else {
-        const previous = tabs[index];
-        const { turnDiffs: _records, ...withoutRecords } = previous;
-        void _records;
-        const shown =
-          'turnRecordsChanged' in change &&
-          change.turnRecordsChanged === true &&
-          previous.createdAt === converted.createdAt
-            ? previous
-            : withoutRecords;
-        const unread: unknown = Reflect.get(
-          change,
-          CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY,
-        );
-        const kept = preserveRendererOnlyTabFields(
-          shown,
-          preserveUnpushedTabFields(shown, converted, change.tab, unread),
-        );
-        const updated =
-          unread === undefined ? keepStagedSendTime(shown, kept) : kept;
-        tabs[index] =
-          updated.messages === previous.messages
-            ? reuseEqualValue(previous, updated)
-            : updated;
+        tabs[index] = preserveRendererOnlyTabFields(tabs[index], converted);
       }
       return {
         ...projection,
@@ -994,9 +840,7 @@ function applyOneChange(
       );
       if (index === -1) return projection;
       const tabs = projection.chatState.tabs.slice();
-      const patched = applySettingsPatchToTab(tabs[index], change.patch, ctx);
-      if (sameJsonValue(tabs[index], patched)) return projection;
-      tabs[index] = patched;
+      tabs[index] = applySettingsPatchToTab(tabs[index], change.patch, ctx);
       return {
         ...projection,
         chatState: { ...projection.chatState, tabs: relabelFileTabs(tabs) },
@@ -1014,6 +858,7 @@ function applyOneChange(
           byId.delete(tabId);
         }
       }
+      // Tabs the canonical order does not mention keep their relative order.
       for (const tab of projection.chatState.tabs) {
         if (byId.has(tab.id)) ordered.push(tab);
       }
@@ -1087,9 +932,20 @@ function applyOneChange(
         },
         todoProjection,
       );
+      // Host queue cancellation names the original submission, even though
+      // its prompt never entered the transcript. Retire that ownership and
+      // the send's pending turn, whose open timer would otherwise close
+      // whichever turn is newest and show it as running.
       const tabs = chatState.tabs.map((tab) => {
         if (tab.id !== change.chatId) return tab;
-        return retireRemovedPendingTurn(tab, change.messageId);
+        const withdrawn =
+          tab.provisionalFirstSend?.userMessageId === change.messageId
+            ? withdrawProvisionalFirstSendFromTab(
+                cancelProvisionalFirstSendQueue(tab, change.messageId),
+                change.messageId,
+              )
+            : tab;
+        return retireRemovedPendingTurn(withdrawn, change.messageId);
       });
       return {
         ...projection,
@@ -1155,28 +1011,14 @@ function applyOneChange(
     }
     case 'messages.replaced': {
       const sanitized = sanitizePersistedChatMessages(change.messages);
-      const chatState = updateTabMessages(
-        projection.chatState,
-        change.chatId,
-        () => sanitized,
-        todoProjection,
-      );
       return {
         ...projection,
-        chatState: {
-          ...chatState,
-          tabs: chatState.tabs.map((tab) => {
-            if (
-              tab.id !== change.chatId ||
-              (!tab.pendingUserMessages?.length &&
-                !tab.pendingQueueMessages?.length)
-            )
-              return tab;
-            for (const id of change.removedMessageIds)
-              tab = retireRemovedPendingTurn(tab, id);
-            return preservePendingUserMessages(tab, tab.messages, sanitized);
-          }),
-        },
+        chatState: updateTabMessages(
+          projection.chatState,
+          change.chatId,
+          () => sanitized,
+          todoProjection,
+        ),
       };
     }
     case 'pending_question.upserted': {
@@ -1271,6 +1113,7 @@ function applyOneChange(
       archives[index] = { ...archives[index], unread: change.unread };
       return { ...projection, archives };
     }
+    // Intent for attached clients (CAN-4174); it changes no chat state.
     case 'chat.initiated':
       return projection;
     case 'messages.omitted': {
@@ -1291,12 +1134,7 @@ function applyOneChange(
   }
 }
 
-function keepStagedSendTime(shown: ChatTab, next: ChatTab): ChatTab {
-  return shown.scheduledSendDraft && !next.scheduledSendDraft
-    ? { ...next, scheduledSendDraft: shown.scheduledSendDraft }
-    : next;
-}
-
+/** Collect invalidation even when the card's message is not loaded. */
 function applyDelegationHintChange(
   projection: CanonicalScopeProjection,
   change: ChatStateChange,
@@ -1324,6 +1162,7 @@ function applyDelegationHintChange(
   );
   const entries = Object.entries(current.runs);
   const generations = entries.filter(([run]) => run.startsWith(prefix));
+  // An event for an older run must not resurrect its retired generation.
   if (
     generations.some(
       ([run]) => Number(run.slice(prefix.length)) > change.runGeneration,
@@ -1353,6 +1192,10 @@ function applyDelegationHintChange(
   return { ...projection, delegationStreamHints: { ...current, runs } };
 }
 
+/**
+ * Apply an ordered list of committed canonical changes to a scope projection.
+ * Pure: returns new objects, never mutates inputs, and performs no I/O.
+ */
 export function applyCanonicalChanges(
   projection: CanonicalScopeProjection,
   changes: readonly ChatStateChange[],
@@ -1363,6 +1206,8 @@ export function applyCanonicalChanges(
     { changes: changes.length },
   );
   recordTranscriptPerformanceCounter('canonical_changes', changes.length);
+  // Main appends one `transcript.updated` per changed chat after the
+  // mutation changes of a commit. Index of each chat's last one:
   const lastTranscriptUpdateByChat = new Map<string, number>();
   changes.forEach((change, index) => {
     if (change.type === 'transcript.updated') {
@@ -1383,6 +1228,8 @@ export function applyCanonicalChanges(
         (id) => !change.runtime.queuedMessageIds.includes(id),
       );
       if (removedIds.length) {
+        // Cancellation commits a message removal in the same transaction.
+        // Queue snapshots alone cannot distinguish cancellation from dispatch.
         const cancelled = changes.some(
           (candidate) =>
             candidate.type === 'message.removed' &&
@@ -1411,6 +1258,10 @@ export function applyCanonicalChanges(
                 delivery.text === row.text &&
                 (delivery.origin ?? 'desktop') === (row.origin ?? 'desktop'),
             );
+          // Portal prompts are persisted before entering this queue. Watcher
+          // and input-delivery prompts own their own transcript identity and
+          // lifecycle; a queue removal can mean steering, not a new root turn.
+          // Watcher delivery also owns its own transcript coalescing.
           return row?.origin === 'desktop' &&
             !row.watcherFired &&
             !cancelled &&
@@ -1435,6 +1286,7 @@ export function applyCanonicalChanges(
         (tab) => tab.id === change.chatId,
       );
       if (previous && canKeepTranscriptWindowAfterReset(previous, changes)) {
+        // The rank-safe window stays loaded, but adopts canonical descriptor metadata.
         next = applyOneChange(
           next,
           { ...change, reset: false },
@@ -1479,7 +1331,17 @@ export function applyCanonicalChanges(
           reconcileQueueDispatch(tab, [change.message]),
           [change.message],
         );
-        return reconcilePendingTurn(retirePendingSubmission(tab, messageId));
+        const users = tab.pendingUserMessages?.filter(
+          (message) => message.id !== messageId,
+        );
+        const queue = tab.pendingQueueMessages?.filter(
+          (entry) => entry.userMessageId !== messageId,
+        );
+        return reconcilePendingTurn({
+          ...tab,
+          pendingUserMessages: users?.length ? users : undefined,
+          pendingQueueMessages: queue?.length ? queue : undefined,
+        });
       });
       next = { ...next, chatState: { ...next.chatState, tabs } };
     }

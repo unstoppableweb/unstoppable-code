@@ -46,12 +46,20 @@ import {
   type RelayBindingProvider,
 } from './definitions';
 
+// Interim: no renderer surface calls a daemon-served operation yet, so the
+// relay keeps this in-process provider until the W3 exit (CAN-3166); the
+// Files read reaches the daemon through the file-tree IPC handlers
+// (CAN-4305). Durable capability ownership and leases land with CAN-3767.
+// Nothing here persists.
+
 const INITIALIZE = 'core.runtime.initialize';
 const HEALTH = 'core.runtime.health.get';
 const MANAGE_GRANT = 'core.client.manage';
 const MAX_IN_FLIGHT = 64;
 const MAX_STREAMS = 32;
+// Outcomes live for the connection; past this, new keys are refused.
 const MAX_REMEMBERED_KEYS = 32;
+// Wire frames carry envelope headroom above the relay's 1 MiB value cap.
 const MAX_FRAME_BYTES = 2 * 1024 * 1024;
 
 const registerDefinition =
@@ -61,10 +69,15 @@ type RegisterResult = CanopySchemaOutput<(typeof registerDefinition)['result']>;
 export type RelayCapabilities = RegisterParams['capabilities'];
 
 export interface InterimInMemoryBindingOptions {
+  /** Connection-scoped forwarding; `[]` drops the set when the connection ends. */
   onCapabilities?: (
     caller: CanopyCallerDescriptor,
     capabilities: RelayCapabilities,
   ) => Promise<void> | void;
+  /**
+   * Lease-bound tool registrations (CAN-4131), with the WebContents the
+   * connection serves. Absent: both methods are not found.
+   */
   onTools?: {
     register(
       caller: CanopyCallerDescriptor,
@@ -96,9 +109,11 @@ interface Route {
   kind: 'query' | 'instruction' | 'stream';
   requiredGrants: readonly string[];
   envelopes: () => CanopyOperationEnvelopes;
+  /** Keyed definitions that declare `_meta` in params keep it there. */
   paramsKeepMeta: boolean;
 }
 
+// Composed on first use: composing every route at import delays app `ready`.
 function lazyEnvelopes(
   name: string,
   definition: RelayDefinition,
@@ -154,10 +169,12 @@ const exhausted = (resource: string): CanopyOperationError =>
 class RelayConnection {
   private initialized = false;
   private inFlight = 0;
+  /** Open server handles by their wire `subscriptionId`. */
   private readonly streams = new Map<
     string,
     CanopyStreamHandle<unknown, unknown>
   >();
+  /** Opens admitted against `MAX_STREAMS` that have not settled yet. */
   private opening = 0;
   private readonly grants: ReadonlySet<string>;
   private readonly client: RelayClient;
@@ -206,6 +223,7 @@ class RelayConnection {
     }
   }
 
+  /** An oversized frame fails alone; any other send failure ends the connection. */
   private transmit(
     message: CanopyJsonRpcMessage,
   ): Promise<'sent' | 'oversized' | 'closed'> {
@@ -238,6 +256,7 @@ class RelayConnection {
   }
 
   private fail(id: CanopyJsonRpcId, cause: unknown): Promise<boolean> {
+    // Only typed operation payloads cross; anything else is redacted.
     const payload =
       cause instanceof CanopyOperationError
         ? cause.payload
@@ -249,6 +268,7 @@ class RelayConnection {
     });
   }
 
+  /** Installed, granted, and (for registration) backed by a host hook. */
   private routable(name: string, route: Route): boolean {
     return (
       route.requiredGrants.every((grant) => this.grants.has(grant)) &&
@@ -278,6 +298,7 @@ class RelayConnection {
       return;
     }
     try {
+      // The descriptor read is the host's own, not a renderer grant.
       const health = await this.dispatcher.query(
         HEALTH,
         {},
@@ -376,6 +397,7 @@ class RelayConnection {
         });
         await this.respond(id, result);
       } else if (route.kind === 'instruction') {
+        // Disconnect does not cancel durable work.
         const result = await this.client.instruction(method, params, {
           metadata,
         });
@@ -390,6 +412,10 @@ class RelayConnection {
     }
   }
 
+  /**
+   * Host-local cancellation (the wire has none): closes the matching
+   * in-process handle and frees its slot now. Unknown ids are a no-op.
+   */
   releaseStream(subscriptionId: string): void {
     const handle = this.streams.get(subscriptionId);
     if (!handle) return;
@@ -420,6 +446,7 @@ class RelayConnection {
       handle.close();
       throw error('internal', 'The stream could not be opened.');
     }
+    // Routable before the open response, so a release can never miss it.
     this.streams.set(subscriptionId, handle);
     if (
       !(await this.deliver({ jsonrpc: '2.0', id, result: handle.openResult }))
@@ -433,6 +460,7 @@ class RelayConnection {
       });
   }
 
+  /** One frame on the wire at a time; the dispatcher bounds what waits. */
   private async pump(
     method: CanopyJsonRpcRequest['method'],
     handle: CanopyStreamHandle<unknown, unknown>,
@@ -440,6 +468,7 @@ class RelayConnection {
     const { subscriptionId, acceptedCursor } = handle.openResult;
     let delivered = acceptedCursor;
     for await (const frame of handle.frames) {
+      // A released stream's remaining frames have no reader.
       if (this.streams.get(subscriptionId) !== handle) return;
       const params =
         frame.kind === 'item'
@@ -464,6 +493,7 @@ class RelayConnection {
       });
       if (sent === 'closed') return;
       if (sent === 'oversized') {
+        // Ends at the last delivered cursor, so a resume retries this frame.
         const cursor = delivered ?? {
           daemonEpoch: frame.cursor.daemonEpoch,
           sequence: 0,
@@ -521,6 +551,7 @@ class RelayConnection {
     if (!parsed.success || !onCapabilities)
       throw error('invalid_argument', 'Invalid capability registration.');
     const { capabilities, _meta } = parsed.data;
+    // A digest of the key-order-independent value keeps retained history small.
     const canonical = createHash('sha256')
       .update(stableStringify(capabilities))
       .digest('hex');
@@ -543,6 +574,7 @@ class RelayConnection {
     const names = capabilities.map((capability) => capability.name);
     if (new Set(names).size !== names.length)
       throw error('invalid_argument', 'Capability names must be unique.');
+    // Evicting an outcome would let its key re-forward stale capabilities.
     if (this.keys.size >= MAX_REMEMBERED_KEYS)
       throw error(
         'resource_exhausted',
@@ -569,16 +601,23 @@ class RelayConnection {
     return result;
   }
 
+  /** Waits for an in-flight forward so the drop is the host's last word. */
   private async dropCapabilities(): Promise<void> {
     await this.registering;
     if (!this.registered || !this.options.onCapabilities) return;
     this.registered = false;
     try {
       await this.options.onCapabilities(this.caller, []);
-    } catch {}
+    } catch {
+      // The connection is gone; a failing host hook has no one to report to.
+    }
   }
 }
 
+/**
+ * Interim in-memory binding: one framed L0 pair per call, served by the
+ * in-process dispatcher under the bound caller. Closes when `signal` aborts.
+ */
 export function createInterimInMemoryBindingProvider(
   dispatcher: DesktopCanopyDispatcher,
   options: InterimInMemoryBindingOptions = {},

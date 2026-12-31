@@ -1,7 +1,6 @@
 import { useCallback, useMemo, type JSX, type ReactNode } from 'react';
 import { Notice } from '@canopy/ui-shared/components';
-import { scheduleWaitLabel } from '@canopy/desktop-shared/lib/automation-memory-hold';
-import { creditsHoldLabel } from '@canopy/desktop-shared/lib/automation-credits-hold';
+import { usageWaitLabel } from '@canopy/desktop-shared/lib/automation-usage-wait';
 import {
   WorkflowScheduleLanes,
   describeLaneSummary,
@@ -57,19 +56,38 @@ interface AutomationsCalendarProps {
   calendarView: CalendarView;
   anchorDate: Date;
   showDisabled: boolean;
+  /** Reserved for selection highlighting; kept for parity with the table. */
   selectedActivityId: string | null;
   onCalendarViewChange: (view: CalendarView) => void;
   onAnchorDateChange: (date: Date) => void;
   onToggleShowDisabled: (showDisabled: boolean) => void;
   onEdit: (activity: ScheduledActivity) => void;
+  /**
+   * Opens the result of a recorded run. With it, a past or running chip
+   * opens that run instead of calling `onEdit`; upcoming chips still edit.
+   */
   onOpenRun?: (runId: string) => void;
   onSelect: (id: string | null) => void;
   describeAction: (action: AutomationAction) => string;
+  /** Host filters for the toolbar (the Workflows Schedule's Project filter). */
   toolbarFilters?: ReactNode;
+  /**
+   * Where each schedule runs, by activity id, so Day and Week group their
+   * lanes as the Library groups its rows. Unknown files under Other
+   * schedules.
+   */
   runsInByActivityId?: ReadonlyMap<string, WorkflowLibraryRunsIn>;
+  /**
+   * Loads older runs, so past fires with no run loaded can show their
+   * outcome. Omitted when there is nothing older to load.
+   */
   loadEarlier?: { readonly onLoad: () => void; readonly loading: boolean };
 }
 
+/**
+ * A lane mark's look from its group's representative fire. A predicted
+ * bucket that still has fires to come reads as upcoming, not No record.
+ */
 function laneMarkState(
   group: CalendarEventGroup,
   now: Date,
@@ -95,6 +113,11 @@ interface LaneInputs {
   readonly onOpenActivity: (activity: ScheduledActivity) => void;
 }
 
+/**
+ * The Day and Week lanes: one per schedule shown (every one that is on,
+ * and the ones that are off with Include off), plus one per deleted
+ * schedule whose runs fall in the range. Marks are the hour-bucket groups.
+ */
 function buildScheduleLanes(input: LaneInputs): ScheduleLane[] {
   const { now } = input;
   const groupsByActivity = new Map<string, CalendarEventGroup[]>();
@@ -118,6 +141,8 @@ function buildScheduleLanes(input: LaneInputs): ScheduleLane[] {
       Date.parse(activity.createdAt),
     ]),
   );
+  // A predicted fire from before its schedule existed never happened, so it
+  // is no mark at all, not a No record that Load earlier can never fill.
   const happened = (group: CalendarEventGroup): boolean => {
     if (group.representative.kind === 'run') return true;
     const created = createdAt.get(group.activityId);
@@ -127,65 +152,46 @@ function buildScheduleLanes(input: LaneInputs): ScheduleLane[] {
       group.endsAt.getTime() >= created
     );
   };
-  const held = new Set(
-    input.activities
-      .filter(
-        (activity) =>
-          activity.enabled && creditsHoldLabel(activity) !== undefined,
-      )
-      .map((activity) => activity.id),
-  );
-  const predicted = (group: CalendarEventGroup): boolean =>
-    !held.has(group.activityId) ||
-    group.representative.kind === 'run' ||
-    group.endsAt.getTime() < now.getTime();
   const marksOf = (activityId: string): ScheduleLaneMark[] =>
-    (groupsByActivity.get(activityId) ?? [])
-      .filter((group) => happened(group) && predicted(group))
-      .map((group) => {
-        const event = group.representative;
-        const chip = calendarEventChipAttributes(
-          event,
-          input.selectedActivityId === group.activityId,
-        );
-        const count = formatGroupCount(group.count);
-        const opens =
-          (input.onOpenRun !== undefined &&
-            event.kind === 'run' &&
-            event.runId !== undefined) ||
-          isCalendarEventClickable(event);
-        return {
-          key: group.key,
-          at: group.at.getTime(),
-          endsAt: group.endsAt.getTime(),
-          state: laneMarkState(group, now),
-          count: group.count,
-          hoverLabel: `${formatGroupTimeRange(group)} · ${event.name}${count === null ? '' : ` ${count}`}`,
-          attributes: {
-            'data-testid': chip['data-testid'],
-            'data-activity-id': chip['data-activity-id'],
-            'data-event-kind': chip['data-event-kind'],
-            'data-selected': chip['data-selected'],
-            'data-run-status': chip['data-run-status'],
-            'data-activity-deleted': chip['data-activity-deleted'],
-            'data-event-count': group.count,
-          },
-          ...(opens ? { onSelect: (): void => input.onEventClick(event) } : {}),
-        };
-      });
+    (groupsByActivity.get(activityId) ?? []).filter(happened).map((group) => {
+      const event = group.representative;
+      const chip = calendarEventChipAttributes(
+        event,
+        input.selectedActivityId === group.activityId,
+      );
+      const count = formatGroupCount(group.count);
+      const opens =
+        (input.onOpenRun !== undefined &&
+          event.kind === 'run' &&
+          event.runId !== undefined) ||
+        isCalendarEventClickable(event);
+      return {
+        key: group.key,
+        at: group.at.getTime(),
+        endsAt: group.endsAt.getTime(),
+        state: laneMarkState(group, now),
+        count: group.count,
+        hoverLabel: `${formatGroupTimeRange(group)} · ${event.name}${count === null ? '' : ` ${count}`}`,
+        attributes: {
+          'data-testid': chip['data-testid'],
+          'data-activity-id': chip['data-activity-id'],
+          'data-event-kind': chip['data-event-kind'],
+          'data-selected': chip['data-selected'],
+          'data-run-status': chip['data-run-status'],
+          'data-activity-deleted': chip['data-activity-deleted'],
+          'data-event-count': group.count,
+        },
+        ...(opens ? { onSelect: (): void => input.onEventClick(event) } : {}),
+      };
+    });
 
   const lanes: ScheduleLane[] = [];
   const shownIds = new Set<string>();
   for (const activity of input.activities) {
     if (!activity.enabled && !input.showDisabled) continue;
     shownIds.add(activity.id);
-    const waiting = activity.enabled
-      ? (creditsHoldLabel(activity) ?? scheduleWaitLabel(activity))
-      : undefined;
-    const next =
-      activity.enabled && !held.has(activity.id)
-        ? getAutomationNextRun(activity, now)
-        : null;
+    const waiting = activity.enabled ? usageWaitLabel(activity) : undefined;
+    const next = activity.enabled ? getAutomationNextRun(activity, now) : null;
     const nextLabel = !activity.enabled
       ? 'Off'
       : (waiting ??
@@ -199,7 +205,6 @@ function buildScheduleLanes(input: LaneInputs): ScheduleLane[] {
       cadence: automationTrigger(activity, undefined, { localClock: true })
         .text,
       ...(nextLabel === undefined ? {} : { nextRunLabel: nextLabel }),
-      ...(held.has(activity.id) ? { nextRunTone: 'attention' as const } : {}),
       ...(next === null ? {} : { nextRunAt: next.getTime() }),
       off: !activity.enabled,
       ...(input.runsInByActivityId?.has(activity.id)
@@ -218,6 +223,7 @@ function buildScheduleLanes(input: LaneInputs): ScheduleLane[] {
       onOpen: (): void => input.onOpenActivity(activity),
     });
   }
+  // Runs of a deleted schedule keep a lane, named as the run recorded it.
   const known = new Set(input.activities.map((activity) => activity.id));
   for (const [activityId, activityGroups] of groupsByActivity) {
     if (known.has(activityId) || shownIds.has(activityId)) continue;
@@ -262,6 +268,7 @@ function computeTitle(view: CalendarView, anchor: Date): string {
   }
 }
 
+/** Next anchor for prev (`-1`) / next (`+1`), branching on the sub-view span. */
 function shiftAnchor(
   view: CalendarView,
   anchor: Date,
@@ -279,6 +286,13 @@ function shiftAnchor(
   }
 }
 
+/**
+ * Controlled container for the calendar view. Computes the visible window from
+ * `(calendarView, anchorDate)`, memoizes occurrence enumeration + past-run
+ * overlay (keyed on window milliseconds + inputs — never on `now`), and
+ * renders the toolbar, the active sub-view, and an informational truncation
+ * banner.
+ */
 export function AutomationsCalendar({
   activities,
   recentRuns,
@@ -310,6 +324,9 @@ export function AutomationsCalendar({
     [calendarView, anchorDate],
   );
 
+  // Intentionally NOT keyed on `now`: the now-line ticks each minute but must
+  // not re-run occurrence expansion. Re-runs only on navigate / view change /
+  // show-disabled toggle / data mutation.
   const { events, truncated } = useMemo(
     () =>
       buildCalendarEvents({
@@ -322,6 +339,11 @@ export function AutomationsCalendar({
     [activities, recentRuns, windowStartMs, windowEndMs, showDisabled],
   );
 
+  // Only the Month overview buckets fires by day; Day / Week time grids and the
+  // Schedule agenda bucket by hour, so a short-interval automation reads as one
+  // "(N times)" row per hour rather than a single all-day row. Condensing keeps
+  // short-interval automations from flooding the view. Keyed off `events` +
+  // `bucket`, never `now`.
   const bucket: CalendarBucket = calendarView === 'month' ? 'day' : 'hour';
   const groups = useMemo(
     () => groupCalendarEvents(events, bucket),
@@ -330,6 +352,7 @@ export function AutomationsCalendar({
 
   const handleEventClick = useCallback(
     (event: CalendarEvent): void => {
+      // A recorded run, running ones included, opens what that run did.
       if (onOpenRun && event.kind === 'run' && event.runId !== undefined) {
         if (event.activity !== null) onSelect(event.activity.id);
         onOpenRun(event.runId);

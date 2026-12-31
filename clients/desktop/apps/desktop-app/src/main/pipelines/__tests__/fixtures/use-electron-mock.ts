@@ -1,6 +1,9 @@
 import Module from 'node:module';
 import * as path from 'node:path';
 
+// Jest maps `electron` to electronMock.ts. A plain Node child that loads main
+// modules does the same, so it never loads, or downloads, the real Electron.
+// Import this before any module that reaches `electron`.
 const ELECTRON_MOCK = path.resolve(
   __dirname,
   '../../../../__tests__/electronMock.ts',

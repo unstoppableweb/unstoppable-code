@@ -56,6 +56,9 @@ function desktopChoiceRead(dataRoot: string): DesktopChoiceRead {
         () => readDesktopLocalSandboxChoice(dataRoot),
       ),
     };
+  // Only this process's own writes are cached. Core-daemon writes the file
+  // from another process (CAN-9905), so every other read goes to disk and an
+  // admission is ordered by that write's atomic replace, not by a snapshot.
   return (
     desktopChoices.get(dataRoot) ?? { choice: readLocalSandboxChoice(dataRoot) }
   );

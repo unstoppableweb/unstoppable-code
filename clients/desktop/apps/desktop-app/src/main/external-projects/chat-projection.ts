@@ -13,7 +13,23 @@ import {
 } from '../integration/claude-terminal-transcript-sync';
 import { redactToolCallInput } from '@canopy/agent-transcript/lib/tool-call-input-redaction';
 import { isRecord } from '../lib/type-guards';
-import { summarizeTitle } from '@canopy/core-runtime/node/external-projects/provider-transcript-heads';
+import { summarizeTitle } from './claude-discovery';
+
+/**
+ * Projects provider-native session files into Canopy's persisted chat shape
+ * for the bulk project import (CAN-2439).
+ *
+ * - Claude Code transcripts reuse the terminal-mode projection, so an
+ *   imported history renders exactly like a chat Canopy captured live.
+ * - Codex rollouts project their `response_item` records: user and agent
+ *   messages, tool calls with their outputs, and reasoning summaries.
+ *   Provider-injected context (`<environment_context>`, developer
+ *   instructions) is dropped rather than shown as user text.
+ *
+ * Both readers refuse files above {@link MAX_IMPORT_TRANSCRIPT_BYTES} so one
+ * runaway session cannot stall the whole batch; the caller reports such a
+ * session as skipped.
+ */
 
 export const MAX_IMPORT_TRANSCRIPT_BYTES = 48 * 1024 * 1024;
 
@@ -21,28 +37,46 @@ export interface ProjectedTranscript {
   messages: PersistedChatMessage[];
   title: string | null;
   firstTimestamp: number | null;
+  /** Non-fatal problems, such as an attachment that could not be written. */
   warnings: string[];
 }
 
 export class TranscriptTooLargeError extends Error {
-  constructor(sizeBytes: number) {
+  constructor(
+    sizeBytes: number,
+    maxBytes: number = MAX_IMPORT_TRANSCRIPT_BYTES,
+  ) {
     super(
-      `Transcript is ${Math.round(sizeBytes / (1024 * 1024))} MB, above the ${Math.round(MAX_IMPORT_TRANSCRIPT_BYTES / (1024 * 1024))} MB import limit`,
+      `Transcript is ${Math.round(sizeBytes / (1024 * 1024))} MB, above the ${Math.round(maxBytes / (1024 * 1024))} MB import limit`,
     );
     this.name = 'TranscriptTooLargeError';
   }
 }
 
 export interface ProjectionOptions {
+  /** Override for tests; defaults to {@link MAX_IMPORT_TRANSCRIPT_BYTES}. */
+  maxBytes?: number;
+  /**
+   * Where inline base64 image/document payloads are written, exactly as the
+   * live terminal sync does. Without it those payloads are dropped rather
+   * than embedded as text.
+   */
   attachmentsDir?: string;
 }
 
+/**
+ * Reads a JSONL transcript record by record. Streaming keeps the parse off a
+ * single main-thread block: the event loop turns between chunks, so import
+ * progress events still reach the renderer while a large file is read. The
+ * size gate runs first so an oversized file is refused before any read.
+ */
 async function readJsonLines(
   filePath: string,
+  maxBytes: number = MAX_IMPORT_TRANSCRIPT_BYTES,
 ): Promise<Record<string, unknown>[]> {
   const stats = await stat(filePath);
-  if (stats.size > MAX_IMPORT_TRANSCRIPT_BYTES) {
-    throw new TranscriptTooLargeError(stats.size);
+  if (stats.size > maxBytes) {
+    throw new TranscriptTooLargeError(stats.size, maxBytes);
   }
   const records: Record<string, unknown>[] = [];
   const input = createReadStream(filePath, { encoding: 'utf8' });
@@ -54,7 +88,9 @@ async function readJsonLines(
       try {
         const parsed: unknown = JSON.parse(trimmed);
         if (isRecord(parsed)) records.push(parsed);
-      } catch {}
+      } catch {
+        // A crash can leave one torn trailing record; keep everything before it.
+      }
     }
   } finally {
     lines.close();
@@ -90,7 +126,7 @@ export async function projectClaudeTranscriptFile(
   filePath: string,
   options: ProjectionOptions = {},
 ): Promise<ProjectedTranscript> {
-  const records = await readJsonLines(filePath);
+  const records = await readJsonLines(filePath, options.maxBytes);
   const warnings: string[] = [];
   let title: string | null = null;
   const messages: PersistedChatMessage[] = [];
@@ -149,6 +185,12 @@ async function extractAttachments(
   };
 }
 
+/**
+ * Writes one inline base64 payload into `attachmentsDir` through the same
+ * extractor the Claude path uses, so every imported attachment is named and
+ * deduplicated the same way. Returns the written path, or `null` (with a
+ * warning) when it could not be written.
+ */
 export async function writeInlineAttachment(
   mediaType: string,
   base64: string,
@@ -173,10 +215,15 @@ export async function writeInlineAttachment(
   return attachmentPaths[0] ?? null;
 }
 
+// Without an attachments directory a text-free image turn still projects as
+// a user message (empty text, no paths) so the turn is not silently lost; the
+// import flow always supplies a directory, so this is the fallback only.
 function stripAttachments(record: Record<string, unknown>): AttachmentStep {
   const { event, stripped } = stripClaudeTranscriptInlineAttachments(record);
   return { event, attachmentPaths: [], hadAttachments: stripped };
 }
+
+// ---- Codex rollouts ------------------------------------------------------
 
 const CODEX_INJECTED_CONTEXT_TAGS = [
   'environment_context',
@@ -185,6 +232,9 @@ const CODEX_INJECTED_CONTEXT_TAGS = [
   'turn_aborted',
   'permissions_instructions',
 ];
+// Compiled once: this runs for every Codex user message of every imported
+// chat. `String#replace` resets `lastIndex`, so reusing the global regexes
+// across calls is safe.
 const CODEX_INJECTED_CONTEXT_PATTERNS = CODEX_INJECTED_CONTEXT_TAGS.map(
   (tag) => new RegExp(`<${tag}>[\\s\\S]*?<\\/${tag}>`, 'g'),
 );
@@ -251,6 +301,7 @@ function recordTimestamp(
   return fallback;
 }
 
+/** Stable message id for the `index`th message projected from `seed`. */
 export function messageId(seed: string, index: number): string {
   return createHash('sha256')
     .update(`${seed}\n${index}`)
@@ -403,6 +454,10 @@ export function projectCodexRolloutRecords(
 
 export async function projectCodexRolloutFile(
   filePath: string,
+  options: ProjectionOptions = {},
 ): Promise<ProjectedTranscript> {
-  return projectCodexRolloutRecords(await readJsonLines(filePath), filePath);
+  return projectCodexRolloutRecords(
+    await readJsonLines(filePath, options.maxBytes),
+    filePath,
+  );
 }

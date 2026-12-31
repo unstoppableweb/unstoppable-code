@@ -26,12 +26,22 @@ import {
 } from './componentsLabParts';
 import { LabColorModeContext } from './componentsLabStageContext';
 
+/**
+ * The token sheets: colors, text, radius and shadows. Every sample is drawn
+ * by the shared component that owns the token (a `Surface` variant for a
+ * fill or a corner, a `Badge` for a state tint, `Fact`'s swatch for a single
+ * color), so the sheet never hand-sets a surface. Sizes and values that the
+ * page can read are read live from the theme, so they cannot drift from it.
+ */
+
 const SRC = 'packages/ui-shared/src';
 
+/** A theme variable's value on the root, re-read when the color mode changes. */
 function useThemeValues(names: readonly string[]): ReadonlyMap<string, string> {
   const mode = useContext(LabColorModeContext);
   const [values, setValues] = useState<ReadonlyMap<string, string>>(new Map());
   useEffect(() => {
+    // The theme's variables land a frame after the mode class does.
     const frame = requestAnimationFrame(() => {
       const style = getComputedStyle(document.documentElement);
       setValues(
@@ -45,6 +55,10 @@ function useThemeValues(names: readonly string[]): ReadonlyMap<string, string> {
   return values;
 }
 
+/**
+ * A fill, shown by the Surface variant that draws it. The box variants carry
+ * their own hairline; the rail is a full-bleed region, so it sits in a frame.
+ */
 function FillTile({
   variant,
 }: {
@@ -236,6 +250,7 @@ interface TextRow {
 
 const SAMPLE = 'Fix sidebar collapse at 200%';
 
+// The scale as `docs/design/typography.md` records it.
 const TEXT_SCALE: readonly TextRow[] = [
   {
     utility: 'text-m',
@@ -382,6 +397,7 @@ function tokenColumns(
   ];
 }
 
+/** A corner, shown by the Surface that owns it. */
 function CornerTile({
   variant,
   corner,

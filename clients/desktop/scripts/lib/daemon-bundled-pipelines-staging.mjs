@@ -1,3 +1,10 @@
+/**
+ * Stages the bundled pipeline definitions beside a standalone daemon
+ * (CAN-5092): the brand-rendered `resources/pipelines` tree the desktop ships
+ * as an extra resource, copied to `<targetDir>/resources/pipelines`, where
+ * the daemon's `daemonBundledPipelinesDir()` resolves it. Refuses a staged
+ * tree whose index names a file that is missing.
+ */
 import {
   cpSync,
   existsSync,
@@ -11,10 +18,10 @@ import { createRequire, registerHooks } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
+  CODE_GRAPH_RUNTIME_MODULES,
   DAEMON_BUNDLED_PIPELINES_DIRECTORY,
   DAEMON_EXECUTION_HOST_ENTRIES,
   DAEMON_SECRET_PROTECTION_MEMBERS,
-  STAGED_RUNTIME_MODULES,
 } from '../../packages/core-platform/src/execution-host/daemon-payload.ts';
 import { WINDOWS_PIPE_SECURITY_FILE } from '../../packages/core-platform/src/endpoints/windows-pipe.ts';
 import {
@@ -22,10 +29,7 @@ import {
   DAEMON_W5_WORKER_FILE,
 } from '../../apps/core-daemon/src/w5-worker-file.ts';
 import { parsePipelineText } from '../../packages/pipeline-interop/src/parse-pipeline.ts';
-import {
-  isSourceMapFile,
-  stagedRuntimeFilter,
-} from './staged-runtime-subset.mjs';
+import { isSourceMapFile } from './code-graph-runtime-staging.mjs';
 import {
   DAEMON_NODE_PTY_DIRECTORY,
   DAEMON_NODE_PTY_MANIFEST,
@@ -88,6 +92,10 @@ try {
 
 const PIPELINES_SUBTREE = DAEMON_BUNDLED_PIPELINES_DIRECTORY.join('/');
 
+/**
+ * Declarative checkout-relative path inventory for every directory read,
+ * written, pruned, or compiled in during a `win32-arm64` core-daemon build.
+ */
 export function getWin32Arm64BuildPathInventory({
   staging = false,
   outDirRel = 'dist/core-daemon',
@@ -119,6 +127,10 @@ export function getWin32Arm64BuildPathInventory({
   }));
 }
 
+/**
+ * Verifies the subtree root and every nested directory/file path in `snapshot`
+ * match their required destination entry kinds before any persistent write.
+ */
 export function assertOwnedTreeDestinationKinds(
   trustedRoot,
   role,
@@ -156,6 +168,11 @@ export function assertOwnedTreeDestinationKinds(
   return cur;
 }
 
+/**
+ * Publishes every regular file from `sourceDir` into `subtreeRel` under
+ * `(trustedRoot, role)` via per-file write-beside + rename-over, then prunes
+ * stale files and empty directories no longer in `sourceDir`.
+ */
 export function publishOwnedTreePerFile(
   trustedRoot,
   role,
@@ -169,6 +186,7 @@ export function publishOwnedTreePerFile(
       captureBytes: true,
       label: options.label ?? subtreeRel,
     });
+  // Fail closed on any file<->dir kind mismatch before modifying entries.
   const cur = assertOwnedTreeDestinationKinds(
     trustedRoot,
     role,
@@ -274,6 +292,12 @@ function planWin32Arm64NodePtyTree(root, target) {
   };
 }
 
+/**
+ * Builds ONE unified publish plan for `win32-arm64` staging or host builds from
+ * the exact same file and subtree lists the publishers write, so preflight checks
+ * every destination file, managed directory, and intermediate ancestor before the
+ * first write (including `.cache/cli/node`).
+ */
 export function buildWin32Arm64PublishPlan({
   root,
   target,
@@ -380,21 +404,18 @@ export function buildWin32Arm64PublishPlan({
       collectDirectoryPlan(cgSrc, noMaps),
       codeGraphOpts,
     ),
-    ...STAGED_RUNTIME_MODULES.map((mod) => {
-      const source = join(root, 'node_modules', ...mod.split('/'));
-      return mkTree(
+    ...CODE_GRAPH_RUNTIME_MODULES.map((mod) =>
+      mkTree(
         outRoot,
         outRole,
         `node_modules/${mod}`,
-        collectDirectoryPlan(source, {
-          filter: stagedRuntimeFilter(
-            mod,
-            existsSync(source) ? realpathSync(source) : source,
-          ),
-        }),
+        collectDirectoryPlan(
+          join(root, 'node_modules', ...mod.split('/')),
+          noMaps,
+        ),
         codeGraphOpts,
-      );
-    }),
+      ),
+    ),
   ];
   const files = staging
     ? mapFiles(
@@ -429,6 +450,11 @@ export function buildWin32Arm64PublishPlan({
   };
 }
 
+/**
+ * Verifies every managed tree (root, intermediate ancestors, nested dirs, nested
+ * files) and every top-level file in `plan` has the required entry kind before
+ * any write occurs.
+ */
 export function assertWin32Arm64PublishPlanSafe(plan) {
   for (const t of plan.trees)
     assertOwnedTreeDestinationKinds(
@@ -464,6 +490,10 @@ function formatPipelineParseLocation(error) {
     : '';
 }
 
+/**
+ * Walks and validates a rendered bundled-pipelines directory in memory before
+ * any persistent cache or staging write occurs.
+ */
 export function readValidatedWin32Arm64PipelinesSnapshot(sourceDir) {
   const snapshot = walkOwnedReleaseTree(sourceDir, 'stage-dir', '', {
     captureBytes: true,
@@ -550,6 +580,7 @@ function stageWin32Arm64Pipelines({
   );
 }
 
+/** Copies `sourceDir` beside the daemon in `targetDir`; returns the copy. */
 export function stageDaemonBundledPipelines({
   sourceDir,
   targetDir,

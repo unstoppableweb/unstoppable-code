@@ -85,6 +85,7 @@ export async function authorizeDelegatedCopilotTool(
   signal: AbortSignal,
   callId: string,
 ): Promise<CopilotToolDecision> {
+  // Root authorization cannot filter private descendants returned by native searches.
   if (signal.aborted || input.toolName === 'grep' || input.toolName === 'glob')
     return { decision: 'deny' };
   if (isCopilotShellControl(input.toolName, input.toolArgs)) {
@@ -103,6 +104,7 @@ export async function authorizeDelegatedCopilotTool(
       !(await tools.authorize(operation.tool, operation.input, callId))
     )
       return { decision: 'deny' };
+    // Native view also accepts directories, whose listings bypass per-file grants.
     if (operation.tool === 'Read') {
       const file = operation.input.file_path;
       if (
@@ -366,6 +368,8 @@ export function createCopilotDelegationRunner(options: {
             childNormalizer?.acknowledge(changes),
           )
         : undefined;
+      // Provider events queue their rows and continue; finishing waits until
+      // every queued row is durable.
       const queueNormalizedChanges = async (
         changes: readonly DelegationTranscriptChange[],
       ): Promise<void> => childAppends?.enqueue(changes);
@@ -403,7 +407,7 @@ export function createCopilotDelegationRunner(options: {
             check();
             const identity = correlation.take(input.toolName, input.toolArgs);
             if (tools.some((tool) => tool.name === input.toolName))
-              return { decision: 'allow' };
+              return { decision: 'allow' }; // Execution handler enforces the grant.
             if (identity?.server && identity.tool)
               return {
                 decision:
@@ -415,7 +419,7 @@ export function createCopilotDelegationRunner(options: {
                   ))
                     ? 'allow'
                     : 'deny',
-              };
+              }; // Every retained transport has its own execution gate.
             return authorizeDelegatedCopilotTool(
               input,
               prepared.tools,

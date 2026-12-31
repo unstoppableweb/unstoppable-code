@@ -1,3 +1,12 @@
+/**
+ * Resolve a theme token to a concrete sRGB `#rrggbb`, for consumers that need a
+ * literal color rather than a CSS variable (Mermaid themes, a native window
+ * background). The token is read through a probe inside `element`, so it picks
+ * up that element's theme, and drawn onto a 1×1 canvas: wide-gamut values such
+ * as `color(display-p3 …)` come back as their sRGB equivalent. A translucent
+ * token is composited onto `background` when one is given. Returns null when the
+ * environment has no 2D canvas.
+ */
 export function resolveTokenHex(
   element: HTMLElement,
   token: string,

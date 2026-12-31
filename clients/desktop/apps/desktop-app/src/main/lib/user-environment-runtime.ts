@@ -55,6 +55,9 @@ interface ReadContext {
   requiresDecryption: boolean;
 }
 let nextFileMtimeCheckAt = 0;
+// Settings writes invalidate explicitly. Throttle the fallback stat for
+// out-of-band edits so a burst of process launches does not perform sync I/O
+// on Electron main for every child.
 const FILE_MTIME_RECHECK_INTERVAL_MS = 1_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -183,6 +186,12 @@ function readConfigSync(): ConfigRead {
   const canonicalPath = getEnvironmentConfigFilePath();
   let rawBytes: Buffer | null = null;
   let readCanonical = false;
+  // Mirror async migration's source ordering, including a readable source
+  // whose optional re-encryption was deferred by the write policy. Re-probe
+  // `canonicalPath` after the legacy locations so if core-daemon atomically
+  // installs `<secure>/environments.json` and removes `<data>/environments.json`
+  // between the initial canonical probe and the legacy probe, we still observe
+  // the installed canonical file instead of falling through to v1 or defaults.
   for (const path of [...configFilePaths(), canonicalPath]) {
     try {
       rawBytes = readFileSync(path);
@@ -231,39 +240,38 @@ function currentMtime(): number | null {
   return null;
 }
 
-function loadEnvironmentConfig(): EnvironmentConfigData {
-  const policy = getSecretStoragePolicy({ forSpawn: true });
-  if (cachedConfig !== null && cachedRequiresDecryption) {
-    policy.assertCanRead();
-    if (policy.getStatus().backend !== cachedBackend) {
-      invalidateUserEnvironmentInjectionCache();
-    }
-  }
-  const now = Date.now();
-  if (cachedConfig === null || now >= nextFileMtimeCheckAt) {
-    const mtime = currentMtime();
-    if (cachedConfig === null || mtime !== cachedFileMtimeMs) {
-      const result = readConfigSync();
-      cachedConfig = result.config;
-      cachedRequiresDecryption = result.requiresDecryption;
-      cachedBackend = result.requiresDecryption
-        ? policy.getStatus().backend
-        : null;
-      cachedFileMtimeMs = mtime;
-    }
-    nextFileMtimeCheckAt = now + FILE_MTIME_RECHECK_INTERVAL_MS;
-  }
-  noteSpawnEnvironmentSuccess('user-environment');
-  return (
-    cachedConfig ?? createDefaultEnvironmentConfig(new Date().toISOString())
-  );
-}
-
 function getEnvironmentConfigForInjection(): EnvironmentConfigData {
   try {
-    return loadEnvironmentConfig();
+    const policy = getSecretStoragePolicy({ forSpawn: true });
+    if (cachedConfig !== null && cachedRequiresDecryption) {
+      policy.assertCanRead();
+      if (policy.getStatus().backend !== cachedBackend) {
+        invalidateUserEnvironmentInjectionCache();
+      }
+    }
+    const now = Date.now();
+    if (cachedConfig === null || now >= nextFileMtimeCheckAt) {
+      const mtime = currentMtime();
+      if (cachedConfig === null || mtime !== cachedFileMtimeMs) {
+        const result = readConfigSync();
+        cachedConfig = result.config;
+        cachedRequiresDecryption = result.requiresDecryption;
+        cachedBackend = result.requiresDecryption
+          ? policy.getStatus().backend
+          : null;
+        cachedFileMtimeMs = mtime;
+      }
+      nextFileMtimeCheckAt = now + FILE_MTIME_RECHECK_INTERVAL_MS;
+    }
+    noteSpawnEnvironmentSuccess('user-environment');
+    return (
+      cachedConfig ?? createDefaultEnvironmentConfig(new Date().toISOString())
+    );
   } catch (error) {
+    // Never install a failure as authoritative empty data or mtime.
     invalidateUserEnvironmentInjectionCache();
+    // Only the allowlisted code leaves: a JSON.parse message can echo
+    // decrypted values.
     noteSpawnEnvironmentFailure(
       'user-environment',
       classifySpawnEnvironmentFailure(error),
@@ -275,20 +283,10 @@ function getEnvironmentConfigForInjection(): EnvironmentConfigData {
 function getUserEnvironmentForInjection(
   context?: ResolveEnvironmentRequest,
 ): Record<string, string> {
+  // The daemon's injector serves the same projection (CAN-10295).
   return userEnvironmentForInjection(
     getEnvironmentConfigForInjection(),
     context,
-  );
-}
-
-export function canInheritLaunchVariables(
-  matches: (key: string) => boolean,
-): boolean {
-  return (
-    cachedConfig !== null &&
-    !cachedConfig.environments.some((environment) =>
-      environment.variables.some(({ key }) => matches(key)),
-    )
   );
 }
 
@@ -298,6 +296,12 @@ export interface CodexRuntimeEnvironmentProfile {
   secretVersionFingerprint?: string;
 }
 
+/**
+ * Resolve the user-selected environment that must be fixed for the lifetime of
+ * a Codex app-server worker. Capabilities remain thread-scoped, but shell
+ * environment values are inherited by the app-server process and therefore
+ * form part of its immutable spawn profile.
+ */
 export function resolveCodexRuntimeEnvironmentProfile(
   request: ResolveEnvironmentRequest,
 ): CodexRuntimeEnvironmentProfile {
@@ -322,40 +326,18 @@ export function resolveCodexRuntimeEnvironmentProfile(
   };
 }
 
-export function resolveRuntimeEnvironmentSecrets(
-  request: ResolveEnvironmentRequest,
-): Record<string, string> {
-  return resolveEnvironmentForRuntime(loadEnvironmentConfig(), request)
-    .secretApplied;
-}
-
+/**
+ * The values an environment runtime slot marks secret, as the injector
+ * applies them (CAN-9909): a displaced workflow step masks each in its
+ * output. A config that can't be read applies no values, so none are owed.
+ */
 export function resolveRuntimeEnvironmentSecretValues(
   request: ResolveEnvironmentRequest,
 ): string[] {
-  return Object.values(resolveRuntimeEnvironmentSecrets(request));
-}
-
-export function readPipelineAgentEnvironmentSecretValues(request: {
-  readonly projectId?: string;
-}): Promise<readonly string[]> {
-  try {
-    return Promise.resolve(
-      resolveRuntimeEnvironmentSecretValues({
-        runtime: 'pipeline',
-        ...(request.projectId ? { workspaceId: request.projectId } : {}),
-      }),
-    );
-  } catch (error) {
-    noteSpawnEnvironmentFailure(
-      'user-environment',
-      classifySpawnEnvironmentFailure(error),
-    );
-    return Promise.reject(
-      new Error(
-        "Couldn't read the environment variables from your Settings, so the secrets in them can't be hidden.",
-      ),
-    );
-  }
+  return Object.values(
+    resolveEnvironmentForRuntime(getEnvironmentConfigForInjection(), request)
+      .secretApplied,
+  );
 }
 
 export function invalidateUserEnvironmentInjectionCache(): void {
@@ -371,6 +353,8 @@ let initialized = false;
 export function initializeUserEnvironmentRuntime(): void {
   if (initialized) return;
   initialized = true;
+  // The host that registers an injector also registers the sink its failures
+  // report to (CAN-7096).
   initializeSpawnEnvironmentFailureReporting();
   registerUserEnvironmentInjector(getUserEnvironmentForInjection);
   void readEnvironmentConfig()

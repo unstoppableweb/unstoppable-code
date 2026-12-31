@@ -1,6 +1,10 @@
 import type { Node, Tree } from 'web-tree-sitter';
 import type { CodeGraphEdgeRecord } from '../types/code-graph';
 import { edgeRowId } from '../ids';
+import type {
+  CodeGraphParserRuntime,
+  LoadedCodeGraphGrammar,
+} from '../parser/runtime';
 
 export interface ExtractedImport {
   source: string;
@@ -65,7 +69,7 @@ export function extractImportsFromTree(tree: Tree): ExtractedImport[] {
   ])) {
     const specifier = sourceSpecifier(statement);
     if (specifier === null) {
-      continue;
+      continue; // export without source = local export, handled by tags extraction.
     }
     results.push({
       source: specifier,
@@ -80,6 +84,18 @@ export function extractImportsFromTree(tree: Tree): ExtractedImport[] {
     });
   }
   return results;
+}
+
+export function extractImports(
+  runtime: CodeGraphParserRuntime,
+  grammar: LoadedCodeGraphGrammar,
+  source: string,
+): ExtractedImport[] {
+  return runtime.withParser(grammar, (parser) =>
+    runtime.withTree(parser, source, (tree) =>
+      tree === null ? [] : extractImportsFromTree(tree),
+    ),
+  );
 }
 
 export function importsToEdges(input: {

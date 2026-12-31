@@ -21,13 +21,13 @@ export interface UnifiedTableProps {
   onToggle: (key: string) => void;
   onView: (row: UnifiedTableRow) => void;
   showCollectionKind?: boolean;
+  /** @deprecated Compatibility alias retained for older tests/callers. */
   showBundleKind?: boolean;
   loading?: boolean;
   defaultSelectedFilter?: UnifiedTableSelectedFilter;
   hideSelectionSummary?: boolean;
   providerIconScope?: ProviderSupportScope;
   autoFocusSearch?: boolean;
-  actionsWidth?: string;
   toolbarTrailing?: ReactNode;
   selectionCopy?: SelectionTableCopy;
 }
@@ -49,6 +49,7 @@ function renderAppLogo(): JSX.Element {
   return <BrandLogo className="shrink-0 fg-secondary" width={12} height={12} />;
 }
 
+/** Desktop compatibility facade over the shared pure display component. */
 export function UnifiedTable({
   rows,
   sourceOptions,
@@ -62,7 +63,6 @@ export function UnifiedTable({
   hideSelectionSummary,
   providerIconScope,
   autoFocusSearch,
-  actionsWidth,
   toolbarTrailing,
   selectionCopy,
 }: UnifiedTableProps): JSX.Element {
@@ -86,11 +86,13 @@ export function UnifiedTable({
       hideSelectionSummary={hideSelectionSummary}
       providerIconScope={providerIconScope}
       autoFocusSearch={autoFocusSearch}
-      actionsWidth={actionsWidth}
       renderMcpLogo={renderMcpLogo}
       renderAppLogo={renderAppLogo}
       toolbarTrailing={toolbarTrailing}
       selectionCopy={selectionCopy}
+      // Session replay records the rows as a same-size placeholder: opening a
+      // picker inserts the whole list at once, which the recorder would
+      // otherwise serialize and mask in one long task.
       blockRowsFromReplay
     />
   );
@@ -105,6 +107,10 @@ export interface UnifiedChoiceListProps {
   selectionCopy?: SelectionTableCopy;
 }
 
+/**
+ * The shared short picker list with the desktop's MCP logos: the same rows
+ * as `UnifiedTable`, as a search and a tick list.
+ */
 export function UnifiedChoiceList({
   rows,
   selectedKeys,
@@ -122,6 +128,7 @@ export function UnifiedChoiceList({
       autoFocusSearch={autoFocusSearch}
       renderMcpLogo={renderMcpLogo}
       selectionCopy={selectionCopy}
+      // As the table: opening a picker inserts the whole list at once.
       blockRowsFromReplay
     />
   );

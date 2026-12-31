@@ -3,35 +3,29 @@ import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import type {
   Pipeline,
-  PipelineInputValue,
   PipelinePluginCollectionPreference,
   PipelinePluginDefault,
   PipelinePluginDefaultPreviewItem,
   Step,
 } from '@canopy/execution-engine/types/pipeline';
 import { isShareablePluginRef } from '@canopy/protocol/plugins';
-import {
-  BOT_PRIMARY_CHAT_ALIAS,
-  BOT_PRIMARY_SCOPE_ID,
-} from '@canopy/protocol/chat-targets';
 import { getPipelinePluginDefaultKey } from '@canopy/execution-engine/pipelines/plugin-collections';
-import {
-  keepsLiteralSendText,
-  parseSendAgentMessageTextReferences,
-} from '@canopy/execution-engine/pipelines/host-send-agent-message';
-import { resolveKnownInputTemplate } from '@canopy/execution-engine/pipelines/expression-evaluator';
 import { parseJsonInputValue } from './pipelineTriggerInputs';
 
+/** The step whose "Send as" a workflow chooses (CAN-7186). */
 const SEND_AGENT_MESSAGE_USES = 'builtin/send-agent-message';
 
+/** The collection a send step with no selections of its own is given. */
 const SEND_AS_COLLECTION_ID = 'send_as';
 
-const SEND_AS_TEMPLATE_LIMITS = {
-  maxLength: 64 * 1024,
-  maxExpressions: 64,
-  maxExpressionLength: 512,
-};
-
+/**
+ * Where a send step's own selections live, which is where its "Send as"
+ * choice is kept:
+ * - `collection`: the preferences on this machine of the workflow's plugin
+ *   collection the step names (a converted automation's `chat_plugins`);
+ * - `selections`: the step's own `plugin_selections` JSON;
+ * - `none`: neither yet; a choice gives the step a collection.
+ */
 export type StepSendAsSource =
   | { readonly kind: 'collection'; readonly collectionId: string }
   | {
@@ -40,69 +34,72 @@ export type StepSendAsSource =
     }
   | { readonly kind: 'none' };
 
+/** The chat a send step's message goes to, for the selections it inherits. */
 export interface StepSendAsChat {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
 }
 
+/**
+ * What a send step's message inherits: the project whose defaults a chat
+ * there loads, and the existing chat it goes to, when they are known.
+ */
 export interface StepSendAsTarget {
   readonly projectId?: string;
   readonly chat?: StepSendAsChat;
-  readonly newBotChat?: string;
-  readonly unresolved?: true;
 }
+
+/**
+ * `${{ inputs.name }}`, as conversion writes a step's target, or the bracket
+ * form `${{ inputs['name'] }}`.
+ */
+const INPUT_EXPRESSION =
+  /^\$\{\{\s*inputs(?:\.([A-Za-z0-9_-]+)|\[\s*(['"])([^'"]+)\2\s*\])\s*\}\}$/;
 
 function stepText(step: Step, key: string): string | undefined {
   const value = step.with?.[key];
   return typeof value === 'string' && value.trim() !== '' ? value : undefined;
 }
 
+/** A step input's value: written, or the run value its input reads. */
 function resolvedText(
   step: Step,
   key: string,
-  inputValues: Readonly<Record<string, PipelineInputValue>>,
-  absentInputs: readonly string[] = [],
-): { value?: string; unresolved?: true } {
+  inputValues: Readonly<Record<string, string>> | undefined,
+): string | undefined {
   const value = stepText(step, key);
-  if (value === undefined) return {};
-  const resolved = resolveKnownInputTemplate(
-    value,
-    inputValues,
-    absentInputs,
-    SEND_AS_TEMPLATE_LIMITS,
-  );
-  return resolved.complete
-    ? { value: resolved.text.trim() || undefined }
-    : { unresolved: true };
+  if (value === undefined) return undefined;
+  const match = INPUT_EXPRESSION.exec(value);
+  const input = match?.[1] ?? match?.[3];
+  if (input !== undefined) return inputValues?.[input] || undefined;
+  return value.includes('${{') ? undefined : value;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Where a send step keeps its "Send as" choice, or `undefined` when it is
+ * not a send step or its selections are an expression the editor can't
+ * change, or a collection the workflow doesn't declare.
+ */
 export function stepSendAsSource(
   step: Step,
   pipeline: Pipeline,
-  inputValues: Readonly<Record<string, PipelineInputValue>> = {},
-  scheduled = false,
-  absentInputs: readonly string[] = [],
 ): StepSendAsSource | undefined {
   if (step.uses !== SEND_AGENT_MESSAGE_USES || step.run !== undefined)
     return undefined;
-  const namedCollection = resolvedText(
-    step,
-    'plugin_collection_id',
-    inputValues,
-    absentInputs,
-  );
-  if (namedCollection.unresolved) return undefined;
-  const collectionId = namedCollection.value;
+  const collectionId = stepText(step, 'plugin_collection_id');
   const selections = stepText(step, 'plugin_selections');
+  // An existing Orchestrator chat refuses a hand-run turn that changes its
+  // plugins, so a step that selects none isn't given any. One that already
+  // does (a converted Orchestrator schedule, whose scheduled sends apply
+  // them) shows and edits its choice.
   if (
-    !scheduled &&
-    resolvedText(step, 'bot_id', inputValues).value !== undefined &&
-    resolvedText(step, 'chat_id', inputValues).value !== undefined &&
+    stepText(step, 'bot_id') !== undefined &&
+    stepText(step, 'chat_id') !== undefined &&
     collectionId === undefined &&
     selections === undefined
   )
@@ -117,7 +114,7 @@ export function stepSendAsSource(
       : undefined;
   }
   if (selections !== undefined) {
-    if (selections.includes('${{')) return undefined;
+    // Text that doesn't parse fails the run anyway; the editor leaves it.
     const parsed = parseJsonInputValue(selections);
     return isRecord(parsed)
       ? { kind: 'selections', selections: normalizePluginSelections(parsed) }
@@ -126,45 +123,23 @@ export function stepSendAsSource(
   return { kind: 'none' };
 }
 
+/**
+ * Where a send step's message goes, when its ids are written or read from
+ * the run values shown (a workflow's first schedule's): the project, whose
+ * defaults its chat inherits, and the existing chat, when it names one. An
+ * Orchestrator target has no project defaults.
+ */
 export function stepSendAsTarget(
   step: Step,
-  inputValues: Readonly<Record<string, PipelineInputValue>> = {},
-  absentInputs: readonly string[] = [],
+  inputValues?: Readonly<Record<string, string>>,
 ): StepSendAsTarget {
-  if (step.uses !== SEND_AGENT_MESSAGE_USES) return {};
-  const target = (key: string): ReturnType<typeof resolvedText> =>
-    resolvedText(step, key, inputValues, absentInputs);
-  const botTarget = target('bot_id');
-  const bot = botTarget.value !== undefined;
-  const project = bot
-    ? { value: APP_ADVISOR_PROJECT_ID }
-    : target('project_id');
-  const chat = target('chat_id');
-  const worktree = target('task_id');
-  if (
-    botTarget.unresolved ||
-    project.unresolved ||
-    chat.unresolved ||
-    (worktree.unresolved && chat.value !== undefined)
-  )
-    return { unresolved: true };
-  const { value: projectId } = project;
-  const { value: chatId } = chat;
-  const { value: worktreeId } = worktree;
-  const replaceEmptyChat = step.with?.replace_empty_chat;
-  if (
-    bot &&
-    (chatId === BOT_PRIMARY_CHAT_ALIAS ||
-      (chatId === undefined &&
-        (worktreeId === BOT_PRIMARY_SCOPE_ID || worktree.unresolved) &&
-        replaceEmptyChat !== true &&
-        replaceEmptyChat !== 'true'))
-  )
-    return { unresolved: true };
+  const bot = stepText(step, 'bot_id') !== undefined;
+  const projectId = bot
+    ? APP_ADVISOR_PROJECT_ID
+    : resolvedText(step, 'project_id', inputValues);
+  const chatId = resolvedText(step, 'chat_id', inputValues);
+  const worktreeId = resolvedText(step, 'task_id', inputValues);
   return {
-    ...(botTarget.value !== undefined && chatId === undefined
-      ? { newBotChat: botTarget.value }
-      : {}),
     ...(projectId !== undefined && !bot ? { projectId } : {}),
     ...(projectId !== undefined &&
     chatId !== undefined &&
@@ -174,101 +149,36 @@ export function stepSendAsTarget(
   };
 }
 
+/**
+ * The shareable plugins a send step's `plugins` input turns on, which can
+ * bring connectors too, read through the run values shown when it names an
+ * input. Another expression, or text that doesn't parse, brings none here;
+ * the run refuses text that doesn't parse.
+ */
 export function stepSendAsPlugins(
   step: Step,
-  inputValues: Readonly<Record<string, PipelineInputValue>> = {},
-  absentInputs: readonly string[] = [],
-): {
-  portable: PipelinePluginDefault[];
-  installed: ChatTabPluginSelections['pluginRefs'];
-  unresolved?: true;
-} {
-  if (step.uses !== SEND_AGENT_MESSAGE_USES)
-    return { portable: [], installed: [] };
-  const resolve = (
-    key: string,
-    literal = false,
-  ): { text: string | undefined; complete: boolean } => {
-    const text = stepText(step, key);
-    if (text === undefined) return { text, complete: true };
-    if (literal)
-      return {
-        text,
-        complete: text.length <= SEND_AS_TEMPLATE_LIMITS.maxLength,
-      };
-    return resolveKnownInputTemplate(
-      text,
-      inputValues,
-      absentInputs,
-      SEND_AS_TEMPLATE_LIMITS,
-    );
-  };
-  const declared = resolve('plugins');
-  const collection = resolve('plugin_collection_id');
-  const computedSelections = stepText(step, 'plugin_selections')?.includes(
-    '${{',
-  );
-  const parsed =
-    declared.complete && declared.text !== undefined
-      ? parseJsonInputValue(declared.text)
-      : undefined;
-  const literal = keepsLiteralSendText(step.with?.literal_text);
-  const references = resolve('text_references', literal);
-  let referencesComplete = references.complete;
-  let decoded:
-    | ReturnType<typeof parseSendAgentMessageTextReferences>
-    | undefined;
-  if (
-    references.complete &&
-    references.text !== undefined &&
-    !/^\s*\[\s*\]\s*$/.test(references.text)
-  ) {
-    const text = resolve('text', literal);
-    const textFile = resolve('text_file');
-    referencesComplete = text.complete && textFile.complete;
-    if (referencesComplete)
-      decoded = parseSendAgentMessageTextReferences({
-        text: text.text,
-        text_file: textFile.text,
-        text_references: references.text,
-      });
-  }
-  const plugins = decoded?.ok
-    ? (decoded.value ?? []).flatMap((ref) =>
-        ref.kind === 'plugin' ? [ref.plugin] : [],
-      )
-    : [];
+  inputValues?: Readonly<Record<string, string>>,
+): PipelinePluginDefault[] {
+  if (step.uses !== SEND_AGENT_MESSAGE_USES) return [];
+  // An input the run fills (`${{ inputs.plugins }}`) reads the value shown.
+  const text = resolvedText(step, 'plugins', inputValues);
+  const parsed = text === undefined ? undefined : parseJsonInputValue(text);
+  if (!Array.isArray(parsed)) return [];
+  // Repeats are dropped by the run's own key, as the run drops them.
   const seen = new Set<string>();
-  const candidates = [
-    ...(Array.isArray(parsed) ? parsed : []),
-    ...plugins.flatMap((plugin) =>
-      plugin.kind === 'portable' ? [plugin.ref] : [],
-    ),
-  ];
-  const portable = candidates.flatMap((item): PipelinePluginDefault[] => {
+  return parsed.flatMap((item): PipelinePluginDefault[] => {
     if (!isShareablePluginRef(item)) return [];
     const key = getPipelinePluginDefaultKey(item);
     if (seen.has(key)) return [];
     seen.add(key);
     return [item];
   });
-  const installed = plugins.flatMap((plugin) =>
-    plugin.kind === 'installed'
-      ? [{ marketplaceId: plugin.marketplaceId, pluginName: plugin.pluginName }]
-      : [],
-  );
-  return {
-    portable,
-    installed,
-    ...(!declared.complete ||
-    !collection.complete ||
-    computedSelections ||
-    (references.text !== undefined && !referencesComplete)
-      ? { unresolved: true }
-      : {}),
-  };
 }
 
+/**
+ * How many places load a plugin collection: steps that name it, and model
+ * aliases whose defaults do. A "Send as" choice kept in it applies to all.
+ */
 export function pluginCollectionUsers(
   pipeline: Pipeline,
   collectionId: string,
@@ -287,6 +197,10 @@ export function pluginCollectionUsers(
   return steps + aliases;
 }
 
+/**
+ * The plugins a collection's enabled defaults matched in the catalog, as
+ * selections: a catalog key is `<marketplaceId>/<pluginName>`.
+ */
 export function matchedDefaultPlugins(
   collectionId: string,
   previewItems: readonly PipelinePluginDefaultPreviewItem[],
@@ -322,10 +236,15 @@ const EMPTY_SELECTIONS: ChatTabPluginSelections = {
   mcpServerRefs: [],
 };
 
+/** A collection preference with nothing chosen. */
 export function emptyCollectionPreference(): PipelinePluginCollectionPreference {
   return { disabledDefaultKeys: [], extraSelections: EMPTY_SELECTIONS };
 }
 
+/**
+ * A step's own selections as the run resolves them: a collection's extras
+ * and the plugins its enabled defaults matched, or its `plugin_selections`.
+ */
 export function stepSendAsSelections(
   source: StepSendAsSource,
   preference: PipelinePluginCollectionPreference | undefined,
@@ -353,6 +272,7 @@ export function stepSendAsSelections(
   }
 }
 
+/** The step with its `plugin_selections` replaced. */
 export function withStepPluginSelections(
   step: Step,
   selections: ChatTabPluginSelections,
@@ -363,10 +283,16 @@ export function withStepPluginSelections(
   };
 }
 
+/**
+ * The pipeline with a step that has no selections of its own given a new
+ * empty plugin collection, so its "Send as" choice can be kept on this
+ * machine and never in the YAML. Returns the collection's id.
+ */
 export function withStepSendAsCollection(
   pipeline: Pipeline,
   jobId: string,
   stepIndex: number,
+  /** Ids not to reuse, such as ones a pending choice still names. */
   reserved: readonly string[] = [],
 ): { pipeline: Pipeline; collectionId: string } | undefined {
   const job = pipeline.jobs[jobId];

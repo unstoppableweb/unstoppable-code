@@ -1,10 +1,7 @@
 import type { EnvironmentRuntime } from '@canopy/desktop-shared/types';
 import { getBrandEnv, setBrandEnv } from '@canopy/execution-engine/brand/env';
 import { getWorktreeDataDir } from './paths';
-import {
-  filterChildEnvironment,
-  getEnhancedEnv,
-} from '../pipelines/config-paths';
+import { getEnhancedEnv } from '../pipelines/config-paths';
 
 export function buildWorktreeDataEnv(
   projectId: string,
@@ -40,5 +37,5 @@ export function buildWorktreeDataEnv(
   if (childRepoId) {
     setBrandEnv(nextEnv, 'WORKSPACE_CHILD_REPO_ID', childRepoId);
   }
-  return filterChildEnvironment(nextEnv);
+  return nextEnv;
 }

@@ -7,6 +7,7 @@ type KnownPr = {
   title?: string;
 };
 
+/** Preserve terminal PR facts when no repository has an active PR. */
 export function deriveTerminalPrBadgeStatus(
   statuses: readonly (KnownPr | null)[],
   isMultiRepo: boolean,

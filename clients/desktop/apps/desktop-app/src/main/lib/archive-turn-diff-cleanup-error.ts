@@ -12,6 +12,7 @@ export const archiveCleanupChecks = [
 ] as const;
 export type ArchiveCleanupCheck = (typeof archiveCleanupChecks)[number];
 
+/** Ordinary cleanup interruption, never a destructive admission refusal. */
 export class ArchiveTurnDiffCleanupError extends Error {
   readonly code = 'ARCHIVE_TURN_DIFF_CLEANUP_FAILED';
   constructor(

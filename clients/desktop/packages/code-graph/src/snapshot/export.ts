@@ -26,6 +26,13 @@ import {
 import { randomUUID } from 'node:crypto';
 import { scanSnapshotJsonFile, type SnapshotJsonShape } from './stream-json';
 
+/**
+ * Thrown by {@link exportCodeGraphSnapshotToFile} when the destination file
+ * already exists and the new snapshot's symbol count is less than half the
+ * existing snapshot's — a "refuse-to-shrink" guard against accidentally
+ * overwriting a good committed snapshot with one built from a half-broken or
+ * partially-scoped graph. Pass `force: true` to override.
+ */
 export class CodeGraphSnapshotShrinkError extends Error {
   public constructor(
     public readonly previousSymbolCount: number,
@@ -41,10 +48,21 @@ export class CodeGraphSnapshotShrinkError extends Error {
   }
 }
 
+// Duck-typed rather than `instanceof Error` — under Jest's per-test-file VM
+// context, an error thrown by a native Node API (fs/promises here) can carry
+// a DIFFERENT realm's `Error` prototype than the one this module's `Error`
+// global resolves to, so `instanceof Error` unreliably returns `false` for a
+// perfectly real `NodeJS.ErrnoException` in tests even though it is one.
 function isNodeErrnoException(error: unknown): error is NodeJS.ErrnoException {
   return typeof error === 'object' && error !== null && 'code' in error;
 }
 
+/**
+ * Reads the bundled code-graph resources manifest's `grammars` array. Shared
+ * by export (records what produced the snapshot) and import
+ * (`snapshot/import.ts`'s grammar-mismatch warnings compare against this SAME
+ * local manifest).
+ */
 export async function readBundledGrammarManifest(): Promise<
   CodeGraphSnapshotGrammar[]
 > {
@@ -109,6 +127,14 @@ function toSnapshotSymbol(
   };
 }
 
+// Translates an operational-database symbol id (a hash of repoId+qualifiedName
+// — see ids.ts) back to its portable qualifiedName using a map built from
+// THIS SAME export's own symbol listing, so the snapshot never has to ship
+// internal hash ids. Only `null` is a legitimate "no symbol" value; an edge
+// carrying a non-null id this repo's own symbol listing cannot explain would
+// mean the graph itself is inconsistent, so this throws rather than silently
+// downgrading to `null` (which already has the distinct, real meaning
+// "no bound symbol").
 function resolveMappedSymbol(
   id: string | null,
   map: ReadonlyMap<string, string>,
@@ -126,6 +152,16 @@ function resolveMappedSymbol(
   return qualifiedName;
 }
 
+// Content-based comparator, NOT the operational database's internal `id`
+// ordering: `store.listEdges` happens to return rows `ORDER BY e.id`, but an
+// edge's id is a hash that depends on the (sourceId, target) convention the
+// ORIGINAL extractor used for that edge kind (see extract/*.ts) — an edge
+// reconstructed by `snapshot/import.ts` re-hashes with one generic formula
+// instead of replicating every kind's exact original convention (documented
+// there), so relying on id-order would make "export -> import -> export"
+// silently reorder edges even though nothing about the graph's CONTENT
+// changed. Sorting on the edge's own portable fields keeps ordering stable
+// across that round trip.
 function compareSnapshotEdges(
   a: CodeGraphSnapshotEdge,
   b: CodeGraphSnapshotEdge,
@@ -175,6 +211,34 @@ function toSnapshotEdge(
   };
 }
 
+/**
+ * Builds the deterministic snapshot envelope + its serialized JSON for ONE
+ * repository, with no filesystem side effects beyond reading the LOCAL
+ * bundled grammar manifest (never the destination snapshot file — see
+ * {@link exportCodeGraphSnapshotToFile} for the file-writing/refuse-to-shrink
+ * wrapper). Kept side-effect-free on the destination so tests can assert
+ * determinism (same inputs + `generatedAt` -> byte-identical `json`) without
+ * touching disk beyond the read-only manifest lookup.
+ *
+ * Stable ordering: `store.listFiles`/`listSymbols` already return rows
+ * ordered by `relative_path`/`qualified_name` respectively, so those two
+ * arrays need no additional sort. Edges are explicitly re-sorted by
+ * {@link compareSnapshotEdges} on their own portable content rather than
+ * trusting `store.listEdges`'s `ORDER BY id` — see that comparator's doc
+ * comment for why an id-based order is not stable across import/re-export.
+ *
+ * Derived analyses (schema v2's `communities`/`community_memberships`/
+ * `flows`/`flow_memberships` tables — see store/migrations.ts) are
+ * DELIBERATELY EXCLUDED from this envelope, on both sides of the snapshot
+ * contract: this function only ever reads `listFiles`/`listSymbols`/
+ * `listEdges`, never `CodeGraphStore`'s derived-analysis accessors, and
+ * `CodeGraphSnapshotEnvelope` (types/code-graph-tools.ts) has no
+ * communities/flows fields for `snapshot/import.ts` to populate either.
+ * Community/flow data is repo-local computed analysis, not portable graph
+ * fact data, and it never participates in the refuse-to-shrink guard below
+ * (`exportCodeGraphSnapshotToFile`), which only ever compares
+ * `symbols.length`.
+ */
 export async function buildCodeGraphSnapshot(input: {
   store: CodeGraphStore;
   repoId: string;
@@ -224,6 +288,12 @@ export async function buildCodeGraphSnapshot(input: {
   return { envelope, json: serializeCodeGraphSnapshot(envelope) };
 }
 
+/**
+ * A snapshot's file text: 2-space indent + trailing newline, per the
+ * source-controlled-snapshot contract
+ * (docs/planning/2026-07-07-code-graph-asts/README.md) — a trailing newline
+ * keeps the committed file POSIX-text-file-clean.
+ */
 export function serializeCodeGraphSnapshot(snapshot: unknown): string {
   return `${JSON.stringify(snapshot, null, 2)}\n`;
 }
@@ -244,7 +314,7 @@ async function readPreviousSnapshotSymbolCount(
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return null;
+    return null; // Not valid JSON — nothing sensible to compare against.
   }
   if (!isRecord(parsed) || !Array.isArray(parsed.symbols)) {
     return null;
@@ -252,6 +322,14 @@ async function readPreviousSnapshotSymbolCount(
   return parsed.symbols.length;
 }
 
+/**
+ * Writes a serialized snapshot to `outPath`, enforcing the refuse-to-shrink
+ * guard first: if a snapshot already exists at `outPath` with N symbols and
+ * the new snapshot has fewer than N/2, this throws
+ * {@link CodeGraphSnapshotShrinkError} unless `force: true` is passed. A
+ * destination that does not exist yet, or is not a valid snapshot, is never
+ * protected (nothing to refuse-to-shrink FROM).
+ */
 export async function writeCodeGraphSnapshotFile(input: {
   json: string;
   symbolCount: number;
@@ -277,6 +355,28 @@ export async function writeCodeGraphSnapshotFile(input: {
   await fs.writeFile(input.outPath, input.json, 'utf8');
 }
 
+/**
+ * Builds a snapshot (via {@link buildCodeGraphSnapshot}) and writes it to
+ * `outPath` through {@link writeCodeGraphSnapshotFile}.
+ */
+export async function exportCodeGraphSnapshotToFile(input: {
+  store: CodeGraphStore;
+  repoId: string;
+  generatedAt: string;
+  outPath: string;
+  force?: boolean;
+}): Promise<{ envelope: CodeGraphSnapshotEnvelope; json: string }> {
+  const built = await buildCodeGraphSnapshot(input);
+  await writeCodeGraphSnapshotFile({
+    json: built.json,
+    symbolCount: built.envelope.symbols.length,
+    outPath: input.outPath,
+    ...(input.force === undefined ? {} : { force: input.force }),
+  });
+  return built;
+}
+
+/** About how much text the streamed export hands its sink at once. */
 export const CODE_GRAPH_SNAPSHOT_STREAM_CHUNK_CHARS = 1024 * 1024;
 
 const SNAPSHOT_STREAM_PAGE_ROWS = 2_000;
@@ -290,6 +390,7 @@ export interface CodeGraphSnapshotStreamCounts {
 
 interface SnapshotTextSink {
   push(text: string): void;
+  /** Hands the buffered text to the writer once it holds a chunk's worth. */
   drain(): Promise<void>;
   flush(): Promise<void>;
 }
@@ -323,6 +424,8 @@ function createSnapshotTextSink(
   };
 }
 
+// One top-level array of the envelope, written element by element so its
+// text matches what `JSON.stringify(envelope, null, 2)` gives that array.
 function openSnapshotArray(
   sink: SnapshotTextSink,
   key: 'files' | 'symbols' | 'edges',
@@ -347,6 +450,10 @@ function openSnapshotArray(
   };
 }
 
+// Distinct paths that `localeCompare` calls equal (one with a soft hyphen or
+// another ignorable character, say) tie on `compareSnapshotEdges`' first key,
+// so their edges interleave by the later keys and then by id; each such group
+// of source files is read together, in id order, for that reason.
 function edgeSourceGroups(
   sourceFileIds: readonly string[],
   fileIdToRelativePath: ReadonlyMap<string, string>,
@@ -408,7 +515,7 @@ async function writeSnapshotText(input: {
 
   const fileIdToRelativePath = new Map<string, string>();
   const files = openSnapshotArray(sink, 'files');
-  for (let after: string | null = null; ;) {
+  for (let after: string | null = null; ; ) {
     const page = store.listFilesPage(repoId, after, SNAPSHOT_STREAM_PAGE_ROWS);
     for (const file of page) {
       fileIdToRelativePath.set(
@@ -428,7 +535,7 @@ async function writeSnapshotText(input: {
 
   const symbolIdToQualifiedName = new Map<string, string>();
   const symbols = openSnapshotArray(sink, 'symbols');
-  for (let after: string | null = null; ;) {
+  for (let after: string | null = null; ; ) {
     const page = store.listSymbolsPage(
       repoId,
       after,
@@ -472,6 +579,16 @@ async function writeSnapshotText(input: {
   return { fileCount, symbolCount, edgeCount };
 }
 
+/**
+ * Writes the text `serializeCodeGraphSnapshot` gives for
+ * `buildCodeGraphSnapshot`'s envelope, byte for byte, without holding the
+ * whole document or every row: files and symbols are read in pages and edges
+ * one source-file group at a time. The text reaches `write` in chunks of
+ * about `chunkChars`, each awaited before the next is built. One read
+ * transaction covers every read, so the text is one state of the graph while
+ * a writer on another connection commits; nothing else may use this
+ * connection until the returned promise settles.
+ */
 export async function writeCodeGraphSnapshotStream(input: {
   store: CodeGraphStore;
   db: CodeGraphDatabase;
@@ -485,6 +602,7 @@ export async function writeCodeGraphSnapshotStream(input: {
     input.write,
     input.chunkChars ?? CODE_GRAPH_SNAPSHOT_STREAM_CHUNK_CHARS,
   );
+  // Inside a caller's write transaction the reads already see one state.
   const ownsTransaction = !hasActiveCodeGraphWriteTransaction(input.db);
   if (ownsTransaction) {
     input.db.exec('BEGIN;');
@@ -499,12 +617,17 @@ export async function writeCodeGraphSnapshotStream(input: {
     if (ownsTransaction) {
       try {
         input.db.exec('ROLLBACK;');
-      } catch {}
+      } catch {
+        // The read transaction may already be gone; keep the original error.
+      }
     }
     throw error;
   }
 }
 
+// `readPreviousSnapshotSymbolCount`'s answer, counted while streaming the old
+// file (every array is parsed, as `JSON.parse` of the whole file would), so a
+// snapshot larger than any string can hold is still compared.
 async function readPreviousSnapshotSymbolCountStreamed(
   outPath: string,
 ): Promise<number | null> {
@@ -527,7 +650,7 @@ async function readPreviousSnapshotSymbolCountStreamed(
       }
       throw error;
     }
-    return null;
+    return null; // Not valid JSON: nothing sensible to compare against.
   }
   if (!isRecord(shape.skeleton) || !Array.isArray(shape.skeleton.symbols)) {
     return null;
@@ -535,6 +658,12 @@ async function readPreviousSnapshotSymbolCountStreamed(
   return count;
 }
 
+/**
+ * `exportCodeGraphSnapshotToFile` for a graph of any size: streams the text
+ * (see {@link writeCodeGraphSnapshotStream}) into a temporary file beside
+ * `outPath`, applies the same refuse-to-shrink guard, then renames it into
+ * place, so a refused or failed export leaves `outPath` as it was.
+ */
 export async function exportCodeGraphSnapshotStreamToFile(input: {
   store: CodeGraphStore;
   db: CodeGraphDatabase;

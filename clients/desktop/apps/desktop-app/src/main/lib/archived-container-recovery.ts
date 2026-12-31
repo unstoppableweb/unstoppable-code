@@ -59,7 +59,7 @@ import {
   readWorkspaceWorktrees,
   resolveWorkspaceWorktreeDir,
 } from './workspace-persistence';
-import { archiveGitEnv } from './desktop-git-tree-snapshot';
+import { archiveGitEnv } from './git-tree-snapshot';
 import { getResolvedGitExecutableForSpawn } from './git-executable';
 import { validateId } from './validation';
 import { getGitCommonDir, removeWindowsWorktreeReparsePoints } from './git';
@@ -67,17 +67,16 @@ import {
   RemoveTreePermanentError,
   removeTreeWithoutAsar,
 } from './remove-tree-without-asar';
-import { archiveRemovalError } from '@canopy/core-runtime/node/archive/io/archive-removal-error';
+import { archiveRemovalError } from '../archive/archive-removal-error';
 import {
   canonicalizePossiblyMissingPath,
   removeAbsentWorktreeRegistrations,
-} from '@canopy/core-runtime/node/git/worktree-registration-removal';
+} from './worktree-registration-removal';
 import { logMainProcessWarn } from './main-process-logging';
 import { isErrnoException, isRecord } from './type-guards';
 import { readEffectiveWorkspaceConfig } from './workspace-source';
 import { isFilesOnlyRestoreGitless } from './files-only-restore-git';
 import {
-  archivedGitTeardownPathsMatch,
   readArchivedGitCaptureSourceRepositories,
   readArchivedGitStagedDescriptor,
   renameArchiveQuarantine,
@@ -208,6 +207,10 @@ function defaultCapture(
   };
 }
 
+/**
+ * Where a container's recovery files live. They don't depend on the checkout
+ * root, so reading them never needs the project's manifest.
+ */
 function recoveryFilePaths(
   projectId: string,
   worktreeId: string,
@@ -221,6 +224,10 @@ function recoveryFilePaths(
   });
 }
 
+/**
+ * Where a container's recovery files and checkout live. Recovery can run
+ * before anything read the project's manifest, which names the checkout root.
+ */
 async function paths(
   projectId: string,
   worktreeId: string,
@@ -272,7 +279,7 @@ function captureForManifest(
   );
 }
 
-export async function statOrAbsent(path: string): Promise<Stats | null> {
+async function statOrAbsent(path: string): Promise<Stats | null> {
   try {
     return await lstat(path);
   } catch (error) {
@@ -317,6 +324,8 @@ async function assertPayload(
 }
 
 async function syncPayload(directory: string): Promise<void> {
+  // Coalesce disk flushes without retaining an unbounded number of open files.
+  // Drain before descending so nested directories share the same upper bound.
   let pending: Array<Promise<void>> = [];
   const drain = async (): Promise<void> => {
     const results = await Promise.allSettled(pending);
@@ -346,11 +355,13 @@ async function syncPayload(directory: string): Promise<void> {
     }
     await drain();
   } finally {
+    // Even a failed batch must release every owned handle before returning.
     await drain();
   }
   await syncDirectory(directory);
 }
 
+// The shared D1 flush: recovery evidence is durable on Windows too (CAN-5151).
 async function syncDirectory(directory: string): Promise<void> {
   await flushDirectory(directory);
 }
@@ -423,27 +434,22 @@ export async function readArchivedContainerRecovery(
   return prepareArchivedContainerRecovery({ projectId, worktreeId, worktree });
 }
 
-async function holdsSeveralPayloads(root: string): Promise<boolean> {
-  return (await readdir(join(root, 'recovery-files'))).length > 1;
-}
-
+/** Read-only legacy admission evidence; never recaptures or rewrites payloads. */
 export async function readArchivedContainerRecoveryEvidence(
   projectId: string,
   worktreeId: string,
 ): Promise<boolean> {
-  const location = recoveryFilePaths(projectId, worktreeId);
-  const journal = await readJournal(location.journal);
   return (
-    journal !== null &&
-    (journal.phase !== 'captured' ||
-      journal.identity !== undefined ||
-      journal.recovery.source !== 'absent' ||
-      (await holdsSeveralPayloads(location.root)) ||
-      (await readdir(await assertPayload(location.root, journal.recovery)))
-        .length > 0)
+    (await readJournal(recoveryFilePaths(projectId, worktreeId).journal)) !==
+    null
   );
 }
 
+/**
+ * Read-only (CAN-5334): the files-only recovery journal's repositories and
+ * creation time, or null without one. Never prepares or rewrites a recovery;
+ * an invalid journal throws.
+ */
 export async function readArchivedContainerRecoveryJournal(
   projectId: string,
   worktreeId: string,
@@ -479,6 +485,11 @@ export async function readArchivedContainerRecoveryJournal(
   };
 }
 
+/**
+ * Read-only (CAN-5338): what the finish step of a retained version-3 archive
+ * would act on, or null without a journal of this archive's incarnation. The
+ * identity is the checkout's `dev:ino:birthtimeMs`. An invalid journal throws.
+ */
 export async function readArchivedContainerRecoveryState(
   manifest: ArchivedContainerRecoveryManifest,
 ): Promise<{
@@ -520,6 +531,7 @@ interface RecoveryRepositoryCandidate {
   relativePath: string;
 }
 
+/** Read-only export of {@link readConfiguredRecoveryCandidates} (CAN-5334). */
 export function readConfiguredWorktreeSourceCandidates(
   projectId: string,
   worktree: WorktreeData,
@@ -528,6 +540,11 @@ export function readConfiguredWorktreeSourceCandidates(
   return readConfiguredRecoveryCandidates(projectId, worktree, config);
 }
 
+/**
+ * Every repository the project's configuration names for this worktree: a
+ * superset of the repositories its Git capture uses, and the ones a files-only
+ * recovery cleans up.
+ */
 async function readConfiguredRecoveryCandidates(
   projectId: string,
   worktree: WorktreeData,
@@ -579,27 +596,41 @@ async function accessibleOrAbsent(path: string): Promise<boolean> {
   }
 }
 
+/**
+ * The source repositories that archiving this live worktree opens, or null
+ * when the archive would fail for want of one. Follows the archive's own path
+ * choice. A ready capture, a capture with a teardown journal, and a present
+ * checkout go through Git capture, whose repository set comes from the
+ * archive's own selection. Only a capture with a teardown journal that is not
+ * ready falls back from there to the files-only recovery, as does a worktree
+ * without a checkout or a files-only restore that is still Git-less; that
+ * recovery walks every configured repository plus the staged ones.
+ */
 async function readArchiveSourceRepositories(
   projectId: string,
   worktree: WorktreeData,
   expectedKind: 'single-repo' | 'multi-repo',
 ): Promise<string[] | null> {
   const { config, authority } = await readWorkspaceConfigDetailed(projectId);
+  // The archive refuses another kind before any effect.
   if ((authority === 'ok' ? config.type : expectedKind) !== expectedKind)
     return [];
   const captured = captureForWorktree(projectId, worktree.uuid, worktree);
   const containerId = await runWithCapturedWorktreeKeys(captured, () =>
     archivedContainerIdOfWorktree(projectId, worktree.uuid),
   );
+  // CAN-5011: the archive then reruns only the cleanup after its commit.
   if (await hasCommittedArchive(projectId, containerId, worktree)) return [];
   let staged: Awaited<ReturnType<typeof readArchivedGitStagedDescriptor>>;
   try {
+    // Same validation as the archive's own read, without its legacy rewrite.
     staged = await runWithCapturedWorktreeKeys(captured, () =>
       readArchivedGitStagedDescriptor(projectId, containerId, {
         readOnly: true,
       }),
     );
   } catch {
+    // The archive's own read fails the same way, after its teardown.
     return null;
   }
   const stagedPaths = (staged?.repositories ?? []).map(
@@ -614,6 +645,8 @@ async function readArchiveSourceRepositories(
       (worktree.restoredFromFilesOnlyArchiveId === undefined ||
         !(await isFilesOnlyRestoreGitless(checkout, expectedKind)));
   if (capturesGit) {
+    // An unreadable configuration reads as an empty default, which the
+    // capture rejects after its teardown.
     if (authority !== 'ok') return null;
     let captured: string[];
     try {
@@ -627,6 +660,7 @@ async function readArchiveSourceRepositories(
     } catch {
       return null;
     }
+    // Releasing an earlier capture opens its staged repositories too.
     if (staged?.status === 'ready' || !staged?.teardown)
       return [...captured, ...stagedPaths];
   }
@@ -643,11 +677,19 @@ async function readArchiveSourceRepositories(
   ];
 }
 
+/**
+ * Whether this incarnation's archive manifest is committed, which the
+ * archive reuses even past its retention window. Any other read result leaves
+ * the choice to its other paths, and the archive reports an unreadable
+ * manifest itself.
+ */
 async function hasCommittedArchive(
   projectId: string,
   containerId: string,
   worktree: WorktreeData,
 ): Promise<boolean> {
+  // Intentional local import breaks the archive/recovery initialization
+  // cycle; build:e2e verifies this module resolves in packaged bytecode.
   const { readArchivedContainerManifestIncludingExpired } =
     await import('./archived-containers');
   try {
@@ -664,6 +706,14 @@ async function hasCommittedArchive(
   }
 }
 
+/**
+ * Read-only (CAN-4985): whether archiving this live worktree needs a source
+ * repository that Git cannot open. Its Git capture would then fail after the
+ * teardown, or its files-only recovery would leave Git registration cleanup
+ * pending. Fails closed: a failed Git lookup or call, or a failed read of the
+ * configuration or worktree, counts as unavailable. `available` carries the
+ * repositories already verified across one admission's worktrees.
+ */
 export async function isWorktreeArchiveSourceUnavailable(
   projectId: string,
   worktree: WorktreeData,
@@ -710,7 +760,9 @@ async function captureRecoveryRepositories(args: {
       args.projectId,
       args.worktree,
     );
-  } catch {}
+  } catch {
+    // A staged descriptor still provides enough identity to finish recovery.
+  }
   const candidateByRepoId = new Map(
     configuredCandidates.map((candidate) => [candidate.repoId, candidate]),
   );
@@ -780,6 +832,13 @@ export function isArchivedRecoveryPathWithinRoot(
   );
 }
 
+/**
+ * Removes the archive's stale Git worktree registrations; true while any
+ * cleanup stays pending, including after a failed lookup, stat, Git call or
+ * canonicalization. `inspect` predicts that result for a later
+ * {@link finishArchivedContainerRecovery} without removing a registration or
+ * updating the journal, treating the paths that step clears first as absent.
+ */
 async function cleanupGitRegistrations(
   manifest: ArchivedContainerRecoveryManifest,
   journal: RecoveryJournal,
@@ -857,11 +916,14 @@ async function cleanupGitRegistrations(
           (candidate) => candidate.comparablePath === comparableTarget,
         );
         if (!registration) continue;
+        // The finish step moves a captured canonical checkout into the
+        // quarantine and removes the quarantine before it reaches here.
         const clearedByFinish =
           mode === 'inspect' &&
           (ownedRoot === location.quarantine
             ? journal.phase !== 'removed'
             : journal.phase === 'captured');
+        // A replacement canonical occupant never inherits old deletion authority.
         if (!clearedByFinish && (await statOrAbsent(ownedRoot))) {
           pending = true;
           continue;
@@ -930,6 +992,10 @@ async function listWorktreeRegistrations(
   );
 }
 
+/**
+ * {@link removeAbsentWorktreeRegistrations} for `stale`; returns those still
+ * registered.
+ */
 async function removeStaleWorktreeRegistrations(
   referenceRepoPath: string,
   stale: readonly WorktreeRegistration[],
@@ -949,6 +1015,12 @@ async function removeStaleWorktreeRegistrations(
   );
 }
 
+/**
+ * Where an archive whose recovery journal is unusable may still be registered
+ * with Git (CAN-5011): each repository the project's configuration names for
+ * it, at its checkout and quarantine paths. The journal that recorded them,
+ * and their identities, is gone.
+ */
 interface DiscardedRecoveryRegistrations {
   projectId: string;
   containerId: string;
@@ -956,6 +1028,7 @@ interface DiscardedRecoveryRegistrations {
   repositories: { referenceRepoPath: string; relativePath: string }[];
 }
 
+/** Null when the project's configuration cannot be read. */
 async function readDiscardedRecoveryRegistrations(
   manifest: ArchivedContainerRecoveryManifest,
 ): Promise<DiscardedRecoveryRegistrations | null> {
@@ -978,6 +1051,14 @@ async function readDiscardedRecoveryRegistrations(
   }
 }
 
+/**
+ * Removes the registrations {@link DiscardedRecoveryRegistrations} names once
+ * the archive's checkout and quarantine are both gone
+ * ({@link removeStaleWorktreeRegistrations}), so a stale one holds no path or
+ * branch a later worktree needs. While either remains, its registrations stay
+ * with it: nothing proves that occupant is the archive's. Best effort; never
+ * throws.
+ */
 async function removeDiscardedRecoveryRegistrations(
   left: DiscardedRecoveryRegistrations,
 ): Promise<void> {
@@ -1024,11 +1105,18 @@ async function removeDiscardedRecoveryRegistrations(
   }
 }
 
+/**
+ * The Git registrations a project's configured repositories hold under its
+ * worktrees directory, read before a project deletion removes that directory
+ * (CAN-5011). Some have no record left to name them, such as the checkout a
+ * purge of an archive with an unusable journal leaves in place.
+ */
 export interface ProjectWorktreeRegistrations {
   projectId: string;
   repositories: { referenceRepoPath: string; registrationPaths: string[] }[];
 }
 
+/** Read-only and best effort: a repository it cannot read is left out. */
 export async function readProjectWorktreeRegistrations(
   projectId: string,
 ): Promise<ProjectWorktreeRegistrations> {
@@ -1084,6 +1172,12 @@ export async function readProjectWorktreeRegistrations(
   return found;
 }
 
+/**
+ * After the project directory is removed, removes each registration
+ * {@link readProjectWorktreeRegistrations} found whose path is now gone
+ * ({@link removeStaleWorktreeRegistrations}), so none holds a branch a later
+ * worktree needs. Best effort; never throws.
+ */
 export async function removeProjectWorktreeRegistrations(
   found: ProjectWorktreeRegistrations,
 ): Promise<void> {
@@ -1119,6 +1213,7 @@ export async function removeProjectWorktreeRegistrations(
     }
 }
 
+/** Capture all bytes, including ignored files, without traversing directory links. */
 export async function prepareArchivedContainerRecovery(args: {
   projectId: string;
   worktreeId: string;
@@ -1140,29 +1235,18 @@ export async function prepareArchivedContainerRecovery(args: {
     await removeContainedRootPayloads(location.root, existing);
     const source = await statOrAbsent(location.canonical);
     if (
-      existing.phase === 'captured' &&
-      !source &&
-      (await holdsSeveralPayloads(location.root)) &&
-      !(await statOrAbsent(location.quarantine))
-    )
-      throw new Error('Files of a stopped archive were preserved.');
-    if (
       existing.phase !== 'captured' ||
       !source ||
       (await statOrAbsent(location.quarantine))
     )
       return existing.recovery;
     if (
-      existing.identity
-        ? !matchesRecordedDirectoryIdentity(
-            directoryStatIdentity(existing.identity),
-            directoryStatIdentity(source),
-            hostOperatingSystem(),
-          )
-        : await readArchivedContainerRecoveryEvidence(
-            args.projectId,
-            args.worktreeId,
-          )
+      !existing.identity ||
+      !matchesRecordedDirectoryIdentity(
+        directoryStatIdentity(existing.identity),
+        directoryStatIdentity(source),
+        hostOperatingSystem(),
+      )
     )
       throw new Error('The recovery source changed identity.');
     if (
@@ -1170,7 +1254,11 @@ export async function prepareArchivedContainerRecovery(args: {
       (existing.sourceDigest ?? existing.recovery.digest)
     )
       return existing.recovery;
+    // The still-owned checkout changed after a failed move. Capture it afresh,
+    // retaining the previous receipt's files as evidence in the new payload.
   }
+  // Reuse only the exact journal-owned quarantine. A newer canonical occupant
+  // must never inherit deletion authority from an interrupted Git teardown.
   const staged = await runWithCapturedWorktreeKeys(captured, () =>
     readArchivedGitStagedDescriptor(args.projectId, args.worktreeId, {
       recoveryOnly: true,
@@ -1186,12 +1274,8 @@ export async function prepareArchivedContainerRecovery(args: {
   let sourcePath = location.canonical;
   if (staged?.teardown) {
     if (
-      !(await archivedGitTeardownPathsMatch(
-        args.projectId,
-        staged.teardown,
-        location.canonical,
-        location.quarantine,
-      )) ||
+      resolve(staged.teardown.canonicalPath) !== location.canonical ||
+      resolve(staged.teardown.quarantinePath) !== location.quarantine ||
       Date.parse(staged.teardown.enteredAt) <
         Date.parse(args.worktree.createdAt)
     ) {
@@ -1261,6 +1345,8 @@ export async function prepareArchivedContainerRecovery(args: {
       'The worktree changed during recovery capture; its files were preserved.',
     );
   }
+  // A crash during an earlier copy may leave the only surviving bytes here.
+  // Fold those incomplete copies into this receipt instead of orphaning them.
   if (previous.length > 0) {
     const evidenceDirectory = `.archive-recovery-previous-${randomUUID()}`;
     const evidence = join(payload, evidenceDirectory);
@@ -1304,6 +1390,9 @@ export async function prepareArchivedContainerRecovery(args: {
       force: false,
     });
     if (source) {
+      // A complete source is the newest coherent capture. Keep an earlier
+      // root payload as archive evidence instead of merging it back over the
+      // restored checkout or duplicating repositories under collision names.
       recoveryEvidenceDirectories.push(workspaceRootPayloadDirectory);
     } else {
       workspaceRootPayloadDirectories.push(workspaceRootPayloadDirectory);
@@ -1370,6 +1459,8 @@ export async function prepareArchivedContainerRecovery(args: {
         }
         bundles.push({ repoId: repository.repoId, file });
       } catch {
+        // Files-only recovery remains valid when its optional Git evidence is
+        // unavailable; the staged descriptor retains cleanup ownership.
         await rm(join(evidence, file), { force: true }).catch(() => undefined);
       }
     }
@@ -1424,10 +1515,36 @@ export async function prepareArchivedContainerRecovery(args: {
 }
 
 export interface ArchivedRecoveryFinishOptions {
+  /**
+   * The caller removes the archive with its retained files next, as a purge
+   * or project deletion does (CAN-5011). Once no checkout or quarantine is
+   * left for the finish step to remove, their verification protects nothing,
+   * so it is skipped: a damaged or missing payload no longer keeps the
+   * archive, or its project, from being deleted. While one is left, the
+   * payload still guards its removal. A missing, invalid or mismatched
+   * journal grants no removal: the finish step then removes nothing but
+   * stale Git registrations ({@link removeDiscardedRecoveryRegistrations}),
+   * and clears the pending Git cleanup. The checkout checks apply. A project
+   * deletion unregisters a remaining checkout once it removes it
+   * ({@link removeProjectWorktreeRegistrations}).
+   */
   discardingArchive?: boolean;
+  /**
+   * CAN-5338, with `discardingArchive`: a user-confirmed discard of the
+   * archive also deletes its checkout or quarantine unverified. The payload
+   * and digest checks are skipped; the identity, occupancy and quarantine
+   * ownership checks still apply. Only the retained archive discard sets it
+   * (see the import-boundary test).
+   */
   abandonVerification?: boolean;
 }
 
+/**
+ * The checks {@link finishArchivedContainerRecovery} makes before its first
+ * effect, without one: the journal, its archive identity, the retained
+ * payload and, in the captured phase, the checkout it moves. Throws that
+ * step's own error. A null journal: a discarding caller's journal is unusable.
+ */
 async function verifyRecoveryBeforeFinish(
   manifest: ArchivedContainerRecoveryManifest,
   options: ArchivedRecoveryFinishOptions | undefined,
@@ -1447,6 +1564,7 @@ async function verifyRecoveryBeforeFinish(
   try {
     journal = await readJournal(location.journal);
   } catch (error) {
+    // An I/O failure may clear; invalid contents will not.
     if (!discarding || isErrnoException(error)) throw error;
     journal = null;
   }
@@ -1505,6 +1623,7 @@ async function verifyRecoveryBeforeFinish(
   return { journal, source, quarantine };
 }
 
+/** Refuses a quarantine the journal does not own before it is removed. */
 async function assertRecoveryQuarantineOwned(
   quarantinePath: string,
   journal: RecoveryJournal,
@@ -1526,6 +1645,7 @@ async function assertRecoveryQuarantineOwned(
   }
 }
 
+/** The live row remains the cleanup owner until the quarantine is actually gone. */
 export async function finishArchivedContainerRecovery(
   manifest: ArchivedContainerRecoveryManifest,
   options?: ArchivedRecoveryFinishOptions,
@@ -1571,6 +1691,7 @@ export async function finishArchivedContainerRecovery(
     journal = { ...journal, phase: 'verified' };
     await writeJsonDurably(location.journal, journal);
   }
+  // Never remove the canonical path here: a retry may find a new occupant there.
   if (journal.phase !== 'removed') {
     await assertRecoveryQuarantineOwned(location.quarantine, journal);
     await removeWindowsWorktreeReparsePoints(location.quarantine);
@@ -1601,9 +1722,7 @@ export async function finishArchivedContainerRecovery(
     recovery: manifest.recovery,
   });
   return [
-    journal.identity
-      ? 'Recovered remaining files without Git history or staging. Branches were preserved.'
-      : 'Its chats, plans and attachments are archived. Its files were missing. Branches were preserved.',
+    'Recovered remaining files without Git history or staging. Branches were preserved.',
     ...(gitCleanupPending
       ? [
           'Git registration cleanup remains pending and will be retried when the source repository is available.',
@@ -1612,6 +1731,13 @@ export async function finishArchivedContainerRecovery(
   ];
 }
 
+/**
+ * Read-only (CAN-4994): throws the error {@link finishArchivedContainerRecovery}
+ * would throw before its first effect, such as a missing, unreadable or
+ * mismatched journal, retained files that fail verification, or a changed
+ * checkout identity. Moves, removes and writes nothing; unlike the finish
+ * step, it never reaches the Git cleanup.
+ */
 export async function verifyArchivedContainerRecoveryFinish(
   manifest: ArchivedContainerRecoveryManifest,
   options?: ArchivedRecoveryFinishOptions,
@@ -1630,6 +1756,14 @@ export async function verifyArchivedContainerRecoveryFinish(
     );
 }
 
+/**
+ * Read-only: whether {@link finishArchivedContainerRecovery} would leave this
+ * archive's Git registration cleanup pending. Removes nothing and writes
+ * nothing. A failed lookup, stat, Git call, timeout or canonicalization in the
+ * walk counts as blocked, as it does in the finish step. False for a missing,
+ * mismatched or unreadable journal, which
+ * {@link verifyArchivedContainerRecoveryFinish} and the finish step reject.
+ */
 export async function isArchivedContainerGitCleanupBlocked(
   manifest: ArchivedContainerRecoveryManifest,
 ): Promise<boolean> {
@@ -1653,6 +1787,12 @@ export async function isArchivedContainerGitCleanupBlocked(
   }
 }
 
+/**
+ * Read-only (CAN-5338): the recorded repositories whose Git registration
+ * cleanup {@link finishArchivedContainerRecovery} would leave pending, each
+ * inspected on its own. Empty for a missing, mismatched or unreadable
+ * journal, as {@link isArchivedContainerGitCleanupBlocked} is false then.
+ */
 export async function readArchivedContainerGitCleanupBlockedRepositories(
   manifest: ArchivedContainerRecoveryManifest,
 ): Promise<string[]> {
@@ -1677,6 +1817,7 @@ export async function readArchivedContainerGitCleanupBlockedRepositories(
   const blocked: string[] = [];
   for (const repository of journal.repositories ?? []) {
     const alone: RecoveryJournal = { ...journal, repositories: [repository] };
+    // A failed walk counts as blocked, as in the finish step.
     if (
       await cleanupGitRegistrations(manifest, alone, 'inspect').catch(
         () => true,
@@ -1714,10 +1855,15 @@ export async function recoverArchivedFileTeardownsForWorkspace(
         'legacy-journal',
       );
       const current = (await readWorkspaceWorktrees(projectId)).find(
+        // An archive started before UUID IDs is filed under the old ID.
         (worktree) => isSavedReferenceOfWorktreeRow(worktree, entry.name),
       );
       if (current?.createdAt === journal.createdAt) {
+        // Enter through the normal chat/activity/workspace lock order. Never
+        // acquire the workspace lock before asking the chat lifecycle to drain.
         const config = await readWorkspaceConfig(projectId);
+        // Intentional local import breaks the recovery/service initialization
+        // cycle; build:e2e verifies this module resolves in packaged bytecode.
         const { archiveSingleRepoWorktree, archiveMultiRepoWorktree } =
           await import('./worktree-service');
         const options = {
@@ -1732,6 +1878,8 @@ export async function recoverArchivedFileTeardownsForWorkspace(
               worktreeId: string,
               onDestroyed?: () => void,
             ): Promise<void> =>
+              // Intentional local import avoids loading live cleanup while the
+              // recovery graph initializes; build:e2e verifies packaged resolution.
               (
                 await import('./worktree-live-cleanup')
               ).cleanupLiveWorktreeState(workspaceId, worktreeId, onDestroyed),
@@ -1739,6 +1887,7 @@ export async function recoverArchivedFileTeardownsForWorkspace(
               workspaceId: string,
               worktreeId: string,
             ): Promise<void> =>
+              // See the paired cleanup import above; keep this boundary local.
               (
                 await import('./worktree-live-cleanup')
               ).purgeLiveWorktreeObservabilityData(workspaceId, worktreeId),
@@ -1755,6 +1904,8 @@ export async function recoverArchivedFileTeardownsForWorkspace(
             archiveTrigger: 'internal-rollback',
           });
       } else {
+        // Intentional local import breaks the archive/recovery initialization
+        // cycle; build:e2e verifies this module resolves in packaged bytecode.
         const archives = await import('./archived-containers');
         await archives.withArchivedContainerOperationLock(
           projectId,
@@ -1771,7 +1922,9 @@ export async function recoverArchivedFileTeardownsForWorkspace(
           },
         );
       }
-    } catch {}
+    } catch {
+      // The journal and live/archived row keep ownership for a later retry.
+    }
   }
 }
 
@@ -1799,6 +1952,8 @@ export async function restoreArchivedRecoveryFiles(
     restoredWorktreeId,
     manifest.id,
   );
+  // A staged restore retry reuses the same destination generation. Remove
+  // evidence left by an interrupted attempt before installing it again.
   await rm(evidenceRoot, { recursive: true, force: true });
   const recoveryEvidence = join(evidenceRoot, 'restored-recovery-evidence');
   for (const name of journal.recoveryEvidenceDirectories ?? []) {
@@ -1837,6 +1992,10 @@ export async function restoreArchivedRecoveryFiles(
       return true;
     },
   });
+  // Linked .git pointers are host-specific evidence, not a portable repository.
+  // Retain their exact bytes in worktree-owned metadata, never in the restored
+  // checkout where internal recovery state could appear in Git status. Normal
+  // worktree metadata cleanup removes this evidence with the destination.
   const evidence = join(evidenceRoot, 'restored-git-evidence');
   const walk = async (
     directory: string,

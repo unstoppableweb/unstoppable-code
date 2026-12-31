@@ -40,23 +40,50 @@ import { brandText } from '@/lib/brand';
 interface EditorRow {
   id: string;
   key: string;
+  /** Typed text. For a stored row, empty keeps the stored value. */
   value: string;
   secret: boolean;
+  /** The saved secret this row keeps until the user types a replacement. */
   stored?: StoredSecretValue;
 }
 
 interface EnvironmentVariableEditorProps {
+  /** Current variables; the editor stays controlled by the parent. */
   variables: ReadonlyArray<UserEnvironmentEntryView>;
+  /** Persisted preference for which sub-editor to show first. */
   uiMode: UserEnvironmentUiMode;
+  /**
+   * Whether the parent has confirmed encryption is available. Drives the
+   * banner copy that warns when values would persist in plaintext.
+   */
   encryptionAvailable: boolean;
   storageFailure?: SecureStorageFailure | null;
+  /**
+   * `inline` (default) shows the encryption status above the editor. `host`
+   * leaves it to the host, which puts it in its section description (and the
+   * unavailable warning above its card), outside the settings card.
+   */
   encryptionStatus?: 'inline' | 'host';
+  /** Disable editing (e.g. while loading). */
   readOnly?: boolean;
+  /** Test id passed through for renderer tests. */
   testId?: string;
+  /**
+   * The section's own heading. With it the editor leads with one row: the
+   * heading and `description` on the left, a compact Key-Value / Bulk switch
+   * on the right, then the variables (Daniil, 2026-11-30). Without it the
+   * switch spans the editor, as before.
+   */
   title?: string;
+  /** Under `title`, such as where the values are kept. */
   description?: ReactNode;
   onVariablesChange: (entries: UserEnvironmentEntryView[]) => void;
   onUiModeChange?: (mode: UserEnvironmentUiMode) => void;
+  /**
+   * Reports a single inline validation message (PATH reserved, invalid key,
+   * duplicate keys, bulk mode parse error) so the parent can disable save
+   * when the editor is in an invalid state.
+   */
   onValidationChange?: (message: string | null) => void;
 }
 
@@ -101,6 +128,10 @@ function keepsStoredValue(row: EditorRow): row is EditorRow & {
   return row.stored !== undefined && row.value.length === 0;
 }
 
+/**
+ * Same rules as `normalizeUserEnvironmentEntries` (trimmed valid keys, last
+ * duplicate wins), keeping stored-secret values intact.
+ */
 function normalizeEntryViews(
   entries: ReadonlyArray<UserEnvironmentEntryView>,
 ): UserEnvironmentEntryView[] {
@@ -126,11 +157,13 @@ function rowsToEntries(
     rows.map((row) => ({
       key: row.key,
       value: keepsStoredValue(row) ? row.stored : row.value,
+      // A kept value stays secret; main refuses to reveal it.
       secret: keepsStoredValue(row) || row.secret,
     })),
   );
 }
 
+/** Identity of the entries, including kept references and secret marks. */
 function entriesSignature(
   entries: ReadonlyArray<UserEnvironmentEntryView>,
 ): string {
@@ -151,6 +184,12 @@ function plaintextEntries(
   );
 }
 
+/**
+ * Bulk text holds only text values. Saved secrets stay out of it, unchanged:
+ * a line may not name one (see `bulkValidationMessage`), so bulk editing can
+ * neither replace nor drop them. A line for a key that was secret stays
+ * secret.
+ */
 function entriesFromBulk(
   text: string,
   previous: ReadonlyArray<UserEnvironmentEntryView>,
@@ -277,10 +316,16 @@ export function EnvironmentVariableEditor({
     serializeBulkEnvironment(plaintextEntries(variables)),
   );
   const lastEmittedSignature = useRef<string | null>(null);
+  // The entries bulk text edits on top of: set when bulk text is (re)built,
+  // never from the editor's own emissions, so a saved secret survives a line
+  // that named its key and was later removed.
   const [bulkBase, setBulkBase] =
     useState<ReadonlyArray<UserEnvironmentEntryView>>(variables);
   const storedKeys = useMemo(() => storedSecretKeys(bulkBase), [bulkBase]);
 
+  // Re-sync from parent when the variables change (e.g. a different
+  // environment is selected). Compare by signature so identical content does
+  // not clobber in-flight edits.
   const variablesSignature = useMemo(
     () => entriesSignature(variables),
     [variables],
@@ -365,6 +410,7 @@ export function EnvironmentVariableEditor({
             return { ...row, secret: next === true };
           }
           const text = typeof next === 'string' ? next : '';
+          // Clearing a replacement goes back to keeping the saved secret.
           if (field === 'value' && row.stored !== undefined && text === '') {
             return { ...row, value: text, secret: true };
           }
@@ -430,6 +476,9 @@ export function EnvironmentVariableEditor({
       )}
 
       {title === undefined ? (
+        // The Settings segmented picker, as tabs: the editor below is the
+        // view each one names. While the current view has an error the
+        // other tab stays visible but unavailable, and says why.
         <SettingsSegmentedControl<UserEnvironmentUiMode>
           semantics="tabs"
           label="Editor mode"
@@ -440,6 +489,8 @@ export function EnvironmentVariableEditor({
           options={modeOptions}
         />
       ) : (
+        // The section's heading row: what it is on the left, the view
+        // switch, sized to its two words, on the right.
         <div className="flex items-start justify-between gap-4">
           <div className="flex min-w-0 flex-col gap-0.5">
             <span className={FORM_FIELD_LABEL_CLASS}>{title}</span>
@@ -494,6 +545,7 @@ export function EnvironmentVariableEditor({
             )}
 
             <Button
+              // The quiet form's plus sits on the fields' left edge.
               className={
                 title === undefined ? 'self-start' : '-ml-2.5 self-start'
               }
@@ -570,6 +622,7 @@ function EncryptionStatusBanner({
   return <EnvironmentEncryptionUnavailableNotice />;
 }
 
+/** The encryption status line, for a host's section description. */
 export function EnvironmentEncryptionStatusText(): JSX.Element {
   return (
     <span data-testid="environment-editor-encryption-status">
@@ -578,6 +631,7 @@ export function EnvironmentEncryptionStatusText(): JSX.Element {
   );
 }
 
+/** The warning while OS encryption is unavailable. */
 export function EnvironmentEncryptionUnavailableNotice({
   className,
 }: {
@@ -617,6 +671,8 @@ function KeyValueRow({
 }: KeyValueRowProps): JSX.Element {
   const hasError = validationMessage !== null;
   const keepsStored = keepsStoredValue(row);
+  // Subgrid flattens the row into the parent grid, so the message is no longer
+  // a DOM sibling of the input it describes. Associate them explicitly.
   const messageId = `environment-editor-message-${row.id}`;
   return (
     <>
@@ -671,6 +727,8 @@ function KeyValueRow({
             data-testid={`environment-editor-secret-${row.id}`}
           />
         </div>
+        {/* An icon, not a word: in a narrow dialog the Key and Value
+            fields need the width (Daniil, 2026-11-30). */}
         <Button
           size="compact"
           variant="ghost"

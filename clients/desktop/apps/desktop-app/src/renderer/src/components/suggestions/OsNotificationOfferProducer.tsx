@@ -19,6 +19,12 @@ function isDocumentFocused(): boolean {
   return typeof document.hasFocus === 'function' && document.hasFocus();
 }
 
+/**
+ * Follow-up for an opt-in after the answer is saved. A refusal by the OS gets
+ * one in-app warning with a way to fix it; it never raises a native banner and
+ * carries no completion marker, so it cannot re-arm the offer. Unsupported and
+ * error results stay quiet, as the opt-in always has.
+ */
 async function finishOptIn(
   result: OsNotificationOfferAnswerResult,
 ): Promise<void> {
@@ -37,7 +43,9 @@ async function finishOptIn(
     try {
       const preferences = await window.api.loadPreferences();
       refreshOsNotificationPrefs(preferences.osNotifications);
-    } catch {}
+    } catch {
+      // The next preference load refreshes the cache.
+    }
   }
   if (result.optIn.reason === 'os-denied') {
     addToast(
@@ -60,6 +68,13 @@ async function finishOptIn(
   }
 }
 
+/**
+ * Desktop producer for the one-time notification offer (CAN-4005, CAN-4343).
+ * Offers the pending offer to the shared suggestion corner. While the window
+ * is blurred the claim keeps its slot but the card is not presentable, so
+ * nothing renders or spends the corner cap; refocusing shows it again. A
+ * refused claim keeps the unanswered offer and asks again on the next focus.
+ */
 export function OsNotificationOfferProducer(): null {
   const pending = useOsNotificationOfferStore((state) => state.pending);
   const answering = useOsNotificationOfferStore((state) => state.answering);
@@ -80,6 +95,7 @@ export function OsNotificationOfferProducer(): null {
     };
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
+    // A focus change between the first render and subscribing is not missed.
     setFocused(isDocumentFocused());
     return (): void => {
       window.removeEventListener('focus', onFocus);
@@ -98,6 +114,7 @@ export function OsNotificationOfferProducer(): null {
             suggestionId: 'os-notification-offer',
             retainWhenHidden: true,
             presentable: focused,
+            // Its two answers are final: no Don't show again.
             card: notificationOfferCardProps({
               busyAction: answering,
               saveFailed,

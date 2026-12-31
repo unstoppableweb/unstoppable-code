@@ -7,6 +7,7 @@ import {
   type CursorHookTransport,
 } from './hook-transport';
 
+/** A separate callback and credential: usage reports never authorize tools. */
 export async function createCursorUsageHook(
   getSessionId: () => string | undefined,
   report: (usage: CursorReportedUsage) => void | Promise<void>,
@@ -48,6 +49,11 @@ export async function createCursorUsageHook(
   );
 }
 
+/**
+ * Strip response text before transport; unavailable telemetry never stops a
+ * turn. Tolerates the UTF-8 byte-order mark the Cursor runtime on Windows
+ * writes before the JSON.
+ */
 export const CURSOR_USAGE_HOOK_SCRIPT = String.raw`
 const http = require('node:http');
 const fs = require('node:fs');

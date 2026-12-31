@@ -15,6 +15,7 @@ export interface DesktopChoiceRead {
   choice: Promise<SandboxChoice>;
   enabled?: Promise<boolean>;
 }
+/** This process's own choices.json installs, by data root. */
 export const desktopChoices = new Map<string, DesktopChoiceRead>();
 
 export function resolveSandboxChoice(desktop: DesktopChoices): SandboxChoice {
@@ -29,6 +30,12 @@ export function resolveSandboxChoice(desktop: DesktopChoices): SandboxChoice {
   return { storedChoice, effectiveEnabled: enabled };
 }
 
+/**
+ * Core-daemon's Labs store reports the choices it installed (undefined: the
+ * outcome is unknown and unreadable) so this process's sandbox gate reads
+ * them without a disk read. Daemon-only (CAN-9905, Ruling 14:07): Electron
+ * main never writes choices.json, so it must not seed this cache.
+ */
 export function noteDesktopLocalSandboxChoices(
   dataRoot: string,
   installed: { desktop: DesktopChoices } | undefined,

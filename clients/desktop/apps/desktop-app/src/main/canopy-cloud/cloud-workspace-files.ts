@@ -15,7 +15,7 @@ import {
   CLOUD_ATTACHMENT_MAX_BYTES,
   isCloudAttachmentMediaType,
 } from '@canopy/protocol/cloud-attachments';
-import { createKeyedWriteHistory } from '@canopy/app-state/core-cowork/keyed-write-outcome';
+import { createKeyedWriteHistory } from '@canopy/app-state/core-cowork';
 import { CanopyClientError } from '@canopy/core-client';
 import { CanopyTransportError } from '@canopy/core-transport';
 import type { CloudWorkspaceFileUploadResult } from '@canopy/desktop-shared/types';
@@ -28,7 +28,26 @@ import {
 } from './cloud-chat-attachments';
 import type { WebCoreBindingOptions } from './web-core-connection';
 
+/**
+ * Adding a file to a cloud project's shared workspace files, or a new version
+ * of one, from Electron main (CAN-7008).
+ *
+ * The renderer hands over the bytes of a file the person picked; main never
+ * opens a path the renderer names, and the renderer never holds a credential.
+ * Main writes them with `worker.artifact.upload.open`, `.write` and `.commit`
+ * on a web core connection of its own.
+ *
+ * Fails closed: main never retries. Once the open is sent, an answer that
+ * never came (lost and never retried, or a same-key retry, as the client's
+ * own deadline arrives) is `unknown`, since the file may have been stored, as
+ * is an answer main can't read. Every error the web core answered keeps its
+ * own kind (CAN-7196). The person's Try again resends under the same
+ * operation id, which the web core keys the upload by, so it can store the
+ * file once at most.
+ */
+
 const UPLOAD_TIMEOUT_MS = 120_000;
+/** The web's per-user upload slots, as attachments use. */
 const MAX_ACTIVE_UPLOADS = 3;
 const MAX_IN_FLIGHT = 8;
 const WORKSPACE_FILE_PREFIX = 'workspace-file:';
@@ -51,6 +70,7 @@ const requestSchema = z
       (request.expectedVersionId === undefined),
   );
 
+/** Each sends one upload instruction and answers its value, or throws its error. */
 export interface WorkspaceFileInstructions {
   readonly open: (params: WorkerArtifactUploadOpenParams) => Promise<unknown>;
   readonly write: (params: WorkerArtifactUploadWriteParams) => Promise<unknown>;
@@ -60,12 +80,16 @@ export interface WorkspaceFileInstructions {
 }
 
 export interface CloudWorkspaceFileUploadOptions {
+  /** `canopyDesktopCloudChats`, evaluated in main. */
   readonly isEnabled: () => boolean;
+  /** Runs `write` with instructions on one web core connection. */
   readonly withWriter: <T>(
     write: (instructions: WorkspaceFileInstructions) => Promise<T>,
   ) => Promise<T>;
 }
 
+/** Each upload on a web core connection of its own, leased for its life. */
+/** What main's workspace file writer calls on its own web core connection. */
 export const CLOUD_WORKSPACE_FILE_WRITER_DEFINITIONS = {
   queries: {},
   instructions: composeCanopyInstructionRegistries(
@@ -105,6 +129,7 @@ const payloadOf = (error: unknown): CanopyErrorPayload | null =>
     ? error.payload
     : null;
 
+/** A failure before anything was sent: nothing reached the web core. */
 function beforeDispatch(error: unknown): CloudWorkspaceFileUploadResult {
   const payload = payloadOf(error);
   if (payload?.kind === 'unauthenticated')
@@ -114,6 +139,7 @@ function beforeDispatch(error: unknown): CloudWorkspaceFileUploadResult {
   return { ok: false, reason: 'offline' };
 }
 
+/** Refusal kinds the web core answers; anything else may have landed. */
 const REFUSALS: ReadonlySet<string> = new Set([
   'invalid_argument',
   'permission_denied',
@@ -126,12 +152,23 @@ const REFUSALS: ReadonlySet<string> = new Set([
   'capability_unavailable',
 ]);
 
+/** Errors the web core answered that a later try may clear. */
 const TRANSIENT: ReadonlySet<string> = new Set([
   'unavailable',
   'deadline_exceeded',
   'cancelled',
 ]);
 
+/**
+ * The web core's commit refusals raised before this attempt stores anything
+ * (CAN-7196, SWAN 05:33): only these keep their kind once the commit is sent.
+ * `capability_unavailable` comes from the upload's record read, the commit's
+ * first step (apps/web/src/lib/web-core/artifact-uploads.ts:285-294, :590);
+ * a digest mismatch is checked before any byte is read or stored (:596-607,
+ * :617-621). Every other commit answer, a conflict included, may follow a
+ * stored file: the same code can come from Core's own write, or from a
+ * retry after the file was stored but its record wasn't.
+ */
 function isRefusedBeforeStore(payload: CanopyErrorPayload): boolean {
   return (
     payload.kind === 'capability_unavailable' ||
@@ -139,6 +176,13 @@ function isRefusedBeforeStore(payload: CanopyErrorPayload): boolean {
   );
 }
 
+/**
+ * A failure once the open was sent: `unknown` only when its answer never
+ * came, or main couldn't read it; an answered error keeps its kind. The
+ * commit, which stores the file, is inherent rather than keyed, so a lost
+ * reply to it can't be told from an answered one: once it is sent, only a
+ * refusal proven to come before the store keeps its kind (CAN-7196).
+ */
 function afterDispatch(
   error: unknown,
   committing: boolean,
@@ -155,6 +199,8 @@ function afterDispatch(
     error instanceof CanopyClientError && REFUSALS.has(payload.kind);
   if (committing && !(refused && isRefusedBeforeStore(payload)))
     return { ok: false, reason: 'unknown' };
+  // Only a refusal the web core answered keeps its words: any other error,
+  // such as internal, can be the client's own, in developer words.
   if (!refused)
     return TRANSIENT.has(payload.kind)
       ? { ok: false, reason: 'offline' }
@@ -179,12 +225,19 @@ function base64(bytes: Uint8Array): string {
   );
 }
 
+/**
+ * One upload per call, refused before anything is sent when its ids, size or
+ * type are not ones the web core takes. At most three run at a time; the rest
+ * wait instead of failing.
+ */
 export function createCloudWorkspaceFileUpload(
   options: CloudWorkspaceFileUploadOptions,
 ): (request: unknown) => Promise<CloudWorkspaceFileUploadResult> {
   let inFlight = 0;
   let active = 0;
   const waiting: (() => void)[] = [];
+  // Uploads whose answer never came, by operation id: Try again resends the
+  // same id, so any failure of the retry leaves it unknown (CAN-7196).
   const unknownUploads = createKeyedWriteHistory();
 
   function remembered(

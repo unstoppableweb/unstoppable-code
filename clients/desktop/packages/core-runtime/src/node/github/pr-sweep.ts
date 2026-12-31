@@ -1,8 +1,3 @@
-import {
-  BRANCH_PR_LIMIT,
-  readPullRequestActivity,
-  type PullRequestActivityRow,
-} from '@canopy/protocol/pull-requests';
 import { isRecord } from '../type-guards';
 
 export const PULL_REQUEST_SWEEP_CHUNK_SIZE = 25;
@@ -42,7 +37,7 @@ function buildSweepQuery(n: number): string {
     decls.push(`$b${i}_head: String!`);
     fields.push(
       `    b${i}: pullRequests(headRefName: $b${i}_head, states: [OPEN], first: 1, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ${OPEN_FIELDS} } }\n` +
-        `    b${i}_latest: pullRequests(headRefName: $b${i}_head, first: ${BRANCH_PR_LIMIT}, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ${LATEST_FIELDS} additions deletions } }`,
+        `    b${i}_latest: pullRequests(headRefName: $b${i}_head, first: 1, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ${LATEST_FIELDS} } }`,
     );
   }
   return `query PullRequestSweep(${decls.join(', ')}) {\n  repository(owner: $owner, name: $name) {\n${fields.join('\n')}\n  }\n}`;
@@ -122,13 +117,20 @@ export function validatePullRequestSweepEnvelope(
   return { repository: repo, failedAliases };
 }
 
+/** Fingerprints miss edits inside review threads and to older reviews. */
 export const PULL_REQUEST_FULL_READ_INTERVAL_MS = 30 * 60_000;
 
+/** desktop-shared's `PullRequestFingerprint`, which core-runtime can't import. */
 export interface PullRequestFingerprint {
   status: string;
   remarks: string;
 }
 
+/**
+ * What a sweep compares between reads. `status` covers what the PR status bar
+ * and check, conflict, label, and merge queue hooks read; `remarks` covers
+ * what the comment and review hooks read.
+ */
 export interface SweptPullRequest {
   number: number;
   url: string;
@@ -144,13 +146,13 @@ export interface SweptPullRequest {
   fingerprint: PullRequestFingerprint;
 }
 
+/**
+ * `unresolved` means the sweep could not tell which pull request the REST
+ * lookup would pick, so the caller reads that branch per pull request.
+ */
 export type BranchPullRequestLookup =
   | { kind: 'none' }
-  | {
-      kind: 'found';
-      pullRequest: SweptPullRequest;
-      relatedPullRequests?: PullRequestActivityRow[];
-    }
+  | { kind: 'found'; pullRequest: SweptPullRequest }
   | { kind: 'unresolved' };
 
 const IN_FLIGHT_CHECK_RUN_STATES = new Set([
@@ -366,6 +368,10 @@ function decodeOpenPullRequest(
   };
 }
 
+/**
+ * A branch with no open pull request reads its newest one with identity
+ * fields only, so any update to it moves both fingerprint parts.
+ */
 function decodeLatestPullRequest(
   node: unknown,
 ): { headOwner: string | null; pullRequest: SweptPullRequest } | null {
@@ -392,36 +398,12 @@ function decodeLatestPullRequest(
   };
 }
 
-function matchesOwner(headOwner: string | null, owner: string): boolean {
-  return headOwner?.toLowerCase() === owner.toLowerCase();
-}
-
-function readRelatedNodes(nodes: unknown[], owner: string): unknown[] {
-  return nodes.flatMap((node) => {
-    const identity = decodeIdentity(node);
-    if (
-      !identity ||
-      !isRecord(node) ||
-      !matchesOwner(identity.headOwner, owner)
-    )
-      return [];
-    const { pullRequest } = identity;
-    return [
-      {
-        prNumber: pullRequest.number,
-        prUrl: pullRequest.url,
-        title: pullRequest.title,
-        state:
-          pullRequest.state === 'open' && pullRequest.isDraft
-            ? 'draft'
-            : pullRequest.state,
-        additions: node.additions,
-        deletions: node.deletions,
-      },
-    ];
-  });
-}
-
+/**
+ * Picks each branch's pull request the way the REST lookup does: the newest
+ * open one from the repository owner, else the newest of any state. A newest
+ * pull request from another owner (a fork with the same branch name) leaves
+ * the branch `unresolved`, since an older one might match.
+ */
 export function decodePullRequestSweepResponse(
   body: unknown,
   document: PullRequestSweepDocument,
@@ -455,19 +437,12 @@ export function decodePullRequestSweepResponse(
       openNode !== undefined
         ? decodeOpenPullRequest(openNode)
         : decodeLatestPullRequest(latestNode);
-    if (!decoded || !matchesOwner(decoded.headOwner, owner)) {
-      lookups.set(branch, { kind: 'unresolved' });
-      return;
-    }
-    const { pullRequest } = decoded;
-    lookups.set(branch, {
-      kind: 'found',
-      pullRequest,
-      ...readPullRequestActivity(
-        { relatedPullRequests: readRelatedNodes(latestNodes, owner) },
-        pullRequest.number,
-      ),
-    });
+    lookups.set(
+      branch,
+      decoded?.headOwner?.toLowerCase() === owner.toLowerCase()
+        ? { kind: 'found', pullRequest: decoded.pullRequest }
+        : { kind: 'unresolved' },
+    );
   });
   return lookups;
 }
@@ -480,6 +455,11 @@ export interface PreviousPullRequestRead {
   includesComments: boolean;
 }
 
+/**
+ * `read` covers detail, checks, and reviews (conditional REST reads);
+ * `graphQl` adds the review-thread and merge queue query; `comments` adds the
+ * comment and review collections the comment hooks diff.
+ */
 export interface PullRequestReadPlan {
   read: boolean;
   graphQl: boolean;

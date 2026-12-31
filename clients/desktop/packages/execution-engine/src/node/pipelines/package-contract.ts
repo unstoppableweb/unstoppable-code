@@ -6,6 +6,7 @@ import {
   type PipelinePackageManifestV1,
 } from '@canopy/protocol/pipelines';
 
+/** A package manifest or blob that isn't the package it was read as. */
 export class PipelinePackageInvalidError extends Error {}
 
 export function hashPipelinePackageYaml(rawPipeline: string): string {
@@ -41,6 +42,12 @@ export function assertValidPipelinePackage(
   }
 }
 
+/**
+ * The package carries this pipeline: it is keyed to its YAML, or (an
+ * automation package) it holds the YAML as an `automation_pipeline` resource.
+ * A dependency pipeline an automation install materialized runs under the
+ * automation's package, whose top-level hash is the automation's own.
+ */
 export function pipelinePackageCarriesPipeline(
   manifest: PipelinePackageManifestV1,
   pipelineContentHash: string,

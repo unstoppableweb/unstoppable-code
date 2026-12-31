@@ -22,6 +22,21 @@ import {
 } from '../ollama/helper-invocation';
 import { withHelperProxyTicket } from './helper-proxy-ticket';
 
+/*
+ * `github:generate-commit-messages` desktop route to core-daemon (CAN-9912 L6).
+ *
+ * Routes commit message generation through `core.pullRequest.commitMessages.generate`
+ * on macOS, Linux, and Windows (`win32: true`) with no in-process fallback when
+ * the daemon is unavailable.
+ *
+ * A candidate whose route only main can serve (account proxy, model gateway,
+ * AI Credits) is resolved here first and handed to the daemon as a reusable
+ * proxy ticket, held until the daemon call settles. Main refuses those routes
+ * to a daemon helper without a ticket, so without one every such candidate
+ * would be refused.
+ */
+
+/** Every desktop platform routes; nothing here is POSIX-only. */
 export const DAEMON_COMMIT_MESSAGES_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -38,8 +53,9 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-export function selectDaemonCommitMessages(): boolean {
-  const platform = hostPlatform();
+export function selectDaemonCommitMessages(
+  platform: PlatformOperatingSystem | null = hostPlatform(),
+): boolean {
   return (
     platform !== null &&
     DAEMON_COMMIT_MESSAGES_PLATFORMS[platform] &&
@@ -56,6 +72,7 @@ export interface RouteCommitMessagesOptions {
   readonly instructionMode?: CoreCommitMessageInstructionMode;
   readonly localMemoryEnabled?: boolean;
   readonly workOwner?: WorkOwner | null;
+  /** Owner route tickets minted by {@link withCommitMessageProxyTickets}. */
   readonly proxyTickets?: readonly CorePullRequestCommitMessageProxyTicket[];
   readonly signal?: AbortSignal;
 }
@@ -68,6 +85,13 @@ function ownerOnlyRoute(invocation: HelperInvocation): boolean {
   );
 }
 
+/**
+ * Resolves each candidate's route in main and mints a reusable proxy ticket
+ * for every one only main can serve, then calls `send` with those tickets.
+ * Every ticket and its route are released when `send` settles. A candidate
+ * main cannot resolve gets no ticket: the daemon's own route lookup then
+ * serves or refuses it.
+ */
 export async function withCommitMessageProxyTickets<T>(
   candidates: readonly string[],
   scope: {
@@ -85,6 +109,7 @@ export async function withCommitMessageProxyTickets<T>(
     const model = models[index];
     if (model === undefined) return send(tickets);
     signal.throwIfAborted();
+    // Exactly the route request the daemon's helper sends for this candidate.
     const request: HelperRouteRequest = {
       model,
       workspaceId: scope.workspaceId,
@@ -138,6 +163,7 @@ function isCancelledDaemonError(error: unknown): boolean {
   );
 }
 
+/** Routes `github:generate-commit-messages` to `core.pullRequest.commitMessages.generate`. */
 export async function routeCommitMessagesToDaemon(
   options: RouteCommitMessagesOptions,
 ): Promise<GenerateCommitMessagesResponse> {

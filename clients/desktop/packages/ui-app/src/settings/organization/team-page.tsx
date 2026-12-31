@@ -56,21 +56,80 @@ import { Surface } from '@canopy/ui-shared/components';
 
 export interface TeamPageProps {
   initialDetail: OrganizationDetail;
+  /** Session email used to identify the viewer's own member row. */
   viewerEmail: string;
+  /**
+   * Whether the `canopy-billing-enabled` flag is on for this viewer. The Billing
+   * settings subtab only appears when this is true and the viewer can edit the
+   * org.
+   */
   billingEnabled: boolean;
+  /** Whether organization memory is rolled out for this org. */
   memoryEnabled: boolean;
   projectsEnabled: boolean;
+  /** Which tab this route renders; the feed is the primary view. */
   activeTab: TeamTab;
+  /**
+   * Server-derived from the request user agent. Mobile browsers cannot open
+   * the desktop app, so the data-sharing hints give text guidance instead.
+   */
   mobileBrowser: boolean;
+  /** When set (permalink route), the feed anchors on and highlights this item. */
   highlightItemId?: string;
+  /**
+   * Server-rendered archive content for the `digests` tab. Only the digests
+   * route passes it; the archive read is authorization-sensitive and stays on
+   * the server rather than being re-implemented as a client fetch here.
+   */
   digestContent?: ReactNode;
+  /**
+   * The `memory` tab's content: the Memory views and the selected view, built
+   * by `OrganizationMemoryLayout` from the Memory page's own data.
+   */
   memoryContent?: ReactNode;
+  /**
+   * The `transcripts` tab's content: the Sessions, Exports and Access history
+   * views, built by `OrganizationTranscriptsPage` from its own data.
+   */
   transcriptsContent?: ReactNode;
+  /**
+   * Set when the address carries `/organization/<id>?joined=1`. Renders a
+   * one-line confirmation so a join is stated outright rather than inferred
+   * from an org page the viewer has never seen before. The web invite accept
+   * route no longer sets the flag (it lands on `/chat`, CAN-8240).
+   */
   justJoined?: boolean;
+  /**
+   * Members route only: open the invite dialog on arrival (`?invite=1`, from
+   * the post-create redirect or the empty feed's "Invite teammates"), for viewers
+   * who can invite.
+   */
   inviteOnLoad?: boolean;
+  /**
+   * Settings route only: whether outside agents (the hosted MCP servers) are
+   * on for this viewer. Lets an OWNER see the External agents card in
+   * Settings → Policies. Other routes omit it.
+   */
   externalAgentsEnabled?: boolean;
+  /**
+   * Settings route only: AI gateway setup is on for this viewer. Adds the AI
+   * gateway page for owners and admins, and moves gateway configuration out
+   * of Policies.
+   */
   aiGatewayEnabled?: boolean;
 }
+
+/**
+ * Client shell for the team routes. Holds the authoritative
+ * {@link OrganizationDetail} (each settings section's mutations return a fresh
+ * detail) and renders the page header naming the current destination, the
+ * notices, and that destination's content. The settings rail names the
+ * organization, switches between organizations and navigates between
+ * destinations, including each Settings page (`?tab=`). Feed is the
+ * primary view; members and teams are first-class pages so any member can view
+ * them, while management actions stay role-gated inside the Members and Teams
+ * sections.
+ */
 
 export function TeamPage({
   initialDetail,
@@ -96,9 +155,14 @@ export function TeamPage({
   const { accountKey } = useSettingsWorkspaceContext();
   const { renderExternalAgentsPolicy } = useOrganizationSettingsSubtabSlots();
   const { PromotionDialog } = useOrganizationSettingsSlots();
+  // Desktop's settings store keeps the latest detail per organization, so a
+  // tab that is still loading draws this header with current values. Web has
+  // no store and nothing to keep.
   const settingsStore = useOptionalSettingsStoreApi();
   const [detail, setDetailState] = useState<OrganizationDetail>(initialDetail);
   const [personalInviteId, setPersonalInviteId] = useState<string | null>(null);
+  // Promotion keeps this organization id, so router refresh preserves the
+  // shell. Adopt its committed team detail while retaining the open dialog.
   if (
     detail.id === initialDetail.id &&
     detail.isPersonal === true &&
@@ -106,6 +170,11 @@ export function TeamPage({
   ) {
     setDetailState(initialDetail);
   }
+  // The settings rail is published by the persistent organization layout from
+  // server data, so it does not see this client-held detail. When a mutation
+  // changes what the rail shows (the name, or the role that gates Statistics,
+  // Memory, and the billing deep link), refresh the server tree so the rail
+  // catches up. Authorization stays server-side throughout.
   const setDetail = (next: OrganizationDetail): void => {
     const railChanged =
       next.name !== detail.name ||
@@ -118,9 +187,16 @@ export function TeamPage({
     if (railChanged) router.refresh();
   };
 
+  // A personal organization shows only its owner's Feed, Statistics and AI
+  // gateway: no switcher, branding, member counts, or team-management tabs.
+  // Its invite action promotes Personal into an organization.
+  // The server refuses the other routes independently of this shell.
   const personal = detail.isPersonal === true;
   const canEdit = canEditOrg(detail.viewerRole);
 
+  // Each Settings page is its own rail row (`?tab=`). The rail and this page
+  // share one visibility rule; a stale or hidden `?tab=` shows the first
+  // page the viewer gets.
   const settingsSubtabs = visibleOrganizationSettingsSubtabs({
     aiGatewayEnabled,
     viewerRole: detail.viewerRole,
@@ -144,12 +220,17 @@ export function TeamPage({
       ? teamNavItem(activeTab)
       : organizationSettingsSubtabItem(settingsSubtab);
 
+  // Leaving or deleting removes the membership, so the host's organization
+  // switcher re-reads after landing on the index.
   const followMembershipChange = useMembershipChangeFollowUp();
   const afterMembershipRemoved = (): void =>
     followMembershipChange('/organization');
   const refreshPage = (): void => router.refresh();
   const onBillingChanged = refreshPage;
 
+  // The Personal header's invite promotes Personal to a team. The host's
+  // promotion controller owns that flow; a host without one continues on
+  // this organization's web page, which offers the same invite.
   const openPersonalInvite = (): void => {
     if (PromotionDialog !== undefined) {
       setPersonalInviteId(detail.id);
@@ -160,6 +241,9 @@ export function TeamPage({
     );
   };
 
+  // Each page's sole action sits in the page header, so its panel holds only
+  // rows. The shell owns the open state; the sections render the dialog and
+  // the inline form.
   const canInvite = canManageMembers(detail.viewerRole);
   const canCreateTeam = canManageSubTeams(detail.viewerRole);
   const [addingMember, setAddingMember] = useState(inviteOnLoad && canInvite);
@@ -172,6 +256,9 @@ export function TeamPage({
     projectsEnabled,
   );
 
+  // Sections whose page actions read their own state (the Timeline's Live
+  // toggle, the Projects Refresh from GitHub) portal them into this slot,
+  // first in the header's actions.
   const [headerSlot, setHeaderSlot] = useState<HTMLSpanElement | null>(null);
   const headerSlotElement = (
     <span
@@ -222,6 +309,8 @@ export function TeamPage({
           </>
         ) : undefined;
       case 'digests':
+        // Forward link to the cadence settings. The left nav is what moves
+        // around the org, so this never reads as a back link.
         return canEdit ? (
           <SettingsLink
             href={`/organization/${detail.id}/settings`}
@@ -353,6 +442,10 @@ export function TeamPage({
         />
       )}
 
+      {/* The title alone, as on every Settings page (docs/design/pages.md):
+          the rail names the page and its rows explain themselves. A page to
+          read opens in the main window, with no rail naming the
+          organization, so its line does (Personal's header names Personal). */}
       <PageHeader
         inset="none"
         headingLevel={personal ? 'h2' : 'h1'}

@@ -124,6 +124,7 @@ async function leaseForSource(source: GitHubPermissionSource): Promise<{
   if (source === 'oauth') {
     return { grant: await port.lease('gh-cli'), label: 'gh-cli' };
   }
+  // 'any' — resolve whichever source has a token, PAT first then gh CLI.
   const grant = await port.lease('resolved');
   return { grant, label: grant?.source ?? 'none' };
 }
@@ -138,6 +139,11 @@ function missingTokenError(source: GitHubPermissionSource): string {
   return 'No GitHub token found. Add a personal access token in Settings or log in with `gh auth login`.';
 }
 
+/**
+ * Probe the GitHub API using *only* the requested credential source. There
+ * is no fallback to the other source — the Permissions UI shows scopes for
+ * the user's currently-selected auth mode, never a mix.
+ */
 export async function probeGitHubPermissions(
   source: GitHubPermissionSource,
 ): Promise<GitHubPermissionsStatus> {

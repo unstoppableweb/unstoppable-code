@@ -4,6 +4,7 @@ type SidebarDragPreviewProps = ComponentPropsWithoutRef<'div'> & {
   variant?: 'row' | 'workspace' | 'group';
 };
 
+/** The copy of a sidebar row or group carried outside the scrolling rail. */
 export function SidebarDragPreview({
   variant = 'row',
   className,
@@ -23,38 +24,34 @@ export function SidebarDragPreview({
 
 type SidebarDropLineProps = ComponentPropsWithoutRef<'span'> & {
   position: 'before' | 'after';
-  variant: 'worktree' | 'workspace' | 'group' | 'bot';
+  variant: 'worktree' | 'workspace' | 'group';
 };
 
 const DROP_LINE_GEOMETRY = {
-  bot: 'pointer-events-none inset-y-1 z-10 w-0.5',
   worktree: 'pointer-events-none inset-x-1.5 z-10',
   workspace: 'pointer-events-none inset-x-1.5 z-20',
   group: 'inset-x-1',
 } as const;
 
+/** Marks the exact insertion edge of a pending sidebar reorder. */
 export function SidebarDropLine({
   position,
   variant,
   ...props
 }: SidebarDropLineProps): JSX.Element {
   const edge =
-    variant === 'bot'
+    variant === 'group'
       ? position === 'before'
-        ? '-left-px'
-        : '-right-px'
-      : variant === 'group'
-        ? position === 'before'
-          ? 'top-0'
-          : 'bottom-0'
-        : position === 'before'
-          ? '-top-px'
-          : '-bottom-px';
+        ? 'top-0'
+        : 'bottom-0'
+      : position === 'before'
+        ? '-top-px'
+        : '-bottom-px';
   return (
     <span
       {...props}
       aria-hidden="true"
-      className={`absolute ${variant === 'bot' ? '' : 'h-0.5'} rounded-full bg-accent ${DROP_LINE_GEOMETRY[variant]} ${edge}`}
+      className={`absolute h-0.5 rounded-full bg-accent ${DROP_LINE_GEOMETRY[variant]} ${edge}`}
     />
   );
 }
@@ -69,6 +66,7 @@ type SidebarNestingRailProps = Omit<
   rounded?: boolean;
 };
 
+/** Joins adjacent nested sidebar rows while insetting the ends of the rail. */
 export function SidebarNestingRail({
   first,
   last,

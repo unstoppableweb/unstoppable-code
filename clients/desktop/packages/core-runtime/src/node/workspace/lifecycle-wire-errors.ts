@@ -26,20 +26,41 @@ import type {
   WorktreeCreationRefusedError,
 } from '../worktree/create-orchestration';
 
+/*
+ * The A7 mapping of the lifecycle commands: the creates #1, #2 and #21
+ * (W7b-3, CAN-5551), and archive #24, workspace delete #5 and archive restore
+ * #28 (W7b-2a, CAN-5550). Each refusal gets its page's kind, retry and
+ * `data.code`, and always names itself in `details.reason`. A code the
+ * operation's enum lacks is dropped. Kept apart from the one-decision
+ * runner's files (RX2).
+ */
+
 export type CoreLifecycleNamespace =
   | 'core.workspace'
   | 'core.worktree'
   | 'core.archive';
 
+/**
+ * How one operation's page differs from the creates' default. Omitted, a
+ * refresh is of `<namespace>.list` and a revision conflict names both
+ * revisions.
+ */
 export interface CoreLifecycleWireProfile {
   readonly namespace: CoreLifecycleNamespace;
+  /** The resource an `after_refresh` retry names. */
   readonly refreshResource?: string;
+  /**
+   * DP-1: a revision conflict names the resource and the expected revision,
+   * never the stored one, which a read may withhold.
+   */
   readonly withholdStoredRevision?: boolean;
+  /** The archive page names both recovery classes `recovery-required`. */
   readonly oneRecoveryReason?: boolean;
 }
 
 type Retry = 'never' | 'same-key' | 'refresh';
 
+/** The page code suffixes a lifecycle refusal may carry. */
 export type CoreLifecycleCode =
   | 'invalidState'
   | 'notFound'
@@ -57,6 +78,11 @@ export interface CoreLifecycleRefusalShape {
   readonly code?: CoreLifecycleCode;
 }
 
+/**
+ * A host's typed refusal of a lifecycle create, raised outside the keyed
+ * runner (so it never decides whether a reservation is released). `reason`
+ * names it on the wire; the message must already be the one users see.
+ */
 export class CoreLifecycleRefusedError extends Error {
   constructor(
     readonly reason: string,
@@ -83,6 +109,11 @@ const INVALID_STATE_REFRESH: CoreLifecycleRefusalShape = {
   retry: 'refresh',
 };
 
+/**
+ * A worktree create refusal's wire row (CAN-10304), one table for every
+ * host that answers `core.worktree.create`, so the desktop and the daemon
+ * answer each reason alike.
+ */
 const WORKTREE_CREATION_REFUSALS: Readonly<
   Record<WorktreeCreationRefusal, CoreLifecycleRefusalShape>
 > = {
@@ -98,11 +129,13 @@ const WORKTREE_CREATION_REFUSALS: Readonly<
   'read-only-scope': INVALID_STATE,
   'unsupported-workspace': INVALID_STATE,
   'configuration-unavailable': INVALID_STATE_REFRESH,
+  // CAN-10092: retry once one of the Bot's tasks finishes.
   'bot-work-limit': INVALID_STATE_REFRESH,
+  // CAN-10101: the key was released; the same request may run again.
   'bot-work-limit-unreadable': { kind: 'unavailable', retry: 'same-key' },
-  'origin-unchecked': { kind: 'unavailable', retry: 'same-key' },
 };
 
+/** A worktree create refusal, typed for the wire. */
 export function worktreeCreationWireRefusal(
   error: WorktreeCreationRefusedError,
 ): CoreLifecycleRefusedError {
@@ -168,6 +201,7 @@ const REVISION_CONFLICT: CoreLifecycleRefusalShape = {
   code: 'revisionConflict',
 };
 
+/** DP-1's revision conflict: the resource and the expected revision only. */
 function expectedRevisionConflict(
   message: string,
   resource: unknown,
@@ -234,6 +268,8 @@ function classifyCommit(
 function classifyHost(error: Error): Classified | undefined {
   if (error instanceof CoreLifecycleRefusedError)
     return {
+      // Finishing the retained restore needs the same request, not refreshed
+      // parameters; keep that transient retry policy with the Core projection.
       shape:
         error.reason === 'restore-finish-pending'
           ? RETRYABLE_UNAVAILABLE_REFUSAL
@@ -252,6 +288,8 @@ function classifyHost(error: Error): Classified | undefined {
       message: error.message,
       details: { reason: 'index-unavailable' },
     };
+  // CAN-10304: the worktree list, as the index above, so a create refused on
+  // it answers the same typed row on the desktop and the daemon.
   if (error instanceof WorktreeRegistryUnreadableError)
     return {
       shape: { ...PRECONDITION, retry: 'refresh', code: 'invalidState' },
@@ -290,6 +328,7 @@ function retryDirective(
     case 'never':
       return { kind: 'never' };
     case 'same-key':
+      // An inherent operation has no key: its retry is the same request.
       return keyed
         ? { kind: 'same_idempotency_key' }
         : { kind: 'same_request' };
@@ -323,6 +362,11 @@ function pathFreeDetails(
   return kept.length > 0 ? Object.fromEntries(kept) : undefined;
 }
 
+/**
+ * Projects a lifecycle command's failure onto its wire. The original error
+ * stays the runtime cause; an unclassified failure is returned as it is and
+ * the dispatcher answers a redacted `internal`.
+ */
 export function toCoreLifecycleWireError(
   definition: Pick<CanopyInstructionDefinition, 'error' | 'idempotency'>,
   page: CoreLifecycleNamespace | CoreLifecycleWireProfile,

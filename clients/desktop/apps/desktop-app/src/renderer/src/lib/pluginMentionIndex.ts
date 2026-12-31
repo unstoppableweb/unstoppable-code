@@ -7,11 +7,19 @@ import {
 export interface PluginMentionTarget {
   marketplaceId: string;
   pluginName: string;
+  /** User-facing plugin name — the pill's display token in the sent text. */
   label: string;
 }
 
+/**
+ * Per-message index of whole-plugin `@` mentions. Built from the message's
+ * own `file_references` block (kind `plugin`), never from the global plugin
+ * catalog: a bare plugin name such as `figma` is ordinary prose everywhere
+ * except in a message where the user actually dropped the pill.
+ */
 export interface PluginMentionIndex {
   aliases: Map<string, PluginMentionTarget>;
+  /** Longest-first matcher over every alias, bounded by non-word characters. */
   pattern: RegExp;
 }
 

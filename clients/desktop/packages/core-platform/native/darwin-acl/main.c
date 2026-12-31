@@ -15,6 +15,7 @@ static int attributes(int fd, struct attrlist *query, void *buffer,
     return fgetattrlist(fd, query, buffer, size, (unsigned int)options);
 }
 
+/* No runtime injection or fault selection in the product executable. */
 static const struct acl_operations real_operations = {
     malloc, free, filesec_init, filesec_free, filesec_set_property,
     fstatx_np, fchmodx_np, filesec_query_property, filesec_get_property,

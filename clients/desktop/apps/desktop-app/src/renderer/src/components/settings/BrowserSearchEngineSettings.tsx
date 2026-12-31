@@ -56,6 +56,7 @@ function selectSearchPreferences(
 
 const NO_ENGINES: readonly BrowserSearchEngine[] = [];
 
+/** The menu item that opens the form for an engine of your own. */
 const ADD_ENGINE_VALUE = '__add-search-engine__';
 
 function engineOptions(
@@ -90,6 +91,19 @@ function engineOptions(
   ];
 }
 
+/**
+ * Settings › Browser › Search engine, as in Chrome: the engine the address
+ * bar searches with when what was typed is not a URL. "Add your own…" at the
+ * end of its menu opens a name and URL form in a dialog; engines of your
+ * own list under the row, each with remove. Rows of the Browser group.
+ *
+ * Every save writes the engine in use and the whole list of your own
+ * engines. The rows keep their own copy of what the host has stored and
+ * build each save on it, never on the Browser store: that store follows
+ * every preference broadcast, and one that held stand-ins would make the
+ * next save erase the stored engines. Until the stored values are read the
+ * row shows no engine and takes no change.
+ */
 export function BrowserSearchEngineRows(): JSX.Element {
   const {
     value: stored,
@@ -113,6 +127,7 @@ export function BrowserSearchEngineRows(): JSX.Element {
   const applySearchPreferences = useBrowserStore(
     (state) => state.applySearchPreferences,
   );
+  // The address bar searches with what these rows show.
   useEffect(() => {
     if (stored !== null) applySearchPreferences(stored);
   }, [applySearchPreferences, stored]);
@@ -122,6 +137,8 @@ export function BrowserSearchEngineRows(): JSX.Element {
   const [urlTemplate, setUrlTemplate] = useState('');
   const [addError, setAddError] = useState<string | null>(null);
 
+  // `change` is given what the host has stored and answers with what to
+  // save: the rows build nothing on a copy that could be out of date.
   const save = useCallback(
     (change: (held: SearchPreferences) => SearchPreferences): void => {
       const held = current();
@@ -130,6 +147,8 @@ export function BrowserSearchEngineRows(): JSX.Element {
       setSaveError(null);
       void saveStored(next, next).then((result) => {
         if (result.saved) return;
+        // The rows are back on what is stored. A reply that held stand-ins
+        // has no error of its own.
         if (result.error === null) {
           setSaveError({ error: SAVE_FAILED });
           return;
@@ -175,6 +194,7 @@ export function BrowserSearchEngineRows(): JSX.Element {
       return;
     }
     const id = `custom-${crypto.randomUUID()}`;
+    // A new engine is the one you meant to search with.
     const engine = { id, name: trimmedName, urlTemplate: urlTemplate.trim() };
     save((held) => ({
       inAppBrowserSearchEngineId: id,
@@ -189,6 +209,7 @@ export function BrowserSearchEngineRows(): JSX.Element {
   const handleDelete = useCallback(
     (id: string): void => {
       save((held) => ({
+        // Deleting the engine in use goes back to Google.
         inAppBrowserSearchEngineId:
           id === held.inAppBrowserSearchEngineId
             ? DEFAULT_BROWSER_SEARCH_ENGINE_ID
@@ -228,6 +249,8 @@ export function BrowserSearchEngineRows(): JSX.Element {
               data-testid="settings-browser-search-engine-select"
               options={engineOptions(customSearchEngines, !atLimit)}
               value={activeEngine === null ? null : activeEngine.id}
+              // With no engine from the host the dropdown is empty, where it
+              // would otherwise draw its first option as the value.
               placeholder=""
               disabled={activeEngine === null || saving}
               onValueChange={handleChoose}
@@ -329,6 +352,7 @@ export function BrowserSearchEngineRows(): JSX.Element {
               }}
             />
           </FormField>
+          {/* One message for the form: it may be about the name or the URL. */}
           {addError !== null && (
             <FieldError
               id="settings-browser-search-engine-error"

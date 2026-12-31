@@ -39,6 +39,7 @@ const runtimeModelFamilyMetadataSchema = z
   .passthrough();
 const runtimeModelFamilyMetadata = new Map<string, ModelFamilyMetadata>();
 
+/** Replace the browser-process family lookup from validated registry entries. */
 export function replaceModelFamilyMetadata(entries: readonly unknown[]): void {
   runtimeModelFamilyMetadata.clear();
   for (const entry of entries) {
@@ -53,6 +54,7 @@ export function replaceModelFamilyMetadata(entries: readonly unknown[]): void {
   }
 }
 
+/** Read declared family metadata without parsing or inferring from a model id. */
 export function getModelFamilyMetadata(
   model: string,
 ): ModelFamilyMetadata | undefined {
@@ -145,6 +147,7 @@ export const codexModelEntrySchema = z
   })
   .strict();
 
+/** Runtime registry entries may carry validated gateway routing metadata. */
 export const runtimeClaudeModelEntrySchema = z
   .object({
     ...runtimeCommonModelFields,
@@ -153,6 +156,7 @@ export const runtimeClaudeModelEntrySchema = z
   })
   .strict();
 
+/** Runtime registry entries may carry validated gateway routing metadata. */
 export const runtimeCodexModelEntrySchema = z
   .object({
     ...runtimeCommonModelFields,
@@ -288,6 +292,10 @@ export interface NormalizedModelPackageConfig {
   modelAliases: Record<string, string>;
 }
 
+/**
+ * Validate package-owned model metadata and apply native-section harness
+ * defaults. API-only gateway models are merged separately at runtime.
+ */
 export function parseModelPackageConfig(
   input: unknown,
 ): NormalizedModelPackageConfig {

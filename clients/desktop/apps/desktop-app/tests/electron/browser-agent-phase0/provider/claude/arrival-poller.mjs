@@ -1,5 +1,12 @@
+// Timestamps capture arrivals by polling the received-item counter. The
+// capture recorder keeps no wall-clock times, so this is the only arrival
+// evidence; resolution is the polling interval.
 import { performance } from 'node:perf_hooks';
 
+/**
+ * @param {{ snapshot: () => { counts: { received: number } } }} capture
+ * @param {{ intervalMs?: number, now?: () => number }} [options]
+ */
 export function startArrivalPoller(
   capture,
   { intervalMs = 25, now = () => performance.now() } = {},
@@ -16,6 +23,7 @@ export function startArrivalPoller(
   };
   const timer = setInterval(tick, intervalMs);
   return {
+    /** Arrival times in received order (index 1 = first item of this window). */
     arrivals: () => arrivals.map((entry) => ({ ...entry })),
     flush: tick,
     stop() {

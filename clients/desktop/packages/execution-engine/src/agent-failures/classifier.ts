@@ -114,6 +114,23 @@ function readHttpStatus(record: RecordValue): number | undefined {
 function providerHttpStatuses(
   context: AgentFailureClassificationContext,
 ): number[] {
+  // Terminal-first is ABSOLUTE, not "the terminal status is also in the list".
+  // Callers consume this with `.includes()` in a fixed priority order
+  // (401 -> 429 -> 5xx), so a buffered status merely sitting alongside the
+  // terminal one still wins whenever it ranks higher. A turn can record a
+  // failure it then RECOVERED from, and that value must never speak for the
+  // failure that actually ended the turn — in either direction:
+  //
+  //   - buffered 429 + terminal 503 would classify as a usage limit, hiding a
+  //     genuine transient failure and suppressing auto-retry;
+  //   - buffered 502 + terminal 429 would classify as transient, dropping the
+  //     usage-limit banner and `resets_at` and driving billed, non-idempotent
+  //     work straight back into the rate limit.
+  //
+  // So: collect the terminal error's statuses and the buffered ones into
+  // SEPARATE lists, and return the buffered list only when the terminal error
+  // yields nothing at all — which is exactly the case where a buffered
+  // `turn.failed` / `result` event IS the terminal signal.
   const collect = (target: number[], value: unknown): void => {
     if (!isRecord(value)) return;
     const status = readHttpStatus(value);
@@ -123,6 +140,13 @@ function providerHttpStatuses(
   const terminalStatuses: number[] = [];
   const bufferedStatuses: number[] = [];
 
+  // The terminal error must be read with the SAME shape handling the buffered
+  // loop below uses: unwrap the `{type:'codex', event:{...}}` envelope and
+  // descend into the nested `.error` record. The terminal error is very often
+  // literally `events[events.length - 1]` (see `transient-error-retry-service`),
+  // so reading only its top level would miss a structured nested status,
+  // leave `terminalStatuses` empty, and hand the decision back to the buffered
+  // pass — reinstating the stale-signal precedence this whole split removes.
   const collectFailureStatuses = (target: number[], value: unknown): void => {
     if (!isRecord(value)) return;
     const inner =
@@ -155,6 +179,10 @@ function providerHttpStatuses(
       stringsFrom(values)
         .map((message) => CODEX_UNEXPECTED_STATUS_PATTERN.exec(message)?.[1])
         .find((value): value is string => value !== undefined);
+    // Codex reports most failures as `unexpected status NNN: <body>` text
+    // rather than a numeric field, so the message parse is the primary source
+    // for this provider. It is applied to each side independently so the
+    // terminal-vs-buffered split above still holds.
     if (terminalStatuses.length === 0) {
       const terminalMessageStatus = findStatus([context.error]);
       if (terminalMessageStatus !== undefined) {
@@ -172,6 +200,42 @@ function providerHttpStatuses(
   return terminalStatuses.length > 0 ? terminalStatuses : bufferedStatuses;
 }
 
+/**
+ * Provider-agnostic (CAN-2413 review round 2). Both harnesses may strip response
+ * details; main restores Codex proxy evidence and narrowly qualifying Claude
+ * refusals before classification. Bare 402 text supplies a proxy code here
+ * only for the hosted refusals whose copy is Canopy's own
+ * ({@link readHostedRefusalCode}); live marked responses and stored
+ * transcripts remain supported.
+ *
+ * This was previously gated to `codex`, which meant a Claude turn routed
+ * through AI Credits could receive the identical hosted marked 402 and never
+ * reach `credits_depleted`. The renderer surfaces did not care — the banner and
+ * the transcript notice both read the marker directly — but pipeline and
+ * `builtin/agent-prompt` recoverable-pause handling key off the CLASSIFICATION,
+ * so a Claude credit exhaustion failed as an ordinary error instead of pausing
+ * recoverably. The hosted route emits the marker for both providers, so the
+ * gate was describing the old world.
+ *
+ * Widening is safe because of WHERE this is consumed: the caller runs the
+ * `canopyProxyFailureCode` branches only AFTER the authentication and
+ * usage-limit branches, so a real Claude auth failure or 429 still wins, and
+ * the `CANOPY_AI_CREDITS_PROXY` marker is specific enough that no ordinary
+ * provider error text matches it.
+ *
+ * ONE PRE-EXISTING CLAUDE SHAPE DOES CHANGE, deliberately. Claude AI-Credits
+ * turns point `ANTHROPIC_BASE_URL` straight at the hosted proxy route (the
+ * local loopback proxy is Codex-only), so a hosted 502 carrying
+ * `proxy_internal_error` is reachable for Claude. It now hits the `SUPPRESS`
+ * branch instead of falling through to `TRANSIENT_HTTP_STATUSES` → `http_5xx`,
+ * which means it is no longer eligible for `transient-error-retry-service`
+ * auto-retry. That is the intended outcome: `proxy_internal_error` is an
+ * AMBIGUOUS-delivery failure, so the turn may already have been billed, and
+ * silently re-dispatching it would double-charge. `upstream_unavailable` — the
+ * majority recoverable 502 — still maps to `provider_temporarily_unavailable`
+ * and still auto-retries, so ordinary transient recovery is unaffected.
+ * Both halves are pinned by tests below.
+ */
 function readCanopyProxyFailureCode(
   strings: readonly string[],
 ): string | undefined {
@@ -181,6 +245,16 @@ function readCanopyProxyFailureCode(
   return marked?.match(CANOPY_PROXY_CODE_PATTERN)?.[1];
 }
 
+/**
+ * The hosted 402 refusals whose copy is Canopy's own, by the proxy code each
+ * stands for. The Claude harness drops the marked body and renders only
+ * `API Error: 402 <message>`, and the pipeline step runner (the cloud runner's
+ * included) has no route evidence to restore it as desktop main does for a
+ * chat. So a 402 carrying exactly one of these messages restores its code:
+ * no provider sends this text, so the exact copy with the status is the
+ * evidence. Without it a cloud run's spend cap (CAN-6881) failed the step
+ * instead of pausing it.
+ */
 const HOSTED_402_REFUSALS: ReadonlyArray<
   readonly [message: string, code: string]
 > = [
@@ -282,15 +356,33 @@ function result(
   };
 }
 
+/**
+ * The signals the branch chain decides from, collected from ONE source — either
+ * the terminal error or the buffered events, never both at once.
+ */
 interface ClassificationSignals {
   records: RecordValue[];
   topLevelRecords: RecordValue[];
   strings: string[];
+  /**
+   * Terminal-error strings only. Empty in the buffered pass, because the
+   * branches that read it are deliberately scoped to the failure that ended the
+   * turn and must not match text buffered earlier.
+   */
   errorStrings: string[];
   statuses: number[];
   canopyProxyFailureCode: string | undefined;
 }
 
+/**
+ * "Recognized, and deliberately NOT a classification."
+ *
+ * Distinct from `null`, which means "nothing here was recognized at all". The
+ * difference is load-bearing: a terminal `invalid_request` /
+ * `proxy_internal_error` must stop classification outright rather than fall
+ * through to the buffered pass, or a stale buffered signal would classify a
+ * failure the terminal error already told us to leave alone.
+ */
 const SUPPRESS = 'suppress';
 type ClassificationOutcome =
   | AgentFailureClassification
@@ -324,9 +416,27 @@ export function classifyAgentFailure(
   const values = [...(context.events ?? []), context.error].filter(
     (value) => value !== undefined,
   );
+  // Detail, not decision. The human-readable message and `resets_at` are drawn
+  // from the WHOLE turn, so a terminal error that carries the signal but not the
+  // detail — a 429 whose `resets_at` arrived on an earlier event — still renders
+  // fully. Only the DECISION is terminal-first.
   const diagnostic = diagnosticMessage(values);
   const resetsAt = readResetValue(recordsFrom(values));
 
+  // Terminal-first, applied to EVERY signal rather than only to statuses and
+  // proxy codes. A turn can record a failure it then RECOVERED from — a
+  // buffered `usageLimitExceeded`, `serverOverloaded`, `overloaded_error`, a
+  // stale status, a stale proxy code — and none of those may speak for the
+  // failure that actually ended the turn. Getting this wrong is not cosmetic:
+  // it either hides a genuine transient failure behind a stale usage limit
+  // (dropping the banner and auto-retry), or makes a terminal permanent failure
+  // look transient and drives billed, non-idempotent work straight back into
+  // the wall that just rejected it.
+  //
+  // The buffered pass runs only when the terminal error contained nothing
+  // recognizable — which is exactly the case where a buffered `turn.failed` /
+  // `error` / `result` event IS the terminal signal, or where there is no
+  // terminal error object at all.
   const terminalSignals = buildSignals(
     context,
     context.error === undefined ? [] : [context.error],
@@ -342,6 +452,13 @@ export function classifyAgentFailure(
   if (terminalOutcome === SUPPRESS) return null;
   if (terminalOutcome !== null) return terminalOutcome;
 
+  // The terminal error produced no classification, but if it carried a
+  // definitive signal — an HTTP status or a proxy failure code — then why the
+  // turn ended is already accounted for, and a buffered signal must not
+  // override it. Without this, a terminal permanent failure (say a 400) would
+  // fall through to a buffered `serverOverloaded` and be classified transient,
+  // which is precisely how billed, non-idempotent work gets auto-retried into a
+  // wall that already refused it.
   if (isDefinitiveTerminalSignal(terminalSignals)) {
     return null;
   }
@@ -366,6 +483,13 @@ function isDefinitiveTerminalSignal(signals: ClassificationSignals): boolean {
   );
 }
 
+/**
+ * Whether the error that ended a turn carries a definitive signal: an HTTP
+ * status or an AI Credits proxy code. {@link classifyAgentFailure} never lets
+ * buffered events explain such a failure, even when it leaves the failure
+ * unclassified, and callers with a fallback of their own must follow the same
+ * rule.
+ */
 export function hasDefinitiveTerminalFailureSignal(
   context: Pick<AgentFailureClassificationContext, 'provider' | 'error'>,
 ): boolean {
@@ -403,6 +527,7 @@ function classifySignals(
     canopyProxyFailureCode,
   } = signals;
 
+  // Authentication has highest precedence.
   if (
     context.provider === 'claude' &&
     records.some(
@@ -465,6 +590,7 @@ function classifySignals(
     );
   }
 
+  // Native provider usage limits are distinct from general transient errors.
   if (
     context.provider === 'claude' &&
     records.some(
@@ -568,6 +694,14 @@ function classifySignals(
     );
   }
 
+  // Canopy AI Credits proxy failures are classified AFTER the authentication
+  // and usage-limit branches. The marker is matched against every buffered
+  // string in the turn, so a proxy failure recorded earlier in a turn that
+  // ultimately died on a real 429 / usageLimitExceeded must not shadow the
+  // genuine limit — that would drop the usage-limit banner and `resets_at`,
+  // and make the turn eligible for transient auto-retry straight back into the
+  // rate limit. It still precedes the generic capacity/5xx/connection branches
+  // below, which is what the structured code is here to disambiguate.
   if (canopyProxyFailureCode === 'credentials_unavailable') {
     return result(
       context,
@@ -586,8 +720,14 @@ function classifySignals(
   }
   if (
     canopyProxyFailureCode === 'no_billing_source' ||
+    // A session's credit ceiling, such as a cloud workflow run's spend cap
+    // (CP-68): the same terminal-until-topped-up limit, so a workflow step
+    // pauses for it instead of failing.
     canopyProxyFailureCode === 'session_budget_exhausted'
   ) {
+    // Credit exhaustion is terminal until the user adds a billing source. It
+    // deliberately maps to usage-limit handling, never the transient kind
+    // that the main-process retry service automatically re-dispatches.
     return result(
       context,
       'provider_usage_limit',
@@ -599,12 +739,23 @@ function classifySignals(
   if (
     canopyProxyFailureCode === 'invalid_request' ||
     canopyProxyFailureCode === 'proxy_internal_error' ||
+    // The work owner is an organization the user has left (CAN-3462). No
+    // retry can succeed until the user is back in it or moves the work, so
+    // it is never eligible for transient auto-retry.
     canopyProxyFailureCode === 'work_owner_not_member' ||
+    // A proxy or security app on the user's computer cut the loopback
+    // (CAN-9084). The restored event keeps Codex's
+    // `responseStreamDisconnected`, which would otherwise read as transient,
+    // and a retry goes through the same app and is cut again.
     canopyProxyFailureCode === 'local_connection_interrupted'
   ) {
+    // Recognized and deliberately unclassified — NOT "nothing found here".
+    // Returning plain `null` would let the buffered pass run and classify from
+    // a stale signal the terminal error already ruled out.
     return SUPPRESS;
   }
 
+  // Capacity, overload, provider 5xx, and recognized connection failures.
   if (
     context.provider === 'codex' &&
     strings.some((message) =>

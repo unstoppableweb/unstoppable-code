@@ -11,6 +11,7 @@ export interface ResolveClaudeWorkerPermissionInput {
   readonly permission?: ClaudeLaunchPermission;
 }
 
+/** One tool name or permission rule: never empty, multi-line or a list. */
 const TOOL_ENTRY = /^[^\0\r\n,]{1,512}$/;
 
 type PermissionMode = NonNullable<ClaudeLaunchPermission['permissionMode']>;
@@ -43,6 +44,11 @@ function refuse(reason: string): never {
 const isRecord = (v: unknown): v is object =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 
+/**
+ * Reads `key` once as an own data property. Inherited values are not
+ * explicit (undefined); an accessor is refused, so the value cannot change
+ * between validation and use.
+ */
 function ownValue(obj: object, key: string): unknown {
   const desc = Reflect.getOwnPropertyDescriptor(obj, key);
   if (desc === undefined) return undefined;
@@ -51,6 +57,7 @@ function ownValue(obj: object, key: string): unknown {
   return desc.value;
 }
 
+/** Snapshots a tool list (validated copy); `null` and malformed lists fail. */
 function toolList(
   obj: object,
   key: keyof ToolLists,
@@ -68,6 +75,14 @@ function toolList(
   return Object.freeze(copy);
 }
 
+/**
+ * Derives native Claude CLI permissions from B2 approval mode, `planMode`,
+ * and optional explicit overrides. `ask` and `planMode` never map to
+ * `bypassPermissions`; only an explicit bypass under an explicit
+ * `full-access` does. Every field is read once from own data properties
+ * (inherited values are ignored, accessors refused) and the snapshot is
+ * validated; explicit invalid values (including `null`) are refused.
+ */
 export function resolveClaudeWorkerPermission(
   input: ResolveClaudeWorkerPermissionInput = {},
 ): ClaudeLaunchPermission {

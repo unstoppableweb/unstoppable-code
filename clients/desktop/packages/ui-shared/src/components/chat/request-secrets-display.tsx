@@ -1,6 +1,17 @@
 import type { JSX, ReactNode } from 'react';
 import { KeyIcon } from '../../icons/AppIcons';
 
+/*
+ * The transcript's RequestSecrets row: what was asked and, once settled,
+ * "Provided N of M" with one chip per name. It reads only the names in the
+ * call and the tool result's metadata, which never holds a value.
+ */
+
+/**
+ * Whether a tool name is RequestSecrets under any provider's name: Claude's
+ * `mcp__<ns>_ui__RequestSecrets`, Codex's `<ns>_request_secrets`, a Cursor
+ * title, or the bare display name.
+ */
 export function isRequestSecretsToolName(
   toolName: string | null | undefined,
 ): boolean {
@@ -56,6 +67,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** A RequestSecrets result's names and states, or null when it isn't one. */
 export function parseRequestSecretsResult(
   text: string | null | undefined,
 ): RequestSecretsResultView | null {
@@ -88,6 +100,7 @@ export function parseRequestSecretsResult(
   return { status, secrets };
 }
 
+/** "Provided 3 of 4", "Declined", "Expired" or "Cancelled". */
 export function requestSecretsStatusLabel(
   result: RequestSecretsResultView,
 ): string {
@@ -146,6 +159,10 @@ function NameChip({
   );
 }
 
+/**
+ * The row label: "Requested secrets" with the requested names, or, with a
+ * result, its status and each name's state.
+ */
 export function RequestSecretsRowLabel({
   input,
   resultText,
@@ -193,6 +210,7 @@ export function RequestSecretsRowLabel({
   );
 }
 
+/** Input-only display, for rows without a result yet and summaries. */
 export function requestSecretsToolDisplay(input: string): {
   icon: JSX.Element;
   label: ReactNode;

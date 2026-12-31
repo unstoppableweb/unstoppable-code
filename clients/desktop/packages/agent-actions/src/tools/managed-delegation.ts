@@ -19,6 +19,19 @@ import type { AgentActionCall } from '../surface/family';
 import { AGENT_ACTION_TOOL_DISPLAY_NAMES } from '../tool-keys';
 import type { AgentActionToolResult, AgentJsonSchema } from './definition';
 
+/*
+ * The managed delegation tools a host offers over the agent-actions MCP
+ * server (cloud delegation contract, section 2.2): DelegateTask,
+ * GetDelegateOutput, InspectDelegate, ListDelegates, StopDelegate and
+ * MessageDelegate for a chat that may delegate, and RequestSteering for a
+ * delegate. Both harnesses reach them over MCP, so they advertise the
+ * Claude-shaped schemas; DelegateTask still accepts Codex field names. The
+ * schemas offer only what every host behind this surface runs: background
+ * delegates in the calling chat's shared workspace, read-only or with the
+ * caller's own write access, on a logical model.
+ */
+
+/** The tool keys of the managed delegation family. */
 export const MANAGED_DELEGATION_TOOL_KEYS = [
   'delegate_task',
   'get_delegate_output',
@@ -32,6 +45,7 @@ export const MANAGED_DELEGATION_TOOL_KEYS = [
 export type ManagedDelegationToolKey =
   (typeof MANAGED_DELEGATION_TOOL_KEYS)[number];
 
+/** The tools a chat that may delegate is offered. */
 export const MANAGED_DELEGATION_PARENT_TOOL_KEYS = [
   'delegate_task',
   'get_delegate_output',
@@ -166,6 +180,12 @@ export const MANAGED_DELEGATION_JSON_SCHEMAS: Readonly<
 
 const names = AGENT_ACTION_TOOL_DISPLAY_NAMES;
 
+/**
+ * The description of each managed delegation tool. Wording follows the
+ * desktop tools, less what this surface doesn't offer (foreground runs,
+ * isolated worktrees, explicit capabilities, nested delegates). Delegation
+ * stays on request only, desktop's default mode.
+ */
 export function managedDelegationToolDescription(
   key: ManagedDelegationToolKey,
 ): string {
@@ -194,6 +214,11 @@ export function managedDelegationToolDescription(
   }
 }
 
+/**
+ * The standing guidance a chat with the delegation tools follows: the
+ * completion workflow, as desktop gives a root chat
+ * (`buildManagedDelegationToolPrompt`).
+ */
 export function managedDelegationInstructions(brand: AgentActionBrand): string {
   return [
     `Managed delegation (when this chat has ${names.delegate_task}):`,
@@ -226,6 +251,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * DelegateTask's input as a spawn request: Claude field names, or Codex
+ * ones (`task_name`, `message`) from a Codex parent that kept its desktop
+ * habits.
+ */
 export function parseDelegateTaskInput(
   input: unknown,
 ): AgentDelegationResult<AgentDelegationSpawnRequest> {
@@ -234,6 +264,13 @@ export function parseDelegateTaskInput(
     : parseClaudeDelegationSpawn(input);
 }
 
+/**
+ * The parts of a valid spawn request this surface doesn't run, refused with
+ * `capability_unavailable` rather than quietly dropped (security addendum,
+ * section 4.1): foreground runs, isolated worktrees, explicit capabilities,
+ * capability discovery, nested delegates, Feed hand-off and write grants
+ * narrower than the caller's own.
+ */
 export function unsupportedSpawnField(
   request: AgentDelegationSpawnRequest,
 ): string | null {
@@ -300,6 +337,11 @@ function delegationIdOf(input: unknown): string | undefined {
     : undefined;
 }
 
+/**
+ * Runs one managed delegation tool over the host's port. Results are the
+ * delegation result envelope desktop's tools return: `{ ok: true, value }`
+ * or `{ ok: false, error }` with an `AgentDelegationErrorCode`.
+ */
 export async function executeManagedDelegationTool<H>(
   key: ManagedDelegationToolKey,
   rawArgs: unknown,

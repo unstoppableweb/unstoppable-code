@@ -6,12 +6,30 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { clearPrMergeProgressFeed } from './pr-merge-progress';
 
+/**
+ * Main-process aggregator for the PR-creation feed (CAN-1528 L2).
+ *
+ * The desktop renderer accumulates `PrCreationProgressEvent`s into the
+ * githubStore's `creationProgress` map; the portal has no renderer, so this
+ * registry mirrors that reducer main-side and exposes the accumulated feed to
+ * `refreshPullRequestState`, which projects it as
+ * `RemoteControlPullRequestState.creationProgress`.
+ *
+ * State is per-window-of-work runtime state on the Electron main process —
+ * intentionally not persisted (a restart mid-creation also drops the
+ * renderer's copy).
+ */
+
 const progressByKey = new Map<string, RemoteControlPrCreationProgress>();
 
 function progressKey(projectId: string, worktreeId: string): string {
   return `${projectId}/${worktreeId}`;
 }
 
+/**
+ * Reset the feed when a PR creation starts. Mirrors the renderer's
+ * unconditional reset in `githubStore.createPr`.
+ */
 export function beginPrCreationProgress(
   projectId: string,
   worktreeId: string,
@@ -23,6 +41,7 @@ export function beginPrCreationProgress(
   });
 }
 
+/** Clear an in-flight feed on cancellation. */
 export function cancelPrCreationProgress(
   projectId: string,
   worktreeId: string,
@@ -30,6 +49,12 @@ export function cancelPrCreationProgress(
   progressByKey.delete(progressKey(projectId, worktreeId));
 }
 
+/**
+ * Append one progress event. The phase transition rules mirror the renderer
+ * reducer in `githubStore` exactly: per-repo terminal (`done`/`error` with a
+ * repoName) and `skipped` events do not override the overall phase, and a
+ * global `done` after any per-repo error keeps the feed in `error`.
+ */
 export function recordPrCreationProgress(event: PrCreationProgressEvent): void {
   const key = progressKey(event.projectId, event.worktreeId);
   const existing = progressByKey.get(key);
@@ -54,6 +79,7 @@ export function recordPrCreationProgress(event: PrCreationProgressEvent): void {
   progressByKey.set(key, { steps, currentPhase });
 }
 
+/** Read the accumulated feed for the worktree, if any. */
 export function getPrCreationProgress(
   projectId: string,
   worktreeId: string,
@@ -61,6 +87,11 @@ export function getPrCreationProgress(
   return progressByKey.get(progressKey(projectId, worktreeId));
 }
 
+/**
+ * Drop a settled successful feed, or a stale error feed once a refresh proves
+ * every repo has a PR. Returns whether the refreshed payload must carry an
+ * explicit null tombstone so remote clients remove their remembered feed.
+ */
 export function clearStalePrCreationProgress(
   projectId: string,
   worktreeId: string,
@@ -100,6 +131,11 @@ export function clearStalePrCreationProgress(
   return false;
 }
 
+/**
+ * Drop every map entry for a worktree. Called from the worktree-data cleanup
+ * path so deleted worktrees do not pin a leftover feed in this module map for
+ * the process lifetime.
+ */
 export function clearRemoteControlPrTracking(
   projectId: string,
   worktreeId: string,

@@ -14,22 +14,31 @@ export type FeedbackDiagnosticsState =
   | { status: 'idle' }
   | { status: 'preparing' }
   | { status: 'ready'; snapshot: FeedbackDiagnosticsSnapshot }
+  /** `too-large`: the host could not fit them; any other failure is `other`. */
   | { status: 'failed'; reason: 'too-large' | 'other' }
   | { status: 'expired' };
 
 export interface FeedbackDiagnostics {
   readonly state: FeedbackDiagnosticsState;
+  /** The current snapshot, preparing one when none exists. */
   readonly ensure: (scope: {
     context: FeedbackReportContext;
     error?: FeedbackReportError;
-    includeCrashReport?: boolean;
   }) => Promise<FeedbackDiagnosticsSnapshot>;
+  /** Unchecking diagnostics: forgets and releases the snapshot. */
   readonly discard: () => void;
+  /** A host call said this snapshot is gone. A replacement is never expired. */
   readonly markExpired: (snapshotId: string) => void;
 }
 
+/** setTimeout overflows past this; a snapshot lives far less. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
+/**
+ * One prepared archive per dialog opening, so inspection, Save a copy and
+ * submission all use the same bytes. Expiry never prepares a replacement on
+ * its own: the person has to ask, because they may have inspected the old one.
+ */
 export function useFeedbackDiagnostics(
   client: FeedbackReportClient,
 ): FeedbackDiagnostics {
@@ -38,6 +47,7 @@ export function useFeedbackDiagnostics(
   });
   const current = useRef<FeedbackDiagnosticsSnapshot | null>(null);
   const inFlight = useRef<Promise<FeedbackDiagnosticsSnapshot> | null>(null);
+  // Bumped whenever an in-flight result stops being wanted.
   const generation = useRef(0);
   const expiryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 

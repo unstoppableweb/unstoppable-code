@@ -9,6 +9,10 @@ import {
   type ManagedDelegationRouteAvailability,
 } from '@canopy/protocol/delegation/model-policy';
 
+/**
+ * Cursor picks the concrete model for this choice, so it can't be held to a
+ * Selected models allowlist.
+ */
 const AUTO_MODEL_IDS: readonly string[] = ['cursor-default'];
 const AUTO_MODEL_REASON =
   'The provider chooses the model, so it can’t be limited to selected models.';
@@ -90,6 +94,7 @@ function billingGroupFor(groupId: string): ManagedDelegationPolicyBillingGroup {
   };
 }
 
+/** One configured model entry fed into the pure policy catalog builder. */
 export interface DelegationPolicyCatalogModelInput {
   readonly id: string;
   readonly label: string;
@@ -103,11 +108,13 @@ export interface DelegationPolicyCatalogModelInput {
   readonly isRawOpenCodeModel?: boolean;
 }
 
+/** Cached account availability state for a provider harness. */
 export interface DelegationPolicyRouteState {
   readonly availability: ManagedDelegationRouteAvailability;
   readonly reason?: string;
 }
 
+/** Pure facts source for building the Allowed models policy catalog. */
 export interface DelegationModelPolicyCatalogSource {
   readonly models: readonly DelegationPolicyCatalogModelInput[];
   readonly hasAnthropicApiKey: boolean;
@@ -150,6 +157,7 @@ function defaultVendorFor(
   return undefined;
 }
 
+/** Side-effect free policy catalog builder shared by daemon and desktop. */
 export function buildDelegationModelPolicyCatalog(
   source: DelegationModelPolicyCatalogSource,
 ): ManagedDelegationPolicyCatalog {

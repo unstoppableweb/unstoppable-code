@@ -5,10 +5,19 @@ import type {
 
 import type { CanopyDispatcherStreamHandlerMap } from '../../runtime/types';
 
+/*
+ * `worker.codeGraph.events` (CAN-9073): one host's worktree graph build
+ * status. A stream opens with every worktree building now, then gets each
+ * change. Closing a stream only unsubscribes; it never cancels builds.
+ */
+
 export type CodeGraphBuildStatusEvent = WorkerCodeGraphEventsItem;
 
+/** The statuses one host's build scheduler reports, as the stream serves them. */
 export interface CodeGraphBuildStatusEventSource {
+  /** Every worktree whose build is running now. */
   building(): CodeGraphBuildStatusEvent[];
+  /** Calls `listener` with each status change; returns the unsubscribe. */
   subscribe(listener: (event: CodeGraphBuildStatusEvent) => void): () => void;
 }
 
@@ -21,6 +30,7 @@ export interface WorkerCodeGraphStatusStreamHandlers {
   >;
 }
 
+/** `worker.codeGraph.events` over one host's build statuses (CAN-9073). */
 export function createWorkerCodeGraphStatusStreamHandlers(
   source: CodeGraphBuildStatusEventSource,
 ): WorkerCodeGraphStatusStreamHandlers {
@@ -36,6 +46,8 @@ export function createWorkerCodeGraphStatusStreamHandlers(
         }
         let unsubscribe = (): void => undefined;
         unsubscribe = source.subscribe((event): void => {
+          // The sink refuses items once the stream has ended, including when
+          // a slow client overflows its buffer.
           if (sink.emit(event) === null) unsubscribe();
         });
         return Promise.resolve(unsubscribe);
@@ -44,6 +56,11 @@ export function createWorkerCodeGraphStatusStreamHandlers(
   };
 }
 
+/**
+ * Keeps one scheduler's worktree build statuses and fans each change out to
+ * any number of subscribers. Scheduler keys are `${workspaceId}/${worktreeId}`;
+ * any other key, such as a workspace base graph's, is not a worktree status.
+ */
 export function createCodeGraphBuildStatusEvents(): CodeGraphBuildStatusEventSource & {
   record(key: string, status: CodeGraphBuildStatusEvent['status']): void;
 } {
@@ -64,7 +81,9 @@ export function createCodeGraphBuildStatusEvents(): CodeGraphBuildStatusEventSou
       for (const listener of [...listeners]) {
         try {
           listener(event);
-        } catch {}
+        } catch {
+          // A failing subscriber never stops the others or the scheduler.
+        }
       }
     },
     building: () => [...building.values()],

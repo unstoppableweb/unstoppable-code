@@ -1,3 +1,9 @@
+/**
+ * Promise-chain keyed async lock: operations for the same key run strictly in
+ * FIFO order; different keys run independently. Shared by the chat-archive and
+ * archived-container stores so the subtle release/cleanup sequencing lives in
+ * exactly one place.
+ */
 export class KeyedAsyncLock {
   private readonly locks = new Map<string, Promise<void>>();
 
@@ -35,17 +41,21 @@ export class KeyedAsyncLock {
         });
         signal.throwIfAborted();
       } else await ready;
+      // Cancellation withdraws queued work, never detaches an active commit.
       removeAbortListener();
       return await operation();
     } finally {
       removeAbortListener();
       releaseCurrent();
+      // A cancelled waiter still follows its predecessor. Do not expose the
+      // key as unlocked while that earlier operation remains active.
       void queued.then(() => {
         if (this.locks.get(key) === queued) this.locks.delete(key);
       });
     }
   }
 
+  /** Resolves once every operation queued for `key` so far has settled. */
   async wait(key: string): Promise<void> {
     await this.locks.get(key)?.catch(() => undefined);
   }

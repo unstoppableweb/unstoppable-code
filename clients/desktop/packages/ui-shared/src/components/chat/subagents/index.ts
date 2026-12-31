@@ -1,3 +1,11 @@
+// Shared, host-neutral display pieces for the subagent viewer: the Subagents
+// panel, the subagent chat panel, Open chat on agent cards and attached-
+// subagent chips. Pure display: no stores, transport or host checks.
+//
+// The subagent tree model lives in `@canopy/agent-transcript`; it is
+// re-exported here so feature packages that may not import
+// `@canopy/agent-transcript` directly (`@canopy/ui-app`) reach it through
+// `@canopy/ui-shared`, as `normalizeCommandReadToolBlock` already does.
 export {
   SUBAGENT_KINDS,
   countsAsSubagent,

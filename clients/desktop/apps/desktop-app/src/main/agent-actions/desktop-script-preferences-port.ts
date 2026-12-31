@@ -8,6 +8,7 @@ import type { ScriptActionsSnapshot } from '@canopy/protocol/script-actions';
 import { getDaemonScriptActionsRoute } from '../canopy-runtime/daemon-script-actions-route';
 import type { AppAdvisorToolRuntime } from '../app-advisor/runtime';
 
+/** No commands, file contents or terminal output enter the advisor context. */
 export function scriptPreferencesSummary(
   snapshot: ScriptActionsSnapshot,
 ): AgentJson {
@@ -32,6 +33,7 @@ export function scriptPreferencesSummary(
   };
 }
 
+/** App Advisor only; scoped chat families have no script-preference port. */
 export function dispatchDesktopScriptPreferences(
   action: ScriptPreferencesAction,
   runtime: AppAdvisorToolRuntime,
@@ -49,6 +51,7 @@ export function dispatchDesktopScriptPreferences(
         worktreeId: input.inWorktreeId,
       };
       if (input.type === 'script_actions.open_review') {
+        // Resolve the authorized target before asking the presentation host to open it.
         await route.list(context, call.signal);
         const result = await call.host.dispatchRendererAction(
           input,

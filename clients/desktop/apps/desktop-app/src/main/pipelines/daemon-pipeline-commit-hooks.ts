@@ -7,7 +7,6 @@ import type {
   JobResult,
   StepResult,
 } from '@canopy/execution-engine/node/pipelines/executor/types';
-import type { HookRunCause } from '@canopy/protocol/canopy-core';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isRecord } from '../lib/type-guards';
 import {
@@ -16,13 +15,27 @@ import {
   type GitCommitPushRepoOutput,
 } from './execution-runtime-hooks';
 
+/*
+ * A daemon run's `git-commit-push` precommit-failure hook (CAN-6012 D3).
+ * The daemon's pipeline host has no Electron main, so Electron main runs the
+ * hook for the runs it follows, from each settled step's stored outputs on
+ * this host; nothing about the commit crosses the event stream. Each step
+ * result fires at most once: a marker in the run's main-owned host directory
+ * is created exclusively before the hook runs, so a restart or a re-followed
+ * run never fires it again. A result is keyed by its execution, job, step and
+ * the times it started and finished, which an archived retry or iteration
+ * copy keeps and a re-run replaces.
+ */
+
 const COMMIT_ACTION = 'builtin/git-commit-push';
 const MARKER_FILE = 'precommit-failure-hook.json';
 const PENDING_FILE = 'commit-hooks-pending.json';
 const SETTLED = new Set(['success', 'failure']);
 const FOLLOWED = new Set(['running', 'pending']);
+// A paused daemon run resumes in the app, so the daemon adds no results.
 const DONE_IN_DAEMON = new Set(['paused', 'success', 'failure', 'cancelled']);
 
+/** Why a settled step's hook did not run; logged as a fixed code, never with outputs. */
 export const DAEMON_COMMIT_HOOK_SKIP_OUTPUTS_UNAVAILABLE =
   'pipeline.precommitHook.outputsUnavailable';
 
@@ -36,7 +49,6 @@ export interface DaemonCommitHookPorts {
     readonly projectId: string;
     readonly worktreeId: string;
     readonly results: readonly GitCommitPushRepoOutput[];
-    readonly cause?: HookRunCause;
     readonly getWindow?: () => BrowserWindow | null;
   }): Promise<void>;
   warn(message: string, details: Record<string, string>): void;
@@ -47,6 +59,7 @@ const DEFAULT_PORTS: DaemonCommitHookPorts = {
   warn: logMainProcessWarn,
 };
 
+/** `<executionsDir>/<executionId>/host/<sha256(key)>/precommit-failure-hook.json`: no user text in the path. */
 export function daemonCommitHookMarkerPath(
   executionsDir: string,
   executionId: string,
@@ -56,6 +69,11 @@ export function daemonCommitHookMarkerPath(
   return path.join(executionsDir, executionId, 'host', digest, MARKER_FILE);
 }
 
+/**
+ * Marks a run this app sent to the daemon with a top-level `git-commit-push`
+ * step, so startup can catch up on results that settled while nothing
+ * followed the run. Its follower clears it once the run has ended.
+ */
 export function daemonCommitHooksPendingPath(
   executionsDir: string,
   executionId: string,
@@ -74,6 +92,7 @@ export async function markDaemonCommitHooksPending(
   });
 }
 
+/** Whether this app sent the run to the daemon and its hooks are not all claimed. */
 export async function hasDaemonCommitHooksPending(
   executionsDir: string,
   executionId: string,
@@ -93,6 +112,7 @@ export async function clearDaemonCommitHooksPending(
   });
 }
 
+/** Whether a launch's pipeline document has a top-level `git-commit-push` step. */
 export function hasDaemonCommitSteps(pipeline: unknown): boolean {
   if (!isRecord(pipeline) || !isRecord(pipeline.jobs)) return false;
   return Object.values(pipeline.jobs).some(
@@ -103,6 +123,7 @@ export function hasDaemonCommitSteps(pipeline: unknown): boolean {
   );
 }
 
+/** The key one step result fires under, the same wherever the executor keeps it. */
 export function daemonCommitHookKey(
   executionId: string,
   jobId: string,
@@ -118,6 +139,7 @@ export function daemonCommitHookKey(
   ].join('\0');
 }
 
+/** A job's current step results and those its retries and iterations archived. */
 function jobStepResults(job: JobResult): Record<string, StepResult>[] {
   const results = [job.steps];
   for (const iteration of job.iteration_history ?? [])
@@ -130,6 +152,7 @@ function jobStepResults(job: JobResult): Record<string, StepResult>[] {
   return results;
 }
 
+/** Creates the marker; false when it already existed, so the hook already ran. */
 async function claim(marker: string, key: string): Promise<boolean> {
   await mkdir(path.dirname(marker), { recursive: true });
   try {
@@ -153,12 +176,19 @@ interface DaemonCommitHookArgs {
   readonly ports?: DaemonCommitHookPorts;
 }
 
+/**
+ * Runs the precommit-failure hook for every settled `git-commit-push` step
+ * result of `state`, current or archived by a retry or iteration, not yet
+ * handled. `handled` keeps this follower's keys in memory;
+ * the marker keeps them across processes and restarts.
+ */
 export async function runDaemonCommitHooks(
   args: DaemonCommitHookArgs,
 ): Promise<void> {
   const ports = args.ports ?? DEFAULT_PORTS;
   const { state } = args;
   for (const [jobId, job] of Object.entries(state.jobs)) {
+    // A matrix variant's physical id names its materialized definition.
     const definition =
       state.job_definitions[jobId] ?? state.pipeline_snapshot.jobs[jobId];
     const commitSteps = new Set(
@@ -186,6 +216,7 @@ async function fireOnce(
   const key = daemonCommitHookKey(state.id, jobId, stepId, step);
   if (args.handled.has(key)) return;
   const marker = daemonCommitHookMarkerPath(args.executionsDir, state.id, key);
+  // Remembered only once claimed: a claim that fails is tried again.
   const claimed = await claim(marker, key);
   args.handled.add(key);
   if (!claimed) return;
@@ -203,35 +234,21 @@ async function fireOnce(
     projectId: args.scope.projectId,
     worktreeId: args.scope.worktreeId,
     results,
-    ...(state.trigger_source === undefined && {
-      cause: { kind: 'workflow' as const, executionId: state.id },
-    }),
     ...(args.getWindow && { getWindow: args.getWindow }),
   });
 }
 
-export async function fireNestedDaemonCommitHook(args: {
-  readonly executionsDir: string;
-  readonly executionId: string;
-  readonly requestId: string;
-  readonly scope: DaemonCommitHookScope;
-  readonly results: readonly GitCommitPushRepoOutput[];
-  readonly getWindow?: () => BrowserWindow | null;
-}): Promise<boolean> {
-  const marker = daemonCommitHookMarkerPath(
-    args.executionsDir,
-    args.executionId,
-    args.requestId,
-  );
-  if (!(await claim(marker, args.requestId))) return false;
-  await DEFAULT_PORTS.fire({
-    ...args.scope,
-    results: args.results,
-    ...(args.getWindow && { getWindow: args.getWindow }),
-  });
-  return true;
-}
-
+/**
+ * Catch-up for runs this app sent to the daemon that nothing follows: at
+ * startup, a commit step that settled after the app's last scan before it
+ * quit or crashed; and before the app takes a run over (resume or retry in
+ * process), anything its follower left unclaimed. Only a run with a pending
+ * mark is scanned, so a run that stayed in the app, whose hooks its
+ * post-process already ran, never fires again. Each is scanned once, its
+ * markers keep handled results from firing again, and its mark is cleared.
+ * A run still running or pending is left to its follower. Resolves with the
+ * runs that keep their mark because their scan failed.
+ */
 export async function catchUpDaemonCommitHooks(args: {
   readonly executionIds: readonly string[];
   readonly executionsDir: string;
@@ -251,6 +268,8 @@ export async function catchUpDaemonCommitHooks(args: {
     try {
       if (!(await hasDaemonCommitHooksPending(args.executionsDir, executionId)))
         continue;
+      // Null only when the run's state is gone; a read or parse failure
+      // throws, and the mark stays for the next try.
       const state = await args.load(executionId);
       if (state && FOLLOWED.has(state.status)) continue;
       const hooks = state ? await args.scopeOf(state) : undefined;
@@ -265,6 +284,7 @@ export async function catchUpDaemonCommitHooks(args: {
         });
       await clearDaemonCommitHooksPending(args.executionsDir, executionId);
     } catch {
+      // The mark stays, so the next start tries this run again.
       failed.push(executionId);
       ports.warn('Pipeline precommit-failure hook catch-up failed', {
         executionId,
@@ -274,12 +294,23 @@ export async function catchUpDaemonCommitHooks(args: {
   return failed;
 }
 
+/** Whether the daemon adds no more results, so a final scan leaves nothing to catch up on. */
 export function daemonCommitHooksDone(state: ExecutionState): boolean {
   return DONE_IN_DAEMON.has(state.status);
 }
 
+/**
+ * One followed run's scans, one at a time (CAN-6012 D3): a scan starts after
+ * every earlier claim and hook has finished, and the pending mark is cleared
+ * only after a scan of a state the daemon adds nothing to.
+ */
+/**
+ * Each run's scans, across all its followers: a recovery control's follower
+ * queues after the paused one's, so no earlier scan clears a newer mark.
+ */
 const scans = new Map<string, Promise<void>>();
 
+/** Resolves once every scan queued for `executionId` has run (CAN-9910 S3). */
 export function daemonCommitHookScansSettled(
   executionId: string,
 ): Promise<void> {
@@ -299,6 +330,7 @@ export class DaemonCommitHookFollower {
     },
   ) {}
 
+  /** Queues a scan of `state`; resolves once it and every earlier one have run. */
   public scan(state: ExecutionState): Promise<void> {
     const { executionId, executionsDir, scope, getWindow, ports } =
       this.options;
@@ -315,6 +347,7 @@ export class DaemonCommitHookFollower {
         if (daemonCommitHooksDone(state))
           await clearDaemonCommitHooksPending(executionsDir, executionId);
       } catch {
+        // The mark stays, so a later scan or the next start tries again.
         (ports ?? DEFAULT_PORTS).warn(
           'Pipeline precommit-failure hook scan failed',
           { executionId },

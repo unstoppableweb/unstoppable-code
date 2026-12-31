@@ -23,23 +23,33 @@ export const EMPTY_PREVIEW_SEARCH_STATE: PreviewSearchState = {
   totalCount: 0,
 };
 
+/** The scope-menu label for a previewed file: its file name. */
 export function findFileTitle(path: string): string {
   return path.split(/[\\/]/).pop() || path;
 }
 
 export interface FilePreviewFindOptions {
+  /**
+   * Register while true and the preview is shown (its panel tab and page
+   * host visible); it unregisters, closing the bar, otherwise.
+   */
   enabled: boolean;
+  /** The bar's scope key for this preview (a file tab id, a file path). */
   scopeKey: string;
+  /** Scope-menu label beside other file panels. */
   title: string;
+  /** The preview's root: the surface the bar anchors to and marks. */
   rootRef: RefObject<HTMLElement | null>;
 }
 
 export interface FilePreviewFindSurfaceProps {
   'data-find-surface': 'file';
   'data-find-scope': string;
+  /** The root takes focus back when the bar closes without an opener. */
   tabIndex: -1;
 }
 
+/** Spread onto `FileViewer`: the headless preview search, host-driven. */
 export interface FilePreviewFindViewerProps {
   previewSearchPresentation: 'headless';
   previewSearchControlled: PreviewSearchControlled;
@@ -48,14 +58,24 @@ export interface FilePreviewFindViewerProps {
 }
 
 export interface FilePreviewFind {
+  /** What the preview last reported: whether it is searchable, and counts. */
   state: PreviewSearchState;
+  /** The bar is open on this preview. */
   open: boolean;
+  /** Spread onto the preview root so Cmd/Ctrl+F routes to this file. */
   surfaceProps: FilePreviewFindSurfaceProps;
   viewerProps: FilePreviewFindViewerProps;
   openBar: () => void;
   closeBar: () => void;
 }
 
+/**
+ * Find-bar file mode for a host that renders the shared `FileViewer`
+ * (CAN-3048). The preview runs its own in-document search through the
+ * headless `FilePreviewSearch`; this hook owns the query and active match the
+ * bar drives, registers the preview while it reports itself searchable
+ * (images and editable raw text do not), and feeds the counts back.
+ */
 export function useFilePreviewFindController({
   enabled,
   scopeKey,
@@ -90,6 +110,8 @@ export function useFilePreviewFindController({
       setFind((previous) => {
         const total = totalCountRef.current;
         if (total === 0) return previous;
+        // Step from the match the preview shows, which resets to the first
+        // one when the count shrinks below the stored index.
         const shown = previous.index < total ? previous.index : 0;
         return { ...previous, index: (shown + delta + total) % total };
       });

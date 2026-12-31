@@ -28,6 +28,7 @@ export const McpRemovalSourceIdentitySchema = z
   })
   .strict();
 
+/** Persisted device-uninstall pointer; the backend receipt owns stage truth. */
 export const McpRemovalRecoverySchema = z.discriminatedUnion('version', [
   z
     .object({
@@ -44,8 +45,14 @@ export const McpRemovalRecoverySchema = z.discriminatedUnion('version', [
 ]);
 export type McpRemovalRecovery = z.infer<typeof McpRemovalRecoverySchema>;
 
+/** At most 128 KiB: the bounded reader refuses a larger receipt. */
 export const MCP_REMOVAL_RECEIPT_MAX_BYTES = 128 * 1024;
 
+/**
+ * The durable removal receipt, the only receipt schema (CAN-10223). Version
+ * 1 forbids credentials before custody and an index stage before
+ * credentials, so an older build reads the stage order it writes itself.
+ */
 export const McpRemovalReceiptSchema = z
   .object({
     version: z.literal(1),
@@ -85,6 +92,7 @@ const recoveryStage = z
   })
   .strict();
 
+/** Read-only discovery; candidates are hints, never destructive authority. */
 export const McpRemovalCandidatesRequestSchema = z.object({}).strict();
 export const McpRemovalCandidatesResultSchema = z
   .object({
@@ -122,6 +130,7 @@ export const InspectMcpRemovalResultSchema = z
   })
   .strict();
 
+/** Exact device target; this operation cannot remove an account connection. */
 export const ForceMcpRemovalRequestSchema = z
   .object({
     serverId: deviceServerId,
@@ -162,24 +171,11 @@ export const ForceMcpRemovalResultSchema = z
   })
   .strict();
 
-export const McpRemovalSavesHeldCauseSchema = z.enum([
-  'starting',
-  'olderApp',
-  'ownerUnreadable',
-  'otherOwner',
-]);
-export type McpRemovalSavesHeldCause = z.infer<
-  typeof McpRemovalSavesHeldCauseSchema
->;
-
-export const ForceMcpRemovalWindowResultSchema =
-  ForceMcpRemovalResultSchema.extend({
-    savesHeld: McpRemovalSavesHeldCauseSchema.optional(),
-  });
-export type ForceMcpRemovalWindowResult = z.infer<
-  typeof ForceMcpRemovalWindowResultSchema
->;
-
+/**
+ * The confirm step of a forced removal (CAN-10223): the credential owner
+ * cleared the server's sign-ins after `removal.force` took custody. Exact
+ * recovery only; it never prepares or takes custody.
+ */
 export const ConfirmMcpRemovalCredentialsRequestSchema = z
   .object({
     serverId: deviceServerId,

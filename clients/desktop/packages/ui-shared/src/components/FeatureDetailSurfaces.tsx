@@ -47,6 +47,19 @@ export function ContinueInterruptedSessionRow(
   );
 }
 
+export function LinkedMemoryRow(
+  props: Omit<ComponentPropsWithRef<'li'>, 'className'>,
+): JSX.Element {
+  return (
+    <ListRowFrame
+      as="li"
+      layout="linked-memory"
+      state="sidebar-idle"
+      {...props}
+    />
+  );
+}
+
 export function ProjectCatalogHeader({
   children,
 }: {

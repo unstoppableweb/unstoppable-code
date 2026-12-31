@@ -112,20 +112,47 @@ import {
 export interface MemoryPanelProps {
   readonly client: LocalMemoryClient;
   readonly notify: LocalMemoryNotify;
+  /**
+   * The scopes listed together, user scope first. Refresh, consolidation and
+   * rebuild act on the last one: the project in the side panel, the user
+   * scope in Settings.
+   */
   readonly scopes: readonly MemoryPanelScope[];
+  /** Adds "Memory settings" to the panel menu. */
   readonly showSettingsLink?: boolean;
   readonly hideWhenEmpty?: boolean;
   readonly onEmptyChange?: (empty: boolean) => void;
+  /** The sync view open in the panel, for the host's assistant context. */
   readonly onSyncViewChange?: (view: MemorySyncPanelUiState | null) => void;
+  /**
+   * Where an opened memory shows. `panel` (the default) replaces the list
+   * with it, under a back control, as a side panel has to. `dialog` opens it
+   * over the list, for a page that already has a title and a back control of
+   * its own (Settings): the list stays where it was, and the memory's Edit,
+   * Delete and Done sit in the dialog's footer.
+   */
   readonly detail?: 'panel' | 'dialog';
 }
 
+/**
+ * How long a deleted memory can come back with Undo. The file is deleted when
+ * this runs out, or at once when the panel closes.
+ */
 export const MEMORY_UNDO_WINDOW_MS = 15_000;
 
+// Failures already reported, so a panel that re-mounts on the same persistent
+// failure does not report it again. Bounded; the oldest falls out first.
 const REPORTED_FAILURES = new Set<string>();
 const MAX_REPORTED_FAILURES = 32;
+// Monotonic across panel mounts so each action refusal has a distinct
+// telemetry key in REPORTED_FAILURES while staying stable across refreshes.
 let nextRebuildRefusalId = 0;
 
+/**
+ * The red banner for a failed or skipped run. It reports once per failure (the
+ * run's timestamp and closed reason), not on every render or re-mount; the
+ * reason is a closed code, never the banner's copy or a raw error message.
+ */
 function ConsolidationProblemNotice({
   failureKey,
   reasonCode,
@@ -153,6 +180,9 @@ function ConsolidationProblemNotice({
       chokePoint: 'notice',
       surface: 'inline',
       identifier: `memory-consolidation-status-${reasonCode}`,
+      // The recorder's 60 s repeat window keys on this text, not on our own
+      // dedupe: the run is in it so two runs failing alike both get reported.
+      // Sensitive text is never stored or sent.
       text: `${failureKey}|${message}`,
       textIsSensitive: true,
     });
@@ -173,12 +203,15 @@ function ConsolidationProblemNotice({
 }
 
 const DOCUMENT_ERROR = "Couldn't open this memory.";
+// A host from before whole-memory edits returns no markdown and has no
+// update channel; its memories can be read but not edited here.
 const LEGACY_HOST_EDIT =
   'Update the app on the computer that holds this memory to edit it.';
 function MemoryImage({ alt }: ComponentProps<'img'>): JSX.Element | null {
   return alt ? <span>{alt}</span> : null;
 }
 
+/** The memory file a relative link in `fileKey` points at, if any. */
 function linkedFileKey(fileKey: string, href: string): string | null {
   if (/^[a-z][a-z0-9+.-]*:|^\/\//i.test(href)) return null;
   try {
@@ -191,12 +224,15 @@ function linkedFileKey(fileKey: string, href: string): string | null {
 
 type View =
   | { readonly kind: 'list' }
+  /** Memory sync: memories two computers changed at once. */
   | { readonly kind: 'conflicts' }
+  /** Memory sync: the versions the cloud keeps. */
   | { readonly kind: 'history' }
   | {
       readonly kind: 'detail';
       readonly id: string;
       readonly editing: boolean;
+      /** The memory being edited, kept if its file disappears meanwhile. */
       readonly entry?: MemoryEntry;
     };
 
@@ -223,11 +259,14 @@ interface DocumentState {
 interface PendingDelete {
   readonly entry: MemoryEntry;
   readonly revision: string;
+  // The client and scope the delete was queued with, so a later client or
+  // scope change neither sends it early nor sends it somewhere else.
   readonly client: LocalMemoryClient;
   readonly scope: LocalMemoryScope;
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
+/** "Consolidate now", where the host can consolidate. */
 function ConsolidateNowButton({
   available,
   disabled,
@@ -270,6 +309,7 @@ function tooLargeToSync(failure: unknown): boolean {
 
 const noop = (): void => undefined;
 
+/** A day's memories: its label, then one row per memory. */
 function MemoryDaySection({
   group,
   children,
@@ -289,6 +329,7 @@ function MemoryDaySection({
   );
 }
 
+/** A memory's body, as its Markdown renders. */
 function MemoryBody({
   testId,
   children,
@@ -316,8 +357,12 @@ export function MemoryPanel({
   onSyncViewChange,
   detail = 'panel',
 }: MemoryPanelProps): JSX.Element {
+  // The Activity card lists memories in its own rows; an opened memory shows
+  // over the card, as in Settings, instead of replacing the list.
   const inCard = useInActivityCard();
   const detailInDialog = detail === 'dialog' || inCard;
+  // Each scope's files under the scope's key, so a scope added or removed
+  // leaves every other scope's rows, ids and filter choice as they were.
   const [lists, setLists] = useState<
     ReadonlyMap<string, readonly LocalMemoryFile[]>
   >(new Map());
@@ -344,9 +389,6 @@ export function MemoryPanel({
   const [status, setStatus] = useState<LocalMemoryStatus | null>(null);
   const [consolidating, setConsolidating] = useState(false);
   const [confirmingRebuild, setConfirmingRebuild] = useState(false);
-  const [rebuildAccountId, setRebuildAccountId] = useState<
-    string | null | undefined
-  >(undefined);
   const [rebuilding, setRebuilding] = useState(false);
   const [rebuildMessage, setRebuildMessage] = useState<RebuildNotice | null>(
     null,
@@ -361,8 +403,11 @@ export function MemoryPanel({
   const backRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef<string | null>(null);
   const active = useRef(true);
+  // Changes whenever the panel opens or leaves a memory, so a read that
+  // finishes late never replaces another memory's view or draft.
   const navigation = useRef(0);
   const scopeKey = scopes.map(({ scope }) => memoryScopeKey(scope)).join('|');
+  // Scopes arrive as a fresh array each render; the key holds them steady.
   // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by scopeKey
   const stableScopes = useMemo(() => scopes, [scopeKey]);
   const scopeKeys = useMemo(
@@ -392,6 +437,9 @@ export function MemoryPanel({
   );
   const maintenance = stableScopes[stableScopes.length - 1]?.scope;
   const now = new Date();
+  // Memory sync covers the memories saved for every project (the user
+  // scope) and each project linked to a cloud project, so a panel that
+  // lists either one reads sync's state.
   const listsUserScope = stableScopes.some(
     ({ scope }) => scope.scope === 'user',
   );
@@ -405,6 +453,8 @@ export function MemoryPanel({
   const allState = useMemorySyncState(
     listsUserScope || workspaceId !== undefined ? client.sync : undefined,
   );
+  // The user scope's line, history and conflicts belong to a panel that
+  // lists it: a project with Private memory on lists only its own.
   const syncState = listsUserScope ? allState : null;
   const projectMemory =
     workspaceId === undefined
@@ -414,6 +464,12 @@ export function MemoryPanel({
     ({ scope }) => scope.scope === 'user',
   )?.label;
 
+  /**
+   * Keeps this project's memories on this computer, or syncs them again.
+   * The host reads the project's link again and refuses when it no longer
+   * syncs, which the notice explains; the next broadcast carries the new
+   * switch either way.
+   */
   async function setProjectMemory(keepOnThisComputer: boolean): Promise<void> {
     const sync = client.sync;
     if (sync?.setProjectMemory === undefined || workspaceId === undefined) {
@@ -424,7 +480,6 @@ export function MemoryPanel({
       const result = await sync.setProjectMemory(
         workspaceId,
         keepOnThisComputer,
-        allState?.accountId ?? null,
       );
       if (!result.ok) {
         notify({
@@ -446,9 +501,13 @@ export function MemoryPanel({
     };
   }, []);
 
+  // Mirrors refreshVersion so a finished delete can name the list it waits for.
   const version = useRef(0);
+  // A finished delete's id and the refresh whose list no longer has the file.
   const finishedDeletes = useRef(new Map<string, number>());
+  // Deletes the store refused, so a late Undo can say so.
   const failedDeletes = useRef(new Set<string>());
+  // The latest notifier, for deletes that finish after the panel closed.
   const notifyRef = useRef(notify);
   useEffect(() => {
     notifyRef.current = notify;
@@ -473,6 +532,9 @@ export function MemoryPanel({
         setLists(new Map(next));
         setListError(null);
         setLoading(false);
+        // A deleted row stays hidden until a list fetched after its delete
+        // arrives, so it never flashes back; after that a memory saved again
+        // under the same name shows as usual.
         const settled = [...finishedDeletes.current]
           .filter(([, after]) => refreshVersion >= after)
           .map(([id]) => id);
@@ -485,6 +547,8 @@ export function MemoryPanel({
         if (!current) return;
         setListError("Couldn't load memories. Try again.");
         setLoading(false);
+        // A watcher refresh can fail while another view replaces the list,
+        // so only a list that is on screen shows this as an inline error.
         recordSurfacedError({
           chokePoint: 'notice',
           ...(listShownRef.current ? { surface: 'inline' as const } : {}),
@@ -504,6 +568,8 @@ export function MemoryPanel({
     };
   }, [client, stableScopes, refresh]);
 
+  // Counts refusals. A status read requested before the latest refusal may
+  // hold a sample of the released reservation, so it can't clear statusStale.
   const refusals = useRef(0);
 
   useEffect(() => {
@@ -519,6 +585,7 @@ export function MemoryPanel({
         }
       })
       .catch((error: unknown) => {
+        // The panel keeps its last status, so nothing shows.
         if (current)
           recordSurfacedError({
             chokePoint: 'notice',
@@ -531,6 +598,7 @@ export function MemoryPanel({
     };
   }, [client, maintenance, refreshVersion]);
 
+  // A scope that is gone has no rows, even before the next list arrives.
   const entries = useMemo(
     () =>
       memoryEntries(
@@ -551,6 +619,8 @@ export function MemoryPanel({
     [entries],
   );
   const chatKey = chatIds.join('\n');
+  // Bumped when the host's chat list changes, so a chat missed the first time
+  // is looked up again; the list's Refresh does the same.
   const [chatVersion, setChatVersion] = useState(0);
   useEffect(
     () => client.watchChats(() => setChatVersion((value) => value + 1)),
@@ -565,6 +635,7 @@ export function MemoryPanel({
         if (current) setChats(found);
       })
       .catch((error: unknown) => {
+        // Rows keep the chats they knew, so nothing shows.
         if (current)
           recordSurfacedError({
             chokePoint: 'notice',
@@ -579,6 +650,8 @@ export function MemoryPanel({
   }, [client, chatKey, chatVersion, refreshVersion]);
 
   const shown = entries.filter((entry) => !hidden.has(entry.id));
+  // An open editor, an unacknowledged rebuild refusal, or an active manual
+  // maintenance action keeps the panel up even when no memories are listed.
   const hasRebuildFeedback =
     !inCard &&
     (rebuildMessage?.kind === 'refusal' ||
@@ -609,6 +682,8 @@ export function MemoryPanel({
     [onSyncViewChange],
   );
 
+  // A deletion still waiting for Undo happens now when the panel closes or
+  // the window unloads: quitting or reloading skips React's cleanup.
   useEffect(() => {
     const flush = (): void => {
       for (const {
@@ -619,6 +694,9 @@ export function MemoryPanel({
         scope,
       } of pending.current.values()) {
         clearTimeout(timer);
+        // Settled as the timed delete is: a host can keep the panel mounted
+        // and hidden, and it comes back with its rows. A delete that failed
+        // shows its memory again.
         void client
           .deleteFile(scope, {
             fileKey: entry.file.fileKey,
@@ -654,8 +732,11 @@ export function MemoryPanel({
       : undefined;
   const openEntry =
     listedEntry ?? (view.kind === 'detail' ? view.entry : undefined);
+  // The file under an open editor went away (deleted or archived elsewhere).
   const removedWhileEditing =
     view.kind === 'detail' && view.editing && !loading && !listedEntry;
+  // History, conflicts and an open memory replace the list, and with it the
+  // list's error state. A memory opened in a dialog leaves the list showing.
   const listShown =
     !(
       (view.kind === 'conflicts' || view.kind === 'history') &&
@@ -673,6 +754,7 @@ export function MemoryPanel({
     [client, stableScopes],
   );
 
+  // The open memory's document, read again whenever the list refreshes.
   const openId = openEntry?.id;
   const openModifiedAt = openEntry?.file.modifiedAt;
   const editing = view.kind === 'detail' && view.editing;
@@ -709,6 +791,8 @@ export function MemoryPanel({
     if (id) rowRefs.current.get(id)?.focus({ preventScroll: true });
   }, [view.kind]);
 
+  // A memory deleted elsewhere closes its detail view, unless it's being
+  // edited: then the draft stays until the user cancels.
   useEffect(() => {
     if (view.kind === 'detail' && !loading && !openEntry)
       setView({ kind: 'list' });
@@ -716,6 +800,8 @@ export function MemoryPanel({
 
   const document =
     documentState && documentState.id === openId ? documentState : null;
+  // Links between memory files open that memory; web links open the way
+  // other content links do; anything else stays plain text.
   const markdown = useMemo(() => {
     if (!openEntry) return null;
     const from = openEntry;
@@ -742,6 +828,8 @@ export function MemoryPanel({
             rel={linked ? undefined : 'noopener noreferrer'}
             href={href ?? ''}
             onClick={(event) => {
+              // ⌘/Ctrl+click keeps the native gesture: desktop opens it in the
+              // system browser (CAN-6378), a web browser in a new tab.
               if (!linked && (event.metaKey || event.ctrlKey)) return;
               event.preventDefault();
               if (linked) openDetail(linked);
@@ -774,6 +862,8 @@ export function MemoryPanel({
   }
 
   async function startEditing(entry: MemoryEntry): Promise<void> {
+    // Each edit request supersedes the last, even for the same memory, so an
+    // older read never replaces a draft the user has started typing.
     navigation.current += 1;
     const opened = navigation.current;
     try {
@@ -804,6 +894,7 @@ export function MemoryPanel({
     const titled = content?.title !== undefined;
     if (titled && !draftTitle.trim()) return;
     if (!titled && !draftBody.trim()) return;
+    // Saving what was already there leaves the file exactly as it was.
     if (
       draftBody === content?.body &&
       (!titled || draftTitle === content.title)
@@ -825,6 +916,10 @@ export function MemoryPanel({
           body: draftBody,
         },
       );
+      // A save that finishes after the user moved on leaves their view alone.
+      // One that finishes while the panel is out of view (a host can keep it
+      // mounted and hidden) still ends the edit it was made from: the panel
+      // comes back with the saved memory, not an editor on the old revision.
       if (navigation.current === opened) {
         setDocumentState({ id: saved.id, document: updated, error: null });
         setView({ kind: 'detail', id: saved.id, editing: false });
@@ -849,6 +944,7 @@ export function MemoryPanel({
             : "Couldn't save this memory. Your draft is kept; try again.",
       );
     } finally {
+      // Whether or not the panel is in view: a hidden panel keeps this state.
       setSaving(false);
     }
   }
@@ -865,11 +961,15 @@ export function MemoryPanel({
       })
       .then(
         () => {
+          // The row stays hidden until the list fetched by this refresh
+          // arrives without it. Settled in view or out of it: a panel kept
+          // hidden comes back with these rows.
           refresh();
           finishedDeletes.current.set(id, version.current);
         },
         (failure: unknown) => {
           failedDeletes.current.add(id);
+          // Reported even after the panel closed: the memory is still there.
           setHidden((current) => without(current, id));
           notifyRef.current({
             tone: 'error',
@@ -881,6 +981,11 @@ export function MemoryPanel({
       );
   }
 
+  // Deliberate deviation from DESIGN.md's detail action bar rule ("Delete
+  // still confirms in a dialog") for the Memory panel's detail view and row
+  // menu, as in the approved design: delete hides the memory at once and
+  // offers Undo for MEMORY_UNDO_WINDOW_MS. Nothing is removed until that
+  // window ends or the panel closes, so Undo always restores it.
   async function deleteEntry(entry: MemoryEntry): Promise<void> {
     let revision: string;
     try {
@@ -941,6 +1046,11 @@ export function MemoryPanel({
     }
   }
 
+  /**
+   * Shows a refused Consolidate now or Rebuild until Dismiss or the next
+   * request. The status on screen may be a sample from before the refusal,
+   * so its progress is not shown again until a fresh status arrives.
+   */
   function refuse(text: string | null, failure: unknown): void {
     nextRebuildRefusalId += 1;
     refusals.current += 1;
@@ -965,6 +1075,8 @@ export function MemoryPanel({
         setStatusStale(false);
       }
     } catch (failure) {
+      // Kept apart from status, as for Rebuild: the next status read reports
+      // the last run, not this refused request.
       if (active.current && status)
         refuse(
           consolidationProblem({
@@ -975,6 +1087,7 @@ export function MemoryPanel({
           failure,
         );
     } finally {
+      // Whether or not the panel is in view: a hidden panel keeps this state.
       setConsolidating(false);
       refresh();
     }
@@ -986,7 +1099,7 @@ export function MemoryPanel({
     setRebuilding(true);
     setRebuildMessage(null);
     try {
-      const response = await client.rebuild(maintenance, rebuildAccountId);
+      const response = await client.rebuild(maintenance);
       if (active.current) {
         setStatus(response.status);
         setStatusStale(false);
@@ -1033,10 +1146,7 @@ export function MemoryPanel({
             label: 'Rebuild memories…',
             icon: <RerunIcon size="sm" />,
             disabled: running || editing,
-            onSelect: () => {
-              setRebuildAccountId(allState?.accountId);
-              setConfirmingRebuild(true);
-            },
+            onSelect: () => setConfirmingRebuild(true),
           },
         ]),
     ...(client.sync !== undefined && memorySyncActive(syncState)
@@ -1066,6 +1176,7 @@ export function MemoryPanel({
   function renderStatus(): JSX.Element | null {
     const dismissRebuild = (): void => setRebuildMessage(null);
     if (!status) {
+      // Rebuild can be refused before the first status read succeeds.
       if (!rebuildMessage || running) return null;
       const failureKey =
         rebuildMessage.kind === 'refusal'
@@ -1093,6 +1204,9 @@ export function MemoryPanel({
             rebuildMessage.lastRunAt === status.lastRunAt
           ? rebuildMessage
           : null;
+    // Refresh can cache the reservation before a refusal. If the next read
+    // fails, keep the refusal visible without enabling new work, and after
+    // Dismiss don't show that stale sample's progress either.
     const showProgress =
       currentRebuild?.kind !== 'refusal' &&
       (consolidating || rebuilding || (status.running && !statusStale));
@@ -1234,6 +1348,8 @@ export function MemoryPanel({
               <ListFilterIcon size="xl" aria-hidden="true" />
             )
           }
+          // The search text stays out of the title: it isn't covered by
+          // the privacy marker on the memory rows.
           title={
             searching
               ? 'No memories match your search.'
@@ -1275,6 +1391,8 @@ export function MemoryPanel({
                 menu={
                   <MemoryMoreMenu
                     size="row"
+                    // A fixed name: session replay records labels as
+                    // text, and titles can be the memory itself.
                     label="More actions"
                     testId="memory-row-menu"
                     items={rowMenuItems({
@@ -1300,6 +1418,10 @@ export function MemoryPanel({
     );
   }
 
+  /**
+   * The list in the Activity card's rows: no search, filters or panel menu,
+   * every memory the panel would show by default.
+   */
   function renderCardList(): JSX.Element {
     if (loading)
       return (
@@ -1406,6 +1528,7 @@ export function MemoryPanel({
     );
   }
 
+  /** The editor's fields and its Cancel and Save, for either placement. */
   function editorParts(entry: MemoryEntry): {
     readonly fields: JSX.Element;
     readonly actions: JSX.Element;
@@ -1517,6 +1640,7 @@ export function MemoryPanel({
     );
   }
 
+  /** The open memory's text: its failure, its Markdown, or its skeleton. */
   function renderDocument(): ReactNode {
     return document?.error ? (
       <ErrorBanner errorSource="memory-panel-document" error={document.error} />
@@ -1539,6 +1663,13 @@ export function MemoryPanel({
     );
   }
 
+  /**
+   * The open memory over the list (`detail="dialog"`): its title is the
+   * dialog's, its text and facts the body, and its actions the footer.
+   * Editing swaps the body for the fields and the footer for Cancel and
+   * Save; the dialog then closes only through them or its close button, so a
+   * stray press outside never drops a draft.
+   */
   function renderDetailDialog(entry: MemoryEntry): JSX.Element {
     const parts = editing ? editorParts(entry) : null;
     return (
@@ -1702,7 +1833,6 @@ export function MemoryPanel({
     >
       {view.kind === 'conflicts' && client.sync !== undefined ? (
         <MemorySyncConflictsView
-          key={syncState?.accountId}
           sync={client.sync}
           state={syncState}
           notify={notify}
@@ -1710,9 +1840,7 @@ export function MemoryPanel({
         />
       ) : view.kind === 'history' && client.sync !== undefined ? (
         <MemorySyncHistoryView
-          key={syncState?.accountId}
           sync={client.sync}
-          accountId={syncState?.accountId ?? null}
           notify={notify}
           onBack={() => setView({ kind: 'list' })}
         />

@@ -19,12 +19,17 @@ const INVALID_REPLY: CanopyErrorPayload = {
   retry: { kind: 'never' },
 };
 
+/**
+ * A reply the web core sent after the call was dispatched but this app can't
+ * read: the call may have been applied.
+ */
 export class CloudReplyUnreadableError extends CoreCoworkRequestError {
   constructor() {
     super(INVALID_REPLY);
   }
 }
 
+/** One web core call; a refusal or an unreadable reply rejects with its payload. */
 export async function requestCloud<Result>(
   invoker: CoreCoworkInvoker,
   method: string,
@@ -38,6 +43,7 @@ export async function requestCloud<Result>(
   return parsed.data;
 }
 
+/** A failure as the payload the web core sent, or a generic one. */
 export function cloudErrorOf(error: unknown): CanopyErrorPayload {
   if (error instanceof CoreCoworkRequestError) return error.payload;
   return {
@@ -47,6 +53,10 @@ export function cloudErrorOf(error: unknown): CanopyErrorPayload {
   };
 }
 
+/**
+ * Whether a keyed call that failed may have been applied (CAN-7196): no reply
+ * came, the reply couldn't be read, or the web core's answer says so.
+ */
 export function isOutcomeUnknown(error: unknown): boolean {
   if (!(error instanceof CoreCoworkRequestError)) return true;
   if (error instanceof CloudReplyUnreadableError) return true;

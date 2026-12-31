@@ -4,9 +4,27 @@ import {
 } from '@canopy/execution-engine/lib/codex-speed-availability';
 import { getCodexSpeedCatalogSnapshot } from '../model-routing/codex-account-models';
 import { agentCatalogHarnesses } from './agent-catalog-compatibility';
-import { agentModelRegistryContextCurrent } from '../lib/agent-models';
 import { isSelectableAgentOverrideModel } from '@canopy/execution-engine/model-catalog';
 import { isConcreteAgentModel } from '@canopy/protocol/models';
+// ---------------------------------------------------------------------------
+// Projects the desktop's runtime model registry into the browser-safe
+// `ModelCatalog` wire contract (CAN-1218) so the portal model picker can show
+// the SAME models the connected desktop actually has.
+//
+// The registry (`CLAUDE_MODELS` / `CODEX_MODELS` / `OLLAMA_MODELS` /
+// `AGENT_MODELS`) is populated at runtime from this host's package.json pins,
+// live Ollama discovery, LaunchDarkly-gated entries, and custom Agent overlays,
+// so the catalog is derived here (in main) at projection time rather than being
+// a static constant the web could import.
+//
+// Per-row field derivation lives in the shared
+// `@canopy/desktop-shared/lib/model-catalog-projection` builder (CAN-2540) so
+// this projection and the renderer picker cannot drift; this module only owns
+// row enumeration, org-policy filtering, and ordering. Family metadata comes
+// from the shared runtime lookup (`replaceModelFamilyMetadata`, populated by
+// `loadModelsFromPackageJson` before any portal client exists) rather than a
+// second package.json read.
+// ---------------------------------------------------------------------------
 
 import type {
   ModelCatalog,
@@ -21,6 +39,7 @@ import {
 import {
   ANTIGRAVITY_MODELS,
   AGENT_MODELS,
+  APP_ADVISOR_PROJECT_ID,
   CLAUDE_MODELS,
   CODEX_ACCOUNT_MODELS,
   CODEX_MODELS,
@@ -39,6 +58,31 @@ import { isModelBlockedByCurrentPolicy } from '../lib/model-policy-state';
 import { getLastProjectedDefaultModel } from '../lib/default-model-lane-resolver';
 import { isModelExcludedByCurrentGatewayRequirement } from '../lib/model-gateway-state';
 
+/** The retained App Advisor settings reader already supplies its resolved default. */
+export function buildProjectedAppAdvisorModelCatalog(
+  defaultModel: string | undefined,
+  options: NonNullable<Parameters<typeof buildProjectedModelCatalog>[1]>,
+): ModelCatalog {
+  return buildProjectedModelCatalog(defaultModel, {
+    ...options,
+    projectId: APP_ADVISOR_PROJECT_ID,
+  });
+}
+
+/**
+ * Build a flat, serializable snapshot of every model + custom Agent the desktop
+ * can currently offer, for projection on `RemoteControlChatSummaryEntity.availableModels`.
+ * Order matches the desktop picker: Claude, then Codex, then Ollama, then
+ * Cursor, then Agents.
+ *
+ * Cursor rows are the models the desktop has discovered from its managed
+ * runtime (`CURSOR_MODELS`: the persisted default plus whatever the last
+ * discovery published), gated on the rollout flag and on the caller opting
+ * in with `options.cursor`: worktree, App Advisor, and Cowork chats dispatch
+ * Cursor, so their projections carry its rows.
+ * Whether the runtime is currently connected is projected separately on
+ * `providerAvailability.cursor`, so the rows themselves stay `available`.
+ */
 export function buildProjectedModelCatalog(
   defaultModel: string | undefined,
   options: {
@@ -49,6 +93,11 @@ export function buildProjectedModelCatalog(
     owner?: WorkOwner;
     projectId?: string;
     persistentRoute?: CodexSpeedRouteFacts;
+    /**
+     * The model this catalog's destination pins an Agent on the default model
+     * to (`resolveCatalogAgentDefaultModel`). Required, so no caller describes
+     * those Agents by another destination's default.
+     */
     agentDefaultModel: string | undefined;
   } = { agentDefaultModel: undefined },
 ): ModelCatalog {
@@ -81,6 +130,7 @@ export function buildProjectedModelCatalog(
           !option.agentSelection.supportedModels.length))
     )
       return;
+    // The bare Agent's preferred route can be unavailable while an explicit route works.
     const projected = preferredSurfaceSupported
       ? option
       : { ...option, available: false };
@@ -113,6 +163,7 @@ export function buildProjectedModelCatalog(
     if (!option) return;
     if (persistentModel && provider === 'codex' && persistentModel === id)
       option.codexPersistentAvailable = true;
+    // Remote pickers need every runtime choice, not only the desktop display subset.
     const choices = getModelCatalogHarnessChoices(id).map(
       (choice): ModelCatalogHarnessChoice => ({
         ...choice,
@@ -140,6 +191,8 @@ export function buildProjectedModelCatalog(
   for (const id of CODEX_MODELS) {
     if (!excluded(id)) push(id, 'codex');
   }
+  // The signed-in ChatGPT account's own Codex models the catalog does not
+  // list (CAN-4716), so a Portal "Use <model>" switch can name one.
   for (const id of CODEX_ACCOUNT_MODELS) {
     if (!excluded(id)) push(id, 'codex');
   }
@@ -150,6 +203,9 @@ export function buildProjectedModelCatalog(
     for (const id of ANTIGRAVITY_MODELS)
       if (!excluded(id)) push(id, 'antigravity');
   }
+  // A host with no pinned Cursor runtime cannot connect it, so its
+  // placeholder row would ask for a connect that cannot happen. The provider
+  // availability's `setup.cursor` carries the reason instead.
   if (
     options.cursor === true &&
     peekProviderSetupFacts('cursor')?.supported !== false
@@ -178,8 +234,7 @@ export function buildProjectedModelCatalog(
   const concreteModels = [...catalog].filter(
     (row) => row.kind === 'model' && isSelectableAgentOverrideModel(row.id),
   );
-  const agentIds = agentModelRegistryContextCurrent() ? AGENT_MODELS : [];
-  for (const id of agentIds) {
+  for (const id of AGENT_MODELS) {
     const compatible = agentCatalogHarnesses(options.projectId, id);
     const supportedModels = concreteModels.flatMap((row) => {
       const harnesses = (

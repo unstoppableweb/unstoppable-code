@@ -52,11 +52,20 @@ import {
   type SidebarItemGroup,
 } from '@canopy/protocol/sidebar';
 import {
-  assertExternalCoworkRootForCreate,
+  assertExternalCoworkRoot,
   CoworkFolderMissingError,
 } from '@canopy/core-runtime/node/workspace/cowork-folder';
 import { daemonBotStorageAuthority } from './chat-repository-port';
 import { daemonSidebarGroups } from './sidebar-group-ports';
+
+/*
+ * CAN-9912: core-daemon host for Work Entry lifecycle writes
+ * (`core.workEntry.create`, full `core.workEntry.update` with title/status +
+ * activity watermark, and `core.workEntry.delete`).
+ *
+ * A desktop with a recoverable owner holds the lifecycle guards while
+ * this admitted writer commits under the same lock as W5 reorder and pin.
+ */
 
 const SHARED_CONTAINER_VIEWER_WORKSPACE_ID = 'shared-container-viewer';
 
@@ -87,29 +96,38 @@ export interface DaemonWorkEntryLifecycleManifestRead {
 
 export interface DaemonWorkEntryLifecycleWritesOptions {
   readonly dataRoot: string;
+  /** A handover-capable desktop supplies layout and retirement effects. */
   readonly desktopLifecycle?: boolean;
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly now?: () => number;
   readonly generateId?: () => string;
+  /** Optional manifest reader; defaults to reading `<dataRoot>/workspaces/<id>/workspace.json`. */
   readonly readManifest?: (
     workspaceId: string,
   ) => Promise<DaemonWorkEntryLifecycleManifestRead>;
+  /** Optional index check; defaults to reading `<dataRoot>/workspaces/index.json`. */
   readonly isIndexed?: (workspaceId: string) => Promise<boolean | null>;
+  /** Optional custom Bot task-admission hook (defaults to daemonBotStorageAuthority check). */
   readonly assertBotAdmitsNewTask?: (workspaceId: string) => Promise<void>;
+  /** Optional Cowork external-folder presence check. */
   readonly assertCoworkFolderPresent?: (workspaceId: string) => Promise<void>;
+  /** Optional empty-entry reuse inspection port (panel layout + chat history). */
   readonly inspectEmptyCandidate?: (
     workspaceId: string,
     row: WorkEntryRegistryCodecRow,
   ) => Promise<WorkEntryEmptyReuseInspection>;
+  /** Optional panel-layout mode seeding hook for newly created Cowork entries. */
   readonly seedPanelLayoutMode?: (
     workspaceId: string,
     entryId: string,
   ) => Promise<void>;
+  /** Optional lifecycle-guard wrapper (runtime-start reservation + archive lock) for title/status update. */
   readonly runWithLifecycleGuards?: <T>(
     workspaceId: string,
     entryId: string,
     work: () => Promise<T>,
   ) => Promise<T>;
+  /** Optional prepared-deletion port for `core.workEntry.delete` teardown. */
   readonly withPreparedDeletion?: <R>(
     workspaceId: string,
     entryId: string,
@@ -118,10 +136,12 @@ export interface DaemonWorkEntryLifecycleWritesOptions {
       prepared: DaemonWorkEntryDeletePrepared<WorkEntryRemovalHostTypes>,
     ) => Promise<R>,
   ) => Promise<R>;
+  /** Optional sidebar-group ordering override. */
   readonly orderGroups?: (state: {
     groups: SidebarItemGroup[];
     order: string[];
   }) => SidebarItemGroup[];
+  /** Include full `core.workEntry.update` in the module (standalone/test composition only). */
   readonly includeFullUpdate?: boolean;
 }
 
@@ -248,6 +268,7 @@ export function createDaemonWorkEntryLifecycleHosts(
   const sidecar = (workspaceId: string): string =>
     join(dirname(registryPath(workspaceId)), 'sidebar-item-groups.json');
   const fencedLock = workEntryRegistryFencedLockPort(registryPath, 'refuse');
+  // The built-in Bot has no provisioning step before its first task.
   const advisorLock = workEntryRegistryFencedLockPort(registryPath, 'install');
 
   const reconcilers = createSidebarGroupRegistryReconcilers<
@@ -408,7 +429,7 @@ export function createDaemonWorkEntryLifecycleHosts(
       const root = (await readManifest(workspaceId)).document?.externalPath;
       if (typeof root === 'string' && root) {
         try {
-          await assertExternalCoworkRootForCreate(workspaceId, root);
+          await assertExternalCoworkRoot(workspaceId, root);
         } catch (error) {
           if (error instanceof CoworkFolderMissingError)
             throw new WorkEntryCreateRefusedError(
@@ -535,6 +556,10 @@ export function createDaemonWorkEntryLifecycleHosts(
   };
 }
 
+/**
+ * Composes `core.workEntry.create` and `core.workEntry.delete` (plus optional
+ * full `core.workEntry.update` in standalone composition) for `core-daemon`.
+ */
 export function createDaemonWorkEntryLifecycleWritesModule(
   options: DaemonWorkEntryLifecycleWritesOptions,
 ): RuntimeModule {

@@ -14,6 +14,11 @@ const PROVIDER_LABELS: Record<PlanAccountProvider, string> = {
   codex: 'Codex',
 };
 
+/**
+ * Claude and Codex subscription limits for the composer's usage popover.
+ * Mounted only while the popover is open; reads the same observability
+ * snapshot, and the same window titles, as the Usage page.
+ */
 export function PlanAccountUsage({
   provider: providerType,
 }: {
@@ -94,6 +99,8 @@ export function PlanAccountUsage({
       plan={authenticated ? provider.subscriptionLabel : undefined}
       status={status}
       limits={limits.map((limit) => {
+        // Codex repeats one limit's credits on both of its windows; the
+        // balance belongs under the first window only.
         const credits = limit.key.endsWith('-secondary')
           ? undefined
           : limit.credits;
@@ -104,6 +111,8 @@ export function PlanAccountUsage({
           resetsAt: limit.resetsAt,
           usedUsd: credits?.usedUsd,
           totalUsd: credits?.totalUsd,
+          // Codex reports its balance in credits (stored in the shared
+          // `remainingUsd` slot); Claude's extra usage is dollars.
           ...(providerType === 'codex'
             ? { remainingCredits: credits?.remainingUsd }
             : { remainingUsd: credits?.remainingUsd }),

@@ -1,3 +1,8 @@
+/**
+ * The Workflow page's History rows (BOTS-17, CAN-7409): who changed a
+ * workflow or one of its schedules, what changed and when, newest first.
+ * Pure: the host reads the log and supplies names it knows now.
+ */
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import type {
@@ -10,12 +15,15 @@ import type {
 } from '@canopy/protocol/pipelines';
 import { formatRunStarted } from './workflow-time';
 
+/** Who made a change, as its row names it. */
 export type WorkflowHistoryRowActor =
   | { readonly kind: 'you' }
   | { readonly kind: 'bot'; readonly name: string; readonly deleted: boolean }
   | { readonly kind: 'agent'; readonly projectName?: string }
+  /** The app itself (an install, a conversion, the start of the log). */
   | { readonly kind: 'none' };
 
+/** The chat that made a change: one to open, or one that is gone. */
 export type WorkflowHistoryRowChat =
   | {
       readonly kind: 'open';
@@ -27,19 +35,25 @@ export type WorkflowHistoryRowChat =
 export interface WorkflowHistoryRow {
   readonly key: string;
   readonly actor: WorkflowHistoryRowActor;
+  /** The change in plain words: "Edited", "Schedule added". */
   readonly change: string;
+  /** The schedule a schedule change was made to, by name. */
   readonly schedule?: string;
   readonly chat?: WorkflowHistoryRowChat;
+  /** When, as the Runs list shows a start time. */
   readonly time: string;
 }
 
 export interface WorkflowHistoryModel {
   readonly rows: readonly WorkflowHistoryRow[];
+  /** Older changes the log no longer keeps. */
   readonly dropped: number;
 }
 
 export interface WorkflowHistoryNames {
+  /** A project's name now, for "An agent in {project}". */
   readonly projectName: (projectId: string) => string | undefined;
+  /** A current schedule's name. */
   readonly scheduleName: (scheduleId: string) => string | undefined;
 }
 
@@ -59,6 +73,7 @@ const CHANGE_LABELS: Readonly<Record<WorkflowChange, string>> = {
   schedule_removed: 'Schedule removed',
 };
 
+/** What the app itself did, in place of the change's own wording. */
 const SYSTEM_CHANGE_LABELS: Readonly<
   Record<WorkflowSystemReason, Partial<Record<WorkflowChange, string>>>
 > = {
@@ -139,6 +154,7 @@ function scheduleLabel(
   );
 }
 
+/** The History rows, in the log's order (newest first). */
 export function workflowHistoryModel(
   view: WorkflowHistoryView,
   names: WorkflowHistoryNames,
@@ -163,6 +179,13 @@ export function workflowHistoryModel(
   };
 }
 
+/**
+ * Who added a schedule to the workflow, for its row's "Added by" line
+ * (BOTS-17): the newest `schedule_added` entry for that schedule, so a
+ * schedule moved away and back names whoever added it back. `undefined` when
+ * the History has no such entry or the app itself added it (an install, a
+ * conversion or the start of the log): the row then shows no line.
+ */
 export function workflowScheduleAddedBy(
   view: WorkflowHistoryView,
   scheduleId: string,
@@ -179,6 +202,7 @@ export function workflowScheduleAddedBy(
   return actor.kind === 'none' ? undefined : actor;
 }
 
+/** The note under a trimmed History: "3 older changes aren’t kept". */
 export function workflowHistoryDroppedLabel(dropped: number): string {
   return dropped === 1
     ? '1 older change isn’t kept'

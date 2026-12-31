@@ -29,10 +29,16 @@ import type {
 import { normalizeCoworkSettings } from '../../workspace/workspace-config-normalizer';
 import type { HookOverrides } from '../../workspace/workspace-config-types';
 
+/**
+ * The host's reader of a stored hook map: the desktop read's own rule, which
+ * drops each action it can't store. Without one, an editor reads no hooks and
+ * its commands change none (every command but the hooks update).
+ */
 export type W5ManifestHookReader = (
   stored: unknown,
 ) => HookOverrides | undefined;
 
+/** A repository's or the workspace's stored hooks, read as the desktop reads them. */
 function readHooks(
   raw: Readonly<Record<string, unknown>>,
   readStoredHooks: W5ManifestHookReader | undefined,
@@ -41,6 +47,18 @@ function readHooks(
   const hooks = readStoredHooks(raw.hooks);
   return hooks === undefined ? {} : { hooks };
 }
+
+/*
+ * The daemon's `workspace.json` edit port (W5d1, CAN-5522). The daemon cannot
+ * run Electron's config normalization, so it parses only the fields the
+ * metadata commands decide from, with the desktop read's rules, and writes
+ * only the keys a change names into the stored document: every other byte,
+ * the plugin-default fields included, stays as stored. A key it adds goes
+ * where Electron's config write puts it (`WORKSPACE_MANIFEST_KEYS` order), so
+ * a manifest Electron wrote canonically gets the bytes Electron would write.
+ * A manifest Electron would also canonicalize (legacy account MCP refs,
+ * hand-edited hooks, keys out of order) keeps those spellings.
+ */
 
 const LEGACY_SCRIPT_FIELDS = [
   'setupScript',
@@ -51,11 +69,13 @@ const LEGACY_SCRIPT_FIELDS = [
 
 const UNREADABLE_MESSAGE = new WorkspaceConfigUnreadableError().message;
 
+/** The desktop read of an absent manifest: the default configuration. */
 const DEFAULT_VIEW: W5WorkspaceManifestView = {
   type: 'multi-repo',
   repos: [],
 };
 
+/** The desktop's `normalizeScriptValue` for a legacy string field. */
 function legacyScriptValue(value: unknown): string | null | undefined {
   if (value === null) return null;
   if (typeof value !== 'string') return undefined;
@@ -63,6 +83,7 @@ function legacyScriptValue(value: unknown): string | null | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+/** The desktop's `normalizeLegacyScriptFields`. */
 export function readW5ManifestScripts(
   raw: Readonly<Record<string, unknown>>,
 ): ScriptOverrides | undefined {
@@ -93,6 +114,7 @@ export function readW5ManifestScripts(
   return normalizeScriptInputMap(merged);
 }
 
+/** The desktop's `normalizeWorkspaceType`. */
 function readType(
   document: Readonly<Record<string, unknown>>,
 ): W5WorkspaceManifestView['type'] {
@@ -102,6 +124,7 @@ function readType(
   return typeof document.repoPath === 'string' ? 'single-repo' : 'multi-repo';
 }
 
+/** The desktop's `normalizeWorkspaceRepo`; hooks only with a normalizer. */
 function readRepository(
   raw: unknown,
   readStoredHooks?: W5ManifestHookReader,
@@ -128,9 +151,11 @@ function readRepository(
 interface ParsedManifest {
   view: W5WorkspaceManifestView;
   read: W5ManifestEditRead;
+  /** Each parsed repository's stored entry, so an unchanged one is kept as stored. */
   stored: WeakMap<W5ManifestRepositoryView, Record<string, unknown>>;
 }
 
+/** The fields the commands decide from, as the desktop read normalizes them. */
 export function readW5ManifestView(
   document: Readonly<Record<string, unknown>>,
   readStoredHooks?: W5ManifestHookReader,
@@ -168,6 +193,7 @@ export function readW5ManifestView(
       ...readHooks(document, readStoredHooks),
       privateMemoryManagedBy:
         privateMemoryManagedBy === 'organization' ? 'organization' : undefined,
+      // The desktop read's owner: a malformed binding reads as Personal.
       ...(classifiedOwner.kind === 'organization' && {
         owner: {
           type: 'organization',
@@ -188,6 +214,7 @@ export function readW5ManifestView(
     },
     read: {
       authority: 'ok',
+      // The desktop read's rule: an organization marker needs a boolean.
       memoryMalformed:
         (privateMemory !== undefined && typeof privateMemory !== 'boolean') ||
         (privateMemoryManagedBy !== undefined &&
@@ -199,6 +226,12 @@ export function readW5ManifestView(
   };
 }
 
+/**
+ * Sets `key` in `document`, in place when it is stored, else at its canonical
+ * position: before the first stored key that the config write emits after it,
+ * or before the first key it does not know, which it emits last. `undefined`
+ * removes the key, as the config write omits it.
+ */
 function setKey(
   document: Record<string, unknown>,
   key: string,
@@ -222,6 +255,7 @@ function setKey(
   return Object.fromEntries(entries);
 }
 
+/** A scope's scripts, as the config write stores them; legacy fields fold in. */
 function withScripts(
   document: Record<string, unknown>,
   scripts: ScriptOverrides | undefined,
@@ -260,6 +294,7 @@ function writtenRepository(
     JSON.stringify(previousView.scripts ?? null) !==
       JSON.stringify(normalizeScriptInputMap(repo.scripts) ?? null);
   if (scriptsChanged) next = withScripts(next, repo.scripts, order);
+  // Stored hooks keep their bytes unless the change gives the repository new ones.
   const storedHooks = previous
     ? readHooks(previous, readStoredHooks).hooks
     : undefined;
@@ -271,6 +306,7 @@ function writtenRepository(
   return next;
 }
 
+/** The stored document with `change`'s keys written as the config write would. */
 export function applyW5ManifestChange(
   document: Readonly<Record<string, unknown>>,
   parsed: ParsedManifest,
@@ -322,6 +358,7 @@ export function applyW5ManifestChange(
       normalizeWorkspacePlanDetection(change.planDetection),
       order,
     );
+  // Retention keeps a `null` as stored: the desktop config write does.
   for (const key of [
     'archiveRetentionDays',
     'autoArchiveDays',
@@ -337,8 +374,6 @@ export function applyW5ManifestChange(
         : undefined,
       order,
     );
-  if (has('issueTracker'))
-    next = setKey(next, 'issueTracker', change.issueTracker, order);
   if (has('cowork')) next = setKey(next, 'cowork', change.cowork, order);
   if (has('defaultPluginSelections'))
     next = setKey(
@@ -350,6 +385,12 @@ export function applyW5ManifestChange(
   return next;
 }
 
+/**
+ * The fields a multi-repo project's conversion to single-repo clears: those
+ * the converted sidebar item does not carry, as Electron main's conversion
+ * assigns `toSidebarItemWorkspaceConfig` of it (CAN-3819). The owner keys
+ * stay as stored, as that write preserves ownership.
+ */
 const SINGLE_REPO_CONVERSION_CLEARED = [
   'sourceRepoPath',
   'suppressedRepoIds',
@@ -365,6 +406,11 @@ const SINGLE_REPO_CONVERSION_CLEARED = [
   'startPage',
 ] as const;
 
+/**
+ * `core.workspace.type.convert`'s single-repo manifest (CAN-9912): the
+ * stored document with the converted project's fields written as Electron
+ * main's conversion writes them, every other key kept as stored.
+ */
 export function applyW5SingleRepoConversion(
   document: Readonly<Record<string, unknown>>,
   repoPath: string,
@@ -387,6 +433,14 @@ export function applyW5SingleRepoConversion(
   return next;
 }
 
+/**
+ * The daemon's manifest editor over its own manifest repository. Each edit
+ * reads and writes inside the repository's write queue and the caller's
+ * commit scope, so the decision's preflight fences the bytes it read. Unlike
+ * the desktop write, a change to a manifest that is absent is refused rather
+ * than written from the default configuration: no metadata command creates a
+ * manifest, and the daemon cannot build Electron's default one.
+ */
 export function createW5DaemonManifestEditor(
   repository: Pick<
     WorkspaceManifestRepository,

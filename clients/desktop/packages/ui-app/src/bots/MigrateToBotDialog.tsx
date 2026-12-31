@@ -26,33 +26,53 @@ import {
 
 export { MIGRATE_TO_BOT_COPY };
 
+/** The step a migration stopped at; the task it migrates stays where it is. */
 export type MigrateToBotStep = keyof typeof MIGRATE_TO_BOT_FAILURE_COPY;
 
+/** Why a migration stopped, when the host names a reason with its own line. */
 export type MigrateToBotFailureReason = keyof typeof MIGRATE_TO_BOT_REASON_COPY;
 
+/** Where a migration is (CAN-9530); the host maps its result onto this. */
 export type MigrateToBotStatus =
   | { readonly kind: 'idle' }
   | { readonly kind: 'running' }
   | {
       readonly kind: 'failed';
       readonly step: MigrateToBotStep;
+      /** Shown instead of the step's line. */
       readonly reason?: MigrateToBotFailureReason;
     }
+  /** A step's outcome isn't known yet; Try again continues from it. */
   | { readonly kind: 'pending' };
 
+/** What the Migrate into a Bot dialog shows. */
 export interface MigrateToBotDialogView {
+  /** The task being migrated; each task's dialog starts fresh. */
   readonly taskId: string;
+  /** The task's title, as its row names it. */
   readonly taskTitle: string;
   readonly draft: NewBotDraft;
+  /** What the instructions field shows. */
   readonly instructions: string;
+  /** New Bot's rules, applied to this draft. */
   readonly validation: NewBotValidation;
+  /** Field errors show after the first Migrate, not while typing. */
   readonly showValidation: boolean;
   readonly status: MigrateToBotStatus;
+  /**
+   * Main holds a journal for this task: the fields are locked and Try again
+   * continues it, never a second Bot.
+   */
   readonly locked: boolean;
+  /**
+   * The Bot main's journal names for this task: the dialog is titled
+   * "Archive into" it, and Try again resumes into it (CAN-9556).
+   */
   readonly destination: string | null;
 }
 
 export interface MigrateToBotDialogControls {
+  /** Null while the dialog is closed. */
   readonly view: MigrateToBotDialogView | null;
   readonly close: () => void;
   readonly setName: (name: string) => void;
@@ -60,20 +80,30 @@ export interface MigrateToBotDialogControls {
   readonly setGlyph: (glyph: BotGlyph) => void;
   readonly setPins: (pins: readonly string[]) => void;
   readonly setInstructions: (instructions: string) => void;
+  /** Migrate, and Try again while main holds this task's journal. */
   readonly onConfirm: () => void;
 }
 
 export interface MigrateToBotDialogProps {
   readonly dialog: MigrateToBotDialogControls;
+  /** Projects the new Bot can be pinned to; none hides the field. */
   readonly projects: readonly BotIdentityProject[];
 }
 
+/**
+ * Migrate into a Bot (CAN-9530): confirms that a legacy Orchestrator task
+ * moves into a new Bot of its own. The name and avatar show; the
+ * description, pinned projects and instructions of New Bot wait under More
+ * options, collapsed on every open, and open when one of them has an error.
+ * The migration itself lives in the host's controls.
+ */
 export function MigrateToBotDialog({
   dialog,
   projects,
 }: MigrateToBotDialogProps): JSX.Element | null {
   const { view } = dialog;
   if (view === null) return null;
+  // Keyed so every open, of this task or another, starts collapsed.
   return (
     <MigrateToBotDialogBody
       key={view.taskId}
@@ -101,13 +131,17 @@ function MigrateToBotDialogBody({
     show && validation.instructions !== null
       ? NEW_BOT_FIELD_ERRORS.instructionsTooLong
       : null;
+  // An error under More options never hides behind it.
   const detailsError =
     show && (validation.description !== null || instructionsMessage !== null);
+  // Once an error opened More options, it stays open after the fix, so the
+  // field being edited keeps its place and focus (CAN-9556).
   const [errorShown, setErrorShown] = useState(detailsError);
   if (errorShown !== detailsError) {
     setErrorShown(detailsError);
     if (detailsError) setMoreOpen(true);
   }
+  // Try again continues main's journal; with none, Migrate sends the form.
   const submitLabel = running
     ? MIGRATE_TO_BOT_COPY.migrating
     : locked
@@ -123,6 +157,8 @@ function MigrateToBotDialogBody({
         view.destination === null ? (
           MIGRATE_TO_BOT_COPY.title
         ) : (
+          // Rule M (CAN-9556): the Bot's name, often the task's title, is
+          // masked for replay; the static prefix is not.
           <>
             {MIGRATE_TO_BOT_COPY.archiveIntoPrefix}{' '}
             <span className={REPLAY_MASK_CLASS}>{view.destination}</span>

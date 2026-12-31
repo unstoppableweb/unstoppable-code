@@ -34,6 +34,9 @@ export function TodoSectionBody({
     setShowCompleted(false);
   }, [resetKey]);
 
+  // Explicit empty contract: hosts (desktop wrapper today) guard before
+  // mounting, but a props-only shared body must not render an empty
+  // container if a future host forgets to.
   if (items.length === 0) {
     return null;
   }
@@ -52,14 +55,17 @@ export function TodoSectionBody({
   }
   return (
     <Stack gap="inline" data-testid="activity-todo-body">
+      {/* Active tasks */}
       {active.map((item) => (
         <TodoItemRow key={item.id} item={item} />
       ))}
 
+      {/* Pending tasks */}
       {pending.map((item) => (
         <TodoItemRow key={item.id} item={item} />
       ))}
 
+      {/* Completed tasks (collapsible) */}
       {completedCount > 0 && (
         <div className="pt-1">
           <Disclosure
@@ -81,6 +87,7 @@ export function TodoSectionBody({
   );
 }
 
+/** The Activity card's form: one status row per task, capped. */
 function TodoCardList({
   items,
 }: {

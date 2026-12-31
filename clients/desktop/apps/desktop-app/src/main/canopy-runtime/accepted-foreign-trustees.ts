@@ -6,6 +6,7 @@ import {
 } from '@canopy/desktop-instrumentation/node';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
+/** Which of the folders that opt into `foreignTrustees: 'accept'` was admitted. */
 export type AcceptedPathRole =
   | 'data_root'
   | 'runtime'
@@ -18,6 +19,11 @@ const OPERATION = 'canopy.daemon_data_folder';
 const logged = new Set<string>();
 const sent = new Set<AcceptedPathRole>();
 
+/**
+ * CAN-7915 (q-7, warn and carry on): main.log names the path and the accepted
+ * SIDs, once per path and SID set per launch; telemetry gets only the closed
+ * code and role, once per role per launch.
+ */
 export function reportAcceptedForeignTrustees(
   path: string,
   role: AcceptedPathRole,
@@ -44,5 +50,7 @@ export function reportAcceptedForeignTrustees(
     );
     startDesktopOperation(OPERATION, { operationKey, context });
     succeedDesktopOperation(OPERATION, { operationKey, context });
-  } catch {}
+  } catch {
+    // Telemetry never affects startup.
+  }
 }

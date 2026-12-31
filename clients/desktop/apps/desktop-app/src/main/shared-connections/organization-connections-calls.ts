@@ -9,17 +9,30 @@ import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-hos
 import { loadCanopyCloudAccount } from '../lib/canopy-cloud-account-store';
 import { runOnDaemon } from '../lib/daemon-integration-credential-seam-route';
 
+// ---------------------------------------------------------------------------
+// The organization Settings Connectors page's calls on desktop (CAN-6245):
+// `core.integration.sharedConnection.{list,tools,usage.list,connect,reconnect,
+// disconnect,remove}` on the web core as the signed-in account. Refusals stay the web
+// core's `CanopyClientError`, so the settings page tells lost access from a
+// server it cannot reach; an absent operation answers capability_unavailable.
+// CAN-9911: core-daemon relays them with its own credential, bound to that
+// account; main never runs them in process: no daemon answers `unavailable`.
+// ---------------------------------------------------------------------------
+
+/** The removed in-process call's bound; the daemon gets the same deadline. */
 const CALL_TIMEOUT_MS = 30_000;
 
 type InstructionName = keyof typeof WRITES;
 
 export interface OrganizationConnectionsCalls {
   list(organizationId: string): Promise<unknown>;
+  /** Every tool a connection's server offers, for a project's tool limit. */
   tools(
     organizationId: string,
     connectionId: string,
     projectId?: string,
   ): Promise<unknown>;
+  /** The uses of the organization's connections, filtered, one page. */
   usage(params: SharedConnectionUsageListParams): Promise<unknown>;
   instruction(name: InstructionName, params: unknown): Promise<unknown>;
 }
@@ -28,6 +41,7 @@ function refused(kind: CanopyErrorKind, message: string): CanopyClientError {
   return new CanopyClientError({ kind, message, retry: { kind: 'never' } });
 }
 
+/** The page's request, checked against its operation's schema before any send. */
 function valid<T>(
   schema: {
     safeParse(value: unknown): { success: true; data: T } | { success: false };
@@ -39,9 +53,17 @@ function valid<T>(
   return parsed.data;
 }
 
+/** Call options for the daemon: the request's `_meta`, binding and bound. */
 type Bound = { readonly metadata: object; readonly signal: AbortSignal };
 type Send = (client: ElectronDaemonClient, options: Bound) => Promise<unknown>;
 
+/**
+ * The integration-credential route's session (its one grant, Ruling 06:34
+ * Q2). Each call is bound to the signed-in account in its host-reserved
+ * `_meta`; the daemon refuses a call bound to another or no account
+ * (failed_precondition, Ruling 10:24 Q2). A keyed write past the bound stays
+ * retryable with its key (runOnDaemon).
+ */
 async function withClient(
   keyed: boolean,
   meta: object | undefined,
@@ -64,6 +86,7 @@ async function withClient(
   }
 }
 
+// Each write by name, so the census sees what main sends (one copy each).
 const CONNECT = 'core.integration.sharedConnection.connect';
 const RECONNECT = 'core.integration.sharedConnection.reconnect';
 const DISCONNECT = 'core.integration.sharedConnection.disconnect';

@@ -37,11 +37,18 @@ function NoData(): JSX.Element {
 interface StackedTimeSeriesChartProps {
   series: PivotedSeries;
   granularity: 'hour' | 'day' | 'week';
+  /** Formats a stacked value for the tooltip (e.g. tokens vs. currency). */
   valueFormatter: (value: number) => string;
+  /** Accessible chart title. */
   ariaLabel: string;
+  /** Extra classes for the chart frame (for example replay privacy). */
   className?: string;
 }
 
+/**
+ * Stacked vertical bar chart over time buckets, one stack segment per series
+ * key (provider or model). Empty series render a muted placeholder.
+ */
 export function StackedTimeSeriesChart({
   series,
   granularity,
@@ -124,6 +131,7 @@ interface CategoryBarChartProps {
   ariaLabel: string;
 }
 
+/** Horizontal bar chart for a flat category breakdown (e.g. tool categories). */
 export function CategoryBarChart({
   data,
   valueFormatter,
@@ -189,13 +197,16 @@ export function CategoryBarChart({
 }
 
 export interface ComparisonSeries {
+  /** Row key in `data`. */
   key: string;
   label: string;
+  /** Fixed theme role, e.g. `var(--fg-accent)`. */
   color: string;
 }
 
 interface ComparisonLineChartProps {
   data: ReadonlyArray<Record<string, string | number>>;
+  /** Row key holding the bucket start ISO timestamp. */
   bucketKey: string;
   granularity: 'hour' | 'day' | 'week';
   series: readonly [ComparisonSeries, ComparisonSeries];
@@ -204,6 +215,7 @@ interface ComparisonLineChartProps {
   testId?: string;
 }
 
+/** Two named series over time buckets, legend top right. */
 export function ComparisonLineChart({
   data,
   bucketKey,
@@ -284,6 +296,7 @@ export interface PairedCategoryDatum {
   label: string;
   first: number;
   second: number;
+  /** Optional tooltip detail per side (e.g. cost share). */
   firstDetail?: string;
   secondDetail?: string;
 }
@@ -291,11 +304,13 @@ export interface PairedCategoryDatum {
 interface PairedCategoryBarChartProps {
   data: readonly PairedCategoryDatum[];
   series: readonly [ComparisonSeries, ComparisonSeries];
+  /** Formats bar-end labels and the axis. */
   valueFormatter: (value: number) => string;
   ariaLabel: string;
   testId?: string;
 }
 
+/** Grouped horizontal bars (two per category) with value labels at the end. */
 export function PairedCategoryBarChart({
   data,
   series,

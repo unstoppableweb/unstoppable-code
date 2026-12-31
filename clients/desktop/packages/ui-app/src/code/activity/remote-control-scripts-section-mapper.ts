@@ -164,6 +164,8 @@ export function remoteControlScriptsToSectionModel(
   );
   latestRuns.forEach((run, scriptKey): void => {
     if (!descriptorKeys.has(scriptKey)) {
+      // Preserve the current portal's orphan-run row. It can be stopped while
+      // active, but cannot be rerun because no descriptor payload exists.
       entries.push(toEntry(run, true));
     }
   });

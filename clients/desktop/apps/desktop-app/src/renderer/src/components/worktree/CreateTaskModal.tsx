@@ -5,33 +5,22 @@ import { toAppError } from '@canopy/protocol/app-errors';
 import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
-import { useIssueTrackerAvailability } from '@/hooks/useIssueTrackerAvailability';
+import { useLinearAvailability } from '@/hooks/useLinearStatus';
 import { useContextScopedWorkspaces } from '@/hooks/useContextScopedWorkspaces';
 import { useWorkspaceContextReset } from '@/hooks/useWorkspaceContextReset';
 import { DialogModal } from '../shared/DialogModal';
 import { LoadingSpinner } from '../shared/loading';
 import type {
   BranchEntry,
+  LinearTicketSearchResult,
   ResolvePullRequestResponse,
 } from '@canopy/desktop-shared/types';
-import {
-  buildIssueTaskText,
-  issueTrackerProvider,
-  issueTrackerSearchFailureMessage,
-  type IssueTrackerIssueLink,
-  type IssueTrackerIssueSummary,
-  type IssueTrackerProviderDescriptor,
-} from '@canopy/protocol/issue-trackers';
-import {
-  issueTrackerCopy,
-  type IssueTrackerCopy,
-} from '@canopy/ui-app/issue-trackers';
-import { IssueTrackerIcon } from '@canopy/ui-shared/icons';
 import { parsePullRequestReference } from '@canopy/protocol/portable-tasks/pull-request-reference';
 import type { CreateFromMode } from '@canopy/desktop-shared/lib/create-from-reference';
 import {
+  buildLinearTaskText,
   createOptionsForBranch,
-  createOptionsForIssue,
+  createOptionsForLinear,
   createOptionsForPr,
   isWorkspaceEligibleForCreateFrom,
   replaceGeneratedTaskText,
@@ -51,7 +40,6 @@ import {
   DelayedLoadingPlaceholder,
   FormField,
   ListRow,
-  Notice,
   SearchField,
   SegmentedControl,
   type SegmentedControlOption,
@@ -62,19 +50,7 @@ import {
   WordBoundaryTruncatedText,
 } from '@canopy/ui-shared/components';
 import { WorkspaceDropdown } from '../shared/WorkspaceDropdown';
-import {
-  heldIssueTrackerLink,
-  isLinkIntoTrackers,
-  issueTrackerProviderOfLink,
-  issueTrackerSettingsLocations,
-  searchProjectIssueTrackers,
-} from '@/lib/issueTrackers';
-import {
-  doesProjectAcceptIssue,
-  useIsProjectIssueTrackerPending,
-} from '@/lib/projectIssueTracker';
-import { useOfferedIssueTrackers } from '@/lib/offeredIssueTrackers';
-import { loadOrganizationIssueTrackers } from '@/stores/organizationIssueTrackerStore';
+import { LINEAR_SETTINGS_LOCATION } from '@/lib/navigation/settings-destinations';
 
 interface CreateTaskModalProps {
   initialWorkspaceId?: string;
@@ -98,49 +74,15 @@ interface CreateTaskModalProps {
 
 const SEARCH_DEBOUNCE_MS = 300;
 
-interface IssueTrackerPresentation {
-  providers: readonly IssueTrackerProviderDescriptor[];
-  copy: IssueTrackerCopy;
-  testId: string;
-  heading: string;
-  searchTarget: string;
-  referenceNoun: string;
-  settingsLocation: string;
-}
-
-function issueTrackerPresentation(
-  connected: readonly IssueTrackerProviderDescriptor[],
-  offered: readonly IssueTrackerProviderDescriptor[],
-): IssueTrackerPresentation {
-  const providers = connected.length > 0 ? connected : offered;
-  const [only] = providers;
-  const single = providers.length === 1 && only !== undefined;
-  return {
-    providers,
-    copy: issueTrackerCopy(providers),
-    testId: single ? only.id : 'issue',
-    heading: single ? `${only.label} ${only.ticketNoun}` : 'Issue',
-    searchTarget: single ? only.label : 'issues',
-    referenceNoun: single ? only.label : 'issue',
-    settingsLocation: issueTrackerSettingsLocations(providers),
-  };
-}
-
-function issueTrackerKeyPrompt(issues: IssueTrackerPresentation): string {
-  return `${issues.copy.requiresKey} Add one in ${issues.settingsLocation}.`;
-}
-
 interface CreateFromControlProps {
   mode: CreateFromMode;
-  issueAvailable: boolean;
-  issues: IssueTrackerPresentation;
+  linearAvailable: boolean;
   onChange: (mode: CreateFromMode) => void;
 }
 
 function CreateFromControl({
   mode,
-  issueAvailable,
-  issues,
+  linearAvailable,
   onChange,
 }: CreateFromControlProps): JSX.Element {
   const options: readonly SegmentedControlOption<CreateFromMode>[] = [
@@ -148,11 +90,13 @@ function CreateFromControl({
     { value: 'branch', label: 'Branch', dataTestId: 'create-task-mode-branch' },
     { value: 'pr', label: 'PR', dataTestId: 'create-task-mode-pr' },
     {
-      value: 'issue',
-      label: issues.copy.rowLabel,
-      dataTestId: `create-task-mode-${issues.testId}`,
-      unavailable: !issueAvailable,
-      tooltip: issueAvailable ? undefined : issueTrackerKeyPrompt(issues),
+      value: 'linear',
+      label: 'Linear',
+      dataTestId: 'create-task-mode-linear',
+      unavailable: !linearAvailable,
+      tooltip: linearAvailable
+        ? undefined
+        : `Linear tasks require an API key. Add one in ${LINEAR_SETTINGS_LOCATION}.`,
     },
   ];
 
@@ -170,12 +114,15 @@ function CreateFromControl({
   );
 }
 
-interface IssueCardProps {
-  ticket: IssueTrackerIssueSummary;
+interface LinearTicketCardProps {
+  ticket: LinearTicketSearchResult;
   onClear: () => void;
 }
 
-function IssueCard({ ticket, onClear }: IssueCardProps): JSX.Element {
+function LinearTicketCard({
+  ticket,
+  onClear,
+}: LinearTicketCardProps): JSX.Element {
   const description = ticket.description?.trim() ?? '';
   return (
     <Surface variant="sunken" corner="8" padding="compact">
@@ -209,55 +156,50 @@ function IssueCard({ ticket, onClear }: IssueCardProps): JSX.Element {
           </TextLink>
         </Stack>
         <Button size="compact" onClick={onClear}>
-          Change{' '}
-          {issueTrackerProvider(ticket.providerId)?.ticketNoun ?? 'issue'}
+          Change ticket
         </Button>
       </div>
     </Surface>
   );
 }
 
-interface IssueSearchProps {
-  issues: IssueTrackerPresentation;
+interface LinearSearchProps {
   query: string;
   onQueryChange: (value: string) => void;
-  showResults: boolean;
-  results: IssueTrackerIssueSummary[];
+  results: LinearTicketSearchResult[];
   searching: boolean;
+  /** The last search failed; its results are not a "no match". */
   error: InlineFailure | null;
   onRetry: () => void;
-  onSelect: (ticket: IssueTrackerIssueSummary) => void;
+  onSelect: (ticket: LinearTicketSearchResult) => void;
 }
 
-function IssueSearch({
-  issues,
+function LinearSearch({
   query,
   onQueryChange,
-  showResults,
   results,
   searching,
   error,
   onRetry,
   onSelect,
-}: IssueSearchProps): JSX.Element {
-  const showProvider = issues.providers.length > 1;
+}: LinearSearchProps): JSX.Element {
   const trimmedQuery = query.trim();
   let dropdownContent: JSX.Element | null = null;
-  if (showResults && trimmedQuery.length > 0) {
+  if (trimmedQuery.length > 0) {
     if (searching) {
       dropdownContent = (
         <div
           className="flex items-center justify-center px-3 py-3 fg-secondary"
-          data-testid={`create-task-${issues.testId}-searching`}
+          data-testid="create-task-linear-searching"
         >
           <LoadingSpinner />
         </div>
       );
+    } else if (error) {
+      dropdownContent = null;
     } else if (results.length === 0) {
-      dropdownContent = error ? null : (
-        <p className="px-3 py-2 text-xs fg-secondary">
-          {issues.copy.noMatches}
-        </p>
+      dropdownContent = (
+        <p className="px-3 py-2 text-xs fg-secondary">No matching tickets</p>
       );
     } else {
       dropdownContent = (
@@ -265,20 +207,13 @@ function IssueSearch({
           {results.map((ticket) => {
             const description = ticket.description?.trim() ?? '';
             return (
-              <li key={`${ticket.providerId}:${ticket.id}`}>
+              <li key={ticket.id}>
                 <ListRow
                   onClick={() => onSelect(ticket)}
-                  data-testid={`create-task-${issues.testId}-result-${ticket.id}`}
+                  data-testid={`create-task-linear-result-${ticket.id}`}
                   description={description.length > 0 ? description : undefined}
                 >
                   <span className="flex min-w-0 items-center gap-2">
-                    {showProvider && (
-                      <IssueTrackerIcon
-                        providerId={ticket.providerId}
-                        size={14}
-                        className="shrink-0"
-                      />
-                    )}
                     <span className="shrink-0 font-mono text-xs fg-secondary">
                       {ticket.identifier}
                     </span>
@@ -302,23 +237,23 @@ function IssueSearch({
       <SearchField
         value={query}
         onValueChange={onQueryChange}
-        aria-label={`Search ${issues.searchTarget}`}
-        placeholder={issues.copy.searchPlaceholder}
-        data-testid={`create-task-${issues.testId}-search`}
+        aria-label="Search Linear"
+        placeholder="Search Linear by id or title…"
+        data-testid="create-task-linear-search"
       />
       {dropdownContent && (
         <Surface variant="sunken" corner="8" className="overflow-hidden">
           <div className="max-h-64 overflow-y-auto">{dropdownContent}</div>
         </Surface>
       )}
-      {showResults && trimmedQuery.length > 0 && !searching && (
+      {trimmedQuery.length > 0 && !searching && (
         <DesktopErrorBanner
-          errorSource={`create-task-${issues.testId}-search-error`}
+          errorSource="create-task-linear-search-error"
           className=""
           error={error?.error}
           details={error?.details}
           onRetry={onRetry}
-          testId={`create-task-${issues.testId}-search-error`}
+          testId="create-task-linear-search-error"
         />
       )}
     </Stack>
@@ -333,6 +268,7 @@ interface BranchResultsProps {
   onSelect: (name: string) => void;
 }
 
+/** Plain branches the loading skeleton lays out as the result list. */
 const SAMPLE_BRANCH_OPTIONS: BranchOption[] = [
   {
     name: 'main',
@@ -512,14 +448,13 @@ export function CreateTaskModal({
   const [mode, setMode] = useState<CreateFromMode>('new');
   const [referenceQuery, setReferenceQuery] = useState('');
   const [selectedTicket, setSelectedTicket] =
-    useState<IssueTrackerIssueSummary | null>(null);
+    useState<LinearTicketSearchResult | null>(null);
   const [searchResults, setSearchResults] = useState<
-    IssueTrackerIssueSummary[]
+    LinearTicketSearchResult[]
   >([]);
-  const [pastedIssueLink, setPastedIssueLink] =
-    useState<IssueTrackerIssueLink | null>(null);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<InlineFailure | null>(null);
+  // Bumped by Try again to repeat a failed search or branch load.
   const [searchAttempt, setSearchAttempt] = useState(0);
   const [branchTargetsAttempt, setBranchTargetsAttempt] = useState(0);
   const [branchTargetsError, setBranchTargetsError] =
@@ -533,52 +468,14 @@ export function CreateTaskModal({
   const [prError, setPrError] = useState<InlineFailure | null>(null);
   const [contextChanged, setContextChanged] = useState(false);
   const lastGeneratedTaskTextRef = useRef('');
-  const latestWorkspaceIdRef = useRef(selectedWorkspaceId);
-  latestWorkspaceIdRef.current = selectedWorkspaceId;
-  const latestTicketRef = useRef(selectedTicket);
-  latestTicketRef.current = selectedTicket;
 
-  const issueTrackers = useIssueTrackerAvailability(
-    selectedWorkspaceId || null,
-  );
-  const issueAvailable = issueTrackers.available;
-  const trackerCount = issueTrackers.providers.length;
-  const needsConnection = issueTrackers.needsConnection !== null;
-  const offeredTrackers = useOfferedIssueTrackers();
-  const issues = useMemo(
-    () =>
-      issueTrackerPresentation(
-        issueTrackers.needsConnection === null
-          ? issueTrackers.connected
-          : [issueTrackers.needsConnection],
-        offeredTrackers,
-      ),
-    [issueTrackers.connected, issueTrackers.needsConnection, offeredTrackers],
-  );
-  const { searchTarget } = issues;
-  const linkedProviderId = issueTrackerProviderOfLink(
-    pastedIssueLink,
-    referenceQuery.trim(),
-  );
-  const canSearchIssues =
-    !needsConnection ||
-    issueTrackers.openable.some((tracker) => tracker.id === linkedProviderId);
-
-  const hasNoIssueSource =
-    issueTrackers.loaded &&
-    !needsConnection &&
-    issueTrackers.openable.length === 0 &&
-    !issueTrackers.providers.some((entry) => entry.statusPending);
-  useEffect(() => {
-    if (mode === 'issue' && hasNoIssueSource && !selectedTicket) setMode('new');
-  }, [mode, hasNoIssueSource, selectedTicket]);
+  const { available: linearAvailable } = useLinearAvailability();
 
   useWorkspaceContextReset((): void => {
     setSelectedWorkspaceId('');
     setTaskText('');
     setMode('new');
     setReferenceQuery('');
-    setPastedIssueLink(null);
     setSelectedTicket(null);
     setSearchResults([]);
     setSelectedBranch(null);
@@ -587,6 +484,7 @@ export function CreateTaskModal({
     setContextChanged(true);
   });
 
+  // Keep the selected workspace valid if the projects list changes while open.
   useEffect(() => {
     if (
       selectedWorkspaceId &&
@@ -598,12 +496,18 @@ export function CreateTaskModal({
     }
   }, [eligibleWorkspaces, selectedWorkspaceId]);
 
+  // Debounced Linear search. A monotonically increasing sequence number
+  // ensures that a slow earlier response cannot overwrite results from a
+  // later query.
   const searchSeqRef = useRef(0);
   useEffect(() => {
-    if (mode !== 'issue') return;
+    if (mode !== 'linear') {
+      return;
+    }
     const trimmed = referenceQuery.trim();
     setSearchError(null);
-    if (trimmed.length === 0 || !canSearchIssues) {
+    if (trimmed.length === 0) {
+      // Skip the IPC call entirely when input is empty.
       searchSeqRef.current += 1;
       setSearching(false);
       setSearchResults([]);
@@ -614,25 +518,14 @@ export function CreateTaskModal({
     setSearching(true);
     const timer = window.setTimeout(() => {
       void (async (): Promise<void> => {
-        let results: IssueTrackerIssueSummary[] = [];
+        let results: LinearTicketSearchResult[] = [];
         let failure: InlineFailure | null = null;
         try {
-          const response = await searchProjectIssueTrackers(trimmed, {
-            projectId: selectedWorkspaceId,
-            providerId: linkedProviderId,
-            trackerCount,
-          });
-          results = response.issues;
-          const [firstFailure] = response.failures;
-          if (firstFailure)
-            failure = { error: issueTrackerSearchFailureMessage(firstFailure) };
+          results = await window.api.searchLinearIssues(trimmed);
         } catch (error) {
           const appError = toAppError(resolveClientAppError(error));
           if (appError)
-            failure = inlineFailure(
-              appError,
-              `Couldn't search ${searchTarget}.`,
-            );
+            failure = inlineFailure(appError, "Couldn't search Linear.");
         }
         if (searchSeqRef.current !== seq) {
           return;
@@ -647,17 +540,10 @@ export function CreateTaskModal({
       searchSeqRef.current += 1;
       window.clearTimeout(timer);
     };
-  }, [
-    mode,
-    canSearchIssues,
-    referenceQuery,
-    searchAttempt,
-    selectedWorkspaceId,
-    searchTarget,
-    linkedProviderId,
-    trackerCount,
-  ]);
+  }, [mode, referenceQuery, searchAttempt]);
 
+  // Branch targets for the selected workspace power both the Branch-mode list
+  // and the Linear existing-vs-new-branch decision.
   useEffect(() => {
     setSelectedBranch(null);
     setResolvedPr(null);
@@ -693,6 +579,7 @@ export function CreateTaskModal({
     };
   }, [selectedWorkspaceId, branchTargetsAttempt]);
 
+  // Debounced PR resolution with a sequence guard (mirrors the Linear search).
   const prSeqRef = useRef(0);
   useEffect(() => {
     if (mode !== 'pr') return;
@@ -752,6 +639,11 @@ export function CreateTaskModal({
         }
       })();
     }, SEARCH_DEBOUNCE_MS);
+    // Bump the sequence in cleanup so any dispatched-but-unresolved IPC is
+    // invalidated on mode switch, unmount, or dependency change — a late
+    // response can no longer set resolvedPr/taskText after the user leaves PR
+    // mode. Cleanup runs before the next effect invocation, so it also covers
+    // the early-return paths.
     return (): void => {
       prSeqRef.current += 1;
       window.clearTimeout(timer);
@@ -759,58 +651,27 @@ export function CreateTaskModal({
   }, [mode, referenceQuery, selectedWorkspaceId, eligibleWorkspaces]);
 
   const handleModeChange = (next: CreateFromMode): void => {
+    // Per-mode selections are intentionally preserved so pill round-trips are
+    // non-destructive (matches the previous Manual ↔ Linear behavior).
     setMode(next);
   };
 
-  const handleIssueQueryChange = (value: string): void => {
-    setReferenceQuery(value);
-    setPastedIssueLink((held) => heldIssueTrackerLink(held, value));
-  };
-
-  const fillGeneratedTaskText = (generated: string): void => {
-    const previous = lastGeneratedTaskTextRef.current;
-    setTaskText((current) =>
-      replaceGeneratedTaskText(current, previous, generated),
-    );
-    lastGeneratedTaskTextRef.current = generated;
-  };
-
-  const handleWorkspaceChange = (workspaceId: string): void => {
-    setSelectedWorkspaceId(workspaceId);
-    if (workspaceId === selectedWorkspaceId) return;
-    setPastedIssueLink(null);
-    const workspace = eligibleWorkspaces.find(({ id }) => id === workspaceId);
-    if (!workspace || !selectedTicket) return;
-    const dropUnacceptedIssue = (): void => {
-      if (doesProjectAcceptIssue(workspace, selectedTicket)) return;
-      setSelectedTicket(null);
-      fillGeneratedTaskText('');
-    };
-    dropUnacceptedIssue();
-    void loadOrganizationIssueTrackers([workspace]).then(() => {
-      if (
-        latestWorkspaceIdRef.current === workspaceId &&
-        latestTicketRef.current === selectedTicket
-      )
-        dropUnacceptedIssue();
-    });
-  };
-
+  // Auto-detect the source from the typed/pasted reference and flip the pill.
+  // This runs only from the branch/PR reference input's onChange, so Linear
+  // search typing is naturally excluded and clicking a pill (no text change)
+  // never re-triggers detection — making manual overrides stick.
   const handleReferenceQueryChange = (value: string): void => {
-    const acceptsIssue =
-      issueAvailable || isLinkIntoTrackers(value, issueTrackers.openable);
     const { detected, referenceQuery: nextReferenceQuery } =
-      resolveCreateFromReferenceInput(value, acceptsIssue);
+      resolveCreateFromReferenceInput(value, linearAvailable);
     setReferenceQuery(nextReferenceQuery);
-    setPastedIssueLink((held) => heldIssueTrackerLink(held, value));
     if (!detected) {
       return;
     }
-    if (detected.mode === 'issue' && acceptsIssue) {
-      setMode('issue');
+    if (detected.mode === 'linear' && linearAvailable) {
+      setMode('linear');
       return;
     }
-    if (detected.mode !== 'issue' && detected.mode !== mode) {
+    if (detected.mode !== 'linear' && detected.mode !== mode) {
       setMode(detected.mode);
     }
   };
@@ -834,21 +695,19 @@ export function CreateTaskModal({
     if (mode === 'pr' && resolvedPr) {
       return createOptionsForPr(resolvedPr);
     }
-    if (mode === 'issue' && selectedTicket) {
-      return createOptionsForIssue(selectedTicket);
+    if (mode === 'linear' && selectedTicket) {
+      return createOptionsForLinear(selectedTicket);
     }
     return undefined;
   }, [mode, selectedBranch, resolvedPr, selectedTicket]);
 
   const effectiveTaskText = useMemo(() => {
-    if (mode === 'issue' && selectedTicket && trimmedText.length === 0) {
-      return buildIssueTaskText(selectedTicket);
+    if (mode === 'linear' && selectedTicket && trimmedText.length === 0) {
+      return buildLinearTaskText(selectedTicket);
     }
     return trimmedText;
   }, [mode, selectedTicket, trimmedText]);
 
-  const issueTrackerPending =
-    useIsProjectIssueTrackerPending(selectedWorkspaceId);
   const canSubmit =
     Boolean(selectedWorkspaceId) &&
     (mode === 'new'
@@ -857,7 +716,8 @@ export function CreateTaskModal({
         ? selectedBranch !== null
         : mode === 'pr'
           ? resolvedPr !== null
-          : selectedTicket !== null && !issueTrackerPending);
+          : selectedTicket !== null);
+  // Pipelines consume the task text (`task_ready`), so it must be non-empty.
   const canSubmitPipeline = canSubmit && effectiveTaskText.length > 0;
 
   const handleChat = (): void => {
@@ -913,19 +773,18 @@ export function CreateTaskModal({
               <WorkspaceDropdown
                 workspaces={eligibleWorkspaces}
                 selectedWorkspaceId={selectedWorkspaceId}
-                onSelect={handleWorkspaceChange}
+                onSelect={setSelectedWorkspaceId}
                 testIdPrefix="create-task-workspace"
               />
             </div>
 
             <CreateFromControl
               mode={mode}
-              issueAvailable={issueAvailable || needsConnection}
-              issues={issues}
+              linearAvailable={linearAvailable}
               onChange={handleModeChange}
             />
 
-            {mode !== 'new' && mode !== 'issue' && (
+            {mode !== 'new' && mode !== 'linear' && (
               <Stack gap="inline">
                 <TextInput
                   type="text"
@@ -933,9 +792,9 @@ export function CreateTaskModal({
                   onChange={(event) =>
                     handleReferenceQueryChange(event.target.value)
                   }
-                  placeholder={`Paste a branch, PR link/#, or ${issues.providers.length === 1 ? `${issues.referenceNoun} issue` : 'issue'}…`}
+                  placeholder="Paste a branch, PR link/#, or Linear issue…"
                   data-testid="create-from-reference-input"
-                  aria-label={`Branch, PR, or ${issues.referenceNoun} reference`}
+                  aria-label="Branch, PR, or Linear reference"
                 />
                 {mode === 'branch' &&
                   (selectedBranch ? (
@@ -976,44 +835,39 @@ export function CreateTaskModal({
               </Stack>
             )}
 
-            {mode === 'issue' && (
+            {mode === 'linear' && (
               <div className="flex flex-col gap-1.5">
                 <span className="block text-xs fg-secondary">
-                  {issues.heading}
+                  Linear ticket
                 </span>
                 {selectedTicket ? (
-                  <IssueCard
+                  <LinearTicketCard
                     ticket={selectedTicket}
                     onClear={() => setSelectedTicket(null)}
                   />
                 ) : (
-                  <>
-                    {needsConnection && (
-                      <Notice
-                        intent="neutral"
-                        data-testid={`create-task-${issues.testId}-connect`}
-                      >
-                        {`${issues.copy.connectReason} You can connect it in ${issues.settingsLocation}.`}
-                      </Notice>
-                    )}
-                    {(!needsConnection ||
-                      issueTrackers.openable.length > 0) && (
-                      <IssueSearch
-                        issues={issues}
-                        query={referenceQuery}
-                        onQueryChange={handleIssueQueryChange}
-                        showResults={canSearchIssues}
-                        results={searchResults}
-                        searching={searching}
-                        error={searchError}
-                        onRetry={() => setSearchAttempt((n) => n + 1)}
-                        onSelect={(ticket) => {
-                          setSelectedTicket(ticket);
-                          fillGeneratedTaskText(buildIssueTaskText(ticket));
-                        }}
-                      />
-                    )}
-                  </>
+                  <LinearSearch
+                    query={referenceQuery}
+                    onQueryChange={setReferenceQuery}
+                    results={searchResults}
+                    searching={searching}
+                    error={searchError}
+                    onRetry={() => setSearchAttempt((n) => n + 1)}
+                    onSelect={(ticket) => {
+                      setSelectedTicket(ticket);
+                      const generatedTaskText = buildLinearTaskText(ticket);
+                      const previousGeneratedTaskText =
+                        lastGeneratedTaskTextRef.current;
+                      setTaskText((current) =>
+                        replaceGeneratedTaskText(
+                          current,
+                          previousGeneratedTaskText,
+                          generatedTaskText,
+                        ),
+                      );
+                      lastGeneratedTaskTextRef.current = generatedTaskText;
+                    }}
+                  />
                 )}
               </div>
             )}

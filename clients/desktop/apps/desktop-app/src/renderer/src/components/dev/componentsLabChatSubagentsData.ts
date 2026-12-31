@@ -5,6 +5,8 @@ import type {
   SubagentWorktreeSummaryState,
 } from '@canopy/ui-shared/components';
 
+/** Fixtures for the subagent chat sheets. */
+
 export function node(
   id: string,
   title: string,

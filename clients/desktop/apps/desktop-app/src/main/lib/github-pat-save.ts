@@ -23,6 +23,8 @@ import {
 } from './secure-storage-policy';
 import { writeFileAtomically } from './atomic-file';
 
+// Keep the native file change and the matching daemon acknowledgement in
+// order. In particular a delayed clear must not overtake the next set.
 let pendingSave = Promise.resolve();
 
 export function saveGitHubPat(token: string): Promise<void> {
@@ -36,6 +38,7 @@ async function saveOnDaemon(token: string): Promise<void> {
     const credentialKind = 'github.pat';
     if (typeof token !== 'string') throw new Error('Invalid credential.');
     if (token) {
+      // Check the wire limit before replacing the native copy.
       CoreIntegrationCredentialSetParamsSchema.parse({
         credentialKind,
         secret: token,
@@ -62,6 +65,8 @@ async function saveOnDaemon(token: string): Promise<void> {
       throw new Error('Credential service unavailable.');
     }
 
+    // The daemon fences its copy to the exact safeStorage ciphertext on disk.
+    // Main retains the native encryption key and legacy path compatibility.
     const filePath = getGitHubPatFilePath();
     const legacyPath = getLegacyGitHubPatFilePath();
     let result;
@@ -100,6 +105,7 @@ async function saveOnDaemon(token: string): Promise<void> {
       throw new Error('Unexpected credential response.');
     }
   } catch (error) {
+    // Drop transport, validation and native error text before IPC or reporting.
     const failure = getSecureStorageFailure(error);
     if (failure) throw new SecureStorageOperationError(failure);
     throw new Error('GitHub credential save failed.');

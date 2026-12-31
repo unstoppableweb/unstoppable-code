@@ -18,13 +18,36 @@ import {
   w5CompositionLocks,
 } from './w5-composition-operation';
 
-export type ArchiveRestoreRecordSource = 'archived_container_restore';
+/**
+ * The destination worktree records of `core.archive.container.restore`
+ * (CAN-3824): the row a files-only (version-3) archive restore adds to the
+ * destination project's worktree list, and the removal of that row when the
+ * restore rolls back. The restore's files, chats, Git state and archive
+ * manifest stay in `archived-container-restore.ts`; only these list writes go
+ * through here.
+ *
+ * Each record checks the destination identity (the staged id and its
+ * `createdAt`) under the per-workspace worktree list lock, in the same write
+ * that changes the list, so a concurrent create, update or archive keeps its
+ * rows and fields, a repeated restore never adds a second row, and a rollback
+ * never removes a row a later incarnation now owns. The unregistered restore
+ * command owns caller revisions and receipts (CAN-3805); its row publication
+ * joins a record-only transition, while rollback keeps its original path.
+ * Both apply as decisions through the record decision port (W6e1).
+ */
+
+/** The caller of a restore record. */
+export type ArchiveRestoreRecordSource =
+  /** `archived-containers:restore`, through `restoreArchivedContainer`. */
+  'archived_container_restore';
 
 const SOURCES: ReadonlySet<string> = new Set<ArchiveRestoreRecordSource>([
   'archived_container_restore',
 ]);
 
+/** The row a files-only restore stages for its destination. */
 export interface RestoredWorktreeRow {
+  /** Opaque restore operation token; never used as the row identity. */
   stagingId: string;
   uuid: string;
   displayName: string;
@@ -37,23 +60,33 @@ export interface RestoredWorktreeRow {
 export interface RestoredWorktreeRecord {
   source: ArchiveRestoreRecordSource;
   workspaceId: string;
+  /** The archived container the row is restored from. */
   archiveId: string;
   worktree: RestoredWorktreeRow;
 }
 
+/**
+ * `recorded` added the row; `already-recorded` found the same incarnation in
+ * the list (a repeated or concurrent restore) and wrote nothing.
+ */
 export type RestoredWorktreeRecordStatus = 'recorded' | 'already-recorded';
 
 export interface RestoredWorktreeRecordOutcome {
   status: RestoredWorktreeRecordStatus;
+  /** The committed row. */
   worktree: WorktreeData;
 }
 
 export type RestoredWorktreeRecordRefusal =
   | 'invalid-request'
+  /** Another incarnation holds the staged id. */
   | 'identity-changed'
+  /** The staged incarnation was archived in this process. */
   | 'destination-removed'
+  /** The list could not be fully read, so the id's absence is unproven. */
   | 'worktrees-unavailable';
 
+/** A restore record was refused; nothing was written. */
 export class RestoredWorktreeRecordRefusedError extends Error {
   constructor(
     readonly reason: RestoredWorktreeRecordRefusal,
@@ -132,6 +165,15 @@ function toRow(record: RestoredWorktreeRecord): WorktreeData {
   };
 }
 
+/**
+ * Adds the staged destination row of a files-only restore after the rows the
+ * list holds when the write runs. A row with the staged id and `createdAt`
+ * already there is the same destination (an interrupted or concurrent
+ * restore of this archive) and is reported `already-recorded`; a row with the
+ * staged id and another `createdAt` is refused, and so is a staged row this
+ * process archived, which the list would otherwise drop silently. Success is
+ * reported only for a row the list holds after the commit.
+ */
 async function stageRestoredWorktree(
   record: RestoredWorktreeRecord,
 ): Promise<RestoredWorktreeRecordOutcome> {
@@ -194,11 +236,22 @@ export interface RestoredWorktreeRemoval {
   source: ArchiveRestoreRecordSource;
   workspaceId: string;
   worktreeId: string;
+  /** The incarnation the restore recorded. */
   createdAt: string;
 }
 
+/**
+ * `removed` took the row out of the list; `not-found` found no row of that
+ * incarnation (removed, never recorded or replaced) and wrote nothing.
+ */
 export type RestoredWorktreeRemovalStatus = 'removed' | 'not-found';
 
+/**
+ * Removes the destination row a failed files-only restore recorded, only
+ * while the list still holds the incarnation the restore created. A row the
+ * user or a later restore now owns is left alone, so the caller keeps its
+ * files too.
+ */
 export async function removeRestoredWorktreeRecord(
   removal: RestoredWorktreeRemoval,
 ): Promise<{ status: RestoredWorktreeRemovalStatus }> {

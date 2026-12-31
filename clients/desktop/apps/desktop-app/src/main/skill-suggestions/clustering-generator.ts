@@ -35,15 +35,23 @@ import {
 import { defaultCoworkWorkspaceIdFor } from './owners';
 import type { SkillSuggestionPartition } from './partition';
 import type { StoredSkillSuggestion } from '@canopy/core-runtime/node/catalog/skill-suggestions/registry';
+// One overlap rule for main's validation and the daemon's commit re-check.
 import {
   overlapShare,
   SCAN_OVERLAP_REJECT_SHARE,
 } from '@canopy/core-runtime/node/catalog/skill-suggestions/scan-writes';
 
+/**
+ * Model confirmation for one partition's candidate groups (CAN-385). Loaded
+ * lazily by the scan so the helper stack stays off the startup path. The
+ * helper is report-only, runs from an empty directory, and gets every input
+ * as fenced JSON data.
+ */
 export const MAX_MODEL_GROUPS = 8;
 export const MAX_GROUP_MEMBERS_FOR_MODEL = 15;
 export const MAX_UNCLUSTERED_PROMPTS = 40;
 const MAX_INVENTORY_ITEMS = 200;
+/** Newest resolved suggestions sent so the model input stays bounded. */
 const MAX_PRIOR_SUGGESTIONS = 50;
 const MAX_INVENTORY_DESCRIPTION = 200;
 
@@ -193,6 +201,7 @@ export const SKILL_SUGGESTION_SCAN_SCHEMA: Record<string, unknown> = {
   required: ['groups'],
 };
 
+/** Terminal workers check this looser shape; the validator drops bad groups. */
 export const SKILL_SUGGESTION_SCAN_RESULT_VALIDATION_SCHEMA: Record<
   string,
   unknown
@@ -218,6 +227,7 @@ export function isSkillSuggestionScanEnvelope(
 }
 
 export interface ValidatedSuggestion {
+  /** An expired suggestion this re-proposes; its id is reused. */
   reuseId: string | null;
   kind: 'prompt' | 'chain';
   title: string;
@@ -245,6 +255,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** Most recent first, one per chat, at most three; none for private work. */
 export function chooseExemplars(
   members: readonly TurnFingerprint[],
   partition: SkillSuggestionPartition,
@@ -265,15 +276,23 @@ export interface ValidationContext {
   partition: SkillSuggestionPartition;
   prepared: PreparedScanPrompt;
   inventoryNames: ReadonlySet<string>;
+  /** Every stored suggestion for this partition, any state. */
   existing: readonly StoredSkillSuggestion[];
 }
 
+/**
+ * Accepts only groups that cite known ids, still meet the size rules,
+ * overlap no accepted or dismissed suggestion by more than half, are not
+ * covered by an installed skill, fit the field limits, contain no URLs or
+ * code, and name a free, well-formed skill.
+ */
 export function validateScanOutput(
   output: SkillSuggestionScanEnvelope,
   context: ValidationContext,
 ): ValidatedSuggestion[] {
   const accepted: ValidatedSuggestion[] = [];
   const usedGroups = new Set<string>();
+  // An unclustered prompt counts toward at most one accepted group.
   const claimedTurnIds = new Set<string>();
   const claimedReuseIds = new Set<string>();
   const usedNames = new Set(
@@ -369,6 +388,7 @@ export function validateScanOutput(
         JSON.stringify(entry.chainSkills) === JSON.stringify(chainSkills);
       if (share <= SCAN_OVERLAP_REJECT_SHARE && !sameChain) continue;
       if (entry.state === 'expired') {
+        // Each expired id is reused by at most one accepted group.
         if (!claimedReuseIds.has(entry.id)) reuseId ??= entry.id;
         continue;
       }
@@ -412,9 +432,32 @@ export type ScanModelChoice =
   | {
       kind: 'skip';
       reason: string;
+      /**
+       * The provider is signed out with no billing source (CAN-7062), beside
+       * the `no-dispatchable-model` skip. The scan treats it as not run.
+       */
       noBillingSource?: true;
     };
 
+/**
+ * The Memory model when local memory is on, otherwise the owner's default
+ * chat model, resolved for the partition owner's default Chats workspace.
+ * A model that cannot run or that the owner's policy blocks skips the
+ * partition; another model is never substituted.
+ *
+ * A chosen local (Ollama) Memory model is used while local memory is off
+ * too. The scan runs in the background and shows nobody its model, so a
+ * person who chose a local model for memory keeps their stored prompt
+ * excerpts on it, and the scan skips while it cannot run. (A profile whose
+ * local standalone chat default met a hosted code default at the move to
+ * one default keeps the local one as that default, `migratedLocalDefault`
+ * in the preference domain, so its scans follow the rule below.)
+ *
+ * A saved local default model is held to the same rule, as every send
+ * nobody sees is (`requireSavedLocalDefaultKept`): a new chat shows its model
+ * in the composer before anything is sent, a scan shows nobody, so it runs on
+ * a local model or skips (`isSavedDefaultModelLocal`).
+ */
 export async function chooseScanModel(
   preferences: PreferencesData,
   partition: SkillSuggestionPartition,
@@ -437,6 +480,7 @@ export async function chooseScanModel(
         preferences,
         'chat',
         { workspaceId },
+        // Suggestion scans use the background helper runner.
         preferences.defaultChatProvider === 'antigravity'
           ? 'claude'
           : undefined,
@@ -477,6 +521,9 @@ export async function chooseScanModel(
   ) {
     return { kind: 'skip', reason: 'model-blocked' };
   }
+  // A provider known (from caches) to be signed out with nothing to pay for
+  // the scan would refuse the helper before any spawn (CAN-7062). The scan
+  // treats this skip as not run, so the partition stays eligible.
   const provider = getProviderForModel(helperModel.model);
   if (provider === 'claude' || provider === 'codex') {
     const { isHelperNoBillingSourceRefusalCached } =
@@ -502,6 +549,7 @@ export interface ScanModelRun {
   finalize: (status: 'success' | 'failure', error?: string) => void;
 }
 
+/** Runs the report-only helper as an observed, audited task. */
 export async function runSkillSuggestionScanModel(
   prepared: PreparedScanPrompt,
   choice: Extract<ScanModelChoice, { kind: 'run' }>,
@@ -537,6 +585,7 @@ export async function runSkillSuggestionScanModel(
   } catch (error) {
     finalizeObservedHelperTask(
       taskKey,
+      // Refused before any spawn (CAN-7062); the scan treats it as not run.
       isHelperNoBillingSourceError(error) ? 'cancelled' : 'failure',
       error instanceof Error ? error.message : String(error),
       getStructuredHelperQueryErrorUsage(error),

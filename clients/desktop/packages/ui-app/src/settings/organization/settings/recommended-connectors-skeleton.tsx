@@ -7,8 +7,15 @@ import {
   SettingsCard,
 } from '@canopy/ui-shared/components/settings/SettingsCard';
 
+/**
+ * The Recommended connectors card's loading state, light so the
+ * organization Settings route skeleton can draw it before the page's
+ * sections load.
+ */
+
 export const RECOMMENDED_CONNECTORS_TITLE = 'Recommended connectors';
 
+/** The card's subtitle; a member's read-only view can't see project scope. */
 export function recommendedConnectorsSubtitle(scopeKnown: boolean): string {
   return scopeKnown
     ? 'Each person connects their own account. Recommend a connector for every project or only the ones you choose.'
@@ -19,6 +26,10 @@ export const ADD_RECOMMENDED_CONNECTOR_NOTE =
   'Pick a connector, then choose which projects see the recommendation.';
 export const ADD_RECOMMENDED_CONNECTOR_LABEL = 'Recommend connector';
 
+/**
+ * The list while it loads: one row, as tall as the empty list's line or a
+ * first connector, then the add row an editor gets.
+ */
 function RecommendedConnectorsSample({
   canEdit,
 }: {
@@ -58,6 +69,7 @@ export function RecommendedConnectorsSkeleton({
   );
 }
 
+/** The whole card before the page loads. */
 export function RecommendedConnectorsCardSkeleton({
   canEdit,
 }: {

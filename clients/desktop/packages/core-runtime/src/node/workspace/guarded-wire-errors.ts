@@ -23,7 +23,21 @@ import { ScriptHookSettingsRefusedError } from '../w5/workspace-metadata/setting
 import { w5PathFreeMessage } from '../w5/workspace-metadata/wire-errors';
 import { CoreWorkspaceAddressRefusedError } from './metadata-wire-errors';
 
+/*
+ * The A7 mapping (W7b-1b, CAN-5549; W7b-1c, CAN-5568) of the guarded W5
+ * commands' failures: #7 `core.workspace.hooks.update`, #9
+ * `.plugins.update`, #11 `.retention.update`, #12 `.cowork.update`, #22
+ * `core.worktree.update`, #23 `.reorder` and #26 `.hooks.setPaused`. Each
+ * refusal keeps its message and gets its page's kind, `data.code` and retry,
+ * with `details.reason` naming it; a precondition the operation's enum has
+ * no code for takes `invalidState` where the enum has that, and is uncoded
+ * otherwise. Kept apart from the files that call the one-decision runner
+ * (RX2): its only `core.*` literals are operation names.
+ */
+
+/** Why a guarded command's host refused a wire call. */
 export type CoreGuardedRefusal =
+  // The desktop boundaries' own refusals, carried by their host.
   | 'invalid-patch'
   | 'invalid-request'
   | 'read-only-scope'
@@ -32,19 +46,28 @@ export type CoreGuardedRefusal =
   | 'worktrees-unavailable'
   | 'unsupported-for-cowork'
   | 'retention-busy'
+  // #12's Auto Delete stamp failed before any decision.
   | 'activity-unavailable'
+  // Addressing, before any key is reserved (RR5).
   | 'duplicate-workspace'
   | 'index-unavailable'
   | 'ambiguous-worktree'
   | 'scope-unavailable'
   | 'organization-owned'
+  // DP-1: the row's read withholds its revision for a reason other than
+  // having none committed; `pending` may settle, the rest never do.
   | 'revision-pending'
   | 'revision-unverified';
 
+/**
+ * A guarded command's typed refusal as its host reports it to the wire,
+ * keeping the boundary's own error when it translated one.
+ */
 export class CoreGuardedRefusedError extends Error {
   constructor(
     readonly reason: CoreGuardedRefusal,
     message: string,
+    /** The boundary's own refusal, when the host translated one. */
     readonly boundaryError?: Error,
   ) {
     super(message);
@@ -58,6 +81,7 @@ type Domain = 'workspace' | 'worktree';
 interface WireShape {
   readonly kind: Exclude<CanopyErrorKind, 'internal'>;
   readonly retry: Retry;
+  /** The code's last segment; the operation's domain prefixes it. */
   readonly code?: string;
 }
 
@@ -71,6 +95,7 @@ const INVALID_STATE: WireShape = {
   code: 'invalidState',
 };
 
+/** Each refusal's shape, by its `reason`; `not-found` depends on the page. */
 const REFUSALS: Readonly<Record<CoreGuardedRefusal, WireShape>> = {
   'invalid-patch': INVALID,
   'invalid-request': INVALID,
@@ -98,9 +123,11 @@ const REFUSALS: Readonly<Record<CoreGuardedRefusal, WireShape>> = {
   'revision-unverified': INVALID_STATE,
 };
 
+/** A page's own shape for a refusal, over `REFUSALS`. */
 const OPERATION_REFUSALS: Readonly<
   Record<string, Partial<Record<CoreGuardedRefusal, WireShape>>>
 > = {
+  // #7's own code for a member repository it cannot find.
   'core.workspace.hooks.update': {
     'not-found': {
       kind: 'not_found',
@@ -108,11 +135,13 @@ const OPERATION_REFUSALS: Readonly<
       code: 'repositoryNotFound',
     },
   },
+  // #12's page reads an unreadable index as unavailable configuration.
   'core.workspace.cowork.update': {
     'index-unavailable': REFUSALS['configuration-unavailable'],
   },
 };
 
+/** `details.reason` spellings a page publishes (#11, DP-1). */
 const PUBLISHED_REASONS: Partial<Record<CoreGuardedRefusal, string>> = {
   'unsupported-for-cowork': 'cowork_workspace',
   'retention-busy': 'retention_busy',
@@ -152,6 +181,7 @@ const COMMIT_REFUSALS: Partial<
 
 const GENERIC_MESSAGE = 'This change was refused.';
 
+/** The read a refusal's `after_refresh` names. */
 const REFRESH_RESOURCES: Readonly<Record<string, string>> = {
   'core.workspace.hooks.update': 'core.workspace.get',
   'core.workspace.plugins.update': 'core.workspace.get',
@@ -187,6 +217,8 @@ function isJsonScalar(value: unknown): value is string | number | boolean {
 }
 
 function refusalReason(error: Error): CoreGuardedRefusal | undefined {
+  // #7's and #26's boundaries throw the core settings refusal, and the
+  // shared workspace addressing (W7a) its own.
   if (
     error instanceof CoreGuardedRefusedError ||
     error instanceof ScriptHookSettingsRefusedError ||
@@ -218,6 +250,7 @@ function classifyRefusal(
   };
 }
 
+/** A commit-log refusal or failure; its details name ids, never paths. */
 function classifyCommit(error: Error): Classified | undefined {
   if (error instanceof W5RevisionConflictError)
     return {
@@ -245,6 +278,7 @@ function classifyCommit(error: Error): Classified | undefined {
   return { shape, message: error.message, details };
 }
 
+/** A host that could not take the call; nothing was decided. */
 function classifyHost(error: Error): Classified | undefined {
   if (error instanceof IdentifierValidationError)
     return { shape: INVALID, message: error.message };
@@ -271,6 +305,7 @@ function classifyHost(error: Error): Classified | undefined {
   return undefined;
 }
 
+/** Path-free, within the payload's bounds. */
 function wireMessage(message: string): string {
   const text = w5PathFreeMessage(message).slice(0, 4_096);
   return text.length > 0 ? text : GENERIC_MESSAGE;
@@ -286,6 +321,11 @@ function pathFreeDetails(
   return kept.length > 0 ? Object.fromEntries(kept) : undefined;
 }
 
+/**
+ * Projects a guarded command's failure onto `operation`'s wire. The original
+ * error stays the runtime cause; an unclassified failure is returned as it is
+ * and the dispatcher answers `internal`, with no text of its own.
+ */
 export function toCoreGuardedWireError(
   definition: Pick<CanopyInstructionDefinition, 'error'>,
   operation: string,
@@ -315,6 +355,11 @@ export function toCoreGuardedWireError(
   );
 }
 
+/**
+ * The payload with its code, when the operation's enum has it. A
+ * precondition refusal without one of its own takes `invalidState` where the
+ * enum has that (the pages' rule); otherwise it is uncoded.
+ */
 function codedPayload(
   definition: Pick<CanopyInstructionDefinition, 'error'>,
   operation: string,

@@ -57,12 +57,10 @@ import {
   needsRecoveryReview,
   recoveryEvidenceUnavailable,
 } from './recovery-attention';
-import { publishArchivingWorktrees } from './archiving-worktrees';
 import { WorkspaceRecoveryNotice } from './WorkspaceRecoveryNotice';
 import type { WorkspaceRecoveryDismissalStore } from './recovery-dismissal-store';
 
 const RECOVERY_CHECK_GAP_MS = 30_000;
-const ARCHIVING_CHECK_MS = 5_000;
 
 type RecoveryWorkspace = Pick<
   SessionViewModel['workspaces'][number],
@@ -70,6 +68,7 @@ type RecoveryWorkspace = Pick<
 > &
   Partial<Pick<SessionViewModel['workspaces'][number], 'type'>>;
 
+/** Shell projections may omit workspace classification until it is loaded. */
 export interface WorktreeRecoverySnapshot {
   readonly workspaces: readonly RecoveryWorkspace[];
   readonly worktrees: readonly Pick<
@@ -133,6 +132,7 @@ function shortArchiveReference(
   operationId: string,
   references: readonly string[],
 ): string {
+  // Keep both ends and grow the suffix only when two attempts would look alike.
   let length = 8;
   while (
     length < operationId.length - 4 &&
@@ -286,6 +286,7 @@ function RecoveryDiagnosticsContent({
   );
 }
 
+/** Live archive records are available even when cold W5 recovery is unavailable. */
 export function WorktreeRecoveryPanel({
   computerScopeKey = null,
   client,
@@ -298,11 +299,13 @@ export function WorktreeRecoveryPanel({
   dismissalStore,
 }: {
   readonly client: CanopyClient;
+  /** null waits for the shell; undefined supports hosts without a shell snapshot. */
   readonly snapshot?: WorktreeRecoverySnapshot | null;
   readonly status?: W5RecoveryStatus;
   readonly canRecover?: boolean;
   readonly onRecover?: () => void;
   readonly coldBusy?: boolean;
+  /** The background service notice shown with the blocked-changes notice. */
   readonly service?: W5RecoveryNoticeProps['service'];
   readonly dismissalStore: WorkspaceRecoveryDismissalStore;
   readonly computerScopeKey?: string | null;
@@ -312,8 +315,11 @@ export function WorktreeRecoveryPanel({
     () => activateWorktreeDiscardComputer(client, computerScopeKey),
     [client, computerScopeKey],
   );
+  // The list is read only (CAN-7439); every action needs live resolution.
   const supported = client.capabilities.worktreeRecoveryReads === true;
   const canResolve = client.capabilities.worktreeRecoveryResolution === true;
+  // A computer that refuses the list (from before CAN-7439) has no archive
+  // recovery to show: hide the panel rather than report a failed check.
   const [refused, setRefused] = useState(false);
   const available = supported && !refused;
   const [, setDismissalRevision] = useState(0);
@@ -324,6 +330,7 @@ export function WorktreeRecoveryPanel({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<RecoveryHold | null>(null);
+  // An older computer's update message (CAN-7444), cleared by the next read.
   const hostOutdated = useRef<string | null>(null);
   const projectsClient = useRef<CanopyClient | null>(null);
   const reviewRequest = useArchiveRecoveryReviewRequest(client);
@@ -353,6 +360,7 @@ export function WorktreeRecoveryPanel({
       )
         return;
       if (reading.current) {
+        // Only explicit refreshes supersede a running read; focus must not starve it.
         if (explicit) refreshQueued.current = true;
         else if (snapshotRefresh) snapshotRefreshQueued.current = true;
         return;
@@ -382,6 +390,7 @@ export function WorktreeRecoveryPanel({
           refreshQueued.current = false;
           snapshotRefreshQueued.current = false;
           try {
+            // Only the hidden legacy desktop sidebar lacks a reusable shell snapshot.
             let currentSnapshot = shellSnapshot.current;
             try {
               currentSnapshot ??= await client.query('session.snapshot', {});
@@ -450,6 +459,7 @@ export function WorktreeRecoveryPanel({
       } finally {
         if (generation === active.current) {
           reading.current = false;
+          // The passive gap starts after the latest requested read completes.
           if (shellSnapshot.current === null) lastCompleted.current = null;
           else if (didRead) lastCompleted.current = Date.now();
           setChecking(false);
@@ -464,6 +474,7 @@ export function WorktreeRecoveryPanel({
     refreshQueued.current = false;
     snapshotRefreshQueued.current = false;
     mutating.current = false;
+    // A computer updated in place, or another one attached, is probed again.
     refusedList.current = false;
     setRefused(false);
     setOpen(false);
@@ -472,6 +483,9 @@ export function WorktreeRecoveryPanel({
     setDeleting(null);
     setBusy(false);
     setChecking(false);
+    // Support can flap with a remote link (CAN-7439). Only a new client drops
+    // its records and the passive read gap, so a flapping link never reads
+    // more often than the gap allows.
     if (resetFor.current !== client) {
       resetFor.current = client;
       lastCompleted.current = null;
@@ -480,6 +494,9 @@ export function WorktreeRecoveryPanel({
       setError(false);
     }
     if (!supported) {
+      // A read that failed as the link dropped must not survive the gap as a
+      // "couldn't check" banner, or as its placeholder rows, once the link
+      // returns. Records the computer reported are kept.
       setError(false);
       setProjects((current) =>
         current.filter((project) => project.check !== 'list-unavailable'),
@@ -490,6 +507,7 @@ export function WorktreeRecoveryPanel({
       void refresh();
     };
     window.addEventListener('focus', onFocus);
+    // Settled actions bypass the passive gap and invalidate any in-flight list.
     const unsubscribe = discardStore.subscribe((state, previous) => {
       if (
         (state.view.phase === 'closed' && previous.view.phase !== 'closed') ||
@@ -511,22 +529,15 @@ export function WorktreeRecoveryPanel({
   useEffect(() => {
     if (!snapshotReady) return;
     let mounted = true;
+    // Cancel StrictMode's replayed bootstrap before starting backend work.
     void Promise.resolve().then((): void => {
+      // A newly ready snapshot gets a trailing read without hiding this pass.
       if (mounted) void refresh(false, true);
     });
     return (): void => {
       mounted = false;
     };
   }, [refresh, snapshotReady]);
-  useEffect(() => {
-    if (!available || projectsClient.current !== client) return;
-    publishArchivingWorktrees(client, projects);
-    if (!projects.some((project) => project.archiving?.length)) return;
-    const timer = setTimeout(() => {
-      void refresh(true);
-    }, ARCHIVING_CHECK_MS);
-    return (): void => clearTimeout(timer);
-  }, [available, client, projects, refresh]);
   useEffect(() => {
     if (!available || projectsClient.current !== client) return;
     return registerArchiveRecoveryReview(
@@ -556,6 +567,8 @@ export function WorktreeRecoveryPanel({
       hold: RecoveryHold,
       action: 'keep-worktree' | 'release' | 'delete-hold',
     ): Promise<void> => {
+      // Only a target that resolves archive recovery sends an action
+      // (CAN-7444); a read-only list never does.
       if (
         !discardStore.getState().isCurrentComputer() ||
         !canResolve ||
@@ -582,6 +595,8 @@ export function WorktreeRecoveryPanel({
         await refresh(true);
       } catch (failure) {
         if (generation === active.current) {
+          // An older computer refused the action, so nothing ran (CAN-7444):
+          // say how to fix it and keep the list usable.
           const outdated = worktreeRecoveryHostOutdatedMessage(failure);
           hostOutdated.current = outdated;
           setMessage(outdated ?? worktreeRecoveryUnconfirmedCopy(action));
@@ -645,6 +660,7 @@ export function WorktreeRecoveryPanel({
   );
   const showArchiveRecovery =
     available && hasNewRecovery(client, projects, error);
+  // Shell snapshots update read inputs, not the already-reviewed recovery UI.
   return useMemo(() => {
     const cleanupOnly =
       !error &&
@@ -759,6 +775,7 @@ export function WorktreeRecoveryPanel({
   ]);
 }
 
+/** Shared presentation kept separate from live reads and recovery commands. */
 export function WorktreeRecoveryListDialog({
   readOnly = false,
   projects,
@@ -777,6 +794,10 @@ export function WorktreeRecoveryListDialog({
   canSetAside = false,
   onReviewJournal,
 }: {
+  /**
+   * The target lists recovery but takes no recovery action (CAN-7439): rows
+   * show their details without Finish, Review, Keep, Release or Delete.
+   */
   readonly readOnly?: boolean;
   readonly projects: readonly RecoveryProject[];
   readonly checking: boolean;
@@ -800,7 +821,9 @@ export function WorktreeRecoveryListDialog({
     project: RecoveryProject,
     recovery: WorktreeRecoveryListResult['entries'][number],
   ) => void;
+  /** Offers the same actions as the dialog each row opens. */
   readonly canSetAside?: boolean;
+  /** CAN-5335's review, for a project whose records can't all be read (q-26 4a). */
   readonly onReviewJournal?: () => void;
 }): JSX.Element {
   const referencesByRow = new Map<string, string[]>();
@@ -894,7 +917,8 @@ export function WorktreeRecoveryListDialog({
           {count > 0 || error ? (
             <p className="text-pretty text-s fg-secondary">
               {readOnly
-                ? 'Open the app on the connected computer to continue recovery.'
+                ? // Read only (CAN-7439): recovery actions run on the connected computer.
+                  'Open the app on the connected computer to continue recovery.'
                 : "If recovery can't continue, keep the files in place."}
               {count > 0
                 ? ' Open Details to copy information for support.'
@@ -1096,7 +1120,8 @@ export function WorktreeRecoveryListDialog({
                       hold.stage === 'completed'
                         ? `${hold.retainedSnapshots} saved Git ${hold.retainedSnapshots === 1 ? 'snapshot' : 'snapshots'}. ${hold.retainedPayload ? 'A saved working-file copy is also retained.' : 'No working-file copy is retained.'}`
                         : readOnly
-                          ? 'Recovery has not finished. Continue it in the app on the connected computer.'
+                          ? // Read only (CAN-7439): the choice resumes on the computer.
+                            'Recovery has not finished. Continue it in the app on the connected computer.'
                           : 'Recovery has not finished. Continue the same choice to check and resume it.'
                     }
                   />

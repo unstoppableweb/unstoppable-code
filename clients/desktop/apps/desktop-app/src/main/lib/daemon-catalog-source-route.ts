@@ -9,6 +9,7 @@ import {
   type CORE_CATALOG_SOURCE_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
+import { catalogRefreshState } from '../canopy-runtime/core-catalog-mutation-host';
 import {
   daemonUnreachableReason,
   markUnreachable,
@@ -26,9 +27,21 @@ import {
   declinedKind,
   selectDaemonMcpCurated,
 } from './daemon-mcp-curated-route';
-import { marketplaceRefreshState } from './daemon-marketplace-progress';
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir, isSameDataRoot } from './paths';
+
+/**
+ * Electron main's `core.catalog.source.list` on the daemon (CAN-9057). On a
+ * selected host main's own callers read the plugin cache's sources from the
+ * daemon, which reads the same cache file without a reader lease. Only main
+ * knows which refreshes run, so a read while one runs, or one that a refresh
+ * starts or ends under, reads in process. A host that isn't selected, a
+ * daemon latched or found unreachable, another data root (compared as real
+ * paths, then by device and inode; case is never folded by name), a session that closes under the read and a lapsed lease throw retryable
+ * `unavailable`; a daemon without the operation throws `capability_unavailable`
+ * with `retry: never`. Any other refusal is the answer. Each is logged with
+ * its code and reason only.
+ */
 
 type SourceListHandler = CanopyDispatcherHandlerMap<
   typeof CORE_CATALOG_SOURCE_QUERY_DEFINITIONS
@@ -36,6 +49,7 @@ type SourceListHandler = CanopyDispatcherHandlerMap<
 type CatalogSourceListParams = Parameters<SourceListHandler>[0];
 type CatalogSourceListResult = Awaited<ReturnType<SourceListHandler>>;
 
+/** Which hosts read catalog sources from the daemon. macOS, Linux and Windows. */
 export const DAEMON_CATALOG_SOURCE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -44,10 +58,12 @@ export const DAEMON_CATALOG_SOURCE_PLATFORMS: Readonly<
   win32: true,
 };
 
-function selectDaemonCatalogSourceList(): boolean {
+/** Reads only local state: a selected host and the daemon not latched unreachable. */
+export function selectDaemonCatalogSourceList(): boolean {
   return selectDaemonMcpCurated(DAEMON_CATALOG_SOURCE_PLATFORMS);
 }
 
+/** Why the catalog source read logged a fallback or threw unavailable. */
 export type CatalogSourceFallbackCode =
   | 'refresh_running'
   | 'refresh_changed'
@@ -98,12 +114,13 @@ async function askDaemon(
   }
 }
 
-async function readCatalogSourcesInDaemon(
+/** The source list: the daemon's answer where selected, else `inProcess` for refresh gates. */
+export async function readCatalogSourcesInDaemon(
   params: CatalogSourceListParams,
   inProcess: () => Promise<CatalogSourceListResult>,
 ): Promise<CatalogSourceListResult> {
   if (!selectDaemonCatalogSourceList()) throw unavailableSourceError();
-  const before = marketplaceRefreshState();
+  const before = catalogRefreshState();
   if (before.running) {
     noteFallback('refresh_running', 'a catalog refresh is running');
     return inProcess();
@@ -129,14 +146,15 @@ async function readCatalogSourcesInDaemon(
       ? new CanopyOperationError(error.payload, error)
       : error;
   }
-  if (marketplaceRefreshState().generation !== before.generation) {
+  if (catalogRefreshState().generation !== before.generation) {
     noteFallback('refresh_changed', 'a catalog refresh started or ended');
     return inProcess();
   }
   return answer;
 }
 
-function withDaemonCatalogSourceList(
+/** The source list with main's own callers routed to the daemon where selected. */
+export function withDaemonCatalogSourceList(
   inProcess: SourceListHandler,
 ): SourceListHandler {
   return (params, context) =>
@@ -147,13 +165,30 @@ function withDaemonCatalogSourceList(
       : inProcess(params, context);
 }
 
+/**
+ * The catalog source daemon route gateway returned by the Lane 7 seam
+ * (CAN-9913). Each field is a function already owned by this module; callers
+ * resolving the gateway through `DAEMON_DOMAIN_IDS.catalog` get the same
+ * route helpers without coupling directly to this module.
+ */
 export interface CatalogSourceDaemonRoute {
+  selectDaemonCatalogSourceList: typeof selectDaemonCatalogSourceList;
+  readCatalogSourcesInDaemon: typeof readCatalogSourcesInDaemon;
   withDaemonCatalogSourceList: typeof withDaemonCatalogSourceList;
 }
 
+/**
+ * Returns the catalog source daemon route gateway when this platform routes
+ * `core.catalog.source.list` through the daemon, or `null` on ineligible
+ * platforms (CAN-9913). Gate is `DAEMON_CATALOG_SOURCE_PLATFORMS`.
+ */
 export function createCatalogSourceDaemonRoute(): CatalogSourceDaemonRoute | null {
   const platform = daemonHostPlatform();
   if (platform === null || !DAEMON_CATALOG_SOURCE_PLATFORMS[platform])
     return null;
-  return { withDaemonCatalogSourceList };
+  return {
+    selectDaemonCatalogSourceList,
+    readCatalogSourcesInDaemon,
+    withDaemonCatalogSourceList,
+  };
 }

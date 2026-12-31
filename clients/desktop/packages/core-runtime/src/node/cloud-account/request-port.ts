@@ -17,35 +17,88 @@ import { AI_CREDITS_WORK_OWNER_HEADER } from '@canopy/protocol/llm-gateway';
 import { PIPELINE_PACKAGE_VERSION_HEADER } from '@canopy/protocol/pipelines';
 import { SHARED_WORKSPACE_TEMPLATE_READER_VERSION_HEADER } from '@canopy/protocol/workspace-templates';
 
+/**
+ * Daemon cloud-account custody, consumer side (CAN-6997).
+ *
+ * Core-internal port: a core-daemon handler reaches the Canopy Cloud with the
+ * daemon's own account through this port only. It never receives the account
+ * credential, a vault or a writer; it names an audience, a path under the
+ * build's `/api/v1/` and a JSON body, and gets back a status and a parsed body
+ * or a closed refusal. Same shape and naming as the GitHub credential lease
+ * (`git/github-credential-lease.ts`).
+ *
+ * - Generation check: every request is bound to the credential generation it
+ *   read, and to a probe fence taken before that read; a caller may pin a
+ *   generation (`expectedCredentialGeneration`) or an account
+ *   (`expectedAccountId`). The check is before send: a caller that caches a
+ *   result compares `credentialGeneration` with `current()` afterwards.
+ * - 401 eviction: a 401 records the rejection for the generation it presented
+ *   (the authority marks the session expired and retires every header), and
+ *   the caller gets `rejected`, never the response. With
+ *   `requireValidated401`, two 401s evict: a validated JSON error envelope,
+ *   whose bounded body comes back on `rejected` (the handler picks its
+ *   fields), and one whose body or request id echoes the credential, which
+ *   comes back `rejected` with its body and request id withheld. An
+ *   unvalidated (non-JSON / captive-portal), non-echoing 401 is returned as
+ *   a plain `response` without evicting.
+ * - Fail closed: an unprovisioned, unreadable, signed-out or expired account,
+ *   a build without Cloud, an off-endpoint path or a thrown authority all
+ *   refuse. Nothing falls back to another credential or to a client.
+ * - No credential on the wire: results, refusals and thrown errors carry no
+ *   credential, URL or request header, and a response that echoes the
+ *   credential is refused. Only the Cloud origin receives it.
+ */
+
 export type CloudAccountRequestReason =
+  /** This daemon holds no provisioned account. */
   | 'inactive'
+  /** This build has no Cloud endpoint (local-only). */
   | 'no_cloud'
+  /** The provisioned account holds no credential (guest or signed out). */
   | 'signed_out'
+  /** A Cloud 401 evicted the current generation; the desktop must re-provision. */
   | 'session_expired'
+  /** Custody is unreadable, busy or its last write's outcome is unknown. */
   | 'unavailable'
+  /** Custody moved from the generation the caller pinned or the port read. */
   | 'stale';
 
 export type CloudAccountRequestRefusal = {
   readonly kind: 'refused';
   readonly reason:
     | CloudAccountRequestReason
+    /** This request got a 401; the generation it used is now evicted. */
     | 'rejected'
+    /** Custody holds another account than `expectedAccountId`; nothing was sent. */
     | 'account_mismatch'
     | 'audience'
     | 'path'
+    /** A method, body, header, timeout or generation the port does not take. */
     | 'invalid_request'
+    /** The port was disposed with its owner. */
     | 'revoked'
+    /** The custody authority threw: distinct from an absent account. */
     | 'source_failed'
+    /** No response: network failure or the port's deadline. */
     | 'unreachable'
+    /** A 2xx body over the size bound or not JSON, or a response echoing the credential. */
     | 'invalid_response';
+  /**
+   * Sanitized JSON error envelope from a validated 401 when the caller opted
+   * into `requireValidated401`; never populated if the response echoed the
+   * credential.
+   */
   readonly body?: unknown;
   readonly requestId?: string;
   readonly retryAfterMs?: number;
+  /** On `unreachable`: the port's own deadline ended the request. */
   readonly timedOut?: true;
 };
 
 export interface CloudAccountRequestAudience {
+  /** The census operation id the request serves, e.g. `core.memory.sync.run`. */
   readonly operation: string;
+  /** One dispatch, matching ExecutionSecretAudience.key. */
   readonly key: string;
 }
 
@@ -56,42 +109,93 @@ export type CloudAccountRequestMethod =
   | 'PATCH'
   | 'DELETE';
 
-const MAX_SESSION_ARCHIVE = 32 * 1024 * 1024;
 export interface CloudAccountRequest {
-  readonly sessionArchive?:
-    | 'download'
-    | {
-        readonly metadata: string;
-        readonly bytes: Uint8Array;
-      };
   readonly audience: CloudAccountRequestAudience;
   readonly method?: CloudAccountRequestMethod;
+  /**
+   * Under `/api/v1/`, optionally with a query. Never a full URL: the origin is
+   * the build's Cloud endpoint, fixed at composition.
+   */
   readonly path: string;
+  /** JSON-serializable; ignored on GET. */
   readonly body?: unknown;
   readonly ifNoneMatch?: string;
   readonly ifMatch?: string;
+  /** Sent as `Idempotency-Key`, for writes a caller may retry. */
   readonly idempotencyKey?: string;
+  /**
+   * Extra request headers as a plain record, only those named in
+   * CLOUD_ACCOUNT_REQUEST_EXTRA_HEADER_NAMES and only with a value the port
+   * takes; any other name, value or shape refuses `invalid_request` before a
+   * read. They never replace the port's own.
+   */
   readonly headers?: Readonly<Record<string, string>>;
+  /** Refuse `stale` unless custody still holds this generation. */
   readonly expectedCredentialGeneration?: number;
+  /** Refuse `account_mismatch` unless custody holds this account. */
   readonly expectedAccountId?: string;
+  /** Per-request deadline, 1 ms to 120 s; the port's default otherwise. */
   readonly timeoutMs?: number;
+  /**
+   * Optional per-request cap for 2xx response bodies, 1 B to
+   * {@link CLOUD_ACCOUNT_REQUEST_MAX_RESPONSE_BYTES}. Defaults to the port's
+   * configured cap ({@link CLOUD_ACCOUNT_MAX_RESPONSE_BYTES}).
+   */
   readonly maxResponseBytes?: number;
+  /** Top-level JSON object keys to omit while streaming a 2xx response over `maxResponseBytes`. */
   readonly omitOversizedJsonFields?: readonly string[];
   readonly signal?: AbortSignal;
+  /**
+   * When true, two 401s evict custody (each fenced to the generation the
+   * request presented) and return `rejected`: a validated Cloud JSON error
+   * envelope (`{ error: "..." }` or `{ error: { message: "..." } }`) that
+   * does not echo the credential, with its sanitized `body`, `requestId` and
+   * `retryAfterMs`; and a 401 whose body or request id echoes the credential,
+   * with its body and request id withheld. An unvalidated (non-JSON /
+   * captive-portal), non-echoing 401 returns a plain
+   * `{ kind: 'response', status: 401, body: null, ... }` without evicting.
+   */
   readonly requireValidated401?: boolean;
+  /**
+   * When true alongside `requireValidated401`:
+   * - a 4xx whose body cannot be read keeps its status with a null body
+   *   instead of `unreachable` (a 401 stays an unvalidated HTTP 401 without
+   *   evicting; 404 or 429 keeps its status); and
+   * - `fetch` uses `redirect: 'manual'` so a received 3xx is returned directly
+   *   with a null body as a definite refusal without following the redirect or
+   *   forwarding `Authorization` to its `Location`.
+   * Headers arrived, so neither is a lost reply. A failure before headers and
+   * any 5xx or 2xx body failure stay `unreachable`. Scoped to keyed custody
+   * writes so a broken-body or redirect refusal never marks an in-doubt delete
+   * as sent while existing reads keep `redirect: 'error'` and `unreachable`
+   * retries.
+   */
   readonly keepRefusalStatusOnBodyError?: boolean;
+  /**
+   * When true, non-2xx error bodies (including 401 under `requireValidated401`)
+   * are parsed only when the response's media type is `application/json`
+   * (matching Electron main's `client.ts`), keeping vendor/problem media types
+   * such as `application/problem+json` unvalidated (`body: null`).
+   */
   readonly requireApplicationJsonErrors?: boolean;
 }
 
 export interface CloudAccountResponse {
   readonly kind: 'response';
+  /**
+   * Any status but 401 (a 401 is the `rejected` refusal), except a
+   * non-JSON / captive-portal 401 under `requireValidated401`.
+   */
   readonly status: number;
+  /** Parsed JSON, or null for an empty, non-JSON or oversized error body. */
   readonly body: unknown;
+  /** The generation whose credential this request presented. */
   readonly credentialGeneration: number;
   readonly accountId: string | null;
   readonly etag?: string;
   readonly requestId?: string;
   readonly retryAfterMs?: number;
+  /** True when `omitOversizedJsonFields` omitted oversized top-level fields. */
   readonly omittedJsonFields?: boolean;
 }
 
@@ -99,6 +203,7 @@ export type CloudAccountRequestResult =
   | CloudAccountResponse
   | CloudAccountRequestRefusal;
 
+/** Credential-free identity of the account requests would present. */
 export type CloudAccountRequestIdentity =
   | {
       readonly kind: 'ready';
@@ -108,8 +213,14 @@ export type CloudAccountRequestIdentity =
   | CloudAccountRequestRefusal;
 
 export interface CloudAccountRequestPort {
+  /** What `request` would present now, without a request. */
   current(): Promise<CloudAccountRequestIdentity>;
   request(input: CloudAccountRequest): Promise<CloudAccountRequestResult>;
+  /**
+   * Account change, sign-out, eviction or custody invalidation. A notice
+   * raised by a save carries that save's probe; custody invalidation carries
+   * none.
+   */
   onAccountChanged(
     listener: (notice?: CloudAccountChangeNotice) => void,
   ): () => void;
@@ -118,9 +229,17 @@ export interface CloudAccountRequestPort {
 export const CLOUD_ACCOUNT_REQUEST_TIMEOUT_MS = 30_000;
 export const CLOUD_ACCOUNT_REQUEST_MAX_TIMEOUT_MS = 120_000;
 export const CLOUD_ACCOUNT_MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+/** Upper bound for per-request response caps (e.g. full shared-plan detail with 5 MiB diagrams + 1 MiB content). */
 export const CLOUD_ACCOUNT_REQUEST_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 const MAX_ERROR_RESPONSE_BYTES = 16 * 1024;
+/**
+ * A reply read with omitted fields keeps at most `maxResponseBytes`, so its
+ * memory never grows with the reply; this cap and the request deadline bound
+ * only how long it streams. It is set far above the largest shared-plan
+ * detail seen, so a committed write's reply is read rather than lost.
+ */
 const MAX_STREAMED_OMIT_BYTES = 1024 * 1024 * 1024;
+/** Nesting allowed in any value of a reply read with omitted fields. */
 const MAX_STREAMED_OMIT_DEPTH = 64;
 const OMIT_FIELD_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const MAX_REQUEST_ID_LENGTH = 128;
@@ -132,27 +251,45 @@ const METHODS: ReadonlySet<string> = new Set([
   'DELETE',
 ]);
 
+/**
+ * The extra headers a caller may send, lower-case, each with the values it
+ * takes. Labs v2 choices are served only to a request naming the version
+ * (CAN-6997 follow-up, Ruling 15:58 OQ1 A). Module-private: no caller can
+ * widen it at runtime.
+ */
 const EXTRA_HEADERS: ReadonlyMap<string, RegExp> = new Map([
   [LABS_EXPERIMENTS_VERSION_HEADER, /^[1-9][0-9]{0,2}$/],
+  // The Agent Ledger Feed's mirror reads (CAN-9905 LG-4, Ruling 20:27 Q6):
+  // version 2 rows with their global owners, and operations and parents.
   [LEDGER_MIRROR_VERSION_HEADER.toLowerCase(), /^[12]$/],
   [LEDGER_MIRROR_CAPABILITIES_HEADER.toLowerCase(), /^operations$/],
+  // The capability package version a shared-skill read speaks (CAN-9911 S2).
   [PIPELINE_PACKAGE_VERSION_HEADER.toLowerCase(), /^[1-9][0-9]{0,2}$/],
+  // The workspace template reader version for authenticated pin reads (CAN-10044 U2 / CAN-9912).
   [
     SHARED_WORKSPACE_TEMPLATE_READER_VERSION_HEADER.toLowerCase(),
     /^[1-9][0-9]{0,2}$/,
   ],
+  // Turn feedback work-owner attribution (CAN-9905 / CAN-4171): `personal` or `org:<uuid>`.
   [
     AI_CREDITS_WORK_OWNER_HEADER.toLowerCase(),
     /^(?:personal|org:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/,
   ],
 ]);
 
+/** The names CloudAccountRequest.headers may carry. */
 export const CLOUD_ACCOUNT_REQUEST_EXTRA_HEADER_NAMES: readonly string[] =
   Object.freeze([...EXTRA_HEADERS.keys()]);
 
+/**
+ * Copies the allowlisted headers once, or null for any other input. Only a
+ * plain record's own data properties count: a Headers, Map, class instance,
+ * inherited or accessor property refuses rather than reading as empty.
+ */
 function extraHeaders(
   raw: unknown,
 ): ReadonlyArray<readonly [string, string]> | null {
+  // Reflection on a revoked or trapping proxy throws: that is a refusal too.
   try {
     return readExtraHeaders(raw);
   } catch {
@@ -184,6 +321,7 @@ function readExtraHeaders(
   return out;
 }
 
+/** `/api/v1/` plus safe path characters; no traversal, scheme or fragment. */
 function validPath(path: unknown): path is string {
   if (typeof path !== 'string' || path.length > 4_096) return false;
   if (!path.startsWith('/api/v1/')) return false;
@@ -192,6 +330,7 @@ function validPath(path: unknown): path is string {
     return false;
   if (/(^|\/)\.\.?(\/|$)/.test(pathname) || pathname.includes('//'))
     return false;
+  // Encoded separators or dots could re-form traversal after decoding.
   if (/%2e|%2f|%5c/i.test(pathname)) return false;
   return !path.includes('#') && !/[\s\\]/.test(path);
 }
@@ -208,6 +347,7 @@ function validAudience(audience: unknown): boolean {
   );
 }
 
+/** A header value the port forwards: printable ASCII, bounded. */
 function validHeaderValue(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -318,6 +458,8 @@ async function streamOmitFields(
     maxDepth: MAX_STREAMED_OMIT_DEPTH,
     apiKey,
   });
+  // Decoding is the only step that throws here: malformed UTF-8 refuses the
+  // reply. A stream error (timeout, cancel) propagates like any other read.
   const feed = (chunk: Uint8Array | undefined): JsonOmitFeed => {
     let piece: string;
     try {
@@ -349,11 +491,11 @@ async function streamOmitFields(
   return { text: done.text, truncated: false, omitted: true };
 }
 
+/** The request fields, copied once: later caller mutation changes nothing. */
 interface Snapshot {
   readonly path: string;
   readonly method: CloudAccountRequestMethod;
-  readonly body: string | FormData | undefined;
-  readonly downloadArchive: boolean;
+  readonly body: string | undefined;
   readonly ifNoneMatch: string | undefined;
   readonly ifMatch: string | undefined;
   readonly idempotencyKey: string | undefined;
@@ -373,12 +515,12 @@ function snapshot(
   input: CloudAccountRequest,
   defaultTimeoutMs: number,
 ): Snapshot | CloudAccountRequestRefusal {
+  // Each field is read once, here; validation runs on these copies.
   const {
     audience,
     path,
     method = 'GET',
     body: rawBody,
-    sessionArchive,
     ifNoneMatch,
     ifMatch,
     idempotencyKey,
@@ -445,51 +587,8 @@ function snapshot(
     }
     omitOversizedJsonFields = copied;
   }
-  let body: string | FormData | undefined;
-  const downloadArchive = sessionArchive === 'download';
-  if (sessionArchive !== undefined) {
-    if (
-      rawBody !== undefined ||
-      !expectedAccountId ||
-      expectedCredentialGeneration === undefined ||
-      !requireValidated401
-    )
-      return refused('invalid_request');
-    if (sessionArchive === 'download') {
-      if (
-        method !== 'GET' ||
-        audience.operation !== 'core.chat.transfer.import.inspect' ||
-        !/^\/api\/v1\/canopy\/session-exports\/[a-zA-Z0-9_-]+\/bundle$/.test(
-          path,
-        )
-      )
-        return refused('invalid_request');
-    } else {
-      if (
-        method !== 'POST' ||
-        audience.operation !== 'core.chat.transfer.export' ||
-        path !== '/api/v1/canopy/session-exports' ||
-        !sessionArchive
-      )
-        return refused('invalid_request');
-      const { metadata, bytes } = sessionArchive;
-      if (
-        typeof metadata !== 'string' ||
-        metadata.length > 1024 * 1024 ||
-        !(bytes instanceof Uint8Array) ||
-        bytes.byteLength === 0 ||
-        bytes.byteLength > MAX_SESSION_ARCHIVE
-      )
-        return refused('invalid_request');
-      body = new FormData();
-      body.append('metadata', metadata);
-      body.append(
-        'bundle',
-        new Blob([new Uint8Array(bytes)], { type: 'application/gzip' }),
-        'bundle.tar.gz',
-      );
-    }
-  } else if (rawBody !== undefined && method !== 'GET') {
+  let body: string | undefined;
+  if (rawBody !== undefined && method !== 'GET') {
     try {
       body = JSON.stringify(rawBody);
     } catch {
@@ -501,7 +600,6 @@ function snapshot(
     path,
     method,
     body,
-    downloadArchive,
     ifNoneMatch,
     ifMatch,
     idempotencyKey,
@@ -536,6 +634,7 @@ function hasNonEmptyStringField(
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+/** Whether a parsed error body carries the Cloud API's JSON error envelope. */
 function hasValidatedCloudErrorEnvelope(body: unknown): boolean {
   if (typeof body !== 'object' || body === null || Array.isArray(body))
     return false;
@@ -547,6 +646,7 @@ function hasValidatedCloudErrorEnvelope(body: unknown): boolean {
   return false;
 }
 
+/** The credential, bare and as presented, in any text a response returns. */
 export function echoes(
   text: string | null | undefined,
   apiKey: string,
@@ -556,6 +656,7 @@ export function echoes(
   return bare.length > 0 && text.includes(bare);
 }
 
+/** The credential in any decoded JSON string or property name. */
 export function echoesDecoded(
   value: unknown,
   apiKey: string,
@@ -583,8 +684,10 @@ export function createCloudAccountRequestPort(options: {
     | 'onAccountChanged'
     | 'onCustodyInvalidated'
   >;
+  /** Null when the build has no Cloud: every request refuses `no_cloud`. */
   readonly baseUrl: string | null;
   readonly fetch?: typeof fetch;
+  /** Trusted owner's lifetime; disposal refuses every later request. */
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
   readonly maxResponseBytes?: number;
@@ -626,6 +729,11 @@ export function createCloudAccountRequestPort(options: {
     };
   }
 
+  /**
+   * The credential with a probe fence taken before its read. A write or probe
+   * result between the two would leave a 401 unrecordable for the credential
+   * actually sent, so that read is retried once and otherwise refused.
+   */
   async function admit(): Promise<
     | {
         readonly held: Extract<Held, { kind: 'ready' }>;
@@ -695,18 +803,15 @@ export function createCloudAccountRequestPort(options: {
         return refused('account_mismatch');
       if (baseUrl === null) return refused('no_cloud');
 
+      // Allowlisted extras first: none can name a header the port sets.
       const headers = new Headers(
         request.headers.map(([name, value]): [string, string] => [name, value]),
       );
-      headers.set(
-        'Accept',
-        request.downloadArchive
-          ? 'application/octet-stream'
-          : 'application/json',
-      );
+      headers.set('Accept', 'application/json');
       try {
         applyCloudAccountHeader(headers, held.apiKey);
       } catch {
+        // Its error is credential-free, but a malformed key is no answer.
         return refused('unavailable');
       }
       if (request.ifNoneMatch !== undefined)
@@ -715,8 +820,10 @@ export function createCloudAccountRequestPort(options: {
         headers.set('If-Match', request.ifMatch);
       if (request.idempotencyKey !== undefined)
         headers.set('Idempotency-Key', request.idempotencyKey);
-      if (typeof request.body === 'string')
+      if (request.body !== undefined)
         headers.set('Content-Type', 'application/json');
+      // Synchronous with the send: a sign-out, replacement or rejection that
+      // committed since admission refuses instead of presenting the old key.
       try {
         if (options.authority.isProbeSuperseded(probe)) return refused('stale');
       } catch {
@@ -735,11 +842,14 @@ export function createCloudAccountRequestPort(options: {
         response = await fetcher(`${baseUrl}${request.path}`, {
           method: request.method,
           headers,
+          // Opted-in keyed writes use `manual` so a 3xx is a definite refusal
+          // without following or forwarding Authorization; reads keep `error`.
           redirect: request.keepRefusalStatusOnBodyError ? 'manual' : 'error',
           signal: AbortSignal.any(signals),
           ...(request.body !== undefined ? { body: request.body } : {}),
         });
       } catch {
+        // The caller's own cancel surfaces as its reason; nothing else does.
         request.signal?.throwIfAborted();
         if (options.signal?.aborted) return refused('revoked');
         return unreachable();
@@ -771,6 +881,8 @@ export function createCloudAccountRequestPort(options: {
 
       if (response.status === 401) {
         const evict401 = async (): Promise<void> => {
+          // Eviction: fenced to the generation this request presented; a newer
+          // provision is left alone (`stale`).
           await options.authority
             .recordCredentialRejected(
               held.credentialGeneration,
@@ -801,6 +913,8 @@ export function createCloudAccountRequestPort(options: {
           request.signal?.throwIfAborted();
           if (options.signal?.aborted) return refused('revoked');
           if (!request.keepRefusalStatusOnBodyError) return unreachable();
+          // The 401 arrived: an unreadable body leaves it unvalidated (kept
+          // below as a plain 401), never a lost reply.
           read401 = { text: '', truncated: true };
         }
         if (echoes(read401.text, held.apiKey)) {
@@ -835,6 +949,8 @@ export function createCloudAccountRequestPort(options: {
               : {}),
           };
         }
+        // Non-JSON / captive-portal 401: do not evict custody; surface as an
+        // unvalidated HTTP 401 response for the caller to classify.
         return {
           kind: 'response',
           status: 401,
@@ -887,36 +1003,6 @@ export function createCloudAccountRequestPort(options: {
         readonly echoed?: boolean;
       };
       try {
-        if (ok && request.downloadArchive) {
-          const reader = response.body?.getReader();
-          if (!reader) return refused('invalid_response');
-          const chunks: Uint8Array[] = [];
-          let size = 0;
-          try {
-            for (;;) {
-              const chunk = await reader.read();
-              if (chunk.done) break;
-              size += chunk.value.byteLength;
-              if (
-                size >
-                Math.min(
-                  options.maxResponseBytes ?? MAX_SESSION_ARCHIVE,
-                  MAX_SESSION_ARCHIVE,
-                )
-              ) {
-                void reader.cancel().catch(() => undefined);
-                return refused('invalid_response');
-              }
-              chunks.push(chunk.value);
-            }
-          } finally {
-            reader.releaseLock();
-          }
-          const bytes = Buffer.concat(chunks);
-          if (!bytes.length || bytes.includes(held.apiKey))
-            return refused('invalid_response');
-          return { ...meta, body: bytes };
-        }
         read = await readBounded(
           response,
           ok ? responseLimit : MAX_ERROR_RESPONSE_BYTES,
@@ -926,12 +1012,15 @@ export function createCloudAccountRequestPort(options: {
       } catch {
         request.signal?.throwIfAborted();
         if (options.signal?.aborted) return refused('revoked');
+        // A refusal's headers arrived: its status stands, with no body.
         if (
           request.keepRefusalStatusOnBodyError &&
           response.status >= 400 &&
           response.status <= 499
         )
           return { ...meta, body: null };
+        // A body that broke off proves nothing about a write: the caller
+        // reconciles it with Cloud before acknowledging or resending.
         return unreachable();
       }
       const unusable = (): CloudAccountRequestRefusal =>
@@ -960,11 +1049,18 @@ export function createCloudAccountRequestPort(options: {
   };
 }
 
+/**
+ * For a daemon consumer that still applies the header itself: a Cloud 401 on
+ * a request that presented the custody credential evicts its generation, as
+ * `request` does. The presented header and the probe fence are captured
+ * before the send. Other requests and statuses pass through unchanged.
+ */
 export function withCloudAccountRejection(
   authority: CloudAccountAuthority,
   fetcher: typeof fetch = fetch,
 ): typeof fetch {
   return async (input, init) => {
+    // Fetch's precedence: init.headers replace a Request's own headers.
     const presented = new Headers(
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     )
@@ -990,7 +1086,9 @@ export function withCloudAccountRejection(
           'rejected',
           probe,
         );
-    } catch {}
+    } catch {
+      // Eviction is best effort here; the caller still sees the 401.
+    }
     return response;
   };
 }

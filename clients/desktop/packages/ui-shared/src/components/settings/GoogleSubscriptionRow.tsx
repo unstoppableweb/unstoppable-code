@@ -8,9 +8,15 @@ import { ProviderRowAction } from './ProviderRowAction';
 import { SettingsMarkLabel } from './SettingsMarkLabel';
 import { SettingsRowsRow } from './SettingsRows';
 
+// Google keeps one sign-in per computer, so a sign-in here (directly, or after
+// Reconnect finds no models) can change the account the user's own Antigravity
+// uses. Both states that lead to sign-in say so: under the name in the plain
+// row, and as the hint of the button that leads there in the mark row, whose
+// subtitle stays one line of state.
 const SHARED_SIGN_IN =
   'Logging in here can also change the account Antigravity uses on this computer.';
 
+/** Host-neutral connection row; the host owns authentication and discovery. */
 export function GoogleSubscriptionRow({
   connected,
   signInUnknown = false,
@@ -35,13 +41,26 @@ export function GoogleSubscriptionRow({
   readonly busy: boolean;
   readonly onSignIn: () => void;
   readonly onRefresh: () => void;
+  /**
+   * Withdraws this app's access. Absent where the host can't change the
+   * setting (a browser controlling the computer): no Disconnect button.
+   */
   readonly onDisconnect?: () => void;
+  /** Absent where the host can't change the setting: Reconnect is disabled. */
   readonly onReconnect?: () => void;
+  /** Under the row: the host's failed Antigravity CLI check or install. */
   readonly runtime?: ReactNode;
+  /** The Antigravity CLI's state in words; it joins the row's state line. */
   readonly runtimeLabel?: string;
+  /** The CLI's action (Install, Cancel, Check again), before the account's. */
   readonly runtimeAction?: ReactNode;
   readonly error?: ReactNode;
+  /**
+   * Settings, Providers: the mark in its own column with the state in words
+   * under the name, and no status dot. Off, the shared provider label.
+   */
   readonly markLabel?: boolean;
+  /** With `markLabel`: a `Badge` after the name, such as a preview mark. */
   readonly titleBadge?: ReactNode;
 }): JSX.Element {
   const checkConnection = signInUnknown && !disconnected && !connected;
@@ -49,10 +68,12 @@ export function GoogleSubscriptionRow({
   const state = disconnected
     ? `Disconnected from ${appName}. Your Google login is unchanged.`
     : connected
-      ? 'Antigravity connected.'
+      ? // Discovery confirms account access, not a paid subscription tier.
+        'Antigravity connected.'
       : signInUnknown
         ? 'Google login status is unknown.'
         : 'Log in with your personal Google account.';
+  // The mark row keeps the sign-in's side effect for the button's hint.
   const account =
     leadsToSignIn && !markLabel ? `${state} ${SHARED_SIGN_IN}` : state;
   const description = runtimeLabel ? (

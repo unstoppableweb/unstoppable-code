@@ -26,7 +26,6 @@ import {
   hasProcessAncestor,
   hasProcessAncestorFallback,
   parseVmStatAvailableMb,
-  readHostMemorySnapshot,
   readProcessTable,
   summarizeDevScriptArgv,
 } from './dev-script-process-monitor.mjs';
@@ -34,30 +33,30 @@ import {
 export const DEFAULT_MEMORY_PRESSURE_THRESHOLD_MB = 4096;
 export const MEMORY_PRESSURE_THRESHOLD_ENV =
   'CANOPY_DEV_SCRIPT_MEMORY_PRESSURE_THRESHOLD_MB';
-export const COMPRESSOR_LIMIT_ENV =
-  'CANOPY_DEV_SCRIPT_WATCHDOG_COMPRESSOR_LIMIT_PERCENT';
-export const DEFAULT_COMPRESSOR_LIMIT_PERCENT = 40;
-const COMPRESSOR_START_HEADROOM_PERCENT = 5;
 export const MEMORY_SKIP_FLAG = '--danger-skip-memory-pressure-safety-check';
 export const CONCURRENCY_SKIP_FLAG = '--danger-skip-concurrency-safety-lock';
 export const NO_GUARD_WAIT_FLAG = '--no-guard-wait';
 export const GUARD_WAIT_DELAYS_MS = Object.freeze([
   30_000, 30_000, 60_000, 60_000, 120_000, 120_000, 240_000, 240_000,
 ]);
-const SLOT_RECHECK_MS = 1_000;
 
 export const CANOPY_DEV_STATE_ROOT = join(tmpdir(), 'canopy-dev');
 export const DEV_SUITE_LOCK_ROOT_ENV = 'CANOPY_DEV_SUITE_LOCK_ROOT';
 const LOCK_ROOT_NAME = 'canopy-dev-suite-safety-locks';
 
 function accountHomeDirectory() {
+  // The account's home from the user database, so an agent's HOME or TMPDIR
+  // override cannot split the machine into separate lock roots.
   try {
     const home = userInfo().homedir;
     if (home) return home;
-  } catch {}
+  } catch {
+    // No user database entry (some containers): fall back to HOME.
+  }
   return homedir();
 }
 
+/** A hostname as one safe path segment. */
 function hostFolderName(host) {
   const name = String(host ?? '')
     .trim()
@@ -66,6 +65,13 @@ function hostFolderName(host) {
   return name || 'unknown-host';
 }
 
+/**
+ * One lock root per user on this machine. It never follows TMPDIR, so agents
+ * and worktrees with their own temporary directories still queue behind each
+ * other. A home shared by several hosts gets one folder per host, so no host
+ * reads another host's holders. `CANOPY_DEV_SUITE_LOCK_ROOT` names another
+ * root explicitly.
+ */
 export function resolveDevSuiteLockRoot({
   env = process.env,
   platform = process.platform,
@@ -88,6 +94,7 @@ export function resolveDevSuiteLockRoot({
   return join(cacheRoot, 'canopy', LOCK_ROOT_NAME, hostFolderName(host));
 }
 
+/** The real path of `path`, resolving symlinks in its longest existing prefix. */
 function canonicalPath(path) {
   const missing = [];
   let current = resolve(path);
@@ -103,10 +110,16 @@ function canonicalPath(path) {
   }
 }
 
+/**
+ * The root older checkouts use, under this process's own TMPDIR. Until every
+ * checkout has the per-user root, a default lease also holds a slot here, so
+ * an older guard sharing this TMPDIR and this one exclude each other.
+ */
 export const LEGACY_DEV_SUITE_SAFETY_LOCK_ROOT = join(tmpdir(), LOCK_ROOT_NAME);
 
 function defaultLockRoots(env) {
   const lockRoot = resolveDevSuiteLockRoot({ env });
+  // An explicit root is an isolated namespace (CI, tests): no legacy slot.
   if (env[DEV_SUITE_LOCK_ROOT_ENV]?.trim()) return { lockRoot, legacy: [] };
   return {
     lockRoot,
@@ -118,6 +131,7 @@ function defaultLockRoots(env) {
 }
 
 let cachedBootId;
+/** Identifies this boot, so slots left by an earlier boot are not kept by a reused PID. */
 function currentBootId() {
   if (cachedBootId !== undefined) return cachedBootId;
   cachedBootId = null;
@@ -126,6 +140,8 @@ function currentBootId() {
       cachedBootId =
         readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null;
     } else if (process.platform === 'darwin') {
+      // kern.boottime shifts with clock steps and is printed in the local
+      // timezone; the boot session UUID stays fixed for the whole boot.
       cachedBootId =
         execFileSync('sysctl', ['-n', 'kern.bootsessionuuid'], {
           encoding: 'utf8',
@@ -133,10 +149,13 @@ function currentBootId() {
           timeout: 2_000,
         }).trim() || null;
     }
-  } catch {}
+  } catch {
+    // Without a boot identity, liveness falls back to the holder PID alone.
+  }
   return cachedBootId;
 }
 
+/** Whether a holder was recorded in an earlier boot, whatever its PID now names. */
 function holderFromEarlierBoot(holder) {
   const bootId = currentBootId();
   return (
@@ -154,12 +173,18 @@ export const DEV_SUITE_LEASE_ENV = 'CANOPY_DEV_SUITE_LEASE';
 export const DEV_SUITE_CONCURRENCY_ENV = 'CANOPY_DEV_SUITE_MAX_RUN_CONCURRENCY';
 export const DEV_SUITE_E2E_CONCURRENCY_ENV =
   'CANOPY_DEV_SUITE_MAX_E2E_CONCURRENCY';
+// Every lane shares the namespace older guards use, so an older guard counts
+// every newer holder (and waits for all of them) and newer guards see its
+// holders too.
 const LOCK_NAMESPACE = 'desktop-runtime';
 const GUARDED_SUITES = new Set(['performance', 'e2e', 'unit', 'lint']);
+// Small runs take slots without a limit, so slot numbers go past the lane limits.
 const MAX_SLOT_INDEX = 64;
 const CORES_PER_HEAVY_SLOT = 8;
 const MEMORY_GIB_PER_HEAVY_SLOT = 24;
 const MAX_DERIVED_HEAVY_CONCURRENCY = 4;
+// Default Electron E2E runs share the fixed mock-server port and reuse a
+// listener another worktree started, so only one runs at a time by default.
 const DEFAULT_E2E_CONCURRENCY = 1;
 const SMALL_RUN_MAX_TEST_PATHS = 3;
 const TEST_FILE_PATTERN = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
@@ -167,16 +192,9 @@ const SCRATCH_PATH_PATTERN = /(?:^|[\\/])__scratch__(?:[\\/]|$)/;
 const GLOB_CHARACTERS = /[*?[\]{}]/;
 
 class DevScriptGuardBlockedError extends Error {
-  constructor(
-    message,
-    guard,
-    { reason = message, holders = [], isStillBlocked = null } = {},
-  ) {
+  constructor(message, guard) {
     super(message);
     this.guard = guard;
-    this.reason = reason;
-    this.holders = holders;
-    this.isStillBlocked = isStillBlocked;
   }
 }
 
@@ -232,7 +250,9 @@ function readAvailableMemoryFromVmStat() {
     if (Number.isFinite(totalBytes) && Number.isFinite(availablePercent)) {
       return (totalBytes * availablePercent) / 100 / 1024 / 1024;
     }
-  } catch {}
+  } catch {
+    // Fall through to vm_stat on older or restricted macOS hosts.
+  }
   try {
     const output = execFileSync('vm_stat', [], {
       encoding: 'utf8',
@@ -253,15 +273,12 @@ export function getAvailableMemoryMb() {
   );
 }
 
-export async function getCompressorPercent(
-  readSnapshot = readHostMemorySnapshot,
-) {
-  const { compressorMb, totalMb } = await readSnapshot();
-  return compressorMb === null ? null : (compressorMb / totalMb) * 100;
-}
-
 function processIsAlive(pid) {
+  // Holder metadata comes from a file. A value that is not an integer in
+  // 2..2147483647 is malformed: it names no live process, so its lease is
+  // stale. The guard never probes it.
   if (!isProcessId(pid)) return false;
+  // This process is alive. Find it by its own PID, never by a signal probe.
   if (pid === process.pid) return true;
   if (!isSignalablePid(pid)) return false;
   try {
@@ -289,6 +306,9 @@ function removeStaleSlot(slotPath, isProcessAlive) {
   if (holder) {
     if (!holderFromEarlierBoot(holder) && isProcessAlive(holder.pid))
       return false;
+    // The supervisor owns teardown. Its diagnostic child/survivor metadata
+    // must not strand a machine-wide slot after that owner has died, even
+    // when process-table probes are unavailable or a PID has been reused.
   } else {
     try {
       if (
@@ -323,48 +343,18 @@ function listActiveHolders(suitePath, isProcessAlive) {
   return holders;
 }
 
-function readActiveHolders(suitePath, isProcessAlive) {
-  let entries;
-  try {
-    entries = readdirSync(suitePath, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  return entries
-    .filter((entry) => entry.isDirectory() && entry.name.startsWith('slot-'))
-    .map((entry) => readHolder(join(suitePath, entry.name)) ?? {})
-    .filter(
-      (holder) =>
-        holder.pid === undefined ||
-        (!holderFromEarlierBoot(holder) && isProcessAlive(holder.pid)),
-    );
-}
-
 function formatHolder(holder) {
   if (holder.status === 'initializing') {
     return `  - ${holder.slot}: holder metadata is still initializing`;
   }
+  // Older worktrees wrote raw argv into this shared namespace.
   const command = summarizeDevScriptArgv(
     typeof holder.command === 'string' ? holder.command.split(/\s+/) : [],
   );
-  const age = formatHolderAge(holder.startedAt);
-  const checkout =
-    typeof holder.checkout === 'string'
-      ? ` checkout=${basename(holder.checkout)}`
-      : '';
-  return `  - pid=${holder.pid} parentPid=${holder.parentPid}${checkout} command=${command} startedAt=${holder.startedAt}${age ? ` (running for ${age})` : ''}`;
+  return `  - pid=${holder.pid} parentPid=${holder.parentPid} command=${command} startedAt=${holder.startedAt}`;
 }
 
-function formatHolderAge(startedAt) {
-  const elapsed = Date.now() - Date.parse(startedAt);
-  if (!Number.isFinite(elapsed) || elapsed < 0) return null;
-  const minutes = Math.floor(elapsed / 60_000);
-  if (minutes < 1) return 'less than a minute';
-  return minutes < 60
-    ? `${minutes}m`
-    : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-}
-
+/** This host's CPU and memory, which size the default heavy-run limit. */
 function readHostResources() {
   return {
     cpuCount: availableParallelism(),
@@ -372,6 +362,11 @@ function readHostResources() {
   };
 }
 
+/**
+ * The heavy-run limits: unit and lint share the machine limit, about one run
+ * per 8 cores and per 24 GiB (at least 1, at most 4), and E2E has its own.
+ * An environment setting replaces either derived value.
+ */
 export function resolveSuiteLimits({
   env = process.env,
   hostResources = readHostResources(),
@@ -418,6 +413,13 @@ function isExistingFile(path) {
   }
 }
 
+/**
+ * The lane a guarded run waits in. Performance runs alone and E2E has its own
+ * limit. A unit run that names 1 to 3 existing test files or files under
+ * `__scratch__` is small and takes no heavy slot; every other unit or lint run
+ * shares the machine limit. Only existing files count, because Jest reads its
+ * positional arguments as patterns: `.test.ts` alone matches every test.
+ */
 export function guardedRunLane(suite, commandParts = [], cwd = process.cwd()) {
   if (suite === 'performance' || suite === 'e2e') return suite;
   if (suite !== 'unit') return 'heavy';
@@ -439,6 +441,10 @@ export function guardedRunLane(suite, commandParts = [], cwd = process.cwd()) {
     : 'heavy';
 }
 
+/**
+ * The checkout a run belongs to: the nearest directory with a `.git` entry
+ * (a worktree has a `.git` file), or `cwd` outside any checkout.
+ */
 function checkoutRoot(cwd = process.cwd()) {
   let current = resolve(cwd);
   while (true) {
@@ -449,6 +455,11 @@ function checkoutRoot(cwd = process.cwd()) {
   }
 }
 
+/**
+ * A holder's lane. Older guards record no lane: their performance and E2E
+ * holders keep those lanes, and anything else, including a holder still
+ * initializing, counts as a heavy run.
+ */
 function holderLane(holder) {
   if (['performance', 'e2e', 'heavy', 'small'].includes(holder?.lane))
     return holder.lane;
@@ -457,16 +468,16 @@ function holderLane(holder) {
   return 'heavy';
 }
 
-function concurrencyBlockedError(suite, blocker, holders, isStillBlocked) {
+function concurrencyBlockedError(suite, blocker, holders) {
   return new DevScriptGuardBlockedError(
     `Cannot start the ${suite} suite: ${blocker.reason}\n` +
       `${holders.map(formatHolder).join('\n')}\n` +
-      `Do not ${blocker.limited ? 'raise that limit or ' : ''}pass ${CONCURRENCY_SKIP_FLAG} unless the user asks for it.`,
+      `${blocker.limited ? 'Raise that limit only when the host can safely support it, or pass' : 'Pass'} ${CONCURRENCY_SKIP_FLAG} to bypass this safeguard.`,
     'concurrency',
-    { reason: blocker.reason, holders, isStillBlocked },
   );
 }
 
+/** Why `lane` cannot start beside `holders`, or null when it can. */
 function admissionBlocker(lane, holders, limits, checkout) {
   const lanes = holders.map(holderLane);
   if (lanes.includes('performance')) {
@@ -499,6 +510,9 @@ function admissionBlocker(lane, holders, limits, checkout) {
       };
     }
   }
+  // Runs in one checkout share build output (brand resources, generated
+  // clients, `.next`, `out-e2e`), and even a small run's runner can prepare
+  // them, so one checkout runs one guarded run at a time.
   return holders.some((holder) => holder.checkout === checkout)
     ? {
         reason:
@@ -539,6 +553,8 @@ async function acquireMutationLease(suitePath) {
       } catch {
         continue;
       }
+      // The root survives reboots, so a lock from an earlier boot is stale
+      // even when its PID now names a live, unrelated process.
       if (
         oldEnoughToReclaim &&
         (!holder ||
@@ -575,18 +591,7 @@ async function acquireSlot({
       metadata.checkout,
     );
     if (blocker) {
-      throw concurrencyBlockedError(
-        suite,
-        blocker,
-        activeHolders,
-        () =>
-          admissionBlocker(
-            lane,
-            readActiveHolders(suitePath, isProcessAlive),
-            limits,
-            metadata.checkout,
-          ) !== null,
-      );
+      throw concurrencyBlockedError(suite, blocker, activeHolders);
     }
     for (let index = 1; index <= MAX_SLOT_INDEX; index += 1) {
       const slotPath = join(suitePath, `slot-${index}`);
@@ -655,7 +660,12 @@ export async function acquireSuiteConcurrencyLease({
     ...(bootId ? { bootId } : {}),
   };
 
+  // The primary slot first, then one per legacy root, all with one token. A
+  // blocked root gives back every slot taken so far, so no lease waits while
+  // holding another.
   const slotPaths = [];
+  // A legacy root that is the primary under another spelling (a symlinked
+  // TMPDIR, for example) is the same directory: one slot is enough.
   const seen = new Set([canonicalPath(lockRoot)]);
   const roots = [lockRoot];
   for (const root of legacyLockRoots) {
@@ -735,6 +745,9 @@ export function inheritedSuiteLease({
   processTable = readProcessTable,
   ancestorFallback = hasProcessAncestorFallback,
 } = {}) {
+  // A nested wrapper shares only a live ancestor's lease. An inherited env
+  // marker alone must never disable machine-wide exclusion.
+
   if (env[DEV_SUITE_LEASE_ENV]) {
     try {
       const marker = JSON.parse(env[DEV_SUITE_LEASE_ENV]);
@@ -743,8 +756,13 @@ export function inheritedSuiteLease({
         lockRoot ?? defaults.lockRoot,
         ...(legacyLockRoots ?? defaults?.legacy ?? []),
       ];
+      // `slot` names the legacy slot, which older checkouts read, and
+      // `primarySlot` the slot in the per-user root. A parent from an older
+      // checkout holds only its legacy slot.
       const isSlotName = (name) =>
         typeof name === 'string' && /^slot-[1-9]\d*$/.test(name);
+      // A marker forwarded by an older wrapper has no `primarySlot`, so the
+      // primary slot is found by its token.
       const primaryNamespace = join(roots[0], LOCK_NAMESPACE);
       const primaryCandidates = isSlotName(marker.primarySlot)
         ? [marker.primarySlot]
@@ -790,12 +808,19 @@ export function inheritedSuiteLease({
             };
         }
       }
-    } catch {}
+    } catch {
+      // A missing, stale or malformed marker falls back to normal acquisition.
+    }
   }
 
   return null;
 }
 
+/**
+ * The lease marker nested guards inherit through DEV_SUITE_LEASE_ENV. `slot`
+ * names the legacy slot when there is one, because older checkouts look it up
+ * in their TMPDIR root; `primarySlot` names the slot in the per-user root.
+ */
 export function suiteLeaseMarker(lease) {
   if (lease.inherited && lease.marker) return lease.marker;
   const slotPaths = lease.slotPaths ?? [lease.slotPath];
@@ -821,7 +846,6 @@ export async function applyDevScriptSafety({
   skipConcurrencySafetyLock = false,
   skipMemoryPressureSafetyCheck = false,
   availableMemoryMb = getAvailableMemoryMb,
-  compressorPercent = getCompressorPercent,
   lockRoot,
   legacyLockRoots,
   holder,
@@ -835,6 +859,7 @@ export async function applyDevScriptSafety({
     return { ciBypass: true, memory: { skipped: true }, lease: null };
   }
 
+  // An explicit lockRoot (tests) takes no legacy slot unless one is named.
   const defaults = lockRoot === undefined ? defaultLockRoots(env) : null;
   const roots = {
     lockRoot: lockRoot ?? defaults.lockRoot,
@@ -863,35 +888,9 @@ export async function applyDevScriptSafety({
     if (availableMb < thresholdMb) {
       throw new DevScriptGuardBlockedError(
         `Cannot start the ${suite} suite: only ${availableMb} MB of host memory is available; ${thresholdMb} MB is required. ` +
-          `Do not change ${MEMORY_PRESSURE_THRESHOLD_ENV} or pass ${MEMORY_SKIP_FLAG} unless the user asks for it.`,
+          `Adjust ${MEMORY_PRESSURE_THRESHOLD_ENV} only for an intentionally different host threshold, or pass ${MEMORY_SKIP_FLAG} to bypass this safeguard.`,
         'memory-pressure',
-        {
-          reason: `only ${availableMb} MB of host memory is available; ${thresholdMb} MB is required.`,
-        },
       );
-    }
-    if (!inheritedLease) {
-      const startLimitPercent = Math.max(
-        1,
-        readPositiveIntegerSetting(
-          env,
-          COMPRESSOR_LIMIT_ENV,
-          DEFAULT_COMPRESSOR_LIMIT_PERCENT,
-        ) - COMPRESSOR_START_HEADROOM_PERCENT,
-      );
-      const compressedPercent = await compressorPercent();
-      if (
-        compressedPercent !== null &&
-        compressedPercent >= startLimitPercent
-      ) {
-        const reason = `the macOS compressor holds ${Math.round(compressedPercent)}% of memory; a run starts below ${startLimitPercent}% because the watchdog would stop it soon after.`;
-        throw new DevScriptGuardBlockedError(
-          `Cannot start the ${suite} suite: ${reason} ` +
-            `Do not pass ${MEMORY_SKIP_FLAG} unless the user asks for it.`,
-          'memory-pressure',
-          { reason },
-        );
-      }
     }
     memory = { skipped: false, availableMb, thresholdMb };
   }
@@ -922,29 +921,12 @@ function formatGuardWaitDuration(milliseconds) {
     const minutes = milliseconds / 60_000;
     return `${minutes} minute${minutes === 1 ? '' : 's'}`;
   }
-  const seconds = Math.round(milliseconds / 1_000);
+  const seconds = milliseconds / 1_000;
   return `${seconds} second${seconds === 1 ? '' : 's'}`;
 }
 
 function defaultGuardWaitLogger(message) {
   process.stderr.write(`[dev-script-safety] ${message}\n`);
-}
-
-async function waitForGuard(error, budgetMs, sleep, signal) {
-  if (!error.isStillBlocked) {
-    await sleep(budgetMs, undefined, { signal });
-    return budgetMs;
-  }
-  let waitedMs = 0;
-  do {
-    const stepMs = Math.min(
-      Math.round(SLOT_RECHECK_MS * (0.75 + Math.random() / 2)),
-      budgetMs - waitedMs,
-    );
-    await sleep(stepMs, undefined, { signal });
-    waitedMs += stepMs;
-  } while (waitedMs < budgetMs && error.isStillBlocked());
-  return waitedMs;
 }
 
 export async function applyDevScriptSafetyWithWait({
@@ -956,58 +938,35 @@ export async function applyDevScriptSafetyWithWait({
   ...safetyOptions
 } = {}) {
   let completedPolls = 0;
-  let waitedMs = 0;
-  let remainingMs = 0;
-  let reportedKey = null;
-  const maximumWaitMs = guardWaitDelaysMs.reduce((sum, ms) => sum + ms, 0);
 
   while (true) {
     signal?.throwIfAborted();
     try {
-      const safety = await applyDevScriptSafety(safetyOptions);
-      if (completedPolls > 0)
-        logGuardWait(
-          `Wait over after ${formatGuardWaitDuration(waitedMs)}. Starting the ${safetyOptions.suite} run now.`,
-        );
-      return safety;
+      return await applyDevScriptSafety(safetyOptions);
     } catch (error) {
       if (noGuardWait || !(error instanceof DevScriptGuardBlockedError)) {
         throw error;
       }
 
-      if (remainingMs <= 0) {
-        const nextDelayMs = guardWaitDelaysMs[completedPolls];
-        if (nextDelayMs === undefined) {
-          logGuardWait(
-            `Gave up after waiting ${formatGuardWaitDuration(waitedMs)}. The ${safetyOptions.suite} run never started, so this is not a result for your change. Start the same command once more, later.`,
-          );
-          throw error;
-        }
-        const key = error.guard === 'concurrency' ? error.reason : error.guard;
-        if (completedPolls === 0) {
-          logGuardWait(
-            `WAITING: the ${safetyOptions.suite} run has not started yet. Nothing has failed.\n` +
-              `Reason: ${[error.reason, ...error.holders.map(formatHolder)].join('\n')}\n` +
-              `This command waits by itself for up to ${formatGuardWaitDuration(maximumWaitMs)}, starts when it can, and exits with the result.\n` +
-              'What to do: leave it running in the background and act when it exits. Do not tail this output, check the holder or start the command again; a second copy only joins the queue.\n' +
-              `To fail at once instead of waiting, pass ${NO_GUARD_WAIT_FLAG}.`,
-          );
-        } else if (key !== reportedKey) {
-          logGuardWait(
-            `Still waiting after ${formatGuardWaitDuration(waitedMs)}, now for something else: ${error.reason}`,
-          );
-        } else {
-          logGuardWait(
-            `Still waiting after ${formatGuardWaitDuration(waitedMs)} of at most ${formatGuardWaitDuration(maximumWaitMs)}.`,
-          );
-        }
-        reportedKey = key;
-        completedPolls += 1;
-        remainingMs = nextDelayMs;
+      const nextDelayMs = guardWaitDelaysMs[completedPolls];
+      if (completedPolls === 0 && nextDelayMs !== undefined) {
+        logGuardWait(
+          `The ${error.guard} guard blocked this run. Entering the guard polling loop. Pass ${NO_GUARD_WAIT_FLAG} to fail immediately instead. ` +
+            `Next check in ${formatGuardWaitDuration(nextDelayMs)}.\n${error.message}`,
+        );
+      } else if (nextDelayMs !== undefined) {
+        logGuardWait(
+          `Guard poll ${completedPolls} was unsuccessful. Next check in ${formatGuardWaitDuration(nextDelayMs)}.\n${error.message}`,
+        );
+      } else {
+        logGuardWait(
+          `Guard poll ${completedPolls} was unsuccessful. No further checks will run; failing now.\n${error.message}`,
+        );
+        throw error;
       }
-      const sleptMs = await waitForGuard(error, remainingMs, sleep, signal);
-      waitedMs += sleptMs;
-      remainingMs -= sleptMs;
+
+      completedPolls += 1;
+      await sleep(nextDelayMs, undefined, { signal });
     }
   }
 }
@@ -1042,6 +1001,8 @@ export function parseGuardedCommandArgs(argv) {
       argument !== NO_GUARD_WAIT_FLAG,
   );
   if (commandParts.length === 0) throw new Error('Missing guarded command.');
+  // pnpm appends `--test-shard=<i>/<n>` after `node --test`'s file list, where
+  // Node silently ignores it; move it right after `--test`.
   const isShard = (argument) => argument.startsWith('--test-shard=');
   const rest = commandParts.filter((argument) => !isShard(argument));
   const afterTest = rest.indexOf('--test') + 1;

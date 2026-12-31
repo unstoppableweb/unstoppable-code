@@ -1,3 +1,39 @@
+/**
+ * CAN-9912 desktop daemon route golden suite for `core.worktree.create`
+ * (`daemon-worktree-create-route.ts`, Path B flip, `win32: true`).
+ *
+ * Covers:
+ * - Platform selection (`darwin`, `linux`, `win32`)
+ * - Fail-closed unadvertised operation (no in-process creation or Git fallback)
+ * - Keyed create / `receiptCaller`, absent caller, remote caller, and
+ *   renderer-relay caller exclusion
+ * - Deferred Git setup (`deferGitSetup: true`) excluded BEFORE daemon selection
+ *   with failure and cancellation exercised through the registered route
+ * - Populated workspace routing (`existingWorktreeIds` matching persisted rows)
+ *   vs caller-only unpersisted name reservation fallback
+ * - Real `CanopyClient` transport disconnect (`client.signal.aborted`),
+ *   non-aborted transport rejection, result parse failure, and success-path
+ *   `afterWrite` failure treated as uncertain outcome (`mayHaveCompleted`)
+ *   carrying the exact transmitted idempotency key, plus `recoveryRequired`
+ *   cache/list refresh
+ * - Unresolved submission retention and same-key daemon replay after committed
+ *   reply loss (asserting one worktree and one checkout), plus distinct stable
+ *   IPC presentations for definite unavailable vs uncertain completion
+ * - Desktop completion lifecycle (panel layout seeding, effective
+ *   scripts/hooks, `beforeGitReady`, `onGitReady`, `publishWorktreeGitReady`,
+ *   usage recording, `onGitSetupSettled`, `onGitFailed`, non-blocking detached
+ *   post-create setup, and real membership delta)
+ * - Authoritative committed row read (never fabricating `createdAt` or
+ *   `displayName` on read failure or absence)
+ * - Claimed UUID exclusion vs non-UUID name claim routing
+ * - Per-request Git execution environment (`daemonGitRequestExecution`)
+ * - Strict `CoreWorktreeCreateUnservedDetailsSchema` pre-effect refusal
+ *   (`field-unserved: localSandbox` vs invented/incomplete details)
+ * - End-to-end production registration (`registerDesktopDaemonWorktreeCreateRoute`)
+ *   + `projectedWorkspaceLifecycleCommands.createWorktree` against a real
+ *   framed `startCanopyDaemon` (Unix socket on POSIX, named pipe on `win32`
+ *   with staged `pipeSecurityModule`, `windowsProcessPath`, and `ownedChildAddon`)
+ */
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, realpathSync } from 'node:fs';
@@ -17,7 +53,6 @@ import {
   type CanopyClientEndpoint,
 } from '@canopy/core-client/node';
 import { CanopyOperationError } from '@canopy/core-runtime';
-import { operationLedgerPath } from '@canopy/core-runtime/node/operations/ledger-path';
 import { WorktreeCreationRefusedError } from '@canopy/core-runtime/node/worktree/create-orchestration';
 import {
   createCanopyDesktopPeerProof,
@@ -39,7 +74,6 @@ import {
 import { startCanopyDaemon } from '../../../../../core-daemon/src/daemon';
 import { DAEMON_W5_CONFINEMENT_ADDON_FILE } from '../../../../../core-daemon/src/w5-worker-file';
 import { daemonGitRequestExecution } from '../../canopy-runtime/daemon-git-environment';
-import { createCoreOperationAdapter } from '../../../__tests__/local-core-operation-adapter';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 import * as electronDaemonAccess from '../../canopy-runtime/electron-daemon-access';
@@ -58,7 +92,6 @@ import {
 import {
   createDaemonWorktreeCreateRoute,
   DAEMON_WORKTREE_CREATE_PLATFORMS,
-  DESKTOP_WORKTREE_CREATE_CLIENT_ID,
   registerDaemonWorktreeCreateRoute,
   runWithWorktreeCreateCaller,
   selectDaemonWorktreeCreate,
@@ -91,11 +124,11 @@ import {
   subscribeWorktreeLifecycleChanges,
   type WorktreeLifecycleChange,
 } from '../worktree-lifecycle-signals';
-import { isWorktreeGitSetupPending } from '../worktree-git-setup';
 import * as worktreeService from '../worktree-service';
-import { registerWorktreeSetupScriptClaims } from '../worktree-setup-script-claim';
-import { registerDeferredWorktreeSetupRouteSuite } from './deferred-worktree-setup-route-suite';
 
+// A real win32 daemon loads the staged pipe module, process identity helper,
+// and confinement addon before anything else (`pnpm run build:core-daemon`),
+// matching `windows-files-route.test.ts` and `windows-phase4.test.ts`.
 const STAGED_DAEMON_DIR = path.join(
   __dirname,
   '../../../../../../dist/core-daemon',
@@ -253,7 +286,6 @@ function daemonEndpointFor(
 }
 
 export function registerDaemonWorktreeLifecycleRouteSuite(): void {
-  registerDeferredWorktreeSetupRouteSuite();
   describe('core.worktree.create desktop daemon route (CAN-9912)', () => {
     it('selects darwin, linux, and win32 (win32: true)', () => {
       expect(DAEMON_WORKTREE_CREATE_PLATFORMS).toEqual({
@@ -356,6 +388,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         readCreatedRow: () => Promise.resolve(undefined),
       });
 
+      // Keyed wire call with receiptCaller and absent window caller
       await expect(
         route.createSingleRepo(
           {
@@ -371,6 +404,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         ),
       ).resolves.toBeUndefined();
 
+      // Caller-keyed create even from a window caller stays on main's keyed boundary
       await expect(
         route.createSingleRepo(
           {
@@ -385,6 +419,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         ),
       ).resolves.toBeUndefined();
 
+      // Renderer-relay caller (rejected by lifecycle-commands.ts) does not route
       await expect(
         route.createSingleRepo(
           {
@@ -398,6 +433,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         ),
       ).resolves.toBeUndefined();
 
+      // Remote caller does not route
       await expect(
         route.createSingleRepo(
           {
@@ -517,6 +553,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
       const gitReadySpy = jest.fn();
       const setupSpy = jest.fn(() => true);
 
+      // Rejecting row read
       const { client: clientA } = makeCreateClient();
       const rejectingRoute = createDaemonWorktreeCreateRoute({
         platform: 'darwin',
@@ -553,6 +590,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         },
       });
 
+      // Missing row read
       const { client: clientB } = makeCreateClient();
       const missingRoute = createDaemonWorktreeCreateRoute({
         platform: 'darwin',
@@ -714,6 +752,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         WINDOW_CALLER,
       );
 
+      // Returned immediately while setupScriptPromise is still pending!
       expect(endProjectionCount).toBe(0);
       expect(releaseGraphCount).toBe(0);
       expect(outcome).toMatchObject({
@@ -758,6 +797,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
       await Promise.resolve();
       expect(endProjectionCount).toBe(1);
 
+      // beforeGitReady failure releases holds and fires onGitFailed + settled(failed)
       let failReleaseGraph = 0;
       let failEndProjection = 0;
       const failedEvents: Array<{ worktreeId: string; error: string }> = [];
@@ -813,6 +853,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
     });
 
     it('parses CoreWorktreeCreateUnservedDetailsSchema strictly (accepts field-unserved localSandbox, rejects invented/incomplete reasons)', async () => {
+      // Canonical sandbox refusal -> falls back pre-effect (undefined)
       const { client: sandboxClient } = makeCreateClient({
         reply: () =>
           Promise.reject(
@@ -845,6 +886,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         ),
       ).resolves.toBeUndefined();
 
+      // Invented reason (`local-sandbox-unserved`) or incomplete `field-unserved` -> NOT treated as pre-effect fallback
       for (const badDetails of [
         { reason: 'local-sandbox-unserved' },
         { reason: 'field-unserved' },
@@ -886,6 +928,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
     });
 
     it('maps definite daemon refusals, refreshes after recoveryRequired, and treats aborted client.signal as uncertain outcome', async () => {
+      // Definite refusal -> WorktreeCreationRefusedError, no afterWrite
       const refusedAfterWrites: string[] = [];
       const { client: refusedClient } = makeCreateClient({
         reply: () =>
@@ -923,6 +966,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
       ).rejects.toBeInstanceOf(WorktreeCreationRefusedError);
       expect(refusedAfterWrites).toEqual([]);
 
+      // recoveryRequired -> refreshes via afterWrite BEFORE throwing W5CommitRefusedError('recovery-required')
       const recoveryAfterWrites: string[] = [];
       const { client: recoveryClient } = makeCreateClient({
         reply: () =>
@@ -963,6 +1007,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
       });
       expect(recoveryAfterWrites).toEqual(['ws-1']);
 
+      // Transport disconnect that aborts client.signal and surfaces kind: 'cancelled' -> MUST be mayHaveCompleted + afterWrite
       const disconnectAfterWrites: string[] = [];
       const controller = new AbortController();
       const { client: cancelledOnAbortClient, sent: abortSent } =
@@ -1019,6 +1064,8 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
       });
       expect(disconnectAfterWrites).toEqual(['ws-1']);
 
+      // Non-aborted transport rejection -> MUST also answer mayHaveCompleted
+      // with the exact transmitted key and retain it for same-key retry
       const transportAfterWrites: string[] = [];
       const { client: transportErrorClient, sent: transportSent } =
         makeCreateClient({
@@ -1067,6 +1114,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
       });
       expect(transportAfterWrites).toEqual(['ws-1']);
 
+      // Retrying the same submission reuses the exact transmitted key
       await expect(
         transportRoute.createSingleRepo(
           {
@@ -1206,6 +1254,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
     });
 
     it('wraps result parse failure and success-path afterWrite failure in unknown-outcome handling while preserving the replay key', async () => {
+      // 1. Malformed daemon reply (fails CoreWorktreeCreateResultSchema)
       let failMalformed = true;
       const malformedAfterWrites: string[] = [];
       const { client: malformedClient, sent: malformedSent } = makeCreateClient(
@@ -1275,6 +1324,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
       });
       expect(malformedAfterWrites).toEqual(['ws-1']);
 
+      // Retry replays exact same key and settles once valid
       failMalformed = false;
       const recoveredParse = await malformedRoute.createSingleRepo(
         {
@@ -1290,6 +1340,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
       expect(recoveredParse?.record.worktreeId).toBe('wt-daemon-1');
       expect(sentIdempotencyKey(malformedSent, 1)).toBe(parseKey);
 
+      // 2. Throwing success-path afterWrite
       let failAfterWrite = true;
       const { client: afterWriteClient, sent: afterWriteSent } =
         makeCreateClient();
@@ -1339,6 +1390,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         },
       });
 
+      // Retry replays exact same key and succeeds once afterWrite stops throwing
       failAfterWrite = false;
       const recoveredAfterWrite = await afterWriteRoute.createSingleRepo(
         {
@@ -1376,6 +1428,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
           }),
       });
 
+      // Populated workspace (persisted names + UUID ignored as in reserveWorktreeCreation) -> routes
       const outcome = await route.createSingleRepo(
         {
           workspaceId: 'ws-1',
@@ -1393,6 +1446,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
       expect(outcome?.record.worktreeId).toBe('wt-daemon-1');
       expect(sent).toHaveLength(1);
 
+      // Extra caller-only name not in persisted worktrees.json -> stays on main pre-effect
       await expect(
         route.createSingleRepo(
           {
@@ -1417,6 +1471,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         .spyOn(appErrorPolicy, 'ipcShowsRawErrorDetail')
         .mockReturnValue(false);
       try {
+        // 1. Definite unavailable (effects: 'none') -> external.background_service_unavailable
         const latchedRoute = createDaemonWorktreeCreateRoute({
           platform: 'darwin',
           reachable: () => false,
@@ -1459,6 +1514,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
           effects: 'none',
         });
 
+        // 2. Uncertain completion (effects: 'unknown') -> external.project_change_maybe_saved with worktree copy
         const { client: failClient } = makeCreateClient({
           reply: () => Promise.reject(new Error('lost reply')),
         });
@@ -1556,31 +1612,10 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         worktrees: [],
       });
 
-      const { registerWorkspaceTypes } = await import('../workspace-registry');
-      const { createChatScopeDeletion, setChatScopeDeletionForTests } =
-        await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
-      const { createChatScopeRoute } =
-        await import('../../canopy-runtime/daemon-chat-scope-route');
-      const { stubDaemonChatScopeWrite } =
-        await import('../../__tests__/helpers/chat-state-service-fixture');
-      registerWorkspaceTypes(new Map([[workspaceId, 'single-repo']]));
-      setChatScopeDeletionForTests(
-        createChatScopeDeletion({
-          route: () =>
-            createChatScopeRoute({
-              route: () => 'daemon',
-              workspaceType: (id) =>
-                id === workspaceId ? 'single-repo' : null,
-              registryComplete: () => true,
-              hasCodeReviewRow: () => false,
-              daemon: stubDaemonChatScopeWrite,
-            }),
-          revokeScopeSecrets: () => Promise.resolve(),
-        }),
-      );
-
       const uninstallRowSource = installDesktopWorktreeRowSource();
       const runtime = createDesktopRuntime();
+      // Register a LATCHED route (reachable: () => false) to prove deferGitSetup
+      // exits BEFORE daemon selection and never sends to or fails on the daemon.
       const sessionSpy = jest.fn(() =>
         Promise.reject(new Error('daemon session must not be opened')),
       );
@@ -1597,6 +1632,8 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
 
       const spies: jest.SpyInstance[] = [];
       try {
+        // 1. Failure through the registered route: returns git-pending immediately,
+        // settles failed with healthIssue, starts no setup, keeps recovery row.
         const failedEvents: unknown[] = [];
         const failedSettled: string[] = [];
         const setupStarts: unknown[] = [];
@@ -1663,6 +1700,8 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
           creation: { state: 'recovery-required', phase: 'git-setup' },
         });
 
+        // 2. Cancellation through the registered route: returns git-pending,
+        // cancels while Git is in flight, cleans up row/checkout, settles cancelled.
         for (const spy of spies.splice(0)) spy.mockRestore();
         const realCreateWorktree = worktreeGit.createWorktree;
         let markHeld!: () => void;
@@ -1752,8 +1791,6 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         unregister();
         await runtime.shutdown().catch(() => undefined);
         uninstallRowSource();
-        setChatScopeDeletionForTests();
-        registerWorkspaceTypes(new Map());
         await closeStoreSide().catch(() => undefined);
         __setDesktopW5FileStoreForTests(undefined);
         await w5Host.shutdown().catch(() => undefined);
@@ -1780,6 +1817,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
       initGitRepo(repoPath);
 
       process.env.CANOPY_DATA_DIR = dataDir;
+      // Canonical versioned W5 fixtures
       await writeJson(getWorkspaceIndexFilePath(), {
         version: 1,
         workspaces: [
@@ -1847,13 +1885,6 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
       const runtime = createDesktopRuntime();
       const spies: jest.SpyInstance[] = [];
       let unregisterRoute: (() => void) | undefined;
-      const claims = createCoreOperationAdapter({
-        ledgerPath: () =>
-          operationLedgerPath(path.join(rootDir, 'desktop-claims')),
-      });
-      const unregisterClaims = registerWorktreeSetupScriptClaims(
-        claims.service,
-      );
       const lifecycleChanges: WorktreeLifecycleChange[] = [];
       const unsubscribeLifecycle = subscribeWorktreeLifecycleChanges((c) => {
         lifecycleChanges.push(c);
@@ -1865,6 +1896,8 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
 
       try {
         const endpoint = daemonEndpointFor(daemon, dataRootHash);
+        // Publish an empty desktop owner mutation-fence snapshot so the real
+        // daemon admits core.worktree.create on the proven peer connection.
         const owner = await connectCanopyClient({
           endpoint,
           clientName: 'corewt-e2e-owner',
@@ -1969,6 +2002,7 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
           },
         );
 
+        // Never-blocking deferred setup script
         let resolveSetup!: () => void;
         let setupFinished = false;
         const setupDeferred = new Promise<void>((resolve) => {
@@ -1985,6 +2019,8 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         }> = [];
         const onGitSetupSettledEvents: string[] = [];
 
+        // Populated workspace create using the real IPC request shape
+        // (`existingWorktreeIds` carrying the existing worktree's display name)
         const outcome = await projectedWorkspaceLifecycleCommands({
           dispatcher: runtime,
           caller: WINDOW_CALLER,
@@ -2020,18 +2056,15 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
             }),
         );
 
+        // Response resolved while setupDeferred is still pending
         expect(setupFinished).toBe(false);
         expect(outcome.status).toBe('created');
         expect(outcome.record.branchName).toBe('feat/framed-e2e');
-        expect(outcome.record.setupPhase).toBe('git-pending');
-        expect(outcome.record.trackedBaseBranch).toBe('main');
-        expect(setupStartedCount).toBe(0);
-        expect(onGitReadyEvents).toEqual([]);
-        expect(
-          isWorktreeGitSetupPending(workspaceId, outcome.record.worktreeId),
-        ).toBe(true);
+        expect(outcome.record.setupPhase).toBe('git-ready');
         expect(tracked).toHaveLength(1);
 
+        // Persisted W5 row and real Git checkout match committed identity,
+        // preserving the existing worktree and avoiding its display name
         const rawList = JSON.parse(
           await readFile(getWorkspaceWorktreesFilePath(workspaceId), 'utf8'),
         ) as {
@@ -2053,23 +2086,14 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         expect(committedRow?.displayName).not.toBe('amber-otter');
         expect(outcome.record.createdAt).toBe(committedRow?.createdAt);
         expect(outcome.response.displayName).toBe(committedRow?.displayName);
-
-        resolveSetup();
-        await settleDetachedWork();
         expect(
           existsSync(getWorktreeDir(workspaceId, outcome.record.worktreeId)),
         ).toBe(true);
-        expect(
-          (await readWorkspaceWorktrees(workspaceId)).find(
-            (row) => row.uuid === outcome.record.worktreeId,
-          ),
-        ).toMatchObject({
-          setupPhase: 'git-ready',
-          creation: { state: 'complete' },
-        });
-        expect(
-          isWorktreeGitSetupPending(workspaceId, outcome.record.worktreeId),
-        ).toBe(false);
+
+        // Release the deferred setup script so settleDetachedWork() drains
+        // both detached setup and publishWorktreeGitReady.
+        resolveSetup();
+        await settleDetachedWork();
         expect(setupStartedCount).toBe(1);
         expect(lifecycleChanges).toContain('worktree-list-membership');
         expect(onGitReadyEvents).toEqual([
@@ -2088,16 +2112,10 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
           }),
         );
         expect(onGitSetupSettledEvents).toEqual(['ready']);
-        const setups = await liveClient.query('core.operation.list', {
-          kinds: ['core.worktree.create.setup'],
-        });
-        expect(setups.items.map(({ origin }) => origin.context)).toEqual([
-          {
-            worktreeCreatedAt: outcome.record.createdAt,
-            clientInstanceId: DESKTOP_WORKTREE_CREATE_CLIENT_ID,
-          },
-        ]);
 
+        // Committed reply loss followed by retry on a default-branch create:
+        // attempt 1 commits on the real framed daemon and loses its reply;
+        // attempt 2 replays the exact same idempotency key -> ONE worktree and ONE checkout.
         const realInstruction = liveClient.instruction.bind(liveClient);
         const replaySentKeys: string[] = [];
         let dropReplyOnce = true;
@@ -2181,12 +2199,15 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
             retry: { kind: 'same_idempotency_key' },
           },
         });
+        // Attempt 1 committed on the daemon before reply loss
         const rowsAfterLoss = await readWorkspaceWorktrees(workspaceId);
         expect(rowsAfterLoss).toHaveLength(rowsBeforeReplay + 1);
         expect((await readdir(worktreesRoot)).length).toBe(
           checkoutsBeforeReplay + 1,
         );
 
+        // Retry the exact same default-branch submission: replays the held key
+        // and returns the single committed worktree with no second checkout.
         const replayedOutcome = await replayRoute.createSingleRepo(
           {
             workspaceId,
@@ -2216,6 +2237,9 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
           ),
         ).toBeDefined();
 
+        // Exercise actual CanopyClient transport disconnect while an instruction
+        // is genuinely pending (client.close() runs CanopyClient.shutdown(),
+        // aborting client.signal before failing pending calls).
         const disconnectAfterWrites: string[] = [];
         const disconnectingClient: DaemonWorktreeCreateClient = {
           signal: liveClient.signal,
@@ -2260,8 +2284,6 @@ export function registerDaemonWorktreeLifecycleRouteSuite(): void {
         expect(disconnectAfterWrites).toEqual([workspaceId]);
       } finally {
         unregisterRoute?.();
-        unregisterClaims();
-        claims.close();
         unsubscribeLifecycle();
         unregisterGitReadyHook();
         for (const spy of spies) spy.mockRestore();

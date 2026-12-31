@@ -1,4 +1,9 @@
+/** One call per key until it has really ended, not just timed out (CAN-9494). */
 export interface KeyedReads<T> {
+  /**
+   * `send` calls `onSettled` once, when its call ends. A read joins a waited
+   * answer; after it, while the call is still out, it returns `busy` unsent.
+   */
   read(
     key: string,
     send: (onSettled: () => void) => Promise<T>,

@@ -40,6 +40,7 @@ export const FilePathMention = memo(function FilePathMention({
     (event: MouseEvent<HTMLButtonElement>): void => {
       event.preventDefault();
       event.stopPropagation();
+      // A mentioned page opens rendered in the browser beside the chat.
       const browserScope = scope ?? useChatStore.getState().selectedWorktree;
       if (browserScope) {
         useAgentFilePresentationStore

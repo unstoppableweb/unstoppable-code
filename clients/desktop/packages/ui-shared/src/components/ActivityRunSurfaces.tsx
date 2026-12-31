@@ -27,6 +27,7 @@ export function CompletedRunSurface({
   );
 }
 
+/** A queued run that failed: a destructive notice the close icon dismisses. */
 export function FailedQueuedRunSurface({
   title,
   children,
@@ -38,6 +39,7 @@ export function FailedQueuedRunSurface({
   readonly children: ReactNode;
   readonly onDismiss: () => void;
   readonly dismissLabel: string;
+  /** Recovery actions, such as Try again, as `NoticeButton`s. */
   readonly actions?: ReactNode;
 }): JSX.Element {
   return (

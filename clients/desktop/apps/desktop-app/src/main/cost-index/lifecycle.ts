@@ -4,7 +4,17 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { toArchivedContainerSummary } from '@canopy/desktop-shared/lib/archived-container-contracts';
 
+/*
+ * Cost follows an entry through archive, restore and deletion, but it never
+ * decides whether they happen. The cost index runs on core-daemon, its only
+ * writer (CAN-9905, Ruling 15:13 C): each hook here is one main->daemon call
+ * and best-effort. A failure is reported without entry content and the
+ * entry's own operation carries on; the worst outcome is an entry whose
+ * retained cost is stale or absent. Main writes no cost file.
+ */
+
 function reportCostLifecycleFailure(step: string, error: unknown): void {
+  // The error's name only: messages can carry host paths.
   const kind = error instanceof Error ? error.name : typeof error;
   // eslint-disable-next-line no-console
   console.warn(`[cost-index] ${step} failed; continuing without it (${kind})`);
@@ -14,14 +24,21 @@ async function flushAudit(): Promise<void> {
   try {
     const { getObservabilityService } = await import('../observability');
     await getObservabilityService().flush();
-  } catch {}
+  } catch {
+    // The daemon reads what is on disk; its next pass reads the rest.
+  }
 }
 
+/** Before the archive's mutation lock: main's finished turns reach disk. */
 export const prepareEntryCostArchive: (
   projectId: string,
   worktreeId: string,
 ) => Promise<void> = flushAudit;
 
+/**
+ * The daemon catches the entry up, seals it and keeps the sealed copy as the
+ * container's cost, in its own root. A failed copy never stops the archive.
+ */
 export async function captureEntryCostArchive(
   projectId: string,
   worktreeId: string,
@@ -38,6 +55,7 @@ export async function captureEntryCostArchive(
       }),
     );
   } catch (error) {
+    // The archive keeps every other payload and shows no retained cost.
     reportCostLifecycleFailure('archive copy', error);
   }
 }
@@ -59,10 +77,12 @@ export async function restoreEntryCostArchive(
       }),
     );
   } catch (error) {
+    // The restored entry starts without its earlier cost.
     reportCostLifecycleFailure('restore', error);
   }
 }
 
+/** The retained copy stays sealed; a still-live entry can survive archive rollback. */
 export async function finishEntryCostArchive(
   projectId: string,
   worktreeId: string,
@@ -77,6 +97,11 @@ export async function finishEntryCostArchive(
   }
 }
 
+/**
+ * The daemon retires the entry and removes its files. A daemon that can't
+ * take it leaves them to its collector, which drops an entry's files once the
+ * entry is gone; main never removes daemon files.
+ */
 export async function removeEntryCost(
   projectId: string,
   worktreeId: string,
@@ -104,6 +129,7 @@ interface PendingRetainedRead {
 
 const pendingRetainedReads = new Map<string, PendingRetainedRead[]>();
 
+/** One daemon read per project for the containers asked in the same tick. */
 async function flushRetainedReads(projectId: string): Promise<void> {
   const pending = pendingRetainedReads.get(projectId) ?? [];
   pendingRetainedReads.delete(projectId);
@@ -131,6 +157,7 @@ async function flushRetainedReads(projectId: string): Promise<void> {
   }
 }
 
+/** A container's retained cost from the daemon, or null when it can't answer. */
 export function readRetainedEntryCost(
   projectId: string,
   containerId: string,
@@ -149,6 +176,7 @@ export function readRetainedEntryCost(
   });
 }
 
+/** The archive list reads a small sealed total from the daemon. */
 export async function archivedContainerSummaryWithCost(
   manifest: ArchivedContainerManifest,
 ): Promise<ArchivedContainerSummary> {
@@ -158,6 +186,7 @@ export async function archivedContainerSummaryWithCost(
     manifest.id,
     manifest.createdAt,
   );
+  // Unreadable, unrecorded or unavailable: the entry is listed without a cost.
   return read?.observedCostUsd === null || read === null
     ? summary
     : { ...summary, observedCostUsd: read.observedCostUsd };

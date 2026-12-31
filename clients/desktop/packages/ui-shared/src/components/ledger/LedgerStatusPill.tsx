@@ -13,6 +13,11 @@ import { ledgerStatusPillClassName } from '../../primitives/control-button-share
 export { ledgerStatusPillClassName } from '../../primitives/control-button-shared';
 import { StatusGlyph } from '../../primitives/StatusGlyph';
 
+/**
+ * The shared status-badge geometry and the tint a status takes, for the pill
+ * and for the control that changes a status in its place.
+ */
+
 const STATUS_ICONS: Readonly<
   Record<Exclude<LedgerStatus, 'TODO' | 'IN_PROGRESS'>, AppIcon>
 > = {
@@ -27,6 +32,12 @@ export interface LedgerStatusGlyphProps {
   readonly status: LedgerStatus;
 }
 
+/**
+ * One shape per status, so color is never the only signal: a queued ring for
+ * To do, a shared spinner for In progress, then a check, a cross, a pause,
+ * a raised hand and the info mark. It takes the surrounding ink. Decorative:
+ * the status is always named beside it.
+ */
 export function LedgerStatusGlyph({
   status,
 }: LedgerStatusGlyphProps): JSX.Element {
@@ -61,6 +72,14 @@ export interface LedgerStatusPillProps {
   readonly 'data-testid'?: string;
 }
 
+/**
+ * An entry's status on its row: its glyph and name in a tinted pill.
+ *
+ * `DESIGN.md` keeps routine values out of badges and pills unless the
+ * treatment communicates a specific state that materially improves scanning
+ * (Layout). A Ledger entry's status is that state: it is what a person scans
+ * the column for, so rows give it the app's status-badge shape and tint.
+ */
 export function LedgerStatusPill({
   status,
   'data-testid': testId,

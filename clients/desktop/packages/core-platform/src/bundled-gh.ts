@@ -10,14 +10,23 @@ import type {
 } from '@canopy/core-runtime/node/github';
 import { hostOperatingSystem } from './host-platform';
 
+/*
+ * The bundled GitHub CLI for hosts that cannot use the execution engine's
+ * resolver (the core daemon), and the one `gh api` star request every host
+ * runs. The star runs as `gh`'s own github.com account and reads no Canopy
+ * credential.
+ */
+
 const execFileAsync = promisify(execFile);
 
+/** Where the daemon runs from, as `node:sea` and `process` report it. */
 export interface BundledGhLocation {
   readonly isSea: boolean;
   readonly execPath: string;
   readonly argv1: string | undefined;
   readonly platform: NodeJS.Platform;
   readonly arch: string;
+  /** Test seam; defaults to `existsSync`. */
   readonly pathExists?: (candidate: string) => boolean;
 }
 
@@ -30,6 +39,11 @@ function bundledTarget(platform: NodeJS.Platform, arch: string): string | null {
   return null;
 }
 
+/**
+ * The checkout a daemon built from it runs in: `<checkout>/dist/core-daemon`
+ * (the app's unpackaged launch) or `<checkout>/.cache/e2e-core-daemon-build`
+ * (E2E). Any other folder, such as a packaged bundle's `bin/`, is none.
+ */
 function checkoutOfBuild(directory: string): string | null {
   const parent = dirname(directory);
   const name = basename(directory);
@@ -39,6 +53,7 @@ function checkoutOfBuild(directory: string): string | null {
     : null;
 }
 
+/** The checkout a source run's entry script (`apps/core-daemon/src`) is in. */
 function checkoutOfSource(directory: string): string | null {
   const app = dirname(directory);
   return basename(directory) === 'src' &&
@@ -48,10 +63,22 @@ function checkoutOfSource(directory: string): string | null {
     : null;
 }
 
+/**
+ * The bundled `gh`, or `null` when none is found or the host is unsupported.
+ * A packaged daemon is staged in the bundle's `bin/` next to `gh`, and that is
+ * the only place it looks. A daemon built into a checkout's `dist/core-daemon`
+ * or E2E build folder, and a source run, look in that checkout's
+ * `.cache/bin/<target>/`, where the app's own resolver finds `gh`, and in no
+ * other folder. No environment override: `gh` is always the bundled one.
+ */
 export function locateBundledGh(location: BundledGhLocation): string | null {
   return locateBundledExecutable('gh', location);
 }
 
+/**
+ * A bundled executable, found exactly as {@link locateBundledGh} finds `gh`
+ * (CAN-9911: also the provider CLIs `claude` and `codex`).
+ */
 export function locateBundledExecutable(
   name: 'gh' | 'claude' | 'codex' | 'rg',
   location: BundledGhLocation,
@@ -75,6 +102,7 @@ export function locateBundledExecutable(
   return staged(checkoutOfSource(dirname(location.argv1)));
 }
 
+/** The only variables `gh` gets: the daemon's own launch allowlist. */
 const GH_ENVIRONMENT_KEYS = [
   'HOME',
   'TMPDIR',
@@ -95,6 +123,12 @@ const GH_ENVIRONMENT_KEYS = [
   'ProgramFiles(x86)',
 ] as const;
 
+/**
+ * The environment `gh` runs under: only the launch allowlist's keys from
+ * `environment`, so a daemon started directly with a full shell still passes
+ * no token (`GH_TOKEN`, `GITHUB_TOKEN`), config dir (`GH_CONFIG_DIR`), proxy
+ * or Canopy variable. `gh` uses its stored login in its default config dir.
+ */
 export function ghChildEnvironment(
   environment: Readonly<Record<string, string | undefined>>,
 ): Record<string, string> {
@@ -109,6 +143,8 @@ export function ghChildEnvironment(
 const GH_NOT_AUTHENTICATED =
   /not logged in|gh auth login|authentication|HTTP 401/i;
 
+// Duck-typed, not `instanceof Error`: a child process error may come from
+// another realm (a test VM context), where the class check fails.
 function execFailureCode(err: unknown): unknown {
   return typeof err === 'object' && err !== null && 'code' in err
     ? err.code
@@ -127,6 +163,12 @@ function execFailureStderr(err: unknown): string {
     : 'The GitHub CLI failed.';
 }
 
+/**
+ * Stars `owner/repo` on github.com with `gh`'s own account. One exec: its
+ * exit status and stderr classify a missing or signed-out CLI. `--hostname`
+ * and a non-repository cwd keep a `GH_HOST` or a checkout's remote from
+ * redirecting the request. A `null` path is a missing CLI. Never throws.
+ */
 export async function starGitHubRepositoryWithGh(
   { owner, repo }: GitHubRepositoryTarget,
   options: {
@@ -164,6 +206,13 @@ export async function starGitHubRepositoryWithGh(
   }
 }
 
+/**
+ * Runs `gh auth status --json hosts` once, as Electron main's status check
+ * did: 10 s, no shell, a non-repository cwd. A `null` path or ENOENT is a
+ * missing CLI; any other failure, a timeout included, is `failed`. `signal`
+ * stops `gh` and rejects with its reason, so an ended call is never read as
+ * an observation. The caller decides the environment.
+ */
 export async function readGitHubCliStatusWithGh(options: {
   readonly ghPath: string | null;
   readonly env: Readonly<Record<string, string | undefined>>;

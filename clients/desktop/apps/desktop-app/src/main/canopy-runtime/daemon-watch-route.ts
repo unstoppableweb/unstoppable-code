@@ -5,6 +5,7 @@ import {
 } from '@canopy/core-client';
 import {
   CanopyOperationError,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
   type CanopyStreamFrame,
   type CanopyStreamHandle,
   type CanopyStreamOptions,
@@ -16,27 +17,18 @@ import {
   type CanopyErrorPayload,
   type CanopyStreamEnd,
   type CanopyStreamItem,
-  type CanopyWorkspaceScope,
   type WorkerFilesystemWatchParams,
 } from '@canopy/protocol/canopy-core';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import {
-  COWORK_WORKSPACE_FILE_ROOT_ID,
-  WORKSPACE_ROOT_REPO_ID,
-} from '@canopy/protocol/ui-labels';
 import { DAEMON_FILES_EXCLUDED_WORKSPACE_IDS } from './daemon-files-route';
 import type {
   DaemonFilesRouteOptions,
   DaemonFilesRouteSender,
 } from './daemon-files-route';
-import { isReadLeaseLost } from './daemon-read-lease';
 import {
-  isLocalWindowCaller,
+  evaluateLocalRouteTarget,
   resolveReadRoutePlatform,
   type ReadRoutePlatform,
 } from './daemon-read-route-guard';
-import { remoteBridgeOfCaller } from './desktop-ipc-caller';
-import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import {
   daemonUnreachableReason,
   markUnreachable,
@@ -49,6 +41,13 @@ type Frame = CanopyStreamFrame<Item, End>;
 type WatchError = NonNullable<End['error']>;
 type Handle = CanopyStreamHandle<Item, End>;
 
+/**
+ * Per-platform production selection for the daemon filesystem watch route
+ * (CAN-3166). Windows (CAN-9905) runs the same watch registry in the daemon
+ * as in process, qualified natively by CAN-5915, and closing a stream
+ * unsubscribes on the daemon, which closes the directory handle so the
+ * worktree can be removed. The packaged Windows smoke checks both.
+ */
 export const DAEMON_WATCH_PLATFORMS: Readonly<
   Record<ReadRoutePlatform, boolean>
 > = {
@@ -57,10 +56,25 @@ export const DAEMON_WATCH_PLATFORMS: Readonly<
   win32: true,
 };
 
+/** Whether this host routes filesystem watches to the daemon. */
 export function isDaemonWatchSelected(
   platform: ReadRoutePlatform | null = resolveReadRoutePlatform(),
 ): boolean {
   return platform !== null && DAEMON_WATCH_PLATFORMS[platform] === true;
+}
+
+export interface DaemonWatchRouteFallback {
+  /**
+   * Opens the in-process watch. At open time the route returns it as-is, so
+   * it delivers to the caller's consumer. `relay`: a mid-stream hand-off; the
+   * route consumes the handle's frames itself and re-emits them on the
+   * handle the consumer already holds. Open the watch with `relay` as its
+   * ONLY `onFrame` (never the consumer's, or every frame arrives twice), so
+   * no frame, an early `end` included, is emitted before the route listens.
+   */
+  readonly direct: (mode?: {
+    readonly relay: (frame: Frame) => void;
+  }) => Promise<{ handle: Handle; attached: Promise<void> }>;
 }
 
 export interface DaemonWatchClient {
@@ -86,230 +100,216 @@ export interface DaemonWatchRouteOptions extends Pick<
       readonly client: DaemonWatchClient;
     }>;
   };
-  readonly isCurrentBridge: (
-    sender: DaemonFilesRouteSender,
-    controllerDeviceId: string,
-  ) => boolean;
+  /** Host-owned, abortable backoff; must yield even on repeated immediate refusals. */
   readonly waitToReopen: (
     signal: AbortSignal,
     attempt?: number,
   ) => Promise<void>;
+  /** Overrides host platform detection; defaults to the running platform. */
   readonly platform?: ReadRoutePlatform | null;
+  /** Test seam: the clock for the churn window; `Date.now` by default. */
   readonly now?: () => number;
+  /** Shared daemon reachability latch and fallback reporting. */
   readonly reachability?: {
     readonly isLatched: () => boolean;
     readonly noteFallback: (reason: BackgroundServiceUnreachableReason) => void;
   };
 }
 
-export interface DaemonWatchRequest {
-  readonly sender: DaemonFilesRouteSender;
-  readonly onReopening?: () => void;
-  readonly onRecovered?: () => void;
-}
-
-export interface OpenedDaemonWatch {
-  readonly handle: Handle;
-  readonly started: Promise<'watching' | 'waiting'>;
-}
-
 export interface DaemonWatchRoute {
-  readonly waitToReopen: DaemonWatchRouteOptions['waitToReopen'];
   open(
     params: WorkerFilesystemWatchParams,
     options: CanopyStreamOptions<Frame>,
-    request: DaemonWatchRequest,
-  ): Promise<OpenedDaemonWatch>;
+    request: { readonly sender: DaemonFilesRouteSender },
+    fallback?: DaemonWatchRouteFallback,
+  ): Promise<{ handle: Handle; attached: Promise<void> }>;
 }
 
-export const UNREACHABLE_REOPENS_BEFORE_NOTICE = 5;
+/**
+ * Once a watch is open, consecutive unreachable reopens before it leaves the
+ * daemon: to the in-process watch when the caller gave a fallback, else with
+ * a retryable end so the consumer reopens (and the open-time fallback runs).
+ */
+export const MAX_UNREACHABLE_REOPENS = 5;
+/** Latched reopen waits before a watch without a fallback ends retryably. */
+export const MAX_LATCHED_REOPEN_WAITS = 30;
+/**
+ * Consecutive reopenable refusals (for example `resource_exhausted` while
+ * other windows hold every stream slot) before the watch leaves the daemon,
+ * as for MAX_UNREACHABLE_REOPENS.
+ */
 export const MAX_REFUSED_REOPENS = 5;
+/**
+ * A reattached stream that drops sooner than this counts as churn: the
+ * recovery bounds and backoff carry over instead of starting fresh, so a
+ * daemon that accepts and then promptly ends the stream cannot loop forever.
+ */
 export const STABLE_REATTACH_MS = 30_000;
+/** Consecutive quick drops before the watch leaves the daemon. */
+export const MAX_CHURN_REATTACHES = 5;
 
-const LEASE_EXPIRED_MESSAGE = 'The client lease expired.';
-const PASSING_KINDS: ReadonlySet<CanopyErrorPayload['kind']> = new Set([
-  'unavailable',
-  'resource_exhausted',
-  'cancelled',
-  'deadline_exceeded',
-]);
-const CLOSED: WatchError = {
-  kind: 'cancelled',
-  message: 'The filesystem watch was closed.',
-  retry: { kind: 'never' },
+/** A reopened stream that ended before openStream resolved. */
+class EndedBeforeOpen extends Error {
+  constructor() {
+    super('The filesystem watch ended before it opened.');
+  }
+}
+
+const REOPEN_ELSEWHERE: WatchError = {
+  kind: 'unavailable',
+  message: 'The background service is unavailable; reopen the watch.',
+  retry: { kind: 'after_refresh', resource: 'filesystem-watch' },
 };
 
-function refused(
-  kind: 'permission_denied' | 'failed_precondition' | 'capability_unavailable',
-  message: string,
-): CanopyOperationError {
-  return new CanopyOperationError({ kind, message, retry: { kind: 'never' } });
-}
-
-function unavailable(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'unavailable',
-    message: 'The background service is unavailable.',
-    retry: { kind: 'after_refresh', resource: 'filesystem-watch' },
-  });
-}
-
-function errorPayload(error: unknown): CanopyErrorPayload | undefined {
-  return error instanceof CanopyClientError ||
-    error instanceof CanopyOperationError
-    ? error.payload
-    : undefined;
+function isWatchFallbackError(error: unknown): boolean {
+  const payload =
+    error instanceof CanopyClientError || error instanceof CanopyOperationError
+      ? error.payload
+      : undefined;
+  if (!payload) return false;
+  if (payload.kind === 'capability_unavailable') return true;
+  if (payload.kind === 'resource_exhausted') return true;
+  return (
+    payload.kind === 'not_found' &&
+    payload.code === undefined &&
+    payload.message === DAEMON_LEASE_REQUIRED_MESSAGE
+  );
 }
 
 function payloadOf(error: unknown): WatchError {
-  const parsed = WorkerFilesystemWatchErrorSchema.safeParse(
-    errorPayload(error),
-  );
-  return parsed.success
-    ? parsed.data
-    : {
-        kind: 'internal',
-        message: 'The daemon filesystem watch failed.',
-        retry: { kind: 'never' },
-      };
+  if (
+    error instanceof CanopyClientError ||
+    error instanceof CanopyOperationError
+  ) {
+    const parsed = WorkerFilesystemWatchErrorSchema.safeParse(error.payload);
+    if (parsed.success) return parsed.data;
+  }
+  return {
+    kind: 'internal',
+    message: 'The daemon filesystem watch failed.',
+    retry: { kind: 'never' },
+  };
 }
 
-function mayPass(error: unknown): boolean {
-  if (daemonUnreachableReason(error) !== null || isReadLeaseLost(error))
-    return true;
-  const payload = errorPayload(error);
+function canReopen(error: CanopyErrorPayload | null): boolean {
   return (
-    payload !== undefined &&
-    (PASSING_KINDS.has(payload.kind) ||
-      payload.code === 'worker.filesystem.watch.snapshotRequired' ||
-      (payload.kind === 'not_found' &&
-        payload.code === undefined &&
-        payload.message === LEASE_EXPIRED_MESSAGE))
+    error === null ||
+    error.kind === 'unavailable' ||
+    error.kind === 'resource_exhausted' ||
+    error.kind === 'cancelled' ||
+    error.code === 'worker.filesystem.watch.snapshotRequired'
   );
 }
 
-interface WatchTarget {
-  readonly workspaceId: string;
-  readonly worktreeId: string;
-  readonly fileRootId: string;
-}
-
+/**
+ * Production route for `worker.filesystem.watch` (CAN-3166). Selected on macOS,
+ * Linux and Windows for eligible local window file-tree watches, using CAN-5892's
+ * APP_LEASE_STREAM_LIMIT and falling back to the direct in-process watch when
+ * unselected, non-routable, latched, unreachable, or unadvertised.
+ */
 export function createDaemonWatchRoute(
   route: DaemonWatchRouteOptions,
 ): DaemonWatchRoute {
-  const now = route.now ?? Date.now;
-
-  const admits = (
-    caller: CanopyCallerDescriptor,
-    sender: DaemonFilesRouteSender,
-  ): boolean => {
-    if (isLocalWindowCaller(caller, sender.id)) return true;
-    const bridge = remoteBridgeOfCaller(caller);
-    return (
-      bridge !== null &&
-      bridge.bridgeId === sender.id &&
-      caller.interfaceKind === 'desktop' &&
-      caller.authorityId === LOCAL_DESKTOP_AUTHORITY_ID &&
-      caller.grants.includes('worker.filesystem.read') &&
-      route.isCurrentBridge(sender, bridge.controllerDeviceId)
-    );
-  };
-
-  const targetOf = (
-    scope: CanopyWorkspaceScope,
-    fileRootId: string,
-  ): WatchTarget | null => {
-    const { workspaceId, worktreeId, ...selectors } = scope;
-    if (
-      workspaceId === undefined ||
-      worktreeId === undefined ||
-      Object.values(selectors).some((value) => value !== undefined)
-    )
-      return null;
-    if (isBotProjectId(workspaceId))
-      return { workspaceId, worktreeId, fileRootId };
-    const resolved = route.resolveWorktreeTargetIds(workspaceId, worktreeId);
-    if (
-      !resolved ||
-      isBotProjectId(resolved.projectId) ||
-      DAEMON_FILES_EXCLUDED_WORKSPACE_IDS.has(resolved.projectId)
-    )
-      return null;
-    const target = {
-      workspaceId: resolved.projectId,
-      worktreeId: resolved.worktreeId,
-    };
-    if (resolved.projectId === workspaceId || fileRootId !== workspaceId)
-      return { ...target, fileRootId };
-    const type = route.workspaceType(resolved.projectId);
-    return {
-      ...target,
-      fileRootId:
-        type === 'cowork'
-          ? COWORK_WORKSPACE_FILE_ROOT_ID
-          : type === 'multi-repo'
-            ? WORKSPACE_ROOT_REPO_ID
-            : resolved.projectId,
-    };
-  };
-
-  const admittedTarget = (
-    params: WorkerFilesystemWatchParams,
-    caller: CanopyCallerDescriptor,
-    sender: DaemonFilesRouteSender,
-  ): WatchTarget => {
-    if (!admits(caller, sender))
-      throw refused(
-        'permission_denied',
-        'This window may not watch files on this computer.',
-      );
-    const target = targetOf(params.scope, params.fileRootId);
-    if (!target)
-      throw refused(
-        'failed_precondition',
-        'This filesystem watch has no daemon route.',
-      );
-    return target;
-  };
-
   return {
-    waitToReopen: route.waitToReopen,
-    open(params, options, request): Promise<OpenedDaemonWatch> {
+    async open(
+      params,
+      options,
+      request,
+      fallback,
+    ): Promise<{ handle: Handle; attached: Promise<void> }> {
       const platform =
         route.platform === undefined
           ? resolveReadRoutePlatform()
           : route.platform;
-      if (!isDaemonWatchSelected(platform))
-        throw refused(
-          'failed_precondition',
-          'This filesystem watch has no daemon route.',
-        );
-      const { sender } = request;
-      admittedTarget(params, options.caller, sender);
-
-      const stop = new AbortController();
-      const closed = options.signal
-        ? AbortSignal.any([stop.signal, options.signal])
-        : stop.signal;
+      if (!isDaemonWatchSelected(platform)) {
+        if (fallback) return fallback.direct();
+        throw new CanopyOperationError({
+          kind: 'failed_precondition',
+          message: 'This filesystem watch has no daemon route.',
+          retry: { kind: 'never' },
+        });
+      }
+      if (route.reachability?.isLatched()) {
+        if (fallback) return fallback.direct();
+        throw new CanopyOperationError({
+          kind: 'unavailable',
+          message: 'The background service is currently unavailable.',
+          retry: { kind: 'after_refresh', resource: 'filesystem-watch' },
+        });
+      }
+      const target = evaluateLocalRouteTarget({
+        shape: 'worktree',
+        scope: params.scope,
+        caller: options.caller,
+        senderId: request.sender.id,
+        lookups: {
+          workspaceType: route.workspaceType,
+          resolveWorktreeTargetIds: route.resolveWorktreeTargetIds,
+          excludedWorkspaceIds: DAEMON_FILES_EXCLUDED_WORKSPACE_IDS,
+          routedWorkspaceTypes: new Set([
+            'single-repo',
+            'multi-repo',
+            'cowork',
+          ]),
+        },
+      });
+      if (!target || target.shape !== 'worktree') {
+        if (fallback) return fallback.direct();
+        throw new CanopyOperationError({
+          kind: 'failed_precondition',
+          message: 'This filesystem watch has no daemon route.',
+          retry: { kind: 'never' },
+        });
+      }
+      const controller = new AbortController();
+      const owner = route.lifetime.ownerFor(request.sender);
+      const signal = AbortSignal.any([
+        owner,
+        controller.signal,
+        ...(options.signal ? [options.signal] : []),
+      ]);
+      let current: Handle | undefined;
+      // The in-process watch a recovering stream handed off to; then the
+      // daemon is not contacted again for this watch.
+      let delegate: Handle | undefined;
+      let attempt = 0;
+      const now = route.now ?? Date.now;
+      // Watch-scoped, unlike the per-recovery counters: when the stream last
+      // (re)attached, and how many drops in a row came too soon after one.
+      let attachedAt: number | undefined;
+      let churn = 0;
+      // Each attach is one drop at most: recover() can be re-entered for the
+      // same attach (the onFrame end and the recovery's own retrigger), and
+      // only the first entry per attach may count it.
+      let attachSeq = 0;
+      let countedSeq = -1;
+      let finishInitial: () => void = () => undefined;
+      const initialFinished = new Promise<void>((resolve) => {
+        finishInitial = resolve;
+      });
+      let stopped = false;
+      let attachedSettled = false;
+      let resolveAttached: () => void = () => undefined;
+      let rejectAttached: (error: Error) => void = () => undefined;
+      const attached = new Promise<void>((resolve, reject) => {
+        resolveAttached = resolve;
+        rejectAttached = reject;
+      });
+      void attached.catch(() => undefined);
       const listeners = new Set<(frame: Frame) => void>();
       if (options.onFrame) listeners.add(options.onFrame);
       let consumption: 'push' | 'pull' | undefined = options.onFrame
         ? 'push'
         : undefined;
       let draining = false;
-      let stopped = false;
       const pending: Frame[] = [];
       let wake: (() => void) | undefined;
       const localEpoch = `electron-watch-${randomUUID()}`;
-      let resolveStarted: (state: 'watching' | 'waiting') => void = () =>
-        undefined;
-      let rejectStarted: (error: Error) => void = () => undefined;
-      const started = new Promise<'watching' | 'waiting'>((resolve, reject) => {
-        resolveStarted = resolve;
-        rejectStarted = reject;
+      let sequence = 0;
+      const localCursor = (): { daemonEpoch: string; sequence: number } => ({
+        daemonEpoch: localEpoch,
+        sequence: ++sequence,
       });
-      void started.catch(() => undefined);
-
       const drain = (): void => {
         if (draining) return;
         draining = true;
@@ -320,7 +320,9 @@ export function createDaemonWatchRoute(
             for (const listener of Array.from(listeners)) {
               try {
                 listener(frame);
-              } catch {}
+              } catch {
+                // Match dispatcher handles: one consumer cannot break its siblings.
+              }
             }
           }
         } finally {
@@ -341,30 +343,126 @@ export function createDaemonWatchRoute(
         wake = undefined;
         drain();
       };
+      const rejectBeforeAttach = (error: CanopyErrorPayload | null): void => {
+        if (attachedSettled) return;
+        attachedSettled = true;
+        rejectAttached(
+          new CanopyOperationError(
+            error ?? {
+              kind: 'cancelled',
+              message: 'The filesystem watch ended before attaching.',
+              retry: { kind: 'never' },
+            },
+          ),
+        );
+      };
       const finish = (error: WatchError): void => {
         if (stopped) return;
         stopped = true;
-        closed.removeEventListener('abort', onClosed);
-        rejectStarted(new CanopyOperationError(error));
-        stop.abort();
+        ++attempt;
+        rejectBeforeAttach(error);
+        signal.removeEventListener('abort', onAbort);
+        controller.abort();
+        // The client's close sends `core.events.unsubscribe`, which frees the
+        // daemon's stream and lease slot (CAN-8067); never close the shared
+        // window session here, which would cancel sibling streams.
+        current?.close();
+        delegate?.close();
+        delegate = undefined;
         pending.length = 0;
         emit({
           kind: 'end',
-          cursor: { daemonEpoch: localEpoch, sequence: 1 },
+          cursor: localCursor(),
           outcome: error.kind === 'cancelled' ? 'cancelled' : 'error',
           error,
         });
       };
-      const onClosed = (): void => finish(CLOSED);
-
-      const watchOnce = async (
-        owner: AbortSignal,
-        reopening: boolean,
-        onAttached: () => void,
-      ): Promise<unknown> => {
-        const signal = AbortSignal.any([closed, owner]);
-        const target = admittedTarget(params, options.caller, sender);
-        if (route.reachability?.isLatched()) throw unavailable();
+      const onAbort = (): void =>
+        finish({
+          kind: 'cancelled',
+          message: 'The filesystem watch was closed.',
+          retry: { kind: 'never' },
+        });
+      signal.addEventListener('abort', onAbort, { once: true });
+      let recovering: Promise<void> | undefined;
+      const rescan = (): void => {
+        const cursor = localCursor();
+        emit({
+          kind: 'item',
+          cursor,
+          item: {
+            changeId: `${cursor.daemonEpoch}:${cursor.sequence}`,
+            kind: 'overflow',
+            relativePath: '',
+            previousRelativePath: null,
+            version: null,
+            occurredAt: new Date().toISOString(),
+          },
+        });
+      };
+      const stopSilently = (): void => {
+        if (stopped) return;
+        stopped = true;
+        ++attempt;
+        signal.removeEventListener('abort', onAbort);
+        controller.abort();
+        current?.close();
+        current = undefined;
+        delegate?.close();
+        delegate = undefined;
+        pending.length = 0;
+        listeners.clear();
+      };
+      /**
+       * Moves an open watch to the in-process watch when the daemon is gone
+       * for it (latched, or unreachable past the bound). The consumer keeps
+       * this handle: it gets an overflow for the gap, then the direct frames.
+       */
+      const handOff = async (): Promise<boolean> => {
+        if (!fallback || stopped) return false;
+        // The relay is the in-process watch's own onFrame from its first
+        // frame on; frames that arrive before the hand-off is in place wait
+        // here, so none is lost (an early `end` included).
+        let target: Handle | undefined;
+        const early: Frame[] = [];
+        const deliver = (frame: Frame): void => {
+          if (stopped || delegate !== target) return;
+          if (frame.kind === 'item') emit(frame);
+          else
+            finish(
+              frame.error ?? {
+                kind: 'cancelled',
+                message: 'The filesystem watch was closed.',
+                retry: { kind: 'never' },
+              },
+            );
+        };
+        const relay = (frame: Frame): void => {
+          if (target === undefined) early.push(frame);
+          else deliver(frame);
+        };
+        let direct: { handle: Handle; attached: Promise<void> };
+        try {
+          direct = await fallback.direct({ relay });
+        } catch {
+          return false;
+        }
+        if (stopped) {
+          direct.handle.close();
+          return true;
+        }
+        current?.close();
+        current = undefined;
+        delegate = target = direct.handle;
+        void direct.attached.catch((error: unknown) => {
+          if (delegate === direct.handle) finish(payloadOf(error));
+        });
+        rescan();
+        for (const frame of early.splice(0)) deliver(frame);
+        return true;
+      };
+      const accept = async (reopening: boolean): Promise<Handle> => {
+        signal.throwIfAborted();
         let host: { readonly authorityId: string };
         try {
           host = await route.hostContext();
@@ -374,131 +472,180 @@ export function createDaemonWatchRoute(
             : markUnreachable(error, 'host_unavailable');
         }
         signal.throwIfAborted();
-        const { client } = await route
+        const session = await route
           .connections()
           .get({ ...options.caller, authorityId: host.authorityId }, owner);
         signal.throwIfAborted();
-        admittedTarget(params, options.caller, sender);
         if (
-          client.manifest &&
-          !client.manifest.has('streams', 'worker.filesystem.watch')
+          session.client.manifest &&
+          !session.client.manifest.has('streams', 'worker.filesystem.watch')
         )
-          throw refused(
-            'capability_unavailable',
-            'The daemon does not serve filesystem watches.',
-          );
-        const { cursor, ...rest } = params;
-        let live = true;
-        let settle: (failure: unknown) => void = () => undefined;
-        const ended = new Promise<unknown>((resolve) => {
-          settle = (failure): void => {
-            live = false;
-            resolve(failure);
-          };
-        });
-        const onAbort = (): void => settle(unavailable());
-        signal.addEventListener('abort', onAbort, { once: true });
-        let handle: Handle | undefined;
+          throw new CanopyOperationError({
+            kind: 'capability_unavailable',
+            message: 'The daemon does not serve filesystem watches.',
+            retry: { kind: 'never' },
+          });
+        const token = ++attempt;
+        current = undefined;
+        let ended = false;
+        const mapped = {
+          ...params,
+          scope: {
+            workspaceId: target.workspaceId,
+            worktreeId: target.worktreeId,
+            authorityId: host.authorityId,
+          },
+        };
+        const withoutCursor = { ...mapped };
+        delete withoutCursor.cursor;
+        let handle: Handle;
         try {
-          handle = await client.openStream(
+          handle = await session.client.openStream(
             'worker.filesystem.watch',
-            {
-              ...rest,
-              ...(!reopening && cursor !== undefined && { cursor }),
-              fileRootId: target.fileRootId,
-              scope: {
-                workspaceId: target.workspaceId,
-                worktreeId: target.worktreeId,
-                authorityId: host.authorityId,
-              },
-            },
+            reopening ? withoutCursor : mapped,
             {
               signal,
               metadata: options.metadata,
               onFrame: (frame): void => {
-                if (!live) return;
+                if (stopped || ended || token !== attempt) return;
                 if (frame.kind === 'item') emit(frame);
-                else
-                  settle(
-                    frame.error
-                      ? new CanopyOperationError(frame.error)
-                      : unavailable(),
-                  );
+                else {
+                  ended = true;
+                  current = undefined;
+                  rejectBeforeAttach(frame.error);
+                  if (!canReopen(frame.error))
+                    finish(frame.error ?? payloadOf(null));
+                  else recover();
+                }
               },
             },
           );
-          if (live) onAttached();
-          return await ended;
         } catch (error) {
-          throw !signal.aborted && client.signal?.aborted
+          throw !signal.aborted && session.client.signal?.aborted
             ? markUnreachable(error, 'connection_lost')
             : error;
-        } finally {
-          live = false;
-          signal.removeEventListener('abort', onAbort);
-          handle?.close();
         }
+        if (stopped || ended || token !== attempt) {
+          handle.close();
+          // A reopen the daemon accepted and then ended before openStream
+          // resolved: never a silent return, or recover() would wait again
+          // without counting it. It counts as churn.
+          if (reopening && ended && !stopped && token === attempt)
+            throw new EndedBeforeOpen();
+        } else {
+          current = handle;
+          attachedAt = now();
+          attachSeq += 1;
+          // The wire exposes open acceptance, NOT native attachment, so a
+          // change between acceptance and native attach can be missed
+          // (CAN-4730). Until the wire carries an attach marker, every
+          // accept, the first one included, is followed by this rescan: the
+          // consumer re-reads the tree once per (re)attach.
+          // Cost: one tree re-read per root per (re)attach, until CAN-4730.
+          if (!attachedSettled) {
+            attachedSettled = true;
+            resolveAttached();
+          }
+          rescan();
+        }
+        return handle;
       };
-
-      const keepWatching = async (): Promise<void> => {
-        const state = {
-          attempt: 0,
-          refusals: 0,
-          unreachable: 0,
-          reached: false,
-          waiting: false,
-        };
-        while (!stopped) {
-          const owner = route.lifetime.ownerFor(sender);
-          if (owner.aborted) return finish(CLOSED);
-          const opened: { at?: number } = {};
-          let failure: unknown;
-          try {
-            failure = await watchOnce(owner, state.reached, () => {
-              opened.at = now();
-              state.reached = true;
-              state.unreachable = 0;
-              resolveStarted('watching');
-              if (!state.waiting) return;
-              state.waiting = false;
-              request.onRecovered?.();
-            });
-          } catch (error) {
-            failure = error;
+      // Leaves the daemon for good: in process when there is a fallback,
+      // else a retryable end the consumer reopens from.
+      const leave = async (): Promise<void> => {
+        if (!(await handOff())) finish(REOPEN_ELSEWHERE);
+      };
+      const recover = (): void => {
+        if (stopped || recovering || delegate) return;
+        // A drop soon after the last attach is churn; only a stream that
+        // stayed up for STABLE_REATTACH_MS resets it.
+        if (countedSeq !== attachSeq) {
+          countedSeq = attachSeq;
+          const quick =
+            attachedAt !== undefined && now() - attachedAt < STABLE_REATTACH_MS;
+          churn = quick ? churn + 1 : 0;
+        }
+        // No rescan while detached: the reattach (accept) or the hand-off
+        // emits the one rescan that covers the gap.
+        recovering = (async (): Promise<void> => {
+          await initialFinished;
+          if (churn >= MAX_CHURN_REATTACHES) {
+            await leave();
+            return;
           }
-          if (stopped) return;
-          if (route.lifetime.ownerFor(sender).aborted) return finish(CLOSED);
-          if (
-            opened.at !== undefined &&
-            now() - opened.at >= STABLE_REATTACH_MS
-          ) {
-            state.attempt = 0;
-            state.refusals = 0;
-          }
-          if (!owner.aborted) {
-            const reason = daemonUnreachableReason(failure);
-            if (reason !== null) {
-              state.unreachable += 1;
-              if (
-                !state.reached ||
-                state.unreachable === UNREACHABLE_REOPENS_BEFORE_NOTICE
-              )
+          // Churn keeps the backoff growing across reattaches.
+          let retryAttempt = churn;
+          let latchedWaits = 0;
+          let unreachable = 0;
+          let refused = 0;
+          while (!stopped) {
+            try {
+              await route.waitToReopen(signal, retryAttempt++);
+              if (stopped) return;
+              if (route.reachability?.isLatched()) {
+                // The latch is one-way for this session (beginRecovery), so
+                // an open watch must not wait on it forever.
+                if (fallback)
+                  route.reachability.noteFallback('host_unavailable');
+                if (await handOff()) return;
+                if (++latchedWaits >= MAX_LATCHED_REOPEN_WAITS) {
+                  finish(REOPEN_ELSEWHERE);
+                  return;
+                }
+                continue;
+              }
+              await accept(true);
+              if (current && !stopped) {
+                return;
+              }
+            } catch (error) {
+              if (stopped) return;
+              if (error instanceof EndedBeforeOpen) {
+                if (++churn >= MAX_CHURN_REATTACHES) {
+                  await leave();
+                  return;
+                }
+                continue;
+              }
+              const payload = payloadOf(error);
+              const reason = daemonUnreachableReason(error);
+              // The refusals that fall back at open (capability_unavailable,
+              // resource_exhausted, lease lapsed) fall back here as well.
+              if (reason === null && isWatchFallbackError(error)) {
+                if (
+                  payload.kind !== 'resource_exhausted' ||
+                  ++refused >= MAX_REFUSED_REOPENS
+                ) {
+                  await leave();
+                  return;
+                }
+                continue;
+              }
+              if (reason === null && !canReopen(payload)) {
+                finish(payload);
+                return;
+              }
+              if (reason === null) {
+                unreachable = 0;
+                if (++refused >= MAX_REFUSED_REOPENS) {
+                  await leave();
+                  return;
+                }
+                continue;
+              }
+              if (++unreachable >= MAX_UNREACHABLE_REOPENS) {
                 route.reachability?.noteFallback(reason);
-            }
-            if (!mayPass(failure)) {
-              state.refusals += 1;
-              if (!state.reached || state.refusals > MAX_REFUSED_REOPENS)
-                return finish(payloadOf(failure));
+                await leave();
+                return;
+              }
             }
           }
-          state.waiting = true;
-          request.onReopening?.();
-          resolveStarted('waiting');
-          await route.waitToReopen(closed, state.attempt);
-          state.attempt += 1;
-        }
+        })().finally(() => {
+          recovering = undefined;
+          if (!stopped && !current && !delegate) recover();
+        });
+        void recovering.catch((error: unknown) => finish(payloadOf(error)));
       };
-
       const handle: Handle = {
         requestId: randomUUID(),
         openResult: {
@@ -535,14 +682,44 @@ export function createDaemonWatchRoute(
             listeners.delete(next);
           };
         },
-        close: onClosed,
+        close: onAbort,
       };
-      if (closed.aborted) onClosed();
-      else {
-        closed.addEventListener('abort', onClosed, { once: true });
-        void keepWatching().catch((error: unknown) => finish(payloadOf(error)));
+      try {
+        if (signal.aborted) {
+          onAbort();
+          signal.throwIfAborted();
+        }
+        const first = await accept(false);
+        finishInitial();
+        handle.requestId = first.requestId;
+        handle.openResult = first.openResult;
+        return { handle, attached };
+      } catch (error) {
+        finishInitial();
+        if (!signal.aborted && fallback) {
+          const reason = daemonUnreachableReason(error);
+          if (reason !== null) {
+            route.reachability?.noteFallback(reason);
+            stopSilently();
+            return fallback.direct();
+          }
+          if (isWatchFallbackError(error)) {
+            stopSilently();
+            return fallback.direct();
+          }
+        }
+        const payload: WatchError = signal.aborted
+          ? {
+              kind: 'cancelled',
+              message: 'The filesystem watch was closed.',
+              retry: { kind: 'never' },
+            }
+          : payloadOf(error);
+        // One terminal signal for a failed open: the rejection. The caller
+        // never received this handle, so no end frame goes out as well.
+        stopSilently();
+        throw new CanopyOperationError(payload);
       }
-      return Promise.resolve({ handle, started });
     },
   };
 }

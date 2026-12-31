@@ -8,11 +8,13 @@ export type StuckAgentCheckResult = 'running' | 'settled';
 export interface StuckAgentNoticeProps {
   minutes: number;
   onCheckStatus: () => Promise<StuckAgentCheckResult>;
+  /** Closes the notice. The host shows it again when the turn stalls anew. */
   onDismiss?: () => void;
 }
 
 type CheckState = 'unchecked' | 'checking' | 'running' | 'failed';
 
+/** A callback-driven warning that lets the host recheck a potentially stuck turn. */
 export function StuckAgentNotice({
   minutes,
   onCheckStatus,

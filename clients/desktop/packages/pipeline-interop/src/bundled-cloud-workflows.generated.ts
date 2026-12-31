@@ -68,8 +68,8 @@ export const BUNDLED_CLOUD_WORKFLOWS: readonly BundledCloudWorkflow[] = [
             { id: 'identify_revision' },
           ],
         },
-        ticket_context: {
-          steps: [{ id: 'gather', uses: 'builtin/find-tickets' }],
+        linear_context: {
+          steps: [{ id: 'gather', uses: 'builtin/gather-linear-context' }],
         },
         change_summary: { steps: [{ id: 'summarize' }] },
         review_intent_context: { steps: [{ id: 'write_context' }] },
@@ -300,8 +300,8 @@ export const BUNDLED_CLOUD_WORKFLOWS: readonly BundledCloudWorkflow[] = [
             { id: 'identify_revision' },
           ],
         },
-        ticket_context: {
-          steps: [{ id: 'gather', uses: 'builtin/find-tickets' }],
+        linear_context: {
+          steps: [{ id: 'gather', uses: 'builtin/gather-linear-context' }],
         },
         change_summary: { steps: [{ id: 'summarize' }] },
         review_intent_context: { steps: [{ id: 'write_context' }] },
@@ -468,8 +468,8 @@ export const BUNDLED_CLOUD_WORKFLOWS: readonly BundledCloudWorkflow[] = [
             { id: 'identify_revision' },
           ],
         },
-        ticket_context: {
-          steps: [{ id: 'gather', uses: 'builtin/find-tickets' }],
+        linear_context: {
+          steps: [{ id: 'gather', uses: 'builtin/gather-linear-context' }],
         },
         change_summary: { steps: [{ id: 'summarize' }] },
         review_intent_context: { steps: [{ id: 'write_context' }] },

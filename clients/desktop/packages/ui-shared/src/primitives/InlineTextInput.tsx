@@ -10,6 +10,20 @@ import {
   type KeyboardEvent,
 } from 'react';
 
+/**
+ * Edit in place: a title, a tab, or a row renamed where it sits (design
+ * decision, 2026-10-30). Plain text with no box at rest and no fill on hover
+ * or while editing, only the shared neutral field focus edge. 28px tall
+ * with the 10px corners of the 28px fields.
+ *
+ * Enter commits and leaves the field; Escape restores the saved value, calls
+ * `onCancel`, and leaves; leaving the field any other way commits. Keys
+ * that belong to an input-method composition do neither. An
+ * unchanged value never commits. The caller owns validation: reject a value
+ * in `onCommit` by not saving it, and the field shows the saved value again.
+ *
+ * There is no visible label, so `aria-label` or `aria-labelledby` is required.
+ */
 type InlineTextInputBaseProps = Omit<
   InputHTMLAttributes<HTMLInputElement>,
   | 'value'
@@ -20,12 +34,26 @@ type InlineTextInputBaseProps = Omit<
   | 'aria-label'
   | 'aria-labelledby'
 > & {
+  /** The saved value. */
   readonly value: string;
   readonly onCommit: (next: string) => void;
   readonly onCancel?: () => void;
+  /**
+   * Each edit to the draft, before it commits. For a host whose save reads
+   * the value without the field losing focus first, such as a ⌘S handler;
+   * such a host restores its value in `onCancel`.
+   */
   readonly onDraftChange?: (draft: string) => void;
+  /** Placement only (width, margins, flex). */
   readonly className?: string;
+  /**
+   * `body` (default) is the 28px row edit in 14px text. `inherit` takes the
+   * font (size, weight, line) of the text it replaces, such as a page
+   * heading or a 13px branch pill, so the text neither moves nor resizes
+   * when editing starts.
+   */
   readonly size?: 'body' | 'inherit';
+  /** Grow with the text instead of filling the parent's width. */
   readonly grow?: boolean;
 };
 
@@ -36,7 +64,9 @@ export type InlineTextInputProps = InlineTextInputBaseProps &
   );
 
 const INLINE_SIZE_CLASS = {
+  // 16px text on touch screens keeps iOS from zooming into the field.
   body: 'h-7 text-s pointer-coarse:h-11 pointer-coarse:text-m',
+  // Inputs inherit `font` in the app's base styles; no size of its own.
   inherit: 'py-0',
 } as const;
 
@@ -72,8 +102,13 @@ export const InlineTextInput = forwardRef<
 ): JSX.Element {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [draft, setDraft] = useState(value);
+  // Whether the person typed since the field took focus. Until they do, the
+  // field follows a newer saved value (a generated title arriving while it
+  // has focus) instead of committing the older text over it. Once they do,
+  // their text is theirs, even when it matches the value from before.
   const [typed, setTyped] = useState(false);
   const [editing, setEditing] = useState(false);
+  // Set by Escape so the blur that follows does not commit the draft.
   const cancelled = useRef(false);
   const shown = editing && typed ? draft : value;
 
@@ -84,6 +119,8 @@ export const InlineTextInput = forwardRef<
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
     onKeyDown?.(event);
     if (event.defaultPrevented) return;
+    // Enter and Escape that confirm or dismiss an input-method candidate
+    // belong to the input method. Safari reports them with keyCode 229.
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === 'Enter') {
       event.preventDefault();
@@ -126,6 +163,8 @@ export const InlineTextInput = forwardRef<
         onBlur?.(event);
       }}
       onKeyDown={handleKeyDown}
+      // Growing: the input is as wide as its text (`size` counts characters),
+      // never narrower than a few.
       size={grow ? Math.max(shown.length, 4) : undefined}
       className={`${INLINE_CLASS} ${INLINE_SIZE_CLASS[size]} ${grow ? 'max-w-full' : 'w-full'}${className ? ` ${className}` : ''}`}
     />

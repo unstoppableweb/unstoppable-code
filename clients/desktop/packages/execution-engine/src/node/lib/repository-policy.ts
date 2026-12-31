@@ -12,6 +12,7 @@ import {
   safePath,
 } from './bounded-file-reader';
 
+/** Host-owned checkout identity, never inferred from prompt text or Git discovery. */
 export type RepositoryPolicyScope =
   | { kind: 'rootless' }
   | { kind: 'checkout'; root: string };
@@ -246,6 +247,7 @@ async function readPair(
     }
   }
 }
+/** One immutable value per owner; the Copilot adapter retains it until invocation settlement. */
 export async function resolveHostRepositoryPolicy(
   scope: RepositoryPolicyScope | undefined,
   cwd: string,

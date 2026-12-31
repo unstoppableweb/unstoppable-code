@@ -1,4 +1,4 @@
-import { ScriptActionsError } from '@canopy/core-runtime/node/script-actions/service';
+import { ScriptActionsError } from '@canopy/core-runtime/node/script-actions';
 import { trackDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type {
@@ -30,6 +30,7 @@ function contextKey(context: ScriptActionsContext): string {
   return `${context.projectId}\u0000${context.worktreeId}`;
 }
 
+/** Records a recently viewed target so reconnect can invalidate stale snapshots. */
 export function recordActiveScriptActionsContext(
   context: ScriptActionsContext,
 ): void {
@@ -70,13 +71,16 @@ export interface ScriptActionsRepositoryAddForwarderOptions {
   readonly onFound?: (receipt: ScriptActionsAddReceipt) => void;
   readonly onLeaseActive?: (listener: () => void) => () => void;
   readonly retryDelayMs?: number;
+  readonly maxAttempts?: number;
   readonly trackWork?: (work: () => Promise<void>) => void;
 }
 
 export interface ScriptActionsRepositoryAddForwarder {
   enqueue(notification: PendingRepositoryAddNotification): void;
+  /** Records a live `found` receipt delivered over `core.scriptActions.events`. */
   noteFound(receipt: ScriptActionsAddReceipt): void;
   flush(): Promise<void>;
+  /** Reconciles accepted-but-nonterminal operations after daemon reconnect/restart. */
   reconcileInFlight(): Promise<void>;
   pendingOperationIds(): string[];
   inFlightOperationIds(): string[];
@@ -90,6 +94,14 @@ interface TrackedAddEntry {
   attempts: number;
 }
 
+/**
+ * Bounded, `operationId`-keyed retry and receipt-reconciliation queue for
+ * main-originated repository-add notifications (CAN-9910). Keeps forwarding
+ * off the workspace-add completion path, retains accepted IDs until a terminal
+ * receipt (`complete` or `failed`) is observed, re-enqueues jobs lost across a
+ * daemon restart using the original `operationId`, and emits `onFound` at most
+ * once only for completed receipts with discoveries (`pendingCount > 0`).
+ */
 export function createScriptActionsRepositoryAddForwarder(
   options: ScriptActionsRepositoryAddForwarderOptions,
 ): ScriptActionsRepositoryAddForwarder {
@@ -97,6 +109,7 @@ export function createScriptActionsRepositoryAddForwarder(
   const inFlight = new Map<string, TrackedAddEntry>();
   const emittedFound = new Set<string>();
   const baseDelayMs = options.retryDelayMs ?? BASE_RETRY_DELAY_MS;
+  const maxAttempts = options.maxAttempts ?? MAX_ADD_DELIVERY_ATTEMPTS;
   const trackWork = options.trackWork ?? trackDetachedWork;
   let disposed = false;
   let activeFlush: Promise<void> | null = null;
@@ -174,13 +187,14 @@ export function createScriptActionsRepositoryAddForwarder(
       inFlight.delete(entry.operationId);
       return;
     }
+    // Still scanning: move out of pending delivery into in-flight reconciliation.
     pending.delete(entry.operationId);
     recordInFlight(entry);
   };
 
   const scheduleRetry = (): void => {
     if (disposed || pending.size === 0 || retryTimer !== undefined) return;
-    let minAttempts = MAX_ADD_DELIVERY_ATTEMPTS;
+    let minAttempts = maxAttempts;
     for (const entry of pending.values()) {
       if (entry.attempts < minAttempts) minAttempts = entry.attempts;
     }
@@ -201,6 +215,8 @@ export function createScriptActionsRepositoryAddForwarder(
       rerunFlush = true;
       return activeFlush;
     }
+    // An empty queue starts no pass, so no settled promise can be left behind
+    // in `activeFlush` to swallow later notifications.
     if (pending.size === 0) return Promise.resolve();
     clearRetryTimer();
     const drain = async (): Promise<void> => {
@@ -244,13 +260,15 @@ export function createScriptActionsRepositoryAddForwarder(
               continue;
             }
             entry.attempts += 1;
-            if (entry.attempts >= MAX_ADD_DELIVERY_ATTEMPTS) {
+            if (entry.attempts >= maxAttempts) {
               pending.delete(entry.operationId);
             }
           }
         }
       } while (rerunFlush && !disposed);
     };
+    // Published before any settlement callback can run (`finally` callbacks are
+    // always asynchronous), and cleared only by its own settlement.
     const pass: Promise<void> = drain().finally(() => {
       if (activeFlush === pass) activeFlush = null;
       if (disposed) return;
@@ -262,6 +280,8 @@ export function createScriptActionsRepositoryAddForwarder(
           scheduleRetry();
         }
       }
+      // Accepted operations poll until a terminal receipt, even when no
+      // lifecycle event or live `found` notification follows.
       scheduleReconcilePoll();
     });
     activeFlush = pass;
@@ -293,6 +313,7 @@ export function createScriptActionsRepositoryAddForwarder(
         continue;
       }
       if (existing === null) {
+        // Daemon restarted or dropped the job before finishing; replay with the same operationId.
         inFlight.delete(entry.operationId);
         recordPending({ ...entry, attempts: 0 });
         reEnqueued = true;
@@ -362,6 +383,11 @@ export function createScriptActionsRepositoryAddForwarder(
   };
 }
 
+/**
+ * Bridges Electron main lifecycle hooks and daemon `core.scriptActions.events`
+ * notifications onto `core-daemon`, the sole writer and scanner of script
+ * actions (CAN-9910). Main retains no local `ScriptActionsService` instance.
+ */
 export function startScriptActionsLifecycle(): () => void {
   const emitFound = (receipt: ScriptActionsAddReceipt): void =>
     sendToAllWindows(IPC_CHANNELS.scriptActionsFound, receipt);
@@ -390,6 +416,7 @@ export function startScriptActionsLifecycle(): () => void {
     },
   });
   const removeAdd = onScriptActionsRepositoryAdd((event) => {
+    // Forward main-originated add notifications off the add completion path with bounded retry.
     addForwarder.enqueue({
       projectId: event.projectId,
       repoIds: event.repoIds,

@@ -1,33 +1,37 @@
-import type { Pipeline, Step } from '@canopy/execution-engine/types/pipeline';
+import type { Pipeline } from '@canopy/execution-engine/types/pipeline';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import { SEND_AGENT_MESSAGE_AUTHORITY_INPUTS } from '@canopy/execution-engine/pipelines/host-send-agent-message';
 import {
   isUnmatchedBuiltinAction,
   unmatchedBuiltinActionMessage,
 } from '@canopy/pipeline-interop/builtin-action-name';
-import { toEnvKey } from '@canopy/pipeline-interop/pipeline-inputs';
-import type { AgentWorkflowRestriction } from './agent-automation-policy';
-import {
-  builtinActionPath,
-  shellStepKey,
-  trustedShellSteps,
-} from './agent-pipeline-trusted-steps';
 
 export const AGENT_PIPELINE_RUN_STEP_POLICY_ERROR =
-  'Agent-authored pipeline definitions cannot add or change shell run steps, or anything that runs before them. Use an existing trusted action through uses, or configure shell pipelines manually in the pipeline editor.';
+  'Agent-authored pipeline definitions cannot include shell run steps. Use an existing trusted action through uses, or configure shell pipelines manually in the pipeline editor.';
 
+/**
+ * D11 at save time: an agent-authored `send-agent-message` step that names a
+ * chat can't change its settings or bring plugins through its references.
+ * Run time refuses the same through the shared input list.
+ */
 export const AGENT_PIPELINE_SESSION_AUTHORITY_POLICY_ERROR =
   "Agent-authored pipelines cannot change an existing chat's model, plan mode, approval mode, or plugins.";
 
+/**
+ * D11 at save time for a step that starts a new chat: an agent-originated
+ * run refuses plugins on it, so an agent's save is refused when they are
+ * written literally. An expression is left to the run-time check. The new
+ * chat's declared approval mode is honored, whoever wrote the pipeline.
+ */
 export const AGENT_PIPELINE_NEW_CHAT_PLUGINS_POLICY_ERROR =
   "Agents can't give a workflow's new chats plugins. Ask the person to add them.";
 
 const AGENT_PIPELINE_INLINE_CHILD_POLICY_ERROR =
   'Agent-authored inline child pipeline definitions must contain valid pipeline YAML.';
 const AGENT_PIPELINE_MAX_INLINE_DEPTH = 8;
-const RUNNER_MAX_NESTED_STEP_DEPTH = 10;
 const AGENT_PIPELINE_INLINE_DEPTH_POLICY_ERROR = `Agent-authored inline child pipelines cannot exceed ${AGENT_PIPELINE_MAX_INLINE_DEPTH} nesting levels.`;
 
+/** A `with` value that is set: a non-blank string (literal or expression) or any other scalar. */
 function isSetInput(value: unknown): boolean {
   if (typeof value === 'string') return value.trim() !== '';
   return value !== undefined && value !== null;
@@ -43,6 +47,11 @@ function hasPluginReference(entries: unknown[]): boolean {
   );
 }
 
+/**
+ * `text_references` that may bring plugins: an expression (unknown until run
+ * time, so it fails closed) or a list with a plugin entry. Unparseable JSON is
+ * left to run-time validation.
+ */
 function mayReferencePlugins(value: unknown): boolean {
   if (Array.isArray(value)) return hasPluginReference(value);
   if (typeof value !== 'string' || !value.trim()) return false;
@@ -56,6 +65,23 @@ function mayReferencePlugins(value: unknown): boolean {
   return Array.isArray(parsed) && hasPluginReference(parsed);
 }
 
+/**
+ * A `builtin/…` ref's action path as the resolver reaches it: it trims the
+ * part after `builtin/` and resolves it, so `./`, `..` and a trailing slash
+ * (or a Windows backslash) name the same action.
+ */
+function builtinActionPath(uses: string): string | undefined {
+  const [scope, ...parts] = uses.split('/');
+  if (scope !== 'builtin') return undefined;
+  const segments: string[] = [];
+  for (const segment of parts.join('/').trim().split(/[\\/]/)) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') segments.pop();
+    else segments.push(segment);
+  }
+  return segments.join('/');
+}
+
 function changesChatAuthority(
   inputs: Record<string, unknown> | undefined,
 ): boolean {
@@ -67,78 +93,14 @@ function changesChatAuthority(
   );
 }
 
+/** A set input that holds an expression anywhere, as text or in a YAML list or map. */
 function isExpression(value: unknown): boolean {
   return (typeof value === 'string' ? value : JSON.stringify(value)).includes(
     '${{',
   );
 }
 
-const FULL_ACCESS_INPUTS: ReadonlyMap<string, string> = new Map([
-  [toEnvKey('approval_mode'), 'full-access'],
-  [toEnvKey('permission_preset'), 'dangerous_all'],
-]);
-
-const FULL_ACCESS_DEFAULT_ACTIONS: ReadonlySet<string> = new Set([
-  'coder',
-  'qa-fixer',
-]);
-
-function stepRestriction(
-  step: Step,
-  actionPath: string | undefined,
-): 'full-access' | 'unverified' | undefined {
-  const inputs: unknown = step.with;
-  if (typeof inputs === 'string') return 'unverified';
-  let restriction: 'unverified' | undefined;
-  for (const [name, value] of Object.entries(step.with ?? {})) {
-    if (isExpression(name)) restriction = 'unverified';
-    const fullAccess = FULL_ACCESS_INPUTS.get(toEnvKey(name));
-    if (fullAccess === undefined || !isSetInput(value)) continue;
-    if (String(value).trim() === fullAccess) return 'full-access';
-    if (isExpression(value)) restriction = 'unverified';
-  }
-  return actionPath !== undefined &&
-    FULL_ACCESS_DEFAULT_ACTIONS.has(actionPath) &&
-    (step.with?.permission_preset ?? null) === null
-    ? 'full-access'
-    : restriction;
-}
-
-export function ownedWorkflowRestriction(
-  raw: string,
-): AgentWorkflowRestriction | undefined {
-  const definitions = new Set([raw]);
-  try {
-    for (const definition of definitions) {
-      const pipeline = parsePipelineText(definition);
-      for (const job of Object.values(pipeline.jobs)) {
-        if (!Array.isArray(job.steps)) return 'unverified';
-        for (const step of job.steps) {
-          if (step.uses && isUnmatchedBuiltinAction(step.uses))
-            return { unmatchedAction: step.uses };
-          if (step.uses && isExpression(step.uses)) return 'unverified';
-          const actionPath = step.uses
-            ? builtinActionPath(step.uses)
-            : undefined;
-          const restriction = stepRestriction(step, actionPath);
-          if (restriction !== undefined) return restriction;
-          if (actionPath !== 'run-pipeline') continue;
-          const ref = step.with?.pipeline;
-          if (typeof ref === 'string' && ref.trim() && !isExpression(ref))
-            continue;
-          const child = step.with?.pipeline_yaml;
-          if (child === undefined) continue;
-          if (typeof child !== 'string') return 'unverified';
-          definitions.add(child);
-        }
-      }
-    }
-    return undefined;
-  } catch {
-    return 'unverified';
-  }
-}
-
+/** A literal JSON input as written: a YAML list or map, else parsed text. */
 function literalJson(value: unknown): unknown {
   if (typeof value !== 'string') return value;
   try {
@@ -148,6 +110,12 @@ function literalJson(value: unknown): unknown {
   }
 }
 
+/**
+ * Plugins a new chat would take from literal inputs, as the run resolves
+ * them: a `plugins` list with an entry, any `plugin_selections` or
+ * `plugin_collection_id`, or a plugin in `text_references`. Expressions and
+ * unparseable JSON are left to run time.
+ */
 function givesNewChatPlugins(
   inputs: Record<string, unknown> | undefined,
 ): boolean {
@@ -165,8 +133,11 @@ function givesNewChatPlugins(
 }
 
 export interface AgentPipelinePolicyOptions {
+  /**
+   * The definition is shared, not saved as the agent's own: its runs aren't
+   * agent-originated, so new-chat plugins are left to them. Defaults to false.
+   */
   shared?: boolean;
-  baseline?: Pipeline;
 }
 
 function validatePipeline(
@@ -175,20 +146,13 @@ function validatePipeline(
   visitedPipelines: WeakSet<object>,
   visitedInlineYaml: Set<string>,
   options: AgentPipelinePolicyOptions,
-  trusted: ReadonlySet<string> | 'all',
 ): string | null {
   if (visitedPipelines.has(content)) return null;
   visitedPipelines.add(content);
 
-  for (const [jobId, job] of Object.entries(content.jobs)) {
-    if (!Array.isArray(job.steps)) {
-      if (trusted === 'all') continue;
-      return AGENT_PIPELINE_INLINE_CHILD_POLICY_ERROR;
-    }
-    for (const [index, step] of job.steps.entries()) {
-      const isTrusted =
-        trusted === 'all' || trusted.has(shellStepKey(jobId, index));
-      if (step.run !== undefined && !isTrusted) {
+  for (const job of Object.values(content.jobs)) {
+    for (const step of job.steps) {
+      if (step.run !== undefined) {
         return AGENT_PIPELINE_RUN_STEP_POLICY_ERROR;
       }
       if (step.uses !== undefined && isUnmatchedBuiltinAction(step.uses))
@@ -208,43 +172,26 @@ function validatePipeline(
       ) {
         return AGENT_PIPELINE_NEW_CHAT_PLUGINS_POLICY_ERROR;
       }
+      // Normalized too, so an inline child can't hide the step above.
       if (actionPath !== 'run-pipeline') continue;
 
       const referencedPipeline = step.with?.pipeline;
-      if (
-        typeof referencedPipeline === 'string' &&
-        referencedPipeline.trim() &&
-        !isTrusted
-      ) {
+      if (typeof referencedPipeline === 'string' && referencedPipeline.trim()) {
         return AGENT_PIPELINE_RUN_STEP_POLICY_ERROR;
       }
 
-      if (
-        isTrusted &&
-        typeof referencedPipeline === 'string' &&
-        referencedPipeline.trim() &&
-        !referencedPipeline.includes('${{')
-      )
-        continue;
       const inlineYaml = step.with?.pipeline_yaml;
       if (typeof inlineYaml !== 'string' || !inlineYaml.trim()) continue;
-      const visitKey = `${isTrusted ? 'trusted' : 'agent'}\0${inlineYaml}`;
-      if (visitedInlineYaml.has(visitKey)) continue;
-      if (
-        depth >=
-        (isTrusted
-          ? RUNNER_MAX_NESTED_STEP_DEPTH - 1
-          : AGENT_PIPELINE_MAX_INLINE_DEPTH)
-      ) {
+      if (visitedInlineYaml.has(inlineYaml)) continue;
+      if (depth >= AGENT_PIPELINE_MAX_INLINE_DEPTH) {
         return AGENT_PIPELINE_INLINE_DEPTH_POLICY_ERROR;
       }
-      visitedInlineYaml.add(visitKey);
+      visitedInlineYaml.add(inlineYaml);
 
       let child: Pipeline;
       try {
         child = parsePipelineText(inlineYaml);
       } catch {
-        if (isTrusted && inlineYaml.includes('${{')) continue;
         return AGENT_PIPELINE_INLINE_CHILD_POLICY_ERROR;
       }
       const childError = validatePipeline(
@@ -253,7 +200,6 @@ function validatePipeline(
         visitedPipelines,
         visitedInlineYaml,
         options,
-        isTrusted ? 'all' : new Set(),
       );
       if (childError) return childError;
     }
@@ -261,52 +207,14 @@ function validatePipeline(
   return null;
 }
 
-const PLUGIN_INPUTS = [
-  'plugins',
-  'plugin_selections',
-  'plugin_collection_id',
-  'file_references',
-] as const;
-
-function mayChoosePlugins(content: Pipeline): boolean {
-  if ((content.plugin_collections ?? []).length > 0) return true;
-  if ((content.model_aliases ?? []).length > 0) return true;
-  for (const job of Object.values(content.jobs)) {
-    for (const step of job.steps) {
-      const actionPath =
-        step.uses !== undefined ? builtinActionPath(step.uses) : undefined;
-      if (step.uses !== undefined && actionPath === undefined) return true;
-      const inputs = step.with;
-      if (
-        inputs &&
-        (PLUGIN_INPUTS.some((name) => isSetInput(inputs[name])) ||
-          mayReferencePlugins(inputs.text_references))
-      )
-        return true;
-      if (actionPath === 'run-pipeline') return true;
-    }
-  }
-  return false;
-}
-
-export function pipelineMayChooseNewChatPlugins(content: Pipeline): boolean {
-  try {
-    return mayChoosePlugins(content);
-  } catch {
-    return true;
-  }
-}
-
+/**
+ * Pure policy for pipeline definitions supplied through agent-facing actions.
+ * Trusted stored definitions remain runnable; only agent-authored YAML is
+ * restricted to declarative action steps.
+ */
 export function validateAgentPipelineMutationPolicy(
   content: Pipeline,
   options: AgentPipelinePolicyOptions = {},
 ): string | null {
-  return validatePipeline(
-    content,
-    0,
-    new WeakSet(),
-    new Set(),
-    options,
-    options.baseline ? trustedShellSteps(content, options.baseline) : new Set(),
-  );
+  return validatePipeline(content, 0, new WeakSet(), new Set(), options);
 }

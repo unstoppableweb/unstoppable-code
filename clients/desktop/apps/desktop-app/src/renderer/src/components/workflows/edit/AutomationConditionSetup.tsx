@@ -7,6 +7,11 @@ import {
   TextArea,
 } from '@canopy/ui-shared/components';
 
+/**
+ * The "Only continue if" card's panel (CAN-7836 phase 07): an automation's
+ * If command, edited in the same form field the Trigger tab writes. Its
+ * generator and variables stay in the Trigger tab.
+ */
 export function AutomationConditionSetup({
   command,
   onChange,
@@ -34,6 +39,8 @@ export function AutomationConditionSetup({
             disabled={readonly}
             data-testid="automation-condition-command"
             onChange={(event): void => {
+              // Any write, as the Trigger tab's, drops a generated command
+              // asked for before it.
               touchField('automation-if-command');
               if (event.target.value !== command) onChange(event.target.value);
             }}

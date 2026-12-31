@@ -1,7 +1,6 @@
 import {
   APP_ADVISOR_BOT_ID,
   projectIdForBotId,
-  type BotId,
 } from '@canopy/protocol/chat-targets';
 import {
   chooseChannelAgent,
@@ -15,37 +14,33 @@ import {
   logMainProcessInfo,
   logMainProcessWarn,
 } from '../../lib/main-process-logging';
-import {
-  NewerMessagingRecordError,
-  type HostedSlackAgent,
-  type HostedSlackRoutingMessage,
+import type {
+  HostedSlackAgent,
+  HostedSlackRoutingMessage,
 } from './hosted-chat-dispatch';
 import {
-  botHasDelivery,
-  botHoldsSlackChat,
-  findStrayDelivery,
   markSlackChatUnrouted,
   readChannelThreadAgent,
-  readDelivery,
   readSlackThreadAgent,
   recordChannelThreadAgent,
-  recordDelivery,
   recordSlackThreadAgent,
-  type HostedOrchestratorChatReads,
 } from './hosted-orchestrator-desktop';
 
+/**
+ * The owner's custom Bots that can answer a Slack message: active, not
+ * deleted, with Bots on. Read from the registry's own snapshot, so routing
+ * never waits on a pinned project's disk check.
+ */
 export async function readRoutingBots(): Promise<readonly SlackRoutingBot[]> {
   const { isBotsExperimentEnabled } = await import('../../bots/gate');
   if (!isBotsExperimentEnabled()) return [];
-  const { botArchiveLifecycle, getBotRegistryStore, readBotRegistryLoadState } =
+  const { botArchiveLifecycle, getBotRegistryStore } =
     await import('../../bots/store-runtime');
   const store = getBotRegistryStore();
-  const { status } = await readBotRegistryLoadState(store, APP_ADVISOR_BOT_ID, {
-    readOnly: true,
-  });
+  await store.loadForRead();
+  // Read the gate again after the load, so Bots turning off meanwhile routes
+  // nothing.
   if (!isBotsExperimentEnabled()) return [];
-  if (status === 'unreadable' || status === 'unsupported')
-    throw new Error(`Bot registry is ${status}.`);
   return store
     .snapshot()
     .filter(
@@ -61,6 +56,11 @@ export async function readRoutingBots(): Promise<readonly SlackRoutingBot[]> {
     }));
 }
 
+/**
+ * The owner's custom Bots that can answer a Telegram message (CAN-10498):
+ * Slack's candidates, while Bot triggers are on, whose own Answer Telegram
+ * messages switch is on. A Bot whose settings can't be read is not one.
+ */
 async function readTelegramRoutingBots(): Promise<readonly SlackRoutingBot[]> {
   const { isBotTriggersEnabled } =
     await import('../../bots/bot-triggers-rollout');
@@ -76,11 +76,17 @@ async function readTelegramRoutingBots(): Promise<readonly SlackRoutingBot[]> {
       ),
     ),
   );
+  // Read both gates again after the reads, so either turning off meanwhile
+  // routes nothing.
   const { isBotsExperimentEnabled } = await import('../../bots/gate');
   if (!isBotTriggersEnabled() || !isBotsExperimentEnabled()) return [];
   return bots.filter((_bot, index) => answering[index] === true);
 }
 
+/**
+ * The Orchestrator's stored name (CAN-10062), with Bots on; null with Bots
+ * off, so only "Orchestrator" names it then.
+ */
 async function readOrchestratorName(): Promise<string | null> {
   const { isBotsExperimentEnabled } = await import('../../bots/gate');
   if (!isBotsExperimentEnabled()) return null;
@@ -99,6 +105,8 @@ const DESKTOP_ROUTING_DEPS: SlackAgentRoutingDeps = {
   threadAgent: readSlackThreadAgent,
   recordThreadAgent: recordSlackThreadAgent,
   markUnrouted: markSlackChatUnrouted,
+  // A Bot whose home can't take a turn now (its folder became a link, say)
+  // leaves the message with the Orchestrator rather than refusing it.
   available: async (botId) => {
     try {
       const { assertBotTurnHomeAvailable } =
@@ -118,6 +126,11 @@ const DESKTOP_ROUTING_DEPS: SlackAgentRoutingDeps = {
   },
 };
 
+/**
+ * Telegram's routing (CAN-10498): its own candidates and its own record of
+ * each tab's agent. A tab is never unrouted (the Orchestrator's record of it
+ * reads as the Orchestrator's), and the helper model is never asked.
+ */
 const TELEGRAM_ROUTING_DEPS: SlackAgentRoutingDeps = {
   ...DESKTOP_ROUTING_DEPS,
   bots: readTelegramRoutingBots,
@@ -130,6 +143,7 @@ const TELEGRAM_ROUTING_DEPS: SlackAgentRoutingDeps = {
 
 const routeQueues = new Map<string, Promise<unknown>>();
 
+/** Routes one chat's messages one at a time, so a resend picks the same agent. */
 function serializedForChat<T>(key: string, task: () => Promise<T>): Promise<T> {
   const previous = routeQueues.get(key) ?? Promise.resolve();
   const next = previous.then(task, task);
@@ -141,179 +155,43 @@ function serializedForChat<T>(key: string, task: () => Promise<T>): Promise<T> {
   return next;
 }
 
+/**
+ * Which agent answers a Slack message on this computer (CAN-9804): one of
+ * the owner's custom Bots, or null for the Orchestrator.
+ */
 export function routeSlackMessageOnDesktop(
   message: HostedSlackRoutingMessage,
   deps: SlackAgentRoutingDeps = DESKTOP_ROUTING_DEPS,
-  port?: HostedOrchestratorChatReads,
 ): Promise<HostedSlackAgent | null> {
   return serializedForChat(message.chatId, () =>
-    routeSlackMessage(message, deps, port),
+    routeMessage('Slack', message, deps, SLACK_ROUTING_POLICY),
   );
 }
 
-async function readUndeletedBotIds(): Promise<readonly BotId[]> {
-  const { getBotRegistryStore } = await import('../../bots/store-runtime');
-  const store = getBotRegistryStore();
-  await store.loadForRead();
-  return store
-    .snapshot()
-    .filter(
-      (record) =>
-        record.botId !== APP_ADVISOR_BOT_ID && record.deletedAt === null,
-    )
-    .map((record) => record.botId);
-}
-
-async function findStray(
-  channel: 'slack' | 'telegram',
-  message: HostedSlackRoutingMessage,
-  port: HostedOrchestratorChatReads | undefined,
-  botsOn: boolean,
-): Promise<HostedSlackAgent | null> {
-  if (port === undefined) return null;
-  const stray = await findStrayDelivery(
-    channel,
-    port,
-    message,
-    botsOn ? await readUndeletedBotIds() : [],
-  );
-  if (stray !== null)
-    logMainProcessWarn('Channel message found outside its saved record', {
-      channel,
-    });
-  return stray;
-}
-
-async function routeSlackMessage(
-  message: HostedSlackRoutingMessage,
-  deps: SlackAgentRoutingDeps,
-  port: HostedOrchestratorChatReads | undefined,
-): Promise<HostedSlackAgent | null> {
-  const { chatId, userMessageId } = message;
-  const bots = await deps.bots();
-  const { isBotsExperimentEnabled } = await import('../../bots/gate');
-  const botsOn = isBotsExperimentEnabled();
-  const stray = await findStray('slack', message, port, botsOn);
-  if (stray !== null) return stray;
-  const saved = await readDelivery('slack', chatId, userMessageId).catch(
-    (error: unknown) => {
-      if (!botsOn && error instanceof NewerMessagingRecordError) return null;
-      throw error;
-    },
-  );
-  if (saved !== null) {
-    if (saved === APP_ADVISOR_BOT_ID) return null;
-    if (
-      !(await deps.available(saved)) &&
-      !(await botHoldsSlackChat(saved, chatId))
-    )
-      throw new Error('The Bot saved for this Slack message is unavailable.');
-    return { botId: saved, projectId: projectIdForBotId(saved) };
-  }
-  const agent = await routeMessage(
-    'Slack',
-    message,
-    { ...deps, bots: () => Promise.resolve(bots) },
-    SLACK_ROUTING_POLICY,
-  );
-  if (botsOn)
-    await recordDelivery(
-      'slack',
-      chatId,
-      userMessageId,
-      agent?.botId ?? APP_ADVISOR_BOT_ID,
-    );
-  return agent;
-}
-
+/**
+ * Which agent answers a Telegram message on this computer (CAN-10498): a
+ * custom Bot it addresses, or the tab's agent, or null for the Orchestrator.
+ */
 export function routeTelegramMessageOnDesktop(
   message: HostedSlackRoutingMessage,
   deps: SlackAgentRoutingDeps = TELEGRAM_ROUTING_DEPS,
-  port?: HostedOrchestratorChatReads,
 ): Promise<HostedSlackAgent | null> {
   return serializedForChat(`telegram\u0000${message.chatId}`, () =>
-    routeTelegramMessage(message, deps, port),
+    routeMessage('Telegram', message, deps, TELEGRAM_ROUTING_POLICY),
   );
 }
 
-async function routeTelegramMessage(
-  message: HostedSlackRoutingMessage,
-  deps: SlackAgentRoutingDeps,
-  port: HostedOrchestratorChatReads | undefined,
-): Promise<HostedSlackAgent | null> {
-  const { chatId, userMessageId } = message;
-  const { isBotsExperimentEnabled } = await import('../../bots/gate');
-  const stray = await findStray(
-    'telegram',
-    message,
-    port,
-    isBotsExperimentEnabled(),
-  );
-  if (stray !== null) return stray;
-  const saved = await readDelivery('telegram', chatId, userMessageId);
-  if (saved !== null) {
-    if (saved === APP_ADVISOR_BOT_ID) return null;
-    const answers = (await deps.bots()).some((bot) => bot.botId === saved);
-    if (
-      !(answers && (await deps.available(saved))) &&
-      port !== undefined &&
-      !(await botHasDelivery(port, 'telegram', saved, message))
-    )
-      throw new Error(
-        'The Bot saved for this Telegram message is unavailable.',
-      );
-    return { botId: saved, projectId: projectIdForBotId(saved) };
-  }
-  const seen: { noBots: boolean; threadAgent: BotId | null } = {
-    noBots: false,
-    threadAgent: null,
-  };
-  const agent = await routeMessage(
-    'Telegram',
-    message,
-    {
-      ...deps,
-      bots: async () => {
-        const bots = await deps.bots();
-        seen.noBots = bots.length === 0;
-        return bots;
-      },
-      recordThreadAgent: (_chatId, botId) => {
-        seen.threadAgent = botId;
-        return Promise.resolve();
-      },
-    },
-    TELEGRAM_ROUTING_POLICY,
-  );
-  const ranWhileNoBotAnswered =
-    agent !== null &&
-    port !== undefined &&
-    (await botHasDelivery(port, 'telegram', APP_ADVISOR_BOT_ID, message));
-  if (ranWhileNoBotAnswered) {
-    await recordDelivery('telegram', chatId, userMessageId, APP_ADVISOR_BOT_ID);
-    return null;
-  }
-  if (seen.threadAgent !== null)
-    await deps.recordThreadAgent(chatId, seen.threadAgent);
-  if (!seen.noBots)
-    await recordDelivery(
-      'telegram',
-      chatId,
-      userMessageId,
-      agent?.botId ?? APP_ADVISOR_BOT_ID,
-    );
-  return agent;
-}
-
+/** One message through a channel's policy, logging the reason only. */
 async function routeMessage(
   channel: 'Slack' | 'Telegram',
   message: HostedSlackRoutingMessage,
   deps: SlackAgentRoutingDeps,
   policy: ChannelRoutingPolicy,
-): Promise<{ readonly botId: BotId; readonly projectId: string } | null> {
+): Promise<HostedSlackAgent | null> {
+  // A record this computer can't read or write (a newer desktop's, say)
+  // leaves the message with the Orchestrator, never unanswered.
   const choice = await chooseChannelAgent(message, deps, policy).catch(
     (error: unknown) => {
-      if (channel === 'Slack') throw error;
       logMainProcessWarn(`${channel} message routing failed`, {
         error: error instanceof Error ? error.name : 'unknown',
       });
@@ -326,13 +204,10 @@ async function routeMessage(
       reason: choice.reason,
     });
   if (choice.botId === APP_ADVISOR_BOT_ID) return null;
-  if (choice.checked !== true && !(await deps.available(choice.botId))) {
-    if (channel === 'Slack')
-      await deps.markUnrouted(message.chatId, message.userMessageId, {
-        pairOnly: true,
-      });
+  // A thread's Bot whose home can't take a turn now answers through the
+  // Orchestrator for this message; the thread keeps its agent.
+  if (choice.checked !== true && !(await deps.available(choice.botId)))
     return null;
-  }
   return {
     botId: choice.botId,
     projectId: projectIdForBotId(choice.botId),

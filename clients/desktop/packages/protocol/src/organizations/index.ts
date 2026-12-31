@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+/** Portable, account-bound operations. Keep the operation id across retries. */
 export const UpgradePersonalOrganizationRequestSchema = z
   .object({
     organizationId: z.uuid(),
@@ -44,6 +45,7 @@ export const OrganizationInviteResultSchema = z.object({
 export type OrganizationInviteResult = z.infer<
   typeof OrganizationInviteResultSchema
 >;
+/** Read-only reconciliation after a lost invite response; never sends email. */
 export const OrganizationInviteStatusSchema = z.union([
   OrganizationInviteResultSchema,
   z.object({ status: z.literal('pending'), inviteId: z.uuid() }),
@@ -95,6 +97,7 @@ export const OrganizationOperationErrorSchema = z.object({
 export type OrganizationOperationError = z.infer<
   typeof OrganizationOperationErrorSchema
 >;
+/** IPC cannot preserve thrown Error properties across Electron's boundary. */
 export const OrganizationOperationRefusalSchema =
   OrganizationOperationErrorSchema.extend({
     status: z.number().int().min(400).max(599).optional(),
@@ -112,6 +115,7 @@ export const PersonalProjectSchema = z.object({
   workspaceId: WorkspaceId,
   name: z.string(),
   kind: z.enum(['single-repo', 'multi-repo']),
+  /** A local checkout refusal, independent of the destination team. */
   moveBlock: z
     .enum([
       'already-org-project',
@@ -121,6 +125,7 @@ export const PersonalProjectSchema = z.object({
       'unreadable',
     ])
     .optional(),
+  /** Repositories not yet held by the team and the Personal projects that can supply them. */
   moveRequirements: z
     .union([
       z.array(
@@ -139,7 +144,9 @@ export const PersonalProjectConversionRequestSchema = z
     operationId: z.uuid(),
     organizationId: z.uuid(),
     workspaceIds: z.array(WorkspaceId).max(1000),
+    /** Portal executes one selected project per command; omitted on desktop. */
     workspaceId: WorkspaceId.optional(),
+    /** Durable Portal enqueue identity; retries of a lost reply reuse it. */
     submissionId: z.uuid().optional(),
     retryWorkspaceIds: z.array(WorkspaceId).max(1000).optional(),
   })
@@ -149,6 +156,7 @@ export type PersonalProjectConversionRequest = z.infer<
 >;
 export const PersonalProjectOutcomeSchema = z.object({
   workspaceId: WorkspaceId,
+  /** Captured before creation so an unknown result replays the same payload. */
   name: z.string().optional(),
   kind: z.enum(['single-repo', 'multi-repo']).optional(),
   stage: z.enum([
@@ -171,7 +179,9 @@ export const PersonalProjectOutcomeSchema = z.object({
     'failed',
   ]),
   projectId: z.uuid().optional(),
+  /** Persisted before creation; distinguishes unknown writes from batches waiting on them. */
   creationStarted: z.boolean().optional(),
+  /** Safe to persist and return to a paired browser. */
   reasonCode: z.literal('invalid-canopy-json').optional(),
   reason: z.string().optional(),
   refreshWarning: z.boolean().optional(),
@@ -187,7 +197,9 @@ export const PersonalProjectOperationSchema = z
     desktopSessionId: z.string().min(1).optional(),
     selection: z.array(WorkspaceId).max(1000),
     projects: z.array(PersonalProjectOutcomeSchema),
+    /** The desktop ended this run and removed its journal. */
     terminalReason: z.literal('invalid-canopy-json').optional(),
+    /** False for a client-side placeholder without a confirmed desktop journal. */
     journaled: z.literal(false).optional(),
     updatedAt: z.string().datetime(),
   })

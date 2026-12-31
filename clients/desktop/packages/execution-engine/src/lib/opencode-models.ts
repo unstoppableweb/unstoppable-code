@@ -33,6 +33,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** ACP supplies the connected providers' catalog; never invent native aliases. */
 export function openCodeModelsFromConfig(value: unknown): OpenCodeModelEntry[] {
   if (!Array.isArray(value))
     throw new Error('OpenCode models are unavailable.');
@@ -81,6 +82,7 @@ export function openCodeModelsFromConfig(value: unknown): OpenCodeModelEntry[] {
   });
 }
 
+/** Enrich the advertised ACP choices; API metadata never introduces extra models. */
 export function enrichOpenCodeModels(
   entries: readonly OpenCodeModelEntry[],
   value: unknown,

@@ -11,16 +11,12 @@ import {
   FormField,
   type BotAvatarGenerator,
   SettingsMultiSelect,
-  TextArea,
   TextInput,
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import {
-  BOT_SETTINGS_COPY,
-  NEW_BOT_COPY,
-  NEW_BOT_FIELD_ERRORS,
-} from './bots-copy';
+import { NEW_BOT_COPY, NEW_BOT_FIELD_ERRORS } from './bots-copy';
 
+/** A project a Bot can be pinned to. */
 export interface BotIdentityProject {
   readonly id: string;
   readonly name: string;
@@ -30,7 +26,6 @@ type NameError = 'required' | 'too_long' | 'taken' | null;
 type DescriptionError = 'too_long' | 'one_line' | null;
 
 export interface BotIdentityFieldsProps {
-  readonly layout?: 'form' | 'profile';
   readonly name: string;
   readonly description: string;
   readonly glyph: BotGlyph;
@@ -42,12 +37,25 @@ export interface BotIdentityFieldsProps {
   readonly onDescriptionChange: (description: string) => void;
   readonly onGlyphChange: (glyph: BotGlyph) => void;
   readonly onPinsChange: (pins: readonly string[]) => void;
+  /** Projects the person can pin the Bot to; none hides the field. */
   readonly projects: readonly BotIdentityProject[];
+  /**
+   * CAN-10683: names the pins outside the Bot's scope that changing its
+   * pins drops (`NEW_BOT_COPY.pinsOutOfScope`). Absent, nothing.
+   */
   readonly pinsNote?: string;
+  /** `new-bot` or `bot-settings`: the fields' test ids start with it. */
   readonly testIdPrefix: string;
   readonly nameRef?: Ref<HTMLInputElement>;
+  /** Rendered between the name and the description (New Bot's template). */
   readonly afterName?: ReactNode;
+  /**
+   * Places the description and pinned projects, for a form that tucks them
+   * away (Migrate into a Bot's More options, CAN-9530). Unset, they follow
+   * the name.
+   */
   readonly renderDetails?: (details: ReactNode) => ReactNode;
+  /** The host's avatar generation (CAN-9946); absent, no Generate tab. */
   readonly generateAvatar?: BotAvatarGenerator;
 }
 
@@ -75,8 +83,11 @@ function descriptionMessage(error: DescriptionError): string | null {
   }
 }
 
+/**
+ * A Bot's avatar (the glyph picker), name, description and pinned projects,
+ * the same in New Bot and Bot settings (BOTS-26).
+ */
 export function BotIdentityFields({
-  layout = 'form',
   name,
   description,
   glyph,
@@ -99,21 +110,15 @@ export function BotIdentityFields({
   const id = useId();
   const nameText = nameMessage(nameError);
   const descriptionText = descriptionMessage(descriptionError);
-  const profile = layout === 'profile';
-  const avatar = (
-    <BotGlyphControl
-      size={profile ? 'lg' : 'md'}
-      value={glyph}
-      onChange={onGlyphChange}
-      disabled={disabled}
-      generateAvatar={generateAvatar}
-    />
-  );
   return (
     <>
-      {profile && <div className="flex justify-center">{avatar}</div>}
       <div className="flex items-end gap-3">
-        {!profile && avatar}
+        <BotGlyphControl
+          value={glyph}
+          onChange={onGlyphChange}
+          disabled={disabled}
+          generateAvatar={generateAvatar}
+        />
         <div className="min-w-0 flex-1">
           <FormField
             label={NEW_BOT_COPY.name}
@@ -128,7 +133,7 @@ export function BotIdentityFields({
             <TextInput
               ref={nameRef}
               id={`${id}-name`}
-              density={profile ? 'default' : 'settings'}
+              density="settings"
               value={name}
               placeholder={NEW_BOT_COPY.namePlaceholder}
               maxLength={BOT_NAME_MAX_LENGTH}
@@ -148,7 +153,6 @@ export function BotIdentityFields({
       {afterName}
       {(renderDetails ?? identity)(
         <BotIdentityDetails
-          profile={profile}
           id={id}
           prefix={prefix}
           description={description}
@@ -169,8 +173,8 @@ function identity(details: ReactNode): ReactNode {
   return details;
 }
 
+/** The description and pinned projects. */
 function BotIdentityDetails({
-  profile,
   id,
   prefix,
   description,
@@ -182,7 +186,6 @@ function BotIdentityDetails({
   onDescriptionChange,
   onPinsChange,
 }: {
-  readonly profile: boolean;
   readonly id: string;
   readonly prefix: string;
   readonly description: string;
@@ -194,26 +197,12 @@ function BotIdentityDetails({
   readonly onDescriptionChange: (description: string) => void;
   readonly onPinsChange: (pins: readonly string[]) => void;
 }): JSX.Element {
-  const descriptionProps = {
-    id: `${id}-description`,
-    value: description,
-    placeholder: NEW_BOT_COPY.descriptionPlaceholder,
-    maxLength: BOT_DESCRIPTION_MAX_LENGTH,
-    disabled,
-    'aria-describedby':
-      descriptionText === null ? undefined : `${id}-description-error`,
-    'aria-invalid': descriptionText === null ? undefined : true,
-    'data-testid': `${prefix}-description`,
-    autoComplete: 'off',
-  };
   return (
     <>
       <FormField
-        label={
-          profile ? BOT_SETTINGS_COPY.description : NEW_BOT_COPY.description
-        }
+        label={NEW_BOT_COPY.description}
         id={`${id}-description`}
-        description={profile ? undefined : NEW_BOT_COPY.descriptionHelp}
+        description={NEW_BOT_COPY.descriptionHelp}
         errorId={`${id}-description-error`}
         error={
           descriptionText === null ? null : (
@@ -223,23 +212,23 @@ function BotIdentityDetails({
           )
         }
       >
-        {profile ? (
-          <TextArea
-            {...descriptionProps}
-            rows={4}
-            rowsAsMinimum
-            onChange={(event) => onDescriptionChange(event.target.value)}
-          />
-        ) : (
-          <TextInput
-            {...descriptionProps}
-            density="settings"
-            onChange={(event) => onDescriptionChange(event.target.value)}
-          />
-        )}
+        <TextInput
+          id={`${id}-description`}
+          density="settings"
+          value={description}
+          placeholder={NEW_BOT_COPY.descriptionPlaceholder}
+          maxLength={BOT_DESCRIPTION_MAX_LENGTH}
+          disabled={disabled}
+          onChange={(event): void => onDescriptionChange(event.target.value)}
+          aria-describedby={
+            descriptionText === null ? undefined : `${id}-description-error`
+          }
+          aria-invalid={descriptionText === null ? undefined : true}
+          data-testid={`${prefix}-description`}
+          autoComplete="off"
+        />
       </FormField>
       <BotPinsField
-        profile={profile}
         pins={pins}
         projects={projects}
         {...(pinsNote === undefined ? {} : { note: pinsNote })}
@@ -252,18 +241,22 @@ function BotIdentityDetails({
 }
 
 interface BotPinsSelectProps {
-  readonly appearance?: 'form' | 'field';
-  readonly id?: string;
   readonly pins: readonly string[];
+  /** Projects the person can pin the Bot to. */
   readonly projects: readonly BotIdentityProject[];
   readonly disabled: boolean;
   readonly onPinsChange: (pins: readonly string[]) => void;
+  /** The picker's test id is `${testIdPrefix}-pins`. */
   readonly testIdPrefix: string;
 }
 
+/**
+ * The pinned projects picker, the same for a custom Bot and the default Bot
+ * (CAN-10646 S-C). Its trigger names the pinned projects, so one project
+ * pinned of one never reads like "All projects" (CAN-10695). Project names
+ * are the person's own words, so they are masked in session replay.
+ */
 export function BotPinsSelect({
-  appearance = 'field',
-  id,
   pins,
   projects,
   disabled,
@@ -272,8 +265,6 @@ export function BotPinsSelect({
 }: BotPinsSelectProps): JSX.Element {
   return (
     <SettingsMultiSelect
-      appearance={appearance}
-      id={id}
       aria-label={NEW_BOT_COPY.pins}
       options={projects.map((project, index) => ({
         value: project.id,
@@ -291,40 +282,29 @@ export function BotPinsSelect({
   );
 }
 
+/** A Bot's pinned projects as a form field; none to offer hides it. */
 function BotPinsField({
   note,
-  profile,
   ...props
-}: BotPinsSelectProps & {
-  readonly note?: string;
-  readonly profile: boolean;
-}): JSX.Element | null {
+}: BotPinsSelectProps & { readonly note?: string }): JSX.Element | null {
   const id = useId();
-  const hasProjects = props.projects.length > 0;
-  if (!hasProjects && note === undefined) return null;
-  const hint =
-    note === undefined ? null : (
-      <p
-        className={`text-xs fg-tertiary ${REPLAY_MASK_CLASS}`}
-        data-testid={`${props.testIdPrefix}-pins-note`}
-      >
-        {note}
-      </p>
-    );
+  if (props.projects.length === 0) return null;
   return (
     <FormField
       label={NEW_BOT_COPY.pins}
       id={`${id}-pins`}
-      description={profile ? undefined : NEW_BOT_COPY.pinsHelp}
+      description={NEW_BOT_COPY.pinsHelp}
     >
-      {hasProjects ? (
-        <BotPinsSelect
-          {...props}
-          id={`${id}-pins`}
-          appearance={profile ? 'form' : 'field'}
-        />
-      ) : null}
-      {hint}
+      <BotPinsSelect {...props} />
+      {note === undefined ? null : (
+        // Names the person's projects: masked in session replay.
+        <p
+          className={`text-xs fg-tertiary ${REPLAY_MASK_CLASS}`}
+          data-testid={`${props.testIdPrefix}-pins-out-of-scope`}
+        >
+          {note}
+        </p>
+      )}
     </FormField>
   );
 }

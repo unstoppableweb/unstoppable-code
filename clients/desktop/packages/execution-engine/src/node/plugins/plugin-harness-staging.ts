@@ -32,10 +32,23 @@ import type { PluginManifest } from '../../types/plugins';
 import { isPathInside } from '../lib/path-safety';
 import { isUsablePluginCopyAsync, matchPluginSources } from './plugin-copy';
 
+// ---------------------------------------------------------------------------
+// One Add for every harness (CAN-6816): an installed plugin or skill as each
+// harness's session finds it on disk. Read-only: nothing here installs,
+// downloads or writes. Shared since CAN-9911 by the core daemon, which checks
+// and records each harness, and Electron main, which serves the rows (outside
+// changes and stand-ins) and reads the companion rule from them. Each passes
+// its own data root's skill folders. Its own reads are asynchronous, so a
+// served row never blocks the process it runs in.
+// ---------------------------------------------------------------------------
+
+/** The largest manifest or MCP table read; a bigger file reads as absent. */
 const MAX_JSON_BYTES = 1024 * 1024;
+// A single manifest must not monopolize the daemon's catalog write queue.
 const MAX_MCP_REFERENCES = 64;
 const MAX_MCP_BYTES = 4 * MAX_JSON_BYTES;
 
+/** Check both path syntaxes before even probing a downloaded declaration. */
 function manifestPaths(root: string, value: unknown): string[] {
   const paths: string[] = [];
   for (const entry of Array.isArray(value) ? value : [value]) {
@@ -46,6 +59,8 @@ function manifestPaths(root: string, value: unknown): string[] {
       entry.includes(':')
     )
       continue;
+    // The catalog normalizer handles both separators, rooted paths and
+    // parent escapes. Reject drive names and alternate streams above.
     const relative = resolvePluginPath(entry);
     if (relative === null) continue;
     const resolved = path.resolve(root, relative);
@@ -54,6 +69,12 @@ function manifestPaths(root: string, value: unknown): string[] {
   return paths;
 }
 
+/**
+ * A JSON file inside `root` once every link is resolved, bounded in size;
+ * `null` when it is missing, unreadable, too large, not a regular file, or
+ * leads out of `root` (a downloaded plugin's link never points a read at
+ * another file on this computer).
+ */
 async function readJsonInside<T>(
   root: string,
   file: string,
@@ -77,6 +98,7 @@ async function readJsonInside<T>(
   }
 }
 
+/** A real folder, not a link to one: a bound or absolute copy is read where it is. */
 async function isRealDirectory(target: string): Promise<boolean> {
   try {
     const info = await lstat(target);
@@ -95,6 +117,10 @@ async function exists(target: string): Promise<boolean> {
   }
 }
 
+/**
+ * A provider's plugin manifest; Claude lookups fall back to a Codex manifest
+ * when no Claude manifest exists (the scanner's `readPluginManifest`).
+ */
 export async function loadPluginManifestAt(
   pluginPath: string,
   provider: 'claude' | 'codex' = 'claude',
@@ -131,6 +157,12 @@ function extractMcpServers(
   return result;
 }
 
+/**
+ * The MCP declarations an installed plugin bundles, read the way a session
+ * reads them (the resolver's `readPluginMcpConfigObjects`): the manifest's
+ * `mcpServers` (a file inside the plugin, a list of them, or inline), else
+ * `.mcp.json`.
+ */
 export async function readInstalledPluginMcpServers(
   pluginPath: string,
   manifest: PluginManifest | null,
@@ -146,6 +178,7 @@ export async function readInstalledPluginMcpServers(
   )) {
     const file = await canonicalInside(pluginPath, candidate);
     if (file === null) continue;
+    // Keep the last occurrence so later declarations still override earlier ones.
     files.delete(file);
     files.add(file);
   }
@@ -163,6 +196,7 @@ export async function readInstalledPluginMcpServers(
   return merged;
 }
 
+/** The Cursor-family facet and OpenCode command hooks of a plugin row. */
 export function pluginSessionFacts(
   plugin: PluginInfo,
 ): Pick<StagedPlugin, 'cursorProvider' | 'opencodeCommandHooks'> {
@@ -174,6 +208,8 @@ export function pluginSessionFacts(
   };
 }
 
+// Charge declarations before deduplication and every directory entry,
+// including missing roots and children that are not markdown members.
 const MAX_CONFINED_ENTRIES = 2_000;
 const MAX_STAGING_BYTES = 4 * MAX_JSON_BYTES;
 
@@ -198,6 +234,10 @@ interface StagedFacet {
   readonly mcpHosts: string[];
 }
 
+/**
+ * Count during confinement. Discovery only needs to know whether a file is
+ * readable and nonempty. No harness needs markdown bodies or a second walk.
+ */
 async function confinedMemberCount(
   copy: string,
   realRoot: string,
@@ -223,6 +263,7 @@ async function confinedMemberCount(
       }
       return true;
     } catch (error) {
+      // A child without SKILL.md contributes no skill.
       return isAbsent(error);
     }
   };
@@ -251,6 +292,8 @@ async function confinedMemberCount(
           continue;
         }
         if (!info.isDirectory()) continue;
+        // A directory may itself exceed the budget. Stop enumerating it
+        // without materializing the rest of its entries.
         for await (const child of await opendir(real)) {
           if (--budget.entries < 0) return null;
           if (key === 'skills' && child.isDirectory()) {
@@ -265,6 +308,7 @@ async function confinedMemberCount(
           }
         }
       } catch {
+        // An unreadable member root contributes no members.
         continue;
       }
     }
@@ -272,6 +316,8 @@ async function confinedMemberCount(
   return count;
 }
 
+// Missing loose refs can fall back to packed refs. An unsafe or over-budget
+// read rejects the entire candidate, even when source drift would allow it.
 async function readProvenance(
   root: string,
   file: string,
@@ -287,6 +333,7 @@ async function readProvenance(
   }
   if (!isPathInside(root, real)) throw new Error('Provenance outside copy');
   const info = await stat(real);
+  // The opaque-layout check also probes .git itself as a gitdir file.
   if (info.isDirectory() && path.basename(file) === '.git') return null;
   if (!info.isFile() || info.size > MAX_JSON_BYTES || info.size > budget.bytes)
     throw new Error('Invalid provenance file or size');
@@ -311,6 +358,7 @@ async function stageFacet(
 ): Promise<StagedFacet | null> {
   const root = await realpathOrNull(folder);
   if (root === null) return null;
+  // The provenance check can also read the Claude manifest.
   for (const dir of ['.claude-plugin', '.codex-plugin']) {
     try {
       const file = await realpath(path.join(folder, dir, 'plugin.json'));
@@ -348,12 +396,15 @@ async function stageFacet(
   };
 }
 
+/** A copy the session keeps (the resolver's `canKeepBoundPluginCopy`). */
 function canKeepBoundCopy(
   facet: PluginProviderFacet,
   externalUrl: string | undefined,
   staged: StagedFacet,
 ): boolean {
   if (staged.usable) return true;
+  // Drift or unqualified provenance keeps the installed copy (the session
+  // warns and uses it); it is never an implicit Update.
   return (
     facet.provenance !== undefined &&
     externalUrl !== undefined &&
@@ -365,6 +416,11 @@ function canKeepBoundCopy(
   );
 }
 
+/**
+ * Whether `candidate` stays inside one of the marketplace's checkouts once
+ * links are resolved: a downloaded listing never points a plugin's folder
+ * at another place on this computer.
+ */
 async function insideMarketplace(
   marketplace: Pick<MarketplaceInfo, 'installLocation' | 'providerStatus'>,
   candidate: string,
@@ -388,6 +444,7 @@ async function installedFacet(
   facet: PluginProviderFacet,
   marketplace: Pick<MarketplaceInfo, 'installLocation' | 'providerStatus'>,
 ): Promise<StagedFacet | null> {
+  // The cache, install and marketplace candidates may refer to one copy.
   const inspected = new Map<string, StagedFacet | null>();
   const budget = { entries: MAX_CONFINED_ENTRIES, bytes: MAX_STAGING_BYTES };
   const inspect = async (folder: string): Promise<StagedFacet | null> => {
@@ -425,6 +482,8 @@ async function installedFacet(
       !isPathInside(marketplace.installLocation, resolved)
     )
       return null;
+    // A relative source path stays inside the marketplace checkout once
+    // links are resolved too: a downloaded listing never points it out.
     if (!path.isAbsolute(facet.sourcePath)) {
       const [realMarketplace, realResolved] = await Promise.all([
         realpathOrNull(marketplace.installLocation),
@@ -451,6 +510,12 @@ async function installedFacet(
   return null;
 }
 
+/**
+ * A plugin row as each harness's session finds it on disk. `keepWithoutCopies`
+ * (serving rows, CAN-6817): a plugin whose every copy is gone is still
+ * staged, with no folders, so its harnesses read as removed; installing and
+ * checking treat it as not installed.
+ */
 export async function stagedPluginFrom(
   plugin: PluginInfo,
   marketplace: MarketplaceInfo,
@@ -476,6 +541,7 @@ export async function stagedPluginFrom(
   };
 }
 
+/** A plugin's row in a catalog, matched as the plugin cache matches names. */
 export function findCatalogPluginRow(
   marketplaces: readonly MarketplaceInfo[],
   item: { readonly marketplaceId: string; readonly pluginName: string },
@@ -489,10 +555,15 @@ export function findCatalogPluginRow(
   return marketplace && plugin ? { plugin, marketplace } : undefined;
 }
 
+/** Where one data root keeps its skills (the skill store's paths). */
 export interface SkillFolders {
+  /** `<data>/skills`. */
   readonly skillsRoot: string;
+  /** The bundled skills folder, or `undefined` when there is none. */
   readonly bundledSkillsRoot: string | undefined;
+  /** Whether a source id names the bundled skills. */
   isBuiltinSourceId(sourceId: string): boolean;
+  /** One installed (non-bundled) skill's folder. */
   skillDir(sourceId: string, skillName: string): string;
 }
 
@@ -504,6 +575,7 @@ async function realpathOrNull(target: string): Promise<string | null> {
   }
 }
 
+/** The real path of `candidate` when it lies inside `root`, links resolved. */
 async function canonicalInside(
   root: string,
   candidate: string,
@@ -519,6 +591,11 @@ async function canonicalInside(
     : null;
 }
 
+/**
+ * An installed skill as each harness's session finds it: its folder inside
+ * the skills root (holding `SKILL.md`), and the canonical folder a Cursor
+ * session copies (every link resolved, still inside the root).
+ */
 export async function stagedSkillFrom(
   folders: SkillFolders,
   item: { readonly sourceId: string; readonly skillName: string },
@@ -535,6 +612,9 @@ export async function stagedSkillFrom(
   if (skillDir === skillsRoot || !isPathInside(skillsRoot, skillDir))
     return undefined;
   if (!(await exists(path.join(skillDir, 'SKILL.md')))) return undefined;
+  // Every harness reads the folder only while it stays inside the skills
+  // root once links are resolved; a Cursor-family session copies the
+  // canonical folder itself.
   const canonical = await canonicalInside(skillsRoot, skillDir);
   const inside =
     canonical !== null && canonical !== (await realpathOrNull(skillsRoot));
@@ -545,6 +625,7 @@ export async function stagedSkillFrom(
   };
 }
 
+/** One staged item from a catalog snapshot and a data root's skill folders. */
 export async function stagedItemFrom(
   item: HarnessInstallItemRef,
   catalog: () => Promise<readonly MarketplaceInfo[] | undefined>,
@@ -559,6 +640,11 @@ export async function stagedItemFrom(
     : stagedPluginFrom(row.plugin, row.marketplace);
 }
 
+/**
+ * One instruction, including every entry of a resync, shares the digest of
+ * each canonical folder. Cache failures too, so another harness cannot
+ * restart an over-budget walk. Version lookup remains facet-specific.
+ */
 export function createFreshHarnessCopyReader(): (
   copy: HarnessCopy,
 ) => Promise<HarnessCopyFacts> {
@@ -577,6 +663,7 @@ export function createFreshHarnessCopyReader(): (
   };
 }
 
+/** A served row may reuse a recent digest and ignore an unreadable copy. */
 export async function readHarnessCopyFacts(
   copy: HarnessCopy,
 ): Promise<HarnessCopyFacts | undefined> {
@@ -593,6 +680,7 @@ async function copyFacts(
   try {
     const named = (await loadPluginManifestAt(copy.folder, copy.provider))
       ?.version;
+    // A record keeps a short version string, never a manifest's whole value.
     version =
       typeof named === 'string' && named.trim() && named.length <= 128
         ? named

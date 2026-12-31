@@ -1,3 +1,8 @@
+/**
+ * E2E-only render faults, so UI automation exercises real boundary containment
+ * rather than a story of the fallback. Everything here is reached only through
+ * `__CANOPY_E2E__`-gated call sites, and production builds remove it.
+ */
 import { useSyncExternalStore } from 'react';
 
 export type RenderFaultTarget =
@@ -37,6 +42,7 @@ export function clearRenderFault(target?: RenderFaultTarget): void {
   notify();
 }
 
+/** Renders nothing until armed, then throws during render on every attempt. */
 export function RenderFaultProbe({
   target,
 }: {

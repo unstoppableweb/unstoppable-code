@@ -27,9 +27,15 @@ export type PackageRequirementAvailability = {
 
 export interface PipelinePackageReadinessHost {
   readonly dataRoot: string;
+  /** Reads the raw YAML text of a stored local user pipeline, or `null` if absent. */
   readonly readStoredPipelineText: (
     pipelineId: string,
   ) => Promise<string | null> | string | null;
+  /** Verifies a cached package directory against its digest, returning its manifest or `null`. */
+  readonly verifyCachedPackage?: (
+    packageDigest: string,
+  ) => Promise<PipelinePackageManifestV1 | null>;
+  /** Probes one environment requirement on this host. */
   readonly probeRequirement: (
     requirement: PipelinePackageEnvironmentRequirement,
   ) => Promise<PackageRequirementAvailability>;
@@ -69,6 +75,11 @@ async function readRegularFileBuffer(filePath: string): Promise<Buffer | null> {
   return readFile(filePath);
 }
 
+/**
+ * Read-only verification of a cached package directory under
+ * `<dataRoot>/pipeline-packages/v1/packages/<digest-body>`. Never writes or
+ * mutates the cache directory.
+ */
 export async function verifyCachedPipelinePackageReadOnly(
   dataRoot: string,
   digest: string,
@@ -150,6 +161,12 @@ function manifestCarriesPipeline(
   );
 }
 
+/**
+ * Computes readiness for a stored local pipeline's installed package.
+ * Strictly read-only: if the stored pipeline YAML or cached manifest no longer
+ * matches the install record, reports `{ status: 'ready', requirements: [], staleInstall: true }`
+ * without mutating the main-owned install ledger.
+ */
 export async function evaluatePipelinePackageReadiness(
   host: PipelinePackageReadinessHost,
   pipelineId: string,
@@ -175,10 +192,11 @@ export async function evaluatePipelinePackageReadiness(
       requirements: [],
     };
   }
-  const manifest = await verifyCachedPipelinePackageReadOnly(
-    host.dataRoot,
-    install.packageDigest,
-  );
+  const verify =
+    host.verifyCachedPackage ??
+    ((digest: string): Promise<PipelinePackageManifestV1 | null> =>
+      verifyCachedPipelinePackageReadOnly(host.dataRoot, digest));
+  const manifest = await verify(install.packageDigest);
   if (!manifest) {
     return {
       status: 'invalid',

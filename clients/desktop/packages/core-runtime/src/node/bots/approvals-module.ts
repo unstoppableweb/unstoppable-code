@@ -1,26 +1,13 @@
-import {
-  checkBotAppTool,
-  claimBotAppTool,
-  type BotAppToolCall,
-  type BotAppToolRules,
-  type BotApprovedToolClaim,
-} from './app-tool-check';
-import { checkBotTool, type BotToolSources } from './tool-check';
 import { join } from 'node:path';
 import {
   BOT_APPROVAL_INSTRUCTION_DEFINITIONS,
   BOT_APPROVAL_QUERY_DEFINITIONS,
-  type BotToolCheckParams,
-  type BotToolCheckResult,
-  type BotTurnOrigins,
   type BotApprovalAnswerParams,
   type BotApprovalAnswerResult,
   type BotApprovalClaimParams,
   type BotApprovalClaimResult,
   type BotApprovalListParams,
   type BotApprovalListResult,
-  type BotApprovalRemoveRuleParams,
-  type BotApprovalRemoveRuleResult,
   type BotApprovalResolveParams,
   type BotApprovalResolveResult,
 } from '@canopy/protocol/canopy-core';
@@ -45,12 +32,9 @@ import type {
 
 export const BOT_APPROVALS_FILE_NAME = 'bot-approvals.json';
 export const BOT_MODE_EXCEPTIONS_FILE_NAME = 'bot-mode-exceptions.json';
-export const BOT_UPLOAD_RULES_FILE_NAME = 'bot-upload-rules.json';
 
 export interface CoreBotsApprovalsModuleOptions {
   readonly dataRoot: string;
-  readonly botTools?: BotToolSources;
-  readonly appToolRules?: BotAppToolRules;
   readonly isEnabled: () => boolean;
   readonly refreshEnabled?: () => Promise<boolean>;
   readonly deliverWatcherMessage: (
@@ -62,34 +46,22 @@ export interface CoreBotsApprovalsModuleOptions {
   };
   readonly now?: () => Date;
   readonly log?: (message: string, error?: unknown) => void;
+  /** The host's folder flush for durable writes (CAN-10870). */
   readonly syncDirectory?: (directoryPath: string) => Promise<void>;
-}
-
-export interface BotAppToolGate {
-  readonly check: (
-    call: BotAppToolCall,
-    turn: BotTurnOrigins,
-    signal: AbortSignal,
-  ) => Promise<BotToolCheckResult>;
-  readonly claim: (
-    request: Parameters<typeof claimBotAppTool>[0],
-    turn: BotTurnOrigins,
-    signal: AbortSignal,
-  ) => Promise<BotApprovedToolClaim>;
 }
 
 export interface CoreBotsApprovalsModuleResult {
   readonly module: RuntimeModule;
-  readonly appTools: BotAppToolGate;
   readonly store: BotApprovalStore;
-  readonly checkTool: (
-    params: BotToolCheckParams,
-    signal?: AbortSignal,
-    turn?: BotTurnOrigins,
-  ) => Promise<BotToolCheckResult>;
   readonly notices: BotApprovalNoticeDelivery;
 }
 
+/**
+ * CAN-10157 (Bot modes S6b): serves `core.bots.approvals.*` over the
+ * approvals store in `<dataRoot>/bot-approvals.json` and flushes its notices
+ * into the Bots' chats (R8). Each call is one locked store run; a store
+ * failure is a typed `unavailable`, never a grant.
+ */
 export function createCoreBotsApprovalsModule(
   options: CoreBotsApprovalsModuleOptions,
 ): CoreBotsApprovalsModuleResult {
@@ -99,7 +71,6 @@ export function createCoreBotsApprovalsModule(
   const store = createBotApprovalStore({
     filePath: join(options.dataRoot, BOT_APPROVALS_FILE_NAME),
     exceptionsFilePath: join(options.dataRoot, BOT_MODE_EXCEPTIONS_FILE_NAME),
-    uploadRulesFilePath: join(options.dataRoot, BOT_UPLOAD_RULES_FILE_NAME),
     now,
     log,
     ...(options.syncDirectory && { syncDirectory: options.syncDirectory }),
@@ -141,25 +112,6 @@ export function createCoreBotsApprovalsModule(
     }
   }
 
-  const checkTool = (
-    params: BotToolCheckParams,
-    signal?: AbortSignal,
-    turn?: BotTurnOrigins,
-  ): Promise<BotToolCheckResult> =>
-    serve(() => checkBotTool(params, options.botTools, store, signal, turn));
-
-  const appToolPorts = {
-    sources: options.botTools,
-    store,
-    rules: options.appToolRules ?? new Map(),
-  };
-  const appTools: BotAppToolGate = {
-    check: (call, turn, signal) =>
-      serve(() => checkBotAppTool(call, appToolPorts, turn, signal)),
-    claim: (request, turn, signal) =>
-      serve(() => claimBotAppTool(request, appToolPorts, turn, signal)),
-  };
-
   const module = defineRuntimeModule({
     name: 'core.bots.approvals',
     plane: 'core',
@@ -186,11 +138,7 @@ export function createCoreBotsApprovalsModule(
         ): Promise<BotApprovalListResult> =>
           serve(async () => {
             if (params.only === 'exceptions')
-              return {
-                approvals: [],
-                exceptions: await store.exceptions(),
-                uploadRules: await store.uploadRules(),
-              };
+              return { approvals: [], exceptions: await store.exceptions() };
             const chat = params.chat;
             const rows = await store.list();
             return {
@@ -206,8 +154,6 @@ export function createCoreBotsApprovalsModule(
           }),
       },
       instructions: {
-        'core.bots.approvals.checkTool': (params, context) =>
-          checkTool(params, context.signal),
         'core.bots.approvals.resolve': (
           params: BotApprovalResolveParams,
         ): Promise<BotApprovalResolveResult> =>
@@ -236,20 +182,15 @@ export function createCoreBotsApprovalsModule(
               ...(params.alwaysAllow === undefined
                 ? {}
                 : { alwaysAllow: params.alwaysAllow }),
-              ...(params.uploadFolder === undefined
-                ? {}
-                : { uploadFolder: params.uploadFolder }),
             });
+            // The notice is on disk with the answer; send it now. A failed
+            // send waits for the next flush (owner resubscribe, restart).
             if (result.kind === 'ok') void notices.flush();
             return result;
           }),
-        'core.bots.approvals.removeRule': (
-          params: BotApprovalRemoveRuleParams,
-        ): Promise<BotApprovalRemoveRuleResult> =>
-          serve(() => store.removeRule(params.rule)),
       },
       streams: {},
     },
   });
-  return { module, store, notices, checkTool, appTools };
+  return { module, store, notices };
 }

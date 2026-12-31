@@ -141,6 +141,8 @@ async function readWorkflowDraftRecovery(
       },
     };
   }
+  // A failed journal cleanup can leave the scope promoted. Reopening the
+  // saved workflow must still offer reconciliation until the claim is gone.
   const unresolved = await findUnresolvedCommittedImport({
     definitionId,
     owner: serializeWorkspaceContext(owner),
@@ -298,6 +300,7 @@ async function readVerifiedStagedSave(
   };
 }
 
+/** Adopt a staged save using its pinned core receipt and the loaded revision. */
 async function promoteReconciledStagedSave(
   request: ParsedWorkflowDraftReconciliationRequest,
   draft: Extract<DraftWorkflowState, { kind: 'staged' }>,
@@ -332,6 +335,7 @@ async function promoteReconciledStagedSave(
       '[workflow-draft-reconciliation] Could not retire the reconciled create intent',
       error,
     );
+    // Recovery can retire this intent using the durable promotion record.
     return;
   }
   await getDesktopCanopyRuntime()
@@ -378,6 +382,11 @@ async function settleReconciledImport(
     .catch(() => undefined);
 }
 
+/**
+ * Main-verified transition clearing `interruptedUpsertConflict` on a promoted
+ * workflow draft once the editor has reloaded the live stored workflow
+ * (CAN-8244 phase 02a). Keeps `promotedRevision` strictly immutable.
+ */
 export async function acknowledgeWorkflowDraftReconciliationForRenderer(
   value: unknown,
   options: {
@@ -431,6 +440,11 @@ export async function acknowledgeWorkflowDraftReconciliationForRenderer(
     stillSelected();
   };
 
+  // Serialize against workflow definition writes on `request.definitionId`
+  // and revalidate both workspace selection and the live stored revision at
+  // the atomic registry commit point (`beforeCommit` / `beforeInstall`) so a
+  // stale owner switch or concurrent revision advance aborts before disk
+  // install and leaves the conflict latch intact.
   const acknowledged = await withPipelineScheduleGuard(
     request.definitionId,
     () =>

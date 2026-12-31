@@ -1,14 +1,26 @@
+/**
+ * Requests that a chat composer append plain text. Selection emitters target a
+ * specific tab so exactly one live composer accepts the text; untargeted
+ * requests remain supported for backwards-compatible visible-composer flows.
+ */
 export const INSERT_CHAT_TEXT_EVENT = 'canopy:insert-chat-text';
 
 export interface InsertChatTextDetail {
   text: string;
   targetTabId?: string;
   targetChatId?: string;
+  /** Draft-staging insertion: persist the live draft before acknowledging it. */
   stagingId?: string;
+  /**
+   * Handoff delivery (CAN-9556 Rule D2): merge the text into the draft the
+   * composer would save (its stash while it shows a recalled message), store
+   * that draft, and acknowledge only once it is stored. A composer that
+   * can't store it changes nothing and calls `markFailed`.
+   */
   persist?: boolean;
-  files?: readonly string[];
-  compact?: boolean;
+  /** Synchronous acknowledgement used by callers that need a draft fallback. */
   markHandled?: () => void;
+  /** A live editor refused acceptance; callers must not retry from a stale saved draft. */
   markFailed?: (error: unknown) => void;
 }
 
@@ -34,21 +46,6 @@ export function isInsertChatTextDetail(
     typeof value.persist !== 'boolean'
   )
     return false;
-  if (
-    'compact' in value &&
-    value.compact !== undefined &&
-    typeof value.compact !== 'boolean'
-  )
-    return false;
-  if (
-    'files' in value &&
-    value.files !== undefined &&
-    !(
-      Array.isArray(value.files) &&
-      value.files.every((file: unknown) => typeof file === 'string')
-    )
-  )
-    return false;
   if (!('text' in value) || typeof value.text !== 'string') return false;
   if (
     'targetTabId' in value &&
@@ -70,6 +67,13 @@ export function isInsertChatTextDetail(
   );
 }
 
+/**
+ * Whether a web composer takes an insert request (CAN-6801). One that takes
+ * only its own chat's requests (a cloud composer) takes those naming
+ * `chatId`; any other takes a request naming its chat or none. `chatId` is
+ * the chat the composer inserts for, which a host that keys its drafts by
+ * something else can name on its own.
+ */
 export function insertChatTextIsFor(
   detail: InsertChatTextDetail,
   composer: {
@@ -86,6 +90,16 @@ export function insertChatTextIsFor(
   );
 }
 
+/**
+ * Hands `text` to the composer of the chat `chatId` names (CAN-6801), as an
+ * unsaved queued edit's Restore does. Answers whether a live composer took
+ * it: when none did, the caller keeps the text where it is. Empty text has
+ * nothing to restore and is never sent, so a cleared edit never brings back
+ * a draft's old text.
+ *
+ * Desktop composers match the request by tab and web composers by chat; a
+ * chat's tab id is its chat id, so both are set.
+ */
 export function requestChatComposerText(input: {
   readonly chatId: string;
   readonly text: string;

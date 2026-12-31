@@ -19,18 +19,6 @@ import {
   normalizeMcpServerFile,
   type McpServerFile,
 } from '@canopy/execution-engine/types/mcp-servers';
-import {
-  readMcpServerVaultSlots,
-  type McpServerVaultSlots,
-} from '@canopy/protocol/mcp-servers';
-import { mcpServerHasUnfilledVaultSlot } from '@canopy/core-runtime/node/catalog/mcp-server-security';
-import {
-  buildClaudeMcpServerConfig,
-  standaloneMcpMarkedSlots,
-  type PendingStandaloneMcpServer,
-  type PendingStandaloneMcpServers,
-} from './standalone-mcp-values';
-import { MCP_SERVER_PROBE_SECRETS_UNAVAILABLE_REPAIR } from '@canopy/core-runtime/node/execution-secrets';
 import { sanitizeEnvVars } from '@canopy/execution-engine/lib/mcp-security';
 import { isPathInside } from '@canopy/execution-engine/node/lib/path-safety';
 import { createLocalCapabilityRoot } from '../codex-runtime/capability-root';
@@ -66,9 +54,13 @@ export interface ResolvedPluginRuntime {
   sdkPlugins: SdkPluginConfig[];
   selectedCapabilityRoots: CodexSelectedCapabilityRoot[];
   mcpServers: Record<string, unknown>;
+  /**
+   * For a Codex session, where each plugin server in `mcpServers` came from
+   * (CAN-6168): its plugin, its name there, and the declaration as read,
+   * which `owner.mcp.bind` names by its content hash.
+   */
   codexPluginMcpSources?: Record<string, CodexPluginMcpSource>;
   claudeModAdmission?: ClaudeModAdmissionLaunch;
-  pendingStandaloneMcpServers?: PendingStandaloneMcpServers;
   opencodePlugins?: ResolvedPluginPath[];
   opencodeSkills?: ResolvedSkill[];
 }
@@ -90,7 +82,6 @@ export interface ResolvePluginsOptions {
   claudeModAdmissionContext?: ClaudeModAdmissionContext;
   claudeModAdmissionCwd?: string;
   claudeModAdmissionSettingSources?: readonly SettingSource[];
-  standaloneMcpValues?: 'skip' | 'defer';
 }
 
 interface ResolvedPluginPath {
@@ -136,10 +127,14 @@ function selectedClaudePluginInput(
   const pluginName = isSafeClaudePluginPart(plugin.pluginName)
     ? plugin.pluginName
     : `local-${index + 1}`;
+  // The same id rules as consent, so a catalog id such as `curated/cloud`
+  // keeps its marketplace.
   const catalogId = `${pluginName}@${plugin.marketplaceId}`;
   if (!marketplace || !isClaudeModPluginId(catalogId)) {
     return { pluginId: `${pluginName}@inline`, installPath: plugin.pluginPath };
   }
+  // Consent for a natively installed plugin is keyed by the marketplace's
+  // registered name; the digest check still compares this exact copy.
   const consentId = claudeMarketplaceNames(marketplace)
     .map((name) => `${pluginName}@${name}`)
     .find(
@@ -242,6 +237,42 @@ function getMcpServerFilePath(serverId: string): string {
   );
 }
 
+function buildClaudeMcpServerConfig(
+  file: McpServerFile,
+  configId: string,
+): Record<string, unknown> | null {
+  const definition = file.server.definition;
+  const config = file.server.configs.find((entry) => entry.id === configId);
+  if (!config?.enabled) {
+    return null;
+  }
+  if (definition.type === 'http') {
+    if (!definition.url) {
+      return null;
+    }
+    return {
+      type: 'http',
+      url: definition.url,
+      headers: {
+        ...(definition.headers ?? {}),
+        ...(config.extraHeaders ?? {}),
+        ...(config.authToken
+          ? { Authorization: `Bearer ${config.authToken}` }
+          : {}),
+      },
+    };
+  }
+  if (!definition.command) {
+    return null;
+  }
+  return {
+    type: 'stdio',
+    command: definition.command,
+    args: [...(definition.args ?? []), ...(config.extraArgs ?? [])],
+    env: config.envVars,
+  };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -338,6 +369,11 @@ function codexMcpToolPolicy(
   };
 }
 
+/**
+ * A plugin stdio server's declared `cwd`, resolved against the plugin root
+ * after `${CLAUDE_PLUGIN_ROOT}` expansion; an undeclared `cwd` is the root.
+ * The delegation matcher must resolve it identically, so it is shared.
+ */
 export function resolvePluginServerCwd(
   cwd: unknown,
   pluginPath: string,
@@ -351,6 +387,24 @@ export function resolvePluginServerCwd(
     : path.resolve(pluginPath, expanded);
 }
 
+/**
+ * Codex starts a plugin's stdio server in its declared `cwd`. The Claude CLI
+ * and Cursor's ACP transport have no such field and start the server in the
+ * chat's working directory instead, so a script path written relative to the
+ * plugin directory only resolves on Codex. Making it absolute lets the same
+ * definition start on every harness. A non-absolute arg is rewritten only
+ * when it names an existing *file* under `cwd`: `./mcp/server.mjs`, a bare
+ * `server.mjs`, or a Windows-style `.\\server.mjs` (`path.resolve` understands
+ * the backslash form on Windows only; elsewhere it stays as written). A
+ * directory is never a script, so a module or subcommand name that matches
+ * one (`python -m mcp` with an `mcp/` package) stays as written, and a bare
+ * name without an extension (`config`, `serve`) is treated as a positional
+ * literal even when a same-named file exists, because the manifest cannot
+ * tell the two apart. Flags never resolve to a file. Anything the filesystem
+ * refuses to stat (over-long segments, NUL bytes) is left as written rather
+ * than failing the whole resolution. The desktop resolver applies this for
+ * chat sessions.
+ */
 export function resolveCwdRelativePathArg(arg: string, cwd: string): string {
   if (arg === '' || path.isAbsolute(arg)) {
     return arg;
@@ -377,6 +431,7 @@ function resolveNativeCodexPluginMcpServers(
   servers: Record<string, unknown>;
   sources: Record<string, CodexPluginMcpSource>;
   hasMcpServers: boolean;
+  /** The plugin declares a server it turns off (`enabled: false`). */
   hasDisabledMcpServers: boolean;
 } {
   const rawServers = readPluginMcpConfigObjects(plugin);
@@ -418,6 +473,9 @@ function resolveNativeCodexPluginMcpServers(
     };
     if (typeof rawServer.command === 'string') {
       const rawEnv = isStringRecord(rawServer.env) ? rawServer.env : undefined;
+      // As Electron main builds it (CAN-6168): a script path written relative
+      // to a declared cwd is made absolute, naming the same file Codex would
+      // resolve, so the server's capability id is the same on every host.
       const declaredCwd =
         typeof rawServer.cwd === 'string'
           ? resolvePluginServerCwd(rawServer.cwd, plugin.pluginPath)
@@ -496,23 +554,16 @@ function resolveNativeCodexPluginMcpServers(
 function resolveStandaloneMcpServers(
   selections: ChatTabPluginSelections,
   warnings: string[],
-  values: 'skip' | 'defer',
-): {
-  servers: Record<string, unknown>;
-  pending?: PendingStandaloneMcpServers;
-} {
+): Record<string, unknown> {
   const result = Object.create(null) as Record<string, unknown>;
-  const names: string[] = [];
-  const pending = new Map<string, PendingStandaloneMcpServer>();
   const refs = selections.mcpServerRefs ?? [];
   for (const ref of refs) {
-    const filePath = getMcpServerFilePath(ref.serverId);
     let file: McpServerFile;
-    let vaultSlots: McpServerVaultSlots;
     try {
-      const parsed = readJson<unknown>(filePath);
-      file = normalizeMcpServerFile(parsed, ref.serverId);
-      vaultSlots = readMcpServerVaultSlots(parsed);
+      file = normalizeMcpServerFile(
+        readJson<unknown>(getMcpServerFilePath(ref.serverId)),
+        ref.serverId,
+      );
     } catch {
       warnings.push(`MCP server "${ref.serverId}" not found, skipping.`);
       continue;
@@ -536,51 +587,9 @@ function resolveStandaloneMcpServers(
       friendlyParts,
       identityParts: [ref.serverId, ref.configId],
     });
-    if (mcpServerHasUnfilledVaultSlot(file.server, vaultSlots)) {
-      const marked =
-        values === 'defer'
-          ? standaloneMcpMarkedSlots(
-              ref.serverId,
-              file,
-              ref.configId,
-              vaultSlots,
-            )
-          : undefined;
-      if (!marked) {
-        warnings.push(
-          `MCP server "${ref.serverId}" skipped: ${MCP_SERVER_PROBE_SECRETS_UNAVAILABLE_REPAIR}`,
-        );
-        continue;
-      }
-      if (marked.slots.length > 0) {
-        delete result[resolvedName];
-        names.push(resolvedName);
-        pending.set(resolvedName, {
-          name: resolvedName,
-          serverId: ref.serverId,
-          configId: ref.configId,
-          file,
-          purpose:
-            file.server.definition.type === 'http'
-              ? 'mcp.upstream.forward'
-              : 'harness.spawnEnv',
-          slots: marked.slots,
-          filePath,
-          ambiguous: marked.ambiguous,
-        });
-        continue;
-      }
-    }
-    pending.delete(resolvedName);
-    names.push(resolvedName);
     result[resolvedName] = config;
   }
-  return {
-    servers: result,
-    ...(pending.size > 0
-      ? { pending: { names, servers: [...pending.values()] } }
-      : {}),
-  };
+  return result;
 }
 
 function resolveFacetPath(
@@ -589,6 +598,7 @@ function resolveFacetPath(
   marketplace: MarketplaceInfo,
   warnings: string[],
 ): string | null {
+  // Resolve only the selected catalog snapshot, never a newer index binding.
   if (
     facet.cachePath &&
     fs.existsSync(facet.cachePath) &&
@@ -891,13 +901,33 @@ function selectUniqueCodexPlugins(
   return result;
 }
 
+/**
+ * A Codex session's plugin MCP servers and their sources, read as
+ * `resolvePlugins` reads them but with nothing projected or written
+ * (CAN-6168): the launch decides with it whether the daemon can serve them.
+ */
 export function resolveCodexPluginMcpServers(
   rawSelections: ChatTabPluginSelections,
 ): {
   mcpServers: Record<string, unknown>;
   codexPluginMcpSources: Record<string, CodexPluginMcpSource>;
+  /**
+   * A selected plugin reaches Codex only through a compatibility build
+   * (a Claude plugin, or a Codex compatibility facet), which in process
+   * builds and here would lose its MCP servers.
+   */
   compatibilityPlugins: boolean;
+  /**
+   * A selected plugin did not resolve here (not installed, or unknown). In
+   * process, a catalogued external plugin is installed first; here it would
+   * be silently missing.
+   */
   unresolvedPlugins: boolean;
+  /**
+   * A selected native plugin declares an MCP server it turns off. Electron
+   * main keeps that server in a Codex session's config, turned off, so the
+   * capability snapshot names it; this resolver leaves it out.
+   */
   disabledMcpServers: boolean;
 } {
   const selections = normalizeSelections(rawSelections);
@@ -951,12 +981,7 @@ export function resolvePlugins(
   const sdkPlugins: SdkPluginConfig[] = [];
   const selectedClaudePlugins: ClaudeModPluginInput[] = [];
   let selectedCapabilityRoots: CodexSelectedCapabilityRoot[] = [];
-  const standalone = resolveStandaloneMcpServers(
-    selections,
-    warnings,
-    options?.standaloneMcpValues ?? 'skip',
-  );
-  const mcpServers = standalone.servers;
+  const mcpServers = resolveStandaloneMcpServers(selections, warnings);
   const codexPluginMcpSources: Record<string, CodexPluginMcpSource> = {};
   const codexPluginsWithMcpServers = new Set<string>();
 
@@ -1118,7 +1143,9 @@ export function resolvePlugins(
       : options?.claudeModAdmissionContext;
   const settingSources =
     options?.claudeModAdmissionSettingSources ?? DEFAULT_CLAUDE_SETTING_SOURCES;
-  if (admissionContext) {
+  // Always decide while enabled: an inherited CLAUDE_CODE_PLUGIN_DIRS loads
+  // Mods even with no setting sources and no selected plugins.
+  if (admissionContext?.enabled) {
     const cwd = options?.claudeModAdmissionCwd;
     if (!cwd || !path.isAbsolute(cwd)) {
       throw new Error(
@@ -1215,9 +1242,6 @@ export function resolvePlugins(
     sdkPlugins: finalSdkPlugins,
     selectedCapabilityRoots,
     mcpServers,
-    ...(standalone.pending
-      ? { pendingStandaloneMcpServers: standalone.pending }
-      : {}),
     ...(purpose === 'codex-session' ? { codexPluginMcpSources } : {}),
     ...(claudeModAdmission ? { claudeModAdmission } : {}),
   };

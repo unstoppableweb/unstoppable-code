@@ -34,7 +34,6 @@ import {
 } from '@canopy/ui-shared/components';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import { PluginsIcon } from '@canopy/ui-shared/icons';
-import { CAPABILITY_REMOVE_LABEL } from '@canopy/ui-app/capability';
 import { DialogModal } from '../shared/DialogModal';
 import { ModelPicker } from '../chat/ModelPicker';
 import { ChatPluginsModal } from '../chat/ChatPluginsModal';
@@ -45,7 +44,9 @@ import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import { DesktopErrorBanner } from '../shared/DesktopErrorBanner';
 
 interface AgentModelModalProps {
+  /** The Agent being edited, or `null` when creating a new one. */
   agent: AgentModelDefinition | null;
+  /** All existing local Agents, used for duplicate-name validation. */
   existingAgents: AgentModelDefinition[];
   onClose: () => void;
   onSave: (request: SaveAgentModelRequest) => Promise<void>;
@@ -69,6 +70,9 @@ const BASE_MODEL_IS_AGENT = 'Default model cannot be another model preset.';
 const INSTRUCTIONS_TOO_LONG = 'Instructions are too long.';
 
 function byteLength(value: string): number {
+  // UTF-8 byte length computed without `TextEncoder` (which is not present in
+  // every jsdom test environment). Matches the byte count the shared-Agent
+  // validators use for the instructions limit.
   let bytes = 0;
   for (let i = 0; i < value.length; i += 1) {
     const code = value.codePointAt(i) ?? 0;
@@ -80,6 +84,7 @@ function byteLength(value: string): number {
       bytes += 3;
     } else {
       bytes += 4;
+      // A code point above 0xffff consumed a surrogate pair.
       i += 1;
     }
   }
@@ -101,6 +106,16 @@ function normalizeEditableSlug(value: string): string {
     .replace(/^_+/, '');
 }
 
+/**
+ * Create/edit modal for a custom Agent model.
+ *
+ * The Agent model ID is stable: on create the modal previews the derived
+ * `agent_model_*` id (recomputed live from the name) and on edit it shows the
+ * existing id read-only — renaming never changes it. The base-model picker
+ * (the shared {@link ModelPicker} with `hideAgents`) lists only real provider
+ * models (including Cursor) and never another Agent; the validator also
+ * rejects an Agent base model that only persisted state could produce.
+ */
 export function AgentModelModal({
   agent,
   existingAgents,
@@ -138,6 +153,10 @@ export function AgentModelModal({
     [agent?.id, isEdit, modelIdSlug],
   );
 
+  // Flattened display chips for the selected plugins, mirroring the hook action
+  // editor's "selected plugins below the control" pattern. Labels are derived
+  // straight from the refs (no catalog lookup) so the list works offline; each
+  // chip removes only its own entry.
   const pluginChips = useMemo(() => {
     const chips: {
       key: string;
@@ -292,6 +311,8 @@ export function AgentModelModal({
     const previousProvider = baseModel ? getProviderForModel(baseModel) : null;
     const nextProvider = nextModel ? getProviderForModel(nextModel) : null;
     setBaseModel(nextModel);
+    // The default model's provider is unknown until a chat starts, so plugins
+    // are kept and judged against the resolved route at run time.
     if (previousProvider && nextProvider && previousProvider !== nextProvider) {
       setPluginSelections(createEmptySelections());
     }
@@ -320,6 +341,7 @@ export function AgentModelModal({
       setSubmitting(false);
       const appError = toAppError(resolveClientAppError(err));
       if (!appError) return;
+      // The dialog stays open with the entered values.
       setSubmitError(
         inlineFailure(
           appError,
@@ -340,6 +362,7 @@ export function AgentModelModal({
       dataTestId="agent-model-modal"
     >
       <div className="flex flex-col gap-4">
+        {/* Name */}
         <FormField
           id={nameFieldId}
           label="Name"
@@ -359,6 +382,7 @@ export function AgentModelModal({
           )}
         </FormField>
 
+        {/* Model ID */}
         <FormField
           id={modelIdFieldId}
           label="Model ID"
@@ -395,6 +419,7 @@ export function AgentModelModal({
           }
         </FormField>
 
+        {/* Default model */}
         <Fieldset
           gap="control"
           legend={<span className={FORM_FIELD_LABEL_CLASS}>Default model</span>}
@@ -407,6 +432,7 @@ export function AgentModelModal({
                 checked={inheritsDefaultModel}
                 disabled={submitting}
                 onChange={(): void => {
+                  // A radio row: pressing the selected row changes nothing.
                   if (!inheritsDefaultModel) {
                     handleBaseModelChange(AGENT_DEFAULT_BASE_MODEL);
                   }
@@ -434,6 +460,12 @@ export function AgentModelModal({
                 label="Specific model"
               />
             </ChoiceList>
+            {/*
+            Only real provider base models are offered. The Agents group is
+            hidden (`hideAgents`) because a custom Agent cannot use another
+            Agent as its base (isBaseModelSelectableForAgent / the validator
+            enforce this).
+          */}
             {!inheritsDefaultModel && (
               <div className="flex flex-col gap-1.5">
                 <Surface
@@ -474,6 +506,7 @@ export function AgentModelModal({
           )}
         </Fieldset>
 
+        {/* Instructions */}
         <FormField
           id={instructionsFieldId}
           label="Instructions"
@@ -493,6 +526,7 @@ export function AgentModelModal({
           )}
         </FormField>
 
+        {/* Plugins */}
         <Stack gap="inline">
           <Stack gap="tight">
             <span className={`block ${FORM_FIELD_LABEL_CLASS}`}>Plugins</span>
@@ -549,6 +583,7 @@ export function AgentModelModal({
           className=""
         />
 
+        {/* Footer */}
         <div className="flex justify-end gap-2">
           <Button size="compact" onClick={onClose} disabled={submitting}>
             Cancel
@@ -576,7 +611,6 @@ export function AgentModelModal({
           }}
           onClose={(): void => setPluginsModalOpen(false)}
           effectiveProviderType={baseProvider}
-          notFoundRemoveLabel={CAPABILITY_REMOVE_LABEL}
         />
       )}
     </DialogModal>

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { WorkEntryRegistryCodecRow } from './codec';
 
+/** The identity every registry row carries; hosts add display fields. */
 export interface WorkEntryRegistryRow {
   id: string;
   createdAt: string;
@@ -9,9 +10,19 @@ export interface WorkEntryRegistryRow {
 export interface WorkEntryRegistryFile<Row extends WorkEntryRegistryRow> {
   version: 1;
   entries: Row[];
+  /**
+   * Durable evidence that a custom Bot's first Task committed, kept after
+   * that row is removed. Every writer carries it forward unchanged.
+   */
   firstTaskCommitted?: true;
 }
 
+/**
+ * An opaque value that changes when the registry's membership, row identity
+ * or order changes. Display fields (titles, pins, summaries, touches) are
+ * excluded so routine writes never conflict. Computed from content and never
+ * stored: the codec drops unknown top-level fields.
+ */
 export function workEntryRegistryRevision(
   rows: readonly WorkEntryRegistryRow[],
 ): string {
@@ -28,6 +39,8 @@ interface WorkEntryReuseRow extends WorkEntryRegistryRow {
   summary?: WorkEntryRegistryCodecRow['summary'];
 }
 
+/** Bind inspection to ordered reuse facts. Background touches and summary
+ * refreshes can advance while desktop checks layout and history. */
 export function workEntryReuseFingerprint(
   rows: readonly WorkEntryReuseRow[],
 ): string {
@@ -39,7 +52,7 @@ export function workEntryReuseFingerprint(
     row.status,
     row.createdBy,
     row.hasUserChanges,
-    (row.summary?.chatCount ?? 0) > 1,
+    row.summary?.chatCount,
     row.summary?.lastMessageAt !== undefined,
   ]);
   return createHash('sha256').update(JSON.stringify(facts)).digest('hex');
@@ -57,6 +70,10 @@ export class WorkEntryRegistryRevisionConflictError extends Error {
   }
 }
 
+/**
+ * A reorder whose ids are not every registry row exactly once. It keeps the
+ * plain `Error` name, so an IPC caller reads the same text it always has.
+ */
 export class WorkEntryReorderMismatchError extends Error {
   public constructor() {
     super('Work entry reorder does not match entries');

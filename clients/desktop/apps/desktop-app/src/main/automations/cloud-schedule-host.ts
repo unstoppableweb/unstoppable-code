@@ -1,3 +1,9 @@
+/**
+ * What a move of a workflow schedule to the cloud reads on this computer
+ * (CAN-6917, cloud pipelines CP-47): the GitHub repository and branch the
+ * schedule's project and task run in, to find the matching cloud project and
+ * task, and the reviewed version of a shared workflow.
+ */
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/desktop-shared/types';
 import type {
   AutomationAction,
@@ -19,6 +25,7 @@ import type { LocalSchedulePlace } from './cloud-schedule-destinations';
 
 type PipelineAction = Extract<AutomationAction, { type: 'worktree_pipeline' }>;
 
+/** The folder a project-level run of `repoId` works in; null for none. */
 function projectFolder(
   workspace: SidebarItem,
   repoId: string | undefined,
@@ -82,6 +89,7 @@ async function localPlace(
   };
 }
 
+/** Main's host: this computer's projects, and the shared catalog. */
 export const DESKTOP_CLOUD_SCHEDULE_HOST: CloudScheduleHost = {
   localPlace,
   async pinnedSharedDocument(

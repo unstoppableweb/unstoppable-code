@@ -5,37 +5,46 @@ const FORBIDDEN_CHAT_INPUT_FIELDS = [
   'resumesUserMessageId',
   'interruptedTurns',
   'agentSent',
+  // Main-owned (CAN-8335): only main marks another computer's input, and
+  // names it only from this computer's own pairing record (CAN-7947).
   'remoteInput',
   'legacyCodexEffort',
   'remoteSenderLabel',
+  // Main marks a tracked plan's Execute when it admits it (CAN-8826).
   'queuedPlanImplementation',
   'agentSenderProvenance',
   'agentSendSetup',
   'agentSteeringActor',
   'delegationNoticeBatchId',
+  // Host-issued managed delegation delivery identity: only the delegation
+  // service creates these rows.
   'managedDelegationDeliveryId',
   'internalRow',
   'consolidatedWatcherUserMessageIds',
   'watcherPartSnapshots',
   'turnOverride',
   'automationDispatch',
+  // Main-only: voice mode's quick turns (lookup handoffs).
   'quickTurn',
+  // Main-only (CAN-7735): only main's own retry classifies itself.
   'systemInitiation',
   'nativeAutomationRunInputId',
   'nativeAutomationScheduleId',
+  // Main-only: who started the turn, for completion notifications.
   'turnSource',
+  // Main-only (CAN-10162): an automation run's Bot mode origins.
   'botModeOrigins',
-  'botModeOriginsUnrecorded',
-  'scopedCaller',
-  'voiceHandoff',
-  'continuesAutomated',
   'executionHarnessChoice',
+  // Main-owned provider-switch state (CAN-6445): a caller must not pick which
+  // parked session resumes or force a seed.
   'providerSessions',
   'providerSwitchSeedPending',
 ] as const;
 
+/** hiddenContext kinds only main creates; untrusted ingress refuses them. */
 const MAIN_ONLY_HIDDEN_CONTEXT_KINDS: ReadonlySet<unknown> = new Set([
   'agent-sender-context',
+  // CAN-10119: main resolves an attached live share message itself.
   'live-share-quote',
 ]);
 
@@ -63,6 +72,18 @@ function inspectAuthoritativeFields(value: Record<string, unknown>): void {
   }
 }
 
+/**
+ * Reject main-authored attribution and delivery identity only at authoritative
+ * chat input locations.
+ * This deliberately does not recursively inspect arbitrary JSON (for example,
+ * tool-result blocks, attachment metadata, or body data), where these property
+ * names may be ordinary user content.
+ *
+ * Known request locations include direct send/request fields, chat command
+ * seeds and fork destinations, direct persisted-message fields, and the
+ * request payloads in a persisted input-delivery ledger. Ordinary comment and
+ * watcher hidden contexts remain valid.
+ */
 export function assertUntrustedChatInput(value: unknown): void {
   if (!isRecord(value)) return;
 
@@ -131,10 +152,14 @@ export function assertUntrustedChatInput(value: unknown): void {
 
   inspectAuthoritativeFields(value);
 
+  // A standalone persisted tab is a supported caller shape (including the
+  // parent-owned persistedChatTabFromCreateCommand boundary).
   if (typeof value.id === 'string' && Array.isArray(value.messages)) {
     inspectTab(value);
   }
 
+  // Public request/envelope wrappers are traversed only through their known
+  // request-bearing fields. Never descend into arbitrary nested payload data.
   inspectRequest(value.payload);
   inspectCommand(value.command);
   inspectTab(value.seedTab);

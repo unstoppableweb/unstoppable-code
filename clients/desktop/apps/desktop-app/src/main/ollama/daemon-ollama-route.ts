@@ -37,6 +37,14 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 import { getEnhancedEnv, getLoginShellPath } from '../pipelines/config-paths';
 
+/**
+ * Electron main's local Ollama server on core-daemon (CAN-9909 P1). The
+ * daemon is the one writer of the managed `ollama serve` process, its port
+ * and the model cache, on macOS, Linux and Windows, over main's proven peer.
+ * Nothing runs in process: an unreachable or latched daemon throws
+ * {@link OllamaDaemonUnavailableError} with nothing sent, and a call already
+ * sent is never replayed.
+ */
 export const DAEMON_OLLAMA_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -58,6 +66,7 @@ export function selectDaemonOllama(): boolean {
   );
 }
 
+/** The daemon could not take the call; nothing was sent. */
 export class OllamaDaemonUnavailableError extends Error {
   constructor() {
     super(
@@ -67,6 +76,7 @@ export class OllamaDaemonUnavailableError extends Error {
   }
 }
 
+/** The daemon connection dropped after the call was sent. */
 export class OllamaDaemonUnconfirmedError extends Error {
   constructor() {
     super(
@@ -76,6 +86,7 @@ export class OllamaDaemonUnconfirmedError extends Error {
   }
 }
 
+/** A refusal the daemon's Ollama service raised, with its own copy and code. */
 export class OllamaDaemonRefusal extends Error {
   constructor(
     message: string,
@@ -87,8 +98,10 @@ export class OllamaDaemonRefusal extends Error {
   }
 }
 
+/** Main-local refusal code (never on the wire): app quit has begun. */
 export const OLLAMA_QUITTING_CODE = 'core.ollama.quitting';
 
+/** The operations that may start the managed server (R5-1's fenced set). */
 const START_CAPABLE: ReadonlySet<string> = new Set([
   'core.ollama.models.refresh',
   'core.ollama.model.install',
@@ -98,10 +111,16 @@ const START_CAPABLE: ReadonlySet<string> = new Set([
 
 let ollamaQuitting = false;
 
+/**
+ * App quit began (Run 6 R6-E). Set synchronously as quit's first step; from
+ * then on main sends no call that may start a server, including a
+ * port-not-reserved retry already past its first send.
+ */
 export function markOllamaQuitting(): void {
   ollamaQuitting = true;
 }
 
+/** Refuses a start-capable call once app quit began; nothing is sent. */
 export function assertOllamaStartAllowed(operation: string): void {
   if (ollamaQuitting && START_CAPABLE.has(operation))
     throw new OllamaDaemonRefusal(
@@ -114,6 +133,11 @@ function noteUnavailable(operation: string, reason: string): void {
   logMainProcessWarn('Ollama operation unavailable', { operation, reason });
 }
 
+/**
+ * The `_execution` for one call: the environment main's in-process server
+ * started with. Built inside the call and passed straight to the client;
+ * never cached, persisted or logged.
+ */
 function ollamaExecution(): CanopyHostExecution | undefined {
   const childEnvironment: Record<string, string> = {};
   for (const [key, value] of Object.entries(
@@ -128,6 +152,14 @@ function ollamaExecution(): CanopyHostExecution | undefined {
   return parsed.success ? parsed.data : undefined;
 }
 
+/**
+ * Where main's own process would look for Ollama (Run 6 R6-A): its
+ * login-shell PATH (awaited at startup before Ollama detection, refreshed in
+ * the background) and its own OLLAMA_EXECUTABLE / <BRAND>_OLLAMA_BINARY_PATH.
+ * Read per call from main's process only, never from saved user settings
+ * (`getEnhancedEnv({ environment })`), so those still can't choose the
+ * executable. Never cached, persisted or logged.
+ */
 function ollamaDiscovery(): CoreOllamaDiscovery | undefined {
   const named = (value: string | undefined): string | null =>
     value !== undefined && value.trim().length > 0 ? value : null;
@@ -139,6 +171,7 @@ function ollamaDiscovery(): CoreOllamaDiscovery | undefined {
   return parsed.success ? parsed.data : undefined;
 }
 
+/** Main's daemon session, seen through the Ollama definitions only. */
 type OllamaDaemonClient = Pick<
   CanopyClient<
     typeof CORE_OLLAMA_QUERY_DEFINITIONS,
@@ -181,6 +214,11 @@ async function acquireSession(operation: string): Promise<OllamaDaemonClient> {
   return session;
 }
 
+/**
+ * `quitting`: app quit's `core.ollama.shutdown` is still tried while the
+ * daemon's health latch is set, as main's in-process service always stopped
+ * its server at quit; a daemon that can't take it refuses as before.
+ */
 async function connect(
   operation: string,
   quitting = false,
@@ -213,6 +251,8 @@ async function runOnDaemon<T>(
 ): Promise<T> {
   assertOllamaStartAllowed(operation);
   const session = await connect(operation, quitting);
+  // Checked again with no await before the send: quit may have begun while
+  // the session was acquired.
   assertOllamaStartAllowed(operation);
   try {
     return await call(session);
@@ -236,6 +276,10 @@ async function runOnDaemon<T>(
   }
 }
 
+/**
+ * The operations that run with main's child environment (`_execution`) and
+ * main's discovery inputs (`discovery`): each may detect the installation.
+ */
 const WITH_EXECUTION: ReadonlySet<string> = new Set([
   'core.ollama.state.get',
   'core.ollama.models.refresh',
@@ -257,6 +301,7 @@ function executionOption(operation: string): {
   return execution ? { execution } : {};
 }
 
+/** `params` with main's discovery inputs, for the operations that take them. */
 function withDiscovery<P extends object>(operation: string, params: P): P {
   if (!WITH_EXECUTION.has(operation)) return params;
   const discovery = ollamaDiscovery();
@@ -279,18 +324,15 @@ export function queryOllamaOnDaemon<K extends CoreOllamaQueryName>(
 export function instructOllamaOnDaemon<K extends CoreOllamaInstructionName>(
   operation: K,
   params: CoreOllamaInstructionParams<K>,
-  assertCanSend?: () => void,
 ): Promise<CoreOllamaInstructionResult<K>> {
   return runOnDaemon(
     operation,
-    (session) => {
-      assertCanSend?.();
-      return session.instruction(
+    (session) =>
+      session.instruction(
         operation,
         withDiscovery(operation, params),
         executionOption(operation),
-      );
-    },
+      ),
     operation === 'core.ollama.shutdown',
   );
 }
@@ -298,9 +340,15 @@ export function instructOllamaOnDaemon<K extends CoreOllamaInstructionName>(
 const REATTACH_MIN_MS = 500;
 const REATTACH_MAX_MS = 30_000;
 
+/**
+ * Follows `core.ollama.events` while main runs. Each (re)attach calls
+ * `onAttached` so the caller reads the state again; a dropped stream
+ * reattaches with backoff. Never falls back to anything in process.
+ */
 export function followOllamaEventsOnDaemon(handlers: {
   readonly onItem: (item: CoreOllamaEventsItem) => void;
   readonly onAttached: () => void;
+  /** The stream dropped; items may be missed until the next `onAttached`. */
   readonly onDetached?: () => void;
 }): () => void {
   let closed = false;
@@ -331,6 +379,8 @@ export function followOllamaEventsOnDaemon(handlers: {
     void connect(EVENTS)
       .then(async (session) => {
         if (closed) return;
+        // A session that ended while it attached is retried, never dropped:
+        // main keeps following for as long as it runs.
         if (session.signal.aborted) {
           scheduleReattach();
           return;

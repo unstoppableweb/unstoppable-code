@@ -28,6 +28,16 @@ import { joinClassNames } from './join-class-names';
 import { MemberAvatar } from './MemberAvatar';
 import { memberProfileHref } from './profile-links';
 
+/*
+ * A feed card's chrome and the plain cards that need nothing beyond it,
+ * without data reads or Markdown, kept apart from `team-feed-cards` so the
+ * Timeline's loading skeleton draws the same cards without loading the rest.
+ */
+
+/**
+ * Whether feed actors link to their organization member profile. A personal
+ * organization has no member profiles, so its feed renders actors as text.
+ */
 const FeedActorProfileLinksContext = createContext(true);
 export const FeedActorProfileLinksProvider =
   FeedActorProfileLinksContext.Provider;
@@ -37,10 +47,15 @@ export interface FeedCardShellProps {
   orgId: string;
   highlighted: boolean;
   icon: JSX.Element;
+  /** Resolved org member for the actor, when available (drives the avatar). */
   member?: OrganizationMember | null;
+  /** The bold lead line, e.g. "merged PR #42". */
   title: ReactNode;
+  /** Optional internal route rendered next to the title. */
   internalLink?: { href: string; label: string };
+  /** Optional external link rendered next to the title. */
   externalLink?: { href: string; label: string };
+  /** Emphasized treatment for notification-worthy items (run failures). */
   tone?: 'default' | 'danger';
   children?: ReactNode;
 }
@@ -176,12 +191,18 @@ function CopyPermalinkButton({
   const host = useSettingsHost();
 
   const copy = async (): Promise<void> => {
+    // Permalinks always name the web feed, even when copied from desktop.
     const origin = host.webOrigin();
+    // A rejected write (permissions / insecure context) stays quiet.
     await copyText(
       `${origin}/organization/${orgId}/feed/${encodeURIComponent(itemId)}`,
     );
   };
 
+  // The same capsule in both states, so focus stays on it: the circle with
+  // the link glyph, then the labelled "Copied" confirmation. One tooltip
+  // wraps both, so swapping them keeps the wrapper and focus; it stays quiet
+  // while "Copied" shows.
   return (
     <Tooltip label="Copy link to this activity" suppressed={copied}>
       {copied ? (

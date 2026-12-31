@@ -9,6 +9,15 @@ import {
 } from '@canopy/core-runtime/node/catalog/provider-launch';
 import { validateMarketplaceRepoInput } from '@canopy/core-runtime/node/catalog/plugin-write-security';
 
+/*
+ * CAN-9911: the provider `update` leg of the daemon's marketplace writes, as
+ * Electron main's updateClaudeMarketplace and upgradeCodexMarketplace run
+ * them, through the bundled CLIs. Explicit marketplace writes decline
+ * share-named sources before launch; `core.catalog.source.refresh` supplies
+ * `skipLfsSmudge` and `codexUpdateGuard` so Claude runs with Git LFS smudging
+ * off and Codex never fetches a share-named remote.
+ */
+
 async function text(stream?: NodeJS.ReadableStream): Promise<string> {
   let out = '';
   for await (const chunk of stream ?? []) out += String(chunk);
@@ -21,8 +30,11 @@ const errorText = (error: unknown): string =>
 export function createMarketplaceProviderUpdate(options: {
   readonly launcher: ProviderLaunchPort;
   readonly codex: CodexAdminClient;
+  /** Refresh's client: pins every other Git marketplace (S2). */
   readonly pinned?: (name: string) => CodexAdminClient;
+  /** CAN-9985: returns true when Claude's update must disable Git LFS smudge. */
   readonly skipLfsSmudge?: (name: string) => Promise<boolean>;
+  /** CAN-10103: returns an immediate Codex outcome when a share guard skips upgrade. */
   readonly codexUpdateGuard?: (
     name: string,
   ) => Promise<MarketplaceProviderOutcome | null>;
@@ -70,6 +82,7 @@ export function createMarketplaceProviderUpdate(options: {
       !('failure' in upgraded) &&
       (upgraded.selectedMarketplaces ?? []).includes(name) &&
       errors.length === 0;
+    // CAN-10103: a `local` registration has nothing for Codex to fetch.
     if (!accepted && /not configured as a Git marketplace/i.test(error))
       return { accepted: true, alreadySatisfied: true, marketplaceName: name };
     return {

@@ -15,10 +15,18 @@ import type {
 } from './suite';
 import { loadConformanceWorld, type ConformanceWorld } from './world';
 
+/**
+ * A host that serves managed delegation children a restricted surface
+ * (CAN-6302). Both surfaces are built through the host's real path over the
+ * same backend, so the suite can see that a refused call wrote nothing.
+ */
 export interface DelegatedChildConformanceHost<H> {
+  /** The surface a root chat of the world's current chat gets. */
   root: AgentActionSurface<H>;
+  /** The surface a delegated child with this grant gets. */
   child(grant: DelegatedChildGrant): AgentActionSurface<H>;
   call(identity: AgentConformanceCallIdentity): AgentActionCall<H>;
+  /** Every write the backend accepted so far: chats, posts, forks, stops. */
   writeCount(): number;
 }
 
@@ -33,6 +41,7 @@ const GRANTS: readonly [string, DelegatedChildGrant][] = [
   ['full-write', { writeGrant: 'full', nestedAllowed: false }],
 ];
 
+/** An action type no family classifies, as a newly added one would be. */
 const UNCLASSIFIED_TYPE = 'conformance.unclassified';
 
 function parseJson(text: string): unknown {
@@ -48,6 +57,7 @@ function errorCode(result: AgentActionToolResult): unknown {
   return at(parseJson(result.text), 'error', 'code');
 }
 
+/** The action types a surface's DispatchAction schema advertises. */
 function advertisedTypes<H>(surface: AgentActionSurface<H>): string[] {
   const dispatch = surface
     .toolDefinitions()
@@ -69,6 +79,7 @@ function toolKeys<H>(surface: AgentActionSurface<H>): AgentActionToolKey[] {
   return surface.toolDefinitions().map((definition) => definition.key);
 }
 
+/** Arguments that reach a tool past its schema, for the tools that need them. */
 function argsFor(key: AgentActionToolKey): unknown {
   switch (key) {
     case 'start_forked_agent':
@@ -123,6 +134,13 @@ function argsFor(key: AgentActionToolKey): unknown {
   }
 }
 
+/**
+ * The delegated child conformance suite: every action and tool a host offers
+ * is classified, and a child gets exactly what its grant allows. Refused
+ * calls answer `policy_blocked` and write nothing, an unclassified action is
+ * refused, and the child's tool list and DispatchAction schema leave out
+ * what it may not run.
+ */
 export function runDelegatedChildConformance<H>(
   t: AgentConformanceTestApi,
   makeHost: MakeDelegatedChildConformanceHost<H>,
@@ -171,6 +189,7 @@ export function runDelegatedChildConformance<H>(
             key === 'dispatch_action' ||
             delegatedChildAllows(agentActionCallEffect(key, {}), grant),
         );
+        // RequestSteering is a delegate's own tool, which no root has.
         checkEqual(
           toolKeys(child).filter((key) => key !== 'request_steering'),
           allowedTools,

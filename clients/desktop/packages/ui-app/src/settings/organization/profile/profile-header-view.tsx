@@ -10,8 +10,10 @@ import { MemberAvatar } from '../MemberAvatar';
 import { ROLE_LABEL } from '../team-role-label';
 import type { ProfileEditTarget } from './use-profile-editor';
 
+/** What an editable header draws in place of its avatar and name. */
 export interface ProfileHeaderEditor {
   readonly mode: ProfileEditTarget['mode'];
+  /** The avatar and name controls, around the role badge and the meta. */
   readonly render: (parts: {
     readonly roleBadge: ReactNode;
     readonly meta: ReactNode;
@@ -30,6 +32,13 @@ function formatMemberSince(iso: string): string {
   });
 }
 
+/**
+ * The member profile's header as display only: large avatar, display name,
+ * role chip, and "Member since {date}". Kept apart from `ProfileHeader`, which
+ * supplies the `editor`, so the route's loading body draws the same header
+ * without loading the editor and its requests. The optional `bio`/`links`
+ * fields stay read-only forward-compat hooks.
+ */
 export function ProfileHeaderView({
   member,
   editor = null,

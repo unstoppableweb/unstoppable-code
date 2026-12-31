@@ -72,6 +72,11 @@ export {
   type W5CommitLogFileStore,
 } from '@canopy/core-runtime/node/w5/commit-log-file-store';
 
+/**
+ * A W5 failure that proves no application (CAN-4477's rollback set).
+ * `recovery-required` can follow a saved decision; unknown errors may have
+ * committed.
+ */
 export function isDefiniteW5Refusal(error: unknown): boolean {
   return (
     error instanceof W5RevisionConflictError ||
@@ -84,6 +89,10 @@ export function isDefiniteW5Refusal(error: unknown): boolean {
   );
 }
 
+/**
+ * The core store bound to desktop main's logger, direct reads and storage
+ * admission. Each binding resolves at call time, so test spies still intercept.
+ */
 export function createW5CommitLogFileStore(
   getHost: () => W5CommitLogHostPort | Promise<W5CommitLogHostPort>,
 ): W5CommitLogFileStore {
@@ -101,6 +110,7 @@ export function createW5CommitLogFileStore(
 
 let firstReadServed = false;
 
+/** E2E startup mark for the first W5 read either store served. */
 function noteW5ReadServed(): void {
   if (firstReadServed) return;
   firstReadServed = true;
@@ -110,16 +120,23 @@ function noteW5ReadServed(): void {
 let testStore: W5FileStore | undefined;
 let installedStore: W5CommitLogFileStore | undefined;
 
+/** Explicit test injection; production never falls back to direct writes. */
 export function __setDesktopW5FileStoreForTests(
   store: W5FileStore | undefined,
 ): void {
   testStore = store;
 }
 
+/** A test store shadows the production slot; the read cache stands aside. */
 export function isDesktopW5TestStoreInstalled(): boolean {
   return testStore !== undefined;
 }
 
+/**
+ * TRANSITIONAL (CAN-5543, GB12): the production slot the flip launch fills
+ * before any W5 call, replacing the in-process store for the process's life.
+ * Remove at W15 with the in-process store.
+ */
 export function installDesktopW5FileStore(store: W5CommitLogFileStore): void {
   installedStore = store;
 }
@@ -129,8 +146,20 @@ const uninitializedDaemonStore = createW5DegradedStore(
 );
 
 const currentStore = (): W5FileStore =>
-  testStore ?? installedStore ?? uninitializedDaemonStore;
+  testStore ??
+  installedStore ??
+  // Import-time and failed-startup callers get only degraded reads, never a local writer.
+  uninitializedDaemonStore;
 
+/**
+ * The handoff error the current W5 store refuses writes with, when its
+ * startup handoff failed (CAN-7316). Synchronous and never waits: `undefined`
+ * while the handoff is pending, after it succeeded, before any handoff store
+ * is installed (today's throw-and-retry path, so a list that runs then is
+ * retried and reloads once the handoff succeeds), and for a store that
+ * registers no failure.
+ * Callers read it after an index read has settled through the store.
+ */
 export function desktopW5WriteRefusal(): W5DaemonHandoffError | undefined {
   const store = currentStore();
   return store === uninitializedDaemonStore
@@ -171,11 +200,13 @@ function isCommitLogStore(store: W5FileStore): store is W5CommitLogFileStore {
   );
 }
 
+/** Existing Jest direct stores retain their explicit injection; production always stages. */
 export async function withW5Commit<T>(
   options: W5CommitOptions,
   work: () => Promise<T>,
 ): Promise<T> {
   assertOutsideW5ReadView();
+  // A scope's work may run effects, so an enclosing unit never reruns it.
   noteW5CommitScopeOpened();
   const store = currentStore();
   return isCommitLogStore(store) ? store.withCommit(options, work) : work();
@@ -202,6 +233,7 @@ function captureRefusal(error: unknown): W5ReadViewUncapturedReason {
 
 const loggedLiveReasons = new Set<W5ReadViewUncapturedReason>();
 
+/** Runs `work` in an uncaptured view, counted by its reason. */
 function runUncaptured<T>(
   reason: W5ReadViewUncapturedReason,
   work: (view: W5ReadViewOutcome) => Promise<T>,
@@ -211,6 +243,7 @@ function runUncaptured<T>(
   return runInW5UncapturedView(reason, work, error);
 }
 
+/** A query the capture cannot serve reads live, recorded in its outcome and logged once. */
 function runLive<T>(
   reason: W5ReadViewUncapturedReason,
   work: (view: W5ReadViewOutcome) => Promise<T>,
@@ -222,6 +255,7 @@ function runLive<T>(
   return runUncaptured(reason, work);
 }
 
+/** The workspace whose worktree list, under today's data root, a lock guards. */
 function listLockWorkspaceId(lock: W5RepositoryLock): string | undefined {
   if (lock.kind !== 'list') return undefined;
   const workspaceId = basename(dirname(lock.path));
@@ -238,11 +272,24 @@ function worktreeListIds(files: readonly W5CaptureFile[]): Set<string> {
   );
 }
 
+/**
+ * CAN-7249: a capture taken while an in-process writer holds a list the
+ * query reads would serve the rows from before that writer's commit; the
+ * query only waits for the writer later, at its own list lock. So a request
+ * waits for writers on the lists it names, then captures. Discovery names
+ * its lists only by capturing: it then waits for the writers that were
+ * already in flight on lists it captured, and captures once more only if one
+ * of them changed a file. Other processes' writers never hold these locks;
+ * W5e covers them. A writer that awaits, outside its async context, a read
+ * naming a list it holds deadlocks here, even where the query would never
+ * lock that list (an unindexed workspace's scoped read).
+ */
 async function captureAfterListWriters<T>(
   request: W5CaptureRequest,
   capture: () => Promise<T>,
   captured: (result: T) => W5CaptureResult | undefined,
 ): Promise<T> {
+  // A lock holder's own reads, and work it spawns, must not wait on it.
   if (ownsW5RepositoryLock()) return capture();
   let waited = false;
   let waitedFor = 0;
@@ -299,9 +346,25 @@ async function captureAfterListWriters<T>(
   }
 }
 
+/**
+ * Runs one query's W5 reads over one worker capture of `request`. Writes
+ * are refused. Where capture is unsupported, over its limits, or cannot name
+ * a workspace or decode the index naming it, the whole query reads live and
+ * the outcome says so; a failed capture, or a data root that did not
+ * resolve or no longer resolves to its anchored path, fails every read
+ * closed. Inside a mutation scope, its staged
+ * reads apply unchanged.
+ */
 export interface W5ReadViewOptions {
+  /** Cancels the capture attempt and rejects if aborted before capture completes. */
   readonly signal?: AbortSignal;
+  /** Skips waiting behind in-process list writers before capturing. */
   readonly skipWriterWait?: boolean;
+  /**
+   * Optional bounded probe budget for capture when `allowsW5ProjectionOnlyRead()`
+   * is active: if capture stalls past this budget while `signal` is still live,
+   * aborts capture and switches to `runW5FallbackRead` (CAN-9905).
+   */
   readonly captureTimeoutMs?: number;
 }
 
@@ -434,6 +497,10 @@ export async function runW5ReadView<T>(
   return runInW5CapturedView(captured.capture, captured.root, work);
 }
 
+/**
+ * Why discovery left out files of a workspace the query's index will name:
+ * one it cannot name, or every one behind bytes it will not decode.
+ */
 function discoverySkippedReads(
   capture: W5CaptureResult,
 ): W5ReadViewUncapturedReason | undefined {
@@ -442,6 +509,7 @@ function discoverySkippedReads(
   if (index?.state !== 'present') return undefined;
   const bytes = Buffer.from(index.base64, 'base64');
   recordW5Work(W5_AGGREGATE_KEYS.indexDecodedBytes, bytes.byteLength);
+  // The repositories' own lenient decoding, as the captured view serves it.
   const { entries } = readWorkspaceIndex(
     { state: 'present', raw: bytes.toString('utf8') },
     () => undefined,
@@ -495,6 +563,7 @@ export type W5PreparationBinding =
       bind<T>(work: () => Promise<T>): Promise<T>;
     };
 
+/** Capture admission ends before this short, decoder-only binding can be used. */
 export async function prepareW5ReadBinding(
   request: W5CaptureRequest,
 ): Promise<W5PreparationBinding> {
@@ -560,6 +629,7 @@ export async function prepareW5ReadBinding(
   }
 }
 
+/** Current revisions through the recovered worker, for a later edit's preconditions. */
 export function readW5Revisions(
   resources: readonly W5Resource[],
   forCommit?: boolean,
@@ -572,6 +642,7 @@ export function readW5Revisions(
     : store.readRevisions(resources);
 }
 
+/** Keyed admission never acquires repository leases or the final decision queue. */
 export function getW5ReceiptStore(): Pick<
   W5CommitLogFileStore,
   | 'lookupReceipt'
@@ -585,6 +656,7 @@ export function getW5ReceiptStore(): Pick<
   return store;
 }
 
+/** Only explicitly injected legacy test stores bypass identity reservations. */
 export function getW5IdentityStore(): W5CommitLogFileStore | undefined {
   const store = currentStore();
   return isCommitLogStore(store) ? store : undefined;

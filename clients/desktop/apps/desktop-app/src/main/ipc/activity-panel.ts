@@ -117,16 +117,9 @@ import {
 } from '../lib/worktree-repo-entries';
 import { resolveEffectiveBaseBranchForRepo } from '../lib/worktree-base-branches';
 import { registerIpcHandler } from './register';
-import type { SecretSafeReply } from '../agent-secrets/secret-safe-view';
 import { secretSafeView } from '../agent-secrets/view-redaction';
-import {
-  pairedTaskOpen,
-  PairedChatRefusedError,
-} from '../remote-control/host/paired-chat-access';
-import { pairedReaderMaySeeRun } from '../remote-control/host/paired-chat-copies';
 import { chatClosedForPairedWindow } from '../remote-control/host/paired-window-chat';
 import {
-  isRemoteBridgeSender,
   remoteBridgeCommitGuard,
   remoteBridgeIsOneWindow,
 } from '../remote-control/host/bridge-window';
@@ -148,6 +141,7 @@ import type { DaemonGitRoute } from '../canopy-runtime/daemon-git-route';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 
+/** The chat transcript pages a chat's workflow read searches (CAN-8572). */
 type DesktopCanopyTranscriptPages = Pick<
   DesktopCanopyDispatcher,
   'queryChatTranscriptPageForLegacyIpc' | 'query'
@@ -169,12 +163,8 @@ import {
   listLiveBgTasksInDaemon,
   readTaskOutputInDaemon,
   stopBgProcessInDaemon,
-  withDaemonLiveBgTasks,
 } from '../lib/daemon-activity-bg-tasks-route';
 import { guardBotEntry } from '../bots/bot-entry-guard';
-
-type SafeActivityDiff = SecretSafeReply<ActivityFileDiffResponse>;
-type SafeTurnDiff = SecretSafeReply<TurnFileDiffResponse>;
 
 const SAFE_TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 let unsubscribeLiveBackgroundTasks: (() => void) | null = null;
@@ -193,11 +183,11 @@ function flushLiveBackgroundTaskChanges(): void {
       chat.worktreeId,
       chat.chatId,
     );
-    const event: ActivityLiveBgTasksChangedEvent = withDaemonLiveBgTasks({
+    const event: ActivityLiveBgTasksChangedEvent = {
       ...chat,
       sessionActive: tasks !== undefined,
       liveTasks: tasks ?? [],
-    });
+    };
 
     try {
       sendToAllWindows(IPC_CHANNELS.activityLiveBgTasksChanged, event);
@@ -218,6 +208,14 @@ function validateTaskId(value: string, label: string): void {
   }
 }
 
+/**
+ * The folder the Claude CLI writes background output into when a person sets
+ * CLAUDE_CODE_TMPDIR, as on a machine whose /tmp is RAM-backed (CAN-9017):
+ * only its own `claude-<uid>` subfolder of the real folder. An unset or
+ * relative value adds none. The subfolder itself isn't resolved, so a link
+ * there that leads elsewhere matches nothing. Only this computer's own
+ * windows read from it, and only a file that exists there.
+ */
 function claudeTmpdirOutputRoot(): string | null {
   const configured = process.env.CLAUDE_CODE_TMPDIR;
   const uid = process.getuid?.();
@@ -225,7 +223,9 @@ function claudeTmpdirOutputRoot(): string | null {
   let real = configured;
   try {
     real = realpathSync.native(configured);
-  } catch {}
+  } catch {
+    // A missing folder matches nothing below it anyway.
+  }
   return join(real, `claude-${uid}`);
 }
 
@@ -252,6 +252,8 @@ async function readWorkflowFilePrefix(
   }
 }
 
+/** Build live workflow progress from the journal and per-agent files. */
+/** How a live run's files are read: by this computer's own check, or inside the run. */
 interface WorkflowRunFiles {
   read(path: string, maxBytes?: number): Promise<string>;
   modified(path: string): Promise<number>;
@@ -266,6 +268,7 @@ const localWorkflowRunFiles: WorkflowRunFiles = {
     (await stat(assertAllowedWorkflowPath(path))).mtimeMs,
 };
 
+/** A run's files read only inside its own transcript dir (CAN-8572). */
 function withinWorkflowRunFiles(transcriptDir: string): WorkflowRunFiles {
   return {
     read: (path, maxBytes) =>
@@ -274,6 +277,10 @@ function withinWorkflowRunFiles(transcriptDir: string): WorkflowRunFiles {
   };
 }
 
+/**
+ * `transcriptDir` resolved, when it is still `runId`'s own run dir once links
+ * resolve and within this computer's path policy; otherwise null.
+ */
 async function resolvedRunDir(
   transcriptDir: string,
   runId: string,
@@ -285,9 +292,16 @@ async function resolvedRunDir(
   return runDir;
 }
 
+/** The most transcript pages searched for a chat's launch receipt. */
 const MAX_RECEIPT_PAGES = 20;
+/** The most block pages read for one row whose blocks are paged. */
 const MAX_RECEIPT_BLOCK_PAGES = 8;
 
+/**
+ * A row whose blocks live in block pages (`blocksRef`), with its blocks read
+ * as the caller. A failed read, or a row past the cap, throws: the search
+ * then skips the row, so no receipt comes from part of a row.
+ */
 async function withPagedBlocks(
   dispatcher: DesktopCanopyTranscriptPages,
   caller: CanopyCallerDescriptor,
@@ -316,6 +330,10 @@ async function withPagedBlocks(
   throw new Error('A paged row has more blocks than a receipt search reads.');
 }
 
+/**
+ * The transcript dir a chat's own launch receipt names for a run (CAN-8572),
+ * read as the caller (so only a chat it may read), newest page first.
+ */
 async function chatWorkflowTranscriptDir(
   dispatcher: DesktopCanopyTranscriptPages,
   caller: CanopyCallerDescriptor,
@@ -329,6 +347,7 @@ async function chatWorkflowTranscriptDir(
   let page = (
     await dispatcher.queryChatTranscriptPageForLegacyIpc({ scope }, { caller })
   ).legacyResult;
+  // One page at a time, keeping only the calls and this run's receipts.
   const search: WorkflowReceiptSearch = {
     runId: request.runId,
     calls: new Set(),
@@ -340,7 +359,7 @@ async function chatWorkflowTranscriptDir(
       try {
         blocks = (await withPagedBlocks(dispatcher, caller, scope, row)).blocks;
       } catch {
-        continue;
+        continue; // A row that can't be read whole adds nothing.
       }
       const dir = noteWorkflowReceipts(search, blocks);
       if (dir !== null) return dir;
@@ -369,7 +388,9 @@ async function buildLiveWorkflowRun(
     journalText = await files.read(journalPath);
     try {
       journalModifiedAt = await files.modified(journalPath);
-    } catch {}
+    } catch {
+      // The journal may be replaced between its read and stat.
+    }
   } catch {
     return null;
   }
@@ -388,7 +409,9 @@ async function buildLiveWorkflowRun(
         MAX_LIVE_META_BYTES,
       );
       meta = parseAgentMeta(metaText);
-    } catch {}
+    } catch {
+      // Meta is best-effort; the id remains a final label fallback.
+    }
 
     let promptPreview: string | undefined;
     let startedAt: number | undefined;
@@ -410,14 +433,18 @@ async function buildLiveWorkflowRun(
         );
       }
       startedAt = extractAgentTranscriptStartedAt(prefix);
-    } catch {}
+    } catch {
+      // transcript may not exist yet; fall back to an id-based label.
+    }
     try {
       const transcriptPath = deriveWorkflowAgentTranscriptPath(
         transcriptDir,
         agentId,
       );
       modifiedAt = await files.modified(transcriptPath);
-    } catch {}
+    } catch {
+      // Transcript mtime is best-effort, as the file may not exist yet.
+    }
 
     agentDetails.push({
       agentId,
@@ -489,6 +516,12 @@ function resolveRepoPath(
   return worktreePath;
 }
 
+/**
+ * {@link resolveRepoPath} for a read or write in a multi-repo task's
+ * checkout: `repos/<id>` must also resolve inside the worktree before Git
+ * runs there, since a symlinked repository folder would point it at another
+ * checkout on this computer (CAN-8656).
+ */
 async function resolveContainedRepoPath(
   worktreePath: string,
   projectId: string,
@@ -501,6 +534,7 @@ async function resolveContainedRepoPath(
     realpath(repoPath),
   ]);
   if (!isPathInside(root, repo)) throw new Error('Invalid repoId');
+  // Git runs in the path that was checked, not an alias of it.
   return repo;
 }
 
@@ -519,6 +553,14 @@ const AUTOMATIC_ACTIVITY_FETCH_OPTIONS = Object.freeze({
 });
 const AUTOMATIC_ACTIVITY_FETCH_HEAD_START_MS = 3_000;
 
+/**
+ * Changed Files and its diffs show local state and must not wait on the
+ * network. A remote whose credential helper never answers would otherwise keep
+ * them empty for as long as git allows. A normal fetch still lands within the
+ * head start, so committed files reflect the fresh remote; a slow one keeps
+ * running in the background (fetches are deduplicated) and a later refresh
+ * picks it up.
+ */
 async function waitForFetchHeadStart(fetch: Promise<void>): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   await Promise.race([
@@ -529,6 +571,7 @@ async function waitForFetchHeadStart(fetch: Promise<void>): Promise<void> {
   ]).finally(() => clearTimeout(timer));
 }
 
+/** Only ordinary Git failures can be represented as an empty list. */
 function listOnGitFailure(error: unknown): ChangedFileInfo[] {
   rethrowGitReadOutage(error);
   if (
@@ -539,6 +582,14 @@ function listOnGitFailure(error: unknown): ChangedFileInfo[] {
   return [];
 }
 
+/**
+ * The repositories of a multi-repo task whose folder resolves inside its
+ * worktree: a symlinked `repos/` would list and fetch another checkout on
+ * this computer (CAN-8685). Each keeps its own path, which the worker route
+ * rebuilds and compares, so a worktree reached through a compatibility link
+ * keeps that route. A folder swapped for a link after the check isn't
+ * caught, as for the other readers.
+ */
 async function containedRepoEntries(
   worktreePath: string,
   entries: readonly WorktreeRepoEntry[],
@@ -572,6 +623,8 @@ async function getWorkspaceChangedFiles(
         await waitForFetchHeadStart(
           fetchOrigin(entry.repoPath, AUTOMATIC_ACTIVITY_FETCH_OPTIONS),
         );
+        // `ls-remote` can wait on a credential helper as long as the fetch, so
+        // the remote default branch is revalidated in the background instead.
         revalidateDefaultBranchInBackground(entry.repoPath);
         const effectiveBaseBranch = await resolveEffectiveBaseBranchForRepo({
           projectId: workspaceId,
@@ -625,15 +678,20 @@ export function registerActivityPanelHandlers(
   runtime: {
     dispatcher: WorkerGitDispatcher & DesktopCanopyTranscriptPages;
     resolveCaller: DesktopIpcCallerResolver;
+    /** Changed files through the daemon where it is selected (CAN-4729). */
     daemonGitRoute?: () => DaemonGitRoute;
   },
 ): void {
+  // A paired computer's window reaches these handlers too (CAN-9017).
   const isLocalCaller = (
     event: Parameters<DesktopIpcCallerResolver>[0],
   ): boolean =>
     !runtime
       .resolveCaller(event)
       .principalId.startsWith(REMOTE_DEVICE_PRINCIPAL_PREFIX);
+  // A path names any file under the temp folders, so another computer's
+  // window reads no background output by path (CAN-9010). Its reads come back
+  // by task id from the host's own record (CAN-8752).
   const assertLocalOutputCaller = (
     event: Parameters<DesktopIpcCallerResolver>[0],
   ): void => {
@@ -646,6 +704,7 @@ export function registerActivityPanelHandlers(
       const wasEmpty = pendingLiveBackgroundTaskKeys.size === 0;
       pendingLiveBackgroundTaskKeys.add(sessionKey);
       if (wasEmpty) {
+        // This batches provider bursts only; renderer ordering against chat events is not guaranteed or required.
         queueMicrotask(flushLiveBackgroundTaskChanges);
       }
     },
@@ -657,14 +716,20 @@ export function registerActivityPanelHandlers(
   >(IPC_CHANNELS.activityChangedFiles, async (event, request) => {
     validateId(request.projectId, 'projectId');
     validateId(request.worktreeId, 'worktreeId');
+    // A legacy plan chat borrows no worktree; refuse before the read guard
+    // would answer it with the unavailable checkout's empty lists.
     if (isRetiredPlanChatScope(request.projectId))
       throw new RetiredChatScopeError();
     const route = runtime.daemonGitRoute?.();
+    // The owner is taken before discovery's awaits, so a navigation during
+    // them cancels this request instead of passing it to the next document.
     const routing = route && {
       route,
       sender: event.sender,
       owner: route.ownerFor(event.sender),
     };
+    // Tags every Git launch of this read, including the background
+    // revalidation it starts, for diagnostic attribution (CAN-4397).
     return runWithGitRequestContext(
       { source: 'activity-changed-files', requestId: randomUUID() },
       () =>
@@ -691,6 +756,8 @@ export function registerActivityPanelHandlers(
               await waitForFetchHeadStart(
                 fetchOrigin(worktreePath, AUTOMATIC_ACTIVITY_FETCH_OPTIONS),
               );
+              // `ls-remote` can wait on a credential helper as long as the fetch, so the
+              // remote default branch is revalidated in the background instead.
               revalidateDefaultBranchInBackground(worktreePath);
               const effectiveBaseBranch =
                 await resolveEffectiveBaseBranchForRepo({
@@ -728,7 +795,7 @@ export function registerActivityPanelHandlers(
     );
   });
 
-  registerIpcHandler<[ActivityFileDiffRequest], SafeActivityDiff>(
+  registerIpcHandler<[ActivityFileDiffRequest], ActivityFileDiffResponse>(
     IPC_CHANNELS.activityFileDiff,
     async (event, request) => {
       validateId(request.projectId, 'projectId');
@@ -767,6 +834,9 @@ export function registerActivityPanelHandlers(
         allowRemoteLookup: false,
       });
 
+      // A remote caller reads only a row Changed Files lists: never Git
+      // metadata such as `.git/config`, opening only the entry checked
+      // (CAN-8720), nor an unchanged tracked file's history (CAN-7777).
       const remoteCaller = runtime
         .resolveCaller(event)
         .principalId.startsWith(REMOTE_DEVICE_PRINCIPAL_PREFIX);
@@ -777,10 +847,13 @@ export function registerActivityPanelHandlers(
             request.source === 'uncommitted'
               ? null
               : { baseBranch: effectiveBaseBranch.branch ?? undefined },
+            // A committed diff is held to the committed changes alone.
             { workingTree: request.source !== 'committed' },
           )
         : undefined;
       const listed = listing?.paths.has(request.filePath) ?? false;
+      // A committed diff reads only Git's history, so it opens no
+      // working-tree entry at all (no pin).
       const found = !remote
         ? undefined
         : listed
@@ -791,6 +864,10 @@ export function registerActivityPanelHandlers(
           new Error('This file is not shown remotely'),
           'input.not_accepted',
         );
+      // A listed entry the pin found that is untracked and ignored, such as a
+      // staged deletion recreated as a local .env, is refused too. An absent
+      // one reads nothing under the 'absent' pin, so a deletion shows only
+      // Git's side (CAN-8685).
       if (
         found &&
         found !== 'absent' &&
@@ -799,6 +876,11 @@ export function registerActivityPanelHandlers(
         )) === 'withheld'
       )
         throw ignoredFileRefusal();
+      // A listed deletion's file is gone to Git, so an entry found under it
+      // opens only by its exact name: on a case-insensitive checkout another,
+      // unlisted file could answer (CAN-8867). Otherwise only Git's side shows.
+      // This runs after the ignore check, which an absent pin skips (#11821
+      // review 1).
       const pin =
         found &&
         found !== 'absent' &&
@@ -854,7 +936,9 @@ export function registerActivityPanelHandlers(
             },
             readInProcess,
           );
-      const screened = await secretSafeView({
+      // A diff of a file holding agent secret values is withheld whole:
+      // either full side, or the secrets file itself.
+      await secretSafeView({
         kind: 'diff',
         oldValue: raw.oldValue,
         newValue: raw.newValue,
@@ -862,20 +946,21 @@ export function registerActivityPanelHandlers(
         ...(raw.imagePreview ? { imagePreview: raw.imagePreview } : {}),
         paths: [join(repoPath, request.filePath)],
       });
+      const result = raw;
 
       return {
-        oldValue: screened.oldValue,
-        newValue: screened.newValue,
+        oldValue: result.oldValue,
+        newValue: result.newValue,
         filePath: request.filePath,
         source: request.source,
-        truncated: raw.truncated,
-        binary: raw.binary,
-        imagePreview: screened.imagePreview,
+        truncated: result.truncated,
+        binary: result.binary,
+        imagePreview: result.imagePreview,
       };
     },
   );
 
-  registerIpcHandler<[TurnFileDiffRequest], SafeTurnDiff>(
+  registerIpcHandler<[TurnFileDiffRequest], TurnFileDiffResponse>(
     IPC_CHANNELS.activityTurnFileDiff,
     async (event, request) => {
       validateId(request.projectId, 'projectId');
@@ -898,6 +983,8 @@ export function registerActivityPanelHandlers(
       );
 
       await guardBotEntry(request.projectId, [repoPath]);
+      // A remote caller reads only between two snapshots this host captured
+      // for the task, and only a file its own diff of them names (CAN-8806).
       const remoteCaller = runtime
         .resolveCaller(event)
         .principalId.startsWith(REMOTE_DEVICE_PRINCIPAL_PREFIX);
@@ -925,6 +1012,7 @@ export function registerActivityPanelHandlers(
       const effectiveRepoId = isMultiRepoWorkspace(request.projectId)
         ? request.repoId
         : undefined;
+      // ...read as the recorded objects, never a replacement (review 4).
       const result = remoteCaller
         ? await readTurnInProcess()
         : await readActivityTurnFileDiffInDaemon(
@@ -940,7 +1028,8 @@ export function registerActivityPanelHandlers(
             },
             readTurnInProcess,
           );
-      const screened = await secretSafeView({
+      // A diff of a file holding agent secret values is withheld whole.
+      await secretSafeView({
         kind: 'diff',
         oldValue: result.oldValue,
         newValue: result.newValue,
@@ -950,12 +1039,12 @@ export function registerActivityPanelHandlers(
       });
 
       return {
-        oldValue: screened.oldValue,
-        newValue: screened.newValue,
+        oldValue: result.oldValue,
+        newValue: result.newValue,
         filePath: request.filePath,
         truncated: result.truncated,
         binary: result.binary,
-        imagePreview: screened.imagePreview,
+        imagePreview: result.imagePreview,
       };
     },
   );
@@ -993,6 +1082,8 @@ export function registerActivityPanelHandlers(
       const currentFile = (await getChangedFilesList(repoPath)).find(
         (file) => file.path === request.filePath,
       );
+      // Prefer the current git state; fall back to modal snapshot data only
+      // when the file is no longer present in the latest changed-files list.
       const revertStatus = currentFile ? currentFile.status : request.status;
       const revertPreviousPath = currentFile
         ? currentFile.previousPath
@@ -1000,6 +1091,7 @@ export function registerActivityPanelHandlers(
       if (revertStatus === 'renamed' && revertPreviousPath === undefined) {
         throw new Error('previousPath is required for renamed files');
       }
+      // The current Git state can replace the path from the request.
       if (
         revertPreviousPath !== undefined &&
         revertPreviousPath !== request.previousPath
@@ -1009,6 +1101,9 @@ export function registerActivityPanelHandlers(
         ]);
       }
 
+      // CAN-9912 Ruling 14:10: a paired controller's revert is the daemon's
+      // to admit (worker.git.checkout.file.revert revision 2 naming the
+      // device); whatever cannot reach it is refused, never run in process.
       const pairedDevice = runtime
         .resolveCaller(event)
         .principalId.startsWith(REMOTE_DEVICE_PRINCIPAL_PREFIX);
@@ -1027,6 +1122,7 @@ export function registerActivityPanelHandlers(
           ? { repoId: request.repoId }
           : {}),
       });
+      // L6 revert-file (Ruling 08:20 Q1/Q3): neither runs in process.
       if (revertStatus === 'unknown' || !parsedScope.success)
         throw pairedDevice
           ? pairedRevertRefused()
@@ -1060,14 +1156,17 @@ export function registerActivityPanelHandlers(
   registerIpcHandler<
     [ActivityStopBgProcessRequest],
     ActivityStopBgProcessOutcome
-  >(IPC_CHANNELS.activityStopBgProcess, async (event, request) => {
+  >(IPC_CHANNELS.activityStopBgProcess, async (_event, request) => {
     validateId(request.projectId, 'projectId');
     validateId(request.worktreeId, 'worktreeId');
     validateId(request.chatId, 'chatId');
     validateTaskId(request.taskId, 'taskId');
 
-    if (!pairedTaskOpen(request) && !isLocalCaller(event))
-      throw new PairedChatRefusedError();
+    // A task that is already dead is a success, not a failure. It will not
+    // produce a provider terminal notification, so Canopy emits a synthetic
+    // one. A running task is reconciled only by the provider notification.
+    // Genuine provider failures still reject. core-daemon hosts the stop and
+    // asks this process's agent session host for the effect (CAN-9912).
     const ids = {
       projectId: request.projectId,
       worktreeId: request.worktreeId,
@@ -1109,12 +1208,12 @@ export function registerActivityPanelHandlers(
 
   registerIpcHandler<[ActivityLiveBgTasksRequest], ActivityLiveBgTasksResponse>(
     IPC_CHANNELS.activityListLiveBgTasks,
-    (event, request) => {
+    (_event, request) => {
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
 
-      if (!pairedTaskOpen(request) && !isLocalCaller(event))
-        throw new PairedChatRefusedError();
+      // core-daemon hosts the list over this process's agent sessions
+      // (CAN-9912).
       return listLiveBgTasksInDaemon(
         { projectId: request.projectId, worktreeId: request.worktreeId },
         () => ({
@@ -1130,6 +1229,8 @@ export function registerActivityPanelHandlers(
   registerIpcHandler<[ActivityStartOutputPollingRequest], void>(
     IPC_CHANNELS.activityStartOutputPolling,
     async (event, request) => {
+      // Refused inputs (including a subagent transcript symlinked out of the
+      // temp directory) are expected rejections, not unexpected errors.
       let validated: Awaited<ReturnType<typeof resolveActivityOutputPath>>;
       try {
         assertLocalOutputCaller(event);
@@ -1144,6 +1245,8 @@ export function registerActivityPanelHandlers(
       } catch (error) {
         throw classifyError(error, 'input.not_accepted');
       }
+      // Each poll opens the checked path confined below the same roots
+      // (CAN-10386).
       const claudeRoot = isLocalCaller(event) ? claudeTmpdirOutputRoot() : null;
       const startInProcess = (): void => {
         startOutputPolling(request, getWindow, {
@@ -1151,6 +1254,8 @@ export function registerActivityPanelHandlers(
           extraRoots: claudeRoot ? [claudeRoot] : [],
         });
       };
+      // The daemon polls only under its own temp folders and takes no caller
+      // extraRoots; a CLAUDE_CODE_TMPDIR path stays in process (CAN-8398).
       if (validated.root === 'claude') {
         startInProcess();
         return;
@@ -1215,6 +1320,7 @@ export function registerActivityPanelHandlers(
     }
 
     const readInProcess = async (): Promise<ActivityReadFullOutputResponse> => {
+      // Opened confined below the same roots (CAN-10386).
       const claudeRoot = isLocalCaller(event) ? claudeTmpdirOutputRoot() : null;
       try {
         return await readActivityOutputTail(validated.path, {
@@ -1225,6 +1331,9 @@ export function registerActivityPanelHandlers(
         return { lines: [], truncated: false };
       }
     };
+    // The daemon reads only its own temp folders and takes no caller flag;
+    // a CLAUDE_CODE_TMPDIR path, which only this computer's window may
+    // name, stays in process (CAN-8398).
     if (validated.root === 'claude') return readInProcess();
     return readActivityFullOutputInDaemon(
       { outputFile: validated.path },
@@ -1232,6 +1341,7 @@ export function registerActivityPanelHandlers(
     );
   });
 
+  // A task's output by its ids alone, from its provider's record (CAN-8752).
   registerIpcHandler<
     [ActivityReadTaskOutputRequest],
     ActivityReadTaskOutputResponse
@@ -1257,8 +1367,12 @@ export function registerActivityPanelHandlers(
     } catch (error) {
       throw classifyError(error, 'input.not_accepted');
     }
+    // A paired window reads only a live chat's output, as its workflow runs
+    // (CAN-9286): checked here and again once the read is done.
     if (await chatClosedForPairedWindow(event.sender, request))
       return { status: 'not_found' };
+    // A paired window's output is screened page by page, so a page cut
+    // inside a line could hold part of a value unredacted (CAN-8752).
     const pairedWindow = remoteBridgeIsOneWindow(event.sender);
     const claudeRoot = claudeTmpdirOutputRoot();
     const readInProcess = async (): Promise<ActivityReadTaskOutputResponse> => {
@@ -1287,6 +1401,10 @@ export function registerActivityPanelHandlers(
         done: !recorded.live && atEnd,
       };
     };
+    // core-daemon resolves the task's recorded output from the agent session
+    // host and reads it confined below its own temp folders (CAN-9912). A
+    // CLAUDE_CODE_TMPDIR file, which the daemon never opens, stays in
+    // process (CAN-8398).
     let readInProcessOnly = false;
     let result = await readTaskOutputInDaemon(
       {
@@ -1307,6 +1425,9 @@ export function registerActivityPanelHandlers(
         return readInProcess();
       },
     );
+    // Only a daemon answer is retried in process, and only for a
+    // CLAUDE_CODE_TMPDIR root: a second in-process read could page a file
+    // rewritten since the first (CAN-8752).
     if (result.status === 'not_found' && claudeRoot && !readInProcessOnly)
       result = await readInProcess();
     if (
@@ -1342,7 +1463,10 @@ export function registerActivityPanelHandlers(
           if (parsed) {
             return parsed;
           }
-        } catch {}
+        } catch {
+          // The completed run-state snapshot is not written until the workflow
+          // finishes; fall back to live journal-derived progress below.
+        }
         try {
           return await buildLiveWorkflowRun(transcriptDir, request.runId);
         } catch {
@@ -1363,6 +1487,12 @@ export function registerActivityPanelHandlers(
     },
   );
 
+  /**
+   * A chat's run dir by ids (CAN-8572): the dir that chat's own launch
+   * receipt names, read as the caller, then resolved. It must still be the
+   * run's own once links resolve, and within this computer's path policy,
+   * before any read. Null when there is no such run.
+   */
   async function chatWorkflowRunDir(
     event: Parameters<DesktopIpcCallerResolver>[0],
     request: ActivityReadChatWorkflowRunRequest,
@@ -1375,6 +1505,8 @@ export function registerActivityPanelHandlers(
       !WORKFLOW_RUN_ID_RE.test(request.runId)
     )
       return null;
+    // A paired window reads only a live chat's runs (CAN-9286, as its tool
+    // output, CAN-9186): checked here and again once the read is done.
     if (await chatClosedForPairedWindow(event.sender, request)) return null;
     try {
       const transcriptDir = await chatWorkflowTranscriptDir(
@@ -1383,19 +1515,16 @@ export function registerActivityPanelHandlers(
         request,
       );
       if (transcriptDir === null) return null;
-      const runDir = await resolvedRunDir(transcriptDir, request.runId);
-      const paired =
-        !isLocalCaller(event) || isRemoteBridgeSender(event.sender);
-      return runDir !== null &&
-        paired &&
-        !(await pairedReaderMaySeeRun(request, runDir))
-        ? null
-        : runDir;
+      return await resolvedRunDir(transcriptDir, request.runId);
     } catch {
       return null;
     }
   }
 
+  // A chat's workflow run by ids only (CAN-8572): its dir comes from that
+  // chat's own launch receipt, read as the caller, and its files are read
+  // only inside the run. Another computer's paired window reads runs this
+  // way, never by path.
   registerIpcHandler<
     [ActivityReadChatWorkflowRunRequest],
     WorkflowRunState | null
@@ -1413,6 +1542,8 @@ export function registerActivityPanelHandlers(
   ): Promise<WorkflowRunState | null> {
     const runDir = await chatWorkflowRunDir(event, request);
     if (runDir === null) return null;
+    // Every read below is held inside the run's dir, or inside its
+    // session's resolved run states.
     const statePath = deriveWorkflowRunStatePath(runDir, request.runId);
     try {
       const parsed = parseWorkflowRunState(
@@ -1420,7 +1551,9 @@ export function registerActivityPanelHandlers(
         request.runId,
       );
       if (parsed) return parsed;
-    } catch {}
+    } catch {
+      // No finished snapshot yet: the live journal below.
+    }
     try {
       return await buildLiveWorkflowRun(
         runDir,
@@ -1446,6 +1579,10 @@ export function registerActivityPanelHandlers(
       ) {
         return { lines: [] };
       }
+      // Another computer (web Remote Control's tunnel) reads only inside a
+      // run's own transcript dir (CAN-9219): the dir as written names a
+      // run, it is still that run's once resolved, and the file is opened
+      // only inside it. This computer's own reads keep its path policy.
       if (!isLocalCaller(event)) {
         const runId =
           /[\\/]subagents[\\/]workflows[\\/](wf_[A-Za-z0-9_-]{1,128})$/.exec(
@@ -1465,6 +1602,8 @@ export function registerActivityPanelHandlers(
           return { lines: [] };
         }
       }
+      // This computer's own windows read through core-daemon (CAN-9912),
+      // confined beneath the run's root as its run read is.
       if (!SAFE_WORKFLOW_AGENT_ID_RE.test(request.agentId)) {
         assertAllowedWorkflowPath(request.transcriptDir);
         return { lines: [] };
@@ -1495,6 +1634,10 @@ export function registerActivityPanelHandlers(
     },
   );
 
+  // A chat's workflow agent's transcript by ids only (CAN-9219): the run's
+  // dir comes from that chat's own launch receipt, as the run read's does,
+  // and the agent's file is opened only inside it. Another computer's
+  // paired window reads agents this way, never by path.
   registerIpcHandler<
     [ActivityReadChatWorkflowAgentTranscriptRequest],
     ActivityReadWorkflowAgentTranscriptResponse

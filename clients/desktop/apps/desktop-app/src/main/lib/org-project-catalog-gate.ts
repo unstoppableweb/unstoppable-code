@@ -5,6 +5,10 @@ import {
 } from '@canopy/desktop-shared/types';
 import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
+/**
+ * The empty, unavailable catalog every organization project read answers
+ * with while the feature is off; null while it is on.
+ */
 export function disabledOrgProjectCatalog(
   context: WorkspaceContext,
 ): DesktopOrgProjectCatalogSnapshot | null {

@@ -36,6 +36,7 @@ import { PROJECT_W5_STORAGE, withStorageAdmission } from './w5-storage';
 import {
   addWorkspaceFromRemote,
   createAndPersistNewMultiRepoWorkspace,
+  registerBoundMultiRepoWorkspace,
   registerCloudProjectMultiRepoWorkspace,
   createNewSingleRepoWorkspace,
   importMultiRepoWorkspaceManifestFromRepo,
@@ -45,6 +46,7 @@ import {
   type AddWorkspaceFromRemoteProgress,
 } from './workspace-service';
 
+/** The caller of a create or import, recorded in workspace CRUD telemetry. */
 export type WorkspaceCreationSource =
   | 'new_single_repo'
   | 'new_multi_repo'
@@ -54,14 +56,32 @@ export type WorkspaceCreationSource =
   | 'portal'
   | 'org-shared-multi-repo-setup'
   | 'org-member-multi-repo-create'
+  /** A Personal cloud project set up on this device (CAN-5192). */
   | 'cloud-project-setup'
+  | 'shared_container_fork'
   | 'external_projects_import'
+  /** A registered `core.workspace.create` wire call (W7b-3). */
   | 'desktop_canopy_client';
 
-type HostDirectWorkspaceCreationVariant = {
-  kind: 'cloud-project-multi-repo';
-} & Parameters<typeof registerCloudProjectMultiRepoWorkspace>[0];
+/**
+ * Host-direct variants core does not orchestrate: compatibility debt of their
+ * organization and cloud callers (CAN-4096 C1 inventory).
+ */
+type HostDirectWorkspaceCreationVariant =
+  /**
+   * Host-only, a new organization copy's staged checkouts with its
+   * organization binding (CAN-4856). A setup's validated clones are
+   * core-daemon's (`core.workspace.bound.create`, CAN-9907 L0 D1).
+   */
+  | ({ kind: 'bound-multi-repo' } & Parameters<
+      typeof registerBoundMultiRepoWorkspace
+    >[0])
+  /** Host-only, validated clones of a Personal cloud project (CAN-5192). */
+  | ({ kind: 'cloud-project-multi-repo' } & Parameters<
+      typeof registerCloudProjectMultiRepoWorkspace
+    >[0]);
 
+/** The supported create and import variants. */
 export type WorkspaceCreationVariant =
   | CoreWorkspaceCreationVariant<AddWorkspaceFromRemoteProgress>
   | HostDirectWorkspaceCreationVariant;
@@ -69,15 +89,24 @@ export type WorkspaceCreationVariant =
 export interface WorkspaceCreationRequest {
   source: WorkspaceCreationSource;
   variant: WorkspaceCreationVariant;
+  /** Requested on Personal remote imports and new multi-repo projects. */
   privateMemory?: boolean;
+  /** The workspaces collection revision read before this create. */
   expectedRevision?: number;
   idempotencyKey?: string;
+  /**
+   * A keyed wire call's receipt caller (W7b-3), derived from its principal;
+   * defaults to `desktop-host:<source>`. Never part of the fingerprint.
+   */
   receiptCaller?: string;
 }
 
 export interface WorkspaceCreationOutcome {
+  /** The workspace as the create indexed it. */
   workspace: SidebarItem;
+  /** The manifest repositories a manifest import cloned; otherwise empty. */
   clonedRepoIds: string[];
+  /** Poll this operation through scriptActions.receipt after an add. */
   scriptActionsOperationId?: string;
 }
 
@@ -93,6 +122,7 @@ const receiptOutcomeSchema = z.object({
   clonedRepoIds: z.array(z.string()),
   scriptActionsOperationId: z.string().optional(),
 });
+/** The create DTO projected to portable identity/display fields for a keyed call. */
 export type WorkspaceCreationReceiptOutcome = z.infer<
   typeof receiptOutcomeSchema
 >;
@@ -185,9 +215,13 @@ function creationRoutes(
 function isHostDirect(
   variant: WorkspaceCreationVariant,
 ): variant is HostDirectWorkspaceCreationVariant {
-  return variant.kind === 'cloud-project-multi-repo';
+  return (
+    variant.kind === 'bound-multi-repo' ||
+    variant.kind === 'cloud-project-multi-repo'
+  );
 }
 
+/** The checks that need no index read; each refuses before any effect. */
 async function admitCreation(
   variant: WorkspaceCreationVariant,
   inspectFolder = true,
@@ -202,6 +236,13 @@ async function runCreation(
   privateMemory: boolean,
 ): Promise<WorkspaceCreationOutcome> {
   switch (variant.kind) {
+    case 'bound-multi-repo':
+      return {
+        workspace: await registerBoundMultiRepoWorkspace(variant),
+        clonedRepoIds: variant.copyRepositories.map((entry) =>
+          entry.relativePath.slice('repos/'.length),
+        ),
+      };
     case 'cloud-project-multi-repo':
       return {
         workspace: await registerCloudProjectMultiRepoWorkspace(variant),
@@ -212,6 +253,20 @@ async function runCreation(
   }
 }
 
+/**
+ * The typed in-process workspace create and import boundary (CAN-3806),
+ * behind the renderer's create and import channels, the Portal's
+ * `portal.workspace.create`, organization project creation, shared-container
+ * forks and the external project import. It refuses before any effect while
+ * the W5 namespaces are not writable here, and checks names, paths and the
+ * folder's existence first. Each variant then runs the desktop lifecycle,
+ * which allocates the id and checks duplicates inside the commit that
+ * indexes the workspace (CAN-3799 D11, D12), and raises a typed
+ * `WorkspaceCreationRefusedError` with the message the desktop has always
+ * shown. W5 files commit together with an optional collection revision check;
+ * keyed calls reserve before provisioning and replay their portable outcome.
+ * A repeated create without a key still adds another project.
+ */
 export function createWorkspace(
   request: WorkspaceCreationRequest & { idempotencyKey: string },
   parentCommit?: W5CommitOptions,
@@ -229,6 +284,7 @@ export function createWorkspace(
   parentCommit?: W5CommitOptions,
 ): Promise<WorkspaceCreationOutcome | WorkspaceCreationReceiptOutcome> {
   return withStorageAdmission(PROJECT_W5_STORAGE, async () => {
+    // Read-only admission retains the old validation and messages.
     await admitCreation(request.variant, request.idempotencyKey === undefined);
     const expectedRevisions: W5CommitOptions['expectedRevisions'] =
       request.expectedRevision === undefined
@@ -286,6 +342,7 @@ export function createWorkspace(
           error instanceof ImportFolderNotFoundError ||
           error instanceof CoworkWorkspaceRecordRefusedError ||
           error instanceof IdentifierValidationError ||
+          // Thrown before anything is written: the key may be sent again.
           error instanceof WorkspaceIdentityInUseError,
       },
       (outcome) => receiptOutcomeSchema.parse(outcome),
@@ -296,6 +353,8 @@ export function createWorkspace(
           result.clonedRepoIds,
           result.scriptActionsOperationId,
         );
+        // Activation, publication hooks and telemetry may still fail after the
+        // canonical publication. Only a fully returned command earns a receipt.
         await withW5Commit({ ...binding, outcome }, async () => {});
         return outcome;
       },

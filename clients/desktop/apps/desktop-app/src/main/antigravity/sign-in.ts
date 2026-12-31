@@ -17,14 +17,30 @@ import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { getMainWindow } from '../lib/main-window-focus';
 import { sendToWindow } from '../lib/window-send';
 
+/**
+ * How the person signs in:
+ * - `browser`: ACP `oauth-personal`; the runtime opens this computer's
+ *   browser with a loopback callback, so it only works at this computer.
+ * - `paste-code`: the runtime's own `--login` flow prints a Google link that
+ *   any computer can open and reads the code Google's page shows. Used when
+ *   another computer started the sign-in through Remote Control.
+ */
 export type AntigravitySignInMode = 'browser' | 'paste-code';
 
+/** The longest code or landing-page URL accepted before Enter. */
 const MAX_CODE_LENGTH = 4096;
 
+/**
+ * The most one write may carry: a full code and its key sequences. A longer
+ * write is not a pasted code and is ignored whole, so one write's work stays
+ * bounded. IPC refuses anything over 16 KiB before it gets here.
+ */
 const MAX_WRITE_LENGTH = MAX_CODE_LENGTH * 2;
 
+/** How long either mode waits for the person: browser mode's ACP deadline. */
 const SIGN_IN_DEADLINE_MS = 600_000;
 
+/** The most of the CLI's error output kept, and of its last line shown. */
 const MAX_STDERR_LENGTH = 8192;
 const MAX_ERROR_LINE_LENGTH = 300;
 
@@ -33,6 +49,10 @@ const ESCAPE_SEQUENCES = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-_]/gu;
 // eslint-disable-next-line no-control-regex -- the pattern is for them.
 const CONTROLS = /[\u0000-\u001f\u007f]/gu;
 
+/**
+ * The CLI's last non-empty error line, as plain text. Once the code has been
+ * tried it is spent, so the CLI's own reason holds no secret.
+ */
 function lastErrorLine(stderr: string): string | undefined {
   const lines = stderr
     .replace(ESCAPE_SEQUENCES, '')
@@ -42,8 +62,13 @@ function lastErrorLine(stderr: string): string | undefined {
   return lines[lines.length - 1]?.slice(0, MAX_ERROR_LINE_LENGTH);
 }
 
+/**
+ * Where the line editor is inside a terminal key sequence: after `ESC`, in a
+ * CSI (`ESC [` params, final byte `@`–`~`) or SS3 (`ESC O` plus one byte).
+ */
 type EscapeState = 'none' | 'escape' | 'csi' | 'ss3';
 
+/** Adapts native personal sign-in to the existing recorded sign-in view. */
 export class AntigravitySignIn {
   private readonly abort = new AbortController();
   private readonly sessionId: string;
@@ -52,6 +77,7 @@ export class AntigravitySignIn {
   private runtime: AntigravityRuntime | undefined;
   private login: ProviderProcess | undefined;
   private line = '';
+  // The CLI spends a code once it tries it, so a sign-in sends one.
   private codeSent = false;
   private escape: EscapeState = 'none';
   private done = false;
@@ -79,6 +105,7 @@ export class AntigravitySignIn {
           this.abort.signal,
           () => this.output('Installing the Antigravity CLI…\r\n'),
           (status) => {
+            // Settings on the host never receives a remote terminal's exit.
             if (status.phase === 'installed' && status.managed)
               sendToWindow(
                 getMainWindow(),
@@ -163,15 +190,20 @@ export class AntigravitySignIn {
     });
     this.login = login;
     if (this.abort.signal.aborted) void login.stop().catch(() => undefined);
+    // The runtime writes plain lines to a pipe; the sign-in view is a
+    // terminal, so line ends become carriage return plus line feed.
     login.stdout.setEncoding('utf8');
     login.stdout.on('data', (chunk: string) => {
       if (!this.done) this.output(chunk.replace(/\r?\n/g, '\r\n'));
     });
+    // Kept only to name the CLI's reason if the sign-in fails.
     let stderr = '';
     login.stderr.setEncoding('utf8');
     login.stderr.on('data', (chunk: string) => {
       stderr = `${stderr}${chunk}`.slice(-MAX_STDERR_LENGTH);
     });
+    // Bounded like browser mode: the person, often on another computer, may
+    // never paste a code, and nothing else would end the process.
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let code: number | null;
     try {
@@ -185,6 +217,7 @@ export class AntigravitySignIn {
         }),
         new Promise<never>((_resolve, reject) => {
           deadline = setTimeout(() => {
+            // Settles the race first: the stop below may close at once.
             reject(new Error('Google sign-in timed out. Start it again.'));
             void login.stop().catch(() => undefined);
           }, SIGN_IN_DEADLINE_MS);
@@ -208,6 +241,15 @@ export class AntigravitySignIn {
     return this.done;
   }
 
+  /**
+   * Browser sign-in takes no input. Paste-code sign-in reads one line: a pipe
+   * has no terminal to echo or edit it, so this keeps the line, echoes one
+   * `*` per character (the echo reaches only the window that started the
+   * sign-in), handles backspace, skips terminal key sequences such as arrows
+   * and Home, and sends the line on Enter. One write's echo is one event.
+   * It sends one code per sign-in and ignores input after it, so the window
+   * that owns the sign-in can't flood the shared provider process host.
+   */
   write(data: string): void {
     const stdin = this.login?.stdin;
     if (this.mode !== 'paste-code' || !stdin || this.done || this.codeSent)
@@ -240,6 +282,7 @@ export class AntigravitySignIn {
     if (echo) this.output(echo);
   }
 
+  /** Whether `character` belongs to a terminal key sequence, which is dropped. */
   private skipsEscape(character: string): boolean {
     switch (this.escape) {
       case 'none':
@@ -262,6 +305,7 @@ export class AntigravitySignIn {
   resize(_cols: number, _rows: number): void {
     void _cols;
     void _rows;
+    /* No terminal process is used. */
   }
 
   stop(): void {

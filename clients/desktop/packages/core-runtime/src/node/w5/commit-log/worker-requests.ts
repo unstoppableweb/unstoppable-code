@@ -55,12 +55,19 @@ import {
   type W5WriteScope,
 } from './worker-lanes';
 
+/*
+ * How the W5 commit log worker runs a request, apart from the thread it runs
+ * in, so it can be tested on a log opened in the test process (CAN-3805).
+ */
+
 export const MALFORMED_REQUEST_MESSAGE =
   'The W5 commit log request is malformed';
 const UNEXPECTED_FAILURE_MESSAGE = 'The W5 commit log call failed unexpectedly';
+/** Captures a write overlapped, retried beside the writes before waiting them out. */
 const CAPTURE_ATTEMPTS = 3;
 const DEFAULT_READ_WAIT_MS = 10_000;
 
+/** A request this worker rejects before running it. */
 class W5CommitLogRequestError extends Error {
   constructor(message: string) {
     super(message);
@@ -116,6 +123,7 @@ export function toW5CommitLogWorkerError(
   return { kind: 'failed', message: unexpectedFailureMessage(error) };
 }
 
+// Names and errno codes only: an error message could quote a file path.
 const IDENTIFIER = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
 function identifierField(error: object, field: string): string | undefined {
@@ -213,12 +221,23 @@ export class W5CommitLogRequestHandler {
     private readonly log: W5CommitLog,
     private readonly data: W5CommitLogWorkerData,
     private readonly recovery: W5RecoveryReport,
+    /** Supplied by the host that composes the worker. */
     private readonly durability: W5DurabilityPort,
+    /** Trusted host OS, never supplied in a capture request. */
     private readonly platform: NodeJS.Platform | null,
+    /** The host's Windows handle confinement; without it Windows capture refuses. */
     private readonly confined?: W5ConfinedFileReaderSource,
     private readonly processLock?: W5ProcessFileLock,
   ) {}
 
+  /**
+   * What the worker's listen loop runs (CAN-5589): writes one at a time in
+   * arrival order, as every call ran before; `capture`, `revision` and
+   * `recoveryReport` beside them; manual recovery with no read in flight.
+   * A capture that a write to one of its files overlapped is taken again,
+   * then, past `CAPTURE_ATTEMPTS`, with no write running, so it never
+   * returns a file image and log evidence from either side of a commit.
+   */
   dispatch(request: W5CommitLogRequest): Promise<unknown> {
     switch (request.method) {
       case 'capture':
@@ -226,6 +245,8 @@ export class W5CommitLogRequestHandler {
       case 'revision':
         return this.lanes.read(async () => {
           const [first] = request.args;
+          // A revision is committed before its files are written; it is read
+          // only once the write advancing it has finished.
           if (isResource(first))
             await this.lanes.settled(w5ResourceKey(first), this.readWaitMs());
           return this.run(request);
@@ -248,6 +269,7 @@ export class W5CommitLogRequestHandler {
     return this.data.readWaitMs ?? DEFAULT_READ_WAIT_MS;
   }
 
+  /** What a write can change: its own files and every pending commit's. */
   private writeScope(request: W5CommitLogRequest): W5WriteScope {
     const pending = this.log.listPendingCommits();
     const files = new Set(
@@ -261,6 +283,7 @@ export class W5CommitLogRequestHandler {
     for (const file of commit?.files ?? []) files.add(resolve(file.path));
     return {
       files,
+      // A pending commit's revisions advanced when it was committed.
       advances:
         pending.length > 0
           ? 'any'
@@ -279,7 +302,9 @@ export class W5CommitLogRequestHandler {
         const result = await this.capture(first);
         const root = resolve(this.data.root);
         const consistent =
+          // A commit still writing its files, or one a failure left so.
           !result.log.files.some((row) => row.state === 'committed') &&
+          // A revision is committed before its files are written.
           !overlap.advanced(Object.keys(result.log.revisions)) &&
           !overlap.touched(
             result.files.map((image) =>
@@ -491,6 +516,10 @@ export class W5CommitLogRequestHandler {
     }
   }
 
+  /**
+   * Manual recovery, for offline maintenance's cold host only (RX1). Each
+   * takes exactly one ID; a wrong state refuses `invalid-state`.
+   */
   private async recover(
     method:
       | 'resolveRecovery'
@@ -514,9 +543,14 @@ export class W5CommitLogRequestHandler {
     return null;
   }
 
+  /**
+   * Puts a commit awaiting recovery back in the apply flow and applies it
+   * before answering, so the caller learns whether the restored files took it.
+   */
   private async retryRecoveryRequiredCommit(
     commitId: number,
   ): Promise<W5RecoveryRetryOutcome> {
+    // As in `commit`: commits an earlier call left unwritten are written first.
     await this.finishPendingCommits();
     this.log.retryRecoveryRequiredCommit(commitId);
     const pending = this.log
@@ -533,7 +567,12 @@ export class W5CommitLogRequestHandler {
   }
 
   private async commit(request: W5CommitRequest): Promise<W5CommitOutcome> {
+    // An earlier call can fail after its commit is durable. Its files are
+    // written first, so a replay never reports an outcome they do not hold
+    // and a later change never commits over it.
     await this.finishPendingCommits();
+    // Client preflight can become stale while waiting for this worker's lock.
+    // Recheck list-bearing decisions here before a keyed decision can wedge.
     if (
       this.processLock &&
       request.files.some(
@@ -559,6 +598,8 @@ export class W5CommitLogRequestHandler {
     const pending = this.log
       .listPendingCommits()
       .find((commit) => commit.commitId === result.commitId);
+    // Nothing else was pending, so a missing commit means the log changed
+    // under this worker.
     if (!pending) throw new Error(UNEXPECTED_FAILURE_MESSAGE);
     const applied = await applyW5Commit(this.log, pending, {
       root: this.data.root,
@@ -592,6 +633,7 @@ export class W5CommitLogRequestHandler {
         };
   }
 
+  /** Lock before the decision and hold until apply stops, independent of RPC lifetime. */
   private lockPending<T>(
     paths: readonly string[],
     work: () => Promise<T>,
@@ -614,6 +656,13 @@ export class W5CommitLogRequestHandler {
     }
   }
 
+  /**
+   * CAN-5680: an unkeyed list write that stopped on a transient I/O error
+   * before writing anything stays pending instead of awaiting recovery, so
+   * the next write applies it first once the error clears. Keyed commits keep
+   * waiting for recovery: a replay must never report an outcome the files do
+   * not hold.
+   */
   private keepTransientFailurePending(
     commitId: number,
     applied: W5ApplyResult,

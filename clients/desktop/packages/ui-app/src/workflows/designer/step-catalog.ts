@@ -21,6 +21,7 @@ import {
   WorktreeIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 
+/** The designer's purpose groups, in picker order. */
 export type WorkflowStepGroup =
   | 'ai'
   | 'flow'
@@ -52,10 +53,13 @@ export const WORKFLOW_STEP_GROUP_ORDER: readonly WorkflowStepGroup[] = [
 export type WorkflowStepGlyphIcon = typeof CognitionIcon;
 
 export interface WorkflowStepCatalogEntry {
+  /** The task name shown on cards and in the picker, never the action id. */
   readonly label: string;
+  /** One line for the picker. */
   readonly description: string;
   readonly group: WorkflowStepGroup;
   readonly icon: WorkflowStepGlyphIcon;
+  /** Samples and building blocks of the bundled workflows stay out of the picker. */
   readonly hidden?: boolean;
 }
 
@@ -73,6 +77,7 @@ const entry = (
   ...(hidden ? { hidden } : {}),
 });
 
+/** Built-in actions by their `uses` id. */
 const BUILTIN_STEP_ENTRIES: Readonly<Record<string, WorkflowStepCatalogEntry>> =
   {
     'agent-prompt': entry(
@@ -135,31 +140,17 @@ const BUILTIN_STEP_ENTRIES: Readonly<Record<string, WorkflowStepCatalogEntry>> =
       'input',
       InputIcon,
     ),
-    'read-ticket': entry(
-      'Read a ticket',
-      'Load a ticket’s details from its id or link.',
-      'input',
-      TaskIcon,
-    ),
-    'find-tickets': entry(
-      'Find tickets',
-      'Find the tickets this work refers to.',
-      'input',
-      TaskIcon,
-    ),
     'read-linear-ticket': entry(
       'Read a Linear ticket',
       'Load a ticket’s details from its id or link.',
       'input',
       TaskIcon,
-      true,
     ),
     'gather-linear-context': entry(
       'Find Linear tickets',
       'Find the tickets this work refers to.',
       'input',
       TaskIcon,
-      true,
     ),
     'create-worktree': entry(
       'Create worktree',
@@ -214,12 +205,6 @@ const BUILTIN_STEP_ENTRIES: Readonly<Record<string, WorkflowStepCatalogEntry>> =
       'Wait for a chat to answer and use its reply.',
       'send',
       ChatIcon,
-    ),
-    'browser-actions': entry(
-      'Use the browser',
-      'Visit a site and run set actions, without a model.',
-      'send',
-      GlobeIcon,
     ),
     'create-project-entry': entry(
       'Create task',
@@ -277,6 +262,10 @@ const BUILTIN_STEP_ENTRIES: Readonly<Record<string, WorkflowStepCatalogEntry>> =
     ),
   };
 
+/**
+ * Building blocks the bundled workflows compose, and the samples. Cards show
+ * their task names; the picker leaves them out.
+ */
 const INTERNAL_STEP_LABEL_ENTRIES: Readonly<Record<string, string>> = {
   coder: 'Write code',
   'comms-setup': 'Set up agent messaging',
@@ -305,6 +294,7 @@ const INTERNAL_STEP_LABEL_ENTRIES: Readonly<Record<string, string>> = {
   'hello-world-ts': 'Sample step',
 };
 
+// Maps, so an id such as `constructor` never resolves an inherited key.
 const BUILTIN_STEPS: ReadonlyMap<string, WorkflowStepCatalogEntry> = new Map(
   Object.entries(BUILTIN_STEP_ENTRIES),
 );
@@ -319,15 +309,25 @@ const SCRIPT_STEP = entry(
   TerminalIcon,
 );
 
+/**
+ * The bundled action a `uses` reference names, as the executor resolves it, or
+ * null. The executor takes the text after `builtin/`, trims it and resolves it
+ * as a path inside the bundled actions folder, so `builtin/ router` and
+ * `builtin/./router` both run `router`. Either separator counts, as a Windows
+ * path resolve would.
+ */
 export function builtinActionId(uses: string): string | null {
   const [scope, ...rest] = uses.trim().split('/');
   if (scope !== 'builtin') return null;
   const actionPath = rest.join('/').trim();
+  // An absolute path resolves outside the bundled folder unless it names the
+  // folder's own location, which the designer doesn't know.
   if (/^[\\/]/.test(actionPath)) return null;
   const segments: string[] = [];
   for (const segment of actionPath.split(/[\\/]/)) {
     if (segment === '' || segment === '.') continue;
     if (segment === '..') {
+      // Where a path above the bundled folder lands depends on the install.
       if (segments.pop() === undefined) return null;
       continue;
     }
@@ -336,15 +336,24 @@ export function builtinActionId(uses: string): string | null {
   return segments.length > 0 ? segments.join('/') : null;
 }
 
+/** A `builtin/` reference written plainly: lowercase segments, nothing else. */
 const PLAIN_BUILTIN_REF =
   /^builtin\/[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*$/;
 
+/**
+ * Whether a `uses` reference may run the bundled action `id`. Only a plainly
+ * written `builtin/<id>` is judged by its id. Any other `builtin/` spelling
+ * (spaces, `.` or `..`, empty or absolute segments, other letter case) may
+ * resolve to `id` on some filesystem or install, so it counts too. Hosts use
+ * it to lock conservatively; a spelling the executor rejects locks as well.
+ */
 export function mayRunBuiltinAction(uses: string, id: string): boolean {
   const trimmed = uses.trim();
   if (PLAIN_BUILTIN_REF.test(trimmed)) return trimmed === `builtin/${id}`;
   return /^builtin(?:\/|\\)/i.test(trimmed);
 }
 
+/** The catalog entry for a step, or null for an action the catalog doesn't know. */
 export function workflowStepCatalogEntry(step: {
   readonly uses?: string;
   readonly script: boolean;
@@ -360,6 +369,7 @@ export function workflowStepCatalogEntry(step: {
   return null;
 }
 
+/** What a card shows for a step: its task name and icon, with fallbacks. */
 export function workflowStepDisplay(step: {
   readonly uses?: string;
   readonly script: boolean;
@@ -369,8 +379,10 @@ export function workflowStepDisplay(step: {
   readonly task: string;
   readonly title: string;
   readonly icon: WorkflowStepGlyphIcon;
+  /** The action id, shown only when the catalog has no task name for it. */
   readonly actionId?: string;
 } {
+  // `hidden` only keeps an entry out of the picker; cards still name it.
   const known = workflowStepCatalogEntry(step);
   if (known) {
     return {
@@ -388,10 +400,12 @@ export function workflowStepDisplay(step: {
   };
 }
 
+/** What the step picker adds: a built-in action, a script, or any action. */
 export type WorkflowStepChoice =
   | { readonly kind: 'builtin'; readonly actionId: string }
   | { readonly kind: 'script' }
   | { readonly kind: 'custom' }
+  /** A router and paths after it, offered where a job can end in paths. */
   | { readonly kind: 'split' };
 
 export interface WorkflowStepPickerOption {
@@ -413,8 +427,17 @@ const CUSTOM_STEP = entry(
   PipelineIcon,
 );
 
+/**
+ * Built-in actions the picker offers only in their own way. A router is
+ * "Split into paths", which adds paths with it, and only where a job can
+ * end in paths (`offerSplit`).
+ */
 const PICKER_DEFERRED: ReadonlySet<string> = new Set(['router']);
 
+/**
+ * The step picker's options in purpose order, filtered by `query` against
+ * each option's task name and description. Hidden entries never show.
+ */
 export function workflowStepPickerSections(
   query = '',
   { offerSplit = false }: { readonly offerSplit?: boolean } = {},
@@ -463,11 +486,16 @@ export function workflowStepPickerSections(
   return sections;
 }
 
+/**
+ * What an automation does, as its one action card (CAN-4224 phase 06). These
+ * are never steps a workflow adds, so the picker never offers them.
+ */
 export type WorkflowDesignerActionKind =
   | 'start-chat'
   | 'send-message'
   | 'run-workflow'
   | 'resume-run'
+  /** An automation's `ifCommand`, between its trigger and its action. */
   | 'only-continue-if';
 
 export const WORKFLOW_DESIGNER_ACTIONS: Readonly<

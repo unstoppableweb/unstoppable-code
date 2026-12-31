@@ -165,6 +165,7 @@ export function FactDetailDrawer({
   );
 }
 
+/** The drawer's own card when it sits in the page; the Sheet frames it otherwise. */
 function CardIfEmbedded({
   embedded,
   children,

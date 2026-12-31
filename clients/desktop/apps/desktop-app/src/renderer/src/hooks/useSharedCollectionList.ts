@@ -54,6 +54,13 @@ function getCloudAccountIdentity(
   ].join(':');
 }
 
+/**
+ * Cursor-paginated loader for shared Collections from the configured Canopy
+ * Cloud backend.
+ *
+ * Mirrors {@link useSharedPipelineList}/{@link useSharedSkillList}. Skipped
+ * entirely when the account does not advertise `collections-crud-v1`.
+ */
 export function useSharedCollectionList(
   initialFilters?: SharedCollectionListFilters,
 ): UseSharedCollectionListReturn {

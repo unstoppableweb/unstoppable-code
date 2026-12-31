@@ -1,7 +1,9 @@
 import type { AiGatewayModelCatalogResponse } from '@canopy/protocol/ai-gateway-models';
 
+/** The picker's catalog states; `ready` is sticky once a catalog applied. */
 export type GatewayCatalogServiceStatus = 'loading' | 'ready' | 'failed';
 
+/** The shared cache file as read (desktop-shared `readAiGatewayModelCatalogCache`). */
 export interface GatewayCatalogCacheRead {
   readonly entry?: {
     readonly fetchedAt: string;
@@ -10,6 +12,7 @@ export interface GatewayCatalogCacheRead {
   readonly freshness: 'fresh' | 'stale' | 'missing';
 }
 
+/** One locked refresh (desktop-shared `refreshAiGatewayModelCatalog`). */
 export type GatewayCatalogRefreshResult =
   | {
       readonly status: 'updated' | 'not-modified';
@@ -18,26 +21,43 @@ export type GatewayCatalogRefreshResult =
   | { readonly status: 'busy' }
   | { readonly status: 'failed'; readonly error: unknown };
 
+/** What the host supplies: the shared cache's reader and locked writer. */
 export interface GatewayCatalogStore {
+  /** The server (URL origin) and brand namespace the store fetches from. */
   readonly source: {
     readonly serverOrigin: string;
     readonly brandApiNamespace: string;
   };
+  /** How long a fetched catalog stays fresh. */
   readonly ttlMs: number;
   read(): Promise<GatewayCatalogCacheRead>;
   refresh(signal: AbortSignal): Promise<GatewayCatalogRefreshResult>;
 }
 
 const RETRY_DELAYS_MS = [60_000, 120_000, 240_000, 480_000, 900_000];
+/** Another process holds the refresh lock; no attempt failed yet. */
 const BUSY_DELAY_MS = 60_000;
 
 export interface GatewayCatalogService {
+  /** Reads the cache, then fetches when it is not fresh. Runs once. */
   start(): Promise<void>;
+  /**
+   * Attempt a fetch now, resetting the retry backoff. Joins an attempt that
+   * is already in flight. Resolves (never rejects) when the attempt finishes.
+   * A loaded catalog keeps its TTL and backoff.
+   */
   retry(): Promise<void>;
   getStatus(): GatewayCatalogServiceStatus;
   dispose(): void;
 }
 
+/**
+ * The AI Gateway model catalog refresh (CAN-9909): moved unchanged from
+ * Electron main's in-process service, so the TTL (15 min), the failure
+ * backoff (1 to 15 min), the busy-lock wait and the sticky `ready` behave
+ * as before. One instance per process; the shared cache file is written
+ * only through the store's locked refresh.
+ */
 export function createGatewayCatalogService(options: {
   store: GatewayCatalogStore;
   onCatalog: (catalog: AiGatewayModelCatalogResponse) => void;
@@ -124,6 +144,7 @@ export function createGatewayCatalogService(options: {
   return {
     start(): Promise<void> {
       startPromise ??= start().catch(() => {
+        // An unreadable cache reads as missing; never reject a caller.
         void refresh();
       });
       return startPromise;

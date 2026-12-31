@@ -167,6 +167,7 @@ export function acceptanceCommandArgs(
   ];
 }
 
+/** Only the exact identity stream can attest owner.stop's final absence check. */
 export function parseAcceptanceSupervisorProof(
   text,
   identity,
@@ -525,6 +526,7 @@ export async function runAcceptanceCommand(
   let terminal;
   try {
     if (options.signal?.aborted) interrupt();
+    // The real runner arms its own work/cleanup bounds before this outer fallback.
     const commandEnv = { ...process.env };
     delete commandEnv.CANOPY_E2E_ACCEPTANCE_CONTROLLER_FIXTURE;
     delete commandEnv.CANOPY_E2E_ACCEPTANCE_CONTROLLER_OWNED_PID_FILE;

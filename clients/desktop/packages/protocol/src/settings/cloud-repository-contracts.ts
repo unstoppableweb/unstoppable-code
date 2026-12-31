@@ -1,3 +1,14 @@
+// ---------------------------------------------------------------------------
+// Repository-backed cloud projects: the browser-safe vocabulary the shared
+// GitHub UI reads (REG-3021).
+//
+// Moved verbatim from `apps/web/src/lib/cloud/cloud-repository-contracts.ts`,
+// which re-exports these and keeps the create request, its parser and the
+// repository DTO guards. Holds the repository failure codes, the provisioning
+// states, the repository visibilities and the allowlisted error details.
+// Browser-safe: it imports only the browser-safe GitHub error codes.
+// ---------------------------------------------------------------------------
+
 import {
   isGitHubCloudErrorCode,
   type GitHubCloudErrorCode,
@@ -20,6 +31,11 @@ export const GITHUB_REPOSITORY_VISIBILITIES = [
 export type GitHubRepositoryVisibility =
   (typeof GITHUB_REPOSITORY_VISIBILITIES)[number];
 
+/**
+ * Every typed repository failure. Status, copy and retryability live in
+ * `cloud-repository-errors.ts`; GitHub connection failures keep their own
+ * `GitHubCloudErrorCode`s instead of aliases here.
+ */
 export const CLOUD_REPOSITORY_ERROR_CODES = [
   'cloud-repository-disabled',
   'cloud-repository-url-invalid',
@@ -53,6 +69,7 @@ export const CLOUD_REPOSITORY_ERROR_CODES = [
 export type CloudRepositoryErrorCode =
   (typeof CLOUD_REPOSITORY_ERROR_CODES)[number];
 
+/** Any code a repository route or a stored provisioning failure reports. */
 export type CloudRepositoryFailureCode =
   | CloudRepositoryErrorCode
   | GitHubCloudErrorCode;
@@ -80,6 +97,17 @@ export function isCloudRepositoryFailureCode(
   return isCloudRepositoryErrorCode(value) || isGitHubCloudErrorCode(value);
 }
 
+// ---------------------------------------------------------------------------
+// Error details
+// ---------------------------------------------------------------------------
+
+/**
+ * The only details an error may carry: owner-visible identifiers and digests.
+ * `requestId` is the create's idempotency key; `workspaceId` the project's
+ * external id once a row exists, so the client can surface and recover it.
+ * `repositoryFullName` (`owner/name`) names the canopy.json child repository
+ * a multi-repo failure is about (REG-3023).
+ */
 export interface CloudRepositoryErrorDetails {
   requestId?: string;
   workspaceId?: string;
@@ -88,6 +116,7 @@ export interface CloudRepositoryErrorDetails {
   repositoryFullName?: string;
 }
 
+/** The web `isCanonicalUuid` (`apps/web/src/lib/uuid.ts`): RFC 4122, lower case. */
 const CANONICAL_UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -105,6 +134,10 @@ function isSha256Hex(value: unknown): value is string {
   return typeof value === 'string' && SHA256_HEX.test(value);
 }
 
+/**
+ * Allowlists untrusted details: keeps each known field only in its exact
+ * format and drops everything else. Null when nothing survives.
+ */
 export function readCloudRepositoryErrorDetails(
   value: unknown,
 ): CloudRepositoryErrorDetails | null {

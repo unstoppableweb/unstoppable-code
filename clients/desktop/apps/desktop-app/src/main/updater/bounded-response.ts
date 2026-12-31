@@ -1,3 +1,4 @@
+/** A bounded response body. The caller owns HTTP status and content validation. */
 export async function readBoundedBody(
   response: Response,
   maxBytes: number,

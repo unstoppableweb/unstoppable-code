@@ -93,6 +93,17 @@ import { ChatDropOverlay } from '@/components/chat/ChatDropOverlay';
 import { ScheduledSendControl } from '@/components/chat/ScheduledSendChip';
 import { useFakeSpeechLevel } from './ComposerVoiceOptionsLab';
 
+/**
+ * Dev-only gallery of every chat composer state, side by side: the one-line
+ * box, everything that makes it tall, the settings row's variations and the
+ * composer's other modes. Each card is assembled from the same pieces
+ * `ChatInput` uses, in the same order and with the same conditions, fed with
+ * sample state.
+ *
+ * Open: composer-status-lab with `?view=states` (`&theme=light` for light).
+ */
+
+/** File contents the lab's `readFileContent` stand-in serves, by path. */
 export const GALLERY_FILE_CONTENTS: Readonly<Record<string, string>> = {
   '/lab/canopy/src/upload/uploader.ts':
     'export async function upload(file: File): Promise<void> {\n  await send(file);\n}\n',
@@ -101,11 +112,14 @@ export const GALLERY_FILE_CONTENTS: Readonly<Record<string, string>> = {
 };
 
 const DEFAULT_PLACEHOLDER = defaultChatPlaceholder(true, true);
+/** The gallery's "now", so the scheduled chip reads "Tomorrow 9:00 AM". */
 const GALLERY_NOW = new Date(2026, 9, 2, 11, 20);
 const DEFAULT_MODEL = 'opus[1m]';
 const PANEL_WIDTH = 720;
+// ChatInput's toolbar compacts under 40rem of box width.
 const COMPACT_BOX_WIDTH = 640;
 const COMPACT_CHIPS_BOX_WIDTH = 480;
+// The box sits 16px inside the panel on each side.
 const BOX_INSET = 32;
 
 function labWatcher(id: string, label: string): AppAdvisorWatcherSummary {
@@ -154,11 +168,13 @@ const LAB_MANY_ATTACHMENTS: AttachmentMeta[] = [
   labAttachment('Xcode_27.1_beta.xip'),
 ];
 
+/** A stand-in screenshot, drawn as SVG so the lab needs no image files. */
 function labScreenshot(accent: string, label: string): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="300" viewBox="0 0 480 300"><rect width="480" height="300" fill="#16181d"/><rect x="0" y="0" width="480" height="36" fill="#22252c"/><circle cx="20" cy="18" r="6" fill="#ff5f57"/><circle cx="40" cy="18" r="6" fill="#febc2e"/><circle cx="60" cy="18" r="6" fill="#28c840"/><rect x="24" y="64" width="300" height="14" rx="7" fill="#3a3f4a"/><rect x="24" y="92" width="380" height="14" rx="7" fill="#3a3f4a"/><rect x="24" y="120" width="220" height="14" rx="7" fill="#3a3f4a"/><rect x="24" y="168" width="432" height="96" rx="10" fill="${accent}" opacity="0.9"/><text x="44" y="224" font-family="Menlo, monospace" font-size="22" fill="#fff">${label}</text></svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
+/** What the lab's `readFilePreview` stand-in returns, by path. */
 export const GALLERY_FILE_PREVIEWS: Readonly<
   Record<string, { kind: 'image' | 'text' | 'unsupported'; content: string }>
 > = {
@@ -234,6 +250,7 @@ function labUsage(model: string, contextPercent: number): UsageIndicatorUsage {
 interface ComposerStateSpec {
   readonly id: string;
   readonly title: string;
+  /** Chat panel width; the box is 32px narrower. */
   readonly width?: number;
   readonly text?: string;
   readonly streaming?: boolean;
@@ -245,15 +262,24 @@ interface ComposerStateSpec {
   readonly scheduleError?: string;
   readonly terminalError?: string;
   readonly planMode?: boolean;
+  /** A plan waits: the box is the plan-approval prompt. */
   readonly planReady?: boolean;
+  /** The prompt was closed: Plan's chip reads "Plan ready". */
   readonly planReadyClosed?: boolean;
+  /** Comments on the waiting plan the agent has not received. */
   readonly planUnsentComments?: number;
+  /** A question waits: the box asks it (a chat-playground preset id). */
   readonly question?: string;
+  /** The question prompt was closed: the chip beside + reads "Question". */
   readonly questionClosed?: boolean;
   readonly multiRepo?: boolean;
+  /** Dictation is turned off or unsupported: no microphone. */
   readonly voiceOff?: boolean;
+  /** Another composer downloads the speech model: the mic is preparing. */
   readonly voicePreparing?: boolean;
+  /** The recording row, in this phase (a take, or the download it waits for). */
   readonly voiceRecording?: DictationRowPhase;
+  /** The take's words so far, while listening. */
   readonly voiceLiveText?: string;
   readonly dragging?: boolean;
   readonly pendingModel?: boolean;
@@ -266,9 +292,11 @@ interface ComposerStateSpec {
   readonly fastMode?: boolean;
   readonly approvalMode?: ApprovalMode;
   readonly contextPercent?: number;
+  /** A next prompt suggestion the empty composer offers (Labs). */
   readonly promptSuggestion?: string;
 }
 
+/** One composer, assembled the way ChatInput assembles it. */
 function GalleryComposer({
   spec,
 }: {
@@ -301,7 +329,10 @@ function GalleryComposer({
   const text = serializeEditorValue(value).text;
   const width = spec.width ?? PANEL_WIDTH;
   const isCompact = width - BOX_INSET < COMPACT_BOX_WIDTH;
+  // ChatInput draws the chips small under 30rem of box width.
   const chipsCompact = width - BOX_INSET < COMPACT_CHIPS_BOX_WIDTH;
+  // As in ChatInput: a draft starting with `!` is a shell command, sent
+  // without the `!` (first line only).
   const terminal = text.replace(/^\s+/, '').startsWith('!');
   const terminalCommand = terminal
     ? (text
@@ -325,6 +356,8 @@ function GalleryComposer({
       : null;
   const planCard = spec.planReady === true && spec.planReadyClosed !== true;
   const planReadyChip = spec.planReadyClosed === true;
+  // A question asks in the box as a plan does. Sending the last answer
+  // starts the same question again, so the lab can be replayed.
   const questionPreset = QUESTION_PRESETS.find(
     (preset) => preset.id === spec.question,
   );
@@ -389,6 +422,7 @@ function GalleryComposer({
         onStart={(): void => {}}
         onStop={(): void => {}}
         disabled={terminal}
+        capsule
         shortcut={DICTATION_SHORTCUT_LABEL}
         preparing={spec.voicePreparing === true}
       />
@@ -403,6 +437,7 @@ function GalleryComposer({
     : CHAT_COMPOSER_SHELL_CLASS;
   const slateContainerClassName =
     expandedComposerEditorContainerClassName('comfortable');
+  // The take's words so far, at the caret, as the composer shows them.
   useEffect(() => {
     setPendingInsertion(editor, spec.voiceLiveText ?? '');
   }, [editor, spec.voiceLiveText]);
@@ -809,6 +844,8 @@ function GalleryComposer({
                 menuAlignEdge="right"
               />
               <div className="shrink-0">
+                {/* The composer's 32px round trigger, as the app's wrapper
+                    draws it. */}
                 <UsageIndicator
                   usage={labUsage(modelId, spec.contextPercent ?? 12)}
                   isCodex={isCodex}
@@ -824,6 +861,7 @@ function GalleryComposer({
   );
 }
 
+/** A short exchange above the composer, for states about the whole chat. */
 function GalleryTranscript(): JSX.Element {
   return (
     <div className="mx-auto flex w-full max-w-[var(--chat-reading-width)] flex-col gap-4 px-4 py-6 text-s">
@@ -838,6 +876,7 @@ function GalleryTranscript(): JSX.Element {
   );
 }
 
+/** ChatInput's read-only footer: the banner in place of the box. */
 function ReadOnlyComposer({ stale }: { readonly stale: boolean }): JSX.Element {
   const actions = (
     <>
@@ -1205,6 +1244,7 @@ const SECTIONS: readonly GallerySection[] = [
 ];
 
 export function ComposerStatesGallery(): JSX.Element {
+  // The lab's entry applies `?theme=` before the first render.
   const [dark, setDark] = useState(
     () => new URLSearchParams(window.location.search).get('theme') !== 'light',
   );
@@ -1257,6 +1297,7 @@ export function ComposerStatesGallery(): JSX.Element {
                         <>
                           {state.dragging ? <GalleryTranscript /> : null}
                           <GalleryComposer spec={state} />
+                          {/* The whole chat dims while files are dragged. */}
                           {state.dragging ? <ChatDropOverlay /> : null}
                         </>
                       )}

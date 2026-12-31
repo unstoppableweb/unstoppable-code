@@ -68,6 +68,13 @@ const REJECTIONS: Readonly<
   },
 };
 
+/**
+ * `settings.open`: show one account or organization settings destination.
+ * The route is validated against the shared `SettingsRoute` schema before the
+ * port runs; the port checks the account and membership the route needs.
+ * Opening settings changes only what the user sees, so it is not an
+ * idempotent write and takes no limits reservation.
+ */
 export function createSettingsActionFamily<H>(options: {
   port: AgentSettingsPort<H>;
   scriptPreferences?: ScriptPreferencesPort<H>;
@@ -125,6 +132,9 @@ export function createSettingsActionFamily<H>(options: {
             await options.port.aiGateway(action, call),
           );
         } catch (error) {
+          // A host's typed refusal (a write it cannot confirm, a scope the
+          // account cannot reach) keeps its code and message; anything else
+          // stays generic, so no backend detail reaches the agent.
           if (error instanceof AgentPortError)
             return portErrorResponse(call, action.type, error);
           return agentActionError(
@@ -170,6 +180,7 @@ export function createSettingsActionFamily<H>(options: {
   });
 }
 
+/** The route as JSON, without the optional fields it leaves out. */
 function routeJson(route: SettingsRoute): AgentJson {
   const json: Record<string, AgentJson> = {};
   for (const [key, value] of Object.entries(route)) {
@@ -297,6 +308,7 @@ const settingsOpenDispatchJsonSchema: AgentActionFamilyJsonSchema = {
   ],
 };
 
+/** Shared by the live family and static provider tool projections. */
 export const settingsDispatchJsonSchema: AgentActionFamilyJsonSchema = {
   properties: {
     ...settingsOpenDispatchJsonSchema.properties,

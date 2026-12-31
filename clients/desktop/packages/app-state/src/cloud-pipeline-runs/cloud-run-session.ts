@@ -31,19 +31,48 @@ import type {
 import { isTerminalCloudRun } from './cloud-runs-store';
 import { cloudErrorOf, isOutcomeUnknown, requestCloud } from './request';
 
+/**
+ * One open cloud run (CAN-6326): its detail, live over the web core's
+ * `worker.pipeline.execution.events` push, a step's full log read by
+ * position with `core.pipeline.execution.stepLog.read` instead of the
+ * bounded output the events carry, its saved reports through
+ * `core.pipeline.execution.artifact.read`, what it was charged through
+ * `core.cost.cloudRun.get` (CAN-6881), and every CAN-4141 control.
+ *
+ * Output and gap items only say there is more to read: the log itself is
+ * always read by index, so a line is never shown twice or out of order.
+ */
+
+/** The most log lines one view keeps before Load more asks for the rest. */
 export const CLOUD_RUN_LOG_LINES_MAX = 20_000;
+/** The most bytes one report read keeps. */
 export const CLOUD_RUN_ARTIFACT_BYTES_MAX = 16 * 1024 * 1024;
+/** How long events are gathered before the detail is read again. */
 const DETAIL_REREAD_MS = 250;
+/**
+ * How often an open run's cost is read again (CAN-6881): its model calls
+ * settle as it runs, and its sandbox is settled after it ends, with no
+ * status change to read it on.
+ */
 export const CLOUD_RUN_COST_REREAD_MS = 60_000;
+/**
+ * How often the child runs a run's steps started are read again while any
+ * has not ended (CAN-6868): a child's events go to its own stream, so a
+ * child that pauses or ends while its parent waits changes nothing the
+ * parent's stream sends; a read that failed is tried again then too.
+ */
 export const CLOUD_RUN_CHILD_REREAD_MS = 10_000;
+/** A step's statuses after which it starts no child. */
 const STEP_ENDED: ReadonlySet<string> = new Set([
   'success',
   'failure',
   'cancelled',
   'skipped',
 ]);
+/** Stream reopens in a row that may fail before the run reads offline. */
 const STREAM_REOPENS_MAX = 3;
 const STREAM_REOPEN_MS = 2_000;
+/** A stream open this long was healthy; its end starts the count again. */
 const STREAM_HEALTHY_MS = 30_000;
 
 export type CloudPipelineRunControl =
@@ -55,21 +84,30 @@ export type CloudPipelineRunControl =
   | 'variant-cancel';
 
 export interface CloudPipelineRunLog {
+  /** The physical job: a matrix variant's own id. */
   readonly jobId: string;
   readonly stepId: string;
+  /** In index order; an index the run recorded without its text is skipped. */
   readonly entries: readonly CorePipelineStepLogEntry[];
+  /** Where the next read starts. */
   readonly nextIndex: number;
+  /** The run ended and every line was read. */
   readonly complete: boolean;
   readonly loading: boolean;
+  /** More lines may follow than this view keeps; Load more reads them. */
   readonly capped: boolean;
   readonly error: CanopyErrorPayload | null;
 }
 
+/** What a run was charged, as its ledger records it (CAN-6881). */
 export interface CloudPipelineRunCost {
+  /** Null until read, and while the web core serves no run cost. */
   readonly view: z.output<typeof CostCloudRunGetResultSchema> | null;
+  /** The web core doesn't serve a run's cost: nothing is shown. */
   readonly unavailable: boolean;
 }
 
+/** Where the events stream stands. */
 export type CloudPipelineRunLiveState =
   | 'connecting'
   | 'live'
@@ -80,13 +118,25 @@ export interface CloudPipelineRunSessionState {
   readonly executionId: string;
   readonly view: WorkerPipelineExecutionView | null;
   readonly loading: boolean;
+  /** The run could not be read. */
   readonly error: CanopyErrorPayload | null;
   readonly live: CloudPipelineRunLiveState;
   readonly log: CloudPipelineRunLog | null;
+  /** Controls in flight. */
   readonly pending: Readonly<Partial<Record<CloudPipelineRunControl, true>>>;
+  /** The last control's refusal, in the cloud's words. */
   readonly controlError: string | null;
+  /**
+   * A control of this run may have been applied though it failed (CAN-7196):
+   * set while any of its keyed calls is unknown, cleared only by a result.
+   */
   readonly controlUnknown: boolean;
   readonly cost: CloudPipelineRunCost;
+  /**
+   * The child runs its `run-pipeline` steps started (CAN-6868), by
+   * execution id, as each was last read: its workflow name and status. A
+   * child that could not be read yet is absent.
+   */
   readonly children: Readonly<Record<string, WorkerPipelineExecution>>;
 }
 
@@ -95,23 +145,31 @@ export interface CloudPipelineRunArtifactContent {
   readonly contentType: string;
   readonly sizeBytes: number;
   readonly text: string;
+  /** The report is larger than this read keeps. */
   readonly truncated: boolean;
 }
 
 export interface CloudPipelineRunSession extends StoreApi<CloudPipelineRunSessionState> {
+  /** Reads the run and follows its events until `close`. */
   open(): void;
   close(): void;
+  /** Closed: answers that arrive now belong to a detail that went away. */
   isClosed(): boolean;
+  /** Reads one step's log from its first line. */
   selectStep(jobId: string, stepId: string): void;
+  /** Reads past the lines this view keeps. */
   loadMoreLog(): void;
   readArtifact(
     artifact: WorkerPipelineArtifact,
   ): Promise<CloudPipelineRunArtifactContent>;
   cancel(): Promise<void>;
+  /** Resumes the run, answering its pending input requests when given. */
   resume(
     pauseResponses?: readonly WorkerPipelinePauseResponse[],
   ): Promise<void>;
+  /** Runs the failed work again in place. */
   retry(): Promise<void>;
+  /** Starts the pinned snapshot over as a new run; resolves with its id. */
   rerun(): Promise<string>;
   retryMatrixJob(
     jobId: string,
@@ -124,8 +182,10 @@ export interface CloudPipelineRunSession extends StoreApi<CloudPipelineRunSessio
 export interface CloudPipelineRunSessionOptions {
   readonly invoker: CoreCoworkInvoker;
   readonly executionId: string;
+  /** Called with every newer read of the run, for the list to follow. */
   readonly onView?: (view: WorkerPipelineExecutionView) => void;
   readonly randomId?: () => string;
+  /** Shared across sessions; the session keeps its own when absent. */
   readonly controlKeys?: CloudRunControlKeys;
   readonly now?: () => number;
   readonly setTimer?: (callback: () => void, ms: number) => Timer;
@@ -139,6 +199,11 @@ export interface UnsettledIds {
   readonly newExecutionId?: string;
 }
 
+/**
+ * The ids of each control whose outcome is unknown, by run, method and
+ * params. Hosts share one between every session of an account, so a control
+ * sent again from another surface (a row, then the run's detail) replays.
+ */
 export type CloudRunControlKeys = Map<string, UnsettledIds>;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -159,6 +224,7 @@ function toFrame(value: unknown): Frame {
   return { kind: 'end', error: error.success ? error.data : null };
 }
 
+/** Base64 to bytes without Node's Buffer, so the browser reads it too. */
 function decodeBase64(data: string): Uint8Array {
   const binary = atob(data);
   const bytes = new Uint8Array(binary.length);
@@ -196,14 +262,20 @@ export function createCloudPipelineRunSession({
   let cursor: CanopyStreamCursor | null = null;
   let rereadTimer: Timer | null = null;
   let reopenTimer: Timer | null = null;
+  // Each selected step's reads carry its generation; a newer selection
+  // leaves the older reads' answers unused.
   let logGeneration = 0;
   let logReading = false;
   let logAgain = false;
+  // Detail reads overlap (open, events, controls); only a newer one applies.
   let detailRequested = 0;
   let detailApplied = 0;
   let following = false;
   const unsettled = controlKeys;
 
+  // The run's cost is read when the run opens, whenever its status changes,
+  // and every CLOUD_RUN_COST_REREAD_MS while the session is open, so charges
+  // settled after the run ended show too; only a newer read applies.
   let costRequested = 0;
   let costStatus: string | null = null;
   let costTimer: Timer | null = null;
@@ -228,6 +300,8 @@ export function createCloudPipelineRunSession({
       store.setState({ cost: { view, unavailable: false } });
     } catch (error) {
       if (closed || seq !== costRequested) return;
+      // A web core that serves no run cost shows none; any other failure
+      // keeps what was shown, and the next status change reads it again.
       if (cloudErrorOf(error).kind === 'capability_unavailable')
         store.setState({ cost: { view: null, unavailable: true } });
     } finally {
@@ -235,8 +309,18 @@ export function createCloudPipelineRunSession({
     }
   };
 
+  /** The child reads in flight, by execution id. */
   const childReads = new Set<string>();
+  /**
+   * Children the web core answered `not_found` for after their step had
+   * ended: most likely never started (refused), so not read again on the
+   * timer, only once more with each newer detail. The runner names a child
+   * before its record exists, so a miss while its step runs counts for
+   * nothing, and any successful read clears the mark.
+   */
   const childrenMissing = new Set<string>();
+  // Bumped as a newer detail clears the misses: a miss from a read sent
+  // before it is stale, and that child is read again instead.
   let missGeneration = 0;
   let childTimer: Timer | null = null;
   const scheduleChildren = (): void => {
@@ -248,6 +332,12 @@ export function createCloudPipelineRunSession({
     }, CLOUD_RUN_CHILD_REREAD_MS);
   };
 
+  /**
+   * Reads each child run a step of `view` names that is not known to have
+   * ended: its name and status show under the step that started it. Runs
+   * as the run's own view changes, and every CLOUD_RUN_CHILD_REREAD_MS
+   * while a child has not been read as ended.
+   */
   const readChildren = (view: WorkerPipelineExecutionView): void => {
     const known = store.getState().children;
     let anyOpen = false;
@@ -265,6 +355,8 @@ export function createCloudPipelineRunSession({
           anyOpen = true;
           if (childReads.has(childId)) continue;
           childReads.add(childId);
+          // Only a read sent after its step ended can show the child never
+          // started; one sent while it ran may come before its record.
           const stepEnded = STEP_ENDED.has(step.status);
           const generation = missGeneration;
           void requestCloud(
@@ -283,6 +375,7 @@ export function createCloudPipelineRunSession({
                 },
               });
             })
+            // An unreadable child stays as it was until it is read again.
             .catch((error: unknown) => {
               if (
                 stepEnded &&
@@ -307,10 +400,13 @@ export function createCloudPipelineRunSession({
       if (!store.getState().cost.unavailable) void readCost();
     }
     const current = store.getState().view;
+    // A summary-only view keeps the detail already read.
     const next =
       view.detail === undefined && current?.detail !== undefined
         ? { ...view, detail: current.detail }
         : view;
+    // A newer detail may come with a child recorded after its step ended:
+    // each child missed so far is read once more.
     if (
       view.detail !== undefined &&
       view.detail.revision !== current?.detail?.revision
@@ -336,6 +432,7 @@ export function createCloudPipelineRunSession({
       detailApplied = seq;
       setView(view);
     } catch (error) {
+      // A read that fails after the run was shown keeps what was shown.
       if (!closed && store.getState().view === null)
         store.setState({ error: cloudErrorOf(error) });
     } finally {
@@ -352,6 +449,7 @@ export function createCloudPipelineRunSession({
     }, DETAIL_REREAD_MS);
   };
 
+  /** Reads the selected log forward until it is caught up or capped. */
   const readLog = async (generation: number): Promise<void> => {
     if (logReading) {
       logAgain = true;
@@ -411,6 +509,7 @@ export function createCloudPipelineRunSession({
       } while (logAgain && !closed && generation === logGeneration);
     } finally {
       logReading = false;
+      // A read asked for while another selection's read ran starts now.
       if (logAgain && !closed) {
         logAgain = false;
         void readLog(logGeneration);
@@ -426,6 +525,7 @@ export function createCloudPipelineRunSession({
       const current = store.getState().view;
       setView({ execution: event.execution, detail: current?.detail });
       scheduleReread();
+      // A step may have started or ended: its log may have more.
       const log = store.getState().log;
       if (log !== null && !log.complete) void readLog(logGeneration);
       return;
@@ -446,6 +546,7 @@ export function createCloudPipelineRunSession({
     return execution !== undefined && isTerminalCloudRun(execution);
   };
 
+  /** Waits out a reopen's backoff; false once closed meanwhile. */
   const backOff = async (failures: number): Promise<boolean> => {
     await new Promise<void>((resolve) => {
       reopenTimer = setTimer(resolve, STREAM_REOPEN_MS * failures);
@@ -455,6 +556,9 @@ export function createCloudPipelineRunSession({
   };
 
   const follow = async (): Promise<void> => {
+    // Failed opens and streams that end early, in a row. Only a stream that
+    // stayed open a while resets the count, so one that fails right after
+    // its snapshot can't reopen without end.
     let failures = 0;
     const failed = async (): Promise<boolean> => {
       failures += 1;
@@ -510,6 +614,7 @@ export function createCloudPipelineRunSession({
         if (!(await failed())) return;
         continue;
       }
+      // The stream ends with the run; read it once more for its last detail.
       await readDetail();
       if (ended()) {
         store.setState({ live: 'ended' });
@@ -519,6 +624,7 @@ export function createCloudPipelineRunSession({
     }
   };
 
+  /** Follows the run's events unless a follow is already running. */
   const startFollowing = (): void => {
     if (following || closed) return;
     following = true;
@@ -548,6 +654,7 @@ export function createCloudPipelineRunSession({
     }
   };
 
+  /** This session's keyed calls whose outcome is unknown. */
   const unknownKeys = new Set<string>();
   const markUnknown = (key: string, unknown: boolean): void => {
     if (unknown) unknownKeys.add(key);
@@ -555,6 +662,11 @@ export function createCloudPipelineRunSession({
     store.setState({ controlUnknown: unknownKeys.size > 0 });
   };
 
+  /**
+   * A keyed call. Its ids are kept while its outcome is unknown, so sending
+   * the same control again replays it instead of acting twice (a second
+   * Start over would record a second run); a settled call drops them.
+   */
   const keyed = async <Result>(
     method: string,
     params: Record<string, unknown>,
@@ -562,6 +674,9 @@ export function createCloudPipelineRunSession({
     options: { readonly newExecution?: boolean } = {},
   ): Promise<Result> => {
     const key = `${method}\u0000${JSON.stringify(params)}`;
+    // Ids already kept mean an earlier send of this call ended unknown: it
+    // stays unknown whatever this one is answered (CAN-7196), so only a
+    // result drops them.
     const earlier = unsettled.get(key);
     const ids = earlier ?? {
       requestId: randomId(),
@@ -581,6 +696,7 @@ export function createCloudPipelineRunSession({
     }
   };
 
+  /** A keyed control: its request id is also its idempotency key. */
   const control = (
     method: string,
     params: Record<string, unknown>,
@@ -610,6 +726,8 @@ export function createCloudPipelineRunSession({
     if (execution.executionId !== executionId) return;
     setView({ execution, detail: store.getState().view?.detail });
     scheduleReread();
+    // Try again and resume run an ended run again under the same id; its
+    // events stream ended with it, so follow the run again.
     if (!isTerminalCloudRun(execution)) startFollowing();
   };
 
@@ -659,6 +777,7 @@ export function createCloudPipelineRunSession({
     loadMoreLog: (): void => {
       const log = store.getState().log;
       if (log === null) return;
+      // Past the cap, the view keeps the newest lines it reads.
       store.setState({
         log: {
           ...log,

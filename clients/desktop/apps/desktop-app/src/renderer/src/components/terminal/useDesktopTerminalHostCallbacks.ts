@@ -11,6 +11,7 @@ import {
 export interface DesktopTerminalHostCallbacks {
   onSendToChat?: (text: string) => void;
   getPathsForFiles: (files: ReadonlyArray<File>) => Promise<string[]>;
+  /** The desktop text-field menu would act on xterm's hidden textarea. */
   suppressNativeContextMenu: true;
   onOpenLink: (url: string) => void;
 }

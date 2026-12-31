@@ -4,6 +4,10 @@ import type { JSX } from 'react';
 import { ConfirmDialog } from '@canopy/ui-shared/components';
 import { SHARED_ARTIFACT_COPY } from './shared-artifact-copy';
 
+/**
+ * Asked before republishing an artifact that has a public link. Built for
+ * CAN-8018: republish is desktop-only, so nothing mounts it yet.
+ */
 export function RepublishPublicArtifactConfirmDialog({
   busy,
   errorMessage,

@@ -3,6 +3,7 @@ import process from 'node:process';
 import { syncBuiltinESMExports } from 'node:module';
 
 const point = process.env.TERMINAL_CRASH_POINT;
+// A run that forgets crashes only on writes from its forget on.
 const armed = (): boolean =>
   process.env.TERMINAL_FORGET !== '1' ||
   process.env.TERMINAL_CRASH_ARMED === '1';
@@ -33,8 +34,11 @@ fs.writeFileSync = (...args: Parameters<typeof write>): void => {
     process.exit(73);
 };
 const promisedRename = fs.promises.rename;
+// The record (the authority's install, layout included) and main's legacy
+// file, which it only ever replaces with the forward fence.
 function installKind(from: fs.PathLike, to: fs.PathLike): string | undefined {
   const target = String(to).replaceAll('\\', '/');
+  // The layout is the record's (CAN-9905): main installs no layout file.
   const kind = target.endsWith('/record.json')
     ? 'record'
     : target.endsWith('/terminal-state.json')

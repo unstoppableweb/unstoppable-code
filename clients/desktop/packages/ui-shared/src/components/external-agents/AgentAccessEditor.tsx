@@ -54,13 +54,16 @@ export interface AgentAccessEditorProps {
     enabled: boolean,
   ) => void;
   readonly toolCount: AgentAccessToolCount;
+  /** Disables every control, e.g. while the form submits. */
   readonly disabled?: boolean;
 }
 
+/** Whether the selected tools exceed the connection's tool limit. */
 export function agentToolCountOverLimit(count: AgentAccessToolCount): boolean {
   return count.enabled > count.max;
 }
 
+/** A concise explanation of a tool's effect, shared by each access surface. */
 export function AgentToolMarkerLabel({
   marker,
 }: {
@@ -230,15 +233,17 @@ function AgentAccessGroup({
             hidden={!expanded}
             className="flex flex-col divide-y"
           >
-            {group.tools.map((tool): JSX.Element => (
-              <AgentAccessTool
-                key={tool.name}
-                groupId={group.id}
-                tool={tool}
-                disabled={disabled}
-                onToolChange={onToolChange}
-              />
-            ))}
+            {group.tools.map(
+              (tool): JSX.Element => (
+                <AgentAccessTool
+                  key={tool.name}
+                  groupId={group.id}
+                  tool={tool}
+                  disabled={disabled}
+                  onToolChange={onToolChange}
+                />
+              ),
+            )}
           </div>
         </>
       ) : null}
@@ -269,9 +274,11 @@ function AgentAccessTool({
             {tool.defaultOff ? (
               <span className="text-xs fg-secondary">Off by default</span>
             ) : null}
-            {tool.markers.map((marker): JSX.Element => (
-              <AgentToolMarkerLabel key={marker} marker={marker} />
-            ))}
+            {tool.markers.map(
+              (marker): JSX.Element => (
+                <AgentToolMarkerLabel key={marker} marker={marker} />
+              ),
+            )}
           </div>
         ) : null}
       </Stack>
@@ -285,6 +292,7 @@ function AgentAccessTool({
   );
 }
 
+/** The callback-driven editor for an outside agent's access choices. */
 export function AgentAccessEditor({
   preset,
   onPresetChange,
@@ -310,16 +318,18 @@ export function AgentAccessEditor({
       />
       {groups.length > 0 ? (
         <div className={SETTINGS_GROUP_CLASS_NAME}>
-          {groups.map((group): JSX.Element => (
-            <AgentAccessGroup
-              key={group.id}
-              group={group}
-              disabled={disabled}
-              onLevelChange={onLevelChange}
-              onDestructiveChange={onDestructiveChange}
-              onToolChange={onToolChange}
-            />
-          ))}
+          {groups.map(
+            (group): JSX.Element => (
+              <AgentAccessGroup
+                key={group.id}
+                group={group}
+                disabled={disabled}
+                onLevelChange={onLevelChange}
+                onDestructiveChange={onDestructiveChange}
+                onToolChange={onToolChange}
+              />
+            ),
+          )}
         </div>
       ) : null}
       <div className="flex flex-col gap-3">

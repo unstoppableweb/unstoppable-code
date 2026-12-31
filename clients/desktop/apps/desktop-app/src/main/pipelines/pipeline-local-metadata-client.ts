@@ -12,6 +12,10 @@ import {
 } from './pipeline-local-metadata-store';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
+/**
+ * Owner-only, like the update below. An unavailable session cannot establish
+ * that a definition is unowned. Never fall back to main's copy of the file.
+ */
 export async function queryUserPipelineMetadata(
   definitionIds?: readonly string[],
   projection?: PipelineDefinitionMetadataReadParams['projection'],
@@ -20,6 +24,8 @@ export async function queryUserPipelineMetadata(
     const { desktopDefinitionOwnerClient } =
       await import('../canopy-runtime/daemon-pipeline-definition-owner-client');
     const client = await desktopDefinitionOwnerClient();
+    // Revision 1 rejects unknown fields. It still serves the original
+    // complete entries over this same owner session during a handoff.
     const revision =
       client.manifest?.schemaRevisions?.get(
         'core.pipeline.definition.metadata.read',
@@ -43,9 +49,16 @@ export type UserPipelineMetadataUpdate = Omit<
   PipelineDefinitionMetadataUpdateResult,
   'entry'
 > & {
+  /** The entry as the daemon read it back; absent when it couldn't. */
   readonly entry?: PipelineLocalMetadata;
 };
 
+/**
+ * Sends a user definition's metadata patches to the daemon, its writer
+ * (CAN-9910 O3a), over main's owner session. Nothing is written in main and
+ * nothing falls back: a daemon that can't take the write leaves the entry as
+ * it was, and the failure is logged and answered `write_failed`.
+ */
 export async function updateUserPipelineMetadata(
   definitionId: string,
   patches: readonly PipelineDefinitionMetadataPatch[],
@@ -64,6 +77,7 @@ export async function updateUserPipelineMetadata(
         _meta: { idempotencyKey: randomUUID() },
       },
     );
+    // Main's codec drops what it doesn't trust, as its reads do.
     return {
       outcome: result.outcome,
       ...(result.entry !== undefined && {
@@ -79,6 +93,7 @@ export async function updateUserPipelineMetadata(
   }
 }
 
+/** Whether the daemon stored the patches, or they changed nothing. */
 export function metadataUpdateLanded(
   result: UserPipelineMetadataUpdate,
 ): boolean {

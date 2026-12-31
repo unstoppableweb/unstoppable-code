@@ -21,6 +21,18 @@ import * as risk from './risk';
 import * as installContext from './skill-install-context';
 import * as proto from './skill-host-responder-protocol';
 
+/*
+ * CAN-9911 (S3a): Prototype/map guards + the 5 origin-copy responder methods
+ * and the 2 risk/failure responder methods (`fetchRiskAssessment`,
+ * `reportInstallFailure`).
+ * - A `null` plan is reserved for a verified absence of provenance under a
+ *   consistent account read (never a sign-out/switch race or unreadable
+ *   credentials).
+ * - `applySkillInstallOriginCopy` and `undoSkillInstallOriginCopy` serialize
+ *   per `(accountId, remoteId)` binding and recheck expiry/abort immediately
+ *   before starting the durable write while preserving the writer's committed
+ *   outcome once started.
+ */
 export const PROTOTYPE_KEYS = proto.PROTOTYPE_KEYS;
 const PK = ['accountId', 'destination', 'receipt', 'previous'];
 const PLAN_KEYS = new Set<PropertyKey>(PK);
@@ -74,8 +86,14 @@ export function capMap<K, V>(map: Map<K, V>, max: number): void {
 export interface SkillHostOriginDeps {
   readonly installContext?: Partial<typeof installContext>;
   readonly risk?: Partial<typeof risk>;
+  readonly installFailures?: Partial<typeof installFailures>;
+  /** Signed-in account id, `null` when confirmed signed out; rejects when unreadable. */
   readonly accountId?: () => Promise<string | null>;
   readonly contextEnabled?: () => boolean;
+  readonly storedLocalReceipt?: (
+    accountId: string,
+    localId: string,
+  ) => Promise<InstallReceipt | undefined>;
 }
 
 type WireOriginPlan = ReturnType<typeof SkillHostOriginPlanSchema.parse>;
@@ -118,6 +136,10 @@ async function readStoredLocalReceipt(
   return found?.receipt;
 }
 
+/*
+ * Serialize apply/undo per receipt binding so a compensating undo sent after a
+ * timed-out apply cannot complete before apply's deferred store.record().
+ */
 const bindingTurns = new Map<string, Promise<void>>();
 
 async function inBindingTurn<T>(
@@ -148,6 +170,7 @@ export async function handleSkillHostOriginRequest(
 ): Promise<SkillHostReply | undefined> {
   const ic = { ...installContext, ...deps.installContext };
   const rk = { ...risk, ...deps.risk };
+  const ifail = { ...installFailures, ...deps.installFailures };
   const readAccount = deps.accountId ?? readAccountId;
   const accountId = (): Promise<string | null> =>
     readAccount().catch((error: unknown) =>
@@ -157,6 +180,7 @@ export async function handleSkillHostOriginRequest(
     );
   const contextEnabled =
     deps.contextEnabled ?? lanes.skillResourceContextEnabled;
+  const storedLocalReceipt = deps.storedLocalReceipt ?? readStoredLocalReceipt;
   const { parentId, requestId } = req;
   const h = { parentId, requestId, ok: true as const };
   const live = (): void => {
@@ -174,6 +198,8 @@ export async function handleSkillHostOriginRequest(
         return out({ ...h, method: req.method, result: null });
       }
       const { source, destination } = req.params;
+      // Bind planning to one consistent account read on both sides of the
+      // planner, and verify absence against disk before returning null.
       const before = await accountId();
       live();
       const planned = await ic.planSkillInstallOriginCopy(source, destination);
@@ -182,7 +208,7 @@ export async function handleSkillHostOriginRequest(
       live();
       if (before !== after) refuse('changed');
       if (!planned) {
-        const stored = await readStoredLocalReceipt(after ?? 'any', source);
+        const stored = await storedLocalReceipt(after ?? 'any', source);
         live();
         if (stored !== undefined) refuse('changed');
         return out({ ...h, method: req.method, result: null });
@@ -214,6 +240,8 @@ export async function handleSkillHostOriginRequest(
       const plan = narrowOriginPlan(req.params.plan);
       const key = `${plan.accountId}\u0000${plan.receipt.remoteId}`;
       await inBindingTurn(key, async () => {
+        // Recheck deadline/abort after validation and queue wait, right before
+        // starting the durable write. Once the writer starts, its outcome stands.
         live();
         await ic[method](plan);
       });
@@ -274,10 +302,7 @@ export async function handleSkillHostOriginRequest(
       } else {
         classifyError(failure, req.params.code);
       }
-      const reported = installFailures.reportInstallFailure(
-        failure,
-        req.params.source,
-      );
+      const reported = ifail.reportInstallFailure(failure, req.params.source);
       const appError = reported.appError;
       if (!appError) {
         return out({ ...h, method: req.method, result: {} });

@@ -15,7 +15,6 @@ import {
   type VoiceChatTarget,
   type VoiceSpeechSurface,
 } from '@canopy/protocol/canopy-core';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
 import { connectWebCore } from '../canopy-cloud/web-core-connection';
 import { desktopWebCoreBindingOptions } from '../ipc/cloud-chats';
@@ -31,7 +30,6 @@ import {
 import {
   CLOUD_SPEECH_START_WAIT_MS,
   CloudSpeechAvailability,
-  CloudSpeechFallback,
   CloudSpeechSession,
   cloudTtsConfig,
   type CloudSpeechConnection,
@@ -41,8 +39,15 @@ import type { CloudTtsConfig, LocalTtsFiles } from './config';
 import { chatWorkOwner } from './provider-language-model';
 import type { SpeechWorkerCommand } from './speech-protocol';
 
+/**
+ * Desktop main's composition of the paid cloud voice: the web core
+ * connection, the shared availability check, and the payer of each phrase
+ * (the chat's work owner, personal without a chat).
+ */
+
 const SYNTHESIZE = 'core.voice.speech.synthesize';
 const CHECK_TIMEOUT_MS = 10_000;
+/** As the renderer relay and attachment uploads renew theirs. */
 const LEASE_RENEWAL_MS = 30_000;
 
 const DEFINITIONS = {
@@ -63,6 +68,7 @@ type CloudSpeechCanopyClient = CanopyClient<
 async function openClient(
   signal: AbortSignal,
 ): Promise<CloudSpeechCanopyClient> {
+  // Not behind the cloud chats flag: the web core gates the operation.
   return createCanopyClient({
     connection: await connectWebCore(
       { ...desktopWebCoreBindingOptions(), isEnabled: (): boolean => true },
@@ -75,6 +81,12 @@ async function openClient(
   });
 }
 
+/**
+ * A session's connection; null when the web core lacks the operation. It
+ * holds a client lease, renewed for its life: the web core expires a
+ * connection with no lease 90 seconds after it opens, which would refuse
+ * every phrase of a longer call or read aloud.
+ */
 export async function openCloudSpeechConnection(
   signal: AbortSignal,
 ): Promise<CloudSpeechConnection | null> {
@@ -85,6 +97,8 @@ export async function openCloudSpeechConnection(
   }
   const lease = createCanopyClientLease({
     client,
+    // A dropped connection fails the phrase in flight, and the session
+    // falls back to the local voice.
     attach: () =>
       Promise.reject(
         new CanopyClientError({
@@ -130,6 +144,10 @@ async function signedInAccountId(): Promise<string | null> {
 
 let availability: CloudSpeechAvailability | null = null;
 
+/**
+ * Main's session-start check. The Voice tab asks core-daemon instead
+ * (CAN-9909), whose available answer warms this one.
+ */
 export function cloudSpeechAvailability(): CloudSpeechAvailability {
   availability ??= new CloudSpeechAvailability({
     accountId: signedInAccountId,
@@ -149,9 +167,15 @@ export function cloudSpeechAvailability(): CloudSpeechAvailability {
   return availability;
 }
 
+/** Core-daemon's last available answer, until an account change. */
 let warmed: { readonly accountId: string; readonly at: number } | null = null;
 let unwarmOnChange: (() => void) | null = null;
 
+/**
+ * Warms the session-start check with core-daemon's available answer for
+ * `identity`, so Read Aloud and Preview start paid after the Voice tab's
+ * check. Only for the account main holds in memory; reads no credential.
+ */
 export function warmCloudSpeechAvailability(
   identity: string,
   available: boolean,
@@ -167,6 +191,11 @@ export function warmCloudSpeechAvailability(
   warmed = { accountId: identity, at: Date.now() };
 }
 
+/**
+ * The cloud voice config a session starts with, or null for the local
+ * voice: the preference chooses a cloud model and it is available. A cold
+ * check is waited for at most about 1.5 s; the session then starts local.
+ */
 export async function effectiveCloudTts(
   preferences: Parameters<typeof cloudTtsConfig>[0],
   local: LocalTtsFiles | null,
@@ -183,11 +212,13 @@ export async function effectiveCloudTts(
   return cloudTtsConfig(preferences, available, local);
 }
 
+/** A billing session id for one read aloud: 22 URL-safe characters. */
 export function newCloudSpeechSessionId(): string {
   return randomBytes(16).toString('base64url');
 }
 
-export async function workOwnerClaim(
+/** The work-owner claim for a phrase spoken for `chat`; none bills personal. */
+async function workOwnerClaim(
   chat: VoiceChatTarget | null,
 ): Promise<string | undefined> {
   if (chat === null) return undefined;
@@ -196,8 +227,6 @@ export async function workOwnerClaim(
     worktreeId: chat.worktreeId,
     chatId: chat.chatId,
   });
-  if (owner === undefined && isBotProjectId(chat.projectId))
-    throw new CloudSpeechFallback('payer_unknown');
   return owner === undefined ? undefined : serializeWorkspaceContext(owner);
 }
 
@@ -205,11 +234,13 @@ export interface CloudSpeechSessionOptions {
   readonly config: CloudTtsConfig;
   readonly surface: () => VoiceSpeechSurface;
   readonly sessionId: string;
+  /** The chat that pays for the next phrase, read per phrase. */
   readonly chat: () => VoiceChatTarget | null;
   readonly reply: (command: SpeechWorkerCommand) => void;
   readonly onFallback: (reason: CloudSpeechFallbackReason) => void;
 }
 
+/** One read aloud's or call's cloud voice. */
 export function createCloudSpeechSession(
   options: CloudSpeechSessionOptions,
 ): CloudSpeechSession {

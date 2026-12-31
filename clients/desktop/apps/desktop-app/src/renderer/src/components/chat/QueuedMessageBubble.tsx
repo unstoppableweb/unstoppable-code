@@ -23,10 +23,7 @@ import {
   type QueuedMessageHeldOn,
 } from '@canopy/ui-shared';
 import { ScheduleIcon } from '@canopy/ui-shared/icons';
-import {
-  CHAT_META_TEXT_CLASS,
-  type ScheduledMessageFooterDescriptor,
-} from '@canopy/ui-shared/components/chat';
+import { CHAT_META_TEXT_CLASS } from '@canopy/ui-shared/components/chat';
 import {
   BubbleCopyBadge,
   Button,
@@ -34,67 +31,46 @@ import {
   MessageEditSurface,
   Stack,
 } from '@canopy/ui-shared/components';
-import { queuedMessageRetryBlock } from '@canopy/ui-shared/lib/queued-message-force';
 import type { QueuedChatMessage } from '@/stores/chatStore';
 import { MessageAttachments } from './MessageAttachments';
 import { WatcherFiredTitle } from './WatcherFiredTitle';
 import { CollapsibleUserMessageContent } from './CollapsibleUserMessageContent';
 import { QueuedMessageEditFailureBanner } from './QueuedMessageEditFailureBanner';
-import {
-  formatScheduledSendLabel,
-  type UnsentScheduledMessage,
-} from '@/lib/worktreeSessionPromptAutomations';
+import { formatScheduledSendLabel } from '@/lib/worktreeSessionPromptAutomations';
 import {
   SUBAGENT_REFERENCE_PREFIX,
   SubagentReferenceAttachment,
   splitSubagentReference,
 } from '@canopy/ui-shared/components';
 
+/**
+ * Scheduled-message descriptor. When present, the bubble renders the derived
+ * one-time `worktree_session_prompt` scheduled-send variant (a single
+ * "Sends 6:00 PM" row over the prompt, clamped like a sent message) with the
+ * shared scheduled footer (Change time, Cancel schedule, Send now) routed to
+ * the automation-backed handlers rather than the chat-queue handlers.
+ * Recurring automations never render as a bubble; they surface as
+ * `ScheduledAutomationsNotice` above the composer.
+ */
 export interface ScheduledMessageBubbleDescriptor {
   automationId: string;
   activityName: string;
   scheduledAt: string;
+  /** While true, the Send now action is mid-flight (runNow + disable). */
   running?: boolean;
+  /**
+   * The chat's foreground turn is streaming or dispatching, so Send now queues
+   * behind it without a confirmation. Separate from `running`.
+   */
   turnRunning?: boolean;
   onEdit?: () => void;
   onClear: () => void;
   onSendNow: () => void;
+  /**
+   * CAN-5782: the message is read-only here because other schedules share
+   * its workflow; it has no Edit and links to that Workflow page instead.
+   */
   onOpenWorkflow?: () => void;
-  unsent?: UnsentScheduledMessage;
-}
-
-const UNSENT_STATUS = {
-  paused: 'Paused before it finished sending',
-  not_sent: 'Not sent',
-  maybe_sent: 'May already be in the chat',
-  unknown: 'Not known if it was sent',
-} as const;
-
-function scheduledStatus(
-  unsent: UnsentScheduledMessage | undefined,
-  time: string | null,
-): string {
-  if (!unsent) return time ? `Sends ${time}` : 'Scheduled';
-  if (unsent.state === 'sending') return 'Sending';
-  const status = UNSENT_STATUS[unsent.state];
-  return time ? `${status}. It was due ${time}` : status;
-}
-
-function unsentReason(unsent: UnsentScheduledMessage): string | undefined {
-  if (unsent.state === 'sending') return undefined;
-  if (unsent.state === 'paused')
-    return 'Its run was paused when the app closed. Resume the run to send this message, or cancel it.';
-  return 'reason' in unsent && unsent.reason
-    ? unsent.reason
-    : 'No reason was recorded.';
-}
-
-function endedDelivery(
-  unsent: UnsentScheduledMessage | undefined,
-): ScheduledMessageFooterDescriptor['delivery'] {
-  return unsent?.state === 'sending' || unsent?.state === 'paused'
-    ? undefined
-    : unsent?.state;
 }
 
 interface QueuedMessageBubbleProps {
@@ -102,20 +78,45 @@ interface QueuedMessageBubbleProps {
   message: QueuedChatMessage;
   index: number;
   onClear?: (index: number) => void;
+  /** Moves this queued message one slot earlier in the queue. */
   onMoveUp?: () => void;
+  /** Moves this queued message one slot later in the queue. */
   onMoveDown?: () => void;
+  /** Interrupt: stops the running turn so this message sends now. */
   onForce?: (index: number) => void;
+  /** Retry a send that failed, for example a Claude terminal launch. */
   onRetry?: (index: number) => void;
+  /** Start a message that waits on something other than a running turn. */
   onRunNow?: (index: number) => void;
-  onStartNow?: (index: number) => void;
   onSteer?: (index: number) => void;
   steeringSupported?: boolean;
+  /** Settings that wait for live background work; see `QueuedMessageActions`. */
   settingsHeld?: readonly SettingsHeldChange[];
+  /**
+   * Opens the editor. `message` identifies the target so the store can
+   * resolve it again if the queue advanced since this bubble rendered.
+   */
   onEdit?: (index: number, message: QueuedChatMessage) => void;
+  /** Head-row gate for Interrupt, Retry and Run now. */
   canForce?: boolean;
+  /**
+   * Host-reported turn phase of the chat. Steer and Interrupt render only in
+   * `foreground`; `undefined` keeps the pre-phase rule for older hosts.
+   */
   turnPhase?: ChatTurnPhase;
+  /**
+   * True when a queued or scheduled message in this tab is being edited (in
+   * the composer's place). Hides Edit, since only one editor can be open, and
+   * a queued row's Interrupt so the user can't bypass the queue while an edit
+   * is pending.
+   */
   anyEditing?: boolean;
+  /**
+   * When provided, render the scheduled-automation variant of the bubble and
+   * route actions to the automation handlers instead of the chat queue.
+   */
   scheduled?: ScheduledMessageBubbleDescriptor;
+  /** This desktop controls the computer holding the row (CAN-7947). */
   heldOn?: QueuedMessageHeldOn;
 }
 
@@ -129,7 +130,6 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
   onForce,
   onRetry,
   onRunNow,
-  onStartNow,
   onSteer,
   steeringSupported = false,
   settingsHeld,
@@ -151,7 +151,10 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
   const attachedSubagentReference = referenceSplit?.reference
     ? { title: referenceSplit.reference.title, body: referenceSplit.body }
     : null;
+  // A delegate's steering request arrives as a hidden instruction block; show
+  // the request and its sender instead.
   const steeringRequest = steeringRequestPresentation(message.text);
+  // An attached live share message's marker reads as its chip (CAN-10119).
   const quote =
     agentSent || attachedSubagentReference
       ? null
@@ -164,6 +167,8 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
     message.text;
   const paragraphs = visibleText.split(/\n{2,}/);
   const isScheduled = scheduled !== undefined;
+  // Host-mirror rows carry the marker directly; renderer-local rows carry it
+  // inside their queued dispatch options.
   const watcherFired =
     message.watcherFired ?? message.dispatchOptions?.watcherFired;
 
@@ -186,10 +191,6 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
   const handleRunNow = useCallback((): void => {
     onRunNow?.(index);
   }, [index, onRunNow]);
-
-  const handleStartNow = useCallback((): void => {
-    onStartNow?.(index);
-  }, [index, onStartNow]);
 
   const handleSteer = useCallback((): void => {
     onSteer?.(index);
@@ -225,6 +226,9 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
     </div>
   );
 
+  // A message carrying an attached live share message isn't edited in
+  // place: the editor is plain text, without the chip or its send checks.
+  // Cancelling it and sending again goes through the composer.
   const showEdit =
     quote === null &&
     (isScheduled
@@ -236,6 +240,7 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
         Boolean(onEdit) &&
         message.queuedHookQueueId === undefined &&
         !anyEditing);
+  // Only the computer holding the row can send it (CAN-7947).
   const heldElsewhere = isScheduled
     ? undefined
     : queuedMessageHeldElsewhereReason(message.waitingReason, heldOn);
@@ -247,7 +252,6 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
     !anyEditing;
   const showRetry = !isScheduled && canSendHere && Boolean(onRetry);
   const showRunNow = !isScheduled && canSendHere && Boolean(onRunNow);
-  const showStartNow = !isScheduled && canSendHere && Boolean(onStartNow);
 
   const footer = (
     <QueuedMessageActions
@@ -259,12 +263,14 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
       onRetry={showRetry ? handleRetry : undefined}
       onRunNow={showRunNow ? handleRunNow : undefined}
       runNowUnavailableReason={heldElsewhere}
-      onStartNow={showStartNow ? handleStartNow : undefined}
+      // Like Retry, only the head row explains a hold.
       retryBlockedReason={
-        !isScheduled && canForce ? queuedMessageRetryBlock(message) : undefined
+        !isScheduled && canForce ? message.retryBlockedReason : undefined
       }
       steeringSupported={steeringSupported}
       steerBlockedByCapabilityChange={message.steerBlockedByCapabilityChange}
+      // A row behind a turn its worktree's setup holds keeps Edit and
+      // Clear; Run now waits for that turn.
       forceLocked={
         !isScheduled && message.forceLocked === true ? true : undefined
       }
@@ -275,22 +281,21 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
         scheduled
           ? {
               occurrenceKey: `${scheduled.automationId}:${scheduled.scheduledAt}`,
-              sendTimeLabel: scheduled.unsent ? null : scheduledLabel,
+              sendTimeLabel: scheduledLabel,
               onChangeTime: showEdit ? handleEdit : undefined,
               onCancelSchedule: handleClear,
               onSendNow: scheduled.onSendNow,
               turnRunning: scheduled.turnRunning === true,
-              sendNowBusy:
-                scheduled.running === true ||
-                scheduled.unsent?.state === 'sending' ||
-                scheduled.unsent?.state === 'paused',
-              delivery: endedDelivery(scheduled.unsent),
+              sendNowBusy: scheduled.running === true,
             }
           : undefined
       }
     />
   );
 
+  // A fired watcher waits as the quiet row it becomes, not an info bubble
+  // (chat-blocks.md, Watchers). A message with a sender keeps its bubble and
+  // sender title, as the transcript does.
   if (watcherFired && !agentSent && !isScheduled) {
     return (
       <QueuedWatcherRow
@@ -333,6 +338,14 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
           )}
         </div>
       ) : null}
+      {/*
+        `min-w-0` is load-bearing: as a flex item this bubble's automatic
+        minimum size is its content's min-content width, so a single
+        unbreakable token (a pasted URL) would size the box wider than the
+        row and `justify-end` would push the excess off the panel's left
+        edge, where the transcript viewport's overflow-x-hidden clips it.
+        The inner `break-words` can only wrap once the box is constrained.
+      */}
       <div className="group relative min-w-0 max-w-full">
         <Stack gap="tight">
           <MessageEditSurface
@@ -346,6 +359,8 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
             }
             botColor={botTint}
           >
+            {/* A scheduled row's Change time and Cancel schedule sit in its
+                footer at rest, so its corner keeps only Copy. */}
             <QueuedMessageActions
               placement="corner"
               variant="badge"
@@ -369,7 +384,7 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
                   >
                     <ScheduleIcon size="sm" className="shrink-0" />
                     <span>
-                      {scheduledStatus(scheduled?.unsent, scheduledLabel)}
+                      {scheduledLabel ? `Sends ${scheduledLabel}` : 'Scheduled'}
                     </span>
                     {scheduled?.onOpenWorkflow ? (
                       <Button
@@ -400,11 +415,7 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
                   </>
                 ) : undefined
               }
-              reason={
-                isScheduled
-                  ? scheduled.unsent && unsentReason(scheduled.unsent)
-                  : message.reason
-              }
+              reason={isScheduled ? undefined : message.reason}
               waitingReason={isScheduled ? undefined : message.waitingReason}
               {...(!isScheduled && message.heldRemoteSenderLabel
                 ? { senderLabel: message.heldRemoteSenderLabel }
@@ -415,6 +426,7 @@ export const QueuedMessageBubble = memo(function QueuedMessageBubble({
                 : {})}
             >
               {isScheduled ? (
+                // Keep the sent bubble's clamp for long scheduled prompts.
                 <CollapsibleUserMessageContent>
                   {messageParagraphs}
                 </CollapsibleUserMessageContent>

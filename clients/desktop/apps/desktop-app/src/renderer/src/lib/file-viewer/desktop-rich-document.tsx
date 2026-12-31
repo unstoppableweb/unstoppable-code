@@ -3,11 +3,15 @@ import type { FileRichDocumentSlot } from '@canopy/ui-app';
 import { LoadingRegion } from '@canopy/ui-shared/components';
 import type { OfficePreviewCopy } from '@canopy/ui-rich/office';
 import { createDesktopOfficeWorker } from '@/lib/file-viewer/desktop-office-worker';
-import { createDesktopBinaryPreviewWorker } from '@/lib/file-viewer/desktop-binary-preview-worker';
 import { resolveDesktopPdfPreviewAssets } from '@/lib/pdf-preview-assets';
-import { isRemoteWindow } from '@/client/relay-call';
 import { pt } from '@/lib/platform-text';
 import { uiText } from '@/lib/ui-text';
+
+/*
+ * Desktop's renderers for the shared file view's rich documents: PDF, Word,
+ * Excel and PowerPoint, each loaded on first use. One copy, for the local
+ * file viewer and live share's viewer (CAN-10565).
+ */
 
 const LazyPdfPreview = lazy(() =>
   import('@canopy/ui-app/pdf-preview').then((module) => ({
@@ -29,37 +33,17 @@ const LazyPptxPreview = lazy(() =>
     default: module.PptxPreview,
   })),
 );
-const LazySqlitePreview = lazy(() =>
-  import('@canopy/ui-rich/binary').then((module) => ({
-    default: module.SqlitePreview,
-  })),
-);
-const LazyArchivePreview = lazy(() =>
-  import('@canopy/ui-rich/binary').then((module) => ({
-    default: module.ArchivePreview,
-  })),
-);
 
-const DESKTOP_DOCUMENT_KINDS = [
+/** The document kinds desktop renders. */
+export const DESKTOP_DOCUMENT_KINDS = [
   'pdf',
   'docx',
   'xlsx',
   'pptx',
   'video',
-  'sqlite',
-  'archive',
 ] as const;
 
-export function desktopDocumentKinds(): ReadonlyArray<
-  (typeof DESKTOP_DOCUMENT_KINDS)[number]
-> {
-  return isRemoteWindow()
-    ? DESKTOP_DOCUMENT_KINDS.filter(
-        (kind) => kind !== 'sqlite' && kind !== 'archive',
-      )
-    : DESKTOP_DOCUMENT_KINDS;
-}
-
+/** `renderRichDocument` for the shared file view on desktop. */
 export function useDesktopRichDocumentRenderer(): (
   slot: FileRichDocumentSlot,
 ) => JSX.Element {
@@ -75,7 +59,6 @@ export function useDesktopRichDocumentRenderer(): (
       bytes,
       displayName,
       onRenderFailure,
-      onDefect,
       renderKind,
     }: FileRichDocumentSlot): JSX.Element => (
       <Suspense fallback={<LoadingRegion layout="fill" />}>
@@ -102,21 +85,6 @@ export function useDesktopRichDocumentRenderer(): (
             createWorker={createDesktopOfficeWorker}
             copy={officePreviewCopy}
             onRenderFailure={onRenderFailure}
-          />
-        ) : renderKind === 'archive' ? (
-          <LazyArchivePreview
-            bytes={bytes}
-            fileName={displayName}
-            createWorker={createDesktopBinaryPreviewWorker}
-            onRenderFailure={onRenderFailure}
-            onDefect={onDefect}
-          />
-        ) : renderKind === 'sqlite' ? (
-          <LazySqlitePreview
-            bytes={bytes}
-            createWorker={createDesktopBinaryPreviewWorker}
-            onRenderFailure={onRenderFailure}
-            onDefect={onDefect}
           />
         ) : (
           <LazyPdfPreview

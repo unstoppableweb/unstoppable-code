@@ -12,6 +12,7 @@ export const USAGE_LIMIT_SOURCES = [
 ] as const;
 export const USAGE_LIMITS_MAX_ACCOUNTS = 1_000;
 
+/** Source adapters curate messages; raw provider errors never cross this boundary. */
 export const UsageLimitsReadErrorSchema = z.strictObject({
   kind: z.enum([
     'auth',
@@ -31,6 +32,7 @@ export const UsageLimitWindowSchema = z.strictObject({
   unlimited: z.boolean().optional(),
   limit: amount.optional(),
   remaining: amount.optional(),
+  // Over-limit observations can exceed 100 percent.
   usedPercent: amount.optional(),
   resetsAt: at.optional(),
   windowDurationMs: amount.optional(),
@@ -53,6 +55,7 @@ export const UsageLimitBucketSchema = z.strictObject({
 export type UsageLimitBucket = z.output<typeof UsageLimitBucketSchema>;
 
 export const UsageLimitAccountSchema = z.strictObject({
+  /** Snapshot-local opaque identity; never a credential identifier. */
   accountId: id,
   provider: id,
   source: z.enum(USAGE_LIMIT_SOURCES),
@@ -94,6 +97,7 @@ export const UsageLimitsSnapshotSchema = z.strictObject({
 });
 export type UsageLimitsSnapshot = z.output<typeof UsageLimitsSnapshotSchema>;
 
+/** Client-side wrapper; workers return only the snapshot. */
 export const UsageLimitsGetResultSchema = UsageLimitsSnapshotSchema.extend({
   host: z.string().min(1),
   nextCursor: z.string().nullable(),

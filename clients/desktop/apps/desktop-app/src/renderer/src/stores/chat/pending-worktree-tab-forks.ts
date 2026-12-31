@@ -4,6 +4,10 @@ function worktreeTabForkKey(projectId: string, worktreeId: string): string {
   return `${projectId}/${worktreeId}`;
 }
 
+/**
+ * Suppress starter-tab materialization while a branched worktree's canonical
+ * tabs are being replaced with forks of the source worktree's open tabs.
+ */
 export function beginPendingWorktreeTabFork(
   projectId: string,
   worktreeId: string,

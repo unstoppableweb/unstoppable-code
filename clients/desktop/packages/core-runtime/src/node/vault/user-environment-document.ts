@@ -20,6 +20,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * The `user-environment-secrets` family's document (CAN-10295): the whole
+ * config with plaintext values, so the daemon's copy needs no decryption.
+ */
 export function encodeUserEnvironmentDocument(
   config: EnvironmentConfigData,
 ): string {
@@ -31,6 +35,11 @@ export function encodeUserEnvironmentDocument(
   });
 }
 
+/**
+ * Decodes and normalizes the document as main normalizes its file. Any
+ * failure throws one fixed error with no cause: a `JSON.parse` message can
+ * echo values.
+ */
 export function decodeUserEnvironmentDocument(
   material: Uint8Array,
   now: string,
@@ -51,6 +60,7 @@ export function decodeUserEnvironmentDocument(
   return normalizeEnvironmentConfig(parsed, now, names);
 }
 
+/** Main's `getUserEnvironmentForInjection` over a config it already holds. */
 export function userEnvironmentForInjection(
   config: EnvironmentConfigData,
   request?: ResolveEnvironmentRequest,
@@ -62,6 +72,7 @@ export function userEnvironmentForInjection(
     : resolved.applied;
 }
 
+/** The stored-secret bindings for each secret the runtime applies. */
 export function userEnvironmentSecretBindings(
   config: EnvironmentConfigData,
   request: ResolveEnvironmentRequest,
@@ -83,6 +94,7 @@ export function userEnvironmentSecretBindings(
   );
 }
 
+/** Every variable marked secret, by reference, as main's reader maps them. */
 export function userEnvironmentSecretValues(
   config: EnvironmentConfigData,
 ): Map<string, string> {

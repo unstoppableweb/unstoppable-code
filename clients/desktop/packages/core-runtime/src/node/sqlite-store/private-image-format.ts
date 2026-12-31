@@ -3,16 +3,23 @@ import { type FileHandle, open as openFile } from 'node:fs/promises';
 import type { SqliteStoreError } from './errors';
 import { hasTrustedFileFacts } from './store-root';
 
+/** Checked device and inode identity of a regular file. */
 export interface CheckedSource {
   readonly dev: bigint;
   readonly ino: bigint;
 }
 
+/** Checked file identity together with observed size and mtime in nanoseconds. */
 export interface CheckedState extends CheckedSource {
   readonly size: bigint;
   readonly mtimeNs: bigint;
 }
 
+/**
+ * Every checked read open of a store or copy file: read-only, never following
+ * a symbolic link, and nonblocking where the platform exposes the flag so a
+ * non-regular entry returns immediately and is rejected by handle stat.
+ */
 const NO_FOLLOW: unknown = Reflect.get(fsConstants, 'O_NOFOLLOW');
 const NON_BLOCK: unknown = Reflect.get(fsConstants, 'O_NONBLOCK');
 export const READ_CHECKED_FLAGS =
@@ -32,6 +39,11 @@ function fsErrorCode(error: unknown): unknown {
     : undefined;
 }
 
+/**
+ * Opens a file for read with checked flags and verifies through the opened
+ * handle that it is a single-link regular file passing the trusted-file rule
+ * and (when provided) matching `checked.dev` and `checked.ino`.
+ */
 export async function openRegularForRead(
   path: string,
   checked: CheckedSource | undefined,

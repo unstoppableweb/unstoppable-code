@@ -23,6 +23,11 @@ import { newSharedArtifactIdempotencyKey } from './shared-artifact-view-model';
 
 type ReportStatus = 'editing' | 'submitting' | 'sent' | 'failed';
 
+/**
+ * Report an artifact: one reason, optional detail, then a confirmation. A
+ * failure keeps the form. One idempotency key covers retries of the same
+ * input; a changed input mints a new one.
+ */
 export function SharedArtifactReportDialog({
   client,
   artifactId,

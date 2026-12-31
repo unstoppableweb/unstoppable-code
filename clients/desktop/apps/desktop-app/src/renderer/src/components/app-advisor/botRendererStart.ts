@@ -1,3 +1,13 @@
+// How the Bot renderer starts (BOTS-09, CAN-7405).
+//
+// Main's open requests reach this renderer as window commands, which run one
+// at a time in delivery order. Main holds the commands of a window that has
+// not started yet and sends them when the renderer reports ready, before it
+// answers that call. The Bot the window shows when no command selected one is
+// the default Bot, shown only after those held commands ran: the first new
+// Bot starts this renderer with its `select_bot`, and showing the default Bot
+// at start would create the Orchestrator's first entry and chat although the
+// person opened the new Bot.
 import type { BotsClient } from '@canopy/app-core';
 import {
   appAdvisorWindowCommandKeepsShownBot,
@@ -7,30 +17,11 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   APP_ADVISOR_PROJECT_ID,
   BOT_PRIMARY_SCOPE_ID,
-  isBotId,
   projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
-import {
-  desktopBotWorkGate,
-  isDesktopBotWorkEnabled,
-  whenDesktopBotWorkKnown,
-} from '@/lib/bots/bot-work-enabled';
-import {
-  currentBotWorkRequest,
-  isWaitingForBotWork,
-  replaceBotWorkRequest,
-} from '@/lib/bots/bot-work-request';
-import { returnRefusedText } from '@/lib/chatDraftInbox';
 import { useBotComposerContextStore } from '@/stores/bots/botComposerContextStore';
 import { admitSelectedCustomBot } from '@/stores/chat/bot-write-admission';
-import { newComposerMessageId } from '@/stores/chat/ids';
-import { followsLocalSend } from '@/stores/chat/local-refusal';
-import { ownsLocalSend } from '@/stores/chat/local-send-owner';
-import {
-  controlsUnstampedHost,
-  useWorkspaceContextStore,
-} from '@/stores/workspaceContextStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 
@@ -44,82 +35,55 @@ type SendBotFirstPromptCommand = Extract<
   { type: 'send_bot_first_prompt' }
 >;
 
-const isDraftNow = (command: SendBotFirstPromptCommand): boolean =>
-  command.signedInAs !== undefined || !ownsLocalSend(command.promptOwner);
-
-function keepAsDraft({ chatId, text }: SendBotFirstPromptCommand): void {
-  returnRefusedText(
-    chatId,
-    text,
-    useWorkspaceContextStore.getState().accountEpoch,
-    undefined,
-    undefined,
-    newComposerMessageId(),
-  );
-}
-
-let switchingForCommand = false;
-
-function showBotScope(
-  ...args: Parameters<
-    ReturnType<typeof useStandaloneChatStore.getState>['initializeScoped']
-  >
-): Promise<void> {
-  switchingForCommand = true;
-  try {
-    return useStandaloneChatStore.getState().initializeScoped(...args);
-  } finally {
-    switchingForCommand = false;
-  }
-}
-
+/**
+ * Waits before each new try of a first prompt that a new Bot window refused
+ * before dispatch, about 30 s in all. Its first seconds refuse a send to a
+ * fresh Primary while the scope hydrates and the account lane settles
+ * (CAN-3637). A refusal before dispatch sent nothing, so a try with the same
+ * message ID can't send twice.
+ */
 const FIRST_PROMPT_RETRY_DELAYS_MS = [500, 1_000, 2_000, 4_000, 8_000, 15_000];
 
+/**
+ * Sends a custom Bot's first prompt into its Primary chat as the person's
+ * message, through the same send a quick prompt uses (CAN-10624). The Bot
+ * shows on its Primary first, also when a newer open replaced this one's
+ * selection before the window started. Nothing is sent when this window's
+ * write guard no longer admits the Bot; main checks the send again.
+ */
 async function sendBotFirstPrompt(
   command: SendBotFirstPromptCommand,
   bots: Pick<BotsClient, 'list'> | undefined,
 ): Promise<void> {
   const projectId = projectIdForBotId(command.botId);
-  const admitted = await admitSelectedCustomBot(projectId, bots);
-  if (!followsLocalSend(command.promptOwner)) return;
-  if (!admitted) {
-    if (isDraftNow(command)) keepAsDraft(command);
+  if (!(await admitSelectedCustomBot(projectId, bots)))
     throw new Error("This Bot can't take a first prompt now.");
-  }
-  try {
-    await showBotScope(projectId, { openPrimary: true });
-  } catch (error: unknown) {
-    if (followsLocalSend(command.promptOwner) && isDraftNow(command))
-      keepAsDraft(command);
-    throw error;
-  }
+  await useStandaloneChatStore
+    .getState()
+    .initializeScoped(projectId, { openPrimary: true });
   const target = {
     projectId,
     worktreeId: BOT_PRIMARY_SCOPE_ID,
     chatId: command.chatId,
   };
   if (await trySendFirstPrompt(command, target)) return;
+  // Later tries run off this window's command queue, so a Bot the person
+  // opens meanwhile doesn't wait behind them.
   void retryFirstPrompt(command, target).catch((error: unknown) => {
     reportClientAppError(error);
   });
 }
 
+/** One try; false when the window refused it before dispatch. */
 async function trySendFirstPrompt(
   command: SendBotFirstPromptCommand,
   target: { projectId: string; worktreeId: string; chatId: string },
 ): Promise<boolean> {
-  if (!followsLocalSend(command.promptOwner)) return true;
-  if (isDraftNow(command)) {
-    keepAsDraft(command);
-    return true;
-  }
   let refused = false;
   await useChatStore
     .getState()
     .sendMessage(command.text, undefined, target, undefined, {
       userMessageId: command.userMessageId,
-      localAccountEpoch: command.promptOwner,
-      personalPrompt: true,
       throwOnDispatchFailure: true,
       onPreDispatchRejected: () => {
         refused = true;
@@ -141,10 +105,16 @@ async function retryFirstPrompt(
   throw new Error("This Bot's first prompt couldn't be sent.");
 }
 
+/**
+ * Selects the Bot main admitted. This window re-reads the registry first so
+ * its own write guard admits the Bot before the scope loads, and stays put
+ * when it does not (fail closed). A custom Bot opens on its Primary chat,
+ * also when it is already shown on a Task, unless the command names one of
+ * its chats or Tasks (CAN-8614). Resolves to whether the Bot shows.
+ */
 async function selectBot(
   command: SelectBotCommand,
   bots: Pick<BotsClient, 'list'> | undefined,
-  stillWanted: () => boolean,
 ): Promise<boolean> {
   const projectId = projectIdForBotId(command.botId);
   if (
@@ -152,132 +122,69 @@ async function selectBot(
     !(await admitSelectedCustomBot(projectId, bots))
   )
     return false;
-  if (!stillWanted()) return false;
-  await showBotScope(projectId, { openPrimary: command.select === undefined });
+  await useStandaloneChatStore
+    .getState()
+    .initializeScoped(projectId, { openPrimary: command.select === undefined });
+  // Opened from a pinned project row: the composer offers that project as a
+  // removable chip for the next message.
   if (command.contextProject !== undefined) {
     useBotComposerContextStore
       .getState()
       .set(projectId, command.contextProject);
   }
-  return stillWanted();
+  return true;
 }
 
+/**
+ * Shows the Bot a command runs on before it runs: the Bot already shown for
+ * a command that keeps it (the default Bot when none is shown yet), and the
+ * default Bot for every other command. `initializeScoped` is idempotent, so
+ * commands queued while the window starts still run once, in order.
+ */
 async function showCommandBot(command: AppAdvisorWindowCommand): Promise<void> {
-  await showBotScope(
+  const standalone = useStandaloneChatStore.getState();
+  await standalone.initializeScoped(
     appAdvisorWindowCommandKeepsShownBot(command)
-      ? (useStandaloneChatStore.getState().scopedWorkspaceId ??
-          APP_ADVISOR_PROJECT_ID)
+      ? (standalone.scopedWorkspaceId ?? APP_ADVISOR_PROJECT_ID)
       : APP_ADVISOR_PROJECT_ID,
   );
 }
 
+/** Shows the default Bot unless a command already selected a Bot. */
 async function showDefaultBotIfUnselected(): Promise<void> {
-  if (useStandaloneChatStore.getState().scopedWorkspaceId !== null) return;
-  await showBotScope(APP_ADVISOR_PROJECT_ID);
+  const standalone = useStandaloneChatStore.getState();
+  if (standalone.scopedWorkspaceId !== null) return;
+  // A failed bootstrap leaves the loading gate up; the next command that
+  // names a Bot retries it.
+  await standalone.initializeScoped(APP_ADVISOR_PROJECT_ID);
 }
 
-function botWorkCommandBot(command: AppAdvisorWindowCommand): string | null {
-  return command.type === 'open_bot_work' ||
-    (command.type === 'select_bot' && command.forBotWork === true)
-    ? command.botId
-    : null;
-}
-
+/**
+ * Subscribes this renderer to main's window commands, reports it ready and
+ * shows the default Bot when nothing selected another. `handleCommand` runs
+ * every command other than `select_bot` and `send_bot_first_prompt`, once the
+ * Bot it runs on shows, and the chat or Task a `select_bot` names, on that
+ * Bot.
+ * Returns the unsubscribe.
+ */
 export function startBotRendererCommands(
   handleCommand: (command: AppAdvisorWindowCommand) => Promise<void>,
   bots: Pick<BotsClient, 'list'> | undefined,
 ): () => void {
   let stopped = false;
   let queue: Promise<void> = Promise.resolve();
+  // A failed command is recorded and does not stop the ones after it.
   const enqueue = (task: () => Promise<void>): void => {
-    queue = queue
-      .then(() => task())
-      .catch((error: unknown) => {
-        reportClientAppError(error);
-      });
+    queue = queue.then(task).catch((error: unknown) => {
+      reportClientAppError(error);
+    });
   };
-  const offBotChange = useStandaloneChatStore.subscribe((state, previous) => {
-    if (
-      !switchingForCommand &&
-      previous.scopedWorkspaceId !== null &&
-      state.scopedWorkspaceId !== previous.scopedWorkspaceId
-    )
-      replaceBotWorkRequest(null);
-  });
-  const offCommands = window.api.appAdvisor.onWindowCommand((received) => {
-    const workBot = botWorkCommandBot(received);
-    if (
-      received.type === 'select_bot' &&
-      workBot !== null &&
-      !isWaitingForBotWork(workBot)
-    )
-      return;
-    if (workBot !== null || !appAdvisorWindowCommandKeepsShownBot(received))
-      replaceBotWorkRequest(workBot);
-    if (workBot === null) {
-      runCommand(received);
-      return;
-    }
-    const asked = currentBotWorkRequest();
-    const wanted = (): boolean =>
-      currentBotWorkRequest() === asked && isDesktopBotWorkEnabled();
-    if (desktopBotWorkGate() !== 'loading') {
-      runCommand(received, wanted);
-      return;
-    }
-    whenDesktopBotWorkKnown()
-      .then(() => {
-        if (!stopped) runCommand(received, wanted);
-      })
-      .catch(reportClientAppError);
-  });
-  function runCommand(
-    received: AppAdvisorWindowCommand,
-    wanted: () => boolean = () => true,
-  ): void {
+  const off = window.api.appAdvisor.onWindowCommand((command) => {
     enqueue(async () => {
-      if (!wanted()) return;
-      let command = received;
-      if (
-        command.type === 'send_bot_first_prompt' ||
-        command.type === 'send_quick_prompt'
-      ) {
-        let context = useWorkspaceContextStore.getState();
-        const { signedInAs } = command;
-        const unread = (): boolean => {
-          const { identityGeneration } = useWorkspaceContextStore.getState();
-          return identityGeneration === null
-            ? !controlsUnstampedHost()
-            : signedInAs !== undefined && identityGeneration < signedInAs;
-        };
-        while (!stopped && unread()) {
-          await context.hydrate();
-          if (unread())
-            await new Promise<void>((resolve) => {
-              setTimeout(resolve, 500);
-            });
-          context = useWorkspaceContextStore.getState();
-        }
-        if (stopped) return;
-        if (command.promptOwner !== undefined) {
-          const { accountEpoch, guestGeneration, identityGeneration } = context;
-          if (identityGeneration === command.promptOwner)
-            command = { ...command, promptOwner: accountEpoch };
-          else if (
-            identityGeneration !== null &&
-            guestGeneration === command.promptOwner
-          )
-            command = {
-              ...command,
-              promptOwner: accountEpoch,
-              signedInAs: identityGeneration,
-            };
-          else return;
-        }
-      }
       if (command.type === 'select_bot') {
-        const selected = await selectBot(command, bots, wanted);
-        if (selected && command.select !== undefined)
+        // The Bot's own chat or Task opens through the same selection the
+        // default Bot's use, on the Bot just shown (CAN-8614).
+        if ((await selectBot(command, bots)) && command.select !== undefined)
           await handleCommand(command.select);
         return;
       }
@@ -285,32 +192,10 @@ export function startBotRendererCommands(
         await sendBotFirstPrompt(command, bots);
         return;
       }
-      if (command.type === 'open_bot_work') {
-        const { botId } = command;
-        if (!isBotId(botId)) return;
-        const shown =
-          command.pageShown &&
-          useStandaloneChatStore.getState().scopedWorkspaceId ===
-            projectIdForBotId(botId);
-        if (
-          shown ||
-          (await selectBot({ type: 'select_bot', botId }, bots, wanted))
-        )
-          await handleCommand(command);
-        return;
-      }
-      await showCommandBot(command).catch((error: unknown) => {
-        if (command.type !== 'send_quick_prompt') throw error;
-        reportClientAppError(error);
-      });
-      if (
-        command.type === 'send_quick_prompt' &&
-        !followsLocalSend(command.promptOwner)
-      )
-        return;
+      await showCommandBot(command);
       await handleCommand(command);
     });
-  }
+  });
   void window.api.appAdvisor
     .markWindowRendererReady()
     .then((state) => {
@@ -320,11 +205,12 @@ export function startBotRendererCommands(
       reportClientAppError(error);
     })
     .then(() => {
+      // Main sent its held commands before answering, so they are queued
+      // ahead of this.
       if (!stopped) enqueue(showDefaultBotIfUnselected);
     });
   return (): void => {
     stopped = true;
-    offBotChange();
-    offCommands();
+    off();
   };
 }

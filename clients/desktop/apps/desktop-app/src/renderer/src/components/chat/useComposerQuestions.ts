@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useChatStore, type PendingQuestion } from '@/stores/chatStore';
 
+/** Keep reserved answers mounted until their awaited delivery succeeds. */
 export function useComposerQuestions(
   chatId: string | undefined,
   projectId: string | undefined,

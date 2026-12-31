@@ -22,6 +22,7 @@ export interface MarketplaceEntityHeaderProps {
   children?: ReactNode;
 }
 
+/** Shared identity and description with host-owned attribution and actions. */
 export function MarketplaceEntityHeader({
   name,
   privateName = false,

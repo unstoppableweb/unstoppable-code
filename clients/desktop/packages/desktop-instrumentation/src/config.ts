@@ -18,8 +18,10 @@ export interface PostHogInstrumentationConfig {
 
 export interface DesktopInstrumentationConfig {
   providers: readonly DesktopInstrumentationProvider[];
+  /** Bundled release version of the app, independent of any provider. */
   appVersion?: string;
   appBrand?: string;
+  /** Bundled release flavor; omitted when the build sets no known flavor. */
   releaseChannel?: BrandReleaseFlavor;
   posthog: PostHogInstrumentationConfig;
 }
@@ -34,6 +36,8 @@ export type PostHogInstrumentationReadiness =
   | { enabled: true; config: EnabledPostHogInstrumentationConfig }
   | { enabled: false; reason: 'disabled' | 'missing_project_key' };
 
+/** Stable minified-path key for renderer assets in error stacks and uploaded
+ * source maps, independent of where the packaged app is installed. */
 export const RENDERER_SOURCEMAP_MINIFIED_PATH_PREFIX =
   'https://canopy.local/renderer/assets';
 
@@ -91,6 +95,14 @@ function readLoopbackPostHogStubUrl(
   }
 }
 
+/**
+ * The local-only build profile (docs/local-only-build.md) for PostHog, the
+ * same rule as `isLocalOnlyBuild()` in @canopy/execution-engine, evaluated
+ * here because this package also runs in the renderer. The E2E seam is read
+ * only where `process` exists (main); the renderer of an E2E build already
+ * keeps PostHog off unless a loopback stub and an E2E key are both bundled.
+ * Production bundles fold the seam away.
+ */
 function isLocalOnlyInstrumentationBuild(): boolean {
   if (typeof __CANOPY_LOCAL_ONLY__ === 'boolean' && __CANOPY_LOCAL_ONLY__) {
     return true;
@@ -103,6 +115,11 @@ function isLocalOnlyInstrumentationBuild(): boolean {
   );
 }
 
+/**
+ * The self-host build profile for PostHog, the same rule as
+ * `isSelfHostBuild()` in @canopy/execution-engine. Either profile turns
+ * PostHog off, so the local-only exclusivity rule is not needed here.
+ */
 function isSelfHostInstrumentationBuild(): boolean {
   if (typeof __CANOPY_SELF_HOST__ === 'boolean' && __CANOPY_SELF_HOST__) {
     return true;
@@ -116,6 +133,8 @@ function isSelfHostInstrumentationBuild(): boolean {
 }
 
 export function getDesktopInstrumentationConfig(): DesktopInstrumentationConfig {
+  // Local-only and self-host chokepoint: PostHog stays uninitialized in main
+  // and renderer.
   const posthogRequestedEnabled =
     !isLocalOnlyInstrumentationBuild() &&
     !isSelfHostInstrumentationBuild() &&
@@ -175,6 +194,18 @@ export function getDesktopInstrumentationConfig(): DesktopInstrumentationConfig 
   };
 }
 
+export function getPostHogDisabledReason(
+  config: PostHogInstrumentationConfig,
+): string | undefined {
+  if (!config.enabled) {
+    return 'disabled';
+  }
+  if (!config.projectKey) {
+    return 'missing_project_key';
+  }
+  return undefined;
+}
+
 export function getPostHogInstrumentationReadiness(
   config: PostHogInstrumentationConfig,
 ): PostHogInstrumentationReadiness {
@@ -194,12 +225,21 @@ export function getPostHogInstrumentationReadiness(
 }
 
 export interface PostHogRuntimePolicy {
+  /** Product events: operations, screens, `$set`/`$identify`, flag calls. */
   captureEnabled: boolean;
+  /** `$exception` and the app-error events. Independent of `captureEnabled`. */
   errorCaptureEnabled: boolean;
   sessionReplaySampleRate: number;
+  /** Click autocapture, rage clicks, and dead clicks. */
   autocaptureEnabled: boolean;
 }
 
+/**
+ * Runtime flags can only narrow the immutable build-time configuration. The
+ * LaunchDarkly capture flag gates both categories; the member's effective
+ * usage-data choices then gate product events and errors separately. Every
+ * flag other than `true` fails closed.
+ */
 export function resolvePostHogRuntimePolicy(
   config: PostHogInstrumentationConfig,
   flags?: PostHogRuntimeFlags,

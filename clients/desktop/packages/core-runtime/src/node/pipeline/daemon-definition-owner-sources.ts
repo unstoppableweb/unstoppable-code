@@ -16,23 +16,19 @@ import {
 } from './definitions';
 import type { PipelineOwnerChannel } from './execution/owner-channel';
 
+/*
+ * The daemon reads what only Electron main can (CAN-9910): main answers
+ * owner requests for its project checkouts, its Cloud-credentialed curated
+ * and shared sources, and which stored definitions it shows in a scope with
+ * each one's saved owner. The daemon runs the one definitions service.
+ */
+
+/** The reserved scope the definitions' owner requests ride (CAN-7522). */
 const SCOPE = 'core:pipeline-definitions';
+/** How long the owner has to answer a read, as for a write's effects. */
 const OWNER_READ_DEADLINE_MS = 30_000;
 
 type Channel = Pick<PipelineOwnerChannel, 'broker'>;
-
-export interface DaemonDefinitionVisibility {
-  readonly visible: ReadonlyMap<string, string | null>;
-  readonly omitted: boolean;
-}
-
-export type DaemonDefinitionVisibilityReader = (
-  definitions: readonly Pick<
-    PipelineDefinitionSourceEntry,
-    'source' | 'definitionId'
-  >[],
-  scope: CanopyWorkspaceScope,
-) => Promise<DaemonDefinitionVisibility>;
 type OwnerReadRequest = Extract<
   WorkerPipelineHostRequest['request'],
   { action: 'owner.definition.sources' | 'owner.definition.visibility' }
@@ -94,6 +90,11 @@ function readScope(
   };
 }
 
+/**
+ * One source only the owner reads, over its owner requests. Optional: an
+ * owner that is gone or refuses reports the source unavailable and never
+ * hides the others.
+ */
 function ownerSourcePort(
   channel: Channel,
   source: (typeof WORKER_PIPELINE_OWNER_DEFINITION_SOURCES)[number],
@@ -146,6 +147,12 @@ function ownerSourcePort(
   };
 }
 
+/**
+ * Which stored rows the owner shows in `scope`, with each one's saved owner;
+ * `all` for an older owner that answers no visibility (its app reads its own
+ * rows), and `undefined` when no owner is attached, so none is shown as
+ * unattributed.
+ */
 async function ownerVisible(
   channel: Channel,
   entries: readonly Pick<
@@ -174,20 +181,20 @@ async function ownerVisible(
   return new Map(value.visible.map((row) => [row.definitionId, row.owner]));
 }
 
+/**
+ * The stored rows of `port` as the owner shows them in a listing: the ones
+ * it leaves out are dropped and each kept one takes its saved owner. With no
+ * owner to ask, user rows are left out (they can't be attributed) and
+ * bundled rows stay.
+ */
 function ownerVisibleStoredPort(
   port: PipelineDefinitionSourcePort,
   channel: Channel,
-  own: DaemonDefinitionVisibilityReader | undefined,
 ): PipelineDefinitionSourcePort {
   return {
     ...port,
     list: async (context) => {
       const entries = await port.list(context);
-      if (own && !channel.broker.settled) {
-        const { visible, omitted } = await own(entries, context.scope);
-        if (omitted) context.omitted?.('user');
-        return shownEntries(entries, visible);
-      }
       const visible = await ownerVisible(
         channel,
         entries,
@@ -196,20 +203,13 @@ function ownerVisibleStoredPort(
       );
       if (visible === 'all') return entries;
       if (!visible) return entries.filter((entry) => entry.source !== 'user');
-      return shownEntries(entries, visible);
+      return entries.flatMap((entry) =>
+        visible.has(entry.definitionId)
+          ? [{ ...entry, owner: visible.get(entry.definitionId) ?? null }]
+          : [],
+      );
     },
   };
-}
-
-function shownEntries(
-  entries: readonly PipelineDefinitionSourceEntry[],
-  visible: ReadonlyMap<string, string | null>,
-): PipelineDefinitionSourceEntry[] {
-  return entries.flatMap((entry) =>
-    visible.has(entry.definitionId)
-      ? [{ ...entry, owner: visible.get(entry.definitionId) ?? null }]
-      : [],
-  );
 }
 
 const STORED: ReadonlySet<PipelineDefinitionSource> = new Set([
@@ -217,16 +217,20 @@ const STORED: ReadonlySet<PipelineDefinitionSource> = new Set([
   'user',
 ]);
 
+/**
+ * The daemon's ports with the owner's (CAN-9910): each stored port lists
+ * as the owner shows it, and each owner-read source no other port serves
+ * is read through the owner.
+ */
 export function withOwnerDefinitionSources(
   ports: readonly PipelineDefinitionSourcePort[],
   channel: Channel,
-  own?: DaemonDefinitionVisibilityReader,
 ): PipelineDefinitionSourcePort[] {
   const served = new Set(ports.flatMap((port) => port.sources));
   return [
     ...ports.map((port) =>
       port.sources.some((source) => STORED.has(source))
-        ? ownerVisibleStoredPort(port, channel, own)
+        ? ownerVisibleStoredPort(port, channel)
         : port,
     ),
     ...WORKER_PIPELINE_OWNER_DEFINITION_SOURCES.filter(
@@ -235,6 +239,11 @@ export function withOwnerDefinitionSources(
   ];
 }
 
+/**
+ * `service` whose get shows a stored definition only as an attached owner
+ * does, with its saved owner. A run owner's read keeps its own authorization
+ * in the owner.
+ */
 export function withOwnerVisibleGet(
   service: PipelineDefinitionService,
   channel: Channel,
@@ -255,6 +264,8 @@ export function withOwnerVisibleGet(
           ? pipelineDefinitionError(error.code, error.message, error)
           : error;
       });
+      // With no owner to ask, a read keeps today's answer: only a listing
+      // leaves out what it can't attribute.
       if (visible === 'all' || visible === undefined) return definition;
       if (!visible.has(definitionId))
         throw pipelineDefinitionError(

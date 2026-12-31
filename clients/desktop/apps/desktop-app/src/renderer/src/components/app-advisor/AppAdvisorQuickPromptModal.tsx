@@ -1,7 +1,3 @@
-import {
-  resolvePromptOwner,
-  useWorkspaceContextStore,
-} from '@/stores/workspaceContextStore';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
@@ -25,27 +21,8 @@ import {
   type SlateEditorHandle,
 } from '@canopy/ui-rich/editor';
 import { toAppError } from '@canopy/protocol/app-errors';
-import { trackProductEvent } from '@canopy/ui-app/product-events';
 import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
-
-export async function openQuickPromptForPress(
-  owner: number,
-  text: string,
-): Promise<boolean> {
-  const stamp = await resolvePromptOwner(owner);
-  if (
-    stamp === null &&
-    useWorkspaceContextStore.getState().accountEpoch !== owner
-  )
-    return false;
-  if (stamp === null) throw new Error('Workspace identity unavailable.');
-  await window.api.appAdvisor.ensureWindow({
-    quickPrompt: text,
-    ...(stamp !== undefined && { promptOwner: stamp }),
-  });
-  return useWorkspaceContextStore.getState().accountEpoch === owner;
-}
 
 interface AppAdvisorQuickPromptModalProps {
   onClose: () => void;
@@ -68,34 +45,16 @@ export function AppAdvisorQuickPromptModal({
     requestAnimationFrame(() => editorRef.current?.focus());
   }, []);
 
-  useEffect(
-    () =>
-      useWorkspaceContextStore.subscribe((next, previous) => {
-        if (next.accountEpoch !== previous.accountEpoch) onClose();
-      }),
-    [onClose],
-  );
-
   const sendPrompt = async (): Promise<void> => {
     if (sending) return;
     if (!promptText) return;
 
-    const promptOwner = useWorkspaceContextStore.getState().accountEpoch;
     setSending(true);
     setError(null);
     try {
-      if (!(await openQuickPromptForPress(promptOwner, promptText))) {
-        setSending(false);
-        return;
-      }
-      trackProductEvent('Orchestrator prompt sent', {
-        prompt_length: promptText.length,
-        entry_point: 'quick_prompt',
-      });
+      await window.api.appAdvisor.ensureWindow({ quickPrompt: promptText });
       onClose();
     } catch (sendError) {
-      if (useWorkspaceContextStore.getState().accountEpoch !== promptOwner)
-        return;
       const appError = toAppError(resolveClientAppError(sendError));
       if (appError)
         setError(inlineFailure(appError, "Couldn't send the quick prompt."));
@@ -103,6 +62,7 @@ export function AppAdvisorQuickPromptModal({
     }
   };
 
+  // Escape belongs to the dialog.
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
@@ -111,7 +71,9 @@ export function AppAdvisorQuickPromptModal({
   }
 
   return (
+    // The card records; `SlateEditor` blocks the prompt draft itself.
     <DialogModal
+      // Opened from the keyboard many times a day: no open or close motion.
       motion="none"
       onClose={onClose}
       placement="top"

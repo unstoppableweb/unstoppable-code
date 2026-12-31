@@ -42,11 +42,23 @@ interface AgentBlockProps {
   renderSubBlock: AgentSubBlockRenderer;
 }
 
+/**
+ * Render a sub-block belonging to an agent. The renderer is injected by the
+ * parent (typically `ChatBlockRenderer`) so this component does not have to
+ * import its caller — that breaks the otherwise mutually-recursive cycle
+ * between `AgentBlock` and `ChatBlockRenderer`.
+ */
 export type AgentSubBlockRenderer = (
   block: DisplayBlock,
   index: number,
 ) => JSX.Element | null;
 
+/**
+ * Desktop wrapper around the shared `AgentBlockCard`. Owns the desktop-only
+ * concerns: Codex `agentsStates`-derived running/error overrides, background
+ * process status, and the recursive sub-block rendering via `renderSubBlock`.
+ * The shared card lays out the visual chrome and the usage cells.
+ */
 export function AgentBlock({
   toolUseId,
   chatId,
@@ -95,6 +107,9 @@ export function AgentBlock({
       : undefined,
   );
   const backgroundStatus = backgroundProcess?.status;
+  // A background agent whose transcript carries no output of its own (a
+  // cloud subagent, whose task row reports how it ended) shows its process's
+  // summary, as an error when it failed.
   const processResult: ToolResult | undefined =
     backgroundProcess?.summary !== undefined &&
     (backgroundStatus === 'completed' || backgroundStatus === 'failed')
@@ -155,6 +170,8 @@ export function AgentBlock({
         }
       />
       {fullOutputRef && displayResult?.messageId && displayResult.toolUseId && (
+        // The card already shows the bounded output above; the viewer only
+        // contributes the full-output control, so it gets an empty preview.
         <div data-testid="chat-deferred-output-host">
           <DeferredToolOutput
             identity={{

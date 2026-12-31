@@ -18,6 +18,13 @@ export {
   remoteControlActionSchema,
 } from './actions';
 
+/**
+ * This computer's Remote Control dialog (CAN-7298). Opening or closing it
+ * changes only what the person sees, so, like `settings.open`, neither action
+ * is an idempotent write: no receipts and no limits reservation. Both are
+ * safe to repeat. Only a desktop has the dialog, so only the desktop host
+ * registers the family.
+ */
 export function createRemoteControlActionFamily<H>(options: {
   port: AgentRemoteControlDialogPort<H>;
 }): AgentActionFamily<H> {
@@ -33,6 +40,7 @@ export function createRemoteControlActionFamily<H>(options: {
         if (action.type === 'remote_control.open_dialog') {
           const outcome = await options.port.open(call);
           if (outcome.status === 'unavailable') {
+            // A skipped open is a success, not an error.
             return agentActionResult(call, action.type, {
               skipped: true,
               reason: 'remote-control-unavailable',
@@ -74,6 +82,7 @@ export function remoteControlActionCatalog(): readonly AgentActionCatalogEntry[]
   ];
 }
 
+/** The actions have no fields. */
 export const remoteControlDispatchJsonSchema: AgentActionFamilyJsonSchema = {
   properties: {},
 };

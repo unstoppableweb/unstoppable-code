@@ -13,11 +13,38 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 
+/**
+ * The composer tray: what sits on a chat's composer and tucks under its top
+ * edge, such as the compact queue's card.
+ *
+ * A chat surface stacks notices, approvals and other trays above its
+ * composer box, and each host orders them differently. Content that tucks
+ * under the composer has to sit right on it, below all of them; anywhere
+ * else its tucked edge runs into whatever comes next. So the tray content
+ * renders wherever its data lives (`ComposerTray`) and lands in a slot on
+ * the composer the surface currently shows (`ComposerTraySlot`).
+ *
+ * - `ChatComposerShell` offers a slot just before its box, and a top
+ *   `ComposerDrawer` (tips, background work) one just before itself; the
+ *   earliest slot on the page wins, so the tray tucks under the drawer when
+ *   one shows and under the box otherwise.
+ * - Slots render only while there is tray content, so a composer with
+ *   nothing to show keeps its markup unchanged.
+ * - `ComposerTrayProvider` wraps the chat surface: the transcript, which
+ *   owns the content, and the composer, which owns the slots.
+ * - `ComposerTrayHost` marks the composer that shows; only slots inside an
+ *   active host take the tray, so a hidden composer, or a composer-styled
+ *   box elsewhere in the surface, never does.
+ */
+
 interface ComposerTrayState {
+  /** The slot the tray lands in: the earliest on the page. */
   readonly target: HTMLElement | null;
+  /** Some tray content wants a slot, so slots render. */
   readonly wanted: boolean;
   readonly register: (slot: HTMLElement) => void;
   readonly unregister: (slot: HTMLElement) => void;
+  /** Marks content as wanting a slot; returns the release. */
   readonly want: () => () => void;
 }
 
@@ -31,6 +58,11 @@ function documentOrder(a: HTMLElement, b: HTMLElement): number {
     : 1;
 }
 
+/**
+ * Owns the tray for a chat surface. Off (`enabled={false}`), it passes the
+ * enclosing surface's tray through: a view that draws no composer of its own
+ * hands its tray content to the host's composer.
+ */
 export function ComposerTrayProvider({
   enabled = true,
   children,
@@ -74,6 +106,7 @@ export function ComposerTrayProvider({
   );
 }
 
+/** Lets the slots inside it take the tray while `active`. */
 export function ComposerTrayHost({
   active,
   children,
@@ -88,6 +121,11 @@ export function ComposerTrayHost({
   );
 }
 
+/**
+ * A place the tray can land: rendered just before the composer box, or a
+ * top drawer above it. It takes no room of its own (`display: contents`), so
+ * the tray content lays out as that element's previous sibling.
+ */
 export function ComposerTraySlot(): JSX.Element | null {
   const tray = useContext(ComposerTrayContext);
   const hosting = useContext(ComposerTrayHostContext);
@@ -111,6 +149,11 @@ export function ComposerTraySlot(): JSX.Element | null {
   return <div ref={ref} className="contents" data-composer-tray-slot="" />;
 }
 
+/**
+ * Renders `children` on the shown composer, under every notice above it.
+ * With no slot to land in (no provider, or a host composer that draws
+ * none), it renders in place.
+ */
 export function ComposerTray({
   children,
 }: {
@@ -118,11 +161,16 @@ export function ComposerTray({
 }): JSX.Element {
   const tray = useContext(ComposerTrayContext);
   const want = tray?.want;
+  // Before paint, so the slots render in the same frame as the content.
   useLayoutEffect(() => want?.(), [want]);
   const target = tray?.target;
   return target ? createPortal(children, target) : <>{children}</>;
 }
 
+/**
+ * Wraps a composer box's own content so a box nested inside it never takes
+ * the tray a second time.
+ */
 export function ComposerTrayBoundary({
   children,
 }: {

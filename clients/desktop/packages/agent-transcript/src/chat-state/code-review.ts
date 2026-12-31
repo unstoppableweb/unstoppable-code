@@ -1,5 +1,6 @@
 import type { TurnDiffData } from './activity-panel';
 
+/** A file panel comparison; content is never serialized into tab metadata. */
 export interface FileDiffContext {
   path: string;
   repoId?: string;

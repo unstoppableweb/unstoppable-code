@@ -58,7 +58,6 @@ import {
 import { useComposerMenu } from '@/hooks/useComposerMenu';
 import { useContextualCodexSpeedControl } from '@/hooks/useContextualCodexSpeedControl';
 import { useComposerInventoryCommands } from '@/hooks/useComposerInventoryCommands';
-import type { InventorySelectionStatus } from '@/lib/slashInvocableInventory';
 import { useConfigurationComposerDefaults } from '@/hooks/useConfigurationComposerDefaults';
 import {
   buildComposerCommands,
@@ -104,6 +103,10 @@ import type {
 
 const REFERENCE_SAVE_FAILED = "Couldn't save this reference.";
 
+/**
+ * Apply a configuration speed choice: an explicit speed is written with its
+ * derived boolean; Use default removes both so the action inherits.
+ */
 function withSpeedSelection(
   config: AgentModelConfig | undefined,
   selection: CodexSpeedSelection,
@@ -146,6 +149,7 @@ function combineSelections(
   return merged;
 }
 
+/** A form-owned composer. No Home draft, chat, or attachment state is modified. */
 export function ConfigurationChatComposer(
   props: ConfigurationChatComposerProps,
 ): JSX.Element {
@@ -206,6 +210,8 @@ function ComposerInstance({
     selections: ChatTabPluginSelections;
     unresolved: boolean;
   } | null>(null);
+  // The ref an enabled capability is recorded by, and the keys that name the
+  // same plugin, an older share's own-name ref included (CAN-10032).
   const portablePending = useRef<{
     readonly ref: ShareablePluginRef;
     readonly keys: ReadonlySet<string>;
@@ -247,6 +253,8 @@ function ComposerInstance({
           effective,
           executionHarness,
         );
+  // Speed availability follows the model this action would run. The billing
+  // lane is resolved when the action runs, where admission re-checks it.
   const speedControl = useContextualCodexSpeedControl({
     enabled: provider === 'codex',
     context:
@@ -357,6 +365,9 @@ function ComposerInstance({
       return;
     }
     setLoading(true);
+    // Account harnesses have no Claude/Codex extension discovery (their skills and
+    // commands come from the inventory), so only the destination's files
+    // are indexed for it; the Home store makes the same distinction.
     const discoveryProvider =
       provider === 'antigravity' ||
       provider === 'cursor' ||
@@ -411,6 +422,7 @@ function ComposerInstance({
     return (): void => {
       cancelled = true;
     };
+    // Scope identity, not draft keystrokes, controls discovery.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scopeKey]);
 
@@ -497,6 +509,7 @@ function ComposerInstance({
       setError(null);
       setSerializationError(null);
     } catch (cause) {
+      // The resolver throws our own sentences that name the reference to fix.
       const message =
         cause instanceof Error ? cause.message : REFERENCE_SAVE_FAILED;
       setError(message);
@@ -528,6 +541,8 @@ function ComposerInstance({
       const current = valueRef.current;
       const portable = portablePending.current;
       portablePending.current = null;
+      // `null`: an inherited Cursor row enabled nothing, so the value keeps
+      // its selections and only the text lands.
       if (selections) {
         const changed =
           selectionMode === 'source' && portable
@@ -591,7 +606,9 @@ function ComposerInstance({
       setPending(true);
       const startScope = scopeKey;
       const entry = command.inventoryEntry;
-      void (async (): Promise<InventorySelectionStatus> => {
+      void (async (): Promise<
+        'resolve-failed' | 'inserted' | 'prepare-failed'
+      > => {
         if (selectionMode === 'source') {
           if (!provider) return 'resolve-failed';
           const result = await window.plugins.resolvePortableEnableRef({
@@ -653,6 +670,7 @@ function ComposerInstance({
     else setPluginsOpen(true);
   }
 
+  /** Quick cycle: Use default → Regular → Fast → Ultra fast (when offered). */
   function cycleSpeed(): void {
     const current = valueRef.current.modelConfig;
     updateValue({
@@ -756,6 +774,7 @@ function ComposerInstance({
   }
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>): void {
     menu.handleKeyDown(event);
+    // A closed menu leaves Enter to Slate so configuration never submits here.
   }
 
   return (
@@ -1024,7 +1043,6 @@ function ComposerInstance({
                 { includeDefault: true },
               ),
               blockedReason: speedControl.blockedReason(effectiveSpeed),
-              skippedNote: speedControl.ultraFastNote,
               disabled: disabled || readOnly || pending,
               dataTestId: `${dataTestId}-fast-mode`,
               onClick: cycleSpeed,

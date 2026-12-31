@@ -9,6 +9,7 @@ export interface ScrollToBottomButtonProps {
   dataTestId: string;
 }
 
+/** Hosts own scroll state and placement; the shared button owns its surface. */
 export const ScrollToBottomButton = memo(function ScrollToBottomButton({
   onClick,
   ariaLabel,

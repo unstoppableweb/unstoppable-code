@@ -14,6 +14,7 @@ import type {
   LedgerRollupsInput,
   LedgerWorkSummaryInput,
 } from './store';
+// Only the constants: the store itself runs in the storage worker.
 import {
   LEDGER_SCOPE_LIFECYCLE_STATES,
   LEDGER_SYNC_REPAIR_REASONS,
@@ -58,9 +59,17 @@ import {
   type LedgerStorageMethod,
 } from './storage-worker-contract';
 
+/*
+ * Results cross a thread boundary as structured clones, so each one is parsed
+ * before it is returned: protocol-shaped results with the protocol schemas,
+ * the store-only records with the schemas below. Parsing also rebuilds every
+ * object in this realm.
+ */
+
 const UNEXPECTED_RESULT_MESSAGE =
   'Ledger storage returned an unexpected result';
 
+/** The store's writer authority: a lowercase UUID minted with the database. */
 const AuthorityIdSchema = z
   .string()
   .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
@@ -133,6 +142,10 @@ const OutboxEventRecordSchema: z.ZodType<LedgerOutboxEventRecord> =
 const RebindAccountResultSchema: z.ZodType<LedgerRebindAccountResult> =
   z.strictObject({ rebound: z.int().min(0) });
 
+/**
+ * The protocol receipt plus the store-internal list of other entries the
+ * command revised. The service strips `relatedChanges` before returning.
+ */
 const StoreCommandReceiptSchema: z.ZodType<LedgerStoreCommandReceipt> =
   LedgerCommandReceiptSchema.extend({
     relatedChanges: z
@@ -159,6 +172,10 @@ const StorageCountsSchema: z.ZodType<LedgerStorageCounts> = z.strictObject({
   searchRows: RowCountSchema,
 });
 
+/**
+ * The protocol search result without the host-owned owner candidates, with
+ * each entry's origin beside it.
+ */
 const SearchEntriesResultSchema: z.ZodType<LedgerSearchEntriesResult> =
   LedgerEntriesSearchResultSchema.omit({ owners: true }).extend({
     origins: z.array(LedgerOriginSchema).max(LEDGER_LIMITS.searchPageMax),
@@ -168,6 +185,7 @@ function invalidResult(
   method: LedgerStorageMethod,
   error: z.ZodError,
 ): LedgerStorageHostError {
+  // Issue paths name fields and indexes only, never stored values.
   const field = (error.issues[0]?.path ?? []).map(String).join('.');
   const details: CanopyJsonValue =
     field.length > 0 ? { method, field } : { method };
@@ -178,6 +196,13 @@ function invalidResult(
   );
 }
 
+/**
+ * A `LedgerStorageClient` over a storage host: a worker thread's, or
+ * core-daemon's store custody behind the host ports (CAN-9905 LG-2a).
+ * Arguments travel as the positional array `storage-worker-contract.ts`
+ * defines, and every result is validated before it is returned: a result that
+ * does not match rejects with `LedgerStorageHostError('INTERNAL', …)`.
+ */
 export function createWorkerLedgerStoreClient(
   host: Pick<LedgerStorageHost, 'call'>,
 ): LedgerStorageClient {
@@ -275,6 +300,8 @@ export function createWorkerLedgerStoreClient(
 
 let defaultClient: LedgerStorageClient | undefined;
 
+// Check the single positional argument before the desktop route maps a
+// protocol refusal to STORAGE_UNAVAILABLE. Zero-argument calls carry no value.
 const callDaemonStore: typeof callLedgerStore = async (method, args) => {
   if (args.length > 0) {
     const error = ledgerStoreSizeError('args', args[0]);
@@ -288,6 +315,11 @@ const callDaemonStore: typeof callLedgerStore = async (method, args) => {
   return callLedgerStore(method, args);
 };
 
+/**
+ * The app's Ledger store client, over the host's store (core-daemon's since
+ * LG-2a). Getting it starts nothing: the store opens, and creates the
+ * database, on the first call.
+ */
 export function getLedgerStoreClient(): LedgerStorageClient {
   defaultClient ??= createWorkerLedgerStoreClient({ call: callDaemonStore });
   return defaultClient;

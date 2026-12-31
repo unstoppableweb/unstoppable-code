@@ -9,9 +9,12 @@ export type FactCorpusMode = 'search' | 'preview';
 export type EvidenceFilter = ExplorerEvidenceType | '';
 export type LivenessFilter = (typeof EXPLORER_LIVENESS_FILTERS)[number];
 
+/** Everything the Facts view lets a viewer narrow the corpus by. */
 export interface FactCorpusFilters {
   readonly mode: FactCorpusMode;
+  /** The search box text. */
   readonly query: string;
+  /** The search last submitted; corpus search runs only on submit. */
   readonly submittedQuery: string;
   readonly evidenceType: EvidenceFilter;
   readonly liveness: LivenessFilter;
@@ -19,6 +22,7 @@ export interface FactCorpusFilters {
   readonly to: string;
 }
 
+/** The Facts view's initial state; its `useState` initializers read these. */
 export const INITIAL_FACT_CORPUS_FILTERS: FactCorpusFilters = {
   mode: 'search',
   query: '',
@@ -29,6 +33,7 @@ export const INITIAL_FACT_CORPUS_FILTERS: FactCorpusFilters = {
   to: '',
 };
 
+/** Whether nothing narrows the corpus: every filter is still at its initial value. */
 export function isDefaultFilters(filters: FactCorpusFilters): boolean {
   return (
     filters.mode === INITIAL_FACT_CORPUS_FILTERS.mode &&
@@ -41,12 +46,20 @@ export function isDefaultFilters(filters: FactCorpusFilters): boolean {
   );
 }
 
+/** The first page of facts the view holds, and the filters it was read with. */
 export interface FactCorpusFirstPage {
   readonly facts: ReadonlyArray<ExplorerFact | ExplorerRankedFact>;
   readonly nextCursor: string | null;
+  /** Whether the page was read with default filters. */
   readonly readWithDefaultFilters: boolean;
 }
 
+/**
+ * Whether the organization has no memory yet, rather than no facts matching a
+ * filter: nothing narrows the corpus, and the first page read without filters
+ * came back empty with nothing after it. The facts read reports no total, so
+ * an empty first page is the answer.
+ */
 export function isEmptyCorpus(
   filters: FactCorpusFilters,
   page: FactCorpusFirstPage,

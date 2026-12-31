@@ -22,6 +22,10 @@ const TAG = z.string().min(1).max(128);
 const FILE_KEY = z.string().min(1).max(512);
 const TIMESTAMP = z.string().min(1).max(64);
 
+/**
+ * Whose memory: the user's own, one named workspace, or one Bot.
+ * Bot scope is desktop-only (BOTS-25); the web core refuses it.
+ */
 export const ExplorerMemoryTargetSchema = z.discriminatedUnion('scope', [
   z.strictObject({ scope: z.literal('user') }),
   z.strictObject({ scope: z.literal('workspace'), workspaceId: ID }),
@@ -66,16 +70,32 @@ export const MemoryFileSummarySchema = z.strictObject({
     .strictObject({ provider: z.string(), chatId: z.string() })
     .optional(),
   deviceLabel: z.string().optional(),
+  /**
+   * Revision 2: how often agents used the file since usage tracking began.
+   * Absent while tracking is unknown for the scope (advisory).
+   */
   usageCount: z.number().int().nonnegative().optional(),
 });
 export type MemoryFileSummary = z.output<typeof MemoryFileSummarySchema>;
 
+/**
+ * Revision 2 of `core.memory.document.list` (CAN-9910 PR1, protocol rule 5):
+ * each file's advisory `usageCount`. A caller asks with `revision` only when
+ * the runtime advertises it; any other caller gets revision 1 output.
+ */
 export const CORE_MEMORY_DOCUMENT_LIST_SCHEMA_REVISION = 2;
 
+/**
+ * `details.reason` of core-daemon's `capability_unavailable` refusal for a
+ * user or project scope whose replica routing is not settled (CAN-9910 PR1):
+ * the answer, never a reason to read or write the scope in process.
+ */
 export const MEMORY_ROUTING_UNSETTLED_REASON = 'memory_routing_unsettled';
 
 const explorerScope = {
   target: ExplorerMemoryTargetSchema,
+  // Desktop Bot requests bind to the acknowledged Labs generation. The
+  // daemon confirms it with the owner, never trusting the field by itself.
   botGateGeneration: z.uuid().optional(),
 };
 
@@ -159,6 +179,8 @@ const WRITE_CODES = [
   'core.memory.entry.notFound',
 ] as const;
 
+// Desktop only, for the memory Explorer. On macOS and Linux the daemon serves
+// these for Electron main's windows (CAN-9910 M1a); the web core refuses them.
 export const CORE_MEMORY_EXPLORER_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {

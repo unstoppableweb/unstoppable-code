@@ -1,3 +1,11 @@
+/**
+ * Adapt provider-neutral JSON schemas to the strict structured-output dialect
+ * used by Codex/OpenAI. Strict object schemas require every property name in
+ * `required`, so optional properties are represented as required-but-nullable.
+ * The matching normalizer removes only those synthetic nulls before the
+ * provider-neutral result guard runs.
+ */
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

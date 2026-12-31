@@ -14,6 +14,7 @@ import type {
   ListSharedCollectionsRequest,
   ListSharedCollectionsResponse,
   SharedCollectionDetail,
+  SharedCollectionImportReadiness,
   UpdateSharedCollectionRequest,
 } from '@canopy/desktop-shared/types/collections';
 import type { PipelinePackageAnalysisSummary } from '@canopy/execution-engine/types/pipeline';
@@ -21,8 +22,17 @@ import type { PipelinePackageRef } from '@canopy/protocol/pipelines';
 
 export type { CollectionsAPI };
 
+/**
+ * Renderer-side preload bridge for the Collections surface. Each method
+ * forwards through the matching IPC channel; argument shapes match the
+ * `CollectionsAPI` contract in `@canopy/desktop-shared/types/collections`.
+ *
+ * Errors raised on the main side propagate back as rejected promises so
+ * renderer callers can `try/catch` them.
+ */
 export function createCollectionsAPI(): CollectionsAPI {
   return {
+    // ---- Local CRUD --------------------------------------------------------
     loadIndex: (): Promise<CollectionIndexEntry[]> =>
       ipcRenderer.invoke(COLLECTIONS_CHANNELS.LOAD_INDEX),
     loadCollection: (id: string): Promise<CollectionConfig | null> =>
@@ -39,6 +49,7 @@ export function createCollectionsAPI(): CollectionsAPI {
     applySharedUpdate: (request) =>
       ipcRenderer.invoke(COLLECTIONS_CHANNELS.APPLY_SHARED_UPDATE, request),
 
+    // ---- Shared (Canopy Cloud) CRUD ---------------------------------------
     listShared: (
       request: ListSharedCollectionsRequest,
     ): Promise<ListSharedCollectionsResponse> =>
@@ -82,6 +93,10 @@ export function createCollectionsAPI(): CollectionsAPI {
         committedPackageUploadId: string;
       }>
     > => ipcRenderer.invoke(COLLECTIONS_CHANNELS.PACKAGE_COMMIT, request),
+    inspectImport: (
+      collectionId: string,
+    ): Promise<SharedCollectionImportReadiness> =>
+      ipcRenderer.invoke(COLLECTIONS_CHANNELS.IMPORT_READINESS, collectionId),
     installCapabilityPackage: (
       request: InstallCollectionCapabilityPackageRequest,
     ): Promise<InstallCollectionCapabilityPackageResult> =>

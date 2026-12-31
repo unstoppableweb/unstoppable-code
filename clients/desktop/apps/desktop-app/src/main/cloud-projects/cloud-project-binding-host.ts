@@ -60,9 +60,17 @@ import {
   type LocalRepositoryInput,
 } from './local-project';
 
+/*
+ * Electron main's host for the cloud project binding (CAN-5190): the Cloud
+ * client, the workspace reads (Git remotes and `canopy.json`), the
+ * `cloudBinding` writer and the schedule. The binding runs a few seconds after
+ * startup, every five minutes, and whenever the signed-in account changes.
+ */
+
 const RECONCILE_INTERVAL_MS = 5 * 60_000;
 const STARTUP_DELAY_MS = 20_000;
 
+/** Workspaces with fixed identities that never have a cloud project. */
 const SYSTEM_WORKSPACE_IDS = new Set([
   'app-advisor',
   'standalone-chat',
@@ -90,12 +98,17 @@ export async function cloudProjectAccount(): Promise<BindingAccount> {
   };
 }
 
+/**
+ * Project identity shares what the Personal project list shares, so it
+ * follows the same choice in Privacy settings, read again before each write.
+ */
 export async function isCloudProjectSharing(): Promise<boolean> {
   return (
     (await readPreferencesFile()).personalWorkspaceCatalogSync === 'private'
   );
 }
 
+/** Whether this account is still the signed-in one. */
 export async function isCloudProjectAccountActive(
   accountId: string,
 ): Promise<boolean> {
@@ -111,6 +124,7 @@ function lastPathSegment(path: string | undefined): string | undefined {
   return segments[segments.length - 1];
 }
 
+/** Null only when Git confirms there is no origin; a failed read throws. */
 async function remoteOf(path: string | undefined): Promise<string | null> {
   if (!path) return null;
   return getRemoteUrlStrict(path);
@@ -123,6 +137,7 @@ const BindingMoveSchema = z.strictObject({
   retryAt: z.iso.datetime().optional(),
 });
 
+/** A moved binding's stored state; a malformed one reads as no move. */
 function storedMove(value: unknown): BindingMove | undefined {
   const parsed = BindingMoveSchema.safeParse(value);
   if (!parsed.success) return undefined;
@@ -135,6 +150,10 @@ function storedMove(value: unknown): BindingMove | undefined {
   };
 }
 
+/**
+ * A stored binding as the engine reads it. Only an organization binding
+ * keeps a Personal one (`personal`, D20); a malformed one reads as none.
+ */
 function parsedBinding(
   stored: CloudProjectBinding,
 ): NonNullable<BindingWorkspace['binding']> {
@@ -187,6 +206,7 @@ async function multiRepoInput(config: WorkspaceConfigFile): Promise<{
     : null;
   const localById = new Map(config.repos.map((repo) => [repo.id, repo]));
   if (hasManifestRepos(canopyJson)) {
+    // `canopy.json` lists every repository of the project, cloned or not.
     return {
       root,
       rootListsRepositories: true,
@@ -242,6 +262,7 @@ async function readWorkspace(
   return {
     ...base,
     local: describeLocalProject({
+      workspaceId,
       name: scrubProjectName(name),
       type: config.type,
       ...input,
@@ -251,11 +272,13 @@ async function readWorkspace(
 
 let client: CloudProjectClient | null = null;
 
+/** The cloud project routes through the signed-in Cloud client. */
 export function getCloudProjectClient(): CloudProjectClient {
   client ??= createCloudProjectClient(cloudProjectTransport);
   return client;
 }
 
+/** This device and installation, as claims name them. */
 export async function cloudProjectDevice(): Promise<{
   deviceId: string;
   installationGeneration: number;

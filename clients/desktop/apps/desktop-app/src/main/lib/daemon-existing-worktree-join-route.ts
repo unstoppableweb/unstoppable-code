@@ -10,6 +10,11 @@ import { queryDaemonExistingWorktreeJoinOptions } from '../canopy-runtime/electr
 import { validateId } from './validation';
 import { readWorkspaceConfigDetailed } from './workspace-persistence';
 
+/**
+ * Applies main-owned active chat busy status to a daemon-computed candidate
+ * using legacy `resolveBusyReason` precedence:
+ * `setup-pending` > `health-issue` > `active-chat` > `running-pipeline`.
+ */
 function overlayMainActiveChatBusyReason(
   candidate: ExistingWorktreeJoinCandidate,
   getActiveChatIdsForWorktree: (
@@ -37,6 +42,12 @@ function overlayMainActiveChatBusyReason(
   return candidate;
 }
 
+/**
+ * Projects the path-free daemon wire response of
+ * `core.workspace.existingWorktreeJoinOptions.list` onto the legacy desktop IPC
+ * response shape by attaching single-repo `repoPath` locally and overlaying
+ * main-owned active chat state (CAN-9912).
+ */
 export async function projectDaemonExistingWorktreeJoinOptionsToLegacy(
   wire: CoreWorkspaceExistingWorktreeJoinOptionsListResult,
   lookupSingleRepoPath: (workspaceId: string) => Promise<string | undefined>,
@@ -106,6 +117,11 @@ export interface DaemonExistingWorktreeJoinRouteDeps {
   ) => readonly string[];
 }
 
+/**
+ * Desktop route entry point for `workspace:list-existing-worktree-join-options`
+ * (CAN-9912). Overlays main-owned `getActiveChatIds` onto daemon-computed
+ * candidates with legacy `resolveBusyReason` precedence for IPC and App Advisor.
+ */
 export async function listDaemonExistingWorktreeJoinOptions(
   request: ExistingWorktreeJoinOptionsRequest,
   deps?: DaemonExistingWorktreeJoinRouteDeps,

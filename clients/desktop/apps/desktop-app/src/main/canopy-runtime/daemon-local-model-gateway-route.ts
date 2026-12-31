@@ -8,8 +8,10 @@ import {
   LOCAL_MODEL_GATEWAY_OPERATIONS,
   type LocalGatewayChoiceParams,
   type LocalGatewayChoiceResult,
+  type LocalGatewaySnapshot,
 } from '@canopy/protocol/canopy-core';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
+import { provisionalLocalGatewayId } from '../lib/local-model-gateway-store';
 import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
@@ -62,6 +64,25 @@ function sessions(): ElectronDaemonRouteSessions<ElectronDaemonClient> {
     isAnotherBuild: isAdmittedAnotherBuildDaemon,
   });
   return route;
+}
+
+export async function readDeviceGatewayOnDaemon(): Promise<LocalGatewaySnapshot> {
+  try {
+    return await sessions().run(
+      'core.config.localModelGateway.get',
+      (client, options) =>
+        client.query(
+          'core.config.localModelGateway.get',
+          {
+            provisionalOrganizationId: provisionalLocalGatewayId(),
+          },
+          options,
+        ),
+    );
+  } catch {
+    // Transport failures can contain host paths. No cached or disk fallback.
+    throw unavailable();
+  }
 }
 
 export async function readGatewayChoiceOnDaemon(

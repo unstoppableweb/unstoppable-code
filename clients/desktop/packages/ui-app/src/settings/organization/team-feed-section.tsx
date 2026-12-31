@@ -57,18 +57,33 @@ import type { SettingsFailure } from '../errors';
 import { Surface } from '@canopy/ui-shared/components';
 
 interface TeamFeedSectionProps {
+  /** Org id used to fetch the feed and link the empty-state CTA. */
   orgId: string;
+  /** Org display name for the data-sharing hint. */
   organizationName: string;
+  /** Session identity supplied by the page; invalidates viewer evidence. */
   viewerIdentity?: string;
+  /** Server-derived from the request user agent; mobile gets text guidance. */
   mobileBrowser: boolean;
+  /** Whether the viewer can add members (controls the empty-state CTA). */
   canManageMembers: boolean;
+  /** Current org members — drives actor avatars and the member filter. */
   members?: OrganizationMember[];
+  /** When set, the feed opens anchored on this item's id and highlights it. */
   highlightItemId?: string;
+  /**
+   * The org is the viewer's personal organization: the feed is their own
+   * activity, so there is no member filter, invitation, or member profile.
+   */
   personal?: boolean;
 }
 
 const SEARCH_DEBOUNCE_MS = 300;
 
+/**
+ * The feed's data-sharing hint (CAN-3383) waits for the first page and hides
+ * under any filter, including a search the debounce has not applied yet.
+ */
 function isFeedSharingHintVisible(
   initialLoaded: boolean,
   hasActiveFilters: boolean,
@@ -77,6 +92,25 @@ function isFeedSharingHintVisible(
   return initialLoaded && !hasActiveFilters && searchInput.trim() === '';
 }
 
+/**
+ * The organization Timeline — the primary team view. Streams already-synced
+ * agent activity (PRs, plans, worktrees, agent sessions, pipeline runs,
+ * failures) newest-first with cursor-based infinite scroll. When
+ * {@link highlightItemId} is set, the feed opens on a permalink window around
+ * that item and scrolls it into view.
+ *
+ * The header carries a live pause/play toggle and server-side filters (free-text
+ * search, activity type, and member). New activity streams in through the
+ * host's settings client ({@link useSettingsFeedSubscription}) and prepends
+ * live by default; while paused — or while a search query is active (which
+ * the client can't replicate locally) — inbound items are counted and
+ * surfaced as an "N new" affordance. Resuming,
+ * reconnecting, the "N new" button, and any filter change all route through
+ * {@link reloadFeed}, which replaces the list with page 1 for the current
+ * filters; subsequent infinite-scroll pages re-send the same filters. When the
+ * stream is gated off, or stops for good (the session ended or access was
+ * lost), the toggle degrades to a manual refresh control.
+ */
 export function TeamFeedSection({
   orgId,
   organizationName,
@@ -97,12 +131,20 @@ export function TeamFeedSection({
   const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<SettingsFailure | null>(null);
+  // Which load failed, so Retry runs it again: the newest page, or the next.
   const [failedLoad, setFailedLoad] = useState<'page' | 'more'>('page');
 
+  // Live subscription state. `live` is the pause/play toggle (live by default);
+  // while paused (or while a search query masks client-side matching) inbound
+  // items are counted in `bufferedCount` and surfaced as an "N new" affordance
+  // instead of mutating the list. `liveRef` mirrors `live` so the stable
+  // `handleLiveItem` callback reads the latest value without re-subscribing.
   const [live, setLive] = useState(true);
   const liveRef = useRef(true);
   const [bufferedCount, setBufferedCount] = useState(0);
 
+  // Filter state. `searchInput` is the live input value; `debouncedQuery` is
+  // what actually hits the server, so typing doesn't fire a request per keystroke.
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [selectedTypes, setSelectedTypes] = useState<Set<FeedItemType>>(
@@ -110,10 +152,19 @@ export function TeamFeedSection({
   );
   const [selectedMember, setSelectedMember] = useState('');
 
+  // The host's settings scrolling region, or `null` when this section renders
+  // outside it. Drives the infinite-scroll observer's `root` below.
   const contentScrollElement = useSettingsScrollElement();
 
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  // Guards against overlapping fetches racing the IntersectionObserver.
   const fetchingRef = useRef(false);
+  // Monotonic request token. A fresh load (loadInitial/reloadFeed) or a
+  // loadMore bumps this and captures the value; results and the shared
+  // fetchingRef are only applied/cleared by the request that still owns the
+  // latest token. This invalidates a superseded in-flight request — e.g. a
+  // filter-change reloadFeed firing mid loadMore — so a stale page can no
+  // longer overwrite the newer list/cursor or leave fetchingRef stuck.
   const requestIdRef = useRef(0);
   const didScrollToAnchor = useRef(false);
 
@@ -121,6 +172,9 @@ export function TeamFeedSection({
     () => ({
       q: debouncedQuery.trim() || undefined,
       types: selectedTypes.size > 0 ? [...selectedTypes] : undefined,
+      // selectedMember holds OrganizationMember.id, which is the User
+      // externalId UUID; the server resolves it to the internal User.id for the
+      // actor predicate (resolveActorInternalId), so this is the right value.
       actorId: selectedMember || undefined,
     }),
     [debouncedQuery, selectedTypes, selectedMember],
@@ -131,6 +185,7 @@ export function TeamFeedSection({
     (filters.types?.length ?? 0) > 0 ||
     filters.actorId !== undefined;
 
+  // The data-sharing hint speaks about the unfiltered feed only.
   const viewerSharing = useViewerDataSharing(
     personal ? null : orgId,
     viewerIdentity,
@@ -147,6 +202,7 @@ export function TeamFeedSection({
     return map;
   }, [members]);
 
+  // Debounce the search box into the query that drives the fetch.
   useEffect(() => {
     const id = window.setTimeout(
       () => setDebouncedQuery(searchInput),
@@ -156,6 +212,15 @@ export function TeamFeedSection({
   }, [searchInput]);
 
   const loadInitial = useCallback(async (): Promise<void> => {
+    // The component is remounted (via a `key`) whenever orgId/highlightItemId
+    // change, so state starts clean and all setState here happens post-await —
+    // no synchronous cascading renders inside the effect.
+    //
+    // Note: this deliberately calls getTeamFeed(orgId) with NO filters, unlike
+    // reloadFeed below which always sends the active filters. That is safe only
+    // because the re-key guarantees filter state is empty on mount. If you ever
+    // reach loadInitial without re-keying, add the current filters here too or
+    // the initial page will come back unfiltered.
     const requestId = ++requestIdRef.current;
     fetchingRef.current = true;
     try {
@@ -174,6 +239,8 @@ export function TeamFeedSection({
           setError(null);
           return;
         } catch (err) {
+          // A missing/expired anchor degrades to the newest page rather than
+          // dead-ending the whole feed.
           if (!(err instanceof TeamApiError) || err.status !== 404) {
             throw err;
           }
@@ -185,6 +252,8 @@ export function TeamFeedSection({
       }
       setItems(page.items);
       setNextCursor(page.nextCursor);
+      // As after any reload of the newest page: a failure kept from an
+      // earlier read ends, and the page includes whatever was buffered.
       setError(null);
       setBufferedCount(0);
     } catch (err) {
@@ -194,6 +263,7 @@ export function TeamFeedSection({
       setFailedLoad('page');
       setError(loadErrorCopy(err));
     } finally {
+      // Only the latest request owns the shared in-flight flag.
       if (requestId === requestIdRef.current) {
         fetchingRef.current = false;
       }
@@ -201,7 +271,14 @@ export function TeamFeedSection({
     }
   }, [client, orgId, highlightItemId, loadErrorCopy]);
 
+  /**
+   * Reload-from-scratch with the current filters: replaces the list with the
+   * newest page, ignoring any `highlightItemId` anchor. Shared by the refresh
+   * button and every filter/search change.
+   */
   const reloadFeed = useCallback(async (): Promise<void> => {
+    // A reload preempts any in-flight loadMore: bumping the token invalidates
+    // that older request so its stale page can't overwrite this filtered list.
     const requestId = ++requestIdRef.current;
     fetchingRef.current = true;
     setRefreshing(true);
@@ -213,6 +290,10 @@ export function TeamFeedSection({
       }
       setItems(page.items);
       setNextCursor(page.nextCursor);
+      // The newest page already includes anything that was buffered, so any
+      // reload (including filter/search changes) authoritatively drops the
+      // "N new" badge — the optimistic clears at the call sites are just for
+      // instant feedback.
       setBufferedCount(0);
     } catch (err) {
       if (requestId !== requestIdRef.current) {
@@ -221,6 +302,7 @@ export function TeamFeedSection({
       setFailedLoad('page');
       setError(loadErrorCopy(err));
     } finally {
+      // Only the latest request owns the shared in-flight flag.
       if (requestId === requestIdRef.current) {
         fetchingRef.current = false;
       }
@@ -229,10 +311,16 @@ export function TeamFeedSection({
     }
   }, [client, orgId, filters, loadErrorCopy]);
 
+  // Keep the ref in sync so `handleLiveItem` (stable across the subscription's
+  // lifetime) reads the current pause/play state without re-subscribing.
   useEffect(() => {
     liveRef.current = live;
   }, [live]);
 
+  // Fold an inbound live item into the list when live and unfiltered by search;
+  // otherwise count it toward the "N new" affordance. Type/member filters are
+  // applied client-side (in `mergeLiveFeedItem`); search (`q`) cannot be, so a
+  // search query forces the buffered path.
   const handleLiveItem = useCallback(
     (item: FeedItem): void => {
       if (liveRef.current && filters.q === undefined) {
@@ -246,11 +334,17 @@ export function TeamFeedSection({
     [filters],
   );
 
+  // On reconnect, refetch the newest page to reconcile any gap beyond the
+  // gateway's cursor replay, and clear the buffered count (the fresh page
+  // already includes whatever arrived while disconnected).
   const handleReconnect = useCallback((): void => {
     setBufferedCount(0);
     void reloadFeed();
   }, [reloadFeed]);
 
+  // A terminal stream error (the session ended or access was lost) stops the
+  // stream for good: the subscription is disabled, which closes it, and the
+  // toolbar keeps the manual refresh control. Remounting (a new org) resets it.
   const [streamStopped, setStreamStopped] = useState(false);
   const subscription = useSettingsFeedSubscription({
     client,
@@ -268,14 +362,21 @@ export function TeamFeedSection({
   }
   const subscriptionState = subscription.state;
 
+  // The "N new" affordance: catch up to the newest page and drop the buffer.
   const showBufferedItems = useCallback((): void => {
     setBufferedCount(0);
     void reloadFeed();
   }, [reloadFeed]);
 
+  // Pause/play toggle. Resuming flushes via a newest-page catch-up so nothing
+  // buffered while paused is lost; pausing keeps the connection open.
   const toggleLive = useCallback((): void => {
     setLive((prev) => {
       const next = !prev;
+      // Keep the ref consistent immediately: an SSE event arriving between this
+      // click and the `live`-syncing effect must observe the new mode, not the
+      // stale one (the effect below is only a backstop for external `live`
+      // changes). Assigning the derived value is idempotent under double-invoke.
       liveRef.current = next;
       if (next) {
         setBufferedCount(0);
@@ -285,10 +386,18 @@ export function TeamFeedSection({
     });
   }, [reloadFeed]);
 
+  // Initial fetch. This is a genuine external sync (network call); the
+  // success path eventually calls setState, which is the whole point of the
+  // load.
   useEffect(() => {
     void loadInitial();
   }, [loadInitial]);
 
+  // Reload whenever filters change. Skipped while the initial load above is
+  // the read that counts: on first mount, and when a desktop Settings page,
+  // kept mounted and hidden, is shown again with no filter set (both effects
+  // run then, and this reload would put the newest page over a permalink's
+  // window). With a filter set it still runs, as the initial load sends none.
   const reloadedFilters = useRef(filters);
   useEffect(() => {
     const changed = reloadedFilters.current !== filters;
@@ -307,9 +416,13 @@ export function TeamFeedSection({
     setError(null);
     try {
       const page = await getTeamFeed(client, orgId, nextCursor, filters);
+      // If a reload preempted this loadMore, drop the stale page rather than
+      // appending it to (and overwriting the cursor of) the newer list.
       if (requestId !== requestIdRef.current) {
         return;
       }
+      // Dedupe by id: an item syncing between the first page load and this
+      // call could otherwise appear in both pages.
       setItems((prev) => {
         const seen = new Set(prev.map((item) => item.id));
         return [...prev, ...page.items.filter((item) => !seen.has(item.id))];
@@ -322,6 +435,7 @@ export function TeamFeedSection({
       setFailedLoad('more');
       setError(loadErrorCopy(err));
     } finally {
+      // Only the latest request owns the shared in-flight flag.
       if (requestId === requestIdRef.current) {
         fetchingRef.current = false;
       }
@@ -329,6 +443,10 @@ export function TeamFeedSection({
     }
   }, [client, orgId, nextCursor, filters, loadErrorCopy]);
 
+  /**
+   * Run the failed load again. With nothing listed yet, the list goes back
+   * to its placeholder until the newest page lands.
+   */
   const retryLoad = useCallback((): void => {
     setError(null);
     if (failedLoad === 'more') {
@@ -339,6 +457,16 @@ export function TeamFeedSection({
     void reloadFeed();
   }, [failedLoad, items.length, loadMore, reloadFeed]);
 
+  // Infinite-scroll sentinel.
+  //
+  // `root` is REQUIRED, not cosmetic. Since the app collapsed onto the shared
+  // sidebar chrome, this page renders inside a fixed-height scrolling region
+  // rather than the document viewport. An observer left to its default root
+  // watches the viewport, against which the sentinel — clipped inside the
+  // nested scroller — never intersects, so paging stops dead after the first
+  // page. `useAppContentScrollElement()` returns `null` outside the chrome
+  // (a bare unit render), and `root: null` is exactly the old viewport
+  // behavior, so the fallback is the previous semantics rather than a break.
   useEffect(() => {
     const sentinel = sentinelRef.current;
     if (!sentinel || nextCursor === null) {
@@ -356,6 +484,7 @@ export function TeamFeedSection({
     return (): void => observer.disconnect();
   }, [contentScrollElement, loadMore, nextCursor]);
 
+  // Scroll the permalink anchor into view once it has rendered.
   useEffect(() => {
     if (!highlightItemId || didScrollToAnchor.current || items.length === 0) {
       return;
@@ -398,6 +527,9 @@ export function TeamFeedSection({
       hasActiveFilters={hasActiveFilters}
       onClearFilters={clearFilters}
     >
+      {/* The page header above already names this page, so the toolbar
+          leads with search and filters rather than an "Activity" title. Its
+          live controls sit in the page header's actions. */}
       <TeamPageHeaderActions>
         {bufferedCount > 0 && (
           <Button
@@ -415,6 +547,8 @@ export function TeamFeedSection({
         )}
 
         {subscriptionState === 'disabled' ? (
+          // Stream gated off or refused: fall back to manual refresh so the
+          // feed is never worse than the poll-only experience.
           <Button
             variant="secondary"
             size="compact"

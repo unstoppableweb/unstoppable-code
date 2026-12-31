@@ -7,6 +7,7 @@ import {
 } from '@canopy/ui-app/capability';
 import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
+/** Fixture tools and calls; nothing reaches main. */
 const TOOLS: readonly CloudReachBackTool[] = [
   { name: 'list_issues' },
   { name: 'create_issue' },
@@ -40,6 +41,11 @@ const CALLS: readonly CloudReachBackCall[] = [
 const formatTimestamp = (iso: string): string =>
   new Date(iso).toISOString().slice(11, 16);
 
+/**
+ * Cloud chats on a desktop MCP server (CAN-6176 PR 7c), rendered from
+ * fixtures: the MCP server page's row while off and while on with recent
+ * calls. Allow… opens the opt-in dialog.
+ */
 export function CloudReachBackSpecimen(): JSX.Element {
   return (
     <SpecimenPanel title="CloudReachBackSection (fixture render)">
@@ -79,6 +85,7 @@ export function CloudReachBackSpecimen(): JSX.Element {
   );
 }
 
+/** The main window's reach-back prompt, rendered from a fixture request. */
 export function CloudReachBackPromptSpecimen(): JSX.Element {
   return (
     <SpecimenPanel title="ReachBackApprovalDialog (fixture render)">

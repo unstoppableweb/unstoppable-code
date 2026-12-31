@@ -34,7 +34,16 @@ function hostPlatform(): ReturnType<typeof hostPlatformOperatingSystem> | null {
   }
 }
 
+/*
+ * Registers `worker.script.*` on the desktop dispatcher (CAN-4143) over this
+ * process's local worker script execution. The worker and its host load on
+ * the first script call, because the host modules import back into the
+ * runtime. A renderer run the `script:run` handler routed runs in the daemon
+ * instead (CAN-5087).
+ */
+
 export interface WorkerScriptAdapter extends WorkerScriptHandlers {
+  /** The worker's in-process observation of a run, for core script runs. */
   observe(
     executionId: string,
     observer: ScriptExecutionObserver,
@@ -50,10 +59,16 @@ export function createWorkerScriptAdapter(
   const loadWorker = (): Promise<ScriptExecutionWorker> => (worker ??= load());
   const handlers = (): Promise<WorkerScriptHandlers> =>
     (loading ??= loadWorker().then(createWorkerScriptHandlers));
+  // One replay for a clear on either route: the daemon and this process keep
+  // separate outcomes, so a retry after the route changes would miss its own.
+  // A rejection is not kept, so a retry sends the same key again.
   const clears = new KeyedOutcomes<WorkerScriptExecutionClearResult>({
     reusedError: idempotencyKeyReusedError,
     forget: (): boolean => true,
   });
+  // A served Stop leaves the run no longer orphaned, so a repeat with the same
+  // key would route to this process; it replays the first outcome instead.
+  // A rejection is not kept, so a retry sends the same key again.
   const stops = new KeyedOutcomes<WorkerScriptExecutionStopResult>({
     reusedError: idempotencyKeyReusedError,
     forget: (): boolean => true,
@@ -79,6 +94,8 @@ export function createWorkerScriptAdapter(
   };
   return {
     queries: {
+      // The daemon reads the same run logs, never signalling a run's process
+      // as it reads (CAN-7663).
       'worker.script.execution.get': (params, context) =>
         runRead(
           'get',
@@ -101,6 +118,8 @@ export function createWorkerScriptAdapter(
             }),
           (queries) => queries['worker.script.execution.list'](params, context),
         ),
+      // Read from the shared run logs and the host's process table, so the
+      // daemon answers it on a selected host (CAN-7663).
       'worker.script.execution.groupMembers': (params, context) =>
         runRead(
           'groupMembers',
@@ -117,6 +136,9 @@ export function createWorkerScriptAdapter(
         ),
     },
     instructions: {
+      // The daemon branch needs no keyed replay: LocalWorkerExecution never
+      // sends a dispatch twice, and a lost reply is resolved through the
+      // executor receipt of this handler's result.
       'worker.script.execute': async (params, context) => {
         const route = currentDaemonScriptRoute();
         const runEligible = isDaemonScriptRunEligible(params);
@@ -144,6 +166,8 @@ export function createWorkerScriptAdapter(
           params,
           context,
         ),
+      // Electron main and the daemon change the same run logs under one lock
+      // (CAN-5087, CAN-5839), so the daemon clears on a selected host (CAN-7663).
       'worker.script.execution.clear': (params, context) =>
         clears.run(context, params, async () => {
           const writes = await import('../lib/daemon-script-write-route');
@@ -161,12 +185,11 @@ export function createWorkerScriptAdapter(
               ),
           );
         }),
+      // This read only routes; each host refuses a run it may not end.
       'worker.script.execution.stop': (params, context) =>
         stops.run(context, params, async () => {
           if (isDaemonScriptStopPlatform(hostPlatform())) {
-            const spawner = await (
-              await loadWorker()
-            )
+            const spawner = await (await loadWorker())
               .orphanSpawner(params)
               .catch(() => null);
             if (spawner === 'daemon') {

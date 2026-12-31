@@ -21,12 +21,20 @@ export interface ParsedSseEvent {
   id: string | null;
 }
 
+/**
+ * Parse all complete SSE frames from `buffer`, returning the parsed events plus
+ * any trailing partial frame to carry into the next read. Frames are separated
+ * by a blank line (`\n\n`); `data:` lines are joined with `\n`; comment lines
+ * (leading `:`) are ignored.
+ */
 export function parseSseEvents(buffer: string): {
   events: ParsedSseEvent[];
   remainder: string;
 } {
   const normalized = buffer.replace(/\r\n/g, '\n');
   const frames = normalized.split('\n\n');
+  // The final segment is an incomplete frame unless the buffer ended on `\n\n`
+  // (in which case it is an empty string and yields no event).
   const remainder = frames.pop() ?? '';
   const events: ParsedSseEvent[] = [];
 
@@ -71,6 +79,7 @@ function retryAfterMs(response: Response): number | undefined {
   return Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined;
 }
 
+/** The body as text, refusing one longer than `maxBytes`. */
 async function readCapped(
   response: Response,
   maxBytes: number,
@@ -96,12 +105,15 @@ async function readCapped(
   return Buffer.concat(chunks).toString('utf8');
 }
 
+/** One account generation's Cloud connection for the sync engine. */
 export interface SyncCloudConnection {
   readonly cloudHttp: MemorySyncHttp;
   openMemorySyncNudgeStream(onNudge: () => void): { stop: () => void };
   close(): void;
 }
 
+// Sync needs the device session headers and streaming responses. Use the
+// authority's one-shot header leases, including for SSE reconnects.
 export function syncCloud(
   authority: CloudAccountAuthority,
   baseUrl: string,
@@ -115,6 +127,8 @@ export function syncCloud(
     port.dispose();
   };
   async function send(path: string, options: RequestInit): Promise<Response> {
+    // Taken before the request: a 401 that lands after a newer account
+    // verification is stale and must not expire the shared session.
     const probe = authority.beginProbe();
     const lease = await port.lease(
       generation,
@@ -173,6 +187,12 @@ export function syncCloud(
     return after === undefined ? answer : { ...answer, retryAfterMs: after };
   };
 
+  /**
+   * The `memory.scope` nudge stream (design §9.4): every signal asks the engine
+   * to pull. A 404 or 403 ends it quietly; the engine's periodic pull covers
+   * that. A 401 is recorded against the credential and retried with backoff
+   * until the account change resets the engine. Never throws.
+   */
   function openMemorySyncNudgeStream(onNudge: () => void): {
     stop: () => void;
   } {
@@ -234,6 +254,7 @@ export function syncCloud(
           if ([401, 403, 404].includes(response.status)) return;
           if (response.ok && response.body !== null) {
             attempt = 0;
+            // A fresh connection may have missed signals: pull once.
             onNudge();
             await consume(response.body);
           } else await response.body?.cancel();

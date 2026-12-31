@@ -5,8 +5,7 @@ import {
 } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import { getFeatureFlagService } from '../feature-flags';
 
-export const IMPLICIT_VISUALIZE_ONLY = Symbol('implicitVisualizeOnly');
-
+/** Read the live desktop kill switch, including changes during an active turn. */
 export function isChatVisualsEnabled(): boolean {
   return getFeatureFlagService().isEnabled(
     CLIENT_FEATURE_FLAGS.canopyDesktopChatVisuals.key,
@@ -20,6 +19,7 @@ export interface ChatVisualsEligibility {
   assistantMode?: 'default' | 'app-advisor' | 'pipeline-editor';
 }
 
+/** Intersect the flag, assistant mode, surface, and provider trust boundary. */
 export function chatVisualsEligible({
   providerType,
   surface,
@@ -44,10 +44,13 @@ export function chatVisualsEligible({
   return false;
 }
 
+/**
+ * Whether a default-mode chat prompt describes ShowVisual: the same answer
+ * as advertisement for the provider's own surface in that workspace kind.
+ */
 export function chatVisualsPromptEligible(
   providerType: string | undefined,
   workspace: 'worktree' | 'cowork',
-  assistantMode?: ChatVisualsEligibility['assistantMode'],
 ): boolean {
   const cowork = workspace === 'cowork';
   const surface =
@@ -66,5 +69,5 @@ export function chatVisualsPromptEligible(
           : cowork
             ? 'native-sdk-standalone'
             : 'native-sdk';
-  return chatVisualsEligible({ providerType, surface, assistantMode });
+  return chatVisualsEligible({ providerType, surface });
 }

@@ -73,37 +73,44 @@ export const DelegatedAgentCapabilities = memo(
             </Button>
           </div>
         </Fact>
+        {/* Each source is one more fact in the parent list (design call 8A,
+            2026-10-31); the wrapper adds no box of its own. */}
         {open ? (
           <div id={detailsId} className="contents">
-            {groups.map((group): JSX.Element => (
-              <Fact
-                key={group.source}
-                label={delegatedAgentCapabilitySourceLabel(group.source)}
-                testId={`delegated-agent-capability-${group.source}`}
-              >
-                <ul className="list-none flex flex-col gap-0.5 p-0">
-                  {group.items.map((item, index): JSX.Element => (
-                    <li key={`${index}-${item.name}`}>
-                      <span>
-                        {item.name.slice(
-                          0,
-                          DELEGATION_CAPABILITY_LIMITS.nameCharacters,
-                        )}
-                      </span>{' '}
-                      <span className="fg-tertiary">
-                        · {delegatedAgentCapabilityKindLabel(item.kind)}
-                      </span>
-                    </li>
-                  ))}
-                  {group.source === lastGroup && omittedItems > 0 ? (
-                    <li className="fg-tertiary">
-                      {delegatedAgentOmittedLabel(omittedItems)}
-                    </li>
-                  ) : null}
-                </ul>
-              </Fact>
-            ))}
+            {groups.map(
+              (group): JSX.Element => (
+                <Fact
+                  key={group.source}
+                  label={delegatedAgentCapabilitySourceLabel(group.source)}
+                  testId={`delegated-agent-capability-${group.source}`}
+                >
+                  <ul className="list-none flex flex-col gap-0.5 p-0">
+                    {group.items.map(
+                      (item, index): JSX.Element => (
+                        <li key={`${index}-${item.name}`}>
+                          <span>
+                            {item.name.slice(
+                              0,
+                              DELEGATION_CAPABILITY_LIMITS.nameCharacters,
+                            )}
+                          </span>{' '}
+                          <span className="fg-tertiary">
+                            · {delegatedAgentCapabilityKindLabel(item.kind)}
+                          </span>
+                        </li>
+                      ),
+                    )}
+                    {group.source === lastGroup && omittedItems > 0 ? (
+                      <li className="fg-tertiary">
+                        {delegatedAgentOmittedLabel(omittedItems)}
+                      </li>
+                    ) : null}
+                  </ul>
+                </Fact>
+              ),
+            )}
             {groups.length === 0 && omittedItems > 0 ? (
+              // Every item was trimmed to fit: the count is all there is.
               <Fact
                 label={DELEGATED_AGENT_CAPABILITIES_LABEL}
                 testId="delegated-agent-capability-omitted"
@@ -118,23 +125,25 @@ export const DelegatedAgentCapabilities = memo(
                 testId="delegated-agent-capability-skipped"
               >
                 <ul className="list-none flex flex-col gap-0.5 p-0">
-                  {skipped.map((item, index): JSX.Element => (
-                    <li key={`${index}-${item.name}`}>
-                      <span>
-                        {item.name.slice(
-                          0,
-                          DELEGATION_CAPABILITY_LIMITS.nameCharacters,
-                        )}
-                      </span>{' '}
-                      <span className="fg-tertiary">
-                        · {delegatedAgentCapabilityKindLabel(item.kind)}
-                      </span>
-                      <span className="fg-tertiary">
-                        {' · '}
-                        {delegatedAgentCapabilitySkipReasonLabel(item.reason)}
-                      </span>
-                    </li>
-                  ))}
+                  {skipped.map(
+                    (item, index): JSX.Element => (
+                      <li key={`${index}-${item.name}`}>
+                        <span>
+                          {item.name.slice(
+                            0,
+                            DELEGATION_CAPABILITY_LIMITS.nameCharacters,
+                          )}
+                        </span>{' '}
+                        <span className="fg-tertiary">
+                          · {delegatedAgentCapabilityKindLabel(item.kind)}
+                        </span>
+                        <span className="fg-tertiary">
+                          {' · '}
+                          {delegatedAgentCapabilitySkipReasonLabel(item.reason)}
+                        </span>
+                      </li>
+                    ),
+                  )}
                   {omittedSkipped > 0 ? (
                     <li className="fg-tertiary">
                       {delegatedAgentOmittedLabel(omittedSkipped)}

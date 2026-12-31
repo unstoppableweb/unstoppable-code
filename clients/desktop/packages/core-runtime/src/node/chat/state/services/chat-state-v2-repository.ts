@@ -42,7 +42,6 @@ import type {
 } from '@canopy/agent-transcript/transcript-storage';
 import type { CapturedTranscriptPreview } from '../../storage/chat-transcript-log';
 import type { ChatRecoveryIndex } from '../../storage/chat-storage-v2';
-import type { ChatCopyRecord } from '../lib/chat-copy-sources';
 import type {
   ChatTranscriptBlocksPage,
   ChatTranscriptBlocksRequest,
@@ -67,16 +66,10 @@ import type {
   V2Commit,
 } from './chat-state-v2-backend';
 import { createHash, randomUUID } from 'node:crypto';
-import type { Stats } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { lstat, readdir, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
-  adhocStreamVersion,
-  type CopySource,
-} from '../../storage/adhoc-copy-baseline';
-import {
   capturedStreamIdentity,
-  keptStreamTargets,
   type StreamCopyParent,
 } from '../../storage/chat-delta-journal/stream-closure-copy';
 import type {
@@ -97,15 +90,6 @@ import {
   hasUnsettledArchiveRuntime,
   hasUnsettledCaptureRuntime,
 } from '../../storage/chat-storage-v2';
-import { INDEX_FILE_NAMES } from '../../storage/chat-storage-indexes';
-import { ChatStorageUnsettledError } from '../../storage/chat-storage-transactions';
-import { storedArtifactRefsOf } from '../../storage/chat-artifact-references';
-import {
-  assertPathConfined,
-  confinedFsFor,
-  isConfinementError,
-  rethrowConfinementError,
-} from '../../storage/confined-fs';
 import {
   type CodeReviewNamespaceEffect,
   ensureCodeReviewNamespaceQualification,
@@ -175,9 +159,7 @@ import { registerChatStorageScope } from '../../chat-storage-activity';
 import { ArtifactMaintenanceCapacityError } from '../lib/chat-artifact-maintenance';
 import {
   emptyChatMigrationSource,
-  inventoryLegacyFamilyFiles,
   migrateLegacyChatScope,
-  readLegacyChatTabsMetadata,
   type LegacyChatScopePaths,
 } from '../lib/legacy-chat-migration';
 import {
@@ -192,25 +174,16 @@ import {
 } from '../lib/chat-state-journal';
 import type { CanonicalChatState } from './chat-state-reducer';
 import {
-  type RefusedRemoteAnswer,
   type TerminalPromptLatch,
-  type TurnStartLatch,
   withRemoteTurnLatch,
 } from '../lib/remote-turn-input';
-import {
-  type CopiedChatFiles,
-  type CopiedChatTab,
-  stripPendingBind,
-} from '../lib/remote-turn-pending-bind';
 import {
   ChatStateV2Backend,
   DEFAULT_CHAT_BACKEND_WRITER_PRINCIPAL,
   type ChildStreamContentRange,
   type ChildStreamRowsPage,
-  type AdhocCopyRemoval,
   type ChatReadSelection,
   type V2MutationOptions,
-  holdsChatContent,
   settledLease,
 } from './chat-state-v2-backend';
 import { ChatStorageNewerFormatError } from '../../storage/chat-delta-journal/format';
@@ -247,6 +220,7 @@ import {
 } from '../lib/legacy-chat-quarantine';
 import type { ChatStorageFailure } from './chat-state-contracts';
 
+/** Code Review namespace guardrail: reports, never refuses (q-34). */
 function noteReviewNamespaceEffect(
   scope: ChatScopeKey,
   effect: CodeReviewNamespaceEffect,
@@ -255,17 +229,39 @@ function noteReviewNamespaceEffect(
     noteCodeReviewNamespaceEffect(effect);
 }
 
+/** Options of one repository transaction. */
 export type ChatStateTransactionOptions = V2MutationOptions & {
+  /** Wait for pending journal writes before the builder observes scope state. */
   requireDurableState?: boolean;
+  /** Only trusted Primary-role helpers may set or clear the mirror role. */
   trustedPrimaryRoleChange?: true;
+  /** Only whole-scope deletion may remove protected Primary chats. */
   allowPrimaryScopeDeletion?: true;
+  /**
+   * Only the Claude terminal session, for a prompt it just submitted, decides
+   * the remote-turn latch this way (CAN-8335): it is the one way besides a
+   * turn's bind to clear it.
+   */
   terminalPrompt?: TerminalPromptLatch;
-  turnStart?: TurnStartLatch;
-  refusedAnswer?: RefusedRemoteAnswer;
+  /**
+   * A refused remote prompt that only the queue's cancel writes (CAN-8775):
+   * it never ran, so it doesn't set the remote-turn latch.
+   */
   unsentRemoteInputId?: string;
+  /**
+   * Called synchronously once the transaction holds its place in the scope's
+   * commit order (its turn of the scope lease is queued). A producer that
+   * must keep its own order may submit its next transaction from then on,
+   * without waiting for this one to be durable.
+   */
   onQueued?: () => void;
 };
 
+/**
+ * An import or copy that refuses to overwrite (CAN-9176 S15) named a chat or
+ * archive entry the destination scope already holds. Checked under the
+ * destination's scope lease, so the check and the write are one step.
+ */
 export class ChatScopeChatExistsError extends Error {
   public constructor(public readonly chatIds: readonly string[]) {
     super('The chat scope already holds a chat the operation names');
@@ -273,6 +269,7 @@ export class ChatScopeChatExistsError extends Error {
   }
 }
 
+/** Incoming ids the destination indexes already hold, sorted. */
 function heldChatIds(
   indexes: Pick<
     Awaited<ReturnType<ChatStateV2Backend['load']>>,
@@ -292,17 +289,21 @@ function heldChatIds(
     .sort();
 }
 
+/**
+ * A merging import or copy that opted in (CAN-9176 S15) keeps the
+ * destination's own activation where the incoming file names none: an
+ * incoming file that activates no chat (`''`) keeps the destination's active
+ * chat and provider, and one without a last active editable chat keeps the
+ * destination's. Read under the destination's scope lease, so the kept ids
+ * are live in the merged scope.
+ */
 function withDestinationActivation(
-  metadata: CopiedChatFiles,
+  metadata: Pick<CanonicalChatState, 'tabsFile' | 'archivesFile'>,
   live: Awaited<ReturnType<ChatStateV2Backend['load']>>['live'],
-  preferExisting = false,
-): CopiedChatFiles {
+): Pick<CanonicalChatState, 'tabsFile' | 'archivesFile'> {
   const incoming = metadata.tabsFile;
   const tabsFile = { ...incoming };
-  if (
-    incoming.activeTabId === '' ||
-    (preferExisting && live.tabs.some(({ id }) => id === live.activeTabId))
-  ) {
+  if (incoming.activeTabId === '') {
     tabsFile.activeTabId = live.activeTabId;
     delete tabsFile.lastActiveChatProvider;
     if (live.lastActiveChatProvider !== undefined)
@@ -414,40 +415,64 @@ function preparePrimaryRoleMutations(
   });
 }
 
-export type ChatFormat4Destination = 'unused' | 'any';
-
-interface PromotionOptions {
-  readonly includeViewer?: boolean;
-  readonly format4?: boolean;
-}
-
 export interface ChatStateV2RepositoryOptions extends Omit<
   ChatStateRepositoryOptions,
   'hasLiveDependency'
 > {
+  /**
+   * The principal for backend writes and scope-deletion admission. Defaults
+   * to `electron_main`. Legacy migration keeps its existing writer path;
+   * S11b must admit it under this principal before composing daemon writes.
+   */
   writerPrincipal?: ChatStorageWriterPrincipal;
+  /** Ownership rows used to admit writes under `writerPrincipal`; defaults to compiled rows. */
   ownershipRows?: readonly StorageOwnershipRow[];
   enableFormat4?: boolean;
-  prepareTabCreation?: (
-    scope: ChatScopeKey,
-    tabId: string,
-  ) => (() => void) | undefined;
+  /** A published retirement may outlive both its service fence and its client. */
   isRetiringWorkEntry?: (scope: ChatScopeKey) => Promise<boolean>;
+  /**
+   * Whether a writable format 3 scope may promote to format 4 now, asked at
+   * each promotion attempt. Absent means yes. Never demotes a format 4 scope.
+   */
   format4Promotion?: (scope: ChatScopeKey) => boolean;
+  /** Read-only capsule injection; absent until broker record-v3 adoption. */
   delegationReadMetadata?: DelegationReadMetadataSource;
+  /** Test-only journal durability fault observation; absent in production. */
   deltaJournalOnBoundary?: ChatDeltaJournalWriterOptions['onBoundary'];
   hasLiveDependency?: (scope: ChatScopeKey) => boolean | Promise<boolean>;
+  /** Delta-journal idle checkpoint delay (P1 §A: about one second). */
   deltaJournalIdleCheckpointMs?: number;
+  /** Delta-journal size checkpoint threshold; defaults to 4 MiB. */
   deltaJournalCheckpointBytes?: number;
+  /**
+   * Format 4 checkpoints restage only changed stream metadata. Off until a
+   * stable release carries the relaxed stream metadata readers.
+   */
   deltaJournalIncrementalStreamMetadata?: boolean;
+  /**
+   * Receives each content-free format 4 outcome (CAN-6217) after its local
+   * session diagnostic: promotion attempts, newer-format refusals and format 4
+   * checkpoint durations. Never changes the storage work.
+   */
   format4Telemetry?: (outcome: ChatFormat4Outcome) => void;
+  /** Host diagnostics only; a reporter failure never changes storage. */
   storageFailure?: (failure: ChatStorageFailure) => void;
+  /** Records estimated above this take the version 2 path (tests). */
   deltaJournalLargeRecordBytes?: number;
+  /** First retry delay of a failed promotion (doubles); default 30 s. */
   deltaJournalPromotionRetryMs?: number;
+  /** Retries of a failed promotion; default 5. */
   deltaJournalPromotionRetryLimit?: number;
+  /** Unload idle resident scopes after this delay; 0 disables unloading. */
   idleScopeUnloadMs?: number;
+  /** Dynamic scope pin checked before an idle unload. */
   isScopePinned?: (scope: ChatScopeKey) => boolean;
+  /**
+   * The host has admitted an operation for the scope. Checked only before an
+   * idle unload: a v1 migration must not wait on its own caller's admission.
+   */
   hasAdmittedOperation?: (scope: ChatScopeKey) => boolean;
+  /** Deterministic storage interruption seams used by V2 recovery tests. */
   testHooks?: {
     storageCheckpoint?: (
       point: ChatStorageTransactionCheckpoint,
@@ -455,13 +480,16 @@ export interface ChatStateV2RepositoryOptions extends Omit<
   };
 }
 
-function scopeIdentity(scope: PinnedChatScopeKey): PinnedChatScopeKey {
-  const { projectId, worktreeId, storageDirectory } = scope;
-  return storageDirectory === undefined
-    ? { projectId, worktreeId }
-    : { projectId, worktreeId, storageDirectory };
-}
-
+/**
+ * Node file-system errors carry a string errno `code`; storage integrity and
+ * migration failures do not. Only the former can clear without intervention.
+ */
+/**
+ * A read or write that reaches a scope while it is drained or deleted, as
+ * archiving a standalone chat deletes its scope while the renderer and the
+ * search index still reach it (CAN-6556). The caller's state changed under
+ * it; that is no defect.
+ */
 function scopeDrainingError(): Error {
   return classifyError(
     new Error('Chat scope is draining'),
@@ -470,24 +498,10 @@ function scopeDrainingError(): Error {
   );
 }
 
-function worktreeRowIdentity(row: {
-  readonly uuid: string;
-  readonly createdAt: string;
-}): string {
-  return `${row.uuid}\u0000${row.createdAt}`;
-}
-
-function statConfined(path: string): Promise<Stats> {
-  return confinedFsFor(dirname(path)).stat(path);
-}
-
-async function anyPathExists(
-  paths: readonly string[],
-  read: (path: string) => Promise<Stats> = statConfined,
-): Promise<boolean> {
+async function anyPathExists(paths: readonly string[]): Promise<boolean> {
   for (const path of paths) {
     try {
-      await read(path);
+      await stat(path);
       return true;
     } catch (error) {
       if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
@@ -498,7 +512,9 @@ async function anyPathExists(
 
 async function syncDeletionParent(path: string): Promise<void> {
   let directory = dirname(path);
-  while (!(await anyPathExists([directory], (path) => stat(path)))) {
+  // A never-initialized scope has no storage folders. Sync its surviving
+  // ancestor so a retry also persists any earlier directory removal.
+  while (!(await anyPathExists([directory]))) {
     const parent = dirname(directory);
     if (parent === directory) break;
     directory = parent;
@@ -545,6 +561,11 @@ export interface ChildSearchDirtyNotification {
   target: Extract<TranscriptTarget, { kind: 'delegation' }>;
 }
 
+/**
+ * Cleanup is needed only when a mutation can remove a reachability root.
+ * An upsert is a replacement unless write preparation proves the whole
+ * chat write append-only; absence from a bounded view is not such proof.
+ */
 export function mutationCanDropArtifactReference(
   mutation: ChatCoreMutation,
   appendOnly = false,
@@ -606,9 +627,13 @@ export class ChatArchiveAppendPublishedError extends Error {
 }
 
 interface ArchiveCaptureGuard {
+  /** Refuses once the caller's fence no longer holds. */
   readonly check: () => void;
+  /** The same check, synchronously before a rename that selects a write. */
   readonly beforePublish: () => void;
+  /** Synchronous notification once the pending journal rename succeeds. */
   readonly onPublished?: () => void;
+  /** Synchronous notification once the pending journal directory sync succeeds. */
   readonly onJournalDurable?: () => void;
   checkCount(count: number): void;
 }
@@ -618,25 +643,42 @@ interface ScopeEntry {
   store: ChatStorageV2;
   paths: LegacyChatScopePaths;
   backend: ChatStateV2Backend;
+  /** True once this backend has loaded canonical state or a checkpoint-only read. */
   backendResident: boolean;
+  /** Rechecked on every load; a later reservation may admit this UUID. */
   absent?: boolean;
   visualStaging?: VisualStagingStore;
   lifecycle: ChatScopeLifecycle;
-  deleted?: boolean;
   loading?: Promise<void>;
+  /** A cached non-transient recovery failure; only releaseScope retries it. */
   loadError?: ChatStateRepositoryLoadError;
   deleting: number;
+  /**
+   * A lease covers admission through completion, including reads/exports.
+   * Like the backend's own chain, it settles without the operation's result.
+   */
   tail: Promise<void>;
+  /** Includes queued and running serialized/admission turns. */
   inFlightTurns: number;
+  /** Delegate-log writes that continue after their scope lease is released. */
   outOfLeaseReservations: number;
   mutationGuards?: Set<ChatMutationGuard>;
+  /** The one-shot idle unload timer. */
   idleUnloadTimer?: ReturnType<typeof setTimeout>;
+  /** Observers see applied commits strictly in revision order per scope. */
   publishTail: Promise<void>;
+  /**
+   * Entries on `publishTail` not yet finished, including those not yet
+   * released: commit publications and child search notifications. A commit's
+   * queue depth is the count ahead of it.
+   */
   pendingPublications: number;
+  /** The commit publication at the head of `publishTail`, when one is. */
   publishingWait?: ChatWaitOperation;
   previewReaders: Set<CapturedTranscriptPreview>;
   previewCloseFailure?: boolean;
   maintenanceChats: Set<string>;
+  /** Cleanup intent survives active turns and records awaiting checkpoint. */
   maintenanceDirtyChats: Set<string>;
   maintenanceDeferred: Set<string>;
   maintenanceCapacityChats: Set<string>;
@@ -644,11 +686,15 @@ interface ScopeEntry {
   maintenanceCapacityWake?: () => void;
   maintenanceFailure?: string;
   maintenanceFailedChatId?: string;
+  /** The delta journal's idle checkpoint (P1 §A). */
   journalIdleTimer?: ReturnType<typeof setTimeout>;
   journalCheckpointQueued?: boolean;
   formatReconcileQueued?: boolean;
+  /** This residency found no legacy file left to remove. */
   legacyCleanupSettled?: boolean;
+  /** The background sweep is loading or promoting this scope (CAN-7178). */
   sweepLoading?: boolean;
+  /** This residency reported the scope's set-aside legacy files (CAN-8009). */
   setAsideReported?: boolean;
 }
 
@@ -662,6 +708,7 @@ function hasVisualOwner(
   chatId: string,
   visualId: string,
 ): boolean {
+  // The ledger is read from disk; a malformed entry is not an owner.
   const owners: unknown = recovery.visualOwnersByChatId?.[chatId];
   return (
     typeof owners === 'object' &&
@@ -672,11 +719,7 @@ function hasVisualOwner(
 
 async function childDirectories(directory: string): Promise<string[]> {
   try {
-    return (
-      await confinedFsFor(directory).readdir(directory, {
-        withFileTypes: true,
-      })
-    )
+    return (await readdir(directory, { withFileTypes: true }))
       .filter((entry) => entry.isDirectory())
       .map((entry) => join(directory, entry.name));
   } catch (error) {
@@ -709,89 +752,7 @@ function removedVisualChats(
   );
 }
 
-function retainedTabs(
-  indexes: Awaited<ReturnType<ChatStateV2Backend['load']>>,
-): Pick<PersistedChatTab, 'id' | 'adhocMigrationSource'>[] {
-  return [
-    ...indexes.live.tabs,
-    ...indexes.archive.archived.map((entry) => entry.tab),
-  ];
-}
-
-async function verifyAdhocRuns(
-  sourceScope: ChatScopeKey,
-  destination: ScopeEntry,
-  copies: readonly Pick<PersistedChatTab, 'id' | 'adhocMigrationSource'>[],
-  check:
-    | { missingRuns: ReadonlyMap<string, DelegationRun[]> }
-    | {
-        source: ScopeEntry;
-        copyRuns: ReadonlyMap<string, DelegationRun[]>;
-        copyStreams?: ReadonlyMap<string, DelegationStreamTarget[]>;
-        kept?: Set<string>;
-      },
-): Promise<void> {
-  const logs = destination.backend.storage.transcripts.delegations;
-  for (const copy of copies) {
-    const origin = copy.adhocMigrationSource;
-    if (
-      origin?.projectId !== sourceScope.projectId ||
-      origin.worktreeId !== sourceScope.worktreeId
-    )
-      continue;
-    const runs =
-      'missingRuns' in check
-        ? check.missingRuns.get(origin.tabId)
-        : check.copyRuns.get(copy.id);
-    const streams =
-      'source' in check ? check.copyStreams?.get(copy.id) : undefined;
-    if (!runs && !streams) continue;
-    try {
-      if (
-        'source' in check &&
-        !(await check.source.backend.listsDelegationChat(origin.tabId))
-      )
-        throw new Error('Missing migration source chat');
-      if (
-        'source' in check &&
-        streams &&
-        !(await check.source.backend.storesChildStreams(origin.tabId, streams))
-      )
-        throw new Error('Missing migration child stream');
-      for (const run of runs ?? []) {
-        if ('missingRuns' in check) {
-          if (await logs.has(copy.id, run))
-            throw new Error('Missing migration delegation log');
-          continue;
-        }
-        const original =
-          await check.source.backend.storage.transcripts.delegations.read(
-            origin.tabId,
-            run,
-            { forMigration: true },
-          );
-        if (!original.length)
-          throw new Error('Missing migration delegation log');
-        if (check.kept) {
-          const items = await logs.read(copy.id, run, { forMigration: true });
-          const byId = new Map(original.map((item) => [item.id, item]));
-          if (
-            !items.length ||
-            items.some(
-              (item) =>
-                canonicalJson(byId.get(item.id)) !== canonicalJson(item),
-            )
-          )
-            throw new Error('Incomplete migration delegation log');
-        }
-      }
-    } catch (error) {
-      if (!('source' in check) || !check.kept) throw error;
-      check.kept.add(copy.id);
-    }
-  }
-}
-
+/** A value as JSON with object keys sorted, so key order never matters. */
 function canonicalJson(value: unknown): string {
   return JSON.stringify(value, (_key, nested: unknown) =>
     nested !== null && typeof nested === 'object' && !Array.isArray(nested)
@@ -802,99 +763,6 @@ function canonicalJson(value: unknown): string {
         )
       : nested,
   );
-}
-
-const FIELDS_A_COPY_MAY_CHANGE: readonly (keyof PersistedChatTab)[] = [
-  'role',
-  'readOnly',
-  'inputDelivery',
-  'remoteTurnPendingBind',
-  'transcript',
-  'transcriptLoaded',
-  'transcriptWindow',
-  'unread',
-  'unreadMarkedManually',
-  'attentionDismissedAt',
-  'markerRevision',
-];
-
-async function chatContentDigest(
-  backend: ChatStateV2Backend,
-  tab: PersistedChatTab,
-  copyMessage?: (message: PersistedChatMessage) => PersistedChatMessage,
-): Promise<string> {
-  const hash = createHash('sha256');
-  const add = (value: unknown): void => {
-    hash.update(`${canonicalJson(value)}\n`);
-  };
-  const metadata = { ...tab };
-  for (const field of FIELDS_A_COPY_MAY_CHANGE)
-    Reflect.deleteProperty(metadata, field);
-  add(metadata);
-
-  const { artifacts } = backend.storage.transcripts;
-  const verifyArtifacts = async (
-    message: PersistedChatMessage,
-  ): Promise<void> => {
-    for (const block of message.blocks)
-      for (const reference of storedArtifactRefsOf(block))
-        await artifacts.verifyArtifact(tab.id, reference);
-  };
-  let hasDelegations = false;
-  const targets = new Map<string, DelegationStreamTarget>();
-  await backend.consumeTranscript(
-    tab.id,
-    true,
-    async (messages) => {
-      for await (const message of messages) {
-        add(copyMessage ? copyMessage(message) : message);
-        await verifyArtifacts(message);
-        for (const block of message.blocks) {
-          if (block.type !== 'delegated_agent_call') continue;
-          hasDelegations = true;
-          if (block.transcriptStore !== 'chat-stream-v2') continue;
-          const { delegationId, runGeneration } = block;
-          targets.set(canonicalJson([delegationId, runGeneration]), {
-            kind: 'delegation',
-            chatId: tab.id,
-            delegationId,
-            runGeneration,
-          });
-        }
-      }
-    },
-    { excludeCommittedActiveEchoes: true },
-  );
-  if (!hasDelegations) return hash.digest('hex');
-
-  for (const [key, target] of Array.from(targets)) {
-    const stream = await backend.childStreamDescriptor(target);
-    add([
-      key,
-      stream
-        ? [
-            stream.status,
-            stream.committedRowCount,
-            stream.committedByteLength,
-            stream.committedSha256,
-            stream.cardState,
-          ]
-        : null,
-    ]);
-  }
-  await backend.consumeTranscript(
-    tab.id,
-    true,
-    async (messages) => {
-      for await (const message of messages) {
-        if (message.parentBlockId === undefined) continue;
-        add(message);
-        await verifyArtifacts(message);
-      }
-    },
-    { excludeCommittedActiveEchoes: true, inlineDelegationChildren: true },
-  );
-  return hash.digest('hex');
 }
 
 function approvalStateOf(tab: PersistedChatTab | undefined): string {
@@ -923,6 +791,8 @@ async function bindNewChatTabs(
   );
   if (!created.size) return;
   if (scope.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) return;
+  // The installed port answers cowork: core-daemon types it from the W5
+  // manifest, as its shared workspace registry is empty (CAN-9909 8a-H SC-2).
   const kind =
     scope.projectId === PIPELINE_EDITOR_PROJECT_ID
       ? 'pipeline-assistant'
@@ -968,6 +838,7 @@ async function bindNewChatTabs(
   }
 }
 
+/** Marks each chat whose approval state these mutations change. */
 function noteApprovalStateChanges(
   scope: ChatScopeKey,
   current: CanonicalChatState,
@@ -1015,19 +886,38 @@ function markImportedApprovalState(
     markChatApprovalStateChanged({ ...scope, chatId: tab.id });
 }
 
+/** V2-only scope ownership. Legacy access is confined to first-load migration;
+ * no method writes an aggregate snapshot or transcript-bearing scope journal.
+ */
+/** How a transcript preview was streamed to its consumer. */
 export interface TranscriptPreviewRead {
+  /**
+   * False when only the active sidecar rows were streamed because the
+   * consumer already holds a projection of this exact committed prefix.
+   */
   committedIncluded: boolean;
+  /**
+   * The active rows came from a delta journal's in-memory projection: the
+   * chat's later updates can be read as deltas (`activeTurnDelta`).
+   */
   journalProjected?: boolean;
 }
 
 export interface TranscriptPreviewOptions {
+  /**
+   * Receives the captured descriptor. Returning true streams only the active
+   * sidecar rows; the committed prefix is identified, not re-read.
+   */
   reuseCommittedPrefix?: (descriptor: TranscriptDescriptor) => boolean;
 }
 
 export class ChatStateV2Repository {
   private readonly scopes = new Map<string, ScopeEntry>();
-  private readonly fencedStorageHolds = new Map<string, number>();
-  private readonly wipedStorageRows = new Map<string, string>();
+  /**
+   * Storage directories a deletion fence found without selected storage. While
+   * one is held, no read initializes that scope (CAN-9912 S27b).
+   */
+  private readonly missingStorageHolds = new Map<string, number>();
   private readonly childTargetTails = new Map<string, Promise<void>>();
   private readonly delegationTails = new Map<string, Promise<void>>();
   private accepting = true;
@@ -1070,7 +960,9 @@ export class ChatStateV2Repository {
         for (const listener of Array.from(this.childSearchListeners)) {
           try {
             listener(event);
-          } catch {}
+          } catch {
+            /* A projection cannot reject durable admission. */
+          }
         }
       }),
     );
@@ -1078,6 +970,22 @@ export class ChatStateV2Repository {
     await publication;
   }
 
+  /**
+   * A child stream write. The operation calls `noteBase` once the scope is
+   * loaded. If the write then advanced the scope revision, the advance is
+   * published (`reserveStreamAdvance`): when the delegation's card has V2
+   * state, as a card change with the unchanged card state and the new stream
+   * revision. Subscribers that apply events in revision order (the renderer)
+   * then see no gap, so they do not resync the scope, and mounted readers
+   * learn of the new rows.
+   *
+   * A group-committed write calls `noteDurable` with its record's durability.
+   * The scope lease is released at admission, so other scope operations do
+   * not wait for the sync, and concurrent writes share one; the write is
+   * published, announced to search and answered only once it is durable.
+   * With `turn: 'admission'` the write does not first wait for the syncs of
+   * records admitted before it, as a transaction admission does not.
+   */
   private async childSearchWrite<T>(
     scope: ChatScopeKey,
     target: TranscriptTarget,
@@ -1126,6 +1034,7 @@ export class ChatStateV2Repository {
     try {
       await admitted.durable;
     } finally {
+      // Always released: later publications queue behind it.
       admitted.dirty.release();
     }
     await admitted.publication;
@@ -1133,6 +1042,12 @@ export class ChatStateV2Repository {
     return admitted.result;
   }
 
+  /**
+   * Publishes a delegation write that advanced the scope revision: as a card
+   * change when the card has V2 state, otherwise as its chat's unchanged
+   * transcript descriptor (`advancedChatIds`). Every advance is published,
+   * so subscribers that chain events by revision never see a gap.
+   */
   private async reserveStreamAdvance(
     entry: ScopeEntry,
     scope: ChatScopeKey,
@@ -1156,6 +1071,8 @@ export class ChatStateV2Repository {
     const descriptor = delegation
       ? await entry.backend.childStreamDescriptor(delegation)
       : undefined;
+    // Reserved under the lease and wrapped, so an async return does not adopt
+    // it; the caller awaits it after leaving the lease.
     const publication = this.reservePublication(
       entry,
       {
@@ -1193,6 +1110,7 @@ export class ChatStateV2Repository {
     return { publication };
   }
 
+  /** Reserve durability order inside the lease, but invoke observers outside it. */
   private reserveChildSearchDirty(
     entry: ScopeEntry,
     scope: ChatScopeKey,
@@ -1218,25 +1136,27 @@ export class ChatStateV2Repository {
         for (const listener of Array.from(this.childSearchListeners)) {
           try {
             listener(event);
-          } catch {}
+          } catch {
+            /* Durable state cannot be rolled back by a projection. */
+          }
         }
       }),
     );
     entry.publishTail = publication;
     return { release, publication };
   }
+  /** Visual staging sweeps of unloaded scopes; a load of the same directory waits. */
   private readonly sweepLocks = new Map<string, Promise<void>>();
+  /** Visual staging sweeps in flight; a drain stops them and waits for them. */
   private readonly sweeps = new Set<Promise<void>>();
-  private readonly removedTabWatches = new Set<{
-    readonly directory: string;
-    readonly removed: Set<string>;
-  }>();
   private readonly visualStagingSweep: ChatVisualStagingSweep;
   private visualStagingSweepStarted = false;
+  /** The writer this repository and its backends admit as. */
   private readonly writer: {
     readonly writerPrincipal: ChatStorageWriterPrincipal;
     readonly ownershipRows?: readonly StorageOwnershipRow[];
   };
+  /** Whether `this.writer` is admitted to write chat storage under its ownership rows. */
   private readonly storageWritesAllowed: boolean;
   public constructor(
     private readonly options: ChatStateV2RepositoryOptions = {},
@@ -1267,10 +1187,20 @@ export class ChatStateV2Repository {
       this.diagnosticListeners.add(options.onStorageDiagnostic);
   }
 
+  /**
+   * Shared-container viewer scopes are read-only projections of a replica
+   * and never promote; every other repository scope (worktrees, cowork Work
+   * Entries, App Advisor, Code Review, Pipeline Editor, plan-explore, and
+   * legacy scopes once migrated) does.
+   */
   private promotable(scope: ChatScopeKey): boolean {
     return scope.projectId !== SHARED_CONTAINER_VIEWER_PROJECT_ID;
   }
 
+  /**
+   * A format 4 outcome: its own local session diagnostic (never the format 3
+   * `delta_journal_*` kinds), then the content-free telemetry.
+   */
   private recordFormat4Outcome(
     directory: string,
     scope: ChatScopeKey,
@@ -1296,13 +1226,17 @@ export class ChatStateV2Repository {
   private reportStorageFailure(failure: ChatStorageFailure): void {
     try {
       this.options.storageFailure?.(failure);
-    } catch {}
+    } catch {
+      // Host diagnostics must not change storage results or cleanup.
+    }
   }
 
   private sendFormat4Telemetry(outcome: ChatFormat4Outcome): void {
     try {
       this.options.format4Telemetry?.(outcome);
-    } catch {}
+    } catch {
+      // Telemetry never changes the storage outcome.
+    }
   }
 
   private recordDeltaJournalLifecycle(
@@ -1316,7 +1250,9 @@ export class ChatStateV2Repository {
       for (const listener of Array.from(this.diagnosticListeners))
         try {
           listener(diagnostic);
-        } catch {}
+        } catch {
+          // Diagnostics never change the storage outcome.
+        }
   }
 
   private recordDeltaJournalDiagnostic(
@@ -1333,7 +1269,9 @@ export class ChatStateV2Repository {
       for (const listener of Array.from(this.diagnosticListeners))
         try {
           listener(record);
-        } catch {}
+        } catch {
+          // Diagnostics never change the storage outcome.
+        }
   }
 
   private recordVisualOwnerLedgerInvalid(
@@ -1357,15 +1295,19 @@ export class ChatStateV2Repository {
     for (const listener of Array.from(this.diagnosticListeners))
       try {
         listener(diagnostic);
-      } catch {}
+      } catch {
+        // Invalid recovery metadata must not change repository admission.
+      }
   }
 
   private async tryPromote(
     entry: ScopeEntry,
-    { includeViewer = false, format4 = false }: PromotionOptions = {},
+    { includeViewer = false }: { includeViewer?: boolean } = {},
   ): Promise<void> {
     if (!this.allowsStorageWrites()) return;
     if (!includeViewer && !this.promotable(entry.scope)) return;
+    // Re-entering a checkpointed format 4 journal is handling, not promotion,
+    // so it never waits on the option.
     if (!entry.backend.isDeltaJournal()) {
       try {
         noteReviewNamespaceEffect(entry.scope, 'promotion');
@@ -1376,6 +1318,7 @@ export class ChatStateV2Repository {
             'delta_journal_promoted',
           );
       } catch (error) {
+        // Version 2 remains selected; later activity may trigger a bounded retry.
         this.recordDeltaJournalLifecycle(
           entry,
           entry.scope,
@@ -1386,15 +1329,26 @@ export class ChatStateV2Repository {
     }
     if (
       entry.backend.isDeltaJournal() &&
-      (format4 || entry.backend.wantsFormat4Promotion()) &&
+      entry.backend.wantsFormat4Promotion() &&
       (await entry.store.format()) === 'v3'
     ) {
+      // False is a recovered promotion fault; a failed reopen must escape
+      // and become a repository load/storage error, never a ready scope.
+      // The backend reports the outcome, under the format 4 kinds.
       noteReviewNamespaceEffect(entry.scope, 'promotion');
-      await entry.backend.promoteToFormat4({ ignorePolicy: format4 });
+      await entry.backend.promoteToFormat4();
     }
     await this.completeLegacyCleanup(entry);
   }
 
+  /**
+   * Remove a format 4 scope's legacy files once this residency has read its
+   * copy back. Failure only leaves them for the next load to try again. A
+   * scope whose unreadable legacy files were set aside is reported first,
+   * with the journal records its migration skipped (CAN-8009): the legacy
+   * files still on disk are what says it hasn't been, whether the sweep or an
+   * open promoted it, at the first attempt or a retry.
+   */
   private async completeLegacyCleanup(entry: ScopeEntry): Promise<void> {
     if (entry.legacyCleanupSettled || !this.allowsStorageWrites()) return;
     try {
@@ -1415,63 +1369,46 @@ export class ChatStateV2Repository {
       }
       const { format4, refused } = await entry.store.completeLegacyCleanup();
       if (format4) entry.legacyCleanupSettled = refused === 0;
-    } catch {}
+    } catch {
+      // The files stay; authority never reads them again.
+    }
   }
 
+  /** Promote a writable scope between operations, under its scope lease. */
   private async reconcileFormat(
     entry: ScopeEntry,
-    options: PromotionOptions = {},
+    { includeViewer = false }: { includeViewer?: boolean } = {},
   ): Promise<void> {
     entry.formatReconcileQueued = false;
     if (entry.lifecycle !== 'ready' || entry.deleting || !this.accepting)
       return;
     try {
-      await this.tryPromote(entry, options);
+      await this.tryPromote(entry, { includeViewer });
     } catch (cause) {
+      // A promotion fault is recoverable only if the backend reopened the
+      // selected authority. Failed reopen/recovery is a load error, including
+      // when reconciliation was queued after an acknowledged commit.
       entry.lifecycle = 'recovery_error';
       if (cause instanceof ChatStorageNewerFormatError) {
         try {
           await this.recordNewerFormat(entry, entry.scope);
-        } catch {}
+        } catch {
+          // Refusal diagnostics must not replace the load failure.
+        }
       }
       this.reportStorageFailure({
         kind: 'load',
         error: cause,
         newerFormat: cause instanceof ChatStorageNewerFormatError,
       });
-      const lasting =
-        !isOperatingSystemFailure(cause) && !isConfinementError(cause);
       const error = new ChatStateRepositoryLoadError(
         `Unable to load chat scope ${entry.scope.projectId}/${entry.scope.worktreeId}: ${cause instanceof Error ? cause.message : String(cause)}`,
-        { cause, lasting },
+        { cause },
       );
-      if (lasting) entry.loadError = error;
+      if (!isOperatingSystemFailure(cause)) entry.loadError = error;
       throw error;
     }
     this.scheduleJournalWork(entry);
-  }
-
-  private async matchFormat4Source(
-    source: ChatStorageV2,
-    entry: ScopeEntry,
-    destination: ChatFormat4Destination | undefined,
-  ): Promise<void> {
-    if (
-      !destination ||
-      !this.options.enableFormat4 ||
-      (await source.format()) !== 'v4' ||
-      (await entry.store.format()) === 'v4'
-    )
-      return;
-    if (destination === 'unused') {
-      const indexes = await entry.backend.load();
-      const open = [
-        ...indexes.live.tabs,
-        ...indexes.archive.archived.map((archive) => archive.tab),
-      ].some((tab) => tab.transcript.hasActiveSidecar);
-      if (open || holdsChatContent(indexes)) return;
-    }
-    await this.reconcileFormat(entry, { format4: true });
   }
 
   private queueFormatReconcile(entry: ScopeEntry): void {
@@ -1494,6 +1431,7 @@ export class ChatStateV2Repository {
 
   private armIdleUnloadTimer(entry: ScopeEntry): void {
     const delay = this.options.idleScopeUnloadMs ?? 300_000;
+    // Eligibility checks transient blockers when the interval actually fires.
     if (
       delay <= 0 ||
       entry.idleUnloadTimer ||
@@ -1533,6 +1471,7 @@ export class ChatStateV2Repository {
     );
   }
 
+  /** Names each reason the scope cannot unload now; empty means eligible. */
   private idleUnloadBlockers(entry: ScopeEntry, ownTurns: number): string[] {
     const blockers: Array<[boolean, string]> = [
       [!this.accepting, 'repository-draining'],
@@ -1574,6 +1513,11 @@ export class ChatStateV2Repository {
     return this.idleUnloadBlockers(entry, 1).length === 0;
   }
 
+  /**
+   * Diagnostic view of every admitted scope and what keeps it resident. It
+   * reports the synchronous blockers, the pin and admitted host operations,
+   * not the host's asynchronous live check.
+   */
   public residencySnapshot(): Array<{
     scope: ChatScopeKey;
     lifecycle: ChatScopeLifecycle;
@@ -1691,6 +1635,8 @@ export class ChatStateV2Repository {
 
   private recordIdleUnloadFailure(entry: ScopeEntry, error: unknown): void {
     this.recordArtifactMaintenanceFailure(entry, '', error);
+    // This was not a maintenance failure. Keep its diagnostic but do not let
+    // the reporting fields permanently block a later idle retry.
     entry.maintenanceFailure = undefined;
     entry.maintenanceFailedChatId = undefined;
   }
@@ -1700,6 +1646,7 @@ export class ChatStateV2Repository {
     entry.journalIdleTimer = undefined;
   }
 
+  /** Queue a checkpoint of pending journal records under the scope lease. */
   private queueJournalCheckpoint(entry: ScopeEntry): void {
     this.clearJournalIdleTimer(entry);
     if (entry.journalCheckpointQueued) return;
@@ -1711,11 +1658,19 @@ export class ChatStateV2Repository {
       if (await entry.backend.checkpointPendingJournal('timer'))
         await this.requestDirtyArtifactMaintenance(entry);
     }).catch((error) => {
+      // A failed checkpoint leaves the records journaled; the next commit
+      // re-arms the triggers and a reload recovers the writer.
       entry.journalCheckpointQueued = false;
+      // The queued task also includes maintenance after a successful write.
       this.reportStorageFailure({ kind: 'checkpoint', error });
     });
   }
 
+  /**
+   * After a commit: the size trigger checkpoints right away, otherwise the
+   * idle trigger is (re)armed; a scope demoted for one large transaction,
+   * or whose failed promotion's retry is due, is offered promotion again.
+   */
   private scheduleJournalWork(entry: ScopeEntry): void {
     if (
       !this.accepting ||
@@ -1839,8 +1794,9 @@ export class ChatStateV2Repository {
   ): Promise<{ removed: number; remaining: number }> {
     const run = (this.sweepLocks.get(scopeDirectory) ?? Promise.resolve())
       .catch(() => undefined)
-      .then((): Promise<{ removed: number; remaining: number }> =>
-        this.sweepUnloadedVisualStaging(scopeDirectory),
+      .then(
+        (): Promise<{ removed: number; remaining: number }> =>
+          this.sweepUnloadedVisualStaging(scopeDirectory),
       );
     const lock = run.then(() => undefined);
     this.sweepLocks.set(scopeDirectory, lock);
@@ -1858,9 +1814,7 @@ export class ChatStateV2Repository {
     scopeDirectory: string,
   ): Promise<boolean> {
     try {
-      await confinedFsFor(scopeDirectory).lstat(
-        join(scopeDirectory, 'visual-staging'),
-      );
+      await lstat(join(scopeDirectory, 'visual-staging'));
       return true;
     } catch (error) {
       if (isErrnoException(error) && error.code === 'ENOENT') return false;
@@ -1923,6 +1877,8 @@ export class ChatStateV2Repository {
           this.recordDeltaJournalDiagnostic(store.directory, diagnostic),
         ),
         onCheckpointed: (rotation): void => {
+          // A Work Entry summary is fingerprinted by its journal's
+          // modification time, which a checkpoint changes.
           void refreshWorkEntrySummaryStamp(
             scope.projectId,
             scope.worktreeId,
@@ -1943,6 +1899,9 @@ export class ChatStateV2Repository {
     const store = ChatStorageV2.fromLegacyPaths(paths, {
       maxManifestVersion: 4,
     });
+    // A pinned scope resolves its legacy path family again once all three
+    // paths are known: a worktree row that moved between those lookups fails
+    // the pin rather than mixing another storage's legacy files into it.
     if (scope.storageDirectory !== undefined) {
       const again = this.resolve(scope);
       if (
@@ -1956,19 +1915,18 @@ export class ChatStateV2Repository {
         );
     }
     let entry = this.scopes.get(store.directory);
+    // A completed deletion leaves a disposed entry so continuations that
+    // still hold it drain. Once no deletion is in flight, the same scope id
+    // (a recreated worktree or Work Entry) admits again as a fresh scope.
     if (readmit && entry?.lifecycle === 'disposed' && !entry.deleting)
       entry = undefined;
     if (!entry) {
       if (!this.accepting) throw new Error('Chat state repository is draining');
-      const entryScope = {
-        projectId: scope.projectId,
-        worktreeId: scope.worktreeId,
-      };
       entry = {
-        scope: entryScope,
+        scope: { projectId: scope.projectId, worktreeId: scope.worktreeId },
         store,
         paths,
-        backend: this.createBackend(store, entryScope),
+        backend: this.createBackend(store, scope),
         backendResident: false,
         lifecycle: 'unloaded',
         deleting: 0,
@@ -1984,25 +1942,20 @@ export class ChatStateV2Repository {
         maintenanceCapacityChats: new Set(),
       };
       this.scopes.set(store.directory, entry);
-      registerChatStorageScope(store.directory, entryScope);
+      // Lets the local chat-storage activity summaries name their scope.
+      registerChatStorageScope(store.directory, scope);
     }
     return entry;
   }
-  private serializedPair<T>(
-    source: ScopeEntry,
-    destination: ScopeEntry,
-    operation: () => Promise<T>,
-  ): Promise<T> {
-    if (source === destination)
-      throw new Error('Cross-scope copy requires distinct scopes');
-    const ordered = [source, destination].sort((a, b) =>
-      a.store.directory.localeCompare(b.store.directory),
-    );
-    return this.serialized(ordered[0], () =>
-      this.serialized(ordered[1], operation),
-    );
-  }
-
+  /**
+   * One turn of the scope lease. Commits admitted for group commit
+   * ({@link admission}) may still be waiting for their journal sync: the
+   * backend's state is then ahead of the journal, so the operation starts
+   * only once they are durable (or their batch failed and the scope will
+   * reload). Reads, captures, copies, imports, checkpoints, promotion,
+   * demotion, eviction, deletion and drain therefore never run beside an
+   * open batch. With nothing pending the operation starts as before.
+   */
   private async serialized<T>(
     entry: ScopeEntry,
     operation: () => Promise<T>,
@@ -2027,6 +1980,12 @@ export class ChatStateV2Repository {
     return settled;
   }
 
+  /**
+   * A turn of the scope lease for a commit that may be group committed: it
+   * does not wait for the journal sync of the commits admitted before it,
+   * so it is prepared against their state and can share their next sync.
+   * The lease still orders admissions one at a time.
+   */
   private async admission<T>(
     entry: ScopeEntry,
     operation: () => Promise<T>,
@@ -2048,6 +2007,7 @@ export class ChatStateV2Repository {
     return settled;
   }
 
+  /** A scope lease turn; an admission turn does not wait for group commits. */
   private leaseTurn<T>(
     entry: ScopeEntry,
     admission: boolean,
@@ -2103,7 +2063,9 @@ export class ChatStateV2Repository {
     for (const listener of Array.from(this.diagnosticListeners))
       try {
         listener(diagnostic);
-      } catch {}
+      } catch {
+        // Operational diagnostics cannot alter canonical storage work.
+      }
   }
 
   private recordArtifactMaintenanceFailure(
@@ -2144,7 +2106,9 @@ export class ChatStateV2Repository {
     for (const listener of Array.from(this.diagnosticListeners))
       try {
         listener(diagnostic);
-      } catch {}
+      } catch {
+        // Operational diagnostics cannot alter canonical storage work.
+      }
   }
 
   private cancelArtifactMaintenance(entry: ScopeEntry): void {
@@ -2204,6 +2168,9 @@ export class ChatStateV2Repository {
       entry.maintenanceDeferred.add(chatId);
       if (!(error instanceof ArtifactMaintenanceCapacityError))
         this.recordArtifactMaintenanceFailure(entry, chatId, error);
+      // Every scope shares the maintenance slots, so waiting for one is
+      // backpressure, not a failure: it is retried when a slot frees and
+      // never reported as `artifact_maintenance_failed`.
       else if (this.accepting && entry.lifecycle === 'ready') {
         entry.maintenanceCapacityChats.add(chatId);
         this.armArtifactMaintenanceCapacity(entry);
@@ -2236,6 +2203,7 @@ export class ChatStateV2Repository {
       void this.serialized(entry, () => this.runArtifactMaintenanceChunk(entry))
         .then(() => this.armArtifactMaintenance(entry))
         .catch(() => {
+          // Keep candidates for a later eligible trigger; never spin on EIO.
           this.armArtifactMaintenance(entry);
         });
     });
@@ -2253,6 +2221,8 @@ export class ChatStateV2Repository {
     )
       return;
     try {
+      // Startup/import sweeps must survive a pending journal as well. The
+      // eligible probe can return no chats until its checkpoint is clear.
       if (hints === undefined) {
         const indexes = await entry.backend.load();
         for (const tab of indexes.live.tabs)
@@ -2327,6 +2297,14 @@ export class ChatStateV2Repository {
         Array.from(entry.maintenanceDirtyChats),
       );
   }
+  /**
+   * A custom Bot's chat state lives in its folder (CAN-7448): before a cold
+   * load (or the format 4 sweep) reads or writes it, the Bot must exist with
+   * the bots experiment on and no path of the store (its directory, its
+   * authority manifest, the legacy files) may reach through a link. A refusal leaves the scope
+   * unloaded, so it is not a sticky load error. Decided synchronously, so
+   * every other scope's load keeps its timing: no extra await.
+   */
   private botScopeNeedsGuard(scope: ChatScopeKey, entry: ScopeEntry): boolean {
     return (
       isCustomBotProject(scope.projectId) &&
@@ -2351,25 +2329,28 @@ export class ChatStateV2Repository {
   private async load(
     scope: ChatScopeKey,
     entry: ScopeEntry,
+    /** Archive capture keeps its store even when the row is already gone. */
     initializeAbsent = false,
   ): Promise<void> {
     if (this.botScopeNeedsGuard(scope, entry))
       await this.guardBotScope(scope, entry);
-    if (this.deletedWhileServing(entry)) {
-      this.markAbsent(entry);
-      return;
-    }
     if (entry.lifecycle === 'disposed' || entry.lifecycle === 'draining')
       throw scopeDrainingError();
     if (entry.lifecycle === 'ready') return;
     if (!initializeAbsent && !(await this.canInitialize(entry))) {
-      this.markAbsent(entry);
+      entry.backend = new ChatStateV2Backend(entry.store, {
+        ...this.writer,
+        readOnlyEmpty: true,
+      });
+      entry.absent = true;
       return;
     }
     if (entry.absent) {
       entry.backend = this.createBackend(entry.store, scope);
       entry.absent = false;
     }
+    // A failed recovery is sticky: re-running migration on every access would
+    // repeat the same expensive, failing work. releaseScope is the retry.
     if (entry.loadError) throw entry.loadError;
     if (!entry.loading) {
       entry.lifecycle = 'loading';
@@ -2377,9 +2358,12 @@ export class ChatStateV2Repository {
         let transient = false;
         try {
           if (scope.projectId === CODE_REVIEW_CHAT_PROJECT_ID) {
+            // Cold review loads wait for an in-flight reconciliation, then
+            // proceed even if it failed.
             await ensureCodeReviewNamespaceQualification();
             noteCodeReviewNamespaceEffect('cold_load');
           }
+          // A visual staging sweep of this directory finishes first.
           await this.sweepLocks
             .get(entry.store.directory)
             ?.catch(() => undefined);
@@ -2396,6 +2380,8 @@ export class ChatStateV2Repository {
           const migration = ['v3', 'v4'].includes(await entry.store.format())
             ? undefined
             : await migrateLegacyChatScope(entry.store, entry.paths, {
+                // With the format 4 switch on, keep the legacy files until
+                // the format 4 copy reads back.
                 retainLegacy: entry.backend.allowsFormat4Promotion(),
                 ...this.writer,
               });
@@ -2420,9 +2406,13 @@ export class ChatStateV2Repository {
             }
             entry.visualStaging = visualStaging;
           }
+          // Recovery is portable now, so it shares the static host-port graph.
+          // A dynamic import from a CommonJS source host creates a second ESM
+          // port instance under tsx; the packaged main already inlines it.
           const records = (await hasDelegationRecoveryRecords(scope))
             ? await loadDelegationRecoveryRecords(scope)
             : [];
+          // Recovery changes only the parent chat of a retained record.
           const parents = new Set(
             records.map((record) => record.parent.chatId),
           );
@@ -2457,6 +2447,8 @@ export class ChatStateV2Repository {
           }
           entry.lifecycle = 'ready';
           entry.backendResident = true;
+          // Always promote writable scopes after any pending
+          // version 2 transaction and the recovery above.
           await this.tryPromote(entry);
           await this.requestArtifactMaintenance(entry);
           this.scheduleJournalWork(entry);
@@ -2466,24 +2458,30 @@ export class ChatStateV2Repository {
           if (cause instanceof ChatStorageNewerFormatError) {
             try {
               await this.recordNewerFormat(entry, scope);
-            } catch {}
+            } catch {
+              // Refusal diagnostics must not replace the load failure.
+            }
           }
           this.reportStorageFailure({
             kind: 'load',
             error: cause,
             newerFormat: cause instanceof ChatStorageNewerFormatError,
           });
-          const lasting =
-            !transient &&
-            !isOperatingSystemFailure(cause) &&
-            !isConfinementError(cause) &&
-            !isChatScopeSecureStorageUnavailable(cause) &&
-            !isChatScopeWriterUnavailable(cause);
           const error = new ChatStateRepositoryLoadError(
             `Unable to load chat scope ${scope.projectId}/${scope.worktreeId}: ${cause instanceof Error ? cause.message : String(cause)}`,
-            { cause, lasting },
+            { cause },
           );
-          if (lasting) entry.loadError = error;
+          // Waiting on a live host settles on its own, and an operating-system
+          // I/O failure (EIO, EBUSY, EMFILE, ...) or unavailable OS secure
+          // storage for a sealed scope may clear; the next access retries
+          // those. Integrity failures stay sticky until releaseScope.
+          if (
+            !transient &&
+            !isOperatingSystemFailure(cause) &&
+            !isChatScopeSecureStorageUnavailable(cause) &&
+            !isChatScopeWriterUnavailable(cause)
+          )
+            entry.loadError = error;
           throw error;
         } finally {
           entry.loading = undefined;
@@ -2494,26 +2492,8 @@ export class ChatStateV2Repository {
     this.startVisualStagingSweep();
   }
 
-  private markAbsent(entry: ScopeEntry): void {
-    entry.backend = new ChatStateV2Backend(entry.store, {
-      ...this.writer,
-      readOnlyEmpty: true,
-    });
-    entry.absent = true;
-  }
-
-  private deletedWhileServing(entry: ScopeEntry): boolean {
-    return (
-      entry.lifecycle === 'disposed' && entry.deleted === true && this.accepting
-    );
-  }
-
   private allowsStorageWrites(): boolean {
     return this.storageWritesAllowed;
-  }
-
-  public ownsChatStorage(): boolean {
-    return this.allowsStorageWrites();
   }
 
   private visualNow(): number {
@@ -2531,10 +2511,21 @@ export class ChatStateV2Repository {
     this.visualStagingSweepStarted = true;
     this.visualStagingSweep.start();
   }
+  /** Ordered post-commit publication. Observers and projections cannot roll
+   * back durable state, so a failing listener never rejects an applied commit.
+   */
   private publish(entry: ScopeEntry, commit: ChatStateCommit): Promise<void> {
     return this.orderedPublication(entry, commit, undefined);
   }
 
+  /**
+   * Reserve a commit's place in the publication order while its lease turn
+   * still runs, so the order is the revision order by construction even
+   * when commits become durable together (group commit). The commit is
+   * published once `durable` resolves; a commit whose batch failed was never
+   * made durable and is not published. Used for delta-journal scopes; a
+   * version 2 scope publishes after its lease turn, as before.
+   */
   private reservePublication(
     entry: ScopeEntry,
     commit: ChatStateCommit,
@@ -2544,6 +2535,13 @@ export class ChatStateV2Repository {
     return this.orderedPublication(entry, commit, durable, diagnostic);
   }
 
+  /**
+   * Queues a commit's publication behind the scope's earlier ones. Its timing
+   * starts here, so the wait for earlier publications (`queue_wait`) and for
+   * its batch (`required_durability`) are attributed before observers run.
+   * A queue wait names the commit publication ahead of it; a child search
+   * notification ahead counts in the depth but is not a named operation.
+   */
   private orderedPublication(
     entry: ScopeEntry,
     commit: ChatStateCommit,
@@ -2554,7 +2552,9 @@ export class ChatStateV2Repository {
     try {
       wait = this.startCommitWait?.(commit);
       wait?.enterQueue(entry.pendingPublications, () => entry.publishingWait);
-    } catch {}
+    } catch {
+      // Diagnostics cannot change the publication they observe.
+    }
     const publication = this.trackPublication(
       entry,
       entry.publishTail.then(async (): Promise<void> => {
@@ -2575,6 +2575,7 @@ export class ChatStateV2Repository {
             await this.onCommit?.(commit, wait);
             wait?.finish('completed');
           } catch {
+            // Post-commit observers cannot reject a durable commit.
             wait?.finish('failed');
           }
         } finally {
@@ -2586,6 +2587,7 @@ export class ChatStateV2Repository {
     return publication;
   }
 
+  /** Count both reserved and currently running publications as scope users. */
   private trackPublication(
     entry: ScopeEntry,
     publication: Promise<void>,
@@ -2604,8 +2606,9 @@ export class ChatStateV2Repository {
     if (entry.pendingPublications === 0) this.restartIdleUnloadTimer(entry);
   }
   private async canInitialize(entry: ScopeEntry): Promise<boolean> {
+    // A fenced retirement found no storage: keep it that way until it ends.
     if (
-      this.fencedStorageHolds.has(entry.store.directory) &&
+      this.missingStorageHolds.has(entry.store.directory) &&
       (await this.storageMissingOnDisk(entry))
     )
       return false;
@@ -2617,6 +2620,9 @@ export class ChatStateV2Repository {
     )
       return true;
     if (await anyPathExists([entry.store.manifestPath])) return true;
+    // With no storage left, the durable archive closes admission through
+    // disconnect, restart and failed row removal. An unselected directory a
+    // wipe could not finish removing is not storage. Legacy data still is.
     if (
       this.options.isRetiringWorkEntry &&
       (await this.storageMissingOnDisk(entry)) &&
@@ -2625,6 +2631,9 @@ export class ChatStateV2Repository {
       return false;
     if (await anyPathExists([entry.store.directory])) return true;
     const { projectId, worktreeId } = entry.scope;
+    // A removal deletes the scope's storage before it removes the row, so a
+    // read in between must not recreate the store. Legacy files are still
+    // storage: the removal migrates them to delete their chats.
     if (
       (isWorkspaceTargetRemovalPending(projectId, worktreeId) ||
         isWorkspaceTargetRemovalPending(
@@ -2638,12 +2647,20 @@ export class ChatStateV2Repository {
       ]))
     )
       return false;
-    if (projectId === PIPELINE_EDITOR_PROJECT_ID) return true;
+    // A Bot keeps no worktree list: its scopes live in its app-managed folder,
+    // which the Bot storage guard confines (CAN-9909 8a-H SC-1). Nor does a
+    // cowork workspace: its Work Entries key as themselves (SC-2). Nor does a
+    // code review scope: a live registry row admits it (SC-5a), and a retiring
+    // or detached one never recreates its store: with no legacy files left to
+    // migrate it reads as absent, so its retirement wipe applies.
     if (
       isBotProjectId(projectId) ||
       chatScopeWithoutWorktreeRows(projectId, worktreeId) !== null
     )
       return true;
+    // Nor does a plan explore scope (CAN-9908 G7): the daemon never creates
+    // its store, so a registered plan whose storage is gone reads as absent
+    // and its wipe still applies.
     if (
       projectId === CODE_REVIEW_CHAT_PROJECT_ID ||
       projectId === PLAN_EXPLORE_CHAT_PROJECT_ID
@@ -2653,7 +2670,11 @@ export class ChatStateV2Repository {
         entry.paths.archives,
         entry.paths.journal,
       ]);
-    const cached = this.cachedWorktreeRow(entry.scope);
+    // The cached row answers a present worktree without a full list capture:
+    // the startup badge backfill loads every legacy scope (CAN-7148).
+    const cached =
+      worktreeRowFor(projectId, worktreeId) ??
+      worktreeRowFor(projectId, worktreeIdForStorageKey(projectId, worktreeId));
     if (
       cached &&
       !isWorkspaceWorktreeRecentlyRemoved(
@@ -2662,45 +2683,21 @@ export class ChatStateV2Repository {
         cached.createdAt,
       )
     )
-      return !(await this.wipedForRow(entry, cached));
+      return true;
     const read = await readWorkspaceWorktreesDetailed(projectId, {
       persistRemovalCleanup: false,
     });
-    const listed = read.worktrees.find(
-      (row) =>
-        row.uuid === worktreeId || worktreeStorageKeyOfRow(row) === worktreeId,
-    );
-    if (listed) return !(await this.wipedForRow(entry, listed));
-    if (read.authority === 'unreadable' || read.authority === 'partial')
-      throw new Error('Unable to verify chat worktree scope');
-    this.wipedStorageRows.delete(entry.store.directory);
-    return false;
-  }
-
-  private async wipedForRow(
-    entry: ScopeEntry,
-    row: { readonly uuid: string; readonly createdAt: string },
-  ): Promise<boolean> {
-    const { directory } = entry.store;
-    const wiped = this.wipedStorageRows.get(directory);
-    if (wiped === undefined) return false;
     if (
-      wiped === worktreeRowIdentity(row) &&
-      (await this.storageMissingOnDisk(entry))
+      read.worktrees.some(
+        (row) =>
+          row.uuid === worktreeId ||
+          worktreeStorageKeyOfRow(row) === worktreeId,
+      )
     )
       return true;
-    this.wipedStorageRows.delete(directory);
+    if (read.authority === 'unreadable' || read.authority === 'partial')
+      throw new Error('Unable to verify chat worktree scope');
     return false;
-  }
-
-  private cachedWorktreeRow({
-    projectId,
-    worktreeId,
-  }: ChatScopeKey): ReturnType<typeof worktreeRowFor> {
-    return (
-      worktreeRowFor(projectId, worktreeId) ??
-      worktreeRowFor(projectId, worktreeIdForStorageKey(projectId, worktreeId))
-    );
   }
 
   private assertWritable(
@@ -2718,17 +2715,12 @@ export class ChatStateV2Repository {
       throw new Error('Chat scope is being deleted');
   }
 
+  /**
+   * Enforces write admission including durable Work Entry retirement markers
+   * (`.retiring.json`) even while the live manifest still exists on disk.
+   * Only fenced deletion/wipe transactions (`allowDuringScopeDeletion`) pass.
+   */
   private async assertWritableAdmitted(
-    entry: ScopeEntry,
-    allowDuringScopeDeletion = false,
-  ): Promise<void> {
-    await this.assertWritesOpen(entry, allowDuringScopeDeletion);
-    const { directory } = entry.store;
-    if (!allowDuringScopeDeletion && !this.fencedStorageHolds.has(directory))
-      this.wipedStorageRows.delete(directory);
-  }
-
-  private async assertWritesOpen(
     entry: ScopeEntry,
     allowDuringScopeDeletion = false,
   ): Promise<void> {
@@ -2738,10 +2730,12 @@ export class ChatStateV2Repository {
       throw new Error('Chat scope is being deleted');
   }
 
+  /** After load(): a scope whose worktree row is gone stays read-only. */
   private assertPresent(entry: ScopeEntry): void {
     if (entry.absent) throw new Error('Chat scope is being deleted');
   }
 
+  /** `startWait` times each commit from its publication reservation. */
   public setCommitListener(
     listener: ChatStateCommitListener,
     startWait?: ChatStateCommitWaitStarter,
@@ -2755,43 +2749,34 @@ export class ChatStateV2Repository {
     options: { readonly initializeIfMissing?: boolean } = {},
   ): Promise<CanonicalChatState> {
     const entry = this.entry(scope);
-    const migration = selection.adhocMigration;
-    const discovery =
-      migration && 'sourceStreams' in migration ? migration : undefined;
-    const destination =
-      discovery?.destination && this.entry(discovery.destination);
-    const read = async (): Promise<CanonicalChatState> => {
+    return this.serialized(entry, async () => {
       if (
         options.initializeIfMissing === false &&
-        (await this.neverStored(scope, entry))
-      )
-        return this.emptyBackend(entry).state(selection);
-      await this.load(scope, entry);
-      if (migration && entry.outOfLeaseReservations)
-        throw new Error('Migration cannot verify a pending delegation append');
-      if (!discovery?.destination || !destination)
-        return entry.backend.state(selection);
-
-      const missingRuns = new Map<string, DelegationRun[]>();
-      const state = await entry.backend.state({
-        ...selection,
-        adhocMigration: { ...discovery, missingRuns },
-      });
-      if (missingRuns.size) {
-        await this.load(discovery.destination, destination);
-        await verifyAdhocRuns(
-          scope,
-          destination,
-          retainedTabs(await destination.backend.load()),
-          { missingRuns },
-        );
+        entry.lifecycle === 'unloaded' &&
+        !entry.loadError
+      ) {
+        if (this.botScopeNeedsGuard(scope, entry))
+          await this.guardBotScope(scope, entry);
+        if (await this.storageMissingOnDisk(entry))
+          return new ChatStateV2Backend(entry.store, {
+            ...this.writer,
+            readOnlyEmpty: true,
+          }).state(selection);
       }
-      return state;
-    };
-    return destination
-      ? this.serializedPair(entry, destination, read)
-      : this.serialized(entry, read);
+      await this.load(scope, entry);
+      return entry.backend.state(selection);
+    });
   }
+  /**
+   * The committed state at or past `revision`, a commit another writer (the
+   * daemon chat host) made to this scope's files. That writer owns the scope,
+   * so this read takes no writer claim: it never loads the scope or opens
+   * its journal writer (recovery may write, so it needs writer admission and
+   * the cross-process writer lock the owner holds). A resident scope already
+   * at the revision answers from its cache; otherwise its stale indexes are
+   * dropped and the files are read through the read-only committed reader.
+   * A state still behind `revision` rejects rather than answer stale rows.
+   */
   public async getCommittedStateAt(
     scope: ChatScopeKey,
     revision: number,
@@ -2818,55 +2803,16 @@ export class ChatStateV2Repository {
       return state;
     });
   }
-  public async readLegacyTabsMetadataIfV1(
-    scope: ChatScopeKey,
-  ): Promise<ChatTabsFile | undefined> {
-    const paths = this.resolve(scope);
-    const store = ChatStorageV2.fromLegacyPaths(paths, {
-      maxManifestVersion: 4,
-    });
-    if ((await store.authority()) !== 'v1') return undefined;
-    const legacy = await readLegacyChatTabsMetadata(paths, {
-      sealed: store.sealing.sealed,
-    });
-    return (await store.authority()) === 'v1' ? legacy : undefined;
-  }
-
+  /** Whether the last load found no storage and no worktree row for the scope. */
   public isAbsentScope(scope: ChatScopeKey): boolean {
     return this.entry(scope, false).absent === true;
   }
-  private async neverStored(
-    scope: ChatScopeKey,
-    entry: ScopeEntry,
-  ): Promise<boolean> {
-    const deleted = entry.lifecycle === 'disposed' && this.accepting;
-    if (!((entry.lifecycle === 'unloaded' && !entry.loadError) || deleted))
-      return false;
-    if (this.botScopeNeedsGuard(scope, entry))
-      await this.guardBotScope(scope, entry);
-    return this.storageMissingOnDisk(entry);
-  }
-
-  private emptyBackend(entry: ScopeEntry): ChatStateV2Backend {
-    return new ChatStateV2Backend(entry.store, {
-      ...this.writer,
-      readOnlyEmpty: true,
-    });
-  }
-
-  private async readBackend(
-    scope: ChatScopeKey,
-    entry: ScopeEntry,
-  ): Promise<ChatStateV2Backend> {
-    if (
-      this.writer.writerPrincipal === 'daemon' &&
-      (await this.neverStored(scope, entry))
-    )
-      return this.emptyBackend(entry);
-    await this.load(scope, entry);
-    return entry.backend;
-  }
-
+  /**
+   * Whether the scope has no selected storage and no legacy files. A storage
+   * directory left without its manifest (a wipe interrupted after it removed
+   * authority, or an initialization that never selected one) holds nothing
+   * a load would read: the next initialization replaces it.
+   */
   private async storageMissingOnDisk(entry: ScopeEntry): Promise<boolean> {
     const paths = [entry.paths.tabs, entry.paths.archives, entry.paths.journal];
     for (const path of [
@@ -2879,18 +2825,16 @@ export class ChatStateV2Repository {
       ]),
     ]) {
       try {
-        await confinedFsFor(dirname(path)).lstat(path);
+        await lstat(path);
         return false;
       } catch (error) {
         if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
       }
     }
-    return (
-      !(await entry.store.holds(...INDEX_FILE_NAMES)) ||
-      (await inventoryLegacyFamilyFiles(entry.paths)).length > paths.length * 2
-    );
+    return true;
   }
 
+  /** A deletion fence must not create chat storage for a row-only Work Entry. */
   public async scopeStorageMissing(scope: ChatScopeKey): Promise<boolean> {
     const entry = this.entry(scope);
     if (entry.lifecycle !== 'unloaded' || entry.loadError) return false;
@@ -2905,37 +2849,46 @@ export class ChatStateV2Repository {
     });
   }
 
+  /**
+   * A deletion fence's revision. A scope without selected storage answers 0
+   * and stays uninitialized until the returned release: an ordinary read in
+   * between must not create storage the retirement then has to refuse.
+   */
   public async holdFencedRevision(
     scope: ChatScopeKey,
-  ): Promise<{ revision: number; release: () => void }> {
+  ): Promise<{ revision: number; release?: () => void }> {
     const entry = this.entry(scope);
-    const key = entry.store.directory;
-    this.fencedStorageHolds.set(
-      key,
-      (this.fencedStorageHolds.get(key) ?? 0) + 1,
-    );
-    let released = false;
-    const release = (): void => {
-      if (released) return;
-      released = true;
-      const remaining = (this.fencedStorageHolds.get(key) ?? 1) - 1;
-      if (remaining > 0) this.fencedStorageHolds.set(key, remaining);
-      else this.fencedStorageHolds.delete(key);
-    };
-    try {
-      const revision = await this.serialized(entry, async () => {
-        if (await this.scopeStorageMissing(scope)) return 0;
-        await this.load(scope, entry);
-        return entry.backend.revision();
-      });
-      return { revision, release };
-    } catch {
-      return { revision: 0, release };
-    }
+    return this.serialized(entry, async () => {
+      if (await this.scopeStorageMissing(scope)) {
+        const key = entry.store.directory;
+        this.missingStorageHolds.set(
+          key,
+          (this.missingStorageHolds.get(key) ?? 0) + 1,
+        );
+        let released = false;
+        return {
+          revision: 0,
+          release: (): void => {
+            if (released) return;
+            released = true;
+            const remaining = (this.missingStorageHolds.get(key) ?? 1) - 1;
+            if (remaining > 0) this.missingStorageHolds.set(key, remaining);
+            else this.missingStorageHolds.delete(key);
+          },
+        };
+      }
+      await this.load(scope, entry);
+      return { revision: await entry.backend.revision() };
+    });
   }
+  /**
+   * Resolve generation-store policy from the authority selected by the
+   * repository after its ordered recovery and promotion work has completed.
+   */
   public async generationStoreReadiness(scope: ChatScopeKey): Promise<{
     formatVersion: 1 | 2 | 3 | 4;
     enableFormat4: boolean;
+    /** Whether this format 3 scope may still promote: its attempt is due. */
     promotes: boolean;
   }> {
     const entry = this.entry(scope);
@@ -2945,6 +2898,8 @@ export class ChatStateV2Repository {
         (await entry.store.format()) === 'v3' &&
         this.promotable(scope) &&
         entry.backend.wantsFormat4Promotion();
+      // A scope loaded before promotion was allowed promotes here, on the
+      // same path a load takes, instead of refusing its spawns until reload.
       if (await wantsPromotion()) await this.reconcileFormat(entry);
       const format = await entry.store.format();
       const formatVersion =
@@ -2965,7 +2920,7 @@ export class ChatStateV2Repository {
       await this.assertWritableAdmitted(entry);
       await this.load(scope, entry);
       this.assertPresent(entry);
-      const actual = await entry.backend.revision();
+      const actual = (await entry.backend.load()).live.revision;
       if (expected !== undefined && expected !== actual)
         throw new ChatStateRevisionConflictError(expected, actual);
       return actual;
@@ -2973,86 +2928,22 @@ export class ChatStateV2Repository {
   }
   private async recovery(scope: ChatScopeKey): Promise<ChatRecoveryIndex> {
     const entry = this.entry(scope);
-    return this.serialized(entry, () => this.loadRecovery(scope, entry));
-  }
-  public async hasSecretClose(
-    scope: ChatScopeKey,
-    id: string,
-  ): Promise<boolean> {
-    return (await this.recovery(scope)).secretCloseIds?.includes(id) ?? false;
-  }
-  private async loadRecovery(
-    scope: ChatScopeKey,
-    entry: ScopeEntry,
-  ): Promise<ChatRecoveryIndex> {
-    await this.load(scope, entry);
-    return entry.backend.recovery();
+    return this.serialized(entry, async () => {
+      await this.load(scope, entry);
+      return (await entry.backend.load()).recovery;
+    });
   }
   public async getReceipt(
     scope: ChatScopeKey,
     commandId: string,
-    options: { readonly initializeIfMissing?: boolean } = {},
   ): Promise<PersistedCommandReceipt | undefined> {
-    const entry = this.entry(scope);
-    const recovery = await this.serialized(entry, async () =>
-      options.initializeIfMissing === false &&
-      (await this.neverStored(scope, entry))
-        ? undefined
-        : this.loadRecovery(scope, entry),
-    );
-    return recovery?.receipts.find(
+    return (await this.recovery(scope)).receipts.find(
       (receipt) => receipt.commandId === commandId,
     );
   }
-  public async getChatCopyRecord(
-    scope: ChatScopeKey,
-    chatId: string,
-    options: { readonly initializeIfMissing?: boolean } = {},
-  ): Promise<ChatCopyRecord | undefined> {
-    const entry = this.entry(scope);
-    return this.serialized(entry, async () => {
-      if (
-        options.initializeIfMissing === false &&
-        (await this.neverStored(scope, entry))
-      )
-        return undefined;
-      await this.load(scope, entry);
-      return entry.backend.copyRecord(chatId);
-    });
-  }
-  public async inspectTurnLaunchAttempts(
-    scope: ChatScopeKey,
-  ): Promise<unknown> {
-    const directory = ChatStorageV2.fromLegacyPaths(
-      this.resolve(scope),
-    ).directory;
-    const entry = this.scopes.get(directory);
-    if (!entry || entry.lifecycle !== 'ready') return undefined;
-    return this.serialized(entry, async () => {
-      if (
-        !this.accepting ||
-        entry.deleting ||
-        entry.lifecycle !== 'ready' ||
-        this.scopes.get(directory) !== entry
-      )
-        return undefined;
-      return (await entry.backend.recovery()).turnLaunchAttempts;
-    });
-  }
-
-  public async getTurnLaunchAttempts(
-    scope: ChatScopeKey,
-    options: { readonly initializeIfMissing?: boolean } = {},
-  ): Promise<unknown> {
-    const entry = this.entry(scope);
-    return this.serialized(entry, async () => {
-      if (
-        options.initializeIfMissing === false &&
-        (await this.neverStored(scope, entry))
-      )
-        return undefined;
-      return (await this.loadRecovery(scope, entry)).turnLaunchAttempts;
-    });
+  /** The scope's chat turn launch attempts (CAN-9909 8-C D2), as committed. */
+  public async getTurnLaunchAttempts(scope: ChatScopeKey): Promise<unknown> {
+    return (await this.recovery(scope)).turnLaunchAttempts;
   }
   public async getRemoteControlSendReceipt(
     scope: ChatScopeKey,
@@ -3068,32 +2959,11 @@ export class ChatStateV2Repository {
   ): Promise<boolean> {
     return (await this.recovery(scope)).mutationIds.includes(mutationId);
   }
-  public async recordedMutationIds(
-    scope: ChatScopeKey,
-  ): Promise<readonly string[]> {
-    return (await this.recovery(scope)).mutationIds;
-  }
   public async hasRemovedTab(
     scope: ChatScopeKey,
     tabId: string,
   ): Promise<boolean> {
     return (await this.recovery(scope)).removedTabIds.includes(tabId);
-  }
-  public watchRemovedTabs(scope: ChatScopeKey): {
-    removed(tabId: string): boolean;
-    stop(): void;
-  } {
-    const watch = {
-      directory: this.entry(scope).store.directory,
-      removed: new Set<string>(),
-    };
-    this.removedTabWatches.add(watch);
-    return {
-      removed: (tabId) => watch.removed.has(tabId),
-      stop: () => {
-        this.removedTabWatches.delete(watch);
-      },
-    };
   }
   public async hasRemovedMessage(
     scope: ChatScopeKey,
@@ -3151,6 +3021,11 @@ export class ChatStateV2Repository {
     return this.transactInternal(scope, build, options);
   }
 
+  /**
+   * Check committed state and guard subsequent mutations in the same scope
+   * admission turn. The caller releases the guard after its external effect.
+   * No repository turn is held during that effect, which can commit state.
+   */
   public acquireMutationGuard(
     scope: ChatScopeKey,
     guard: ChatMutationGuard,
@@ -3183,7 +3058,7 @@ export class ChatStateV2Repository {
   }
 
   private async transactInternal(
-    callerScope: ChatScopeKey,
+    scope: ChatScopeKey,
     build: (
       current: CanonicalChatState,
       revision: number,
@@ -3192,7 +3067,6 @@ export class ChatStateV2Repository {
     options: ChatStateTransactionOptions,
     visualAdmission?: { resolveToolKey: VisualToolIdentityResolver },
   ): Promise<ChatStateCommit> {
-    const scope = scopeIdentity(callerScope);
     const {
       onQueued,
       requireDurableState,
@@ -3200,63 +3074,16 @@ export class ChatStateV2Repository {
       allowPrimaryScopeDeletion,
       terminalPrompt,
       unsentRemoteInputId,
-      turnStart,
-      refusedAnswer,
       ...mutationOptions
     } = options;
     const entry = this.entry(scope);
     this.assertWritable(entry, options.allowDuringScopeDeletion);
-    const migration = options.adhocMigration;
-    const protection =
-      migration && 'removal' in migration
-        ? {
-            ...migration,
-            copyRuns: new Map<string, DelegationRun[]>(),
-            copyStreams: new Map<string, DelegationStreamTarget[]>(),
-          }
-        : undefined;
-    const sourceEntry = protection && this.entry(protection.removal.source);
-    if (protection) mutationOptions.adhocMigration = protection;
     const tracked: typeof build = async (current, revision, context) => {
-      if (
-        sourceEntry &&
-        protection?.removal.undo &&
-        (protection.copyRuns.size || protection.copyStreams.size)
-      ) {
-        await this.load(protection.removal.source, sourceEntry);
-        await verifyAdhocRuns(
-          protection.removal.source,
-          entry,
-          current.tabsFile.tabs,
-          {
-            source: sourceEntry,
-            copyRuns: protection.copyRuns,
-            copyStreams: protection.copyStreams,
-            kept: protection.protectedCopies,
-          },
-        );
-      }
-      const afterMarks: (() => void)[] = [];
       const admit = async (
         built: ChatCoreMutation[],
       ): Promise<ChatCoreMutation[]> => {
         if (built.length > 0)
           for (const guard of entry.mutationGuards ?? []) guard(current, built);
-        if (this.options.prepareTabCreation) {
-          for (const mutation of built) {
-            if (mutation.type !== 'tab.created') continue;
-            const applied = this.options.prepareTabCreation(
-              scope,
-              mutation.tab.id,
-            );
-            if (!applied) continue;
-            const previous = mutationOptions.onApplied;
-            mutationOptions.onApplied = (): void => {
-              applied();
-              previous?.();
-            };
-          }
-        }
         const mutations = preparePrimaryRoleMutations(
           current,
           built,
@@ -3272,25 +3099,6 @@ export class ChatStateV2Repository {
           allowPrimaryScopeDeletion === true &&
           isWholeScopeRemoval(current, mutations) &&
           isTombstonedBotPrimaryScope(scope.projectId, scope.worktreeId);
-        if (
-          containsRemoval &&
-          sourceEntry &&
-          protection?.copyRuns.size &&
-          !protection.removal.undo
-        ) {
-          await this.load(protection.removal.source, sourceEntry);
-          const removed = new Set(
-            mutations.flatMap((m) =>
-              m.type === 'tab.removed' ? [m.tabId] : [],
-            ),
-          );
-          await verifyAdhocRuns(
-            protection.removal.source,
-            entry,
-            current.tabsFile.tabs.filter((tab) => removed.has(tab.id)),
-            { source: sourceEntry, copyRuns: protection.copyRuns },
-          );
-        }
         if (containsRemoval && !wholeScopeDeletion) {
           const protectedLive = current.tabsFile.tabs.find(
             (tab) =>
@@ -3305,6 +3113,8 @@ export class ChatStateV2Repository {
           if (protectedLive || protectedArchived)
             throw new PrimaryChatProtectedError('delete');
         }
+        // A replacement that turns a protected chat into a file tab removes
+        // the chat as surely as a tab.removed does.
         if (
           mutations.some(
             (mutation) =>
@@ -3383,23 +3193,15 @@ export class ChatStateV2Repository {
           (id) => stateHasChat(current, id),
         );
         noteApprovalStateChanges(scope, current, mutations);
-        for (const effect of afterMarks.splice(0)) effect();
+        // The remote-turn latch follows this commit's own writes (CAN-8335).
         return withRemoteTurnLatch(
           current,
           mutations,
           terminalPrompt,
           unsentRemoteInputId,
-          turnStart,
-          refusedAnswer,
         );
       };
-      const built = build(current, revision, {
-        ...context,
-        storageDirectory: entry.store.directory,
-        afterApprovalStateMarks: (effect) => {
-          afterMarks.push(effect);
-        },
-      });
+      const built = build(current, revision, context);
       return Array.isArray(built) ? admit(built) : built.then(admit);
     };
     const turn = async (): Promise<{
@@ -3415,17 +3217,15 @@ export class ChatStateV2Repository {
       );
       await this.load(scope, entry);
       this.assertPresent(entry);
-      const revision = await entry.backend.revision();
+      const indexes = await entry.backend.load();
       if (
         options.expectedRevision !== undefined &&
-        options.expectedRevision !== revision &&
-        !(await entry.backend.recovery()).mutationIds.includes(
-          options.mutationId ?? '',
-        )
+        options.expectedRevision !== indexes.live.revision &&
+        !indexes.recovery.mutationIds.includes(options.mutationId ?? '')
       )
         throw new ChatStateRevisionConflictError(
           options.expectedRevision,
-          revision,
+          indexes.live.revision,
         );
       const journaled = entry.backend.isDeltaJournal();
       const staging = entry.visualStaging;
@@ -3439,20 +3239,16 @@ export class ChatStateV2Repository {
               now: () => this.visualNow(),
             }
           : undefined;
-      if (options.adhocMigration && entry.outOfLeaseReservations)
-        throw new Error('Migration cannot verify a pending delegation append');
-      mutationOptions.mutationId ??= this.options.createId?.() ?? randomUUID();
       const { commit: result, durable } = await entry.backend.admit(
         tracked,
-        mutationOptions,
+        {
+          ...mutationOptions,
+          mutationId:
+            options.mutationId ?? this.options.createId?.() ?? randomUUID(),
+        },
         providerAdmission,
       );
       if (result.applied) {
-        for (const watch of this.removedTabWatches)
-          if (watch.directory === entry.store.directory)
-            for (const mutation of result.record.mutations)
-              if (mutation.type === 'tab.removed')
-                watch.removed.add(mutation.tabId);
         const appendOnly = new Set(result.appendOnlyChatIds ?? []);
         for (const mutation of result.record.mutations) {
           if (
@@ -3471,6 +3267,9 @@ export class ChatStateV2Repository {
           else if (mutation.type === 'archive.upserted')
             entry.maintenanceDirtyChats.add(mutation.entry.tab.id);
         }
+        // Runtime/status commits only resume previously deferred destructive
+        // work; they cannot make a clean chat's references obsolete. This also
+        // avoids rediscovery after a bounded maintenance slot was evicted.
         await this.requestDirtyArtifactMaintenance(entry);
       }
       const commit: typeof result &
@@ -3482,6 +3281,7 @@ export class ChatStateV2Repository {
           ? { initiatedChanges: [options.initiated] }
           : {}),
       };
+      // Prepared-write proof is backend-internal, not a new broadcast field.
       delete commit.appendOnlyChatIds;
       const deletedChatIds = result.applied
         ? removedVisualChats(result.record.mutations, result.state)
@@ -3513,16 +3313,18 @@ export class ChatStateV2Repository {
           : {}),
       };
     };
-    const admitted = sourceEntry
-      ? this.serializedPair(sourceEntry, entry, turn)
-      : this.leaseTurn(
-          entry,
-          !requireDurableState &&
-            !options.beforePublish &&
-            !options.preparePublish &&
-            !options.onPublished,
-          turn,
-        );
+    // A commit whose publish hooks must run at the exact write boundary is
+    // written alone, after every commit admitted before it is durable.
+    const admitted = this.leaseTurn(
+      entry,
+      !requireDurableState &&
+        !options.beforePublish &&
+        !options.preparePublish &&
+        !options.onPublished,
+      turn,
+    );
+    // Its turn of the lease is queued: a caller may now submit the commit
+    // that follows it in the caller's own order.
     onQueued?.();
     const { commit, durable, published, promotedVisuals, deletedChatIds } =
       await admitted;
@@ -3540,8 +3342,11 @@ export class ChatStateV2Repository {
         promotedVisuals ?? [],
         deletedChatIds,
       );
+    // Group commit: acknowledged only once the commit's batch is durable.
     if (durable) {
       await durable;
+      // Activity-gated promotion retries are signalled only by durable
+      // commits, not the optimistic admission above.
       this.scheduleJournalWork(entry);
     }
     if (publication) await publication;
@@ -3621,12 +3426,16 @@ export class ChatStateV2Repository {
       kind: 'checkpoint_completed',
       occurredAt: commit.record.occurredAt,
       storageAuthority: 'v2',
-      projectId: scope.projectId,
-      worktreeId: scope.worktreeId,
+      ...scope,
       journalBytes: 0,
       recordCount: 1,
     };
   }
+  /**
+   * A delta-journal scope this build reads but never writes: record the
+   * refusal, and any unacknowledged journal tail replay excludes, as
+   * content-free session diagnostics. Diagnostics never change the load.
+   */
   private async recordNewerFormat(
     entry: ScopeEntry,
     scope: ChatScopeKey,
@@ -3638,7 +3447,9 @@ export class ChatStateV2Repository {
         directory: entry.store.directory,
         scopeId: entry.store.descriptor().scopeId,
       });
-    } catch {}
+    } catch {
+      // An unreadable journal is still a refused newer format.
+    }
     this.sendFormat4Telemetry({
       event: 'newer_format_refused',
       trigger: entry.sweepLoading === true ? 'sweep' : 'load',
@@ -3676,7 +3487,9 @@ export class ChatStateV2Repository {
     for (const listener of Array.from(this.diagnosticListeners)) {
       try {
         listener(diagnostic);
-      } catch {}
+      } catch {
+        /* Diagnostics must not change commit acknowledgement or load. */
+      }
     }
   }
 
@@ -3689,10 +3502,17 @@ export class ChatStateV2Repository {
   ): Promise<TranscriptPage> {
     const entry = this.entry(scope);
     return this.serialized(entry, async () => {
-      const backend = await this.readBackend(scope, entry);
-      return backend.page(chatId, before, expectedRevision, options);
+      await this.load(scope, entry);
+      return entry.backend.page(chatId, before, expectedRevision, options);
     });
   }
+  /**
+   * A chat's state and the end of its transcript, read under one scope lease
+   * so that no commit lands between the two: `fromState` derives what the
+   * read needs from the state, then transcript pages are read back from the
+   * end until `reachedStart` accepts a page, or to the transcript's start.
+   * Both callbacks run under the lease and must not call the repository.
+   */
   public async readTranscriptTail<T>(
     scope: ChatScopeKey,
     chatId: string,
@@ -3726,41 +3546,13 @@ export class ChatStateV2Repository {
       return { value, messages };
     });
   }
-  public async pageWithState<T>(
-    scope: ChatScopeKey,
-    chatId: string,
-    selection: ChatReadSelection,
-    derive: (state: CanonicalChatState, page: TranscriptPage) => T,
-    before?: number,
-    expectedRevision?: number,
-    options: TranscriptViewRequest & Partial<ChatTranscriptPageRequest> = {},
-  ): Promise<{ page: TranscriptPage; value: T }> {
-    const entry = this.entry(scope);
-    return this.serialized(entry, async () => {
-      await this.load(scope, entry);
-      const page = await entry.backend.page(
-        chatId,
-        before,
-        expectedRevision,
-        options,
-      );
-      const value = derive(await entry.backend.state(selection), page);
-      return { page, value };
-    });
-  }
   public async hasMessage(
     scope: ChatScopeKey,
     chatId: string,
     messageId: string,
-    options: { readonly initializeIfMissing?: boolean } = {},
   ): Promise<boolean> {
     const entry = this.entry(scope);
     return this.serialized(entry, async () => {
-      if (
-        options.initializeIfMissing === false &&
-        (await this.neverStored(scope, entry))
-      )
-        return false;
       await this.load(scope, entry);
       return entry.backend.hasMessage(chatId, messageId);
     });
@@ -3877,6 +3669,9 @@ export class ChatStateV2Repository {
     const target = TranscriptTargetSchema.parse(args[0].target);
     if (target.kind !== 'delegation')
       throw new Error('Only delegation targets have a registry');
+    // prepareCardStateUpdate accepts only CardStateDraft (no artifact refs)
+    // and preserves the stored canonical answer, so status drafts cannot
+    // drop a root. Settlements below retain their full-scan cleanup trigger.
     return this.withDelegation(scope, target.chatId, target.delegationId, () =>
       this.withChildStreamTarget(scope, target, () =>
         this.withCardStatePublication(scope, target, () =>
@@ -3909,6 +3704,7 @@ export class ChatStateV2Repository {
     const entry = this.entry(scope);
     const admitted = await this.serialized(entry, async () => {
       await this.assertWritableAdmitted(entry);
+      // Replay must remain read-only even when no journal exists.
       await this.loadChildReadScope(scope, entry);
       this.assertPresent(entry);
       await this.assertWritableAdmitted(entry);
@@ -3940,6 +3736,7 @@ export class ChatStateV2Repository {
           await entry.backend.readDelegationSettlementReplay(input);
         if (replay !== undefined) return replay;
       }
+      // Only a genuinely new settlement takes the existing load/promotion path.
       await this.load(scope, entry);
       this.assertPresent(entry);
       await this.assertWritableAdmitted(entry);
@@ -3953,6 +3750,7 @@ export class ChatStateV2Repository {
     });
   }
 
+  /** Reserve notification order under the scope lease; observers run only after durability. */
   private async withCardStatePublication<T>(
     scope: ChatScopeKey,
     target: TranscriptTarget,
@@ -4000,15 +3798,6 @@ export class ChatStateV2Repository {
       this.assertWritable(entry);
       if (entry.loadError) throw entry.loadError;
       entry.backendResident = true;
-      return;
-    }
-    if (
-      this.writer.writerPrincipal === 'daemon' &&
-      entry.lifecycle === 'unloaded' &&
-      (await this.neverStored(scope, entry))
-    ) {
-      entry.backend = this.emptyBackend(entry);
-      entry.absent = true;
       return;
     }
     await this.load(scope, entry);
@@ -4080,6 +3869,11 @@ export class ChatStateV2Repository {
     }
   }
 
+  /**
+   * Serialize a complete child-stream operation without holding a scope lease
+   * while its callback runs. The callback can call other repository methods;
+   * each takes and releases its own normal scope lease.
+   */
   public async withChildStreamTarget<T>(
     scope: ChatScopeKey,
     target: TranscriptTarget,
@@ -4098,6 +3892,7 @@ export class ChatStateV2Repository {
     return this.withRegistryLock(this.childTargetTails, key, operation, entry);
   }
 
+  /** Register a complete target once, or return its current descriptor. */
   public async openChildStream(
     scope: ChatScopeKey,
     target: TranscriptTarget,
@@ -4131,6 +3926,11 @@ export class ChatStateV2Repository {
     });
   }
 
+  /**
+   * One bounded stored compatibility page, under the normal read lease.
+   * encodedBudget covers UTF-8 JSON.stringify(items), including its `[]`:
+   * the service subtracts (bytes(envelope with items: []) - 2) from 4 MiB.
+   */
   public async childStreamCompatibilityPage(
     scope: ChatScopeKey,
     request: ChildStreamCompatibilityPageRequest,
@@ -4164,7 +3964,6 @@ export class ChatStateV2Repository {
         return entry.backend.childStreamCompatibilityPage(request);
       });
     } catch (error) {
-      rethrowConfinementError(error);
       return {
         ok: false,
         code: 'failed',
@@ -4176,6 +3975,7 @@ export class ChatStateV2Repository {
     }
   }
 
+  /** A point read of the stored parent row, never the descriptor overlay. */
   public async readStoredParentMessage(
     scope: ChatScopeKey,
     chatId: string,
@@ -4188,6 +3988,15 @@ export class ChatStateV2Repository {
     });
   }
 
+  /**
+   * One committed row of a live chat, only from a scope that is already
+   * loaded (PM 262). It never creates or loads a scope entry, so it never
+   * enters migration, the Bot storage guard, visual staging, recovery or
+   * promotion, and it writes nothing. `cold` when the scope is not loaded or
+   * is draining, `uncommitted` for a row written but not committed yet; the
+   * caller answers unavailable for both.
+   * Archived chats and torn locators read as no row.
+   */
   public async readLiveCommittedMessage(
     scope: ChatScopeKey,
     chatId: string,
@@ -4213,31 +4022,7 @@ export class ChatStateV2Repository {
     });
   }
 
-  public async someLiveMessage(
-    scope: ChatScopeKey,
-    chatId: string,
-    matches: (message: PersistedChatMessage) => boolean,
-  ): Promise<
-    | { readonly kind: 'cold' }
-    | { readonly kind: 'unknown' }
-    | { readonly kind: 'read'; readonly found: boolean }
-  > {
-    const directory = ChatStorageV2.fromLegacyPaths(this.resolve(scope), {
-      maxManifestVersion: 4,
-    }).directory;
-    const entry = this.scopes.get(directory);
-    const servable = (candidate: ScopeEntry | undefined): boolean =>
-      candidate !== undefined &&
-      this.accepting &&
-      candidate.deleting === 0 &&
-      candidate.lifecycle === 'ready';
-    if (!entry || !servable(entry)) return { kind: 'cold' };
-    return this.serialized(entry, async () => {
-      if (!servable(entry)) return { kind: 'cold' };
-      return entry.backend.someLiveMessage(chatId, matches);
-    });
-  }
-
+  /** Whether a delegate generation has a registered stream (CAN-9561). */
   public async hasRegisteredChildStream(
     scope: ChatScopeKey,
     target: TranscriptTarget,
@@ -4245,6 +4030,7 @@ export class ChatStateV2Repository {
   ): Promise<boolean> {
     const entry = this.entry(scope);
     return this.serialized(entry, async () => {
+      // A caller cancelled while it queued never loads the scope.
       signal?.throwIfAborted();
       await this.load(scope, entry);
       signal?.throwIfAborted();
@@ -4252,6 +4038,7 @@ export class ChatStateV2Repository {
     });
   }
 
+  /** Return the journal-projected descriptor, or the checkpointed descriptor. */
   public async getChildStreamState(
     scope: ChatScopeKey,
     target: TranscriptTarget,
@@ -4266,6 +4053,7 @@ export class ChatStateV2Repository {
     });
   }
 
+  /** Deterministically identify and durably commit the supplied child rows. */
   public async commitChildStream(
     scope: ChatScopeKey,
     target: TranscriptTarget,
@@ -4291,6 +4079,12 @@ export class ChatStateV2Repository {
     };
   }
 
+  /**
+   * Prepares and commits a child write in one admission turn of the scope
+   * lease: the stream's descriptor and stored rows are read, and the rows to
+   * commit chosen, in the turn that commits them. Separate reads each waited
+   * a pass of the scope's queue, which concurrent delegates keep long.
+   */
   public commitPreparedChildStream(
     scope: ChatScopeKey,
     target: TranscriptTarget,
@@ -4319,6 +4113,8 @@ export class ChatStateV2Repository {
       validated,
       async (noteBase, noteDurable): Promise<PreparedChildStreamCommit> => {
         await this.assertWritableAdmitted(entry);
+        // Preparation reads as a reader does, so a write that commits
+        // nothing, such as a replay, leaves a checkpoint-only scope as it is.
         await this.loadChildReadScope(scope, entry);
         const prepared = await entry.backend.childStreamDescriptor(validated);
         const rows = await prepare(prepared, (messageId) =>
@@ -4345,6 +4141,8 @@ export class ChatStateV2Repository {
           mutationKey,
         );
         noteDurable(durable);
+        // Existing child rows may be revised (including their body references).
+        // Brand-new rows only add roots; unknown/revised rows are conservative.
         if (result.applied && rows.some((row) => row.itemRevision > 0)) {
           entry.maintenanceDirtyChats.add(validated.chatId);
           await this.requestDirtyArtifactMaintenance(entry);
@@ -4384,6 +4182,37 @@ export class ChatStateV2Repository {
     });
   }
 
+  /** Close the validation/publication race with canonical admissions/deletion. */
+  public commitChildSearchDocuments(
+    scope: ChatScopeKey,
+    chatId: string,
+    identities: readonly ChildSearchDocumentIdentity[],
+    publish: () => Promise<void>,
+    isCurrent: () => boolean,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const entry = this.entry(scope, false);
+    return this.serialized(entry, async () => {
+      signal?.throwIfAborted();
+      if (!isCurrent() || entry.deleting || entry.lifecycle === 'disposed')
+        return false;
+      await this.loadChildReadScope(scope, entry);
+      const current = await entry.backend.listChildSearchDocuments(
+        chatId,
+        signal,
+      );
+      if (
+        !isCurrent() ||
+        JSON.stringify(current.map((child) => child.fingerprint)) !==
+          JSON.stringify(identities.map((child) => child.fingerprint))
+      )
+        return false;
+      await publish();
+      return true;
+    });
+  }
+
+  /** Point-read a complete logical row only when its stream revision is current. */
   public async getChildStreamMessage(
     scope: ChatScopeKey,
     target: TranscriptTarget,
@@ -4404,6 +4233,7 @@ export class ChatStateV2Repository {
     });
   }
 
+  /** Read one pinned cursor page through the existing phase-08 child reader. */
   public async getChildStreamPage(
     scope: ChatScopeKey,
     target: TranscriptTarget,
@@ -4431,6 +4261,7 @@ export class ChatStateV2Repository {
     });
   }
 
+  /** Read a pinned byte range from an inline or referenced child field. */
   public async readChildStreamContent(
     scope: ChatScopeKey,
     target: TranscriptTarget,
@@ -4491,6 +4322,8 @@ export class ChatStateV2Repository {
           if (lastCommittedMessageId !== messageId)
             return { committed: true, last: false };
 
+          // Active rows follow committed history, so the prompt is last
+          // unless an active row is more than a committed echo.
           for (const message of active)
             if (!(await reader.hasCommittedMessage(message.id)))
               return { committed: true, last: false };
@@ -4499,6 +4332,11 @@ export class ChatStateV2Repository {
       );
     });
   }
+  /**
+   * See {@link ChatStateV2Backend.appendDelegationItems}. Only the check that
+   * the chat still exists takes the scope lease; the log writes and syncs run
+   * after it, so they never hold chat commits back.
+   */
   public async appendDelegationItems(
     scope: ChatScopeKey,
     chatId: string,
@@ -4556,8 +4394,8 @@ export class ChatStateV2Repository {
   ): Promise<ChatToolOutputResponse> {
     const entry = this.entry(scope);
     return this.serialized(entry, async () => {
-      const backend = await this.readBackend(scope, entry);
-      return backend.toolOutput(
+      await this.load(scope, entry);
+      return entry.backend.toolOutput(
         chatId,
         messageId,
         toolUseId,
@@ -4580,8 +4418,8 @@ export class ChatStateV2Repository {
     };
     const entry = this.entry(scope);
     return this.serialized(entry, async () => {
-      const backend = await this.readBackend(scope, entry);
-      return backend.content(request, signal);
+      await this.load(scope, entry);
+      return entry.backend.content(request, signal);
     });
   }
 
@@ -4595,8 +4433,8 @@ export class ChatStateV2Repository {
     };
     const entry = this.entry(scope);
     return this.serialized(entry, async () => {
-      const backend = await this.readBackend(scope, entry);
-      return backend.blocks(request, signal);
+      await this.load(scope, entry);
+      return entry.backend.blocks(request, signal);
     });
   }
 
@@ -4610,6 +4448,7 @@ export class ChatStateV2Repository {
     };
     const entry = this.entry(scope);
     return this.serialized(entry, async () => {
+      // A search cancelled while it queued never loads the scope.
       signal?.throwIfAborted();
       await this.load(scope, entry);
       signal?.throwIfAborted();
@@ -4650,8 +4489,8 @@ export class ChatStateV2Repository {
   ): Promise<ChatVisualReadResponse> {
     const entry = this.entry(scope);
     return this.serialized(entry, async () => {
-      const backend = await this.readBackend(scope, entry);
-      return backend.visual(
+      await this.load(scope, entry);
+      return entry.backend.visual(
         chatId,
         messageId,
         toolUseId,
@@ -4662,6 +4501,10 @@ export class ChatStateV2Repository {
       );
     });
   }
+  /** The scope lease ends after the immutable handles are registered. Search
+   * builds preview text outside it; deletion cancels handles without awaiting
+   * a consumer callback that may itself be awaiting deletion.
+   */
   public async consumeTranscriptPreview<T>(
     scope: ChatScopeKey,
     chatId: string,
@@ -4696,6 +4539,9 @@ export class ChatStateV2Repository {
       const preview = consumePinned
         ? await entry.backend.captureCommittedTranscriptPreview(chatId)
         : await entry.backend.captureTranscriptPreview(chatId);
+      // Registration owns close retries even when cancellation arrives while
+      // capture is awaiting the filesystem. A failed first close must remain
+      // visible to drain/deletion rather than orphaning open handles.
       entry.previewReaders.add(preview);
       if (
         !this.accepting ||
@@ -4749,6 +4595,11 @@ export class ChatStateV2Repository {
     return projected.value;
   }
 
+  /**
+   * The rows a chat's in-progress turn changed since transcript revision
+   * `since`, read from the delta journal in memory (chat search's
+   * incremental projection). Undefined when only a full read can answer.
+   */
   public async activeTurnDelta(
     scope: ChatScopeKey,
     chatId: string,
@@ -4783,15 +4634,15 @@ export class ChatStateV2Repository {
     });
   }
 
+  /** The desktop publishes the container only after this guarded payload is durable. */
   public async captureArchivedScope(
     scope: ChatScopeKey,
     workspaceRoot: string,
     append: boolean,
     missing: boolean,
     guard: ArchiveCaptureGuard,
-    destinationScopeId: string = scope.worktreeId,
   ): Promise<Pick<CanonicalChatState, 'tabsFile' | 'archivesFile'>> {
-    const store = this.stagedStorage(workspaceRoot, destinationScopeId);
+    const store = this.stagedStorage(workspaceRoot, scope.worktreeId);
     if (((await store.authority()) === 'v2') !== append)
       throw new Error('The archived capture changed before publication');
     guard.check();
@@ -4822,6 +4673,7 @@ export class ChatStateV2Repository {
         };
         await verifyEmpty();
         if (append) {
+          // Self-copy validates the published transcript closure without replacing it.
           await store.copyTo(store);
         } else {
           try {
@@ -4857,7 +4709,7 @@ export class ChatStateV2Repository {
           captureGuard,
         );
       }
-      saved = await this.readStagedScope(workspaceRoot, destinationScopeId);
+      saved = await this.readStagedScope(workspaceRoot, scope.worktreeId);
     } catch (error) {
       if (append && appendPublished) {
         let counts:
@@ -4869,7 +4721,9 @@ export class ChatStateV2Repository {
               store,
               this.writer,
             ).committedManifestCounts();
-          } catch {}
+          } catch {
+            // Best-effort projected count lookup; durable=true still holds.
+          }
         }
         throw new ChatArchiveAppendPublishedError(error, counts, appendDurable);
       }
@@ -4893,9 +4747,15 @@ export class ChatStateV2Repository {
     appendToPublishedCapture = false,
     guard?: ArchiveCaptureGuard,
   ): Promise<void> {
+    // Capture never re-admits a deleted scope: a retry must observe disposal.
     const entry = this.entry(scope, false);
     return this.serialized(entry, async () => {
+      // A committed capture may be the only surviving payload after deletion
+      // removed its live scope. A retry must not replace it with an empty one.
       const captured = (await destination.authority()) === 'v2';
+      // CAN-9637: once the caller's archive manifest is committed, cleanup
+      // may have wiped the live chats, so the capture is append-only. Load it
+      // first: that rolls forward an earlier append a crash interrupted.
       const capture =
         captured && appendToPublishedCapture
           ? new ChatStateV2Backend(destination, this.writer)
@@ -4929,11 +4789,14 @@ export class ChatStateV2Repository {
             current,
             guard,
           );
+          // Validate the capture's closure, as a reused capture is validated.
           await captureExecutor(destination, destination);
           return;
         }
         await captureExecutor(entry.store, destination);
       } finally {
+        // The capture is a private copy only this flow writes: its writer
+        // lock must not outlive it (CAN-6995).
         if (capture) {
           capture.releaseJournal();
           await releaseChatScopeWriterLock(destination.directory);
@@ -4942,10 +4805,16 @@ export class ChatStateV2Repository {
     });
   }
 
+  /**
+   * A staged directory's chat storage (CAN-9176 S15): a host-owned staging
+   * root the caller confined, holding one scope under `scopeId`. Hosts that
+   * never open the chat store themselves (the core daemon) reach it here.
+   */
   private stagedStorage(workspaceRoot: string, scopeId: string): ChatStorageV2 {
     return new ChatStorageV2(workspaceRoot, scopeId);
   }
 
+  /** Captures `scope` into a staged directory; returns the captured ids. */
   public async captureScopeToStaging(
     scope: ChatScopeKey,
     workspaceRoot: string,
@@ -4957,6 +4826,7 @@ export class ChatStateV2Repository {
     return new ChatStateV2Backend(destination, this.writer).state();
   }
 
+  /** A staged directory's chats, or undefined when it holds no v2 storage. */
   public async readStagedScope(
     workspaceRoot: string,
     scopeId: string,
@@ -4968,59 +4838,28 @@ export class ChatStateV2Repository {
     return new ChatStateV2Backend(source, this.writer).state();
   }
 
-  public async readArchivedScope(
-    workspaceRoot: string,
-    scopeId: string,
-  ): Promise<
-    Pick<CanonicalChatState, 'tabsFile' | 'archivesFile'> | undefined
-  > {
-    const source = this.stagedStorage(workspaceRoot, scopeId);
-    if ((await source.authority()) !== 'v2') return undefined;
-    return new ChatStateV2Backend(source, this.writer).committedState({
-      chatIds: [],
-    });
-  }
-
+  /** Imports chats from a staged directory into `scope` ({@link importScope}). */
   public async importStagedScope(
     scope: ChatScopeKey,
     workspaceRoot: string,
     scopeId: string,
-    metadata: CopiedChatFiles,
+    metadata: Pick<CanonicalChatState, 'tabsFile' | 'archivesFile'>,
     options: ChatStorageImportOptions = {},
-    guard: { readonly format4Destination?: ChatFormat4Destination } = {},
   ): Promise<void> {
     await this.importScope(
       scope,
       this.stagedStorage(workspaceRoot, scopeId),
       metadata,
       options,
-      { ...guard, refuseExistingIds: true, keepDestinationActivation: true },
+      { refuseExistingIds: true, keepDestinationActivation: true },
     );
-  }
-
-  private prepareImportedTabs(
-    scope: ChatScopeKey,
-    metadata: Pick<CanonicalChatState, 'tabsFile'>,
-    previous?: () => void,
-  ): (() => void) | undefined {
-    if (!this.options.prepareTabCreation) return previous;
-    const confirmed: Array<() => void> = [];
-    for (const tab of metadata.tabsFile.tabs) {
-      const applied = this.options.prepareTabCreation(scope, tab.id);
-      if (applied) confirmed.push(applied);
-    }
-    if (!confirmed.length) return previous;
-    return (): void => {
-      for (const apply of confirmed) apply();
-      previous?.();
-    };
   }
 
   private async importWithSandboxBindings(
     scope: ChatScopeKey,
     backend: ChatStateV2Backend,
     source: ChatStorageV2,
-    metadata: CopiedChatFiles,
+    metadata: Pick<CanonicalChatState, 'tabsFile' | 'archivesFile'>,
     options: ChatStorageImportOptions,
   ): Promise<V2Commit> {
     const indexes = await backend.load();
@@ -5043,12 +4882,12 @@ export class ChatStateV2Repository {
   public async importScope(
     scope: ChatScopeKey,
     source: ChatStorageV2,
-    metadata: CopiedChatFiles,
+    metadata: Pick<CanonicalChatState, 'tabsFile' | 'archivesFile'>,
     options: ChatStorageImportOptions = {},
     guard: {
       readonly refuseExistingIds?: boolean;
+      /** Under merge, {@link withDestinationActivation} (CAN-9176 S15). */
       readonly keepDestinationActivation?: boolean;
-      readonly format4Destination?: ChatFormat4Destination;
     } = {},
   ): Promise<void> {
     const entry = this.entry(scope);
@@ -5056,11 +4895,9 @@ export class ChatStateV2Repository {
       await this.assertWritableAdmitted(entry);
       await this.load(scope, entry);
       this.assertPresent(entry);
+      const journaled = entry.backend.isDeltaJournal();
       const current = await entry.backend.load();
-      const replay = current.recovery.mutationIds.includes(
-        options.mutationId ?? '',
-      );
-      if (!replay) {
+      if (!current.recovery.mutationIds.includes(options.mutationId ?? '')) {
         const incomingIds = new Set(
           [
             ...metadata.tabsFile.tabs,
@@ -5076,32 +4913,29 @@ export class ChatStateV2Repository {
             (!options.merge || incomingIds.has(tab.id)),
         );
         if (protectedTab) throw new PrimaryChatProtectedError('delete');
+        // A replay of a recorded import skips this, so it answers applied.
         const held = guard.refuseExistingIds
           ? heldChatIds(current, metadata)
           : [];
         if (held.length > 0) throw new ChatScopeChatExistsError(held);
-        await this.matchFormat4Source(source, entry, guard.format4Destination);
       }
-      const journaled = entry.backend.isDeltaJournal();
       const written =
         guard.keepDestinationActivation && options.merge
           ? withDestinationActivation(metadata, current.live)
           : metadata;
-      const onJournalDurable = replay
-        ? options.onJournalDurable
-        : this.prepareImportedTabs(scope, written, options.onJournalDurable);
       markImportedApprovalState(scope, written);
       const result = await this.importWithSandboxBindings(
         scope,
         entry.backend,
         source,
         written,
-        { ...options, onJournalDurable },
+        options,
       );
       if (result.applied) await this.requestArtifactMaintenance(entry);
       const imported = { ...result, ...scope };
       return {
         commit: imported,
+        // After commits whose group-committed publication is still queued.
         published:
           journaled && imported.applied
             ? this.reservePublication(entry, imported, undefined)
@@ -5113,6 +4947,13 @@ export class ChatStateV2Repository {
     else if (commit.applied) await this.publish(entry, commit);
   }
 
+  /**
+   * Why a write to `scope` must refuse as read-only, judged from its manifest
+   * alone before any write (CAN-9176 S15, CAN-6995 S6c-1): a scope below
+   * format 4 (or with no manifest yet) is `format_pending`, and a manifest
+   * that can't be read `unreadable`. Undefined when the scope is writable.
+   * Opens no scope entry.
+   */
   public async scopeReadOnlyReason(
     scope: ChatScopeKey,
   ): Promise<'format_pending' | 'unreadable' | undefined> {
@@ -5125,9 +4966,12 @@ export class ChatStateV2Repository {
     } catch {
       return 'unreadable';
     }
+    // Only a format 4 manifest is writable: a scope with no manifest is
+    // created, and legacy files migrate, below format 4 unless promoted.
     return format === 'v4' ? undefined : 'format_pending';
   }
 
+  /** A staged directory's storage format ({@link stagedStorage}). */
   public async stagedScopeFormat(
     workspaceRoot: string,
     scopeId: string,
@@ -5139,6 +4983,13 @@ export class ChatStateV2Repository {
     }
   }
 
+  /**
+   * A request-keyed copy's mutation id (CAN-9176 S15): the request alone
+   * (its key, both scopes' storage and the destination id mapping), never
+   * the source's contents. A host can ask {@link hasMutation} on the
+   * destination whether the request already applied without reading the
+   * source, which may since have been deleted or archived.
+   */
   public copyRequestMutationId(
     sourceScope: ChatScopeKey,
     destinationScope: ChatScopeKey,
@@ -5166,86 +5017,40 @@ export class ChatStateV2Repository {
       .digest('hex')}`;
   }
 
-  public async archiveHoldsEveryChat(
-    sourceScope: ChatScopeKey,
-    archiveScope: ChatScopeKey,
-    copyMessage: (message: PersistedChatMessage) => PersistedChatMessage,
-  ): Promise<boolean> {
-    const source = this.entry(sourceScope);
-    const archive = this.entry(archiveScope);
-    return this.serializedPair(source, archive, async () => {
-      await this.assertWritableAdmitted(archive);
-      await this.assertWritableAdmitted(source);
-      await this.load(sourceScope, source);
-      await this.load(archiveScope, archive);
-      await source.backend.flush();
-      if (
-        source.outOfLeaseReservations > 0 ||
-        hasUnsettledArchiveRuntime(await source.backend.load())
-      )
-        return false;
-      const held = await archive.backend.state({ chatIds: [] });
-      const copies = new Map(
-        held.archivesFile.archived.map(({ tab }) => [tab.id, tab]),
-      );
-      const current = await source.backend.state({ chatIds: [] });
-      const pairs: { tab: PersistedChatTab; copy: PersistedChatTab }[] = [];
-      for (const tab of [
-        ...current.tabsFile.tabs,
-        ...current.archivesFile.archived.map((entry) => entry.tab),
-      ]) {
-        if (tab.kind === 'file') continue;
-        const copy = copies.get(tab.id);
-        if (copy?.readOnly !== true) return false;
-        pairs.push({ tab, copy });
-      }
-      for (const { tab, copy } of pairs)
-        if (
-          (await chatContentDigest(source.backend, tab, copyMessage)) !==
-          (await chatContentDigest(archive.backend, copy))
-        )
-          return false;
-      return pairs.length > 0;
-    });
-  }
-
+  /** Copy selected chats under both scope leases in a stable order. This also
+   * supports resumable startup splits without ever serializing sibling bodies.
+   */
   public async copyChats(
     sourceScope: ChatScopeKey,
     destinationScope: ChatScopeKey,
-    metadata: CopiedChatFiles,
+    metadata: Pick<CanonicalChatState, 'tabsFile' | 'archivesFile'>,
     sourceChatIds?: Readonly<Record<string, string>>,
     transformMessage?: ChatStorageImportOptions['transformMessage'],
     throughMessageIds?: ChatStorageImportOptions['throughMessageIds'],
-    beforePublish?: (
-      sourceTabs: readonly (Pick<
-        PersistedChatTab,
-        'id' | 'approvalMode' | 'unacceptedTurnEnds' | 'turnEnds'
-      > & {
-        readonly transcript: {
-          readonly hasActiveSidecar: boolean;
-          readonly hasOrdinaryActiveRows?: boolean;
-        };
-      })[],
-      source: {
-        readonly runtimeByChatId: CanonicalChatState['runtimeByChatId'];
-        readonly turnLaunchAttempts: unknown;
-      },
-    ) => void,
+    beforePublish?: ChatStorageImportOptions['beforePublish'],
     preparePublish?: ChatStorageImportOptions['preparePublish'],
     purpose: 'fork' | 'move' = 'move',
     guard: {
       readonly refuseExistingIds?: boolean;
+      /**
+       * The request this copy answers (CAN-9176 S15). Mixed into the copy's
+       * mutation id, so a retry of the same request replays it while a new
+       * request (a copy again after the first was deleted) writes.
+       */
       readonly requestKey?: string;
-      readonly keepDestinationActivation?: boolean | 'prefer-existing';
-      readonly format4Destination?: ChatFormat4Destination;
+      /** {@link withDestinationActivation} (CAN-9176 S15); a copy merges. */
+      readonly keepDestinationActivation?: boolean;
     } = {},
   ): Promise<void> {
     const source = this.entry(sourceScope);
     const destination = this.entry(destinationScope);
-    const { commit, published } = await this.serializedPair(
-      source,
-      destination,
-      async () => {
+    if (source === destination)
+      throw new Error('Cross-scope copy requires distinct scopes');
+    const ordered = [source, destination].sort((a, b) =>
+      a.store.directory.localeCompare(b.store.directory),
+    );
+    const { commit, published } = await this.serialized(ordered[0], () =>
+      this.serialized(ordered[1], async () => {
         await this.assertWritableAdmitted(destination);
         await this.assertWritableAdmitted(source);
         await this.load(sourceScope, source);
@@ -5282,6 +5087,7 @@ export class ChatStateV2Repository {
             isPrimaryProtectedTab(destinationScope, tab),
         );
         if (protectedDestination) throw new PrimaryChatProtectedError('delete');
+        const journaled = destination.backend.isDeltaJournal();
         await source.backend.flush();
         const indexes = await source.backend.load();
         const tabs = [
@@ -5317,75 +5123,14 @@ export class ChatStateV2Repository {
               },
             };
           });
-        const captured = new Map<string, TranscriptStreamDescriptor[]>();
         const streamIdentity =
           (await source.store.format()) === 'v4'
             ? await capturedStreamIdentity(
                 join(source.store.directory, 'transcripts'),
                 source.backend.storage.transcripts,
                 streamParents,
-                (id, descriptor) => {
-                  const streams = captured.get(id) ?? [];
-                  streams.push(descriptor);
-                  captured.set(id, streams);
-                },
               )
             : [];
-        const pending = new Map<string, CopySource>();
-        for (const tab of tabs) {
-          const from: CopySource | undefined = tab.adhocMigrationSource;
-          if (from?.tabSha256 === 'pending') pending.set(tab.id, from);
-        }
-        const copyingAdhocStreams = Array.from(pending.keys()).some((id) =>
-          captured.has(id),
-        );
-        const verifyCopies = async (): Promise<void> => {
-          if (source.outOfLeaseReservations)
-            throw new Error(
-              'Migration cannot verify a pending delegation append',
-            );
-          const log = source.backend.storage.transcripts;
-          for (const parent of streamParents) {
-            const { sourceChatId, targetChatId } = parent;
-            const from = pending.get(targetChatId);
-            if (!from) continue;
-            const streams = captured.get(targetChatId) ?? [];
-            const legacyRuns = new Map<string, DelegationRun>();
-            const targets = await keptStreamTargets(log, parent, legacyRuns);
-            const stagedVersion = legacyRuns.size
-              ? await adhocStreamVersion(
-                  streams,
-                  legacyRuns,
-                  destination.backend.storage.transcripts.delegations,
-                  targetChatId,
-                )
-              : from.streamVersion;
-            const missing: DelegationRun[] = [];
-            const sourceVersion = await adhocStreamVersion(
-              streams,
-              legacyRuns,
-              log.delegations,
-              sourceChatId,
-              missing,
-            );
-            if (
-              targets.length !== streams.length ||
-              stagedVersion !== sourceVersion ||
-              sourceVersion !== from.streamVersion
-            )
-              throw new Error(
-                'Migration child transcripts changed during copy',
-              );
-            if (missing.length)
-              await verifyAdhocRuns(
-                sourceScope,
-                destination,
-                retainedTabs(destinationIndexes),
-                { missingRuns: new Map([[sourceChatId, missing]]) },
-              );
-          }
-          await preparePublish?.();
-        };
         const legacyIdentity = [
           source.store.directory,
           ids,
@@ -5399,6 +5144,9 @@ export class ChatStateV2Repository {
               streamIdentity,
             ])
           : JSON.stringify(legacyIdentity);
+        // A request-keyed copy is identified by the request alone (its key,
+        // scopes and id mapping), never by the source's current contents,
+        // so a retry replays even after the source transcript advanced.
         const mutationId =
           guard.requestKey === undefined
             ? `copy:${createHash('sha256').update(sourceIdentity).digest('hex')}`
@@ -5410,38 +5158,26 @@ export class ChatStateV2Repository {
                 sourceChatIds,
                 throughMessageIds,
               );
-        const replay =
-          destinationIndexes.recovery.mutationIds.includes(mutationId);
-        if (!replay) {
-          const held = guard.refuseExistingIds
-            ? heldChatIds(destinationIndexes, metadata)
-            : [];
+        // The opt-in never-overwrite backstop, under both leases; a replay
+        // of a recorded copy (the same request, with requestKey) skips it,
+        // so it answers applied.
+        if (
+          guard.refuseExistingIds &&
+          !destinationIndexes.recovery.mutationIds.includes(mutationId)
+        ) {
+          const held = heldChatIds(destinationIndexes, metadata);
           if (held.length > 0) throw new ChatScopeChatExistsError(held);
-          await this.matchFormat4Source(
-            source.store,
-            destination,
-            guard.format4Destination ??
-              (copyingAdhocStreams ? 'any' : undefined),
-          );
         }
-        const journaled = destination.backend.isDeltaJournal();
         const result = await this.importWithSandboxBindings(
           destinationScope,
           destination.backend,
           source.store,
           guard.keepDestinationActivation
-            ? withDestinationActivation(
-                metadata,
-                destinationIndexes.live,
-                guard.keepDestinationActivation === 'prefer-existing',
-              )
+            ? withDestinationActivation(metadata, destinationIndexes.live)
             : metadata,
           {
             merge: true,
             mutationId,
-            onJournalDurable: replay
-              ? undefined
-              : this.prepareImportedTabs(destinationScope, metadata),
             sourceChatIds,
             settleFork: sourceChatIds !== undefined,
             readOnlyArchive:
@@ -5454,15 +5190,8 @@ export class ChatStateV2Repository {
               metadata.archivesFile.archived.every(({ tab }) => tab.readOnly),
             transformMessage,
             throughMessageIds,
-            preparePublish: pending.size ? verifyCopies : preparePublish,
-            beforePublish:
-              beforePublish === undefined
-                ? undefined
-                : (): void =>
-                    beforePublish(entries, {
-                      runtimeByChatId: indexes.live.runtimeByChatId,
-                      turnLaunchAttempts: indexes.recovery.turnLaunchAttempts,
-                    }),
+            preparePublish,
+            beforePublish,
           },
         );
         if (result.applied)
@@ -5470,12 +5199,13 @@ export class ChatStateV2Repository {
         const copied = { ...result, ...destinationScope };
         return {
           commit: copied,
+          // After commits whose group-committed publication is still queued.
           published:
             journaled && copied.applied
               ? this.reservePublication(destination, copied, undefined)
               : undefined,
         };
-      },
+      }),
     );
     this.scheduleJournalWork(source);
     this.scheduleJournalWork(destination);
@@ -5483,12 +5213,13 @@ export class ChatStateV2Repository {
     else if (commit.applied) await this.publish(destination, commit);
   }
 
+  /** Explicit import/compatibility command; omitted history is never deletion.
+   * Only an authoritative restore may replace existing transcript contents.
+   */
   public async replaceCompatibilityTabs(
     scope: ChatScopeKey,
     incoming: ChatTabsFile,
     options: {
-      expectedRevision?: number;
-      protectAdhocCopies?: AdhocCopyRemoval;
       changedTabIds?: readonly string[];
       removedTabIds?: readonly string[];
       activeTabId?: string;
@@ -5503,9 +5234,6 @@ export class ChatStateV2Repository {
       ) => ChatCoreMutation[];
     } = {},
   ): Promise<CanonicalChatState> {
-    const protectedCopies = options.protectAdhocCopies
-      ? new Set<string>()
-      : undefined;
     const commit = await this.transactWith(
       scope,
       (current, revision, context) => {
@@ -5613,14 +5341,9 @@ export class ChatStateV2Repository {
         const removed = new Set(options.removedTabIds ?? []);
         if (authoritative || (!changed && fresh))
           for (const id of Array.from(remaining)) removed.add(id);
-        for (const id of Array.from(removed)) {
-          if (protectedCopies?.has(id)) {
-            if (options.protectAdhocCopies?.undo) continue;
-            throw new Error('Migration copy changed during removal');
-          }
+        for (const id of Array.from(removed))
           if (current.tabsFile.tabs.some((tab) => tab.id === id))
             mutations.push({ type: 'tab.removed', tabId: id });
-        }
         if (authoritative || (!changed && fresh)) {
           const order = incoming.tabs
             .map((tab) => tab.id)
@@ -5649,10 +5372,6 @@ export class ChatStateV2Repository {
           for (const question of incoming.pendingQuestions ?? [])
             mutations.push({ type: 'pending_question.upserted', question });
         } else if (options.activeTabId !== undefined) {
-          const retained = (id: string): boolean =>
-            removed.has(id) && protectedCopies?.has(id) === true;
-          if (retained(current.tabsFile.activeTabId)) return mutations;
-          const remembered = current.tabsFile.lastActiveEditableChatId;
           const activeTabExists = incoming.tabs.some(
             (tab) =>
               tab.id === options.activeTabId &&
@@ -5663,10 +5382,7 @@ export class ChatStateV2Repository {
           mutations.push({
             type: 'tab.active_changed',
             activeTabId: options.activeTabId,
-            lastActiveEditableChatId:
-              remembered && retained(remembered)
-                ? remembered
-                : incoming.lastActiveEditableChatId,
+            lastActiveEditableChatId: incoming.lastActiveEditableChatId,
             lastActiveChatProvider: incoming.lastActiveChatProvider,
           });
         }
@@ -5674,14 +5390,8 @@ export class ChatStateV2Repository {
       },
       {
         source: options.source ?? 'import',
-        expectedRevision: options.expectedRevision,
         mutationId: options.mutationId,
         fullTranscript: options.authoritative,
-        adhocMigration: protectedCopies &&
-          options.protectAdhocCopies && {
-            protectedCopies,
-            removal: options.protectAdhocCopies,
-          },
         ...(options.authoritative
           ? { chatIds: incoming.tabs.map((tab) => tab.id) }
           : {}),
@@ -5698,10 +5408,12 @@ export class ChatStateV2Repository {
   ): Promise<void> {
     const entry = this.entry(scope);
     await this.serialized(entry, async () => {
-      if (options.allowDuringScopeDeletion && this.deletedWhileServing(entry))
-        return;
-      await this.assertWritesOpen(entry, options.allowDuringScopeDeletion);
+      await this.assertWritableAdmitted(
+        entry,
+        options.allowDuringScopeDeletion,
+      );
       await this.load(scope, entry);
+      // An absent scope has nothing to flush; creating storage is not a flush.
       if (entry.absent) return;
       await entry.backend.flush();
       if (entry.backend.pendingJournalRecords() === 0)
@@ -5722,10 +5434,13 @@ export class ChatStateV2Repository {
       await this.serialized(entry, async () => {
         try {
           await this.closePreviewReaders(entry);
-        } catch {}
+        } catch {
+          // Close failures retain readers for drain/retry and emit diagnostics.
+        }
         try {
           await entry.backend.disposeArtifactMaintenance();
         } catch (error) {
+          // A derived close failure is reported, but cannot skip deletion.
           this.recordArtifactMaintenanceFailure(entry, '', error);
         }
       });
@@ -5737,6 +5452,11 @@ export class ChatStateV2Repository {
       this.restartIdleUnloadTimer(entry);
     }
   }
+  /**
+   * `onAuthorityRemoved` runs once the live manifest is unlinked: a failure
+   * before it leaves the scope intact, while one after it may leave only an
+   * unselected orphan.
+   */
   public async deleteEmptyScope(
     scope: ChatScopeKey,
     options?: { onAuthorityRemoved?: () => void },
@@ -5756,9 +5476,12 @@ export class ChatStateV2Repository {
         throw new Error(
           'Chat scope must be semantically empty before deleting sidecars',
         );
+      // Deleting is writing: admit first, so a refusal leaves the scope
+      // untouched and usable, and another process's writer is never
+      // mid-write in what this removes (CAN-6995).
       await admitChatStorageWriter(entry.store.directory, this.writer);
-      await assertPathConfined(entry.store.manifestPath);
-      await assertPathConfined(entry.store.directory);
+      // Legacy files go before authority, so a deleted scope never reopens
+      // from them; a file that can't go safely keeps the scope.
       await entry.store.removeLegacyFilesForDeletion();
       this.cancelArtifactMaintenance(entry);
       this.clearJournalIdleTimer(entry);
@@ -5766,31 +5489,26 @@ export class ChatStateV2Repository {
       await entry.backend.disposeArtifactMaintenance();
       entry.lifecycle = 'draining';
       try {
-        await entry.store.files.rm(entry.store.manifestPath, { force: true });
+        // Empty metadata is already durable. Removing authority first ensures a
+        // crash can leave only an unselected orphan, never a missing live log.
+        await rm(entry.store.manifestPath, { force: true });
         options?.onAuthorityRemoved?.();
         await syncDeletionParent(entry.store.manifestPath);
-        await entry.store.files.rm(entry.store.directory, {
-          recursive: true,
-          force: true,
-        });
+        await rm(entry.store.directory, { recursive: true, force: true });
         await syncDeletionParent(entry.store.directory);
+        // The scope is gone; its cross-process writer lock and lock file go
+        // with it, so a deleted scope leaves no file behind.
         await removeChatScopeWriterLock(entry.store.directory);
       } catch (error) {
+        // A removal that stopped part way (a Windows sharing violation on
+        // the directory) leaves at most an unselected orphan. Read the scope
+        // from disk again, so a retry under the same fence resumes the
+        // removal instead of meeting a draining scope (CAN-9912 S27b).
         this.resetInterruptedDeletion(entry);
         throw error;
       }
       entry.visualStaging = undefined;
       entry.lifecycle = 'disposed';
-      entry.deleted = true;
-      const row =
-        this.writer.writerPrincipal === 'daemon'
-          ? this.cachedWorktreeRow(entry.scope)
-          : undefined;
-      if (row)
-        this.wipedStorageRows.set(
-          entry.store.directory,
-          worktreeRowIdentity(row),
-        );
     });
   }
 
@@ -5839,7 +5557,9 @@ export class ChatStateV2Repository {
       }
       try {
         await this.runArtifactMaintenanceChunk(entry);
-      } catch {}
+      } catch {
+        /* Recorded by the chunk. */
+      }
       let closeError: unknown;
       try {
         await entry.backend.disposeArtifactMaintenance();
@@ -5855,6 +5575,9 @@ export class ChatStateV2Repository {
       return true;
     });
   }
+  /** The deliberate retry boundary for a cached recovery failure: drops the
+   * failed entry so the next access re-runs migration and load from disk.
+   */
   public async releaseScope(scope: ChatScopeKey): Promise<boolean> {
     const directory = ChatStorageV2.fromLegacyPaths(
       this.resolve(scope),
@@ -5872,7 +5595,7 @@ export class ChatStateV2Repository {
     if (this.scopes.get(directory) === entry) this.scopes.delete(directory);
     return true;
   }
-  public async drainAll(signal?: AbortSignal): Promise<void> {
+  public async drainAll(): Promise<void> {
     this.accepting = false;
     await this.visualStagingSweep.stop();
     for (const entry of Array.from(this.scopes.values())) {
@@ -5880,15 +5603,18 @@ export class ChatStateV2Repository {
       this.clearIdleUnloadTimer(entry);
       this.clearJournalIdleTimer(entry);
     }
+    // A sweep stops at its next scope; the one it is sweeping finishes.
     await Promise.allSettled(Array.from(this.sweeps));
     const outcomes = await Promise.allSettled(
       Array.from(this.scopes.values()).map((entry) =>
         this.serialized(entry, async () => {
           if (entry.lifecycle === 'ready' || entry.lifecycle === 'draining') {
-            if (entry.lifecycle === 'ready' && !signal?.aborted) {
+            if (entry.lifecycle === 'ready') {
               try {
                 await this.runArtifactMaintenanceChunk(entry);
-              } catch {}
+              } catch {
+                /* Recorded by the chunk. */
+              }
             }
             entry.lifecycle = 'draining';
             let closeError: unknown;
@@ -5903,7 +5629,7 @@ export class ChatStateV2Repository {
               closeError ??= error;
               this.recordArtifactMaintenanceFailure(entry, '', error);
             }
-            if (!signal?.aborted) await entry.backend.flush();
+            await entry.backend.flush();
             if (closeError) throw errorFromUnknown(closeError);
             entry.visualStaging = undefined;
             entry.lifecycle = 'disposed';
@@ -5927,6 +5653,18 @@ export class ChatStateV2Repository {
       )?.lifecycle ?? 'unloaded'
     );
   }
+  /**
+   * The background format 4 sweep's admission (CAN-7178). It never waits
+   * behind another holder: a scope another window, turn or operation holds
+   * or has queued is `held`, decided in the same synchronous step that takes
+   * the lease, so nothing can attach between the check and the admission.
+   * Once admitted it loads the scope exactly as any open does, which runs
+   * legacy migration and promotion. It then lets the cleanup that load
+   * queued finish and unloads the scope only as the idle unload would: a
+   * window, turn or operation that attached meanwhile keeps it loaded.
+   * `admit` is asked again under the lease, just before the load, so a
+   * condition the sweep checked earlier still holds when the load begins.
+   */
   public async sweepFormat4(
     scope: ChatScopeKey,
     {
@@ -5935,7 +5673,15 @@ export class ChatStateV2Repository {
       afterFailedLegacyLoad,
     }: {
       admit?: () => boolean;
+      /**
+       * Runs under the lease just before a legacy scope's load; true when it
+       * set legacy files aside (CAN-7851).
+       */
       beforeLegacyLoad?: (paths: LegacyChatScopePaths) => Promise<boolean>;
+      /**
+       * Asked after a legacy scope's load fails: a fingerprint when its
+       * snapshots can't be recovered by any reader (CAN-7851).
+       */
       afterFailedLegacyLoad?: (
         paths: LegacyChatScopePaths,
       ) => Promise<string | undefined>;
@@ -5952,6 +5698,7 @@ export class ChatStateV2Repository {
       }
   > {
     const held = { outcome: 'held' } as const;
+    // The sweep alone promotes a viewer scope; an open never does.
     const viewer = scope.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID;
     if (!this.accepting || (!viewer && !this.promotable(scope))) return held;
     const directory = ChatStorageV2.fromLegacyPaths(
@@ -5963,6 +5710,10 @@ export class ChatStateV2Repository {
       existing.inFlightTurns === 0 &&
       existing.deleting === 0 &&
       existing.loading === undefined;
+    // A load that already failed with a cached error fails again, so the
+    // sweep counts it and backs off; residency doesn't make it held. A caller
+    // that asks about unrecoverable legacy files (CAN-7851) releases a cached
+    // failure first, so its hooks see a fresh load, as after its own failure.
     if (
       quiet &&
       existing.lifecycle === 'recovery_error' &&
@@ -5988,6 +5739,7 @@ export class ChatStateV2Repository {
       return held;
     let loadedHere = false;
     const result = await this.serialized(entry, async () => {
+      // Another holder queued behind the admission: let it go first.
       if (
         entry.inFlightTurns !== 1 ||
         (entry.lifecycle !== 'unloaded' && entry.lifecycle !== 'recovery_error')
@@ -5995,6 +5747,7 @@ export class ChatStateV2Repository {
         return held;
       let before: Awaited<ReturnType<ChatStorageV2['format']>>;
       try {
+        // The format read below opens the manifest before any load guard.
         if (this.botScopeNeedsGuard(scope, entry))
           await this.guardBotScope(scope, entry);
         before = await entry.store.format();
@@ -6009,6 +5762,7 @@ export class ChatStateV2Repository {
       entry.sweepLoading = true;
       try {
         await this.load(scope, entry);
+        // A failed reopen becomes a load error here, as it does for an open.
         if (viewer) await this.reconcileFormat(entry, { includeViewer: true });
       } catch (cause) {
         const unrecoverable =
@@ -6032,6 +5786,8 @@ export class ChatStateV2Repository {
         ? ({ outcome: 'failed' } as const)
         : ({ outcome: 'withheld' } as const);
     });
+    // A failed load the sweep made is released, so a later offer or open
+    // loads it afresh instead of meeting the sweep's cached failure.
     if (loadedHere && entry.lifecycle === 'recovery_error')
       await this.releaseScope(scope).catch(() => false);
     else if (loadedHere) {
@@ -6079,6 +5835,7 @@ export class ChatStateV2Repository {
   }
 }
 
+/** Port-only child methods normalize settled content; public core reads are unchanged. */
 function normalizedChildPin(
   descriptor: TranscriptStreamDescriptor | undefined,
   pin: number,
@@ -6114,6 +5871,9 @@ function normalizedChildPin(
 
 type CaptureIndexes = Awaited<ReturnType<ChatStateV2Backend['load']>>;
 
+/** The same chat content in a capture and its live scope: the byte-copied
+ * stored descriptor is unchanged, or both hold the same committed hash chain
+ * with nothing outside it (no active sidecar). Never a per-process token. */
 function sameStoredTranscript(
   captured: TranscriptDescriptor,
   live: TranscriptDescriptor,
@@ -6129,6 +5889,15 @@ function sameStoredTranscript(
   );
 }
 
+/**
+ * CAN-9637: appends a live scope to a committed archive capture. It never
+ * deletes, overwrites or re-keys a captured chat; the merge import itself
+ * refuses an existing id. A live chat captured with the same stored content
+ * is skipped. One whose content differs is kept beside the captured version
+ * under an id derived from its stored version, so both survive. Each chat is
+ * keyed by its live stored version. The key is recorded in the
+ * capture, so a retry skips a version it already appended.
+ */
 async function appendToCapture(
   capture: ChatStateV2Backend,
   liveStore: ChatStorageV2,
@@ -6136,6 +5905,9 @@ async function appendToCapture(
   liveIndexes: CaptureIndexes,
   guard?: ArchiveCaptureGuard,
 ): Promise<void> {
+  // Always validate the live source runtime before deduplication so a retry
+  // whose transcripts already match cannot skip checking persisted active turns
+  // or admitting/dispatching queued sends.
   if (
     guard
       ? hasUnsettledArchiveRuntime(liveIndexes)
@@ -6157,21 +5929,25 @@ async function appendToCapture(
       ...liveIndexes.archive.archived.map((entry) => entry.tab),
     ].map((tab) => [tab.id, tab]),
   );
+  // The capture keeps its own file-level fields. The merge already keeps its
+  // pending questions, so passing them again would double them.
   const { tabsFile, archivesFile } = await capture.state();
   const fileFields = { ...tabsFile };
   Reflect.deleteProperty(fileFields, 'pendingQuestions');
+  // Plan the same deduplication and re-keying used for import before the
+  // first write, so an oversized retry cannot partly append to an archive.
   const planned: Array<{
-    tabs: CopiedChatTab[];
-    archived: CopiedChatFiles['archivesFile']['archived'];
+    tabs: PersistedChatTab[];
+    archived: typeof archivesFile.archived;
     id: string;
     sourceId: string;
     mutationId: string;
   }> = [];
   const append = (
     tab: PersistedChatTab,
-    place: (appended: CopiedChatTab) => {
-      tabs: CopiedChatTab[];
-      archived: CopiedChatFiles['archivesFile']['archived'];
+    place: (appended: PersistedChatTab) => {
+      tabs: PersistedChatTab[];
+      archived: typeof archivesFile.archived;
     },
   ): void => {
     const descriptor = liveEntries.get(tab.id)?.transcript;
@@ -6190,7 +5966,9 @@ async function appendToCapture(
       return;
     const id = existing ? `${tab.id}-r${key.slice(0, 12)}` : tab.id;
     if (captured.has(id)) return;
-    const appended: CopiedChatTab = { ...stripPendingBind(tab), id };
+    // Both copies may name one provider session; restore forks each
+    // restored session, so neither resumes the other's.
+    const appended: PersistedChatTab = { ...tab, id };
     const { tabs, archived } = place(appended);
     planned.push({ tabs, archived, id, sourceId: tab.id, mutationId });
     captured.set(id, { ...appended, transcript: descriptor });
@@ -6205,6 +5983,9 @@ async function appendToCapture(
     }));
   guard?.checkCount(captured.size);
   if (guard && planned.length) {
+    // All retry payloads are staged under one row journal. Its selecting
+    // rename checks the lease synchronously after the last temporary write.
+    // No earlier chat can become visible if staging a later one fails.
     guard.check();
     await capture.importScope(
       liveStore,
@@ -6246,6 +6027,12 @@ async function appendToCapture(
     );
 }
 
+/**
+ * Reads archived chat metadata for indexing from either legacy v1 files or
+ * v2 indexes without migrating or mutating the scope. Re-checks storage
+ * authority after reading legacy so a concurrent v1->v2 promotion falls
+ * through to the v2 index instead of returning an empty legacy read.
+ */
 export async function readChatArchiveIndexFromPaths(
   paths: { tabs: string; archives: string; journal: string },
   readLegacy: (
@@ -6267,9 +6054,16 @@ export async function readChatArchiveIndexFromPaths(
   };
 }
 
+/** One archived chat's committed V2 entry, transcript included. */
 export type ChatArchivedEntryOfDirectory =
   CanonicalChatState['archivesFile']['archived'][number];
 
+/**
+ * Reads one archived chat's committed V2 entry from its own storage directory.
+ * Undefined when the directory is not V2-authoritative or holds no archived
+ * entry for the chat. Keeps store construction inside core-runtime so hosts
+ * (core daemon, desktop CLI) never import the desktop chat store.
+ */
 export async function readChatArchivedEntryOfDirectory(
   directory: string,
   chatId: string,
@@ -6286,6 +6080,14 @@ export async function readChatArchivedEntryOfDirectory(
   return state.archivesFile.archived.find((entry) => entry.tab.id === chatId);
 }
 
+/**
+ * Every committed chat, live and archived, of one storage directory whose
+ * scope id is `scopeId` (CAN-9199 B2: an archived container), transcripts
+ * included; or, with `selection`, only what it selects (CAN-9908: one
+ * archived chat's page). Read-only through the lease-free committed view:
+ * nothing is migrated, leased or repaired. Undefined when the directory is
+ * not V2-authoritative. Keeps store construction inside core-runtime (S4).
+ */
 export async function readCommittedChatStateOfDirectory(
   directory: string,
   scopeId: string,
@@ -6311,6 +6113,11 @@ export async function readCommittedChatStateOfDirectory(
   });
 }
 
+/**
+ * Read-only committed chat/archive counts of one storage directory (including
+ * an unapplied `metadata-journal.jsonl` transaction), taking no writer lock.
+ * Undefined when the directory is not V2-authoritative.
+ */
 export async function readCommittedChatCountsOfDirectory(
   directory: string,
   scopeId: string,
@@ -6338,87 +6145,10 @@ export async function readCommittedChatCountsOfDirectory(
   return backend.committedManifestCounts();
 }
 
-export type ReadOnlyChats = Pick<
-  ChatStateV2Backend,
-  | 'page'
-  | 'blocks'
-  | 'visual'
-  | 'toolOutput'
-  | 'content'
-  | 'readDelegationItems'
->;
-
-export type ReadOnlyChatDirectory =
-  | { readonly kind: 'open'; readonly chats: ReadOnlyChats }
-  | { readonly kind: 'legacy' }
-  | { readonly kind: 'unsettled' };
-
-export async function openReadOnlyChatDirectory(
-  directory: string,
-  scopeId: string,
-  legacy: LegacyChatScopePaths,
-  ownershipRows: readonly StorageOwnershipRow[],
-): Promise<ReadOnlyChatDirectory> {
-  const store = new ChatStorageV2(directory, scopeId, [
-    legacy.tabs,
-    legacy.archives,
-    legacy.journal,
-  ]);
-  if ((await store.authority()) !== 'v2') return { kind: 'legacy' };
-  const backend = new ChatStateV2Backend(store, {
-    writerPrincipal: 'daemon',
-    ownershipRows,
-    readOnly: true,
-  });
-  try {
-    await backend.revision();
-  } catch (error) {
-    if (error instanceof ChatStorageUnsettledError)
-      return { kind: 'unsettled' };
-    throw error;
-  }
-  return {
-    kind: 'open',
-    chats: {
-      page: backend.page.bind(backend),
-      blocks: backend.blocks.bind(backend),
-      visual: backend.visual.bind(backend),
-      toolOutput: backend.toolOutput.bind(backend),
-      content: backend.content.bind(backend),
-      readDelegationItems: backend.readDelegationItems.bind(backend),
-    },
-  };
-}
-
-export async function readOnlyChatDirectoryStamp(
-  directory: string,
-  scopeId: string,
-): Promise<string> {
-  const { directory: storage, manifestPath } = new ChatStorageV2(
-    directory,
-    scopeId,
-  );
-  const stamps = await Promise.all(
-    [
-      manifestPath,
-      join(storage, 'live-index.json'),
-      join(storage, 'archive-index.json'),
-      join(storage, 'metadata-journal.jsonl'),
-    ].map(async (path) => {
-      try {
-        const info = await confinedFsFor(dirname(path)).stat(path, {
-          bigint: true,
-        });
-        return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`;
-      } catch (error) {
-        if (isErrnoException(error) && error.code === 'ENOENT') return '';
-        throw error;
-      }
-    }),
-  );
-  return stamps.join('|');
-}
-
+/**
+ * Migrates one directory's legacy (v1) chat files to V2 storage under
+ * `scopeId`, for hosts that may not import the desktop chat store (S4).
+ */
 export async function migrateLegacyChatDirectory(
   directory: string,
   scopeId: string,

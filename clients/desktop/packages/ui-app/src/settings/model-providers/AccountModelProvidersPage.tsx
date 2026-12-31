@@ -15,9 +15,16 @@ import {
 } from './use-provider-keys';
 import { ModelProvidersHeader } from './model-providers-skeleton';
 
+/**
+ * The person's own Anthropic and OpenAI API keys for cloud chats: the API
+ * keys section of Cloud chats. Each key is write-only; the section shows only
+ * its state and last four characters. Saves send the revision the section
+ * last saw, so a key changed in another tab is refused instead of overwritten.
+ */
 export function ProviderKeysSection({
   keys,
 }: {
+  /** The key status the page data carried. */
   readonly keys: readonly ProviderKeyStatus[];
 }): JSX.Element {
   const client = useSettingsProviderKeysClient();
@@ -49,6 +56,12 @@ export function ProviderKeysSection({
   );
 }
 
+/**
+ * `/account/model-providers`, from before Model providers became the API
+ * keys section of Cloud chats. Both hosts now open Cloud chats for it; a
+ * server still answers its page data for older desktops, so the registry
+ * keeps a page for the kind.
+ */
 export function AccountModelProvidersPage({
   page,
 }: SettingsPageProps<'account.model-providers'>): JSX.Element {

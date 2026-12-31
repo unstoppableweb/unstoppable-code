@@ -22,6 +22,15 @@ import {
 } from '../canopy-runtime/electron-daemon-connection';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 
+/*
+ * CAN-9907 L0 D1: Electron main's client for the organization project
+ * setup's bound workspace creates (`core.workspace.bound.create`). core-daemon
+ * decides and commits them; main keeps no create of its own for a bound
+ * single-repo or multi-repo setup, so a daemon that cannot be reached is a
+ * typed `unavailable` failure, never an in-process write.
+ */
+
+/** Every desktop platform sends bound creates to core-daemon. */
 export const DAEMON_WORKSPACE_BOUND_CREATE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -34,6 +43,7 @@ export const DAEMON_WORKSPACE_BOUND_CREATE_CLIENT_ID =
   'electron-main:workspace-bound-create';
 
 const OPERATION = 'core.workspace.bound.create' as const;
+/** Identity probes run Git per indexed single-repo checkout. */
 const CREATE_DEADLINE_MS = 120_000;
 
 type BoundCreateConnection = Awaited<
@@ -44,6 +54,7 @@ type BoundCreateClient = Pick<
   'instruction' | 'manifest' | 'signal'
 >;
 
+/** Injected by the route suite only. */
 export interface WorkspaceBoundCreateRouteDeps {
   readonly os?: () => PlatformOperatingSystem;
   readonly isLatched?: () => boolean;
@@ -92,6 +103,7 @@ function isLapsedLease(error: unknown): boolean {
   );
 }
 
+/** Whether a refusal says the id or checkout belongs to something else. */
 export function isBoundCreateIdentityInUse(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError &&
@@ -99,6 +111,7 @@ export function isBoundCreateIdentityInUse(error: unknown): boolean {
   );
 }
 
+/** `core.workspace.bound.create` on core-daemon. */
 export async function createBoundWorkspaceOnDaemon(
   params: CoreWorkspaceBoundCreateParams,
   deps: WorkspaceBoundCreateRouteDeps = {},
@@ -111,6 +124,7 @@ export async function createBoundWorkspaceOnDaemon(
   if (latched()) throw unavailableBoundCreateError();
   try {
     const client = await (deps.getClient ?? acquireClient)();
+    // A daemon that does not offer the create decides nothing here.
     if (!client.manifest.has('operations', OPERATION))
       throw unavailableBoundCreateError();
     try {

@@ -1,5 +1,6 @@
 import { sourceChangeGit } from '../canopy-runtime/worker-git-worktree-adapter';
 import {
+  CoreWorkspaceSourceRepoInitializeResultSchema,
   WORKER_GIT_GRANTS,
   type CoreWorkspaceSourceChangesApplyParams,
   type CoreWorkspaceSourceChangesApplyResult,
@@ -55,7 +56,10 @@ import {
   applySourceChanges,
   WorkspaceSourceChangesRefusedError,
 } from './workspace-source-changes';
-import { WorkspaceSourceRepoRefusedError } from './workspace-source-control';
+import {
+  initializeWorkspaceSourceRepo,
+  WorkspaceSourceRepoRefusedError,
+} from './workspace-source-control';
 import {
   convertWorkspaceType,
   WorkspaceTypeConversionRefusedError,
@@ -64,6 +68,16 @@ import {
   renameWorktreeBranch,
   WorktreeBranchRenameRefusedError,
 } from './worktree-branch-rename';
+
+/*
+ * The desktop host behind the registered keyed source, composition and
+ * rename lifecycles (W7b-4, CAN-5552). An IPC projection's call runs the
+ * host request its projection carries, unchanged
+ * (`source-composition-dispatch.ts`). Any other admitted caller is a wire
+ * call: it is addressed before any key is reserved (RR5), its receipts name
+ * its principal (A13), and it runs the same Electron boundary with the same
+ * post-commit effects. Lifecycle execution stays here until CAN-4737.
+ */
 
 function wireCall(
   source: string,
@@ -83,6 +97,7 @@ function refuse(
   throw new CoreLifecycleRefusedError(reason, message);
 }
 
+/** A desktop boundary's typed refusal, as the wire mapping reads it. */
 function wireFailure(error: unknown): unknown {
   const reason =
     error instanceof WorktreeBranchRenameRefusedError ||
@@ -107,6 +122,7 @@ async function asWire<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+/** RR5: the worktree's row is readable and present, before any key is used. */
 async function admitWorktree(
   workspaceId: string,
   worktreeId: string,
@@ -145,6 +161,11 @@ function scriptInputMap(
   return map;
 }
 
+/**
+ * Hooks exactly as the IPC request carries them: the boundary normalizes
+ * them, and an empty map clears the saved hooks, so it must not collapse to
+ * "unchanged" here.
+ */
 function hookInputMap(
   hooks:
     | NonNullable<CoreWorkspaceSourceChangesApplyParams['hooks']>
@@ -157,6 +178,7 @@ function pluginRefs(
   plugins: CoreWorkspaceSourceChangesApplyParams['plugins'],
 ): ShareablePluginRef[] | undefined {
   if (plugins === undefined) return undefined;
+  // A wire ref is untrusted: only its normalized fields reach canopy.json.
   return plugins.map((plugin): ShareablePluginRef => {
     try {
       return normalizeShareablePluginRef(plugin);
@@ -180,6 +202,7 @@ function startPage(input: SourceChangesInput): {
   return { startPage: input.startPage };
 }
 
+/** A multi-repo root change, as `workspace:apply-source-changes` sends it. */
 function workspaceSourceChanges(
   input: SourceChangesInput,
 ): WorkspaceApplySourceChangesRequest {
@@ -225,6 +248,7 @@ function workspaceSourceChanges(
   };
 }
 
+/** A single-repo change, as `project:apply-source-changes` sends it. */
 function projectSourceChanges(
   input: SourceChangesInput,
 ): ProjectApplySourceChangesRequest {
@@ -252,6 +276,7 @@ function projectSourceChanges(
   };
 }
 
+/** The variant the workspace's own type selects; a Cowork one has none. */
 async function sourceChangesVariant(
   workspaceId: string,
 ): Promise<'workspace' | 'project'> {
@@ -298,10 +323,12 @@ function sourceChangesRevisions(input: SourceChangesInput): Array<{
   ];
 }
 
+/** RR5 for a source change, for a new key only. */
 async function admitSourceChanges(input: SourceChangesInput): Promise<void> {
   await admitWorkspace(input.workspaceId, 'not-found');
 }
 
+/** RR5 for a promotion: a temporary multi-repo project, by its index row. */
 async function admitTemporaryWorkspace(workspaceId: string): Promise<void> {
   await admitWorkspace(workspaceId, 'not-found');
   const { items } = await readAllSidebarItems({ persistRemovalCleanup: false });
@@ -315,10 +342,38 @@ async function admitTemporaryWorkspace(workspaceId: string): Promise<void> {
     refuse('not-temporary', `Project ${workspaceId} is not temporary`);
 }
 
+/** The host, with `dispatcher` running a wire call's own Git effect. */
 export function createDesktopSourceCompositionHost(
   dispatcher: LifecycleEffectDispatcher,
 ): CoreSourceCompositionHost {
   return {
+    async initializeSourceRepo(input, call) {
+      const projection = takeWorkspaceLifecycleProjection(
+        'core.workspace.sourceRepo.initialize',
+      );
+      if (projection) return answerWorkspaceLifecycleProjection(projection);
+      const outcome = await asWire(() =>
+        initializeWorkspaceSourceRepo({
+          workspaceId: input.workspaceId,
+          ...(input.repoName !== undefined && { repoName: input.repoName }),
+          source: 'workspace_settings',
+          ...(input.expectedRevision !== undefined && {
+            expectedRevision: input.expectedRevision,
+          }),
+          idempotencyKey: call.idempotencyKey,
+          wireCall: wireCall('workspace-source-initialization', call, () =>
+            admitWorkspace(input.workspaceId, 'not-found'),
+          ),
+        }),
+      );
+      // The saved manifest as JSON; the source repository path stays here.
+      const manifest: unknown = JSON.parse(JSON.stringify(outcome.manifest));
+      return CoreWorkspaceSourceRepoInitializeResultSchema.parse({
+        workspaceId: input.workspaceId,
+        manifest,
+        warnings: outcome.warnings,
+      });
+    },
     async convertType(input, call) {
       const projection = takeWorkspaceLifecycleProjection(
         'core.workspace.type.convert',
@@ -353,6 +408,8 @@ export function createDesktopSourceCompositionHost(
       );
       if (projection) return answerWorkspaceLifecycleProjection(projection);
       const { workspaceId } = input;
+      // The variant selects the boundary's request, so it is read before the
+      // receipt lookup; addressing still runs after it (RR5).
       const variant = await asWire(() => sourceChangesVariant(workspaceId));
       const options = {
         git: sourceChangeGit(workspaceId, dispatcher(), call.caller),
@@ -361,6 +418,9 @@ export function createDesktopSourceCompositionHost(
         wireCall: wireCall('workspace-source-changes', call, () =>
           admitSourceChanges(input),
         ),
+        // Setup progress reaches the main window. The applied event only
+        // closes the settings dialog whose request id it echoes, so a wire
+        // call, which has none, sends no event.
         getWindow: getMainWindow,
       };
       if (variant === 'project') {
@@ -381,6 +441,8 @@ export function createDesktopSourceCompositionHost(
         };
       }
       const request = workspaceSourceChanges(input);
+      // Its additions carry no repoPath, so the organization's gate only
+      // checks, and the apply's own repository refusals are raised here.
       const response = await asWire(() =>
         applySourceChanges({
           ...options,
@@ -448,6 +510,7 @@ export function createDesktopSourceCompositionHost(
               admitWorktree(workspaceId, worktreeId),
             ),
           },
+          // The rename's Git effect runs as this caller, as the IPC one does.
           {
             onRenamed: () => refreshDiffStats(workspaceId, worktreeId),
             renameCheckoutBranch: async (scope, name): Promise<void> => {

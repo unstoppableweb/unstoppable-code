@@ -10,6 +10,15 @@ import {
   CanopyKeyedRetryDirectiveSchema,
 } from '../../errors';
 
+/**
+ * Publications (CAN-5904): a local resource shared with an audience in the
+ * cloud. `core.publication.delete` revokes one. The web core serves it for
+ * plans only; desktop and the daemon don't register it and answer
+ * `capability_unavailable`. A plan publication is the hosted `SharedPlan`
+ * row, hard-deleted on revoke, so the result is a tombstone built from the
+ * row before it went: a retry with the same key replays it, and a call with
+ * a new key answers `not_found`.
+ */
 export const PUBLICATION_GRANTS = {
   read: 'core.publication.read',
   write: 'core.publication.write',
@@ -41,6 +50,7 @@ export const PUBLICATION_RESOURCE_KINDS = [
 export type PublicationResourceKind =
   (typeof PUBLICATION_RESOURCE_KINDS)[number];
 
+/** Who a publication is shared with. */
 export const PUBLICATION_SCOPES = [
   'private_link',
   'team',
@@ -74,6 +84,7 @@ export const PublicationSchema = z.strictObject({
   publicationId: OpaqueIdSchema,
   resource: PublicationResourceSchema,
   scope: z.enum(PUBLICATION_SCOPES),
+  /** The team or organization ids it is shared with; empty for a private link. */
   audienceIds: z.array(OpaqueIdSchema),
   sourceRevision: RevisionSchema,
   sourceDigest: DigestSchema,
@@ -88,6 +99,7 @@ export type Publication = z.output<typeof PublicationSchema>;
 
 export const PublicationDeleteParamsSchema = z.strictObject({
   publicationId: OpaqueIdSchema,
+  /** Compare-and-swap on the publication's revision; drift is `conflict`. */
   expectedRevision: RevisionSchema,
   _meta: CanopyRequestMetadataSchema.extend({
     idempotencyKey: z.string().min(1).max(512),
@@ -97,6 +109,7 @@ export type PublicationDeleteParams = z.output<
   typeof PublicationDeleteParamsSchema
 >;
 
+/** The publication's revision moved since the caller read it (`conflict`). */
 export const PUBLICATION_REVISION_CONFLICT_CODE =
   'core.publication.revisionConflict';
 
@@ -118,6 +131,7 @@ export const CORE_PUBLICATION_INSTRUCTION_DEFINITIONS =
       version: 1,
       placement: 'core-only',
       params: PublicationDeleteParamsSchema,
+      // The publication as it was, with `state: 'revoked'`.
       result: PublicationSchema,
       error: PublicationInstructionErrorSchema,
       idempotency: 'keyed',

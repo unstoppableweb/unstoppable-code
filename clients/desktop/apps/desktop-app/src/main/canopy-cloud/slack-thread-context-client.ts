@@ -15,16 +15,27 @@ import {
 import type { z } from 'zod';
 import { CanopyCloudClientError, requestCanopyCloudJson } from './client';
 
+/**
+ * Why a hosted Slack thread call (CAN-7749) gave no answer. Every case is
+ * decided here, so the port maps a closed set and never reads an error
+ * message.
+ */
 export type SlackThreadContextFailure =
+  /** The web refused with one of the shared refusal codes. */
   | {
       readonly kind: 'refused';
       readonly code: SlackThreadContextRefusal;
       readonly retryAfterMs?: number;
     }
+  /** Signed out, or a local-only build: no request was sent. */
   | { readonly kind: 'signed_out' }
+  /** A 404 without a code: a web build that predates the routes. */
   | { readonly kind: 'route_missing' }
+  /** The client timeout passed or the turn was cancelled. */
   | { readonly kind: 'timeout' }
+  /** The web couldn't be reached, or answered 5xx without a code. */
   | { readonly kind: 'network' }
+  /** An answer that fails the shared schema, or an unknown refusal code. */
   | { readonly kind: 'invalid_response' };
 
 export type SlackThreadContextOutcome<T> =
@@ -42,6 +53,7 @@ export interface SlackThreadContextClient {
   ): Promise<SlackThreadContextOutcome<SlackThreadFileResponse>>;
 }
 
+/** The transport this client uses; tests inject a fake. */
 export type SlackThreadContextTransport = (
   pathname: string,
   init: {
@@ -52,6 +64,10 @@ export type SlackThreadContextTransport = (
   },
 ) => Promise<unknown>;
 
+/**
+ * The helper's own timeout is a backstop just above ours, so a timeout is
+ * always observed on our controller and reads as `timeout`.
+ */
 const TRANSPORT_BACKSTOP_MS = 1_000;
 
 function failureFromError(
@@ -89,6 +105,10 @@ function failureFromError(
   return { kind: 'invalid_response' };
 }
 
+/**
+ * One POST to a hosted Slack thread route, parsed with `schema`. Shared with
+ * the thread-updates wake (`slack-thread-updates-client.ts`).
+ */
 export async function postSlackThreadRoute<Schema extends z.ZodType>(
   transport: SlackThreadContextTransport,
   pathname: string,
@@ -102,6 +122,7 @@ export async function postSlackThreadRoute<Schema extends z.ZodType>(
   const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
   try {
     const raw = await transport(pathname, {
+      // POST is never retried by the cloud client: only idempotent GETs are.
       method: 'POST',
       body: JSON.stringify(body),
       signal: combined,
@@ -122,11 +143,18 @@ export async function postSlackThreadRoute<Schema extends z.ZodType>(
 const defaultTransport: SlackThreadContextTransport = (pathname, init) =>
   requestCanopyCloudJson<unknown>(pathname, init);
 
-export function createSlackThreadContextClient(): SlackThreadContextClient {
+/**
+ * The desktop's calls to the hosted Slack thread routes (CAN-7749), made
+ * with the signed-in account's key. Every answer is parsed with the shared
+ * contract; nothing here logs or keeps thread content.
+ */
+export function createSlackThreadContextClient(
+  transport: SlackThreadContextTransport = defaultTransport,
+): SlackThreadContextClient {
   return {
     read: (request, signal) =>
       postSlackThreadRoute(
-        defaultTransport,
+        transport,
         SLACK_THREAD_CONTEXT_PATH,
         request,
         slackThreadReadResponseSchema,
@@ -135,7 +163,7 @@ export function createSlackThreadContextClient(): SlackThreadContextClient {
       ),
     openFile: (request, signal) =>
       postSlackThreadRoute(
-        defaultTransport,
+        transport,
         SLACK_THREAD_CONTEXT_FILE_PATH,
         request,
         slackThreadFileResponseSchema,

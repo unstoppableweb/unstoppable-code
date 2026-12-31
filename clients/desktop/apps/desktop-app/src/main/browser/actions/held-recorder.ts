@@ -1,9 +1,17 @@
 import type { InputRecorder } from '../frames/input-recorder';
 import type { ActionLaneContext } from './action-lane';
 
+/**
+ * Arms a frame target's input recorder for one action, held the way
+ * `holdActionTarget` holds the target (review R2 finding 2): its disposal
+ * is registered in the lane before the arm starts, a recorder that arrives
+ * after the action was cancelled or abandoned is disposed when it arrives,
+ * and it is disposed exactly once.
+ */
 export async function holdInputRecorder(options: {
   arm: () => Promise<InputRecorder | undefined>;
   lane: ActionLaneContext;
+  /** Whether the action passed its dispatch boundary (disposal is tracked). */
   isDispatched: () => boolean;
 }): Promise<InputRecorder | undefined> {
   const { lane } = options;

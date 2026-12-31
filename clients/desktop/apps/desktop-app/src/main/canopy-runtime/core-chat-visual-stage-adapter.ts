@@ -13,18 +13,26 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import { routesRepositoryChatToDaemon } from './daemon-chat-archive-route';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 
-async function stageVisualInProcess(
-  target: { projectId: string; worktreeId: string; chatId: string },
-  document: StageVisualDocument,
-): Promise<VisualStagingSidecar> {
-  const { getChatStateService } =
-    await import('../services/chat-state-service');
-  return getChatStateService().stageVisual(
-    { projectId: target.projectId, worktreeId: target.worktreeId },
-    { chatId: target.chatId },
-    document,
-  );
+/** The staging writer behind `core.chat.visual.stage`; the chat state service by default, tests inject one. */
+export interface CoreChatVisualStageHost {
+  stage(
+    target: { projectId: string; worktreeId: string; chatId: string },
+    document: StageVisualDocument,
+  ): Promise<VisualStagingSidecar>;
 }
+
+const desktopVisualStageHost: CoreChatVisualStageHost = {
+  stage: async (target, document) => {
+    // Loaded on first use so the dispatcher stays off the chat-state graph.
+    const { getChatStateService } =
+      await import('../services/chat-state-service');
+    return getChatStateService().stageVisual(
+      { projectId: target.projectId, worktreeId: target.worktreeId },
+      { chatId: target.chatId },
+      document,
+    );
+  },
+};
 
 function documentOf(
   visual: CoreChatVisualStageParams['visual'],
@@ -39,7 +47,15 @@ function documentOf(
   };
 }
 
-export function createCoreChatVisualStageAdapter(): DesktopDomainAdapter {
+/**
+ * `core.chat.visual.stage` on the desktop dispatcher (CAN-5996): writes a
+ * prepared ShowVisual document into the recipient chat's transcript staging
+ * through the chat state service, whose staging store re-checks the id, the
+ * title, UTF-8 and the prepared-document limit.
+ */
+export function createCoreChatVisualStageAdapter(
+  host: CoreChatVisualStageHost = desktopVisualStageHost,
+): DesktopDomainAdapter {
   const stages = new KeyedOutcomes<CoreChatVisualStageResult>({
     forget: (error): boolean =>
       error instanceof CanopyOperationError &&
@@ -59,6 +75,7 @@ export function createCoreChatVisualStageAdapter(): DesktopDomainAdapter {
         stages.run(context, params, async () => {
           const { workspaceId, worktreeId } = params.recipient;
           if (
+            host === desktopVisualStageHost &&
             context.caller.principalId === 'desktop-agent-visuals' &&
             context.caller.clientInstanceId === 'desktop-main' &&
             context.caller.interfaceKind === 'mcp' &&
@@ -68,7 +85,7 @@ export function createCoreChatVisualStageAdapter(): DesktopDomainAdapter {
             return stageChatVisualOnDaemon(params, context);
           let sidecar: VisualStagingSidecar;
           try {
-            sidecar = await stageVisualInProcess(
+            sidecar = await host.stage(
               {
                 projectId: params.recipient.workspaceId,
                 worktreeId: params.recipient.worktreeId,

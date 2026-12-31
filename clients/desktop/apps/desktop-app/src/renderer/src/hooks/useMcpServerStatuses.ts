@@ -5,10 +5,18 @@ import type {
 } from '@canopy/execution-engine/types/mcp-servers';
 
 interface UseMcpServerStatusesReturn {
+  /** Per-server connection status, keyed by `serverId`. Empty when unknown. */
   statuses: Map<string, McpServerStatusEntry>;
+  /** Re-read cached status (e.g. after a save/connect). */
   refresh: () => void;
 }
 
+/**
+ * Read cached connection/auth state without contacting remote servers.
+ * Mount, token changes, and expiry must not initialize servers or provoke
+ * authentication prompts. Health Check and Test Connection are explicit UI
+ * actions; runtime requests perform silent token renewal on demand.
+ */
 export function useMcpServerStatuses(
   servers: McpServerIndexEntry[],
 ): UseMcpServerStatusesReturn {
@@ -17,6 +25,8 @@ export function useMcpServerStatuses(
   );
   const [nonce, setNonce] = useState(0);
 
+  // Stable signature of the current server set so the read re-runs only when
+  // servers are added/removed, not on every render.
   const idsKey = servers
     .map((s) => JSON.stringify([s.id, s.updatedAt, s.configs]))
     .sort()
@@ -26,6 +36,7 @@ export function useMcpServerStatuses(
     setNonce((n) => n + 1);
   }, []);
 
+  // Latest server list, read inside async callbacks without re-subscribing.
   const serversRef = useRef<McpServerIndexEntry[]>([]);
   serversRef.current = servers;
 
@@ -74,7 +85,9 @@ export function useMcpServerStatuses(
             ]),
           ),
         );
-      } catch {}
+      } catch {
+        // No handler / transport failure → leave everything "Not checked".
+      }
     };
 
     void readStatuses();

@@ -24,7 +24,16 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
 import { getDaemonOwnerSession } from './electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/*
+ * Codex reconstruction seeds on core-daemon, their single writer (CAN-9909
+ * P4a). Electron main publishes the seeds it builds on import and transfer as
+ * the launching desktop's proven peer and never writes them. Fails closed,
+ * typed: every refusal is a CanopyOperationError, never a file fallback.
+ */
+
 const OPERATION = 'core.agent.codexReconstructionSeed.publish';
+// Import and transfer show these messages to the user as they are: what
+// failed, why, then what to do (docs/ux-writing/errors.md).
 const NOT_SAVED = "Couldn't save the Codex provider history.";
 const UNAVAILABLE_CODE = 'core.agent.codexReconstructionSeed.unavailable';
 
@@ -40,16 +49,20 @@ function unavailable(message: string, cause?: unknown): CanopyOperationError {
   );
 }
 
+/** Every desktop platform routes; Windows main is its daemon's proven peer. */
 export const DAEMON_CODEX_SEED_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
+/** A cold daemon start fits inside it; a stalled one never holds an import. */
 export const DAEMON_CODEX_SEED_CALL_TIMEOUT_MS = 60_000;
 
 export interface DaemonCodexSeedRouteOptions {
+  readonly platform?: PlatformOperatingSystem | null;
   readonly reachable: () => boolean;
   readonly daemonDataRoot: () => Promise<string>;
   readonly sameDataRoot: (daemonRoot: string) => Promise<boolean>;
+  /** Sends the validated publish on main's route session (`run`). */
   readonly send: (
     params: CoreAgentCodexReconstructionSeedPublishParams,
   ) => Promise<unknown>;
@@ -96,7 +109,8 @@ function withinCallBound<T>(
 export function createDaemonCodexSeedRoute(
   options: DaemonCodexSeedRouteOptions,
 ): DaemonCodexSeedPublish {
-  const platform = hostPlatform();
+  const platform =
+    options.platform === undefined ? hostPlatform() : options.platform;
   return async (items) => {
     if (platform === null || !DAEMON_CODEX_SEED_PLATFORMS[platform])
       throw new CanopyOperationError({
@@ -106,6 +120,7 @@ export function createDaemonCodexSeedRoute(
       });
     if (!options.reachable())
       throw unavailable(`${NOT_SAVED} The background service isn't running.`);
+    // Bounded and typed before any send: never file text or a path.
     const parsed =
       CoreAgentCodexReconstructionSeedPublishParamsSchema.safeParse({ items });
     if (!parsed.success)
@@ -117,6 +132,8 @@ export function createDaemonCodexSeedRoute(
         },
         parsed.error,
       );
+    // A wrong data root says so before the send; the route session checks it
+    // again, bounded, with the send.
     const sameRoot = await withinCallBound(
       options.daemonDataRoot().then(options.sameDataRoot),
       AbortSignal.timeout(DAEMON_CODEX_SEED_CALL_TIMEOUT_MS),
@@ -132,7 +149,10 @@ export function createDaemonCodexSeedRoute(
       throw unavailable(
         `${NOT_SAVED} Quit and reopen the app so the background service uses this data folder.`,
       );
+    // The route session answers every outage, missing grant or deadline as a
+    // CanopyOperationError and keeps a daemon refusal's kind.
     const answer = await options.send(parsed.data).catch((error: unknown) => {
+      // The client's own check of the reply is not a daemon refusal.
       if (
         error instanceof CanopyOperationError &&
         error.message !== `${OPERATION} returned an invalid result.`
@@ -153,6 +173,14 @@ export function createDaemonCodexSeedRoute(
   };
 }
 
+/**
+ * The publish on main's shared-lane route session: after a verified owner
+ * adoption it replaces a handshake opened before the takeover once, and the
+ * daemon refuses a call past its deadline. While another route's call is in
+ * flight on that socket, the publish waits for it to go idle within its own
+ * deadline and retries: import never saves read-only history over a busy
+ * socket.
+ */
 export function codexSeedSender(
   host: Omit<
     ElectronDaemonRouteSessionOptions<ElectronDaemonClient>,
@@ -185,6 +213,8 @@ export function codexSeedSender(
           session.instruction(OPERATION, params, options),
         );
       } catch (error) {
+        // Only a busy refusal (refused before any send) waits; idle() answers
+        // false for anything else and once the deadline passes.
         const busy =
           error instanceof CanopyOperationError ? error.runtimeCause : null;
         if (
@@ -200,6 +230,7 @@ export function codexSeedSender(
 
 let route: DaemonCodexSeedPublish | undefined;
 
+/** The production route, behind the Codex runtime's seed publisher. */
 export function publishCodexReconstructionSeedInDaemon(
   items: readonly unknown[],
 ): Promise<string> {
@@ -213,6 +244,7 @@ export function publishCodexReconstructionSeedInDaemon(
       connections: getElectronDaemonConnections,
       filesContext: getElectronDaemonFilesContext,
       sameDataRoot: (root) => isSameDataRoot(root, getDataDir()),
+      // A publish has no in-process fallback to note.
       health: {
         isLatched: () => getElectronDaemonHealth().isLatched(),
         enableConsumer: () => undefined,

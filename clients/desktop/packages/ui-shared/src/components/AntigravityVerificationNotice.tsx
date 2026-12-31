@@ -5,11 +5,13 @@ import { Notice, NoticeButton } from '../primitives/Notice';
 
 const VERIFY_LABEL = 'Verify Google account';
 
+/** Only for a provider-stamped failure narrowed by readAntigravityVerification. */
 export function AntigravityVerificationNotice({
   verification,
   openInBrowser,
 }: {
   readonly verification: AntigravityVerification;
+  /** Desktop opens the system browser, not a workspace tab. */
   readonly openInBrowser?: (url: string) => void;
 }): JSX.Element {
   const { url } = verification;

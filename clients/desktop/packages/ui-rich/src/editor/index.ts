@@ -33,6 +33,7 @@ export {
 export {
   appendFileReference,
   appendTextAtEnd,
+  buildEditorValueFromMessage,
   createChatEditor,
   editorDocumentGeneration,
   focusEditor,
@@ -42,11 +43,8 @@ export {
   textBeforeCursor,
   resetEditor,
   restoreEditorContent,
-} from './slate-utils';
-export {
-  buildEditorValueFromMessage,
   serializeEditorValue,
-} from './editor-value';
+} from './slate-utils';
 export { fillEditorDraft, readEditorDraft } from './editor-draft';
 export {
   commitPendingInsertion,

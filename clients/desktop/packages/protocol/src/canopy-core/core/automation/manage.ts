@@ -4,58 +4,51 @@ import {
   CanopyRequestMetadataSchema,
 } from '../../common';
 import {
-  CanopyStreamEndSchema,
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
   defineCanopyQuery,
   defineCanopyQueryRegistry,
-  defineCanopyStream,
-  defineCanopyStreamRegistry,
 } from '../../definitions';
 import {
   CanopyErrorPayloadSchema,
   canopyJsonValueSchemaWithin,
 } from '../../errors';
 import { boundedRecord } from '../../bounded-record';
-import { utf8ByteLength } from '../../utf8-length';
 import { inherentOperationErrorSchema } from '../shared';
 import { PipelineSharedInstallPinSchema } from '../pipeline/shared';
-import {
-  AUTOMATION_MANAGE_NEEDS_DESKTOP_CODE,
-  SchedulableWorkflowsSchema,
-} from '../../../automations/schedule-manage';
 
+/**
+ * CAN-9910 (W611): the Automations page's list, create, delete, Run now and
+ * Run in (move a schedule to the cloud or back), and (W622) the install
+ * dialog's shared install, a capability package's install stages and a
+ * shared workflow review's approval, served by core-daemon to
+ * the launching desktop's proven peer only. The daemon checks each request
+ * against its own automation store (the schedule exists, at the revision it
+ * read) and answers an unknown schedule itself; Electron main applies the
+ * person's policy and runs the action as the store's owner host
+ * (`owner.automation.manage`, scope `core:automation`).
+ */
 export const AUTOMATION_MANAGE_GRANT = 'core.automation.manage';
 
+/** The page's own refusal for a schedule the store doesn't hold. */
 export const AUTOMATION_MANAGE_NOT_FOUND_MESSAGE = 'Activity not found.';
 
 const AUTOMATION_MANAGE_ERROR_CODES = [
   'core.automation.unreadable',
   'core.automation.manage.ownerUnavailable',
-  AUTOMATION_MANAGE_NEEDS_DESKTOP_CODE,
 ] as const;
 
 const id = z.string().min(1).max(256);
-const callerTicket = z.uuid().optional();
-export const AutomationManageRemoteCallerSchema = z.strictObject({
-  kind: z.literal('remote_control'),
-});
-export type AutomationManageRemoteCaller = z.output<
-  typeof AutomationManageRemoteCallerSchema
->;
-export const AutomationManageRemoteCreatorSchema =
-  AutomationManageRemoteCallerSchema.extend({
-    accountId: z.string().min(1).max(256).optional(),
-    deviceId: z.string().min(1).max(256).optional(),
-  });
-export type AutomationManageRemoteCreator = z.output<
-  typeof AutomationManageRemoteCreatorSchema
->;
+/** A single-use token main keeps for the window that asked (never identity). */
+const callerTicket = z.uuid();
+/** The store revision the daemon read when it admitted the request. */
 export const AutomationManageRevisionSchema = z
   .string()
   .regex(/^[a-f0-9]{64}$/)
   .nullable();
+/** The most top-level fields a page request or answer carries. */
 const AUTOMATION_MANAGE_MAX_FIELDS = 64;
+/** The Automations page's answer, shaped and checked by the desktop. */
 export const AutomationManageAnswerSchema = boundedRecord(
   z.record(z.string(), canopyJsonValueSchemaWithin(12 * 1024 * 1024)),
   AUTOMATION_MANAGE_MAX_FIELDS,
@@ -66,10 +59,8 @@ export const AutomationManageListParamsSchema = z.strictObject({
   includeWorkflowTargets: z.boolean().optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
-export const AutomationManageWorkflowListParamsSchema = z.strictObject({
-  _meta: CanopyQueryRequestMetadataSchema.optional(),
-});
 export const AutomationManageCreateParamsSchema = z.strictObject({
+  // The form's request: main validates it as it always has.
   request: boundedRecord(
     z.record(z.string(), canopyJsonValueSchemaWithin(1024 * 1024)),
     AUTOMATION_MANAGE_MAX_FIELDS,
@@ -85,37 +76,6 @@ export const AutomationManageDeleteParamsSchema = z.strictObject({
   callerTicket,
   _meta: CanopyRequestMetadataSchema.optional(),
 });
-export const AutomationManageSetEnabledParamsSchema = z.strictObject({
-  id,
-  enabled: z.boolean(),
-  callerTicket,
-  _meta: CanopyRequestMetadataSchema.optional(),
-});
-export const AUTOMATION_MANAGE_UPDATE_FIELD_MAX_BYTES = 12 * 1024 * 1024;
-export const AUTOMATION_MANAGE_UPDATE_MAX_BYTES = 15 * 1024 * 1024;
-
-function fitsUpdate(patch: unknown): boolean {
-  const json = JSON.stringify(patch);
-  return (
-    json.length <= AUTOMATION_MANAGE_UPDATE_MAX_BYTES &&
-    utf8ByteLength(json) <= AUTOMATION_MANAGE_UPDATE_MAX_BYTES
-  );
-}
-
-export const AutomationManageUpdateParamsSchema = z.strictObject({
-  id,
-  patch: boundedRecord(
-    z
-      .record(
-        z.string(),
-        canopyJsonValueSchemaWithin(AUTOMATION_MANAGE_UPDATE_FIELD_MAX_BYTES),
-      )
-      .refine(fitsUpdate, { message: 'Expected a smaller update' }),
-    AUTOMATION_MANAGE_MAX_FIELDS,
-  ),
-  callerTicket: z.uuid(),
-  _meta: CanopyRequestMetadataSchema.optional(),
-});
 export const AutomationManageRunNowParamsSchema = z.strictObject({
   id,
   _meta: CanopyRequestMetadataSchema.optional(),
@@ -123,11 +83,18 @@ export const AutomationManageRunNowParamsSchema = z.strictObject({
 export const AutomationManageMoveScheduleParamsSchema = z.strictObject({
   id,
   to: z.enum(['cloud', 'local']),
+  // Checked by main against its destination and model schemas.
   destination: canopyJsonValueSchemaWithin(64 * 1024).optional(),
   models: canopyJsonValueSchemaWithin(256 * 1024).optional(),
   _meta: CanopyRequestMetadataSchema.optional(),
 });
+/** The largest shared workflow install request (the reviewed share). */
 export const AUTOMATION_MANAGE_INSTALL_REQUEST_MAX_BYTES = 8 * 1024 * 1024;
+/**
+ * CAN-9910 (W622): the install dialog's one step (CAN-8147). The daemon
+ * admits an update of an installed copy only when its store holds that
+ * copy; main checks the request as it always has.
+ */
 export const AutomationManageInstallSharedParamsSchema = z.strictObject({
   request: boundedRecord(
     z.record(
@@ -136,10 +103,16 @@ export const AutomationManageInstallSharedParamsSchema = z.strictObject({
     ),
     AUTOMATION_MANAGE_MAX_FIELDS,
   ),
+  /** The installed copy this update applies to, as the request names it. */
   existingAutomationId: id.optional(),
   callerTicket,
   _meta: CanopyRequestMetadataSchema.optional(),
 });
+/**
+ * CAN-9910 (W622): a capability package's Stage A (its pipelines, or their
+ * preview), Stage B (the automation-owner install) or its removal. Main
+ * checks the request and the account as it always has.
+ */
 export const AutomationManageInstallCapabilityPackageParamsSchema =
   z.strictObject({
     request: boundedRecord(
@@ -148,6 +121,10 @@ export const AutomationManageInstallCapabilityPackageParamsSchema =
     ),
     _meta: CanopyRequestMetadataSchema.optional(),
   });
+/**
+ * CAN-9910 (W622): approving a shared workflow's review for a schedule the
+ * store holds, at the reviewed install pin, and optionally running it.
+ */
 export const AutomationManageApproveSharedPipelineReviewParamsSchema =
   z.strictObject({
     id,
@@ -163,20 +140,11 @@ export const AutomationManageResultSchema = z.strictObject({
 export type AutomationManageListParams = z.output<
   typeof AutomationManageListParamsSchema
 >;
-export type AutomationManageWorkflowListParams = z.output<
-  typeof AutomationManageWorkflowListParamsSchema
->;
 export type AutomationManageCreateParams = z.output<
   typeof AutomationManageCreateParamsSchema
 >;
 export type AutomationManageDeleteParams = z.output<
   typeof AutomationManageDeleteParamsSchema
->;
-export type AutomationManageSetEnabledParams = z.output<
-  typeof AutomationManageSetEnabledParamsSchema
->;
-export type AutomationManageUpdateParams = z.output<
-  typeof AutomationManageUpdateParamsSchema
 >;
 export type AutomationManageRunNowParams = z.output<
   typeof AutomationManageRunNowParamsSchema
@@ -206,6 +174,7 @@ const query = {
   requiredGrants: [AUTOMATION_MANAGE_GRANT],
   error: inherentOperationErrorSchema(AUTOMATION_MANAGE_ERROR_CODES),
 } as const;
+// A write the owner may have applied is never replayed.
 const instruction = {
   ...query,
   idempotency: 'none',
@@ -222,11 +191,6 @@ export const CORE_AUTOMATION_MANAGE_QUERY_DEFINITIONS =
       params: AutomationManageListParamsSchema,
       result: AutomationManageResultSchema,
     }),
-    'core.automation.manage.workflow.list': defineCanopyQuery({
-      ...query,
-      params: AutomationManageWorkflowListParamsSchema,
-      result: SchedulableWorkflowsSchema,
-    }),
   });
 
 export const CORE_AUTOMATION_MANAGE_INSTRUCTION_DEFINITIONS =
@@ -239,11 +203,6 @@ export const CORE_AUTOMATION_MANAGE_INSTRUCTION_DEFINITIONS =
     'core.automation.manage.delete': defineCanopyInstruction({
       ...instruction,
       params: AutomationManageDeleteParamsSchema,
-      result: AutomationManageResultSchema,
-    }),
-    'core.automation.manage.setEnabled': defineCanopyInstruction({
-      ...instruction,
-      params: AutomationManageSetEnabledParamsSchema,
       result: AutomationManageResultSchema,
     }),
     'core.automation.manage.runNow': defineCanopyInstruction({
@@ -272,36 +231,4 @@ export const CORE_AUTOMATION_MANAGE_INSTRUCTION_DEFINITIONS =
         params: AutomationManageApproveSharedPipelineReviewParamsSchema,
         result: AutomationManageResultSchema,
       }),
-    'core.automation.manage.update': defineCanopyInstruction({
-      ...instruction,
-      params: AutomationManageUpdateParamsSchema,
-      result: AutomationManageResultSchema,
-    }),
-  });
-
-export const AutomationManageChangeSchema = z.strictObject({
-  revision: AutomationManageRevisionSchema,
-});
-export type AutomationManageChange = z.output<
-  typeof AutomationManageChangeSchema
->;
-export const AutomationManageChangesOpenResultSchema = z.strictObject({
-  subscriptionId: z.string().min(1).max(256),
-  acceptedCursor: z.null(),
-});
-
-export const CORE_AUTOMATION_MANAGE_STREAM_DEFINITIONS =
-  defineCanopyStreamRegistry('core', {
-    'core.automation.manage.changes': defineCanopyStream({
-      ...query,
-      params: z.strictObject({
-        cursor: z.null().optional(),
-        _meta: CanopyQueryRequestMetadataSchema.optional(),
-      }),
-      openResult: AutomationManageChangesOpenResultSchema,
-      item: AutomationManageChangeSchema,
-      end: CanopyStreamEndSchema.extend({
-        error: query.error.nullable(),
-      }),
-    }),
   });

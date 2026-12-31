@@ -22,12 +22,17 @@ export {
 } from './dispatch-json';
 export type { AgentBrowserAction } from './types';
 
+/** A chat agent's browser action payload, with the shared rules checked. */
 export const browserActionInputSchema = z
   .discriminatedUnion('type', mcpBrowserActionSchemas)
   .superRefine((action, context) => {
     addMcpBrowserTargetIssues(action, context);
   });
 
+/**
+ * A validated browser action payload, with pointer and form actions
+ * projected into their exclusive command shapes.
+ */
 export const browserActionSchema = browserActionInputSchema.transform(
   (action) => {
     if (
@@ -51,10 +56,12 @@ export const browserActionSchema = browserActionInputSchema.transform(
 
 export type BrowserDispatchAction = z.output<typeof browserActionSchema>;
 
+/** The first UI-only field of a browser action, or null. */
 export function findBrowserUiOnlyField(action: unknown): string | null {
   if (typeof action !== 'object' || action === null || Array.isArray(action))
     return null;
   const fields: Record<string, unknown> = { ...action };
+  // A validated browser profile selection is account authority, not UI state.
   return findUiOnlyActionField(
     fields,
     '',
@@ -65,6 +72,12 @@ export function findBrowserUiOnlyField(action: unknown): string | null {
   );
 }
 
+/**
+ * The in-app browser actions. Validation, catalog rows and the advertised
+ * schema are shared; the host port runs each action on its browser. Browser
+ * actions retry through their own actionId receipts, so the family adds no
+ * idempotency or limits wrapping.
+ */
 export function createBrowserActionFamily<H>(options: {
   port: AgentBrowserPort<H>;
 }): AgentActionFamily<H> {

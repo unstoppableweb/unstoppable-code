@@ -6,6 +6,7 @@ import {
   type SuggestionsState,
 } from '@canopy/protocol/suggestions';
 
+/** Last committed profile only. Unknown startup state refuses all production. */
 let state: SuggestionsState | null = null;
 let childEnabled = false;
 let revision = 0;
@@ -17,6 +18,14 @@ export function hasSuggestionsPreferences(): boolean {
 export function suggestionsGateRevision(id?: SuggestionId): number {
   return id === undefined ? revision : (categoryRevisions.get(id) ?? 0);
 }
+/**
+ * False only after the explicit `skillSuggestionsEnabled` opt-out, the one
+ * choice that authorizes a skill-history purge. Settings shows a single
+ * "Show suggestions" switch (Personalization, 2026-11-23): the master, which
+ * never writes this opt-out. The master off and a dismissed kind only pause
+ * production (`isSuggestionAllowed`), and the master on does not undo a saved
+ * opt-out, so a paused or opted-out profile never has its prompts scanned.
+ */
 export function isSkillSuggestionsOptedIn(): boolean {
   return childEnabled;
 }

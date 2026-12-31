@@ -38,14 +38,28 @@ import {
 import { customizeTabHasInstalledStatuses } from './customizeSections';
 
 export interface CustomizeDiscoveryFilterMenuProps {
+  /** The app's name, which From offers as the source of its own items. */
   readonly appName?: string;
+  /** Runs after any filter changes, such as to drop a focused section. */
   readonly onFiltersChanged?: () => void;
+  /**
+   * Opens Settings → Harnesses at the first harness still to connect;
+   * omitted where the host has none or every harness is connected.
+   */
   readonly onAddHarness?: () => void;
+  /** Opens the Marketplaces view; omitted where the host has none. */
   readonly onManageMarketplaces?: () => void;
+  /**
+   * The Workflows tab's Source, Scope and Trigger filters, shown as their
+   * own sections; omitted on every other tab (Sergii's QA).
+   */
   readonly workflowFilters?: CustomizeWorkflowFilters;
+  /** The tab the menu filters; the Workflows tab has no marketplaces. */
   readonly tab?: MarketplaceTypeTabId;
+  /** Type's choices and its setter: the host owns the picked type. */
   readonly tabs?: readonly MarketplaceTypeTab[];
   readonly onTabChange?: (tab: MarketplaceTypeTabId) => void;
+  /** Installed alone: the host's Active / Available / Disabled filter. */
   readonly installedStatusFilter?: InstalledStatusFilterValue | null;
   readonly onInstalledStatusFilterChange?: (
     value: InstalledStatusFilterValue | null,
@@ -55,16 +69,25 @@ export interface CustomizeDiscoveryFilterMenuProps {
 export interface CustomizeWorkflowFilters {
   readonly values: PipelineFilterValues;
   readonly onChange: (values: PipelineFilterValues) => void;
+  /** The Source choices; every source by default. */
   readonly sources?: readonly PipelineSourceBadgeKey[];
 }
 
 const TEST_ID = 'customize-discovery-filter';
+/** Type never offers these: each has a view of its own. */
 const NOT_A_TYPE = new Set(['all', 'workflow', 'sources']);
 const STATUS_OPTIONS = INSTALLED_ITEM_STATUS_ORDER.map((status) => ({
   value: status,
   label: INSTALLED_ITEM_STATUS_COPY[status].label,
 }));
 
+/**
+ * Customize's one Filter menu, shared by desktop and web: Type, From and
+ * Harness on every tab, Status on Installed, Marketplace where items come
+ * from one, and the Workflows view's Source, Scope and Trigger. The rows
+ * carry no icons: none of these needs one to be told apart. The host owns
+ * the picked type and the item status; the provider owns the rest.
+ */
 export function CustomizeDiscoveryFilterMenu({
   appName,
   onFiltersChanged,
@@ -88,6 +111,8 @@ export function CustomizeDiscoveryFilterMenu({
     setFilters(next);
     onFiltersChanged?.();
   };
+  // The Workflows view keeps its own filters and has none of Type, From or
+  // Status.
   const modal = tab !== 'workflow';
   const types = modal ? (tabs ?? []).filter((t) => !NOT_A_TYPE.has(t.id)) : [];
   const hostType = types.find((t) => t.id === tab)?.id;
@@ -96,10 +121,15 @@ export function CustomizeDiscoveryFilterMenu({
     mode === 'installed' &&
     tab !== undefined &&
     customizeTabHasInstalledStatuses(tab);
+  // A marketplace the entries no longer carry still shows as ticked, so it
+  // can be cleared.
   const sources = [
     ...sourceOptions,
     ...picks.sources.filter((source) => !sourceOptions.includes(source)),
   ];
+  // A host that still opens on one type or one status (an old link, or the
+  // link from Settings) hands it to the ticks, where it shows and clears
+  // like any other, and returns to the list of every type.
   const hostStatus =
     installedStatusFilter == null ||
     installedStatusFilter === 'update-available'
@@ -116,6 +146,8 @@ export function CustomizeDiscoveryFilterMenu({
         ? {}
         : { statuses: [...picks.statuses, hostStatus] }),
     });
+    // Runs when the host's type or status changes; the ticks it reads are
+    // the latest.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hostType, installedStatusFilter]);
   const groups = [
@@ -191,6 +223,7 @@ export function CustomizeDiscoveryFilterMenu({
           }),
         ]
       : []),
+    // Workflows don't come from marketplaces.
     ...(modal && sources.length > 0
       ? [
           pageFilter<string>({

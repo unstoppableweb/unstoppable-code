@@ -1,3 +1,9 @@
+/*
+ * Tells project memory (design §22) that a workspace's `cloudBinding` or
+ * private memory choice was written, so the scope its memory resolves to
+ * follows at once rather than at the next sync pass.
+ */
+
 type Listener = (workspaceId: string) => void;
 
 const listeners = new Set<Listener>();

@@ -10,6 +10,30 @@ import type {
   StepOutputLogPosition,
 } from '../../../types/pipeline';
 
+/**
+ * Byte positions for step output, so a persisted snapshot and live output
+ * events can be joined exactly (the log catch-up seam).
+ *
+ * Contract, per log file:
+ *
+ * - A **generation** names one content epoch of the file. Within a committed
+ *   generation the file only grows by appends, or is rewritten with identical
+ *   bytes, so any read observes a prefix of the generation's final content.
+ * - Anything that truncates or replaces the file first invalidates the
+ *   committed generation. A positioned writer commits a new, strictly larger
+ *   generation only once its base is established, and before it emits the
+ *   first positioned event.
+ * - A positioned writer stamps every chunk it persists and emits, in persist
+ *   order, from one serialized writer. The offset may name bytes still queued
+ *   for writing.
+ *
+ * The registry is process-local: the reader resolves a generation only for
+ * files whose writer runs in this process (the desktop main process hosts
+ * both the executor and the `readStepLog` handler). Anything else reads
+ * without a generation, and consumers fall back to textual reconciliation.
+ */
+
+/** Bounded so a long-lived process cannot grow the registry without limit. */
 const MAX_TRACKED_LOG_FILES = 4096;
 
 const committedGenerations = new Map<string, number>();
@@ -19,6 +43,7 @@ function registryKey(logFile: string): string {
   return path.resolve(logFile);
 }
 
+/** Called before anything truncates or replaces a step log. */
 export function invalidateStepLogGeneration(logFile: string): void {
   committedGenerations.delete(registryKey(logFile));
 }
@@ -36,10 +61,12 @@ function commitStepLogGeneration(logFile: string): number {
   return lastGeneration;
 }
 
+/** The committed generation of a step log, if its positioned writer is live here. */
 export function getStepLogGeneration(logFile: string): number | undefined {
   return committedGenerations.get(registryKey(logFile));
 }
 
+/** Stamps consecutive chunks of one positioned writer. */
 export class StepLogPositionCursor {
   private nextOffset: number;
 
@@ -50,6 +77,10 @@ export class StepLogPositionCursor {
     this.nextOffset = baseOffset;
   }
 
+  /**
+   * Claims the next byte range for `data`. Call it exactly once per persisted
+   * chunk, in the order the chunks are written.
+   */
   claim(data: string): StepOutputLogPosition {
     const byteLength = Buffer.byteLength(data, 'utf8');
     const position: StepOutputLogPosition = {
@@ -62,6 +93,13 @@ export class StepLogPositionCursor {
   }
 }
 
+/**
+ * Starts a positioned generation at the current end of a log whose remaining
+ * writes are appends of exactly the emitted bytes (the spawned-process
+ * writers). Setup lines already appended without being emitted are covered by
+ * the base offset. Returns undefined when the file cannot be measured, so the
+ * writer's events stay unpositioned.
+ */
 export async function openAppendingStepLogCursor(
   logFile: string,
 ): Promise<StepLogPositionCursor | undefined> {
@@ -73,6 +111,11 @@ export async function openAppendingStepLogCursor(
   }
 }
 
+/**
+ * Truncates a log and starts a positioned generation at offset zero, for a
+ * writer that owns the whole file from here on (the Codex/Cursor transcript
+ * writers). Rejects when the truncation fails; the generation stays invalid.
+ */
 export async function resetStepLogForPositionedWriter(
   logFile: string,
 ): Promise<StepLogPositionCursor> {
@@ -81,6 +124,12 @@ export async function resetStepLogForPositionedWriter(
   return new StepLogPositionCursor(commitStepLogGeneration(logFile), 0);
 }
 
+/**
+ * Commits a new generation for a log that was just written whole with
+ * `content`, returning that content's position (the Claude worker writes its
+ * transcript once, then emits it). Call only after the write resolved and
+ * before emitting.
+ */
 export function commitWholeStepLog(
   logFile: string,
   content: string,
@@ -90,6 +139,11 @@ export function commitWholeStepLog(
   );
 }
 
+/**
+ * Length of the longest prefix of `bytes` that does not end inside a UTF-8
+ * character. A read can observe a write that is only partly complete; the
+ * excluded bytes are re-read with the rest of their character later.
+ */
 export function completeUtf8PrefixLength(bytes: Uint8Array): number {
   const end = bytes.length;
   let index = end - 1;
@@ -131,6 +185,10 @@ function toLines(content: string): string[] {
   return lines;
 }
 
+/**
+ * Where the first whole line of `tail`, cut from anywhere in a log, starts.
+ * One line longer than the whole tail is cut between two characters instead.
+ */
 function wholeLineStart(tail: Uint8Array): number {
   const next = tail.indexOf(0x0a) + 1;
   if (next > 0 && next < tail.length) return next;
@@ -139,6 +197,8 @@ function wholeLineStart(tail: Uint8Array): number {
   return index;
 }
 
+/** The log's bytes from `start` to its end: all of them, or the last whole
+ * lines within `maxBytes`, without reading anything before those. */
 async function readLogEnd(
   logFile: string,
   maxBytes: number,
@@ -168,6 +228,16 @@ async function readLogEnd(
   }
 }
 
+/**
+ * Reads one step log for `readStepLog`. The generation is sampled before and
+ * after the read; it is reported only when it was committed and unchanged
+ * throughout, which proves no truncation or replacement overlapped the read.
+ * A missing file reads as empty, as before.
+ *
+ * A log over `maxBytes` returns {@link STEP_LOG_OMITTED_LINE} and then its
+ * last whole lines. `byteLength` still counts from the start of the file, so
+ * later output joins at the same place as after a whole read.
+ */
 export async function readStepLogFile(
   logFile: string,
   options: StepLogReadOptions = {},

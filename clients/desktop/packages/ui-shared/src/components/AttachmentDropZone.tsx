@@ -6,7 +6,9 @@ import { Surface } from '../primitives/Surface';
 
 export interface AttachmentDropZoneProps {
   readonly active?: boolean;
+  /** Replaces the default copy, which tells the user to drop or pick files. */
   readonly emptyMessage?: string;
+  /** Makes the empty zone a button that opens the file picker. */
   readonly onAdd?: () => void;
   readonly testId: string;
 }
@@ -37,6 +39,7 @@ function AttachmentDropZoneContent({
   );
 }
 
+/** Attachment presentation shared by local and hosted upload adapters. */
 export function AttachmentDropZone({
   active = false,
   emptyMessage,
@@ -68,6 +71,7 @@ export function AttachmentDropZone({
   );
 }
 
+/** Non-interactive feedback drawn over the destination during a file drag. */
 export function AttachmentDropOverlay({
   testId,
 }: Pick<AttachmentDropZoneProps, 'testId'>): JSX.Element {

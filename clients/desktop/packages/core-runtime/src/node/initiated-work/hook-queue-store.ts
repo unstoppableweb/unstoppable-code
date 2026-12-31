@@ -18,7 +18,6 @@ export interface HookQueueSavedEntry {
 
 export type HookQueueRead =
   | { status: 'ok'; entry: HookQueueSavedEntry }
-  | { status: 'blocked'; error: unknown }
   | { status: 'missing' }
   | { status: 'damaged' }
   | { status: 'newer'; version: number };
@@ -88,23 +87,15 @@ export class HookQueuePayloadStore {
     );
   }
 
-  async read(queueId: string, signal?: AbortSignal): Promise<HookQueueRead> {
+  async read(queueId: string): Promise<HookQueueRead> {
     validateId(queueId, 'queueId');
     const path = join(this.files.directory(), `${queueId}.json`);
     let text: string;
     try {
-      text = await readFile(path, { encoding: 'utf8', signal });
+      text = await readFile(path, 'utf8');
     } catch (error) {
       if (record(error) && error.code === 'ENOENT')
         return { status: 'missing' };
-      if (
-        record(error) &&
-        (error.code === 'EISDIR' ||
-          error.code === 'ENOTDIR' ||
-          error.code === 'ELOOP' ||
-          error.code === 'ENAMETOOLONG')
-      )
-        return { status: 'blocked', error };
       throw error;
     }
     let value: unknown;

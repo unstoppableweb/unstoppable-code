@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+/** Controlled diagnostics only: never provider values, paths or exception text. */
 export const WorkerPipelineSetupFailureSchema = z.enum([
   'resource-selection',
   'unsupported-platform',

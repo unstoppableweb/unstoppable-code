@@ -43,12 +43,39 @@ import { SettingsCardHeader } from './settings-card-header';
 
 const MODEL_POLICY_ERROR_SCOPE = 'settings.organization.model-policy';
 
+/** How many model rows one page of the list shows. */
 const PAGE_SIZE = 15;
 
 interface TeamModelPolicySectionProps {
   detail: OrganizationDetail;
 }
 
+/**
+ * Owner/admin home for the org's model policy: which models members may use on
+ * any Canopy agent surface.
+ *
+ * This is a governance control, not a cost control — it is the groundwork for a
+ * zero-data-retention posture where an org's agreement covers some vendors and
+ * not others. Two consequences shape this card:
+ *
+ * 1. A toggle is a statement about the MODEL, not about how a turn is billed,
+ *    so a blocked model is unreachable through AI Credits and through a native
+ *    provider sign-in alike.
+ * 2. A model the org has never seen is not a model it has cleared. The runtime
+ *    blocks anything absent from `reviewedModelIds`, so this card has to make
+ *    that visible — hence the "new" affordance and the pending count.
+ *
+ * Because of (2), review is only ever recorded for models the admin actually
+ * acted on. A per-row toggle adds THAT row to the reviewed snapshot and nothing
+ * else: the list is paginated, so writing the whole catalog back on any save
+ * would clear the "new" state for pages the admin never opened and turn
+ * "reviewed" into "the admin saved something". Clearing a whole backlog at once
+ * is possible, but only through the explicit, confirmed "Mark all as reviewed"
+ * action.
+ *
+ * Self-gated on `canEditOrgEnforcedSettings`, like the data-sharing card it
+ * sits beside.
+ */
 export function TeamModelPolicySection({
   detail,
 }: TeamModelPolicySectionProps): JSX.Element | null {
@@ -77,13 +104,28 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
   const [savingReviewAll, setSavingReviewAll] = useState(false);
   const [confirmReviewAll, setConfirmReviewAll] = useState(false);
   const [page, setPage] = useState(0);
+  // Bumped by Retry to run every load again.
   const [loadAttempt, setLoadAttempt] = useState(0);
 
+  /**
+   * The configuration the SERVER last confirmed, which is what the next PATCH
+   * body is built from. A per-model save sends the whole array, so rebasing on
+   * render-time state would let a second toggle started mid-flight send the
+   * first one's pre-toggle value back and silently revert it.
+   */
   const latestBlockedRef = useRef<ReadonlySet<string>>(new Set());
+  /**
+   * The reviewed snapshot the SERVER last confirmed, for the same reason as
+   * `latestBlockedRef`: `reviewedModelIds` is a full replacement, so every save
+   * has to extend the stored snapshot rather than the render-time one.
+   */
   const latestReviewedRef = useRef<ReadonlySet<string>>(new Set());
 
   const saving = savingMaster || savingModelId !== null || savingReviewAll;
 
+  // The two loads share one notice. Each remembers the failure it put up, so
+  // a later read of its own that succeeds (a desktop Settings page reads
+  // again each time it is shown) ends that one and leaves the other's.
   const configFailure = useRef<SettingsFailure | null>(null);
   const catalogFailure = useRef<SettingsFailure | null>(null);
 
@@ -141,11 +183,22 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
     };
   }, [client, errorCopy, loadAttempt]);
 
+  /**
+   * Retry runs every load again. Clearing the errors puts the card back on
+   * its placeholder until the reads settle.
+   */
   const retryLoad = (): void => {
     setLoadError(null);
     setLoadAttempt((attempt) => attempt + 1);
   };
 
+  /**
+   * Models in the catalog the org has never saved a review for. They are
+   * blocked RIGHT NOW at runtime, which is why they are surfaced rather than
+   * quietly folded into the allowed rows: otherwise a model vanishes for every
+   * member on a Canopy release the org did not ask for, and the admin has no
+   * way to connect the two.
+   */
   const pendingReviewIds = useMemo(
     () =>
       enforcing === true
@@ -173,6 +226,7 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
     );
   };
 
+  /** Rebase every local view of the policy on what the server just confirmed. */
   const adoptConfig = (config: OrganizationConfigDetail): void => {
     setEnforcing(config.enforceMemberModelPolicy);
     const nextBlocked = new Set(config.blockedModelIds);
@@ -184,6 +238,15 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
   };
 
   const saveMaster = async (next: boolean): Promise<void> => {
+    /*
+     * Turning enforcement ON for the FIRST time baselines the whole catalog:
+     * nothing was blocked a moment ago, so blocking everything until each model
+     * is reviewed would strand every member instead of describing a policy.
+     * Once a snapshot exists it is preserved verbatim — otherwise an off/on
+     * cycle would launder unreviewed models into it, which is the same silent
+     * unblock the per-row save is careful to avoid. Turning enforcement OFF
+     * records no review at all; it is not a statement about any model.
+     */
     const reviewedIds =
       next && latestReviewedRef.current.size === 0
         ? catalog.map((model) => model.id)
@@ -208,6 +271,9 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
     } else {
       nextBlocked.add(modelId);
     }
+    // Review is recorded for THIS model only. The list is paginated, so sending
+    // the whole catalog here would clear the "new" state for models sitting on
+    // pages the admin never opened — see the card's doc comment.
     const nextReviewed = new Set(latestReviewedRef.current);
     nextReviewed.add(modelId);
     try {
@@ -228,6 +294,12 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
     }
   };
 
+  /**
+   * The one path that clears a whole backlog at once, behind an explicit button
+   * and a confirmation that names the count. Deliberately not a side effect of
+   * anything else: this is the org saying "we accept every model currently in
+   * the catalog", which is exactly the statement the runtime reads back.
+   */
   const markAllReviewed = async (): Promise<void> => {
     const nextReviewed = new Set(latestReviewedRef.current);
     for (const model of catalog) {
@@ -406,6 +478,7 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
                 <SettingsConfirmDialog
                   dataTestId="model-policy-review-all-dialog"
                   errorMessage={error?.copy}
+                  // The banner above already records this request failure.
                   errorRecordingDisabled
                   errorDetails={error?.details}
                   title={
@@ -444,8 +517,11 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
 
 interface ModelPolicyRowProps {
   model: OrgModelCatalogEntry;
+  /** Whether members may currently use this model. */
   allowed: boolean;
+  /** Whether this model is new since the org's last save (blocked until reviewed). */
   pendingReview: boolean;
+  /** True while ANY save on the card is in flight, not just this row's. */
   busy: boolean;
   onChange: (allow: boolean) => void;
 }

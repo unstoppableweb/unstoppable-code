@@ -12,6 +12,11 @@ import {
   queryCursorConnectionOnDaemon,
 } from './daemon-cursor-route';
 
+/**
+ * Fallback read-only preferences lookup used ONLY when `core-daemon` could
+ * not take `core.cursor.connection.runtimeStatus.get` (nothing was sent) and
+ * `requireDaemon` is not set.
+ */
 async function readLocalFallbackEnabled(options?: {
   allowPreferenceRecovery?: boolean;
 }): Promise<boolean> {
@@ -26,9 +31,21 @@ async function readLocalFallbackEnabled(options?: {
 
 export interface CursorStatusReadOptions {
   allowPreferenceRecovery?: boolean;
+  /**
+   * Readiness decisions (Remote Control's setup facts) never take the local
+   * fallback: without the daemon's answer, Cursor is not ready.
+   */
   requireDaemon?: boolean;
 }
 
+/**
+ * The status and whether core-daemon answered it. core-daemon serves
+ * `core.cursor.connection.runtimeStatus.get` (combining `cursorEnabled` with
+ * pinned runtime inspection). Only when the daemon could not take the call
+ * (nothing sent) and `requireDaemon` is not set does main fall back to its
+ * own read-only view (`fromDaemon: false`), which never marks Cursor
+ * available for send preflight or Remote Control.
+ */
 export async function readCursorConnectionStatus(
   options?: CursorStatusReadOptions,
 ): Promise<{ status: CursorConnectionStatus; fromDaemon: boolean }> {
@@ -37,6 +54,9 @@ export async function readCursorConnectionStatus(
       'core.cursor.connection.runtimeStatus.get',
       {},
     );
+    // A Disconnect an earlier version queued and the daemon hasn't taken
+    // yet still holds: Cursor reads as off until it lands or a newer
+    // committed Connect supersedes it.
     const enabled =
       answer.enabled && !hasQueuedDaemonOwnedTurnOff('cursorEnabled');
     return {
@@ -79,6 +99,26 @@ export async function readCursorConnectionStatus(
   };
 }
 
-export async function cursorConnectionStatus(): Promise<CursorConnectionStatus> {
-  return (await commitCursorProbe(() => readCursorConnectionStatus())).status;
+/**
+ * Cheap availability check: no installer, authentication process, hashing, or
+ * downloads. Every production reader (model discovery, account usage, the
+ * model registry, account changes, the pipeline preflight) goes through the
+ * one Cursor generation and commit point, so its answer, a failure included,
+ * moves the cached availability and Remote Control's readiness like any
+ * other Cursor read (CAN-9909). Same options, result and errors as before.
+ */
+export async function cursorConnectionStatus(
+  options?: CursorStatusReadOptions,
+): Promise<CursorConnectionStatus> {
+  return (await commitCursorProbe(() => readCursorConnectionStatus(options)))
+    .status;
 }
+
+// `isCursorRuntimeAvailable` deliberately does NOT live here. Two concurrent
+// branches extracted the same helper into different modules and the merge kept
+// both, leaving two definitions with split callers: the cached, generation-
+// guarded one in `runtime-availability.ts` (which feeds the Portal's
+// `providerAvailability.cursor` projection) and an uncached copy here. Every
+// caller now uses the canonical one, so an automation or pipeline readiness
+// probe refreshes that cache instead of silently bypassing it, and there is
+// one definition of what "available" means again.

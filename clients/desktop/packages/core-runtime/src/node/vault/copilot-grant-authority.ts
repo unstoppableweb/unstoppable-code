@@ -41,6 +41,11 @@ function account(grant: CopilotVaultAccount): CopilotVaultAccount {
 function sameAccount(a: CopilotVaultAccount, b: CopilotVaultAccount): boolean {
   return a.host === b.host && a.id === b.id && a.login === b.login;
 }
+/**
+ * The exact disabled receipt of the retired head, committed in the same CAS as
+ * the completed delete. Without one (no lineage composition) the witness stays
+ * unset and post-restart setup reconstruction refuses.
+ */
 function retiredLineage(
   head: CopilotGrantHead,
   receipt: CopilotHostSelection | undefined,
@@ -74,6 +79,12 @@ function retiredLineage(
       }
     : undefined;
 }
+/**
+ * The cancelled successor's own disabled receipt, committed with its
+ * cancellation. Undefined keeps the witness predecessor: the receipt that
+ * survives when the successor was never prepared, or whose nonce is not the
+ * one minted with the setup intent.
+ */
 function cancelledLineage(
   witness: CopilotSetupLineageWitness | null | undefined,
   cancelled: Pick<
@@ -195,6 +206,7 @@ interface ProcessLifetime {
   recoveries: WeakMap<object, Promise<void>>;
 }
 const processFamilies = new WeakMap<object, ProcessLifetime>();
+// Store/journal reconstruction in this process cannot terminate a provider or submission.
 const processLifetime = {};
 const defaultReceiptOwner = {};
 type LifetimeOptions = Pick<
@@ -237,6 +249,7 @@ function resolveLifetime(options: LifetimeOptions): {
   return { process, family };
 }
 
+/** Trusted process/family capability, shared with P4; never a recipient-generation test. */
 export function copilotGrantLifetime(options: LifetimeOptions): {
   closed(): boolean;
   onQuiesce(listener: () => void): () => void;
@@ -266,6 +279,7 @@ export function copilotGrantLifetime(options: LifetimeOptions): {
     recoverReceipts(owner, recover) {
       if (family.closed)
         return Promise.reject(new Error('Copilot runtime is unavailable.'));
+      // A missing port cannot consume another composition's real recovery obligation.
       if (!recover) return Promise.resolve();
       const namespace = owner ?? defaultReceiptOwner;
       const existing = process.recoveries.get(namespace);
@@ -290,6 +304,10 @@ function refreshKey(m: CopilotGrantMutation): string {
   return JSON.stringify([m.from?.ref.vaultId, m.epoch, m.operationId]);
 }
 
+/**
+ * Unselected P4 foundation. No production composition instantiates it.
+ * Journal/selection/recipient ports are trusted internal capabilities, not wire APIs.
+ */
 export function createCopilotVaultGrantAuthority(
   options: CopilotGrantAuthorityOptions,
 ): CopilotVaultGrantAuthority {
@@ -321,6 +339,7 @@ export function createCopilotVaultGrantAuthority(
     await Promise.allSettled(
       [...attempts.values()].map(async (attempt) => {
         await attempt.chain;
+        // The provider response can create persistence while the chain is draining.
         await attempt.progress;
       }),
     );
@@ -344,7 +363,9 @@ export function createCopilotVaultGrantAuthority(
     for (const listener of family.terminal) {
       try {
         listener();
-      } catch {}
+      } catch {
+        /* One host cannot prevent sibling cancellation. */
+      }
     }
     family.terminal.clear();
     closeAdmission('runtime');
@@ -401,6 +422,7 @@ export function createCopilotVaultGrantAuthority(
     );
   }
   function setupFenced(m: CopilotGrantMutation): boolean {
+    // Owned refresh successors may settle after quit; new setup publication may not.
     return (
       m.kind === 'create' &&
       (family.closed ||
@@ -571,6 +593,7 @@ export function createCopilotVaultGrantAuthority(
     if (witness) {
       const successor = witness.successor;
       const m = candidate.mutation;
+      // A retired witness survives only until the next head or setup intent.
       if (candidate.head || (witness.phase === 'retired' && m))
         candidate.setupLineage = null;
       else if (
@@ -781,6 +804,7 @@ export function createCopilotVaultGrantAuthority(
   ): Promise<CopilotGrantResult | null> {
     const m = state.mutation;
     if (!m || m.kind === 'delete' || m.committed) return null;
+    // Post-fence demands stay unconfirmed to avoid another stored-grant presentation (D31).
     if (m.kind === 'refresh') return blocked('unconfirmed');
     const outcome = await options.journal.reconcile(m.operationId);
     if (outcome.kind === 'committed') return commit(m, outcome.pin);
@@ -858,6 +882,7 @@ export function createCopilotVaultGrantAuthority(
           effect.sequence >= state.sequence,
       );
       if (!state.mutation && unfenced.length) {
+        // Absence in a read cannot fence an uncertain CAS that may still execute.
         const accepted = await save(state, { mutation: null }, attempt);
         state = await read();
         if (!accepted || !currentAttempt(attempt) || state.removal)
@@ -1033,6 +1058,7 @@ export function createCopilotVaultGrantAuthority(
     };
     if (!(await save(latest, { head, mutation: null })))
       return blocked('unconfirmed');
+    // Submitted writes can settle after quit; their acknowledgement cannot reopen setup.
     if (setupFenced(m)) return blocked('changed');
     return { kind: 'ready', head };
   }
@@ -1155,6 +1181,7 @@ export function createCopilotVaultGrantAuthority(
       }
       return await progressAttempt(attempt);
     } catch {
+      // Fence submission uncertainty never permits provider execution in this cohort.
       if (!attempt.result) {
         const failure = blocked('unavailable');
         transition(attempt, { kind: 'no-result', failure });
@@ -1166,6 +1193,7 @@ export function createCopilotVaultGrantAuthority(
   async function deleteMutation(
     m: CopilotGrantMutation,
     finishRemoval = false,
+    /** The host's disabled receipt: the removal owner's head, or the cancelled setup's own. */
     receipt?: CopilotHostSelection,
   ): Promise<CopilotGrantResult> {
     let retiredReceipt = finishRemoval ? receipt : undefined;
@@ -1220,6 +1248,7 @@ export function createCopilotVaultGrantAuthority(
     if (latest.head && !latest.removal && !finishRemoval) {
       if (latest.head.epoch !== m.epoch || !samePin(latest.head.pin, from))
         return blocked('changed');
+      // Retain rejected-grant lineage until its exact host receipt is retired.
       const disabled = await options.selection.disable({
         operationId: m.operationId,
         head: latest.head,
@@ -1242,6 +1271,7 @@ export function createCopilotVaultGrantAuthority(
       m.operationId === `${lineage.successor.operationId}:cancel`
     ) {
       const setup = { ...m, operationId: lineage.successor.operationId };
+      // A replay has no receipt in hand; the host reports the durable survivor.
       const survivor =
         receipt ??
         (await options.selection.cancelledReceipt?.({
@@ -1390,6 +1420,7 @@ export function createCopilotVaultGrantAuthority(
       if (attempt.phase !== 'recovering-orphan')
         return useAttempt(attempt, handle, ticket);
       if (!attempt.retired) return recovered;
+      // Retirement is definite. Allocation below is synchronous, so later joiners share it.
       ticket.attempt = undefined;
       if (attempts.get(ticket.epoch) === attempt) attempts.delete(ticket.epoch);
       return present(handle, ticket);
@@ -1429,6 +1460,7 @@ export function createCopilotVaultGrantAuthority(
       return present(handle, ticket);
     }
     const failure = outcome.failure;
+    // A thrown refresh keeps a network loss's fallback to the still-valid grant.
     if (
       (failure.reason !== 'network' && failure.reason !== 'refresh_failed') ||
       !attempt.predecessor
@@ -1440,6 +1472,7 @@ export function createCopilotVaultGrantAuthority(
       handle,
       ticket,
     );
+    // An expired predecessor reads as `network`; keep the refresh's own cause.
     return fallback.kind === 'blocked' && fallback.reason === 'network'
       ? failure
       : fallback;
@@ -1488,6 +1521,7 @@ export function createCopilotVaultGrantAuthority(
           : 'unavailable',
       ),
     );
+    // A demand delayed in load still belongs to the attempt allocated while it was outstanding.
     attempt = ticket.attempt ?? attempts.get(ticket.epoch);
     if (attempt && attempt.phase !== 'confirmed')
       return useAttempt(attempt, handle, ticket);
@@ -1565,6 +1599,7 @@ export function createCopilotVaultGrantAuthority(
   }
   function completeRemoval(epoch: string): void {
     let closed = admissionClosures.delete(`removing:${epoch}`);
+    // Deletion supersedes this setup even if its completion reply was lost.
     for (const [id, setup] of setupClosures) {
       if (setup.epoch !== epoch) continue;
       if (setup.reason && admissionClosures.delete(setup.reason)) closed = true;
@@ -1583,6 +1618,7 @@ export function createCopilotVaultGrantAuthority(
       setupCustody.delete(result.head.operationId);
       const setup = setupClosures.get(result.head.operationId);
       if (setup?.reason) admissionClosures.delete(setup.reason);
+      // Fence delayed removal acknowledgements even on the first setup.
       generation++;
       setupClosures.delete(result.head.operationId);
     }
@@ -1606,6 +1642,7 @@ export function createCopilotVaultGrantAuthority(
         ? Promise.resolve(blocked('unconfirmed'))
         : current;
     const startedGeneration = generation;
+    // Register before invoking journal ports, which may synchronously reenter.
     const removing = Promise.resolve()
       .then(() =>
         safe(() =>
@@ -1628,6 +1665,7 @@ export function createCopilotVaultGrantAuthority(
     pendingOperationId?: string,
   ): Promise<CopilotGrantResult> {
     let state = await read();
+    // Match the operation in the same authenticated snapshot used to CAS the fence.
     if (
       pendingOperationId &&
       state.mutation?.operationId !== pendingOperationId &&
@@ -1640,6 +1678,7 @@ export function createCopilotVaultGrantAuthority(
       return blocked('changed');
     if (state.removal && state.removal.epoch !== expectedEpoch)
       return blocked('changed');
+    // Revalidate even an existing removal fence before revoking local recipients.
     if (
       !(await save(state, {
         removal: state.removal ?? {
@@ -1649,9 +1688,11 @@ export function createCopilotVaultGrantAuthority(
       }))
     )
       return blocked('unconfirmed');
+    // The accepted fence may have finished removal while its reply was delayed.
     if (generation !== startedGeneration) return blocked('changed');
     const reason: AdmissionClosure = `removing:${expectedEpoch}`;
     closeAdmission(reason);
+    // D30: only the rotation wait is bounded. Deletion can supersede a held put.
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const drain = async (): Promise<void> => {
@@ -1769,6 +1810,7 @@ export function createCopilotVaultGrantAuthority(
       if (!(await save(state, { mutation: { ...m, cancelling: true } })))
         return blocked('unconfirmed');
     }
+    // A staged create must settle (or observe the local fence) before absence is authoritative.
     await setupSaving.get(operationId);
     state = await read();
     m = state.mutation;
@@ -1871,6 +1913,7 @@ export function createCopilotVaultGrantAuthority(
         );
         if (rows.length) return blocked('unconfirmed');
         if (family.closed || signal?.aborted) return blocked('changed');
+        // Durable deletion can precede its acknowledgement to the removal owner.
         if (state.completed?.kind === 'delete')
           completeRemoval(state.completed.epoch);
         const setupReason: AdmissionClosure | undefined =
@@ -1908,6 +1951,7 @@ export function createCopilotVaultGrantAuthority(
               ? predecessor.pin === null
               : predecessor.pin !== null &&
                 samePin(prior.pin, predecessor.pin));
+          // Only the authenticated witness binds a predecessor; a matching epoch alone does not.
           if (
             predecessor.state !== 'disabled' ||
             state.completed?.kind !== 'delete' ||
@@ -1953,6 +1997,7 @@ export function createCopilotVaultGrantAuthority(
           setupCustody.delete(m.operationId);
           return blocked('unconfirmed');
         }
+        // The accepted intent fences older attempts that never became durable.
         for (const id of supersededSetups) setupClosures.delete(id);
         if (origin === 'setup') {
           try {
@@ -1968,6 +2013,7 @@ export function createCopilotVaultGrantAuthority(
             );
           } catch {
             if (options.selection.abandon) {
+              // Retain the journal identity until its prepared receipt is retired.
               setupCustody.delete(m.operationId);
               const latest = await read();
               if (
@@ -2000,6 +2046,7 @@ export function createCopilotVaultGrantAuthority(
           m = { ...m, probeConfirmed: true };
           if (!(await save(latest, { mutation: m }))) return pending(m);
         }
+        // Leave accepted intent recoverable by P4, without publishing after quit.
         if (setupFenced(m)) return blocked('changed');
         const stored = await persist(m);
         if (setupFenced(m)) return blocked('changed');

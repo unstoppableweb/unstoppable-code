@@ -2,14 +2,35 @@ import type {
   WorkerAgentTurnLaunch,
   WorkerAgentTurnRunParams,
 } from '@canopy/protocol/canopy-core';
-import { pinnedConnectionIsRouted } from './pinned-connection';
-import { isServedTurnSurface } from './worker-turn-surface';
+
+/*
+ * What the Claude harness behind the daemon's agent worker reads from a turn
+ * launch (CAN-9142). It reads only the launch: the resume id crosses as the
+ * launch's provider session, and billing routes cross by reference only.
+ * Nothing here is bound to a harness yet.
+ */
 
 type ClaudeWorkerLaunch = Pick<WorkerAgentTurnLaunch, 'session' | 'billing'>;
 
 export type ClaudeWorkerRouteReference =
   WorkerAgentTurnLaunch['billing']['routes'][number];
 
+/**
+ * The provider session the harness resumes: exactly the launch's, never
+ * invented or dropped. Null starts a new session.
+ */
+export function claudeWorkerResumeId(
+  launch: Pick<ClaudeWorkerLaunch, 'session'>,
+): string | null {
+  return launch.session.providerSessionId;
+}
+
+/**
+ * The account-proxy route reference the launch carries, or null when the
+ * launch turns the proxy off or carries none. It is read, never resolved:
+ * the daemon refuses an account-proxy route, so a turn that names one fails
+ * typed instead of routing through it, and no key reaches the harness.
+ */
 export function claudeWorkerAccountProxyRoute(
   launch: Pick<ClaudeWorkerLaunch, 'billing'>,
 ): ClaudeWorkerRouteReference | null {
@@ -20,6 +41,7 @@ export function claudeWorkerAccountProxyRoute(
   );
 }
 
+/** Shared by the daemon and the child after strict wire parsing. */
 export function isPluginFreeClaudeTurn(
   params: WorkerAgentTurnRunParams,
 ): boolean {
@@ -30,11 +52,11 @@ export function isPluginFreeClaudeTurn(
     launch.claude.modAdmissionRevision === null &&
     params.providerId === 'claude' &&
     (launch.executionHarness ?? 'claude') === 'claude' &&
-    isServedTurnSurface(params.scope, launch.surface) &&
+    launch.surface === 'worktree' &&
     params.materializationId === null &&
     launch.capabilities.applyGlobalPluginDefaults === false &&
     launch.billing.routes.length === 0 &&
     launch.billing.accountProxy === 'off' &&
-    pinnedConnectionIsRouted(params.providerId, launch)
+    launch.billing.requiredAccountProxyConnectionId === null
   );
 }

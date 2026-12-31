@@ -180,6 +180,11 @@ function parseHarnessAssignments(
   }
 }
 
+/**
+ * A launch's assignment snapshot (CAN-5095): Electron main's registry also
+ * holds assignments this parser does not apply (Cursor, Copilot, OpenCode),
+ * so those entries are dropped rather than the whole snapshot.
+ */
 function parseLaunchHarnessAssignments(
   raw: string | undefined,
 ): ModelHarnessAssignmentSnapshot | undefined {
@@ -242,6 +247,7 @@ function parseBuiltinModelCatalog(
   }
 }
 
+/** The branded environment names the model registry reaches action subprocesses under. */
 export type ModelRegistryKey =
   | 'CLAUDE_MODELS'
   | 'CODEX_MODELS'
@@ -251,6 +257,7 @@ export type ModelRegistryKey =
   | 'MODEL_HARNESS_ASSIGNMENTS'
   | 'MODEL_THINKING_LEVELS';
 
+/** The model registry as the step runner serializes it, by branded environment name. */
 export type ModelRegistrySnapshot = Partial<Record<ModelRegistryKey, string>>;
 
 export function hydrateModelRegistryFromEnv(): void {
@@ -261,6 +268,12 @@ export function hydrateModelRegistryFromEnv(): void {
   hydrated = true;
 }
 
+/**
+ * Applies a launch's model registry snapshot (CAN-5095), so a daemon
+ * pipeline host resolves models as its core does. A later snapshot replaces
+ * the earlier one: absent model lists clear. Nothing is applied, and false is
+ * returned, when its catalog or harness assignments do not parse.
+ */
 export function applyModelRegistrySnapshot(
   snapshot: ModelRegistrySnapshot,
 ): boolean {
@@ -274,6 +287,11 @@ export function applyModelRegistrySnapshot(
   return true;
 }
 
+/**
+ * `listedOllamaSupported`: a launch snapshot lists only the Ollama models its
+ * core found supported, without their capabilities, so each is applied as
+ * supported (CAN-5831). Action subprocess hydration keeps its own behaviour.
+ */
 function applyModelRegistry(
   read: (key: ModelRegistryKey) => string | undefined,
   absentClears: boolean,
@@ -351,6 +369,10 @@ function applyModelRegistry(
         ) {
           return [];
         }
+        // Keep `off` when the propagated route declares it: gateway route
+        // level sets are materialized with an explicit `off` by the catalog
+        // merge, and stripping it here would clamp a requested `off` up to the
+        // lowest thinking tier for AI-Credits-routed action models.
         const supportedThinkingLevels = (
           route.supportedThinkingLevels ??
           thinkingLevelsByModel[route.modelId] ??

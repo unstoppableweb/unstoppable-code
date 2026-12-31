@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import type { BotChatTerminalEvent } from '@canopy/protocol/canopy-core';
 import type { BotId } from '@canopy/protocol/chat-targets';
 import {
@@ -8,6 +7,7 @@ import {
   type BotMonitorStore,
 } from './monitor-store';
 
+/** JSON for a watcher payload that cannot close surrounding XML-like tags. */
 export function stringifyBotWatcherPayload(payload: unknown): string {
   return JSON.stringify(payload, null, 2)
     .replace(/</g, '\\u003c')
@@ -15,10 +15,22 @@ export function stringifyBotWatcherPayload(payload: unknown): string {
     .replace(/&/g, '\\u0026');
 }
 
+/**
+ * Bot monitors (BOTS-21). A Bot follows project tasks; each finished chat
+ * turn in a followed task, and the task's archive or deletion, is batched per
+ * Bot and sent to its Primary chat at most once a minute, newest state per
+ * task. The batch lives in memory: updates not yet sent when the app quits
+ * are not sent. Monitors end when their task is archived or deleted, when its
+ * project is deleted, when the Bot stops one, and when the Bot is archived.
+ */
+
+/** Active monitors one Bot may hold. */
 export const BOT_MONITOR_LIMIT = 100;
+/** How long the first update of a batch waits for others. */
 export const BOT_MONITOR_BATCH_MS = 60_000;
-export const BOT_MONITOR_HOLD_LIMIT_MS = 24 * 60 * 60_000;
+/** Terminal event IDs remembered so a replayed event is not reported twice. */
 const SEEN_EVENT_LIMIT = 1024;
+/** The watcher title the Primary chat shows above a monitor update. */
 export const BOT_MONITOR_NOTICE_KIND = 'Monitored tasks';
 
 export const BOT_MONITOR_LIMIT_MESSAGE = `Monitoring was not started: this Bot already monitors ${String(BOT_MONITOR_LIMIT)} tasks. Stop monitoring one with bots.monitor.stop first.`;
@@ -55,6 +67,11 @@ export interface BotMonitorTimer {
   cancel(): void;
 }
 
+/**
+ * Thrown by a monitor host port (`readLivePrimary` or `deliver`) when the
+ * desktop owner is disconnected. Monitor flushes preserve the batch without
+ * consuming retry budget and wait for owner reconnect (`flushAll`).
+ */
 export class BotMonitorHostUnavailableError extends Error {
   constructor(
     message = 'Desktop owner is unavailable for Bot monitor delivery.',
@@ -64,35 +81,16 @@ export class BotMonitorHostUnavailableError extends Error {
   }
 }
 
-export class BotMonitorRecipientHeldError extends Error {
-  readonly outcome = 'held';
-  constructor(message = 'The Bot chat cannot take monitor updates yet.') {
-    super(message);
-    this.name = 'BotMonitorRecipientHeldError';
-  }
-}
-
-export class BotMonitorRecipientNotSentError extends Error {
-  readonly outcome = 'not_sent';
-  constructor(
-    message = 'The Bot chat has this update, but its turn never started.',
-  ) {
-    super(message);
-    this.name = 'BotMonitorRecipientNotSentError';
-  }
-}
-
 export interface BotMonitorServiceDependencies {
   store: BotMonitorStore;
   isEnabled: () => boolean;
+  /** The Bot's Primary while the Bot is active, otherwise null. */
   readLivePrimary: (botId: BotId) => Promise<BotMonitorDestination | null>;
+  /** Whether a monitor's project is the given chat-scope project. */
   sameProject: (monitorProjectId: string, scopeProjectId: string) => boolean;
-  deliver: (batch: BotMonitorBatch, deliveryId: string) => Promise<void>;
+  deliver: (batch: BotMonitorBatch) => Promise<void>;
   schedule: (run: () => void, ms: number) => BotMonitorTimer;
   log: (message: string, error: unknown) => void;
-  now?: () => number;
-  messageSize?: (updates: readonly BotMonitorUpdate[]) => number;
-  maxMessageSize?: number;
 }
 
 export type BotMonitorStartResult = { state: 'started' | 'already_monitoring' };
@@ -129,12 +127,19 @@ export interface BotMonitorService {
     projectId: string;
     taskId: string;
   }): Promise<BotMonitorStopResult>;
+  /** Refuses with `storage_failed` when the store could not be read. */
   list(botId: BotId): Promise<readonly BotMonitorRecord[]>;
+  /** A root chat turn ended somewhere. Never throws. */
   noteChatTerminal(event: BotMonitorChatTerminalInput): Promise<void>;
+  /** A task scope was archived or deleted for good. Never throws. */
   noteScopeEnded(scopeProjectId: string, worktreeId: string): Promise<void>;
+  /** A whole project was deleted, every task with it. Never throws. */
   noteProjectEnded(scopeProjectId: string): Promise<void>;
+  /** The Bot was archived: its monitors and unsent updates end. */
   endForBot(botId: BotId): Promise<void>;
+  /** Sends every pending batch now; for shutdown paths and tests. */
   flushAll(): Promise<void>;
+  /** Cancels pending timers without delivering (shutdown). */
   dispose(): void;
 }
 
@@ -146,35 +151,7 @@ const UPDATE_TEXT: Record<BotMonitorUpdateKind, string> = {
   task_ended: 'archived or deleted; monitoring ended',
 };
 
-export function botMonitorHiddenContextText(
-  updates: readonly BotMonitorUpdate[],
-  brand: { displayName: string; toolNamespace: string },
-): string {
-  const appName = brand.displayName;
-  const tag = `${brand.toolNamespace}_watcher_event`;
-  return [
-    '<system_instruction>',
-    `${appName} monitored task update. This message was generated by ${appName} for tasks this Bot monitors, not typed by the user.`,
-    'Read a task with projects.list_task_chats and projects.get_last_agent_response before acting on it. Reply [SILENCE] when nothing needs the person or you.',
-    'Do not show the raw payload or internal ids unless the user explicitly asks for debugging details.',
-    '',
-    `<${tag}>`,
-    stringifyBotWatcherPayload({
-      kind: 'bot_monitor_updates',
-      updates: updates.map((update) => ({
-        projectId: update.projectId,
-        taskId: update.taskId,
-        ...(update.title !== null ? { title: update.title } : {}),
-        event: update.kind,
-        ...(update.chatId !== null ? { chatId: update.chatId } : {}),
-        at: update.at,
-      })),
-    }),
-    `</${tag}>`,
-    '</system_instruction>',
-  ].join('\n');
-}
-
+/** The message one batch delivers; pure, for its golden. */
 export function botMonitorBatchMessage(
   batch: BotMonitorBatch,
   brand: { displayName: string; toolNamespace: string },
@@ -192,7 +169,29 @@ export function botMonitorBatchMessage(
   const lines = batch.updates.map(
     (update) => `${update.title ?? update.taskId}: ${UPDATE_TEXT[update.kind]}`,
   );
-  const hiddenContextText = botMonitorHiddenContextText(batch.updates, brand);
+  const appName = brand.displayName;
+  const tag = `${brand.toolNamespace}_watcher_event`;
+  const hiddenContextText = [
+    '<system_instruction>',
+    `${appName} monitored task update. This message was generated by ${appName} for tasks this Bot monitors, not typed by the user.`,
+    'Read a task with projects.list_task_chats and projects.get_last_agent_response before acting on it. Reply [SILENCE] when nothing needs the person or you.',
+    'Do not show the raw payload or internal ids unless the user explicitly asks for debugging details.',
+    '',
+    `<${tag}>`,
+    stringifyBotWatcherPayload({
+      kind: 'bot_monitor_updates',
+      updates: batch.updates.map((update) => ({
+        projectId: update.projectId,
+        taskId: update.taskId,
+        ...(update.title !== null ? { title: update.title } : {}),
+        event: update.kind,
+        ...(update.chatId !== null ? { chatId: update.chatId } : {}),
+        at: update.at,
+      })),
+    }),
+    `</${tag}>`,
+    '</system_instruction>',
+  ].join('\n');
   return {
     ...batch.destination,
     userMessageId,
@@ -236,24 +235,22 @@ function terminalKind(
 export function createBotMonitorService(
   dependencies: BotMonitorServiceDependencies,
 ): BotMonitorService {
+  /** Pending updates per Bot, newest per task. */
   const pending = new Map<BotId, Map<string, BotMonitorUpdate>>();
   const timers = new Map<BotId, BotMonitorTimer>();
   const botEpoch = new Map<BotId, number>();
   const flushRetries = new Map<BotId, number>();
-  const heldSince = new Map<BotId, number>();
-  const lastSent = new Map<BotId, { signature: string; deliveryId: string }>();
-  const arrival = new WeakMap<BotMonitorUpdate, number>();
-  let arrivals = 0;
   const seen = new Set<string>();
   let disposed = false;
-  const now = dependencies.now ?? ((): number => Date.now());
 
   const MAX_FLUSH_RETRIES = 5;
 
   function log(message: string, error: unknown): void {
     try {
       dependencies.log(message, error);
-    } catch {}
+    } catch {
+      // Logging must not change monitoring.
+    }
   }
 
   function enabled(): boolean {
@@ -277,92 +274,9 @@ export function createBotMonitorService(
   function queueUpdate(botId: BotId, update: BotMonitorUpdate): void {
     if (disposed) return;
     flushRetries.delete(botId);
-    arrival.set(update, (arrivals += 1));
     const batch = pending.get(botId) ?? new Map<string, BotMonitorUpdate>();
     batch.set(JSON.stringify([update.projectId, update.taskId]), update);
     pending.set(botId, batch);
-    if (timers.has(botId)) return;
-    timers.set(
-      botId,
-      dependencies.schedule(() => {
-        void flush(botId);
-      }, BOT_MONITOR_BATCH_MS),
-    );
-  }
-
-  function newer(update: BotMonitorUpdate, other: BotMonitorUpdate): boolean {
-    const at = Date.parse(update.at);
-    const otherAt = Date.parse(other.at);
-    if (Number.isFinite(at) && Number.isFinite(otherAt) && at !== otherAt)
-      return at > otherAt;
-    return (arrival.get(update) ?? 0) > (arrival.get(other) ?? 0);
-  }
-
-  function keep(botId: BotId, batch: Map<string, BotMonitorUpdate>): void {
-    const current = pending.get(botId);
-    const merged = new Map<string, BotMonitorUpdate>();
-    for (const [key, update] of batch) {
-      const other = current?.get(key);
-      merged.set(
-        key,
-        other !== undefined && newer(other, update) ? other : update,
-      );
-    }
-    for (const [key, update] of current ?? []) {
-      if (!merged.has(key)) merged.set(key, update);
-    }
-    pending.set(botId, merged);
-  }
-
-  function settle(botId: BotId): void {
-    flushRetries.delete(botId);
-    heldSince.delete(botId);
-    lastSent.delete(botId);
-  }
-
-  function drop(botId: BotId): void {
-    timers.get(botId)?.cancel();
-    timers.delete(botId);
-    pending.delete(botId);
-    settle(botId);
-  }
-
-  function split(updates: readonly BotMonitorUpdate[]): BotMonitorUpdate[][] {
-    const size = dependencies.messageSize;
-    const max = dependencies.maxMessageSize;
-    if (size === undefined || max === undefined) return [[...updates]];
-    const parts: BotMonitorUpdate[][] = [];
-    let part: BotMonitorUpdate[] = [];
-    for (const update of updates) {
-      const alone = size([update]);
-      if (alone > max) {
-        log(
-          `A monitored task update was too large to send and was dropped: ${String(alone)} characters, over the ${String(max)} one message takes (project ${update.projectId}, task ${update.taskId}).`,
-          undefined,
-        );
-        continue;
-      }
-      if (part.length > 0 && size([...part, update]) > max) {
-        parts.push(part);
-        part = [update];
-      } else {
-        part.push(update);
-      }
-    }
-    if (part.length > 0) parts.push(part);
-    return parts;
-  }
-
-  function deliveryIdFor(botId: BotId, part: BotMonitorUpdate[]): string {
-    const signature = JSON.stringify(part);
-    const last = lastSent.get(botId);
-    if (last?.signature === signature) return last.deliveryId;
-    const deliveryId = randomUUID();
-    lastSent.set(botId, { signature, deliveryId });
-    return deliveryId;
-  }
-
-  function retryLater(botId: BotId): void {
     if (timers.has(botId)) return;
     timers.set(
       botId,
@@ -377,83 +291,63 @@ export function createBotMonitorService(
     timers.delete(botId);
     const batch = pending.get(botId);
     pending.delete(botId);
-    if (!batch || batch.size === 0 || disposed) return;
-    if (!enabled()) {
-      settle(botId);
-      return;
-    }
+    if (!batch || batch.size === 0 || !enabled() || disposed) return;
     const epoch = botEpoch.get(botId) ?? 0;
-    const parts = split([...batch.values()]);
-    if (parts.length === 0) {
-      settle(botId);
-      return;
-    }
-    let delivered = 0;
     try {
       const destination = await dependencies.readLivePrimary(botId);
+      // Re-check lifecycle after async read so archived/disposed bots are not delivered to.
       if (disposed || (botEpoch.get(botId) ?? 0) !== epoch) return;
+      // Archived, deleted or without a Primary: nothing is sent.
       if (destination === null) {
-        settle(botId);
+        flushRetries.delete(botId);
         return;
       }
-      for (const part of parts) {
-        await dependencies.deliver(
-          { botId, destination, updates: part },
-          deliveryIdFor(botId, part),
-        );
-        if (disposed || (botEpoch.get(botId) ?? 0) !== epoch) return;
-        delivered += 1;
-        settle(botId);
-      }
+      await dependencies.deliver({
+        botId,
+        destination,
+        updates: [...batch.values()],
+      });
+      flushRetries.delete(botId);
     } catch (error) {
+      // Preserve unsent updates on transient delivery/owner errors so a
+      // reconnecting owner or subsequent flush still delivers them.
       if (disposed || (botEpoch.get(botId) ?? 0) !== epoch) return;
-      const unsent = new Map(
-        parts
-          .slice(delivered)
-          .flat()
-          .map((update): [string, BotMonitorUpdate] => [
-            JSON.stringify([update.projectId, update.taskId]),
-            update,
-          ]),
-      );
       if (error instanceof BotMonitorHostUnavailableError) {
-        keep(botId, unsent);
-        return;
-      }
-      if (error instanceof BotMonitorRecipientHeldError) {
-        const since = heldSince.get(botId);
-        if (since === undefined) {
-          heldSince.set(botId, now());
-          log(
-            'A Bot chat cannot take monitored task updates yet; they are kept and tried again.',
-            undefined,
-          );
-        } else if (now() - since >= BOT_MONITOR_HOLD_LIMIT_MS) {
-          log(
-            'Monitored task updates were dropped: the Bot chat could not take them for a day.',
-            undefined,
-          );
-          drop(botId);
-          return;
+        const current =
+          pending.get(botId) ?? new Map<string, BotMonitorUpdate>();
+        for (const [key, update] of batch) {
+          if (!current.has(key)) current.set(key, update);
         }
-        keep(botId, unsent);
-        retryLater(botId);
+        pending.set(botId, current);
         return;
       }
-      if (error instanceof BotMonitorRecipientNotSentError)
-        lastSent.delete(botId);
       log('Could not send monitored task updates to a Bot', error);
       const attempt = (flushRetries.get(botId) ?? 0) + 1;
       if (attempt > MAX_FLUSH_RETRIES) {
-        settle(botId);
+        flushRetries.delete(botId);
         return;
       }
       flushRetries.set(botId, attempt);
-      keep(botId, unsent);
-      retryLater(botId);
+      const current = pending.get(botId) ?? new Map<string, BotMonitorUpdate>();
+      for (const [key, update] of batch) {
+        if (!current.has(key)) current.set(key, update);
+      }
+      pending.set(botId, current);
+      if (!timers.has(botId)) {
+        timers.set(
+          botId,
+          dependencies.schedule(() => {
+            void flush(botId);
+          }, BOT_MONITOR_BATCH_MS),
+        );
+      }
     }
   }
 
+  /**
+   * Ends the matching monitors, also while Bots are off, and reports each
+   * ended task to its Bot once. Never throws.
+   */
   async function endMatching(
     matches: (record: BotMonitorRecord) => boolean,
     failure: string,
@@ -491,6 +385,8 @@ export function createBotMonitorService(
       return dependencies.store.run(async (tx) => {
         if (tx.records.some((record) => sameMonitor(record, input)))
           return { state: 'already_monitoring' };
+        // Checked inside the store queue: an archive that lands first is
+        // refused here, one that lands after ends this monitor behind it.
         if ((await dependencies.readLivePrimary(input.botId)) === null)
           throw new BotMonitorError('no_primary');
         const held = tx.records.filter(
@@ -515,6 +411,7 @@ export function createBotMonitorService(
 
     async stop(input): Promise<BotMonitorStopResult> {
       return dependencies.store.run(async (tx) => {
+        // An unreadable store cannot tell "not monitoring" from a failure.
         if (!tx.readable) throw new BotMonitorError('storage_failed');
         if (!tx.records.some((record) => sameMonitor(record, input)))
           return { state: 'not_monitoring' };
@@ -530,6 +427,7 @@ export function createBotMonitorService(
 
     async list(botId): Promise<readonly BotMonitorRecord[]> {
       return dependencies.store.run((tx) => {
+        // An unreadable store is a failure, never "no monitors".
         if (!tx.readable)
           return Promise.reject(new BotMonitorError('storage_failed'));
         return Promise.resolve(
@@ -539,6 +437,7 @@ export function createBotMonitorService(
     },
 
     async noteChatTerminal(event): Promise<void> {
+      // An input that ended without a turn of its own reports nothing.
       if (event.endReason !== undefined) return;
       if (!('projectId' in event.address)) return;
       if (!enabled() || !remember(event.eventId)) return;
@@ -586,7 +485,7 @@ export function createBotMonitorService(
 
     async endForBot(botId): Promise<void> {
       botEpoch.set(botId, (botEpoch.get(botId) ?? 0) + 1);
-      settle(botId);
+      flushRetries.delete(botId);
       timers.get(botId)?.cancel();
       timers.delete(botId);
       pending.delete(botId);
@@ -609,8 +508,6 @@ export function createBotMonitorService(
       timers.clear();
       pending.clear();
       flushRetries.clear();
-      heldSince.clear();
-      lastSent.clear();
     },
   };
 }

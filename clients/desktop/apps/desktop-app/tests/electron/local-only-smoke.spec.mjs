@@ -1,3 +1,29 @@
+// Local-only build smoke (CAN-7021, docs/local-only-build.md).
+//
+// Drives a local-only desktop build through the core local flow (a project
+// from a folder, a worktree, one chat turn, Settings and the model picker)
+// and proves that Electron made no outbound request except the expected
+// canaries, and that child processes honoring the proxy variables
+// made none.
+//
+// Build shapes:
+// - this repository: an E2E build (`pnpm run build:e2e`, `out-e2e/`, the
+//   launcher's default) where CANOPY_E2E_LOCAL_ONLY=1 turns the profile on,
+//   and startup background tasks run at once;
+// - the public client export: a production `CANOPY_LOCAL_ONLY=true` build in
+//   `out/` (smoke:local sets CANOPY_E2E_OUT_DIR=out), which ignores that
+//   variable and has no E2E seams. The chat turn
+//   therefore reaches the mock the way a user's own provider would:
+//   ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY in the launch environment.
+//
+// A second case (CAN-7628) starts from a fresh profile: consent, the
+// first-run Claude project import, and a Home send with no Codex executable.
+// It needs the E2E build's temp-project import seam, so it skips in the
+// production export build.
+//
+// The launcher and mock helpers live in ./local-only/ and import nothing
+// outside apps/desktop-app/tests/electron and node_modules, so the export can
+// run this file with playwright.local-smoke.config.mjs.
 import {
   copyFileSync,
   existsSync,
@@ -31,9 +57,14 @@ const EGRESS_LOG = 'local-only-egress.jsonl';
 const MAIN_CANARY_HOST = 'canary-main.local-only-smoke.invalid';
 const RENDERER_CANARY_HOST = 'canary-renderer.local-only-smoke.invalid';
 const CONVERSATION_MARKER = 'Canopy-CLOCALONLY';
+// No trailing punctuation, so the transcript match is one text node.
 const ASSISTANT_REPLY = 'Answered by the loopback mock in a local-only build';
 const WORKSPACE_ID = 'local-smoke';
 const WORKTREE_BRANCH = 'local-smoke-branch';
+// The scheduler in main/startup-background-tasks.ts runs delayed startup
+// tasks once 5s have passed (STARTUP_BACKGROUND_TASK_DELAY_MS) and the window
+// has had no input for 5s. Under the E2E seam they run at once; a production
+// build has no seam, so the spec stays idle past both before quitting.
 const STARTUP_TASK_IDLE_MS = 6_500;
 const STARTUP_TASK_SETTLE_MS = 2_000;
 const FIRST_SEND_MARKER = 'Canopy-C7628FIRSTSEND';
@@ -84,51 +115,6 @@ function readEgressLog(dataDir) {
     .map((line) => JSON.parse(line));
 }
 
-function crashpadString(text) {
-  const bytes = Buffer.from(text, 'utf8');
-  const out = Buffer.alloc(4 + bytes.length + 1);
-  out.writeUInt32LE(bytes.length, 0);
-  bytes.copy(out, 4);
-  return out;
-}
-
-function mainProcessMinidump(executablePath) {
-  const directory = 32;
-  const moduleList = directory + 24;
-  const crashpadInfo = moduleList + 4 + 108;
-  const annotations = crashpadInfo + 52;
-  const key = annotations + 12;
-  const keyBytes = crashpadString('ptype');
-  const value = key + keyBytes.length;
-  const valueBytes = crashpadString('browser');
-  const name = value + valueBytes.length;
-  const nameText = Buffer.from(executablePath, 'utf16le');
-  const out = Buffer.alloc(name + 4 + nameText.length);
-  out.writeUInt32LE(0x504d444d, 0);
-  out.writeUInt32LE(0xa793, 4);
-  out.writeUInt32LE(2, 8);
-  out.writeUInt32LE(directory, 12);
-  out.writeUInt32LE(4, directory);
-  out.writeUInt32LE(4 + 108, directory + 4);
-  out.writeUInt32LE(moduleList, directory + 8);
-  out.writeUInt32LE(0x43500001, directory + 12);
-  out.writeUInt32LE(52, directory + 16);
-  out.writeUInt32LE(crashpadInfo, directory + 20);
-  out.writeUInt32LE(1, moduleList);
-  out.writeUInt32LE(name, moduleList + 4 + 20);
-  out.writeUInt32LE(1, crashpadInfo);
-  out.writeUInt32LE(12, crashpadInfo + 36);
-  out.writeUInt32LE(annotations, crashpadInfo + 40);
-  out.writeUInt32LE(1, annotations);
-  out.writeUInt32LE(key, annotations + 4);
-  out.writeUInt32LE(value, annotations + 8);
-  keyBytes.copy(out, key);
-  valueBytes.copy(out, value);
-  out.writeUInt32LE(nameText.length, name);
-  nameText.copy(out, name + 4);
-  return out;
-}
-
 test('a local-only build reaches no host but loopback through workspace, worktree and chat', async ({}, testInfo) => {
   test.setTimeout(120_000);
 
@@ -137,10 +123,14 @@ test('a local-only build reaches no host but loopback through workspace, worktre
   let roots;
   let app;
   try {
+    // 1-2. A private mock provider and the recording proxy.
     mock = await startMockProvider();
     proxy = await startRefusingProxy();
     roots = createTempRoots();
 
+    // 3. Launch headless, isolated, behind the proxy, with the user's own
+    // provider path pointed at the mock (no E2E mock redirect is set, so
+    // both build shapes take the same path).
     app = await launchLocalOnlyApp({
       roots,
       proxyUrl: proxy.url,
@@ -154,6 +144,8 @@ test('a local-only build reaches no host but loopback through workspace, worktre
     const driver = new CanopyAppDriver(window);
     await driver.waitForShell({ timeout: 30_000 });
 
+    // 4. The local-only badge first: everything below means nothing in a
+    // normal build.
     await driver.openSettings();
     await driver.openSettingsSection('legal');
     await expect(
@@ -162,11 +154,24 @@ test('a local-only build reaches no host but loopback through workspace, worktre
     ).toBeVisible();
     await expect(window.getByTestId('settings-local-only-build')).toBeVisible();
     expect(await window.evaluate(() => window.api.localOnlyBuild)).toBe(true);
+    // The profiles are exclusive at run time: a local-only launch never
+    // reports the self-host profile (preload member api.selfHostBuild) too.
     expect(await window.evaluate(() => window.api.selfHostBuild)).toBe(false);
     await driver.closeSettings();
+    // No account gate: neither the blocking sign-in gate nor the guest
+    // upgrade prompt.
     await expect(window.getByTestId('cloud-sign-in-gate')).toHaveCount(0);
     await expect(window.getByTestId('guest-upgrade-nudge')).toHaveCount(0);
 
+    // 5. Guard canary. An empty log also passes when the guard is missing,
+    // so prove it is installed in every process that can open sockets:
+    // - Shell (`electronApp.evaluate`): shell's Node fetch
+    //   Node fetch (CAN-9874)
+    // - Renderer (`window.evaluate`): Chromium webRequest guard
+    // Each Node canary fails through the guarded socket connect (its
+    // process.nextTick destroy, code CANOPY_LOCAL_ONLY_EGRESS_BLOCKED); none
+    // of the reserved `.invalid` hosts is reported by an allowed-host source
+    // from registerLocalOnlyEgressHostSources.
     const mainCanary = await electronApp.evaluate(
       async (_electron, { url, timeoutMs }) => {
         try {
@@ -215,45 +220,21 @@ test('a local-only build reaches no host but loopback through workspace, worktre
       )
       .toEqual(expect.arrayContaining(expectedCanaries));
 
+    // Channel `observability:get-posthog-anonymous-id`: a local-only build
+    // hands the renderer no PostHog identity (behavior inventory declaration
+    // 2026-11-16-local-only-build-profile.yaml).
     expect(
       await window.evaluate(() =>
         window.api.observability.getPostHogAnonymousId(),
       ),
     ).toBeNull();
 
-    const crashPaths = await electronApp.evaluate(({ app: electron }) => ({
-      crashDumps: electron.getPath('crashDumps'),
-      exe: electron.getPath('exe'),
-    }));
-    const crashId = '0f0e0d0c-0b0a-4908-8706-050403020100.dmp';
-    mkdirSync(path.join(crashPaths.crashDumps, 'pending'), { recursive: true });
-    writeFileSync(
-      path.join(crashPaths.crashDumps, 'pending', crashId),
-      mainProcessMinidump(crashPaths.exe),
-    );
-    expect(
-      await window.evaluate(() => window.api.crashReports.pending()),
-    ).toEqual({ crashes: [] });
-    expect(
-      await window.evaluate(
-        (id) => window.api.crashReports.decide([id], 'send'),
-        crashId,
-      ),
-    ).toMatchObject({ ok: false, reason: 'local-only-build' });
-    expect(
-      await window.evaluate(() => window.api.feedbackCrashReportAvailability()),
-    ).toBeNull();
-    await expect(window.getByTestId('crash-report-prompt')).toHaveCount(0);
-    expect(
-      existsSync(
-        path.join(crashPaths.crashDumps, 'crash-report-decisions.json'),
-      ),
-    ).toBe(false);
-
+    // 6. The scripted reply, selected by the marker in the user message.
     await mock.registerScenario(CONVERSATION_MARKER, {
       llm: { steps: [{ text: ASSISTANT_REPLY, stopReason: 'end_turn' }] },
     });
 
+    // 7. A project from a folder, and a worktree on disk.
     const repoPath = initRepo(path.join(roots.fixtures, WORKSPACE_ID));
     const workspace = await window.evaluate(
       (request) => window.api.addWorkspaceFromFolder(request),
@@ -264,6 +245,8 @@ test('a local-only build reaches no host but loopback through workspace, worktre
       type: 'single-repo',
       repoPath,
     });
+    // Shell discovery need not provision the default cowork project. Check
+    // persistence of the code project this flow actually creates instead.
     await expect
       .poll(() => indexIds(roots.data), { timeout: 30_000 })
       .toContain(WORKSPACE_ID);
@@ -279,12 +262,15 @@ test('a local-only build reaches no host but loopback through workspace, worktre
     await expect
       .poll(
         () =>
+          // A new row is keyed by its UUID, the ID the create returns.
           worktreeRows(roots.data, WORKSPACE_ID).find(
             (row) => row.uuid === worktree.id,
           )?.setupPhase,
         { timeout: 30_000 },
       )
       .toBe('git-ready');
+    // A code project created on macOS keeps its checkouts where Spotlight
+    // does not index them; elsewhere they stay under `worktrees/`.
     expect(worktreeCheckoutRootName(roots.data, WORKSPACE_ID)).toBe(
       process.platform === 'darwin' ? 'worktrees.noindex' : 'worktrees',
     );
@@ -293,6 +279,7 @@ test('a local-only build reaches no host but loopback through workspace, worktre
       'workspaces',
       WORKSPACE_ID,
       worktreeCheckoutRootName(roots.data, WORKSPACE_ID),
+      // The checkout folder is named after the worktree's display name.
       worktree.displayName,
     );
     expect(existsSync(path.join(checkout, 'README.md'))).toBe(true);
@@ -300,56 +287,21 @@ test('a local-only build reaches no host but loopback through workspace, worktre
       WORKTREE_BRANCH,
     );
 
+    // 8. One chat turn in the new worktree. The renderer loaded its projects
+    // before the API calls above, so reload it to show the new rows.
     await window.reload();
     await driver.waitForShell({ timeout: 30_000 });
     await driver.openMainPage();
     await driver.selectWorktree(WORKTREE_BRANCH);
     const panel = window.getByTestId('panel-content-chat');
     await expect(panel).toBeVisible();
-    if (!process.env.CANOPY_E2E_LANE_RUNTIME_ROOT) {
-      await driver.openSettings();
-      await driver.openSettingsSection('account');
-      await expect(
-        window.getByTestId('settings-provider-claude'),
-      ).toContainText('Claude is not authenticated.', { timeout: 45_000 });
-      expect(
-        await window.evaluate(async () => {
-          const status = await window.api.getClaudeAuthStatus();
-          return status.authenticated === false && !status.probeFailed;
-        }),
-      ).toBe(true);
-      await driver.closeSettings();
-      await expect(panel).toBeVisible();
-    } else {
-      const unreachable = window.getByTestId('standing-conditions-toast');
-      await expect(unreachable).toContainText("Couldn't connect to Claude.", {
-        timeout: 30_000,
-      });
-      await expect(unreachable).toContainText('1 more issue');
-      await unreachable.getByTestId('toast-dismiss').click();
-      await expect(unreachable).toHaveCount(0);
-    }
+    // 9 (model picker). Pick Claude Sonnet, which the API key serves.
     const picker = panel.getByTestId('chat-model-picker');
     await picker.click();
     await selectModelOption(window, 'sonnet');
     const userMessage = `[${CONVERSATION_MARKER}] Say hello.`;
     const composer = panel.getByRole('textbox').first();
-    try {
-      await composer.click({ timeout: 15_000 });
-    } catch (error) {
-      const recovery = window.getByTestId('model-recovery-native-only');
-      const connect = window.getByTestId('model-recovery-sign-in');
-      if (
-        (await recovery.isVisible()) &&
-        (await connect.isVisible()) &&
-        (await connect.innerText()).trim() === 'Connect Claude'
-      ) {
-        throw new Error('Sonnet selection opened Connect Claude', {
-          cause: error,
-        });
-      }
-      throw error;
-    }
+    await composer.click();
     await composer.fill(userMessage);
     await window.getByRole('button', { name: 'Send message' }).click();
     await expect(panel.getByText(userMessage).first()).toBeVisible({
@@ -363,6 +315,11 @@ test('a local-only build reaches no host but loopback through workspace, worktre
       window.getByRole('button', { name: 'Stop generation', exact: true }),
     ).toHaveCount(0, { timeout: 30_000 });
 
+    // 9. Settings and the model picker again, after the turn, so their
+    // on-demand paths run with a provider in use and no account connected.
+    // The picker starts the hosted model-library:watch subscription and asks
+    // for AI credits availability; with the cloud off both answer "off"
+    // without a request, so the egress log stays at the expected canaries.
     await picker.click();
     await expect(
       window.getByTestId('chat-model-option-sonnet'),
@@ -373,6 +330,8 @@ test('a local-only build reaches no host but loopback through workspace, worktre
     await expect(window.getByTestId('settings-local-only-badge')).toBeVisible();
     await driver.closeSettings();
 
+    // 10. Let delayed startup tasks run: no input for longer than the
+    // scheduler's idle window, then time for their attempts to land.
     await window.waitForTimeout(STARTUP_TASK_IDLE_MS + STARTUP_TASK_SETTLE_MS);
     await app.close();
 
@@ -382,14 +341,23 @@ test('a local-only build reaches no host but loopback through workspace, worktre
         .sort(),
       'Electron tried to reach a host other than the expected canaries; see the attached egress log.',
     ).toEqual(expectedCanaries);
+    // Spike 3: with the opt-out environment, child processes that honor the
+    // proxy variables (agent CLIs, git, gh) attempt no connection at all.
     expect(
       Object.keys(proxy.summary().byHost).sort(),
       `Child processes tried to reach hosts through the proxy: ${JSON.stringify(proxy.summary())}`,
     ).toEqual([]);
+    // The mock's control plane keeps per-scenario observations only, not a
+    // log of every route, so the spec cannot prove nothing treated the mock
+    // as a hosted service; docs/local-only-build.md records this.
   } finally {
+    // 11. Always: the egress log as an attachment and in the output
+    // directory (CI uploads it from there), then stop and remove everything.
     try {
       await app?.close();
-    } catch {}
+    } catch {
+      // Already closed.
+    }
     const log = roots ? path.join(roots.data, EGRESS_LOG) : null;
     if (log && existsSync(log)) {
       const copy = testInfo.outputPath(EGRESS_LOG);
@@ -410,7 +378,17 @@ test('a local-only build reaches no host but loopback through workspace, worktre
   }
 });
 
+// CAN-7628: a fresh local-only profile with a Claude key and no Codex
+// executable (the launcher points CODEX_EXECUTABLE at a missing file) accepts
+// consent, imports a Claude project, and sends from Home with the default
+// model. Before the fix, chat:send-message rejected with a raw
+// `spawn …/uninstalled-codex ENOENT` once the plugin catalog held Codex
+// facets.
 test('a fresh local-only profile without Codex imports a Claude project and completes the first Home send', async ({}, testInfo) => {
+  // The first-run import lists only Claude projects outside the OS temp dir
+  // in a production build; the E2E build lifts that through
+  // CANOPY_E2E_ALLOW_TEMP_PROJECT_IMPORT, which the production local-only
+  // build compiles out. The first case above still runs in both shapes.
   test.skip(
     isProductionLocalOnlyBuild(),
     'Production discovery excludes temp-dir projects and has no E2E import seam.',
@@ -447,6 +425,11 @@ test('a fresh local-only profile without Codex imports a Claude project and comp
     });
     const { electronApp, window } = app;
 
+    // Every child process the shell starts goes through ChildProcess#spawn.
+    // Record each attempt to start the configured Codex executable in the
+    // shell, then prove the patch is live with a canary spawn of the
+    // configured missing executable before clearing the canary entry. Earlier startup launches and other processes
+    // (the core daemon) are not observed here.
     const expectedCodexExecutable = path.join(
       roots.providerHome,
       'uninstalled-codex',
@@ -480,7 +463,9 @@ test('a fresh local-only profile without Codex imports a Claude project and comp
         let child;
         try {
           child = spawn(codexExecutable, [], { stdio: 'ignore' });
-        } catch {}
+        } catch {
+          // Synchronous spawn failure still passed through ChildProcess#spawn.
+        }
         observed = attempts.length - before;
         attempts.splice(before, observed);
         if (child) {
@@ -514,7 +499,9 @@ test('a fresh local-only profile without Codex imports a Claude project and comp
       codexExecutable: expectedCodexExecutable,
       observed: 1,
     });
+    // 1. Consent, then the first-run import page lists the fixture project.
     const driver = new CanopyAppDriver(window);
+    // Nothing leaves this build, so the gate shows no "What you share" card.
     await expect(window.getByTestId('legal-consent-gate')).toBeVisible({
       timeout: 30_000,
     });
@@ -530,6 +517,7 @@ test('a fresh local-only profile without Codex imports a Claude project and comp
     await row.getByRole('checkbox').check();
     await window.getByTestId('first-run-import-submit').click();
 
+    // 2. Home, with the project actually imported.
     const editor = window
       .getByTestId('home-composer-editor')
       .locator('visible=true');
@@ -538,6 +526,7 @@ test('a fresh local-only profile without Codex imports a Claude project and comp
       .poll(() => indexIds(roots.data), { timeout: 30_000 })
       .toContain(IMPORT_FIXTURE_GIT_PROJECT);
 
+    // 3. The first send, on the default Claude model.
     const prompt = `[${FIRST_SEND_MARKER}] Reply to this request`;
     await editor.fill(prompt);
     await expect(
@@ -559,6 +548,7 @@ test('a fresh local-only profile without Codex imports a Claude project and comp
     ).toHaveCount(0, { timeout: 30_000 });
     await expect(window.getByText(/ENOENT/)).toHaveCount(0);
 
+    // 4. The Claude reads that used to start Codex answer with Claude content.
     const reads = await window.evaluate(async () => ({
       inventory: await window.invocableInventory.list({
         providerType: 'claude',
@@ -587,6 +577,7 @@ test('a fresh local-only profile without Codex imports a Claude project and comp
       }),
     );
 
+    // Verify the shell did not try to start the missing Codex binary.
     expect(
       await electronApp.evaluate(
         () => globalThis.__localOnlyCodexSpawnAttempts,
@@ -631,6 +622,7 @@ test('a fresh local-only profile without Codex imports a Claude project and comp
   }
 });
 
+/** Clicks a model row in the open picker, opening "More" groups if needed. */
 async function selectModelOption(window, modelId) {
   const menu = window.getByTestId('chat-model-menu');
   await expect(menu).toBeVisible();

@@ -69,11 +69,13 @@ const PROPOSE_ERRORS: Partial<
     code: 'validation_failed',
     message: `Instructions can be at most ${BOT_INSTRUCTIONS_MAX_LENGTH.toLocaleString('en-US')} characters.`,
   },
+  // CAN-9960: as a stopped schedule change answers.
   turn_stopped: {
     code: 'authorization_conflict',
     message:
       'The turn stopped before this Bot change was saved, so nothing changed.',
   },
+  // CAN-9816: wake checks.
   unknown_routine: {
     code: 'not_found',
     message:
@@ -99,23 +101,9 @@ const PROPOSE_ERRORS: Partial<
     message:
       'The routine already has that wake check (or has none to remove). No proposal was recorded.',
   },
-  unknown_browser_profile: {
-    code: 'not_found',
-    message:
-      'That browser profile was not found. Read the profiles with browser.profile.list and try again. No proposal was recorded.',
-  },
-  browser_profile_agent_access_off: {
-    code: 'validation_failed',
-    message:
-      "Agents can't use that browser profile. The person can turn on agent access for it in Settings, then you can ask again. No proposal was recorded.",
-  },
-  browser_profiles_unavailable: {
-    code: 'execution_failed',
-    message:
-      "Browser profiles couldn't be reached, so the profile couldn't be checked. No proposal was recorded. Try again.",
-  },
 };
 
+/** What a refused direct instructions change or undo tells the agent. */
 function instructionsChangeFailure(
   error: BotInstructionsChangeError,
   operation: 'save' | 'undo',
@@ -158,6 +146,12 @@ function instructionsChangeFailure(
   }
 }
 
+/**
+ * Whether an instructions change saves without a card (CAN-8696): it is
+ * for the calling chat's own Bot, and the chat's running turn answers only
+ * what the person at this computer typed there. Read from main's record of
+ * the turn, never from the payload; anything unknown asks with a card.
+ */
 function personAskedInOwnChat(
   botId: string,
   chat: { projectId: string; chatId: string },
@@ -173,6 +167,11 @@ function failure(code: AgentActionErrorCode, message: string): Response {
   return { ok: false, error: { code, message } };
 }
 
+/**
+ * A name, description or avatar change proposed over a revision the Bot has
+ * moved past (CAN-8702): nothing is recorded, and the agent hears the
+ * current revision so it can read the Bot again and propose in this turn.
+ */
 function staleRevision(currentRevision: number): Response {
   return failure(
     'validation_failed',
@@ -180,22 +179,33 @@ function staleRevision(currentRevision: number): Response {
   );
 }
 
+/**
+ * bots.propose for an agent chat. The caller and its chat come from the
+ * host, never from the payload. Records a proposal; changes no Bot.
+ */
 export async function dispatchBotProposeAction(
   action: unknown,
   caller: ProjectDiscoveryCaller,
   context: {
+    /** The calling chat's full address, from the trusted host. */
     chat: { projectId: string; worktreeId: string; chatId: string };
+    /** The host's tool call id, so a retried call returns its proposal. */
     requestKey?: string;
+    /** CAN-9960: the turn's Stop; a stopped turn saves no Bot change. */
     signal?: AbortSignal;
   },
 ): Promise<Response> {
+  // A proposal needs a chat to answer it; pipeline runs have none.
   if (caller.kind === 'pipeline')
     return failure(
       'unsupported_action',
       "bots.propose isn't available to pipelines.",
     );
+  // Bots off: nothing is read or written.
   if (!isBotsExperimentEnabled())
     return failure('unsupported_action', 'Bots are unavailable.');
+  // The shared Bot-effect admission: the access checked here is checked again
+  // just before the proposal is written.
   let admission: BotEffectAdmission;
   try {
     admission = await captureBotEffectAdmission({ caller });
@@ -237,6 +247,7 @@ export async function dispatchBotProposeAction(
   }
   let change: BotProposalChangeRequest | null;
   if (fields.kind === 'wake_check') {
+    // CAN-9816: the Bot is the calling chat's own, never the payload's.
     const botId = botIdForProjectId(context.chat.projectId);
     if (botId === null)
       return failure(
@@ -250,6 +261,7 @@ export async function dispatchBotProposeAction(
       ifCommand: fields.ifCommand,
     };
   } else {
+    // The action takes any opaque Bot ID; one the registry can't hold is unknown.
     change = parseBotProposalChange(fields);
   }
   if (change === null) return failure('unknown_bot', 'Bot was not found.');
@@ -269,6 +281,8 @@ export async function dispatchBotProposeAction(
         },
       ),
     );
+    // CAN-9953: applied at once when the person's Always allow covers it;
+    // otherwise the card waits for them.
     return {
       ok: true,
       result:
@@ -286,6 +300,7 @@ export async function dispatchBotProposeAction(
             },
     };
   } catch (error) {
+    // Access lost after the first check: the same refusal that check gives.
     if (error instanceof DiscoveryError)
       return failure(error.code, error.message);
     if (
@@ -304,6 +319,11 @@ export async function dispatchBotProposeAction(
   }
 }
 
+/**
+ * Saves or undoes an instructions change the person asked for (CAN-8696).
+ * Admission, the Bot's existence and the turn's origin are checked again
+ * just before the write; a change already decided against stores nothing.
+ */
 async function dispatchDirectInstructionsChange(
   request:
     | {
@@ -322,6 +342,7 @@ async function dispatchDirectInstructionsChange(
   const { getBotInstructionsChatChanges } =
     await import('../../lib/daemon-bots-route');
   const changes = getBotInstructionsChatChanges();
+  // The service checks the Bot is still live; this checks the caller.
   const beforeWrite = (): Promise<void> =>
     admitBotEffect(admission, (assertCurrent) => {
       assertCurrent();
@@ -329,6 +350,7 @@ async function dispatchDirectInstructionsChange(
         throw new BotProposalError('experiment_off');
       if (context.signal?.aborted === true)
         throw new BotProposalError('turn_stopped');
+      // The person's turn may have ended, or another input steered into it.
       if (!personAskedInOwnChat(request.botId, context.chat))
         throw new DirectChangeWithdrawn();
     });
@@ -368,6 +390,7 @@ async function dispatchDirectInstructionsChange(
   }
 }
 
+/** The turn stopped being only the person's before the write. */
 class DirectChangeWithdrawn extends Error {
   constructor() {
     super('direct_change_withdrawn');

@@ -1,6 +1,20 @@
 import { CanopyClientError } from '@canopy/core-client';
 import { createSkillSuggestionClient } from '../daemon-client';
 
+/*
+ * CAN-9911: Electron main's skill suggestion client over a fake core-daemon
+ * session. Core-daemon is the single writer of the suggestion state; main
+ * sends each write as a typed instruction carrying the gate epoch its work
+ * started under. Every call first brings the daemon to main's gate, epoch
+ * and memberships (the first with a reset), and a restarted daemon that
+ * refuses as unconfigured gets them again. While suggestions are off, reads
+ * fail closed in process and a turn matched before a gate change is never
+ * sent. An opt-out or workspace purge made during an outage is kept and sent
+ * first once the daemon answers. An ended events stream empties the
+ * read-only mirror and tells the windows. Folded into this golden (jest budget full): the same
+ * fail-closed-on-outage contract.
+ */
+
 const ORIGIN = { projectId: 'p1', worktreeId: 'w1', chatId: 'c1' };
 const PREFIX = 'core.catalog.skillSuggestion.';
 type Sent = { name: string; params: Record<string, unknown> };
@@ -8,6 +22,7 @@ type Frame = { kind: 'item'; item: unknown };
 
 interface FakeDaemon {
   sent: Sent[];
+  /** While set, queries wait for it: a reply held in flight. */
   hold: Promise<void> | null;
   failing: boolean;
   unconfigured: boolean;
@@ -62,6 +77,7 @@ function fakeDaemon(): FakeDaemon {
     async query(name, params) {
       daemon.sent.push({ name, params });
       if (daemon.failing) throw new Error('unreachable');
+      // The reply is evaluated when the query arrives, then held in flight.
       const reply = answer(name);
       if (daemon.hold) await daemon.hold;
       return reply;
@@ -151,6 +167,7 @@ export function registerSkillSuggestionClientSuite(): void {
 
       const epoch = client.epoch();
       await client.matchTurn(epoch, TURN);
+      // The first configure resets an earlier main's banners, before any turn.
       expect(names(first)).toEqual(['configure', 'matchTurn']);
       expect(first.sent[0]?.params).toEqual({
         enabled: true,
@@ -161,6 +178,7 @@ export function registerSkillSuggestionClientSuite(): void {
       });
       expect(first.sent[1]?.params).toMatchObject({ epoch, turn: TURN });
 
+      // Scan and backfill writes carry the epoch; results pass through.
       await expect(client.commitScan(epoch, 'personal', [])).resolves.toEqual({
         applied: true,
         confirmed: 1,
@@ -185,11 +203,15 @@ export function registerSkillSuggestionClientSuite(): void {
       ]);
       expect(first.sent[2]?.params).toMatchObject({ epoch });
 
+      // The mirror follows the events and the windows are told.
       first.push({ pendingOrigins: [ORIGIN], changed: ORIGIN });
       await settle();
       expect(client.pendingOrigins()).toEqual([ORIGIN]);
       expect(changed.at(-1)).toEqual({ origin: ORIGIN });
 
+      // A membership change reaches the daemon without waiting for a call,
+      // the windows refetch, and a reply the daemon evaluated before it
+      // shows nothing of the organization left.
       first.sent.length = 0;
       changed.length = 0;
       organizations = new Map();
@@ -197,6 +219,8 @@ export function registerSkillSuggestionClientSuite(): void {
       await settle();
       expect(names(first)).toEqual(['configure']);
       expect(changed).toEqual([{ origin: ORIGIN }, {}]);
+      // Replies the daemon evaluated while the person was still a member,
+      // held in flight across the departure, show nothing of it.
       organizations = new Map([['o1', 'Acme']]);
       listeners.organizations();
       await settle();
@@ -226,6 +250,8 @@ export function registerSkillSuggestionClientSuite(): void {
         reset: false,
       });
 
+      // The gate closes: the epoch moves, the mirror empties at once, the
+      // daemon is told, and a turn observed before it is never sent.
       first.sent.length = 0;
       enabled = false;
       listeners.gate();
@@ -243,6 +269,8 @@ export function registerSkillSuggestionClientSuite(): void {
       await expect(client.list()).resolves.toEqual([]);
       expect(first.sent).toEqual([]);
 
+      // A restarted daemon refuses as unconfigured: main passes the gate
+      // again and the write is sent once more.
       enabled = true;
       listeners.gate();
       await settle();
@@ -278,6 +306,8 @@ export function registerSkillSuggestionClientSuite(): void {
         'backfillComplete',
       ]);
 
+      // Only a decision from the showing window and original chat can
+      // recover a delivered ticket. Successful decisions consume it.
       await client.resolve(dismiss, 2);
       expect(second.sent.at(-1)?.params).not.toHaveProperty('recovery');
       await client.resolve({ ...dismiss, chatId: 'other' }, 1);
@@ -290,6 +320,7 @@ export function registerSkillSuggestionClientSuite(): void {
       await client.resolve(dismiss, 1);
       expect(second.sent.at(-1)?.params).not.toHaveProperty('recovery');
 
+      // An ended stream empties the mirror and tells the chat's windows.
       second.push({ pendingOrigins: [ORIGIN], changed: ORIGIN });
       await settle();
       expect(client.pendingOrigins()).toEqual([ORIGIN]);
@@ -299,10 +330,13 @@ export function registerSkillSuggestionClientSuite(): void {
       expect(client.pendingOrigins()).toEqual([]);
       expect(changed).toEqual([{ origin: ORIGIN }, {}]);
 
+      // An unreachable daemon shows no banner and fails the list.
       second.failing = true;
       await expect(client.getPending(ORIGIN, 1)).resolves.toBeNull();
       await expect(client.list()).rejects.toThrow('unreachable');
 
+      // An opt-out and a workspace deletion during the outage are kept and
+      // reach the daemon, in order, before the next call.
       await expect(client.resetForPreferenceOff()).rejects.toThrow(
         'unreachable',
       );
@@ -320,6 +354,8 @@ export function registerSkillSuggestionClientSuite(): void {
       await client.getPending(ORIGIN, 1);
       expect(names(second)).toEqual(['getPending']);
 
+      // An opt-out that failed in an outage reaches the daemon once it
+      // answers, even with the gate closed and no further call made.
       enabled = false;
       second.failing = true;
       listeners.gate();
@@ -333,6 +369,8 @@ export function registerSkillSuggestionClientSuite(): void {
       await settle();
       expect(names(second)).toEqual(['configure', 'resetForPreferenceOff']);
 
+      // A daemon that restarted before acknowledging a queued opt-out refuses
+      // it as unconfigured; the reconnect configures it and sends the reset.
       second.failing = true;
       await expect(client.resetForPreferenceOff()).rejects.toThrow(
         'unreachable',
@@ -364,12 +402,15 @@ export function registerSkillSuggestionClientSuite(): void {
         subscribeGate: () => (): void => undefined,
         organizations: () => new Map(),
         subscribeOrganizations: () => (): void => undefined,
+        // A slow root read, so the second read arrives mid catch-up.
         existingWorkspaces: () =>
           new Promise((resolve) =>
             setTimeout(() => resolve(new Set(['p1'])), 20),
           ),
       });
+      // Two reads at once: neither overtakes the catch-up in flight.
       await Promise.all([client.list(), client.list()]);
+      // Nothing is read before deletions missed in an outage are caught up.
       expect(names(daemon)).toEqual([
         'configure',
         'purgeMissingWorkspaces',
@@ -378,6 +419,7 @@ export function registerSkillSuggestionClientSuite(): void {
       ]);
       expect(daemon.sent[1]?.params).toEqual({ liveWorkspaceIds: ['p1'] });
       await client.purgeWorkspace('gone');
+      // The daemon restarted: its configure carries this run's purges.
       daemon.sent.length = 0;
       daemon.unconfigured = true;
       await client.markScanned(client.epoch(), 'personal', 1);
@@ -399,6 +441,7 @@ export function registerSkillSuggestionClientSuite(): void {
           Promise.resolve({
             client: daemon,
             signal: new AbortController().signal,
+            // A resumed lease replays no registration.
             lease: { register: (): void => undefined },
           } as never),
         isLatched: () => false,
@@ -435,6 +478,7 @@ export function registerSkillSuggestionClientSuite(): void {
               },
             },
             signal: new AbortController().signal,
+            // A resumed lease replays no registration.
             lease: { register: (): void => undefined },
           } as never),
         isLatched: () => false,
@@ -451,6 +495,7 @@ export function registerSkillSuggestionClientSuite(): void {
       daemon.end();
       await settle();
       expect(client.pendingOrigins()).toEqual([]);
+      // No further call: the backoff reopens it and the mirror follows again.
       await new Promise((resolve) => setTimeout(resolve, 40));
       expect(opens).toBe(2);
       daemon.push({ pendingOrigins: [ORIGIN], changed: ORIGIN });
@@ -484,9 +529,11 @@ export function registerSkillSuggestionClientSuite(): void {
         subscribeOrganizations: () => (): void => undefined,
         purgeRetryMs: 1_000,
       });
+      // Like the renderer: every change refetches the list.
       client.subscribe(() => void client.list().catch(() => undefined));
       await client.list();
       await new Promise((resolve) => setTimeout(resolve, 50));
+      // One open, then only the backoff reopens it.
       expect(opens).toBe(1);
     });
   });

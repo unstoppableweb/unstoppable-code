@@ -1,7 +1,6 @@
 import {
   CatalogMcpServerIndexListRevision1ResultSchema,
   CORE_CATALOG_MCP_SERVER_DELETE_REVISION,
-  CORE_CATALOG_MCP_SERVER_STATUS_ACCOUNT_REVISION,
   CORE_CATALOG_MCP_SERVER_STORED_VALUES_REVISION,
   McpServerFileViewSchema,
   safeParseCanopySchema,
@@ -16,15 +15,11 @@ import {
   type CatalogMcpServerDetectedSelections,
   type CatalogMcpServerFileView,
   type CatalogMcpServerHealthCheckResult,
-  type CatalogMcpServerHealthReport,
   type CatalogMcpServerIndexListResult,
   type CatalogMcpServerSaveParams,
-  type CatalogMcpServerStatusListEntry,
-  type CatalogMcpServerStatusListResult,
+  type CatalogMcpServerStatusEntry,
   type CatalogMcpServerTestConnectionResult,
   type CatalogMcpServerToolsCacheEntry,
-  type CatalogMcpServerTransportDigestGetResult,
-  type McpAccountReauthReport,
 } from '@canopy/protocol/canopy-core';
 import { isDesktopPeerCaller } from '../../runtime/dispatch-tag-scope';
 import {
@@ -36,21 +31,15 @@ import type {
   CanopyDispatcherInstructionHandlerMap,
   CanopyHandlerContext,
 } from '../../runtime/types';
-import { McpOAuthAttachUnavailableError } from '../mcp-oauth/errors';
 import {
   McpConfigNotFoundError,
   McpConfigStateError,
   McpCuratedTransitionError,
   McpPublicationUncertainError,
   McpRemovalRefusedError,
-  McpServerSecretsUnavailableError,
   McpServerUnlinkError,
 } from './mcp-server-repository';
 import { McpStoredSecretError } from './mcp-server-security';
-import {
-  MCP_SERVER_PROBE_SECRETS_UNAVAILABLE_REPAIR,
-  MCP_SERVER_SECRETS_UNAVAILABLE_REPAIR,
-} from '../execution-secrets/errors';
 import {
   MCP_ACCOUNT_PROBE_SIGN_IN_MESSAGE,
   MCP_ACCOUNT_PROBE_UNAVAILABLE_MESSAGE,
@@ -58,17 +47,16 @@ import {
 } from './mcp-account-probe';
 
 export interface CoreMcpServerHost {
-  listStatuses(): Promise<CatalogMcpServerStatusListEntry[]>;
-  listStatusesForAccount(options: {
-    readonly expectedAccountId: string;
-    readonly freshAccounts?: boolean;
-    readonly reauth?: McpAccountReauthReport;
+  /**
+   * With `expectedAccountId`, account configs read their connection state
+   * with the daemon's Cloud credential, bound to that account; without it
+   * they list `not_connected` (CAN-10372).
+   */
+  listStatuses(options?: {
+    readonly expectedAccountId?: string;
+    /** The call's deadline: no Cloud read starts, or is awaited, after it. */
     readonly signal?: AbortSignal;
-  }): Promise<CatalogMcpServerStatusListEntry[] | 'account_changed'>;
-  recordReportedHealth(
-    report: CatalogMcpServerHealthReport,
-    expectedAccountId?: string,
-  ): Promise<boolean>;
+  }): Promise<CatalogMcpServerStatusEntry[]>;
   loadIndex(): Promise<CatalogMcpServerIndexListResult>;
   loadServer(serverId: string): Promise<CatalogMcpServerFileView>;
   saveServer(
@@ -91,6 +79,11 @@ export interface CoreMcpServerHost {
     enabled: boolean,
     signal?: AbortSignal,
   ): Promise<{ changed: boolean }>;
+  /**
+   * `expectedAccountId` is the account the caller is signed in as; an
+   * account-handler probe with none, or under another account, refuses
+   * (CAN-10372).
+   */
   checkHealth(
     serverId: string,
     configId: string | undefined,
@@ -111,13 +104,11 @@ export interface CoreMcpServerHost {
   ): Promise<CatalogMcpServerToolsCacheEntry | null>;
   listDetected(
     selections: CatalogMcpServerDetectedSelections,
-    signal?: AbortSignal,
   ): Promise<CatalogMcpServerDetectedListResult>;
-  transportDigest(
-    serverId: string,
-    configId: string,
-    collation: string,
-  ): Promise<CatalogMcpServerTransportDigestGetResult>;
+  /**
+   * One account connection's live tools through the Cloud MCP proxy
+   * (CAN-10372). Absent, the query refuses as unavailable.
+   */
   discoverAccountTools?(
     connectionId: string,
     expectedAccountId: string,
@@ -240,6 +231,8 @@ function toDeleteError(
       error,
     );
   }
+  // Nothing was removed: not an index failure after the definition went.
+  // Revision 1 doesn't declare the code, so it keeps its index failure.
   if (
     error instanceof McpServerUnlinkError &&
     revision !== undefined &&
@@ -255,6 +248,7 @@ function toDeleteError(
       error,
     );
   }
+  // A filesystem error names host paths: it stays the cause, off the wire.
   return new CanopyOperationError(
     {
       kind: 'unavailable',
@@ -290,6 +284,7 @@ function toDeletePlanError(error: unknown): CanopyOperationError {
       error,
     );
   }
+  // A filesystem error names host paths: it stays the cause, off the wire.
   return new CanopyOperationError(
     {
       kind: 'unavailable',
@@ -300,6 +295,11 @@ function toDeletePlanError(error: unknown): CanopyOperationError {
   );
 }
 
+/**
+ * A toggle refuses as a save does; a missing server or config is not found.
+ * A failure once its writes began is code-free, so main reads it as an
+ * unconfirmed write and refreshes.
+ */
 function toSetEnabledError(error: unknown): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   if (error instanceof McpConfigNotFoundError) return toProbeError(error);
@@ -319,6 +319,7 @@ function toSetEnabledError(error: unknown): CanopyOperationError {
         kind: 'failed_precondition',
         code: 'core.catalog.mcpServer.stateUnusable',
         message: error.message,
+        // Main rebuilds its own state error, which its callers map.
         details: { document: error.document, state: error.state },
         retry: { kind: 'never' },
       },
@@ -339,19 +340,10 @@ function toSetEnabledError(error: unknown): CanopyOperationError {
 
 function toProbeError(error: unknown): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
+  // Not capability_unavailable or permission_denied: main reads those as a
+  // decline and would answer in process (CAN-10372).
   if (error instanceof McpAccountProbeRefusedError) {
     return accountRefusal(error.message, error, error.signInRequired);
-  }
-  if (error instanceof McpOAuthAttachUnavailableError) {
-    return new CanopyOperationError(
-      {
-        kind: 'unavailable',
-        code: 'core.catalog.mcpServer.oauthUnavailable',
-        message: error.message,
-        retry: { kind: 'same_request' },
-      },
-      error,
-    );
   }
   if (error instanceof McpConfigNotFoundError) {
     return new CanopyOperationError(
@@ -379,60 +371,6 @@ function toProbeError(error: unknown): CanopyOperationError {
   );
 }
 
-function toProbeRunError(error: unknown): CanopyOperationError {
-  if (error instanceof McpServerSecretsUnavailableError)
-    return serverSecretsUnavailableError(
-      error,
-      MCP_SERVER_PROBE_SECRETS_UNAVAILABLE_REPAIR,
-    );
-  return toProbeError(error);
-}
-
-function serverSecretsUnavailableError(
-  error: McpServerSecretsUnavailableError,
-  repair: string,
-): CanopyOperationError {
-  return new CanopyOperationError(
-    {
-      kind: 'unavailable',
-      code: 'core.catalog.mcpServer.serverSecretsUnavailable',
-      message: repair,
-      retry: { kind: 'never' },
-    },
-    error,
-  );
-}
-
-function toTransportDigestError(error: unknown): CanopyOperationError {
-  if (error instanceof CanopyOperationError) return error;
-  if (error instanceof McpServerSecretsUnavailableError)
-    return serverSecretsUnavailableError(
-      error,
-      MCP_SERVER_SECRETS_UNAVAILABLE_REPAIR,
-    );
-  if (error instanceof McpConfigNotFoundError) return toProbeError(error);
-  if (error instanceof McpConfigStateError) return toReadError(error);
-  return new CanopyOperationError(
-    {
-      kind: 'invalid_argument',
-      message: "The MCP server file couldn't be read.",
-      retry: { kind: 'never' },
-    },
-    error,
-  );
-}
-
-function digestCollation(collation: string): string | undefined {
-  try {
-    if (Intl.getCanonicalLocales(collation).length !== 1) return undefined;
-    return Intl.Collator.supportedLocalesOf([collation]).length
-      ? collation
-      : 'en';
-  } catch {
-    return undefined;
-  }
-}
-
 function accountRefusal(
   message: string,
   cause?: unknown,
@@ -441,6 +379,7 @@ function accountRefusal(
   return new CanopyOperationError(
     {
       kind: 'failed_precondition',
+      // D1's refusal has its own code: stable IPC presents it as sign-in.
       code: signInRequired
         ? 'core.catalog.mcpServer.accountSignInRequired'
         : 'core.catalog.mcpServer.accountUnavailable',
@@ -451,6 +390,13 @@ function accountRefusal(
   );
 }
 
+/**
+ * The account a probe, discovery or status list is bound to (CAN-10372).
+ * The reserved `expectedCloudAccountId` is honoured only from the launching
+ * desktop's proven peer (common.ts's reserved-metadata contract): from anyone
+ * else it reads as unbound, so an account server refuses with the sign-in
+ * copy and the daemon's credential is never spent.
+ */
 function boundCloudAccountId(
   context: CanopyHandlerContext,
 ): string | undefined {
@@ -458,6 +404,7 @@ function boundCloudAccountId(
   return context.metadata?.expectedCloudAccountId?.trim() || undefined;
 }
 
+/** `accountTools.discover`'s refusal, or the proxy's discovery failure. */
 function toAccountToolsError(error: unknown): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   if (error instanceof McpAccountProbeRefusedError)
@@ -474,6 +421,11 @@ function toAccountToolsError(error: unknown): CanopyOperationError {
   );
 }
 
+/**
+ * A caller that sent no `revision` validates the revision-1 reply, so it
+ * gets that reply or the `internal` failure an out-of-bounds value gave
+ * before CAN-10371, never the wider revision-2 values (protocol rule 5).
+ */
 function revision1Reply<T>(schema: CanopySchema, reply: T): T {
   if (!safeParseCanopySchema(schema, reply).success)
     throw canopyInvalidHandlerResultError();
@@ -490,26 +442,19 @@ export function createCoreMcpServerHandlers(host: CoreMcpServerHost): {
 } {
   return {
     queries: {
-      'core.catalog.mcpServer.status.list': async (
-        params,
-        context,
-      ): Promise<CatalogMcpServerStatusListResult> => {
-        const expectedAccountId =
-          params.revision === CORE_CATALOG_MCP_SERVER_STATUS_ACCOUNT_REVISION
-            ? boundCloudAccountId(context)
-            : undefined;
+      'core.catalog.mcpServer.status.list': async (_params, context) => {
+        // Only the launching desktop's proven peer, naming its account,
+        // spends the daemon's Cloud credential on account state, or sees an
+        // account probe's reachability; any other call gets the pre-CAN-10372
+        // `not_connected` and no probed health, with nothing sent.
+        const expectedAccountId = boundCloudAccountId(context);
         try {
-          if (expectedAccountId === undefined)
-            return { statuses: await host.listStatuses() };
-          const statuses = await host.listStatusesForAccount({
-            expectedAccountId,
-            ...(params.freshAccounts ? { freshAccounts: true } : {}),
-            ...(params.reauth ? { reauth: params.reauth } : {}),
-            signal: context.signal,
-          });
-          return statuses === 'account_changed'
-            ? { statuses: [], accountChanged: true }
-            : { statuses };
+          return {
+            statuses: await host.listStatuses({
+              ...(expectedAccountId ? { expectedAccountId } : {}),
+              signal: context.signal,
+            }),
+          };
         } catch (error) {
           throw toReadError(error);
         }
@@ -558,6 +503,8 @@ export function createCoreMcpServerHandlers(host: CoreMcpServerHost): {
         params,
         context,
       ) => {
+        // Bound to the account the caller names, as the mcpAccount reads
+        // are: an unbound call never spends the daemon's credential.
         const expected = boundCloudAccountId(context);
         if (!expected)
           throw accountRefusal(
@@ -577,27 +524,9 @@ export function createCoreMcpServerHandlers(host: CoreMcpServerHost): {
           throw toAccountToolsError(error);
         }
       },
-      'core.catalog.mcpServer.transportDigest.get': async (params) => {
-        const collation = digestCollation(params.collation);
-        if (collation === undefined)
-          throw new CanopyOperationError({
-            kind: 'invalid_argument',
-            message: 'The collation is not a valid locale.',
-            retry: { kind: 'never' },
-          });
+      'core.catalog.mcpServer.detected.list': async (params) => {
         try {
-          return await host.transportDigest(
-            params.serverId,
-            params.configId,
-            collation,
-          );
-        } catch (error) {
-          throw toTransportDigestError(error);
-        }
-      },
-      'core.catalog.mcpServer.detected.list': async (params, context) => {
-        try {
-          return await host.listDetected(params.selections, context.signal);
+          return await host.listDetected(params.selections);
         } catch (error) {
           throw toReadError(error);
         }
@@ -653,18 +582,8 @@ export function createCoreMcpServerHandlers(host: CoreMcpServerHost): {
             boundCloudAccountId(context),
           );
         } catch (error) {
-          throw toProbeRunError(error);
+          throw toProbeError(error);
         }
-      },
-      'core.catalog.mcpServer.health.report': async (params, context) => {
-        const { _meta, ...report } = params;
-        void _meta;
-        return {
-          recorded: await host.recordReportedHealth(
-            report,
-            boundCloudAccountId(context),
-          ),
-        };
       },
       'core.catalog.mcpServer.connection.test': async (params, context) => {
         try {
@@ -675,7 +594,7 @@ export function createCoreMcpServerHandlers(host: CoreMcpServerHost): {
             boundCloudAccountId(context),
           );
         } catch (error) {
-          throw toProbeRunError(error);
+          throw toProbeError(error);
         }
       },
     },

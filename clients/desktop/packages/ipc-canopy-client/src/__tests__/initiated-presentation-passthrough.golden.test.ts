@@ -1,3 +1,14 @@
+/**
+ * Golden (CAN-4174): a controller built on the portable adapter carries an
+ * automation's initiation facts through untouched. Since revision 4 of
+ * `core.chat.events` added `open`, a queued row a desktop sends in
+ * `chat:get-state` (or a `chat:send-message` reply) can carry
+ * `automationDispatch.initiated.presentation: 'open'`. The adapter's
+ * `chat:get-state` and `chat:send-message` reply guards check only the top
+ * level of the reply, so such a reply is admitted and used, and the reply is
+ * deep-equal before and after: nothing in the adapter rejects, reads or
+ * rewrites the value. Each reply is deep-frozen, so any write to it throws.
+ */
 import type { RemoteIpcTransport } from '@canopy/protocol/remote-control';
 import { REMOTE_IPC_CHANNELS } from '@canopy/protocol/remote-control/channels';
 import { createIpcCanopyClient } from '../index';
@@ -126,6 +137,7 @@ describe("an automation's queued initiation facts pass through the portable adap
         chatId: 'adv-1',
       },
     });
+    // Refused because of the queued row the guard admitted.
     expect(receipt).toMatchObject({ ok: false });
     expect(receipt.error).toMatch(/active/);
     expect(channels).toEqual([C.chatGetState]);

@@ -8,6 +8,7 @@ const ImportSessionModal = lazy(() =>
   })),
 );
 
+/** App-wide host so git and Cowork workspace surfaces share one import flow. */
 export function ImportSessionModalHost(): JSX.Element | null {
   const target = useImportSessionModalStore((state) => state.target);
   const close = useImportSessionModalStore((state) => state.close);

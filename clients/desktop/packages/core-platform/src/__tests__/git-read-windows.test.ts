@@ -47,10 +47,12 @@ import {
   type NativeProcess,
 } from './git-read-fixtures';
 
+// Native Windows only: the PlatformServices job's windows-2022 leg runs it.
 const windows = process.platform === 'win32';
 const nativeDescribe = windows ? describe : describe.skip;
 const evidence = evidenceRecorder('windows');
 
+/** libuv v1.51 `src/win/process.c` `required_vars`. */
 const LIBUV_REQUIRED = [
   'HOMEDRIVE',
   'HOMEPATH',
@@ -67,6 +69,7 @@ const LIBUV_REQUIRED = [
 const AMBIENT_ONLY = 'CANOPY_GIT_READ_AMBIENT_ONLY';
 const PATHEXT = '.COM;.EXE;.BAT;.CMD';
 const RESERVE_MS = 2000;
+// A loaded hosted runner can report settlement this late.
 const SLACK_MS = 750;
 
 const delay = (ms: number): Promise<void> =>
@@ -89,10 +92,12 @@ let emptyConfig = '';
 let systemRoot = '';
 let system32 = '';
 let gitPath = '';
+/** `gitPath` with the version production's selection parses from it. */
 let selectedGit: SelectedGit = { executable: '', version: undefined };
 let serial = 0;
 let suiteSince = '';
 let processes: FixtureProcesses | undefined;
+/** Each test's cleanup, by test name; recorded with the temp-directory removal. */
 const cleanups: Record<string, CleanupResult> = {};
 
 function fx(): FixtureProcesses {
@@ -100,6 +105,7 @@ function fx(): FixtureProcesses {
   return processes;
 }
 
+/** A tracked process: by lifeline for a Node fixture, by start time otherwise. */
 interface Watch {
   readonly pid: number;
   state(): Liveness;
@@ -165,10 +171,16 @@ function fixture(name: string, files: Record<string, string> = {}): string {
   return target;
 }
 
+/**
+ * Node under another name: it then runs the script named by its first
+ * argument. Copied: a hard link would name the suite's own running node.exe
+ * image, which Windows may refuse to delete with the temp directory.
+ */
 function plantNode(target: string): void {
   copyFileSync(process.execPath, target);
 }
 
+// Fixture scripts join the suite's lifeline; a fixture is its directory name.
 const IN_FIXTURE = "require('node:path').basename(__dirname)";
 const IN_CWD = "require('node:path').basename(process.cwd())";
 const IDLE = 'setInterval(() => {}, 1000);';
@@ -182,6 +194,7 @@ function samePath(left: string | undefined, right: string): boolean {
   return real(left) === real(right);
 }
 
+/** Isolated from the runner's and the user's Git configuration. */
 function gitEnv(extra: Record<string, string> = {}): Record<string, string> {
   return {
     SystemRoot: systemRoot,
@@ -230,6 +243,7 @@ function locateGit(): string {
 const runner = (options: Partial<GitReadRunnerOptions> = {}): GitReadRunner =>
   createGitReadRunner({ os: 'win32', ...options });
 
+/** Bounded; what still holds the directory is recorded with the error. */
 async function removeDir(
   target: string,
 ): Promise<{ attempts: number; error: unknown; remaining: string[] }> {
@@ -255,8 +269,14 @@ async function removeDir(
   return { attempts: 3, error, remaining };
 }
 
+/** Names a fixture can start, directly or through Git for Windows. */
 const AUDITED = new Set(['cmd.exe', 'conhost.exe', 'git.exe', 'node.exe', 'sh.exe', 'bash.exe', 'sleep.exe', 'taskkill.exe', 'where.exe', 'powershell.exe']); // prettier-ignore
 
+/**
+ * Processes created since the suite began that still run, other than this
+ * query: untracked leftovers, or unrelated runner activity under an audited
+ * name. Recorded only, because the two cannot be told apart.
+ */
 function untrackedSurvivors(since: string): unknown {
   const table = fx().processTable();
   if ('failure' in table) return { failure: table.failure };
@@ -290,6 +310,7 @@ beforeAll(async () => {
   });
 });
 
+// Ends every process the test left; one it cannot confirm gone fails the test.
 afterEach(async () => {
   if (processes === undefined) return;
   const result = await processes.reap('test');
@@ -303,6 +324,8 @@ afterEach(async () => {
 afterAll(async () => {
   const failures: string[] = [];
   if (windows && dir !== '') {
+    // A fixture still starting connects within this; one that never does
+    // ends itself when the lifeline server closes.
     await delay(500);
     const final = processes === undefined ? null : await processes.reap('all');
     await processes?.close();
@@ -623,6 +646,7 @@ nativeDescribe(
             code: 'selection_rejected',
             explicit: false,
           });
+          // A repaired saved choice is retried immediately, not after a rejection TTL.
           rmSync(saved.root, { recursive: true });
           const restored = installedGit('restored');
           symlinkSync(restored.root, saved.root, 'junction');
@@ -670,6 +694,8 @@ nativeDescribe(
       });
     });
 
+    // D2: where.exe is resolved through the supplied PATH and spawned by its
+    // absolute path; where.exe itself then lists its cwd before PATH.
     describe('where.exe git', () => {
       function whereGit(cwd: string, path: string): Promise<GitReadOutput> {
         return runner().run(
@@ -727,6 +753,7 @@ nativeDescribe(
         expect(output).toMatchObject({ code: 1, stdout: '' });
       });
 
+      // libuv's search_path would try the spawn cwd before PATH.
       it('runs System32 where.exe from the supplied PATH, not one planted in the request cwd', async () => {
         const cwd = fixture('where-planted', {
           git: "process.stdout.write('planted where.exe ran');",
@@ -776,6 +803,8 @@ nativeDescribe(
       });
     });
 
+    // D1 against libuv's make_program_env: absent required keys are supplied
+    // empty, and a missing or unusable PATH or SystemRoot is refused.
     describe('child environment', () => {
       const DUMP = [
         'const env = {};',
@@ -797,6 +826,7 @@ nativeDescribe(
             readonly started: false;
             readonly code: number | null;
             readonly stderr: string;
+            /** The request's rejection code; null when the child ran. */
             readonly rejected: string | null;
           };
 
@@ -834,6 +864,7 @@ nativeDescribe(
         };
       }
 
+      /** Every key matching `name` case-insensitively, as the child sees it. */
       function entries(dump: Dump, name: string): [string, unknown][] {
         return Object.entries(dump.env).filter(
           ([key]) => key.toUpperCase() === name,
@@ -858,6 +889,7 @@ nativeDescribe(
         );
       }
 
+      /** Classifies a value without recording it; `supplied` wins over host. */
       function seen(
         observed: Observed,
         name: string,
@@ -975,6 +1007,8 @@ nativeDescribe(
       });
     });
 
+    // Recorded only: the suite identifies its processes by lifeline and .NET
+    // start time, not by this CIM query.
     describe('inspectProcess on a live fixture', () => {
       it('never reports it absent, and records each query it ran', async () => {
         const cwd = fixture('inspect', { 'leaf.js': leafScript() });
@@ -1030,7 +1064,10 @@ nativeDescribe(
       });
     });
 
+    // C2/D3: taskkill is asynchronous; settlement waits for it within the
+    // reserve, and one still running then continues within the port's bound.
     describe('taskkill settlement', () => {
+      /** A runner root and the descendant it starts, each on its lifeline. */
       const treeScript = (): string =>
         [
           "const { spawn } = require('node:child_process');",
@@ -1038,6 +1075,7 @@ nativeDescribe(
           `spawn(process.execPath, ['-e', ${JSON.stringify(`${fx().join('descendant', IN_CWD)}; ${IDLE}`)}], { stdio: 'ignore', windowsHide: true });`, // prettier-ignore
           IDLE,
         ].join('\n');
+      // Stands in for taskkill: runs the real one at `invokeAt` (epoch ms).
       const helperScript = (): string =>
         [
           "const { execFile } = require('node:child_process');",
@@ -1048,7 +1086,9 @@ nativeDescribe(
           "  execFile(taskkill, args, { windowsHide: true }, (error) => line.finish('taskkill ended', { code: error ? (error.code ?? null) : 0 }, error ? 1 : 0));", // prettier-ignore
           '}, Math.max(0, Number(invokeAt) - Date.now()));',
         ].join('\n');
+      // 0.5 s after the reserve ends, 1.5 s before the port's 4 s execFile bound.
       const HELPER_INVOKE_MS = 2500;
+      /** NODE_SUPERVISION.run's execFile timeout. */
       const TASKKILL_BOUND_MS = 4000;
       const PRE_CALL_DELAY_MS = 3000;
 
@@ -1060,9 +1100,11 @@ nativeDescribe(
         readonly ms: number;
         readonly ok: boolean;
         readonly code?: unknown;
+        /** The signal the runner passed, as `run` was called. */
         readonly signalAtCall: SignalAtCall;
       }
 
+      /** Waits until `done`, at most until `at` (performance.now() time). */
       async function waitUntil(
         done: () => boolean,
         at: number,
@@ -1077,6 +1119,7 @@ nativeDescribe(
       ): SupervisionOperations['run'] {
         return async (file, args, signal, env) => {
           const begun = performance.now();
+          // Injected latency ignores the signal; the call then follows the abort.
           if (latencyMs > 0) await delay(latencyMs);
           const signalAtCall = signalAt(signal);
           try {
@@ -1151,6 +1194,7 @@ nativeDescribe(
           expect(settleMs).toBeLessThan(RESERVE_MS + SLACK_MS);
           expect(calls).toHaveLength(1);
           expect(rootGone && descendantGone).toBe(true);
+          // Unconfirmed only if taskkill outlasted the reserve; recorded either way.
           expect(['abort-reason', 'cleanup_unconfirmed']).toContain(kind);
         }
         evidence.record('taskkill: request abort (3 rounds)', rounds);
@@ -1186,6 +1230,9 @@ nativeDescribe(
         expect(rootGone && descendantGone).toBe(true);
       });
 
+      // The port's taskkill bound (4 s) exceeds the reserve (2 s). Here the
+      // reserve ends during an injected delay before the call. D3: the call
+      // still runs taskkill, unsignalled, after the request settled.
       it('reports cleanup_unconfirmed at the reserve, and the delayed taskkill still ends the tree (3 s injected pre-call delay)', async () => {
         const calls: KillCall[] = [];
         const reports: string[] = [];
@@ -1236,12 +1283,17 @@ nativeDescribe(
         expect(calls).toMatchObject([{ ok: true, signalAtCall: 'none' }]);
         expect(calls[0]?.ms).toBeLessThan(PRE_CALL_DELAY_MS + TASKKILL_BOUND_MS); // prettier-ignore
         expect(rootGone && descendantGone).toBe(true);
+        // R5 §2.3: the continuing kill is reported, and keeps the runner pending.
         expect(reportsAtSettle).toEqual(['cleanup_unconfirmed']);
         expect(reports).toEqual(['cleanup_unconfirmed']);
         expect(idleAtSettle).toBe('pending');
         expect(idleAfter).toBe('idle');
       });
 
+      // A Node stand-in for taskkill runs through the port's own execFile
+      // (same options and 4 s bound) and is still running when the reserve
+      // ends; it calls the real taskkill at HELPER_INVOKE_MS. D3: it is not
+      // aborted, so it goes on to end the tree after the request settled.
       it('reports cleanup_unconfirmed at the reserve while the kill helper runs, and the helper then ends the tree (taskkill stand-in)', async () => {
         const calls: KillCall[] = [];
         const controller = new AbortController();
@@ -1289,6 +1341,8 @@ nativeDescribe(
         controller.abort(reason);
         const outcome = await work;
         const settledAt = performance.now();
+        // No close is processed between settlement and this read, so an open
+        // lifeline here means the helper still ran when the reserve ended.
         const helper = fx().find(cwd, 'helper');
         const runningAtSettle =
           helper !== undefined && helper.closedAt === null;
@@ -1337,12 +1391,14 @@ nativeDescribe(
         expect(called).toBe(true);
         expect(calls).toMatchObject([{ ok: true, signalAtCall: 'none' }]);
         expect(rootGone && descendantGone).toBe(true);
+        // R5 §2.3: the running helper is reported, and keeps the runner pending.
         expect(reportsAtSettle).toEqual(['cleanup_unconfirmed']);
         expect(reports).toEqual(['cleanup_unconfirmed']);
         expect(idleAtSettle).toBe('pending');
         expect(idleAfter).toBe('idle');
       });
 
+      // Why the runner passes taskkill no signal: an aborted one still starts it.
       it('execFile with an already-aborted signal creates taskkill.exe, then terminates it', async () => {
         const controller = new AbortController();
         controller.abort();
@@ -1361,6 +1417,7 @@ nativeDescribe(
             const timer = setTimeout(() => resolve({ ...seen, exit: 'none within 5 s' }), 5000); // prettier-ignore
             child.once('exit', (code, signal) => {
               clearTimeout(timer);
+              // The callback can follow the exit event; let it run first.
               setImmediate(() => resolve({ ...seen, exitCode: code, exitSignal: signal })); // prettier-ignore
             });
           },
@@ -1368,10 +1425,12 @@ nativeDescribe(
         evidence.record('execFile: signal aborted before the call', observed);
         expect(observed.callbackCode).toBe('ABORT_ERR');
         expect(typeof observed.pid).toBe('number');
+        // libuv reports SIGTERM only when its TerminateProcess ended a running process.
         expect(observed.exitSignal).toBe('SIGTERM');
       });
     });
 
+    // Whether libuv's kill-on-close job ends an owned tree when its host dies.
     describe('parent-exit job object', () => {
       const hostScript = (): string =>
         [
@@ -1394,6 +1453,11 @@ nativeDescribe(
       const jobFixture = (): string =>
         fixture('job', { 'host.js': hostScript(), 'leaf.js': leafScript(), 'tree.js': nodeTreeScript() }); // prettier-ignore
 
+      /**
+       * Starts a host that spawns `file args` with `options`, then kills the
+       * host. `ownedRole` names a Node child's lifeline; null tracks a native
+       * child by its start time.
+       */
       async function hostDies(
         lifetime: 'owned' | 'independent',
         file: string,
@@ -1417,6 +1481,7 @@ nativeDescribe(
         await fx().lifeline(cwd, 'host');
         expect(await appears(join(cwd, 'owned.json'))).toBe(true);
         const { owned: ownedPid = 0 } = pidsIn(join(cwd, 'owned.json'));
+        // The live host holds the owned child's handle, so its PID is not reused yet.
         const owned =
           ownedRole === null
             ? nativeWatch(basename(file), ownedPid)
@@ -1429,6 +1494,7 @@ nativeDescribe(
         return { owned, ownedGone, cwd };
       }
 
+      /** Tracks what `owned` started by start time, except the PIDs in `onLifeline`. */
       function trackDescendants(
         owned: Watch,
         onLifeline: readonly number[] = [],
@@ -1470,6 +1536,9 @@ nativeDescribe(
         expect(descendant.state).toBe('gone');
       });
 
+      // libuv's job sets JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: only the direct
+      // child is in it, so a non-libuv child's descendants are not.
+      // Its other descendants (a console host) are tracked so cleanup confirms them gone.
       it('ends an owned cmd.exe child but not the descendant cmd.exe started', async () => {
         const cwd = jobFixture();
         let discovery: ReturnType<typeof trackDescendants> = {
@@ -1503,9 +1572,12 @@ nativeDescribe(
         expect(result.ownedGone).toBe(true);
         expect(descendant.state).toBe('alive');
         expect(discovery.failure).toBeNull();
+        // Discovery that misses the leaf would leave the others untracked too.
         expect(discovery.found).toContain(leaf?.pid);
       });
 
+      // A Git alias holds the tree without stdin, which the host's death closes.
+      // Git for Windows starts its alias shell outside the owned job.
       it('ends an owned git.exe but not the sh.exe its alias started', async () => {
         const repo = repository('');
         writeFileSync(join(repo, 'host.js'), hostScript());
@@ -1618,6 +1690,8 @@ nativeDescribe(
           expect(new Set(found)).toEqual(expected);
       });
 
+      // Outside a repository, Git can exit before a small write lands and
+      // race the stdin failure; it must read this path before rejecting it.
       it('rejects a small input Git has read with exit 128', async () => {
         const outcome = await settle(
           runner().checkIgnoredPathsWith(selectedGit, repository(''), ['../outside'], gitEnv()), // prettier-ignore
@@ -1627,6 +1701,9 @@ nativeDescribe(
         });
       });
 
+      // POSIX rejects with EPIPE first. libuv reports a write to a closed
+      // pipe as EOF (ERROR_BROKEN_PIPE) or EPIPE (ERROR_NO_DATA); run
+      // 38855722252 saw EOF.
       it('records the stdin failure (EOF on Windows) versus exit 128 for 4 MiB outside a repository', async () => {
         const long = paths(5000).map((name) => `${name}-${'x'.repeat(900)}`);
         const outcome = await settle(
@@ -1642,6 +1719,8 @@ nativeDescribe(
         expect(['EOF', 'EPIPE', 'exit_status']).toContain(errorCode(error));
       });
 
+      // C1 discharge for the ignored listing (CAN-5037): ls-files reads the
+      // working tree, so it may start the daemon check-ignore may start.
       it('lists ignored paths with the discharge, and the listing starts no fsmonitor daemon', async () => {
         expect(fsmonitorDischargeAudited(selectedGit.version)).toBe(true);
         const env = gitEnv();
@@ -1683,7 +1762,9 @@ nativeDescribe(
         }
       });
 
+      // C1 discharge: both enabling keys set; only raw Git starts the daemon.
       it('builtin fsmonitor daemon: the discharged runner never starts one; raw check-ignore outlives the request where Git supports it', async () => {
+        // Production plans the discharge only for an audited Git for Windows.
         expect(fsmonitorDischargeAudited(selectedGit.version)).toBe(true);
         const env = gitEnv();
         const options = execFileSync(gitPath, ['version', '--build-options'], { env }); // prettier-ignore
@@ -1712,6 +1793,7 @@ nativeDescribe(
             encoding: 'utf8',
           });
         let stopped = false;
+        /** Stops the daemon and waits for Git to report it stopped. */
         const stop = async (): Promise<unknown> => {
           const result = spawnSync(gitPath, ['-C', repo, 'fsmonitor--daemon', 'stop'], { env, encoding: 'utf8' }); // prettier-ignore
           const begun = performance.now();
@@ -1728,6 +1810,7 @@ nativeDescribe(
             await delay(100);
           }
         };
+        /** Polls `status` for up to 5 s; true once a daemon is watching. */
         const watchingWithin = async (): Promise<boolean> => {
           const end = performance.now() + 5000;
           while (supported && performance.now() < end) {
@@ -1745,6 +1828,7 @@ nativeDescribe(
           );
           const dischargedWatching = await watchingWithin();
           const dischargedRows = daemonRows();
+          // Control: the same request without the discharge.
           const raw = spawnSync(
             gitPath,
             ['-C', repo, 'check-ignore', '-z', '--stdin'],
@@ -1752,6 +1836,7 @@ nativeDescribe(
           );
           const watching = await watchingWithin();
           const last = status();
+          // Tracked so cleanup confirms the daemon gone even if stop fails.
           let daemons: NativeProcess[] = [];
           let discoveryFailure: unknown = null;
           if (watching) {

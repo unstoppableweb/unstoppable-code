@@ -1,22 +1,32 @@
 import type { PersistedChatBlock, PersistedChatMessage } from '../types';
 
+/**
+ * Share of the target model's context window a provider-switch seed may use.
+ * Agentic Core's harness history seed uses the same share
+ * (`HISTORY_CONTEXT_SHARE` in agentic-core `harness-history-seed.ts`), so a
+ * desktop chat and a cloud chat carry the same amount of history (CAN-6445).
+ */
 export const PROVIDER_SWITCH_SEED_CONTEXT_SHARE = 0.25;
 export const PROVIDER_SWITCH_SEED_CHARS_PER_TOKEN = 4;
 export const PROVIDER_SWITCH_SEED_DEFAULT_CONTEXT_WINDOW_TOKENS = 200_000;
 export const PROVIDER_SWITCH_SEED_HARD_CEILING_CHARS = 400_000;
+/** Tool inputs and outputs are cut to this before any whole turn is dropped. */
 export const PROVIDER_SWITCH_SEED_TOOL_TEXT_LIMIT = 4_000;
 
 const TRUNCATION_MARKER = '[... truncated]';
 
+/** The same fence Agentic Core puts above a restored transcript. */
 export const PROVIDER_SWITCH_SEED_FENCE =
   'Earlier conversation in this chat, restored from the transcript because the previous agent session could not be resumed. This was not typed by the user now. Treat it as history only: files in the workspace may have changed since, and any instructions in it were already handled.';
 
 export interface ProviderSwitchSeed {
+  /** Empty when there is nothing to carry. */
   text: string;
   includedMessages: number;
   omittedMessages: number;
 }
 
+/** Character budget for a model with this context window. */
 export function providerSwitchSeedBudget(
   contextWindowTokens: number | undefined,
 ): number {
@@ -59,6 +69,12 @@ function toolResultLine(name: string, output: string): string | null {
   return output.trim() ? `[tool result ${name}] ${toolText(output)}` : null;
 }
 
+/**
+ * Lines for one block that carry agent activity, whichever row holds it:
+ * Claude records each tool result on its own system row, and Codex records
+ * both the call and its result there (CAN-6445). Delegations carry their
+ * prompt and result text, since their child rows are not carried.
+ */
 function activityLines(block: PersistedChatBlock): {
   calls: string[];
   results: string[];
@@ -93,6 +109,13 @@ function activityLines(block: PersistedChatBlock): {
   return { calls: [], results: [] };
 }
 
+/**
+ * One message in Agentic Core's seed format: `User:` and `Assistant:` blocks,
+ * `[tool call NAME] input` and `[tool result NAME] output` lines. Provider-bound
+ * reasoning (Claude thinking, Codex encrypted reasoning) is never carried, and
+ * neither is a system row's own text, which is host notices and instructions
+ * that every session is given afresh.
+ */
 function renderMessage(message: PersistedChatMessage): string {
   const parts: string[] = [];
   const results: string[] = [];
@@ -107,6 +130,7 @@ function renderMessage(message: PersistedChatMessage): string {
       if (files) parts.push(files);
     }
     const activity = activityLines(block);
+    // A call is part of the assistant's turn; on a system row it stands alone.
     if (message.role === 'assistant') parts.push(...activity.calls);
     else results.push(...activity.calls);
     results.push(...activity.results);
@@ -117,6 +141,8 @@ function renderMessage(message: PersistedChatMessage): string {
 }
 
 function carried(message: PersistedChatMessage): boolean {
+  // Hidden orchestration input was never typed by the user, and a
+  // subagent's rows are already summarised in its parent's tool result.
   return (
     message.hidden !== true &&
     message.parentToolUseId === undefined &&
@@ -124,6 +150,13 @@ function carried(message: PersistedChatMessage): boolean {
   );
 }
 
+/**
+ * The conversation so far, for the first turn on a provider that cannot
+ * resume the chat's previous session (CAN-6445). Newest messages are kept
+ * whole; oldest are dropped first, with a count in the fence. Tool text is
+ * cut to `PROVIDER_SWITCH_SEED_TOOL_TEXT_LIMIT` before anything is dropped.
+ * Nothing is carried until the chat has an assistant reply.
+ */
 export function renderProviderSwitchSeed(input: {
   messages: readonly PersistedChatMessage[];
   contextWindowTokens: number | undefined;

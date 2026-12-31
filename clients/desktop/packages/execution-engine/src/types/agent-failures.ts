@@ -27,7 +27,9 @@ export interface AgentFailureClassification {
 }
 
 export interface TransientAgentRetryNotice {
+  /** 1-based attempt that just failed. */
   attempt: number;
+  /** 1-based attempt that will run after the delay. */
   nextAttempt: number;
   delayMs: number;
   classification: AgentFailureClassification;
@@ -39,6 +41,7 @@ export interface TransientAgentRetryOptions<T> {
   accountScope?: AgentFailureAccountScope;
   signal?: AbortSignal;
   delaysMs?: readonly number[];
+  /** Host-owned proxy capacity wait; native quotas retain their normal failure path. */
   waitForQuotaRecovery?: (
     failure: AgentFailureClassification,
     signal?: AbortSignal,
@@ -53,6 +56,7 @@ export interface TransientAgentRetryOptions<T> {
 export interface AgentActionFailureMetadata {
   version: 1;
   provider: AgentProviderType;
+  /** Execution harness captured for this attempt. Absent on legacy metadata. */
   agent_harness?: ModelHarness;
   session_id?: string;
   had_agent_activity: boolean;

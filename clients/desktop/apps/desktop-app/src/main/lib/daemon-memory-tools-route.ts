@@ -1,4 +1,3 @@
-import { setTimeout as delay } from 'node:timers/promises';
 import {
   CanopyClientError,
   type CanopyClientStreamFrame,
@@ -9,14 +8,11 @@ import {
   type CanopyHandlerContext,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
-import {
-  CORE_MEMORY_TOOLS_REPLICA_SCHEMA_REVISION,
-  MEMORY_GRANTS,
-} from '@canopy/protocol/canopy-core';
+import { MEMORY_GRANTS } from '@canopy/protocol/canopy-core';
 import type * as P from '@canopy/protocol/canopy-core';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { LocalMemoryScopeRequest } from '@canopy/desktop-shared/types';
 import { isBotsExperimentEnabled } from '../bots/gate';
-import { isReadLeaseLost } from '../canopy-runtime/daemon-read-lease';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import {
   getElectronDaemonConnections,
@@ -42,12 +38,11 @@ import {
 
 const LEASE_REQUIRED =
   'This operation requires a live client lease on this connection.';
-const SERVICE_UNAVAILABLE = 'The background service is unavailable.';
 const RETRY_MSG =
   'Memory append was already dispatched to the background service; retry once it reconnects.';
 const MAX_APPEND_KEYS = 512;
-const REPLICA_READ_RETRY_DELAY_MS = 250;
 
+/** Which hosts route memory agent tools and scope events to the daemon. */
 export const DAEMON_MEMORY_TOOLS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -65,11 +60,9 @@ const isLeaseRefusal = (e: unknown): boolean => {
     p.message === LEASE_REQUIRED
   );
 };
-const isAccountCheckRefusal = (e: unknown): boolean =>
-  (e instanceof CanopyClientError || e instanceof CanopyOperationError) &&
-  e.payload.kind === 'capability_unavailable' &&
-  e.payload.code === undefined;
 const toOpError = toMemoryOperationError;
+const isReplica = (t: P.ExplorerMemoryTarget): boolean =>
+  resolveLocalMemoryScope(t).location === 'account-replica';
 const noteFallback = (r: ReturnType<typeof daemonUnreachableReason>): void => {
   if (r !== null) getElectronDaemonHealth().noteFallback('memory_tools', r);
 };
@@ -78,34 +71,32 @@ const memoryUnavailable = (
   kind: 'never' | 'same_idempotency_key' | 'same_request',
 ): CanopyOperationError =>
   new CanopyOperationError({ kind: 'unavailable', message, retry: { kind } });
-const readUnavailable = (): CanopyOperationError =>
-  memoryUnavailable(SERVICE_UNAVAILABLE, 'same_request');
-
 async function resolveDaemonWorkspace(
   scope: P.CanopyWorkspaceScope,
-): Promise<string | null> {
-  return scope.workspaceId === undefined || scope.worktreeId === undefined
-    ? null
-    : resolveMemoryWorkspaceId({
-        projectId: scope.workspaceId,
-        worktreeId: scope.worktreeId,
-      });
+): Promise<string | null | false> {
+  if (
+    !selectDaemonMemoryTools() ||
+    (scope.workspaceId !== undefined && isBotProjectId(scope.workspaceId)) ||
+    isReplica({ scope: 'user' })
+  )
+    return false;
+  if (scope.workspaceId === undefined || scope.worktreeId === undefined)
+    return null;
+  try {
+    const id = await resolveMemoryWorkspaceId({
+      projectId: scope.workspaceId,
+      worktreeId: scope.worktreeId,
+    });
+    return id !== null && isReplica({ scope: 'workspace', workspaceId: id })
+      ? false
+      : id;
+  } catch {
+    return false;
+  }
 }
-function replicaAccountFor(workspaceId: string | null): string | undefined {
-  const user = resolveLocalMemoryScope({ scope: 'user' });
-  const workspace =
-    workspaceId === null
-      ? null
-      : resolveLocalMemoryScope({ scope: 'workspace', workspaceId });
-  return user.accountId ?? workspace?.accountId ?? undefined;
-}
-const servesReplicas = (s: ElectronDaemonClient, operation: string): boolean =>
-  (s.manifest.schemaRevisions?.get(operation) ?? 1) >=
-  CORE_MEMORY_TOOLS_REPLICA_SCHEMA_REVISION;
-interface AppendAffinity {
-  readonly daemonEpoch: string;
-  readonly accountId: string | undefined;
-}
+type AppendAffinity =
+  | { readonly kind: 'in-process' }
+  | { readonly kind: 'daemon'; readonly daemonEpoch: string };
 type AppendResult = { memory: P.MemoryScopeKind; fileKey: string };
 const appendAffinity = new Map<string, AppendAffinity>();
 const inFlightAppend = new Map<string, Promise<unknown>>();
@@ -125,6 +116,12 @@ function recordAppendAffinity(key: string, affinity: AppendAffinity): void {
   }
   appendAffinity.set(key, affinity);
 }
+/**
+ * The one caller memory tools and memory sync share (CAN-10106). The
+ * connection service caches a session per whole caller and owner, and the
+ * daemon grants this peer by connection, not by these grants, so the same
+ * descriptor and owner mean one socket and one lease for both.
+ */
 function memoryToolsCaller(authorityId: string): P.CanopyCallerDescriptor {
   return {
     principalId: 'local-desktop-user',
@@ -135,6 +132,12 @@ function memoryToolsCaller(authorityId: string): P.CanopyCallerDescriptor {
   };
 }
 
+/**
+ * Memory sync's events stream rides memory tools' session: the same caller
+ * and owner hand back the cached session, so sync never sets up a second
+ * connection that tools' calls would queue behind. The session belongs to
+ * memory tools' owner; sync closes only its own stream, never the session.
+ */
 export async function memoryToolsDaemonSession(): Promise<ElectronDaemonClient> {
   const { authorityId } = await getElectronDaemonFilesContext();
   return (
@@ -183,69 +186,41 @@ async function runReadInDaemon<T>(
   op: string,
   signal: AbortSignal | undefined,
   call: (s: ElectronDaemonClient) => Promise<T>,
+  inProcess: () => Promise<T>,
 ): Promise<T> {
-  if (!selectDaemonMemoryTools()) throw readUnavailable();
   const activeOwner = owner;
   const session = await acquireSession('operations', op, activeOwner.signal);
-  if (!session) throw readUnavailable();
+  if (!session) return inProcess();
   try {
     return await call(session);
   } catch (e) {
-    if (isReadLeaseLost(e)) throw readUnavailable();
+    if (isLeaseRefusal(e)) return inProcess();
     if (
       session.signal.aborted &&
       !activeOwner.signal.aborted &&
       !signal?.aborted
     ) {
       noteFallback('connection_lost');
-      throw readUnavailable();
+      return inProcess();
     }
     throw toOpError(e);
   }
 }
 
-async function runScopedReadInDaemon<T>(
-  op: 'core.memory.search' | 'core.memory.entry.get',
-  scope: P.CanopyWorkspaceScope,
-  signal: AbortSignal | undefined,
-  call: (
-    s: ElectronDaemonClient,
-    account: { replicaAccountId?: string },
-  ) => Promise<T>,
-): Promise<T> {
-  const workspaceId = await resolveDaemonWorkspace(scope);
-  return runReadInDaemon(op, signal, async (s) => {
-    const replicaAccountId = replicaAccountFor(workspaceId);
-    if (replicaAccountId === undefined) return call(s, {});
-    if (!servesReplicas(s, op)) throw readUnavailable();
-    try {
-      return await call(s, { replicaAccountId });
-    } catch (e) {
-      if (!isAccountCheckRefusal(e)) throw e;
-      await delay(REPLICA_READ_RETRY_DELAY_MS, undefined, { signal }).catch(
-        () => undefined,
-      );
-      if (signal?.aborted || s.signal.aborted) throw e;
-      return call(s, { replicaAccountId });
-    }
-  });
-}
-
 export async function searchMemoryInDaemon(
   params: { scope: P.CanopyWorkspaceScope; query: string },
   context: CanopyHandlerContext,
+  inProcess: () => Promise<P.MemorySearchResult>,
 ): Promise<P.MemorySearchResult> {
-  return runScopedReadInDaemon(
-    'core.memory.search',
-    params.scope,
-    context.signal,
-    (s, account) =>
-      s.query(
+  return (await resolveDaemonWorkspace(params.scope)) === false
+    ? inProcess()
+    : runReadInDaemon(
         'core.memory.search',
-        { ...params, ...account },
-        { signal: context.signal },
-      ),
-  );
+        context.signal,
+        (s) =>
+          s.query('core.memory.search', params, { signal: context.signal }),
+        inProcess,
+      );
 }
 export async function getMemoryEntryInDaemon(
   params: {
@@ -255,76 +230,81 @@ export async function getMemoryEntryInDaemon(
     fileKey: string;
   },
   context: CanopyHandlerContext,
+  inProcess: () => Promise<P.MemoryEntryGetResult>,
 ): Promise<P.MemoryEntryGetResult> {
-  return runScopedReadInDaemon(
+  if (params.projectId !== undefined) return inProcess();
+  if ((await resolveDaemonWorkspace(params.scope)) === false)
+    return inProcess();
+  return runReadInDaemon(
     'core.memory.entry.get',
-    params.scope,
     context.signal,
-    (s, account) =>
-      s.query(
-        'core.memory.entry.get',
-        { ...params, ...account },
-        { signal: context.signal },
-      ),
+    (s) => s.query('core.memory.entry.get', params, { signal: context.signal }),
+    inProcess,
   );
 }
 export async function appendMemoryEntryInDaemon(
   params: P.MemoryEntryAppendParams,
   context: CanopyHandlerContext,
+  inProcess: () => Promise<AppendResult>,
   onCommitted?: (scope: LocalMemoryScopeRequest) => void,
 ): Promise<AppendResult> {
   const key = `${context.caller.principalId}\0${params._meta.idempotencyKey}`;
-  const account = localMemoryRoutingAccount();
-  const settle = (): Promise<void> => localMemoryRoutingSettled(account);
+  const bot = isBotProjectId(params.scope.workspaceId ?? '');
+  const account = bot ? null : localMemoryRoutingAccount();
+  const settle = async (): Promise<void> => {
+    if (!bot) await localMemoryRoutingSettled(account);
+  };
+  const fallbackInProcess = async (): Promise<AppendResult> => {
+    await settle();
+    recordAppendAffinity(key, { kind: 'in-process' });
+    return inProcess();
+  };
   const run = async (): Promise<AppendResult> => {
     await settle();
     const prior = appendAffinity.get(key);
-    const refusal = (): CanopyOperationError =>
-      memoryUnavailable(
-        prior ? RETRY_MSG : SERVICE_UNAVAILABLE,
-        'same_idempotency_key',
-      );
-    if (!selectDaemonMemoryTools())
-      throw prior
-        ? memoryUnavailable(
-            'Memory append was dispatched before the background service became unavailable; commit status is unknown.',
-            'never',
-          )
-        : refusal();
+    if (prior?.kind === 'in-process') return inProcess();
     const workspaceId = await resolveDaemonWorkspace(params.scope);
+    if (workspaceId === false) {
+      if (prior?.kind === 'daemon')
+        throw memoryUnavailable(
+          'Memory append was dispatched before this scope changed; commit status is unknown.',
+          'never',
+        );
+      return fallbackInProcess();
+    }
     const activeOwner = owner;
     const session = await acquireSession(
       'operations',
       'core.memory.entry.append',
       activeOwner.signal,
     );
-    if (!session) throw refusal();
+    if (!session) {
+      if (prior?.kind === 'daemon')
+        throw memoryUnavailable(RETRY_MSG, 'same_idempotency_key');
+      return fallbackInProcess();
+    }
     await settle();
-    const replicaAccountId = replicaAccountFor(workspaceId);
+    if (
+      !bot &&
+      (isReplica({ scope: 'user' }) ||
+        (workspaceId !== null &&
+          isReplica({ scope: 'workspace', workspaceId })))
+    ) {
+      if (prior?.kind === 'daemon')
+        throw memoryUnavailable(RETRY_MSG, 'same_idempotency_key');
+      return fallbackInProcess();
+    }
     const { daemonEpoch } = session.identity;
-    if (prior && prior.daemonEpoch !== daemonEpoch)
+    if (prior?.kind === 'daemon' && prior.daemonEpoch !== daemonEpoch)
       throw memoryUnavailable(
         'The background service restarted after this memory append was dispatched; commit status is unknown.',
         'never',
       );
-    if (prior && prior.accountId !== replicaAccountId)
-      throw memoryUnavailable(
-        'Memory append was dispatched before this scope changed; commit status is unknown.',
-        'never',
-      );
-    if (
-      replicaAccountId !== undefined &&
-      !servesReplicas(session, 'core.memory.entry.append')
-    )
-      throw refusal();
-    recordAppendAffinity(key, { daemonEpoch, accountId: replicaAccountId });
+    recordAppendAffinity(key, { kind: 'daemon', daemonEpoch });
     try {
       const res = await session.instruction(
         'core.memory.entry.append',
-        {
-          ...params,
-          ...(replicaAccountId !== undefined && { replicaAccountId }),
-        },
+        params,
         {
           signal: context.signal,
         },
@@ -339,22 +319,12 @@ export async function appendMemoryEntryInDaemon(
       return res;
     } catch (e) {
       if (isLeaseRefusal(e)) {
-        if (!prior) appendAffinity.delete(key);
-        throw refusal();
+        if (prior === undefined) return fallbackInProcess();
+        throw memoryUnavailable(RETRY_MSG, 'same_idempotency_key');
       }
       if (session.signal.aborted && !activeOwner.signal.aborted)
         noteFallback('connection_lost');
-      const error = toOpError(e);
-      if (
-        replicaAccountId !== undefined &&
-        error instanceof CanopyOperationError &&
-        error.payload.kind === 'capability_unavailable'
-      )
-        throw memoryUnavailable(
-          'The memory account could not be confirmed for this memory append; commit status is unknown.',
-          'never',
-        );
-      throw error;
+      throw toOpError(e);
     }
   };
   const next = (inFlightAppend.get(key) ?? Promise.resolve())
@@ -368,6 +338,14 @@ export async function appendMemoryEntryInDaemon(
   }
 }
 
+/**
+ * `core.memory.scopes.list` is reached only by this computer's own windows
+ * (the Memory scope picker over the renderer relay); agents are refused and
+ * remote windows never ask. It fails closed (CAN-9913 PR 7.11j): a latched or
+ * unreachable daemon (host setup included), a daemon that does not serve the
+ * read, a session that closes under it or a lapsed lease refuses as
+ * `unavailable` (retry same_request), and nothing is read in process.
+ */
 export async function listMemoryScopesInDaemon(
   context: CanopyHandlerContext,
 ): Promise<P.MemoryScopesListResult> {
@@ -385,10 +363,19 @@ export async function listMemoryScopesInDaemon(
       retry: { kind: 'never' },
     });
   if (!isBotsExperimentEnabled()) return { botIds: [] };
+  const refuse = (): Promise<never> =>
+    Promise.reject(
+      memoryUnavailable(
+        'The background service is unavailable.',
+        'same_request',
+      ),
+    );
+  if (!selectDaemonMemoryTools()) return refuse();
   const res = await runReadInDaemon(
     'core.memory.scopes.list',
     context.signal,
     (s) => s.query('core.memory.scopes.list', {}, { signal: context.signal }),
+    refuse,
   );
   return isBotsExperimentEnabled() ? res : { botIds: [] };
 }
@@ -414,6 +401,8 @@ export async function openMemoryScopeEventsInDaemon(
   onClosed?: (reason: DaemonMemoryScopeStreamCloseReason) => void,
 ): Promise<DaemonMemoryScopeStreamHandle | 'refused' | 'disposed' | null> {
   if (!selectDaemonMemoryTools()) return null;
+  // An account replica streams from the daemon too (CAN-9910 PR1); main
+  // reopens the stream when its projection moves the scope's folder.
   const activeOwner = owner;
   const session = await acquireSession(
     'streams',

@@ -16,13 +16,20 @@ import {
 export type ReleaseHighlightsSource = 'automatic' | 'manual';
 
 export interface ReleaseHighlightsPresentation {
+  /** Bumps per presentation so late async results never touch a newer one. */
   readonly id: number;
   readonly source: ReleaseHighlightsSource;
+  /** Branded entry. */
   readonly entry: ReleaseNotesEntry;
   readonly fullNotesUrl: string | null;
+  /** Presented entry identity to record after the host commits the dialog. */
   readonly recordVersion: string | null;
 }
 
+/**
+ * Eligibility facts captured from the app's FIRST preferences read, before
+ * the legal gate or onboarding can change them during this session.
+ */
 export interface ReleaseHighlightsInitialSnapshot {
   readonly lastSeenVersion: string | null;
   readonly onboardingCompleted: boolean;
@@ -34,6 +41,11 @@ interface QueuedAutomaticPresentation {
   readonly fullNotesUrl: string | null;
 }
 
+/**
+ * One automatic decision per renderer session:
+ * `idle` → `deciding` → (`queued` → `presented`) | `settled`.
+ * `cancelled` means a manual open of the same release pre-empted the queue.
+ */
 export type ReleaseHighlightsAutomaticStatus =
   | 'idle'
   | 'deciding'
@@ -42,9 +54,15 @@ export type ReleaseHighlightsAutomaticStatus =
   | 'cancelled'
   | 'settled';
 
+/**
+ * Interaction history for the automatic decision (CAN-5006). Kept in the
+ * store rather than the host so effect replay and remounts never reset it.
+ */
 export interface ReleaseHighlightsAutomaticGate {
+  /** The user interacted after tracking began, so presentation needs a milestone. */
   readonly deferred: boolean;
   readonly trackingStarted: boolean;
+  /** A return to Home or an accepted send arrived after the deferral. */
   readonly milestoneArmed: boolean;
   readonly lastInteractionAt: number | null;
   readonly lastPointer: { readonly x: number; readonly y: number } | null;
@@ -75,27 +93,43 @@ interface ReleaseHighlightsStore {
   presentation: ReleaseHighlightsPresentation | null;
   manuallyPresentedVersions: readonly string[];
   automaticallyPresentedVersions: readonly string[];
+  /** Called by the host only after the automatic dialog commits. */
   recordAutomaticPresentation: (id: number) => void;
+  /** First call wins; later preference reads never replace the snapshot. */
   captureInitialSnapshot: (snapshot: ReleaseHighlightsInitialSnapshot) => void;
+  /** Idempotent: runs the automatic decision at most once per session. */
   startAutomaticDecision: () => Promise<void>;
+  /** Presents the queued dialog; the mounted host records it as seen. */
   presentQueuedAutomatic: () => void;
+  /** The user interacted while the automatic decision is still pending. */
   noteAutomaticInteraction: (
     at: number,
     pointer?: { readonly x: number; readonly y: number },
   ) => void;
+  /** Consume the first live worktree turn, including one before deferral. */
   noteAutomaticAcceptedTurn: () => void;
   noteAutomaticComposition: (composing: boolean) => void;
   noteAutomaticTrackingStarted: () => void;
+  /** An idle milestone; it only counts once an interaction has deferred. */
   noteAutomaticMilestone: () => void;
+  /**
+   * Settings "What's new" cancels the pending automatic attempt. When it
+   * shows the same queued release, record that release as seen as well.
+   */
   openManual: (entry: ReleaseNotesEntry) => void;
   close: () => void;
 }
 
 let nextPresentationId = 0;
+/**
+ * Release notes are read from the hosted app, so a local-only build (no
+ * cloud account) never asks for them. Fixed for the window's lifetime.
+ */
 function isEnabled(): boolean {
   return cloudAccountAvailableInBuild();
 }
 
+/** Whether the automatic decision can still present this session. */
 export function isAutomaticPending(
   status: ReleaseHighlightsAutomaticStatus,
 ): boolean {
@@ -161,6 +195,7 @@ export const useReleaseHighlightsStore = create<ReleaseHighlightsStore>(
       const previous = initialSnapshot.lastSeenVersion
         ? parseReleaseVersion(initialSnapshot.lastSeenVersion)
         : null;
+      // No startup network work for prereleases, internal or already-seen builds.
       if (
         !current ||
         current.rc !== null ||
@@ -181,6 +216,7 @@ export const useReleaseHighlightsStore = create<ReleaseHighlightsStore>(
         return;
       }
       if (get().manuallyPresentedVersions.includes(decision.entry.version)) {
+        // Already shown from Settings while the version was loading.
         set({ automaticStatus: 'cancelled' });
         await recordReleaseHighlightsVersion(decision.version);
         return;
@@ -191,6 +227,7 @@ export const useReleaseHighlightsStore = create<ReleaseHighlightsStore>(
         automaticStatus: 'queued',
         queued: { entry, version: decision.version, fullNotesUrl: null },
       });
+      // The origin never gates the dialog; it only adds the notes action.
       const fullNotesUrl = await resolveReleaseNotesUrl(entry);
       if (fullNotesUrl === null) return;
       const { queued, presentation } = get();
@@ -296,6 +333,7 @@ export const useReleaseHighlightsStore = create<ReleaseHighlightsStore>(
         automaticallyPresentedVersions.includes(presentation.recordVersion)
       )
         return;
+      // Preserve session history even if durable saving fails.
       set({
         automaticallyPresentedVersions: [
           ...automaticallyPresentedVersions,
@@ -315,6 +353,9 @@ export const useReleaseHighlightsStore = create<ReleaseHighlightsStore>(
       const cancelsQueued =
         queued !== null && queued.entry.version === entry.version;
       if (cancelsQueued) {
+        // The user chose to view this release, so it counts as seen now,
+        // unlike the automatic path, which records only once its dialog has
+        // mounted so a replaced transition never records.
         void recordReleaseHighlightsVersion(queued.version);
       }
       set({
@@ -340,6 +381,7 @@ export const useReleaseHighlightsStore = create<ReleaseHighlightsStore>(
       });
       void resolveReleaseNotesUrl(entry).then((fullNotesUrl): void => {
         const current = get().presentation;
+        // A dismissed or replaced dialog is never reopened by a late origin.
         if (fullNotesUrl === null || current?.id !== id) return;
         set({ presentation: { ...current, fullNotesUrl } });
       });

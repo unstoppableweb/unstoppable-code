@@ -11,6 +11,7 @@ import {
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import { createHash } from 'node:crypto';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -73,7 +74,7 @@ import {
 import {
   recordedLocalAccountProxyPids,
   recordedLocalAccountProxyPorts,
-} from '../account-proxy/local-host';
+} from '../account-proxy/local-runtime';
 import { publishedCoreDaemonPid } from '../canopy-runtime/electron-daemon-access';
 import { getFeatureFlagService } from '../feature-flags';
 import { webPreviewFlagOn } from './host/web-preview-flag';
@@ -97,7 +98,6 @@ import { openStrictAuthenticatedCloudPage } from '../canopy-cloud/authenticated-
 import { saveMessagingChannelListening } from '../lib/messaging-channel-listening';
 import { messagingChannelEnabled } from './messaging-channel-enabled';
 import { hostedMessagingChannelsAvailable } from '../local-only/hosted-features';
-import { isPhoneBotDecisionsEnabled } from '../bots/bot-decisions-rollout';
 import { isBotTriggersEnabled } from '../bots/bot-triggers-rollout';
 import type { MessagingChannelId } from '@canopy/protocol/messaging-channels';
 import {
@@ -113,7 +113,6 @@ import { getCanopyCloudBaseUrl } from '../canopy-cloud/config';
 import { getInstallId, readDurableInstallId } from '../lib/install-identity';
 import { readLegacyPortalOptIn } from './legacy-portal-opt-in';
 import { buildRelayTokenRequest } from './relay-token-request';
-import { createAppComputerName } from './computer-name';
 import {
   redeliverPendingAppAdvisorAskUserRequests,
   setRemoteAppAdvisorWindowHostResolver,
@@ -196,7 +195,6 @@ import {
   resolveRemoteBridgeSender,
   type HostBridge,
 } from './host/bridge-window';
-import { setVoiceControllerPairing } from '../voice/voice-bridge';
 import { setRemoteControllerNameResolver } from './host/remote-sender-label';
 import { RemoteAppAdvisorSurface } from './host/app-advisor-surface';
 import { chatDriver } from './host/chat-drivers';
@@ -205,10 +203,7 @@ import { mcpRemoteSignInTarget } from './host/mcp-sign-in-target';
 import { createHostFileReader } from './host/file-reads';
 import { readStoredStartPages } from './host/stored-start-pages';
 import { listRemoteDirectory } from './host/list-directory';
-import {
-  createMainWindowPushSource,
-  openMainWebContents,
-} from './host/main-window-pushes';
+import { createMainWindowPushSource } from './host/main-window-pushes';
 import { RemoteUploadStore } from './host/uploads';
 import { currentRemoteVersion } from './protocol-version';
 import type { LocalRelease } from './client/host-update';
@@ -246,12 +241,18 @@ import {
 } from '../project-discovery/bots/registry';
 import { botAvatarCloud } from '../bots/bot-avatar-cloud';
 
+/**
+ * Where the cloud stores a Bot's image avatar, for a phone (CAN-10020):
+ * the same signed-in-only upload as Slack's line, so signed out or as a
+ * guest there is none. Never waits on the upload.
+ */
 async function remoteBotImageUrl(botId: BotId): Promise<string | undefined> {
   const glyph = remoteBotImageGlyph(botId);
   if (glyph === undefined) return undefined;
   return (await botAvatarCloud().imageUrlFor(glyph)) ?? undefined;
 }
 
+/** Who is signed in, as the picture upload keys it; '' when no one is. */
 function signInOf(
   entry: Pick<CanopyCloudAccountEntry, 'apiKey' | 'account'> | null,
 ): string {
@@ -260,7 +261,13 @@ function signInOf(
     : `${entry.account?.id ?? ''}\u0000${entry.apiKey}`;
 }
 
+/**
+ * What may move {@link remoteBotImageUrl}'s answer: a stored upload, a
+ * failed one due again, or a sign-in change (signed out: none; another
+ * person: their own upload).
+ */
 function remoteBotImageChanges(listener: () => void): () => void {
+  // Only a change of who is signed in, not a refresh of the same sign-in.
   let signedIn = signInOf(peekCanopyCloudAccount());
   const stops = [
     botAvatarCloud().onChange(listener),
@@ -280,6 +287,13 @@ function devicePlatform(): DevicePlatform {
   return hostPlatformOperatingSystem();
 }
 
+function deviceName(): string {
+  const name = hostname()
+    .replace(/\.local$/i, '')
+    .trim();
+  return (name.length > 0 ? name : 'Computer').slice(0, 120);
+}
+
 function isAllowedRendererNavigation(url: string): boolean {
   const devServerUrl = process.env['ELECTRON_RENDERER_URL'];
   if (!is.dev || !devServerUrl) return false;
@@ -294,6 +308,9 @@ async function loadRenderer(
   window: BrowserWindow,
   surface: RemoteSurface,
 ): Promise<void> {
+  // Follows later scale changes like the main window: its traffic lights
+  // move with the zoom, and the scale saved now wins over the one the window
+  // was built with.
   registerUiZoomWindowButtons(window, macWindowButtonPosition);
   const devServerUrl = process.env['ELECTRON_RENDERER_URL'];
   if (is.dev && devServerUrl) {
@@ -323,13 +340,22 @@ async function fetchRelayToken(
   caller: RelayEgressCaller = 'relay-client',
 ): Promise<ReturnType<typeof DeviceRelayTokenResponseSchema.parse>> {
   const response = await requestDeviceRelayToken(
+    // `getInstallId` is the value catalog sync stores, cached after a read.
     JSON.stringify(await buildRelayTokenRequest(deviceId, getInstallId)),
   );
   const parsed = DeviceRelayTokenResponseSchema.parse(response);
+  // Self-host builds: check the relay's scheme and let the egress guard
+  // reach the relay origin this server handed out. A no-op in other builds;
+  // a rejected address throws before the token is used.
   noteRelayEgressOrigin(parsed.relayUrl, caller);
   return parsed;
 }
 
+/**
+ * Mints a live-share viewer token for one grant (CAN-10120): this desktop's
+ * device, `liveShare: { grantId }`. The caller checks the minted claims
+ * before connecting; a web that predates live share mints an ordinary one.
+ */
 export async function fetchLiveShareRelayToken(
   deviceId: string,
   grantId: string,
@@ -342,10 +368,20 @@ export async function fetchLiveShareRelayToken(
   return parsed;
 }
 
+/**
+ * The signed-in account's stable identity: its server ID, or a digest of the
+ * credential for entries saved before accounts had one.
+ */
 function signedInAccount(): string | null {
   return signedInAccountKeys()[0] ?? null;
 }
 
+/**
+ * Every key the signed-in account is known by, `signedInAccount` first: its
+ * server ID when it has one, and the digest of its credential. One
+ * credential belongs to one account, so a key that changes between the two
+ * forms with the same credential is still the same account.
+ */
 function signedInAccountKeys(): string[] {
   const account = peekCanopyCloudAccount();
   if (!account || account.apiKey.length === 0 || isGuestAccount(account)) {
@@ -356,6 +392,7 @@ function signedInAccountKeys(): string[] {
   return accountId ? [`account:${accountId}`, keyDigest] : [keyDigest];
 }
 
+/** Keeps a connection diagnostic in this computer's app events only. */
 function recordRemoteControlDiagnostic(
   diagnostic: RemoteControlDiagnostic,
 ): void {
@@ -369,12 +406,19 @@ function recordRemoteControlDiagnostic(
 export interface RemoteControlRuntime {
   service: RemoteControlService;
   resolveRemoteBridgeSender: (sender: { id: number }) => string | null;
+  /** Open windows showing a paired computer, oldest first. */
   liveMachineWindows: () => BrowserWindow[];
 }
 
 let runtime: RemoteControlRuntime | null = null;
+/** This computer's web preview consent (CAN-7712), once initialized. */
 let webPreviewConsent: RemoteWebPreviewStore | null = null;
 
+/**
+ * On quit: saves a web preview opt-out whose save hasn't landed, so the
+ * next launch doesn't read a more permissive value. Bounded; a no-op
+ * otherwise.
+ */
 export function flushRemoteWebPreviewConsent(): Promise<void> {
   return webPreviewConsent?.flush() ?? Promise.resolve();
 }
@@ -383,6 +427,7 @@ const stateListeners = new Set<(state: RemoteControlState) => void>();
 const inventorySyncListeners = new Set<
   (change: RemoteInventorySyncChange) => void
 >();
+/** Replayed to late listeners, so registration order never loses a state. */
 let lastBroadcastState: RemoteControlState | null = null;
 let loadedInventorySyncChange: RemoteInventorySyncChange | null = null;
 
@@ -411,6 +456,12 @@ function notifyInventorySyncListeners(change: RemoteInventorySyncChange): void {
   }
 }
 
+/**
+ * Every Remote Control state this computer broadcasts to its windows, for
+ * main-process consumers (the inventory sync gate, the mobile-paired
+ * campaign latch). A listener registered after a broadcast is called once
+ * with the latest state. Returns the unsubscribe.
+ */
 export function onRemoteControlStateChanged(
   listener: (state: RemoteControlState) => void,
 ): () => void {
@@ -421,6 +472,11 @@ export function onRemoteControlStateChanged(
   };
 }
 
+/**
+ * The inventory sync setting loaded (once, from the first settings read) or
+ * changed by the user (CAN-5986). A listener registered after the first
+ * read is called once with the `loaded` change.
+ */
 export function onRemoteInventorySyncSettingChanged(
   listener: (change: RemoteInventorySyncChange) => void,
 ): () => void {
@@ -431,6 +487,7 @@ export function onRemoteInventorySyncSettingChanged(
   };
 }
 
+/** This computer's relay device ID from its saved key, else null. */
 export async function savedRelayDeviceId(): Promise<string | null> {
   return (await runtime?.service.savedDeviceId()) ?? null;
 }
@@ -439,17 +496,30 @@ export function getRemoteControlRuntime(): RemoteControlRuntime | null {
   return runtime;
 }
 
+/**
+ * Starts device-to-device remote control and registers its IPC. Safe to call
+ * once after the app is ready; idle (no relay connection) until the user
+ * turns it on or pairs a computer.
+ */
 export function initializeRemoteControl(options: {
+  /** Live share hosting over the same relay (CAN-10120). */
   liveShare?: RemoteLiveShareHosting;
   getMainWindow: () => BrowserWindow | null;
+  /** Shows the main window, recreating it when it was closed. */
   showMainWindow: () => void;
   iconPath: string;
+  /** Whether the app has committed to quitting, past any unsaved-changes prompt. */
   isAppQuitting: () => boolean;
+  /** Resolves an App Advisor open request into its window's commands. */
   appAdvisorRequestCommands: (
     request: AppAdvisorWindowOpenRequest | undefined,
     send: (command: AppAdvisorWindowCommand) => void,
-    pairedSender: true,
   ) => Promise<unknown>;
+  /**
+   * The one-window switch (CAN-7755). While it is on, the main process
+   * holds windowless sessions with paired computers for the main window
+   * (CAN-7761); off, or absent, that path stays inert.
+   */
   oneWindow?: OneWindowSwitch;
 }): RemoteControlRuntime {
   if (runtime) return runtime;
@@ -462,6 +532,7 @@ export function initializeRemoteControl(options: {
       enabled: REMOTE_CONTROL_DEVICE_ID_RECORD.enabled,
       path: join(dataDir, REMOTE_CONTROL_DEVICE_ID_FILE),
     },
+    // CAN-5865: a key created after the daemon attached is seeded now.
     ...(WINDOWS_DEVICE_KEY_SEED.enabled && {
       onIdentityWritten: (): void =>
         void daemonCredentialRoute.seedFamily(
@@ -469,6 +540,7 @@ export function initializeRemoteControl(options: {
         ),
     }),
   });
+  // Its own file, which builds before CAN-7712 never read or rewrite.
   const webPreviewStore = new RemoteWebPreviewStore(
     join(dataDir, 'remote-web-preview.json'),
   );
@@ -476,9 +548,15 @@ export function initializeRemoteControl(options: {
   const uploads = new RemoteUploadStore(
     join(dataDir, 'remote-control-uploads'),
   );
-  const mainWindowPushes = createMainWindowPushSource(() =>
-    openMainWebContents(options.getMainWindow()),
-  );
+  const mainWindowPushes = createMainWindowPushSource(() => {
+    // Null while the app window is closed, so its events still reach
+    // controllers (see main-window-pushes.ts).
+    const mainWindow = options.getMainWindow();
+    return mainWindow && !mainWindow.isDestroyed()
+      ? mainWindow.webContents
+      : null;
+  });
+  // The scale at startup sizes new windows; loadRenderer applies the current one.
   let uiScale: number | undefined;
   void readPreferencesFile()
     .then((preferences) => {
@@ -504,6 +582,8 @@ export function initializeRemoteControl(options: {
         ),
       }),
       autoHideMenuBar: true,
+      // Opaque, with no native material: start on the selected theme so first
+      // paint and a live resize never show white or a blurred backdrop.
       backgroundColor: getAppWindowBackgroundColor(),
       webPreferences: { spellcheck: true, ...uiZoomWebPreferences(uiScale) },
     }),
@@ -516,6 +596,8 @@ export function initializeRemoteControl(options: {
       service?.reportAppAdvisorWindowState(deviceId, state),
     keepHidden: (): boolean => !shouldShowUiAutomationWindow(),
     isQuitting: options.isAppQuitting,
+    // Each paired window follows the theme color its own renderer publishes,
+    // which is the paired computer's theme, not this computer's.
     onWindowCreated: (window: BrowserWindow): void =>
       trackAppWindowBackground(window),
     openLink: (deviceId: string, url: string): void => {
@@ -526,6 +608,7 @@ export function initializeRemoteControl(options: {
     },
   });
 
+  // Canopy's own processes, which web preview never tunnels to (CAN-7679).
   registerCanopyProcesses(() =>
     app.getAppMetrics().map((metric) => metric.pid),
   );
@@ -536,6 +619,7 @@ export function initializeRemoteControl(options: {
     );
     return pid === null ? [] : [pid];
   });
+  // The account proxy, including one an earlier run left running.
   registerCanopyProcesses(recordedLocalAccountProxyPids);
   registerCanopyPorts(recordedLocalAccountProxyPorts);
 
@@ -544,9 +628,8 @@ export function initializeRemoteControl(options: {
     process.env,
     __CANOPY_E2E__,
   );
+  // One policy for the app's life: turning the switch on again reuses it.
   const oneWindowPolicy = createOneWindowSessionPolicy(version);
-  const computerName = createAppComputerName();
-  computerName.start();
 
   service = new RemoteControlService({
     ...(options.liveShare && { liveShare: options.liveShare }),
@@ -576,9 +659,7 @@ export function initializeRemoteControl(options: {
     wakeLock: getWakeLockService(),
     recordDiagnostic: recordRemoteControlDiagnostic,
     signedInAccount,
-    deviceName: computerName.shown,
-    computerName,
-    phoneDecisionsEnabled: isPhoneBotDecisionsEnabled,
+    deviceName,
     orchestratorName: {
       read: orchestratorCustomName,
       refresh: ensureBotRegistryLoaded,
@@ -586,11 +667,17 @@ export function initializeRemoteControl(options: {
     chatBotIdentity: remoteChatBotIdentity,
     botImageUrl: remoteBotImageUrl,
     botImageChanges: remoteBotImageChanges,
+    // The same Primary a phone's send into it is admitted to (BOTS-20).
     orchestratorPrimaryChatId: async (): Promise<string | null> => {
       const { readPersonSendPrimaryChatId } =
         await import('../bots/bot-chat-scope');
       return readPersonSendPrimaryChatId(APP_ADVISOR_BOT_ID);
     },
+    // The custom Bots a phone lists under Agents (the Bots section's rule
+    // and order, `remoteListedCustomBotIds`), with the same Primary a
+    // phone's send into each is admitted to. A Bot whose Primary can't be
+    // read gets none, which the phone doesn't list, rather than hiding the
+    // others.
     customBots: async (): Promise<ControllerCustomBotPrimary[]> => {
       const { readPersonSendPrimaryChatId } =
         await import('../bots/bot-chat-scope');
@@ -613,6 +700,7 @@ export function initializeRemoteControl(options: {
         onChange: (listener): (() => void) =>
           getFeatureFlagService().onSnapshotChanged(() => listener()),
       },
+      // A paired computer's clicks on this computer's HTML files (CAN-8743).
       htmlFiles: {
         servers: new HtmlFileServers({
           now: Date.now,
@@ -621,6 +709,7 @@ export function initializeRemoteControl(options: {
         authorize: authorizeExternalFileRead,
       },
     },
+    // Loaded on first use: nothing previews until a window opens one.
     webPreviewController: {
       startProxy: async (_deviceId, hostName): Promise<WebPreviewProxy> => {
         const [{ RemotePreviewProxy }, { previewDestinationDeps }] =
@@ -657,8 +746,10 @@ export function initializeRemoteControl(options: {
       fullControl,
       controllerKind,
       supportsCodexPersistentEffort,
-      isOwnerDevice,
     ): Promise<HostBridge> => {
+      // The first session's projections already know which providers this
+      // computer can't run (CAN-6718). Waits only for the pinned-runtime
+      // manifests; the rest of the setup facts are read in the background.
       await import('../remote-projection/provider-setup-status')
         .then(({ primeProviderSetupFacts }) => primeProviderSetupFacts())
         .catch(() => undefined);
@@ -673,17 +764,12 @@ export function initializeRemoteControl(options: {
         fullControl,
         controllerKind,
         supportsCodexPersistentEffort,
-        isOwnerDevice,
       });
     },
     releaseRemoteHolds: async (holdOwner): Promise<void> => {
-      const { getChatQueueService, isMainChatQueueAdmitted } =
+      const { getChatQueueService } =
         await import('../services/chat-queue-service');
-      if (isMainChatQueueAdmitted())
-        return getChatQueueService().releaseRemoteHolds(holdOwner);
-      const { releaseDaemonRemoteHolds } =
-        await import('../canopy-runtime/remote-queue-actor');
-      await releaseDaemonRemoteHolds(holdOwner);
+      await getChatQueueService().releaseRemoteHolds(holdOwner);
     },
     createAppAdvisorSurface: (session): RemoteAppAdvisorSurface =>
       new RemoteAppAdvisorSurface({
@@ -728,6 +814,8 @@ export function initializeRemoteControl(options: {
       getDesktopCanopyRuntime,
       peekDesktopCanopyRuntime,
     ),
+    // A paired person's answer to a RequestSecrets form (U7): the local
+    // form's own settlement, loaded on first use.
     secretRequests: {
       submit: async (
         request,
@@ -770,6 +858,8 @@ export function initializeRemoteControl(options: {
           await import('./host/hosted-chat-desktop');
         return hostedSlackOrchestratorReads.turnStatus(request);
       },
+      // How relevant an untagged Slack post is to this computer's owner
+      // (CAN-9803).
       relevance: async (request): Promise<unknown> => {
         const { serveSlackRelevance } =
           await import('../slack-interest/relevance-desktop');
@@ -791,6 +881,8 @@ export function initializeRemoteControl(options: {
           chatId,
         );
       },
+      // A chat recorded in a custom Bot's own entry is read from its home
+      // (CAN-10497).
       readProject: async (entryId, chatId): Promise<string | null> => {
         const { hostedMessagingOrchestratorReads } =
           await import('./host/hosted-chat-desktop');
@@ -854,6 +946,11 @@ export function initializeRemoteControl(options: {
       logMainProcessInfo(message, context),
   });
   const activeService = service;
+  // A paired computer's preview tabs (CAN-8762) live in its window and close
+  // with its preview.
+  // A live share's followed pages (CAN-10565) share the preview scope under
+  // their own keys: this computer's main window hosts them, and their
+  // partitions trust no extra certificate.
   setRemotePreviewBrowserPort({
     partition: (deviceId) => {
       const grantId = liveSharePreviewGrant(deviceId);
@@ -878,6 +975,7 @@ export function initializeRemoteControl(options: {
         ? activeService.trustWebPreviewCertificate(deviceId, key, session)
         : Promise.resolve('unavailable'),
   });
+  // A prompt can't be answered into a session gap (CAN-8745).
   activeService.onWebPreviewSessionLost((deviceId) => {
     getBrowserService()?.endRemotePreviewCertificatePrompts(deviceId);
   });
@@ -898,9 +996,10 @@ export function initializeRemoteControl(options: {
     noteSystemResume();
     activeService.handleSystemResume();
   });
+  // Windows close as the app quits, which closes their sessions; the ones
+  // the main process holds without a window close here.
   app.once('will-quit', () => {
     activeService.closeWindowlessConnections();
-    computerName.stop();
   });
   subscribeCanopyCloudAccountChanges(() => {
     void activeService.reconcile().catch(logReconcileError);
@@ -908,6 +1007,7 @@ export function initializeRemoteControl(options: {
 
   setRemoteOpenDialogProvider((sender: WebContents, dialogOptions) => {
     if (!resolveRemoteBridgeSender(sender)) return null;
+    // The session that owns this bridge, not just one of its controller's.
     const session = activeService.hostSessionForBridge(sender);
     if (!session) return Promise.resolve({ canceled: true, filePaths: [] });
     return session
@@ -918,6 +1018,8 @@ export function initializeRemoteControl(options: {
       .catch(() => ({ canceled: true, filePaths: [] }));
   });
 
+  // A controller's App Advisor window answers its own window calls, and a
+  // chat driven from a controller runs its renderer tools there.
   setRemoteAppAdvisorWindowHostResolver((sender: WebContents) =>
     resolveRemoteBridgeSender(sender)
       ? activeService.appAdvisorSurfaceForBridge(sender)
@@ -930,11 +1032,6 @@ export function initializeRemoteControl(options: {
       ? activeService.appAdvisorSurfaceForController(controllerDeviceId)
       : null;
   });
-  setVoiceControllerPairing(
-    (deviceId) => activeService.controllerPairing(deviceId),
-    () => activeService.incomingSwitchedOff(),
-    (connectionId) => activeService.agentPairing(connectionId),
-  );
   setRemoteControllerNameResolver((deviceId) =>
     activeService.controllerName(deviceId),
   );
@@ -947,6 +1044,8 @@ export function initializeRemoteControl(options: {
           )
         : null,
   });
+  // CAN-5823: a chat driven from a connected controller is served only by
+  // that controller's window leases; otherwise by this computer's own.
   setInterfaceToolAudienceResolver((chatId) => {
     const controllerDeviceId = chatDriver(chatId);
     return controllerDeviceId &&
@@ -960,7 +1059,7 @@ export function initializeRemoteControl(options: {
     return accountProxyRemoteSignInTarget({
       controllerDeviceId,
       session: activeService.hostSessionForBridge(sender),
-      outdatedControllerMessage: `Update ${BRAND.displayName} on this computer to add accounts from here, or add the account on the computer you control.`,
+      outdatedControllerMessage: `Update ${BRAND.displayName} on this computer to add accounts from here, or add the account on ${deviceName()}.`,
     });
   });
 
@@ -1014,6 +1113,12 @@ function bindProjectFactsSenderLifetime(sender: WebContents): {
   };
 }
 
+/**
+ * The main window's per-computer API (CAN-7761). Only this computer's own
+ * windows may use it: a bridge window (a paired computer acting here) and a
+ * window showing another computer are refused, so no paired computer reaches
+ * a third one through this one.
+ */
 export function registerPairedComputerIpc(
   service: PairedComputerWindowService,
   windows: Pick<RemoteMachineWindows, 'surfaceForSender'>,
@@ -1034,6 +1139,7 @@ export function registerPairedComputerIpc(
     onRendererReset: (sender, listener): void => {
       sender.once('destroyed', listener);
       sender.on('render-process-gone', listener);
+      // A reload or new page in the window's top frame.
       sender.on('did-navigate', listener);
     },
   });
@@ -1052,6 +1158,10 @@ export function registerPairedComputerIpc(
       api.invoke(event.sender, deviceId, channel, args),
   );
   registerIpcHandler(
+    IPC_CHANNELS.remoteControlComputerState,
+    (event, deviceId: unknown) => api.state(event.sender, deviceId),
+  );
+  registerIpcHandler(
     IPC_CHANNELS.remoteControlComputerUpdate,
     (event, deviceId: unknown, action: unknown) =>
       api.update(
@@ -1060,6 +1170,8 @@ export function registerPairedComputerIpc(
         parsePairedComputerUpdateAction(action),
       ),
   );
+  // This computer's own project facts (CAN-7766), for the same windows and
+  // only while the switch is on: nothing reads them for anyone else.
   const projectFactsGate = {
     isOwnWindow,
     isOneWindowEnabled: (): boolean => oneWindow?.isEnabled() === true,
@@ -1079,6 +1191,12 @@ export function registerPairedComputerIpc(
         lifetime.dispose();
       }
     },
+  );
+  ipcMain.removeAllListeners(IPC_CHANNELS.remoteControlComputerSend);
+  ipcMain.on(
+    IPC_CHANNELS.remoteControlComputerSend,
+    (event: IpcMainEvent, deviceId: unknown, channel: unknown, args: unknown) =>
+      api.send(event.sender, deviceId, channel, args),
   );
 }
 
@@ -1162,6 +1280,7 @@ function parseUpdateHostRequest(
   };
 }
 
+/** This computer's release, as the update notice names it. */
 function localRelease(version: string): LocalRelease {
   const flavor = getCanopyReleaseFlavor();
   return {
@@ -1173,6 +1292,12 @@ function localRelease(version: string): LocalRelease {
   };
 }
 
+/**
+ * Whether this computer may be set up for a target: a messaging channel's
+ * own rule, or for Bot triggers (CAN-10271) their release flag where the
+ * hosted service is available. `messagingChannelEnabled` stays closed to
+ * Bot triggers, which serves no messaging channel.
+ */
 function desktopSetupTargetEnabled(
   target: MessagingDesktopSetupTarget,
 ): boolean {
@@ -1181,6 +1306,10 @@ function desktopSetupTargetEnabled(
     : messagingChannelEnabled(target);
 }
 
+/**
+ * The messaging setup's main-process wiring over this computer's service,
+ * shared by every channel (Connect Slack, Telegram, the webhook).
+ */
 function thisComputerSetupDeps(
   service: RemoteControlService,
 ): ThisComputerSetupDeps {
@@ -1217,6 +1346,7 @@ function thisComputerSetupDeps(
     enableChannelListening: async (
       channel: MessagingChannelId,
     ): Promise<void> => {
+      // The per-channel map, with Slack's old key for Slack (CAN-9004).
       await saveMessagingChannelListening({ channel, listening: true });
       broadcastPreferencesChanged();
     },
@@ -1229,6 +1359,7 @@ function thisComputerSetupDeps(
   };
 }
 
+/** Connect Slack's wiring: the shared setup's, and the signed-in browser. */
 function slackConnectDeps(service: RemoteControlService): SlackConnectDeps {
   return {
     ...thisComputerSetupDeps(service),
@@ -1257,16 +1388,13 @@ export function registerRemoteControlIpc(
       return service.setAllowIncoming(allow);
     },
   );
-  registerIpcHandler(
-    IPC_CHANNELS.remoteControlSetComputerName,
-    (_event, name: unknown) => {
-      if (typeof name !== 'string') throw new Error('Expected a string.');
-      return service.setComputerName(name);
-    },
-  );
   registerIpcHandler(IPC_CHANNELS.remoteControlOpenPairingWindow, () =>
     service.openPairingWindow(),
   );
+  registerIpcHandler(IPC_CHANNELS.remoteControlClosePairingWindow, () =>
+    service.closePairingWindow(),
+  );
+  // Tunneled: a controller reads it through its bridge after authorization.
   registerIpcHandler(
     IPC_CHANNELS.remoteControlInstallId,
     async (): Promise<RemoteControlInstallIdResult> => ({
@@ -1358,6 +1486,10 @@ export function registerRemoteControlIpc(
       }
       const linkUrl = linkUrlForLocalOpen(name, parsedArgs);
       if (linkUrl !== null) {
+        // The in-app browser lives on the other computer's screen, so links
+        // clicked in its window open here: its localhost in its preview dock
+        // when it offers web preview, anything else in this computer's
+        // default browser.
         return openRemoteWindowLink(service, deviceId, linkUrl);
       }
       return service.invoke(deviceId, name, parsedArgs, surface);
@@ -1408,6 +1540,7 @@ export function registerRemoteControlIpc(
       windows.resolvePicker(event.sender, response);
     },
   );
+  // Connect Slack on this computer (CAN-7606). Loaded on first use.
   registerIpcHandler(
     IPC_CHANNELS.slackConnectThisComputer,
     async (): Promise<SlackConnectThisComputerResult> => {
@@ -1415,6 +1548,8 @@ export function registerRemoteControlIpc(
       return connectSlackThisComputer(slackConnectDeps(service));
     },
   );
+  // Set this computer up for a messaging channel, as Connect Slack does,
+  // before the channel's own step. Loaded on first use.
   registerIpcHandler(
     IPC_CHANNELS.messagingPrepareThisComputer,
     async (
@@ -1435,6 +1570,7 @@ export function registerRemoteControlIpc(
   registerIpcHandler(
     IPC_CHANNELS.remoteControlListDirectory,
     (event, request: unknown) => {
+      // Only for a remote window's folder picker, tunneled to this computer.
       if (resolveRemoteBridgeSender(event.sender) === null) {
         throw new Error('Directory listing is only for remote control.');
       }
@@ -1443,6 +1579,12 @@ export function registerRemoteControlIpc(
   );
 }
 
+/**
+ * Opens a link a paired computer's window asked for (CAN-8744). Its
+ * localhost opens in its preview dock while it offers web preview; every
+ * other URL, and every link while it doesn't, opens in this computer's
+ * default browser as before.
+ */
 async function openRemoteWindowLink(
   service: RemoteControlService | null,
   deviceId: string,
@@ -1459,6 +1601,7 @@ async function openRemoteWindowLink(
       await browserService.openRemotePreviewTab(deviceId, previewUrl);
       return;
     } catch (error) {
+      // A tab that can't be made falls back to this computer's browser.
       logMainProcessError('A preview tab could not open', error);
     }
   }

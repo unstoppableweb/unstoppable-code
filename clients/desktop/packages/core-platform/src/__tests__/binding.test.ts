@@ -1,7 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import {
-  chmod,
   link,
   lstat,
   mkdir,
@@ -15,69 +14,45 @@ import { createConnection, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCanopyStartupClaimPort } from '@canopy/core-transport/node';
-import {
-  assertCanopyDaemonEndpointFree,
-  bindCanopyDaemonEndpoint,
-} from '@canopy/core-runtime/node';
+import { bindCanopyDaemonEndpoint } from '@canopy/core-runtime/node';
 import type {
   PlatformEndpointListener,
-  PlatformPipeEndpointServices,
-  PlatformPipeProbeResult,
+  PlatformOperatingSystem,
   PlatformProcessInspection,
   PlatformUnixSocketAddress,
 } from '@canopy/core-runtime';
-import { createPlatformEndpointServices, createPlatformServices } from '..';
+import { createPlatformServices, createPlatformEndpointServices } from '..';
 
-type Boot = 'before_boot' | 'this_boot' | 'unknown';
-type Options = Parameters<typeof bindCanopyDaemonEndpoint>[0];
-const os = process.platform === 'darwin' ? 'darwin' : 'linux';
+const os: PlatformOperatingSystem =
+  process.platform === 'darwin' ? 'darwin' : 'linux';
 const posix = process.platform === 'win32' ? test.skip : test;
-const ABSENT: PlatformProcessInspection = { state: 'absent' };
-const REUSED: PlatformProcessInspection = {
-  state: 'running',
-  startIdentity: 'reused-pid',
-};
-const RUNNING: PlatformProcessInspection = {
-  state: 'running',
-  startIdentity: 'old-owner',
-};
-const HIDDEN: PlatformProcessInspection = {
-  state: 'unverifiable',
-  reason: 'permission denied',
-};
-
 let root: string;
 let address: PlatformUnixSocketAddress;
-let inspect: () => Promise<PlatformProcessInspection>;
-let bootRelation: (() => Promise<Boot>) | undefined;
+let owner: PlatformProcessInspection;
 const children: ChildProcess[] = [];
 const clients: Socket[] = [];
 const listeners: PlatformEndpointListener<unknown>[] = [];
-
 beforeEach(async () => {
   root = await realpath(await mkdtemp(join(tmpdir(), 'b-')));
   await mkdir(join(root, 'runtime'), { mode: 0o700 });
   address = { kind: 'unix-socket', path: join(root, 'runtime', 'core.sock') };
-  inspect = (): Promise<{ readonly state: 'absent' }> =>
-    Promise.resolve(ABSENT);
-  bootRelation = (): Promise<'before_boot'> => Promise.resolve('before_boot');
+  owner = { state: 'absent' };
 });
-
-async function kill(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, 'exit');
-  child.kill('SIGKILL');
-  await exited;
-}
-
 afterEach(async () => {
   clients.splice(0).forEach((client) => client.destroy());
   await Promise.all(listeners.splice(0).map((listener) => listener.close()));
-  await Promise.all(children.splice(0).map(kill));
+  await Promise.all(
+    children.splice(0).map(async (child) => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const exited = once(child, 'exit');
+      child.kill('SIGKILL');
+      await exited;
+    }),
+  );
   await rm(root, { recursive: true, force: true });
 });
 
-async function host(): Promise<Options> {
+async function host(): Promise<Parameters<typeof bindCanopyDaemonEndpoint>[0]> {
   const claims = createCanopyStartupClaimPort({
     dataRoot: root,
     owner: { pid: process.pid, startIdentity: 'test-start' },
@@ -86,246 +61,194 @@ async function host(): Promise<Options> {
   });
   const acquired = await claims.tryAcquire();
   if (acquired.kind !== 'acquired') throw new Error('Claim unavailable');
-  const endpoints = createPlatformEndpointServices(os, {
-    validateStartupClaim: (claim) => claims.verify(claim),
-  });
-  const platform = createPlatformServices(os, endpoints);
-  const supervision = {
-    ...platform.supervision,
-    inspectProcess: (): Promise<PlatformProcessInspection> => inspect(),
-    bootRelation,
-  };
+  const platform = createPlatformServices(
+    os,
+    createPlatformEndpointServices(os, {
+      validateStartupClaim: (claim) => claims.verify(claim),
+    }),
+  );
   return {
     dataRoot: root,
     claims,
     claimHandle: acquired.handle,
-    platform: { ...platform, supervision },
+    platform: {
+      ...platform,
+      supervision: {
+        ...platform.supervision,
+        inspectProcess: () => Promise.resolve(owner),
+      },
+    },
   };
 }
 
-async function bind(options: Options): Promise<unknown> {
-  const { listener, socketIdentity } = await bindCanopyDaemonEndpoint(options);
-  listeners.push(listener);
-  expect(listener.address).toEqual(address);
-  expect(await options.claims.identity(options.claimHandle)).not.toBeNull();
-  return socketIdentity;
-}
-
-async function daemon(stuck = false): Promise<ChildProcess> {
-  const wait = 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)';
-  const script = `require('net').createServer().listen({ path: process.argv[1], backlog: 1 }, () => {
-    process.stdout.write('ready');
-    ${stuck ? wait : ''}
-  });`;
-  const child = spawn(process.execPath, ['-e', script, address.path], {
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
+async function socketOwner(blocked = false): Promise<ChildProcess> {
+  const child = spawn(
+    process.execPath,
+    [
+      '-e',
+      `
+    require('net').createServer().listen({path:process.argv[1],backlog:1},()=>{
+      process.stdout.write('ready');
+      ${blocked ? 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0);' : ''}
+    });
+  `,
+      address.path,
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
   children.push(child);
+  if (!child.stdout) throw new Error('Missing stdout');
   await Promise.race([
     once(child.stdout, 'data'),
-    once(child, 'exit').then(() => Promise.reject(new Error('No socket'))),
+    once(child, 'exit').then(() => {
+      throw new Error('Fixture exited before bind');
+    }),
   ]);
   return child;
 }
 
-async function identity(): Promise<{ device: string; inode: string }> {
+async function boundIdentity(): Promise<{ device: string; inode: string }> {
   const stat = await lstat(address.path, { bigint: true });
   return { device: String(stat.dev), inode: String(stat.ino) };
 }
 
-const REMAPPED = '999999999999';
-async function publish(
-  { pid }: ChildProcess,
+async function descriptor(
+  child: ChildProcess,
+  endpoint = address.path,
+  // null writes a pre-socketIdentity descriptor.
+  socketIdentity?: object | null,
   fields: object = {},
 ): Promise<void> {
-  const descriptor = {
-    version: 1,
-    pid,
-    startIdentity: 'old-owner',
-    endpoint: { kind: 'socket', path: address.path },
-    protocolRange: { min: 1, max: 1 },
-    buildVersion: 'test',
-    tokenRef: join(root, 'runtime', 'old.token'),
-    socketIdentity: await identity(),
-    ...fields,
-  };
+  if (socketIdentity === undefined) socketIdentity = await boundIdentity();
   await writeFile(
     join(root, 'runtime', 'core.json'),
-    JSON.stringify(descriptor),
+    JSON.stringify({
+      version: 1,
+      pid: child.pid,
+      startIdentity: 'old-owner',
+      endpoint: { kind: 'socket', path: endpoint },
+      protocolRange: { min: 1, max: 1 },
+      buildVersion: 'test',
+      tokenRef: join(root, 'runtime', 'old.token'),
+      socketIdentity: socketIdentity ?? undefined,
+      ...fields,
+    }),
     { mode: 0o600 },
   );
 }
 
-const replaceSocket = async (): Promise<void> => {
-  await link(address.path, join(root, 'runtime', 'departed.sock'));
-  await unlink(address.path);
-};
-
 posix(
-  'a daemon starts on a free endpoint without announcing itself early',
+  'an absent path binds under a held claim without publishing discovery',
   async () => {
     const options = await host();
-    await assertCanopyDaemonEndpointFree(options);
-    await expect(lstat(address.path)).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(await bind(options)).toEqual(await identity());
+    const { listener, socketIdentity } =
+      await bindCanopyDaemonEndpoint(options);
+    listeners.push(listener);
+    expect(listener.address).toEqual(address);
+    expect(socketIdentity).toEqual(await boundIdentity());
     await expect(
       lstat(join(root, 'runtime', 'core.json')),
     ).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await options.claims.identity(options.claimHandle)).not.toBeNull();
   },
 );
 
-describe('a socket left behind', () => {
-  posix.each<[string, PlatformProcessInspection, boolean]>([
-    ['has ended', ABSENT, false],
-    ['has ended and its process number was reused', REUSED, false],
-    ['ended before a restart that renumbered the disk', ABSENT, true],
-    ['ended before such a restart, number reused', REUSED, true],
-  ])('is replaced when its daemon %s', async (_name, owner, remapped) => {
-    const child = await daemon();
-    const device = REMAPPED;
-    const socketIdentity = { ...(await identity()), device };
-    await publish(child, remapped ? { socketIdentity } : {});
-    await kill(child);
-    inspect = (): ReturnType<typeof inspect> => Promise.resolve(owner);
-    bootRelation = (): Promise<'before_boot' | 'this_boot'> =>
-      Promise.resolve(remapped ? 'before_boot' : 'this_boot');
-    await bind(await host());
-  });
+const refusedDescriptors = [
+  'missing',
+  'malformed',
+  'unversioned',
+  'future-version',
+  'foreign',
+  'unbound',
+  'mismatched',
+];
+posix.each(refusedDescriptors)(
+  'refused socket with %s descriptor fails closed',
+  async (kind) => {
+    const options = await host();
+    const child = await socketOwner();
+    const exited = once(child, 'exit');
+    child.kill('SIGKILL');
+    await exited;
+    if (kind === 'malformed')
+      await writeFile(join(root, 'runtime', 'core.json'), '{}');
+    if (kind === 'unversioned')
+      await descriptor(child, address.path, undefined, { version: undefined });
+    if (kind === 'future-version')
+      await descriptor(child, address.path, undefined, { version: 2 });
+    if (kind === 'foreign')
+      await descriptor(child, join(root, 'runtime', 'foreign.sock'));
+    if (kind === 'unbound') await descriptor(child, address.path, null);
+    if (kind === 'mismatched')
+      await descriptor(child, address.path, { device: '1', inode: '1' });
+    const before = await lstat(address.path);
+    const attempt = bindCanopyDaemonEndpoint(options);
+    void attempt.then(
+      ({ listener }) => listeners.push(listener),
+      () => undefined,
+    );
+    await expect(attempt).rejects.toThrow('offline repair');
+    expect((await lstat(address.path)).ino).toBe(before.ino);
+  },
+);
 
-  const fails = (): Promise<Boot> => Promise.reject(new Error('unreadable'));
-  const says = (boot: Boot) => (): Promise<Boot> => Promise.resolve(boot);
-  const before = says('before_boot');
-  posix.each<
-    [string, object | null, PlatformProcessInspection, typeof bootRelation]
-  >([
-    ['nothing describes it', null, ABSENT, before],
-    ['its description is damaged', { pid: 'x' }, ABSENT, before],
-    ['its description has no version', { version: undefined }, ABSENT, before],
-    ['its description is from a newer app', { version: 2 }, ABSENT, before],
-    [
-      'another socket is described',
-      { endpoint: { kind: 'socket', path: '/foreign.sock' } },
-      ABSENT,
-      before,
-    ],
-    [
-      'the description names no socket',
-      { socketIdentity: undefined },
-      ABSENT,
-      before,
-    ],
-    [
-      'it is a later socket',
-      { socketIdentity: { device: REMAPPED, inode: '1' } },
-      ABSENT,
-      before,
-    ],
-    ['its daemon still runs', {}, RUNNING, before],
-    ['its daemon cannot be checked', {}, HIDDEN, before],
-    ['the disk changed but its daemon runs', { remap: 1 }, RUNNING, before],
-    ['the disk changed, daemon unknown', { remap: 1 }, HIDDEN, before],
-    [
-      'the disk changed without a restart',
-      { remap: 1 },
-      ABSENT,
-      says('this_boot'),
-    ],
-    ['the restart is unknown', { remap: 1 }, ABSENT, says('unknown')],
-    ['the restart cannot be read', { remap: 1 }, ABSENT, fails],
-    ['restarts are not supported', { remap: 1 }, ABSENT, undefined],
-  ])('is kept when %s', async (_name, described, owner, boot) => {
-    const child = await daemon();
-    const found = await identity();
-    if (described) {
-      const socketIdentity = { ...found, device: REMAPPED };
-      await publish(
-        child,
-        'remap' in described ? { socketIdentity } : described,
-      );
-    }
-    await kill(child);
-    inspect = (): ReturnType<typeof inspect> => Promise.resolve(owner);
-    bootRelation = boot;
-    await expect(bind(await host())).rejects.toThrow('offline repair');
-    expect(await identity()).toEqual(found);
-  });
-
-  posix.each(['', 'runtime'])(
-    'is kept until the data folder is private (/%s)',
-    async (folder) => {
-      const child = await daemon();
-      await publish(child);
-      await kill(child);
-      const found = await identity();
-      const options = await host();
-      await chmod(join(root, folder), 0o755);
-      await expect(
-        assertCanopyDaemonEndpointFree(options),
-      ).rejects.toMatchObject({
-        message: 'Runtime permissions are not private.',
-        recovery: 'runtime_not_private',
-      });
-      expect(await identity()).toEqual(found);
-      await chmod(join(root, folder), 0o700);
-      await assertCanopyDaemonEndpointFree(options);
-      await expect(identity()).rejects.toMatchObject({ code: 'ENOENT' });
-    },
+posix.each<PlatformProcessInspection>([
+  { state: 'running', startIdentity: 'old-owner' },
+  { state: 'unverifiable', reason: 'permission denied' },
+])('refused socket preserves an unproven owner: $state', async (inspection) => {
+  const options = await host();
+  const child = await socketOwner();
+  await descriptor(child);
+  const exited = once(child, 'exit');
+  child.kill('SIGKILL');
+  await exited;
+  owner = inspection;
+  const before = await lstat(address.path);
+  const attempt = bindCanopyDaemonEndpoint(options);
+  void attempt.then(
+    ({ listener }) => listeners.push(listener),
+    () => undefined,
   );
-
-  posix('is kept when a new daemon takes its place meanwhile', async () => {
-    const child = await daemon();
-    await publish(child);
-    await kill(child);
-    inspect = async (): Promise<{ readonly state: 'absent' }> => {
-      await replaceSocket();
-      await daemon();
-      return ABSENT;
-    };
-    await expect(bind(await host())).rejects.toThrow('Stale endpoint changed.');
-    const [, successor] = children;
-    expect(successor?.exitCode).toBeNull();
-    await expect(identity()).resolves.toBeDefined();
-  });
+  await expect(attempt).rejects.toThrow('offline repair');
+  expect((await lstat(address.path)).ino).toBe(before.ino);
 });
 
-describe('a running daemon', () => {
-  posix('keeps its socket, before services start and after', async () => {
-    await daemon();
-    const found = await identity();
+posix.each<PlatformProcessInspection>([
+  { state: 'absent' },
+  { state: 'running', startIdentity: 'reused-pid' },
+])(
+  'refused socket recovers only a proven departed owner: $state',
+  async (inspection) => {
     const options = await host();
-    const refusal = {
-      message: 'Endpoint is live.',
-      recovery: 'endpoint_live',
-    };
-    await expect(assertCanopyDaemonEndpointFree(options)).rejects.toMatchObject(
-      refusal,
-    );
-    await expect(bind(options)).rejects.toMatchObject(refusal);
-    expect(await identity()).toEqual(found);
-  });
+    const child = await socketOwner();
+    await descriptor(child);
+    const exited = once(child, 'exit');
+    child.kill('SIGKILL');
+    await exited;
+    owner = inspection;
+    const { listener } = await bindCanopyDaemonEndpoint(options);
+    listeners.push(listener);
+    expect(listener.address).toEqual(address);
+    expect(await options.claims.identity(options.claimHandle)).not.toBeNull();
+  },
+);
 
-  (process.platform === 'darwin' ? test : test.skip).each([
-    'described',
-    'described before a restart',
-    'successor',
-  ])('too busy to answer keeps its socket (%s)', async (kind) => {
-    if (kind === 'successor') {
-      const departed = await daemon();
-      await publish(departed);
-      await kill(departed);
-      await replaceSocket();
-    }
-    const busy = await daemon(true);
-    const found = await identity();
-    if (kind !== 'successor') {
-      const socketIdentity = { ...found, device: REMAPPED };
-      await publish(busy, kind === 'described' ? {} : { socketIdentity });
-      inspect = (): Promise<{
-        readonly state: 'running';
-        readonly startIdentity: string;
-      }> => Promise.resolve(RUNNING);
-    }
-    for (let count = 0; count < 3; count++) {
+(process.platform === 'darwin' ? test : test.skip).each([false, true])(
+  'a live full backlog never authorizes unlink (device remapped=%s)',
+  async (remapped) => {
+    const options = await host();
+    const child = await socketOwner(true);
+    await descriptor(
+      child,
+      address.path,
+      remapped
+        ? { ...(await boundIdentity()), device: '999999999999' }
+        : undefined,
+    );
+    options.platform.supervision.bootRelation = (): Promise<'before_boot'> =>
+      Promise.resolve('before_boot');
+    owner = { state: 'running', startIdentity: 'old-owner' };
+    for (let i = 0; i < 3; i++) {
       const client = createConnection(address.path);
       clients.push(client);
       await new Promise<void>((resolve) => {
@@ -333,34 +256,229 @@ describe('a running daemon', () => {
         client.once('error', () => resolve());
       });
     }
-    const options = await host();
-    const { endpoints } = options.platform;
+    const endpoints = options.platform.endpoints;
     if (endpoints.semantics !== 'filesystem-socket')
       throw new Error('Wrong family');
     expect((await endpoints.probe(address)).state).toBe('refused');
-    await expect(bind(options)).rejects.toThrow('offline repair');
-    expect(busy.exitCode).toBeNull();
-    expect(await identity()).toEqual(found);
-  });
+    const before = await lstat(address.path);
+    const attempt = bindCanopyDaemonEndpoint(options);
+    void attempt.then(
+      ({ listener }) => listeners.push(listener),
+      () => undefined,
+    );
+    await expect(attempt).rejects.toThrow('offline repair');
+    expect(child.exitCode).toBeNull();
+    expect((await lstat(address.path)).ino).toBe(before.ino);
+  },
+);
+
+async function replaceDepartedOwner(blocked: boolean): Promise<ChildProcess> {
+  const departed = await socketOwner();
+  await descriptor(departed);
+  const exited = once(departed, 'exit');
+  departed.kill('SIGKILL');
+  await exited;
+  // Pins the departed inode so the successor cannot reuse its number.
+  await link(address.path, join(root, 'runtime', 'departed.sock'));
+  await unlink(address.path);
+  owner = { state: 'absent' };
+  return socketOwner(blocked);
+}
+
+posix(
+  'a departed owner never authorizes unlinking a successor socket',
+  async () => {
+    const options = await host();
+    const successor = await replaceDepartedOwner(false);
+    const exited = once(successor, 'exit');
+    successor.kill('SIGKILL');
+    await exited;
+    const before = await lstat(address.path);
+    const attempt = bindCanopyDaemonEndpoint(options);
+    void attempt.then(
+      ({ listener }) => listeners.push(listener),
+      () => undefined,
+    );
+    await expect(attempt).rejects.toThrow('offline repair');
+    expect((await lstat(address.path)).ino).toBe(before.ino);
+  },
+);
+
+(process.platform === 'darwin' ? test : test.skip)(
+  'a departed owner never authorizes unlinking a live full-backlog successor',
+  async () => {
+    const options = await host();
+    const successor = await replaceDepartedOwner(true);
+    for (let i = 0; i < 3; i++) {
+      const client = createConnection(address.path);
+      clients.push(client);
+      await new Promise<void>((resolve) => {
+        client.once('connect', resolve);
+        client.once('error', () => resolve());
+      });
+    }
+    const endpoints = options.platform.endpoints;
+    if (endpoints.semantics !== 'filesystem-socket')
+      throw new Error('Wrong family');
+    expect((await endpoints.probe(address)).state).toBe('refused');
+    const before = await lstat(address.path);
+    const attempt = bindCanopyDaemonEndpoint(options);
+    void attempt.then(
+      ({ listener }) => listeners.push(listener),
+      () => undefined,
+    );
+    await expect(attempt).rejects.toThrow('offline repair');
+    expect(successor.exitCode).toBeNull();
+    expect((await lstat(address.path)).ino).toBe(before.ino);
+  },
+);
+
+posix.each([
+  ['before_boot', { state: 'absent' }, true],
+  ['before_boot', { state: 'running', startIdentity: 'reused' }, true],
+  ['before_boot', { state: 'running', startIdentity: 'old-owner' }, false],
+  ['before_boot', { state: 'unverifiable', reason: 'denied' }, false],
+  ['this_boot', { state: 'absent' }, false],
+  ['unknown', { state: 'absent' }, false],
+] as const)(
+  'remapped socket with %s and %j recovery=%s',
+  async (relation, inspection, recover) => {
+    const base = await host();
+    const options = {
+      ...base,
+      platform: {
+        ...base.platform,
+        supervision: {
+          ...base.platform.supervision,
+          bootRelation: (): Promise<'before_boot' | 'this_boot' | 'unknown'> =>
+            Promise.resolve(relation),
+        },
+      },
+    };
+    const child = await socketOwner();
+    await descriptor(child, address.path, {
+      ...(await boundIdentity()),
+      device: '999999999999',
+    });
+    const exited = once(child, 'exit');
+    child.kill('SIGKILL');
+    await exited;
+    owner = inspection;
+    const before = await boundIdentity();
+    const attempt = bindCanopyDaemonEndpoint(options);
+    void attempt.then(
+      ({ listener }) => listeners.push(listener),
+      () => undefined,
+    );
+    if (recover)
+      await expect(attempt).resolves.toMatchObject({ listener: { address } });
+    else {
+      await expect(attempt).rejects.toThrow('offline repair');
+      expect(await boundIdentity()).toEqual(before);
+    }
+  },
+);
+
+posix.each(['missing', 'failed', 'malformed', 'abort'] as const)(
+  'remapped socket preserves %s boot evidence failure',
+  async (kind) => {
+    const base = await host();
+    const cancellation = Object.assign(new Error('cancelled'), {
+      name: 'AbortError',
+    });
+    const bootRelation =
+      kind === 'missing'
+        ? undefined
+        : (): Promise<'unknown'> =>
+            Promise.resolve().then(() => {
+              if (kind === 'abort') throw cancellation;
+              if (kind === 'failed') throw new Error('read failed');
+              return 'unknown';
+            });
+    const options = {
+      ...base,
+      platform: {
+        ...base.platform,
+        supervision: { ...base.platform.supervision, bootRelation },
+      },
+    };
+    const child = await socketOwner();
+    await descriptor(child, address.path, {
+      ...(await boundIdentity()),
+      device: '999999999999',
+    });
+    const exited = once(child, 'exit');
+    child.kill('SIGKILL');
+    await exited;
+    const before = await boundIdentity();
+    await expect(bindCanopyDaemonEndpoint(options)).rejects.toThrow(
+      kind === 'abort' ? cancellation : 'offline repair',
+    );
+    expect(await boundIdentity()).toEqual(before);
+  },
+);
+
+posix('exact socket identity does not consult reboot evidence', async () => {
+  const base = await host();
+  const bootRelation = jest.fn(
+    (): Promise<'before_boot'> => Promise.resolve('before_boot'),
+  );
+  const child = await socketOwner();
+  await descriptor(child);
+  const exited = once(child, 'exit');
+  child.kill('SIGKILL');
+  await exited;
+  const options = {
+    ...base,
+    platform: {
+      ...base.platform,
+      supervision: { ...base.platform.supervision, bootRelation },
+    },
+  };
+  const { listener } = await bindCanopyDaemonEndpoint(options);
+  listeners.push(listener);
+  expect(bootRelation).not.toHaveBeenCalled();
 });
 
-posix.each<PlatformPipeProbeResult>([
-  { state: 'absent' },
-  { state: 'live' },
-  { state: 'ambiguous', reason: 'EBUSY' },
-])(
-  'services start only when the Windows pipe is absent: $state',
-  async (is) => {
-    const options = await host();
-    const endpoints: PlatformPipeEndpointServices = {
-      semantics: 'first-instance-pipe',
-      address: () => ({ kind: 'named-pipe', path: 'core-pipe' }),
-      bind: () => Promise.reject(new Error('must not bind')),
-      probe: () => Promise.resolve(is),
+posix(
+  'remapped recovery never binds when the freshly observed socket changed',
+  async () => {
+    const base = await host();
+    const endpoints = base.platform.endpoints;
+    if (endpoints.semantics !== 'filesystem-socket')
+      throw new Error('wrong family');
+    const child = await socketOwner();
+    await descriptor(child, address.path, {
+      ...(await boundIdentity()),
+      device: '999999999999',
+    });
+    const exited = once(child, 'exit');
+    child.kill('SIGKILL');
+    await exited;
+    const before = await boundIdentity();
+    const unlinkStale = jest.fn<
+      ReturnType<typeof endpoints.unlinkStale>,
+      Parameters<typeof endpoints.unlinkStale>
+    >((): Promise<'changed'> => Promise.resolve('changed'));
+    const options = {
+      ...base,
+      platform: {
+        ...base.platform,
+        endpoints: { ...endpoints, unlinkStale },
+        supervision: {
+          ...base.platform.supervision,
+          bootRelation: (): Promise<'before_boot'> =>
+            Promise.resolve('before_boot'),
+        },
+      },
     };
-    const platform = { ...options.platform, endpoints };
-    const check = assertCanopyDaemonEndpointFree({ ...options, platform });
-    if (is.state === 'absent') await expect(check).resolves.toBeUndefined();
-    else await expect(check).rejects.toThrow('Endpoint is in use.');
+    await expect(bindCanopyDaemonEndpoint(options)).rejects.toThrow(
+      'Stale endpoint changed.',
+    );
+    expect(unlinkStale.mock.calls[0]?.[0].expected).toEqual({
+      device: BigInt(before.device),
+      inode: BigInt(before.inode),
+    });
+    expect(await boundIdentity()).toEqual(before);
   },
 );

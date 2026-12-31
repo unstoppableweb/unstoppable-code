@@ -1,13 +1,19 @@
 import { LEDGER_ACTOR_COLUMNS, LEDGER_SCOPE_COLUMNS } from './records';
 
+/** Columns selected for every read of a scope's sync bookkeeping. */
 const LEDGER_SCOPE_SYNC_COLUMNS =
   'acknowledged_sequence, mirror_audience_json, audience_confirmed_at, repair_reason';
 
+/**
+ * Static SQL for the repository. Every value is a bound parameter; the only
+ * interpolated text is the fixed column lists above.
+ */
 export const LEDGER_SQL = {
   selectScope: `SELECT ${LEDGER_SCOPE_COLUMNS} FROM ledger_scopes WHERE ledger_id = ?`,
   selectScopeByContainer: `SELECT ${LEDGER_SCOPE_COLUMNS} FROM ledger_scopes
     WHERE container_kind = ? AND container_parent_id = ? AND container_item_id = ?
       AND container_created_at = ?`,
+  // Scopes are listed in the order they were minted.
   listScopes: `SELECT ${LEDGER_SCOPE_COLUMNS} FROM ledger_scopes ORDER BY rowid`,
   listContainerScopes: `SELECT ${LEDGER_SCOPE_COLUMNS} FROM ledger_scopes
     WHERE container_kind = ? AND container_parent_id = ?
@@ -18,6 +24,7 @@ export const LEDGER_SQL = {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   updateScopeLifecycle:
     'UPDATE ledger_scopes SET lifecycle_state = ? WHERE ledger_id = ?',
+  // A rebind never changes the container kind.
   rebindScope: `UPDATE ledger_scopes SET container_parent_id = ?, container_item_id = ?,
       container_created_at = ?, lifecycle_state = ?
     WHERE ledger_id = ?`,
@@ -35,6 +42,7 @@ export const LEDGER_SQL = {
     VALUES (?, ?, ?, ?, ?, ?, ?)`,
   selectReceipt: `SELECT request_hash, response_json FROM ledger_command_receipts
     WHERE ledger_id = ? AND actor_id = ? AND operation = ? AND idempotency_key = ?`,
+  // Bound to one JSON array of keys, so the statement text stays static.
   selectReceiptKeys: `SELECT DISTINCT idempotency_key FROM ledger_command_receipts
     WHERE ledger_id = ? AND operation = ?
       AND idempotency_key IN (SELECT value FROM json_each(?))`,
@@ -139,6 +147,12 @@ export const LEDGER_SQL = {
     WHERE entry_rowid = ? AND revision > ? ORDER BY revision ASC LIMIT ?`,
   selectChanges: `SELECT scope_sequence, entry_id, revision FROM ledger_entry_versions
     WHERE ledger_id = ? AND scope_sequence > ? ORDER BY scope_sequence ASC LIMIT ?`,
+  /**
+   * The actor set is one bounded JSON relation. Each candidate branch uses an
+   * existing (ledger, actor) index; UNION deduplicates entries that match more
+   * than one relation, including an ended owner recorded on a leftOpen
+   * hand-back mutation. Aggregates and the ten-row page stay in SQLite.
+   */
   getWorkSummary: `WITH actor_ids(actor_id) AS MATERIALIZED (
       SELECT value FROM json_each(?) WHERE type = 'text'
     ), candidate_entries(entry_rowid) AS (
@@ -194,6 +208,7 @@ export const LEDGER_SQL = {
   selectScopeSync: `SELECT ${LEDGER_SCOPE_SYNC_COLUMNS} FROM ledger_scope_sync
     WHERE ledger_id = ?`,
   listScopeSync: `SELECT ledger_id, ${LEDGER_SCOPE_SYNC_COLUMNS} FROM ledger_scope_sync`,
+  // An acknowledgment never moves backwards.
   acknowledgeScope: `INSERT INTO ledger_scope_sync (ledger_id, acknowledged_sequence, updated_at)
     VALUES (?, ?, ?)
     ON CONFLICT (ledger_id) DO UPDATE SET
@@ -227,6 +242,8 @@ export const LEDGER_SQL = {
     )`,
   insertGlobalBinding: `INSERT INTO ledger_global_bindings (owner_key, account_key, ledger_id)
     VALUES (?, ?, ?)`,
+  // A guest binding whose owner the destination account already has gives way;
+  // the guest's Ledger itself stays. Bound to (from, to).
   deleteRedundantGlobalBindings: `DELETE FROM ledger_global_bindings
     WHERE account_key = ? AND owner_key IN (
       SELECT owner_key FROM ledger_global_bindings WHERE account_key = ?
@@ -235,6 +252,13 @@ export const LEDGER_SQL = {
     'UPDATE ledger_global_bindings SET account_key = ? WHERE account_key = ?',
 } as const;
 
+/**
+ * Removes every row of one scope, children before parents, so no foreign key
+ * check ever finds a referencing row. Each statement takes the ledger ID and
+ * reaches its rows through an index, as do the foreign key checks the deletes
+ * trigger (schema version 2 adds the mutation indexes they need), so a purge
+ * costs the size of its scope, not of the database.
+ */
 export const LEDGER_PURGE_SCOPE_SQL: readonly string[] = [
   'DELETE FROM ledger_search WHERE rowid IN (SELECT entry_rowid FROM ledger_entries WHERE ledger_id = ?)',
   'DELETE FROM ledger_entry_versions WHERE ledger_id = ?',
@@ -249,6 +273,7 @@ export const LEDGER_PURGE_SCOPE_SQL: readonly string[] = [
   'DELETE FROM ledger_scopes WHERE ledger_id = ?',
 ];
 
+/** Tables counted by the content-free storage diagnostics. */
 export type LedgerCountedTable =
   | 'ledger_scopes'
   | 'ledger_actors'

@@ -88,6 +88,7 @@ interface RegistryCursor {
   readonly kind: 'results' | 'generations';
   readonly highWater: number;
   readonly position: number;
+  /** Generation pages fence results at the last index of their first page. */
   readonly resultHighWater: number;
 }
 
@@ -129,6 +130,9 @@ function canceled<T>(
 
 function clone<T>(value: T): T {
   const copied = structuredClone(value);
+  // Native structuredClone can return objects from a different realm (notably
+  // the Jest VM). Rehome JSON containers so the canonical encoder sees plain
+  // objects; values, key order and UTF-16 code units remain unchanged.
   function rehome(current: unknown): void {
     if (Array.isArray(current)) {
       Object.setPrototypeOf(current, Array.prototype);
@@ -504,6 +508,7 @@ function validSettlement(input: DelegationTranscriptSettleRequest): boolean {
   );
 }
 
+/** In-memory implementation for tests and the manually driven development broker. */
 /* eslint-disable @typescript-eslint/require-await -- The port contract is asynchronous; this in-memory implementation resolves synchronously. */
 export class InMemoryDelegationTranscriptPort implements DelegationTranscriptPort {
   protected readonly streams = new Map<string, StoredStream>();
@@ -607,6 +612,7 @@ export class InMemoryDelegationTranscriptPort implements DelegationTranscriptPor
       : success(clone(entry));
   }
 
+  /** Trusted host lifecycle hook; drops this chat's complete memory namespace. */
   public removeChat(chatId: string): void {
     this.receipts.delete(chatId);
     const registryPrefix = `${JSON.stringify([chatId]).slice(0, -1)},`;
@@ -646,7 +652,9 @@ export class InMemoryDelegationTranscriptPort implements DelegationTranscriptPor
     let allowed = false;
     try {
       allowed = this.ownerScope.ownsChat?.(chatId) === true;
-    } catch {}
+    } catch {
+      // Missing and failing ownership predicates both fail closed.
+    }
     if (!allowed)
       return failure(
         'unauthorized',
@@ -1054,6 +1062,9 @@ export class InMemoryDelegationTranscriptPort implements DelegationTranscriptPor
     const chosen = chooseSettlementCardDraft(stream.state.cardState, input);
     if (!chosen.ok) return chosen;
 
+    // Every mutation below is staged. No await occurs between validation and
+    // publication: synchronous memory operations serialize each delegation (and
+    // its targets) on the JS event loop without a re-entrant asynchronous lock.
     let staged = stageStream(stream);
     if (input.finalChanges.length > 0) {
       const admission = this.admit(
@@ -1075,6 +1086,8 @@ export class InMemoryDelegationTranscriptPort implements DelegationTranscriptPor
           row: { ...row, itemRevision: row.itemRevision + 1, final: true },
         });
       }
+      // The first admission is a dry run. Admit the combined set once so every
+      // changed row gets the same P8 revision and raw settlement key.
       staged = stageStream(stream);
       const admission = this.admit(
         {
@@ -1391,9 +1404,9 @@ export class InMemoryDelegationTranscriptPort implements DelegationTranscriptPor
   ): Promise<DelegationTranscriptPortResult<DelegationTranscriptGeneration>> {
     const allowed = this.registryAccess(input, signal);
     if (!allowed.ok) return allowed;
-    if (!(
-      Number.isSafeInteger(input.runGeneration) && input.runGeneration >= 1
-    ))
+    if (
+      !(Number.isSafeInteger(input.runGeneration) && input.runGeneration >= 1)
+    )
       return failure('invalid_request', 'The generation is invalid.');
     const registry = this.registry(input);
     const entry = registry.generations.get(input.runGeneration);
@@ -1447,6 +1460,7 @@ export class InMemoryDelegationTranscriptPort implements DelegationTranscriptPor
         const body = this.answers.get(answer.ref.artifactId);
         if (body === undefined)
           return failure('corruption', 'The result answer body is missing.');
+        // Bytes are shared by digest; their encoding belongs to the result.
         return byteRange(
           body.bytes,
           answer.encoding,

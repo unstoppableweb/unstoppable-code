@@ -1,3 +1,14 @@
+/**
+ * Pure JSON Schema projections for tool definitions advertised to gateway
+ * models. Browser-safe and dependency-free: the desktop Codex runtime uses
+ * {@link flattenToolJsonSchema} for the `flat` tool schema profile, and the
+ * hosted LLM proxy uses {@link toStrictToolSchema} and
+ * {@link stripStrictNulls} for models flagged `strictToolSchemas`.
+ *
+ * The strict pair follows a spec shared with Agentic Core, which implements
+ * the same behavior and test vectors separately.
+ */
+
 import {
   CHARS_PER_WORK_UNIT,
   copyCost,
@@ -25,6 +36,7 @@ export type JsonSchemaValue =
 
 type JsonSchemaObject = { [key in string]?: JsonSchemaValue };
 
+/** Called for every schema change that loses validation meaning. */
 export type StrictToolSchemaLossyReporter = (
   path: string,
   reason: string,
@@ -32,9 +44,17 @@ export type StrictToolSchemaLossyReporter = (
 
 export interface StrictToolSchemaOptions {
   onLossy?: StrictToolSchemaLossyReporter;
+  /** Work shared by every schema converted for one request. */
   budget?: ToolSchemaWorkBudget;
 }
 
+/**
+ * JSON Schema keywords whose value is a MAP of member-name -> subschema (not a
+ * subschema itself). Their member keys are user-controlled property names and
+ * must be preserved verbatim; only the member *values* are treated as
+ * subschemas. This keeps a tool parameter named e.g. `if` or `anyOf` from
+ * being mistaken for a keyword.
+ */
 export const SCHEMA_MAP_KEYWORDS: ReadonlySet<string> = new Set([
   'properties',
   'patternProperties',
@@ -43,6 +63,12 @@ export const SCHEMA_MAP_KEYWORDS: ReadonlySet<string> = new Set([
   'dependentSchemas',
 ]);
 
+/**
+ * JSON Schema "applicator" keywords that combine or conditionally apply
+ * subschemas. Some gateway providers (notably Moonshot's kimi-k3 "flavored
+ * json schema") reject these outright, or reject a sibling `type` next to
+ * `anyOf`/`oneOf`.
+ */
 const FLAT_COMBINATOR_KEYWORDS: ReadonlySet<string> = new Set([
   'allOf',
   'anyOf',
@@ -78,6 +104,7 @@ function isJsonObject(value: JsonSchemaValue): value is JsonSchemaObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** Assign without triggering the `__proto__` setter for user-named keys. */
 function setOwn(
   target: JsonSchemaObject,
   key: string,
@@ -139,6 +166,14 @@ function pointer(path: string, key: string | number): string {
   return `${path}/${String(key).replace(/~/g, '~0').replace(/\//g, '~1')}`;
 }
 
+/**
+ * Return a deep copy of a JSON Schema with every combinator keyword removed at
+ * every level, flattening unions and conditionals into a plain, permissive
+ * schema that restrictive gateway dialects accept. Assertion keywords (`type`,
+ * `properties`, `items`, `enum`, `required`, `description`, bounds, …) are
+ * preserved so the model keeps its field-level guidance. A schema with no
+ * combinators round-trips unchanged.
+ */
 export function flattenToolJsonSchema(
   schema: JsonSchemaValue,
 ): JsonSchemaValue {
@@ -197,6 +232,7 @@ function stringSet(value: JsonSchemaValue | undefined): Set<string> {
 
 type SchemaResolver = (ref: string) => JsonSchemaValue | undefined;
 
+/** `$ref` targets already expanded on the current recursion path. */
 type RefPath = ReadonlySet<string>;
 const NO_REFS: RefPath = new Set<string>();
 
@@ -211,6 +247,11 @@ const WORK_BUDGET_BASE = 10_000;
 const STRIP_VISITS_PER_VALUE_NODE = 64;
 const CONVERT_VISITS_PER_SCHEMA_NODE = 16;
 
+/**
+ * Caps the subschema visits one call may make. Tool schemas arrive in
+ * requests, so depth limits alone cannot stop a union or `$ref` fan-out from
+ * blocking the event loop.
+ */
 class WorkBudget {
   exhausted = false;
 
@@ -223,6 +264,10 @@ class WorkBudget {
     return Math.max(0, this.remaining);
   }
 
+  /**
+   * Charge for emitting a copy of `value` under `key`: its nodes plus its
+   * string and key lengths, so repeating a long string costs its length.
+   */
   spendCopy(path: string, key: string, value: JsonSchemaValue): boolean {
     return this.spend(
       path,
@@ -254,9 +299,21 @@ class WorkBudgetExceeded extends Error {
 
 interface AcceptsNullContext {
   budget: WorkBudget;
+  /** Lets the null-stripping walk follow local `$ref`s; conversion does not. */
   resolve?: SchemaResolver;
 }
 
+/**
+ * True when a schema accepts `null`: `true` and annotation-only schemas do
+ * outright. Otherwise every constraint present must admit null, and at least
+ * one must say so positively. `type`, `enum` or `const` without null, a union
+ * with no null-accepting member, an `allOf` member that rejects null (and
+ * constrains the instance type), or a resolved `$ref` whose target rejects
+ * null each veto. Evidence is null in `type`, `enum` or `const`, a union
+ * member that accepts null, a non-empty `allOf` that passed, or a resolved
+ * `$ref` target that accepts null. A cyclic or unresolvable `$ref` neither
+ * vetoes nor counts as evidence.
+ */
 function acceptsNull(
   schema: JsonSchemaValue | undefined,
   context: AcceptsNullContext,
@@ -291,6 +348,7 @@ function acceptsNull(
     }
     evidence = true;
   }
+  // `oneOf` is exclusive: null passes only when exactly one member takes it.
   if (Array.isArray(schema.oneOf)) {
     const accepting = schema.oneOf.filter((member) =>
       acceptsNull(member, context, refs),
@@ -321,6 +379,7 @@ function acceptsNull(
   return evidence;
 }
 
+/** Keywords that describe a schema without constraining its values. */
 const ANNOTATION_KEYWORDS: ReadonlySet<string> = new Set([
   'description',
   'title',
@@ -343,6 +402,11 @@ const INSTANCE_TYPE_KEYWORDS = [
   'not',
 ] as const;
 
+/**
+ * Whether an `allOf` member can rule out `null` at all. A member made only of
+ * type-specific assertions (`maxLength`, `minimum`, `pattern`, …) or
+ * annotations ignores values of other types, so it never rejects `null`.
+ */
 function constrainsInstanceType(member: JsonSchemaValue): boolean {
   if (!isJsonObject(member)) return member === false;
   return INSTANCE_TYPE_KEYWORDS.some(
@@ -352,7 +416,9 @@ function constrainsInstanceType(member: JsonSchemaValue): boolean {
 
 interface InlinedAllOf {
   schema: JsonSchemaObject;
+  /** Keywords where a single member disagreed with its parent; parent kept. */
   conflicts: string[];
+  /** True when a multi-member `allOf` could not be merged and was removed. */
   dropped: boolean;
 }
 
@@ -399,6 +465,12 @@ function mergeInto(
   }
 }
 
+/**
+ * Inline `allOf` into its parent when that is trivially safe: a single member
+ * is always inlined (the parent wins any disagreement), and several members
+ * are inlined only when none disagree. `required` lists union and `properties`
+ * maps merge. Anything else is removed.
+ */
 function inlineAllOf(schema: JsonSchemaObject): InlinedAllOf {
   const members = schema.allOf;
   const rest: JsonSchemaObject = {};
@@ -502,7 +574,9 @@ function nullableSchema(schema: JsonSchemaValue): JsonSchemaValue {
 interface ConvertContext {
   onLossy: StrictToolSchemaLossyReporter | undefined;
   budget: WorkBudget;
+  /** Resolves local `$ref`s against the hoisted root, for union members. */
   resolveRef: SchemaResolver;
+  /** `$ref` targets being expanded on the current conversion path. */
   expanding: Set<string>;
 }
 
@@ -528,6 +602,8 @@ function strictSchemaMap(
   for (const [name, member] of Object.entries(members)) {
     if (member === undefined) continue;
     context.budget.spend(path, Math.ceil(name.length / CHARS_PER_WORK_UNIT));
+    // A root definition is its own expansion target, so a union inside it
+    // never distributes a reference back to itself.
     const target = path === ROOT_DEFS_POINTER ? pointer(path, name) : undefined;
     const added = target !== undefined && !context.expanding.has(target);
     if (added) context.expanding.add(target);
@@ -549,6 +625,7 @@ function strictProperties(
   const result: JsonSchemaObject = {};
   for (const [name, property] of Object.entries(properties)) {
     if (property === undefined) continue;
+    // Union distribution converts a parent's properties once per branch.
     context.budget.spend(path, Math.ceil(name.length / CHARS_PER_WORK_UNIT));
     const strict = strictSchema(property, pointer(path, name), context);
     setOwn(
@@ -564,15 +641,23 @@ function strictProperties(
 
 interface ObjectMemberContent {
   schema: JsonSchemaObject;
+  /** The `$ref`s followed to reach the content, outermost first. */
   refs: string[];
 }
 
+/**
+ * The object schema a union member stands for, following local `$ref`s. A
+ * member that is not an object schema, cannot be resolved, or refers back to
+ * a target already being expanded is not an object member.
+ */
 function objectMemberContent(
   member: JsonSchemaValue,
   context: ConvertContext,
   parentIsObject: boolean,
   memberPath?: string,
 ): ObjectMemberContent | undefined {
+  // Lossy `allOf` inlining is reported only for a member that turns out to be
+  // an object branch; any other member is converted, and reported, as is.
   const reports: [string, string][] = [];
   const collect: StrictToolSchemaLossyReporter = (path, reason) =>
     reports.push([path, reason]);
@@ -589,6 +674,11 @@ function objectMemberContent(
   return found;
 }
 
+/**
+ * The object branch a union member stands for. At every hop the node's
+ * `allOf` is inlined first, so `{ allOf: [{ properties… }] }` and
+ * `{ allOf: [{ $ref }] }` classify and merge like a plain object member.
+ */
 function findObjectMemberContent(
   member: JsonSchemaValue,
   context: ConvertContext,
@@ -617,6 +707,11 @@ function findObjectMemberContent(
   return undefined;
 }
 
+/**
+ * A member with only `required` (and optionally `description`), such as
+ * `{ required: ['executionId'] }`, selects which of the parent's properties
+ * must be present. Under an object parent it is an object branch.
+ */
 function isRequiredOnlyMember(member: JsonSchemaObject): boolean {
   return (
     Array.isArray(member.required) &&
@@ -663,6 +758,13 @@ function orderedStrings(...lists: (JsonSchemaValue | undefined)[]): string[] {
   return Array.from(result);
 }
 
+/**
+ * Merge an object union's parent into one of its object members, typed as an
+ * object first because strict providers require `type` on every subschema:
+ * the member's properties overlay the parent's, `required` lists combine, and
+ * the member's `additionalProperties` and `description` win. The member's own
+ * `anyOf`/`oneOf` is carried over, so a nested union distributes again.
+ */
 function mergeUnionBranch(
   parent: JsonSchemaObject,
   member: JsonSchemaObject,
@@ -688,6 +790,7 @@ function mergeUnionBranch(
     const carried = member[keyword];
     if (carried !== undefined) branch[keyword] = carried;
   }
+  // Last, where conversion also places it, so a second pass keeps key order.
   const additionalProperties =
     member.additionalProperties ?? parent.additionalProperties;
   if (additionalProperties !== undefined) {
@@ -709,6 +812,13 @@ const OBJECT_UNION_KEPT_KEYWORDS: ReadonlySet<string> = new Set([
   'definitions',
 ]);
 
+/**
+ * Convert an object schema whose `anyOf`/`oneOf` has object members by
+ * distributing the parent into each object branch, so every branch is a
+ * complete strict object and the parent keeps no object keywords of its own.
+ * A member that refers to an object definition is distributed from the
+ * definition's content.
+ */
 function strictObjectUnion(
   schema: JsonSchemaObject,
   path: string,
@@ -788,6 +898,7 @@ function strictObjectUnion(
     otherTypes.length > 0 &&
     !result.anyOf.some((member) => deepEqual(member, otherTypesMember))
   ) {
+    // The parent's non-object types survive as their own member.
     if (firstNull === -1) result.anyOf.push(otherTypesMember);
     else result.anyOf.splice(firstNull, 0, otherTypesMember);
   }
@@ -817,6 +928,12 @@ const REF_NODE_KEPT_KEYWORDS: ReadonlySet<string> = new Set([
   'description',
 ]);
 
+/**
+ * A `$ref` node is never closed itself: the referenced definition is
+ * converted in place instead. Only `type` and `description` stay beside the
+ * reference; root definitions on the same node are converted so the
+ * reference still resolves.
+ */
 function strictRefNode(
   schema: JsonSchemaObject,
   path: string,
@@ -843,10 +960,12 @@ function strictSchema(
   context: ConvertContext,
 ): JsonSchemaValue {
   if (!isJsonObject(input)) return copyJson(input);
+  // Past the budget the rest of the schema is left as it was.
   if (!context.budget.spend(path)) return input;
   if (typeof input.$ref === 'string')
     return strictRefNode(input, path, context);
   const schema = withoutAllOf(input, path, context.onLossy);
+  // An `allOf` whose member was a reference leaves a reference node.
   if (typeof schema.$ref === 'string') {
     return strictRefNode(schema, path, context);
   }
@@ -946,6 +1065,7 @@ function strictSchema(
       setOwn(result, key, strictSchemaMap(value, pointer(path, key), context));
       continue;
     }
+    // Union distribution repeats a parent's keywords in every branch.
     if (!context.budget.spendCopy(path, key, value)) return input;
     setOwn(result, key, copyJson(value));
   }
@@ -999,7 +1119,9 @@ class HoistAborted extends Error {
 
 interface HoistPlan {
   budget: WorkBudget;
+  /** Root `$defs` name for each definition entry, keyed by its original path. */
   names: Map<string, string>;
+  /** Entries moved into the root `$defs`, in the order they were found. */
   hoisted: { name: string; path: string[] }[];
   taken: Set<string>;
 }
@@ -1016,6 +1138,11 @@ function uniqueName(base: string, taken: ReadonlySet<string>): string {
   }
 }
 
+/**
+ * Visit every subschema of a schema node, in key order. Definition maps are
+ * handed to `onDefinitions` instead; property names and definition names are
+ * data, never keywords.
+ */
 function forEachSubschema(
   node: JsonSchemaObject,
   segments: readonly string[],
@@ -1094,6 +1221,7 @@ function rewriteRef(ref: string, names: ReadonlyMap<string, string>): string {
   return ref;
 }
 
+/** Copy a schema node without definition maps, with every `$ref` mapped. */
 function rebuildHoisted(
   node: JsonSchemaValue,
   mapRef: (ref: string) => string,
@@ -1150,6 +1278,14 @@ function valueAt(
   return current;
 }
 
+/**
+ * Lift every `$defs`/`definitions` map below the root, and a root
+ * `definitions` map, into the root `$defs`, and point local refs at the new
+ * names. Conversion moves and wraps subschemas, so a definition left in place
+ * could stop resolving; at the root it always does. Names come from the
+ * owning schema's pointer (`properties.filter.Value`). A schema with nothing
+ * to lift is returned as is; `undefined` means the walk ran out of budget.
+ */
 function hoistDefinitions(
   schema: JsonSchemaValue,
   budget: WorkBudget,
@@ -1165,6 +1301,13 @@ function hoistDefinitions(
 
 const ROOT_COPY_NAME = '__root';
 
+/**
+ * Point every local `$ref` at a single root `$defs` entry. `#` becomes a copy
+ * of the root (without its `$defs`) named `__root`, and any other pointer gets
+ * a copy of its target named from its segments (`properties.a`). Copies are
+ * rewritten the same way, so the result needs no further rewriting. A ref
+ * that resolves to nothing is left as it was and reported.
+ */
 function pointRefsIntoDefinitions(
   schema: JsonSchemaValue,
   budget: WorkBudget,
@@ -1309,6 +1452,17 @@ function liftDefinitionMaps(
   return result;
 }
 
+/**
+ * Project a tool's JSON Schema into OpenAI-style strict form: every object
+ * lists all of its properties in `required` and closes `additionalProperties`,
+ * and each property that was optional becomes nullable instead. `oneOf`
+ * becomes `anyOf`, a mergeable `allOf` is inlined, nested definitions move to
+ * the root `$defs`, and keywords strict mode rejects are dropped. Each change
+ * that loses meaning is reported through `onLossy` with a JSON Pointer
+ * (`#/properties/x`). Pure, never mutates its input, and idempotent. A schema
+ * nested deeper than `MAX_TOOL_SCHEMA_DEPTH`, or whose conversion exceeds its
+ * work budget, is returned unchanged with one report at `#`.
+ */
 export function toStrictToolSchema(
   schema: JsonSchemaValue,
   options: StrictToolSchemaOptions = {},
@@ -1322,6 +1476,7 @@ export function toStrictToolSchema(
     WORK_BUDGET_BASE + CONVERT_VISITS_PER_SCHEMA_NODE * shape.nodes,
     options.budget,
   );
+  // Reports are held back so a conversion that runs out reports only that.
   const reports: [string, string][] = [];
   const onLossy: StrictToolSchemaLossyReporter = (path, reason) =>
     reports.push([path, reason]);
@@ -1339,6 +1494,8 @@ export function toStrictToolSchema(
     onLossy,
     budget,
     resolveRef: localRefResolver(hoisted),
+    // The root and its `__root` copy are the same schema: neither is
+    // expanded into a union distributed at the root.
     expanding: new Set(['#', pointer(ROOT_DEFS_POINTER, ROOT_COPY_NAME)]),
   };
   const bare = isBareObjectUnion(hoisted, context);
@@ -1349,6 +1506,11 @@ export function toStrictToolSchema(
   return bare && isJsonObject(result) ? { type: 'object', ...result } : result;
 }
 
+/**
+ * A root with no `type` or `properties` whose union members are all objects.
+ * Typing it keeps the tool's parameters an object schema, which strict
+ * providers require at the root. Nested bare unions stay untyped.
+ */
 function isBareObjectUnion(
   schema: JsonSchemaValue,
   context: ConvertContext,
@@ -1370,6 +1532,7 @@ function decodePointerSegment(segment: string): string {
   return segment.replace(/~1/g, '/').replace(/~0/g, '~');
 }
 
+/** Resolve `#` and local JSON Pointers (`#/a/b/0`) against the root schema. */
 function localRefResolver(root: JsonSchemaValue): SchemaResolver {
   return (ref) => {
     if (ref === '#') return root;
@@ -1396,12 +1559,25 @@ interface StripContext extends AcceptsNullContext {
   nullStringPlaceholders: boolean;
 }
 
+/** Options for {@link stripStrictNulls}. */
 export interface StripStrictNullsOptions {
+  /**
+   * Also treat the string "null" as an omitted value on an object key the
+   * stripper would delete a real `null` from, unless the key's schema names
+   * "null" through `const` or `enum`. Union branches are still matched on the
+   * real values. Off by default.
+   */
   nullStringPlaceholders?: boolean;
 }
 
 const NULL_STRING = 'null';
 
+/**
+ * Whether a property value is the string "null" standing in for an omitted
+ * value: only with the option on, and never when the property's schema names
+ * "null" literally. The caller still applies the optional-key and
+ * accepts-null checks it uses for a real `null`.
+ */
 function isNullStringPlaceholder(
   member: JsonSchemaValue,
   propertySchema: JsonSchemaValue | undefined,
@@ -1414,12 +1590,17 @@ function isNullStringPlaceholder(
   );
 }
 
+/**
+ * True when a schema names the string "null" through `const` or `enum`,
+ * directly, in a union or `allOf` member, or behind a resolved local `$ref`.
+ */
 function namesNullString(
   schema: JsonSchemaValue | undefined,
   context: StripContext,
   refs: RefPath = NO_REFS,
 ): boolean {
   if (schema === undefined || !isJsonObject(schema)) return false;
+  // Past the budget, keep the string rather than guess.
   if (!context.budget.spend()) return true;
   if (hasOwn(schema, 'const') && schema.const === NULL_STRING) return true;
   if (Array.isArray(schema.enum) && schema.enum.includes(NULL_STRING)) {
@@ -1446,6 +1627,10 @@ interface ResolvedSchema {
   refs: RefPath;
 }
 
+/**
+ * Follow `$ref`s to a concrete schema. A target already expanded on the
+ * current path is never expanded again, so reference cycles stay unresolved.
+ */
 function resolveForStrip(
   schema: JsonSchemaValue | undefined,
   context: StripContext,
@@ -1496,6 +1681,7 @@ function matchesJsonType(
   }
 }
 
+/** True when a schema declares no `type`, or the value has one of its types. */
 function matchesDeclaredType(
   type: JsonSchemaValue | undefined,
   value: JsonSchemaValue,
@@ -1525,6 +1711,13 @@ function matchesConstAndEnum(
   );
 }
 
+/**
+ * A merged union branch viewed as layers instead of a copied object: the
+ * innermost member first, then each enclosing parent. Properties and
+ * `additionalProperties` come from the innermost layer that declares them and
+ * `required` lists combine, exactly as {@link mergeUnionBranch} merges them,
+ * without copying a growing property map at every level.
+ */
 interface BranchLayer {
   schema: JsonSchemaObject;
   parent?: BranchLayer;
@@ -1534,7 +1727,7 @@ function layerProperty(
   layer: BranchLayer,
   key: string,
 ): { schema: JsonSchemaValue } | undefined {
-  for (let current: BranchLayer | undefined = layer; current;) {
+  for (let current: BranchLayer | undefined = layer; current; ) {
     const properties = objectMember(current.schema, 'properties');
     const schema = hasOwn(properties, key) ? properties[key] : undefined;
     if (schema !== undefined) return { schema };
@@ -1544,7 +1737,7 @@ function layerProperty(
 }
 
 function layerIsClosed(layer: BranchLayer): boolean {
-  for (let current: BranchLayer | undefined = layer; current;) {
+  for (let current: BranchLayer | undefined = layer; current; ) {
     const additional = current.schema.additionalProperties;
     if (additional !== undefined) return additional === false;
     current = current.parent;
@@ -1554,7 +1747,7 @@ function layerIsClosed(layer: BranchLayer): boolean {
 
 function layerRequired(layer: BranchLayer): string[] {
   const lists: JsonSchemaValue[] = [];
-  for (let current: BranchLayer | undefined = layer; current;) {
+  for (let current: BranchLayer | undefined = layer; current; ) {
     if (current.schema.required !== undefined) {
       lists.push(current.schema.required);
     }
@@ -1601,6 +1794,13 @@ function elementSchema(
     : undefined;
 }
 
+/**
+ * Whether an object value conforms to a merged union branch: a nested union
+ * through any sub-branch; otherwise every key is listed (unless the branch
+ * stays open), every non-null value conforms to its property, a `null` is
+ * either accepted by the property or for an optional key, and every required
+ * key is present and non-null unless its property accepts null.
+ */
 function objectConforms(
   value: JsonSchemaObject,
   layer: BranchLayer,
@@ -1654,6 +1854,11 @@ function objectConforms(
   return true;
 }
 
+/**
+ * Whether a value conforms to a schema, recursively: declared types, `const`
+ * and `enum`, union members, object properties and array items, following
+ * local `$ref`s. Other assertions are not checked.
+ */
 function conforms(
   value: JsonSchemaValue,
   schema: JsonSchemaValue | undefined,
@@ -1686,6 +1891,8 @@ function conforms(
     }
   }
   const members = unionMembers(resolved);
+  // An object union's branches only describe its objects; any other value
+  // has already matched one of the parent's declared types.
   if (
     !isPlainValueObject(value) &&
     resolved.type !== undefined &&
@@ -1785,6 +1992,8 @@ function stripValue(
 
   if (Array.isArray(value)) {
     if (!hasDirectItems(resolved)) {
+      // Items that exist only in union branches: pick the first branch the
+      // whole array conforms to, then strip through it.
       for (const member of unionMembers(resolved)) {
         if (conforms(value, member, context, found.refs, 0)) {
           return stripValue(value, member, context, found.refs, depth + 1);
@@ -1805,6 +2014,18 @@ function stripValue(
   return value;
 }
 
+/**
+ * Undo the nullability {@link toStrictToolSchema} introduced: walk a tool
+ * call's arguments alongside the tool's ORIGINAL schema (with its definitions
+ * hoisted the same way) and delete each key whose value is `null` when that
+ * key was optional and its schema never accepted null. Required keys and
+ * nullable properties keep their `null`; keys the schema does not list are
+ * untouched. With `nullStringPlaceholders`, the string "null" is deleted on
+ * the same terms unless the key's schema names "null" through `const` or
+ * `enum`. Returns a new value, or the original value unchanged when the walk
+ * exceeds its work budget or the value or schema is nested deeper than
+ * `MAX_TOOL_SCHEMA_DEPTH`.
+ */
 export function stripStrictNulls(
   value: JsonSchemaValue,
   originalSchema: JsonSchemaValue,

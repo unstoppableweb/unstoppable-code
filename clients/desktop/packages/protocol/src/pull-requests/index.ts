@@ -1,5 +1,10 @@
-export * from './activity';
+// Pure pull request helpers shared by the desktop app and the cloud server
+// (REG-3025). Hoisted from `@canopy/desktop-shared` so `apps/web`, which may
+// not import desktop-shared, judges checks, merge readiness and PR content the
+// same way the desktop does. Everything here is pure: no transport, no Node,
+// no React. Desktop-shared re-exports these names unchanged.
 
+/** Aggregate CI state of a pull request head. `none`: no checks reported. */
 export type PullRequestCheckStatus =
   | 'passing'
   | 'failing'
@@ -15,16 +20,24 @@ export type PullRequestReviewStatus =
 
 export type PullRequestLifecycleState = 'open' | 'merged' | 'closed' | 'draft';
 
+/** What merge readiness reads from a pull request status. */
 export interface PullRequestMergeInput {
   state: PullRequestLifecycleState;
   checkStatus: PullRequestCheckStatus;
   reviewStatus: PullRequestReviewStatus;
   hasConflicts: boolean;
+  /** GitHub's computed test-merge result; `null` while GitHub computes it. */
   mergeable?: boolean | null;
+  /** GitHub's `mergeable_state`, for example `clean`, `blocked`, `dirty`. */
   mergeableState?: string | null;
+  /** Merge queue facts; absent when unknown. */
   mergeQueue?: { required?: boolean; inQueue?: boolean };
 }
 
+/**
+ * One status for a set of checks: any failure wins, then pending, then
+ * passing, then neutral. No checks at all is `none`, never `passing`.
+ */
 export function aggregateCheckStatus(
   statuses: readonly PullRequestCheckStatus[],
 ): PullRequestCheckStatus {
@@ -37,16 +50,24 @@ export function aggregateCheckStatus(
 
 const READY_MERGEABLE_STATES = new Set(['clean', 'has_hooks']);
 
+/** True when the PR is open and already in its base branch's merge queue. */
 export function isPrInMergeQueue(
   status: Pick<PullRequestMergeInput, 'state' | 'mergeQueue'>,
 ): boolean {
   return status.state === 'open' && status.mergeQueue?.inQueue === true;
 }
 
+/**
+ * Pure check for whether a PR is mergeable via the GitHub API. Shared by the
+ * desktop renderer (button gating), the desktop merge handler (server-side
+ * re-verification) and the cloud server, so all agree on what "mergeable"
+ * means.
+ */
 export function isPrReadyToMerge(status: PullRequestMergeInput): boolean {
   if (status.state !== 'open' || status.hasConflicts) {
     return false;
   }
+  // A queued PR has nothing left to merge or enqueue.
   if (isPrInMergeQueue(status)) {
     return false;
   }
@@ -55,10 +76,19 @@ export function isPrReadyToMerge(status: PullRequestMergeInput): boolean {
     Object.prototype.hasOwnProperty.call(status, 'mergeable') ||
     Object.prototype.hasOwnProperty.call(status, 'mergeableState');
   const mergeableState = status.mergeableState?.toLowerCase();
+  // GitHub's ready mergeable_state values already account for required
+  // reviews and status checks, so local review/check fields are not rechecked.
   if (mergeableState) {
     if (READY_MERGEABLE_STATES.has(mergeableState)) {
       return true;
     }
+    // GitHub may report a PR whose base branch requires a merge queue as
+    // `blocked`, because a direct merge is not allowed. The PR can still be
+    // enqueued, so the local review and check signals stand in for GitHub's
+    // rollup. Enqueueing re-verifies on GitHub's side. Tradeoff: `blocked`
+    // also covers rules these signals can't see (code owners, extra
+    // approvals, conversation resolution); for those PRs Merge is offered and
+    // GitHub's enqueue error is shown.
     return (
       mergeableState === 'blocked' &&
       status.mergeQueue?.required === true &&
@@ -82,11 +112,17 @@ export function isPrReadyToMerge(status: PullRequestMergeInput): boolean {
   return status.reviewStatus === 'approved' && status.checkStatus === 'passing';
 }
 
+// ---------------------------------------------------------------------------
+// Pull request content policy
+// ---------------------------------------------------------------------------
+
+/** A generated pull request title and body. */
 export interface PrContent {
   title: string;
   body: string;
 }
 
+/** The first line of the system prompt for PR content generation. */
 export const PR_CONTENT_SYSTEM_PREAMBLE =
   'You generate GitHub pull request titles and bodies from the supplied diff and commit log.';
 
@@ -102,6 +138,7 @@ export const PR_CONTENT_RESPONSE_FORMAT_INSTRUCTIONS = [
   'Minimal example response: {"title":"Add GitHub PR generation","body":"## Summary\\n- Add generated PR title and body support"}',
 ].join(' ');
 
+/** JSON schema of a {@link PrContent} response. */
 export const PR_CONTENT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -125,6 +162,11 @@ export function isPrContent(value: unknown): value is PrContent {
   );
 }
 
+/**
+ * The instructions a PR content request uses: `replace` uses the user's
+ * instructions alone, `append` adds them after the default, anything else
+ * uses the default.
+ */
 export function resolvePrContentInstructions(options: {
   instructions: string;
   instructionMode: string;
@@ -140,6 +182,7 @@ export function resolvePrContentInstructions(options: {
   return DEFAULT_PR_CONTENT_INSTRUCTIONS;
 }
 
+/** A readable title from a branch name: `feat/add-login` → `Add login`. */
 export function formatBranchAsTitle(branch: string): string {
   const stripped = branch.replace(
     /^(feat|fix|chore|refactor|docs|test|ci|build|perf|style)\//i,

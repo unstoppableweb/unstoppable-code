@@ -1,5 +1,12 @@
 import type { RemoteReadPhaseSummaryRow } from '@canopy/execution-engine/types/observability';
 
+/**
+ * Timings of the reads Remote Control controllers make this computer run,
+ * reported in each host session's `remote_request_summary`. Process-wide: a
+ * tunneled IPC call reaches its handler through the bridge window, which
+ * drops the async context, so a phase cannot be tied to the session whose
+ * request started it. Nothing is recorded while no host session is open.
+ */
 export type RemoteReadPhase =
   | 'snapshot.discovery'
   | 'snapshot.entities'
@@ -32,6 +39,7 @@ function totalsFor(phase: RemoteReadPhase): PhaseTotals {
   return totals;
 }
 
+/** Counts one open host session; the returned release is idempotent. */
 export function openRemoteReadMeter(): () => void {
   openSessions += 1;
   let released = false;
@@ -43,6 +51,7 @@ export function openRemoteReadMeter(): () => void {
   };
 }
 
+/** Times one read phase while a host session is open. */
 export async function meterRemoteRead<T>(
   phase: RemoteReadPhase,
   read: () => Promise<T>,
@@ -60,6 +69,16 @@ export async function meterRemoteRead<T>(
   }
 }
 
+/** Adds file bytes a metered phase read; counted apart from its calls. */
+export function recordRemoteReadBytes(
+  phase: RemoteReadPhase,
+  bytes: number,
+): void {
+  if (openSessions === 0) return;
+  totalsFor(phase).bytes += bytes;
+}
+
+/** The phases since the last drain, heaviest total first; then resets. */
 export function drainRemoteReadPhases(): RemoteReadPhaseSummaryRow[] {
   const drained = phases;
   phases = new Map();

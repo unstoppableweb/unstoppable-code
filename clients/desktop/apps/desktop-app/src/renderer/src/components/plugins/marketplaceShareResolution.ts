@@ -33,23 +33,40 @@ import {
   type OwnedShareTarget,
 } from './useMarketplaceOwnedShare';
 
+/**
+ * Marketplace Share resolution for the desktop (CAN-3704).
+ *
+ * Every plugin, MCP and skill entry gets a state, whether or not it is
+ * installed: an enabled Share whose target was resolved from the current
+ * inventory, or a disabled one with the reason. Plugin and MCP targets use
+ * the same resolver the Portal projection uses, so both hosts reach the same
+ * outcome for the same inventory. Pipelines, automations, collections and
+ * local agents keep their existing rule: Share only for an entry the user owns. Provider
+ * connectors and other out-of-scope entries get no Share.
+ */
+
+/** What the existing plugin share dialog needs. */
 export interface PluginShareTarget {
   pluginRef: ShareablePluginRef;
+  /** Every key an earlier share of it may carry (CAN-10032). */
   refKeys?: readonly string[];
   name: string;
   description?: string | null;
 }
 
+/** The existing dialog an enabled Share opens. */
 export type MarketplaceShareActivation =
   | { kind: 'plugin'; target: PluginShareTarget }
   | { kind: 'owned'; target: OwnedShareTarget };
 
+/** State and target travel together, so the UI and the click cannot disagree. */
 export type MarketplaceShareResolution =
   | { status: 'shareable'; activation: MarketplaceShareActivation }
   | { status: 'blocked'; reason: string };
 
 export interface MarketplaceShareSources extends OwnedShareSources {
   marketplaces: readonly MarketplaceInfo[];
+  /** Team-shared skills, whose `canUpdate` is the explicit ownership fact. */
   sharedSkills: readonly SharedSkillSummary[];
   sharedPlugins?: readonly SharedPluginSummary[];
 }
@@ -64,6 +81,10 @@ function blocked(reason: string): MarketplaceShareResolution {
   return { status: 'blocked', reason };
 }
 
+/**
+ * The curated marketplace a `curated-plugin` key names: the same first match
+ * `curatedCatalogFromMarketplaces` uses when it builds the entry.
+ */
 function curatedMarketplaceId(
   marketplaces: readonly MarketplaceInfo[],
 ): string | undefined {
@@ -105,6 +126,7 @@ function pluginActivation(
   };
 }
 
+/** Builds a resolver over one inventory snapshot. Rebuild when it changes. */
 export function createMarketplaceEntryShareResolver(
   sources: MarketplaceShareSources,
 ): MarketplaceEntryShareResolver {
@@ -140,6 +162,8 @@ export function createMarketplaceEntryShareResolver(
   const sharedPlugins = new Map(
     (sources.sharedPlugins ?? []).map((plugin) => [plugin.externalId, plugin]),
   );
+  // As listed, or by its own name, as a share from before named it
+  // (CAN-10001).
   const pluginRows = sources.marketplaces.flatMap((marketplace) =>
     marketplace.plugins.flatMap((plugin) => {
       const keys = pluginShareableRefKeys(plugin, marketplace);
@@ -181,6 +205,8 @@ export function createMarketplaceEntryShareResolver(
           plugins.plugin(ref.marketplaceId, ref.pluginName),
           plugins,
         );
+      // An MCP card shares the plugin folded into it; a standalone server
+      // connection cannot be shared.
       case 'curated-mcp':
         return pluginActivation(plugins.mcp(ref.key), plugins);
       case 'local-mcp':
@@ -223,6 +249,7 @@ export function createMarketplaceEntryShareResolver(
   };
 }
 
+/** The share key a resolution's plugin target publishes under, when it has one. */
 export function pluginShareRefKey(
   resolution: MarketplaceShareResolution | null,
 ): string | undefined {
@@ -232,10 +259,13 @@ export function pluginShareRefKey(
     : undefined;
 }
 
+/** The display state a card shows for a resolution. */
 export function marketplaceEntryShareState(
   entry: Pick<UnifiedPluginEntry, 'kind' | 'components'>,
   resolution: MarketplaceShareResolution | null,
 ): MarketplaceEntryShareState | undefined {
+  // The collection restriction is unchanged: a card for a collection with MCP
+  // server configs shows a disabled Share; its detail explains it in place.
   const collection = collectionShareBlockedState(entry);
   if (collection) return collection;
   if (!resolution) return undefined;
@@ -244,6 +274,7 @@ export function marketplaceEntryShareState(
     : { status: 'blocked', reason: resolution.reason };
 }
 
+/** Read the current cache/author inventory immediately before opening a flow. */
 export async function refreshMarketplaceEntryShareResolution(
   entry: Pick<UnifiedPluginEntry, 'ref' | 'kind' | 'components'>,
   sources: MarketplaceShareSources,

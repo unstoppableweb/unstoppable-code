@@ -13,6 +13,7 @@ import {
 } from '@canopy/ui-app/capability';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
+/** One web core request over main's relay, refused by throwing. */
 export async function webCoreRequest(request: {
   readonly method: string;
   readonly params: Record<string, unknown>;
@@ -27,6 +28,12 @@ export async function webCoreRequest(request: {
     throw new McpAccountScopeRefusal(reply.error.kind, reply.error.code);
 }
 
+/**
+ * Claims "All projects" for this computer (CAN-8553): left-out projects are
+ * recorded here first, which holds other claims of the scope back until this
+ * one is listed, then the claim goes to the web core. A refusal that is final
+ * gives the hold up on the next read (`releaseHold`).
+ */
 export async function claimDesktopMcpScope(
   accountId: string,
   serverKey: string,
@@ -43,11 +50,18 @@ export async function claimDesktopMcpScope(
       storedFill: effect.excludedFills[projectId],
     })),
   });
+  // This computer's projects are never the cloud's.
   await webCoreRequest(mcpAccountScopeClaimRequest(effect, false));
 }
 
+/**
+ * This window's sign-in placements (CAN-8552). In memory: the sign-in runs in
+ * the person's browser, so the window keeps its state while they log in.
+ */
 export const desktopMcpSignInPlacements = createMcpSignInPlacementStore(null);
 
+// The one place this window learns of context changes: an account switch
+// ends every waiting choice; a scope switch, once hydrated, ends the others'.
 useWorkspaceContextStore.subscribe((next, previous) => {
   if (next.accountEpoch !== previous.accountEpoch) {
     desktopMcpSignInPlacements.noteContext({
@@ -62,15 +76,19 @@ useWorkspaceContextStore.subscribe((next, previous) => {
     desktopMcpSignInPlacements.noteContext({ scopeKey });
 });
 
+/** The settled scope this window shows, or null while it hydrates. */
 export function useDesktopSettledScopeKey(): string | null {
   return useWorkspaceContextStore((store) =>
     store.hydrated ? serializeWorkspaceContext(store.state.context) : null,
   );
 }
 
+/** Main's read of a scope's claim, for the signed-in account. */
 export const desktopMcpSignInPlacementPort: McpSignInPlacementPort = {
   claim: async (effect, serverKey, accountKey) => {
     await claimDesktopMcpScope(accountKey, serverKey, effect);
+    // Main reads the account list again: its fill takes the new claim, and
+    // the Projects editor and Add read it from there.
     await window.mcpServers
       .readScopeProjects({
         serverKey,
@@ -88,6 +106,7 @@ export const desktopMcpSignInPlacementPort: McpSignInPlacementPort = {
       serverKey,
       scopeKey,
       projectIds: [],
+      // A claim's projects fill from the list main reads next.
       fresh: true,
       ...(releaseHold === undefined ? {} : { releaseHold }),
     });
@@ -99,16 +118,29 @@ export const desktopMcpSignInPlacementPort: McpSignInPlacementPort = {
 
 export interface DesktopMcpSignInPlacementScope {
   readonly scopeLabel: string;
+  /** The account all projects use now, if any. */
   readonly holderConnectionId: string | null;
   readonly accountKey: string;
+  /**
+   * Records the choice as a sign-in of `configId` starts, returning the
+   * attempt its start carries (null for Specific projects). Pass the
+   * {@link desktopMcpSignInPlacements} context revision read before any await
+   * since the click, so a switch meanwhile ends it.
+   */
   readonly begin: (
     configId: string,
     choice: McpSignInPlacementChoice,
     contextRevision?: number,
   ) => string | null;
+  /** Reads the claim again; no offer until it answers (Add opening). */
   readonly refresh: () => void;
 }
 
+/**
+ * Where a new account of `serverKey` may go (CAN-8552): the selected scope
+ * and its claim, read from main as the choice shows. Null signed out, on a
+ * cloud without claims, or while it reads.
+ */
 export function useDesktopMcpSignInPlacementScope(
   serverKey: string | null,
   accounts: readonly AccountMcpConnection[],
@@ -118,7 +150,10 @@ export function useDesktopMcpSignInPlacementScope(
     (store) => store.state.organizations,
   );
   const accountIds = accounts.map((account) => account.id).join('\n');
+  // Bumped as Add opens: a Projects save may have changed the claim.
   const [generation, setGeneration] = useState(0);
+  // Read again as the accounts change, keeping the last read of this server,
+  // scope and generation meanwhile: a sign-in started then still records it.
   const identity =
     serverKey === null || scopeKey === null
       ? null

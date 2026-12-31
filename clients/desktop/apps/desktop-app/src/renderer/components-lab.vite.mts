@@ -7,6 +7,14 @@ const configDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(configDir, '../../../..');
 const selectedBrandId = process.env.CANOPY_BRAND ?? 'canopy';
 
+/**
+ * Localhost components library (`ComponentsLabPage`): every unified shared
+ * component with its variants, sizes and states, plus the list of UI still
+ * waiting to be unified. `pnpm exec vite --config
+ * apps/desktop-app/src/renderer/components-lab.vite.mts`, then
+ * http://127.0.0.1:5188/components-lab.html (`?component=<id>` opens one
+ * page, `?theme=dark` starts in dark).
+ */
 export default defineConfig({
   root: configDir,
   appType: 'spa',
@@ -19,6 +27,7 @@ export default defineConfig({
     fs: {
       allow: [repoRoot],
     },
+    // Build output, specs, and Playwright artifacts never affect the lab.
     watch: {
       ignored: [
         '**/out/**',

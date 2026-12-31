@@ -1,15 +1,31 @@
+/**
+ * Workspace items store — Notes/Prompts/Attachments backing the shared
+ * activity cards (and the @-mention candidate source in ChatInput/Home).
+ *
+ * Notes and prompts are workspace-global, keyed by `projectId`; attachments
+ * are per-worktree, keyed by `${projectId}/${worktreeId}` (mirroring
+ * `activityStore`'s keying). Storage differences per workspace type live
+ * entirely behind `window.api.workspaceItems` (see
+ * `main/ipc/workspace-items.ts`) — this store is storage-agnostic.
+ */
 import { create } from 'zustand';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import type {
   ClipboardAttachmentData,
   WorkspaceAttachmentItem,
-  WorkspaceNoteDeleteRequest,
   WorkspaceNoteItem,
-  WorkspacePromptDeleteRequest,
   WorkspacePromptItem,
 } from '@canopy/desktop-shared/types';
 
+/**
+ * Listings per scope, numbered as they are asked for, and the newest one
+ * applied. Listings can overlap (a reload when the window comes back to the
+ * front, the refresh after an import or a delete), and one asked for earlier
+ * can answer later: an answer is applied only when it is newer than the one
+ * shown, so it never brings back a file a later listing no longer has, and a
+ * later listing that fails never discards an earlier one that answered.
+ */
 const askedAttachmentListings = new Map<string, number>();
 const appliedAttachmentListings = new Map<string, number>();
 
@@ -26,12 +42,11 @@ interface WorkspaceItemsState {
   saveNote: (params: {
     projectId: string;
     noteId?: string;
-    expectedRevision?: number;
     title: string;
     content: string;
     originWorktreeId?: string;
   }) => Promise<WorkspaceNoteItem | null>;
-  deleteNote: (request: WorkspaceNoteDeleteRequest) => Promise<void>;
+  deleteNote: (projectId: string, noteId: string) => Promise<void>;
   readNote: (
     projectId: string,
     noteId: string,
@@ -41,12 +56,11 @@ interface WorkspaceItemsState {
   savePrompt: (params: {
     projectId: string;
     promptId?: string;
-    expectedRevision?: number;
     title: string;
     content: string;
     originWorktreeId?: string;
   }) => Promise<WorkspacePromptItem | null>;
-  deletePrompt: (request: WorkspacePromptDeleteRequest) => Promise<void>;
+  deletePrompt: (projectId: string, promptId: string) => Promise<void>;
   readPrompt: (
     projectId: string,
     promptId: string,
@@ -70,11 +84,15 @@ interface WorkspaceItemsState {
     projectId: string,
     worktreeId: string,
     filename: string,
-    shownPath: string,
     isCurrent?: () => boolean,
   ) => Promise<void>;
 }
 
+/**
+ * A list read again that holds what the store already has. Every chat that
+ * mounts reads these lists, several readers each, and storing an equal list
+ * as a new array re-rendered the composer once per read.
+ */
 function isSameListing<T>(
   known: readonly T[] | undefined,
   read: readonly T[],
@@ -94,6 +112,7 @@ export const useWorkspaceItemsStore = create<WorkspaceItemsState>(
 
     loadNotes: async (projectId): Promise<void> => {
       try {
+        // Notes live in a local workspace; a cloud project has none here.
         const items =
           isWebCoreScope(projectId) || isPairedComputerId(projectId)
             ? []
@@ -103,20 +122,26 @@ export const useWorkspaceItemsStore = create<WorkspaceItemsState>(
             ? state
             : { notes: { ...state.notes, [projectId]: items } },
         );
-      } catch {}
+      } catch {
+        // Listing is best-effort; the card shows its empty state.
+      }
     },
 
     saveNote: async (params): Promise<WorkspaceNoteItem | null> => {
-      const saved = await window.api.workspaceItems.saveNote(params);
-      await get().loadNotes(params.projectId);
-      return saved;
+      try {
+        const saved = await window.api.workspaceItems.saveNote(params);
+        await get().loadNotes(params.projectId);
+        return saved;
+      } catch {
+        return null;
+      }
     },
 
-    deleteNote: async (request): Promise<void> => {
+    deleteNote: async (projectId, noteId): Promise<void> => {
       try {
-        await window.api.workspaceItems.deleteNote(request);
+        await window.api.workspaceItems.deleteNote({ projectId, noteId });
       } finally {
-        await get().loadNotes(request.projectId);
+        await get().loadNotes(projectId);
       }
     },
 
@@ -133,6 +158,7 @@ export const useWorkspaceItemsStore = create<WorkspaceItemsState>(
 
     loadPrompts: async (projectId): Promise<void> => {
       try {
+        // Prompts live in a local workspace; a cloud project has none here.
         const items =
           isWebCoreScope(projectId) || isPairedComputerId(projectId)
             ? []
@@ -142,20 +168,26 @@ export const useWorkspaceItemsStore = create<WorkspaceItemsState>(
             ? state
             : { prompts: { ...state.prompts, [projectId]: items } },
         );
-      } catch {}
+      } catch {
+        // Listing is best-effort; the card shows its empty state.
+      }
     },
 
     savePrompt: async (params): Promise<WorkspacePromptItem | null> => {
-      const saved = await window.api.workspaceItems.savePrompt(params);
-      await get().loadPrompts(params.projectId);
-      return saved;
+      try {
+        const saved = await window.api.workspaceItems.savePrompt(params);
+        await get().loadPrompts(params.projectId);
+        return saved;
+      } catch {
+        return null;
+      }
     },
 
-    deletePrompt: async (request): Promise<void> => {
+    deletePrompt: async (projectId, promptId): Promise<void> => {
       try {
-        await window.api.workspaceItems.deletePrompt(request);
+        await window.api.workspaceItems.deletePrompt({ projectId, promptId });
       } finally {
-        await get().loadPrompts(request.projectId);
+        await get().loadPrompts(projectId);
       }
     },
 
@@ -201,7 +233,9 @@ export const useWorkspaceItemsStore = create<WorkspaceItemsState>(
                 },
               },
         );
-      } catch {}
+      } catch {
+        // Listing is best-effort; the card shows its empty state.
+      }
     },
 
     importAttachments: async (
@@ -225,7 +259,6 @@ export const useWorkspaceItemsStore = create<WorkspaceItemsState>(
       projectId,
       worktreeId,
       filename,
-      shownPath,
       isCurrent,
     ): Promise<void> => {
       if (isCurrent?.() === false) return;
@@ -234,7 +267,6 @@ export const useWorkspaceItemsStore = create<WorkspaceItemsState>(
           projectId,
           worktreeId,
           filename,
-          shownPath,
         });
       } finally {
         await get().loadAttachments(projectId, worktreeId, isCurrent);

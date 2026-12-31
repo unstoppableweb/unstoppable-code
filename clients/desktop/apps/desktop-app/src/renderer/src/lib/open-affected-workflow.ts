@@ -13,6 +13,7 @@ import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 function openInPlace(schedule: ArchiveScheduleImpact): void {
   const navigation = useNavigationStore.getState();
   if (schedule.calledWorkflow) {
+    // The dependency is the called workflow's: it is the one to duplicate.
     navigation.openWorkflowEdit({
       kind: 'pipeline',
       pipelineId: schedule.calledWorkflow.id,
@@ -33,6 +34,8 @@ function openInPlace(schedule: ArchiveScheduleImpact): void {
 
 function openSchedule(schedule: ArchiveScheduleImpact): void {
   if (detectChatStoreSurface() === 'app-advisor') {
+    // The main window resolves the schedule to its workflow page and
+    // focuses it on the Trigger tab, or opens the called workflow.
     void openAgentArtifactNavigation(
       schedule.calledWorkflow
         ? {
@@ -52,6 +55,11 @@ function openSchedule(schedule: ArchiveScheduleImpact): void {
 }
 
 export function openAffectedWorkflow(schedule: ArchiveScheduleImpact): void {
+  // The schedule's page lives in the context it runs in: switch there
+  // first, as opening a notification or Overview row does. The switch
+  // reaches every window, so the Orchestrator's handoff lands there too. A
+  // rejected switch opens nothing rather than a page this context can't
+  // show.
   const selected = getSidebarScopingContext();
   const owner =
     schedule.executionContext === undefined

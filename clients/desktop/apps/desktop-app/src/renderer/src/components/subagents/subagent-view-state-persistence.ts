@@ -31,6 +31,10 @@ function scopeStorageKey(scopeKey: string): string {
   return `${STORAGE_KEY_PREFIX}${scopeKey}`;
 }
 
+/**
+ * The explicit Tree or List choice, beside the v1 snapshot. Older builds
+ * never read or write this key, so a rollback can't drop the choice.
+ */
 function viewChoiceStorageKey(scopeKey: string): string {
   return `${scopeStorageKey(scopeKey)}:view-choice`;
 }
@@ -101,6 +105,7 @@ function boundedSnapshot(
   return { ...snapshot, roots };
 }
 
+/** Renderer-local persistence for Levels and Focus, never a worktree file. */
 export function createSubagentViewStatePersistence(
   storage?: StoragePort,
 ): SubagentViewStatePersistence {
@@ -109,6 +114,7 @@ export function createSubagentViewStatePersistence(
   return {
     load(scopeKey: string): Promise<SubagentViewStateSnapshot | null> {
       const backing = storageFor(storage);
+      // A paired computer's view state is never stored (CAN-8042).
       if (!backing || namesPairedComputer(scopeKey))
         return Promise.resolve(null);
       try {
@@ -134,7 +140,9 @@ export function createSubagentViewStatePersistence(
         const bounded = boundedSnapshot(snapshot, recency);
         recency.previousSnapshot = bounded;
         backing.setItem(scopeStorageKey(scopeKey), JSON.stringify(bounded));
-      } catch {}
+      } catch {
+        // Private browsing and a full storage quota are best-effort states.
+      }
     },
     loadViewChoice(scopeKey: string): Promise<unknown> {
       const backing = storageFor(storage);
@@ -145,6 +153,7 @@ export function createSubagentViewStatePersistence(
         const parsed: unknown = raw === null ? null : JSON.parse(raw);
         return Promise.resolve(parsed);
       } catch (error) {
+        // Unreadable: no choice, so the panel's width decides the view.
         reportClientAppError(error);
         return Promise.resolve(null);
       }
@@ -158,6 +167,7 @@ export function createSubagentViewStatePersistence(
           JSON.stringify({ version: 1, view }),
         );
       } catch (error) {
+        // Storage full or blocked: the choice still holds for this session.
         reportClientAppError(error);
       }
     },

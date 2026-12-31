@@ -1,12 +1,17 @@
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { PersistedChatTab } from '@canopy/agent-transcript/chat-state/types';
 import type { AgentProviderType } from '@canopy/protocol/agent-providers';
 import { ChatStorageV2 } from './storage/chat-storage-v2';
-import { confinedFsFor, rethrowConfinementError } from './storage/confined-fs';
 import { LegacyChatInput } from './state/lib/legacy-chat-input';
 import { isErrnoException, isRecord } from '../type-guards';
+
+/*
+ * CAN-9908 W-1: the read side of the legacy standalone (cowork) history
+ * index, `workspaces/{id}/derived/history-index.json`. Only plain reads live
+ * here; the host resolves every path and still writes the index file.
+ */
 
 export interface HistoryArchiveSnapshot {
   version: 1;
@@ -15,6 +20,7 @@ export interface HistoryArchiveSnapshot {
   tab: PersistedChatTab;
 }
 
+/** A legacy `conversation.json` archive snapshot (desktop open path too). */
 export function isHistoryArchiveSnapshot(
   value: unknown,
 ): value is HistoryArchiveSnapshot {
@@ -28,6 +34,7 @@ export function isHistoryArchiveSnapshot(
   );
 }
 
+/** Catalog projection of one archived cowork chat: metadata only, no rows. */
 export interface StandaloneArchiveListing {
   archivedAt: string;
   title: string;
@@ -36,6 +43,7 @@ export interface StandaloneArchiveListing {
   messageCount: number;
 }
 
+/** The `chat-history/{chatId}/meta.json` fields the history index reads. */
 export interface HistoryChatMeta {
   title?: string;
   description: string;
@@ -47,6 +55,7 @@ export interface HistoryChatMeta {
   archivedAt?: string;
 }
 
+/** One history index row (desktop `StandaloneArchiveListEntry`). */
 export interface HistoryIndexEntry {
   chatId: string;
   title: string;
@@ -59,6 +68,13 @@ export interface HistoryIndexEntry {
   legacySummaryOnly: boolean;
 }
 
+/**
+ * Read-only listing for bulk callers (history index rebuild, retention
+ * gating). It never admits or migrates the archive: a v2 archive answers from
+ * its archive index, a legacy `conversation.json` is parsed with the message
+ * rows spilled to temp scratch. Missing archives are `null`; corrupt ones
+ * throw so callers cannot mistake damage for absence.
+ */
 export async function readHistoryArchiveListing(
   chatId: string,
   filePath: string,
@@ -79,7 +95,7 @@ export async function readHistoryArchiveListing(
     };
   }
   try {
-    await confinedFsFor(dirname(filePath)).stat(filePath);
+    await stat(filePath);
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') return null;
     throw error;
@@ -113,6 +129,7 @@ export async function readHistoryArchiveListing(
   }
 }
 
+/** Strict metadata reader used when a failed read must preserve indexed data. */
 export async function readHistoryChatMetaFile<T>(
   filePath: string,
   isMeta: (value: unknown) => value is T,
@@ -204,6 +221,7 @@ function getOptionalHistoryFields(
   return fields;
 }
 
+/** Chat ids under a `chat-history` root; a missing or unreadable root is []. */
 export async function listHistoryChatIdsIn(
   historyDir: string,
 ): Promise<string[]> {
@@ -217,6 +235,13 @@ export async function listHistoryChatIdsIn(
   }
 }
 
+/**
+ * One history index row from the host-bound reads of one archived chat
+ * (paths already resolved). Listing is a catalog read: `readListing` never
+ * admits or migrates the archive; migration stays on the host's explicit
+ * open path. Positional on purpose: object keys survive minification and
+ * this ships in the Electron main bundle.
+ */
 export async function buildHistoryEntry(
   chatId: string,
   readMeta: () => Promise<HistoryChatMeta | null>,
@@ -225,10 +250,7 @@ export async function buildHistoryEntry(
 ): Promise<HistoryIndexEntry | null> {
   const [meta, snapshot, summary] = await Promise.all([
     readMeta(),
-    readListing().catch((error: unknown) => {
-      rethrowConfinementError(error);
-      return null;
-    }),
+    readListing().catch(() => null),
     readSummary(),
   ]);
 

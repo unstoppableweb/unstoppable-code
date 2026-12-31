@@ -2,6 +2,7 @@ import inventory from '../../../../../scripts/lib/windows-pipe-inventory.json';
 
 type Case = (typeof inventory.cases)[number];
 
+/** Check every kit registration, including named exclusions, before invoking Jest. */
 export function pipeConformanceRegistration(
   registerDescribe: (title: string, body: () => void) => void,
   registerTest: (title: string, body: () => Promise<void>) => void,

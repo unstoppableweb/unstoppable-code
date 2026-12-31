@@ -15,8 +15,10 @@ import type { DisplayBlock, DisplayMessage } from './types';
 
 type ToolUseBlock = Extract<DisplayBlock, { type: 'tool_use' }>;
 
+/** An unresolved call of the turn and the agent scope it ran in. */
 interface Candidate {
   readonly block: ToolUseBlock;
+  /** `null` for the root agent; a subagent's known thread ids otherwise. */
   readonly scope: null | { readonly threadIds?: readonly string[] };
 }
 
@@ -49,6 +51,7 @@ function collectCandidates(messages: readonly DisplayMessage[]): Candidate[] {
       } else if (block.type === 'codex_agent') {
         visit(block.subBlocks, { threadIds: block.receiverThreadIds });
       } else if ('subBlocks' in block && Array.isArray(block.subBlocks)) {
+        // Claude and delegated agents carry no id an approval names.
         visit(block.subBlocks, {});
       }
     }
@@ -72,6 +75,11 @@ function parseInput(input: string): Record<string, unknown> | undefined {
   }
 }
 
+/**
+ * A call's command is read from its stored input, where credentials are
+ * masked (CAN-9834), and an approval's is raw: both compare in the masked
+ * form, which is idempotent.
+ */
 function normalizeCommand(command: string): string {
   return unwrapShellWrappedCommand(
     redactToolCallInputText(command).trim(),
@@ -88,6 +96,7 @@ function callCommand(block: ToolUseBlock): string | undefined {
   return block.toolName === 'Bash' ? undefined : normalizeCommand(block.input);
 }
 
+/** Windows drive and UNC paths compare without case, like the collector. */
 function pathKey(path: string): string {
   return /^(?:[a-z]:\/|\/\/)/i.test(path) ? path.toLowerCase() : path;
 }
@@ -101,12 +110,15 @@ function callPathKeys(block: ToolUseBlock): string[] {
   return turnFileWritePaths(block).map(pathKey);
 }
 
+/** A relative display path matches only whole trailing segments. */
 function pathMatches(
   callPath: string,
   absolute: string | undefined,
   display: string | undefined,
 ): boolean {
   if (absolute !== undefined) return callPath === absolute;
+  // A shortened display path must carry directory identity. A basename
+  // alone cannot establish that it belongs to this workspace's file.
   const suffix = /^(?:[a-z]:\/|\/\/)/i.test(callPath)
     ? display?.toLowerCase()
     : display;
@@ -117,6 +129,11 @@ function pathMatches(
   );
 }
 
+/**
+ * The calls a request could be, split into those its details pin down
+ * (`exact`) and those merely of the right kind (`compatible`). `comparable`
+ * is false when the request carries nothing to compare.
+ */
 function classify(
   details: ApprovalRequestEvent['details'],
   candidates: readonly Candidate[],
@@ -170,6 +187,7 @@ function classify(
       return { compatible: exact, exact, comparable: true };
     }
     default:
+      // Network and browser prompts belong to no transcript call.
       return { compatible: [], exact: [], comparable: true };
   }
 }
@@ -184,6 +202,14 @@ function inScope(
   return threadIds?.includes(subagentId) === true;
 }
 
+/**
+ * The tool-use ids of a turn's unresolved calls that pending approvals hold.
+ * An explicit `toolUseId` matches only that call. A request without one
+ * matches by its command, file, MCP or tool details within its agent scope,
+ * and only when exactly one call fits; a request with nothing to compare
+ * falls back to the scope's only call of its kind. Anything ambiguous is
+ * left as it is rather than guessed.
+ */
 export function matchWaitingToolUseIds(
   approvals: readonly ApprovalRequestEvent[],
   messages: readonly DisplayMessage[],
@@ -197,6 +223,9 @@ export function matchWaitingToolUseIds(
     if (seen.has(block.toolUseId)) reused.add(block.toolUseId);
     seen.add(block.toolUseId);
   }
+  // Rows currently carry tool-use identity but no independent agent scope.
+  // A reused id cannot safely identify which row waits, even if request
+  // details identify one scoped candidate, so leave those rows unchanged.
   const candidates = unresolved.filter(
     ({ block }) => !reused.has(block.toolUseId),
   );
@@ -228,6 +257,7 @@ export function matchWaitingToolUseIds(
   return waiting;
 }
 
+/** A turn's approval signal for its rows and live line: the matched calls. */
 export function desktopTurnApprovalWait(
   approvals: readonly ApprovalRequestEvent[],
   messages: readonly DisplayMessage[],

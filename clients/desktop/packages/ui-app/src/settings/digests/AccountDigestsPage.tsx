@@ -12,6 +12,12 @@ import { DigestRequestUnavailable } from './digest-request-unavailable';
 import { isDigestWorkInFlight } from './digest-work-state';
 import { Heading } from '@canopy/ui-shared/components';
 
+/**
+ * `/account/digests`: the viewer's digest archive, with the on-demand request
+ * form above it (or its unavailable notice when the billing read failed) and
+ * the bounded auto-refresh while a requested report is still being made.
+ * Renders inside the account page frame on both hosts.
+ */
 export function AccountDigestsPage({
   page,
 }: SettingsPageProps<'account.digests'>): JSX.Element {
@@ -29,6 +35,8 @@ export function AccountDigestsPage({
       ) : (
         <DigestRequestUnavailable testIdPrefix="account" />
       )}
+      {/* Labeled group, so the raised rows below are read as the archive
+          rather than as more of the request control above them. */}
       <div className="pt-1 flex flex-col gap-3">
         <Heading
           level={3}

@@ -8,13 +8,23 @@ import { CostLegend } from './CostLegend';
 import { CostSplitBar } from './CostSplitBar';
 import { costSourceSegments, formatCostTotalIn } from './cost-format';
 
+/** The chat's stored cost row (`core.cost.chat.get`, detail `summary`). */
 export interface UsageCostPreview {
   readonly usd: number;
   readonly notPricedCount: number;
   readonly bySource: Readonly<Record<CostSource, number>>;
+  /** Decides credits or USD for the total; absent reads in USD. */
   readonly byBilling?: Readonly<Record<CostBillingBasis, number>>;
 }
 
+/**
+ * The chat's cost in the Usage popover: a disclosure like the Context row,
+ * its source bar drawn closed and its list shown when opened. A host with a
+ * cost read path passes it as the popover's `costPreview`; the popover itself
+ * imports no cost code. Amounts read in the host's cost currency, as the cost
+ * views do (CAN-6634): all AI Credits work in credits, with USD alongside
+ * unless the account bills only to AI Credits.
+ */
 export function UsageCostPreviewRow({
   preview,
 }: {

@@ -1,3 +1,4 @@
+// One implementation for Electron main, the daemon and the CLI (CAN-9912).
 export {
   renameWithRetry,
   type RenameWithRetryOptions,

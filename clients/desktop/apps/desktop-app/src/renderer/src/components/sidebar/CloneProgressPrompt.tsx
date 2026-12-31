@@ -7,6 +7,10 @@ import {
   SidebarFooterBannerIcon,
 } from './SidebarFooterBanner';
 
+/**
+ * Sidebar pill for Add project clones that outlived the dialog's short
+ * foreground window. Opens the clone progress dialog.
+ */
 export function CloneProgressPrompt(): JSX.Element | null {
   const jobs = useCloneJobsStore((state) => state.jobs);
   const open = useCloneJobsStore((state) => state.open);
@@ -22,6 +26,8 @@ export function CloneProgressPrompt(): JSX.Element | null {
       }`}
       surface="status"
     >
+      {/* The glyph carries the state, as on the update banner; the label
+          stays primary and starts on the same edge as every other banner. */}
       <SidebarFooterBannerIcon
         tone={
           summary.failed > 0

@@ -14,6 +14,7 @@ export function registerResourceMonitorHandlers(
   dispatcher: ExecutionStatusDispatcher,
   resolveCaller: (event: IpcMainInvokeEvent) => CanopyCallerDescriptor,
 ): void {
+  // core.execution.status.get
   registerIpcHandler<[], ResourceMonitorSnapshot>(
     IPC_CHANNELS.resourceMonitorGetSnapshot,
     (event) =>

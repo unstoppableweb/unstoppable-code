@@ -3,6 +3,10 @@ import type {
   StatusGlyphState,
 } from '@canopy/ui-shared/lib';
 
+/**
+ * A tracked plan's status as the Activity card's leading glyph: waiting
+ * plans are queued, a plan being built runs, and a built one is done.
+ */
 export function planCardStatusGlyph(
   kind: PlanDisplayStatusKind,
 ): StatusGlyphState {

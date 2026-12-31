@@ -78,16 +78,12 @@ import { validateBrowserAutomationCommand } from '../browser/actions/automation-
 import { registerBrowserAutomationCancellation } from '../browser/automation-cancellation';
 import { assertNotSplitLocked } from '../services/split-lock-service';
 import { registerIpcHandler as registerAnyIpcHandler } from './register';
-import type { SecretCheckedChannel } from '../agent-secrets/secret-safe-view';
 import { getRemotePreviewBrowserPort } from '../browser/remote-preview-port';
 import {
-  noteBrowserCreateAdmitted,
-  noteBrowserCreateRefused,
   resolveAppLinkRequest,
   routeAppLink,
 } from '../browser/app-link-router';
 import { getDefaultBrowserRegistrationService } from '../browser/default-browser-registration';
-import { openSharedArtifactSignedIn } from '../browser/shared-artifact-link';
 import {
   isFileBrowserUrl,
   isSafeExternalBrowserUrl,
@@ -210,6 +206,7 @@ const BROWSER_TRANSFER_STATUSES: readonly BrowserTransferStatus[] = [
   'failed',
 ];
 const MAX_BROWSER_TRANSFER_LIMIT = 100;
+// Keyed by the shared union, so a new transfer kind can't be missed here.
 const BROWSER_TRANSFER_KINDS: Record<BrowserTransfer['kind'], true> = {
   download: true,
   copy: true,
@@ -228,6 +225,10 @@ function isBrowserTransferStatus(
   return BROWSER_TRANSFER_STATUSES.some((status) => status === value);
 }
 
+/**
+ * Builds a fresh request so unknown renderer-supplied fields (including
+ * `expectedRuntimeGeneration`) never reach the service.
+ */
 function parseBrowserListTransfersRequest(
   request: unknown,
 ): BrowserListTransfersRequest {
@@ -267,6 +268,7 @@ function parseBrowserListTransfersRequest(
   return parsed;
 }
 
+/** Builds a fresh command so unknown renderer-supplied fields are dropped. */
 function parseBrowserTransferCommand(command: unknown): BrowserTransferCommand {
   if (!isProfileRecord(command)) {
     throw new Error('Invalid browser transfer command');
@@ -280,6 +282,7 @@ function parseBrowserTransferCommand(command: unknown): BrowserTransferCommand {
     case 'show':
     case 'save_copy':
     case 'attach':
+      // Transfer ids are `randomUUID()` download/job ids: lowercase and hyphens.
       validateId(command.transferId, 'transferId');
       return {
         kind: command.kind,
@@ -294,6 +297,7 @@ function parseBrowserTransferCommand(command: unknown): BrowserTransferCommand {
 const MAX_SAVE_DOWNLOAD_TIMEOUT_MS = 120_000;
 const MAX_SAVE_DOWNLOAD_PATH_LENGTH = 4096;
 
+/** Builds a fresh save request so unknown renderer-supplied fields are dropped. */
 function parseBrowserAnswerFileChooserRequest(
   request: unknown,
 ): BrowserAnswerFileChooserRequest {
@@ -347,12 +351,14 @@ function parseBrowserAnswerCertificateRequestRequest(
   };
 }
 
+/** The longest username and password a sign-in passes on. */
 const MAX_AUTH_USERNAME_LENGTH = 1024;
 const MAX_AUTH_PASSWORD_LENGTH = 4096;
 
 function parseBrowserAnswerAuthRequestRequest(
   request: unknown,
 ): BrowserAnswerAuthRequestRequest {
+  // Messages never echo the credentials.
   if (!isProfileRecord(request)) {
     throw new Error('Invalid browser sign-in answer');
   }
@@ -455,6 +461,7 @@ function parseBrowserSavePdfRequest(request: unknown): BrowserSavePdfRequest {
       return invalid('pageRanges');
     parsed.pageRanges = pageRanges;
   }
+  // The shared schema's action id: any trimmed string of 1 to 128 characters.
   const actionId = request.actionId;
   if (actionId !== undefined) {
     if (
@@ -518,6 +525,7 @@ function parseBrowserSaveDownloadRequest(
   return parsed;
 }
 
+/** The chat a renderer names to answer an action's approval, with its ids checked. */
 function parseApprovalChat(value: unknown): {
   projectId: string;
   worktreeId: string;
@@ -534,6 +542,7 @@ function parseApprovalChat(value: unknown): {
   };
 }
 
+/** Opens the save dialog over the window that asked, in the user's Downloads folder. */
 async function chooseSavePath(
   event: IpcMainInvokeEvent,
   defaultName: string,
@@ -614,6 +623,11 @@ function validateBrowserSetActiveRequest(
   }
 }
 
+/**
+ * Browser channels a paired computer's window may call directly (CAN-8744):
+ * the ones its preview dock uses for that computer's preview tabs. Their
+ * remote-control disposition is `local`; the rest stay `blocked`.
+ */
 const REMOTE_PREVIEW_CHANNELS: ReadonlySet<string> = new Set([
   IPC_CHANNELS.browserDestroy,
   IPC_CHANNELS.browserDisposeLiveView,
@@ -640,10 +654,18 @@ const REMOTE_PREVIEW_CHANNELS: ReadonlySet<string> = new Set([
   IPC_CHANNELS.browserAnswerCertificateRequest,
 ]);
 
+/** Set once the browser service exists; see `guardRemoteSender`. */
 let isRemotePreviewTab:
   | ((browserId: string, deviceId: string) => boolean)
   | null = null;
 
+/**
+ * A paired computer's main window reaches only that computer's preview tabs,
+ * and only through `REMOTE_PREVIEW_CHANNELS`, whatever its renderer sends.
+ * Its other remote windows (App Advisor) share the preload but host no
+ * preview, so they reach no browser tab. This computer's own windows are not
+ * affected.
+ */
 function guardRemoteSender(
   channel: string,
   event: IpcMainInvokeEvent,
@@ -668,8 +690,9 @@ function guardRemoteSender(
     );
 }
 
+/** Registers a browser handler behind `guardRemoteSender`. */
 function registerIpcHandler<Args extends unknown[], Result>(
-  channel: SecretCheckedChannel<Result>,
+  channel: string,
   handler: (
     event: IpcMainInvokeEvent,
     ...args: Args
@@ -699,19 +722,23 @@ export function registerBrowserHandlers(
   isRemotePreviewTab = (browserId, deviceId): boolean =>
     browserService.isRemotePreviewTab(browserId, deviceId);
 
+  // Recover durable jobs and owner retirement even if no browser/profile UI is
+  // opened this run. Existing recovery is asynchronous, bounded, and acquires
+  // native storage only for work that actually requires it; registration and
+  // shell startup do not wait. Admission still awaits the same recovery promise.
   void browserService.profileData.ensureReady().catch((error: unknown) => {
+    // Match startup recovery diagnostics even before a browser UI is opened.
     logMainProcessError('[Browser] Profile startup recovery failed', error);
   });
 
   const registerBrowserIpc = <Args extends unknown[], Result>(
-    checkedChannel: SecretCheckedChannel<Result>,
+    channel: string,
     handler: (
       event: IpcMainInvokeEvent,
       ...args: Args
     ) => Result | Promise<Result>,
   ): void => {
-    const channel: string = checkedChannel;
-    registerIpcHandler<Args, Result>(checkedChannel, (event, ...args) => {
+    registerIpcHandler<Args, Result>(channel, (event, ...args) => {
       const request = args[0];
       if (!isProfileRecord(request) || typeof request.browserId !== 'string')
         return handler(event, ...args);
@@ -858,7 +885,6 @@ export function registerBrowserHandlers(
               ...(projectId ? { projectId } : {}),
               ...(worktreeId ? { worktreeId } : {}),
               ...(offset !== undefined ? { offset } : {}),
-              ...(request.named === true ? { named: true as const } : {}),
             });
             break;
           }
@@ -933,26 +959,6 @@ export function registerBrowserHandlers(
               token: profileCommandId(request, 'token'),
             });
             break;
-          case 'sharedState':
-            value = await profileCommands.sharedState();
-            break;
-          case 'keepForAllTasks':
-            value = await profileCommands.keepForAllTasks({
-              operationId: profileCommandId(request, 'operationId'),
-              projectId: profileCommandId(request, 'projectId'),
-              worktreeId: profileCommandId(request, 'worktreeId'),
-            });
-            break;
-          case 'setSharedForNewTasks':
-            if (typeof request.enabled !== 'boolean')
-              throw new BrowserProfileError(
-                'invalid_request',
-                'Say whether new tasks start in the Shared profile.',
-              );
-            value = await profileCommands.setSharedForNewTasks({
-              enabled: request.enabled,
-            });
-            break;
           default:
             throw new BrowserProfileError(
               'invalid_request',
@@ -980,44 +986,25 @@ export function registerBrowserHandlers(
 
   registerIpcHandler<
     [BrowserProfileSwitchRequest],
-    Promise<
-      | { ok: true; value: BrowserProfileSwitchResult }
-      | { ok: false; error: { code: string; message: string } }
-    >
-  >(IPC_CHANNELS.browserSwitchProfile, async (event, request) => {
-    try {
-      const value = await preserveInvokingRendererFocus(
-        event,
-        browserService,
-        () => browserService.switchProfile(request),
-      );
-      return { ok: true, value };
-    } catch (error) {
-      if (!(error instanceof BrowserProfileError)) throw error;
-      return { ok: false, error: { code: error.code, message: error.message } };
-    }
-  });
+    Promise<BrowserProfileSwitchResult>
+  >(IPC_CHANNELS.browserSwitchProfile, (event, request) =>
+    preserveInvokingRendererFocus(event, browserService, () =>
+      browserService.switchProfile(request),
+    ),
+  );
 
   registerBrowserIpc<[BrowserCreateRequest], Promise<BrowserSessionSnapshot>>(
     IPC_CHANNELS.browserCreate,
     (event, request) => {
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
+      assertNotSplitLocked(
+        request.projectId,
+        request.worktreeId,
+        'opening a browser',
+      );
       if (request.browserId !== undefined)
         validateId(request.browserId, 'browserId');
-      try {
-        assertNotSplitLocked(
-          request.projectId,
-          request.worktreeId,
-          'opening a browser',
-        );
-      } catch (error) {
-        if (request.browserId !== undefined)
-          noteBrowserCreateRefused(request.browserId);
-        throw error;
-      }
-      if (request.browserId !== undefined)
-        noteBrowserCreateAdmitted(request.browserId);
       validateOptionalUrl(request.url, 'url');
       if (request.themeMode !== undefined) validateTheme(request.themeMode);
       return preserveInvokingRendererFocus(event, browserService, () =>
@@ -1119,7 +1106,6 @@ export function registerBrowserHandlers(
     (event, request) => {
       validateId(request.browserId, 'browserId');
       validateOptionalUrl(request.url, 'url');
-      browserService.releaseExternalOpens(request.browserId);
       return preserveInvokingRendererFocus(event, browserService, () =>
         browserService.navigate(request),
       );
@@ -1130,7 +1116,6 @@ export function registerBrowserHandlers(
     IPC_CHANNELS.browserBack,
     (event, request) => {
       validateBrowserIdRequest(request);
-      browserService.releaseExternalOpens(request.browserId);
       return preserveInvokingRendererFocus(event, browserService, () =>
         browserService.back(request.browserId),
       );
@@ -1140,7 +1125,6 @@ export function registerBrowserHandlers(
     IPC_CHANNELS.browserForward,
     (event, request) => {
       validateBrowserIdRequest(request);
-      browserService.releaseExternalOpens(request.browserId);
       return preserveInvokingRendererFocus(event, browserService, () =>
         browserService.forward(request.browserId),
       );
@@ -1150,7 +1134,6 @@ export function registerBrowserHandlers(
     IPC_CHANNELS.browserReload,
     (event, request) => {
       validateBrowserIdRequest(request);
-      browserService.releaseExternalOpens(request.browserId);
       return preserveInvokingRendererFocus(event, browserService, () =>
         browserService.reload(request.browserId),
       );
@@ -1166,6 +1149,8 @@ export function registerBrowserHandlers(
     },
   );
 
+  // Find keeps keyboard focus in the invoking renderer so the find bar's
+  // input stays focused while the page highlights matches (CAN-3048).
   registerBrowserIpc<[BrowserFindInPageRequest], Promise<number>>(
     IPC_CHANNELS.browserFindInPage,
     (event, request) => {
@@ -1231,54 +1216,49 @@ export function registerBrowserHandlers(
     },
   );
 
-  registerBrowserIpc<
-    [{ url: string; browserId?: string; signInToSharedArtifact?: boolean }],
-    Promise<void>
-  >(IPC_CHANNELS.browserOpenExternal, async (_event, request) => {
-    validateOptionalUrl(request.url, 'url');
-    if (typeof request.url !== 'string') {
-      throw new Error('Invalid url: must be a string');
-    }
-    if (isFileBrowserUrl(request.url)) {
-      validateId(request.browserId, 'browserId');
-      return browserService.openFilePageExternally(
-        request.browserId,
-        request.url,
-      );
-    }
-    if (
-      request.signInToSharedArtifact === true &&
-      (await openSharedArtifactSignedIn(request.url))
-    ) {
-      return;
-    }
-    return browserService.openExternal(request.url);
-  });
+  registerBrowserIpc<[{ url: string; browserId?: string }], Promise<void>>(
+    IPC_CHANNELS.browserOpenExternal,
+    (_event, request) => {
+      validateOptionalUrl(request.url, 'url');
+      if (typeof request.url !== 'string') {
+        throw new Error('Invalid url: must be a string');
+      }
+      // Local file pages are bound to the tab showing them; http(s) stays on
+      // the always-external path and ignores `browserId`.
+      if (isFileBrowserUrl(request.url)) {
+        validateId(request.browserId, 'browserId');
+        return browserService.openFilePageExternally(
+          request.browserId,
+          request.url,
+        );
+      }
+      return browserService.openExternal(request.url);
+    },
+  );
 
-  registerIpcHandler<
-    [{ url: string; signInToSharedArtifact?: boolean }],
-    Promise<void>
-  >(IPC_CHANNELS.browserOpenLink, async (event, request) => {
-    validateOptionalUrl(request.url, 'url');
-    if (typeof request.url !== 'string') {
-      throw new Error('Invalid url: must be a string');
-    }
-    if (!isSafeExternalBrowserUrl(request.url)) {
-      throw new Error('Invalid url: must be an http or https URL');
-    }
-    if (
-      request.signInToSharedArtifact === true &&
-      (await openSharedArtifactSignedIn(request.url))
-    ) {
-      return;
-    }
-    await routeAppLink({
-      url: request.url,
-      sender: event.sender,
-      source: 'app-link',
-    });
-  });
+  registerIpcHandler<[{ url: string }], Promise<void>>(
+    IPC_CHANNELS.browserOpenLink,
+    async (event, request) => {
+      validateOptionalUrl(request.url, 'url');
+      if (typeof request.url !== 'string') {
+        throw new Error('Invalid url: must be a string');
+      }
+      if (!isSafeExternalBrowserUrl(request.url)) {
+        throw new Error('Invalid url: must be an http or https URL');
+      }
+      await routeAppLink({
+        url: request.url,
+        sender: event.sender,
+        source: 'app-link',
+      });
+    },
+  );
 
+  // Only the main window's renderer knows the selected worktree, so only its
+  // report decides whether the link context menu offers "Open in browser".
+  // One-way `on`, not `handle`: there is nothing to return, and an invoke's
+  // reply flushes the chat state held back for the renderer, which made
+  // navigation during concurrent chats slower.
   ipcMain.on(
     IPC_CHANNELS.browserReportLinkBrowserTarget,
     (event, request: unknown) => {
@@ -1305,15 +1285,10 @@ export function registerBrowserHandlers(
         typeof request.requestId !== 'string' ||
         request.requestId.length === 0 ||
         typeof request.handled !== 'boolean' ||
-        !['acknowledge', 'reserve', 'complete'].includes(request.phase) ||
-        (request.outcome !== undefined &&
-          request.outcome !== 'loaded' &&
-          request.outcome !== 'not-started')
+        !['acknowledge', 'reserve', 'complete'].includes(request.phase)
       ) {
         throw new Error('Invalid browser open-link response');
       }
-      if (request.failedBrowserId !== undefined)
-        validateId(request.failedBrowserId, 'failedBrowserId');
       return resolveAppLinkRequest(event.sender, request);
     },
   );
@@ -1505,6 +1480,9 @@ export function registerBrowserHandlers(
     }
   });
 
+  // Transfers keep the owner captured when the download started and are not
+  // runtime-generation scoped, so these bypass `registerBrowserIpc`
+  // (`withRuntimeTarget` would reject on a stale generation or profile switch).
   registerIpcHandler<[unknown], BrowserListTransfersResult>(
     IPC_CHANNELS.browserListTransfers,
     (_event, request) =>
@@ -1518,11 +1496,14 @@ export function registerBrowserHandlers(
         chooseSavePath: (defaultName) => chooseSavePath(event, defaultName),
       }),
   );
+  // App Advisor's `browser.save_download`: the renderer dispatcher names the
+  // chat whose approval session decides the write.
   registerIpcHandler<[unknown], Promise<BrowserSaveDownloadResult>>(
     IPC_CHANNELS.browserSaveDownload,
     (_event, request) =>
       browserService.saveDownload(parseBrowserSaveDownloadRequest(request)),
   );
+  // App Advisor's `browser.get_dialog` reads the pending chooser here.
   registerIpcHandler<[unknown], BrowserFileChooser | null>(
     IPC_CHANNELS.browserGetFileChooser,
     (_event, request) => {
@@ -1532,6 +1513,7 @@ export function registerBrowserHandlers(
       return browserService.getFileChooser(request.browserId);
     },
   );
+  // App Advisor's `browser.get_dialog` reads the pending print request here.
   registerIpcHandler<[unknown], BrowserPrintRequest | null>(
     IPC_CHANNELS.browserGetPrintRequest,
     (_event, request) => {
@@ -1541,6 +1523,8 @@ export function registerBrowserHandlers(
       return browserService.getPrintRequest(request.browserId);
     },
   );
+  // The pane banner's answers, and App Advisor's `browser.handle_dialog`
+  // (which only saves a PDF or dismisses) for a pending print request.
   registerIpcHandler<[unknown], Promise<BrowserAnswerPrintRequestResult>>(
     IPC_CHANNELS.browserAnswerPrintRequest,
     (_event, request) =>
@@ -1548,6 +1532,7 @@ export function registerBrowserHandlers(
         parseBrowserAnswerPrintRequestRequest(request),
       ),
   );
+  // App Advisor's `browser.get_dialog` reads the pending sign-in here.
   registerIpcHandler<[unknown], BrowserAuthRequest | null>(
     IPC_CHANNELS.browserGetAuthRequest,
     (_event, request) => {
@@ -1557,6 +1542,8 @@ export function registerBrowserHandlers(
       return browserService.getAuthRequest(request.browserId);
     },
   );
+  // The credentials dialog's answer, or a cancel from the notice or from
+  // App Advisor's `browser.handle_dialog` (which can only cancel).
   registerIpcHandler<[unknown], { ok: boolean }>(
     IPC_CHANNELS.browserAnswerAuthRequest,
     (_event, request) =>
@@ -1564,6 +1551,9 @@ export function registerBrowserHandlers(
         parseBrowserAnswerAuthRequestRequest(request),
       ),
   );
+  // A paired computer's certificate prompt (CAN-8745): answered only from
+  // that computer's main window, never by this computer's own windows, App
+  // Advisor or an agent.
   registerIpcHandler<[unknown], Promise<BrowserAnswerCertificateRequestResult>>(
     IPC_CHANNELS.browserAnswerCertificateRequest,
     (event, request) => {
@@ -1585,6 +1575,7 @@ export function registerBrowserHandlers(
       );
     },
   );
+  // App Advisor's `browser.save_pdf`.
   registerIpcHandler<[unknown], Promise<BrowserSavePdfResult>>(
     IPC_CHANNELS.browserSavePdf,
     (_event, request) => {
@@ -1594,6 +1585,8 @@ export function registerBrowserHandlers(
       );
     },
   );
+  // The user's own answer from the pending chooser banner; the chooser id
+  // binds it to the chooser the page opened.
   registerIpcHandler<[unknown], Promise<{ ok: boolean }>>(
     IPC_CHANNELS.browserAnswerFileChooser,
     (_event, request) =>

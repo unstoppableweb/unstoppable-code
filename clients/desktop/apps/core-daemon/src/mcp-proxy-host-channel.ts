@@ -20,11 +20,24 @@ import {
   type McpProxyHostRequest,
 } from '@canopy/protocol/canopy-core';
 
+/*
+ * CAN-9911: the daemon end of the MCP proxy host channel, with the skill host
+ * channel's rules (skill-host-channel.ts). The daemon asks Electron main, over
+ * `core.catalog.mcpServer.proxyHost.requests`, to check, prefer or bind a
+ * port on the loopback listener main still runs, and main answers each with
+ * `core.catalog.mcpServer.proxyHost.respond`. Only the launching desktop's
+ * proven main connection, under a live lease the transport admitted, may
+ * bind; one responder at a time, never taken over. A request that changes
+ * the listener and whose reply is lost after it was sent settles as
+ * `outcomeUnknown`: never retried here, and never read as rolled back.
+ */
+
 export type McpProxyHostMethod = McpProxyHostRequest['method'];
 export type McpProxyHostParams<M extends McpProxyHostMethod> = Extract<
   McpProxyHostRequest,
   { method: M }
 >['params'];
+/** Main's answer on success; `respond` pinned its method to the request's. */
 export type McpProxyHostSuccess = Extract<McpProxyHostReply, { ok: true }>;
 export type McpProxyHostOutcome =
   | McpProxyHostSuccess
@@ -53,9 +66,11 @@ type RequestSink = Parameters<
 export const MCP_PROXY_HOST_DEFAULT_TIMEOUT_MS = 15_000;
 export const MCP_PROXY_HOST_MAX_PENDING = 16;
 
+/** Only a port check leaves main's listener as it was. */
 const READ_METHODS: ReadonlySet<McpProxyHostMethod> = new Set(['checkPort']);
 
 export interface McpProxyHostSendOptions {
+  /** The daemon operation the request serves; with the request id, its key. */
   readonly parentId: number;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
@@ -71,6 +86,7 @@ export interface McpProxyHostChannel {
     params: McpProxyHostParams<M>,
     options: McpProxyHostSendOptions,
   ): Promise<McpProxyHostOutcome>;
+  /** The transport ended this lease: a responder bound under it goes. */
   leaseEnded(leaseId: string): void;
   close(): void;
 }
@@ -94,6 +110,7 @@ interface Pending {
   readonly lose: (cause: 'expired' | 'unavailable') => void;
 }
 
+/** Fixed text and no retry, as both definitions declare. */
 function refused(kind: CanopyErrorKind): CanopyOperationError {
   return new CanopyOperationError({
     kind,
@@ -103,6 +120,7 @@ function refused(kind: CanopyErrorKind): CanopyOperationError {
   });
 }
 
+/** True for the launching desktop's proven owner or proven leased desktop peer. */
 export function isProvenMcpProxyHostPeer(
   context: CanopyHandlerContext,
 ): boolean {
@@ -182,8 +200,10 @@ export function createMcpProxyHostChannel(
     const reply = decoded.data;
     const key = keyOf(reply.parentId, reply.requestId);
     const entry = pending.get(key);
+    // Late, duplicate or unknown: nothing is waiting for it.
     if (!entry || entry.responder !== bound)
       throw refused('failed_precondition');
+    // The method was pinned when the request went out.
     if (reply.method !== entry.method) throw refused('invalid_argument');
     pending.delete(key);
     if (now() >= entry.deadlineAtMs) {
@@ -230,6 +250,7 @@ export function createMcpProxyHostChannel(
     } catch {
       emitted = null;
     }
+    // Never delivered: nothing ran in main, whatever the method.
     if (emitted === null)
       return Promise.resolve({ ok: false, reason: 'unavailable' });
     return new Promise<McpProxyHostOutcome>((resolve) => {
@@ -242,6 +263,7 @@ export function createMcpProxyHostChannel(
         pending.delete(key);
         resolve(outcome);
       };
+      // Once sent, a listener change's effect is unknown without its reply.
       const lose = (cause: 'expired' | 'unavailable'): void =>
         finish({ ok: false, reason: writes ? 'outcomeUnknown' : cause });
       const onAbort = (): void => lose('unavailable');

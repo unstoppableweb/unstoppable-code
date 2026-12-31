@@ -28,11 +28,13 @@ import {
   type ScriptTerminalShell,
 } from './service';
 
+/** Grants issued exclusively to the launching desktop's proven peer. */
 export const CORE_SCRIPT_ACTIONS_CALLER_GRANTS = [
   CORE_SCRIPT_ACTIONS_GRANTS.read,
   CORE_SCRIPT_ACTIONS_GRANTS.write,
 ] as const;
 
+/** All `core.scriptActions.*` operations bound to the caller's client lease. */
 export const CORE_SCRIPT_ACTIONS_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_SCRIPT_ACTIONS_QUERY_DEFINITIONS),
   ...Object.keys(CORE_SCRIPT_ACTIONS_INSTRUCTION_DEFINITIONS),
@@ -179,6 +181,11 @@ async function runHandler<T>(
   }
 }
 
+/**
+ * `core.scriptActions.*` runtime module for `core-daemon` (CAN-9910).
+ * Makes `core-daemon` the sole writer and scanner of `<data>/workspaces/{id}/script-actions.json`
+ * and `<data>/script-aliases.json`.
+ */
 export function createCoreScriptActionsModule(
   host: DaemonScriptActionsHost,
 ): RuntimeModule {

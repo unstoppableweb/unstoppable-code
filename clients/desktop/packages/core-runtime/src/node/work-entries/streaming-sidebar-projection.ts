@@ -7,6 +7,9 @@ const CHUNK_SIZE = 64 * 1024;
 const MAX_JSON_DEPTH = 4096;
 const MAX_TRACKED_KEY_LENGTH = 16;
 const MAX_WORK_ENTRY_ID_LENGTH = 4096;
+// Exact decimal-to-double rounding needs at most 768 significant digits (the
+// longest halfway point between doubles); past this cap one nonzero sticky
+// digit stands in for the rest, so `Number` rounds as `JSON.parse` does.
 const MAX_SIGNIFICANT_DIGITS = 800;
 const MAX_ABS_EXPONENT = 1_000_000_000;
 const MAX_PROJECTED_BYTES = 16 * 1024 * 1024;
@@ -58,6 +61,8 @@ function openWithSignal(
     const onAbort = (): void => {
       if (settled) return;
       settled = true;
+      // The `openPromise` fulfillment handler owns closing any late handle so
+      // `handle.close()` is invoked exactly once.
       reject(createAbortError(signal));
     };
     signal.addEventListener('abort', onAbort, { once: true });
@@ -164,6 +169,7 @@ function createStreamingWorkEntryParser(): {
 
   let mode: 'idle' | 'string' | 'number' | 'literal' = 'idle';
 
+  // String lexer state.
   let stringState: 'normal' | 'escape' | 'unicode' = 'normal';
   let stringCapture: StringCaptureMode = 'none';
   let stringBuffer = '';
@@ -172,6 +178,7 @@ function createStreamingWorkEntryParser(): {
   let unicodeDigits = 0;
   let unicodeValue = 0;
 
+  // Number lexer state (O(1)-memory normalized IEEE-754 evaluator).
   let numberState: NumberState = 'zero';
   let numberCapture: 'none' | 'version' | 'hidden' = 'none';
   let numNeg = false;
@@ -182,6 +189,7 @@ function createStreamingWorkEntryParser(): {
   let numExpNeg = false;
   let numExpAbs = 0;
 
+  // Literal lexer state ('true' | 'false' | 'null').
   let literalTarget = '';
   let literalIndex = 0;
 
@@ -305,12 +313,15 @@ function createStreamingWorkEntryParser(): {
       if (frame.expect !== 'value-or-end' && frame.expect !== 'value') {
         invalidRegistry();
       }
+      // Valid JSON, invalid row shape: invalidate this `entries` array so a
+      // later top-level `"entries"` key can still replace it like `JSON.parse`.
       invalidateEntries();
     } else if (frame.kind === 'skip-array') {
       if (frame.expect !== 'value-or-end' && frame.expect !== 'value') {
         invalidRegistry();
       }
     } else {
+      // Root must be an object.
       invalidRegistry();
     }
 
@@ -749,6 +760,7 @@ function createStreamingWorkEntryParser(): {
         continue;
       }
 
+      // mode === 'number'
       let consumed = false;
       switch (numberState) {
         case 'neg':
@@ -863,6 +875,14 @@ function createStreamingWorkEntryParser(): {
   return { feed, finish };
 }
 
+/**
+ * Streams a `work-entries.json` file from a single open file handle, strictly
+ * validating the JSON and registry envelope while projecting only the IDs and
+ * eligibility fields needed for sidebar grouping (`id`, `pinned`, `hidden`).
+ * Arbitrary-size fields such as `summary` are validated and discarded without
+ * buffering, so valid registries of any size stay readable and cancellable
+ * chunk-by-chunk (CAN-9905).
+ */
 export async function streamWorkEntriesForSidebarGroups(
   filePath: string,
   signal?: AbortSignal,

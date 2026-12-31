@@ -12,6 +12,16 @@ import { Heading, TabBar } from '@canopy/ui-shared/components';
 import { SettingsLink, useSettingsPrivacy } from '../../host';
 import { UsageRangeSelect } from './UsageRangeSelect';
 
+/*
+ * Display parts of the member profile, without data reads, kept apart from
+ * `MemberProfilePage` so the route's loading body draws the same parts
+ * without loading the page.
+ */
+
+// The `sessions` tab keeps the historical key `runs` so existing `?tab=runs`
+// deep links (this tab predates the rename) keep resolving; only its label and
+// contents changed — it now stacks the member's shared sessions above the
+// most-expensive-sessions cost breakdown.
 export type ProfileTab =
   | 'overview'
   | 'digests'
@@ -41,6 +51,7 @@ export function isProfileTab(value: string | null): value is ProfileTab {
   );
 }
 
+/** The profile's views, with Digests only where the profile offers it. */
 export function ProfileTabBar({
   showDigestsTab,
   value,
@@ -51,6 +62,8 @@ export function ProfileTabBar({
   readonly onChange: (tab: ProfileTab) => void;
 }): JSX.Element {
   return (
+    // Digests makes this five icon-and-label tabs, past what a 390px
+    // viewport fits, so the strip scrolls sideways.
     <TabBar
       items={PROFILE_TABS.filter(
         (tab) => tab.key !== 'digests' || showDigestsTab,
@@ -72,6 +85,7 @@ export function ProfileTabBar({
   );
 }
 
+/** The link back to the members list, leading the page in place of a header. */
 export function ProfileBackLink({
   orgId,
   orgName,
@@ -90,6 +104,7 @@ export function ProfileBackLink({
   );
 }
 
+/** The Overview's usage heading, with the range it covers. */
 export function ProfileUsageHeading({
   memberName,
   rangeMs,
@@ -116,6 +131,11 @@ export function ProfileUsageHeading({
   );
 }
 
+/**
+ * The Sessions tab: the shared sessions under their heading, then the most
+ * expensive sessions. The page passes its sections, the loading body their
+ * skeletons.
+ */
 export function ProfileSessionsTab({
   sharedSessions,
   expensiveSessions,
@@ -138,6 +158,7 @@ export function ProfileSessionsTab({
   );
 }
 
+/** The Plans tab: shared plans, then implemented plans, each headed. */
 export function ProfilePlansTab({
   sharedPlans,
   implementedPlans,

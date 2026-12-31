@@ -1,6 +1,12 @@
+/**
+ * Picture export for rendered Mermaid diagrams. Loaded only when a person
+ * copies or saves a diagram, after the renderer chunk is already loaded.
+ */
 import { sanitizeMermaidSvg } from './markdown-mermaid-renderer';
 
+/** Longest intrinsic side accepted for a PNG, and the canvas side limit. */
 export const MERMAID_EXPORT_MAX_SIDE = 4096;
+/** Canvas pixel budget, well below browser canvas area limits. */
 export const MERMAID_EXPORT_MAX_PIXELS = 16_777_216;
 const MAX_PIXEL_RATIO = 3;
 
@@ -8,11 +14,13 @@ export const MERMAID_EXPORT_TOO_LARGE =
   'This diagram is too large to export as a picture';
 export const MERMAID_EXPORT_FAILED = 'Couldn’t export this diagram';
 
+/** A failure whose message is safe to show as-is. */
 export class MermaidExportError extends Error {
   override readonly name = 'MermaidExportError';
 }
 
 export interface StandaloneMermaidSvg {
+  /** Sanitized, standalone SVG document text. */
   readonly svg: string;
   readonly width: number;
   readonly height: number;
@@ -24,6 +32,10 @@ const GENERIC_FONT =
 const FONT_FALLBACK =
   'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
 
+/**
+ * App web fonts are unavailable once the SVG stands alone or loads as an
+ * image, so every family list ends in system fonts instead of a serif default.
+ */
 function withFontFallback(css: string): string {
   return css.replace(
     /(font-family\s*:\s*)([^;"}]+)/gi,
@@ -45,6 +57,11 @@ function lengthAttribute(value: string | null): number {
   return match ? Number(match[1]) : Number.NaN;
 }
 
+/**
+ * Turns the rendered diagram into a standalone SVG document: sanitized with
+ * the renderer's policy, explicit finite dimensions, preserved viewBox, and
+ * an opaque background so it stays legible outside the app.
+ */
 export function standaloneMermaidSvg(
   renderedSvg: string,
   background: string,
@@ -81,6 +98,7 @@ export function standaloneMermaidSvg(
   ) {
     [x, y, width, height] = viewBox;
   } else {
+    // Without a usable viewBox, fall back to explicit pixel dimensions.
     width = lengthAttribute(root.getAttribute('width'));
     height = lengthAttribute(root.getAttribute('height'));
     if (!positive(width) || !positive(height)) {
@@ -89,6 +107,8 @@ export function standaloneMermaidSvg(
     root.setAttribute('viewBox', `0 0 ${width} ${height}`);
   }
 
+  // The in-app copy is a decorative child of an accessible wrapper and is
+  // sized by app CSS. The exported document stands alone.
   root.removeAttribute('aria-hidden');
   root.removeAttribute('focusable');
   root.removeAttribute('style');
@@ -124,6 +144,10 @@ export function standaloneMermaidSvg(
   };
 }
 
+/**
+ * The color as sRGB hex. Engines may report wide-gamut surfaces such as
+ * `color(display-p3 …)`, which external SVG viewers do not all understand.
+ */
 export function srgbHexColor(
   colors: string | readonly string[],
   ownerDocument: Document,
@@ -162,6 +186,7 @@ function base64(text: string): string {
   return btoa(binary);
 }
 
+/** Loaded through `<img>` only; never an SVG blob URL. See `svg-image.ts`. */
 export function svgDataUrl(svg: string): string {
   return `data:image/svg+xml;base64,${base64(svg)}`;
 }
@@ -174,6 +199,7 @@ function escapeHtml(text: string): string {
     .replace(/>/g, '&gt;');
 }
 
+/** Clipboard HTML: a single image whose source is the sanitized SVG. */
 export function mermaidClipboardHtml(
   diagram: StandaloneMermaidSvg,
   alt: string,
@@ -181,6 +207,7 @@ export function mermaidClipboardHtml(
   return `<img src="${svgDataUrl(diagram.svg)}" alt="${escapeHtml(alt)}" width="${diagram.width}" height="${diagram.height}">`;
 }
 
+/** Canvas scale for a diagram, or an error when it cannot become a PNG. */
 export function mermaidRasterScale(
   width: number,
   height: number,
@@ -205,6 +232,7 @@ export function mermaidRasterScale(
   return scale;
 }
 
+/** Rasterizes a standalone diagram to a PNG at a bounded device scale. */
 export async function rasterizeMermaidSvg(
   diagram: StandaloneMermaidSvg,
   ownerDocument: Document,
@@ -237,6 +265,7 @@ export async function rasterizeMermaidSvg(
         canvas.toBlob(resolve, 'image/png'),
       );
     } catch {
+      // A tainted canvas throws a SecurityError here.
       throw new MermaidExportError(MERMAID_EXPORT_FAILED);
     }
     if (!blob) throw new MermaidExportError(MERMAID_EXPORT_FAILED);

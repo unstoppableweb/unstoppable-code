@@ -12,7 +12,10 @@ import {
   buildPipelineDefaultDisplay,
   getPipelinePluginDefaultKey,
 } from '@canopy/execution-engine/pipelines/plugin-collections';
-import type { ShareablePluginMatch } from '../plugins/shareable-plugin-resolution';
+import type {
+  ShareablePluginCatalog,
+  ShareablePluginMatch,
+} from '../plugins/shareable-plugin-resolution';
 import {
   loadShareablePluginCatalog,
   matchShareablePluginRef,
@@ -39,6 +42,8 @@ const EMPTY_SELECTIONS: ChatTabPluginSelections = {
 export function cloneSelections(
   selections: ChatTabPluginSelections | undefined,
 ): ChatTabPluginSelections {
+  // Keep this explicit: new optional ChatTabPluginSelections fields must be
+  // added here so pipeline collection snapshots do not silently drop them.
   const mergedCollectionIds: string[] = [];
   const seen = new Set<string>();
   for (const id of [
@@ -125,6 +130,7 @@ function addMatchSelection(
   });
 }
 
+/** `extras`' own MCP servers and their sign-in choices, for an agent or a chat. */
 function addExtraMcpSelections(
   selections: ChatTabPluginSelections,
   extras: ChatTabPluginSelections,
@@ -142,6 +148,10 @@ function addExtraMcpSelections(
   }
 }
 
+/**
+ * The matched defaults and `extras` as a chat takes them: collections stay,
+ * and capabilities not yet installed stay for the chat to offer (CAN-5479).
+ */
 function withChatExtras(
   selections: ChatTabPluginSelections,
   extras: ChatTabPluginSelections,
@@ -171,6 +181,8 @@ async function mergeExtraSelections(
   }
   addExtraMcpSelections(selections, extras);
 
+  // The daemon owns <data>/collections (CAN-10233). An invalid id or an
+  // unreadable config is not found; a store outage throws.
   const reads = await Promise.all(
     extras.collectionIds.map((collectionId) =>
       readCollectionForBackgroundInventory(collectionId),
@@ -235,8 +247,9 @@ function buildPreviewItem(args: {
 export async function resolvePipelinePluginCollections(
   collections: readonly PipelinePluginCollection[] | undefined,
   preferences: Record<string, PipelinePluginCollectionPreference>,
+  catalog?: ShareablePluginCatalog,
 ): Promise<PipelinePluginCollectionResolution> {
-  const effectiveCatalog = await loadShareablePluginCatalog();
+  const effectiveCatalog = catalog ?? (await loadShareablePluginCatalog());
   const previewItems: PipelinePluginDefaultPreviewItem[] = [];
   const snapshots: Record<string, ResolvedPipelinePluginCollectionSnapshot> =
     {};

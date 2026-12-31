@@ -8,6 +8,7 @@ import type {
   SubagentChatTaskItem,
 } from './types';
 
+/** The title of the node's parent: its parent subagent, else the root chat. */
 export function subagentParentTitle(
   tree: SubagentTree,
   node: SubagentNode,
@@ -23,6 +24,13 @@ function authoredText(item: AnySubagentChatTranscriptItem): string | undefined {
     : undefined;
 }
 
+/**
+ * A run's prompt beside its transcript. A follow-up's prompt is the authored
+ * message that started it, which the transcript shows once with its real
+ * author; a host message folded into that queued follow-up (such as a
+ * watcher notification) shows after it. Any other prompt leads the run. A
+ * prompt the transcript already shows in full adds no row.
+ */
 export function placeRunPrompt<
   TItem extends AnySubagentChatTranscriptItem,
 >(input: {

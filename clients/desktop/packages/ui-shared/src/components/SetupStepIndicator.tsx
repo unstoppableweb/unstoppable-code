@@ -5,6 +5,7 @@ import { LoadingSpinner } from '../primitives/LoadingSpinner';
 
 export type SetupStepStatus = 'completed' | 'active' | 'pending';
 
+/** Visual progress cue for a setup step. The caller supplies its state label. */
 export function SetupStepIndicator({
   status,
 }: {

@@ -9,15 +9,18 @@ import {
 
 export interface McpConnectionStatusBadgeProps {
   readonly badge: McpConnectionBadge;
+  /** Defaults to the legacy table's ids so existing flows keep their anchors. */
   readonly dataTestId?: string;
   readonly providerTestId?: string;
 }
 
+/** Cached connection health for an MCP server, with the provider suffix. */
 export function McpConnectionStatusBadge({
   badge,
   dataTestId = 'mcp-server-status-badge',
   providerTestId = 'mcp-server-status-provider',
 }: McpConnectionStatusBadgeProps): JSX.Element {
+  // New Customize: a colored icon and plain text, never a tinted label.
   const neutralText = useItemStateMarks();
   return (
     <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap">

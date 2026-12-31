@@ -8,9 +8,18 @@ import {
 } from './useFilePreviewFindController';
 
 export interface FindableFileViewerProps extends FileViewerProps {
+  /**
+   * Registers the preview with the shared find bar (CAN-3048) under `key`,
+   * titled for the bar's scope menu (the file name unless given).
+   */
   readonly findScope: { readonly key: string; readonly title?: string };
 }
 
+/**
+ * The shared `FileViewer` with find-bar file mode: Cmd/Ctrl+F inside it opens
+ * the floating bar on this file. Hosts that already own a preview search
+ * (the desktop file panel) use `useFilePreviewFindController` directly.
+ */
 export function FindableFileViewer({
   findScope,
   ...props

@@ -3,10 +3,10 @@
 import type { JSX, ReactNode } from 'react';
 import type { SharedArtifactsClient } from '@canopy/app-core';
 import {
-  useAnySharedArtifactList,
+  useSharedArtifactList,
   type SharedArtifactListQuery,
 } from '@canopy/app-state/shared-artifacts';
-import type { AnySharedArtifact } from '@canopy/protocol/canopy-core';
+import type { SharedArtifact } from '@canopy/protocol/canopy-core';
 import {
   Button,
   ErrorBanner,
@@ -14,9 +14,7 @@ import {
   Stack,
 } from '@canopy/ui-shared/components';
 import { Badge, ListRow } from '@canopy/ui-shared/primitives';
-import { LiveArtifactMark } from './LiveArtifactMark';
 import {
-  LIVE_ARTIFACT_COPY,
   SHARED_ARTIFACT_COPY,
   SHARED_ARTIFACT_KIND_LABELS,
 } from './shared-artifact-copy';
@@ -32,14 +30,12 @@ function SharedArtifactRow({
   showOwner,
   onOpen,
 }: {
-  readonly artifact: AnySharedArtifact;
+  readonly artifact: SharedArtifact;
   readonly showOwner: boolean;
   readonly onOpen: (artifactId: string) => void;
 }): JSX.Element {
   const facts = [
-    artifact.kind === 'live'
-      ? LIVE_ARTIFACT_COPY.kindLabel
-      : SHARED_ARTIFACT_KIND_LABELS[artifact.kind],
+    SHARED_ARTIFACT_KIND_LABELS[artifact.kind],
     ...(showOwner && artifact.owner.name ? [artifact.owner.name] : []),
     formatSharedArtifactTime(artifact.updatedAt),
   ].filter((fact) => fact !== '');
@@ -52,24 +48,11 @@ function SharedArtifactRow({
       {SHARED_ARTIFACT_COPY.badgePaused}
     </Badge>
   ) : undefined;
-  const live =
-    artifact.kind === 'live' ? (
-      <LiveArtifactMark connected={artifact.live.connected} />
-    ) : undefined;
-  const trailing =
-    live !== undefined && badge !== undefined ? (
-      <span className="flex items-center gap-1.5">
-        {live}
-        {badge}
-      </span>
-    ) : (
-      (live ?? badge)
-    );
   return (
     <ListRow
       type="button"
       description={facts.join(' · ')}
-      {...(trailing === undefined ? {} : { trailing })}
+      {...(badge === undefined ? {} : { trailing: badge })}
       onClick={(): void => onOpen(artifact.id)}
       data-testid={`shared-artifact-row-${artifact.id}`}
     >
@@ -78,6 +61,11 @@ function SharedArtifactRow({
   );
 }
 
+/**
+ * One paged list of artifacts with its loading, empty and error states: an
+ * organization's public artifacts (CAN-8018). The Artifacts page is the
+ * gallery (`ArtifactsGallery`, CAN-8227).
+ */
 export function SharedArtifactListBody({
   client,
   query,
@@ -91,9 +79,13 @@ export function SharedArtifactListBody({
   readonly emptyLabel: string;
   readonly showOwner: boolean;
   readonly onOpen: (artifactId: string) => void;
-  readonly rowAction?: (artifact: AnySharedArtifact) => ReactNode;
+  /**
+   * An action beside a row (CAN-8018), such as an organization's takedown.
+   * Rendered next to the row, never inside its button.
+   */
+  readonly rowAction?: (artifact: SharedArtifact) => ReactNode;
 }): JSX.Element | null {
-  const { state, loadMore, retry } = useAnySharedArtifactList(client, query);
+  const { state, loadMore, retry } = useSharedArtifactList(client, query);
   if (state.status === 'unavailable') return null;
   if (state.status === 'loading')
     return (

@@ -16,6 +16,10 @@ import {
   usePairedSummaryRefresh,
 } from './usePairedActivityReads';
 
+/**
+ * Reads a paired task's summary from its computer once that computer serves
+ * it, and again on reconnect (CAN-7777); a local task's loads elsewhere.
+ */
 // eslint-disable-next-line react-refresh/only-export-components
 export function usePairedSummaryLoad(
   projectId: string,
@@ -49,6 +53,7 @@ export function useSummaryHeaderChrome(scope?: {
   const generating = useActivityStore((state) =>
     key ? state.summaryGenerating[key] === true : false,
   );
+  // An older paired computer serves no summary yet (CAN-7777).
   const reads = usePairedActivityReads(selectedWorktree?.projectId ?? '');
   const refreshable = usePairedSummaryRefresh(
     selectedWorktree?.projectId ?? '',
@@ -56,6 +61,7 @@ export function useSummaryHeaderChrome(scope?: {
   if (reads === 'update')
     return { subtitle: 'Update needed', collapsedIconColor: 'muted' };
   return {
+    // A task with no busy Refresh here says in its header it's generating.
     subtitle:
       generating && !refreshable
         ? 'Generating…'
@@ -78,11 +84,17 @@ export function SummarySection({
   const chrome = useActivitySectionChrome();
   const frameless = chrome === 'frameless';
   const sectionClassName = frameless ? 'flex min-h-0 flex-1 flex-col' : '';
+  // In body-only chrome the shared section wrapper carries the container
+  // testid (via the adapter's dataTestId override); emitting it here too
+  // would duplicate the id.
   const sectionTestId =
     chrome === 'body-only' ? undefined : 'activity-summary-section';
+  // A card names its task; a paired task's isn't the selected worktree.
   const storedWorktree = useChatStore((state) => state.selectedWorktree);
   const selectedWorktree =
     projectId && worktreeId ? { projectId, worktreeId } : storedWorktree;
+  // A paired task's summary is read by its card too; its Refresh runs on its
+  // computer, where that computer announces it (CAN-8903).
   const reads = usePairedActivityReads(selectedWorktree?.projectId ?? '');
   const refreshable = usePairedSummaryRefresh(
     selectedWorktree?.projectId ?? '',
@@ -108,6 +120,7 @@ export function SummarySection({
     summaryKey ? state.summaryGenerating[summaryKey] === true : false,
   );
   const headerChrome = useSummaryHeaderChrome(selectedWorktree ?? undefined);
+  // This computer's summary setting governs its own tasks only.
   const refreshEnabled =
     refreshable && (reads !== 'local' || worktreeSummaryEnabled);
   if (!selectedWorktree) {

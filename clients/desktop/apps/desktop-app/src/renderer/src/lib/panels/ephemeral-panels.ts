@@ -5,6 +5,12 @@ import type {
   SerializedPoppedPanelWindow,
 } from '@canopy/protocol';
 
+/**
+ * A New tab is only a picker, so it is never saved: a saved layout holding a
+ * kind an older build does not know fails to load there, and that build
+ * would fall back to its default layout. Under early access, an emptied Side
+ * Panel gets a fresh New tab again when the layout loads.
+ */
 function isEphemeralPanelKind(kind: string): boolean {
   return kind === 'new-tab';
 }
@@ -39,6 +45,12 @@ function nodeHasPanels(node: ISerializedPanelNode): boolean {
     : node.children.some(nodeHasPanels);
 }
 
+/**
+ * Returns `file` without its New tab panels (main grid and popped-out
+ * windows). A leaf whose active tab was a New tab activates its first
+ * remaining tab; a popped-out window left with no panels is dropped. Returns
+ * the same reference when there was nothing to strip.
+ */
 export function withoutEphemeralPanels(
   file: SerializablePanelLayoutFile,
 ): SerializablePanelLayoutFile {

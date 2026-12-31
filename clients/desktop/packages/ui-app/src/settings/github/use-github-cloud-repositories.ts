@@ -1,5 +1,29 @@
 'use client';
 
+// ---------------------------------------------------------------------------
+// The repositories of one GitHub installation, page by page, and whether a
+// repository can be created there (REG-3021).
+//
+// Both hooks only read. They ask while `enabled` (the selected account is
+// adopted and freshly verified, `isGitHubCloudReady`), never retry by
+// themselves (a rate limit or an outage waits for Retry, Try again or Check
+// again), and keep each answer to the question it answers:
+//
+// - one listing is keyed by user, installation, connection generation and the
+//   applied search; any change starts it over (rows, cursor and the host's
+//   selection with them) and aborts what the old one had in flight;
+// - every request carries a generation, so a late answer for an older search,
+//   page or installation is dropped rather than painted;
+// - the search waits 300 ms after the last keystroke;
+// - Load more keeps its cursor when a page fails, so the failure and Try
+//   again stay where the page would have been;
+// - unmounting, or the account stopping being ready, aborts.
+//
+// The server still checks authorization and the repository itself on submit:
+// a listed row is never a grant. Requests go through the GitHub host's
+// repository transport; a host without one answers `unavailable`.
+// ---------------------------------------------------------------------------
+
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CloudRepositoryFailureCode } from '@canopy/protocol/settings/cloud-repository-contracts';
 import type { GitHubRepositoryCreationCapabilityDto } from '@canopy/protocol/settings/account-github';
@@ -21,7 +45,9 @@ import {
 } from './github-cloud-repository-pages';
 import { useGitHubCloudRepositoryTransport } from './github-cloud-host';
 
+/** A failed listing or capability request: its typed code and fixed copy. */
 export interface GitHubCloudRepositoryRequestFailure {
+  /** A repository or GitHub connection code, or null for anything else. */
   readonly code: CloudRepositoryFailureCode | null;
   readonly message: string;
 }
@@ -36,37 +62,64 @@ function requestFailure(
   };
 }
 
+/** The search as the route takes it: trimmed and bounded. */
 function normalizeQuery(query: string): string {
   return query.trim().slice(0, GITHUB_REPOSITORY_QUERY_MAX_LENGTH);
 }
 
+// ---------------------------------------------------------------------------
+// Listing
+// ---------------------------------------------------------------------------
+
 export interface UseGitHubCloudRepositoriesOptions {
+  /** The signed-in account's stable key. */
   readonly userId: string;
+  /** The selected installation; null lists nothing. */
   readonly installationId: string | null;
+  /**
+   * Changes whenever the connection's evidence or identity does; a change
+   * starts the listing over.
+   */
   readonly connectionGeneration: string;
+  /** The search as typed; asked after 300 ms without a keystroke. */
   readonly query: string;
+  /** Ask only while true: the selected account is ready. */
   readonly enabled: boolean;
 }
 
 export interface GitHubCloudRepositories {
+  /** Identity of the rows below; changes whenever the listing starts over. */
   readonly listKey: string;
+  /** Rows of the pages loaded so far, deduped by repository id. */
   readonly repositories: readonly GitHubCloudRepositoryDto[];
+  /** The search the rows answer (the text may still be being typed). */
   readonly appliedQuery: string;
+  /** GitHub's total for the installation, before any search. */
   readonly totalCount: number;
   readonly repositorySelection: GitHubCloudRepositoryPageDto['repositorySelection'];
+  /** The next unscanned page, or null. */
   readonly nextCursor: number | null;
+  /** Pages remain that no answer has scanned. */
   readonly searchIncomplete: boolean;
+  /** The first page of this listing is being asked for. */
   readonly loading: boolean;
+  /** The first page of this listing answered. */
   readonly loaded: boolean;
+  /** The first page failed; Retry asks again. */
   readonly failure: GitHubCloudRepositoryRequestFailure | null;
+  /** A Load more page is in flight. */
   readonly loadingMore: boolean;
+  /** The last Load more page failed; the cursor is kept for Try again. */
   readonly pageFailure: GitHubCloudRepositoryRequestFailure | null;
+  /** Asks for the first page again after it failed. */
   readonly retry: () => void;
+  /** Asks for the next page. */
   readonly loadMore: () => void;
 }
 
 interface ListingState {
   readonly key: string;
+  /** `pending`: the first page is wanted (or in flight). */
   readonly phase: 'pending' | 'loaded' | 'failed';
   readonly repositories: readonly GitHubCloudRepositoryDto[];
   readonly totalCount: number;
@@ -76,6 +129,7 @@ interface ListingState {
   readonly failure: GitHubCloudRepositoryRequestFailure | null;
   readonly loadingMore: boolean;
   readonly pageFailure: GitHubCloudRepositoryRequestFailure | null;
+  /** Bumped by Retry so the first page is asked for again. */
   readonly attempt: number;
 }
 
@@ -95,6 +149,7 @@ function initialListing(key: string): ListingState {
   };
 }
 
+/** Applies `update` only while the listing is still `key`. */
 function forKey(
   key: string,
   update: (state: ListingState) => ListingState,
@@ -133,6 +188,8 @@ export function useGitHubCloudRepositories({
   ]);
   const [stored, setState] = useState<ListingState>(() => initialListing(key));
   if (stored.key !== key) {
+    // Another account, installation, connection generation or search: the
+    // rows and the cursor belong to the old listing.
     setState(initialListing(key));
   }
   const state = stored.key === key ? stored : initialListing(key);
@@ -154,6 +211,9 @@ export function useGitHubCloudRepositories({
     moreRef.current = null;
   }, []);
 
+  // The first page: asked for while wanted and active. The cleanup aborts it
+  // when the listing starts over, the account stops being ready, or the
+  // component unmounts; a late answer of an aborted request is dropped.
   const wantsFirstPage = active && state.phase === 'pending';
   useEffect(() => {
     if (!wantsFirstPage || installationId === null) return undefined;
@@ -203,6 +263,7 @@ export function useGitHubCloudRepositories({
     wantsFirstPage,
   ]);
 
+  // A Load more in flight belongs to this listing while the account is ready.
   useEffect(() => {
     if (!active) return undefined;
     return (): void => {
@@ -247,6 +308,7 @@ export function useGitHubCloudRepositories({
     const controller = new AbortController();
     const generation = moreGenerationRef.current;
     moreRef.current = { controller, generation };
+    // Read synchronously by a second press before React re-renders.
     stateRef.current = { ...latest, loadingMore: true, pageFailure: null };
     setState(
       forKey(key, (previous) => ({
@@ -281,6 +343,7 @@ export function useGitHubCloudRepositories({
       (error: unknown) => {
         if (generation !== moreGenerationRef.current) return;
         moreRef.current = null;
+        // The cursor stays: the page can be asked for again.
         setState(
           forKey(key, (previous) => ({
             ...previous,
@@ -310,17 +373,30 @@ export function useGitHubCloudRepositories({
   };
 }
 
+// ---------------------------------------------------------------------------
+// Creation capability (Create new only)
+// ---------------------------------------------------------------------------
+
 export interface UseGitHubRepositoryCreationCapabilityOptions {
   readonly userId: string;
+  /** The selected installation; null checks nothing. */
   readonly installationId: string | null;
+  /** Changes whenever the connection's evidence or identity does. */
   readonly connectionGeneration: string;
+  /** Check only while true: Create new is the source and the account is ready. */
   readonly enabled: boolean;
 }
 
 export interface GitHubRepositoryCreationCapabilityCheck {
+  /**
+   * `idle`: nothing to check; `checking`: a request is in flight;
+   * `answered`: `capability` holds the answer; `failed`: `failure` says why.
+   */
   readonly status: 'idle' | 'checking' | 'answered' | 'failed';
+  /** The answer for the selected installation, or null. */
   readonly capability: GitHubRepositoryCreationCapabilityDto | null;
   readonly failure: GitHubCloudRepositoryRequestFailure | null;
+  /** Check again: one request now, replacing any in flight. */
   readonly check: () => void;
 }
 
@@ -328,7 +404,9 @@ interface CapabilityState {
   readonly key: string;
   readonly capability: GitHubRepositoryCreationCapabilityDto | null;
   readonly failure: GitHubCloudRepositoryRequestFailure | null;
+  /** Bumped by Check again; the answer must be for the latest attempt. */
   readonly attempt: number;
+  /** The attempt the stored answer (or failure) is for. */
   readonly answered: number | null;
 }
 

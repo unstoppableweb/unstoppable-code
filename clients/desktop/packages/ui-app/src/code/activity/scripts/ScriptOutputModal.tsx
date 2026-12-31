@@ -29,6 +29,7 @@ export interface ScriptOutputModalProps {
   readonly devServerSlot?: ReactNode;
 }
 
+/** The same searchable script output on Desktop, Remote Control, and Cloud. */
 export function ScriptOutputModal({
   run,
   onClose,
@@ -46,7 +47,11 @@ export function ScriptOutputModal({
   const searchToggleRef = useRef<HTMLButtonElement>(null);
   const setQueryRef = useRef(search.setQuery);
   setQueryRef.current = search.setQuery;
+  // Returned focus would open the toggle's tooltip, which then takes the
+  // next Escape; keep it quiet until focus or the pointer leaves the toggle.
   const [toggleTooltipQuiet, setToggleTooltipQuiet] = useState(false);
+  // Closing unmounts the field, so focus returns to the toggle rather than
+  // falling out of the dialog.
   const closeSearch = (): void => {
     setQueryRef.current('');
     setSearchOpen(false);
@@ -56,6 +61,8 @@ export function ScriptOutputModal({
   const closeSearchRef = useRef(closeSearch);
   closeSearchRef.current = closeSearch;
 
+  // Cmd+F opens or refocuses search; Escape closes an open search before the
+  // dialog. Capture phase, so the modal wins over the page and the dialog.
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') {

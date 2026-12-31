@@ -35,9 +35,6 @@ import {
   type DelegationStopReason,
 } from './types';
 
-export const DELEGATION_ADMISSION_UNCERTAIN =
-  'Admission may still complete. Inspect retained children or retry this same call identity; do not issue a replacement spawn.';
-
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -73,6 +70,12 @@ type DelegationParentCallContext = DelegationParentContext & {
   readonly signal?: AbortSignal;
 };
 
+/**
+ * Host-generated hidden messages a parent admitted to its chat queue. A root
+ * chat shares one store across its successive tool generations, so a message
+ * admitted under one provider session can still be dispatched, claimed and
+ * acknowledged after that session is replaced.
+ */
 export class DelegationHostMessages {
   private readonly admitted = new Set<string>();
   private readonly submitted = new Set<string>();
@@ -110,6 +113,7 @@ export class DelegationHostMessages {
     this.submitted.delete(id);
   }
 
+  /** Forgets every admitted message and returns the IDs it held. */
   clear(): string[] {
     const ids = Array.from(this.admitted);
     this.admitted.clear();
@@ -118,6 +122,7 @@ export class DelegationHostMessages {
   }
 }
 
+/** One native parent generation. Host callbacks, never tool arguments, own identity. */
 export class DelegationParent {
   private readonly controller = new AbortController();
   private binding?: { turnId: string; calls: DelegationCallBindings };
@@ -139,10 +144,15 @@ export class DelegationParent {
       names: DelegationProjectionNames;
       broker: DelegationParentBroker;
       currentTurn: () => string | undefined;
+      /**
+       * Transcript message that anchors delegate cards. When omitted, the
+       * card anchors to `currentTurn()` as before.
+       */
       currentMessage?: () => string | undefined;
       removeQueued: (ids: readonly string[]) => Promise<void>;
       reportError: (error: unknown) => void;
       responseBudgetMs?: number;
+      /** Budget for an isolated apply, which may wait for its outcome. */
       applyResponseBudgetMs?: number;
       discoverModels?: (
         parent: DelegationParentContext,
@@ -159,12 +169,15 @@ export class DelegationParent {
         result: AgentDelegationResult<AgentDelegationSnapshot>,
       ) => void;
       enableDelegationTools?: boolean;
+      /** Why a child's delegation tools are withheld, when that is known. */
       delegationToolsWithheld?: Exclude<DelegationNestingState, 'enabled'>;
       requestSteering?: (
         parent: DelegationParentContext,
         request: RequestSteeringRequest,
       ) => Promise<AgentDelegationResult<unknown>>;
+      /** Shared by a root chat's tool generations; private when omitted. */
       hostMessages?: DelegationHostMessages;
+      /** Trusted host-owned surface profile; omitted generic callers use Code. */
       surface?: ManagedDelegationSurface;
     },
   ) {
@@ -176,6 +189,7 @@ export class DelegationParent {
     return this.currentProjection;
   }
 
+  /** Configure this parent's host-built Feed readers and rebuild the tool gate. */
   configureFeed(hooks: DelegationFeedHooks | undefined): void {
     if (
       this.feedHooks?.readFeedSummary === hooks?.readFeedSummary &&
@@ -183,6 +197,8 @@ export class DelegationParent {
     )
       return;
     this.feedHooks = hooks;
+    // In-flight native Claude calls still resolve their turn-bound arguments;
+    // invocation reparses them against the new Feed gate before broker access.
     this.currentProjection = this.createProjection();
   }
 
@@ -194,6 +210,7 @@ export class DelegationParent {
     return this.options.enableDelegationTools === true;
   }
 
+  /** Why this child cannot start delegates, when that is known. */
   get delegationToolsWithheld():
     | Exclude<DelegationNestingState, 'enabled'>
     | undefined {
@@ -226,6 +243,7 @@ export class DelegationParent {
     return this.projection.tools.some((tool) => tool.name === name);
   }
 
+  /** Called only by the native Claude PreToolUse hook, after application approval. */
   bindClaude(
     name: string,
     input: unknown,
@@ -280,6 +298,7 @@ export class DelegationParent {
     return bound.ok ? this.invoke(bound.value, name, argumentsOnly) : bound;
   }
 
+  /** Native app-server dispatch supplies all three IDs and verifies the root thread. */
   invokeCodex(
     name: string,
     input: unknown,
@@ -311,6 +330,7 @@ export class DelegationParent {
       : Promise.resolve(unavailable());
   }
 
+  /** The authenticated per-turn MCP route supplies identity, never tool arguments. */
   invokeCursor(
     name: string,
     input: unknown,
@@ -333,6 +353,7 @@ export class DelegationParent {
       : Promise.resolve(unavailable());
   }
 
+  /** Native hook/item acknowledgement, never invoked when merely writing a response. */
   acknowledgeTool(
     callId: string,
     nativeReceipt: string,
@@ -348,6 +369,7 @@ export class DelegationParent {
     if (this.active) this.retireHostMessage(id);
   }
 
+  /** A recovered queue cannot launch a paid continuation without its live owner. */
   canDispatchMessage(id: string): boolean {
     return this.active && this.hostMessages.canDispatch(id);
   }
@@ -360,6 +382,7 @@ export class DelegationParent {
     if (this.active) this.hostMessages.release(id);
   }
 
+  /** Admit a host-generated hidden message into the existing queue lifecycle. */
   authorizeHostMessage(id: string): boolean {
     return this.active && this.hostMessages.admit(id);
   }
@@ -374,6 +397,7 @@ export class DelegationParent {
       : undefined;
   }
 
+  /** Retire this native turn's tool bindings without cancelling its delegated work. */
   detach(): void {
     this.controller.abort();
     this.binding?.calls.dispose();
@@ -400,6 +424,8 @@ export class DelegationParent {
     name: string,
     input: unknown,
   ): Promise<AgentDelegationResult<unknown>> {
+    // An ambiguous transport response never aborts admitted work. A retry with
+    // the same native call binding observes the original durable admission.
     const apply =
       name === this.options.names.manageWorktree &&
       typeof input === 'object' &&
@@ -418,7 +444,8 @@ export class DelegationParent {
             error: {
               code: 'runtime_error',
               retryable: true,
-              message: `The response budget elapsed. ${DELEGATION_ADMISSION_UNCERTAIN}`,
+              message:
+                'The response budget elapsed. Admission may still complete. Inspect retained children or retry this same call identity; do not issue a replacement spawn.',
             },
           }),
         budgetMs,
@@ -484,7 +511,9 @@ export class DelegationParent {
         this.options.reportError(
           new Error('Delegation Feed assignment unavailable'),
         );
-      } catch {}
+      } catch {
+        // The host diagnostic must not turn a Feed read failure into spawn failure.
+      }
       return result;
     }
   }

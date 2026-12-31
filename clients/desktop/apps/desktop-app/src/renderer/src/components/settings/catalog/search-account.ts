@@ -1,5 +1,10 @@
 import type { DesktopSettingsSearchEntry } from './types';
 
+/**
+ * Search entries for the Account, Public profile and Billing tabs (hosted
+ * account pages). `scrollTo` names the row's control, or the row itself
+ * where the control changes with the row's state.
+ */
 export const ACCOUNT_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
   {
     id: 'profile-photo',
@@ -31,6 +36,8 @@ export const ACCOUNT_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     tabId: 'account',
     keywords:
       'Profile log in sign in login change account api key cloud account this computer',
+    // The account's own region of the page: the section inside it is a
+    // button, with no id, for an idle signed-in account.
     scrollTo: 'account-device-settings-account',
   },
   {
@@ -94,6 +101,8 @@ export const ACCOUNT_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     label: 'Edit profile',
     tabId: 'public-profile',
     keywords: 'Profile bio links featured work add work view public profile',
+    // The Bio field: the profile's content starts there.
+    // The bio shows once a username is claimed: land on the username.
     scrollTo: 'public-profile-username-input',
     shown: (facts) => facts.hostedAccount,
   },
@@ -102,6 +111,7 @@ export const ACCOUNT_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     label: 'Cost & subscription savings',
     tabId: 'public-profile',
     keywords: 'Shown on your profile stats',
+    // Shown once a username is claimed: land on the username.
     scrollTo: 'public-profile-username-input',
     shown: (facts) => facts.hostedAccount,
   },
@@ -110,6 +120,7 @@ export const ACCOUNT_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     label: 'Activity heatmap',
     tabId: 'public-profile',
     keywords: 'Shown on your profile stats contributions',
+    // Shown once a username is claimed: land on the username.
     scrollTo: 'public-profile-username-input',
     shown: (facts) => facts.hostedAccount,
   },

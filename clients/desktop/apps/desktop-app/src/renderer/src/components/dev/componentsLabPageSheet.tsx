@@ -19,6 +19,10 @@ const SHARED_COMPONENT_DIRS = [
 ];
 const SHARED_COMPONENTS_IMPORT = '@canopy/ui-shared/components';
 
+/**
+ * The files a catalog `source` names: paths separated by a comma and a
+ * space, each either plain or `a/{b,c/d}.tsx` for `a/b.tsx` and `a/c/d.tsx`.
+ */
 export function expandSource(source: string): readonly string[] {
   return source.split(', ').flatMap((path) => {
     const match = /^(.*)\{([^}]*)\}(.*)$/.exec(path);
@@ -34,6 +38,12 @@ export function baseName(path: string): string {
   return dot > 0 ? file.slice(0, dot) : file;
 }
 
+/**
+ * The import line for an entry: the components it names, then the names its
+ * source files carry, keeping only what the shared components barrel really
+ * exports, so the line always compiles. A sheet whose source is a helper
+ * module or lives outside the barrel shows no import line.
+ */
 function importLine(
   components: readonly string[],
   files: readonly string[],
@@ -48,6 +58,11 @@ function importLine(
   return `import { ${names.join(', ')} } from '${SHARED_COMPONENTS_IMPORT}';`;
 }
 
+/**
+ * An entry's note, its source files and pull requests, and its import line.
+ * The chips name their file or pull request and open nothing: this source is
+ * also published, and must not carry the private repository's address.
+ */
 function EntryMeta({
   entry,
 }: {
@@ -90,6 +105,11 @@ function EntryMeta({
   );
 }
 
+/**
+ * One catalog entry: its title and facts, its stage, then its specimens.
+ * `data-testid` and `id` stay the entry's own, on a page of its own or as
+ * one section of a page that holds several.
+ */
 export function EntrySheet({
   entry,
   title = entry.name,
@@ -97,8 +117,13 @@ export function EntrySheet({
   lead = false,
 }: {
   readonly entry: ComponentsLabEntry;
+  /** The heading over the entry; a page of one entry passes its own name. */
   readonly title?: string;
   readonly titleLevel: HeadingLevel;
+  /**
+   * The entry leads its page: its title takes the page look and a divider
+   * closes the header, as on the capture view and a page of one entry.
+   */
   readonly lead?: boolean;
 }): JSX.Element {
   const { Stage, View } = entry;
@@ -125,6 +150,7 @@ export function EntrySheet({
   );
 }
 
+/** A page: its one entry, or its title and each of its entries in turn. */
 export function PageSheet({
   page,
 }: {
@@ -154,8 +180,11 @@ export function PageSheet({
   );
 }
 
+/** Scrolls the sheet so a heading sits one gutter under the card's top. */
 export function scrollToHeading(element: Element): void {
   const scroller = element.closest('#components-lab-preview');
+  // Framed (`?frame=1`), the preview grows with its content and the document
+  // scrolls instead.
   if (!scroller || scroller.scrollHeight <= scroller.clientHeight) {
     element.scrollIntoView({ block: 'start' });
     return;
@@ -170,6 +199,13 @@ interface TocItem {
   readonly element: Element;
 }
 
+/**
+ * "On this page": the entries of a page that holds several, or the titled
+ * sections of a page of one. It reads the headings the sheet rendered, so it
+ * can never list a section that is not there. This is a jump list beside a
+ * long reference page, not navigation: the sidebar stays the only place that
+ * lists pages (DESIGN.md, Real navigation only).
+ */
 export function OnThisPage({
   page,
   container,

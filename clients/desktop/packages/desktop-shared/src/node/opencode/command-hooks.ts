@@ -42,6 +42,7 @@ function matches(matcher: string, name: string): boolean {
     );
 }
 
+/** Read only admitted plugin roots. Config paths cannot escape an installed plugin. */
 export async function readOpenCodeCommandHooks(
   roots: readonly string[],
   signal: AbortSignal,
@@ -170,6 +171,7 @@ export async function readOpenCodeCommandHooks(
   return { hooks, warnings };
 }
 
+/** Capture script bytes before a turn so installation updates cannot change its hooks. */
 export async function prepareOpenCodeCommandHooks(
   roots: readonly string[],
   snapshotRoot: string,
@@ -259,6 +261,7 @@ export function createOpenCodeCommandHooks(options: {
   spawnProcess: ProviderProcessSpawner;
   processOwner: ProviderProcessOwner;
   permissionMode: string;
+  /** Read the captured catalog after discovery completes, never rediscover during a hook. */
   mcpSnapshot?: () => OpenCodeCapabilitySnapshot['mcp'];
 }): {
   before: (input: OpenCodeToolInput) => Promise<CursorHookOutcome>;
@@ -274,6 +277,7 @@ export function createOpenCodeCommandHooks(options: {
     options.signal.throwIfAborted();
     if (options.permissionMode === 'plan')
       throw new Error('Plan mode does not run plugin commands.');
+    // The plugin placeholder is part of the hook contract, including cmd.exe.
     const command = hook.command.split('${CLAUDE_PLUGIN_ROOT}').join(hook.root);
     const approval = await options.approval.check(
       { kind: 'command', command, cwd: options.cwd },
@@ -322,6 +326,8 @@ export function createOpenCodeCommandHooks(options: {
     child.stdout.on('data', collect(stdout));
     child.stderr.on('data', collect(stderr));
     child.stdin?.on('error', (error: unknown) => {
+      // Hooks may exit without consuming stdin. Keep their exit/output result;
+      // closing that pipe is not itself a denial of the tool.
       if (
         isRecord(error) &&
         (error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED')

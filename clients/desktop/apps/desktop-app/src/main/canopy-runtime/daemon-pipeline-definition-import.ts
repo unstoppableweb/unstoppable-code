@@ -12,20 +12,46 @@ import type {
 import type { DefinitionInstructionOptions } from './pipeline-definition-dispatch';
 import { isDaemonOwnerUnavailable } from './electron-daemon-owner';
 
+/*
+ * `core.pipeline.definition.import` over Electron main's daemon owner
+ * connection (CAN-7523). Owner proof alone grants the import: a deliberate,
+ * approved exception to the rule that owner proof does not establish trust,
+ * until E1 (CAN-4729) designates trusted connections and this grant moves to
+ * that designation. Sent only over Electron main's owner connection; Portal and
+ * remote installs go through main.
+ *
+ * Unselected: no production caller uses it until the definitions move to the
+ * daemon. A refusal is never applied in Electron main instead.
+ */
+
+/**
+ * The one call the import makes on the owner session: what
+ * `ElectronDaemonOwnerClient` carries and the leased peer client cannot.
+ */
 export interface DaemonPipelineOwnerImportClient {
   instruction(
     name: 'core.pipeline.definition.import',
     params: PipelineDefinitionImportParams,
     options?: CanopyClientInstructionOptions,
   ): Promise<PipelineDefinitionImportResult>;
+  /** What the owner session's handshake said it serves. */
   readonly manifest?: Pick<CanopyEffectiveManifest, 'has' | 'schemaRevisions'>;
+  /** The owner session's signal, aborted once it closes. */
   readonly signal?: AbortSignal;
 }
 
 export interface DaemonPipelineDefinitionImportOptions {
+  /** The owner session's client; read at each call. */
   readonly ownerClient: () => Promise<DaemonPipelineOwnerImportClient>;
 }
 
+/**
+ * Marks a write's failure as raised before its instruction went out
+ * (CAN-9910), so the dispatcher reports it as not sent rather than unknown.
+ * Read by `isDefinitionNotSent` in pipeline-definition-dispatch.ts through
+ * the same registered symbol, which keeps the modules' imports as they are.
+ * A value that can't carry the mark stays unmarked, so it reads as before.
+ */
 export function markDefinitionNotSent(error: unknown): unknown {
   if (
     (typeof error === 'object' && error !== null) ||
@@ -35,20 +61,27 @@ export function markDefinitionNotSent(error: unknown): unknown {
       Object.defineProperty(error, Symbol.for('canopy.definition.notSent'), {
         value: true,
       });
-    } catch {}
+    } catch {
+      // A frozen error keeps reading as possibly sent.
+    }
   return error;
 }
 
+/**
+ * Keep the local dispatch callback out of the client options. A write on a
+ * session that has closed is refused here, before it is marked dispatched:
+ * the Electron session fence would refuse it with nothing forwarded
+ * (electron-daemon-connection.ts), so it reads as not sent (CAN-9910).
+ */
 export function definitionSendOptions(
   options?: DefinitionInstructionOptions,
   session?: { readonly signal?: AbortSignal },
 ): CanopyClientInstructionOptions | undefined {
   if (!options) return undefined;
-  const { markDispatched, assertCanSend, ...clientOptions } = options;
+  const { markDispatched, ...clientOptions } = options;
   try {
     options.signal?.throwIfAborted();
     if (session?.signal?.aborted) throw sessionClosed(session.signal);
-    if (assertCanSend) assertDefinitionMaySend(assertCanSend);
   } catch (error) {
     throw markDefinitionNotSent(error);
   }
@@ -56,18 +89,13 @@ export function definitionSendOptions(
   return clientOptions;
 }
 
-function assertDefinitionMaySend(assertCanSend: () => void): void {
-  try {
-    assertCanSend();
-  } catch (error) {
-    throw new CanopyClientError({
-      kind: 'permission_denied',
-      message: error instanceof Error ? error.message : String(error),
-      retry: { kind: 'never' },
-    });
-  }
-}
-
+/**
+ * The answer on a closed session: its reason, or the fence's cancel. A close
+ * reason asking for the same request is answered keyed, as the client's own
+ * instruction answers it (`forDefinition`, packages/core-client/src/client.ts):
+ * every write sent here is keyed, so its delivery resends it under its key on
+ * the next session rather than stopping (CAN-9910).
+ */
 function sessionClosed(signal: AbortSignal): CanopyClientError {
   const reason: unknown = signal.reason;
   if (!(reason instanceof CanopyClientError))
@@ -89,6 +117,12 @@ export interface DaemonPipelineDefinitionImport {
     params: PipelineDefinitionImportParams,
     options?: DefinitionInstructionOptions,
   ): Promise<PipelineDefinitionImportResult>;
+  /**
+   * The import's schema revision the owner session advertises (CAN-7524):
+   * 0 where the session does not serve the import, 1 where it lists no
+   * revision. The import is owner-only, so only the owner session's
+   * handshake can say whether the daemon takes a prepared one.
+   */
   importRevision(): Promise<number>;
 }
 
@@ -101,6 +135,8 @@ function ownerUnavailable(notOwner: boolean): CanopyOperationError {
     message: notOwner
       ? "This app is not the background service's owner."
       : 'No background service owner session is open.',
+    // Nothing was sent: the same key is safe once a session opens, and
+    // retrying cannot make this app the owner.
     retry: notOwner ? { kind: 'never' } : { kind: 'same_idempotency_key' },
   });
 }

@@ -10,6 +10,7 @@ interface MarketplaceInstallButtonProps {
   readonly onAdd: (entry: UnifiedPluginEntry) => void;
 }
 
+/** Browse and Customize start the same install flow for the selected listing. */
 export function MarketplaceInstallButton({
   entry,
   onAdd,
@@ -76,6 +77,7 @@ function GroupedMarketplaceInstall({
           <MenuItem
             key={provider}
             data-testid={`${testId}-${provider.toLowerCase()}`}
+            // Menu closes on select and returns focus to the trigger.
             onClick={() => onAdd(listing)}
           >
             {provider}

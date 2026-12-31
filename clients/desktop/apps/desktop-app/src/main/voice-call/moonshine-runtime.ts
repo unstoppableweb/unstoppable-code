@@ -1,3 +1,12 @@
+/**
+ * Moonshine Voice (`@moonshine-ai/moonshine-wasm`) for the speech worker:
+ * loading the WebAssembly binding and reading model files from the verified
+ * speech model store. Every model reaches the library as bytes, so it
+ * downloads nothing. The worker bundle keeps the package external so it
+ * finds its `.wasm` beside itself; packaged builds ship the package
+ * unpacked from the app archive (`asarUnpack`), because its engine threads
+ * are worker threads that load `moonshine.mjs` from disk.
+ */
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { availableParallelism } from 'node:os';
@@ -10,6 +19,11 @@ import type {
   Transcriber as MoonshineTranscriber,
 } from '@moonshine-ai/moonshine-wasm';
 
+/**
+ * Engine threads. The module sizes its thread pool from
+ * `navigator.hardwareConcurrency`, which is dozens on a large Mac; beyond four
+ * threads neither engine got faster.
+ */
 const ENGINE_THREADS = 4;
 
 export interface MoonshineBinding {
@@ -33,6 +47,7 @@ function isMoonshineBinding(value: unknown): value is MoonshineBinding {
   );
 }
 
+/** Caps the thread pool the module creates; this process is the worker's. */
 function capThreads(): void {
   const nav: unknown = Reflect.get(globalThis, 'navigator');
   if (typeof nav !== 'object' || nav === null) return;
@@ -42,6 +57,13 @@ function capThreads(): void {
   });
 }
 
+/**
+ * The binding, loaded like a native addon: with `require`, which loads this
+ * ES module (it has no top-level await) in Electron's Node. The package
+ * exports only an `import` condition, so its folder is found through the
+ * exported `./moonshine.mjs` and its entry required by path. Not `import()`,
+ * which packaged builds can't run outside a bundle.
+ */
 export function loadMoonshine(): MoonshineBinding {
   capThreads();
   const require = createRequire(__filename);
@@ -54,13 +76,22 @@ export function loadMoonshine(): MoonshineBinding {
   return loaded;
 }
 
-export function unpackedPath(path: string): string {
+/**
+ * `path`'s unpacked copy when it is inside a packaged app's archive.
+ * Electron reads archived files for `fs`, but a worker thread loads its
+ * script from disk, so the engine must start from the unpacked copy.
+ */
+export function unpackedPath(
+  path: string,
+  exists: (path: string) => boolean = existsSync,
+): string {
   const archive = `${sep}app.asar${sep}`;
   if (!path.includes(archive)) return path;
   const unpacked = path.replace(archive, `${sep}app.asar.unpacked${sep}`);
-  return existsSync(unpacked) ? unpacked : path;
+  return exists(unpacked) ? unpacked : path;
 }
 
+/** File names from one of the module's dependency manifests. */
 export function manifestFileNames(manifest: string): string[] {
   const parsed: unknown = JSON.parse(manifest);
   if (!isRecord(parsed) || !Array.isArray(parsed.groups))
@@ -78,6 +109,7 @@ export function manifestFileNames(manifest: string): string[] {
   return names;
 }
 
+/** `name` under `root`, refusing anything that would leave it. */
 export function modelPath(root: string, name: string): string {
   const base = resolve(root);
   const path = resolve(base, name);
@@ -86,6 +118,7 @@ export function modelPath(root: string, name: string): string {
   return path;
 }
 
+/** The manifest's files, read from `root` and keyed by manifest name. */
 export async function readModelFiles(
   root: string,
   manifest: string,

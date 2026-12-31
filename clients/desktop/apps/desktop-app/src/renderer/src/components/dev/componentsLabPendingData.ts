@@ -1,19 +1,42 @@
+/**
+ * UI still waiting to be unified, from the standardization audit of develop
+ * at 2f66024cd23 (2026-11-03), in priority order. The first round of families
+ * (overlays, headings, disclosure, tables, tooltips, progress, avatars,
+ * skeletons, search fields) all merged on 2026-11-02 and 2026-11-03 and are
+ * pinned by their ratchets below. What is left has no shared component, or no
+ * ratchet, yet. Update it as each family converges: drop the item and add a
+ * sheet for its shared component in `componentsLabCatalog.tsx`.
+ */
+
+/** Where a family's unification stands today. */
 export type PendingStatus = 'merging' | 'in-progress' | 'waiting';
 
+/** A family with no legacy ratchet yet. */
 export interface PendingUnification {
   readonly id: string;
   readonly status: PendingStatus;
+  /** What the UI is, in product words. */
   readonly name: string;
+  /** How much is left, in one short line. */
   readonly count: string;
+  /** The shared components that exist today, with how many files use them. */
   readonly shared: readonly string[];
+  /**
+   * Where the copies live: repo-relative paths. A name after a colon is a
+   * copy defined inside that file.
+   */
   readonly copies: readonly string[];
+  /** The planned shared component (and ratchet). */
   readonly planned: string;
+  /** What decides it, or a caveat. */
   readonly note?: string;
 }
 
+/** A family whose ratchet exists, with what its baseline still allows. */
 export interface RatchetBacklog {
   readonly family: string;
   readonly remaining: number;
+  /** What the count is made of. */
   readonly breakdown: string;
   readonly baseline: string;
 }

@@ -9,6 +9,11 @@ import type { AppAdvisorActionResponse } from '@canopy/desktop-shared/types';
 import { presentAppAdvisorAction } from '../app-advisor/presentation-tools';
 import type { AppAdvisorToolRuntime } from '../app-advisor/runtime';
 
+/**
+ * App Advisor's cloud chats port (CAN-5974). The main window answers through
+ * its presentation lease, from the cloud chats its sidebar already loaded
+ * from the web core; nothing here reaches the web core.
+ */
 export function dispatchDesktopCloudChats(
   action: CloudChatAction,
   runtime: AppAdvisorToolRuntime,

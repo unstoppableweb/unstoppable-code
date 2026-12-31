@@ -1,3 +1,4 @@
+/** Mapper qualification seam: authorization itself is exercised by its migration golden. */
 import { isAbsolute } from 'node:path';
 import * as authorization from '../../secret-protection/authorization';
 import { createHostTrustGeneration } from '../../prepared-trust';

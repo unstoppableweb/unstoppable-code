@@ -13,7 +13,6 @@ import {
   OpenCodeAccountSpecimen,
   PageColumnSpecimen,
   ComposerSuggestionMenuSpecimen,
-  PromptStashMenuSpecimen,
   PickerSearchResultsSpecimen,
   PickerSearchListSpecimen,
   PipelineDispatchedTimeSpecimen,
@@ -22,6 +21,11 @@ import {
 const SRC = 'packages/ui-shared/src/components';
 const PRIMITIVES_SRC = 'packages/ui-shared/src/primitives';
 
+/**
+ * Specimen sheets that close the component-completeness gap (list root-3):
+ * each shows a shared component in every state it has. Registered in the
+ * catalog with one spread.
+ */
 export const GAP_ROOT_3A_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   {
     id: 'marketplace-type-label',
@@ -139,15 +143,6 @@ export const GAP_ROOT_3A_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: `${SRC}/ComposerSuggestionMenu.tsx`,
     prs: [],
     View: ComposerSuggestionMenuSpecimen,
-  },
-  {
-    id: 'prompt-stash-menu',
-    name: 'Stashed drafts',
-    group: 'Unified',
-    note: "A chat's stashed drafts above the composer at its width: newest first, each with its age; Enter restores, Backspace or the trash deletes.",
-    source: `${SRC}/PromptStashMenu.tsx`,
-    prs: [],
-    View: PromptStashMenuSpecimen,
   },
   {
     id: 'pipeline-dispatched-time',

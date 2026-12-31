@@ -73,6 +73,11 @@ function removePathAndVerify(target: string, description: string): void {
   );
 }
 
+/**
+ * Build a native Codex plugin projection with its MCP declarations removed.
+ * Filesystem traversal and symlink rejection remain in this Node adapter; the
+ * manifest/file-map projection is shared with browser-safe consumers.
+ */
 export function projectCodexPluginWithoutMcpServers(options: {
   sourcePluginPath: string;
   marketplaceId: string;

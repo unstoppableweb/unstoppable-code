@@ -90,6 +90,10 @@ async function loadRepositoryListing(): Promise<
   return list;
 }
 
+/**
+ * Validate SCP-style git remotes (`git@host:owner/repo.git`) with separate
+ * checks for user, host, and path, rejecting `?` and `#` delimiters.
+ */
 function isScpStyleRemote(value: string): boolean {
   if (value.includes('://')) return false;
   const atIndex = value.indexOf('@');
@@ -285,6 +289,8 @@ export function createDaemonPlanImportSources(
         };
       }
 
+      // Multi-repo member import: only registered members in the workspace
+      // manifest may be targeted, resolved under `<worktree>/repos/<dirName>`.
       if (config?.type !== 'multi-repo') {
         throw new Error('Unknown repository identifier.');
       }

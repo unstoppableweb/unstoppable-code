@@ -22,6 +22,7 @@ export interface WorkOwnerTarget {
 async function resolveRealTarget(
   target: WorkOwnerTarget,
 ): Promise<WorkOwnerTarget | null> {
+  // A legacy plan chat borrows no worktree, so its owner is unknown.
   if (isRetiredPlanChatScope(target.projectId)) return null;
   if (target.projectId === CODE_REVIEW_CHAT_PROJECT_ID) {
     return getCodeReviewTarget(target.worktreeId);
@@ -29,6 +30,11 @@ async function resolveRealTarget(
   return target;
 }
 
+/**
+ * The selected-context provider {@link resolveWorkOwnerOrganization} consults
+ * for linked Personal work. A null selection yields no context, so a Personal
+ * workspace resolves as Personal whatever is selected (CAN-3515).
+ */
 export function workOwnerContextForSelection(
   selectedOrganization: string | null,
 ): () => Promise<WorkspaceContext | null> {
@@ -40,8 +46,22 @@ export function workOwnerContextForSelection(
     );
 }
 
+/**
+ * The provider ambient callers use: telemetry sync and the product activity
+ * reporter attribute work to its saved owner only, never the selected context.
+ */
 export const ambientWorkOwnerContext = workOwnerContextForSelection(null);
 
+/**
+ * Resolve the organization that governs work. `none` means deliberately
+ * ungoverned; `unknown` means authority could not be established and callers
+ * must fail closed.
+ *
+ * A Cowork workspace (including the legacy standalone sentinel) follows its
+ * saved owner only: an org-owned one, such as an org's default Chats
+ * workspace, is governed by that org, and a Personal one is ungoverned. The
+ * selected context is never consulted for Cowork. Bots have no workspace owner.
+ */
 export async function resolveWorkOwnerOrganization(
   target: WorkOwnerTarget,
   getContext: () => Promise<WorkspaceContext | null>,
@@ -64,6 +84,9 @@ export async function resolveWorkOwnerOrganization(
         organizationId: workspaceTarget.workspaceOwner.organizationId,
       };
     }
+    // Stated explicitly rather than left to `linkedPersonalCandidate` (which
+    // is single-repo only today) so a change there cannot open Personal
+    // Cowork up to the selected context.
     if (workspaceTarget.workspaceType === 'cowork') return { kind: 'none' };
     if (!workspaceTarget.linkedPersonalCandidate) return { kind: 'none' };
 

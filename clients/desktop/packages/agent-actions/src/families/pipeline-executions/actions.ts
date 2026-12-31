@@ -1,6 +1,10 @@
 import { z } from 'zod';
-import { pipelineInputsSchema } from '../pipelines/inputs';
 
+/**
+ * The pipeline execution actions, in the order desktop has always
+ * advertised them. `pipeline.execution_list_for_worktree` is a compatibility
+ * alias of `pipeline.execution_list` on chat surfaces.
+ */
 export const PIPELINE_EXECUTIONS_ACTION_TYPES = [
   'pipeline.execution_list_for_worktree',
   'pipeline.execution_list',
@@ -16,6 +20,11 @@ export const PIPELINE_EXECUTIONS_ACTION_TYPES = [
 export type PipelineExecutionsActionType =
   (typeof PIPELINE_EXECUTIONS_ACTION_TYPES)[number];
 
+/**
+ * The execution actions a cloud chat dispatches (CAN-6339). Retry and the
+ * matrix controls wait for cloud recovery: the cloud runner serves no
+ * matrix control, and a cloud run that ended runs again only as a new run.
+ */
 export const CLOUD_PIPELINE_EXECUTION_TYPES = [
   'pipeline.execution_list',
   'pipeline.execution_get',
@@ -32,6 +41,7 @@ const executionStatusSchema = z.enum([
   'cancelled',
 ]);
 
+/** A persisted job or step id: no path separators or traversal syntax. */
 const runtimeIdentifierSchema = z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_-]*$/, {
   message:
     'identifiers must start with a letter or underscore and contain only letters, digits, underscores, and hyphens',
@@ -52,6 +62,10 @@ const pipelineExecutionActionBaseSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('pipeline.execution_list'),
     ...listFields,
+    /**
+     * `cloud` lists cloud runs on a host that also runs on this computer
+     * (CAN-6354); a cloud-only host lists cloud runs either way.
+     */
     runOn: z.enum(['local', 'cloud']).optional(),
   }),
   z.object({
@@ -104,7 +118,7 @@ const pipelineExecutionActionBaseSchema = z.discriminatedUnion('type', [
     type: z.literal('pipeline.execution_chain'),
     executionId: z.string(),
     pipelineId: z.string(),
-    inputs: pipelineInputsSchema.optional(),
+    inputs: z.record(z.string(), z.string()).optional(),
     repoId: z.string().optional(),
   }),
 ]);
@@ -112,6 +126,7 @@ const pipelineExecutionActionBaseSchema = z.discriminatedUnion('type', [
 export const RESUME_NEEDS_ANSWER_MESSAGE =
   'pipeline.execution_resume requires statusReasonIds or pauseResponses from the observed pause.';
 
+/** A pipeline execution action, as desktop chats have always parsed it. */
 export const pipelineExecutionActionSchema =
   pipelineExecutionActionBaseSchema.superRefine((action, context) => {
     if (

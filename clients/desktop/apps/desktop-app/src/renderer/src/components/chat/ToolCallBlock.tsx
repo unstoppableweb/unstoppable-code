@@ -30,10 +30,7 @@ import {
 import { AuthRecoveryCard } from './AuthRecoveryCard';
 import { readToolAuthRecoveryFailures } from './tool-auth-recovery';
 import { BotProposalToolCard } from './BotProposalToolCard';
-import { BotDecisionChatCard } from './BotDecisionChatCard';
 import { BotDecisionToolLine } from './BotDecisionToolLine';
-import { BotWorkToolLine } from './BotWorkToolLine';
-import { useDesktopBotWorkEnabled } from '@/lib/bots/bot-work-enabled';
 import { BotApprovalRowLine } from './BotApprovalRowLine';
 import { useBotApprovalRowsEnabled } from './bot-approval-rows';
 import { readBotApprovalRefusal } from '@canopy/desktop-shared/lib/bot-approvals';
@@ -43,9 +40,7 @@ import { readBotDecisionToolCall } from '@canopy/desktop-shared/lib/bot-decision
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { RoutineChangeToolLine } from './RoutineChangeToolLine';
 import {
-  readBotDecisionOpenToolCall,
   readBotProposalToolCall,
-  readBotWorkToolCall,
   readRoutineChangeToolCall,
 } from '@canopy/ui-shared/components/bots';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
@@ -57,6 +52,13 @@ import {
   WorkCardFoldContext,
 } from './work-card-stack';
 
+/**
+ * Desktop wrapper that composes the shared `ToolCallCard` primitive. The
+ * shared card owns the visual chrome (icon dispatch, expand/collapse, the
+ * opened input and output), while this wrapper supplies the desktop's rich
+ * label from `getToolDisplayInfo` and, for a large result, the full-output
+ * viewer in the output box's place.
+ */
 export const ToolCallBlock = memo(function ToolCallBlock({
   toolName,
   originChatTabId,
@@ -76,34 +78,44 @@ export const ToolCallBlock = memo(function ToolCallBlock({
   input: string;
   result?: ToolResult & { readonly outputIdentity?: ToolOutputIdentity };
   resolvedRecipient?: string;
+  /** True inside a Code Review sidecar chat — lets the shared plan/review
+   * comment tools (see `ToolDisplayScope`) pick up the code-flavored icon
+   * even for `RespondToComment`, whose raw name is identical in Plan
+   * Explore chats. */
   isCodeReviewChat?: boolean;
+  /** The step's identity; a turn summary lands on its row by this id. */
   toolUseId?: string;
+  /**
+   * True only when the owning turn is authoritatively settled. A call with
+   * no result then renders interrupted instead of a spinner. Inactivity or a
+   * disconnected stream alone never sets this.
+   */
   turnSettled?: boolean;
+  /** Replaces the row label derived from the tool name and input. */
   label?: ReactNode;
+  /**
+   * Explicit row status. Without one the card infers it from `result`, so a
+   * settled row that has no result must pass one to avoid a pending spinner.
+   */
   status?: ToolCallStatus;
-}): JSX.Element | null {
+}): JSX.Element {
   const forceExpanded = useContext(TranscriptSearchRevealContext);
   const fullOutputRef = useServedFullOutputRef(result?.fullOutputRef);
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const botModesEnabled = useFeatureFlagsStore((flags) =>
     flags.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopBotModes.key),
   );
-  const botDecisionsEnabled = useFeatureFlagsStore((flags) =>
-    flags.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopBotDecisions.key),
-  );
+  // A Bot's recorded decision (CAN-10156) shows as a Decided row; a failed
+  // or garbled call stays an ordinary tool row. `useBotDecisionRows` keeps
+  // the same calls on their own row when the turn folds.
   const decision = useMemo(
     () =>
       botModesEnabled ? readBotDecisionToolCall(toolName, input, result) : null,
     [botModesEnabled, input, result, toolName],
   );
-  const botWorkEnabled = useDesktopBotWorkEnabled();
-  const workCall = useMemo(
-    () =>
-      botWorkEnabled
-        ? readBotWorkToolCall(toolName, result, brand.tools.namespace)
-        : null,
-    [botWorkEnabled, result, toolName],
-  );
+  // A call the Bot's mode held for the person (CAN-10159) shows its
+  // "Waiting for you" row in its place: only on the first loaded call for
+  // that approval, and only once the chat's rows have it.
   const approvalRowsEnabled = useBotApprovalRowsEnabled();
   const approvalId = useMemo(
     () =>
@@ -115,6 +127,11 @@ export const ToolCallBlock = memo(function ToolCallBlock({
     approvalId,
     toolUseId,
   );
+  // Work a Bot started (a Task, chat, worktree or workflow run) shows as an
+  // inline work card in place of the tool row.
+  // In a turn, a later call for a task that already has a card folds into
+  // that card (CAN-10391): it shows as a tool row, and the first card shows
+  // what it added.
   const workCardFolds = useContext(WorkCardFoldContext);
   const workStart = useMemo(
     () =>
@@ -125,6 +142,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
       ),
     [botsEnabled, toolName, input, result, toolUseId, workCardFolds],
   );
+  // Clean rows stay colorless, including their opened output.
 
   const toolDisplayScope = {
     isCodeReview: isCodeReviewChat,
@@ -152,11 +170,15 @@ export const ToolCallBlock = memo(function ToolCallBlock({
       ? getSendMessageDisplayInfo(input, resolvedRecipient)
       : getToolDisplayInfo(
           toolName,
+          // A visual row names the title its promoted reference owns, through
+          // the same shared renderer the Portal uses.
           visualOwner
             ? JSON.stringify({ title: visualOwner.reference.title })
             : input,
           toolDisplayScope,
         );
+  // The agent secret tools read their result: "Provided 3 of 4", a
+  // command's exit and redactions, or "0600 · kept out of git".
   const displayLabel =
     label ??
     agentSecretToolRowLabel(
@@ -166,6 +188,9 @@ export const ToolCallBlock = memo(function ToolCallBlock({
     ) ??
     derivedLabel;
   const family = getToolFamilyFromName(toolName, toolDisplayScope, input);
+  // Code-graph tools keep their dedicated GraphIcon (from `getToolDisplayInfo`)
+  // rather than folding into the neutral branded app logo like other
+  // app-action tools.
   const displayIcon =
     isAppActionToolName(toolName, toolDisplayScope) &&
     !isCodeGraphToolName(toolName, toolDisplayScope) ? (
@@ -182,7 +207,8 @@ export const ToolCallBlock = memo(function ToolCallBlock({
         ...(result.interruption ? { interruption: result.interruption } : {}),
       })
     : turnSettled
-      ? interruptedToolCallResult()
+      ? // The owning turn settled with no result recorded for this call.
+        interruptedToolCallResult()
       : null;
   const authRecoveryFailures = readToolAuthRecoveryFailures(toolName, result);
   const botProposalId = readBotProposalToolCall(
@@ -197,18 +223,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
     result,
     brand.tools.namespace,
   );
-  const openedDecisionId =
-    botsEnabled && botDecisionsEnabled
-      ? readBotDecisionOpenToolCall(
-          toolName,
-          input,
-          result,
-          brand.tools.namespace,
-        )
-      : null;
-  const actionCard = openedDecisionId ? (
-    <BotDecisionChatCard decisionId={openedDecisionId} />
-  ) : botProposalId ? (
+  const botProposalCard = botProposalId ? (
     <BotProposalToolCard proposalId={botProposalId} chatId={originChatTabId} />
   ) : routineChange ? (
     <RoutineChangeToolLine call={routineChange} chatId={originChatTabId} />
@@ -221,20 +236,6 @@ export const ToolCallBlock = memo(function ToolCallBlock({
   }
   if (approvalView !== null && originChatTabId !== undefined) {
     return <BotApprovalRowLine chatId={originChatTabId} view={approvalView} />;
-  }
-  if (workCall !== null) {
-    if (
-      workCall.kind === 'list' ||
-      (workCall.kind === 'suggest' && !workCall.granted)
-    )
-      return null;
-    return (
-      <BotWorkToolLine
-        call={workCall}
-        toolUseId={toolUseId}
-        chatId={originChatTabId}
-      />
-    );
   }
   if (decision !== null && toolUseId !== undefined) {
     return (
@@ -265,6 +266,8 @@ export const ToolCallBlock = memo(function ToolCallBlock({
       />
     ) : null;
   if (result && toolResult && outputIdentity) {
+    // A large result: the same opened body, with the full-output viewer in
+    // the output box's place.
     return (
       <>
         <ToolCallCard
@@ -294,7 +297,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
           }
         />
         {authRecoveryCard}
-        {actionCard}
+        {botProposalCard}
       </>
     );
   }
@@ -330,6 +333,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
         status={status}
         input={displayInput}
         result={toolResult}
+        // A visual row offers its source in place of the raw input.
         expandedAction={
           visualOwner ? (
             <ChatVisualSourceButton owner={visualOwner} />
@@ -337,7 +341,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
         }
       />
       {authRecoveryCard}
-      {actionCard}
+      {botProposalCard}
     </>
   );
 });

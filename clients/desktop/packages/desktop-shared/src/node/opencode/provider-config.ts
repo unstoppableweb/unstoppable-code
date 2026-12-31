@@ -47,6 +47,7 @@ function mergeSettings(previous: unknown, next: unknown): unknown {
   );
 }
 
+/** Read provider settings only; native plugins/MCP/agents never escape host selection. */
 export async function readOpenCodeProviderConfig(
   env: NodeJS.ProcessEnv,
 ): Promise<Record<string, unknown>> {
@@ -88,6 +89,8 @@ export async function readOpenCodeProviderConfig(
           ? mergeSettings(result[key], normalized)
           : normalized;
     }
+    // Native v2 provider restrictions belong to model discovery. Tool and
+    // integration policy remains owned by the host's selected capabilities.
     if (Array.isArray(parsed.policies)) {
       const entries: unknown[] = parsed.policies;
       const policies = entries.filter(

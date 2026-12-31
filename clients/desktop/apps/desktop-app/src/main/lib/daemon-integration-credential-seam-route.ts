@@ -1,3 +1,18 @@
+/**
+ * Lane 7 slice 7.9j (CAN-9913): Integration credential write route for the
+ * Lane 7 seam. Returned by `createIntegrationCredentialDaemonRoute` and
+ * registered under DAEMON_DOMAIN_IDS.integrationCredential. Callers that
+ * resolve the route via getDaemonDomainRoute get this object; they call its
+ * methods directly and receive typed errors — no silent in-process fallback
+ * when the route is on.
+ *
+ * The daemon vault is the authoritative store; Electron main acts as a
+ * forwarding proxy for credential.set and credential.clear. Both ops require
+ * `core.integration.write`, which every desktop-peer session holds.
+ *
+ * win32: true — Windows main is the proven peer since CAN-5771 D19.
+ */
+
 import { CanopyClientError } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
@@ -22,6 +37,7 @@ import {
 } from '../canopy-runtime/electron-daemon-access';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 
+/** Which hosts forward integration credential writes to the daemon vault. All OS — win32 proven peer since CAN-5771 D19. */
 export const DAEMON_INTEGRATION_CREDENTIAL_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -48,6 +64,10 @@ export interface IntegrationCredentialDaemonRoute {
 
 const owner = new AbortController();
 
+/**
+ * The session itself, for a stream main keeps open across daemon restarts
+ * (the shared-run comment events, CAN-10301 A2): its lease reconnects.
+ */
 export async function getIntegrationCredentialSession(): Promise<
   ElectronDaemonSession<ElectronDaemonClient>
 > {
@@ -127,6 +147,11 @@ export async function runOnDaemon<T>(
   }
 }
 
+/**
+ * Returns the integration credential daemon route when this platform is
+ * selected, or null on ineligible platforms (CAN-9913 PR 7.9j).
+ * Called by the Lane 7 cutover factory.
+ */
 export function createIntegrationCredentialDaemonRoute(): IntegrationCredentialDaemonRoute | null {
   try {
     if (!DAEMON_INTEGRATION_CREDENTIAL_PLATFORMS[hostPlatformOperatingSystem()])

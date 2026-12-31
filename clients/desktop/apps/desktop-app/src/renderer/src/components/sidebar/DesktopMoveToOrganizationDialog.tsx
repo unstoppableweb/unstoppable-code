@@ -12,6 +12,11 @@ import {
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
+/**
+ * Desktop host for the shared Move to organization dialog. Mounted once by the
+ * sidebar host; the three menu entry points open it through the store. Its own
+ * subscriptions keep the sidebar from re-rendering on dialog state.
+ */
 export function DesktopMoveToOrganizationDialog(): JSX.Element | null {
   const { target, busy, error } = useMoveToOrganizationModalStore(
     useShallow((state) => ({
@@ -33,6 +38,8 @@ export function DesktopMoveToOrganizationDialog(): JSX.Element | null {
     [workspaceContext.organizations],
   );
 
+  // The picker reads live state: when the project leaves Personal, the
+  // context changes, or the last organization goes, an idle dialog closes.
   useEffect(() => {
     if (workspaceId === undefined || busy) return;
     if (!canMoveToOrganization(workspaceId)) closeMoveToOrganizationModal();
@@ -40,6 +47,8 @@ export function DesktopMoveToOrganizationDialog(): JSX.Element | null {
 
   const open =
     target !== null && project !== undefined && organizations.length > 0;
+  // Opened from a sidebar menu or App Advisor, with no navigable route: this
+  // modal has no NavigationPage or navigation.go_to_page target.
   useCurrentUiStateReporter(
     'moveToOrganization.modal',
     open && workspaceId !== undefined
@@ -57,6 +66,7 @@ export function DesktopMoveToOrganizationDialog(): JSX.Element | null {
   }
   return (
     <MoveProjectToOrganizationDialog
+      // A new target starts from a fresh pick.
       key={target.workspaceId}
       projectName={project.name}
       organizations={organizations}

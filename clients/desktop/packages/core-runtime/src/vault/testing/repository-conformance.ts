@@ -18,11 +18,13 @@ function check(condition: boolean, message: string): asserts condition {
   if (!condition) throw new VaultConformanceFailure(message);
 }
 function equal(actual: unknown, expected: unknown, message: string): void {
+  // DTOs may cross a VM/adapter boundary; compare fields, not realm prototypes.
   check(
     isDeepStrictEqual(structuredClone(actual), structuredClone(expected)),
     message,
   );
 }
+/** A failed mutation: kind and ref, at most the closed step/io diagnostic. */
 function failureKeysOnly(result: object): boolean {
   const keys = Object.keys(result);
   return (
@@ -95,6 +97,7 @@ async function closed(
   );
 }
 
+/** Required fault scenarios run on every adapter; no opt-out that silently skips them. */
 export function runVaultRepositoryConformance(
   t: VaultConformanceTestApi,
   makeSubject: () =>
@@ -127,6 +130,7 @@ export function runVaultRepositoryConformance(
           },
         });
       } finally {
+        // A failed assertion must not strand an adapter's in-flight disposal.
         for (const gate of Array.from(holds))
           gate.release({ kind: 'unavailable' });
         await subject.dispose?.();

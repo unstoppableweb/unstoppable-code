@@ -22,17 +22,13 @@ import type {
   CanopyDispatcherStreamHandlerMap,
   CanopyHandlerContext,
 } from '../../runtime/types';
-import { mayCancelOperation } from './cancel-rights';
 import {
   OperationLedgerError,
   OperationLedgerRefusedError,
 } from './ledger/errors';
 import type { OperationLedgerEvent } from './ledger/ledger';
 import type { RemoteOperationService } from './remote';
-import {
-  OperationOwnerCancelUnavailableError,
-  type OperationService,
-} from './service';
+import type { OperationService } from './service';
 
 type OperationQueryHandlers = Pick<
   CanopyQueryHandlerMap<CanopyHandlerContext>,
@@ -78,6 +74,7 @@ function snapshotRequired(): CanopyOperationError {
   });
 }
 
+/** Ledger and service failures as the operation's declared errors. */
 function translate(error: unknown): unknown {
   if (error instanceof OperationLedgerRefusedError) {
     const operationId = error.details.operationId;
@@ -109,8 +106,6 @@ function translate(error: unknown): unknown {
   }
   if (error instanceof OperationLedgerError)
     return canopyUnavailableError('Operation records are unavailable.');
-  if (error instanceof OperationOwnerCancelUnavailableError)
-    return canopyUnavailableError(error.message);
   return error;
 }
 
@@ -122,6 +117,11 @@ async function translated<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * List cursors name the last item served: `[createdAt, operationId]`. A
+ * cursor only positions a page; it grants nothing, since every reader sees
+ * every record.
+ */
 function encodeCursor(after: {
   createdAt: string;
   operationId: string;
@@ -184,6 +184,12 @@ function toItem(
   };
 }
 
+/**
+ * The `core.operation.*` handlers over the operation service. Params arrive
+ * validated and authorized by the dispatcher; every caller with the read
+ * grant sees every record, as every client of one local core is the same
+ * principal.
+ */
 export function createCoreOperationHandlers(
   service: OperationService,
 ): CoreOperationHandlers {
@@ -222,20 +228,24 @@ export function createCoreOperationHandlers(
     },
     instructions: {
       'core.operation.cancel': (params, context) =>
-        translated(async () => {
-          const operation = await service.get(params.operationId);
-          if (!operation || !mayCancelOperation(context.caller, operation.kind))
-            throw notFound(params.operationId);
-          return service.cancel(params.operationId, {
+        translated(() =>
+          service.cancel(params.operationId, {
             reason: params.reason,
             requestedBy: context.caller.principalId,
             ...(params.expectedRevision !== undefined
               ? { expectedRevision: params.expectedRevision }
               : {}),
-          });
-        }),
+          }),
+        ),
     },
     streams: {
+      /*
+       * Durable lifecycle events at the ledger's own cursors, so a client
+       * resumes after a reconnect or a restart from its last cursor. A
+       * client that falls behind the buffer is ended and resumes from its
+       * last cursor; no terminal event is dropped. Closing the stream
+       * releases only this subscription.
+       */
       'core.operation.events': async (
         params,
         context,
@@ -260,6 +270,8 @@ export function createCoreOperationHandlers(
           else deliver(event);
         });
         let last = cursor ? cursor.sequence : ledger.eventsHead();
+        // The sink refuses items once the stream has ended, including when
+        // a slow client overflows its buffer; nothing more is read for it.
         let ended = false;
         const deliver = (event: OperationLedgerEvent): void => {
           if (ended || event.sequence <= last) return;
@@ -301,6 +313,13 @@ function listQuery(
   };
 }
 
+/**
+ * The `core.operation.*` handlers of an owner whose ledger another process
+ * holds (CAN-6986 L3): reads and events come from the ledger over the owner
+ * connection, at the ledger's own cursors, and a cancellation is applied by
+ * the owning domain here, so the window's and Remote Control's cancels keep
+ * going through this process.
+ */
 export function createRemoteCoreOperationHandlers(
   service: RemoteOperationService,
 ): CoreOperationHandlers {

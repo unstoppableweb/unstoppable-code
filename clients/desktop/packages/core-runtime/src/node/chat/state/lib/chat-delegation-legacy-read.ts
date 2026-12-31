@@ -15,11 +15,13 @@ import { isDelegationChildRow } from '../../storage/chat-transcript-log';
 
 type DelegationTarget = Extract<TranscriptTarget, { kind: 'delegation' }>;
 
+/** A card selected evidence that is absent, rather than a known empty run. */
 export class MissingDelegationTranscriptSourceError extends Error {
   public override readonly name = 'MissingDelegationTranscriptSourceError';
   public readonly code = 'missing_source';
 
   public constructor(public readonly source: 'chat-log-v1' | 'chat-stream-v2') {
+    // Preserve the existing dispatcher not-found classification.
     super('Unknown child stream');
   }
 }
@@ -30,6 +32,7 @@ export interface LegacyDelegationRead {
   readonly runTruncated?: true;
 }
 
+/** Select the exact generation's card, never a broker record or another run. */
 export function delegationReadCard(
   target: DelegationTarget,
   rows: readonly PersistedChatMessage[],
@@ -45,6 +48,11 @@ export function delegationReadCard(
   return undefined;
 }
 
+/**
+ * Read only the card-selected legacy evidence. No writer, registry, recovery or
+ * index is opened here. The digest includes the source and all retained fields,
+ * including lone UTF-16 code units (JSON escapes them without replacement).
+ */
 export async function readLegacyDelegation(
   target: DelegationTarget,
   card: Pick<
@@ -81,10 +89,13 @@ export async function readLegacyDelegation(
     rows,
   });
   const digest = createHash('sha256').update(serialized).digest('hex');
+  // Existing portable read cursors carry safe integer revisions. A 52-bit
+  // content/source fingerprint pins legacy revisions without writing an index.
   const revision = Number.parseInt(digest.slice(0, 13), 16);
   return {
     rows,
     ...(runTruncated ? { runTruncated: true } : {}),
+    // Read-local metadata only: never published as a registered stream.
     descriptor: {
       version: 1,
       target,

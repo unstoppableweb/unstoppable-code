@@ -36,6 +36,10 @@ export interface DaemonArchiveRestoredTo {
   readonly createdAt?: string;
 }
 
+/**
+ * Validated archived container manifest record preserved across lock/unlock
+ * and restore updates without dropping version-specific fields.
+ */
 export interface DaemonArchivedContainerManifestRecord {
   readonly version: 1 | 2 | 3;
   readonly kind: 'worktree' | 'work-entry';
@@ -55,6 +59,11 @@ export interface DaemonArchivedContainerManifestRecord {
   readonly [key: string]: unknown;
 }
 
+/**
+ * Port invoked by `core.archive.container.restore` once the daemon owns
+ * `archived_containers` and the host Git / multi-repo worktree restoration
+ * steps (#14621, #14790) are wired in.
+ */
 export interface DaemonArchiveRestoreEffectPort {
   readonly restoreWorktree?: (input: {
     readonly manifest: DaemonArchivedContainerManifestRecord;
@@ -76,13 +85,24 @@ export interface DaemonArchiveRestoreEffectPort {
 }
 
 export interface DaemonArchiveWritesOptions {
+  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
+  /** Clock used for lock timestamps and expiry checks; `Date.now` by default. */
   readonly now?: () => number;
+  /** Storage ownership rows governing `archived_containers` single-writer admission. */
   readonly ownership?: readonly StorageOwnershipRow[];
+  /** Optional restore execution ports for worktree / work-entry containers. */
   readonly restoreEffects?: DaemonArchiveRestoreEffectPort;
+  /**
+   * Optional reader of the destination workspace's current W5 worktree-list
+   * revision for `core.archive.container.restore` optimistic concurrency.
+   * When omitted, any non-zero `expectedRevision` is refused as
+   * `capability_unavailable` (`unsupported: ['expectedRevision']`).
+   */
   readonly readWorktreeListRevision?: (
     workspaceId: string,
   ) => Promise<number | null>;
+  /** Optional callback after `container.json` commits on disk. */
   readonly onContainerUpdated?: (
     workspaceId: string,
     archiveId: string,
@@ -200,6 +220,10 @@ function toSummary(
 function assertArchiveContainerWriteAdmitted(
   ownership: readonly StorageOwnershipRow[],
 ): void {
+  // Single-writer guard: `evaluateStorageWrite` admits `daemon` only once
+  // `archived_containers` transitions from `legacy` to `daemon`. While Electron
+  // main remains the single writer of `container.json`, every daemon write
+  // fails closed before touching disk.
   const decision = evaluateStorageWrite(
     'archived_containers',
     'daemon',
@@ -285,6 +309,13 @@ function restoredScopeFor(
   };
 }
 
+/**
+ * Daemon-side `core.archive.container.update` and `core.archive.container.restore`
+ * host over `<dataRoot>/workspaces/<workspaceId>/archived-containers/<archiveId>/container.json`.
+ *
+ * Enforces `archived_containers` single-writer admission (`evaluateStorageWrite`),
+ * per-container serialization, symlink confinement, and atomic manifest commits.
+ */
 export function createDaemonArchiveWriteHost(
   options: DaemonArchiveWritesOptions,
 ): CoreArchiveWriteHost {
@@ -445,6 +476,9 @@ export function createDaemonArchiveWriteHost(
       assertArchiveContainerWriteAdmitted(ownership);
       const { workspaceId, archiveId, expectedRevision } = request;
       return withContainerLock(workspaceId, archiveId, async () => {
+        // CoreArchiveContainerRestoreErrorSchema declares `code` as optional
+        // without `core.archive.container.notFound`, so missing containers on
+        // the restore path emit a code-free `not_found`.
         const manifestPath = await resolveConfinedManifestPath(
           workspaceId,
           archiveId,
@@ -570,6 +604,10 @@ export function createDaemonArchiveWriteHost(
   };
 }
 
+/**
+ * Runtime module composing `core.archive.container.update` and
+ * `core.archive.container.restore` on `core-daemon`.
+ */
 export function createDaemonArchiveWritesModule(
   options: DaemonArchiveWritesOptions,
 ): RuntimeModule {

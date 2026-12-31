@@ -28,6 +28,7 @@ import {
 
 const EMPTY_KEYS: ReadonlySet<string> = new Set();
 
+/** Selected servers still waiting on Sign in or Reconnect. */
 export function mcpServersNeedingSignIn<T extends McpServersSectionItem>(
   servers: readonly T[],
 ): T[] {
@@ -47,10 +48,17 @@ function sameKeys(
 }
 
 export interface McpSignInStripRows<T extends McpServersSectionItem> {
+  /** The strip's rows, in the host's order. */
   readonly rows: T[];
+  /** Rows still waiting on sign-in; the strip hides when this is empty. */
   readonly pending: T[];
 }
 
+/**
+ * A row joins the strip while it needs sign-in and stays, reading Signed in,
+ * once it connects, so the user sees each sign-in land. Rows leave with the
+ * selection, and the whole set clears once nothing is left to sign in.
+ */
 export function useMcpSignInStripRows<T extends McpServersSectionItem>(
   servers: readonly T[],
 ): McpSignInStripRows<T> {
@@ -98,14 +106,26 @@ function stripRow(server: McpServersSectionItem): McpServersSectionItem {
 }
 
 export interface McpSignInStripProps {
+  /**
+   * The selected servers that sign in, in display order, whatever their
+   * state. The strip shows while any of them needs sign-in.
+   */
   readonly servers: readonly McpServersSectionItem[];
   readonly connectingKey?: string | null;
   readonly onConnect: (server: McpServersSectionItem) => void;
+  /** Stops waiting on a row's pending sign-in. */
   readonly onCancelSignIn?: (server: McpServersSectionItem) => void;
+  /** Host-owned content under a row: token or OAuth app prompts, errors. */
   readonly renderRowExtra?: (server: McpServersSectionItem) => ReactNode;
   readonly rowExtraLayout?: McpServersSectionBodyProps['rowExtraLayout'];
+  /** A failure with no row to sit on, shown under the summary. */
   readonly notice?: ReactNode;
+  /** Opt-in gap after and between margin-free notices; the summary keeps its existing boundary. */
   readonly noticeGap?: SpaceRole;
+  /**
+   * The summary line for the rows still waiting, in display order. Defaults
+   * to {@link mcpSignInSummary} of their names.
+   */
   readonly summary?: (pending: readonly McpServersSectionItem[]) => string;
   readonly getRowNavigation?: McpServersSectionBodyProps['getRowNavigation'];
   readonly getRowSettings?: McpServersSectionBodyProps['getRowSettings'];
@@ -115,6 +135,14 @@ export interface McpSignInStripProps {
   readonly dataTestId?: string;
 }
 
+/**
+ * Hangs from a new task's composer, the way the desktop project selector sits
+ * on top of it: the attached MCP servers that still need sign-in, each with
+ * the MCP Servers card's row and its Sign in or Reconnect. The 16px inset
+ * meets the composer's flat bottom edge, past its corner radius. It only
+ * prompts. Send stays available, and a server left signed out behaves as it
+ * does in a chat.
+ */
 export function McpSignInStrip({
   servers,
   connectingKey = null,

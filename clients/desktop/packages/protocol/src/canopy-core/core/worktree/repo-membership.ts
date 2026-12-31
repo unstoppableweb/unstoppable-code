@@ -57,6 +57,10 @@ export const CoreWorktreeRepoMembershipErrorSchema =
     retry: CanopyQueryRetryDirectiveSchema,
   });
 
+/**
+ * Multi-repo worktree member checkout add and remove operations hosted on
+ * `core-daemon` for the launching desktop's proven peer (CAN-9912).
+ */
 export const CORE_WORKTREE_REPO_MEMBERSHIP_INSTRUCTIONS = {
   'core.worktree.repo.add': defineCanopyInstruction({
     plane: 'core',

@@ -25,7 +25,6 @@ import { createW5RecordImageReaders } from '../w5/record-image-repositories';
 import { w5RecordPathFor, w5RecordTargetFor } from '../w5/record-port/contract';
 import { WorkspaceIndexUnreadableError } from '../w5/workspace-index-repository';
 import type { WorkspaceManifestRead } from '../w5/workspace-manifest-repository';
-import { DAEMON_HOOK_SETTINGS_PEER_GRANT } from '../w5/workspace-metadata/hook-settings-module';
 import {
   ScriptHookSettingsRefusedError,
   type ScriptHookSettingsRefusal,
@@ -67,15 +66,47 @@ import {
 import { conductorReader } from './conductor-json';
 import { normalizeLegacyScriptFields } from './legacy-script-fields';
 
+/*
+ * CAN-7973 / CAN-9907: the daemon's host for `core.script.definition.*` across
+ * project, workspace-root and workspace-repo targets on both effective and
+ * local layers. It reads the same sources as the desktop host
+ * (apps/desktop-app main lib script-definition-host.ts and script-resolver.ts)
+ * and ranks them with the same core policy, so both answer alike. Changes go
+ * through the daemon's hosted W5 settings command over the same commit log,
+ * and `layer: 'local'` reads revisions from the W5 commit-log port.
+ */
+
 export interface DaemonScriptDefinitionsHostOptions {
+  /** The canonical data root the daemon serves. */
   dataRoot: string;
   canopyJson: CanopyJsonSourcePort;
+  /**
+   * The reference checkout of a configured source path: the work tree of its
+   * Git common directory. Without it, or when it fails, the configured path.
+   */
   repoRoot?: (sourceRepoPath: string) => Promise<string>;
+  /**
+   * Confined W5 record-store capture for index and manifest reads (symlink
+   * rejection on POSIX, handle confinement on Windows).
+   */
   capture?: W5CommitLogHostPort['capture'];
+  /**
+   * Reads the W5 workspace revision before a `layer: 'local'` read, so changes
+   * planned from it can supply `expectedRevision`.
+   */
   readRevision?: W5CommitLogHostPort['revision'];
+  /**
+   * The daemon's hosted `core.workspace.scripts.update`, once its W5 host has
+   * handed it out. Without it a change is `capability_unavailable`.
+   */
   updateScripts?: () => CoreWorkspaceMetadataHost['updateScripts'] | undefined;
 }
 
+/**
+ * A canopy.json the daemon could not read or validate. It keeps the desktop's
+ * message and is declared as `core.script.configurationUnavailable`, so the
+ * path and reason reach a peer instead of a fixed internal error.
+ */
 export class DaemonScriptConfigurationError extends Error {
   constructor(message: string) {
     super(message);
@@ -83,6 +114,7 @@ export class DaemonScriptConfigurationError extends Error {
   }
 }
 
+/** The workspace has no repository with this id. */
 export class DaemonScriptRepoNotFoundError extends Error {
   constructor(workspaceId: string, repoId: string) {
     super(`Repo ${repoId} not found in project ${workspaceId}`);
@@ -90,6 +122,7 @@ export class DaemonScriptRepoNotFoundError extends Error {
   }
 }
 
+/** No single-repo project exists with this id. */
 export class DaemonScriptProjectNotFoundError extends Error {
   constructor() {
     super('Project not found.');
@@ -105,12 +138,12 @@ interface SingleRepoProjectView {
 
 interface WorkspaceRepoView {
   readonly id: string;
-  readonly name: string;
   readonly repoPath: string;
   readonly scripts: ScriptSourceMap | undefined;
 }
 
 interface WorkspaceConfigView {
+  /** The directory, inside the workspace directory, holding its checkouts. */
   readonly checkoutRoot: string;
   readonly sourceRepoPath: string | undefined;
   readonly scripts: ScriptSourceMap | undefined;
@@ -128,24 +161,6 @@ interface RepoContext {
 interface ResolutionPaths {
   readonly workspaceRootPath?: string;
   readonly repoPath?: string;
-}
-
-export type DaemonScriptWorkspace =
-  | { readonly kind: 'project' }
-  | {
-      readonly kind: 'workspace';
-      readonly repos: readonly { readonly id: string; readonly name: string }[];
-    };
-
-export interface DaemonScriptDefinitionsHost extends CoreScriptDefinitionsHost {
-  readWorkspace(workspaceId: string): Promise<DaemonScriptWorkspace>;
-  resolveIn(
-    target: CoreScriptTarget,
-    paths: {
-      readonly workspaceRootPath: string;
-      readonly repoPath?: string;
-    },
-  ): Promise<ResolvedScriptMap>;
 }
 
 const EMPTY_CONFIG: WorkspaceConfigView = {
@@ -169,12 +184,12 @@ function normalizeRepo(repo: unknown): WorkspaceRepoView | null {
     return null;
   return {
     id: repo.id,
-    name: repo.name,
     repoPath: repo.repoPath,
     scripts: normalizeLegacyScriptFields(repo),
   };
 }
 
+/** The fields of the desktop's normalized workspace config that scripts read. */
 function workspaceConfigView(read: WorkspaceManifestRead): WorkspaceConfigView {
   if (read.authority !== 'ok') return EMPTY_CONFIG;
   const { document } = read;
@@ -236,7 +251,7 @@ function scriptsOf(
 
 export function createDaemonScriptDefinitionsHost(
   options: DaemonScriptDefinitionsHostOptions,
-): DaemonScriptDefinitionsHost {
+): CoreScriptDefinitionsHost {
   const { dataRoot, canopyJson } = options;
   const workspacesRoot = join(dataRoot, 'workspaces');
 
@@ -393,6 +408,7 @@ export function createDaemonScriptDefinitionsHost(
       : undefined;
   }
 
+  /** The first existing candidate; an invalid one refuses with its message. */
   async function readCanopyJson(
     dirPath: string,
   ): Promise<CanopyJsonScriptsView | null> {
@@ -578,37 +594,6 @@ export function createDaemonScriptDefinitionsHost(
   }
 
   return {
-    async readWorkspace(workspaceId) {
-      const indexRead = await index.read();
-      const entry =
-        indexRead.authority === 'unreadable'
-          ? undefined
-          : indexRead.entries.find(({ id }) => id === workspaceId);
-      if (entry?.type === 'single-repo') return { kind: 'project' };
-      if (entry?.type !== 'multi-repo')
-        throw new ScriptHookSettingsRefusedError(
-          'configuration-unavailable',
-          "This project's scripts couldn't be read.",
-        );
-      const { repos } = await readConfig(workspaceId);
-      return {
-        kind: 'workspace',
-        repos: repos.map(({ id, name }) => ({ id, name })),
-      };
-    },
-    async resolveIn(target, paths) {
-      switch (target.kind) {
-        case 'project':
-          return resolveProject(
-            await readSingleRepoProject(target.workspaceId),
-            paths.workspaceRootPath,
-          );
-        case 'workspace-root':
-          return resolveRoot(target.workspaceId, paths);
-        case 'workspace-repo':
-          return resolveRepo(target.workspaceId, target.repoId, paths);
-      }
-    },
     async resolve(target) {
       switch (target.kind) {
         case 'project': {
@@ -629,6 +614,8 @@ export function createDaemonScriptDefinitionsHost(
       if (target.kind === 'project') {
         return (await readSingleRepoProject(target.workspaceId)).scripts;
       }
+      // The settings writer refuses a manifest it can't read, so a read that
+      // plans a change refuses it too instead of reporting no settings.
       const read = await manifests.read(target.workspaceId);
       if (read.authority !== 'ok') {
         throw new ScriptHookSettingsRefusedError(
@@ -729,26 +716,11 @@ export function createDaemonScriptDefinitionsHost(
   };
 }
 
-const UPSERT = 'core.script.definition.upsert';
-const DELETE = 'core.script.definition.delete';
-
-const HOSTED_WRITE_DEFINITIONS = {
-  [UPSERT]: {
-    ...CORE_SCRIPT_DEFINITION_INSTRUCTIONS[UPSERT],
-    requiredGrants: [
-      ...CORE_SCRIPT_DEFINITION_INSTRUCTIONS[UPSERT].requiredGrants,
-      DAEMON_HOOK_SETTINGS_PEER_GRANT,
-    ] as const,
-  },
-  [DELETE]: {
-    ...CORE_SCRIPT_DEFINITION_INSTRUCTIONS[DELETE],
-    requiredGrants: [
-      ...CORE_SCRIPT_DEFINITION_INSTRUCTIONS[DELETE].requiredGrants,
-      DAEMON_HOOK_SETTINGS_PEER_GRANT,
-    ] as const,
-  },
-};
-
+/**
+ * `core.script.definition.*` over `host` as a graph module. Upsert and delete
+ * are served only with `writes`, when the daemon hosts the W5 settings
+ * command; otherwise a peer gets `capability_unavailable` for them.
+ */
 export function createCoreScriptDefinitionModule(
   host: CoreScriptDefinitionsHost,
   { writes }: { writes: boolean },
@@ -770,7 +742,7 @@ export function createCoreScriptDefinitionModule(
     plane: 'core',
     definitions: {
       queries: CORE_SCRIPT_DEFINITION_QUERIES,
-      instructions: HOSTED_WRITE_DEFINITIONS,
+      instructions: CORE_SCRIPT_DEFINITION_INSTRUCTIONS,
       streams: {},
     },
     handlers: { queries, instructions, streams: {} },

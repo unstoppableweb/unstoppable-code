@@ -3,8 +3,16 @@ import { readDisplayAccount } from '@/lib/mountReads';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 
+// Re-export the shared single-source-of-truth predicate so renderer callers can
+// import both the pure check and the hook from one module.
 export { isGuestAccount };
 
+/**
+ * Tracks whether the saved Canopy Cloud credential is a guest, for surfaces
+ * rendered outside the account section. Re-reads whenever a sign-in / sign-out
+ * elsewhere broadcasts `CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT`. Guarded so
+ * components rendered in tests without the preload API do not crash.
+ */
 export function useIsGuestCredential(): boolean {
   const resolved = useGuestCredentialState();
   const [lastKnownGuest, setLastKnownGuest] = useState(false);
@@ -14,6 +22,7 @@ export function useIsGuestCredential(): boolean {
   return resolved ?? lastKnownGuest;
 }
 
+/** Keeps an unresolved account read distinct from a confirmed non-guest. */
 export function useGuestCredentialState(): boolean | undefined {
   const [isGuest, setIsGuest] = useState<boolean | undefined>(undefined);
 

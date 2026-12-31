@@ -6,10 +6,27 @@ export interface BrowserProfileBadgeProps {
   name: string;
   color?: string;
   unavailable?: boolean;
+  /**
+   * Applied to the wrapper. Placement and truncation width only: the label
+   * ink, dot geometry, and gap stay owned here so every surface that shows a
+   * profile renders the same mark.
+   */
   className?: string;
+  /**
+   * Drops the native `title`. Only for a caller that already wraps the badge
+   * in a richer tooltip carrying the same name — the browser bar's picker
+   * trigger — where the two would otherwise stack on one hover.
+   */
   titleSuppressed?: boolean;
 }
 
+/**
+ * A profile's color dot on its own, for a Settings row that leads with it:
+ * pass it as the row's `SettingsMarkLabel` mark, so the dot sits centered in
+ * the 16px mark column, in line with the icons of the rows around it, and
+ * the name starts where their labels start. `BrowserProfileBadge` draws the
+ * same dot beside the name everywhere else.
+ */
 export function BrowserProfileDot({
   color,
 }: {
@@ -27,6 +44,14 @@ export function BrowserProfileDot({
   );
 }
 
+/**
+ * Profile identity mark: a color dot plus the profile name.
+ *
+ * The dot is the one place a user-chosen color reaches the interface. It is a
+ * fixed 8px disc that never carries text, so an arbitrary hue cannot create a
+ * contrast failure the way tinted copy or a tinted surface would. When no
+ * color is set the dot falls back to the accent role rather than to a literal.
+ */
 export function BrowserProfileBadge({
   name,
   color,
@@ -34,6 +59,10 @@ export function BrowserProfileBadge({
   className = '',
   titleSuppressed = false,
 }: BrowserProfileBadgeProps): JSX.Element {
+  // The label truncates wherever it is placed, so the full text has to stay
+  // reachable on hover. It titles what is actually shown: an unavailable
+  // profile reads "Unavailable profile" deliberately, and the tooltip must
+  // not be the one place its real name resurfaces.
   const label = unavailable ? 'Unavailable profile' : name;
   return (
     <span
@@ -63,6 +92,9 @@ export function BrowserProfilePermissions({
   onEnableChange,
   onClearChange,
 }: BrowserProfilePermissionsProps): JSX.Element {
+  // Rows of the host's settings group: each permission is its own row. A
+  // task profile is always open to its task's agents, so that row is left
+  // out instead of shown as a switch nobody can turn.
   return (
     <>
       {task ? null : (

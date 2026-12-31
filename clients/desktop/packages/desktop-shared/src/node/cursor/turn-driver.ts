@@ -1,30 +1,12 @@
-import {
-  getBundledRtkBinaryPath,
-  getEnhancedEnv,
-  getRtkManagedEnv,
-} from '@canopy/execution-engine/pipelines/config-paths';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
-import type {
-  McpServer,
-  PromptSuggestion,
-  SessionConfigOption,
-} from '@agentclientprotocol/sdk/unstable';
+import type { McpServer, SessionConfigOption } from '@agentclientprotocol/sdk';
 import type { CursorReportedUsage } from '@canopy/agent-transcript/lib/cursor-usage';
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
+import type { CanopyInjectedToolKey } from '@canopy/execution-engine/lib/canopy-injected-tools';
 import {
-  createPreviewVisualTracker,
-  projectPreviewVisualResult,
-} from '../../lib/preview-visual-projection';
-import {
-  CANOPY_INJECTED_TOOL_REGISTRY,
-  type CanopyInjectedToolKey,
-} from '@canopy/execution-engine/lib/canopy-injected-tools';
-import {
-  cursorCanopyMcpServerNames,
-  type CursorCanopyToolSurface,
   parseCursorMcpToolCall,
   resolveCursorCanopyToolKey,
   type CursorMcpToolCall,
@@ -38,12 +20,7 @@ import {
   type CursorConfigSet,
 } from '@canopy/execution-engine/lib/cursor-thinking';
 import { AcpClientError, connectAcp, type AcpClient } from '../acp';
-import { acpPromptSuggestionText } from '../acp/prompt-suggestions';
-import {
-  CURSOR_LOGIN_EXPIRED_MESSAGE,
-  isCursorLoginRefusal,
-  isTransientAcpFailure,
-} from './acp-failure';
+import { isTransientAcpFailure } from './acp-failure';
 import {
   CursorEventProjection,
   CursorProjectionLimitError,
@@ -78,6 +55,9 @@ function isEmptyRecord(value: unknown): boolean {
   return isRecord(value) && Object.keys(value).length === 0;
 }
 
+// Cursor's ACP adapter identifies native diagnostics with a read announcement,
+// a paths array, and an aggregate result. MCP calls have a different input.
+// Only completion of that specific invocation is trusted; it creates no grant.
 function isNativeLintReport(
   title: string | undefined,
   input: unknown,
@@ -129,6 +109,9 @@ function hookSpawnFailureMessage(output: unknown): string | undefined {
     output.error.length > 16_384
   )
     return undefined;
+  // This is diagnostic evidence only, never approval evidence. Keep the
+  // provider's paths, command arguments and possible callback secrets out of
+  // the message; only a bounded, known OS code reaches the user.
   const error = output.error;
   const spawn = ' execution failed: spawn ';
   for (const line of error.split(/[\r\n]/)) {
@@ -152,6 +135,13 @@ function hookSpawnFailureMessage(output: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * Observed with pinned 2026.09.08-6caf4ff: Grep {} is rejected by argument
+ * validation before execution/preToolUse, but ACP calls it "completed".
+ * Recognize only that exact rejection after its empty pending announcement.
+ * An arbitrary failed call, error string, or started execution is not proof
+ * that approval was unnecessary. Expand this only with native runtime evidence.
+ */
 function isEmptyGrepValidationRejection(update: {
   status?: unknown;
   title?: unknown;
@@ -174,11 +164,21 @@ function isEmptyGrepValidationRejection(update: {
   );
 }
 
+/**
+ * Every actual tool completion needs evidence that an approval gate saw the
+ * invocation, including reads, searches and fetches, except native lint
+ * reports explicitly trusted by the host and ACP notifications. This rule is shared by interactive, headless and delegated turns.
+ *
+ * A native hook observation records that policy saw the call, even if it denied
+ * it. This backstop detects missing evidence after completion; it cannot undo
+ * an operation or replace a pre-execution gate when the runtime omits one.
+ */
 const NON_TOOL_NOTIFICATION_KINDS: ReadonlySet<string> = new Set([
   'think',
   'switch_mode',
 ]);
 
+/** Key-order-independent identity of a native tool input for hook correlation. */
 function fingerprint(input: unknown): string {
   if (!isRecord(input)) return JSON.stringify(input ?? null);
   return JSON.stringify(
@@ -194,6 +194,7 @@ interface ShellHookObservation {
   updatedInput?: Record<string, unknown>;
 }
 
+/** ACP omits Shell's cwd/timeout. Compare every field it actually reports. */
 function matchesShellHookInput(
   input: unknown,
   observed: Record<string, unknown>,
@@ -210,6 +211,11 @@ function matchesShellHookInput(
   );
 }
 
+/**
+ * Identity of an app MCP tool call as both the ACP permission request and the
+ * HTTP route see it: the canonical tool key plus the raw arguments the CLI
+ * forwards unchanged from the model.
+ */
 function appToolCallIdentity(
   key: CanopyInjectedToolKey,
   args: unknown,
@@ -217,6 +223,7 @@ function appToolCallIdentity(
   return `app\n${key}\n${fingerprint(isRecord(args) ? args : {})}`;
 }
 
+/** Identity of a plugin or standalone MCP tool call, as above. */
 function pluginCallIdentity(
   server: string,
   tool: string,
@@ -226,10 +233,12 @@ function pluginCallIdentity(
 }
 
 export interface CursorTurnGates {
+  /** Consume one ACP allowance for this call identity, if any. */
   consumeAllowance(
     identity: string,
     mayHaveDispatched?: () => boolean,
   ): boolean;
+  /** Record a decision the host's own gate made for a call the CLI never asked about. */
   recordGateDecision(
     identity: string,
     decision: 'allow' | 'deny',
@@ -237,76 +246,116 @@ export interface CursorTurnGates {
   ): void;
   appToolCallIdentity(key: CanopyInjectedToolKey, args: unknown): string;
   pluginCallIdentity(server: string, tool: string, args: unknown): string;
+  /** Stop the turn (integrity failure, policy stop). */
   abort(): void;
+  /**
+   * The turn's own signal: aborted by the caller's signal, by an integrity
+   * stop, and by `abort()`. Host-owned gates registered for this turn must
+   * read it so a stopped turn cannot authorize another call.
+   */
   signal: AbortSignal;
 }
 
 export interface CursorTurnMcpSetup {
+  /** True only for HTTP routes where the host observes dispatch for this session. */
   observesHttpDispatch?(url: string): boolean;
   hasPendingHttpRequests?(): boolean;
   servers: McpServer[];
+  /** Once-per-session notes about servers that did load. */
   notes: string[];
+  /** Once-per-session limits (selections Cursor cannot load). */
   notices: string[];
+  /** True when the app's own main MCP server reached the CLI. */
   appToolsAvailable: boolean;
   pluginServerNames: string[];
 }
 
+/** RTK rewriting of allowed Shell commands. */
 export interface CursorTurnRtk {
   binaryPath: string;
   env: NodeJS.ProcessEnv;
 }
 
-export function cursorTurnRtk(): CursorTurnRtk {
-  return {
-    binaryPath: getBundledRtkBinaryPath(),
-    env: {
-      ...getEnhancedEnv({ includeCanopySecrets: false, environment: false }),
-      ...getRtkManagedEnv(),
-    },
-  };
-}
-
-export function cursorTurnSuggestionText(
-  suggestions: readonly PromptSuggestion[],
-): string | null {
-  return acpPromptSuggestionText(suggestions);
-}
-
 export interface CursorTurnHost {
   clientName: string;
+  /** Called immediately before sending the single follow-up prompt. */
   onContinuation?(): void;
-  onPromptSuggestions?(suggestions: PromptSuggestion[]): void;
-  onAuthenticate?(): void | Promise<void>;
+  /** Interactive chats accept the pinned provider's native diagnostic reports. */
   allowsNativeLintPaths?(paths: readonly string[]): Promise<boolean>;
+  /** Host-only; the driver never branches on it — hosts apply plan mode in authorizeNative/authorizeMcp and beforePrompt. */
   planMode: boolean;
+  /** Hook payload policy. The driver records anchors around it. */
   authorizeNative(
     payload: unknown,
     context: { signal: AbortSignal },
   ): Promise<CursorHookOutcome>;
+  /** ACP permission for an MCP call on a server this turn handed the CLI. */
   authorizeMcp(
     call: CursorMcpToolCall,
     context: { toolCallId: string; signal: AbortSignal },
   ): Promise<CursorHookDecision>;
+  /** Called after initialize; returns the complete MCP set for session/new|load. */
   prepareMcp(
     capabilities: { http?: boolean; sse?: boolean } | undefined,
     gates: CursorTurnGates,
   ): Promise<CursorTurnMcpSetup>;
+  /** Called after the model is selected and before the prompt. */
   beforePrompt(context: {
     sessionId: string;
     contextLost: boolean;
     mcp: CursorTurnMcpSetup;
     announce: (text: string) => void;
   }): Promise<{ instructions: string; inheritedContext?: string }>;
+  /** Every projected chat event, including `system`/`init`. */
   emit(event: Record<string, unknown>): void | Promise<void>;
+  /** Host-only notification before the corresponding transcript patch is emitted. */
   onToolInvocation?(invocation: CursorToolInvocation): void;
   onUsage?(usage: CursorReportedUsage): void | Promise<void>;
+  /**
+   * The complete command and skill set the CLI advertises for the session.
+   * The pinned CLI sends it right after `session/new`, before the driver has
+   * selected the model, so it is delivered from every phase of the turn.
+   */
   onAvailableCommands?(names: string[]): void;
+  /**
+   * Resolved per allowed Shell command rather than once per turn, because the
+   * RTK preference can be toggled while a turn is running. Return `undefined`
+   * to leave RTK out of this call.
+   */
   rtk?(): CursorTurnRtk | undefined;
+  /**
+   * The native tool callback was revoked (cancellation, a policy stop, or a
+   * dead hook connection). Hosts invalidate pending prompt work here.
+   */
   onRevoked?(): void;
+  /**
+   * Called when the driver discards the session id it was given because the
+   * saved context could not be loaded, BEFORE a replacement exists.
+   *
+   * Hosts publish the live session id for mid-turn readers (see
+   * `getProviderSessionId` consumers in `ipc/chat.ts` and
+   * `lib/worktree-chat-turn.ts`, which feed it back as `sdkSessionId`).
+   * Without this, a host kept advertising the ORPHANED id for the two ACP
+   * round-trips between the failed load and `beforePrompt`, so a deferred
+   * capability load landing in that window could resume against a session
+   * that is known to be gone. Clearing at the moment of loss is what develop
+   * did before the driver was extracted; this restores it.
+   */
   onSessionCleared?(): void;
   onPromptAccepted?(): void;
+  /**
+   * The failure message when a turn exceeds the projection bound. Defaults to
+   * the chat wording; a pipeline step is not a chat.
+   */
   projectionLimitMessage?: string;
+  /**
+   * Configured values to mask in streamed assistant and thought text before
+   * it is emitted. A value can span several deltas, and each delta is its own
+   * emitted record, so only the projection that owns the block boundaries can
+   * mask it. Interactive chat configures none.
+   */
   secretValues?: readonly string[];
+  /** Runs in `finally`, before the process group is drained. */
   cleanup?(): Promise<void>;
 }
 
@@ -314,21 +363,49 @@ export interface CursorTurnRequest {
   cwd: string;
   text: string;
   launch: CursorLaunch;
+  /** How this turn starts its CLI child (CAN-4118). Electron main passes the provider process host. */
   providerProcess: CursorProviderProcess;
   env: NodeJS.ProcessEnv;
+  /** Verified Node executable used for hook scripts (see `target.hookRuntime`). */
   hookRuntime: string;
+  /** CURSOR_DATA_DIR for this conversation; created if missing. */
   profileDir: string;
   rawModelId: string;
+  /** Host-facing model identity reported in the `system`/`init` event. */
   model?: string;
+  /**
+   * Thinking level to run at, resolved against the selected model's
+   * `thought_level` options before prompting. Omitted: the variant's own
+   * parameters apply, as they always did.
+   */
   thinkingLevel?: ThinkingLevel;
-  lowersThinkingLevel?: boolean;
   sessionId?: string;
+  /**
+   * Refuse the turn outright when `sessionId` cannot be loaded, instead of
+   * silently starting a fresh conversation in its place.
+   *
+   * Interactive chat normally uses the fallback: a repo or data-dir change orphans
+   * the saved session, and failing every later turn of that chat would be
+   * worse than continuing without the old context. A Windows chat requires its
+   * saved session for the first load after profile relocation. A pipeline
+   * `builtin/agent-resume` step wants the opposite — its prompt is written
+   * assuming the prior context exists, so running it against an empty
+   * session does real work (with whatever permissions the step declared)
+   * before anyone can notice the context is gone. Checking `contextLost`
+   * after the turn is too late; the step must fail before it prompts.
+   */
   requireExistingSession?: boolean;
+  /** Interactive chat may continue one interrupted prompt in the same live session. */
   resumeInterruptedChat?: boolean;
   signal: AbortSignal;
   promptTimeoutMs?: number | null;
 }
 
+/**
+ * A stop the driver discovered itself (CAN-7117): a tool that completed
+ * without reaching the approval gate, the projection's output bound, or a
+ * failure projecting or delivering an update to the host.
+ */
 export type CursorTurnFailureKind =
   | 'unapproved_tool'
   | 'output_limit'
@@ -339,83 +416,37 @@ export interface CursorTurnResult {
   isError: boolean;
   cancelled: boolean;
   message: string;
+  /** Redacted ACP explanation for Copy details, separate from the headline. */
   providerErrorDetails?: string;
   stopReason?: string;
   contextLost: boolean;
   integrityFailure?: string;
+  /** Why the driver stopped the turn itself, set with `integrityFailure`. */
   failureKind?: CursorTurnFailureKind;
+  /**
+   * The error behind an `event_delivery` or `output_limit` stop, for local
+   * logs only. Non-enumerable, so neither spreading nor serializing the
+   * result carries it (CAN-7117).
+   */
   readonly runtimeCause?: unknown;
+  /** The account change Cursor asked for when it refused the turn. */
   actionRequired?: CursorTerminalAction;
-  loginRefused?: true;
+  /** True when `inheritedContext` was sent and the turn ended normally. */
   inheritedContextDelivered: boolean;
+  /** Proposal source after recovery, separate from the full transcript. */
   planResponseText?: string;
+  /** Concatenated assistant response text from the projection. */
   responseText: string;
 }
 
-export function cursorPreviewResults(): {
-  observe(
-    invocation: CursorToolInvocation,
-    surface: CursorCanopyToolSurface | undefined,
-  ): void;
-  project(event: Record<string, unknown>): Record<string, unknown>;
-} {
-  const ids = new Set<string>();
-  const tracker = createPreviewVisualTracker();
-  return {
-    observe(
-      invocation: CursorToolInvocation,
-      surface: CursorCanopyToolSurface | undefined,
-    ): void {
-      const input = invocation.rawInput;
-      const call =
-        surface &&
-        isRecord(input) &&
-        input.providerIdentifier === cursorCanopyMcpServerNames().main &&
-        input.toolName ===
-          CANOPY_INJECTED_TOOL_REGISTRY.preview_visual.displayName
-          ? parseCursorMcpToolCall(invocation)
-          : null;
-      if (
-        surface &&
-        call &&
-        resolveCursorCanopyToolKey(call, surface) === 'preview_visual'
-      )
-        ids.add(invocation.toolUseId);
-      else ids.delete(invocation.toolUseId);
-    },
-    project(event: Record<string, unknown>): Record<string, unknown> {
-      const trustedIds = Array.isArray(event.patches)
-        ? event.patches.flatMap((patch: unknown) =>
-            isRecord(patch) &&
-            isRecord(patch.block) &&
-            typeof patch.block.toolUseId === 'string' &&
-            ids.has(patch.block.toolUseId)
-              ? [patch.block.toolUseId]
-              : [],
-          )
-        : [];
-      const projected = projectPreviewVisualResult(
-        {
-          ...event,
-          provider: 'cursor',
-          canopyTrustedPreviewToolIds: trustedIds,
-        },
-        tracker,
-      );
-      return isRecord(projected) ? projected : event;
-    },
-  };
-}
-
-export function cursorSessionFailure(
-  outcome: CursorTurnResult,
-  requireExistingSession: boolean,
-): string | undefined {
-  return requireExistingSession && outcome.isError && outcome.contextLost
-    ? "Cursor couldn't load the saved conversation after moving its profile. Restore the saved files and retry here, or start a new chat. This chat keeps its transcript."
-    : undefined;
-}
-
+/**
+ * One Cursor ACP turn: spawn the pinned runtime, stand up the authenticated
+ * hook callbacks, open or resume the CLI conversation, select the model, send
+ * the prompt, and drain the process group. Policy, MCP wiring, prompt
+ * composition, and event delivery belong to the host; this owns only the
+ * lifecycle and the integrity anchor that ties every tool completion back to a
+ * gate the host decided.
+ */
 export async function runCursorTurn(
   request: CursorTurnRequest,
   host: CursorTurnHost,
@@ -431,16 +462,52 @@ export async function runCursorTurn(
     secretValues: host.secretValues,
     onToolInvocation: (invocation): void => host.onToolInvocation?.(invocation),
   });
+  // Native Read/Write reach policy only through the preToolUse hook, and
+  // ACP consent merely advances Shell to that same hook. Remember every
+  // tool call the hook observed so a write-capable completion that never
+  // reached the hook (a hook-discovery mismatch would execute with no
+  // Canopy gate) stops the session instead of passing silently. Read/Write
+  // carry the tool id. Shell generates a separate hook id and ACP exposes
+  // only its command, so each Shell observation is matched and consumed
+  // separately; a repeated id or input must not authorize another call.
+  // Consumed, not just remembered: a hook observation authorizes exactly the
+  // one invocation it was made for. Keeping it as a set meant a runtime that
+  // reuses a tool id got every later, unhooked completion on that id exempted
+  // too. Each record carries its id and its input fingerprint, and whichever
+  // matcher uses it consumes both, so a stale alias cannot authorize a later
+  // call either.
   const nativeHookObservations: { id?: string; inputFingerprint: string }[] =
     [];
+  // Completions already accepted by one of the gates, so a duplicate report
+  // of the same call does not consume a second observation. Keyed BY TOOL CALL
+  // ID, because a new invocation of a reused id has to start with nothing
+  // inherited — see the `tool_call` reset in `onUpdate`.
   const possiblyExecutedCalls = new Set<string>();
   const settledCompletions = new Map<string, Set<string>>();
   let webDenials = new CursorWebDenials();
+  // Hold later updates and tool requests until a named lint report passes read policy.
   let pendingLintPolicy: Promise<boolean> | undefined;
   const nativeLintCalls = new Set<string>();
+  // These are validation failures, never approvals. Keep them separate from
+  // settled completions so a later success cannot inherit a rejection.
   const emptyPendingGrepCalls = new Set<string>();
   const shellHookObservations: ShellHookObservation[] = [];
+  // MCP tool calls never reach the native hook: their only gate is the
+  // ACP permission request. An allowed call is exempt from the hook
+  // anchor; a denied call is exempt only when it fails, so a CLI that
+  // ignored the denial and completed the call still stops the session.
   const acpDecidedIds = new Map<string, 'allow' | 'allow-stdio' | 'deny'>();
+  // The ACP permission request is advisory: a CLI may skip it. The proxy
+  // therefore re-checks every app tool call (WatchCommand runs a shell
+  // command; DispatchAction can run pipelines; SaveMemory and the rest
+  // change app state) and every tools/call on the HTTP-proxied plugin and
+  // standalone routes at execution time, except a call this turn already
+  // allowed over ACP, which passes exactly once per allowance. Stdio
+  // servers are launched by Cursor itself, so for them the permission
+  // request is the only gate and the integrity anchor the backstop.
+  // A failed ACP report cannot confirm whether an authorized HTTP dispatch
+  // changed remote state. Another identical call completing proves nothing
+  // about that earlier outcome. Keep this evidence for the entire turn.
   let toolOutcomeUnconfirmed = false;
   let lastHttpGrant = 0;
   const acpAllowedCalls = new Map<
@@ -452,6 +519,11 @@ export async function runCursorTurn(
       observesDispatch: boolean;
     }
   >();
+  // Decisions the app's own gates made for calls the CLI never asked
+  // about. The pinned CLI has been observed running an MCP tool with no
+  // permission request, so the integrity anchor must accept a completion
+  // the gate allowed (or denied, when the call then failed) instead of
+  // stopping the session for a call this app itself authorized.
   interface GateReceipt {
     decision: 'allow' | 'deny';
     ambiguousGrant: boolean;
@@ -464,12 +536,16 @@ export async function runCursorTurn(
     decision: 'allow' | 'deny',
     mayHaveDispatched = (): boolean => true,
   ): void => {
+    // Only grants held across an ambiguous retirement can need both gates.
+    // A new invocation, even one reusing the same ID, gets a later grant.
     const group = acpAllowedCalls.get(identity);
     const receipt = {
       decision,
       mayHaveDispatched,
       ambiguousGrant:
         group !== undefined &&
+        // A dispatch still awaiting a result can belong to the last
+        // eligible sibling. Its result cannot identify a later denial.
         (group.admissions.length > 0 ||
           Array.from(group.calls.values()).filter(
             (grant) => grant <= group.recheckThrough,
@@ -501,6 +577,7 @@ export async function runCursorTurn(
       decisions[index].decision === 'deny' &&
       decisions[index].ambiguousGrant
     ) {
+      // The proxy has no ACP id. Preserve the denial for its failed sibling.
       toolOutcomeUnconfirmed = true;
       return undefined;
     }
@@ -554,6 +631,10 @@ export async function runCursorTurn(
         group.admissions.length > 0 &&
         (completed || group.admissions.length > group.calls.size)
       ) {
+        // Match a completion to a proxy dispatch for this exact tool and input.
+        // A failure or reused ID can precede dispatch: retire an unused grant
+        // first in that case, even if an identical sibling has to ask again.
+        // With identical calls, retain any possible dispatch for the sibling.
         const refused = group.admissions.findIndex((possible) => !possible());
         group.admissions.splice(refused < 0 ? 0 : refused, 1);
       } else if (group.admissions.length > 0) {
@@ -571,6 +652,8 @@ export async function runCursorTurn(
     acpAllowedCalls.size === 0 &&
     gateDecidedCalls.size === 0 &&
     acpDecidedIds.size === 0;
+  // Only servers this turn actually handed the CLI may ask for permission;
+  // a request naming any other server is denied and keeps its anchor.
   let mcpSetup: CursorTurnMcpSetup | undefined;
   const pendingHttp = (): boolean =>
     request.resumeInterruptedChat === true &&
@@ -599,9 +682,14 @@ export async function runCursorTurn(
     kind?: CursorTurnFailureKind;
     cause?: unknown;
   } = {};
+  /** Set when the child process itself failed (spawn error), so the catch
+   * below can tell a real failure from a cancellation. */
   let childFailure: Error | undefined;
   let contextLost = false;
   let inheritedContextDelivered = false;
+  // The caller owns turn cancellation; the driver owns the stops it discovers
+  // itself (a policy stop, an integrity failure) and must be able to reach
+  // every gate the host registered for this turn.
   const abort = new AbortController();
   const forwardAbort = (): void => abort.abort();
   if (request.signal.aborted) abort.abort();
@@ -628,7 +716,11 @@ export async function runCursorTurn(
   const result = async (
     partial: Omit<CursorTurnResult, 'responseText'>,
   ): Promise<CursorTurnResult> => {
+    // Read before awaiting: `partial` was built from `integrity` in this same
+    // tick, and a late update must not pair its error with this kind.
     const cause = partial.failureKind ? integrity.cause : undefined;
+    // However the turn ended, text the projection is still holding back is
+    // the provider's output: release it (masked) rather than drop it.
     for (const event of projection.finish()) await host.emit(event);
     const ended: CursorTurnResult = {
       ...partial,
@@ -660,6 +752,11 @@ export async function runCursorTurn(
       async (payload) => {
         while (pendingLintPolicy) await pendingLintPolicy;
         if (abort.signal.aborted) return { decision: 'deny' };
+        // Record only native payloads the authorizer inspects: an absent
+        // or empty input would otherwise satisfy the fallback for any
+        // completion whose input the projection has not seen yet, and an
+        // MCP payload (`MCP:<tool>`, hook-only id, tool arguments as the
+        // input) never corresponds to a native completion.
         if (
           isRecord(payload) &&
           isRecord(payload.tool_input) &&
@@ -691,6 +788,8 @@ export async function runCursorTurn(
           typeof payload.tool_input.command === 'string' &&
           payload.tool_input.command.trim().length > 0
         ) {
+          // The pinned CLI also reports rejected native calls as completed.
+          // This records reaching the gate; the hook owns Allow/Deny/Stop.
           shellObservation = {
             input: payload.tool_input,
             allowed: outcome.decision === 'allow',
@@ -706,9 +805,12 @@ export async function runCursorTurn(
           return outcome;
         const rtk = host.rtk?.();
         if (!rtk) return outcome;
+        // Policy has judged the command Cursor proposed; RTK only swaps in
+        // the bundled wrapper for execution, exactly as the Claude hook
+        // does. The CLI may report the rewritten input on completion, so
+        // anchor that shape too.
         const updatedInput = await rewriteCursorShellInput(payload, {
           rtkBinaryPath: rtk.binaryPath,
-          commandEnv: request.env,
           env: rtk.env,
           signal: abort.signal,
         });
@@ -731,6 +833,8 @@ export async function runCursorTurn(
       ),
     ]);
     if (usageHook) {
+      // Telemetry is optional. Wait for both writes before releasing the
+      // listener so a failed write cannot race turn-directory cleanup.
       const usageFiles = await Promise.allSettled([
         writeFile(usageScript, CURSOR_USAGE_HOOK_SCRIPT, { mode: 0o600 }),
         writeFile(
@@ -801,6 +905,12 @@ export async function runCursorTurn(
     });
     child.stderr.resume();
     child.once('error', (error: Error) => {
+      // Record WHY before aborting. The abort controller below is the
+      // driver's own composite, so deriving `cancelled` from it alone
+      // turns a runtime failure the driver discovered (a missing or
+      // unexecutable binary) into a user cancellation — which is
+      // terminal for `max_retries` and produces no failure
+      // classification. Only the caller's `request.signal` may cancel.
       childFailure ??= error;
       abort.abort();
     });
@@ -825,25 +935,14 @@ export async function runCursorTurn(
         },
       },
       clientInfo: { name: host.clientName, version: '1' },
+      // The parameterized picker is the only ACP surface that exposes a
+      // model's thinking control: the default variants picker advertises one
+      // fixed variant per model and rejects every other one.
       clientCapabilityMeta: { parameterizedModelPicker: true },
       resourceGeneration: 1,
+      // An approved Write can carry almost 8 MiB. Its completion contains
+      // both file snapshots, so allow room for the diff and ACP envelope.
       maxMessageBytes: 32 * 1024 * 1024,
-      ...(host.onPromptSuggestions
-        ? {
-            onPromptSuggestions: (
-              updateSessionId: string,
-              suggestions: PromptSuggestion[],
-            ): void => {
-              if (
-                loading ||
-                abort.signal.aborted ||
-                updateSessionId !== sessionId
-              )
-                return;
-              host.onPromptSuggestions?.(suggestions);
-            },
-          }
-        : {}),
       onUpdate: async (update): Promise<void> => {
         while (pendingLintPolicy) await pendingLintPolicy;
         if (update.update.sessionUpdate === 'available_commands_update') {
@@ -865,6 +964,17 @@ export async function runCursorTurn(
             ].includes(change.sessionUpdate)
           )
             admitPrompt();
+          // A `tool_call` notification announces a NEW invocation, even when
+          // the agent reuses an id. Nothing remembered about the previous
+          // invocation under that id may carry over: neither that its
+          // completion was already settled (or an identical repeat inherits
+          // the earlier approval) nor that a permission request for it was
+          // decided (or a stale decision authorizes the new call). A repeated
+          // TERMINAL notification arrives WITHOUT a new start, so the
+          // duplicate-report tolerance below is untouched. Ordering is safe
+          // for the ACP map: the pinned CLI sends this notification before the
+          // permission request for the same call, so the decision is recorded
+          // after this reset, not cleared by it.
           if (change.sessionUpdate === 'tool_call') {
             retireAllowance(change.toolCallId, false);
             webDenials.start(change.toolCallId);
@@ -901,6 +1011,9 @@ export async function runCursorTurn(
             emptyPendingGrepCalls.has(change.toolCallId)
           ) {
             validationRejected = isEmptyGrepValidationRejection(change);
+            // Any intervening update (including in_progress or arguments)
+            // disqualifies this invocation. Identical rejection repeats are
+            // harmless but never consume or create approval evidence.
             if (!validationRejected)
               emptyPendingGrepCalls.delete(change.toolCallId);
           }
@@ -910,6 +1023,8 @@ export async function runCursorTurn(
               change.sessionUpdate === 'tool_call_update') &&
             (change.status === 'completed' || change.status === 'failed')
           ) {
+            // A terminal tool_call is a new invocation with its own payload,
+            // not an update to any earlier call that happened to reuse its id.
             const tool =
               change.sessionUpdate === 'tool_call'
                 ? undefined
@@ -932,6 +1047,10 @@ export async function runCursorTurn(
                 completionInput,
                 change.rawOutput,
               );
+            // One settled completion can be reported more than once. That
+            // repeat describes the SAME gated call, so it is exempt without
+            // consuming another observation; a different input on the same id
+            // is a different call and is not.
             const completionKey = `${change.status}|${
               completionInput ? fingerprint(completionInput) : ''
             }`;
@@ -952,10 +1071,17 @@ export async function runCursorTurn(
               decided === 'allow' ||
               decided === 'allow-stdio' ||
               (decided === 'deny' && change.status === 'failed');
+            // An ACP decision covers its own call, so it is consumed too.
             if (acpExempt && !alreadySettled)
               acpDecidedIds.delete(change.toolCallId);
+            // A Shell hook has its own id. Match the exact command against
+            // one native invocation, with original/RTK inputs as aliases of
+            // that same invocation. Completion may carry a newer input.
             let hookExempt = false;
             if (kind !== 'execute' && !alreadySettled) {
+              // The id identifies the invocation even when the completion
+              // carries a newer input; the fingerprint covers a hook payload
+              // that reported no id.
               let index = nativeHookObservations.findIndex(
                 (observed) => observed.id === change.toolCallId,
               );
@@ -986,6 +1112,9 @@ export async function runCursorTurn(
                 hookExempt = true;
               }
             }
+            // A call the app's own gate decided (because the CLI skipped
+            // the permission request) is exempt like an ACP decision: an
+            // allowed call passes, a denied one only when it then failed.
             let gateExempt = false;
             if (
               !alreadySettled &&
@@ -1028,8 +1157,11 @@ export async function runCursorTurn(
                   (decision === 'deny' && change.status === 'failed');
               }
             }
+            // A later terminal update may add the error payload after the
+            // approval was consumed. This history never authorizes a new call.
             if (toolFailed && possiblyExecutedCalls.has(change.toolCallId))
               toolOutcomeUnconfirmed = true;
+            // A verified web denial must never settle a later success on this id.
             if (
               !verifiedWebDenial &&
               (acpExempt || hookExempt || gateExempt || alreadySettled)
@@ -1103,10 +1235,13 @@ export async function runCursorTurn(
           }
           try {
             const event = projection.update(update);
+            // A block this update closed releases its held text first.
             for (const flushed of projection.takeFlushed())
               await host.emit(flushed);
             if (event) await host.emit(event);
           } catch (error) {
+            // Surface the projection's own message (for example the
+            // bounded-output limit) instead of the generic ACP handler error.
             integrity.failure =
               error instanceof Error ? error.message : 'Cursor chat failed.';
             integrity.kind =
@@ -1118,6 +1253,13 @@ export async function runCursorTurn(
           }
         }
       },
+      // In this pinned CLI, ACP consent advances Shell to native preToolUse;
+      // it does not authorize execution. The authenticated hook above routes
+      // the actual command/cwd through the host's policy, including Deny
+      // and read-only mode, before the CLI can execute it. Keep one policy
+      // decision at that boundary (see docs/cursor-chat.md). MCP calls have
+      // no native hook, so this request is their policy decision; unknown
+      // permission kinds stay denied.
       onPermission: async ({
         request: permission,
         signal,
@@ -1138,6 +1280,7 @@ export async function runCursorTurn(
           kind: tool?.kind ?? permission.toolCall.kind,
         });
         if (!mcp || !mcpServersByName.has(mcp.server)) {
+          // Record the default rejection only after every supported ACP route.
           if (permission.sessionId === sessionId) webDenials.record(permission);
           return 'deny';
         }
@@ -1166,6 +1309,13 @@ export async function runCursorTurn(
         if (outcome.stopTurn) abort.abort();
         return outcome.decision;
       },
+      // No prompt deadline by default: like Claude and Codex chat, an
+      // interactive turn runs until Cursor finishes, the user presses Stop,
+      // or the process exits. Stop is not deadline-dependent: `revoke`
+      // disposes the client and the child's stop() reaps the CLI
+      // (SIGTERM, then SIGKILL after 1.5s), so a CLI that ignores
+      // session/cancel cannot hold the turn. Pipeline turns pass an explicit
+      // `promptTimeoutMs` bounded by `timeout_minutes` instead.
       timeouts: {
         initializeMs: 15_000,
         requestMs: 30_000,
@@ -1182,10 +1332,8 @@ export async function runCursorTurn(
       client
         .getInitialization()
         .authMethods?.some((method) => method.id === 'cursor_login')
-    ) {
-      await host.onAuthenticate?.();
+    )
       await client.authenticate({ methodId: 'cursor_login' }, abort.signal);
-    }
     const capabilities =
       client.getInitialization().agentCapabilities?.mcpCapabilities;
     const mcp = await host.prepareMcp(capabilities, gates);
@@ -1202,12 +1350,28 @@ export async function runCursorTurn(
         });
         configOptions = loaded.configOptions ?? [];
       } catch (error) {
+        // The profile is keyed on the working directory, so a repo or
+        // data-dir change orphans the saved session. Start a fresh one
+        // rather than failing every later turn of this chat.
         abort.signal.throwIfAborted();
         if (request.requireExistingSession && isTransientAcpFailure(error)) {
+          // This catch used to treat EVERY `loadSession` rejection as proof
+          // the context was gone, including the ACP client's own fixed-window
+          // RPC timeout. A resume-only caller then
+          // got "its saved context is no longer available" — a false
+          // statement — for what was really a transient blip, and the real
+          // cause was replaced by a misdiagnosis. A transport-level fault is
+          // now surfaced truthfully and stays an ordinary retryable step
+          // failure; an agent-side rejection still means the context is gone.
+          // Interactive callers that allow a fresh session retain their
+          // documented fallback for every failure kind.
           throw error;
         }
         contextLost = true;
         if (request.requireExistingSession) {
+          // A resume-only caller must not have a fresh, write-capable turn
+          // run in place of the resume it asked for (see the field's doc
+          // comment). Fail here, before `newSession`/`prompt`.
           throw new Error(
             `Cursor session ${sessionId} could not be resumed: its saved context is no longer available.`,
           );
@@ -1217,6 +1381,9 @@ export async function runCursorTurn(
       }
     }
     if (request.requireExistingSession && !sessionId) {
+      // A resume-only caller must never reach `newSession`. The only call site
+      // keeps this invariant today (it sets both fields from the same value), so
+      // this is defence in depth against a future caller, not a live defect.
       throw new Error(
         'Cursor session could not be resumed: no session id was supplied.',
       );
@@ -1230,6 +1397,15 @@ export async function runCursorTurn(
       configOptions = created.configOptions ?? [];
     }
     abort.signal.throwIfAborted();
+    // Loading a saved conversation restores its prior model in this CLI.
+    // Apply the exact advertised ACP identity after BOTH new and load, and
+    // require an acknowledgement before any prompt can run. The
+    // parameterized picker takes the variant's base ID first; selecting it
+    // restores whatever parameters the CLI remembers for that model, so every
+    // parameter the persisted variant names is re-applied, and the requested
+    // thinking level is applied last. Each acknowledgement is checked, and
+    // the whole state is re-checked at the end because one option can snap
+    // another.
     const variant = parseCursorModelVariant(request.rawModelId);
     const unavailable = (): Error =>
       new Error(
@@ -1239,6 +1415,7 @@ export async function runCursorTurn(
       !cursorConfigOptionValues(configOptions, 'model')?.includes(variant.base)
     )
       throw unavailable();
+    // Captured for the closure: both are narrowed here but not inside it.
     const currentSessionId = sessionId;
     const connected = client;
     const apply = async (
@@ -1268,6 +1445,11 @@ export async function runCursorTurn(
       request.thinkingLevel === undefined
         ? undefined
         : planCursorThinking(configOptions, request.thinkingLevel);
+    // A requested level owns EVERY thought-level option, including the ones
+    // the plan deliberately leaves alone: turning a `thinking` toggle off
+    // snaps the graded `effort` in the pinned CLI, so re-applying (or
+    // re-checking) the variant's own effort would report a valid Off as an
+    // unavailable model.
     const planned = new Set(
       plan
         ? configOptions
@@ -1279,6 +1461,7 @@ export async function runCursorTurn(
     );
     const parameterSets: CursorConfigSet[] = [];
     for (const parameter of variant.parameters) {
+      // A parameter the picker no longer offers has a single value or is gone.
       const values = cursorConfigOptionValues(configOptions, parameter.id);
       if (values === undefined || planned.has(parameter.id)) continue;
       if (!values.includes(parameter.value)) throw unavailable();
@@ -1297,6 +1480,9 @@ export async function runCursorTurn(
         await apply(set, thinkingFailure);
         planApplied = true;
       }
+    // A toggle can change which graded options the picker offers (a
+    // remembered `thinking=false` may hide `effort` until it is on), so plan
+    // again from the acknowledged options and apply what appeared.
     const finalPlan =
       request.thinkingLevel === undefined
         ? undefined
@@ -1306,15 +1492,19 @@ export async function runCursorTurn(
         await apply(set, thinkingFailure);
         planApplied = true;
       }
+    // A variant parameter that held before the level was applied and no
+    // longer does was moved by the level, so the level is what to change.
     for (const set of parameterSets)
       if (cursorConfigOptionValue(configOptions, set.configId) !== set.value)
         throw planApplied ? thinkingFailure() : unavailable();
     for (const set of finalPlan?.sets ?? [])
       if (cursorConfigOptionValue(configOptions, set.configId) !== set.value)
         throw thinkingFailure();
+    // The host forwards the level its composer shows, clamped to the
+    // discovered catalog. If the live options resolve it differently, the
+    // runtime would run somewhere the composer never showed: fail instead.
     if (
       request.thinkingLevel !== undefined &&
-      request.lowersThinkingLevel !== true &&
       (finalPlan === undefined || finalPlan.applied !== request.thinkingLevel)
     )
       throw thinkingFailure();
@@ -1372,6 +1562,8 @@ export async function runCursorTurn(
       projection.prepareInterruptedChatContinuation()
     ) {
       continued = true;
+      // Fresh per-prompt correlation. No prior completion can satisfy an
+      // approval check if the second ACP prompt reuses an old invocation ID.
       possiblyExecutedCalls.clear();
       settledCompletions.clear();
       emptyPendingGrepCalls.clear();
@@ -1447,6 +1639,9 @@ export async function runCursorTurn(
         response.stopReason === 'refusal' ||
         truncated ||
         terminalError !== undefined,
+      // cancelled reflects the CLI's stopReason only; a host-aborted turn is
+      // reported through the catch path, preserving the pre-extraction
+      // subtype semantics.
       cancelled: response.stopReason === 'cancelled',
       stopReason: response.stopReason,
       message:
@@ -1474,18 +1669,11 @@ export async function runCursorTurn(
         contextLost,
         inheritedContextDelivered,
       });
+    // A cancellation is only a cancellation when nothing actually broke:
+    // `abort` also fires for stops the driver discovers itself, and
+    // `childFailure` marks the one that is a genuine infrastructure error
+    // rather than a user's stop.
     const cancelled = abort.signal.aborted && childFailure === undefined;
-    if (!cancelled && childFailure === undefined && isCursorLoginRefusal(error))
-      return await result({
-        sessionId,
-        isError: true,
-        cancelled: false,
-        message: CURSOR_LOGIN_EXPIRED_MESSAGE,
-        actionRequired: 'login',
-        loginRefused: true,
-        contextLost,
-        inheritedContextDelivered,
-      });
     const failureMessage =
       childFailure?.message ??
       (error instanceof Error ? error.message : 'Cursor chat failed.');
@@ -1513,10 +1701,27 @@ export async function runCursorTurn(
     });
   } finally {
     hook?.revoke();
+    // The host's cleanup is the host's business: a rejection here must not
+    // replace this turn's result, nor skip the teardown of everything the
+    // DRIVER owns below it — the ACP client, the detached child process
+    // group, both listening hook servers, and the temp dir holding the
+    // hook's bearer token. Matches the `void ….catch(() => {})` convention
+    // already used for the cancel call in `revoke` above.
+    //
+    // EVERY step is guarded, not just the host hook. This comment used to
+    // claim coverage the code did not have:
+    // only `host.cleanup` was caught, so a rejection from `closeChild`,
+    // either hook server's `close`, or the temp-dir removal would still have
+    // replaced the turn's real result and skipped every later step —
+    // including the listener removal at the end, which leaks a listener on
+    // the caller's long-lived signal. Each is independently owned, so one
+    // failing must not stop the others.
     await host.cleanup?.().catch(() => undefined);
     try {
       client?.close();
-    } catch {}
+    } catch {
+      // Already closed or never connected.
+    }
     await closeChild().catch(() => undefined);
     await hook?.close().catch(() => undefined);
     await usageHook?.close().catch(() => undefined);

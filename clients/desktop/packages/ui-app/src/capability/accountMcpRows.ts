@@ -1,18 +1,107 @@
 import {
+  accountMcpAccountName,
+  isDefaultAccountMcpConnection,
   withPersonalMcpAccount,
+  type AccountMcpConnection,
   type McpServerIndexEntry,
 } from '@canopy/protocol/mcp-servers';
 import { WORKSPACE_LABEL } from '@canopy/protocol';
 import type { UnifiedEntrySurface } from '@canopy/ui-shared';
 
+// The account naming rules are shared with the cloud catalog (CAN-6226).
 export {
   accountMcpAccountName,
   accountMcpConfigName,
-  accountMcpIndexEntry,
   isDefaultAccountMcpConnection,
-  mergeAccountMcpInventory,
 } from '@canopy/protocol/mcp-servers';
 
+/**
+ * An account row's id is the connection's server key (curated key or
+ * `custom:<uuid>`), so a picker selection `{ serverId: row.id, configId }` is
+ * the same ref cloud sessions and workspace templates use. The connection id
+ * stays on `accountConnectionId`.
+ */
+export function accountMcpIndexEntry(
+  connection: AccountMcpConnection,
+): McpServerIndexEntry {
+  return {
+    id: connection.serverKey,
+    scope: 'account',
+    authHandler: 'account',
+    accountConnectionId: connection.id,
+    accountConnection: connection,
+    ...(connection.kind === 'CURATED'
+      ? { curatedKey: connection.serverKey }
+      : {}),
+    name: connection.displayName,
+    description: '',
+    type: 'http',
+    updatedAt: '',
+    configs: [
+      {
+        id: connection.configId,
+        name: accountMcpAccountName(connection),
+        enabled: true,
+      },
+    ],
+  };
+}
+
+/**
+ * One row per connection id, grouped by server key for display with the
+ * default configuration first. Device copies fold under the connection they
+ * are bound to, else under the key's default row; every other device row
+ * stays its own entry.
+ *
+ * Earlier the merge kept one row per server key and preferred the default
+ * configuration, so a second configuration of the same provider (a Work
+ * Linear beside a Personal one) vanished from every list (REG-3033).
+ */
+export function mergeAccountMcpInventory(
+  deviceRows: McpServerIndexEntry[],
+  connections: AccountMcpConnection[],
+): McpServerIndexEntry[] {
+  const groups = new Map<string, McpServerIndexEntry[]>();
+  const byConnectionId = new Map<string, McpServerIndexEntry>();
+  // Curated rows only: a custom connection never owns a curated key, even
+  // when its server key happens to read the same.
+  const byCuratedKey = new Map<string, McpServerIndexEntry>();
+  for (const connection of connections
+    .slice()
+    .sort(
+      (a, b): number =>
+        Number(isDefaultAccountMcpConnection(b)) -
+          Number(isDefaultAccountMcpConnection(a)) || a.id.localeCompare(b.id),
+    )) {
+    // The same connection listed twice is still one connection.
+    if (byConnectionId.has(connection.id)) continue;
+    const row = accountMcpIndexEntry(connection);
+    byConnectionId.set(connection.id, row);
+    const group = groups.get(row.id);
+    if (group) group.push(row);
+    else groups.set(row.id, [row]);
+    if (row.curatedKey && !byCuratedKey.has(row.curatedKey))
+      byCuratedKey.set(row.curatedKey, row);
+  }
+  const rows: McpServerIndexEntry[] = Array.from(groups.values()).flat();
+  for (const device of deviceRows) {
+    const account =
+      byConnectionId.get(device.accountConnectionId ?? '') ??
+      byCuratedKey.get(device.curatedKey ?? '');
+    if (account) {
+      account.deviceCopies = [...(account.deviceCopies ?? []), device];
+      account.logoUrl ??= device.logoUrl;
+      account.description ||= device.description;
+    } else rows.push(device);
+  }
+  return rows;
+}
+
+/**
+ * The synthesized account row with this id; device rows never match. Without
+ * a `configId` the first row for the key wins, which the merge keeps as the
+ * default configuration.
+ */
 export function findAccountMcpRow(
   rows: readonly McpServerIndexEntry[],
   serverId: string,
@@ -26,6 +115,11 @@ export function findAccountMcpRow(
   );
 }
 
+/**
+ * Flattens account rows for catalog-style pickers. Device copies that share
+ * the parent's curated key or bound connection would render the same card
+ * twice, so only unrelated copies are surfaced alongside it.
+ */
 export function pickerMcpServers(
   servers: readonly McpServerIndexEntry[],
 ): McpServerIndexEntry[] {
@@ -40,6 +134,11 @@ export function pickerMcpServers(
   ]);
 }
 
+/**
+ * Hosts the cloud can never reach: `localhost` and its subdomains, the IPv4
+ * loopback block, IPv6 loopback, and the unspecified address. Accepts a bare
+ * hostname or a bracketed IPv6 literal as returned by `URL#hostname`.
+ */
 export function isLoopbackMcpHost(host: string): boolean {
   const normalized = host
     .trim()
@@ -56,6 +155,12 @@ export function isLoopbackMcpHost(host: string): boolean {
   );
 }
 
+/**
+ * A device-only custom HTTPS row that can become an account connection. The
+ * caller still re-reads the definition before promoting it: headers and a
+ * provider-managed handler live there, not in the index, and the URL may have
+ * changed since the row was indexed.
+ */
 export function customAccountMcpPromotable(row: McpServerIndexEntry): boolean {
   return (
     row.type === 'http' &&
@@ -71,6 +176,10 @@ export function customAccountMcpPromotable(row: McpServerIndexEntry): boolean {
   );
 }
 
+/**
+ * Where an MCP index row runs. Account rows, and device rows bound to an
+ * account connection, reach cloud sessions as well as the desktop.
+ */
 export function mcpServerRowSurface(
   row: McpServerIndexEntry,
 ): UnifiedEntrySurface {
@@ -88,19 +197,13 @@ export interface McpServerSelectionRef {
 }
 
 function sameMcpServerRef(
-  existing: McpServerSelectionRef,
-  row: McpServerSelectionRef,
+  left: McpServerSelectionRef,
+  right: McpServerSelectionRef,
 ): boolean {
-  if (existing.configId !== row.configId) return false;
-  if (existing.serverId === row.serverId) return true;
-  const separator = existing.serverId.indexOf('|');
-  return (
-    existing.serverId.startsWith('account:') &&
-    separator !== -1 &&
-    existing.serverId.slice(separator + 1) === row.serverId
-  );
+  return left.serverId === right.serverId && left.configId === right.configId;
 }
 
+/** Whether a selection set already includes this MCP server. */
 export function hasMcpServerRef(
   selections:
     | { mcpServerRefs?: readonly McpServerSelectionRef[] }
@@ -113,6 +216,10 @@ export function hasMcpServerRef(
   );
 }
 
+/**
+ * Adds one MCP server to a selection set. The same object comes back when the
+ * server is already selected, so callers can skip a redundant save.
+ */
 export function withMcpServerRef<
   T extends { mcpServerRefs?: readonly McpServerSelectionRef[] },
 >(selections: T, ref: McpServerSelectionRef): T {
@@ -126,6 +233,10 @@ export function withMcpServerRef<
   };
 }
 
+/**
+ * Removes one MCP server from a selection set. The same object comes back
+ * when the server is not selected, so callers can skip a redundant save.
+ */
 export function withoutMcpServerRef<
   T extends { mcpServerRefs?: readonly McpServerSelectionRef[] },
 >(selections: T, ref: McpServerSelectionRef): T {
@@ -138,6 +249,16 @@ export function withoutMcpServerRef<
   };
 }
 
+/**
+ * Adds one account of a connector to a selection set and drops the
+ * connector's other accounts (CAN-6229): a project or chat that picks an
+ * account uses that one, not two at once. `otherAccountConfigIds` are the
+ * configurations of the person's other accounts of `ref.serverId`; a
+ * connector held once passes none and this is {@link withMcpServerRef}. One
+ * implementation with desktop main's guarded add
+ * (`withPersonalMcpAccount`), which never touches an organization's
+ * connection. The same object comes back when nothing changes.
+ */
 export function withMcpServerAccount<
   T extends { mcpServerRefs?: readonly McpServerSelectionRef[] },
 >(
@@ -148,6 +269,13 @@ export function withMcpServerAccount<
   return withPersonalMcpAccount(selections, ref, otherAccountConfigIds);
 }
 
+/**
+ * Saves a scheduled run's "Send as" choice (CAN-6233): the account becomes
+ * the selection's only ref of the connector, replacing its other accounts
+ * and any ref that names no current account, so an unattended run acts as
+ * this account alone. `accountConfigIds` are every account the person holds
+ * of `serverKey`.
+ */
 export function withAutomationSendAs<
   T extends { mcpServerRefs?: readonly McpServerSelectionRef[] },
 >(
@@ -164,6 +292,13 @@ export function withAutomationSendAs<
   ]);
 }
 
+/**
+ * The selection keys a picker keeps when one is chosen (CAN-6229): choosing
+ * an account of a connector unchecks its other accounts, so a chat acts as
+ * the one picked. `siblingKeys` are the keys of every account of that
+ * connector, the chosen one included; unchecking or a connector held once
+ * just toggles.
+ */
 export function toggledAccountSelection(
   selected: ReadonlySet<string>,
   key: string,
@@ -181,6 +316,8 @@ export function toggledAccountSelection(
 
 const PROJECT_NOUN = WORKSPACE_LABEL.toLowerCase();
 
+/** Why a signed-in server that is in no project is not used yet. */
 export const MCP_WORKSPACE_DEFAULTS_HINT = `Chats use it once you add it to a ${PROJECT_NOUN} or turn it on in a chat.`;
 
+/** The same explanation when no project can be named, pointing at settings. */
 export const MCP_WORKSPACE_SETTINGS_HINT = `Chats use it once you add it in ${PROJECT_NOUN} settings or turn it on in a chat.`;

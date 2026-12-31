@@ -1,7 +1,25 @@
+/**
+ * Bot modes S7b (CAN-10159): the "Waiting for you" rows' contract between
+ * main and the desktop windows, and the two pure rules the windows apply.
+ *
+ * - Main is the only producer of a {@link BotApprovalRowView} (U1): the
+ *   store's row without its fingerprint, context key or notices, with the
+ *   stored call only as `details`.
+ * - {@link mergeBotApprovalViews} applies list and answer replies in any
+ *   order (U3): no row goes back to an older revision, an older list never
+ *   replaces a newer one, and a failed list changes nothing.
+ * - {@link readBotApprovalRefusal} finds the tool call a row sits on (U10):
+ *   only a failed Canopy tool call whose output is the gate's refusal with an
+ *   approval id. The id only selects a row of the chat; it never supplies
+ *   text.
+ *
+ * Browser-safe; nothing here reads a clock.
+ */
 import type { BotMode } from '@canopy/protocol/bots/bot-mode';
 import type { BotModeNudgeOutcomes } from '@canopy/protocol/bots/bot-mode-nudge';
 import { getCanonicalAppAdvisorToolKey } from './app-advisor-tools';
 
+/** The store's states of an approval row. */
 export type BotApprovalViewState =
   | 'pending'
   | 'approved'
@@ -10,6 +28,7 @@ export type BotApprovalViewState =
   | 'expired'
   | 'stale';
 
+/** What the Bot's mode means for the row now, computed by main (U6). */
 export type BotApprovalViewNow =
   | { readonly kind: 'bot-gone' }
   | { readonly kind: 'other-context' }
@@ -17,26 +36,12 @@ export type BotApprovalViewNow =
   | { readonly kind: 'allowed-now'; readonly mode: BotMode }
   | { readonly kind: 'capped-by-org'; readonly mode: BotMode };
 
+/** Whether Always allow is offered, and inert in the row's context (U7). */
 export type BotApprovalViewAlwaysAllow =
   | { readonly offered: false }
   | { readonly offered: true; readonly orgLimitApplies: boolean };
 
-export interface BotApprovalViewUploadFile {
-  readonly name: string;
-  readonly displayPath: string;
-  readonly sizeBytes: number;
-}
-
-export interface BotApprovalViewUpload {
-  readonly botId: string;
-  readonly origin: string;
-  readonly topOrigin: string;
-  readonly files: readonly BotApprovalViewUploadFile[];
-  readonly folderChoices: readonly string[];
-  readonly savedFolder: string | null;
-  readonly waiting: boolean;
-}
-
+/** One approval row as a window sees it (U1). */
 export interface BotApprovalRowView {
   readonly approvalId: string;
   readonly revision: number;
@@ -50,12 +55,13 @@ export interface BotApprovalRowView {
     readonly decision: 'approved' | 'declined';
     readonly alwaysAllow: boolean;
   } | null;
+  /** The stored call, as JSON data: shown only in the Details block. */
   readonly details: unknown;
   readonly now: BotApprovalViewNow | null;
   readonly alwaysAllow: BotApprovalViewAlwaysAllow;
-  readonly upload?: BotApprovalViewUpload | null;
 }
 
+/** The Bot chat whose rows are read or answered. */
 export interface BotApprovalChat {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -66,6 +72,10 @@ export type BotApprovalsListResponse =
   | {
       readonly kind: 'ok';
       readonly rows: readonly BotApprovalRowView[];
+      /**
+       * S10 (CAN-10160): the acting Bot's counted approval outcomes, for
+       * the streak card; `null` when the Bot or context can't be read.
+       */
       readonly nudge: BotModeNudgeOutcomes | null;
     }
   | { readonly kind: 'unavailable' };
@@ -73,10 +83,11 @@ export type BotApprovalsListResponse =
 export interface BotApprovalsAnswerRequest {
   readonly chat: BotApprovalChat;
   readonly approvalId: string;
+  /** The revision the person saw. */
   readonly expectedRevision: number;
   readonly decision: 'approved' | 'declined';
+  /** Approve and save a mode exception (S6d); only with `approved`. */
   readonly alwaysAllow?: boolean;
-  readonly uploadFolder?: string | null;
 }
 
 export type BotApprovalsAnswerResponse =
@@ -91,63 +102,23 @@ export type BotApprovalsAnswerResponse =
     }
   | { readonly kind: 'not_found' | 'unavailable' | 'outcome_unknown' };
 
+/** Main's notice that a chat's rows may have changed; carries no row data. */
 export type BotApprovalsChangedEvent = BotApprovalChat;
 
-export type BotRuleScope =
-  | { readonly kind: 'personal' }
-  | { readonly kind: 'organization'; readonly organizationId: string };
-
-export interface BotUploadRuleView {
-  readonly ruleId: string;
-  readonly botId: string;
-  readonly origin: string;
-  readonly path: string | null;
-  readonly scope: BotRuleScope;
-  readonly createdAt: string;
-}
-
-export interface BotModeExceptionView {
-  readonly botId: string;
-  readonly actionKey: string;
-  readonly actionClass: string;
-  readonly scope: BotRuleScope;
-  readonly createdAt: string;
-}
-
-export type BotRulesListResponse =
-  | {
-      readonly kind: 'ok';
-      readonly uploadRules: readonly BotUploadRuleView[];
-      readonly exceptions: readonly BotModeExceptionView[];
-    }
-  | { readonly kind: 'unavailable' };
-
-export type BotRuleTarget =
-  | { readonly kind: 'upload'; readonly ruleId: string }
-  | {
-      readonly kind: 'mode-exception';
-      readonly botId: string;
-      readonly actionKey: string;
-      readonly scope: BotRuleScope;
-    };
-
-export type BotRuleRemoveResponse = {
-  readonly kind: 'removed' | 'not_found' | 'unavailable' | 'outcome_unknown';
-};
-
+/** `window.api.botApprovals`: this computer's own app windows only. */
 export interface BotApprovalsApi {
   list(chat: BotApprovalChat): Promise<BotApprovalsListResponse>;
   answer(
     request: BotApprovalsAnswerRequest,
   ): Promise<BotApprovalsAnswerResponse>;
   onChanged(listener: (event: BotApprovalsChangedEvent) => void): () => void;
-  listRules(): Promise<BotRulesListResponse>;
-  removeRule(target: BotRuleTarget): Promise<BotRuleRemoveResponse>;
-  onRulesChanged(listener: () => void): () => void;
 }
 
+/** A window's rows of one chat, as merged from replies (U3). */
 export interface BotApprovalViews {
+  /** Rows in the order of the newest applied list. */
   readonly rows: readonly BotApprovalRowView[];
+  /** The request number of the newest applied list; 0 before any. */
   readonly listSeq: number;
 }
 
@@ -160,11 +131,19 @@ function newer(
   current: BotApprovalRowView | undefined,
   incoming: BotApprovalRowView,
 ): BotApprovalRowView {
+  // An equal revision takes the later read: its now-note may be newer.
   return current !== undefined && current.revision > incoming.revision
     ? current
     : incoming;
 }
 
+/**
+ * U3, the one place replies are applied. `list` is a successful list reply
+ * with its request number: an older one than the last applied is dropped,
+ * and a newer one decides which rows exist. `row` is one row from an answer
+ * reply: it replaces a lower revision but never re-adds a row the newest
+ * list dropped. A failed list is never passed here, so it changes nothing.
+ */
 export function mergeBotApprovalViews(
   current: BotApprovalViews,
   incoming:
@@ -207,6 +186,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * The approval id in a failed tool result whose whole output is the gate's
+ * refusal (`bot_mode_refused` with a held reason and a store-shaped id), or
+ * null. Says nothing about which tool answered: see
+ * {@link readBotApprovalRefusal}.
+ */
 export function readBotApprovalRefusalOutput(
   result: { readonly output: string; readonly isError: boolean } | undefined,
 ): string | null {
@@ -229,6 +214,12 @@ export function readBotApprovalRefusalOutput(
     : null;
 }
 
+/**
+ * U10: the approval id a tool call's row sits on, or null. Only a failed
+ * call of one of Canopy's own tools counts, and only when its output is the
+ * gate's refusal; a shell or another server's output that prints the same
+ * text never anchors a row.
+ */
 export function readBotApprovalRefusal(
   toolName: string,
   result: { readonly output: string; readonly isError: boolean } | undefined,

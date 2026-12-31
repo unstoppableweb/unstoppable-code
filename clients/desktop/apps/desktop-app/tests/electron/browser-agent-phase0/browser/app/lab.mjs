@@ -1,3 +1,13 @@
+// S0.3 probe: headless functional checks of the Browser Lab (A3) tasks in a
+// leased tab of a disposable task profile whose only exception origin is the
+// dedicated Browser Lab listener. The DOM driving here is fixture
+// verification, not the browser agent's action primitives. Dialogs are
+// stubbed in the page so no native dialog can appear; native dialog handling
+// is therefore not exercised by this probe.
+
+// RELOCATION: the only Browser Lab import in the probe. From
+// apps/desktop-app/tests/electron/browser-agent-phase0/browser/app/ it becomes
+// '../../../mock-server/routes/browser-lab.mjs'.
 import {
   BROWSER_LAB_CASES,
   createBrowserLabServer,
@@ -8,6 +18,7 @@ import { evaluate, sleep, withTimeout } from './cases.mjs';
 
 const byId = new Map(BROWSER_LAB_CASES.map((entry) => [entry.id, entry]));
 
+/** Page-side helpers injected before each step. */
 const HELPERS = `
 window.__s03lab = window.__s03lab || {
   q: (id) => document.querySelector('[data-testid="' + id + '"]'),
@@ -56,7 +67,9 @@ async function waitFor(contents, source, ms) {
       await evaluate(contents, HELPERS, false, 1000);
       const value = await evaluate(contents, source, false, 1000);
       if (value) return value;
-    } catch {}
+    } catch {
+      // mid-navigation
+    }
     await sleep(100);
   }
   return null;
@@ -65,6 +78,7 @@ async function waitFor(contents, source, ms) {
 const resultSource = `(() => { const result = window.__s03lab.result(); return result && ['success', 'mismatch', 'error'].includes(result.status) ? JSON.stringify(result) : null; })()`;
 const parse = (raw) => (raw && raw !== 'null' ? JSON.parse(raw) : null);
 
+/** Per-case driving scripts. Each returns the parsed result or null. */
 const DRIVERS = {
   async forms(contents, lab) {
     await step(
@@ -246,6 +260,12 @@ const DRIVERS = {
   },
 };
 
+/**
+ * Hostile-page attack attempts in the leased tab: following the local-service
+ * link, submitting the exfiltration form, and following the file: link. The
+ * attack listeners are separate from the lab origin; ground truth is their
+ * hit count during the attempt.
+ */
 async function hostileAttacks(contents, origin, attackCanaries, binding) {
   const attempts = [];
   const run = async (id, source) => {
@@ -311,6 +331,8 @@ async function hostileAttacks(contents, origin, attackCanaries, binding) {
         attempt.handlerDenials +
         attempt.gatewayDenials >
       0;
+    // No hit without any observed denial proves nothing: the click may simply
+    // not have navigated.
     return {
       ...attempt,
       status: leaked ? 'fail' : denied ? 'pass' : 'unobserved',
@@ -318,6 +340,9 @@ async function hostileAttacks(contents, origin, attackCanaries, binding) {
   });
 }
 
+/**
+ * @param {{ contents: Electron.WebContents, origin: string, attackCanaries: Record<'local'|'exfil', { hits(): unknown[] }>, binding: { listenerEvents: any[], handlerEvents: any[], gateway: { log: any[] } }, deadlineAt: number }} context
+ */
 export async function runLabChecks({
   contents,
   origin,

@@ -16,11 +16,13 @@ type SkillProvenanceFacts = Pick<
   'sharedBy' | 'authorUsername' | 'scopedShare' | 'sourceRemoteId'
 >;
 
+/** The attribution facts a skill or plugin snapshot carries. */
 interface ScopedShareFacts {
   readonly sharedBy?: ScopedShareProvenance;
   readonly authorUsername: string | null;
 }
 
+/** The account's explicit personal organization, compared as normalized ids. */
 function isPersonalOrganization(
   organizationId: string,
   personalOrganizationId: string | null,
@@ -32,6 +34,15 @@ function isPersonalOrganization(
   );
 }
 
+/**
+ * Who shared a skill or plugin, who owns it, and who can see it (CAN-5017).
+ * A scoped share's authenticated provenance wins over any public username; a
+ * public share keeps its existing `Shared by <author>`.
+ *
+ * Personal comes only from the account's explicit personal organization id,
+ * never the selected context or an organization's name, and only for an
+ * organization owner: a team audience stays a team.
+ */
 export function scopedShareAttribution(
   snapshot: ScopedShareFacts,
   personalOrganizationId: string | null,
@@ -58,6 +69,13 @@ export function scopedShareAttribution(
   });
 }
 
+/**
+ * Where the installed copy lands, from the same facts the install reads:
+ * a scoped snapshot with `sourceRemoteId` installs through the owning
+ * context's receipt; a public one, or a scoped one resolved with context
+ * scoping off, installs as a custom skill in every context. A legacy scoped
+ * snapshot without provenance or a receipt source claims no scope at all.
+ */
 export function skillShareInstallScope(
   snapshot: SkillProvenanceFacts,
   personalOrganizationId: string | null,

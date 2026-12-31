@@ -1,6 +1,4 @@
-import { webSearchTextForCard } from '@canopy/core-runtime/node/agent/secrets';
 import { CANOPY_INJECTED_TOOL_REGISTRY } from '@canopy/execution-engine/lib/canopy-injected-tools';
-import { realpath } from 'node:fs/promises';
 import * as nodePath from 'node:path';
 import { approvalFileChangeForClaudeTool } from '@canopy/protocol/approvals';
 import type {
@@ -9,23 +7,23 @@ import type {
   ApprovalRuleTarget,
 } from '../../types';
 import { suggestedCommandPattern } from '../../lib/approval-engine';
-import { agentToolPath, hasUnclearSpelling } from './paths';
 
 interface ClaudeToolApprovalRequirement {
   check: ApprovalCheck;
   details: ApprovalRequestDetails;
   suggestedTarget: ApprovalRuleTarget;
+  /**
+   * Display label substituted for the raw tool name in the approval title.
+   * Call sites compose `<actor> wants to use <titleTool>` so each surface
+   * keeps its own actor attribution ("Claude", "Claude Code", "Agent") on the
+   * most trusted line of the prompt.
+   */
   titleTool?: string;
 }
 
 interface ClaudeToolCheckResult extends ClaudeToolApprovalRequirement {
   additionalRequirements?: ClaudeToolApprovalRequirement[];
   failClosedReason?: string;
-}
-
-export interface ClaudeToolCheckOptions {
-  readonly mcpServers?: Iterable<string>;
-  readonly toolFolder?: string | null;
 }
 
 function toolFallback(toolName: string): ClaudeToolCheckResult {
@@ -38,6 +36,12 @@ function toolFallback(toolName: string): ClaudeToolCheckResult {
 
 const CLAUDE_SKILL_DISPLAY_NAME_MAX_LENGTH = 80;
 
+/**
+ * Skill names are `<skill>` or `<plugin>:<skill>` identifiers. The name is
+ * model-supplied and lands on the approval prompt, so anything outside that
+ * shape (whitespace, control characters, prose that could imitate app-authored
+ * copy) falls back to the generic `Skill` display instead of being rendered.
+ */
 const CLAUDE_SKILL_NAME_PATTERN = /^[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)?$/;
 
 function checkForSkill(
@@ -49,6 +53,8 @@ function checkForSkill(
     return toolFallback(toolName);
   }
 
+  // The pattern requires at least one character, so empty and whitespace-only
+  // names fall back rather than rendering a blank name in the prompt.
   const skillName = rawSkillName.trim();
   if (!CLAUDE_SKILL_NAME_PATTERN.test(skillName)) {
     return toolFallback(toolName);
@@ -82,6 +88,7 @@ function checkForCommand(
   };
 }
 
+/** Lexical display convenience only; deliberately does not resolve symlinks. */
 export function approvalFileDisplayPath(
   providerPath: string,
   cwd: string | undefined,
@@ -121,24 +128,21 @@ function checkForFileWrite(
       ...(displayPath ? { displayPath } : {}),
       ...(change ? { change } : {}),
     },
-    suggestedTarget: { kind: 'file-write', path: agentToolPath(path) },
+    suggestedTarget: { kind: 'file-write', path },
   };
 }
 
-function checkForMultiEdit(
-  toolName: string,
-  input: Record<string, unknown>,
-  cwd?: string,
-): ClaudeToolCheckResult {
-  const file = checkForFileWrite(toolName, input.file_path, input, cwd);
-  return {
-    ...toolFallback(toolName),
-    ...(file.check.kind === 'file-write'
-      ? { additionalRequirements: [file] }
-      : {}),
-  };
-}
-
+/**
+ * True for a Glob pattern that stays under its search root: no space around it
+ * (the provider may drop it, as in {@link isCertainReadPath}), not absolute on
+ * either platform, no leading `~`, and no `..` segment on either separator,
+ * inside a brace or extglob alternative (`{..,x}`, `@(..)`), or spelled with
+ * escaped dots (`\.\.`), and no alternative that starts with a separator,
+ * `~` or a drive letter (`{/etc,x}`) or is a `.` that can join another into
+ * `..` (`.{.,}`), any of which an engine that expands or unescapes before
+ * matching would follow. `{.github,docs}` stays contained.
+ * Managed delegation children and Auto read containment both rely on it.
+ */
 export function isContainedGlobPattern(pattern: unknown): pattern is string {
   return (
     typeof pattern === 'string' &&
@@ -155,9 +159,14 @@ export function isContainedGlobPattern(pattern: unknown): pattern is string {
   );
 }
 
+/**
+ * True for a read target Auto may trust: absolute, with no `~` or `..`
+ * segment, and no space around it, which the provider may drop and so open a
+ * different file. Splitting on both separators can only make it stricter.
+ */
 function isCertainReadPath(rawPath: string): boolean {
   return (
-    !hasUnclearSpelling(rawPath) &&
+    rawPath === rawPath.trim() &&
     nodePath.isAbsolute(rawPath) &&
     !rawPath
       .split(/[\\/]/)
@@ -165,34 +174,21 @@ function isCertainReadPath(rawPath: string): boolean {
   );
 }
 
+/**
+ * For hosts whose native-tool mappers resolve a path before this adapter runs
+ * (Copilot, OpenCode): keep the read target only when every raw path argument
+ * of the operation is one {@link isCertainReadPath} trusts, so a relative,
+ * `~` or `..` argument the mapper collapsed still prompts in Auto. Only a Glob
+ * or Grep may name no raw path, because it then searches the launch cwd. A
+ * dropped target also drops the mapper's projection from the card, which then
+ * shows the raw path the agent sent.
+ */
 export function guardMappedReadPath(
   result: ClaudeToolCheckResult,
   rawPaths: readonly unknown[],
 ): ClaudeToolCheckResult {
   const { check, details } = result;
-  const unclear = rawPaths.find(
-    (value): value is string =>
-      typeof value === 'string' && hasUnclearSpelling(value),
-  );
-  if (check.kind === 'file-write')
-    return unclear === undefined
-      ? result
-      : {
-          ...result,
-          check: { ...check, path: unclear },
-          details:
-            details.kind === 'file-write'
-              ? { ...details, path: unclear, displayPath: undefined }
-              : details,
-          suggestedTarget: { kind: 'file-write', path: agentToolPath(unclear) },
-        };
-  if (
-    check.kind !== 'tool' ||
-    (check.readPath === undefined &&
-      check.unclearReadPath === undefined &&
-      unclear === undefined)
-  )
-    return result;
+  if (check.kind !== 'tool' || check.readPath === undefined) return result;
   const defaultsToCwd = check.toolName === 'Glob' || check.toolName === 'Grep';
   if (
     (rawPaths.length > 0 || defaultsToCwd) &&
@@ -201,7 +197,8 @@ export function guardMappedReadPath(
     )
   )
     return result;
-  const [rawPath, ...others] = rawPaths;
+  // Each host passes one operation's raw path, so the first is the target.
+  const [rawPath] = rawPaths;
   const path =
     typeof rawPath === 'string'
       ? rawPath
@@ -210,12 +207,7 @@ export function guardMappedReadPath(
         : undefined;
   return {
     ...result,
-    check: {
-      kind: 'tool',
-      toolName: check.toolName,
-      unclearReadPath:
-        typeof rawPath === 'string' && others.length === 0 ? rawPath : null,
-    },
+    check: { kind: 'tool', toolName: check.toolName },
     details:
       details.kind === 'tool'
         ? {
@@ -242,64 +234,37 @@ function readInputSummary(
   return input.pattern;
 }
 
-function uncertainRead(
-  rawPath: string,
-  toolFolder: string | null | undefined,
-): Pick<
-  Extract<ApprovalCheck, { kind: 'tool' }>,
-  'unclearReadPath' | 'readFolder'
-> {
-  if (toolFolder === undefined || nodePath.isAbsolute(agentToolPath(rawPath)))
-    return { unclearReadPath: rawPath };
-  return toolFolder !== null && nodePath.isAbsolute(toolFolder)
-    ? { unclearReadPath: rawPath, readFolder: toolFolder }
-    : { unclearReadPath: null };
-}
-
-export async function reportedToolFolder(
-  reported: string | undefined,
-  worktree: string | undefined,
-): Promise<string | null> {
-  if (reported === undefined || !nodePath.isAbsolute(reported)) return null;
-  if (worktree === undefined) return reported;
-  const real = await realpath(worktree).catch(() => undefined);
-  if (real === undefined) return reported;
-  const inside = nodePath.relative(real, reported);
-  return inside === '..' ||
-    inside.startsWith(`..${nodePath.sep}`) ||
-    nodePath.isAbsolute(inside)
-    ? reported
-    : nodePath.join(worktree, inside);
-}
-
-function searchFolder(
-  toolFolder: string | null | undefined,
-  cwd: string | undefined,
-): string | null | undefined {
-  if (toolFolder === undefined) return cwd;
-  return toolFolder !== null && nodePath.isAbsolute(toolFolder)
-    ? toolFolder
-    : null;
-}
-
+/**
+ * Read tools carry their target on the `tool` check so Auto can allow
+ * canonical in-workspace reads. `readPath` is omitted, and the read prompts,
+ * whenever its meaning is not certain: relative paths (the provider resolves
+ * them against its current directory, which a shell `cd` can move away from
+ * the launch cwd), any `~` segment (the provider may expand it, including
+ * after a mapper joined it onto the cwd), any `..` segment (collapsing it
+ * lexically before symlinks resolve can name a different file from the one
+ * the OS opens), space around the path (the provider may drop it), and Glob
+ * patterns that can leave their root. A Glob or Grep
+ * with no `path` arrives here as the launch cwd. That relies on the provider
+ * keeping its current directory inside the launch cwd's tree: Claude Code
+ * resets its shell cwd when a command leaves the allowed directories, and
+ * Canopy grants it none beyond the worktree.
+ */
 function checkForFileRead(
   toolName: string,
   rawPath: unknown,
   input: Record<string, unknown>,
   cwd?: string,
-  toolFolder?: string | null,
 ): ClaudeToolCheckResult {
   if (typeof rawPath !== 'string') {
-    return {
-      ...toolFallback(toolName),
-      check: { kind: 'tool', toolName, unclearReadPath: null },
-    };
+    return toolFallback(toolName);
   }
   const readPath = isCertainReadPath(rawPath)
     ? nodePath.resolve(rawPath)
     : undefined;
   const containedPattern =
     toolName !== 'Glob' || isContainedGlobPattern(input.pattern);
+  // An uncertain target shows exactly what the agent sent: a lexical
+  // projection would collapse `link/..` into a harmless-looking name.
   const displayPath = readPath
     ? (approvalFileDisplayPath(rawPath, cwd) ??
       (cwd !== undefined && rawPath === cwd ? '.' : undefined))
@@ -309,9 +274,7 @@ function checkForFileRead(
     check: {
       kind: 'tool',
       toolName,
-      ...(readPath && containedPattern
-        ? { readPath }
-        : uncertainRead(rawPath, toolFolder)),
+      ...(readPath && containedPattern ? { readPath } : {}),
     },
     details: {
       kind: 'tool',
@@ -385,9 +348,19 @@ function webSearchDomainHost(value: unknown): string | undefined {
   }
 }
 
+/** A search query as an approval card shows it, or an empty string. */
 function webSearchQueryForCard(query: unknown): string {
   if (typeof query !== 'string') return '';
-  const characters = Array.from(webSearchTextForCard(query));
+  // Model text on an app card: no control, format or bidi characters, and no
+  // double quotes, so the query can't close its quotes and add text that
+  // reads as the app's. Cut by code point so a character is never split.
+  const characters = Array.from(
+    query
+      .replace(/[\p{Cc}\p{Cf}]/gu, ' ')
+      .replace(/["“”]/gu, "'")
+      .replace(/\s+/gu, ' ')
+      .trim(),
+  );
   return characters.length > 200
     ? `${characters.slice(0, 199).join('')}…`
     : characters.join('');
@@ -399,12 +372,18 @@ function checkForWebSearch(
   const query = webSearchQueryForCard(input.query);
   const searches = query ? `Searches the web for "${query}".` : undefined;
   const allowedDomains = input.allowed_domains;
+  // A null bound names no domains, as an omitted one does.
   if (allowedDomains === undefined || allowedDomains === null) {
+    // An ordinary search names no domains: the search engine chooses them.
+    // Ask for every host as a grant, as Cursor's web search does, so any
+    // network deny blocks it and no generic WebSearch tool allow answers it.
     return {
       check: { kind: 'network', host: '*', isGrant: true },
       details: {
         kind: 'network',
         host: '*',
+        // The remembered rule is a network allow for every host, so it also
+        // answers fetches and other network requests: say so before "Always".
         reason: `${searches ? `${searches} The search engine chooses the domains.` : 'Web search chooses its own domains.'} Remembering it allows network access to every site.`,
       },
       suggestedTarget: { kind: 'network', host: '*' },
@@ -456,11 +435,16 @@ function checkForMcp(
   };
 }
 
+/**
+ * Derives the policy-engine `ApprovalCheck`, the renderer-facing
+ * `ApprovalRequestDetails`, and a suggested "always allow/deny" rule target
+ * for a given Claude tool name + input. See the tool -> check mapping table
+ * in `docs/planning/2026-07-20-tool-approval-ux/plan.md` (Task 6).
+ */
 export function approvalCheckForClaudeTool(
   toolName: string,
   input: Record<string, unknown>,
   cwd?: string,
-  options: ClaudeToolCheckOptions = {},
 ): ClaudeToolCheckResult {
   if (toolName === CANOPY_INJECTED_TOOL_REGISTRY.watch_command.claudeToolName)
     return checkForCommand(toolName, input, cwd);
@@ -482,9 +466,6 @@ export function approvalCheckForClaudeTool(
   if (toolName === 'Edit' || toolName === 'Write') {
     return checkForFileWrite(toolName, input.file_path, input, cwd);
   }
-  if (toolName === 'MultiEdit') {
-    return checkForMultiEdit(toolName, input, cwd);
-  }
   if (toolName === 'NotebookEdit') {
     return checkForFileWrite(toolName, input.notebook_path, input, cwd);
   }
@@ -498,136 +479,35 @@ export function approvalCheckForClaudeTool(
     return checkForSkill(toolName, input);
   }
   if (toolName === 'Read') {
-    return checkForFileRead(
-      toolName,
-      input.file_path,
-      input,
-      cwd,
-      options.toolFolder,
-    );
+    return checkForFileRead(toolName, input.file_path, input, cwd);
   }
   if (toolName === 'NotebookRead') {
-    return checkForFileRead(
-      toolName,
-      input.notebook_path,
-      input,
-      cwd,
-      options.toolFolder,
-    );
+    return checkForFileRead(toolName, input.notebook_path, input, cwd);
   }
   if (toolName === 'Glob' || toolName === 'Grep') {
-    return checkForFileRead(
-      toolName,
-      input.path ?? searchFolder(options.toolFolder, cwd),
-      input,
-      cwd,
-      options.toolFolder,
-    );
+    return checkForFileRead(toolName, input.path ?? cwd, input, cwd);
   }
-  const mcp = resolveClaudeMcpToolName(toolName, options.mcpServers);
-  if (mcp?.kind === 'resolved')
-    return checkForMcp(toolName, mcp.server, mcp.tool);
-  if (mcp)
-    return {
-      ...toolFallback(toolName),
-      failClosedReason: unresolvedMcpToolReason(toolName, mcp),
-    };
+  if (toolName.startsWith('mcp__')) {
+    const remainder = toolName.slice('mcp__'.length);
+    const separatorIndex = remainder.indexOf('__');
+    if (separatorIndex > 0 && separatorIndex < remainder.length - 2) {
+      const server = remainder.slice(0, separatorIndex);
+      const tool = remainder.slice(separatorIndex + 2);
+      if (tool.includes('__')) {
+        // The SDK permission callback exposes only the flattened qualified
+        // name, not separate MCP server/tool fields. A second separator is
+        // therefore ambiguous (server `a` + tool `b__c` and server `a__b` +
+        // tool `c` both become `mcp__a__b__c`). Deny instead of persisting an
+        // approval identity that could later authorize the other pair.
+        const fallback = toolFallback(toolName);
+        return {
+          ...fallback,
+          failClosedReason:
+            'Ambiguous MCP server/tool identity; denied by default.',
+        };
+      }
+      return checkForMcp(toolName, server, tool);
+    }
+  }
   return toolFallback(toolName);
-}
-
-export interface ClaudeMcpToolSplit {
-  readonly server: string;
-  readonly tool: string;
-}
-
-export type ClaudeMcpToolIdentity =
-  | ({ readonly kind: 'resolved' } & ClaudeMcpToolSplit)
-  | {
-      readonly kind: 'ambiguous';
-      readonly candidates: readonly ClaudeMcpToolSplit[];
-    }
-  | {
-      readonly kind: 'collision';
-      readonly split: ClaudeMcpToolSplit;
-      readonly servers: readonly string[];
-    }
-  | {
-      readonly kind: 'unknown';
-      readonly splits: readonly ClaudeMcpToolSplit[];
-      readonly registered: boolean;
-    };
-
-export function claudeMcpServerSegment(name: string): string {
-  const segment = name.replace(/[^a-zA-Z0-9_-]/g, '_');
-  return name.startsWith('claude.ai ')
-    ? segment.replace(/_+/g, '_').replace(/^_|_$/g, '')
-    : segment;
-}
-
-export function resolveClaudeMcpToolName(
-  toolName: string,
-  registeredServers: Iterable<string> | undefined,
-): ClaudeMcpToolIdentity | undefined {
-  if (!toolName.startsWith('mcp__')) return undefined;
-  const remainder = toolName.slice('mcp__'.length);
-  const splits: ClaudeMcpToolSplit[] = [];
-  for (
-    let index = remainder.indexOf('__', 1);
-    index > 0 && index < remainder.length - 2;
-    index = remainder.indexOf('__', index + 1)
-  )
-    splits.push({
-      server: remainder.slice(0, index),
-      tool: remainder.slice(index + 2),
-    });
-  const [only] = splits;
-  if (!only) return undefined;
-  if (splits.length === 1) return { kind: 'resolved', ...only };
-  if (registeredServers === undefined)
-    return { kind: 'unknown', splits, registered: false };
-  const bySegment = new Map<string, Set<string>>();
-  for (const server of registeredServers) {
-    const segment = claudeMcpServerSegment(server);
-    bySegment.set(segment, (bySegment.get(segment) ?? new Set()).add(server));
-  }
-  const candidates = splits.filter((split) => bySegment.has(split.server));
-  const [match] = candidates;
-  if (candidates.length > 1) return { kind: 'ambiguous', candidates };
-  if (!match) return { kind: 'unknown', splits, registered: true };
-  const servers = [...(bySegment.get(match.server) ?? [])];
-  return servers.length > 1
-    ? { kind: 'collision', split: match, servers }
-    : { kind: 'resolved', ...match };
-}
-
-function joinList(items: readonly string[], conjunction = 'or'): string {
-  const last = items[items.length - 1] ?? '';
-  return items.length > 2
-    ? `${items.slice(0, -1).join(', ')}, ${conjunction} ${last}`
-    : items.join(` ${conjunction} `);
-}
-
-function describeMcpSplits(splits: readonly ClaudeMcpToolSplit[]): string {
-  return joinList(
-    splits.map(({ server, tool }) => `server "${server}" with tool "${tool}"`),
-  );
-}
-
-export function unresolvedMcpToolReason(
-  toolName: string,
-  identity: Exclude<ClaudeMcpToolIdentity, { kind: 'resolved' }>,
-): string {
-  const opening = `Couldn't tell which MCP server runs ${toolName}`;
-  if (identity.kind === 'collision')
-    return `${opening}: servers ${joinList(
-      identity.servers.map((server) => `"${server}"`),
-      'and',
-    )} ${identity.servers.length > 2 ? 'all' : 'both'} appear as "${identity.split.server}" in tool calls. Rename one of these servers.`;
-  if (identity.kind === 'ambiguous')
-    return `${opening}: it could be ${describeMcpSplits(identity.candidates)}, and ${identity.candidates.length > 2 ? 'all of these servers are' : 'both servers are'} connected. Rename a server so no server's name starts with another's followed by "__".`;
-  if (identity.registered)
-    return `${opening}: no connected server is named ${joinList(
-      identity.splits.map(({ server }) => `"${server}"`),
-    )}. Check that the server is connected, then try again.`;
-  return `${opening}: it could be ${describeMcpSplits(identity.splits)}, and this chat couldn't list its connected servers to check. Rename the server or tool so its name has no "__".`;
 }

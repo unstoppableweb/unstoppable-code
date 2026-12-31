@@ -41,6 +41,18 @@ import {
   selectedWorkspaceIdsOf,
 } from './shared-multi-repo-prepare';
 
+/*
+ * CAN-9912 L6: `core.workspace.sharedMultiRepo.create` on core-daemon.
+ *
+ * Core owns the creation journal, hosted request and recovery. The existing
+ * setup owner receives only the accepted project and pinned identity.
+ *
+ * Uses the daemon's own Cloud account authority + request port, W5 workspace
+ * records, workspace context store, organization catalog, and Git reader; the
+ * handler enforces peer-only `core.orgProject.catalog.write` and local/paired
+ * desktop caller identity before reading credentials or touching disk.
+ */
+
 interface CloudCreateHttpError extends Error {
   readonly status?: number;
   readonly serverCode?: string;
@@ -136,13 +148,18 @@ export interface DaemonSharedMultiRepoCreateOptions {
   >;
   readonly dataRoot: string;
   readonly os: string | null;
+  /** The bundled composition's Git reader; split mode has none. */
   readonly git: () => Pick<GitRepositoryReader, 'read'> | undefined;
   readonly gitTimeoutMs: number;
   readonly canopyJson?: CanopyJsonSourcePort;
   readonly repoRoot?: ReferenceRepoRoot;
+  /** Optional rename implementation for deterministic atomic-write tests. */
   readonly journalRename?: typeof renameReplacing;
+  /** Catalog subscription's install UUID, or null until supplied. */
   readonly readDeviceId?: () => Promise<string | null> | string | null;
+  /** Production supplies the desktop's setup owner over its private channel. */
   readonly setup?: SharedMultiRepoSetupPort['setup'];
+  /** Storage ownership table; defaults to compiled `STORAGE_OWNERSHIP`. */
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly now?: () => string;
   readonly reportError?: (error: unknown) => void;

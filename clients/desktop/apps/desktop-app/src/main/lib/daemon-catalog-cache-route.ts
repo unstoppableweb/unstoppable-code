@@ -31,6 +31,14 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/**
+ * Electron main's only route to the plugin catalog documents (CAN-9911 T03).
+ * The daemon is their single writer; this route never falls back to a main
+ * writer. A refusal before the send is `not_sent`; a reply is the daemon's
+ * own settlement; a lost reply after the send is `outcome_unknown`.
+ */
+
+/** Hosts that publish through the daemon: every supported desktop. */
 export const DAEMON_CATALOG_CACHE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -41,6 +49,7 @@ type Params<K extends Operation> = Omit<
   CanopySchemaInput<Definitions[K]['params']>,
   '_meta'
 >;
+/** Both publications settle with the daemon's token and outcomes. */
 type Result = CanopySchemaOutput<
   Definitions['worker.catalog.cache.publish']['result']
 >;
@@ -55,17 +64,21 @@ export interface DaemonCatalogCacheClient {
 export type CatalogCacheSettlement =
   | { readonly kind: 'published'; readonly result: Result }
   | {
+      /** The daemon answered with a refusal; nothing beyond `outcomes` landed. */
       readonly kind: 'refused';
       readonly payload: CanopyErrorPayload;
       readonly token: WorkerCatalogCacheToken | null;
       readonly outcomes: readonly WorkerCatalogCacheOutcome[];
     }
   | {
+      /** Nothing reached the daemon; nothing was written. */
       readonly kind: 'not_sent';
       readonly message: string;
+      /** Pre-send daemon outage reason, when proven before dispatch. */
       readonly outage?: string;
     }
   | {
+      /** Sent, and the reply was lost: either document may be installed. */
       readonly kind: 'outcome_unknown';
       readonly message: string;
     };
@@ -76,6 +89,11 @@ export interface DaemonCatalogCacheRouteOptions {
   readonly reachable?: () => boolean;
 }
 
+/**
+ * Runs after the session is ready and immediately before the send; a throw
+ * settles `not_sent` with its message. It keeps the caller's own fences as
+ * close to the daemon's install as the round trip allows.
+ */
 export type CatalogCacheSendGuard = () => void;
 
 export interface DaemonCatalogCacheRoute {
@@ -91,6 +109,7 @@ export interface DaemonCatalogCacheRoute {
     params: Params<'worker.catalog.cache.publishPair'>,
     guard?: CatalogCacheSendGuard,
   ): Promise<CatalogCacheSettlement>;
+  /** The daemon store's current token, or `null` when it can't be read. */
   token(): Promise<WorkerCatalogCacheToken | null>;
 }
 
@@ -122,8 +141,12 @@ async function defaultSession(): Promise<DaemonCatalogCacheClient> {
   try {
     context = await getElectronDaemonFilesContext();
   } catch (error) {
+    // Host setup failed before any connection: an outage, as for plugin writes.
     throw markUnreachable(error, 'host_unavailable');
   }
+  // The daemon resolves the data root itself; another folder here would
+  // publish one root while main reads another. A symlinked spelling of the
+  // same folder (`/var` and `/private/var`) is the same root.
   if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir())))
     throw new CatalogCacheNotSentError(
       "Couldn't save the plugin catalog because the background service uses another data folder. The existing file hasn't changed.",
@@ -150,6 +173,7 @@ function payloadOf(error: unknown): CanopyErrorPayload | null {
     : null;
 }
 
+/** A transport or lifecycle settlement of the request, not the daemon's answer. */
 function isLostReply(payload: CanopyErrorPayload): boolean {
   if (payload.code === WORKER_CATALOG_CACHE_CODES.outcomeUnknown) return false;
   return (

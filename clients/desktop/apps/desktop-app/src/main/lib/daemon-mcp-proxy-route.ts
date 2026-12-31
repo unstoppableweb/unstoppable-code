@@ -31,6 +31,18 @@ import {
 } from '../mcp/mcp-proxy-host-responder';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/**
+ * Electron main's client for `core.catalog.mcpServer.proxy.getState` and
+ * `.applyPort` on core-daemon (CAN-9911), which owns the `mcpProxyPort`
+ * preference and decides each port change. Main keeps the loopback listener
+ * and answers the daemon's listener requests over the MCP proxy host channel
+ * on the same pinned proven-peer connection that sends both operations.
+ * Selected on macOS, Linux and Windows (`win32: true`). Nothing runs in
+ * process: an unselected host, a latched or unreachable daemon, another data
+ * root or a daemon without these operations fails closed with a typed
+ * `unavailable` error before anything is sent.
+ */
+
 export const DAEMON_MCP_PROXY_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -98,6 +110,8 @@ interface ActiveBridge {
 
 let activeBridge: ActiveBridge | undefined;
 let openingBridge: Promise<ProxySession> | undefined;
+let responderFactory: () => McpProxyHostResponder = (): McpProxyHostResponder =>
+  createMcpProxyHostResponder();
 
 function detachBridge(): void {
   const current = activeBridge;
@@ -106,6 +120,16 @@ function detachBridge(): void {
     current.responder.stop();
     current.close();
   }
+}
+
+/** Test seam: a responder over a fake listener, and a clean bridge. */
+export function resetDaemonMcpProxyBridgeForTests(
+  factory?: () => McpProxyHostResponder,
+): void {
+  detachBridge();
+  openingBridge = undefined;
+  responderFactory =
+    factory ?? ((): McpProxyHostResponder => createMcpProxyHostResponder());
 }
 
 const NOT_REACHED = 'The MCP proxy service could not be reached.';
@@ -163,7 +187,7 @@ async function ensureBridge(operation: string): Promise<ProxySession> {
   }
   const open = (async (): Promise<ProxySession> => {
     detachBridge();
-    const responder = createMcpProxyHostResponder();
+    const responder = responderFactory();
     const handle = await session.client.openStream(OP_HOST_REQUESTS, {
       cursor: null,
     });
@@ -172,12 +196,17 @@ async function ensureBridge(operation: string): Promise<ProxySession> {
       handle.close();
       throw unavailableError(NOT_REACHED);
     }
+    // `session.client` throws once `session.signal` has aborted
+    // (electron-daemon-connection). close() runs inside that abort, so
+    // the client signal is captured while the session is still live.
     const clientSignal = session.client.signal;
     const onAbort = (): void => {
       if (activeBridge?.session === session) detachBridge();
     };
     session.signal.addEventListener('abort', onAbort, { once: true });
     clientSignal.addEventListener('abort', onAbort, { once: true });
+    // Frames delivered while the stream attaches wait for the bridge; an end
+    // among them means it is already gone, so no dead bridge is cached.
     let attached = false;
     let endedWhileAttaching = false;
     const held: McpProxyHostRequest[] = [];
@@ -258,6 +287,7 @@ async function callDaemon<T>(
   }
 }
 
+/** Both proxy operations for `core-catalog-adapter.ts`, routed to core-daemon. */
 export function createDaemonMcpProxyHandlers(): {
   queries: CanopyDispatcherHandlerMap<
     typeof CORE_CATALOG_MCP_PROXY_QUERY_DEFINITIONS
@@ -276,6 +306,7 @@ export function createDaemonMcpProxyHandlers(): {
     instructions: {
       [OP_APPLY_PORT]: ({ port }, context) =>
         callDaemon(OP_APPLY_PORT, (session) => {
+          // From here the daemon may change the port.
           context.markDispatched?.();
           return session.client.instruction(
             OP_APPLY_PORT,

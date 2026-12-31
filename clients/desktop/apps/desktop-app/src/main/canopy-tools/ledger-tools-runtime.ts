@@ -45,18 +45,44 @@ export {
   LedgerChatToolsSession,
   executeLedgerInjectedTool,
   ledgerUnavailableResult,
+  type LedgerChatScope,
   type LedgerChatSettings,
   type LedgerChatTarget,
+  type LedgerChatToolsSessionOptions,
+  type LedgerDelegateCaller,
+  type LedgerDelegateParent,
   type LedgerDelegationFeedEntrySnapshot,
   type LedgerDelegationFeedRuntime,
+  type LedgerDelegationFeedSearch,
+  type LedgerDelegationFeedUpdate,
   type LedgerDelegationFeedValidation,
   type LedgerHarness,
+  type LedgerPipelineAgentCaller,
   type LedgerToolInvocation,
   type LedgerToolKey,
+  type LedgerToolsBindingRegistry,
+  type LedgerToolsDispatcher,
   type LedgerToolsHost,
   type LedgerToolsRuntime,
+  type LedgerToolsUnavailableReason,
 } from '@canopy/execution-engine/node/ledger-tools/runtime';
 
+/*
+ * The desktop host of the Agent Ledger tools for chat sessions (native Code
+ * and Cowork chats, Cursor, the Claude Code terminal and App Advisor), for
+ * the runs of managed delegates and for the attempts of desktop-run pipeline
+ * agents: the exposure gate, the desktop's caller, dispatcher and prompt,
+ * and the session openers. The tools runtime itself is shared
+ * (`@canopy/execution-engine/node/ledger-tools/runtime`).
+ *
+ * Every call goes through the desktop dispatcher (`core.ledger.*`) as a
+ * trusted in-process host caller.
+ */
+
+/**
+ * App-managed chats without a Ledger scope in v1 (LD07). App Advisor chats
+ * have one: their Work Entry.
+ */
 const NON_LEDGER_PROJECT_IDS: ReadonlySet<string> = new Set([
   STANDALONE_CHAT_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
@@ -66,6 +92,7 @@ const NON_LEDGER_PROJECT_IDS: ReadonlySet<string> = new Set([
 
 let boundDispatcher: LedgerToolsDispatcher | null = null;
 
+/** The host supplies the already-running desktop dispatcher, or null at shutdown. */
 export function bindLedgerToolsDispatcher(
   dispatcher: LedgerToolsDispatcher | null,
 ): void {
@@ -82,6 +109,15 @@ function isLedgerFlagEnabled(): boolean {
   }
 }
 
+/**
+ * Fails closed on a degraded read. When the preferences file is corrupt,
+ * unreadable or on an unsupported version, `readPreferencesFile()` returns
+ * recovered or default preferences, where recording is on, so a person's
+ * earlier "off" could silently come back. Until the app has shown the
+ * recovery notice, recording stays off: the safeguard approval defaults use
+ * (`approvalDefaultsFromPreferences`). A fresh install has no load error and
+ * keeps the default.
+ */
 async function readAgentRecordingEnabled(): Promise<boolean> {
   try {
     const preferences = await readPreferencesFile();
@@ -118,10 +154,18 @@ export const DESKTOP_LEDGER_TOOLS_HOST: LedgerToolsHost = {
   },
 };
 
+/**
+ * The container a chat's Ledger tools bind to, from synchronous checks only:
+ * a default-mode chat in a known code workspace (its worktree) or Cowork
+ * workspace (its Work Entry), or an App Advisor chat (the Work Entry its
+ * session started in, never the entry selected later). Other app-managed
+ * chats get none in v1 (LD07).
+ */
 export function ledgerChatContainerFor(
   target: Pick<LedgerChatTarget, 'projectId' | 'worktreeId' | 'assistantMode'>,
   host: Pick<LedgerToolsHost, 'workspaceType'> = DESKTOP_LEDGER_TOOLS_HOST,
 ): LedgerContainer | null {
+  // Default Bot only: the advisor_entry contract pins appWorkspaceId to app-advisor.
   if (target.projectId === APP_ADVISOR_PROJECT_ID) {
     return target.assistantMode === 'app-advisor' &&
       isSafeLedgerContainerId(target.worktreeId)
@@ -159,6 +203,11 @@ export function ledgerChatContainerFor(
   }
 }
 
+/**
+ * The synchronous half of the exposure gate: the flag, and a chat that can
+ * have a Ledger scope. False means the session gets no Ledger tools without
+ * any I/O; true still needs `resolveLedgerToolExposure`.
+ */
 export function mayExposeLedgerTools(
   target: LedgerChatTarget,
   host: LedgerToolsHost = DESKTOP_LEDGER_TOOLS_HOST,
@@ -166,6 +215,11 @@ export function mayExposeLedgerTools(
   return host.isFlagEnabled() && ledgerChatContainerFor(target, host) !== null;
 }
 
+/**
+ * The advertisement gate: `canopy-ledger-enabled`, the "Agents add to the
+ * Feed" setting, and a resolvable scope binding (a known container with a
+ * creation time). Null when any fails. Reads no Ledger storage.
+ */
 export async function resolveLedgerToolExposure(
   target: LedgerChatTarget,
   host: LedgerToolsHost = DESKTOP_LEDGER_TOOLS_HOST,
@@ -184,6 +238,12 @@ export async function resolveLedgerToolExposure(
   }
 }
 
+/**
+ * The advertisement gate of a pipeline agent with no task, recording to its
+ * run owner's global (workflow) Ledger: `canopy-ledger-enabled`, the "Agents
+ * add to the Feed" setting, and the owner's global Ledger for the signed-in
+ * account, which binding mints on first use. Null when any fails.
+ */
 export async function resolveLedgerGlobalToolExposure(
   owner: LedgerGlobalOwner,
   host: LedgerToolsHost = DESKTOP_LEDGER_TOOLS_HOST,
@@ -201,6 +261,11 @@ export async function resolveLedgerGlobalToolExposure(
   }
 }
 
+/**
+ * The file root a session's working directory belongs to, for Ledger
+ * reference files: the App Advisor or Cowork folder, the selected repository
+ * of a multi-repository project, or the single repository.
+ */
 export function ledgerReferenceRootIdFor(
   target: LedgerChatTarget,
   container: LedgerContainer,
@@ -214,6 +279,10 @@ export function ledgerReferenceRootIdFor(
     : target.projectId;
 }
 
+/**
+ * The Ledger block for the system prompt or developer instructions of a
+ * session whose Ledger tools are exposed.
+ */
 export function ledgerToolPromptFor(options: {
   readonly target: LedgerChatTarget;
   readonly scope: LedgerChatScope;
@@ -224,6 +293,7 @@ export function ledgerToolPromptFor(options: {
   readonly pipelineAgent?: LedgerPipelineAgentCaller;
   readonly host?: LedgerToolsHost;
 }): string {
+  // A global (workflow) Ledger's entries reference no files.
   if (options.scope.container.kind === 'global') {
     return buildLedgerToolPrompt(options.harness, {
       ...(options.toolNames ? { toolNames: options.toolNames } : {}),
@@ -240,6 +310,8 @@ export function ledgerToolPromptFor(options: {
       options.host,
     ),
     ...(options.toolNames ? { toolNames: options.toolNames } : {}),
+    // Neither App Advisor, a managed delegate nor a pipeline agent has a
+    // Plan mode, so their prompts need no exception.
     ...(options.scope.container.kind === 'advisor_entry' ||
     options.delegate !== undefined ||
     options.pipelineAgent !== undefined
@@ -250,6 +322,7 @@ export function ledgerToolPromptFor(options: {
   });
 }
 
+/** Session options a desktop opener takes: the host defaults to the desktop's. */
 type DesktopLedgerSessionOptions = Omit<
   LedgerChatToolsSessionOptions,
   'scope' | 'host'
@@ -265,12 +338,19 @@ async function openLedgerToolsSession(
     : new LedgerChatToolsSession({ ...options, host, scope });
 }
 
+/** Opens a session's Ledger tools when the exposure gate passes. */
 export function openLedgerChatTools(
   options: Omit<DesktopLedgerSessionOptions, 'delegate' | 'pipelineAgent'>,
 ): Promise<LedgerChatToolsSession | null> {
   return openLedgerToolsSession(options);
 }
 
+/**
+ * Opens the Ledger tools of one managed delegate run when the same gate as
+ * its root chat's passes: `canopy-ledger-enabled`, the "Agents add to the
+ * Feed" setting, and a Ledger scope for the chat (`target`) the delegation
+ * belongs to. Null otherwise, so the child gets no Ledger tools.
+ */
 export function openLedgerDelegateTools(
   options: Omit<DesktopLedgerSessionOptions, 'delegate' | 'pipelineAgent'> & {
     readonly delegate: LedgerDelegateCaller;
@@ -279,9 +359,19 @@ export function openLedgerDelegateTools(
   return openLedgerToolsSession(options);
 }
 
+/**
+ * Opens the Ledger tools of one pipeline agent attempt when the gate passes:
+ * `canopy-ledger-enabled`, the "Agents add to the Feed" setting and a Ledger
+ * scope. An execution with a worktree records to it (`target`; its chat ID
+ * only labels the route), and only code worktrees qualify; one without
+ * (`globalOwner` set: a global or directory run) records to its owner's
+ * global (workflow) Ledger. Null otherwise, and the step then runs without
+ * Ledger tools.
+ */
 export async function openLedgerPipelineAgentTools(
   options: Omit<DesktopLedgerSessionOptions, 'delegate' | 'pipelineAgent'> & {
     readonly pipelineAgent: LedgerPipelineAgentCaller;
+    /** The run's owner, for an execution without a worktree. */
     readonly globalOwner?: LedgerGlobalOwner;
   },
 ): Promise<LedgerChatToolsSession | null> {
@@ -304,6 +394,8 @@ function callerFor(bindingId: string): CanopyCallerDescriptor {
     principalId: bindingId,
     clientInstanceId: 'desktop-main',
     authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    // A trusted in-process host call, as other main-process callers make;
+    // the agent's own transport (MCP or Codex dynamic tools) stays upstream.
     interfaceKind: 'daemon',
     grants: [LEDGER_GRANTS.read, LEDGER_GRANTS.write],
   };

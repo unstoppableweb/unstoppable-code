@@ -14,6 +14,7 @@ interface CheckoutRelocation {
   rewrites: readonly CheckoutPathMapping[];
 }
 
+/** Only a host-supplied source checkout has a replacement authority. */
 export function relocateCheckoutPath(
   value: string,
   rewrites: readonly CheckoutPathMapping[],
@@ -35,6 +36,7 @@ export function relocateCheckoutPath(
   return value;
 }
 
+/** Rebase mapped checkout/source locations, never artifacts, policy contents or sessions. */
 export function relocateExecutionCheckout<
   T extends {
     cwd?: unknown;

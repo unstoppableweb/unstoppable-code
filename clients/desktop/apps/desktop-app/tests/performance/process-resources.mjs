@@ -34,6 +34,7 @@ function counter(text) {
   if (!/^(0|[1-9]\d*)$/.test(text) || BigInt(text) > UINT64_MAX) {
     throw new Error('Invalid native resource counter');
   }
+  // Decimal strings preserve uint64 precision in JSON artifacts.
   return text;
 }
 
@@ -100,7 +101,8 @@ function validQuantityDiagnostics(f) {
   const [, , , name, status, , domain, code, stage, cleanupCode] = f;
   if (status === 'unavailable') return stage === 'zombie';
   const isFd = name === 'openFileDescriptors';
-  const unsupportedCode = isFd ? '45' : '46';
+  // Protocol v2 is macOS-native, regardless of the parser host's errno values.
+  const unsupportedCode = isFd ? '45' : '46'; // ENOTSUP / KERN_NOT_SUPPORTED.
   if (
     (status === 'unsupported') !== (code === unsupportedCode) ||
     (isFd && stage !== 'proc_pidlistfds') ||
@@ -114,6 +116,7 @@ function validQuantityDiagnostics(f) {
     return false;
   if (status === 'ok' && !isFd && stage !== 'mach_port_space_basic_info')
     return false;
+  // Only an inspection failure can carry a separate task-right cleanup failure.
   return (
     cleanupCode === '0' ||
     (domain === 'mach' && stage === 'mach_port_space_basic_info')
@@ -190,6 +193,7 @@ function attachNativeQuantities(processes, quantities, version) {
   }
 }
 
+/** Strict framed protocol; partial output must never look like an empty sample. */
 export function parseNativeResourceOutput(stdout) {
   const lines = String(stdout).trimEnd().split('\n');
   const version = lines.shift();
@@ -224,6 +228,7 @@ export function parseNativeResourceOutput(stdout) {
   return { processes, errors, truncated };
 }
 
+/** Validate and snapshot the shared explicit process identity contract. */
 export function validateProcessIdentities(identities) {
   if (!Array.isArray(identities) || identities.length > MAX_IDENTITIES) {
     throw new Error(`Expected at most ${MAX_IDENTITIES} identities`);
@@ -239,6 +244,7 @@ export function validateProcessIdentities(identities) {
   });
 }
 
+/** Harness-only macOS reader. No private-memory semantics or aggregate peaks. */
 export async function createNativeResourceReader({
   platform = process.platform,
   prepareHelper = ensureMacDiskIoHelper,

@@ -1,17 +1,22 @@
+/**
+ * Read-only recovery of a delta-journal scope: the last checkpoint, the
+ * verified journal records after it, and the index metadata those records
+ * produce. Nothing here writes; the checkpoint writer and the read-only
+ * replay helper both start from this plan.
+ */
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import type { ChatStorageIndexes } from '../chat-storage-transactions';
 import { storedArtifactRefsOf } from '../chat-artifact-references';
 import { ChatTranscriptArtifacts } from '../chat-transcript-artifacts';
-import { readFile, rethrowConfinementError } from '../confined-fs';
 import { isErrnoException, isRecord } from '../../../type-guards';
 import {
   ChatDeltaJournalIntegrityError,
   DELTA_CHECKPOINT_MARKER_NAME,
   DELTA_CHECKPOINT_STAGED_SUFFIX,
   DELTA_JOURNAL_FILE_NAME,
-  DELTA_JOURNAL_V2_FILE_NAME,
   decodeDeltaJournalRecord,
   decodeDeltaJournalV2Record,
   journalFileFor,
@@ -53,6 +58,7 @@ export {
   type LiveIndexSegmentTracking,
 } from './live-index-segments';
 
+/** The version 2 index contract, injected to keep this module acyclic. */
 export type AssertChatStorageIndexes = (
   indexes: unknown,
 ) => asserts indexes is ChatStorageIndexes;
@@ -84,21 +90,32 @@ export function primaryEffects(
 
 export interface DeltaJournalContents {
   segment: DeltaJournalSegmentRecord | DeltaJournalV2SegmentRecord;
+  /** Verified commit records, in file order. */
   records: JournalCommit[];
+  /** Digest of the last verified frame; the next record chains from it. */
   lastDigest: string;
-  lastFrameOffset: number;
+  /** Revision after the last verified record. */
   lastRevision: number;
+  /** End of the verified prefix; an append continues here. */
   validEnd: number;
   fileBytes: number;
+  /** Unacknowledged bytes after the verified prefix, never applied. */
   tornTail?: DeltaJournalTornTail;
 }
 
 export interface DeltaCheckpointMarker {
   v: 1 | 2;
+  /**
+   * `transcripts`: records after `fromRevision` are being applied to the
+   * transcript files; `appliedThrough` is the last record fully applied.
+   * `publishing`: every index file was staged at `targetRevision`; staged
+   * files still present have not been renamed into place yet.
+   */
   phase: 'transcripts' | 'publishing';
   fromRevision: number;
   targetRevision: number;
   appliedThrough: number;
+  /** Format-4 authoritative metadata staged before publication. */
   metadata?: {
     descriptors: { path: string; sha256: string }[];
     registries: { path: string; sha256: string }[];
@@ -108,16 +125,22 @@ export interface DeltaCheckpointMarker {
 }
 
 export interface DeltaCheckpointState {
+  /** Indexes of the last complete (or completing) checkpoint. */
   indexes: ChatStorageIndexes;
   revision: number;
+  /** Records through this revision are already in the transcript files. */
   transcriptProgress: number;
   marker?: DeltaCheckpointMarker;
+  /** Present when `live-index.json` on disk uses segmented archived storage. */
   liveIndexTracking?: LiveIndexSegmentTracking;
 }
 
 export interface MetadataReplay {
+  /** Index metadata after every record; touched descriptors are stale. */
   indexes: ChatStorageIndexes;
+  /** Chats whose transcript a replayed record changed and that remain. */
   touched: Set<string>;
+  /** Archived chats whose turn count a transcript write last set. */
   turnCountFromDescriptor: Set<string>;
 }
 
@@ -137,6 +160,7 @@ async function readOptional(path: string): Promise<Buffer | undefined> {
   }
 }
 
+/** Decode and verify the journal's frames, hash chain and revisions. */
 export async function readDeltaJournal(
   directory: string,
   scopeId: string,
@@ -145,19 +169,6 @@ export async function readDeltaJournal(
   const selected =
     manifest === undefined ? DELTA_JOURNAL_FILE_NAME : journalFileFor(manifest);
   if (!selected) return integrity('Scope has no selected delta journal');
-  return readDeltaJournalFile(directory, scopeId, selected);
-}
-
-export async function readDeltaJournalFile(
-  directory: string,
-  scopeId: string,
-  selected: string,
-): Promise<DeltaJournalContents> {
-  if (
-    selected !== DELTA_JOURNAL_FILE_NAME &&
-    selected !== DELTA_JOURNAL_V2_FILE_NAME
-  )
-    return integrity('Unknown delta journal file');
   const bytes = await readOptional(join(directory, selected));
   if (!bytes) return integrity('Delta journal is missing');
   const sealing = chatScopeSealingForDirectory(directory, scopeId);
@@ -166,12 +177,16 @@ export async function readDeltaJournalFile(
   const scan = sealing.sealed
     ? await scanDeltaJournalFrames(bytes, openPayload)
     : await scanDeltaJournalFrames(bytes);
+  // A sealed frame's checksum and digest stay those of its stored bytes;
+  // only its payload is opened for decoding.
   const frames = sealing.sealed
     ? await Promise.all(
-        scan.frames.map(async (frame): Promise<DeltaJournalFrame> => ({
-          ...frame,
-          payload: await openPayload(frame),
-        })),
+        scan.frames.map(
+          async (frame): Promise<DeltaJournalFrame> => ({
+            ...frame,
+            payload: await openPayload(frame),
+          }),
+        ),
       )
     : scan.frames;
   const [first, ...rest] = frames;
@@ -204,7 +219,6 @@ export async function readDeltaJournalFile(
     segment,
     records,
     lastDigest: digest,
-    lastFrameOffset: (rest[rest.length - 1] ?? first).offset,
     lastRevision: revision,
     validEnd: scan.validEnd,
     fileBytes: bytes.length,
@@ -261,6 +275,10 @@ export async function readCheckpointMarker(
   return value;
 }
 
+/**
+ * The checkpoint indexes. While a checkpoint publishes, a staged index file
+ * that still exists is the authoritative next version of that file.
+ */
 export async function readCheckpointState(
   directory: string,
   scopeId: string,
@@ -325,12 +343,13 @@ export async function readCheckpointState(
   };
 }
 
+/**
+ * The journal must reach the checkpoint: a checkpoint lands on a record
+ * boundary, and the journal holds every record after it.
+ */
 export function assertJournalCovers(
   journal: DeltaJournalContents,
-  checkpoint: Pick<
-    DeltaCheckpointState,
-    'revision' | 'transcriptProgress' | 'marker'
-  >,
+  checkpoint: DeltaCheckpointState,
 ): void {
   const boundaries = new Set([
     journal.segment.baseRevision,
@@ -396,6 +415,10 @@ function archivedTurnCounts(indexes: ChatStorageIndexes): Map<string, string> {
   );
 }
 
+/**
+ * Apply one record's index delta to `current`, check it against the record
+ * and the version 2 index contract, and return the next indexes.
+ */
 export function applyRecordMetadata(
   current: ChatStorageIndexes,
   record: JournalCommit,
@@ -431,6 +454,7 @@ export function applyRecordMetadata(
   return next;
 }
 
+/** Index metadata after `records`, starting from the checkpoint. */
 export function replayIndexMetadata(
   checkpoint: ChatStorageIndexes,
   records: readonly JournalCommit[],
@@ -475,6 +499,11 @@ export function replayIndexMetadata(
   return { indexes, touched, turnCountFromDescriptor };
 }
 
+/**
+ * Cooperative async variant of {@link replayIndexMetadata} that yields to the
+ * event loop every few milliseconds when replaying multiple records over a
+ * large live index during checkpointing.
+ */
 export async function replayIndexMetadataCooperative(
   checkpoint: ChatStorageIndexes,
   records: readonly JournalCommit[],
@@ -527,6 +556,7 @@ export async function replayIndexMetadataCooperative(
   return { indexes, touched, turnCountFromDescriptor };
 }
 
+/** Records whose effects the transcript files do not hold yet. */
 export function recordsAfter(
   journal: DeltaJournalContents,
   revision: number,
@@ -534,9 +564,11 @@ export function recordsAfter(
   return journal.records.filter((record) => record.toRevision > revision);
 }
 
+/** Every row the records carry, by owning chat, with its finality. */
 function recordRows(
   records: readonly JournalCommit[],
 ): Array<{ chatId: string; message: PersistedChatMessage; final: boolean }> {
+  // A checkpoint skips child rows of parents deleted in its window, so their artifacts may be gone.
   const deleted = new Set(
     records.flatMap((record) =>
       primaryEffects(record).flatMap((effect) =>
@@ -566,6 +598,14 @@ function recordRows(
   ]);
 }
 
+/**
+ * Every artifact a not-yet-applied record references must exist and match,
+ * because the writer published it before the record. A missing one fails
+ * closed instead of becoming a shorter transcript. A format 4 (version 2)
+ * record's rows were prepared by its writer, so they are also checked as
+ * prepared: a final row's large field without a reference is an integrity
+ * failure, never a new artifact.
+ */
 export async function verifyRecordArtifacts(
   transcriptsRoot: string,
   records: readonly JournalCommit[],
@@ -583,7 +623,6 @@ export async function verifyRecordArtifacts(
       try {
         await artifacts.verify(effect.target.chatId, effect.entry.answer.ref);
       } catch (error) {
-        rethrowConfinementError(error);
         if (isErrnoException(error) && error.code !== 'ENOENT') throw error;
         integrity(
           `Delta journal result references a missing or damaged answer for ${effect.target.chatId}`,
@@ -596,13 +635,15 @@ export async function verifyRecordArtifacts(
     try {
       for await (const reference of artifacts.referenceClosure(chatId, message))
         await artifacts.verify(chatId, reference);
+      // The closure covers tool output; visuals live on the logical blocks.
       const logical = await artifacts.expandBlocks(chatId, message);
       for (const block of logical.blocks)
         for (const ref of storedArtifactRefsOf(block))
           if (ref.family === 'visual')
             await artifacts.verifyArtifact(chatId, ref);
     } catch (error) {
-      rethrowConfinementError(error);
+      // Only absence or damage is an integrity failure; any other
+      // operating-system error may clear and is retried.
       if (isErrnoException(error) && error.code !== 'ENOENT') throw error;
       integrity(
         `Delta journal record references a missing or damaged artifact for ${chatId}`,
@@ -616,7 +657,6 @@ export async function verifyRecordArtifacts(
         final,
       });
     } catch (error) {
-      rethrowConfinementError(error);
       if (isErrnoException(error)) throw error;
       integrity(
         `Delta journal record holds an unprepared transcript row for ${chatId}`,

@@ -4,7 +4,14 @@ import type {
   AgentMemorySearchHit,
 } from '../port/memory-port';
 
+/**
+ * An in-memory synced user memory, as a cloud chat reaches it: one user
+ * scope of notes, no workspace memory. A note saved under an idempotency
+ * key it already saved answers that note again. Hosts with no memory store
+ * of their own run the conformance suite over it.
+ */
 export function createInMemoryAgentMemoryPort<H>(): AgentMemoryPort<H> & {
+  /** How many notes were saved. */
   saveCount(): number;
 } {
   const notes = new Map<string, string>();

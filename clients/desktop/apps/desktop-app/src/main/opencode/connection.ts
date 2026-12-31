@@ -79,6 +79,12 @@ interface Discovery {
 let discovery: Discovery | undefined;
 let connecting = false;
 let setupAbort: AbortController | undefined;
+/**
+ * The `opencodeEnabled` value main's own last setup settled (CAN-9909). The
+ * daemon writes the preference; its commit reaches main as a foreign commit
+ * after the setup already revoked and published, so that echo revokes
+ * nothing.
+ */
 let settledEnabled: boolean | undefined;
 const live = new Set<{ abort: AbortController; done: Promise<void> }>();
 
@@ -118,6 +124,10 @@ function artifact(): ReturnType<typeof getOpenCodeRuntimeArtifact> {
   };
 }
 
+/**
+ * Electron main keeps runtime install and verification until a production
+ * split agent worker exists (CAN-9909, RC-10 / CAN-3745).
+ */
 function installer(): OpenCodeRuntimeInstaller {
   const selected = artifact();
   if (!selected) throw new Error('OpenCode is not available on this device.');
@@ -129,6 +139,11 @@ function installer(): OpenCodeRuntimeInstaller {
   });
 }
 
+/**
+ * The connection's status. Settings reads it from the daemon (`fromDaemon`,
+ * CAN-9909); main's own availability checks read the installed runtime and
+ * the preference here, without a daemon round trip.
+ */
 export async function opencodeConnectionStatus(options?: {
   allowPreferenceRecovery?: boolean;
   fromDaemon?: boolean;
@@ -140,6 +155,8 @@ export async function opencodeConnectionStatus(options?: {
   const selected = artifact();
   const installed = !!selected && (await installer().isInstalled());
   let opencodeEnabled: boolean;
+  // A daemon that can't take the read (nothing sent) falls back to the same
+  // read-only preference read main's own leases use.
   const fromDaemon =
     options?.fromDaemon === true
       ? await readOpenCodeStatusOnDaemon().catch((error: unknown) => {
@@ -160,6 +177,8 @@ export async function opencodeConnectionStatus(options?: {
     }
   }
   const enabled = !connecting && opencodeEnabled;
+  // Setup commits without revoking its model-discovery generation. Reads begun
+  // during setup, or before a preference change, cannot replace its observations.
   const current =
     epoch === generation &&
     enabledRevision === getOpenCodeEnabledRevision() &&
@@ -208,6 +227,7 @@ export async function openManagedOpenCodeRuntime(options: {
   workspaceId?: string;
   requireEnabled?: boolean;
   restrictedEnvironment?: boolean;
+  /** Host-managed routes must not load unrelated native provider settings. */
   providerConfiguration?: 'host-inference';
   executionKind?: 'agent' | 'pipeline';
   environment?: Record<string, string>;
@@ -319,6 +339,9 @@ async function discover(
     const cwd = context?.cwd ?? directory;
     const { startOpenCodeRuntime } =
       await import('@canopy/desktop-shared/node/opencode/runtime');
+    // Once session/new starts, allow its bounded request and deletion to finish
+    // even if discovery is cancelled. Killing that process first would strand
+    // the temporary session in the user's credential/session database.
     const discoveryAbort = new AbortController();
     const abortStartup = (): void => discoveryAbort.abort();
     managed.signal.addEventListener('abort', abortStartup, { once: true });
@@ -349,6 +372,7 @@ async function discover(
         openCodeModelsFromConfig(session.configOptions ?? []),
         await runtime.readMetadata('/models'),
       );
+      // Scoped pipeline/delegation discovery must never replace global accounts.
       if (!context) {
         const metadata = await runtime
           .readMetadata('/accounts')
@@ -513,6 +537,7 @@ function observeOpenCodeConnection(
   baselineOnly = false,
 ): void {
   const snapshot = peekOpenCodeAccounts();
+  // Unavailable metadata is not account loss. Retain the last known baseline.
   if (snapshot?.status !== 'ready') return;
   const identities = snapshot.providers
     .flatMap((provider) =>
@@ -539,15 +564,32 @@ function observeOpenCodeConnection(
   });
 }
 
+/**
+ * Options for the OpenCode setups that revoke every live OpenCode runtime.
+ * `beforeRevoke` runs right before that revoke, with nothing awaited in
+ * between, and may throw to stop the setup there (CAN-6718: a remote
+ * controller's setup may not end another window's OpenCode sign-in).
+ */
 export interface OpenCodeRevokeOptions {
   beforeRevoke?: () => void;
+  /** The daemon's id for this setup: its progress, cancel and enable. */
   operationId?: string;
 }
 
+/**
+ * Brings main's preferences view up to the daemon's committed value before a
+ * setup settles, so the commit's echo finds `settledEnabled` already set.
+ */
 async function syncAfterSetup(): Promise<void> {
   await syncPreferencesFromAuthority().catch(() => undefined);
 }
 
+/**
+ * A committed `opencodeEnabled` change reached main (CAN-9909: only the
+ * daemon writes it). Main's own setup already revoked and published, so its
+ * echo, and any commit while a setup runs, revokes nothing; any other change
+ * revokes every live runtime, as before. Resolves whether it revoked.
+ */
 export async function handleOpenCodeEnabledCommitted(
   enabled: boolean,
 ): Promise<boolean> {
@@ -572,6 +614,7 @@ export async function connectOpenCode(
       const connected = await connectOpenCodeImpl(signal, progress, options);
       if (connected.phase === 'connected') {
         observeOpenCodeRuntime(true, 'in_app');
+        // A new runtime event already carries the discovered account method.
         observeOpenCodeConnection('in_app', newRuntimeConnection);
       }
       return connected;
@@ -579,10 +622,21 @@ export async function connectOpenCode(
   );
 }
 
+/** Aborts any in-flight setup in this process (used on app quit). */
 export function abortOpenCodeSetup(): void {
   setupAbort?.abort();
 }
 
+/**
+ * One Settings setup (CAN-9909, RC-10 / CAN-3745). The daemon admits and
+ * reserves the setup and saves `opencodeEnabled: false` (`connect`); only
+ * once that succeeds does main revoke its live runtimes, install (or verify)
+ * the pinned runtime and discover models and accounts; then the daemon saves
+ * `opencodeEnabled: true` for that same setup (`enable`). A refusal before
+ * admission touches nothing. A failure after admission and before `enable`
+ * ends the daemon's setup with nothing enabled; one after `enable` puts
+ * `false` back through the daemon.
+ */
 async function connectOpenCodeImpl(
   signal: AbortSignal,
   progress: (status: OpenCodeConnectionStatus) => void,
@@ -658,21 +712,30 @@ async function connectOpenCodeImpl(
       phase: 'connected',
       archiveBytes: selected?.archiveBytes,
     };
+    // Public status suppresses availability while setup is pending. This reply
+    // describes the committed result after the final cancellation check.
+    // Publish that same result for Portal snapshots without another status IPC.
+    // Keep no await between here and the `finally` that clears `connecting`:
+    // a status read started in between would publish false again.
     beginOpenCodeAvailabilityProbe()(status.supported && status.installed);
     return status;
   } catch (error) {
     if (enabled) {
+      // Roll back this setup's own enablement through its one writer.
       await instructOpenCodeOnDaemon('core.opencode.connection.disconnect', {})
         .then(() => {
           settledEnabled = false;
         })
         .catch(() => undefined);
     } else if (started) {
+      // End the daemon's setup with nothing enabled.
       await instructOpenCodeOnDaemon('core.opencode.connection.cancel', {
         operationId,
       }).catch(() => undefined);
     }
     await syncAfterSetup();
+    // A Stop or the setup's bound reads as the caller's own abort, as it did
+    // when main installed, never as a refusal.
     throw signal.aborted ? signal.reason : error;
   } finally {
     if (setupAbort === controller) setupAbort = undefined;
@@ -681,6 +744,13 @@ async function connectOpenCodeImpl(
   }
 }
 
+/**
+ * The daemon saves `opencodeEnabled: false` (CAN-9909), and only once it has
+ * main revokes its live runtimes: a daemon that can't take or refuses the
+ * save leaves every runtime running. New runtimes are held off meanwhile.
+ * `beforeRevoke` runs before the save and again right before the revoke,
+ * with nothing awaited in between; a refusal there revokes nothing.
+ */
 export async function disconnectOpenCode(
   options: OpenCodeRevokeOptions = {},
 ): Promise<void> {
@@ -689,6 +759,7 @@ export async function disconnectOpenCode(
   connecting = true;
   try {
     await instructOpenCodeOnDaemon('core.opencode.connection.disconnect', {});
+    // Saved: its echo revokes nothing; the revoke below is this setup's.
     settledEnabled = false;
     options.beforeRevoke?.();
     const revoked = revokeOpenCodeRuntimes();
@@ -709,6 +780,7 @@ export async function assertOpenCodeModelAvailable(
   return findAvailableModel(model, await listOpenCodeModels(signal));
 }
 
+/** Scoped discovery owns only its temporary ACP runtime; the caller owns the lease. */
 export async function assertOpenCodeRuntimeModelAvailable(
   model: string | undefined,
   runtime: ManagedOpenCodeRuntime,
@@ -724,6 +796,8 @@ function findAvailableModel(
   model: string | undefined,
   models: readonly OpenCodeModelEntry[],
 ): OpenCodeModelEntry {
+  // Pickers and preflight callers may hold a custom Agent identity. Match its
+  // canonical provider model without changing the selected Agent or its policy.
   const runtimeModel =
     model === undefined ? undefined : resolveRuntimeModel(model);
   const entry = models.find((entry) => entry.id === runtimeModel);
@@ -746,6 +820,7 @@ function unavailableAccounts(): OpenCodeAccountSnapshot {
   };
 }
 
+/** Explicit refresh joins owned discovery. Snapshot reads never start a process. */
 export async function refreshOpenCodeAccounts(
   signal: AbortSignal = AbortSignal.timeout(60_000),
   via: 'read' | 'in_app' = 'read',
@@ -759,6 +834,7 @@ export async function refreshOpenCodeAccounts(
       publishOpenCodeAccounts(undefined);
       return;
     }
+    // An in-flight model discovery already reads accounts; keep its waiters alive.
     await listOpenCodeModels(signal, { refresh: true });
   } catch {
     if (epoch === generation) publishOpenCodeAccounts(unavailableAccounts());

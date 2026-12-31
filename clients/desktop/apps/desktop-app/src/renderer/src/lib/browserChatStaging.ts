@@ -1,8 +1,12 @@
-import {
-  browserFailurePlace,
-  failureDetails,
-  raiseActionFailure,
-} from '@/stores/actionFailureStore';
+// ---------------------------------------------------------------------------
+// In-app browser → chat attachment staging (recordings + screenshots)
+// ---------------------------------------------------------------------------
+//
+// Helpers that stage a recorded Playwright-like script or a captured
+// screenshot as a *pending* chat attachment on the active editable chat tab.
+// Like Pick & Polish, these never send a message; they only stage a draft
+// attachment and surface a toast.
+
 import type {
   BrowserConsoleEntry,
   BrowserNetworkEntry,
@@ -16,22 +20,7 @@ import {
 } from '@/lib/chatAttachments';
 import { markInAppBrowserResourceAttachment } from '@/lib/browserPickAttachment';
 
-const NO_CHAT_MESSAGE =
-  "Couldn't attach this. Open a chat you can write in, then try again.";
-const ATTACH_FAILED_MESSAGE = "Couldn't attach this to the chat.";
-
-function reportAttachFailure(
-  browserId: string,
-  retry: () => Promise<unknown>,
-  caught?: { readonly error: unknown },
-): void {
-  raiseActionFailure(browserFailurePlace(browserId), {
-    source: 'browser-attach-to-chat',
-    message: caught ? ATTACH_FAILED_MESSAGE : NO_CHAT_MESSAGE,
-    ...(caught ? failureDetails(caught.error) : {}),
-    retry,
-  });
-}
+const NO_TAB_MESSAGE = 'Unable to attach to this chat.';
 
 function compactTimestamp(epochMs: number): string {
   const parsed = new Date(epochMs);
@@ -46,6 +35,10 @@ function compactTimestamp(epochMs: number): string {
   );
 }
 
+/**
+ * Build the markdown body for a recorded browser session. Pure so it can be
+ * unit-tested without the chat stores.
+ */
 export function buildBrowserRecordingMarkdown(
   result: BrowserRecordingResult,
   capturedAtMs: number,
@@ -128,7 +121,6 @@ export function buildBrowserNetworkMarkdown(
 }
 
 async function stageBrowserMarkdownAttachment(options: {
-  browserId: string;
   markdownFilename: string;
   markdown: string;
   successMessage: string;
@@ -136,9 +128,7 @@ async function stageBrowserMarkdownAttachment(options: {
   const toast = useGitHubStore.getState().addToast;
   const pendingTarget = resolveActiveEditableChatTarget();
   if (!pendingTarget) {
-    reportAttachFailure(options.browserId, () =>
-      stageBrowserMarkdownAttachment(options),
-    );
+    toast(NO_TAB_MESSAGE, 'error');
     return false;
   }
   const target = {
@@ -164,18 +154,14 @@ async function stageBrowserMarkdownAttachment(options: {
     );
     toast(options.successMessage, 'success');
     return true;
-  } catch (error) {
-    reportAttachFailure(
-      options.browserId,
-      () => stageBrowserMarkdownAttachment(options),
-      { error },
-    );
+  } catch {
+    toast(NO_TAB_MESSAGE, 'error');
     return false;
   }
 }
 
+/** Stage a recorded session's Playwright script as a chat attachment. */
 export async function stageBrowserRecording(
-  browserId: string,
   result: BrowserRecordingResult,
 ): Promise<boolean> {
   const { markdownFilename, markdown } = buildBrowserRecordingMarkdown(
@@ -183,7 +169,6 @@ export async function stageBrowserRecording(
     Date.now(),
   );
   return stageBrowserMarkdownAttachment({
-    browserId,
     markdownFilename,
     markdown,
     successMessage: 'Recording attached to chat draft.',
@@ -191,7 +176,6 @@ export async function stageBrowserRecording(
 }
 
 export async function stageBrowserConsoleEntry(
-  browserId: string,
   entry: BrowserConsoleEntry,
 ): Promise<boolean> {
   const { markdownFilename, markdown } = buildBrowserConsoleMarkdown(
@@ -199,7 +183,6 @@ export async function stageBrowserConsoleEntry(
     Date.now(),
   );
   return stageBrowserMarkdownAttachment({
-    browserId,
     markdownFilename,
     markdown,
     successMessage: 'Console entry attached to chat draft.',
@@ -207,7 +190,6 @@ export async function stageBrowserConsoleEntry(
 }
 
 export async function stageBrowserNetworkEntry(
-  browserId: string,
   entry: BrowserNetworkEntry,
 ): Promise<boolean> {
   const { markdownFilename, markdown } = buildBrowserNetworkMarkdown(
@@ -215,24 +197,23 @@ export async function stageBrowserNetworkEntry(
     Date.now(),
   );
   return stageBrowserMarkdownAttachment({
-    browserId,
     markdownFilename,
     markdown,
     successMessage: 'Network entry attached to chat draft.',
   });
 }
 
+/**
+ * Import an already-persisted browser screenshot into chat-owned storage and
+ * stage that durable copy on the active draft.
+ */
 export async function stageBrowserScreenshot(
-  browserId: string,
   attachmentPath: string,
-  onAttached: () => void,
 ): Promise<boolean> {
   const toast = useGitHubStore.getState().addToast;
   const pendingTarget = resolveActiveEditableChatTarget();
   if (!pendingTarget) {
-    reportAttachFailure(browserId, () =>
-      stageBrowserScreenshot(browserId, attachmentPath, onAttached),
-    );
+    toast(NO_TAB_MESSAGE, 'error');
     return false;
   }
   const target = {
@@ -248,29 +229,25 @@ export async function stageBrowserScreenshot(
       pendingTarget,
     );
     toast('Screenshot attached to chat draft.', 'success');
-    onAttached();
     return true;
-  } catch (error) {
-    reportAttachFailure(
-      browserId,
-      () => stageBrowserScreenshot(browserId, attachmentPath, onAttached),
-      { error },
-    );
+  } catch {
+    toast(NO_TAB_MESSAGE, 'error');
     return false;
   }
 }
 
+/**
+ * Import a finished browser download into chat-owned storage and stage that
+ * copy on the active draft, like a screenshot.
+ */
 export async function stageBrowserDownload(
-  browserId: string,
   attachPath: string,
   fileName: string,
 ): Promise<boolean> {
   const toast = useGitHubStore.getState().addToast;
   const pendingTarget = resolveActiveEditableChatTarget();
   if (!pendingTarget) {
-    reportAttachFailure(browserId, () =>
-      stageBrowserDownload(browserId, attachPath, fileName),
-    );
+    toast(NO_TAB_MESSAGE, 'error');
     return false;
   }
   const target = {
@@ -287,12 +264,8 @@ export async function stageBrowserDownload(
     );
     toast(`${fileName} attached to chat draft.`, 'success');
     return true;
-  } catch (error) {
-    reportAttachFailure(
-      browserId,
-      () => stageBrowserDownload(browserId, attachPath, fileName),
-      { error },
-    );
+  } catch {
+    toast(NO_TAB_MESSAGE, 'error');
     return false;
   }
 }

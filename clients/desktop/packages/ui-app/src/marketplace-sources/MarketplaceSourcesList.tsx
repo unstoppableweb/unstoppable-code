@@ -1,10 +1,10 @@
 'use client';
 
+import { ControlButton } from '@canopy/ui-shared/components';
 import { Badge } from '@canopy/ui-shared/primitives/Badge';
 import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import type { MarketplaceSource } from '@canopy/app-core/client';
 import {
-  ListRow,
   Button,
   DelayedLoadingPlaceholder,
   EmptyState,
@@ -35,9 +35,11 @@ export interface MarketplaceSourceRemoveConfirmation {
 export interface MarketplaceSourcesListProps {
   readonly state: UseMarketplaceSourcesResult;
   readonly onOpenSource: (sourceId: string) => void;
+  /** Host copy (brand helpers) shown before Remove is called. */
   readonly removeConfirmation?: (
     source: MarketplaceSource,
   ) => MarketplaceSourceRemoveConfirmation;
+  /** Optional host Add entry point; existing add dialogs stay host-owned. */
   readonly addAction?: ReactNode;
 }
 
@@ -73,6 +75,7 @@ function sampleSource(
   };
 }
 
+/** Plain marketplaces the loading skeleton measures. */
 const SAMPLE_SOURCES: readonly MarketplaceSource[] = [
   sampleSource(
     'marketplace-skeleton-1',
@@ -88,6 +91,7 @@ const SAMPLE_SOURCES: readonly MarketplaceSource[] = [
 
 const noop = (): void => undefined;
 
+/** Marketplaces tab body: source rows with Refresh, Update and Remove. */
 export function MarketplaceSourcesList({
   state,
   onOpenSource,
@@ -139,7 +143,7 @@ export function MarketplaceSourcesList({
           label="Loading marketplaces"
           testId="marketplace-sources-loading"
         >
-          <ul className="-mx-3 flex flex-col divide-y">
+          <ul className="flex flex-col divide-y">
             {SAMPLE_SOURCES.map((source) => (
               <MarketplaceSourceRow
                 key={source.id}
@@ -175,7 +179,7 @@ export function MarketplaceSourcesList({
   } else {
     body = (
       <ul
-        className="-mx-3 flex flex-col divide-y"
+        className="flex flex-col divide-y"
         data-testid="marketplace-sources-list"
       >
         {sources.map((source) => (
@@ -270,129 +274,124 @@ function MarketplaceSourceRow({
 
   return (
     <li
-      className="flex flex-col"
+      className="flex flex-col gap-2 py-3"
       data-testid="marketplace-source-row"
       data-source-id={source.id}
       data-source-state={source.status.state}
       aria-busy={busy}
     >
-      <ListRow
-        shape="square"
-        onClick={onOpen}
-        data-testid="marketplace-source-open"
-        description={
-          <>
-            <span className="flex items-center gap-2 fg-tertiary">
-              <span className={`truncate ${REPLAY_MASK_CLASS}`}>
-                {source.sourceLabel}
-              </span>
-              <span aria-hidden>·</span>
-              <span className="shrink-0">
-                {marketplaceSourcePluginCountLabel(source.pluginCount)}
-              </span>
-            </span>
-            {source.description && (
-              <span
-                className={`pt-1 line-clamp-2 block whitespace-normal ${REPLAY_MASK_CLASS}`}
-              >
-                {source.description}
-              </span>
-            )}
-          </>
-        }
-        actionsReveal={false}
-        actions={
-          <div className="flex shrink-0 items-center gap-2 pr-2">
-            {busyLabel && (
-              <span
-                role="status"
-                className={`inline-flex items-center gap-1.5 text-xs fg-secondary ${REPLAY_MASK_CLASS}`}
-              >
-                <LoadingSpinner decorative />
-                {busyLabel}
-              </span>
-            )}
-            {source.actions.update && (
-              <Button
-                size="compact"
-                variant="secondary"
-                disabled={busy}
-                onClick={() => void state.update(source.id)}
-                data-testid="marketplace-source-update"
-              >
-                Update
-              </Button>
-            )}
-            {source.actions.remove && (
-              <Button
-                size="compact"
-                variant="ghost"
-                disabled={busy}
-                onClick={onRemove}
-                data-testid="marketplace-source-remove"
-              >
-                Remove
-              </Button>
-            )}
-          </div>
-        }
-      >
-        <span className="flex items-center gap-2">
-          <span className={`truncate font-medium ${REPLAY_MASK_CLASS}`}>
-            {source.name}
-          </span>
-          {invalid && <Badge tone="danger">Invalid</Badge>}
-          {source.status.state === 'syncing' && (
-            <span className="shrink-0 text-3xs fg-tertiary">Syncing…</span>
-          )}
-          {source.providerStatus && (
-            <ProviderSupportIcons
-              support={{
-                claude:
-                  source.providerStatus.claude?.state === 'valid'
-                    ? 'native'
-                    : 'none',
-                codex:
-                  source.providerStatus.codex?.state === 'valid'
-                    ? 'native'
-                    : source.providerStatus.claude?.state === 'valid'
-                      ? 'compat'
-                      : 'none',
-              }}
-            />
-          )}
-          <MissingPluginsBadge
-            count={missing}
-            testId="marketplace-source-missing-count"
-          />
-        </span>
-      </ListRow>
-      <div className="flex flex-col gap-2 px-3 pb-3 empty:hidden">
-        {!source.actions.remove &&
-          source.actions.removeBlockedReason !== undefined && (
-            <p
-              className="text-xs fg-tertiary"
-              data-testid="marketplace-source-remove-blocked"
+      <div className="flex items-start justify-between gap-3">
+        <ControlButton
+          onClick={onOpen}
+          presentation="directory-entry-open"
+          data-testid="marketplace-source-open"
+        >
+          <span className="flex items-center gap-2">
+            <span
+              className={`truncate text-s font-medium fg-primary ${REPLAY_MASK_CLASS}`}
             >
-              {source.actions.removeBlockedReason}
-            </p>
+              {source.name}
+            </span>
+            {invalid && <Badge tone="danger">Invalid</Badge>}
+            {source.status.state === 'syncing' && (
+              <span className="shrink-0 text-3xs fg-tertiary">Syncing…</span>
+            )}
+            {source.providerStatus && (
+              <ProviderSupportIcons
+                support={{
+                  claude:
+                    source.providerStatus.claude?.state === 'valid'
+                      ? 'native'
+                      : 'none',
+                  codex:
+                    source.providerStatus.codex?.state === 'valid'
+                      ? 'native'
+                      : source.providerStatus.claude?.state === 'valid'
+                        ? 'compat'
+                        : 'none',
+                }}
+              />
+            )}
+            <MissingPluginsBadge
+              count={missing}
+              testId="marketplace-source-missing-count"
+            />
+          </span>
+          <span className="mt-0.5 flex items-center gap-2 text-xs fg-tertiary">
+            <span className={`truncate ${REPLAY_MASK_CLASS}`}>
+              {source.sourceLabel}
+            </span>
+            <span aria-hidden>·</span>
+            <span className="shrink-0">
+              {marketplaceSourcePluginCountLabel(source.pluginCount)}
+            </span>
+          </span>
+          {source.description && (
+            <span
+              className={`pt-1 line-clamp-2 block text-xs fg-secondary ${REPLAY_MASK_CLASS}`}
+            >
+              {source.description}
+            </span>
           )}
-        {invalid && (
-          <MarketplaceSourceInvalidBanner source={source} state={state} />
-        )}
-        {(error || warning) && (
-          <Notice
-            errorSource="marketplace-source-message"
-            errorRecordingDisabled={
-              error !== undefined && state.recordedErrors.has(error)
-            }
-            intent={error ? 'destructive' : 'attention'}
-            data-testid="marketplace-source-message"
-          >
-            <span className={REPLAY_MASK_CLASS}>{error ?? warning}</span>
-          </Notice>
-        )}
+        </ControlButton>
+        <div className="flex shrink-0 items-center gap-2">
+          {busyLabel && (
+            <span
+              role="status"
+              className={`inline-flex items-center gap-1.5 text-xs fg-secondary ${REPLAY_MASK_CLASS}`}
+            >
+              <LoadingSpinner decorative />
+              {busyLabel}
+            </span>
+          )}
+          {source.actions.update && (
+            <Button
+              size="compact"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => void state.update(source.id)}
+              data-testid="marketplace-source-update"
+            >
+              Update
+            </Button>
+          )}
+          {source.actions.remove && (
+            <Button
+              size="compact"
+              variant="ghost"
+              disabled={busy}
+              onClick={onRemove}
+              data-testid="marketplace-source-remove"
+            >
+              Remove
+            </Button>
+          )}
+        </div>
       </div>
+      {!source.actions.remove &&
+        source.actions.removeBlockedReason !== undefined && (
+          <p
+            className="text-xs fg-tertiary"
+            data-testid="marketplace-source-remove-blocked"
+          >
+            {source.actions.removeBlockedReason}
+          </p>
+        )}
+      {invalid && (
+        <MarketplaceSourceInvalidBanner source={source} state={state} />
+      )}
+      {(error || warning) && (
+        <Notice
+          errorSource="marketplace-source-message"
+          errorRecordingDisabled={
+            error !== undefined && state.recordedErrors.has(error)
+          }
+          intent={error ? 'destructive' : 'attention'}
+          data-testid="marketplace-source-message"
+        >
+          <span className={REPLAY_MASK_CLASS}>{error ?? warning}</span>
+        </Notice>
+      )}
     </li>
   );
 }

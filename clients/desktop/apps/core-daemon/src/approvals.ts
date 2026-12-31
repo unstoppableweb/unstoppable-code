@@ -1,41 +1,23 @@
 import { existsSync } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import type { CanopyDispatcher, RuntimeModule } from '@canopy/core-runtime';
-import type {
-  ApprovalMode,
-  ApprovalRule,
-} from '@canopy/protocol/approval-policy';
+import type { RuntimeModule } from '@canopy/core-runtime';
 import {
-  type ApprovalRepoRoot,
   type ApprovalRuleRevisions,
-  type WorkspaceApprovalsManifest,
-  SENTINEL_CHAT_PROJECT_IDS,
-  addApprovalRuleOnce,
   createApprovalRuleRevisions,
   createNodeApprovalsFileIo,
   createWorkspaceApprovalsManifestReader,
   createWorkspaceApprovalsStore,
-  lessPermissiveApprovalMode,
-  resolveApprovalMode,
 } from '@canopy/core-runtime/node/agent/approvals';
 import {
   createCoreApprovalRulesModule,
   createPreferencesApprovalsStore,
   type PreferencesApprovalsWritePath,
 } from '@canopy/core-runtime/node/agent/approvals/daemon';
-import type { ApprovalStorageLocations } from '@canopy/core-runtime/node/agent/approvals/protected-paths';
 import { validateId } from '@canopy/core-runtime/node/identifiers';
 import type { CanopyJsonSourcePort } from '@canopy/core-runtime/node/script/canopy-json-port';
-import type { ClaudeTerminalIndirectPolicyFacts } from '@canopy/protocol/canopy-core';
 import { readNodeW5File } from '@canopy/core-runtime/node/w5/file-store';
 import { createW5RecordImageReaders } from '@canopy/core-runtime/node/w5/record-image-repositories';
-import {
-  CORE_APPROVAL_GRANTS,
-  CoreApprovalResolvedDefaultResultSchema,
-  type CanopyCallerDescriptor,
-  type CoreApprovalResolvedDefaultResult,
-} from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_PROJECT_ID,
   CODE_REVIEW_CHAT_PROJECT_ID,
@@ -45,70 +27,28 @@ import {
   STANDALONE_CHAT_PROJECT_ID,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
-import { readDaemonCodeReviewScope } from './chat-code-review-registry';
-import { readNodeW5FileSync } from './chat-workspace-port';
-import { workspaceManifestType } from './workspace-manifest-type';
-
-export type DaemonApprovalRuleSource =
-  | 'project_rules'
-  | 'committed_rules'
-  | 'preferences'
-  | 'other_workspace';
-
-export interface DaemonApprovalRuleTiers {
-  readonly project: readonly ApprovalRule[];
-  readonly global: readonly ApprovalRule[];
-  readonly unreadable: readonly DaemonApprovalRuleSource[];
-}
-
-export const allRulesAllow = (
-  chat: readonly Pick<ApprovalRule, 'behavior'>[],
-  { project, global, unreadable }: DaemonApprovalRuleTiers,
-): boolean =>
-  unreadable.length === 0 &&
-  [...chat, ...project, ...global].every(
-    ({ behavior }) => behavior === 'allow',
-  );
-
-export type DaemonApprovalRuleTiersReader = (
-  workspaceId: string,
-) => Promise<DaemonApprovalRuleTiers>;
-
-export type DaemonStepWorkspaceState =
-  | 'ok'
-  | 'absent'
-  | 'unreadable'
-  | 'no_repository';
-
-export interface DaemonStepApprovalRules extends DaemonApprovalRuleTiers {
-  readonly stepMode: ApprovalMode;
-  readonly modeBeforeFirstSave?: ApprovalMode;
-  readonly workspace: DaemonStepWorkspaceState;
-  readonly preferencesSaved: boolean;
-  readonly globalRuleSkipped: boolean;
-  readonly repositoryRuleSkipped: boolean;
-  readonly repoRoot?: ApprovalRepoRoot;
-}
-
-export type DaemonStepApprovalRulesReader = (
-  workspaceId: string,
-) => Promise<DaemonStepApprovalRules>;
 
 export interface DaemonApprovalRulesOptions {
+  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
   readonly canopyJson: Pick<CanopyJsonSourcePort, 'candidates' | 'read'>;
+  /**
+   * Resolves a configured repo path or worktree path to its reference repo
+   * root; omitted in split mode where no Git reader is composed.
+   */
   readonly repoRoot?: (configuredPath: string) => Promise<string>;
   readonly syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>;
+  /** Host operating system for Windows transient rename retries. */
   readonly platform?: string | null;
+  /** The rule revisions, shared with the chat turn hand-off (AQ-5b2). */
   readonly revisions?: ApprovalRuleRevisions;
+  /**
+   * The preferences repository queue, write latch and `core.config` commit
+   * publisher that serve `core.config.update`, where the daemon keeps
+   * preferences. Absent (split mode, or legacy-owned preferences), global
+   * rule writes are refused.
+   */
   readonly preferencesWritePath?: PreferencesApprovalsWritePath;
-  readonly bindRuleTiers?: (read: DaemonStepApprovalRulesReader) => void;
-  readonly readManifestFile?: typeof readNodeW5File;
-}
-
-interface StepWorkspace {
-  readonly state: DaemonStepWorkspaceState;
-  readonly configured?: string;
 }
 
 const APP_MANAGED_SENTINEL_IDS: ReadonlySet<string> = new Set([
@@ -125,18 +65,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function errorLabel(error: unknown): string {
-  if (!isRecord(error)) return 'unknown';
-  if (typeof error.code === 'string') return error.code;
-  return typeof error.name === 'string' ? error.name : 'unknown';
-}
-
-function logApprovalFileError(message: string, error: unknown): void {
-  process.stderr.write(
-    `${JSON.stringify({ level: 'warn', message, error: errorLabel(error) })}\n`,
-  );
-}
-
+/**
+ * Verifies every existing path segment from `boundary` down to `target` is
+ * link-free and stays strictly inside `boundary`. Defense-in-depth for custom
+ * Bot approval storage inside the daemon.
+ */
 async function assertPathLinkFreeInside(
   boundary: string,
   target: string,
@@ -170,6 +103,12 @@ async function assertPathLinkFreeInside(
   }
 }
 
+/**
+ * Resolves the workspace root directory holding `approvals.json`, mirroring
+ * Electron main's `getChatWorkspaceRootDir` (`app-workspaces/<id>` for Bots,
+ * shared-container-viewer, and sentinel ids without a workspace manifest;
+ * `workspaces/<id>` otherwise).
+ */
 function workspaceRootDirFor(dataRoot: string, workspaceId: string): string {
   validateId(workspaceId, 'workspaceId');
   const workspacesRoot = join(dataRoot, 'workspaces');
@@ -189,61 +128,13 @@ function workspaceRootDirFor(dataRoot: string, workspaceId: string): string {
   return join(workspacesRoot, workspaceId);
 }
 
-export function approvalStorageLocations(
-  dataRoot: string,
-  workspaceId: string,
-): ApprovalStorageLocations {
-  return {
-    dataRoot,
-    approvalsFile: join(
-      workspaceRootDirFor(dataRoot, workspaceId),
-      'approvals.json',
-    ),
-    workspaceDir: join(dataRoot, 'workspaces', workspaceId),
-  };
-}
-
-export interface DaemonClaudeTerminalRuleSource {
-  read(workspaceId: string | undefined): Promise<{
-    readonly project: readonly ApprovalRule[];
-    readonly global: readonly ApprovalRule[];
-    readonly forcePrompt: boolean;
-  }>;
-  add(
-    scope: 'project' | 'global',
-    workspaceId: string,
-    rule: ApprovalRule,
-  ): Promise<void>;
-  readonly indirectPolicy: ClaudeTerminalIndirectPolicyFacts;
-}
-
-export async function readDaemonApprovalDefault(
-  dispatcher: Pick<CanopyDispatcher, 'query'>,
-  caller: CanopyCallerDescriptor,
-  scope: { readonly workspaceId: string; readonly worktreeId: string },
-): Promise<CoreApprovalResolvedDefaultResult['mode']> {
-  const { mode } = CoreApprovalResolvedDefaultResultSchema.parse(
-    await dispatcher.query(
-      'core.approval.defaultMode.resolve',
-      { projectId: scope.workspaceId, worktreeId: scope.worktreeId },
-      { caller: { ...caller, grants: [CORE_APPROVAL_GRANTS.read] } },
-    ),
-  );
-  return mode;
-}
-
+/**
+ * Composes the daemon's `core.approval.*` rules and default-mode module over
+ * the canonical data root.
+ */
 export function createDaemonApprovalRulesModule(
   options: DaemonApprovalRulesOptions,
 ): RuntimeModule {
-  return createDaemonApprovalRulesRuntime(options).module;
-}
-
-export function createDaemonApprovalRulesRuntime(
-  options: DaemonApprovalRulesOptions,
-): {
-  readonly module: RuntimeModule;
-  readonly claudeTerminalRules: DaemonClaudeTerminalRuleSource;
-} {
   const { dataRoot } = options;
   const revisions = options.revisions ?? createApprovalRuleRevisions();
   const io = createNodeApprovalsFileIo({
@@ -253,7 +144,7 @@ export function createDaemonApprovalRulesRuntime(
   });
   const manifests = createW5RecordImageReaders({
     root: () => join(dataRoot, 'workspaces'),
-    store: { read: options.readManifestFile ?? readNodeW5File },
+    store: { read: readNodeW5File },
   }).manifest();
 
   const workspaceStore = createWorkspaceApprovalsStore({
@@ -269,65 +160,41 @@ export function createDaemonApprovalRulesRuntime(
         await assertPathLinkFreeInside(botDir, target);
       }
     },
-    logError: logApprovalFileError,
+    logError: (message, error) => {
+      process.stderr.write(
+        `${JSON.stringify({
+          level: 'warn',
+          message,
+          error: error instanceof Error ? error.message : String(error),
+        })}\n`,
+      );
+    },
   });
 
-  async function referenceRepoRoot(
-    configured: string,
-  ): Promise<ApprovalRepoRoot> {
-    const unconfirmed = { path: configured, configured, confirmed: false };
-    if (!options.repoRoot) return unconfirmed;
+  async function referenceRepoRoot(configured: string): Promise<string> {
+    if (!options.repoRoot) return configured;
     try {
       const resolved = await options.repoRoot(configured);
-      return {
-        path: resolved.length > 0 ? resolved : configured,
-        configured,
-        confirmed: true,
-      };
+      return resolved.length > 0 ? resolved : configured;
     } catch {
-      return unconfirmed;
-    }
-  }
-
-  async function readStepWorkspace(
-    workspaceId: string,
-  ): Promise<StepWorkspace> {
-    try {
-      const read = await manifests.read(workspaceId);
-      if (read.authority !== 'ok') return { state: read.authority };
-      const { type: savedType, repoPath, sourceRepoPath } = read.document;
-      const type = workspaceManifestType(read.document);
-      if (type === 'cowork') return { state: 'ok' };
-      if (type !== 'single-repo' && type !== 'multi-repo')
-        return { state: 'unreadable' };
-      if (type === 'multi-repo' && sourceRepoPath === undefined)
-        return { state: savedType === type ? 'ok' : 'unreadable' };
-      const configured = type === 'single-repo' ? repoPath : sourceRepoPath;
-      return typeof configured === 'string' && isAbsolute(configured)
-        ? { state: 'ok', configured }
-        : { state: 'no_repository' };
-    } catch {
-      return { state: 'unreadable' };
+      return configured;
     }
   }
 
   const manifestReader = createWorkspaceApprovalsManifestReader({
     resolveRepoRoot: async (workspaceId) => {
       const read = await manifests.read(workspaceId);
-      if (read.authority === 'absent') return undefined;
-      if (read.authority !== 'ok')
-        throw new Error('The workspace manifest could not be read.');
+      if (read.authority !== 'ok') return undefined;
       const doc = read.document;
-      const type = workspaceManifestType(doc);
       if (
-        type === 'single-repo' &&
+        doc.type === 'single-repo' &&
         typeof doc.repoPath === 'string' &&
         doc.repoPath.length > 0
       ) {
         return referenceRepoRoot(doc.repoPath);
       }
       if (
-        type === 'multi-repo' &&
+        doc.type === 'multi-repo' &&
         typeof doc.sourceRepoPath === 'string' &&
         doc.sourceRepoPath.length > 0
       ) {
@@ -346,67 +213,15 @@ export function createDaemonApprovalRulesRuntime(
     ...(options.preferencesWritePath && {
       writePath: options.preferencesWritePath,
     }),
-    logError: logApprovalFileError,
-  });
-
-  options.bindRuleTiers?.(async (workspaceId) => {
-    const read = (): Promise<
-      [
-        Awaited<ReturnType<typeof workspaceStore.readWorkspaceApprovalsResult>>,
-        WorkspaceApprovalsManifest,
-        Awaited<ReturnType<typeof preferencesStore.readApprovalPreferences>>,
-        StepWorkspace,
-      ]
-    > =>
-      Promise.all([
-        workspaceStore.readWorkspaceApprovalsResult(workspaceId),
-        manifestReader.readWorkspaceApprovalsManifest(workspaceId),
-        preferencesStore.readApprovalPreferences(),
-        readStepWorkspace(workspaceId),
-      ]);
-    const saves = (): number =>
-      revisions.getWorkspaceApprovalRulesSaveGeneration(workspaceId) +
-      revisions.getGlobalApprovalRulesSaveGeneration();
-    let before = saves();
-    let tiers = await read();
-    while (saves() !== before) {
-      before = saves();
-      tiers = await read();
-    }
-    const [project, manifest, preferences, workspace] = tiers;
-    const changedWhileRead =
-      workspace.state === 'ok' &&
-      workspace.configured !== manifest.repoRoot?.configured;
-    const unreadable: DaemonApprovalRuleSource[] = [];
-    if (project.status === 'unreadable') unreadable.push('project_rules');
-    if (manifest.status === 'unreadable') unreadable.push('committed_rules');
-    if (preferences.authority === 'unreadable') unreadable.push('preferences');
-    if (SENTINEL_CHAT_PROJECT_IDS.has(workspaceId))
-      unreadable.push('other_workspace');
-    const mode = lessPermissiveApprovalMode(
-      'auto',
-      resolveApprovalMode({
-        workspaceDefault: project.file.defaultMode,
-        canopyJsonDefault: manifest.defaultMode,
-        surface: 'worktree',
-        defaults: preferences.approvalDefaults,
-      }),
-    );
-    return {
-      stepMode: preferences.authority === 'ok' ? mode : 'ask',
-      ...(preferences.authority === 'absent' && { modeBeforeFirstSave: mode }),
-      workspace: changedWhileRead ? 'unreadable' : workspace.state,
-      preferencesSaved: preferences.authority !== 'absent',
-      globalRuleSkipped: preferences.rulesSkipped === true,
-      repositoryRuleSkipped: manifest.rulesSkipped === true,
-      ...(manifest.repoRoot && { repoRoot: manifest.repoRoot }),
-      project: [
-        ...project.file.rules,
-        ...manifest.rules.filter((rule) => rule.behavior === 'deny'),
-      ],
-      global: preferences.globalApprovalRules,
-      unreadable,
-    };
+    logError: (message, error) => {
+      process.stderr.write(
+        `${JSON.stringify({
+          level: 'warn',
+          message,
+          error: error instanceof Error ? error.message : String(error),
+        })}\n`,
+      );
+    },
   });
 
   async function isCoworkWorkspace(workspaceId: string): Promise<boolean> {
@@ -432,71 +247,16 @@ export function createDaemonApprovalRulesRuntime(
         const mapped = parsed.idMap[legacyId];
         if (await isCoworkWorkspace(mapped)) return mapped;
       }
-    } catch {}
+    } catch {
+      // Absent or unreadable map falls through to direct check.
+    }
     return (await isCoworkWorkspace(legacyId)) ? legacyId : undefined;
   }
 
-  const claudeTerminalRules: DaemonClaudeTerminalRuleSource = {
-    async read(workspaceId) {
-      if (workspaceId === undefined) {
-        const preferences = await preferencesStore.readApprovalPreferences();
-        return {
-          project: [],
-          global: preferences.globalApprovalRules.filter(
-            (rule) => rule.behavior === 'deny',
-          ),
-          forcePrompt: true,
-        };
-      }
-      const [fileResult, manifest, preferences] = await Promise.all([
-        workspaceStore.readWorkspaceApprovalsResult(workspaceId),
-        manifestReader.readWorkspaceApprovalsManifest(workspaceId),
-        preferencesStore.readApprovalPreferences(),
-      ]);
-      const projectUnreadable =
-        fileResult.status === 'unreadable' || manifest.status === 'unreadable';
-      const globalUnreadable = preferences.authority === 'unreadable';
-      const denies = (rules: readonly ApprovalRule[]): ApprovalRule[] =>
-        rules.filter((rule) => rule.behavior === 'deny');
-      return {
-        project: [
-          ...(projectUnreadable
-            ? denies(fileResult.file.rules)
-            : fileResult.file.rules),
-          ...denies(manifest.rules),
-        ],
-        global: globalUnreadable
-          ? denies(preferences.globalApprovalRules)
-          : preferences.globalApprovalRules,
-        forcePrompt: projectUnreadable || globalUnreadable,
-      };
-    },
-    async add(scope, workspaceId, rule) {
-      if (scope === 'project') {
-        await workspaceStore.addWorkspaceApprovalRule(workspaceId, rule);
-        return;
-      }
-      await preferencesStore.updateGlobalApprovalRules((existing) =>
-        addApprovalRuleOnce([...existing], rule),
-      );
-    },
-    indirectPolicy: {
-      coworkWorkspaceId: resolveCoworkMigrationWorkspaceId,
-      codeReviewTarget: (scopeKey) =>
-        Promise.resolve().then(() => {
-          const scope = readDaemonCodeReviewScope(
-            dataRoot,
-            scopeKey,
-            readNodeW5FileSync,
-          );
-          return scope.served && scope.live
-            ? { projectId: scope.projectId, worktreeId: scope.worktreeId }
-            : undefined;
-        }),
-    },
-  };
-
-  const module = createCoreApprovalRulesModule({
+  // Live daemon-hosted agent sessions are composed in the follow-up agent-host
+  // / pending-approvals slice (CAN-6995 / ag-approval-pending); until then
+  // `onModeSet` is omitted here because no daemon-hosted session exists yet.
+  return createCoreApprovalRulesModule({
     workspaceStore,
     manifestReader,
     preferencesStore,
@@ -509,5 +269,4 @@ export function createDaemonApprovalRulesRuntime(
       return undefined;
     },
   });
-  return { module, claudeTerminalRules };
 }

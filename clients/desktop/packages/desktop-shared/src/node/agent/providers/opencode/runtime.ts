@@ -1,3 +1,8 @@
+/*
+ * In-process OpenCode provider runtime assembler (CAN-9909, Lane 3 PR 6).
+ *
+ * `opencode-session.ts` stays lazily imported inside `providerFor()`.
+ */
 import type { OpenCodeRuntimePort } from '@canopy/core-runtime/node/agent/providers/opencode';
 import type { AgentProviderHostTypeAugmentationsLoaded } from '../host-type-augmentations';
 import { snapshotOpenCodeMcpTools } from './capability-snapshot';

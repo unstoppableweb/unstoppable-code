@@ -1,5 +1,7 @@
 import type { CanopyReleaseFlavor } from '../lib/app-identity';
 
+// CAN-2781: canopy-branded staging share pages emit canopy:// links while the
+// internal desktop build retains its unstoppable-code primary identity.
 export const INTERNAL_DEEP_LINK_COMPATIBILITY_SCHEME = 'canopy';
 
 export function resolveDeepLinkSchemes(

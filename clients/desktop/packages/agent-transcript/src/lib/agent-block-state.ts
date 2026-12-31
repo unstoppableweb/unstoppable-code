@@ -13,6 +13,8 @@ export function isClaudeAgentRunning(
   if (taskOutputResult && !isPendingTaskOutput(taskOutputResult.output))
     return false;
   if (!result) return true;
+  // A background launch acknowledgement is not the child's final result. An
+  // async launch says so even without `run_in_background`.
   if (result.isError) return false;
   if (/Async agent launched/i.test(result.output)) return true;
   if (claudeLaunchedAgentId(result.output) !== undefined)

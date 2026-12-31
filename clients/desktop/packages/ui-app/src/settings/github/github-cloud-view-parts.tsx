@@ -23,25 +23,59 @@ import type {
   GitHubCloudControllerError,
 } from './use-github-cloud-connection';
 
+// ---------------------------------------------------------------------------
+// Building blocks shared by the "GitHub for cloud" views (REG-3020): the
+// Settings card and the reusable Connect step. Each is a pure view of the
+// page's one controller (`useGitHubCloudConnection`); none requests, navigates
+// or keeps a generation of its own. Every message about a failure is the
+// controller's fixed local copy, never text from a response.
+//
+// - Busy buttons stay in the tab order (`aria-disabled`, not `disabled`) so a
+//   focused button keeps focus and its changed label is announced.
+// - A target awaiting Core ("Finishing setup") offers Check again, never an
+//   invitation to reinstall: the installation is fine, adoption is pending.
+// - A row hint never names a button: the action that installs again is
+//   "Add account" in one connection state and "Install GitHub app" in another.
+// ---------------------------------------------------------------------------
+
 export interface StatusLine {
   readonly title: string;
   readonly detail?: string;
+  /** Show the progress glyph: the status is a running process. */
   readonly progress?: boolean;
+  /** A good state (Linked): the title takes the positive ink. */
   readonly positive?: boolean;
 }
 
+/**
+ * What a view describes (CAN-7162), a product context, never a host: the
+ * account card (`account`) is about the linked GitHub account, which review
+ * approvals need, with the App install as the cloud projects step; the cloud
+ * project Connect step (`cloud-project`) keeps its connect-and-install copy.
+ */
 export type GitHubCloudViewPurpose = 'account' | 'cloud-project';
 
+/**
+ * Wraps a pressed action so a view can settle focus once it finishes. Every
+ * control that the next state may remove (action buttons, Try again, a
+ * Notice's dismiss) goes through it.
+ */
 export type SettleFocus = (action: () => void) => () => void;
 
 export type PrimaryAction = 'connect' | 'install' | 'check' | null;
 
 interface TargetPresentation {
   readonly label: string;
+  /** Ink for the label; the text always carries the state too. */
   readonly ink: string;
   readonly hint: (target: GitHubCloudTargetDto) => string | null;
 }
 
+/**
+ * How an account's state reads: its label and the reason a user cannot use it
+ * yet. REG-3021's picker reuses these so a row that is unavailable explains
+ * itself in the same words as Settings.
+ */
 export const GITHUB_CLOUD_TARGET_PRESENTATION: Readonly<
   Record<GitHubCloudTargetState, TargetPresentation>
 > = {
@@ -67,11 +101,18 @@ export const GITHUB_CLOUD_TARGET_PRESENTATION: Readonly<
   REMOVED: {
     label: 'Removed',
     ink: 'fg-secondary',
+    // Names no button: the action that installs again is "Add account" in one
+    // connection state and "Install GitHub app" in another.
     hint: () =>
       'The app is no longer available for this account. Install it again to use its repositories.',
   },
 };
 
+/**
+ * The app is installed but a target is blocked on GitHub (permissions to
+ * approve, installation suspended). The fix happens on GitHub, then Check
+ * again: reinstalling is not the way out.
+ */
 export function isBlockedOnGitHub(
   connection: GitHubCloudConnectionDto,
 ): boolean {
@@ -81,12 +122,19 @@ export function isBlockedOnGitHub(
   );
 }
 
+/**
+ * The last action answered `github-cloud-needs-reauth` without a durable
+ * NEEDS_REAUTH (another verified GitHub identity, or a refresh rejection not
+ * yet confirmed), so the stored state can still read ACTIVE. The views then
+ * offer Reconnect beside that state: an explicit Connect reauthorizes.
+ */
 export function asksToReconnect(
   controller: GitHubCloudConnectionController,
 ): boolean {
   return controller.error?.code === 'github-cloud-needs-reauth';
 }
 
+/** The running process, if one is on: Connect, Install or a live check. */
 function inFlightStatus(
   controller: GitHubCloudConnectionController,
 ): StatusLine | null {
@@ -105,6 +153,8 @@ export function describeStatus(
   purpose: GitHubCloudViewPurpose = 'cloud-project',
 ): StatusLine | null {
   const { connection } = controller;
+  // The first read has no status line: `ConnectionLoadingView` holds the
+  // place with a spinner instead.
   if (connection === null) return null;
   const running = inFlightStatus(controller);
   if (running !== null) return running;
@@ -129,6 +179,7 @@ export function describeStatus(
       };
     case 'NEEDS_INSTALL':
       if (isBlockedOnGitHub(connection)) {
+        // A real problem for both purposes: Check again leads.
         return {
           title: 'GitHub app needs attention',
           detail:
@@ -137,6 +188,8 @@ export function describeStatus(
       }
       return account
         ? {
+            // Linked is enough for review approvals; the install is the
+            // cloud projects step.
             title: 'Linked',
             positive: true,
             detail: `To use your repositories in cloud projects, install the ${brandName} GitHub app.`,
@@ -146,6 +199,8 @@ export function describeStatus(
             detail: `Install the ${brandName} GitHub app on the account or organization that owns your repositories, then check again.`,
           };
     case 'ACTIVE':
+      // A ready connection needs no explanation: the subtitle already says
+      // what it is for and the account rows below say where it applies.
       return connection.readyForProjects
         ? account
           ? { title: 'Linked', positive: true }
@@ -162,14 +217,21 @@ export function describeStatus(
 interface ActionButtonProps {
   readonly testId: string;
   readonly label: string;
+  /** Label while this button's own action runs; defaults to `label`. */
   readonly busyLabel?: string;
   readonly primary: boolean;
+  /** This button's own action is running. */
   readonly busy: boolean;
+  /** Another action is running; the press is ignored. */
   readonly blocked: boolean;
   readonly onPress: () => void;
   readonly className?: string;
 }
 
+/**
+ * One action. While busy or blocked it keeps `aria-disabled` rather than
+ * `disabled`, so a focused button stays focused and a busy label is announced.
+ */
 export function ActionButton({
   testId,
   label,
@@ -200,6 +262,7 @@ export function ActionButton({
 
 interface ControllerActionProps {
   readonly controller: GitHubCloudConnectionController;
+  /** Wraps the press so the view can settle focus once it finishes. */
   readonly press: SettleFocus;
   readonly primary: boolean;
 }
@@ -207,9 +270,14 @@ interface ControllerActionProps {
 interface ConnectActionProps extends ControllerActionProps {
   readonly testId: string;
   readonly label: string;
+  /**
+   * `connect` (Connect, Reconnect), `install` (Install GitHub app, Add
+   * account) or `identity` (Link GitHub, Link again: no install step).
+   */
   readonly intent: GitHubCloudConnectIntent;
 }
 
+/** Connect, Link, Install GitHub app or Add account: opens GitHub. */
 export function ConnectAction({
   controller,
   press,
@@ -234,6 +302,7 @@ export function ConnectAction({
   );
 }
 
+/** Check again: a live check against GitHub. */
 export function CheckAgainAction({
   controller,
   press,
@@ -292,6 +361,7 @@ function TargetRow({ target }: { target: GitHubCloudTargetDto }): JSX.Element {
   );
 }
 
+/** The accounts that explain why the connection cannot be used yet. */
 export function TargetList({
   targets,
 }: {
@@ -310,6 +380,11 @@ export function TargetList({
   );
 }
 
+/**
+ * The signed-in GitHub identity. A login is third-party text: one line.
+ * `labelled: false` drops the "GitHub account" label where the card's own
+ * title already says it.
+ */
 export function Identity({
   login,
   labelled = true,
@@ -340,6 +415,11 @@ const SAMPLE_STATUS: StatusLine = {
   detail: 'Cloud projects can use your repositories',
 };
 
+/**
+ * The first read of the connection, before there is anything to describe:
+ * after the shared delay, the status line and account it will show, drawn
+ * from plain samples inside the measured `Skeleton`, never loading copy.
+ */
 export function ConnectionLoadingView({
   controller,
 }: {
@@ -366,6 +446,7 @@ export function ConnectionLoadingView({
   );
 }
 
+/** The status line's words: its title, then its detail, quieter. */
 function StatusText({ status }: { status: StatusLine }): JSX.Element {
   return (
     <>
@@ -384,6 +465,12 @@ function StatusText({ status }: { status: StatusLine }): JSX.Element {
   );
 }
 
+/**
+ * The status line: a polite live region. During the first read it has no
+ * line to show (`ConnectionLoadingView` holds the place), so it stays mounted
+ * empty and visually hidden; the first state it describes is then announced
+ * as a change rather than appearing in a fresh region.
+ */
 export function StatusView({
   status,
 }: {
@@ -415,6 +502,7 @@ export function NoticeView({
 }): JSX.Element | null {
   const { connection, notice } = controller;
   if (notice === null) return null;
+  // With no connection to show, the rollout notice is the whole view: keep it.
   const keep = notice.kind === 'unavailable' && connection === null;
   return (
     <Notice
@@ -472,11 +560,17 @@ export function ErrorView({
       }
       onDismiss={loadFailed ? undefined : press(controller.clearError)}
     >
+      {/* Fixed local copy from the controller, never server text. */}
       {controllerFailure.message}
     </Notice>
   );
 }
 
+/**
+ * Once a pressed action settles, a focused control that the new state removed
+ * hands focus to `target`, never to `<body>`. Focus the user moved elsewhere
+ * is left alone. Returns the wrapper that arms this for an action.
+ */
 export function useSettleFocus(
   controller: GitHubCloudConnectionController,
   target: RefObject<HTMLElement | null>,

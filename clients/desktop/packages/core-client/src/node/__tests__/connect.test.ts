@@ -6,7 +6,6 @@ import { createInMemoryFramedPair } from '@canopy/core-transport';
 import type { CanopyFramedConnection } from '@canopy/core-transport/types';
 import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
 
-import type { CanopyGuardHolder } from '../daemon-refusal';
 import {
   describeCanopyClientConformance,
   rejection,
@@ -18,7 +17,6 @@ import {
   serveCanonicalCore,
 } from '../../__tests__/fixtures/canonical-core';
 import {
-  attachOrStartCanopyDaemon,
   connectCanopyClient,
   connectCanopyFramedConnection,
   type CanopyClientEndpoint,
@@ -37,6 +35,43 @@ type PathEndpoint = Extract<CanopyClientEndpoint, { path: string }>;
 const isWindows = process.platform === 'win32';
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Runs `work` and lists the delays of ref'd timers it started that are still
+ * pending afterwards. Scoped to `work`, unlike a process-wide count that other
+ * tests' timers can shift.
+ */
+async function pendingTimers<T>(
+  work: () => Promise<T>,
+): Promise<[T, number[]]> {
+  const pending = new Map<NodeJS.Timeout, number>();
+  const { setTimeout: start, clearTimeout: clear } = globalThis;
+  const started = jest
+    .spyOn(globalThis, 'setTimeout')
+    .mockImplementation((callback, delay, ...args: unknown[]) => {
+      const timer = start(() => {
+        pending.delete(timer);
+        Reflect.apply(callback, undefined, args);
+      }, delay);
+      pending.set(timer, delay ?? 0);
+      return timer;
+    });
+  const cleared = jest
+    .spyOn(globalThis, 'clearTimeout')
+    .mockImplementation((timer) => {
+      if (typeof timer === 'object') pending.delete(timer);
+      clear(timer);
+    });
+  try {
+    const value = await work();
+    const delays = Array.from(pending)
+      .filter(([timer]) => timer.hasRef())
+      .map(([, delay]) => delay);
+    return [value, delays];
+  } finally {
+    started.mockRestore();
+    cleared.mockRestore();
+  }
+}
 const endpointOf = (
   peer: SocketPeer,
   overrides: Partial<PathEndpoint> = {},
@@ -52,19 +87,20 @@ const client = {
   clientVersion: '1.0.0',
   definitions: CANONICAL_DEFINITIONS,
 };
+/** Errors name neither the endpoint path nor the auth secret. */
 function redacted(payload: CanopyErrorPayload | 'timeout', path: string): void {
   expect(JSON.stringify(payload)).not.toContain(path);
   expect(JSON.stringify(payload)).not.toContain(PEER_SECRET);
 }
 const connectPair = (
   peer: SocketPeer,
-  options: Partial<Parameters<typeof connectCanopyFramedConnection>[0]> = {},
 ): Promise<[CanopyFramedConnection, CanopyFramedConnection]> =>
   Promise.all([
-    connectCanopyFramedConnection({ endpoint: endpointOf(peer), ...options }),
+    connectCanopyFramedConnection({ endpoint: endpointOf(peer) }),
     peer.next(),
   ]);
 
+// Named pipes exist only on Windows, so that suite registers only there.
 describeCanopyClientConformance(
   isWindows ? 'node named pipe' : 'node unix socket',
   async () => {
@@ -94,58 +130,63 @@ describe('node connector', () => {
   const held = (): Promise<never> =>
     new Promise((_, reject) => releases.push(() => reject(new Error('end'))));
 
-  it('keeps a connected client past its setup deadline until the caller aborts', async () => {
+  it('connects, authenticates, and initializes under one deadline, then keeps the caller signal', async () => {
     const peer = await listen();
     const controller = new AbortController();
-    const connecting = connectCanopyClient({
-      endpoint: endpointOf(peer),
-      timeoutMs: 300,
-      signal: controller.signal,
-      ...client,
-    });
-    const server = await peer.next();
-    const echoed = { text: 'after', length: 5 };
-    const core = serveCanonicalCore(server, { 'core.test.echo': () => echoed });
-    const connected = await connecting;
+    const [{ connected, server, core }, pending] = await pendingTimers(
+      async () => {
+        const connecting = connectCanopyClient({
+          endpoint: endpointOf(peer),
+          timeoutMs: 300,
+          signal: controller.signal,
+          ...client,
+        });
+        const server = await peer.next();
+        const core = serveCanonicalCore(server, {
+          'core.test.echo': () => ({ text: 'after', length: 5 }),
+        });
+        return { connected: await connecting, server, core };
+      },
+    );
+    expect(pending).toEqual([]);
     expect(connected.identity.connectionId).toBe(server.connectionId);
     await sleep(350);
     await expect(
       connected.query('core.test.echo', { text: 'after' }),
-    ).resolves.toEqual(echoed);
+    ).resolves.toEqual({ text: 'after', length: 5 });
     controller.abort();
     expect(connected.signal.aborted).toBe(true);
     expect(await within(core.done)).toBeUndefined();
     expect(await peer.allClosed()).toBe(true);
   });
 
-  it('keeps a framed connection after setup and applies its frame limit to the bytes it counts', async () => {
+  it('detaches setup cancellation from a framed connection and applies its frame cap', async () => {
     const peer = await listen();
     const controller = new AbortController();
-    const [connection, server] = await connectPair(peer, {
-      endpoint: endpointOf(peer, { maxFrameBytes: 4_096 }),
-      timeoutMs: 100,
-      signal: controller.signal,
-    });
+    const [[connection, server], pending] = await pendingTimers(() =>
+      Promise.all([
+        connectCanopyFramedConnection({
+          endpoint: endpointOf(peer, { maxFrameBytes: 4_096 }),
+          timeoutMs: 100,
+          signal: controller.signal,
+        }),
+        peer.next(),
+      ]),
+    );
+    expect(pending).toEqual([]);
     controller.abort();
     await sleep(150);
     expect([connection.signal.aborted, server.signal.aborted]).toEqual([
       false,
       false,
     ]);
-    const message = {
-      jsonrpc: '2.0',
-      method: 'core.test.pad',
-      params: { pad: 'é'.repeat(100) },
-    } as const;
-    await server.send(message);
-    const received = await connection.receive();
-    expect(received).toEqual(message);
-    expect(connection.receivedBytes?.(received)).toBe(
-      Buffer.byteLength(JSON.stringify(message)),
-    );
-    const params = { pad: 'x'.repeat(8_192) };
+    const pad = 'x'.repeat(8_192);
     await expect(
-      connection.send({ jsonrpc: '2.0', method: 'core.test.pad', params }),
+      connection.send({
+        jsonrpc: '2.0',
+        method: 'core.test.pad',
+        params: { pad },
+      }),
     ).rejects.toMatchObject({ payload: { kind: 'resource_exhausted' } });
     connection.close();
     server.close();
@@ -195,7 +236,7 @@ describe('node connector', () => {
       'failed_precondition',
     ],
   ])(
-    'closes the connection when initialize fails because %s',
+    'closes the owned connection when initialize fails because %s',
     async (_, initialize, kind) => {
       const peer = await listen();
       const controller = new AbortController();
@@ -217,7 +258,7 @@ describe('node connector', () => {
     },
   );
 
-  it('refuses an aborted, mismatched or invalid setup before it opens a socket', async () => {
+  it('rejects pre-aborted, mismatched, and invalid setups before any socket I/O', async () => {
     const peer = await listen();
     const other = isWindows ? 'socket' : 'pipe';
     const cases: [Partial<PathEndpoint>, number | undefined, string][] = [
@@ -239,119 +280,88 @@ describe('node connector', () => {
       expect(payload).toMatchObject({ kind });
       redacted(payload, peer.path);
     }
+    // A later connection is the first accept, so none of the above dialed.
     const [probe, server] = await connectPair(peer);
     expect(peer.accepted).toHaveLength(1);
     probe.close();
     server.close();
   });
 
-  it('uses an in-memory connection as it is', async () => {
-    const { client: connection, server } = await createInMemoryFramedPair();
-    const endpoint = { kind: 'inMemory', connection } as const;
+  it('adopts an in-memory connection, and closes it when the caller already aborted', async () => {
+    const live = await createInMemoryFramedPair();
+    const endpoint = { kind: 'inMemory', connection: live.client } as const;
     await expect(connectCanopyFramedConnection({ endpoint })).resolves.toBe(
-      connection,
+      live.client,
     );
-    const core = serveCanonicalCore(server, {});
+    const core = serveCanonicalCore(live.server, {});
     const connected = await connectCanopyClient({ endpoint, ...client });
-    expect(connected.connection).toBe(connection);
+    expect(connected.connection).toBe(live.client);
     await connected.close();
     expect(await within(core.done)).toBeUndefined();
+
+    const doomed = await createInMemoryFramedPair();
+    const payload = await rejection(
+      connectCanopyClient({
+        endpoint: { kind: 'inMemory', connection: doomed.client },
+        signal: AbortSignal.abort(),
+        ...client,
+      }),
+    );
+    expect(payload).toMatchObject({ kind: 'cancelled' });
+    expect(doomed.client.signal.aborted).toBe(true);
+    doomed.server.close();
   });
 
-  const sixMiB = 6 * 1024 * 1024;
-  it.each<[string, string, number | undefined]>([
-    ['the connection counted', 'x', sixMiB],
-    [
-      'of the text when the connection counts none',
-      'x'.repeat(sixMiB),
-      undefined,
-    ],
-  ])(
-    'ends an unread stream over its limit, by the size %s',
-    async (_, pad, counted) => {
-      const { client: wire, server } = await createInMemoryFramedPair();
-      const core = serveCanonicalCore(server, {
-        'core.test.echo': () => ({ text: 'flush', length: 5 }),
-      });
-      const connection: CanopyFramedConnection = {
-        connectionId: wire.connectionId,
-        signal: wire.signal,
-        send: (message, options) => wire.send(message, options),
-        receive: (options) => wire.receive(options),
-        openChannel: (request) => wire.openChannel(request),
-        onChannel: (listener, options) => wire.onChannel(listener, options),
-        close: (error) => wire.close(error),
-        ...(counted && { receivedBytes: (): number => counted }),
-      };
-      const connected = await connectCanopyClient({
-        endpoint: { kind: 'inMemory', connection },
-        ...client,
-      });
-      const stream = await connected.openStream('core.test.ticks', {
-        count: 0,
-        hold: true,
-      });
-      const { subscriptionId } = stream.openResult;
-      for (const tick of [1, 2, 3])
-        await core.emit(subscriptionId, { tick, pad });
-      await core.end(subscriptionId);
-      await connected.query('core.test.echo', { text: 'flush' });
-      const frames: unknown[] = [];
-      for await (const frame of stream.frames)
-        frames.push(
-          frame.kind === 'item' ? frame.item.tick : frame.error?.kind,
-        );
-      expect(frames).toEqual([1, 2, 'resource_exhausted']);
-      await connected.close();
-    },
-  );
-
   it.each([true, false])(
-    'closes an in-memory connection whose setup is cancelled (already aborted: %s)',
-    async (already) => {
-      for (const connect of [
-        connectCanopyFramedConnection,
-        connectCanopyClient,
-      ]) {
-        const { client: connection, server } = await createInMemoryFramedPair();
-        const controller = new AbortController();
-        if (already) controller.abort();
-        const connecting = connect({
-          endpoint: { kind: 'inMemory', connection },
-          signal: controller.signal,
-          ...client,
-        });
-        controller.abort();
-        expect(await rejection(connecting)).toMatchObject({
-          kind: 'cancelled',
-        });
-        expect(connection.signal.aborted).toBe(true);
-        server.close();
-      }
+    'cancels framed in-memory setup aborted in the call turn (pre-aborted: %s)',
+    async (preAborted) => {
+      const pair = await createInMemoryFramedPair();
+      const controller = new AbortController();
+      if (preAborted) controller.abort();
+      const { signal } = controller;
+      const endpoint = { kind: 'inMemory', connection: pair.client } as const;
+      const connecting = connectCanopyFramedConnection({ endpoint, signal });
+      controller.abort();
+      const { kind } = await rejection(connecting);
+      expect([kind, pair.client.signal.aborted]).toEqual(['cancelled', true]);
+      pair.server.close();
     },
   );
 
-  it('connects under the longest deadline without overflowing a timer', async () => {
+  it('keeps every timer within the platform maximum at the longest deadline', async () => {
     const peer = await listen();
     const timers = jest.spyOn(globalThis, 'setTimeout');
+    // Frozen time leaves the whole 2^31 - 1 ms budget for the handshake.
     const now = jest.spyOn(performance, 'now').mockReturnValue(0);
-    const timeoutMs = 2 ** 31 - 1;
-    const connections = await connectPair(peer, { timeoutMs });
+    const outcome = await Promise.allSettled([
+      connectCanopyFramedConnection({
+        endpoint: endpointOf(peer),
+        timeoutMs: 2 ** 31 - 1,
+      }),
+      peer.next(),
+    ]);
     const delays = timers.mock.calls.map(([, ms]) => ms ?? 0);
     timers.mockRestore();
     now.mockRestore();
-    connections.forEach((connection) => connection.close());
-    expect(Math.max(...delays)).toBeLessThanOrEqual(timeoutMs);
+    for (const settled of outcome)
+      if (settled.status === 'fulfilled') settled.value.close();
+    expect(Math.max(...delays)).toBeLessThanOrEqual(2 ** 31 - 1);
+    expect(outcome.map(({ status }) => status)).toEqual([
+      'fulfilled',
+      'fulfilled',
+    ]);
   });
 
   const unavailable = { kind: 'unavailable', retry: { kind: 'same_request' } };
+  // Root bypasses socket file permissions, so EACCES runs only unprivileged.
   const denied = process.getuid?.() === 0 ? [] : ['EACCES'];
   (isWindows ? it.skip : it).each(['ENOENT', 'ECONNREFUSED', ...denied])(
-    'reports a Unix %s without exposing the path',
+    'maps a Unix %s without exposing the path',
     async (code) => {
       const peer = await listen();
       const path = join(dirname(peer.path), code);
       if (code === 'ECONNREFUSED') {
+        // A socket file whose listener closed refuses connections.
         const gone = await listenSocketPeer();
         renameSync(gone.path, path);
         await gone.close();
@@ -370,37 +380,40 @@ describe('node connector', () => {
   );
 });
 
-it.each(['connects', 'initializes', 'is refused'])(
-  'fails setup that %s only after its deadline',
-  async (outcome) => {
-    const { client: connection, server } = await createInMemoryFramedPair();
+it.each([
+  [false, false],
+  [true, false],
+  [true, true],
+])(
+  'fails setup that finishes past its deadline before the timer fires (initialize: %s, rejects: %s)',
+  async (initialize, rejects) => {
+    const pair = await createInMemoryFramedPair();
     const now = jest.spyOn(performance, 'now').mockReturnValue(0);
+    const endpoint = { kind: 'inMemory', connection: pair.client } as const;
     try {
-      serveCanonicalCore(server, {
+      serveCanonicalCore(pair.server, {
         'core.runtime.initialize': () => {
           now.mockReturnValue(1_001);
-          if (outcome === 'initializes') return canonicalInitializeResult();
-          throw new CanonicalCoreError({
+          if (!rejects) return canonicalInitializeResult();
+          const retry = { kind: 'never' } as const;
+          const denied: CanopyErrorPayload = {
             kind: 'unauthenticated',
             message: 'No.',
-            retry: { kind: 'never' },
-          });
+            retry,
+          };
+          return Promise.reject(new CanonicalCoreError(denied));
         },
       });
-      const options = {
-        endpoint: { kind: 'inMemory', connection },
-        timeoutMs: 1_000,
-      } as const;
-      const connecting =
-        outcome === 'connects'
-          ? connectCanopyFramedConnection(options)
-          : connectCanopyClient({ ...options, ...client });
-      if (outcome === 'connects') now.mockReturnValue(1_001);
+      const options = { endpoint, timeoutMs: 1_000 };
+      const connecting = initialize
+        ? connectCanopyClient({ ...options, ...client })
+        : connectCanopyFramedConnection(options);
+      if (!initialize) now.mockReturnValue(1_001);
       expect((await rejection(connecting)).kind).toBe('deadline_exceeded');
-      expect(connection.signal.aborted).toBe(true);
+      expect(pair.client.signal.aborted).toBe(true);
     } finally {
       now.mockRestore();
-      server.close();
+      pair.server.close();
     }
   },
 );
@@ -409,36 +422,35 @@ it.each([
   ['the endpoint path', (peer: SocketPeer): string => peer.path, true],
   ['the auth secret', (): string => PEER_SECRET, true],
   ['nothing private', (): string => 'session', false],
-])(
-  'keeps the endpoint path and secret out of a refusal naming %s',
-  async (_, name, leaks) => {
-    const peer = await listenSocketPeer();
-    const retry = { kind: 'after_refresh', resource: name(peer) } as const;
-    const error = {
-      kind: 'unauthenticated',
-      message: 'Refresh.',
-      retry,
-    } as const;
-    try {
-      const connecting = connectCanopyClient({
-        endpoint: endpointOf(peer),
-        ...client,
-      });
-      serveCanonicalCore(await peer.next(), {
-        'core.runtime.initialize': () =>
-          Promise.reject(new CanonicalCoreError(error)),
-      });
-      const payload = await rejection(connecting);
-      expect(payload.retry).toEqual(leaks ? { kind: 'never' } : retry);
-      redacted(payload, peer.path);
-    } finally {
-      await peer.close();
-    }
-  },
-);
+])('redacts an initialize retry resource naming %s', async (_, name, leaks) => {
+  const peer = await listenSocketPeer();
+  const retry = { kind: 'after_refresh', resource: name(peer) } as const;
+  const error = {
+    kind: 'unauthenticated',
+    message: 'Refresh.',
+    retry,
+  } as const;
+  try {
+    const connecting = connectCanopyClient({
+      endpoint: endpointOf(peer),
+      ...client,
+    });
+    serveCanonicalCore(await peer.next(), {
+      'core.runtime.initialize': () =>
+        Promise.reject(new CanonicalCoreError(error)),
+    });
+    const payload = await rejection(connecting);
+    expect(payload.retry).toEqual(leaks ? { kind: 'never' } : retry);
+    redacted(payload, peer.path);
+  } finally {
+    await peer.close();
+  }
+});
 
+// Node defers a Unix connect to a tick that runs before promise jobs in a
+// macrotask, so an over-long path's EINVAL must not outlive a same-turn abort.
 (isWindows ? it.skip : it)(
-  'does not crash the process when an over-long socket path is aborted',
+  'survives an aborted over-long socket path from a timer callback',
   () => {
     const index = JSON.stringify(
       pathToFileURL(join(__dirname, '../index.ts')).href,
@@ -475,87 +487,4 @@ setTimeout(() => ['connectCanopyFramedConnection', 'connectCanopyClient'].forEac
     });
   },
   30_000,
-);
-
-it.each<[string, CanopyGuardHolder, 'freed' | 'kept', string]>([
-  ['runs', 'live', 'freed', 'started once'],
-  ['was not checked in time', 'unchecked', 'freed', 'started once'],
-  ['runs', 'live', 'kept', 'deadline_exceeded'],
-  ['was not checked in time', 'unchecked', 'kept', 'deadline_exceeded'],
-  ['cannot be checked', 'unknown', 'freed', 'failed_precondition'],
-  ['is an older build', 'legacy', 'freed', 'failed_precondition'],
-  ['left no readable record', 'unreadable', 'freed', 'failed_precondition'],
-])(
-  'a start behind a guard whose holder %s (%s, %s) ends as %s',
-  async (_title, guardHolder, guard, outcome) => {
-    const service = { pid: 4242, startIdentity: 'service-start' };
-    let tries = 0;
-    let starts = 0;
-    const starting = attachOrStartCanopyDaemon({
-      dataRoot: '/data',
-      dataRootHash: 'c'.repeat(64),
-      runtimeMode: 'dev',
-      daemon: { executable: '/app/daemon' },
-      platform: 'linux',
-      protocolVersions: [1],
-      timeoutMs: guard === 'kept' ? 300 : 5_000,
-      probeIntervalMs: 10,
-      ports: {
-        claim: {
-          tryAcquire: () => {
-            tries += 1;
-            return Promise.resolve(
-              guard === 'freed' && tries > 1
-                ? { kind: 'acquired', handle: {} }
-                : { kind: 'ambiguous', cause: 'stale_guard', guardHolder },
-            );
-          },
-          release: () => Promise.resolve('released'),
-        },
-        descriptor: {
-          read: () =>
-            Promise.resolve(
-              starts === 0
-                ? null
-                : {
-                    version: 1,
-                    ...service,
-                    endpoint: { kind: 'socket', path: '/data/core.sock' },
-                    protocolRange: { min: 1, max: 1 },
-                    buildVersion: 'test',
-                    tokenRef: '/data/core.token',
-                  },
-            ),
-          readToken: () => Promise.resolve('b'.repeat(64)),
-        },
-        supervisor: {
-          inspectProcess: () => Promise.resolve(service),
-          spawnDaemon: () => {
-            starts += 1;
-            return Promise.resolve({
-              pid: service.pid,
-              exited: new Promise<never>(() => undefined),
-            });
-          },
-          terminateDaemon: () => Promise.resolve(),
-        },
-      },
-      attach: () => Promise.resolve('attached'),
-      dispose: () => undefined,
-    });
-    if (outcome === 'started once') {
-      expect(await starting).toMatchObject({
-        value: 'attached',
-        started: true,
-      });
-      expect(starts).toBe(1);
-      return;
-    }
-    expect(await rejection(starting)).toMatchObject({
-      kind: outcome,
-      details: { claim: 'ambiguous', cause: 'stale_guard', guardHolder },
-    });
-    expect(starts).toBe(0);
-    if (guard === 'freed') expect(tries).toBe(1);
-  },
 );

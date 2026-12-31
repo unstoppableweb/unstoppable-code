@@ -75,6 +75,7 @@ function validate(
     );
 }
 
+/** Metadata-only observer. No filesystem traversal, cookies, site values, or Session construction. */
 export class BrowserObservedSites {
   private readonly pending = new Map<string, Observations>();
   private timer?: ReturnType<typeof setTimeout>;
@@ -136,7 +137,7 @@ export class BrowserObservedSites {
   ): void {
     if (this.closed) return;
     const key = this.key(profileId, generation);
-    if (!this.pending.has(key) && this.pending.size >= 128) return;
+    if (!this.pending.has(key) && this.pending.size >= 128) return; // Bounded hot-path memory; inventory stays partial.
     const value = this.pending.get(key) ?? this.empty(profileId, generation);
     const observedOrigin = browserOrigin(frameOrigin),
       topLevelOrigin = browserOrigin(topOrigin);

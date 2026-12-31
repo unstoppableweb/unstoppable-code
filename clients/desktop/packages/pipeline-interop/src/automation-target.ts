@@ -1,6 +1,5 @@
 import {
   impliedTargetContexts,
-  isAutomationPipelineTargetKind,
   intersectTargetContexts,
   validateSharedAutomationTargetRequirement,
   type AutomationPipelineTargetKind,
@@ -11,6 +10,7 @@ import {
 import { executionContextSatisfies, normalizePipelineScopes } from './scope';
 import type { PipelineExecutionScope } from '@canopy/protocol/pipelines';
 
+/** Resolved means a successfully parsed, verified execution definition. */
 export type AutomationPipelineResolution =
   | { status: 'resolved'; scopes: unknown }
   | { status: 'pending' }
@@ -32,78 +32,11 @@ export const PIPELINE_TARGET_NO_PROJECT_SCOPE_ERROR =
 export const PIPELINE_TARGET_REQUIREMENT_GLOBAL_ERROR =
   "A workflow schedule with no project can't limit where it runs. Remove the run restriction or choose a project.";
 
-export const PIPELINE_TARGET_KIND_ERROR =
-  'Pipeline automation target.kind must be global, new_worktree, task, or project.';
-export const PIPELINE_TARGET_TASK_ID_ERROR =
-  'Pipeline automation target task requires a taskId.';
-export const PIPELINE_TARGET_WORKSPACE_REQUIRED_ERROR =
-  'Worktree pipeline action requires a workspaceId.';
-export const PIPELINE_TARGET_GLOBAL_PROJECT_FIELDS_ERROR =
-  "A workflow schedule with no project can't name a worktree, repository, or project file.";
-export const PIPELINE_TARGET_GLOBAL_PROJECT_PIPELINE_ERROR =
-  'Project workflows need a project. Choose another workflow or a project destination.';
-export const PIPELINE_TARGET_BASE_WORKTREE_ERROR =
-  'baseWorktreeId only applies when each run creates a new worktree.';
-export const PIPELINE_TARGET_TASK_MISSING_ERROR =
-  'This task is no longer available. Choose another task.';
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-export function automationPipelineTargetError(
-  action: Record<string, unknown>,
-): string | null {
-  const target = action.target;
-  if (target === undefined) {
-    return isNonEmptyString(action.workspaceId)
-      ? null
-      : PIPELINE_TARGET_WORKSPACE_REQUIRED_ERROR;
-  }
-  if (
-    !isPlainObject(target) ||
-    !isAutomationPipelineTargetKind(target.kind) ||
-    Object.keys(target).some(
-      (key) => key !== 'kind' && !(target.kind === 'task' && key === 'taskId'),
-    )
-  ) {
-    return PIPELINE_TARGET_KIND_ERROR;
-  }
-  if (target.kind === 'global') {
-    if (
-      action.workspaceId !== undefined &&
-      typeof action.workspaceId !== 'string'
-    ) {
-      return PIPELINE_TARGET_WORKSPACE_REQUIRED_ERROR;
-    }
-    if (
-      action.baseWorktreeId !== undefined ||
-      action.repoId !== undefined ||
-      action.projectPipelineFilename !== undefined
-    ) {
-      return PIPELINE_TARGET_GLOBAL_PROJECT_FIELDS_ERROR;
-    }
-    if (action.pipelineSource === 'project') {
-      return PIPELINE_TARGET_GLOBAL_PROJECT_PIPELINE_ERROR;
-    }
-    return null;
-  }
-  if (target.kind === 'task' && !isNonEmptyString(target.taskId)) {
-    return PIPELINE_TARGET_TASK_ID_ERROR;
-  }
-  if (!isNonEmptyString(action.workspaceId)) {
-    return PIPELINE_TARGET_WORKSPACE_REQUIRED_ERROR;
-  }
-  if (target.kind !== 'new_worktree' && action.baseWorktreeId !== undefined) {
-    return PIPELINE_TARGET_BASE_WORKTREE_ERROR;
-  }
-  return null;
-}
-
+/**
+ * The execution scope a pipeline automation run needs. `undefined` is a
+ * legacy action with no target: a worktree on a code project, the project
+ * folder on a cowork project.
+ */
 export function automationDestinationExecutionScope(
   destination: AutomationDestinationKind | undefined,
   projectKind: AutomationDestinationProjectKind | undefined,
@@ -121,6 +54,11 @@ export function automationDestinationExecutionScope(
   }
 }
 
+/**
+ * Whether verified pipeline scopes admit a destination. Keeps the
+ * directory-in-worktree rule of {@link executionContextSatisfies}; a new
+ * worktree each run never applies to a cowork project.
+ */
 export function pipelineSupportsAutomationDestination(
   scopes: readonly PipelineExecutionScope[],
   destination: AutomationDestinationKind | undefined,
@@ -170,6 +108,7 @@ function globalTargetRequirement(
   }
 }
 
+/** Project contexts where verified scopes admit an explicit destination. */
 function destinationTargetContexts(
   scopes: readonly PipelineExecutionScope[],
   destination: AutomationDestinationKind | undefined,
@@ -192,6 +131,12 @@ export function pipelineScopeTargetContexts(
   return contexts;
 }
 
+/**
+ * Contexts an automation may run in. `destination` applies to
+ * `worktree_pipeline` only; omitted keeps the legacy rules. A `global`
+ * destination resolves with no contexts: callers check the destination
+ * before reading an empty list as "nowhere to run".
+ */
 export function resolveAutomationTargetRequirement(
   action: SharedAutomationActionType,
   requirement?: SharedAutomationTargetRequirement,
@@ -212,6 +157,7 @@ export function resolveAutomationTargetRequirement(
   const contexts = intersectTargetContexts(
     implied,
     requirement?.contexts ?? implied,
+    // Cowork projects never create a worktree each run.
     destination === 'new_worktree' ? ['worktree'] : implied,
   );
   if (action !== 'worktree_pipeline') return { status: 'resolved', contexts };

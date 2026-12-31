@@ -7,15 +7,21 @@ import {
 } from '../../chat/install-slot';
 import type { WorkspaceIndexSnapshot } from '../../w5/workspace-index-repository';
 
+/** A workspace manifest read: only its authority and type are used. */
 export interface StartupStreamRepairManifestRead {
   readonly authority: string;
   readonly config: { readonly type: WorkspaceType };
 }
 
+/**
+ * A worktree list read's authority, as the workspace host port types it:
+ * restated here so the repair job does not reach that port (CAN-9199).
+ */
 export type StartupStreamRepairWorktreeListAuthority =
   | PersistedFileAuthority
   | 'partial';
 
+/** A worktree list read: each worktree's id, incarnation and the list's authority. */
 export interface StartupStreamRepairWorktreesRead {
   readonly worktrees: readonly {
     readonly uuid: string;
@@ -24,6 +30,7 @@ export interface StartupStreamRepairWorktreesRead {
   readonly authority: StartupStreamRepairWorktreeListAuthority;
 }
 
+/** A parsed Work Entry registry: each entry's id and incarnation. */
 export interface StartupStreamRepairWorkEntriesFile {
   readonly entries: readonly {
     readonly id: string;
@@ -31,6 +38,14 @@ export interface StartupStreamRepairWorkEntriesFile {
   }[];
 }
 
+/**
+ * What the startup stream repair job reads and writes through its host:
+ * the workspace index, manifests, worktree lists and Work Entry parsing,
+ * the canonical directories, and the checkpoint file's path and atomic writer.
+ * A host must also install the delegation store's ports
+ * (`installDelegationHostPorts`): discovery counts records through
+ * FileDelegationStorage, which refuses without them.
+ */
 export interface StartupStreamRepairHostPorts {
   readonly readWorkspaceIndex: () => Promise<WorkspaceIndexSnapshot>;
   readonly readWorkspaceConfigDetailed: (
@@ -54,6 +69,7 @@ export interface StartupStreamRepairHostPorts {
   ) => Promise<void>;
 }
 
+/** With no ports installed, every read and write refuses. */
 export class StartupStreamRepairHostPortsUnavailableError extends Error {
   readonly code = 'startup_stream_repair_host_ports_unavailable';
 
@@ -77,6 +93,10 @@ export class StartupStreamRepairHostPortsConflictError extends Error {
 const portsSlot: ChatInstallSlot<StartupStreamRepairHostPorts> =
   emptyChatInstallSlot<StartupStreamRepairHostPorts>();
 
+/**
+ * Installs the host's ports once, as `installIntoChatSlot` does; the same
+ * ports join the live installation. Returns the uninstall handle.
+ */
 export function installStartupStreamRepairHostPorts(
   ports: StartupStreamRepairHostPorts,
 ): () => void {

@@ -1,6 +1,4 @@
 import { useState, type JSX } from 'react';
-import type { ThinkingLevel } from '@canopy/protocol/thinking';
-import { ThinkingLevelPanelPicker } from '@canopy/ui-shared';
 import { Slider } from '@canopy/ui-shared/components';
 import {
   SpecimenCell,
@@ -24,6 +22,7 @@ function LiveSlider({
   readonly levels?: readonly string[];
   readonly initial: number;
   readonly disabled?: boolean;
+  /** Follow a drag as it moves, as the effort panel does. */
   readonly preview?: boolean;
 }): JSX.Element {
   const [value, setValue] = useState(initial);
@@ -64,43 +63,6 @@ function FocusedSlider(): JSX.Element {
   );
 }
 
-const EFFORT_LEVELS = [
-  'low',
-  'medium',
-  'high',
-  'max',
-] as const satisfies readonly ThinkingLevel[];
-
-function EffortPanelSample({
-  note,
-  startsChecking = false,
-}: {
-  readonly note: string;
-  readonly startsChecking?: boolean;
-}): JSX.Element {
-  const [level, setLevel] = useState<ThinkingLevel | undefined>('high');
-  const [fast, setFast] = useState(true);
-  const [checking, setChecking] = useState(startsChecking);
-  return (
-    <ThinkingLevelPanelPicker
-      value={level}
-      supportedLevels={EFFORT_LEVELS}
-      includeLow
-      onChange={setLevel}
-      menuAlignEdge="left"
-      fastMode={{
-        on: fast,
-        onToggle: (): void => setFast((on) => !on),
-        note: {
-          text: note,
-          checking,
-          onCheckAgain: (): void => setChecking(true),
-        },
-      }}
-    />
-  );
-}
-
 export function SliderSpecimen(): JSX.Element {
   return (
     <SpecimenPanel>
@@ -134,15 +96,6 @@ export function SliderSpecimen(): JSX.Element {
         </SpecimenCell>
         <SpecimenCell label="No preview: moves when a drag lands">
           <LiveSlider initial={2} preview={false} />
-        </SpecimenCell>
-        <SpecimenCell label="Effort panel: Ultra fast can't be confirmed">
-          <EffortPanelSample note="Ultra fast: Couldn't confirm availability." />
-        </SpecimenCell>
-        <SpecimenCell label="Effort panel: checking Ultra fast">
-          <EffortPanelSample
-            note="Ultra fast: Checking availability."
-            startsChecking
-          />
         </SpecimenCell>
       </SpecimenGrid>
     </SpecimenPanel>

@@ -17,6 +17,11 @@ export interface SplitFailureModalFailure {
 export interface SplitFailureModalProps {
   worktreeName: string;
   failure: SplitFailureModalFailure;
+  /**
+   * Whether a stored approved plan + snapshot are available for the key. When
+   * false (e.g. after a renderer reload dropped the in-memory plan), Retry and
+   * Edit plan are hidden and only Discard + a re-plan note remain.
+   */
   canRecover: boolean;
   onLeave: () => void;
   onRetry: () => void;
@@ -25,6 +30,25 @@ export interface SplitFailureModalProps {
   onPlanNew: () => void;
 }
 
+/**
+ * Immediate over-the-normal-UX surface for a Split PR run that settled
+ * `status: 'failed'`. It is the loud, first surface the user hits; the inline
+ * `SplitExecuteFailureNotice` in PullRequestSection remains as the persistent
+ * surface after the modal is dismissed (Leave), so the two stay consistent —
+ * the modal shows first and dismissing leaves the notice behind.
+ *
+ * Recovery actions:
+ *  - Retry re-enters the LOCKED workflow via `startSplitWorkflow` mode
+ *    `'resume'`, which resumes from the checkpointed engine map using the
+ *    stored plan+snapshot (Execute step active).
+ *  - Edit plan re-enters the LOCKED workflow via mode `'review'`, landing on
+ *    the Review step with the STORED plan (no LLM re-plan).
+ *  - Both are hidden when no stored plan+snapshot exist (`canRecover` false):
+ *    only Discard + a "re-planning needed" note remain, and Plan new split
+ *    routes through the pre-flight modal.
+ *  - `plan_mismatch` offers Discard prominently since the persisted map was
+ *    never transitioned to `failed` for that code.
+ */
 export function SplitFailureModal({
   worktreeName,
   failure,
@@ -110,6 +134,9 @@ export function SplitFailureModal({
         >
           Leave
         </Button>
+        {/* Discard is irreversible but sits beside routine actions, so it is
+            the quiet destructive variant; the forward action keeps the
+            primary. */}
         <Button
           variant="ghost-destructive"
           size="compact"

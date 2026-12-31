@@ -36,6 +36,7 @@ const GUTTER =
   'select-none whitespace-nowrap px-2 text-right align-top tabular-nums';
 const CODE = 'whitespace-pre pr-4 align-top fg-primary';
 
+/** Code text with its non-selectable `+`/`-` marker and no-newline hint. */
 function CodeText({ row }: { readonly row: PatchRow }): JSX.Element {
   const tone = ROW_TONE[row.kind];
   return (
@@ -61,6 +62,10 @@ function hunkLabel(hunk: PatchHunk): string {
   return hunk.section === '' ? hunk.header : hunk.section;
 }
 
+/**
+ * Whether a hunk gets a separator row (Monaco's collapsed unchanged region):
+ * between hunks, and before a first hunk that does not start the file.
+ */
 function hasSeparator(hunk: PatchHunk, index: number): boolean {
   return index > 0 || hunk.oldStart > 1 || hunk.newStart > 1;
 }
@@ -83,6 +88,7 @@ function UnifiedHunk({
         const tone = ROW_TONE[row.kind];
         const gutter = `${GUTTER} ${row.kind === 'context' ? 'fg-tertiary' : tone.ink}`;
         return (
+          // Index key is safe: rows are recomputed atomically from `patch`.
           <DiffPatchRow key={rowIndex} data-diff-row={row.kind} tone={row.kind}>
             <td className={gutter}>{lineNumber(row.oldLine)}</td>
             <td className={gutter}>{lineNumber(row.newLine)}</td>
@@ -96,6 +102,7 @@ function UnifiedHunk({
   );
 }
 
+/** One side of a split row: gutter + code, or a faint filler. */
 function SplitSide({
   row,
   line,
@@ -201,9 +208,23 @@ function FileSection({
   );
 }
 
+/**
+ * Dependency-free renderer for a {@link
+ * import('@canopy/protocol/remote-control/shell').RemoteControlDiffPayload} `patch` string.
+ *
+ * Parses the patch ({@link parseUnifiedPatch}) and renders it the way desktop's
+ * Monaco diff editor reads: no git headers, old/new line-number gutters,
+ * tinted added/removed rows, a muted separator between hunks, and a split
+ * (side-by-side) mode. Deliberately does *not* pull in Monaco or
+ * `react-diff-viewer-continued`: the shared package must stay browser-safe and
+ * light. The payload has no full file contents, so unchanged regions outside
+ * the hunks cannot be expanded, and there is no syntax highlighting.
+ */
 export interface UnifiedDiffViewProps {
   readonly patch: string;
+  /** Unified (one column) or split (old | new). Defaults to unified. */
   readonly viewMode?: DiffViewMode;
+  /** Shown when the patch is empty (e.g. a status-only change). */
   readonly emptyState?: JSX.Element;
 }
 

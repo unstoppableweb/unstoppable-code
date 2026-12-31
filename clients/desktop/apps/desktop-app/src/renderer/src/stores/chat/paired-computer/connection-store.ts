@@ -5,7 +5,13 @@ import { registerPairedTeardown } from '@/lib/paired-teardown';
 
 export interface PairedComputerConnectionEntry {
   readonly state: PairedComputerState;
+  /** True once this device has reached `connected` in the current hold epoch. */
   readonly everConnected: boolean;
+  /**
+   * Monotonic counter incremented each time this device enters a new connected
+   * session (initial connect, disconnect-to-reconnect, or explicit tunnel
+   * `reconnected` update).
+   */
   readonly connectionEpoch: number;
 }
 
@@ -14,6 +20,12 @@ export interface PairedComputerConnectionStoreState {
 }
 
 const lastEpochByDevice = new Map<string, number>();
+/**
+ * Each device's capabilities as it last announced them while connected
+ * (CAN-7779): an offline computer keeps them, so its terminal tabs stay
+ * until it returns. Only teardown (sign-out, another account, unpairing)
+ * clears them.
+ */
 const lastAnnouncedByDevice = new Map<string, readonly string[]>();
 
 function nextConnectionEpoch(deviceId: string): number {
@@ -97,6 +109,10 @@ export function clearPairedComputerConnectionState(deviceId?: string): void {
   });
 }
 
+/**
+ * A state no session resumes from: the paired backend lets go of the
+ * device on it. An `offline` or `error` session can still resume.
+ */
 export function isPairedSessionOver(
   state: PairedComputerState,
 ): state is Extract<PairedComputerState, { status: 'unavailable' }> {
@@ -118,6 +134,7 @@ export function pairedComputerConnectionForProject(
   return state.byDevice[parsed.deviceId];
 }
 
+/** Whether the paired computer behind `projectId` ended its session. */
 export function pairedSessionOverForProject(projectId: string): boolean {
   const entry = pairedComputerConnectionForProject(
     usePairedComputerConnectionStore.getState(),
@@ -136,6 +153,7 @@ export function pairedComputerHasCapability(
   return entry.state.capabilities.includes(capability);
 }
 
+/** Whether the computer behind `projectId` last announced `capability`. */
 export function pairedComputerLastAnnounced(
   projectId: string,
   capability: string,

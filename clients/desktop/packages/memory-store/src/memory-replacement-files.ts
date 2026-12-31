@@ -36,12 +36,19 @@ async function listMarkdownFiles(
   }
 }
 
+/** A file a restore or rebuild replaces, deletes or moves, as a revision sees it. */
 export interface MemoryReplacementFile {
   fileKey: string;
   modifiedAt: string;
   sizeBytes: number;
 }
 
+/**
+ * Every file a restore or rebuild of the scope replaces, deletes or moves:
+ * the index, each topic a snapshot keeps and the inbox and import notes,
+ * pending or consolidated. By name and file status only, with no lock and no
+ * backfill, so a caller holding the scope's write lock can read it (CAN-6005).
+ */
 export async function listMemoryReplacementFiles(
   scopeDir: string,
   dataDir?: string,
@@ -83,15 +90,19 @@ export async function listMemoryReplacementFiles(
   return files;
 }
 
+/**
+ * The scope's memory as a rebuild or restore would replace it: every file
+ * either changes and when each last changed. Usage counts are not files, so a
+ * read never changes it.
+ */
 export function memoryReplacementRevision(
   files: readonly MemoryReplacementFile[],
-  accountId: string | null = null,
 ): string {
   const entries = files
     .map((file) => [file.fileKey, file.modifiedAt, file.sizeBytes])
     .sort((left, right) => String(left[0]).localeCompare(String(right[0])));
   return createHash('sha256')
-    .update(JSON.stringify(accountId === null ? entries : [accountId, entries]))
+    .update(JSON.stringify(entries))
     .digest('hex')
     .slice(0, 32);
 }

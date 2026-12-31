@@ -1,23 +1,17 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import {
   buildCodexCompatCopy,
-  buildCodexTurnFolders,
   isCodexCompatBuildInput,
-  isCodexTurnBuildInput,
 } from './codex-compat-build';
 
-if (
-  !isCodexCompatBuildInput(workerData) &&
-  !isCodexTurnBuildInput(workerData)
-) {
+// CAN-9911: the Codex compat build off the daemon's event loop. The compiled
+// daemon embeds this bundle (scripts/build-core-daemon.mjs); only
+// createOffThreadCodexCompatBuilder starts it, one build per thread.
+if (!isCodexCompatBuildInput(workerData)) {
   parentPort?.postMessage({ error: 'Invalid Codex compatibility build.' });
 } else {
   try {
-    parentPort?.postMessage(
-      isCodexTurnBuildInput(workerData)
-        ? { folders: buildCodexTurnFolders(workerData) }
-        : { built: buildCodexCompatCopy(workerData) },
-    );
+    parentPort?.postMessage({ built: buildCodexCompatCopy(workerData) });
   } catch (error) {
     parentPort?.postMessage({
       error: error instanceof Error ? error.message : String(error),

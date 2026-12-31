@@ -28,6 +28,20 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { sendToAllWindows } from './window-send';
 
+/**
+ * Electron main's daemon route for background task output polling (CAN-9912):
+ * - `activity:start-output-polling` -> `core.activity.outputPolling.start`
+ *   (+ `core.activity.outputPolling.events` stream -> `activity:bg-process-output`)
+ * - `activity:stop-output-polling` -> `core.activity.outputPolling.stop`
+ *
+ * Selected on macOS, Linux, and Windows (`win32: true`). A `CLAUDE_CODE_TMPDIR`
+ * path (which only this computer's own window may name) stays in process, as
+ * for `activity:read-full-output` (CAN-8398). When the daemon is unavailable,
+ * unadvertised, or refuses a non-proven peer, ephemeral output polling falls
+ * back to main's confined in-process poller while recording reachability.
+ */
+
+/** Which hosts run background output polling on core-daemon. macOS, Linux and Windows. */
 export const DAEMON_ACTIVITY_OUTPUT_POLLING_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -42,7 +56,7 @@ const EVENTS_OPERATION = 'core.activity.outputPolling.events';
 const LEASE_REQUIRED_MESSAGE =
   'This operation requires a live client lease on this connection.';
 
-const owner = new AbortController();
+let owner = new AbortController();
 let eventsClose: (() => void) | null = null;
 let eventsPending: Promise<boolean> | null = null;
 const activeDaemonSessions = new Map<
@@ -80,6 +94,7 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
+/** Reads only local state: a host the table selects. */
 export function selectDaemonActivityOutputPolling(): boolean {
   const platform = hostPlatform();
   return (
@@ -192,6 +207,10 @@ async function ensureOutputPollingEventsStream(): Promise<boolean> {
   return openPromise;
 }
 
+/**
+ * Starts background output polling on core-daemon where selected and
+ * available, else runs `inProcess`.
+ */
 export async function startActivityOutputPollingInDaemon(
   request: ActivityStartOutputPollingRequest,
   checkedPath: string,
@@ -275,6 +294,10 @@ export async function startActivityOutputPollingInDaemon(
   }
 }
 
+/**
+ * Stops a background output poller on core-daemon (when selected and
+ * reachable) and also clears any in-process poller for the same key.
+ */
 export async function stopActivityOutputPollingInDaemon(
   request: ActivityStopOutputPollingRequest,
   inProcess: () => void,
@@ -331,6 +354,9 @@ export async function stopActivityOutputPollingInDaemon(
   }
 }
 
+/**
+ * Flushes and stops all daemon-hosted pollers for a torn-down chat session.
+ */
 export async function flushAndStopDaemonOutputPollingForSession(
   sessionKey: string,
 ): Promise<void> {
@@ -359,9 +385,12 @@ export async function flushAndStopDaemonOutputPollingForSession(
       chatId: sessionInfo.chatId,
       flush: true,
     });
-  } catch {}
+  } catch {
+    // Teardown flush is best-effort and never blocks session destruction.
+  }
 }
 
+/** Stops the daemon events bridge and clears tracked sessions on shutdown. */
 export function stopAllDaemonOutputPolling(): void {
   const sessions = Array.from(activeDaemonSessions.values());
   activeDaemonSessions.clear();
@@ -394,4 +423,16 @@ export function stopAllDaemonOutputPolling(): void {
       );
     })
     .catch(() => undefined);
+}
+
+/** Test-only reset for the route's stream and abort controller. */
+export function resetDaemonActivityOutputPollingForTests(): void {
+  const close = eventsClose;
+  eventsClose = null;
+  eventsPending = null;
+  close?.();
+  activeDaemonSessions.clear();
+  activeDaemonPollerKeys.clear();
+  owner.abort();
+  owner = new AbortController();
 }

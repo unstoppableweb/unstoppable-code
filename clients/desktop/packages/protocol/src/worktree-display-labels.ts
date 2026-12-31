@@ -1,8 +1,18 @@
+// Generated worktree display labels, shared by the desktop app and the cloud
+// server. Pure: a model proposes a label with how clear the task is, and these
+// helpers decide whether it is specific enough, and supported enough by the
+// conversation, to name the worktree in the sidebar. Display labels are never
+// Git branch names.
+
 import {
   DEFAULT_WORKTREE_DISPLAY_NAME,
   NEW_WORKTREE_DISPLAY_NAME,
 } from './worktree-branch-names';
 
+/**
+ * How clearly the conversation shows what the worktree is for. `provisional`
+ * names a likely subject that later turns may change; `unclear` proposes none.
+ */
 export type GeneratedWorktreeLabelClarity = 'clear' | 'provisional' | 'unclear';
 
 export interface GeneratedWorktreeLabelCandidate {
@@ -17,6 +27,7 @@ export type GeneratedWorktreeLabelVerdict =
       reason: 'unclear' | 'malformed' | 'generic' | 'unsupported';
     };
 
+/** The label fields of a worktree row that automatic naming reads. */
 export interface WorktreeLabelProvenance {
   label?: string;
   labelSource?: 'generated' | 'manual';
@@ -28,6 +39,7 @@ const GENERATED_WORKTREE_LABEL_MIN_WORDS = 2;
 const GENERATED_WORKTREE_LABEL_MAX_WORDS = 6;
 const EVIDENCE_STEM_LENGTH = 5;
 
+/** Instructions for the model that proposes a display label. */
 export const GENERATED_WORKTREE_LABEL_INSTRUCTIONS = [
   'Also return `displayLabel`, the name shown for this work in the sidebar, and `displayLabelClarity`.',
   'The display label is 2-6 words in sentence case with no trailing punctuation. Name the concrete subject and the purpose of the work, for example "Cloud worktree setup failure", "Cloud memory and project sync" or "Test triage coordinator".',
@@ -58,6 +70,8 @@ const STOP_WORDS: ReadonlySet<string> = new Set([
   'with',
 ]);
 
+// Words that say there is work without saying what it is about. A label made
+// only of these (and stop words) names nothing.
 const GENERIC_WORDS: ReadonlySet<string> = new Set([
   'app',
   'branch',
@@ -134,6 +148,7 @@ function words(text: string): string[] {
   return text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
 }
 
+/** A crude singular, so "issues" and "issue" compare equal. */
 function singular(word: string): string {
   return word.length > 3 && word.endsWith('s') && !word.endsWith('ss')
     ? word.slice(0, -1)
@@ -150,6 +165,11 @@ function stem(word: string): string {
   return singular(word).slice(0, EVIDENCE_STEM_LENGTH);
 }
 
+/**
+ * Collapses whitespace, strips wrapping quotes and trailing punctuation, and
+ * capitalizes the first letter. Null when the result is outside 2-6 words or
+ * longer than `GENERATED_WORKTREE_LABEL_MAX_LENGTH`.
+ */
 export function normalizeGeneratedWorktreeLabel(raw: string): string | null {
   const collapsed = raw
     .replace(/\s+/g, ' ')
@@ -169,11 +189,17 @@ export function normalizeGeneratedWorktreeLabel(raw: string): string | null {
   return `${collapsed.charAt(0).toUpperCase()}${collapsed.slice(1)}`;
 }
 
+/** True when a label says there is work but not what it is about. */
 function isGenericWorktreeLabel(label: string): boolean {
   if (PLACEHOLDER_LABELS.has(label.trim().toLowerCase())) return true;
   return contentWords(label).every((word) => GENERIC_WORDS.has(word));
 }
 
+/**
+ * True when at least half of the label's specific words (and at least one)
+ * appear in the evidence, compared by a short stem so "syncing" supports
+ * "sync" and "memories" supports "memory".
+ */
 function isWorktreeLabelSupportedByEvidence(
   label: string,
   evidence: string,
@@ -189,6 +215,7 @@ function isWorktreeLabelSupportedByEvidence(
   return supported >= Math.ceil(specific.length / 2);
 }
 
+/** Validates a proposed label against the conversation it should describe. */
 export function evaluateGeneratedWorktreeLabel(
   candidate: GeneratedWorktreeLabelCandidate,
   evidence: string,
@@ -211,6 +238,11 @@ export function evaluateGeneratedWorktreeLabel(
   };
 }
 
+/**
+ * Whether automatic naming may set this row's label: it has none, or it has a
+ * provisional generated one. A manual label, a label with no source (saved
+ * before provenance existed) and a settled generated label are kept.
+ */
 export function canGenerateWorktreeLabel(
   row: WorktreeLabelProvenance,
 ): boolean {

@@ -38,6 +38,7 @@ export interface GitHubPullRequestChecksSummary {
   failed: number;
   pending: number;
   failedNames: string[];
+  /** False when GitHub withheld the checks from this credential. */
   available: boolean;
 }
 
@@ -50,6 +51,7 @@ export interface GitHubPullRequestStatusView {
   headBranch: string;
   baseBranch: string;
   headSha: string;
+  /** `owner/name` the head branch lives in; null when that fork is gone. */
   headRepository: string | null;
   mergeable: 'mergeable' | 'conflicting' | 'unknown';
   reviewDecision: 'approved' | 'changes_requested' | 'review_required' | null;
@@ -58,19 +60,30 @@ export interface GitHubPullRequestStatusView {
   fetchedAt: string;
 }
 
+/**
+ * What a read adds for the canonical `core.pullRequest.*` projection, beside
+ * the view: GitHub's own values, with continuations while checks or review
+ * threads have pages left. Kept apart from the view, so the view's callers
+ * see exactly what they saw before.
+ */
 export interface GitHubPullRequestDetail {
+  /** GitHub's title, unnormalized. */
   readonly title: string;
+  /** Empty when GitHub has none. */
   readonly body: string;
   readonly baseSha: string | null;
   readonly updatedAt: string;
   readonly commentCount: number;
   readonly checks: readonly CorePullRequestCheck[];
+  /** GitHub's continuation past `checks`; `null` once every context is read. */
   readonly checksAfter: string | null;
   readonly reviewThreadCount: number;
   readonly unresolvedReviewThreadCount: number;
+  /** GitHub's continuation past the counted threads; `null` once all are. */
   readonly reviewThreadsAfter: string | null;
 }
 
+/** A view with its detail, every check and thread read. */
 export interface GitHubPullRequestProjection {
   readonly view: GitHubPullRequestStatusView;
   readonly detail: GitHubPullRequestDetail;
@@ -80,6 +93,7 @@ export interface GitHubPullRequestStatusOptions {
   priority?: GitHubRequestPriority;
   signal?: AbortSignal;
   maxAgeMs?: number;
+  /** Spend-summary label for the broker. */
   caller?: string;
 }
 
@@ -88,14 +102,17 @@ export interface GitHubPullRequestWatcherReadOptions {
   number: number;
   priority: 'interactive' | 'watcher';
   signal?: AbortSignal;
+  /** Filtered timeline index the caller still needs; omit for the newest page. */
   queueHistoryFrom?: number;
   maxAgeMs?: number;
+  /** Spend-summary label for the broker. */
   caller?: string;
 }
 
 export const GITHUB_PULL_REQUEST_PENDING_CHECKS_TTL_MS = 15_000;
 export const GITHUB_PULL_REQUEST_TTL_MS = 60_000;
 export const GITHUB_PULL_REQUEST_MERGED_TTL_MS = 10 * 60_000;
+/** Newest a watcher read accepts from the cache, so watchers stay close to live. */
 export const GITHUB_PULL_REQUEST_WATCHER_MAX_AGE_MS = 15_000;
 
 const READ_TIMEOUT_MS = 20_000;
@@ -107,6 +124,7 @@ const MAX_CHECK_NAME_LENGTH = 200;
 const MAX_FAILED_NAMES = 20;
 const CHECK_CONTEXTS_PAGE_SIZE = 100;
 const REVIEW_THREADS_PAGE_SIZE = 100;
+// Follow-up pages per list, so a pathological pull request cannot loop.
 const MAX_FOLLOW_UP_PAGES = 50;
 const CHECKS_ERROR_PATH = ['repository', 'pullRequest', 'commits'];
 
@@ -115,6 +133,10 @@ const CHECK_CONTEXT_FIELDS = `
                     ... on CheckRun { id name status conclusion detailsUrl completedAt }
                     ... on StatusContext { id context state targetUrl createdAt }`;
 
+// One pull request's fields: the shared status view's, plus the canonical
+// `core.pullRequest.*` projection's (body, base commit, update time, check
+// context ids, URLs and times, thread and comment counts) with continuations
+// for checks and review threads past their first page.
 const PULL_REQUEST_FIELDS = `
         id
         number
@@ -215,6 +237,7 @@ const REVIEW_THREADS_PAGE_QUERY = `
 
 interface PullRequestRecord {
   view: GitHubPullRequestStatusView;
+  /** Absent for seeded views, which carry no lifecycle times or timeline. */
   watcher?: GitHubPullRequestRead;
 }
 
@@ -277,6 +300,7 @@ function cancelledError(): GitHubBrokerError {
   return new GitHubBrokerError('cancelled', 'GitHub request was cancelled.');
 }
 
+/** How long a view stays fresh: merged PRs cannot change, pending checks do. */
 export function githubPullRequestTtlMs(
   view: Pick<GitHubPullRequestStatusView, 'state' | 'checks'>,
 ): number {
@@ -424,6 +448,7 @@ function noChecks(available: boolean): GitHubPullRequestChecksSummary {
   };
 }
 
+/** Head commit checks; counts cover the first page of contexts. */
 function checksSummary(
   pullRequest: Record<string, unknown>,
   available: boolean,
@@ -490,6 +515,10 @@ function isChecksError(error: unknown): boolean {
   return CHECKS_ERROR_PATH.every((segment, index) => path[index] === segment);
 }
 
+/**
+ * Drop GraphQL errors confined to the head commit's checks, which a token
+ * without checks access gets, so the lifecycle read still classifies cleanly.
+ */
 function withoutChecksErrors(body: Record<string, unknown>): {
   body: Record<string, unknown>;
   checksAvailable: boolean;
@@ -548,6 +577,7 @@ function checkRunRow(
   checkId: string,
 ): CorePullRequestCheck | null {
   if (typeof node.name !== 'string') return null;
+  // A status GitHub adds later reads as queued: never as completed.
   const status =
     (typeof node.status === 'string'
       ? CHECK_RUN_STATUSES[node.status]
@@ -592,6 +622,7 @@ function statusContextRow(
   };
 }
 
+/** One status rollup context as a canonical check row; `null` when malformed. */
 function checkRow(node: unknown): CorePullRequestCheck | null {
   if (!isRecord(node) || typeof node.id !== 'string' || node.id === '')
     return null;
@@ -601,6 +632,7 @@ function checkRow(node: unknown): CorePullRequestCheck | null {
   return null;
 }
 
+/** A connection's page: rows, and the continuation while pages remain. */
 function connectionPage<T>(
   connection: unknown,
   row: (node: unknown) => T | null,
@@ -637,6 +669,10 @@ function threadResolution(node: unknown): { resolved: boolean } | null {
     : null;
 }
 
+/**
+ * The canonical detail of one pull request's fields, or `null` when GitHub
+ * omitted any of them: a partial read never fills placeholder values.
+ */
 function pullRequestDetail(
   pullRequest: Record<string, unknown>,
   checksAvailable: boolean,
@@ -666,6 +702,7 @@ function pullRequestDetail(
     rows: [],
     after: null,
   };
+  // Withheld checks, or a head commit without a rollup, list none.
   const contexts = checksAvailable
     ? headRollupContexts(pullRequest)
     : undefined;
@@ -690,17 +727,32 @@ function pullRequestDetail(
   };
 }
 
+// The detail each read produced, keyed by its view, so views stay exactly
+// what their callers saw before; a seeded view has none.
 const detailByView = new WeakMap<
   GitHubPullRequestStatusView,
   GitHubPullRequestDetail
 >();
 
-function isCompleteGitHubPullRequestDetail(
+/** The canonical detail the read behind this view produced, if any. */
+export function githubPullRequestDetailOf(
+  view: GitHubPullRequestStatusView,
+): GitHubPullRequestDetail | undefined {
+  return detailByView.get(view);
+}
+
+/** Whether every check and review thread of the detail has been read. */
+export function isCompleteGitHubPullRequestDetail(
   detail: GitHubPullRequestDetail,
 ): boolean {
   return detail.checksAfter === null && detail.reviewThreadsAfter === null;
 }
 
+/**
+ * Map one status query body to the shared view and the watcher's read. The
+ * lifecycle fields classify exactly as {@link normalizeGitHubPullRequestRead}
+ * does; view-only fields fall back to neutral values when absent.
+ */
 export function normalizeGitHubPullRequestStatus(
   body: unknown,
   ref: GitHubPullRequestRef,
@@ -846,6 +898,7 @@ function startRead(
   return read;
 }
 
+/** Join a shared read; each caller keeps its own cancellation. */
 function joinRead(
   read: InFlightRead,
   signal: AbortSignal | undefined,
@@ -908,6 +961,12 @@ function sharedRead(
   return joinRead(read, signal);
 }
 
+/**
+ * One pull request's status from the shared read model. A cached view
+ * younger than its state's TTL (and `maxAgeMs`, when given) answers without
+ * a request; otherwise concurrent callers share one GraphQL read through the
+ * broker at the highest priority among them.
+ */
 export async function getGitHubPullRequestStatus(
   ref: GitHubPullRequestRef,
   options: GitHubPullRequestStatusOptions = {},
@@ -937,8 +996,10 @@ export async function getGitHubPullRequestStatus(
 }
 
 export interface GitHubPullRequestProjectionOptions {
+  /** `true` reads GitHub; `false` may answer from a fresh cached read. */
   refresh: boolean;
   signal?: AbortSignal;
+  /** Spend-summary label for the broker. */
   caller?: string;
 }
 
@@ -952,6 +1013,7 @@ function malformedRead(message: string): GitHubBrokerError {
   return new GitHubBrokerError('invalid_response', message);
 }
 
+/** One GraphQL read through the broker, mapped while the response is held. */
 async function graphQlRead<T>(
   query: string,
   variables: Record<string, unknown>,
@@ -988,6 +1050,7 @@ async function graphQlRead<T>(
   return result.data;
 }
 
+/** A follow-up page's data; any GraphQL error fails the whole projection. */
 function followUpData(body: unknown): Record<string, unknown> {
   if (
     !isRecord(body) ||
@@ -1009,6 +1072,10 @@ function nested(value: unknown, ...path: string[]): unknown {
   return current;
 }
 
+/**
+ * Reads the check and review-thread pages past the first, so the detail
+ * lists every check of the head commit and counts every unresolved thread.
+ */
 async function completeDetail(
   ref: GitHubPullRequestRef,
   view: GitHubPullRequestStatusView,
@@ -1087,6 +1154,12 @@ async function completeDetail(
   };
 }
 
+/**
+ * One pull request for `core.pullRequest.get`: the shared read model's view
+ * and its detail, every check and review thread read. With `refresh` false a
+ * fresh cached read that carries detail answers; otherwise it joins or starts
+ * the shared read, as {@link getGitHubPullRequestStatus} does.
+ */
 export async function readGitHubPullRequestProjection(
   ref: GitHubPullRequestRef,
   options: GitHubPullRequestProjectionOptions,
@@ -1097,6 +1170,8 @@ export async function readGitHubPullRequestProjection(
   const cached = cache.get(key);
   let view: GitHubPullRequestStatusView | undefined;
   if (options.refresh) {
+    // A read already in flight may have started before a write; the refresh
+    // reads from now, and the older read no longer fills the cache.
     const earlier = inFlight.get(key);
     if (earlier) {
       earlier.stale = true;
@@ -1138,6 +1213,7 @@ export interface GitHubPullRequestListPage {
   after: string | null;
 }
 
+/** Every listed node's errors, rebased onto the single-read path. */
 function nodeErrors(body: Record<string, unknown>): {
   byNode: Map<number, unknown[]>;
   other: boolean;
@@ -1170,6 +1246,12 @@ function nodeErrors(body: Record<string, unknown>): {
   return { byNode, other };
 }
 
+/**
+ * One page of a repository's pull requests for `core.pullRequest.list`, each
+ * mapped as a single read is, with every check and review thread read. The
+ * page is not stored in the shared read model: its views are what this call
+ * read, and other readers keep their own reads.
+ */
 export async function listGitHubPullRequestProjections(
   repository: { owner: string; repo: string },
   page: GitHubPullRequestListPage,
@@ -1276,7 +1358,6 @@ function queueHistoryOf(
   if (!timeline) return { status: 'unavailable' };
   const firstIndex = timeline.filteredCount - timeline.events.length;
   if (
-    read.snapshot.state === 'open' &&
     typeof from === 'number' &&
     Number.isSafeInteger(from) &&
     from >= 0 &&
@@ -1292,6 +1373,11 @@ function queueHistoryOf(
   };
 }
 
+/**
+ * The pull request watcher's read, served from the shared read model. A
+ * cursor older than the newest timeline page falls back to the paged
+ * {@link fetchGitHubPullRequest} read, which is fresh by construction.
+ */
 export async function readGitHubPullRequestForWatcher(
   options: GitHubPullRequestWatcherReadOptions,
 ): Promise<GitHubPullRequestFetchResult> {
@@ -1337,8 +1423,31 @@ export async function readGitHubPullRequestForWatcher(
   });
 }
 
+/** Record a view another reader already fetched, unless the cache is newer. */
+export function seedGitHubPullRequestStatus(
+  view: GitHubPullRequestStatusView,
+): void {
+  try {
+    assertValidRef(view.ref);
+  } catch {
+    return;
+  }
+  const fetchedAtMs = Date.parse(view.fetchedAt);
+  if (!Number.isFinite(fetchedAtMs)) return;
+  const atMs = Math.min(fetchedAtMs, Date.now());
+  const key = cacheKey(view.ref);
+  const existing = cache.get(key);
+  if (existing && existing.viewAtMs >= atMs) return;
+  touch(key, { ...existing, view, viewAtMs: atMs });
+}
+
 const invalidationListeners = new Set<(ref: GitHubPullRequestRef) => void>();
 
+/**
+ * Calls `listener` with each pull request this process drops, so a reader
+ * with its own cache in another process can drop it too. Returns the
+ * unsubscribe.
+ */
 export function onGitHubPullRequestInvalidated(
   listener: (ref: GitHubPullRequestRef) => void,
 ): () => void {
@@ -1348,6 +1457,7 @@ export function onGitHubPullRequestInvalidated(
   };
 }
 
+/** Drop a pull request's cached status, and keep an older read from refilling it. */
 export function invalidateGitHubPullRequest(ref: GitHubPullRequestRef): void {
   const key = cacheKey(ref);
   cache.delete(key);
@@ -1378,14 +1488,24 @@ onPullRequestSwept((event) => {
   }
 });
 
+/**
+ * Drops cached responses only. Unlike a reset, reads in flight keep their
+ * generation and still resolve; the heap guard uses this under memory pressure.
+ */
 export function dropGitHubPullRequestReadCache(): void {
   cache.clear();
 }
 
+/** Forget every cached status; call when GitHub credentials change. */
 export function resetGitHubPullRequestReadModel(): void {
   bumpGeneration();
 }
 
+/**
+ * The GraphQL documents each pull request read sends (CAN-4109), for a host
+ * whose client serves only these: a read by number, and a page of a
+ * repository's pull requests.
+ */
 export const GITHUB_PULL_REQUEST_READ_DOCUMENTS = Object.freeze({
   get: Object.freeze([
     PULL_REQUEST_STATUS_QUERY,

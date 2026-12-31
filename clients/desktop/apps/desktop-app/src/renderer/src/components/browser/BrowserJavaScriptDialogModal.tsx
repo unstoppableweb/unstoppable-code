@@ -19,6 +19,7 @@ import {
 interface BrowserJavaScriptDialogModalProps {
   browserId: string;
   dialog: BrowserJavaScriptDialog;
+  /** Masks the page's server in session replay (a paired computer's). */
   maskServer?: boolean;
 }
 
@@ -38,6 +39,14 @@ function primaryLabel(dialog: BrowserJavaScriptDialog): string {
   return 'OK';
 }
 
+/**
+ * App-owned JavaScript-dialog UI for the embedded browser.
+ *
+ * The main process deliberately leaves Chromium's synchronous dialog callback
+ * unresolved while this asynchronous React surface is open. The overlay
+ * marker also activates BrowserPane's screenshot-then-hide path so Electron's
+ * native WebContentsView cannot paint over the modal.
+ */
 export function BrowserJavaScriptDialogModal({
   browserId,
   dialog,
@@ -104,6 +113,8 @@ export function BrowserJavaScriptDialogModal({
       : '');
 
   const formId = `browser-dialog-form-${dialog.id}`;
+  // The shared dialog over the browser pane only: Escape answers it as
+  // Cancel (OK for an alert), the scrim does not, and focus stays inside.
   return (
     <DialogModal
       containment="parent"
@@ -148,6 +159,7 @@ export function BrowserJavaScriptDialogModal({
       }
     >
       <form id={formId} className="flex flex-col gap-4" onSubmit={handleSubmit}>
+        {/* The page writes this message, so it is blocked like the page. */}
         <p
           id={`browser-dialog-message-${dialog.id}`}
           className={`${POSTHOG_REPLAY_BLOCK_CLASS} whitespace-pre-wrap break-words text-s fg-primary`}

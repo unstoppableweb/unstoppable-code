@@ -20,6 +20,23 @@ import {
   CatalogCollectionStoreIdSchema,
 } from './collection-store';
 
+/*
+ * Collection package install and shared-update orchestration on core-daemon
+ * (CAN-9911 L5). Both operations are granted only to Electron main's proven
+ * desktop peer (`core.catalog.collection.store`), bound to its lease.
+ *
+ * - `core.catalog.collection.package.install`: downloads and SHA-256 verifies
+ *   a shared or public Collection's capability package, resolves device MCP
+ *   requirements against the daemon's MCP repository, materializes standalone
+ *   skills under the daemon's single skill mutation queue, saves the local
+ *   Collection config, and records the install ledger row through the
+ *   daemon's package-install writer (rolling back all three on failure).
+ * - `core.catalog.collection.sharedUpdate.apply`: reads the live shared or
+ *   public Collection snapshot, installs its capability package (if present)
+ *   and resolves its skill and plugin members through the daemon's skill and
+ *   plugin writers, then saves the updated Collection at `expectedRevision`.
+ */
+
 const meta = { _meta: CanopyRequestMetadataSchema.optional() };
 
 export const CATALOG_COLLECTION_PACKAGE_INSTALL_ERROR_CODES = [
@@ -144,6 +161,7 @@ export const CatalogCollectionSharedUpdateErrorDetailsSchema = z.strictObject({
   partialResourceEffects: z.array(z.string().max(1024)).max(1024).optional(),
 });
 
+// Skill and Collection package requests share the same pinned receipt peer.
 export const SkillPackageInstallParamsSchema = z.strictObject({
   ...meta,
   remoteId: CatalogSharedCollectionIdSchema,

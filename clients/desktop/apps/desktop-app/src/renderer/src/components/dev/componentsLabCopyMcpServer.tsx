@@ -6,6 +6,7 @@ import {
 } from '@canopy/ui-app/capability';
 import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
+/** A fixture HTTP server with two headers and a token, as references only. */
 const SERVER = {
   definition: {
     type: 'http',
@@ -36,6 +37,11 @@ function Actions({ copy }: { readonly copy: boolean }): JSX.Element {
   );
 }
 
+/**
+ * Adding a desktop MCP server to the cloud account (CAN-6176 PR 4b),
+ * rendered from fixtures: the server page's actions before and after Add to
+ * cloud, and its consent dialog with every secret unticked.
+ */
 export function CopyMcpServerSpecimen(): JSX.Element {
   const [open, setOpen] = useState(true);
   return (

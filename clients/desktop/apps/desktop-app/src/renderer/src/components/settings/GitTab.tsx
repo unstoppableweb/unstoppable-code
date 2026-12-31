@@ -100,6 +100,11 @@ const MERGE_QUEUE_AGENT_HANDLING_DESCRIPTIONS: Record<
   never: 'Merge adds the pull request to the merge queue.',
 };
 
+/**
+ * Merge queue settings: whether Merge on a pull request whose base branch
+ * uses a merge queue hands the merge to an agent chat. Kept here until
+ * project settings can hold it per project (the redesign moves it there).
+ */
 export function MergeQueueSettingsSection({
   handling,
   onChange,
@@ -134,6 +139,12 @@ export function MergeQueueSettingsSection({
   );
 }
 
+/**
+ * The branch-prefix dropdown. Its GitHub option names the user's login, which
+ * shows on the trigger when chosen and in the menu, so session replay blocks
+ * the dropdown and its menu while a login is known; it stays recorded
+ * otherwise.
+ */
 export function BranchNamePrefixSelect({
   id,
   username,
@@ -158,6 +169,9 @@ export function BranchNamePrefixSelect({
       ]}
       value={value}
       onValueChange={onValueChange}
+      // The wide preset: "GitHub username (login)" does not fit the 144px
+      // dropdown, and the dropdown above it and the Custom prefix field under
+      // it take the same width, so the group's controls share both edges.
       width="wide"
       data-testid="settings-git-branch-prefix-mode"
       replayPrivacy={
@@ -167,10 +181,28 @@ export function BranchNamePrefixSelect({
   );
 }
 
+/**
+ * This computer's Git settings (redesign 2026-11-23): how organization
+ * projects clone, how branches are named and shown, what agents write in
+ * commits and pull requests, and how they resolve conflicts. Every change
+ * saves at once. Its sections show under the hosted Git page (with the
+ * GitHub account above them) and on the local Git tab, so the whole page
+ * reads as one; nothing shows until the stored values are read.
+ *
+ * Elsewhere now: the model rows (Models › Git writing), the Git executable
+ * location (Advanced › Diagnostics), the per-generator Append/Replace modes
+ * and plugin pickers (gone; instructions always add to the defaults), the
+ * rebase resolution model (the project default), and the script timeout
+ * (each project script's own timeout, defaulting to five minutes).
+ */
 export function GitSettingsSections(): JSX.Element | null {
   const [prefs, setPrefs] = useState<PreferencesData | null>(null);
   const [loadError, setLoadError] = useState<InlineFailure | null>(null);
   const [saveError, setSaveError] = useState<InlineFailure | null>(null);
+  // Whether `prefs` are what the host has stored, or the defaults shown
+  // after a read that failed. The rows that save one value work on either.
+  // The display name rules are saved as a whole list, so they take a change
+  // only on stored values.
   const [stored, setStored] = useState(false);
   const storedRef = useRef(false);
   const [unreadRules, setUnreadRules] = useState<UnconfirmedRowLoad>({});
@@ -179,6 +211,9 @@ export function GitSettingsSections(): JSX.Element | null {
   const ghStatus = useGitHubCliStatus();
 
   useEffect(() => {
+    // Settings keeps this page while another is shown and runs this again
+    // when it comes back. A read that fails then keeps the values an
+    // earlier read gave; with none, the defaults show with the notice.
     let cancelled = false;
     const failed = (failure: InlineFailure, load: UnconfirmedRowLoad): void => {
       setReading(false);
@@ -192,6 +227,7 @@ export function GitSettingsSections(): JSX.Element | null {
       .loadPreferences({ view: 'persisted' })
       .then((p) => {
         if (cancelled) return;
+        // Stand-ins are no answer: they are the defaults, read as a failure.
         if (!holdsStoredPreferences(p)) {
           failed({ error: LOAD_FAILED }, standInRowLoad(p));
           return;
@@ -245,15 +281,20 @@ export function GitSettingsSections(): JSX.Element | null {
     void window.api
       .savePreferences(patch)
       .then((normalized: PreferencesData) => {
+        // Broadcast so same-renderer subscribers (e.g. the Split PR gating
+        // snapshot used by worktree rows and the PR panel) update live.
         emitPreferencesUpdated(normalized);
       })
       .catch((error: unknown) => {
+        // A save can fail if userData is unavailable.
         const appError = toAppError(resolveClientAppError(error));
         if (appError)
           setSaveError(inlineFailure(appError, "Couldn't save Git settings."));
       });
   }
 
+  // Preferences load in a moment; the page keeps its title in place without
+  // flashing a loading line.
   if (!prefs) return null;
 
   const ghUsername = ghStatus?.username ?? null;
@@ -298,6 +339,7 @@ export function GitSettingsSections(): JSX.Element | null {
                     save({ orgProjectCloneProtocol: next });
                   }
                 }}
+                // The width of the dropdown in the next row.
                 width="wide"
                 data-testid="settings-git-clone-protocol"
               />
@@ -494,6 +536,9 @@ export function GitSettingsSections(): JSX.Element | null {
               htmlFor="settings-git-split-pr-threshold"
               description="Changed lines before the Split PR option appears."
               control={
+                // Saved when the field is left, not on each key: clamping
+                // as it was typed turned "75" into "505" and would not let
+                // the field be cleared.
                 <CommittedNumberField
                   id="settings-git-split-pr-threshold"
                   min={50}
@@ -534,6 +579,12 @@ export function GitSettingsSections(): JSX.Element | null {
   );
 }
 
+/**
+ * Settings › Git where the hosted Git page isn't offered (a local-only
+ * build, the remote window): this computer's GitHub sign-in, then its Git
+ * settings. With hosted account settings the rail opens the hosted page,
+ * which shows the same sections under the GitHub account.
+ */
 export function GitTab(): JSX.Element {
   const hostedSettingsAvailable = useHostedSettingsAvailable();
   return (

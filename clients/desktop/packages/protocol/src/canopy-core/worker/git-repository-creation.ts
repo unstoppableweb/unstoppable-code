@@ -6,6 +6,7 @@ import {
 import { CanopyErrorPayloadSchema } from '../errors';
 import { WORKER_GIT_GRANTS } from './git';
 
+// A single-use, host-staged binding, never a path, URL or workspace selector.
 export const WorkerGitRepositoryCreationParamsSchema = z.strictObject({
   bindingId: z.string().uuid(),
 });
@@ -24,6 +25,7 @@ export const WorkerGitRepositoryCreationErrorSchema =
       .optional(),
   });
 
+/** Desktop stages one binding. The same-host daemon consumes it (CAN-9912). */
 export const WORKER_GIT_REPOSITORY_CREATION_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.git.repository.initialize': defineCanopyInstruction({

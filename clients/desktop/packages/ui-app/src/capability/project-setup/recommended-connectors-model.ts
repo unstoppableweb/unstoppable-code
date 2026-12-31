@@ -73,6 +73,12 @@ export function recommendedConnectorRows(
   return Array.from(rows.values());
 }
 
+/**
+ * The switch-offs that still name one of the organization's recommendations.
+ * A switch-off whose recommendation the organization dropped is kept, in case
+ * it comes back, but never counts against the limit and is the first to go
+ * when room is needed.
+ */
 export function liveRecommendationSwitchOffs(
   setup: CatalogProjectRecommendedConnectorSetup,
 ): CapabilitySetupRecommendedConnectorRef[] {
@@ -84,6 +90,12 @@ export function liveRecommendationSwitchOffs(
   );
 }
 
+/**
+ * The project's recommendations after one change. `source` is the row that
+ * changed: the project's own addition is added or removed, and leaves the
+ * organization's recommendation as it is; an inherited one is switched on
+ * or off in this project.
+ */
 export function projectRecommendationsWith(
   setup: CatalogProjectRecommendedConnectorSetup,
   ref: CapabilitySetupRecommendedConnectorRef,
@@ -105,6 +117,7 @@ export function projectRecommendationsWith(
   );
   if (live.size >= CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT)
     return { added, removed };
+  // Make room by dropping switch-offs of recommendations that are gone.
   const kept = [...removed];
   while (kept.length >= CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT) {
     const stale = kept.findIndex((stored) => !live.has(stored.serverKey));

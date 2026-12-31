@@ -45,6 +45,19 @@ import {
 import { ShareMemberProjectResultSchema } from '@canopy/protocol/organizations';
 import { classifyPersistedWorkspaceOwner } from '@canopy/protocol/workspace-owner';
 
+/*
+ * CAN-9912 L6: core-daemon host for personal-to-organization project
+ * conversion (`core.workspace.personalUpgrade.convert`), status inspection /
+ * terminal acknowledgement (`core.workspace.personalUpgrade.status`), and
+ * startup recovery (`resume()`).
+ *
+ * Production `STORAGE_OWNERSHIP` assigns `personal_organization_upgrade` to
+ * `transitionOwner: daemon`, so `core-daemon` is the sole writer of
+ * `<data>/personal-organization-upgrade.json` and delegates legacy local
+ * project materialization and renderer context-switch notifications over the
+ * peer-only `core.workspace.personalUpgrade.{hostRequests,hostRespond}` channel.
+ */
+
 const MEMBER_CODE_CAPABILITY = 'org-member-code-projects-v1';
 
 const DEFAULT_UNAVAILABLE_MATERIALIZATION: PersonalUpgradeMaterializationPort =
@@ -123,7 +136,9 @@ async function countCommittedArchivedContainers(
     try {
       await access(join(archiveRoot, entry.name, 'container.json'));
       count += 1;
-    } catch {}
+    } catch {
+      // Uncommitted/janitor-pending container directories are invisible.
+    }
   }
   return count;
 }

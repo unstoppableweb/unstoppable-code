@@ -1,3 +1,5 @@
+// CAN-9199 S12: preserves the desktop bounded-block projection without
+// importing the Electron host or adding it to the daemon dependency graph.
 import {
   CoreChatTranscriptBoundedBlocksPageResultSchema,
   TranscriptBoundedBlockEntrySchema,
@@ -110,6 +112,7 @@ function entryFor(
   return parsed.success ? parsed.data : notice(ordinal, 'tooLarge', block.type);
 }
 
+/** Match child-page-budget's small acquisition step without a whole-row read per block. */
 const BLOCK_READ_BATCH = 16;
 
 function verifyBatch(
@@ -132,6 +135,11 @@ function verifyBatch(
     throw new Error('Stale transcript blocks cursor');
 }
 
+/**
+ * Fit entries from batches of at most 16. A partial batch needs just one
+ * shortened read to obtain its existing backend continuation. Individual entry
+ * serialization plus one reserved envelope keeps byte accounting linear.
+ */
 export async function fitDaemonBoundedBlockPage(
   request: ChatTranscriptBlocksRequest,
   read: (
@@ -163,6 +171,9 @@ export async function fitDaemonBoundedBlockPage(
         transcriptRevision: page.transcriptRevision,
         ...(page.runTruncated ? { runTruncated: true } : {}),
       };
+      // Backend cursors are base64url, so 2,048 unescaped ASCII characters
+      // reserve their largest serialized size. Reserve the widest safe ordinal
+      // and loss flag even on terminal pages; neither grows as entries arrive.
       bytes = Buffer.byteLength(
         JSON.stringify({
           ...result,
@@ -193,7 +204,7 @@ export async function fitDaemonBoundedBlockPage(
       bytes += entryBytes + comma;
       accepted += 1;
     }
-    if (accepted === 0) break;
+    if (accepted === 0) break; // Reuse the previous batch's exact continuation.
     let continuation = page;
     if (accepted < page.blocks.length) {
       signal?.throwIfAborted();
@@ -206,5 +217,6 @@ export async function fitDaemonBoundedBlockPage(
     next = { ...request, firstBlockOrdinal: undefined, cursor: result.cursor };
   }
   if (!result) throw new Error('Invalid transcript block range');
+  // The only full-page serialization/refinement in the fitting path.
   return CoreChatTranscriptBoundedBlocksPageResultSchema.parse(result);
 }

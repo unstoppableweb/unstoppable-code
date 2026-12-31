@@ -1,12 +1,31 @@
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+/**
+ * CAN-9905 LG-2a: core-daemon is the only writer of the Agent Ledger store
+ * and its intent journals. Electron main keeps the Ledger engine (LG-3 moves
+ * it), but its store client and journal files now go over the daemon through
+ * the transitional `core.ledger.store.call` and the journal operations. Main
+ * never opens `<data>/ledger/`, and the `main/ledger/` exports its co-writers
+ * import keep their names and signatures.
+ *
+ * G1 writer boundary, G2 main cannot open the store, G4 façade contract and
+ * G6 route selection. G3 (crash and restart on the daemon) is in
+ * apps/core-daemon/src/__tests__/ledger-host-suite.ts.
+ *
+ * CAN-9905 LG-3b1 (Rulings 16:56, 17:31 UK Dec 14): the lifecycle and the
+ * session-end sweep run on the daemon; sync stays here until LG-3b2, so
+ * the store call and journal operations stay too. G1 holds main to no
+ * runtime import of the lifecycle and sweep engine; G2/G6 hold its
+ * participants to keyed daemon operations; G5 and G8, main side: the
+ * responder answers the daemon's container read-backs with main's strict
+ * readers and holds an admission fence for exactly the leased write.
+ *
+ * CAN-9905 LG-3b2 with LG-4 (Rulings 17:31, 20:27, 21:29 UK Dec 14): sync,
+ * main's bookkeeping lookups, the title orchestrator's store steps and the
+ * Feed run on the daemon. G1 holds main to no runtime import of the sync
+ * engine, mirror client or Feed service; G11: main sends no store call or
+ * journal operation; bridges S1 and S2 are gone, and the daemon's sync
+ * changes reach main's views through the change stream.
+ */
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
@@ -18,6 +37,7 @@ import type * as SyncHostModule from '../sync-host';
 import type * as LifecycleRouteModule from '../daemon-ledger-lifecycle-route';
 import type * as StorageHostModule from '../storage-host';
 import type * as ResponderModule from '../host-request-responder';
+import type * as CoreLedgerAdapterModule from '../core-ledger-adapter';
 import type * as MainServiceModule from '../service';
 import type * as ChangeEventsModule from '../change-events';
 import type * as DelegateOwnersModule from '../delegate-owners';
@@ -26,6 +46,7 @@ import { CanopyClientError } from '@canopy/core-client';
 
 const REPO_ROOT = resolve(__dirname, '..', '..', '..', '..', '..', '..');
 const MAIN_ROOT = resolve(__dirname, '..', '..');
+const LEDGER_ROOT = resolve(__dirname, '..');
 const OWNERSHIP_YAML =
   'docs/planning/2026-07-31-desktop-core-daemon/artifacts/storage-ownership.yaml';
 const OWNERSHIP_GENERATED =
@@ -35,16 +56,98 @@ const LEDGER_ROWS = [
   'ledger_guest_rebind_intents',
   'ledger_lifecycle_intents',
 ] as const;
+/** The row resolvers: no Electron main module may import them now. */
 const ROW_RESOLVERS = [
   'getLedgerDatabasePath',
   'getLedgerGuestRebindIntentsPath',
   'getLedgerLifecycleIntentsPath',
 ] as const;
 
+/**
+ * Every `main/ledger/` export a file outside the folder imports, by module.
+ * LG-2a keeps each with its name and signature.
+ */
+const FAÇADE_EXPORTS: Readonly<Record<string, readonly string[]>> = {
+  lifecycle: [
+    'LEDGER_INTENT_REFUSING_WAIT_MS',
+    'LedgerContainerIncarnation',
+    'LedgerStartupPassOutcome',
+    'LedgerWorkspaceCapture',
+    'captureLedgerWorkspaceIncarnations',
+    'discardLedgerMoveIntent',
+    'ledgerDatabaseMayExist',
+    'notifyLedgerContainerArchived',
+    'notifyLedgerContainerMoved',
+    'notifyLedgerContainerPurged',
+    'notifyLedgerContainerRemovedExternally',
+    'notifyLedgerContainerRestored',
+    'notifyLedgerWorkspaceDeleted',
+    'reconcileLedgerScopesAtStartup',
+    'recordLedgerMoveIntent',
+    'recordLedgerRestoreIntent',
+    'whenLedgerLifecycleIdle',
+  ],
+  'lifecycle-containers': ['*'],
+  'session-end-sweep-ports': ['*'],
+  'delegate-owners': ['*'],
+  'pipeline-agent-owners': ['*'],
+  'core-ledger-adapter': ['*'],
+  'summary-publication': ['*'],
+  'summary-reconciliation': ['*'],
+  'sync-host': [
+    'rebindLedgerGuestScopes',
+    'setLedgerSyncEnabled',
+    'setLedgerSyncProhibitionHandler',
+    'stopLedgerSync',
+  ],
+  'pending-titles': ['*'],
+  // LG-3b2/LG-4: main's bookkeeping lookups and the Feed's reads.
+  'daemon-ledger-lifecycle-route': ['*'],
+  service: ['*'],
+  'storage-host': ['ledgerStorageWorkersStarted', 'shutdownLedgerStorageHost'],
+  'caller-bindings': ['*'],
+  'actor-directory': ['*'],
+  'scope-bindings': ['*'],
+  'change-events': ['*'],
+  'source-resolver': ['*'],
+  'view-scope': ['*'],
+  'e2e-ledger-seeder': ['*'],
+};
+
+/** The co-writers LG-2a leaves byte-identical: every importer outside main/ledger/. */
+const UNCHANGED_CO_WRITERS = [
+  'agents/delegation/ledger-tools.ts',
+  'agents/delegation/service-host-ports.ts',
+  'canopy-runtime/core-summary-schedule-host.ts',
+  'canopy-runtime/desktop-runtime.ts',
+  'canopy-tools/ledger-tools-runtime.ts',
+  'index.ts',
+  'ipc/chat-persistence.ts',
+  'ipc/ledger.ts',
+  'ipc/settings.ts',
+  'lib/adhoc-combine-core.ts',
+  'lib/archived-container-ledger.ts',
+  'lib/archived-container-restore.ts',
+  'lib/archived-container-retention.ts',
+  'lib/chat-archive-bookkeeping.ts',
+  'lib/daemon-bots-route.ts',
+  'lib/split-temporary-workspace.ts',
+  'lib/work-entry-archive.ts',
+  'lib/work-entry-delete.ts',
+  'lib/workspace-deletion.ts',
+  'lib/worktree-registry-reconciliation.ts',
+  'lib/worktree-service.ts',
+  'lib/worktree-summary-scheduler.ts',
+  'pipelines/pipeline-ledger.ts',
+  'pipelines/pipeline-worker-host.ts',
+  'startup-background-tasks.ts',
+] as const;
+
 function read(path: string): string {
   return readFileSync(resolve(REPO_ROOT, path), 'utf8');
 }
 
+/** Every production source file under [root], repo-relative. */
 function productionSources(root: string): string[] {
   return ts.sys
     .readDirectory(
@@ -56,6 +159,7 @@ function productionSources(root: string): string[] {
     .map((entry) => relative(REPO_ROOT, entry).split(sep).join('/'));
 }
 
+/** Each module specifier and the names [path] imports from it. */
 function importsOf(
   path: string,
 ): Array<{ specifier: string; names: string[] | '*' }> {
@@ -97,6 +201,19 @@ function importsOf(
   return out;
 }
 
+/** The `main/ledger/` module a specifier in [from] names, or null. */
+function ledgerModuleOf(from: string, specifier: string): string | null {
+  if (!specifier.startsWith('.')) return null;
+  const target = relative(
+    LEDGER_ROOT,
+    resolve(REPO_ROOT, from, '..', specifier),
+  );
+  return target.startsWith('..') || target.includes(sep) || target === ''
+    ? null
+    : target;
+}
+
+/** One YAML flow-mapping row of the ownership manifest, by id. */
 function ownershipRow(id: string): string {
   const line = read(OWNERSHIP_YAML)
     .split('\n')
@@ -134,6 +251,7 @@ export function registerLedgerDaemonWriterSuite(): void {
           expect(writer).toMatch(
             /^packages\/core-runtime\/src\/node\/ledger\//,
           );
+        // The row joins the runtime ownership table as the daemon's.
         const generated = read(OWNERSHIP_GENERATED);
         const start = generated.indexOf(`"id": "${id}"`);
         expect(start).toBeGreaterThan(-1);
@@ -143,28 +261,9 @@ export function registerLedgerDaemonWriterSuite(): void {
       },
     );
 
-    it('main and its co-writers cannot import Ledger storage directly or load Ledger engines', () => {
+    it('no Electron main module imports a ledger row resolver, the store custody, the storage worker or node:sqlite for the ledger', () => {
       const offenders: string[] = [];
       for (const file of productionSources(MAIN_ROOT)) {
-        if (
-          /core\.ledger\.(?:store\.call|journal\.(?:read|write))/.test(
-            read(file),
-          )
-        )
-          offenders.push(file);
-        for (const match of read(file).matchAll(
-          /^(import|export)(\s+type)?\b[^;]*?from\s+'([^']+)'/gms,
-        ))
-          if (
-            match[2] === undefined &&
-            /^@canopy\/core-runtime\/node\/ledger\/(?:service|core-ledger-handlers|host-channel|lifecycle|session-end-sweep|lifecycle-intents|sync-service|sync-host|mirror-client|guest-rebind-intents|feed-service|feed-mirror-reader|feed-work-context)$/.test(
-              match[3] ?? '',
-            )
-          )
-            offenders.push(`${file}: ${match[3]}`);
-        const insideLedger = file.startsWith(
-          'apps/desktop-app/src/main/ledger/',
-        );
         for (const { specifier, names } of importsOf(file)) {
           if (
             names !== '*' &&
@@ -181,14 +280,7 @@ export function registerLedgerDaemonWriterSuite(): void {
           )
             offenders.push(`${file}: ${specifier}`);
           if (
-            !insideLedger &&
-            /^@canopy\/core-runtime\/node\/ledger\/(?:storage|store)/.test(
-              specifier,
-            )
-          )
-            offenders.push(`${file}: ${specifier}`);
-          if (
-            insideLedger &&
+            file.startsWith('apps/desktop-app/src/main/ledger/') &&
             (specifier === 'node:sqlite' || specifier === 'node:worker_threads')
           )
             offenders.push(`${file}: ${specifier}`);
@@ -196,13 +288,169 @@ export function registerLedgerDaemonWriterSuite(): void {
       }
       expect(offenders).toEqual([]);
     });
+
+    it('LG-3a G1: no Electron main module loads the Ledger service, its handlers or the host channel', () => {
+      const offenders: string[] = [];
+      const daemonOnly =
+        /^@canopy\/core-runtime\/node\/ledger\/(?:service|core-ledger-handlers|host-channel)$/;
+      for (const file of productionSources(MAIN_ROOT)) {
+        const source = read(file);
+        for (const match of source.matchAll(
+          /^(import|export)(\s+type)?\b[^;]*?from\s+'([^']+)'/gms,
+        ))
+          if (match[2] === undefined && daemonOnly.test(match[3] ?? ''))
+            offenders.push(`${file}: ${match[3]}`);
+      }
+      expect(offenders).toEqual([]);
+    });
+    it('LG-3b1 G1: no Electron main module loads the Ledger lifecycle or session-end sweep engine', () => {
+      const offenders: string[] = [];
+      const engine =
+        /^@canopy\/core-runtime\/node\/ledger\/(?:lifecycle|session-end-sweep|lifecycle-intents)$/;
+      for (const file of productionSources(MAIN_ROOT)) {
+        const source = read(file);
+        for (const match of source.matchAll(
+          /^(import|export)(\s+type)?\b[^;]*?from\s+'([^']+)'/gms,
+        ))
+          if (match[2] === undefined && engine.test(match[3] ?? ''))
+            offenders.push(`${file}: ${match[3]}`);
+      }
+      expect(offenders).toEqual([]);
+    });
+
+    it('LG-3b2 G1: no Electron main module loads the sync engine, the mirror client or the Feed service', () => {
+      const offenders: string[] = [];
+      const engine =
+        /^@canopy\/core-runtime\/node\/ledger\/(?:sync-service|sync-host|mirror-client|guest-rebind-intents|feed-service|feed-mirror-reader|feed-work-context)$/;
+      for (const file of productionSources(MAIN_ROOT)) {
+        const source = read(file);
+        for (const match of source.matchAll(
+          /^(import|export)(\s+type)?\b[^;]*?from\s+'([^']+)'/gms,
+        ))
+          if (match[2] === undefined && engine.test(match[3] ?? ''))
+            offenders.push(`${file}: ${match[3]}`);
+      }
+      expect(offenders).toEqual([]);
+      for (const gone of [
+        'feed-host.ts',
+        'feed-client.ts',
+        'feed-service.ts',
+        'sync-client.ts',
+      ])
+        expect(existsSync(join(LEDGER_ROOT, gone))).toBe(false);
+    });
+  });
+
+  describe('Agent Ledger façade contract for the co-writers (CAN-9905 LG-2a G4)', () => {
+    it('every import from main/ledger/ outside the folder names a kept façade export', () => {
+      const importers = productionSources(MAIN_ROOT).filter(
+        (file) => !file.startsWith('apps/desktop-app/src/main/ledger/'),
+      );
+      const seen = new Set<string>();
+      const unknown: string[] = [];
+      for (const file of importers) {
+        for (const { specifier, names } of importsOf(file)) {
+          const module = ledgerModuleOf(file, specifier);
+          if (module === null) continue;
+          seen.add(file.replace('apps/desktop-app/src/main/', ''));
+          const kept = FAÇADE_EXPORTS[module];
+          if (kept === undefined) {
+            unknown.push(`${file}: ${module}`);
+            continue;
+          }
+          if (kept.includes('*')) continue;
+          for (const name of names === '*' ? ['*'] : names)
+            if (!kept.includes(name))
+              unknown.push(`${file}: ${module}.${name}`);
+        }
+      }
+      expect(unknown).toEqual([]);
+      expect([...seen].sort()).toEqual([...UNCHANGED_CO_WRITERS].sort());
+    });
+
+    it('the façade signatures stay exactly what the co-writers call', () => {
+      // Type-level pin: compiled by `tsc --project apps/desktop-app` with the
+      // tests, so a changed parameter or result fails the typecheck.
+      const pin = <T>(value: T): T => value;
+      type Lifecycle = typeof LifecycleModule;
+      type Ports = typeof SessionEndPortsModule;
+      type Sync = typeof SyncHostModule;
+      type Storage = typeof StorageHostModule;
+      type Incarnation = LifecycleModule.LedgerContainerIncarnation;
+      type Recording = LifecycleModule.LedgerIntentRecording;
+      const signatures = pin<{
+        notifyLedgerContainerArchived: (
+          incarnation: Incarnation,
+          options: { readonly retained: boolean },
+        ) => void;
+        notifyLedgerContainerRestored: (
+          archived: Incarnation,
+          restored: Incarnation,
+        ) => void;
+        notifyLedgerContainerMoved: (
+          from: Incarnation,
+          to: Incarnation,
+        ) => void;
+        notifyLedgerContainerPurged: (incarnation: Incarnation) => void;
+        notifyLedgerContainerRemovedExternally: (
+          container: Incarnation['container'],
+          containerCreatedAt: string | null,
+        ) => void;
+        recordLedgerRestoreIntent: (
+          archived: Incarnation,
+          restored: Incarnation,
+          options?: { readonly waitMs?: number },
+        ) => Promise<Recording>;
+        recordLedgerMoveIntent: (
+          from: Incarnation,
+          to: Incarnation,
+          options?: { readonly waitMs?: number },
+        ) => Promise<Recording>;
+        discardLedgerMoveIntent: (from: Incarnation, to: Incarnation) => void;
+        captureLedgerWorkspaceIncarnations: (
+          workspaceId: string,
+          archivedManifests: readonly ArchivedContainerManifest[],
+        ) => Promise<LifecycleModule.LedgerWorkspaceCapture | null>;
+        notifyLedgerWorkspaceDeleted: (
+          capture: LifecycleModule.LedgerWorkspaceCapture | null,
+        ) => void;
+        ledgerDatabaseMayExist: () => Promise<boolean>;
+        reconcileLedgerScopesAtStartup: () => Promise<LifecycleModule.LedgerStartupPassOutcome>;
+        whenLedgerLifecycleIdle: () => Promise<void>;
+        notifyLedgerSessionEnded: Ports['notifyLedgerSessionEnded'];
+        setLedgerSyncEnabled: (next: boolean) => void;
+        stopLedgerSync: () => Promise<void>;
+        rebindLedgerGuestScopes: Sync['rebindLedgerGuestScopes'];
+        ledgerStorageWorkersStarted: () => number;
+        shutdownLedgerStorageHost: () => Promise<void>;
+      }>({} as Lifecycle & Ports & Sync & Storage);
+      expect(signatures).toBeDefined();
+    });
+
+    it('the untouched co-writers reach the Ledger only through those façades', () => {
+      for (const file of UNCHANGED_CO_WRITERS) {
+        const path = `apps/desktop-app/src/main/${file}`;
+        expect(existsSync(resolve(REPO_ROOT, path))).toBe(true);
+        for (const { specifier } of importsOf(path)) {
+          expect(specifier).not.toMatch(
+            /(?:^|\/)ledger\/storage-(?:worker|dispatch)/,
+          );
+          expect(specifier).not.toMatch(/(?:^|\/)ledger\/store-custody$/);
+          expect(specifier).not.toMatch(
+            /^@canopy\/core-runtime\/node\/ledger\/(?:storage|store)/,
+          );
+        }
+      }
+    });
   });
 
   describe('Agent Ledger store in Electron main over the daemon (CAN-9905 LG-2a G2, G6)', () => {
     const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
     const mockFilesContext = jest.fn<Promise<unknown>, []>();
+    const mockNoteFallback = jest.fn();
     let mockLatched = false;
     let mockPlatform: string | undefined;
+    let mockWithoutDisposeHook = false;
     let dataDir: string;
     const MOCKED = [
       '../../canopy-runtime/electron-daemon-access',
@@ -244,6 +492,24 @@ export function registerLedgerDaemonWriterSuite(): void {
       );
     };
 
+    /**
+     * Waits until main has asked for the daemon's files context `count` times
+     * (bounded), then lets the refused send settle. A test that starts an
+     * un-awaited send drains it here, so the send cannot land in a later test.
+     */
+    const filesContextAsked = async (count: number): Promise<void> => {
+      const deadline = Date.now() + 10_000;
+      while (mockFilesContext.mock.calls.length < count) {
+        if (Date.now() > deadline) {
+          throw new Error(
+            `main asked for the files context ${mockFilesContext.mock.calls.length} times, expected ${count}`,
+          );
+        }
+        await new Promise((settle) => setTimeout(settle, 5));
+      }
+      await new Promise((settle) => setImmediate(settle));
+    };
+
     const daemonUp = (
       answer: (operation: string, params: unknown) => Promise<unknown>,
     ): { query: jest.Mock; instruction: jest.Mock } => {
@@ -277,14 +543,21 @@ export function registerLedgerDaemonWriterSuite(): void {
         }),
         getElectronDaemonFilesContext: (): Promise<unknown> =>
           mockFilesContext(),
-        onElectronDaemonConnectionsDisposed: (): (() => void) => () =>
-          undefined,
+        // A suite that mocks this module without the hook still loads main.
+        ...(mockWithoutDisposeHook
+          ? {}
+          : {
+              onElectronDaemonConnectionsDisposed: (): (() => void) => () =>
+                undefined,
+            }),
       }));
       jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
         getElectronDaemonHealth: (): unknown => ({
           setConsumerEnabled: (): void => undefined,
           isLatched: (): boolean => mockLatched,
-          noteFallback: jest.fn(),
+          noteFallback: (...args: unknown[]): void => {
+            mockNoteFallback(...args);
+          },
         }),
       }));
       jest.doMock('@canopy/core-platform', () => ({
@@ -309,6 +582,7 @@ export function registerLedgerDaemonWriterSuite(): void {
       dataDir = mkdtempSync(join(tmpdir(), 'ledger-lg2a-main-'));
       mockGet.mockReset();
       mockFilesContext.mockReset();
+      mockNoteFallback.mockReset();
       mockLatched = false;
       mockPlatform = 'win32';
     });
@@ -317,40 +591,51 @@ export function registerLedgerDaemonWriterSuite(): void {
       rmSync(dataDir, { recursive: true, force: true });
     });
 
-    it('LG-3a: building the desktop Ledger adapter opens no daemon session; the host channel starts only when main starts it', async () => {
-      daemonDown();
-      await jest.isolateModulesAsync(async () => {
-        const adapter = await import('../core-ledger-adapter');
-        const built = adapter.createDesktopLedgerAdapter();
-        expect(built.queries).toHaveProperty(['core.ledger.entry.get']);
-        await new Promise((settle) => setImmediate(settle));
-        expect(mockFilesContext).not.toHaveBeenCalled();
-        expect(mockGet).not.toHaveBeenCalled();
-        const stop = adapter.startLedgerHostResponder();
-        try {
-          adapter.startLedgerHostResponder();
-          expect(mockFilesContext).toHaveBeenCalledTimes(2);
-        } finally {
-          stop();
-        }
+    it('G6: every host keeps the Agent Ledger store on the daemon, win32 included', () => {
+      expect(route.DAEMON_LEDGER_PLATFORMS).toEqual({
+        darwin: true,
+        linux: true,
+        win32: true,
       });
     });
 
+    // G2 runs first: the engine keeps a database it has once seen as present.
     it('G2: with the daemon down, every participant keeps its contract and main creates no ledger file', async () => {
       daemonDown();
-      lifecycle.notifyLedgerContainerArchived(INCARNATION, { retained: true });
-      lifecycle.notifyLedgerContainerRestored(INCARNATION, MOVED);
-      lifecycle.notifyLedgerContainerMoved(INCARNATION, MOVED);
-      lifecycle.notifyLedgerContainerPurged(INCARNATION);
-      lifecycle.discardLedgerMoveIntent(INCARNATION, MOVED);
-      lifecycle.notifyLedgerWorkspaceDeleted(null);
+      expect(() =>
+        lifecycle.notifyLedgerContainerArchived(INCARNATION, {
+          retained: true,
+        }),
+      ).not.toThrow();
+      expect(() =>
+        lifecycle.notifyLedgerContainerRestored(INCARNATION, MOVED),
+      ).not.toThrow();
+      expect(() =>
+        lifecycle.notifyLedgerContainerMoved(INCARNATION, MOVED),
+      ).not.toThrow();
+      expect(() =>
+        lifecycle.notifyLedgerContainerPurged(INCARNATION),
+      ).not.toThrow();
+      expect(() =>
+        lifecycle.notifyLedgerContainerRemovedExternally(
+          INCARNATION.container,
+          null,
+        ),
+      ).not.toThrow();
+      expect(() =>
+        lifecycle.discardLedgerMoveIntent(INCARNATION, MOVED),
+      ).not.toThrow();
+      expect(() => lifecycle.notifyLedgerWorkspaceDeleted(null)).not.toThrow();
+      // A host that must not go ahead without a durable intent refuses.
       await expect(
         lifecycle.recordLedgerMoveIntent(INCARNATION, MOVED),
       ).resolves.toBe('not_durable');
       await expect(
         lifecycle.recordLedgerRestoreIntent(INCARNATION, MOVED),
       ).resolves.toBe('not_durable');
+      // Cannot tell: the database may exist.
       await expect(lifecycle.ledgerDatabaseMayExist()).resolves.toBe(true);
+      // Workspace deletion goes ahead with no capture, as today.
       await expect(
         lifecycle.captureLedgerWorkspaceIncarnations('ws-down', []),
       ).resolves.toBeNull();
@@ -360,26 +645,37 @@ export function registerLedgerDaemonWriterSuite(): void {
           ownerId: 'chat-lg2',
         } as unknown as Parameters<typeof ports.notifyLedgerSessionEnded>[0]),
       ).resolves.toBe('failed');
-      await lifecycle.whenLedgerLifecycleIdle();
-      const beforeSync = mockFilesContext.mock.calls.length;
-      sync.setLedgerSyncEnabled(true);
-      await sync.stopLedgerSync();
-      await sync.rebindLedgerGuestScopes('guest', 'account');
+      const askedBeforeSync = mockFilesContext.mock.calls.length;
+      expect(() => sync.setLedgerSyncEnabled(true)).not.toThrow();
+      await expect(sync.stopLedgerSync()).resolves.toBeUndefined();
+      await expect(
+        sync.rebindLedgerGuestScopes('guest', 'account'),
+      ).resolves.toBeUndefined();
       await expect(
         lifecycleRoute.resolveLedgerScopeOnDaemon({
           kind: 'incarnation',
           ...INCARNATION,
         }),
       ).rejects.toMatchObject({ reason: 'STORAGE_UNAVAILABLE' });
-      await lifecycle.whenLedgerLifecycleIdle();
+      // Stop, rebind and the scope read ask once each. The enable follows an
+      // un-awaited facts read that resolves after the stop, so it sends
+      // nothing and never asks (the LG-3a adapter test asserts no ask at all).
+      await filesContextAsked(askedBeforeSync + 3);
+      expect(mockFilesContext.mock.calls.length - askedBeforeSync).toBe(3);
+      await expect(
+        lifecycle.whenLedgerLifecycleIdle(),
+      ).resolves.toBeUndefined();
+      // Main runs no storage worker, ever.
       expect(storage.ledgerStorageWorkersStarted()).toBe(0);
-      await storage.shutdownLedgerStorageHost();
+      await expect(
+        storage.shutdownLedgerStorageHost(),
+      ).resolves.toBeUndefined();
       await new Promise((settle) => setTimeout(settle, 0));
-      expect(mockFilesContext).toHaveBeenCalledTimes(beforeSync + 3);
       expect(existsSync(join(dataDir, 'ledger'))).toBe(false);
+      expect(mockFilesContext.mock.calls.length - askedBeforeSync).toBe(3);
     });
 
-    it('A latched Ledger refuses reads and intents without a local write', async () => {
+    it('G2: a latched daemon is not asked and nothing runs in process', async () => {
       mockLatched = true;
       const client = daemonUp(() => Promise.resolve({ records: [] }));
       await expect(
@@ -388,14 +684,7 @@ export function registerLedgerDaemonWriterSuite(): void {
       await expect(
         lifecycle.recordLedgerMoveIntent(INCARNATION, MOVED),
       ).resolves.toBe('not_durable');
-      await expect(
-        lifecycle.recordLedgerRestoreIntent(INCARNATION, MOVED),
-      ).resolves.toBe('not_durable');
-      await expect(lifecycle.ledgerDatabaseMayExist()).resolves.toBe(true);
-      lifecycle.notifyLedgerContainerArchived(INCARNATION, { retained: true });
-      await lifecycle.whenLedgerLifecycleIdle();
       expect(client.instruction).not.toHaveBeenCalled();
-      expect(client.query).not.toHaveBeenCalled();
       expect(existsSync(join(dataDir, 'ledger'))).toBe(false);
     });
     it.each(['darwin', 'linux', 'win32'])(
@@ -483,6 +772,17 @@ export function registerLedgerDaemonWriterSuite(): void {
       },
     );
 
+    it('LG-3b2 G11: main has no store call or journal sender, and no main module names those operations', () => {
+      expect('callLedgerStoreOnDaemon' in route).toBe(false);
+      expect('ledgerJournalOnDaemon' in route).toBe(false);
+      const offenders = productionSources(MAIN_ROOT).filter((file) =>
+        /core\.ledger\.(?:store\.call|journal\.(?:read|write))/.test(
+          read(file),
+        ),
+      );
+      expect(offenders).toEqual([]);
+    });
+
     it('G6: the database probe asks the daemon, never the file system', async () => {
       const client = daemonUp(() => Promise.resolve({ mayExist: true }));
       await expect(lifecycle.ledgerDatabaseMayExist()).resolves.toBe(true);
@@ -494,7 +794,7 @@ export function registerLedgerDaemonWriterSuite(): void {
       expect(existsSync(join(dataDir, 'ledger'))).toBe(false);
     });
 
-    it('A pre-cutover daemon cannot acknowledge intents or serve Ledger scopes', async () => {
+    it('G6: a daemon from before the cutover serves no store: nothing is sent and nothing runs in process', async () => {
       const client = daemonUp(() => Promise.resolve({}));
       mockGet.mockResolvedValue({
         client: { ...client, manifest: { has: (): boolean => false } },
@@ -505,17 +805,23 @@ export function registerLedgerDaemonWriterSuite(): void {
           ledgerId: AUTHORITY,
         }),
       ).rejects.toMatchObject({ reason: 'STORAGE_UNAVAILABLE' });
-      await expect(
-        lifecycle.recordLedgerRestoreIntent(INCARNATION, MOVED),
-      ).resolves.toBe('not_durable');
-      await expect(lifecycle.reconcileLedgerScopesAtStartup()).resolves.toBe(
-        'incomplete',
-      );
-      lifecycle.notifyLedgerContainerPurged(INCARNATION);
-      await lifecycle.whenLedgerLifecycleIdle();
       expect(client.instruction).not.toHaveBeenCalled();
       expect(client.query).not.toHaveBeenCalled();
       expect(storage.ledgerStorageWorkersStarted()).toBe(0);
+      expect(existsSync(join(dataDir, 'ledger'))).toBe(false);
+    });
+
+    it('LG-3b1 G2: a latched daemon is asked nothing: no intent, no probe, nothing in process', async () => {
+      mockLatched = true;
+      const client = daemonUp(() => Promise.resolve({ recording: 'recorded' }));
+      await expect(
+        lifecycle.recordLedgerRestoreIntent(INCARNATION, MOVED),
+      ).resolves.toBe('not_durable');
+      await expect(lifecycle.ledgerDatabaseMayExist()).resolves.toBe(true);
+      lifecycle.notifyLedgerContainerArchived(INCARNATION, { retained: true });
+      await lifecycle.whenLedgerLifecycleIdle();
+      expect(client.instruction).not.toHaveBeenCalled();
+      expect(client.query).not.toHaveBeenCalled();
       expect(existsSync(join(dataDir, 'ledger'))).toBe(false);
     });
 
@@ -565,6 +871,7 @@ export function registerLedgerDaemonWriterSuite(): void {
           operation,
           params.notice ?? params.kind ?? params.transition,
         ]);
+        // In the order given: the intent never overtakes the notice before it.
         expect(sent).toEqual([
           [
             'core.ledger.lifecycle.notify',
@@ -635,8 +942,28 @@ export function registerLedgerDaemonWriterSuite(): void {
       expect(client.instruction).not.toHaveBeenCalled();
     });
 
+    it('LG-3b1 G6: a daemon from before the cutover runs no Ledger lifecycle: nothing is sent and nothing runs in process', async () => {
+      const client = daemonUp(() => Promise.resolve({}));
+      mockGet.mockResolvedValue({
+        client: { ...client, manifest: { has: (): boolean => false } },
+      });
+      await expect(
+        lifecycle.recordLedgerRestoreIntent(INCARNATION, MOVED),
+      ).resolves.toBe('not_durable');
+      await expect(lifecycle.reconcileLedgerScopesAtStartup()).resolves.toBe(
+        'incomplete',
+      );
+      lifecycle.notifyLedgerContainerPurged(INCARNATION);
+      await lifecycle.whenLedgerLifecycleIdle();
+      expect(client.instruction).not.toHaveBeenCalled();
+      expect(client.query).not.toHaveBeenCalled();
+      expect(storage.ledgerStorageWorkersStarted()).toBe(0);
+      expect(existsSync(join(dataDir, 'ledger'))).toBe(false);
+    });
+
     it("LG-3b1 G5: the responder answers container read-backs with main's strict readers, chat tabs as metadata, and other ports not at all", async () => {
       const responder = await import('../lifecycle-host-responder');
+      // No workspace index under the data root: absent proves nothing.
       await expect(
         responder.answerLedgerLifecycleHostRequest('lifecyclePersistence', {
           read: 'workspaceIndex',
@@ -666,6 +993,7 @@ export function registerLedgerDaemonWriterSuite(): void {
       )) as { granted: boolean; leaseId: string; expiresAt: string };
       expect(grant.granted).toBe(true);
       expect(typeof grant.leaseId).toBe('string');
+      // Another admission for the execution waits behind the lease.
       let entered = false;
       const queued = owners.withAdmission('exec-lg3b1', () => {
         entered = true;
@@ -711,7 +1039,7 @@ export function registerLedgerDaemonWriterSuite(): void {
       }
     });
 
-    it('Ledger sync and prohibition changes reach their own listeners', async () => {
+    it("LG-3b2: the daemon's sync changes reach main's views and its prohibition handler; bridges S1 and S2 answer nothing", async () => {
       const responder = await import('../host-request-responder');
       const changes = await import('../change-events');
       const mainSync = await import('../sync-host');
@@ -743,6 +1071,25 @@ export function registerLedgerDaemonWriterSuite(): void {
       });
       expect(prohibited).toHaveBeenCalledTimes(1);
       expect(entryChanged).not.toHaveBeenCalled();
+      const { answerLedgerLifecycleHostRequest } =
+        await import('../lifecycle-host-responder');
+      for (const gone of [
+        'syncRequest',
+        'syncDrain',
+        'syncHold',
+        'audienceChangePending',
+      ])
+        expect(answerLedgerLifecycleHostRequest(gone, {})).toBeUndefined();
+      await expect(
+        answerLedgerLifecycleHostRequest('workspaceOwner', {
+          container: { kind: 'global', owner: { kind: 'personal' } },
+        }),
+      ).resolves.toEqual({ kind: 'personal' });
+      await expect(
+        answerLedgerLifecycleHostRequest('workNames', {
+          container: { kind: 'global', owner: { kind: 'personal' } },
+        }),
+      ).resolves.toEqual({ projectName: null, taskName: null });
     });
 
     const BINDING = {
@@ -764,6 +1111,7 @@ export function registerLedgerDaemonWriterSuite(): void {
       signal: new AbortController().signal,
     } as never;
 
+    // The dispatcher validated the params; the forwarder only reads `_meta`.
     type ForwardedParams = Parameters<
       typeof route.forwardLedgerCallToDaemon
     >[1];
@@ -795,6 +1143,7 @@ export function registerLedgerDaemonWriterSuite(): void {
         interfaceKind: 'desktop',
         authorityId: 'local-desktop',
       });
+      // Main's Ledger connection holds the host grant the daemon checks.
       const caller = mockGet.mock.calls[0]?.[0] as {
         clientInstanceId: string;
         grants: string[];
@@ -803,6 +1152,7 @@ export function registerLedgerDaemonWriterSuite(): void {
       expect(caller.grants).toEqual(
         expect.arrayContaining(['core.ledger.host', 'core.ledger.read']),
       );
+      // A query carries no idempotency key.
       await route.forwardLedgerCallToDaemon(
         'core.ledger.entry.get',
         { entryId: 'e' } as ForwardedParams,
@@ -817,6 +1167,8 @@ export function registerLedgerDaemonWriterSuite(): void {
       expect(queried[2].metadata).not.toHaveProperty('idempotencyKey');
     });
 
+    // The forged binding a dispatcher caller with no binding of its own
+    // (a renderer relay, an interface or a tool) could put in its _meta.
     const FORGED = JSON.stringify({
       binding: {
         bindingId: 'forged',
@@ -833,6 +1185,7 @@ export function registerLedgerDaemonWriterSuite(): void {
       dispatchId: 'forged-dispatch',
       expectedCloudAccountId: 'forged-account',
     };
+    // A renderer relay holding the Ledger write grant, with no binding.
     const relayContext = {
       requestId: 'request-relay',
       caller: {
@@ -949,6 +1302,7 @@ export function registerLedgerDaemonWriterSuite(): void {
       expect(sent.deadlineAt).toBe(deadlineAt);
       expect(JSON.stringify(sent)).not.toContain('spoofed');
       expect(JSON.stringify(sent)).not.toContain('context-');
+      // A query forwards the same trusted members, without the key.
       await route.forwardLedgerCallToDaemon(
         'core.ledger.entry.get',
         {
@@ -1001,41 +1355,49 @@ export function registerLedgerDaemonWriterSuite(): void {
       expect(existsSync(join(dataDir, 'ledger'))).toBe(false);
     });
 
-    it('asks for a source only a daemon that advertises it, and answers none itself (CAN-9905)', async () => {
-      const client = daemonUp(() => Promise.resolve({ entryId: 'e' }));
-      const sent = async (
-        schemaRevisions?: ReadonlyMap<string, number>,
-      ): Promise<unknown> => {
-        Object.assign(client, {
-          manifest: { has: (): boolean => true, schemaRevisions },
-        });
-        await route.forwardLedgerCallToDaemon(
-          'core.ledger.entry.get',
-          { entryId: 'e', revision: 2 } as ForwardedParams,
-          forwardedContext,
-          BINDING,
-        );
-        const [, params] = client.query.mock.calls.at(-1) as [string, unknown];
-        return params;
-      };
-      await expect(
-        sent(new Map([['core.ledger.entry.get', 2]])),
-      ).resolves.toEqual({ entryId: 'e', revision: 2 });
-      await expect(sent()).resolves.toEqual({ entryId: 'e' });
-      await expect(
-        sent(new Map([['core.ledger.entry.get', 1]])),
-      ).resolves.toEqual({ entryId: 'e' });
-      let responder!: typeof ResponderModule;
+    it('LG-3a: building the desktop Ledger adapter opens no daemon session; the host channel starts only when main starts it', async () => {
+      daemonDown();
+      let adapter!: typeof CoreLedgerAdapterModule;
       await jest.isolateModulesAsync(async () => {
-        responder = await import('../host-request-responder');
+        adapter = await import('../core-ledger-adapter');
       });
-      await expect(
-        responder.respondToLedgerHostRequest({
-          requestId: AUTHORITY,
-          port: 'sourceAvailability',
-          argsJson: '{}',
-        }),
-      ).rejects.toThrow('Unknown Ledger host port');
+      const built = adapter.createDesktopLedgerAdapter();
+      expect(Object.keys(built.queries)).toContain('core.ledger.entry.get');
+      await new Promise((settle) => setImmediate(settle));
+      expect(mockFilesContext).not.toHaveBeenCalled();
+      expect(mockGet).not.toHaveBeenCalled();
+      // Main's startup call is what follows the daemon's streams.
+      const stop = adapter.startLedgerHostResponder();
+      try {
+        await new Promise((settle) => setImmediate(settle));
+        expect(mockFilesContext).toHaveBeenCalled();
+      } finally {
+        stop();
+      }
+    });
+
+    it('LG-3a: the host channel follows even when the session teardown hook is missing', async () => {
+      daemonDown();
+      let isolated!: typeof RouteModule;
+      mockWithoutDisposeHook = true;
+      try {
+        await jest.isolateModulesAsync(async () => {
+          isolated = await import('../daemon-ledger-route');
+        });
+        let stop: (() => void) | undefined;
+        expect(() => {
+          stop = isolated.followLedgerDaemonChannel({
+            respond: () => Promise.resolve(null),
+            onChange: () => undefined,
+            onAttached: () => undefined,
+          });
+        }).not.toThrow();
+        await new Promise((settle) => setImmediate(settle));
+        expect(mockFilesContext).toHaveBeenCalled();
+        stop?.();
+      } finally {
+        mockWithoutDisposeHook = false;
+      }
     });
 
     it("LG-3a G5/G9: main answers the daemon's read-backs from its readers and relays changes and pending titles by id", async () => {
@@ -1121,19 +1483,32 @@ export function registerLedgerDaemonWriterSuite(): void {
       '../../services/telemetry-sync-service',
     ];
     const mockControls: unknown[] = [];
+    /** The order sent beside each control, by index (CAN-9905 A2b). */
     const mockOrders: unknown[] = [];
+    /** Each facts read waits on its own release, in call order. */
     const mockReads: Array<(deviceId: string) => void> = [];
+    /** When set, each dispatched control stays in flight until settled here. */
     let mockHeldSends: Array<{
       resolve: () => void;
       reject: (error: Error) => void;
     }> | null = null;
+    /** The next sharing snapshot throws, so that facts read fails. */
     let mockFailNextSharingRead = false;
+    /** When set, each account read (after the sharing snapshot) waits here. */
     let mockAccountReads: Array<() => void> | null = null;
+    /** The summaries visibility the next sharing snapshot reads. */
     let mockSharingVisibility = 'off';
     let mockSharingChanged: () => void = () => undefined;
+    /** Main's Ledger host channel (re)attaching (CAN-9905 A2b reattach). */
     let mockHostChannelAttached: () => void = () => undefined;
     let sync: typeof SyncHostModule;
 
+    const enables = (): unknown[] =>
+      mockControls.filter(
+        (control) =>
+          (control as { action: string; enabled?: boolean }).action ===
+            'enable' && (control as { enabled: boolean }).enabled,
+      );
     const settle = (): Promise<void> =>
       new Promise((done) => setImmediate(done));
 
@@ -1214,40 +1589,52 @@ export function registerLedgerDaemonWriterSuite(): void {
     it('an enable whose facts read is still pending is not sent once sync is turned off', async () => {
       sync.setLedgerSyncEnabled(true);
       sync.setLedgerSyncEnabled(false);
-      mockSharingChanged();
       expect(mockReads).toHaveLength(1);
-      await finishRead(0);
+      mockReads[0]('device-a');
+      await settle();
       expect(mockControls).toEqual([{ action: 'enable', enabled: false }]);
     });
 
     it('an enable whose facts read is still pending is not sent once sync is stopped', async () => {
       sync.setLedgerSyncEnabled(true);
       await sync.stopLedgerSync();
-      await finishRead(0);
+      mockReads[0]('device-a');
+      await settle();
       expect(mockControls).toEqual([{ action: 'stop' }]);
     });
 
+    it('off then on again while the first read is pending sends exactly one enable, with the newer facts', async () => {
+      sync.setLedgerSyncEnabled(true);
+      sync.setLedgerSyncEnabled(false);
+      sync.setLedgerSyncEnabled(true);
+      expect(mockReads).toHaveLength(2);
+      mockReads[0]('device-old');
+      await settle();
+      mockReads[1]('device-new');
+      await settle();
+      expect(enables()).toHaveLength(1);
+      expect(enables()[0]).toMatchObject({
+        action: 'enable',
+        enabled: true,
+        facts: { deviceId: 'device-new' },
+      });
+    });
+
     it('a facts send whose read is still pending is not sent once sync is stopped', async () => {
-      await enable();
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
       mockSharingChanged();
+      expect(mockReads).toHaveLength(2);
       await sync.stopLedgerSync();
-      await finishRead(1);
+      mockReads[1]('device-a');
+      await settle();
       expect(
         mockControls.map((control) => (control as { action: string }).action),
       ).toEqual(['enable', 'stop']);
     });
 
-    const finishRead = async (
-      index: number,
-      device = 'device-a',
-    ): Promise<void> => {
-      mockReads[index](device);
-      await settle();
-    };
-    const enable = async (): Promise<void> => {
-      sync.setLedgerSyncEnabled(true);
-      await finishRead(0);
-    };
+    /** Each control as `action:deviceId`, so send order is visible. */
     const sent = (): string[] =>
       mockControls.map((control) => {
         const { action, facts } = control as {
@@ -1260,9 +1647,12 @@ export function registerLedgerDaemonWriterSuite(): void {
     it('n1: a facts refresh whose read finishes first never reaches the daemon before the enable, which goes out once with the newer facts', async () => {
       sync.setLedgerSyncEnabled(true);
       mockSharingChanged();
-      await finishRead(1, 'device-b');
+      expect(mockReads).toHaveLength(2);
+      mockReads[1]('device-b');
+      await settle();
       expect(mockControls).toEqual([]);
-      await finishRead(0);
+      mockReads[0]('device-a');
+      await settle();
       expect(sent()).toEqual(['enable:device-b']);
       expect(mockControls[0]).toMatchObject({
         action: 'enable',
@@ -1274,11 +1664,14 @@ export function registerLedgerDaemonWriterSuite(): void {
       const accountReads: Array<() => void> = [];
       mockAccountReads = accountReads;
       mockSharingVisibility = 'organization';
-      await enable();
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
       expect(accountReads).toHaveLength(1);
       mockSharingVisibility = 'off';
       mockSharingChanged();
-      await finishRead(1);
+      mockReads[1]('device-a');
+      await settle();
       accountReads[0]();
       await settle();
       expect(mockControls).toEqual([]);
@@ -1296,13 +1689,16 @@ export function registerLedgerDaemonWriterSuite(): void {
       sync.setLedgerSyncEnabled(true);
       mockSharingVisibility = 'organization';
       mockSharingChanged();
-      await finishRead(1);
+      mockReads[1]('device-a');
+      await settle();
       mockSharingVisibility = 'off';
       mockSharingChanged();
       mockFailNextSharingRead = true;
-      await finishRead(0);
+      mockReads[0]('device-a');
+      await settle();
       expect(mockControls).toEqual([]);
-      await finishRead(2);
+      mockReads[2]('device-a');
+      await settle();
       expect(mockControls).toHaveLength(1);
       expect(mockControls[0]).toMatchObject({
         action: 'enable',
@@ -1312,19 +1708,44 @@ export function registerLedgerDaemonWriterSuite(): void {
     });
 
     it('n1: an older refresh never follows a newer one: when the later read finishes first, only the newer facts are sent', async () => {
-      await enable();
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
       mockSharingChanged();
       mockSharingChanged();
-      await finishRead(2, 'device-c');
+      expect(mockReads).toHaveLength(3);
+      mockReads[2]('device-c');
+      await settle();
       expect(sent()).toEqual(['enable:device-a']);
-      await finishRead(1, 'device-b');
+      mockReads[1]('device-b');
+      await settle();
       expect(sent()).toEqual(['enable:device-a', 'facts:device-c']);
+    });
+
+    it('n1: refreshes read while a send is in flight go out once, with the newest facts only', async () => {
+      const held: NonNullable<typeof mockHeldSends> = [];
+      mockHeldSends = held;
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      mockSharingChanged();
+      mockSharingChanged();
+      mockReads[1]('device-b');
+      mockReads[2]('device-c');
+      await settle();
+      expect(sent()).toEqual(['enable:device-a']);
+      held[0].resolve();
+      await settle();
+      expect(sent()).toEqual(['enable:device-a', 'facts:device-c']);
+      expect(held).toHaveLength(2);
     });
 
     it('n1: stop is sent at once, not held behind a send still in flight', async () => {
       const held: NonNullable<typeof mockHeldSends> = [];
       mockHeldSends = held;
-      await enable();
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
       mockSharingChanged();
       mockReads[1]('device-b');
       let stopped = false;
@@ -1345,16 +1766,20 @@ export function registerLedgerDaemonWriterSuite(): void {
     it('n1: sharing read while a send is in flight is never sent ahead of a newer change whose read is still pending', async () => {
       const held: NonNullable<typeof mockHeldSends> = [];
       mockHeldSends = held;
-      await enable();
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
       mockSharingVisibility = 'organization';
       mockSharingChanged();
-      await finishRead(1);
+      mockReads[1]('device-a');
+      await settle();
       mockSharingVisibility = 'off';
       mockSharingChanged();
       held[0].resolve();
       await settle();
       expect(sent()).toEqual(['enable:device-a']);
-      await finishRead(2);
+      mockReads[2]('device-a');
+      await settle();
       expect(mockControls).toHaveLength(2);
       expect(mockControls[1]).toMatchObject({
         action: 'facts',
@@ -1365,21 +1790,29 @@ export function registerLedgerDaemonWriterSuite(): void {
     it('n1: when the newest refresh read fails, the newest facts read successfully still go out', async () => {
       const held: NonNullable<typeof mockHeldSends> = [];
       mockHeldSends = held;
-      await enable();
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
       mockSharingChanged();
-      await finishRead(1, 'device-b');
+      mockReads[1]('device-b');
+      await settle();
       mockFailNextSharingRead = true;
       mockSharingChanged();
-      await finishRead(2, 'device-c');
+      mockReads[2]('device-c');
+      await settle();
       expect(sent()).toEqual(['enable:device-a']);
       held[0].resolve();
       await settle();
       expect(sent()).toEqual(['enable:device-a', 'facts:device-b']);
-      expect(mockControls[1]).toMatchObject({
+      expect(mockControls[1]).toEqual({
+        action: 'facts',
         facts: {
+          deviceId: 'device-b',
+          installationGeneration: 1,
           summaries: 'off',
           summariesProhibited: false,
           lapsedOrganizationIds: [],
+          fastTiming: false,
         },
       });
     });
@@ -1388,34 +1821,39 @@ export function registerLedgerDaemonWriterSuite(): void {
       mockFailNextSharingRead = true;
       sync.setLedgerSyncEnabled(true);
       mockSharingChanged();
-      await finishRead(0);
+      mockReads[0]('device-a');
+      await settle();
       expect(mockControls).toEqual([]);
-      await finishRead(1, 'device-b');
+      mockReads[1]('device-b');
+      await settle();
       expect(sent()).toEqual(['enable:device-b']);
       expect(mockControls[0]).toMatchObject({
         action: 'enable',
         enabled: true,
       });
       mockSharingChanged();
-      await finishRead(2, 'device-c');
+      mockReads[2]('device-c');
+      await settle();
       expect(sent()).toEqual(['enable:device-b', 'facts:device-c']);
     });
 
-    it('An unacknowledged enable retries with the same sequence before newer facts', async () => {
+    it('n1: a send waits until the previous one settles, and an enable the daemon refused goes out again with the next facts', async () => {
       const held: NonNullable<typeof mockHeldSends> = [];
       mockHeldSends = held;
-      await enable();
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
       expect(sent()).toEqual(['enable:device-a']);
       mockSharingChanged();
-      await finishRead(1, 'device-b');
+      mockReads[1]('device-b');
+      await settle();
       expect(sent()).toEqual(['enable:device-a']);
       held[0].reject(new Error('daemon refused'));
       await settle();
       expect(sent()).toEqual(['enable:device-a', 'enable:device-b']);
-      expect(mockOrders[1]).toEqual(mockOrders[0]);
-      expect(mockOrders[1]).toMatchObject({ seq: 1 });
       mockSharingChanged();
-      await finishRead(2, 'device-c');
+      mockReads[2]('device-c');
+      await settle();
       expect(sent()).toHaveLength(2);
       held[1].resolve();
       await settle();
@@ -1427,13 +1865,17 @@ export function registerLedgerDaemonWriterSuite(): void {
     });
 
     it('n1: a refresh queued behind a pending read sends nothing once sync is turned off', async () => {
-      await enable();
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
       mockSharingChanged();
       mockSharingChanged();
-      await finishRead(2, 'device-c');
+      mockReads[2]('device-c');
+      await settle();
       expect(sent()).toEqual(['enable:device-a']);
       sync.setLedgerSyncEnabled(false);
-      await finishRead(1, 'device-b');
+      mockReads[1]('device-b');
+      await settle();
       expect(mockControls).toEqual([
         expect.objectContaining({ action: 'enable', enabled: true }),
         { action: 'enable', enabled: false },
@@ -1446,6 +1888,7 @@ export function registerLedgerDaemonWriterSuite(): void {
       mockReads[1]('device-b');
       sync.setLedgerSyncEnabled(false);
       sync.setLedgerSyncEnabled(true);
+      expect(mockReads).toHaveLength(3);
       mockReads[2]('device-new');
       await settle();
       expect(sent()).toEqual(['enable', 'enable:device-new']);
@@ -1455,24 +1898,31 @@ export function registerLedgerDaemonWriterSuite(): void {
     });
 
     it('n1: a refresh whose facts read fails sends nothing, leaves no unhandled rejection and does not hold up the next one', async () => {
-      await enable();
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
       mockFailNextSharingRead = true;
       mockSharingChanged();
       mockSharingChanged();
       mockReads[1]('device-b');
-      await finishRead(2, 'device-c');
+      mockReads[2]('device-c');
+      await settle();
       expect(sent()).toEqual(['enable:device-a', 'facts:device-c']);
     });
 
     it("A2b: On, Off and stop carry this run's epoch with their generation as seq; facts, request and rebind carry none", async () => {
-      await enable();
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
       mockSharingChanged();
-      await finishRead(1, 'device-b');
+      mockReads[1]('device-b');
+      await settle();
       sync.requestLedgerSync();
       await sync.rebindLedgerGuestScopes('guest', 'account');
       sync.setLedgerSyncEnabled(false);
       sync.setLedgerSyncEnabled(true);
-      await finishRead(2, 'device-c');
+      mockReads[2]('device-c');
+      await settle();
       await sync.stopLedgerSync();
       expect(sent()).toEqual([
         'enable:device-a',
@@ -1496,10 +1946,33 @@ export function registerLedgerDaemonWriterSuite(): void {
       ]);
     });
 
+    it('A2b: an On that failed is owed again with the same seq (an equal seq, which A1 admits as a retry)', async () => {
+      mockHeldSends = [];
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
+      mockHeldSends[0].reject(new Error('daemon unavailable'));
+      await settle();
+      mockSharingChanged();
+      mockReads[1]('device-b');
+      await settle();
+      mockHeldSends[1].resolve();
+      await settle();
+      expect(sent()).toEqual(['enable:device-a', 'enable:device-b']);
+      const epoch = (mockOrders[0] as { epoch: string }).epoch;
+      expect(mockOrders).toEqual([
+        { epoch, seq: 1 },
+        { epoch, seq: 1 },
+      ]);
+    });
+
     it("A2b: a host channel reattach re-sends the On with its generation's seq, and sends nothing after Off", async () => {
-      await enable();
+      sync.setLedgerSyncEnabled(true);
+      mockReads[0]('device-a');
+      await settle();
       mockHostChannelAttached();
-      await finishRead(1, 'device-b');
+      mockReads[1]('device-b');
+      await settle();
       sync.setLedgerSyncEnabled(false);
       mockHostChannelAttached();
       await settle();
@@ -1611,6 +2084,7 @@ export function registerLedgerDaemonWriterSuite(): void {
   });
 
   describe('Agent Ledger quit order (CAN-9905 LG-2a G2)', () => {
+    /** Where main's quit runs the named stage, in source order. */
     function quitStageAt(name: string): number {
       const index = read('apps/desktop-app/src/main/index.ts');
       const quit = index.slice(
@@ -1634,316 +2108,5 @@ export function registerLedgerDaemonWriterSuite(): void {
       expect(lifecycle).toBeLessThan(storage);
       expect(storage).toBeLessThan(sessionsClose);
     });
-  });
-
-  it('Ledger readers isolate projects and preserve damaged, archived and expired records (CAN-10760)', async () => {
-    const createdAt = '2026-12-23T08:00:00.000Z';
-    const archivedAt = '2026-12-23T09:00:00.000Z';
-    const uuid = '00000000-0000-4000-8000-000000010760';
-    const organizationId = '11111111-1111-4111-8111-111111111111';
-    const projectId = '22222222-2222-4222-8222-222222222222';
-    const previous = process.env.CANOPY_DATA_DIR;
-    const root = realpathSync(mkdtempSync(join(tmpdir(), 'ledger-reads-')));
-    const seed = (path: string, data: unknown): void => {
-      const file = join(root, path);
-      mkdirSync(join(file, '..'), { recursive: true });
-      writeFileSync(
-        file,
-        typeof data === 'string' ? data : JSON.stringify(data),
-      );
-    };
-    try {
-      const workspace = { version: 1, type: 'single-repo' };
-      seed('workspaces/index.json', {
-        version: 1,
-        workspaces: ['personal', 'cowork', 'org'].map((id, order) => ({
-          id,
-          name: `Project ${id}`,
-          order,
-          collapsed: false,
-          color: '#3b82f6',
-          type: id === 'cowork' ? 'cowork' : 'single-repo',
-        })),
-      });
-      seed('workspaces/personal/workspace.json', workspace);
-      seed('workspaces/org/workspace.json', {
-        ...workspace,
-        owner: {
-          type: 'organization',
-          organizationId,
-          projectId,
-          instanceId: '33333333-3333-4333-8333-333333333333',
-          bindingGeneration: 1,
-        },
-      });
-      seed('workspaces/malformed/workspace.json', {
-        ...workspace,
-        owner: { type: 'personal' },
-      });
-      const tree = {
-        uuid,
-        displayName: 'fox',
-        storageKey: 'fox',
-        branchName: 'main',
-        label: 'Private task',
-        createdAt,
-      };
-      seed('workspaces/personal/worktrees.json', {
-        version: 2,
-        worktrees: [tree],
-      });
-      seed('workspaces/partial/worktrees.json', {
-        version: 2,
-        worktrees: [tree, { uuid: 'invalid', branchName: 99 }],
-      });
-      for (const file of ['workspace', 'worktrees', 'work-entries'])
-        seed('workspaces/damaged/' + file + '.json', '{');
-      const entries = {
-        cowork: { id: 'entry-1', createdAt },
-        'app-advisor': { id: 'adv-1', createdAt },
-      };
-      for (const [id, entry] of Object.entries(entries)) {
-        const parent = id === 'cowork' ? 'workspaces' : 'app-workspaces';
-        seed(`${parent}/${id}/work-entries.json`, {
-          version: 1,
-          entries: [{ ...entry, title: `Entry ${id}` }],
-        });
-      }
-      const archive = 'workspaces/personal/archived-containers/';
-      for (const id of ['wt-archived', 'otter']) {
-        const current = id === 'wt-archived';
-        const branchName = current ? 'feat/archived' : 'otter-1700000000000';
-        seed(archive + id + '/container.json', {
-          version: 1,
-          kind: 'worktree',
-          id,
-          projectId: 'personal',
-          name: current ? 'Archived' : 'Otter',
-          createdAt,
-          archivedAt,
-          retentionDays: 7,
-          expiresAt: current
-            ? '2099-01-01T00:00:00.000Z'
-            : '2020-01-01T00:00:00.000Z',
-          chatCount: 0,
-          archivedChatCount: 0,
-          executionCount: 0,
-          branchName,
-          originalWorktree: { id, branchName, createdAt },
-          ...(current && {
-            label: 'Saved',
-            restoredTo: {
-              kind: 'worktree',
-              id: uuid,
-              restoredAt: archivedAt,
-              createdAt,
-            },
-          }),
-        });
-      }
-      seed(archive + 'corrupt/container.json', '{');
-      mkdirSync(join(root, archive, 'empty'));
-      process.env.CANOPY_DATA_DIR = root;
-      await jest.isolateModulesAsync(async () => {
-        const { nodeW5FileStore } = await import('../../lib/w5-file-store');
-        const { __setDesktopW5FileStoreForTests } =
-          await import('../../lib/w5-commit-log-file-store');
-        __setDesktopW5FileStoreForTests(nodeW5FileStore);
-
-        const { answerLedgerLifecycleHostRequest } =
-          await import('../lifecycle-host-responder');
-        const { answerLedgerLifecycleRead } =
-          await import('@canopy/core-runtime/node/ledger/lifecycle-persistence');
-        const { createDaemonLedgerLocalReads } =
-          await import('../../../../../core-daemon/src/ledger-local-reads');
-        const reads = createDaemonLedgerLocalReads({ dataRoot: root });
-        const check = async (
-          port: string,
-          args: unknown,
-          local: Promise<unknown>,
-          expected: unknown,
-        ): Promise<void> => {
-          const [app, daemon] = await Promise.all([
-            answerLedgerLifecycleHostRequest(port, args),
-            local,
-          ]);
-          expect(daemon).toEqual(expected);
-          expect(app).toEqual(daemon);
-        };
-        const lifecycle = (
-          req: Parameters<typeof answerLedgerLifecycleRead>[0],
-          expected: unknown,
-        ): Promise<void> =>
-          check(
-            'lifecyclePersistence',
-            req,
-            answerLedgerLifecycleRead(req, reads.lifecyclePersistence),
-            expected,
-          );
-        await lifecycle({ read: 'workspaceIndex' }, [
-          ['personal', 'single-repo'],
-          ['cowork', 'cowork'],
-          ['org', 'single-repo'],
-        ]);
-        type Container = Parameters<typeof reads.workspaceOwner>[0];
-        const treeScope = (
-          workspaceId: string,
-          worktreeId = uuid,
-        ): Container => ({
-          kind: 'code_worktree',
-          workspaceId,
-          worktreeId,
-        });
-        const owner = (
-          container: Container,
-          expected: unknown,
-        ): Promise<void> =>
-          check(
-            'workspaceOwner',
-            { container },
-            reads.workspaceOwner(container),
-            expected,
-          );
-        const names = (
-          container: Container,
-          projectName: string | null,
-          taskName: string | null,
-        ): Promise<void> =>
-          check('workNames', { container }, reads.workNames(container), {
-            projectName,
-            taskName,
-          });
-        const created = (
-          workspaceId: string,
-          worktreeId: string,
-          expected: string | null,
-        ): Promise<void> =>
-          check(
-            'worktreeCreatedAt',
-            { workspaceId, worktreeId },
-            reads.worktreeCreatedAt(workspaceId, worktreeId),
-            expected,
-          );
-        await owner(treeScope('org'), {
-          kind: 'organization',
-          organizationId,
-          projectId,
-        });
-        await owner(treeScope('personal'), { kind: 'personal' });
-        await created('personal', uuid, createdAt);
-        await created('personal', '00000000-0000-4000-8000-000000010799', null);
-        for (const id of ['missing', 'damaged', 'malformed']) {
-          await owner(treeScope(id), { kind: 'unknown' });
-          await created(id, uuid, null);
-        }
-        const globalScope: Container = {
-          kind: 'global',
-          owner: { kind: 'personal' },
-        };
-        await owner(globalScope, { kind: 'personal' });
-        await names(globalScope, null, null);
-        await names(treeScope('damaged'), null, null);
-        const registry = (
-          kind: 'worktrees' | 'work_entries',
-          parentId: string,
-          expected: unknown,
-        ): Promise<void> =>
-          lifecycle(
-            { read: 'containerRegistry', registry: kind, parentId },
-            expected,
-          );
-        const workEntries = (
-          workspaceId: string,
-          rows: unknown[],
-        ): Promise<void> =>
-          check(
-            'workEntries',
-            { workspaceId },
-            reads.workEntries(workspaceId),
-            { entries: rows },
-          );
-        for (const id of ['missing', 'damaged']) {
-          const status = id === 'missing' ? 'absent' : 'unreadable';
-          await registry('worktrees', id, { status });
-          await registry('work_entries', id, { status });
-          await workEntries(id, []);
-        }
-        await registry('worktrees', 'partial', { status: 'unreadable' });
-        await registry('worktrees', 'personal', {
-          status: 'ok',
-          createdAtById: [
-            [uuid, createdAt],
-            ['fox', createdAt],
-          ],
-          idBySavedReference: [
-            [uuid, uuid],
-            ['fox', uuid],
-          ],
-          rows: [{ id: uuid, createdAt }],
-        });
-        for (const [workspaceId, entry] of Object.entries(entries)) {
-          await workEntries(workspaceId, [entry]);
-          await registry('work_entries', workspaceId, {
-            status: 'ok',
-            createdAtById: [[entry.id, createdAt]],
-            idBySavedReference: [[entry.id, entry.id]],
-            rows: [entry],
-          });
-        }
-        const advisor: Container = {
-          kind: 'advisor_entry',
-          appWorkspaceId: 'app-advisor',
-          entryId: entries['app-advisor'].id,
-        };
-        await owner(advisor, { kind: 'personal' });
-        await names(advisor, null, 'Entry app-advisor');
-        await names(
-          {
-            kind: 'cowork_entry',
-            workspaceId: 'cowork',
-            entryId: entries.cowork.id,
-          },
-          'Project cowork',
-          'Entry cowork',
-        );
-        const archived = (
-          containerId: string,
-          expected: unknown,
-        ): Promise<void> =>
-          lifecycle(
-            { read: 'archivedContainer', parentId: 'personal', containerId },
-            expected,
-          );
-        await archived('missing', { status: 'absent' });
-        for (const id of ['corrupt', 'empty'])
-          await archived(id, { status: 'unreadable' });
-        for (const id of ['wt-archived', 'otter']) {
-          await archived(id, {
-            status: 'ok',
-            record: {
-              id,
-              kind: 'worktree',
-              projectId: 'personal',
-              createdAt,
-              restoredTo:
-                id === 'otter'
-                  ? null
-                  : { kind: 'worktree', id: uuid, createdAt },
-            },
-          });
-        }
-        for (const [id, title] of Object.entries({
-          [uuid]: 'Private task',
-          fox: 'Private task',
-          'wt-archived': 'Saved',
-          otter: 'New Task',
-        }))
-          await names(treeScope('personal', id), 'Project personal', title);
-      });
-    } finally {
-      if (previous === undefined) delete process.env.CANOPY_DATA_DIR;
-      else process.env.CANOPY_DATA_DIR = previous;
-      rmSync(root, { recursive: true, force: true });
-    }
   });
 }

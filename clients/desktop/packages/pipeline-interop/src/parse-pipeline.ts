@@ -32,10 +32,7 @@ function unwrapPipelineDocument(document: unknown): Pipeline {
   return candidate;
 }
 
-export function parsePipelineText(
-  raw: string,
-  schema: yaml.Schema = yaml.JSON_SCHEMA,
-): Pipeline {
+export function parsePipelineText(raw: string): Pipeline {
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new Error('Pipeline definition is empty');
@@ -51,7 +48,7 @@ export function parsePipelineText(
   }
 
   if (parsed === undefined) {
-    parsed = yaml.load(raw, { schema });
+    parsed = yaml.load(raw, { schema: yaml.JSON_SCHEMA });
   }
 
   return unwrapPipelineDocument(parsed);

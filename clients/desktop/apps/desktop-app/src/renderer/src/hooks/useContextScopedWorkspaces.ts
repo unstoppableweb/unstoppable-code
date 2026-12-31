@@ -13,12 +13,21 @@ import {
 } from '@/lib/contextScope';
 
 export interface ContextScopedWorkspaces {
+  /** `undefined` while org projects are off or the context hasn't loaded. */
   context: WorkspaceContext | undefined;
+  /** Every loaded workspace in the selected context, in store order. */
   workspaces: SidebarItem[];
+  /** Personal checkouts linked to the selected organization's catalog. */
   linkedPersonalWorkspaceIds: readonly string[];
+  /** Whether a workspace id belongs to the selected context (unknown ids do). */
   isInContext: (workspaceId: string) => boolean;
 }
 
+/**
+ * The sidebar's Personal/organization scoping for surfaces outside the
+ * sidebar: Home, Create Task, Overview, Notifications, Audit Trail, and Cmd+K
+ * (CAN-3461). Unscoped (every workspace) while org projects are off.
+ */
 export function useContextScopedWorkspaces(): ContextScopedWorkspaces {
   const context = useSidebarScopingContext();
   const projects = useProjectsStore((state) => state.projects);

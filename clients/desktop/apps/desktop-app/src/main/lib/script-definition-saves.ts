@@ -21,6 +21,17 @@ import { preserveRuntimeCauseError } from '../canopy-runtime/runtime-cause-error
 import { validateId } from './validation';
 import { ScriptHookSettingsRefusedError } from './workspace-script-hook-settings';
 
+/*
+ * Compatibility projections of the script settings saves over
+ * `core.script.definition.*` (CAN-5369): `project:save-scripts`,
+ * `workspace:save-scripts`, `workspace:save-repo-scripts`,
+ * `workspace:merge-scripts` and `portal.workspace.scripts.save`. Each reads
+ * the target's own settings with `list` and applies only the scripts that
+ * differ, one `upsert` or `delete` each, so the W5 settings command stays the
+ * single writer. Requests are validated as before, and a runtime failure
+ * rethrows its original cause, so callers see the same messages.
+ */
+
 type ScriptSaveDispatcher = Pick<
   DesktopCanopyDispatcher,
   'query' | 'instruction'
@@ -47,6 +58,11 @@ function isRevisionConflict(error: unknown): boolean {
   );
 }
 
+/**
+ * Applies the plan from one read. Each change expects the revision the one
+ * before it leaves, so any other write in between is a conflict, never
+ * overwritten by a value planned from older settings.
+ */
 async function applyPlan(
   dispatcher: ScriptSaveDispatcher,
   options: { caller: CanopyCallerDescriptor },
@@ -87,6 +103,12 @@ async function applyPlan(
   }
 }
 
+/**
+ * Plans again from fresh settings when another write lands first. Full-map
+ * saves reconcile replans against the settings observed at the first read's
+ * base revision, so concurrent additions, edits, and deletions by other
+ * clients on untouched scripts survive the replan.
+ */
 async function saveTargetScripts(
   dispatcher: ScriptSaveDispatcher,
   caller: CanopyCallerDescriptor,
@@ -114,6 +136,7 @@ async function saveTargetScripts(
       return;
     } catch (error) {
       if (attempt < MAX_PLAN_ATTEMPTS && isRevisionConflict(error)) continue;
+      // Legacy callers see the host error itself.
       throw error instanceof CanopyOperationError &&
         error.runtimeCause instanceof Error
         ? error.runtimeCause
@@ -122,6 +145,11 @@ async function saveTargetScripts(
   }
 }
 
+/**
+ * `project:save-scripts`: the project's own scripts become `scripts`. They
+ * are its workspace's top-level settings, which the `workspace-root` target
+ * reads and changes for any workspace type, as the W5 command always did.
+ */
 export async function saveProjectScripts(
   dispatcher: ScriptSaveDispatcher,
   caller: CanopyCallerDescriptor,
@@ -136,6 +164,7 @@ export async function saveProjectScripts(
   );
 }
 
+/** `workspace:save-scripts`: the workspace's own scripts become `scripts`. */
 export async function saveWorkspaceScripts(
   dispatcher: ScriptSaveDispatcher,
   caller: CanopyCallerDescriptor,
@@ -160,6 +189,11 @@ function isRepositoryNotFound(error: unknown): boolean {
   );
 }
 
+/**
+ * `workspace:save-repo-scripts`: each named repository's own scripts become
+ * its `scripts`. A repository the workspace does not have is skipped, as it
+ * always was.
+ */
 export async function saveWorkspaceRepoScripts(
   dispatcher: ScriptSaveDispatcher,
   caller: CanopyCallerDescriptor,
@@ -179,6 +213,7 @@ export async function saveWorkspaceRepoScripts(
       workspaceId: request.workspaceId,
       repoId: repo.repoId,
     });
+    // No member repository has an id the target refuses.
     if (!target.success) continue;
     try {
       await saveTargetScripts(
@@ -202,6 +237,11 @@ function isCommandMap(value: unknown): value is Record<string, string> {
   );
 }
 
+/**
+ * `workspace:merge-scripts` and `portal.workspace.scripts.save`: only the
+ * named scripts change. An empty command removes a script, and a
+ * definition's other fields are kept.
+ */
 export async function mergeWorkspaceScriptCommands(
   dispatcher: ScriptSaveDispatcher,
   caller: CanopyCallerDescriptor,

@@ -22,12 +22,22 @@ export {
 export interface MemberUsageState {
   usage: TeamUsageResponse | null;
   loading: boolean;
+  /** Load copy for the last failed fetch; never server text. */
   error: SettingsFailure | null;
   rangeMs: number;
   setRangeMs: (ms: number) => void;
+  /** Fetch the usage again after a failure. */
   retry: () => void;
 }
 
+/**
+ * Shared per-member usage loader for the profile's gated sections (Overview
+ * headline stats and the Runs tab). Owns the range-selector state and fetches
+ * `fetchTeamUsage` scoped to the subject with `?userId=`. When `enabled` is
+ * false (viewer can't clear the org's `usageStatsMinRole`) it never fetches, so
+ * no gated data is requested. A superseded fetch is dropped via the `ignore`
+ * guard so a stale response can't overwrite a newer one.
+ */
 export function useMemberUsage(
   orgId: string,
   userId: string,
@@ -35,6 +45,7 @@ export function useMemberUsage(
 ): MemberUsageState {
   const client = useSettingsClient();
   const loadErrorCopy = useSettingsLoadFailure(MEMBER_PROFILE_ERROR_SCOPE);
+  // Bumped by `retry` to fetch again.
   const [reloadToken, setReloadToken] = useState(0);
   const [rangeMs, setRangeMs] = useState<number>(DEFAULT_USAGE_RANGE_MS);
   const [usage, setUsage] = useState<TeamUsageResponse | null>(null);

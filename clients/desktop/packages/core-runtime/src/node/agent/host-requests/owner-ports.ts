@@ -16,12 +16,28 @@ import {
   type ClaudeWorkerToolApprovalPort,
 } from './claude-worker-approvals';
 
+/*
+ * Agent worker owner host-request ports (CAN-9909 PR 7a): portable ports in
+ * core-runtime answered by Electron main over `worker.agent.hostRequests` /
+ * `worker.agent.hostRequest.respond`. This slice covers:
+ * - `owner.app.isPackaged`: whether the owning desktop build is packaged;
+ * - `owner.wakeLock.acquire` / `owner.wakeLock.release`: scoped power-save
+ *   wake locks on the owning desktop app;
+ * - `owner.model.routing` / `owner.model.invocation`: flag-only device-level
+ *   model routing and invocation probes for a running agent turn (no proxy
+ *   URL/env crosses the channel; the owner unregisters ephemeral proxy routes
+ *   before replying);
+ * - `claudeWorker.approval.*`: Claude worker tool approvals on the owner's
+ *   shared approval service (CAN-9909 B2, claude-worker-approvals.ts).
+ */
+
 const OWNER_APP_DEADLINE_MS = 10_000;
 const OWNER_WAKE_LOCK_DEADLINE_MS = 10_000;
 const OWNER_WAKE_LOCK_RELEASE_RETRIES = 2;
 const OWNER_WAKE_LOCK_RELEASE_RETRY_DELAY_MS = 500;
 const OWNER_MODEL_ROUTING_DEADLINE_MS = 10_000;
 
+/** The owner returned a result whose status, provider, or harness did not match the request. */
 export class AgentHostInvalidAnswerError extends Error {
   constructor(message: string) {
     super(message);
@@ -67,15 +83,23 @@ function scopeFields(request: {
   };
 }
 
+/** App packaging status answered by the owning desktop shell. */
 export interface AgentOwnerAppPort {
   isPackaged(signal?: AbortSignal): Promise<boolean>;
 }
 
+/**
+ * Low-level awaitable wake-lock operations answered by the owning desktop shell.
+ * Locks acquired through this raw port are NOT serialized per key and NOT
+ * re-asserted if the owner reconnects (the owner drops all daemon locks when
+ * its stream closes); prefer `AgentHostOwnerPorts.wakeLockHook` for turn keep-awake.
+ */
 export interface AgentOwnerWakeLockPort {
   acquire(key: string, reason: string, signal?: AbortSignal): Promise<void>;
   release(key: string, signal?: AbortSignal): Promise<void>;
 }
 
+/** Parameters for `owner.model.routing` over the agent owner channel. */
 export interface AgentOwnerModelRoutingRequest {
   readonly turnRunId: string;
   readonly provider: WorkerAgentOwnerModelHarness;
@@ -86,6 +110,7 @@ export interface AgentOwnerModelRoutingRequest {
   readonly workOwner?: WorkOwner | null;
 }
 
+/** Parameters for `owner.model.invocation` over the agent owner channel. */
 export interface AgentOwnerModelInvocationRequest {
   readonly turnRunId: string;
   readonly harness: WorkerAgentOwnerModelHarness;
@@ -96,6 +121,7 @@ export interface AgentOwnerModelInvocationRequest {
   readonly workOwner?: WorkOwner | null;
 }
 
+/** Non-secret model routing and invocation flags answered by the owning shell. */
 export interface AgentOwnerModelRoutingPort {
   resolveRouting(
     request: AgentOwnerModelRoutingRequest,
@@ -110,9 +136,21 @@ export interface AgentOwnerModelRoutingPort {
 export interface AgentHostOwnerPorts {
   readonly app: AgentOwnerAppPort;
   readonly wakeLock: AgentOwnerWakeLockPort;
+  /**
+   * Synchronous `AgentHostWakeLock` adapter with per-key ordering, bounded
+   * release retry, and automatic re-assertion when a new owner subscribes.
+   */
   readonly wakeLockHook: AgentHostWakeLock;
   readonly modelRouting: AgentOwnerModelRoutingPort;
+  /**
+   * Claude worker tool approvals, fail closed (CAN-9909 B2). Inert until the
+   * daemon Claude worker runner (B4) opens sessions.
+   */
   readonly claudeWorkerApprovals: ClaudeWorkerToolApprovalPort;
+  /**
+   * Stops reconnect re-assertion, clears pending wake-lock hook state, and
+   * closes the Claude worker approval port.
+   */
   close(): void;
 }
 
@@ -126,6 +164,7 @@ export interface OwnerWakeLockHookOptions {
   readonly deadlineMs?: number;
   readonly releaseRetries?: number;
   readonly releaseRetryDelayMs?: number;
+  /** Optional owner-subscribe source to re-assert held locks on reconnect. */
   readonly onOwnerSubscribed?: (listener: () => void) => () => void;
 }
 
@@ -149,6 +188,13 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+/**
+ * Adapts the async wake-lock port to `AgentHostWakeLock`'s synchronous hook.
+ * Operations on the same key are serialized, releasing an unacquired key is a
+ * local no-op, a release aborts any in-flight acquire and retries boundedly on
+ * transient failure, and all currently held keys are re-asserted if the owner
+ * reconnects.
+ */
 export function createOwnerWakeLockHook(
   port: AgentOwnerWakeLockPort,
   options: OwnerWakeLockHookOptions = {},
@@ -159,6 +205,7 @@ export function createOwnerWakeLockHook(
   const releaseRetryDelayMs =
     options.releaseRetryDelayMs ?? OWNER_WAKE_LOCK_RELEASE_RETRY_DELAY_MS;
   const states = new Map<string, WakeLockKeyState>();
+  /** Currently desired held keys (`key -> reason`) for reconnect re-assertion. */
   const desired = new Map<string, string>();
   const lifetime = new AbortController();
 
@@ -201,6 +248,7 @@ export function createOwnerWakeLockHook(
         try {
           await port.acquire(key, reason, signal);
         } catch {
+          // Best-effort keep-awake; owner unavailability must not fail turns.
         } finally {
           if (state.pendingAcquire === controller) state.pendingAcquire = null;
         }

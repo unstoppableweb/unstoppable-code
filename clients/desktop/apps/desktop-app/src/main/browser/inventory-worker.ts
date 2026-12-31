@@ -6,6 +6,7 @@ import {
 } from '@canopy/protocol/browser-profiles';
 import { scanBrowserProfileDirectory } from '@canopy/desktop-shared/node/browser-profiles/inventory-scan';
 
+// No runtime Electron/main import: this entry executes in a forked helper process.
 const port = connectExecutionHostChannel();
 if (port)
   port.once('message', (event: unknown): void => {
@@ -34,6 +35,8 @@ if (port)
               totals: progress,
             }),
         });
+        // Exit only after the parent has accepted the result. An immediate exit
+        // after postMessage can drop the final message before its IPC transport flushes.
         const deadline = setTimeout(() => port.exit(1), 10_000);
         port.once('message', (event: unknown) => {
           const ack = isProfileRecord(event) ? event.data : undefined;
@@ -49,6 +52,7 @@ if (port)
         });
         port.postMessage({ ...identity, kind: 'complete', totals });
       } catch {
+        // Never emit paths, database contents or filesystem errors to profile metadata.
         port.postMessage({
           kind: 'error',
           message: 'Browser inventory could not measure this storage.',

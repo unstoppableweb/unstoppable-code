@@ -1,3 +1,44 @@
+// LLM surface for the shared UI-automation mock server (Doc 5 — WP-MOCK-LLM).
+//
+// Speaks BOTH the Anthropic Messages wire format (`/v1/messages`) and the OpenAI
+// Responses (`/v1/responses`) + Chat Completions (`/v1/chat/completions`) wire
+// formats, so Canopy's real Claude Agent SDK and Codex app-server paths run
+// end-to-end against deterministic, predefined responses. The app is redirected
+// here only under an `__CANOPY_E2E__` build (see
+// docs/ui-automation-coverage/11-build-time-gating-principle.md) via
+// `CANOPY_MOCK_LLM_BASE_URL`.
+//
+// Legacy step selection is STATELESS over full history (Doc 5 §2). Native
+// Responses WS deltas are expanded by responsesWs.mjs before selection.
+// Optional C1 v2 attempts, barriers and observations use per-scenario state:
+//
+//   1. Conversation id — scan user-role message text for a `[Canopy-C<id>]`
+//      marker. If present, look up that conversation script (from
+//      ./conversations/*.json|yaml or a registered scenario).
+//   2. Helper fingerprint — if no marker, match the distinctive helper system
+//      prompts (branch naming / commit message / PR / summary) to a canned
+//      structured output (Doc 5 §3).
+//   3. Default fallback — a benign single text turn + `end_turn` so any
+//      unscripted request still completes.
+//
+//   Step index = count of assistant turns already present in the request, so
+//   the Nth call returns scripted step N and multi-step tool loops are
+//   reproducible without server-side session memory.
+//
+// A `CannedStep` (Doc 5 §4) is the provider-agnostic unit rendered to whichever
+// surface the caller hit:
+//   { text?, thinking?, toolCalls?: [{name,input,id?}], stopReason?, usage?,
+//     streamMs?, chunkChars?, error? }
+// A tool call's optional `id` keeps tool-use ids unique across the steps of
+// one multi-step turn; without it the id derives from the block index.
+// A `Write` call marked `writesPlanModePlanFile: true` takes its `file_path`
+// from the plan-mode reminder in the request.
+// A scenario may set
+// `llm.openAiStepCursor: 'completed-scenario-tool-calls'` when a real client
+// adds synthetic assistant bootstrap items before the first marker-bearing
+// request. The cursor then advances only after a scripted function call has a
+// matching function-call output in history.
+
 import { randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { dirname, join, extname } from 'node:path';
@@ -5,7 +46,6 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import {
   DEFAULT_SCENARIO,
-  FIXTURE_CREDENTIAL_LABELS,
   getScenario,
   keyFromApiKey,
   keyFromBearer,
@@ -13,7 +53,6 @@ import {
   recordInferenceJournalEntry,
   recordRequest,
   recordScenarioActivity,
-  recordStreamResponse,
   resolveStepAttempt,
   waitForBarrier,
 } from '../control-plane.mjs';
@@ -26,9 +65,14 @@ const CONVERSATIONS_DIR = join(
   'conversations',
 );
 
+// ── Conversation script loading ───────────────────────────────────────────
+
+/** @type {Map<string, object> | null} */
 let fileConversationsCache = null;
 
 function loadYamlText(text) {
+  // YAML support is best-effort. JSON is the primary format and needs no
+  // dependency; YAML is parsed via js-yaml only when a `.yaml` file is present.
   const yaml = require('js-yaml');
   return yaml.load(text);
 }
@@ -59,14 +103,23 @@ function loadFileConversations() {
       try {
         const parsed = parseConversationFile(join(CONVERSATIONS_DIR, entry));
         if (parsed && typeof parsed.id === 'string') {
+          // Marker ids in prompts look like `Canopy-C0123`; conversation files
+          // declare the bare id (`C0123`). Index by both so either resolves.
           map.set(parsed.id, parsed);
           map.set(`Canopy-${parsed.id}`, parsed);
         }
-      } catch {}
+      } catch {
+        // Skip malformed conversation files; the default fallback still works.
+      }
     }
   }
   fileConversationsCache = map;
   return map;
+}
+
+/** Test-only: drop the cache so freshly written conversation files reload. */
+export function resetConversationCache() {
+  fileConversationsCache = null;
 }
 
 function mockRequestTagFromText(text) {
@@ -75,6 +128,13 @@ function mockRequestTagFromText(text) {
   );
   return matches.at(-1)?.[1];
 }
+
+// ── Helper-fingerprint library (Doc 5 §3.2) ─────────────────────────────────
+//
+// Background flows (branch naming, commit message, PR, summaries) the test
+// cannot author. Matched by distinctive substrings of their system prompt /
+// wrapper and answered with structurally-valid canned output so worktree
+// creation, commit, PR, and summary flows complete deterministically.
 
 const HELPER_FINGERPRINTS = [
   {
@@ -114,6 +174,8 @@ const HELPER_FINGERPRINTS = [
     },
   },
   {
+    // Claude Agent SDK session titles wrap the chat's own message, marker and
+    // request tag included, so they would otherwise take the chat's script.
     id: 'session-title',
     matches: (text) => /You are naming a coding session/i.test(text),
     step: { text: 'Mock session title', stopReason: 'end_turn' },
@@ -125,6 +187,9 @@ const HELPER_FINGERPRINTS = [
     step: { text: 'Mock topic summary', stopReason: 'end_turn' },
   },
   {
+    // Local memory consolidation (consolidation-task.ts) validates the reply
+    // against its JSON schema, so the canned index must be a plain string
+    // and topicFiles an array of {filename, content}.
     id: 'local-memory-consolidation',
     matches: (text) =>
       /You consolidate a bounded local memory index/i.test(text),
@@ -137,6 +202,9 @@ const HELPER_FINGERPRINTS = [
     },
   },
   {
+    // Chat history profile (chat-history-profile.ts, CAN-3079). Facts must
+    // cite the numbered titles in the prompt, so the canned reply records
+    // nothing; a spec supplies cited facts through `helperStepsById`.
     id: 'local-memory-chat-profile',
     matches: (text) =>
       /You summarize what a person's own chat titles reveal about them/i.test(
@@ -168,6 +236,8 @@ function matchHelperFingerprint(systemText) {
   return undefined;
 }
 
+// ── Defaults ────────────────────────────────────────────────────────────────
+
 const DEFAULT_USAGE = {
   inputTokens: 1200,
   outputTokens: 24,
@@ -181,14 +251,27 @@ const DEFAULT_STEP = {
 
 const MODEL_FALLBACK = 'canopy-mock-model';
 
+// Wire fixture for noBillingSourceResponse. llm.test.mjs checks these values
+// against @canopy/protocol so the plain-Node mock stays in sync with the host.
 const NO_BILLING_SOURCE_ERROR = {
   canopy_proxy: 'CANOPY_AI_CREDITS_PROXY',
   code: 'no_billing_source',
   message: 'AI Credits are unavailable for this request.',
 };
 
+// User-message text the app injects when a deferred-tools reload resumes an
+// interrupted turn. The resume step cursor must be anchored to this message:
+// the number of assistant turns recorded *before* it is nondeterministic,
+// because an interrupt can persist the partial streamed turn and/or a
+// synthetic "No response requested." acknowledgment turn depending on timing.
+// Must stay in sync with DEFERRED_TOOLS_RELOAD_CONTINUATION_TEMPLATE in
+// packages/desktop-shared/src/types/deferred-tools.ts; llm.test.mjs asserts
+// the two match so drift fails loudly instead of silently re-flaking
+// deferred-tools-reload.spec.mjs through the arithmetic fallback.
 export const DEFERRED_TOOLS_RESUME_MARKER =
   'Requested items now enabled, continue the interrupted request.';
+
+// ── Request parsing (provider-agnostic extraction) ──────────────────────────
 
 function collectAnthropicUserText(body) {
   const parts = [];
@@ -236,6 +319,13 @@ function collectAnthropicAssistantToolNames(body) {
   return names;
 }
 
+/**
+ * Count assistant turns after the last deferred-tools resume user message, or
+ * `null` when the history contains no resume marker.
+ *
+ * @param {object} body - Anthropic `/v1/messages` request body
+ * @returns {number | null}
+ */
 function countAnthropicAssistantTurnsAfterResume(body) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
   let lastResumeIndex = -1;
@@ -304,6 +394,8 @@ function extractTextFromContent(content) {
   return '';
 }
 
+// OpenAI Responses / Chat Completions share enough shape that one extractor
+// handles both `input` (Responses) and `messages` (Chat Completions).
 function collectOpenAiUserText(body) {
   const parts = [];
   const items = Array.isArray(body.input)
@@ -313,6 +405,10 @@ function collectOpenAiUserText(body) {
       : [];
   for (const item of items) {
     const role = item.role ?? item.type;
+    // MultiAgentV2 encrypts the spawned task payload before sending the child
+    // turn to the Responses API. The stable, plaintext task route remains in
+    // the agent-message recipient, so recover a Canopy marker from that route
+    // for deterministic child-agent fixtures.
     if (item?.type === 'agent_message') {
       const route = [item.author, item.recipient]
         .filter((value) => typeof value === 'string')
@@ -487,6 +583,26 @@ function collectOpenAiCompletedToolNames(body) {
   return completedNames;
 }
 
+// ── Step resolution (the three-tier matcher, Doc 5 §3) ──────────────────────
+
+/**
+ * Resolve the CannedStep for a request. Exported for in-process testing.
+ *
+ * @param {object} options
+ * @param {string} options.userText - concatenated user-message text
+ * @param {string} options.systemText - concatenated system/developer text
+ * @param {number} options.assistantTurns - assistant turns already in history
+ * @param {string[]} [options.assistantToolNames] - assistant tool calls already in history
+ * @param {number | null} [options.assistantTurnsAfterResume] - assistant turns
+ *   after the last deferred-tools resume message; `null`/absent when the
+ *   history has no resume marker (or the caller cannot compute it)
+ * @param {number | null} [options.assistantTurnsAfterRequestTag] - assistant
+ *   turns after the latest tagged request, used by tagged multi-step schedules
+ * @param {object} [options.scenario] - registered scenario (`{ llm?: {...} }`)
+ * @param {string} [options.conversationKey] - `prompt:<line>` scenario key
+ *   matched when the prompt carries no marker
+ * @returns {{ step: object, usage: object, conversationId?: string }}
+ */
 export function resolveCannedStep(options) {
   const {
     userText,
@@ -499,6 +615,10 @@ export function resolveCannedStep(options) {
     conversationKey,
   } = options;
 
+  // Helper/background flows can include the user's marker-bearing message in a
+  // wrapper prompt. Match those first so summaries, branch names, PR text, etc.
+  // do not accidentally receive the live-turn script meant for the chat under
+  // test.
   const helper = matchHelperFingerprint(systemText);
   if (helper) {
     const scenarioStep = scenario?.llm?.helperStepsById?.[helper.id];
@@ -512,10 +632,15 @@ export function resolveCannedStep(options) {
     };
   }
 
+  // Tier 1: marker conversation. Prefer a scenario-registered script, then a
+  // file-based conversation, both keyed by the `[Canopy-C<id>]` marker (or by
+  // a matched `prompt:<line>` scenario key).
   const marker = markerFromText(userText) ?? conversationKey;
   if (marker) {
     const conversation = resolveConversation(marker, scenario);
     if (conversation && Array.isArray(conversation.steps)) {
+      // Contract tests gate scripted responses on instructions delivered by the
+      // real provider request. User text must never satisfy this guard.
       const forbiddenInstruction = conversation.forbiddenSystemText?.find(
         (text) => systemText.includes(text),
       );
@@ -601,6 +726,10 @@ export function resolveCannedStep(options) {
       const completedResumeToolCalls = Array.isArray(assistantToolNames)
         ? assistantToolNames.filter((name) => resumeToolNames.has(name)).length
         : null;
+      // Prefer the resume-anchored count: the pre-resume assistant-turn total
+      // varies with interrupt timing (partial streamed turn, synthetic
+      // acknowledgment turn), so `assistantTurns - steps.length` is only a
+      // fallback for callers that cannot compute the anchored count.
       const stepOffset = isDeferredToolsReloadResume
         ? completedResumeToolCalls && completedResumeToolCalls > 0
           ? completedResumeToolCalls
@@ -619,9 +748,16 @@ export function resolveCannedStep(options) {
     }
   }
 
+  // Tier 3: benign default.
   return { step: DEFAULT_STEP, usage: { ...DEFAULT_USAGE } };
 }
 
+// Demo videos script replies without a visible marker by registering the
+// scenario under `prompt:<the exact typed prompt>`. Every user-message line,
+// with XML-style wrapper tags removed, is tried as a key, so the chat turn and
+// the helper requests it triggers (branch naming, chat titles) all resolve.
+// Lines are tried newest first, so a later turn's prompt wins over an earlier
+// prompt still in the history.
 export const PROMPT_SCENARIO_KEY_PREFIX = 'prompt:';
 
 function findPromptScenario(userText) {
@@ -635,6 +771,13 @@ function findPromptScenario(userText) {
   return undefined;
 }
 
+/**
+ * Resolve the scenario for a provider request: by `[Canopy-C<id>]` marker
+ * first, then by a `prompt:<line>` key for marker-less prompts.
+ *
+ * @param {string} userText
+ * @returns {{ scenario: object, conversationKey?: string }}
+ */
 function resolveScenarioForUserText(userText, fallbackKey) {
   const marker = markerFromText(userText);
   if (!marker) {
@@ -648,6 +791,8 @@ function resolveScenarioForUserText(userText, fallbackKey) {
     }
     return {
       scenario: getScenario(fallbackKey),
+      // A credential-keyed scenario can use the same inlined `llm.steps`
+      // shape as a marker-keyed conversation, even when the prompt is opaque.
       conversationKey: fallbackKey,
       scenarioKey: fallbackKey,
     };
@@ -735,6 +880,10 @@ function unmatchedStep() {
   };
 }
 
+/**
+ * Apply request-scoped attempt resolution only when a transport context is
+ * supplied. The context-free resolver remains a pure legacy projection.
+ */
 function resolveContextStep(step, usage, scenario, scenarioKey, context) {
   if (!context) {
     return { step, usage, attempt: undefined };
@@ -766,6 +915,7 @@ function toolDefinitionName(tool) {
   return undefined;
 }
 
+// Namespaced tool lists (Codex `additional_tools`) nest their functions.
 function toolDefinitionNames(tool) {
   const name = toolDefinitionName(tool);
   const nested = Array.isArray(tool?.tools)
@@ -829,12 +979,13 @@ function observationRoute(route) {
 }
 
 function fixtureCredentialLabelFor(context) {
-  const scenario = getScenario(context.key);
-  const label =
-    scenario?.cloud?.credentialLabel ?? scenario?.gatewayCredential?.label;
-  return FIXTURE_CREDENTIAL_LABELS.has(label) ? label : null;
+  const label = getScenario(context.key)?.cloud?.credentialLabel;
+  return label === 'initial' || label === 'replacement' || label === 'fault'
+    ? label
+    : null;
 }
 
+// Every credential-bearing inference request, token counts included.
 function journalInferenceRequest(body, protocol, context, requestTag) {
   recordInferenceJournalEntry({
     transport: context.transport,
@@ -871,6 +1022,7 @@ function recordLlmRequest(body, protocol, context, scenarioKey, metadata) {
     toolNames: currentRequestToolNames(body),
     toolResultIds: collectToolResultIds(body, protocol),
   });
+  // Opt in only for isolated synthetic fixtures; never capture auth headers.
   if (getScenario(scenarioKey)?.llm?.captureRequestBodies === true)
     observation.body = structuredClone(body);
   return observation;
@@ -916,6 +1068,9 @@ function recordRequestTextObservers(
   }
 }
 
+// Resolve a canned reply for an OpenAI Responses-shaped request body. Shared by
+// the HTTP `/v1/responses` route and the WebSocket `/responses` transport
+// (`responsesWs.mjs`), so both surfaces honor the same marker/fingerprint tiers.
 export function resolveResponsesReply(body, context) {
   const userText = collectOpenAiUserText(body);
   const systemText = collectOpenAiSystemText(body);
@@ -974,6 +1129,10 @@ export function resolveResponsesReply(body, context) {
   return reply;
 }
 
+// Map a canned step's `error` directive to a Responses-style failure payload for
+// the WebSocket transport. The HTTP route uses `maybeRenderError` + status codes
+// instead; over a WS the failure must ride the stream as a `response.failed`
+// event, so return the inner error shape (or `null` when the step is benign).
 export function classifyResponsesStepError(step) {
   const error = step?.error;
   if (!error) {
@@ -1001,6 +1160,8 @@ export function classifyResponsesStepError(step) {
 }
 
 function resolveConversation(marker, scenario) {
+  // Scenario-registered conversation(s) win over files so a test can inline a
+  // script via the control plane without writing a file.
   const llm = scenario?.llm;
   if (llm && typeof llm === 'object') {
     if (Array.isArray(llm.steps)) {
@@ -1048,7 +1209,9 @@ function findFirstDeferredSearchRef(value) {
           const parsed = JSON.parse(trimmed);
           const found = findFirstDeferredSearchRef(parsed);
           if (found) return found;
-        } catch {}
+        } catch {
+          // Non-JSON strings are ignored.
+        }
       }
     } else if (candidate && typeof candidate === 'object') {
       const found = findFirstDeferredSearchRef(candidate);
@@ -1058,6 +1221,12 @@ function findFirstDeferredSearchRef(value) {
   return undefined;
 }
 
+// The plan file Claude Code names in its plan-mode reminder, e.g. "You should
+// create your plan at /…/plans/<slug>.md using the Write tool." or "Read-only
+// except plan file (/…/plans/<slug>.md)". The slug is generated per session,
+// so a scripted step can only learn the path from the request. The path may
+// contain spaces (a profile or temp directory), so it is read from the "at "
+// or "(" that introduces it through to its `.md`.
 const PLAN_MODE_PLAN_FILE_PATTERN =
   /(?:\bat:? |\()((?:[A-Za-z]:)?[\\/][^\n"'`<>()]*[\\/]plans[\\/][^\n"'`<>()\\/]+?\.md)/;
 
@@ -1083,6 +1252,8 @@ function materializeCannedStep(step, body) {
   const searchRef = findFirstDeferredSearchRef(body);
   const toolCalls = step.toolCalls.map((toolCall) => {
     if (toolCall?.writesPlanModePlanFile === true) {
+      // Claude Code reads a proposed plan only from its plan file, never from
+      // the ExitPlanMode call, so a scripted plan turn writes that file first.
       const planFile = findPlanModePlanFile(body);
       if (!planFile) return toolCall;
       changed = true;
@@ -1105,6 +1276,11 @@ function materializeCannedStep(step, body) {
   return changed ? { ...step, toolCalls } : step;
 }
 
+// ── SSE rendering helpers ────────────────────────────────────────────────────
+
+// Real providers never reuse a tool_use id within a conversation, and the app
+// keeps only the latest result per id. Ids after the first tool-using step
+// therefore carry the count of tool_use blocks already in the history.
 function scriptedToolUseId(toolCall, index, priorToolUses = 0) {
   if (typeof toolCall?.id === 'string' && toolCall.id.length > 0) {
     return toolCall.id;
@@ -1147,24 +1323,19 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export function waitAfterFirstText(step, scenarioKey) {
-  return waitForBarrier(
-    scenarioKey,
-    step.waitAfterText,
-    typeof step.barrierTimeoutMs === 'number' ? step.barrierTimeoutMs : 30_000,
-  );
-}
-
-async function pacedTextDeltas(step, scenarioKey, writeDelta) {
-  const chunks = chunkText(step.text, step.chunkChars);
-  const totalMs =
-    typeof step.streamMs === 'number' && step.streamMs > 0 ? step.streamMs : 0;
+// `streamMs` (CannedStep, Doc 5 §4) is the *total* wall-clock duration the
+// scripted step should take to stream. We spread that budget evenly across the
+// text-delta chunks so a slow step holds the chat in its `streaming` state long
+// enough for UI automation to observe streaming-only affordances (the
+// "Stop generation" interrupt control, the queued-message bubble) before the
+// turn completes. With no `streamMs`, chunks are emitted back-to-back (the
+// previous synchronous behavior). The pacing is applied between text-delta
+// writes; structural events (start/stop/usage) are not delayed.
+async function pacedTextDeltas(response, chunks, streamMs, writeDelta) {
+  const totalMs = typeof streamMs === 'number' && streamMs > 0 ? streamMs : 0;
   const perChunkMs = totalMs > 0 ? totalMs / chunks.length : 0;
-  for (const [index, chunk] of chunks.entries()) {
+  for (const chunk of chunks) {
     writeDelta(chunk);
-    if (index === 0 && step.waitAfterText !== undefined) {
-      await waitAfterFirstText(step, scenarioKey);
-    }
     if (perChunkMs > 0) {
       await delay(perChunkMs);
     }
@@ -1190,12 +1361,13 @@ function mapStopReasonAnthropic(stopReason) {
   return 'end_turn';
 }
 
+// ── Anthropic Messages rendering ─────────────────────────────────────────────
+
 async function renderAnthropicStream(
   response,
   step,
   usage,
   model,
-  scenarioKey,
   priorToolUses = 0,
 ) {
   startSseResponse(response);
@@ -1248,22 +1420,23 @@ async function renderAnthropicStream(
       index: blockIndex,
       content_block: { type: 'text', text: '' },
     });
-    const { waitAfterText, ...wholeText } = step;
-    await pacedTextDeltas(wholeText, scenarioKey, (chunk) => {
-      sseWrite(response, 'content_block_delta', {
-        type: 'content_block_delta',
-        index: blockIndex,
-        delta: { type: 'text_delta', text: chunk },
-      });
-    });
+    await pacedTextDeltas(
+      response,
+      chunkText(step.text, step.chunkChars),
+      step.streamMs,
+      (chunk) => {
+        sseWrite(response, 'content_block_delta', {
+          type: 'content_block_delta',
+          index: blockIndex,
+          delta: { type: 'text_delta', text: chunk },
+        });
+      },
+    );
     sseWrite(response, 'content_block_stop', {
       type: 'content_block_stop',
       index: blockIndex,
     });
     blockIndex += 1;
-    if (waitAfterText !== undefined) {
-      await waitAfterFirstText(step, scenarioKey);
-    }
   }
 
   for (const toolCall of Array.isArray(step.toolCalls) ? step.toolCalls : []) {
@@ -1346,6 +1519,14 @@ function renderAnthropicJson(response, step, usage, model, priorToolUses = 0) {
   });
 }
 
+// ── OpenAI Responses rendering ───────────────────────────────────────────────
+
+// Build the ordered OpenAI Responses streaming event list for a canned step.
+// Shared by the HTTP SSE renderer (`renderResponsesStream`) and the WebSocket
+// transport (`responsesWs.mjs`), which speaks the same `response.*` events over
+// the `responses_websockets` beta protocol. Each entry is `{ event, data }`;
+// `paced: true` marks the text-delta events the SSE renderer spreads across
+// `streamMs`.
 export function buildResponsesEvents(step, usage, model) {
   const events = [];
   const responseId = `resp_mock_${randomUUID()}`;
@@ -1475,6 +1656,7 @@ export function buildResponsesEvents(step, usage, model) {
         : { arguments: JSON.stringify(toolCall.input ?? {}) }),
     };
     if (custom) {
+      // Mirror the custom-tool input lifecycle as well as its terminal item.
       events.push({
         event: 'response.output_item.added',
         data: {
@@ -1537,26 +1719,15 @@ export function buildResponsesEvents(step, usage, model) {
   return events;
 }
 
-async function renderResponsesStream(
-  response,
-  step,
-  usage,
-  model,
-  scenarioKey,
-) {
+async function renderResponsesStream(response, step, usage, model) {
   startSseResponse(response);
   const events = buildResponsesEvents(step, usage, model);
   const pacedCount = events.filter((entry) => entry.paced).length;
   const totalMs =
     typeof step.streamMs === 'number' && step.streamMs > 0 ? step.streamMs : 0;
   const perChunkMs = totalMs > 0 && pacedCount > 0 ? totalMs / pacedCount : 0;
-  let held = step.waitAfterText === undefined;
   for (const entry of events) {
     sseWrite(response, entry.event, entry.data);
-    if (entry.paced && !held) {
-      held = true;
-      await waitAfterFirstText(step, scenarioKey);
-    }
     if (entry.paced && perChunkMs > 0) {
       await delay(perChunkMs);
     }
@@ -1572,13 +1743,9 @@ function renderResponsesJson(response, step, usage, model) {
   jsonResponse(response, 200, completed.data.response);
 }
 
-async function renderChatCompletionsStream(
-  response,
-  step,
-  usage,
-  model,
-  scenarioKey,
-) {
+// ── OpenAI Chat Completions rendering ────────────────────────────────────────
+
+async function renderChatCompletionsStream(response, step, usage, model) {
   startSseResponse(response);
   const id = `chatcmpl_mock_${Date.now()}`;
   const created = Math.floor(Date.now() / 1000);
@@ -1595,12 +1762,19 @@ async function renderChatCompletionsStream(
   });
 
   if (step.text) {
-    await pacedTextDeltas(step, scenarioKey, (chunk) => {
-      sseWrite(response, undefined, {
-        ...baseChunk,
-        choices: [{ index: 0, delta: { content: chunk }, finish_reason: null }],
-      });
-    });
+    await pacedTextDeltas(
+      response,
+      chunkText(step.text, step.chunkChars),
+      step.streamMs,
+      (chunk) => {
+        sseWrite(response, undefined, {
+          ...baseChunk,
+          choices: [
+            { index: 0, delta: { content: chunk }, finish_reason: null },
+          ],
+        });
+      },
+    );
   }
 
   const toolCalls = Array.isArray(step.toolCalls) ? step.toolCalls : [];
@@ -1680,6 +1854,8 @@ function renderChatCompletionsJson(response, step, usage, model) {
   });
 }
 
+// ── Body reading ─────────────────────────────────────────────────────────────
+
 function readJsonBody(request) {
   return new Promise((resolve) => {
     let raw = '';
@@ -1700,6 +1876,8 @@ function readJsonBody(request) {
     request.on('error', () => resolve({}));
   });
 }
+
+// ── Error injection ──────────────────────────────────────────────────────────
 
 function maybeRenderError(response, step) {
   const error = step?.error;
@@ -1742,6 +1920,8 @@ function maybeRenderError(response, step) {
   if (error === 'no_billing_source' || error.type === 'no_billing_source') {
     const correlationId = randomUUID();
     response.setHeader('x-canopy-request-id', correlationId);
+    // Same field order as the hosted body: marker and code first, so the
+    // host's truncation fallbacks see what they would in production.
     jsonResponse(response, 402, {
       error: {
         canopy_proxy: NO_BILLING_SOURCE_ERROR.canopy_proxy,
@@ -1831,10 +2011,13 @@ function isStructuralSseFrame(frame) {
           !choice?.delta,
       );
     }
-  } catch {}
+  } catch {
+    // Non-JSON SSE frames are structural unless they are a known delta.
+  }
   return true;
 }
 
+/** Close an SSE connection immediately after the requested number of structural frames. */
 function closeSseAfterStructuralFrames(response, afterFrames) {
   const limit =
     Number.isSafeInteger(afterFrames) && afterFrames >= 0 ? afterFrames : 1;
@@ -1882,9 +2065,39 @@ function closeSseAfterStructuralFrames(response, afterFrames) {
   response.end = (...args) => (closed ? response : originalEnd(...args));
 }
 
+// ── AI Credits gateway proxy prefixes ────────────────────────────────────────
+
+// In E2E the cloud base URL *is* this mock server, so an AI-Credits-routed turn
+// arrives on the web LLM-proxy paths rather than the bare provider paths
+// (ECW-9091). Normalize the prefix and reuse the existing provider handling
+// verbatim, so a routed turn is served identically to a native one.
 const ANTHROPIC_PROXY_PREFIX = '/api/v1/llm-proxy/anthropic';
+// Includes the `/responses` segment because production's route is
+// `openai/responses/[...path]` — the segment is part of the prefix, not part of
+// the forwarded path.
 const OPENAI_PROXY_PREFIX = '/api/v1/llm-proxy/openai/responses';
 
+/**
+ * Strip an LLM-proxy prefix from a request path.
+ *
+ * - `/api/v1/llm-proxy/anthropic/v1/messages` → `/v1/messages` (the Claude SDK
+ *   appends `/v1/messages` to the configured base URL).
+ * - `/api/v1/llm-proxy/openai/responses/responses` → `/v1/responses`. Codex is
+ *   handed a base URL that already ends in `/responses` and appends its own,
+ *   so the segment legitimately appears twice on the wire; production's
+ *   `openai/responses/[...path]` catch-all serves exactly that and its
+ *   `isAllowedResponsesPath` allowlists `['responses']`.
+ *
+ * The bare `/api/v1/llm-proxy/openai/responses`, with no trailing segment, is
+ * deliberately NOT accepted. A non-optional catch-all does not match its own
+ * parent segment, so production 404s it — and a mock that served it would let
+ * someone "clean up" the doubled segment in `buildProxyBaseUrl` and break every
+ * credits-routed Codex turn with the whole suite still green. That blind spot
+ * is the reason this function needed fixing in the first place.
+ *
+ * @param {string} pathname
+ * @returns {{ pathname: string, proxyTag: string | null }}
+ */
 export function normalizeLlmProxyPath(pathname) {
   if (
     pathname === ANTHROPIC_PROXY_PREFIX ||
@@ -1904,6 +2117,8 @@ export function normalizeLlmProxyPath(pathname) {
   return { pathname, proxyTag: null };
 }
 
+// Codex 0.164 `incremental_tools` removal notices
+// (codex-rs/prompts/src/model_messages/incremental_tools.rs).
 const CODEX_REMOVED_TOOLS_HEADER =
   'The following tools are no longer available. Do not call them:';
 const CODEX_REMOVED_NAMESPACES_HEADER =
@@ -1931,6 +2146,13 @@ function removedToolSections(text) {
   return removed;
 }
 
+/**
+ * The tools a request currently offers. Codex 0.159+ sends no top-level
+ * `tools` on Responses requests; it declares them in `additional_tools` input
+ * items. With Codex 0.164 `incremental_tools`, later items add only changed
+ * declarations and removals arrive as developer notices, so every item is
+ * folded in input order.
+ */
 export function currentRequestTools(body) {
   const topLevel = Array.isArray(body.tools) ? body.tools : [];
   const catalog = new Map();
@@ -1981,10 +2203,23 @@ export function currentRequestTools(body) {
   return [...topLevel, ...folded];
 }
 
+// ── Public route handler ─────────────────────────────────────────────────────
+
+/**
+ * Handle an LLM-surface request. Returns `true` if the request matched an LLM
+ * route (and a response was written), `false` otherwise. `start.mjs` wires this
+ * after the control plane and before the 404 fallback.
+ *
+ * @param {import('node:http').IncomingMessage} request
+ * @param {import('node:http').ServerResponse} response
+ * @param {URL} url
+ * @returns {Promise<boolean>}
+ */
 export async function handleLlmRequest(request, response, url) {
   const { pathname, proxyTag } = normalizeLlmProxyPath(url.pathname);
   const method = request.method;
 
+  // Static discovery surfaces.
   if (method === 'GET' && pathname === '/v1/models') {
     jsonResponse(response, 200, {
       object: 'list',
@@ -2000,6 +2235,8 @@ export async function handleLlmRequest(request, response, url) {
   if (pathname === '/v1/messages/count_tokens') {
     const parsed = await readJsonBody(request);
     const body = parsed && typeof parsed === 'object' ? parsed : {};
+    // Journal only: token counts are not scenario steps, so they stay out of
+    // per-key request observations.
     journalInferenceRequest(
       body,
       'anthropic',
@@ -2028,6 +2265,12 @@ export async function handleLlmRequest(request, response, url) {
   const stream = body.stream === true;
   const model = typeof body.model === 'string' ? body.model : undefined;
 
+  // Mirror Luna's provider-side validation so UI automation exercises the
+  // exact `off` reasoning-effort mapping instead of accepting a legacy value
+  // that the real Responses API rejects.
+  // Both spellings: a native turn sends the bare id, while a credits-routed
+  // turn sends `entry.gatewayId` (`ai-credits-routing.ts`). Matching only the
+  // bare id would leave the whole proxy lane unvalidated.
   const invalidLunaReasoningEffort =
     isResponses &&
     (model === 'gpt-5.6-luna' || model === 'openai/gpt-5.6-luna') &&
@@ -2149,6 +2392,8 @@ export async function handleLlmRequest(request, response, url) {
   if (model !== undefined) {
     recordScenarioActivity(conversationId, `llmModel:${model}`);
   }
+  // Helper traffic is counted under the scenario it wraps, apart from the
+  // chat's own requests.
   const helperId = matchHelperFingerprint(systemText)?.id;
   if (helperId) {
     recordScenarioActivity(
@@ -2165,6 +2410,8 @@ export async function handleLlmRequest(request, response, url) {
       );
   }
   if (proxyTag) {
+    // Lets a spec assert the turn was carried by the AI Credits gateway rather
+    // than a native provider request (ECW-9091).
     recordScenarioActivity(conversationId, `llmProxy:${proxyTag}`);
   }
   if (!isAnthropic) {
@@ -2181,18 +2428,6 @@ export async function handleLlmRequest(request, response, url) {
   }
 
   if (!(await waitBeforeRendering(step, scenarioKey, observation, response))) {
-    return true;
-  }
-  if (getScenario(credentialKey)?.gatewayCredential?.rejected === true) {
-    setObservationError(observation, 'authentication_error');
-    jsonResponse(response, 401, {
-      type: 'error',
-      error: {
-        type: 'authentication_error',
-        code: 'invalid_api_key',
-        message: 'Invalid API key.',
-      },
-    });
     return true;
   }
   setObservationError(observation, stepErrorClass(step));
@@ -2215,14 +2450,6 @@ export async function handleLlmRequest(request, response, url) {
   }
 
   if (isAnthropic) {
-    if (conversationId && scenario.llm?.captureStreamTiming) {
-      const steps = scenario.llm.steps;
-      const final = step === steps.at(-1);
-      if (step === steps[0] || final)
-        response.once('finish', () =>
-          recordStreamResponse(conversationId, final),
-        );
-    }
     const priorToolUses = countPriorToolUses(body);
     if (stream) {
       await renderAnthropicStream(
@@ -2230,7 +2457,6 @@ export async function handleLlmRequest(request, response, url) {
         materializedStep,
         usage,
         model,
-        scenarioKey,
         priorToolUses,
       );
     } else {
@@ -2247,27 +2473,16 @@ export async function handleLlmRequest(request, response, url) {
 
   if (isResponses) {
     if (stream) {
-      await renderResponsesStream(
-        response,
-        materializedStep,
-        usage,
-        model,
-        scenarioKey,
-      );
+      await renderResponsesStream(response, materializedStep, usage, model);
     } else {
       renderResponsesJson(response, materializedStep, usage, model);
     }
     return true;
   }
 
+  // Chat Completions.
   if (stream) {
-    await renderChatCompletionsStream(
-      response,
-      materializedStep,
-      usage,
-      model,
-      scenarioKey,
-    );
+    await renderChatCompletionsStream(response, materializedStep, usage, model);
   } else {
     renderChatCompletionsJson(response, materializedStep, usage, model);
   }

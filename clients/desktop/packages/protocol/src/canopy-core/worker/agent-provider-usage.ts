@@ -22,15 +22,37 @@ import {
   REMOTE_CONTROL_PROVIDER_USAGE_PROVIDERS,
 } from '../../remote-control/shell';
 
+/*
+ * `worker.agent.providerUsage.*` (CAN-9909): the cached provider quota
+ * projection behind `provider-usage:load`, held by core-daemon.
+ *
+ * Interim host-fact snapshot (CR 805): Electron main still owns the usage
+ * authority (observability, the account proxy and the AI Credits routing
+ * choice) and publishes the curated, wire-bounded projection it derives from
+ * them, with no provider read, credential or routing decision. The daemon
+ * keeps the newest revision per publishing desktop instance and answers loads
+ * from it; it never calls back into main. A load names the publisher and the
+ * lowest revision it accepts, so a snapshot from another desktop instance, an
+ * invalidated snapshot or one older than main's newest publish is refused
+ * typed instead of served. Refresh is coordinated by the same worker against the held revision.
+ */
+
+/** Held only by the launching desktop's proven peer. */
 export const WORKER_AGENT_PROVIDER_USAGE_GRANT =
   'worker.agent.providerUsage' as const;
 
 export const WORKER_AGENT_PROVIDER_USAGE_CODES = {
+  /** No snapshot from this publisher, or the publisher invalidated it. */
   unavailable: 'worker.agent.providerUsageUnavailable',
+  /** The held snapshot is older than the revision the reader requires. */
   stale: 'worker.agent.providerUsageStale',
+  /** A publish older than, or differing at, the held revision. */
   revisionConflict: 'worker.agent.providerUsageRevisionConflict',
 } as const;
 
+// Generous: main already bounds what it can, and one long upstream label
+// must not withdraw every provider's quotas (the Remote Control decoder
+// sets no string bound at all).
 const MAX_TEXT = 16_384;
 const MAX_ENTRY_WINDOWS = 100;
 const text = z.string().max(MAX_TEXT);
@@ -108,6 +130,11 @@ const entrySchema = z.strictObject({
     .optional(),
 });
 
+/**
+ * The curated `provider_usage` projection (Remote Control shell
+ * `RemoteControlProviderUsageProjection`): display fields only, never a
+ * credential, host path, proxy message or raw provider response.
+ */
 export const WorkerAgentProviderUsageProjectionSchema = z
   .strictObject({
     openCodeAccounts: openCodeAccountSnapshotSchema.optional(),
@@ -143,6 +170,7 @@ export type WorkerAgentProviderUsageProjection = z.output<
   typeof WorkerAgentProviderUsageProjectionSchema
 >;
 
+/** One desktop app run; a new run never reads the previous run's snapshot. */
 const publisherId = z.string().uuid();
 const revision = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 
@@ -155,6 +183,7 @@ export const WorkerAgentProviderUsageSnapshotStateSchema = z.discriminatedUnion(
     }),
     z.strictObject({
       kind: z.literal('absent'),
+      /** Why main has no projection to publish for this revision. */
       reason: z.enum(['invalidated', 'unavailable']),
     }),
   ],
@@ -181,6 +210,7 @@ export type WorkerAgentProviderUsageSnapshotPublishResult = z.output<
 
 export const WorkerAgentProviderUsageLoadParamsSchema = z.strictObject({
   publisherId,
+  /** The newest revision the reader published; anything older is stale. */
   minRevision: revision,
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
@@ -205,6 +235,13 @@ const refreshProvider = z.enum([
 ]);
 const ticket = z.string().uuid();
 
+/**
+ * Which read a refresh asks for (CAN-9905). Cursor and Antigravity read
+ * their own sign-in, the `subscription` source, in either scope. `routed` (the default) is
+ * Remote Control's: the account proxy while it serves the provider,
+ * otherwise the native sign-in. `native` is the desktop Usage surface's:
+ * the provider's own sign-in, a newer read that never joins an older one.
+ */
 export const WorkerAgentProviderUsageRefreshScopeSchema = z.enum([
   'routed',
   'native',
@@ -213,6 +250,8 @@ export type WorkerAgentProviderUsageRefreshScope = z.output<
   typeof WorkerAgentProviderUsageRefreshScopeSchema
 >;
 
+// The publisher reports only a monotonic account/routing epoch. Connection
+// strings, credential identities and the provider response stay off the wire.
 export const WorkerAgentProviderUsageRefreshParamsSchema = z.strictObject({
   publisherId,
   revision,
@@ -304,6 +343,7 @@ export const WORKER_AGENT_PROVIDER_USAGE_INSTRUCTION_DEFINITIONS =
       placement: 'worker-only',
       version: 1,
       requiredGrants: [WORKER_AGENT_PROVIDER_USAGE_GRANT],
+      // Republishing a held revision with the same state is accepted again.
       idempotency: 'inherent',
       params: WorkerAgentProviderUsageSnapshotPublishParamsSchema,
       result: WorkerAgentProviderUsageSnapshotPublishResultSchema,

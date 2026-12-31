@@ -26,6 +26,7 @@ const RetryRecoveryContext = createContext<CanopyProxyRetryRecovery | null>(
   null,
 );
 
+/** A host supplies authoritative availability and a guarded recovery port. */
 export function CanopyProxyRetryRecoveryProvider({
   value,
   children,
@@ -40,6 +41,7 @@ export function CanopyProxyRetryRecoveryProvider({
   );
 }
 
+/** Hosts supply their existing account destination; read-only views omit it. */
 export function CanopyProxyAccountRecoveryProvider({
   onOpenSettings,
   children,
@@ -54,6 +56,7 @@ export function CanopyProxyAccountRecoveryProvider({
   );
 }
 
+/** Same settings action for the desktop notice and Portal recovery. */
 export function CanopyProxySettingsAction({
   onClick,
   dataTestId = 'chat-canopy-proxy-error-open-settings',
@@ -68,6 +71,12 @@ export function CanopyProxySettingsAction({
   );
 }
 
+/**
+ * The catalog copy for a refusal, recorded as a surfaced error once per
+ * reference id. Hosts that own their notice read the title and description
+ * here instead of nesting the summary inside it. Pass `shown: false` while
+ * the host hides its notice, so a refusal nobody saw is not recorded.
+ */
 export function useCanopyProxyErrorCopy(
   error: CanopyProxyError,
   shown = true,
@@ -87,6 +96,8 @@ export function useCanopyProxyErrorCopy(
   useEffect(() => {
     if (!shown || recorded.current === appError.referenceId) return;
     recorded.current = appError.referenceId;
+    // Rebuilt on every mount, so a reopened transcript would refill the
+    // feedback slot with a fresh timestamp: record it, never remember it.
     recordSurfacedError({
       chokePoint: 'notice',
       identifier: 'chat-ai-credits-refusal',
@@ -101,9 +112,14 @@ export interface CanopyProxyErrorSummaryProps {
   error: CanopyProxyError;
   dataTestId?: string;
   messageId?: string;
+  /**
+   * The row's id for its credits stop line (CAN-8894), where the host keys
+   * its transcript differently or offers no retry. Defaults to `messageId`.
+   */
   refusalMessageId?: string;
 }
 
+/** One plain, catalog-owned refusal on desktop and every Portal transcript. */
 export function CanopyProxyErrorSummary({
   error,
   dataTestId = 'canopy-proxy-error-summary',
@@ -217,6 +233,7 @@ export function CanopyProxyErrorSummary({
       {description}
     </CanopyProxyErrorPresentation>
   ) : (
+    // A plain inline line inside an assistant message, not a notice.
     <span data-testid={dataTestId} className="text-xs text-pretty">
       <span className="fg-primary">{copy.title}</span>
       {description ? (

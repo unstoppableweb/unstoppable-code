@@ -5,21 +5,20 @@ import {
   type ServerResponse,
 } from 'node:http';
 import type { Socket } from 'node:net';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import { BRAND } from '@canopy/brand/current';
 import type { BrowserWindow } from 'electron';
 import {
-  buildCanopyHooksClaudeTerminalMcpHeadersRoute,
   buildCanopyHooksClaudeTerminalRoute,
   buildCanopyMcpProxyRoute,
   buildCanopyMcpWorktreeSessionRoute,
-  CANOPY_HOOKS_CLAUDE_TERMINAL_MCP_HEADERS_PATH,
   CANOPY_HOOKS_CLAUDE_TERMINAL_WORKTREE_SESSION_PATH,
   CANOPY_MCP_PROXY_PATH,
   CANOPY_MCP_WORKTREE_SESSION_PATH,
   DESKTOP_INTEGRATION_SERVER_HOST,
   extractDesktopIntegrationToken,
   isClaudeTerminalHookCallbackBody,
+  LEGACY_MCP_PROXY_PATH,
 } from '@canopy/desktop-shared/lib/desktop-integration-transport';
 import type {
   McpProxyState,
@@ -79,6 +78,13 @@ import {
 } from '../app-advisor/run-approved-action';
 import { appAdvisorCallTransport } from '../app-advisor/streamed-calls';
 
+/**
+ * The desktop integration server (CAN-4125): loopback transport and lifecycle.
+ * Upstream agent connections live in agent-mcp-connections.ts, the Canopy tool
+ * router in canopy-tool-router.ts and presentation requests behind
+ * interface-tool-requests.ts.
+ */
+
 export const MCP_PROXY_HEALTH_SERVICE = 'desktop-integration-server';
 const MCP_PROXY_HEALTH_VERSION = 1;
 
@@ -88,6 +94,15 @@ export interface McpProxyBroadcastHandlers {
 
 type WindowAccessor = () => BrowserWindow | null;
 
+export type {
+  McpProxiedToolCallGate,
+  McpProxiedToolCallTransform,
+  McpProxiedToolListTransform,
+} from './agent-mcp-connections';
+
+/**
+ * Registration input. The integration server binds `oauthDefinition` and `oauthConfig` into an owner-held credential; neither reaches the connection service (CAN-4126).
+ */
 export interface McpProxyRoute {
   routeId: string;
   sessionId: string | null;
@@ -102,16 +117,19 @@ export interface McpProxyRoute {
   oauthRequired?: boolean;
   oauthDefinition?: McpServerDefinitionData;
   oauthConfig?: McpServerConfigData;
+  /** Delegated routes must never forward without their live parent gate. */
   requireToolCallGate?: boolean;
-  explainsRefusals?: true;
-  pinAccount?: true;
 }
 
+/**
+ * Registration input. The integration server binds `oauthDefinition` and `oauthConfig` into an owner-held credential; neither reaches the connection service (CAN-4126).
+ */
 export interface McpProxyRouteRegistration extends Omit<
   McpProxyRoute,
   'routeId' | 'reauthRequired'
 > {
   routeKey?: string;
+  /** The capability snapshot's host-neutral key for a plugin server's route (CAN-6168). */
   snapshotKey?: string;
 }
 export type {
@@ -119,7 +137,14 @@ export type {
   ClaudeTerminalHookHandler,
 } from './canopy-tool-router';
 
+/**
+ * Interval between heartbeats while a long-running `/ui` tool call
+ * (AskUserQuestion) awaits the user. Claude Code's MCP idle watchdog is 5
+ * minutes by default, so emit progress comfortably before that boundary.
+ */
 const CANOPY_MCP_SSE_KEEPALIVE_MS = 240_000;
+
+export { REPORT_STRUCTURED_RESULT_TOOL_NAME } from './canopy-route-tools';
 
 export interface McpProxyHealthCheck {
   ok: true;
@@ -269,6 +294,7 @@ export function getDevMcpProxyPortOverride(): number | null {
 
 export class McpHttpProxyService {
   private server: Server | null = null;
+  /** Lets go of the listening port's Remote Control deny reservation. */
   private releasePort: (() => void) | null = null;
   private startPromise: Promise<void> | null = null;
   private currentPort: number | null = null;
@@ -284,10 +310,6 @@ export class McpHttpProxyService {
       this.getWindow(),
     ),
   });
-  private readonly claudeMcpHeaders = new Map<
-    string,
-    Map<string, Readonly<Record<string, string>>>
-  >();
   private broadcasts: McpProxyBroadcastHandlers | null = null;
   private status: McpProxyStatus = 'stopped';
   private lastError: string | undefined;
@@ -374,11 +396,14 @@ export class McpHttpProxyService {
     }
   }
 
-  async probeHealth(port: number): Promise<McpProxyHealthCheck | null> {
+  async probeHealth(
+    port: number,
+    timeoutMs: number = 750,
+  ): Promise<McpProxyHealthCheck | null> {
     const controller = new AbortController();
     const timeout = setTimeout((): void => {
       controller.abort();
-    }, 750);
+    }, timeoutMs);
     try {
       const response = await fetch(`http://127.0.0.1:${String(port)}/health`, {
         headers: { Accept: 'application/json' },
@@ -494,6 +519,11 @@ export class McpHttpProxyService {
     await this.startPromise;
   }
 
+  /**
+   * Swap the listening socket while preserving registered routes.
+   * Existing provider URLs that include the old port become invalid until the
+   * caller re-resolves MCP plugin configuration and obtains fresh proxy URLs.
+   */
   async updatePort(port: number): Promise<void> {
     const resolvedPort = this.resolvePort(port);
     if (this.server && this.currentPort === resolvedPort) {
@@ -561,7 +591,19 @@ export class McpHttpProxyService {
     }
   }
 
+  getRouteStatus(routeId: string): { reauthRequired: boolean } | undefined {
+    return this.connections.routeStatus(routeId);
+  }
+
+  registerMcpProxyRoute(route: McpProxyRouteRegistration): Promise<string> {
+    return this.registerRoute(route);
+  }
+
   unregisterRoute(routeId: string): void {
+    this.connections.unregister(routeId);
+  }
+
+  unregisterMcpProxyRoute(routeId: string): void {
     this.connections.unregister(routeId);
   }
 
@@ -577,6 +619,7 @@ export class McpHttpProxyService {
     return this.connections.hasPendingSessionPosts(sessionId);
   }
 
+  /** Installs (or replaces) the session's proxied tool-call gate. */
   setSessionToolCallGate(
     sessionId: string,
     gate: McpProxiedToolCallGate,
@@ -591,6 +634,7 @@ export class McpHttpProxyService {
     this.connections.setSessionToolCallTransform(sessionId, transform);
   }
 
+  /** Installs (or replaces) the session's `tools/list` rewrite for its gated routes. */
   setSessionToolListTransform(
     sessionId: string,
     transform: McpProxiedToolListTransform,
@@ -600,37 +644,10 @@ export class McpHttpProxyService {
 
   unregisterRoutesForSession(sessionId: string): void {
     this.connections.disconnectSession(sessionId);
-    this.claudeMcpHeaders.delete(sessionId);
   }
 
   unregisterMcpProxyRoutesForSession(sessionId: string): void {
     this.connections.disconnectSession(sessionId);
-    this.claudeMcpHeaders.delete(sessionId);
-  }
-
-  setClaudeMcpHeaders(
-    sessionKey: string,
-    headersByServer: ReadonlyMap<string, Readonly<Record<string, string>>>,
-  ): Map<string, string> {
-    const routes = new Map<string, Readonly<Record<string, string>>>();
-    const refs = new Map<string, string>();
-    for (const [serverName, headers] of headersByServer) {
-      const ref = randomBytes(32).toString('base64url');
-      routes.set(ref, { ...headers });
-      refs.set(serverName, ref);
-    }
-    if (routes.size > 0) this.claudeMcpHeaders.set(sessionKey, routes);
-    else this.claudeMcpHeaders.delete(sessionKey);
-    return refs;
-  }
-
-  getClaudeMcpHeadersUrl(sessionKey: string): string {
-    if (this.currentPort === null) {
-      throw new Error('Desktop integration server is not started.');
-    }
-    return `http://${DESKTOP_INTEGRATION_SERVER_HOST}:${String(
-      this.currentPort,
-    )}${buildCanopyHooksClaudeTerminalMcpHeadersRoute(sessionKey)}`;
   }
 
   getProxyUrl(routeId: string): string {
@@ -648,12 +665,14 @@ export class McpHttpProxyService {
     return this.connections.codexCapabilityAuthorityIds(mcpServers);
   }
 
+  /** Fingerprint v1's authority ids, to recognize a lease written before v2 (CAN-6168). */
   getLegacyCodexCapabilityAuthorityIds(
     mcpServers: Record<string, unknown>,
   ): string[] {
     return this.connections.codexCapabilityAuthorityIds(mcpServers, true);
   }
 
+  /** Stable config identities without persisting credentials or ephemeral proxy addresses. */
   getMcpCapabilityDigests(
     mcpServers: Record<string, unknown>,
   ): Record<string, string> {
@@ -675,6 +694,10 @@ export class McpHttpProxyService {
     return this.connections.sessionRoute(sessionId, serverId, configId);
   }
 
+  getMcpProxyUrl(routeId: string): string {
+    return this.getProxyUrl(routeId);
+  }
+
   async registerCanopyWorktreeSessionRoute(
     route: CanopyWorktreeSessionRoute,
   ): Promise<string> {
@@ -685,7 +708,6 @@ export class McpHttpProxyService {
 
   unregisterCanopyWorktreeSessionRoute(sessionKey: string): void {
     this.tools.unregister(sessionKey);
-    this.claudeMcpHeaders.delete(sessionKey);
   }
 
   updateCanopyWorktreeSessionDeferredToolsAllowed(
@@ -728,7 +750,6 @@ export class McpHttpProxyService {
     await this.closeServer();
     this.connections.clear();
     this.tools.clear();
-    this.claudeMcpHeaders.clear();
     this.currentPort = null;
     this.markStatus('stopped');
   }
@@ -755,6 +776,7 @@ export class McpHttpProxyService {
       });
     });
 
+    // Remote Control never tunnels to the proxy (CAN-7679).
     const releasePort = reserveLoopbackPort(port);
     try {
       await new Promise<void>((resolve, reject) => {
@@ -852,15 +874,6 @@ export class McpHttpProxyService {
       return;
     }
 
-    if (
-      requestUrl.pathname.startsWith(
-        CANOPY_HOOKS_CLAUDE_TERMINAL_MCP_HEADERS_PATH,
-      )
-    ) {
-      this.handleClaudeMcpHeadersRequest(req, res, requestUrl);
-      return;
-    }
-
     const routeId = this.extractMcpProxyRouteId(requestUrl.pathname);
     if (routeId === null) {
       res.writeHead(404);
@@ -872,10 +885,17 @@ export class McpHttpProxyService {
   }
 
   private extractMcpProxyRouteId(pathname: string): string | null {
-    if (!pathname.startsWith(`${CANOPY_MCP_PROXY_PATH}/`)) return null;
-    return safeDecodeURIComponent(
-      pathname.slice(CANOPY_MCP_PROXY_PATH.length + 1),
-    );
+    if (pathname.startsWith(`${CANOPY_MCP_PROXY_PATH}/`)) {
+      return safeDecodeURIComponent(
+        pathname.slice(CANOPY_MCP_PROXY_PATH.length + 1),
+      );
+    }
+    if (pathname.startsWith(`${LEGACY_MCP_PROXY_PATH}/`)) {
+      return safeDecodeURIComponent(
+        pathname.slice(LEGACY_MCP_PROXY_PATH.length + 1),
+      );
+    }
+    return null;
   }
 
   private getSessionKeyFromPath(
@@ -937,21 +957,14 @@ export class McpHttpProxyService {
       return;
     }
 
-    const ownsRoute = (): boolean =>
-      this.tools.route(route.sessionKey) === route;
     try {
       const raw = await readRequestBody(req);
-      if (!ownsRoute()) {
-        res.writeHead(404);
-        res.end();
-        return;
-      }
       const parsed: unknown = raw.length > 0 ? JSON.parse(raw) : null;
       if (!isClaudeTerminalHookCallbackBody(parsed)) {
         writeJson(res, 400, { error: 'Invalid Claude terminal hook payload' });
         return;
       }
-      const result = await route.hookHandler(parsed, ownsRoute);
+      const result = await route.hookHandler(parsed);
       if (result === undefined) {
         res.writeHead(200);
         res.end();
@@ -970,43 +983,6 @@ export class McpHttpProxyService {
         message: error instanceof Error ? error.message : String(error),
       });
     }
-  }
-
-  private handleClaudeMcpHeadersRequest(
-    req: IncomingMessage,
-    res: ServerResponse,
-    requestUrl: URL,
-  ): void {
-    const prefix = `${CANOPY_HOOKS_CLAUDE_TERMINAL_MCP_HEADERS_PATH}/`;
-    const segments = requestUrl.pathname.startsWith(prefix)
-      ? requestUrl.pathname.slice(prefix.length).split('/')
-      : [];
-    const [sessionKey, ref] =
-      segments.length === 2
-        ? segments.map((segment) => safeDecodeURIComponent(segment) || null)
-        : [null, null];
-    const route = this.getAuthorizedWorktreeRoute(req, res, sessionKey ?? null);
-    if (!route) {
-      return;
-    }
-    if (req.method !== 'GET') {
-      res.writeHead(405, { Allow: 'GET' });
-      res.end();
-      return;
-    }
-    const headers = ref
-      ? this.claudeMcpHeaders.get(route.sessionKey)?.get(ref)
-      : undefined;
-    if (!headers) {
-      res.writeHead(404);
-      res.end();
-      return;
-    }
-    res.writeHead(200, {
-      'Content-Type': 'application/json',
-      'Cache-Control': 'no-store',
-    });
-    res.end(JSON.stringify({ headers }));
   }
 
   private async handleCanopyWorktreeMcpRequest(
@@ -1059,7 +1035,11 @@ export class McpHttpProxyService {
     route: CanopyWorktreeSessionRoute,
     uiServer: boolean,
   ): Promise<void> {
+    // Read once, before the body: a re-initialize that lands while this call
+    // is still arriving or running must not re-key it.
     const fallbackNonce = this.tools.routeNonce(route);
+    // Likewise the turn: a Stop that ends it while the body arrives must not
+    // hand the call the next turn's signal (CAN-4169).
     const admittedTurnSignal = route.turnSignal;
     let payload: unknown;
     try {
@@ -1074,6 +1054,8 @@ export class McpHttpProxyService {
       return;
     }
 
+    // Authentication precedes the awaited body read. A replacement or
+    // teardown during that wait revokes the captured route before dispatch.
     const routeRevoked = (): boolean => {
       if (this.tools.route(route.sessionKey) === route) return false;
       writeJson(
@@ -1098,6 +1080,8 @@ export class McpHttpProxyService {
     const appAdvisorArgs = isRecord(params?.arguments)
       ? params.arguments
       : undefined;
+    // App Advisor calls take their transport from one rule, which a
+    // RunApprovedAction replay also reads (CAN-10157 S6c).
     const admittedTurn = admittedTurnSignal !== undefined;
     const appAdvisorKey =
       route.assistantMode === 'app-advisor'
@@ -1116,6 +1100,9 @@ export class McpHttpProxyService {
         params?.name,
         getClaudeCanopyToolSurface(route),
       ) === 'set_base_branch';
+    // RunWithSecrets and WriteSecretsFile wait on their approval, which can
+    // outlast the client's header timeout, and must stop when the client
+    // goes away: streamed, so the response's close aborts the call.
     const secretUseKey = getClaudeCanopyToolKey(
       params?.name,
       getClaudeCanopyToolSurface(route),
@@ -1126,11 +1113,20 @@ export class McpHttpProxyService {
       route.assistantMode !== 'pipeline-editor' &&
       (secretUseKey === 'run_with_secrets' ||
         secretUseKey === 'write_secrets_file');
+    // A shared run comment write waits on its approval card, so a client
+    // that gives up ends it (CAN-4169). It stays buffered, keeping the
+    // admission nonce and the result delivery below. Only with a turn
+    // signal: a route without one stays unsignalled, so the port refuses
+    // its write.
     const isSharedRunCommentWrite =
       !uiServer &&
       secretUseKey === 'dispatch_action' &&
       appAdvisorCallTransport(secretUseKey, appAdvisorArgs, admittedTurn) ===
         'buffered-abort-on-close';
+    // An auto-delete arm or disarm commits nothing once its client gives up
+    // (CAN-9654), even while its turn runs: the close aborts the call, and
+    // the arm checks that signal before it removes or writes. (DispatchAction
+    // is the shared run comment check above.)
     const isAutoDeleteArmCall =
       !uiServer &&
       ((appAdvisorKey !== undefined &&
@@ -1140,6 +1136,9 @@ export class McpHttpProxyService {
         (route.assistantMode !== 'app-advisor' &&
           route.assistantMode !== 'pipeline-editor' &&
           secretUseKey === 'set_work_entry_auto_delete'));
+    // RunApprovedAction replays a stored call over the transport a direct
+    // call of it takes (CAN-10157 S6c), read from its approval before the
+    // call runs. The run checks it was picked for the call it claims.
     let approvedRun: ApprovedRunTransport | undefined;
     if (isToolCall && !uiServer && appAdvisorKey === 'run_approved_action') {
       const chat = route.appAdvisorRuntime?.watcherDestination;
@@ -1155,6 +1154,8 @@ export class McpHttpProxyService {
       } finally {
         res.removeListener('close', onLeft);
       }
+      // Nothing is claimed yet: a client that left or a route revoked
+      // during that read ends the call here.
       if (clientLeft || routeRevoked()) return;
     }
     const isStreamedApprovedRun = approvedRun?.transport === 'streamed';
@@ -1173,6 +1174,8 @@ export class McpHttpProxyService {
         payload,
         uiServer,
         admittedTurnSignal,
+        // The replay claims its approval by this call's toolUseId, keyed by
+        // the nonce it arrived with, as on the buffered route.
         approvedRun
           ? { fallbackNonce, approvedRunTransportFor: approvedRun.fingerprint }
           : {},
@@ -1186,6 +1189,7 @@ export class McpHttpProxyService {
       approvedRun?.transport === 'buffered-abort-on-close'
         ? new AbortController()
         : undefined;
+    // 'close' also follows a normal finish; only a client that left aborts.
     const onClientGone = (): void => {
       if (!res.writableFinished) clientGone?.abort();
     };
@@ -1246,6 +1250,8 @@ export class McpHttpProxyService {
       }
     }
     writeJson(res, 200, response);
+    // OpenCode acknowledges its ACP receipt after the HTTP response.
+    // Reloading here can terminate the process before that native result.
     if (
       toolRequestId !== undefined &&
       !route.nativeToolResultDelivery &&
@@ -1267,6 +1273,16 @@ export class McpHttpProxyService {
     }
   }
 
+  /**
+   * Stream a long-running Canopy MCP tool call (AskUserQuestion on the `/ui`
+   * server) as Server-Sent Events. The MCP StreamableHTTP client (undici) caps
+   * the wait for response headers at its `headersTimeout` (default 5 minutes),
+   * so a buffered response that only sends headers once the user answers is
+   * killed at 5 minutes regardless of the per-server `timeout`. Sending the SSE
+   * headers immediately, with periodic keepalive comments to reset the client's
+   * `bodyTimeout`, keeps the connection alive until the user responds (or the
+   * in-tool 59-minute timeout fires).
+   */
   private async streamCanopyMcpJsonRpc(
     req: IncomingMessage,
     res: ServerResponse,
@@ -1372,6 +1388,8 @@ export class McpHttpProxyService {
     uiServer = false,
     requestContext?: CanopyMcpRequestContext,
   ): Promise<Record<string, unknown> | null> {
+    // Key presence, not value: a request admitted with no turn keeps none,
+    // even if a turn starts while its body arrives.
     const turnSignal =
       requestContext && 'admittedTurnSignal' in requestContext
         ? requestContext.admittedTurnSignal
@@ -1394,6 +1412,7 @@ export class McpHttpProxyService {
     }
 
     if (method === 'initialize') {
+      // The UI server shares this route and never keys by the nonce.
       if (!uiServer) this.tools.resetRouteNonce(route);
       return {
         jsonrpc: '2.0',

@@ -1,3 +1,37 @@
+/**
+ * Curated plugin sync engine (desktop main only).
+ *
+ * Fetches the curated plugin catalog, hash-diffs it against a local lock
+ * file, downloads changed plugin content, and materializes each plugin into
+ * a harness-native on-disk marketplace under
+ * `<dataDir>/curated-plugins/marketplace/`:
+ *
+ * ```text
+ * marketplace/
+ *   .claude-plugin/marketplace.json    # Claude marketplace manifest
+ *   .agents/plugins/marketplace.json   # Codex marketplace manifest
+ *   <plugin-key>/
+ *     .claude-plugin/plugin.json
+ *     .codex-plugin/plugin.json
+ *     .mcp.json                        # only when curated MCP keys resolve
+ *     skills/<skill-key>/<file path>
+ * ```
+ *
+ * The relative manifest locations mirror the bundled built-in marketplace
+ * (`getBundledClaudePluginMarketplaceManifestPath()` /
+ * `getBundledCodexPluginMarketplaceManifestPath()`) so the built-in scanners
+ * can simply be parameterized over this root. One directory holds BOTH
+ * provider facets of a plugin (the bundled tree splits `claude-plugins/` and
+ * `codex-plugins/` only because its provider content differs after brand
+ * rendering; curated content is identical for both providers).
+ *
+ * This module deliberately does NOT import `plugin-service.ts` (or
+ * `invocable-inventory-service.ts`, which imports it) to avoid a module
+ * cycle once plugin-service scans this marketplace. Provider "nudges"
+ * (`claude plugin marketplace update` / Codex marketplace upgrade) and
+ * invocable-inventory refresh are the caller's job: react to
+ * `status === 'synced'`.
+ */
 import { createHash, randomUUID } from 'node:crypto';
 import {
   mkdir,
@@ -40,19 +74,48 @@ import {
   fetchCuratedPluginsForSync,
 } from './curated-plugin-catalog';
 
+/**
+ * Minimum spacing between catalog fetches, so callers that piggyback on user
+ * actions (every marketplace refresh) can call this freely. No caller passes
+ * `force: true` today; the option exists for a future flow that must bypass
+ * the spacing (the 6h background scheduler is far coarser than this TTL, so
+ * it does not need to).
+ */
 export const CURATED_PLUGIN_SYNC_TTL_MS = 5 * 60_000;
 
+/** Version literal of the on-disk sync lock file. */
 const LOCK_VERSION = 1;
 
+/** Version literal written into the generated Claude marketplace manifest. */
 const MARKETPLACE_MANIFEST_VERSION = '1.0.0';
 
+/** Max characters retained in the lock's `lastError` diagnostic string. */
 const MAX_LAST_ERROR_LENGTH = 1_000;
 
+/**
+ * Catalog keys are lower-kebab slugs (`SLUG_PATTERN` in
+ * `apps/web/src/lib/curated-plugins/admin/schemas.ts`). Re-checked here
+ * because keys become directory names: a malformed key must never reach the
+ * filesystem, no matter what the server sent.
+ */
+
 export interface CuratedPluginSyncResult {
+  /**
+   * - `skipped`: the catalog fetch failed; nothing on disk was touched.
+   * - `noop`: the catalog was fetched (or the TTL short-circuited) and the
+   *   materialized marketplace already matched it; nothing was written.
+   * - `synced`: something on disk changed. Callers should refresh dependent
+   *   caches (invocable inventory, plugin marketplaces) and may nudge the
+   *   providers.
+   */
   status: 'skipped' | 'synced' | 'noop';
   added: string[];
   changed: string[];
   removed: string[];
+  /**
+   * Per-plugin failures. A failing plugin keeps its previously materialized
+   * version (and its previous lock entry) so the next sync retries it.
+   */
   errors: Array<{ key: string; message: string }>;
 }
 
@@ -60,7 +123,9 @@ interface CuratedPluginSyncLockEntry {
   contentHash: string;
   version?: string;
   syncedAt: string;
+  /** Materialized plugin-relative POSIX path -> sha256 of the file bytes. */
   files: Record<string, string>;
+  /** Curated MCP catalog keys the plugin declared, resolvable or not. */
   curatedMcpKeys: string[];
 }
 
@@ -68,10 +133,10 @@ interface CuratedPluginSyncLockFile {
   version: typeof LOCK_VERSION;
   syncedAt: string;
   lastError?: string;
-  failedKeys?: string[];
   plugins: Record<string, CuratedPluginSyncLockEntry>;
 }
 
+/** Generated `.claude-plugin/marketplace.json` shape. */
 interface GeneratedClaudeMarketplaceManifest extends MarketplaceManifest {
   name: string;
   version: string;
@@ -80,6 +145,7 @@ interface GeneratedClaudeMarketplaceManifest extends MarketplaceManifest {
   owner: { name: string };
 }
 
+/** Generated `.claude-plugin/plugin.json` shape. */
 interface GeneratedClaudePluginManifest {
   name: string;
   version?: string;
@@ -89,6 +155,7 @@ interface GeneratedClaudePluginManifest {
   mcpServers?: string;
 }
 
+/** One entry in the generated Codex `.agents/plugins/marketplace.json`. */
 interface GeneratedCodexMarketplacePluginEntry {
   tryNowPrompt?: string;
   name: string;
@@ -98,6 +165,7 @@ interface GeneratedCodexMarketplacePluginEntry {
   author?: { name: string };
 }
 
+/** Generated `.agents/plugins/marketplace.json` shape. */
 interface GeneratedCodexMarketplaceManifest {
   name: string;
   interface: { displayName: string };
@@ -109,11 +177,19 @@ interface PreservedMarketplaceEntries {
   codex: Map<string, GeneratedCodexMarketplacePluginEntry>;
 }
 
+/** Generated `.codex-plugin/plugin.json` shape. */
 interface GeneratedCodexPluginManifest extends GeneratedClaudePluginManifest {
   skills?: string;
   interface: { displayName: string };
 }
 
+/**
+ * One HTTP MCP server as written into a plugin's `.mcp.json`. The curated key
+ * is the member's identity: the resolver and inventory bind a member to the
+ * account or device connection that carries the same key instead of starting
+ * a second sign-in for the same upstream. Provider projections strip the
+ * declaration after extraction, so the field never reaches a runtime.
+ */
 interface GeneratedPluginMcpServer {
   type: 'http';
   url: string;
@@ -127,18 +203,40 @@ interface StagedPlugin {
 
 let syncChain: Promise<unknown> = Promise.resolve();
 let lastSuccessfulSyncAtMs: number | null = null;
-let lastSyncFailed = false;
 
+/** @internal — exposed for testing only */
+export function resetCuratedPluginSyncStateForTests(): void {
+  syncChain = Promise.resolve();
+  lastSuccessfulSyncAtMs = null;
+}
+
+/**
+ * Restores or completes directory swaps left by an interrupted promotion.
+ * Marketplace scans call this before reading manifests so they never report a
+ * plugin missing solely because the app stopped between the two renames.
+ */
 export async function recoverCuratedPluginPromotions(): Promise<void> {
   const next = syncChain.then(() => recoverInterruptedPromotions());
   syncChain = next.catch(() => undefined);
   return next;
 }
 
+/**
+ * Provider-facing marketplace name for the curated marketplace. Mirrors the
+ * built-in marketplace's `${BRAND.internalName}-plugins` (see
+ * `getBuiltInProviderMarketplaceName()` in `plugin-service.ts`), so both
+ * managed marketplaces stay brand-namespaced and collision-free.
+ */
 export function getCuratedPluginMarketplaceName(): string {
   return `${BRAND.internalName}-curated`;
 }
 
+/**
+ * Syncs the curated plugin marketplace. Never throws: every failure is
+ * reported through the returned result. Concurrent calls are serialized
+ * through a module-level promise chain (same idiom as `withCacheLock` in
+ * `plugin-service.ts`, without importing it).
+ */
 export async function syncCuratedPlugins(options?: {
   force?: boolean;
 }): Promise<CuratedPluginSyncResult> {
@@ -168,7 +266,7 @@ async function runSync(force: boolean): Promise<CuratedPluginSyncResult> {
 
     const catalog = await fetchCuratedPluginsForSync();
     if (!catalog) {
-      lastSyncFailed = true;
+      // Fetch failure is never a signal to mutate local state.
       result.status = 'skipped';
       return result;
     }
@@ -176,11 +274,11 @@ async function runSync(force: boolean): Promise<CuratedPluginSyncResult> {
     await syncCatalog(catalog.plugins, result, () => {
       committing = true;
     });
-    lastSyncFailed = result.status === 'skipped';
-    if (!lastSyncFailed) lastSuccessfulSyncAtMs = Date.now();
+    if (result.status !== 'skipped') lastSuccessfulSyncAtMs = Date.now();
     return result;
   } catch (error) {
-    lastSyncFailed = true;
+    // Unexpected top-level failure. The lock is written last, so a partial
+    // commit is self-healing: the next run re-diffs against the stale lock.
     result.status = committing ? 'synced' : 'noop';
     result.errors.push({ key: '(sync)', message: errorMessage(error) });
     return result;
@@ -243,6 +341,8 @@ async function syncCatalog(
     Object.keys(lock.plugins).length === 0 &&
     !(await isDirectory(marketplaceDir));
   if (nothingMaterialized) {
+    // Verified-empty catalog on a machine that never materialized anything:
+    // do not create an empty marketplace tree just to describe nothing.
     return;
   }
 
@@ -277,6 +377,9 @@ async function syncCatalog(
   const finalEntries = entries.filter(
     (entry) => staged.has(entry.key) || materialized.has(entry.key),
   );
+  // Everything currently on disk, minus what is about to be removed. Used as
+  // the pre-commit manifest so no manifest ever names a directory that the
+  // removal step has already deleted.
   const preCommitEntries = entries.filter((entry) =>
     materialized.has(entry.key),
   );
@@ -293,7 +396,6 @@ async function syncCatalog(
     finalOverrides,
   );
   const lockUpToDate =
-    lock.lastError === undefined &&
     stableStringify(desiredLock.plugins) === stableStringify(lock.plugins);
   if (
     removed.length === 0 &&
@@ -306,14 +408,20 @@ async function syncCatalog(
   }
 
   markCommitting();
+  // (a) drop removed plugins from the manifests before their directories go.
   await writeMarketplaceManifests(preCommitEntries, preCommitOverrides);
+  // (b) remove plugins the catalog no longer serves.
   for (const key of removed) {
     await removePluginDir(key);
   }
+  // (c) promote staged plugins through a recoverable directory swap.
+  // `Array.from` because the ES5 build target forbids `for...of` over a Map.
   for (const [key, plugin] of Array.from(staged.entries())) {
     await promoteStagedPlugin(key, plugin.dir);
   }
+  // (d) publish the final plugin set.
   await writeMarketplaceManifests(finalEntries, finalOverrides);
+  // (e) lock last: it is the record that the commit above completed.
   await writeLock(desiredLock);
 
   result.status = 'synced';
@@ -325,6 +433,10 @@ async function syncCatalog(
     if (staged.has(entry.key)) result.changed.push(entry.key);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Catalog entry safety
+// ---------------------------------------------------------------------------
 
 function isSafeCatalogKey(value: string): boolean {
   return isCuratedCatalogKey(value);
@@ -351,6 +463,10 @@ function collectSafeEntries(
   return entries;
 }
 
+// ---------------------------------------------------------------------------
+// Curated MCP resolution
+// ---------------------------------------------------------------------------
+
 async function resolveCuratedMcpServers(
   entries: CuratedPluginEntry[],
 ): Promise<{
@@ -371,6 +487,11 @@ async function resolveCuratedMcpServers(
   return { status: 'verified', byKey };
 }
 
+/**
+ * Builds the plugin's `.mcp.json` server map from its curated MCP keys.
+ * Unknown keys are skipped (they are still recorded in the lock). Keys are
+ * emitted in sorted order so the rendered file is byte-stable.
+ */
 function buildPluginMcpServers(
   entry: CuratedPluginEntry,
   mcpByKey: Map<string, CuratedMcpServerEntry>,
@@ -391,6 +512,12 @@ function renderPluginMcpJson(
   return renderJson({ mcpServers: servers });
 }
 
+/**
+ * Self-heal check: a plugin whose curated MCP keys did not resolve when it
+ * was materialized (curated MCP catalog unavailable) would otherwise keep a
+ * stale `.mcp.json` forever, because the plugin `contentHash` covers only
+ * the MCP *keys*, not their resolved URLs.
+ */
 async function materializedMcpConfigMatches(
   entry: CuratedPluginEntry,
   resolution: Awaited<ReturnType<typeof resolveCuratedMcpServers>>,
@@ -459,6 +586,10 @@ async function materializedPluginMatches(
   );
 }
 
+// ---------------------------------------------------------------------------
+// Staging
+// ---------------------------------------------------------------------------
+
 async function stagePlugin(
   entry: CuratedPluginEntry,
   mcpByKey: Map<string, CuratedMcpServerEntry>,
@@ -468,6 +599,8 @@ async function stagePlugin(
   if (!content) {
     throw new Error('Failed to download plugin content');
   }
+  // Verify everything before a single byte is written, so a bad payload
+  // cannot leave a half-written staging directory behind.
   verifyPluginContent(entry, content);
 
   const dir = join(
@@ -518,6 +651,11 @@ function verifyPluginContent(
     if (contentSkill.contentHash !== skill.contentHash) {
       throw new Error(`Content hash mismatch for skill "${skill.key}"`);
     }
+    // Defense in depth at the disk boundary: the protocol guard already
+    // rejects unsafe paths, but nothing that becomes a filesystem path is
+    // trusted on the word of the server alone. Checked outside the loop body
+    // so the failure message can still name the offending path (inside a
+    // negated type guard the value narrows to `never`).
     const unsafeFile = skill.files.find(
       (file) => !isCuratedSkillFilePath(file.path),
     );
@@ -608,6 +746,17 @@ async function writeStagedManifests(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Manifest generation
+// ---------------------------------------------------------------------------
+
+/**
+ * The provider-facing plugin name is the catalog KEY, not the display name:
+ * the marketplace entry name, the plugin manifest name, and the directory
+ * name must agree for provider install/enable commands
+ * (`<plugin>@<marketplace>`) and for cross-provider facet merging, which
+ * keys on the lowercased plugin name.
+ */
 function buildClaudePluginManifest(
   entry: CuratedPluginEntry,
   hasMcpServers: boolean,
@@ -742,6 +891,7 @@ async function marketplaceManifestsMatch(
   );
 }
 
+/** Writes both manifests, skipping files whose content is already current. */
 async function writeMarketplaceManifests(
   entries: CuratedPluginEntry[],
   overrides?: PreservedMarketplaceEntries,
@@ -842,6 +992,10 @@ function preCommitEntryKeys(
     .map((entry) => entry.key);
 }
 
+// ---------------------------------------------------------------------------
+// Lock file
+// ---------------------------------------------------------------------------
+
 function emptyLock(): CuratedPluginSyncLockFile {
   return { version: LOCK_VERSION, syncedAt: '', plugins: {} };
 }
@@ -850,6 +1004,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Own-property lookup. Catalog keys are server-controlled, and slugs like
+ * `constructor` would otherwise resolve to an inherited `Object.prototype`
+ * member and be mistaken for a real lock entry.
+ */
 function getOwn<T>(record: Record<string, T>, key: string): T | undefined {
   return Object.prototype.hasOwnProperty.call(record, key)
     ? record[key]
@@ -880,6 +1039,7 @@ function normalizeLockEntry(value: unknown): CuratedPluginSyncLockEntry | null {
   };
 }
 
+/** Reads and normalizes the lock; anything unusable becomes a full resync. */
 async function readLock(): Promise<CuratedPluginSyncLockFile> {
   const raw = await readTextFile(getCuratedPluginsSyncLockFilePath());
   if (raw === null) return emptyLock();
@@ -904,28 +1064,8 @@ async function readLock(): Promise<CuratedPluginSyncLockFile> {
     ...(typeof parsed.lastError === 'string'
       ? { lastError: parsed.lastError }
       : {}),
-    ...(Array.isArray(parsed.failedKeys) && {
-      failedKeys: parsed.failedKeys.filter((key) => typeof key === 'string'),
-    }),
     plugins,
   };
-}
-
-export async function curatedCatalogDropped(key: string): Promise<boolean> {
-  const lock = await readLock();
-  const { syncedAt, lastError = '', failedKeys, plugins } = lock;
-  const name = key.toLowerCase();
-  const isKey = (each: string): boolean => each.toLowerCase() === name;
-  const mayHaveFailed = failedKeys
-    ? failedKeys.some(isKey)
-    : lastError.length >= MAX_LAST_ERROR_LENGTH ||
-      lastError.toLowerCase().includes(`${name}: `);
-  return (
-    !lastSyncFailed &&
-    syncedAt.length > 0 &&
-    !mayHaveFailed &&
-    !Object.keys(plugins).some(isKey)
-  );
 }
 
 function buildLock(
@@ -937,6 +1077,8 @@ function buildLock(
 ): CuratedPluginSyncLockFile {
   const plugins: Record<string, CuratedPluginSyncLockEntry> = {};
   for (const key of finalEntries.map((entry) => entry.key).sort()) {
+    // A plugin that failed to stage keeps its previous entry, so its lock
+    // hash keeps describing the content that is actually on disk.
     const entry = staged.get(key)?.lockEntry ?? getOwn(previous.plugins, key);
     if (entry) plugins[key] = entry;
   }
@@ -947,13 +1089,12 @@ function buildLock(
   return {
     version: LOCK_VERSION,
     syncedAt,
-    ...(lastError.length > 0
-      ? { lastError, failedKeys: errors.map((error) => error.key) }
-      : {}),
+    ...(lastError.length > 0 ? { lastError } : {}),
     plugins,
   };
 }
 
+/** Atomic write (tmp + rename), mirroring `skills/lock-file.ts`. */
 async function writeLock(lock: CuratedPluginSyncLockFile): Promise<void> {
   const filePath = getCuratedPluginsSyncLockFilePath();
   await mkdir(dirname(filePath), { recursive: true });
@@ -961,6 +1102,10 @@ async function writeLock(lock: CuratedPluginSyncLockFile): Promise<void> {
   await writeFile(tmpPath, renderJson(lock), 'utf8');
   await rename(tmpPath, filePath);
 }
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers
+// ---------------------------------------------------------------------------
 
 async function removePluginDir(key: string): Promise<void> {
   const marketplaceDir = getCuratedPluginsMarketplaceDir();
@@ -1036,6 +1181,10 @@ async function promoteStagedPlugin(
   }
 }
 
+/**
+ * Removes staging directories left behind by an interrupted run. Runs only
+ * after a successful fetch, so a failed fetch touches nothing at all.
+ */
 async function sweepStagingDir(): Promise<void> {
   const stagingDir = getCuratedPluginsStagingDir();
   let names: string[] = [];
@@ -1077,6 +1226,7 @@ function renderJson(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
+/** Deterministic serialization used only for change detection. */
 function stableStringify(value: unknown): string {
   if (Array.isArray(value)) {
     return `[${value.map(stableStringify).join(',')}]`;

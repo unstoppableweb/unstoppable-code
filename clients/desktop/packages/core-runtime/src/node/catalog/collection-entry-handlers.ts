@@ -42,6 +42,7 @@ import type {
 import { CORE_CATALOG_ENTRY_RESOURCE } from './handlers';
 import type { CatalogMutationRuns } from './mutation-runs';
 
+/** A stored local collection as the host reads it; core adds the unresolved members. */
 export type StoredCollectionEntry = Omit<
   CatalogCollectionEntry,
   'unresolvedMembers'
@@ -66,30 +67,43 @@ export type CollectionEntryRemoval =
   | { status: 'unreadable' }
   | { status: 'conflict'; currentRevision: string };
 
+/**
+ * What a delete needs (`read: "management"`): the revision of any stored
+ * collection, or the hash of the stored bytes of one that cannot be read.
+ * `unreadable` when even its bytes cannot be read.
+ */
 export type CollectionEntryManagement =
   | { status: 'found'; revision: string }
   | { status: 'corrupt'; storedBytesHash: string }
   | { status: 'missing' }
   | { status: 'unreadable' };
 
+/** `changed` when the stored bytes changed and still cannot be read. */
 export type CollectionEntryCorruptRemoval =
   | CollectionEntryRemoval
   | { status: 'changed' };
 
+/** What analyze packages, and the share document it is for (CAN-4170 PR 4a). */
 export interface CollectionEntryAnalysisRequest {
   id: string;
+  /** The stored members the document was checked against. */
   members: CatalogCollectionMembers;
   document: CatalogCollectionShareDocument;
+  /** Left out, the saved dismissals apply; a list replaces them. */
   dismissedInvocations?: CatalogCollectionInvocationDismissal[];
 }
 
+/** A commit's upload of an analysis it made (CAN-4170 PR 4c). */
 export interface CollectionEntryCommitRequest {
   analysisId: string;
   selectedOptionalResourceIds: string[];
+  /** The account the analysis was made under; null when none was signed in. */
   accountId: string | null;
+  /** The caller's abort; the upload stops before its next request. */
   signal: AbortSignal;
 }
 
+/** Why a host refused a commit; the handler answers each with its code. */
 export type CollectionEntryCommitRefusal =
   | 'analysisNotFound'
   | 'packageBlocked'
@@ -105,6 +119,7 @@ export type CollectionEntryCommit =
     }
   | { status: 'refused'; refusal: CollectionEntryCommitRefusal };
 
+/** Why a host couldn't read a shared collection's readiness (PR 4b-1). */
 export type CollectionImportReadinessRefusal =
   | 'remoteNotFound'
   | 'remoteAccessDenied'
@@ -125,6 +140,7 @@ export type CollectionImportReadinessRead =
     }
   | { status: 'refused'; refusal: CollectionImportReadinessRefusal };
 
+/** An install's answer (CAN-4170 PR 4d). */
 type InstallAnswer = Extract<
   Awaited<
     ReturnType<
@@ -134,27 +150,34 @@ type InstallAnswer = Extract<
   { mode: 'install' }
 >;
 
+/** What an install answers besides its entry. */
 export type CollectionEntryInstallParts = Omit<
   InstallAnswer,
   'kind' | 'mode' | 'entry'
 >;
 
+/** A shared collection's package to install, pinned to what its caller read. */
 export interface CollectionEntryInstallRequest {
   remoteId: string;
   fromPublicShare: boolean;
+  /** The share's content hash the caller read; a moved share is refused. */
   expectedContentHash: string;
   package: { version: 1; digest: string };
   target:
     | { create: { name: string; description: string } }
     | { id: string; expectedRevision: string };
+  /** The caller's abort; the install rolls back until its final save. */
   signal: AbortSignal;
+  /** The request's deadline (epoch ms), when it has one (CAN-9911). */
   deadlineAt?: number;
+  /** Whether the ledger can record this answer; checked before the final save. */
   fits(
     entry: StoredCollectionEntry,
     parts: CollectionEntryInstallParts,
   ): boolean;
 }
 
+/** Why a host refused an install; it wrote nothing it kept. */
 export type CollectionEntryInstallRefusal =
   | 'entryNotFound'
   | 'remoteNotFound'
@@ -181,6 +204,7 @@ export interface CollectionEntryDraft {
   members: CatalogCollectionMembers;
 }
 
+/** A stored config as main's store and the daemon's read it (CAN-9911 S-E2). */
 export type RevisedCollection = CollectionConfig & { revision: string };
 
 const isShareScope = (value: string): value is CollectionShareScope =>
@@ -237,6 +261,7 @@ export function storedEntry(
   };
 }
 
+/** The stored entry, or null when the contract can't carry it. */
 export function projected(
   collection: RevisedCollection,
 ): StoredCollectionEntry | null {
@@ -253,6 +278,13 @@ export function projected(
   }
 }
 
+/**
+ * The contract's MCP member has no `owner` (an organization's connection), so
+ * a replace maps each member onto a stored ref with the same ids, in stored
+ * order, and keeps that ref whole. Null when an edit changes how many members
+ * share ids with an organization's ref: which ref it means, or whose a new
+ * one is, can't be known.
+ */
 export function withStoredOwners(
   members: CollectionEntryDraft['members']['mcpServers'],
   stored: readonly CollectionMcpRef[],
@@ -279,33 +311,64 @@ export function withStoredOwners(
   );
 }
 
+/** The local collection store behind `core.catalog.entry.*` (CAN-4170 PR 3b). */
 export interface CoreCollectionEntryHost {
+  /**
+   * A config that exists but can't be read is `unreadable`, never `missing`.
+   * `signal` stops its hosted reads and receipt refresh once aborted
+   * (CAN-4170 PR 4d); the caller checks it after the read.
+   */
   read(id: string, signal?: AbortSignal): Promise<CollectionEntryRead>;
   create(draft: CollectionEntryDraft): Promise<StoredCollectionEntry>;
+  /**
+   * Replaces at `expectedRevision`, keeping provenance and the share link;
+   * `ambiguousMembers` when the edit changes MCP members the store can't tell
+   * apart, and `tooLarge` when the entry it would write fails `fits`, so it
+   * writes nothing.
+   */
   replace(
     id: string,
     expectedRevision: string,
     draft: CollectionEntryDraft,
     fits?: (entry: StoredCollectionEntry) => boolean,
   ): Promise<CollectionEntryWrite>;
+  /** Deletes only at `expectedRevision`; its members, shares and selections stay. */
   delete(id: string, expectedRevision: string): Promise<CollectionEntryRemoval>;
+  /** The store's local management read, as delete makes it (CAN-4170 PR 3b-2a). */
   readManagement(id: string): Promise<CollectionEntryManagement>;
+  /**
+   * Deletes a collection that cannot be read, only while its stored bytes
+   * still have `storedBytesHash`; `conflict` once it can be read again.
+   */
   deleteCorrupt(
     id: string,
     storedBytesHash: string,
   ): Promise<CollectionEntryCorruptRemoval>;
+  /** Analyzes the members into a package for the document; nothing is uploaded. */
   analyze(
     request: CollectionEntryAnalysisRequest,
   ): Promise<CatalogCollectionAnalysis>;
+  /** Drops an analysis, so nothing can commit it. */
   dropAnalysis(analysisId: string): Promise<void>;
+  /** The signed-in cloud account's id, read locally; null when none (PR 4c). */
   signedInAccountId(): Promise<string | null>;
+  /** Uploads a live analysis's package under one cloud account (PR 4c). */
   commit(request: CollectionEntryCommitRequest): Promise<CollectionEntryCommit>;
+  /**
+   * What installing a shared collection needs here (PR 4b-1); it writes
+   * nothing but the MCP status read's stale-token eviction (CAN-7919).
+   * `deadlineAt` (epoch ms) is the request's deadline, when it has one.
+   */
   readImportReadiness(
     remoteId: string,
     fromPublicShare: boolean,
     signal: AbortSignal,
     deadlineAt?: number,
   ): Promise<CollectionImportReadinessRead>;
+  /**
+   * Installs a shared collection's package (PR 4d) through the install the
+   * import channel makes, after a live read of the share.
+   */
   install(
     request: CollectionEntryInstallRequest,
   ): Promise<CollectionEntryInstall>;
@@ -363,6 +426,7 @@ const tooLarge = (): CanopyOperationError =>
 const keyReused = (): CanopyOperationError =>
   fail('conflict', 'This idempotency key was used with other parameters.');
 
+/** The answer to each commit refusal (CAN-4170 PR 4c). */
 const COMMIT_REFUSALS: Record<
   CollectionEntryCommitRefusal,
   () => CanopyOperationError
@@ -389,12 +453,15 @@ const COMMIT_REFUSALS: Record<
     fail('permission_denied', "The cloud account can't share this package.", {
       code: codes.remoteAccessDenied,
     }),
+  // The run records this refusal under its key, so only a new request (and
+  // key) reaches the cloud again.
   remoteUnavailable: () =>
     fail('unavailable', 'The cloud catalog cannot be reached right now.', {
       code: codes.remoteUnavailable,
     }),
 };
 
+/** The answer to each install refusal (CAN-4170 PR 4d). */
 const INSTALL_REFUSALS: Record<
   CollectionEntryInstallRefusal,
   () => CanopyOperationError
@@ -415,6 +482,7 @@ const INSTALL_REFUSALS: Record<
       "The cloud account can't read this shared collection.",
       { code: codes.remoteAccessDenied },
     ),
+  // Recorded under its key, like commit's, so only a new request retries.
   remoteUnavailable: () =>
     fail('unavailable', 'The cloud catalog cannot be reached right now.', {
       code: codes.remoteUnavailable,
@@ -439,12 +507,16 @@ const INSTALL_REFUSALS: Record<
     ),
   answerTooLarge: () =>
     fail('resource_exhausted', "This install's answer can't be recorded."),
+  // PR-C's serialized checks ran out of time; nothing was written.
   checkTimedOut: () =>
     fail('unavailable', "Couldn't check the package in time. Try again."),
+  // Another skill change took a folder name this install planned; there is
+  // no `aborted` kind, so it is a conflict with no code.
   folderTaken: () =>
     fail('conflict', 'Another skill change got there first. Try again.'),
 };
 
+/** The answer to each readiness refusal (CAN-4170 PR 4b-1). */
 const READINESS_REFUSALS: Record<
   CollectionImportReadinessRefusal,
   () => CanopyOperationError
@@ -477,8 +549,13 @@ const READINESS_REFUSALS: Record<
     ),
 };
 
+/** How many analyses commit remembers the collection and revision of. */
 const ANALYSIS_BINDINGS = 16;
 
+/**
+ * CAN-5898: whether the ledger can record this entry's answer with every
+ * member unresolved, so a write is never made that its replay can't answer.
+ */
 function answerFits(entry: StoredCollectionEntry): boolean {
   return isBoundedCanopyJsonValue({
     entry: {
@@ -493,6 +570,11 @@ function answerFits(entry: StoredCollectionEntry): boolean {
   });
 }
 
+/**
+ * Whether a create's answer fits, with its revision, provenance and share at
+ * their widest. A replace is checked on the entry it would write, under the
+ * store's lock, since it keeps the stored provenance and share as they are.
+ */
 function recordable(draft: CollectionEntryDraft): boolean {
   const widest = 'w'.repeat(256);
   const stamp = '2026-01-01T00:00:00.000+00:00';
@@ -524,6 +606,10 @@ function recordable(draft: CollectionEntryDraft): boolean {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/**
+ * CAN-4170 PR 4a: a collection with an MCP server member can't be shared,
+ * so analyze answers it blocked before anything reads its connections.
+ */
 function mcpShareBlocked(
   members: CatalogCollectionMembers,
 ): CatalogCollectionAnalysis | null {
@@ -546,6 +632,10 @@ function mcpShareBlocked(
   };
 }
 
+/**
+ * CAN-4170 PR 4a: whether the dismissal store can save these, so a request it
+ * would refuse mid-analysis is refused before the operation runs.
+ */
 function storableDismissals(
   dismissals: readonly CatalogCollectionInvocationDismissal[],
 ): boolean {
@@ -558,6 +648,7 @@ function storableDismissals(
   );
 }
 
+/** A document item's kind and name, or null for an item no member can be. */
 function documentItemKey(item: unknown): string | null {
   if (!isRecord(item)) return null;
   if (
@@ -573,6 +664,12 @@ function documentItemKey(item: unknown): string | null {
   return null;
 }
 
+/**
+ * CAN-4170 PR 4a: whether the share document's items name exactly the stored
+ * members, as a multiset of kind and name. Names are the strongest identity
+ * both sides carry without a catalog read; a document's portable sources map
+ * to local ones only through the installed catalog.
+ */
 function documentNamesMembers(
   document: CatalogCollectionShareDocument,
   members: CatalogCollectionMembers,
@@ -605,6 +702,7 @@ function documentNamesMembers(
 const storeIdOf = (entryId: string): string =>
   entryId.slice(collectionEntryId('').length);
 
+/** The members no installed skill, plugin or MCP server answers, in member order. */
 function unresolvedMembers(
   members: CatalogCollectionMembers,
   installed: CatalogSelectionRefs,
@@ -637,13 +735,28 @@ function unresolvedMembers(
   ];
 }
 
+/**
+ * `core.catalog.entry.get`, `upsert` and `delete` for local collections
+ * (CAN-4170 PR 3b-1), `get` `read: "importReadiness"` (PR 4b-1), and
+ * `import` modes `analyze` (PR 4a), `commit` (PR 4c) and `install` (PR 4d).
+ * Shared updates arrive in PR 5 and answer `capability_unavailable` until
+ * then.
+ */
 export function createCoreCollectionEntryHandlers(options: {
   host: CoreCollectionEntryHost;
   runs: CatalogMutationRuns;
+  /** The installed skills, plugins and MCP servers members resolve against. */
   installed: () => Promise<CatalogSelectionRefs>;
 }): CoreCollectionEntryHandlers {
   const { host, runs } = options;
+  // One analysis of a collection at a time, from its read to its answer: the
+  // analyzer keeps only the newest request's dismissals for a collection, and
+  // a request that waited must read the revision it then analyzes.
   const analyzing = new Map<string, Promise<unknown>>();
+  // The collection and revision each answered analysis was made over, so a
+  // commit uploads only this collection's analysis of the revision it names.
+  // shortcut: in memory like the analyses themselves, so a restart forgets
+  // both; upgrade if analyses persist.
   const analyzedBy = new Map<
     string,
     {
@@ -710,6 +823,7 @@ export function createCoreCollectionEntryHandlers(options: {
       currentRevision,
     });
 
+  // An install answer the operation ledger can record (CAN-5898).
   const answerRecordable = (answer: InstallAnswer): boolean =>
     CatalogCollectionImportResultSchema.safeParse(answer).success &&
     isBoundedCanopyJsonValue(answer);
@@ -725,6 +839,8 @@ export function createCoreCollectionEntryHandlers(options: {
       CoreCollectionEntryHandlers['instructions']['core.catalog.entry.import']
     >[1],
   ): Promise<InstallAnswer> => {
+    // Reads an existing target as entry.get does, before any cloud read, and
+    // refuses a stale revision.
     const targetOf = async (): Promise<
       CollectionEntryInstallRequest['target']
     > => {
@@ -738,6 +854,9 @@ export function createCoreCollectionEntryHandlers(options: {
         throw conflict(read.entry.revision);
       return { id, expectedRevision: params.target.expectedRevision };
     };
+    // A new key reads the installed catalog before admission, as upsert does,
+    // so a failed read refuses with nothing written. It checks the target
+    // first, so a stale request never builds the catalog.
     const unclaimed = async (): Promise<boolean> =>
       (await runs.receiptState({
         kind: 'core.catalog.entry.import',
@@ -749,6 +868,8 @@ export function createCoreCollectionEntryHandlers(options: {
       try {
         await targetOf();
       } catch (error) {
+        // A same-key install admitted during the read (its commit may be
+        // what moved the revision): join or replay it instead.
         if (context.signal.aborted || (await unclaimed())) throw error;
         fresh = false;
       }
@@ -767,6 +888,7 @@ export function createCoreCollectionEntryHandlers(options: {
       },
       effect: async () => {
         if (context.signal.aborted) throw canopyCancelledError();
+        // Read again once admitted: this check is the one that counts.
         const target = await targetOf();
         const installed = installedFirst ?? (await readInstalled());
         const answerOf = (
@@ -779,6 +901,9 @@ export function createCoreCollectionEntryHandlers(options: {
           entry: withUnresolved(entry, resolved),
           ...parts,
         });
+        // What the size check expects to resolve once the install is saved:
+        // the inventory read before it (an install enables no MCP server),
+        // plus its skills.
         const resolvedAfter = (
           parts: CollectionEntryInstallParts,
         ): CatalogSelectionRefs => ({
@@ -786,6 +911,7 @@ export function createCoreCollectionEntryHandlers(options: {
           skillRefs: [
             ...installed.skillRefs,
             ...parts.installedSkills.map((skill) => ({
+              // The source every package install writes its skills under.
               sourceId: 'custom:app',
               skillName: skill.localName,
             })),
@@ -804,6 +930,8 @@ export function createCoreCollectionEntryHandlers(options: {
               const at = Date.parse(context.metadata.deadlineAt ?? '');
               return Number.isFinite(at) ? { deadlineAt: at } : {};
             })(),
+            // CAN-5898: the answer success records must fit.
+            // shortcut: install refuses shares whose unmet requirement exceeds the shared schema caps (readiness still answers them); widen or truncate if real shares hit it
             fits: (entry, parts) =>
               answerRecordable(answerOf(entry, parts, resolvedAfter(parts))),
           });
@@ -816,6 +944,7 @@ export function createCoreCollectionEntryHandlers(options: {
           throw conflict(outcome.currentRevision);
         }
         if (outcome.status === 'refused') {
+          // An incomplete rollback is answered even after a cancel.
           if (
             context.signal.aborted &&
             outcome.refusal !== 'installRollbackIncomplete'
@@ -823,6 +952,8 @@ export function createCoreCollectionEntryHandlers(options: {
             throw canopyCancelledError();
           throw INSTALL_REFUSALS[outcome.refusal]();
         }
+        // After the final save the install is answered, even if the caller
+        // left: its skills now resolve.
         const { entry } = outcome;
         const parts: CollectionEntryInstallParts = {
           installedSkills: outcome.installedSkills,
@@ -830,8 +961,13 @@ export function createCoreCollectionEntryHandlers(options: {
           uninstalledResourceLabels: outcome.uninstalledResourceLabels,
           keptLocalFiles: outcome.keptLocalFiles,
         };
+        // Every member, the install's own skills included, resolves as
+        // entry.get reads it now, under the context current after the
+        // install: one removed, disabled or hidden meanwhile is unresolved.
+        // Read outside the skill lock, which the install has released.
         const after = await options.installed().catch(() => null);
         const current = after && answerOf(entry, parts, after);
+        // shortcut: the install has committed, so a failed re-read, or an answer it would grow past the record cap, keeps the answer checked before the save; upgrade if either shows up
         return current && answerRecordable(current)
           ? current
           : answerOf(entry, parts, resolvedAfter(parts));
@@ -909,6 +1045,9 @@ export function createCoreCollectionEntryHandlers(options: {
           description: params.description,
           members: params.members,
         };
+        // Only a new key meets the size bound: a recorded key replays (the
+        // bound may have narrowed since), and a reused one is refused as such.
+        // A replace meets it in the store, on the entry it would write.
         const fresh =
           (await runs.receiptState({
             kind: 'core.catalog.entry.upsert',
@@ -917,6 +1056,8 @@ export function createCoreCollectionEntryHandlers(options: {
           })) === 'none';
         if (fresh && params.entryId === null && !recordable(draft))
           throw tooLarge();
+        // A new key reads the installed catalog before admission, so a failed
+        // read refuses with nothing written and stays retryable under its key.
         const installedFirst = fresh ? await readInstalled() : null;
         return runs.run({
           kind: 'core.catalog.entry.upsert',
@@ -956,12 +1097,15 @@ export function createCoreCollectionEntryHandlers(options: {
             effect: async () => {
               const id = storeIdOf(params.entryId);
               if (context.signal.aborted) throw canopyCancelledError();
+              // The read authorizes as entry.get's does (which may read an installed
+              // collection's hosted share), before any capability read or upload.
               const read = await host.read(id);
               if (context.signal.aborted) throw canopyCancelledError();
               if (read.status === 'missing') throw notFound();
               if (read.status === 'unreadable') throw unreadable();
               if (read.entry.revision !== params.expectedRevision)
                 throw conflict(read.entry.revision);
+              // A collection with an MCP server member can't be shared.
               if (read.entry.members.mcpServers.length > 0)
                 throw COMMIT_REFUSALS.packageBlocked();
               pruneAnalyzed();
@@ -983,7 +1127,10 @@ export function createCoreCollectionEntryHandlers(options: {
                 if (context.signal.aborted) throw canopyCancelledError();
                 throw error;
               }
+              // A finished upload is answered even if the caller has gone:
+              // it can't be withdrawn, so its replay must answer it.
               if (committed.status === 'refused') {
+                // A refusal after the caller left records the cancel it saw.
                 if (context.signal.aborted) throw canopyCancelledError();
                 throw COMMIT_REFUSALS[committed.refusal]();
               }
@@ -1015,8 +1162,12 @@ export function createCoreCollectionEntryHandlers(options: {
           effect: () => {
             const id = storeIdOf(params.entryId);
             return inTurn(id, async () => {
+              // Cancelled while it waited: nothing is read or analyzed.
               if (context.signal.aborted) throw canopyCancelledError();
+              // The read authorizes as entry.get's does; an MCP member is
+              // refused after it and before anything reads its connections.
               const read = await host.read(id);
+              // Cancelled during the read: record that, never a blocked answer.
               if (context.signal.aborted) throw canopyCancelledError();
               if (read.status === 'missing') throw notFound();
               if (read.status === 'unreadable') throw unreadable();
@@ -1037,7 +1188,12 @@ export function createCoreCollectionEntryHandlers(options: {
                   { code: codes.entryInvalid },
                 );
               if (context.signal.aborted) throw canopyCancelledError();
+              // The account a commit must upload under, read locally (no cloud
+              // call) before and after the analysis: a switch in between
+              // records none, so nothing made under one account uploads under
+              // another.
               const accountBefore = await host.signedInAccountId();
+              // The analyzer saves the request's dismissals.
               if (context.signal.aborted) throw canopyCancelledError();
               const analysis = await host.analyze({
                 id,
@@ -1050,6 +1206,7 @@ export function createCoreCollectionEntryHandlers(options: {
               const accountAfter = await host.signedInAccountId();
               const accountId =
                 accountBefore === accountAfter ? accountBefore : null;
+              // A call the caller abandoned leaves nothing a commit could use.
               if (context.signal.aborted) {
                 await host.dropAnalysis(analysis.analysisId);
                 throw canopyCancelledError();

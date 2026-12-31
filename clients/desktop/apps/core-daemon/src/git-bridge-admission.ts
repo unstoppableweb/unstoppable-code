@@ -9,6 +9,18 @@ import {
   WorkerGitRemoteDeviceOriginSchema,
 } from '@canopy/protocol/canopy-core';
 
+/**
+ * The paired Remote Control writes (CAN-9912): the file revert (Ruling
+ * 14:10) and the window text save and file-tree creates. Electron main
+ * resolves the IPC call on a paired controller's bridge and sends the
+ * instruction naming that device on its own proven peer session. The worker
+ * sees every caller as the core, so this guard is where the daemon admits
+ * the named device: only a session holding the operation's bridge-origin
+ * grant (the launching desktop's proven peer, daemon.ts connectionCaller) may
+ * name one, never a session that is itself a bridge, a window or another
+ * peer. Everything else is refused before any effect, and nothing falls back
+ * in Electron.
+ */
 interface BridgeOriginFamily {
   readonly operations: ReadonlySet<string>;
   readonly grant: CanopyCallerDescriptor['grants'][number];
@@ -61,6 +73,7 @@ function originOf(params: unknown): unknown {
     : undefined;
 }
 
+/** Refuses a paired-device origin this session may not name. */
 export function refuseUnadmittedGitBridgeOrigin(
   operation: string,
   params: unknown,

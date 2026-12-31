@@ -9,20 +9,31 @@ import { Chip } from '../../primitives/Chip';
 import { Notice, NoticeButton } from '../../primitives/Notice';
 import { Popover } from '../../primitives/Popover';
 
+/** One secret a chat's agent holds: metadata only, never a value. */
 export interface ChatSecretsChipItem {
   readonly name: string;
+  /** Where it is kept; `chat` until project secrets land. */
   readonly scope?: 'chat' | 'project';
   readonly lastUsedAt: string | null;
 }
 
+/**
+ * What the chat's own shell commands get, on a host whose agent can hold
+ * secrets in its environment (desktop Full access):
+ * - `live`: held secrets are set in them too.
+ * - `restart`: Codex started before some of them; Restart to apply.
+ * - `restart-pending`: a restart happens once the chat is idle.
+ * - `off`: only commands run with secrets get them.
+ * - `none` (or omitted): nothing to say, as in cloud chats.
+ */
 export type ChatSecretsAmbient =
   | 'live'
-  | 'next-message'
   | 'restart'
   | 'restart-pending'
   | 'off'
   | 'none';
 
+/** The popover's line about the agent's own commands, by ambient state. */
 export function chatSecretsAmbientLine(
   ambient: ChatSecretsAmbient,
   agentName: string,
@@ -30,8 +41,6 @@ export function chatSecretsAmbientLine(
   switch (ambient) {
     case 'live':
       return "In Full access, the agent's commands can print these.";
-    case 'next-message':
-      return `${agentName}'s own commands get these from your next message.`;
     case 'restart':
       return `${agentName} started before some of these. Restart to apply them to its own commands.`;
     case 'restart-pending':
@@ -44,14 +53,22 @@ export function chatSecretsAmbientLine(
 
 export interface ChatSecretsChipProps {
   readonly secrets: readonly ChatSecretsChipItem[];
+  /** Names whose revoke is in flight. */
   readonly revoking?: ReadonlySet<string>;
+  /** Why the last revoke failed, safe to show. */
   readonly errorMessage?: string;
   readonly onRevoke: (name: string) => void;
+  /** Called when the list opens, so the host can read it again. */
   readonly onOpen?: () => void;
+  /** The clock for "used 2m ago"; defaults to now. */
   readonly now?: number;
+  /** What the agent's own commands get; omitted where that can't apply. */
   readonly ambient?: ChatSecretsAmbient;
+  /** The agent's name for the restart line, such as Codex. */
   readonly agentName?: string;
+  /** Codex's Restart to apply, offered while `ambient` is `restart`. */
   readonly onRestart?: () => void;
+  /** Where the list opens: below a header (default) or above a composer row. */
   readonly placement?: 'bottom-right' | 'top-right';
 }
 
@@ -62,6 +79,12 @@ function usage(item: ChatSecretsChipItem, now: number | undefined): string {
     : `${scope} · used ${formatRelativeTime(item.lastUsedAt, now)}`;
 }
 
+/**
+ * The chat header's Secrets chip: how many secrets the chat's agent holds,
+ * and a list of them by name with when each was last used and Revoke. It
+ * shows nothing while the chat holds none. Names only: no value, prefix or
+ * length ever reaches it.
+ */
 export function ChatSecretsChip({
   secrets,
   revoking,
@@ -78,11 +101,7 @@ export function ChatSecretsChip({
   const anchorRef = useRef<HTMLSpanElement>(null);
   const rowId = useId();
   if (secrets.length === 0 && !open) return null;
-  const count = secrets.length === 1 ? '1 secret' : `${secrets.length} secrets`;
-  const label =
-    ambient === 'next-message' && secrets.length > 0
-      ? `${count} · from your next message`
-      : count;
+  const label = secrets.length === 1 ? '1 secret' : `${secrets.length} secrets`;
   return (
     <>
       <span
@@ -142,6 +161,8 @@ export function ChatSecretsChip({
           ) : (
             <ul className="flex flex-col gap-1">
               {secrets.map((item, index) => (
+                // Static test IDs: session replay keeps attributes, and a
+                // secret's name is shown only in the replay-blocked span.
                 <li
                   key={item.name}
                   className="flex items-center gap-2"
@@ -163,6 +184,8 @@ export function ChatSecretsChip({
                     size="compact"
                     variant="ghost"
                     disabled={revoking?.has(item.name) === true}
+                    // Named by reference, so replay masking of the name
+                    // span also covers the button's name.
                     id={`${rowId}-revoke-${index}`}
                     aria-labelledby={`${rowId}-revoke-${index} ${rowId}-name-${index}`}
                     onClick={(): void => onRevoke(item.name)}
@@ -189,12 +212,17 @@ export function ChatSecretsChip({
   );
 }
 
+/**
+ * Codex's **Restart to apply** above the composer: shown while the chat holds
+ * secrets its running process started without. Restarting keeps the thread.
+ */
 export function ChatSecretsRestartNotice({
   agentName,
   pending,
   onRestart,
 }: {
   readonly agentName: string;
+  /** A restart was asked for and happens once the chat is idle. */
   readonly pending: boolean;
   readonly onRestart: () => void;
 }): JSX.Element {

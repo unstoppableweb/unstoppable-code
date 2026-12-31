@@ -2,6 +2,13 @@
 
 import { useEffect, useRef } from 'react';
 
+/**
+ * Calls `onTick` every `intervalMs` while `active` is true and the document
+ * is visible. The first tick comes one interval after `active` turns true,
+ * since the caller has just loaded. A hidden document skips ticks; becoming
+ * visible again ticks once and restarts the interval. Registers nothing while
+ * `active` is false.
+ */
 export function usePollWhileVisible(
   active: boolean,
   onTick: () => void,

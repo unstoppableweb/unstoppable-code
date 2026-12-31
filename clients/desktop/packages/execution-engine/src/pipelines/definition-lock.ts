@@ -15,6 +15,10 @@ import {
   withOwnerLockFileSync,
 } from '@canopy/execution-engine/node/lib/owner-lock-file';
 
+/**
+ * Holds `<data>/locks/pipeline-definitions/writer.lock`, the definitions
+ * writer lock every process that changes definitions takes.
+ */
 export const withPipelineDefinitionWriterLock: PipelineDefinitionStoreEnvironment['withWriterLock'] =
   (operation, options) => {
     const directory = path.join(
@@ -34,6 +38,12 @@ function lockOnly(): never {
   throw new Error('The pipeline definitions lock never writes.');
 }
 
+/**
+ * The definitions writer lock without the writer, for code that checks
+ * definitions under the lock but never changes them. It waits, times out and
+ * refuses a moved owner as the writer's lock does. It isn't reentrant with
+ * `./store`'s lock: don't take it while that lock is held.
+ */
 const pipelineDefinitionLock = createPipelineDefinitionStore({
   userPipelinesDir: () => getUserPipelinesDir(),
   userPipelineIndexPath: () => getUserPipelineIndexPath(),

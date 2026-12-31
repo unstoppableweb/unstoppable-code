@@ -38,6 +38,7 @@ export interface WorkerGitCommitPushDispatcher {
   ): Promise<WorkerGitOperationHandle>;
 }
 
+/** Host-local phase wrappers preserve IPC progress, cancellation and telemetry. */
 export interface GitCommitPhases {
   stage(run: () => Promise<void>): Promise<void>;
   commit(run: () => Promise<string>): Promise<string>;
@@ -92,6 +93,7 @@ export function desktopGitCommitPushPort(repoPath: string): GitCommitPushPort {
     },
     push: async ({ branch, headSha }) => {
       try {
+        // The commit the worker checked, not HEAD as it stands by now.
         await withGitHubPushAuthFailure(repoPath, () =>
           pushCommitToBranch(repoPath, branch, headSha),
         );
@@ -116,10 +118,18 @@ export const desktopWorkerGitCommitPushHost: WorkerGitCommitPushHost<string> = {
   port: (repoPath) => desktopGitCommitPushPort(repoPath),
 };
 
-export function createWorkerGitCommitPushAdapter(): WorkerGitCommitPushHandlers {
-  return createWorkerGitCommitPushHandlers(desktopWorkerGitCommitPushHost);
+export function createWorkerGitCommitPushAdapter(
+  host: WorkerGitCommitPushHost<string> = desktopWorkerGitCommitPushHost,
+): WorkerGitCommitPushHandlers {
+  return createWorkerGitCommitPushHandlers(host);
 }
 
+/**
+ * Diagnostic error reconstructed from a daemon-routed `worker.git.commit`
+ * failure's bounded `details.commitOutput` (CAN-4731). Carries `stderr` and
+ * `message` so `triggerWorktreePrecommitFailureHook` and user-facing commit
+ * failures surface the pre-commit hook's output just like the in-process path.
+ */
 export class RoutedGitCommitError extends Error {
   readonly stderr: string;
 
@@ -131,6 +141,14 @@ export class RoutedGitCommitError extends Error {
   }
 }
 
+/**
+ * Whether a commit failure leaves the commit's outcome unknown, so the
+ * pre-commit failure hook must not run for it (CAN-4731). A routed commit
+ * refuses this way when its reply is lost, the requesting window or daemon
+ * connection goes away after dispatch, or the daemon's reply omits the new
+ * commit hash: the commit may well have landed, so treating it as a hook
+ * failure would start the user's failure action for a successful commit.
+ */
 export function isCommitOutcomeUnknown(error: unknown): boolean {
   if (!(error instanceof CanopyOperationError)) return false;
   if (error.payload.retry.kind === 'same_idempotency_key') return true;
@@ -153,12 +171,23 @@ function committedWithoutHeadSha(): CanopyOperationError {
   });
 }
 
+/**
+ * Whether a commit was cancelled before executing (e.g. requesting window
+ * closed or reloaded during `phases.stage`, or an in-process `cancelled`
+ * `CanopyOperationError`), so the pre-commit failure hook must not run for it
+ * (CAN-4731).
+ */
 export function isCommitCancelled(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError && error.payload.kind === 'cancelled'
   );
 }
 
+/**
+ * Whether a daemon commit failure happened during `stage-all` (`git add -A`,
+ * such as an index lock or permissions error) rather than `git commit`, so the
+ * pre-commit failure hook must not run for it (CAN-4731).
+ */
 export function isCommitStagingFailure(error: unknown): boolean {
   if (!(error instanceof CanopyOperationError)) return false;
   const details = error.payload.details;
@@ -170,8 +199,30 @@ export function isCommitStagingFailure(error: unknown): boolean {
   );
 }
 
+/**
+ * Raw non-`CanopyOperationError` objects rejected by a routed `send()` call
+ * (e.g. a local client/transport error before receiving a daemon reply):
+ * never produced by `commit-message` on the daemon, so they must not run the
+ * pre-commit failure hook.
+ */
 const nonCommitRoutedErrors = new WeakSet<object>();
 
+/**
+ * Whether an error caught in `phases.commit` came from an actual `git commit`
+ * attempt (rather than a daemon admission, mutation-fence, scope, HEAD/branch
+ * precondition, pre-commit Git read, staging, cancellation, transport, or
+ * outcome-unknown refusal), so `triggerWorktreePrecommitFailureHook` should
+ * run for it (CAN-4731).
+ *
+ * - Non-`CanopyOperationError` errors from in-process `commitWithMessage` or
+ *   unwrapped `RoutedGitCommitError` diagnostics from a failed daemon
+ *   `commit-message` ran `git commit`.
+ * - `CanopyOperationError` failures on the routed path ran `git commit` only
+ *   when the daemon tagged `details.phase === 'commit'` on an `internal`
+ *   write failure or answered `worker.git.commit.nothingToCommit`. Every other
+ *   `CanopyOperationError` failed before `commit-message` or left the outcome
+ *   unknown, and skips the failure hook.
+ */
 function isCommitAttemptFailure(error: unknown): boolean {
   if (
     typeof error === 'object' &&
@@ -206,6 +257,11 @@ export interface CreateGitCommitPhasesOptions {
   readonly onPrecommitFailure: (error: unknown) => Promise<void>;
 }
 
+/**
+ * Builds the IPC commit phase callbacks used by `commitRepoChanges` in
+ * `ipc/github.ts`, keeping the pre-commit failure hook boundary identical
+ * across the in-process and daemon-routed paths (CAN-4731).
+ */
 export function createGitCommitPhases(
   options: CreateGitCommitPhasesOptions,
 ): GitCommitPhases {
@@ -232,6 +288,13 @@ export function createGitCommitPhases(
   };
 }
 
+/**
+ * Unwraps a routed commit failure's bounded hook-output `RoutedGitCommitError`
+ * cause so both phased and unphased `commitForLegacyIpc` callers receive the
+ * hook's `stderr`/`message` just like the in-process commit path.
+ * Non-commit refusals stay `CanopyOperationError` (or are marked as non-commit
+ * routed errors) so `isCommitAttemptFailure` skips the pre-commit hook.
+ */
 function unwrapRoutedCommitError(error: unknown): never {
   if (
     error instanceof CanopyOperationError &&
@@ -248,6 +311,21 @@ function unwrapRoutedCommitError(error: unknown): never {
   throw error;
 }
 
+/**
+ * Runs a daemon-routed `worker.git.commit` inside the active legacy IPC
+ * commit phases, if any (CAN-4731): checks cancellation before sending,
+ * emits staging/committing progress, records commit telemetry on success, and
+ * surfaces daemon failures (including bounded pre-commit hook output when
+ * carried in `RoutedGitCommitError`) to the pre-commit failure hook.
+ *
+ * The daemon stages and commits in one call, so the stage phase here is only
+ * the pre-dispatch cancellation checkpoint: the staging and committing
+ * progress events fire together before the daemon runs, and once sent a cancel
+ * can no longer stop the commit. Staging failures carry `details.phase = 'stage'`
+ * (`isCommitStagingFailure`) and outcome-unknown refusals carry either
+ * `retry.kind = 'same_idempotency_key'` or `details.outcomeUnknown = true`
+ * (`isCommitOutcomeUnknown`); both skip the pre-commit failure hook.
+ */
 export async function runRoutedCommitPhases(
   send: () => Promise<WorkerGitCommitResult>,
 ): Promise<WorkerGitCommitResult> {
@@ -258,6 +336,9 @@ export async function runRoutedCommitPhases(
     try {
       result = await send();
     } catch (error) {
+      // Unwrap only inside commitForLegacyIpc (`current !== undefined`); raw
+      // dispatcher.instruction('worker.git.commit', ...) callers keep the
+      // CanopyOperationError envelope with runtimeCause, matching branch.create.
       if (current) unwrapRoutedCommitError(error);
       throw error;
     }
@@ -265,6 +346,7 @@ export async function runRoutedCommitPhases(
     if (current) current.hash = result.headSha;
     return result;
   }
+  // Check cancellation before dispatching anything to the daemon.
   await phases.stage(() => Promise.resolve());
   let settled: WorkerGitCommitResult | undefined;
   await phases.commit(async () => {
@@ -275,6 +357,11 @@ export async function runRoutedCommitPhases(
       unwrapRoutedCommitError(error);
     }
     settled = result;
+    // Revision 2 always returns headSha; its absence means the commit landed
+    // but cannot be reported, never that it failed. Throwing here aborts
+    // before onCommitted (best-effort telemetry) and before downstream steps
+    // (commitPrepared, push, PR creation) can proceed without a verified hash,
+    // while isCommitOutcomeUnknown keeps the pre-commit failure hook off.
     if (result.headSha === undefined) throw committedWithoutHeadSha();
     if (current) current.hash = result.headSha;
     return result.headSha;
@@ -284,6 +371,10 @@ export async function runRoutedCommitPhases(
   return settled;
 }
 
+/**
+ * Dispatches `worker.git.commit` and returns the new commit hash: from the
+ * in-process host capture, or from the daemon's revision 2 `headSha`.
+ */
 export async function commitForLegacyIpc(
   dispatcher: WorkerGitCommitPushDispatcher,
   params: WorkerGitCommitParams,

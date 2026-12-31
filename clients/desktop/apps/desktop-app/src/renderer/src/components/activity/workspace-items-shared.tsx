@@ -1,3 +1,8 @@
+/**
+ * Shared building blocks for the Notes / Prompts / Attachments activity
+ * cards (see `NotesSection.tsx`, `PromptsSection.tsx`,
+ * `AttachmentsSection.tsx` in this directory).
+ */
 /* eslint-disable react-refresh/only-export-components */
 import { useCallback, useState, type JSX, type ReactNode } from 'react';
 import type { WorkspaceItemOrigin } from '@canopy/desktop-shared/types';
@@ -13,6 +18,11 @@ import {
 import { HoverCard } from '@canopy/ui-shared/components';
 import { Button } from '@canopy/ui-shared/components';
 
+/**
+ * Inserts an @-mention pill into the visible composer via the ChatInput
+ * `canopy:insert-file-reference` DOM listener. `kind` marks note / prompt /
+ * attachment mentions for send-time handling (prompt expansion).
+ */
 export function dispatchWorkspaceItemMention(detail: {
   displayPath: string;
   absolutePath: string;
@@ -24,6 +34,13 @@ export function dispatchWorkspaceItemMention(detail: {
   );
 }
 
+/**
+ * Persistent info-icon trigger that carries an item's low-priority metadata —
+ * created date and (in code workspaces) the "from <branch>" origin — in a
+ * hover tooltip instead of consuming inline space. While the origin worktree
+ * exists the branch name is live (renames show through); after deletion it
+ * renders tombstoned (dimmed + strikethrough) so it reads as historical.
+ */
 export function ItemMetaInfo({
   createdAt,
   origin,
@@ -31,6 +48,7 @@ export function ItemMetaInfo({
 }: {
   createdAt: string;
   origin?: WorkspaceItemOrigin;
+  /** Optional extra tooltip line(s) rendered under the created/origin rows. */
   extra?: ReactNode;
 }): JSX.Element {
   const branchLabel =
@@ -80,6 +98,8 @@ export function ItemMetaInfo({
   );
 }
 
+// Compatibility exports keep desktop call sites stable while the pure row
+// action primitives live in the cross-surface display package.
 export {
   InlineDeleteConfirm,
   RowActionButton,
@@ -93,6 +113,7 @@ export { MentionIcon } from '@canopy/ui-shared/icons';
 
 export { PlusMediumIcon as PlusIcon, TrashIcon };
 
+/** Row-level delete-with-confirm state helper shared by the three cards. */
 export function useInlineDelete(onDelete: () => Promise<void>): {
   confirming: boolean;
   deleting: boolean;

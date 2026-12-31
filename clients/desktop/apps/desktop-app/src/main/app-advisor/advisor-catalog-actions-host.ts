@@ -26,10 +26,19 @@ const REFRESH_WAIT_MS = 60_000;
 const REMOVE_MARKETPLACE = 'Remove marketplace';
 const KEEP_MARKETPLACE = 'Keep it';
 
+/**
+ * The main owners behind App Advisor's catalog actions (CAN-6002): the
+ * window's agent and collection IPC owners, the window's marketplace
+ * projection, core.catalog.source.* as the advisor chat for marketplace
+ * writes (the Portal's direct paths for built-in and curated rows), the
+ * publisher skill listing and the local skill suggestions.
+ */
 export function mainAdvisorCatalogActionHost(options: {
   chatId: string;
   idempotencyKey: string;
   getWindow: () => BrowserWindow | null;
+  refreshWaitMs?: number;
+  /** This chat's AskUserQuestion, with each answer's provenance. */
   requestUserAnswers: RequestPersonAnswers;
 }): AdvisorCatalogActionHost {
   const caller = (
@@ -117,8 +126,13 @@ export function mainAdvisorCatalogActionHost(options: {
           keyed,
         )
       ).operationId,
+    // The refresh operation's own end, read in process: the advisor caller
+    // needs no operation-read grant, and a refresh that fails before any
+    // provider status is saved still ends as failed.
     awaitRefresh: async (operationId): Promise<RefreshWait> => {
-      const signal = AbortSignal.timeout(REFRESH_WAIT_MS);
+      const signal = AbortSignal.timeout(
+        options.refreshWaitMs ?? REFRESH_WAIT_MS,
+      );
       try {
         const operation = await getActiveDesktopRuntime().waitForOperation(
           operationId,

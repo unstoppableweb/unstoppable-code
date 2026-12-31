@@ -77,19 +77,45 @@ function isUnavailableError(error: unknown): boolean {
 
 export interface OrganizationRecommendedConnectorsCardProps {
   readonly organizationId: string;
+  /**
+   * When provided, renders these rows without calling the admin endpoint (used
+   * for the read-only member view on Project defaults). When omitted, loads
+   * `organization.settings.recommendedConnectors` independently with its own
+   * loading, error, and retry states so the rest of the page stays usable.
+   */
   readonly items?: readonly OrganizationRecommendedConnector[];
   readonly canEdit: boolean;
+  /**
+   * Whether per-project scope (projects & exclusions) is known for each row.
+   * False for the read-only member view, which shows "Organization default."
+   * instead of claiming every project without knowing exclusions.
+   */
   readonly scopeKnown?: boolean;
+  /** Optional page-level search query (e.g. Integrations' Search connectors). */
   readonly query?: string;
+  /** Starting scope when adding a new recommendation. */
   readonly defaultAddMode?: RecommendedConnectorProjectsMode;
+  /** Called after a dialog save or removal so the host page can sync if needed. */
   readonly onChanged?: () => void;
+  /** Notifies the host page whenever self-loaded items change (e.g. for search counts). */
   readonly onItemsChange?: (
     items: readonly OrganizationRecommendedConnector[] | null,
   ) => void;
+  /**
+   * Optional fallback rendered when self-loading hits an unsupported/older
+   * server (e.g. legacy org-wide controls on Project defaults).
+   */
   readonly unavailableFallback?: ReactNode;
   readonly testId?: string;
 }
 
+/**
+ * Organization-wide and per-project recommended connectors in one Settings
+ * card. Owners and admins see every connector recommended across the
+ * organization and its active, organization-visible projects, pre-select
+ * projects when adding a new recommendation, and edit project scope in place.
+ * Members on Project defaults see organization defaults read-only.
+ */
 export function OrganizationRecommendedConnectorsCard({
   organizationId,
   items: controlledItems,
@@ -193,6 +219,9 @@ export function OrganizationRecommendedConnectorsCard({
 
   const items = selfManaged ? loadedItems : controlledItems;
 
+  // Keep an open removal confirmation synced with refreshed project scope so a
+  // concurrent change (e.g. a newly inheriting project) updates the affected
+  // list before the admin confirms again, or closes if already removed.
   useEffect(() => {
     if (removing === null || items === null) return;
     const latest =

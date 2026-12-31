@@ -88,6 +88,19 @@ import {
   selectAllExclusive,
 } from './pickedFolders';
 
+/**
+ * Shared body of the bulk project import flow (CAN-2439): Claude, Codex,
+ * T3 Code, and OpenCode. The app-wide modal and the onboarding wizard step
+ * both render this panel; the host only decides the chrome around it.
+ *
+ * Phases: `scanning` → `choose` → `importing` → `results`, with `error` for a
+ * failed scan. The flow never blocks the user: the choose, error, and results
+ * phases carry their own "Skip for now" or "Done" exits, and the scanning and
+ * importing phases rely on the host's close button or the wizard's Skip. The
+ * results phase reports each project on its own so one unreadable folder
+ * never hides what did succeed.
+ */
+
 export type ImportProjectsPhase =
   | 'scanning'
   | 'choose'
@@ -97,10 +110,12 @@ export type ImportProjectsPhase =
 
 export interface ImportProjectsPanelProps {
   providers?: ExternalProjectProvider[];
+  /** Compact chrome for the onboarding wizard body. */
   embedded?: boolean;
   onSkip: () => void;
   onDone: () => void;
   onPhaseChange?: (phase: ImportProjectsPhase) => void;
+  /** Where the hosting modal was opened from, for import telemetry. */
   modalEntry?: ImportProjectsSource;
 }
 
@@ -120,6 +135,8 @@ function isEligible(candidate: ExternalProjectCandidate): boolean {
 function defaultSelection(
   candidates: ExternalProjectCandidate[],
 ): SelectionState {
+  // Repositories found in a picked folder start selected; the folder holding
+  // them, or one whose scan is uncertain, waits for an explicit choice.
   const selected = reconcileSelection(
     candidates.map((candidate) => candidate.id),
     candidates,
@@ -129,6 +146,8 @@ function defaultSelection(
   const chats = new Set<string>();
   for (const candidate of candidates) {
     if (!selected.has(candidate.id)) continue;
+    // Chats follow the row: only a selected project defaults to importing
+    // them, so no row ever shows chats checked while the project is not.
     if (candidate.importableSessionCount > 0) chats.add(candidate.id);
   }
   return { selected, chats, explicitlySelected: new Set() };
@@ -219,6 +238,8 @@ export function ImportProjectsPanel({
   const [pluginsAdded, setPluginsAdded] = useState(false);
   const [pluginsBusy, setPluginsBusy] = useState(false);
   const [pluginsError, setPluginsError] = useState<string | null>(null);
+  // The tools found on this computer, named while the scan runs; null until
+  // the presence check answers (or when it can't).
   const [present, setPresent] = useState<ExternalProjectProvider[] | null>(
     null,
   );
@@ -226,6 +247,7 @@ export function ImportProjectsPanel({
   const scanRequestRef = useRef(0);
   const acceptedCandidatesRef = useRef<ExternalProjectCandidate[] | null>(null);
   const customRootsRef = useRef<string[]>([]);
+  // Telemetry only: this opening's entry, and whether a folder was picked.
   const [entry] = useState(modalEntry);
   const pickedFolderRef = useRef(false);
   const importing = useRef(false);
@@ -281,6 +303,8 @@ export function ImportProjectsPanel({
           const chats = new Set(
             Array.from(current.chats).filter((id) => selected.has(id)),
           );
+          // Keep both explicit opt-ins and opt-outs. Defaults apply only to
+          // new rows, and never displace a retained manual parent selection.
           for (const id of defaults.selected) {
             if (
               known.has(id) ||
@@ -311,6 +335,7 @@ export function ImportProjectsPanel({
 
   useEffect(() => {
     void runScan([]);
+    // Initial scan only; rescans are user-triggered.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -329,6 +354,9 @@ export function ImportProjectsPanel({
     };
   }, []);
 
+  // Subscribed for the panel's lifetime, not just the importing phase: the
+  // import IPC fires in the same tick as the phase change, so a phase-gated
+  // subscription could miss the first progress events.
   useEffect(
     () =>
       window.api.externalProjects.onImportProgress((event) => {
@@ -341,6 +369,7 @@ export function ImportProjectsPanel({
   const candidates = useMemo(() => scan?.candidates ?? [], [scan]);
   const eligible = useMemo(() => candidates.filter(isEligible), [candidates]);
   const selectedCount = selection.selected.size;
+  // Select all skips folders holding repositories and uncertain picks.
   const bulk = useMemo(() => bulkSelection(eligible), [eligible]);
   const allEligibleSelected =
     bulk.size > 0 && Array.from(bulk).every((id) => selection.selected.has(id));
@@ -356,6 +385,7 @@ export function ImportProjectsPanel({
         chats.delete(id);
         explicitlySelected.delete(id);
       } else {
+        // A folder and the repositories found in it are exclusive.
         for (const conflict of conflictingIds(id, candidates)) {
           selected.delete(conflict);
           chats.delete(conflict);
@@ -363,6 +393,8 @@ export function ImportProjectsPanel({
         }
         selected.add(id);
         explicitlySelected.add(id);
+        // Selecting a project opts its chats in by default, as the initial
+        // selection does; the chats checkbox stays available to opt out.
         if ((candidate?.importableSessionCount ?? 0) > 0) chats.add(id);
       }
       return { selected, chats, explicitlySelected };
@@ -465,6 +497,9 @@ export function ImportProjectsPanel({
     }
     tracking.settle(response);
 
+    // A retry only carries the retried ids. Record the import response before
+    // follow-through so a reload or navigation failure cannot hide successes
+    // or invite the user to import the same project again.
     if (mountedRef.current) {
       setResults((current) => {
         const byId = new Map(
@@ -484,6 +519,8 @@ export function ImportProjectsPanel({
       setPhase('results');
     }
 
+    // Durable follow-through must not depend on this panel still being
+    // mounted, since the wizard can move on while the import is in flight.
     const firstImported = response.results.find(
       (result) => result.status === 'imported' && result.workspaceId,
     );
@@ -515,6 +552,8 @@ export function ImportProjectsPanel({
     try {
       const prefs = await window.api.loadPreferences();
       if (prefs.__error) {
+        // A degraded read resolves with defaults; merging those and saving
+        // would replace the user's real plugin list with an empty one.
         setPluginsError('Preferences could not be read. Try again.');
         return;
       }
@@ -555,6 +594,7 @@ export function ImportProjectsPanel({
 
   const nothingToImport = phase === 'choose' && eligible.length === 0;
   const detectedPlugins = scan?.detectedPlugins ?? [];
+  // What this opening searches: the host's provider filter, else every tool.
   const searched = providers ?? IMPORT_SOURCE_ORDER;
   const searchedPresent = (present ?? []).filter((provider) =>
     searched.includes(provider),
@@ -645,6 +685,7 @@ export function ImportProjectsPanel({
   if (phase === 'results') {
     const imported = results.filter((result) => result.status === 'imported');
     const failed = results.filter((result) => result.status === 'failed');
+    // Partial chat failures on an otherwise-added project are retryable too.
     const retryable = results.filter((result) => result.retryable);
     return (
       <div className={wrapperClass} data-testid="import-projects-results">
@@ -811,7 +852,8 @@ export function ImportProjectsPanel({
           <p className="text-s fg-primary">
             {candidates.length === 0
               ? found.length === 0
-                ? `No ${sourceData(importSourcesLabel(searched))} found on this computer.`
+                ? // Nothing found: names what was searched for.
+                  `No ${sourceData(importSourcesLabel(searched))} found on this computer.`
                 : `No ${sourceProjects(importSourcesLabel(found))} found on this computer.`
               : `Everything found is already in ${brandText.appName}.`}
           </p>
@@ -899,6 +941,7 @@ export function ImportProjectsPanel({
               isDirectPick(candidate) && candidate.kind === 'folder';
             const contained = containedRepositoriesLabel(candidate);
             const linked = candidate.linkedWorktreePaths.length;
+            // One line of plain facts; the checkbox for chats sits at its end.
             const meta = [
               kindLabel,
               ...(pickedFolder ? [PLAIN_FOLDER_DETAIL] : []),
@@ -998,6 +1041,7 @@ export function ImportProjectsPanel({
                         <p className="text-2xs fg-tertiary">
                           {explainsHistory ? (
                             <Tooltip label={HISTORY_ONLY_EXPLANATION}>
+                              {/* Focusable so the explanation reaches the keyboard too. */}
                               <span
                                 tabIndex={0}
                                 className="focus-ring"
@@ -1043,6 +1087,7 @@ export function ImportProjectsPanel({
                                 className="flex min-w-0 items-center gap-2"
                                 data-history-only={chat.historyOnly}
                               >
+                                {/* Session titles fall back to the first prompt's text. */}
                                 <span
                                   className={`min-w-0 flex-1 truncate ${POSTHOG_REPLAY_BLOCK_CLASS}`}
                                 >

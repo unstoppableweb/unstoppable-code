@@ -22,15 +22,19 @@ export interface SubagentDetailsGridProps {
   readonly ancestors: readonly SubagentNode[];
   readonly executionMode?: 'foreground' | 'background';
   readonly worktree?: SubagentWorktreeSummaryState;
+  /** The Cost section body; when set, Setup drops its Usage row. */
   readonly cost?: ReactNode;
   readonly onOpenLineage: (target: SubagentLineageTarget) => void;
   readonly onShowChanges?: () => void;
   readonly onOpenWorkflow?: (runId: string) => void;
+  /** Tallest the details may grow before they scroll, in pixels. */
   readonly maxHeight?: number;
 }
 
+/** Details height cap when the host has not measured its panel yet. */
 const DEFAULT_DETAILS_MAX_HEIGHT = 256;
 
+/** Setup and Lineage with optional Worktree or Workflow details. */
 export function SubagentDetailsGrid({
   layout,
   tree,
@@ -46,6 +50,7 @@ export function SubagentDetailsGrid({
 }: SubagentDetailsGridProps): JSX.Element {
   const showWorkflow = node.kind === 'workflow-agent';
   const showWorktree = !showWorkflow && worktree !== undefined;
+  // Cost takes a column after Setup; Worktree or Workflow adds the final column.
   const costColumn = cost === undefined ? '' : ' minmax(0, 1fr)';
   const columns =
     showWorkflow || showWorktree

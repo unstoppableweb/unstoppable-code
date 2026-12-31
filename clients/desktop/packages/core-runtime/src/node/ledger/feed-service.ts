@@ -38,37 +38,75 @@ import { ledgerFeedCompletedCutoff } from '@canopy/protocol/ledger-view';
 import { mapWithConcurrency } from '../concurrency';
 import type { LedgerMirrorReader } from './mirror-contracts';
 
+/*
+ * The global Feed (phase 14, LD03). One search merges disjoint streams, each
+ * newest change first:
+ * - this device's scopes bound to the signed-in account (signed out, only
+ *   those first used signed out), one stream per scope, read through the
+ *   dispatcher as the person, exactly as the Ledger panel reads them;
+ * - the mirror's search of the account's own scopes on its other devices;
+ * - with "Teammates", the mirror's search of teammates' scopes.
+ * The mirror's rows of this device's scopes are dropped: the local stream
+ * holds them, at their latest revision and with how they sync.
+ *
+ * Each stream pages through its own snapshot, so the merge never drops or
+ * repeats an entry. Its position lives in a session held here, in memory
+ * only, which a page's cursor names; nothing remote is ever written to disk.
+ * First pages are cached for 30 seconds per account and query, and any local
+ * change drops the cache.
+ */
+
+/** Rows in one page of the Feed, matching the Ledger's default page. */
 export const LEDGER_FEED_PAGE_SIZE = 30;
+/** How long a first page is served from the cache. */
 export const LEDGER_FEED_CACHE_TTL_MS = 30_000;
+/** First pages kept in the cache, across queries and accounts. */
 export const LEDGER_FEED_CACHE_MAX = 50;
+/** Searches whose next pages can still be read. */
 const SESSIONS_MAX = 20;
+/** Stream reads one page may make before it settles for what it has. */
 const READS_PER_PAGE_MAX = 64;
+/** A Feed work response stays bounded even when a device has many scopes. */
 export const LEDGER_FEED_WORK_ROW_MAX = 1_000;
+/** Scopes whose names and hosts one work page reads at once. */
 const WORK_CONTEXT_CONCURRENCY = 8;
 
+/** Who the Feed reads for. */
 export type LedgerFeedAccount =
   | { readonly kind: 'signed_in'; readonly accountId: string }
   | { readonly kind: 'signed_out' }
+  /** The account could not be read: nothing is assumed about it. */
   | { readonly kind: 'unknown' };
 
+/** One of this device's live scopes, as the Feed selects them. */
 export interface LedgerFeedLocalScope {
   readonly ledgerId: string;
+  /** The account the scope was first used under; null when signed out. */
   readonly accountId: string | null;
   readonly container: LedgerContainer;
+  /**
+   * The container incarnation's creation time, as the Ledger store records
+   * it. An archived container is gone from its registry, so the Feed reads
+   * its scope by this incarnation instead.
+   */
   readonly containerCreatedAt: string;
   readonly archived: boolean;
+  /** The registry lifecycle state, when the host can provide it. */
   readonly lifecycleState?: 'active' | 'archived' | 'retirement_pending';
 }
 
+/** The container incarnation a Feed read of this device's scope binds to. */
 export interface LedgerFeedScopeIncarnation {
   readonly container: LedgerContainer;
   readonly containerCreatedAt: string;
 }
 
+/** A rollup batch's binding scope; a global Ledger's view scope names it. */
 export interface LedgerFeedRollupsIncarnation extends LedgerFeedScopeIncarnation {
   readonly ledgerId: string;
 }
 
+/** Reads one page of one local scope as the person using the Feed. */
 export type LedgerFeedScopeSearch = (
   scope: LedgerViewScope,
   params: LedgerEntriesSearchParams,
@@ -78,40 +116,49 @@ export type LedgerFeedScopeSearch = (
 export interface LedgerFeedWorkContext {
   readonly projectName: string | null;
   readonly taskName: string | null;
+  /** Most recently active chat in the task scope, when one is available. */
   readonly mostRecentChatId: string | null;
   readonly actors: readonly LedgerActorLabel[];
   readonly actorHosts: Readonly<Record<string, LedgerViewActorHost>>;
 }
 
+/** Reads this-device names and actor display/host metadata without writes. */
 export type LedgerFeedWorkContextReader = (
   scope: LedgerFeedLocalScope,
   actorIds: readonly string[],
 ) => Promise<LedgerFeedWorkContext>;
 
+/** The main-process bridge to `core.ledger.rollups.list`. */
 export interface LedgerFeedWorkCall {
   readonly listRollups: (
     params: LedgerRollupsListParams,
+    /** The batch's first scope, which binds the person's caller. */
     incarnation: LedgerFeedRollupsIncarnation,
   ) => Promise<LedgerViewResult<LedgerRollupsListResult>>;
 }
 
 export interface LedgerFeedServiceOptions {
   readonly readAccount: () => Promise<LedgerFeedAccount>;
+  /** This device's scopes, retiring ones excluded. */
   readonly listScopes: () => Promise<readonly LedgerFeedLocalScope[]>;
+  /** The work scope that shows a ledger. */
   readonly viewScope: (
     container: LedgerContainer,
     ledgerId: string,
   ) => LedgerViewScope;
   readonly mirror: LedgerMirrorReader;
+  /** Main-process registries and read-only actor directory for work rows. */
   readonly readWorkContext?: LedgerFeedWorkContextReader;
   readonly now?: () => number;
   readonly newSessionId?: () => string;
 }
 
+/** What one search request may use, beside the session it continues. */
 interface FeedCall {
   readonly searchScope: LedgerFeedScopeSearch;
 }
 
+/** Where a row sits in the Feed's order. */
 interface SortKey {
   readonly updatedAt: string;
   readonly entryId: string;
@@ -124,16 +171,25 @@ type StreamRead =
       readonly actors: readonly LedgerActorLabel[];
       readonly nextCursor: string | null;
       readonly hasMore: boolean;
+      /** The last row the read returned, kept or not. */
       readonly floor: SortKey | null;
     }
+  /** The stream's snapshot is gone: the whole search starts over. */
   | { readonly kind: 'expired' }
+  /** The stream has nothing more to give, for a reason the page notes. */
   | { readonly kind: 'ended'; readonly notice: LedgerFeedNotice | null }
   | { readonly kind: 'failed'; readonly result: LedgerViewResult<never> };
 
 interface FeedStream {
+  /** Fetched rows not yet served, newest change first. */
   buffer: LedgerFeedRow[];
   cursor: string | null;
   exhausted: boolean;
+  /**
+   * No row the stream has yet to give is newer than this: once it runs dry,
+   * it holds back only rows it could still beat. The mirror's rows of this
+   * device's scopes are dropped, so a page of them leaves the stream dry.
+   */
   floor: SortKey | null;
   readonly read: (cursor: string | null, call: FeedCall) => Promise<StreamRead>;
 }
@@ -145,8 +201,11 @@ interface FeedSession {
   readonly streams: readonly FeedStream[];
   readonly actors: Map<string, LedgerActorLabel>;
   notice: LedgerFeedNotice | null;
+  /** The number of the page the next request continues with. */
   nextPage: number;
+  /** The last page served, for a retry of its request. */
   last: { readonly page: number; readonly value: LedgerFeedPage } | null;
+  /** Pages of one session are served one at a time. */
   queue: Promise<unknown>;
 }
 
@@ -180,6 +239,7 @@ const INVALID_SEARCH: LedgerViewResult<never> = {
   message: 'Invalid Feed search.',
 };
 
+/** A reply that came back after another account signed in. */
 const ACCOUNT_CHANGED: LedgerViewResult<never> = {
   status: 'error',
   reason: 'CURSOR_EXPIRED',
@@ -207,6 +267,7 @@ function keyOf(entry: {
   return { updatedAt: entry.updatedAt, entryId: entry.entryId };
 }
 
+/** Newest change first: later `updatedAt`, then the larger entry ID. */
 function isNewer(left: SortKey, right: SortKey): boolean {
   const leftTime = Date.parse(left.updatedAt);
   const rightTime = Date.parse(right.updatedAt);
@@ -214,6 +275,7 @@ function isNewer(left: SortKey, right: SortKey): boolean {
   return left.entryId > right.entryId;
 }
 
+/** The last of a page's rows, as the stream's floor. */
 function floorOf(
   entries: ReadonlyArray<{
     readonly updatedAt: string;
@@ -237,6 +299,10 @@ function newestStream(streams: readonly FeedStream[]): FeedStream | null {
   return newest;
 }
 
+/**
+ * Streams that ran dry and must be read before `head` can be served: those
+ * whose next row could still be newer than it.
+ */
 function blockingStreams(
   streams: readonly FeedStream[],
   head: LedgerFeedRow | undefined,
@@ -251,6 +317,7 @@ function blockingStreams(
   );
 }
 
+/** The cache's key for a first page: the query, its filters sorted. */
 function queryKey(request: LedgerFeedRequest): string {
   const { filters } = request;
   return JSON.stringify([
@@ -269,6 +336,7 @@ function queryKey(request: LedgerFeedRequest): string {
   ]);
 }
 
+/** A cursor this service issued: its session and page. */
 function parseCursor(
   cursor: string,
 ): { readonly sessionId: string; readonly page: number } | null {
@@ -296,6 +364,10 @@ export class LedgerFeedService {
     this.options = options;
   }
 
+  /**
+   * One page of the Feed. A request without a cursor starts a search, served
+   * from the cache while it is fresh unless `refresh` asks otherwise.
+   */
   async search(
     request: LedgerFeedRequest,
     call: FeedCall,
@@ -350,6 +422,11 @@ export class LedgerFeedService {
     return result;
   }
 
+  /**
+   * Reads this device's active-scope rollups for the Feed Operations table.
+   * The caller supplies the already-authorized dispatcher bridge; this
+   * method only batches existing `core.ledger.rollups.list` reads.
+   */
   async listWork(
     request: LedgerFeedWorkRequest,
     call: LedgerFeedWorkCall,
@@ -401,6 +478,8 @@ export class LedgerFeedService {
       );
       if (!(await this.isSignedIn(accountKey))) return ACCOUNT_CHANGED;
 
+      // A write/sync event that landed while the read was in flight must not
+      // let that now-stale result repopulate either cache.
       if (cacheRevision === this.cacheRevision) {
         this.workCache.delete(key);
         this.workCache.set(key, { at: this.now(), page: value });
@@ -538,6 +617,8 @@ export class LedgerFeedService {
     const actorHosts: Record<string, LedgerViewActorHost> = {};
     const scopeGroups = Array.from(byLedger.values());
     const readWorkContext = this.options.readWorkContext;
+    // Names and hosts decorate rows; a scope whose context cannot be read
+    // still shows its rows, unnamed and without live state.
     const contexts =
       readWorkContext === undefined
         ? scopeGroups.map((): LedgerFeedWorkContext => EMPTY_WORK_CONTEXT)
@@ -602,6 +683,10 @@ export class LedgerFeedService {
     };
   }
 
+  /**
+   * A row of another device or a teammate, with a page of its history, read
+   * from the mirror. Changes to it are made on the device that owns it.
+   */
   async getEntry(
     request: LedgerFeedEntryRequest,
   ): Promise<LedgerViewResult<LedgerViewEntry>> {
@@ -631,6 +716,7 @@ export class LedgerFeedService {
       account.accountId,
     );
     if (!read.ok) {
+      // Another account signed in meanwhile: it may not see this entry.
       return read.failure === 'not_found' || read.failure === 'account_changed'
         ? ENTRY_NOT_AVAILABLE
         : {
@@ -639,12 +725,18 @@ export class LedgerFeedService {
             message: "Couldn't load this entry. Try again.",
           };
     }
+    // A reply that came back after another account signed in is not shown.
     if (!(await this.isSignedIn(accountKeyOf(account)))) {
       return ENTRY_NOT_AVAILABLE;
     }
     return { status: 'ok', value: ledgerViewEntryFromMirror(read.value) };
   }
 
+  /**
+   * The newest first page, for a look at whether anything changed. The
+   * search is not kept and the cache is not touched, so a look never
+   * displaces a search a list is paging; its page has no cursor.
+   */
   private async peek(
     request: LedgerFeedRequest,
     account: Exclude<LedgerFeedAccount, { kind: 'unknown' }>,
@@ -662,6 +754,11 @@ export class LedgerFeedService {
       : result;
   }
 
+  /**
+   * A reply for the account its request started under, while that account
+   * is still the one signed in. Otherwise the reply is dropped with the
+   * search it came from, so another account never sees it (LD02).
+   */
   private async settled(
     accountKey: string,
     result: LedgerViewResult<LedgerFeedPage>,
@@ -674,11 +771,13 @@ export class LedgerFeedService {
     return ACCOUNT_CHANGED;
   }
 
+  /** Whether the account of `accountKey` is still the one signed in. */
   private async isSignedIn(accountKey: string): Promise<boolean> {
     const account = await this.readAccount();
     return account !== null && accountKeyOf(account) === accountKey;
   }
 
+  /** A local change: cached first pages may no longer be the newest. */
   invalidate(): void {
     this.cacheRevision += 1;
     this.cache.clear();
@@ -689,6 +788,7 @@ export class LedgerFeedService {
     return (this.options.now ?? Date.now)();
   }
 
+  /** The account, or null when it cannot be read. */
   private async readAccount(): Promise<Exclude<
     LedgerFeedAccount,
     { kind: 'unknown' }
@@ -702,6 +802,10 @@ export class LedgerFeedService {
     return account.kind === 'unknown' ? null : account;
   }
 
+  /**
+   * Whether a cached first page's next page can still be read: its search
+   * is kept, and has not moved past page 2.
+   */
   private isContinuable(page: LedgerFeedPage): boolean {
     if (page.nextCursor === null) return true;
     const parsed = parseCursor(page.nextCursor);
@@ -722,6 +826,7 @@ export class LedgerFeedService {
     const parsed = parseCursor(cursor);
     const session =
       parsed === null ? undefined : this.sessions.get(parsed.sessionId);
+    // A cursor of another account, or one past its lifetime, is refused.
     if (
       parsed === null ||
       session === undefined ||
@@ -773,6 +878,7 @@ export class LedgerFeedService {
       account.kind === 'signed_in' &&
       request.audience !== 'this_device'
     ) {
+      // The local stream holds every scope this device has.
       const local = new Set(scopes.map((scope) => scope.ledgerId));
       const audiences: LedgerMirrorAudience[] =
         request.audience === 'teammates' ? ['mine', 'teammates'] : ['mine'];
@@ -805,6 +911,7 @@ export class LedgerFeedService {
     return session;
   }
 
+  /** Keeps a search so its next pages can be read, dropping the oldest. */
   private keepSession(session: FeedSession): void {
     this.sessions.set(session.id, session);
     while (this.sessions.size > SESSIONS_MAX) {
@@ -839,13 +946,15 @@ export class LedgerFeedService {
         if (result.status !== 'ok') return localFailure(result);
         return {
           kind: 'page',
-          rows: result.value.entries.map((entry): LedgerFeedRow => ({
-            entry,
-            ledgerId: scope.ledgerId,
-            scopeKind: scope.container.kind,
-            scopeArchived: scope.archived,
-            origin: { kind: 'this_device', scope: viewScope },
-          })),
+          rows: result.value.entries.map(
+            (entry): LedgerFeedRow => ({
+              entry,
+              ledgerId: scope.ledgerId,
+              scopeKind: scope.container.kind,
+              scopeArchived: scope.archived,
+              origin: { kind: 'this_device', scope: viewScope },
+            }),
+          ),
           actors: result.value.actors ?? [],
           nextCursor: result.value.nextCursor,
           hasMore: result.value.hasMore,
@@ -855,6 +964,7 @@ export class LedgerFeedService {
     };
   }
 
+  /** A mirror search, read only as the account the search started with. */
   private mirrorStream(
     audience: LedgerMirrorAudience,
     search: LedgerFeedSearchFilters & {
@@ -879,6 +989,8 @@ export class LedgerFeedService {
         };
         const read = await this.options.mirror.search(request, accountId);
         if (!read.ok) {
+          // Another account signed in meanwhile: this search is over, and
+          // nothing of the other account's is read for it.
           return read.failure === 'expired' ||
             read.failure === 'account_changed'
             ? { kind: 'expired' }
@@ -892,12 +1004,14 @@ export class LedgerFeedService {
           actors: read.value.actors.map(ledgerActorLabelFromMirror),
           nextCursor: read.value.nextCursor,
           hasMore: read.value.hasMore,
+          // Rows of this device's scopes count too: the stream is past them.
           floor: floorOf(read.value.entries),
         };
       },
     };
   }
 
+  /** Serves page `page` of a session, one page of a session at a time. */
   private servePage(
     session: FeedSession,
     page: number,
@@ -905,6 +1019,7 @@ export class LedgerFeedService {
   ): Promise<LedgerViewResult<LedgerFeedPage>> {
     const served = session.queue.then(
       (): Promise<LedgerViewResult<LedgerFeedPage>> => {
+        // A retry of the last page gets the same page back.
         if (session.last !== null && page === session.last.page) {
           return Promise.resolve({ status: 'ok', value: session.last.value });
         }
@@ -942,11 +1057,18 @@ export class LedgerFeedService {
     return { status: 'ok', value };
   }
 
+  /**
+   * Takes up to a page of rows, newest change first, reading each stream
+   * again as it runs dry. A page reads a bounded number of times; a short
+   * page is fine, since the next one continues where it stopped.
+   */
   private async mergeRows(
     session: FeedSession,
     call: FeedCall,
   ): Promise<LedgerViewResult<LedgerFeedRow[]>> {
     const rows: LedgerFeedRow[] = [];
+    // The stream each row came from: a page that fails puts its rows back,
+    // so retrying it serves the same rows.
     const sources: FeedStream[] = [];
     let reads = 0;
     while (rows.length < LEDGER_FEED_PAGE_SIZE) {
@@ -971,6 +1093,7 @@ export class LedgerFeedService {
     return { status: 'ok', value: rows };
   }
 
+  /** Reads the next page of each stream that ran dry, all at once. */
   private async fill(
     session: FeedSession,
     streams: readonly FeedStream[],
@@ -1009,6 +1132,8 @@ export class LedgerFeedService {
 
 function isOlderCompletedWork(item: LedgerRollupItem, cutoff: number): boolean {
   if (item.status !== 'COMPLETED' && item.status !== 'FAILED') return false;
+  // Every open entry under it counts, an open parent task with done
+  // subtasks included, not only open leaves.
   const openLeaves =
     (item.leafCounts.TODO ?? 0) +
     (item.leafCounts.IN_PROGRESS ?? 0) +
@@ -1057,6 +1182,7 @@ function compareWorkRows(
   return left.item.entryId < right.item.entryId ? -1 : 1;
 }
 
+/** Returns a failed page's rows to the heads of the streams they came from. */
 function putBack(
   rows: readonly LedgerFeedRow[],
   sources: readonly FeedStream[],
@@ -1068,10 +1194,12 @@ function putBack(
   }
 }
 
+/** What a local scope's failed read means for the whole search. */
 function localFailure(
   result: Exclude<LedgerViewResult<unknown>, { status: 'ok' }>,
 ): StreamRead {
   if (result.status === 'unavailable') {
+    // A scope that went away meanwhile simply has nothing more to show.
     return result.reason === 'no_scope'
       ? { kind: 'ended', notice: null }
       : { kind: 'failed', result };
@@ -1087,6 +1215,7 @@ function localFailure(
   }
 }
 
+/** Labels of the actors a page's rows name. */
 function actorsOf(
   rows: readonly LedgerFeedRow[],
   known: ReadonlyMap<string, LedgerActorLabel>,

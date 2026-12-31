@@ -9,7 +9,10 @@ import {
 } from '@canopy/core-platform';
 import type { FileIndexingPreferences } from '@canopy/protocol/file-indexing';
 
-export type { FileGlobMatcher } from '@canopy/core-runtime/node';
+export {
+  hasGitPathSegment,
+  type FileGlobMatcher,
+} from '@canopy/core-runtime/node';
 
 export function buildFileGlobMatcher(
   preferences: FileIndexingPreferences,

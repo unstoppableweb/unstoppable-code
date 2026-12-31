@@ -17,7 +17,9 @@ import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
+/** Where Work Entry chats live; defaults to Electron main's Work Entry registry. */
 export interface CoreChatLocateHost {
+  /** The Work Entry workspace id a request names, or null when it has no Work Entries. */
   workEntryWorkspace(workspaceId: string): string | null;
   locate(
     workspaceId: string,
@@ -33,12 +35,13 @@ export function createDesktopChatLocateHost(): CoreChatLocateHost {
       return isCoworkWorkspace(resolved) ? resolved : null;
     },
     locate: async (workspaceId, chatId) => {
-      const { readWorkEntriesFileStrict } =
+      // Lazy: keeps the Work Entry registry's graph off startup.
+      const { readWorkEntriesFileStrict, resolveWorkEntryForChat } =
         await import('../lib/cowork-work-entries');
-      const { findWorkEntryForChat } =
-        await import('../lib/work-entry-chat-owner');
+      // The resolver reads the registry leniently, as empty when unreadable;
+      // an unreadable registry must fail here instead of reading as a miss.
       await readWorkEntriesFileStrict(workspaceId);
-      return findWorkEntryForChat(workspaceId, chatId);
+      return resolveWorkEntryForChat(workspaceId, chatId);
     },
   };
 }

@@ -1,4 +1,6 @@
 import type * as GitProvisioningFixture from '../../__tests__/fixtures/git-provisioning';
+// Repository creation and cleanup run on core-daemon; this suite has no
+// daemon, so it keeps the local Git shim (git-worktree-golden covers the worker).
 jest.mock('../../canopy-runtime/daemon-git-provisioning-route', () =>
   jest.requireActual<typeof GitProvisioningFixture>(
     '../../__tests__/fixtures/git-provisioning',
@@ -15,7 +17,6 @@ import { refuseAbandonedWorktreeCreation } from '@canopy/desktop-shared/node/w5-
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
 import { W5_UNREACHABLE_READ_MESSAGE } from '@canopy/core-runtime/node/w5/file-store';
 import { toAppError } from '@canopy/protocol/app-errors';
-import { FETCH_TIMEOUT_MS } from '@canopy/core-platform/git-write/host';
 import {
   startPolling,
   stopPolling,
@@ -31,6 +32,10 @@ import type * as CompiledOwnership from '@canopy/core-runtime/storage/storage-ow
 import type * as CreationRecoveryInspect from '@canopy/core-runtime/node/worktree/creation-recovery-inspect';
 import type * as WorktreeCreateRecovery from '../worktree-create-recovery';
 
+// Keep the real worker, PTY and cwd resolver; isolate host accounting and shell
+// configuration from the developer's environment.
+// The in-process preferences store under legacy rows, as a build before the
+// flip has them; the compiled rows make the daemon the writer (CAN-8422).
 jest.mock('@canopy/core-runtime/storage/storage-ownership.generated', () => {
   const actual = jest.requireActual<typeof CompiledOwnership>(
     '@canopy/core-runtime/storage/storage-ownership.generated',
@@ -88,11 +93,16 @@ import type { W5KeyedOperationInput } from '@canopy/core-runtime/node/w5/keyed-o
 import { z } from 'zod';
 jest.mock('node:worker_threads', () =>
   jest
-    .requireActual<typeof IdentityTestHost>(
-      '@canopy/desktop-shared/node/w5-routed-writes/__tests__/fixtures/w5-test-commit-log-host',
-    )
+    .requireActual<
+      typeof IdentityTestHost
+    >('@canopy/desktop-shared/node/w5-routed-writes/__tests__/fixtures/w5-test-commit-log-host')
     .createTsxWorkerThreads(),
 );
+// CAN-3810: round trips through the worktree creation boundary with real Git
+// and the real workspace persistence on a temporary data dir. Each create is
+// read back from `worktrees.json`: the persisted row, projected to the typed
+// creation record, must equal the outcome the boundary returned, and the Git
+// checkout must match the requested branch.
 jest.mock('../../observability', () => ({
   getObservabilityService: jest.fn(() => ({
     recordAppDiagnostic: jest.fn(),
@@ -106,17 +116,14 @@ jest.mock('../code-graph-eager-seed', () => ({
   eagerSeedNewWorktreeCodeGraph: jest.fn(() => Promise.resolve()),
 }));
 
-import { isArchivedWorkspaceOperationLockHeld } from '../archived-containers';
-import { eagerSeedNewWorktreeCodeGraph } from '../code-graph-eager-seed';
-import { executeArchiveIoRequest } from '../../archive/desktop-archive-io-engine';
+import { executeArchiveIoRequest } from '../../archive/archive-io-engine';
 import {
   captureArchivedContainerGitState,
   setArchivedContainerGitIoExecutorForTests,
 } from '../archived-container-git';
 import { markWorkspaceTargetRemovalPending } from '../workspace-target-exclusion';
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { canonicalizePossiblyMissingPath } from '@canopy/core-runtime/node/git/worktree-registration-removal';
+import { existsSync, realpathSync } from 'node:fs';
+import { canonicalizePossiblyMissingPath } from '../worktree-registration-removal';
 import { registerWorkspaceTypes } from '../workspace-registry';
 import { spawnTerminalForRenderer } from '../../services/terminal-service';
 import {
@@ -136,25 +143,19 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import * as worktreeGit from '../git';
-import { readBranchFactsAfterFetch } from '../worktree-create-ports';
 import * as workspacePersistence from '../workspace-persistence';
 import * as worktreeGitSetup from '../worktree-git-setup';
 import * as adhocMultiRepoWorkspaces from '../adhoc-multi-repo-workspaces';
-import * as workerGitWorktreeAdapter from '../../canopy-runtime/worker-git-worktree-adapter';
 import * as worktreeCreationDecisionPort from '../worktree-creation-decision-port';
 import { isWorktreeSetupCancellationRequested } from '../worktree-setup-cancellation';
 import { createGitBranch } from '@canopy/core-runtime/node/git';
 import path from 'node:path';
-import { inspect } from 'node:util';
 import { AutomationsService } from '../../automations/service';
-import { whenRollbackDisabledLoaded } from '../../automations/schedule-fail-closed-hold';
-import { PIPELINE_TARGET_NEW_WORKTREE_COWORK_ERROR } from '@canopy/desktop-shared/lib/automation-pipeline-target';
 import {
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
-  type AutomationPipelineTarget,
-  type ChatStateSnapshot,
   type WorktreeData,
   type WorkspaceConfigFile,
+  type WorkspaceReadinessIssue,
 } from '@canopy/desktop-shared/types';
 import {
   worktreeIdForSavedReference,
@@ -168,7 +169,6 @@ import {
   CoreWorktreeCreateResultSchema,
 } from '@canopy/protocol/canopy-core/core';
 import { W5RecoveryReasonSchema } from '@canopy/protocol/remote-control/shell';
-import { CanopyClientError } from '@canopy/core-client';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { toCoreLifecycleWireError } from '@canopy/core-runtime/node/workspace/lifecycle-wire-errors';
 import { toW5RecordWireError } from '@canopy/core-runtime/node/w5/record-port/authority';
@@ -188,6 +188,7 @@ import {
 } from '@canopy/core-runtime/node/w5/stored-outcome-projection';
 import {
   getSidebarItemGroupsFilePath,
+  getArchivedContainerManifestPath,
   getW5DestructiveLifecycleDir,
   getWorkspaceConfigPath,
   getWorkspaceIndexFilePath,
@@ -206,7 +207,10 @@ import {
   writeWorkspaceWorktrees,
 } from '../workspace-persistence';
 import { W5AuthorityUnreachableError } from '../w5-file-store';
-import { inspectWorktreeCreationRecovery } from '../worktree-create-recovery';
+import {
+  inspectWorktreeCreationRecovery,
+  repairOrphanedWorktreeRegistration,
+} from '../worktree-create-recovery';
 import { initializeSidebarItemGroups } from '../../services/sidebar-item-groups-service';
 import {
   clearCachedGitExecutablePath,
@@ -215,14 +219,6 @@ import {
 } from '../git-executable';
 import { ANIMAL_NAMES, getWorktreeIdClaimPrefix } from '../animals';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
-import { setDaemonChatWorkSourceForTests } from '../../canopy-runtime/daemon-chat-work';
-import * as chatSessions from '../../canopy-runtime/daemon-chat-sessions-route';
-import { desktopChatReader } from '../../canopy-runtime/desktop-runtime-identity';
-import * as electronDaemonAccess from '../../canopy-runtime/electron-daemon-access';
-import { getElectronDaemonHealth } from '../../canopy-runtime/electron-daemon-health';
-import * as daemonRuntimeClient from '../../canopy-runtime/electron-daemon-runtime-client';
-import * as cloudAccountStore from '../canopy-cloud-account-store';
-import { importChatSessionInDaemon } from '../daemon-chat-transfer-route';
 import {
   createWorktreeFromSelection,
   projectWorktreeCreationRecord,
@@ -257,6 +253,10 @@ const MULTI = 'multi';
 const WORKTREE_UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
+/**
+ * The metadata directories of new worktrees in `workspaceId`: each is keyed by
+ * the worktree's UUID, never by its (claimed) name.
+ */
 async function uuidMetadataDirs(workspaceId: string): Promise<string[]> {
   const entries = await readdir(getWorktreeDataRootDir(workspaceId)).catch(
     (error: unknown) => {
@@ -283,6 +283,7 @@ async function registeredWorktrees(repo: string): Promise<string[]> {
   );
 }
 
+/** A clone of a bare origin with `main` and `develop`, both pushed. */
 function createRepository(root: string, name: string): string {
   const origin = path.join(root, `${name}.git`);
   const work = path.join(root, name);
@@ -307,6 +308,7 @@ async function writeJson(filePath: string, value: unknown): Promise<void> {
   await writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+/** Saves the preference and waits for its last-good backup to land. */
 async function setDeleteBranchOnArchive(value: boolean): Promise<void> {
   await writePreferencesFile({ deleteBranchOnArchive: value });
   await flushPreferencesWrites();
@@ -331,6 +333,8 @@ async function expectRecordPersisted(
   expect(persisted.displayName).toMatch(/^[a-z-]+$/);
   expect(persisted.storageKey).toBeUndefined();
   expect(projectWorktreeCreationRecord(persisted)).toEqual(record);
+  // The row on disk carries its identity: later phases key storage by it, so
+  // a create that leaves it to readers would orphan the worktree's data.
   const file: unknown = JSON.parse(
     await readFile(getWorkspaceWorktreesFilePath(workspaceId), 'utf8'),
   );
@@ -340,6 +344,7 @@ async function expectRecordPersisted(
   });
   const worktrees: unknown = expect.arrayContaining([row]);
   expect(file).toMatchObject({ version: 2, worktrees });
+  // Jest's asymmetric matchers are typed as any; expose only their values.
   const present: unknown = expect.anything();
   const rowsWithId: unknown = expect.arrayContaining([
     expect.objectContaining({ id: present }),
@@ -349,6 +354,8 @@ async function expectRecordPersisted(
   ]);
   expect(file).not.toMatchObject({ worktrees: rowsWithId });
   expect(file).not.toMatchObject({ worktrees: rowsWithStorageKey });
+  // Main's row source sees the committed row on the next lookup, so the key
+  // seams resolve a new worktree from its row as soon as it exists.
   expect(worktreeRowFor(workspaceId, record.worktreeId)?.uuid).toBe(
     record.worktreeId,
   );
@@ -361,34 +368,14 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
   let apiRepo: string;
   let webRepo: string;
   let uninstallRowSource: () => void;
+  // Worktree create's Git dispatches on the registered desktop runtime
+  // (CAN-4097 L5-2a).
   let runtime: ReturnType<typeof createDesktopRuntime>;
-  const scheduledSnapshots: { workspaceId: string; worktreeId: string }[] = [];
 
   beforeAll(async () => {
+    // As at main startup: the key seams read rows through this source.
     uninstallRowSource = installDesktopWorktreeRowSource();
-    runtime = createDesktopRuntime({
-      chatStateReadRoute: {
-        route: () => 'daemon',
-        daemon: {
-          snapshot: ({ scope }, attempt) => {
-            attempt.markReached();
-            scheduledSnapshots.push(scope);
-            return Promise.resolve({
-              workspaceId: scope.workspaceId,
-              worktreeId: scope.worktreeId,
-              revision: 0,
-              tabs: { activeTabId: '', items: [] },
-              archives: [],
-              runtimeByChatId: {},
-              queue: [],
-            });
-          },
-          list: jest.fn(),
-          transcriptPage: jest.fn(),
-          transcriptBlocksPage: jest.fn(),
-        },
-      },
-    });
+    runtime = createDesktopRuntime();
     root = await mkdtemp(path.join(os.tmpdir(), 'canopy-worktree-create-'));
     const repos = path.join(root, 'repos');
     await mkdir(repos, { recursive: true });
@@ -405,9 +392,37 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
 
   let closeW5Store: (() => Promise<void>) | undefined;
   let routedStore: W5CommitLogFileStore;
+  let repairCommitFailure: Error | undefined;
+  let afterRepairDecision: (() => Promise<void>) | undefined;
+  let repairDecisions: number;
   let finalDecisionFailure: 'before' | 'after' | 'retry-after' | undefined;
   let finalDecisionAttempts: number;
   let publicationFailure: { afterDispatch: boolean; error: Error } | undefined;
+
+  async function startupOrphan(list: 'absent' | 'empty' = 'empty'): Promise<{
+    config: WorkspaceConfigFile;
+    recovery: NonNullable<WorkspaceReadinessIssue['recovery']>;
+  }> {
+    if (list === 'empty') await writeWorkspaceWorktrees(SINGLE, []);
+    const checkout = getWorktreeDir(SINGLE, 'startup-repair');
+    await mkdir(path.dirname(checkout), { recursive: true });
+    git(singleRepo, [
+      'worktree',
+      'add',
+      '-b',
+      `repair-${path.basename(process.env.CANOPY_DATA_DIR ?? '')}`,
+      checkout,
+      'main',
+    ]);
+    await rm(checkout, { recursive: true });
+    const config = await readWorkspaceConfig(SINGLE);
+    const issues = await inspectWorktreeCreationRecovery(SINGLE, config);
+    const recovery = issues.find(
+      (entry) => entry.recovery?.phase === 'orphan-checkout',
+    )?.recovery;
+    if (!recovery) throw new Error('Missing orphan recovery evidence');
+    return { config, recovery };
+  }
 
   beforeEach(async () => {
     originalDataDir = process.env.CANOPY_DATA_DIR;
@@ -447,33 +462,12 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
         { id: 'web', name: 'web', repoPath: webRepo },
       ],
     });
+    repairCommitFailure = undefined;
+    afterRepairDecision = undefined;
+    repairDecisions = 0;
     finalDecisionFailure = undefined;
     finalDecisionAttempts = 0;
     publicationFailure = undefined;
-    const { createChatScopeDeletion, setChatScopeDeletionForTests } =
-      await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
-    const { createChatScopeRoute } =
-      await import('../../canopy-runtime/daemon-chat-scope-route');
-    const { stubDaemonChatScopeWrite } =
-      await import('../../__tests__/helpers/chat-state-service-fixture');
-    setChatScopeDeletionForTests(
-      createChatScopeDeletion({
-        route: () =>
-          createChatScopeRoute({
-            route: () => 'daemon',
-            workspaceType: (id) =>
-              id === SINGLE
-                ? 'single-repo'
-                : id === MULTI
-                  ? 'multi-repo'
-                  : null,
-            registryComplete: () => true,
-            hasCodeReviewRow: () => false,
-            daemon: stubDaemonChatScopeWrite,
-          }),
-        revokeScopeSecrets: () => Promise.resolve(),
-      }),
-    );
     closeW5Store = await installRoutedW5GoldenStore({
       onStore: (store) => {
         routedStore = store;
@@ -506,7 +500,16 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
               throw new Error(`Lost final decision ${failure} dispatch`);
             }
           }
-          return transport.commit(request);
+          if (
+            request.operation !==
+            'internal.worktree.recovery.repair-registration'
+          )
+            return transport.commit(request);
+          repairDecisions += 1;
+          if (repairCommitFailure) throw repairCommitFailure;
+          const result = await transport.commit(request);
+          await afterRepairDecision?.();
+          return result;
         },
       }),
     });
@@ -514,9 +517,6 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
 
   afterEach(async () => {
     await closeW5Store?.();
-    const { setChatScopeDeletionForTests } =
-      await import('../../canopy-runtime/daemon-chat-scope-queue-deletion');
-    setChatScopeDeletionForTests();
     if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
     else process.env.CANOPY_DATA_DIR = originalDataDir;
   });
@@ -648,7 +648,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
   );
 
   it(
-    'keeps an absent unowned registration at startup, a quarantined archive and both branches',
+    'repairs an absent unowned startup registration while preserving a quarantined archive and both branches',
     async () => {
       const { rename } = await import('node:fs/promises');
       const { reconcileGitPendingWorktrees } =
@@ -699,9 +699,9 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
       } finally {
         onlySingle.mockRestore();
       }
-      expect(await registeredWorktrees(singleRepo)).toEqual(
-        expect.arrayContaining([canonicalOrphan, canonicalHeld]),
-      );
+      const registeredAfter = await registeredWorktrees(singleRepo);
+      expect(registeredAfter).not.toContain(canonicalOrphan);
+      expect(registeredAfter).toContain(canonicalHeld);
       expect(git(singleRepo, ['branch', '--list', orphanBranch])).toContain(
         orphanBranch,
       );
@@ -714,6 +714,210 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
     },
     TEST_TIMEOUT_MS,
   );
+  it.each(['absent', 'empty'] as const)(
+    'fences a %s list through the authority before startup Git repair without changing its bytes',
+    async (list) => {
+      const { config, recovery } = await startupOrphan(list);
+      const listPath = getWorkspaceWorktreesFilePath(SINGLE);
+      const before =
+        list === 'absent' ? null : await readFile(listPath, 'utf8');
+      expect(
+        await repairOrphanedWorktreeRegistration(SINGLE, config, recovery),
+      ).toBe(true);
+      expect(repairDecisions).toBe(1);
+      expect(await registeredWorktrees(singleRepo)).not.toContain(
+        await canonicalizePossiblyMissingPath(recovery.checkoutPath),
+      );
+      if (before === null)
+        await expect(readFile(listPath)).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+      else expect(await readFile(listPath, 'utf8')).toBe(before);
+      expect(
+        git(singleRepo, ['branch', '--list', recovery.branchName]),
+      ).toContain(recovery.branchName);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it.each([
+    'listed',
+    'partial',
+    'unreadable',
+    'checkout',
+    'pending',
+    'archive-manifest',
+    'journal',
+  ] as const)(
+    'keeps an absent registration with %s ownership or incomplete evidence',
+    async (owner) => {
+      const { config, recovery } = await startupOrphan();
+      let release = (): void => {};
+      switch (owner) {
+        case 'listed':
+          await writeWorkspaceWorktrees(SINGLE, [
+            {
+              uuid: '0b6f2c1e-4d1a-4c6e-9f3a-2b7d8e5a1c40',
+              displayName: 'startup-repair',
+              branchName: recovery.branchName,
+              createdAt: new Date().toISOString(),
+            },
+          ]);
+          break;
+        case 'partial':
+          await writeJson(getWorkspaceWorktreesFilePath(SINGLE), {
+            version: 1,
+            worktrees: [{ id: 'unreadable-row' }],
+          });
+          break;
+        case 'unreadable':
+          await writeFile(getWorkspaceWorktreesFilePath(SINGLE), '{');
+          break;
+        case 'checkout':
+          await mkdir(recovery.checkoutPath);
+          break;
+        case 'pending':
+          release = markWorkspaceTargetRemovalPending(SINGLE, 'startup-repair');
+          break;
+        case 'archive-manifest':
+          await writeJson(
+            getArchivedContainerManifestPath(SINGLE, 'startup-repair'),
+            {},
+          );
+          break;
+        case 'journal':
+          await mkdir(getW5DestructiveLifecycleDir(), { recursive: true });
+          await writeFile(
+            path.join(
+              getW5DestructiveLifecycleDir(),
+              '00000000-0000-0000-0000-000000000000.json',
+            ),
+            '{',
+          );
+          break;
+      }
+      try {
+        const repair = repairOrphanedWorktreeRegistration(
+          SINGLE,
+          config,
+          recovery,
+        );
+        if (owner === 'journal') await expect(repair).rejects.toThrow();
+        else expect(await repair).toBe(false);
+        expect(repairDecisions).toBe(0);
+        expect(await registeredWorktrees(singleRepo)).toContain(
+          await canonicalizePossiblyMissingPath(recovery.checkoutPath),
+        );
+        expect(
+          git(singleRepo, ['branch', '--list', recovery.branchName]),
+        ).toContain(recovery.branchName);
+      } finally {
+        release();
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'does not remove a registration when daemon admission fails after readable inspection',
+    async () => {
+      const { config, recovery } = await startupOrphan();
+      repairCommitFailure = new W5AuthorityUnreachableError(
+        'refused',
+        'connect',
+      );
+      await expect(
+        repairOrphanedWorktreeRegistration(SINGLE, config, recovery),
+      ).rejects.toBe(repairCommitFailure);
+      expect(repairDecisions).toBe(1);
+      expect(await registeredWorktrees(singleRepo)).toContain(
+        await canonicalizePossiblyMissingPath(recovery.checkoutPath),
+      );
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it.each(['pending', 'checkout', 'quarantine'] as const)(
+    'rechecks %s exclusion after the daemon decision and before removing a registration',
+    async (owner) => {
+      const { config, recovery } = await startupOrphan();
+      let release = (): void => {};
+      afterRepairDecision = async (): Promise<void> => {
+        if (owner === 'pending')
+          release = markWorkspaceTargetRemovalPending(SINGLE, 'startup-repair');
+        else
+          await mkdir(
+            owner === 'checkout'
+              ? recovery.checkoutPath
+              : path.join(
+                  path.dirname(recovery.checkoutPath),
+                  '.startup-repair.archive-quarantine',
+                ),
+          );
+      };
+      try {
+        expect(
+          await repairOrphanedWorktreeRegistration(SINGLE, config, recovery),
+        ).toBe(false);
+        expect(repairDecisions).toBe(1);
+        expect(await registeredWorktrees(singleRepo)).toContain(
+          await canonicalizePossiblyMissingPath(recovery.checkoutPath),
+        );
+      } finally {
+        release();
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'keeps both registrations when the inspected repository alias is retargeted after the daemon decision',
+    async () => {
+      await writeWorkspaceWorktrees(MULTI, []);
+      const checkout = getWorkspaceWorktreeRepoDir(
+        MULTI,
+        'startup-repair',
+        'api',
+      );
+      await mkdir(path.dirname(checkout), { recursive: true });
+      const branch = `rebound-${path.basename(process.env.CANOPY_DATA_DIR ?? '')}`;
+      for (const repository of [apiRepo, webRepo]) {
+        git(repository, ['worktree', 'add', '-b', branch, checkout, 'main']);
+        await rm(checkout, { recursive: true });
+      }
+      const alias = path.join(path.dirname(checkout), 'reference-alias');
+      await symlink(apiRepo, alias, 'junction');
+      const config: WorkspaceConfigFile = {
+        version: 1,
+        type: 'multi-repo',
+        repos: [{ id: 'api', name: 'api', repoPath: alias }],
+      };
+      const recovery = (
+        await inspectWorktreeCreationRecovery(MULTI, config)
+      ).find((entry) => entry.recovery?.phase === 'orphan-checkout')?.recovery;
+      if (!recovery) throw new Error('Missing aliased orphan evidence');
+      expect(recovery.repositoryPath).toBe(alias);
+      afterRepairDecision = async (): Promise<void> => {
+        await rm(alias);
+        await symlink(webRepo, alias, 'junction');
+      };
+      expect(
+        await repairOrphanedWorktreeRegistration(MULTI, config, recovery),
+      ).toBe(false);
+      expect(repairDecisions).toBe(1);
+      for (const repository of [apiRepo, webRepo]) {
+        expect(await registeredWorktrees(repository)).toContain(
+          await canonicalizePossiblyMissingPath(checkout),
+        );
+        expect(git(repository, ['branch', '--list', branch])).toContain(branch);
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  // CAN-4382: recovery compares filesystem identities, so a checkout a scoped
+  // row does not own is still reported when the data root is read through an
+  // alias of where Git registered it.
   it.each([
     ['an excluded child repository', ['api'], 'web'],
     ['a root-only worktree', [], 'api'],
@@ -762,8 +966,72 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
       expect(await canonicalizePossiblyMissingPath(reported)).toBe(
         await canonicalizePossiblyMissingPath(checkout),
       );
+      // Reported, never adopted or removed.
       expect(await registeredWorktrees(strayRepo)).toEqual(before);
       expect(existsSync(checkout)).toBe(true);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'keeps changed registration identity when another repository retains matching orphan evidence',
+    async () => {
+      const { recovery } = await startupOrphan();
+      git(apiRepo, [
+        'worktree',
+        'add',
+        '-b',
+        recovery.branchName,
+        recovery.checkoutPath,
+        'main',
+      ]);
+      await rm(recovery.checkoutPath, { recursive: true });
+      const config: WorkspaceConfigFile = {
+        version: 1,
+        type: 'multi-repo',
+        repos: [
+          { id: 'app', name: 'app', repoPath: singleRepo },
+          { id: 'api', name: 'api', repoPath: apiRepo },
+        ],
+      };
+      const entries = path.join(
+        await worktreeGit.getGitCommonDir(singleRepo),
+        'worktrees',
+      );
+      let registration: string | undefined;
+      for (const entry of await readdir(entries)) {
+        const candidate = path.join(entries, entry);
+        if (
+          (await readFile(path.join(candidate, 'HEAD'), 'utf8')).trim() ===
+          `ref: refs/heads/${recovery.branchName}`
+        )
+          registration = candidate;
+      }
+      if (!registration) throw new Error('Missing source registration');
+      const selectedRegistration = registration;
+      const nextBranch = `${recovery.branchName}-replacement`;
+      git(singleRepo, ['branch', nextBranch, 'main']);
+      afterRepairDecision = (): Promise<void> => {
+        git(singleRepo, [
+          '--git-dir',
+          selectedRegistration,
+          'symbolic-ref',
+          'HEAD',
+          `refs/heads/${nextBranch}`,
+        ]);
+        return Promise.resolve();
+      };
+      expect(
+        await repairOrphanedWorktreeRegistration(SINGLE, config, recovery),
+      ).toBe(false);
+      expect(repairDecisions).toBe(1);
+      for (const repository of [singleRepo, apiRepo])
+        expect(await registeredWorktrees(repository)).toContain(
+          await canonicalizePossiblyMissingPath(recovery.checkoutPath),
+        );
+      expect(
+        await readFile(path.join(selectedRegistration, 'HEAD'), 'utf8'),
+      ).toBe(`ref: refs/heads/${nextBranch}\n`);
     },
     TEST_TIMEOUT_MS,
   );
@@ -774,6 +1042,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
   ] as const)(
     'opens the first terminal in a completed %s checkout (%s, %s) through renderer after deferred creation',
     async (workspaceKind, workspaceId, selectedRepoId) => {
+      // The sidebar normally populates this registry before opening a terminal.
       registerWorkspaceTypes(new Map([[workspaceId, workspaceKind]]));
       const createWorktree = worktreeGit.createWorktree;
       let releaseCheckout: () => void = () => {};
@@ -842,6 +1111,8 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
             finished = true;
           },
         );
+        // Advance one event-loop turn, not a timing-dependent sleep: the
+        // checkout remains behind a barrier while terminal admission runs.
         await new Promise<void>((resolve) => setImmediate(resolve));
         expect(finished).toBe(false);
         releaseCheckout();
@@ -873,6 +1144,8 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
     TEST_TIMEOUT_MS,
   );
 
+  // Uses real Git and filesystem effects; native Linux acceptance still runs
+  // separately. An explicit missing selection must not use system Git instead.
   (process.platform === 'win32' ? it.skip : it).each(['x64', 'arm64'])(
     'settles unavailable Git and creates on retry after restoring the same selected path (%s)',
     async (arch) => {
@@ -908,6 +1181,8 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
         expect(await readWorkspaceWorktrees(SINGLE)).toEqual([]);
 
         await symlink('/usr/bin/git', selected);
+        // The next ordinary creation must re-probe: no separate recheck,
+        // environment change or app restart is needed after repairing Git.
         const { record } = await createWorktreeFromSelection({
           workspaceId: SINGLE,
           workspaceKind: 'single-repo',
@@ -943,506 +1218,6 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
     TEST_TIMEOUT_MS,
   );
 
-  describe.each([
-    ['single-repo', SINGLE],
-    ['multi-repo', MULTI],
-  ] as const)(
-    'failed scheduled start in a %s workspace',
-    (kind, workspaceId) => {
-      let restoreSessions: () => void;
-      beforeEach(() => {
-        registerWorkspaceTypes(new Map([[workspaceId, kind]]));
-        scheduledSnapshots.length = 0;
-        const sessions = jest
-          .spyOn(chatSessions, 'readDaemonChatActiveSessions')
-          .mockResolvedValue({ activeChatIds: [], sessions: [] });
-        restoreSessions = (): void => sessions.mockRestore();
-        setDaemonChatWorkSourceForTests({
-          queuedChats: () => Promise.resolve([]),
-          runningWork: () =>
-            Promise.resolve({ runningChatIds: [], backgroundWorkChatIds: [] }),
-          waitingRetries: () => Promise.resolve([]),
-          savedHookChats: () => Promise.resolve([]),
-        });
-      });
-      afterEach(() => {
-        registerWorkspaceTypes(new Map());
-        restoreSessions();
-        setDaemonChatWorkSourceForTests();
-      });
-
-      it.each([
-        'a personal chat',
-        'a file edit',
-        'a file saved after admission',
-        'an ignored file',
-        'a commit on the new branch',
-        'a detached HEAD commit',
-        'an unknown starting commit',
-        'an unreadable chat scope',
-        'an unrecoverable chat scope',
-        'a running terminal',
-        'no changes',
-      ] as const)(
-        'rolls back only an untouched worktree after setup fails with %s',
-        async (activity) => {
-          const service = new AutomationsService();
-          service.configure({
-            getMainWindow: () => null,
-            ensureAppAdvisorWindow: () =>
-              Promise.resolve({ open: false, focused: false }),
-            sendAppAdvisorWindowCommand: () => {},
-          });
-          let id = '';
-          let checkout = '';
-          let notes = '';
-          let commit = '';
-          let restoreExclude: (() => Promise<void>) | undefined;
-          jest
-            .mocked(eagerSeedNewWorktreeCodeGraph)
-            .mockImplementationOnce(async ({ worktreeId }) => {
-              id = worktreeId;
-              checkout = getWorktreeDir(workspaceId, id);
-              const repo =
-                kind === 'single-repo'
-                  ? checkout
-                  : getWorkspaceWorktreeRepoDir(workspaceId, id, 'web');
-              notes = path.join(
-                repo,
-                activity === 'an ignored file' ? '.env' : 'notes.txt',
-              );
-              if (activity === 'an ignored file') {
-                const exclude = git(repo, [
-                  'rev-parse',
-                  '--path-format=absolute',
-                  '--git-path',
-                  'info/exclude',
-                ]);
-                const original = existsSync(exclude)
-                  ? await readFile(exclude, 'utf8')
-                  : undefined;
-                restoreExclude = (): Promise<void> =>
-                  original === undefined
-                    ? rm(exclude, { force: true })
-                    : writeFile(exclude, original);
-                await mkdir(path.dirname(exclude), { recursive: true });
-                await writeFile(exclude, (original ?? '') + '\n.env\n');
-              }
-              if (activity === 'a file edit' || activity === 'an ignored file')
-                await writeFile(notes, 'keep this');
-              if (
-                activity === 'a commit on the new branch' ||
-                activity === 'a detached HEAD commit'
-              ) {
-                if (activity === 'a detached HEAD commit')
-                  git(repo, ['checkout', '-q', '--detach']);
-                await writeFile(notes, 'keep this');
-                git(repo, ['add', '-f', 'notes.txt']);
-                git(repo, ['commit', '-qm', 'Personal work']);
-                commit = git(repo, ['rev-parse', 'HEAD']);
-              }
-              if (activity === 'an ignored file' || commit)
-                expect(
-                  git(repo, [
-                    'status',
-                    '--porcelain',
-                    '--untracked-files=normal',
-                  ]),
-                ).toBe('');
-              throw new Error('Setup failed after checkout');
-            });
-          const add = workerGitWorktreeAdapter.addCreatedWorktree;
-          const missingCommit =
-            activity === 'an unknown starting commit'
-              ? jest
-                  .spyOn(workerGitWorktreeAdapter, 'addCreatedWorktree')
-                  .mockImplementationOnce(async (...args) => {
-                    const { branch, created } = await add(...args);
-                    return { branch, created };
-                  })
-              : undefined;
-          const admission = await import('../failed-automation-worktree');
-          const admit = admission.assertUntouchedAutomationWorktree;
-          const checked = jest.spyOn(
-            admission,
-            'assertUntouchedAutomationWorktree',
-          );
-          if (activity === 'a file saved after admission')
-            checked.mockImplementationOnce(async (...args) => {
-              const result = await admit(...args);
-              await writeFile(notes, 'keep this');
-              return result;
-            });
-          const terminals = jest
-            .spyOn(workerTerminal, 'runningWorktrees')
-            .mockImplementation(() =>
-              activity === 'a running terminal'
-                ? [{ projectId: workspaceId, worktreeId: id }]
-                : [],
-            );
-          let readUnderLock = false;
-          const read = jest.spyOn(runtime, 'queryChatStateForLegacyIpc');
-          if (activity !== 'no changes')
-            read.mockImplementation(({ scope: target }) => {
-              const scope = {
-                projectId: target.workspaceId,
-                worktreeId: target.worktreeId,
-              };
-              readUnderLock =
-                scope.projectId === workspaceId &&
-                scope.worktreeId === id &&
-                isArchivedWorkspaceOperationLockHeld(workspaceId);
-              if (activity === 'an unreadable chat scope')
-                return Promise.reject(new Error('Chat read failed'));
-              const personal =
-                activity === 'a personal chat' && scope.worktreeId === id;
-              const legacyResult: ChatStateSnapshot = {
-                schemaVersion: 1,
-                ...scope,
-                revision: personal ? 1 : 0,
-                ...(activity === 'an unrecoverable chat scope'
-                  ? { recoveryError: 'The chat journal is damaged.' }
-                  : {}),
-                tabsFile: {
-                  version: 1,
-                  activeTabId: personal ? 'mine' : '',
-                  tabs: personal
-                    ? [
-                        {
-                          id: 'mine',
-                          title: 'Notes',
-                          createdAt: new Date().toISOString(),
-                          messages: [
-                            {
-                              id: 'question',
-                              role: 'user',
-                              timestamp: 1,
-                              blocks: [{ type: 'text', text: 'Keep my work' }],
-                            },
-                          ],
-                        },
-                      ]
-                    : [],
-                },
-                archives: [],
-                runtimeByChatId: {},
-                queue: [],
-              };
-              return Promise.resolve({
-                legacyResult,
-                canonicalResult: {
-                  workspaceId: scope.projectId,
-                  worktreeId: scope.worktreeId,
-                  revision: legacyResult.revision,
-                  tabs: { activeTabId: '', items: [] },
-                  archives: [],
-                  runtimeByChatId: {},
-                  queue: [],
-                },
-              });
-            });
-          try {
-            await expect(
-              service['createReadyWorktree']({
-                type: 'worktree_prompt',
-                workspaceId,
-                prompt: 'Never sent',
-              }),
-            ).rejects.toThrow('Setup failed after checkout');
-            expect(id).not.toBe('');
-            const rows = await readWorkspaceWorktrees(workspaceId);
-            if (activity === 'no changes') {
-              expect(scheduledSnapshots).toContainEqual({
-                workspaceId,
-                worktreeId: id,
-              });
-              expect(read).toHaveBeenCalledWith(
-                { scope: { workspaceId, worktreeId: id } },
-                expect.anything(),
-              );
-              expect(rows).toEqual([]);
-              await expect(lstat(checkout)).rejects.toMatchObject({
-                code: 'ENOENT',
-              });
-            } else {
-              expect(rows.map((row) => row.uuid)).toEqual([id]);
-              expect((await lstat(checkout)).isDirectory()).toBe(true);
-              if (
-                activity === 'a file edit' ||
-                activity === 'a file saved after admission' ||
-                activity === 'an ignored file' ||
-                commit
-              )
-                expect(await readFile(notes, 'utf8')).toBe('keep this');
-              if (commit)
-                expect(git(path.dirname(notes), ['rev-parse', 'HEAD'])).toBe(
-                  commit,
-                );
-              if (activity === 'a file saved after admission') {
-                if (kind === 'multi-repo')
-                  expect(
-                    git(getWorkspaceWorktreeRepoDir(workspaceId, id, 'api'), [
-                      'rev-parse',
-                      '--is-inside-work-tree',
-                    ]),
-                  ).toBe('true');
-                const { assertNoDestructiveRecovery } =
-                  await import('../w5-destructive-recovery');
-                await assertNoDestructiveRecovery(workspaceId, id);
-              }
-            }
-            if (activity === 'a personal chat')
-              expect(readUnderLock).toBe(true);
-          } finally {
-            missingCommit?.mockRestore();
-            checked.mockRestore();
-            read.mockRestore();
-            terminals.mockRestore();
-            await restoreExclude?.();
-          }
-        },
-        TEST_TIMEOUT_MS,
-      );
-    },
-  );
-
-  describe('CAN-9907 a worktree main made for a session import that fails', () => {
-    const ACCOUNT = 'account-1';
-    const FAILED = 'The chat could not be saved.';
-    let restore: (() => void)[];
-    let use: (worktreeId: string) => Promise<void>;
-    const daemonSignal = new AbortController().signal;
-    const client = {
-      signal: daemonSignal,
-      instruction: async (
-        _name: string,
-        params: { worktreeId?: string },
-      ): Promise<never> => {
-        if (params.worktreeId === undefined)
-          throw new CanopyClientError({
-            kind: 'capability_unavailable',
-            code: 'core.chat.transfer.failed',
-            message: 'The desktop app must create the worktree.',
-            details: { reason: 'desktop-destination-required', warnings: [] },
-            retry: { kind: 'never' },
-          });
-        await use(params.worktreeId);
-        throw new CanopyClientError({
-          kind: 'failed_precondition',
-          code: 'core.chat.transfer.failed',
-          message: FAILED,
-          retry: { kind: 'never' },
-        });
-      },
-    };
-
-    beforeEach(() => {
-      registerWorkspaceTypes(new Map([[MULTI, 'multi-repo']]));
-      const domainRoute = daemonRuntimeClient.getDaemonDomainRoute;
-      const accountRoute: unknown = {
-        admissionIdentity: () => Promise.resolve(ACCOUNT),
-        admissionRefused: () => false,
-      };
-      const spies: jest.SpyInstance[] = [
-        jest
-          .spyOn(chatSessions, 'readDaemonChatActiveSessions')
-          .mockResolvedValue({ activeChatIds: [], sessions: [] }),
-        jest
-          .spyOn(daemonRuntimeClient, 'getDaemonDomainRoute')
-          .mockImplementation((id) =>
-            id === daemonRuntimeClient.DAEMON_DOMAIN_IDS.cloudAccount
-              ? accountRoute
-              : domainRoute(id),
-          ),
-        jest
-          .spyOn(cloudAccountStore, 'peekCanopyCloudAccountId')
-          .mockReturnValue(ACCOUNT),
-        jest
-          .spyOn(cloudAccountStore, 'peekCanopyCloudAccount')
-          .mockReturnValue({
-            account: { id: ACCOUNT },
-            apiKey: 'test-key',
-            authMode: 'oauth',
-          } as ReturnType<typeof cloudAccountStore.peekCanopyCloudAccount>),
-      ];
-      restore = spies.map((spy) => (): void => spy.mockRestore());
-      setDaemonChatWorkSourceForTests({
-        queuedChats: () => Promise.resolve([]),
-        runningWork: () =>
-          Promise.resolve({ runningChatIds: [], backgroundWorkChatIds: [] }),
-        waitingRetries: () => Promise.resolve([]),
-        savedHookChats: () => Promise.resolve([]),
-      });
-    });
-    afterEach(() => {
-      for (const run of restore) run();
-      registerWorkspaceTypes(new Map());
-      setDaemonChatWorkSourceForTests();
-    });
-
-    const importInto = (): Promise<unknown> => {
-      const connections: unknown = {
-        get: () => Promise.resolve({ signal: daemonSignal, client }),
-      };
-      const spies: jest.SpyInstance[] = [
-        jest
-          .spyOn(getElectronDaemonHealth(), 'isLatched')
-          .mockReturnValueOnce(false),
-        jest
-          .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
-          .mockResolvedValueOnce({
-            authorityId: 'authority-1',
-            canonicalDataRoot: String(process.env.CANOPY_DATA_DIR),
-          }),
-        jest
-          .spyOn(electronDaemonAccess, 'getElectronDaemonConnections')
-          .mockReturnValueOnce(
-            connections as ReturnType<
-              typeof electronDaemonAccess.getElectronDaemonConnections
-            >,
-          ),
-      ];
-      for (const spy of spies) restore.push(() => spy.mockRestore());
-      return importChatSessionInDaemon(
-        {
-          transferId: 'export-1',
-          workspaceId: MULTI,
-          _meta: { idempotencyKey: randomUUID() },
-        },
-        {
-          requestId: randomUUID(),
-          signal: new AbortController().signal,
-          metadata: {},
-          caller: {
-            principalId: 'local-desktop-user',
-            clientInstanceId: 'test',
-            authorityId: 'authority-1',
-            interfaceKind: 'desktop',
-            grants: ['core.chat.write'],
-          },
-        },
-      ).catch((error: unknown) => error);
-    };
-
-    it.each([
-      'a file nobody committed',
-      'an ignored file',
-      'a commit nobody pushed',
-      'a chat someone used',
-      'chats that cannot be read',
-      'nothing',
-    ] as const)(
-      'is removed only when nobody used it: with %s in it',
-      async (work) => {
-        let id = '';
-        let checkout = '';
-        let branch = '';
-        let commit = '';
-        const reads: jest.SpyInstance[] = [];
-        use = async (worktreeId): Promise<void> => {
-          id = worktreeId;
-          checkout = getWorktreeDir(MULTI, id);
-          branch = (await persistedRow(MULTI, id)).branchName;
-          const repo = getWorkspaceWorktreeRepoDir(MULTI, id, 'web');
-          if (work === 'an ignored file') {
-            const exclude = path.join(webRepo, '.git', 'info', 'exclude');
-            const original = existsSync(exclude)
-              ? await readFile(exclude, 'utf8')
-              : '';
-            await mkdir(path.dirname(exclude), { recursive: true });
-            await writeFile(exclude, original + '\n.env\n');
-            restore.push(() => writeFileSync(exclude, original));
-            await writeFile(path.join(repo, '.env'), 'mine\n');
-          }
-          if (work === 'a file nobody committed')
-            await writeFile(path.join(repo, 'notes.md'), 'mine\n');
-          if (work === 'a commit nobody pushed') {
-            await writeFile(path.join(repo, 'notes.md'), 'mine\n');
-            git(repo, ['add', 'notes.md']);
-            git(repo, ['commit', '-qm', 'Their work']);
-            commit = git(repo, ['rev-parse', 'HEAD']);
-          }
-          const read = jest.spyOn(runtime, 'queryChatStateForLegacyIpc');
-          reads.push(read);
-          if (work === 'chats that cannot be read')
-            read.mockRejectedValue(new Error('Chat read failed'));
-          if (work === 'a chat someone used') {
-            const real = await runtime.queryChatStateForLegacyIpc(
-              { scope: { workspaceId: MULTI, worktreeId } },
-              { caller: desktopChatReader('worktree-creation-test') },
-            );
-            read.mockResolvedValue({
-              ...real,
-              legacyResult: {
-                ...real.legacyResult,
-                tabsFile: {
-                  version: 1,
-                  activeTabId: 'theirs',
-                  tabs: [
-                    {
-                      id: 'theirs',
-                      title: 'Theirs',
-                      createdAt: '2026-12-25T00:00:00.000Z',
-                      messages: [
-                        {
-                          id: 'question',
-                          role: 'user',
-                          timestamp: 1,
-                          blocks: [{ type: 'text', text: 'Please keep this' }],
-                        },
-                      ],
-                    },
-                  ],
-                },
-              },
-            });
-          }
-        };
-        try {
-          const error = await importInto();
-          if (id === '')
-            throw new Error(
-              `The import ended before it used the worktree: ${inspect(error)}`,
-            );
-          const left = (await readWorkspaceWorktrees(MULTI)).map(
-            ({ uuid }) => uuid,
-          );
-          if (work === 'nothing') {
-            expect(left).toEqual([]);
-            expect(existsSync(checkout)).toBe(false);
-            for (const repo of [apiRepo, webRepo])
-              expect(git(repo, ['branch', '--list', branch])).toBe('');
-            expect(error).toMatchObject({ payload: { message: FAILED } });
-            return;
-          }
-          expect(existsSync(checkout)).toBe(true);
-          expect(left).toEqual([id]);
-          const repo = getWorkspaceWorktreeRepoDir(MULTI, id, 'web');
-          if (work === 'a file nobody committed' || commit)
-            expect(await readFile(path.join(repo, 'notes.md'), 'utf8')).toBe(
-              'mine\n',
-            );
-          if (work === 'an ignored file')
-            expect(await readFile(path.join(repo, '.env'), 'utf8')).toBe(
-              'mine\n',
-            );
-          if (commit) expect(git(repo, ['rev-parse', 'HEAD'])).toBe(commit);
-          for (const source of [apiRepo, webRepo])
-            expect(git(source, ['branch', '--list', branch])).not.toBe('');
-          expect(error).toMatchObject({
-            payload: {
-              message: `${FAILED} The new worktree was kept at ${checkout}, because it may hold someone's work.`,
-              details: { reason: 'destination-in-use' },
-            },
-          });
-        } finally {
-          for (const read of reads) read.mockRestore();
-        }
-      },
-      TEST_TIMEOUT_MS,
-    );
-  });
-
   it.each([
     ['single-repo', SINGLE, 'creation'],
     ['multi-repo', MULTI, 'creation'],
@@ -1466,6 +1241,8 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
       const firstCorruption = new Promise<void>((resolve) => {
         releaseCorruption = resolve;
       });
+      // Force the competing-read window in the multi-repo recovery case:
+      // a second snapshot read sees the first corruption, never valid storage.
       const readSnapshot = async (): Promise<string> => {
         const read = ++snapshotReads;
         if (
@@ -1493,6 +1270,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
           );
           checkouts.push({ path: args[1], branch });
           if (checkouts.length === 2) releaseCheckouts();
+          // Assign before awaiting so every child shares one snapshot and fault.
           await (corruptStorage ??= (async (): Promise<void> => {
             readableList = await readSnapshot();
             await writeFile(
@@ -1563,6 +1341,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
             ]),
           ).rejects.toThrow(/storage.*unreadable/i);
           if (caller === 'automation after storage recovery') {
+            // Disposal errors are swallowed by createReadyWorktree.
             expect(storageRecovered).toBe(true);
           }
         } else {
@@ -1599,217 +1378,14 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
     TEST_TIMEOUT_MS,
   );
 
-  it(
-    'runs a saved workflow schedule where it was saved to run while its project gains and loses a repository',
-    async () => {
-      const COWORK = 'notes';
-      const WORKFLOW = 'report.yaml';
-      const addWorkflow = async (folder: string): Promise<void> => {
-        const file = path.join(folder, '.canopy', 'pipelines', WORKFLOW);
-        await mkdir(path.dirname(file), { recursive: true });
-        await writeFile(
-          file,
-          'pipeline:\n  name: Report\n  on: dispatch\n  scope: [directory, worktree]\n  jobs:\n    run:\n      steps:\n        - run: echo report\n',
-        );
-      };
-      const sources = path.join(process.env.CANOPY_DATA_DIR ?? '', 'sources');
-      await mkdir(sources);
-      const codeRepo = createRepository(sources, 'code');
-      await addWorkflow(codeRepo);
-      git(codeRepo, ['add', '-A']);
-      git(codeRepo, ['commit', '-qm', 'Add a workflow']);
-      git(codeRepo, ['push', '-q']);
-      await writeJson(getWorkspaceConfigPath(SINGLE), {
-        version: 1,
-        type: 'single-repo',
-        repoPath: codeRepo,
-      });
-      await writeJson(getWorkspaceIndexFilePath(), {
-        version: 1,
-        workspaces: [
-          {
-            id: SINGLE,
-            name: 'App',
-            type: 'single-repo',
-            color: 'blue',
-            collapsed: false,
-            order: 0,
-          },
-          {
-            id: COWORK,
-            name: 'Notes',
-            type: 'cowork',
-            color: 'red',
-            collapsed: false,
-            order: 1,
-          },
-        ],
-      });
-      const folder = path.join(
-        path.dirname(getWorkspaceConfigPath(COWORK)),
-        'home',
-      );
-      await addWorkflow(folder);
-      const nestedRepo = createRepository(folder, 'app');
-      const attach = (repos: readonly object[]): Promise<void> =>
-        writeJson(getWorkspaceConfigPath(COWORK), {
-          version: 1,
-          type: 'cowork',
-          repos,
-        });
-
-      const pipelines = await import('../../pipelines/pipeline-handlers');
-      const started: { cwd?: string; worktreeId?: string }[] = [];
-      const start = jest
-        .spyOn(pipelines, 'startPipelineExecutionFromMain')
-        .mockImplementation(({ options }) => {
-          started.push(options);
-          return Promise.resolve({
-            success: true,
-            data: {
-              version: 10,
-              id: 'execution-1',
-              pipeline_id: options.pipelineId,
-              pipeline_snapshot: {
-                name: 'Report',
-                on: 'dispatch',
-                scope: ['directory', 'worktree'],
-                jobs: {},
-              },
-              status: 'running',
-              jobs: {},
-              job_definitions: {},
-              job_groups: {},
-              started_at: '2026-10-01T00:00:00.000Z',
-              cwd: options.cwd ?? '',
-              env: {},
-              inputs: {},
-              pending_pauses: [],
-              status_reasons: [],
-            },
-          });
-        });
-      const runAfterRestart = async (
-        workspaceId: string,
-        target?: AutomationPipelineTarget,
-      ): Promise<{
-        refused?: string;
-        ranIn: string[];
-        newWorktrees: number;
-      }> => {
-        registerWorkspaceTypes(new Map());
-        const service = new AutomationsService();
-        service.configure({
-          getMainWindow: () => null,
-          ensureAppAdvisorWindow: () =>
-            Promise.resolve({ open: false, focused: false }),
-          sendAppAdvisorWindowCommand: () => {},
-        });
-        const activity: Parameters<(typeof service)['executeAction']>[0] = {
-          version: 1,
-          id: 'schedule-1',
-          name: 'Report',
-          enabled: true,
-          failureCount: 0,
-          schedule: {
-            kind: 'cron',
-            expression: '0 9 * * *',
-            timezone: 'local',
-          },
-          action: {
-            type: 'worktree_pipeline',
-            workspaceId,
-            ...(target && { target }),
-            pipelineId: `project--${WORKFLOW}`,
-            projectPipelineFilename: WORKFLOW,
-            pipelineSource: 'project',
-          },
-          createdAt: '2026-10-01T00:00:00.000Z',
-          updatedAt: '2026-10-01T00:00:00.000Z',
-        };
-        service['ensureFile'] = (): ReturnType<
-          (typeof service)['ensureFile']
-        > =>
-          Promise.resolve({
-            version: 1,
-            activities: [activity],
-            recentRuns: [],
-            updatedAt: '2026-10-01T00:00:00.000Z',
-          });
-        const checkouts = async (): Promise<string[]> => [
-          ...(await registeredWorktrees(codeRepo)),
-          ...(await registeredWorktrees(nestedRepo)),
-        ];
-        const before = await checkouts();
-        started.length = 0;
-        await whenRollbackDisabledLoaded();
-        const refused = await service['executeAction'](
-          activity,
-          undefined,
-          true,
-          randomUUID(),
-        ).then(
-          () => undefined,
-          (error: unknown) =>
-            error instanceof Error ? error.message : String(error),
-        );
-        const added = (await checkouts()).filter(
-          (checkout) => !before.includes(checkout),
-        );
-        const ranIn = started.map(({ cwd = '' }) =>
-          cwd === folder
-            ? 'shared folder'
-            : added.includes(realpathSync(cwd))
-              ? 'new worktree'
-              : cwd,
-        );
-        await service.dispose();
-        return {
-          ...(refused === undefined ? {} : { refused }),
-          ranIn,
-          newWorktrees: added.length,
-        };
-      };
-      try {
-        for (const repos of [
-          [],
-          [{ id: 'app', name: 'app', repoPath: nestedRepo }],
-          [],
-        ]) {
-          await attach(repos);
-          expect({
-            coworkMissing: await runAfterRestart(COWORK),
-            coworkNewWorktree: await runAfterRestart(COWORK, {
-              kind: 'new_worktree',
-            }),
-            coworkFolder: await runAfterRestart(COWORK, { kind: 'project' }),
-            codeMissing: await runAfterRestart(SINGLE),
-            codeNewWorktree: await runAfterRestart(SINGLE, {
-              kind: 'new_worktree',
-            }),
-          }).toEqual({
-            coworkMissing: { ranIn: ['shared folder'], newWorktrees: 0 },
-            coworkNewWorktree: {
-              refused: PIPELINE_TARGET_NEW_WORKTREE_COWORK_ERROR,
-              ranIn: [],
-              newWorktrees: 0,
-            },
-            coworkFolder: { ranIn: ['shared folder'], newWorktrees: 0 },
-            codeMissing: { ranIn: ['new worktree'], newWorktrees: 1 },
-            codeNewWorktree: { ranIn: ['new worktree'], newWorktrees: 1 },
-          });
-        }
-      } finally {
-        start.mockRestore();
-        registerWorkspaceTypes(new Map());
-      }
-    },
-    TEST_TIMEOUT_MS,
-  );
-
   it.each([false, true])(
+    // Trial-merge decision (CAN-7153): a claimed name whose checkout path is
+    // registered falls back to the next free name, as phase 07b frees names;
+    // develop (CAN-7251) refused the create. Either way nothing at the
+    // registered path is touched and the keyed reservation is released.
     'places a keyed create beside a missing registered checkout, untouched, before an unrelated routed delete; replaced symlink parent=%s',
     async (replacedParent) => {
+      // Keep delete's existing alias guard out of the availability assertion.
       const otherWorkspace = replacedParent ? MULTI : SINGLE;
       const other = await createWorktreeFromSelection({
         workspaceId: otherWorkspace,
@@ -1818,6 +1394,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
         base: { kind: 'repository-default' },
       });
       if (other.status !== 'created') throw new Error('Expected a create');
+      // The id is a UUID; the checkout is named by the row's display name.
       const otherName = (
         await persistedRow(otherWorkspace, other.record.worktreeId)
       ).displayName;
@@ -1897,10 +1474,10 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
             store: routedStore,
             idempotencyKey: 'delete-after-failed-create',
             signal: new AbortController().signal,
-            assertNotInUse: () => Promise.resolve(),
           },
         ),
       ).resolves.toMatchObject({ success: true });
+      // The unrelated worktree is gone; only the placed one remains.
       if (replacedParent)
         expect(await readWorkspaceWorktrees(otherWorkspace)).toEqual([]);
       expect(
@@ -1915,23 +1492,6 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
   );
 
   describe('single-repository', () => {
-    it('rejects a repository mismatch before an unserved chat queue', async () => {
-      registerWorkspaceTypes(new Map());
-      const target = {
-        workspaceId: SINGLE,
-        worktreeId: randomUUID(),
-        retainAsArchivedContainer: false,
-      };
-      await expect(
-        archiveSingleRepoWorktree({ ...target, repoPath: apiRepo }),
-      ).rejects.toThrow('requested repository does not match');
-      await expect(
-        archiveSingleRepoWorktree({ ...target, repoPath: singleRepo }),
-      ).rejects.toMatchObject({
-        payload: { details: { reason: 'scope_queue_unserved' } },
-      });
-    });
-
     it.each([false, true])(
       'retains publication uncertainty and identity; authority applied=%s',
       async (afterDispatch) => {
@@ -1956,6 +1516,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
           state: 'recovery-required',
           diagnostics: { workspaceId: SINGLE, ownedPaths: [] },
         });
+        // The reservation keeps its metadata directory under the new UUID.
         const [reservedMetadata, ...extra] = await uuidMetadataDirs(SINGLE);
         expect(extra).toEqual([]);
         expect(
@@ -1999,86 +1560,9 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
               store: routedStore,
               idempotencyKey: 'delete-after-uncertain-publication',
               signal: new AbortController().signal,
-              assertNotInUse: () => Promise.resolve(),
             },
           ),
         ).resolves.toMatchObject({ success: true });
-      },
-      TEST_TIMEOUT_MS,
-    );
-    it.each([
-      'the other worktree has its own folder again',
-      'the shared folder is gone',
-    ] as const)(
-      'refuses a CLI delete while another listed worktree uses its checkout, keeping both; once %s, the same request deletes only its own',
-      async (wayOut) => {
-        const suffix = path.basename(process.env.CANOPY_DATA_DIR ?? '');
-        const create = async (branchName: string): Promise<WorktreeData> => {
-          const created = await createWorktreeFromSelection({
-            workspaceId: SINGLE,
-            workspaceKind: 'single-repo',
-            branch: { kind: 'new', branchName: `${branchName}-${suffix}` },
-            base: { kind: 'repository-default' },
-          });
-          return persistedRow(SINGLE, created.record.worktreeId);
-        };
-        const row = await create('cli-shared');
-        const other = await create('cli-shared-owner');
-        const nameOther = async (displayName: string): Promise<void> => {
-          const listed = await persistedRow(SINGLE, other.uuid);
-          await workspacePersistence.updateWorkspaceWorktrees(SINGLE, (rows) =>
-            rows.filter((entry) => entry.uuid !== other.uuid),
-          );
-          await workspacePersistence.updateWorkspaceWorktrees(
-            SINGLE,
-            (rows) => [...rows, { ...listed, displayName, replica: undefined }],
-          );
-          expect(await persistedRow(SINGLE, other.uuid)).toMatchObject({
-            displayName,
-          });
-        };
-        await nameOther(row.displayName);
-        const shared = getWorktreeDir(SINGLE, row.uuid);
-        expect(getWorktreeDir(SINGLE, other.uuid)).toBe(shared);
-        const work = path.join(shared, 'unsaved.txt');
-        await writeFile(work, 'other work\n');
-        const rows = await readWorkspaceWorktrees(SINGLE);
-        const remove = (): Promise<string> =>
-          deleteRoutedCliWorktree(
-            { workspaceId: SINGLE, worktreeId: row.uuid },
-            {
-              store: routedStore,
-              idempotencyKey: 'delete-shared-checkout',
-              signal: new AbortController().signal,
-              assertNotInUse: () => Promise.resolve(),
-            },
-          ).then(
-            ({ success }) => (success ? 'deleted' : 'failed'),
-            (error: unknown) =>
-              error instanceof Error ? error.message : 'unknown',
-          );
-
-        const answer = await remove();
-        expect({
-          answer: answer.includes('uses the same folder') ? 'refused' : answer,
-          work: await readFile(work, 'utf8').catch(() => null),
-          rows: await readWorkspaceWorktrees(SINGLE),
-        }).toEqual({ answer: 'refused', work: 'other work\n', rows });
-        expect(await routedStore.readReservations()).toEqual([]);
-
-        if (wayOut === 'the shared folder is gone')
-          await rm(shared, { recursive: true });
-        else {
-          await nameOther(other.displayName);
-          const own = getWorktreeDir(SINGLE, other.uuid);
-          expect(own).not.toBe(shared);
-          expect(existsSync(own)).toBe(true);
-        }
-        expect(await remove()).toBe('deleted');
-        expect(existsSync(shared)).toBe(false);
-        expect(
-          (await readWorkspaceWorktrees(SINGLE)).map((entry) => entry.uuid),
-        ).toEqual([other.uuid]);
       },
       TEST_TIMEOUT_MS,
     );
@@ -2193,6 +1677,9 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
       TEST_TIMEOUT_MS,
     );
 
+    // CAN-7263: a key's replay decodes every receipt shape the decoder before
+    // create-abandoned accepted, with the same result. A receipt saved before
+    // UUID ids is projected as that decoder projected it.
     const legacyCreatedAt = '2026-10-01T00:00:00.000Z';
     const legacyId = (): string => {
       const listed = worktreeIdForSavedReference(SINGLE, 'legacy-saved');
@@ -2347,6 +1834,11 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
       TEST_TIMEOUT_MS,
     );
 
+    // CAN-7263: maintenance settled this key's held create as
+    // `create-abandoned`, a receipt-only commit under the reservation's own
+    // caller, operation and key. The key replays a refusal before any reserve
+    // or Git; an older build, whose decoder knows only created and
+    // needs-repair, fails closed the same way; a new key still creates.
     it(
       'replays a create abandoned by maintenance as a refusal, never a worktree',
       async () => {
@@ -2400,8 +1892,9 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
         const olderDecoder = z.object({
           status: z.enum(['created', 'needs-repair']),
         });
-        const work = jest.fn((): Promise<never> =>
-          Promise.reject(new Error('An older build ran the create')),
+        const work = jest.fn(
+          (): Promise<never> =>
+            Promise.reject(new Error('An older build ran the create')),
         );
         await expect(
           runKeyedW5Operation(
@@ -2471,6 +1964,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
       'retains foreign metadata after a probe failure while unrelated writes succeed',
       async () => {
         const claimed = `${getWorktreeIdClaimPrefix()}${ANIMAL_NAMES[1]}`;
+        // The reservation's metadata directory is keyed by its new UUID.
         let metadata = '';
         const original = new Error('Read-only registration probe failed');
         const probe = jest
@@ -2522,7 +2016,6 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
                 store: routedStore,
                 idempotencyKey: 'delete-other-workspace',
                 signal: new AbortController().signal,
-                assertNotInUse: () => Promise.resolve(),
               },
             ),
           ).resolves.toMatchObject({ success: true });
@@ -2533,6 +2026,8 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
       TEST_TIMEOUT_MS,
     );
 
+    // The claim (CAN-6957) names the checkout: its display name. The id is
+    // always a new UUID, which `expectRecordPersisted` checks.
     describe('client-claimed worktree name', () => {
       const claim = (name: string): string =>
         `${getWorktreeIdClaimPrefix()}${name}`;
@@ -2563,6 +2058,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
           expect(await nameOf(taken.record)).not.toBe(claimed);
           await expectRecordPersisted(SINGLE, taken.record);
 
+          // Well-formed but not the generator's shape for this host's mode.
           for (const misshapen of [
             'not-an-animal',
             `other-${ANIMAL_NAMES[1]}`,
@@ -2695,6 +2191,7 @@ describe('worktree creation boundary round trips (real git and fs)', () => {
           id: record.worktreeId,
           displayName: persisted.displayName,
         });
+        // The default branch is `<display name>-<epoch ms>`.
         expect(record.branchName).toMatch(
           new RegExp(`^${persisted.displayName}-\\d+$`),
         );
@@ -3122,6 +2619,7 @@ exec git "$@"
         const holder = path.join(root, `holder-${suffix}`);
         git(singleRepo, ['worktree', 'add', '-q', '-b', branchName, holder]);
         try {
+          // The New Task dialog's deferred create, as the IPC handler runs it.
           const refusal: unknown = await createWorktreeFromSelection({
             workspaceId: SINGLE,
             workspaceKind: 'single-repo',
@@ -3136,8 +2634,10 @@ exec git "$@"
           expect(refusal instanceof Error ? refusal.message : '').toContain(
             `Branch "${branchName}" is already checked out at `,
           );
+          // No recovery-required row is left holding the branch name.
           expect(await readWorkspaceWorktrees(SINGLE)).toEqual([]);
 
+          // Once the other checkout lets the branch go, the same create works.
           git(holder, ['checkout', '-q', '--detach']);
           const { record } = await createWorktreeFromSelection({
             workspaceId: SINGLE,
@@ -3174,6 +2674,7 @@ exec git "$@"
         expect(record.trackedBaseBranch).toBe('feature/base');
         await expectRecordPersisted(SINGLE, record);
         const rows = await readWorkspaceWorktrees(SINGLE);
+        // New worktrees lead the manual order.
         expect(rows.map((row) => row.uuid)).toEqual([
           record.worktreeId,
           base.record.worktreeId,
@@ -3207,6 +2708,8 @@ exec git "$@"
         const reserved = projectWorktreeCreationRecord(
           await persistedRow(SINGLE, record.worktreeId),
         );
+        // The row may already be promoted when Git setup is fast; every other
+        // field is fixed at reservation.
         expect({ ...reserved, setupPhase: 'git-pending' }).toEqual(record);
 
         await expect(setupSettled).resolves.toBe('ready');
@@ -3302,6 +2805,7 @@ exec git "$@"
       expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
     });
 
+    // CAN-7900: a held store read once posed as a multi-repo project.
     it('refuses as settings unavailable, keeping the cause, when the project read is not authoritative', async () => {
       const held = new W5AuthorityUnreachableError('refused', 'held');
       const read = jest
@@ -3343,6 +2847,11 @@ exec git "$@"
     });
   });
 
+  // CAN-4097: worktree update and move (core.worktree.update and
+  // core.worktree.reorder), captured on unchanged develop before
+  // their policy moves into core-runtime. Patch admission, the patch's effect
+  // on the persisted row, the move's hidden-slot rule and keyed replay must
+  // stay identical across the move.
   describe('worktree metadata update and move (CAN-4097)', () => {
     function row(fields: Partial<WorktreeData> = {}): WorktreeData {
       const uuid = randomUUID();
@@ -3406,6 +2915,8 @@ exec git "$@"
         'Invalid per-repository base branches',
       ],
       [
+        // A key the wire's pattern admits but the repository id charset does
+        // not (CAN-9606).
         'a per-repository base key',
         { patch: { trackedRepoBaseBranches: { Repo_A: 'main' } } },
         'Invalid repoId: must be lowercase alphanumeric with hyphens',
@@ -3539,6 +3050,7 @@ exec git "$@"
         ['trackedRepoBaseBranches'],
       ],
       [
+        // The workspace root's synthetic id is not a plain slug (CAN-9606).
         'sets the workspace root base by its synthetic repository id',
         {},
         { trackedRepoBaseBranches: { __workspace_root__: 'develop' } },
@@ -3640,6 +3152,7 @@ exec git "$@"
         patch: { trackedBaseBranch: 'main' },
       });
       const before = await listBytes();
+      // The receipt's parameters hold the trimmed base, so this is the same request.
       await expect(
         updateWorktree({ ...request, patch: { trackedBaseBranch: 'develop' } }),
       ).resolves.toEqual(first);
@@ -3664,6 +3177,7 @@ exec git "$@"
       });
       expect(await order()).toEqual([b.uuid, hidden.uuid, c.uuid, a.uuid]);
       const before = await listBytes();
+      // A replayed key never moves the row again.
       await moveWorktree({
         workspaceId: SINGLE,
         activeWorktreeId: a.uuid,
@@ -3718,16 +3232,6 @@ exec git "$@"
   });
 
   describe('multi-repository', () => {
-    const registerArchiveFixtures = (): void =>
-      registerWorkspaceTypes(
-        new Map([
-          [SINGLE, 'single-repo'],
-          [MULTI, 'multi-repo'],
-        ]),
-      );
-    beforeEach(registerArchiveFixtures);
-    afterEach(() => registerWorkspaceTypes(new Map()));
-
     it(
       'persists per-repository bases',
       async () => {
@@ -3819,791 +3323,6 @@ exec git "$@"
     );
 
     it(
-      'refuses a project that became organization-owned before the reservation, and frees the key',
-      async () => {
-        const read = workspacePersistence.readWorkspaceOwnership;
-        let calls = 0;
-        const ownership = jest
-          .spyOn(workspacePersistence, 'readWorkspaceOwnership')
-          .mockImplementation(async (workspaceId) => {
-            calls += 1;
-            const current = await read(workspaceId);
-            return calls > 2 && current.authority === 'ok'
-              ? {
-                  ...current,
-                  owner: {
-                    type: 'organization',
-                    organizationId: 'org-1',
-                    projectId: 'project-1',
-                    instanceId: 'instance-1',
-                    bindingGeneration: 1,
-                  },
-                }
-              : current;
-          });
-        const request = {
-          workspaceId: MULTI,
-          workspaceKind: 'multi-repo',
-          branch: { kind: 'new', branchName: 'converted' },
-          base: { kind: 'repository-default' },
-          idempotencyKey: 'converted-mid-create',
-        } as const;
-        try {
-          await expect(
-            createWorktreeFromSelection(request),
-          ).rejects.toMatchObject({ reason: 'configuration-unavailable' });
-          expect(calls).toBe(3);
-          expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
-          expect(git(apiRepo, ['branch', '--list', 'converted'])).toBe('');
-        } finally {
-          ownership.mockRestore();
-        }
-        const outcome = await createWorktreeFromSelection(request);
-        expect(outcome.status).toBe('created');
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it(
-      'leaves the row recovery-required, untyped, when ownership turns unreadable before promotion',
-      async () => {
-        const read = workspacePersistence.readWorkspaceOwnership;
-        let calls = 0;
-        const ownership = jest
-          .spyOn(workspacePersistence, 'readWorkspaceOwnership')
-          .mockImplementation(async (workspaceId) => {
-            calls += 1;
-            return calls > 3 ? { authority: 'unreadable' } : read(workspaceId);
-          });
-        let failure: unknown;
-        try {
-          await createWorktreeFromSelection({
-            workspaceId: MULTI,
-            workspaceKind: 'multi-repo',
-            branch: { kind: 'new', branchName: 'owner-after-checkout' },
-            base: { kind: 'repository-default' },
-            idempotencyKey: 'owner-after-checkout',
-          }).catch((error: unknown) => {
-            failure = error;
-          });
-        } finally {
-          ownership.mockRestore();
-        }
-        expect(calls).toBeGreaterThanOrEqual(4);
-        expect(failure).toBeInstanceOf(Error);
-        expect(failure).not.toHaveProperty('reason');
-        const rows = await readWorkspaceWorktrees(MULTI);
-        expect(rows).toHaveLength(1);
-        expect(rows[0].setupPhase).not.toBe('git-ready');
-        expect(rows[0].creation?.state).toBe('recovery-required');
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it.each([
-      ['removed', ['api']],
-      ['added', ['api', 'web', 'docs']],
-    ] as const)(
-      'leaves the row recovery-required when a repository is %s before promotion',
-      async (change, ids) => {
-        const paths: Record<string, string> = {
-          api: apiRepo,
-          web: webRepo,
-          docs: singleRepo,
-        };
-        const add = workerGitWorktreeAdapter.addCreatedWorktree;
-        const config = getWorkspaceConfigPath(MULTI);
-        const spy = jest
-          .spyOn(workerGitWorktreeAdapter, 'addCreatedWorktree')
-          .mockImplementation(async (...args) => {
-            const added = await add(...args);
-            await writeJson(config, {
-              version: 1,
-              type: 'multi-repo',
-              repos: ids.map((id) => ({ id, name: id, repoPath: paths[id] })),
-            });
-            return added;
-          });
-        try {
-          await expect(
-            createWorktreeFromSelection({
-              workspaceId: MULTI,
-              workspaceKind: 'multi-repo',
-              branch: { kind: 'new', branchName: `member-${change}` },
-              base: { kind: 'repository-default' },
-            }),
-          ).rejects.toThrow("This project's repositories changed");
-        } finally {
-          spy.mockRestore();
-        }
-        const rows = await readWorkspaceWorktrees(MULTI);
-        expect(rows).toHaveLength(1);
-        expect(rows[0].setupPhase).not.toBe('git-ready');
-        expect(rows[0].creation?.state).toBe('recovery-required');
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it(
-      'never creates an existing branch again from the default when it is deleted before its checkout',
-      async () => {
-        const branch = `shared-${randomUUID().slice(0, 8)}`;
-        git(apiRepo, ['branch', branch]);
-        git(webRepo, ['commit', '-q', '--allow-empty', '-m', 'web only']);
-        git(webRepo, ['branch', branch]);
-        git(webRepo, ['reset', '-q', '--hard', 'HEAD~1']);
-        const fetch = worktreeGit.fetchOrigin;
-        let webFetches = 0;
-        const spy = jest
-          .spyOn(worktreeGit, 'fetchOrigin')
-          .mockImplementation(async (repoPath, ...rest) => {
-            if (
-              path.resolve(repoPath) === path.resolve(webRepo) &&
-              ++webFetches === 2
-            )
-              git(webRepo, ['branch', '-D', branch]);
-            return fetch(repoPath, ...rest);
-          });
-        try {
-          await expect(
-            createWorktreeFromSelection({
-              workspaceId: MULTI,
-              workspaceKind: 'multi-repo',
-              branch: { kind: 'existing', branchName: branch },
-              base: { kind: 'repository-default' },
-            }),
-          ).rejects.toThrow('is gone now');
-        } finally {
-          spy.mockRestore();
-        }
-        expect(git(webRepo, ['branch', '--list', branch])).toBe('');
-        const rows = await readWorkspaceWorktrees(MULTI);
-        expect(rows).toHaveLength(1);
-        expect(rows[0].creation?.state).toBe('recovery-required');
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it.each([
-      ['succeeds', 'exec git-upload-pack "$@"', true],
-      ['fails', 'exit 1', false],
-    ] as const)(
-      'runs one origin fetch for concurrent branch probes of a repository when it %s',
-      async (_outcome, finish, originRefreshed) => {
-        const logDir = await mkdtemp(path.join(root, 'upload-pack-'));
-        const log = path.join(logDir, 'starts');
-        const release = path.join(logDir, 'release');
-        const script = path.join(logDir, 'upload-pack.sh');
-        await writeFile(
-          script,
-          `#!/bin/sh\necho start >> '${log}'\nwhile [ ! -f '${release}' ]; do sleep 0.05; done\n${finish}\n`,
-          { mode: 0o755 },
-        );
-        git(webRepo, ['config', 'remote.origin.uploadpack', `'${script}'`]);
-        const probes: Promise<unknown>[] = [];
-        try {
-          const first = readBranchFactsAfterFetch(webRepo, 'main');
-          probes.push(first);
-          let settled = false;
-          void first.then(
-            () => (settled = true),
-            () => (settled = true),
-          );
-          const deadline = Date.now() + 10_000;
-          while (!existsSync(log) && !settled && Date.now() < deadline)
-            await new Promise((resolve) => setTimeout(resolve, 20));
-          expect(existsSync(log)).toBe(true);
-          const second = readBranchFactsAfterFetch(webRepo, 'main');
-          probes.push(second);
-          await new Promise((resolve) => setTimeout(resolve, 2_000));
-          await writeFile(release, '');
-          const facts = { local: true, remote: true, originRefreshed };
-          await expect(Promise.all([first, second])).resolves.toEqual([
-            facts,
-            facts,
-          ]);
-          const starts = await readFile(log, 'utf8');
-          expect(starts.trim().split('\n')).toEqual(['start']);
-        } finally {
-          await writeFile(release, '');
-          await Promise.allSettled(probes);
-          git(webRepo, ['config', '--unset', 'remote.origin.uploadpack']);
-        }
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it(
-      'refuses an existing branch no repository has before the key, and frees it',
-      async () => {
-        const branch = `nowhere-${randomUUID().slice(0, 8)}`;
-        const request = {
-          workspaceId: MULTI,
-          workspaceKind: 'multi-repo',
-          branch: { kind: 'existing', branchName: branch },
-          base: { kind: 'repository-default' },
-          idempotencyKey: `missing-${branch}`,
-        } as const;
-        await expect(
-          createWorktreeFromSelection(request),
-        ).rejects.toMatchObject({ reason: 'branch-not-found' });
-        expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
-        for (const repo of [apiRepo, webRepo])
-          expect(git(repo, ['branch', '--list', branch])).toBe('');
-        git(apiRepo, ['branch', branch]);
-        const outcome = await createWorktreeFromSelection(request);
-        if (outcome.status !== 'created') throw new Error('Expected a create');
-        expect(outcome.record.branchName).toBe(branch);
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it(
-      'refuses an existing branch with no origin to refresh, bounded as core-daemon',
-      async () => {
-        const branch = `offline-${randomUUID().slice(0, 8)}`;
-        const fetch = jest
-          .spyOn(worktreeGit, 'fetchOrigin')
-          .mockRejectedValue(new Error('offline'));
-        try {
-          await expect(
-            createWorktreeFromSelection({
-              workspaceId: MULTI,
-              workspaceKind: 'multi-repo',
-              branch: { kind: 'existing', branchName: branch },
-              base: { kind: 'repository-default' },
-            }),
-          ).rejects.toMatchObject({
-            reason: 'branch-not-found',
-            message: `Branch "${branch}" was not found, and origin could not be refreshed`,
-          });
-          expect(fetch).toHaveBeenCalledTimes(2);
-          for (const [, options] of fetch.mock.calls)
-            expect(options).toMatchObject({
-              nonInteractive: true,
-              timeoutMs: FETCH_TIMEOUT_MS,
-            });
-        } finally {
-          fetch.mockRestore();
-        }
-        expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    function stallAdmissionFetches(): {
-      timer: jest.SpyInstance;
-      restore: () => void;
-    } {
-      const timeout = AbortSignal.timeout.bind(AbortSignal);
-      const timer = jest
-        .spyOn(AbortSignal, 'timeout')
-        .mockImplementation((ms) => timeout(ms === FETCH_TIMEOUT_MS ? 20 : ms));
-      const fetchOrigin = worktreeGit.fetchOrigin;
-      const fetch = jest
-        .spyOn(worktreeGit, 'fetchOrigin')
-        .mockImplementation(async (repoPath, options) => {
-          const signal = options?.signal;
-          if (options?.timeoutMs !== FETCH_TIMEOUT_MS || !signal)
-            return fetchOrigin(repoPath, options);
-          return new Promise<void>((_, reject) =>
-            signal.addEventListener('abort', () =>
-              reject(new Error('fetch timed out', { cause: signal.reason })),
-            ),
-          );
-        });
-      return {
-        timer,
-        restore: () => {
-          fetch.mockRestore();
-          timer.mockRestore();
-        },
-      };
-    }
-
-    it(
-      "creates from the refs present when a repository's fetch outlasts its bound",
-      async () => {
-        const branch = `slow-${randomUUID().slice(0, 8)}`;
-        git(apiRepo, ['branch', branch]);
-        git(webRepo, ['branch', branch]);
-        const stalled = stallAdmissionFetches();
-        let outcome: Awaited<ReturnType<typeof createWorktreeFromSelection>>;
-        try {
-          outcome = await createWorktreeFromSelection({
-            workspaceId: MULTI,
-            workspaceKind: 'multi-repo',
-            branch: { kind: 'existing', branchName: branch },
-            base: { kind: 'repository-default' },
-          });
-          expect(stalled.timer).toHaveBeenCalledWith(FETCH_TIMEOUT_MS);
-        } finally {
-          stalled.restore();
-        }
-        if (outcome.status !== 'created') throw new Error('Expected a create');
-        for (const [repo, repoPath] of [
-          ['api', apiRepo],
-          ['web', webRepo],
-        ] as const)
-          expect(
-            git(
-              getWorkspaceWorktreeRepoDir(
-                MULTI,
-                outcome.record.worktreeId,
-                repo,
-              ),
-              ['rev-parse', 'HEAD'],
-            ),
-          ).toBe(git(repoPath, ['rev-parse', branch]));
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it(
-      'refuses an existing branch a repository lacks when its fetch outlasts its bound',
-      async () => {
-        const branch = `slow-unchecked-${randomUUID().slice(0, 8)}`;
-        git(apiRepo, ['branch', branch]);
-        const stalled = stallAdmissionFetches();
-        try {
-          await expect(
-            createWorktreeFromSelection({
-              workspaceId: MULTI,
-              workspaceKind: 'multi-repo',
-              branch: { kind: 'existing', branchName: branch },
-              base: { kind: 'repository-default' },
-            }),
-          ).rejects.toMatchObject({
-            reason: 'origin-unchecked',
-            message: `Couldn't check origin for branch "${branch}" in "web". Try again when origin is reachable.`,
-          });
-          expect(stalled.timer).toHaveBeenCalledWith(FETCH_TIMEOUT_MS);
-        } finally {
-          stalled.restore();
-        }
-        expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
-        expect(git(webRepo, ['branch', '--list', branch])).toBe('');
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    function failAdmissionFetch(repo: string): jest.SpyInstance {
-      const fetchOrigin = worktreeGit.fetchOrigin;
-      return jest
-        .spyOn(worktreeGit, 'fetchOrigin')
-        .mockImplementation(async (repoPath, options) => {
-          if (repoPath === repo && options?.timeoutMs === FETCH_TIMEOUT_MS)
-            throw new Error('origin unreachable');
-          return fetchOrigin(repoPath, options);
-        });
-    }
-    const originUnchecked = (
-      branch: string,
-    ): { reason: string; message: string } => ({
-      reason: 'origin-unchecked',
-      message: `Couldn't check origin for branch "${branch}" in "web". Try again when origin is reachable.`,
-    });
-
-    it(
-      "refuses an existing branch a repository lacks while its origin couldn't be checked, before the key, and frees it",
-      async () => {
-        const branch = `unchecked-${randomUUID().slice(0, 8)}`;
-        git(apiRepo, ['branch', branch]);
-        const request = {
-          workspaceId: MULTI,
-          workspaceKind: 'multi-repo',
-          branch: { kind: 'existing', branchName: branch },
-          base: { kind: 'repository-default' },
-          idempotencyKey: `unchecked-${branch}`,
-        } as const;
-        const fetch = failAdmissionFetch(webRepo);
-        try {
-          await expect(
-            createWorktreeFromSelection(request),
-          ).rejects.toMatchObject(originUnchecked(branch));
-        } finally {
-          fetch.mockRestore();
-        }
-        expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
-        expect(git(webRepo, ['branch', '--list', branch])).toBe('');
-        const outcome = await createWorktreeFromSelection(request);
-        if (outcome.status !== 'created') throw new Error('Expected a create');
-        const checkout = (repo: 'api' | 'web'): string =>
-          getWorkspaceWorktreeRepoDir(MULTI, outcome.record.worktreeId, repo);
-        expect(git(checkout('api'), ['rev-parse', 'HEAD'])).toBe(
-          git(apiRepo, ['rev-parse', branch]),
-        );
-        expect(git(checkout('web'), ['rev-parse', 'HEAD'])).toBe(
-          git(webRepo, ['rev-parse', 'main']),
-        );
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it(
-      "refuses with a source repository an existing branch a member lacks while its origin couldn't be checked, before the key",
-      async () => {
-        await writeJson(getWorkspaceConfigPath(MULTI), {
-          version: 1,
-          type: 'multi-repo',
-          sourceRepoPath: singleRepo,
-          repos: [
-            { id: 'api', name: 'api', repoPath: apiRepo },
-            { id: 'web', name: 'web', repoPath: webRepo },
-          ],
-        });
-        const branch = `unchecked-source-${randomUUID().slice(0, 8)}`;
-        git(singleRepo, ['branch', branch]);
-        git(apiRepo, ['branch', branch]);
-        const fetch = failAdmissionFetch(webRepo);
-        try {
-          await expect(
-            createWorktreeFromSelection({
-              workspaceId: MULTI,
-              workspaceKind: 'multi-repo',
-              branch: { kind: 'existing', branchName: branch },
-              base: { kind: 'repository-default' },
-            }),
-          ).rejects.toMatchObject(originUnchecked(branch));
-        } finally {
-          fetch.mockRestore();
-        }
-        expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
-        expect(git(webRepo, ['branch', '--list', branch])).toBe('');
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it(
-      'makes an existing branch new in a repository with no origin, which has nothing to check',
-      async () => {
-        const branch = `no-origin-${randomUUID().slice(0, 8)}`;
-        git(apiRepo, ['branch', branch]);
-        const fetch = failAdmissionFetch(webRepo);
-        const absent = jest
-          .spyOn(worktreeGit, 'isOriginAbsent')
-          .mockImplementation((repoPath) =>
-            Promise.resolve(repoPath === webRepo),
-          );
-        let outcome: Awaited<ReturnType<typeof createWorktreeFromSelection>>;
-        try {
-          outcome = await createWorktreeFromSelection({
-            workspaceId: MULTI,
-            workspaceKind: 'multi-repo',
-            branch: { kind: 'existing', branchName: branch },
-            base: { kind: 'repository-default' },
-          });
-          expect(absent).toHaveBeenCalledWith(webRepo);
-        } finally {
-          absent.mockRestore();
-          fetch.mockRestore();
-        }
-        if (outcome.status !== 'created') throw new Error('Expected a create');
-        expect(
-          git(
-            getWorkspaceWorktreeRepoDir(
-              MULTI,
-              outcome.record.worktreeId,
-              'web',
-            ),
-            ['rev-parse', 'HEAD'],
-          ),
-        ).toBe(git(webRepo, ['rev-parse', 'main']));
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it(
-      'refuses an existing branch no repository has without running any askpass helper when origin asks for credentials',
-      async () => {
-        const branch = `askpass-${randomUUID().slice(0, 8)}`;
-        const ran = path.join(root, 'askpass-ran');
-        const askpass = (name: string): string => {
-          const script = path.join(root, `${name}-askpass.sh`);
-          writeFileSync(
-            script,
-            `#!/bin/sh\necho ${name} >> '${ran}'\necho secret\n`,
-            { mode: 0o755 },
-          );
-          return script;
-        };
-        let requests = 0;
-        const server = createServer((_request, response) => {
-          requests += 1;
-          response.writeHead(401, {
-            'WWW-Authenticate': 'Basic realm="golden"',
-          });
-          response.end();
-        });
-        await new Promise<void>((resolve) =>
-          server.listen(0, '127.0.0.1', resolve),
-        );
-        const address = server.address();
-        const port =
-          typeof address === 'object' && address !== null ? address.port : 0;
-        const globalConfig = path.join(root, 'askpass-empty-gitconfig');
-        writeFileSync(globalConfig, '');
-        const inherited = {
-          GIT_ASKPASS: askpass('git'),
-          SSH_ASKPASS: askpass('ssh'),
-          SSH_ASKPASS_REQUIRE: 'force',
-          GIT_CONFIG_GLOBAL: globalConfig,
-          GIT_CONFIG_NOSYSTEM: '1',
-        };
-        const saved = Object.fromEntries(
-          Object.keys(inherited).map((name) => [name, process.env[name]]),
-        );
-        for (const repo of [apiRepo, webRepo])
-          git(repo, ['config', 'core.askPass', askpass('config')]);
-        git(apiRepo, [
-          'remote',
-          'set-url',
-          'origin',
-          `http://127.0.0.1:${port}/api.git`,
-        ]);
-        const sshSeen = path.join(root, 'ssh-askpass-require');
-        const ssh = path.join(root, 'record-ssh.sh');
-        writeFileSync(
-          ssh,
-          `#!/bin/sh\necho "$SSH_ASKPASS_REQUIRE" >> '${sshSeen}'\nexit 255\n`,
-          { mode: 0o755 },
-        );
-        git(webRepo, ['config', 'core.sshCommand', ssh]);
-        git(webRepo, [
-          'remote',
-          'set-url',
-          'origin',
-          'ssh://git@golden.invalid/web.git',
-        ]);
-        Object.assign(process.env, inherited);
-        try {
-          await expect(
-            createWorktreeFromSelection({
-              workspaceId: MULTI,
-              workspaceKind: 'multi-repo',
-              branch: { kind: 'existing', branchName: branch },
-              base: { kind: 'repository-default' },
-            }),
-          ).rejects.toMatchObject({
-            reason: 'branch-not-found',
-            message: `Branch "${branch}" was not found, and origin could not be refreshed`,
-          });
-        } finally {
-          for (const [name, value] of Object.entries(saved)) {
-            if (value === undefined) delete process.env[name];
-            else process.env[name] = value;
-          }
-          for (const repo of [apiRepo, webRepo]) {
-            git(repo, ['config', '--unset', 'core.askPass']);
-            git(repo, ['remote', 'set-url', 'origin', `${repo}.git`]);
-          }
-          git(webRepo, ['config', '--unset', 'core.sshCommand']);
-          await new Promise<void>((resolve) => server.close(() => resolve()));
-        }
-        expect(requests).toBeGreaterThan(0);
-        expect(existsSync(ran)).toBe(false);
-        const seen = readFileSync(sshSeen, 'utf8').trim().split('\n');
-        expect(seen.length).toBeGreaterThan(0);
-        expect(new Set(seen)).toEqual(new Set(['never']));
-        expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it.each([
-      ['an origin/ base', 'origin/develop', false],
-      ['an exact remote base', 'remote:develop', false],
-      ['a qualified remote base', 'refs/remotes/origin/develop', true],
-    ] as const)(
-      'resolves %s from the refs present without running any askpass helper when origin asks for credentials',
-      async (_form, baseBranch, qualified) => {
-        const originRef = 'refs/remotes/origin/develop';
-        const ran = path.join(root, `base-askpass-ran-${randomUUID()}`);
-        const askpass = (name: string): string => {
-          const script = path.join(root, `base-${name}-askpass.sh`);
-          writeFileSync(
-            script,
-            `#!/bin/sh\necho ${name} >> '${ran}'\necho secret\n`,
-            { mode: 0o755 },
-          );
-          return script;
-        };
-        let requests = 0;
-        const server = createServer((_request, response) => {
-          requests += 1;
-          response.writeHead(401, {
-            'WWW-Authenticate': 'Basic realm="golden"',
-          });
-          response.end();
-        });
-        await new Promise<void>((resolve) =>
-          server.listen(0, '127.0.0.1', resolve),
-        );
-        const address = server.address();
-        const port =
-          typeof address === 'object' && address !== null ? address.port : 0;
-        const globalConfig = path.join(root, 'base-askpass-empty-gitconfig');
-        writeFileSync(globalConfig, '');
-        const inherited = {
-          GIT_ASKPASS: askpass('git'),
-          SSH_ASKPASS: askpass('ssh'),
-          SSH_ASKPASS_REQUIRE: 'force',
-          GIT_CONFIG_GLOBAL: globalConfig,
-          GIT_CONFIG_NOSYSTEM: '1',
-        };
-        const saved = Object.fromEntries(
-          Object.keys(inherited).map((name) => [name, process.env[name]]),
-        );
-        const savedOriginBase = git(singleRepo, ['rev-parse', originRef]);
-        const presentBase = git(singleRepo, [
-          'commit-tree',
-          'main^{tree}',
-          '-p',
-          savedOriginBase,
-          '-m',
-          'Distinct origin base',
-        ]);
-        git(singleRepo, ['update-ref', originRef, presentBase]);
-        expect(presentBase).not.toBe(git(singleRepo, ['rev-parse', 'main']));
-        expect(presentBase).not.toBe(
-          git(singleRepo, ['rev-parse', 'refs/heads/develop']),
-        );
-        git(singleRepo, ['config', 'core.askPass', askpass('config')]);
-        git(singleRepo, [
-          'remote',
-          'set-url',
-          'origin',
-          `http://127.0.0.1:${port}/app.git`,
-        ]);
-        Object.assign(process.env, inherited);
-        let worktreeId: string;
-        try {
-          ({
-            record: { worktreeId },
-          } = await createWorktreeFromSelection({
-            workspaceId: SINGLE,
-            workspaceKind: 'single-repo',
-            branch: {
-              kind: 'new',
-              branchName: `base-askpass-${randomUUID().slice(0, 8)}`,
-            },
-            base: { kind: 'branch', baseBranch },
-            ...(qualified && { baseBranchIsQualified: true }),
-          }));
-        } finally {
-          for (const [name, value] of Object.entries(saved)) {
-            if (value === undefined) delete process.env[name];
-            else process.env[name] = value;
-          }
-          git(singleRepo, ['config', '--unset', 'core.askPass']);
-          git(singleRepo, ['remote', 'set-url', 'origin', `${singleRepo}.git`]);
-          git(singleRepo, ['update-ref', originRef, savedOriginBase]);
-          await new Promise<void>((resolve) => server.close(() => resolve()));
-        }
-        expect(requests).toBeGreaterThan(0);
-        expect(existsSync(ran)).toBe(false);
-        expect(
-          git(getWorktreeDir(SINGLE, worktreeId), ['rev-parse', 'HEAD']),
-        ).toBe(presentBase);
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it(
-      'keeps the ordinary fetch freshness when an askpass-off fetch fails',
-      async () => {
-        const logDir = await mkdtemp(path.join(root, 'freshness-'));
-        const log = path.join(logDir, 'starts');
-        const script = path.join(logDir, 'upload-pack.sh');
-        writeFileSync(
-          script,
-          `#!/bin/sh\necho "\${SSH_ASKPASS_REQUIRE:-ordinary}" >> '${log}'\n[ "$SSH_ASKPASS_REQUIRE" = never ] && exit 1\nexec git-upload-pack "$@"\n`,
-          { mode: 0o755 },
-        );
-        git(webRepo, ['config', 'remote.origin.uploadpack', `'${script}'`]);
-        const starts = async (): Promise<string[]> =>
-          (await readFile(log, 'utf8')).trim().split('\n');
-        try {
-          await worktreeGit.fetchOrigin(webRepo);
-          await expect(
-            worktreeGit.fetchOrigin(webRepo, {
-              nonInteractive: true,
-              timeoutMs: FETCH_TIMEOUT_MS,
-              signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-              dropAskpass: true,
-            }),
-          ).rejects.toThrow();
-          await worktreeGit.fetchOrigin(webRepo, { ttlMs: 60_000 });
-          expect(await starts()).toEqual(['ordinary', 'never']);
-        } finally {
-          git(webRepo, ['config', '--unset', 'remote.origin.uploadpack']);
-        }
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it(
-      'refuses an existing branch another worktree has checked out, before the key',
-      async () => {
-        const branch = `held-${randomUUID().slice(0, 8)}`;
-        const held = path.join(root, `held-${branch}`);
-        git(webRepo, ['worktree', 'add', '-q', '-b', branch, held]);
-        try {
-          await expect(
-            createWorktreeFromSelection({
-              workspaceId: MULTI,
-              workspaceKind: 'multi-repo',
-              branch: { kind: 'existing', branchName: branch },
-              base: { kind: 'repository-default' },
-            }),
-          ).rejects.toMatchObject({ reason: 'branch-checked-out' });
-          expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
-          expect(git(apiRepo, ['branch', '--list', branch])).toBe('');
-        } finally {
-          git(webRepo, ['worktree', 'remove', '--force', held]);
-        }
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it.each([
-      ['the readiness check', 1],
-      ['admission', 2],
-    ] as const)(
-      'refuses unreadable ownership at %s as configuration-unavailable, and frees the key',
-      async (_site, unreadableAt) => {
-        const read = workspacePersistence.readWorkspaceOwnership;
-        let calls = 0;
-        const ownership = jest
-          .spyOn(workspacePersistence, 'readWorkspaceOwnership')
-          .mockImplementation(async (workspaceId) => {
-            calls += 1;
-            return calls === unreadableAt
-              ? { authority: 'unreadable' }
-              : read(workspaceId);
-          });
-        const request = {
-          workspaceId: MULTI,
-          workspaceKind: 'multi-repo',
-          branch: { kind: 'new', branchName: `owner-${unreadableAt}` },
-          base: { kind: 'repository-default' },
-          idempotencyKey: `unreadable-owner-${unreadableAt}`,
-        } as const;
-        try {
-          await expect(
-            createWorktreeFromSelection(request),
-          ).rejects.toMatchObject({ reason: 'configuration-unavailable' });
-          expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
-        } finally {
-          ownership.mockRestore();
-        }
-        const outcome = await createWorktreeFromSelection(request);
-        expect(outcome.status).toBe('created');
-      },
-      TEST_TIMEOUT_MS,
-    );
-
-    it(
       "tracks a base worktree's per-repository branches",
       async () => {
         const base = await createWorktreeFromSelection({
@@ -4632,6 +3351,7 @@ exec git "$@"
     );
 
     describe('members sharing one repository', () => {
+      // `api-alias` names api's repository in other text; `api` owns it.
       beforeEach(async () => {
         await writeJson(getWorkspaceConfigPath(MULTI), {
           version: 1,
@@ -4665,6 +3385,7 @@ exec git "$@"
           await expectRecordPersisted(MULTI, outcome.record);
           const checkout = (repoId: string): string =>
             getWorkspaceWorktreeRepoDir(MULTI, worktreeId, repoId);
+          // One checkout per repository, recorded with its owner's path text.
           expect(
             (await persistedRow(MULTI, worktreeId)).creation?.checkouts,
           ).toEqual([
@@ -4734,6 +3455,9 @@ exec git "$@"
       );
 
       describe('archived while its deferred create is pending', () => {
+        // Cancelled setup deletes the created branch only under this
+        // preference. The store caches preferences across data directories,
+        // so afterEach resets it even when the case fails or times out.
         beforeEach(() => setDeleteBranchOnArchive(true));
         afterEach(() => setDeleteBranchOnArchive(false));
 
@@ -4751,6 +3475,7 @@ exec git "$@"
             const gate = new Promise<void>((resolve) => {
               release = resolve;
             });
+            // Holds each `git worktree add` before it runs.
             const addSpy = jest
               .spyOn(worktreeGit, 'createWorktree')
               .mockImplementation(async (...args) => {
@@ -4796,6 +3521,7 @@ exec git "$@"
                 throw new Error('Expected a create');
               const { worktreeId } = outcome.record;
               await held;
+              // Named while the row exists; the archive removes it.
               const owner = getWorkspaceWorktreeRepoDir(
                 MULTI,
                 worktreeId,
@@ -4808,6 +3534,8 @@ exec git "$@"
               );
               const web = getWorkspaceWorktreeRepoDir(MULTI, worktreeId, 'web');
               const metadataDir = getWorktreeDataDir(MULTI, worktreeId);
+              // One add per repository, at the owner's folder for both api
+              // members: the alias's folder is never a target or created.
               expect([...added].sort()).toEqual([owner, web].sort());
               await expect(lstat(alias)).rejects.toMatchObject({
                 code: 'ENOENT',
@@ -4819,17 +3547,21 @@ exec git "$@"
                 retainAsArchivedContainer: false,
               });
               expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
+              // Count only what the cancelled setup does from here.
               removed.length = 0;
               deleted.length = 0;
               release();
 
               await expect(settled).resolves.toBe('cancelled');
+              // The cancelled setup removes each checkout it added, once,
+              // at the folder it added it: the row naming it is gone.
               expect([...removed].sort()).toEqual(
                 [
                   [apiRepo, owner],
                   [webRepo, web],
                 ].sort(),
               );
+              // Members sharing a repository share its branch: deleted once.
               expect([...deleted].sort()).toEqual(
                 [
                   [path.resolve(apiRepo), branchName],
@@ -4865,6 +3597,10 @@ exec git "$@"
       });
     });
 
+    // CAN-9065: a deferred create cancelled by an archive while a Git add is
+    // held, by default at the check right after its source-backed root is
+    // added. `app` stands in as the source repository; its root has none of
+    // the managed files, so it would need repair.
     describe('a create archived while its deferred Git add is held', () => {
       beforeEach(async () => {
         await writeJson(getWorkspaceConfigPath(MULTI), {
@@ -4876,39 +3612,16 @@ exec git "$@"
       });
       afterEach(() => setDeleteBranchOnArchive(false));
 
-      async function failAfterCancellation(
-        worktreeId: string,
-        deleteBranch: boolean | undefined,
-        onCancellation?: () => Promise<void>,
-      ): Promise<void> {
-        const { createdAt } = await persistedRow(SINGLE, worktreeId);
-        const ref = { workspaceId: SINGLE, worktreeId, createdAt };
-        const readConfig = workspacePersistence.readWorkspaceConfig;
-        const spy = jest
-          .spyOn(workspacePersistence, 'readWorkspaceConfig')
-          .mockImplementation(async (id) => {
-            if (id !== SINGLE || !isWorktreeSetupCancellationRequested(ref))
-              return readConfig(id);
-            spy.mockRestore();
-            await onCancellation?.();
-            return { ...(await readConfig(id)), repoPath: apiRepo };
-          });
-        try {
-          await expect(
-            archiveSingleRepoWorktree({
-              workspaceId: SINGLE,
-              worktreeId,
-              retainAsArchivedContainer: false,
-              deleteBranch,
-              repoPath: singleRepo,
-            }),
-          ).rejects.toThrow('requested repository does not match');
-        } finally {
-          spy.mockRestore();
-          registerArchiveFixtures();
-        }
-      }
-
+      /**
+       * Archives the create while its add on `holdRepo` is held, then lets it
+       * run; `deleteBranch` is the archive request's own choice. With
+       * `failedKeepFirst`, an earlier archive asking to keep the branch fails
+       * after it marks the setup cancelled, before any effect. `archiveFails`
+       * makes the archive itself fail: before it removes the row, after the
+       * setup has cleaned up and before the row removal, right after the row
+       * write, or after the row removal has committed. `afterSetupCleanup`
+       * runs once the setup has cleaned up, before the archive's row removal.
+       */
       async function archiveDuringAdd({
         workspaceKind,
         holdRepo,
@@ -4918,8 +3631,6 @@ exec git "$@"
         failedKeepFirst = false,
         archiveFails,
         afterSetupCleanup,
-        afterAdd,
-        withoutAddCommit = false,
       }: {
         workspaceKind: 'single-repo' | 'multi-repo';
         holdRepo: string;
@@ -4933,8 +3644,6 @@ exec git "$@"
           | 'after-row-write'
           | 'after-row-removal';
         afterSetupCleanup?: () => void;
-        afterAdd?: (repoPath: string, branch: string) => void;
-        withoutAddCommit?: boolean;
       }): Promise<{
         settled: string;
         added: string[];
@@ -4967,22 +3676,7 @@ exec git "$@"
           .spyOn(worktreeGit, 'createWorktree')
           .mockImplementation(async (...args) => {
             await hold(args[0]);
-            const [repoPath, worktreePath, name, options = {}] = args;
-            const { onAdded } = options;
-            const branch = await createWorktree(
-              repoPath,
-              worktreePath,
-              name,
-              withoutAddCommit && onAdded
-                ? {
-                    ...options,
-                    onAdded: (added): void =>
-                      onAdded({ branch: added.branch, created: added.created }),
-                  }
-                : options,
-            );
-            afterAdd?.(repoPath, branch);
-            return branch;
+            return createWorktree(...args);
           });
         const addExisting = worktreeGit.createWorktreeForExistingBranch;
         const addExistingSpy = jest
@@ -5021,10 +3715,22 @@ exec git "$@"
               throw new Error(`Git setup settled ${early} before the held add`);
             }),
           ]);
-          if (failedKeepFirst)
-            await failAfterCancellation(outcome.record.worktreeId, false);
+          if (failedKeepFirst) {
+            // Only the single-repo archive takes the repository it expects.
+            await expect(
+              archiveSingleRepoWorktree({
+                workspaceId,
+                worktreeId: outcome.record.worktreeId,
+                retainAsArchivedContainer: false,
+                deleteBranch: false,
+                repoPath: path.join(root, 'not-the-project-repository'),
+              }),
+            ).rejects.toThrow('requested repository does not match');
+          }
           const failure = new Error('Simulated archive failure');
           if (archiveFails === 'after-setup-cleanup' || afterSetupCleanup) {
+            // The setup cancels and cleans up while the archive is still
+            // before its row removal.
             const symlinks =
               adhocMultiRepoWorkspaces.cleanupCompatibilitySymlinks;
             failureSpies.push(
@@ -5049,6 +3755,7 @@ exec git "$@"
             );
           }
           if (archiveFails === 'after-row-write') {
+            // The row is gone, then the step fails before its journal.
             const removeRow =
               worktreeCreationDecisionPort.applyReservedWorktreeRemoval;
             failureSpies.push(
@@ -5084,6 +3791,7 @@ exec git "$@"
             await expect(archived).rejects.toThrow(failure.message);
           } else {
             await archived;
+            // Count only what the cancelled setup does from here.
             deleted.length = 0;
           }
           release();
@@ -5110,6 +3818,7 @@ exec git "$@"
             branchName,
           });
           expect(settled).toBe('cancelled');
+          // Cancelled before any member is added.
           expect(added).toEqual([realpathSync(singleRepo)]);
           expect(deleted).toEqual([branchName]);
           expect(git(singleRepo, ['branch', '--list', branchName])).toBe('');
@@ -5143,6 +3852,9 @@ exec git "$@"
         TEST_TIMEOUT_MS,
       );
 
+      // The archive request's own deleteBranch: false wins over the
+      // preference for what a cancelled setup added, as it does for the
+      // archive's own branch deletion.
       it.each([
         {
           added: 'a source-backed root',
@@ -5192,57 +3904,6 @@ exec git "$@"
       );
 
       it(
-        "keeps a branch moved after its add to a merged commit, comparing the add's own commit",
-        async () => {
-          await setDeleteBranchOnArchive(true);
-          const repo = createRepository(path.join(root, 'repos'), 'moved-tip');
-          const earlier = git(repo, ['rev-parse', 'HEAD']).trim();
-          git(repo, ['commit', '-q', '--allow-empty', '-m', 'later']);
-          git(repo, ['push', '-q', 'origin', 'main']);
-          await writeJson(getWorkspaceConfigPath(SINGLE), {
-            version: 1,
-            type: 'single-repo',
-            repoPath: repo,
-          });
-          const branchName = 'feature/moved-after-add';
-          const { settled, deleted } = await archiveDuringAdd({
-            workspaceKind: 'single-repo',
-            holdRepo: repo,
-            branchName,
-            afterAdd: (repoPath, branch) =>
-              git(repoPath, ['update-ref', `refs/heads/${branch}`, earlier]),
-          });
-          expect(settled).toBe('cancelled');
-          expect(deleted).toEqual([]);
-          expect(
-            git(repo, ['rev-parse', `refs/heads/${branchName}`]).trim(),
-          ).toBe(earlier);
-          expect(git(repo, ['worktree', 'list'])).not.toContain(branchName);
-        },
-        TEST_TIMEOUT_MS,
-      );
-
-      it(
-        'keeps a branch its add made without answering the commit it made it at',
-        async () => {
-          await setDeleteBranchOnArchive(true);
-          const branchName = 'feature/added-without-commit';
-          const { settled, deleted } = await archiveDuringAdd({
-            workspaceKind: 'single-repo',
-            holdRepo: singleRepo,
-            branchName,
-            withoutAddCommit: true,
-          });
-          expect(settled).toBe('cancelled');
-          expect(deleted).toEqual([]);
-          expect(git(singleRepo, ['branch', '--list', branchName])).toContain(
-            branchName,
-          );
-        },
-        TEST_TIMEOUT_MS,
-      );
-
-      it(
         'drops the keep of an archive that failed, so a later archive follows the preference',
         async () => {
           await setDeleteBranchOnArchive(true);
@@ -5260,6 +3921,10 @@ exec git "$@"
         TEST_TIMEOUT_MS,
       );
 
+      // A cancelled setup deletes branches only once the cancelling archive
+      // has removed the row: an archive that fails first keeps them.
+      // The multi-repo create has no source repository here, so the resumed
+      // setup does not detour into the root's repair.
       it.each([
         {
           workspaceKind: 'multi-repo' as const,
@@ -5323,15 +3988,20 @@ exec git "$@"
           let holdNextRemoval = false;
           const createWorktree = worktreeGit.createWorktree;
           const withRemovalLock = worktreeGit.withWorktreeRemovalLock;
+          const readConfig = workspacePersistence.readWorkspaceConfig;
+          let cancelled: () => boolean = () => false;
           const spies = [
             jest
               .spyOn(worktreeGit, 'createWorktree')
               .mockImplementation(async (...args) => {
+                // Held once the checkout exists, so both archives see it.
                 const branch = await createWorktree(...args);
                 addHeld();
                 await addGate;
                 return branch;
               }),
+            // The setup's cancel cleanup is held inside its checkout removal,
+            // after it has started and before it deletes any branch.
             jest
               .spyOn(worktreeGit, 'withWorktreeRemovalLock')
               .mockImplementation(async (repoPath, operation) => {
@@ -5341,6 +4011,19 @@ exec git "$@"
                   await cleanupGate;
                 }
                 return withRemovalLock(repoPath, operation);
+              }),
+            // The first archive, once it has cancelled the setup, waits for
+            // the setup's cleanup to start, then fails before any effect.
+            jest
+              .spyOn(workspacePersistence, 'readWorkspaceConfig')
+              .mockImplementation(async (...args) => {
+                if (cancelled()) {
+                  cancelled = (): boolean => false;
+                  holdNextRemoval = true;
+                  releaseAdd();
+                  await cleanupHolding;
+                }
+                return readConfig(...args);
               }),
           ];
           let settle: (outcome: string) => void = () => {};
@@ -5359,12 +4042,22 @@ exec git "$@"
             if (outcome.status !== 'created')
               throw new Error('Expected a create');
             const { worktreeId } = outcome.record;
+            const { createdAt } = await persistedRow(SINGLE, worktreeId);
             await addHolding;
-            await failAfterCancellation(worktreeId, undefined, async () => {
-              holdNextRemoval = true;
-              releaseAdd();
-              await cleanupHolding;
-            });
+            cancelled = (): boolean =>
+              isWorktreeSetupCancellationRequested({
+                workspaceId: SINGLE,
+                worktreeId,
+                createdAt,
+              });
+            await expect(
+              archiveSingleRepoWorktree({
+                workspaceId: SINGLE,
+                worktreeId,
+                retainAsArchivedContainer: false,
+                repoPath: path.join(root, 'not-the-project-repository'),
+              }),
+            ).rejects.toThrow('requested repository does not match');
             await archiveSingleRepoWorktree({
               workspaceId: SINGLE,
               worktreeId,
@@ -5470,6 +4163,9 @@ exec git "$@"
         TEST_TIMEOUT_MS,
       );
 
+      // Parity with a normal archive and with each member: under the
+      // preference a cancelled setup deletes the root branch it checked out,
+      // merged only, whether it created or reused it.
       it(
         'deletes a reused, merged root branch under the delete-branch preference',
         async () => {
@@ -5602,6 +4298,11 @@ exec git "$@"
   });
 });
 
+// CAN-6897: Linux spawn-time Git resolution keeps the saved Git path while
+// the preferences document's own file keeps its device, inode, size,
+// modification and change times and has settled, and reads it again after
+// any replacement. A file changed within the settle window, a timestamp in
+// the future, or a file that cannot be stat'ed is read on every launch.
 describe('the saved Git path across launches (CAN-6897)', () => {
   const fsPromises =
     jest.requireActual<typeof FsPromisesModule>('node:fs/promises');
@@ -5612,9 +4313,10 @@ describe('the saved Git path across launches (CAN-6897)', () => {
     jest.requireActual<typeof GitExecutableModule>('../git-executable');
   const preferencesFile = (): string =>
     jest.requireActual<typeof PathsModule>('../paths').getPreferencesFilePath();
+  /** A clock past the settle window of anything written during the case. */
   const settled = (): number => Date.now() + 10_000;
-  const loadSaved = jest.fn((): Promise<string | null> =>
-    gitExecutable.getCachedGitExecutablePath(),
+  const loadSaved = jest.fn(
+    (): Promise<string | null> => gitExecutable.getCachedGitExecutablePath(),
   );
   const restores: (() => void)[] = [];
   let dataDir: string;
@@ -5687,6 +4389,7 @@ describe('the saved Git path across launches (CAN-6897)', () => {
       const resolved = new Set<string>();
       for (let launch = 0; launch < 20; launch += 1)
         resolved.add(await gitExecutable.getResolvedGitExecutableForSpawn(env));
+      // Counted before the spies are restored: restoring clears their calls.
       const steady = reads.mock.calls.length - warm;
 
       expect(warm).toBe(1);
@@ -5699,6 +4402,7 @@ describe('the saved Git path across launches (CAN-6897)', () => {
   it('reads again after a replacement with the same size and modification time', async () => {
     await saveGitPath('/opt/git/bin/git');
     const file = preferencesFile();
+    // Whole seconds, so the restored modification time is exact.
     const modified = new Date(Math.floor(Date.now() / 1_000) * 1_000 - 60_000);
     await fsPromises.utimes(file, modified, modified);
     expect(await readSavedGitExecutablePath(loadSaved, settled)).toBe(
@@ -5709,6 +4413,8 @@ describe('the saved Git path across launches (CAN-6897)', () => {
     );
     expect(loadSaved).toHaveBeenCalledTimes(1);
 
+    // A rename-replace with the same bytes: a new inode and change time,
+    // the same size and modification time.
     const bytes = await fsPromises.readFile(file);
     const replacement = `${file}.replacement`;
     await fsPromises.writeFile(replacement, bytes);
@@ -5756,6 +4462,7 @@ describe('the saved Git path across launches (CAN-6897)', () => {
     );
     expect(loadSaved).toHaveBeenCalledTimes(6);
 
+    // A stat that fails after the path was kept reads again, every time.
     const stat = jest.spyOn(fsPromises, 'stat').mockRejectedValue(
       Object.assign(new Error('EACCES: permission denied'), {
         code: 'EACCES',
@@ -5775,9 +4482,11 @@ describe('the saved Git path across launches (CAN-6897)', () => {
     restores.push(() => stat.mockRestore());
     await readSavedGitExecutablePath(loadSaved, settled);
     await readSavedGitExecutablePath(loadSaved, settled);
+    // Counted before the spy is restored: restoring clears its calls.
     const statted = stat.mock.calls
       .filter(([, options]) => options?.bigint === true)
       .map(([target]) => target);
+    // The store wrote its document at this same file.
     await expect(fsPromises.access(preferencesFile())).resolves.toBeUndefined();
     expect(statted).toEqual([preferencesFile(), preferencesFile()]);
     expect(loadSaved).toHaveBeenCalledTimes(1);
@@ -5865,6 +4574,7 @@ describeIdentityHost('desktop creation claim qualification', () => {
   let host: W5CommitLogHost;
   let store: W5CommitLogFileStore;
   let closeStoreSide: (() => Promise<void>) | undefined;
+  // Repository init dispatches on the registered desktop runtime (CAN-7952).
   let runtime: ReturnType<typeof createDesktopRuntime>;
   beforeAll(() => {
     runtime = createDesktopRuntime();
@@ -5938,6 +4648,70 @@ describeIdentityHost('desktop creation claim qualification', () => {
       expect(
         JSON.parse(await readFile(getWorkspaceConfigPath(id), 'utf8')),
       ).toMatchObject({ type: 'multi-repo' });
+      expect(await store.readReservations()).toEqual([]);
+    },
+    TEST_TIMEOUT_MS,
+  );
+  it(
+    'reclaims an owned orphan manifest with an existing worktree list',
+    async () => {
+      const { registerBoundMultiRepoWorkspace } =
+        await import('../workspace-service');
+      const owner = {
+        type: 'organization' as const,
+        organizationId: '11111111-1111-4111-8111-111111111111',
+        projectId: '22222222-2222-4222-8222-222222222222',
+        instanceId: '33333333-3333-4333-8333-333333333333',
+        bindingGeneration: 1,
+      };
+      const source = path.join(dir, 'source');
+      await mkdir(source, { recursive: true });
+      await writeJson(getWorkspaceConfigPath('owned'), {
+        version: 1,
+        type: 'multi-repo',
+        repos: [],
+        sourceRepoPath: source,
+        owner,
+        unknown: { retained: true },
+      });
+      await writeJson(getWorkspaceWorktreesFilePath('owned'), {
+        version: 1,
+        worktrees: [],
+        unknown: 'retained',
+      });
+      const result = await registerBoundMultiRepoWorkspace({
+        path: source,
+        localWorkspaceId: 'owned',
+        owner: { ...owner, bindingGeneration: 2 },
+        name: 'Owned',
+        copyRepositories: [
+          {
+            repository: {
+              provider: 'github',
+              host: 'github.com',
+              owner: 'example',
+              name: 'repo',
+              providerRepoId: null,
+              defaultBranch: 'main',
+              verification: 'VERIFIED',
+            },
+            relativePath: 'repos/repo',
+            name: 'repo',
+          },
+        ],
+      });
+      expect(result.owner?.bindingGeneration).toBe(2);
+      expect(
+        JSON.parse(await readFile(getWorkspaceConfigPath('owned'), 'utf8')),
+      ).toMatchObject({
+        owner: { bindingGeneration: 2 },
+        unknown: { retained: true },
+      });
+      expect(
+        JSON.parse(
+          await readFile(getWorkspaceWorktreesFilePath('owned'), 'utf8'),
+        ),
+      ).toMatchObject({ unknown: 'retained' });
       expect(await store.readReservations()).toEqual([]);
     },
     TEST_TIMEOUT_MS,
@@ -6207,6 +4981,10 @@ describe('launch repair of core.workspace.delete journals flagged only by the sk
   );
 });
 
+// CAN-7263 part A: a keyed worktree create that maintenance settled is stored
+// as `create-abandoned`. Its key replays a refusal, never a worktree, and an
+// older build fails closed on it. The stored form and the wire codes are
+// persistence and cross-version contracts; part B's host settles.
 describe('the create-abandoned receipt contract (CAN-7263)', () => {
   const context = { workspaceId: 'workspace-a' };
   const abandoned = {
@@ -6216,6 +4994,8 @@ describe('the create-abandoned receipt contract (CAN-7263)', () => {
   };
 
   describe('the stored create-abandoned outcome', () => {
+    // The production replays, desktop and CLI, decode through the same
+    // projection: a malformed settle is unreadable, never a clean refusal.
     const replays = [
       (stored: unknown): unknown =>
         replaySavedCreation(context.workspaceId, stored),
@@ -6359,6 +5139,7 @@ describe('the create-abandoned receipt contract (CAN-7263)', () => {
   });
 
   describe('the settle-reservation decision', () => {
+    // A core.workspaceRecovery.execute decision, read by runRequestedW5Recovery's cold maintenance.
     const settle = { kind: 'settle-reservation', reservationId: 'held-create' };
 
     it('round-trips the strict wire schemas', () => {
@@ -6415,6 +5196,7 @@ describe('the create-abandoned receipt contract (CAN-7263)', () => {
         decisions,
       );
       expect(refusal).toEqual({ reason: 'exposure-gated', decision: 0 });
+      // The recovery reply carries this reason; clients parse it strictly.
       expect(W5RecoveryReasonSchema.safeParse(refusal?.reason).success).toBe(
         true,
       );
@@ -6469,6 +5251,9 @@ describe('the create-abandoned receipt contract (CAN-7263)', () => {
   });
 });
 
+// CAN-9912 PR-R0: the worktree creation recovery inspection lives in
+// core-runtime behind read-only ports, so main and core-daemon run the same
+// check. Main keeps its signature and only binds its own ports.
 describe('creation recovery inspection in core-runtime (CAN-9912)', () => {
   const INSPECT_MODULE =
     '@canopy/core-runtime/node/worktree/creation-recovery-inspect';
@@ -6692,6 +5477,7 @@ describe('creation recovery inspection in core-runtime (CAN-9912)', () => {
         main = jest.requireActual<typeof WorktreeCreateRecovery>(
           '../worktree-create-recovery',
         );
+        // The same registry's helpers, so a bound port compares by identity.
         helpers = {
           ...jest.requireActual<Record<string, unknown>>('../paths'),
           ...jest.requireActual<Record<string, unknown>>('../git'),
@@ -6702,7 +5488,7 @@ describe('creation recovery inspection in core-runtime (CAN-9912)', () => {
             '../workspace-reference-repo',
           ),
           ...jest.requireActual<Record<string, unknown>>(
-            '@canopy/core-runtime/node/git/worktree-registration-removal',
+            '../worktree-registration-removal',
           ),
         };
       });
@@ -6714,6 +5500,8 @@ describe('creation recovery inspection in core-runtime (CAN-9912)', () => {
     const [ports, ...rest] = inspected.mock.calls[0] ?? [];
     expect(rest).toEqual(['w4', config, rows]);
     const bound = ports as Record<keyof Ports, unknown>;
+    // Directly bound: main's own helper, never a neighbour (a wrong binding
+    // such as rootRepoDir = getWorkspaceWorktreeRepoDir fails here).
     expect(bound).toMatchObject({
       rootRepoDir: helpers.getWorkspaceWorktreeRootRepoDir,
       repoDir: helpers.getWorkspaceWorktreeRepoDir,
@@ -6724,6 +5512,7 @@ describe('creation recovery inspection in core-runtime (CAN-9912)', () => {
       listRegisteredWorktreePaths: helpers.listRegisteredWorktreePaths,
       listCheckedOutBranches: helpers.listCheckedOutBranches,
     });
+    // The two wrappers call through to main's helpers.
     const worktreeDir = helpers.getWorktreeDir as (
       a: string,
       b: string,

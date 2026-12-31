@@ -1,11 +1,3 @@
-import { returnRefusedText, tellReturnedSend } from '@/lib/chatDraftInbox';
-import {
-  resolveSendIdentity,
-  useWorkspaceContextStore,
-} from '@/stores/workspaceContextStore';
-import { newComposerMessageId } from '../ids';
-import { followsLocalSend } from '../local-refusal';
-import { localSendOwner, ownsLocalSend } from '../local-send-owner';
 import { activeChatSelection } from '../active-chat-selection';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { isBotChatSeen } from '@/lib/bots/bot-chat-seen';
@@ -27,6 +19,7 @@ import {
   type UnreadChatToastOptions,
 } from '../notifications';
 import {
+  appendStaleAskUserAnswerResult,
   closeOpenTurnTimers,
   pauseOpenTurnTimer,
   resumePausedTurnTimer,
@@ -49,6 +42,20 @@ interface WorktreeTarget {
   worktreeId: string;
 }
 
+/**
+ * Settle the unread a question raised on its tab once that question stops
+ * being actionable.
+ *
+ * Rule: the tab's `unread` is cleared only when (a) the tab carries the
+ * `unreadRaisedByQuestion` marker — the question, not a completed turn,
+ * transitioned it into unread — and (b) the answer settles the tab's last
+ * unanswered question. A completed-turn unread never carries the marker and
+ * therefore survives untouched. Answers clear; dismissals and expiries only
+ * release the marker (`clearUnread: false`), immediately and whatever else is
+ * still pending, so the unread a never-read question raised survives until
+ * the chat is selected and can never be cleared by a sibling's later answer
+ * or mis-attributed to a question that is already gone.
+ */
 function settleQuestionRaisedUnread(
   worktreeChats: ChatState['worktreeChats'],
   unreadWorktreeKeys: Set<string>,
@@ -80,8 +87,13 @@ function settleQuestionRaisedUnread(
       pq.chatId,
     )
   ) {
+    // Another unanswered question on this tab still owns the unread; the
+    // answer to its last one settles it.
     return unchanged;
   }
+  // A dismissal or expiry releases the marker at once, siblings or not: the
+  // dismissed question was never read, so the unread must survive until the
+  // chat is selected, and a later answer to a sibling must not clear it.
   const shouldClear = clearUnread && tab.unread === true;
   const tabs = wc.tabs.map((candidate) => {
     if (candidate.id !== pq.chatId) return candidate;
@@ -98,33 +110,19 @@ function settleQuestionRaisedUnread(
   };
 }
 
-export class QuestionAnswerRefusedError extends Error {
-  constructor(readonly reason: string | undefined) {
-    super('Question answer was not accepted');
-    this.name = 'QuestionAnswerRefusedError';
-  }
-}
-
-function answersByCommand(pending: PendingQuestion): boolean {
+/**
+ * Whether a question's answer is a chat command rather than the local
+ * provider's waiter: an async question, or any question a web core chat
+ * raised, which its own authority settles (CAN-6175).
+ */
+function answersByCommand(
+  pending: PendingQuestion | undefined,
+): pending is PendingQuestion {
   return (
-    pending.delivery === 'async' ||
-    isWebCoreScope(pending.projectId) ||
-    isPairedComputerId(pending.projectId)
-  );
-}
-
-function returnAnswer(pq: PendingQuestion, answers: McpQuestionAnswer[]): void {
-  returnRefusedText(
-    pq.chatId,
-    formatAskUserAnswers(redactMcpAnswersForDisplay(pq.questions, answers)),
-    useWorkspaceContextStore.getState().accountEpoch,
-    undefined,
-    undefined,
-    newComposerMessageId(crypto.randomUUID()),
-  );
-  tellReturnedSend(
-    pq,
-    "Your answer came too late, so it wasn't sent. It's in the message box.",
+    pending !== undefined &&
+    (pending.delivery === 'async' ||
+      isWebCoreScope(pending.projectId) ||
+      isPairedComputerId(pending.projectId))
   );
 }
 
@@ -134,6 +132,14 @@ export const createQuestionsSlice: StateCreator<
   [],
   ChatQuestionsSlice
 > = (set, get) => {
+  // Shared answer implementation: performs the provider IPC, applies the
+  // desktop accepted/stale-fallback state transitions, and (for stale answers)
+  // dispatches the fallback message. A `sentAsMessage` reply means main already
+  // sent the answer, so it never falls back. Returns the worktree owning the answered
+  // question so awaited callers can flush persistence before acknowledging.
+  // Both the fire-and-forget (`answerMcpQuestion`) and awaited
+  // (`answerMcpQuestionAndWait`) variants reuse it so their behavior stays
+  // identical apart from the durable flush.
   const applyAnswer = async (
     requestId: string,
     answers: McpQuestionAnswer[],
@@ -141,6 +147,8 @@ export const createQuestionsSlice: StateCreator<
   ): Promise<WorktreeTarget | undefined> => {
     const pending = get().pendingQuestions[requestId];
     if (pending !== undefined && isPairedComputerId(pending.projectId)) {
+      // Answered only by a press, under the fence it minted, and never a
+      // secret: that is entered on the paired computer (CAN-8566).
       if (
         pairedFence === undefined ||
         pending.questions.some(
@@ -158,6 +166,10 @@ export const createQuestionsSlice: StateCreator<
           answers,
         });
       } catch (error) {
+        // An answer its computer didn't answer in time may have settled
+        // there: the view is read again under the unconfirmed notice, and
+        // the card keeps the answer for a retry. Loaded here, since the
+        // module reads the store this slice is part of.
         void import('../paired-call-timeout').then((timeouts) =>
           timeouts.isPairedCallTimeout(error)
             ? timeouts.showUnconfirmedPairedChange(pairedFence, pending)
@@ -167,13 +179,11 @@ export const createQuestionsSlice: StateCreator<
       }
       return { projectId: pending.projectId, worktreeId: pending.worktreeId };
     }
-    const localAccountEpoch = localSendOwner(pending?.projectId ?? '');
-    if (pending && answersByCommand(pending)) {
+    if (answersByCommand(pending)) {
       const target = {
         projectId: pending.projectId,
         worktreeId: pending.worktreeId,
       };
-      let reason: string | undefined;
       const result = await get().dispatchChatCommand(
         target,
         {
@@ -182,39 +192,23 @@ export const createQuestionsSlice: StateCreator<
           questionId: requestId,
           answers,
         },
-        {
-          callerReportsFailure: true,
-          onResult: (answer) => {
-            reason = answer.reason;
-          },
-        },
+        // The question card says the answer wasn't sent and keeps it.
+        { callerReportsFailure: true },
       );
-      if (result !== 'accepted') throw new QuestionAnswerRefusedError(reason);
+      if (result !== 'accepted')
+        throw new Error('Question answer was not accepted');
       return target;
     }
-    if (
-      localAccountEpoch !== undefined &&
-      pending &&
-      ((await resolveSendIdentity(localAccountEpoch)) === null ||
-        !ownsLocalSend(localAccountEpoch))
-    )
-      throw new Error('Question answer was not accepted');
     const response = await localChatBackend().chat.answerMcpQuestion({
       requestId,
       answers,
     });
-    if (!response.accepted) {
-      if (!pending || !followsLocalSend(localAccountEpoch)) return undefined;
-      const { projectId, worktreeId, chatId } = pending;
-      if (get().pendingQuestions[requestId]?.answeredAt === undefined) {
-        get().expireMcpQuestion(requestId);
-        const scope = get().worktreeChats[`${projectId}/${worktreeId}`];
-        if (!scope || scope.tabs.some(({ id }) => id === chatId))
-          returnAnswer(pending, answers);
-      }
-      return { projectId, worktreeId };
-    }
-    if (!ownsLocalSend(localAccountEpoch)) return undefined;
+    let fallbackDispatch:
+      | {
+          text: string;
+          target: { projectId: string; worktreeId: string; chatId: string };
+        }
+      | undefined;
     let target: WorktreeTarget | undefined;
     let clearedUnreadChatId: string | undefined;
     set((state) => {
@@ -229,13 +223,20 @@ export const createQuestionsSlice: StateCreator<
       const canonicalAnswer = canonicalScope && pq.answeredAt !== undefined;
       const answeredAt = Date.now();
       const displayAnswers = redactMcpAnswersForDisplay(pq.questions, answers);
+      const fallbackMessageText = formatAskUserAnswers(displayAnswers);
       const key = `${pq.projectId}/${pq.worktreeId}`;
       const wc = state.worktreeChats[key];
       let nextWorktreeChats = state.worktreeChats;
       let nextPendingQuestions = state.pendingQuestions;
-      const sentAsMessage = response.sentAsMessage === true;
+      // Main already admitted this restored question's answer as an ordinary
+      // message in the same commit that marked it answered (CAN-8564): there
+      // is no provider waiting to resume and nothing left to send from here.
+      const sentAsMessage =
+        response.accepted && response.sentAsMessage === true;
       if (wc && !canonicalAnswer) {
         if (sentAsMessage) {
+          // Canonical scopes project the admitted message and the turn from
+          // main's revisions; only a legacy scope closes its stale timers.
           if (!canonicalScope) {
             let tabsChanged = false;
             const tabs = wc.tabs.map((tab) => {
@@ -254,7 +255,9 @@ export const createQuestionsSlice: StateCreator<
               };
             }
           }
-        } else {
+        } else if (response.accepted) {
+          // Canonical runtime projects `awaiting_input` as streaming and
+          // settles the turn itself; only legacy scopes resume locally.
           let tabsChanged = false;
           const tabs = wc.tabs.map((tab) => {
             if (tab.id !== pq.chatId) {
@@ -288,9 +291,51 @@ export const createQuestionsSlice: StateCreator<
               [key]: updated,
             };
           }
+        } else {
+          let staleResultAppended = false;
+          const tabs = wc.tabs.map((tab) => {
+            if (tab.id !== pq.chatId) {
+              return tab;
+            }
+            const result = appendStaleAskUserAnswerResult(
+              tab.messages,
+              pq,
+              fallbackMessageText,
+            );
+            if (!result.appended) {
+              return tab;
+            }
+            staleResultAppended = true;
+            return {
+              ...tab,
+              status: 'idle' as const,
+              messages: closeOpenTurnTimers(result.messages, {
+                closePaused: true,
+              }),
+              lastEventAt: answeredAt,
+            };
+          });
+          const updated = staleResultAppended ? { ...wc, tabs } : wc;
+          if (staleResultAppended) {
+            nextWorktreeChats = {
+              ...state.worktreeChats,
+              [key]: updated,
+            };
+          }
         }
       }
-      if (!canonicalAnswer) {
+      if (!response.accepted && !canonicalAnswer) {
+        nextPendingQuestions = { ...state.pendingQuestions };
+        delete nextPendingQuestions[requestId];
+        fallbackDispatch = {
+          text: fallbackMessageText,
+          target: {
+            projectId: pq.projectId,
+            worktreeId: pq.worktreeId,
+            chatId: pq.chatId,
+          },
+        };
+      } else if (!canonicalAnswer) {
         nextPendingQuestions = {
           ...state.pendingQuestions,
           [requestId]: {
@@ -300,6 +345,9 @@ export const createQuestionsSlice: StateCreator<
           },
         };
       }
+      // The question is no longer actionable either way: clear the unread it
+      // raised so the sidebar row does not keep a bare blue dot with nothing
+      // new to see once the orange question dot goes away.
       const settled = settleQuestionRaisedUnread(
         nextWorktreeChats,
         state.unreadWorktreeKeys,
@@ -321,19 +369,32 @@ export const createQuestionsSlice: StateCreator<
       clearedUnreadChatId &&
       isScopeRevisionedLive(get(), target.projectId, target.worktreeId)
     ) {
+      // Durable read state is main-owned; without this relay the persisted
+      // unread would resurrect the dot on the next launch. Attention is left
+      // alone: answering a question does not dismiss a pending plan review.
       void get().dispatchChatCommand(target, {
         type: 'chat.mark_read',
         chatId: clearedUnreadChatId,
       });
     }
+    if (fallbackDispatch) {
+      await get().sendMessage(
+        fallbackDispatch.text,
+        undefined,
+        fallbackDispatch.target,
+      );
+    }
     return target;
   };
 
+  // Shared dismiss implementation: performs the provider IPC and removes the
+  // entry, scheduling a save so the removal is projected. Returns the worktree
+  // target so awaited callers can flush before acknowledging.
   const applyDismiss = async (
     requestId: string,
   ): Promise<WorktreeTarget | undefined> => {
     const pending = get().pendingQuestions[requestId];
-    if (pending && answersByCommand(pending)) {
+    if (answersByCommand(pending)) {
       const target = {
         projectId: pending.projectId,
         worktreeId: pending.worktreeId,
@@ -394,6 +455,8 @@ export const createQuestionsSlice: StateCreator<
       let unreadToast: UnreadChatToastOptions | null = null;
       let osQuestionPing: UnreadChatToastOptions | null = null;
 
+      // Store all MCP questions for live worktrees regardless of selected
+      // worktree so background agents don't hang waiting for an answer.
       set((state) => {
         const currentWc = state.worktreeChats[key];
         let nextWorktreeChats = state.worktreeChats;
@@ -407,6 +470,7 @@ export const createQuestionsSlice: StateCreator<
             })
           : currentWc === undefined ||
             currentWc.activeTabId !== event.chatId ||
+            // A collapsed chat panel is not on screen even as the active tab.
             state.hiddenChatTabIds.has(event.chatId) ||
             key !== visibleKey;
         const existingPending =
@@ -441,6 +505,9 @@ export const createQuestionsSlice: StateCreator<
                     ...(shouldMarkUnread
                       ? { unread: true, attentionDismissedAt: undefined }
                       : {}),
+                    // Only a transition into unread is attributable to this
+                    // question; an already-unread tab keeps whatever raised it,
+                    // and a manual mark left over from before is dropped.
                     ...(shouldUpdateUnread
                       ? {
                           unreadRaisedByQuestion: true,
@@ -498,6 +565,10 @@ export const createQuestionsSlice: StateCreator<
               worktreeId: event.worktreeId,
               chatId: event.chatId,
               questions: event.questions,
+              // When the bridge forwards an explicit `toolUseId` on the IPC
+              // payload (Codex paths), copy it onto the pending record so the
+              // transcript matcher can pair this card to a specific tool_use
+              // block deterministically. Left undefined for the Claude path.
               ...(event.toolUseId ? { toolUseId: event.toolUseId } : {}),
             },
           },
@@ -522,7 +593,9 @@ export const createQuestionsSlice: StateCreator<
         () => {
           scheduleIdleChatUnload();
         },
-        () => {},
+        () => {
+          // IPC failed — leave pending so the user can retry
+        },
       );
     },
 
@@ -531,10 +604,16 @@ export const createQuestionsSlice: StateCreator<
       answers,
       pairedFence,
     ): Promise<void> => {
+      // Hydrated/already-answered records resolve as an idempotent success and
+      // never re-invoke the provider waiter — this backs duplicate-answer safety
+      // after a restart and portal command retries.
       const existing = get().pendingQuestions[requestId];
       if (existing?.answeredAt !== undefined) {
         return;
       }
+      // A rejected IPC here propagates, leaving the question actionable. The
+      // answered record is committed by main before the IPC resolves, so no
+      // renderer-side flush is needed for durability.
       await applyAnswer(requestId, answers, pairedFence);
       scheduleIdleChatUnload();
     },
@@ -544,15 +623,24 @@ export const createQuestionsSlice: StateCreator<
         () => {
           scheduleIdleChatUnload();
         },
-        () => {},
+        () => {
+          // IPC failed — leave pending so the user can retry
+        },
       );
     },
 
     dismissMcpQuestionAndWait: async (requestId): Promise<void> => {
+      // A missing entry (already dismissed/removed) is an idempotent completed
+      // no-op — no provider call, no rejection. An already-answered record is
+      // retained on purpose for durable answered projection: a stale/out-of-
+      // order dismiss must not erase it, mirroring the answer path's
+      // `answeredAt` guard.
       const existing = get().pendingQuestions[requestId];
       if (!existing || existing.answeredAt !== undefined) {
         return;
       }
+      // A rejected IPC here propagates, leaving the question actionable. The
+      // removal is committed by main before the IPC resolves.
       await applyDismiss(requestId);
       scheduleIdleChatUnload();
     },

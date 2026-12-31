@@ -57,7 +57,6 @@ import type {
 } from '@canopy/desktop-shared/types';
 import {
   addGitWorktree,
-  type GitWorktreeAdded,
   classifyWorktreeAddFailure,
   readGitHeadState,
   appendBranchSuffix,
@@ -124,7 +123,6 @@ import {
   lowerSpawnedProcessPriority,
   prepareBackgroundProcessLaunch,
 } from './background-process';
-import { renameWithRetry } from './atomic-file';
 import { getCanopyJsonPath, writeCanopyJson } from './canopy-json';
 import {
   invalidateGitFetchFreshness,
@@ -147,13 +145,14 @@ import {
   invalidateGitStatusCache,
   isGitWriteSubcommand,
   runCoalescedGitStatus,
-} from './desktop-git-tree-snapshot';
+} from './git-tree-snapshot';
 
 const execFileAsync: typeof execFile.__promisify__ = promisify(execFile);
 if (typeof setGitExecutableResolver === 'function') {
   setGitExecutableResolver(getResolvedGitExecutableForSpawn);
 }
 export const WORKTREE_GIT_TIMEOUT_MS = 30_000;
+/** Budget for a metadata probe against origin (`ls-remote`, `fetch` of one ref). */
 const GIT_REMOTE_PROBE_TIMEOUT_MS = 10_000;
 const CHECK_IGNORE_CHUNK_SIZE = 5_000;
 const IGNORED_LISTING_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
@@ -196,6 +195,14 @@ export {
 
 export { getCurrentBranchDisplayName };
 
+/**
+ * CAN-8378: cancelling a Git call also ends the processes Git started (a
+ * `core.fsmonitor` hook, transport helpers). They are found and signalled while
+ * Git is still alive, then Node ends Git as before: `taskkill /T` on Windows, a
+ * one-snapshot `ps` walk of every descendant on POSIX. Calls without a signal
+ * are untouched.
+ */
+/** `%SystemRoot%\\System32\\taskkill.exe`, never a PATH lookup; `null` when SystemRoot is not absolute. */
 function systemTaskkill(): string | null {
   try {
     return windowsExecutable(
@@ -210,6 +217,7 @@ function systemTaskkill(): string | null {
 const GIT_HELPER_TERMINATE_GRACE_MS = 3_000;
 const PS_COLUMNS = 'pid=,ppid=,lstart=';
 
+/** Node's own abort error: a cancelled call never reports a Git failure. */
 function gitCancelledError(signal: AbortSignal): Error {
   const cause: unknown = signal.reason;
   return Object.assign(new Error('The operation was aborted'), {
@@ -219,6 +227,7 @@ function gitCancelledError(signal: AbortSignal): Error {
   });
 }
 
+/** Node's `timeout` shape (`killed`, SIGTERM, `code: null`), which callers read, even when Git exited during the helper walk. */
 function gitTimedOutError(error: unknown): Error {
   return Object.assign(
     error instanceof Error ? error : new Error('Git timed out'),
@@ -226,6 +235,12 @@ function gitTimedOutError(error: unknown): Error {
   );
 }
 
+/**
+ * Awaits a Git launched under `cancel`. A cancelled call reports the cancel
+ * and a timed-out one Node's timeout shape, even if Git exited 0 while its
+ * helpers were being ended; other failures go to `fail`. A cancel wins over
+ * an earlier timeout: the caller that aborted gets its own reason back.
+ */
 async function settleGit<T>(
   pending: Promise<T> & { child: ChildProcess },
   cancel: ReturnType<typeof gitTreeCancel>,
@@ -244,6 +259,11 @@ async function settleGit<T>(
   return result;
 }
 
+/**
+ * Ends Git and the processes it started when `signal` aborts or `timeoutMs`
+ * passes, whichever comes first; the other is then a no-op. Replaces Node's
+ * own `timeout`, which ends only Git.
+ */
 function gitTreeCancel(
   signal: AbortSignal | undefined,
   timeoutMs?: number,
@@ -266,11 +286,14 @@ function gitTreeCancel(
   let ending = false;
   let walked = false;
   let timedOut = false;
+  // A helper Git left behind can hold Git's output pipes open; once a
+  // cancelled Git has exited, the call settles without waiting for it.
   const release = (): void => {
     git?.stdout?.destroy();
     git?.stderr?.destroy();
   };
   const onAbort = (): void => {
+    // A cancel during the timeout's helper walk settles when the walk ends, within the listing's 5 s, so the helpers are always signalled first.
     if (ending) {
       if (walked) endGit.abort(signal?.reason);
       return;
@@ -278,9 +301,11 @@ function gitTreeCancel(
     ending = true;
     clearTimeout(timer);
     if (!timedOut) signal?.removeEventListener('abort', onAbort);
+    // A timeout ends Git as Node's `timeout` did; a cancel, even one during the timeout's walk, aborts it.
     const end = (): void => {
       walked = true;
       if (timedOut && !signal?.aborted) {
+        // The streams close before the kill, as Node's execFile timeout does.
         release();
         git?.kill('SIGTERM');
       } else endGit.abort(signal?.reason);
@@ -295,8 +320,10 @@ function gitTreeCancel(
       (hostPlatformOperatingSystem() === 'win32' && !taskkill)
     )
       return end();
+    // A launch can throw (spawn EPERM); that must not escape a timer or listener, and Git still ends.
     try {
       if (taskkill) {
+        // shortcut: taskkill resolves the PID after Git's liveness check, so a Git that exits in between and a new process given its PID would have that tree ended; assign Git to a Job Object at launch (Windows-lane follow-up).
         execFile(
           taskkill,
           ['/PID', String(pid), '/T', '/F'],
@@ -305,12 +332,15 @@ function gitTreeCancel(
         );
         return;
       }
+      // execFile drops `detached`, so Git has no process group to signal.
+      // shortcut: a helper that detached before the cancel (watchman, fsmonitor--daemon) is left running, which is intended for shared daemons.
       const root = pid;
       execFile(
         '/bin/ps',
         ['-A', '-o', PS_COLUMNS],
         { timeout: 5_000 },
         (error, stdout) => {
+          // Git exited during the listing: its PID may name another process now.
           if (git && (git.exitCode !== null || git.signalCode !== null))
             return end();
           if (error)
@@ -325,8 +355,11 @@ function gitTreeCancel(
             const helpers = descendantPidsOf(root, stdout);
             const started = psStartTimes(stdout);
             signalGitHelpers(helpers, 'SIGTERM');
+            // As the clone path does: SIGKILL whatever ignored SIGTERM, but only
+            // a PID whose start time is unchanged, never a reused one.
             if (helpers.length > 0)
               setTimeout(() => {
+                // A re-read that can't launch sends no SIGKILL, the safe side.
                 try {
                   execFile(
                     '/bin/ps',
@@ -334,6 +367,7 @@ function gitTreeCancel(
                     { timeout: 5_000 },
                     (_error, again) => {
                       const now = psStartTimes(again);
+                      // shortcut: a PID reused within the same second, or between this read and the kill, is still signalled; use process handles (pidfd) if Node exposes them.
                       signalGitHelpers(
                         helpers.filter(
                           (pid) =>
@@ -383,6 +417,7 @@ function gitTreeCancel(
   };
 }
 
+/** Logs a helper launch that threw, by error name and code only: its arguments name PIDs and paths. */
 function warnHelperLaunchFailed(error: unknown): void {
   const name: unknown = Reflect.get(Object(error), 'name');
   const code: unknown = Reflect.get(Object(error), 'code');
@@ -398,12 +433,14 @@ function signalGitHelpers(pids: number[], signal: NodeJS.Signals): void {
     try {
       process.kill(pid, signal);
     } catch (error) {
+      // ESRCH: it already exited. Anything else is reported, not thrown.
       if (Reflect.get(Object(error), 'code') !== 'ESRCH')
         // eslint-disable-next-line no-console
         console.warn('[git] Could not end a cancelled Git helper', { error });
     }
 }
 
+/** pid → start time (`lstart`) in `ps -o pid=,ppid=,lstart=` output. */
 function psStartTimes(psOutput: string): Map<number, string> {
   const started = new Map<number, string>();
   for (const line of psOutput.split('\n')) {
@@ -414,6 +451,7 @@ function psStartTimes(psOutput: string): Map<number, string> {
   return started;
 }
 
+/** Every descendant of `root` in `ps -o pid=,ppid=` output. */
 function descendantPidsOf(root: number, psOutput: string): number[] {
   const children = new Map<number, number[]>();
   for (const line of psOutput.split('\n')) {
@@ -431,6 +469,10 @@ function descendantPidsOf(root: number, psOutput: string): number[] {
   return found;
 }
 
+/**
+ * `env` without the variables whose name contains `ASKPASS` (`GIT_ASKPASS`,
+ * `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE`) when `drop` is set (CAN-8939).
+ */
 function withoutAskpass(
   drop: boolean | undefined,
   env: NodeJS.ProcessEnv,
@@ -443,13 +485,10 @@ function withoutAskpass(
   );
 }
 
-function withSshAskpassNever(
-  never: boolean | undefined,
-  env: NodeJS.ProcessEnv,
-): NodeJS.ProcessEnv {
-  return never ? { ...env, SSH_ASKPASS_REQUIRE: 'never' } : env;
-}
-
+/**
+ * `env` with `GIT_ALLOW_PROTOCOL` set last to `allowed`, over any inherited
+ * value, when `allowed` is given (CAN-8939).
+ */
 function withAllowedProtocols(
   allowed: string | undefined,
   env: NodeJS.ProcessEnv,
@@ -461,6 +500,7 @@ async function runGit(
   args: string[],
   cwd?: string,
   options?: {
+    /** Exact environment shared by the routed branch hint and daemon lookup. */
     environment?: NodeJS.ProcessEnv;
     timeoutMs?: number;
     maxBuffer?: number;
@@ -471,10 +511,13 @@ async function runGit(
     disableReplaceObjects?: boolean;
     nonInteractive?: boolean;
     skipLfsSmudge?: boolean;
+    /** Checked before the executable lookup and again right before the launch; never kills a started Git. */
     beforeLaunch?: AbortSignal;
+    /** Untranslated diagnostics, for a caller that matches git's stderr. */
     untranslated?: boolean;
+    /** Drops every `*ASKPASS*` variable, so no inherited askpass helper runs. */
     dropAskpass?: boolean;
-    sshAskpassNever?: boolean;
+    /** Replaces any inherited `GIT_ALLOW_PROTOCOL`, so only these transports run. */
     allowProtocol?: string;
   },
 ): Promise<string> {
@@ -491,10 +534,7 @@ async function runGit(
   const launchEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
     withAllowedProtocols(
       options?.allowProtocol,
-      withSshAskpassNever(
-        options?.sshAskpassNever,
-        withoutAskpass(options?.dropAskpass, scoped.env(env)),
-      ),
+      withoutAskpass(options?.dropAskpass, scoped.env(env)),
     );
   const launch = prepareBackgroundProcessLaunch(
     await getResolvedGitExecutableForSpawn(),
@@ -525,13 +565,15 @@ async function runGit(
             ...(options?.skipLfsSmudge ? { GIT_LFS_SKIP_SMUDGE: '1' } : {}),
             ...(options?.untranslated ? { LC_ALL: 'C' } : {}),
           }),
-          maxBuffer: options.maxBuffer ?? 1024 * 1024 * 8,
+          maxBuffer: 1024 * 1024 * 8,
           signal: cancel.signal,
           windowsHide: process.platform === 'win32',
         },
         (failure, stdout, stderr) => {
           cancel.done();
           if (invalidateStatusOnWrite) invalidateGitStatusCache(cwd);
+          // A cancelled call reports the cancel, even if Git exited (0 or not)
+          // while its helpers were being ended.
           if (options.signal?.aborted) {
             reject(gitCancelledError(options.signal));
             return;
@@ -555,6 +597,7 @@ async function runGit(
                     ? `${baseMessage}\n${trimmedStderr}`
                     : baseMessage,
               );
+              // The rewrap keeps only the message, so a timeout's killed and signal are carried over.
               reject(
                 classifyGitError(
                   timedOut ? gitTimedOutError(wrapped) : wrapped,
@@ -570,6 +613,9 @@ async function runGit(
       if (launch.lowerPriorityAfterSpawn && typeof child.pid === 'number') {
         lowerSpawnedProcessPriority(child.pid);
       }
+      // ChildProcess errors do not cover errors emitted by its stdin stream.
+      // After a cancel, the callback above settles the call with the cancel.
+      // The timer stays armed: a Git that outlives this rejection still ends at its deadline, as Node's timeout did.
       child.stdin?.on('error', (error) => {
         if (!options.signal?.aborted) reject(error);
       });
@@ -704,7 +750,9 @@ const TURN_DIFF_PAIR_REF_NAMESPACE = 'refs/app/turn-diff-pairs';
 const GIT_OBJECT_ID_RE = /^[0-9a-f]{40,64}$/;
 const fetchOriginPromises = new Map<string, Promise<void>>();
 const worktreeRemovalQueues = new Map<string, Promise<void>>();
+/** Last completion time per repository/origin fetch key, consulted by TTL-aware callers. */
 const fetchOriginCompletedAtMs = new Map<string, number>();
+/** Shorter retry window for failed automatic fetches. */
 const fetchOriginRetryAfterAtMs = new Map<string, number>();
 const FETCH_ORIGIN_IDENTITY_CACHE_TTL_MS = 5_000;
 const fetchOriginIdentityCache = new Map<
@@ -792,8 +840,6 @@ async function resolveFetchOriginUrl(
   }
 }
 
-const NO_ASKPASS_FETCH_KEY_SUFFIX = '\0no-askpass';
-
 function fetchOriginStateKey(
   fetchKey: string,
   originUrl: string | null,
@@ -808,10 +854,7 @@ async function invalidateFetchOriginFreshness(
   commonDir: string,
   originUrl: string | null,
 ): Promise<void> {
-  for (const fetchKey of [commonDir, `${commonDir}#prune`].flatMap((key) => [
-    key,
-    `${key}${NO_ASKPASS_FETCH_KEY_SUFFIX}`,
-  ])) {
+  for (const fetchKey of [commonDir, `${commonDir}#prune`]) {
     const stateKey = fetchOriginStateKey(fetchKey, originUrl);
     fetchOriginCompletedAtMs.delete(stateKey);
     fetchOriginRetryAfterAtMs.delete(stateKey);
@@ -832,6 +875,7 @@ function buildTurnDiffRefPrefix(projectId: string, worktreeId: string): string {
   return `${TURN_DIFF_REF_NAMESPACE}/${projectId}/${worktreeStorageKey(projectId, worktreeId)}`;
 }
 
+/** A captured turn's start-end pair, written only by the host (CAN-8806). */
 function buildTurnDiffPairRefName(
   projectId: string,
   worktreeId: string,
@@ -863,11 +907,25 @@ export async function getGitCommonDir(
   signal?: AbortSignal,
   environment?: NodeJS.ProcessEnv,
 ): Promise<string> {
+  // macOS exposes /var through the /private/var symlink. Electron launches can
+  // therefore observe two spellings for the same repository across processes,
+  // which would split any durable state keyed by the common Git directory.
   const read = async (): Promise<string> =>
     realpath(await resolveGitCommonDir(repoPath, signal, environment));
   return signal || environment
     ? read()
     : observeGitCommonDirectory(repoPath, read);
+}
+
+export async function getGitPath(
+  repoPath: string,
+  gitPath: string,
+): Promise<string> {
+  const resolvedGitPath = await runGit(
+    ['rev-parse', '--git-path', gitPath],
+    repoPath,
+  );
+  return resolveGitPath(repoPath, resolvedGitPath);
 }
 
 export interface GitHeadWatchState {
@@ -952,31 +1010,69 @@ export async function getHeadCommitSha(
   }
 }
 
+/**
+ * Git's `ext::` remote helper executes an arbitrary command, and the `--`
+ * separator does not stop it: `--` only ends OPTION parsing, so `ext::sh -c
+ * ...` is still honoured as a remote. `getRemoteHeadCommitSha` is reached from
+ * an UNATTENDED background marketplace refresh using a persisted `sourceUrl`,
+ * with no user in the loop to notice, so the transport is allowlisted here
+ * rather than relying on the separator. `cloneRepo` has the same exposure; its
+ * one unattended caller, the refresh of Canopy's checkout of a shared
+ * marketplace for Codex (CAN-10114), admits only https without credentials or
+ * `git@host:path` (`SHARED_CODEX_MARKETPLACE_SOURCE` in plugin-service.ts).
+ */
 const ALLOWED_GIT_REMOTE_SCHEMES = ['https', 'http', 'ssh', 'git', 'file'];
 
+/**
+ * Returns the normalized remote when its transport is allowed, otherwise
+ * `null`. Callers must pass the RETURNED value to git, not the original -
+ * validating one string and shelling out with another is how a guard silently
+ * stops guarding.
+ */
 function allowedGitRemoteTransport(remote: string): string | null {
   const trimmed = remote.trim();
   if (!trimmed || trimmed.startsWith('-')) {
     return null;
   }
+  // Windows drive-letter path (`C:\repos\x`). Checked before the scheme test,
+  // which would otherwise read `C` as a scheme and reject it - leaving a
+  // local-path Codex-only marketplace on Windows unable to resolve a remote
+  // revision at all.
   if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
     return trimmed;
   }
+  // scp-style shorthand: user@host:path (no scheme, no `::` helper syntax).
   if (/^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:/.test(trimmed)) {
     return trimmed;
   }
+  // Require the `://` separator explicitly. `<scheme>::` is git's REMOTE-HELPER
+  // syntax, not a transport: `ext::sh -c ...` runs an arbitrary command, and
+  // matching a bare `:` would let `ssh::payload` inherit the allowlisted name
+  // `ssh` while still selecting a helper.
   const scheme = trimmed.match(/^([A-Za-z][A-Za-z0-9+.-]*):\/\//)?.[1];
   if (scheme) {
     return ALLOWED_GIT_REMOTE_SCHEMES.includes(scheme.toLowerCase())
       ? trimmed
       : null;
   }
+  // GitHub `owner/repo` shorthand, the form marketplaces are commonly
+  // persisted in. Without this it falls through as a bare local path and
+  // `ls-remote` fails, so a Codex-only marketplace stored in shorthand could
+  // never resolve a remote revision and so could never automatically escape
+  // structural suppression.
+  //
+  // The optional `@<ref>` suffix mirrors `parseGitHubSource`
+  // (`skills/source-parser.ts`), which accepts and strips it. Keep the two in
+  // step: a shape that parser admits but this one rejects silently reopens the
+  // gap above for that source.
   const shorthand = trimmed.match(
     /^([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9][A-Za-z0-9._-]*)(?:@[^/\s]+)?$/,
   );
   if (shorthand) {
     return `https://github.com/${shorthand[1]}/${shorthand[2]}`;
   }
+  // No scheme at all: a bare local path, which is never a helper. Anything
+  // still carrying `::` is helper syntax and is refused.
   return /^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed) || trimmed.includes('::')
     ? null
     : trimmed;
@@ -1005,6 +1101,12 @@ export async function getRemoteHeadCommitSha(
   }
 }
 
+/**
+ * Raw unified diff of the working tree (committed + uncommitted tracked
+ * changes) against the branch's merge-base with its comparison base. Falls
+ * back to diffing against HEAD when no merge base resolves. Untracked files
+ * are NOT included — code-review-diff.ts appends them separately.
+ */
 export async function getCombinedDiffText(
   repoPath: string,
   baseBranch?: string,
@@ -1026,6 +1128,8 @@ export async function getCombinedDiffText(
 
 export async function listUntrackedFiles(repoPath: string): Promise<string[]> {
   try {
+    // -z emits NUL-separated raw paths; without it git C-quotes non-ASCII
+    // names ("caf\303\251.txt"), which no caller expects.
     const output = await runGitRaw(
       ['ls-files', '--others', '--exclude-standard', '-z'],
       repoPath,
@@ -1034,6 +1138,15 @@ export async function listUntrackedFiles(repoPath: string): Promise<string[]> {
   } catch {
     return [];
   }
+}
+
+export type RawDiffStatus = 'A' | 'D' | 'M' | 'T' | 'U';
+
+export interface RawDiffEntry {
+  path: string;
+  status: RawDiffStatus;
+  srcMode: string;
+  dstMode: string;
 }
 
 export interface StrictWorkingTreeGitOptions {
@@ -1049,6 +1162,44 @@ function decodeStrictGitPaths(buffer: Buffer): string[] {
   return decoded.split('\0').filter(Boolean);
 }
 
+export async function listWorkingTreeDiffAgainstHead(
+  repoPath: string,
+  options: StrictWorkingTreeGitOptions,
+): Promise<RawDiffEntry[]> {
+  return listWorkingTreeDiffAgainstCommit(repoPath, 'HEAD', options);
+}
+
+export async function listWorkingTreeDiffAgainstCommit(
+  repoPath: string,
+  sha: string,
+  options: StrictWorkingTreeGitOptions,
+): Promise<RawDiffEntry[]> {
+  const records = decodeStrictGitPaths(
+    await runGitUntrimmedBuffer(
+      ['diff', '--raw', '-z', '--no-renames', '--end-of-options', sha],
+      repoPath,
+      options,
+    ),
+  );
+  const result: RawDiffEntry[] = [];
+  for (let index = 0; index < records.length; index += 2) {
+    const header = records[index];
+    const path = records[index + 1];
+    if (!header || !path) throw new Error('Git returned malformed raw diff');
+    const match = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z])$/.exec(header);
+    if (!match || !['A', 'D', 'M', 'T', 'U'].includes(match[3])) {
+      throw new Error(`Git returned unsupported raw diff status: ${header}`);
+    }
+    result.push({
+      srcMode: match[1],
+      dstMode: match[2],
+      status: match[3] as RawDiffStatus,
+      path,
+    });
+  }
+  return result;
+}
+
 export async function listUntrackedFilesStrict(
   repoPath: string,
   options: StrictWorkingTreeGitOptions,
@@ -1062,6 +1213,42 @@ export async function listUntrackedFilesStrict(
   );
 }
 
+export async function getHeadCommitShaStrict(
+  repoPath: string,
+  options: StrictWorkingTreeGitOptions,
+): Promise<string | null> {
+  try {
+    const output = await runGitUntrimmedBuffer(
+      ['rev-parse', '--verify', 'HEAD'],
+      repoPath,
+      options,
+    );
+    const sha = output.toString('utf8').trim();
+    if (!/^[a-fA-F0-9]{40}$/.test(sha)) {
+      throw new Error('Git returned an invalid HEAD commit');
+    }
+    return sha;
+  } catch (error) {
+    try {
+      await runGitUntrimmedBuffer(
+        ['symbolic-ref', '-q', 'HEAD'],
+        repoPath,
+        options,
+      );
+      return null;
+    } catch {
+      throw error;
+    }
+  }
+}
+
+/**
+ * Whether a remote caller may read `filePath` between two turn snapshots
+ * (CAN-8806): the start-end pair is one a captured turn recorded (a pair ref
+ * that only the host writes, at capture), and the host's own diff between
+ * the two trees names the file, or a rename's or copy's prior path. Chat
+ * state isn't consulted: a remote session can write it.
+ */
 export async function capturedTurnPath(
   repoPath: string,
   projectId: string,
@@ -1072,12 +1259,18 @@ export async function capturedTurnPath(
     filePath,
   }: { startTree: string; endTree: string; filePath: string },
 ): Promise<boolean> {
+  // The ordered pair a captured turn recorded, read as an exact ref only:
+  // never a pair of snapshots from different turns, nor a branch or tag
+  // whose name spells the ref's path (reviews 2 and 3).
   const paired =
     (await resolveExactRefSha(
       repoPath,
       buildTurnDiffPairRefName(projectId, worktreeId, startTree, endTree),
     ).catch(() => '')) === endTree;
+  // A name with U+FFFD may be another, undecodable name (review 2).
   if (!paired || filePath.includes('\uFFFD')) return false;
+  // `--name-status -z`: a status, then its path, or both paths of a rename
+  // or copy.
   const fields = await runGit(
     [
       'diff',
@@ -1090,6 +1283,7 @@ export async function capturedTurnPath(
       endTree,
     ],
     repoPath,
+    // Replacement refs can't swap a recorded tree's contents (review 4).
     { preserveWhitespace: true, disableReplaceObjects: true },
   ).then(
     (output) => output.split('\0'),
@@ -1126,6 +1320,7 @@ export async function cleanupPersistedTurnDiffTreeRefs(
     .map((line) => line.trim())
     .filter(Boolean);
 
+  // Archive holds storage admission until every started deletion settles.
   await settleAll(
     refs.map((refName) => runGit(['update-ref', '-d', refName], repoPath)),
   );
@@ -1180,6 +1375,11 @@ export async function doesRemoteBranchExist(
   );
 }
 
+/**
+ * Fetch one origin branch into its tracking ref, for a branch that was pushed
+ * after the last fetch (a just-opened pull request's head). Rejects when the
+ * fetch fails; the checkout policy reads that as a missing branch.
+ */
 async function fetchOriginBranchRef(
   repoPath: string,
   branchName: string,
@@ -1196,6 +1396,63 @@ async function fetchOriginBranchRef(
       signal: AbortSignal.timeout(GIT_REMOTE_PROBE_TIMEOUT_MS),
       nonInteractive: true,
     },
+  );
+}
+
+async function listOriginBranchNames(
+  repoPath: string,
+  patterns: string[],
+): Promise<string[]> {
+  if (patterns.length === 0) {
+    return [];
+  }
+
+  try {
+    const output = await runGit(
+      ['ls-remote', '--heads', 'origin', ...patterns],
+      repoPath,
+      { timeoutMs: WORKTREE_GIT_TIMEOUT_MS },
+    );
+
+    return output
+      .split('\n')
+      .map((line) => line.trim().split('\t')[1])
+      .filter((refName): refName is string =>
+        Boolean(refName?.startsWith('refs/heads/')),
+      )
+      .map((refName) => refName.slice('refs/heads/'.length));
+  } catch {
+    return [];
+  }
+}
+
+export async function doesOriginBranchExist(
+  repoPath: string,
+  branchName: string,
+): Promise<boolean> {
+  if (await doesRemoteBranchExist(repoPath, branchName)) {
+    return true;
+  }
+
+  const remoteUrl = await getRemoteUrl(repoPath);
+  if (!remoteUrl) {
+    return false;
+  }
+
+  const parents = parentBranchNames(branchName);
+  const descendantPattern = `${branchName}/*`;
+  const descendantPrefix = `${branchName}/`;
+  const originBranchNames = await listOriginBranchNames(repoPath, [
+    branchName,
+    descendantPattern,
+    ...parents,
+  ]);
+
+  return originBranchNames.some(
+    (originBranchName) =>
+      originBranchName === branchName ||
+      originBranchName.startsWith(descendantPrefix) ||
+      parents.includes(originBranchName),
   );
 }
 
@@ -1365,6 +1622,7 @@ async function checkIgnoredPathChunk(
   noIndex: boolean,
   signal: AbortSignal | undefined,
 ): Promise<Set<string>> {
+  // An aborted request starts no new batch.
   signal?.throwIfAborted();
   if (relativePaths.length === 0) {
     return new Set();
@@ -1426,6 +1684,14 @@ export async function checkIgnoredPaths(
   return ignoredPaths;
 }
 
+/**
+ * Whether a remote caller may see `filePath`'s working-tree side (CAN-8685):
+ * `withheld` for an untracked file Git ignores, otherwise `readable`. Git
+ * matches the name literally:
+ * `--no-index` keeps a glob in the name from matching another, tracked file,
+ * and the file counts as tracked only if `ls-files` names exactly it.
+ * Rejects if a Git call fails.
+ */
 export async function workingTreeIgnoreState(
   cwd: string,
   filePath: string,
@@ -1442,13 +1708,25 @@ export async function workingTreeIgnoreState(
   return tracked.split('\0').includes(filePath) ? 'readable' : 'withheld';
 }
 
+/**
+ * Ignored untracked paths under `cwd`, relative to it, from one pass over the
+ * working tree. A directory ignored as a whole is a single entry ending in
+ * `/`, so the listing stays small. Use this for a whole-tree index:
+ * `git check-ignore` tests paths one at a time (about 1.5 ms each in a large
+ * repository, minutes for 150,000 files). Both report only untracked paths
+ * under the standard exclude sources.
+ */
 export async function listIgnoredPathEntries(
   cwd: string,
   signal?: AbortSignal,
 ): Promise<string[]> {
   const executable = await getResolvedGitExecutableForSpawn();
+  // An aborted request starts no listing; a running one ends with it.
   signal?.throwIfAborted();
   return new Promise((resolvePromise, reject) => {
+    // An abort answers before the killed child exits; an aborted listing
+    // settles once it has, so the caller's work has really stopped. A child
+    // that never spawned has no close to wait for.
     let spawned = false;
     let closed = false;
     let settleOnClose: (() => void) | undefined;
@@ -1503,6 +1781,11 @@ export async function isGitRepo(
   }
 }
 
+/**
+ * Like {@link isGitRepo}, but only git's own "not a git repository" answer
+ * is false. Any other failure throws, including exit 128 for a checkout git
+ * refuses to read (dubious ownership, a bad `core.bare`).
+ */
 export async function isGitRepoOrThrow(dir: string): Promise<boolean> {
   try {
     await runGit(['rev-parse', '--git-dir'], dir, { untranslated: true });
@@ -1510,6 +1793,7 @@ export async function isGitRepoOrThrow(dir: string): Promise<boolean> {
   } catch (error) {
     if (
       getErrorExitCode(error) === 128 &&
+      // git 2.56 words a `.git` file that points nowhere differently.
       /\b(?:not a git repository|gitfile does not point to a valid repository)\b/i.test(
         extractGitErrorStderr(error) ?? '',
       )
@@ -1524,6 +1808,20 @@ export async function getRepoName(dir: string): Promise<string> {
   return basename(topLevelPath);
 }
 
+/**
+ * Build the `git` argv for a clone.
+ *
+ * When `followRedirects` is false, {@link STRICT_REMOTE_CONFIG} is placed
+ * BEFORE the `clone` subcommand — the only position git honors a config
+ * override — which refuses ALL HTTP redirects for this clone. That is the SSRF
+ * defense the initial-URL allowlist cannot provide: an attacker-influenceable
+ * https URL can pass address validation and then 3xx-redirect git to a
+ * loopback/private/link-local host, which is never revalidated. `--` ends
+ * option parsing so a hostile `url` (e.g. `--upload-pack=…`) cannot be read as
+ * a git flag (argument injection).
+ *
+ * Exported for a deterministic command-construction test.
+ */
 export function buildCloneRepoArgs(
   url: string,
   destination: string,
@@ -1549,9 +1847,14 @@ export async function cloneRepo(
     skipLfsSmudge?: boolean;
     signal?: AbortSignal;
     timeoutMs?: number;
+    /** The caller reserved `destination` empty; a refused clone removes it. */
     destinationCreatedByRequest?: boolean;
   },
 ): Promise<void> {
+  // Default stays redirect-following so unrelated callers (workspace/repo
+  // clones of trusted remotes) are unchanged; only callers that pass
+  // `followRedirects: false` (a plugin from a share or a remote session)
+  // refuse them.
   const strict = options?.followRedirects === false;
   const gitOptions = {
     nonInteractive: options?.nonInteractive === true,
@@ -1583,6 +1886,11 @@ export async function cloneRepo(
   });
 }
 
+/**
+ * The checkout a `--no-checkout` clone skipped: `checkout -f` populates the
+ * tree exactly as the clone's own checkout would, hooks included. An empty
+ * repository has nothing to check out.
+ */
 async function checkOutClonedHead(
   destination: string,
   gitOptions: {
@@ -1597,6 +1905,7 @@ async function checkOutClonedHead(
     await runGit([...config, 'checkout', '-q', '-f'], destination, gitOptions);
 }
 
+/** Whether a fresh clone's HEAD names a commit; an unborn HEAD does not. */
 async function clonedHeadExists(
   destination: string,
   signal?: AbortSignal,
@@ -1609,12 +1918,24 @@ async function clonedHeadExists(
   return head !== '';
 }
 
+/**
+ * A `--quiet` probe's expected "no answer" is exit status 1 (an unborn HEAD,
+ * or a HEAD that is not a symbolic ref). Cancellation and every other
+ * failure are rethrown, so a cancelled clone never completes.
+ */
 function quietProbeMiss(error: unknown, signal?: AbortSignal): string {
   signal?.throwIfAborted();
   if (Reflect.get(Object(error), 'code') === 1) return '';
   throw error;
 }
 
+/**
+ * CAN-7169: the one clone sequence for every Electron clone. The caller's
+ * clone runs without a checkout; the HEAD it names is read with the shared
+ * validator; only then does the caller's checkout run. A refused HEAD fails
+ * the way a failed `git clone` does: the directory the clone created is
+ * removed and nothing is checked out.
+ */
 async function cloneThenCheckOut(
   destination: string,
   steps: {
@@ -1624,6 +1945,8 @@ async function cloneThenCheckOut(
     checkOut(): Promise<void>;
   },
 ): Promise<void> {
+  // Resolved once; the existence check, the HEAD read and any removal all
+  // use this one path.
   const target = resolve(destination);
   const existedBefore =
     steps.destinationCreatedByRequest !== true &&
@@ -1631,13 +1954,19 @@ async function cloneThenCheckOut(
       () => true,
       () => false,
     ));
+  // Each caller's clone step settles only after its git process has exited.
   await steps.clone();
   await refuseInvalidClonedHead(target, existedBefore, steps.signal);
   await steps.checkOut();
 }
 
+/**
+ * CAN-7169: thrown when a remote's HEAD names a branch Git would not accept
+ * as a branch name. The clone is removed before anything is checked out.
+ */
 export class InvalidRemoteHeadCloneError extends Error {
   readonly code = 'invalid-remote-default-branch';
+  /** Why the refused clone was left in place; removal is never retried. */
   readonly cleanupError: unknown;
 
   constructor(destination: string, cleanupError?: unknown) {
@@ -1651,6 +1980,10 @@ export class InvalidRemoteHeadCloneError extends Error {
   }
 }
 
+/**
+ * CAN-7169: `checkout` and `reset` reject `--end-of-options` on Git before
+ * 2.43, so their revisions are refused here when they would read as an option.
+ */
 function revisionArgument(revision: string): string {
   if (revision.startsWith('-'))
     throw new Error('The revision is not a valid revision.');
@@ -1662,6 +1995,13 @@ function assertedRef(name: GitRefName): GitRefName {
   return name;
 }
 
+/**
+ * Removes a refused clone at exactly `target`, the path resolved before the
+ * clone ran. A destination that existed before the clone is never removed,
+ * and neither is anything that is no longer a real folder (a symlink or a
+ * file) when removal starts. The removal is tried once; whatever is left is
+ * logged and returned for the caller to report.
+ */
 async function removeRefusedClone(
   target: string,
   existedBefore: boolean,
@@ -1689,6 +2029,12 @@ async function removeRefusedClone(
   }
 }
 
+/**
+ * Reads the branch a fresh `--no-checkout` clone's HEAD names. A name Git
+ * would not accept as a branch (an option-shaped `--upload-pack=…`, say) is
+ * refused and the clone fails closed; `removeRefusedClone` decides what may
+ * be removed.
+ */
 async function refuseInvalidClonedHead(
   target: string,
   existedBefore: boolean,
@@ -1710,6 +2056,16 @@ async function refuseInvalidClonedHead(
 const CLONE_STDERR_TAIL_BYTES = 16 * 1024;
 const CLONE_TERMINATE_GRACE_MS = 3_000;
 
+/**
+ * `cloneRepo` for the interactive Add project flow: identical environment,
+ * redirect policy, and checkout, plus live `--progress` reporting and
+ * cancellation that reaches git's helper processes (`git-remote-https`,
+ * `index-pack`). On POSIX git runs in its own process group so an abort can
+ * signal the whole tree; SIGTERM lets git remove its partial directory, and
+ * SIGKILL follows if it does not exit promptly. On Windows the tree is ended
+ * with `taskkill /T`. The promise settles only after git has exited, so a
+ * caller can safely remove the destination afterwards.
+ */
 export async function cloneRepoWithLiveProgress(
   url: string,
   destination: string,
@@ -1721,6 +2077,9 @@ export async function cloneRepoWithLiveProgress(
   if (options.signal?.aborted) throw new Error('Clone cancelled');
   const executable = await getResolvedGitExecutableForSpawn();
   if (options.signal?.aborted) throw new Error('Clone cancelled');
+  // CAN-7169: the shared clone sequence. `run` is one live-progress Git step
+  // (the `--no-checkout` clone, then its checkout) and settles only after git
+  // has exited.
   await cloneThenCheckOutWithLiveProgress(url, destination, options.signal, {
     run: (args: string[], cwd: string | undefined): Promise<void> =>
       new Promise<void>((resolvePromise, reject) => {
@@ -1741,6 +2100,8 @@ export async function cloneRepoWithLiveProgress(
           if (child.pid === undefined) return;
           const exited = child.exitCode !== null || child.signalCode !== null;
           if (process.platform === 'win32') {
+            // taskkill names Git's PID, which may belong to another process
+            // once Git's exit was seen; stop waiting for a held stderr instead.
             if (exited) {
               child.stderr.destroy();
               return;
@@ -1748,6 +2109,7 @@ export async function cloneRepoWithLiveProgress(
             const taskkill = systemTaskkill();
             if (!taskkill) child.kill('SIGKILL');
             else
+              // shortcut: taskkill resolves the PID after Git's liveness check, so a Git that exits in between and a new process given its PID would have that tree ended; assign Git to a Job Object at launch (Windows-lane follow-up).
               execFile(
                 taskkill,
                 ['/PID', String(child.pid), '/T', '/F'],
@@ -1756,9 +2118,14 @@ export async function cloneRepoWithLiveProgress(
               );
             return;
           }
+          // A process group's ID isn't reused while it has members, so Git's
+          // group is signalled even after Git itself exited.
+          // shortcut: an emptied group whose ID a new group leader took within the grace gets the signal; record helper start times if that ever matters.
           try {
             process.kill(-child.pid, signal);
-          } catch {}
+          } catch {
+            /* Already exited. */
+          }
         };
         const abort = (): void => {
           if (aborted) return;
@@ -1816,6 +2183,11 @@ export async function cloneRepoWithLiveProgress(
   });
 }
 
+/**
+ * The clone and its checkout for {@link cloneRepoWithLiveProgress}: the
+ * remote's HEAD is checked before anything is checked out, and the checkout
+ * reports its own progress, as the clone's checkout did.
+ */
 async function cloneThenCheckOutWithLiveProgress(
   url: string,
   destination: string,
@@ -1839,6 +2211,14 @@ async function cloneThenCheckOutWithLiveProgress(
   });
 }
 
+/**
+ * Check out one revision of `url` into a new `destination`: the pinned
+ * `commitSha` when given (verified after checkout, never another commit), else
+ * `ref`, else the remote's HEAD. Returns the checked-out commit. The caller
+ * validates `ref` and `commitSha` against its allow-list first; both are passed
+ * after `--end-of-options`. Hooks, filters (LFS) and redirects behave as in
+ * `cloneRepo`.
+ */
 export async function fetchRepoRevision(
   url: string,
   destination: string,
@@ -1890,6 +2270,14 @@ export async function fetchRepoRevision(
   return head;
 }
 
+/**
+ * CAN-9546: resolves only when `commitSha` is `tip` or one of its ancestors
+ * on `url`, so a pin can't name a commit the listing never offered (a
+ * fork-network object GitHub serves by sha, a force-pushed-away commit).
+ * Fetches the tip's commits only (`--filter=tree:0`) into `scratch`, which it
+ * removes. `tip` is validated by the caller and passed after
+ * `--end-of-options`.
+ */
 export async function assertCommitReachable(
   url: string,
   scratch: string,
@@ -1916,6 +2304,9 @@ export async function assertCommitReachable(
       ],
       scratch,
     );
+    // No promisor remote is left, so a commit absent from the tip's history
+    // is never fetched lazily (outside the strict settings): it rejects, as
+    // exit 1 (not an ancestor) does.
     await runGit(['remote', 'remove', 'origin'], scratch);
     await runGit(
       ['config', '--unset-all', 'extensions.partialclone'],
@@ -1941,6 +2332,8 @@ export async function fetchOrigin(
   repoPath: string,
   options: Parameters<typeof fetchAvailableOrigin>[1] = {},
 ): Promise<void> {
+  // Only automatic observations may silently skip an unavailable target.
+  // Explicit and lifecycle fetches keep their ordinary Git success/error contract.
   if (options.ttlMs !== undefined) {
     const { withGitReadPath } = await import('./worktree-read-availability');
     try {
@@ -1963,22 +2356,29 @@ async function fetchAvailableOrigin(
     backgroundPriority?: boolean;
     nonInteractive?: boolean;
     timeoutMs?: number;
-    reportFailure?: boolean;
-    dropAskpass?: boolean;
   } = {},
 ): Promise<void> {
   const prune = options.prune === true;
-  const dropAskpass = options.dropAskpass === true;
+  // Deduplicate concurrent fetches per git common dir, but keep pruned and
+  // non-pruned fetches on separate keys: a caller that needs stale
+  // `origin/<b>` refs pruned must not be satisfied by an in-flight
+  // non-pruning fetch that leaves them behind.
   const commonDir = await getGitCommonDir(repoPath).catch(() => repoPath);
-  const fetchKey = `${prune ? `${commonDir}#prune` : commonDir}${
-    dropAskpass ? NO_ASKPASS_FETCH_KEY_SUFFIX : ''
-  }`;
+  const fetchKey = prune ? `${commonDir}#prune` : commonDir;
   const originUrl = await resolveFetchOriginUrl(commonDir, repoPath);
   const stateKey = fetchOriginStateKey(fetchKey, originUrl);
   const fetchIdentity: GitFetchFreshnessIdentity | null = originUrl
     ? { commonDir, originUrl, prune }
     : null;
   let freshnessIdentity: GitFetchFreshnessIdentity | null = null;
+  // `ttlMs` callers (periodic diff-stats refresh) accept bounded staleness:
+  // every worktree of a repo shares the same common dir, so without a TTL a
+  // fleet of worktrees re-fetches the same remote once per poll cycle each.
+  // User-initiated flows (push/pull/branch dialogs) omit `ttlMs` and always
+  // fetch. Successful automatic freshness is advisory and durable across app
+  // relaunches; origin identity is part of validation so a changed remote is a
+  // cold miss. Failed automatic fetches use a shorter process-local and durable
+  // retry window so an offline machine is not retried on every poll tick.
   if (options.ttlMs !== undefined) {
     const now = Date.now();
     const retryAfterAt = fetchOriginRetryAfterAtMs.get(stateKey);
@@ -2023,22 +2423,15 @@ async function fetchAvailableOrigin(
       await waitForPromiseWithSignal(activeFetch, options.signal);
     } catch (error) {
       if (options.signal === undefined) {
-        if (options.reportFailure === true) throw error;
         return;
       }
-      if (!dropAskpass)
-        await invalidateFetchOriginFreshness(commonDir, originUrl);
+      await invalidateFetchOriginFreshness(commonDir, originUrl);
       throw error;
     }
     return;
   }
 
-  const args = [
-    ...(dropAskpass ? ['-c', 'core.askPass='] : []),
-    'fetch',
-    ...(prune ? ['--prune'] : []),
-    'origin',
-  ];
+  const args = prune ? ['fetch', '--prune', 'origin'] : ['fetch', 'origin'];
   if (options.signal !== undefined) {
     try {
       await runGit(args, repoPath, {
@@ -2046,12 +2439,9 @@ async function fetchAvailableOrigin(
         backgroundPriority: options.backgroundPriority,
         nonInteractive: options.nonInteractive,
         timeoutMs: options.timeoutMs,
-        dropAskpass,
-        sshAskpassNever: dropAskpass,
       });
     } catch (error) {
-      if (!dropAskpass)
-        await invalidateFetchOriginFreshness(commonDir, originUrl);
+      await invalidateFetchOriginFreshness(commonDir, originUrl);
       throw error;
     }
     const succeededAt = Date.now();
@@ -2069,8 +2459,6 @@ async function fetchAvailableOrigin(
     backgroundPriority: options.backgroundPriority,
     nonInteractive: options.nonInteractive,
     timeoutMs: options.timeoutMs,
-    dropAskpass,
-    sshAskpassNever: dropAskpass,
   })
     .then(async () => {
       const succeededAt = Date.now();
@@ -2105,8 +2493,7 @@ async function fetchAvailableOrigin(
       fetchOriginPromises.delete(stateKey);
     });
   fetchOriginPromises.set(stateKey, fetchPromise);
-  if (options.reportFailure === true) await fetchPromise;
-  else await fetchPromise.catch(() => undefined);
+  await fetchPromise.catch(() => undefined);
 }
 
 export async function getAheadBehindCounts(
@@ -2137,6 +2524,8 @@ export async function pullBranchFastForward(
   repoPath: string,
   branchName: GitRefName,
 ): Promise<void> {
+  // CAN-7169: only a validated name, which never starts with '-', re-checked
+  // here. The argv (and the command Git's errors echo) is unchanged.
   assertGitRefName(branchName);
   await runGit(['pull', '--ff-only', 'origin', branchName], repoPath);
 }
@@ -2146,6 +2535,7 @@ export async function pullBranchRebase(
   branchName: GitRefName,
 ): Promise<void> {
   await runGit(
+    // CAN-7169: only a validated name, which never starts with '-'.
     ['pull', '--rebase', '--autostash', 'origin', assertedRef(branchName)],
     repoPath,
   );
@@ -2196,15 +2586,20 @@ export async function hasUnmergedPaths(repoPath: string): Promise<boolean> {
 async function abortMerge(repoPath: string): Promise<void> {
   try {
     await runGit(['merge', '--abort'], repoPath);
-  } catch {}
+  } catch {
+    // No merge in progress
+  }
 }
 
 async function removeOriginRemote(repoPath: string): Promise<void> {
   try {
     await runGit(['remote', 'remove', 'origin'], repoPath);
-  } catch {}
+  } catch {
+    // Best-effort cleanup so linking can be retried.
+  }
 }
 
+/** The local-branch reads that decide whether a new name is free. */
 function gitBranchNameReads(repoPath: string): GitBranchNameReads {
   return {
     localBranchExists: (branch) => doesLocalBranchExist(repoPath, branch),
@@ -2216,6 +2611,12 @@ function gitBranchNameReads(repoPath: string): GitBranchNameReads {
   };
 }
 
+/**
+ * Check whether creating a branch with the given name would conflict with
+ * existing refs in the hierarchy (e.g. "robin" conflicts when
+ * "robin/api-382/logger-test" already exists, because git stores refs as
+ * files/directories and a name can't be both).
+ */
 function hasRefConflict(
   repoPath: string,
   branchName: string,
@@ -2223,36 +2624,18 @@ function hasRefConflict(
   return hasGitBranchRefConflict(gitBranchNameReads(repoPath), branchName);
 }
 
-function originTrackingBranchNameReads(repoPath: string): GitBranchNameReads {
-  return {
-    localBranchExists: (branch) => doesRemoteBranchExist(repoPath, branch),
-    listLocalBranchesUnder: (name) =>
-      runGit(
-        ['for-each-ref', '--format=%(refname)', `refs/remotes/origin/${name}/`],
-        repoPath,
-      ),
-  };
-}
-
-export function hasOriginBranchRefConflict(
-  repoPath: string,
-  branchName: string,
-): Promise<boolean> {
-  return hasGitBranchRefConflict(
-    originTrackingBranchNameReads(repoPath),
-    branchName,
-  );
-}
-
 export async function validateBranchName(
   repoPath: string,
   branchName: string,
 ): Promise<boolean> {
+  // CAN-7169: never hand Git an option-shaped name, even to validate it.
   if (branchName.startsWith('-')) return false;
   try {
     await runGit(['check-ref-format', '--branch', branchName], repoPath);
     return true;
   } catch (error) {
+    // Git exits 128 for an invalid branch. Missing/unusable Git is not a name
+    // collision: keep its actionable error instead of exhausting generated IDs.
     if (
       hostOperatingSystem() === 'linux' &&
       !(
@@ -2268,18 +2651,25 @@ export async function validateBranchName(
   }
 }
 
+/** Rename takes a literal local branch name, not a previous-checkout expression. */
 export async function checkBranchNameForRename(
   repoPath: string,
   name: string,
 ): Promise<'invalid-branch-name' | 'branch-unavailable' | null> {
+  // These branch-only restrictions are not checked on a fully qualified ref;
+  // NUL cannot be passed in argv at all.
   if (name.startsWith('-') || name === 'HEAD' || name.includes('\0'))
     return 'invalid-branch-name';
   try {
+    // Full-ref validation exits 1 for invalid syntax. The --branch form exits
+    // 128, indistinguishable from an unreadable Git config or repository.
     await runGit(['check-ref-format', `refs/heads/${name}`], repoPath);
   } catch (error) {
     if (getErrorExitCode(error) === 1) return 'invalid-branch-name';
     throw error;
   }
+  // An exact lookup also finds loose refs with different casing on a
+  // case-insensitive filesystem. A branch --list pattern would miss them.
   for (const branch of [name, ...parentBranchNames(name)]) {
     try {
       await runGit(
@@ -2341,10 +2731,16 @@ export async function resolveSharedAvailableBranchName(
   return null;
 }
 
+/**
+ * Return a branch name that is safe to create.  If `branchName` would collide
+ * with an existing ref hierarchy, appends `-2`, `-3`, … until a free name is
+ * found.
+ */
 function safeBranchName(repoPath: string, branchName: string): Promise<string> {
   return selectAvailableGitBranchName(gitBranchNameReads(repoPath), branchName);
 }
 
+/** Read-only Git for the shared worktree name probe, with the selected executable. */
 export function runWorktreeNameProbeGit(
   args: string[],
   cwd: string,
@@ -2421,6 +2817,7 @@ async function readBranchListWorktrees(
   return { output, checkoutPath: worktreePath };
 }
 
+/** Read-only equivalent of branch -d's upstream-or-main-HEAD merge gate. */
 export async function readLocalBranchMergeState(
   repoPath: string,
   branchName: string,
@@ -2439,6 +2836,8 @@ export async function readLocalBranchMergeState(
   if (!row) return { exists: false, merged: true };
   const [, tip, upstream] = row.split(' ');
   if (!tip) throw new Error('Cannot resolve the local branch tip.');
+  // Like branch -d, a configured upstream that no longer resolves (pruned
+  // after its remote branch was deleted) falls back to HEAD.
   const configuredBase = upstream
     ? await runGit(
         ['rev-parse', '--verify', '--quiet', '--end-of-options', upstream],
@@ -2466,6 +2865,7 @@ export async function readLocalBranchMergeState(
   }
 }
 
+/** The Git reads `worker.git.branch.list` runs in one checkout. */
 export function gitBranchListReads(
   worktreePath: string,
   signal?: AbortSignal,
@@ -2516,6 +2916,13 @@ export async function listBranches(
   );
 }
 
+/**
+ * The desktop's port for `worker.git.checkout` and `worker.git.branch.create`
+ * in one checkout: today's runners and environments. Status and the current
+ * branch use the desktop-shared runner (with the user's Canopy environment);
+ * the rest use this module's runner, and only the single-branch fetch is
+ * non-interactive. Exact creation checks the signal before its first effect.
+ */
 export function gitBranchWritePort(
   worktreePath: string,
   signal?: AbortSignal,
@@ -2564,6 +2971,10 @@ export function gitBranchWritePort(
   };
 }
 
+/**
+ * The `worker.git.branch.delete` port over one repository: today's
+ * main-process runner for the listing and both effects.
+ */
 export function gitBranchDeletePort(
   repoPath: string,
   options: { backgroundPriority?: boolean } = {},
@@ -2579,20 +2990,6 @@ export function gitBranchDeletePort(
         repoPath,
         options,
       );
-    },
-    branchTip: (branch) =>
-      resolveExactRefSha(repoPath, `refs/heads/${branch}`).then(
-        (tip): string | undefined => tip.trim(),
-        (): undefined => undefined,
-      ),
-    forceDeleteBranchReporting: (branch, hashLength) =>
-      runGit(
-        ['-c', `core.abbrev=${hashLength}`, 'branch', '-D', '--', branch],
-        repoPath,
-        { untranslated: true, preserveWhitespace: true },
-      ),
-    createBranchAt: async (branch, commit) => {
-      await runGit(['branch', '--no-track', '--', branch, commit], repoPath);
     },
   };
 }
@@ -2619,6 +3016,13 @@ export function createBranchAndCheckout(
   );
 }
 
+/**
+ * The start point `createWorktree` would give a new branch, from local refs
+ * only: the local origin default branch (`origin/HEAD`, else `origin/main`,
+ * `master` or `develop`) when that ref exists, else HEAD. No fetch or remote
+ * lookup, so an archive restore can check it and then create its branch from
+ * exactly that ref.
+ */
 export async function resolveLocalDefaultStartPoint(
   repoPath: string,
 ): Promise<string> {
@@ -2630,29 +3034,13 @@ export async function resolveLocalDefaultStartPoint(
     : 'HEAD';
 }
 
-async function readWorktreeStartCommit(
-  repoPath: string,
-  startPoint: string | null,
-): Promise<string | undefined> {
-  const revision = (startPoint ?? 'HEAD').replace(/\^\{commit\}$/, '');
-  try {
-    const commit = await resolveRefSha(repoPath, `${revision}^{commit}`);
-    return GIT_OBJECT_ID_RE.test(commit) ? commit : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export async function createWorktree(
   repoPath: string,
   worktreePath: string,
   branchName: string,
-  options: {
-    backgroundPriority?: boolean;
-    onAdded?: (added: GitWorktreeAdded) => void;
-  } = {},
+  options: { backgroundPriority?: boolean } = {},
 ): Promise<string> {
-  const added = await addGitWorktree(
+  return addGitWorktree(
     {
       fetch: () =>
         fetchOrigin(repoPath, {
@@ -2662,8 +3050,6 @@ export async function createWorktree(
         getRemoteDefaultBranch(repoPath, { preferRemote: true }),
       localBranchExists: (branch) => doesLocalBranchExist(repoPath, branch),
       availableBranchName: (branch) => safeBranchName(repoPath, branch),
-      startCommit: (startPoint) =>
-        readWorktreeStartCommit(repoPath, startPoint),
       add: async (branch, startPoint, create) => {
         await runWorktreeAdd(
           disableGitHooks([
@@ -2683,10 +3069,14 @@ export async function createWorktree(
     },
     branchName,
   );
-  options.onAdded?.(added);
-  return added.branch;
 }
 
+/**
+ * Whether `branchName` is currently checked out at any worktree of the repo.
+ * git refuses to check the same branch out at two worktrees, so creation
+ * flows use this to fall back to a fresh branch instead of failing with
+ * "fatal: '<branch>' is already checked out at '<path>'".
+ */
 export async function isBranchCheckedOutInAnyWorktree(
   repoPath: string,
   branchName: string,
@@ -2700,6 +3090,13 @@ export async function isBranchCheckedOutInAnyWorktree(
   }
 }
 
+/**
+ * `createWorktree`, but resilient to the seed branch being checked out at
+ * another worktree of the same repo (typically the destination worktree left
+ * behind by a previous split of the same combination): instead of failing,
+ * a fresh uniquified branch is created at the seed branch's tip so the new
+ * checkout still starts from the same commit.
+ */
 export async function createWorktreeAvoidingCheckedOutBranch(
   repoPath: string,
   worktreePath: string,
@@ -2774,23 +3171,16 @@ export async function createWorktreeFromStartPoint(
   options: {
     backgroundPriority?: boolean;
     trackingRef?: string;
+    /** Create exactly `branchName`; a taken name fails instead of taking a suffix. */
     exactBranchName?: boolean;
+    /** Pass `--track` so the upstream does not depend on `branch.autoSetupMerge`. */
     forceTracking?: boolean;
-    onAdded?: (added: GitWorktreeAdded) => void;
   } = {},
 ): Promise<string> {
   const resolvedName = options.exactBranchName
     ? branchName
     : await safeBranchName(repoPath, branchName);
   const trackingRef = options.trackingRef;
-  const made = (commit: string | undefined): string => {
-    options.onAdded?.({
-      branch: resolvedName,
-      created: true,
-      ...(commit !== undefined && { commit }),
-    });
-    return resolvedName;
-  };
   const add = (): Promise<void> =>
     runWorktreeAdd(
       disableGitHooks([
@@ -2811,9 +3201,8 @@ export async function createWorktreeFromStartPoint(
       options,
     );
   if (!trackingRef) {
-    const commit = await readWorktreeStartCommit(repoPath, startPoint);
     await add();
-    return made(commit);
+    return resolvedName;
   }
 
   const expectedTip = startPoint.replace(/\^\{commit\}$/, '');
@@ -2828,6 +3217,8 @@ export async function createWorktreeFromStartPoint(
       readSourceTip: () => readGitCatalogBranch(repoPath, trackingRef),
       readTrackingConfig: () => readGitBranchTrackingConfig(repoPath, options),
       worktreeExists: async () => {
+        // A directory alone is not a Git worktree. Check its registration
+        // and metadata before reporting that the checkout survived.
         if (!(await isRegisteredWorktreePath(repoPath, worktreePath)))
           return false;
         try {
@@ -2850,9 +3241,10 @@ export async function createWorktreeFromStartPoint(
       create: add,
     },
   );
-  return made(expectedTip);
+  return resolvedName;
 }
 
+/** Preserve successful creation cost; diagnose only the failed add itself. */
 async function runWorktreeAdd(
   args: string[],
   repoPath: string,
@@ -2913,19 +3305,11 @@ export async function createWorktreeForExistingBranch(
   branchName: string,
   options: {
     backgroundPriority?: boolean;
+    /** Use only this exact namespace. Omitted keeps the local-then-origin lookup. */
     namespace?: 'local' | 'origin';
-    onAdded?: (added: GitWorktreeAdded) => void;
   } = {},
 ): Promise<string> {
-  const { namespace, onAdded, ...gitOptions } = options;
-  const report = (
-    branch: string,
-    created: boolean,
-    commit?: string,
-  ): string => {
-    onAdded?.({ branch, created, ...(commit !== undefined && { commit }) });
-    return branch;
-  };
+  const { namespace } = options;
   await fetchOrigin(repoPath, {
     backgroundPriority: options.backgroundPriority,
   });
@@ -2934,23 +3318,20 @@ export async function createWorktreeForExistingBranch(
     const commit = await readGitCatalogBranch(repoPath, ref);
     if (commit === undefined || !GIT_OBJECT_ID_RE.test(commit))
       throw new Error(`Branch "${branchName}" was not found`);
+    // A local branch of the same name is a different identity; never attach it.
     if (await doesLocalBranchExist(repoPath, branchName))
       throw new Error(`Branch "${branchName}" exists locally`);
-    return report(
-      await createWorktreeFromStartPoint(
-        repoPath,
-        worktreePath,
-        branchName,
-        `${commit}^{commit}`,
-        {
-          ...gitOptions,
-          trackingRef: ref,
-          exactBranchName: true,
-          forceTracking: true,
-        },
-      ),
-      true,
-      commit,
+    return createWorktreeFromStartPoint(
+      repoPath,
+      worktreePath,
+      branchName,
+      `${commit}^{commit}`,
+      {
+        ...options,
+        trackingRef: ref,
+        exactBranchName: true,
+        forceTracking: true,
+      },
     );
   }
   if (await doesLocalBranchExist(repoPath, branchName)) {
@@ -2978,16 +3359,12 @@ export async function createWorktreeForExistingBranch(
       );
       throw new Error(`Branch "${branchName}" could not be checked out`);
     }
-    return report(branchName, false);
+    return branchName;
   }
   if (
     namespace !== 'local' &&
     (await doesRemoteBranchExist(repoPath, branchName))
   ) {
-    const startCommit = await readWorktreeStartCommit(
-      repoPath,
-      `refs/remotes/origin/${branchName}`,
-    );
     await runGit(
       disableGitHooks([
         ...GIT_EXACT_CATALOGUE_REF_ARGS,
@@ -3003,12 +3380,14 @@ export async function createWorktreeForExistingBranch(
       repoPath,
       { backgroundPriority: options.backgroundPriority },
     );
-    return report(branchName, true, startCommit);
+    return branchName;
   }
   throw new Error(`Branch "${branchName}" was not found`);
 }
 
+/** The path a linked checkout's `.git` file names, as written (absolute, or relative to the checkout). */
 async function readGitPointer(checkoutPath: string): Promise<string | null> {
+  // Non-blocking open, then read only a regular file through the same handle: a FIFO `.git` must not hang the caller.
   const file = await open(
     join(checkoutPath, '.git'),
     fsConstants.O_RDONLY | fsConstants.O_NONBLOCK,
@@ -3023,6 +3402,11 @@ async function readGitPointer(checkoutPath: string): Promise<string | null> {
   return pointer.slice('gitdir: '.length).replace(/\r?\n$/, '');
 }
 
+/**
+ * The admin directory a linked checkout's `.git` file names; read directly, since `worktree list` splits on newlines.
+ * A relative pointer resolves against `base` (the checkout itself, or where it was before a move Git did not
+ * finish) as Git does: from its real path, so `..` is taken physically.
+ */
 async function worktreeAdminDir(
   checkoutPath: string,
   base = checkoutPath,
@@ -3031,6 +3415,7 @@ async function worktreeAdminDir(
   return pointer === null ? null : resolve(await realOrSame(base), pointer);
 }
 
+/** `path` with symlinks resolved; for a path that no longer exists, its parent's real path plus its name. */
 async function realOrSame(path: string): Promise<string> {
   return realpath(path).catch(async () =>
     join(
@@ -3040,17 +3425,20 @@ async function realOrSame(path: string): Promise<string> {
   );
 }
 
+/** Replaces `file` by renaming a fresh sibling over it, so a symlink at `file` is replaced, never followed. */
 async function replaceFile(file: string, text: string): Promise<void> {
   const temporary = `${file}.canopy-${process.pid}-${Date.now()}`;
   try {
     await writeFile(temporary, text, { flag: 'wx' });
     await rename(temporary, file);
   } catch (error) {
+    // A failed write can still leave the temp behind, and in the checkout it would show as untracked.
     await rm(temporary, { force: true });
     throw error;
   }
 }
 
+/** Whether `checkoutPath/.git`, resolved against `base`, names the admin entry `admin`. */
 async function pointerNamesAdmin(
   checkoutPath: string,
   admin: string,
@@ -3062,6 +3450,12 @@ async function pointerNamesAdmin(
   );
 }
 
+/**
+ * Links a moved checkout and its admin entry again when Git stopped before rewriting either side. It writes
+ * the two link files itself, in the style the checkout had (`relativeLinks`), because `git worktree repair`
+ * also rewrites every other registration of the repository, including another repository's checkout at a
+ * stale registration's path.
+ */
 async function repairWorktreeBacklink(
   repoPath: string,
   admin: string,
@@ -3071,6 +3465,7 @@ async function repairWorktreeBacklink(
   const realAdmin = await realOrSame(admin);
   const dotGit = join(await realOrSame(checkoutPath), '.git');
   const linked = async (): Promise<boolean> => {
+    // A relative backlink is relative to the admin entry's real path, as Git reads it.
     const backlink = await readFile(join(realAdmin, 'gitdir'), 'utf8').catch(
       () => null,
     );
@@ -3082,6 +3477,7 @@ async function repairWorktreeBacklink(
     );
   };
   if (await linked()) return;
+  // Only an entry of this repository's own `worktrees/` is ever rewritten.
   const commonDir = await runGit(
     ['rev-parse', '--path-format=absolute', '--git-common-dir'],
     repoPath,
@@ -3090,6 +3486,7 @@ async function repairWorktreeBacklink(
   const ours =
     commonDir !== null &&
     dirname(realAdmin) === (await realOrSame(join(commonDir, 'worktrees')));
+  // Git computes relative links between real paths and writes them with forward slashes.
   const written = (from: string, to: string): string =>
     (relativeLinks ? relative(from, to) : to).split(sep).join('/');
   if (ours) {
@@ -3114,70 +3511,40 @@ async function repairWorktreeBacklink(
   }
 }
 
-export async function isMissingPath(path: string): Promise<boolean> {
+async function isMissingPath(path: string): Promise<boolean> {
   return lstat(path).then(
     () => false,
     (error: unknown) => Reflect.get(Object(error), 'code') === 'ENOENT',
   );
 }
 
-export async function isLockedWorktree(checkoutPath: string): Promise<boolean> {
-  const admin = await worktreeAdminDir(checkoutPath);
-  return admin !== null && !(await isMissingPath(join(admin, 'locked')));
-}
-
-export function gitStoppedBeforeRemoval(error: unknown): boolean {
-  return getErrorExitCode(error) === 128;
-}
-
-export async function relocateWorktree(
-  repoPath: string,
-  from: string,
-  to: string,
-  move: () => Promise<void> = () => renameWithRetry(from, to),
-): Promise<void> {
-  const pointer = await readGitPointer(from);
-  const admin = await worktreeAdminDir(from);
-  await move();
-  if (
-    pointer !== null &&
-    admin !== null &&
-    !(await isMissingPath(join(to, '.git')))
-  )
-    await repairWorktreeBacklink(repoPath, admin, to, !isAbsolute(pointer));
-}
-
 export async function removeWorktree(
   repoPath: string,
   worktreePath: string,
-  beforeRemoval?: () => Promise<void>,
-  setAsideAt?: string,
 ): Promise<void> {
-  return withWorktreeRemovalLock(repoPath, () =>
-    removeWorktreeWithoutLock(
-      repoPath,
-      worktreePath,
-      beforeRemoval,
-      setAsideAt,
-    ),
+  return withWorktreeRemovalLock(repoPath, (removeLockedWorktree) =>
+    removeLockedWorktree(worktreePath),
   );
 }
 
 async function removeWorktreeWithoutLock(
   repoPath: string,
   worktreePath: string,
-  beforeRemoval?: () => Promise<void>,
-  setAsideAt?: string,
 ): Promise<void> {
   refuseOptionLikeWorktreePath(worktreePath);
   await terminateProcessesReferencingPath(worktreePath).catch(
     (error: unknown) => {
+      // On Linux a process that outlives termination can keep writing into
+      // the checkout after Git unlinks it, so that failure stops removal.
       if (
         hostOperatingSystem() === 'linux' &&
         error instanceof WorktreeProcessCleanupError
       ) {
         throw error;
       }
+      // Elsewhere process cleanup is best effort. Git removal remains
+      // authoritative and must still run when process enumeration is
+      // unavailable.
       // eslint-disable-next-line no-console
       console.warn('Failed to clean up processes for removed worktree.', {
         worktreePath,
@@ -3186,13 +3553,9 @@ async function removeWorktreeWithoutLock(
     },
   );
   const removeCheckout = async (): Promise<void> => {
-    await beforeRemoval?.();
-    const checkoutPath = resolve(repoPath, worktreePath);
-    if (setAsideAt !== undefined) {
-      await relocateWorktree(repoPath, checkoutPath, setAsideAt);
-      return;
-    }
     await removeWindowsWorktreeReparsePoints(worktreePath);
+    // Git resolves a relative path against repoPath, its working directory.
+    const checkoutPath = resolve(repoPath, worktreePath);
     const admin = await worktreeAdminDir(checkoutPath);
     await runGit(
       ['worktree', 'remove', '--force', '--', worktreePath],
@@ -3201,6 +3564,8 @@ async function removeWorktreeWithoutLock(
         timeoutMs: getWorktreeDeleteTimeoutMs(),
       },
     ).catch(async (error: unknown) => {
+      // A Git that removed the checkout during a timeout's helper walk still reports the timeout.
+      // Git deletes the checkout, then its admin entry: both gone means it finished.
       const removed =
         Reflect.get(Object(error), 'killed') === true &&
         admin !== null &&
@@ -3215,6 +3580,8 @@ async function removeWorktreeWithoutLock(
     await removeCheckout();
     return;
   }
+  // Checks Canopy-owned writers before removal and again after, so a retained
+  // directory and a removed-but-still-written one are reported distinctly.
   await withLinuxWorktreeRemovalVerification(worktreePath, removeCheckout);
 }
 
@@ -3258,66 +3625,20 @@ export async function getWorktreeTopLevel(
   });
 }
 
-export interface UncommittedPath {
-  state: string;
-  path: string;
-}
-
-export function readCommittedText(
-  checkoutPath: string,
-  file: string,
-): Promise<string> {
-  return runGit(['cat-file', '--filters', `HEAD:${file}`], checkoutPath, {
-    timeoutMs: WORKTREE_GIT_TIMEOUT_MS,
-    preserveWhitespace: true,
-  });
-}
-
-export async function listUncommittedPaths(
-  checkoutPath: string,
-  options: {
-    exceptFolder?: string;
-    withIgnored?: boolean;
-    skipSubmodules?: boolean;
-  } = {},
-): Promise<UncommittedPath[]> {
-  const topLevel = await getWorktreeTopLevel(checkoutPath);
-  if ((await realpath(topLevel)) !== (await realpath(checkoutPath))) {
-    throw new Error(`${checkoutPath} is not a Git checkout of its own.`);
-  }
-  const status = await runGit(
-    [
-      'status',
-      '--porcelain=v1',
-      '-z',
-      '--no-renames',
-      '--untracked-files=normal',
-      `--ignore-submodules=${options.skipSubmodules ? 'all' : 'none'}`,
-      ...(options.withIgnored ? ['--ignored=traditional'] : []),
-      ...(options.exceptFolder
-        ? ['--', '.', `:(exclude)${options.exceptFolder}`]
-        : []),
-    ],
-    checkoutPath,
-    { timeoutMs: WORKTREE_GIT_TIMEOUT_MS, preserveWhitespace: true },
-  );
-  return status
-    .split('\0')
-    .filter((entry) => entry !== '')
-    .map((entry) => ({ state: entry.slice(0, 2), path: entry.slice(3) }));
-}
-
 export async function moveWorktree(
   repoPath: string,
   oldPath: string,
   newPath: string,
 ): Promise<void> {
+  // Git resolves relative paths against repoPath, its working directory; the checks below must too.
   const from = resolve(repoPath, oldPath);
   const to = resolve(repoPath, newPath);
+  // The admin entry names this checkout, so a failed move's outcome can be judged without `worktree list`.
   const pointer = await readGitPointer(from);
   const admin =
     pointer === null ? null : resolve(await realOrSame(from), pointer);
   const relativeLinks = pointer !== null && !isAbsolute(pointer);
+  // A checkout with its own `.git` directory takes the unregistered rename below; anything else is refused unmoved.
   if (
     admin === null &&
     !(await stat(join(from, '.git')).then(
@@ -3329,6 +3650,8 @@ export async function moveWorktree(
       `Cannot move ${oldPath}: its .git pointer could not be read.`,
     );
   }
+  // Git moves into an existing directory (as newPath/<name>), never onto it: a checkout found at a
+  // destination that existed before Git ran was not put there by this move.
   const destinationExisted = !(await isMissingPath(to));
   try {
     await runGit(['worktree', 'move', '--', oldPath, newPath], repoPath, {
@@ -3336,6 +3659,10 @@ export async function moveWorktree(
     });
     return;
   } catch (error) {
+    // Git renames the checkout, then rewrites its backlink and `.git` pointer; a timeout's walk or a failed
+    // write can end it in between. The rename is atomic: this checkout at newPath, and no longer at oldPath
+    // (which something may have recreated since), means it moved. A relative pointer Git has not rewritten
+    // yet still resolves from the old location; one naming another entry, or both paths naming it, never counts.
     if (
       admin !== null &&
       !destinationExisted &&
@@ -3397,6 +3724,8 @@ export function bestEffortPruneWorktrees(
   });
 }
 
+// The `worker.git.branch.delete` policy in process, for the lifecycle
+// callers CAN-4098 moves onto the instruction.
 export function deleteBranch(
   repoPath: string,
   branchName: string,
@@ -3443,6 +3772,13 @@ export async function getDiffStats(
   );
 }
 
+/**
+ * The revision diff stats compare the working tree with: with a base branch,
+ * the merge base of `origin/<base>` (or the local branch when the remote ref
+ * is missing) and HEAD, so the stats cover everything since the branch
+ * diverged without upstream changes; otherwise, or without a merge base,
+ * `HEAD`.
+ */
 export async function resolveDiffStatsBase(
   worktreePath: string,
   baseBranch?: string,
@@ -3451,6 +3787,7 @@ export async function resolveDiffStatsBase(
   return (await getMergeBaseForBranch(worktreePath, baseBranch)) ?? 'HEAD';
 }
 
+/** `git diff <diffRef> --shortstat`, as diff stats read it. */
 export function readDiffShortstat(
   worktreePath: string,
   diffRef: string,
@@ -3458,6 +3795,7 @@ export function readDiffShortstat(
   return runGit(['diff', diffRef, '--shortstat'], worktreePath);
 }
 
+/** The insertion and deletion totals of a `--shortstat` line. */
 export function parseDiffShortstat(shortstat: string): {
   insertions: number;
   deletions: number;
@@ -3470,6 +3808,11 @@ export function parseDiffShortstat(shortstat: string): {
   };
 }
 
+/**
+ * The `core.quotePath` Git applies to a listing: `true` when unset, Git's
+ * default, and `null` when Git refuses the configuration, which fails every
+ * listing.
+ */
 export async function readGitQuotePath(
   worktreePath: string,
 ): Promise<boolean | null> {
@@ -3481,10 +3824,12 @@ export async function readGitQuotePath(
       )) !== 'false'
     );
   } catch (error) {
+    // `git config --get` exits 1, and only 1, for an unset key.
     return Reflect.get(Object(error), 'code') === 1 ? true : null;
   }
 }
 
+/** {@link getDiffStats} against an already selected revision. */
 export async function getDiffStatsAgainst(
   worktreePath: string,
   diffRef: string,
@@ -3514,15 +3859,23 @@ export async function getDiffStatsAgainst(
   return { insertions, deletions };
 }
 
-export { parseDiffOutput } from '@canopy/core-runtime/node/git/git-diff-parser';
-import {
-  decodeGitPath,
-  parseDiffOutput,
-} from '@canopy/core-runtime/node/git/git-diff-parser';
+export { parseDiffOutput } from './git-diff-parser';
+import { decodeGitPath, parseDiffOutput } from './git-diff-parser';
 
 export async function getChangedFilesList(
   worktreePath: string,
 ): Promise<ChangedFileInfo[]> {
+  // `core.quotePath=false` on all four commands for the same reason as
+  // `getCommittedFilesList` below: git's default C-quotes and octal-escapes
+  // non-ASCII paths, and `ls-files` does it too. The unmerged listing omits
+  // `-z` so paths containing backslashes, quotes, or control characters use
+  // the same C-quoted fields as `diff`; quoted tabs and newlines stay on one
+  // line. The builders decode those fields to actual filename identity.
+  //
+  // This helper feeds display surfaces such as the activity panel, which
+  // rendered `"caf\303\251.md"` verbatim (CAN-2551).
+  // `diff HEAD` can omit unmerged index paths (merge, rebase, cherry-pick, or
+  // revert).
   const [statusOutput, numstatOutput, untrackedOutput, unmergedOutput] =
     await Promise.all([
       runGit(
@@ -3573,6 +3926,7 @@ export async function getChangedFilesList(
   });
 }
 
+/** The four outputs `getChangedFilesList` reads, trimmed; `''` on failure. */
 export interface ChangedFilesListOutputs {
   readonly statusOutput: string;
   readonly numstatOutput: string;
@@ -3580,6 +3934,11 @@ export interface ChangedFilesListOutputs {
   readonly unmergedOutput: string;
 }
 
+/**
+ * The changed-files list of `getChangedFilesList`'s outputs. The
+ * `activity:changed-files` projection rebuilds these outputs from the
+ * canonical engine's reads (CAN-4103).
+ */
 export async function buildChangedFilesList(
   worktreePath: string,
   {
@@ -3633,11 +3992,18 @@ export async function buildChangedFilesList(
   );
 }
 
+/**
+ * The paths Changed Files lists, without counting lines or reading untracked
+ * files: a remote diff's first gate (CAN-8720). `committed` adds the paths
+ * committed since the merge base with that base branch.
+ */
 export async function listedChangePaths(
   worktreePath: string,
   committed: { baseBranch: string | undefined } | null,
   { workingTree = true }: { workingTree?: boolean } = {},
 ): Promise<{ paths: Set<string>; deleted: Set<string> }> {
+  // Exact paths from NUL-separated, untrimmed records: a name ending in a
+  // space, or one Git would quote, is only itself (CAN-8823).
   const records = ([command, ...args]: string[]): Promise<string[]> =>
     runGit([command ?? '', '-z', ...args], worktreePath, {
       preserveWhitespace: true,
@@ -3645,6 +4011,9 @@ export async function listedChangePaths(
       (output) => output.split('\0').filter((record) => record !== ''),
       (): string[] => [],
     );
+  // Changed Files drops a whole list once its legacy text, with Git's
+  // quoting, passes runGit's limit (legacyOutput): so does the gate (#11786
+  // review 3). Each row is a record's fields, quoted from `quoteFrom` on.
   const shown = (rows: string[][], quoteFrom: number): string[][] => {
     const lines = rows.map((row) =>
       row
@@ -3656,10 +4025,14 @@ export async function listedChangePaths(
       0,
     );
     if (bytes > LEGACY_MAX_OUTPUT_BYTES) return [];
+    // It also trims that text, so a whitespace-only row at either end isn't
+    // listed or counted (#11786 review 4).
     let start = 0;
     let end = lines.length;
     while (start < end && lines[start]?.trim() === '') start += 1;
     while (end > start && lines[end - 1]?.trim() === '') end -= 1;
+    // An edge row the trim only shortens shows another name, or none: it
+    // still counts, but its path is never admitted (review 5).
     return rows
       .slice(start, end)
       .map((row, at, kept) =>
@@ -3669,10 +4042,14 @@ export async function listedChangePaths(
           : row,
       );
   };
+  // `--name-status -z`: a status, then its path, or a rename's or copy's
+  // prior and new paths. Only the new path is listed: a prior path can name
+  // another file on a case-insensitive checkout (#11786 review 1, CAN-8839).
+  // Listed deletions, whose file Git says is gone (CAN-8867).
   const deleted = new Set<string>();
   const changed = (fields: string[]): string[] => {
     const rows: string[][] = [];
-    for (let index = 0; index < fields.length;) {
+    for (let index = 0; index < fields.length; ) {
       const size = /^[RC]/.test(fields[index] ?? '') ? 3 : 2;
       const row = fields.slice(index, (index += size));
       if (row.length === size) rows.push(row);
@@ -3685,6 +4062,7 @@ export async function listedChangePaths(
   };
   const renames = ['--name-status', '--find-renames', '--find-copies'];
   const [status, untracked, unmerged, mergeBase] = await Promise.all([
+    // A committed diff is held to the committed changes alone.
     workingTree ? records(['diff', 'HEAD', ...renames]) : [],
     workingTree ? records(['ls-files', '--others', '--exclude-standard']) : [],
     workingTree ? records(['ls-files', '--unmerged']) : [],
@@ -3692,12 +4070,14 @@ export async function listedChangePaths(
   ]);
   const paths = [
     ...changed(status),
+    // Changed Files lists only the first untracked files (#11786 review 1).
     ...shown(
       untracked.map((path) => [path]),
       0,
     )
       .slice(0, MAX_UNTRACKED_FILES)
       .map(([path]) => path ?? ''),
+    // `<mode> <object> <stage>\t<path>`
     ...shown(
       unmerged.map((record) => [
         record.slice(0, record.indexOf('\t')),
@@ -3706,6 +4086,9 @@ export async function listedChangePaths(
       1,
     ).map(([, path]) => path ?? ''),
   ];
+  // A path is a deletion only when no current row lists it as there: a file
+  // deleted on the branch and added back keeps its working-tree side (#11821
+  // review 1).
   const present = new Set(paths.filter((path) => !deleted.has(path)));
   if (mergeBase)
     paths.push(
@@ -3718,6 +4101,7 @@ export async function listedChangePaths(
         ]),
       ),
     );
+  // A name holding U+FFFD may be another, undecodable name: never listed.
   return {
     paths: new Set(
       paths.filter((path) => path !== '' && !path.includes('\uFFFD')),
@@ -3726,6 +4110,10 @@ export async function listedChangePaths(
   };
 }
 
+/**
+ * Whether every name on `filePath` is on disk exactly as spelled, with no
+ * case or normalization folding, and names the pinned entry (CAN-8867).
+ */
 export async function namedExactlyOnDisk(
   repoPath: string,
   filePath: string,
@@ -3736,6 +4124,8 @@ export async function namedExactlyOnDisk(
     if (!(await readdir(dir)).includes(name)) return false;
     dir = join(dir, name);
   }
+  // The exact name must still be the pinned file, not one swapped in for the
+  // check (#11821 review 2).
   const entry = await lstat(dir);
   return entry.dev === pin.dev && entry.ino === pin.ino;
 }
@@ -3756,6 +4146,10 @@ export async function getCommittedFilesBetween(
   fromSha: string,
   toSha: string,
 ): Promise<ChangedFileInfo[]> {
+  // `core.quotePath=false` keeps non-ASCII paths as raw UTF-8. Git's default
+  // renders them C-quoted and octal-escaped (`"caf\303\251.md"`): before
+  // CAN-2551, the activity panel showed the escaped form. Other C-quoted
+  // fields are decoded by the builder (CAN-3224).
   const [statusOutput, numstatOutput] = await Promise.all([
     runGit(
       [
@@ -3788,6 +4182,7 @@ export async function getCommittedFilesBetween(
   return buildCommittedFilesList(statusOutput, numstatOutput);
 }
 
+/** The committed-files list of `getCommittedFilesBetween`'s two outputs. */
 export function buildCommittedFilesList(
   statusOutput: string,
   numstatOutput: string,
@@ -3798,6 +4193,12 @@ export function buildCommittedFilesList(
   );
 }
 
+/**
+ * Host reads for the `worker.git.diff.get` change-set engine, with the
+ * environment and executable every desktop Git command uses (D8). Output is
+ * untrimmed; the legacy listing's 8 MiB limit is applied when its outputs are
+ * rebuilt, so these reads allow more. `signal` kills a running read.
+ */
 export function gitChangeSetReads(
   repoPath: string,
   signal?: AbortSignal,
@@ -3813,6 +4214,14 @@ export function gitChangeSetReads(
   };
 }
 
+/**
+ * Host reads for the review fingerprint (CAN-8939): the argv the daemon runs
+ * too, with the same 8 MiB limit. A read Git refuses answers null, as Electron
+ * main always answered it. With `refuseIncompletePatch`, as core.review.get
+ * reads, a patch Git couldn't produce, such as an incomplete fetch of a
+ * partial clone's objects, is refused instead; a patch over the limit still
+ * answers null.
+ */
 export function gitReviewFingerprintReads({
   refuseIncompletePatch = false,
 }: { refuseIncompletePatch?: boolean } = {}): ReviewFingerprintReader {
@@ -3911,16 +4320,19 @@ export async function getRemoteUrl(
   return signal || environment ? read() : observeGitOriginUrl(repoPath, read);
 }
 
-export async function isOriginAbsent(repoPath: string): Promise<boolean> {
-  return (await getRemoteUrlStrict(repoPath).catch(() => '')) === null;
-}
-
+/**
+ * Returns the configured origin URL while distinguishing an absent origin
+ * from an operational Git failure. Use this when `null` changes control flow
+ * rather than serving as best-effort display data.
+ */
 export async function getRemoteUrlStrict(
   repoPath: string,
 ): Promise<string | null> {
   try {
     return await runGit(['remote', 'get-url', 'origin'], repoPath);
   } catch (error) {
+    // Git remote get-url exits 2 for an unknown remote. Spawn, signal and
+    // other Git failures do not establish that origin is absent.
     if (getErrorExitCode(error) !== 2) throw error;
     const remotes = (await runGit(['remote'], repoPath))
       .split('\n')
@@ -3932,6 +4344,20 @@ export async function getRemoteUrlStrict(
   }
 }
 
+/**
+ * Returns the URL `git push origin` would actually write to.
+ *
+ * `remote.origin.pushurl` may differ from the fetch URL, so a repository can
+ * fetch from GitHub while pushing somewhere else entirely. Any check that
+ * gates a push on "is this a GitHub remote?" must ask this, not
+ * {@link getRemoteUrlStrict} — otherwise it validates one host and mutates
+ * another. When no `pushurl` is configured Git falls back to the fetch URL,
+ * so this returns the same value in the common case.
+ *
+ * Like {@link getRemoteUrlStrict}, an absent origin answers `null` while an
+ * operational failure throws, so callers can tell "no remote" from "could not
+ * look it up".
+ */
 export async function getPushRemoteUrlStrict(
   repoPath: string,
 ): Promise<string | null> {
@@ -4032,6 +4458,7 @@ export function gitMergeWritePort(
       ).trim().length > 0,
     merge: async (path, source, base) => {
       try {
+        // CAN-7169: the core policy validated both names; re-checked here.
         assertGitRefName(source);
         await runGit(['merge', '--no-edit', source], path);
       } catch (error) {
@@ -4098,6 +4525,25 @@ export async function hasCommitsAhead(
   }
 }
 
+export async function hasCommitsAheadOfUpstream(
+  repoPath: string,
+): Promise<boolean> {
+  try {
+    // No fetch: pushes from this checkout already update the remote-tracking
+    // ref, and a network round-trip here can only clear rare false positives
+    // for an advisory warning while hanging exports offline.
+    const output = await runGit(
+      ['rev-list', '@{upstream}..HEAD', '--count'],
+      repoPath,
+    );
+    return Number.parseInt(output, 10) > 0;
+  } catch {
+    // A branch without an upstream has not been pushed in a form another
+    // machine can fetch, so preserve the export warning in that case.
+    return true;
+  }
+}
+
 async function getLocalCommitCount(repoPath: string): Promise<number> {
   try {
     const output = await runGit(['rev-list', '--count', 'HEAD'], repoPath);
@@ -4127,6 +4573,20 @@ async function getFileAtRef(
   }
 }
 
+/**
+ * A working-tree file as a diff reads it, never through a symlink: a symlink
+ * reads as its target path, as Git stores it, and anything else that isn't a
+ * regular file inside the worktree reads as missing (`null`). Remote
+ * controllers read these diffs (CAN-8656), so a link in the checkout can't
+ * hand them a file elsewhere on this computer, and a named pipe can't block
+ * a read.
+ *
+ * The file opens from its resolved folder with `O_NOFOLLOW` and
+ * `O_NONBLOCK`, and is read only if the opened file is the one checked
+ * (device and inode) and its folder still resolves to the same place. Node
+ * has no `openat`, so a folder swapped for a link after the check and back
+ * before the recheck isn't caught. `O_NOFOLLOW` reads as 0 on Windows.
+ */
 async function readWorkingTreeEntry(
   worktreePath: string,
   filePath: string,
@@ -4142,10 +4602,14 @@ async function readWorkingTreeEntry(
   ]);
   if (parent !== root && !parent.startsWith(root + sep)) return null;
   const resolved = join(parent, basename(fullPath));
+  // A pinned read checks again the folder it opens from (CAN-8720).
   if (pin && (await outsideOrGitMetadata(root, resolved).catch(() => true)))
     return null;
   const entry = await lstat(resolved);
+  // The opened file must also be the one a pin names (below, `unchanged`).
   if (pin && (entry.dev !== pin.dev || entry.ino !== pin.ino)) return null;
+  // Read only what was checked: the same entry, its folder resolving to the
+  // same place.
   const unchanged = async (now: {
     dev: number;
     ino: number;
@@ -4174,9 +4638,11 @@ async function readWorkingTreeEntry(
   }
 }
 
+/** The entry a remote diff may read (`remoteReadPin`), or none at all. */
 export type WorkingTreePin = { dev: number; ino: number } | 'absent';
 const workingTreePin = new AsyncLocalStorage<WorkingTreePin>();
 
+/** Runs `read` so its working-tree reads open only the pinned entry. */
 export function withWorkingTreePin<T>(
   pin: WorkingTreePin,
   read: () => Promise<T>,
@@ -4194,6 +4660,15 @@ const missingOrNull = (error: unknown): null => {
   throw error;
 };
 
+/**
+ * Whether resolved `path` is outside `root` or reaches Git metadata below
+ * it: a segment named `.git`, or the same file as its folder's `.git`.
+ */
+/**
+ * Whether `dir` is laid out as a Git folder, whatever its name: a `HEAD`
+ * entry plus `objects`, `commondir` or `refs`, each of any type and links
+ * not followed. That covers every folder Git itself accepts (review 6).
+ */
 async function isGitFolder(dir: string): Promise<boolean> {
   const present = await Promise.all(
     ['HEAD', 'objects', 'commondir', 'refs'].map((name) =>
@@ -4229,12 +4704,19 @@ async function outsideOrGitMetadata(
   return false;
 }
 
+/**
+ * For a remote diff (CAN-8720): 'refused' when the resolved path is outside
+ * the repository, reaches Git metadata or can't be checked; else the entry
+ * to read, or 'absent' when nothing is there, checking the deepest existing
+ * folder and the missing names.
+ */
 export async function remoteReadPin(
   repoPath: string,
   filePath: string,
 ): Promise<WorkingTreePin | 'refused'> {
   const names = filePath.split(/[\\/]/);
   const full = join(repoPath, filePath);
+  // No name on the typed or the resolved path may be `.git` (review 3).
   if (names.length > 256 || names.some(isGitName)) return 'refused';
   try {
     const entry = await lstat(full).catch(missingOrNull);
@@ -4250,6 +4732,7 @@ export async function remoteReadPin(
     if (await outsideOrGitMetadata(root, await realpath(target)))
       return 'refused';
     if (entry === null) return 'absent';
+    // The typed path must still name the entry seen before the check.
     const again = await lstat(full);
     return again.dev === entry.dev && again.ino === entry.ino
       ? { dev: entry.dev, ino: entry.ino }
@@ -4276,6 +4759,12 @@ function isPreviewableImagePath(filePath: string): boolean {
   return extname(filePath).toLowerCase() in IMAGE_DIFF_MIME_MAP;
 }
 
+/**
+ * Whether a working-tree image path shows as an image: a symlink named like
+ * one diffs as its target path, as Git stores it, not as an empty image. It
+ * asks the contained reader, so a path outside the worktree reads as missing
+ * whatever is there.
+ */
 async function isPreviewableWorkingTreeImage(
   worktreePath: string,
   filePath: string,
@@ -4331,6 +4820,11 @@ function readGitBlobPrefix(
   );
 }
 
+/**
+ * The first `maximumBytes` of `git <args>` stdout in `cwd`; Git is stopped
+ * once they are read. Rejects when Git fails before that, or when `signal`
+ * ends first, which also stops Git.
+ */
 export async function readGitStdoutPrefix(
   cwd: string,
   args: string[],
@@ -4445,6 +4939,7 @@ async function getWorkingTreeFileBuffer(
     const entry = await readWorkingTreeEntry(worktreePath, filePath, {
       maxBytes: MAX_IMAGE_DIFF_PREVIEW_BYTES,
     });
+    // A symlink has no image to preview.
     return entry && 'data' in entry ? entry.data : undefined;
   } catch {
     return undefined;
@@ -4549,8 +5044,12 @@ async function isFileBinary(
     }
     const numstat = await runGit(diffArgs, worktreePath, options);
     if (numstat.startsWith('-\t-\t')) return true;
-  } catch {}
+  } catch {
+    // Ignore — might be untracked
+  }
 
+  // Fallback: check file content for null bytes (first 8KB only), through
+  // the same reader as the diff: a symlink is its target path, so text.
   try {
     const entry = await readWorkingTreeEntry(worktreePath, filePath, {
       prefixBytes: 8192,
@@ -4574,6 +5073,32 @@ function truncateContent(value: string): { value: string; truncated: boolean } {
     return { value: value.slice(0, MAX_FILE_CONTENT_CHARS), truncated: true };
   }
   return { value, truncated: false };
+}
+
+/** Build a bounded read-only diff for authenticated content with no Git base. */
+export async function getAddedFileDiff(
+  filePath: string,
+  data: Buffer,
+): Promise<FileDiffContent> {
+  if (isPreviewableImagePath(filePath)) {
+    return buildImageDiffContent(
+      filePath,
+      Promise.resolve(undefined),
+      Promise.resolve(
+        data.length <= MAX_IMAGE_DIFF_PREVIEW_BYTES ? data : undefined,
+      ),
+    );
+  }
+  if (data.subarray(0, 8192).includes(0)) {
+    return { oldValue: '', newValue: '', truncated: false, binary: true };
+  }
+  const content = truncateContent(data.toString('utf8'));
+  return {
+    oldValue: '',
+    newValue: content.value,
+    truncated: content.truncated,
+    binary: false,
+  };
 }
 
 export async function getFileDiffUncommitted(
@@ -4633,6 +5158,7 @@ export async function getFileDiffUncommitted(
   };
 }
 
+/** True when `commitSha` is present locally, without contacting the remote. */
 export async function hasLocalCommit(
   repoPath: string,
   commitSha: string,
@@ -4728,6 +5254,10 @@ export async function getFileDiffBetweenTrees(
   );
 }
 
+/**
+ * Trusted tree-to-tree reader for rename/copy records. Callers must derive the
+ * old path from Git's immutable changed-file set rather than renderer input.
+ */
 export async function getFileDiffBetweenTreesWithPaths(
   repoPath: string,
   oldFilePath: string,
@@ -4802,6 +5332,9 @@ export async function addRemoteAndSync(
   try {
     await runGit(['fetch', 'origin'], repoPath);
 
+    // CAN-7169: the remote names its default branch. The reader returns only
+    // a valid name (an invalid one counts as no default), and it reaches Git
+    // only as a refspec.
     const [defaultBranch, currentBranch, commitCount] = await Promise.all([
       getRemoteDefaultBranch(repoPath),
       getCurrentBranch(repoPath),
@@ -4809,6 +5342,8 @@ export async function addRemoteAndSync(
     ]);
 
     if (defaultBranch) {
+      // Only use -X theirs for fresh repos (single initial commit) to avoid
+      // silently overwriting user content in repos with real work.
       const mergeStrategy =
         commitCount <= 1 ? ['-X', 'theirs'] : ['-X', 'ours'];
 
@@ -4825,17 +5360,23 @@ export async function addRemoteAndSync(
         repoPath,
       );
 
+      // Best-effort push — may fail due to branch protection rules
       const pushTarget =
         currentBranch === defaultBranch ? 'HEAD' : `HEAD:${defaultBranch}`;
       try {
         await runGit(['push', '-u', 'origin', pushTarget], repoPath);
-      } catch {}
+      } catch {
+        // Push rejected (e.g. protected branch) — link is still valid
+      }
       return;
     }
 
+    // Best-effort push for repos with no detected default branch
     try {
       await runGit(['push', '-u', 'origin', 'HEAD'], repoPath);
-    } catch {}
+    } catch {
+      // Push rejected — link is still valid
+    }
   } catch (cause) {
     await abortMerge(repoPath);
     await removeOriginRemote(repoPath);
@@ -4844,6 +5385,10 @@ export async function addRemoteAndSync(
   }
 }
 
+/**
+ * Apply a patch to both the index and working tree via stdin.
+ * `unidiffZero` maps to `--unidiff-zero`, used for zero-context patches.
+ */
 export async function applyIndexPatch(
   worktreePath: string,
   patchText: string,
@@ -4856,6 +5401,62 @@ export async function applyIndexPatch(
   await runGit(args, worktreePath, { stdin: patchText });
 }
 
+/**
+ * Apply a patch to the working tree with Git's three-way merge fallback.
+ */
+export async function applyPatch3Way(
+  worktreePath: string,
+  patchText: string,
+): Promise<{ appliedWithConflicts: boolean }> {
+  if (patchText.length === 0) {
+    return { appliedWithConflicts: false };
+  }
+  try {
+    await runGit(['apply', '--3way', '--whitespace=nowarn'], worktreePath, {
+      stdin: patchText,
+    });
+    return { appliedWithConflicts: false };
+  } catch (error) {
+    // `git apply --3way` exits 1 after WRITING conflict markers when the
+    // three-way merge conflicts ("Applied patch to '<file>' with conflicts.").
+    // That outcome is a partial success, not a no-op — callers must tell the
+    // user to resolve markers rather than claim nothing was applied.
+    const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('with conflicts')) {
+      return { appliedWithConflicts: true };
+    }
+    throw error;
+  }
+}
+
+/**
+ * Uncommitted tracked changes (worktree + index vs HEAD) as a `--binary`
+ * patch that `git apply` can re-apply losslessly, including modified binary
+ * files. Unlike {@link getCombinedDiffText} this THROWS on failure: it backs
+ * session export, where silently returning '' would drop the user's changes
+ * from the bundle without any warning.
+ */
+export async function getUncommittedBinaryDiffText(
+  repoPath: string,
+): Promise<string> {
+  const { stdout } = await execFileAsync(
+    await getResolvedGitExecutableForSpawn(),
+    ['diff', '--binary', 'HEAD'],
+    {
+      cwd: repoPath,
+      // Binary patches inflate quickly; keep headroom well above the default
+      // runner's 8MB so a large asset edit fails the export loudly, not often.
+      maxBuffer: 1024 * 1024 * 128,
+      windowsHide: process.platform === 'win32',
+    },
+  );
+  return stdout;
+}
+
+/**
+ * Restore specific paths in the working tree and index to their state at
+ * `ref`.
+ */
 export async function checkoutPathsFromRef(
   worktreePath: string,
   ref: string,
@@ -4870,6 +5471,9 @@ export async function checkoutPathsFromRef(
   );
 }
 
+/**
+ * Remove paths from the working tree and index.
+ */
 export async function removePaths(
   worktreePath: string,
   paths: string[],
@@ -4880,6 +5484,10 @@ export async function removePaths(
   await runGit(['rm', '-f', '--', ...paths], worktreePath);
 }
 
+/**
+ * Merge `branch` into the current branch with `--no-ff`, always creating a
+ * merge commit even when a fast-forward would be possible.
+ */
 export async function mergeBranch(
   worktreePath: string,
   branch: string,
@@ -4891,6 +5499,20 @@ export async function mergeBranch(
   );
 }
 
+/**
+ * Delete a local branch. `force` maps to `-D` instead of `-d`.
+ */
+export async function deleteLocalBranch(
+  repoPath: string,
+  branch: string,
+  force: boolean,
+): Promise<void> {
+  await runGit(['branch', force ? '-D' : '-d', '--', branch], repoPath);
+}
+
+/**
+ * Resolve the tree SHA that `ref` points to.
+ */
 export async function getTreeSha(
   repoPath: string,
   ref: string,
@@ -4901,6 +5523,15 @@ export async function getTreeSha(
   );
 }
 
+/**
+ * Return whether `ancestor` is an ancestor of `descendant`.
+ *
+ * `git merge-base --is-ancestor` exits 1 when `ancestor` is not an ancestor
+ * of `descendant`, which this treats as a normal `false` result. Any other
+ * failure (e.g. exit code 128 for a bad/unknown revision) is rethrown so
+ * callers gating mutating operations on this don't silently treat a typo'd
+ * SHA or missing ref as a negative answer.
+ */
 export async function isAncestor(
   repoPath: string,
   ancestor: string,
@@ -4920,6 +5551,7 @@ export async function isAncestor(
   }
 }
 
+/** Read one full ref without Git's revision or short-name fallback. */
 export async function resolveExactRefSha(
   repoPath: string,
   ref: string,
@@ -4927,6 +5559,9 @@ export async function resolveExactRefSha(
   return runGit(['show-ref', '--verify', '--hash', '--', ref], repoPath);
 }
 
+/**
+ * Resolve `ref` to a full commit SHA.
+ */
 export async function resolveRefSha(
   repoPath: string,
   ref: string,
@@ -4934,6 +5569,10 @@ export async function resolveRefSha(
   return runGit(['rev-parse', '--verify', '--end-of-options', ref], repoPath);
 }
 
+/**
+ * Keep an unambiguous full ref as a start point so Git applies its normal
+ * upstream policy. If the name is shadowed, use the exact ref's object ID.
+ */
 export async function resolveExactRefStartPoint(
   repoPath: string,
   ref: string,
@@ -4955,16 +5594,24 @@ export async function resolveExactRefStartPoint(
   return `${tip}^{commit}`;
 }
 
+/**
+ * Push a local branch to a same-named remote branch on origin. Never force
+ * pushes — callers that need to overwrite remote history must handle that
+ * explicitly elsewhere.
+ */
 export async function pushNamedBranch(
   repoPath: string,
   branch: string,
 ): Promise<void> {
+  // CAN-7169: a clone can name a local branch like an option; a refspec
+  // under refs/heads/ never parses as one.
   await runGit(
     ['push', '-u', 'origin', `refs/heads/${branch}:refs/heads/${branch}`],
     repoPath,
   );
 }
 
+/** Every configured value of a git config key; empty when it isn't set. */
 async function getConfigValues(
   repoPath: string,
   key: string,
@@ -4976,11 +5623,17 @@ async function getConfigValues(
       .map((line) => line.trim())
       .filter((line) => line !== '');
   } catch (error) {
+    // `git config --get-all` exits 1 when the key isn't set.
     if (getErrorExitCode(error) === 1) return [];
     throw error;
   }
 }
 
+/**
+ * Every URL a push to origin goes to (CAN-6869): its configured push URLs
+ * when any is set, else every one of its URLs, as git pushes to each. The
+ * values are as configured, before the user's own url.*.insteadOf rewriting.
+ */
 export async function getOriginPushUrls(repoPath: string): Promise<string[]> {
   const pushUrls = await getConfigValues(repoPath, 'remote.origin.pushurl');
   return pushUrls.length > 0
@@ -4988,6 +5641,10 @@ export async function getOriginPushUrls(repoPath: string): Promise<string[]> {
     : getConfigValues(repoPath, 'remote.origin.url');
 }
 
+/**
+ * Hard-reset the working tree and index to `ref`. Used by the carve engine
+ * to restore a worktree after a failed carve attempt.
+ */
 export async function resetHardTo(
   worktreePath: string,
   ref: string,
@@ -5004,6 +5661,13 @@ export async function resetHardTo(
   });
 }
 
+/**
+ * Remove untracked files and directories from the working tree. Used by the
+ * carve engine to finish a restore after `resetHardTo`: a hard reset reverts
+ * tracked changes but leaves behind files the carve materialized via
+ * `checkoutPathsFromRef` that did not exist at the restore ref. Ignored files
+ * (gitignored build artifacts) are intentionally left alone.
+ */
 export async function cleanUntrackedFiles(
   worktreePath: string,
   options?: { signal?: AbortSignal; timeoutMs?: number },
@@ -5011,6 +5675,11 @@ export async function cleanUntrackedFiles(
   await runGit(['clean', '-fd'], worktreePath, options);
 }
 
+/**
+ * Return the short name of the branch currently checked out in `worktreePath`,
+ * or null when HEAD is detached. Used by the split-PR orchestrator to resolve
+ * the original PR's head branch for a fresh (non-resume) run.
+ */
 export async function getCheckedOutBranch(
   worktreePath: string,
 ): Promise<string | null> {
@@ -5018,6 +5687,15 @@ export async function getCheckedOutBranch(
   return name === 'HEAD' ? null : name;
 }
 
+/**
+ * Create `branch` pointing at a fresh empty commit on top of `startPoint`,
+ * WITHOUT switching the repo's checkout. Uses `git commit-tree` plumbing to
+ * mint a commit that reuses `startPoint`'s tree with `startPoint` as its single
+ * parent, then points `branch` at it via `git branch`. This is the no-checkout
+ * equivalent of `git commit --allow-empty` and is used to seed the split-PR
+ * integration branch with its initialization commit so Octokit's `pulls.create`
+ * has a real head commit while the file diff stays empty.
+ */
 export async function createBranchWithEmptyCommit(
   repoPath: string,
   branch: string,
@@ -5036,6 +5714,13 @@ export async function createBranchWithEmptyCommit(
   return commitSha;
 }
 
+/**
+ * Add a temporary detached worktree at `worktreePath` checked out at `ref`,
+ * WITHOUT switching the primary repo's checkout. Callers MUST remove it via
+ * `removeGitWorktree` in a finally block. Used by the split-PR reconstruct-tip
+ * check so leaf-branch merges happen in a throwaway worktree rather than the
+ * user's checkout.
+ */
 export async function addDetachedWorktree(
   repoPath: string,
   worktreePath: string,
@@ -5049,6 +5734,10 @@ export async function addDetachedWorktree(
   );
 }
 
+/**
+ * Remove a worktree previously added via `addDetachedWorktree`. Forced so a
+ * dirty temp worktree (e.g. a merge left mid-flight) is still cleaned up.
+ */
 export async function removeGitWorktree(
   repoPath: string,
   worktreePath: string,
@@ -5056,6 +5745,7 @@ export async function removeGitWorktree(
   await runGit(['worktree', 'remove', '--force', '--', worktreePath], repoPath);
 }
 
+/** Parse one CR/LF-delimited git progress line. */
 export function parseCloneProgress(line: string): number | null {
   const match = /(?:Receiving objects|Resolving deltas):\s+(\d{1,3})%/.exec(
     line,
@@ -5074,6 +5764,7 @@ export class GitCloneError extends Error {
   }
 }
 
+/** Asynchronous clone with bounded stderr and cancellation of credential-helper children. */
 export async function cloneRepoWithProgress(
   url: string,
   destination: string,
@@ -5097,6 +5788,11 @@ export async function cloneRepoWithProgress(
             '-c',
             `core.hooksPath=${devNull}`,
             'clone',
+            // Checkout is the first moment repository-controlled content gets a
+            // say, and a committed `.gitattributes` can name any filter driver the
+            // user happens to have configured globally — not just LFS. So nothing
+            // is checked out here at all; `checkoutClonedWorktree` populates the
+            // tree afterwards with filters disabled wholesale.
             '--no-checkout',
             '--progress',
             '--',
@@ -5127,12 +5823,16 @@ export async function cloneRepoWithProgress(
           stopped = true;
           if (child.pid === undefined) return;
           const exited = child.exitCode !== null || child.signalCode !== null;
+          // Git already exited: stop waiting for a stderr a helper still holds.
           if (exited) child.stderr.destroy();
           if (process.platform === 'win32') {
+            // taskkill names Git's PID, which may belong to another process
+            // once Git's exit was seen.
             if (exited) return;
             const taskkill = systemTaskkill();
             if (!taskkill) child.kill('SIGKILL');
             else
+              // shortcut: taskkill resolves the PID after Git's liveness check, so a Git that exits in between and a new process given its PID would have that tree ended; assign Git to a Job Object at launch (Windows-lane follow-up).
               execFile(
                 taskkill,
                 ['/PID', String(child.pid), '/T', '/F'],
@@ -5140,9 +5840,13 @@ export async function cloneRepoWithProgress(
                 (): void => {},
               );
           } else {
+            // The group is signalled even after Git exited, as in
+            // cloneRepoWithLiveProgress (same shortcut).
             try {
               process.kill(-child.pid, 'SIGKILL');
-            } catch {}
+            } catch {
+              /* Already exited. */
+            }
           }
         };
         const timer = setTimeout(stop, options.timeoutMs ?? 15 * 60 * 1000);
@@ -5181,6 +5885,10 @@ export async function cloneRepoWithProgress(
             );
         });
       }),
+    // Populating the tree is part of cloning, not a step a caller can forget:
+    // the `--no-checkout` above is only safe because this runs. It shares the
+    // caller's deadline rather than starting a second one — the claim lease
+    // this budget protects does not restart either.
     checkOut: () =>
       checkoutClonedWorktree(destination, {
         signal: options.signal,
@@ -5189,12 +5897,25 @@ export async function cloneRepoWithProgress(
   });
 }
 
+/**
+ * Runs a checkout with `rule` in `.git/info/attributes`, which outranks any
+ * `.gitattributes` committed in the tree, so one `* -filter` line unsets the
+ * filter attribute for every path. That covers whatever driver the repository
+ * names, not a list of the ones we thought of — LFS included — and needs no
+ * knowledge of the user's global Git configuration.
+ */
 async function withoutCheckoutFilters(
   repoPath: string,
   rule: string,
   checkOut: () => Promise<void>,
 ): Promise<void> {
   const attributes = join(repoPath, '.git', 'info', 'attributes');
+  // A clone made from a configured `init.templateDir` can arrive with this
+  // file already written. It is the user's, not ours, so it is put back
+  // exactly as found — byte for byte, since attributes files are not required
+  // to be UTF-8 — and the safety rule below is for this checkout only. A file
+  // that exists but cannot be read is not something to overwrite and then
+  // delete, so the clone stops instead.
   const original = await readFile(attributes).catch((error: unknown): null => {
     if (
       typeof error === 'object' &&
@@ -5213,17 +5934,31 @@ async function withoutCheckoutFilters(
   try {
     await checkOut();
   } finally {
+    // The file exists to make *this* checkout safe. Leaving it behind would
+    // silently disable LFS, diff and merge drivers, and text normalization for
+    // every later operation in the user's own repository.
     if (original === null) await rm(attributes, { force: true });
     else await writeFile(attributes, original);
   }
 }
 
+/**
+ * Populate the working tree of a `--no-checkout` clone without letting the
+ * repository choose what runs on this machine.
+ */
 async function checkoutClonedWorktree(
   repoPath: string,
   options?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<void> {
   const rule = '* -filter -diff -merge -text\n';
   await withoutCheckoutFilters(repoPath, rule, async () => {
+    // A repository with no commits has nothing to populate, and asking for HEAD
+    // there exits non-zero rather than returning nothing. `--quiet` makes that
+    // exit code the only signal, so the two cases are told apart by asking
+    // whether any ref exists at all: no refs means an empty repository, while a
+    // HEAD that will not resolve in a repository that has refs is a clone whose
+    // remote HEAD points at a deleted or renamed branch — populating nothing
+    // there would look like success.
     const head = await runGit(
       ['rev-parse', '--verify', '--quiet', 'HEAD'],
       repoPath,
@@ -5242,6 +5977,9 @@ async function checkoutClonedWorktree(
       return;
     }
     await runGit(
+      // The clone disables hooks for itself; this is a second invocation and
+      // needs saying again. A committed `post-checkout` would otherwise run
+      // here, which is exactly what checking out untrusted content must not do.
       ['-c', `core.hooksPath=${devNull}`, 'checkout', 'HEAD', '--', '.'],
       repoPath,
       {
@@ -5254,6 +5992,11 @@ async function checkoutClonedWorktree(
   });
 }
 
+/**
+ * Coalesced per-repo `git status` executed through `runGit` (CAN-9870):
+ * concurrent callers for the same repository and arguments share one in-flight
+ * process and reuse results within the short TTL until invalidated by a write.
+ */
 export function runGitStatusCoalesced(
   args: string[],
   cwd: string,

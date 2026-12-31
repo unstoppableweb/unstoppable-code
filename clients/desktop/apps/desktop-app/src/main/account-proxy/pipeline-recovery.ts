@@ -11,6 +11,7 @@ import {
   type AccountProxyPipelineInterruption,
 } from './quota-recovery';
 
+/** Includes matrix and nested reasons projected onto their owning root run. */
 export function projectAccountProxyPipelineInterruptions(
   state: ExecutionState,
   workspaceName = 'Local workflows',
@@ -36,6 +37,7 @@ export function projectAccountProxyPipelineInterruptions(
       continue;
     const step = state.jobs[reason.source.job_id]?.steps[reason.source.step_id];
     if (!step?.agent_recovery && !reason.source.child_execution_id) continue;
+    // Separate pools for each harness can recover at different times.
     const key = JSON.stringify([connectionId, reason.provider]);
     const group = grouped.get(key) ?? { connectionId, reasons: [] };
     group.reasons.push(reason);
@@ -85,7 +87,7 @@ export function projectAccountProxyPipelineInterruptions(
 
 export async function readAccountProxyPipelineInterruptions(
   executionsDir: string,
-  resolveWorkspaceName: (
+  resolveWorkspaceName?: (
     projectId: string,
     worktreeId?: string,
   ) => Promise<string | undefined>,
@@ -104,7 +106,7 @@ export async function readAccountProxyPipelineInterruptions(
     );
     if (state) {
       const workspaceName = state.project_id
-        ? await resolveWorkspaceName(state.project_id, state.worktree_id)
+        ? await resolveWorkspaceName?.(state.project_id, state.worktree_id)
         : undefined;
       interrupted.push(
         ...projectAccountProxyPipelineInterruptions(state, workspaceName),

@@ -28,6 +28,7 @@ export interface WorkEntryAutoDeleteState {
     | null;
   readonly busy: boolean;
   readonly error: string | null;
+  /** True when the host already recorded the failure behind `error`. */
   readonly errorRecorded: boolean;
   readonly notice:
     | {
@@ -44,6 +45,7 @@ export interface WorkEntryAutoDeleteState {
   readonly dismissNotice: () => void;
 }
 
+/** One subscription per client lifecycle; late list results cannot replace live events. */
 export function createWorkEntryAutoDeleteStore(
   client: CanopyClient,
 ): ClientStore<WorkEntryAutoDeleteState> {
@@ -86,9 +88,12 @@ export function createWorkEntryAutoDeleteStore(
           });
           if (disposed) return;
           const targets = { ...get().workspaces[target.workspaceId] };
+          // Do not erase a new arm that arrived while this command ran.
           if (targets[target.targetId] === row) delete targets[target.targetId];
           set({
             workspaces: { ...get().workspaces, [target.workspaceId]: targets },
+            // A removal that finished first leaves nothing to turn off; its
+            // own result toast already told the user what happened.
             notice: disarmed
               ? { kind: 'disarmed', mode: row.mode, name: target.name }
               : get().notice,
@@ -179,7 +184,10 @@ export function createWorkEntryAutoDeleteStore(
           },
         }));
       })
-      .catch(() => {});
+      .catch(() => {
+        // Unsupported/older remote hosts have no arms. Listing metadata is
+        // optional and must not raise an error notice in their sidebar.
+      });
   };
   store[CLIENT_STORE_DISPOSE] = (): void => {
     disposed = true;

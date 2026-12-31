@@ -1,3 +1,4 @@
+// Subpath import keeps the agent action tool engine out of renderer bundles.
 import {
   buildAgentWatcherCatalog,
   rankAgentWatcherHookTriggers,
@@ -27,6 +28,8 @@ import {
 import { type NormalizedWatchGitHubItemsInput } from '@canopy/protocol/app-advisor-watchers/github-requests';
 import { PR_MERGE_QUEUE_KNOWN_PHASES } from './pr-merge-queue';
 
+// The WatchGitHubItems request validators live in protocol; this path keeps
+// exporting them for its existing callers.
 export {
   isPersistedGitHubPullRequestTarget,
   normalizeWatchGitHubItemsFamilyRequest,
@@ -41,6 +44,12 @@ export {
   type NormalizeWatchGitHubItemsResult,
 } from '@canopy/protocol/app-advisor-watchers/github-requests';
 
+/**
+ * The App Advisor watcher catalog (the trigger types the `setup_watchers` /
+ * `search_watchers` provider tools expose), built from the shared catalog in
+ * `@canopy/agent-actions` with this app's hook triggers, so the backend tool
+ * runtime and the renderer's watcher UI describe watchers from the same data.
+ */
 export type AppAdvisorWatcherCatalogEntry =
   AgentWatcherCatalogEntry<HookWatcherTriggerCatalogEntry>;
 
@@ -125,6 +134,10 @@ export const HOOK_TRIGGER_CATALOG: readonly HookWatcherTriggerCatalogEntry[] =
     };
   });
 
+/**
+ * Legacy chat triggers stay accepted on input for compatibility, but agents
+ * are steered to the canonical project/bot triggers, so search hides them.
+ */
 const LEGACY_CHAT_WATCHER_TRIGGERS: ReadonlySet<AppAdvisorWatcherTriggerType> =
   new Set<AppAdvisorWatcherTriggerType>([
     'worktree_chat_completion',
@@ -147,12 +160,38 @@ export const APP_ADVISOR_WATCHER_CATALOG: readonly AppAdvisorWatcherCatalogEntry
       : entry,
   );
 
+/**
+ * Catalog + active-watcher search for the App Advisor `search_watchers`
+ * provider tool. Mirrors the lightweight scoring approach used by
+ * {@link import('./app-advisor-actions').searchAppAdvisorActions}: tokens
+ * are matched case-insensitively against the catalog entry's title,
+ * usageGuidance, trigger key, and keywords.
+ *
+ * Semantics (must match backend and frontend expectations):
+ *  - `query` performs case-insensitive contains scoring across `title`,
+ *    `usageGuidance`, the trigger key, and the entry's keywords.
+ *  - Hidden compatibility rows are never advertised, even by exact trigger.
+ *  - `options.includeLegacyChatTriggers: true` keeps the legacy chat rows
+ *    visible, for surfaces that do not offer the canonical triggers yet.
+ *  - `options.botsEnabled: false` removes bot rows before scoring/limiting;
+ *    omitted/true preserves the unrestricted Advisor catalog. This is a
+ *    projection option, not an authorization decision.
+ *  - `trigger` filters the visible catalog to that trigger only.
+ *  - `limit` clamps the catalog row count; defaults to `DEFAULT_CATALOG_LIMIT`.
+ *  - `includeActive`:
+ *      - `false` → return `activeWatchers: []` (catalog-only).
+ *      - `undefined` or `true` → return the caller-supplied `activeWatchers`
+ *        verbatim. The caller is responsible for handing in a list that has
+ *        already been filtered to the visible status set (`active` and
+ *        `delivery_failed`).
+ */
 export function searchAppAdvisorWatchers(
   input: SearchAppAdvisorWatchersInput = {},
   activeWatchers: AppAdvisorWatcherSummary[] = [],
   options: {
     botsEnabled?: boolean;
     includeLegacyChatTriggers?: boolean;
+    /** Cowork project pipelines have no task identity. */
     isCoworkProject?: (projectId: string) => boolean;
   } = {},
 ): SearchAppAdvisorWatchersResult {
@@ -161,6 +200,8 @@ export function searchAppAdvisorWatchers(
     ? WATCHER_CATALOG
     : APP_ADVISOR_WATCHER_CATALOG;
   return {
+    // Root policy may hide bot rows before scoring and limiting; this is a
+    // projection option, not an authorization decision.
     catalog: searchAgentWatcherCatalog(
       options.botsEnabled === false
         ? catalog.filter(
@@ -179,6 +220,7 @@ export function searchAppAdvisorWatchers(
   };
 }
 
+/** Pipeline and hook watcher identity for SearchWatchers instance rows. */
 export function watcherSearchTarget(
   target: AppAdvisorWatcherTarget,
   isCoworkProject: (projectId: string) => boolean = () => false,
@@ -224,6 +266,7 @@ function targetId(
   return typeof value === 'string' ? value : undefined;
 }
 
+/** Deterministic, non-cryptographic fingerprint binding a cursor to its filters. */
 function fingerprint(value: string): string {
   let hash = 0x811c9dc5;
   for (let index = 0; index < value.length; index += 1) {
@@ -233,6 +276,11 @@ function fingerprint(value: string): string {
   return hash.toString(16).padStart(8, '0');
 }
 
+/**
+ * Filters and pages already-authorized SearchWatchers instance rows,
+ * independently of catalog search. Rows without a target never match a target
+ * filter. A cursor is valid only for the filters and query that produced it.
+ */
 export function pageActiveWatchers<T extends PageableWatcherRow>(
   rows: readonly T[],
   input: SearchAppAdvisorWatchersInput,
@@ -354,6 +402,7 @@ function projectActiveWatcherForProvider(
   };
 }
 
+/** Compact event-kind confirmation returned by WatchGitHubItems. */
 export function githubWatcherEventKinds(
   notifyOn: NormalizedWatchGitHubItemsInput['notifyOn'],
 ): Array<'workflow_run_transition' | 'workflow_job_completed'> {
@@ -367,6 +416,10 @@ export function githubWatcherEventKinds(
   ];
 }
 
+/**
+ * Event kinds a pull request watcher arms: merge, close, queue removal, and
+ * unrecoverable queue history always; queue entry and phase when selected.
+ */
 export function githubPullRequestWatcherEventKinds(
   notifyOn?: GitHubPullRequestNotificationSelection,
 ): GitHubPullRequestWatcherEventKind[] {
@@ -384,6 +437,7 @@ export function githubPullRequestWatcherEventKinds(
   ];
 }
 
+/** Strip renderer-only destination/target metadata from provider setup output. */
 export function projectSetupWatchersResultForProvider(
   result: SetupAppAdvisorWatchersResult | CanonicalChatWatcherSetupResult,
 ): unknown {
@@ -392,6 +446,8 @@ export function projectSetupWatchersResultForProvider(
     ok: true,
     results: result.results.map((entry) => {
       const { watcher } = entry;
+      // Canonical projections are already authorized and redaction-safe. Do
+      // not assume an unavailable projection has a target, or reconstruct one.
       if (!watcher.target || !('kind' in watcher.target)) {
         return { status: entry.status, watcher: { ...watcher } };
       }
@@ -416,6 +472,15 @@ export function rankHookTriggers(
   return rankAgentWatcherHookTriggers(hookTriggers, query);
 }
 
+/**
+ * Brief human-readable description of a fired watcher for the chat
+ * transcript's "<kind> watcher has fired" title line: the trigger kind plus
+ * basic target info (chat title, pipeline name, hook name, repository).
+ * Shared by the main-process watcher scheduler (which stamps it onto every
+ * delivered watcher message as `watcherFired`, whether main queues it itself
+ * or hands a terminal-backed chat's message to the window) and tests so every
+ * surface derives the same copy.
+ */
 export function describeWatcherFiredKind(watcher: {
   trigger: AppAdvisorWatcherTriggerType;
   target: AppAdvisorWatcherTarget;

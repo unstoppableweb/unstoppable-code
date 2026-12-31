@@ -25,6 +25,7 @@ import { verifyManagedExecutable } from '@canopy/desktop-shared/node/managed-run
 import { getAntigravityRuntimeRootDir } from '@canopy/execution-engine/pipelines/config-paths';
 import { readPreferencesFileDetailed } from '../lib/preferences-store';
 
+/** Undefined when the local connection preference could not be read. */
 export async function readAntigravityConnectionEnabled(): Promise<
   boolean | undefined
 > {
@@ -33,6 +34,7 @@ export async function readAntigravityConnectionEnabled(): Promise<
   return preferences.googleSubscriptionDisconnected !== true;
 }
 
+/** App-local consent only. Google's credential store is never changed here. */
 export async function isAntigravityConnectionEnabled(): Promise<boolean> {
   return (await readAntigravityConnectionEnabled()) === true;
 }
@@ -54,6 +56,8 @@ function unavailable(): Error {
   );
 }
 
+// The connection belongs to main. Abandon only this request's wait when
+// its window or sign-in goes away, leaving other sessions undisturbed.
 async function waitForSetup<T>(
   task: Promise<T>,
   signal: AbortSignal,
@@ -123,6 +127,8 @@ function describeFailure(
   }
 }
 
+// Only desktop knows the launch environment and the local spelling of the
+// root. PATH and overrides still need the launch verifier before sign-in.
 async function project({
   problem,
   ...status
@@ -192,6 +198,7 @@ export async function antigravityRuntimeStatus(
   }
 }
 
+/** An explicit sign-in can repair the CLI on the computer running the login. */
 export async function prepareAntigravitySignInRuntime(
   sessionId: string,
   signal: AbortSignal,
@@ -205,11 +212,15 @@ export async function prepareAntigravitySignInRuntime(
   const artifact = getAntigravityRuntimeArtifact();
   if (!artifact)
     throw new Error('Antigravity sign-in is unavailable on this computer.');
+  // A failed status read must not prevent login with an existing verified
+  // launch candidate. Only the worker may repair a missing or invalid one.
   const executable = status
     ? status.executable
     : await resolveAntigravityExecutable({ signal }).catch(() => undefined);
   signal.throwIfAborted();
   if (executable) {
+    // Status reports PATH and overrides by presence. Check their bytes before
+    // deciding to use one, including when this build cannot download a CLI.
     try {
       if (!status && hostPlatformOperatingSystem() === 'win32')
         await verifyAntigravityExecutable(executable, signal);
@@ -239,6 +250,7 @@ export async function prepareAntigravitySignInRuntime(
     );
     signal.throwIfAborted();
     if (installed.phase !== 'installed' || !installed.managed)
+      // Installer errors can contain host paths; this line also reaches Remote Control.
       throw new Error(
         `Couldn't install Antigravity CLI ${artifact.version}. Try again or install this version yourself.`,
       );
@@ -247,6 +259,8 @@ export async function prepareAntigravitySignInRuntime(
   }
 }
 
+// Keep window identity out of the protocol. A fresh worker id prevents a late
+// cancel from reaching a subsequent install that reused a renderer id.
 interface Request {
   owner: object;
   setup: AbortController;
@@ -267,10 +281,14 @@ export async function installAntigravityRuntime(
   const emit = (status: AntigravityRuntimeStatus): void => {
     try {
       progress(status);
-    } catch {}
+    } catch {
+      // A closing window cannot turn a completed install into a failure.
+    }
   };
   try {
     const { signal } = request.setup;
+    // A daemon left running by another build can have a different profile.
+    // Restricted desktops only query the worker, even for sign-in repair.
     if (!allowsAutomaticCall('runtime.npm-download')) {
       const current = await antigravityRuntimeStatus(signal);
       return current.managed

@@ -27,8 +27,17 @@ function portableMcpMetadataFrom(
     : undefined;
 }
 
-export function portableMcpMetadataLookupOnce(): PortableMcpMetadataLookup {
-  const index = deviceIndexOnce();
+/**
+ * One lookup for a batch of selections, over the device index the daemon
+ * reads once, on first use (CAN-10595). A refused read refuses every call:
+ * falling back to the raw server id would publish a worse requirement than
+ * the person has. An unusable index lists no servers, so a selection keeps
+ * its raw id, as develop's file read did.
+ */
+export function portableMcpMetadataLookupOnce(
+  signal?: AbortSignal,
+): PortableMcpMetadataLookup {
+  const index = deviceIndexOnce(signal ? { signal } : undefined);
   return async (serverId) => {
     const read = await index();
     return read.state === 'unusable'
@@ -37,6 +46,11 @@ export function portableMcpMetadataLookupOnce(): PortableMcpMetadataLookup {
   };
 }
 
+/**
+ * Project one machine-local MCP selection into public package metadata. Only
+ * the curated key or display name crosses the share boundary; config ids,
+ * commands, URLs, and credentials never do.
+ */
 export async function mcpSelectionToEnvironmentRequirement(
   selection: McpServerRef,
   lookup: PortableMcpMetadataLookup,

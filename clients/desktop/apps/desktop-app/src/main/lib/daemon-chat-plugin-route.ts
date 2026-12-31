@@ -37,6 +37,15 @@ import {
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/**
+ * Electron main's route to core-daemon, the sole writer of
+ * `<data>/chat-plugins` (storage row `chat_plugins`, CAN-9911), over
+ * `core.catalog.chatPlugin.*`. Selected on macOS, Linux and Windows. Main
+ * never writes the folder: with the daemon unavailable a launch gets no
+ * generated skill plugin or projected copy (the selection's warnings say
+ * so), and cleanup and migration moves are skipped, as their best-effort
+ * contract already allows.
+ */
 export const DAEMON_CHAT_PLUGIN_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -70,10 +79,17 @@ export type ChatPluginCall =
     };
 
 export interface ChatPluginRoutePorts {
+  /** The host's platform, or null when it can't be told. */
   readonly platform: PlatformOperatingSystem | null;
+  /** False once the daemon is latched unreachable. */
   readonly reachable: () => boolean;
+  /** Sends one call to the daemon; rejects when it can't be reached. */
   readonly send: (call: ChatPluginCall) => Promise<unknown>;
+  /** The worktree's owned-storage key, resolved at call time. */
   readonly worktreeKey: (projectId: string, worktreeId: string) => string;
+  /** How long a migration move waits before it is skipped. */
+  readonly relocateTimeoutMs?: number;
+  readonly warn?: (message: string, fields: Record<string, string>) => void;
 }
 
 export type ChatPluginProjection =
@@ -99,11 +115,13 @@ export interface DaemonChatPluginRoute {
     scope: ChatPluginScope,
     projection: ChatPluginProjection,
   ): Promise<ChatPluginProjectResult>;
+  /** Best-effort: resolves once the daemon answered or refused; never rejects. */
   remove(scope: {
     readonly projectId: string;
     readonly worktreeId: string;
     readonly chatId?: string;
   }): Promise<void>;
+  /** Best-effort: answers `failed` instead of rejecting. */
   relocate(
     source: readonly string[],
     destination: readonly string[],
@@ -111,7 +129,7 @@ export interface DaemonChatPluginRoute {
   ): Promise<ChatPluginRelocateResult['outcome']>;
 }
 
-const RELOCATE_TIMEOUT_MS = 15_000;
+const DEFAULT_RELOCATE_TIMEOUT_MS = 15_000;
 
 function capabilityUnavailable(): CanopyOperationError {
   return new CanopyOperationError({
@@ -124,6 +142,9 @@ function capabilityUnavailable(): CanopyOperationError {
 export function createDaemonChatPluginRoute(
   ports: ChatPluginRoutePorts,
 ): DaemonChatPluginRoute {
+  const warn = ports.warn ?? logMainProcessWarn;
+
+  /** Refuses before any send when the daemon can't be selected. */
   const send = async (call: ChatPluginCall): Promise<unknown> => {
     if (!ports.platform || !DAEMON_CHAT_PLUGIN_PLATFORMS[ports.platform]) {
       throw capabilityUnavailable();
@@ -136,7 +157,7 @@ export function createDaemonChatPluginRoute(
       if (error instanceof CanopyClientError) {
         throw new CanopyOperationError(error.payload, error);
       }
-      logMainProcessWarn('Chat plugin folder write unavailable', {
+      warn('Chat plugin folder write unavailable', {
         operation: call.operation,
         code: 'daemon_unreachable',
         reason: daemonUnreachableReason(error) ?? 'unknown',
@@ -191,6 +212,8 @@ export function createDaemonChatPluginRoute(
     },
 
     remove(scope) {
+      // Resolved before the first await: inside a worktree purge only this
+      // call's captured keys still know the removed row's storage key.
       let worktreeKey: string;
       try {
         worktreeKey = ports.worktreeKey(scope.projectId, scope.worktreeId);
@@ -208,7 +231,7 @@ export function createDaemonChatPluginRoute(
         (raw) => {
           const result = ChatPluginRemoveResultSchema.safeParse(raw);
           if (!result.success || !result.data.removed) {
-            logMainProcessWarn('Failed to remove generated plugin state', {
+            warn('Failed to remove generated plugin state', {
               code: result.success
                 ? (result.data.errorCode ?? 'unknown')
                 : 'invalid_result',
@@ -216,7 +239,7 @@ export function createDaemonChatPluginRoute(
           }
         },
         (error: unknown) => {
-          logMainProcessWarn('Generated plugin state was not removed', {
+          warn('Generated plugin state was not removed', {
             code:
               error instanceof CanopyOperationError
                 ? error.payload.kind
@@ -229,7 +252,10 @@ export function createDaemonChatPluginRoute(
     async relocate(source, destination, mode) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timeout = new Promise<'failed'>((resolve) => {
-        timer = setTimeout(() => resolve('failed'), RELOCATE_TIMEOUT_MS);
+        timer = setTimeout(
+          () => resolve('failed'),
+          ports.relocateTimeoutMs ?? DEFAULT_RELOCATE_TIMEOUT_MS,
+        );
         timer.unref?.();
       });
       const moved = send({
@@ -250,6 +276,8 @@ export function createDaemonChatPluginRoute(
     },
   };
 }
+
+// --- Electron main's production ports -------------------------------------
 
 const owner = new AbortController();
 const CLIENT_INSTANCE_ID = 'electron-main:chat-plugins';

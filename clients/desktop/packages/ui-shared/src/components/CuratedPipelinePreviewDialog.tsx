@@ -11,9 +11,14 @@ import { SPACE_ROLE_GAP_CLASS, type SpaceRole } from '../primitives/Stack';
 export interface CuratedPipelinePreviewDialogProps {
   catalog: CuratedPipelineCatalogProps;
   breadcrumbs?: ReactNode;
+  /** Gap after margin-free breadcrumbs; omitted retains the existing placement. */
   breadcrumbsGap?: SpaceRole;
 }
 
+/**
+ * The preview a curated pipeline row opens from a Browse list. Only the
+ * selected template mounts; discovery stays in the host's unified list.
+ */
 export function CuratedPipelinePreviewDialog({
   catalog,
   breadcrumbs,

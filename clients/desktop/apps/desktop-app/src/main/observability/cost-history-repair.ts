@@ -26,9 +26,12 @@ export interface CostHistoryRepairOptions {
   markerPath: string;
   codexPricing: () => OpenAiPricingCacheState;
   append: (entry: AgentAuditEntry) => void | Promise<void>;
+  /** Canonical transcript path for entries the index never records. */
   transcriptPathFor?: (entry: AgentAuditEntry) => string | undefined;
+  /** Resolves once every appended correction is durably written. */
   commit?: () => Promise<void>;
   isCancelled?: () => boolean;
+  yieldEvery?: number;
 }
 
 export const COST_HISTORY_REPAIR_VERSION = 1;
@@ -41,7 +44,7 @@ export interface CostHistoryRepairResult {
 }
 
 const MAX_JSONL_LINE_BYTES = 8 * 1024 * 1024;
-const YIELD_EVERY = 200;
+const DEFAULT_YIELD_EVERY = 200;
 const OVERSIZED_LINE_MARKER = '\u0000cost-history-repair-oversized\u0000';
 const CANCELLED_STREAM_MARKER = '\u0000cost-history-repair-cancelled\u0000';
 const CLAUDE_REPAIR_EVENT_TYPES = new Set<AgentAuditEntry['eventType']>([
@@ -82,14 +85,21 @@ function isEnoent(error: unknown): boolean {
   );
 }
 
+function normalizedYieldEvery(value: number | undefined): number {
+  return value !== undefined && Number.isFinite(value) && value >= 1
+    ? Math.floor(value)
+    : DEFAULT_YIELD_EVERY;
+}
+
 function createCheckpoint(
   options: CostHistoryRepairOptions,
 ): () => Promise<boolean> {
+  const yieldEvery = normalizedYieldEvery(options.yieldEvery);
   let workSinceYield = 0;
   return async (): Promise<boolean> => {
     if (options.isCancelled?.() === true) return true;
     workSinceYield += 1;
-    if (workSinceYield >= YIELD_EVERY) {
+    if (workSinceYield >= yieldEvery) {
       workSinceYield = 0;
       await new Promise<void>((resolve) => setImmediate(resolve));
       return options.isCancelled?.() === true;
@@ -132,6 +142,7 @@ function* splitDecodedText(
   }
 }
 
+/** Frames bounded lines so readline never has to buffer an oversized line. */
 async function* frameJsonlLines(
   path: string,
   checkpoint: () => Promise<boolean>,
@@ -184,6 +195,7 @@ async function* frameJsonlLines(
   }
 }
 
+/** Reads bounded JSONL lines through readline without retaining whole files. */
 async function* streamJsonlLines(
   path: string,
   checkpoint: () => Promise<boolean>,
@@ -454,6 +466,7 @@ async function replayClaudeCandidate(
         const parsed = parseJsonLine(line);
         if (!isRecord(parsed)) continue;
         if (parsed.type === 'canopy_transcript_truncated') {
+          // Later results were dropped, so the last total is partial.
           truncated = true;
           break;
         }
@@ -499,6 +512,7 @@ async function replayClaudeCandidate(
     }
     return {
       cancelled: false,
+      // A truncated transcript is handled like a missing one: a gap.
       missing: resultCount === 0 || truncated,
       derivedCost,
       cumulativeCostUsd,
@@ -574,6 +588,7 @@ function codexRepairEntry(
   };
 }
 
+/** Repairs retained historical costs using only the supplied audit directories. */
 export async function runCostHistoryRepair(
   options: CostHistoryRepairOptions,
 ): Promise<CostHistoryRepairResult> {
@@ -604,6 +619,7 @@ export async function runCostHistoryRepair(
   if (indexed.cancelled) return result;
 
   const groupsBySession = new Map<string, ClaudeSessionGroup>();
+  // Turns whose result the replay cannot read; the ledger must not span them.
   const gapStartsBySession = new Map<string, string[]>();
   const noteGap = (entry: AgentAuditEntry): void => {
     if (entry.sdkSessionId === undefined) return;

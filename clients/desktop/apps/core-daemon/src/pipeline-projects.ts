@@ -36,11 +36,23 @@ import {
   type PipelineProjectShareLinkSetResult,
 } from '@canopy/protocol/canopy-core';
 
+/*
+ * Project workflows on the daemon (CAN-9910 S1):
+ * - `core.pipeline.project.discover`: discovery over a checkout, with the
+ *   share-link reconcile (rename follow, identity refresh, stale prune).
+ * - `core.pipeline.project.shareLink.{get,set,clearByRemoteId,list}`.
+ * The daemon is the only writer of `<data>/pipelines/.project-share-links.json`
+ * (row pipeline_project_share_links) on every platform. Only the launching
+ * desktop's proven peer holds the grants; Electron main admits each path to
+ * the caller's workspace context before it calls.
+ */
+
 export const CORE_PIPELINE_PROJECT_CALLER_GRANTS = [
   PIPELINE_PROJECT_GRANTS.read,
   PIPELINE_PROJECT_GRANTS.write,
 ] as const;
 
+/** Every project operation, each bound to the caller's live lease. */
 export const CORE_PIPELINE_PROJECT_OPERATIONS: readonly string[] = [
   ...Object.keys(PIPELINE_PROJECT_QUERY_DEFINITIONS),
   ...Object.keys(PIPELINE_PROJECT_INSTRUCTION_DEFINITIONS),
@@ -77,6 +89,7 @@ function admit(
   });
 }
 
+/** The schema checks the shape; the host's own path rules decide. */
 function requireAbsolute(...paths: string[]): void {
   for (const value of paths) {
     if (!path.isAbsolute(value)) {
@@ -89,6 +102,7 @@ function requireAbsolute(...paths: string[]): void {
   }
 }
 
+/** A refusal from the store or the filesystem, as the caller saw it before. */
 function refused(error: unknown): never {
   if (error instanceof CanopyOperationError) throw error;
   throw new CanopyOperationError(
@@ -103,6 +117,10 @@ function refused(error: unknown): never {
 
 export interface DaemonPipelineProjectsOptions {
   readonly dataRoot: string;
+  /**
+   * The build brand's project config folder names, in lookup order (a
+   * checkout's `<name>/pipelines`); from daemon main, never a peer.
+   */
   readonly projectConfigDirNames: readonly string[];
   readonly warn?: (message: string) => void;
 }
@@ -130,6 +148,7 @@ export interface DaemonPipelineProjectHandlers {
   ) => Promise<PipelineProjectShareLinkListResult>;
 }
 
+/** The handlers alone, for the module below and in-process test hosts. */
 export function createDaemonPipelineProjectHandlers(
   options: DaemonPipelineProjectsOptions,
 ): DaemonPipelineProjectHandlers {
@@ -159,6 +178,8 @@ export function createDaemonPipelineProjectHandlers(
       admit(context, PIPELINE_PROJECT_GRANTS.write);
       requireAbsolute(params.cwd);
       try {
+        // A bounded scan may not have seen every file, so only the unbounded
+        // one prunes links; with documents, keep each listed one as read.
         const documents =
           params.limits && params.withDocuments
             ? new Map<string, BoundedProjectPipelineDocument>()

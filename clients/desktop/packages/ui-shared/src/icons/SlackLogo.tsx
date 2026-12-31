@@ -1,5 +1,10 @@
 import type { JSX, SVGProps } from 'react';
 
+/**
+ * Slack brand mark, from Simple Icons 9.0.0 (CC0-1.0); later Simple Icons
+ * releases dropped it. Filled shape: uses fill="currentColor" to inherit the
+ * text color, like the other monochrome integration marks.
+ */
 export function SlackLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   return (
     <svg

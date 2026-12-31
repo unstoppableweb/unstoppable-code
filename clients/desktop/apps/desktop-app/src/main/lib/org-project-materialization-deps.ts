@@ -28,7 +28,6 @@ import { createActivityRepairLedger } from './activity-scope-repair';
 import {
   readAllSidebarItems,
   readAllSidebarItemsSnapshot,
-  readWorkspaceIndexEntriesWithAuthority,
 } from './sidebar-items';
 import { resolveGitHubTokenWithSource } from './github-auth';
 import {
@@ -36,13 +35,9 @@ import {
   getRemoteUrlStrict,
   initLocalRepo,
 } from './git';
-import {
-  readAttachedRepositories,
-  readWorkspaceOwnership,
-} from './workspace-persistence';
+import { readWorkspaceOwnership } from './workspace-persistence';
 import {
   recordWorkspaceOwner,
-  refreshOrganizationOwner,
   releaseAdoptedWorkspace,
 } from './workspace-ownership';
 import { recordOrganizationPrivateMemory } from './workspace-private-memory';
@@ -51,6 +46,7 @@ import {
   createBoundMultiRepoSetupWorkspace,
   createBoundSingleRepoWorkspace,
 } from './workspace-service';
+import { createWorkspace } from './workspace-creation';
 import { multiRepoSetupManifest } from './org-project-multi-repo';
 import type { OrgProjectMaterializationDeps } from './org-project-materialization';
 import { getOrgCoworkCreator } from './org-cowork-create-deps';
@@ -64,10 +60,10 @@ import { app } from 'electron';
 import { parseOrgProjectSetupPause } from './org-project-setup-journal';
 import { reportActivityMove } from './org-project-activity-move-report';
 import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
-import { assertImportFolderExists } from '@canopy/desktop-shared/node/lib/import-folder';
 import { organizationProjectsAvailable } from '../local-only/hosted-features';
 import { deleteWorkspaceById } from './workspace-deletion';
 
+/** Bounded well inside the server's 15-minute claim lease (see below). */
 export const ORG_PROJECT_CLONE_TIMEOUT_MS = 12 * 60 * 1000;
 
 export function createProductionDeps(): OrgProjectMaterializationDeps {
@@ -148,6 +144,16 @@ export function createProductionDeps(): OrgProjectMaterializationDeps {
               credentialContext ?? (await getCanopyCloudCredentials()),
           },
         ),
+      returnActivity: async (projectId, request, credentialContext) =>
+        requestCanopyCloudJson(
+          `/api/v1/projects/${projectId}/activity-transfer/reverse`,
+          {
+            method: 'POST',
+            body: JSON.stringify(request),
+            credentialContext:
+              credentialContext ?? (await getCanopyCloudCredentials()),
+          },
+        ),
       returnPersonalActivity: async (request) =>
         requestCanopyCloudJson('/api/v1/projects/personal/activity-return', {
           method: 'POST',
@@ -156,6 +162,9 @@ export function createProductionDeps(): OrgProjectMaterializationDeps {
         }),
     },
     activityRepair: {
+      // The member's own choice with the organization's policy pinned over
+      // it, read from disk like the sync service reads it. An unreadable
+      // account defers the repair to the next launch.
       sharingFor: async (
         organizationId,
       ): Promise<TelemetrySharingPreferences | null> => {
@@ -164,7 +173,10 @@ export function createProductionDeps(): OrgProjectMaterializationDeps {
             readPreferencesFileDetailed(),
             loadStoredTelemetryEnforcementByOrganization(),
           ]);
+          // Never decide "private" from a preferences file nobody can read.
           if (read.authority === 'unreadable') return null;
+          // Feature opt-ins never authorize the automatic historical ownership
+          // repair, even after restart or for other organization memberships.
           if (
             read.preferences.dataSharingOptInHistory?.some(
               (entry) => entry.sharing.metadata !== 'organization',
@@ -196,28 +208,33 @@ export function createProductionDeps(): OrgProjectMaterializationDeps {
         cloneRepoWithProgress(url, destination, {
           ...options,
           nonInteractive: true,
+          // The server's claim lease is 15 minutes and starts at the claim,
+          // before this clone does; completion still needs an access check, a
+          // rename and a workspace write afterwards. Timing the clone out at
+          // the full lease would let a slow clone succeed locally and then
+          // lose the race to complete, stranding a promoted checkout as
+          // superseded. Leave the lease three minutes of headroom.
           timeoutMs: ORG_PROJECT_CLONE_TIMEOUT_MS,
         }),
     },
     workspace: {
+      // core-daemon decides and commits a setup's bound workspaces
+      // (`core.workspace.bound.create`, CAN-9907 L0 D1).
       createBoundMultiRepoWorkspace: async (input): Promise<void> => {
         await createBoundMultiRepoSetupWorkspace(input);
       },
-      createBoundCopyWorkspace: async ({
-        path,
-        localWorkspaceId,
-        owner,
-      }): Promise<void> => {
-        await assertImportFolderExists(path);
-        const { items } = await readAllSidebarItems();
-        const copy = items.find((item) => item.id === localWorkspaceId);
-        if (copy?.type !== 'multi-repo' || copy.sourceRepoPath !== path)
-          throw new Error('The project copy is no longer in the app');
-        await refreshOrganizationOwner({
-          workspaceId: localWorkspaceId,
-          source: 'org_project_reclaim',
-          owner,
-        });
+      // A new organization copy (CAN-4856) runs inside the fork's own W5
+      // boundary, so it takes the fork's commit and no key of its own: a
+      // keyed create would nest a second reservation, as the Personal fork's
+      // unkeyed create avoids.
+      createBoundCopyWorkspace: async (input, commit): Promise<void> => {
+        await createWorkspace(
+          {
+            source: 'shared_container_fork',
+            variant: { kind: 'bound-multi-repo', ...input },
+          },
+          commit,
+        );
       },
       removeBoundCopyWorkspace: async (
         localWorkspaceId,
@@ -308,23 +325,11 @@ export function createProductionDeps(): OrgProjectMaterializationDeps {
     },
     preferences: readPreferencesFile,
     readItems: async () => (await readAllSidebarItems()).items,
-    readAttachedRepositories,
-    readIndexedAttachedRepositories: async () => {
-      const index = await readWorkspaceIndexEntriesWithAuthority();
-      if (index.authority !== 'ok' && index.authority !== 'absent')
-        throw new Error('attached repositories could not be read');
-      return readAttachedRepositories(index.entries, { requireComplete: true });
-    },
     readItemsSnapshot: async (): Promise<
       Awaited<ReturnType<OrgProjectMaterializationDeps['readItemsSnapshot']>>
     > => {
       const snapshot = await readAllSidebarItemsSnapshot();
-      return {
-        items: snapshot.file.items,
-        authority: snapshot.authority,
-        everyItemLoaded:
-          snapshot.file.items.length === snapshot.indexedWorkspaceIds.length,
-      };
+      return { items: snapshot.file.items, authority: snapshot.authority };
     },
     hasPersonalRelationship: hasPersonalOrgProjectRelationship,
     resolveTokenSource: async () =>
@@ -332,6 +337,8 @@ export function createProductionDeps(): OrgProjectMaterializationDeps {
     cloneBase: __CANOPY_E2E__
       ? process.env.CANOPY_E2E_ORG_PROJECT_CLONE_BASE
       : undefined,
+    // Every checkpoint is logged, so a phase can be found in the main log
+    // and an interruption placed after it.
     checkpointed: async (journal, phase): Promise<void> => {
       logMainProcessInfo(
         `[org-project-setup] journal=${journal.journalId} project=${journal.projectId} phase=${phase}`,

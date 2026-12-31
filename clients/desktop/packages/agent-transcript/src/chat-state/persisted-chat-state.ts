@@ -93,10 +93,17 @@ export function createPersistedFileTab(input: {
   };
 }
 
+/**
+ * Merge a compatibility renderer snapshot without allowing an older message
+ * list to erase stable-id provider output already committed by main.
+ */
 export function mergePersistedMessagesById(
   canonical: PersistedChatMessage[],
   incoming: readonly PersistedChatMessage[],
 ): PersistedChatMessage[] {
+  // A compatibility snapshot can have been read before a provider commit.
+  // Stable ids are main/provider-owned once present canonically, so selecting
+  // an incoming same-id value here could erase later transcript blocks.
   if (
     canonical.length === incoming.length &&
     canonical.every((message, index) => message.id === incoming[index]?.id)
@@ -114,6 +121,13 @@ export function mergePersistedMessagesById(
   return result ?? canonical;
 }
 
+/**
+ * Read-compat canonicalization for a persisted tab written before the
+ * `LlmProvider*` usage-limit banner rename. The pre-cutover renderer applied
+ * this mapping during hydration and wrote the modern keys back on its next
+ * save; with durable state main-owned, the canonical load performs the same
+ * migration so checkpoints and snapshot consumers always see the modern keys.
+ */
 export function normalizeLegacyPersistedChatTab(
   tab: PersistedChatTab,
 ): PersistedChatTab {
@@ -147,6 +161,7 @@ export function normalizeLegacyPersistedChatTab(
   return normalized;
 }
 
+/** Apply {@link normalizeLegacyPersistedChatTab} across a loaded tabs file. */
 export function normalizeLegacyChatTabsFile(file: ChatTabsFile): ChatTabsFile {
   let changed = false;
   const tabs = file.tabs.map((tab) => {

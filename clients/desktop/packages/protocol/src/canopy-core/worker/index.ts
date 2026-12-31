@@ -1,19 +1,5 @@
 export * from './agent-helpers';
 export * from './agent-host-requests';
-export * from './agent-turn-mcp-servers';
-export * from './agent-copilot-sign-in';
-export * from './agent-opencode-sign-in';
-export * from './agent-turn-shell-variables';
-export {
-  MAIN_HOSTED_HISTORY_ATTEMPTS_MAX,
-  MAIN_HOSTED_OFFERS_SERVED,
-  MainHostedScheduleIdSchema,
-  MainHostedSteeredInputSchema,
-  offeredLaunchId,
-  unsentNoteId,
-  type MainHostedHistoryVerdict,
-  type MainHostedSteeredInput,
-} from './chat-turn-main-hosted';
 export * from './agent-sign-in';
 export * from './agent-sign-in-host';
 export * from './agent-turns';
@@ -25,8 +11,6 @@ export * from './antigravity-models';
 export * from './agent-usage-limits';
 export * from './agent-provider-facts';
 export * from './agent-provider-usage';
-export * from './agent-copilot-connection';
-export * from './agent-copilot-recipient';
 export * from './agent-session-events';
 export * from './agent-claude-worker';
 export * from './catalog';
@@ -37,7 +21,6 @@ export * from './execution-secrets';
 export * from './filesystem';
 export * from './filesystem-document-bytes';
 export * from './filesystem-glob';
-export * from './filesystem-path-preview';
 export * from './filesystem-writes';
 export * from './git';
 export * from './git-branch-writes';

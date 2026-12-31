@@ -96,6 +96,7 @@ async function statDir(p: string): Promise<FsNodeIdentity> {
   return nodeId(s, false);
 }
 
+/** Confines `target` lexically (exact case), across ancestor symlinks, and via `realpath`. */
 export async function assertNoSymlinkBetween(
   root: string,
   target: string,
@@ -156,6 +157,7 @@ async function rmMatch(
   }
 }
 
+/** Confines ancestors under `root` BEFORE creating missing segments one-by-one. */
 export async function mkdirConfined(
   root: string,
   targetDir: string,
@@ -190,6 +192,11 @@ export async function mkdirConfined(
   }
 }
 
+/**
+ * CAN-9911 SEC C1: the creation record of a folder a writer has just created
+ * with exactly `files` in it, as {@link rollBackInstall} verifies it: the
+ * folder goes only while it still holds exactly these files, unchanged.
+ */
 export async function recordCreatedFolder(
   directory: string,
   files: readonly string[],
@@ -355,6 +362,7 @@ async function rmTree(
     if (!(await rmMatch(root, d.directory, 'dir', d))) ok = false;
   return (await rmMatch(root, dir.directory, 'dir', dir)) && ok;
 }
+/** Rechecks ancestors and `{ dev, ino, birthtimeNs, ctimeNs, sha256 }` before removal. */
 export async function rollBackInstall(undo: InstallUndo): Promise<boolean> {
   const dataDir = getDataDir();
   let ok = true;
@@ -368,6 +376,8 @@ export async function rollBackInstall(undo: InstallUndo): Promise<boolean> {
       if (!isErrnoCode(e, 'ENOENT')) ok = false;
     }
   }
+  // Subfolders go before whole folders: one an install added inside a
+  // folder it also created must be gone before that folder's tree check.
   for (const s of [...undo.createdSubfolders].reverse())
     if (!(await rmMatch(dataDir, s.directory, 'dir', s))) ok = false;
   for (const folder of [...undo.createdFolders].reverse()) {

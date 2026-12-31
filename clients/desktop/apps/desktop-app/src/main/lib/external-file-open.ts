@@ -8,16 +8,25 @@ import {
 import { assertWritableScope } from './read-only-scope';
 import { validateAbsolutePath, validateId } from './validation';
 
+/** Fails unless this computer would open the file in its default app. */
 export async function assertExternalFileOpenAllowed(
   request: OpenExternalFileRequest,
 ): Promise<void> {
   if (request.projectId) assertWritableScope(request.projectId);
   validateAbsolutePath(request.absolutePath, 'absolutePath');
+  // CAN-8244 phase 01f2: workflow assistant storage is not opened, except a
+  // provider home for its scope's pinned owner.
   await assertWorkflowDataPathReadable(
     await realpath(request.absolutePath).catch(() => request.absolutePath),
   );
 }
 
+/**
+ * Authorizes reading a file for another computer to open: everything the
+ * local open checks, and, when the request names a worktree, the roots the
+ * file must be inside. Null roots mean the request named no project, as
+ * every unscoped local open does.
+ */
 export async function authorizeExternalFileRead(
   request: OpenExternalFileRequest,
 ): Promise<AuthorizedFileRoots | null> {

@@ -1,20 +1,11 @@
+/** A person's consent for one exact installed Claude plugin content tree. */
 export interface ClaudeModAdmission {
   pluginId: string;
   contentDigest: string;
   admittedAt: string;
 }
 
-export interface ClaudeProjectServerAdmission extends ClaudeModAdmission {
-  folder: string;
-}
-
-export interface ClaudeProjectServerRefusal {
-  pluginId: string;
-  folder: string;
-  contentDigest: string;
-  refusedAt: string;
-}
-
+/** A browser-safe explanation that a Mod did not participate in a launch. */
 export interface SkippedClaudeMod {
   pluginId: string;
   source: 'selected' | 'ambient';
@@ -63,27 +54,6 @@ export function isClaudeModAdmission(
   return (
     Number.isFinite(admittedAt.getTime()) &&
     admittedAt.toISOString() === value.admittedAt
-  );
-}
-
-export function isClaudeProjectServerAdmission(
-  value: unknown,
-): value is ClaudeProjectServerAdmission {
-  return (
-    isClaudeModAdmission(value) &&
-    'folder' in value &&
-    typeof value.folder === 'string' &&
-    value.folder.length > 0 &&
-    value.folder.length <= 4096
-  );
-}
-
-export function isClaudeProjectServerRefusal(
-  value: unknown,
-): value is ClaudeProjectServerRefusal {
-  return (
-    isRecord(value) &&
-    isClaudeProjectServerAdmission({ ...value, admittedAt: value.refusedAt })
   );
 }
 

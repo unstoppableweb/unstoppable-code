@@ -30,6 +30,14 @@ import {
   isNativeOnlyModelSource,
 } from '@canopy/execution-engine/model-harnesses';
 
+/**
+ * The step owner's gateway requirement for a model that never passes through
+ * AI Credits or gateway routing: one on a native-only harness (Cursor,
+ * Copilot, OpenCode, Antigravity) or an Ollama model on the Codex harness.
+ * The chat session checks the same requirement for these providers
+ * (CAN-6701), so an enforced gateway or unavailable gateway settings refuse
+ * before dispatch. The owner is resolved as for the organization policy.
+ */
 export async function checkDesktopPipelineNativeGatewayRoute(
   modelId: string,
   scope: PipelineModelPolicyScope,
@@ -61,6 +69,11 @@ function pipelinePolicyScope(
   };
 }
 
+/**
+ * Refuses with the chat's gateway message. It is a typed model-selection
+ * error, the same kind as an organization policy block here, so the daemon's
+ * owner request forwards the message instead of a generic failure.
+ */
 async function assertDesktopPipelineGatewayRoute(
   model: ChatModel,
   options: ModelHarnessInvocationOptions | undefined,
@@ -73,6 +86,7 @@ async function assertDesktopPipelineGatewayRoute(
     throw new AgentModelSelectionError('policy_blocked', route.message);
 }
 
+/** The pipeline model invocation both compositions use (CAN-5095 D23). */
 export async function resolveDesktopPipelineHarnessInvocation(
   model: ChatModel | undefined,
   options?: ModelHarnessInvocationOptions,
@@ -80,6 +94,11 @@ export async function resolveDesktopPipelineHarnessInvocation(
   const source = model ? getModelSource(model) : 'claude-managed';
   const harness =
     options?.harness ?? (model ? getExecutionHarnessForModel(model) : 'claude');
+  // The executor already checks native-only steps before dispatch. This
+  // guard is defense in depth for the daemon owner request and any caller
+  // that resolves a native model directly. It keys on the model's source or
+  // the requested harness, because either one routes to a native runtime
+  // below.
   if (
     model &&
     (isNativeOnlyModelSource(source) || isNativeOnlyHarness(harness))
@@ -141,6 +160,11 @@ export async function resolveDesktopPipelineHarnessInvocation(
   }
   if (model && source === 'ollama') {
     if (harness === 'codex') {
+      // The Codex prompt runner skips gateway routing for this invocation.
+      // The executor checks it before the step starts; this covers the
+      // daemon owner request. An Ollama model on the Claude harness is
+      // checked when the step resolves its AI Credits routing
+      // (resolveAiCreditsRoutingOverride).
       await assertDesktopPipelineGatewayRoute(model, options);
       return resolveCodexCompatibleOllamaInvocation(model, {
         ensureRunningReason: 'pipeline',
@@ -209,11 +233,21 @@ export async function resolveDesktopPipelineHarnessInvocation(
   };
 }
 
+/** AI Credits, gateway and account-proxy routing for a direct-Claude action or Codex step. */
 export function resolveDesktopPipelineAiCreditsRouting(
   model: string | undefined,
   provider: 'claude' | 'codex',
   context?: PipelineAiCreditsRoutingContext,
 ): Promise<PipelineAiCreditsRoutingOverride | null> {
+  // The step supplies both halves of its own routing context (ECW-9091
+  // review round 7):
+  // - `workspaceId` + `environmentRuntime: 'pipeline'` so the
+  //   user-supplied-credential guard resolves the SAME environment the step
+  //   spawns with (`resolvePipelineRuntimeEnv(state.project_id)`). A
+  //   workspace assignment replaces the global one, so the runtime slot
+  //   alone is not enough.
+  // - `allowNoNativeAuthFallback` false for automation/hook triggers, so a
+  //   pipeline running with no user present cannot silently spend credits.
   return resolveAiCreditsRoutingOverride(
     model,
     provider,
@@ -241,6 +275,7 @@ export function resolveDesktopPipelineAiCreditsRouting(
   );
 }
 
+/** A workflow model alias's Agent, for both compositions (CAN-5832). */
 export async function resolveDesktopPipelineAgentModelAlias(
   agentId: string,
   scope?: PipelineModelPolicyScope,
@@ -311,6 +346,7 @@ export async function resolveDesktopPipelineAgentModelAlias(
   };
 }
 
+/** A bare gateway id a step saved runs on the run owner's own gateway row. */
 export async function resolveDesktopPipelineOwnerGatewayModel(
   modelId: string,
   scope?: PipelineModelPolicyScope,

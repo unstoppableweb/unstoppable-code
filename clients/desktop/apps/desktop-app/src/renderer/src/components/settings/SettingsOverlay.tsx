@@ -15,6 +15,7 @@ import {
   type ComponentType,
   type JSX,
   type ReactNode,
+  lazy,
   memo,
   useCallback,
   useContext,
@@ -37,35 +38,75 @@ import {
   hostedSettingsRouteKey,
   type HostedSettingsLocation,
 } from './hosted/hosted-settings-location';
-import { PageCodeLoading, SettledPageSwap } from './SettledPageSwap';
-import { loadOnOpen } from '@/lib/load-on-open';
+import { SettledPageSwap } from './SettledPageSwap';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { SettingsReplayPrivacyContext } from './settings-replay-privacy';
 import { beginSettingsScrollTarget } from './settings-scroll-target';
-import { useJiraEnabled } from '@/hooks/useIssueTrackerOffers';
+import { SettingsSectionNavigationContext } from './settings-section-navigation';
 import { resolveSettingsSection } from './settings-section-resolution';
 import { settingsSectionAlias } from './catalog';
 
+/** Every page's code loader, so Settings can fetch them all ahead of use. */
 const settingsPageLoaders: (() => Promise<unknown>)[] = [];
 
+/**
+ * Loads every page's code. Settings calls it once it is open, so no page
+ * has code left to fetch by the time it is picked.
+ */
 function preloadSettingsPages(): void {
   for (const load of settingsPageLoaders) {
+    // A page whose code did not arrive loads it again when it is opened,
+    // and shows the failure there.
     void load().catch((error: unknown) => {
       reportClientAppError(error);
     });
   }
 }
 
+/**
+ * A page in its own chunk. Once the chunk is in (`preloadSettingsPages`),
+ * the page renders as a plain component and never suspends: `lazy` suspends
+ * on its first render even for code already fetched, and React then holds
+ * the Suspense fallback for at least 300ms. A page opened before its code
+ * arrives still goes through `lazy`.
+ */
 function lazySettingsPage<P extends object>(
   load: () => Promise<ComponentType<P>>,
 ): ComponentType<P> {
-  const Page = loadOnOpen(load);
-  settingsPageLoaders.push(Page.load);
+  let loaded: ComponentType<P> | null = null;
+  let loading: Promise<ComponentType<P>> | null = null;
+  const loadOnce = (): Promise<ComponentType<P>> => {
+    loading ??= load().then(
+      (component) => {
+        loaded = component;
+        return component;
+      },
+      (error: unknown) => {
+        // The next open tries again.
+        loading = null;
+        throw error;
+      },
+    );
+    return loading;
+  };
+  settingsPageLoaders.push(loadOnce);
+  const Lazy = lazy(() =>
+    loadOnce().then((component) => ({ default: component })),
+  );
   return function SettingsLazyPage(props: P): JSX.Element {
-    return <Page {...props} fallback={<PageCodeLoading />} />;
+    // Chosen once per mount: switching to the plain component later would
+    // remount the page.
+    const [Page] = useState<ComponentType<P>>(() => loaded ?? Lazy);
+    return <Page {...props} />;
   };
 }
 
+/**
+ * Hosted account and organization settings content (CAN-4386). Its own
+ * chunk, so the shared pages and their registry load only once a hosted
+ * destination opens or Settings preloads its pages; the rail ships with the
+ * overlay.
+ */
 const HostedSettingsContent = lazySettingsPage(() =>
   import('./hosted/HostedSettingsContent').then(
     (module) => module.HostedSettingsContent,
@@ -107,6 +148,8 @@ const MemoryTab = lazySettingsPage(() =>
 const CodeGraphTab = lazySettingsPage(() =>
   import('./CodeGraphTab').then((module) => module.CodeGraphTab),
 );
+// Not platform-gated: Harnesses stays useful even without Ollama because AI
+// Gateway models may be configurable.
 const FilesTab = lazySettingsPage(() =>
   import('./FilesTab').then((module) => module.FilesTab),
 );
@@ -122,9 +165,6 @@ const GitTab = lazySettingsPage(() =>
 const LinearTab = lazySettingsPage(() =>
   import('./LinearTab').then((module) => module.LinearTab),
 );
-const JiraTab = lazySettingsPage(() =>
-  import('./JiraTab').then((module) => module.JiraTab),
-);
 const ApprovalsTab = lazySettingsPage(() =>
   import('./ApprovalsTab').then((module) => module.ApprovalsTab),
 );
@@ -134,6 +174,7 @@ const ExperimentsTab = lazySettingsPage(() =>
 const RemoteAccessTab = lazySettingsPage(() =>
   import('./RemoteAccessTab').then((module) => module.RemoteAccessTab),
 );
+// About shares General's module: its update rows use that page's state.
 const AboutTab = lazySettingsPage(() =>
   import('./CanopyTab').then((module) => module.AboutTab),
 );
@@ -143,6 +184,10 @@ interface SettingsSectionPageProps {
   readonly remoteAccessEnabled: boolean;
 }
 
+/**
+ * Memoized so the urgent render of a page switch, which still shows the page
+ * being left, does not render that page again.
+ */
 const SettingsSectionPage = memo(function SettingsSectionPage({
   section,
   remoteAccessEnabled,
@@ -168,7 +213,6 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
       {section === 'terminal' && <TerminalTab />}
       {section === 'git' && <GitTab />}
       {section === 'linear' && <LinearTab />}
-      {section === 'jira' && <JiraTab />}
       {section === 'approvals' && <ApprovalsTab />}
       {section === 'experiments' && <ExperimentsTab />}
       {section === 'legal' && <AboutTab />}
@@ -176,6 +220,7 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
   );
 });
 
+/** What the content area shows: a local section or a hosted page. */
 type SettingsContentPage =
   | { readonly kind: 'local'; readonly section: SettingsSection }
   | { readonly kind: 'hosted'; readonly location: HostedSettingsLocation };
@@ -188,9 +233,16 @@ interface SettingsPagesProps {
   readonly active: boolean;
 }
 
+/**
+ * The pages, kept alive between visits. They are kept for one account only:
+ * signing in as someone else lets every kept page go, so no page shows what
+ * it read for the previous account while it reads again.
+ */
 function SettingsPages(props: SettingsPagesProps): JSX.Element {
   const account = useContext(DesktopSettingsHostContext)?.account;
   const accountId = account?.status === 'signed_in' ? account.accountId : null;
+  // Adjusted during render: the first account seen and a return to the same
+  // account (after signing out) keep the pages; another account does not.
   const [identity, setIdentity] = useState({ accountId, generation: 0 });
   if (accountId !== null && identity.accountId !== accountId) {
     setIdentity({
@@ -216,11 +268,15 @@ function SettingsOverlayImpl({
   initialSection,
 }: SettingsOverlayProps): JSX.Element {
   const claudeSettingsAvailable = useClaudeSettingsAvailable();
-  const jiraEnabled = useJiraEnabled();
+  // Early access: the inset window layout, like the main window's.
 
+  // Remote access settings describe the computer in front of the user, so
+  // a window that shows another computer leaves them out.
   const remoteAccessEnabled = useRemoteControlStore(
     (store) => store.state.available && store.context.mode === 'local',
   );
+  // Until the first snapshot lands, a deep link to the section is kept
+  // rather than downgraded.
   const remoteAccessResolvable = useRemoteControlStore(
     (store) =>
       !store.hydrated ||
@@ -229,29 +285,31 @@ function SettingsOverlayImpl({
   const sidebarWidth = useSidebarStore((state) => state.width);
   const setSidebarWidth = useSidebarStore((state) => state.setWidth);
   const [contentMounted, setContentMounted] = useState(open);
+  // Once Settings has opened, its pages stay alive while it is closed
+  // (hidden, their effects stopped), so the next open paints them at once
+  // and they read their values again.
   const [contentKept, setContentKept] = useState(open);
   if (contentMounted && !contentKept) setContentKept(true);
   const contentKeptRef = useRef(contentKept);
   contentKeptRef.current = contentKept;
   const [overlayVisible, setOverlayVisible] = useState(open);
+  // Hosted account and organization settings, when this window offers them.
   const hostedClient = useHostedSettingsClient();
   const hostedSettingsAvailable = hostedClient !== null;
   const resolveVisibleSection = useCallback(
     (section: SettingsSection | undefined): SettingsSection => {
+      // Experiments is always reachable: managed delegation and faster
+      // window opening are plain preferences, not flagged capabilities, so
+      // the tab is never empty even when every flagged experiment is off.
       const resolved = resolveSettingsSection(section, localPlatform(), {
         claudeSettingsAvailable,
         remoteAccessEnabled: remoteAccessResolvable,
         hostedSettingsAvailable,
-        jiraEnabled,
       });
+      // A section that left the rail opens the tab that holds its rows.
       return settingsSectionAlias(resolved)?.tab ?? resolved;
     },
-    [
-      claudeSettingsAvailable,
-      remoteAccessResolvable,
-      hostedSettingsAvailable,
-      jiraEnabled,
-    ],
+    [claudeSettingsAvailable, remoteAccessResolvable, hostedSettingsAvailable],
   );
   const [activeSection, setActiveSection] = useState<SettingsSection>(() =>
     resolveVisibleSection(initialSection),
@@ -264,6 +322,7 @@ function SettingsOverlayImpl({
   const showLocalSettingsSection = useNavigationStore(
     (state) => state.showLocalSettingsSection,
   );
+  // A local row or a local page's link leaves any hosted page first.
   const navigateLocal = useCallback(
     (section: SettingsSection): void => {
       showLocalSettingsSection();
@@ -275,6 +334,9 @@ function SettingsOverlayImpl({
     },
     [showLocalSettingsSection],
   );
+  // Each open is a new hosted settings session: fresh data, nothing
+  // preselected. Derived during render so no child sees the previous
+  // session's store on the opening commit.
   const [hostedSession, setHostedSession] = useState({ open, key: 0 });
   if (hostedSession.open !== open) {
     setHostedSession({
@@ -282,6 +344,8 @@ function SettingsOverlayImpl({
       key: open ? hostedSession.key + 1 : hostedSession.key,
     });
   }
+  // The page the content area shows, and the key that names it: a hosted
+  // route, or a local section.
   const contentPage = useMemo(
     (): SettingsContentPage =>
       hostedLocation !== null
@@ -293,6 +357,8 @@ function SettingsOverlayImpl({
     hostedLocation !== null
       ? `hosted:${hostedSettingsRouteKey(hostedLocation.route)}`
       : `local:${activeSection}`;
+  // Each page opens at its top. The scroller is shared, so a page would
+  // otherwise keep the previous page's offset.
   const scrollContentToTop = useCallback((): void => {
     const scrollContainer = scrollContainerRef.current;
     if (scrollContainer) scrollContainer.scrollTop = 0;
@@ -300,8 +366,12 @@ function SettingsOverlayImpl({
   const renderContentPage = useCallback(
     (page: SettingsContentPage): JSX.Element =>
       page.kind === 'hosted' ? (
+        // Hosted pages bring their own widths (account reading width, wider
+        // Feed, Statistics, Projects and Memory), so they render straight
+        // into the scroller rather than a `SettingsPage` column.
         <HostedSettingsContent location={page.location} />
       ) : (
+        // Session replay classifies by the section on screen.
         <SettingsReplayPrivacyContext.Provider
           value={SETTINGS_SECTION_REPLAY_PRIVACY[page.section]}
         >
@@ -313,6 +383,8 @@ function SettingsOverlayImpl({
       ),
     [remoteAccessEnabled],
   );
+  // Once Settings is open and the first page is up, fetch the code of the
+  // rest, so picking a page never waits on its code.
   useEffect(() => {
     if (!contentMounted) return undefined;
     const timer = window.setTimeout(preloadSettingsPages, 300);
@@ -341,6 +413,12 @@ function SettingsOverlayImpl({
     if (!open) {
       return;
     }
+    // With hosted settings, Notifications and Git are hosted account pages:
+    // every `openSettings('notifications')` or `openSettings('git')`
+    // (palette, App Advisor, campaigns, deep links) lands there. The hosted
+    // location and the local section beneath it update in this one effect,
+    // so the local page never flashes. Any scroll target `openSettings`
+    // stored is left for the hosted page.
     if (
       hostedSettingsAvailable &&
       (initialSection === 'notifications' || initialSection === 'git')
@@ -353,6 +431,8 @@ function SettingsOverlayImpl({
         );
     }
     setActiveSection(resolveVisibleSectionRef.current(initialSection));
+    // A request for a section that left the rail lands on the row that
+    // replaced it, unless the request named its own control.
     const aliasTarget =
       initialSection === undefined
         ? undefined
@@ -370,10 +450,26 @@ function SettingsOverlayImpl({
     setActiveSection((current) => resolveVisibleSection(current));
   }, [resolveVisibleSection]);
 
+  // Publish the section actually DISPLAYED (never the requested one) so the
+  // renderer's screen-route projection can report `app://settings/<section>`.
+  // No UI depends on this; see `navigationStore.settingsActiveSection`.
+  //
+  // The subtlety is the open transition: the effect above resolves the
+  // requested section by calling `setActiveSection`, so on the commit where
+  // `open` flips true, `activeSection` still holds the PREVIOUS session's
+  // value. Publishing that stale value and then the real one would produce two
+  // route transitions for one navigation, so the first report of a session
+  // resolves the request directly. Every later change — a nav click,
+  // `ClaudeTab`'s jump to Performance, or a post-mount
+  // `claudeSettingsAvailable` / Canopy Teams redirect — arrives through
+  // `activeSection` and reports exactly once.
   const reportedRequestRef = useRef<{
     section: SettingsSection | undefined;
   } | null>(null);
   useEffect(() => {
+    // Skip no-op writes: the overlay is mounted (closed) from startup and this
+    // effect re-runs on the commit after every open, so an unconditional `set`
+    // would notify every navigation-store subscriber for nothing.
     const setSettingsActiveSection = (
       section: SettingsSection | null,
     ): void => {
@@ -419,6 +515,8 @@ function SettingsOverlayImpl({
       return;
     }
 
+    // Pages kept from an earlier open have nothing to mount, so they show
+    // with the rail; the first open waits out the rail's motion.
     const delay = contentKeptRef.current ? 0 : sidebarPageTransitionDelay();
     if (delay === 0) {
       setContentMounted(true);
@@ -428,6 +526,13 @@ function SettingsOverlayImpl({
     return (): void => window.clearTimeout(timeout);
   }, [open]);
 
+  // One-shot deep-link inside a section: scroll to, focus, briefly
+  // highlight, and HOLD centered the control named by
+  // `settingsScrollTarget` (a data-testid) while the section's slower
+  // content settles around it. The whole lifecycle — including why the
+  // store value is consumed only at hold release, never at acquisition —
+  // lives in `settings-scroll-target.ts`; this effect just starts it and
+  // cancels on close/target change.
   const settingsScrollTarget = useNavigationStore(
     (state) => state.settingsScrollTarget,
   );
@@ -441,37 +546,60 @@ function SettingsOverlayImpl({
     });
   }, [open, settingsScrollTarget]);
 
+  // Settings joins the shared overlay stack while open, so Escape closes it
+  // only while it is the topmost Escape-enabled overlay: a dialog opened above
+  // it wins, and an overlay registered earlier underneath (the hidden shell
+  // keeps its pages mounted) is left untouched.
+
   const [saveBarSlot, setSaveBarSlot] = useState<HTMLDivElement | null>(null);
   const content = (
     <Surface
       variant="pane"
+      // `min-h-0`: in its column it fills the height left by the top row, and
+      // scrolls inside instead of growing with the page.
       className={`relative flex min-h-0 flex-1 flex-col ${open ? '' : 'invisible'}`}
       data-settings-card=""
       data-testid="settings-content"
     >
+      {/* Reserve the scrollbar's width on every page, scrolling or not, so
+          the centered page never shifts when a scrollbar appears. Pages
+          scroll up under the drag strip and fade out across it; the top
+          padding keeps their resting place below the strip. In the inset
+          card the strip sits in the row above, so neither applies. */}
       <div
         ref={scrollContainerRef}
+        // `relative`: the page waiting to show is positioned against the
+        // scroller, so it lays out at the width it will show at.
         className="page-scroll-gutter relative flex-1 overflow-auto"
       >
         {contentKept && (
           <Activity mode={contentMounted ? 'visible' : 'hidden'}>
-            <SettingsSaveBarSlotContext.Provider value={saveBarSlot}>
-              <SettingsPages
-                page={contentPage}
-                pageKey={contentPageKey}
-                render={renderContentPage}
-                onShow={scrollContentToTop}
-                active={contentMounted}
-              />
-            </SettingsSaveBarSlotContext.Provider>
+            <SettingsSectionNavigationContext.Provider value={navigateLocal}>
+              <SettingsSaveBarSlotContext.Provider value={saveBarSlot}>
+                <SettingsPages
+                  page={contentPage}
+                  pageKey={contentPageKey}
+                  render={renderContentPage}
+                  onShow={scrollContentToTop}
+                  active={contentMounted}
+                />
+              </SettingsSaveBarSlotContext.Provider>
+            </SettingsSectionNavigationContext.Provider>
           </Activity>
         )}
       </div>
+      {/* A page's save bar renders here, under the scroll area: the card's
+          full width, flush with its bottom, never over the content. */}
       <div ref={setSaveBarSlot} className="shrink-0" />
+      {/* The window drag strip floats over the page's top edge instead of
+          taking a row above it, so scrolled content is never cut off. */}
       {null}
     </Surface>
   );
 
+  // The shared window page: modal over the app, focus in on open and back on
+  // close, Escape closes it. It stays mounted while closed so unsaved state
+  // survives, and the page hides once the rail's exit motion ends.
   const overlay = (
     <WindowPage
       open={open}
@@ -481,6 +609,14 @@ function SettingsOverlayImpl({
       aria-label="Settings"
     >
       <div
+        // Settings is controls and their labels, not text to copy, so a drag
+        // across a page selects nothing. Fields and values stay selectable
+        // through `.settings-page-overlay` in globals.css.
+        // Visible from the render that opens it, so the window page can move
+        // focus in at once: `overlayVisible` only catches up in an effect.
+        // Hidden by an attribute, not by a class added and removed: a class
+        // change here restyled the whole rail (about 750 elements) in a
+        // frame of its own once the exit motion ended.
         className="settings-page-overlay flex h-full w-full select-none fg-primary data-[settings-hidden]:invisible"
         data-settings-hidden={open || overlayVisible ? undefined : 'true'}
         data-open={open ? 'true' : 'false'}
@@ -505,8 +641,12 @@ function SettingsOverlayImpl({
             onResize={setSidebarWidth}
           />
         </div>
+        {/* Early access: the page is a card inset like the main window's, under
+          the window's empty 46px top row, which drags the window. The row is
+          always rendered (hidden without early access), so switching early
+          access keeps the page mounted with its unsaved state. */}
         <div className="flex min-w-0 flex-1 flex-col">
-          <div className="electron-drag h-[var(--inset-card-gap)] shrink-0" />
+          <div className="electron-drag h-11.5 shrink-0" />
           {content}
         </div>
       </div>
@@ -525,4 +665,10 @@ function SettingsOverlayImpl({
   );
 }
 
+/**
+ * Settings stays mounted while closed, under the app root, which renders on
+ * every page switch and palette open. Its props change only when it opens,
+ * closes or is sent to another section, so those renders stop here instead
+ * of running through the kept-mounted rail.
+ */
 export const SettingsOverlay = memo(SettingsOverlayImpl);

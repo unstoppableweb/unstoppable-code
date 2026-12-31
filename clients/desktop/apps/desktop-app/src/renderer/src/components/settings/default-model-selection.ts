@@ -6,6 +6,12 @@ import {
 } from '@canopy/desktop-shared/types';
 import { getModelPreferenceThinkingLevels } from '@canopy/desktop-shared/lib/model-thinking-preference';
 
+/**
+ * The default model Settings, Models shows, and which of its rows the page
+ * has for the stored preferences. The page and Settings search both ask
+ * here, so search offers a row exactly when the page renders it.
+ */
+
 export type DefaultProvider = Extract<
   AgentProviderType,
   'claude' | 'codex' | 'antigravity' | 'ollama'
@@ -23,6 +29,8 @@ export function selectionIn(
   if (provider === 'ollama' && byProvider.ollama) {
     return { provider: 'ollama', selection: byProvider.ollama };
   }
+  // A stored Antigravity default shows as what it is, whether or not this
+  // window offers Antigravity models.
   if (provider === 'antigravity' && byProvider.antigravity) {
     return { provider: 'antigravity', selection: byProvider.antigravity };
   }
@@ -32,6 +40,7 @@ export function selectionIn(
   return { provider: 'claude', selection: byProvider.claude };
 }
 
+/** The default the page shows: the code (worktree) default. */
 export function defaultSelection(prefs: PreferencesData): DefaultSelection {
   return selectionIn(
     prefs.defaultWorktreeProvider,
@@ -39,6 +48,7 @@ export function defaultSelection(prefs: PreferencesData): DefaultSelection {
   );
 }
 
+/** The Thinking row shows only for a default model that has thinking levels. */
 export function defaultThinkingRowShown(prefs: PreferencesData): boolean {
   return (
     getModelPreferenceThinkingLevels(defaultSelection(prefs).selection.model)
@@ -46,6 +56,10 @@ export function defaultThinkingRowShown(prefs: PreferencesData): boolean {
   );
 }
 
+/**
+ * The model chats run on credits shows once credits can pay or a model is
+ * saved for them.
+ */
 export function creditsModelRowShown(
   prefs: PreferencesData,
   creditsEligible: boolean,

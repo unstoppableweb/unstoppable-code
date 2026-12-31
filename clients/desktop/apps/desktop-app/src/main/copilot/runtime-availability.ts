@@ -1,3 +1,4 @@
+/** Cheap projections never import the runtime, installer or SDK. */
 let availability: boolean | undefined;
 let generation = 0;
 
@@ -17,6 +18,7 @@ export function invalidateCopilotRuntimeAvailability(): void {
   availability = false;
 }
 
+/** An explicit execution or cold Portal probe may load the managed status reader. */
 export async function isCopilotRuntimeAvailable(options?: {
   allowPreferenceRecovery?: boolean;
 }): Promise<boolean> {

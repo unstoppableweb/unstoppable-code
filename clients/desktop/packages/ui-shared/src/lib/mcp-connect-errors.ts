@@ -1,5 +1,10 @@
+/** Fallback for a connect failure without a code the copy below names. */
 export const MCP_CONNECT_FAILED_MESSAGE = 'Couldn’t connect. Try again.';
 
+/**
+ * `sign_in_unavailable` when no device can sign in either: the server lets
+ * only apps its provider approved sign in.
+ */
 const SIGN_IN_UNAVAILABLE =
   "This server only lets approved apps log in, so your account can't connect it yet.";
 
@@ -7,6 +12,12 @@ const OAUTH_APP_REJECTED =
   'This server didn’t accept the OAuth app. Check its client ID and secret, then log in again.';
 const SIGN_IN_EXPIRED = 'This login expired. Log in again.';
 
+/**
+ * Plain copy for every code the account MCP connect flow can report: the
+ * broker's start refusals, its OAuth callback outcomes, and the client's own
+ * `network_error`. The code never appears in the sentence; hosts keep it for
+ * debugging next to the message.
+ */
 const MCP_CONNECT_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   network_error:
     'Couldn’t reach your account. Check your connection and try again.',
@@ -58,10 +69,15 @@ const MCP_CONNECT_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   invalid_callback: SIGN_IN_EXPIRED,
   account_mismatch:
     'This login started from a different account. Log in to that account, then try again.',
+  // The sign-in page saw a browser session it can't use: an account that
+  // isn't active (usually not the one that started the sign-in), or one
+  // that hasn't finished two-factor verification.
   account_inactive:
     'Your browser is signed in to an account that isn’t active. Log in with your active account, then try again.',
   two_factor_required:
     'Finish two-factor verification in your browser, then try again.',
+  // What the app that started the sign-in is told: the browser's account
+  // couldn't continue, without saying why (only that browser sees why).
   browser_account_refused:
     'The account your browser is signed in to can’t finish this login. Log in with the account you use here, then try again.',
   issuer_mismatch: 'Login came back from a different service. Log in again.',
@@ -70,6 +86,7 @@ const MCP_CONNECT_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   callback_failed: 'Couldn’t finish logging in. Log in again.',
 };
 
+/** The sentence for a connect failure; unknown or absent codes fall back. */
 export function mcpConnectErrorMessage(
   code: string | null | undefined,
 ): string {
@@ -79,8 +96,15 @@ export function mcpConnectErrorMessage(
   );
 }
 
+/** Which app shows a connect failure, for copy that points at the other. */
 export type McpConnectSurface = 'web' | 'desktop';
 
+/**
+ * The sentence for `sign_in_unavailable`: the account can't sign in to a
+ * catalog server that lets only approved apps sign in. When a desktop device
+ * can (`desktopSignIn`), the web points at the desktop app and the desktop
+ * at adding the server to this device; otherwise it says no app can yet.
+ */
 export function mcpSignInUnavailableMessage(
   desktopSignIn: boolean,
   surface: McpConnectSurface,
@@ -91,18 +115,25 @@ export function mcpSignInUnavailableMessage(
     : "Your account can't log in to this server. Add it to this device instead.";
 }
 
+/** Tooltip text that keeps a failure's code at hand without putting it in the sentence. */
 export function mcpConnectErrorCodeTitle(
   code: string | null | undefined,
 ): string | undefined {
   return code ? `Error code: ${code}` : undefined;
 }
 
+/** What a connect form needs from the broker's client setup to explain itself. */
 export interface McpClientSetupCopyInput {
   readonly clientSecretRequired: boolean;
   readonly clientSecretAccepted: boolean;
+  /** The server refused registration by policy: it takes approved apps only. */
   readonly registrationRefused?: boolean;
 }
 
+/**
+ * The explanation above the OAuth app fields when a server registers no
+ * clients itself. `serverName` is the catalog or connection name.
+ */
 export function mcpClientSetupExplanation(
   serverName: string,
   setup: McpClientSetupCopyInput,
@@ -117,6 +148,7 @@ export function mcpClientSetupExplanation(
   return `${serverName} doesn’t let apps register themselves. Create an app in ${serverName}’s developer dashboard with this redirect URI, then paste ${credentials}.`;
 }
 
+/** Whether the form collects the app's client ID (and maybe secret) at all. */
 export function mcpClientSetupCollectsClient(
   setup: McpClientSetupCopyInput,
 ): boolean {

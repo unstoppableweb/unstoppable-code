@@ -1,3 +1,12 @@
+/**
+ * Daemon-only `<data>/skills` writer facade (CAN-9911).
+ *
+ * `storage-ownership.yaml`'s `skills` row names this module as the source of
+ * its single writer, core-daemon (`currentWriters: [daemon]`,
+ * `transitionOwner: daemon`), as for the other daemon sole-writer rows.
+ * Interface packages never import it; `apps/core-daemon/src/skill-store-host.ts`
+ * is its sole production consumer (check:daemon-writer-boundary).
+ */
 export { CloudCopyConsentStore } from './cloud-copy-consents';
 export type { CloudCopyConsent } from './cloud-copy-consents';
 export {
@@ -27,7 +36,6 @@ export {
   installSkillsReporting,
   loadSkills,
   readRawSkill,
-  readSkillInstallState,
   recoverSkillStore,
   removeSkillForContext,
   saveCustomSkill,

@@ -7,6 +7,7 @@ import type {
 } from '@canopy/protocol/worktree-replica';
 import { isJsonObject, withUnknownFields } from './file-store';
 
+/** Desktop main's `validateId` charset; any other identity is unreadable. */
 const SAFE_ID = /^[a-z0-9][a-z0-9-]*$/;
 
 function id(value: unknown): string {
@@ -55,6 +56,7 @@ function branch(value: unknown): string {
   return value;
 }
 
+/** Old rows can carry display-only or invalid branch names; do not block their writes. */
 export function observeReplicaBranch(
   value: string,
 ): ReplicaObservation<string> {
@@ -156,6 +158,12 @@ function repository(
   };
 }
 
+/**
+ * Rebuild known fields only: raw extensions must never reach the typed
+ * projection. A replica recorded before UUID IDs names its worktree by the
+ * worktree's ID of that time, which is now its storage key, so each entry may
+ * name any of `savedReferences`; the projection carries the current ID.
+ */
 export function parseWorktreeReplica(
   value: unknown,
   workspaceId: string,
@@ -214,11 +222,15 @@ const OBSERVATION_FIELDS: ReadonlySet<string> = new Set([
   'expectedRemoteHeadOid',
 ]);
 
+/** Merge extensions recursively, matching repositories by identity rather than order. */
 export function serializeWorktreeReplica(
   next: WorktreeReplicaState,
   previous: unknown,
 ): unknown {
   if (next.state !== 'recorded') return previous;
+  // `value` and `mode` belong to the observation and sync-mode shapes: once
+  // an observation becomes unknown its old value must not survive as an
+  // extension. Elsewhere they are ordinary extension fields.
   function ownedKeys(key: string | undefined): readonly string[] {
     if (key === 'syncMode') return ['mode'];
     return key !== undefined && OBSERVATION_FIELDS.has(key) ? ['value'] : [];

@@ -35,7 +35,6 @@ import {
   type PipelinePackageRef,
 } from '@canopy/protocol/pipelines';
 import {
-  assertValidPipelinePackage,
   hashPipelinePackageYaml,
   installPipelinePackageAtomically,
   leasePipelinePackage,
@@ -52,10 +51,7 @@ import type {
   ListCuratedPipelinesResult,
 } from '@canopy/desktop-shared/types/curated-pipelines';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
-import {
-  PipelineCatalogValidationError,
-  validateCuratedPipeline,
-} from '@canopy/pipeline-interop';
+import { validateCuratedPipeline } from '@canopy/pipeline-interop';
 import {
   requestCanopyCloudBinary,
   requestCanopyCloudJson,
@@ -92,8 +88,9 @@ import {
 const PREFIX = `/api/v1/${BRAND.web.apiNamespace}/pipelines/curated`;
 const PACKAGE_PREFIX = '/api/v1/curated-pipelines';
 export const CURATED_PIPELINE_CACHE_TTL_MS = 5 * 60_000;
-export class InvalidCatalogResponseError extends Error {}
+class InvalidCatalogResponseError extends Error {}
 
+/** The catalog no longer advertises the requested curated workflow. */
 export class CuratedPipelineMissingError extends InvalidCatalogResponseError {}
 let manifestQueue: Promise<unknown> = Promise.resolve();
 const imports = new Map<string, Promise<PipelineInfo>>();
@@ -110,6 +107,7 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Explicit projection also strips unexpected content fields from older/malformed servers. */
 function summary(row: CuratedPipelineSummary): CuratedPipelineSummary {
   return {
     key: row.key,
@@ -186,6 +184,13 @@ const catalogCache = new CuratedCatalogPageCache<CuratedPipelineListResponse>({
   }),
 });
 
+/**
+ * One catalog page from the Cloud. CAN-9910: with the daemon's cloud account
+ * selected (every production build) the daemon reads it and nothing is
+ * fetched here, so a daemon that can't serve leaves only the cached page.
+ * An invalid page is invalid on either path: no cached or remembered
+ * fallback. Unselected E2E builds keep the hosted client, as the shared lists do.
+ */
 async function readCuratedPage(
   input: ListCuratedPipelinesRequest,
   query: string,
@@ -220,6 +225,7 @@ async function readCuratedPage(
 
 export async function listCuratedPipelines(
   input: ListCuratedPipelinesRequest = {},
+  // CAN-9910: a multi-page read keeps its first credential on every page.
   captured?: CanopyCloudCredentialContext,
 ): Promise<ListCuratedPipelinesResult> {
   const query = queryString(input);
@@ -268,6 +274,7 @@ function validateKey(key: unknown): asserts key is string {
     throw new Error('Invalid curated pipeline key.');
 }
 
+/** Detail is deliberately never served from the summary cache. */
 async function fetchDetailUncached(
   key: string,
   context: CanopyCloudCredentialContext,
@@ -280,13 +287,13 @@ async function fetchDetailUncached(
   await assertCurrentCredentials(context);
   const raw = readCuratedPipelineDetail(response);
   if (!raw || raw.key !== key)
-    throw new InvalidCatalogResponseError('Invalid curated workflow content.');
+    throw new Error('Invalid curated workflow content.');
   const bytes = Buffer.from(raw.rawPipeline, 'utf8');
   if (
     bytes.length !== raw.contentSizeBytes ||
     createHash('sha256').update(bytes).digest('hex') !== raw.contentHash
   ) {
-    throw new InvalidCatalogResponseError(
+    throw new Error(
       'Curated workflow content failed verification. Refresh the catalog and try again.',
     );
   }
@@ -324,6 +331,7 @@ function cachedCuratedPackagePath(packageRef: PipelinePackageRef): string {
   );
 }
 
+/** The verified manifest of an already-installed package, or undefined. */
 async function cachedCuratedPackageManifest(
   packageRef: PipelinePackageRef | undefined,
 ): Promise<PipelinePackageManifestV1 | undefined> {
@@ -342,8 +350,6 @@ async function installCuratedPipelinePackage(
   packageRef: PipelinePackageRef | undefined,
 ): Promise<ManagedCuratedPipelineData['pipelinePackage']> {
   if (!packageRef) return undefined;
-  const mismatch =
-    'Curated workflow package does not match its managed revision.';
   const cachedPackagePath = cachedCuratedPackagePath(packageRef);
   const cachedManifest = await cachedCuratedPackageManifest(packageRef);
   if (cachedManifest) {
@@ -351,14 +357,15 @@ async function installCuratedPipelinePackage(
       cachedManifest.pipelineContentHash !==
       hashPipelinePackageYaml(rawPipeline)
     ) {
-      throw new InvalidCatalogResponseError(mismatch);
+      throw new Error(
+        'Curated workflow package does not match its managed revision.',
+      );
     }
     return {
       digest: packageRef.digest,
       rawPipeline,
       manifest: cachedManifest,
       cachedPackagePath,
-      source: { kind: 'curated', key },
     };
   }
   const query = new URLSearchParams({
@@ -368,13 +375,14 @@ async function installCuratedPipelinePackage(
   const download = await withPackageVersionNegotiation((headers) =>
     requestCanopyCloudJson<PipelinePackageDownload>(packageUrl, { headers }),
   );
-  if (download.digest !== packageRef.digest) throw new Error(mismatch);
   if (
+    download.digest !== packageRef.digest ||
     download.manifest.pipelineContentHash !==
-    hashPipelinePackageYaml(rawPipeline)
+      hashPipelinePackageYaml(rawPipeline)
   ) {
-    assertValidPipelinePackage(download.manifest, packageRef.digest);
-    throw new InvalidCatalogResponseError(mismatch);
+    throw new Error(
+      'Curated workflow package does not match its managed revision.',
+    );
   }
   const installedPackagePath = await installPipelinePackageAtomically({
     packagesRoot: getPipelinePackagesDir(),
@@ -395,7 +403,6 @@ async function installCuratedPipelinePackage(
     rawPipeline,
     manifest: download.manifest,
     cachedPackagePath: installedPackagePath,
-    source: { kind: 'curated', key },
   };
 }
 
@@ -404,12 +411,20 @@ export async function getCuratedPipeline(
 ): Promise<CuratedPipelineDetail> {
   const context = await resolveCanopyCloudCredentialContext();
   const detail = await fetchDetail(key, context);
+  // A packaged revision is validated against its package manifest, which the
+  // managed read installs; publishing it here without one would re-reject the
+  // `project/` actions and child pipelines the server accepted.
   if (!detail.package) await publishManagedRevision(detail, context);
   await rememberManagedSummary(key, detail, context, true);
   startManagedCuratedPipelineSync();
   return detail;
 }
 
+/**
+ * A reviewed curated revision to install as an editable copy, read live from
+ * the catalog rather than its managed cache. Core pins its content hash and
+ * validates it; the package downloads only once the pin has passed.
+ */
 export async function readCuratedPipelineRemote(
   id: string,
 ): Promise<PipelineDefinitionRemote> {
@@ -450,6 +465,8 @@ export async function readCuratedPipelineRemote(
     install: async (write) => {
       await assertCurrentCredentials(context);
       const intent = await beginPipelineInstallIntent('curated');
+      // Held until the install record names the package, so another
+      // install's rollback cannot remove it in between.
       const lease = packageRef
         ? leasePipelinePackage(getPipelinePackagesDir(), packageRef.digest)
         : undefined;
@@ -540,6 +557,10 @@ export async function readCuratedPipelineRemote(
   };
 }
 
+/**
+ * Adds a new editable copy through core. No existing pipeline, preferences
+ * or execution are changed.
+ */
 export async function importCuratedPipeline(
   input: ImportCuratedPipelineRequest,
   via: WorkflowProvenanceVia = 'desktop',
@@ -582,6 +603,9 @@ export async function importCuratedPipeline(
     } catch (error) {
       throw curatedImportError(error);
     }
+    // A curated import keeps the owner it was added in. The import has
+    // already been saved, so a missing owner is backfilled on first use
+    // rather than failing it.
     try {
       recordUserPipelineOwner(imported.id, await selectedOwnerContext());
     } catch (error) {
@@ -601,6 +625,7 @@ export async function importCuratedPipeline(
   return operation;
 }
 
+/** Core's refusal in the words the catalog's callers have always shown. */
 function curatedImportError(error: unknown): Error {
   if (!(error instanceof CanopyOperationError))
     return error instanceof Error ? error : new Error(String(error));
@@ -611,6 +636,7 @@ function curatedImportError(error: unknown): Error {
   return new Error(error.payload.message);
 }
 
+/** Catalog identity is independent of downloads and cannot collide with local UUIDs. */
 export function curatedPipelineInfo(row: CuratedPipelineSummary): PipelineInfo {
   return {
     id: `curated:${row.key}`,
@@ -630,6 +656,7 @@ export function curatedPipelineInfo(row: CuratedPipelineSummary): PipelineInfo {
   };
 }
 
+/** A managed read with the reviewed revision's exact bytes. */
 export interface ManagedCuratedPipelineRead {
   data: ManagedCuratedPipelineData;
   rawPipeline: string;
@@ -664,19 +691,13 @@ function verifyManagedContent(
     bytes.length !== row.contentSizeBytes ||
     createHash('sha256').update(bytes).digest('hex') !== row.contentHash
   ) {
-    throw new InvalidCatalogResponseError(
+    throw new Error(
       'Curated workflow content failed verification. Refresh the catalog and try again.',
     );
   }
-  try {
-    validateCuratedPipeline(rawPipeline, { packageManifest });
-  } catch (error) {
-    if (error instanceof PipelineCatalogValidationError)
-      throw Object.assign(new InvalidCatalogResponseError(error.message), {
-        cause: error,
-      });
-    throw error;
-  }
+  // Same rule the server applied at publication: packaged `project/` actions
+  // and child pipelines are accepted only when this manifest binds them.
+  validateCuratedPipeline(rawPipeline, { packageManifest });
 }
 
 async function readManagedRevision(
@@ -695,6 +716,7 @@ async function readManagedRevision(
   }
 }
 
+/** Never overwrite a valid revision: running jobs and resumed executions keep their exact files. */
 async function publishManagedRevision(
   detail: CuratedPipelineDetail,
   context: CanopyCloudCredentialContext,
@@ -706,21 +728,22 @@ async function publishManagedRevision(
   await mkdir(dirname(file), { recursive: true });
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
-    // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the managed cache's <hash>/pipeline.yaml, never pipeline-package-installs.json; remove when the installs row drops its resolver from this file
+    // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the curated catalog's managed cache under managed/<identity>/<key>/<hash>/pipeline.yaml, never pipeline-package-installs.json (that goes through upsertPipelinePackageInstall); remove when the installs row drops its resolver from this file.
     await writeFile(temporary, detail.rawPipeline, {
       encoding: 'utf8',
       flag: 'wx',
     });
     await assertCurrentCredentials(context);
-    // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the managed cache's <hash>/pipeline.yaml, never pipeline-package-installs.json; remove when the installs row drops its resolver from this file
+    // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the curated catalog's managed cache under managed/<identity>/<key>/<hash>/pipeline.yaml, never pipeline-package-installs.json (that goes through upsertPipelinePackageInstall); remove when the installs row drops its resolver from this file.
     await rename(temporary, file);
   } finally {
-    // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the managed cache's <hash>/pipeline.yaml, never pipeline-package-installs.json; remove when the installs row drops its resolver from this file
+    // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the curated catalog's managed cache under managed/<identity>/<key>/<hash>/pipeline.yaml, never pipeline-package-installs.json (that goes through upsertPipelinePackageInstall); remove when the installs row drops its resolver from this file.
     await rm(temporary, { force: true }).catch(() => undefined);
   }
   return file;
 }
 
+/** Discovery only reads server-extracted metadata, including every page for trigger pickers. */
 export async function listManagedCuratedPipelines(): Promise<PipelineInfo[]> {
   const context = await resolveCanopyCloudCredentialContext();
   const rows = new Map<string, PipelineInfo>();
@@ -748,6 +771,7 @@ export async function listManagedCuratedPipelines(): Promise<PipelineInfo[]> {
   } catch (error) {
     await assertCurrentCredentials(context);
     if (catalogRequiresOnlineAuthorization(error)) throw error;
+    // Downloaded entries remain discoverable after bounded browse caches expire.
     let keys: string[];
     try {
       keys = await readdir(managedRoot(context));
@@ -773,6 +797,8 @@ async function rememberManagedSummary(
   const operation = manifestQueue
     .catch(() => undefined)
     .then(async () => {
+      // A legacy preview request can finish after a newer selected lookup or
+      // denial. Persist its metadata immediately without rolling that state back.
       if (preserveNewerObservation && row) {
         const previous = await rememberedManagedSummary(key, context);
         if (previous === null || (previous && previous.revision > row.revision))
@@ -784,16 +810,14 @@ async function rememberManagedSummary(
       const packageRef =
         row && 'package' in row && row.package
           ? { version: row.package.version, digest: row.package.digest }
-          : row &&
-              !('rawPipeline' in row) &&
-              previous?.contentHash === row.contentHash
+          : previous?.contentHash === row?.contentHash
             ? previous?.packageRef
             : undefined;
       const file = join(managedRoot(context), key, 'metadata.json');
       await mkdir(dirname(file), { recursive: true });
       const temporary = `${file}.${randomUUID()}.tmp`;
       try {
-        // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the managed cache's metadata.json, never pipeline-package-installs.json; remove when the installs row drops its resolver from this file
+        // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the curated catalog's managed cache under managed/<identity>/<key>/metadata.json, never pipeline-package-installs.json (that goes through upsertPipelinePackageInstall); remove when the installs row drops its resolver from this file.
         await writeFile(
           temporary,
           JSON.stringify({
@@ -805,10 +829,10 @@ async function rememberManagedSummary(
           'utf8',
         );
         await assertCurrentCredentials(context);
-        // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the managed cache's metadata.json, never pipeline-package-installs.json; remove when the installs row drops its resolver from this file
+        // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the curated catalog's managed cache under managed/<identity>/<key>/metadata.json, never pipeline-package-installs.json (that goes through upsertPipelinePackageInstall); remove when the installs row drops its resolver from this file.
         await rename(temporary, file);
       } finally {
-        // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the managed cache's metadata.json, never pipeline-package-installs.json; remove when the installs row drops its resolver from this file
+        // eslint-disable-next-line admitted-writers/no-unadmitted-write -- writes the curated catalog's managed cache under managed/<identity>/<key>/metadata.json, never pipeline-package-installs.json (that goes through upsertPipelinePackageInstall); remove when the installs row drops its resolver from this file.
         await rm(temporary, { force: true }).catch(() => undefined);
       }
     });
@@ -863,20 +887,11 @@ function catalogRequiresOnlineAuthorization(error: unknown): boolean {
   );
 }
 
-function confirmsWorkflowRemoval(error: unknown): boolean {
-  return (
-    record(error) &&
-    error.isValidatedServerError === true &&
-    (error.status === 404 || error.status === 410)
-  );
-}
-
 async function currentSummary(
   key: string,
   context: CanopyCloudCredentialContext,
-  requireCurrent: boolean,
 ): Promise<CuratedPipelineSummary> {
-  let metadata: 'none' | 'live' | 'stale' = 'none';
+  let receivedMetadata = false;
   try {
     let cursor: string | undefined;
     const cursors = new Set<string>();
@@ -885,11 +900,8 @@ async function currentSummary(
         { q: key, limit: 100, cursor, forceRefresh: true },
         context,
       );
-      if (page.stale) metadata = 'stale';
-      else if (metadata === 'none') metadata = 'live';
+      receivedMetadata = true;
       await assertCurrentCredentials(context);
-      if (requireCurrent && page.stale)
-        throw new Error('Current workflow catalog unavailable.');
       if (
         page.stale &&
         (await rememberedManagedSummary(key, context)) === null
@@ -910,16 +922,6 @@ async function currentSummary(
         );
       if (cursor) cursors.add(cursor);
     } while (cursor);
-    if (metadata === 'stale')
-      throw new Error('Current workflow catalog unavailable.');
-    if (requireCurrent && cursors.size > 0) {
-      const removed = await fetchDetail(key, context).then(
-        () => false,
-        confirmsWorkflowRemoval,
-      );
-      await assertCurrentCredentials(context);
-      if (!removed) throw new Error('Current workflow catalog unavailable.');
-    }
     await rememberManagedSummary(key, null, context);
     throw new CuratedPipelineMissingError(
       'This curated workflow is no longer available. Refresh the workflow list.',
@@ -929,16 +931,16 @@ async function currentSummary(
     if (catalogRequiresOnlineAuthorization(error)) {
       if (
         record(error) &&
-        (requireCurrent
-          ? error.status === 403 && error.isValidatedServerError === true
-          : error.status === 401 ||
-            error.status === 403 ||
-            error.status === 404)
+        (error.status === 401 || error.status === 403 || error.status === 404)
       )
         await rememberManagedSummary(key, null, context);
       throw error;
     }
-    if (requireCurrent || metadata !== 'none') throw error;
+    // A persistence/pagination failure after observing metadata must not select
+    // an older revision from disk. Only unavailable metadata permits fallback.
+    if (receivedMetadata) throw error;
+    // Downloaded metadata is durable independently of bounded browse-page caches.
+    // It tracks the latest advertised hash, including a failed newer download.
     const remembered = await rememberedManagedSummary(key, context);
     if (remembered) return remembered;
     if (remembered === null)
@@ -949,61 +951,52 @@ async function currentSummary(
   }
 }
 
+/** Refresh metadata before use; content downloads occur only for a missing/changed selected revision. */
 export async function getManagedCuratedPipeline(
   id: string,
-  requireCurrent = false,
 ): Promise<ManagedCuratedPipelineData> {
-  return (await readManagedCuratedPipeline(id, requireCurrent)).data;
+  return (await readManagedCuratedPipeline(id)).data;
 }
 
+/** {@link getManagedCuratedPipeline}, with the bytes its content hash covers. */
 export async function readManagedCuratedPipeline(
   id: string,
-  requireCurrent = false,
 ): Promise<ManagedCuratedPipelineRead> {
   if (!id.startsWith('curated:'))
     throw new Error('Invalid curated pipeline id.');
   const key = id.slice('curated:'.length);
   validateKey(key);
   const context = await resolveCanopyCloudCredentialContext();
-  const identity = `${credentialIdentity(context)}:${key}:${requireCurrent}`;
+  const identity = `${credentialIdentity(context)}:${key}`;
   const pending = managedReads.get(identity);
   if (pending) return pending;
   const operation = (async (): Promise<ManagedCuratedPipelineRead> => {
-    let row = await currentSummary(key, context, requireCurrent);
+    let row = await currentSummary(key, context);
     await assertCurrentCredentials(context);
-    let packageRef: PipelinePackageRef | undefined;
-    let rawPipeline: string | undefined;
-    if (!requireCurrent) {
-      const remembered = await rememberedManagedSummary(key, context);
-      if (remembered?.contentHash === row.contentHash)
-        packageRef = remembered.packageRef;
-      rawPipeline = await readManagedRevision(
-        row,
-        context,
-        await cachedCuratedPackageManifest(packageRef),
-      );
-    }
+    const remembered = await rememberedManagedSummary(key, context);
+    let packageRef =
+      remembered?.contentHash === row.contentHash
+        ? remembered.packageRef
+        : undefined;
+    let rawPipeline = await readManagedRevision(
+      row,
+      context,
+      await cachedCuratedPackageManifest(packageRef),
+    );
     let pipelinePackage: ManagedCuratedPipelineData['pipelinePackage'];
     if (!rawPipeline) {
-      const detail = await fetchDetail(key, context).catch(
-        async (error: unknown) => {
-          if (requireCurrent) {
-            await assertCurrentCredentials(context);
-            if (confirmsWorkflowRemoval(error))
-              throw new CuratedPipelineMissingError(
-                'Curated workflow unavailable.',
-              );
-          }
-          throw error;
-        },
-      );
-      const matches = (summary: CuratedPipelineSummary): boolean =>
-        summary.contentHash === detail.contentHash &&
-        summary.contentSizeBytes === detail.contentSizeBytes &&
-        (!requireCurrent || summary.revision === detail.revision);
-      if (!matches(row)) {
-        row = await currentSummary(key, context, requireCurrent);
-        if (!matches(row)) {
+      // Detail is a coherent revision. If publication raced the metadata request,
+      // accept it only after confirming it is still the advertised revision.
+      const detail = await fetchDetail(key, context);
+      if (
+        detail.contentHash !== row.contentHash ||
+        detail.contentSizeBytes !== row.contentSizeBytes
+      ) {
+        row = await currentSummary(key, context);
+        if (
+          row.contentHash !== detail.contentHash ||
+          row.contentSizeBytes !== detail.contentSizeBytes
+        ) {
           throw new Error(
             'This curated workflow changed while downloading. Try again.',
           );
@@ -1012,6 +1005,8 @@ export async function readManagedCuratedPipeline(
       packageRef = detail.package
         ? { version: detail.package.version, digest: detail.package.digest }
         : undefined;
+      // Install first so the revision is validated against its manifest
+      // before it is published; invalid content is still never published.
       pipelinePackage = await installCuratedPipelinePackage(
         key,
         detail.rawPipeline,
@@ -1051,6 +1046,11 @@ export async function readManagedCuratedPipeline(
   return operation;
 }
 
+/**
+ * Only previously downloaded keys are synchronized; undiscovered bodies stay
+ * remote. Each refresh is a core read of the curated definition, so core's
+ * curated source decides what is downloaded and validates the revision.
+ */
 export function syncManagedCuratedPipelines(): Promise<void> {
   if (syncing) return syncing;
   const operation = (async (): Promise<void> => {
@@ -1082,6 +1082,7 @@ export function syncManagedCuratedPipelines(): Promise<void> {
   return operation;
 }
 
+/** Owned by the desktop catalog lifecycle; no startup network work or eager content fetches. */
 export function startManagedCuratedPipelineSync(): void {
   if (syncTimer) return;
   syncTimer = setInterval(() => {

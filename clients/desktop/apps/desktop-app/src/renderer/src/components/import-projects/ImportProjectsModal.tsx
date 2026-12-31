@@ -18,6 +18,7 @@ interface ImportProjectsModalProps {
 function subtitleForPhase(phase: ImportProjectsPhase): string {
   switch (phase) {
     case 'scanning':
+      // The panel's status line names the tools; one home for that fact.
       return 'Reading local project records';
     case 'choose':
       return `Choose what to bring into ${brandText.appName}`;
@@ -30,6 +31,7 @@ function subtitleForPhase(phase: ImportProjectsPhase): string {
   }
 }
 
+/** Modal chrome for the bulk project import flow (CAN-2439). */
 export function ImportProjectsModal({
   target,
   onClose,
@@ -46,6 +48,7 @@ export function ImportProjectsModal({
       showCloseButton={phase !== 'importing'}
       dataTestId="import-projects-modal"
     >
+      {/* DialogModal pads only its header; the body inset matches it. */}
       <div className="p-6">
         <ImportProjectsPanel
           {...(target.providers ? { providers: target.providers } : {})}

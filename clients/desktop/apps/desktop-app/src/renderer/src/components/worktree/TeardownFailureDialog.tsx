@@ -8,6 +8,7 @@ import type { TeardownFailedError } from '@/stores/projectsStore';
 interface TeardownFailureDialogProps {
   error: TeardownFailedError;
   onRetry: () => void;
+  /** Skips the teardown script and runs the ordinary archive or delete. */
   onSkipTeardown: () => void;
   onCancel: () => void;
   isRetrying?: boolean;

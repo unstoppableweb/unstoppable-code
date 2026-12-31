@@ -6,10 +6,12 @@ import {
   subscribeToInAppNotificationPrefs,
 } from './osNotifications';
 
+/** The shared stack defaults to the bottom-right corner. */
 export function defaultInAppNotificationPlacement(): InAppNotificationPlacement {
   return DEFAULT_IN_APP_NOTIFICATION_PLACEMENT;
 }
 
+/** The corner this window's notifications use: the user's pick, or the default. */
 export function useInAppNotificationPlacement(): InAppNotificationPlacement {
   const chosen = useSyncExternalStore(
     subscribeToInAppNotificationPrefs,

@@ -5,6 +5,22 @@ import type {
   CloudProjectRequestContext,
 } from './cloud-project-client';
 
+/*
+ * The consent fence of cloud project identity (CAN-5190). Identity sends the
+ * same kind of metadata as the Personal project list, so it runs only for the
+ * account it started with and only while that list is shared (Privacy).
+ *
+ * The binding and the setup never hold the raw client: they open a fenced one
+ * for their account, which binds the account's credential to every request
+ * and checks both conditions again right before sending each one, reads
+ * included. The same check goes down to the transport as `beforeRequest`, so
+ * a retry the transport makes on its own is checked again too. A refusal
+ * throws `BindingStop('unavailable')` with nothing sent. Writes to
+ * `workspace.json` check the same thing through `require`, so one check
+ * decides every effect.
+ */
+
+/** A bind, link or publish that stops with a typed result rather than an error. */
 export class BindingStop extends Error {
   constructor(readonly code: CloudProjectLinkErrorCode) {
     super(code);
@@ -13,15 +29,19 @@ export class BindingStop extends Error {
 }
 
 export interface CloudProjectConsent {
+  /** Whether this account is still the one signed in. */
   isActiveAccount(accountId: string): Promise<boolean>;
+  /** Whether the Personal project list is shared right now (Privacy). */
   isSharing(): Promise<boolean>;
 }
 
+/** The account an operation runs for, from its first request to its last write. */
 export interface CloudProjectSessionAccount {
   accountId: string;
   credentials: CloudProjectCredentials;
 }
 
+/** A client method without its trailing request context, which the fence supplies. */
 type SessionArguments<A extends readonly unknown[]> = A extends readonly [
   ...infer Head,
   (CloudProjectRequestContext | undefined)?,
@@ -29,6 +49,7 @@ type SessionArguments<A extends readonly unknown[]> = A extends readonly [
   ? Head
   : never;
 
+/** Every route of {@link CloudProjectClient}, fenced and bound to one account. */
 export type FencedCloudProjectClient = {
   [K in keyof CloudProjectClient]: (
     ...args: SessionArguments<Parameters<CloudProjectClient[K]>>
@@ -36,7 +57,13 @@ export type FencedCloudProjectClient = {
 };
 
 export interface CloudProjectFence {
+  /** A client whose every request goes out under `account`, while consent holds. */
   open(account: CloudProjectSessionAccount): FencedCloudProjectClient;
+  /**
+   * Refuses unless `accountId` is still signed in and, unless `sharing` is
+   * false (an organization mirror, which shares nothing), the Personal
+   * project list is still shared.
+   */
   require(accountId: string, options?: { sharing?: boolean }): Promise<void>;
 }
 

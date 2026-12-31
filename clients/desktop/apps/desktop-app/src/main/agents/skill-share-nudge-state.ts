@@ -25,6 +25,8 @@ import {
   suggestionsGateRevision,
 } from '../lib/suggestions-gate';
 
+// CAN-9911: main's client for the share nudges core-daemon owns, on every
+// platform. No fallback: an outage shows nothing.
 export const DAEMON_SKILL_SHARE_NUDGE_PLATFORMS = {
   darwin: true,
   linux: true,
@@ -60,6 +62,7 @@ const copyOrigin = (origin: SkillShareNudgeOrigin): SkillShareNudgeOrigin => ({
   chatId: origin.chatId,
 });
 
+/** Main's session on its daemon, refused for another data root's daemon. */
 async function openDaemonSession(signal: AbortSignal): Promise<Session> {
   const { authorityId, canonicalDataRoot } =
     await getElectronDaemonFilesContext();
@@ -85,6 +88,7 @@ export function createSkillShareNudgeClient(
   const sessionIds = new WeakMap<() => boolean, string>();
   let stream: AbortController | null = null;
   let opened: Promise<Session> | null = null;
+  // The gate revision the daemon last acknowledged; null before any.
   let acked: number | null = null;
 
   const notify = (origin: SkillShareNudgeOrigin): void => {
@@ -95,15 +99,18 @@ export function createSkillShareNudgeClient(
     changed,
   }: CatalogSkillShareNudgeEvent): void {
     const previous = mirror;
+    // The mirror updates before listeners fire, so `hasPending` sees it.
     mirror = new Map(
       pendingOrigins.map((origin) => [originKey(origin), origin]),
     );
+    // A (re)opened stream may differ anywhere: every affected chat refetches.
     const affected = changed
       ? [changed]
       : [...previous.values(), ...pendingOrigins];
     for (const origin of affected) notify(origin);
   }
 
+  // Every configure resets: the daemon may have missed a gate change.
   let reconciling: Promise<void> | null = null;
   async function reconcile(client: ElectronDaemonClient): Promise<void> {
     while (acked !== suggestionsGateRevision('skill-share')) {
@@ -119,6 +126,8 @@ export function createSkillShareNudgeClient(
     }
   }
 
+  // Session ends the daemon has not acknowledged yet, drained in order by one
+  // flush (the live iterator takes ends arriving meanwhile) before any call.
   const clears = new Map<string, SkillShareNudgeOrigin>();
   let flushing: Promise<void> | null = null;
   function flushClears(client: ElectronDaemonClient): Promise<void> {
@@ -134,6 +143,7 @@ export function createSkillShareNudgeClient(
     return flushing;
   }
 
+  // Runs at the acknowledged gate; a restarted daemon refuses as unconfigured.
   async function call<T>(
     send: (client: ElectronDaemonClient) => Promise<T>,
   ): Promise<T> {
@@ -172,10 +182,13 @@ export function createSkillShareNudgeClient(
         });
         handle = events;
         for await (const frame of events.frames) {
-          if (stream !== controller) return;
+          if (stream !== controller) return; // replaced: stale frames
           if (frame.kind === 'item') onEvent(frame.item);
         }
-      } catch {}
+      } catch {
+        // Unreachable or replaced: the next call reopens it.
+      }
+      // Ended, not replaced: the mirror is stale; the next call reopens it.
       handle?.close();
       if (stream !== controller) return;
       stream = null;
@@ -204,6 +217,7 @@ export function createSkillShareNudgeClient(
   }
 
   subscribeSuggestionsGate(() => {
+    // A share gate change empties the mirror, its chats refetch; fail closed.
     if (acked !== suggestionsGateRevision('skill-share'))
       onEvent({ pendingOrigins: [], changed: null });
     if (!opened) return;
@@ -218,6 +232,7 @@ export function createSkillShareNudgeClient(
         sessionId = randomUUID();
         sessionIds.set(isLive, sessionId);
       }
+      // A use observed before a gate change is never counted after it.
       const revision = suggestionsGateRevision('skill-share');
       await call(async (client) => {
         if (revision !== suggestionsGateRevision('skill-share') || !isLive())
@@ -247,6 +262,7 @@ export function createSkillShareNudgeClient(
           ? pending
           : null;
       } catch {
+        // An unreachable daemon has no nudge to show.
         return null;
       }
     },
@@ -267,6 +283,7 @@ export function createSkillShareNudgeClient(
       return resolved;
     },
     clear(origin, isLive): void {
+      // A session that reported no use has no nudge to end.
       const sessionId = sessionIds.get(isLive);
       if (!sessionId) return;
       clears.set(sessionId, copyOrigin(origin));

@@ -1,3 +1,15 @@
+/**
+ * Track-event slices from a Perfetto protobuf trace, shaped like Chromium JSON
+ * trace events (`name`, `dur` in microseconds, `args`), for the summaries that
+ * read JSON traces. Electron 45+ `contentTracing.stopRecording` writes only
+ * this format.
+ *
+ * Covers what Chromium's track events use: per-sequence interning (event
+ * names, debug annotation names and string values), the incremental clock
+ * that `trace_packet_defaults` names, and begin/end slices on each sequence's
+ * default track. Begin and end annotations merge into `args`.
+ */
+
 const SEQ_INCREMENTAL_STATE_CLEARED = 1;
 const TYPE_SLICE_BEGIN = 1;
 const TYPE_SLICE_END = 2;
@@ -70,6 +82,8 @@ function internEntries(bytes) {
 
 function noteInternedData(state, bytes) {
   for (const entry of protoFields(bytes)) {
+    // InternedData: event_names = 2, debug_annotation_names = 3,
+    // debug_annotation_string_values = 29.
     const table =
       entry.field === 2
         ? state.eventNames
@@ -151,6 +165,7 @@ function readClockSnapshot(sequences, sequenceId, bytes) {
       else if (entry.field === 2) timestamp = Number(entry.varint);
       else if (entry.field === 4) unitNs = Number(entry.varint);
     }
+    // Clock ids 64-127 are scoped to the sequence that defines them.
     if (id === undefined || id < 64) continue;
     const state = sequences.get(sequenceId) ?? sequenceState();
     sequences.set(sequenceId, state);
@@ -162,6 +177,7 @@ function readClockSnapshot(sequences, sequenceId, bytes) {
   }
 }
 
+/** Complete-event slices (`dur` in microseconds) from a Perfetto trace. */
 export function perfettoTraceEvents(buffer) {
   const sequences = new Map();
   const events = [];

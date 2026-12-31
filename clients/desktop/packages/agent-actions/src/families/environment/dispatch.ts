@@ -61,15 +61,20 @@ import {
 } from './results';
 
 export interface EnvironmentActionFamilyOptions<H> {
+  /** The same capabilities the host passes to its surface. */
   capabilities: AgentActionHostCapabilities;
   port: AgentEnvironmentPort<H>;
+  /** Required exactly when `capabilities.limits` is true. */
   limits: AgentActionLimitsPort | null;
+  /** Required exactly when the capabilities offer chat-completion watchers. */
   watchers: AgentChatWatcherPort<H> | null;
+  /** Committed write results; a replay returns its recorded result. */
   receipts: AgentActionReceiptStore<H>;
 }
 
 const DEFAULT_PAGE_SIZE = 50;
 
+/** Whether these capabilities offer inline chat-completion watchers. */
 export function offersInlineChatWatchers(
   capabilities: AgentActionHostCapabilities,
 ): boolean {
@@ -85,6 +90,7 @@ export function environmentSupportedTypes(
   );
 }
 
+/** The error a host without a chat.create placement returns, on every host. */
 export function unavailablePlacementMessage(
   placement: string,
   capabilities: AgentActionHostCapabilities,
@@ -106,6 +112,10 @@ type Dispatcher<H, T extends EnvironmentActionType> = (
   call: AgentActionCall<H>,
 ) => Promise<AgentActionDispatchOutput>;
 
+/**
+ * The environment actions: reads of the current workspace, its worktrees,
+ * chats, and models, and starting or messaging other chats in it.
+ */
 export function createEnvironmentActionFamily<H>(
   options: EnvironmentActionFamilyOptions<H>,
 ): AgentActionFamily<H> {
@@ -134,6 +144,12 @@ export function createEnvironmentActionFamily<H>(
     );
   }
 
+  /**
+   * Arms the inline watchers. They are private to this write: each is armed
+   * as its own watcher, never deduped onto one another call holds, so a
+   * rollback removes only watchers no other call depends on. `createdIds`
+   * are the watchers this call created, the only ones a rollback removes.
+   */
   async function armWatchers(
     requested: readonly EnvironmentInlineWatcher[],
     target: { workspaceId: string; worktreeId: string; chatId: string },
@@ -276,6 +292,7 @@ export function createEnvironmentActionFamily<H>(
         if (worktree.workspaceId !== scope.workspaceId) return notInWorkspace();
       } catch (error) {
         if (!isNotFound(error)) throw error;
+        // Not an ID: try it as a worktree name or UUID.
         let resolved: WorktreeReferenceResult<ListedWorktreeReference>;
         try {
           resolved = await resolveWorkspaceWorktreeReference(
@@ -339,6 +356,7 @@ export function createEnvironmentActionFamily<H>(
     return agentActionResult(call, action.type, modelListResult(list));
   };
 
+  /** The model selection a chat.create carries, validated against models.list. */
   async function resolveModel(
     action: EnvironmentActionOf<'chat.create'>,
     scope: AgentActionCallScope,
@@ -371,6 +389,8 @@ export function createEnvironmentActionFamily<H>(
         ),
       };
     }
+    // A named harness must be the model's own or one of its harnessChoices;
+    // the chosen route's capabilities then decide the thinking levels.
     const harness = action.executionHarness;
     const ownHarness =
       found.harness ??
@@ -418,6 +438,8 @@ export function createEnvironmentActionFamily<H>(
         ...(action.thinkingLevel
           ? { thinkingLevel: action.thinkingLevel }
           : {}),
+        // Only a harness other than the model's own reaches the host: naming
+        // the model's own harness changes nothing, so the chat is not pinned.
         ...(choice ? { executionHarness: choice.harness } : {}),
       },
     };

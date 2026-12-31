@@ -1,3 +1,14 @@
+// The Git gate: the one thing on the screen, so the dialog is a narrow card
+// holding one centred message. No brand mark: Git's own mark leads, at the
+// size of an agent's hero mark.
+//
+// The mark says where Git stands (`GitMark`):
+// - idle: Git is missing.
+// - busy: the app is looking again (Check again), or Apple's installer is
+//   open. A ring turns around the mark.
+// - problem: the installer did not open. An amber dot sits on the mark.
+// Once Git is in there is no screen for it: the dialog widens and opens its
+// second section (see `SplitStepOnboardingDialog`), and the steps begin.
 import {
   useEffect,
   useLayoutEffect,
@@ -12,6 +23,12 @@ import { GitIcon } from '../../icons/AppIcons';
 
 export type GitMark = 'idle' | 'busy' | 'problem';
 
+/**
+ * The ring around the mark while the app works: a track and a turning arc.
+ * It is always there, and fades and grows in from 90% when work starts, and
+ * goes the same way when it stops, so it never pops. The arc rests while
+ * the ring is away.
+ */
 function TurningRing({ shown }: { readonly shown: boolean }): JSX.Element {
   return (
     <span
@@ -50,6 +67,11 @@ function TurningRing({ shown }: { readonly shown: boolean }): JSX.Element {
   );
 }
 
+/**
+ * What was shown a moment ago, for the moment it fades out: when `key`
+ * changes, the value it had is kept as `leaving` for `ms`, so the old words
+ * can go while the new ones come, instead of changing in one frame.
+ */
 function useLeaving<T>(
   key: string,
   value: T,
@@ -72,19 +94,29 @@ function useLeaving<T>(
   return leaving;
 }
 
+/** New words: they rise 6px and fade in, a beat after the old ones go. */
 const ENTER_CLASS =
   'transition-[opacity,translate] duration-300 ease-drawer starting:opacity-0 motion-safe:starting:translate-y-1.5';
+/** Old words: they fade out in place, quicker than the new ones come in. */
 const LEAVE_CLASS =
   'pointer-events-none absolute inset-x-0 top-0 opacity-0 transition-opacity duration-150 ease-drawer starting:opacity-100';
 
 export interface OnboardingGitGateProps {
   readonly mark: GitMark;
+  /** Changes with the state, so its words arrive anew. */
   readonly stateKey: string;
+  /** The dialog's label. */
   readonly titleId: string;
   readonly title: string;
   readonly description: string;
+  /** The gate's main button, centred under the message. */
   readonly actions: ReactNode;
+  /** A quiet second action, near the card's foot (Check again, Cancel). */
   readonly footer: ReactNode;
+  /**
+   * Changes when the foot alone changes within a state (Check again, its
+   * check running, Browse), so it crossfades as a state's words do.
+   */
   readonly footerKey?: string;
 }
 
@@ -102,9 +134,14 @@ export function OnboardingGitGate({
   const footKey =
     footerKey === undefined ? stateKey : `${stateKey}/${footerKey}`;
   const leavingFooter = useLeaving(footKey, footer, 160);
+  // The main button stays in its place when a state has none (Installing),
+  // and fades and shrinks a little there, so it goes rather than vanishes;
+  // it comes back the same way.
   const lastActions = useRef<ReactNode>(actions);
   if (actions !== null && actions !== undefined) lastActions.current = actions;
   const hasActions = actions !== null && actions !== undefined;
+  // The words above the button can take more lines or fewer, which moves
+  // it: it glides to its new place rather than jumping (a FLIP on its top).
   const actionsBox = useRef<HTMLDivElement>(null);
   const actionsTop = useRef<number | null>(null);
   useLayoutEffect(() => {
@@ -148,8 +185,15 @@ export function OnboardingGitGate({
             />
           )}
         </span>
+        {/* One height for every state's words and buttons, so the mark stays
+          still while they change. Keyed inside, so each state's words
+          arrive the way a step's do. The buttons sit under the words,
+          centred. */}
         <div className="h-52 w-full pt-6">
           <div className="relative flex flex-col items-center gap-2 [&_h1]:text-pretty">
+            {/* The words. Keyed, so a state's arrive anew: the title first,
+                its line 40ms after, both a beat behind the old words, which
+                fade out over them. */}
             <div
               key={stateKey}
               aria-live="polite"
@@ -160,6 +204,9 @@ export function OnboardingGitGate({
                   {title}
                 </Heading>
               </div>
+              {/* A failed setup's description is the installer's own
+                  message, which can hold paths and command output: kept
+                  out of session replay. */}
               <p
                 className={`max-w-80 pt-1 text-s fg-secondary text-pretty ${REPLAY_BLOCK_CLASS} ${ENTER_CLASS} delay-100`}
               >
@@ -197,7 +244,10 @@ export function OnboardingGitGate({
           </div>
         </div>
       </div>
+      {/* 32px above the card's bottom edge, centred. Its height is held
+        when there is nothing to show, so the message never moves. */}
       <div className="relative flex h-17 shrink-0 items-end justify-center pb-7">
+        {/* Crossfades as the words do. */}
         <div key={footKey} className={`${ENTER_CLASS} delay-100`}>
           {footer}
         </div>

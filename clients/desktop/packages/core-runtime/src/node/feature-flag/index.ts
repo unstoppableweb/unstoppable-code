@@ -1,3 +1,5 @@
+// The feature flag evaluator core-daemon runs (CAN-9905); Electron main
+// mirrors its state read-only through `core.featureFlag.*`.
 export {
   FEATURE_FLAG_TARGETING_REQUIRED_ERROR,
   FeatureFlagEvaluator,

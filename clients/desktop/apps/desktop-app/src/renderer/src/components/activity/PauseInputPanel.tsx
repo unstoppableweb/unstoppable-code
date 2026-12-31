@@ -19,7 +19,6 @@ import {
   validatePauseInputAnswerErrors,
   type PauseInputAnswerError,
 } from '@canopy/execution-engine/pipelines/pause-input-validation';
-import { pausedActionMessage } from '@canopy/execution-engine/pipelines/paused-action-message';
 import {
   ChoiceField,
   ErrorBanner,
@@ -43,6 +42,10 @@ import { Button } from '@canopy/ui-shared/components';
 interface PauseInputPanelProps {
   executionId: string;
   state: ExecutionState;
+  /**
+   * Prefix that keeps this panel's field ids unique when several pipeline
+   * details are open at once. Defaults to a per-instance React id.
+   */
   idScope?: string;
 }
 
@@ -91,6 +94,9 @@ export function PauseInputPanel({
   const resumeExecution = usePipelineRunsStore((s) => s.resumeExecution);
   const checkpoints = state.pending_pauses;
   const [selectedId, setSelectedId] = useState(checkpoints[0]?.id ?? '');
+  // A panel keeps unsent answers across remounts. They are revalidated
+  // against the checkpoints pending now: answers for a resumed checkpoint or
+  // a field the request no longer asks for are dropped, never submitted.
   const retainedDrafts = useRetainedSessionValue(
     (session) => session.pauseDrafts[executionId],
   );
@@ -129,6 +135,8 @@ export function PauseInputPanel({
   );
   const [submitting, setSubmitting] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
+  // Field errors show only after a submit attempt, keyed
+  // `${checkpointId}:${fieldKey}`, and each clears when its field is edited.
   const [shownErrors, setShownErrors] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -152,8 +160,6 @@ export function PauseInputPanel({
     checkpoints.find((checkpoint) => checkpoint.id === selectedId) ??
     checkpoints[0];
   const request = selected?.request;
-  const waitingMessage =
-    selected && !request ? pausedActionMessage(state, selected) : undefined;
   const answers = useMemo(
     () => (selected ? (drafts[selected.id] ?? {}) : {}),
     [drafts, selected],
@@ -179,6 +185,10 @@ export function PauseInputPanel({
     }));
   };
 
+  /**
+   * Shows the field errors of `targets` and reports whether any exist, so a
+   * submit with missing or invalid answers stops and says why.
+   */
   const revealErrors = (targets: PipelinePauseCheckpoint[]): boolean => {
     const invalid: string[] = [];
     let firstInvalid: string | undefined;
@@ -212,6 +222,9 @@ export function PauseInputPanel({
   const submit = async (responses: PipelinePauseResponse[]): Promise<void> => {
     if (submitting) return;
 
+    // Answer only checkpoints that are still waiting. A view restored or
+    // revealed from an older snapshot must not answer a request the run has
+    // already moved past.
     const live = usePipelineRunsStore.getState().statesById[executionId];
     const pendingIds =
       live === undefined
@@ -270,8 +283,8 @@ export function PauseInputPanel({
                       className="shrink-0"
                       aria-hidden="true"
                     />
-                    <span className="text-s font-medium">
-                      {pipelinePauseInputHeading(checkpoints)}
+                    <span className="text-s font-semibold">
+                      {pipelinePauseInputHeading(checkpoints.length)}
                     </span>
                   </div>
                   {checkpoints.length > 1 ? (
@@ -325,13 +338,14 @@ export function PauseInputPanel({
                     {request?.message ??
                       (request
                         ? 'This run is paused and waiting for input.'
-                        : (waitingMessage ??
-                          'This job is paused and ready to continue.'))}
+                        : 'This job is paused and ready to continue.')}
                   </p>
                 </Stack>
               </Stack>
             </Stack>
             {request ? (
+              // The answers are blocked from session replay; the request itself,
+              // the job, and the actions stay recorded.
               <div
                 className={`${POSTHOG_REPLAY_BLOCK_CLASS} flex flex-col gap-3`}
               >
@@ -363,7 +377,7 @@ export function PauseInputPanel({
         </Stack>
         <div className="flex items-center gap-2">
           <Button
-            variant={waitingMessage === undefined ? 'primary' : 'secondary'}
+            variant="primary"
             data-testid="pause-input-resume"
             disabled={submitting}
             onClick={() => {
@@ -371,15 +385,11 @@ export function PauseInputPanel({
               void submit([responseFor(selected)]);
             }}
           >
-            {waitingMessage !== undefined
-              ? submitting
-                ? 'Checking…'
-                : 'Check again'
-              : submitting
-                ? 'Resuming…'
-                : request
-                  ? 'Submit response'
-                  : 'Resume job'}
+            {submitting
+              ? 'Resuming…'
+              : request
+                ? 'Submit response'
+                : 'Resume job'}
           </Button>
           {checkpoints.length > 1 ? (
             <Button
@@ -410,6 +420,7 @@ interface PauseFieldProps {
   inputId: string;
 }
 
+/** A choice field's options; an optional field without a default can be cleared. */
 function choiceOptions(
   field: PauseInputField,
 ): { value: string; label: string }[] {
@@ -422,6 +433,7 @@ function choiceOptions(
     : options;
 }
 
+/** The chosen option, or `null` so the select shows its placeholder. */
 function choiceValue(
   field: PauseInputField,
   value: PipelineScalar,

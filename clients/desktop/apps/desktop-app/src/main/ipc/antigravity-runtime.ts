@@ -12,6 +12,14 @@ import { registerIpcHandler } from './register';
 import { validateId } from '../lib/validation';
 import { sendToWebContents } from '../lib/web-contents-send';
 
+/**
+ * The window adapter for the daemon's managed CLI install: status, install,
+ * cancel and the progress event. All of them, with host support, are tunneled
+ * under remote control, so a controller installs on this computer. The remote
+ * bridge is a real hidden window whose main frame makes the calls, so it
+ * passes the owner check like the app window; progress sent to it reaches its
+ * controller, and the bridge closing cancels an install it started.
+ */
 let shuttingDown = false;
 
 function assertOwner(event: IpcMainInvokeEvent): void {
@@ -45,6 +53,8 @@ async function install(
   const { installAntigravityRuntime, releaseAntigravityRuntimeInstall } =
     await import('../antigravity/connection');
   assertOwner(event);
+  // A window that goes away cancels the install it started; one that only
+  // joined it detaches, leaving the download to the window that started it.
   const stop = (): void => {
     void releaseAntigravityRuntimeInstall(operationId, owner);
   };
@@ -64,6 +74,10 @@ async function install(
       },
     );
     if (status.phase === 'installed' && status.managed) {
+      // A probe that failed before the install would otherwise be served
+      // from the 15-second availability cache, so the card's refresh right
+      // after the install would not launch the new copy. Imported here
+      // because models.ts already imports connection.ts.
       const { markAntigravityCatalogStale } =
         await import('../antigravity/models');
       markAntigravityCatalogStale();
@@ -90,6 +104,9 @@ export function registerAntigravityRuntimeHandlers(runtime: {
     assertOwner(event);
     return readStatus();
   });
+  // A projection of worker.agent.provider.platform.get, which answers from
+  // pinned artifacts alone: no executable lookup or hashing, so pickers and
+  // Settings rows can ask on every window without touching the CLI.
   registerIpcHandler(
     IPC_CHANNELS.antigravityRuntimeHostSupport,
     (event): Promise<boolean> => {
@@ -114,6 +131,7 @@ export function registerAntigravityRuntimeHandlers(runtime: {
       assertOwner(event);
       const { cancelAntigravityRuntimeInstall } =
         await import('../antigravity/connection');
+      // Only the window that registered the operation can cancel it.
       await cancelAntigravityRuntimeInstall(
         parseOperationId(operationId),
         event.sender,

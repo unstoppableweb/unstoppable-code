@@ -23,45 +23,90 @@ import { Stack } from '../primitives/Stack';
 import { REPLAY_BLOCK_CLASS, REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { TextLink } from '../primitives/TextLink';
 
+/**
+ * A detail page's fact rows, named so every entity lists them in one order
+ * (New Customize): Status, Health, Marketplace or Source, Website, Other
+ * versions, Updated, Version, then the entity's own rows. Each slot is
+ * `DetailFact` rows (Status is its own status row); an empty slot draws
+ * nothing, so a row shows only when it applies.
+ */
 export interface CapabilityDetailFacts {
+  /** The installed item's Status row, with the tile's picker and icons. */
   readonly status?: ReactNode;
   readonly health?: ReactNode;
+  /** Marketplace, or Source for workflows. */
   readonly source?: ReactNode;
   readonly website?: ReactNode;
   readonly otherVersions?: ReactNode;
+  /** Only where the date is reliable. */
   readonly updated?: ReactNode;
+  /** Only while an update is available: "1.1.1 · Update available · Update". */
   readonly version?: ReactNode;
+  /** Rows only this entity has (Connection, Plugin, Triggers…). */
   readonly entity?: ReactNode;
 }
 
 export interface CapabilityDetailLayoutProps {
+  /** The 40px rounded-square logo, from the tile's logo chain. */
   readonly logo?: ReactNode;
   readonly title: ReactNode;
   readonly titleId?: string;
+  /**
+   * The type label beside the title, for a page outside Customize's kinds
+   * (a marketplace). Customize items take theirs from the page's
+   * `DetailEntityTypeProvider`.
+   */
   readonly typeLabel?: ReactNode;
+  /** The tile's line 2: publisher, "Built-in", "You" or "Shared by X". */
   readonly publisher?: ReactNode;
+  /**
+   * The page's own action bar, `[⋯] [Secondary] [Share] [Primary]`. A page
+   * shell's actions join it on the title row.
+   */
   readonly actions?: ReactNode;
+  /**
+   * A header action's feedback (one from the ⋯ menu): its failure, or a
+   * check in progress, said under the title row beside the actions instead
+   * of in a page banner.
+   */
   readonly actionsNotice?: ReactNode;
+  /** Plain text, clamped to three lines with "Show more". */
   readonly description?: string;
+  /**
+   * Session replay keeps a placeholder for a description that is file
+   * content (a SKILL.md's frontmatter).
+   */
   readonly descriptionReplay?: 'block' | 'mask';
   readonly facts?: CapabilityDetailFacts;
+  /** Under the facts: a row-level note that belongs to no single row. */
   readonly factsFooter?: ReactNode;
+  /** The entity's accounts (an MCP server's), a section before Works with. */
   readonly accounts?: ReactNode;
   readonly worksWith?: ReactNode;
+  /** The entity's one contents table (Tools, Skills, Jobs, Members…). */
   readonly contents?: ReactNode;
+  /** Entity settings blocks, such as an MCP server's Configuration. */
   readonly settings?: ReactNode;
+  /** Collapsible documents: README, SKILL.md, YAML, Instructions. */
   readonly docs?: ReactNode;
+  /** The entity's own related lists (a skill's workflows), above Related. */
   readonly related?: ReactNode;
+  /** Header-only callers render the host section at the end of their body. */
   readonly includeHostRelated?: boolean;
   readonly dataTestId?: string;
 }
 
 const DetailRelatedContext = createContext<ReactNode>(null);
 
+/** Renders the host's Related section after the detail's own content. */
 export function DetailHostRelated(): ReactNode {
   return useContext(DetailRelatedContext);
 }
 
+/**
+ * The page's Related section, which its host builds once (the item and the
+ * host's list of entries), so every entity's layout shows it last.
+ */
 export function DetailRelatedProvider({
   related,
   children,
@@ -76,6 +121,12 @@ export function DetailRelatedProvider({
   );
 }
 
+/**
+ * The one detail page of New Customize (desktop and Portal): the item's logo,
+ * title and type, publisher and actions on the title row, its description,
+ * then facts in a fixed order, Works with, Contents, Settings, Docs and
+ * Related. Entities fill slots; none draws its own header.
+ */
 export function CapabilityDetailLayout({
   logo,
   title,
@@ -97,7 +148,9 @@ export function CapabilityDetailLayout({
   includeHostRelated = true,
   dataTestId = 'capability-detail',
 }: CapabilityDetailLayoutProps): JSX.Element {
+  // A page shell's own actions (Share, its ⋯ rows) join this title row.
   const shellActions = useDetailHeaderActionsClaim();
+  // Named keys, so a row that appears late doesn't take another's state.
   const listed = facts
     ? (
         [
@@ -137,6 +190,7 @@ export function CapabilityDetailLayout({
               </Heading>
               {present(publisher) && (
                 <p
+                  // A publisher can be a person ("Shared by X").
                   className={`truncate text-xs fg-secondary ${REPLAY_BLOCK_CLASS}`}
                   data-testid={`${dataTestId}-publisher`}
                 >
@@ -205,6 +259,7 @@ function present(node: ReactNode): boolean {
   return node !== undefined && node !== null && node !== false && node !== '';
 }
 
+/** Three lines, then "Show more"; the toggle shows only when text overflows. */
 export function ClampedDescription({
   text,
   testId,
@@ -217,6 +272,7 @@ export function ClampedDescription({
   const ref = useRef<HTMLParagraphElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [overflows, setOverflows] = useState(false);
+  // Another item's description opens clamped again.
   const [shownText, setShownText] = useState(text);
   if (shownText !== text) {
     setShownText(text);
@@ -256,6 +312,11 @@ export function ClampedDescription({
   );
 }
 
+/**
+ * One update state, for the Version row of every entity (skill, plugin,
+ * automation): `available` (the icon updates), `current` or `unknown` (the
+ * icon checks, where the host can), and `checking` or `applying` (it spins).
+ */
 export type DetailUpdateState =
   | 'available'
   | 'current'
@@ -263,16 +324,24 @@ export type DetailUpdateState =
   | 'checking'
   | 'applying';
 
+/** An update state for the Version row; omit actions when unsupported. */
 export interface DetailVersionUpdate {
   readonly version?: string;
+  /** Defaults to `available`, the only state before there was a status. */
   readonly state?: DetailUpdateState;
+  /** "Checked 5m ago", from a host that knows when its check ran. */
   readonly checked?: string;
   readonly busy?: boolean;
+  /** Applies the available update. */
   readonly run?: () => void;
+  /** Looks for an update. */
   readonly check?: () => void;
+  /** The last update's failure, said on this row. */
   readonly error?: string;
+  /** A failure with its tone and the row's "Try again"; wins as `error` does. */
   readonly failure?: {
     readonly text: string;
+    /** A diagnostic that may name the item: kept under replay's block. */
     readonly detail?: string;
     readonly tone?: 'failed' | 'attention';
     readonly retry?: {
@@ -281,10 +350,16 @@ export interface DetailVersionUpdate {
       readonly disabled: boolean;
     };
   };
+  /** Why it can't be updated here, said after the state. */
   readonly note?: string;
+  /**
+   * The version is file content (a SKILL.md's frontmatter): session replay
+   * keeps a placeholder for it.
+   */
   readonly versionReplay?: 'block';
 }
 
+/** What each state says, and its icon's accessible name (never the item's). */
 const UPDATE_STATE_PARTS: Record<
   DetailUpdateState,
   {
@@ -309,16 +384,23 @@ const UPDATE_STATE_PARTS: Record<
   applying: { text: 'Updating…', label: 'Updating…', working: true },
 };
 
+/**
+ * "Version 1.1.1 · ✓ Up to date ↻": the one place every entity says whether
+ * it is current, with a reload icon that checks or updates. With the flag
+ * off it is the older "Version 1.1.1 · ↻ Update available · Update" row.
+ */
 export function DetailVersionUpdateFact({
   update,
   name,
   testId = 'detail-version-update',
 }: {
   readonly update: DetailVersionUpdate;
+  /** The flag-off row's Update name; New Customize never names the item. */
   readonly name?: string;
   readonly testId?: string;
 }): JSX.Element {
   const marks = useItemStateMarks();
+  // `busy` is the older callers' way of saying the state's work runs.
   const idle = update.state ?? 'available';
   const state: DetailUpdateState =
     !update.busy || idle === 'checking' || idle === 'applying'
@@ -333,6 +415,7 @@ export function DetailVersionUpdateFact({
       : state === 'current' || state === 'unknown'
         ? update.check
         : undefined;
+  // No icon for a caller with nothing to run.
   const showIcon =
     action !== undefined ||
     (working && (update.run !== undefined || update.check !== undefined));
@@ -373,6 +456,7 @@ export function DetailVersionUpdateFact({
         )}
         {marks && (
           <>
+            {/* A failure wins over every state, beside the same icon. */}
             {failure ? (
               <DetailFactError
                 error={failure.text}
@@ -385,6 +469,7 @@ export function DetailVersionUpdateFact({
                 role="status"
                 className="inline-flex min-w-0 items-center gap-1.5"
               >
+                {/* The icon after an available update is its own glyph. */}
                 {mark && !(showIcon && state === 'available') && (
                   <ItemStateMark tone={mark} />
                 )}
@@ -392,6 +477,8 @@ export function DetailVersionUpdateFact({
               </span>
             )}
             {showIcon && (
+              // One tree for every state, so the focused control survives
+              // its click: busy is `aria-disabled` (focusable, runs nothing).
               <Tooltip label={label} suppressed={working}>
                 <Button
                   iconOnly
@@ -444,15 +531,27 @@ export function DetailVersionUpdateFact({
   );
 }
 
+/**
+ * A fact row's failure: "⚠ reason", plain text with a colored icon.
+ *
+ * The one place a Customize failure meets session replay. Without `detail`,
+ * `error` may be a caught message that quotes paths or command output, so
+ * replay blocks it, tooltip included, as `ErrorBanner` does by default. With
+ * `detail`, `error` is fixed copy and only `detail` is blocked. Pass raw text
+ * nowhere else on the row.
+ */
 export function DetailFactError({
   error,
   detail,
   testId,
   tone = 'failed',
 }: {
+  /** Fixed copy when `detail` is set; otherwise blocked from replay. */
   readonly error: string;
+  /** After the reason, under replay's block; never in the tooltip. */
   readonly detail?: string;
   readonly testId?: string;
+  /** Red when it failed; amber when a retry or another step may fix it. */
   readonly tone?: 'failed' | 'attention';
 }): JSX.Element {
   return (
@@ -462,6 +561,8 @@ export function DetailFactError({
       data-testid={testId}
     >
       <ItemStateMark tone={tone === 'failed' ? 'failed' : 'sign-in'} />
+      {/* A diagnostic wraps so a long path stays readable: it can't go in a
+          tooltip, which replay could record. */}
       <span
         className={
           detail ? 'min-w-0 break-words' : `truncate ${REPLAY_BLOCK_CLASS}`
@@ -480,6 +581,7 @@ export function DetailFactError({
   );
 }
 
+/** The Website row: the site's host name, opening it in the browser. */
 export function DetailWebsiteFact({
   href,
   testId = 'detail-website',
@@ -496,6 +598,7 @@ export function DetailWebsiteFact({
   );
 }
 
+/** A URL's host without "www.", or "Website" when it doesn't parse. */
 export function detailWebsiteHost(href: string): string {
   try {
     return new URL(href).hostname.replace(/^www\./, '');

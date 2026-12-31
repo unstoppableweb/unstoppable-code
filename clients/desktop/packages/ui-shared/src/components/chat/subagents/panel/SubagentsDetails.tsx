@@ -67,22 +67,39 @@ import {
 import { Fact, FactList } from '../../../../primitives/FactList';
 import { Heading } from '../../../../primitives/Heading';
 
+/** Shared callback and content props for the inspector and bottom drawer. */
 export interface SubagentsDetailsProps {
+  /** Complete source tree, used to show ancestry and started tasks. */
   readonly tree: SubagentTree;
+  /** The selected task. */
   readonly node: SubagentNode;
+  /** Whether the host exposes workspace and change details here. */
   readonly showWorkspaceDetails: boolean;
+  /** Optional authorized totals for this task. */
   readonly changeTotals?: SubagentChangeTotals;
+  /** Open this task's chat. */
   readonly onOpenChat: (node: SubagentNode) => void;
+  /** Focus this task in the tree, when it has children. */
   readonly onFocus?: (node: SubagentNode) => void;
+  /** Show the host's worktree changes view when workspace details are enabled. */
   readonly onShowChanges?: (node: SubagentNode) => void;
+  /** Stop this live managed task and its descendants. */
   readonly onStop?: (node: SubagentNode) => void;
+  /** Open this workflow run in the host's workflow view. */
   readonly onOpenWorkflow?: (run: SubagentNode) => void;
+  /** Stop this live workflow run in the host. */
   readonly onStopWorkflow?: (run: SubagentNode) => void;
+  /** Whether the Stop workflow request is currently in flight. */
   readonly stoppingWorkflow?: boolean;
+  /** Reason returned by the host after a refused Stop workflow. */
   readonly stopWorkflowError?: string;
+  /** Current clock for elapsed workflow run time. */
   readonly now?: number;
+  /** Whether the Stop request is currently in flight. */
   readonly stopping?: boolean;
+  /** Reason returned by the host after a refused Stop. */
   readonly stopError?: string;
+  /** Dismiss the detail surface. */
   readonly onClose: () => void;
 }
 
@@ -233,6 +250,7 @@ function SubagentsTaskDetailsBody({
         </Fact>
         <Fact label={SUBAGENTS_INSPECTOR_STARTED}>
           {children.length > 0 ? (
+            // Child task titles stay out of session replay (CAN-9507).
             <span className={REPLAY_MASK_CLASS}>{children.join(', ')}</span>
           ) : (
             SUBAGENTS_INSPECTOR_STARTED_NONE_CLASSIC
@@ -440,6 +458,7 @@ function SubagentsDetailsBody(props: SubagentsDetailsProps): JSX.Element {
   return <SubagentsTaskDetailsBody {...props} />;
 }
 
+/** Wide-panel detail column displayed beside the tree or list. */
 export function SubagentsInspector(props: SubagentsDetailsProps): JSX.Element {
   return (
     <aside
@@ -451,6 +470,7 @@ export function SubagentsInspector(props: SubagentsDetailsProps): JSX.Element {
   );
 }
 
+/** Narrow-panel detail drawer; canvas mode clears its zoom controls. */
 export function SubagentsDrawer({
   over,
   ...props

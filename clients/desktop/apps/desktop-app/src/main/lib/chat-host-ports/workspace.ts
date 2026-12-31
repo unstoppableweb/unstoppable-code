@@ -11,6 +11,10 @@ import * as paths from '../paths';
 import * as resolveWorktree from '../resolve-worktree';
 import * as workspacePersistence from '../workspace-persistence';
 
+// Each member looks the desktop export up on every call, so old-path
+// jest.mock and jest.spyOn keep working after a consumer moves.
+// `refreshWorkEntrySummaryStamp` stays a dynamic import so cowork-work-entries
+// is never loaded eagerly when the workspace port installer loads.
 export const workspacePort: WorkspacePort = {
   toArchivedChatSummary: (...args) =>
     chatArchives.toArchivedChatSummary(...args),
@@ -33,10 +37,13 @@ export const workspacePort: WorkspacePort = {
     codeReviewAdmission.noteCodeReviewNamespaceEffect(...args),
   ensureCodeReviewNamespaceQualification: (...args) =>
     codeReviewAdmission.ensureCodeReviewNamespaceQualification(...args),
+  // Destructured so the lazy import binds only this non-writer export
+  // (CAN-4727's Work Entry writer-caller ratchet).
   refreshWorkEntrySummaryStamp: (...args) =>
     import('../cowork-work-entries').then(({ refreshWorkEntrySummaryStamp }) =>
       refreshWorkEntrySummaryStamp(...args),
     ),
+  // Zero-copy pass-through of the host's W5 worktree rows (CAN-9199 Q1).
   readWorkspaceWorktreesDetailed: (...args) =>
     workspacePersistence.readWorkspaceWorktreesDetailed(...args),
 };
@@ -60,6 +67,7 @@ type PortWorktreeListResult = Awaited<
   ReturnType<Port<'readWorkspaceWorktreesDetailed'>>
 >;
 
+// The port's structural types must stay aligned with the host originals.
 export type WorkspacePortTypesMatchTheHost = [
   Same<Port<'getDataDir'>, typeof paths.getDataDir>,
   Same<Port<'getWorktreeDir'>, typeof paths.getWorktreeDir>,

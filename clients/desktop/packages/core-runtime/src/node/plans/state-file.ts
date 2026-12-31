@@ -3,8 +3,22 @@ import { mkdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, sep } from 'node:path';
 import { renameReplacing } from '../rename-replacing';
 
+/*
+ * The v1 tracked-plans state file of one worktree (CAN-4165). Electron main
+ * is its only writer: the host resolves the file's path with its canonical
+ * helper, and every read-modify-write in the process runs under this
+ * module's lock and replaces the file by atomic rename, so a crash mid-write
+ * leaves the previous file whole. The core.plan engine takes these over
+ * unchanged; daemon placement waits on the store's qualification (CAN-4478)
+ * and CAN-5092.
+ */
+
 const writeLocks = new Map<string, Promise<void>>();
 
+/**
+ * Serializes read-modify-write cycles on one state file in this process.
+ * Holders must not take the same path's lock again: it is not re-entrant.
+ */
 export async function withPlanStateLock<T>(
   statePath: string,
   fn: () => Promise<T>,
@@ -27,6 +41,7 @@ export async function withPlanStateLock<T>(
 }
 
 function errnoCodeOf(error: unknown): string | undefined {
+  // Not `instanceof Error`: fs errors can come from another realm.
   if (typeof error !== 'object' || error === null || !('code' in error)) {
     return undefined;
   }
@@ -45,10 +60,15 @@ function defaultSleep(ms: number): Promise<void> {
 
 function effectivePlatform(platform: string | null | undefined): string | null {
   if (platform !== undefined) return platform;
+  // packages/core-runtime cannot read process.platform directly
+  // (check:platform-boundary); infer win32 from node:path's host separator
+  // for callers that omit an explicit platform so POSIX fails fast.
   return sep === '\\' ? 'win32' : null;
 }
 
+/** Options for tracked-plan state reads (primarily for testing). */
 export interface PlanStateReadOptions {
+  /** Host platform; defaults to `'win32'` on Windows hosts and `null` on POSIX. */
   readonly platform?: string | null;
   readonly readFile?: (
     path: string,
@@ -57,12 +77,15 @@ export interface PlanStateReadOptions {
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
+/** Options for durable tracked-plan state writes (primarily for testing). */
 export interface PlanStateWriteOptions {
+  /** Host platform; defaults to `'win32'` on Windows hosts and `null` on POSIX. */
   readonly platform?: string | null;
   readonly rename?: (from: string, to: string) => Promise<void>;
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
+/** The raw state text, or null before the first write. */
 export async function readPlanStateText(
   statePath: string,
   options?: PlanStateReadOptions,
@@ -77,6 +100,9 @@ export async function readPlanStateText(
       if (isMissingFile(error)) return null;
       const code = errnoCodeOf(error);
       const wait = isWin32 ? READ_RETRY_DELAYS_MS[attempt] : undefined;
+      // On Windows, reading a target while a concurrent replacing rename or
+      // scanner holds it can transiently fail with EPERM (STATUS_DELETE_PENDING)
+      // or EBUSY (ERROR_SHARING_VIOLATION). Never retry on POSIX or on EACCES.
       if (wait === undefined || (code !== 'EPERM' && code !== 'EBUSY')) {
         throw error;
       }
@@ -85,10 +111,21 @@ export async function readPlanStateText(
   }
 }
 
+/**
+ * Only the trusted desktop creates this empty, single-use staging file.
+ * The daemon can publish by renaming it, main can revoke by unlinking it.
+ * Both operations consume the same name atomically, even across processes.
+ */
 export function planRefreshStage(dataRoot: string, token: string): string {
   return join(dataRoot, `.plan-refresh-${token}.tmp`);
 }
 
+/**
+ * Replaces the state file atomically through a temporary file. A
+ * reader sees the previous file or this one, never a part of either.
+ * Retries transient Windows sharing violations (`EPERM`/`EBUSY`/`EACCES`)
+ * during the replacing rename via `renameReplacing`.
+ */
 export async function writePlanStateText(
   statePath: string,
   content: string,
@@ -101,6 +138,8 @@ export async function writePlanStateText(
     reservedStage ??
     join(directory, `.${basename(statePath)}.${randomUUID()}.tmp`);
   try {
+    // Never re-create a revoked stage. Even a descriptor opened before
+    // revocation cannot put its unlinked file back under this name.
     await writeFile(tempPath, content, {
       encoding: 'utf8',
       flag: reservedStage ? 'r+' : 'w',
@@ -116,6 +155,7 @@ export async function writePlanStateText(
   }
 }
 
+/** Removes the state file; a missing file is already removed. */
 export async function removePlanState(statePath: string): Promise<void> {
   await rm(statePath, { force: true });
 }

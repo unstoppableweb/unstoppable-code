@@ -42,13 +42,27 @@ import {
   type PullRequestProgressModel,
 } from './PullRequestProgressTooltip';
 
+/**
+ * The header's PR actions for a host that speaks the Portal vocabulary
+ * (REG-3025): the web cloud worktree today. Its server decides the action
+ * state (`RemoteControlWorktreePrActionsState`) and reads the PR
+ * (`RemoteControlPrStatus`); these map both onto the shared facts and the user's
+ * request back onto a `pr.action` payload.
+ *
+ * A host that acts on every repository of a multi-repo worktree, as desktop's
+ * header does (REG-3023), opts in with `repos`: every repository's row, the
+ * root first. Without it the facts and payloads are one repository's.
+ */
+
 type RemoteControlActionsRepo =
   RemoteControlWorktreePrActionsState['repos'][number];
 
+/** The opt-in: every repository's row, the root first. */
 interface RemoteControlRepositoriesOption {
   readonly repos?: readonly RemoteControlActionsRepo[];
 }
 
+/** The rows of a multi-repo worktree whose host opted in, else null. */
 function multiRepoRows(
   options: RemoteControlRepositoriesOption,
 ): readonly RemoteControlActionsRepo[] | null {
@@ -57,10 +71,14 @@ function multiRepoRows(
     : null;
 }
 
+/** One worktree's PR action state as a Portal host holds it. */
 export interface RemoteControlPullRequestActionsRow {
   readonly repo: RemoteControlActionsRepo | null;
+  /** The action in flight, with what the user asked for. */
   readonly pendingPayload: RemoteControlPrActionPayload | null;
+  /** The steps the pending action runs, decided when it was asked for. */
   readonly plannedSteps: readonly (RemoteControlPullRequestStep | 'create')[];
+  /** The step the server reports the pending action on (or about to start). */
   readonly pendingStep: RemoteControlPullRequestStep | 'create' | null;
   readonly cancellationRequested: boolean;
 }
@@ -92,6 +110,11 @@ function tooltipOf(
   };
 }
 
+/**
+ * The repository's PR from a Portal status, or null without one. One
+ * repository falls back to the status's first entry; a repository of a
+ * multi-repo worktree (`exact`) never reads another's PR.
+ */
 function remoteControlPr(
   repo: RemoteControlActionsRepo,
   prStatus: RemoteControlPrStatus | undefined,
@@ -116,8 +139,10 @@ function remoteControlPr(
     checkStatus,
     checkDetails: section.checkDetails,
     readyToMerge: raw.mergeReady === true,
+    // The Portal status carries no merge queue entry yet.
     inMergeQueue: false,
     hasConflicts: raw.hasConflicts === true,
+    // Unknown thread state warns, as on desktop.
     reviewThreadsWarning: unresolved === undefined || unresolved > 0,
     mergeRoute: 'direct',
     reviewStatus: section.reviewStatus,
@@ -125,6 +150,7 @@ function remoteControlPr(
   };
 }
 
+/** One Portal repository's git facts. */
 function remoteControlBranchFacts(
   repo: RemoteControlActionsRepo,
 ): PullRequestBranchFacts {
@@ -134,6 +160,7 @@ function remoteControlBranchFacts(
     repoId: repo.repoId,
     commitsAhead,
     hasUncommittedChanges: repo.dirty === true,
+    // An unpublished branch's own commits have not been pushed either.
     hasUnpushedCommits: ahead > 0 || (repo.published === false && commitsAhead),
     hasUnpulledCommits: (repo.behind ?? 0) > 0,
     hasRemoteTrackingBranch: repo.published === true,
@@ -141,6 +168,10 @@ function remoteControlBranchFacts(
   };
 }
 
+/**
+ * The shared facts for one Portal worktree row: its one repository, or every
+ * repository of a multi-repo worktree when the host opts in with `repos`.
+ */
 export function remoteControlPullRequestActionsFacts(
   repo: RemoteControlActionsRepo,
   prStatus: RemoteControlPrStatus | undefined,
@@ -149,6 +180,8 @@ export function remoteControlPullRequestActionsFacts(
   } = {},
 ): PullRequestActionsFacts {
   const rows = multiRepoRows(options);
+  // Splitting needs the desktop's diff-size eligibility; a Portal host
+  // does not offer it.
   const host = { splitPr: null, agentHelpers: options.agentHelpers === true };
   if (rows === null) {
     return {
@@ -174,6 +207,7 @@ export function remoteControlPullRequestActionsFacts(
       repoName: row.repoName,
       pr: remoteControlPr(row, prStatus, true),
     })),
+    // The aggregate across repositories, as desktop's header reads it.
     worktree: {
       repoId: repo.repoId,
       commitsAhead: any('commitsAhead'),
@@ -188,6 +222,7 @@ export function remoteControlPullRequestActionsFacts(
   };
 }
 
+/** The repositories a branch-sync action applies to, by their own state. */
 const BRANCH_SYNC_APPLIES: Readonly<
   Record<BranchSyncAction, (branch: PullRequestBranchFacts) => boolean>
 > = {
@@ -198,6 +233,7 @@ const BRANCH_SYNC_APPLIES: Readonly<
   pull: repoRequiresPull,
 };
 
+/** Whether a repository's PR is open and ready to merge (the plan's rule). */
 function readyToMerge(pr: PullRequestActionsPr | null): boolean {
   return (
     pr !== null &&
@@ -206,6 +242,13 @@ function readyToMerge(pr: PullRequestActionsPr | null): boolean {
   );
 }
 
+/**
+ * The repository whose PR Merge acts on: the row's own, or with the
+ * multi-repo opt-in the first ready PR whose review threads warn, else the
+ * first ready one. One click merges that one PR, the one the merge question
+ * names (desktop's single-PR path; its multi-PR selection dialog has no
+ * Portal equivalent). Null when no PR is ready.
+ */
 export function remoteControlPullRequestMergeRepo(
   repo: RemoteControlActionsRepo,
   prStatus: RemoteControlPrStatus | undefined,
@@ -222,6 +265,7 @@ export function remoteControlPullRequestMergeRepo(
   );
 }
 
+/** The branch-sync action a pending payload is, if any. */
 function branchSyncOf(
   payload: RemoteControlPrActionPayload,
 ): BranchSyncAction | null {
@@ -240,6 +284,11 @@ function branchSyncOf(
   }
 }
 
+/**
+ * What the row is running. A Portal merge is one GitHub call with no git
+ * operation behind it, so it offers no cancel; nor does Create PR once its
+ * own create call runs (every step before it stops at a boundary).
+ */
 export function remoteControlPullRequestActivity(
   row: Pick<
     RemoteControlPullRequestActionsRow,
@@ -270,6 +319,11 @@ const STEP_LABEL: Readonly<
   create: PR_PHASE_LABELS.creating_pr,
 };
 
+/**
+ * The progress checklist for a running action, or null while it is idle
+ * or the target is not the action that runs. Steps before the one the
+ * server reports are done; once the git steps are done, opening the PR is.
+ */
 export function remoteControlPullRequestProgress(
   target: PullRequestProgressTarget,
   row: RemoteControlPullRequestActionsRow,
@@ -300,6 +354,7 @@ export function remoteControlPullRequestProgress(
   return { steps, badge: { label: 'In progress', tone: 'progress' } };
 }
 
+/** The `merge` payload for one repository's PR, or null without one. */
 function mergePayload(
   base: Omit<RemoteControlPrActionPayload, 'action'>,
   repo: RemoteControlActionsRepo,
@@ -308,6 +363,7 @@ function mergePayload(
   return typeof pr?.number === 'number' && pr.baseRefName !== undefined
     ? {
         ...base,
+        // GitHub's PR head the user saw, not the sandbox's head.
         ...(typeof repo.prHeadSha === 'string'
           ? { expectedHeadSha: repo.prHeadSha }
           : {}),
@@ -319,6 +375,17 @@ function mergePayload(
     : null;
 }
 
+/**
+ * The `pr.action` payload for what the user asked, pinned to what they saw:
+ * the head always, the branches to create from, and the PR to merge or
+ * align with. Null for a request the Portal host does not run.
+ *
+ * With the multi-repo opt-in (`repos`), the payload names every repository it
+ * acts on in `repoIds`, as desktop's header does: Create PR the ones the plan
+ * chose, and a branch-sync action each repository whose state calls for it.
+ * Merge names the one PR `remoteControlPullRequestMergeRepo` picks. Aligning the
+ * base stays the root's.
+ */
 export function remoteControlPullRequestActionPayload(
   request:
     | PullRequestActionRequest

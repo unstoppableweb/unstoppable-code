@@ -24,6 +24,7 @@ import {
   isWriteSecretsFileToolName,
 } from './secret-use-display';
 
+/** The kinds of agent step a plain-words summary counts. */
 export type StepKind =
   | 'thinking'
   | 'search'
@@ -39,8 +40,10 @@ export type StepKind =
   | 'secrets'
   | 'other';
 
+/** A plan write whose result does not establish successful execution. */
 export type PlanWriteStatus = 'pending' | 'failed' | 'interrupted';
 type StepPhraseKind = StepKind | PlanWriteStatus;
+/** One kind of step and how many, with a plan write's unsettled status. */
 export type StepCount = readonly [StepKind, number, PlanWriteStatus?];
 
 const PLAN_STATUS_PHRASES: Record<PlanWriteStatus, (count: number) => string> =
@@ -58,6 +61,10 @@ function timesSuffix(count: number): string {
   return count === 1 ? '' : ` ${count} times`;
 }
 
+/**
+ * The one phrase table for counted steps: a finished turn's header (its hover
+ * words and accessible name) and every run line say a step the same way.
+ */
 const STEP_PHRASES: Record<StepPhraseKind, (count: number) => string> = {
   ...PLAN_STATUS_PHRASES,
   thinking: () => 'thought',
@@ -68,6 +75,7 @@ const STEP_PHRASES: Record<StepPhraseKind, (count: number) => string> = {
     count === 1 ? 'wrote a plan' : `wrote the plan ${count} times`,
   command: (count) => `ran ${countOf(count, 'command', 'commands')}`,
   graph: () => 'checked the code graph',
+  // A web search and a page fetch alike.
   web: () => 'used the web',
   tasks: () => 'updated the task list',
   agent: (count) => `ran ${countOf(count, 'agent', 'agents')}`,
@@ -77,6 +85,12 @@ const STEP_PHRASES: Record<StepPhraseKind, (count: number) => string> = {
   other: (count) => `used ${countOf(count, 'tool', 'tools')}`,
 };
 
+/**
+ * Plain-words summary of agent steps, kinds in the order given: "Searched 3
+ * times, read 4 files, checked the code graph". Thinking only shows when the
+ * steps did nothing else ("Thought"). Run lines, live step groups and
+ * finished turns' headers read the same way on every host.
+ */
 export function describeStepCounts(counts: Iterable<StepCount>): string {
   const merged = new Map<StepPhraseKind, number>();
   for (const [kind, count, status] of counts) {
@@ -112,6 +126,11 @@ const STEP_KIND_PHRASES: Record<StepPhraseKind, (count: number) => string> = {
   other: (count) => oneOrMany(count, 'used a tool', 'used tools'),
 };
 
+/**
+ * The clean chat look's summary of a run of steps: what was done, without
+ * counting it, like "Ran commands, read a file, searched the code". Thinking
+ * only shows when the run did nothing else ("Thought").
+ */
 export function describeStepKinds(counts: Iterable<StepCount>): string {
   const merged = new Map<StepPhraseKind, number>();
   for (const [kind, count, status] of counts) {
@@ -125,6 +144,7 @@ export function describeStepKinds(counts: Iterable<StepCount>): string {
   return sentence.charAt(0).toUpperCase() + sentence.slice(1);
 }
 
+/** The kind of step a tool family's call counts as. */
 export function stepKindOfToolFamily(
   family: RemoteControlChatToolFamily,
 ): StepKind {
@@ -153,6 +173,13 @@ export function stepKindOfToolFamily(
   }
 }
 
+/**
+ * The kind of step one tool call counts as. A Write to the plan file
+ * (`.claude/plans/<name>.md`) reads "wrote plan" rather than as a project
+ * edit; the path convention names the artifact, not the turn's mode, and an
+ * input too broken to read stays an ordinary edit. Hosts pass their own
+ * tool name, family and input, as their transcript carries them.
+ */
 export function stepKindOfToolCall({
   toolName,
   family,
@@ -164,11 +191,13 @@ export function stepKindOfToolCall({
 }): StepKind {
   if (isPlanFileWrite(toolName, input)) return 'plan';
   if (isRequestSecretsToolName(toolName)) return 'secrets';
+  // Using secrets reads as what it is: a command run, or a file written.
   if (isRunWithSecretsToolName(toolName)) return 'command';
   if (isWriteSecretsFileToolName(toolName)) return 'edit';
   return stepKindOfToolFamily(family);
 }
 
+/** The icon a step row of this kind leads with. */
 export function stepKindIcon(kind: StepKind): JSX.Element {
   switch (kind) {
     case 'thinking':

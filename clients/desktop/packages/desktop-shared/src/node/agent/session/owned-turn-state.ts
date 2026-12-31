@@ -13,6 +13,7 @@ import {
 
 export type { OwnedTurnState };
 
+/** `getSession` is read per call, so it may close over a later declaration. */
 export function createOwnedTurnState(
   key: string,
   getSession: () => AgentSession,

@@ -4,10 +4,21 @@
  *  for license information.
  *
  *  Ported to Canopy from VS Code OSS src/vs/base/browser/ui/splitview/splitview.ts
- *  (commit c4632cac, 2026-06-30). Changed for Canopy: no `const enum`, `any`,
- *  `namespace` or non-null assertions; `.monaco-split-view2` is
- *  `.canopy-split-view`; native scrolling replaces SmoothScrollableElement; and
- *  view errors go to the host's panel error sink, once per view.
+ *  (commit c4632cac, 2026-06-30), adapted to Canopy lint rules:
+ *  - `const enum` -> `enum`, no `any` casts, no non-null assertions, no
+ *    `namespace` (the `Sizing` namespace becomes a const object merged with
+ *    the `Sizing` union type).
+ *  - `.monaco-split-view2` -> `.canopy-split-view` (all other class names
+ *    unchanged).
+ *  - The custom `SmoothScrollableElement`/`Scrollable` overflow machinery is
+ *    replaced by the native scrolling of `.split-view-container`;
+ *    `onDidScroll` is an `Event<void>` fired from native scroll events and
+ *    the `scrollbarVisibility` option is dropped.
+ *  - `ISplitViewStyles.separatorBorder` is a CSS color string instead of the
+ *    upstream `Color` class.
+ *  - View `layout`/`setVisible` errors are contained and go to the host's
+ *    panel error sink, once per view (upstream logs them via
+ *    `console.error`, which Canopy lint forbids).
  *--------------------------------------------------------------------------------------------*/
 
 import { pushToEnd, pushToStart, range } from './arrays';
@@ -30,11 +41,21 @@ import {
   SashState,
 } from './sash';
 
+/**
+ * Marks a view that is shown (panels.css hides the others). Not a bare
+ * `visible`: that is Tailwind's `visibility: visible` utility, which showed
+ * every panel through a hidden ancestor, such as the main window while
+ * Settings covers it.
+ */
 const VIEW_VISIBLE_CLASS = 'split-view-view-visible';
 
 export { Orientation } from './sash';
 
 export interface ISplitViewStyles {
+  /**
+   * A CSS color for the separator border, or `undefined`/`'transparent'` for
+   * no visible separator.
+   */
   readonly separatorBorder?: string;
 }
 
@@ -46,41 +67,125 @@ export enum LayoutPriority {
   High,
 }
 
+/**
+ * The interface to implement for views within a {@link SplitView}.
+ *
+ * An optional {@link TLayoutContext layout context type} may be used in order to
+ * pass along layout contextual data from the {@link SplitView.layout} method down
+ * to each view's {@link IView.layout} calls.
+ */
 export interface IView<TLayoutContext = undefined> {
+  /**
+   * The DOM element for this view.
+   */
   readonly element: HTMLElement;
 
+  /**
+   * A minimum size for this view.
+   *
+   * @remarks If none, set it to `0`.
+   */
   readonly minimumSize: number;
 
+  /**
+   * A maximum size for this view.
+   *
+   * @remarks If none, set it to `Number.POSITIVE_INFINITY`.
+   */
   readonly maximumSize: number;
 
+  /**
+   * The priority of the view when the {@link SplitView.resize layout} algorithm
+   * runs. Views with higher priority will be resized first.
+   *
+   * @remarks Only used when `proportionalLayout` is false.
+   */
   readonly priority?: LayoutPriority;
 
+  /**
+   * If the {@link SplitView} supports {@link ISplitViewOptions.proportionalLayout proportional layout},
+   * this property allows for finer control over the proportional layout algorithm, per view.
+   *
+   * @defaultValue `true`
+   */
   readonly proportionalLayout?: boolean;
 
+  /**
+   * Whether the view will snap whenever the user reaches its minimum size or
+   * attempts to grow it beyond the minimum size.
+   *
+   * @defaultValue `false`
+   */
   readonly snap?: boolean;
 
+  /**
+   * View instances are supposed to fire the {@link IView.onDidChange} event whenever
+   * any of the constraint properties have changed:
+   *
+   * - {@link IView.minimumSize}
+   * - {@link IView.maximumSize}
+   * - {@link IView.priority}
+   * - {@link IView.snap}
+   *
+   * The SplitView will relayout whenever that happens. The event can optionally emit
+   * the view's preferred size for that relayout.
+   */
   readonly onDidChange: Event<number | undefined>;
 
+  /**
+   * This will be called by the {@link SplitView} during layout. A view meant to
+   * pass along the layout information down to its descendants.
+   *
+   * @param size The size of this view, in pixels.
+   * @param offset The offset of this view, relative to the start of the {@link SplitView}.
+   * @param context The optional {@link IView layout context} passed to {@link SplitView.layout}.
+   */
   layout(
     size: number,
     offset: number,
     context: TLayoutContext | undefined,
   ): void;
 
+  /**
+   * This will be called by the {@link SplitView} whenever this view is made
+   * visible or hidden.
+   *
+   * @param visible Whether the view becomes visible.
+   */
   setVisible?(visible: boolean): void;
 }
 
+/**
+ * A descriptor for a {@link SplitView} instance.
+ */
 export interface ISplitViewDescriptor<
   TLayoutContext = undefined,
   TView extends IView<TLayoutContext> = IView<TLayoutContext>,
 > {
+  /**
+   * The layout size of the {@link SplitView}.
+   */
   readonly size: number;
 
+  /**
+   * Descriptors for each {@link IView view}.
+   */
   readonly views: {
+    /**
+     * Whether the {@link IView view} is visible.
+     *
+     * @defaultValue `true`
+     */
     readonly visible?: boolean;
 
+    /**
+     * The size of the {@link IView view}.
+     */
     readonly size: number;
 
+    /**
+     * The {@link IView view} instance.
+     */
     readonly view: TView;
   }[];
 }
@@ -89,16 +194,39 @@ export interface ISplitViewOptions<
   TLayoutContext = undefined,
   TView extends IView<TLayoutContext> = IView<TLayoutContext>,
 > {
+  /**
+   * Which axis the views align on.
+   *
+   * @defaultValue `Orientation.VERTICAL`
+   */
   readonly orientation?: Orientation;
 
+  /**
+   * Styles overriding the {@link defaultStyles default ones}.
+   */
   readonly styles?: ISplitViewStyles;
 
+  /**
+   * Make Alt-drag the default drag operation.
+   */
   readonly inverseAltBehavior?: boolean;
 
+  /**
+   * Resize each view proportionally when resizing the SplitView.
+   *
+   * @defaultValue `true`
+   */
   readonly proportionalLayout?: boolean;
 
+  /**
+   * An initial description of this {@link SplitView} instance, allowing
+   * to initialze all views within the ctor.
+   */
   readonly descriptor?: ISplitViewDescriptor<TLayoutContext, TView>;
 
+  /**
+   * Override the orthogonal size of sashes.
+   */
   readonly getSashOrthogonalSize?: () => number;
 }
 
@@ -138,6 +266,7 @@ abstract class ViewItem<TLayoutContext, TView extends IView<TLayoutContext>> {
     }
 
     if (visible) {
+      // `_cachedVisibleSize` is always a number when the view is hidden.
       if (typeof this._cachedVisibleSize === 'number') {
         this.size = clamp(
           this._cachedVisibleSize,
@@ -156,6 +285,7 @@ abstract class ViewItem<TLayoutContext, TView extends IView<TLayoutContext>> {
     try {
       this.view.setVisible?.(visible);
     } catch (error) {
+      // A throwing view must not break the split view.
       reportPanelError(this.view, error);
     }
   }
@@ -214,6 +344,7 @@ abstract class ViewItem<TLayoutContext, TView extends IView<TLayoutContext>> {
     try {
       this.view.layout(this.size, offset, layoutContext);
     } catch (error) {
+      // A throwing view must not break the split view.
       reportPanelError(this.view, error);
     }
   }
@@ -274,27 +405,66 @@ enum State {
   Busy,
 }
 
+/**
+ * When adding or removing views, uniformly distribute the entire split view space among
+ * all views.
+ */
 export type DistributeSizing = { type: 'distribute' };
 
+/**
+ * When adding a view, make space for it by reducing the size of another view,
+ * indexed by the provided `index`.
+ */
 export type SplitSizing = { type: 'split'; index: number };
 
+/**
+ * When adding a view, use DistributeSizing when all pre-existing views are
+ * distributed evenly, otherwise use SplitSizing.
+ */
 export type AutoSizing = { type: 'auto'; index: number };
 
+/**
+ * When adding or removing views, assume the view is invisible.
+ */
 export type InvisibleSizing = { type: 'invisible'; cachedVisibleSize: number };
 
+/**
+ * When adding or removing views, the sizing provides fine grained
+ * control over how other views get resized.
+ */
 export type Sizing =
   | DistributeSizing
   | SplitSizing
   | AutoSizing
   | InvisibleSizing;
 
+/**
+ * Constructors for the {@link Sizing} strategies. Upstream this is a
+ * `namespace` merged with the `Sizing` type; Canopy lint forbids namespaces,
+ * so it is a const object merged with the type instead.
+ */
 export const Sizing: {
+  /**
+   * When adding or removing views, distribute the delta space among
+   * all other views.
+   */
   readonly Distribute: DistributeSizing;
 
+  /**
+   * When adding or removing views, split the delta space with another
+   * specific view, indexed by the provided `index`.
+   */
   Split(index: number): SplitSizing;
 
+  /**
+   * When adding a view, use DistributeSizing when all pre-existing views are
+   * distributed evenly, otherwise use SplitSizing.
+   */
   Auto(index: number): AutoSizing;
 
+  /**
+   * When adding or removing views, assume the view is invisible.
+   */
   Invisible(cachedVisibleSize: number): InvisibleSizing;
 } = {
   Distribute: { type: 'distribute' },
@@ -309,12 +479,46 @@ export const Sizing: {
   },
 };
 
+/**
+ * The {@link SplitView} is the UI component which implements a one dimensional
+ * flex-like layout algorithm for a collection of {@link IView} instances, which
+ * are essentially HTMLElement instances with the following size constraints:
+ *
+ * - {@link IView.minimumSize}
+ * - {@link IView.maximumSize}
+ * - {@link IView.priority}
+ * - {@link IView.snap}
+ *
+ * In case the SplitView doesn't have enough size to fit all views, it will overflow
+ * its content with a scrollbar.
+ *
+ * In between each pair of views there will be a {@link Sash} allowing the user
+ * to resize the views, making sure the constraints are respected.
+ *
+ * An optional {@link TLayoutContext layout context type} may be used in order to
+ * pass along layout contextual data from the {@link SplitView.layout} method down
+ * to each view's {@link IView.layout} calls.
+ *
+ * Features:
+ * - Flex-like layout algorithm
+ * - Snap support
+ * - Orthogonal sash support, for corner sashes
+ * - View hide/show support
+ * - View swap/move support
+ * - Alt key modifier behavior, macOS style
+ */
 export class SplitView<
   TLayoutContext = undefined,
   TView extends IView<TLayoutContext> = IView<TLayoutContext>,
 > extends Disposable {
+  /**
+   * This {@link SplitView}'s orientation.
+   */
   readonly orientation: Orientation;
 
+  /**
+   * The DOM element representing this {@link SplitView}.
+   */
   readonly el: HTMLElement;
 
   private sashContainer: HTMLElement;
@@ -324,7 +528,7 @@ export class SplitView<
   private _contentSize = 0;
   private proportions: (number | undefined)[] | undefined = undefined;
   private viewItems: ViewItem<TLayoutContext, TView>[] = [];
-  sashItems: ISashItem[] = [];
+  sashItems: ISashItem[] = []; // used in tests
   private sashDragState: ISashDragState | undefined;
   private sashDragStartSizes: readonly number[] | undefined;
 
@@ -343,24 +547,45 @@ export class SplitView<
   private _startSnappingEnabled = true;
   private _endSnappingEnabled = true;
 
+  /**
+   * The sum of all views' sizes.
+   */
   get contentSize(): number {
     return this._contentSize;
   }
 
+  /**
+   * Fires whenever the user resizes a {@link Sash sash}.
+   */
   readonly onDidSashChange = this._onDidSashChange.event;
 
+  /**
+   * Fires whenever the user double clicks a {@link Sash sash}.
+   */
   readonly onDidSashReset = this._onDidSashReset.event;
 
+  /**
+   * Fires whenever the split view is scrolled.
+   */
   readonly onDidScroll: Event<void>;
 
+  /**
+   * The amount of views in this {@link SplitView}.
+   */
   get length(): number {
     return this.viewItems.length;
   }
 
+  /**
+   * The minimum size of this {@link SplitView}.
+   */
   get minimumSize(): number {
     return this.viewItems.reduce((r, item) => r + item.minimumSize, 0);
   }
 
+  /**
+   * The maximum size of this {@link SplitView}.
+   */
   get maximumSize(): number {
     return this.length === 0
       ? Number.POSITIVE_INFINITY
@@ -383,6 +608,11 @@ export class SplitView<
     return this._endSnappingEnabled;
   }
 
+  /**
+   * A reference to a sash, perpendicular to all sashes in this {@link SplitView},
+   * located at the left- or top-most side of the SplitView.
+   * Corner sashes will be created automatically at the intersections.
+   */
   set orthogonalStartSash(sash: Sash | undefined) {
     for (const sashItem of this.sashItems) {
       sashItem.sash.orthogonalStartSash = sash;
@@ -391,6 +621,11 @@ export class SplitView<
     this._orthogonalStartSash = sash;
   }
 
+  /**
+   * A reference to a sash, perpendicular to all sashes in this {@link SplitView},
+   * located at the right- or bottom-most side of the SplitView.
+   * Corner sashes will be created automatically at the intersections.
+   */
   set orthogonalEndSash(sash: Sash | undefined) {
     for (const sashItem of this.sashItems) {
       sashItem.sash.orthogonalEndSash = sash;
@@ -399,10 +634,16 @@ export class SplitView<
     this._orthogonalEndSash = sash;
   }
 
+  /**
+   * The internal sashes within this {@link SplitView}.
+   */
   get sashes(): readonly Sash[] {
     return this.sashItems.map((s) => s.sash);
   }
 
+  /**
+   * Enable/disable snapping at the beginning of this {@link SplitView}.
+   */
   set startSnappingEnabled(startSnappingEnabled: boolean) {
     if (this._startSnappingEnabled === startSnappingEnabled) {
       return;
@@ -412,6 +653,9 @@ export class SplitView<
     this.updateSashEnablement();
   }
 
+  /**
+   * Enable/disable snapping at the end of this {@link SplitView}.
+   */
   set endSnappingEnabled(endSnappingEnabled: boolean) {
     if (this._endSnappingEnabled === endSnappingEnabled) {
       return;
@@ -421,6 +665,9 @@ export class SplitView<
     this.updateSashEnablement();
   }
 
+  /**
+   * Create a new {@link SplitView} instance.
+   */
   constructor(
     container: HTMLElement,
     options: ISplitViewOptions<TLayoutContext, TView> = {},
@@ -457,6 +704,7 @@ export class SplitView<
 
     this.style(options.styles ?? defaultStyles);
 
+    // We have an existing set of view, add them now
     if (options.descriptor) {
       this.size = options.descriptor.size;
       options.descriptor.views.forEach((viewDescriptor, index) => {
@@ -470,6 +718,7 @@ export class SplitView<
         this.doAddView(view, sizing, index, true);
       });
 
+      // Initialize content size and proportions for first layout
       this._contentSize = this.viewItems.reduce((r, i) => r + i.size, 0);
       this.saveProportions();
     }
@@ -485,6 +734,14 @@ export class SplitView<
     }
   }
 
+  /**
+   * Add a {@link IView view} to this {@link SplitView}.
+   *
+   * @param view The view to add.
+   * @param size Either a fixed size, or a dynamic {@link Sizing} strategy.
+   * @param index The index to insert the view on.
+   * @param skipLayout Whether layout should be skipped.
+   */
   addView(
     view: TView,
     size: number | Sizing,
@@ -494,6 +751,12 @@ export class SplitView<
     this.doAddView(view, size, index, skipLayout);
   }
 
+  /**
+   * Remove a {@link IView view} from this {@link SplitView}.
+   *
+   * @param index The index where the {@link IView view} is located.
+   * @param sizing Whether to distribute other {@link IView view}'s sizes.
+   */
   removeView(index: number, sizing?: Sizing): TView {
     if (index < 0 || index >= this.viewItems.length) {
       throw new Error('Index out of bounds');
@@ -516,17 +779,21 @@ export class SplitView<
         }
       }
 
+      // Save reference view, in case of `split` sizing
       const referenceViewItem =
         resolvedSizing?.type === 'split'
           ? this.viewItems[resolvedSizing.index]
           : undefined;
 
+      // Remove view
       const viewItemToRemove = this.viewItems.splice(index, 1)[0];
 
+      // Resize reference view, in case of `split` sizing
       if (referenceViewItem) {
         referenceViewItem.size += viewItemToRemove.size;
       }
 
+      // Remove sash
       if (this.viewItems.length >= 1) {
         const sashIndex = Math.max(index - 1, 0);
         const sashItem = this.sashItems.splice(sashIndex, 1)[0];
@@ -574,6 +841,12 @@ export class SplitView<
     }
   }
 
+  /**
+   * Move a {@link IView view} to a different index.
+   *
+   * @param from The source index.
+   * @param to The target index.
+   */
   moveView(from: number, to: number): void {
     if (this.state !== State.Idle) {
       throw new Error('Cant modify splitview');
@@ -588,6 +861,12 @@ export class SplitView<
     this.addView(view, sizing, to);
   }
 
+  /**
+   * Swap two {@link IView views}.
+   *
+   * @param from The source index.
+   * @param to The target index.
+   */
   swapViews(from: number, to: number): void {
     if (this.state !== State.Idle) {
       throw new Error('Cant modify splitview');
@@ -606,6 +885,11 @@ export class SplitView<
     this.addView(fromView, toSize, to);
   }
 
+  /**
+   * Returns whether the {@link IView view} is visible.
+   *
+   * @param index The {@link IView view} index.
+   */
   isViewVisible(index: number): boolean {
     if (index < 0 || index >= this.viewItems.length) {
       throw new Error('Index out of bounds');
@@ -615,6 +899,12 @@ export class SplitView<
     return viewItem.visible;
   }
 
+  /**
+   * Set a {@link IView view}'s visibility.
+   *
+   * @param index The {@link IView view} index.
+   * @param visible Whether the {@link IView view} should be visible.
+   */
   setViewVisible(index: number, visible: boolean): void {
     if (index < 0 || index >= this.viewItems.length) {
       throw new Error('Index out of bounds');
@@ -628,6 +918,11 @@ export class SplitView<
     this.saveProportions();
   }
 
+  /**
+   * Returns the {@link IView view}'s size previously to being hidden.
+   *
+   * @param index The {@link IView view} index.
+   */
   getViewCachedVisibleSize(index: number): number | undefined {
     if (index < 0 || index >= this.viewItems.length) {
       throw new Error('Index out of bounds');
@@ -637,6 +932,12 @@ export class SplitView<
     return viewItem.cachedVisibleSize;
   }
 
+  /**
+   * Layout the {@link SplitView}.
+   *
+   * @param size The entire size of the {@link SplitView}.
+   * @param layoutContext An optional layout context to pass along to {@link IView views}.
+   */
   layout(size: number, layoutContext?: TLayoutContext): void {
     const previousSize = Math.max(this.size, this._contentSize);
     this.size = size;
@@ -709,6 +1010,7 @@ export class SplitView<
 
     const index = this.sashItems.findIndex((item) => item.sash === sash);
 
+    // This way, we can press Alt while we resize a sash, macOS style!
     const disposable = combinedDisposable(
       addDisposableListener(this.el.ownerDocument.body, 'keydown', (e) => {
         if (this.sashDragState) {
@@ -732,6 +1034,9 @@ export class SplitView<
       }
 
       if (alt) {
+        // When we're using the last sash with Alt, we're resizing
+        // the view to the left/up, instead of right/down as usual
+        // Thus, we must do the inverse of the usual
         const isLastSash = index === this.sashItems.length - 1;
 
         if (isLastSash) {
@@ -911,6 +1216,8 @@ export class SplitView<
     newSize = clamp(newSize, item.minimumSize, item.maximumSize);
 
     if (this.inverseAltBehavior && index > 0) {
+      // In this case, we want the view to grow or shrink both sides equally
+      // so we just resize the "left" side by half and let `resize` do the clamping magic
       this.resize(index - 1, Math.floor((item.size - newSize) / 2));
       this.distributeEmptySpace();
       this.layoutViews();
@@ -920,6 +1227,12 @@ export class SplitView<
     }
   }
 
+  /**
+   * Resize a {@link IView view} within the {@link SplitView}.
+   *
+   * @param index The {@link IView view} index.
+   * @param size The {@link IView view} size.
+   */
   resizeView(index: number, size: number): void {
     if (index < 0 || index >= this.viewItems.length) {
       return;
@@ -958,6 +1271,7 @@ export class SplitView<
     }
   }
 
+  /** Apply one complete split allocation, avoiding order-dependent redistribution. */
   resizeViews(sizes: readonly number[]): void {
     if (sizes.length !== this.viewItems.length || this.state !== State.Idle)
       return;
@@ -978,6 +1292,9 @@ export class SplitView<
     }
   }
 
+  /**
+   * Returns whether all other {@link IView views} are at their minimum size.
+   */
   isViewExpanded(index: number): boolean {
     if (index < 0 || index >= this.viewItems.length) {
       return false;
@@ -992,6 +1309,9 @@ export class SplitView<
     return true;
   }
 
+  /**
+   * Distribute the entire {@link SplitView} size among all {@link IView views}.
+   */
   distributeViewSizes(): void {
     const flexibleViewItems: ViewItem<TLayoutContext, TView>[] = [];
     let flexibleSize = 0;
@@ -1020,6 +1340,9 @@ export class SplitView<
     this.relayout(lowPriorityIndexes, highPriorityIndexes);
   }
 
+  /**
+   * Returns the size of a {@link IView view}.
+   */
   getViewSize(index: number): number {
     if (index < 0 || index >= this.viewItems.length) {
       return -1;
@@ -1041,6 +1364,7 @@ export class SplitView<
     this.state = State.Busy;
 
     try {
+      // Add view
       const container = this.viewContainer.ownerDocument.createElement('div');
       container.classList.add('split-view-view');
 
@@ -1101,6 +1425,7 @@ export class SplitView<
 
       this.viewItems.splice(index, 0, item);
 
+      // Add sash
       if (this.viewItems.length > 1) {
         const opts = {
           orthogonalStartSash: this.orthogonalStartSash,
@@ -1188,6 +1513,7 @@ export class SplitView<
         this.sashItems.splice(index - 1, 0, sashItem);
       }
 
+      // A split moves an existing view here; the person may be typing in it.
       moveNodeKeepingFocus(container, view.element);
 
       let highPriorityIndexes: number[] | undefined;
@@ -1391,8 +1717,10 @@ export class SplitView<
   }
 
   private layoutViews(): void {
+    // Save new content size
     this._contentSize = this.viewItems.reduce((r, i) => r + i.size, 0);
 
+    // Layout views
     let offset = 0;
 
     for (const viewItem of this.viewItems) {
@@ -1400,6 +1728,7 @@ export class SplitView<
       offset += viewItem.size;
     }
 
+    // Layout sashes
     this.sashItems.forEach((item) => item.sash.layout());
     this.updateSashEnablement();
   }
@@ -1488,6 +1817,7 @@ export class SplitView<
   }
 
   private findFirstSnapIndex(indexes: number[]): number | undefined {
+    // visible views first
     for (const index of indexes) {
       const viewItem = this.viewItems[index];
 
@@ -1500,6 +1830,7 @@ export class SplitView<
       }
     }
 
+    // then, hidden views
     for (const index of indexes) {
       const viewItem = this.viewItems[index];
 

@@ -1,5 +1,13 @@
+// Workflow assistant session diagnostics (CAN-8244) are stored content-free:
+// ids, closed enums and numbers only. Shared by Electron main's projection at
+// record time and the core-daemon diagnostics log's worktree purge (CAN-9905).
 import { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 
+/**
+ * Session diagnostic fields that may stay on a workflow session's record:
+ * ids and closed enums. Every number and boolean also stays. Anything else,
+ * such as an error message, stderr tail, resource name or path, is dropped.
+ */
 const KEPT_SESSION_DIAGNOSTIC_STRINGS: ReadonlySet<string> = new Set([
   'version',
   'timestamp',
@@ -26,7 +34,6 @@ const KEPT_SESSION_DIAGNOSTIC_STRINGS: ReadonlySet<string> = new Set([
   'waitOutcome',
   'queueDrainGuard',
   'queueDrainWakeEvent',
-  'queueStallReason',
   'sendFailureReason',
   'recoveryStatus',
   'recoveryStrategy',
@@ -60,6 +67,7 @@ const KEPT_SESSION_DIAGNOSTIC_STRINGS: ReadonlySet<string> = new Set([
   'archiveIoOutcome',
 ]);
 
+/** Keeps only numbers, booleans, null and allowlisted id and enum strings. */
 export function contentFreeSessionDiagnostic<T extends object>(record: T): T {
   const projected = { ...record };
   for (const key of Object.keys(projected)) {
@@ -74,6 +82,7 @@ export function contentFreeSessionDiagnostic<T extends object>(record: T): T {
   return projected;
 }
 
+/** The same for a retained session diagnostic record. */
 export function contentFreeSessionDiagnosticLine(
   line: string,
   parsed: Record<string, unknown>,

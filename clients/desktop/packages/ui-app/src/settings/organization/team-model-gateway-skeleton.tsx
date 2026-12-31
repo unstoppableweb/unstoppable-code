@@ -12,12 +12,23 @@ import {
   ModelGatewayPanels,
 } from './team-model-gateway-panels';
 
+/**
+ * The AI gateway card's loading state (Policies, without AI gateway setup),
+ * light so the organization Settings route skeleton can draw it before the
+ * page's sections load.
+ */
+
 export const MODEL_GATEWAY_TITLE = 'AI gateway';
 export const MODEL_GATEWAY_SUBTITLE =
   'Specify a custom AI gateway available to your members';
 
 const noop = (): void => undefined;
 
+/**
+ * The card body while the gateway loads: the loaded panels for a gateway not
+ * set up yet, the usual case, inside `Skeleton`. A gateway with models lists
+ * them below once loaded.
+ */
 export function ModelGatewaySkeleton(): JSX.Element {
   return (
     <Skeleton
@@ -44,6 +55,7 @@ export function ModelGatewaySkeleton(): JSX.Element {
   );
 }
 
+/** The whole card before the page loads. */
 export function ModelGatewayCardSkeleton(): JSX.Element {
   return (
     <section className={SETTINGS_CARD_CLASS}>

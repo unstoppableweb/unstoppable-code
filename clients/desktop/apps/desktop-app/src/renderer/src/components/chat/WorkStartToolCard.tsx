@@ -1,3 +1,26 @@
+/**
+ * The inline work card for a Task, chat, worktree or workflow run a Bot
+ * started from this chat (CAN-8874). The card sits in the transcript where
+ * the call happened and opens a project Task's chat and a workflow run in
+ * the main window through the agent-artifact navigation route
+ * (`worktree_chat` and `pipeline_execution`). A Bot's own Task has no Open:
+ * its result posts into that Bot's chat, so its card shows only the status
+ * (CAN-8878).
+ *
+ * Status: Working while a turn runs or a message waits for one (a Bot or
+ * Cowork Task's `workEntries.list` `hasActiveChat`, a code project chat's
+ * `chat.activeSessions`, or a streaming mirror tab); Waiting while no turn
+ * runs but a background job does (only where this renderer's stores know
+ * it); Replied once the turn ended, with an unread dot for unread chats;
+ * Needs you on a question or approval. Done and Failed are for real
+ * terminal states only (a workflow run, from the pipeline runs store). A
+ * worktree, and a code project Task whose receipt named no chat, show the
+ * receipt's Started or Queued.
+ *
+ * The Orchestrator view never loads the projects store, so the card reads
+ * the saved projects for a project's name, type and worktree branch
+ * (`useWorkCardProject`).
+ */
 import {
   memo,
   useEffect,
@@ -59,6 +82,15 @@ function hasKey(list: string, key: string): boolean {
   return list !== '' && list.split(',').includes(key);
 }
 
+/**
+ * Positive live signals this renderer's stores have for a Task: a question
+ * or approval (Needs you), a streaming turn (Working), or a running
+ * background job (Waiting: the sidebar mirror's background counts and the
+ * activity store's background processes, the source of the "Agent
+ * background processes" panel). These stores do not follow every project's
+ * chats in this renderer (Cowork chats, for one), so an absent signal never
+ * means idle; only `workEntries.list` says that.
+ */
 function useMirrorSignals(key: string | null): TaskSignals {
   const needsYou = useChatSidebarStore((s) => {
     if (key === null) return false;
@@ -97,6 +129,12 @@ function useMirrorSignals(key: string | null): TaskSignals {
 const POLL_FAST_MS = 5000;
 const POLL_SLOW_MS = 20000;
 
+/**
+ * Where a Task card reads its turn state: a Bot or Cowork Task's Work Entry
+ * (`workEntries.list`, the list the Orchestrator's own sidebar reads:
+ * `hasActiveChat` is derived live at list time, `unreadChats` from the
+ * unread records), or a code project chat (`readCodeChatTurn`).
+ */
 type TaskStateSource =
   | {
       readonly kind: 'work-entry';
@@ -110,6 +148,7 @@ type TaskStateSource =
       readonly chatId: string;
     };
 
+/** One read; `unsupported` stops reading, null keeps the last status. */
 async function readTaskTurn(
   source: TaskStateSource,
   held: boolean,
@@ -129,6 +168,7 @@ async function readTaskTurn(
   return {
     active,
     replyShown: unread || entry.lastMessageAt !== undefined,
+    // Only once no turn runs, as a code chat's tab is read (CAN-10389).
     stopped:
       !active &&
       !held &&
@@ -147,6 +187,12 @@ function sourceKey(source: TaskStateSource | null): string | null {
     : `code-chat:${source.projectId}/${source.worktreeId}/${source.chatId}`;
 }
 
+/**
+ * A Task's turn state, read while the card is on screen: every 5s while
+ * `fast` (Working or Waiting), every 20s otherwise, and at once when the
+ * card comes back into view. Never stops on a reply, since a later turn
+ * makes it Working again. Null without a source or before the first read.
+ */
 function useTaskState(
   source: TaskStateSource | null,
   visible: boolean,
@@ -159,6 +205,7 @@ function useTaskState(
   const reportedFailure = useRef(false);
   const fastRef = useRef(fast);
   fastRef.current = fast;
+  // Held outranks Stopped, so a held card skips the chat read (CAN-10389).
   const heldRef = useRef(held);
   heldRef.current = held;
   const key = sourceKey(source);
@@ -211,6 +258,8 @@ function useTaskState(
           );
         })
         .catch((error: unknown) => {
+          // The card keeps its last status and reads again on the next
+          // tick, so a passing failure never freezes it; reported once.
           if (reportedFailure.current) return;
           reportedFailure.current = true;
           reportClientAppError(error);
@@ -226,6 +275,7 @@ function useTaskState(
   return key === null ? null : state;
 }
 
+/** Whether the element is on screen (polls pause while it is scrolled away). */
 function useOnScreen(ref: RefObject<HTMLElement | null>): boolean {
   const [visible, setVisible] = useState(true);
   useEffect(() => {
@@ -244,6 +294,15 @@ function useOnScreen(ref: RefObject<HTMLElement | null>): boolean {
 
 const NO_EXECUTIONS: readonly string[] = [];
 
+/**
+ * A workflow run's live state. The pipeline runs store keeps a row only
+ * while it is in the current runs view or something registered interest in
+ * it, and the Orchestrator view's runs view never holds a Bot's run. So the
+ * card holds a summary interest for as long as it is mounted, as the chat
+ * run cards do: the row survives list resets and later execution events keep
+ * it current. The row is read once from main when not yet known; the
+ * interest is registered first, so that read's result is kept.
+ */
 function useRunStatus(executionId: string | null): WorkCardStatus | null {
   const interestIds = useMemo(
     () => (executionId === null ? NO_EXECUTIONS : [executionId]),
@@ -297,11 +356,20 @@ function open(route: WorkOpenRoute): void {
   void openAgentArtifactNavigation(route.target);
 }
 
+/**
+ * A Task card's turn-state source: a Bot's Task or a Cowork Task reads its
+ * Work Entry; a code project's Task or chat reads the chat the receipt
+ * named, and so does a worktree that names a chat. A bare worktree or a
+ * workflow run has none, and neither has a chat nobody named or a project
+ * not yet read.
+ */
 function taskStateSource(
   work: WorkStart,
   project: SidebarItem | undefined,
 ): TaskStateSource | null {
   if (work.kind === 'workflow-run') return null;
+  // A worktree card reads the chat folded into it (CAN-10391) or named by
+  // its receipt; a bare worktree has none.
   if (work.kind === 'worktree' && work.chatId === null) return null;
   if (work.taskId === null) return null;
   if (work.botId !== null) {
@@ -336,9 +404,11 @@ export const WorkStartToolCard = memo(function WorkStartToolCard({
   toolUseId,
 }: {
   work: WorkStart;
+  /** The tool call this card shows; its place in a work card stack. */
   toolUseId?: string;
 }): JSX.Element {
   const stackAttributes = useWorkCardStackAttributes(toolUseId);
+  // A Bot's own Task names its Bot, not a project.
   const project = useWorkCardProject(
     work.botId === null ? work.projectId : null,
     work.botId === null ? work.taskId : null,
@@ -360,7 +430,11 @@ export const WorkStartToolCard = memo(function WorkStartToolCard({
   const cardRef = useRef<HTMLDivElement>(null);
   const onScreen = useOnScreen(cardRef);
   const signals = useMirrorSignals(statusKey);
+  // Polls fast while the card last showed Working or Waiting.
   const lastFast = useRef(false);
+  // CAN-10389: a task held for a free slot reads Waiting with the hourglass.
+  // Held tasks live in the person's projects, so the receipt's project and
+  // task name it.
   const held = useBotHeldTask(
     work.kind !== 'workflow-run' &&
       work.projectId !== null &&
@@ -377,6 +451,8 @@ export const WorkStartToolCard = memo(function WorkStartToolCard({
   const runStatus = useRunStatus(
     work.kind === 'workflow-run' ? work.executionId : null,
   );
+  // The task chat's replies in the transcript this card is shown in, live or
+  // archived: a posted result (CAN-8875) and the latest reply View lands on.
   const reply = useDisplayedTaskReply(
     statusKey === null ? null : { key: statusKey, chatId: work.chatId },
   );
@@ -394,6 +470,7 @@ export const WorkStartToolCard = memo(function WorkStartToolCard({
   const unread = work.kind !== 'workflow-run' && entryState?.unread === true;
 
   const projectName = project?.name ?? null;
+  // The Orchestrator's own Tasks read plainly; a custom Bot's name its Bot.
   const botName =
     work.botId === null
       ? null
@@ -431,6 +508,9 @@ export const WorkStartToolCard = memo(function WorkStartToolCard({
       : defaultTitle(work));
 
   const route = workOpenRoute(work, { cowork: project?.type === 'cowork' });
+  // A card with nothing to open (a Bot's own Task) whose reply is in this
+  // transcript offers View. The transcript's reveal opens whatever folds the
+  // reply away and lands on its row.
   const { messageId: replyId, reveal } = reply;
   const viewReply =
     route === null && replyId !== null && reveal !== null
@@ -438,6 +518,9 @@ export const WorkStartToolCard = memo(function WorkStartToolCard({
       : null;
 
   return (
+    // `data-chat-work-card` marks the card's slot for the work card stack
+    // rules in globals.css, which read its place in the stack from the
+    // attributes beside it (see `work-card-stack.ts`).
     <div ref={cardRef} data-chat-work-card="" {...stackAttributes}>
       <WorkCard
         icon={kindIcon(work)}

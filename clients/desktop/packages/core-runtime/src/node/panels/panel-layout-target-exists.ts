@@ -24,6 +24,12 @@ import {
   readWorktreeList,
 } from '../workspace/read-formats';
 
+/**
+ * Upper bound for confined registry reads (`worktrees.json`,
+ * `work-entries.json`, `workspaces/index.json`) during panel-layout lookup and
+ * admission. Files larger than this limit are treated as uncertain/incomplete
+ * rather than buffered into daemon memory.
+ */
 export const MAX_PANEL_LAYOUT_REGISTRY_FILE_BYTES = 16 * 1024 * 1024;
 
 export type BoundedContainedReadResult =
@@ -42,6 +48,8 @@ export async function readBoundedContainedUtf8(
       if (stats.size > maxBytes) {
         return { status: 'unreadable' as const };
       }
+      // Read incrementally up to `maxBytes + 1` bytes so a file growing after
+      // `stat()` can never buffer more than `maxBytes` into daemon memory.
       const chunks: Buffer[] = [];
       let total = 0;
       const buf = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes + 1));
@@ -70,6 +78,22 @@ export async function readBoundedContainedUtf8(
   }
 }
 
+/**
+ * Result of checking whether a worktree or Work Entry target still exists
+ * before writing `panel-layout-mode.json`, together with its canonical
+ * storage key when resolved from `worktrees.json`.
+ *
+ * - `'present'`: confirmed present in its canonical registry (or app-managed).
+ *   When resolved from `worktrees.json`, `storageKey` carries the row's
+ *   canonical owned-storage segment (`row.storageKey ?? row.uuid`) from the
+ *   same snapshot so writes never diverge onto a fallback directory.
+ * - `'absent'`: confirmed absent (missing registry or complete registry without target).
+ * - `'uncertain'`: registry could not be read, was partial/corrupt without a
+ *   readable positive match, or matched only an unreadable row whose canonical
+ *   `storageKey` cannot be established; callers must fail retryably
+ *   (`unavailable`) instead of writing to a fallback path or dropping pending
+ *   initialization seeds as permanently absent.
+ */
 export type PanelLayoutModeTargetResolution =
   | {
       readonly state: 'present';
@@ -154,6 +178,9 @@ async function worktreesRegistryState(
   if (list.authority !== 'ok') {
     return { state: 'uncertain' };
   }
+  // An unreadable row for the requested ID (even alongside a readable duplicate
+  // with the same UUID) leaves the canonical storageKey disputed; fail
+  // retryably rather than picking one of two conflicting locations.
   if (list.unreadableRowIds.includes(worktreeId)) {
     return { state: 'uncertain' };
   }
@@ -165,6 +192,9 @@ async function worktreesRegistryState(
     const canonicalId = first.uuid;
     const storageKey = first.storageKey ?? first.uuid;
     const claimedIds = new Set<string>([worktreeId, canonicalId, storageKey]);
+    // Check EVERY readable row in the snapshot for any shared UUID or storage
+    // key claimant (e.g., two different UUIDs claiming the same legacy
+    // storageKey, whether queried by either UUID or by the alias).
     const allClaimants = list.worktrees.filter(
       (row) =>
         claimedIds.has(row.uuid) ||
@@ -178,6 +208,8 @@ async function worktreesRegistryState(
     const hasConflictingUnreadableId = Array.from(claimedIds).some((id) =>
       list.unreadableRowIds.includes(id),
     );
+    // Also check raw rows (including unreadable ones whose UUID differs from
+    // canonicalId) for any alias/UUID overlap on the resolved storageKey.
     const rawRows: unknown[] = Array.isArray(list.document.worktrees)
       ? list.document.worktrees
       : [];
@@ -200,6 +232,8 @@ async function worktreesRegistryState(
       storageKey,
     };
   }
+  // An incomplete list cannot prove absence (e.g., an unreadable row could
+  // match by legacy storageKey or without a parseable UUID).
   if (!list.complete) {
     return { state: 'uncertain' };
   }
@@ -216,6 +250,9 @@ interface CachedWorkEntriesIdentitySet {
   readonly approxBytes: number;
 }
 
+// Bounded stat-identity projection cache for validated Cowork registries so
+// repeated mode reads/writes on large unchanged registries resolve in O(1)
+// after confinement verification without rescanning embedded chat summaries.
 const workEntriesIdentityCache = new Map<
   string,
   CachedWorkEntriesIdentitySet
@@ -241,6 +278,7 @@ function readCachedWorkEntriesIds(
   if (!cached || cached.statKey !== statKey) {
     return null;
   }
+  // Refresh LRU order.
   workEntriesIdentityCache.delete(filePath);
   workEntriesIdentityCache.set(filePath, cached);
   return cached.validIds;
@@ -328,6 +366,8 @@ async function workEntriesRegistryState(
       if (resolution.state !== 'uncertain') {
         const cacheable = scanner.cacheableValidIds();
         if (cacheable !== null) {
+          // Only cache when the open handle's identity stayed unchanged across
+          // the entire streaming read.
           const after = await fh.stat({ bigint: true }).catch(() => null);
           if (
             after !== null &&
@@ -355,6 +395,12 @@ async function workEntriesRegistryState(
   }
 }
 
+/**
+ * Pure read-only check verifying that a worktree or Work Entry still exists
+ * and resolving its canonical storage key from the same registry snapshot
+ * before `core.panelLayout.mode.initialize` or `core.panelLayout.mode.save`
+ * writes `panel-layout-mode.json` under its `worktree-data` tree.
+ */
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -523,9 +569,14 @@ export async function panelLayoutModeTargetExists(options: {
       return planExploreRegistryTargetState(dataRoot, worktreeId);
     }
     if (workspaceId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
+      // Viewer containers keep no per-target registry: their layouts and
+      // modes stay writable, and teardown fences them with the dataCleanup
+      // hold before the daemon removes them (CAN-9905).
       return { state: 'present' };
     }
     if (!isBotProjectId(workspaceId)) {
+      // Synthetic app-managed workspaces without a per-target registry
+      // (standalone-chat / pipeline-editor) remain writable.
       return { state: 'present' };
     }
     if (isCustomBotProject(workspaceId)) {
@@ -555,6 +606,10 @@ export async function panelLayoutModeTargetExists(options: {
       isCancelled,
     );
   }
+  // Check worktrees.json first so a readable row supplies its canonical
+  // storageKey from the same snapshot and an uncertain/unreadable worktrees
+  // registry fails retryably rather than letting work-entries.json override it
+  // with the raw UUID directory.
   const worktreesState = await worktreesRegistryState(
     dataRoot,
     workspaceId,
@@ -578,6 +633,10 @@ export async function panelLayoutModeTargetExists(options: {
   if (listRecordedWorktrees) {
     const recorded = await listRecordedWorktrees(workspaceId).catch(() => null);
     if (recorded !== null && recorded.includes(worktreeId)) {
+      // A newly visible row must still be resolved through worktrees.json so
+      // canonical UUID (fence agreement) and storageKey come from the same
+      // verified snapshot. If worktrees.json still cannot supply the row, fail
+      // retryably instead of writing to a fallback raw UUID directory.
       const refreshed = await worktreesRegistryState(
         dataRoot,
         workspaceId,
@@ -591,6 +650,12 @@ export async function panelLayoutModeTargetExists(options: {
 
 export type PanelLayoutCleanupStorageKeyCheck = 'ok' | 'conflict' | 'uncertain';
 
+/**
+ * Verifies that a captured `storageKey` passed to daemon worktree-data cleanup
+ * does not belong to another listed worktree (and agrees with the target's row
+ * if still listed). Fails closed (`'uncertain'`) when a registry is unreadable
+ * or incomplete, or `'conflict'` when another worktree claims `storageKey`.
+ */
 export async function verifyPanelLayoutCleanupStorageKey(options: {
   readonly dataRoot: string;
   readonly container: 'app-workspaces' | 'workspaces';
@@ -626,6 +691,9 @@ export async function verifyPanelLayoutCleanupStorageKey(options: {
     let readableTouches = 0;
     for (const row of list.worktrees) {
       const rowKey = row.storageKey ?? row.uuid;
+      // Require the canonical UUID hold whenever the row still exists so a
+      // legacy storageKey alias cannot authorize an unlink without fencing the
+      // canonical writer (CAN-9905).
       const isTarget = row.uuid === worktreeId;
       const claimsStorageKey =
         rowKey === storageKey ||
@@ -678,6 +746,8 @@ export async function verifyPanelLayoutCleanupStorageKey(options: {
   if (worktreesRead.status === 'ok' || storageKey === worktreeId) {
     return 'ok';
   }
+  // Cowork workspaces always key Work Entries by `entry.id`; refuse a
+  // mismatched storage key when work-entries.json is present.
   try {
     await resolveContainedRealPath(dataRoot, workEntriesPath);
     await lstat(workEntriesPath);

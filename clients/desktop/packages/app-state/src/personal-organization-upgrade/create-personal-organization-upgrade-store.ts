@@ -20,6 +20,17 @@ import type {
   UpgradePersonalOrganizationRequest,
 } from '@canopy/protocol/organizations';
 
+/**
+ * Promote the Personal organization into a team, bring selected projects, and
+ * invite someone (CAN-3706). Each stage is durable on its own: a committed
+ * promotion stays committed when projects or the invite fail, and retries
+ * reuse the same operation ids so nothing is promoted, created, or emailed
+ * twice.
+ *
+ * Hosts supply a narrow port rather than a whole `CanopyClient`, because the
+ * web account menu runs outside any client provider. Hosts that do have a
+ * client adapt it with {@link personalOrganizationUpgradePortFromClient}.
+ */
 export interface PersonalOrganizationUpgradePort {
   readonly desktopSessionId?: string;
   readonly isCurrent?: () => boolean;
@@ -29,6 +40,7 @@ export interface PersonalOrganizationUpgradePort {
   ) => Promise<OrganizationInviteStatus>;
   readonly canPromote: boolean;
   readonly canInvite: boolean;
+  /** Personal projects can be listed and brought (desktop, or a paired one). */
   readonly canBringProjects: boolean;
   readonly promote: (
     request: UpgradePersonalOrganizationRequest,
@@ -38,6 +50,11 @@ export interface PersonalOrganizationUpgradePort {
     invite: SendOrganizationInviteRequest,
   ) => Promise<OrganizationInviteResult>;
   readonly listProjects: () => Promise<readonly PersonalProject[]>;
+  /**
+   * Whether a `listProjects` rejection means this host's build predates
+   * Personal project conversion, so trying again cannot help. Hosts that
+   * can't be outdated omit it. Must accept any value and never throw.
+   */
   readonly isHostOutdated?: (error: unknown) => boolean;
   readonly convert: (
     request: PersonalProjectConversionRequest,
@@ -46,8 +63,28 @@ export interface PersonalOrganizationUpgradePort {
     operationId: string,
     acknowledgeTerminal?: true,
   ) => Promise<PersonalProjectOperation | null>;
+  /**
+   * Calls `listener` each time the computer the projects belong to
+   * reconnects, so a run bound to it is read again. Returns an unsubscribe.
+   */
   readonly onReconnect?: (listener: () => void) => () => void;
+  /**
+   * Whether the computer `desktopSessionId` names is attached and live right
+   * now. Identity (`desktopSessionId`) decides which computer a run belongs
+   * to; this decides whether to read it now or show the offline Retry state.
+   * Hosts that are that computer omit it (always live).
+   */
   readonly isLive?: () => boolean;
+  /**
+   * Binds the port to the computer a run belongs to and returns that
+   * computer, which replaces `desktopSessionId` from then on (CAN-6590). The
+   * store calls it when a run starts: with `undefined` for a new run, which
+   * takes this dialog's computer, and again from the very record `restore()`
+   * reads, so the port and the restored run never disagree about the
+   * computer. A port with it can bring projects exactly while it is bound to
+   * a computer, whatever `canBringProjects` said when it was copied. Hosts
+   * whose computer is fixed omit it.
+   */
   readonly bindRun?: (
     desktopSessionId: string | undefined,
   ) => string | undefined;
@@ -79,6 +116,7 @@ export function personalOrganizationUpgradePortFromClient(
   };
 }
 
+/** What survives a closed dialog so reopening reconnects instead of redoing. */
 export interface PersonalOrganizationUpgradeRecord {
   readonly accountKey: string;
   readonly personalOrganizationId: string;
@@ -98,6 +136,14 @@ export interface PersonalOrganizationUpgradeRecord {
   readonly existingOrganizationId?: string;
 }
 
+/**
+ * Whether a saved record belongs to this account's current team setup, so
+ * `restore()` resumes it: a run from this personal organization or the one
+ * its promotion left, or a submission whose promotion reply was lost, which
+ * explicit retry reconciles. The web port binds to a saved run's computer by
+ * the same rule (CAN-6590), so a stale run from an earlier team never pins a
+ * new setup to its computer.
+ */
 export function isRestorableUpgradeRecord(
   record: PersonalOrganizationUpgradeRecord,
   accountKey: string,
@@ -114,6 +160,7 @@ export function isRestorableUpgradeRecord(
 
 export interface PersonalOrganizationUpgradeRecovery {
   readonly read: () => PersonalOrganizationUpgradeRecord | null;
+  /** False when storage rejected the write (for example, quota exceeded). */
   readonly write: (record: PersonalOrganizationUpgradeRecord | null) => boolean;
 }
 
@@ -142,6 +189,11 @@ const RecoveryRecordSchema = z.object({
   existingOrganizationId: z.string().min(1).optional(),
 });
 
+/**
+ * Account-scoped browser storage for the recovery record. A missing or
+ * unreadable record simply starts fresh; the server and desktop journal stay
+ * authoritative for what already happened.
+ */
 export function createBrowserUpgradeRecovery(
   accountKey: string,
   storage: Pick<
@@ -173,6 +225,7 @@ export function createBrowserUpgradeRecovery(
         else storage?.setItem(key, JSON.stringify(record));
         return true;
       } catch {
+        // Recovery is a convenience; the operation itself is already durable.
         return false;
       }
     },
@@ -189,10 +242,15 @@ export type PersonalOrganizationUpgradePhase =
   | 'finished';
 
 export interface PersonalProjectListState {
+  /**
+   * `host-outdated`: the host's build predates Personal project conversion,
+   * so only continuing without projects can help.
+   */
   readonly status: 'idle' | 'loading' | 'ready' | 'error' | 'host-outdated';
   readonly items: readonly PersonalProject[];
 }
 
+/** A refusal the dialog explains; `code` is the server's typed code when known. */
 export interface PersonalOrganizationUpgradeFailure {
   readonly code: string | null;
   readonly message: string;
@@ -204,6 +262,11 @@ export interface PersonalOrganizationInviteState {
   readonly failure: PersonalOrganizationUpgradeFailure | null;
 }
 
+/**
+ * One more person invited after the team exists. These are not part of the
+ * recovery record: each send is idempotent per address on the server, so a
+ * retry after a lost reply resends rather than duplicating the invitation.
+ */
 export interface AdditionalOrganizationInvite {
   readonly id: string;
   readonly email: string;
@@ -217,17 +280,34 @@ interface ChecklistReply {
   readonly apply: <T>(write: () => T) => T | undefined;
 }
 
+/** The run that owns the saved recovery record, named by its operation ids. */
 interface RunOwner {
   readonly promotionOperationId: string;
   readonly conversionOperationId: string;
 }
 
 interface ConversionTicket {
+  /** False once the checklist, run, computer, record owner or a newer result moved on. */
   readonly isCurrent: () => boolean;
+  /** Applies and saves a change through `commitRun` while current. */
   readonly apply: (write: () => void) => void;
+  /**
+   * Applies a durable conversion result (a convert reply, or a status read's
+   * operation or confirmed absence) and makes every read that began earlier
+   * stale. A failure is not a result: it goes through `apply` on a `read`
+   * ticket taken when its request was sent, so it lands only while no result
+   * was recorded since, and it never makes another read stale. Like
+   * `apply`, it lands only through `commitRun`.
+   */
   readonly record: (write: () => void) => void;
 }
 
+/**
+ * Which computer a run needs (CAN-6590). `none`: the run moves no projects,
+ * so promotion, invites, phase and polling go ahead on any computer or none.
+ * Otherwise the run's own computer decides: `other` never binds, `offline`
+ * shows the offline Retry state, `live` reads and moves.
+ */
 type HostState = 'none' | 'other' | 'offline' | 'live';
 
 export interface PersonalOrganizationUpgradeState {
@@ -236,36 +316,55 @@ export interface PersonalOrganizationUpgradeState {
   readonly name: string;
   readonly inviteEmail: string;
   readonly projects: PersonalProjectListState;
+  /** Explicit selection. Refreshes never add newly discovered projects. */
   readonly selection: readonly string[];
+  /** The user chose to continue after the project list could not load. */
   readonly withoutProjects: boolean;
   readonly promotion: PersonalOrganizationPromotionOutcome | null;
   readonly promotionFailure: PersonalOrganizationUpgradeFailure | null;
   readonly operation: PersonalProjectOperation | null;
   readonly conversionFailure: PersonalOrganizationUpgradeFailure | null;
   readonly invite: PersonalOrganizationInviteState;
+  /** People invited after the team exists, in the order they were added. */
   readonly additionalInvites: readonly AdditionalOrganizationInvite[];
   readonly setName: (name: string) => void;
   readonly setInviteEmail: (email: string) => void;
   readonly setProjectSelected: (workspaceId: string, selected: boolean) => void;
   readonly continueWithoutProjects: () => void;
   readonly loadProjects: () => Promise<void>;
+  /** Promote (or reconcile a promotion), then bring projects, then invite. */
   readonly submit: (options?: {
     readonly inviteRequired?: boolean;
   }) => Promise<void>;
+  /** Clear a terminal journal entry after the checklist has shown it. */
   readonly acknowledgeProjectFailure: () => Promise<void>;
+  /** Retry chosen projects, starting fresh after a terminal failure. */
   readonly retryProjects: (workspaceIds: readonly string[]) => Promise<void>;
+  /** Re-read the durable operation, e.g. after reopening. */
   readonly refreshOperation: () => Promise<void>;
+  /** Read the durable operation again and resume polling (reconnect). */
   readonly rediscover: () => Promise<void>;
   readonly retryInvite: () => Promise<void>;
   readonly reconcileInvite: () => Promise<void>;
   readonly refreshPromotion: () => Promise<void>;
   readonly confirmContext: (organizationId: string) => void;
+  /** Invite into an existing team; never promotes anything. */
   readonly inviteExisting: (organizationId: string) => Promise<void>;
+  /**
+   * Invite one more person into the committed team. Resolves `false` when
+   * nothing was sent (no team yet, an invalid address, or that address is
+   * already being invited).
+   */
   readonly inviteAnother: (email: string) => Promise<boolean>;
+  /** Send a failed or unconfirmed additional invite again. */
   readonly retryAnother: (id: string) => Promise<void>;
+  /** Restore a previous run for this account, if one was recorded. */
   readonly restore: () => Promise<void>;
+  /** Capture the checklist generation before starting work that can reply later. */
   readonly captureChecklistReply: () => ChecklistReply;
+  /** Retire the finished checklist and clear its saved record. */
   readonly acknowledge: () => void;
+  /** Stop applying late replies (unmount or account change). */
   readonly dispose: () => void;
 }
 
@@ -278,14 +377,20 @@ export interface PersonalOrganizationUpgradeStoreOptions {
   readonly accountKey: string;
   readonly personalOrganizationId: string;
   readonly defaultName?: string;
+  /**
+   * Invite into this existing team rather than promoting Personal: invites
+   * go straight to it through `inviteAnother`.
+   */
   readonly existingOrganizationId?: string;
   readonly recovery?: PersonalOrganizationUpgradeRecovery;
   readonly createId?: () => string;
+  /** Delay between durable status reads while projects are pending. */
   readonly pollIntervalMs?: number;
   readonly maxPolls?: number;
   readonly schedule?: (callback: () => void, delayMs: number) => () => void;
 }
 
+/** Shape-only check; the server validates again. */
 const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function failureOf(error: unknown): PersonalOrganizationUpgradeFailure {
@@ -298,6 +403,7 @@ function failureOf(error: unknown): PersonalOrganizationUpgradeFailure {
   };
 }
 
+/** A 4xx refusal is final: the invite was not created and a retry is explicit. */
 function isDefiniteRefusal(error: unknown): boolean {
   return (
     error instanceof OrganizationOperationFailure &&
@@ -307,6 +413,7 @@ function isDefiniteRefusal(error: unknown): boolean {
   );
 }
 
+/** True while any selected project still waits on durable work. */
 export function hasPendingProjects(
   operation: PersonalProjectOperation | null,
 ): boolean {
@@ -316,6 +423,7 @@ export function hasPendingProjects(
   );
 }
 
+/** Outcomes a reopened dialog should still show and offer to retry. */
 export function needsAttention(
   operation: PersonalProjectOperation | null,
 ): boolean {
@@ -359,17 +467,29 @@ export function createPersonalOrganizationUpgradeStore({
   const acknowledgments = new Set<string>();
   let originalPersonalOrganizationId = personalOrganizationId;
   let submittedName: string | undefined;
+  // The computer the port talks to. A port that binds per run takes this
+  // dialog's computer for a new run, and restore() rebinds it from the
+  // record it restores (CAN-6590); any other port names its own.
   let boundDesktopSessionId = port.bindRun?.(undefined);
   const portDesktopSessionId = (): string | undefined =>
     port.bindRun ? boundDesktopSessionId : port.desktopSessionId;
   const bringsProjects = (): boolean =>
     port.bindRun ? boundDesktopSessionId !== undefined : port.canBringProjects;
   let originalDesktopSessionId = portDesktopSessionId();
+  // A restored draft was already submitted once; its move may have started.
   let restoredSubmission = false;
+  // The operation shown is only the restored record's guess, not the journal.
   let placeholderOperation = false;
   let stopReconnect: (() => void) | undefined;
+  // Bumped when a conversion starts, when a restore rebinds the run, and
+  // whenever a ticket records a durable result (a convert reply or a status
+  // read), so a read that began earlier never replaces the newer result. A
+  // failure never bumps it.
   let conversionVersion = 0;
+  // Runs (promotion and conversion ids) whose record this store saw saved.
   const savedRuns = new Set<string>();
+  // The run whose own write storage last rejected, and the run named by the
+  // record that write failed to replace (`null` when there was none).
   let unsaved: { run: string; over: string | null } | null = null;
   let existingOrganizationId: string | null =
     initialExistingOrganizationId ?? null;
@@ -389,6 +509,10 @@ export function createPersonalOrganizationUpgradeStore({
   };
   const store = create<PersonalOrganizationUpgradeState>((set, get) => {
     const active = (): boolean => !get().retired && contextCurrent();
+    // The one place a flow asks for the computer. Identity (`desktopSessionId`)
+    // decides which computer a run belongs to; liveness decides whether it
+    // can be read now. Reading and moving need `live`; acknowledging or
+    // replacing a failed move needs only the identity; the rest need neither.
     const hostState = (selection = get().selection): HostState =>
       selection.length === 0
         ? 'none'
@@ -415,6 +539,12 @@ export function createPersonalOrganizationUpgradeStore({
       saved.conversionOperationId === owner.conversionOperationId;
     const runKey = (owner: RunOwner): string =>
       `${owner.promotionOperationId} ${owner.conversionOperationId}`;
+    // Only a record another run wrote is a claim (CAN-6590). True while the
+    // saved record is this run's; while it is still the record this run's
+    // own rejected write failed to replace; or there is none and this run
+    // never had one to lose. A run whose record was seen saved finds it
+    // missing only after another tab took it over and cleared it; storage
+    // that saves nothing never marks a run, so it is no takeover.
     const ownsRecord = (owner: RunOwner): boolean => {
       const saved = recovery?.read() ?? null;
       if (
@@ -426,6 +556,8 @@ export function createPersonalOrganizationUpgradeStore({
         ? !savedRuns.has(runKey(owner))
         : names(saved, owner);
     };
+    // The one read-back after a write. A rejected write keeps this run the
+    // in-memory owner over whatever record it failed to replace.
     const save = (clear: boolean): void => {
       const wrote = recovery?.write(clear ? null : recordOf()) ?? true;
       const saved = recovery?.read() ?? null;
@@ -467,6 +599,17 @@ export function createPersonalOrganizationUpgradeStore({
           state.invite.status === 'sending',
       };
     };
+    /**
+     * The one rule for the saved recovery record (CAN-6590): it has one owner
+     * run, named by its promotion and conversion ids. Every write except an
+     * explicit submission (`claimRecord`) comes here with the owner its
+     * request captured, re-reads the record, and applies `change` to the store
+     * and saves it only while the record still names that owner. Once another
+     * tab's run has taken the record over, the result is dropped from both.
+     * A clear removes only a record that names `owner` (CAN-8598): a run
+     * whose own write was rejected keeps the older run's record it failed to
+     * replace, and its progress stays in memory only.
+     */
     const commitRun = (
       owner: RunOwner,
       change?: () => void,
@@ -478,11 +621,20 @@ export function createPersonalOrganizationUpgradeStore({
       if (saved === null || names(saved, owner)) save(clear);
       return true;
     };
+    /** An explicit submission: the one write that may replace another run's record. */
     const claimRecord = (change?: () => void): RunOwner => {
       change?.();
       save(false);
       return runOwner();
     };
+    /**
+     * The rule for every conversion reply and every side effect after an
+     * await (CAN-6590): it runs only while the checklist (generation, alive,
+     * account), its operation id, its bound computer and the record's owner
+     * are unchanged and, for a status read, no conversion was written or
+     * applied since it began. The value, `null` and error branches all check
+     * it before touching state, and land through `commitRun`.
+     */
     const captureTicket = (kind: 'read' | 'write'): ConversionTicket => {
       const checklist = captureChecklistReply();
       const owner = runOwner();
@@ -531,8 +683,10 @@ export function createPersonalOrganizationUpgradeStore({
       cancelPoll = null;
     };
 
+    // Callers apply it only through a current ticket's `record`, which saves.
     const applyOperation = (operation: PersonalProjectOperation): void => {
       placeholderOperation = false;
+      // The desktop only continues a move under its recorded selection.
       if (restoredSubmission) {
         restoredSubmission = false;
         set({ selection: [...operation.selection] });
@@ -571,6 +725,8 @@ export function createPersonalOrganizationUpgradeStore({
         polls >= maxPolls
       )
         return;
+      // Polling also reconciles the invite, which needs no computer; each
+      // tick's status read carries its own ticket.
       const reply = captureChecklistReply();
       cancelPoll = schedule(() => {
         cancelPoll = null;
@@ -585,11 +741,20 @@ export function createPersonalOrganizationUpgradeStore({
       }, pollIntervalMs);
     };
 
+    /**
+     * Before a restored submission moves projects, read what the desktop
+     * recorded under its operation id. `true` means nothing new may start:
+     * the recorded move is shown, or its status is unknown and the next
+     * Submit or Retry reads it again. A reply that lands after the checklist,
+     * its operation, its computer or the restored submission changed starts
+     * nothing.
+     */
     const adoptRecordedMove = async (): Promise<boolean> => {
       if (!restoredSubmission || !projectsLive()) return false;
       const ticket = captureTicket('read');
       try {
         const operation = await port.status(conversionOperationId);
+        // Stale, including after a newer read adopted or cleared the move.
         if (!ticket.isCurrent()) return true;
         ticket.record(() => {
           if (operation === null) {
@@ -611,6 +776,7 @@ export function createPersonalOrganizationUpgradeStore({
       workspaceIds: readonly string[],
       retry: boolean,
     ): Promise<void> => {
+      // The journal check comes first, and every check below runs after it.
       const ticket = captureTicket('write');
       if ((await adoptRecordedMove()) || !ticket.isCurrent()) return;
       const organizationId = teamId();
@@ -621,6 +787,7 @@ export function createPersonalOrganizationUpgradeStore({
       }
       set({ phase: 'converting', conversionFailure: null });
       conversionVersion += 1;
+      // Its failure, like a read's, yields to any result recorded meanwhile.
       const sent = captureTicket('read');
       try {
         const operation = await port.convert({
@@ -637,6 +804,7 @@ export function createPersonalOrganizationUpgradeStore({
       } catch (error) {
         if (!sent.isCurrent()) return;
         sent.apply(() => set({ conversionFailure: failureOf(error) }));
+        // The request may have started work; read what is durable.
         await get().refreshOperation();
       }
     };
@@ -650,6 +818,7 @@ export function createPersonalOrganizationUpgradeStore({
       }
       const reply = captureChecklistReply();
       const owner = runOwner();
+      // A run whose record another tab took over sends nothing.
       if (
         !commitRun(owner, () =>
           set({
@@ -695,6 +864,10 @@ export function createPersonalOrganizationUpgradeStore({
       });
     };
 
+    /**
+     * A send whose reply was lost may still have gone out, so read its state
+     * before reporting it; a read that also fails leaves it unconfirmed.
+     */
     const confirmAdditional = async (
       organizationId: string,
       id: string,
@@ -830,6 +1003,7 @@ export function createPersonalOrganizationUpgradeStore({
             });
           });
         } catch (error) {
+          // Keep the previous list and choices; never read as "no projects".
           const status =
             port.isHostOutdated?.(error) === true ? 'host-outdated' : 'error';
           reply.apply(() =>
@@ -856,6 +1030,8 @@ export function createPersonalOrganizationUpgradeStore({
         busy = true;
         try {
           let organizationId = teamId();
+          // An explicit submission claims the record, even from another
+          // tab's run; every later write in it checks that claim.
           let owner: RunOwner;
           if (organizationId === null) {
             submittedName ??= name;
@@ -904,6 +1080,7 @@ export function createPersonalOrganizationUpgradeStore({
           acknowledgments.has(id)
         )
           return;
+        // If browser persistence failed, startup still needs the journal.
         const record = recovery?.read();
         if (
           recovery &&
@@ -915,6 +1092,7 @@ export function createPersonalOrganizationUpgradeStore({
         try {
           await port.status(id, true);
         } catch {
+          // The journal remains readable and can be acknowledged on reopen.
         } finally {
           acknowledgments.delete(id);
         }
@@ -931,6 +1109,7 @@ export function createPersonalOrganizationUpgradeStore({
           if (startFresh) {
             if (!projectsCurrent()) return;
             void get().acknowledgeProjectFailure();
+            // A new operation id has nothing recorded to adopt.
             if (
               !commitRun(owner, () => {
                 conversionOperationId = createId();
@@ -966,6 +1145,8 @@ export function createPersonalOrganizationUpgradeStore({
             get().conversionFailure?.code === 'invalid-canopy-json'
           )
             return;
+          // A failed request, or a restored run whose move never reached
+          // the desktop, plus a confirmed absent journal can be retried.
           if (
             operation === null &&
             get().conversionFailure === null &&
@@ -986,6 +1167,12 @@ export function createPersonalOrganizationUpgradeStore({
             if (!busy) set({ phase: settledPhase() });
           });
         } catch {
+          // Status stays as last known; the dialog offers Check again. A
+          // restored guess the computer could not confirm is not shown as
+          // pending: it offers the offline Retry, and the computer's return
+          // reads it again. A failure records nothing, so a read that began
+          // alongside this one (a reconnect) still lands, and without a guess
+          // to clear it saves nothing over another tab's newer record.
           if (!placeholderOperation) return;
           ticket.apply(() => {
             placeholderOperation = false;
@@ -996,6 +1183,8 @@ export function createPersonalOrganizationUpgradeStore({
       },
 
       rediscover: async (): Promise<void> => {
+        // A move whose reply and follow-up read were both lost shows no
+        // operation, only its failure; it is still read under its saved id.
         if (
           !projectsLive() ||
           (get().operation === null && get().conversionFailure === null)
@@ -1003,6 +1192,8 @@ export function createPersonalOrganizationUpgradeStore({
           return;
         const ticket = captureTicket('write');
         await get().refreshOperation();
+        // Restarting the poll changes nothing saved, so it writes nothing
+        // over a record another tab saved for this run meanwhile.
         if (!ticket.isCurrent()) return;
         polls = 0;
         pollWhilePending();
@@ -1085,6 +1276,7 @@ export function createPersonalOrganizationUpgradeStore({
           });
           reply.apply(() => commitRun(owner, () => set({ promotion })));
         } catch {
+          /* Promotion is committed; retain its follow-up warnings. */
         } finally {
           busy = false;
         }
@@ -1187,6 +1379,9 @@ export function createPersonalOrganizationUpgradeStore({
         existingOrganizationId = record.existingOrganizationId ?? null;
         submittedName =
           record.submittedName ?? (record.promotion ? record.name : undefined);
+        // A run with projects belongs to the computer it started on; a run
+        // without any takes this dialog's computer. The port binds from this
+        // same record, so the two never name different computers.
         const savedComputer =
           record.selection.length > 0 ? record.desktopSessionId : undefined;
         if (port.bindRun) boundDesktopSessionId = port.bindRun(savedComputer);
@@ -1195,8 +1390,12 @@ export function createPersonalOrganizationUpgradeStore({
         restoredSubmission =
           record.promotion === null && submittedName !== undefined;
         conversionVersion += 1;
+        // The invite and phase steps below need no computer, so they follow
+        // the checklist alone; each project read carries its own ticket.
         const reply = captureChecklistReply();
         const host = hostState(record.selection);
+        // Only its own live computer shows the run as moving; another
+        // computer, or its own while offline, offers Retry until it returns.
         placeholderOperation =
           record.conversionFailure?.code !== 'invalid-canopy-json' &&
           (record.promotion !== null || existingOrganizationId !== null) &&
@@ -1266,6 +1465,8 @@ export function createPersonalOrganizationUpgradeStore({
           if (!reply.isCurrent()) return;
           await get().reconcileInvite();
           if (!reply.isCurrent()) return;
+          // Closing during conversion can leave the originally requested invite
+          // unstarted. Resume only that stage; uncertain delivery stays pending.
           if (hasUnsentInvite()) await get().retryInvite();
           reply.apply(() => {
             set({ phase: settledPhase() });
@@ -1296,6 +1497,7 @@ export function createPersonalOrganizationUpgradeStore({
           checklistGeneration += 1;
           set({ retired: true });
           stopPolling();
+          // Clears only this run's record, never a newer one another tab saved.
           commitRun(runOwner(), undefined, true);
         }
       },

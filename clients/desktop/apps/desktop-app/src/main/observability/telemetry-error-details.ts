@@ -1,3 +1,4 @@
+/** Bounded metadata only: never coerce, trim or truncate untrusted values. */
 export function allowlistedErrorCode(value: unknown): string | undefined {
   return typeof value === 'string' &&
     value.length <= 64 &&
@@ -20,6 +21,7 @@ const ERROR_NAMES: ReadonlySet<string> = new Set([
   'TimeoutError',
 ]);
 
+/** Whether a value is one of the standard error names telemetry keeps. */
 export function isStandardErrorName(value: unknown): value is string {
   return typeof value === 'string' && ERROR_NAMES.has(value);
 }

@@ -61,6 +61,7 @@ const LINE_ROWS = [
   { name: 'p95', value: 910, stroke: 'var(--chart-categorical-2)' },
 ];
 
+/** The chart kit: controls, the four charts and what they share. */
 export function ChartsSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

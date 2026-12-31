@@ -15,6 +15,7 @@ export function isUnboundPlugin(server: DetectedMcpServerInfo): boolean {
   );
 }
 
+/** A member preference has no provider dimension. Every selected sibling must agree. */
 export function desktopRouteSupported(
   server: DetectedMcpServerInfo,
   inventory: readonly DetectedMcpServerInfo[],

@@ -1,5 +1,8 @@
 import { readdir } from 'node:fs/promises';
 
+// Host-private root catalog. Trusted absolute paths stay on the host and must
+// never be copied into protocol responses.
+
 export type FilesystemRootKind =
   | 'git-repo'
   | 'workspace-root'
@@ -35,6 +38,7 @@ export interface NamedRootPath {
   absolutePath: string;
 }
 
+/** The attachments directory and whether it currently has visible entries. */
 export interface AttachmentsRootSource {
   absolutePath: string;
   visible: boolean;
@@ -55,6 +59,7 @@ export function createFilesystemRoot(
   };
 }
 
+/** `attachments`, then `canopy-attachments`, then `canopy-attachments-<n>`. */
 export function allocateAttachmentsRootId(
   reservedIds: ReadonlySet<string>,
 ): string {
@@ -65,6 +70,7 @@ export function allocateAttachmentsRootId(
   return id;
 }
 
+/** Keeps root order; a duplicate id resolves to its last root. */
 export function createFilesystemRootCatalog(
   roots: readonly FilesystemRoot[],
 ): FilesystemRootCatalog {
@@ -74,10 +80,19 @@ export function createFilesystemRootCatalog(
   };
 }
 
+export function findFilesystemRoot(
+  catalog: FilesystemRootCatalog,
+  id: string,
+): FilesystemRoot | undefined {
+  return catalog.byId.get(id);
+}
+
+/** A directory holding only `.git` is not worth surfacing as a root. */
 export function hasVisibleRootEntries(entryNames: readonly string[]): boolean {
   return entryNames.some((name) => name !== '.git');
 }
 
+/** Missing or unreadable directories are not visible. */
 export async function readRootVisibility(
   absolutePath: string,
 ): Promise<boolean> {
@@ -119,6 +134,7 @@ export function buildSingleRepoRootCatalog(input: {
 
 export function buildMultiRepoRootCatalog(input: {
   workspaceRoot: NamedRootPath & { gitAware: boolean };
+  /** Parent of every child repo checkout; excluded from the workspace root. */
   reposDir: string;
   repos: readonly NamedRootPath[];
   attachments: AttachmentsRootSource;
@@ -145,6 +161,9 @@ export function buildCoworkRootCatalog(input: {
 }): FilesystemRootCatalog {
   const standalone = (id: string, absolutePath: string): FilesystemRoot =>
     createFilesystemRoot({ id, name: id, kind: 'standalone', absolutePath });
+  // Managed dirs live inside the workspace folder but are surfaced as their
+  // own roots, so the workspace scan skips them even while attachments is
+  // hidden.
   const workspace = createFilesystemRoot({
     ...input.workspace,
     kind: 'standalone',
@@ -164,6 +183,7 @@ export function buildCoworkRootCatalog(input: {
   );
 }
 
+/** Display metadata only; the host supplies a basename or its nonempty platform root path. */
 export function resolveCoworkWorkspaceRootName(
   indexName: string | undefined,
   folderBasename: string,

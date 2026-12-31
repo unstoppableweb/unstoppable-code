@@ -1,7 +1,5 @@
 import {
   SharedArtifactsClientError,
-  type LiveArtifactRefusal,
-  type LiveArtifactsClient,
   type SharedArtifactsClient,
 } from '@canopy/app-core';
 import type { SharedArtifactIpcResult } from '@canopy/desktop-shared/types';
@@ -10,6 +8,7 @@ import {
   normalizeSharedArtifactSitePagePath,
 } from '@canopy/protocol/shared-artifacts';
 
+/** Rebuilds main's typed answer into the value or a client error. */
 async function unwrap<T>(
   call: () => Promise<SharedArtifactIpcResult<T>>,
 ): Promise<T> {
@@ -17,14 +16,15 @@ async function unwrap<T>(
   try {
     result = await call();
   } catch {
+    // The channel itself failed (no handler, a closed window): never a
+    // server answer, so it reads as unavailable.
     throw new SharedArtifactsClientError({ kind: 'unavailable' });
   }
   if (result.ok) return result.value;
-  const live = liveRefusal(result.live);
-  if (live !== undefined)
-    throw new SharedArtifactsClientError({ kind: result.kind, live });
   if (result.code === undefined)
     throw new SharedArtifactsClientError({ kind: result.kind });
+  // A site refusal's local facts (CAN-8079), checked again on receipt: an
+  // unknown detail, or a page that isn't a normalized page path, is dropped.
   const detail = isSharedArtifactSiteRefusalReason(result.detail)
     ? result.detail
     : undefined;
@@ -42,57 +42,15 @@ async function unwrap<T>(
   });
 }
 
-const LIVE_REFUSALS: Readonly<Record<LiveArtifactRefusal, true>> = {
-  disabled: true,
-  tooMany: true,
-  notConnected: true,
-  notListening: true,
-  appListener: true,
-  portInUse: true,
-  ownershipUnavailable: true,
-};
-
-const LIVE_REFUSAL_LIST = Object.keys(LIVE_REFUSALS);
-
-function isLiveRefusal(value: unknown): value is LiveArtifactRefusal {
-  return typeof value === 'string' && LIVE_REFUSAL_LIST.includes(value);
-}
-
-function liveRefusal(value: unknown): LiveArtifactRefusal | undefined {
-  return isLiveRefusal(value) ? value : undefined;
-}
-
-function createDesktopLiveArtifactsClient(
-  api: Window['api']['sharedArtifacts'],
-): LiveArtifactsClient {
-  return {
-    get: async (artifactId) =>
-      (await unwrap(() => api.liveGet(artifactId))).artifact,
-    list: async (params) => {
-      try {
-        return await unwrap(() => api.liveList(params));
-      } catch (error) {
-        if (
-          error instanceof SharedArtifactsClientError &&
-          error.kind === 'invalid_argument' &&
-          error.code === undefined &&
-          error.live === undefined
-        ) {
-          const staticParams = { ...params };
-          delete staticParams.includeLive;
-          return unwrap(() => api.list(staticParams));
-        }
-        throw error;
-      }
-    },
-    updateAudience: (input) => unwrap(() => api.liveUpdateAudience(input)),
-    setPublic: (input) => unwrap(() => api.liveSetPublic(input)),
-    takedown: (input) => unwrap(() => api.liveTakedown(input)),
-    share: (input) => unwrap(() => api.liveShare(input)),
-    servedIn: (workspace) => unwrap(() => api.liveServed(workspace)),
-  };
-}
-
+/**
+ * The desktop `SharedArtifactsClient` (CAN-8018) over main's shared
+ * artifact channels. Main owns the hosted calls, source reads, preparation,
+ * upload and the source index; this sends locators and idempotency keys.
+ *
+ * Desktop mounts no viewer yet (in-app viewing is deferred; opening an
+ * artifact opens the web viewer), so `report` and `readContent` reject with
+ * `capability_unavailable` and main has no channel for them.
+ */
 export function createDesktopSharedArtifactsClient(
   api: Window['api']['sharedArtifacts'] = window.api.sharedArtifacts,
 ): SharedArtifactsClient {
@@ -101,7 +59,6 @@ export function createDesktopSharedArtifactsClient(
     list: (params) => unwrap(() => api.list(params)),
     updateAudience: (input) => unwrap(() => api.updateAudience(input)),
     setPublic: (input) => unwrap(() => api.setPublic(input)),
-    rename: (input) => unwrap(() => api.rename(input)),
     unshare: (input) => unwrap(() => api.unshare(input)),
     takedown: (input) => unwrap(() => api.takedown(input)),
     create: (input) => unwrap(() => api.create(input)),
@@ -109,6 +66,8 @@ export function createDesktopSharedArtifactsClient(
     findBySource: (source) => unwrap(() => api.findBySource(source)),
     pageTitle: (source) => unwrap(() => api.pageTitle(source)),
     findSource: (artifactId) => unwrap(() => api.findSource(artifactId)),
+    // A tile's poster (CAN-8231). The read can't be cancelled across IPC,
+    // so an abort settles this call at once and drops main's answer.
     readPoster: (artifactId, signal) =>
       new Promise((resolve, reject) => {
         const cancelled = (): void =>
@@ -130,11 +89,5 @@ export function createDesktopSharedArtifactsClient(
       Promise.reject(
         new SharedArtifactsClientError({ kind: 'capability_unavailable' }),
       ),
-    live: createDesktopLiveArtifactsClient(api),
-    people: {
-      list: (artifactId) => unwrap(() => api.peopleList(artifactId)),
-      add: (input) => unwrap(() => api.peopleAdd(input)),
-      remove: (input) => unwrap(() => api.peopleRemove(input)),
-    },
   };
 }

@@ -28,6 +28,14 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
 import { getDaemonOwnerSession } from './electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/**
+ * Electron main's daemon access client for
+ * `core.workspace.splitTemporary.{preview,approveDestructive,consumeDestructiveApproval}`
+ * (CAN-9912).
+ *
+ * Routed to `core-daemon` on macOS, Linux, and Windows (`win32: true`) with
+ * zero in-process fallback.
+ */
 export const DAEMON_SPLIT_TEMPORARY_PREVIEW_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -193,7 +201,6 @@ export interface DaemonSplitTemporaryApprovalAccess {
   ): Promise<CoreWorkspaceSplitTemporaryApproveDestructiveResult>;
   consumeDestructiveApproval(
     params: CoreWorkspaceSplitTemporaryConsumeDestructiveApprovalParams,
-    assertCanRemove?: () => void,
   ): Promise<CoreWorkspaceSplitTemporaryConsumeDestructiveApprovalResult>;
   resetForTests(): void;
 }
@@ -217,18 +224,15 @@ export function createDaemonSplitTemporaryApprovalAccess<
     },
     consumeDestructiveApproval(
       params: CoreWorkspaceSplitTemporaryConsumeDestructiveApprovalParams,
-      assertCanRemove?: () => void,
     ): Promise<CoreWorkspaceSplitTemporaryConsumeDestructiveApprovalResult> {
       return sessions().run(
         OP_CONSUME_DESTRUCTIVE_APPROVAL,
-        (session, callOptions) => {
-          assertCanRemove?.();
-          return session.instruction(
+        (session, callOptions) =>
+          session.instruction(
             OP_CONSUME_DESTRUCTIVE_APPROVAL,
             params,
             callOptions,
-          );
-        },
+          ),
       );
     },
     resetForTests(): void {
@@ -274,10 +278,6 @@ export function approveDaemonSplitTemporaryDestructiveOnDaemon(
 
 export function consumeDaemonSplitTemporaryDestructiveApprovalOnDaemon(
   params: CoreWorkspaceSplitTemporaryConsumeDestructiveApprovalParams,
-  assertCanRemove?: () => void,
 ): Promise<CoreWorkspaceSplitTemporaryConsumeDestructiveApprovalResult> {
-  return defaultApprovalAccess.consumeDestructiveApproval(
-    params,
-    assertCanRemove,
-  );
+  return defaultApprovalAccess.consumeDestructiveApproval(params);
 }

@@ -7,8 +7,10 @@ import {
 } from '@canopy/ui-shared/components';
 import { OPERATIONAL_STATUS_COLORS } from '@canopy/ui-shared/lib';
 
+/** Operational status of the run, which inks the status text. */
 export type RunOutputStatus = 'active' | 'success' | 'paused' | 'failed';
 
+/** How a run ended, or that it has not. */
 export type RunOutcome =
   | { readonly kind: 'running' | 'stopping' | 'start-failed' }
   | {
@@ -16,6 +18,7 @@ export type RunOutcome =
       readonly durationMs: number;
     };
 
+/** `4m 35s`, `12s`, `1h 2m`, `340ms`. */
 export function formatRunDuration(durationMs: number): string {
   const milliseconds = Math.max(0, Math.round(durationMs));
   if (milliseconds < 1000) return `${milliseconds}ms`;
@@ -27,6 +30,7 @@ export function formatRunDuration(durationMs: number): string {
   return `${seconds}s`;
 }
 
+/** The modal's one status line: what happened and how long it took. */
 export function describeRunOutcome(outcome: RunOutcome): string {
   switch (outcome.kind) {
     case 'running':
@@ -46,29 +50,55 @@ export function describeRunOutcome(outcome: RunOutcome): string {
   }
 }
 
+// CSI sequences (colors, cursor moves); Copy gives plain text.
 // eslint-disable-next-line no-control-regex
 const ANSI_CSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 
 export interface RunOutputModalProps {
+  /** Modal title — typically the run label (e.g. script/hook name). */
   title: string;
+  /** DOM id for the dialog title (a11y). */
   titleId: string;
+  /** The status line under the title; see {@link describeRunOutcome}. */
   summary: string;
   status: RunOutputStatus;
+  /** ANSI output lines. When empty, the log surface shows `emptyText`. */
   outputLines: readonly string[];
+  /** True while the run is still in flight. Shows the optional Stop button. */
   isRunning: boolean;
   onClose: () => void;
+  /** Stop click handler. Required for the Stop button to appear. */
   onStop?: () => void;
+  /** Stop button label — script section flips between `Stop` and `Stopping…`,
+   * hooks always pass `Stop`. */
   stopLabel?: string;
+  /** Disable the stop button (e.g. while a stop is in-flight). */
   stopDisabled?: boolean;
+  /** Header controls beside Copy, such as the scripts' Search toggle. */
   headerActions?: ReactNode;
+  /** Optional search bar, rendered above the output while open. */
   searchSlot?: ReactNode;
+  /**
+   * Optional dev-server open-control slot, rendered in the header. Rendered
+   * regardless of `isRunning` so the in-memory completed run can still
+   * display detected URLs.
+   */
   devServerSlot?: ReactNode;
+  /** Empty-state copy displayed when `outputLines.length === 0`. */
   emptyText: string;
+  /** Optional additional ANSI output props (search highlighting). */
   ansiSearchQuery?: string;
   ansiActiveMatchIndex?: number;
   ansiOnMatchCountChange?: (count: number) => void;
 }
 
+/**
+ * Shared "enlarge run output" modal used by both {@link HooksSection} and
+ * {@link ScriptsSection}: one status line, Copy, and the log.
+ *
+ * Visible copy is supplied entirely by the caller — this component never
+ * embeds section-specific text.
+ */
 export function RunOutputModal({
   title,
   titleId,
@@ -88,6 +118,7 @@ export function RunOutputModal({
   ansiActiveMatchIndex,
   ansiOnMatchCountChange,
 }: RunOutputModalProps): JSX.Element {
+  // A live run re-renders per chunk; join the log only when it changes.
   const copyText = useMemo(
     () => outputLines.join('\n').replace(ANSI_CSI, ''),
     [outputLines],
@@ -124,6 +155,8 @@ export function RunOutputModal({
         </>
       }
     >
+      {/* The log runs edge to edge and the dialog clips it, so it shares the
+          dialog's corners. */}
       <div
         className="flex min-h-0 flex-1 flex-col overflow-hidden"
         data-testid="run-output-body"

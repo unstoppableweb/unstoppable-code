@@ -27,6 +27,11 @@ import {
   inventorySyncActionSchema,
 } from './actions';
 
+/**
+ * This computer's "Sync lists to the web" switch (CAN-7262). Only a desktop
+ * syncs inventory, so only the desktop host registers the family. Turning
+ * the switch off always asks the person: the port owns that approval.
+ */
 export function createInventorySyncActionFamily<H>(options: {
   port: AgentInventorySyncPort<H>;
   receipts: AgentActionReceiptStore<H>;

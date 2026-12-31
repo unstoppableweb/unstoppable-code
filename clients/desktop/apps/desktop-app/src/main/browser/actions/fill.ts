@@ -25,6 +25,7 @@ import {
 export interface RunFillOptions extends FormActionOptions {
   text: string;
   platform: NodeJS.Platform;
+  /** The host-world prototype setter; its return value intentionally carries no state. */
   fillDirect: () => Promise<unknown>;
 }
 
@@ -44,6 +45,7 @@ interface TargetRead {
   tagName: string;
   role: string;
   inputType: string;
+  /** An input that takes several values, such as a list of addresses. */
   multiple: boolean;
   disabled: boolean;
   readOnly: boolean;
@@ -110,6 +112,7 @@ const FILL_TARGET_FUNCTION = `function() {
   else if (inputType === 'month') format = 'YYYY-MM';
   else if (inputType === 'week') format = 'YYYY-Www';
   else if (inputType === 'color') format = '#RRGGBB';
+  // The defaults a range takes without the attributes, as snapshot rows give them.
   else if (inputType === 'range') format = (element.min || '0') + ' to ' + (element.max || '100') + ' in steps of ' + (element.step || '1');
   const ariaAutocomplete = element.hasAttribute('aria-autocomplete');
   return {
@@ -155,6 +158,12 @@ const EDITING_HOST_FUNCTION = `function() {
   return host;
 }`;
 
+/**
+ * The value an input stores for `text` where the browser rewrites a valid
+ * value: a color in lower case, and a local date-time without zero seconds
+ * and with `T` between its date and time. Any other text is compared as
+ * given: a time input stores a valid time, seconds included, unchanged.
+ */
 export const NORMALIZED_INPUT_VALUE_FUNCTION = `(type, text) => {
   if (type === 'color') return /^#[0-9a-fA-F]{6}$/.test(text) ? text.toLowerCase() : text;
   const clock = value => {
@@ -212,14 +221,22 @@ const CLEAR_EDITOR_FUNCTION = `function() {
     selection.removeAllRanges();
     selection.addRange(range);
   }
+  // An editor that keeps its own document model learns it is empty, or it
+  // would draw its old text again at the next keystroke.
   element.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContent' }));
   return element.textContent === '';
 }`;
 
 const EDITOR_EMPTY_FUNCTION = 'function() { return this.textContent === ""; }';
+// The editor's text is read with each no-break space as a space, so the
+// requested text is folded the same way.
 const EDITOR_MATCHES_FUNCTION = `function(expected) {
   return (${EDITOR_TEXT_FUNCTION}).call(this) === String(expected).replace(/\\u00a0/g, ' ');
 }`;
+// The editor's text before the first character of a block, kept in this
+// isolated world so a secret editor's text never leaves the page. An editor
+// that dropped the character leaves its text unchanged, whatever ends its
+// lines: a block, a <br>, or a newline in a text node.
 const EDITOR_MARK_FUNCTION = `function() {
   if (!globalThis.__canopyEditorMarks) globalThis.__canopyEditorMarks = new WeakMap();
   globalThis.__canopyEditorMarks.set(this, this.textContent);
@@ -318,8 +335,9 @@ async function callObject(
   options: FormActionOptions,
   objectId: string,
   functionDeclaration: string,
+  tracked = true,
 ): Promise<string | undefined> {
-  const response = await options.send(
+  const command = options.send(
     'Runtime.callFunctionOn',
     {
       objectId,
@@ -329,6 +347,9 @@ async function callObject(
     },
     options.target.identity.sessionId,
   );
+  const response = tracked
+    ? await options.lane.trackCommand(command)
+    : await command;
   return objectIdOf(response);
 }
 
@@ -407,6 +428,7 @@ async function normalizedEditor(
     options,
     options.target.objectId,
     EDITING_HOST_FUNCTION,
+    false,
   );
   options.lane.signal.throwIfAborted();
   if (!objectId) return undefined;
@@ -530,6 +552,7 @@ async function dispatchCombo(
     : { completed: true };
 }
 
+/** Types `text`; with `focusTarget`, stops once that element loses focus. */
 async function typeText(
   options: RunFillOptions,
   text: string,
@@ -622,6 +645,8 @@ async function clearEditor(
     options.lane.signal.throwIfAborted();
   }
 
+  // Keys go to whatever has focus, and the click runs page handlers that
+  // can move it: each clearing key is sent only while the editor has it.
   const editorFocused = async (): Promise<boolean> =>
     (await callValue(options, editor.objectId, HAS_FOCUS_FUNCTION)) === true;
   const clicked = await options.click(
@@ -647,6 +672,7 @@ async function clearEditor(
   return { completed: true };
 }
 
+/** The editor no longer has focus: nothing more is typed. */
 async function editorLostFocus(
   options: RunFillOptions,
   editor: PageEditor,
@@ -680,6 +706,9 @@ async function fillEditor(
   if (!editor)
     throw refusal('target_stale', 'The editing host is no longer available.');
   given.lane.signal.throwIfAborted();
+  // The editing host receives the input and is what the receipt describes.
+  // Its secrecy is read before it is focused or cleared, since a page can
+  // drop the marker then.
   const hostSecret =
     !given.secret &&
     given.classifyInputTarget !== undefined &&
@@ -696,6 +725,7 @@ async function fillEditor(
     cleared = await clearEditor(options, editor);
   } catch (error) {
     if (!(error instanceof FormActionError)) throw error;
+    // The direct clear has already crossed the dispatch boundary.
     const observed = await readEditorText(options, editor.objectId);
     return withWarnings(
       {
@@ -748,6 +778,8 @@ async function fillEditor(
     );
   }
 
+  // Clearing runs page handlers, which can move focus, and keys go to
+  // whatever has focus. An empty editor has nowhere else for the caret.
   const focused = await options.focus({
     objectId: editor.objectId,
     backendNodeId: editor.target.identity.backendNodeId,
@@ -763,12 +795,15 @@ async function fillEditor(
     );
   if (!focused.focused) return editorLostFocus(options, editor, read);
 
+  // An editor's text holds each line break as LF, as a textarea does.
   const text = options.text.replace(/\r\n?/g, '\n');
   const characters = Array.from(text);
   for (let index = 0; index < characters.length; index += 1) {
     options.lane.signal.throwIfAborted();
     const character = characters[index];
     if (character === undefined) continue;
+    // The page's handlers can move focus after any character. Focus is
+    // checked, not taken, so the caret stays where typing left it.
     if (
       index > 0 &&
       (await callValue(options, editor.objectId, HAS_FOCUS_FUNCTION)) !== true
@@ -779,6 +814,8 @@ async function fillEditor(
         read,
         'The editor lost focus while typing, so the rest of the text was not typed.',
       );
+    // Enter is never a dropped first character; the check applies to the
+    // first character of each block.
     const blockStart =
       character !== '\n' && (index === 0 || characters[index - 1] === '\n');
     if (blockStart)
@@ -800,6 +837,7 @@ async function fillEditor(
         EDITOR_CHANGED_FUNCTION,
       );
       if (accepted !== true) {
+        // A retry must not move the caret, so focus is checked, not taken.
         if (
           (await callValue(options, editor.objectId, HAS_FOCUS_FUNCTION)) !==
           true
@@ -900,6 +938,13 @@ async function fillCompound(
   );
 }
 
+/**
+ * The text a field holds for `text`. A single-line input drops line breaks
+ * from any value it is given, and a textarea stores each as LF. An email or
+ * URL input also strips ASCII whitespace from both ends, and an email input
+ * that takes several addresses strips it around each one. Only ASCII
+ * whitespace: the browser keeps a no-break space.
+ */
 function storedText(read: TargetRead, text: string): string {
   if (read.tagName !== 'input') return text.replace(/\r\n?/g, '\n');
   const line = text.replace(/[\r\n]/g, '');
@@ -917,11 +962,15 @@ async function fillTextInput(
   const initial = await directFill(options);
   if (!initial.completed)
     return withWarnings(inputResult('direct', initial), read);
+  // The value is compared, and typed, the way the field holds it: a typed CR
+  // would be one more Enter, and in an input Enter can submit the form.
   const expected = storedText(read, options.text);
   let verdict = await compareValue(options, options.target.objectId, expected);
   if (verdict.matches)
     return withWarnings(inputResult('direct', { completed: true }), read);
 
+  // Focusing the field can fall back to a real click, which would be the
+  // user's pick.
   const typing = options.text.length <= 4000 && options.pickMode !== true;
   const warnings = typing
     ? ['The page reverted the value; typed it instead.']
@@ -934,6 +983,8 @@ async function fillTextInput(
         ];
   let inputMode: 'trusted' | 'direct' = 'direct';
   if (typing) {
+    // Keys go to whatever has focus, and the page's handlers may have moved
+    // it while they reverted the value.
     const focused = await options.focus();
     if (!focused.completed)
       return withWarnings(inputResult('trusted', focused), read, warnings);
@@ -971,6 +1022,8 @@ async function fillTextInput(
     const selected = await dispatchCombo(options, 'ControlOrMeta+A');
     if (!selected.completed)
       return withWarnings(inputResult('trusted', selected), read, warnings);
+    // A select-all handler can move focus too; the next key would replace
+    // another field's content.
     if (
       (await callValue(
         options,
@@ -1021,6 +1074,7 @@ async function fillTextInput(
   );
 }
 
+/** Fills a supported form control, using real keys when the page rejects a setter. */
 export async function runFill(
   options: RunFillOptions,
 ): Promise<FormActionResult> {

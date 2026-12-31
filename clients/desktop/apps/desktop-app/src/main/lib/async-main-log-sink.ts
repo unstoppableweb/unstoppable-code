@@ -14,6 +14,7 @@ export function isolatedMainLogPath(dataRoot: string): string {
 }
 
 export interface MainLogFlushResult {
+  /** All counters are cumulative through this fence, not a durability/fsync claim. */
   throughSequence: number;
   writtenRecords: number;
   failedRecords: number;
@@ -21,6 +22,7 @@ export interface MainLogFlushResult {
   failedGapNotices: number;
 }
 
+/** One file operation at a time; logging admission never performs file I/O. */
 export class AsyncMainLogSink {
   private tail: Promise<void> = Promise.resolve();
   private pendingBytes = 0;
@@ -54,6 +56,7 @@ export class AsyncMainLogSink {
     ) {
       this.dropped += 1;
       this.gap += 1;
+      // Report once per pending gap, never through the forwarded console.
       if (this.gap === 1)
         this.report('Main log admission lost records', { closed: this.closed });
       return;
@@ -67,7 +70,7 @@ export class AsyncMainLogSink {
         this.written += 1;
       } catch (error) {
         this.failed += 1;
-        this.size = null;
+        this.size = null; // Re-stat before attempting a later entry.
         this.report('Main log append failed', error);
       } finally {
         this.pendingBytes -= bytes;
@@ -84,12 +87,15 @@ export class AsyncMainLogSink {
   private report(message: string, context?: unknown): void {
     try {
       this.options.fallback(message, context);
-    } catch {}
+    } catch {
+      /* Diagnostics cannot break admission. */
+    }
   }
 
   private queueGap(): void {
     if (this.gap === 0 || this.gapQueued) return;
     this.gapQueued = true;
+    // Small counted notice, not the lost payloads. All accepted payloads are capped.
     this.tail = this.tail.then(async (): Promise<void> => {
       const count = this.gap;
       this.gap = 0;
@@ -160,6 +166,8 @@ export class AsyncMainLogSink {
           this.size = Buffer.byteLength(cropped);
           this.nextRotationAttemptAt = 0;
         } catch (cropError) {
+          // Rotation is ancillary: the library still appends after crop failure.
+          // A partial crop may have changed the file even when it rejected.
           this.size = null;
           this.nextRotationAttemptAt = performance.now() + 5000;
           this.report('Could not crop main log; continuing append', cropError);
@@ -175,7 +183,10 @@ export class AsyncMainLogSink {
     } else {
       try {
         this.size = (await stat(this.options.path)).size;
-      } catch {}
+      } catch {
+        // The append succeeded; an unknown size must not mark its record failed.
+        // Keep null so the next entry re-stats before considering rotation.
+      }
     }
   }
 
@@ -184,13 +195,15 @@ export class AsyncMainLogSink {
     this.queueGap();
     const throughSequence = this.sequence;
     const droppedRecords = this.dropped;
-    return this.tail.then((): MainLogFlushResult => ({
-      throughSequence,
-      droppedRecords,
-      writtenRecords: this.written,
-      failedRecords: this.failed,
-      failedGapNotices: this.failedGaps,
-    }));
+    return this.tail.then(
+      (): MainLogFlushResult => ({
+        throughSequence,
+        droppedRecords,
+        writtenRecords: this.written,
+        failedRecords: this.failed,
+        failedGapNotices: this.failedGaps,
+      }),
+    );
   }
 
   public drain(): Promise<MainLogFlushResult> {

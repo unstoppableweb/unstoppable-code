@@ -196,6 +196,7 @@ export function createDelegationRegistryReader(
             streamRevision: descriptor.streamRevision,
             openedAt: descriptor.openedAt ?? null,
             latestRowTimestamp: descriptor.latestRowTimestamp,
+            // Current, like the other stream fields: only the result is fenced.
             contentRevision: descriptor.settleReceipt?.streamRevision ?? null,
             cardState: descriptor.cardState,
           }
@@ -306,6 +307,7 @@ export function createDelegationRegistryReader(
           'Delegation answer is unavailable',
         );
       if (entry.answer.kind === 'empty') {
+        // Same byte rules as contentRange, over zero bytes.
         if (input.offset !== 0 || input.limit < 4 || input.limit > 65_536)
           return failure('invalid_request', 'Invalid answer range');
         return { text: '', byteLength: 0, encoding: 'utf8' };

@@ -13,7 +13,14 @@ import {
 
 const noop = (): void => undefined;
 
+/**
+ * `/account/profile` while its route loads: the Profile section as it reads
+ * before a username is claimed (Publish profile, then Username). Light on
+ * purpose: the host's loading frame draws it before the page's chunk loads.
+ * Which sections follow depends on the profile itself, so they are left out.
+ */
 export function PublicProfilePageSkeleton(): JSX.Element {
+  // `PublicProfileEditor`'s wrapper and its Profile section.
   return (
     <div className="flex flex-col gap-10">
       <SettingsRowsSection title="Profile">

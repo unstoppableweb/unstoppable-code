@@ -64,7 +64,7 @@ export function HeadlineCard({
         </div>
         <div className="flex flex-col gap-0">
           <div
-            className="text-lg font-medium fg-primary"
+            className="text-lg font-semibold fg-primary"
             data-testid={`${testId}-value`}
           >
             {formatHeadlineValue(spec, last7d)}

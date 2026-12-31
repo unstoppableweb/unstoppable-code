@@ -1,11 +1,21 @@
+// Must stay first: files created before it get the wrong owner (CAN-10357).
 import './user-default-owner';
-import { processExitRecord } from './process-exit-record';
 import { realpathSync } from 'node:fs';
-import type { CallbackPageStyle } from '@canopy/core-runtime/node/branded-callback-page';
-import { mcpOAuthTokenLegacyPaths } from '@canopy/core-runtime/node/mcp-oauth';
-import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED } from '@canopy/core-runtime/node/cloud-account/activation';
-import { compiledBuildIdentity } from '@canopy/core-runtime/node/build-identity';
+import { homedir } from 'node:os';
 import {
+  assertHostBuildStorageStartup,
+  assertOwnedStorageDirectory,
+  canonicalStoragePath,
+} from '@canopy/core-platform/build-storage-startup';
+import { assertDaemonSecureStorageReady } from '@canopy/core-runtime/node/build-storage-startup';
+import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED } from '@canopy/core-runtime/node/cloud-account/activation';
+import {
+  compiledBuildIdentity,
+  dataDirectoryOverride,
+  isDevelopmentOrTestBuild,
+} from '@canopy/core-runtime/node/build-identity';
+import {
+  historicalSecureDataDir,
   resolveSecureDataDir,
   resolveLegacyCredentialPaths,
   resolveLegacyDataRootFilePaths,
@@ -13,7 +23,7 @@ import {
   type BrandSecureDirectoryNames,
 } from '@canopy/core-runtime/node/secure-data-dir';
 import { isSea } from 'node:sea';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { ShutdownReport } from '@canopy/core-runtime';
 import {
   WINDOWS_PIPE_SECURITY_FILE,
@@ -25,24 +35,16 @@ import {
   hostPlatformServices,
   loadWindowsPipeSecurity,
 } from '@canopy/core-platform';
-import { createSecretProtectionOwner } from '@canopy/core-platform/secret-protection/owner';
-import {
-  CANOPY_DAEMON_EXIT_USAGE,
-  isOlderCanopyBuild,
-} from '@canopy/core-transport';
-import { recordServiceReady } from '@canopy/core-runtime/node/service/last-good';
-import { LINKED_LAST_GOOD } from '@canopy/core-runtime/node/service/layout';
-import { createDaemonRootMigration } from './root-migration';
+import { createNativeSecretProtectionOwner } from '@canopy/core-platform/secret-protection/owner';
 import {
   CanopyDaemonUsageError,
   parseCanopyDaemonArguments,
 } from './arguments';
 import { consumeDaemonHandoff } from './claim-handoff';
-import { assertDaemonDataFolderReady, daemonDataFolder } from './data-folder';
 import { consumeAmbientGitHubTokens } from './execution-hosts';
 import { daemonOwnedChildAddon } from './companion-paths';
 import { readDaemonCloudEndpoint } from './cloud-account';
-import { copilotSealedImportFromBuild, startCanopyDaemon } from './daemon';
+import { startCanopyDaemon } from './daemon';
 import {
   setInvalidRemoteDefaultSink,
   type InvalidRemoteDefaultSource,
@@ -61,8 +63,7 @@ import {
   type DaemonLifetime,
   type DaemonOutcome,
 } from './lifetime';
-import { failureOutcome, shutdownOutcome } from './process-control';
-import { deliverPendingSignals, listenForStopSignals } from './stop-signals';
+import { failureOutcome, listenForStopSignals } from './process-control';
 import {
   DAEMON_AGENT_WORKER,
   daemonExecutionHostEntries,
@@ -73,12 +74,7 @@ import { runRequestedCodexMcpLauncher } from './codex-mcp-launcher-entry';
 import { runRequestedSqliteMainCopier } from './sqlite-main-copier';
 import { runRequestedExecutionHostShell } from '@canopy/core-platform/execution-host/shell';
 import { absorbClosedStderr } from './stderr-closure';
-import { createDaemonEgressPolicy } from './egress-policy';
-import { applyEnvironmentProxy } from './environment-proxy';
-import { isBlockedByEgress } from './integration-credential-validate';
 import { startDaemonHeapGuard } from './heap-guard';
-import { recordLastGoodWhenFree } from './service-last-good';
-import { waitAsService, type ServiceWait } from './service-prelude';
 import { createDaemonStartupTiming } from './startup-timing';
 import { processUserDefaultOwner } from '@canopy/core-platform/default-owner';
 
@@ -86,15 +82,8 @@ declare const __CANOPY_DAEMON_BUILD_VERSION__: string | undefined;
 declare const __CANOPY_DAEMON_SECURE_DIR_NAMES__:
   | BrandSecureDirectoryNames
   | undefined;
-declare const __CANOPY_DAEMON_SERVICE_WAIT__:
-  | Promise<ServiceWait | undefined>
-  | undefined;
 declare const __CANOPY_DAEMON_BUILD_BRAND_ID__: string | undefined;
-declare const __CANOPY_DAEMON_BUILD_CLI_NAME__: string | undefined;
 declare const __CANOPY_DAEMON_BUILD_BRAND_DISPLAY_NAME__: string | undefined;
-declare const __CANOPY_DAEMON_BUILD_CALLBACK_PAGE_STYLE__:
-  | CallbackPageStyle
-  | undefined;
 declare const __CANOPY_DAEMON_BUILD_BRAND_TOOL_NAMESPACE__: string | undefined;
 declare const __CANOPY_DAEMON_BUILD_SOURCE_REPOSITORY_URL__:
   | string
@@ -107,13 +96,16 @@ declare const __CANOPY_DAEMON_BUILD_PROJECT_CONFIG_DIR_NAMES__:
   | undefined;
 
 declare const __CANOPY_DAEMON_CLOUD_ENDPOINT__: unknown;
-declare const __CANOPY_GOOGLE_OAUTH_CLIENT_SECRET__: string | undefined;
-declare const __CANOPY_DAEMON_LAUNCHDARKLY_CLIENT_SIDE_ID__: string | undefined;
 declare const __CANOPY_DAEMON_E2E_CLOUD__:
   | { readonly wellKnownNamespace: string; readonly apiNamespace: string }
   | null
   | undefined;
 
+/**
+ * An E2E build's per-run Cloud (CAN-6997), as the app's
+ * `CANOPY_E2E_CLOUD_BASE_URL` override. Other builds define the constant
+ * null, so this is eliminated and the variable is never read.
+ */
 function e2eCloudEndpoint(): unknown {
   if (
     typeof __CANOPY_DAEMON_E2E_CLOUD__ === 'undefined' ||
@@ -124,15 +116,6 @@ function e2eCloudEndpoint(): unknown {
   return baseUrl ? { ...__CANOPY_DAEMON_E2E_CLOUD__, baseUrl } : null;
 }
 
-function e2eGitHubBaseUrl(): string | undefined {
-  if (
-    typeof __CANOPY_DAEMON_E2E_CLOUD__ === 'undefined' ||
-    __CANOPY_DAEMON_E2E_CLOUD__ === null
-  )
-    return undefined;
-  return process.env.CANOPY_GITHUB_OAUTH_BASE_URL?.trim() || undefined;
-}
-
 declare const __CANOPY_DAEMON_BUILD_ID__: string | undefined;
 declare const __CANOPY_DAEMON_BUILD_FLAVOR__: string | undefined;
 declare const __CANOPY_DAEMON_BUILD_LAUNCHER_IDENTIFIER__: string | undefined;
@@ -140,8 +123,9 @@ declare const __CANOPY_DAEMON_BUILD_SECURE_MODE__: string | undefined;
 declare const __CANOPY_DAEMON_BUILD_TEAM_ID__: string | undefined;
 declare const __CANOPY_DAEMON_BUILD_NUMBER__: string | undefined;
 
-const EXIT_USAGE = CANOPY_DAEMON_EXIT_USAGE;
+const EXIT_USAGE = 64;
 
+/** win32: the process identity helper beside the executable, or the checkout's staged one. */
 function daemonWindowsProcessPath(): string {
   if (isSea())
     return join(dirname(realpathSync(process.execPath)), WINDOWS_PROCESS_FILE);
@@ -156,6 +140,22 @@ function daemonWindowsProcessPath(): string {
     : '';
 }
 
+function shutdownOutcome(report: ShutdownReport): DaemonOutcome {
+  const failed = report.phases.filter(({ status }) => status !== 'completed');
+  return failed.length > 0
+    ? {
+        code: 1,
+        message: `Shutdown phases did not complete: ${failed.map(({ id }) => id).join(', ')}`,
+      }
+    : { code: 0, message: '' };
+}
+
+/**
+ * `--profile worker`: a split core's supervised worker (CAN-5073). It runs
+ * until its core's binding ends or a stop signal, and never publishes.
+ */
+// CAN-7169: a suppressed remote default branch is reported by source only;
+// the remote's text never reaches stderr.
 function reportInvalidRemoteDefault(source: InvalidRemoteDefaultSource): void {
   process.stderr.write(
     `Suppressed a remote default branch that is not a valid branch name (${source}).\n`,
@@ -195,9 +195,12 @@ async function runWorker(dataRoot: string): Promise<DaemonOutcome> {
   }
 }
 
+// Only fixed text reaches stderr; never print stacks, causes, or paths.
 async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
   setInvalidRemoteDefaultSink(reportInvalidRemoteDefault);
   const defaultOwner = processUserDefaultOwner();
+  // A missing addon stays quiet: refusals keep their exact one-line stderr,
+  // and the Windows start that needs the addon reports it.
   if (
     defaultOwner?.state === 'failed' &&
     defaultOwner.stage !== 'addon_unavailable'
@@ -212,23 +215,66 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     if (!(error instanceof CanopyDaemonUsageError)) throw error;
     return {
       code: EXIT_USAGE,
-      message: `${error.message}\nUsage: --data-root <path> --runtime-mode <prod|rc|dev> [--lifetime <service|session>]`,
+      message: `${error.message}\nUsage: --data-root <path> --runtime-mode <prod|rc|dev>`,
     };
   }
   if (typeof __CANOPY_DAEMON_SECURE_DIR_NAMES__ === 'undefined')
     return { code: 1, message: 'Daemon secure directory names unavailable.' };
+  // adddup2 clears CLOEXEC: claim before handoff, graph creation or any spawn.
   const buildIdentity = compiledBuildIdentity(
     typeof __CANOPY_DAEMON_BUILD_BRAND_ID__ === 'string'
       ? __CANOPY_DAEMON_BUILD_BRAND_ID__
       : '',
   );
-  const folder = daemonDataFolder(parsed.dataRoot, buildIdentity);
-  assertDaemonDataFolderReady(
-    folder,
-    buildIdentity,
-    __CANOPY_DAEMON_SECURE_DIR_NAMES__,
+  const dataOverride = dataDirectoryOverride(process.env, 'CANOPY_DATA_DIR');
+  const secureOverride = dataDirectoryOverride(
+    process.env,
+    'CANOPY_SECURE_DATA_DIR',
   );
-  parsed = { ...parsed, dataRoot: folder.dataRoot };
+  if (!dataOverride && !secureOverride) {
+    const suppliedHome = homedir();
+    const home = canonicalStoragePath(suppliedHome);
+    const ordinaryDataRoot = join(
+      home,
+      `.${buildIdentity.brandId}${buildIdentity.build === 'stable' ? '' : `-${buildIdentity.build}`}`,
+    );
+    const ordinaryRoot = assertOwnedStorageDirectory(ordinaryDataRoot);
+    // Without an explicit override, only dev/test hosts may supply custom argv roots.
+    const selectedRootOverride =
+      canonicalStoragePath(parsed.dataRoot) !== ordinaryRoot.canonicalPath;
+    if (selectedRootOverride) {
+      if (!isDevelopmentOrTestBuild())
+        throw new Error(
+          'Data directory overrides require a dev or test build.',
+        );
+    } else {
+      // Rebase only the trusted HOME prefix; aliases below it remain observable.
+      const homeRelativeRoot = relative(suppliedHome, parsed.dataRoot);
+      const requestedRoot =
+        homeRelativeRoot !== '..' &&
+        !homeRelativeRoot.startsWith(`..${sep}`) &&
+        !isAbsolute(homeRelativeRoot)
+          ? join(home, homeRelativeRoot)
+          : parsed.dataRoot;
+      assertOwnedStorageDirectory(requestedRoot);
+      // The daemon's authority and runtime require the admitted canonical spelling.
+      parsed = { ...parsed, dataRoot: ordinaryRoot.canonicalPath };
+      assertHostBuildStorageStartup({ home, identity: buildIdentity });
+      assertDaemonSecureStorageReady({
+        historicalPresent:
+          assertOwnedStorageDirectory(
+            historicalSecureDataDir(
+              home,
+              __CANOPY_DAEMON_SECURE_DIR_NAMES__,
+              buildIdentity.build,
+            ),
+          ).kind !== 'missing',
+        nestedPresent:
+          assertOwnedStorageDirectory(join(parsed.dataRoot, 'secure-storage'))
+            .kind !== 'missing',
+      });
+    }
+  }
   if (parsed.profile === 'worker') return runWorker(parsed.dataRoot);
   const os = hostPlatformOperatingSystem();
   if (parsed.w5Recovery) {
@@ -238,6 +284,8 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     });
     if (!recoveryAuth) throw new Error('Recovery handoff unavailable.');
     const { runDaemonW5Recovery } = await import('./w5-recovery');
+    // Windows: the ordinary daemon's owner-only pipe and process identity
+    // helper (CAN-10396). A missing resource fails closed here.
     const pipeSecurity =
       os === 'win32'
         ? loadWindowsPipeSecurity(
@@ -271,20 +319,13 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
           ? __CANOPY_DAEMON_BUILD_VERSION__
           : '0.0.0-dev',
     });
+    // Exit cold. The desktop still performs capture and permanent bootstrap retirement
+    // before its separate ordinary launch; recovery cannot publish readiness.
     return { code: 0, message: '' };
   }
-  const wait = await (typeof __CANOPY_DAEMON_SERVICE_WAIT__ === 'undefined'
-    ? waitAsService()
-    : __CANOPY_DAEMON_SERVICE_WAIT__);
-  if (!wait) absorbClosedStderr(process.stderr, os);
-  const stops = listenForStopSignals(process);
-  if (wait) {
-    await deliverPendingSignals();
-    if (wait.stopping.aborted) return { code: 0, message: '' };
-  }
-  const waitedMs = wait?.waitedMs ?? 0;
+  absorbClosedStderr(process.stderr, os);
+  // CAN-9855: buffered until the daemon holds its data root's W5 presence.
   const startupTiming = createDaemonStartupTiming({
-    now: () => Math.round(performance.now() - waitedMs),
     ...(typeof __CANOPY_DAEMON_BUILD_VERSION__ === 'string' && {
       buildVersion: __CANOPY_DAEMON_BUILD_VERSION__,
     }),
@@ -320,15 +361,21 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     build: releaseBuild,
   });
   logPreparedMigration(parsed.migrationChannel === true, migration);
+  // CAN-9055 B3: a channel the daemon couldn't claim declines the copy and
+  // startup goes on, as a locked slot does (internal build 642 exited here).
   if (parsed.migrationChannel && migration.kind === 'not_launcher')
     releaseUnclaimedLauncherChannel();
   const { closureReceipt, gitReceipt, ...options } = parsed;
   if (closureReceipt) lifetime.requestClosureReceipt();
   if (gitReceipt) lifetime.requestGitReceipt();
+  const stops = listenForStopSignals(process);
   const handoff = await consumeDaemonHandoff({
     env: process.env,
     openStream: () => process.stdin,
   });
+  // CAN-9911 M8: remove ambient GITHUB_TOKEN/GH_TOKEN from process.env before
+  // snapshotting `options.environment`, so scripts, hooks, Git commands, and
+  // execution hosts never inherit them (skill store binding stays unrouted until S-b).
   const skillGitHubTokens = consumeAmbientGitHubTokens(process.env);
   const { claimHandle, ownerSecret, ownerProcess, migrationAuth } = handoff;
   startupTiming.mark('handoff_consumed');
@@ -366,45 +413,25 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
         ? null
         : __CANOPY_DAEMON_CLOUD_ENDPOINT__),
   );
-  const copilotSealedImport = copilotSealedImportFromBuild(
-    {
-      brand: buildIdentity.brandId,
-      build: buildVersion,
-      sourceFlavor: releaseBuild.launcherIdentifier,
-      sourceMode: releaseBuild.secureMode,
-    },
-    e2eGitHubBaseUrl(),
-  );
-  const egressPolicy = createDaemonEgressPolicy();
-  await applyEnvironmentProxy({
-    environment: process.env,
-    isBlocked: (proxyOrigin) =>
-      isBlockedByEgress(proxyOrigin, options.dataRoot, egressPolicy),
-    report: (message) => {
-      process.stderr.write(`${message}\n`);
-    },
-  });
   const heapGuard = startDaemonHeapGuard({ host: 'core-daemon' });
-  const secureDataRoot = resolveSecureDataDir({
-    dataRoot: options.dataRoot,
-    environment: process.env,
-  }).path;
   const daemon = await startCanopyDaemon({
     startupSignal: stops.signal,
     startupTiming,
     heapGuard,
     recordStartupSeal: (sealed) => lifetime.recordSeal(sealed),
     nativeProtectionFor: (platform, identity) =>
-      createSecretProtectionOwner({
+      createNativeSecretProtectionOwner({
         ...identity,
         ...buildIdentity,
         os: platform.os,
         supervision: platform.supervision,
         secureFiles: platform.secureFiles,
-        secureDataRoot,
       }),
     ...options,
-    secureDataRoot,
+    secureDataRoot: resolveSecureDataDir({
+      dataRoot: options.dataRoot,
+      environment: process.env,
+    }).path,
     legacyPatPaths: resolveLegacyPatPaths({
       dataRoot: options.dataRoot,
       environment: process.env,
@@ -414,17 +441,12 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
       environment: process.env,
       fileName: 'linear-token.enc',
     }),
+    // CAN-10597: main reads the gateway key file from its secure folder,
+    // then the data root; the device gateway's from the secure folder only.
     legacyModelGatewayPaths: resolveLegacyDataRootFilePaths({
       dataRoot: options.dataRoot,
       environment: process.env,
       fileName: 'model-gateway-credentials.json',
-    }),
-    legacyMcpOAuthTokenPaths: mcpOAuthTokenLegacyPaths({
-      dataRoot: options.dataRoot,
-      environment: process.env,
-    }),
-    ...(typeof __CANOPY_GOOGLE_OAUTH_CLIENT_SECRET__ === 'string' && {
-      bundledGoogleOAuthClientSecret: __CANOPY_GOOGLE_OAUTH_CLIENT_SECRET__,
     }),
     legacyLocalModelGatewayPaths: [
       join(
@@ -436,19 +458,13 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
       ),
     ],
     githubCredentialIdentity: buildIdentity,
-    rootMigration: createDaemonRootMigration({
-      identity: buildIdentity,
-      dataRoot: options.dataRoot,
-      environment: process.env,
-    }),
+    // Taken after the handoff consumed its marker, so Git children never see it.
     environment: { ...process.env },
+    // The stripped GitHub tokens reach only the skill store's GitHub reads.
     skillGitHubTokens,
     brandId: buildIdentity.brandId,
     ...(typeof __CANOPY_DAEMON_BUILD_BRAND_DISPLAY_NAME__ === 'string' && {
       brandDisplayName: __CANOPY_DAEMON_BUILD_BRAND_DISPLAY_NAME__,
-    }),
-    ...(typeof __CANOPY_DAEMON_BUILD_CALLBACK_PAGE_STYLE__ !== 'undefined' && {
-      callbackPageStyle: __CANOPY_DAEMON_BUILD_CALLBACK_PAGE_STYLE__,
     }),
     ...(typeof __CANOPY_DAEMON_BUILD_BRAND_TOOL_NAMESPACE__ === 'string' && {
       brandToolNamespace: __CANOPY_DAEMON_BUILD_BRAND_TOOL_NAMESPACE__,
@@ -460,6 +476,9 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
       typeof __CANOPY_DAEMON_BUILD_COWORK_DIR_NAME__ === 'string'
         ? __CANOPY_DAEMON_BUILD_COWORK_DIR_NAME__
         : '',
+    // The delegation host ports' brand tool namespace; a build without it
+    // installs none, so delegation reads keep refusing.
+    // CAN-9910 S1: every project config folder project discovery scans.
     ...(typeof __CANOPY_DAEMON_BUILD_PROJECT_CONFIG_DIR_NAMES__ !==
       'undefined' && {
       projectConfigDirNames: __CANOPY_DAEMON_BUILD_PROJECT_CONFIG_DIR_NAMES__,
@@ -477,30 +496,29 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
       dirname(process.execPath),
       WINDOWS_PIPE_SECURITY_FILE,
     ),
-    ...(isSea() && {
-      executionHostsDirectory: daemonExecutionHostEntries().directory,
-    }),
+    // CAN-5088: terminals in a supervised terminal host (Windows: CAN-5091).
     terminals: {},
+    // CAN-5089: code-graph builds and reads in budgeted hosts.
     codeGraph: {},
+    // CAN-5087: scripts in owned process trees.
     scripts: true,
+    // CAN-5086: workflows in a supervised pipeline host.
     pipelines: {},
+    // CAN-9909 G0-2: agent turns and helpers on the in-process agent host,
+    // composed only behind the agent namespace rows.
     agentWorker: DAEMON_AGENT_WORKER,
+    // CAN-6997: daemon Cloud account custody, selected on every platform.
     cloudAccount: {
       cloud: cloudEndpoint,
     },
-    ...(typeof __CANOPY_DAEMON_LAUNCHDARKLY_CLIENT_SIDE_ID__ === 'string' && {
-      featureFlags: {
-        clientSideId: __CANOPY_DAEMON_LAUNCHDARKLY_CLIENT_SIDE_ID__,
-      },
-    }),
     buildVersion,
     buildFlavor: releaseBuild.flavor,
     isPackaged: isSea(),
     ...(deviceKeyMigration && { migration: deviceKeyMigration }),
-    ...(copilotSealedImport && { copilotSealedImport }),
   })
     .catch(async (error: unknown) => {
       heapGuard.stop();
+      // CAN-9855: a failed start keeps the steps it finished.
       await Promise.race([
         startupTiming.flush(),
         new Promise<void>((done) => setTimeout(done, 1_000).unref()),
@@ -508,28 +526,9 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
       throw error;
     })
     .finally(() => ownerSecret?.fill(0));
-  const lastGood =
-    options.lifetime === 'service' &&
-    isSea() &&
-    os !== 'win32' &&
-    typeof __CANOPY_DAEMON_BUILD_CLI_NAME__ === 'string'
-      ? recordLastGoodWhenFree({
-          record: () =>
-            recordServiceReady({
-              executable: process.execPath,
-              cliName: __CANOPY_DAEMON_BUILD_CLI_NAME__,
-              buildVersion,
-              store: LINKED_LAST_GOOD,
-              pointsAtCurrent: true,
-              isOlderBuild: isOlderCanopyBuild,
-            }),
-          report: (message) => {
-            process.stderr.write(message);
-          },
-        })
-      : undefined;
   let e2eCompositionReceipt: string | undefined;
   let e2eReceiptFailure: { readonly error: unknown } | undefined;
+  // A lane-only receipt: boolean composition facts, never an endpoint or key.
   if (
     typeof __CANOPY_DAEMON_E2E_CLOUD__ !== 'undefined' &&
     __CANOPY_DAEMON_E2E_CLOUD__ !== null
@@ -550,6 +549,8 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
         { mode: 0o600 },
       );
     } catch (error) {
+      // The lane needs the receipt: stop and seal the started daemon below,
+      // then fail with the write's error.
       e2eReceiptFailure = { error };
     }
   }
@@ -560,12 +561,16 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
   try {
     report = await daemon.stop(reason);
   } finally {
-    await lastGood?.stop();
     heapGuard.stop();
+    // seal never rejects, so a failed stop keeps its own error.
     lifetime.recordSeal(await daemon.seal());
+    // After the seal, which ends the Git host, so no later selection is missed.
     lifetime.recordGitSelections(daemon.gitSelections());
+    // The smoke requires an empty runtime directory after clean shutdown.
     if (e2eCompositionReceipt) {
       const { rm } = await import('node:fs/promises');
+      // A partly written receipt is removed too; the write's error stays the
+      // one thrown.
       await rm(e2eCompositionReceipt, { force: true }).catch(
         (error: unknown) => {
           if (!e2eReceiptFailure) throw error;
@@ -573,6 +578,9 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
       );
     }
   }
+  // A lane-only shutdown receipt beside runtime/, which must end empty: the
+  // stop reason and phase statuses only. Best-effort, so it never changes the
+  // stop or the exit. Gated on the build constant, so it is eliminated.
   if (
     typeof __CANOPY_DAEMON_E2E_CLOUD__ !== 'undefined' &&
     __CANOPY_DAEMON_E2E_CLOUD__ !== null
@@ -584,34 +592,26 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
         JSON.stringify({
           pid: process.pid,
           reason,
-          phases: report.phases.map(({ id, name, status, error }) => ({
-            id,
-            name,
-            status,
-            error,
-          })),
+          phases: report.phases.map(({ id, status }) => ({ id, status })),
         }),
         { mode: 0o600 },
       );
-    } catch {}
+    } catch {
+      // The lane reads a missing receipt as an unproven stop.
+    }
   }
   if (e2eReceiptFailure) throw e2eReceiptFailure.error;
-  const outcome = shutdownOutcome(report);
-  return options.lifetime === 'service' &&
-    outcome.code === 0 &&
-    !stops.signal.aborted
-    ? { code: 1, message: `The background service stopped itself: ${reason}.` }
-    : outcome;
+  return shutdownOutcome(report);
 }
 
+// The daemon also serves three hidden modes that never start a daemon: the
+// SQLite main-file copier role (CAN-7173) and the Codex MCP stdio launcher
+// (CAN-4117), checked first because their stdout is a protocol channel, and
+// the execution host entry mode.
 const entryArgs = process.argv.slice(2);
 if (
   !runRequestedSqliteMainCopier(entryArgs) &&
   !runRequestedCodexMcpLauncher(entryArgs) &&
   !runRequestedExecutionHostShell(entryArgs, daemonExecutionHostEntries())
 )
-  void runDaemonLifetime(
-    nodeDaemonLifetimeHost(processExitRecord),
-    main,
-    failureOutcome,
-  );
+  void runDaemonLifetime(nodeDaemonLifetimeHost(), main, failureOutcome);

@@ -41,6 +41,16 @@ import { getDataDir, isSameDataRoot } from '../lib/paths';
 import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
 import { getWorkspaceType } from '../lib/workspace-registry';
 
+/**
+ * Electron main's daemon route for `worker.sharedArtifact.source.*` (CAN-9907):
+ * `resolve`, `prepare`, and `pageTitle` on macOS, Linux, and Windows.
+ *
+ * `core-daemon` is the only reader for workspace files and site folders: an
+ * unselected host, latched or unreachable daemon, data-root mismatch, or
+ * unadvertised operation fails closed with typed `unavailable` or
+ * `capability_unavailable` — never an in-process fallback.
+ */
+
 export const DAEMON_SHARED_ARTIFACT_SOURCE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -49,7 +59,18 @@ export const DAEMON_SHARED_ARTIFACT_SOURCE_PLATFORMS: Readonly<
   win32: true,
 };
 
+/**
+ * Default per-call deadline for `worker.sharedArtifact.source.*` daemon
+ * queries (CAN-9907). Covers session acquisition and reading/preparing up to an
+ * 8 MiB file or site bundle while ensuring a connected-but-unresponsive daemon
+ * cannot hang the route indefinitely.
+ */
 export const DAEMON_SHARED_ARTIFACT_SOURCE_QUERY_DEADLINE_MS = 30_000;
+
+export interface DaemonSharedArtifactSourceQueryOptions {
+  /** Overrides the default per-call deadline in milliseconds (primarily for tests). */
+  readonly deadlineMs?: number;
+}
 
 interface DaemonQueryCallOptions {
   readonly signal: AbortSignal;
@@ -62,10 +83,24 @@ const OP_PAGE_TITLE = 'worker.sharedArtifact.source.pageTitle' as const;
 
 const owner = new AbortController();
 
-function deadlineExceeded(operation: string): CanopyOperationError {
+function resolveDeadlineMs(deadlineMs: number | undefined): number {
+  if (
+    deadlineMs === undefined ||
+    !Number.isFinite(deadlineMs) ||
+    deadlineMs <= 0
+  ) {
+    return DAEMON_SHARED_ARTIFACT_SOURCE_QUERY_DEADLINE_MS;
+  }
+  return deadlineMs;
+}
+
+function deadlineExceeded(
+  operation: string,
+  deadlineMs: number,
+): CanopyOperationError {
   logMainProcessWarn('Shared artifact source daemon operation timed out', {
     operation,
-    deadlineMs: DAEMON_SHARED_ARTIFACT_SOURCE_QUERY_DEADLINE_MS,
+    deadlineMs,
   });
   return new CanopyOperationError({
     kind: 'deadline_exceeded',
@@ -125,6 +160,9 @@ async function acquireSession(
   if (signal.aborted) {
     throw new Error('deadline_exceeded');
   }
+  // Reuses the classified read-lane shared client id (CAN-10106).
+  // Keeps module-level `owner.signal` so one timed-out call never tears down
+  // the shared session lease for other callers.
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
     clientInstanceId: 'electron-main:share-resolve',
@@ -150,13 +188,13 @@ async function runOnDaemon<T>(
     session: ElectronDaemonClient,
     options: DaemonQueryCallOptions,
   ) => Promise<T>,
+  options?: DaemonSharedArtifactSourceQueryOptions,
 ): Promise<T> {
   if (!selectDaemonSharedArtifactSource()) {
     throw unavailable(operation, 'daemon_unselected');
   }
-  const deadlineAt = new Date(
-    Date.now() + DAEMON_SHARED_ARTIFACT_SOURCE_QUERY_DEADLINE_MS,
-  ).toISOString();
+  const deadlineMs = resolveDeadlineMs(options?.deadlineMs);
+  const deadlineAt = new Date(Date.now() + deadlineMs).toISOString();
   const deadlineController = new AbortController();
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -227,15 +265,16 @@ async function runOnDaemon<T>(
   };
 
   const work = execute();
+  // Prevent unhandled rejection if `work` settles after the deadline wins.
   void work.catch(() => undefined);
 
   try {
     return await new Promise<T>((resolve, reject) => {
       timer = setTimeout(() => {
         timedOut = true;
-        reject(deadlineExceeded(operation));
+        reject(deadlineExceeded(operation, deadlineMs));
         deadlineController.abort(new Error('deadline_exceeded'));
-      }, DAEMON_SHARED_ARTIFACT_SOURCE_QUERY_DEADLINE_MS);
+      }, deadlineMs);
       timer.unref?.();
       void work.then(resolve, reject);
     });
@@ -244,6 +283,13 @@ async function runOnDaemon<T>(
   }
 }
 
+/**
+ * Translates legacy standalone Cowork (`standalone-chat`) and borrowed chat
+ * scopes (`plan-explore-chat`, `code-review-chat`) to their registered
+ * workspace/worktree for `core-daemon` requests, matching Electron main's
+ * `file-browser-roots.ts` / `resolve-worktree.ts` mapping. Callers keep the
+ * original scope in the local source index.
+ */
 function translateParamsForDaemon<
   P extends {
     readonly scope: CanopyWorkspaceScope;
@@ -306,24 +352,40 @@ function translateParamsForDaemon<
 
 export function resolveSharedArtifactSourceInDaemon(
   params: WorkerSharedArtifactSourceResolveParams,
+  options?: DaemonSharedArtifactSourceQueryOptions,
 ): Promise<WorkerSharedArtifactSourceResolveResult> {
-  return runOnDaemon(OP_RESOLVE, (session, callOptions) =>
-    session.query(OP_RESOLVE, translateParamsForDaemon(params), callOptions),
+  return runOnDaemon(
+    OP_RESOLVE,
+    (session, callOptions) =>
+      session.query(OP_RESOLVE, translateParamsForDaemon(params), callOptions),
+    options,
   );
 }
 
 export function prepareSharedArtifactSourceInDaemon(
   params: WorkerSharedArtifactSourcePrepareParams,
+  options?: DaemonSharedArtifactSourceQueryOptions,
 ): Promise<WorkerSharedArtifactSourcePrepareResult> {
-  return runOnDaemon(OP_PREPARE, (session, callOptions) =>
-    session.query(OP_PREPARE, translateParamsForDaemon(params), callOptions),
+  return runOnDaemon(
+    OP_PREPARE,
+    (session, callOptions) =>
+      session.query(OP_PREPARE, translateParamsForDaemon(params), callOptions),
+    options,
   );
 }
 
 export function readSharedArtifactPageTitleInDaemon(
   params: WorkerSharedArtifactSourcePageTitleParams,
+  options?: DaemonSharedArtifactSourceQueryOptions,
 ): Promise<WorkerSharedArtifactSourcePageTitleResult> {
-  return runOnDaemon(OP_PAGE_TITLE, (session, callOptions) =>
-    session.query(OP_PAGE_TITLE, translateParamsForDaemon(params), callOptions),
+  return runOnDaemon(
+    OP_PAGE_TITLE,
+    (session, callOptions) =>
+      session.query(
+        OP_PAGE_TITLE,
+        translateParamsForDaemon(params),
+        callOptions,
+      ),
+    options,
   );
 }

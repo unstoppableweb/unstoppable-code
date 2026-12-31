@@ -1,8 +1,14 @@
 import type { CONFIG_DOCUMENT_REFUSED_KEYS } from '../document';
 
+/**
+ * One preferences save and what the save rules make of it (CAN-7935). The
+ * pure table and Electron's `preferences:save` both run these cases, so the
+ * shared module and the save path it replaced cannot drift apart.
+ */
 export interface PreferenceSaveRuleCase {
   readonly name: string;
   readonly patch: Readonly<Record<string, unknown>>;
+  /** A save that is not refused writes every key it does not drop as sent. */
   readonly outcome:
     | { readonly refused: (typeof CONFIG_DOCUMENT_REFUSED_KEYS)[number] }
     | { readonly dropped: readonly string[] };
@@ -37,16 +43,6 @@ export const PREFERENCE_SAVE_RULE_CASES: readonly PreferenceSaveRuleCase[] = [
     outcome: { refused: 'claudeModAdmissions' },
   },
   {
-    name: "consent to a project's plugin servers",
-    patch: { claudeProjectServerAdmissions: [] },
-    outcome: { refused: 'claudeProjectServerAdmissions' },
-  },
-  {
-    name: "a no to a project's plugin servers",
-    patch: { claudeProjectServerRefusals: [] },
-    outcome: { refused: 'claudeProjectServerRefusals' },
-  },
-  {
     name: 'the Claude Mod kill switch, before the proxy connection',
     patch: { accountProxyConnection: null, claudeModsDisabled: true },
     outcome: { refused: 'claudeModsDisabled' },
@@ -67,16 +63,6 @@ export const PREFERENCE_SAVE_RULE_CASES: readonly PreferenceSaveRuleCase[] = [
     outcome: { refused: 'copilotAccount' },
   },
   {
-    name: "Cursor's own switch",
-    patch: { cursorEnabled: true, navigationMode: 'work' },
-    outcome: { refused: 'cursorEnabled' },
-  },
-  {
-    name: 'the shared browser profile',
-    patch: { browserSharedProfile: null },
-    outcome: { refused: 'browserSharedProfile' },
-  },
-  {
     name: 'every always-dropped key beside an ordinary one',
     patch: {
       navigationMode: 'work',
@@ -90,7 +76,6 @@ export const PREFERENCE_SAVE_RULE_CASES: readonly PreferenceSaveRuleCase[] = [
       globalApprovalRules: [],
       accountProxyLocalRoutingStrategy: 'balanced',
       terminalSettingsRevision: 9,
-      appAdvisorBotMode: 'auto',
     },
     outcome: {
       dropped: [
@@ -104,7 +89,6 @@ export const PREFERENCE_SAVE_RULE_CASES: readonly PreferenceSaveRuleCase[] = [
         'globalApprovalRules',
         'accountProxyLocalRoutingStrategy',
         'terminalSettingsRevision',
-        'appAdvisorBotMode',
       ],
     },
   },

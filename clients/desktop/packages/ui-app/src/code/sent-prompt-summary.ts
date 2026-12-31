@@ -3,9 +3,16 @@ import { readChatPromptSource } from '@canopy/protocol/remote-control/shell';
 import type { SentPromptSummary } from '@canopy/app-state';
 import { hostMessagePresentation } from '@canopy/ui-shared/components';
 
+// Parsing a prompt for host content is not free, and a transcript update
+// rescans every prompt, so each text keeps its answer.
 const hostPromptTexts = new Map<string, boolean>();
 const HOST_PROMPT_TEXT_CACHE_LIMIT = 500;
 
+/**
+ * Whether `text` is a prompt the person wrote. A fired watcher or a
+ * delegate's steering request reaches a chat as host text and arrives on its
+ * own. Hosts do not project hidden messages into a shared transcript.
+ */
 export function isPersonPromptText(text: string): boolean {
   let isHost = hostPromptTexts.get(text);
   if (isHost === undefined) {
@@ -17,6 +24,7 @@ export function isPersonPromptText(text: string): boolean {
   return !isHost;
 }
 
+/** The transcript side of a {@link SentPromptSummary}. */
 export function summarizeTranscriptPrompts(
   messages: readonly RemoteControlChatMessage[],
 ): Pick<SentPromptSummary, 'latest' | 'promptCount'> {

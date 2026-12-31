@@ -7,6 +7,10 @@ import type {
 } from '@canopy/protocol/preferences';
 import { Notice, NoticeButton } from '../primitives/Notice';
 
+/**
+ * What runs on the replacement: a Settings, Models row, credits chats, or
+ * (`thisChat`) the new chat a composer is about to start.
+ */
 export type ModelReplacedNoticeScope =
   | ModelFallbackRow
   | 'aiCredits'
@@ -15,18 +19,25 @@ export type ModelReplacedNoticeScope =
 export const MODEL_REPLACED_CHOOSE_MODEL_LABEL = 'Choose a model';
 
 export interface ModelReplacedNoticeProps {
+  /** The saved model, by display name. */
   readonly storedModelLabel: string;
+  /** The model used instead, by display name; null for the automatic one. */
   readonly inUseModelLabel: string | null;
   readonly status: ModelFallbackStatus;
+  /** An Ollama model: starting Ollama brings it back. */
   readonly localModel: boolean;
   readonly scope: ModelReplacedNoticeScope;
+  /** The computer the choice is saved on. Defaults to this computer. */
   readonly computerLabel?: string;
+  /** Opens the picker of the row the choice belongs to. */
   readonly onChooseModel: () => void;
   readonly onDismiss?: () => void;
   readonly testId?: string;
+  /** For a host stack that takes pointer events only on its notices. */
   readonly className?: string;
 }
 
+/** The subject and verb of the sentence that names the replacement. */
 function usesClause(scope: ModelReplacedNoticeScope): string {
   switch (scope) {
     case 'defaultModel':
@@ -59,6 +70,12 @@ export interface ModelReplacedNoticeCopy {
   readonly message: string;
 }
 
+/**
+ * The notice's words (CAN-8111). It names both models, says that nothing
+ * needs doing, and while the model's source has not answered says only that
+ * it is being checked, never that the model is missing. Only an Ollama model
+ * has a step that brings it back; for the others Choose a model is the step.
+ */
 export function modelReplacedNoticeCopy({
   storedModelLabel,
   inUseModelLabel,
@@ -86,6 +103,13 @@ export function modelReplacedNoticeCopy({
   };
 }
 
+/**
+ * A saved model choice this computer replaces with another (CAN-8111),
+ * shown where the choice lives: its Settings, Models row, the composer of a
+ * new chat that starts on the replacement, and the Orchestrator settings.
+ * Work carries on with the replacement; Choose a model opens that row's
+ * picker.
+ */
 export function ModelReplacedNotice({
   onChooseModel,
   onDismiss,

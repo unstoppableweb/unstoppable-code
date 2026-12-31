@@ -5,7 +5,6 @@ import type {
   CoreScriptActionsEventsItem,
   CoreScriptSourceLayer,
 } from '@canopy/protocol/canopy-core';
-import { CONDUCTOR_JSON_FILE_NAME } from '@canopy/protocol/canopy-json';
 import { SINGLE_REPO_USAGE_REPO_ID } from '@canopy/protocol/github-pr-state';
 import {
   type ScriptAction,
@@ -70,9 +69,15 @@ export interface ScriptActionsFocusShortcutPreference {
 }
 
 export interface DaemonScriptActionsHostOptions {
+  /** Canonical data root holding `workspaces/<id>/script-actions.json` and `script-aliases.json`. */
   readonly dataRoot: string;
   readonly os: PlatformOperatingSystem;
   readonly canopyJson: CanopyJsonSourcePort;
+  /**
+   * Parses confined, bounded `canopy.json` bytes read by the host without
+   * path-based `readFile` (so symlinks, FIFOs, and oversized files are rejected
+   * on the opened file handle first).
+   */
   readonly parseCanopyJson?: (
     raw: string,
     filePath: string,
@@ -81,7 +86,9 @@ export interface DaemonScriptActionsHostOptions {
   readonly readFocusShortcut: () => Promise<ScriptActionsFocusShortcutPreference>;
   readonly home?: () => string;
   readonly flushDirectory?: (directory: string) => Promise<void>;
+  /** Optional native handle-relative atomic writer under `dataRoot`. */
   readonly confinedWriteAtomic?: ScriptActionsConfinedAtomicWrite;
+  /** Optional diagnostic warning sink (called at most once on fallback write). */
   readonly warn?: (message: string) => void;
   readonly detectRepository: ScriptActionsServicePorts['detectRepository'];
   readonly detectAliases: ScriptActionsServicePorts['detectAliases'];
@@ -200,7 +207,9 @@ function createEventHub(): DaemonScriptActionsEventHub {
       for (const listener of Array.from(listeners)) {
         try {
           listener(event);
-        } catch {}
+        } catch {
+          // One failing subscriber must never block sibling subscribers.
+        }
       }
     },
     subscribe(listener): () => void {
@@ -270,6 +279,11 @@ function buildTrackedAction(input: {
   };
 }
 
+/**
+ * Composes `ScriptActionsService` over core-daemon's canonical data root, W5
+ * workspace/worktree readers, `canopy.json` source port, `TerminalShells`, and
+ * focus-shortcut preferences.
+ */
 export function createDaemonScriptActionsHost(
   options: DaemonScriptActionsHostOptions,
 ): DaemonScriptActionsHost {
@@ -478,6 +492,14 @@ export function createDaemonScriptActionsHost(
 
   const MAX_TRACKED_CONFIG_BYTES = 2 * 1024 * 1024;
 
+  /**
+   * Anchors managed tracked-config reads (`canopy.json`, `conductor.json`) to
+   * `dataRoot` via `withContainedFile`: walks every path component from
+   * `dataRoot` down to the file refusing any symbolic link or junction along
+   * the worktree or `repos/` hierarchy, opens nonblockingly without following
+   * links, verifies the held handle is a bounded regular file, and confirms
+   * inode identity before reading.
+   */
   async function readConfinedRegularFile(
     dirPath: string,
     fileName: string,
@@ -520,10 +542,7 @@ export function createDaemonScriptActionsHost(
 
   function confinedConductorReader(dirPath: string): ConductorScriptsReader {
     return async (): Promise<ConductorScripts | null> => {
-      const read = await readConfinedRegularFile(
-        dirPath,
-        CONDUCTOR_JSON_FILE_NAME,
-      );
+      const read = await readConfinedRegularFile(dirPath, 'conductor.json');
       if (!read) return null;
       let parsed: unknown;
       try {
@@ -646,6 +665,9 @@ export function createDaemonScriptActionsHost(
       return result;
     }
 
+    // Multi-repo workspace root: match desktop `scripts-service.ts` by always
+    // reading the selected worktree root (never falling back to shadow-only
+    // configs that execution cannot resolve).
     const rootPath = worktreeDir;
     const workspaceManifest = await readCanopyJson(rootPath).catch(() => null);
     const rootConfigFiles = await readConfigFiles(
@@ -681,6 +703,9 @@ export function createDaemonScriptActionsHost(
       );
     }
 
+    // Match scripts-service.ts (`getWorkspaceWorktreeRepoDir`): resolve each
+    // member's tracked config from `repos/<repoId>` so discovered tracked
+    // actions agree with the command executed at run time.
     for (const repo of config.repos) {
       const repoPath = join(worktreeDir, 'repos', repo.id);
       const repoManifest = await readCanopyJson(repoPath).catch(() => null);

@@ -10,6 +10,17 @@ function safePathSegment(value: string): string {
   return value.replace(/[^a-zA-Z0-9._-]/g, '_');
 }
 
+/**
+ * Prevent unit tests from writing through electron-log's default file
+ * transport: into ~/Library/Logs/Canopy/main.log on macOS, and elsewhere into
+ * `logs/main.log` under the mocked `app.getPath('userData')`, the working
+ * directory.
+ *
+ * File logging remains available for test debugging by setting
+ * CANOPY_JEST_FILE_LOGGING=1. Opted-in logs are isolated by worktree and Jest
+ * worker under the OS temp directory, or beneath CANOPY_JEST_LOG_DIR when an
+ * explicit base directory is supplied.
+ */
 export function configureJestElectronLog(
   log: MainLogger,
   env: NodeJS.ProcessEnv = process.env,
@@ -44,6 +55,12 @@ export function configureJestElectronLog(
   return logPath;
 }
 
+/**
+ * electron-log/main.js as Jest loads it: jest.config.js maps the specifier
+ * here, so every module registry gets a configured logger, including the
+ * fresh ones `jest.isolateModules` and `jest.resetModules` make (CAN-6392).
+ * The real module loads through a path the mapping does not match.
+ */
 const log = jest.requireActual<MainLogger>('electron-log/src/main/index.js');
 configureJestElectronLog(log);
 

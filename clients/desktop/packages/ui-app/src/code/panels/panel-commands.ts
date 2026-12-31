@@ -1,3 +1,25 @@
+/**
+ * Panel-grid command layer (doc 12 §1) — the single definition of the
+ * keyboard/palette-facing panel operations.
+ *
+ * Each {@link PanelCommand} pairs an availability predicate (evaluated
+ * against a {@link PanelLayoutViewModel} snapshot) with a `run` implementation
+ * that dispatches through the panel layout store — the one imperative op API.
+ * Consumers:
+ *
+ * - the command palette (`buildPanelCommands` in `paletteCommands.ts`) lists
+ *   available commands and executes them via {@link runPanelCommand};
+ * - the global shortcut dispatcher (`useGlobalShortcuts`) matches
+ *   {@link PANEL_SHORTCUT_BINDINGS} and executes via {@link runPanelCommand}.
+ *
+ * User-visible titles/subtitles/shortcut strings live with the other command
+ * definitions in `lib/keyboardShortcuts.ts` (`COMMAND_DEFINITIONS`), keyed by
+ * the same `CommandId` values, so the shortcuts settings page and palette
+ * share one copy source.
+ *
+ * Every command operates on the ACTIVE group of the given worktree's layout.
+ */
+
 import type { PanelLayoutViewModel } from '@canopy/ui-shared/panels';
 import {
   isMacPlatform,
@@ -10,8 +32,8 @@ import {
   type PanelLayoutState,
 } from './panel-layout-store';
 import { getPanelTabSelectionHandler } from './panel-tab-selection';
-import { shownPanelLayout, type IsPanelTabHidden } from './shown-panel-layout';
 
+/** The command ids owned by the shared panel command layer. */
 export type PanelCommandId =
   | 'panel-split-right'
   | 'panel-split-down'
@@ -30,7 +52,17 @@ export type PanelCommandId =
 
 export interface PanelCommand {
   readonly id: PanelCommandId;
+  /**
+   * Whether the command can meaningfully run against this layout snapshot.
+   * The palette filters its listing with this; {@link runPanelCommand}
+   * re-checks it against fresh state at dispatch time. `worktreeKey` is the
+   * layout the snapshot belongs to, for checks that ask the store.
+   */
   isAvailable(viewModel: PanelLayoutViewModel, worktreeKey: string): boolean;
+  /**
+   * Dispatches the operation through the panel layout store. `activeGroupId`
+   * is the pre-narrowed active group of `viewModel`.
+   */
   run(
     worktreeKey: string,
     viewModel: PanelLayoutViewModel,
@@ -38,16 +70,39 @@ export interface PanelCommand {
   ): void;
 }
 
+/**
+ * One default keybinding, matched via {@link matchesPanelShortcutBinding}
+ * (Cmd on macOS, Ctrl elsewhere, plus the listed extra modifiers). Alt is
+ * only used with arrow keys — Option+<letter> composes special characters on
+ * macOS. A command may have several bindings, for example a platform-scoped
+ * chord plus an alternate.
+ */
 export interface PanelShortcutBinding {
   readonly id: PanelCommandId;
+  /**
+   * The `event.key` value to match. When {@link code} is set it is matched
+   * instead, and `key` only documents the unshifted character.
+   */
   readonly key: string;
+  /**
+   * The physical key (`event.code`) to match instead of `key`. Used for
+   * Shift chords on punctuation, where `event.key` reports the shifted
+   * character (⌘⇧] arrives as `key: '}'`).
+   */
   readonly code?: string;
   readonly shift?: boolean;
   readonly alt?: boolean;
+  /** Limits the binding to one platform. Absent means every platform. */
   readonly platform?: 'mac' | 'other';
+  /**
+   * The chord never edits text or moves a cursor, so hosts may match it while
+   * an input, composer, or editor owns focus. Hosts still skip it inside
+   * dialogs and open overlays.
+   */
   readonly editableSafe?: boolean;
 }
 
+/** One tab in a panel layout: its group and its panel. */
 export interface PanelTabLocation {
   readonly groupId: string;
   readonly panelId: string;
@@ -65,6 +120,10 @@ function hasMultipleGroups(viewModel: PanelLayoutViewModel): boolean {
   return hasActiveGroup(viewModel) && viewModel.groups.length > 1;
 }
 
+/**
+ * The group `offset` steps away from the active group in the view-model's
+ * stable (serialization) group order, wrapping at the ends.
+ */
 function cycleGroupId(
   viewModel: PanelLayoutViewModel,
   offset: 1 | -1,
@@ -80,6 +139,14 @@ function cycleGroupId(
   return ids[(index + offset + ids.length) % ids.length];
 }
 
+/**
+ * The tab `offset` steps away from the active tab of the active group,
+ * wrapping at the ends, in the group's tab order. The store keeps pinned
+ * tabs as a leading partition of `tabs`, so this is the order the tab strip
+ * draws. When the group's `activePanelId` is not one of its tabs, `next`
+ * lands on the first tab and `previous` on the last. Null without an active
+ * group or with fewer than two tabs.
+ */
 function cycleTabTarget(
   viewModel: PanelLayoutViewModel,
   offset: 1 | -1,
@@ -93,6 +160,11 @@ function cycleTabTarget(
   return cycleTabInGroup(activeGroup, activeGroup.activePanelId, offset);
 }
 
+/**
+ * The tab `offset` steps away from `fromPanelId` in `group`'s strip order,
+ * wrapping at the ends. A `fromPanelId` that is not one of the group's tabs
+ * starts the cycle at the matching end. Null with fewer than two tabs.
+ */
 function cycleTabInGroup(
   group: PanelLayoutViewModel['groups'][number],
   fromPanelId: string | null,
@@ -116,6 +188,10 @@ function hasCyclableTabs(viewModel: PanelLayoutViewModel): boolean {
   return cycleTabTarget(viewModel, 1) !== null;
 }
 
+/**
+ * Selects the tab `offset` steps away like a click on it would, through the
+ * mounted surface's selection handler when there is one.
+ */
 function selectCycledTab(
   worktreeKey: string,
   viewModel: PanelLayoutViewModel,
@@ -157,6 +233,8 @@ export const PANEL_COMMANDS: readonly PanelCommand[] = [
       _viewModel: PanelLayoutViewModel,
       activeGroupId: string,
     ): void => {
+      // Use the raw store split deliberately: command splits create an empty
+      // group, unlike the chrome menu's move-active-tab split.
       store().splitGroup(worktreeKey, activeGroupId, 'right');
     },
   },
@@ -168,6 +246,8 @@ export const PANEL_COMMANDS: readonly PanelCommand[] = [
       _viewModel: PanelLayoutViewModel,
       activeGroupId: string,
     ): void => {
+      // Use the raw store split deliberately: command splits create an empty
+      // group, unlike the chrome menu's move-active-tab split.
       store().splitGroup(worktreeKey, activeGroupId, 'down');
     },
   },
@@ -221,6 +301,7 @@ export const PANEL_COMMANDS: readonly PanelCommand[] = [
   },
   {
     id: 'panel-move-to-next-group',
+    // Offered only when the store would accept the move.
     isAvailable: (
       viewModel: PanelLayoutViewModel,
       worktreeKey: string,
@@ -244,6 +325,8 @@ export const PANEL_COMMANDS: readonly PanelCommand[] = [
   },
   {
     id: 'panel-toggle-maximize',
+    // Restoring needs a maximized group; maximizing needs >= 2 groups. A
+    // maximized layout always has >= 2 groups, so one predicate covers both.
     isAvailable: hasMultipleGroups,
     run: (
       worktreeKey: string,
@@ -259,6 +342,7 @@ export const PANEL_COMMANDS: readonly PanelCommand[] = [
   },
   {
     id: 'panel-close-group',
+    // The grid always keeps at least one group; closing the last is a no-op.
     isAvailable: hasMultipleGroups,
     run: (
       worktreeKey: string,
@@ -291,6 +375,22 @@ export const PANEL_COMMANDS: readonly PanelCommand[] = [
   },
 ];
 
+/**
+ * Default keybindings, matched by `useGlobalShortcuts` after its standard
+ * guards (no palette/settings overlay, no editable/Slate/terminal target,
+ * main page + worktree selected). `editableSafe` bindings skip only the
+ * editable-target guard. Chosen to avoid every existing Canopy binding
+ * (⌘K/⇧K, ⌘P, ⌘,, ⌘⇧G, ⌘L/⇧L, ⌘S, ⌘1–9, ⌘T, ⌘N, ⌘W) and the Electron menu
+ * roles; VS Code-flavored where the VS Code default is a single chord this
+ * dispatcher can express (⌘\ split).
+ *
+ * Tab cycling (CAN-4616) follows the browser and VS Code tab conventions of
+ * each platform: ⌘⇧] / ⌘⇧[ on macOS, matched by physical key because Shift
+ * turns `]` into `}`; Ctrl+Tab / Ctrl+Shift+Tab elsewhere, with
+ * Ctrl+PageDown / Ctrl+PageUp as the alternate. ⌘⇧Tab is a macOS system
+ * chord, and Ctrl+Shift+] / Ctrl+Shift+[ are not a tab convention on Windows
+ * (Monaco folds with them there), so neither pair crosses platforms.
+ */
 export const PANEL_SHORTCUT_BINDINGS: readonly PanelShortcutBinding[] = [
   { id: 'panel-split-right', key: '\\' },
   { id: 'panel-split-down', key: 'd', shift: true },
@@ -347,6 +447,12 @@ export const PANEL_SHORTCUT_BINDINGS: readonly PanelShortcutBinding[] = [
   },
 ];
 
+/**
+ * Whether a keydown matches one panel binding on the current platform: the
+ * binding's platform scope, the physical key when it names a `code` (else
+ * the `key`), exactly its Shift and Alt modifiers, and the platform's
+ * primary modifier (Cmd on macOS, Ctrl elsewhere, never both).
+ */
 export function matchesPanelShortcutBinding(
   event: ShortcutEventLike,
   binding: PanelShortcutBinding,
@@ -375,6 +481,12 @@ export function matchesPanelShortcutBinding(
   );
 }
 
+/**
+ * The editable-safe binding (CAN-4616 tab cycling) a keydown matches on the
+ * current platform, if any. Hosts and the terminal use it to let these
+ * chords through guards that keep other keys with a focused text field or
+ * shell.
+ */
 export function findEditableSafePanelShortcut(
   event: ShortcutEventLike,
 ): PanelShortcutBinding | undefined {
@@ -385,15 +497,20 @@ export function findEditableSafePanelShortcut(
   );
 }
 
+/**
+ * Selects the tab next to or before `from` in its group, wrapping at the
+ * ends, like a click on it. Unlike `panel-select-next-tab`, which cycles the
+ * active group, this starts from a known tab: a keypress in a native browser
+ * page reaches the host without the click into the page having made its
+ * group active. Returns false (no-op) when the layout, group, or tab is
+ * missing or the group has fewer than two tabs.
+ */
 export function selectAdjacentPanelTab(
   worktreeKey: string,
   from: PanelTabLocation,
   direction: 'next' | 'previous',
-  isTabHidden?: IsPanelTabHidden,
 ): boolean {
-  const viewModel = getPanelLayoutViewModel(worktreeKey);
-  if (viewModel === null) return false;
-  const group = shownPanelLayout(viewModel, isTabHidden).groups.find(
+  const group = getPanelLayoutViewModel(worktreeKey)?.groups.find(
     (candidate) => candidate.groupId === from.groupId,
   );
   if (
@@ -414,10 +531,15 @@ export function selectAdjacentPanelTab(
   return true;
 }
 
+/** Looks up one panel command by id. */
 export function getPanelCommand(id: PanelCommandId): PanelCommand | undefined {
   return PANEL_COMMANDS.find((command) => command.id === id);
 }
 
+/**
+ * Whether `id` is currently available for the given worktree layout,
+ * evaluated against fresh store state.
+ */
 export function isPanelCommandAvailable(
   id: PanelCommandId,
   worktreeKey: string | null,
@@ -434,6 +556,11 @@ export function isPanelCommandAvailable(
   );
 }
 
+/**
+ * Runs one panel command against the worktree's ACTIVE group, re-validating
+ * availability against fresh store state. Returns `false` (no-op) when the
+ * layout is missing, has no active group, or the command is unavailable.
+ */
 export function runPanelCommand(
   id: PanelCommandId,
   worktreeKey: string,

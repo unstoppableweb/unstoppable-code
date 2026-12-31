@@ -9,13 +9,22 @@ import {
 import { BOT_ALWAYS_ALLOW_COPY } from './bots-copy';
 
 export interface BotAlwaysAllowSettingProps {
+  /** Whether it is on; null while read, or when it couldn't be read. */
   readonly enabled: boolean | null;
   readonly saving: boolean;
+  /** The last read or change that failed. */
   readonly failed: 'load' | 'save' | null;
   readonly onChange: (enabled: boolean) => void;
   readonly testId?: string;
 }
 
+/**
+ * The person's Always allow Bot changes switch (CAN-9953): one for every
+ * Bot. What it covers, and what asks every time, shows whether it is on or
+ * off, since turning it on here is the person's consent to all of it. The
+ * list says what `botProposalChangeDecision` allows; change them together.
+ * Routine changes never ask, whatever the switch says.
+ */
 export function BotAlwaysAllowSetting({
   enabled,
   saving,

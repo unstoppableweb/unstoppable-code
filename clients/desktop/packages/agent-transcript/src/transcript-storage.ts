@@ -5,7 +5,6 @@ import type {
   TranscriptBlocksReference,
   TodoItem,
 } from './types';
-import type { TurnDiffData } from './chat-state/activity-panel';
 import type { TurnOutcomeCounts } from '@canopy/protocol/remote-control/shell';
 import type { TurnFileRecord as TranscriptTurnFile } from '@canopy/protocol/turn-files';
 
@@ -13,6 +12,7 @@ export const TRANSCRIPT_PAGE_SIZE = 500;
 export const TOOL_OUTPUT_INLINE_BYTES = 65_536;
 export const TOOL_OUTPUT_PREVIEW_HEAD_BYTES = 49_152;
 
+/** A row field whose complete body may live in a tool-output artifact. */
 export type TranscriptBodyField =
   | 'output'
   | 'text'
@@ -26,6 +26,10 @@ export interface TranscriptBodyReference {
   reference: PersistedToolOutputReference;
 }
 
+/**
+ * One ordered descriptor of a block manifest: a leaf page or a child
+ * manifest covering `blockCount` blocks from `firstBlockOrdinal`.
+ */
 export interface TranscriptBlockManifestEntry {
   kind: 'page' | 'manifest';
   firstBlockOrdinal: number;
@@ -33,6 +37,7 @@ export interface TranscriptBlockManifestEntry {
   reference: PersistedToolOutputReference;
 }
 
+/** Canonical JSON body of a block manifest artifact. */
 export interface TranscriptBlockManifest {
   version: 1;
   kind: 'transcript-block-manifest';
@@ -41,6 +46,7 @@ export interface TranscriptBlockManifest {
   entries: TranscriptBlockManifestEntry[];
 }
 
+/** Canonical JSON body of a block page artifact. */
 export interface TranscriptBlockPage {
   version: 1;
   kind: 'transcript-block-page';
@@ -110,6 +116,10 @@ function isTranscriptBlockManifestEntry(
   );
 }
 
+/**
+ * Strict shape check for an untrusted body reference: the protocol schema's
+ * fields, nothing else, and an artifact ID derived from its digest.
+ */
 export function isPersistedToolOutputReference(
   value: unknown,
 ): value is PersistedToolOutputReference {
@@ -140,6 +150,7 @@ export function isPersistedToolOutputReference(
   );
 }
 
+/** Strict shape check for the root reference stored on a paged transcript row. */
 export function isTranscriptBlocksReference(
   value: unknown,
 ): value is TranscriptBlocksReference {
@@ -152,6 +163,7 @@ export function isTranscriptBlocksReference(
   );
 }
 
+/** Strict shape and contiguous coverage check for a block manifest artifact. */
 export function isTranscriptBlockManifest(
   value: unknown,
 ): value is TranscriptBlockManifest {
@@ -185,6 +197,7 @@ export function isTranscriptBlockManifest(
   return nextBlockOrdinal === endBlockOrdinal;
 }
 
+/** Strict shape check for a block page, using the caller's block schema. */
 export function isTranscriptBlockPage(
   value: unknown,
   isBlock: (value: unknown) => value is PersistedChatBlock,
@@ -225,6 +238,7 @@ function stringifyCanonical(value: unknown): string {
   return encoded;
 }
 
+/** Encode a validated manifest using the canonical persisted key order. */
 export function encodeTranscriptBlockManifest(
   value: TranscriptBlockManifest,
 ): string {
@@ -245,6 +259,7 @@ export function encodeTranscriptBlockManifest(
   });
 }
 
+/** Encode a block page without rewriting any opaque persisted block keys. */
 export function encodeTranscriptBlockPage(value: TranscriptBlockPage): string {
   return stringifyCanonical({
     version: value.version,
@@ -254,6 +269,10 @@ export function encodeTranscriptBlockPage(value: TranscriptBlockPage): string {
   });
 }
 
+/**
+ * Every artifact reference a row's blocks carry, in block order. Closure,
+ * capture, copy and recovery enumerate references only through this.
+ */
 export function transcriptBodyReferences(
   message: Pick<PersistedChatMessage, 'blocks'>,
 ): TranscriptBodyReference[] {
@@ -283,19 +302,42 @@ export interface TranscriptDescriptor {
   committedByteLength: number;
   transcriptRevision: number;
   hasActiveSidecar: boolean;
+  /**
+   * Whether uncommitted active rows without an anchor exist: the parent's
+   * unfinished ordinary tail. Anchored rows of a live delegate run do not
+   * count. Present only while the active sidecar includes anchored rows;
+   * without anchors, `hasActiveSidecar` already describes the same predicate.
+   * Also absent on older descriptors, so readers that infer an unfinished
+   * turn fall back to `hasActiveSidecar`.
+   */
   hasOrdinaryActiveRows?: boolean;
+  /**
+   * Hash chain over the committed rows in order, seeded by a fixed constant;
+   * identifies the committed prefix content independently of its length or
+   * of active-sidecar updates. Absent only on descriptors persisted before it
+   * existed.
+   */
   committedDigest?: string;
+  /** Counts include the active suffix in scope index descriptors. */
   messageCount?: number;
   userMessageCount?: number;
   firstMessageAt?: number;
   lastMessageAt?: number;
   lastMessageId?: string;
+  /** Newest user/assistant row, ignoring system/tool rows. Absent when unknown. */
   lastMessageRole?: 'user' | 'assistant';
+  /** Bounded derived text for unread badges; never a transcript source. */
   lastAssistantPreview?: string;
   todos?: TodoItem[];
   taskTodos?: TodoItem[];
 }
 
+/**
+ * A portable snapshot can count committed rows without supplying their bytes
+ * or digest. Only its revision distinguishes replacements of the same size.
+ * Keep using the committed prefix for stored descriptors so active sidecar
+ * updates alone do not trigger another search.
+ */
 export function transcriptSearchContentKey(
   descriptor: TranscriptDescriptor,
 ): string {
@@ -308,6 +350,10 @@ export function transcriptSearchContentKey(
   return `committed:${descriptor.committedMessageCount}:${descriptor.committedByteLength}:${descriptor.committedDigest ?? ''}`;
 }
 
+/**
+ * Estimate a loaded transcript window from durable aggregate metadata without
+ * traversing or serializing message bodies on an application event loop.
+ */
 export function estimateTranscriptWindowBytes(
   descriptor: Pick<
     TranscriptDescriptor,
@@ -350,22 +396,29 @@ export function isHumanAuthoredUserMessage(
 
 export interface TranscriptPage {
   messages: PersistedChatMessage[];
+  /** Present only when a delegation run is known to have truncated output. */
   runTruncated?: true;
   view?: 'turns';
   turnId?: string;
   messageOrdinals?: Record<string, number>;
   turns?: TranscriptTurnSummary[];
-  hiddenUserMessages?: { ordinal: number; timestamp: number }[];
+  /** Ordinal exclusive upper bound for the next older page. */
   before?: number;
   totalMessages: number;
   transcriptRevision: number;
+  /** A child stream's opaque cursor for the next older page. */
   cursor?: string;
+  /** Render as a sticky supplement, never as an extra chronological row. */
   latestHumanMessage?: PersistedChatMessage;
+  /**
+   * How the page's turns ended, by prompt id, for a host whose tabs record
+   * no turn ends (the web core names them only in its timer rows, CAN-6560).
+   * The reader lays them over the tab's own.
+   */
   turnEnds?: Record<
     string,
     { outcome: 'completed' | 'failed' | 'cancelled'; endedAt: number }
   >;
-  turnDiffs?: Record<string, TurnDiffData>;
 }
 
 export interface TurnSummaryCounts {
@@ -404,6 +457,7 @@ export interface TurnSummaryCounts {
 
 export interface TranscriptViewRequest {
   view?: 'turns';
+  /** User message ID owning an interior gap; before is a raw ordinal. */
   turnId?: string;
 }
 export type { TurnFileRecord as TranscriptTurnFile } from '@canopy/protocol/turn-files';
@@ -414,16 +468,32 @@ export interface TranscriptTurnSummary {
   end: number;
   complete: boolean;
   summary: TurnSummaryCounts;
+  /** Full-turn projection; absent only when a legacy producer has no metadata. */
   outcomes?: TurnOutcomeCounts;
+  /**
+   * How many of `outcomes.failed` a later call of the same kind recovered.
+   * Absent when none did, and in summaries saved before it existed; both
+   * show the plain error count.
+   */
   recoveredFailed?: number;
+  /** Root denial correlation for landing when its receipt is outside the page. */
   deniedToolUseIds?: string[];
+  /** Display IDs selected before any interior rows were omitted. */
   finalMessageIds: string[];
+  /** Local file outputs survive omission of interior tool history. */
   files?: TranscriptTurnFile[];
+  /** Display-only frame for legacy turns without a persisted timer. */
   frameTimer?: PersistedChatMessage;
+  /** Earliest loaded contiguous suffix; absent when the turn is complete in memory. */
   before?: number;
+  /**
+   * Tools-loaded continuations in this prompt's span, by their group id. Each
+   * shows as its own turn, so it keeps its own projection for compaction.
+   */
   continuations?: Record<string, TranscriptTurnContinuation>;
 }
 
+/** A tools-loaded continuation's projection within its prompt's turn. */
 export type TranscriptTurnContinuation = Pick<
   TranscriptTurnSummary,
   | 'complete'

@@ -8,6 +8,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Per-response snapshots, including usage received before a failed SDK result. */
 export class ClaudeDelegationUsage {
   private readonly messages = new Map<string, AgentDelegationUsage>();
   private streamingId?: string;

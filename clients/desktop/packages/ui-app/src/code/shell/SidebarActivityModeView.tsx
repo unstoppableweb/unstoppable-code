@@ -1,15 +1,12 @@
 'use client';
 
+import { CompositeListRow } from '@canopy/ui-shared/components';
 import {
-  CompositeListRow,
   DelayedLoadingPlaceholder,
   EmptyState,
+  Heading,
   ErrorState,
   ListRow,
-  RailSectionHeader,
-  StatusLabel,
-  WorkEntryRow,
-  WorktreeRow,
 } from '@canopy/ui-shared/components';
 import {
   memo,
@@ -18,27 +15,17 @@ import {
   useId,
   useMemo,
   useRef,
-  useState,
   type JSX,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react';
 import type { CanopyCapabilities } from '@canopy/app-core';
 import {
-  groupSidebarActivity,
-  sidebarActivityChatStatus,
-  sidebarActivityCollapseKey,
-  sidebarActivityStandaloneChatKey,
-  sidebarActivityWorktreeChatKey,
-  type SidebarActivityChatSummary,
-  type SidebarActivityStandaloneChat,
-  type SidebarActivityChatStatus,
-  type SidebarActivitySection as ActivitySection,
+  SIDEBAR_ACTIVITY_UNREPLIED_PAGE_SIZE,
   useSidebarActivityModeStore,
-  useSidebarSections,
-  type SidebarSectionsStore,
   type SidebarActivityEntry,
 } from '@canopy/app-state';
+import { WorkEntryRow, WorktreeRow } from '@canopy/ui-shared/components';
 import {
   deriveWorktreeUiStatus,
   type SnapshotWorktree,
@@ -47,7 +34,6 @@ import {
   isSidebarActivityAvailable,
   isSidebarActivityEntryMuted,
   type SidebarActivityHost,
-  type SidebarActivityWorktreeStatus,
 } from './sidebar-activity-host';
 import { SidebarActivitySkeleton } from './SidebarProjectsSkeleton';
 import {
@@ -55,11 +41,24 @@ import {
   SIDEBAR_VIEWPORT_SELECTOR,
 } from './sidebar/sidebar-surfaces';
 
+/** The fade ramp below the cut, matching the rail's Chats mask. */
 const LEAD_MASK_EDGE_PX = 12;
 const LEAD_MASK_START_VAR = '--sidebar-activity-mask-start';
 const LEAD_MASK_END_VAR = '--sidebar-activity-mask-end';
 const LEAD_MASK_IMAGE = `linear-gradient(to bottom, transparent var(${LEAD_MASK_START_VAR}), black var(${LEAD_MASK_END_VAR}))`;
 
+/**
+ * Cuts the Activity list at the bottom of a host rail's pinned More row as it
+ * scrolls beneath it, the way the rail cuts its Chats rows under the Chats
+ * header. That row is transparent on the macOS translucent sidebar, so paint
+ * order cannot hide what passes under it; without the cut every row shows
+ * straight through the nav.
+ *
+ * Geometry is measured only when layout changes; the scroll path reads
+ * `scrollTop` and writes two vars, adding no forced layout to the rail's own
+ * scroll sync. A surface with no pinned lead (the portal, whose nav sits
+ * outside its scroller) gets no mask at all.
+ */
 function leadMaskRef(list: HTMLElement | null): (() => void) | undefined {
   const viewport = list?.closest<HTMLElement>(SIDEBAR_VIEWPORT_SELECTOR);
   const lead = viewport?.querySelector<HTMLElement>(SIDEBAR_MORE_LEAD_SELECTOR);
@@ -70,7 +69,9 @@ function leadMaskRef(list: HTMLElement | null): (() => void) | undefined {
     !(lead.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING)
   )
     return undefined;
+  // Where the lead's bottom sits once stuck, from the scroller's top edge.
   let leadStuckBottom = 0;
+  // The list's top in the scroller's content.
   let listContentTop = 0;
   const sync = (): void => {
     const { scrollTop } = viewport;
@@ -96,6 +97,8 @@ function leadMaskRef(list: HTMLElement | null): (() => void) | undefined {
   list.style.setProperty('mask-image', LEAD_MASK_IMAGE);
   list.style.setProperty('-webkit-mask-image', LEAD_MASK_IMAGE);
   viewport.addEventListener('scroll', sync, { passive: true });
+  // The scroller's content box moves the list whenever anything above it
+  // changes height (nav items, the lead itself).
   const observer =
     typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
   for (const target of [viewport, viewport.firstElementChild, lead, list])
@@ -113,6 +116,11 @@ function leadMaskRef(list: HTMLElement | null): (() => void) | undefined {
   };
 }
 
+/**
+ * Ends the Activity cycle when its capability goes away or the host session
+ * changes. Mounted by every Activity control, so whichever one is on screen
+ * enforces it.
+ */
 export function useSidebarActivityGate(
   host: SidebarActivityHost | undefined,
   capabilities: CanopyCapabilities,
@@ -132,27 +140,32 @@ export function useSidebarActivityGate(
 interface SidebarActivityRowProps {
   readonly entry: SidebarActivityEntry;
   readonly index: number;
+  readonly unread: boolean;
   readonly selected: boolean;
   readonly touch: boolean;
-  readonly rowStatusPlacement: 'leading' | 'trailing';
+  readonly working: boolean;
+  readonly awaitingApproval: boolean;
   readonly pipelineStatus: SnapshotWorktree['pipelineStatus'];
   readonly onOpen: (entry: SidebarActivityEntry) => void;
 }
 
+/**
+ * One Activity row. Memoized on scalar live props, so an unread change
+ * re-renders only the rows whose dot changed.
+ */
 const SidebarActivityRow = memo(function SidebarActivityRow({
   entry,
   index,
+  unread,
   selected,
   touch,
-  rowStatusPlacement,
+  working,
+  awaitingApproval,
   pipelineStatus,
   onOpen,
 }: SidebarActivityRowProps): JSX.Element {
   const testId = `sidebar-activity-row-${entry.chatId}`;
   const lastActivityAt = entry.recencyAt ?? undefined;
-  const { status, unread } = entry;
-  const working = status === 'working';
-  const awaitingApproval = status === 'plan';
   if (entry.kind === 'standalone-chat') {
     return (
       <li data-activity-row-index={index} data-activity-key={entry.key}>
@@ -160,16 +173,10 @@ const SidebarActivityRow = memo(function SidebarActivityRow({
           title={entry.title}
           testId={testId}
           entryId={entry.chatId}
-          statusPlacement={rowStatusPlacement}
-          attentionStatus={
-            status === 'approval' || status === 'failed' || status === 'plan'
-              ? status
-              : undefined
-          }
           hasUnread={unread}
           working={working}
-          hasPendingQuestion={status === 'question'}
           selected={selected}
+          lastActivityAt={lastActivityAt}
           touchTarget={touch}
           disableSelectedPin
           onOpen={() => onOpen(entry)}
@@ -177,13 +184,12 @@ const SidebarActivityRow = memo(function SidebarActivityRow({
       </li>
     );
   }
-  const compact = rowStatusPlacement === 'leading';
-  const context = `${entry.branchLabel} · ${entry.repositoryName}`;
-  const failure =
-    status === 'failed' ? <StatusLabel>Failed</StatusLabel> : null;
   const open = (): void => onOpen(entry);
   return (
     <li data-activity-row-index={index} data-activity-key={entry.key}>
+      {/* The shared worktree row is a plain box; this wrapper gives it the
+          button semantics and keyboard activation the tree's sortable
+          wrapper gives it there. */}
       <CompositeListRow
         presentation="sidebar-activity"
         aria-current={selected ? 'true' : undefined}
@@ -197,20 +203,7 @@ const SidebarActivityRow = memo(function SidebarActivityRow({
       >
         <WorktreeRow
           branchLabel={entry.title}
-          branchName={compact ? context : undefined}
-          worktreeIdSlot={
-            compact ? (
-              failure
-            ) : failure ? (
-              <>
-                {failure} · {context}
-              </>
-            ) : (
-              context
-            )
-          }
-          compact={compact}
-          statusModel={compact ? 'focused' : 'classic'}
+          worktreeIdSlot={`${entry.branchLabel} · ${entry.repositoryName}`}
           uiStatus={deriveWorktreeUiStatus({
             isStreaming: working,
             awaitingApproval,
@@ -219,8 +212,6 @@ const SidebarActivityRow = memo(function SidebarActivityRow({
           })}
           isStreaming={working}
           awaitingApproval={awaitingApproval}
-          hasPendingQuestion={status === 'question'}
-          hasPendingToolApproval={status === 'approval'}
           pipelineStatus={pipelineStatus}
           textScale="sidebar"
           hasUnread={unread}
@@ -234,58 +225,35 @@ const SidebarActivityRow = memo(function SidebarActivityRow({
   );
 });
 
-const IDLE_PAGE_SIZE = 50;
-const SECTION_LABELS = {
-  attention: 'Needs your attention',
-  unread: 'Unread',
-  working: 'Working',
-  idle: 'Idle',
-} satisfies Record<ActivitySection, string>;
-
 interface SidebarActivitySectionProps {
-  readonly name: ActivitySection;
-  readonly touch: boolean;
+  readonly name: 'unread' | 'drafts' | 'unreplied';
+  readonly label: string;
   readonly children: ReactNode;
   readonly footer?: ReactNode;
-  readonly expanded: boolean;
-  readonly onToggle: () => void;
 }
 
 function SidebarActivitySection({
   name,
-  touch,
+  label,
   children,
   footer,
-  expanded,
-  onToggle,
 }: SidebarActivitySectionProps): JSX.Element {
   const headingId = useId();
-  const bodyId = useId();
-  const label = SECTION_LABELS[name];
   return (
     <section
       aria-labelledby={headingId}
       data-testid={`sidebar-activity-section-${name}`}
-      className="pt-3"
+      className="pb-3"
     >
-      <RailSectionHeader
-        kind="chats"
-        label={label}
-        sticky={false}
-        expanded={expanded}
-        touchTargets={touch}
-        toggleProps={{
-          id: headingId,
-          'data-testid': `sidebar-activity-${name}-toggle`,
-          'aria-controls': expanded ? bodyId : undefined,
-          onClick: (event): void => {
-            onToggle();
-            if (event.detail > 0) event.currentTarget.blur();
-          },
-        }}
-      />
-      {expanded && (
-        <div id={bodyId} className="flex flex-col gap-1 pt-px">
+      <div className="flex h-8 items-center px-2">
+        <Heading level={2} variant="sidebar" id={headingId}>
+          {label}
+        </Heading>
+      </div>
+      {footer === undefined || footer === null ? (
+        <ul className="flex flex-col gap-px">{children}</ul>
+      ) : (
+        <div className="flex flex-col gap-1">
           <ul className="flex flex-col gap-px">{children}</ul>
           {footer}
         </div>
@@ -296,181 +264,84 @@ function SidebarActivitySection({
 
 export interface SidebarActivityModeViewProps {
   readonly host: SidebarActivityHost;
-  readonly sections: SidebarSectionsStore;
+  readonly capabilities: CanopyCapabilities;
   readonly touch?: boolean;
-  readonly rowStatusPlacement?: 'leading' | 'trailing';
   readonly liveSnapshot?: {
     readonly worktrees: readonly SnapshotWorktree[];
-    readonly standaloneChats: readonly Partial<SidebarActivityStandaloneChat>[];
-    readonly chatSummaries?: readonly Partial<SidebarActivityChatSummary>[];
+    readonly standaloneChats: readonly {
+      readonly localId: string;
+      readonly projectLocalId?: string;
+      readonly hasActiveChat?: boolean;
+    }[];
   };
 }
 
+/** The Activity list that replaces the workspace tree while Activity is on. */
 export function SidebarActivityModeView({
   host,
-  sections,
+  capabilities,
   touch = false,
-  rowStatusPlacement = 'trailing',
   liveSnapshot,
 }: SidebarActivityModeViewProps): JSX.Element {
   const status = useSidebarActivityModeStore((state) => state.status);
   const snapshot = useSidebarActivityModeStore((state) => state.snapshot);
-  const retry = useSidebarActivityModeStore((state) => state.retry);
-  const collapsed = useSidebarSections(
-    sections,
-    (state) => state.rendered.collapsed,
+  const unrepliedVisible = useSidebarActivityModeStore(
+    (state) => state.unrepliedVisible,
   );
-  const [idleVisible, setIdleVisible] = useState(IDLE_PAGE_SIZE);
-  const worktrees = useMemo(() => {
-    const trees = new Map<string, SidebarActivityWorktreeStatus>();
-    for (const tree of host.refreshed?.worktrees ??
-      liveSnapshot?.worktrees ??
-      []) {
-      const key = `${tree.workspaceLocalId}/${tree.localId}`;
-      trees.set(
-        key,
-        tree.pipelineStatus !== 'running' &&
-          host.unseenFailedWorktrees?.has(key)
-          ? { ...tree, pipelineStatus: 'unseen-failure' }
-          : tree,
-      );
-    }
-    return trees;
-  }, [
-    liveSnapshot?.worktrees,
-    host.refreshed?.worktrees,
-    host.unseenFailedWorktrees,
-  ]);
-  const chats = useMemo(() => {
-    const results = new Map<string, SidebarActivityChatStatus>();
-    const unread = new Map<string, boolean>();
-    for (const entry of snapshot ?? []) {
-      if (
-        entry.kind === 'standalone-chat' &&
-        (entry.status === 'failed' || entry.status === 'question')
-      )
-        results.set(entry.key, entry.status);
-    }
-    for (const source of [
-      host.refreshed,
-      {
-        chatSummaries: liveSnapshot?.chatSummaries,
-        standaloneChats: liveSnapshot?.standaloneChats,
-      },
-    ]) {
-      for (const chat of source?.chatSummaries ?? []) {
-        if (
-          chat.scope !== 'worktree' ||
-          !chat.workspaceLocalId ||
-          !chat.worktreeLocalId ||
-          !chat.chatId
-        )
-          continue;
-        const key = sidebarActivityWorktreeChatKey(
-          chat.workspaceLocalId,
-          chat.worktreeLocalId,
-          chat.chatId,
-        );
-        results.set(key, sidebarActivityChatStatus(chat));
-        if (source === host.refreshed && chat.hasUnread !== undefined)
-          unread.set(key, chat.hasUnread);
-      }
-      for (const chat of source?.standaloneChats ?? []) {
-        if (!chat.projectLocalId || !chat.localId) continue;
-        const key = sidebarActivityStandaloneChatKey(
-          chat.projectLocalId,
-          chat.localId,
-        );
-        const status = sidebarActivityChatStatus(chat);
-        const previous = results.get(key);
-        if (previous === 'question' && chat.pendingQuestions === undefined)
-          continue;
-        if (status === 'idle' && !chat.lastTurnEnd && previous === 'failed')
-          continue;
-        results.set(key, status);
-      }
-    }
-    return { status: results, unread };
-  }, [
-    liveSnapshot?.chatSummaries,
-    liveSnapshot?.standaloneChats,
-    host.refreshed,
-    snapshot,
-  ]);
-  const groups = useMemo(() => {
-    if (!snapshot) return null;
-    return groupSidebarActivity(snapshot, {
-      status: (entry) => {
-        const live =
-          host.liveChats?.get(entry.key) ?? chats.status.get(entry.key);
-        const captured = live ?? entry.status;
-        if (entry.kind !== 'worktree-chat' || !entry.onlyChat) return captured;
-        const tree = worktrees.get(
-          `${entry.workspaceLocalId}/${entry.worktreeLocalId}`,
-        );
-        const exact =
-          live === undefined &&
-          tree?.awaitingApproval === false &&
-          (captured === 'approval' || captured === 'plan')
-            ? 'idle'
-            : captured;
-        if (exact !== 'working' && exact !== 'idle') return exact;
-        if (tree?.awaitingApproval || tree?.pipelineStatus === 'paused')
-          return 'plan';
-        if (tree?.pipelineStatus === 'unseen-failure') return 'failed';
-        if (
-          tree?.isStreaming ||
-          (tree?.backgroundTasks ?? 0) > 0 ||
-          tree?.isRunningRun ||
-          tree?.pipelineStatus === 'running'
-        )
-          return 'working';
-        if (live === undefined && tree?.isStreaming === false) return 'idle';
-        return exact;
-      },
-      unread: (entry) => {
-        const cold =
-          entry.kind === 'worktree-chat' &&
-          host.knownScopes?.has(
-            `${entry.workspaceLocalId}/${entry.worktreeLocalId}`,
-          ) === false;
-        return (
-          (cold
-            ? (chats.unread.get(entry.key) ?? entry.unread)
-            : host.unreadKeys.has(entry.key)) &&
-          !isSidebarActivityEntryMuted(host, entry)
-        );
-      },
-    });
-  }, [snapshot, host, chats, worktrees]);
+  const retry = useSidebarActivityModeStore((state) => state.retry);
+  const showMore = useSidebarActivityModeStore((state) => state.showMore);
+  const worktrees = useMemo(
+    () =>
+      new Map(
+        (liveSnapshot?.worktrees ?? []).map((tree) => [
+          JSON.stringify([tree.workspaceLocalId, tree.localId]),
+          tree,
+        ]),
+      ),
+    [liveSnapshot?.worktrees],
+  );
+  const chats = useMemo(
+    () =>
+      new Map(
+        (liveSnapshot?.standaloneChats ?? []).map((chat) => [
+          JSON.stringify([chat.projectLocalId, chat.localId]),
+          chat,
+        ]),
+      ),
+    [liveSnapshot?.standaloneChats],
+  );
   const hostRef = useRef(host);
   hostRef.current = host;
   const onOpen = useCallback((entry: SidebarActivityEntry): void => {
     hostRef.current.onOpenChat(entry);
   }, []);
-  const listRef = useRef<HTMLDivElement | null>(null);
+  const unrepliedListRef = useRef<HTMLDivElement | null>(null);
   const pendingFocusIndexRef = useRef<number | null>(null);
   useEffect(() => {
     const index = pendingFocusIndexRef.current;
     if (index === null) return;
     pendingFocusIndexRef.current = null;
-    listRef.current
+    // The exhausted Show more is gone; land on the first row it revealed
+    // rather than dropping focus to the document.
+    unrepliedListRef.current
       ?.querySelector<HTMLElement>(
-        `[data-testid="sidebar-activity-section-idle"] [data-activity-row-index="${index}"] [tabindex="0"]`,
+        `[data-activity-row-index="${index}"] [tabindex="0"]`,
       )
       ?.focus();
-  }, [idleVisible]);
+  }, [unrepliedVisible]);
 
   if (status === 'loading' || status === 'idle') {
+    // Delayed like every other first load: a quick read shows nothing, a
+    // slow one shows rows in place of a line of text.
     return (
-      <div data-testid="sidebar-activity-loading" className="pt-3">
+      <div data-testid="sidebar-activity-loading">
         <DelayedLoadingPlaceholder>
-          <SidebarActivitySkeleton rowStatusPlacement={rowStatusPlacement} />
+          <SidebarActivitySkeleton />
         </DelayedLoadingPlaceholder>
       </div>
     );
   }
-  if (status === 'error' || groups === null) {
+  if (status === 'error' || snapshot === null) {
     return (
       <ErrorState
         space="panel"
@@ -482,98 +353,123 @@ export function SidebarActivityModeView({
     );
   }
 
-  if (snapshot?.length === 0) {
+  const drafts = capabilities.chatDrafts === true ? snapshot.drafts : [];
+  const unreplied = snapshot.unreplied.slice(0, unrepliedVisible);
+  const remaining = snapshot.unreplied.length - unreplied.length;
+  if (
+    snapshot.unread.length === 0 &&
+    drafts.length === 0 &&
+    snapshot.unreplied.length === 0
+  ) {
     return (
       <EmptyState
         testId="sidebar-activity-empty"
         inset="none"
         tone="quiet"
         title="No activity"
-        subtitle="Your chats will appear here."
+        subtitle="Unread, draft, and unreplied chats appear here."
       />
     );
   }
-  const remaining = groups.idle.length - idleVisible;
-  const section = (name: ActivitySection): JSX.Element | null => {
-    const entries = groups[name];
-    if (!entries.length) return null;
-    const key = sidebarActivityCollapseKey(name, host.sessionKey);
-    const expanded = !(collapsed[key] ?? name === 'idle');
-    const visible = name === 'idle' ? entries.slice(0, idleVisible) : entries;
-    return (
-      <SidebarActivitySection
-        name={name}
-        touch={touch}
-        expanded={expanded}
-        onToggle={() => {
-          void sections.setCollapsed(key, expanded);
-        }}
-        footer={
-          name === 'idle' && remaining > 0 ? (
-            <ListRow
-              touchTarget={touch}
-              onClick={() => {
-                if (remaining <= IDLE_PAGE_SIZE)
-                  pendingFocusIndexRef.current = idleVisible;
-                setIdleVisible(idleVisible + IDLE_PAGE_SIZE);
-              }}
-              aria-label={`Show more idle chats (${remaining} remaining)`}
-              data-testid="sidebar-activity-show-more"
-            >
-              Show more ({remaining})
-            </ListRow>
-          ) : null
+
+  const renderRows = (
+    entries: readonly SidebarActivityEntry[],
+  ): JSX.Element[] =>
+    entries.map((entry, index) => (
+      <SidebarActivityRow
+        key={entry.key}
+        entry={entry}
+        index={index}
+        // A muted space shows no dot, even on a row built before the mute.
+        unread={
+          host.unreadKeys.has(entry.key) &&
+          !isSidebarActivityEntryMuted(host, entry)
         }
-      >
-        {expanded &&
-          visible.map((entry, index) => (
-            <SidebarActivityRow
-              key={entry.key}
-              entry={entry}
-              index={index}
-              selected={host.activeChatKey === entry.key}
-              touch={touch}
-              rowStatusPlacement={rowStatusPlacement}
-              pipelineStatus={
-                entry.kind === 'worktree-chat' && entry.onlyChat
-                  ? worktrees.get(
-                      `${entry.workspaceLocalId}/${entry.worktreeLocalId}`,
-                    )?.pipelineStatus
-                  : undefined
-              }
-              onOpen={onOpen}
-            />
-          ))}
-      </SidebarActivitySection>
-    );
-  };
+        selected={host.activeChatKey === entry.key}
+        touch={touch}
+        working={
+          entry.kind === 'worktree-chat'
+            ? worktrees.get(
+                JSON.stringify([entry.workspaceLocalId, entry.worktreeLocalId]),
+              )?.isStreaming === true
+            : chats.get(JSON.stringify([entry.projectLocalId, entry.chatId]))
+                ?.hasActiveChat === true
+        }
+        awaitingApproval={
+          entry.kind === 'worktree-chat' &&
+          worktrees.get(
+            JSON.stringify([entry.workspaceLocalId, entry.worktreeLocalId]),
+          )?.awaitingApproval === true
+        }
+        pipelineStatus={
+          entry.kind === 'worktree-chat'
+            ? worktrees.get(
+                JSON.stringify([entry.workspaceLocalId, entry.worktreeLocalId]),
+              )?.pipelineStatus
+            : undefined
+        }
+        onOpen={onOpen}
+      />
+    ));
+
   return (
-    <div data-testid="sidebar-activity" ref={leadMaskRef}>
-      {section('attention')}
-      {section('unread')}
-      {section('working')}
-      <div ref={listRef}>{section('idle')}</div>
+    <div data-testid="sidebar-activity" ref={leadMaskRef} className="pt-1">
+      {snapshot.unread.length > 0 && (
+        <SidebarActivitySection name="unread" label="Unread">
+          {renderRows(snapshot.unread)}
+        </SidebarActivitySection>
+      )}
+      {drafts.length > 0 && (
+        <SidebarActivitySection name="drafts" label="Drafts">
+          {renderRows(drafts)}
+        </SidebarActivitySection>
+      )}
+      {snapshot.unreplied.length > 0 && (
+        <div ref={unrepliedListRef}>
+          <SidebarActivitySection
+            name="unreplied"
+            label="Unreplied"
+            footer={
+              remaining > 0 ? (
+                <ListRow
+                  touchTarget={touch}
+                  onClick={(): void => {
+                    if (remaining <= SIDEBAR_ACTIVITY_UNREPLIED_PAGE_SIZE)
+                      pendingFocusIndexRef.current = unreplied.length;
+                    showMore();
+                  }}
+                  aria-label={`Show more unreplied chats (${remaining} remaining)`}
+                  data-testid="sidebar-activity-show-more"
+                >
+                  Show more ({remaining})
+                </ListRow>
+              ) : null
+            }
+          >
+            {renderRows(unreplied)}
+          </SidebarActivitySection>
+        </div>
+      )}
     </div>
   );
 }
 
 export interface SidebarActivityModeSwitchProps {
   readonly host: SidebarActivityHost | undefined;
-  readonly sections: SidebarSectionsStore;
   readonly capabilities: CanopyCapabilities;
   readonly touch?: boolean;
-  readonly rowStatusPlacement?: SidebarActivityModeViewProps['rowStatusPlacement'];
   readonly liveSnapshot?: SidebarActivityModeViewProps['liveSnapshot'];
+  /** The workspace tree Activity replaces. */
   readonly tree: ReactNode;
+  /** Called after Activity turns on or off, not on mount. */
   readonly onModeChange?: () => void;
 }
 
+/** Renders the Activity list in place of the tree while Activity is on. */
 export function SidebarActivityModeSwitch({
   host,
-  sections,
   capabilities,
   touch,
-  rowStatusPlacement,
   liveSnapshot,
   tree,
   onModeChange,
@@ -590,9 +486,8 @@ export function SidebarActivityModeSwitch({
   return active && host !== undefined ? (
     <SidebarActivityModeView
       host={host}
-      sections={sections}
+      capabilities={capabilities}
       touch={touch}
-      rowStatusPlacement={rowStatusPlacement}
       liveSnapshot={liveSnapshot}
     />
   ) : (

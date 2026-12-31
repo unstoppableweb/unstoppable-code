@@ -6,6 +6,18 @@ import type {
 } from '@canopy/app-core/local-memory';
 import { formatRelativeTime } from '@canopy/ui-shared/lib';
 
+/*
+ * The words memory sync uses, in one place: the Memory panel's status line,
+ * the settings section, the merge review and the history view. A control's
+ * failure arrives as a code and is explained here; server text is never
+ * shown.
+ */
+
+/**
+ * Private memory already decides where a project's memories live, so the
+ * sync switch neither moves nor contradicts it. Said the same way as a
+ * refusal and as the switch's note.
+ */
 const PRIVATE_MEMORY_KEEPS_HERE =
   "Private memory keeps this project's memories on this computer.";
 
@@ -24,11 +36,11 @@ const CONTROL_FAILURES: Readonly<Record<string, string>> = {
   memory_lease_held:
     'Another computer is updating your memories. Try again in a minute.',
   not_found: 'That conflict was already resolved.',
-  account_changed:
-    "You're using a different account now, so nothing was changed.",
   not_synced: "This computer's memories aren't synced yet.",
   memory_busy:
     'Memories are being updated on this computer. Try again in a moment.',
+  // The project memory switch and a project's own merge review: the project
+  // is named by its own settings, so these say what stands in the way.
   not_bound: "This project isn't linked to a project in the cloud.",
   private_memory: PRIVATE_MEMORY_KEEPS_HERE,
   not_syncing: "This project's memories aren't syncing on this computer.",
@@ -58,8 +70,19 @@ const SYNC_PROBLEMS: Readonly<Record<string, string>> = {
     "A change to a memory couldn't be finished on this computer. It's kept here until it can be.",
 };
 
+/**
+ * The switch's own label, which says what it does on this computer. The
+ * feature's internal name is "keep memory on this device"; every visible
+ * string in memory sync says "computer", so this one does too.
+ */
 export const MEMORY_PROJECT_KEEP_LABEL = 'Keep memories on this computer';
 
+/**
+ * What else a person needs to know about a project's memories beside the
+ * switch, or null when the switch alone says it: why the choice is not
+ * theirs to make, why the memories are not syncing anyway, and when this
+ * computer still holds memories the cloud has not merged.
+ */
 export function memoryProjectMemoryNote(
   memory: LocalMemorySyncProjectMemory,
 ): string | null {
@@ -80,6 +103,10 @@ export function memoryProjectMemoryNote(
   return null;
 }
 
+/**
+ * Why the last sync left a change behind, or null for a code with nothing
+ * to tell the person. Any other refusal reads as a general sentence.
+ */
 export function memorySyncProblemText(code: string | null): string | null {
   if (code === null || code === 'offline') return null;
   return (
@@ -88,6 +115,7 @@ export function memorySyncProblemText(code: string | null): string | null {
   );
 }
 
+/** A control failure as one sentence. */
 export function memorySyncFailureText(code: string): string {
   return CONTROL_FAILURES[code] ?? "Couldn't update memory sync. Try again.";
 }
@@ -97,6 +125,10 @@ export interface MemorySyncStatusLine {
   readonly tone: 'quiet' | 'attention' | 'problem';
 }
 
+/**
+ * The Memory panel's sync line, or null when the account doesn't sync: a
+ * person who never turned sync on sees nothing new.
+ */
 export function memorySyncStatusLine(
   state: LocalMemorySyncState | null,
 ): MemorySyncStatusLine | null {
@@ -151,6 +183,7 @@ export function memorySyncStatusLine(
   };
 }
 
+/** What a history entry did, as the history list says it. */
 export function memoryRevisionLabel(revision: LocalMemorySyncRevision): string {
   switch (revision.kind) {
     case 'consolidation':
@@ -170,6 +203,10 @@ export function memoryRevisionLabel(revision: LocalMemorySyncRevision): string {
   }
 }
 
+/**
+ * Who made a history entry, and whether that is a name a person gave their
+ * computer (masked in session replay).
+ */
 export function memoryRevisionAuthor(revision: LocalMemorySyncRevision): {
   readonly text: string;
   readonly personal: boolean;
@@ -184,12 +221,17 @@ export function memoryRevisionAuthor(revision: LocalMemorySyncRevision): {
   }
 }
 
+/** The status line's link to the merged edits, by how many there are. */
 export function memoryMergedEditsLabel(count: number): string {
   return count === 1
     ? '1 edit merged automatically'
     : `${count} edits merged automatically`;
 }
 
+/**
+ * Why an edit was merged automatically, and what happens to it. Conflicts
+ * from earlier builds read as `overlap`.
+ */
 export function memoryConflictReasonText(
   conflict: Pick<LocalMemorySyncConflictSummary, 'reason' | 'merged'>,
 ): string {
@@ -203,6 +245,7 @@ export function memoryConflictReasonText(
   return `${why} Your computers use the version that synced first. ${next}`;
 }
 
+/** A title for a document path: its file name without `.md`. */
 export function memoryDocumentTitle(path: string): string {
   if (path === 'MEMORY.md') return 'Memory index';
   const name = path.slice(path.lastIndexOf('/') + 1).replace(/\.md$/i, '');

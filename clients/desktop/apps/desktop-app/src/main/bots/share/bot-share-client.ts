@@ -1,3 +1,9 @@
+/**
+ * The cloud calls behind sharing a Bot (CAN-9525), over the shared Bot API
+ * from CAN-9524 (`/api/v1/bots/**`). Shapes come from
+ * `@canopy/protocol/bots`; transport, sign-in and errors are the cloud
+ * client's, as for shared Agents (`main/agents/canopy-server-client.ts`).
+ */
 import {
   SHARED_BOT_READER_VERSION,
   SHARED_BOT_READER_VERSION_HEADER,
@@ -17,6 +23,10 @@ import type {
 } from '@canopy/core-runtime/node/bots/share/handlers';
 
 const BOTS_API = '/api/v1/bots';
+/**
+ * CAN-9947: every reply that carries a Bot document is served at this
+ * version; without it, the server serves an image as the default mark.
+ */
 const READER_HEADERS = {
   [SHARED_BOT_READER_VERSION_HEADER]: String(SHARED_BOT_READER_VERSION),
 };
@@ -25,10 +35,17 @@ function botPath(sharedBotId: string): string {
   return `${BOTS_API}/${encodeURIComponent(sharedBotId)}`;
 }
 
+/**
+ * Rule R4: every write tied to a reviewed version goes to the cloud's
+ * reviewed route, which requires that version and compares it under the
+ * row lock. A server before it has no such route, so it answers 404 and
+ * writes nothing; the original routes would ignore the version and write.
+ */
 function reviewedPath(path: string): string {
   return `${path}/reviewed`;
 }
 
+/** The share state machine's cloud calls (core-runtime), on main's client. */
 export type BotShareClient = CoreBotShareClient<CanopyCloudCredentialContext>;
 
 export type { PublishedPublicLink };
@@ -77,6 +94,8 @@ export const botShareClient: BotShareClient = {
       );
     return {
       publicShare: response.publicShare,
+      // Never the reviewed revision in its place: only a server that
+      // checked the reviewed version under its row lock answers one.
       revision: response.botUpdatedAt ?? null,
     };
   },

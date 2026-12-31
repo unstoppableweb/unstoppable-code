@@ -30,12 +30,18 @@ import type {
 } from '@canopy/desktop-shared/types';
 
 const SAFE_AGENT_ID_RE = /^[A-Za-z0-9_-]+$/;
+/** An agent id another computer may name: safe and bounded (CAN-9219). */
 export const SAFE_WORKFLOW_AGENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_AGENT_TRANSCRIPT_LINES = 20_000;
 const MAX_AGENT_TRANSCRIPT_BYTES = 4 * 1024 * 1024;
 const AGENT_TRANSCRIPT_TAIL_CHUNK_BYTES = 64 * 1024;
 const INITIAL_PROMPT_PREFIX_BYTES = 64 * 1024;
 
+/**
+ * Resolve symlinks in the longest existing prefix of `filePath`. A live run's
+ * state file does not exist yet, but its parent directories (for example
+ * macOS `/var` -> `/private/var`) still need resolving to compare with roots.
+ */
 function safeRealpath(filePath: string): string {
   try {
     return realpathSync(filePath);
@@ -46,6 +52,7 @@ function safeRealpath(filePath: string): string {
   }
 }
 
+/** Validate workflow artifacts are under home or the configured Claude root. */
 export function assertAllowedWorkflowPath(
   filePath: string,
   claudeConfigDir = process.env.CLAUDE_CONFIG_DIR?.trim() ||
@@ -77,6 +84,11 @@ export function assertAllowedWorkflowPath(
   return resolved;
 }
 
+/**
+ * `transcriptDir` is `<session>/subagents/workflows/<runId>`. The run-state
+ * JSON lives at `<session>/workflows/<runId>.json`. Walk three parents up to
+ * the session dir, then descend into `workflows/`.
+ */
 export function deriveWorkflowRunStatePath(
   transcriptDir: string,
   runId: string,
@@ -95,6 +107,7 @@ export function deriveWorkflowAgentTranscriptPath(
   return join(transcriptDir, `agent-${agentId}.jsonl`);
 }
 
+/** Append-only progress journal written live during a workflow run. */
 export function deriveWorkflowJournalPath(transcriptDir: string): string {
   return join(transcriptDir, 'journal.jsonl');
 }
@@ -309,12 +322,22 @@ function parseWorkflowJournal(journalText: string): {
   };
 }
 
+/**
+ * Parse the live `journal.jsonl` into ordered, unique agents. Latest records
+ * win for state, while labels and phases come from each agent's latest start.
+ */
 export function parseWorkflowJournalAgents(
   journalText: string,
 ): WorkflowJournalAgent[] {
   return parseWorkflowJournal(journalText).agents;
 }
 
+/** Return journal phases once each, ordered by their first started record. */
+export function parseWorkflowJournalPhases(journalText: string): string[] {
+  return parseWorkflowJournal(journalText).phases;
+}
+
+/** Read recognized metadata from a per-agent `*.meta.json` payload. */
 export function parseAgentMeta(metaText: string): WorkflowAgentMeta {
   let meta: unknown;
   try {
@@ -336,6 +359,12 @@ export function parseAgentMeta(metaText: string): WorkflowAgentMeta {
   };
 }
 
+/** Read `agentType` from a per-agent `*.meta.json` payload. */
+export function parseAgentMetaType(metaText: string): string | undefined {
+  return parseAgentMeta(metaText).agentType;
+}
+
+/** Parse the timestamp on the first non-empty transcript record. */
 export function extractAgentTranscriptStartedAt(
   jsonlText: string,
 ): number | undefined {
@@ -357,6 +386,10 @@ export function extractAgentTranscriptStartedAt(
   return undefined;
 }
 
+/**
+ * Extract the initial user prompt from an agent transcript — the first `user`
+ * record's text, whether the content is a plain string or an array of blocks.
+ */
 export function extractAgentPromptPreview(
   jsonlText: string,
 ): string | undefined {
@@ -394,6 +427,7 @@ export function extractAgentPromptPreview(
   return undefined;
 }
 
+/** Build the live state projection from journal rows and bounded file reads. */
 export function buildLiveWorkflowRunState(
   runId: string,
   journalText: string,
@@ -475,16 +509,28 @@ export function buildLiveWorkflowRunState(
   };
 }
 
+/** Return a bounded transcript tail plus the first user prompt when present. */
+/**
+ * Read a validated workflow artifact (run state or journal) in full. A byte
+ * prefix of either would parse wrong: a cut run state fails JSON parsing, and
+ * a cut journal misses every later agent update.
+ */
 export async function readWorkflowArtifactFile(
   validatedPath: string,
 ): Promise<string> {
   return readFile(validatedPath, 'utf8');
 }
 
+/**
+ * An agent's transcript tail. With `runDir` (a resolved run dir), the file
+ * is opened only inside it (see `openWithinDir`), as another computer's read
+ * is (CAN-9219).
+ */
 export async function readWorkflowAgentTranscript(
   filePath: string,
   runDir?: string,
 ): Promise<ActivityReadWorkflowAgentTranscriptResponse> {
+  // Never a blocking open: a FIFO at the path would wait for a writer.
   const file =
     runDir === undefined
       ? await open(
@@ -559,12 +605,23 @@ export async function readWorkflowAgentTranscript(
 
 export { WORKFLOW_RUN_ID_RE };
 
+/**
+ * A search of a chat's rows for `runId`'s launch receipt (CAN-8572): the ids
+ * of the chat's Workflow calls, and the dirs receipts name for the run, by
+ * call id. A result names no tool (Claude records it on the call), so a
+ * receipt counts only once its call is known to be the Workflow tool's.
+ */
 export interface WorkflowReceiptSearch {
   readonly runId: string;
   readonly calls: Set<string>;
   readonly dirs: Map<string, string>;
 }
 
+/**
+ * Adds one row's blocks to `search`, and returns the dir once a receipt and
+ * its Workflow call have both been seen: only an absolute dir ending
+ * `subagents/workflows/<runId>`.
+ */
 export function noteWorkflowReceipts(
   search: WorkflowReceiptSearch,
   blocks: PersistedChatMessage['blocks'],
@@ -589,6 +646,12 @@ export function noteWorkflowReceipts(
   return null;
 }
 
+/**
+ * Opens `filePath` only as a regular file inside `dir` after symlinks
+ * resolve (CAN-8572): the name itself is a regular file, never a link (not
+ * even to a file in the same dir) or a FIFO an open would wait on, and the
+ * opened file must be the one checked (same device and inode).
+ */
 async function openWithinDir(
   filePath: string,
   dir: string,
@@ -596,10 +659,13 @@ async function openWithinDir(
   const checked = await lstat(filePath);
   if (!checked.isFile())
     throw new Error('A workflow file must be a regular file.');
+  // `dir` is resolved by the caller. A dir that is a link, or under one,
+  // holds no resolved file, so the check below refuses every file in it.
   const real = await realpath(filePath);
   const rel = relative(dir, real);
   if (rel === '' || rel.startsWith('..') || isAbsolute(rel))
     throw new Error('A workflow file must stay in its run.');
+  // The name itself is opened, so a link swapped in at it is refused here.
   const file = await open(
     filePath,
     fsConstants.O_RDONLY |
@@ -607,6 +673,11 @@ async function openWithinDir(
       (fsConstants.O_NONBLOCK ?? 0),
   );
   try {
+    // Checked again once open: the path still resolves to the same name,
+    // that name is the opened file (so a parent swapped for a link before
+    // the open, and still a link, is refused), and it has no other name (a
+    // hard link). A parent swapped to a link and back again between these
+    // checks isn't caught: that takes a local writer racing the read.
     const opened = await file.stat();
     const named = await lstat(real);
     if (
@@ -626,6 +697,7 @@ async function openWithinDir(
   }
 }
 
+/** A file inside `dir` (see `openWithinDir`), whole or its first bytes. */
 export async function readWithinWorkflowDir(
   filePath: string,
   dir: string,
@@ -642,6 +714,7 @@ export async function readWithinWorkflowDir(
   }
 }
 
+/** A file's modification time, inside `dir` (see `openWithinDir`). */
 export async function modifiedWithinWorkflowDir(
   filePath: string,
   dir: string,

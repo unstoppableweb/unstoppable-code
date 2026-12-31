@@ -1,9 +1,9 @@
-import { recordedActiveInput } from '@canopy/core-runtime/node/chat/reply-wait';
 import {
   readChatWatcherSnapshot,
   consumeChatWatcherTranscript,
 } from './chat-state-service';
 import {
+  chatTerminalLifecycle,
   type ActiveChatInputProvider,
   type CanonicalChatAddress,
   type ChatWatcherEvidence,
@@ -20,6 +20,8 @@ import {
   botIdForProjectId,
 } from '@canopy/protocol/chat-targets';
 import { isInputLedger } from '@canopy/desktop-shared/chat-input-delivery';
+import { serializeVisibleReadMessage } from '@canopy/desktop-shared/lib/chat-history-serialization';
+import { isUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
 import {
   ensureBotRegistryLoaded,
   requireBotWorkspace,
@@ -54,6 +56,7 @@ export interface ChatLifecycleTarget {
   chatId: string;
 }
 
+/** Source normalization is independent of every watcher's recipient policy. */
 export async function resolveCanonicalChatAddress(
   target: ChatLifecycleTarget,
 ): Promise<CanonicalChatAddress | null> {
@@ -67,6 +70,7 @@ export async function resolveCanonicalChatAddress(
   );
   let taskId = target.worktreeId;
   if (target.projectId === STANDALONE_CHAT_PROJECT_ID) {
+    // Legacy standalone scopes omit the owning Work Entry required by discovery.
     const { resolveWorkEntryForChat } =
       await import('../lib/cowork-work-entries');
     const { entryId } = await resolveWorkEntryForChat(projectId, target.chatId);
@@ -88,10 +92,12 @@ export async function resolveCanonicalChatAddress(
     )
       return null;
     if (isBotPrimaryScopeTask(botId, address.taskId)) {
-      const home = { projectId, worktreeId: address.taskId };
-      const { readDaemonTurnSnapshot } =
-        await import('./daemon-chat-turn-outcome');
-      const snapshot = await readDaemonTurnSnapshot(home);
+      // Every Bot's home holds its Primary and the chat tabs a person added
+      // beside it (owner decision 2026-12-03); the tab must be live.
+      const snapshot = await readChatWatcherSnapshot({
+        projectId,
+        worktreeId: address.taskId,
+      });
       if (
         !snapshot.tabsFile.tabs.some(
           (tab) => tab.id === address.chatId && tab.kind !== 'file',
@@ -102,6 +108,8 @@ export async function resolveCanonicalChatAddress(
     requireBotWorkspace(botId);
     return address;
   }
+  // CAN-10128: the route-following target read; only the address is used, so
+  // an archived chat still resolves as a watcher source.
   const context = await resolveAuthorizedChatTarget(
     { projectId, taskId, chatId: target.chatId },
     { kind: 'app_advisor', chatId: target.chatId },
@@ -109,6 +117,7 @@ export async function resolveCanonicalChatAddress(
   return context.address;
 }
 
+/** Capture once at acceptance, retaining this value through terminal delivery. */
 export async function captureChatWatcherEvidence(
   address: CanonicalChatAddress,
 ): Promise<ChatWatcherEvidence> {
@@ -148,6 +157,7 @@ export async function captureChatWatcherEvidence(
 export function getCanonicalChatTerminalDisposition(
   data: unknown,
   status: string,
+  hasVisibleOutput?: boolean,
 ): ChatTerminalDisposition {
   if (status === 'interrupted' || status === 'cancelled') return 'interrupted';
   if (
@@ -160,7 +170,31 @@ export function getCanonicalChatTerminalDisposition(
         ('is_error' in data && data.is_error === true)))
   )
     return 'error';
-  return 'completed';
+  return hasVisibleOutput === false ? 'no_output' : 'completed';
+}
+
+/** A failed or missing turn read is unavailable, never evidence of no output. */
+export async function hasCanonicalTurnVisibleOutput(
+  target: ChatLifecycleTarget,
+  sourceInputId: string,
+): Promise<boolean | undefined> {
+  try {
+    return await consumeChatWatcherTranscript(target, async (messages) => {
+      let found = false;
+      let output = false;
+      for await (const message of messages) {
+        const visible = serializeVisibleReadMessage(message);
+        // Folded steering and question answers stay inside the root's turn.
+        if (visible?.role === 'user' && isUserTurnBoundary(message)) {
+          if (found && message.id !== sourceInputId) break;
+          found = message.id === sourceInputId;
+        } else if (found && visible?.role === 'assistant') output = true;
+      }
+      return found ? output : undefined;
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 export async function checkWatcherDeliveryIngress(
@@ -172,6 +206,7 @@ export async function checkWatcherDeliveryIngress(
   if (!request.watcherFired || !request.watcherDeliveryId)
     return { allowed: true };
   try {
+    // Non-chat watchers can target chats without a canonical address.
     const address = await resolveCanonicalChatAddress(request).catch(
       () => null,
     );
@@ -194,55 +229,7 @@ export class WatcherDeliveryHeldError extends Error {
   }
 }
 
-async function activeInputTarget(
-  address: CanonicalChatAddress,
-): Promise<ChatLifecycleTarget> {
-  let projectId: string;
-  if ('projectId' in address) {
-    projectId = address.projectId;
-    const botId = botIdForProjectId(projectId);
-    if (botId) {
-      address = await resolveBotInputAddress({
-        botId,
-        taskId: address.taskId,
-        chatId: address.chatId,
-      });
-    }
-  } else {
-    address = await resolveBotInputAddress(address);
-    projectId = requireBotWorkspace(address.botId).projectId;
-  }
-  return { projectId, worktreeId: address.taskId, chatId: address.chatId };
-}
-
-const daemonActiveChatInputProvider: ActiveChatInputProvider = {
-  getActiveChatInput: async (address) => {
-    try {
-      const { isDaemonChatWatcherSourceRunning } =
-        await import('./daemon-chat-watcher-source');
-      if (!isDaemonChatWatcherSourceRunning()) return { state: 'unknown' };
-      const target = await activeInputTarget(address);
-      const { daemonActiveChatInput, readDaemonTurnSnapshot } =
-        await import('./daemon-chat-turn-outcome');
-      return await daemonActiveChatInput(target, () =>
-        getActiveChatInputProvider({
-          readSnapshot: ({ projectId, worktreeId }) =>
-            readDaemonTurnSnapshot({ projectId, worktreeId }),
-        }).getActiveChatInput(address),
-      );
-    } catch {
-      return { state: 'unknown' };
-    }
-  },
-};
-
-export function getActiveChatInputProvider(
-  options: {
-    readonly readSnapshot?: typeof readChatWatcherSnapshot;
-  } = {},
-): ActiveChatInputProvider {
-  const { readSnapshot } = options;
-  if (!readSnapshot) return daemonActiveChatInputProvider;
+export function getActiveChatInputProvider(): ActiveChatInputProvider {
   return {
     getActiveChatInput: async (
       address,
@@ -250,10 +237,29 @@ export function getActiveChatInputProvider(
       Awaited<ReturnType<ActiveChatInputProvider['getActiveChatInput']>>
     > => {
       try {
-        const target = await activeInputTarget(address);
+        let projectId: string;
+        if ('projectId' in address) {
+          projectId = address.projectId;
+          const botId = botIdForProjectId(projectId);
+          if (botId) {
+            address = await resolveBotInputAddress({
+              botId,
+              taskId: address.taskId,
+              chatId: address.chatId,
+            });
+          }
+        } else {
+          address = await resolveBotInputAddress(address);
+          projectId = requireBotWorkspace(address.botId).projectId;
+        }
+        const target = {
+          projectId,
+          worktreeId: address.taskId,
+          chatId: address.chatId,
+        };
         const { runtimeStateFromEvidence } =
           await import('../project-discovery/runtime-state');
-        const state = await readSnapshot(target);
+        const state = await readChatWatcherSnapshot(target);
         const tab = state.tabsFile.tabs.find(
           (candidate) => candidate.id === target.chatId,
         );
@@ -286,8 +292,48 @@ export function getActiveChatInputProvider(
         }
         const runtime = state.runtimeByChatId[target.chatId];
         const observed = runtimeStateFromEvidence(runtime);
-        const recorded = recordedActiveInput(tab, runtime);
-        if (recorded) return recorded;
+        if (
+          runtime?.activeTurn &&
+          (observed === 'running' ||
+            observed === 'queued' ||
+            (runtime.status === 'awaiting_input' &&
+              runtime.error?.code !== 'interrupted'))
+        )
+          return { state: 'active', inputId: runtime.activeTurn.userMessageId };
+        if (isInputLedger(tab.inputDelivery)) {
+          const rows = tab.inputDelivery.rows;
+          for (const row of rows) {
+            const attempt = row.attempts.find(
+              (candidate) => candidate.id === row.currentAttemptId,
+            );
+            // A native-mode chat runs no terminal turns; managed-terminal
+            // imports never record settlement, so their attempts are stale.
+            if (
+              attempt?.pickedUpAt !== undefined &&
+              attempt.generation !== 'managed-terminal' &&
+              attempt.turnSettledAt === undefined &&
+              attempt.completedAt === undefined &&
+              attempt.withdrawnAt === undefined
+            )
+              return {
+                state: 'active',
+                inputId: attempt.rootUserMessageId ?? row.id,
+              };
+          }
+          const pending = rows.find((row) =>
+            ['sending', 'pending', 'queued', 'editing'].includes(row.state),
+          );
+          if (pending) return { state: 'pending', inputId: pending.id };
+          if (
+            rows.some(
+              (row) => row.state === 'uncertain' || row.state === 'cancelling',
+            )
+          )
+            return { state: 'unknown' };
+        }
+        const queued = runtime?.queuedMessages?.[0];
+        if (queued)
+          return { state: 'pending', inputId: queued.request.userMessageId };
         if (
           getActiveChatIds(target.projectId, target.worktreeId).includes(
             target.chatId,
@@ -314,7 +360,7 @@ export function getActiveChatInputProvider(
   };
 }
 
-type CanonicalChatProducerContext = {
+export type CanonicalChatProducerContext = {
   address: CanonicalChatAddress;
   evidence: ChatWatcherEvidence;
 };
@@ -337,9 +383,9 @@ export async function notifyCanonicalChatStarted(
   sourceInputId: string,
   occurredAt: string,
   context = captureCanonicalChatProducerContext(target),
-): Promise<boolean> {
+): Promise<void> {
   const captured = await context;
-  if (!captured) return false;
+  if (!captured) return;
   occurredAt =
     (await getCanonicalInputAcceptedAt(target, sourceInputId)) ?? occurredAt;
   const { getAppAdvisorWatcherService } =
@@ -352,10 +398,45 @@ export async function notifyCanonicalChatStarted(
     occurredAt,
     observedAt: new Date().toISOString(),
   });
-  return true;
 }
 
-async function getCanonicalInputAcceptedAt(
+export async function notifyCanonicalChatTerminal(
+  target: ChatLifecycleTarget,
+  sourceInputId: string,
+  data: unknown,
+  status: string,
+  occurredAt: string,
+  context: Promise<CanonicalChatProducerContext | null>,
+  acceptedAt?: string,
+): Promise<void> {
+  const captured = await context;
+  if (!captured) return;
+  const lifecycle = chatTerminalLifecycle(data);
+  const sourceInputAcceptedAt =
+    (await getCanonicalInputAcceptedAt(target, sourceInputId)) ?? acceptedAt;
+  // An input that never ran has no acceptance time; its end still reaches the
+  // watchers bound to it. Any other end needs one to bind a `next` cursor.
+  if (!sourceInputAcceptedAt && lifecycle.endReason === undefined) return;
+  const hasOutput =
+    lifecycle.endReason === undefined
+      ? await hasCanonicalTurnVisibleOutput(target, sourceInputId)
+      : undefined;
+  const { getAppAdvisorWatcherService } =
+    await import('../app-advisor/watchers');
+  await getAppAdvisorWatcherService().handleCanonicalChatTerminalEvent({
+    kind: 'terminal',
+    eventId: JSON.stringify(['terminal', captured.address, sourceInputId]),
+    ...captured,
+    sourceInputId,
+    occurredAt,
+    observedAt: new Date().toISOString(),
+    sourceInputAcceptedAt: sourceInputAcceptedAt ?? '',
+    disposition: getCanonicalChatTerminalDisposition(data, status, hasOutput),
+    ...lifecycle,
+  });
+}
+
+export async function getCanonicalInputAcceptedAt(
   target: ChatLifecycleTarget,
   sourceInputId: string,
 ): Promise<string | undefined> {
@@ -365,6 +446,8 @@ async function getCanonicalInputAcceptedAt(
       (candidate) => candidate.id === target.chatId,
     );
     if (isInputLedger(tab?.inputDelivery)) {
+      // A turn-starting row's root is the row itself. A steering row only
+      // names the earlier root it joined, so its time is not the root's.
       const row = tab.inputDelivery.rows.find(
         (candidate) => candidate.id === sourceInputId,
       );

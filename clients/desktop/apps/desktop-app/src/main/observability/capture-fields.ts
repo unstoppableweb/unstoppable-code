@@ -1,20 +1,18 @@
 import type {
   AgentAuditBillingBasis,
   AgentAuditCompaction,
+  AgentAuditContextCategory,
+  AgentAuditContextCategoryKind,
   AgentAuditContextUsage,
   AgentAuditEntry,
   AgentAuditSubagentUsage,
 } from '@canopy/execution-engine/types/observability';
+import type { ChatContextUsageBreakdown } from '@canopy/desktop-shared/types';
 import type { AgentProviderType } from '@canopy/desktop-shared/types';
 import type { ProviderBillingAccountKind } from '../auth/provider-auth-state';
 
-export {
-  captureClaudeContextSnapshot,
-  claudeContextEndTokens,
-  normalizeAuditContextUsage,
-  type ClaudeContextSnapshotEvent,
-} from '@canopy/core-runtime/observability/context-usage';
-
+const CONTEXT_CATEGORY_LIMIT = 24;
+const CONTEXT_CATEGORY_NAME_LIMIT = 80;
 const COMPACTION_LIMIT = 100;
 const SUBAGENT_LIMIT = 64;
 const TRACKED_CLAUDE_TASK_LIMIT = 256;
@@ -23,6 +21,12 @@ const SUBAGENT_LABEL_LIMIT = 80;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export interface ClaudeContextSnapshotEvent {
+  type: 'canopy_context_snapshot';
+  userMessageId?: string;
+  context: AgentAuditContextUsage;
 }
 
 export function billingBasisAtEntryStart(
@@ -34,6 +38,7 @@ export function billingBasisAtEntryStart(
 ): AgentAuditBillingBasis {
   if (modelGatewayRouted) return 'org_gateway';
   if (aiCreditsRouted) return 'ai_credits';
+  // Served by a connected account proxy (CAN-4037), never the native account.
   if (accountProxyRouted) return 'account_proxy';
   if (provider === 'ollama') return 'local';
   if (accountKind === 'subscription') return 'subscription';
@@ -45,6 +50,87 @@ function nonNegativeInteger(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
     ? value
     : undefined;
+}
+
+export function claudeContextEndTokens(usage: unknown): number | undefined {
+  if (!isRecord(usage)) return undefined;
+  const record = usage;
+  const input = nonNegativeInteger(record.input_tokens);
+  const cacheRead = nonNegativeInteger(record.cache_read_input_tokens);
+  const cacheCreation = nonNegativeInteger(record.cache_creation_input_tokens);
+  if (
+    input === undefined &&
+    cacheRead === undefined &&
+    cacheCreation === undefined
+  ) {
+    return undefined;
+  }
+  const total = (input ?? 0) + (cacheRead ?? 0) + (cacheCreation ?? 0);
+  return Number.isSafeInteger(total) ? total : undefined;
+}
+
+function isContextCategoryKind(
+  value: unknown,
+): value is AgentAuditContextCategoryKind {
+  return (
+    value === 'used' ||
+    value === 'free' ||
+    value === 'buffer' ||
+    value === 'deferred'
+  );
+}
+
+function normalizeCategories(
+  value: unknown,
+): AgentAuditContextCategory[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const categories = value
+    .slice(0, CONTEXT_CATEGORY_LIMIT)
+    .flatMap((candidate): AgentAuditContextCategory[] => {
+      if (!isRecord(candidate)) return [];
+      const record = candidate;
+      const name = typeof record.name === 'string' ? record.name.trim() : '';
+      const tokens = nonNegativeInteger(record.tokens);
+      if (
+        !name ||
+        tokens === undefined ||
+        !isContextCategoryKind(record.kind)
+      ) {
+        return [];
+      }
+      return [
+        {
+          name: name.slice(0, CONTEXT_CATEGORY_NAME_LIMIT),
+          tokens,
+          kind: record.kind,
+        },
+      ];
+    });
+  return categories.length > 0 ? categories : undefined;
+}
+
+export function normalizeAuditContextUsage(
+  value: unknown,
+): AgentAuditContextUsage | undefined {
+  if (!isRecord(value)) return undefined;
+  const record = value;
+  const endTokens = nonNegativeInteger(record.endTokens);
+  const windowTokens = nonNegativeInteger(record.windowTokens);
+  if (
+    endTokens === undefined ||
+    windowTokens === undefined ||
+    windowTokens === 0
+  ) {
+    return undefined;
+  }
+  const peakTokens = nonNegativeInteger(record.peakTokens);
+  const categories = normalizeCategories(record.categories);
+  return {
+    endTokens,
+    windowTokens,
+    ...(peakTokens === undefined ? {} : { peakTokens }),
+    ...(categories === undefined ? {} : { categories }),
+  };
 }
 
 export function mergeAuditContextUsage(
@@ -194,11 +280,21 @@ function addSafeTokenTotal(current: number, increment: number): number {
   return Math.min(Number.MAX_SAFE_INTEGER, current + increment);
 }
 
+/**
+ * Tracks Claude SDK task lifecycle and its cumulative usage for one chat key.
+ * Events observed without a current audit entry are reduced to bounded task
+ * state (at most 256 tracked tasks); no prompt, description, or raw event is
+ * retained. Each audit entry stores at most 64 subagent rows.
+ */
 export class ClaudeTaskUsageTracker {
   private readonly tasksByToolUseId = new Map<string, ClaudeTaskState>();
 
   private readonly tasksByTaskId = new Map<string, ClaudeTaskState>();
 
+  /**
+   * Observes one Claude system event. Returns whether `entry` was changed;
+   * when `entry` is absent the sanitized event is queued and this returns false.
+   */
   observe(
     entry: AgentAuditEntry | undefined,
     data: Record<string, unknown>,
@@ -263,6 +359,8 @@ export class ClaudeTaskUsageTracker {
       }
     }
 
+    // The first terminal notification publishes usage that progress events
+    // added, even when it carries none itself; repeats do not.
     let ended = false;
     if (event.subtype === 'task_notification' && event.status && state.active) {
       state.active = false;
@@ -279,6 +377,7 @@ export class ClaudeTaskUsageTracker {
     );
   }
 
+  /** Applies task starts and usage accumulated while no audit entry was open. */
   applyPending(entry: AgentAuditEntry): boolean {
     let changed = false;
     for (const state of Array.from(this.tasksByToolUseId.values())) {
@@ -390,4 +489,54 @@ export class ClaudeTaskUsageTracker {
     }
     return true;
   }
+}
+
+function contextCategoriesFromSummary(
+  categories: ChatContextUsageBreakdown['categories'],
+): AgentAuditContextCategory[] | undefined {
+  return normalizeCategories(categories);
+}
+
+/**
+ * Reads a summary promise already started while the Claude query is live.
+ * This is intentionally fire-and-forget: a missing/rejected snapshot never
+ * holds up or fails the completed provider turn.
+ */
+export function captureClaudeContextSnapshot(options: {
+  summary: Promise<ChatContextUsageBreakdown | null>;
+  includeCategories: boolean;
+  endTokens?: number;
+  userMessageId?: string;
+  onSnapshot: (event: ClaudeContextSnapshotEvent) => void;
+}): void {
+  void options.summary
+    .then((summary): void => {
+      if (!summary) return;
+      const endTokens =
+        nonNegativeInteger(options.endTokens) ??
+        nonNegativeInteger(summary.totalTokens);
+      const windowTokens = nonNegativeInteger(summary.maxTokens);
+      if (
+        endTokens === undefined ||
+        windowTokens === undefined ||
+        windowTokens === 0
+      ) {
+        return;
+      }
+      const categories = options.includeCategories
+        ? contextCategoriesFromSummary(summary.categories)
+        : undefined;
+      options.onSnapshot({
+        type: 'canopy_context_snapshot',
+        ...(options.userMessageId
+          ? { userMessageId: options.userMessageId }
+          : {}),
+        context: {
+          endTokens,
+          windowTokens,
+          ...(categories ? { categories } : {}),
+        },
+      });
+    })
+    .catch((): void => undefined);
 }

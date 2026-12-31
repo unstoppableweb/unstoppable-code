@@ -20,11 +20,19 @@ export interface CodexObservedCostInput {
   billableToolCounts?: {
     openAiWebSearchCalls?: number;
   };
+  /**
+   * The part of `tokens` from requests whose own input passed the model's
+   * long-context threshold, summed per request as usage arrived. OpenAI
+   * bills the long-context rate per request, so when this is present only
+   * these tokens take it. Absent (entries recorded before the split, or
+   * paths that see only a total) falls back to comparing the summed input.
+   */
   longContextTokens?: CodexObservedCostInput['tokens'];
 }
 
 type CodexTokenCounts = CodexObservedCostInput['tokens'];
 
+/** The model's long-context threshold, when the pricing payload has one. */
 export function codexLongContextThreshold(
   model: string | undefined,
   pricingState: OpenAiPricingCacheState,
@@ -108,6 +116,13 @@ function unpriced(
   };
 }
 
+/**
+ * Resolves the requested tier through the payload's exact aliases only. An
+ * absent tier is the Codex `default` request. A tier without its own alias
+ * entry (a tier this client does not know, a casing variant, or an inherited
+ * `Object.prototype` key) resolves to `undefined` so the caller leaves the turn
+ * unpriced instead of falling through to Standard or Fast rates.
+ */
 function resolveCanonicalServiceTier(
   aliases: OpenAiPricingResponseV1['serviceTierAliases'],
   serviceTier: string | undefined,
@@ -125,6 +140,8 @@ function unsupportedServiceTier(
 ): AgentObservedCost {
   const cost = unpriced('unsupported_service_tier', input);
   if (openAiWebSearchCalls > 0) {
+    // Tool surcharges are not priced at Standard rates either: whether a tier
+    // scales them is unknown without an exact tier rule.
     cost.components.push({
       kind: 'unpriced_tool',
       label: 'OpenAI web search calls',

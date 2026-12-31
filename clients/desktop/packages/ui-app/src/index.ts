@@ -1,3 +1,19 @@
+/**
+ * `@canopy/ui-app` holds the write-once feature components for the unified
+ * Code-tab and home-screen UI, rendered by both the desktop renderer and the
+ * web portal.
+ *
+ * Convention: components that use hooks/state are client components and carry a
+ * top-of-file `'use client'` directive (a no-op on desktop, required by Next on
+ * web). Browser-safe: depends only on `@canopy/app-core`, `@canopy/app-state`,
+ * `@canopy/ui-shared`, `@canopy/ui-rich`, `@canopy/protocol`, and React — never
+ * Electron, Node, Prisma, Next, or `window.api`.
+ *
+ * Ships the `CapabilityGate` primitive, the shared Code-tab `ChatPanel` (with
+ * its presentational parts), and the shared `FileViewer`/`DiffViewer`.
+ * Remaining feature panels (ActivityPanel, Overview, shell/sidebar) arrive in
+ * later tickets.
+ */
 export * from './capability';
 export { TurnFiles } from './code/TurnFiles';
 export {
@@ -216,8 +232,6 @@ export {
 export {
   TurnGroupView,
   isFirstTurnHeldForSetup,
-  isTurnAwaitingFirstOutput,
-  readTurnHeader,
   type TurnGroupViewProps,
 } from './code/TurnGroupView';
 export {
@@ -296,6 +310,12 @@ export {
   type ActivitySectionBodyProps,
   type ActivitySectionMenuDescriptor,
   type ActivitySectionPresenceInput,
+  // `activitySectionPresenceIds` / `activitySectionRenders` /
+  // `activitySectionHasContent` are deliberately NOT re-exported here. They are
+  // the per-section internals of the panel-level predicate below, used by this
+  // package's own tests through the module directly; hosts ask the rail-level
+  // question, and a barrel export with no caller is just public API to keep
+  // compatible.
   activityPanelHasContent,
 } from './code/activity/ActivityPanel';
 export {
@@ -434,6 +454,9 @@ export {
   type QueuedHookPipelineCardProps,
   type QueuedPipelineCardEntry,
 } from './code/activity/pipeline/PipelineQueuedCards';
+// Only the tree row (which composes the Active/Completed rows internally)
+// is public API today; the portal-adoption brick widens this deliberately
+// when it consumes more.
 export {
   FollowUpButton,
   isPipelineExecutionActiveStatus,
@@ -456,6 +479,8 @@ export {
   PipelineRunsSectionBody,
   type PipelineRunsSectionBodyProps,
 } from './code/activity/pipeline/PipelineRunsSectionBody';
+// The shared run DETAIL surface (CAN-3020). The web portal hosts it inside a
+// full-viewport `DialogModal`; desktop adopts it at CAN-1965.
 export {
   PipelineRunDetail,
   type PipelineRunDetailLog,
@@ -463,13 +488,14 @@ export {
   type PipelineRunDetailStepSelection,
 } from './code/activity/pipeline/PipelineRunDetail';
 export { PipelineRunBackgroundNotice } from './code/activity/pipeline/PipelineRunBackgroundNotice';
-export { PipelineRunResumeButton } from './code/activity/pipeline/PipelineRunResumeButton';
+// "Ran on AI Credits" under a workflow step (CAN-7256).
 export {
   PipelineStepBillingLine,
   type PipelineStepBillingLineProps,
   type PipelineStepBillingOwnerKind,
   type PipelineStepBillingRoute,
 } from './code/activity/pipeline/PipelineStepBillingLine';
+// Where a packaged code review landed on GitHub (CAN-6989).
 export {
   GitHubReviewOutcome,
   githubReviewOutcomeFromJobOutputs,
@@ -620,29 +646,15 @@ export {
 } from './code/shell/SidebarGuestProjectsCard';
 export {
   SidebarAccountFooter,
-  SidebarAccountMenuActions,
+  SidebarAccountRailActions,
   SidebarAccountRow,
   type SidebarAccountAttention,
-  type SidebarAccountMenuActionsProps,
+  type SidebarAccountRailActionsProps,
   type SidebarAccountFooterProps,
   type SidebarAccountIdentity,
   type SidebarAccountIdentityTone,
   type SidebarAccountRowProps,
 } from './code/shell/SidebarAccountFooter';
-export type {
-  SidebarAccountUsage,
-  SidebarUsageAccount,
-  SidebarUsageAccountStatus,
-  SidebarUsageIssue,
-  SidebarUsageLimit,
-} from './code/shell/sidebar-account-usage';
-export {
-  buildSidebarAccountUsage,
-  sidebarUsageSourcesFromProjection,
-  type SidebarUsageSnapshot,
-  type SidebarUsageSource,
-  type SidebarUsageSourceWindow,
-} from './code/shell/sidebar-account-usage-source';
 export {
   getSidebarNavItemDefs,
   type SidebarNavItemDef,
@@ -690,6 +702,9 @@ export {
   snapshotWorkspaceMatchesContext,
   type WorkspaceSectionsSnapshot,
 } from './code/shell/workspace-sections-model';
+// Shared worktree top bar (CAN-1485): the component value plus its locked
+// public types. The transport slice locked the type surface; the frontend
+// slice authored the component body and exports it here for the portal mount.
 export {
   WorktreeTopBar,
   type WorktreeTopBarPinnedAction,
@@ -707,11 +722,13 @@ export {
   type SidebarRowFrameVariant,
   type SidebarSectionProps,
 } from './code/shell/sidebar';
+// Customize sidebar: the nav rows and the sections (desktop and web).
 export {
   CustomizeSidebarModal,
   type CustomizeSidebarLayout,
   type CustomizeSidebarModalProps,
 } from './code/shell/sidebar';
+// Bulk selection and removal of sidebar rows (CAN-3975).
 export {
   batchActionAvailability,
   worktreeRemovalBlockedReason,
@@ -871,6 +888,7 @@ export {
   type WorktreePanelLayout,
 } from './code/panels/panel-layout-store';
 export { FeedbackSubmissionHeldError } from './feedback/feedback-submission-held-error';
+// Keep the base form on its on-demand subpath, outside the startup barrel.
 export type {
   FeedbackDialogProps,
   FeedbackDialogReportType,
@@ -1004,7 +1022,7 @@ export {
   type ComposerMenuCommand,
   type ComposerMenuCommandOutcome,
   type ComposerMenuItem,
-  type ComposerMenuIssueTracker,
+  type ComposerMenuLinear,
   type ComposerMenuPick,
   type ComposerMenuPlugin,
   type ComposerMenuProps,
@@ -1015,10 +1033,6 @@ export {
   CreateWorkflowButton,
   type ComposerWorkflowMenuOptions,
 } from './code/composer/workflow-menu-item';
-export {
-  buildStashMenuItem,
-  type ComposerStashMenuOptions,
-} from './code/composer/stash-menu-item';
 export {
   ComposerEditorMenu,
   type ComposerEditorMenuProps,
@@ -1046,7 +1060,6 @@ export {
   RemoteControlDirectoryPicker,
   type DirectoryPickerOption,
 } from './code/composer/RemoteControlDirectoryPicker';
-export { ModelGatewayNotice } from './code/composer/ModelGatewayNotice';
 export {
   RemoteControlModelPicker,
   type RemoteControlModelPickerProps,
@@ -1132,29 +1145,10 @@ export {
   type DraftComposerEditorProps,
 } from './code/composer/DraftComposerEditor';
 export {
-  AmbiguousIssueReference,
-  IssueReferencePreview,
-  type AmbiguousIssueReferenceProps,
-  type IssueReferencePreviewProps,
-} from './code/IssueReferencePreview';
-export {
-  connectedIssueTrackers,
-  createStoreIssueTracker,
-  DEFAULT_ISSUE_REFERENCE_REGISTRY,
-  IssueReferenceRegistryProvider,
-  issueTrackerRegistry,
-  LINEAR_REFERENCE_TRACKER,
-  resolveIssueKeys,
-  useIssueReferenceRegistry,
-  useIssueReferenceTracker,
-  useTrackerCatalogs,
-  type IssueKeyCatalog,
-  type IssuePreviewView,
-  type IssueReferenceIconProps,
-  type IssueReferenceRegistry,
-  type IssueReferenceTracker,
-  type StoreIssueTrackerDefinition,
-} from './code/issue-reference-trackers';
+  LinearReferencePreview,
+  useLinearTeamCatalog,
+  type LinearReferencePreviewProps,
+} from './code/LinearReferencePreview';
 export {
   GitHubReferencePreview,
   useGitHubOriginRepository,
@@ -1198,12 +1192,3 @@ export {
 } from './code/shell/SidebarAutoDelete';
 
 export { delegateTrayAgent } from './code/activity/background-tray/AgentRow';
-
-export {
-  WorktreeActivityProvider,
-  WorkingBranch,
-  WorkingFolder,
-  useWorktreeActivity,
-} from './code/activity/WorktreeActivity';
-
-export { useWorkspaceDrawers } from './code/panels/WorkspaceDrawers';

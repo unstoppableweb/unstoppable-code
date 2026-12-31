@@ -1,3 +1,26 @@
+// A fake CLIProxyAPI v8 server for the account proxy specs (CAN-4019,
+// CAN-4020). Responses follow what a real v8.0.27 server returned for the
+// same requests: `X-CPA-VERSION` on every response, 401 for a wrong key,
+// signed-in accounts from `/credentials`, API-key accounts and routing from
+// `/config`, `PATCH /credentials/status`, `DELETE /credentials?name=`, the
+// client key list at `/config/access/api-keys`, and `PUT
+// /config/routing/strategy` (a JSON string, saved as sent, as v8.0.28 does).
+//
+// With `upstreamUrl`, it also serves Claude model requests the way a real
+// proxy with session affinity does: it checks the client key, keeps each
+// session id on one ready account, forwards the request to the upstream model
+// server, and names the account in `X-CPA-TRACE-ID`.
+//
+// Model prefixes work as in CLIProxyAPI 8.1.22 with `force-model-prefix`
+// off (CAN-10365): a request for `<prefix>/<model>` is served only by the
+// credential with that prefix, which receives `<model>`; unprefixed requests
+// keep using every ready account. `GET /credentials/models` lists a sign-in's
+// models (prefixed copies too) and `PATCH /credentials/fields` sets its prefix.
+//
+// With `state.codexModels`, it also answers `GET /v1/models?client_version=`
+// with that Codex `/models` wire catalog, as CLIProxyAPI does for Codex
+// clients (CAN-4302).
+
 import { createServer, request as httpRequest } from 'node:http';
 import { compareSync } from 'bcryptjs';
 
@@ -21,6 +44,7 @@ function signIn({ authIndex, provider, email, planType }) {
   };
 }
 
+/** Four accounts: three sign-ins (one cooling down) and one API key. */
 export function defaultFakeProxyState(now = Date.now()) {
   const resetSeconds = Math.floor(now / 1000) + 2 * 3600;
   const cooling = signIn({
@@ -86,6 +110,7 @@ export function defaultFakeProxyState(now = Date.now()) {
   };
 }
 
+/** The models the fake publishes for each Claude credential. */
 const FAKE_CLAUDE_MODELS = [
   'claude-sonnet-5-6',
   'claude-sonnet-5-5',
@@ -94,6 +119,7 @@ const FAKE_CLAUDE_MODELS = [
   'claude-opus-5-5',
 ];
 
+/** The ready Claude credentials with `prefix`, by auth index. */
 function prefixOwners(state, prefix) {
   const files = state.files
     .filter((file) => file.provider === 'claude' && file.prefix === prefix)
@@ -106,6 +132,11 @@ function prefixOwners(state, prefix) {
   return [...files, ...keys];
 }
 
+/**
+ * Starts the fake server on a free loopback port. `requests` records every
+ * management call (method, path, body) so specs can assert what was sent.
+ */
+/** Accounts that can serve a Claude request now, in the server's order. */
 function readyClaudeAccounts(state) {
   const signIns = state.files
     .filter(
@@ -123,6 +154,7 @@ function traceTime(date) {
   return date.toISOString().replace(/[-:T]/g, '').slice(0, 14);
 }
 
+/** The account a browser sign-in through the fake proxy adds. */
 export const FAKE_PROXY_SIGNED_IN_ACCOUNT = signIn({
   authIndex: 'b2c3d4e5b2c3d4e5',
   provider: 'claude',
@@ -130,6 +162,19 @@ export const FAKE_PROXY_SIGNED_IN_ACCOUNT = signIn({
   planType: 'max',
 });
 
+/**
+ * Options: `port` and `managementKey` (both optional) run it as the proxy on
+ * a device; `managementKeyHash` checks the key against a bcrypt hash instead,
+ * as the proxy on this device does with the hash the app writes (CAN-4406);
+ * `signInAfterPolls` finishes a browser sign-in on that status
+ * poll, adding {@link FAKE_PROXY_SIGNED_IN_ACCOUNT}.
+ *
+ * As in CLIProxyAPI 8.0.28, only a sign-in started with `is_webui` catches
+ * the browser's redirect itself (here: on its own, after the polls). Any
+ * other waits for `POST /oauth/callback` with its `state` and a `code` or
+ * `error`, which needs no management key; a code adds the account, an error
+ * fails the sign-in with the proxy's "Bad request".
+ */
 export async function startFakeAccountProxy(options = {}) {
   const state = options.state ?? defaultFakeProxyState();
   const version = options.version ?? '8.0.27';
@@ -143,10 +188,17 @@ export async function startFakeAccountProxy(options = {}) {
     return token !== null && compareSync(token, managementKeyHash);
   };
   const signInAfterPolls = options.signInAfterPolls ?? 2;
+  /**
+   * Browser sign-ins by state: how many status polls each has had, whether
+   * it catches its own redirect, and the callback it was sent.
+   */
   const signIns = new Map();
+  /** Sign-in callbacks received, for specs to assert on. */
   const callbacks = [];
   const requests = [];
+  /** Model requests, with the headers the specs assert on. */
   const modelRequests = [];
+  /** Codex catalog reads, with whether they carried a known client key. */
   const codexCatalogRequests = [];
   const sessionAccounts = new Map();
   let nextAccount = 0;
@@ -171,6 +223,7 @@ export async function startFakeAccountProxy(options = {}) {
       typeof requestedModel === 'string' ? requestedModel.indexOf('/') : -1;
     let authIndex;
     if (slash > 0) {
+      // A prefixed route: only that prefix's credentials, never affinity.
       const owners = prefixOwners(state, requestedModel.slice(0, slash)).filter(
         (owner) => ready.includes(owner),
       );

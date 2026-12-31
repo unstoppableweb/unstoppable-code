@@ -12,8 +12,10 @@ import {
 } from './project-owner';
 import { getWorkspaceContextService } from './workspace-context-service';
 
+/** Typed error code for every App Advisor access refusal. */
 export const ADVISOR_ACCESS_DISABLED = 'advisor_access_disabled' as const;
 
+// Names the row on the Permissions page (`AppAdvisorProjectAgentAccessControl`).
 export const ADVISOR_ACCESS_DISABLED_MESSAGE = `${ORCHESTRATOR_LABEL} access is turned off for agents in this project. The user controls this in Settings → Permissions → ${ORCHESTRATOR_LABEL} access.`;
 
 let currentAccess: AppAdvisorProjectAgentAccess =
@@ -26,8 +28,11 @@ export function getAppAdvisorProjectAgentAccessRevision(): number {
 
 const accessChangeListeners = new Set<() => void>();
 
+/** Apply the normalized preference; called at startup and after each save. */
 export function setAppAdvisorProjectAgentAccess(value: unknown): void {
   const next = normalizeAppAdvisorProjectAgentAccess(value);
+  // Every preferences save re-applies this setting; only a real change may
+  // invalidate watcher and delivery authority.
   if (JSON.stringify(next) === JSON.stringify(currentAccess)) return;
   currentAccess = next;
   accessRevision += 1;
@@ -40,6 +45,7 @@ export function setAppAdvisorProjectAgentAccess(value: unknown): void {
   });
 }
 
+/** Notified after each applied preference (for example, to resume held deliveries). */
 export function onAppAdvisorProjectAgentAccessChange(
   listener: () => void,
 ): () => void {
@@ -51,12 +57,14 @@ export type AppAdvisorAccessDecision =
   | { allowed: true }
   | { allowed: false; reason: 'advisor_access_disabled' | 'owner_unknown' };
 
+/** Whether the signed-in account currently belongs to the organization. */
 export async function isCurrentOrganizationMember(
   organizationId: string,
 ): Promise<boolean> {
   try {
     const service = getWorkspaceContextService();
     await service.initialize();
+    // Apply sign-outs and membership changes that are already queued.
     await service.whenIdle();
     const id = organizationId.toLowerCase();
     return service
@@ -73,8 +81,17 @@ export async function isCurrentOrganizationMember(
   }
 }
 
+/**
+ * Decide whether a code or cowork caller may use App Advisor tools, App
+ * Advisor prompt automations, or bot watchers. The caller is identified by its
+ * trusted runtime project (a delegate passes its root chat's project). App
+ * Advisor itself is never gated. Evaluated on every call so a settings change
+ * takes effect immediately. In Select owners mode, a selected organization
+ * grants access only while the signed-in account is still a member of it.
+ */
 export async function decideAppAdvisorAccessForCaller(
   caller: ProjectOwnerTarget,
+  /** The caller's owner when the caller already resolved it for this call. */
   resolvedCallerOwner?: ResolvedProjectOwner,
 ): Promise<AppAdvisorAccessDecision> {
   const owner = resolvedCallerOwner ?? (await resolveProjectSavedOwner(caller));
@@ -86,6 +103,7 @@ export async function decideAppAdvisorAccessForCaller(
     owner.kind === 'organization' && currentAccess.mode === 'selected-owners'
       ? await isCurrentOrganizationMember(owner.organizationId)
       : undefined;
+  // Judge the newest preference, read after every await above.
   const access = currentAccess;
   if (!isProjectOwnerAllowedAppAdvisorAccess(access, owner)) {
     return { allowed: false, reason: 'advisor_access_disabled' };

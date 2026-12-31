@@ -66,6 +66,7 @@ export function localPipelineSelectionsMatch(
   return a !== undefined && isDeepStrictEqual(a, canonical(right));
 }
 
+/** Authored local identity; selected content is independently classified below. */
 export function localPipelineAgentMatches(
   store: unknown,
   agentId: string,
@@ -119,6 +120,9 @@ export function localPipelineAgentMatches(
   );
 }
 
+/** Directory provenance, exact native facet and content, not a Personal label.
+ * Imported/hosted/catalogue sources and policy-filtered selections stay app-bound.
+ */
 export async function localPipelinePluginFacts(input: {
   readonly dataRoot: string;
   readonly cwd: string;
@@ -291,6 +295,7 @@ export async function localPipelinePluginFacts(input: {
   return facts;
 }
 
+/** Mirror only the unambiguous Agent-default subset of executor precedence. */
 export function localPipelineAgentId(
   launch: Pick<WorkerPipelineHostLaunch, 'pipeline' | 'modelAliasPreferences'>,
   aliasId: string,
@@ -315,6 +320,7 @@ export function localPipelineAgentId(
     record(preference) && preference.mode !== 'reset'
       ? preference
       : matches[0].defaults;
+  // Overrides encode another Agent route; inherited/dynamic bases are not covered.
   return record(defaults) &&
     typeof defaults.agent_id === 'string' &&
     Object.keys(defaults).every((key) => ['mode', 'agent_id'].includes(key)) &&

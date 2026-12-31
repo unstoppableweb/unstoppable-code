@@ -36,6 +36,8 @@ export function registerOrgMemoryHandlers(
         typeof request.searchId !== 'string' ||
         typeof request.factId !== 'string'
       ) {
+        // Occurrences persisted before the searched org was recorded carry no
+        // org and stay read-only: feedback never guesses an org (CAN-3457).
         return { recorded: false };
       }
       const target = {
@@ -51,8 +53,14 @@ export function registerOrgMemoryHandlers(
             ? { ...target, comment }
             : null;
       if (params === null) return { recorded: false };
+      // Server fact ids are lowercase UUIDs, which conform to the standard
+      // IPC id contract enforced here.
       validateId(request.searchId, 'searchId');
       validateId(request.factId, 'factId');
+      // `core.feedback.submit` (CAN-4171 B3a): the owner's memory port keeps
+      // the access gate. shortcut: one key per IPC call, so a renderer
+      // double-submit sends twice as it always has; key on the occurrence when
+      // the renderer can carry one.
       return dispatcher
         .instruction('core.feedback.submit', params, {
           caller: FEEDBACK_IPC_CALLER,

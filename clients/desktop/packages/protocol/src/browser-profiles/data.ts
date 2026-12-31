@@ -37,6 +37,7 @@ export interface BrowserDataJob {
 export interface BrowserObservedSite {
   origin: string;
   topLevelOrigin: string;
+  /** Chromium's domainAndRegistry, or the complete host for IP/localhost. */
   cookieDomain: string | null;
   observedAt: number;
 }
@@ -47,6 +48,7 @@ export interface BrowserProfileInventory {
   measuredAt: number | null;
   approximateBytes: number | null;
   coverage: 'partial' | 'unknown';
+  /** No native per-class size claims. */
   classBytes: { cache: null; indexedDB: null; opfs: null };
   sites: BrowserObservedSite[];
   cookieDomains: { domain: string; count: number }[];
@@ -65,6 +67,7 @@ export interface BrowserClearPreview extends BrowserProfileUsage {
   contexts: { origin: string; topLevelOrigin: string }[];
   warning: string;
 }
+/** Captured in main; never accepted from IPC or agent payloads. */
 export type BrowserDataActor =
   | { kind: 'user' }
   | {

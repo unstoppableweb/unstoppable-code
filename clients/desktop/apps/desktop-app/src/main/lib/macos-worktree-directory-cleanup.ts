@@ -78,6 +78,14 @@ function isCleanupEntry(value: unknown): value is OrphanedWorktreeCleanupEntry {
   );
 }
 
+/**
+ * Resolve and validate the only path the macOS native fallback may remove.
+ * The candidate must exactly equal either the top-level directory derived from
+ * the validated workspace/worktree ids or, when repoId is provided, that
+ * repository's exact nested worktree directory. `checkoutsRoot` is the
+ * workspace's checkout root directory, by default the one its manifest
+ * records.
+ */
 export function resolveExactWorktreeDirectoryTarget(
   workspaceId: string,
   worktreeId: string,
@@ -290,6 +298,10 @@ export async function removeStagedMacosWorktreeDirectory(
   }).catch(() => undefined);
 }
 
+/**
+ * macOS-only native fallback for deleting one exact top-level worktree
+ * directory. This never invokes a shell and never accepts an arbitrary path.
+ */
 export async function removeExactMacosWorktreeDirectory(
   workspaceId: string,
   worktreeId: string,
@@ -458,6 +470,8 @@ export async function queueOrphanedMacosWorktreeDirectory(options: {
   if (process.platform !== 'darwin') {
     return;
   }
+  // When the manifest can't name the checkout root, validate against the
+  // root the candidate path sits in, as the sweep does.
   const checkoutsRoot = (await loadWorkspaceWorktreeCheckoutRoot(
     options.workspaceId,
   ))
@@ -508,6 +522,10 @@ export async function queueOrphanedMacosWorktreeDirectory(options: {
   });
 }
 
+/**
+ * The checkout root directory a queued entry's path sits in, when it is one
+ * of the workspace's app-owned checkout roots.
+ */
 function queuedCheckoutsRoot(
   entry: Pick<
     OrphanedWorktreeCleanupEntry,
@@ -535,6 +553,9 @@ export async function sweepOrphanedMacosWorktreeDirectories(): Promise<void> {
 
     for (const entry of file.entries) {
       try {
+        // The sweep runs at startup, possibly after the project was
+        // deleted, so it validates against the checkout root the entry was
+        // queued under rather than the project's manifest.
         const cleanupPath = resolveWorktreeCleanupTarget(
           entry.workspaceId,
           entry.worktreeId,
@@ -557,6 +578,8 @@ export async function sweepOrphanedMacosWorktreeDirectories(): Promise<void> {
           stats.dev !== entry.device ||
           stats.ino !== entry.inode
         ) {
+          // The original residue disappeared or was replaced. Drop the stale
+          // queue entry without ever deleting the current path.
           // eslint-disable-next-line no-console
           console.warn(
             'Skipping stale orphaned worktree cleanup entry because the path identity changed.',
@@ -577,6 +600,7 @@ export async function sweepOrphanedMacosWorktreeDirectories(): Promise<void> {
           worktreePath: entry.worktreePath,
         });
       } catch (error) {
+        // Invalid/tampered entries are retained but never passed to /bin/rm.
         remaining.push({
           ...entry,
           lastAttemptAt: new Date().toISOString(),
@@ -597,4 +621,8 @@ export async function sweepOrphanedMacosWorktreeDirectories(): Promise<void> {
       entries: remaining,
     });
   });
+}
+
+export function resetOrphanedWorktreeCleanupQueueForTests(): void {
+  mutationQueue = Promise.resolve();
 }

@@ -1,6 +1,5 @@
 import { createOwnedTurnState } from '../../session/owned-turn-state';
 import type { AgentInterfacePort } from './host-bridge';
-import { parseLeadingInvocationToken } from '@canopy/execution-engine/lib/invocation-prefix-normalizer';
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
 import {
   appliedCodexTurnSettings,
@@ -38,11 +37,7 @@ import {
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import { randomUUID } from 'node:crypto';
 import { BRAND } from '@canopy/brand/current';
-import {
-  AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG,
-  AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG,
-  refusedBillingOwner,
-} from '@canopy/protocol';
+import { AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG } from '@canopy/protocol';
 import { isAiCreditsFailureEventShape } from '@canopy/agent-transcript';
 import { ASK_USER_TIMEOUT_MS } from '@canopy/execution-engine/lib/canopy-injected-tool-surfaces';
 import type {
@@ -75,6 +70,7 @@ import { buildProviderAuthFailureEvent } from '@canopy/desktop-shared/node/agent
 import { createCodexContractGuard } from '../../session/provider-contract-guard';
 import {
   hasAnySelections,
+  CODE_REVIEW_CHAT_PROJECT_ID,
   DEFAULT_CODEX_APP_SERVER_IDLE_TIMEOUT_MINUTES,
   buildAiCreditsRequiredError,
   buildNoBillingSourceError,
@@ -111,7 +107,6 @@ import {
   replaceCodexLiveBackgroundTasks,
   retireCodexLiveBackgroundTasks,
   recordSessionAccountProxyRoute,
-  recordSessionNativeLogin,
 } from '@canopy/desktop-shared/node/agent/session/session-manager';
 import { notifySteeringEligibilityChanged } from '@canopy/core-runtime/node/agent/session';
 import {
@@ -315,6 +310,18 @@ async function resolveCodexStandaloneInvocationEntries(
   }
 }
 
+/**
+ * An ITEM-level field of a persisted history entry: `input[7].content`,
+ * `input.7.encrypted_content`, `input[2].type`.
+ *
+ * Anchoring on the item-level field is what separates "the provider rejected a
+ * history item it cannot decode" from an ordinary parameter error about the
+ * request's reasoning *settings* (`invalid_value for 'input[0].reasoning.effort'`).
+ * A nested path such as `input[N].reasoning.<anything>` deliberately does not
+ * match: the recovery this gates is destructive (the live thread is abandoned,
+ * a new sdkSessionId is persisted, and the whole history is re-injected with
+ * reasoning stripped).
+ */
 const INCOMPATIBLE_REASONING_HISTORY_ITEM_FIELD =
   /input(?:\[\d+\]|\.\d+)\.(?:encrypted_content|content|type|internal_chat_message_metadata_passthrough)\b/i;
 
@@ -326,6 +333,18 @@ function isStaleProxyRouteError(message: string | undefined): boolean {
 
 const MAX_STALE_PROXY_ROUTE_RECOVERIES = 3;
 
+/**
+ * The provider could not decrypt replayed history it did not write: remote
+ * compaction or reasoning from another route or account (CAN-10324). The
+ * Responses API reports this with code `invalid_encrypted_content` and no
+ * `param`, so the item-field anchor above never sees it. Every later turn on
+ * the same thread replays the same item, so it is never transient.
+ *
+ * It also matches account-level causes (a signed-out or switched account
+ * replaying its own ciphertext). Those get the same one rebuild, which costs
+ * the thread its provider summary and reasoning but keeps a readable record;
+ * the per-thread budget and session ceiling below stop a loop.
+ */
 const FOREIGN_ENCRYPTED_HISTORY =
   /\binvalid_encrypted_content\b|\bencrypted content\b[^\n]{0,200}?\bcould not be (?:verified|decrypted)\b/i;
 
@@ -335,6 +354,9 @@ function isIncompatibleReasoningHistoryError(
   if (!message) return false;
   if (FOREIGN_ENCRYPTED_HISTORY.test(message)) return true;
   if (!INCOMPATIBLE_REASONING_HISTORY_ITEM_FIELD.test(message)) return false;
+  // Also require a shape/recognition failure. A bare `invalid` is deliberately
+  // excluded so an unrelated validation error on the same item cannot reach
+  // the destructive rebuild.
   return /(?:array_above_max_length|unknown|unrecognized|unsupported|extra_forbidden|invalid_type|invalid_value|not\s+(?:permitted|allowed|supported))/i.test(
     message,
   );
@@ -349,17 +371,44 @@ function isOverlengthCallIdError(message: string | undefined): boolean {
   );
 }
 
+/**
+ * Session-wide ceiling on incompatible-reasoning rebuilds. The budget itself is
+ * per thread, but each rebuild produces a *new* thread id, so a route that
+ * rejects every rebuilt thread would otherwise rebuild forever on one queued
+ * message. This bounds that pathological case while leaving room for genuinely
+ * independent poisoned threads in a long-lived session.
+ *
+ * **Known trade-off: the ceiling counts session-wide and the recorded set is
+ * never pruned on success.** Three *successful* self-heals in one long-lived
+ * session therefore exhaust the budget for a genuinely new poisoned thread,
+ * which partially defeats the per-thread motivation. Pruning an entry once its
+ * rebuild succeeds is deliberately not implemented: the entry recorded is the
+ * *failed* thread id, the rebuild replaces it with a new id, and "success" here
+ * is only "this turn completed" — a route that alternates completed and
+ * rejected turns could then re-enter the rebuild loop indefinitely on the same
+ * conversation. Bounding the pathological case is worth the rare false
+ * exhaustion; revisit only with a durable per-thread attempt record.
+ */
 const MAX_INCOMPATIBLE_REASONING_HISTORY_REBUILDS = 3;
 
 const CODEX_PLUGIN_RESOLUTION_RETRY_DELAYS_MS = [150, 750, 2_000, 5_000];
 const SESSION_DESTROYED_ERROR_MESSAGE = 'session_destroyed';
 
+/**
+ * The context window setting and model each client's thread was loaded
+ * with. Codex reads `model_context_window` only when a thread loads, so a
+ * change replaces the client and the next turn resumes the thread with it.
+ */
 const appliedCodexContextWindows = new WeakMap<
   CodexAppServerClient,
   {
     setting: CodexContextWindowSetting | undefined;
     effectiveSetting: CodexContextWindowSetting;
     model: ChatModel | undefined;
+    /**
+     * The bounds weren't known when the client was built, so the setting
+     * wasn't sent; a later turn rebuilds once they are.
+     */
     pending?: CodexSpeedRouteFacts;
   }
 >();
@@ -459,6 +508,12 @@ function withTurnMetadata(
   return copyProviderRunProvenance(data, stamped);
 }
 
+/**
+ * Whether this event is the failure the proxy's pending verdict describes.
+ * Mirrors the wrapper unwrap `detectAiCreditsNoBillingSource` performs, and
+ * defers the shape rule itself to `@canopy/agent-transcript` so main does not
+ * grow a second copy that can drift from the renderer's.
+ */
 function isAiCreditsFailureEvent(data: unknown): boolean {
   if (!isRecord(data)) return false;
   if (data.type === 'codex') {
@@ -521,6 +576,12 @@ function codexTurnOutcomeForError(
   return 'failed';
 }
 
+/**
+ * Whether a Codex thread has a capability record. Every thread started,
+ * rebuilt or forked since capability records exist has one. A resumed thread
+ * without one predates them and keeps the dynamic tools it started with, so
+ * it can never have the Ledger tools. An unreadable record counts as absent.
+ */
 async function hasCodexCapabilityRecord(threadId: string): Promise<boolean> {
   try {
     return (
@@ -570,8 +631,19 @@ function recordPluginResolutionRetry(
   });
 }
 
+/**
+ * Sentinel returned by `resolveCodexAiCreditsRouting` when the defensive
+ * backstop fires: the resolver has already emitted a clear error and the caller
+ * must abort the session instead of falling back to native provider auth.
+ */
 const AI_CREDITS_BACKSTOP_ABORT = 'backstop-abort';
 
+/**
+ * Message on the internal error thrown to unwind `ensureClient` after the AI
+ * Credits backstop fired. The catch handlers recognize it and end the session
+ * cleanly without re-emitting a second error over the already-emitted backstop
+ * message.
+ */
 const AI_CREDITS_BACKSTOP_ABORT_ERROR = 'ai_credits_backstop_abort';
 
 export interface CodexCompatibleInvocation {
@@ -624,6 +696,13 @@ function mergeCodexConfig(
   };
 }
 
+/**
+ * Resolve AI Credits gateway routing for a Codex session, if active. Returns
+ * the proxy token env plus the `-c` app-server config overrides that register
+ * the gateway model provider, `'backstop-abort'` when the backstop error was
+ * emitted and the caller must not spawn the session, or `null` when routing is
+ * inactive / not a Codex-harness model / no cloud context is available.
+ */
 async function resolveCodexAiCreditsRouting(
   opts: AgentSessionOptions,
   emit: (data: unknown) => void | Promise<void>,
@@ -659,6 +738,12 @@ async function resolveCodexAiCreditsRouting(
   );
   if (!gatewayCheck.ok) throw new Error(gatewayCheck.message);
   const gatewayEnforced = gatewayCheck.orgRoute;
+  // See the matching guard in `claude-session.ts`: the auth probe runs without
+  // the Canopy Environments injector the spawn uses, so a user who supplies
+  // `OPENAI_API_KEY` through Environments reads as signed out here while having
+  // a working provider at spawn time. Fall through to native rather than
+  // routing (and billing) around their own credential, or refusing an
+  // `off`-mode sign-out the credential actually covers (CAN-7062).
   if (
     (attempt?.reason === 'no-native-auth' || signedOutWithoutBillingSource) &&
     !gatewayEnforced &&
@@ -666,6 +751,8 @@ async function resolveCodexAiCreditsRouting(
   ) {
     return null;
   }
+  // An omitted model needs a gateway default whenever credits routing is
+  // requested, regardless of the activation reason.
   const selectedModel =
     attempt?.modelId ??
     opts.model ??
@@ -678,6 +765,14 @@ async function resolveCodexAiCreditsRouting(
     });
     return AI_CREDITS_BACKSTOP_ABORT;
   }
+  // A gateway-only model can never be billed via a native Codex login, so it
+  // must always route through the gateway — even when the attempt resolver
+  // returns null (e.g. a natively-authenticated user with routing mode off who
+  // selected it anyway). The picker greys such rows without credits, but the
+  // session must be robust to a forced/restored selection.
+  // Helpers pass the native default explicitly, including saved retired
+  // aliases. Without native auth, use its credits counterpart while retaining
+  // the selected model as the session's route-cache key.
   const entry =
     resolveGatewayModelEntry(selectedModel) ??
     (attempt &&
@@ -697,6 +792,10 @@ async function resolveCodexAiCreditsRouting(
   }
   const gatewayOnly = entry?.gatewayOnly === true;
   const enforcedOrgRoute = gatewayEnforced && entry?.origin === 'org-gateway';
+  // See the matching refusal in `claude-session.ts` (CAN-7062): an `off`-mode
+  // sign-out with no explicit credits choice is refused before spawn instead of
+  // silently billing AI Credits. Gateway-only and enforced organization routes
+  // have no native path and keep routing below.
   if (signedOutWithoutBillingSource && !gatewayOnly && !enforcedOrgRoute) {
     await emit({
       type: 'error',
@@ -709,6 +808,14 @@ async function resolveCodexAiCreditsRouting(
     return null;
   }
   if (!entry) {
+    // Defensive backstop: the user picked a model AI Credits can't cover. If
+    // they also have no native Codex login, surface a clear error instead of
+    // falling through to a raw native provider auth failure (a 401). The picker
+    // (Part B) prevents this, but the global routing modes ('on'/'on-quota')
+    // resolve an attempt *before* native auth is ever consulted, so a
+    // reason of 'mode'/'session-override' alone does not tell us whether the
+    // user can fall back to a native spawn — re-check native auth here.
+    // (`gatewayOnly` is false in this branch, so `attempt` is non-null.)
     const nativelyAuthenticated =
       attempt?.reason === 'no-native-auth'
         ? false
@@ -719,6 +826,8 @@ async function resolveCodexAiCreditsRouting(
         error:
           "This model can't be used with AI Credits and Codex isn't connected. Connect Codex or pick a model covered by AI Credits.",
       });
+      // Abort rather than fall through to a native spawn — that would surface a
+      // second raw provider auth failure on top of this clear message.
       return AI_CREDITS_BACKSTOP_ABORT;
     }
     return null;
@@ -779,22 +888,57 @@ async function resolveCodexAiCreditsRouting(
   const context = await getAiCreditsRoutingContext({
     owner: attribution.workOwner,
   });
+  // Skip routing when the account has no usable AI-credit balance — otherwise
+  // the session is pointed at the gateway only to fail with a 402 instead of
+  // falling back to native provider auth.
   if (!context || !context.creditsEligible) {
+    // A gateway-only model has no native path to fall back to, so a missing
+    // balance must surface a clear message and abort rather than spawn a
+    // session that can't be billed (which would 401/402 natively).
     if (gatewayOnly) {
+      // This abort is the STEADY-STATE out-of-credits experience, not an edge
+      // case: once the balance reads zero the turn never reaches the gateway at
+      // all, so the mid-turn 402 (and every signal derived from it) never
+      // happens again. It therefore has to raise the recovery surface itself.
+      //
+      // It cannot rely on the banner's derived pre-flight condition the sibling
+      // `no-native-auth` branch below leans on. `derived` requires
+      // `!availability.nativeAuth`, and this branch is reachable precisely
+      // BECAUSE a gateway-only model was picked — which a natively signed-in
+      // user can do. For them `derived` is false forever, which is the same
+      // blind spot CAN-2413 added the runtime signal to bypass. Without this
+      // emit, the abort renders nothing anywhere: the reducer turns a bare
+      // `error` event into `state.error` with ZERO transcript messages, so the
+      // user gets no response, no error, and no banner.
       await emitAiCreditsNoBillingSource(emit, 'codex');
       await emit({
         type: 'error',
-        ...(context?.creditsEligibilityKnown === true
-          ? {
-              [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: true,
-              ...refusedBillingOwner(attribution.workOwner),
-            }
-          : {}),
+        // Stamped so the reducer persists `aiCreditsNoBillingSource` on the tab
+        // and the banner survives a reload, exactly like a failed routed turn.
+        [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: true,
         error_code: NO_BILLING_SOURCE_ERROR_CODE,
         error: buildAiCreditsRequiredError(BRAND.displayName),
       });
       return AI_CREDITS_BACKSTOP_ABORT;
     }
+    // No native login (that is exactly what `no-native-auth` confirms) and no
+    // spendable credits: nothing can pay for this turn. Falling through would
+    // spawn natively and surface a raw `Please run /login`, which names the one
+    // remedy the user may not have. Abort with a message that offers both
+    // (ECW-9091).
+    //
+    // A `mode` / `session-override` attempt resolves before native auth is
+    // consulted; re-check it (see the matching branch in `claude-session.ts`).
+    // A confirmed sign-out with a settled ineligible balance refuses; an
+    // authenticated or inconclusive probe, an Environments credential, or a
+    // failed or inconclusive credits read (`!context`, or
+    // `creditsEligibilityKnown: false`) keeps the native spawn.
+    //
+    // `error_code` makes the abort machine-identifiable (same precedent as
+    // `OLLAMA_SERVER_UNAVAILABLE_ERROR_CODE`). The visible remedy is
+    // `NoBillingSourceBanner`, which renders from the same availability state
+    // and is already on screen when this fires — the desktop transcript has no
+    // error-string surface of its own.
     const refuse =
       attempt?.reason === 'no-native-auth' ||
       (context !== null &&
@@ -805,17 +949,8 @@ async function resolveCodexAiCreditsRouting(
           'ai-credits-routing',
         )));
     if (refuse) {
-      const balanceEmpty = context !== null && context.creditsEligibilityKnown;
-      if (balanceEmpty) await emitAiCreditsNoBillingSource(emit, 'codex');
       await emit({
         type: 'error',
-        ...(balanceEmpty
-          ? {
-              [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: true,
-              [AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG]: true,
-              ...refusedBillingOwner(attribution.workOwner),
-            }
-          : {}),
         error_code: NO_BILLING_SOURCE_ERROR_CODE,
         error: buildNoBillingSourceError('Codex'),
       });
@@ -897,7 +1032,10 @@ export class CodexProvider implements AgentProvider<
     };
     const turnState = createOwnedTurnState(key, () => session);
     const pluginRouteOwnerId = `codex-session:${key}:${randomUUID()}`;
+    /** Ends the transcript's account switch lines (CAN-4021). */
     let stopAccountProxySwitches: (() => void) | undefined;
+    // Bind the owner of this chat's work to the context current as it starts
+    // (CAN-3456); a later sidebar switch must not move it.
     captureSessionWorkOwner(opts);
     const codeGraphToolsAdvertised =
       opts.codeGraphToolsAdvertised ??
@@ -909,6 +1047,8 @@ export class CodexProvider implements AgentProvider<
       providerType: this.providerType,
       executionHarness: 'codex',
       codeGraphToolsAdvertised,
+      // One live list: the approval session adds grants to it, and managed
+      // delegates evaluate their approvals against it.
       sessionApprovalRules: opts.sessionApprovalRules ?? [],
     };
     const sessionAbort = new AbortController();
@@ -946,6 +1086,7 @@ export class CodexProvider implements AgentProvider<
       threadConfig?: NonNullable<ThreadStartParams['config']>;
     } = {
       extraEnv: null,
+      // The client re-sends this on every start, resume, fork and recovery.
       threadConfig: { ...CODEX_PROJECT_DOC_THREAD_CONFIG },
     };
     const prepareInvocation = this.prepareInvocation;
@@ -965,6 +1106,8 @@ export class CodexProvider implements AgentProvider<
     let releaseClientAfterDelegation = false;
     let destroyed = false;
     let client: CodexAppServerClient | null = null;
+    // What the current app-server process got as Full-access ambient
+    // secrets; one per process (agent-secrets/ambient-env.ts).
     let codexAmbient: CodexAmbientSecretEnv | null = null;
     const ingestionLagTarget = {
       projectId: opts.projectId,
@@ -985,6 +1128,10 @@ export class CodexProvider implements AgentProvider<
     >();
     let activeIngestionLagOwner: CodexIngestionLagOwner | null = null;
     const emitIngestionLag = this.emitIngestionLag;
+    // Next prompt suggestions (a setting): after a completed root turn a sent
+    // message started, ask Codex for the person's likely next message.
+    // Best effort: Codex refuses a sample once a newer turn has started, and
+    // any failure is dropped without affecting the turn.
     const samplePromptSuggestion = (
       terminal: Record<string, unknown>,
       turnUserMessageId: string,
@@ -1026,7 +1173,9 @@ export class CodexProvider implements AgentProvider<
       try {
         const delivery = emitIngestionLag(ingestionLagTarget, data);
         if (delivery) void delivery.catch(() => undefined);
-      } catch {}
+      } catch {
+        // Observational delivery must not affect provider event admission.
+      }
     };
     const retireIngestionLagOwner = (
       retiredClient: CodexAppServerClient | null,
@@ -1086,10 +1235,13 @@ export class CodexProvider implements AgentProvider<
       projectId: opts.projectId,
       worktreeId: opts.worktreeId,
       chatId: opts.chatId,
+      // As its tool runtime declares (CAN-10162 C4): only the pipeline
+      // editor has no chat tab.
       chatTurn: opts.assistantMode !== 'pipeline-editor',
       provider: 'codex',
       workspaceRoot: opts.cwd,
       mode: currentApprovalMode,
+      // The live rule list children's approvals are evaluated against.
       sessionRules: sessionOpts.sessionApprovalRules ?? [],
       onAwaitingUser: () => turnState.markTurnAwaitingUser(),
     });
@@ -1102,9 +1254,13 @@ export class CodexProvider implements AgentProvider<
             })
           : rawApprovalSession.check(approvalCheck, display),
       setMode: (mode) => rawApprovalSession.setMode(mode),
+      // Delegated for interface completeness. The chat-wide broadcast reaches
+      // `rawApprovalSession` directly through the approval-session registry,
+      // which enrolled it at construction, so this wrapper is not on that path.
       reevaluatePendingApprovals: (mode, previousMode) =>
         rawApprovalSession.reevaluatePendingApprovals(mode, previousMode),
       invalidatePending: () => rawApprovalSession.invalidatePending?.(),
+      // Every Codex approval request passes it first (CAN-10459).
       botModeToolRefusal: (tool, input, toolUseId) =>
         rawApprovalSession.botModeToolRefusal?.(tool, input, toolUseId) ?? null,
       dispose: () => rawApprovalSession.dispose(),
@@ -1114,6 +1270,8 @@ export class CodexProvider implements AgentProvider<
       turnPreparationController.abort(new Error('turn_cancelled'));
       approvalSession.invalidatePending?.();
     };
+    // Pipeline-editor sessions intentionally start a fresh thread, but once
+    // that thread exists it can still be released and resumed after idling.
     let rootThreadId =
       opts.assistantMode === 'pipeline-editor' ? undefined : opts.sdkSessionId;
     const sourceProviderType = this.providerType;
@@ -1176,6 +1334,8 @@ export class CodexProvider implements AgentProvider<
       if (owner.token) {
         replaceCodexLiveBackgroundTasks(owner.token, {
           revision: snapshot.revision,
+          // A command its turn still waits on shows in the transcript, not
+          // as background work.
           tasks: snapshot.work
             .filter((work) => work.kind !== 'terminal' || !work.foreground)
             .map(toCodexLiveBackgroundTaskInput),
@@ -1200,6 +1360,11 @@ export class CodexProvider implements AgentProvider<
       }
       releaseClientAfterDelegation = false;
 
+      // Preserve the durable thread identity before disposing the owner. The
+      // client disposal path sends thread/unsubscribe while a shared profile
+      // worker remains alive, allowing Codex to tear down thread-scoped tool
+      // subprocesses without waiting for the entire pooled app-server to go
+      // idle. The next message recreates a client and resumes this thread.
       disposeClient(idleClient);
     };
 
@@ -1213,6 +1378,8 @@ export class CodexProvider implements AgentProvider<
       rootThreadId = disposedClient.getThreadId() ?? rootThreadId;
       retireClientSessionOwners(disposedClient);
       disposedClient.dispose();
+      // Its process is gone; the next client applies the chat's current
+      // secrets.
       codexAmbient?.dispose();
       codexAmbient = null;
       if (client === disposedClient) {
@@ -1221,6 +1388,9 @@ export class CodexProvider implements AgentProvider<
       }
     };
 
+    // Rebuilds the client for a changed thread config once nothing still runs
+    // on it: a turn, a managed delegation, or native background work such as
+    // a terminal, which releasing the last owner would kill.
     const releaseClientForReload = (): void => {
       const live = client;
       if (!live) return;
@@ -1275,6 +1445,11 @@ export class CodexProvider implements AgentProvider<
         owner.epoch = snapshot.epoch;
         owner.revision = snapshot.revision;
         codexBackgroundSnapshots.set(owner.client, snapshot);
+        // A new epoch means the prior process's registry is no longer an
+        // authority for this client. Retire its Manager token, but keep the
+        // client subscription so recovered work from the new epoch can acquire
+        // a fresh token. This callback is state delivery only, never session
+        // teardown.
         retireCodexBackgroundManagerToken(owner);
         publishCodexBackgroundSnapshot(owner, snapshot, true);
       } else {
@@ -1287,6 +1462,11 @@ export class CodexProvider implements AgentProvider<
       if (hasLiveCodexBackgroundWork(owner.client)) {
         clearIdleTimer();
       } else if (!turnInProgress) {
+        // A completion snapshot can be observed while the raw item event is
+        // still being projected by the client. Defer a pending idle release
+        // until after that event has had a chance to reach the session. A
+        // reload waiting on this work runs at the next send or turn end, or
+        // with that idle release.
         scheduleIdleClientRelease();
       }
     };
@@ -1296,6 +1476,8 @@ export class CodexProvider implements AgentProvider<
     ): void => {
       if (codexBackgroundOwners.has(nextClient)) return;
 
+      // Subscribe only after taking the initial complete state. The provider
+      // registry publishes complete, revisioned snapshots, not event deltas.
       const initialSnapshot = nextClient.getBackgroundSnapshot();
       const token = registerCodexBackgroundOwner(lifecycleScope);
       const owner: CodexBackgroundSessionOwner = {
@@ -1335,6 +1517,9 @@ export class CodexProvider implements AgentProvider<
           !managedDelegation?.activeCount) ||
         forceClientReleaseAfterBackgroundWork
       ) {
+        // The delegation or background work may have drained during this
+        // turn, so its drain callback could not rebuild the client; do it now
+        // that the turn is over.
         forceClientReleaseAfterDelegation = false;
         releaseClientForReload();
       } else if (releaseClientAfterDelegation) {
@@ -1363,12 +1548,25 @@ export class CodexProvider implements AgentProvider<
       approvalSession.dispose();
       skillUsage.dispose();
       getMcpHttpProxyService().unregisterRoutesForSession(pluginRouteOwnerId);
+      // A registration that displaced this session tears it down while its
+      // successor already owns the key's routes and proxy verdicts.
       if (turnState.ownsKeyResources()) {
+        // Codex registers its proxy routes under `pluginRouteOwnerId`, but
+        // `worktree-chat-turn.ts` pairs MCP auth failures under the CHAT SESSION
+        // KEY for every provider. Without this second call the process-global
+        // `pendingByOwner` / `toolNamesByRouteOwner` maps keep `key`-keyed
+        // entries with no eviction path (CAN-1814). Harmless when no route is
+        // registered under `key`: teardown clears both registries first and then
+        // finds no routes to unregister.
         getMcpHttpProxyService().unregisterRoutesForSession(key);
         getCodexGatewayProxyService().unregisterRoutesForSession(key);
+        // A verdict recorded but never consumed (the session was torn down before
+        // the failure event surfaced) must not outlive the session and arm an
+        // unrelated later turn under the same key.
         clearSessionProxyFailure(key);
       }
       void getCodexRuntimeService().revokeStdioMcpRoutes(pluginRouteOwnerId);
+      // A torn-down transport never reports turn/completed for its open turns.
       turnLifecycleTracker.closeOpenTurns();
       releaseTurnLifecycleProducer('codex', lifecycleScope);
       unregisterSession(key, session);
@@ -1396,6 +1594,7 @@ export class CodexProvider implements AgentProvider<
     };
     const session: AgentSession = {
       sendMessage(text: string, sendOptions?: AgentSessionSendOptions): void {
+        // Refused before anything is queued: the turn names files it must read.
         bindInMemoryAttachments(
           isRecord(opts.pipelineEditorRuntime)
             ? opts.pipelineEditorRuntime.workflowAttachments
@@ -1436,12 +1635,6 @@ export class CodexProvider implements AgentProvider<
       },
       getProviderSessionId(): string | undefined {
         return client?.getThreadId() ?? rootThreadId;
-      },
-      continuesConversation(approvalMode): boolean {
-        return (
-          client?.hasReadyThread() === true &&
-          !client.needsSandboxReopen(approvalMode)
-        );
       },
       usesMcpServerConfig(
         serverId: string,
@@ -1502,14 +1695,22 @@ export class CodexProvider implements AgentProvider<
           reason: 'The provider session is not ready',
         }),
       isDisposed(): boolean {
+        // cancel() only interrupts the active turn — the message loop keeps
+        // draining the queue — so only a destroyed session is dead here.
         return destroyed || destroyRequested;
       },
       async cancel(): Promise<void> {
         beginTurnCancellation();
+        // Managed delegation initializes before the Codex message loop. Stop
+        // can therefore arrive while the first message is still queued and no
+        // client or active turn exists to interrupt. Remove only those pending
+        // messages; a later send remains free to reuse this live session.
         if (!activeTurn && messageQueue.length > 0) {
           messageQueue.splice(0);
           turnState.noteSessionMessageQueued(0);
         }
+        // Stop ends only the parent turn. Retire that turn's delegation tool
+        // bindings; the chat's delegations keep running.
         managedDelegation?.retireTurn();
         await client?.interruptTurn({
           approvalSessionAlreadyInvalidated: true,
@@ -1529,6 +1730,10 @@ export class CodexProvider implements AgentProvider<
             await client?.interruptTurn({
               approvalSessionAlreadyInvalidated: true,
             });
+            // An interrupt acknowledgement does not guarantee a terminal event.
+            // Retire the client after a bounded drain so teardown (including
+            // account switching) cannot wait forever for turn/completed. Keep
+            // the session registered until the run loop drains its final events.
             const drainTimeout = setTimeout(() => {
               const drainClient = client;
               retireClientSessionOwners(drainClient);
@@ -1558,12 +1763,17 @@ export class CodexProvider implements AgentProvider<
         const previousMode = currentApprovalMode;
         currentApprovalMode = mode;
         approvalSession.setMode(mode);
+        // Leaving Full access restarts a process that holds ambient secrets
+        // once idle; entering it offers Restart to apply.
         void ambientSecretModeChanged({
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
         });
         await client?.setApprovalMode(mode);
+        // Between Full access and a sandboxed mode the thread changes how it
+        // is sandboxed, which Codex only takes when the thread opens
+        // (approval-policy.ts): reopen it, keeping the thread, once idle.
         if (
           codexThreadSandboxKind(previousMode) !== codexThreadSandboxKind(mode)
         )
@@ -1596,12 +1806,16 @@ export class CodexProvider implements AgentProvider<
               (setting ?? 'model-default') &&
             (usesModelDefault || applied.model === currentModel)
           : usesModelDefault;
+        // The setting wasn't sent for want of bounds; rebuild only once they
+        // resolve, so an unreadable catalog doesn't reload every turn.
         if (unchanged && applied?.pending) {
           unchanged = !(
             await resolveCodexContextWindowConfig(setting, applied.pending)
           ).resolved;
         }
         if (unchanged || client !== live) return;
+        // The bounds belong to the model, so a model change with a
+        // non-default window reloads the thread too.
         releaseClientForReload();
       },
       setCodexProposalMode(mode: 'optional' | 'required'): Promise<void> {
@@ -1626,6 +1840,10 @@ export class CodexProvider implements AgentProvider<
         if (!prepareInvocation) return;
         const prepared = await prepareInvocation(model, 'model-change');
         preparedInvocationState.runtimeModel = prepared.runtimeModel;
+        // A not-yet-started client will prepare the latest currentModel during
+        // normal initialization. Once initialized, refresh every invocation
+        // surface and rebuild the client so Ollama provider config cannot lag
+        // behind the newly selected runtime model.
         if (preparedInvocationState.extraEnv !== null) {
           preparedInvocationState.extraEnv = {
             ...preparedInvocationState.extraEnv,
@@ -1652,6 +1870,10 @@ export class CodexProvider implements AgentProvider<
       opts.executionHarness,
     );
 
+    // A root terminal carries its execution's lifecycle id, as Claude's do:
+    // a stopped turn and its resumed turn share the input ID. A native
+    // completion maps its own turn; a session result maps the newest
+    // execution bound to its input. Child turns are never tracked.
     const withExecutionTurnId = (data: unknown): unknown => {
       if (
         !isRecord(data) ||
@@ -1677,6 +1899,9 @@ export class CodexProvider implements AgentProvider<
     };
 
     const emitEvent = (data: unknown): void | Promise<void> => {
+      // This callback receives the app-server client's mapped event after its
+      // shared admission lane. The stamp intentionally starts here, not at the
+      // raw app-server notification entry.
       const receivedAtMonotonicMs = performance.now();
       const providerRunClassification = classifyProviderRunEvent(data, {
         projectId: opts.projectId,
@@ -1744,6 +1969,25 @@ export class CodexProvider implements AgentProvider<
         client?.getThreadId(),
       );
       rootThreadId = readCodexRootThreadId(data) ?? rootThreadId;
+      // Held until after `onEvent(eventData)` below. Ordering is load-bearing
+      // for any terminal event the transcript reducer turns into a `system`
+      // notice: that notice is written while reducing THIS same event, so
+      // emitting first would find no anchor at all.
+      //
+      // Ordering is NOT what keeps the failure off the wrong block — but the
+      // earlier claim that a Codex `unauthorized` turn failure writes no block
+      // was simply wrong (CAN-1814 review round 2). Codex reports it on
+      // `turn.failed` or `error`, and BOTH reducer handlers
+      // (`handleCodexTurnFailed`, `handleCodexError`) call
+      // `buildCodexSystemTextMessage`, writing `{ role: 'system', blocks: [{
+      // type: 'text', text: 'Error: Unauthorized' }] }` — the failure does
+      // attach there.
+      //
+      // What writes NO block is a 401 that `classifyAgentFailure` reads off
+      // buffered strings/statuses on an event the reducer never turns into a
+      // notice. For those, `attachAuthFailureToMessages` deliberately attaches
+      // nothing rather than falling back to the newest text block — which was
+      // the user's own prompt bubble (CAN-1814 review).
       let providerAuthEvent: CanopyAuthFailureEventData | null = null;
       const accountScope = isSessionAiCreditsRouted(
         opts.projectId,
@@ -1752,6 +1996,15 @@ export class CodexProvider implements AgentProvider<
       )
         ? 'ai_credits'
         : 'native';
+      // Apply the local proxy's out-of-band verdict for this turn, if it left
+      // one. Codex strips the marked hosted body from the error it reports, so
+      // for that provider this is the ONLY signal; the string scan below still
+      // covers bodies that do survive. The latch is read-and-clear, hence the
+      // failure-shape gate first — consuming it on a delta or a completed turn
+      // would discard the verdict the failing turn needs.
+      // A hosted refusal wins; otherwise a broken stream whose loopback the
+      // harness side closed while the gateway was still sending is named as
+      // a local connection cut (CAN-9084).
       const proxyFailure =
         accountScope === 'ai_credits' && isAiCreditsFailureEvent(data)
           ? (consumeSessionProxyFailure(key) ??
@@ -1806,6 +2059,8 @@ export class CodexProvider implements AgentProvider<
           samplePromptSuggestion(eventData, activeTurn.userMessageId);
         }
       }
+      // A proxy account's sign-in or limit is not the user's own, so it never
+      // starts native account recovery (CAN-4020).
       const resumeReason = isSessionAccountProxyRouted(
         opts.projectId,
         opts.worktreeId,
@@ -1813,8 +2068,14 @@ export class CodexProvider implements AgentProvider<
       )
         ? null
         : classifyAccountChangeResumeReason('codex', data, accountScope);
+      // Reads the STAMPED event so the live banner and the persisted per-tab
+      // flag are decided by one value, whichever signal established it.
       const sideAdmissions: Promise<void>[] = [];
+      // Every notice derived from this event names the thread it came from, so
+      // a sub-agent's failure is never read as the root turn's (CAN-4629).
       const emitDerivedNotice = scopeDerivedNotices(onEvent, eventData);
+      // Account-limit notices can precede a successful turn. Only the
+      // settled root result can create an automatic quota continuation.
       const proxyInterruption =
         isRecord(data) &&
         data.type === 'result' &&
@@ -1856,6 +2117,11 @@ export class CodexProvider implements AgentProvider<
           sideAdmissions.push(admission);
         }
       }
+      // Feed the common on-quota state so any surface's next session recreates
+      // through AI Credits when Codex's native quota is reached (CAN-838), and
+      // surface the shared usage-limit banner on every chat surface.
+      // A 429 from an AI gateway route is that gateway's rate limit or
+      // balance, not Codex's quota; see the Claude session.
       const quota = detectCodexQuotaReached(data);
       if (
         resumeReason === 'usage_limit' &&
@@ -1875,6 +2141,9 @@ export class CodexProvider implements AgentProvider<
         if (admission && typeof admission.then === 'function') {
           sideAdmissions.push(admission);
         }
+        // Recorded before this event, and so before the turn ends, reaches
+        // the chat: the notice reads the record again once the turn ends
+        // (CAN-8413). A failed write never holds the event back.
         sideAdmissions.push(
           (async (): Promise<void> => {
             const interruptedUserMessageId = activeTurn?.userMessageId;
@@ -1908,6 +2177,9 @@ export class CodexProvider implements AgentProvider<
         );
       }
       if (resumeReason === 'authentication' && accountScope === 'native') {
+        // A stale credential can keep the cached status at signed in while
+        // every native turn fails; re-probe (deduped and rate-limited) so a
+        // confirmed sign-out reaches billing readiness.
         refreshProviderAuthAfterNativeFailure('codex');
         const classification = classifyAgentFailure({
           provider: 'codex',
@@ -1964,6 +2236,11 @@ export class CodexProvider implements AgentProvider<
           });
         }
       }
+      // `recordSessionEvent` is session bookkeeping (lastActivityAt,
+      // lastEventType, wake lock) and never reaches the renderer; `onEvent` is
+      // the delivery path. Deliberately NOT also recorded: stamping
+      // `lastEventType: 'canopy_auth_failure'` after a terminal turn event
+      // would hide the terminal event from restore.
       const sourcedAuthEvent = providerAuthEvent
         ? withFailureSourceScope(providerAuthEvent, data)
         : null;
@@ -2004,6 +2281,10 @@ export class CodexProvider implements AgentProvider<
           }
           return eventReceipt.finally(finishProviderOwnedEvidence);
         }
+        // Stamped like every other emitted event. Only terminal events consult
+        // `canopy_turn_user_message_id` today, but an event that skipped
+        // `withTurnMetadata` is a latent trap for anything that later groups by
+        // turn.
         const deliverAuthEvent = (): void | Promise<void> => {
           if (typeof authEvent === 'object' && authEvent !== null) {
             recordEventReceiptTime(authEvent, receivedAtMonotonicMs);
@@ -2022,6 +2303,8 @@ export class CodexProvider implements AgentProvider<
         }
         return completeAdmission.finally(finishProviderOwnedEvidence);
       };
+      // A side notice and its source event share one transport receipt. Delay
+      // the latter until earlier notices have entered the canonical route.
       return sideAdmissions.length > 0
         ? Promise.all(sideAdmissions).then(deliverRecordedEvent)
         : deliverRecordedEvent();
@@ -2045,6 +2328,8 @@ export class CodexProvider implements AgentProvider<
           if (message === undefined) return;
           activeTurnStartedAt = Date.now();
           beginCodexSessionTurn(key, message.userMessageId);
+          // Clears a prior plan-review or terminal-error attention edge when the
+          // human starts the next turn.
           getAttentionTracker().clear(
             opts.projectId,
             opts.worktreeId,
@@ -2106,6 +2391,8 @@ export class CodexProvider implements AgentProvider<
         retireClientSessionOwners,
         (connectionId) => {
           accountProxyConnectionId = connectionId;
+          // The transcript's account switch lines, once per session while
+          // the proxy serves it (CAN-4021).
           if (connectionId !== undefined) {
             stopAccountProxySwitches ??= watchAccountProxySwitches(
               key,
@@ -2130,6 +2417,8 @@ export class CodexProvider implements AgentProvider<
                   chatId: sessionOpts.chatId,
                 },
                 getApprovalMode: () => currentApprovalMode,
+                // Nothing to restart until the client is installed; the
+                // launch re-checks then (`attached`).
                 restart: (): boolean => {
                   if (!client) return false;
                   releaseClientForReload();
@@ -2162,6 +2451,8 @@ export class CodexProvider implements AgentProvider<
               setTimeout(resolve, initializationDelayMs),
             );
         }
+        // Defer the cycle-breaking delegation service load until this session
+        // actually enables managed child agents.
         const { createManagedDelegationSession } =
           await codexProviderHostPort().delegation.loadDelegationService();
         managedDelegation = await createManagedDelegationSession({
@@ -2291,8 +2582,13 @@ export class CodexProvider implements AgentProvider<
     setAccountProxyConnectionId: (connectionId: string | undefined) => void,
     unregisterOwnSession: () => void,
     turnState: OwnedTurnState,
+    /**
+     * Opens the Full-access ambient env for the next app-server process and
+     * returns its spawn variables (agent-secrets/ambient-env.ts).
+     */
     openAmbientSecretEnv: (enabled: boolean) => Promise<{
       env: Readonly<Record<string, string>>;
+      /** Call once the client is installed. */
       attached: () => void;
     }>,
   ): Promise<void> {
@@ -2321,6 +2617,8 @@ export class CodexProvider implements AgentProvider<
           outcome: terminalOutcome,
           endedAtMs: Date.now(),
         });
+        // Ends the execution's lifecycle turn if its native turn/completed
+        // never arrived; a completed one is already closed.
         if (executionUserMessageId !== undefined)
           onTurnLifecycleObservation({
             type: 'execution-ended',
@@ -2353,15 +2651,26 @@ export class CodexProvider implements AgentProvider<
       chatId: opts.chatId,
       assistantMode: opts.assistantMode,
     };
+    // App Advisor advertises the Ledger tools under its own names, so its
+    // prompt, hint and Plan mode note name those.
     const ledgerToolNames =
       opts.assistantMode === 'app-advisor'
         ? getAppAdvisorLedgerToolNames('codex')
         : undefined;
+    // Decided once, with the session's first client. Dynamic tools are fixed
+    // when a thread starts, so a later client never adds or drops the Ledger
+    // tools; each call re-checks the flag and setting instead. A holder,
+    // because the client factory assigns it and the turn loop reads it.
     const ledger: { decided: boolean; tools: LedgerChatToolsSession | null } = {
       decided: false,
       tools: null,
     };
     let codexStandaloneInvocationEntries: InvocationTokenInventoryEntry[] = [];
+    // Per thread, not per session. A session outlives its threads (rebuilds,
+    // capability transitions), and a session-wide latch would surface the raw
+    // Responses API error for a later, independently poisoned thread with no
+    // recovery short of destroying the session. Membership still bounds each
+    // thread to one rebuild.
     const incompatibleReasoningRetriedThreadIds = new Set<string>();
     const staleProxyRouteRetriedThreadIds = new Set<string>();
     const recordCodexProcessDiagnostic = (diagnostic: {
@@ -2459,6 +2768,19 @@ export class CodexProvider implements AgentProvider<
       let repairCallIdsForThreadId: string | undefined;
       let attemptedCallIdRepair = false;
 
+      /**
+       * Resolve AI Credits routing for the model the next turn will actually
+       * use, and fold the result into the prepared invocation state.
+       *
+       * Resolved against the *current* model rather than `opts.model`: the
+       * session captures `opts` at creation, but `setModel` can move the
+       * selection before the first turn and again between turns, and routing
+       * that describes a model the turn will not send is worse than no routing
+       * at all.
+       *
+       * Throws the backstop abort when the resolver has already told the user
+       * why the model cannot run, mirroring the original inline behavior.
+       */
       const applyAiCreditsRouting = async (): Promise<void> => {
         if (
           opts.requiredAccountProxyConnectionId &&
@@ -2473,6 +2795,11 @@ export class CodexProvider implements AgentProvider<
           throw new Error(
             'The account proxy connection for this continuation is unavailable.',
           );
+        // The account proxy the user turned on for this device goes first,
+        // unless AI Credits were chosen for this chat or for every session
+        // (CAN-4020, CAN-4090). It
+        // keeps the native model and reasoning, so it is not an AI Credits
+        // route for anything below.
         if (
           !accountProxyRoutingApplied &&
           this.providerType !== 'ollama' &&
@@ -2504,6 +2831,8 @@ export class CodexProvider implements AgentProvider<
             accountProxyRoutingApplied = true;
           }
         }
+        // A model only AI Credits serves still goes there; its provider block
+        // replaces the proxy's below.
         const accountProxyServes =
           accountProxyRoutingApplied &&
           !isGatewayOnlyModel(getModel() ?? opts.model);
@@ -2517,11 +2846,19 @@ export class CodexProvider implements AgentProvider<
           );
           return;
         }
+        // Always call the async resolver; it returns `null` fast on the
+        // common native path (one cached auth read after warm, no cloud I/O).
+        // It consults per-session override, the global mode + per-provider
+        // quota state, and finally native-auth presence, so routing applies
+        // to every chat surface.
         const aiCreditsRouting = await resolveCodexAiCreditsRouting(
           { ...opts, model: getModel() ?? opts.model },
           onEvent,
         );
         if (aiCreditsRouting === AI_CREDITS_BACKSTOP_ABORT) {
+          // The resolver already emitted a clear error explaining why this
+          // model can't run. Abort instead of spawning the native app-server,
+          // which would emit a second raw auth failure over it (CAN-838).
           await emitAiCreditsRoutingStatus(onEvent, 'codex', false);
           throw new Error(AI_CREDITS_BACKSTOP_ABORT_ERROR);
         }
@@ -2546,10 +2883,8 @@ export class CodexProvider implements AgentProvider<
             supportedThinkingLevels: aiCreditsRouting.supportedThinkingLevels,
           });
         }
-        recordSessionNativeLogin(
-          key,
-          this.providerType === 'codex' && !aiCreditsRoutingApplied,
-        );
+        // Authoritatively tell the renderer whether this session is routing,
+        // so the shared status banner is correct on every surface (CAN-838).
         await emitAiCreditsRoutingStatus(
           onEvent,
           this.providerType,
@@ -2560,12 +2895,35 @@ export class CodexProvider implements AgentProvider<
       const ensureClient = async (
         currentUserMessageId?: string,
       ): Promise<CodexAppServerClient> => {
+        // Routing is resolved once, behind the preparation gate below, and a
+        // mid-chat model switch does not re-open it. A gateway-only model has
+        // no native provider that could bill it, so a client prepared for the
+        // native login cannot serve one: the turn goes out as a raw model id
+        // and the app-server answers "The '<model>' model is not supported when
+        // using Codex with a ChatGPT account".
+        //
+        // `getOrCreateSession` normally replaces the whole session before this
+        // is reachable (its routing signature is gateway-only aware), so this
+        // is the backstop for callers that send on a live session object, and
+        // for a catalog refresh that turns an already-selected model
+        // gateway-only mid-chat.
+        //
+        // Re-resolving is purely additive and needs no unwinding: the native
+        // path contributed no provider config, no catalog override, and no env
+        // of its own, so the gateway config merges cleanly onto the prepared
+        // state. Only the app-server client is stale, and the replacement
+        // carries the new reasoning route family — which is what makes the
+        // client rebuild the thread rather than replay OpenAI-private reasoning
+        // through the gateway.
         if (
           preparedInvocationState.extraEnv !== null &&
           !aiCreditsRoutingApplied &&
           isGatewayOnlyModel(getModel() ?? opts.model)
         ) {
           await applyAiCreditsRouting();
+          // Guarded rather than assumed: a resolver that declined to route
+          // would otherwise dispose and rebuild an identical native client on
+          // every turn for as long as the model stayed selected.
           if (aiCreditsRoutingApplied) {
             const staleClient = getClient();
             if (staleClient) {
@@ -2577,6 +2935,12 @@ export class CodexProvider implements AgentProvider<
           }
         }
 
+        // A sandboxed turn never runs on a thread that left the confined
+        // profile (opened in Full access, or a Full-access turn's override):
+        // its legacy read-only policy can't deny other chats' ambient
+        // secrets. The reopen leaving Full access asked for may still be
+        // deferred behind a delegation or background work; leaving Full
+        // access wins, as it interrupts a running Full-access turn.
         const staleSandboxClient = getClient();
         if (staleSandboxClient?.needsSandboxReopen(getApprovalMode())) {
           initialThreadId = staleSandboxClient.getThreadId() ?? initialThreadId;
@@ -2607,6 +2971,8 @@ export class CodexProvider implements AgentProvider<
             if (shutdownSignal.aborted || isDestroyed()) throw error;
             nativeForkError =
               error instanceof Error ? error : new Error(String(error));
+            // A failed native fork can still use the canonical copied history.
+            // The projection below fails closed if that history is unavailable.
           }
           if (!initialThreadId) {
             const continuation = await loadCodexForkContinuation({
@@ -2631,6 +2997,8 @@ export class CodexProvider implements AgentProvider<
           });
           let nextExtraEnv = { ...workspaceEnvironmentProfile.environment };
 
+          // One overlay pass: effective selections are computed here (with
+          // all overlay IO) and passed straight into resolvePlugins.
           const pluginContext = await resolveEffectiveChatPluginContext(
             opts.pluginSelections,
             opts,
@@ -2693,6 +3061,9 @@ export class CodexProvider implements AgentProvider<
                     opts.chatId,
                     {
                       purpose: 'codex-session',
+                      // Chat startup must never perform an unbounded network
+                      // clone. External plugins are installed explicitly from
+                      // the catalog and stale selections degrade to warnings.
                       installExternalPlugins: false,
                       enableHttpMcpProxy: true,
                       mcpHttpProxyService,
@@ -2771,6 +3142,8 @@ export class CodexProvider implements AgentProvider<
           }
           await applyAiCreditsRouting();
 
+          // Local memory is opt-in; only an enabled preference suppresses
+          // Codex-native memories on this thread launch (CAN-1969).
           const nativeMemoryConfig = codexNativeMemoryThreadConfig(
             await readLocalMemoryEnabledPreference(),
           );
@@ -2785,6 +3158,10 @@ export class CodexProvider implements AgentProvider<
         }
 
         if (!ledger.decided) {
+          // A resumed thread without a capability record predates the Ledger
+          // tools and never has them, so its session is not exposed: no
+          // tools, prompt, Plan mode exception or hint. A thread with a record
+          // is rebuilt whenever its tools differ, so it gets what it is told.
           const resumeThreadId = getResumeThreadId() ?? initialThreadId;
           ledger.tools =
             mayExposeLedgerTools(ledgerTarget) &&
@@ -2808,6 +3185,7 @@ export class CodexProvider implements AgentProvider<
           ledger.decided = true;
           if (isDestroyed()) throw new Error(SESSION_DESTROYED_ERROR_MESSAGE);
         }
+        const isCodeReview = opts.projectId === CODE_REVIEW_CHAT_PROJECT_ID;
         const includeChatVisuals = chatVisualsEligible({
           providerType: this.providerType,
           surface: isCoworkWorkspace(opts.projectId)
@@ -2815,6 +3193,9 @@ export class CodexProvider implements AgentProvider<
             : 'codex-worktree',
           assistantMode: opts.assistantMode,
         });
+        // RequestSecrets: interactive root chats only (a background run
+        // carries an executionContext). Dynamic tools are fixed for the
+        // thread.
         const includeSecretRequests =
           this.providerType === 'codex' &&
           (opts.assistantMode ?? 'default') === 'default' &&
@@ -2899,6 +3280,9 @@ export class CodexProvider implements AgentProvider<
               repo,
               maxLines,
             }),
+          // Git preferences are meaningless without a git worktree; omitting
+          // the loader makes core.ts return its presence-gated error if a
+          // resumed cowork thread still tries the tool.
           ...(!isCoworkWorkspace(opts.projectId) ? { loadGitPreferences } : {}),
           saveLocalMemory: (request) =>
             saveLocalMemory({
@@ -2983,11 +3367,18 @@ export class CodexProvider implements AgentProvider<
                   ...(opts.selectedRepoId
                     ? { repoId: opts.selectedRepoId }
                     : {}),
+                  // CAN-8019: the automation turn's republish context.
                   ...artifactRepublishRuntimeFields(opts),
+                  // Cowork chats dispatch directory-scoped pipeline runs at
+                  // the workspace folder; worktree-only actions are
+                  // filtered/rejected by the action layer.
                   ...(isCoworkWorkspace(opts.projectId)
                     ? { executionScope: 'directory' as const }
                     : {}),
                 }),
+                // Neither App Advisor nor the pipeline editor (above): this
+                // chat tab's own turns, declared so for the Bot mode gate
+                // and the rows its calls arm (CAN-10162 C4).
                 worktreeWatcherRuntime: {
                   projectId: opts.projectId,
                   worktreeId: opts.worktreeId,
@@ -3000,6 +3391,7 @@ export class CodexProvider implements AgentProvider<
                   chatId: opts.chatId,
                   chatTurn: true,
                 },
+                // Code graph stays worktree-only (no git repo in cowork).
                 ...(!isCoworkWorkspace(opts.projectId)
                   ? {
                       codeGraphRuntime: {
@@ -3036,9 +3428,9 @@ export class CodexProvider implements AgentProvider<
           includeLedger: ledger.tools !== null,
           includeAppAdvisorMemory: opts.appAdvisorMemoryTools === true,
           includeAppAdvisorDecision: opts.appAdvisorDecisionTool === true,
-          includeAppAdvisorWork: opts.appAdvisorWorkTools === true,
           includeSecretRequests,
           interfaceTools: opts.interfaceTools ?? [],
+          isCodeReview,
           toolSchemaProfile,
           scope: { projectId: opts.projectId, worktreeId: opts.worktreeId },
         });
@@ -3075,6 +3467,9 @@ export class CodexProvider implements AgentProvider<
           contextWindowRoute,
         );
         getTurnPreparationSignal().throwIfAborted();
+        // Full access: the chat's held secrets join this process's spawn
+        // environment, so its own commands get them (Restart to apply picks
+        // up later ones). Never for delegates, pipelines or other modes.
         const ambient = await openAmbientSecretEnv(includeSecretRequests);
         const ambientEnv = ambient.env;
         getTurnPreparationSignal().throwIfAborted();
@@ -3258,6 +3653,9 @@ export class CodexProvider implements AgentProvider<
               opts.appAdvisorRuntime &&
               toolName === APP_ADVISOR_TOOL_REGISTRY.watch_command.codexToolName
             ) {
+              // The App Advisor runtime owns the selected-worktree command
+              // approval. Dispatch directly so the generic provider tool gate
+              // does not add a second, less specific prompt.
               return handleAppAdvisorDynamicToolCall(
                 params,
                 opts.appAdvisorRuntime,
@@ -3274,6 +3672,12 @@ export class CodexProvider implements AgentProvider<
             const commandInput = watchedCommand?.success
               ? watchedCommand.data
               : undefined;
+            // The secret request form is not an approval: it needs the
+            // person in every mode (CONTRACTS.md §5), so it skips the tool
+            // approval card. RunWithSecrets and WriteSecretsFile raise their
+            // own approval naming the command or file and the secrets, which
+            // no saved rule answers. Unoffered sessions refuse them in the
+            // executor.
             const requestsSecrets =
               toolName ===
                 CANOPY_INJECTED_TOOL_REGISTRY.request_secrets.codexToolName ||
@@ -3339,6 +3743,9 @@ export class CodexProvider implements AgentProvider<
               };
               if (outcome.stopTurn) {
                 beginTurnCancellation();
+                // Let the app-server consume the denied tool result before
+                // interrupting the turn, matching the response-then-interrupt
+                // ordering used by the built-in Codex approval handlers.
                 setImmediate(() => {
                   void nextClient.interruptTurn().catch(() => undefined);
                 });
@@ -3377,6 +3784,8 @@ export class CodexProvider implements AgentProvider<
               ? handleAppAdvisorDynamicToolCall(
                   params,
                   opts.appAdvisorRuntime,
+                  // Ledger calls run on this session's own Ledger tools,
+                  // bound to the Work Entry it started in.
                   {
                     ...requestOptions,
                     ...(ledger.tools ? { ledgerRuntime: ledger.tools } : {}),
@@ -3390,9 +3799,6 @@ export class CodexProvider implements AgentProvider<
                       : {}),
                     ...(opts.appAdvisorDecisionTool === true
                       ? { decisionTool: true }
-                      : {}),
-                    ...(opts.appAdvisorWorkTools === true
-                      ? { workTools: true }
                       : {}),
                   },
                 )
@@ -3474,6 +3880,14 @@ export class CodexProvider implements AgentProvider<
           nextClient.dispose();
           throw new Error(SESSION_DESTROYED_ERROR_MESSAGE);
         }
+        // Consume the force-rebuild request: it applies to the client we just
+        // constructed and must not survive into later clients. The idle timer
+        // disposes the client between turns (`releaseIdleClient`), so leaving
+        // this latched would make every subsequent recreation materialize a
+        // brand-new thread — new sdkSessionId, full history re-injection, and
+        // reasoning stripped again — instead of the cheap thread/resume that
+        // release path is designed around. Resetting only after a successful
+        // construction keeps a failed attempt forcing the rebuild it asked for.
         forceMaterializeOnResume = false;
         setClient(nextClient);
         ambient.attached();
@@ -3500,6 +3914,7 @@ export class CodexProvider implements AgentProvider<
         currentMessage = message;
         currentExecutionUserMessageId = message.userMessageId;
         appServerExitedDuringTurn = false;
+        // `input` is computed below from send-time invocation normalization.
         const turnPlanMode = getPlanMode();
         setActiveTurn(message);
         const usageTurn = skillUsage.startTurn(
@@ -3548,6 +3963,12 @@ export class CodexProvider implements AgentProvider<
             }
           }
           if (aiCreditsRoutingApplied && turnGatewayRoute) {
+            // A native default without native auth is served by its credits
+            // counterpart, which dispatch could not predict. Record the
+            // served model's registry id, not its gateway id: Codex cost is
+            // priced by registry id, and the turn's requested model keeps the
+            // pick (CAN-5233). A pick routed to its own gateway model served
+            // the turn itself; the reverse lookup could name a sibling id.
             const pickedModel =
               preparedInvocationState.runtimeModel ?? selectedModel;
             const servedModel =
@@ -3562,9 +3983,7 @@ export class CodexProvider implements AgentProvider<
               );
             }
           }
-          const inventory = parseLeadingInvocationToken(message.text)
-            ? await loadCachedInventory(this.providerType).catch(() => null)
-            : null;
+          const inventory = await loadCachedInventory().catch(() => null);
           const providerInventoryEntries =
             inventory?.entries.filter(
               (entry) => entry.provider === this.providerType,
@@ -3594,12 +4013,19 @@ export class CodexProvider implements AgentProvider<
             message.text,
             normalizationEntries,
           );
+          // A normal turn starts with a bounded hint when entries assigned to
+          // this chat changed since it last looked.
           const ledgerHint = ledger.tools
             ? await ledger.tools.assignmentHint()
             : undefined;
           const turnInput = ledgerHint ? `${ledgerHint}\n\n${input}` : input;
           getTurnPreparationSignal().throwIfAborted();
           const turnModelConfig = getModelConfig();
+          // Admit the exact requested speed against the route THIS turn
+          // actually uses (resolved model, AI Credits/organization gateway,
+          // provider config, environment) before any thread or turn request.
+          // Regular and Fast resolve immediately. A refused Ultra fast turn
+          // ends visibly below; it is never downgraded or replayed.
           const routeEvidence: Parameters<typeof buildCodexSpeedRouteFacts>[0] =
             {
               selectedModel: selectedModel ?? null,
@@ -3675,6 +4101,10 @@ export class CodexProvider implements AgentProvider<
             clientUserMessageId: message.userMessageId ?? message.submissionId,
             executionUserMessageId: message.userMessageId,
             callIdRepair,
+            // The routed process catalog maps gateway IDs to portable standard
+            // Responses metadata. Vercel does not preserve Lite's custom
+            // grammar tool-call semantics, so routed turns use that gateway ID;
+            // native turns retain the bundled alias and native Lite profile.
             model: turnModel,
             capabilityModel: selectedModel,
             aiCreditsRouted: aiCreditsRoutingApplied,
@@ -3691,6 +4121,10 @@ export class CodexProvider implements AgentProvider<
             ultrafastAdmitted: speedAdmission.speed === 'ultrafast',
             proposalMode: getProposalMode(),
           });
+          // The client getter is the trusted native execution anchor, which
+          // may differ from the currently dispatched input after a merge. Read
+          // it only after startTurn resolves: a failed admission must retain
+          // this submission's own anchor, not a previous turn's client state.
           currentExecutionUserMessageId =
             activeClient.getExecutionUserMessageId?.() ?? message.userMessageId;
           if (currentExecutionUserMessageId) {
@@ -3702,10 +4136,15 @@ export class CodexProvider implements AgentProvider<
             turnResult.status === 'failed' &&
             isOverlengthCallIdError(turnResult.error)
           ) {
+            // Compaction can fail after tools have run. Repair before the
+            // next send without replaying the failed turn.
             repairCallIdsForThreadId =
               activeClient.getThreadId() ?? initialThreadId;
           }
           if (activeClient.hasProviderOwnedTurn()) {
+            // The dispatched root settled, then a provider-owned root adopted
+            // the same chat before this send loop resumed. Its native terminal
+            // is now the sole owner of live session activity.
             resultEmitted = true;
             markCodexTurnFinished();
             clearActiveTurn();
@@ -3730,10 +4169,19 @@ export class CodexProvider implements AgentProvider<
           turnState.markTurnIdle();
           markCodexTurnFinished();
           if (turnResult.status === 'failed') {
+            // One report per failed real request; only a definitive tier,
+            // model, or access rejection of an admitted Ultra fast turn
+            // records a temporary denial. Nothing is retried at another speed.
             reportCodexSpeedTurnFailure(speedAdmission, turnModel, {
               codexErrorInfo: turnResult.codexErrorInfo,
               message: turnResult.error,
             });
+            // No shared sentinel key. A failure before any thread id is known
+            // cannot be attributed to a thread, and bucketing every such
+            // failure under one placeholder would let the first one consume
+            // the budget for every later unrelated thread. There is also
+            // nothing to rebuild *from* without a source thread id, so skip
+            // the retry entirely rather than record a fake key.
             const failedThreadKey =
               activeClient.getThreadId() ?? initialThreadId;
             const staleProxyRouteFailure = isStaleProxyRouteError(
@@ -3764,6 +4212,7 @@ export class CodexProvider implements AgentProvider<
                   MAX_STALE_PROXY_ROUTE_RECOVERIES
               ) {
                 staleProxyRouteRetriedThreadIds.add(failedThreadKey);
+                // Reuse the prepared route: session teardown would remove it.
                 initialThreadId = failedThreadKey;
                 forceMaterializeOnResume = true;
                 message.staleProxyRouteRetried = true;
@@ -3838,6 +4287,10 @@ export class CodexProvider implements AgentProvider<
               turnState.noteSessionMessageQueued(messageQueue.length);
               continue;
             }
+            // A ChatGPT account refused this model: carry a structured
+            // recovery notice on the terminal event (CAN-4716). Never retried
+            // automatically; the only resend is the user's click. A failed
+            // lookup drops only the notice, never the terminal event.
             let modelAccessFailure: CodexAccountModelAccessFailure | null =
               null;
             try {
@@ -3886,6 +4339,8 @@ export class CodexProvider implements AgentProvider<
             };
             await commitPendingPlanExit(planExitEvent);
             interfacePort.presentPlanExit(planExitEvent);
+            // Mirrors the Claude plan-exit path: a plan awaiting review blocks
+            // on a human and is worth a push (CAN-3195).
             getAttentionTracker().mark({
               projectId: opts.projectId,
               worktreeId: opts.worktreeId,
@@ -3906,6 +4361,8 @@ export class CodexProvider implements AgentProvider<
           });
           clearActiveTurn();
         } catch (error: unknown) {
+          // A displaced session's retry fails here once destroyed; the flag
+          // would recreate its successor.
           if (message.staleProxyRouteRetried && turnState.ownsKeyResources()) {
             markSessionForNextTurnRecreation(
               opts.projectId,
@@ -3969,6 +4426,8 @@ export class CodexProvider implements AgentProvider<
             error instanceof Error &&
             error.message === AI_CREDITS_BACKSTOP_ABORT_ERROR
           ) {
+            // The AI Credits backstop already emitted a descriptive error.
+            // End the session without a second error (CAN-838).
             resultEmitted = true;
             await emitTerminal({
               type: 'result',
@@ -4001,6 +4460,8 @@ export class CodexProvider implements AgentProvider<
             result: error instanceof Error ? error.message : String(error),
             subtype: 'codex_error',
             errors: [error instanceof Error ? error.message : String(error)],
+            // A structured marker for app-server transport failures, so the
+            // chat retry service never has to match the message text.
             ...(classifyCodexTransportError(error) ?? {}),
             ...turnEndStateStamp(
               codexTurnFailureState(error, appServerExitedDuringTurn),
@@ -4075,6 +4536,7 @@ export class CodexProvider implements AgentProvider<
         clearActiveTurn();
         ledger.tools?.dispose();
         try {
+          // The session is gone; the chat's delegations outlive it.
           managedDelegation?.detach();
         } finally {
           unregisterOwnSession();

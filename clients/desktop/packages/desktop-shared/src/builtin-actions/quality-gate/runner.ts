@@ -120,15 +120,37 @@ export async function runQualityGateAction(
       feedback?: string;
       score?: number;
     };
+    // Finite or `0`, the same rule `router` applies to `confidence` and the
+    // one the pipeline docs state for both: a non-numeric model answer used to
+    // write the literal string `NaN`, which every downstream `if:` comparison
+    // then read as false in a way no author could see. A configured value the
+    // model answers AS a number is masked before coercion and falls back to the
+    // same `0`, so neither this output nor the threshold error below can repeat
+    // it; `passed` and that error are both derived from this one sanitized
+    // score.
     const score = redactedFiniteNumber(parsed.score, secretValues);
     const passed = score >= threshold;
 
+    // quality-gate invokes the Claude SDK directly in this subprocess,
+    // which inherits `secretEnv` alongside every other env var — the agent
+    // CAN read a pipeline secret, and if it echoes one back into its
+    // feedback, these outputs write straight to disk, bypassing the parent
+    // process's stdout-level `SecretValueRedactor` entirely.
     setOutput('score', String(score));
     setOutput('passed', passed ? 'true' : 'false');
+    // `redactNormalizedText`, not plain `redactValues`: a secret whose
+    // internal whitespace the agent reformatted while echoing it into
+    // `feedback` only exact-matches after normalizing reconstitutes it (see
+    // its doc comment in agent-prompt/logic.ts).
     setOutput(
       'feedback',
       redactNormalizedText(String(parsed.feedback ?? ''), secretValues),
     );
+    // `transcript.serialize()` is already structurally redacted
+    // record-by-record via `createTranscriptCapture` — a further raw
+    // substring pass here would risk corrupting valid JSON via a
+    // coincidental match against the transcript's own structure (see
+    // `redactSerializedJsonLine`'s doc comment in `lib/redaction.ts`).
     setOutputPathOrWriteFile(
       'transcript_file',
       getBrandEnv(env, 'LOG_FILE'),

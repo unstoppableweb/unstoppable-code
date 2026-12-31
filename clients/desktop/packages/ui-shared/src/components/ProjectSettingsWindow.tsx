@@ -79,6 +79,7 @@ export interface ProjectSettingsWindowProps<T extends string> {
   readonly footer?: ReactNode;
 }
 
+/** One full-window settings surface. A native shell can supply its resizable rail. */
 export function ProjectSettingsWindow<T extends string>({
   projectName,
   projectIcon,
@@ -242,11 +243,9 @@ export function ProjectSettingsWindow<T extends string>({
           </SidebarPageNavFrame>
         )}
         <div
-          className={`flex min-w-0 min-h-0 flex-1 flex-col ${renderSidebar ? '' : 'py-1.5 pr-1.5 max-md:pl-1.5'}`}
+          className={`flex min-w-0 min-h-0 flex-1 flex-col ${renderSidebar ? '' : 'pr-1.5 pb-1.5 max-md:pl-1.5'}`}
         >
-          {renderSidebar && (
-            <div className="electron-drag h-[var(--inset-card-gap)] shrink-0" />
-          )}
+          <div className="electron-drag h-11.5 shrink-0 max-md:hidden" />
           <Surface
             variant={renderSidebar ? 'pane' : 'base'}
             corner={renderSidebar ? undefined : '16'}

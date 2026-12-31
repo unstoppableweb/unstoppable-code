@@ -4,6 +4,7 @@ import type {
   TurnFileRecord,
 } from '@canopy/protocol/turn-files';
 
+/** Minimal merged-tool shape shared by transcript and host projections. */
 export interface TurnFileBlock {
   type: string;
   toolUseId?: string;
@@ -20,6 +21,7 @@ export interface TurnFileMessage {
 }
 
 export interface TurnFileCollectionOptions {
+  /** Hosts supply their registry's exact presentation-tool identities. */
   presentationTool?: (name: string) => 'files' | 'advisor' | undefined;
 }
 
@@ -197,6 +199,10 @@ function parseBlockFiles(
   return files;
 }
 
+/**
+ * The paths one call creates, updates or deletes, normalized as the collector
+ * records them, so a host can tie a pending file back to the call writing it.
+ */
 export function turnFileWritePaths(block: TurnFileBlock): string[] {
   return filesFromBlock(block, defaultOptions)
     .filter((file) => file.kind !== 'presented')
@@ -212,6 +218,7 @@ interface Evidence extends Omit<TurnFileRecord, 'saved'> {
   saved: boolean;
 }
 
+/** Successful mutations win over retries; presentation alone never completes an edit. */
 function merge(previous: Evidence | undefined, next: Evidence): Evidence {
   if (!previous) return next;
   const successful = [previous, next].filter(
@@ -242,6 +249,7 @@ function merge(previous: Evidence | undefined, next: Evidence): Evidence {
   };
 }
 
+/** No prose guessing, scans, existence claims or authorization changes. */
 function collectTurnFileSnapshot(
   messages: readonly TurnFileMessage[],
   retained: readonly TurnFileRecord[] = [],
@@ -276,6 +284,7 @@ function collectTurnFileSnapshot(
           previous = files.get(key);
           files.delete(key);
           if (/^(?:[a-z]:\/|\/\/)/i.test(file.path)) {
+            // The receipt supplies the host's case policy for relative identities.
             files.forEach((value, candidate) => {
               if (candidate.toLowerCase() === key.toLowerCase()) {
                 previous = merge(previous, value);
@@ -323,15 +332,19 @@ function collectTurnFileSnapshot(
         );
       }
   }
-  return Array.from(files.values(), (file): TurnFileRecord => ({
-    path: file.path,
-    state: file.state,
-    ...(file.saved ? { saved: true } : {}),
-    ...(file.change ? { change: file.change } : {}),
-    ...(file.target ? { target: file.target } : {}),
-  }));
+  return Array.from(
+    files.values(),
+    (file): TurnFileRecord => ({
+      path: file.path,
+      state: file.state,
+      ...(file.saved ? { saved: true } : {}),
+      ...(file.change ? { change: file.change } : {}),
+      ...(file.target ? { target: file.target } : {}),
+    }),
+  );
 }
 
+/** Preserve ordered operations until the host can resolve canonical aliases. */
 export function collectTurnFiles(
   messages: readonly TurnFileMessage[],
   retained: readonly TurnFileRecord[] = [],

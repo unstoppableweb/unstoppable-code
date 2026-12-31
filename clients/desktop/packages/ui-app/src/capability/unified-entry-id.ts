@@ -3,6 +3,11 @@ import {
   type UnifiedEntryRef,
 } from '@canopy/protocol/unified-entry';
 
+/**
+ * The `UnifiedPluginEntry.id` the Plugins inventory gives the entry `ref`
+ * names, mirroring the entry builders. `null` when the ref alone cannot name
+ * one entry (an account MCP server needs its configuration).
+ */
 export function unifiedEntryIdForRef(ref: UnifiedEntryRef): string | null {
   switch (ref.type) {
     case 'public-share':

@@ -125,6 +125,10 @@ function parseOwnerReviewJson(raw: string): CodeReviewRecord | null {
   return checked.success ? checked.data : null;
 }
 
+/**
+ * CAN-9910: owner-channel adapter for `owner.review.{refresh,pollTick,arm,
+ * comment.upsert,comment.reply}` under the reserved `core:review` scope.
+ */
 export function createDaemonReviewControlHost(
   owner: ReviewControlOwner,
   options: {

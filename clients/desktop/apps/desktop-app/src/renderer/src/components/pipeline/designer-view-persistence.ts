@@ -13,11 +13,13 @@ function storageFor(storage: StoragePort | undefined): StoragePort | null {
   try {
     return typeof window === 'undefined' ? null : window.localStorage;
   } catch (error) {
+    // Storage blocked: the width default applies and choices last the visit.
     reportClientAppError(error);
     return null;
   }
 }
 
+/** Renderer-local preference, never metadata in a workflow's worktree. */
 export function createDesignerViewPersistence(
   storage?: StoragePort,
 ): DesignerViewPersistence {
@@ -29,6 +31,7 @@ export function createDesignerViewPersistence(
         const parsed: unknown = JSON.parse(raw);
         return Promise.resolve(sanitizeDesignerViewSnapshot(parsed));
       } catch (error) {
+        // An unreadable entry counts as no choice: the width default applies.
         reportClientAppError(error);
         return Promise.resolve(null);
       }
@@ -40,6 +43,7 @@ export function createDesignerViewPersistence(
           JSON.stringify(snapshot),
         );
       } catch (error) {
+        // Quota and privacy failures never undo an in-memory choice.
         reportClientAppError(error);
       }
     },

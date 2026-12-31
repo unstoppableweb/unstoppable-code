@@ -49,6 +49,7 @@ export const CORE_EXECUTION_ITEM_KINDS = [
   'other',
 ] as const;
 
+/** String bounds; a host projection fits its values to them before it emits. */
 export const CORE_EXECUTION_LIMITS = {
   id: 512,
   label: 4096,
@@ -66,9 +67,12 @@ const cpuPercent = z.number().min(0);
 const pid = z.number().int().min(0);
 
 export const CoreExecutionFamilyStatusSchema = z.strictObject({
+  /** Work holding a lease: accepted and not yet settled. */
   active: count,
+  /** Admitted starts that have not handed over to a lease yet. */
   pending: count,
   maxActive: z.number().int().min(0).nullable(),
+  /** A new start would be refused now. */
   blocked: z.boolean(),
 });
 
@@ -79,6 +83,7 @@ export const CoreExecutionFamiliesSchema = z.strictObject({
   codeGraph: CoreExecutionFamilyStatusSchema,
 });
 
+/** One process or unit of work; `parentId` nests it under another item. */
 export const CoreExecutionItemSchema = z.strictObject({
   id,
   parentId: id.optional(),
@@ -93,6 +98,7 @@ export const CoreExecutionItemSchema = z.strictObject({
   processCount: count,
   startedAt: timestamp.optional(),
   status: z.enum(['running', 'idle', 'exited', 'unknown']),
+  /** The host's metadata kind; the metadata itself stays with the host. */
   metadataType: z
     .string()
     .min(1)
@@ -121,8 +127,11 @@ export const CoreExecutionStatusSchema = z.strictObject({
     criticalMemoryBytes: bytes,
   }),
   groups: z.array(CoreExecutionGroupSchema),
+  /** Live counts per family at the read, not at the sample. */
   families: CoreExecutionFamiliesSchema,
+  /** Critical memory refuses memory-guarded families now. */
   memoryGuardBlocked: z.boolean(),
+  /** A sampling failure; the rest of the status stays readable. */
   error: z.string().max(CORE_EXECUTION_LIMITS.error).optional(),
 });
 
@@ -131,6 +140,10 @@ export const CoreExecutionStatusGetResultSchema = z.strictObject({
   status: CoreExecutionStatusSchema,
 });
 
+/**
+ * Each item carries the whole status, so a reopened stream starts from the
+ * current status and nothing is replayed; a cursor only continues numbering.
+ */
 export const CoreExecutionStatusEventsParamsSchema = z.strictObject({
   cursor: CanopyStreamCursorSchema.nullable().optional(),
 });
@@ -138,6 +151,7 @@ export const CoreExecutionStatusEventsOpenResultSchema = z.strictObject({
   subscriptionId: id,
   acceptedCursor: CanopyStreamCursorSchema.nullable(),
 });
+/** The status after each sample, and the current status when the stream opens. */
 export const CoreExecutionStatusEventsItemSchema = z.strictObject({
   status: CoreExecutionStatusSchema,
 });

@@ -8,6 +8,7 @@ import type {
   GetReviewContextRequest,
 } from './code-graph-tools';
 
+/** Explicit worktree scope; Advisor entries themselves do not own code graphs. */
 export type AppAdvisorCodeGraphAction = {
   projectId: string;
   worktreeId: string;

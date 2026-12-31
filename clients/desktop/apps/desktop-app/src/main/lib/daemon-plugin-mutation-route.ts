@@ -38,6 +38,7 @@ function unreachable(): CanopyOperationError {
 
 type Send = (params: PluginMutationRequest) => Promise<PluginMutationResult>;
 
+/** Hold a single ticket on one session, including for multi-minute installs. */
 export async function withPluginMutationTicket<T>(
   send: Send,
   operation: (confirm: () => Promise<void>) => Promise<T>,
@@ -80,6 +81,7 @@ export async function withPluginMutationTicket<T>(
       throw new CanopyOperationError(PLUGIN_MUTATION_TICKET_LOST);
     const confirm = (): Promise<void> => requireHeld('renew');
     timer = setInterval(() => {
+      // A missed reply leaves ownership unknown. Only held:false stops renewals.
       void confirm().catch(() => undefined);
     }, PLUGIN_MUTATION_HOLD_MS / 3);
     timer.unref();
@@ -110,8 +112,12 @@ export async function withPluginMutationTicket<T>(
   } finally {
     const release = async (): Promise<void> => {
       clearInterval(timer);
+      // Also withdraw a lost acquire reply. A lost release expires with the
+      // ticket and must not turn a completed mutation into a retry.
       await request('release').catch(() => undefined);
     };
+    // Preserve the caller's 30s unknown result. Keep renewing until every
+    // late install has answered settle, so release cannot overtake it.
     if (settlements.length) void Promise.allSettled(settlements).then(release);
     else await release();
   }
@@ -159,6 +165,9 @@ export async function runDaemonPluginMutation<T>(
         signal: client.signal,
       }),
     async (confirm) => {
+      // An already-running legacy callback cannot be revoked when its socket
+      // or daemon dies. This crash-reclaimable fence rejects overlap across
+      // epochs. It never grants admission: reconfirm the ticket inside it.
       const directory = join(canonicalDataRoot, 'locks', 'plugin-mutation');
       await ensurePrivateLockDirectory(directory);
       return withOwnerLockFile(

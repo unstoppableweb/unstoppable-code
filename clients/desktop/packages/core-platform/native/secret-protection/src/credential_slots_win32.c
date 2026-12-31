@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* No CredUI, DPAPI fallback, enumeration, diagnostics or reset path. */
 typedef struct {
   napi_async_work work;
   napi_deferred deferred;
@@ -51,10 +52,12 @@ static void execute(napi_env env, void *data) {
     if (waited != WAIT_TIMEOUT) { work->code = "unavailable"; goto done; }
     if (GetTickCount64() >= deadline) { work->code = "unavailable"; goto done; }
   }
+  /* After abandonment the credential set, not the previous owner's memory, is authoritative. */
   if (cancelled(work)) { work->code = "cancelled"; goto done; }
   work->code = credential_context(work->principal);
   if (strcmp(work->code, "unknown") != 0) goto done;
   if (cancelled(work)) { work->code = "cancelled"; goto done; }
+  /* Only cooperating mutex holders share create/replace atomicity (C-12). */
   if (CredReadW(work->target, CRED_TYPE_GENERIC, 0, &existing)) present = 1;
   else {
     work->code = credential_error(GetLastError());
@@ -69,6 +72,7 @@ static void execute(napi_env env, void *data) {
     work->code = "ok";
     goto done;
   }
+  /* q-27 accepts the check/OS-entry race; await entered calls despite abort. */
   if (cancelled(work)) { work->code = "cancelled"; goto done; }
   if (strcmp(work->operation, "delete") == 0) {
     if (!present) work->code = "absent";
@@ -118,6 +122,7 @@ static void complete(napi_env env, napi_status status, void *data) {
     if (!ok) {
       napi_value error;
       bool pending = false;
+      /* A failed property/settlement must not strand a secret in an unreturned Buffer. */
       if (copied) SecureZeroMemory(copied, work->output_size);
       if (napi_is_exception_pending(env, &pending) == napi_ok && pending &&
           napi_get_and_clear_last_exception(env, &error) == napi_ok)
@@ -165,11 +170,14 @@ static napi_value run(napi_env env, napi_callback_info info) {
   if (napi_get_typedarray_info(env, args[5], &type, &length, &bytes, &buffer, &offset) != napi_ok ||
       type != napi_uint32_array || length != 1 || !bytes ||
       napi_is_arraybuffer(env, buffer, &detachable) != napi_ok || detachable) goto invalid;
+  /* Only SharedArrayBuffer is safe: retaining a typed array cannot prevent ArrayBuffer transfer. */
   work->cancellation = (volatile LONG *)bytes;
   if (napi_create_reference(env, args[5], 1, &work->cancellation_ref) != napi_ok) goto invalid;
+  /* Completion may fail to allocate: reserve its bounded rejection before dispatch. */
   if (napi_create_string_utf8(env, "Secret protection completion failed.", NAPI_AUTO_LENGTH, &message) != napi_ok ||
       napi_create_error(env, NULL, message, &error) != napi_ok ||
       napi_create_reference(env, error, 1, &work->completion_error_ref) != napi_ok) goto invalid;
+  /* Capture the calling thread's context before libuv changes threads. */
   work->code = credential_context(work->principal);
   if (napi_create_promise(env, &work->deferred, &promise) != napi_ok ||
       napi_create_string_utf8(env, "credential-slot", NAPI_AUTO_LENGTH, &name) != napi_ok ||

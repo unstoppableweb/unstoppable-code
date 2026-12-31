@@ -1,3 +1,9 @@
+/*
+ * The components lab's stageshow look: the kit's tokens mapped to Canopy's
+ * (references/looks.md, From a codebase). Canopy's theme tokens switch with
+ * the lab's Light and Dark toggle, so one mapping serves both themes. Scoped
+ * under .canopy-lab-stage, the class every lab Stage carries.
+ */
 .canopy-lab-stage .ss-stage {
   --ss-canvas: var(--bg-base);
   --ss-surface: var(--bg-secondary);
@@ -36,6 +42,9 @@
   font-family: var(--font-sans);
 }
 
+/* The stage's well runs the sheet's full width, with the 560px stage centred
+   in it, so the band lines up with the specimen cards under it. The band
+   takes the well's fill and corner; the stage inside keeps neither. */
 .canopy-lab-stage-band {
   display: flex;
   justify-content: center;
@@ -49,12 +58,15 @@
   background: transparent;
 }
 
+/* Pinned top and sides, off the bottom (references/framing.md, Fade crop
+   and Close-up): one gutter of 40px, 16px in the phone column. */
 .canopy-lab-stage .canopy-lab-window {
   position: absolute;
   top: 28px;
   bottom: -24px;
   left: 40px;
   width: 480px;
+  /* The hero window takes Canopy's own large shadow role. */
   box-shadow: var(--shadow-xl);
 }
 
@@ -64,6 +76,7 @@
   width: 326px;
 }
 
+/* The window's content column: Canopy's main surface at its page inset. */
 .canopy-lab-stage .canopy-lab-body {
   display: flex;
   height: 100%;
@@ -77,6 +90,7 @@
   padding: 16px;
 }
 
+/* A sidebar column on the canvas, as Canopy's own sidebar sits. */
 .canopy-lab-stage .canopy-lab-sidebar-body {
   display: flex;
   height: 100%;
@@ -86,6 +100,8 @@
   background: var(--bg-base);
 }
 
+/* A chip leaving its row: its width closes as it fades, so the chips after
+   it slide over instead of jumping. */
 .canopy-lab-stage .canopy-lab-reveal-x {
   display: inline-grid;
   grid-template-columns: 1fr;
@@ -105,11 +121,14 @@
   overflow: hidden;
 }
 
+/* Two states of one slot, crossfaded in place. */
 .canopy-lab-stage .canopy-lab-swap {
   display: grid;
 }
 
 .canopy-lab-stage .canopy-lab-swap > * {
+  /* Flex, so an inline glyph or badge inside a slot adds no line-box
+     descender that pushes it off the row's centre line. */
   display: flex;
   align-items: center;
   grid-area: 1 / 1;
@@ -122,6 +141,8 @@
   transition-delay: 0.06s;
 }
 
+/* The window's notification corner, where the real ToastStack sits (16px
+   inside the window's edge); the stack draws the cards. */
 .canopy-lab-stage .canopy-lab-toast-corner {
   position: absolute;
   right: 56px;
@@ -136,6 +157,9 @@
   width: auto;
 }
 
+/* The layer a stage's dialog opens in: the window's own box, transformed so
+   the real dialog's fixed overlay dims only the window (as it dims only the
+   app), and faded out before the dialog unmounts. */
 .canopy-lab-stage .canopy-lab-dialog-layer {
   position: absolute;
   top: 28px;
@@ -159,6 +183,8 @@
   opacity: 1;
 }
 
+/* The overview shows the stage alone: the whole card opens its sheet, and the
+   label under it names it. */
 [data-view='overview'] [data-stage] > button {
   display: none;
 }

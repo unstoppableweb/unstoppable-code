@@ -43,7 +43,9 @@ const stateSchema = z
     catalogGeneration: integer,
     revisions: z.record(z.string(), integer),
     accepted: z.record(z.string(), z.string().max(64)),
+    /** Fingerprints dropped by the seven-day expiry; identical payloads are not re-queued. */
     expired: z.record(z.string(), z.string().max(64)).default({}),
+    /** Permanently rejected payloads remain suppressed until changed or re-enrolled. */
     rejected: z.record(z.string(), z.string().max(64)).default({}),
     queue: z
       .array(
@@ -80,6 +82,7 @@ const restoreMarkerSchema = z
     catalogGeneration: integer,
   })
   .strict();
+/** Explicit enrollment intent survives outbox recovery, but never crosses accounts. */
 export async function markPersonalCatalogRestore(
   file: string,
   accountId: string,
@@ -112,6 +115,7 @@ const replySchema = z.object({
   ),
 });
 
+/** One account-bound instance. Credentials belong to the injected sender. */
 export class PersonalCatalogSyncService {
   private state: OutboxState | null = null;
   private controller = new AbortController();
@@ -147,8 +151,12 @@ export class PersonalCatalogSyncService {
       if (isFileSystemError(error)) {
         if (error.code !== 'ENOENT') throw error;
       } else {
+        // Malformed, oversized, unsupported or foreign-account outbox data:
+        // recover with empty defaults and keep the file for diagnosis, the
+        // same silent fallback every other persisted file follows.
         await this.preserveCorruptFile(error);
       }
+      // Never fetch a fresh removal fence for an existing queue or on retries.
       const initial = await this.deps
         .generation(this.controller.signal)
         .catch(async (error: unknown): Promise<never> => {
@@ -193,9 +201,12 @@ export class PersonalCatalogSyncService {
     );
     try {
       await rename(this.deps.file, `${this.deps.file}.corrupt-${Date.now()}`);
-    } catch {}
+    } catch {
+      // The fresh save below replaces whatever could not be moved aside.
+    }
     await pruneDamagedCopies(damagedCopiesOf(this.deps.file, '.corrupt-'));
   }
+  /** Drop entries past the seven-day bound and remember them so an unchanged payload is not renewed. */
   private pruneExpired(now: number): void {
     if (!this.state) return;
     const kept: OutboxState['queue'] = [];
@@ -237,11 +248,13 @@ export class PersonalCatalogSyncService {
             queued.payload.personalCatalogId === payload.personalCatalogId,
         );
         const pending = index >= 0 ? this.state.queue[index] : undefined;
+        // Unchanged pending work keeps its queuedAt so the expiry can be reached.
         if (pending && fingerprint(pending.payload) === hash) continue;
         const entry: OutboxState['queue'][number] = {
           payload,
           revision: this.state.revisions[payload.personalCatalogId] ?? 0,
           queuedAt: now,
+          // Only separately persisted user intent authorizes restoration.
           ...(restore &&
           this.state.catalogGeneration > 0 &&
           (this.state.revisions[payload.personalCatalogId] ?? 0) > 0 &&
@@ -303,6 +316,7 @@ export class PersonalCatalogSyncService {
           ...body,
           registrations: [...body.registrations, registration],
         };
+        // One schema-bounded registration fits; always make progress on it.
         if (
           entries.length > 0 &&
           Buffer.byteLength(JSON.stringify(candidate)) > REQUEST_MAX_BYTES
@@ -382,6 +396,7 @@ export class PersonalCatalogSyncService {
           this.state.queue = [];
           this.stopped = true;
           this.deps.notice('removed');
+          // Preserve the stale fence. Only an explicit disable/re-enable drops it.
           await mkdir(dirname(this.deps.file), { recursive: true });
           await writeFileAtomically(
             this.deps.file,
@@ -458,6 +473,7 @@ export class PersonalCatalogSyncService {
       rejected: { ...base.rejected },
       queue: base.queue.slice(count),
     };
+    // Registration batches are transactional; none of these entries committed.
     for (const entry of base.queue.slice(0, count)) {
       next.rejected[entry.payload.personalCatalogId] = fingerprint(
         entry.payload,
@@ -470,6 +486,7 @@ export class PersonalCatalogSyncService {
     await this.commitRecovery(next);
     this.deps.notice('failed');
   }
+  /** A copy with refreshed CAS revisions; the live state is replaced only by commitRecovery. */
   private withServerRevisions(
     base: OutboxState,
     revisions: Record<string, number>,
@@ -483,11 +500,16 @@ export class PersonalCatalogSyncService {
     });
     return { ...base, revisions: merged, queue };
   }
+  /**
+   * Recovery must never persist past the byte bound: shed the newest queued
+   * entries (the next sync re-admits them through enqueue) until it fits.
+   */
   private async commitRecovery(next: OutboxState): Promise<void> {
     let size = Buffer.byteLength(JSON.stringify(next));
     let trimmed = false;
     while (next.queue.length > 0 && size > MAX_BYTES) {
       const dropped = next.queue.pop();
+      // An array element costs its bytes plus one separator unless it was the last.
       size -=
         Buffer.byteLength(JSON.stringify(dropped)) +
         (next.queue.length > 0 ? 1 : 0);

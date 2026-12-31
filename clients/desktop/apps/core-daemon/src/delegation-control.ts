@@ -26,11 +26,17 @@ import {
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
 
+/**
+ * Grants held by the launching desktop's proven peer for managed delegation
+ * control (`core.managedDelegation.*`) and native subagent interruption
+ * (`worker.agent.subagent.interrupt`).
+ */
 export const CORE_MANAGED_DELEGATION_CONTROL_CALLER_GRANTS = [
   MANAGED_DELEGATION_GRANTS.control,
   WORKER_AGENT_SUBAGENT_CONTROL_GRANTS.interact,
 ] as const;
 
+/** Grant held exclusively by the proven daemon owner connection for reverse host requests. */
 export const CORE_MANAGED_DELEGATION_HOST_OWNER_GRANTS = [
   MANAGED_DELEGATION_GRANTS.host,
 ] as const;
@@ -47,16 +53,17 @@ export interface DaemonDelegationControlOverrides {
     readonly worktreeId: string;
   }) => Promise<boolean>;
   readonly localRuntime?: CoreDelegationLocalRuntime;
-  readonly turnSpawn?: CoreDelegationControlModuleOptions['turnSpawn'];
   readonly lifetimeCap?: number;
   readonly hostRequestTimeoutMs?: number;
   readonly scopeFence?: CoreDelegationControlModuleOptions['scopeFence'];
-  readonly ownership?: CoreDelegationControlModuleOptions['ownership'];
 }
 
 export interface DaemonDelegationControlOptions extends DaemonDelegationControlOverrides {
+  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
+  /** The build brand's tools namespace (matches `BRAND.tools.namespace`). */
   readonly toolsNamespace: string;
+  /** Resolves worktree scopes to verify worktree existence for lifetime extension. */
   readonly resolveScope?: FilesystemScopeResolver;
 }
 
@@ -85,6 +92,12 @@ export async function readLifetimeLimitPreference(
   return { readable: true, value: record.managedDelegationLifetimeLimit };
 }
 
+/**
+ * Mirrors desktop's `isAppManagedChatWorkspace`: Bots and the shared container
+ * viewer are always app-managed; the Plan/Explore, Code Review and pipeline
+ * editor sentinels are app-managed only while the workspace index does not
+ * register a real workspace under that id.
+ */
 function isAppManagedDelegationWorkspace(
   projectId: string,
   isIndexedWorkspace: (projectId: string) => boolean,
@@ -102,6 +115,11 @@ function isAppManagedDelegationWorkspace(
   );
 }
 
+/**
+ * Whether `workspaces/index.json` registers `projectId`. Read synchronously
+ * (directory resolution is synchronous) and cached by the file's mtime and
+ * size; an absent or unreadable index registers nothing, as on desktop.
+ */
 function createIndexedWorkspaceLookup(
   dataRoot: string,
 ): (projectId: string) => boolean {
@@ -139,13 +157,19 @@ function createIndexedWorkspaceLookup(
             typeof entry.id === 'string'
           )
             ids.add(entry.id);
-      } catch {}
+      } catch {
+        /* An unreadable index registers nothing. */
+      }
       cache = { stamp, ids };
     }
     return cache.ids.has(projectId);
   };
 }
 
+/**
+ * The scope's `delegation` directory under the daemon's data root, as desktop
+ * resolves it: app-managed workspaces live under `app-workspaces`.
+ */
 export function createDaemonDelegationDirectory(
   dataRoot: string,
   isIndexedWorkspace: (
@@ -181,6 +205,12 @@ function isEnoent(error: unknown): boolean {
   );
 }
 
+/**
+ * Verifies every path segment below `dataRoot` down through
+ * `worktree-data/<key>` (and optional existing `delegation` / `user-messages`
+ * subdirectories) with `lstat`, rejecting any symbolic link or non-directory
+ * ancestor so storage writes never escape the intended scope directory.
+ */
 async function verifyNoSymlinkedScopeAncestors(
   dataRoot: string,
   segments: readonly string[],
@@ -196,6 +226,7 @@ async function verifyNoSymlinkedScopeAncestors(
       }
     } catch (error) {
       if (isEnoent(error)) {
+        // Missing optional tail directories are safe once requiredDepth is met.
         return index >= requiredDepth;
       }
       return false;
@@ -204,6 +235,11 @@ async function verifyNoSymlinkedScopeAncestors(
   return true;
 }
 
+/**
+ * Composes `core.managedDelegation.*` control instructions, proven-owner
+ * reverse host-request settlement, and worker-plane `worker.agent.subagent.interrupt`
+ * over the daemon's canonical data root (CAN-9909).
+ */
 export function createDaemonDelegationControlModules(
   options: DaemonDelegationControlOptions,
 ): CoreDelegationControlModules {
@@ -230,10 +266,15 @@ export function createDaemonDelegationControlModules(
       readonly projectId: string;
       readonly worktreeId: string;
     }): Promise<boolean> => {
+      // Custom Bots (`bot--<ulid>`) require the Bots Labs gate & folder guard
+      // in Electron main; refuse daemon-side writes before any storage access
+      // until Bots admission moves onto core-daemon.
       if (isCustomBotWorkspace(scope.projectId)) return false;
       if (
         isAppManagedDelegationWorkspace(scope.projectId, isIndexedWorkspace)
       ) {
+        // Require `app-workspaces/<projectId>/worktree-data/<key>` to exist as
+        // a non-symlink directory, and reject symlinked `delegation` children.
         return verifyNoSymlinkedScopeAncestors(
           dataRoot,
           scopeSegments(scope),
@@ -276,16 +317,23 @@ export function createDaemonDelegationControlModules(
       readonly projectId: string;
       readonly worktreeId: string;
     }): Promise<boolean> => {
+      // Refuse custom Bots (`bot--<ulid>`) before any directory resolution or
+      // receipt storage access so disabled/absent/archived Bots are untouched.
       if (isCustomBotWorkspace(scope.projectId)) return false;
       if (
         isAppManagedDelegationWorkspace(scope.projectId, isIndexedWorkspace)
       ) {
+        // Require every component through `worktree-data/<key>` to exist and be
+        // a non-symlink directory; reject symlinked `delegation` or
+        // `user-messages` children too.
         return verifyNoSymlinkedScopeAncestors(
           dataRoot,
           scopeSegments(scope),
           4,
         );
       }
+      // For regular workspaces, every existing ancestor component from
+      // `workspaces` through `user-messages` must be a non-symlink directory.
       return verifyNoSymlinkedScopeAncestors(dataRoot, scopeSegments(scope), 0);
     });
 
@@ -299,7 +347,6 @@ export function createDaemonDelegationControlModules(
     validateMessageScope,
     readConfiguredLifetimeLimit: () => readLifetimeLimitPreference(dataRoot),
     ...(options.localRuntime ? { localRuntime: options.localRuntime } : {}),
-    ...(options.turnSpawn ? { turnSpawn: options.turnSpawn } : {}),
     ...(options.scopeFence ? { scopeFence: options.scopeFence } : {}),
     ...(options.lifetimeCap !== undefined
       ? { lifetimeCap: options.lifetimeCap }
@@ -307,6 +354,5 @@ export function createDaemonDelegationControlModules(
     ...(options.hostRequestTimeoutMs !== undefined
       ? { hostRequestTimeoutMs: options.hostRequestTimeoutMs }
       : {}),
-    ...(options.ownership ? { ownership: options.ownership } : {}),
   });
 }

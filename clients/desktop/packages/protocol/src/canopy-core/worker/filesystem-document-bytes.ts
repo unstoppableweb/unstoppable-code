@@ -12,11 +12,20 @@ import { WORKER_FILESYSTEM_GRANTS } from './filesystem';
 const BOUNDED_FILE_ROOT_ID_SCHEMA = z.string().min(1).max(512);
 const CATALOG_REVISION_SCHEMA = z.string().min(1).max(128);
 
+/**
+ * Largest raw byte chunk one `worker.filesystem.documentBytes.read` reply
+ * returns (4 MiB -> ~5.33 MiB base64, well below the 8 MiB frame limit).
+ */
 export const WORKER_FILESYSTEM_DOCUMENT_BYTES_MAX_CHUNK_BYTES = 4 * 1024 * 1024;
 
+/**
+ * JSON-encoded result budget on a framed binding: matches
+ * `WORKER_FILESYSTEM_FILE_READ_MAX_RESULT_BYTES`.
+ */
 export const WORKER_FILESYSTEM_DOCUMENT_BYTES_MAX_RESULT_BYTES =
   7.5 * 1024 * 1024;
 
+/** Largest total file size accepted across chunks (100 MiB video preview cap). */
 export const WORKER_FILESYSTEM_DOCUMENT_BYTES_MAX_FILE_BYTES =
   VIDEO_PREVIEW_MAX_BYTES;
 
@@ -54,11 +63,14 @@ export type WorkerFilesystemDocumentBytesReadParams = z.output<
   typeof WorkerFilesystemDocumentBytesReadParamsSchema
 >;
 
+// Never refine with `isBoundedCanopyJsonValue`: a 4 MiB base64 chunk exceeds
+// its 32,768-character ceiling.
 export const WorkerFilesystemDocumentBytesReadResultSchema = z
   .object({
     fileRootId: BOUNDED_FILE_ROOT_ID_SCHEMA,
     relativePath: z.string().min(1).max(4096),
     name: z.string().min(1).max(1024),
+    /** Base64 of the bytes read at `offset` (`bytesRead` bytes). */
     data: z.string().max(DOCUMENT_BYTES_MAX_BASE64_LENGTH),
     offset: z.number().int().min(0),
     bytesRead: z
@@ -113,11 +125,3 @@ export const WORKER_FILESYSTEM_DOCUMENT_BYTES_QUERY_DEFINITIONS =
       requiredGrants: [WORKER_FILESYSTEM_GRANTS.read],
     }),
   });
-
-export type WorkerFilesystemDocumentBytesQueryName =
-  keyof typeof WORKER_FILESYSTEM_DOCUMENT_BYTES_QUERY_DEFINITIONS;
-export type WorkerFilesystemDocumentBytesQueryParams<
-  K extends WorkerFilesystemDocumentBytesQueryName,
-> = z.output<
-  (typeof WORKER_FILESYSTEM_DOCUMENT_BYTES_QUERY_DEFINITIONS)[K]['params']
->;

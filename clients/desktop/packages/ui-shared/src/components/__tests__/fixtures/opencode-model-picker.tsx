@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client';
 import type { ModelCatalog } from '@canopy/protocol/models';
 import { ModelPickerMenu } from '@canopy/ui-shared/components';
 
+// A deterministic host for the shared contract, before connection/execution
+// activation in later stack slices. No provider, auth or network is simulated.
 const catalog: ModelCatalog = [
   {
     id: 'claude-fixture',

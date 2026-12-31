@@ -1,3 +1,10 @@
+/**
+ * Bounded, containment-checked reader for a memory scope's persisted
+ * consolidation status (CAN-9910 M2a). core-daemon serves it as
+ * `core.memory.consolidation.status.get`, and Electron main's in-process
+ * fallback reads through the same function, so both hosts apply one set of
+ * containment rules: the ones in `./memory-files`.
+ */
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { UnresolvedTopicLink } from '@canopy/memory-consolidation/link-health';
@@ -15,8 +22,10 @@ import {
 export const CONSOLIDATION_STATE_VERSION = 1;
 export const CONSOLIDATION_STATE_FILENAME = 'consolidation-state.json';
 export const CONSOLIDATION_STATUS_FILENAME = 'consolidation-status.json';
+/** The most a status read takes from either status file. */
 export const CONSOLIDATION_STATUS_MAX_BYTES = 16 * 1024;
 
+/** How one consolidation run ended. */
 export type ConsolidationRunResult =
   | 'success'
   | 'skipped'
@@ -30,6 +39,16 @@ const RUN_RESULTS: ReadonlySet<string> = new Set<ConsolidationRunResult>([
   'cancelled',
 ]);
 
+/**
+ * Persisted per-scope consolidation state. `lastConsolidatedAt` and
+ * `lastInputHash` describe the last successful run and always travel
+ * together; the `lastRun*` fields describe the most recent run of any
+ * outcome; `failureEpisodeStartedAt` records when the current failure or
+ * cancellation episode began independently of the capped run history and is
+ * cleared on a successful run. Every field is optional so a scope whose only
+ * run failed can still record why; files written before the run fields
+ * existed remain valid.
+ */
 export interface ConsolidationState {
   version: 1;
   history?: Array<{
@@ -46,6 +65,7 @@ export interface ConsolidationState {
   failureEpisodeStartedAt?: string;
 }
 
+/** A status read's projection of the state, before any in-process overlay. */
 export interface MemoryConsolidationStatusRead {
   readonly pendingNotes: number;
   readonly metrics: MemoryConsolidationMetrics | null;
@@ -61,6 +81,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** A string `Date.parse` reads as a time. */
 export function isConsolidationTimestamp(value: unknown): value is string {
   return typeof value === 'string' && Number.isFinite(Date.parse(value));
 }
@@ -125,6 +146,11 @@ function unresolvedLinks(value: unknown): UnresolvedTopicLink[] {
     .map(({ source, target }) => ({ source, target }));
 }
 
+/**
+ * The state file's content as {@link ConsolidationState}, keeping only the
+ * fields that are well formed, or null when nothing usable is left. Electron
+ * main's state writer and every status read use this one parser.
+ */
 export function normalizeConsolidationState(
   value: unknown,
 ): ConsolidationState | null {
@@ -179,6 +205,10 @@ export function normalizeConsolidationState(
   return Object.keys(state).length > 1 ? state : null;
 }
 
+/**
+ * What the small status file holds: the latest run's outcome and metrics and
+ * the last success, never retry data, so a status read stays bounded.
+ */
 export function consolidationStatusProjection(
   state: ConsolidationState,
 ): ConsolidationState {
@@ -220,6 +250,11 @@ export function consolidationStatusProjection(
   };
 }
 
+/**
+ * Reads at most {@link CONSOLIDATION_STATUS_MAX_BYTES} of one status file
+ * through {@link openContainedMemoryFile}. A missing file reads as null; a
+ * file over the limit or that does not parse reads as null too.
+ */
 async function readBoundedStatusFile(
   scopeDir: string,
   filename: string,
@@ -252,6 +287,10 @@ async function readBoundedStatusFile(
   }
 }
 
+/**
+ * The status file, or for state written before it existed, the bounded
+ * legacy state file, which holds only small run metadata at its start.
+ */
 async function readConsolidationStatusState(
   scopeDir: string,
   dataRoot: string,
@@ -270,6 +309,7 @@ async function readConsolidationStatusState(
   );
 }
 
+/** Pending inbox notes, as consolidation reads them; unreadable counts none. */
 async function countPendingInboxNotes(
   scopeDir: string,
   dataRoot: string,
@@ -286,6 +326,15 @@ async function countPendingInboxNotes(
   }
 }
 
+/**
+ * Reads persisted consolidation status and the pending inbox count for one
+ * scope directory under `dataRoot`. It does not see in-process run trackers:
+ * a host with local in-flight runs overlays `running` and `rebuilding`.
+ *
+ * A Bot scope whose folders fail containment rejects with
+ * {@link MemoryPathNotContainedError}; any other unreadable status reads as
+ * no recorded run.
+ */
 export async function readMemoryConsolidationStatus(
   scopeDir: string,
   dataRoot: string,

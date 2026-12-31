@@ -2,7 +2,6 @@ import type { SidebarItem } from '@canopy/desktop-shared/types';
 import { getSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useHomeComposerStore } from '@/stores/homeComposerStore';
-import { searchIssueTrackers } from '@/lib/issueTrackers';
 import { getHomeScope } from './homeScope';
 import type {
   HomeLinkMaterializeDeps,
@@ -10,22 +9,20 @@ import type {
   HomeLinkResolveDeps,
 } from './homeLinkTarget';
 
+/** Desktop host adapters for `homeLinkTarget.ts`. */
+
 export function createHomeLinkResolveDeps(): HomeLinkResolveDeps {
   return {
     getRepoSlug: (repoPath, options) =>
-      window.api.getRepoSlug({
-        repoPath,
-        ...options,
-        failWhenUnreadable: true,
-      }),
+      window.api.getRepoSlug(options ? { repoPath, ...options } : { repoPath }),
     resolvePullRequest: (repoPath, reference) =>
       window.api.resolvePullRequest({ repoPath, reference }),
-    searchIssues: (query, projectId, providerId) =>
-      searchIssueTrackers(query, projectId, providerId),
+    searchLinearIssues: (query) => window.api.searchLinearIssues(query),
     listUserGitHubRepos: () => window.api.listUserGitHubRepos(),
   };
 }
 
+/** New link projects are Personal; organization scopes must switch first. */
 export function canCreatePersonalLinkProject(): boolean {
   const context = getSidebarScopingContext();
   return context === undefined || context.kind === 'personal';
@@ -61,24 +58,11 @@ export function currentHomeLinkResolveContext(
     workspaceSelectionExplicit,
     ...splitHomeLinkProjects(),
     canCreatePersonalProject: canCreatePersonalLinkProject(),
-    choices: useHomeComposerStore.getState().linkChoices,
+    chosenAttachmentKey:
+      useHomeComposerStore.getState().chosenLinkAttachmentKey,
+    chosenAttachmentReferenceKey:
+      useHomeComposerStore.getState().chosenLinkAttachmentReferenceKey,
   };
-}
-
-export function homeProjectSwitchBlocker(workspaceId: string): string | null {
-  const { workspaceId: current, fileReferences } =
-    useHomeComposerStore.getState();
-  if (current === workspaceId) return null;
-  if (fileReferences.some((reference) => reference.kind === 'prompt'))
-    return 'Remove the saved prompt mentions before switching projects';
-  return fileReferences.some(
-    (reference) =>
-      reference.kind === undefined ||
-      reference.kind === 'file' ||
-      reference.kind === 'folder',
-  )
-    ? 'Remove the file mentions before switching projects'
-    : null;
 }
 
 export function createHomeLinkMaterializeDeps(

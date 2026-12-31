@@ -52,6 +52,8 @@ export function createDaemonCodexSpeedRoute(
   };
 }
 
+// A single, serial continuation per main frame. Invalidating it is synchronous:
+// a reply from a destroyed or reloaded renderer cannot restart its timer.
 export class CodexSpeedPage {
   private consumers: string[] = [];
   private tail: Promise<void> = Promise.resolve();

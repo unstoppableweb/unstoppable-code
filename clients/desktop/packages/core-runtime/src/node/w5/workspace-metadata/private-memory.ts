@@ -11,9 +11,14 @@ import type {
   W5WorkspaceManifestEditor,
 } from './ports';
 
-export type WorkspacePrivateMemorySource = 'workspace_settings';
+/** The caller of a local private memory change. */
+export type WorkspacePrivateMemorySource =
+  /** `workspace:set-private-memory`. */
+  'workspace_settings';
 
+/** `expectedRevision` is the workspace revision (`workspace:{id}`). */
 export interface WorkspacePrivateMemoryUpdateRequest extends W5BoundaryOptions {
+  /** The resolved workspace, never the standalone chat sentinel. */
   workspaceId: string;
   privateMemory: boolean;
   source: WorkspacePrivateMemorySource;
@@ -30,6 +35,7 @@ export type WorkspacePrivateMemoryRefusal =
   | 'configuration-unavailable'
   | 'managed-by-organization';
 
+/** The private memory change was refused before anything was written. */
 export class WorkspacePrivateMemoryRefusedError extends Error {
   constructor(
     readonly reason: WorkspacePrivateMemoryRefusal,
@@ -43,6 +49,7 @@ export class WorkspacePrivateMemoryRefusedError extends Error {
 export interface WorkspacePrivateMemoryCommandHost extends W5WorkspaceCommandHost<WorkspacePrivateMemorySource> {
   manifest: W5WorkspaceManifestEditor;
   storage: Pick<W5WorkspaceCommandStorage, 'manifest'>;
+  /** Whether the workspace index has the workspace. */
   hasWorkspace: (workspaceId: string) => Promise<boolean>;
   outcome: W5OutcomeParser<WorkspacePrivateMemoryUpdateOutcome>;
 }
@@ -58,6 +65,15 @@ function refuse(
   return new WorkspacePrivateMemoryRefusedError(reason, message);
 }
 
+/**
+ * `core.workspace.privateMemory.update` (CAN-3817): the local private memory
+ * choice of one workspace. The organization check (`privateMemoryManagedBy`)
+ * and the write use one read inside the workspace's manifest write queue, so
+ * an organization policy recorded in the meantime is never overridden. A
+ * missing, unreadable or malformed manifest is refused and left as it is. An
+ * optional workspace revision and key are checked in the same commit
+ * (CAN-4391).
+ */
 export function createWorkspacePrivateMemoryCommand(
   host: WorkspacePrivateMemoryCommandHost,
 ): (

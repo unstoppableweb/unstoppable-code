@@ -31,6 +31,7 @@ test('curated device install can be cancelled in detail and reconnected from Cus
     const app = new CanopyAppDriver(window);
     await app.waitForShell();
     await app.openPluginsPage();
+    // Not installed yet, so it is listed on Available.
     await window
       .getByTestId('customize-mode-tabs')
       .getByRole('tab', { name: 'Available' })
@@ -96,6 +97,8 @@ test('curated device install can be cancelled in detail and reconnected from Cus
     ).toBeVisible();
     await expect(cancel).toBeEnabled();
     expect(await callbackListenerIsOpen(fixture.callbackPort)).toBe(true);
+    // Browser-only sign-in (CAN-8500): the system browser fetched every
+    // authorization page, and no in-app web contents loaded the provider.
     const embeddedAuthorizationViews = () =>
       electronApp.evaluate(
         ({ webContents }, origin) =>
@@ -137,6 +140,8 @@ test('curated device install can be cancelled in detail and reconnected from Cus
     expect(await fixture.consent()).toBe(200);
     await expect.poll(() => fixture.authenticatedToolLists).toBeGreaterThan(0);
     expect(fixture.exchanges).toBe(1);
+    // The cache is visible before the final credential check. Wait for the
+    // connected health result published with that same discovery timestamp.
     await expect
       .poll(() =>
         window.evaluate(
@@ -159,6 +164,8 @@ test('curated device install can be cancelled in detail and reconnected from Cus
         connection: 'connected',
         sameProbe: true,
       });
+    // The row keeps Test connection disabled until its action finishes.
+    // Inspect the menu without starting a second row probe.
     const menu = row.getByTestId(
       `customize-row-menu-mcp-catalog:${CURATED_KEY}`,
     );
@@ -169,6 +176,8 @@ test('curated device install can be cancelled in detail and reconnected from Cus
     await window.keyboard.press('Escape');
     await expect(menu).toHaveAttribute('aria-expanded', 'false');
     await expect(signIn).toBeHidden();
+    // Opening the detail starts another verification for this config. Finish
+    // the explicit check first because a newer probe cancels the previous one.
     expect(
       await window.evaluate(
         ({ serverId, configId }) => {

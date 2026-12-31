@@ -9,6 +9,10 @@ import { mergeChatPluginSelections } from '@canopy/desktop-shared/lib/chat-plugi
 
 export { mergeChatPluginSelections } from '@canopy/desktop-shared/lib/chat-plugin-selections-merge';
 
+/**
+ * Merge an Agent's configured selections into a chat tab's own persisted
+ * selections without rewriting the tab-owned values.
+ */
 export function mergeAgentChatPluginSelections(
   base: ChatTabPluginSelections | undefined,
   agentSelections: ChatTabPluginSelections | undefined,
@@ -22,6 +26,11 @@ export function mergeAgentChatPluginSelections(
   );
 }
 
+/**
+ * Resolve the plugin selections that are effectively enabled for a chat model.
+ * Custom Agents contribute their configured selections additively without
+ * rewriting the chat tab's own persisted selections.
+ */
 export function resolveAgentChatPluginSelections(
   model: ChatModel | undefined,
   base: ChatTabPluginSelections | undefined,
@@ -35,6 +44,11 @@ export function resolveAgentChatPluginSelections(
   );
 }
 
+/**
+ * Remove selections that are inherited exclusively from the current Agent
+ * before persisting the chat tab's editable selections. Values already owned
+ * by the tab remain persisted even when the Agent also provides them.
+ */
 export function stripAgentOnlyChatPluginSelections(
   selections: ChatTabPluginSelections,
   agentSelections: ChatTabPluginSelections | undefined,
@@ -88,9 +102,6 @@ export function stripAgentOnlyChatPluginSelections(
     normalized.mcpHttpAuthPreferences.length > 0
   ) {
     result.mcpHttpAuthPreferences = normalized.mcpHttpAuthPreferences;
-  }
-  if (normalized.unresolvedCapabilities?.length) {
-    result.unresolvedCapabilities = normalized.unresolvedCapabilities;
   }
   return result;
 }

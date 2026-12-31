@@ -18,7 +18,9 @@ import {
   getCanopyDataDir,
 } from '@canopy/execution-engine/canopy-paths';
 
+/** Called with the host's existing per-build startup/lifetime exclusion held. */
 export async function prepareCanopySecureStorage(): Promise<void> {
+  // Explicit roots never discover or import a HOME credential store.
   if (hasDataDirectoryOverride(process.env)) return;
   const identity = getCanopyBuildIdentity();
   const home = canonicalStoragePath(homedir());
@@ -41,6 +43,8 @@ export async function prepareCanopySecureStorage(): Promise<void> {
         hostPlatformOperatingSystem(),
       );
       if (endpoints.semantics === 'filesystem-socket') {
+        // The platform probe re-checks a long root's alias, recreating one a
+        // cleaner removed, so a live daemon is never missed (CAN-5694).
         let probe: Awaited<ReturnType<typeof endpoints.probe>>;
         try {
           probe = await endpoints.probe(

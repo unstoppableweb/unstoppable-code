@@ -1,3 +1,7 @@
+// A loopback HTTP proxy that refuses everything. Passed to the provider as
+// HTTP(S)_PROXY with NO_PROXY=127.0.0.1,localhost, so any non-loopback attempt
+// is recorded by target and answered 403. It never forwards and never reads a
+// request body.
 import http from 'node:http';
 
 export const NO_PROXY_VALUE = '127.0.0.1,localhost';
@@ -8,6 +12,7 @@ function isLoopbackHost(host) {
   return bare === 'localhost' || bare === '::1' || bare.startsWith('127.');
 }
 
+/** Host, port and credential-free path of a CONNECT authority or absolute URL. */
 export function describeTarget(raw) {
   const text = String(raw ?? '').slice(0, MAX_TARGET);
   try {
@@ -31,6 +36,7 @@ export function describeTarget(raw) {
   }
 }
 
+/** Group recorded attempts by host for the report. */
 export function summarizeProxyAttempts(attempts) {
   const byHost = {};
   for (const attempt of attempts) {
@@ -48,6 +54,9 @@ export function summarizeProxyAttempts(attempts) {
   };
 }
 
+/**
+ * @returns {Promise<{ port: number, url: string, attempts: () => object[], summary: () => object, close: () => Promise<void> }>}
+ */
 export async function startRefusingProxy() {
   const attempts = [];
   const sockets = new Set();

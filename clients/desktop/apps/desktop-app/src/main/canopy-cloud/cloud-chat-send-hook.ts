@@ -5,10 +5,7 @@ import {
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   type CanopyJsonRpcMessage,
 } from '@canopy/protocol/canopy-core';
-import {
-  agentSendFromCaller,
-  hostSendFromCaller,
-} from '../canopy-runtime/core-chat-message-command-adapter';
+import { agentSendFromCaller } from '../canopy-runtime/core-chat-message-command-adapter';
 import type {
   RelayBindingConnection,
   RelayBindingProvider,
@@ -26,6 +23,7 @@ import {
   type WebCoreBindingOptions,
 } from './web-core-connection';
 
+/** The send fields the hook reads; the rest of the request is untouched. */
 interface CloudChatSend {
   workspaceId: string;
   worktreeId: string;
@@ -33,10 +31,21 @@ interface CloudChatSend {
   messageId: string;
 }
 
+/** What the hook calls; tests inject fakes. */
 export interface CloudChatSendHookDeps {
+  /** The signed-in account; null when signed out. */
   accountId: () => Promise<string | null>;
+  /**
+   * Whether any local skill has "Keep the cloud copy up to date" on for this
+   * account; when none has, a send opens no connection to read selections.
+   */
   hasKeepInStepSkills: (accountId: string) => Promise<boolean>;
+  /** The chat's selected catalog entry ids, from the web core. */
   selectedItemIds: (send: CloudChatSend) => Promise<readonly string[]>;
+  /**
+   * Republishes what fell behind, answering by `deadlineAt` (epoch ms) with
+   * whatever is still running named as using its last published copy.
+   */
   keepInStep: (
     remoteIds: readonly string[],
     deadlineAt: number,
@@ -50,13 +59,22 @@ export interface CloudChatSendHookDeps {
   pruneNotices: (accountId: string, chatId: string) => void;
 }
 
+/**
+ * The chat's selection read. The web core scopes a selection by the chat
+ * alone and refuses a target or a workspace and worktree scope with it.
+ */
 export function cloudChatSelectionReadParams(send: { chatId: string }): {
   scope: { chatId: string };
 } {
   return { scope: { chatId: send.chatId } };
 }
 
+/** The longest a send waits for this hook before it goes regardless. */
 export const CLOUD_CHAT_SEND_HOOK_TIMEOUT_MS = 10_000;
+/**
+ * How long before the hook's own timeout the republish must answer, so a
+ * republish that runs long is still named on its turn.
+ */
 export const CLOUD_CHAT_SEND_HOOK_MARGIN_MS = 1_000;
 
 const CLOUD_SKILL_PREFIX = `skill:${CLOUD_CUSTOM_SKILL_SOURCE_ID}/`;
@@ -64,6 +82,7 @@ const CLOUD_SKILL_PREFIX = `skill:${CLOUD_CUSTOM_SKILL_SOURCE_ID}/`;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** Notes a send owes its turn, recorded once its receipt names the turn. */
 export interface PendingTurnNotices {
   readonly accountId: string;
   readonly chatId: string;
@@ -82,6 +101,13 @@ function readSend(params: unknown): CloudChatSend | null {
     : null;
 }
 
+/**
+ * Before a desktop cloud chat's send goes, republishes its selected skills
+ * whose cloud copy fell behind (CAN-6176, D9 revised), and answers the notes
+ * that turn owes for each skill whose last published copy it used instead.
+ * Never throws: a send is never held back by this, only delayed up to its
+ * timeout.
+ */
 export async function beforeCloudChatSend(
   params: unknown,
   deps: CloudChatSendHookDeps,
@@ -99,6 +125,8 @@ export async function beforeCloudChatSend(
       .filter((id) => id.startsWith(CLOUD_SKILL_PREFIX))
       .map((id) => id.slice(CLOUD_SKILL_PREFIX.length));
     if (remoteIds.length === 0) return null;
+    // One deadline for the whole hook: however long the reads above took,
+    // the republish answers before the send stops waiting.
     const outcome = await deps.keepInStep(remoteIds, deadlineAt);
     if (outcome.usedLastCopy.length === 0) return null;
     return {
@@ -110,10 +138,17 @@ export async function beforeCloudChatSend(
       })),
     };
   } catch {
+    // An unreadable selection or store leaves the send as it was.
     return null;
   }
 }
 
+/**
+ * The transcript message a send's receipt names: the web core gives the
+ * prompt its own id, which the transcript's turn carries, not the send's
+ * `messageId`. The receipt is the send's own answer, or the one
+ * `core.chat.send.receipt` matched after an uncertain send.
+ */
 function receiptMessageId(message: CanopyJsonRpcMessage): string | null {
   if (!('result' in message) || !isRecord(message.result)) return null;
   const receipt =
@@ -128,6 +163,7 @@ function receiptMessageId(message: CanopyJsonRpcMessage): string | null {
     : null;
 }
 
+/** The send a `core.chat.send.receipt` query asks after, by chat and command. */
 function receiptQueryKey(params: unknown): string | null {
   if (!isRecord(params) || !isRecord(params.scope)) return null;
   const { chatId } = params.scope;
@@ -140,10 +176,12 @@ function receiptQueryKey(params: unknown): string | null {
 const commandKey = (chatId: string, commandId: string): string =>
   JSON.stringify([chatId, commandId]);
 
+/** Forgets a chat's notes when it is archived (CAN-6176). Never throws. */
 export async function onCloudChatArchived(
   params: unknown,
   deps: Pick<CloudChatSendHookDeps, 'accountId' | 'pruneNotices'>,
 ): Promise<void> {
+  // An archive names the chat as the tab it closes; a restore prunes nothing.
   const action = isRecord(params) ? params.action : undefined;
   if (
     !isRecord(action) ||
@@ -155,7 +193,9 @@ export async function onCloudChatArchived(
   try {
     const accountId = await deps.accountId();
     if (accountId !== null) deps.pruneNotices(accountId, chatId);
-  } catch {}
+  } catch {
+    // A note left behind is bounded and only ever shown on its own turn.
+  }
 }
 
 function withTimeout<T>(
@@ -171,16 +211,31 @@ function withTimeout<T>(
   ]).finally(() => clearTimeout(timer));
 }
 
+/** Sends awaiting a receipt, per connection; older ones go first. */
 const MAX_PENDING_RECEIPTS = 100;
 
+/**
+ * Wraps a relay's web core connection so a cloud chat's send waits for
+ * {@link beforeCloudChatSend}, and an archive prunes the chat's notes. Every
+ * other frame passes through unchanged.
+ */
 export function withCloudChatSendHook(
   connection: RelayBindingConnection,
   deps: CloudChatSendHookDeps,
   timeoutMs = CLOUD_CHAT_SEND_HOOK_TIMEOUT_MS,
+  /**
+   * Notes by the send's chat and command, shared by every connection of one
+   * provider: a send whose answer was lost is settled by a receipt query
+   * that can come on a new connection.
+   */
   owed: Map<string, PendingTurnNotices> = new Map(),
 ): RelayBindingConnection {
   const allowPeer = connection.allowPeerMessageBytes?.bind(connection);
   const releaseStream = connection.releaseStream?.bind(connection);
+  // Notes are recorded when a receipt names their turn. An error leaves
+  // them: the send may have landed, and the receipt query that settles it
+  // (CAN-6273) names the turn instead.
+  /** Which owed send each request awaiting an answer is about. */
   const awaiting = new Map<string | number, string>();
   const bound = <K, V>(map: Map<K, V>, key: K, value: V): void => {
     map.set(key, value);
@@ -205,6 +260,7 @@ export function withCloudChatSendHook(
         awaiting.delete(message.id);
         if (key !== undefined && notes !== undefined) {
           const messageId = receiptMessageId(message);
+          // A refused send made no turn to note; an error may yet be settled.
           if ('result' in message) owed.delete(key);
           if (messageId !== null)
             try {
@@ -214,7 +270,9 @@ export function withCloudChatSendHook(
                 messageId,
                 notes.notices,
               );
-            } catch {}
+            } catch {
+              // A note that can't be kept never holds back the receipt.
+            }
         }
       }
       return message;
@@ -224,13 +282,10 @@ export function withCloudChatSendHook(
     close: (error) => connection.close(error),
     send: async (message: CanopyJsonRpcMessage, options) => {
       if ('method' in message && message.method === 'core.chat.message.send') {
+        // Only the sending host can resolve an agent's identity. Even checking
+        // for stale skills can republish a copy on the caller's behalf.
         if (isRecord(message.params) && 'agentSend' in message.params)
           throw agentSendFromCaller();
-        if (
-          isRecord(message.params) &&
-          ('hostSend' in message.params || 'hostAttachments' in message.params)
-        )
-          throw hostSendFromCaller();
         const margin = Math.min(CLOUD_CHAT_SEND_HOOK_MARGIN_MS, timeoutMs / 2);
         const notes = await withTimeout(
           beforeCloudChatSend(
@@ -266,6 +321,7 @@ export function withCloudChatSendHook(
   };
 }
 
+/** Main's hook dependencies, over its own web core connection and stores. */
 export function desktopCloudChatSendHookDeps(
   binding: WebCoreBindingOptions,
   clientVersion: string,
@@ -322,6 +378,7 @@ export function desktopCloudChatSendHookDeps(
   };
 }
 
+/** Gives every relay connection the hook. */
 export function withCloudChatSendHookProvider(
   provider: RelayBindingProvider,
   deps: CloudChatSendHookDeps,

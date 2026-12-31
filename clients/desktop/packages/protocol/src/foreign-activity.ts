@@ -1,5 +1,6 @@
 import type { WorkspaceContext } from './workspace-context';
 
+/** Exact operation captured before switching its visibility epoch. */
 export interface ForeignActivityTarget {
   source: 'chat' | 'pipeline' | 'script';
   operationId: string;

@@ -68,6 +68,13 @@ function sha256(raw: string): string {
 const INVALID_PLUGIN_PIN =
   'The shared Collection names a plugin version that is not valid.';
 
+/**
+ * CAN-10141 rule P1: a public Collection snapshot read as plugin reader 2.
+ * The validator drops `revision`, so each validated `claude_plugin` member
+ * takes the commit its own raw item (same index) names. A pin that doesn't
+ * read as a pinned GitHub plugin ref, names another plugin than its member,
+ * or disagrees with another pin for the same plugin refuses the update.
+ */
 export function pinnedSnapshotDocument(raw: unknown): SharedCollectionDocument {
   const document = validateSharedCollectionDocument(raw);
   const rawItems: unknown[] =
@@ -87,6 +94,8 @@ export function pinnedSnapshotDocument(raw: unknown): SharedCollectionDocument {
       rawItem.revision === undefined
     )
       return item;
+    // A pin is never dropped: only a GitHub `claude_plugin` member may carry
+    // one, and any other member that does refuses the update.
     let pinned: PinnedShareablePluginRef;
     try {
       pinned = normalizePinnedShareablePluginRef(rawItem);
@@ -120,11 +129,16 @@ export const collectionMutationPorts: CollectionMutationPorts = {
     (await readLocalCollectionSnapshot(id))?.collection ?? null,
   save: (input, guard) => saveCollectionConfig(input, undefined, guard),
   live: async (source): Promise<CollectionUpdateSnapshot> => {
+    // CAN-10141: a public link is read as plugin reader 2, because `resolve`
+    // installs each pinned member at its commit (rule P2). The scoped detail
+    // serves no pins.
     const detail = source.fromPublicShare
       ? await getPublicCollectionShareSnapshot(source.remoteId, undefined, {
           readPluginPins: true,
         })
       : await getSharedCollection(source.remoteId);
+    // The scoped endpoint includes the exact hash-covered bytes. Prefer those
+    // over any independently claimed parsed projection.
     const collection =
       'rawCollection' in detail
         ? validateSharedCollectionDocument(JSON.parse(detail.rawCollection))
@@ -187,6 +201,8 @@ export const collectionMutationPorts: CollectionMutationPorts = {
             }
           : { sourceRemoteId: skill.id }),
       });
+      // Context-aware imports re-read the source. Refuse to advance this
+      // Collection snapshot if the skill changed independently during import.
       const { readRawSkill } = await import('../skills/skill-service');
       if (sha256(await readRawSkill(imported.skillId)) !== item.contentHash)
         throw new CollectionUpdateError(
@@ -212,6 +228,8 @@ export const collectionMutationPorts: CollectionMutationPorts = {
         );
       };
       let matches = find();
+      // A collection update changes membership, not the content of an already
+      // installed GitHub skill. Keep its canonical ref and local edits intact.
       if (matches.length === 0 && item.source.type === 'github') {
         await assertCurrent();
         const installed = await installSkills(item.source.repo, [
@@ -233,6 +251,8 @@ export const collectionMutationPorts: CollectionMutationPorts = {
       return result.data;
     };
     let catalog = await readCatalog();
+    // As listed, or by its own name, as an older Collection named it
+    // (CAN-10001).
     const find = (): Array<{
       marketplace: MarketplaceInfo;
       plugin: PluginInfo;
@@ -255,6 +275,10 @@ export const collectionMutationPorts: CollectionMutationPorts = {
     if (matches.length !== 1)
       throw new Error('The exact plugin reference could not be resolved.');
     const { marketplace, plugin } = matches[0];
+    // CAN-10141 rule P2: a pinned member never takes the listing's head. It
+    // goes through the share's own install, as the deep link's does: a usable
+    // copy the person has is kept, a download takes exactly the pinned commit,
+    // and a copy only the marketplace hosts is refused.
     if (
       item.type === 'claude_plugin' &&
       item.revision !== undefined &&
@@ -282,6 +306,7 @@ export const collectionMutationPorts: CollectionMutationPorts = {
           'execution_failed',
           result.error ?? "This plugin isn't installed.",
         );
+      // A fresh install renames the listing row (CAN-10032).
       catalog = await readCatalog();
       const installed = find();
       return installed.length === 1
@@ -303,6 +328,8 @@ export const collectionMutationPorts: CollectionMutationPorts = {
     } else if (plugin.externalSource || plugin.facets.claude?.externalSource) {
       await assertCurrent();
       await installRemoteControlExternalPlugin(marketplace.id, plugin.name);
+      // A fresh install renames the listing row to the plugin's own name;
+      // Collection members name the installed row (CAN-10032).
       catalog = await readCatalog();
       const installed = find();
       if (installed.length === 1)
@@ -322,6 +349,10 @@ export const collectionMutationPorts: CollectionMutationPorts = {
     const download = source.fromPublicShare
       ? await getPublicCollectionPackage(source.remoteId, ref.digest)
       : await getCollectionPackage(source.remoteId, ref.digest);
+    // The digest from the authorized snapshot pins the package. As on the
+    // first install (`collection-handlers.ts`), its pipelineContentHash covers
+    // the bytes submitted at share time, not the share's canonical document,
+    // so it is not compared with the share's content hash (CAN-10141).
     if (download.digest !== ref.digest)
       throw new CollectionUpdateError(
         'conflict',
@@ -329,6 +360,8 @@ export const collectionMutationPorts: CollectionMutationPorts = {
       );
     const { resolveCollectionMcpRequirements } =
       await import('./collection-handlers');
+    // Only exact server/catalog identities can drive membership replacement.
+    // The name heuristic remains available for readiness warnings elsewhere.
     const mcp = await resolveCollectionMcpRequirements(
       download.manifest.environmentRequirements,
       { catalogIdOnly: true },
@@ -441,6 +474,11 @@ const PLUGIN_RESOURCE_KINDS: Partial<
   Record<PipelinePackageResource['kind'], CollectionPluginResource['kind']>
 > = { plugin_skill: 'skills', plugin_command: 'commands' };
 
+/**
+ * CAN-10146 R4: of the labels a package skipped, those only a plugin's own
+ * skills or commands carry. A label any other resource also carries (a
+ * repo-local command, an agent, a pipeline) isn't returned, so it stays.
+ */
 function pluginResourcesOf(
   resources: readonly PipelinePackageResource[],
   labels: readonly string[],
@@ -466,6 +504,15 @@ function pluginResourcesOf(
   });
 }
 
+/**
+ * The names the invocable inventory gives what an installed plugin lists
+ * (`invocable-inventory-data-root.ts`, `addClaudeLikePluginEntries` and
+ * `addCodexPluginEntries`): `/<plugin>:<skill>` and `/<command>` for Claude,
+ * `$<name>:<skill>` for Codex, native or converted from the Claude copy.
+ * Converted Codex commands take generated names and aren't matched, so their
+ * label stays. Plugins are matched by name: the resource's marketplace id is
+ * the publisher's own.
+ */
 function pluginListedLabels(plugin: PluginInfo): Set<string> {
   const labels = new Set<string>();
   const claude = plugin.facets.claude;

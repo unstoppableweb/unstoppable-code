@@ -49,6 +49,7 @@ function readBoolean(
   return typeof value === 'boolean' ? value : undefined;
 }
 
+/** SDK overage amounts are minor units of the reported currency. */
 function claudeExtraUsageMoney(extraUsage: Record<string, unknown>): {
   currency?: string;
   divisor?: number;
@@ -252,6 +253,7 @@ function parseClaudeUsageLimits(
     }));
 }
 
+/** Pure normalization of Claude's modern and legacy OAuth usage responses. */
 export function parseClaudeUsageDetails(
   body: unknown,
   rateLimitTier?: string,
@@ -390,6 +392,7 @@ function parseCodexWhamCredits(
   return remainingUsd === undefined ? undefined : { remainingUsd };
 }
 
+/** Pure normalization of the raw ChatGPT Codex `wham/usage` response. */
 export function parseCodexWhamUsage(
   body: unknown,
 ): ProviderRateLimitSnapshot[] {

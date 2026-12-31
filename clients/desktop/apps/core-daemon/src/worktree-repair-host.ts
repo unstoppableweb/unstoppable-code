@@ -27,6 +27,27 @@ import { worktreeRowFor } from '@canopy/core-runtime/node/w5/worktree-storage-ke
 import { createWorktreeDataAdmission } from '@canopy/core-runtime/node/worktree-data-admission';
 import type { CleanedWorktreeData } from './plan-detected-sources';
 
+/*
+ * The daemon's reach for `core.worktree.repair` (CAN-10303): the Git add as
+ * the caller, the branch facts and registration on the recorded Git hosts,
+ * checkout locations from the trusted records, and the files repair writes
+ * as the desktop writes them. The module reads the workspace settings and
+ * makes every decision.
+ *
+ * Every Git process the repair runs gets the request's forwarded execution
+ * (main's repository-write environment), audited as a set:
+ * - the reference checkout's `rev-parse --git-common-dir` (the source
+ *   repository's settings and root files);
+ * - the branch probe's bounded origin fetch and its local and remote ref
+ *   reads (`addBranchFacts`);
+ * - the registration read of a present checkout (`checkoutRegistered`);
+ * - `worker.git.worktree.add`, which runs every Git step of the add
+ *   (including any hooks, LFS or submodule work Git starts) with it.
+ * Nothing else in the repair runs Git: the root files, folders and rows are
+ * filesystem and W5 work.
+ */
+
+/** What the daemon's composition hands the repair module. */
 export type DaemonWorktreeRepairReach = Omit<
   W5HostedWorktreeRepairModuleOptions,
   'host' | 'getReceiptStore' | 'pathFlavor' | 'guard'
@@ -39,14 +60,19 @@ export interface DaemonWorktreeRepairInputs {
     RecordedWorkerGitHosts,
     'addBranchFacts' | 'checkoutRegistered'
   >;
+  /** The repository chain's admission, released before the add queues on it. */
   readonly serializedGuard: RuntimeInstructionGuard;
+  /** The mutation fence's admission of a worktree data key. */
   readonly admitDataKey: (key: string) => () => void;
+  /** Worktrees whose data a lifted dataCleanup hold removed. */
   readonly cleaned?: CleanedWorktreeData;
   readonly lookupWorktreeRoot: WorktreeRootLookup<string | undefined>;
+  /** The reference checkout, read with a request's forwarded Git environment. */
   readonly resolveReferenceRepoPath: (
     sourceRepoPath: string,
     environment?: GitChildEnvironment,
   ) => Promise<string>;
+  /** The daemon runtime's dispatcher, once it is up. */
   readonly instruction: (
     operation: 'worker.git.worktree.add',
     params: ReturnType<typeof WorkerGitWorktreeAddParamsSchema.parse>,
@@ -65,6 +91,7 @@ const notFound = (
     retry: { kind: 'never' },
   });
 
+/** As the desktop's `pathExists`: a folder it cannot list, or a broken link, is missing. */
 async function folderExists(path: string): Promise<boolean> {
   try {
     const entry = await stat(path);
@@ -76,6 +103,14 @@ async function folderExists(path: string): Promise<boolean> {
   }
 }
 
+/**
+ * The context a started repair's own Git reads run under: a signal the caller
+ * cannot abort, so a disconnect never stops it between effects. It drops the
+ * request's deadline, which only that signal enforced, so the serialized Git
+ * guard bounds the probe's queue wait with its own ceiling; and its dispatch
+ * id, so no Git-action cancel reaches it. It keeps the caller and its lease,
+ * which the fence admits, and the forwarded execution, Git's environment.
+ */
 function detached(context: CanopyHandlerContext): CanopyHandlerContext {
   const metadata = { ...context.metadata };
   delete metadata.deadlineAt;
@@ -106,6 +141,10 @@ export function createDaemonWorktreeRepairReach(
       storageKey,
     );
   };
+  // As the detected plans' writes (CAN-9910): the data fence admits first,
+  // and a directory repair would create is refused once the worktree's row
+  // is gone or its data was just removed, so a late repair never brings
+  // deleted data back (CAN-10303 R14).
   const dataAdmission = createWorktreeDataAdmission({
     admitKey: inputs.admitDataKey,
     worktreeExists: ({ projectId, worktreeId }) =>
@@ -116,6 +155,8 @@ export function createDaemonWorktreeRepairReach(
   return {
     lifecycle: {
       dataRoot: inputs.dataRoot,
+      // The add runs as the wire caller, with only the grant it needs: a
+      // started repair is never aborted by the caller's signal or deadline.
       workerInstruction: async (operation, params, context, grant) => {
         if (operation !== 'worker.git.worktree.add')
           throw new Error(`Worktree repair dispatches no ${operation}.`);
@@ -132,6 +173,7 @@ export function createDaemonWorktreeRepairReach(
               ...(traceparent !== undefined && { traceparent }),
               ...(tracestate !== undefined && { tracestate }),
             },
+            // Main's repository-write environment, as the in-process add uses.
             ...(context.execution !== undefined && {
               execution: context.execution,
             }),
@@ -142,6 +184,9 @@ export function createDaemonWorktreeRepairReach(
         Promise.reject(
           new Error(`Worktree repair dispatches no ${operation}.`),
         ),
+      // Runs after repair's first effects: admitted and read detached, with
+      // the fetch bounded on the write host, so the chain is never held
+      // past its timeout.
       addBranchFacts: async (target, branch, context) => {
         const scope = {
           workspaceId: target.workspaceId,
@@ -149,6 +194,8 @@ export function createDaemonWorktreeRepairReach(
           ...(target.repoId !== undefined && { repoId: target.repoId }),
         };
         const running = detached(context);
+        // Admitted as the add it decides, so a sibling's archive or Auto
+        // Delete hold passes it as it passes the add.
         const release = await inputs.serializedGuard(
           'worker.git.worktree.add',
           { scope },
@@ -160,6 +207,7 @@ export function createDaemonWorktreeRepairReach(
           release?.();
         }
       },
+      // From the records: the worktree's home, and a member at repos/<id>.
       locate: async (target) => {
         const root = await inputs.lookupWorktreeRoot(
           target.workspaceId,
@@ -187,6 +235,7 @@ export function createDaemonWorktreeRepairReach(
         sourceRepoPath,
         context.execution?.childEnvironment,
       ),
+    // One non-blocking, bounded open per read or write (regular-file-io).
     readProjectConfig: (dir) => daemonRepairProjectConfig.read(dir),
     writeProjectConfig: (dir, file) =>
       daemonRepairProjectConfig.write(dir, file),

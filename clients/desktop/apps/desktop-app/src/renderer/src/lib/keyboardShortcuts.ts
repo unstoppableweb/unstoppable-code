@@ -44,7 +44,6 @@ export type CommandId =
   | 'open-model-picker'
   | 'cycle-effort-level'
   | 'toggle-dictation'
-  | 'stash-prompt'
   | 'open-terminal'
   | 'chat-attachments'
   | 'close-chat-tab'
@@ -98,8 +97,13 @@ export interface CommandDefinition {
   shortcut?: string;
   page?: NavigationPage;
   requiresWorktree?: boolean;
+  /**
+   * When set with `requiresWorktree`, a selected cowork work entry also
+   * satisfies the requirement (the command works on both surfaces).
+   */
   allowCoworkSelection?: boolean;
   requiresActiveChatTab?: boolean;
+  /** Also requires the active tab to be a conversation, not a file. */
   requiresActiveConversationTab?: boolean;
 }
 
@@ -109,28 +113,84 @@ export interface OpenWorktreeSettingsEventDetail {
   tab: WorktreeSettingsTab;
 }
 
+interface SearchableCommandDefinition {
+  title: string;
+  subtitle?: string;
+  category: CommandCategory;
+  keywords: string[];
+}
+
 export const OPEN_WORKTREE_SETTINGS_EVENT = 'canopy:open-worktree-settings';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Structural `Node` check, for callers that need to pass a target to
+ * `Node.contains()`. Same realm caveat as {@link hasClosestMethod}: nodes from
+ * a popped-out panel window are not `instanceof` the main realm's `Node`.
+ */
 export function isNodeTarget(value: EventTarget | null): value is Node {
   return isRecord(value) && typeof value.nodeType === 'number';
 }
 
+function normalizeQueryValue(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+function matchesCommandQuery(
+  command: SearchableCommandDefinition,
+  normalizedQuery: string,
+): boolean {
+  if (normalizedQuery.length === 0) {
+    return true;
+  }
+
+  const parts = [
+    command.title,
+    command.subtitle ?? '',
+    command.category,
+    ...command.keywords,
+  ];
+
+  return parts.some((part) =>
+    normalizeQueryValue(part).includes(normalizedQuery),
+  );
+}
+
+/**
+ * Names the Windows/Linux alternate tab-cycling chord in a command subtitle
+ * (`. Ctrl PageDown also works`). macOS has no alternate, so it adds nothing.
+ */
 function tabCycleAlternateHint(
   id: 'panel-select-next-tab-alternate' | 'panel-select-previous-tab-alternate',
 ): string {
   return isMacPlatform() ? '' : `. ${formatShortcutHint(id)} also works`;
 }
 
+/**
+ * Picks a display string by platform, for a chord that is not in the shared
+ * shortcut registry (a user-recorded or reserved accelerator). Bindings the
+ * app owns read their keys from `@canopy/ui-shared/lib/shortcuts` instead,
+ * so every hint spells them the same way.
+ */
 export function formatShortcut(mac: string, other: string): string {
   return isMacPlatform() ? mac : other;
 }
 
+/**
+ * Hold ⌃M to dictate into the composer on screen; a quick tap keeps it
+ * listening until the next tap.
+ */
 export const DICTATION_SHORTCUT_LABEL = formatShortcutHint('toggle-dictation');
 
+/**
+ * Control+M on every platform (Control, not ⌘, on macOS, and free on both:
+ * ⌘⇧D, the obvious "dictate" letter, already splits panels down, which is
+ * Ctrl+Shift+D on Windows). Matched by physical `code` so layouts that move M
+ * still bind the same key.
+ */
 export function isDictationShortcutEvent(event: ShortcutEventLike): boolean {
   return (
     !event.isComposing &&
@@ -142,6 +202,24 @@ export function isDictationShortcutEvent(event: ShortcutEventLike): boolean {
   );
 }
 
+/**
+ * Alt-bearing chord matched by physical key `code` rather than `key`
+ * (ECW-7984 follow-up: ⌥W workspace picker, ⌥M model picker, ⌥T effort
+ * level).
+ *
+ * `isShortcutEvent` deliberately refuses Option+<letter> — see its comment:
+ * on macOS Option composes a special character, so `event.key` arrives as
+ * `∑`/`µ`/`†` rather than the letter. `event.code` stays `KeyW`/`KeyM`/`KeyT`
+ * on every platform and layout-independent, which makes it the only stable
+ * way to bind an Alt+letter chord.
+ *
+ * `primary` selects the platform's app modifier (Cmd on macOS, Ctrl
+ * elsewhere), matching `isShortcutEvent`. Default `false` = a bare-Option
+ * chord, which never collides with the Cmd-based app chords or the ⌘⌥ panel
+ * bindings. No production chord passes `primary: true` today — it exists so a
+ * ⌘⌥ letter chord (the deferred ⌘⌥B right-panel toggle) can be added without
+ * rediscovering the composition rule; it is covered by unit tests.
+ */
 export function isAltCodeShortcutEvent(
   event: ShortcutEventLike,
   code: string,
@@ -168,6 +246,10 @@ export function isAltCodeShortcutEvent(
     : event.ctrlKey && !event.metaKey;
 }
 
+/**
+ * Platform-correct browser-history chord: Cmd+Arrow on macOS, or either
+ * Ctrl+Arrow / plain Alt+Arrow on Windows and Linux.
+ */
 export function isBrowserHistoryShortcutEvent(
   event: ShortcutEventLike,
   key: 'ArrowLeft' | 'ArrowRight',
@@ -196,6 +278,15 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
+/**
+ * True when something other than app navigation owns a Back/Forward chord
+ * (CAN-9059): a focused handler already took it (`defaultPrevented`, such as
+ * a question card stepping on Alt+Left), or the focus is a control that owns
+ * arrow keys itself (text fields and selects move the caret; a terminal has
+ * its own word motion). Both the main window and the docked Orchestrator
+ * page check this before acting on the chord. Their window listeners run in
+ * the bubble phase, so in-page handlers run first.
+ */
 export function isHistoryChordClaimed(event: {
   readonly defaultPrevented?: boolean;
   readonly target: EventTarget | null;
@@ -208,6 +299,7 @@ export function isHistoryChordClaimed(event: {
 }
 
 export { isTerminalTarget };
+// Shared with the web shell through the find bar's shortcut router.
 export {
   hasClosestMethod,
   isBehindModal,
@@ -219,12 +311,31 @@ export {
   type ShortcutEventLike,
 } from '@canopy/ui-app/find';
 
+/**
+ * True when the event target sits inside the in-app browser surface's React
+ * chrome (tab strip, address bar, inspector — everything under
+ * `BrowserPanelSurface`, which carries `data-browser-surface`). Used by the
+ * context-aware shortcut routing (ECW-7984): browser-owned chords (⌘T new
+ * browser tab, ⌘L focus address bar, ⌘←/⌘→ history) fire for browser-chrome
+ * focus. Keydowns inside the NATIVE page never reach the renderer; the main
+ * process routes those (`main/browser/browser-shortcuts.ts`).
+ */
 export function isBrowserSurfaceTarget(target: EventTarget | null): boolean {
   if (!hasClosestMethod(target)) {
     return false;
   }
 
   return target.closest('[data-browser-surface]') !== null;
+}
+
+export function filterCommandDefinitions<T extends SearchableCommandDefinition>(
+  commands: T[],
+  query: string,
+): T[] {
+  const normalizedQuery = normalizeQueryValue(query);
+  return commands.filter((command) =>
+    matchesCommandQuery(command, normalizedQuery),
+  );
 }
 
 export function isOpenWorktreeSettingsEventDetail(
@@ -412,18 +523,6 @@ export const COMMAND_DEFINITIONS: CommandDefinition[] = [
     category: 'chat',
     keywords: ['voice', 'dictation', 'dictate', 'microphone', 'speech'],
     shortcut: DICTATION_SHORTCUT_LABEL,
-  },
-  {
-    id: 'stash-prompt',
-    title: 'Stash or restore draft',
-    subtitle:
-      'Park the draft to restore later; in an empty composer, bring one back',
-    category: 'chat',
-    keywords: ['stash', 'draft', 'park', 'save', 'restore', 'prompt'],
-    shortcut: formatShortcutHint('stash-prompt'),
-    requiresWorktree: true,
-    allowCoworkSelection: true,
-    requiresActiveConversationTab: true,
   },
   {
     id: 'open-terminal',
@@ -673,6 +772,11 @@ export const COMMAND_DEFINITIONS: CommandDefinition[] = [
     keywords: ['hooks', 'worktree', 'settings', 'automation'],
     requiresWorktree: true,
   },
+  // Panel-grid operations (doc 12 §1). All dispatch through the panel layout
+  // store against the ACTIVE group of the selected worktree's layout; the run
+  // implementations and availability predicates live in
+  // `lib/panels/commands.ts` (one definition, consumed by the palette and the
+  // global shortcuts).
   {
     id: 'panel-split-right',
     title: 'Split panel right',

@@ -5,9 +5,14 @@ export interface InvocationToken {
   value: string;
   before: string;
   after: string;
+  /** UTF-16 code-unit offset of `value` in the scanned text. */
   start: number;
 }
 
+/**
+ * The context the path heuristics read. A token synthesized from structured
+ * data (a frontmatter declaration) has no position in any text.
+ */
 export type InvocationTokenContext = Pick<
   InvocationToken,
   'value' | 'before' | 'after'
@@ -56,19 +61,37 @@ export function isExplicitPathInvocationToken(
   return ['/', '=', '.', '~'].includes(token.before);
 }
 
+/**
+ * A possible pipeline reference in free text. Pipelines can't use the `/name`
+ * syntax: an agent reads the prompt, and a slash token reads as a skill.
+ */
 export interface PipelineReferenceToken {
+  /** `uuid`: shaped like a pipeline id. `name`: an exact pipeline name. */
   kind: 'uuid' | 'name';
+  /** The exact slice of the text, so a span can be checked and rewritten. */
   text: string;
+  /** UTF-16 code-unit offset of `text` in the scanned text. */
   start: number;
 }
 
+// Word-bounded on both sides: a hex run glued to letters, digits, `_` or `-`
+// is part of a longer identifier, not a pipeline id.
 const UUID_REFERENCE_PATTERN =
   /(?<![A-Za-z0-9_-])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![A-Za-z0-9_-])/gi;
 
+// Only syntax characters: a `u`-flag pattern rejects identity escapes such
+// as `\-`.
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 }
 
+/**
+ * Pipeline references in `text`: every UUID-shaped token (case-insensitive)
+ * and every exact, case-sensitive, whole-word occurrence of one of `names`.
+ * A name only matches where it is not glued to a letter, digit or `_`, so
+ * "Deploy" does not match inside "Deployment". With no names, only UUIDs are
+ * returned. Results are ordered by offset, UUIDs before names at one offset.
+ */
 export function extractPipelineReferenceTokens(
   text: string,
   names: readonly string[],

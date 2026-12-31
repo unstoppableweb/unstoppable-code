@@ -15,18 +15,25 @@ import type {
   DelegationTranscriptReceiptIdentity,
 } from './transcript-port';
 
+/** E5: infrastructure failures are never fitted as admission receipts. */
 export type ReceiptNotAdmittedCause =
   | 'lookup'
   | 'append'
   | 'pre_write'
   | 'uncertain_commit';
 
+/**
+ * E5: no admission is acknowledged and no new execution is dispatched. An
+ * uncertain commit may already be durable, so it needs E1 recovery and is not
+ * proof of canonical absence.
+ */
 export interface ReceiptNotAdmitted {
   readonly kind: 'not_admitted';
   readonly cause: ReceiptNotAdmittedCause;
   readonly code?: DelegationTranscriptPortErrorCode;
 }
 
+/** E5: construct an infrastructure result without inventing a receipt. */
 export function receiptNotAdmitted(
   cause: ReceiptNotAdmittedCause,
   code?: DelegationTranscriptPortErrorCode,
@@ -59,6 +66,7 @@ function thrownPortCode(
   }
 }
 
+/** E4/E5: only a structured not_found establishes absence; throws never do. */
 export function classifyRegistryLookup(
   read:
     | DelegationTranscriptPortResult<DelegationTranscriptReceiptEntry>
@@ -75,11 +83,13 @@ export function classifyRegistryLookup(
     : receiptNotAdmitted('lookup', read.error.code);
 }
 
+/** E2: candidate-local receipts required by the strict v3 relationships. */
 export interface ReceiptPins {
   readonly operationalKey?: string;
   readonly resumeWitnessKey?: string;
 }
 
+/** E2/B8: pin the operational control and latest successful-ack fence witness. */
 export function receiptPins(candidate: StoredDelegationV3): ReceiptPins {
   const { commandReceipts, stopReceipts, activeStop, stopFence } =
     candidate.receipts;
@@ -110,8 +120,10 @@ export function receiptPins(candidate: StoredDelegationV3): ReceiptPins {
   };
 }
 
+/** E2: only command and stop-alias windows participate in rollover. */
 export type ReceiptWindowEntry = V3CommandReceiptEntry | V3StopReceiptEntry;
 
+/** E2/B10: select the first eligible, byte-identical prior-durable entry. */
 export function selectReceiptEvictee(
   priorWindow: readonly ReceiptWindowEntry[],
   candidateWindow: readonly ReceiptWindowEntry[],
@@ -139,16 +151,19 @@ export function selectReceiptEvictee(
   return index < 0 ? undefined : index;
 }
 
+/** E3: command admission intent uses operation identity and its immutable key. */
 export type ReceiptControlIdentity = Pick<
   StoredDelegationV3Control,
   'operationId' | 'key'
 >;
 
+/** E3: a decision for one incoming control, preserving incoming order. */
 export interface ReceiptFitPlan {
   readonly control: ReceiptControlIdentity;
   readonly kind: 'fit' | 'finalize' | 'archived';
 }
 
+/** E3: transaction-local intent; stop aliases use their direct producers instead. */
 export function planReceiptFits(input: {
   readonly priorWindowKeys: readonly string[];
   readonly priorControl?: ReceiptControlIdentity;
@@ -171,6 +186,7 @@ export function planReceiptFits(input: {
   });
 }
 
+/** E6: broker-scoped, non-reentrant serialization of chat receipt identities. */
 export interface ChatReceiptLock {
   run<T>(
     identity: DelegationTranscriptReceiptIdentity,
@@ -184,6 +200,7 @@ function receiptIdentityKey(
   return JSON.stringify([identity.chatId, identity.receiptKind, identity.key]);
 }
 
+/** E6: serialize independent callers, rejecting nested ownership rather than deadlocking. */
 export function createChatReceiptLock(): ChatReceiptLock {
   const tails = new Map<string, Promise<void>>();
   const context = new AsyncLocalStorage<
@@ -218,6 +235,11 @@ export function createChatReceiptLock(): ChatReceiptLock {
   };
 }
 
+/**
+ * E1: archive before removing; callers validate the projected record before
+ * append. Precondition: a prior window of at most 64 entries, and a candidate
+ * that keeps them (finals aside) plus at most one new receipt.
+ */
 export async function rollOverReceipt<Entry extends ReceiptWindowEntry>(input: {
   readonly priorWindow: readonly Entry[];
   readonly candidateWindow: readonly Entry[];
@@ -264,6 +286,7 @@ export async function rollOverReceipt<Entry extends ReceiptWindowEntry>(input: {
   };
 }
 
+/** E1/B9: restart-scoped mutation barriers and chat-key reservations, never mutexes. */
 export class ReceiptQuarantine {
   private readonly delegations = new Set<string>();
   private readonly reservations = new Set<string>();
@@ -276,6 +299,7 @@ export class ReceiptQuarantine {
     return this.delegations.has(delegationId);
   }
 
+  /** B2b only: a successful canonical reaffirm does not release reservations. */
   clearAfterOutboxReaffirm(delegationId: string): void {
     this.delegations.delete(delegationId);
   }
@@ -289,6 +313,7 @@ export class ReceiptQuarantine {
   }
 }
 
+/** E9: callers pass only admission and first-resolution times, never replay or archival times. */
 export function foldReceiptActivity(
   lastActivityAt: number,
   eventTimes: readonly number[],
@@ -299,6 +324,11 @@ export function foldReceiptActivity(
   );
 }
 
+/**
+ * E6: S1 implements updateAsync privately in broker.ts on the shared writes[id]
+ * chain. Check quarantine after acquiring that chain and before prepare. No
+ * nested update/updateAsync, chat-key lock acquisition, or D1 handoff in prepare.
+ */
 export interface AsyncRecordTransaction {
   updateAsync(
     id: string,

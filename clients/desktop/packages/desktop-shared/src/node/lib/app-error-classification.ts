@@ -14,6 +14,7 @@ function property(value: unknown, key: string): unknown {
   }
 }
 
+/** Require actual system diagnostics, not an arbitrary product `code`. */
 export function systemAppErrorCode(value: unknown): AppErrorCode | undefined {
   try {
     if (
@@ -56,6 +57,7 @@ export function systemAppErrorCode(value: unknown): AppErrorCode | undefined {
   }
 }
 
+/** Traverse only bounded causes; preserve the original object and all fields. */
 export function classifySystemError<Value>(error: Value): Value {
   const seen = new Set<unknown>();
   let current: unknown = error;
@@ -83,6 +85,7 @@ export function retryAtFromDelay(value: unknown): number | undefined {
     : undefined;
 }
 
+/** Called only around an actual fetch; ordinary TypeErrors stay defects. */
 export function classifyFetchFailure<Value>(
   failure: unknown,
   error: Value,
@@ -93,6 +96,8 @@ export function classifyFetchFailure<Value>(
     let classification: AppErrorCode | undefined;
     for (let depth = 0; depth <= 4 && !seen.has(current); depth++) {
       seen.add(current);
+      // A wrapped cancellation still wins over transport evidence and the
+      // fetch TypeError fallback, just as in classifySystemError.
       if (
         property(current, 'name') === 'AbortError' ||
         property(current, 'code') === 'ABORT_ERR'
@@ -113,6 +118,8 @@ export function classifyFetchFailure<Value>(
       )
     )
       return classifyError(error, 'external.offline');
-  } catch {}
+  } catch {
+    /* Unusable evidence is not an external classification. */
+  }
   return error;
 }

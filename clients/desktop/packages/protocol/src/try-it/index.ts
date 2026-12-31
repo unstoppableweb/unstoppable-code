@@ -1,25 +1,34 @@
+/** Catalog identity survives until an installed runtime reference is available. */
 export interface TryItCapability {
   kind: 'plugin' | 'mcp' | 'skill';
+  /** Full marketplace/source/share identity, never a display name. */
   sourceId: string;
+  /** Stable entry key within that source. */
   catalogId: string;
   name: string;
 }
 
+/** Recoverable launch state. Persist per account AND capability, before handoff. */
 export interface TryItLaunch {
   version: 1;
   accountId: string;
   requestId: string;
   capability: TryItCapability;
+  /** Caller-minted id reused by create retries; never infer deletion from a cache miss. */
   chatId: string;
   prompt: string;
   destination: 'cloud' | 'standalone';
+  /** Only an acknowledged submission advances to completed. Uncertain responses stay pending. */
   status: 'pending' | 'completed';
 }
 
 export const MAX_TRY_IT_CAPABILITIES = 200;
 
+/** `sourceId` of a curated MCP catalog entry; `catalogId` is its catalog key. */
 export const CURATED_MCP_TRY_IT_SOURCE_ID = 'curated-mcp';
+/** `sourceId` of a device-local MCP server; `catalogId` is its server id. */
 export const LOCAL_MCP_TRY_IT_SOURCE_ID = 'local-mcp';
+/** `sourceId` of an uncurated account MCP connection; `catalogId` is its server key. */
 export const ACCOUNT_MCP_TRY_IT_SOURCE_ID = 'account-mcp';
 
 export function isTryItCapability(value: unknown): value is TryItCapability {
@@ -57,6 +66,7 @@ export function isTryItCapabilityArray(
   );
 }
 
+/** Tuple serialization avoids separator collisions and cross-account reuse. */
 export function buildTryItCapabilityKey(
   accountId: string,
   capability: TryItCapability,
@@ -91,6 +101,10 @@ export function normalizeTryItCapabilities(
 export function resolveDetailPrimaryCta(input: {
   account: 'loading' | 'guest' | 'signed-in';
   installation: 'loading' | 'pending' | 'installed' | 'not-installed';
+  /**
+   * Whether the supported harness facts have resolved. Missing harness setup
+   * must retain the Try it launch; it does not change installation state.
+   */
   runtime?: 'loading' | 'ready' | 'setup-required';
 }): 'try' | 'install' | 'pending' {
   if (
@@ -105,8 +119,13 @@ export function resolveDetailPrimaryCta(input: {
   return 'try';
 }
 
+/** Fallback Try it prompts stay one short sentence. */
 export const TRY_IT_PROMPT_MAX_LENGTH = 140;
 
+/**
+ * Task verbs a capability description commonly opens with. Third-person,
+ * `-ies`, and gerund forms are matched against these bases.
+ */
 const TASK_VERBS = [
   'access',
   'add',
@@ -191,6 +210,7 @@ const TASK_VERBS = [
   'write',
 ];
 
+/** Setup verbs say how a capability is wired, not what to try with it. */
 const SETUP_VERBS = ['connect', 'integrate', 'link', 'sync'];
 
 const DANGLING_WORDS = new Set([
@@ -231,6 +251,7 @@ function verbBase(word: string): string | null {
   return null;
 }
 
+/** First sentence of the first paragraph, as plain text. */
 function firstSentence(description: string): string {
   const paragraph =
     description
@@ -245,6 +266,7 @@ function firstSentence(description: string): string {
   return plain.split(/(?<=[.!?])\s/)[0]?.replace(/[.!?\s]+$/, '') ?? '';
 }
 
+/** Cuts a phrase at its first subordinate clause and swaps in first person. */
 function taskClause(phrase: string): string {
   return phrase
     .split(
@@ -255,11 +277,14 @@ function taskClause(phrase: string): string {
     .trim();
 }
 
+/** A verb phrase as an imperative, or `null` when it does not open with one. */
 function imperative(phrase: string, allowSetup = false): string | null {
   const [first, ...rest] = phrase.split(' ');
   const base = first ? verbBase(first) : null;
   if (!first || !base || (!allowSetup && SETUP_VERBS.includes(base)))
     return null;
+  // `Summarizes PRs and drafts replies`: verbs listed after a third-person
+  // opener are third-person too, so they take the imperative as well.
   const thirdPerson = first.toLowerCase() !== base;
   const words = rest.map((word, index) => {
     const previous = rest[index - 1] ?? '';
@@ -291,6 +316,10 @@ function fitTask(prefix: string, task: string): string | null {
   return null;
 }
 
+/**
+ * A short, runnable example task built from a description's opening
+ * sentence: never the description itself.
+ */
 function exampleTask(name: string, description: string): string | null {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const sentence = firstSentence(description);
@@ -318,6 +347,8 @@ function exampleTask(name: string, description: string): string | null {
     .replace(/^(?:helps|lets)\s+/i, '')
     .replace(/^(?:used to|designed to|built to|a way to|to|for)\s+/i, '');
   const prefix = `Using ${name}, `;
+  // `X connects your notes so your assistant can pull context`: the purpose
+  // clause is the task, the opening verb only names the wiring.
   const purpose =
     /\b(?:so(?:\s+that)?|letting|allowing)\s+(?:you|users|claude|codex|agents?|(?:your|the)\s+(?:agent|assistant|ai))\s+(?:can\s+|to\s+)?(.+)$/i.exec(
       subject,
@@ -356,15 +387,24 @@ export function buildTryItPrompt(input: {
   );
 }
 
+/** Harnesses a Try it chat can run on, in fallback order. */
 export const TRY_IT_HARNESSES = ['claude', 'codex', 'cursor'] as const;
 export type TryItHarness = (typeof TRY_IT_HARNESSES)[number];
 
 export interface TryItHarnessOption {
   harness: TryItHarness;
+  /** The capability runs on this harness (the detail page's Harness rows). */
   supported: boolean;
+  /** This viewer can start a chat on it now. */
   available: boolean;
 }
 
+/**
+ * The harness a Try it chat starts on: the viewer's default when the
+ * capability runs there, else the first supported, available harness in
+ * `options` order. `null` means setup is required; never start a chat on an
+ * unsupported harness.
+ */
 export function resolveTryItHarness(input: {
   preferred: TryItHarness | null;
   options: readonly TryItHarnessOption[];
@@ -379,14 +419,21 @@ export function resolveTryItHarness(input: {
   );
 }
 
+/** The catalog fields `resolveTryItModelId` reads from a model row. */
 export interface TryItModelOption {
   id: string;
   provider: string;
+  /** Execution harness; a native row runs on its provider. */
   harness?: string;
   available: boolean;
   libraryEligibility?: 'available' | 'locked';
 }
 
+/**
+ * The model to pin so a Try it chat runs on a supported harness, by the
+ * `resolveTryItHarness` rule over a host's model catalog. `undefined` keeps
+ * `currentModelId`: it is supported, or nothing supported can run.
+ */
 export function resolveTryItModelId(input: {
   models: readonly TryItModelOption[];
   currentModelId: string | undefined;
@@ -421,6 +468,7 @@ export function resolveTryItModelId(input: {
   return usable.find((option) => harnessOf(option) === chosen)?.id;
 }
 
+/** Legacy skill helper signature, shared with the public-share adapter. */
 export function buildSkillStarterPrompt(input: {
   name: string;
   description: string;

@@ -1,3 +1,8 @@
+/**
+ * `@canopy/ui-app/cost`: the shared observed-cost views. Hosts pass a
+ * `CostClient`, a `CostNavigator` and the scope; the views gate themselves
+ * on the host's `costInsights` capability and never branch on the host.
+ */
 export {
   COST_UNAVAILABLE_COPY,
   CostUnavailableState,

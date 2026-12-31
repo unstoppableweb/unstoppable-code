@@ -39,7 +39,7 @@ export function BrowserRecordingPanel({
     }
     setBusy(true);
     try {
-      await stageBrowserRecording(browserId, recording);
+      await stageBrowserRecording(recording);
     } finally {
       setBusy(false);
     }

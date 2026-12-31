@@ -36,7 +36,9 @@ let latestScan:
   | undefined;
 let checkedAt = 0;
 let generation = 0;
+/** Bumped by a turn that saw catalog drift; a running probe must not hide it. */
 let staleEpoch = 0;
+/** One discovery, including its per-model probes, never outlives this. */
 const DISCOVERY_DEADLINE_MS = 60_000;
 const CATALOG_FRESHNESS_MS = 15_000;
 
@@ -67,6 +69,7 @@ async function publishDiscovery(): Promise<void> {
   }
 }
 
+/** An explicitly saved Google default can start discovery on a cold catalog. */
 export function ensureAntigravityDefaultAvailability(): Promise<boolean> {
   const startedGeneration = generation;
   if (defaultDiscovery?.generation === startedGeneration)
@@ -94,6 +97,7 @@ export function ensureAntigravityDefaultAvailability(): Promise<boolean> {
   return promise;
 }
 
+/** A pending send follows the current connection within one discovery deadline. */
 export async function resolveCurrentAntigravityDefaultAvailability(): Promise<boolean> {
   const deadline = Date.now() + DISCOVERY_DEADLINE_MS;
   while (Date.now() < deadline) {
@@ -102,12 +106,15 @@ export async function resolveCurrentAntigravityDefaultAvailability(): Promise<bo
       ensureAntigravityDefaultAvailability(),
       deadline - Date.now(),
     );
+    // An unreadable preference fences old scans and marks the new generation
+    // unavailable. That settles this send; the next lookup can read it again.
     if (result === null || available === false) return false;
     if (startedGeneration === generation) return result;
   }
   return false;
 }
 
+/** Explicit provider discovery only; importing this module never starts Google. */
 export async function refreshAntigravityModels(options?: {
   recheck?: boolean;
 }): Promise<boolean> {
@@ -121,6 +128,7 @@ export async function checkAntigravityModels({
   const previousDiscovery = peekAntigravityDiscovery();
   const scanAtStart = latestScan;
   const wasRunning = scanAtStart?.running === true;
+  // Even reading the saved connection setting can outlast the worker's wait.
   if (recheck) {
     if (scanAtStart?.running) scanAtStart.requestedRefresh = true;
     else beginDiscovery();
@@ -128,6 +136,8 @@ export async function checkAntigravityModels({
   const enabled = await readAntigravityConnectionEnabled();
   if (mine !== generation) return { available: false, signIn: 'unknown' };
   if (enabled !== true) {
+    // An unreadable setting blocks launches. Only a saved disconnect or a
+    // disabled harness withdraws a previously confirmed Google connection.
     const signIn =
       enabled === undefined && peekAntigravitySignIn() === 'connected'
         ? 'connected'
@@ -143,6 +153,8 @@ export async function checkAntigravityModels({
     if (changed) void publishDiscovery();
     return { available: false, signIn };
   }
+  // The preference read may outlast a scan or overlap it from start to finish.
+  // Reuse its result only after checking the current connection and generation.
   const scan = wasRunning ? scanAtStart : latestScan;
   if (scan && (scan.running || wasRunning || scan !== scanAtStart)) {
     if (recheck) scan.requestedRefresh = true;
@@ -155,6 +167,8 @@ export async function checkAntigravityModels({
   const previousSignIn = peekAntigravitySignIn();
   const previousEntries = getAntigravityModelEntries();
   const staleAtStart = staleEpoch;
+  // Created outside the probe so a deadline or supersession abort cancels
+  // the remote daemon scan and still counts as transient below.
   const scanController = new AbortController();
   const deadline = AbortSignal.timeout(DISCOVERY_DEADLINE_MS);
   const scanSignal = AbortSignal.any([scanController.signal, deadline]);
@@ -189,6 +203,7 @@ export async function checkAntigravityModels({
       setAntigravityDiscovery('ready');
       return result.available;
     }
+    // Inconclusive / auth-required / failure from daemon.
     setAntigravityDiscovery('inconclusive');
     const requiresAuth = result.signIn === 'required';
     const transient =
@@ -225,6 +240,7 @@ export async function checkAntigravityModels({
       if (mine === generation && !kept) {
         available = false;
         initAntigravityModels([]);
+        // A failed read is "could not check", never a sign-out.
         setAntigravityAccount({
           status: 'unavailable',
           updatedAt: new Date().toISOString(),
@@ -248,6 +264,8 @@ export async function checkAntigravityModels({
       const finished = latestScan;
       if (mine !== generation || finished?.result !== probe) return;
       finished.running = false;
+      // The worker can stop waiting before the native session settles.
+      // Publish from discovery so attached clients still see its result.
       if (
         previousSignIn !== peekAntigravitySignIn() ||
         !isDeepStrictEqual(previousEntries, getAntigravityModelEntries())
@@ -257,6 +275,8 @@ export async function checkAntigravityModels({
         finished.requestedRefresh ||
         previousDiscovery !== peekAntigravityDiscovery()
       ) {
+        // A controller may have received a timeout while this scan was still
+        // running. Let it clear that warning even if the models stayed equal.
         void import('../models/model-registry')
           .then(({ broadcastModelRegistryUpdated }) =>
             broadcastModelRegistryUpdated(),
@@ -268,6 +288,8 @@ export async function checkAntigravityModels({
             ),
           );
       }
+      // A turn that marked the catalog stale during this probe still forces
+      // the next probe to rediscover.
       if (staleEpoch === staleAtStart) checkedAt = Date.now();
     });
   latestScan = {
@@ -287,6 +309,15 @@ function beginDiscovery(): void {
   }
 }
 
+/**
+ * The Usage surfaces' explicit account read. The plan label is only kept in
+ * memory and only discovery writes it, so after a restart nothing shows it
+ * until something rediscovers. This runs that discovery once per launch or
+ * invalidation (sign-in and disconnect clear the label). A read
+ * that failed is not retried here: the card points at Refresh models in
+ * Settings for that, so a Usage visit never reopens Google repeatedly. It
+ * never starts Google when no CLI is installed.
+ */
 export async function refreshAntigravityAccount(): Promise<void> {
   if (peekAntigravityAccount() !== undefined) return;
   if (!(await antigravityRuntimeStatus()).installed) return;
@@ -300,6 +331,12 @@ function isTransientDiscoveryFailure(error: unknown): boolean {
   );
 }
 
+/**
+ * A turn found a model or level the catalog showed but the runtime no longer
+ * offers. Entries stay published, and the next availability probe
+ * rediscovers instead of using the 15-second cache. A transient rediscovery
+ * failure keeps the last good entries.
+ */
 export function markAntigravityCatalogStale(): void {
   staleEpoch += 1;
   checkedAt = 0;

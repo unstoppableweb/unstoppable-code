@@ -1,11 +1,13 @@
 import type { CSSProperties, JSX, ReactNode } from 'react';
 
+// The hole is 112px across (h-28) in a 192px disc: transparent out to 56px.
 const DONUT_HOLE = 'radial-gradient(circle, transparent 56px, black 56.5px)';
 const DONUT_HOLE_MASK: CSSProperties = {
   maskImage: DONUT_HOLE,
   WebkitMaskImage: DONUT_HOLE,
 };
 
+/** A compact usage donut with room for a total and label at its center. */
 export function ActivityDonut({
   gradient,
   children,
@@ -15,6 +17,7 @@ export function ActivityDonut({
 }): JSX.Element {
   return (
     <div className="relative mx-auto grid h-48 w-48 place-items-center">
+      {/* The ring is masked, not covered, so the hole shows what is behind. */}
       <div
         aria-hidden="true"
         className="absolute inset-0 rounded-full"
@@ -27,6 +30,7 @@ export function ActivityDonut({
   );
 }
 
+/** Matches the segment color in a chart's summary or legend. */
 export function ActivitySwatch({
   color,
   size = 'legend',

@@ -37,6 +37,13 @@ import {
   type DaemonEgressPolicy,
 } from './egress-policy';
 
+/*
+ * Daemon-side pinned OpenCode runtime verification and ACP model/account
+ * discovery probe (CAN-9909). Self-contained on Node built-ins plus
+ * `@canopy/protocol` so `apps/core-daemon` stays free of new
+ * `@canopy/desktop-shared` or `@canopy/execution-engine` closure additions.
+ */
+
 export interface OpenCodePinnedArtifact {
   readonly version: string;
   readonly url: string;
@@ -207,6 +214,10 @@ function sameFile(a: ExecutableIdentity, b: ExecutableIdentity): boolean {
   );
 }
 
+/**
+ * Check the open file and the named executable across the streaming hash.
+ * Mirrors `@canopy/desktop-shared/node/managed-runtime/verification`.
+ */
 export async function verifyPinnedOpenCodeExecutable(
   file: string,
   expectedSha256: string,
@@ -438,6 +449,10 @@ async function assertAuthConfigSafe(
   validateAuthJson(source);
 }
 
+/**
+ * Strips `//` line comments, `/* ... *\/` block comments, and trailing commas
+ * outside JSON strings, then parses with `JSON.parse`.
+ */
 export function parseJsoncDocument(source: string): unknown {
   let stripped = '';
   let inString = false;
@@ -488,6 +503,7 @@ export function parseJsoncDocument(source: string): unknown {
     i += 1;
   }
 
+  // Remove trailing commas before `}` or `]` outside strings.
   let cleaned = '';
   inString = false;
   i = 0;
@@ -576,7 +592,7 @@ function mergeProviderSettings(previous: unknown, next: unknown): unknown {
   );
 }
 
-export async function readProviderConfig(
+async function readProviderConfig(
   env: Readonly<Record<string, string | undefined>>,
   os: PlatformOperatingSystem,
 ): Promise<Record<string, unknown>> {
@@ -777,18 +793,6 @@ function toOpenCodeModelId(raw: string): string {
     throw new Error('Invalid OpenCode model.');
   }
   return id;
-}
-
-export function isOpenCodeModelId(id: string): boolean {
-  if (!id.startsWith(MODEL_PREFIX)) return false;
-  try {
-    return (
-      toOpenCodeModelId(decodeURIComponent(id.slice(MODEL_PREFIX.length))) ===
-      id
-    );
-  } catch {
-    return false;
-  }
 }
 
 export function parseOpenCodeModelsFromConfig(
@@ -1168,7 +1172,9 @@ async function createDiscoveryHookTransport(): Promise<DiscoveryHookTransport> {
           respond(res, 200, 'allow');
           return;
         }
-      } catch {}
+      } catch {
+        // Deny malformed payloads.
+      }
       respond(res, 200, 'deny');
     });
     req.on('error', () => {
@@ -1277,12 +1283,16 @@ function terminateChildTree(
       killer.once('error', () => {
         try {
           process.kill(pid, 'SIGKILL');
-        } catch {}
+        } catch {
+          // Already exited.
+        }
       });
     } catch {
       try {
         process.kill(pid, 'SIGKILL');
-      } catch {}
+      } catch {
+        // Already exited.
+      }
     }
     return;
   }
@@ -1291,7 +1301,9 @@ function terminateChildTree(
   } catch {
     try {
       process.kill(pid, signal);
-    } catch {}
+    } catch {
+      // Already exited.
+    }
   }
 }
 
@@ -1308,9 +1320,12 @@ async function stopChildProcess(
         child.kill('SIGKILL');
       return;
     }
+    // A descendant can outlive a closed stdio pipe or the group leader.
     try {
       process.kill(-pid, 'SIGKILL');
-    } catch {}
+    } catch {
+      /* Group already gone. */
+    }
   };
   if (child.exitCode !== null || child.signalCode !== null) {
     killGroup();
@@ -1354,7 +1369,7 @@ async function cleanupScratchDirectory(dir: string): Promise<void> {
   }
 }
 
-export function buildOpenCodeChildEnv(
+function buildBaseChildEnv(
   environment: Readonly<Record<string, string | undefined>>,
   egressPolicy: DaemonEgressPolicy,
 ): NodeJS.ProcessEnv {
@@ -1438,6 +1453,7 @@ function createAcpSessionClient(child: ChildProcess): AcpSessionClient {
       return;
     }
     if (!isRecord(message)) return;
+    // Respond to agent-initiated permission requests with cancelled (deny-all).
     if (
       typeof message.method === 'string' &&
       (typeof message.id === 'number' || typeof message.id === 'string')
@@ -1514,6 +1530,12 @@ export interface OpenCodeModelsProbeResult {
   readonly accounts: CoreOpenCodeAccountSnapshot;
 }
 
+/**
+ * Verifies the installed pinned OpenCode runtime under `<dataRoot>/opencode-runtime/<version>`,
+ * checks system and auth config safety, launches an isolated ACP process with
+ * a deny-all approval hook, discovers models and account metadata, deletes the
+ * temporary ACP session, and cleans up all child processes and scratch files.
+ */
 interface OpenCodeProbeOptions {
   readonly dataRoot: string;
   readonly os: PlatformOperatingSystem;
@@ -1534,10 +1556,12 @@ export async function probeOpenCodeModels(
   return probeInstalledOpenCodeModels(options, artifact);
 }
 
-export async function installedOpenCodeExecutable(
-  options: Pick<OpenCodeProbeOptions, 'dataRoot' | 'os'>,
-  artifact: Pick<OpenCodePinnedArtifact, 'version'>,
-): Promise<string> {
+// Only the compiled manifest supplies this pin in production. No caller-supplied
+// command, path or digest is part of the wire operation.
+export async function probeInstalledOpenCodeModels(
+  options: OpenCodeProbeOptions,
+  artifact: Pick<OpenCodePinnedArtifact, 'version' | 'executableSha256'>,
+): Promise<OpenCodeModelsProbeResult> {
   const executableName = executableNameFor(options.os);
   if (
     !isSafeRuntimePathSegment(artifact.version) ||
@@ -1562,16 +1586,8 @@ export async function installedOpenCodeExecutable(
   if (!installed) {
     throw new Error('Connect OpenCode in Settings to install its runtime.');
   }
-  return executable;
-}
-
-export async function probeInstalledOpenCodeModels(
-  options: OpenCodeProbeOptions,
-  artifact: Pick<OpenCodePinnedArtifact, 'version' | 'executableSha256'>,
-): Promise<OpenCodeModelsProbeResult> {
-  const executable = await installedOpenCodeExecutable(options, artifact);
   const egressPolicy = options.egressPolicy ?? createDaemonEgressPolicy();
-  const baseEnv = buildOpenCodeChildEnv(options.environment, egressPolicy);
+  const baseEnv = buildBaseChildEnv(options.environment, egressPolicy);
   const scratchDir = await mkdtemp(
     join(tmpdir(), 'canopy-opencode-discovery-'),
   );
@@ -1669,6 +1685,9 @@ export async function probeInstalledOpenCodeModels(
     child.stderr?.resume();
     acp = createAcpSessionClient(child);
 
+    // Before session/new starts, caller abort tears down startup immediately.
+    // Once session/new starts, allow bounded session/delete so a temporary
+    // session is never stranded in opencode.db.
     const abortStartup = (): void => {
       acp?.close();
     };

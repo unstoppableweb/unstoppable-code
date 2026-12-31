@@ -33,6 +33,7 @@ function Chip(props: Partial<TurnFileChipViewProps>): JSX.Element {
   return <TurnFileChipView filename="report.csv" onOpen={noop} {...props} />;
 }
 
+/** The framed list a chip sits in inside a turn. */
 function Frame({
   children,
   width,
@@ -162,6 +163,7 @@ function FilesSummary({
   width,
   children,
 }: {
+  /** The card's width in px; it fills its cell without one. */
   readonly width?: number;
   readonly initiallyExpanded?: boolean;
   readonly heading: string;
@@ -201,6 +203,7 @@ const OUTPUTS = [
   <Chip key="chart" filename="chart.png" />,
 ];
 
+/** The desktop chat's actions on a turn's files: Undo, then View changes. */
 const TURN_ACTIONS = (
   <span className="flex shrink-0 items-center gap-2">
     <Button variant="ghost" size="sm">
@@ -213,6 +216,7 @@ const TURN_ACTIONS = (
   </span>
 );
 
+// One action keeps the host's wrapper, as the desktop chat passes it.
 const VIEW_CHANGES = (
   <span className="flex shrink-0 items-center gap-2">
     <Button variant="secondary" size="sm">
@@ -223,6 +227,8 @@ const VIEW_CHANGES = (
 
 const LINE_COUNTS = <span className="text-xs fg-tertiary">+2,689 −685</span>;
 
+// Under 32rem the card gives the heading its own row; the actions take the
+// next one.
 const NARROW_CARD_PX = 330;
 
 function TurnFilesActionsPanel(): JSX.Element {

@@ -7,8 +7,15 @@ import {
 
 const AUTOMATION_OWNER_SCOPE = 'core:automation';
 const ACTION = 'owner.automation.run.execute';
+/** A due pass in Electron main can wait on its mutation queue. */
 const EXECUTE_DEADLINE_MS = 120_000;
 
+/**
+ * CAN-9910 A1: Electron main, over the daemon's one owner channel, runs the
+ * schedules the daemon's clock found due (`owner.automation.run.execute`,
+ * scope `core:automation`). One channel means one subscriber: two attached
+ * clients never both run a pass.
+ */
 export function createAutomationSchedulerHost(
   owner: Pick<
     PipelineOwnerChannel,
@@ -23,6 +30,7 @@ export function createAutomationSchedulerHost(
     },
     onPresenceChange: (listener) => owner.onOwnerChange(() => listener()),
     async execute({ activityIds, revision }, signal) {
+      // Revision 2 answers with its live runs and takes an empty list.
       if (activityIds.length === 0 && !owner.broker.servesOwner(ACTION, 2))
         return { status: 'not_ready', unconfirmed: [] };
       const settlement = await owner.broker

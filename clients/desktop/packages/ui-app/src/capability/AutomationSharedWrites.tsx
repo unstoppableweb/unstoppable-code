@@ -12,6 +12,7 @@ import {
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
+/** One shared connection's tools, as the host read them. */
 export type AutomationSharedWritesTools =
   | { readonly kind: 'loading' }
   | { readonly kind: 'failed' }
@@ -20,13 +21,21 @@ export type AutomationSharedWritesTools =
       readonly tools: readonly SharedConnectionTool[];
     };
 
+/** A shared connection in force for the automation's project. */
 export interface AutomationSharedWritesConnection {
+  /** The connection's external id: the key of the write list. */
   readonly id: string;
+  /** The connection's name (`Linear`). */
   readonly name: string;
+  /**
+   * The project's tool limit on it, or `null` for the connection's own
+   * policy. A run can't call a tool outside it, so it is never offered.
+   */
   readonly limit: readonly string[] | null;
   readonly tools: AutomationSharedWritesTools;
 }
 
+/** An automation's allowed writes: tool names by shared connection id. */
 export type AutomationSharedWritesValue = Readonly<
   Record<string, readonly string[]>
 >;
@@ -34,17 +43,28 @@ export type AutomationSharedWritesValue = Readonly<
 export interface AutomationSharedWritesProps {
   readonly connections: readonly AutomationSharedWritesConnection[];
   readonly value: AutomationSharedWritesValue | undefined;
+  /** The connection's new write list, in the order the list shows it. */
   readonly onChange: (connectionId: string, tools: string[]) => void;
+  /** Reads the connection's tools again after a failed read. */
   readonly onRetry: (connectionId: string) => void;
+  /** The write list is past what a scheduled run can carry. */
   readonly tooMany?: boolean;
   readonly disabled?: boolean;
 }
 
+/** Sample tools for a connection while its tools load: of the loaded shape. */
 const SAMPLE_TOOLS: readonly SharedConnectionTool[] = [
   { name: 'sample_tool_1', title: 'Sample tool' },
   { name: 'sample_tool_2', title: 'Sample tool' },
 ];
 
+/**
+ * The tools a scheduled run may be allowed to call as writes on one shared
+ * connection (CAN-6252): every tool the server doesn't mark read-only,
+ * including those it doesn't classify, within the project's limit. Reads
+ * are always allowed, so they are never listed. Names the automation already
+ * allows that the server no longer offers follow, so each can be unticked.
+ */
 export function automationSharedWriteOptions(
   tools: readonly SharedConnectionTool[],
   limit: readonly string[] | null,
@@ -65,6 +85,11 @@ export function automationSharedWriteOptions(
   return [...writes, ...kept];
 }
 
+/**
+ * The write list with one connection's tools replaced: a connection with no
+ * tools drops out, and an empty list is `undefined`, so the action leaves
+ * the key out and allows no writes.
+ */
 export function withAutomationSharedWrites(
   value: AutomationSharedWritesValue | undefined,
   connectionId: string,
@@ -78,6 +103,15 @@ export function withAutomationSharedWrites(
   return Object.keys(next).length > 0 ? next : undefined;
 }
 
+/**
+ * "Allowed write actions" for a scheduled run on its project's shared
+ * connections (CAN-6252). A run nobody watches may read from every shared
+ * connection in force for its project; it may change something only through
+ * the tools ticked here, and anything else is refused. Each connection loads
+ * its own tools: one that fails says so with a retry and holds up nothing
+ * else. Renders nothing when the project has no shared connection.
+ * Connection names are masked in session replay.
+ */
 export function AutomationSharedWrites({
   connections,
   value,
@@ -169,6 +203,8 @@ function SharedConnectionWrites({
     <Fieldset
       gap="control"
       legend={
+        // Smaller than the section's label, so each connection reads as
+        // part of the section.
         <span
           className={`text-xs font-medium fg-secondary ${REPLAY_MASK_CLASS}`}
         >
@@ -231,6 +267,7 @@ function WriteChoices({
   testId?: string;
   onToggle: (name: string) => void;
 }): JSX.Element {
+  // The list scrolls inside a bounded parent; ChoiceList owns its own box.
   return (
     <div className="flex max-h-72 min-h-0 flex-col">
       <ChoiceList aria-label="Write actions" data-testid={testId}>

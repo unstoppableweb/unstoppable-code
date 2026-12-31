@@ -31,6 +31,7 @@ function executionHarness(
   }
 }
 
+/** Describes existing state, independently of current admission or availability. */
 export function resolveModelSelectionMetadata(input: {
   readonly catalog: readonly ModelCatalogOption[] | undefined;
   readonly selection: string | undefined;
@@ -77,6 +78,7 @@ export function resolveModelSelectionMetadata(input: {
         : support.harnesses[0]
       : baseHarness);
   const choice = source?.harnessChoices?.find((row) => row.harness === harness);
+  // Never borrow capabilities from another runtime, even for historical captures.
   const metadataRow =
     source && harness !== baseHarness
       ? {

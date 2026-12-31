@@ -13,8 +13,18 @@ import {
   type RunLogFiles,
 } from '../script/execution/run-log-files';
 
+/*
+ * The hook run ledger's owned store, `hook_invocations` (CAN-4144, qualified
+ * by CAN-5069): one directory per run with `meta.json` and `output.log`. The
+ * initiated-work engine's hook source writes it; each run names the
+ * `core.initiatedWork.run` operation it belongs to. The host supplies the
+ * directory and the atomic writer.
+ */
+
+/** Finished runs kept per hook key; older ones are pruned when a run starts. */
 export const MAX_RETAINED_HOOK_RUNS_PER_HOOK = 20;
 
+/** The hook fields the store reads; hosts keep their own descriptor type. */
 export interface HookInvocationDescriptor {
   readonly hookKey: string;
   readonly triggerName: string;
@@ -30,11 +40,14 @@ export interface PersistedHookInvocation<
 > {
   version: 1;
   runId: string;
+  /** OS process ID of the host that started this run, used for cross-host liveness checks. */
   ownerPid?: number;
+  /** The `core.initiatedWork.run` operation; absent on runs before CAN-4144. */
   operationId?: string;
   hook: THook;
   invocation: 'automatic' | 'manual';
   status: 'running' | 'success' | 'failed' | 'cancelled';
+  /** A `cancelled` run its command gate stopped on purpose, not a stop request. */
   stoppedBy?: 'commandGate';
   startedAt: string;
   updatedAt: string;
@@ -42,6 +55,7 @@ export interface PersistedHookInvocation<
   exitCode: number | null;
   timedOut: boolean;
   durationMs: number;
+  /** Zero-based index of the action currently producing output. */
   activeActionIndex?: number;
 }
 
@@ -61,9 +75,11 @@ export interface HookInvocationResponse {
 }
 
 export interface HookInvocationStoreHost {
+  /** The worktree's `hook-invocations` directory. */
   invocationsDir(projectId: string, worktreeId: string): string;
   files: RunLogFiles;
   warn?(message: string, details: Record<string, unknown>): void;
+  /** Optional cross-host liveness check so a run owned by a peer host is not marked cancelled. */
   isExternallyLive?(runId: string): boolean;
 }
 
@@ -120,6 +136,7 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
     this.runLogs = createRunLogCoordinator(host.files);
   }
 
+  /** Run IDs currently executing inside this host instance. */
   listLiveRunIds(): string[] {
     return Array.from(this.liveRunIds);
   }
@@ -184,6 +201,12 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
     }
   }
 
+  /**
+   * A run persisted as running that no run in this process owns was
+   * interrupted (for example by a crash); report it as cancelled. Liveness
+   * is checked before the metadata is read: completion writes its final
+   * status before the run stops being live.
+   */
   private async readResolvedMeta(
     metaPath: string,
     runId: string,
@@ -298,6 +321,7 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
     hook: THook;
     invocation: 'automatic' | 'manual';
     operationId?: string;
+    /** Optional caller-chosen run id (validated by caller); defaults to a fresh UUID. */
     runId?: string;
   }): Promise<HookInvocationRef<THook>> {
     const runId = args.runId ?? randomUUID();
@@ -434,6 +458,10 @@ export class HookInvocationStore<THook extends HookInvocationDescriptor> {
     }
   }
 
+  /**
+   * The run started under an operation, as persisted: a run still marked
+   * running that no run in this process owns was interrupted.
+   */
   async findByOperation(args: {
     projectId: string;
     worktreeId: string;

@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
-import { CONDUCTOR_JSON_FILE_NAME } from '@canopy/protocol/canopy-json';
 import { constants as fsConstants } from 'node:fs';
 import {
   lstat,
@@ -88,7 +87,6 @@ import { readWorktreeSummaryFileFromDataRoot } from '@canopy/core-runtime/node/w
 import { readablePlans } from '@canopy/core-runtime/plans';
 import {
   CanopyJsonValueSchema,
-  isHookKeyPaused,
   WorkerPipelineSurvivalAssessmentSchema,
   type CanopyJsonValue,
   type CorePipelineExecutionState,
@@ -114,7 +112,14 @@ import {
   createDaemonPipelineExecutionReadHost,
   type DaemonPipelineExecutionReadsOptions,
 } from './pipeline-execution-reads';
-import { scriptRunsCleaned } from './script-run-cleanup';
+
+/**
+ * Composes `core.worktree.activityEntities.list` over the daemon's canonical
+ * data root (CAN-9912). Reads tracked plans, script definitions and run log
+ * tails, hook definitions/PR availability/invocation tails, local workflow
+ * definitions and execution runs, and persisted worktree summaries without
+ * writing to disk or starting background work.
+ */
 
 export interface DaemonWorktreeActivityOptions {
   readonly dataRoot: string;
@@ -123,7 +128,9 @@ export interface DaemonWorktreeActivityOptions {
   readonly resolveScope?: FilesystemScopeResolver;
   readonly workspaceReads?: CoreWorkspaceReadsLoader;
   readonly repoRoot?: (sourceRepoPath: string) => Promise<string>;
+  /** Worker-side file diff host from `createRecordedWorkerGitHosts` (bundled only). */
   readonly activityFileDiff?: RecordedActivityFileDiffHost;
+  /** Daemon startup environment (for `HOME`/`USERPROFILE` and `CLAUDE_CONFIG_DIR`). */
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly homeDir?: string;
   readonly os: PlatformOperatingSystem;
@@ -317,11 +324,11 @@ function hookTriggerDisplayName(triggerName: string): string {
     : triggerName;
 }
 
-export async function readConductorScripts(
+async function readConductorScripts(
   dirPath: string,
 ): Promise<ConductorScripts | null> {
   try {
-    const raw = await readFile(join(dirPath, CONDUCTOR_JSON_FILE_NAME), 'utf8');
+    const raw = await readFile(join(dirPath, 'conductor.json'), 'utf8');
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed) || !isRecord(parsed.scripts)) return null;
     const out: ConductorScripts = {};
@@ -666,7 +673,9 @@ async function discoverProjectWorkflows(
             createdAt,
             document,
           });
-        } catch {}
+        } catch {
+          // Skip malformed project workflow files cleanly.
+        }
       }
     };
     await walk(realRoot);
@@ -696,7 +705,7 @@ interface ScriptSummaryRow {
   readonly lifecycle: 'before' | 'setup' | 'after' | 'teardown' | null;
 }
 
-export function normalizeScriptSourceMap(
+function normalizeScriptSourceMap(
   record: Record<string, unknown> | undefined,
 ): ScriptSourceMap | undefined {
   if (!record) return undefined;
@@ -1023,7 +1032,6 @@ export function createDaemonWorktreeActivityHost(
       ),
     );
 
-    await scriptRunsCleaned(dataRoot);
     const runEntities = (
       await Promise.all(
         scripts.map(async (script) => {
@@ -1238,7 +1246,7 @@ export function createDaemonWorktreeActivityHost(
             triggerName,
             target: 'project',
             source: 'project',
-            paused: isHookKeyPaused(pausedHookKeys, hookKey),
+            paused: pausedHookKeys.has(hookKey),
           });
         }
       } else {
@@ -1259,7 +1267,7 @@ export function createDaemonWorktreeActivityHost(
             triggerName,
             target: 'workspace-root',
             source: 'workspace-root',
-            paused: isHookKeyPaused(pausedHookKeys, hookKey),
+            paused: pausedHookKeys.has(hookKey),
           });
         }
         const repoHookResults = await Promise.all(
@@ -1292,7 +1300,7 @@ export function createDaemonWorktreeActivityHost(
               repoId: repo.id,
               repoName: repo.name,
               source: repo.name,
-              paused: isHookKeyPaused(pausedHookKeys, hookKey),
+              paused: pausedHookKeys.has(hookKey),
             });
           }
         }
@@ -1405,6 +1413,9 @@ export function createDaemonWorktreeActivityHost(
           .catch(emptyExecutions),
       ]);
 
+    // Project workflows discovered from the validated worktree checkout root
+    // cover single-repo, multi-repo, and split-worker daemons and shadow
+    // stored definitions with the same pipelineId.
     const seenPipelineIds = new Set<string>();
     const mergedPipelines: Array<{
       readonly pipelineId: string;
@@ -1748,6 +1759,7 @@ export function createDaemonWorktreeActivityHost(
     return undefined;
   }
 
+  /** The run's and its agents' reads share one path policy (CAN-9912). */
   function workflowReadOptions(
     signal: AbortSignal,
   ): ActivityWorkflowReadOptions {
@@ -1838,6 +1850,8 @@ export function createDaemonWorktreeActivityHost(
         workflowReadOptions(context.signal),
       );
     },
+    // CAN-8398: only this process's own temp folders; no caller flag widens
+    // them (Electron main keeps its CLAUDE_CODE_TMPDIR reads in process).
     async readFullOutput({ outputFile }) {
       const { path } = await resolveActivityOutputPath(outputFile, null);
       return readActivityOutputTail(path, { os: hostOperatingSystem() });

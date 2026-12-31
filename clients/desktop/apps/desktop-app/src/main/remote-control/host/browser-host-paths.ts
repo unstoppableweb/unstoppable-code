@@ -19,9 +19,33 @@ import {
   getCanopySecureDataDir,
 } from '@canopy/execution-engine/canopy-paths';
 
+/**
+ * Host paths a browser controller does not receive (CAN-7433, CAN-7442). A clone job's
+ * `destinationPath` names a folder on this computer; mobile has always
+ * received it, but the browser's pending clone rows never read it, so a
+ * browser gets `null`. `error` is free text, so a browser receives it only
+ * when it is one of the safe clone messages: a failed cleanup, which names the
+ * folder, gets path-free copy, and any other text gets the generic failure.
+ * Applied after the remote URL projection, to browser sessions only.
+ *
+ * An archive recovery Finish result's `check` (CAN-7444) is a diagnostic code,
+ * but a W5 refusal's `check` is whatever string its thrower set. A browser
+ * receives it only when it is code-shaped; anything else, whatever the result's
+ * `status`, becomes `finish-refused`. Resolve results carry only ids, counts and
+ * enums and pass unchanged, as do recovery-aware discard descriptions, which
+ * stay under the CAN-5334 path exception like plain ones.
+ */
+
 const BROWSER_CLEANUP_FAILED_MESSAGE =
   "Couldn't remove the incomplete clone. Remove it on the computer.";
 
+/**
+ * The snapshot fields a browser receives as the host sent them. None is free
+ * text that can name a host path: `received` and `throughput` are formatted
+ * sizes, `workspaceName` is the project's display name, and `remoteUrl` is
+ * already blank for controllers. `destinationPath` and `error` are projected
+ * below, and any other field (one a newer host adds) is never sent.
+ */
 const BROWSER_CLONE_JOB_FIELDS = [
   'id',
   'repoName',
@@ -51,9 +75,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function browserCloneError(error: string, path: unknown): string {
   if (typeof path === 'string' && path !== '' && error.includes(path))
     return BROWSER_CLEANUP_FAILED_MESSAGE;
+  // Returns `error` unchanged only when it is a safe clone message.
   return repositoryCloneErrorMessage(error);
 }
 
+// Fails closed: every job record gets the projection whether or not it
+// carries a `destinationPath` key, an `error` that is not text becomes `null`
+// (the wire value for "no error", which the controller's parser requires),
+// and anything that is not a job list or a job record reaches a browser as no
+// jobs.
 function cloneJobWithoutPath(
   job: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -74,6 +104,15 @@ function cloneJobsWithoutPaths(jobs: unknown): Record<string, unknown>[] {
     : [];
 }
 
+/**
+ * Plugin installs (CAN-7442). A browser receives an install result built from
+ * an allowlist of fields, never the full `PluginInfo`, which names source,
+ * cache and install paths. A field a newer host adds is never sent. A kept
+ * field is copied only when it has the expected type, an error only when it
+ * is one of the computer's fixed messages (`browserPluginInstallError`), and
+ * `appError` never. A result that is not the expected shape reaches a browser
+ * as the generic failure.
+ */
 const INSTALL_FAILED = {
   success: false,
   error: REMOTE_PLUGIN_INSTALL_FAILED_MESSAGE,
@@ -83,6 +122,7 @@ type BrowserProviderInstallStatus = NonNullable<
   NonNullable<RemoteInstalledPlugin['globalInstallStatus']>['claude']
 >;
 
+// No install path, and no status-read or install error text.
 function providerInstallStatus(
   value: unknown,
 ): BrowserProviderInstallStatus | undefined {
@@ -203,6 +243,14 @@ function browserBuiltInPluginInstallResult(
   };
 }
 
+/**
+ * Installed-item changes (CAN-7442). The status snapshot is fixed copy from
+ * the computer (reasons, notices, uninstall descriptions), the same snapshot
+ * the computer syncs to the account, so a browser receives it as sent. A
+ * failed change's message is fixed copy for every error code except a status
+ * transition's, which carries the thrown text (CLI output, file errors): a
+ * browser gets fixed copy for that code and for any code a newer host adds.
+ */
 const BROWSER_INSTALLED_ITEM_CHANGE_FAILED_MESSAGE =
   "Couldn't change this item. Check the desktop app for details.";
 
@@ -223,11 +271,18 @@ function installedItemMutationError(error: unknown): unknown {
     : { ...error, message: BROWSER_INSTALLED_ITEM_CHANGE_FAILED_MESSAGE };
 }
 
+// Anything but a result record reaches a browser as `null`, which the
+// adapter's parser refuses as a malformed reply.
 function browserInstalledItemMutationResult(value: unknown): unknown {
   if (!isRecord(value) || !Array.isArray(value.errors)) return null;
   return { ...value, errors: value.errors.map(installedItemMutationError) };
 }
 
+/**
+ * Every literal `check` code `worktree-recovery-finish.ts` and the recovery
+ * diagnosis produce is lowercase kebab case. No path separator, drive colon,
+ * space or `~` fits.
+ */
 const BROWSER_FINISH_CHECK_PATTERN = /^[a-z0-9-]{1,64}$/;
 const BROWSER_FINISH_REFUSED_CHECK = 'finish-refused';
 
@@ -239,6 +294,11 @@ function browserWorktreeRecoveryFinishResult(value: unknown): unknown {
     : { ...value, check: BROWSER_FINISH_REFUSED_CHECK };
 }
 
+/**
+ * Host folders a browser-bound error names generically (CAN-6718 review
+ * S3), longest first so the data folders win over the home folder they sit
+ * in. A root too short to be a folder of its own (`/`) is never replaced.
+ */
 function hostRoots(): readonly (readonly [string, string])[] {
   const roots: [string, string][] = [];
   const add = (read: () => string, label: string): void => {
@@ -246,8 +306,11 @@ function hostRoots(): readonly (readonly [string, string])[] {
       const root = read().replace(/[\\/]+$/u, '');
       if (root.length < 2) return;
       roots.push([root, label]);
+      // Windows paths may be quoted with either separator.
       if (root.includes('\\')) roots.push([root.replace(/\\/gu, '/'), label]);
-    } catch {}
+    } catch {
+      // A root that can't be read names nothing to replace.
+    }
   };
   add(getCanopyDataDir, "the app's data folder");
   add(getCanopySecureDataDir, "the app's data folder");
@@ -255,9 +318,15 @@ function hostRoots(): readonly (readonly [string, string])[] {
   return roots.sort(([a], [b]) => b.length - a.length);
 }
 
+/** A model layer's path in Ollama's store (`…/blobs/sha256-<digest>`). */
 const OLLAMA_BLOB_PATH =
   /(?:[A-Za-z]:)?(?:[\\/][^\s'"`\\/]+)*[\\/]blobs[\\/]sha256[-:][0-9a-f]+/giu;
 
+/**
+ * `text` with this computer's home folder, app data folders and Ollama blob
+ * paths named generically: the backstop for every error string a browser
+ * receives from harness setup, after any fixed sentence was chosen.
+ */
 export function scrubHostPaths(text: string): string {
   let scrubbed = text.replace(OLLAMA_BLOB_PATH, 'a model file');
   for (const [root, label] of hostRoots())
@@ -265,11 +334,18 @@ export function scrubHostPaths(text: string): string {
   return scrubbed;
 }
 
+/** A path or an OS error code (ENOENT, ENOSPC, ...) marks a message as raw. */
 const RAW_FAILURE_TEXT = /[\\/]|\bE[A-Z]{3,}\b/u;
 
 const BROWSER_ANTIGRAVITY_INSTALL_FAILED =
   'Antigravity CLI install failed. Try again.';
 
+/**
+ * The Antigravity runtime status without `executable`, the person's own
+ * copy's path on this computer (gap 1 of CAN-6718), and with a raw install
+ * error (a file system error naming the install folder) replaced by the
+ * fixed sentence. The computer logs the raw text when the install fails.
+ */
 function antigravityStatusWithoutPath(value: unknown): unknown {
   const status = withoutKeys(value, ['executable']);
   if (!isRecord(status) || typeof status.error !== 'string') return status;
@@ -281,6 +357,7 @@ function antigravityStatusWithoutPath(value: unknown): unknown {
   };
 }
 
+/** `value` without the named own keys; anything but a record passes. */
 function withoutKeys(value: unknown, keys: readonly string[]): unknown {
   if (!isRecord(value)) return value;
   return Object.fromEntries(
@@ -288,10 +365,20 @@ function withoutKeys(value: unknown, keys: readonly string[]): unknown {
   );
 }
 
+/**
+ * Claude's or Codex's sign-in status without `authFingerprint`, an opaque
+ * account-change marker, and `accountKind`: the browser reads neither, and
+ * its Codex login states drop the same two.
+ */
 function providerAuthStatusWithoutFingerprint(value: unknown): unknown {
   return withoutKeys(value, ['authFingerprint', 'accountKind']);
 }
 
+/**
+ * A Codex login state as a browser sees it (CAN-6718 review S1): its
+ * account without `authFingerprint`, the opaque account-change marker, and
+ * `accountKind`, which no browser reads. Anything else passes.
+ */
 function codexLoginStateForBrowser(value: unknown): unknown {
   if (!isRecord(value) || !isRecord(value.account)) return value;
   return {
@@ -300,6 +387,11 @@ function codexLoginStateForBrowser(value: unknown): unknown {
   };
 }
 
+/**
+ * How many characters at the end of `text` could begin a host folder that
+ * the next output event completes: the longest suffix that is a proper
+ * prefix of one.
+ */
 function hostRootTailLength(text: string): number {
   const roots = hostRoots().map(([root]) => root);
   const longest = Math.max(0, ...roots.map((root) => root.length));
@@ -317,10 +409,15 @@ function hostRootTailLength(text: string): number {
   return 0;
 }
 
+/**
+ * Where `text` can be cut, sending what is before and holding the rest: before
+ * a tail that could begin a host folder, and never inside a whole folder
+ * that tail would cut in two (a home folder at /home/home ending in /h).
+ */
 function safeSplit(text: string): number {
   const roots = hostRoots().map(([root]) => root);
   let split = text.length - hostRootTailLength(text);
-  for (let moved = true; moved;) {
+  for (let moved = true; moved; ) {
     moved = false;
     for (const root of roots) {
       let at = text.indexOf(root);
@@ -336,9 +433,21 @@ function safeSplit(text: string): number {
   return split;
 }
 
+/**
+ * A browser session's sign-in text (CAN-6718 review): a raw error a sign-in
+ * prints, such as Antigravity's when it can't create its folder, can quote
+ * this computer's folders, so they are named generically. Output arrives in
+ * chunks, so a folder can be split across two events: text at the end of
+ * an event that could begin one is held back and sent with the next event,
+ * or just before the sign-in's exit.
+ */
 export class BrowserSignInTextScrubber {
   private readonly held = new Map<string, string>();
 
+  /**
+   * The pushes a browser receives for one sign-in push, in order, or `null`
+   * for any other channel.
+   */
   project(
     channel: string,
     args: readonly unknown[],
@@ -378,10 +487,16 @@ export class BrowserSignInTextScrubber {
   }
 }
 
+/** The invoke channels of harness setup (gap 1 of CAN-6718). */
 const BROWSER_HARNESS_SETUP_CHANNELS: ReadonlySet<string> = new Set(
   REMOTE_MEMBER_CHANNELS.harnessSetup.invoke,
 );
 
+/**
+ * A rejection's message as a browser sees it, for the harness setup
+ * channels: a handler's raw error can quote a host path, so every message
+ * gets the host-folder scrub. Other channels' messages pass unchanged.
+ */
 export function browserHarnessErrorMessage(
   channel: string,
   message: string,
@@ -390,6 +505,7 @@ export function browserHarnessErrorMessage(
   return scrubHostPaths(message);
 }
 
+/** A tunnelled invoke's result as a browser controller may see it. */
 export function projectBrowserResult(channel: string, value: unknown): unknown {
   switch (channel) {
     case IPC_CHANNELS.codexLoginStart:
@@ -418,6 +534,11 @@ export function projectBrowserResult(channel: string, value: unknown): unknown {
   }
 }
 
+/**
+ * A push's arguments as a browser controller may see them. A clone job push
+ * carries only the projected job list, and a suggested Bots push nothing: it
+ * is the browser's cue to read its own projection again (CAN-9877).
+ */
 export function projectBrowserPush(
   channel: string,
   args: readonly unknown[],

@@ -1,3 +1,9 @@
+/*
+ * A refresh that reads the same data keeps the objects a view already holds,
+ * so subscribers and memoized rows see nothing change and nothing redraws.
+ */
+
+/** Deep equality for the plain JSON-shaped values the Ledger reads return. */
 export function sameLedgerValue(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   if (
@@ -23,6 +29,10 @@ export function sameLedgerValue(left: unknown, right: unknown): boolean {
   );
 }
 
+/**
+ * The next list, reusing each item equal to the previous item with its key,
+ * and the previous list itself when nothing changed.
+ */
 export function reuseLedgerItems<T>(
   previous: readonly T[],
   next: readonly T[],
@@ -40,6 +50,7 @@ export function reuseLedgerItems<T>(
   return changed ? merged : previous;
 }
 
+/** The previous value when it equals the next one. */
 export function reuseLedgerValue<T>(previous: T, next: T): T {
   return sameLedgerValue(previous, next) ? previous : next;
 }

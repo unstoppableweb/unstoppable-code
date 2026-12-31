@@ -14,8 +14,14 @@ import type {
   BotRecord,
 } from '@canopy/protocol/canopy-core/core';
 
+/** How often a running archive's progress is read. */
 export const BOT_ARCHIVE_REFRESH_MS = 1_000;
 
+/**
+ * The most progress reads one archive makes. Main bounds each of the five
+ * steps and its final re-check to 30 seconds, so an archive ends within
+ * about three minutes; this leaves margin and never reads forever.
+ */
 export const BOT_ARCHIVE_MAX_REFRESHES = 240;
 
 export type BotArchiveOutcome =
@@ -23,13 +29,21 @@ export type BotArchiveOutcome =
   | {
       readonly ok: false;
       readonly reason: BotsArchiveFailureReason;
+      /** The registry's sentence: what could not be stopped, or why it refused. */
       readonly message: string | null;
+      /** The last steps read while it ran; null when none were read. */
       readonly steps: readonly BotArchiveStep[] | null;
     };
 
 export interface RunBotArchiveOptions {
+  /**
+   * CAN-9988: the person's "Stop sharing too?" choice; `false` keeps the
+   * share. Omitted, the host stops any share first.
+   */
   readonly stopSharing?: boolean;
+  /** Each progress read of the running archive, in order. */
   readonly onSteps: (steps: readonly BotArchiveStep[]) => void;
+  /** Waits between reads; tests pass an immediate one. */
   readonly wait?: (ms: number) => Promise<void>;
   readonly refreshMs?: number;
   readonly maxRefreshes?: number;
@@ -40,6 +54,13 @@ const sleep = (ms: number): Promise<void> =>
     setTimeout(resolve, ms);
   });
 
+/**
+ * Archives one custom Bot (BOTS-56) and reports its progress. Progress is
+ * read while the archive request is open, never past `maxRefreshes`. When
+ * the outcome is unknown (the relay's deadline passed while main still
+ * stops the Bot's activity), it follows progress until the archive ends and
+ * then reads where the Bot is; it never starts a second archive.
+ */
 export async function runBotArchive(
   bots: BotsClient,
   botId: BotId,
@@ -95,6 +116,7 @@ export async function runBotArchive(
       steps,
     };
 
+  // Unknown outcome: follow the archive until it ends, then read the Bot.
   while (refreshes < maxRefreshes) {
     const progress = await refresh();
     if (progress.status === 'idle') break;
@@ -107,10 +129,13 @@ export async function runBotArchive(
         ? snapshot.bots.find((row) => row.botId === botId)
         : undefined;
     if (bot?.archive?.state === 'archived') return { ok: true, bot };
-  } catch {}
+  } catch {
+    // The Bot's state stays unknown: reported as not archived below.
+  }
   return { ok: false, reason: 'offline', message: null, steps };
 }
 
+/** The Archive dialog's state for one Bot. */
 export type BotArchiveView =
   | { readonly phase: 'confirm'; readonly bot: BotRecord }
   | {
@@ -126,6 +151,7 @@ export type BotArchiveView =
       readonly message: string | null;
     };
 
+/** A one-line result shown in the Bots list after an archive or unarchive. */
 export type BotArchiveNote =
   | { readonly kind: 'archived'; readonly botId: string }
   | { readonly kind: 'unarchived'; readonly botId: string }
@@ -136,18 +162,31 @@ export type BotArchiveNote =
       readonly message: string | null;
     };
 
+/**
+ * Archive and Unarchive for the Bots list (BOTS-56). `available` is false
+ * while the snapshot is not writable or the host offers no Bots; shared UI
+ * then shows no Archive or Unarchive.
+ */
 export interface BotArchiveControls {
   readonly available: boolean;
   readonly view: BotArchiveView | null;
   readonly note: BotArchiveNote | null;
+  /** Opens the confirmation for a custom, active Bot. */
   readonly request: (bot: BotRecord) => void;
+  /**
+   * Starts (or, after a failure, retries) the confirmed archive, with the
+   * person's sharing choice when the host offered one (CAN-9988).
+   */
   readonly confirm: (stopSharing?: boolean) => void;
+  /** Closes the dialog; ignored while the archive runs. */
   readonly close: () => void;
   readonly unarchive: (bot: BotRecord) => void;
+  /** Bots with an Unarchive in flight. */
   readonly unarchivingBotIds: ReadonlySet<string>;
   readonly dismissNote: () => void;
 }
 
+/** Whether a Bot may be archived: custom, not deleted and not archived yet. */
 export function canArchiveBot(bot: BotRecord): boolean {
   return (
     bot.kind === 'custom' && bot.deletedAt === null && bot.archive === undefined
@@ -244,6 +283,7 @@ export function useBotArchive(
       };
       const attempt = (): ReturnType<BotsClient['unarchive']> =>
         bots.unarchive({ botId: bot.botId });
+      // Unarchive converges, so an unknown outcome is replayed once.
       void attempt()
         .then((result) =>
           !result.ok && result.reason === 'offline' ? attempt() : result,
@@ -260,6 +300,7 @@ export function useBotArchive(
               : {
                   kind: 'unarchive_failed',
                   botId: bot.botId,
+                  // Only an archive stops sharing (CAN-9988).
                   reason:
                     result.reason === 'sharing_not_stopped' ||
                     result.reason === 'share_unconfirmed'
@@ -301,6 +342,13 @@ export function useBotArchive(
   );
 }
 
+/**
+ * A sidebar row's Archive (BOTS-56): the row opens the Bots list on the Bot
+ * and asks for its archive there, where the confirmation and progress show.
+ * Once the snapshot is ready, the request is cleared and, if the Bot in the
+ * current snapshot may still be archived, its confirmation opens; a Bot
+ * archived or gone since the click opens nothing.
+ */
 export function useBotArchiveRequest(
   archive: BotArchiveControls,
   snapshot: BotsSnapshot,

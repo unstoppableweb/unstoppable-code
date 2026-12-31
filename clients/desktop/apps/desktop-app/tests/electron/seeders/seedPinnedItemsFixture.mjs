@@ -47,6 +47,25 @@ function writeAdvisorEntryChat(workspaceDir, entryId, title, createdAt) {
   });
 }
 
+/**
+ * Seed one pin at every sidebar tier on top of the CAN-2363 Chats-section
+ * fixture, plus App Advisor Work Entries:
+ *
+ * - the code workspace is a pinned project (`index.json` `pinned: true`);
+ * - one of its worktrees is pinned (`worktrees.json` `pinned: true`);
+ * - the named Cowork workspace stays unpinned and expanded, and its one Work
+ *   Entry is pinned, so a pinned row shows inside an unpinned project;
+ * - one Chats-section Work Entry (the default Cowork workspace) is pinned;
+ * - App Advisor gets three Work Entries with chats; the last one is pinned
+ *   (`app-workspaces/app-advisor/work-entries.json` `pinned: true`).
+ *
+ * Every pin is written in the same shape the main process persists, so the
+ * fixture exercises the real readers. No network, agent, or provider process.
+ *
+ * @param {string} userDataDir test-scoped CANOPY_DATA_DIR
+ * @param {object} [options]
+ * @param {boolean} [options.pinAdvisorEntry] seed the App Advisor pin
+ */
 export function seedPinnedItemsFixture(
   userDataDir,
   { pinAdvisorEntry = true } = {},

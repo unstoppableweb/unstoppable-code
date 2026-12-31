@@ -16,10 +16,16 @@ const NavigationControllerContext = createContext<NavigationController | null>(
 );
 
 export interface NavigationProviderProps {
+  /**
+   * The platform routing adapter — desktop wraps the in-memory `navigationStore`,
+   * web wraps the URL. Shared components consume it through {@link useNavigation}
+   * and never import `next/navigation` or the desktop store directly.
+   */
   readonly controller: NavigationController;
   readonly children: ReactNode;
 }
 
+/** Injects a {@link NavigationController} into the React tree. */
 export function NavigationProvider({
   controller,
   children,
@@ -31,6 +37,7 @@ export function NavigationProvider({
   );
 }
 
+/** The ambient {@link NavigationController}; throws outside a provider. */
 export function useNavigationController(): NavigationController {
   const controller = useContext(NavigationControllerContext);
   if (!controller) {
@@ -41,11 +48,18 @@ export function useNavigationController(): NavigationController {
   return controller;
 }
 
+/** Reactive navigation state + a `navigate` action for shared components. */
 export interface UseNavigationResult {
   readonly location: NavigationLocation;
   readonly navigate: (location: NavigationLocation) => void;
 }
 
+/**
+ * Subscribe to the current {@link NavigationLocation} and expose `navigate`.
+ * Uses `useSyncExternalStore`, so the adapter's `current` must return a stable
+ * reference while unchanged (both platform adapters cache it) to avoid a render
+ * loop.
+ */
 export function useNavigation(): UseNavigationResult {
   const controller = useNavigationController();
   const location = useSyncExternalStore(
@@ -53,6 +67,8 @@ export function useNavigation(): UseNavigationResult {
     () => controller.current,
     () => controller.current,
   );
+  // Stable across renders (keyed to the controller) so memoized children that
+  // receive `navigate` do not re-render on every parent render.
   const navigate = useCallback(
     (next: NavigationLocation) => controller.navigate(next),
     [controller],

@@ -12,6 +12,22 @@ import {
   hasPersistedPreferencesFile,
   readStoredPreferencesPayload,
 } from './preferences-store';
+export {
+  APPROVAL_DEFAULTS_FULL_ACCESS_MIGRATION_KEY,
+  CLAUDE_WORKER_MODES_CANOPY_MIGRATION_KEY,
+  SIDEBAR_REMOTE_CONTROL_VISIBLE_MIGRATION_KEY,
+  SIDEBAR_MORE_PAGES_TO_MAIN_MIGRATION_KEY,
+  CHAT_SUMMARY_MODEL_SELECTION_MIGRATION_KEY,
+  LOCAL_MEMORY_DEFAULT_ON_MIGRATION_KEY,
+  SIDEBAR_MANUAL_SORT_DEFAULT_MIGRATION_KEY,
+  OPEN_APP_LINKS_IN_BUILT_IN_BROWSER_DEFAULT_MIGRATION_KEY,
+  LOCAL_MEMORY_MODEL_FROM_SUMMARY_MIGRATION_KEY,
+} from '@canopy/desktop-shared/node/preferences/preference-format-migrations';
+export type {
+  ChatSummaryModelSelectionMigrationSnapshot,
+  LocalMemoryModelMigrationSnapshot,
+  PreferenceMigrationSnapshots,
+} from '@canopy/desktop-shared/node/preferences/preference-format-migrations';
 const migrations = createPreferenceFormatMigrations({
   ledger: {
     hasRun: (key) => hasMigrationRun(key),
@@ -25,6 +41,10 @@ const migrations = createPreferenceFormatMigrations({
     readStoredPayload: () => readStoredPreferencesPayload(),
   },
 });
+export const captureChatSummaryModelSelectionMigrationSnapshot =
+  (): Promise<ChatSummaryModelSelectionMigrationSnapshot> =>
+    migrations.captureChatSummaryModelSelectionMigrationSnapshot();
+
 export const migrateChatSummaryModelSelection = (
   capturedSnapshot?: ChatSummaryModelSelectionMigrationSnapshot,
 ): Promise<void> =>
@@ -54,6 +74,10 @@ export const migrateSidebarManualSortDefault = (): Promise<void> =>
 
 export const migrateOpenAppLinksInBuiltInBrowserDefault = (): Promise<void> =>
   migrations.migrateOpenAppLinksInBuiltInBrowserDefault();
+
+export const captureLocalMemoryModelMigrationSnapshot =
+  (): Promise<LocalMemoryModelMigrationSnapshot> =>
+    migrations.captureLocalMemoryModelMigrationSnapshot();
 
 export const capturePreferenceMigrationSnapshots =
   (): Promise<PreferenceMigrationSnapshots> =>

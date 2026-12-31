@@ -11,6 +11,7 @@ import type {
   DelegationTranscriptTarget,
 } from './transcript-port';
 
+/** The card publisher's body-free view; broker state is reloaded before writes. */
 type PublicationRecord = Pick<
   StoredDelegationV3,
   | 'version'
@@ -52,6 +53,7 @@ interface Entry {
   readonly barriers: Set<Barrier>;
 }
 
+/** Select only card and identity metadata; never copy tagged summary bodies. */
 function publicationRecord(record: StoredDelegationV3): PublicationRecord {
   return {
     version: 3,
@@ -71,6 +73,7 @@ function publicationRecord(record: StoredDelegationV3): PublicationRecord {
     delivery: record.delivery,
     readMetadata: record.readMetadata,
     registration: record.registration,
+    // The queue never uses receipt history; avoid retaining unrelated replay data.
     receipts: { commandReceipts: [], stopReceipts: [] },
     ...(record.control === undefined ? {} : { control: record.control }),
     ...(record.latestResult === undefined
@@ -104,6 +107,7 @@ class PublicationFailure extends Error {
   }
 }
 
+/** One immutable in-flight request, one replaceable pending pair, per generation. */
 export class CardPublicationQueue {
   private readonly entries = new Map<string, Entry>();
   private closed = false;
@@ -112,6 +116,7 @@ export class CardPublicationQueue {
     private readonly dependencies: CardPublicationQueueDependencies,
   ) {}
 
+  /** One bounded, registration-free attempt used by broker-only startup repair. */
   repairOnce(
     record: StoredDelegationV3,
     descriptor: DelegationTranscriptGeneration,
@@ -147,6 +152,7 @@ export class CardPublicationQueue {
         record,
         classification.cardPublication,
       );
+      // The rebased pair may carry a newer revision that only this call publishes.
       await this.repairSnapshot(
         publicationRecord(rebased),
         descriptor,
@@ -209,6 +215,7 @@ export class CardPublicationQueue {
     };
     if (!entry.running) {
       entry.running = true;
+      // Start after enqueue returns; no caller awaits the drain in its write chain.
       void Promise.resolve().then(() => this.drain(entry));
     }
   }
@@ -303,6 +310,7 @@ export class CardPublicationQueue {
     descriptor: DelegationTranscriptGeneration,
     stale: boolean,
   ): Promise<boolean> {
+    // Pre-12a settled null/V1 descriptors are deliberately outside convergence.
     if (
       descriptor.result !== null &&
       descriptor.stream?.cardState?.version !== 2
@@ -340,6 +348,9 @@ export class CardPublicationQueue {
       return true;
     }
     if (classification.kind === 'publish' && current !== work.record) {
+      // Settle may admit an intermediate committed pair while this older write
+      // is in flight. It is not a frozen-rule refusal of the newer pending pair.
+      // Do not infer a watermark for the intermediate identity: publish latest.
       this.enqueue(current, true);
       return true;
     }
@@ -370,6 +381,7 @@ export class CardPublicationQueue {
       await this.classify(entry, work, found.value, true);
       return;
     }
+    // A receipt alone is not a watermark. Check the stored full identity.
     const found = await this.dependencies.port().generation(entry.target);
     if (!found.ok) throw new PublicationFailure(found.error);
     if (!(await this.classify(entry, work, found.value, false)))

@@ -1,6 +1,5 @@
 import { Dot } from '@canopy/ui-shared/primitives/Badge';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { useEffect, useId, useRef, useState, type JSX } from 'react';
+import { useCallback, useId, useRef, useState, type JSX } from 'react';
 import {
   isMcpOAuthBrowserScope,
   isRemotePreviewBrowserScope,
@@ -20,7 +19,6 @@ import {
   TextInput,
   FieldError,
   ErrorBanner,
-  Notice,
 } from '@canopy/ui-shared/components';
 import {
   BackIcon,
@@ -29,7 +27,6 @@ import {
   CodeBracketsIcon,
   ExternalIcon,
   ForwardIcon,
-  GlobeIcon,
   MoonIcon,
   MoreHorizontalIcon,
   PickIcon,
@@ -39,15 +36,14 @@ import {
   SunIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { browserAddressSummary } from '@/lib/browserUrl';
-import { browserProfileDisplayName } from '@/lib/browserProfileNames';
-import { BrowserProfileBadge, Button } from '@canopy/ui-shared/components';
-import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
-import { AUTOCAPTURE_IGNORE_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import {
+  BrowserProfilePicker,
+  type BrowserProfilePickerReason,
+} from './BrowserProfilePicker';
 import { BrowserDownloadsButton } from './BrowserDownloadsButton';
 import { BrowserShareButton } from './BrowserShareButton';
-import { BrowserProfileMenuItems } from './BrowserProfileMenuItems';
+import { BrowserProfileSubmenu } from './BrowserProfileSubmenu';
 import { useBrowserBarActions } from './useBrowserBarActions';
-import { useBrowserProfileSwitch } from './useBrowserProfileSwitch';
 
 interface BrowserAddressBarProps {
   browserId: string;
@@ -57,6 +53,13 @@ interface BrowserAddressBarProps {
   onToggleInspector: () => void;
 }
 
+/**
+ * Early access: the browser's one-row address bar. History and reload, the
+ * address (only the host until it is focused), Pick for the chat, and a
+ * More menu with every other tool. A running recording keeps a Stop control
+ * in the row, and page errors put a dot on More, so neither state hides in
+ * the menu.
+ */
 export function BrowserAddressBar({
   browserId,
   snapshot,
@@ -66,34 +69,31 @@ export function BrowserAddressBar({
 }: BrowserAddressBarProps): JSX.Element {
   const actions = useBrowserBarActions(browserId, snapshot);
   const errorId = useId();
-  const profileLabelId = useId();
   const [focused, setFocused] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
-  const profileSwitch = useBrowserProfileSwitch(snapshot);
+  const [profileReason, setProfileReason] =
+    useState<BrowserProfilePickerReason>();
+  const onProfileOpenChange = useCallback((open: boolean): void => {
+    if (!open) setProfileReason(undefined);
+    setProfileOpen(open);
+  }, []);
   const moreRef = useRef<HTMLButtonElement | null>(null);
-  const profileBadgeRef = useRef<HTMLButtonElement | null>(null);
-  const onSharedProfile =
-    snapshot.profile?.selection.kind === 'named' &&
-    !isBotProjectId(snapshot.projectId);
-  const switchedFromBadge = useRef(false);
-  useEffect(() => {
-    if (onSharedProfile) return;
-    setProfileOpen(false);
-    if (!switchedFromBadge.current) return;
-    switchedFromBadge.current = false;
-    const active = document.activeElement;
-    if (active === null || active === document.body) moreRef.current?.focus();
-  }, [onSharedProfile]);
+  // Sign-in pages and a paired computer's preview tabs (CAN-8744) keep to
+  // navigation: no profiles, picking, recording, downloads or sharing.
   const fullTools =
     !isMcpOAuthBrowserScope(snapshot.projectId, snapshot.worktreeId) &&
     !isRemotePreviewBrowserScope(snapshot.projectId);
+  // A preview tab's localhost is the paired computer's: this computer's
+  // browser would open the wrong one.
   const externalOpen = !isRemotePreviewBrowserScope(snapshot.projectId);
 
+  // At rest the field shows only where the page is (the host); focusing it
+  // shows the full address to edit. An edit in progress or an error keeps
+  // the full draft in view.
   const editing =
     focused || actions.urlError !== null || actions.urlDraft !== snapshot.url;
   const summary = browserAddressSummary(snapshot.url);
-  const profileName = browserProfileDisplayName(snapshot);
   const pickLabel = snapshot.pickMode
     ? 'Stop picking'
     : `Pick element for ${CHAT_UNIT_LABEL}`;
@@ -106,6 +106,10 @@ export function BrowserAddressBar({
         data-variant="address-bar"
         className="flex shrink-0 flex-col"
       >
+        {/* The panel's title row keeps its controls 4px from the card's
+          edges; this row does too, so Back sits under the first tab and the
+          last control under the panel's ✕. As a pane toolbar its controls
+          take the tab row's nested corner radius (panels.css). */}
         <div className="canopy-panel-toolbar flex h-11 min-w-0 items-center gap-1 px-1">
           <HeaderActionButton
             stateStyle="toolbar"
@@ -153,54 +157,6 @@ export function BrowserAddressBar({
             </HeaderActionButton>
           )}
 
-          {fullTools && onSharedProfile ? (
-            <div role="none" className={`contents ${AUTOCAPTURE_IGNORE_CLASS}`}>
-              <Button
-                ref={profileBadgeRef}
-                variant="ghost"
-                size="sm"
-                aria-labelledby={profileLabelId}
-                aria-expanded={profileOpen}
-                aria-haspopup="menu"
-                data-testid="browser-profile-badge"
-                onClick={(): void => setProfileOpen((current) => !current)}
-                className="min-w-0 shrink"
-              >
-                <span
-                  id={profileLabelId}
-                  className={`min-w-0 ${POSTHOG_REPLAY_MASK_CLASS}`}
-                >
-                  <span className="sr-only">Browser profile: </span>
-                  <BrowserProfileBadge
-                    name={profileName}
-                    color={snapshot.profileInfo?.color}
-                    className="max-w-28"
-                  />
-                </span>
-              </Button>
-              <Menu
-                open={profileOpen}
-                onOpenChange={setProfileOpen}
-                anchorRef={profileBadgeRef}
-                placement="bottom-left"
-                aria-label="Browser profile"
-                data-testid="browser-profile-menu"
-              >
-                <ActionMenuRowStyle>
-                  <BrowserProfileMenuItems
-                    snapshot={snapshot}
-                    switching={profileSwitch.switching}
-                    onLateDefaultFailure={profileSwitch.setDefaultFailure}
-                    onSwitch={(selection): void => {
-                      switchedFromBadge.current = true;
-                      profileSwitch.switchTo(selection);
-                    }}
-                    onDone={(): void => setProfileOpen(false)}
-                  />
-                </ActionMenuRowStyle>
-              </Menu>
-            </div>
-          ) : null}
           <div className="flex min-w-0 flex-1 px-1">
             <TextInput
               ref={actions.urlInputRef}
@@ -212,6 +168,8 @@ export function BrowserAddressBar({
               placeholder={actions.urlPlaceholder}
               onFocus={(event): void => {
                 setFocused(true);
+                // The field swaps the host for the full address on focus;
+                // select it once that value is in place.
                 const input = event.currentTarget;
                 requestAnimationFrame(() => input.select());
               }}
@@ -270,6 +228,8 @@ export function BrowserAddressBar({
               <MoreHorizontalIcon size={16} aria-hidden="true" />
             </HeaderActionButton>
             {fullTools && errorCount > 0 && !inspectorOpen ? (
+              // Page errors: the sidebar's 6px status dot, on the control
+              // that leads to them.
               <Dot
                 tone="danger"
                 data-testid="browser-more-error-dot"
@@ -284,36 +244,19 @@ export function BrowserAddressBar({
             placement="bottom-right"
             aria-label="More browser actions"
             data-testid="browser-more-menu"
+            // As wide as its rows need, like the other action menus.
             className="w-max min-w-45 max-w-[calc(100vw-16px)]"
           >
             <ActionMenuRowStyle>
               {fullTools ? (
-                <div
-                  role="none"
-                  className={`contents ${AUTOCAPTURE_IGNORE_CLASS}`}
-                >
-                  <NestedMenuFlyout
-                    label="Browser profile"
-                    leading={<GlobeIcon />}
-                    trailing={
-                      <span
-                        className={`block max-w-28 truncate ${POSTHOG_REPLAY_MASK_CLASS}`}
-                      >
-                        {profileName}
-                      </span>
-                    }
-                    triggerTestId="browser-more-profile"
-                    menuTestId="browser-profile-submenu"
-                  >
-                    <BrowserProfileMenuItems
-                      snapshot={snapshot}
-                      switching={profileSwitch.switching}
-                      onLateDefaultFailure={profileSwitch.setDefaultFailure}
-                      onSwitch={profileSwitch.switchTo}
-                      onDone={closeMenu}
-                    />
-                  </NestedMenuFlyout>
-                </div>
+                <BrowserProfileSubmenu
+                  snapshot={snapshot}
+                  onDone={closeMenu}
+                  onNeedsPicker={(reason): void => {
+                    setProfileReason(reason);
+                    setProfileOpen(true);
+                  }}
+                />
               ) : null}
               {externalOpen ? (
                 <>
@@ -364,6 +307,8 @@ export function BrowserAddressBar({
                       actions.setTheme(mode);
                     }}
                   >
+                    {/* The check leads, in the icon column, like the profile
+                    submenu's rows. */}
                     <MenuItemIcon tone="secondary">
                       {snapshot.themeMode === mode ? (
                         <CheckIcon size={16} />
@@ -435,47 +380,26 @@ export function BrowserAddressBar({
               ) : null}
             </ActionMenuRowStyle>
           </Menu>
+          {fullTools ? (
+            <BrowserProfilePicker
+              snapshot={snapshot}
+              control={{
+                open: profileOpen,
+                onOpenChange: onProfileOpenChange,
+                anchorRef: moreRef,
+                reason: profileReason,
+              }}
+            />
+          ) : null}
         </div>
         {actions.urlError !== null && (
           <div className="px-3 pb-1.5">
             <FieldError id={errorId}>{actions.urlError}</FieldError>
           </div>
         )}
-        {profileSwitch.outcome?.kind === 'notice' && (
-          <div className="px-3 pb-1.5">
-            <Notice
-              intent="neutral"
-              data-testid="browser-profile-switch-notice"
-              onDismiss={profileSwitch.dismissOutcome}
-            >
-              {profileSwitch.outcome.message}
-            </Notice>
-          </div>
-        )}
-        {profileSwitch.outcome?.kind === 'failure' && (
-          <div className="px-3 pb-1.5">
-            <ErrorBanner
-              errorSource="browser-profile-switch"
-              className=""
-              testId="browser-profile-switch-error"
-              error={profileSwitch.outcome.failure.error}
-              details={profileSwitch.outcome.failure.details}
-              onDismiss={profileSwitch.dismissOutcome}
-            />
-          </div>
-        )}
-        {profileSwitch.defaultFailure !== null && (
-          <div className="px-3 pb-1.5">
-            <ErrorBanner
-              errorSource="browser-profile-default"
-              className=""
-              testId="browser-profile-default-error"
-              error={profileSwitch.defaultFailure.error}
-              details={profileSwitch.defaultFailure.details}
-              onDismiss={(): void => profileSwitch.setDefaultFailure(null)}
-            />
-          </div>
-        )}
+        {/* A failed Open in external browser, where it was chosen. It sits in
+          the flow like the address error, so the page below moves down
+          rather than the native page covering it (CAN-9156). */}
         {actions.externalOpenFailure !== null && (
           <div className="px-3 pb-1.5">
             <ErrorBanner

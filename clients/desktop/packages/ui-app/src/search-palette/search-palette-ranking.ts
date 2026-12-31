@@ -8,9 +8,11 @@ import {
   type SearchPaletteItemKind,
 } from './search-palette-items';
 
+/** An item plus its computed score and title highlight indices. */
 export interface SearchPaletteRankedItem<T extends SearchPaletteItem> {
   item: T;
   score: number;
+  /** Match indices into `item.title` (empty for empty-query / content rows). */
   titleIndices: number[];
 }
 
@@ -28,11 +30,13 @@ export interface SearchPaletteSection<T extends SearchPaletteItem> {
   id: string;
   label: string;
   items: SearchPaletteRankedItem<T>[];
+  /** Count hidden by the per-section cap (0 when nothing was truncated). */
   truncated: number;
 }
 
 export interface SearchPaletteRanking<T extends SearchPaletteItem> {
   sections: SearchPaletteSection<T>[];
+  /** Sections flattened in render order for keyboard navigation. */
   flat: SearchPaletteFlatEntry<T>[];
 }
 
@@ -46,6 +50,7 @@ function applyFieldWeight(score: number, weight: number): number {
   return score >= 0 ? score * weight : score / weight;
 }
 
+/** Tiered recency rank used only after fuzzy scores tie. */
 function recencyRank(timestamp: number | undefined, now: number): number {
   if (timestamp === undefined) {
     return 0;
@@ -65,8 +70,10 @@ interface FieldScore {
   titleIndices: number[];
 }
 
+/** Characters that start a new word/segment for coherence checks. */
 const WORD_BOUNDARY = /[\s/._\-•:,("'\[]/;
 
+/** Match the title from its start, allowing the final query word to be partial. */
 function isStrongCommandTitleMatch(query: string, title: string): boolean {
   const normalizedQuery = query.trim().toLowerCase().replace(/\s+/g, ' ');
   const normalizedTitle = title.trim().toLowerCase().replace(/\s+/g, ' ');
@@ -74,6 +81,8 @@ function isStrongCommandTitleMatch(query: string, title: string): boolean {
     return false;
   }
 
+  // Completed words (including their separators) must match exactly. The
+  // final word may be a prefix: "ope" and "open sett" both match Open Settings.
   let wordStart = normalizedQuery.length;
   while (
     wordStart > 0 &&
@@ -97,6 +106,13 @@ function isWordStart(target: string, index: number): boolean {
   return WORD_BOUNDARY.test(target[index - 1] ?? '');
 }
 
+/**
+ * Reject "scattered" subsequence matches. `fuzzyMatch` accepts any in-order
+ * subsequence, so a 6-char query happily matches random characters spread
+ * across a long chat title — pure noise in the palette. A match is coherent
+ * when it contains a substring-like consecutive run, or when most characters
+ * land on word starts (acronym-style, e.g. "bwa" → "build-web-apps").
+ */
 function isCoherentMatch(
   target: string,
   indices: readonly number[],
@@ -126,12 +142,20 @@ function coherentFieldMatch(
   target: string,
 ): ReturnType<typeof fuzzyMatch> {
   const match = fuzzyMatch(query, target);
+  // `indices.length` is the normalized (trimmed) query length — the number of
+  // characters that actually had to match.
   if (!match || !isCoherentMatch(target, match.indices, match.indices.length)) {
     return null;
   }
   return match;
 }
 
+/**
+ * Score an item against a non-empty query: title at full weight (keeping
+ * indices for highlighting), subtitle and keywords at reduced weight
+ * (match-only). Scattered subsequence matches are rejected per field (see
+ * {@link isCoherentMatch}). Returns null when no field matches.
+ */
 function scoreItem<T extends SearchPaletteItem>(
   item: T,
   query: string,
@@ -245,6 +269,11 @@ function flatten<T extends SearchPaletteItem>(
   };
 }
 
+/**
+ * Split a raw palette query into its `>`-commands-only flag and the trimmed
+ * search text (prefix stripped). Exported so the palette can reuse the same
+ * parsing to gate its deferred content search.
+ */
 export function parseSearchPaletteQuery(rawQuery: string): {
   commandsOnly: boolean;
   query: string;
@@ -257,6 +286,7 @@ export function parseSearchPaletteQuery(rawQuery: string): {
   return { commandsOnly, query };
 }
 
+/** Empty-query view: "Recent" chats/worktrees by recency + top commands. */
 function buildEmptyQueryRanking<T extends SearchPaletteItem>(
   items: readonly T[],
   commandsOnly: boolean,
@@ -278,6 +308,7 @@ function buildEmptyQueryRanking<T extends SearchPaletteItem>(
     );
 
   if (commandsOnly) {
+    // `>` with no text → the full commands catalog.
     return flatten([cappedSection('commands', 'Commands', commands, Infinity)]);
   }
 
@@ -312,6 +343,19 @@ function buildEmptyQueryRanking<T extends SearchPaletteItem>(
   return flatten(sections);
 }
 
+/**
+ * Rank the host's items into grouped, capped, ordered sections plus a
+ * flattened keyboard-nav list. `chat-content` (the deferred text search) is
+ * NOT ranked here — it is appended separately so existing indices stay
+ * stable when it arrives.
+ *
+ * - `>` prefix filters to commands only (prefix stripped before matching).
+ * - Empty query returns "Recent" by recency + commands with shortcuts first,
+ *   then alphabetical within each group.
+ * - Otherwise: fuzzy score first, then shortcut presence, recency, and title.
+ *   Sections are ordered by their best item's score (exact matches bubble to
+ *   the top); commands stay last unless their best title match is strong.
+ */
 export function rankSearchPaletteItems<T extends SearchPaletteItem>(
   items: readonly T[],
   rawQuery: string,
@@ -376,6 +420,10 @@ export function rankSearchPaletteItems<T extends SearchPaletteItem>(
     });
   }
 
+  // Sections are ordered by their strongest match so an exact hit (skill name,
+  // chat title, …) always surfaces at the top regardless of its entity kind.
+  // Weak command title matches stay last; strong matches compete by score.
+  // Equal scores keep canonical order, including Commands last.
   const topCommand = grouped.get('command')?.[0];
   const commandsStrong =
     topCommand !== undefined &&
@@ -395,6 +443,11 @@ export function rankSearchPaletteItems<T extends SearchPaletteItem>(
   return flatten(candidatesByScore.map((candidate) => candidate.section));
 }
 
+/**
+ * Append the deferred "In content" section (already ranked by the host's text
+ * search) to an existing ranking. Appending keeps earlier section indices — and the
+ * current keyboard selection — stable.
+ */
 export function withSearchPaletteContentSection<T extends SearchPaletteItem>(
   ranking: SearchPaletteRanking<T>,
   contentItems: readonly T[],
@@ -414,6 +467,11 @@ export function withSearchPaletteContentSection<T extends SearchPaletteItem>(
   ]);
 }
 
+/**
+ * The empty-query view of a narrowed scope: its kinds in canonical section
+ * order, newest first (commands with shortcuts first, then by name), capped
+ * like a search result section. All keeps the Recent and Commands view.
+ */
 export function rankSearchPaletteScopeWithoutQuery<T extends SearchPaletteItem>(
   items: readonly T[],
   expandedSectionIds: ReadonlySet<string>,
@@ -422,6 +480,8 @@ export function rankSearchPaletteScopeWithoutQuery<T extends SearchPaletteItem>(
   for (const kind of SEARCH_PALETTE_SECTION_ORDER) {
     const ranked: SearchPaletteRankedItem<T>[] = items
       .filter((item) => item.kind === kind)
+      // Equal scores keep the default selection on the first displayed row;
+      // timestamps sort only within each canonical section below.
       .map((item) => ({ item, score: 0, titleIndices: [] }))
       .sort((a, b) =>
         kind === 'command'

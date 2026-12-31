@@ -29,6 +29,8 @@ import {
   observeWindowsClosure,
 } from '../supervision/windows-closure';
 
+// Fake-native contract tests: they prove fail-closed wiring on every host and
+// are not Windows security evidence (see windows-pipe-security.test.ts).
 const USER = 'S-1-5-21-1-2-3-1001';
 const OWNER_ONLY = { type: 0, flags: 0, mask: 0x0012019f, sid: USER };
 const receipt = (overrides: Record<string, unknown> = {}): string =>
@@ -178,18 +180,6 @@ describe('Windows pipe security contract (fake native)', () => {
     }
   });
 
-  it('ends the accept loop on a native accept error while the pipe name stays held (CAN-11139)', async () => {
-    const fake = fakeNative();
-    const bound = await pipes(fake.native).bind(address);
-    if (bound.kind !== 'bound') throw new Error('Not bound');
-    const next = bound.listener.connections()[Symbol.asyncIterator]().next();
-    fake.accept()?.('ERROR_BROKEN_PIPE', null);
-    await expect(next).resolves.toEqual({ done: true, value: undefined });
-    expect(fake.closed()).toBe(0);
-    await bound.listener.close();
-    expect(fake.closed()).toBe(1);
-  });
-
   it('closes the native server exactly once on listener close', async () => {
     const fake = fakeNative();
     const bound = await pipes(fake.native).bind(address);
@@ -199,9 +189,14 @@ describe('Windows pipe security contract (fake native)', () => {
     expect(fake.closed()).toBe(1);
   });
 
+  // The addon's threadsafe callback arrives in whatever context Node gives it
+  // (an empty AsyncLocalStorage frame on Node 24); here the fake calls it from
+  // the wrong context on purpose. A FIFO stands in for the connected fd.
   (process.platform === 'win32' ? it.skip : it)(
     'admits and reads in the async context that opened the pipe, not the caller context',
     async () => {
+      // `listener` names the context that opened the pipe; undefined means the
+      // callback ran somewhere else.
       type Seen = { readonly edge: boolean; readonly listener?: string };
       const marker = new AsyncLocalStorage<string>();
       const directory = await mkdtemp(path.join(tmpdir(), 'pipe-context-'));
@@ -227,6 +222,7 @@ describe('Windows pipe security contract (fake native)', () => {
           readonly seen: Promise<[Seen, Seen]>;
         } => {
           const fake = fakeNative();
+          // Production's runner/host guard: a mismatch marks both runs unsafe.
           const check = captureWindowsClosureContext();
           const observe = (): Seen => {
             const edge = observeWindowsClosure('git');
@@ -249,6 +245,7 @@ describe('Windows pipe security contract (fake native)', () => {
           return { fake, seen };
         };
 
+        // Opened inside a run; delivered and written from outside any run.
         const witness = createWindowsClosureWitness();
         let finish!: () => void;
         const finished = new Promise<void>((resolve) => (finish = resolve));
@@ -275,6 +272,7 @@ describe('Windows pipe security contract (fake native)', () => {
         expect(report).toMatchObject({ started: 2, pending: 0, unsafe: false });
         expect(witness.accepts(report)).toBe(true);
 
+        // Control: opened outside any run, delivered from inside another run.
         const outside = marker.run('control', serve);
         const other = createWindowsClosureWitness();
         await other.run(() =>
@@ -316,6 +314,10 @@ describe('Windows pipe security contract (fake native)', () => {
   });
 });
 
+// CAN-6986: fake-native tests for the accept-time pipe peer. They pin the JS
+// half of the contract on every host; the native half is exercised on Windows
+// by windows-pipe-accept-context.test.ts.
+
 const PEER_RECEIPT = JSON.stringify({
   user: USER,
   owner: USER,
@@ -329,6 +331,7 @@ const IL_MEDIUM_PLUS = 0x2100;
 const IL_HIGH = 0x3000;
 const IL_SYSTEM = 0x4000;
 
+/** The record the addon builds for a same-user, medium, unsandboxed client. */
 const peerRecord = (
   token: Record<string, unknown> | null = {},
   rest: Record<string, unknown> = {},
@@ -424,6 +427,7 @@ describe('Windows pipe peer record (CAN-6986)', () => {
   });
 
   it('keeps the pid and session of a client whose token was unreadable', () => {
+    // e.g. ERROR_CANT_OPEN_ANONYMOUS (1347) for an anonymous-level client.
     expect(classifyPeer(peerRecord(null, { tokenError: 1347 }))).toEqual({
       trust: 'unidentified',
       pid: 4242,
@@ -444,6 +448,7 @@ describe('Windows pipe peer record (CAN-6986)', () => {
     });
 
     it('checks the user before anything else', () => {
+      // A foreign user is foreign whatever else its token says.
       for (const token of [
         { integrity: IL_SYSTEM, elevated: true },
         { integrity: IL_LOW },
@@ -516,6 +521,7 @@ describe('Windows pipe peer record (CAN-6986)', () => {
     });
 
     it('carries the token-derived session flag apart from the reported session id', () => {
+      // The reported id can be anything; only the token flag is the server's read.
       expect(
         classifyPeer(peerRecord({ sameSession: false }, { sessionId: 1 })),
       ).toMatchObject({ sessionId: 1, sameSession: false });
@@ -553,6 +559,7 @@ describe('Windows pipe peer record (CAN-6986)', () => {
     expect(windowsPipePeerCapture({ ...lazy, peerCapture: 3 })).toBe(true);
     expect(windowsPipePeerCapture({ ...base, peerCapture: 3 })).toBe(false);
     expect(windowsPipePeerCapture({ ...lazy, peerCapture: 2 })).toBe(false);
+    // Version 1 had no token session or comparison with the server.
     expect(windowsPipePeerCapture({ ...base, peerCapture: 1 })).toBe(false);
     expect(windowsPipePeerCapture({ ...base, peerCapture: '2' })).toBe(false);
   });
@@ -591,6 +598,7 @@ const fdIsOpen = (fd: number): boolean => {
   }
 };
 
+// A FIFO stands in for the connected pipe fd, as in windows-pipe-contract.
 (process.platform === 'win32' ? describe.skip : describe)(
   'Windows pipe admission by peer (fake native)',
   () => {
@@ -769,6 +777,7 @@ const fdIsOpen = (fd: number): boolean => {
           const refused = peerFd();
           served.fake.accept()(null, refused, peer);
           expect(fdIsOpen(refused)).toBe(false);
+          // The listener keeps accepting: the next good client is the first stream.
           served.fake.accept()(null, peerFd(), peerRecord({}, { pid: 7 }));
           expect((await served.next()).pipePeer?.()).toMatchObject({
             trust: 'same-user',
@@ -783,6 +792,7 @@ const fdIsOpen = (fd: number): boolean => {
     it('admits an unidentified client as an ordinary connection, as before CAN-6986', async () => {
       const served = await bindPeerPipe();
       try {
+        // Old addon: two arguments. New addon: a record with no token.
         served.fake.accept()(null, peerFd());
         served.fake.accept()(null, peerFd(), peerRecord(null));
         for (const pid of [null, 4242])

@@ -6,12 +6,14 @@ import {
   type ExistingShareOwner,
 } from './deriveExistingShare';
 
+/** Serializable provenance for shared-resource details on either host. */
 export interface SharedResourceProvenance {
   readonly author: string | null;
   readonly organizationName: string | null;
   readonly audience: ExistingShareAudienceLabel | null;
 }
 
+/** The resource's owning organization, with structurally Personal audiences omitted. */
 export function sharedResourceOrganizationName(
   owner: ExistingShareOwner | null | undefined,
   audience: ExistingShareAudienceLabel | null,
@@ -26,6 +28,7 @@ export function sharedResourceOrganizationName(
   return name?.trim() || null;
 }
 
+/** The host selects the author using its existing name/email privacy policy. */
 export function sharedResourceProvenance(
   facts: ExistingShareFacts,
   author: string | null | undefined,
@@ -39,6 +42,7 @@ export function sharedResourceProvenance(
   };
 }
 
+/** Adapt the project-template audience without changing its existing label semantics. */
 export function sharedWorkspaceTemplateProvenance(
   template: Pick<
     WorkspaceTemplateShareSummary,

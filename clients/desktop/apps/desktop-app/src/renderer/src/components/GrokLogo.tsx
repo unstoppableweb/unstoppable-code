@@ -1,5 +1,9 @@
 import type { JSX, SVGProps } from 'react';
 
+/**
+ * Grok's mark: the two shapes of Grok's own icon
+ * (https://grok.com/images/favicon.svg) without its tile background.
+ */
 export function GrokLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   return (
     <svg

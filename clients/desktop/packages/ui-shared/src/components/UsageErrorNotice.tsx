@@ -2,11 +2,13 @@
 
 import { CodeBlock } from '../primitives/CodeBlock';
 import { useEffect, useState, type JSX } from 'react';
-import type { UsageStatusAction } from './UsageIndicator';
 import { Notice, NoticeButton } from '../primitives/Notice';
 
+// Browsers fire a longer `setTimeout` at once; a farther deadline is
+// re-checked after this delay instead.
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
+/** Epoch milliseconds of a retry deadline, or null when absent/unparseable. */
 export function parseUsageRetryAt(retryAt: string | undefined): number | null {
   if (!retryAt) {
     return null;
@@ -15,6 +17,12 @@ export function parseUsageRetryAt(retryAt: string | undefined): number | null {
   return Number.isFinite(at) ? at : null;
 }
 
+/**
+ * Whether a usage retry must still wait for `retryAt` (the time before which
+ * the main process will not ask the provider again). Re-renders on its own
+ * when the deadline passes; the pending timer is cleared on unmount or when
+ * `retryAt` changes. Absent or unparseable deadlines never wait.
+ */
 export function useUsageRetryWait(retryAt: string | undefined): boolean {
   const retryAtMs = parseUsageRetryAt(retryAt);
   const [tick, setTick] = useState(0);
@@ -33,11 +41,13 @@ export function useUsageRetryWait(retryAt: string | undefined): boolean {
       Math.min(remaining, MAX_TIMEOUT_MS),
     );
     return (): void => clearTimeout(timer);
+    // `tick` re-arms the timer after a clamped (far-future) delay fires.
   }, [retryAtMs, tick]);
 
   return waiting;
 }
 
+/** The short title that leads the line; the headline follows it. */
 function titleForKind(kind: UsageErrorNoticeProps['info']['kind']): string {
   switch (kind) {
     case 'auth':
@@ -56,7 +66,9 @@ function titleForKind(kind: UsageErrorNoticeProps['info']['kind']): string {
 }
 
 export interface UsageErrorNoticeProps {
+  /** Human label of the usage source, e.g. `Claude`, `Codex`, `AI Credits`. */
   label: string;
+  /** Prefix for the notice's stable test ids: `<prefix>-error[-retry|…]`. */
   testIdPrefix: string;
   info: {
     kind:
@@ -70,22 +82,33 @@ export interface UsageErrorNoticeProps {
     detail?: string;
     retryAt?: string;
   };
+  /** Host supplies source-specific fallback copy and locale-aware time display. */
   defaultHeadline: string;
   formatRetryTimeLabel: (at: string | undefined) => string | null;
-  action?: UsageStatusAction;
+  /** Re-run the failed fetch. Omitted (or kind `unsupported`) hides the action. */
   onRetry?: () => void;
+  /** Disables the retry action while a refresh is already in flight. */
   retrying?: boolean;
+  /** The surface still shows the last windows the provider reported. */
   showingRetainedUsage?: boolean;
+  /** Panel-optimized spacing, mirroring the usage cards' prop. */
   frameless?: boolean;
 }
 
+/**
+ * Friendly callout for a failed usage/rate-limit fetch, shared by the
+ * provider usage cards and the AI Credits card. Renders classified copy with
+ * a retry affordance instead of the raw provider/transport message; the raw
+ * text stays available behind a "Show details" action beside Retry (a
+ * secondary notice button, not a text link) and expands under the message
+ * for diagnostics.
+ */
 export function UsageErrorNotice({
   label,
   testIdPrefix,
   info,
   defaultHeadline,
   formatRetryTimeLabel,
-  action,
   onRetry,
   retrying = false,
   showingRetainedUsage = false,
@@ -122,10 +145,13 @@ export function UsageErrorNotice({
           : []),
       ].join(' ')
     : headline;
+  // The retry time changes while the notice stays up, so it sits in `detail`.
   const retryLine = isRateLimited ? retrySentence : undefined;
   const detail =
     info.detail && info.detail !== headline ? info.detail : undefined;
   const detailsId = `${testIdPrefix}-error-details`;
+  // Retrying an account/plan that has no usage data cannot succeed; the
+  // header refresh remains available for the skeptical.
   const showRetry = Boolean(onRetry) && info.kind !== 'unsupported';
 
   return (
@@ -134,25 +160,18 @@ export function UsageErrorNotice({
         intent="attention"
         title={titleForKind(info.kind)}
         data-testid={`${testIdPrefix}-error`}
-        {...(detail || showRetry || action
+        {...(detail || showRetry
           ? {
               actions: (
                 <>
-                  {action && (
-                    <NoticeButton
-                      variant="primary"
-                      data-testid={`${testIdPrefix}-error-action`}
-                      disabled={action.busy}
-                      onClick={action.run}
-                    >
-                      {action.label}
-                    </NoticeButton>
-                  )}
                   {detail && (
                     <NoticeButton
                       variant="secondary"
                       data-testid={`${testIdPrefix}-error-details-toggle`}
                       aria-expanded={detailsOpen}
+                      // Only while open: the raw error is unmounted when
+                      // collapsed, and `aria-controls` must name an element
+                      // that exists.
                       {...(detailsOpen ? { 'aria-controls': detailsId } : {})}
                       onClick={(): void => setDetailsOpen((open) => !open)}
                     >
@@ -166,6 +185,7 @@ export function UsageErrorNotice({
                       onClick={onRetry}
                       busy={retrying}
                       busyLabel="Trying again…"
+                      // Keeps the pressed button focusable while it runs.
                       aria-disabled={retrying || undefined}
                       disabled={isRateLimited && waitingForRetry}
                     >

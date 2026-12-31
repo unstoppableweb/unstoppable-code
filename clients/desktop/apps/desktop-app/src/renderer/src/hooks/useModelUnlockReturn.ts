@@ -35,7 +35,22 @@ import {
   type AiCreditsHandoffAccountIdentity,
 } from '@/stores/aiCreditsHandoffStore';
 
+/**
+ * Follow a browser checkout back into the app (CAN-4028).
+ *
+ * Mount exactly once, at the app root. It owns every reason the desktop
+ * re-checks access while a purchase is pending — the poll loop, the return
+ * link, and a window focus — and every reason it stops: completion, a newer
+ * intent, sign-out or an account switch, an owner change, the timeout, and
+ * unmount. Keeping them in one place is what guarantees a single loop.
+ *
+ * None of these triggers decides anything. Each one asks the server again,
+ * and `modelUnlockIntent` acts only on that answer.
+ */
 export function useModelUnlockReturn(): void {
+  // The poll loop exists exactly while an intent is `waiting`. Selecting the
+  // id rather than the phase restarts the loop for a newer intent and tears it
+  // down on every terminal phase with no extra bookkeeping.
   const pollingRequestId = useModelUnlockIntentStore((state) =>
     state.phase === 'waiting' ? state.intent?.requestId : undefined,
   );
@@ -55,6 +70,7 @@ export function useModelUnlockReturn(): void {
         .getState()
         .addToast(MODEL_LIBRARY_UNLOCK_COPY.confirmed, 'success');
       if (intent.chatId === null) return;
+      // The in-chat confirmation (CAN-5027) for the chat it started in.
       if (useModelUnlockConfirmationStore.getState().accountReady) {
         recordModelUnlockConfirmation(intent);
       } else {
@@ -64,6 +80,8 @@ export function useModelUnlockReturn(): void {
     const unsubscribeReturn = window.api?.onDeepLinkBillingUnlocked?.(
       handleBillingReturnLink,
     );
+    // Coming back to the window is the usual way a purchase ends, with or
+    // without a return link. Only worth a read while something is pending.
     const handleFocus = (): void => {
       if (
         !accountReadPending &&
@@ -78,6 +96,12 @@ export function useModelUnlockReturn(): void {
         void checkModelUnlockNow();
       }
     };
+    // Sign-out and account switches. Resolved against the saved credential
+    // rather than assumed from the event, which also fires for a balance
+    // change on the same account. A confirmed unlock outlives its pending
+    // intent, so its confirmation is reconciled even when nothing is pending.
+    // The usage-limit arrival confirmation (CAN-5160) and pending credits
+    // checkouts (CAN-5534) share the same guard.
     const handleAccountChanged = (): void => {
       if (
         useModelUnlockIntentStore.getState().intent === null &&
@@ -103,6 +127,8 @@ export function useModelUnlockReturn(): void {
         if (handoffIdentity.kind !== 'unreadable') {
           reconcileAiCreditsArrivalAccount(accountKey);
         }
+        // A failed read is not a sign-out for a pending checkout: the browser
+        // purchase may still land, so it keeps waiting, unattributed.
         reconcileAiCreditsHandoffAccount(handoffIdentity);
         if (queuedConfirmation?.accountId === accountKey) {
           recordModelUnlockConfirmation(queuedConfirmation);
@@ -110,6 +136,7 @@ export function useModelUnlockReturn(): void {
         queuedConfirmation = null;
       };
       const unreadable = (): void => {
+        // An unreadable account cannot be shown to still be the buyer.
         reconcile(null, { kind: 'unreadable' });
       };
       const loadAccount = window.api?.loadCanopyCloudAccount;
@@ -151,6 +178,10 @@ export function useModelUnlockReturn(): void {
     };
   }, []);
 
+  // Owner change. The navigation context is part of every owner scope, so a
+  // switch means the pending model may now belong to different work. The
+  // purchase itself is unaffected; only the follow-up is dropped, and a
+  // confirmation already shown stays.
   const navigationKey = useNavigationScopeKey();
   useEffect(
     () => (): void => {

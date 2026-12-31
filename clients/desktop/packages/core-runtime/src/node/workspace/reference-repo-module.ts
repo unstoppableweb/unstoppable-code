@@ -62,17 +62,29 @@ export type CoreWorkspaceHomeEnvironmentRuntimePorts = Omit<
 
 export interface CoreWorkspaceReferenceRepoModuleOptions extends CoreWorkspaceDriftReadOptions {
   readonly probe: ReferenceRepoProbePorts;
+  /**
+   * The Files module's walk inputs (for Home's baseline and Cowork file
+   * indexes) plus its shared daemon Git host `toplevel` read for project facts.
+   */
   readonly fileIndexInputs: Pick<
     ReadOnlyDirectoryInputs,
     'searchOptions' | 'readRepositoryToplevel' | 'operatingSystem'
   >;
+  /**
+   * Daemon provider discovery ports for `core.workspace.homeEnvironment.discover`
+   * and `core.workspace.worktreeEnvironment.discover` (CAN-9912).
+   */
   readonly homeEnvironment?: CoreWorkspaceHomeEnvironmentRuntimePorts;
+  /** Explicit host operating system override (defaults to `fileIndexInputs.operatingSystem ?? null`). */
   readonly platform?: PlatformOperatingSystem;
+  /** Clock for the project-facts remote cache TTL (`Date.now` by default). */
   readonly now?: () => number;
 }
 
+/** How long a repository's normalized origin is reused before Git is asked again. */
 const PROJECT_FACTS_REMOTE_TTL_MS = 60_000;
 const PROJECT_FACTS_REMOTE_CACHE_LIMIT = 2_048;
+/** Shared cap on concurrent project-facts Git probes across all callers. */
 const PROJECT_FACTS_MAX_CONCURRENCY = 8;
 
 interface CachedProjectFactsRemote {
@@ -94,6 +106,10 @@ interface InFlightProjectFactsProbe {
   cancelQueued: (() => void) | null;
 }
 
+/**
+ * Normalizes a filesystem path for exact checkout-root equality across
+ * symlinks, trailing separators, and Windows slash/casing/extended-prefix forms.
+ */
 async function normalizeRootForComparison(
   target: string,
   platform: PlatformOperatingSystem | null,
@@ -146,6 +162,10 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+/**
+ * Credential-free `host/path` key matching desktop `repositoryKeyOf`, or null
+ * for a local path, `file:` URL, bundle or malformed remote.
+ */
 function normalizedRepositoryKey(remote: string): string | null {
   const key = normalizeRepoRemote(remote)?.remoteKey;
   return key !== undefined &&
@@ -165,6 +185,7 @@ function invalid(message: string): CanopyOperationError {
 const isGitWriter = (context: CanopyHandlerContext): boolean =>
   context.caller.grants.includes(WORKER_GIT_GRANTS.write);
 
+/** Refreshes start shadow writes: the caller must hold the Git write too. */
 function assertGitWriter(context: CanopyHandlerContext): void {
   if (!isGitWriter(context))
     throw new CanopyOperationError({
@@ -179,6 +200,13 @@ export {
   inspectReferenceRepo,
 } from './reference-repo-probe';
 
+/**
+ * `workspace:read-settings-data` and the reference repository status owner
+ * on core-daemon (CAN-9912). The settings read is main's composition over the
+ * W5 manifest image, the reference checkouts' config files and the owner's
+ * cached status. It writes nothing; only the owner's `health` probes write a
+ * repository shadow, through the daemon's own fenced dispatch.
+ */
 export function createCoreWorkspaceReferenceRepoModule(
   options: CoreWorkspaceReferenceRepoModuleOptions,
 ): RuntimeModule {
@@ -282,6 +310,12 @@ export function createCoreWorkspaceReferenceRepoModule(
           return;
         }
         if (requireExactRoot) {
+          // For multi-repo source folders, confirm the discovered Git checkout
+          // root equals the recorded folder so a plain directory nested inside
+          // a parent Git checkout never inherits the parent's origin; linked
+          // worktrees report their own root here. Single-repo checkouts and
+          // explicitly selected member repos preserve normal Git discovery for
+          // imported subfolders.
           const toplevel = await readToplevel(repoPath, controller.signal);
           if (controller.signal.aborted) {
             finishProbe({ kind: 'aborted' });
@@ -430,6 +464,7 @@ export function createCoreWorkspaceReferenceRepoModule(
         (await projectFactsAddressOf(config.repoPath, signal, false)) ?? null,
       );
     } else if (config.type === 'multi-repo') {
+      // A multi-repo source folder that is not a Git checkout root is left out.
       const root = config.sourceRepoPath
         ? await projectFactsAddressOf(config.sourceRepoPath, signal, true)
         : undefined;
@@ -454,6 +489,7 @@ export function createCoreWorkspaceReferenceRepoModule(
       return configured;
     }
   };
+  // An invalid file fails the read, as main's `readCanopyJson` did.
   const configAt = async (dir: string): Promise<ConfigFile | null> => {
     const verdict = await options.canopyJson.read(dir);
     if (verdict.kind === 'invalid')
@@ -580,6 +616,8 @@ export function createCoreWorkspaceReferenceRepoModule(
             manifest = await configAt(referenceRepoPath);
           } else if (config.sourceRepoPath) {
             referenceRepoPath = await referenceRoot(config.sourceRepoPath);
+            // The read's refresh may end in a shadow write: only a caller
+            // that may start one queues it (main's peer holds both grants).
             if (isGitWriter(context)) owner.requestRefresh(workspaceId);
             referenceRepoStatus = owner.getCachedStatus(workspaceId);
           }
@@ -606,6 +644,7 @@ export function createCoreWorkspaceReferenceRepoModule(
               readConfigFile: (dir) => options.canopyJson.read(dir),
             },
           );
+          // A worktree's own checkout shows its branch's manifest.
           const worktreeManifest = worktreeId
             ? await configAt(worktreeRoot(workspaceId, worktreeId))
             : null;
@@ -622,21 +661,26 @@ export function createCoreWorkspaceReferenceRepoModule(
             driftTargetPath: drift.targetCanopyJsonPath,
             driftWorktreeId: worktreeId,
           };
+          // JSON text drops undefined members, as the IPC reply did.
           return JSON.parse(
             JSON.stringify(result),
           ) as CoreWorkspaceSettingsGetResult;
         },
+        // CAN-9912 G3: may fetch a shadow, so the Git write is needed too.
         'core.workspace.baselineFileIndex.get': (params, context) => {
           assertGitWriter(context);
           if (!isValidId(params.workspaceId))
             throw invalid('Invalid workspaceId');
           return baselineFileIndex(params, context);
         },
+        // CAN-9912: the Cowork folder; the handler checks the Files read.
         'core.workspace.coworkFileIndex.get': (params, context) => {
           if (!isValidId(params.workspaceId))
             throw invalid('Invalid workspaceId');
           return coworkFileIndex(params, context);
         },
+        // CAN-9912: credential-free project matching facts for this computer's
+        // own windows (`remote-control:computer-project-facts`).
         'core.workspace.projectFacts.read': async (params, context) => {
           const ids = new Set<string>();
           for (const workspaceId of params.workspaceIds) {
@@ -656,6 +700,7 @@ export function createCoreWorkspaceReferenceRepoModule(
                 ] as const;
               } catch (error) {
                 if (context.signal.aborted) throw error;
+                // An unreadable or missing project matches by nothing: omitted.
                 return [workspaceId, null] as const;
               }
             },
@@ -705,6 +750,7 @@ export function createCoreWorkspaceReferenceRepoModule(
         },
         'core.workspace.referenceRepo.tracked.sync': (params, context) => {
           assertGitWriter(context);
+          // Ids only: each probe resolves the id from the daemon's records.
           const ids = params.workspaceIds.filter(isValidId);
           owner.syncTrackedWorkspaces(
             ids,
@@ -720,6 +766,7 @@ export function createCoreWorkspaceReferenceRepoModule(
           sink,
         ) => {
           sinks.add(sink);
+          // A reopened stream missed what the owner emitted meanwhile.
           for (const event of owner.cachedStatusEvents()) sink.emit(event);
           return Promise.resolve(() => {
             sinks.delete(sink);

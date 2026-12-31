@@ -23,21 +23,27 @@ const MAX_CACHED_BYTES = 12 * 1024 * 1024;
 const MAX_IN_FLIGHT_READS = 2;
 const MAX_QUEUED_READS = 32;
 
+/** The newest page or one older page in a transcript chain. */
 export interface DelegationPageReadRequest {
   readonly source: TranscriptReadSource;
   readonly target: DelegationReadTarget;
   readonly cursor: string;
+  /** Scope lifecycle epoch; older-epoch cache entries are unreachable. */
   readonly epoch: number;
+  /** Latest accepted stream revision hint, when available. */
   readonly streamRevisionHint?: number;
 }
 
+/** One bounded row page. Epoch and revision never cross the transport seam. */
 export interface DelegationBlocksReadRequest extends DelegationBlocksRequest {
   readonly epoch: number;
   readonly streamRevisionHint?: number;
 }
 
+/** Omitted epoch retains the legacy reader's epoch zero identity. */
 export interface DelegationContentReadRequest extends TranscriptContentRequest {
   readonly epoch?: number;
+  /** UI-local transcript fence; never sent to the transport. */
   readonly streamRevision?: number;
 }
 
@@ -51,8 +57,11 @@ export interface DelegationRevisionAdvanceRequest extends DelegationTargetLeaseR
   readonly streamRevisionHint: number;
 }
 
+/** The client-bound page and full-content reader store. */
 export interface DelegationPagesState {
+  /** Retain the target's revision fence for as long as its reader is mounted. */
   retainTarget?(this: void, request: DelegationTargetLeaseRequest): () => void;
+  /** Advance a history target's fence without making a transport read. */
   advanceRevision?(this: void, request: DelegationRevisionAdvanceRequest): void;
   readPage(
     request: DelegationPageReadRequest,
@@ -318,6 +327,7 @@ function blocksPosition(request: DelegationBlocksRequest): string {
   ]);
 }
 
+/** Create one provider-lifecycle transcript reader store for a client. */
 export function createDelegationPagesStore(
   client: CanopyClient,
 ): ClientStore<DelegationPagesState> {
@@ -410,6 +420,8 @@ export function createDelegationPagesStore(
   const abandonJob = (job: ReadJob): void => {
     removeFlightIndex(job);
     if (job.started) {
+      // The adapter fences before and after its relay call; abort does not free
+      // this permit until that underlying promise settles.
       job.controller.abort();
       return;
     }
@@ -622,6 +634,7 @@ export function createDelegationPagesStore(
     job.invalidated = true;
     removeFlightIndex(job);
     if (job.started) {
+      // Running transports keep their permit until the underlying promise settles.
       job.controller.abort();
     } else {
       removeFromQueue(job);
@@ -648,6 +661,8 @@ export function createDelegationPagesStore(
     if (current !== undefined && revision <= current) {
       return;
     }
+    // Keep the new fence visible while callers synchronously admit its job or
+    // cache owner. Pruning here after invalidating older jobs could drop it.
     latestHints.set(targetKey, revision);
     for (const [key, entry] of Array.from(cache.entries())) {
       if (entry.targetKey === targetKey && entry.revision < revision) {
@@ -1237,6 +1252,7 @@ export function createDelegationPagesStore(
 
 const delegationPagesStoreKey = Symbol('delegation-pages-store');
 
+/** Access the one transcript store owned by the current client provider. */
 export function useDelegationPagesStore(): ClientStore<DelegationPagesState> {
   return useCanopyClientStore(
     delegationPagesStoreKey,
@@ -1244,6 +1260,7 @@ export function useDelegationPagesStore(): ClientStore<DelegationPagesState> {
   );
 }
 
+/** Explicit alias for call sites that prefer the `*StoreApi` naming pattern. */
 export function useDelegationPagesStoreApi(): ClientStore<DelegationPagesState> {
   return useDelegationPagesStore();
 }

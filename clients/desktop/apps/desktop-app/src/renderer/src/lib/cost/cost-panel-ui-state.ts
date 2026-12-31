@@ -4,6 +4,13 @@ import type {
   SessionBreakdownView,
 } from '@canopy/protocol/cost-view';
 
+/*
+ * What an open cost panel tells App Advisor: its scope, which view it is,
+ * the read status and counts. Chat names, figures and model names stay out;
+ * the assistant reads cost through the panel, not through UI state.
+ */
+
+/** Current-UI-state key prefix for one open cost panel. */
 export const COST_PANEL_UI_STATE_PREFIX = 'cost.panel.';
 
 type CostReadStatus = 'idle' | 'loading' | 'ready' | 'problem';

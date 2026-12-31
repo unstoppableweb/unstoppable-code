@@ -2,6 +2,9 @@ import * as shared from '@canopy/desktop-shared/lib/automation-share/pipeline-do
 import type { AfterReadPort } from '@canopy/desktop-shared/lib/automation-share/port';
 import { rendererPipelineReadPort } from './pipelineReadPort';
 
+// Reading a workflow lives in desktop-shared so Electron main reads the same
+// way when App Advisor shares an automation (CAN-6003); the window binds its
+// own preload APIs.
 export {
   hashPipelineDocumentYaml,
   pipelineInfoToDocumentLocator,

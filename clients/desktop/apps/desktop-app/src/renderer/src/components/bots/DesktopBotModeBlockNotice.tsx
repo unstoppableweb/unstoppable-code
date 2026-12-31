@@ -4,6 +4,10 @@ import { BotModeBlockNotice } from '@canopy/ui-app/bots';
 import { requestBotModeReview } from '@/lib/bots/bot-mode-review';
 import { useBotDisplayName } from '@/lib/bots/useBotDisplayName';
 
+/**
+ * CAN-10162 R5: a step a Bot's mode stopped, in its run's detail on
+ * desktop; Review Bot mode opens that Bot's own mode dialog.
+ */
 export function DesktopBotModeBlockNotice({
   block,
   details,

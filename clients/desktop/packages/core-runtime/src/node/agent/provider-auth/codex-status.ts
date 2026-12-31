@@ -1,6 +1,8 @@
 import type { CoreProviderAuthStatus } from '@canopy/protocol/canopy-core';
 import { fingerprintProviderAuthStatus } from './state';
 
+// Select only the display fields from account/read. In particular, do not
+// retain userId, workspaceRouting, credential data or provider diagnostics.
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -20,6 +22,8 @@ export async function buildCodexAuthStatus(
     throw new Error('Invalid Codex account response.');
   const { account, requiresOpenaiAuth } = payload;
   if (account === null) {
+    // A custom provider may need no OpenAI login. Reporting a logout here
+    // could switch a working account onto a billable credits lane.
     return {
       authenticated: false,
       accountLabel: null,

@@ -1,3 +1,31 @@
+/**
+ * The New Bot dialog's route (CAN-7405, BOTS-26): the person's own Create
+ * from this computer's app window, to the Bot registry's one creation path.
+ *
+ * - The sender must be the live main frame of one of this computer's app
+ *   windows; a Remote Control bridge, another frame or any other page is
+ *   refused before anything is read or written. The channel is `blocked` for
+ *   Remote Control, and no agent action, tool or CLI command maps to it.
+ *   Agents propose Bots with `bots.propose`; only the person creates.
+ * - The Bot is created by `core.bots.create` as the person, keyed by the
+ *   dialog's idempotency key, so a replay after an unknown outcome returns
+ *   the Bot already created and never makes a second one.
+ * - Instructions the person edited are then saved into the new Bot's home
+ *   (`AGENTS.md`). Without them, the home keeps the orchestration template
+ *   that creation scaffolds. A save that fails leaves the Bot created and
+ *   says so; replaying the same request saves them once.
+ * - A template the dialog names (CAN-10491) is resolved before anything is
+ *   written (CAN-10571: the verified curated catalog first, then the
+ *   bundled list): an unknown key or a version other than the one resolved
+ *   is `invalid_input`. Once the Bot exists, it records the template once
+ *   (`templateSetupSaved`); the snapshot it stores comes from the resolver,
+ *   never from the window. A replay records it at most once.
+ * - Then the template's routines (CAN-10492) are added off and held, each
+ *   under the dialog's key and its id, with content from the list only.
+ *   `templateSetupSaved` covers them: true once every one has its record. A
+ *   replay finds each one and adds only what is missing.
+ * - Bots off: nothing is read or written.
+ */
 import type { IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
@@ -6,6 +34,10 @@ import type {
   BotCreateResponse,
 } from '@canopy/desktop-shared/lib/bot-proposals';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import type {
+  AppAdvisorClaudeMdLoadResponse,
+  AppAdvisorClaudeMdSaveRequest,
+} from '@canopy/desktop-shared/types';
 import {
   BOT_GRANTS,
   BOT_PLACEMENT_MAX_PINS,
@@ -31,8 +63,13 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-id
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { registerIpcHandler } from './register';
 
+/** Longest instructions the dialog may send, in characters. */
 export const BOT_CREATE_MAX_INSTRUCTIONS_LENGTH = BOT_INSTRUCTIONS_MAX_LENGTH;
 
+/**
+ * The person at this computer, as for the proposal card's accept: the
+ * registry's validation, receipts and visibility apply unchanged.
+ */
 const PERSON_CALLER: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
   clientInstanceId: 'electron-main-new-bot',
@@ -41,6 +78,7 @@ const PERSON_CALLER: CanopyCallerDescriptor = {
   grants: [BOT_GRANTS.read, BOT_GRANTS.write],
 };
 
+/** The dialog's request shape; extended with write-time glyph rules below. */
 const BotCreateRequestSchema = z.strictObject({
   idempotencyKey: z
     .string()
@@ -55,10 +93,21 @@ const BotCreateRequestSchema = z.strictObject({
 });
 type BotCreateFields = z.output<typeof BotCreateRequestSchema>;
 
+/**
+ * The request as it first arrives from the dialog: its glyph meets the write
+ * rule. The journal keeps the lenient schema above, so a migration journaled
+ * before the rule still reads.
+ */
 export const BotCreateEntryRequestSchema = BotCreateRequestSchema.extend({
   glyph: BotGlyphWriteSchema.optional(),
 });
 
+/**
+ * New Bot's own request: the entry request plus the template it starts from
+ * (CAN-10491). Only the id's and version's shape is checked here;
+ * `createBotAsPerson` checks them against the list and answers
+ * `invalid_input` for one that isn't in it.
+ */
 const NewBotCreateRequestSchema = BotCreateEntryRequestSchema.extend({
   template: z
     .strictObject({
@@ -68,6 +117,7 @@ const NewBotCreateRequestSchema = BotCreateEntryRequestSchema.extend({
     .optional(),
 });
 
+/** Registry refusals the dialog shows as they are. */
 const REGISTRY_REASONS: readonly BotCreateFailureReason[] = [
   'name_conflict',
   'invalid_input',
@@ -75,20 +125,32 @@ const REGISTRY_REASONS: readonly BotCreateFailureReason[] = [
   'experiment_off',
 ];
 
+/** What creating a Bot as the person reads and writes. */
 export interface BotCreateDependencies {
   runtime: () => Pick<DesktopCanopyDispatcher, 'instruction' | 'query'>;
+  readInstructions?: (botId: BotId) => Promise<AppAdvisorClaudeMdLoadResponse>;
+  saveInstructions?: (
+    botId: BotId,
+    request: AppAdvisorClaudeMdSaveRequest,
+  ) => Promise<unknown>;
 }
 
+/**
+ * New Bot's own dependencies: also the template routines' create, and the
+ * template resolver (the bundled list without one).
+ */
 export interface NewBotCreateDependencies extends BotCreateDependencies {
   createTemplateRoutine?: CreateBotTemplateRoutine;
   resolveTemplate?: BotTemplateResolver;
 }
 
 export interface BotCreateHandlerDependencies extends NewBotCreateDependencies {
+  /** True only for the live main frame of this computer's own app window. */
   isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
   isEnabled: () => boolean;
 }
 
+/** A core refusal is definite; anything else may have written. */
 function failureReason(error: unknown): BotCreateFailureReason {
   if (!(error instanceof CanopyOperationError)) return 'offline';
   if (error.payload.retry.kind === 'same_idempotency_key') return 'offline';
@@ -103,13 +165,23 @@ function failureReason(error: unknown): BotCreateFailureReason {
   );
 }
 
+/**
+ * Creates the Bot as the person under `<keyScope>:<key>`, then saves its
+ * instructions once. A replay of the same request after an unknown outcome
+ * returns the Bot already created and saves what is still missing.
+ * `keyScope` keeps one entry point's idempotency keys apart from another's:
+ * the shared Bot importer creates under `bots.import` (CAN-9527).
+ */
 export async function createBotAsPerson(
   dependencies: NewBotCreateDependencies,
   request: BotCreateFields & {
     readonly template?: { readonly id: string; readonly version: number };
   },
+  keyScope: 'bots.new' | 'bots.import' = 'bots.new',
 ): Promise<BotCreateResponse> {
   const { idempotencyKey, instructions, template, ...fields } = request;
+  // CAN-10491: refused before anything is written. CAN-10567: main is the
+  // one resolver; core and the routines get what it resolved.
   const resolve =
     dependencies.resolveTemplate ??
     ((ref): Promise<ReturnType<typeof bundledBotTemplate>> =>
@@ -117,7 +189,7 @@ export async function createBotAsPerson(
   const resolved = template === undefined ? undefined : await resolve(template);
   if (template !== undefined && resolved === undefined)
     return { ok: false, reason: 'invalid_input' };
-  const metadata = { idempotencyKey: `bots.new:${idempotencyKey}` };
+  const metadata = { idempotencyKey: `${keyScope}:${idempotencyKey}` };
   let bot: BotRecord;
   try {
     ({ bot } = await dependencies.runtime().instruction(
@@ -151,6 +223,7 @@ export async function createBotAsPerson(
             bot.botId,
             resolved.snapshot,
           )) &&
+          // Only on a Bot that records this template.
           (await installBotTemplateRoutines(
             dependencies.createTemplateRoutine ?? noTemplateRoutines,
             bot.botId,
@@ -160,9 +233,15 @@ export async function createBotAsPerson(
       };
 }
 
+/** Without a routine create, no template routine can be added. */
 const noTemplateRoutines: CreateBotTemplateRoutine = () =>
   Promise.resolve(false);
 
+/**
+ * CAN-10491: records the template the new Bot came from. True only when the
+ * Bot records exactly that template afterwards: a Bot that already records
+ * another one keeps it (write-once), which answers false.
+ */
 async function recordBotTemplateAsPerson(
   dependencies: Pick<BotCreateDependencies, 'runtime'>,
   botId: BotId,
@@ -186,13 +265,27 @@ async function recordBotTemplateAsPerson(
   }
 }
 
+/** Saves the person's text unless the home already holds it; false on failure. */
 async function saveBotInstructionsAsPerson(
-  dependencies: Pick<BotCreateDependencies, 'runtime'>,
+  dependencies: Pick<
+    BotCreateDependencies,
+    'readInstructions' | 'saveInstructions'
+  > & { readonly runtime?: BotCreateDependencies['runtime'] },
   botId: BotId,
   instructions: string | undefined,
 ): Promise<boolean> {
   if (instructions === undefined) return true;
   try {
+    if (dependencies.readInstructions && dependencies.saveInstructions) {
+      const current = await dependencies.readInstructions(botId);
+      if (current.content !== instructions)
+        await dependencies.saveInstructions(botId, {
+          content: instructions,
+          revision: current.revision,
+        });
+      return true;
+    }
+    if (!dependencies.runtime) return false;
     const runtime = dependencies.runtime();
     const current = await runtime.query(
       'core.bots.settings.get',

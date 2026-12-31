@@ -1,3 +1,17 @@
+// Owned-automation list workload (CAN-7083 / CAN-7087): many automations that
+// own their workflow, each a converted Orchestrator chat automation with its
+// own user pipeline. Every `automations:list` call and every automations-file
+// write projects them in Electron main, looking each owned pipeline up in the
+// user workflow index; a field profile of about 770 such automations blocked
+// main for seconds per pass.
+//
+// It times, in the running app, the main handler and the renderer round trip
+// of repeated `automations:list` calls, and for repeated name-only updates
+// through `automations:update` the handler, the time until the windows' push
+// lands, and the slowest renderer-to-main ping overlapping the write (the
+// main-thread block it caused). It reuses the Code Review registry
+// workload's handler probe and main ping. Nothing here depends on how main
+// projects, so the same driver measures an unchanged and a changed build.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
@@ -8,15 +22,25 @@ import {
 import { seedAutomations } from '../electron/seeders/index.mjs';
 import { writeJson } from '../electron/seeders/fsHelpers.mjs';
 
+export const OWNED_AUTOMATIONS_SCENARIO = 'owned-automations-list';
+
 const LIST_CHANNEL = 'automations:list';
 const UPDATE_CHANNEL = 'automations:update';
 const PROBE_GLOBAL = '__canopyOwnedAutomationsProbe';
 const PING_GLOBAL = '__canopyOwnedAutomationsPing';
 const STAMP = '2026-11-01T00:00:00.000Z';
+// One-time runs a week out: never due inside a run, and well inside the
+// longest timer Node arms without overflowing.
 const RUN_AT_OFFSET_MS = 7 * 24 * 60 * 60 * 1000;
+// A one-time automation that is off is dropped on load, so every tenth is a
+// cron schedule that is off; the rest are on, like the field profile.
 const CRON_EVERY = 10;
+// Every fifth sends into an existing Work Entry, which also gives it an
+// auto-archive target key.
 const WORK_ENTRY_EVERY = 5;
 const SAMPLE_PAUSE_MS = 250;
+// A ping is in flight before the write starts, and pings either side of a
+// short write still bracket it.
 const PING_LEAD_MS = 100;
 const PING_WINDOW_PAD_MS = 50;
 const WRITE_TIMEOUT_MS = 120_000;
@@ -31,10 +55,17 @@ function ownerId(index) {
   return `perf-owned-${String(index).padStart(4, '0')}`;
 }
 
+// UUID-length, as the store names a converted pipeline, so the index has the
+// field's size per entry.
 function pipelineId(index) {
   return `perf0000-0000-4000-8000-${String(index).padStart(12, '0')}`;
 }
 
+/**
+ * The document `chatAutomationToPipeline` writes for an Orchestrator prompt
+ * (`serializePipelineDocument` output, checked against the converter when
+ * this fixture was written). Without a Work Entry each run creates one.
+ */
 function ownedPipelineYaml(name, prompt, workEntry) {
   const header = [
     'pipeline:',
@@ -97,6 +128,15 @@ function ownedPipelineYaml(name, prompt, workEntry) {
   return `${lines.join('\n')}\n`;
 }
 
+/**
+ * Seeds `ownedAutomations` converted chat automations: each a
+ * `worktree_pipeline` record on a global target running its own user
+ * pipeline, the pipeline's YAML and `pipelines/index.json` entry, and the
+ * owner and `ownerAutomationId` marker in `pipeline-local-metadata.json` that
+ * make the record its owner. Records, entries and metadata have the fields
+ * the chat automation conversion writes (checked against it when this
+ * fixture was written).
+ */
 export function prepareOwnedAutomations(userDataDir, config) {
   const owned = positiveInteger(config.ownedAutomations, 'ownedAutomations');
   const listSamples = positiveInteger(
@@ -193,6 +233,7 @@ function installProbe(electronApp) {
     fsTrace: false,
     probeGlobal: PROBE_GLOBAL,
     channels: [LIST_CHANNEL, UPDATE_CHANNEL],
+    // The registry probe reads a purge request's container id; no channel here.
     purgeChannel: null,
   });
 }
@@ -212,6 +253,7 @@ function probeEntriesSince(electronApp, from) {
   );
 }
 
+/** The one ended handler entry of `channel` among `entries`. */
 function singleHandler(entries, channel, label) {
   const matching = entries.filter((entry) => entry.channel === channel);
   if (matching.length !== 1)
@@ -226,6 +268,7 @@ function singleHandler(entries, channel, label) {
   return entry;
 }
 
+/** Runs in the renderer: one timed list and what it returned. */
 async function listInRenderer() {
   const startedAt = performance.now();
   const snapshot = await window.api.automations.list();
@@ -239,6 +282,10 @@ async function listInRenderer() {
   };
 }
 
+/**
+ * Runs in the renderer: a name-only update, timed to its response and to the
+ * windows' push that carries the new name (epoch ms bound the write).
+ */
 async function updateInRenderer({ id, name, timeoutMs }) {
   let unsubscribe;
   const pushed = new Promise((resolve) => {
@@ -291,6 +338,11 @@ function assertListed(fixture, listed, label) {
     );
 }
 
+/**
+ * Before the measured window: installs the handler probe and lists once,
+ * which warms main and checks that every seeded automation projects as an
+ * owned, chat-editable chat automation.
+ */
 export async function setupOwnedAutomations({ page, electronApp, fixture }) {
   await installProbe(electronApp);
   const listed = await page.evaluate(listInRenderer);
@@ -357,6 +409,7 @@ export async function runOwnedAutomations({
     listCallsDuringWrites += entries.filter(
       (entry) => entry.channel === LIST_CHANNEL,
     ).length;
+    // Pings that overlap the write, padded so a short write still has some.
     const windowStart = updated.startedEpochMs - PING_WINDOW_PAD_MS;
     const windowEnd = updated.endedEpochMs + PING_WINDOW_PAD_MS;
     const overlapping = pings.samples

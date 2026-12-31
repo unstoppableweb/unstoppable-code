@@ -4,12 +4,7 @@ import type {
   RuntimeModule,
 } from '@canopy/core-runtime';
 import type { DaemonHookHostActions } from '@canopy/core-runtime/node/initiated-work/daemon-hook-queue';
-import {
-  createCoreInitiatedWorkHookRunModule,
-  createDaemonHookRunsService,
-  type DaemonHookRunsOptions,
-  type DaemonHookRunsService,
-} from '@canopy/core-runtime/node/initiated-work/daemon-hook-runs';
+import { createCoreInitiatedWorkHookRunModule } from '@canopy/core-runtime/node/initiated-work/daemon-hook-runs';
 import type { ReferenceRepoRoot } from '@canopy/core-runtime/node/workspace/repo-shadow-baseline';
 import {
   desktopSharedCanopyJsonSource,
@@ -18,6 +13,7 @@ import {
 import type { DaemonExecutionAccounting } from './execution';
 import { createDaemonScriptProcessRunnerHost } from './scripts';
 
+/** `<BRAND>_*` environment prefixes, brand first then `CANOPY`. */
 export function brandEnvPrefixesFor(brandId: string): readonly string[] {
   const normalized = brandId
     .trim()
@@ -37,26 +33,25 @@ export interface DaemonHookRunsModuleOptions {
   readonly accounting?: DaemonExecutionAccounting;
   readonly repoRoot?: ReferenceRepoRoot;
   readonly envPrefixes?: readonly string[];
+  /** The owner's chat and workflow launches (CAN-9913 H1). */
   readonly hostActions?: DaemonHookHostActions;
-  readonly onStop?: DaemonHookRunsOptions['onStop'];
-  readonly onShutdown?: DaemonHookRunsOptions['onShutdown'];
 }
 
-export interface DaemonHookRuns {
-  readonly module: RuntimeModule;
-  readonly service: DaemonHookRunsService;
-}
-
-export function createDaemonHookRuns(
+/**
+ * `core.initiatedWork.hookRun.*` over the daemon's own supervised execution
+ * processes and data root (CAN-3166). Hook command actions run as daemon child
+ * processes and stream live output over `core.initiatedWork.hookRun.events`.
+ */
+export function createDaemonHookRunsModule(
   options: DaemonHookRunsModuleOptions,
-): DaemonHookRuns {
+): RuntimeModule {
   const processHost = createDaemonScriptProcessRunnerHost({
     os: options.os,
     environment: options.environment,
     processes: options.processes,
     ...(options.accounting && { accounting: options.accounting }),
   });
-  const runs: DaemonHookRunsOptions = {
+  return createCoreInitiatedWorkHookRunModule({
     dataRoot: options.canonicalDataRoot,
     canopyJson: desktopSharedCanopyJsonSource,
     normalizer: desktopSharedWorkspaceConfigNormalizer,
@@ -65,13 +60,6 @@ export function createDaemonHookRuns(
     envPrefixes: options.envPrefixes ?? brandEnvPrefixesFor(options.brandId),
     ...(options.repoRoot && { repoRoot: options.repoRoot }),
     ...(options.hostActions && { hostActions: options.hostActions }),
-    ...(options.onStop && { onStop: options.onStop }),
-    ...(options.onShutdown && { onShutdown: options.onShutdown }),
     onProcessShutdown: () => options.processes.shutdown(),
-  };
-  const service = createDaemonHookRunsService(runs);
-  return {
-    module: createCoreInitiatedWorkHookRunModule(runs, service),
-    service,
-  };
+  });
 }

@@ -20,7 +20,9 @@ export function encodeResidueName(
       !text.startsWith('hex:')
     )
       return { name: text, nameEncoding: 'text' };
-  } catch {}
+  } catch {
+    /* Invalid UTF-8 is reversible only as bytes. */
+  }
   return { name: bytes.toString('hex'), nameEncoding: 'hex' };
 }
 const order = [

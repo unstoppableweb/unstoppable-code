@@ -9,6 +9,7 @@ import {
   type SplitLockKeyResolver,
 } from './split-lock-service';
 
+/** Split locks keyed by the daemon's fence key over a worktree-root lookup. */
 export function splitLockKeyResolverFor(
   lookup: WorktreeRootLookupSync,
 ): SplitLockKeyResolver {
@@ -20,6 +21,7 @@ export function splitLockKeyResolverFor(
   };
 }
 
+/** A worktree's root as every desktop host finds it; undefined if unknown. */
 function desktopWorktreeRoot(
   workspaceId: string,
   worktreeId: string,
@@ -31,6 +33,7 @@ function desktopWorktreeRoot(
   }
 }
 
+/** Main startup: key split locks before any Split PR can start. */
 export function installSplitLockKeyResolver(): () => void {
   return setSplitLockKeyResolver(splitLockKeyResolverFor(desktopWorktreeRoot));
 }

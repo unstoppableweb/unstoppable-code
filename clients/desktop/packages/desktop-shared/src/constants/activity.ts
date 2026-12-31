@@ -42,6 +42,11 @@ export function isActivitySectionId(value: string): value is ActivitySectionId {
   );
 }
 
+/**
+ * Normalizes a persisted section order against the current default set.
+ * - Filters out stale IDs that no longer exist in defaults
+ * - Appends any new default IDs not present in persisted order
+ */
 export function resolveActivitySectionOrder(
   persisted: ActivitySectionId[] | undefined,
 ): ActivitySectionId[] {
@@ -70,6 +75,9 @@ export function resolveActivitySectionOrder(
     }
   }
 
+  // A saved order written before Cost existed gets Cost at its canonical
+  // work-block position instead of at the tail of the old order. Preserve an
+  // explicit Cost position in custom orders.
   if (!seen.has('cost')) {
     const pipelineRunsIndex = normalized.indexOf('pipeline-runs');
     normalized.splice(

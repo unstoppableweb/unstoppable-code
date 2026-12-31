@@ -1,3 +1,9 @@
+/**
+ * Runtime invariant diagnostics (turn-state phase 43c). Each committed turn
+ * state carries the timer rows its commit wrote; a chat's open timers must
+ * belong to its one running turn. A violation is reported once per chat and
+ * invariant, and never changes the commit.
+ */
 import { buildChatSessionKey } from '@canopy/core-runtime/node/agent/session';
 import type {
   ChatTurnStateChange,
@@ -20,8 +26,12 @@ export function installTurnStateInvariantGuard(
     ): () => void;
   },
 ): () => void {
+  // shortcut: only rows written by turn-state commits are seen, so a timer
+  // opened before launch is missed; reading the transcript would not be O(1).
   const openTimers = new Map<string, Set<string>>();
   const reported = new Set<string>();
+  // Host reconcile (restart) and reset-to-point or removal (reset) settle or
+  // remove a chat's timers in transactions that publish no turn-state commit.
   const offChange = chatState.onTurnStateChange((change) => {
     if (change.cause !== 'restart' && change.cause !== 'reset') return;
     const { projectId, worktreeId, chatId } = change.scope;
@@ -57,7 +67,9 @@ export function installTurnStateInvariantGuard(
           turnStateInvariant: invariant,
           openTimerCount: open.size,
         });
-      } catch {}
+      } catch {
+        // Diagnostics are best-effort and must never change a commit.
+      }
     };
     if (open.size > 1) report('two_open_timers');
     if (open.size > 0 && commit.state.current === undefined)

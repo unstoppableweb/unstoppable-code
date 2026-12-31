@@ -15,6 +15,7 @@ export const STAGED_BINARY_TARGETS = Object.freeze([
   'linux-arm64',
 ]);
 
+// Explicit VM build labelling only; product target availability is unconditional.
 export function isLinuxArm64DevelopmentEnabled(env = process.env) {
   return env.CANOPY_ENABLE_LINUX_ARM64_DEVELOPMENT === '1';
 }

@@ -1,9 +1,18 @@
 import type { NormalizedStep } from '../../../types/pipeline';
 
+/*
+ * A run's graceful checkpoint (CAN-6199): while it drains, no new step
+ * starts, and the steps already running may finish. A host wait, a step that
+ * only waits on its owner such as `wait-for-agent-reply`, never holds the
+ * drain: its replay picks up the same wait.
+ */
+
+/** Host steps that only wait on their owner; a checkpoint does not wait for them. */
 const HOST_WAIT_ACTIONS: ReadonlySet<string> = new Set([
   'builtin/wait-for-agent-reply',
 ]);
 
+/** Whether a step only waits on its owner, so a checkpoint replays it instead of waiting. */
 export function isPipelineHostWaitStep(
   step: Pick<NormalizedStep, 'uses'>,
 ): boolean {
@@ -11,10 +20,28 @@ export function isPipelineHostWaitStep(
 }
 
 export interface PipelineStepDrain {
+  /**
+   * Resolves once a step may start, with the function that marks it done;
+   * the step counts as running from then on. While the run drains it waits
+   * until `signal` aborts, which the checkpoint does once the drain ends.
+   */
   admit(signal: AbortSignal, hostWait: boolean): Promise<() => void>;
+  /**
+   * Marks a step that waits to start on something other than the drain,
+   * such as memory (CAN-6325), with the function that ends the wait. Like a
+   * host wait it never holds the drain: a run whose remaining steps all wait
+   * so stops at once.
+   */
   wait(): () => void;
+  /** Whether the run drains now, so a step that would start waits for it. */
   isDraining(): boolean;
+  /**
+   * Starts draining. `quiet` is called once, when no step but host waits
+   * runs and at least one step waits to start or one host wait runs; a run
+   * that has nothing left to start finishes on its own instead.
+   */
   drain(quiet: () => void): void;
+  /** Releases every step waiting to start, as when the run has finished. */
   release(): void;
 }
 

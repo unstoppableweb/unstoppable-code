@@ -1,421 +1,724 @@
 import { mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import type {
-  PlatformExecutionOutcome,
-  PlatformExecutionOutput,
-  PlatformExecutionProcessServices,
-  PlatformExecutionRequest,
-  PlatformOperatingSystem,
+import {
+  type PlatformExecutionOutcome,
+  type PlatformExecutionOutput,
+  type PlatformExecutionProcess,
+  type PlatformExecutionProcessServices,
+  type PlatformExecutionRequest,
+  PlatformTrashError,
 } from '@canopy/core-runtime';
+import { hostPlatformOperatingSystem } from '../platform-services';
 import { createExecutionProcessServices } from '../supervision/execution-process';
 import { createNativeTrashServices } from '../trash';
-import { darwinTrashAttempt } from '../trash/darwin';
-import { runTrashHelper } from '../trash/helper';
-import { linuxTrashBackend, parseLinuxTrashReport } from '../trash/linux';
+import {
+  darwinTrashAttempt,
+  darwinTrashCommand,
+  parseDarwinTrashReport,
+} from '../trash/darwin';
+import { runTrashHelper, type TrashHelperCommand } from '../trash/helper';
+import {
+  linuxTrashBackend,
+  linuxTrashCommand,
+  parseLinuxTrashReport,
+} from '../trash/linux';
 import {
   createTrashServices,
+  type InspectTrashEntry,
   type TrashAttempt,
   type TrashAttempter,
+  type TrashBackend,
   type TrashIdentity,
 } from '../trash/trash';
-import { windowsTrashBackend } from '../trash/windows';
-import type { PlatformTrashServices } from '@canopy/core-runtime';
-import type { TrashHelperReport } from '../trash/helper';
+import {
+  parseWindowsRecycleResult,
+  windowsTrashBackend,
+} from '../trash/windows';
 
-const posixIt = process.platform === 'win32' ? it.skip : it;
+const os = hostPlatformOperatingSystem();
+const posix = os !== 'win32';
+
 const ENTRY = '/work/tree/file.txt';
 const SAME: TrashIdentity = { dev: 1n, ino: 2n };
 const OTHER: TrashIdentity = { dev: 1n, ino: 3n };
-const DENIED = new Error('EACCES /work');
 
-const settle = <T>(value: T | Error): Promise<T> =>
-  value instanceof Error ? Promise.reject(value) : Promise.resolve(value);
-
-function trash(
-  attempt: TrashAttempt | Error,
-  before: TrashIdentity | null | Error = SAME,
-  after: TrashIdentity | null | Error = null,
-  os: PlatformOperatingSystem = 'linux',
-): {
-  trashItem: PlatformTrashServices['trashItem'];
-  moves: jest.Mock<Promise<TrashAttempt>, [string]>;
-  open: jest.Mock<TrashAttempter | string, []>;
-  inspect: jest.Mock<Promise<TrashIdentity | null>, [string]>;
-} {
-  const moves = jest.fn<Promise<TrashAttempt>, [string]>(() => settle(attempt));
-  const open = jest.fn<TrashAttempter | string, []>(() => moves);
-  const inspect = jest
-    .fn<Promise<TrashIdentity | null>, [string]>()
-    .mockImplementationOnce(() => settle(before))
-    .mockImplementationOnce(() => settle(after));
-  const services = createTrashServices(os, open, inspect);
-  return {
-    trashItem: (entry) => services.trashItem(entry),
-    moves,
-    open,
-    inspect,
+/** Inspect results in call order: before the attempt, then after it. */
+function inspections(
+  ...results: (TrashIdentity | null | Error)[]
+): InspectTrashEntry & { readonly calls: string[] } {
+  const calls: string[] = [];
+  const inspect = (entry: string): Promise<TrashIdentity | null> => {
+    calls.push(entry);
+    const next = results.shift();
+    if (next instanceof Error) return Promise.reject(next);
+    return Promise.resolve(next ?? null);
   };
+  return Object.assign(inspect, { calls });
 }
 
-describe('moving an entry to the trash', () => {
-  const moved: TrashAttempt = { kind: 'moved' };
-  const refused = (code: 'failed' | 'unavailable'): TrashAttempt => ({
-    kind: 'refused',
-    code,
-    reason: 'No.',
-  });
-  const unfinished: TrashAttempt = { kind: 'unfinished', reason: 'Ended.' };
+async function rejection(
+  promise: Promise<unknown>,
+): Promise<PlatformTrashError> {
+  try {
+    await promise;
+  } catch (error) {
+    if (error instanceof PlatformTrashError) return error;
+    throw error;
+  }
+  throw new Error('expected a Trash rejection');
+}
 
-  it.each([null, OTHER])(
-    'succeeds when the move is reported and the entry left (%#)',
-    async (after) => {
-      const { trashItem, moves } = trash(moved, SAME, after);
-      await expect(trashItem(ENTRY)).resolves.toBeUndefined();
-      expect(moves.mock.calls).toEqual([[ENTRY]]);
-    },
-  );
+describe('Trash classification', () => {
+  const attempted = (
+    attempt: TrashAttempt | Error,
+  ): { readonly entries: string[]; readonly backend: TrashBackend } => {
+    const entries: string[] = [];
+    const backend = (): TrashAttempter => (entry) => {
+      entries.push(entry);
+      return attempt instanceof Error
+        ? Promise.reject(attempt)
+        : Promise.resolve(attempt);
+    };
+    return { entries, backend };
+  };
 
-  it.each<[TrashAttempt | Error, TrashIdentity | null | Error, string, string]>(
-    [
-      [moved, SAME, 'failed', 'but the entry is still in place.'],
-      [refused('failed'), SAME, 'failed', 'No.'],
-      [refused('unavailable'), SAME, 'unavailable', 'No.'],
-      [unfinished, SAME, 'failed', 'Ended. The entry is still in place.'],
-      [DENIED, SAME, 'failed', 'a report. The entry is still in place.'],
-      ...[refused('failed'), unfinished].flatMap((attempt) =>
-        [null, OTHER, DENIED].map(
-          (after): [TrashAttempt, typeof after, string, string] => [
-            attempt,
-            after,
-            'unconfirmed',
-            'The entry is no longer at its path.',
-          ],
-        ),
-      ),
-    ],
-  )(
-    'never claims a move it cannot confirm (%#)',
-    async (...[attempt, after, code, message]) => {
-      const error: unknown = await trash(attempt, SAME, after)
-        .trashItem(ENTRY)
-        .catch((caught: unknown) => caught);
-      const text: unknown = expect.stringContaining(message);
-      expect(error).toMatchObject({
-        name: 'PlatformTrashError',
-        code,
-        message: text,
-      });
-      expect(String(error)).not.toContain('/work');
-    },
-  );
-
-  it.each<[PlatformOperatingSystem, string]>([
-    ['linux', 'relative/file'],
-    ['linux', ''],
-    ['linux', '/work/a\0b'],
-    ['linux', '/work/../file'],
-    ['linux', '/work//file'],
-    ['linux', '/work/link/'],
-    ['darwin', '/work/\ud800'],
-    ['win32', 'C:/work/file'],
-    ['win32', 'C:\\work\\..\\file'],
-    ['win32', 'C:\\work\\'],
-    ['win32', '\\work\\file'],
-    ['win32', '\\\\?\\C:\\work\\file'],
-    ['win32', '\\\\.\\C:\\work\\file'],
-  ])('on %s touches nothing for the path %j', async (os, entry) => {
-    const { trashItem, open, inspect } = trash(moved, SAME, null, os);
-    await expect(trashItem(entry)).rejects.toMatchObject({
-      code: 'failed',
-      message: 'Trash needs a normalized absolute path.',
-    });
-    expect([open.mock.calls, inspect.mock.calls]).toEqual([[], []]);
-  });
-
-  it.each<[PlatformOperatingSystem, string]>([
-    ['darwin', '/Users/a/b c/\ud83d\ude00\\'],
-    ['linux', '/work/a\\/b\\..'],
-    ['win32', 'C:\\work\\file.txt'],
-    ['win32', '\\\\server\\share\\file.txt'],
-  ])('on %s accepts the path %j as it is', async (os, entry) => {
-    const { trashItem, moves } = trash(moved, SAME, null, os);
-    await trashItem(entry);
-    expect(moves.mock.calls).toEqual([[entry]]);
-  });
-
-  it('moves nothing without a backend or a readable entry', async () => {
-    for (const before of [null, DENIED]) {
-      const unreadable = trash(moved, before);
-      await expect(unreadable.trashItem(ENTRY)).rejects.toMatchObject({
-        code: 'failed',
-        message: "The entry couldn't be read; nothing was moved.",
-      });
-      expect(unreadable.moves).not.toHaveBeenCalled();
+  it('resolves only when the backend reports the move and the entry left its path', async () => {
+    const { entries, backend } = attempted({ kind: 'moved' });
+    for (const after of [null, OTHER]) {
+      const inspect = inspections(SAME, after);
+      await expect(
+        createTrashServices('linux', backend, inspect).trashItem(ENTRY),
+      ).resolves.toBeUndefined();
+      expect(inspect.calls).toEqual([ENTRY, ENTRY]);
     }
-    const missing = trash(moved);
-    missing.open.mockReturnValueOnce('No trash here.');
-    await expect(missing.trashItem(ENTRY)).rejects.toMatchObject({
+    expect(entries).toEqual([ENTRY, ENTRY]);
+  });
+
+  it('refuses a reported move whose entry is still in place', async () => {
+    const { backend } = attempted({ kind: 'moved' });
+    const error = await rejection(
+      createTrashServices('linux', backend, inspections(SAME, SAME)).trashItem(
+        ENTRY,
+      ),
+    );
+    expect(error.code).toBe('failed');
+  });
+
+  it.each(['unavailable', 'failed'] as const)(
+    'reports a %s refusal when the entry is still in place',
+    async (code) => {
+      const { backend } = attempted({ kind: 'refused', code, reason: 'No.' });
+      const error = await rejection(
+        createTrashServices(
+          'linux',
+          backend,
+          inspections(SAME, SAME),
+        ).trashItem(ENTRY),
+      );
+      expect(error).toMatchObject({ code, message: 'No.' });
+    },
+  );
+
+  it.each([
+    ['refused', { kind: 'refused', code: 'failed', reason: 'No.' }],
+    ['unfinished', { kind: 'unfinished', reason: 'Ended.' }],
+  ] as const)(
+    'reports a %s attempt as unconfirmed once the entry left its path',
+    async (_kind, attempt) => {
+      const { backend } = attempted(attempt);
+      for (const after of [null, OTHER, new Error('EACCES')]) {
+        const error = await rejection(
+          createTrashServices(
+            'linux',
+            backend,
+            inspections(SAME, after),
+          ).trashItem(ENTRY),
+        );
+        expect(error.code).toBe('unconfirmed');
+        expect(error.message).toBe(
+          `${attempt.reason} The entry is no longer at its path.`,
+        );
+      }
+    },
+  );
+
+  it('reports an unfinished or throwing backend as failed while the entry is in place', async () => {
+    for (const attempt of [
+      { kind: 'unfinished', reason: 'Ended.' } as const,
+      new Error('/work/tree/file.txt crashed'),
+    ]) {
+      const { backend } = attempted(attempt);
+      const error = await rejection(
+        createTrashServices(
+          'linux',
+          backend,
+          inspections(SAME, SAME),
+        ).trashItem(ENTRY),
+      );
+      expect(error.code).toBe('failed');
+      expect(error.message).toMatch(/The entry is still in place\.$/);
+      expect(error.message).not.toContain('/work');
+    }
+  });
+
+  it('opens no backend for an invalid path, and moves nothing', async () => {
+    const opened: string[] = [];
+    const backend = (): TrashAttempter => {
+      opened.push('open');
+      return (): Promise<TrashAttempt> => Promise.resolve({ kind: 'moved' });
+    };
+    const cases = [
+      ['linux', 'relative/file'],
+      ['linux', ''],
+      ['linux', '/work/a\0b'],
+      ['linux', '/work/./file'],
+      ['linux', '/work/../file'],
+      ['linux', '/work//file'],
+      ['linux', '/work/link/'],
+      ['darwin', '/work/\ud800'],
+      ['win32', 'C:/work/file'],
+      ['win32', 'C:\\work\\..\\file'],
+      ['win32', 'C:\\work\\'],
+      ['win32', 'C:\\work/'],
+      ['win32', '\\work\\file'],
+      ['win32', '\\\\?\\C:\\work\\file'],
+      ['win32', '\\\\.\\C:\\work\\file'],
+    ] as const;
+    for (const [host, entry] of cases) {
+      const inspect = inspections(SAME, null);
+      const error = await rejection(
+        createTrashServices(host, backend, inspect).trashItem(entry),
+      );
+      expect([host, entry, error.code, error.message]).toEqual([
+        host,
+        entry,
+        'failed',
+        'Trash needs a normalized absolute path.',
+      ]);
+      expect(inspect.calls).toEqual([]);
+    }
+    expect(opened).toEqual([]);
+  });
+
+  it('accepts normalized absolute paths on each host', async () => {
+    const { entries, backend } = attempted({ kind: 'moved' });
+    const cases = [
+      ['darwin', '/Users/a/b c/é.txt'],
+      ['darwin', '/Users/a/\ud83d\ude00'],
+      // A backslash is an ordinary name character on POSIX hosts.
+      ['darwin', '/Users/a/name\\'],
+      ['linux', '/work/name\\'],
+      ['linux', '/work/a\\/b\\..'],
+      ['win32', 'C:\\work\\file.txt'],
+      ['win32', '\\\\server\\share\\file.txt'],
+    ] as const;
+    for (const [host, entry] of cases)
+      await expect(
+        createTrashServices(host, backend, inspections(SAME, null)).trashItem(
+          entry,
+        ),
+      ).resolves.toBeUndefined();
+    expect(entries).toEqual(cases.map(([, entry]) => entry));
+  });
+
+  it('reports a host without a backend as unavailable before reading the entry', async () => {
+    const inspect = inspections(SAME, null);
+    const error = await rejection(
+      createTrashServices('linux', () => 'No trash here.', inspect).trashItem(
+        ENTRY,
+      ),
+    );
+    expect(error).toMatchObject({
       code: 'unavailable',
       message: 'No trash here.',
     });
-    missing.open.mockImplementationOnce(() => {
-      throw DENIED;
-    });
-    await expect(missing.trashItem(ENTRY)).rejects.toMatchObject({
+    expect(inspect.calls).toEqual([]);
+  });
+
+  it('reports a backend that throws while opening as unavailable', async () => {
+    const inspect = inspections(SAME, null);
+    const error = await rejection(
+      createTrashServices(
+        'linux',
+        () => {
+          throw new Error('/work/tree/file.txt');
+        },
+        inspect,
+      ).trashItem(ENTRY),
+    );
+    expect(error).toMatchObject({
       code: 'unavailable',
       message: "The trash backend couldn't start; nothing was moved.",
     });
-    expect(missing.inspect).not.toHaveBeenCalled();
+    expect(inspect.calls).toEqual([]);
   });
 
-  posixIt('treats a link as the link, not as its target', async () => {
-    const root = await mkdtemp(path.join(tmpdir(), 'trash-link-'));
-    const [target, link] = [path.join(root, 'target'), path.join(root, 'link')];
-    const moving = (entry: string): PlatformTrashServices =>
-      createTrashServices(
-        'linux',
-        () => async (): Promise<{ readonly kind: 'moved' }> => {
-          await rename(entry, path.join(root, 'elsewhere'));
-          return moved;
-        },
+  it('refuses a missing or unreadable entry without attempting a move', async () => {
+    for (const before of [null, new Error('EACCES')]) {
+      const { entries, backend } = attempted({ kind: 'moved' });
+      const error = await rejection(
+        createTrashServices('linux', backend, inspections(before)).trashItem(
+          ENTRY,
+        ),
       );
-    try {
+      expect(error).toMatchObject({
+        code: 'failed',
+        message: "The entry couldn't be read; nothing was moved.",
+      });
+      expect(entries).toEqual([]);
+    }
+  });
+
+  (posix ? describe : describe.skip)('over the real filesystem', () => {
+    let root = '';
+    beforeEach(async () => {
+      root = await mkdtemp(path.join(tmpdir(), 'trash-classify-'));
+    });
+    afterEach(async () => {
+      await rm(root, { recursive: true, force: true });
+    });
+
+    it('identifies a symlink as the link, so moving its target leaves it in place', async () => {
+      const target = path.join(root, 'target');
+      const link = path.join(root, 'link');
       await writeFile(target, 'kept');
       await symlink(target, link);
-      await expect(moving(target).trashItem(link)).rejects.toMatchObject({
-        code: 'failed',
-      });
-      await expect(moving(link).trashItem(link)).resolves.toBeUndefined();
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+      // A backend that moves the target and claims the link moved.
+      const backend = () => async (): Promise<TrashAttempt> => {
+        await rename(target, path.join(root, 'elsewhere'));
+        return { kind: 'moved' };
+      };
+      const error = await rejection(
+        createTrashServices(os, backend).trashItem(link),
+      );
+      expect(error.code).toBe('failed');
+    });
+
+    it('resolves for a backend that renames the entry away', async () => {
+      const entry = path.join(root, 'entry');
+      await writeFile(entry, 'moved');
+      const backend =
+        () =>
+        async (moved: string): Promise<TrashAttempt> => {
+          await rename(moved, path.join(root, 'trash'));
+          return { kind: 'moved' };
+        };
+      await expect(
+        createTrashServices(os, backend).trashItem(entry),
+      ).resolves.toBeUndefined();
+    });
   });
 });
 
-function helper(
-  stdout: string[],
-  outcome: Partial<PlatformExecutionOutcome> = {},
-): PlatformExecutionProcessServices & { requests: PlatformExecutionRequest[] } {
+interface FakeChild {
+  readonly stdout?: readonly string[];
+  readonly stderr?: readonly string[];
+  readonly outcome?: Partial<PlatformExecutionOutcome>;
+  /** Holds the outcome until the child is terminated. */
+  readonly hang?: boolean;
+}
+
+/** Process services whose children replay `child`, recording each request. */
+function fakeProcesses(
+  child: FakeChild,
+  start: 'starts' | 'fails' = 'starts',
+): PlatformExecutionProcessServices & {
+  readonly requests: PlatformExecutionRequest[];
+  readonly terminated: string[];
+} {
   const requests: PlatformExecutionRequest[] = [];
-  const output = (chunks: string[]): PlatformExecutionOutput => ({
-    read: () => {
-      const chunk = chunks.shift();
-      return Promise.resolve(chunk === undefined ? null : Buffer.from(chunk));
-    },
-    acknowledge: () => undefined,
-    discard: () => undefined,
-  });
+  const terminated: string[] = [];
+  const output = (chunks: readonly string[] = []): PlatformExecutionOutput => {
+    const queue = chunks.map((chunk) => new TextEncoder().encode(chunk));
+    return {
+      read: () => Promise.resolve(queue.shift() ?? null),
+      acknowledge: () => undefined,
+      discard: () => undefined,
+    };
+  };
   return {
     requests,
+    terminated,
     start: (request) => {
       requests.push(request);
-      return Promise.resolve({
+      if (start === 'fails') return Promise.reject(new Error('no start'));
+      let end: (outcome: PlatformExecutionOutcome) => void = () => undefined;
+      const outcome = new Promise<PlatformExecutionOutcome>((resolve) => {
+        end = resolve;
+      });
+      const finished: PlatformExecutionOutcome = {
+        kind: 'exited',
+        code: 0,
+        signal: null,
+        output: 'complete',
+        ...child.outcome,
+      };
+      if (!child.hang) end(finished);
+      const process: PlatformExecutionProcess = {
         pid: 1,
         stdin: null,
-        stdout: output([...stdout]),
-        stderr: output([]),
-        outcome: Promise.resolve({
-          kind: 'exited',
-          code: 0,
-          signal: null,
-          output: 'complete',
-          ...outcome,
-        }),
-        terminate: () => Promise.resolve(),
-      });
+        stdout: output(child.stdout),
+        stderr: output(child.stderr),
+        outcome,
+        terminate: (options) => {
+          terminated.push(options?.mode ?? 'graceful');
+          end({
+            kind: 'cancelled',
+            code: null,
+            signal: 'SIGKILL',
+            output: 'discarded',
+          });
+          return Promise.resolve();
+        },
+      };
+      return Promise.resolve(process);
     },
     shutdown: () => Promise.resolve(),
   };
 }
 
-const ENDINGS: Partial<PlatformExecutionOutcome>[] = [
-  { kind: 'crashed', code: null, signal: 'SIGSEGV' },
-  { kind: 'lost' },
-  { output: 'discarded' },
-];
+const COMMAND = {
+  executable: '/usr/bin/helper',
+  args: ['one'],
+  environment: { LC_ALL: 'C' },
+};
 
-posixIt(
-  'reads a trash helper to its end, and stops one that hangs or floods',
-  async () => {
-    const processes = createExecutionProcessServices({
-      os: process.platform === 'darwin' ? 'darwin' : 'linux',
+describe('Trash helper runs', () => {
+  it('reports a helper that exited on its own with all of its output', async () => {
+    const processes = fakeProcesses({
+      stdout: ['mov', 'ed\n'],
+      stderr: ['note'],
+      outcome: { code: 3 },
     });
-    const shell = (
-      script: string,
-      timeoutMs: number,
-      executable = '/bin/sh',
-    ): Promise<TrashHelperReport> =>
-      runTrashHelper(
-        processes,
-        {
-          executable,
-          args: ['-c', script],
-          environment: { PATH: '/usr/bin:/bin' },
-        },
-        { timeoutMs, outputBytes: 64 },
-      );
-    const started = Date.now();
-    try {
-      await expect(
-        shell('printf ok; pwd >&2; exit 4', 10_000),
-      ).resolves.toEqual({
-        kind: 'exited',
-        code: 4,
-        stdout: 'ok',
-        stderr: '/\n',
-      });
-      for (const run of [
-        shell('sleep 30', 100),
-        shell('while :; do echo flood; done', 30_000),
-        shell('', 10_000, '/missing/helper'),
-      ])
-        await expect(run).resolves.toEqual({ kind: 'unfinished' });
-      expect(Date.now() - started).toBeLessThan(20_000);
-    } finally {
-      await processes.shutdown();
-    }
-  },
-);
+    await expect(runTrashHelper(processes, COMMAND)).resolves.toEqual({
+      kind: 'exited',
+      code: 3,
+      stdout: 'moved\n',
+      stderr: 'note',
+    });
+    expect(processes.requests).toEqual([
+      {
+        ...COMMAND,
+        cwd: '/',
+        stdin: 'ignore',
+        stderr: 'pipe',
+        outputWindowBytes: 4096,
+      },
+    ]);
+    expect(processes.terminated).toEqual([]);
+  });
 
-describe('macOS', () => {
+  it.each([
+    ['crashed', { kind: 'crashed', signal: 'SIGSEGV', code: null }],
+    ['lost', { kind: 'lost' }],
+    ['discarded', { output: 'discarded' }],
+  ] as const)('reports a %s helper as unfinished', async (_name, outcome) => {
+    await expect(
+      runTrashHelper(fakeProcesses({ stdout: ['moved /x'], outcome }), COMMAND),
+    ).resolves.toEqual({ kind: 'unfinished' });
+  });
+
+  it('reports a helper that could not start as unfinished', async () => {
+    await expect(
+      runTrashHelper(fakeProcesses({}, 'fails'), COMMAND),
+    ).resolves.toEqual({ kind: 'unfinished' });
+  });
+
+  it('stops a helper past its output bound and reads no report', async () => {
+    const processes = fakeProcesses({
+      stdout: ['x'.repeat(10), 'y'.repeat(10)],
+      hang: true,
+    });
+    await expect(
+      runTrashHelper(processes, COMMAND, {
+        timeoutMs: 60_000,
+        outputBytes: 16,
+      }),
+    ).resolves.toEqual({ kind: 'unfinished' });
+    expect(processes.terminated).toEqual(['force']);
+  });
+
+  it('stops a helper that hangs past the timeout', async () => {
+    const processes = fakeProcesses({ hang: true });
+    await expect(
+      runTrashHelper(processes, COMMAND, { timeoutMs: 10, outputBytes: 16 }),
+    ).resolves.toEqual({ kind: 'unfinished' });
+    expect(processes.terminated).toEqual(['force']);
+  });
+
+  (posix ? describe : describe.skip)('under real process custody', () => {
+    const processes = createExecutionProcessServices({ os });
+    afterAll(() => processes.shutdown());
+
+    it('stops a real helper on timeout and on overflow', async () => {
+      const shell = (script: string): TrashHelperCommand => ({
+        executable: '/bin/sh',
+        args: ['-c', script],
+        environment: { PATH: '/usr/bin:/bin' },
+      });
+      const started = Date.now();
+      await expect(
+        runTrashHelper(processes, shell('sleep 30'), {
+          timeoutMs: 100,
+          outputBytes: 64,
+        }),
+      ).resolves.toEqual({ kind: 'unfinished' });
+      expect(Date.now() - started).toBeLessThan(10_000);
+      await expect(
+        runTrashHelper(processes, shell('while :; do echo flood; done'), {
+          timeoutMs: 10_000,
+          outputBytes: 64,
+        }),
+      ).resolves.toEqual({ kind: 'unfinished' });
+      await expect(
+        runTrashHelper(processes, shell('printf ok; exit 4'), {
+          timeoutMs: 10_000,
+          outputBytes: 64,
+        }),
+      ).resolves.toEqual({ kind: 'exited', code: 4, stdout: 'ok', stderr: '' });
+    });
+  });
+});
+
+describe('darwin backend', () => {
   const entry = '/Users/a/it\'s "quoted" é -x.txt';
 
-  it('passes the entry to a fixed script as data', async () => {
-    const processes = helper(['moved %2FUsers%2Fa', '%2F.Trash%2Fx\n']);
+  it('runs osascript at its fixed path with the entry encoded in argv, never in the script', async () => {
+    const processes = fakeProcesses({
+      stdout: ['moved %2FUsers%2Fa%2F.Trash%2Fx\n'],
+    });
     await expect(darwinTrashAttempt(processes, entry)).resolves.toEqual({
       kind: 'moved',
       location: '/Users/a/.Trash/x',
     });
-    expect(processes.requests).toEqual([
-      expect.objectContaining({
-        executable: '/usr/bin/osascript',
-        environment: { LC_ALL: 'C' },
-        args: [
-          '-l',
-          'JavaScript',
-          '-e',
-          expect.not.stringContaining('quoted'),
-          encodeURIComponent(entry),
-        ],
-      }),
-    ]);
+    const [request] = processes.requests;
+    expect(request?.executable).toBe('/usr/bin/osascript');
+    expect(request?.environment).toEqual({ LC_ALL: 'C' });
+    const args = darwinTrashCommand(entry);
+    expect(request?.args).toEqual(args);
+    expect(args.slice(0, 3)).toEqual(['-l', 'JavaScript', '-e']);
+    expect(args).toHaveLength(5);
+    expect(args[3]).not.toContain('quoted');
+    expect(args[4]).toBe(encodeURIComponent(entry));
+    expect(args[4]).toMatch(/^%2F/);
   });
 
-  const failed = { kind: 'refused', code: 'failed' };
-  const unfinished = { kind: 'unfinished' };
-  it.each<[string, object]>([
-    ['refused 3328 NSCocoaErrorDomain\n', { ...failed, code: 'unavailable' }],
-    ['refused 4 NSCocoaErrorDomain\n', failed],
-    ['refused 3328 NSPOSIXErrorDomain\n', failed],
+  it.each([
+    ['moved %2Fa%2F.Trash%2Fb\n', { kind: 'moved', location: '/a/.Trash/b' }],
+    [
+      'refused 3328 NSCocoaErrorDomain\n',
+      {
+        kind: 'refused',
+        code: 'unavailable',
+        reason: 'This volume has no trash.',
+      },
+    ],
+    [
+      'refused 4 NSCocoaErrorDomain\n',
+      {
+        kind: 'refused',
+        code: 'failed',
+        reason: 'macOS refused to move the entry to the trash.',
+      },
+    ],
+    [
+      'refused 3328 NSPOSIXErrorDomain\n',
+      {
+        kind: 'refused',
+        code: 'failed',
+        reason: 'macOS refused to move the entry to the trash.',
+      },
+    ],
     ['moved \n', { kind: 'moved' }],
-    ['moved relative\n', unfinished],
-    ['moved %E0%A4%A\n', unfinished],
-    ['moved /a\nmoved /b\n', unfinished],
-    ['', unfinished],
-  ])('reads %j', async (stdout, expected) => {
-    await expect(
-      darwinTrashAttempt(helper([stdout]), entry),
-    ).resolves.toMatchObject(expected);
+    ['moved relative\n', { kind: 'unfinished' }],
+    ['moved %E0%A4%A\n', { kind: 'unfinished' }],
+    ['moved /a\nmoved /b\n', { kind: 'unfinished' }],
+    ['usage\n', { kind: 'unfinished' }],
+    ['', { kind: 'unfinished' }],
+  ] as const)('reads %j', (stdout, expected) => {
+    expect(parseDarwinTrashReport(stdout)).toMatchObject(expected);
   });
 
-  it.each([{ code: 1 }, ...ENDINGS])(
-    'believes no report from a helper that ended with %j',
-    async (outcome) => {
+  it('reports a failed or killed osascript as unfinished, whatever it printed', async () => {
+    for (const outcome of [
+      { code: 1 },
+      { kind: 'crashed', code: null, signal: 'SIGSEGV' },
+    ] as const)
       await expect(
-        darwinTrashAttempt(helper(['moved %2Fx\n'], outcome), entry),
-      ).resolves.toMatchObject(unfinished);
-    },
-  );
+        darwinTrashAttempt(
+          fakeProcesses({ stdout: ['moved %2Fx\n'], outcome }),
+          entry,
+        ),
+      ).resolves.toEqual({
+        kind: 'unfinished',
+        reason: 'The trash helper ended without a report.',
+      });
+  });
 });
 
-describe('Linux', () => {
-  it('runs the gio it finds with nothing but the trash location variables', async () => {
+describe('linux backend', () => {
+  it('runs gio trash with the local VFS and only the trash location variables', () => {
+    expect(
+      linuxTrashCommand('/usr/bin/gio', '/home/a/file', {
+        HOME: '/home/a',
+        XDG_DATA_HOME: '/home/a/.data',
+        DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/bus',
+        PATH: '/opt/evil',
+        LD_PRELOAD: '/tmp/x.so',
+      }),
+    ).toEqual({
+      executable: '/usr/bin/gio',
+      args: ['trash', '/home/a/file'],
+      environment: {
+        PATH: '/usr/bin:/bin',
+        LC_ALL: 'C',
+        GIO_USE_VFS: 'local',
+        HOME: '/home/a',
+        XDG_DATA_HOME: '/home/a/.data',
+      },
+    });
+    expect(
+      linuxTrashCommand('/bin/gio', '/f', { HOME: '', XDG_DATA_HOME: 'a\0b' })
+        .environment,
+    ).toEqual({ PATH: '/usr/bin:/bin', LC_ALL: 'C', GIO_USE_VFS: 'local' });
+  });
+
+  // stderr as GLib 2.74's gio prints it, which exits 1 on each.
+  it.each([
+    [0, '/tmp/a/x', '', { kind: 'moved' }],
+    [
+      1,
+      '/mnt/x',
+      'gio: file:///mnt/x: Unable to find or create trash directory for /mnt/x\n',
+      { kind: 'refused', code: 'unavailable' },
+    ],
+    [
+      1,
+      '/mnt/tmpfs/x',
+      'gio: file:///mnt/tmpfs/x: Trashing on system internal mounts is not supported\n',
+      { kind: 'refused', code: 'unavailable' },
+    ],
+    [
+      1,
+      '/tmp/a/x',
+      'gio: file:///tmp/a/x: Unable to trash file /tmp/a/x across filesystem boundaries\n',
+      { kind: 'refused', code: 'unavailable' },
+    ],
+    [
+      1,
+      '/tmp/a/ro/f',
+      'gio: file:///tmp/a/ro/f: Unable to trash file /tmp/a/ro/f: Permission denied\n',
+      { kind: 'refused', code: 'failed' },
+    ],
+    // The message text in the path itself is not GLib's report.
+    [
+      1,
+      '/tmp/a/trash directory not supported/f',
+      'gio: file:///tmp/a/trash%20directory%20not%20supported/f: Unable to trash file /tmp/a/trash directory not supported/f: Permission denied\n',
+      { kind: 'refused', code: 'failed' },
+    ],
+    [1, '/tmp/a/x', '', { kind: 'refused', code: 'failed' }],
+    [null, '/tmp/a/x', '', { kind: 'unfinished' }],
+  ] as const)(
+    'reads exit %s for %j with %j',
+    (code, entry, stderr, expected) => {
+      expect(parseLinuxTrashReport(code, stderr, entry)).toMatchObject(
+        expected,
+      );
+    },
+  );
+
+  it('uses the first gio present, and stays unavailable until one is', async () => {
     const present = new Set<string>();
-    const processes = helper([]);
-    let host: Record<string, string> = {
-      HOME: '/home/a',
-      XDG_DATA_HOME: '/home/a/.data',
-      DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/bus',
-      PATH: '/opt/evil',
-      LD_PRELOAD: '/tmp/x.so',
-    };
+    const probed: string[] = [];
+    const processes = fakeProcesses({});
     const backend = linuxTrashBackend({
-      exists: (file) => present.has(file),
+      exists: (file) => {
+        probed.push(file);
+        return present.has(file);
+      },
       processes: () => processes,
-      environment: () => host,
+      environment: () => ({ HOME: '/home/a' }),
     });
     expect(backend()).toBe('Trash needs gio, which is missing.');
+    expect(probed).toEqual(['/usr/bin/gio', '/bin/gio']);
     present.add('/bin/gio');
     const attempt = backend();
     if (typeof attempt === 'string') throw new Error(attempt);
     await expect(attempt('/home/a/f')).resolves.toEqual({ kind: 'moved' });
-    host = { HOME: '', XDG_DATA_HOME: 'a\0b' };
-    await attempt('/home/a/f');
-    const fixed = { PATH: '/usr/bin:/bin', LC_ALL: 'C', GIO_USE_VFS: 'local' };
-    const command = { executable: '/bin/gio', args: ['trash', '/home/a/f'] };
-    expect(processes.requests).toMatchObject([command, command]);
-    expect(processes.requests.map((request) => request.environment)).toEqual([
-      { ...fixed, HOME: '/home/a', XDG_DATA_HOME: '/home/a/.data' },
-      fixed,
+    present.add('/usr/bin/gio');
+    backend();
+    expect(processes.requests.map((request) => request.executable)).toEqual([
+      '/bin/gio',
+    ]);
+    expect(probed).toEqual([
+      '/usr/bin/gio',
+      '/bin/gio',
+      '/usr/bin/gio',
+      '/bin/gio',
     ]);
   });
-
-  it.each([
-    ['Unable to find or create trash directory for /mnt/x', 'unavailable'],
-    ['Trashing on system internal mounts is not supported', 'unavailable'],
-    ['Unable to trash /f across filesystem boundaries', 'unavailable'],
-    ['Unable to trash file /not supported/f: Permission denied', 'failed'],
-    ['', 'failed'],
-  ])('reads the refusal %j as %s', (stderr, code) => {
-    expect(
-      parseLinuxTrashReport(1, `gio: ${stderr}\n`, '/not supported/f'),
-    ).toMatchObject({ kind: 'refused', code });
-  });
-
-  it.each([{ code: null }, ...ENDINGS])(
-    'claims no move from a gio that ended with %j',
-    async (outcome) => {
-      const attempt = linuxTrashBackend({
-        exists: () => true,
-        processes: () => helper([], outcome),
-        environment: () => ({}),
-      })();
-      if (typeof attempt === 'string') throw new Error(attempt);
-      await expect(attempt('/f')).resolves.toMatchObject({
-        kind: 'unfinished',
-      });
-    },
-  );
 });
 
-describe('Windows', () => {
-  it.each<[unknown, object]>([
+describe('win32 backend', () => {
+  it.each([
     ['recycled', { kind: 'moved' }],
     ['refused', { kind: 'refused', code: 'unavailable' }],
     ['failed', { kind: 'refused', code: 'failed' }],
-    ['deleted', { kind: 'unfinished' }],
+    [
+      'deleted',
+      {
+        kind: 'unfinished',
+        reason: 'Windows reported the entry deleted, not recycled.',
+      },
+    ],
+    ['unreported', { kind: 'unfinished' }],
     [undefined, { kind: 'unfinished' }],
-  ])('reads %j', async (...[result, expected]) => {
-    const recycle = jest.fn<Promise<unknown>, [string]>(() =>
-      Promise.resolve(result),
-    );
-    const attempt = windowsTrashBackend(() => recycle)();
-    if (typeof attempt === 'string') throw new Error(attempt);
-    await expect(attempt('C:\\a')).resolves.toMatchObject(expected);
-    expect(recycle).toHaveBeenCalledWith('C:\\a');
+    [true, { kind: 'unfinished' }],
+  ] as const)('reads %j', (result, expected) => {
+    expect(parseWindowsRecycleResult(result)).toMatchObject(expected);
   });
 
-  it('stays unavailable without its addon', async () => {
-    const load = jest.fn((): never => {
+  it('loads the addon once, on the first request, and stays unavailable without it', async () => {
+    expect(windowsTrashBackend(null)()).toBe(
+      'Recycle Bin support is not staged on this host.',
+    );
+    let loads = 0;
+    const failing = windowsTrashBackend(() => {
+      loads += 1;
       throw new Error('no addon');
     });
-    const backend = windowsTrashBackend(load);
-    const message = 'Recycle Bin support is not staged on this host.';
-    expect([backend(), backend()]).toEqual([message, message]);
-    expect(load).toHaveBeenCalledTimes(1);
-    await expect(
-      createNativeTrashServices('win32').trashItem('C:\\work\\file.txt'),
-    ).rejects.toMatchObject({ code: 'unavailable', message });
+    expect(failing()).toBe('Recycle Bin support is not staged on this host.');
+    expect(failing()).toBe('Recycle Bin support is not staged on this host.');
+    expect(loads).toBe(1);
+
+    const recycled: string[] = [];
+    const working = windowsTrashBackend(() => (entry): Promise<unknown> => {
+      recycled.push(entry);
+      return Promise.resolve('recycled');
+    });
+    const attempt = working();
+    if (typeof attempt === 'string') throw new Error(attempt);
+    await expect(attempt('C:\\a')).resolves.toEqual({ kind: 'moved' });
+    expect(recycled).toEqual(['C:\\a']);
   });
+
+  it('reports Trash unavailable through the factory when the addon is not staged', async () => {
+    const error = await rejection(
+      createNativeTrashServices('win32').trashItem('C:\\work\\file.txt'),
+    );
+    expect(error).toMatchObject({
+      code: 'unavailable',
+      message: 'Recycle Bin support is not staged on this host.',
+    });
+  });
+});
+
+it('builds a frozen Trash for every host', () => {
+  for (const host of ['darwin', 'win32', 'linux'] as const) {
+    const trash = createNativeTrashServices(host);
+    expect(Object.isFrozen(trash)).toBe(true);
+    expect(typeof trash.trashItem).toBe('function');
+  }
 });

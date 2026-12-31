@@ -54,6 +54,8 @@ export async function getWorktreeResidue(
   const platform = options.platform;
   if (platform !== 'darwin' && platform !== 'linux' && platform !== 'win32')
     refuse('core.worktree.residue.confinementUnavailable');
+  // Windows reads only through the host's asynchronous handle-confined
+  // calls; without them the report refuses instead of reading by path.
   let confined: ResidueConfinedFs | undefined;
   if (platform === 'win32') {
     let loaded: ResidueConfinedFs | null = null;
@@ -147,6 +149,7 @@ export async function getWorktreeResidue(
       warnings.push({ code: 'owners-changed-during-scan' });
     }
   }
+  // A name no supported host can produce is reported, never encoded.
   const named = scan.entries.filter((entry) => {
     if (entry.disk.name.length <= CORE_WORKTREE_RESIDUE_LIMITS.nameBytes)
       return true;
@@ -154,6 +157,7 @@ export async function getWorktreeResidue(
     return false;
   });
   const classified = named.map((entry) => {
+    // The classification supplies the reason; match is internal to parsing.
     const { key, keyKind, sidecar, note } = entry.parsed;
     const classification = revalidateResidue(entry, a, b, start, platform);
     if (classification.alsoClaimedBy?.length)

@@ -22,10 +22,17 @@ import {
 import { hooksChange, type StoredHookActionGuard } from './hook-change';
 import { ScriptHookSettingsRefusedError } from './settings';
 
+/** The workspace writes the daemon hosts for its desktop peer (CAN-4413). */
 export const W5_HOSTED_HOOK_SETTINGS_OPERATIONS: readonly string[] = [
   'core.workspace.hooks.update',
 ];
 
+/**
+ * The marker only the launching desktop's proven peer holds (CAN-4413).
+ * `core.workspace.write` reaches every same-user peer (tracked before W15),
+ * so the hosted save requires this too: a window, bridge, Portal or CLI
+ * connection never reaches it.
+ */
 export const DAEMON_HOOK_SETTINGS_PEER_GRANT = 'core.workspace.hooks.write';
 export const DAEMON_HOOK_SETTINGS_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
@@ -46,6 +53,10 @@ function unserved(): never {
   });
 }
 
+/**
+ * RR5: the workspace is in the index exactly once, or the call is refused
+ * before any key is reserved.
+ */
 async function admitWorkspace(
   binding: W5DaemonMetadataBinding,
   workspaceId: string,
@@ -72,6 +83,7 @@ async function admitWorkspace(
     );
 }
 
+/** A peer-supplied context: a serialized workspace context or `null`. */
 function admitHostContext(
   value: string | null | undefined,
 ): string | null | undefined {
@@ -83,6 +95,13 @@ function admitHostContext(
   return value;
 }
 
+/**
+ * The daemon host of `core.workspace.hooks.update` over the W5 binding. Only
+ * the launching desktop's proven peer holds the grant, so a call's source is
+ * fixed to `desktop` and its `hookExecutionContext` is the context Electron
+ * main captured for it. A save that sets hooks without one is refused by the
+ * settings command, so nothing is bound by default.
+ */
 function createW5DaemonHookSettingsHost(
   binding: W5DaemonMetadataBinding,
   admitNewKey: () => Promise<void>,
@@ -120,10 +139,17 @@ function createW5DaemonHookSettingsHost(
 }
 
 export interface W5HostedHookSettingsModuleOptions extends W5DaemonMetadataBindingOptions {
+  /**
+   * The daemon's instruction guard, run when a new key is admitted (a
+   * same-key retry replays first, as CAN-4370 requires) and released once
+   * settled.
+   */
   readonly guard?: RuntimeInstructionGuard;
+  /** The desktop read's stored hook action check, as Electron main's host uses it. */
   readonly isStoredHookAction: StoredHookActionGuard;
 }
 
+/** `core.workspace.hooks.update` on the daemon's W5 host (CAN-4413). */
 export function createW5HostedHookSettingsModule(
   options: W5HostedHookSettingsModuleOptions,
 ): RuntimeModule {

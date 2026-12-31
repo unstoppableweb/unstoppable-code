@@ -6,6 +6,12 @@ const MIGRATION_KEY = 'automation_run_archive';
 
 const migrations = new Map<string, Promise<void>>();
 
+/**
+ * Backfills the run archive from `automations.json` once per data root. The
+ * daemon does the work, so a failed attempt (daemon still starting or
+ * reconnecting) is forgotten and the next caller runs it again: the startup
+ * step, every scheduler start retry and every run history read.
+ */
 export function migrateAutomationRunArchive(): Promise<void> {
   const root = getDataDir();
   let migration = migrations.get(root);

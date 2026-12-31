@@ -58,6 +58,11 @@ function SearchWithButtons({
   );
 }
 
+/**
+ * Clear, Filter and Sort nested in the 28px and the 32px search field: each
+ * button has the field's corner less its inset, and the last one sits as far
+ * from the field's end as from its top and bottom.
+ */
 export function SearchFieldButtonsPanel(): JSX.Element {
   return (
     <SpecimenPanel
@@ -120,6 +125,10 @@ function SecretField({
   );
 }
 
+/**
+ * Show or Hide nested in a text input's end, at each density. Point at the
+ * button to see its fill follow the field's corner.
+ */
 export function TextInputButtonsPanel(): JSX.Element {
   return (
     <SpecimenPanel

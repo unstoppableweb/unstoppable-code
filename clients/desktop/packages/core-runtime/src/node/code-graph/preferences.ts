@@ -10,6 +10,7 @@ const LAST_GOOD_PREFERENCES_FILE_NAME = 'preferences.last-good.json';
 export interface CodeGraphPreferenceSnapshot {
   readonly mode: 'enabled' | 'disabled' | 'selected-workspaces';
   readonly selectedWorkspaceIds: readonly string[];
+  /** Whole minutes, 1 to 1,440. */
   readonly generationTimeoutMinutes: number;
 }
 
@@ -34,6 +35,7 @@ function readUtf8File(
   return readFile(absolutePath, { encoding: 'utf8', signal });
 }
 
+/** Electron main's effective rule (`code-graph-availability.ts` normalizePreferences). */
 export function normalizeCodeGraphPreferenceValue(
   value: unknown,
 ): CodeGraphPreferenceSnapshot {
@@ -104,6 +106,12 @@ export interface CodeGraphPreferenceSource {
   read(this: void, signal: AbortSignal): Promise<CodeGraphPreferenceSnapshot>;
 }
 
+/**
+ * Read-only projection of the desktop's code-graph preferences for the
+ * daemon (CAN-5629): `preferences.json`, else `preferences.last-good.json`,
+ * else the defaults. Never writes, repairs or caches; Electron main stays
+ * the single writer.
+ */
 export function createCodeGraphPreferenceSource(
   options: DirectoryReadPreferenceSourceOptions,
 ): CodeGraphPreferenceSource {
@@ -132,6 +140,7 @@ export function createCodeGraphPreferenceSource(
     try {
       raw = await readText(absolutePath, signal);
     } catch (error) {
+      // Cancellation is not an unreadable file and must not select defaults.
       signal.throwIfAborted();
       if (isAbortError(error)) {
         throw error;

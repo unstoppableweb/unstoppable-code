@@ -54,6 +54,9 @@ import {
   type SidebarSelectionRows,
 } from './sidebar-row-selection';
 
+// The batch confirm opens only from a selection, never on first paint: keep
+// it out of every route that mounts the rail. Selecting a row starts the load,
+// so the dialog is usually ready before an action is picked.
 const SidebarBatchRemovalDialog = lazy(() =>
   import('@canopy/ui-shared/components/SidebarBatchRemovalDialog').then(
     (module) => ({ default: module.SidebarBatchRemovalDialog }),
@@ -64,18 +67,35 @@ function preloadSidebarBatchRemovalDialog(): void {
   void import('@canopy/ui-shared/components/SidebarBatchRemovalDialog');
 }
 
+/**
+ * A confirmed target with the names the confirm showed. A removed row leaves
+ * the list mid-batch (desktop removes it optimistically), so the results
+ * can't look it up live.
+ */
 export interface SidebarBulkTarget extends SidebarBatchTarget {
   readonly projectName: string;
   readonly label: string;
 }
 
+/**
+ * One kind of selectable row: how the core resolves, checks, names, and
+ * removes it. Hosts wire the removal; nothing here branches on host.
+ *
+ * Method syntax on purpose: methods are bivariant, so a binding over a
+ * narrower target is assignable to `SidebarBulkBinding<SidebarBulkTarget>`
+ * without a cast.
+ */
 export interface SidebarBulkBinding<
   T extends SidebarBulkTarget = SidebarBulkTarget,
 > {
+  /** The row kinds this binding covers. */
   readonly kinds: readonly SidebarRowKind[];
+  /** The host wired a removal; `false` keeps these rows out of the selection. */
   readonly enabled: boolean;
   remove?(target: T, options: SidebarBatchRemovalOptions): Promise<void>;
+  /** Resolves a selected key to its target and names; `undefined` when the row is gone. */
   targetFor(key: string): T | undefined;
+  /** Re-checked per item while running. Reads host facts, never reported rows. */
   blockedReasonFor(key: string): string | undefined;
   availabilityFor(keys: readonly string[]): SidebarBatchActionAvailability;
   unitLabelFor(targets: readonly T[]): SidebarBatchUnitLabel;
@@ -87,30 +107,53 @@ export interface SidebarBulkBinding<
     readonly retentionDetail: string;
     readonly warning?: string;
   };
+  /**
+   * The task whose chats a removal archives, for the schedule warning;
+   * absent for kinds whose removal archives no chat.
+   */
   archiveScheduleTargetFor?(target: T): ArchiveScheduleTarget | undefined;
+  /** The confirm row's local-work badge; absent for kinds without local work. */
   localWorkFor?(target: T): SidebarBatchRemovalDialogLocalWork | undefined;
+  /**
+   * One row's state actions as its own menu offers them (pin, done, hide,
+   * notifications); `undefined` when the row is gone. Absent: the kind offers
+   * none in bulk.
+   */
   rowStateFor?(key: string): SidebarBulkRowState | undefined;
+  /**
+   * Runs one state action on one row through the single row's own command.
+   * A failure is that command's to report, as on the single row.
+   */
   applyStateAction?(
     target: T,
     action: SidebarBulkStateAction,
   ): Promise<void> | void;
+  /** Asks the host to load a row's state it doesn't know yet. */
   requestRowState?(key: string): void;
   readonly branchChoice: boolean;
+  /** The navigated row's key: a batch removes it last. */
   readonly activeKey: string | undefined;
   readonly dialogTestId?: string;
   readonly onStateChange?: (state: SidebarBatchRemovalUiState | null) => void;
 }
 
+/** One row's selection menu state, for hosts that build their own menu. */
 export type SidebarSelectionSection = 'projects' | 'chats';
 
 export interface SidebarRowSelectionMenu {
   readonly onSelectItem?: () => void;
   readonly multiSelected: boolean;
   readonly toggle: () => void;
+  /**
+   * Present when the row is in a selection of 2 or more: the row's menu is
+   * then the selection's (its state actions, Archive N, Delete N, Clear
+   * selection).
+   */
   readonly bulk?: {
     readonly count: number;
     readonly availability: SidebarBatchActionAvailability;
     readonly unitLabel: SidebarBatchUnitLabel;
+    /** What every selected row's menu offers; empty while a batch runs. */
     readonly stateActions: SidebarBulkStateActions;
     readonly onStateAction: (action: SidebarBulkStateAction) => void;
     readonly onBulkRemoval: (mode: SidebarBatchRemovalMode) => void;
@@ -118,15 +161,24 @@ export interface SidebarRowSelectionMenu {
   };
 }
 
+/** What a list binds to its rows. */
 export interface SidebarRowMultiSelect {
   readonly selectMode: boolean;
   readonly selectModeFor: (listId: string) => boolean;
   readonly onSelectItem?: (key: string) => void;
   readonly selection: SidebarRowSelection;
+  /** Stable per list; an unmounting list reports no rows. */
   readonly onRowsChange: (rows: SidebarSelectionRows) => void;
+  /** Esc clears the selection. */
   readonly escapeClears: boolean;
+  /** The row is queued or running while the removal queue drains. */
   readonly isRemoving: (key: string) => boolean;
+  /** The row's selection menu state; `undefined` for a row that can't be selected. */
   readonly rowMenuFor: (key: string) => SidebarRowSelectionMenu | undefined;
+  /**
+   * One row's selection menu items: Select/Deselect, or the selection's
+   * items (`replacesMenu`) when 2 or more are selected and this row is one.
+   */
   readonly menuItemsFor: (
     key: string,
     testIds?: SidebarSelectionMenuTestIds,
@@ -141,26 +193,44 @@ export interface SidebarBulk {
   readonly exitSelection: () => void;
   readonly toggleSection: (section: SidebarSelectionSection) => void;
   readonly allInSectionSelected: (section: SidebarSelectionSection) => boolean;
+  /** Memoized per list id while the selection and batch are unchanged. */
   readonly bindingFor: (listId: string) => SidebarRowMultiSelect;
+  /**
+   * True while the queue drains and the row is queued or running in it: the
+   * row is muted, inert, and can't be selected.
+   */
   readonly isQueuedForRemoval: (key: string) => boolean;
+  /**
+   * The removal a row still waits for while the queue drains; undefined once
+   * its own removal starts, so the host's status takes over.
+   */
   readonly queuedRemovalFor: (
     key: string,
   ) => SidebarBatchRemovalMode | undefined;
+  /**
+   * Opens the batch confirm for rows the user did not select, such as every
+   * hidden worktree in a project. The rows go through the same checks,
+   * confirm, and background queue as a selection.
+   */
   readonly removeRows: (
     kind: SidebarRowKind,
     keys: readonly string[],
     mode: SidebarBatchRemovalMode,
   ) => void;
   readonly dialog: ReactNode;
+  /** The background progress/outcome notice; null when idle with nothing to report. */
   readonly notice: ReactNode;
 }
 
+/** Names the rows of a queue that mixes kinds. */
 const MIXED_BATCH_UNIT: SidebarBatchUnitLabel = {
   singular: 'item',
   plural: 'items',
 };
 
+/** A queued target with the binding and unit that confirmed it. */
 interface QueuedBulkTarget extends SidebarBulkTarget {
+  /** The binding's first kind: the queue removes it through that binding. */
   readonly bindingKind: SidebarRowKind;
   readonly unit: SidebarBatchUnitLabel;
 }
@@ -169,6 +239,10 @@ type QueuedBulkItem = SidebarBatchItem<QueuedBulkTarget>;
 
 const NO_ROWS: SidebarSelectionRows = new Map();
 
+/**
+ * Same rows, ignoring which one is open: the open row changes on every
+ * navigation, and only gestures read it (see `readLiveRows`).
+ */
 function sameRows(a: SidebarSelectionRows, b: SidebarSelectionRows): boolean {
   if (a.size !== b.size) return false;
   for (const [listId, rows] of a) {
@@ -202,6 +276,15 @@ function mergeReportedRows(
   return merged;
 }
 
+/**
+ * The rows every list in a rail reports, merged by list id. Mounted once per
+ * rail, before the bindings that read the rows.
+ *
+ * `rows` re-renders the rail only when the rows themselves change. Their
+ * `open` flag can lag a navigation there: it moves on every switch, and
+ * publishing it re-rendered every row of the rail in the switch's first
+ * frame. Gestures read it from `readLiveRows`, the latest report.
+ */
 export function useSidebarSelectionRows(): {
   readonly rows: SidebarSelectionRows;
   readonly chatsListId?: string;
@@ -218,6 +301,8 @@ export function useSidebarSelectionRows(): {
     (): SidebarSelectionRows => mergeReportedRows(rowsByReporter),
     [rowsByReporter],
   );
+  // The latest report of each reporter, with its open row, and what `rows`
+  // holds of it.
   const liveRef = useRef(new Map<string, SidebarSelectionRows>());
   const publishedRef = useRef(new Map<string, SidebarSelectionRows>());
   const reportersRef = useRef(
@@ -257,6 +342,10 @@ export function useSidebarSelectionRows(): {
   );
 }
 
+/**
+ * A row being removed is inert, so a press on it lands on its container
+ * instead. It is still a press on a row, not elsewhere.
+ */
 function pressesInertSelectionRow(
   target: Element,
   x: number,
@@ -276,13 +365,19 @@ function pressesInertSelectionRow(
 interface BulkDialogState {
   readonly mode: SidebarBatchRemovalMode;
   readonly phase: 'confirm' | 'results';
+  /**
+   * The binding's first kind, captured at open: the confirm keeps resolving
+   * its live binding by it after the selection clears or changes kind.
+   */
   readonly bindingKind: SidebarRowKind;
   readonly unit: SidebarBatchUnitLabel;
   readonly included: readonly SidebarBulkTarget[];
   readonly excluded: readonly SidebarBatchRemovalDialogExcludedRow[];
+  /** Results of a closed batch reporting a late cleanup failure. */
   readonly retiredBatchId?: string;
 }
 
+/** The tasks a confirm's rows archive chats from, where the read serves them. */
 function archiveScheduleScopes(
   dialog: BulkDialogState,
   binding: SidebarBulkBinding | undefined,
@@ -304,6 +399,13 @@ function bindingCovering(
   return bindings.find((binding) => binding.kinds.includes(kind));
 }
 
+/**
+ * Bulk selection and removal for one rail (CAN-3975), over any row kinds:
+ * the selection, each row's selection menu, its state actions, the batch
+ * confirm, and the background removal queue with its notice. One selection
+ * holds one kind; the binding for that kind resolves, checks, and removes its
+ * rows.
+ */
 export function useSidebarBulk(input: {
   readonly rows: SidebarSelectionRows;
   readonly chatsListId?: string;
@@ -311,14 +413,21 @@ export function useSidebarBulk(input: {
   readonly reporterFor: (
     listId: string,
   ) => (rows: SidebarSelectionRows) => void;
+  /** The latest reported rows, with their current open row. */
   readonly readLiveRows?: () => SidebarSelectionRows;
   readonly bindings: readonly SidebarBulkBinding[];
+  /**
+   * The schedule read a bulk removal checks first, when the rail's own
+   * client isn't the one that owns the rows (web: the paired computer).
+   */
   readonly archiveScheduleImpact?: CanopyClient['archiveScheduleImpact'];
 }): SidebarBulk {
   const { rows, reporterFor, bindings, readLiveRows } = input;
   const bindingsRef = useRef(bindings);
   bindingsRef.current = bindings;
 
+  // One serial queue for every kind: each item re-checks and removes through
+  // the live binding that confirmed it, never the selection's.
   const canRemove = bindings.some(
     (binding) => binding.enabled && binding.remove !== undefined,
   );
@@ -337,6 +446,9 @@ export function useSidebarBulk(input: {
       )?.blockedReasonFor(target.key),
   });
 
+  // Muted, inert, and unselectable only while the queue drains: after Stop or
+  // a host withdrawal, rows left pending return to normal at once, and stay
+  // normal while a later batch runs.
   const queuedKeys = useMemo(
     (): ReadonlySet<string> =>
       batch.running
@@ -370,6 +482,7 @@ export function useSidebarBulk(input: {
     [waitingModes],
   );
 
+  // Only rows whose binding the host wired can be selected.
   const enabledKinds = bindings
     .filter((binding) => binding.enabled)
     .flatMap((binding) => binding.kinds)
@@ -431,6 +544,7 @@ export function useSidebarBulk(input: {
     setSelectionMode(section);
   };
   const enterItem = (listId: string, key: string): void => {
+    // Replace, rather than toggle: the open row must not seed a second pick.
     const owner =
       [...selectableRows].find(([, rows]) =>
         rows.some((row) => row.key === key),
@@ -485,6 +599,7 @@ export function useSidebarBulk(input: {
       );
   };
 
+  /** The live binding a dialog captured, by the kind it captured. */
   const dialogBindingFor = (
     state: BulkDialogState | null,
   ): SidebarBulkBinding | undefined =>
@@ -499,6 +614,7 @@ export function useSidebarBulk(input: {
     if (preloadDialog) preloadSidebarBatchRemovalDialog();
   }, [preloadDialog]);
 
+  // Selected keys in rendered order, so the confirm lists what the rail shows.
   const orderedSelectedKeys = useMemo((): string[] => {
     const keys: string[] = [];
     for (const listRows of selectableRows.values()) {
@@ -509,6 +625,8 @@ export function useSidebarBulk(input: {
     return keys;
   }, [selectableRows, selection]);
 
+  // State actions run row by row through the single row's own command, on
+  // the rows captured now. Unlike removal they need no confirm.
   const runStateAction = (action: SidebarBulkStateAction): void => {
     const binding = selectionBinding;
     if (binding?.applyStateAction === undefined) return;
@@ -527,11 +645,15 @@ export function useSidebarBulk(input: {
       for (const target of targets) {
         try {
           await apply(target, action);
-        } catch {}
+        } catch {
+          // The row's own command reports its failure.
+        }
       }
     })();
   };
 
+  // A selection's menu reads each row's state; ask the host for any it
+  // hasn't loaded, once each time the selection changes.
   const requestKeys =
     selection.count >= 1 && selectionBinding?.requestRowState !== undefined
       ? orderedSelectedKeys.join('\n')
@@ -553,6 +675,8 @@ export function useSidebarBulk(input: {
     const bindingKind = binding?.kinds[0];
     if (binding === undefined || bindingKind === undefined) return;
     if (!binding.enabled || keys.length === 0) return;
+    // A running queue takes more batches; a pending Stop briefly does not, so
+    // a new confirm is never dropped as not started.
     if (batch.stopRequested) return;
     if (!binding.availabilityFor(keys)[mode].enabled) return;
     const included: SidebarBulkTarget[] = [];
@@ -595,8 +719,14 @@ export function useSidebarBulk(input: {
     openBatchFor(bindingCovering(bindingsRef.current, kind), keys, mode);
   };
 
+  // The schedules a confirmed removal would break, read when the confirm
+  // opens. Confirm stays disabled until the read settles; a failed read
+  // never blocks the removal.
   const clientImpact = useOptionalCanopyClient()?.archiveScheduleImpact;
   const archiveImpact = input.archiveScheduleImpact ?? clientImpact;
+  // Keyed by the confirm and the read that served it: a read that goes away
+  // (the paired computer disconnects) or changes leaves no pending check
+  // holding Confirm.
   const [scheduleCheck, setScheduleCheck] = useState<{
     readonly dialog: BulkDialogState;
     readonly reader: NonNullable<CanopyClient['archiveScheduleImpact']>;
@@ -612,6 +742,7 @@ export function useSidebarBulk(input: {
     if (scopes.length === 0) return;
     let current = true;
     setScheduleCheck({ dialog, reader: archiveImpact, schedules: null });
+    // A failed task's read is left out; the others still warn.
     void Promise.allSettled(
       scopes.map((scope) => archiveImpact.list(scope)),
     ).then((results) => {
@@ -639,6 +770,8 @@ export function useSidebarBulk(input: {
     scheduleCheck.reader === archiveImpact
       ? scheduleCheck
       : null;
+  // Pending from the confirm's first render, before the read's effect runs,
+  // so Confirm is never briefly enabled.
   const needsScheduleCheck = useMemo(
     (): boolean =>
       dialog !== null &&
@@ -660,21 +793,23 @@ export function useSidebarBulk(input: {
   const confirm = (deleteBranch?: boolean): void => {
     if (dialog === null || dialog.phase !== 'confirm') return;
     if (schedulesPending) return;
+    // Like `openBatch`: the ending drain would drop it as not started.
     if (batch.stopRequested) return;
     const binding = dialogBindingFor(dialog);
     if (binding === undefined) return;
     const { mode, included, unit, bindingKind } = dialog;
     if (included.length === 0) return;
+    // The confirm is the last modal moment: the queue runs in the background
+    // and the rows leave the rail as they finish, like a single removal. A
+    // confirm that fires twice is deduped by the queue.
     setDialog(null);
     selection.clear();
     batchSeqRef.current += 1;
     void batch.enqueue({
       batchId: `batch-${batchSeqRef.current}`,
-      targets: included.map((target): QueuedBulkTarget => ({
-        ...target,
-        bindingKind,
-        unit,
-      })),
+      targets: included.map(
+        (target): QueuedBulkTarget => ({ ...target, bindingKind, unit }),
+      ),
       options: binding.branchChoice
         ? { mode, deleteBranch: deleteBranch === true }
         : { mode },
@@ -683,6 +818,10 @@ export function useSidebarBulk(input: {
     });
   };
 
+  // Counts use the latest attempt per key, so a successful retry clears the
+  // outcome; the results still list every attempt.
+  // Retired items belong to batches already closed while their cleanup ran:
+  // they report under their own batch, never in the current counts.
   const currentItems = useMemo(
     () => batch.items.filter((item) => item.retired !== true),
     [batch.items],
@@ -737,6 +876,7 @@ export function useSidebarBulk(input: {
       lateFailed: latestItems.filter((item) => item.cleanup === 'failed')
         .length,
       queuedByKind,
+      // Stable across renders with the same counts, for the report effect.
       queuedByKindKey: JSON.stringify([...queuedByKind]),
       unit:
         units.size === 1 && onlyItem !== undefined
@@ -754,6 +894,8 @@ export function useSidebarBulk(input: {
   const verbMode: SidebarBatchRemovalMode =
     verb === 'archive' ? 'archive' : 'delete';
 
+  // Everything removed and nothing to report: forget the queue so the notice
+  // goes away on its own. `reset` is a stable queue method.
   const { reset: resetBatch, running: batchRunning } = batch;
   useEffect(() => {
     if (!batchRunning && counts.total > 0 && counts.done === counts.total) {
@@ -803,6 +945,7 @@ export function useSidebarBulk(input: {
     binding: SidebarBulkBinding | undefined,
   ): SidebarBatchRemovalDialogRow[] => {
     if (state.phase === 'results') {
+      // One row per attempt: a retried key appears once per batch.
       const resultItems =
         state.retiredBatchId === undefined
           ? currentItems
@@ -810,16 +953,18 @@ export function useSidebarBulk(input: {
               (item) =>
                 item.retired === true && item.batchId === state.retiredBatchId,
             );
-      return resultItems.map((item): SidebarBatchRemovalDialogRow => ({
-        key: `${item.batchId}:${item.target.key}`,
-        targetKey: item.target.key,
-        removalMode: item.mode,
-        projectName: item.target.projectName,
-        label: item.target.label,
-        branchName: item.target.branchName,
-        status: item.status,
-        reason: item.reason,
-      }));
+      return resultItems.map(
+        (item): SidebarBatchRemovalDialogRow => ({
+          key: `${item.batchId}:${item.target.key}`,
+          targetKey: item.target.key,
+          removalMode: item.mode,
+          projectName: item.target.projectName,
+          label: item.target.label,
+          branchName: item.target.branchName,
+          status: item.status,
+          reason: item.reason,
+        }),
+      );
     }
     return state.included.map((target): SidebarBatchRemovalDialogRow => {
       const localWork = binding?.localWorkFor?.(target);
@@ -833,6 +978,9 @@ export function useSidebarBulk(input: {
     });
   };
 
+  // Report each kind's state through its own binding: the dialog it opened,
+  // else its rows draining in the background (`open: false`, `phase:
+  // 'running'`, `count` still queued), and `null` once it has neither.
   const reportedKindsRef = useRef<ReadonlySet<SidebarRowKind>>(new Set());
   const queuedByKindRef = useRef(counts.queuedByKind);
   queuedByKindRef.current = counts.queuedByKind;
@@ -869,6 +1017,9 @@ export function useSidebarBulk(input: {
     reportedKindsRef.current = new Set(next.keys());
   }, [dialog, batchRunning, verbMode, counts.total, counts.queuedByKindKey]);
 
+  // A click anywhere but the selection's rows, menus, and dialogs ends it, the
+  // way a plain row click does. Captured, so a surface that stops the click
+  // (a chat tab, an editor) still counts.
   const clearSelection = selection.clear;
   const listensOutside =
     (selectionMode !== undefined ||
@@ -894,6 +1045,8 @@ export function useSidebarBulk(input: {
     };
   }, [listensOutside, clearSelection]);
 
+  // An unconfirmed batch can't run once its host withdraws the removal, so
+  // it is dropped rather than shown again, stale, when the host returns.
   const dialogBindingEnabled = dialogBinding?.enabled === true;
   useEffect(() => {
     if (!dialogBindingEnabled) {
@@ -902,7 +1055,10 @@ export function useSidebarBulk(input: {
   }, [dialogBindingEnabled]);
 
   const dialogNode =
-    dialog !== null && (dialogBindingEnabled || dialog.phase !== 'confirm') ? (
+    dialog !== null &&
+    // A queue's results stay viewable; the queue starts nothing further
+    // without the host's removal.
+    (dialogBindingEnabled || dialog.phase !== 'confirm') ? (
       <Suspense fallback={null}>
         <SidebarBatchRemovalDialog
           mode={dialog.mode}
@@ -924,7 +1080,7 @@ export function useSidebarBulk(input: {
                     action={dialog.mode}
                     onOpenWorkflow={
                       archiveImpact?.openWorkflow &&
-                      ((schedule: ArchiveScheduleImpact): void => {
+                      ((schedule): void => {
                         setDialog(null);
                         archiveImpact.openWorkflow?.(schedule);
                       })
@@ -948,6 +1104,8 @@ export function useSidebarBulk(input: {
       </Suspense>
     ) : null;
 
+  // Null, not a notice that renders nothing, once everything succeeded: the
+  // rail sizes its footer callout on this before the reset effect runs.
   const currentNotice =
     !batch.running && counts.done === counts.total ? null : (
       <SidebarBatchRemovalNotice
@@ -967,6 +1125,8 @@ export function useSidebarBulk(input: {
         onDismiss={dismissOutcome}
       />
     );
+  // A closed batch whose background cleanup failed reports on its own
+  // notice, so it never changes a later batch's counts.
   const noticeNode =
     currentNotice === null && retiredBatches.length === 0 ? null : (
       <>
@@ -985,6 +1145,8 @@ export function useSidebarBulk(input: {
       </>
     );
 
+  // One row's selection menu. The selection's availability and unit are
+  // computed once per render, on the first selected row's menu that asks.
   let selectionMenuCache:
     | {
         readonly availability: SidebarBatchActionAvailability;
@@ -1007,6 +1169,9 @@ export function useSidebarBulk(input: {
           return target === undefined ? [] : [target];
         }),
       ),
+      // Nothing to offer while a batch removes these rows, or when the kind
+      // has no runner for state actions. A gone row (`undefined`) maps to
+      // `{}`, which makes the whole selection offer nothing.
       stateActions:
         batch.running ||
         binding.rowStateFor === undefined ||
@@ -1064,6 +1229,9 @@ export function useSidebarBulk(input: {
   };
 
   const queuedKeysKey = [...queuedKeys].join('\n');
+  // A list's binding keeps its identity until the selection, its rows, or
+  // the batch change, so memoized rows skip unrelated rail renders. Its menus
+  // read the latest render's availability and actions when they are built.
   const rowMenuForRef = useRef(rowMenuFor);
   rowMenuForRef.current = rowMenuFor;
   const cacheDeps: readonly unknown[] = [

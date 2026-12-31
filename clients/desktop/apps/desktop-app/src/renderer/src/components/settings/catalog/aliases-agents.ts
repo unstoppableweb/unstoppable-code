@@ -1,15 +1,31 @@
 import type { SettingsSectionAliases } from './types';
 
+/**
+ * Sections whose rows now live on the providers, models, permissions,
+ * personalization tabs (or, for plugins and MCP, on Advanced): a request for
+ * one opens that tab, scrolled to the row that replaced it.
+ */
 export const AGENTS_SECTION_ALIASES: SettingsSectionAliases = {
+  // Each provider's own page became its card on Providers.
   claude: { tab: 'account', scrollTo: 'settings-provider-claude' },
   codex: { tab: 'account', scrollTo: 'settings-provider-codex' },
   ollama: { tab: 'account', scrollTo: 'settings-provider-ollama' },
+  // The proxy shows on Providers once Labs turns it on; before that the tab
+  // opens at its top.
   'account-proxy': {
     tab: 'account',
     scrollTo: 'settings-account-proxy-section',
   },
+  // The Default harness page is gone (the composer's model picker sets the
+  // harness); requests for it, such as "Connect a harness", land on the
+  // providers that can be connected.
   harnesses: { tab: 'account', scrollTo: 'settings-providers' },
+  // Orchestrator's model is a Models row; its access is on Permissions and
+  // its workflow monitor switch on Advanced.
   'app-advisor': { tab: 'chat', scrollTo: 'settings-models-orchestrator' },
+  // Plugins and MCP servers open in Customize (`openSettings`). Where
+  // Customize is unavailable, these open this computer's plugin and MCP
+  // settings on Advanced.
   plugins: {
     tab: 'performance',
     scrollTo: 'settings-deferred-plugin-loading',

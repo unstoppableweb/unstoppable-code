@@ -1,8 +1,14 @@
+/**
+ * What one write may change while it runs: the files it or a pending commit
+ * it finishes writes, and the resources whose revision it advances. `any`
+ * when that is not known up front.
+ */
 export interface W5WriteScope {
   readonly files: ReadonlySet<string> | 'any';
   readonly advances: ReadonlySet<string> | 'any';
 }
 
+/** A read waited longer than its bound for writes to settle (CAN-5589). */
 export class W5ReadLaneOverloadedError extends Error {
   constructor() {
     super('The W5 commit log read waited too long for writes to settle');
@@ -10,8 +16,11 @@ export class W5ReadLaneOverloadedError extends Error {
   }
 }
 
+/** What the writes that overlapped one read could change. */
 export interface W5WriteOverlap {
+  /** Whether a write that ran during the read could change one of `files`. */
   touched(files: Iterable<string>): boolean;
+  /** Whether a write that ran during the read could advance one of `resources`. */
   advanced(resources: Iterable<string>): boolean;
 }
 
@@ -24,6 +33,15 @@ interface Observer {
 
 const noop = (): void => undefined;
 
+/**
+ * The commit log worker's lanes (CAN-5589). Writes run one at a time in the
+ * order they arrive, as every call did before, so the log keeps one writer
+ * and commits never interleave. Reads run beside them: every SQLite
+ * transaction completes within one turn, so a read sees only committed
+ * state, and `observe` tells a read which files the writes it overlapped
+ * could have changed. An exclusive call waits for the reads in flight and
+ * holds new ones until it ends.
+ */
 export class W5CommitLogLanes {
   private tail: Promise<void> = Promise.resolve();
   private active: W5WriteScope | undefined;
@@ -33,6 +51,7 @@ export class W5CommitLogLanes {
   private readonly drainWaiters: Array<() => void> = [];
   private held: Promise<void> | undefined;
 
+  /** Runs `work` after every write before it, as the only write running. */
   write<T>(scope: () => W5WriteScope, work: () => Promise<T>): Promise<T> {
     return this.enqueue(async () => {
       const current = scope();
@@ -47,6 +66,7 @@ export class W5CommitLogLanes {
     });
   }
 
+  /** A write that also runs with no read in flight. */
   exclusive<T>(work: () => Promise<T>): Promise<T> {
     return this.write(
       () => ({ files: 'any', advances: 'any' }),
@@ -66,6 +86,7 @@ export class W5CommitLogLanes {
     );
   }
 
+  /** Runs a read beside the writes, once no exclusive call holds reads. */
   async read<T>(work: () => Promise<T>): Promise<T> {
     while (this.held) await this.held;
     this.reads += 1;
@@ -78,6 +99,7 @@ export class W5CommitLogLanes {
     }
   }
 
+  /** Runs `work`, reporting what the writes that overlapped it could change. */
   async observe<T>(work: (overlap: W5WriteOverlap) => Promise<T>): Promise<T> {
     const observer: Observer = {
       files: new Set(),
@@ -100,6 +122,11 @@ export class W5CommitLogLanes {
     }
   }
 
+  /**
+   * Runs `work` with no write running, as every read did before: in the
+   * writes' order, once those ahead of it finish. Refuses as overloaded if
+   * its turn does not come within `waitMs`.
+   */
   whileWritesIdle<T>(work: () => Promise<T>, waitMs: number): Promise<T> {
     let state: 'waiting' | 'started' | 'abandoned' = 'waiting';
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -118,6 +145,11 @@ export class W5CommitLogLanes {
     });
   }
 
+  /**
+   * Resolves once no running write advances `resource`, so a read of it
+   * never sees a revision whose files are not written yet. Refuses as
+   * overloaded after `waitMs`.
+   */
   async settled(resource: string, waitMs: number): Promise<void> {
     const deadline = performance.now() + waitMs;
     while (this.active && advances(this.active, resource)) {

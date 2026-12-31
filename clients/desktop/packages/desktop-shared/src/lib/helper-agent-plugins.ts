@@ -5,7 +5,9 @@ import type { CodexSelectedCapabilityRoot } from '../types';
 export interface HelperClaudePluginConfig {
   type: 'local';
   path: string;
+  /** The plugin id Mod admission checks consent for; never sent to Claude. */
   pluginId?: string;
+  /** The installed copy a projected `path` came from, for admission only. */
   sourcePath?: string;
 }
 
@@ -31,6 +33,7 @@ export function withoutHelperAgentMcpServers(
   const safeRuntime: HelperAgentPluginRuntime & Record<string, unknown> = {
     ...runtime,
   };
+  // Strip obsolete fields from callers compiled during the migration window.
   Reflect.deleteProperty(safeRuntime, ['codex', 'ProcessEnv'].join(''));
   Reflect.deleteProperty(safeRuntime, ['codexMcp', 'EnvKeys'].join(''));
   return {

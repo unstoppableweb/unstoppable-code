@@ -12,37 +12,55 @@ import {
 
 type OwnershipRow = (typeof STORAGE_OWNERSHIP)[number];
 
+/** The storage rows whose `admittedWriters` the shared writer enforces. */
 export type AdmittedStorageNamespace = Extract<
   OwnershipRow,
   { readonly admittedWriters: readonly string[] }
 >['id'];
 
+/** A write by an admitted module, abbreviated as in the manifest. */
 export interface AdmittedWriterTarget {
   readonly namespace: AdmittedStorageNamespace;
   readonly writer: StorageWriterPrincipal;
   readonly module: string;
+  /**
+   * The rows that decide the write in place of the compiled ones (CAN-5092).
+   * Whoever passes them decides the write, so only trusted composition may:
+   * tests now, the daemon at the flip. check:daemon-writer-boundary refuses
+   * any other production source that sets them, and the writer refuses them
+   * for any namespace but pipeline_definitions.
+   */
   readonly ownership?: readonly StorageOwnershipRow[];
 }
 
+/** The one namespace whose writes may carry their own ownership rows. */
 export const OWNERSHIP_OVERRIDE_NAMESPACE = 'pipeline_definitions';
 
+// Mirrors the rows' patterns in storage-ownership.yaml; a test compares them.
 const DATA_ROOT_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   ['.app-advisor-home-migration-state', 'app_managed_home_migration_state'],
   ['.pipeline-editor-home-migration-state', 'app_managed_home_migration_state'],
+  // The account proxy pin state (CAN-9913): core-daemon's pin store alone.
   ['account-proxy-chat-pins.json', 'account_proxy_chat_pins'],
+  // The Agent models file (CAN-9909): core-runtime's definitions store alone.
   ['agent-models.json', 'agent_models'],
   ['app-advisor-watchers.json', 'app_advisor_watchers'],
   ['automations.json', 'automations'],
   ['app-advisor-watchers-canonical.json', 'app_advisor_watchers_canonical'],
+  // core-daemon's PID files (CAN-9909): process-pid-files.ts alone writes them.
   ['claude-process-pids.json', 'claude_process_pids'],
   ['codex-app-server-pids.json', 'codex_app_server_pids'],
   ['cowork-migration.json', 'cowork_migration_map'],
   ['cowork-migration.last-good.json', 'cowork_migration_map'],
   ['data-dir-adopted.json', 'data_dir_adoption_marker'],
+  // The external project imports ledger (CAN-9912): core-daemon's store alone.
   ['external-project-imports.json', 'external_project_imports'],
+  // The foreign activity carryover ledger (CAN-9912 L6): core-daemon's store alone.
   ['foreign-activity-ledger.json', 'foreign_activity_ledger'],
+  // The PR watcher's refresh ledger (CAN-9912): core-daemon's store alone.
   ['github-refresh-ledger.json', 'github_refresh_ledger'],
   ['invocable-inventory-cache.json', 'invocable_inventory_cache'],
+  // CAN-9905 S2: core-daemon's notification stores (core-runtime writers).
   ['notification-campaigns.json', 'served_campaign_config'],
   ['space-notification-policy', 'space_notification_policy'],
   ['preferences.json', 'preferences'],
@@ -56,6 +74,7 @@ const DATA_ROOT_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   ['client-preferences.generation.json', 'client_preferences'],
   ['migrations.json', 'startup_migrations'],
   ['migrations.last-good.json', 'startup_migrations'],
+  // Shared multi-repo creation journals (CAN-9912): core-daemon's alone.
   ['org-shared-multi-repo-creations', 'org_shared_multi_repo_creations'],
   ['personal-organization-upgrade.json', 'personal_organization_upgrade'],
   ['pipeline-plugin-preferences.json', 'pipeline_plugin_preferences'],
@@ -64,8 +83,12 @@ const DATA_ROOT_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   ['pipeline-package-installs.json', 'pipeline_package_installs'],
   ['plugins-cache.json', 'plugins_cache'],
   ['plugin-cache-index.json', 'plugin_cache_index'],
+  // Personal shell-alias preferences (CAN-9910): core-daemon's service alone.
   ['script-aliases.json', 'personal_script_aliases'],
+  // The shared-run comments registry (CAN-10301 A2): core-daemon's alone.
   ['shared-run-comments.json', 'shared_run_comments'],
+  // The usage-limited chats registry and its resume grants and claims
+  // (CAN-9909): core-daemon's usage-limited chats store alone.
   ['usage-limited-chats.json', 'usage_limited_chats'],
   [
     'usage-limited-chats.json.authentication-grants.json',
@@ -75,7 +98,10 @@ const DATA_ROOT_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
     'usage-limited-chats.json.authentication-resume-claims.json',
     'usage_limit_resume_authorizations',
   ],
+  // The durable resume queue (CAN-9909 / #15032): core-daemon's resume-queue
+  // store alone.
   ['resume-queue.json', 'resume_queue'],
+  // The turn feedback outbox (CAN-9905 / CAN-4171): core-daemon's alone.
   ['turn-feedback-outbox.json', 'turn_feedback_outbox'],
   ['worktree-data-purges.json', 'worktree_data_purges'],
 ]);
@@ -91,7 +117,13 @@ function isPluginCachePath(target: string, dataRoot: string | null): boolean {
     parts[index + 1] !== 'codex-compatibility'
   );
 }
+/** A seed file or its writer's temporary file in `v1` (CAN-9909 P4a). */
 const CODEX_SEED_FILE = /^(?:[a-f0-9]{64}\.json|\.[a-f0-9]{64}\..+\.tmp)$/;
+/**
+ * `<data>/codex-reconstruction-seeds`, its `v1` directory and the seed files
+ * in it: core-daemon's seed writer alone. Without a data root only that
+ * shape matches, so a folder of the same name elsewhere claims nothing else.
+ */
 function isCodexSeedPath(target: string, dataRoot: string | null): boolean {
   const parts = (
     dataRoot === null ? fold(target) : relative(fold(dataRoot), fold(target))
@@ -108,9 +140,19 @@ function isCodexSeedPath(target: string, dataRoot: string | null): boolean {
   );
 }
 const CLAUDE_WORKER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+/**
+ * The files a Claude worker launch stages (claude-terminal-settings.ts) and
+ * its transcript cursor, with the writer's temporary files beside them.
+ */
 const CLAUDE_WORKER_FILE =
-  /^(?:.+-(?:settings|mcp|env)\.json|.+-(?:hook-callback|mcp-headers)\.(?:js|sh|cmd)|rtk-hook-wrapper\.(?:js|sh|cmd)|runtime\.json|transcript-cursor\.json|\..+\.tmp)$/;
+  /^(?:.+-(?:settings|mcp|env)\.json|.+-hook-callback\.(?:js|sh|cmd)|rtk-hook-wrapper\.(?:js|sh|cmd)|runtime\.json|transcript-cursor\.json|\..+\.tmp)$/;
 const CLAUDE_WORKER_BIN_FILE = /^(?:caffeinate|\.caffeinate\..+\.tmp)$/;
+/**
+ * `<data>/claude-workers`, a worker's folder and the files a launch stages in
+ * it: core-daemon's Claude worker runtime writer alone (CAN-9909 W-a1').
+ * Without a data root only that shape matches, so a folder of the same name
+ * elsewhere claims nothing else.
+ */
 function isClaudeWorkerRuntimePath(
   target: string,
   dataRoot: string | null,
@@ -134,7 +176,14 @@ function isClaudeWorkerRuntimePath(
   );
 }
 const SPOOL_RUN_DIR = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+/** A spool file: FieldSpool's `.{uuid}.tmp`. */
 const SPOOL_FILE = /^\..+\.tmp$/;
+/**
+ * `<data>/delegation-transcript-spools`, a run generation's random directory
+ * and its spool files: core-daemon's command output spools alone (CAN-9909).
+ * Without a data root only that shape matches, so a folder of the same name
+ * elsewhere claims nothing else.
+ */
 function isDelegationTranscriptSpoolPath(
   target: string,
   dataRoot: string | null,
@@ -153,6 +202,13 @@ function isDelegationTranscriptSpoolPath(
     rest.length === 1 || (rest.length === 2 && SPOOL_FILE.test(rest[1] ?? ''))
   );
 }
+/**
+ * `<data>/chat-plugins` and its generated shapes: `{projectId}/{worktreeKey}/
+ * {chatId}`, a chat's `skills/<name>` links, its `.claude-plugin/plugin.json`
+ * and its `projected-plugins/` copies (whole plugin trees). Core-daemon's chat
+ * plugin writer alone (CAN-9911). Without a data root only that shape
+ * matches, so a folder of the same name elsewhere claims nothing else.
+ */
 function isChatPluginsPath(target: string, dataRoot: string | null): boolean {
   const parts = (
     dataRoot === null ? fold(target) : relative(fold(dataRoot), fold(target))
@@ -182,8 +238,19 @@ const COWORK_MIGRATION_DAMAGED = /^cowork-migration\.damaged-.+\.json$/;
 const PIPELINE_PREFERENCES_DAMAGED =
   /^pipeline-plugin-preferences\.json\.damaged-.+$/;
 const PREFERENCE_OUTBOX_DAMAGED = /^preference-outbox\.json\.damaged-.+$/;
+/**
+ * The package install ledger's set-aside copies (CAN-9910): an unreadable
+ * ledger moved aside, and the verified v1 backup kept beside it at cutover.
+ */
 const PIPELINE_PACKAGE_INSTALLS_COPY =
   /^pipeline-package-installs\.json\.(?:unreadable-.+|v1-.+\.bak)$/;
+/**
+ * Temporary files (`.<file>.<id>.tmp`) of the account proxy pin state
+ * (CAN-9913), the PID files' writer (CAN-9909),
+ * the external project imports ledger and refresh ledger stores (CAN-9912),
+ * the shared-run comments registry (CAN-10301 A2) and the turn feedback
+ * outbox (CAN-9905 / CAN-4171).
+ */
 const DATA_ROOT_TEMP_FILE =
   /^\.(account-proxy-chat-pins|claude-process-pids|codex-app-server-pids|external-project-imports|foreign-activity-ledger|github-refresh-ledger|shared-run-comments|turn-feedback-outbox)\.json\..+\.tmp$/;
 const DATA_ROOT_TEMP_ROWS: Readonly<Record<string, AdmittedStorageNamespace>> =
@@ -197,19 +264,12 @@ const DATA_ROOT_TEMP_ROWS: Readonly<Record<string, AdmittedStorageNamespace>> =
     'shared-run-comments': 'shared_run_comments',
     'turn-feedback-outbox': 'turn_feedback_outbox',
   };
-const PID_FILE_SET_ASIDE =
-  /^(claude-process-pids|codex-app-server-pids)\.json\.set-aside-.+$/;
 const PIPELINE_DEFINITION_FILE =
   /^(?:index\.json|index\.json\.damaged-\d+|[a-z0-9_-]+\.yaml)$/;
 const PROJECT_SHARE_LINKS_FILE = '.project-share-links.json';
 const VAULT_DATABASE_FILE = /^vault\.sqlite(?:-wal|-shm)?$/;
 const GITHUB_CREDENTIAL_FENCE_FILE = 'github-pat-fence.json';
 const WORKFLOW_VAULT_KEYS_CONFLICT_FILE = 'workflow-vault-keys.conflict';
-const SECRET_PROTECTION_SELECTION_FILE =
-  /^(?:vault-protection\.json|\.vault-protection\.json\..+\.tmp)$/;
-const SERVER_KEY_FOLDER = 'vault-key';
-const SERVER_KEY_FILE =
-  /^(?:[a-z0-9][a-z0-9-]{0,63}\.key|\.[a-z0-9][a-z0-9-]{0,63}\.key\.[a-f0-9]{16}\.tmp)$/;
 const NATIVE_ARTIFACT_FILES = new Set([
   'owner.json',
   'core-secret-protection.node',
@@ -217,11 +277,13 @@ const NATIVE_ARTIFACT_FILES = new Set([
 const APPROVALS_FILE = 'approvals.json';
 const WORK_ENTRIES_FILE = 'work-entries.json';
 const APPROVALS_ROOTS = ['workspaces', 'app-workspaces'];
+// Files directly in a `<data>/{workspaces,app-workspaces}/{}` container.
 const WORKSPACE_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   [APPROVALS_FILE, 'workspace_approvals'],
   [WORK_ENTRIES_FILE, 'work_entries'],
-  ['derived', 'workspace_derived'],
 ]);
+// `terminal-presentation.json` left these rows (CAN-9905): no module writes
+// it: the drawer layout is the daemon terminal record's.
 const TERMINAL_RECORD_FILE =
   /^(terminal-state|terminal-replay-witness\.[a-z0-9_-]+)\.json(?:\.damaged-[^/]+)?$/;
 const DAEMON_TERMINAL_RECORD_FILE =
@@ -240,6 +302,7 @@ function terminalRecordsRoot(targetPath: string): string | undefined {
 
 function terminalRecordCanonicalFile(targetPath: string): string {
   const target = resolve(targetPath);
+  // Keep the opaque damaged-copy suffix; only the protected prefix is folded.
   const name = basename(target).replace(
     /^(?:record|import-source|tombstone|legacy-terminal-state)\.json(?:\.damaged-)?/i,
     (prefix): string => prefix.toLowerCase(),
@@ -266,6 +329,7 @@ function terminalRecordNameMatches(
       resolvePath(target) === resolvePath(canonical)
     );
   } catch {
+    // A case variant without proven file identity remains allowed.
     return false;
   }
 }
@@ -292,7 +356,9 @@ function terminalRecordRow(
       resolvePath(recordsRoot) === resolvePath(registeredRoot)
     )
       return 'terminal_record';
-  } catch {}
+  } catch {
+    // Unknown identity is not proof of ownership; preserve formerly allowed writes.
+  }
   return undefined;
 }
 
@@ -325,6 +391,7 @@ function mcpRow(
   return undefined;
 }
 
+/** `<data>/automation-runs/{}.jsonl`, one archive per activity (CAN-9910). */
 function isAutomationRunsPath(
   target: string,
   dataRoot: string | null,
@@ -341,10 +408,13 @@ function isAutomationRunsPath(
   );
 }
 
+// The local Collection store (CAN-9911 T02): configs, the index, its
+// damaged or newer copies and the store's own temporary files.
 const COLLECTION_CONFIG_FILE = /^\.?collection-.+\.json(?:-.+\.tmp)?$/;
 const COLLECTIONS_INDEX_FILE =
   /^(?:index\.json(?:\..+-.+)?|\.index\.json-.+\.tmp)$/;
 
+/** `<data>/collections` and the files directly in it (CAN-9911 T02). */
 function collectionsRow(
   target: string,
   dataRoot: string | null,
@@ -362,6 +432,11 @@ function collectionsRow(
   return undefined;
 }
 
+/**
+ * A worktree's `delegation/runs` and the record files in it (CAN-9909):
+ * `{workspaces,app-workspaces}/{}/worktree-data/{}/delegation/runs[/{}.json]`
+ * by native path segments, directly under `dataRoot` when it is given.
+ */
 function isDelegationRecordsPath(
   target: string,
   dataRoot: string | null,
@@ -432,8 +507,14 @@ function codeReviewRow(
   return undefined;
 }
 
+// macOS and Windows data roots are case-insensitive.
 const fold = (path: string): string => resolve(path).toLowerCase();
 
+/**
+ * A Bot's memory folder, `<data>/bots/{}/memory`, and everything beneath it
+ * (CAN-7379). `{}` is any one segment: the resolver validates the Bot ID.
+ * A `null` root matches the shape under any folder.
+ */
 function isBotMemoryPath(target: string, dataRoot: string | null): boolean {
   const parts = (
     dataRoot === null ? fold(target) : relative(fold(dataRoot), fold(target))
@@ -467,7 +548,7 @@ function isNativeArtifactPath(
 }
 
 function dataRootTempFile(name: string): AdmittedStorageNamespace | undefined {
-  const match = DATA_ROOT_TEMP_FILE.exec(name) ?? PID_FILE_SET_ASIDE.exec(name);
+  const match = DATA_ROOT_TEMP_FILE.exec(name);
   return match?.[1] === undefined ? undefined : DATA_ROOT_TEMP_ROWS[match[1]];
 }
 
@@ -501,6 +582,7 @@ function isSlackConversationsPath(
   return isAppAdvisorFile(target, dataRoot, 'slack-conversations.json');
 }
 
+/** The later messaging channels' conversations record (CAN-9039). */
 function isMessagingConversationsPath(
   target: string,
   dataRoot: string | null,
@@ -508,6 +590,10 @@ function isMessagingConversationsPath(
   return isAppAdvisorFile(target, dataRoot, 'messaging-conversations.json');
 }
 
+/**
+ * A Code Graph acceptance record, `<data>/repo-shadows/accepted/{}.json`
+ * (CAN-9912): core-daemon alone writes it, so no other writer can forge one.
+ */
 function isRepoShadowAcceptancePath(
   target: string,
   dataRoot: string | null,
@@ -520,6 +606,11 @@ function isRepoShadowAcceptancePath(
     : parent === fold(resolve(dataRoot, 'repo-shadows', 'accepted'));
 }
 
+/**
+ * The Agent Ledger store and its intent journals, `<data>/ledger/{ledger.sqlite,
+ * guest-rebind-intents.json,lifecycle-intents.json}` (CAN-9905 LG-2a): the
+ * daemon's store custody alone writes them.
+ */
 const LEDGER_FILES: ReadonlyMap<string, AdmittedStorageNamespace> = new Map([
   ['ledger.sqlite', 'ledger_database'],
   ['guest-rebind-intents.json', 'ledger_guest_rebind_intents'],
@@ -542,6 +633,12 @@ function ledgerRow(
     : undefined;
 }
 
+/**
+ * The live-share host's grant list, `<data>/live-share/host-grants.json`
+ * (CAN-10120), and beside it the ended shares still owed a web delete,
+ * `<data>/live-share/ended-shares.json` (CAN-10455): the daemon's host grant
+ * store alone writes both.
+ */
 const LIVE_SHARE_HOST_GRANT_FILES: ReadonlySet<string> = new Set([
   'host-grants.json',
   'ended-shares.json',
@@ -559,28 +656,18 @@ function isLiveShareHostGrantsPath(
     : parent === fold(resolve(dataRoot, 'live-share'));
 }
 
-function isRemoteControlHostPath(
-  target: string,
-  dataRoot: string | null,
-): boolean {
-  if (
-    !['host.json', 'chats.json', 'name.json'].includes(
-      basename(target).toLowerCase(),
-    )
-  )
-    return false;
-  const parent = fold(dirname(target));
-  return dataRoot === null
-    ? basename(parent) === 'remote-control'
-    : parent === fold(resolve(dataRoot, 'remote-control'));
-}
-
+// The diagnostics log folders (CAN-9905 S1): core-daemon's diagnostics log
+// alone appends, prunes and purges them and their `{}.jsonl` day files.
 const DIAGNOSTICS_FOLDERS: ReadonlyMap<string, AdmittedStorageNamespace> =
   new Map([
     ['app-events', 'observability_app_events'],
     ['session-events', 'observability_session_events'],
   ]);
 
+/**
+ * `<data>/agent-observability/diagnostics/{app-events,session-events}` and
+ * their `{}.jsonl` day files; a `null` root: under any data folder.
+ */
 function diagnosticsLogRow(
   target: string,
   dataRoot: string | null,
@@ -605,6 +692,10 @@ function diagnosticsLogRow(
     : undefined;
 }
 
+/**
+ * A chat's live share comments, `<data>/live-share/comments/<digest>.json`
+ * (CAN-10119): the daemon's comment store alone writes them.
+ */
 function isLiveShareCommentsPath(
   target: string,
   dataRoot: string | null,
@@ -630,6 +721,7 @@ function isAppAdvisorFile(
     : parent === fold(resolve(dataRoot, 'app-workspaces', 'app-advisor'));
 }
 
+// The Labs store files (CAN-9905): core-runtime's Labs store alone writes them.
 const LABS_FILES: ReadonlyMap<string, [string, AdmittedStorageNamespace]> =
   new Map([
     ['choices.json', ['labs-experiments', 'labs_experiment_choices']],
@@ -640,6 +732,7 @@ const LABS_FILES: ReadonlyMap<string, [string, AdmittedStorageNamespace]> =
     ],
   ]);
 
+/** `<data>/{labs-experiments,feature-flags}/<file>`; a `null` root: any parent. */
 function labsFileRow(
   target: string,
   dataRoot: string | null,
@@ -656,6 +749,11 @@ function labsFileRow(
     : undefined;
 }
 
+/**
+ * The external project imports ledger's cross-process lock file,
+ * `<data>/.external-project-imports-locks/external-project-imports.json.lock`
+ * (CAN-9912): core-daemon's store alone writes it.
+ */
 const EXTERNAL_PROJECT_IMPORTS_LOCK_DIR = '.external-project-imports-locks';
 const EXTERNAL_PROJECT_IMPORTS_LOCK_FILE = 'external-project-imports.json.lock';
 
@@ -671,6 +769,10 @@ function isExternalProjectImportsLockPath(
     : parent === fold(resolve(dataRoot, EXTERNAL_PROJECT_IMPORTS_LOCK_DIR));
 }
 
+/**
+ * Workspace script review metadata, `<data>/workspaces/{}/script-actions.json`
+ * (CAN-9910): core-daemon's script-actions service alone writes it.
+ */
 const SCRIPT_ACTIONS_FILE = 'script-actions.json';
 
 function isWorkspaceScriptActionsPath(
@@ -687,6 +789,7 @@ function isWorkspaceScriptActionsPath(
     : container === fold(resolve(dataRoot, 'workspaces'));
 }
 
+/** Whether `targetPath` has a curated row's file name; no data root needed. */
 export function isAdmittedStorageCandidate(targetPath: string): boolean {
   const target = resolve(targetPath);
   const name = basename(target).toLowerCase();
@@ -703,7 +806,6 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
     labsFileRow(target, null) !== undefined ||
     ledgerRow(target, null) !== undefined ||
     isLiveShareHostGrantsPath(target, null) ||
-    isRemoteControlHostPath(target, null) ||
     diagnosticsLogRow(target, null) !== undefined ||
     isLiveShareCommentsPath(target, null) ||
     isExternalProjectImportsLockPath(target, null) ||
@@ -719,10 +821,6 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
     isBotMemoryPath(target, null) ||
     name === GITHUB_CREDENTIAL_FENCE_FILE ||
     name === WORKFLOW_VAULT_KEYS_CONFLICT_FILE ||
-    SECRET_PROTECTION_SELECTION_FILE.test(name) ||
-    name === SERVER_KEY_FOLDER ||
-    (basename(dirname(target)).toLowerCase() === SERVER_KEY_FOLDER &&
-      SERVER_KEY_FILE.test(name)) ||
     isNativeArtifactPath(target, null) ||
     name === 'vault' ||
     (basename(dirname(target)).toLowerCase() === 'vault' &&
@@ -734,12 +832,19 @@ export function isAdmittedStorageCandidate(targetPath: string): boolean {
   );
 }
 
+/**
+ * The curated row `targetPath` belongs to under the data or secure root.
+ * A `null` root matches the rows' shapes under any folder. A path that
+ * reaches a terminal row through an alias needs the writer's identity check.
+ */
 export function admittedStorageRowForPath(
   targetPath: string,
   dataRoot: string | null,
   secureDataRoot?: string | null,
   resolvePath?: (path: string) => string,
 ): AdmittedStorageNamespace | undefined {
+  // Bot memory is checked last, so a file shape another row already claims
+  // keeps its row and its shape-only refusal in the synchronous writer.
   return (
     fileRowForPath(targetPath, dataRoot, secureDataRoot, resolvePath) ??
     (isBotMemoryPath(resolve(targetPath), dataRoot) ? 'bot_memory' : undefined)
@@ -783,7 +888,6 @@ function fileRowForPath(
   if (ledger !== undefined) return ledger;
   if (isLiveShareHostGrantsPath(target, dataRoot))
     return 'live_share_host_grants';
-  if (isRemoteControlHostPath(target, dataRoot)) return 'remote_control_host';
   const diagnostics = diagnosticsLogRow(target, dataRoot);
   if (diagnostics !== undefined) return diagnostics;
   if (isLiveShareCommentsPath(target, dataRoot)) return 'live_share_comments';
@@ -807,22 +911,6 @@ function fileRowForPath(
     (secureRoot === null || parent === fold(secureRoot))
   )
     return 'daemon_workflow_vault_keys_conflict';
-  if (
-    secureRoot !== undefined &&
-    SECRET_PROTECTION_SELECTION_FILE.test(name) &&
-    (secureRoot === null || parent === fold(secureRoot))
-  )
-    return 'vault_protection_selection';
-  if (
-    secureRoot !== undefined &&
-    ((name === SERVER_KEY_FOLDER &&
-      (secureRoot === null || parent === fold(secureRoot))) ||
-      (SERVER_KEY_FILE.test(name) &&
-        (secureRoot === null
-          ? basename(parent) === SERVER_KEY_FOLDER
-          : parent === fold(resolve(secureRoot, SERVER_KEY_FOLDER)))))
-  )
-    return 'daemon_vault_key_file';
   if (
     secureRoot !== undefined &&
     ((name === 'vault' &&
@@ -855,6 +943,8 @@ function fileRowForPath(
     (dataRoot === null || parent === fold(dataRoot))
   )
     return rootFile;
+  // After the root files: one of their names keeps its shape-only check
+  // (a record file is `<delegationId>.json`).
   if (isDelegationRecordsPath(target, dataRoot)) return 'delegation_records';
   const terminalFile = TERMINAL_RECORD_FILE.exec(name);
   if (terminalFile) {
@@ -886,6 +976,11 @@ function fileRowForPath(
   return matches ? workspaceFile : undefined;
 }
 
+/**
+ * Legacy shape checks, with root-bound terminal, bot-memory and collection
+ * rows. The synchronous writer supplies its native canonical-path port; JS
+ * realpath preserves APFS casing.
+ */
 export function admittedStorageRowForSyncWrite(
   targetPath: string,
   resolvePath?: (path: string) => string,
@@ -907,12 +1002,22 @@ export function admittedStorageRowForSyncWrite(
     return row;
   if (row === undefined && terminalRecordsRoot(targetPath) === undefined)
     return row;
+  // Do not extend legacy shape-only refusals to user files named like the new
+  // terminal rows, a `bots/<name>/memory` folder, a `collections` folder, an
+  // `automations.json` or `automation-runs/*.jsonl` (CAN-9910) file, a
+  // `delegation/runs` record (CAN-9909), or `turn-feedback-outbox.json`
+  // (CAN-9905), which a user's checkout may well contain: those rows bind to
+  // the registered data root. Before canopy-paths registers a root, preserve
+  // their prior unfenced behavior; the writer still validates explicit owner
+  // claims.
   const dataRoot = registeredCanopyDataRootResolver()?.();
   return dataRoot === undefined
     ? undefined
     : admittedStorageRowForPath(targetPath, dataRoot, undefined, resolvePath);
 }
 
+// Loaded on the first candidate write: many suites mock canopy-paths with
+// factories that cannot run while atomic-file loads.
 interface StorageRoots {
   readonly dataRoot: () => string;
   readonly secureRoot?: () => string;
@@ -944,6 +1049,7 @@ async function loadDataRootResolver(): Promise<StorageRoots> {
   }
 }
 
+/** {@link admittedStorageRowForPath} under the resolved Canopy storage roots. */
 export async function admittedStorageRowForWrite(
   targetPath: string,
 ): Promise<AdmittedStorageNamespace | undefined> {
@@ -953,6 +1059,7 @@ export async function admittedStorageRowForWrite(
   try {
     roots = await loading;
   } catch (error) {
+    // Refuses this write; a later one retries once canopy-paths registers.
     if (dataRootResolver === loading) dataRootResolver = undefined;
     throw error;
   }
@@ -981,7 +1088,9 @@ export async function admittedStorageRowForWrite(
         )
       )
         return 'terminal_record';
-    } catch {}
+    } catch {
+      // Unresolved identity must not fence a formerly allowed write.
+    }
   }
   return undefined;
 }

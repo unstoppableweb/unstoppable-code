@@ -1,6 +1,7 @@
 import type { BrowserCdpSend } from './actionability';
 import type { ActionLaneContext } from './action-lane';
 
+/** An acknowledged move; hover deliberately has no pointer delivery recorder. */
 export async function dispatchHover(options: {
   send: BrowserCdpSend;
   sessionId?: string;

@@ -29,12 +29,29 @@ import {
 } from './w5-work-counters';
 import { recordW5Work } from '@canopy/desktop-shared/node/work-counters';
 
+/*
+ * TRANSITIONAL (CAN-5498, W6g): Electron main's W5 store over a daemon that
+ * hosts the commit log, through the trusted `core.workspaceRecords.*` port.
+ * Tombstones, the sidebar group reconciler, publication and the destructive
+ * journals stay here; the daemon decides, and holds receipts and reservations
+ * (CAN-5506), whose diagnostics this store builds and alone reads back
+ * (DQ-7 reading (i)). The daemon opens the log exclusively and a scope cannot
+ * span stores, so once it hosts the log every W5 write must take this store.
+ * Production installs it only on a flip build, behind the startup handoff
+ * (CAN-5543, `w5-flip-handoff.ts`), with its client from
+ * `leaseElectronW5RecordPort`, so W5e skips this store's commits as
+ * Electron's own (CAN-5528). Test and qualification compositions, including
+ * the E2E-only performance arm (CAN-5532,
+ * `e2e-fixtures/w5-daemon-record-store-arm.ts`), also install it. Remove at W15.
+ */
+
 export type W5RecordPortClient = CanopyClient<
   typeof CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
   typeof CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
   Record<never, never>
 >;
 
+/** One record-port call: its operation, whether it is an instruction, and its run. */
 export type W5RecordRecoveryTarget =
   CoreWorkspaceRecordsCommitParams['files'][number]['target'];
 
@@ -42,7 +59,6 @@ export type W5RecordPortCall<T> = (
   | {
       readonly kind: 'query';
       readonly operation: keyof typeof CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS;
-      readonly signal?: AbortSignal;
       run(client: W5RecordPortClient): Promise<T>;
     }
   | {
@@ -52,8 +68,13 @@ export type W5RecordPortCall<T> = (
     }
 ) & { readonly recoveryTargets?: readonly W5RecordRecoveryTarget[] };
 
+/** Runs each record-port call over the client it resolves for that call. */
 export type W5RecordPortRunner = <T>(call: W5RecordPortCall<T>) => Promise<T>;
 
+/**
+ * The record port over `client`. A resolver is called once per call, so a
+ * leased session's replacement connection serves every call after a drop.
+ */
 export function w5RecordPortTransport(
   client: W5RecordPortClient | (() => Promise<W5RecordPortClient>),
 ): W5RecordPortTransport {
@@ -64,6 +85,7 @@ export function w5RecordPortTransport(
   );
 }
 
+/** The record port over `run`, which sees each call's operation and kind. */
 export function w5RecordPortTransportOver(
   run: W5RecordPortRunner,
 ): W5RecordPortTransport {
@@ -72,7 +94,6 @@ export function w5RecordPortTransportOver(
       run({
         kind: 'query',
         operation: 'core.workspaceRecords.capture',
-        ...(signal && { signal }),
         run: (c) =>
           c.query(
             'core.workspaceRecords.capture',
@@ -155,9 +176,15 @@ export function w5RecordPortTransportOver(
   };
 }
 
+/** The core store with the record port as its host, Electron's root and reads. */
 export function createW5DaemonRecordStore(options: {
   readonly transport: W5RecordPortTransport;
+  /** Electron's W5 root; defaults to the data root's `workspaces`. */
   readonly root?: string;
+  /**
+   * The read cache (CAN-7155) this store's own decisions feed; the flip
+   * handoff passes Electron main's where the cache is selected.
+   */
   readonly projection?: Pick<W5CommittedProjection, 'noteOwnDecision'> & {
     noteCaptureRefused?(error: W5CommitRefusedError): void;
   };
@@ -187,6 +214,7 @@ export function createW5DaemonRecordStore(options: {
     },
     admit: (targets, operation) => admitW5Storage(targets, operation),
     admitWrite: (target, write) => admitStorageWrite(target, write),
+    // The authority checks ownership as `daemon`.
     assertWrite: () => undefined,
     ...(projection && {
       onApplied: (decision) => projection.noteOwnDecision(root, decision),
@@ -194,6 +222,10 @@ export function createW5DaemonRecordStore(options: {
   });
 }
 
+/**
+ * Explicit test injection plus bounded retry. Admission remains callback-scoped;
+ * the caller resets the store when restoring its test fixture.
+ */
 export function installW5DaemonRecordStoreForTests(
   store: W5CommitLogFileStore,
 ): () => void {

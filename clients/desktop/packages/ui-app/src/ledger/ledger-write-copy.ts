@@ -3,8 +3,15 @@ import type {
   LedgerViewWriteProblem,
 } from '@canopy/app-state';
 
+/*
+ * What a failed write means to the person. Wire reasons never reach the
+ * screen; anything unexpected reads as a save that can be tried again.
+ */
+
+/** The store's own check before saving, shown as it is. */
 const MISSING_FIELDS_MESSAGE = 'Add content.';
 
+/** Why a row cannot be corrected before its title has finished resolving. */
 export const ADD_CORRECTION_TITLE_PENDING_REASON =
   'Its title is still being written.';
 
@@ -37,6 +44,7 @@ export function ledgerSaveProblemText(problem: LedgerViewWriteProblem): string {
 export interface LedgerChangeNoticeCopy {
   readonly intent: 'attention' | 'neutral' | 'destructive';
   readonly message: string;
+  /** "Try again" sends the same change again. */
   readonly retry: boolean;
 }
 

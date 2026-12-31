@@ -41,6 +41,16 @@ import type {
 } from './types';
 import { toLedgerTimestamp } from './time';
 
+/**
+ * Request normalization. Every command is validated with the protocol schemas
+ * (which trim text and enforce limits), normalized (defaults applied, file
+ * references de-duplicated, owner targets resolved to actor IDs), and hashed.
+ * The hash covers only the caller's request, not host context such as author
+ * details or origin anchors, so a replay of the same request with the same
+ * key returns the stored receipt even if that context was re-captured.
+ */
+
+/** Longest accepted idempotency key, in code points. */
 export const LEDGER_IDEMPOTENCY_KEY_MAX_CODE_POINTS = 1_024;
 
 export const LEDGER_COMMAND_OPERATIONS = {
@@ -49,6 +59,7 @@ export const LEDGER_COMMAND_OPERATIONS = {
   publishSummary: 'core.ledger.summary.publish',
 } as const;
 
+/** Receipt namespace reserved for the store-internal session handback. */
 const LEDGER_HANDBACK_RECEIPT_OPERATION = 'internal.ledger.entry.handback';
 
 export type LedgerCommandOperation =
@@ -60,14 +71,21 @@ type LedgerReceiptOperation =
 
 export { LEDGER_RECEIPT_KEYS_MAX };
 
+/** Maximum host-resolved actors in one bounded managed-delegation query. */
 export const LEDGER_WORK_SUMMARY_ACTOR_IDS_MAX = 1_024;
 
+/** A validated receipt-key lookup. */
 export interface LedgerReceiptKeysRequest {
   readonly ledgerId: string;
   readonly operation: LedgerCommandOperation;
+  /** Distinct keys, in the order given. */
   readonly idempotencyKeys: readonly string[];
 }
 
+/**
+ * Validates a receipt-key lookup: a known command operation and at most
+ * `LEDGER_RECEIPT_KEYS_MAX` well-formed keys.
+ */
 export function normalizeReceiptKeysRequest(
   input: LedgerListReceiptKeysInput,
 ): LedgerReceiptKeysRequest {
@@ -104,6 +122,11 @@ export function normalizeReceiptKeysRequest(
   return { ledgerId: input.ledgerId, operation, idempotencyKeys };
 }
 
+/**
+ * Receipts are scoped by ledger, caller and operation. The caller is the
+ * attribution's `recordedBy` actor (the chat, user, helper or sidecar that
+ * issued the command), so two callers can never alias each other's receipts.
+ */
 export interface LedgerReceiptKey {
   readonly ledgerId: string;
   readonly actorId: string;
@@ -113,6 +136,7 @@ export interface LedgerReceiptKey {
 
 export interface LedgerEntryDraft {
   readonly path: LedgerEntryCreationPath;
+  /** The Add form omitted its title and may resolve the provisional value. */
   readonly pendingTitle: boolean;
   readonly type: LedgerEntryType;
   readonly title: string;
@@ -123,15 +147,18 @@ export interface LedgerEntryDraft {
   readonly author: LedgerActorRef;
   readonly authorDetails: LedgerAuthorDetails;
   readonly owner: LedgerActorRef;
+  /** Host eligibility verdict for an owner other than the author. */
   readonly ownerEligible: boolean;
   readonly origin: LedgerOrigin;
   readonly attribution: LedgerAttribution;
   readonly supersedesEntryId: string | undefined;
+  /** Summary publication detail kept in the outbox payload. */
   readonly publication: { readonly sourceTruncated: boolean } | null;
 }
 
 export interface LedgerCreateRequest {
   readonly draft: LedgerEntryDraft;
+  /** The caller's requested parent, retained for the transaction to resolve. */
   readonly parentEntryId: string | undefined;
   readonly receiptKey: LedgerReceiptKey;
   readonly requestHash: string;
@@ -142,7 +169,9 @@ export interface LedgerUpdateRequest {
   readonly attribution: LedgerAttribution;
   readonly invocationOrigin: LedgerOrigin;
   readonly newOwner: LedgerActorRef | null;
+  /** Host eligibility verdict for `newOwner`. */
   readonly ownerEligible: boolean;
+  /** Host-resolved owners in the acting chat's managed delegation subtree. */
   readonly delegateOwnerActorIds: readonly string[] | undefined;
   readonly mayUpdateAnyOpenEntry: boolean;
   readonly receiptKey: LedgerReceiptKey;
@@ -199,6 +228,7 @@ function receiptKeyForActorId(
   return { ledgerId, actorId, operation, idempotencyKey };
 }
 
+/** De-duplicates references and drops absent `startLine` members. */
 function normalizeReferenceFiles(
   refs: readonly LedgerFileRef[],
 ): LedgerFileRef[] {
@@ -210,6 +240,10 @@ function normalizeReferenceFiles(
   );
 }
 
+/**
+ * The resolved owner must be the actor the request named: the caller itself
+ * for an omitted target or `'self'`, otherwise the explicit actor ID.
+ */
 function assertResolvedOwner(
   target: LedgerOwnerTarget | undefined,
   resolved: LedgerActorRef,
@@ -300,6 +334,11 @@ export function normalizeAddEntryRequest(
   };
 }
 
+/**
+ * A Summary entry is authored and owned by the generating helper, attributed
+ * to the system, and always INFO. Its origin is derived from the publication
+ * parameters, so the caller cannot supply an inconsistent one.
+ */
 export function normalizeSummaryRequest(
   input: LedgerPublishSummaryInput,
 ): LedgerCreateRequest {
@@ -481,6 +520,11 @@ export function normalizeLedgerWorkSummaryInput(
   return { ledgerId, actorIds: Array.from(actorIds) };
 }
 
+/**
+ * Validates and hashes the trusted store-internal handback command. Its
+ * receipt namespace is separate from the public Update command, and the
+ * hash includes every handback fence and attribution-relevant actor.
+ */
 export function normalizeHandBackEntryRequest(
   input: LedgerHandBackEntryInput,
 ): LedgerHandBackRequest {

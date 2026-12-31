@@ -38,6 +38,7 @@ export interface DaemonAntigravityRuntimeOptions {
     request: PlatformKillTreeRequest,
   ) => Promise<PlatformKillTreeResult>;
   readonly onCleanupError?: (error: unknown, profileDir: string) => void;
+  /** Test seam for custom executable resolution inside daemon integration tests. */
   readonly resolveExecutable?: (
     signal: AbortSignal,
     execution?: CanopyHostExecution,

@@ -1,17 +1,22 @@
-import { CanopyOperationError } from '@canopy/core-runtime';
-import { BotHomeUnavailableError } from '@canopy/core-runtime/node/bots/bot-home';
+/**
+ * A Bot's archive state as the daemon chat host reads it (CAN-9909 8-C D5a,
+ * Ruling 09:03 OQ-10): the daemon's own Bot registry store, read only.
+ */
 import {
   botArchiveLifecycle,
   readBotRegistryLoadState,
   type BotRegistryStore,
 } from '@canopy/core-runtime/node/bots/registry-store';
-import type { CanopyErrorPayload } from '@canopy/protocol/canopy-core';
-import {
-  botIdForProjectId,
-  isCustomBotProject,
-  type BotId,
-} from '@canopy/protocol/chat-targets';
+import type { BotId } from '@canopy/protocol/chat-targets';
 
+/**
+ * `active`, `archiving` and `archived` are the stored archive lifecycle.
+ * `deleted` is a tombstoned Bot. `unreadable` is everything else: a registry
+ * that cannot be read or is from a newer build, a read that throws, and a Bot
+ * with no record (unknown, purged, or behind a registry that turned
+ * unreadable after a good load). Callers refuse every state but `active`
+ * (OQ-11).
+ */
 export type DaemonChatBotArchiveState =
   | 'active'
   | 'archiving'
@@ -19,10 +24,15 @@ export type DaemonChatBotArchiveState =
   | 'deleted'
   | 'unreadable';
 
+/** Reads one Bot's archive state; never rejects. */
 export type DaemonChatBotArchiveStates = (
   botId: BotId,
 ) => Promise<DaemonChatBotArchiveState>;
 
+/**
+ * The archive state reader over the daemon's Bot registry `store`. Each read
+ * reloads the file when another writer changed it, and never writes.
+ */
 export function createDaemonChatBotArchiveStates(
   store: BotRegistryStore,
 ): DaemonChatBotArchiveStates {
@@ -39,82 +49,5 @@ export function createDaemonChatBotArchiveStates(
     } catch {
       return 'unreadable';
     }
-  };
-}
-
-export const DAEMON_CHAT_QUEUE_HOLD_MS = 1_000;
-const BOT_QUEUE_LONG_HOLD_MS = 60_000;
-
-export interface DaemonChatBotGate {
-  covers(projectId: string): boolean;
-  admits(projectId: string): Promise<boolean>;
-  queueHoldMs(projectId: string): Promise<number | undefined>;
-  assertAdmits(
-    projectId: string,
-    code?: CanopyErrorPayload['code'],
-  ): Promise<void>;
-}
-
-const BOT_REFUSALS: Readonly<
-  Record<
-    Exclude<DaemonChatBotArchiveState, 'active'>,
-    Pick<CanopyErrorPayload, 'kind' | 'message'> & { readonly reason: string }
-  >
-> = {
-  archiving: {
-    kind: 'failed_precondition',
-    message: 'This Bot is being archived.',
-    reason: 'bot_archiving',
-  },
-  archived: {
-    kind: 'failed_precondition',
-    message: new BotHomeUnavailableError('archived').message,
-    reason: 'bot_archived',
-  },
-  deleted: {
-    kind: 'failed_precondition',
-    message: new BotHomeUnavailableError('unknown_bot').message,
-    reason: 'bot_deleted',
-  },
-  unreadable: {
-    kind: 'unavailable',
-    message: "Couldn't check whether this Bot is archived. Try again.",
-    reason: 'bot_unreadable',
-  },
-};
-
-export function createDaemonChatBotGate(
-  states: DaemonChatBotArchiveStates | undefined,
-): DaemonChatBotGate | undefined {
-  if (!states) return undefined;
-  const stateOf = async (
-    projectId: string,
-  ): Promise<DaemonChatBotArchiveState> => {
-    if (!isCustomBotProject(projectId)) return 'active';
-    const botId = botIdForProjectId(projectId);
-    return botId === null ? 'unreadable' : states(botId);
-  };
-  return {
-    covers: isCustomBotProject,
-    admits: async (projectId) => (await stateOf(projectId)) === 'active',
-    queueHoldMs: async (projectId) => {
-      const state = await stateOf(projectId);
-      if (state === 'active') return undefined;
-      return state === 'archiving'
-        ? DAEMON_CHAT_QUEUE_HOLD_MS
-        : BOT_QUEUE_LONG_HOLD_MS;
-    },
-    assertAdmits: async (projectId, code) => {
-      const state = await stateOf(projectId);
-      if (state === 'active') return;
-      const { kind, message, reason } = BOT_REFUSALS[state];
-      throw new CanopyOperationError({
-        kind,
-        ...(code !== undefined && { code }),
-        message,
-        details: { reason },
-        retry: { kind: 'never' },
-      });
-    },
   };
 }

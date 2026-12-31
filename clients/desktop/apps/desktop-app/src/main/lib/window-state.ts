@@ -28,6 +28,10 @@ export function validateWindowBounds(
     );
   });
 
+  // Wayland owns placement and can report (0, 0), outside GNOME's work
+  // area below the top bar. Keep the saved size even when that origin (or
+  // a disconnected monitor's coordinates) cannot identify a display.
+  // X11 still restores meaningful positions; Wayland may ignore them.
   const targetDisplay =
     matchingDisplay ??
     (hostPlatformOperatingSystem() === 'linux'

@@ -1,3 +1,10 @@
+/**
+ * How a run resolves its workflow inputs: the declared definitions for the
+ * event it starts from, and the provided values checked and typed against
+ * them. The desktop executor and the shared Bot install gate (CAN-9550) both
+ * call these, so a shared routine is held to the executor's own rules. The
+ * executor re-exports them.
+ */
 import type {
   PipelineInputDef,
   PipelineInputValue,
@@ -7,10 +14,7 @@ import type {
 import { isPipelineInputValue } from './json-values';
 import { resolvePipelineModelAlias } from './normalize-pipeline';
 
-export function toEnvKey(inputName: string): string {
-  return `INPUT_${inputName.replace(/[^A-Za-z0-9]+/g, '_').toUpperCase()}`;
-}
-
+/** One provided value checked and typed against its definition. */
 export function parsePipelineInputValue(
   name: string,
   definition: PipelineInputDef,
@@ -48,6 +52,10 @@ export function parsePipelineInputValue(
       throw new Error(`Workflow input "${name}" must be "true" or "false"`);
     }
     case 'choice': {
+      // Choice options on the `model` input are normalized to concrete model
+      // ids by `normalizePipeline`, so a provided alias (`$cheap`) must go
+      // through the same resolution before comparison — and the resolved id
+      // is what flows downstream so validation and execution agree.
       const candidate =
         name === 'model' ? resolvePipelineModelAlias(rawValue) : rawValue;
       if (definition.options?.includes(candidate)) {

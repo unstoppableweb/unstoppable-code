@@ -10,6 +10,14 @@ import {
   type CloudAccountRecord,
 } from './record';
 
+/**
+ * Account and policy refresh (CAN-6997). At this pin the desktop OAuth bearer
+ * is an opaque, non-expiring-by-default API credential: refresh re-probes the
+ * account with it and saves the new snapshot. There is no refresh-token
+ * exchange. Revocation surfaces as a rejected probe; replacement comes only
+ * from explicit sign-in through the authority.
+ */
+
 export type CloudAccountRefreshOutcome =
   | 'applied'
   | 'superseded'
@@ -24,7 +32,13 @@ export type CloudAccountRefreshOutcome =
 
 export interface CloudAccountRefreshResult {
   readonly outcome: CloudAccountRefreshOutcome;
+  /** Whether per-org billing state came from this response (see settings.ts). */
   readonly billingStatesRefreshed: boolean;
+  /**
+   * Whether an applied probe confirmed an explicit `capabilities` array from
+   * Cloud (`/.well-known/*` or `/account`); false when discovery was
+   * inconclusive.
+   */
   readonly capabilitiesConfirmed?: boolean;
   readonly failure?: Extract<
     CloudAccountAuthorityFailure,
@@ -32,12 +46,24 @@ export interface CloudAccountRefreshResult {
   >;
 }
 
+/**
+ * Optional custody fence and cancellation for {@link CloudAccountRefresher.refresh}.
+ * When `expectedAccountId` or `expectedCredentialGeneration` is set, admission
+ * refuses with `stale-probe` (no probe, no persisted snapshot or refusal, and
+ * never joining another custody's pending probe) if current custody differs.
+ */
 export interface CloudAccountRefreshOptions {
   readonly signal?: AbortSignal;
   readonly expectedAccountId?: string;
   readonly expectedCredentialGeneration?: number;
 }
 
+/**
+ * Builds the refreshed entry from the current one and an authenticated
+ * response, with the Electron store's replace-not-merge rules. Null when the
+ * payload cannot produce an entry. Supplied by composition so the daemon and
+ * the app share one normalizer.
+ */
 export type CloudAccountSnapshotBuilder = (input: {
   readonly current: CloudAccountRecord;
   readonly capabilities: readonly string[];
@@ -51,10 +77,17 @@ export type CloudAccountSnapshotBuilder = (input: {
 } | null;
 
 export interface CloudAccountRefresher {
+  /**
+   * One refresh. A call made while a probe runs queues one probe to start
+   * after it, since the running probe may predate the change the caller is
+   * reacting to; further calls before that probe starts join it.
+   */
   refresh(
     signalOrOptions?: AbortSignal | CloudAccountRefreshOptions,
   ): Promise<CloudAccountRefreshResult>;
+  /** Periodic refresh; the returned function stops it. */
   start(intervalMs: number): () => void;
+  /** Aborts requests and waits for all account writes before vault teardown. */
   dispose(): Promise<void>;
 }
 
@@ -95,6 +128,8 @@ export function createCloudAccountRefresher(options: {
     signal: AbortSignal | undefined,
   ): Promise<CloudAccountRefreshResult> {
     const { authority } = options;
+    // A waiting refresh reads the active refresh's saved version, keeping the
+    // caller's identity and credential fence across the wait.
     const read = await authority.read();
     if (signal?.aborted) return result('unavailable');
     if (read.kind === 'inactive') return result('inactive');
@@ -174,6 +209,8 @@ export function createCloudAccountRefresher(options: {
       readonly expectedCredentialGeneration?: number;
     } = {},
   ): Promise<CloudAccountRefreshResult> {
+    // Capture before any read or wait: clear and same-key replacement
+    // invalidate it.
     const sessionProbe = options.authority.beginProbe();
     const read = await options.authority.read();
     if (signal?.aborted) return result('unavailable');
@@ -196,6 +233,7 @@ export function createCloudAccountRefresher(options: {
       held.probeGeneration === sessionProbe.generation
         ? held
         : undefined;
+    // Join a probe still queued; queue behind one already running.
     if (previous?.waiting) return previous.promise;
     const entry = {
       promise: Promise.resolve(result('stale-probe')),
@@ -215,7 +253,9 @@ export function createCloudAccountRefresher(options: {
       .then((outcome) => {
         try {
           options.onResult?.(outcome);
-        } catch {}
+        } catch {
+          // Observers never change a refresh outcome.
+        }
         return outcome;
       })
       .finally(() => {
@@ -238,6 +278,7 @@ export function createCloudAccountRefresher(options: {
     const { signal, expectedAccountId, expectedCredentialGeneration } = opts;
     if (lifetime.signal.aborted || signal?.aborted)
       return Promise.resolve(result('unavailable'));
+    // Shared work belongs to the service; request cancellation ends only its wait.
     const request = refreshOnce(lifetime.signal, {
       ...(expectedAccountId !== undefined ? { expectedAccountId } : {}),
       ...(expectedCredentialGeneration !== undefined

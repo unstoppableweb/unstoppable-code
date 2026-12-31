@@ -1,14 +1,30 @@
+// Shared helpers for the S0.3 browser-probe fixture servers.
+// Pure Node built-ins. Loopback-only listeners, bounded headers/bodies/timeouts,
+// tracked sockets so close() leaves no open handles. All content is synthetic.
+
 import http from 'node:http';
 import net from 'node:net';
 
+/** Nonces are short opaque tokens chosen by the probe. */
 export const NONCE_RE = /^[A-Za-z0-9_-]{1,64}$/;
+/** Maximum accepted length of any `target` / `to` URL parameter. */
 export const MAX_TARGET_LENGTH = 2048;
+/** Redirect status codes the fixtures will emit. */
 export const REDIRECT_CODES = Object.freeze(new Set([301, 302, 303, 307, 308]));
+/** Request bodies above this many bytes are rejected with 413. */
 export const MAX_BODY_BYTES = 64 * 1024;
+/** Hit/request logs are capped at this many entries (oldest dropped first). */
 export const LOG_CAP = 5000;
 
 const REDIRECT_PROTOCOLS = new Set(['http:', 'https:', 'ws:', 'wss:']);
 
+/**
+ * Validate that `host` is a loopback literal and return it. Hostnames
+ * (including "localhost") are rejected on purpose: resolution is not ours to
+ * trust.
+ * @param {unknown} host
+ * @returns {string}
+ */
 export function assertLoopbackHost(host) {
   if (typeof host !== 'string' || host.length === 0) {
     throw new TypeError(
@@ -22,12 +38,22 @@ export function assertLoopbackHost(host) {
   );
 }
 
+/**
+ * @param {string} host loopback literal
+ * @param {number} port
+ * @returns {string}
+ */
 export function originFor(host, port) {
   return host.includes(':')
     ? `http://[${host}]:${port}`
     : `http://${host}:${port}`;
 }
 
+/**
+ * Parse a raw request target without letting `//x` be read as a host.
+ * @param {string | undefined} rawUrl
+ * @returns {URL | null}
+ */
 export function parseRequestUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || rawUrl.length > 8192) return null;
   try {
@@ -39,6 +65,11 @@ export function parseRequestUrl(rawUrl) {
   }
 }
 
+/**
+ * Validate `?to=&code=` redirect parameters.
+ * @param {URLSearchParams} params
+ * @returns {{ ok: true, location: string, code: number } | { ok: false, reason: string }}
+ */
 export function parseRedirect(params) {
   const to = params.get('to');
   if (to === null || to.length === 0 || to.length > MAX_TARGET_LENGTH) {
@@ -63,11 +94,24 @@ export function parseRedirect(params) {
   return { ok: true, location: parsed.href, code };
 }
 
+/**
+ * Append to a capped log, dropping the oldest entry when full.
+ * @template T
+ * @param {T[]} log
+ * @param {T} entry
+ */
 export function pushCapped(log, entry) {
   log.push(entry);
   if (log.length > LOG_CAP) log.splice(0, log.length - LOG_CAP);
 }
 
+/**
+ * Consume a request body under a byte cap, then call `onEnd`. Over-cap bodies
+ * get 413 and the socket is destroyed.
+ * @param {http.IncomingMessage} req
+ * @param {http.ServerResponse} res
+ * @param {() => void} onEnd
+ */
 export function drainBody(req, res, onEnd) {
   let received = 0;
   let tooBig = false;
@@ -85,6 +129,13 @@ export function drainBody(req, res, onEnd) {
   req.on('error', () => {});
 }
 
+/**
+ * Send a fully-buffered response.
+ * @param {http.ServerResponse} res
+ * @param {number} status
+ * @param {string | Buffer} body
+ * @param {Record<string, string>} headers
+ */
 export function send(res, status, body, headers) {
   const buf = typeof body === 'string' ? Buffer.from(body, 'utf8') : body;
   res.writeHead(status, {
@@ -95,7 +146,20 @@ export function send(res, status, body, headers) {
   res.end(buf);
 }
 
+/**
+ * Bounded loopback-only HTTP server with socket tracking and idempotent close.
+ * @param {{
+ *   onRequest: (req: http.IncomingMessage, res: http.ServerResponse) => void,
+ *   onUpgrade?: (req: http.IncomingMessage, socket: import('node:net').Socket, head: Buffer) => void,
+ *   onClose?: () => void,
+ * }} handlers
+ * @returns {{
+ *   listen: (port?: number, host?: string) => Promise<{ port: number, origin: string }>,
+ *   close: () => Promise<void>,
+ * }}
+ */
 export function createLoopbackHttpServer({ onRequest, onUpgrade, onClose }) {
+  /** @type {Set<import('node:net').Socket>} */
   const sockets = new Set();
   const server = http.createServer(
     {
@@ -136,6 +200,7 @@ export function createLoopbackHttpServer({ onRequest, onUpgrade, onClose }) {
   }
 
   let listening = false;
+  /** @type {Promise<void> | null} */
   let closePromise = null;
 
   return {
@@ -168,7 +233,9 @@ export function createLoopbackHttpServer({ onRequest, onUpgrade, onClose }) {
       closePromise = new Promise((resolve) => {
         try {
           onClose?.();
-        } catch {}
+        } catch {
+          // best effort
+        }
         if (server.listening) server.close(() => resolve(undefined));
         else resolve(undefined);
         server.closeAllConnections();

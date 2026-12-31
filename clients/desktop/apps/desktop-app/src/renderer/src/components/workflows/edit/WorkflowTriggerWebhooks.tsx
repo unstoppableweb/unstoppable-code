@@ -11,6 +11,12 @@ import { useCanopyCloudAccountId } from '@/hooks/useCanopyCloudConnected';
 import { useDesktopStandaloneSettingsHost } from '@/components/settings/hosted/DesktopSettingsHost';
 import { DesktopMessagingAppsProvider } from '@/components/settings/hosted/DesktopMessagingAppsSettings';
 
+/**
+ * A saved workflow's exact webhook identity, as the computer's catalog
+ * names it: a library workflow by its saved ID, a repository workflow by its
+ * project, repository and file. Null for a workflow a webhook can't run
+ * (bundled, curated, a live share), which says why instead.
+ */
 export function workflowTriggerWebhookKey(
   info: PipelineInfo,
   project: { readonly projectId: string; readonly repoId?: string } | null,
@@ -85,6 +91,13 @@ function WorkflowTriggerWebhookRows({
   );
 }
 
+/**
+ * The Webhooks section of a saved workflow's Trigger tab on desktop: the
+ * shared Workflow webhooks rows for this exact workflow, on every visible
+ * computer, through the standalone settings host. Absent without the hosted
+ * settings client (signed out, or a host without account settings); the
+ * shared rows hide themselves where workflow webhooks aren't offered.
+ */
 export function WorkflowTriggerWebhooks({
   info,
   project,

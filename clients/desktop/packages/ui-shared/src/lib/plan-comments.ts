@@ -1,3 +1,9 @@
+// Pure display helpers for the shared plan review/comment UI. These back the
+// GitHub-review-style thread components used on both the desktop renderer and
+// the web plan page, so the two surfaces share one visual language (avatars,
+// author identity, relative timestamps).
+
+/** Author kinds carried on the wire for a plan comment. */
 export type PlanReviewAuthorKind = 'user' | 'agent' | 'remote';
 
 const SECOND = 1000;
@@ -5,6 +11,11 @@ const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
+/**
+ * Format a comment timestamp into a compact relative label ("just now", "5m
+ * ago", "3h ago", "2d ago") with an absolute string for the `title` tooltip,
+ * falling back to a short date past a week. `nowMs` is injectable for tests.
+ */
 export function formatPlanCommentTime(
   iso: string,
   nowMs: number = Date.now(),

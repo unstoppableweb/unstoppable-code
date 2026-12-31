@@ -31,6 +31,11 @@ import {
 } from '@canopy/agent-transcript/chat-state/chat-input-delivery';
 export { isInputLedger, type InputLedger };
 
+/**
+ * A message an agent, automation or watcher on this computer sent, or one
+ * carrying its hidden context: another computer may only dismiss or cancel
+ * it, never change or resend it (CAN-8710).
+ */
 export function isHostOnlyInputRequest(
   request: Pick<
     ChatSendMessageRequest,
@@ -48,6 +53,12 @@ export function isHostOnlyInputRequest(
   );
 }
 
+/**
+ * The return to the queue a generated row still owes after its ordinary
+ * fallback, or undefined once anything superseded it: a newer attempt, an
+ * edit (including an unsaved draft left by closing the editor), a pickup,
+ * another state, or a new epoch (Stop, Interrupt, a copy).
+ */
 export function validOrdinaryContinuation(
   ledger: InputLedger,
   row: InputLedger['rows'][number],
@@ -71,6 +82,7 @@ export function validOrdinaryContinuation(
     : undefined;
 }
 
+// Order is part of the persisted key format.
 const INPUT_SETTINGS_FIELDS = [
   'model',
   'providerType',
@@ -93,6 +105,7 @@ const INPUT_SETTINGS_FIELDS = [
   'proposalMode',
 ] as const satisfies readonly (keyof PersistedChatTab)[];
 
+/** Explicit settings that can change which session consumes a message. */
 export function inputSettingsKey(tab: PersistedChatTab): string {
   return JSON.stringify(
     INPUT_SETTINGS_FIELDS.map((field) => {
@@ -105,6 +118,7 @@ export function inputSettingsKey(tab: PersistedChatTab): string {
   );
 }
 
+/** Compare the persisted settings key exactly, except for approval authority. */
 export function inputSettingsKeyMatchesNonApproval(
   tab: PersistedChatTab,
   settingsKey: string,
@@ -126,6 +140,7 @@ export function inputSettingsKeyMatchesNonApproval(
   return JSON.stringify(storedSettings) === inputSettingsKey(tab);
 }
 
+/** UI projections never expose provider payloads or session identities. */
 export function inputDeliveryViews(
   value: unknown,
   capabilities?: ChatSteeringCapabilities,
@@ -166,6 +181,7 @@ export function inputDeliveryViews(
           : {}),
         ...(isGeneratedInputRequest(row.payload) ? { generated: true } : {}),
         ...(row.hostOnly === true ? { hostOnly: true } : {}),
+        // A malformed stored token is no session; it never hides the row.
         ...(isDeliveryEditToken(row.editToken)
           ? { editToken: row.editToken }
           : {}),
@@ -173,6 +189,14 @@ export function inputDeliveryViews(
     });
 }
 
+/**
+ * Whether `request` may steer into a session that applied
+ * `sessionApprovalMode` and `sessionApprovalRules`: its other settings match
+ * the chat's exactly, and the session holds no more approval authority than
+ * the request's own turn would start with (`turn`, computed as at turn start).
+ * A request narrower than the session therefore gets its own turn, and a
+ * wider one gains nothing by steering (see `sessionApprovalWithinTurn`).
+ */
 export function inputRequestMatchesSettings(
   request: ChatSendMessageRequest,
   tab: PersistedChatTab,
@@ -191,6 +215,7 @@ export function inputRequestMatchesSettings(
   );
 }
 
+/** A request's per-message settings other than approval, as one string. */
 export function inputRequestNonApprovalSignature(
   request: ChatSendMessageRequest,
 ): string {
@@ -204,10 +229,14 @@ export function inputRequestNonApprovalSignature(
     requestExecutionHarness,
     request.planMode ?? false,
     request.modelConfig?.thinkingLevel ?? request.thinkingLevel ?? 'high',
+    // The exact requested speed, not its `fastMode` projection: Ultra fast
+    // and Regular both project `false` but run different service tiers.
     readCodexSpeedRecord(request.modelConfig, request.codexFastModeEnabled) ??
       DEFAULT_CODEX_SPEED,
     request.pluginSelections,
     request.deferredToolsAllowed ?? true,
+    // Native Codex tabs omit this renderer-only preference even when their
+    // canonical record explicitly says 'canopy'. Both mean the native UI.
     request.interfaceMode ?? 'canopy',
     request.selectedRepoId,
     request.globalInstructionsSnapshot ?? '',
@@ -218,6 +247,7 @@ export function inputRequestNonApprovalSignature(
   return JSON.stringify(requestSignature);
 }
 
+/** The per-message settings other than approval match the chat's exactly. */
 export function inputRequestMatchesNonApprovalSettings(
   request: ChatSendMessageRequest,
   tab: PersistedChatTab,
@@ -246,12 +276,16 @@ export function inputRequestMatchesNonApprovalSettings(
   );
 }
 
+/** Detach destination identities and runtime grants while keeping source evidence. */
 export function detachInputDelivery(
   tab: PersistedChatTab,
   target: { projectId: string; worktreeId: string; chatId: string },
   createId: () => string,
 ): PersistedChatTab['inputDelivery'] {
   if (!isInputLedger(tab.inputDelivery)) return tab.inputDelivery;
+  // The source chat owns its watchers, delegates, questions and automations.
+  // Their undelivered input would otherwise surface in the copy as a message
+  // its user sent (the copy strips the markers that identify it).
   const rows = tab.inputDelivery.rows.filter(
     (row) => row.state === 'picked-up' || !isGeneratedInputRequest(row.payload),
   );
@@ -271,16 +305,21 @@ export function detachInputDelivery(
       delete payload.codexReconstructionSeedId;
       delete payload.sessionApprovalRules;
       delete payload.approvalMode;
+      // What the source chat admitted an agent send against.
       delete payload.admittedApproval;
       delete payload.pluginSelections;
+      // A pipeline's per-turn settings, approvals and plugins included.
       delete payload.turnOverride;
       delete payload.quickTurn;
       delete payload.nativeAutomationRunInputId;
       delete payload.pendingSystemInstructions;
+      // Plan ids are scoped to the source worktree.
       delete payload.activePlan;
       delete payload.aiCreditsRouting;
       delete payload.appAdvisorContext;
       delete payload.hiddenContext;
+      // Only unconsumed inputs become new user resubmissions. Picked-up rows
+      // and the tab's historical transcript retain their captured attribution.
       if (row.state !== 'picked-up') {
         delete payload.agentSent;
         delete payload.agentSenderProvenance;

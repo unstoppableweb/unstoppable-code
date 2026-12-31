@@ -203,7 +203,9 @@ function errorCode(error: unknown): string | undefined {
 
 export interface CoreBlueprintCatalogOptions {
   readonly dataRoot: string;
+  /** Fetch the raw curated blueprint index JSON from public cloud, or return null if unavailable. */
   readonly fetchRawCatalog: () => Promise<unknown>;
+  /** Fetch a single public blueprint workspace template document JSON, or return null if unavailable. */
   readonly fetchRawBlueprintDocument: (
     item: CuratedBlueprintCatalogItem,
   ) => Promise<unknown>;
@@ -218,6 +220,15 @@ export interface CoreBlueprintCatalogService {
   refresh(): Promise<CatalogBlueprintListResult>;
 }
 
+/**
+ * Pure Node curated Cowork blueprint catalog cache and public fetcher for
+ * core-daemon (CAN-9199 S38).
+ *
+ * Reads and writes `<dataRoot>/blueprint-catalog-cache.json` with a 24-hour
+ * TTL, retaining the last valid catalog offline and keeping an authoritative
+ * in-memory snapshot if the data directory is read-only. Refuses symlinks at
+ * the cache path on both reads and writes.
+ */
 export function createCoreBlueprintCatalogService(
   options: CoreBlueprintCatalogOptions,
 ): CoreBlueprintCatalogService {
@@ -225,6 +236,8 @@ export function createCoreBlueprintCatalogService(
   const maxAgeMs = options.maxAgeMs ?? CORE_BLUEPRINT_CATALOG_MAX_AGE_MS;
   const nowFn = options.now ?? ((): Date => new Date());
 
+  // A successful refresh remains authoritative for this process even when a
+  // read-only data directory prevents the best-effort disk cache from updating.
   let lastSuccessfulRefresh: BlueprintCatalogCache | null = null;
 
   const readCache = async (): Promise<BlueprintCatalogCache | null> => {
@@ -339,6 +352,7 @@ export function createCoreBlueprintCatalogService(
         await writeCache(blueprints, refreshSnapshot.fetchedAt);
         lastSuccessfulRefresh = null;
       } catch {
+        // A read-only cache must not hide successfully fetched data.
         lastSuccessfulRefresh = refreshSnapshot;
       }
       return blueprints;
@@ -370,6 +384,10 @@ export function createCoreBlueprintCatalogService(
       if (refreshed !== null) {
         return { blueprints: refreshed, available: true };
       }
+      // A stale-but-readable cache still beats an empty picker: serve it, and
+      // do not claim the catalog is unavailable when we have something to show.
+      // An unwritten in-memory refresh is newer than the disk snapshot it
+      // replaced, even after its TTL expires.
       const fallback = lastSuccessfulRefresh ?? cache;
       return fallback
         ? {

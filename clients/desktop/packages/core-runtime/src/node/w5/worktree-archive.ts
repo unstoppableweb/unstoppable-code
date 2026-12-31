@@ -20,6 +20,16 @@ import type {
   W5WorktreeArchiveHostTypes,
 } from './worktree-archive-host-port';
 
+/*
+ * A worktree archive or delete in core (CAN-4737 D1a single-repo, D1b
+ * multi-repo): the step order, journal steps, refusals and branch decisions
+ * Electron main's archive bodies ran, over its host's ports. The caller has
+ * opened the destructive lifecycle and holds the archive admission; `steps`
+ * journal into it. Both layouts share the prelude (`beginArchive`,
+ * `prepareArchive`) and the epilogue (`finishArchive`); each owns its
+ * teardown.
+ */
+
 type W5ArchiveCapture<T extends W5WorktreeArchiveHostTypes> = Pick<
   W5ArchiveCapturePort<T>,
   'prepareTeardown' | 'removeCheckout' | 'removeQuarantine' | 'deleteBranches'
@@ -48,6 +58,7 @@ export interface W5WorktreeArchiveRequest<
   expectedCreatedAt?: string;
   expectedLastTouchedAt?: string;
   revalidateAutoArchivePolicy?: () => Promise<{ deleteBranch?: boolean }>;
+  /** Runs the teardown scripts under the execution id core derives. */
   runTeardown?: (executionId: string) => Promise<void>;
   expectedBranchName?: string;
   expectedAutoArchiveBranches?: readonly { branchName?: string | null }[];
@@ -56,6 +67,16 @@ export interface W5WorktreeArchiveRequest<
   requireArchivedContainer?: boolean;
 }
 
+const BRANCH_PRESERVED =
+  'The local branch was preserved because its deletion could not be safely verified.';
+const BRANCHES_PRESERVED =
+  'Local branches were preserved because their deletion could not be safely verified.';
+
+/**
+ * The teardown scripts' execution id: one id per journal operation. A
+ * successor lifecycle after an interruption is a new attempt with a new id;
+ * carrying the interrupted step's id into it is CAN-10006, after D2.
+ */
 function teardownExecutionId(steps: W5DestructiveSteps): string {
   return `${steps.operationId() ?? `unjournaled-${randomUUID()}`}:teardown-script`;
 }
@@ -81,12 +102,19 @@ function branchDeleteMode(
 interface W5ArchiveBegun {
   target: WorktreeRecordTarget;
   rowView: W5ArchiveRowView | null;
+  /** The request's choice, or the revalidated Auto Delete policy's. */
   deleteBranch: boolean | undefined;
   createdAt: string | undefined;
   setupRef: W5SetupCancellationRef | undefined;
+  /** Abandons the setup's cancellation and throws the normalized error. */
   fail(error: unknown): never;
 }
 
+/**
+ * The prelude both layouts share: eligibility and policy revalidation, the
+ * setup cancellation, the teardown scripts under their execution id, and the
+ * live-state drain.
+ */
 async function beginArchive<T extends W5WorktreeArchiveHostTypes>(
   host: W5ArchiveSharedHostPort<T>,
   steps: W5DestructiveSteps,
@@ -117,6 +145,10 @@ async function beginArchive<T extends W5WorktreeArchiveHostTypes>(
   const setupRef: W5SetupCancellationRef | undefined = createdAt
     ? { ...target, createdAt }
     : undefined;
+  // A pending setup takes a keep when it cleans up. shortcut: only a keep is
+  // carried (the archive may still narrow a delete), so an explicit delete
+  // with the preference off leaves a cancelled setup's branch; carry the
+  // archive's final choice if that matters.
   if (setupRef)
     host.markSetupCancellation(
       setupRef,
@@ -147,6 +179,10 @@ async function beginArchive<T extends W5WorktreeArchiveHostTypes>(
   return { target, rowView, deleteBranch, createdAt, setupRef, fail };
 }
 
+/**
+ * The container prepare, the branch choice a missing checkout or an unpinned
+ * Auto Delete branch narrows, and the required container's refusal.
+ */
 async function prepareArchive<T extends W5WorktreeArchiveHostTypes>(
   host: W5ArchiveSharedHostPort<T>,
   request: W5WorktreeArchiveRequest<T>,
@@ -155,13 +191,21 @@ async function prepareArchive<T extends W5WorktreeArchiveHostTypes>(
   context: T['context'];
   container?: { handle: T['container']; view: W5ArchiveContainerView };
   effectiveDeleteBranch: boolean | undefined;
+  /** The requested deletion is dropped: its branch cannot be verified. */
+  branchesPreserved: boolean;
 }> {
-  const { context, container } = await host.prepare(request.host, request.row);
-  const effectiveDeleteBranch = request.expectedAutoArchiveBranches?.some(
-    ({ branchName }) => branchName === undefined,
-  )
-    ? false
-    : deleteBranch;
+  const { context, worktreeMissing, container } = await host.prepare(
+    request.host,
+    request.row,
+  );
+  const branchesPreserved = worktreeMissing && deleteBranch === true;
+  const effectiveDeleteBranch =
+    branchesPreserved ||
+    request.expectedAutoArchiveBranches?.some(
+      ({ branchName }) => branchName === undefined,
+    )
+      ? false
+      : deleteBranch;
   if (request.requireArchivedContainer && !container)
     throw new Error(
       'Cannot archive this worktree because it is not registered in the project.',
@@ -170,6 +214,7 @@ async function prepareArchive<T extends W5WorktreeArchiveHostTypes>(
     context,
     ...(container ? { container } : {}),
     effectiveDeleteBranch,
+    branchesPreserved,
   };
 }
 
@@ -192,15 +237,10 @@ async function deleteBranchRef<T extends W5WorktreeArchiveHostTypes>(
   }
 }
 
-async function releaseBeforeTeardown<T extends W5WorktreeArchiveHostTypes>(
-  host: W5ArchiveSharedHostPort<T>,
-  target: WorktreeRecordTarget,
-): Promise<void> {
-  try {
-    await host.releaseWatcherFence(target, { retryOnFailure: true });
-  } catch {}
-}
-
+/**
+ * The epilogue both layouts share: a rejected teardown's rollback, then the
+ * pipeline and turn diff cleanup, finalize and the usage record.
+ */
 async function finishArchive<T extends W5WorktreeArchiveHostTypes>(
   host: W5ArchiveSharedHostPort<T>,
   steps: W5DestructiveSteps,
@@ -222,6 +262,8 @@ async function finishArchive<T extends W5WorktreeArchiveHostTypes>(
       ? teardown.reason
       : new Error(String(teardown.reason));
   }
+  // Pipeline artifacts and diff refs wait for the checkout's teardown, which
+  // succeeded or left a tolerated residue warning.
   const [pipelineCleanup, turnDiffCleanup] = await host.withCapturedKeys(
     request.host,
     () =>
@@ -268,14 +310,12 @@ export async function archiveSingleRepoWorktreeInCore<
     begun.fail(error);
   }
   const { context, container, effectiveDeleteBranch } = prepared;
+  const branchPreservationWarning = prepared.branchesPreserved
+    ? BRANCH_PRESERVED
+    : undefined;
 
   if (!container || container.view.teardownCompleted)
-    try {
-      await host.cancelWatcherScope(target);
-    } catch (error) {
-      await releaseBeforeTeardown(host, target);
-      begun.fail(error);
-    }
+    await host.cancelWatcherScope(target);
   const usage = await host.captureDeletionUsage(target, context);
 
   const removeRetainedCheckout = async (retained: {
@@ -291,6 +331,7 @@ export async function archiveSingleRepoWorktreeInCore<
       expected &&
       retained.view.capturedBranchNames.some((name) => name !== expected)
     )
+      // A saved capture, not a live read: it never refreshes the record.
       throw host.branchChanged(expected, null);
     if (request.expectedAutoArchiveBranches)
       await host.assertAutoArchiveBranches(context, retained.handle);
@@ -322,6 +363,8 @@ export async function archiveSingleRepoWorktreeInCore<
       warnings = await steps.step('git-worktree-removal', () =>
         ports.capture.removeCheckout(archiveTarget, checkout.removal),
       );
+      // A tolerated Git-removal residue is not a completed archive teardown.
+      // Keep the verified journal and refs until the quarantine is truly gone.
       await steps.step('quarantine-directory-removal', () =>
         ports.capture.removeQuarantine(archiveTarget, removals.quarantine),
       );
@@ -349,7 +392,9 @@ export async function archiveSingleRepoWorktreeInCore<
   };
 
   const removeCheckoutWithoutContainer = async (): Promise<string[]> => {
-    const warnings: string[] = [];
+    const warnings = branchPreservationWarning
+      ? [branchPreservationWarning]
+      : [];
     const recorded = rowView?.hasPendingBranchDeletion === true;
     const shouldDeleteBranch =
       effectiveDeleteBranch === true ||
@@ -452,6 +497,7 @@ export async function archiveSingleRepoWorktreeInCore<
           );
         if (container?.view.manifestVersion === 2)
           return removeRetainedCheckout(container);
+        // Without a container, or with an older one, the checkout goes as is.
         return removeCheckoutWithoutContainer();
       },
     ),
@@ -468,6 +514,11 @@ export async function archiveSingleRepoWorktreeInCore<
   });
 }
 
+/**
+ * A multi-repo worktree's archive or delete. Unlike a single-repo one, a
+ * failure before the teardown settles also releases the watcher fence once
+ * held, and the preservation warning leads every layout's warnings.
+ */
 export async function archiveMultiRepoWorktreeInCore<
   T extends W5MultiRepoArchiveHostTypes,
 >(
@@ -488,18 +539,16 @@ export async function archiveMultiRepoWorktreeInCore<
     teardown: PromiseSettledResult<string[]>;
   };
   try {
-    const { context, container, effectiveDeleteBranch } = await prepareArchive(
-      host,
-      request,
-      begun.deleteBranch,
-    );
+    const { context, container, effectiveDeleteBranch, branchesPreserved } =
+      await prepareArchive(host, request, begun.deleteBranch);
+    // The host read this preference before it prepared the container.
     const mode = branchDeleteMode(
       effectiveDeleteBranch,
       await host.deleteBranchOnArchive(),
     );
-    watcherFenceHeld = true;
     if (!container || container.view.teardownCompleted)
       await host.cancelWatcherScope(target);
+    watcherFenceHeld = true;
     const turnDiffRepos = await host.turnDiffRepos(target, context);
     const usage = await host.captureDeletionUsage(target, context);
 
@@ -542,6 +591,8 @@ export async function archiveMultiRepoWorktreeInCore<
       const rootTarget = removals.targets.find(
         ({ repoId }) => repoId === WORKSPACE_ROOT_REPO_ID,
       );
+      // Each child, then the root. A deletion fills the plan's pending
+      // branches, so the final step deletes every captured branch.
       for (const { removal } of [
         ...removals.targets.filter(
           ({ repoId }) => repoId !== WORKSPACE_ROOT_REPO_ID,
@@ -634,6 +685,7 @@ export async function archiveMultiRepoWorktreeInCore<
         pending.push(await host.capturePendingDeletion(checkout, branchName));
       };
 
+      // A group's branch is read from its first member on a branch.
       const groupBranches: (string | null)[] = [];
       for (const group of layout.groups) {
         let branchName: string | null = null;
@@ -687,6 +739,8 @@ export async function archiveMultiRepoWorktreeInCore<
 
       for (const [index, group] of layout.groups.entries()) {
         for (const { checkout, outOfScope } of group.members) {
+          // Explicitly excluded, absent children grant no source cleanup.
+          // Retention's worktreeMissing flag does not cover explicit deletes.
           if (outOfScope && (await host.checkoutAbsent(checkout))) continue;
           warnings.push(
             ...(await steps.step('checkout-removal', () =>
@@ -750,7 +804,7 @@ export async function archiveMultiRepoWorktreeInCore<
         container?.handle,
         async (): Promise<string[]> => {
           host.setPhase('teardown');
-          const warnings: string[] = [];
+          const warnings = branchesPreserved ? [BRANCHES_PRESERVED] : [];
           if (container?.view.teardownCompleted) return warnings;
           if (container?.view.manifestVersion === 3)
             return [
@@ -761,6 +815,7 @@ export async function archiveMultiRepoWorktreeInCore<
             ];
           if (container?.view.manifestVersion === 2)
             return removeRetainedCheckouts(container, warnings);
+          // Without a container, or an older one, each checkout goes as is.
           return removeCheckoutsWithoutContainer(warnings);
         },
       ),
@@ -773,7 +828,7 @@ export async function archiveMultiRepoWorktreeInCore<
       teardown,
     };
   } catch (error) {
-    if (watcherFenceHeld) await releaseBeforeTeardown(host, target);
+    if (watcherFenceHeld) await host.releaseWatcherFence(target);
     begun.fail(error);
   }
   const { turnDiffRepos } = archived;
@@ -783,6 +838,7 @@ export async function archiveMultiRepoWorktreeInCore<
     usage: archived.usage,
     teardown: archived.teardown,
     cleanupTurnDiffs: async () => {
+      // Every repository's cleanup settles before one failure reports.
       const cleanups = await Promise.allSettled(
         turnDiffRepos.map((repo) =>
           steps.cleanup('turn-diff-cleanup', () =>

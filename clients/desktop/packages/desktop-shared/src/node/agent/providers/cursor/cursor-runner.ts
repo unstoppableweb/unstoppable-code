@@ -53,6 +53,7 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Native Cursor tools enter the same live file grants and approval policy as other children. */
 export async function authorizeDelegatedCursorTool(
   payload: unknown,
   tools: ProviderDelegationNativePolicy,
@@ -69,8 +70,11 @@ export async function authorizeDelegatedCursorTool(
     return { decision: 'deny' };
   const name = payload.tool_name;
   const input = payload.tool_input;
+  // MCP is authorized at its execution transport, where the server is known.
   if (typeof name === 'string' && name.startsWith('MCP:'))
     return { decision: 'allow' };
+  // Native traversal can return private descendants even when its root is allowed.
+  // Keep it unavailable until execution or results enforce the private-path policy.
   if (
     name === 'Grep' ||
     name === 'Glob' ||
@@ -171,6 +175,7 @@ export function createCursorDelegationRunner(options: {
             'Retained Cursor skills or commands could not be loaded completely.',
           retryable: false,
         });
+      // File reads of the selected native skill copies remain scoped to this child.
 
       const proxy = host.mcp.getMcpHttpProxyService();
       const key = `${request.parent.sessionKey}:cursor-delegate:${request.delegationId}:${request.runGeneration}`;
@@ -192,6 +197,8 @@ export function createCursorDelegationRunner(options: {
             childNormalizer?.acknowledge(changes),
           )
         : undefined;
+      // Provider events queue their rows and continue; finishing waits until
+      // every queued row is durable.
       const queueNormalizedChanges = async (
         changes: readonly DelegationTranscriptChange[],
       ): Promise<void> => childAppends?.enqueue(changes);
@@ -214,6 +221,7 @@ export function createCursorDelegationRunner(options: {
         return Promise.resolve();
       };
       context.retain(cleanup);
+      // Load the workspace-local ACP transport only for an active Cursor child.
       const { runCursorTurn } =
         await import('@canopy/desktop-shared/node/cursor/turn-driver');
       try {
@@ -253,9 +261,13 @@ export function createCursorDelegationRunner(options: {
                   prepared.appTools?.tools.some(
                     (tool) => tool.name === call.tool,
                   );
+                // The private HTTP route performs execution-time policy checks.
                 return { decision: known ? 'allow' : 'deny' };
               }
               return {
+                // Every selected server uses a host-gated transport. ACP only
+                // admits it there; approval happens against live policy when
+                // the HTTP proxy or stdio broker receives the actual call.
                 decision: (await prepared.tools.canUseMcp(
                   call.server,
                   call.tool,
@@ -292,6 +304,8 @@ export function createCursorDelegationRunner(options: {
                 projectId: request.parent.projectId,
                 worktreeId: request.parent.worktreeId,
                 chatId: request.parent.chatId,
+                // A delegate's calls run through its delegate tools, which read
+                // the root chat's turn.
                 chatTurn: false,
                 cwd: prepared.tools.cwd,
                 sdkSessionId: key,
@@ -315,6 +329,8 @@ export function createCursorDelegationRunner(options: {
                     const identity = appKey
                       ? gates.appToolCallIdentity(appKey, input)
                       : gates.pluginCallIdentity(namespace, name, input);
+                    // ACP admission is advisory for this private route. Consume
+                    // its receipt, then enforce live policy at execution below.
                     gates.consumeAllowance(identity);
                     const appTool = prepared.appTools?.tools.find(
                       (tool) => tool.name === name,
@@ -385,7 +401,9 @@ export function createCursorDelegationRunner(options: {
                         await access(candidate, constants.X_OK);
                         return candidate;
                       }
-                    } catch {}
+                    } catch {
+                      /* Try the next captured PATH entry. */
+                    }
                   }
                   return null;
                 },

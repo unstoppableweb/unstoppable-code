@@ -1,3 +1,13 @@
+/*
+ * The one validator for live workspace-creation reservation diagnostics,
+ * decoded by hand so the commit log needs no schema library. It accepts and
+ * refuses what the zod schema it replaced (CAN-4408) did, with output keys in
+ * shape order, unknown top-level keys stripped, strict repository entries and
+ * the same bounds, so accepted values serialize to the same stored bytes.
+ * One in-memory difference: an optional key given as undefined is omitted,
+ * where zod kept it as undefined; JSON drops it either way.
+ */
+
 const MAX_ID_LENGTH = 256;
 const MAX_PATH_LENGTH = 4096;
 const MAX_ITEMS = 1024;
@@ -23,6 +33,7 @@ interface WorkspaceCreationRepositoryStep {
   action?: (typeof ACTIONS)[number] | undefined;
 }
 
+/** Only owned artifacts have paths; imported user repositories are never claimed. */
 export type WorkspaceCreationRepository =
   | (WorkspaceCreationRepositoryStep & { owned: true; path: string })
   | (WorkspaceCreationRepositoryStep & { owned: false });
@@ -41,9 +52,11 @@ export type W5DecodeResult<T> =
 
 export interface W5Decoder<T> {
   safeParse(value: unknown): W5DecodeResult<T>;
+  /** Throws {@link W5DiagnosticsDecodeError} for an invalid value. */
   parse(value: unknown): T;
 }
 
+/** Names only the first invalid field, never its value. */
 export class W5DiagnosticsDecodeError extends Error {
   constructor(readonly path: string) {
     super(
@@ -98,6 +111,7 @@ function list<T>(
   if (!Array.isArray(value) || value.length > MAX_ITEMS) return fail(path);
   const items: readonly unknown[] = value;
   const decoded: T[] = [];
+  // Indexed, so a hole is read as undefined and refused like any bad item.
   for (let index = 0; index < items.length; index += 1) {
     decoded.push(decodeItem(items[index], at(path, index)));
   }
@@ -112,6 +126,7 @@ function decodeRepository(
   const owned: unknown = Reflect.get(value, 'owned');
   if (owned !== true && owned !== false) return fail(at(path, 'owned'));
   const allowedKeys = owned ? OWNED_KEYS : UNOWNED_KEYS;
+  // for...in, as the replaced schema's strict check enumerated keys.
   for (const key in value) {
     if (!allowedKeys.has(key)) return fail(path);
   }
@@ -186,6 +201,7 @@ function decoder<T>(decode: (value: unknown, path: string) => T): W5Decoder<T> {
 export const workspaceCreationRepositorySchema: W5Decoder<WorkspaceCreationRepository> =
   decoder(decodeRepository);
 
+/** Shared by reservation updates and the host's launch diagnostics projection. */
 export const workspaceCreationDiagnosticsSchema: W5Decoder<WorkspaceCreationDiagnostics> =
   decoder(decodeDiagnostics);
 

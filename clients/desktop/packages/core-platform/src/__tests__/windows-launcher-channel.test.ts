@@ -25,6 +25,10 @@ import {
   openMigrationChannel,
 } from '@canopy/core-transport/node/migration-records';
 
+// CAN-5843 W1, plan §6/§9: native custody only, never migration admission.
+// host.launch / loaded.launch retain their ordinary execution behavior; W1
+// exercises the sibling channel launch through the same native root custody.
+// This platform golden is mandatory on Windows, including the second user.
 const windows = process.platform === 'win32';
 const suite = windows ? describe : describe.skip;
 const root = path.resolve(__dirname, '../../../..');
@@ -68,6 +72,8 @@ function probeCall(name: string, ...args: unknown[]): unknown {
   return Reflect.apply(method, probe, args);
 }
 
+// A hardened channel root refuses process.kill's PROCESS_QUERY_INFORMATION
+// open (EPERM); the limited open it still grants sees it run.
 function running(pid: number): boolean {
   const state = probeCall('inspect', pid);
   return (
@@ -79,6 +85,7 @@ function running(pid: number): boolean {
 
 const MAXIMUM_ALLOWED = 0x2000000;
 
+/** A fresh open's granted mask, or 'refused' for ERROR_ACCESS_DENIED only. */
 function access(result: unknown): number | 'refused' {
   const granted: unknown = Reflect.get(object(result), 'granted');
   if (typeof granted === 'number') return granted;
@@ -93,6 +100,8 @@ function call(name: string, ...args: unknown[]): unknown {
   return Reflect.apply(method, native, args);
 }
 
+// A kept reduced primary-thread handle cannot name its process, so it shows
+// only in this process-wide count; compare it before and after a spawn.
 function unknownThreads(): number {
   const count: unknown = Reflect.get(
     object(probeCall('retainedAccess', process.pid)),
@@ -109,6 +118,7 @@ function object(value: unknown): object {
   return value;
 }
 
+/** A per-spawn migration secret, as the desktop host mints one (CAN-5865 Unit B). */
 function unitBAuth(): { secret: string; dataRootHash: string } {
   return {
     secret: randomBytes(32).toString('hex'),
@@ -242,6 +252,7 @@ async function launch(
 
 function environment(): Record<string, string> {
   const result: Record<string, string> = {};
+  // Do not forward qualification credentials into ordinary fixture children.
   for (const key of ['SystemRoot', 'SYSTEMROOT', 'TEMP', 'TMP']) {
     const value = process.env[key];
     if (
@@ -267,6 +278,7 @@ function rawSpawn(
       'spawnChannel',
       process.execPath,
       [process.execPath, '-e', code],
+      // Node aborts at CSPRNG init on Windows without SystemRoot.
       Object.entries(environment()).map(([key, value]) => `${key}=${value}`),
       '',
       nonce,
@@ -360,10 +372,14 @@ function childReport(text: string): {
 suite('Windows private launcher channel (W1)', () => {
   beforeAll(async () => {
     const loaded = { exports: {} };
-    process.dlopen(loaded, addon);
+    process.dlopen(loaded, addon); // Missing/old addon fails qualification, never skips.
     native = loaded.exports;
     probe = await loadOwnedChildProbe();
+    // The custody threat model's attacker has no SeDebugPrivilege, which
+    // bypasses every process DACL; an elevated runner's token may enable it.
+    // Children copy the disabled state.
     const before = object(probeCall('debugPrivilege'));
+    // Shows in a red run's log whether the token carried it.
     process.stderr.write(
       `[W1 custody] SeDebugPrivilege at start: ${JSON.stringify(before)}\n`,
     );
@@ -375,6 +391,7 @@ suite('Windows private launcher channel (W1)', () => {
     });
   }, 600_000);
 
+  // Later contract files can share this process (--runInBand, --maxWorkers=1).
   afterAll(() => {
     if (restoreDebugPrivilege)
       expect(probeCall('debugPrivilege', true)).toEqual({
@@ -419,6 +436,7 @@ suite('Windows private launcher channel (W1)', () => {
       expect(peer).toMatchObject({ state: 'connected', pid: child.pid });
       if (peer.state !== 'connected') throw new Error('No child custody');
       expect(peer.creationTime).toBeGreaterThan(0xffffffffn);
+      // Windows custody must never become Darwin admission evidence.
       expect(() => channelPeer(channel)).toThrow();
       await channel.write(Buffer.from('duplex'));
       expect(
@@ -429,6 +447,8 @@ suite('Windows private launcher channel (W1)', () => {
     },
   );
 
+  // CAN-5865 Unit B: Windows selects v2 records. The fixture echoes every byte
+  // after its report, so it plays a peer that reflects the daemon's own records.
   it('refuses its own v2 records reflected over the channel, and closes for good', async () => {
     expect(migrationChannelVersion('win32')).toBe('v2');
     const { channel } = await launch();
@@ -460,6 +480,7 @@ suite('Windows private launcher channel (W1)', () => {
       AbortSignal.timeout(10000),
       { version: 'v2', auth: unitBAuth() },
     );
+    // Raw, past the records: the fixture's `exit` ends its echo and closes.
     await channel.write(Buffer.from('exit'));
     await expect(records.read(AbortSignal.timeout(10000))).rejects.toThrow(
       'Migration channel truncated.',
@@ -489,6 +510,7 @@ suite('Windows private launcher channel (W1)', () => {
       expect(await awaitFile(gate + '.ready')).toBe('ready');
       item.channel.close();
       await writeFile(gate, 'connect');
+      // An inherited server would keep the pipe name alive and let the child connect.
       expect(await item.child.exited).toMatchObject({ code: 21 });
     } finally {
       await item?.child.terminate(AbortSignal.timeout(10000));
@@ -531,6 +553,7 @@ suite('Windows private launcher channel (W1)', () => {
         channel.write(Buffer.alloc(2 * 1024 * 1024), controller.signal),
       ).rejects.toBe(reason);
       expect(windowsChannelPeer(channel)).toEqual({ state: 'refused' });
+      // The receiver has not read: the write must have stalled at the native bound.
       expect(running(child.pid)).toBe(true);
     } finally {
       clearTimeout(timer);
@@ -616,7 +639,12 @@ suite('Windows private launcher channel (W1)', () => {
     }
   }, 30000);
 
+  // CAN-5865 Unit A. Fresh opens and retained handles only: the full handles
+  // inside CreateProcessW stay copyable by a racing same-user process.
   it('retains only reduced root handles and refuses dangerous fresh opens of a channel root', async () => {
+    // I8: an inheritable launcher handle reaches a libuv child but not the
+    // root, whose handle list names only the stdin reader and NUL output.
+    // Inheritance keeps the handle value, so each child looks there.
     const sentinel = object(probeCall('inheritableEvent'));
     const handle = String(Reflect.get(sentinel, 'handle'));
     const suffix = `\\${String(Reflect.get(sentinel, 'name'))}`;
@@ -676,6 +704,7 @@ suite('Windows private launcher channel (W1)', () => {
     expect(access(probeCall('openProcess', child.pid, MAXIMUM_ALLOWED))).toBe(
       0x121001,
     );
+    // Task Manager's open still ends it (R13).
     expect(access(probeCall('openProcess', child.pid, 0x1))).toBe(0x1);
     const threadRights: Record<string, number> = {
       SUSPEND_RESUME: 0x2,
@@ -698,6 +727,7 @@ suite('Windows private launcher channel (W1)', () => {
       killed = error;
     }
     expect(killed).toMatchObject({ code: 'EPERM' });
+    // A plain root keeps ordinary descriptors but the same reduced handles.
     const plainUnknownBefore = unknownThreads();
     const plain = await createOwnedChildServices({
       os: 'win32',
@@ -720,6 +750,7 @@ suite('Windows private launcher channel (W1)', () => {
   });
 
   it('hardens a launcher so both channel ends read back custody', async () => {
+    // Refused before any native call; this process itself stays unhardened.
     expect(() => hardenWindowsLauncher(OWNED_CHILD_FILE)).toThrow(
       'Owned child processes are unavailable on this host.',
     );
@@ -737,7 +768,7 @@ suite('Windows private launcher channel (W1)', () => {
 (async () => {
   const api = await import(${JSON.stringify(moduleUrl)});
   api.hardenWindowsLauncher(process.env.W1_ADDON);
-  api.hardenWindowsLauncher(process.env.W1_ADDON);
+  api.hardenWindowsLauncher(process.env.W1_ADDON); // repeatable
   const launched = await api.createOwnedChildServices({ os: 'win32', nativePath: process.env.W1_ADDON }).spawnWithChannel({
     executable: process.execPath, args: ['-e', ${JSON.stringify(receiver)}], environment: process.env
   });
@@ -790,6 +821,7 @@ suite('Windows private launcher channel (W1)', () => {
       expect(access(probeCall('openProcess', pid, 0x1))).toBe(0x1);
     } finally {
       clearTimeout(timer);
+      // Node's own handle predates the hardening, so kill() still works.
       hosted.kill();
       await closed;
     }
@@ -806,7 +838,7 @@ suite('Windows private launcher channel (W1)', () => {
     const { child, channel } = await launch('delegate');
     expect(await channel.read(AbortSignal.timeout(10000))).toBeNull();
     expect(windowsChannelPeer(channel)).toEqual({ state: 'refused' });
-    await child.terminate(AbortSignal.timeout(10000));
+    await child.terminate(AbortSignal.timeout(10000)); // includes the delegated descendant
   });
 
   it('retires channel custody on child exit', async () => {
@@ -833,6 +865,7 @@ suite('Windows private launcher channel (W1)', () => {
         await readLine(channel);
         await channel.write(Buffer.from('finish'));
       }
+      // Do not race a polled read against exit: all payload must still be queued.
       expect(await child.exited).toMatchObject({ code: 0 });
       expect(windowsChannelPeer(channel)).toEqual({ state: 'refused' });
       const received: Buffer[] = [];
@@ -978,6 +1011,7 @@ const report = text => {
           windowsHide: true,
           timeout: 15000,
         });
+        // Gate the first read on actual launcher exit, not a scheduling delay.
         await writeFile(gate, 'launcher exited');
         expect(await awaitFile(report)).toBe('drained');
       } finally {
@@ -1015,6 +1049,7 @@ const report = text => {
         (await winner.channel.read(AbortSignal.timeout(10000))) ?? [],
       ).toString(),
     ).toBe('winner');
+    // Cleanup of the loser must not close the winner's contested endpoint.
     const socket = connect(endpoint);
     try {
       await new Promise<void>((resolve, reject) => {
@@ -1051,6 +1086,7 @@ const report = text => {
         state: 'connected',
         pid: process.pid,
       });
+      // The host opened this client, not the owned child; the server must retire it.
       expect(await server.channel.read(AbortSignal.timeout(10000))).toBeNull();
     } finally {
       call('channelClose', client);
@@ -1062,7 +1098,7 @@ const report = text => {
     const { ticks } = childReport(await readLine(launched.channel));
     const clients: object[] = [];
     try {
-      handleCount();
+      handleCount(); // Warm the probe before measurement.
       const before = handleCount();
       for (let n = 0; n < 32; n++) {
         const nonce = randomBytes(16).toString('hex');
@@ -1077,6 +1113,7 @@ const report = text => {
         expect(call('rollbackSync', server.handle)).toBe(true);
         rawHandles.delete(server.handle);
       }
+      // No GC: retired wrappers must not pin launcher process handles.
       expect(handleCount() - before).toBeLessThanOrEqual(4);
     } finally {
       for (const client of clients) call('channelClose', client);
@@ -1157,6 +1194,7 @@ const report = text => {
         control.close((error) => (error ? reject(error) : resolve())),
       );
     }
+    // The local redirector exercises PIPE_REJECT_REMOTE_CLIENTS, not the local namespace.
     const remote = pipeName(nonce).replace('\\\\.\\', '\\\\localhost\\');
     const result = await new Promise<string>((resolve) => {
       const socket = connect(remote);

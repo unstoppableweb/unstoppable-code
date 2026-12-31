@@ -9,6 +9,7 @@ import {
 import { useFilePreviewFindController } from './find/useFilePreviewFindController';
 import { hasClosestMethod } from './find/shortcut-target';
 
+/** Lazy-loaded by each host so PDF.js stays out of the application shell. */
 export function FindablePdfPreview(
   props: Omit<PdfPreviewProps, 'search' | 'onSearchResult'>,
 ): JSX.Element {

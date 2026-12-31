@@ -2,14 +2,10 @@ import { useEffect, useState, type JSX } from 'react';
 import { UsageIndicatorAccountSummary } from '@canopy/ui-shared/components';
 import { useObservabilityStore } from '@/stores/observabilityStore';
 import { useNavigationStore } from '@/stores/navigationStore';
-import type { CopilotRefusalRepair } from '@/hooks/useCopilotRefusalRepair';
 import { useUsageRefreshOnOpen } from './usageRefreshOnOpen';
 
-export function CopilotAccountUsage({
-  repair,
-}: {
-  readonly repair: CopilotRefusalRepair;
-}): JSX.Element {
+/** The popup reads the same account snapshot as the Usage page and panels. */
+export function CopilotAccountUsage(): JSX.Element {
   const provider = useObservabilityStore((state) =>
     state.usage.providers.find((entry) => entry.provider === 'copilot'),
   );
@@ -38,7 +34,7 @@ export function CopilotAccountUsage({
   const status = needsConnection
     ? 'Connect Copilot to see account usage.'
     : failed
-      ? (repair.message ?? 'Copilot account usage is unavailable.')
+      ? 'Copilot account usage is unavailable.'
       : !provider || provider.authState === 'unknown'
         ? 'Checking Copilot account usage…'
         : !limits.length
@@ -56,9 +52,6 @@ export function CopilotAccountUsage({
         unlimited: limit.primary?.unlimited,
         resetsAt: limit.primary?.resetsAt,
       }))}
-      {...(failed && !needsConnection && repair.action
-        ? { statusAction: repair.action }
-        : {})}
       {...(failed && !needsConnection
         ? {
             onRetry: (): Promise<void> => {

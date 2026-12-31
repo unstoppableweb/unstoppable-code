@@ -17,8 +17,16 @@ import {
   TERMINAL_THEME,
 } from '@canopy/ui-app/terminal';
 
+/** How tall the terminal is under its row: a few lines of a sign-in. */
 const TERMINAL_HEIGHT_PX = 168;
 
+/**
+ * A provider's sign-in command running under its row, as the sign-in window
+ * runs it (`AuthLoginModal`): the same session API, the same terminal. It
+ * starts on mount and stops on unmount. `hidden` keeps it running out of
+ * sight, for a sign-in that finishes in the browser and only needs the
+ * terminal if the person has to paste a code.
+ */
 export function InlineAuthTerminal({
   provider,
   hidden = false,
@@ -27,6 +35,7 @@ export function InlineAuthTerminal({
 }: {
   readonly provider: AuthTerminalProvider;
   readonly hidden?: boolean;
+  /** The command ended, with its exit code and what it printed. */
   readonly onExit: (exitCode: number | null, output: string) => void;
   readonly onStartFailed: (error: unknown) => void;
 }): JSX.Element {
@@ -35,6 +44,8 @@ export function InlineAuthTerminal({
   exitRef.current = onExit;
   const failRef = useRef(onStartFailed);
   failRef.current = onStartFailed;
+  // Stops the session at once, for a row that was cancelled and is on its
+  // way out: nothing it prints or finishes counts after Cancel.
   const haltRef = useRef<() => void>(() => undefined);
   const closing = useAgentRowClosing();
   useEffect(() => {
@@ -55,6 +66,9 @@ export function InlineAuthTerminal({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
+    // As the sign-in window's terminal: in a window that shows another
+    // computer, only a provider's sign-in page opens, in this computer's
+    // browser (`openSignInLink`).
     const disposeLinks = installTerminalLinks(term, (url) => {
       openSignInLink(url);
     });
@@ -74,6 +88,9 @@ export function InlineAuthTerminal({
     let sessionId: string | null = null;
     let disposed = false;
     let output = '';
+    // Main can send a session's first output, and even its exit, before
+    // the start call answers with the session's id. Those are kept, in
+    // order, and played once the id is known.
     let early: (
       | { readonly kind: 'output'; readonly sessionId: string; data: string }
       | {
@@ -199,6 +216,7 @@ export function InlineAuthTerminal({
       offExit();
       input.dispose();
       disposeLinks();
+      // A start still on its way stops its session when it lands.
       if (sessionId) stop(sessionId);
       else if (!starting) release();
       term.dispose();
@@ -209,6 +227,7 @@ export function InlineAuthTerminal({
       hidden={hidden}
       style={{ height: TERMINAL_HEIGHT_PX, backgroundColor: TERMINAL_BG_COLOR }}
     >
+      {/* Sign-in output can show an account or a code. */}
       <div
         ref={hostRef}
         data-testid={`onboarding-terminal-${provider}`}

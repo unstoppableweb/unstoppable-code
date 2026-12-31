@@ -19,15 +19,7 @@ import {
   projectKindToTargetContext,
   validateSharedAutomationDocument,
 } from '@canopy/protocol/automations';
-import { getShareablePluginRefKey } from '@canopy/protocol/plugins';
 import type { ConfiguredPromptReference } from '@canopy/protocol/configured-prompt-references';
-import {
-  isAccountMcpInstanceConfigId,
-  type McpServerRef,
-} from '@canopy/protocol/mcp-servers';
-import { stableHash, stableStringify } from './stable-hash';
-import { legacyAccountMcpConnectionId } from './effective-plugin-selections';
-import { emptyPluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
   resolveAutomationTargetRequirement,
   type AutomationPipelineResolution,
@@ -65,136 +57,92 @@ import type {
   ScheduledActivity,
 } from '../types';
 
-export function automationConfigurationRevision(
-  activity: Pick<
-    ScheduledActivity,
-    | 'name'
-    | 'enabled'
-    | 'schedule'
-    | 'action'
-    | 'ifCommand'
-    | 'dependencies'
-    | 'targetRequirement'
-    | 'installedFrom'
-  >,
-): string {
-  return stableHash({
-    name: activity.name,
-    enabled: activity.enabled,
-    schedule: activity.schedule,
-    action: activity.action,
-    ifCommand: activity.ifCommand,
-    dependencies: activity.dependencies,
-    targetRequirement: activity.targetRequirement,
-    installedFrom: activity.installedFrom,
-  });
-}
+/**
+ * Pure rebind mappers for the CAN-1581 shared-Automation install wizard.
+ *
+ * The portable document deliberately strips every machine binding, so an
+ * install is a rebind: the recipient supplies a target workspace (for
+ * worktree-scoped actions), input values for the documented `inputKeys`, and
+ * locally resolved plugin selections. The mappers turn the document plus
+ * those bindings into the automations-service request shapes:
+ *
+ *  - installs are ALWAYS created disabled with `installedFrom` provenance;
+ *    the install review turns the copy on only after everything it needs
+ *    (bundled pipeline, capability package) is in place;
+ *  - applying a remote update preserves the recipient's bindings, keeps the
+ *    enabled state only when the trigger is unchanged, and refreshes the
+ *    recorded source contentHash while retaining the analytics dedupe stamps.
+ *
+ * Pure and timestamp-injected so the wizard, tests, and any future headless
+ * caller share identical behavior.
+ */
 
-export function matchingWorkflowPreferenceIds<T extends { id: string }>(
-  oldValues: readonly T[] = [],
-  newValues: readonly T[] = [],
-): string[] {
-  return newValues.flatMap((value) =>
-    oldValues.some(
-      (old) =>
-        old.id === value.id && stableStringify(old) === stableStringify(value),
-    )
-      ? [value.id]
-      : [],
-  );
-}
-
+/**
+ * Refusal when a pipeline installed from a share was edited on this machine:
+ * applying the update would overwrite the recipient's work.
+ */
 export const AUTOMATION_PIPELINE_LOCAL_CHANGES_MESSAGE =
   'The installed workflow has local changes, so this update was not applied. Your local changes were preserved.';
 
+/** Install copy for a document version this client does not understand. */
 export const SHARED_AUTOMATION_NEWER_VERSION_MESSAGE =
   'This share needs a newer version of the app. Update the app and try again.';
 
 const PIPELINES_NOT_INSTALLED_MESSAGE =
   'Install the pipelines this schedule uses before installing it.';
 
-export function automationSendAsRefreshCandidates(
-  action: SharedAutomationAction,
-  existing: AutomationAction | undefined,
-  bindings: Pick<
-    InstallSharedAutomationBindings,
-    'pluginSelections' | 'workspaceId' | 'coworkWorkspaceId'
-  >,
-): McpServerRef[] {
-  if (
-    !existing ||
-    action.type === 'worktree_pipeline' ||
-    action.type !== existing.type ||
-    !('pluginSelections' in existing) ||
-    (existing.type === 'worktree_prompt' &&
-      existing.workspaceId !== bindings.workspaceId) ||
-    (existing.type === 'standalone_prompt' &&
-      existing.chatProjectId !== bindings.coworkWorkspaceId)
-  ) {
-    return [];
-  }
-  const pluginKeys = (
-    selections: ChatTabPluginSelections | undefined,
-  ): string =>
-    JSON.stringify(
-      (selections?.pluginRefs ?? [])
-        .map(({ marketplaceId, pluginName }) =>
-          JSON.stringify([marketplaceId, pluginName]),
-        )
-        .sort(),
-    );
-  const mentionKeys = (
-    references: readonly ConfiguredPromptReference[] | undefined,
-  ): string =>
-    JSON.stringify(
-      [
-        ...new Set(
-          (references ?? []).flatMap((reference) => {
-            if (reference.kind !== 'plugin') return [];
-            const { plugin } = reference;
-            return [
-              plugin.kind === 'portable'
-                ? getShareablePluginRefKey(plugin.ref)
-                : JSON.stringify([plugin.marketplaceId, plugin.pluginName]),
-            ];
-          }),
-        ),
-      ].sort(),
-    );
-  if (
-    pluginKeys(existing.pluginSelections) !==
-      pluginKeys(bindings.pluginSelections) ||
-    mentionKeys(existing.promptReferences) !==
-      mentionKeys(action.promptReferences)
-  )
-    return [];
-  return (existing.pluginSelections?.mcpServerRefs ?? []).filter(
-    (ref) =>
-      ref.owner === undefined &&
-      (ref.configId === 'default' ||
-        isAccountMcpInstanceConfigId(ref.configId) ||
-        legacyAccountMcpConnectionId(ref.serverId) !== undefined),
-  );
-}
-
 export interface InstallSharedAutomationBindings {
+  /** Result of importing the exact hosted Agent snapshot, including collision remapping. */
   agent?: { remoteId: string; contentHash: string; localAgentId: string };
+  /** Advisory facts; main independently resolves the selected IDs. */
   targetKind?: AutomationSessionTargetKind;
   pipelineResolution?: AutomationPipelineResolution;
+  /** Target workspace id for worktree-scoped actions. */
   workspaceId?: string;
+  /** Existing task (worktree or Work Entry) for a `task` pipeline destination. */
   taskId?: string;
+  /** Stable repository IDs available under the selected workspace. */
   repoIds?: string[];
+  /** Target Cowork workspace id for portable standalone prompts. */
   coworkWorkspaceId?: string;
+  /** Recipient-selected local pipeline for curated or unresolved refs. */
   pipelineId?: string;
   pipelineSource?: 'user' | 'project' | 'curated' | 'shared';
   projectPipelineFilename?: string;
+  /** Pin returned by the shared-pipeline verification service. */
   verifiedSharedPipelineInstallPin?: PipelineShareInstallPin;
+  /** Local pipeline created from an inline pipeline definition. */
   bundledPipelineLocalId?: string;
+  /**
+   * Local pipelines materialized for the share's packaged pipelines (Stage A
+   * of the package install), one per key. Key `action` is a
+   * `worktree_pipeline` action's own pipeline; the others are prompt
+   * dependencies whose prompt mentions are rewritten to these IDs.
+   */
   pipelineDependencies?: AutomationInstalledPipelineDependency[];
+  /**
+   * Current content hash of each recorded local pipeline, keyed by local
+   * pipeline ID; `null` when it no longer exists. Update only: a recorded
+   * dependency whose hash differs from the one last installed refuses the
+   * update with {@link AUTOMATION_PIPELINE_LOCAL_CHANGES_MESSAGE}.
+   */
   localPipelineContentHashes?: Readonly<Record<string, string | null>>;
+  /**
+   * Recipient-confirmed branch for `worktree_prompt` actions. The document's
+   * `existingBranch` is only a suggestion — the wizard prefills it, and only
+   * the value the recipient confirms (or clears) is persisted.
+   */
   existingBranch?: string;
+  /** Values for the document's `inputKeys` (worktree_pipeline only). */
   inputs?: Record<string, string>;
+  /** Locally resolved plugin selections (prompt actions only). */
   pluginSelections?: ChatTabPluginSelections;
+  /**
+   * The run-condition command the recipient saw and left on, possibly edited.
+   * Undefined means declined or absent. This is the only source of a stored
+   * `ifCommand`: the builders never read the document's `runCondition`, so a
+   * caller that omits it installs or updates with no gate change.
+   */
   approvedRunCondition?: string;
 }
 
@@ -207,6 +155,13 @@ export type BuildApplyUpdateRequestResult =
       ok: true;
       request: AutomationUpdateRequest;
       keptEnabled: boolean;
+      /**
+       * Recorded pipelines the new share no longer lists. Their local
+       * pipelines stay, and callers need not act on them: Stage B unlinks their
+       * pipeline-owner records when it releases the previous package
+       * (`releaseAutomationPackagePipelineInstalls`), and keeps them while
+       * another installed automation still uses that package.
+       */
       droppedPipelineDependencies: AutomationInstalledPipelineDependency[];
     }
   | { ok: false; error: string };
@@ -223,6 +178,10 @@ function promptPipelineDependencies(
     : (action.pipelineDependencies ?? []);
 }
 
+/**
+ * Every packaged pipeline the document carries, by key, with the hash the
+ * capability package must deliver for it.
+ */
 function packagedPipelineHashes(
   automation: SharedAutomationDocument,
 ): Map<string, string> {
@@ -242,6 +201,11 @@ function packagedPipelineHashes(
   return hashes;
 }
 
+/**
+ * Resolve the local pipeline for each packaged key from the Stage A
+ * bindings. Every packaged pipeline must be installed, and installed at the
+ * exact hash the document names.
+ */
 function packagedPipelineLocalIds(
   automation: SharedAutomationDocument,
   bindings: InstallSharedAutomationBindings,
@@ -277,6 +241,12 @@ function packagedPipelineLocalIds(
   return { ok: true, value: localIds };
 }
 
+/**
+ * Replace each packaged dependency's prompt mentions with the recipient's
+ * local pipeline ID. Mentions are UUIDs and local IDs are UUIDs, so every
+ * replacement must keep the prompt length and configured prompt reference
+ * offsets stay valid; edits are applied from the last offset to the first.
+ */
 export function rewriteSharedAutomationPromptPipelines(
   prompt: string,
   dependencies: readonly SharedAutomationPipelineDependency[] | undefined,
@@ -329,6 +299,9 @@ export function rewriteSharedAutomationPromptPipelines(
   return { ok: true, value: rewritten };
 }
 
+/**
+ * The prompt with packaged pipeline mentions rewritten, for a prompt action.
+ */
 function mappedPrompt(
   action: Exclude<SharedAutomationAction, { type: 'worktree_pipeline' }>,
   localPipelineIds: ReadonlyMap<string, string>,
@@ -341,6 +314,7 @@ function mappedPrompt(
   );
 }
 
+/** Install provenance for the document's packaged pipelines. */
 function packagedPipelineProvenance(
   automation: SharedAutomationDocument,
   localPipelineIds: ReadonlyMap<string, string>,
@@ -381,6 +355,11 @@ function packagedPipelineProvenance(
   return pipelineDependencies.length > 0 ? { pipelineDependencies } : {};
 }
 
+/**
+ * Whether the install saved `pipelineId` as one of the share's definitions:
+ * its bundled pipeline or a recorded packaged dependency. A pipeline
+ * converted on this computer from a chat action is not one (CAN-7285).
+ */
 export function isInstalledSharedDefinition(
   installedFrom: AutomationInstalledFromMetadata | undefined,
   pipelineId: string,
@@ -393,6 +372,14 @@ export function isInstalledSharedDefinition(
   );
 }
 
+/**
+ * The action a failed shared update restores (CAN-7285). An owned workflow
+ * the share installed is kept or restored from its raw YAML, so its stored
+ * action goes back as it was; sending the chat action it projects to would
+ * regenerate it. Anything else, such as a workflow converted here from a
+ * chat action, which the update deleted, goes back as the chat action, so
+ * main converts it again.
+ */
 export function sharedUpdateRollbackAction(
   activity: Pick<
     ScheduledActivity,
@@ -407,12 +394,15 @@ export function sharedUpdateRollbackAction(
     : activity.action;
 }
 
+/** Locally installed pipelines recorded for a share, by key. */
 function recordedPipelineInstalls(
   installedFrom: AutomationInstalledFromMetadata | undefined,
   automation: SharedAutomationDocument,
 ): AutomationInstalledPipelineDependency[] {
   const recorded = [...(installedFrom?.pipelineDependencies ?? [])];
   if (installedFrom?.bundledPipelineLocalId !== undefined) {
+    // An older inline install may lack the hash; like the inline update path,
+    // it then updates in place only when its bytes already equal the new ones.
     const incoming = packagedPipelineHashes(automation).get(
       SHARED_AUTOMATION_ACTION_PIPELINE_KEY,
     );
@@ -429,6 +419,7 @@ function recordedPipelineInstalls(
   return recorded;
 }
 
+/** Keys the new document still installs locally, packaged or inline. */
 function documentPipelineKeys(
   automation: SharedAutomationDocument,
 ): Set<string> {
@@ -443,10 +434,20 @@ function documentPipelineKeys(
 }
 
 export interface AutomationPipelineUpdatePlan {
+  /** Stage A `existingPipelines` for the packaged keys the share still lists. */
   existingPipelines: AutomationExistingPipelineInstall[];
+  /** Recorded pipelines the new share no longer lists. */
   dropped: AutomationInstalledPipelineDependency[];
 }
 
+/**
+ * Plan how an update reuses the pipelines an earlier install recorded: each
+ * still-listed packaged key keeps its local pipeline (Stage A
+ * `existingPipelines`), and keys the share no longer lists are dropped.
+ * With `localPipelineContentHashes`, a recorded pipeline edited since it was
+ * installed refuses the whole update, and one that no longer exists is left
+ * for Stage A to create again. Without them, Stage A makes the same check.
+ */
 export function planAutomationPipelineUpdate(
   installedFrom: AutomationInstalledFromMetadata | undefined,
   automation: SharedAutomationDocument,
@@ -483,6 +484,11 @@ function approvedIfCommand(
   return command ? { ifCommand: command } : {};
 }
 
+/**
+ * The installed copy's gate when it is still the shared command the recipient
+ * approved, or null when there is no gate or the recipient has since changed
+ * it locally. Only a share-approved gate follows the author's later revisions.
+ */
 export function shareApprovedRunCondition(
   existing: Pick<ScheduledActivity, 'ifCommand' | 'installedFrom'>,
 ): string | null {
@@ -497,6 +503,11 @@ function mapTrigger(trigger: SharedAutomationTrigger): AutomationTrigger {
     : { kind: 'one_time', runAt: trigger.runAt, timezone: 'local' };
 }
 
+/**
+ * Split the portable model config back into the local action fields: `model`
+ * lives beside the action, while thinking level and fast mode form the local
+ * {@link AgentModelConfig}.
+ */
 function splitModelConfig(
   config: SharedAutomationModelConfig | undefined,
   bindings: InstallSharedAutomationBindings,
@@ -514,6 +525,7 @@ function splitModelConfig(
     ...(config.thinkingLevel !== undefined
       ? { thinkingLevel: config.thinkingLevel }
       : {}),
+    // The validated document already pairs `speed` with its derived boolean.
     ...(config.speed !== undefined
       ? { speed: config.speed, fastMode: config.speed === 'fast' }
       : config.fastMode !== undefined
@@ -526,6 +538,10 @@ function splitModelConfig(
   };
 }
 
+/**
+ * A shared model config as a local prompt action stores it, with no Agent
+ * binding: how a shared Bot's chat routine is added (CAN-9833).
+ */
 export function localPromptModelFields(
   config: SharedAutomationModelConfig | undefined,
 ): { model?: string; modelConfig?: AgentModelConfig } {
@@ -683,6 +699,11 @@ type PipelineAutomationLocation = Pick<
   'workspaceId' | 'target'
 >;
 
+/**
+ * The recipient's binding for a portable pipeline destination, resolved
+ * before the pipeline source. Portable `workspace` installs as a legacy
+ * action with no `target`; no destination needs a project.
+ */
 function mapPipelineLocation(
   kind: Extract<
     SharedAutomationAction,
@@ -742,6 +763,8 @@ function mapPipelineAction(
   if (inputsError) {
     return { ok: false, error: inputsError };
   }
+  // CAN-6548: a project input is required and an Orchestrator input is
+  // always the Orchestrator, whatever the caller sent.
   const completed = completeSharedWorkflowInputs(
     sharedPipelineInputKinds(action),
     bindings.inputs,
@@ -888,6 +911,10 @@ function mapPipelineAction(
   };
 }
 
+/**
+ * Build the disabled create request for installing a shared Automation.
+ * `installedAt` is injected so callers control the provenance timestamp.
+ */
 export function buildInstallAutomationRequest(
   detail: SharedAutomationInstallSource,
   bindings: InstallSharedAutomationBindings,
@@ -948,6 +975,11 @@ export function buildInstallAutomationRequest(
   };
 }
 
+/**
+ * {@link SHARED_AUTOMATION_NEWER_VERSION_MESSAGE} for a document version this
+ * client cannot read, so a share from a newer author client reads as an
+ * update prompt instead of validator text.
+ */
 function unsupportedVersionError(
   detail: SharedAutomationInstallSource,
 ): string | null {
@@ -981,6 +1013,7 @@ function validateInstallCompatibility(
   if (resolved.status === 'error') return resolved.error;
   if (resolved.status !== 'resolved')
     return 'Verify the selected workflow before installing this schedule.';
+  // A destination with no project resolves without project contexts.
   if (destination === 'global') return null;
   const context =
     action.type === 'app_advisor_prompt'
@@ -1005,6 +1038,18 @@ function triggersEqual(
   return false;
 }
 
+/**
+ * Re-apply the recipient's machine-local action customizations after mapping
+ * an updated document. The portable document never carries `baseWorktreeId`
+ * or `repoId` (they are machine bindings the wizard does not collect), so a
+ * hand-edited value must survive an update whenever it stays type-compatible:
+ * same action type and an unchanged workspace binding. An explicit rebind to
+ * a different workspace clears them, as does an action-type change. For
+ * Prompt actions may also keep `sidebarGroupName` only when their target stays
+ * the same; it remains a recipient-local setting. For `worktree_prompt` the
+ * preserved `baseWorktreeId` yields to a recipient-confirmed branch or
+ * existing-worktree target (these choices are mutually exclusive).
+ */
 function preserveLocalCustomizations(
   mapped: AutomationAction,
   existing: AutomationAction,
@@ -1059,6 +1104,8 @@ function preserveLocalCustomizations(
     pipelineAutomationWorkspaceId(mapped) ===
       pipelineAutomationWorkspaceId(existing)
   ) {
+    // Only bindings the mapped destination admits survive: a base worktree
+    // for a new worktree each run, a repository for any project destination.
     const destination = resolveAutomationPipelineTarget(mapped);
     const keepsBaseWorktree = destination?.kind === 'new_worktree';
     const keepsRepo = destination !== null && destination.kind !== 'global';
@@ -1084,6 +1131,11 @@ function preserveLocalCustomizations(
   return mapped;
 }
 
+/**
+ * Fill keys the caller's Stage A bindings omit from the earlier install's
+ * records, but only where the recorded bytes equal the new document's, so an
+ * unchanged pipeline keeps its local ID without a fresh Stage A result.
+ */
 function withRecordedPipelineBindings(
   bindings: InstallSharedAutomationBindings,
   recorded: readonly AutomationInstalledPipelineDependency[],
@@ -1110,6 +1162,11 @@ function withRecordedPipelineBindings(
       };
 }
 
+/**
+ * Whether an update moves a workflow to another project through one of its
+ * project inputs (CAN-6548), which, like any other change of target, needs
+ * the copy turned on again.
+ */
 function projectInputChanged(
   sharedAction: SharedAutomationAction,
   existing: AutomationAction,
@@ -1128,6 +1185,16 @@ function projectInputChanged(
   );
 }
 
+/**
+ * Build the update request that re-applies a remote change to an installed
+ * copy. The caller prefills `bindings` from the existing activity (dropping
+ * input values whose keys no longer exist in the new document); the enabled
+ * state survives only when the trigger is unchanged, otherwise the copy
+ * drops to disabled pending re-confirmation. Machine-local customizations
+ * the document cannot express (`baseWorktreeId`, pipeline `repoId`) are
+ * preserved from the existing action when type-compatible — see
+ * {@link preserveLocalCustomizations}.
+ */
 export function buildApplyUpdateRequest(
   detail: SharedAutomationInstallSource,
   existing: ScheduledActivity,
@@ -1154,11 +1221,16 @@ export function buildApplyUpdateRequest(
           bundledPipelineLocalId: existing.installedFrom.bundledPipelineLocalId,
         }
       : bindings;
+  // CAN-6548: the automations list shows a converted chat automation as its
+  // chat action. A workflow update compares with and keeps bindings from the
+  // workflow action main stores, so the copy keeps its project and stays on.
   const existingAction =
     sharedAction.type === 'worktree_pipeline' &&
     existing.ownedPipeline !== undefined
       ? existing.ownedPipeline.storedAction
       : existing.action;
+  // A task binding survives an update that keeps the task kind in the same
+  // project; any other kind change needs an explicit rebind.
   const existingTaskId =
     existingAction.type === 'worktree_pipeline'
       ? pipelineAutomationTaskId(existingAction)
@@ -1182,25 +1254,9 @@ export function buildApplyUpdateRequest(
     ),
   );
   if (!localPipelineIds.ok) return localPipelineIds;
-  const retainedRefs =
-    effectiveBindings.pluginSelections?.mcpServerRefs === undefined
-      ? automationSendAsRefreshCandidates(
-          sharedAction,
-          existingAction,
-          effectiveBindings,
-        ).filter((ref) => isAccountMcpInstanceConfigId(ref.configId))
-      : [];
   const mapped = mapAction(
     sharedAction,
-    retainedRefs.length > 0
-      ? {
-          ...effectiveBindings,
-          pluginSelections: {
-            ...(effectiveBindings.pluginSelections ?? emptyPluginSelections()),
-            mcpServerRefs: retainedRefs,
-          },
-        }
-      : effectiveBindings,
+    effectiveBindings,
     localPipelineIds.value,
   );
   if (!mapped.ok) {
@@ -1212,6 +1268,11 @@ export function buildApplyUpdateRequest(
     mapped.action,
     existingAction,
   );
+  // A newly approved command that differs from the current gate is a new
+  // author command on this machine, so the copy lands disabled for review.
+  // When the author removes the gate (`hasRunCondition: false`), a gate that
+  // is still the one shared earlier is cleared to match. A gated revision that
+  // keeps its command private, and a gate the recipient changed, both stay.
   const approved = approvedIfCommand(bindings).ifCommand;
   const currentGate = existing.ifCommand?.trim() ?? '';
   const sharedGate = shareApprovedRunCondition(existing);
@@ -1225,6 +1286,9 @@ export function buildApplyUpdateRequest(
     !projectInputChanged(sharedAction, existingAction, appliedAction) &&
     (approved === undefined || approved === currentGate) &&
     existing.enabled;
+  // Pipeline provenance describes only the currently installed inline ref.
+  // Remove the previous pair before preserving the rest of the metadata so an
+  // update to another action/ref shape cannot retain a stale local pipeline.
   const preservedInstalledFrom = { ...existing.installedFrom };
   delete preservedInstalledFrom.bundledPipelineLocalId;
   delete preservedInstalledFrom.bundledPipelineContentHash;
@@ -1242,6 +1306,8 @@ export function buildApplyUpdateRequest(
       schedule: mapTrigger(detail.automation.trigger),
       action: appliedAction,
       targetRequirement: detail.automation.targetRequirement ?? null,
+      // Omitted when declined, so the recipient's current local gate stays,
+      // unless it is a shared gate the author has since dropped.
       ...(approved !== undefined
         ? { ifCommand: approved }
         : clearsSharedGate

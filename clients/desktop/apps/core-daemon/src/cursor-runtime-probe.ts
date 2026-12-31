@@ -15,12 +15,22 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve, win32 as win32Path } from 'node:path';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
-import { cursorStatusHidesExpiredLogin } from '@canopy/core-platform/cursor-credentials';
 import {
   applyDaemonGuardedChildEnv,
   createDaemonEgressPolicy,
   type DaemonEgressPolicy,
 } from './egress-policy';
+
+/*
+ * Daemon-side runtime install inspection and Cursor CLI account probe
+ * (CAN-9909). Self-contained on Node built-ins so `apps/core-daemon` stays
+ * free of new `@canopy/desktop-shared` closure additions. `runtimeStatus.get`
+ * is strictly read-only; `account.get` isolates HOME, XDG_CACHE_HOME,
+ * CURSOR_CONFIG_DIR, CURSOR_DATA_DIR, and NODE_COMPILE_CACHE in a throwaway
+ * scratch directory while pointing XDG_CONFIG_HOME/XDG_DATA_HOME (and win32
+ * APPDATA/LOCALAPPDATA) at `<data>/cursor-runtime-state/home` when present so
+ * the vendor CLI can read and, if needed, refresh its sign-in store.
+ */
 
 export interface CursorPinnedArtifact {
   readonly version: string;
@@ -109,7 +119,7 @@ const TARGETS: readonly CursorTargetSpec[] = [
 ];
 
 const CURSOR_RUNTIME_DIR_NAME = 'cursor-runtime';
-export const CURSOR_RUNTIME_STATE_DIR_NAME = 'cursor-runtime-state';
+const CURSOR_RUNTIME_STATE_DIR_NAME = 'cursor-runtime-state';
 const MAX_RUNTIME_ENTRIES = 2_000;
 const MAX_UNPACKED_BYTES = 800 * 1024 * 1024;
 const MAX_RETAINED_BYTES = 32 * 1024;
@@ -152,6 +162,7 @@ let cachedManifest:
     }
   | undefined;
 
+/** One full-tree runtime verification at a time bounds disk and CPU pressure. */
 let verificationQueue: Promise<void> = Promise.resolve();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -248,6 +259,7 @@ export interface CursorRuntimeInstallInspection {
   readonly archiveBytes?: number;
 }
 
+/** Cheap file presence check for the pinned Cursor runtime under `dataRoot`. */
 export async function inspectCursorRuntimeInstalled(options: {
   readonly dataRoot: string;
   readonly os: PlatformOperatingSystem;
@@ -537,6 +549,13 @@ export async function buildAccountProbeEnvironment(options: {
     await bridgeDarwinKeychains(homeOverlay);
   }
 
+  // Point XDG_CONFIG_HOME/XDG_DATA_HOME (and win32 APPDATA/LOCALAPPDATA) at
+  // `<dataRoot>/cursor-runtime-state/home` when present so Linux and Windows
+  // sign-in reads and any vendor token refresh stay coherent with Electron
+  // main's managed profile (declared on `cursor_runtime_state` in
+  // storage-ownership.yaml; main stands daemon probes down before logout/login
+  // via `accountChange.reserve`). Caches (`XDG_CACHE_HOME`,
+  // `NODE_COMPILE_CACHE`) and CLI config/data stay inside `scratchDir`.
   const profileBase = hasSharedHome ? sharedHomeCandidate : homeOverlay;
   const xdgConfig = join(profileBase, '.config');
   const xdgData = join(profileBase, '.local', 'share');
@@ -616,12 +635,16 @@ function terminateChildTree(
       killer.once('error', () => {
         try {
           process.kill(pid, 'SIGKILL');
-        } catch {}
+        } catch {
+          // Already exited.
+        }
       });
     } catch {
       try {
         process.kill(pid, 'SIGKILL');
-      } catch {}
+      } catch {
+        // Already exited.
+      }
     }
     return;
   }
@@ -630,7 +653,9 @@ function terminateChildTree(
   } catch {
     try {
       process.kill(pid, signal);
-    } catch {}
+    } catch {
+      // Already exited.
+    }
   }
 }
 
@@ -741,35 +766,20 @@ export function parseCursorSignInOutput(result: {
   return { state: 'signed-in', account: { email } };
 }
 
-export async function resolveCursorSignInProbe(
-  output: { readonly code: number | null; readonly stdout: string },
-  env: NodeJS.ProcessEnv,
-  os: PlatformOperatingSystem,
-  signal: AbortSignal,
-): Promise<ReturnType<typeof parseCursorSignInOutput>> {
-  const parsed = parseCursorSignInOutput(output);
-  if (parsed.state !== 'signed-in') return parsed;
-  const status: unknown = JSON.parse(output.stdout);
-  return isRecord(status) &&
-    (await cursorStatusHidesExpiredLogin(status, env, signal, os))
-    ? { state: 'signed-out', account: null }
-    : parsed;
-}
-
-export interface VerifiedCursorRuntime {
-  readonly launch: {
-    readonly command: string;
-    readonly prefix: readonly string[];
-  };
-  readonly version: string;
-}
-
-export async function verifyCursorRuntimeInstalled(options: {
+/**
+ * Verifies the installed pinned Cursor runtime under `dataRoot` and queries
+ * `status --format json` using a throwaway scratch overlay for HOME, caches,
+ * and CLI config/data while sharing `<dataRoot>/cursor-runtime-state/home` for
+ * sign-in reads and any vendor token refresh.
+ */
+export async function probeCursorAccount(options: {
   readonly dataRoot: string;
   readonly os: PlatformOperatingSystem;
   readonly arch: string;
+  readonly environment: Readonly<Record<string, string | undefined>>;
+  readonly egressPolicy?: DaemonEgressPolicy;
   readonly signal: AbortSignal;
-}): Promise<VerifiedCursorRuntime> {
+}): Promise<{ readonly email: string } | null> {
   options.signal.throwIfAborted();
   const resolved = resolveTarget(options.os, options.arch);
   if (!resolved) {
@@ -796,26 +806,11 @@ export async function verifyCursorRuntimeInstalled(options: {
       'Cursor runtime verification failed. Reconnect Cursor in Settings.',
     );
   }
-  const [command, ...prefix] = target.launch.map((name) =>
-    join(versionDir, name),
-  );
+  const launchParts = target.launch.map((name) => join(versionDir, name));
+  const [command, ...prefix] = launchParts;
   if (!command) {
     throw new Error('Cursor runtime target has no launcher.');
   }
-  return { launch: { command, prefix }, version: artifact.version };
-}
-
-export async function probeCursorAccount(options: {
-  readonly dataRoot: string;
-  readonly os: PlatformOperatingSystem;
-  readonly arch: string;
-  readonly environment: Readonly<Record<string, string | undefined>>;
-  readonly egressPolicy?: DaemonEgressPolicy;
-  readonly signal: AbortSignal;
-}): Promise<{ readonly email: string } | null> {
-  const {
-    launch: { command, prefix },
-  } = await verifyCursorRuntimeInstalled(options);
   const scratchDir = await mkdtemp(join(tmpdir(), 'canopy-cursor-account-'));
   try {
     const env = await buildAccountProbeEnvironment({
@@ -836,12 +831,7 @@ export async function probeCursorAccount(options: {
         AbortSignal.timeout(STATUS_COMMAND_TIMEOUT_MS),
       ]),
     );
-    const parsed = await resolveCursorSignInProbe(
-      output,
-      env,
-      options.os,
-      options.signal,
-    );
+    const parsed = parseCursorSignInOutput(output);
     if (parsed.state === 'unknown') {
       throw new Error('Could not check the Cursor sign-in.');
     }

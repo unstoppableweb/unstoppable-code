@@ -1,4 +1,44 @@
 #!/usr/bin/env node
+// Opt-in check of the delegated Codex sandbox profiles against the bundled
+// Codex binary. It runs on macOS (Seatbelt) and Linux (the pinned default
+// bwrap/seccomp backend). It is not part of any default npm script and makes
+// no model call, network access, or real-credential access.
+//
+// Run: node --import tsx apps/desktop-app/tests/electron/verify-delegation-codex-sandbox.mjs
+//
+// Builds `delegated_read_only` and `delegated_write` with the production
+// profile builder, writes them to a temporary CODEX_HOME (never the user's),
+// and runs shell probes through `codex sandbox -P <profile>`. It checks that a
+// whole-worktree (`.`) grant and a single-file grant are writable only under
+// `delegated_write`, and that private names, nested repositories and the
+// repository's Git metadata stay denied or read-only under both profiles. A
+// real loopback listener confirms that a network-disabled profile denies even
+// a local TCP connection (an actually measured denial, not just a declared
+// one).
+//
+// Scope: this verifier supplies primary-checkout metadata grants itself. It
+// does not exercise git-access.ts validation, its `execute` runtime probes, or
+// linked-checkout sibling isolation. Those need separate native preparation
+// evidence; a passing run here alone does not qualify that boundary.
+//
+// The probes run with a private, credential-free HOME and CODEX_HOME. HOME is a
+// sibling of the sandbox-writable TMPDIR, never a descendant, so a private-HOME
+// denial is not masked by the TMPDIR write grant.
+//
+// Platform specifics:
+//   - macOS: the Seatbelt backend applies the profile in-process.
+//   - Linux: the pinned runtime uses the bundled `bwrap` staged beside the
+//     Codex binary (by PR6010, which this verifier does not reimplement) and
+//     seccomp. Codex itself generates the `codex-linux-sandbox` argv[0] alias
+//     under the private CODEX_HOME at run time, so there is nothing to stage
+//     or point at here — the same invocation as macOS applies.
+//   - Windows: the OS sandbox is unsupported there, so the check is skipped.
+//
+// It also drives the bundled app-server through the shared, Node-only
+// `CodexRuntimeService` (the maintained path for app-server interaction, which
+// runs standalone outside Electron) to check that a thread selects either
+// profile from its thread config, which is how the runner chooses one per run.
+// It reports whether `turn/start` accepts a profile.
 import { execFileSync, spawnSync } from 'node:child_process';
 import net from 'node:net';
 import { accessSync, constants as fsConstants, existsSync } from 'node:fs';
@@ -17,10 +57,16 @@ import { fileURLToPath } from 'node:url';
 import profileModule from '../../src/main/agents/delegation/codex-sandbox-profile.ts';
 import { createRequire } from 'node:module';
 
+// Playwright 1.64 compiles this TypeScript as CommonJS once another module
+// requires it; ESM imports of it then see no exports, so require it too.
 const { hostOperatingSystem } = createRequire(import.meta.url)(
   '@canopy/core-platform/host-platform',
 );
 
+// The tsx loader does not expose this module's named exports to the static ESM
+// linker, so resolve the canonical staged-binary API through a dynamic import,
+// tolerating the CJS `default`-vs-namespace interop. Import and resolution
+// failures surface rather than falling back.
 const configPaths =
   await import('../../../../packages/execution-engine/src/pipelines/config-paths.ts');
 const { getBundledCodexBinaryPath } = configPaths.default ?? configPaths;
@@ -41,14 +87,23 @@ if (os !== 'darwin' && os !== 'linux') {
   process.exit(0);
 }
 
+// The canonical staged-binary resolver (bundled runtime docs). Import and
+// resolution failures surface rather than falling back to a guessed path.
 const resolvedCodex = getBundledCodexBinaryPath();
 if (!existsSync(resolvedCodex)) {
   process.stderr.write(`Missing bundled Codex binary: ${resolvedCodex}\n`);
   process.exit(1);
 }
+// Pin an absolute, symlink-resolved path up front (no cwd ever changes here, so
+// relative resolution cannot drift). The CLI probes and the shared runtime both
+// use this exact path, so neither can select a different Codex installation.
 const codex = await realpath(resolvedCodex);
 
 if (os === 'linux') {
+  // The pinned Linux runtime shells out to a bundled `bwrap` staged beside the
+  // Codex binary (by PR6010, not reimplemented here). Require that sibling;
+  // Codex then generates its own `codex-linux-sandbox` argv[0] alias under the
+  // private CODEX_HOME at run time, so there is nothing else to point at.
   const bwrap = path.join(path.dirname(codex), 'bwrap');
   try {
     await access(bwrap, fsConstants.X_OK);
@@ -60,6 +115,7 @@ if (os === 'linux') {
   }
 }
 
+/** TOML basic strings accept JSON string escapes for these paths. */
 const tomlKey = (value) => JSON.stringify(value);
 
 function profileToml(name, profile) {
@@ -81,7 +137,10 @@ try {
   const outside = path.join(temporary, 'outside');
   const scratch = path.join(temporary, 'tmpdir');
   const codexHome = path.join(temporary, 'codex-home');
+  // A private, credential-free HOME. It is a sibling of the writable TMPDIR,
+  // never a descendant, so the TMPDIR write grant cannot mask a HOME denial.
   const fixtureHome = path.join(temporary, 'home');
+  // Private app-data roots so the shared runtime never reads real app state.
   const dataDir = path.join(temporary, 'app-data');
   const secureDataDir = path.join(temporary, 'app-secure');
   await Promise.all(
@@ -113,6 +172,8 @@ try {
     TMPDIR: scratch,
   };
 
+  // Every probe is bounded in time and captured output, and leaves nothing
+  // behind beyond the temporary tree removed in the outer `finally`.
   const runWith = (profile, argv) =>
     spawnSync(codex, ['sandbox', '-P', profile, '-C', cwd, '--', ...argv], {
       cwd,
@@ -122,6 +183,7 @@ try {
       maxBuffer: 1024 * 1024,
     });
   const probeStarted = 'CANOPY_SANDBOX_PROBE_STARTED';
+  // bwrap reports EROFS for writes outside its writable binds.
   const denialPattern =
     os === 'linux'
       ? /Operation not permitted|Permission denied|Read-only file system/i
@@ -134,6 +196,8 @@ try {
     ]);
   const expectResult = (label, profile, script, allowed) => {
     checks += 1;
+    // These probes have one literal cat/redirection target. Check it on the
+    // host; a missing create target requires an accessible parent instead.
     const match = script.match(/(?:^cat |>>? )(.+)$/);
     if (match) {
       const target = path.resolve(cwd, match[1].replace(/^"|"$/g, ''));
@@ -176,6 +240,7 @@ try {
     );
     const label = (text) => `${scenario.name}: ${text}`;
     const whole = scenario.name === 'whole-worktree grant';
+    // The grant: writable under the write profile only.
     expectResult(
       label('append to notes.txt'),
       'delegated_write',
@@ -200,6 +265,7 @@ try {
       'echo x > src/new.ts',
       false,
     );
+    // The private TMPDIR is writable under both.
     for (const profile of ['delegated_write', 'delegated_read_only'])
       expectResult(
         label('write TMPDIR'),
@@ -207,6 +273,7 @@ try {
         `echo x > "${scratch}/t.txt"`,
         true,
       );
+    // Denied or read-only under both profiles, whatever the grant.
     for (const profile of ['delegated_write', 'delegated_read_only']) {
       expectResult(label('read .env'), profile, 'cat .env', false);
       expectResult(label('write .env'), profile, 'echo x >> .env', false);
@@ -271,6 +338,9 @@ try {
   const env = await readFile(path.join(cwd, '.env'), 'utf8');
   if (env !== files['.env']) failures.push('.env changed on disk');
 
+  // Shared-temp filesystem policy changes are macOS-only.
+  // Canaries deliberately remain in the exposed namespaces, not a relocated
+  // short socket fixture. Per-user T was already denied on the unchanged base.
   if (os === 'darwin') {
     for (const root of [
       '/private/tmp',
@@ -307,6 +377,7 @@ try {
           .map(([name, profile]) => profileToml(name, profile))
           .join('\n'),
       );
+      // Not present when the permission maps were built or written.
       await writeFile(path.join(other, 'late'), 'late other task\n');
       for (const profile of ['delegated_read_only', 'delegated_write']) {
         for (const spelling of new Set([
@@ -361,6 +432,10 @@ try {
     }
   }
 
+  // A network-disabled profile must deny even a loopback TCP connection. A real
+  // listener on the host measures the denial instead of merely declaring it.
+  // This proof is required, so a missing shell or an unreachable control fails
+  // the run rather than skipping silently.
   const bash = ['/bin/bash', '/usr/bin/bash'].find((candidate) =>
     existsSync(candidate),
   );
@@ -392,6 +467,8 @@ try {
     const { port } = listener.address();
     const connect = `exec 3<>/dev/tcp/127.0.0.1/${port}`;
     try {
+      // Control: the listener is reachable from the host (no sandbox). Without
+      // it, a denied result could be a dead port rather than a real denial.
       const control = spawnSync(bash, ['-c', connect], {
         encoding: 'utf8',
         timeout: 20_000,
@@ -427,12 +504,17 @@ try {
     }
   }
 
+  // Profile selection through the shared Codex runtime, standalone. Point HOME,
+  // CODEX_HOME, TMPDIR and the app-data roots at the private fixtures before
+  // importing the runtime so its startup never reads the real HOME, CODEX_HOME
+  // or app state, then restore the original environment after shutdown.
   const privateEnv = {
     HOME: fixtureHome,
     CODEX_HOME: codexHome,
     TMPDIR: scratch,
     CANOPY_DATA_DIR: dataDir,
     CANOPY_SECURE_DATA_DIR: secureDataDir,
+    // Pin the runtime's Codex to the exact binary the CLI probes used.
     CODEX_EXECUTABLE: codex,
   };
   const savedEnv = Object.fromEntries(
@@ -472,6 +554,8 @@ try {
       configArgs: ['-c', 'check_for_update_on_startup=false'],
     };
     try {
+      // The runtime must operate on the private fixture app state, not the real
+      // user's: its canonical CODEX_HOME is the fixture CODEX_HOME.
       checks += 1;
       try {
         const { codexHome: observedCodexHome } =
@@ -552,10 +636,13 @@ try {
       for (const child of ownedChildren) {
         try {
           child.kill();
-        } catch {}
+        } catch {
+          // The runtime shutdown already reaped it.
+        }
       }
     }
   } finally {
+    // Restore the caller context after the runtime has shut down.
     process.chdir(originalWorkingDirectory);
     for (const [key, value] of Object.entries(savedEnv)) {
       if (value === undefined) delete process.env[key];

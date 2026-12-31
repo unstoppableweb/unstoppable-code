@@ -24,19 +24,23 @@ import type { DesktopTryItTarget } from '@/hooks/useTryItSignInContinuation';
 import { isInAppBrowserAvailable } from '@/lib/remote-control/in-app-browser-availability';
 import { useTryItSetupPaneStore } from '@/stores/tryItSetupPaneStore';
 
+/** Transient setup progress; never persisted (CAN-4451). */
 export type TryItSetupPhase = 'idle' | 'active' | 'cancelled' | 'failed';
 
 export interface UseTryItSetupInput {
   target: DesktopTryItTarget;
   capability: TryItCapability | null;
+  /** The signed-in `setup-required` record this chat may set up, or null. */
   requestId: string | null;
   accountKey: string | null;
   phase: TryItSetupPhase;
   setPhase: (phase: TryItSetupPhase) => void;
+  /** Requeues the current record once; the runner re-resolves before sending. */
   resume: (requestId: string) => boolean;
 }
 
 export interface TryItSetup {
+  /** Absent while nothing can be set up; disabled while the target loads. */
   setup?: TryItSetupAction;
   loading: boolean;
   errorMessage?: string;
@@ -61,6 +65,11 @@ type Connections =
     }
   | { status: 'error'; key: string };
 
+/**
+ * Correlates the launched MCP identity with the account's connections by
+ * source kind and server key, never by position: a custom server key is not
+ * interchangeable with a curated one.
+ */
 export function resolveTryItSetupTarget(
   capability: TryItCapability,
   connections: readonly AccountMcpConnectionSummary[],
@@ -112,6 +121,15 @@ export function resolveTryItSetupTarget(
   };
 }
 
+/**
+ * The signed-in setup step of a Try it chat on desktop (CAN-4451): resolves
+ * the account MCP target, starts its sign-in in the in-app pane or the default
+ * browser, and requeues the saved prompt once the connection is verified.
+ *
+ * Each attempt has its own identity. Cancel, unmount, and a changed chat,
+ * record or account invalidate it before any cleanup, so a stale callback can
+ * never resume, fail, or close a newer attempt's pane.
+ */
 export function useTryItSetup(input: UseTryItSetupInput): TryItSetup {
   const { target, capability, requestId, accountKey, phase, setPhase, resume } =
     input;
@@ -177,6 +195,8 @@ export function useTryItSetup(input: UseTryItSetupInput): TryItSetup {
   const latest = useRef({ signIn, setPhase, capability });
   latest.current = { signIn, setPhase, capability };
 
+  // A changed chat, record or account (and unmount) ends this attempt: its
+  // callbacks go stale first, then only its own pane and flow are released.
   useLayoutEffect(
     () => (): void => {
       const attempt = attemptRef.current;
@@ -230,6 +250,7 @@ export function useTryItSetup(input: UseTryItSetupInput): TryItSetup {
         loading
       )
         return;
+      // Enforced here as well as in presentation: no pane without both.
       const embedded = route === 'embedded' && embeddedAllowed;
       const cancellationKey = accountMcpSignInTargetKey(resolved.target);
       const attempt = {
@@ -287,6 +308,8 @@ export function useTryItSetup(input: UseTryItSetupInput): TryItSetup {
             attemptRef.current = null;
             useTryItSetupPaneStore.getState().close(attempt);
             setPhase('idle');
+            // A verified connection is a notification, not readiness: the
+            // runner re-reads connections and re-resolves before sending.
             if (!resume(requestId)) void loadConnections();
             return;
           }
@@ -296,6 +319,8 @@ export function useTryItSetup(input: UseTryItSetupInput): TryItSetup {
             setPhase('cancelled');
             return;
           }
+          // This flow has settled. Cancelling it can delete saved setup or
+          // disconnect a Retry that starts before the old cleanup finishes.
           fail(attempt, outcome.message ?? undefined, false);
         },
       });
@@ -318,6 +343,8 @@ export function useTryItSetup(input: UseTryItSetupInput): TryItSetup {
     ],
   );
 
+  // An already usable connection (after a reload, or authorized elsewhere)
+  // resumes once, unless the user cancelled during this session.
   const autoResumed = useRef<string | null>(null);
   const connectedTarget = resolved?.kind === 'ready' && resolved.connected;
   useEffect(() => {
@@ -334,6 +361,8 @@ export function useTryItSetup(input: UseTryItSetupInput): TryItSetup {
     resume(requestId);
   }, [connectedTarget, identity, requestId, phase, resume]);
 
+  // A target that can't be resolved is a recoverable setup failure, never a
+  // silently disabled action.
   useEffect(() => {
     if (resolutionError !== undefined && phase === 'idle') setPhase('failed');
   }, [resolutionError, phase, setPhase]);

@@ -13,6 +13,11 @@ export interface AgentDefinitionSummaryPlugin {
   label: string;
 }
 
+/**
+ * An agent's instructions read as sanitized Markdown (the same renderer share
+ * descriptions use: raw HTML stays text, images show their alt text, headings
+ * never compete with the page title). Long instructions scroll in place.
+ */
 export function AgentInstructionsMarkdown({
   instructions,
   dataTestId = 'agent-definition-instructions',
@@ -20,6 +25,7 @@ export function AgentInstructionsMarkdown({
 }: {
   readonly instructions: string;
   readonly dataTestId?: string;
+  /** Long instructions scroll in a box; a detail page reads them in full. */
   readonly scroll?: boolean;
 }): JSX.Element {
   if (instructions.trim() === '') {
@@ -45,13 +51,21 @@ export function AgentInstructionsMarkdown({
 }
 
 export interface AgentDefinitionSummaryProps {
+  /** Omitted by portable documents that pin no model (workspace templates). */
   baseModel?: string;
   instructions: string;
   plugins: readonly AgentDefinitionSummaryPlugin[];
+  /** Section heading over `plugins`. Defaults to `Plugins`. */
   pluginsLabel?: string;
+  /** Empty-state copy for `plugins`. Defaults to `No plugins required.` */
   pluginsEmptyLabel?: string;
 }
 
+/**
+ * Pure, portable definition display shared by public web and desktop. Used for
+ * shared Agents and for workspace templates, which carry the same
+ * instructions-plus-portable-capabilities shape without a pinned model.
+ */
 export function AgentDefinitionSummary({
   baseModel,
   instructions,

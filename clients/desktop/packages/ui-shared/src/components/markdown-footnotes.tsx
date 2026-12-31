@@ -11,6 +11,9 @@ import { RuleType } from 'markdown-to-jsx';
 import { TextLink } from '../primitives/TextLink';
 import type { MarkdownOptions } from './markdown-render';
 
+// The parser keeps the full definition label in the React key. Its slug
+// can be empty or ambiguous. Escape whitespace and literal percent signs
+// so distinct labels stay distinct in the document.
 function footnoteId(prefix: string, key: string): string {
   return prefix + key.replace(/[%\s]/g, encodeURIComponent);
 }
@@ -39,6 +42,7 @@ function FootnoteList({
 }
 
 function followFootnote(event: MouseEvent<HTMLAnchorElement>): void {
+  // Moving focus keeps keyboard reading in the reply and leaves the app route intact.
   event.preventDefault();
   const link = event.currentTarget;
   const note = link.ownerDocument.getElementById(
@@ -48,6 +52,8 @@ function followFootnote(event: MouseEvent<HTMLAnchorElement>): void {
   note?.scrollIntoView({ block: 'nearest' });
 }
 
+/** The parser emits one footer per document. Repeated labels across replies
+ * need distinct targets, independent of file and external link handling. */
 export function withMarkdownFootnotes(
   options: MarkdownOptions | undefined,
   prefix: string,

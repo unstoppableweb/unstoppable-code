@@ -5,6 +5,7 @@ import type {
 } from '@canopy/core-runtime';
 import { daemonOwnedChildAddon, type DaemonLocation } from './companion-paths';
 
+/** The daemon's host option, using only its staged companion on Windows. */
 export function createDaemonTrashServices(
   os: PlatformOperatingSystem,
   location?: DaemonLocation,

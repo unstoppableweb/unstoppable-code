@@ -12,10 +12,21 @@ import { holdsOrganizationRepository } from '../org-projects/folder-inspection';
 import { computeRelationships } from '../org-projects/relationships';
 import { SharedMultiRepoSelectionError } from './org-shared-multi-repo';
 
+/*
+ * `core.workspace.sharedMultiRepo.prepare` (CAN-9912 L6): which held
+ * organization projects a selection of sidebar projects and organization
+ * projects resolves to, and whether this member may create the shared
+ * multi-repository definition. Electron main's create coordinator and
+ * core-daemon's query both decide it here, over their own ports.
+ */
+
+/** One sidebar project, as the selection names it. */
 export interface SharedMultiRepoPrepareWorkspace {
   readonly id: string;
   readonly type: 'single-repo' | 'multi-repo' | 'cowork';
+  /** The checkout of a single-repo project; each member of a multi-repo one. */
   readonly repoPaths: readonly string[];
+  /** A multi-repo project's own root checkout, when it has one. */
   readonly sourceRepoPath?: string;
   readonly owner?: {
     readonly type: 'organization';
@@ -25,6 +36,7 @@ export interface SharedMultiRepoPrepareWorkspace {
 }
 
 export interface SharedMultiRepoPrepareAccount {
+  /** Undefined when nobody is signed in. */
   readonly accountId: string | undefined;
   readonly organizations: readonly {
     readonly id: string;
@@ -40,17 +52,30 @@ export interface SharedMultiRepoPrepareCatalog {
 }
 
 export interface SharedMultiRepoPreparePorts {
+  /** The signed-in account; read again before each decision that needs it. */
   account(this: void): Promise<SharedMultiRepoPrepareAccount>;
+  /**
+   * The sidebar's projects. Rejects with {@link SharedMultiRepoUnreadableError}
+   * when the project records cannot be read whole.
+   */
   workspaces(this: void): Promise<readonly SharedMultiRepoPrepareWorkspace[]>;
+  /** The selected workspace context's organization, if one is selected. */
   selectedOrganizationId(this: void): Promise<string | undefined>;
+  /** A forced catalog fetch for one organization, every page merged. */
   refreshCatalog(
     this: void,
     organizationId: string,
   ): Promise<SharedMultiRepoPrepareCatalog>;
+  /** The checkout's origin URL; null when it has none; rejects on failure. */
   remoteUrl(this: void, repoPath: string): Promise<string | null>;
   organizationProjectsAvailable(this: void): boolean;
 }
 
+/**
+ * A refusal that is not about the selection: signed out, not a member, an
+ * unreadable sidebar or an unchecked catalog. Its message is the one the
+ * renderer shows, in process or over the wire.
+ */
 export class SharedMultiRepoPrepareRefusal extends Error {
   constructor(
     public readonly kind: Extract<
@@ -64,6 +89,7 @@ export class SharedMultiRepoPrepareRefusal extends Error {
   }
 }
 
+/** The sidebar's project records cannot be read whole. */
 export class SharedMultiRepoUnreadableError extends SharedMultiRepoPrepareRefusal {
   constructor() {
     super('unavailable', 'Local project identities are unreadable');
@@ -77,6 +103,10 @@ const SIGNED_OUT = (): SharedMultiRepoPrepareRefusal =>
     'Sign in to access shared projects',
   );
 
+/**
+ * The typed wire error for a prepare refusal, so a remote caller sees the
+ * message main showed. Anything else is rethrown unchanged.
+ */
 export function sharedMultiRepoPrepareWireError(error: unknown): unknown {
   if (error instanceof SharedMultiRepoSelectionError)
     return new CanopyOperationError(
@@ -127,6 +157,7 @@ function definitionRepositories(
   return [project.repository];
 }
 
+/** The held projects in one organization's catalog whose repository is at `remoteUrl`. */
 function heldProjectsAt(
   projects: readonly OrgProjectSummary[],
   remoteUrl: string,
@@ -143,6 +174,7 @@ function heldProjectsAt(
   return matches;
 }
 
+/** Signed in, and a member of `organizationId`. */
 async function authorize(
   ports: SharedMultiRepoPreparePorts,
   organizationId: string,
@@ -211,6 +243,7 @@ export async function prepareSharedMultiRepo(
           'stale_selection',
           'A selected project is unavailable',
         );
+      // Individual additions are held single-repository definitions.
       if (index > 0 && !holdsOrganizationRepository(project))
         throw new SharedMultiRepoSelectionError(
           'repository_mismatch',

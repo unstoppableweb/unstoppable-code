@@ -6,20 +6,44 @@ import {
   isLoopbackName,
   parseAddressLiteral,
   type TunnelAddress,
-} from '@canopy/core-runtime/node/loopback-tunnel';
+} from '../../host/tunnel-policy';
 
+/**
+ * Where the preview proxy sends one request or CONNECT from a preview tab
+ * (CAN-8742; docs/remote-control-protocol.md "Controller proxy"). The
+ * partition sends every destination to the proxy, loopback included, so
+ * this is the only place that decides what a preview tab reaches:
+ *
+ * - `localhost`, a name under it, `127.0.0.0/8` and `::1` are the paired
+ *   computer's loopback: carried there as a tunnel stream of class
+ *   `loopback`. `0.0.0.0` and `::`, which dev servers print, mean that
+ *   computer too and travel as `127.0.0.1` and `::1`.
+ * - Public addresses load directly from this computer, never through the
+ *   paired computer, dialed at the address checked here so a later lookup
+ *   can't move them. A name is looked up once; every answer must be public.
+ * - Everything else is refused: a name whose lookup returns loopback,
+ *   unspecified or private answers (so a name can't reach this computer's
+ *   own loopback or network), link-local addresses (cloud metadata
+ *   included), multicast, private and unique-local networks, `.local` and
+ *   single-label names, and any public address this computer holds or that
+ *   sits on one of its networks. LAN preview is CAN-7686.
+ */
 export type PreviewDestination =
   | { kind: 'tunnel'; host: string; port: number }
   | { kind: 'direct'; addresses: readonly TunnelAddress[]; port: number }
   | { kind: 'refuse'; reason: PreviewRefusal };
 
+/** Why a destination is refused, which picks the page the tab shows. */
 export type PreviewRefusal = 'local-network' | 'not-allowed' | 'not-found';
 
 export interface PreviewDestinationDeps {
+  /** Every answer for `name`, as `dns.lookup` with `all` gives them. */
   lookup(name: string): Promise<readonly TunnelAddress[]>;
+  /** This computer's interfaces, as `os.networkInterfaces()` gives them. */
   interfaces(): NodeJS.Dict<NetworkInterfaceInfo[]>;
 }
 
+/** This computer's resolver and interfaces. */
 export function previewDestinationDeps(): PreviewDestinationDeps {
   return {
     lookup: async (name) =>
@@ -33,6 +57,7 @@ export function previewDestinationDeps(): PreviewDestinationDeps {
   };
 }
 
+/** Splits `host:port` (CONNECT) into its parts, or null when malformed. */
 export function parseAuthority(
   authority: string,
 ): { host: string; port: number } | null {
@@ -43,6 +68,7 @@ export function parseAuthority(
   return { host: match[1], port };
 }
 
+/** The port a URL names, or its scheme's default. */
 export function urlPort(url: URL): number | null {
   if (url.port !== '') return Number(url.port);
   switch (url.protocol) {
@@ -61,6 +87,11 @@ function withoutTrailingDots(name: string): string {
   return name.toLowerCase().replace(/\.+$/, '');
 }
 
+/**
+ * The paired computer's loopback, decided from the name or literal alone,
+ * without a lookup: what the tab's URL means, and what the request-origin
+ * check keys on. Returns the host to send in `tunnel.open`, or null.
+ */
 export function pairedLoopbackHost(host: string): string | null {
   const literal = parseAddressLiteral(host);
   if (literal) {
@@ -73,6 +104,7 @@ export function pairedLoopbackHost(host: string): string | null {
   return isLoopbackName(host) ? withoutTrailingDots(host) : null;
 }
 
+/** Whether an address is this computer's or on one of its networks. */
 function onThisComputersNetwork(
   address: TunnelAddress,
   interfaces: NodeJS.Dict<NetworkInterfaceInfo[]>,
@@ -88,7 +120,9 @@ function onThisComputersNetwork(
       try {
         list.addSubnet(network.replace(/%.*$/, ''), bits, type);
         list.addAddress(entry.address.replace(/%.*$/, ''), type);
-      } catch {}
+      } catch {
+        // An entry Node can't parse names no network to compare against.
+      }
     }
   }
   return list.check(address.address, address.family === 4 ? 'ipv4' : 'ipv6');
@@ -104,6 +138,7 @@ function publicAndOffNetwork(
   );
 }
 
+/** Decides where one destination goes; see {@link PreviewDestination}. */
 export async function classifyPreviewDestination(
   host: string,
   port: number,
@@ -128,6 +163,8 @@ export async function classifyPreviewDestination(
   }
   if (answers.length === 0) return { kind: 'refuse', reason: 'not-found' };
   const interfaces = deps.interfaces();
+  // One answer that isn't public refuses the name: a name that also
+  // resolves to loopback or a private network must not be dialed at all.
   for (const answer of answers) {
     if (!publicAndOffNetwork(answer, interfaces))
       return { kind: 'refuse', reason: refusalFor(answer) };

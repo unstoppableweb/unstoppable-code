@@ -1,15 +1,35 @@
-import type {
-  CodexPluginMaterializationPlugin,
-  CodexPluginMaterializationResult,
-  CodexPluginMaterializationSkill,
-} from '@canopy/execution-engine/node/plugins/codex-plugin-materialization';
+import type { PluginDetails } from '@canopy/execution-engine/types/plugins';
 
-export type {
-  CodexPluginMaterializationPlugin,
-  CodexPluginMaterializationResult,
-  CodexPluginMaterializationSkill,
-  MaterializedCodexPlugin,
-} from '@canopy/execution-engine/node/plugins/codex-plugin-materialization';
+export interface CodexPluginMaterializationPlugin {
+  pluginName: string;
+  pluginPath: string;
+  marketplaceId: string;
+  category: string;
+  provider: 'claude' | 'codex';
+  mode: 'native' | 'compat';
+  removeMcpServers: boolean;
+  includeMcpServers?: boolean;
+  scanDetails?: boolean;
+}
+
+export interface CodexPluginMaterializationSkill {
+  name: string;
+  description: string;
+  sourceDir: string;
+  skillMdPath: string;
+}
+
+export interface MaterializedCodexPlugin {
+  pluginName: string;
+  category: string;
+  cacheDir: string;
+  details?: PluginDetails;
+}
+
+export interface CodexPluginMaterializationResult {
+  selectedPlugins: MaterializedCodexPlugin[];
+  warnings: string[];
+}
 
 export type CodexPluginMaterializationRequest =
   | {

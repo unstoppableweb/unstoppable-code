@@ -10,6 +10,13 @@ import {
 } from 'node:fs/promises';
 import { dirname, join, posix, resolve, sep } from 'node:path';
 
+/*
+ * Copy, digest and compare the files of one storage namespace, for backups
+ * of file-backed stores (CAN-5340). The namespace is one data-root-relative
+ * file or folder; a folder copy keeps every file and folder below it, except
+ * the top-level names the caller excludes.
+ */
+
 export type FileSetBackupErrorCode =
   | 'BACKUP_UNVERIFIED'
   | 'NOT_QUIESCED'
@@ -33,6 +40,7 @@ export interface FileSetFile {
   readonly sha256: string;
 }
 
+/** What a namespace holds: nothing, one file, or a folder tree. */
 export type FileSetManifest =
   | { readonly kind: 'absent' }
   | { readonly kind: 'file'; readonly bytes: number; readonly sha256: string }
@@ -42,6 +50,11 @@ export type FileSetManifest =
       readonly files: readonly FileSetFile[];
     };
 
+/**
+ * A catch handler that answers `fallback` when the path doesn't exist and
+ * rethrows every other error, so a path that can't be read never reads as
+ * empty or absent.
+ */
 export function whenMissing<T>(fallback: T): (error: unknown) => T {
   return (error) => {
     if (
@@ -75,6 +88,10 @@ function notRegular(path: string): FileSetBackupError {
   );
 }
 
+/**
+ * The namespace at `path`. Symbolic links and special files are refused, so
+ * a copy never follows a link out of the namespace.
+ */
 export async function fileSetManifest(
   path: string,
   exclude: readonly string[] = [],
@@ -104,10 +121,16 @@ export async function fileSetManifest(
   return { kind: 'directory', directories, files };
 }
 
+/** The sha256 of a manifest's canonical form. */
 export function fileSetDigest(manifest: FileSetManifest): string {
   return createHash('sha256').update(JSON.stringify(manifest)).digest('hex');
 }
 
+/**
+ * Flushes a file's contents to disk. `writeHandle` is the host fact that the
+ * flush needs a handle opened for writing: Windows `FlushFileBuffers` refuses
+ * a read-only one.
+ */
 export async function syncFile(
   path: string,
   writeHandle: boolean,
@@ -120,6 +143,11 @@ export async function syncFile(
   }
 }
 
+/**
+ * Copies the namespace at `source`, as `manifest` describes it, to `target`,
+ * which must not exist, and flushes every copied file ({@link syncFile}).
+ * Returns the folders the caller must flush, deepest first.
+ */
 export async function copyFileSet(
   source: string,
   target: string,
@@ -146,6 +174,7 @@ export async function copyFileSet(
   return [...folders.reverse(), dirname(target)];
 }
 
+/** Whether anything, a dangling symlink included, occupies the path. */
 export async function isOccupied(path: string): Promise<boolean> {
   return (await lstat(path).catch(whenMissing(undefined))) !== undefined;
 }
@@ -154,6 +183,11 @@ function isInside(root: string, path: string): boolean {
   return path === root || path.startsWith(`${root}${sep}`);
 }
 
+/**
+ * The host path of a data-root-relative path. Its nearest existing ancestor
+ * must resolve inside the data root, so a symlinked folder cannot carry a
+ * copy elsewhere.
+ */
 export async function resolveInsideDataRoot(
   dataRoot: string,
   relative: string,

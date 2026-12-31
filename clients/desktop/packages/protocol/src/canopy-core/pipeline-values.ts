@@ -1,5 +1,10 @@
 import { z } from 'zod';
 
+/*
+ * Pipeline values both planes share: where a definition comes from and who
+ * a run belongs to.
+ */
+
 export const PIPELINE_DEFINITION_SOURCES = [
   'bundled',
   'user',
@@ -9,6 +14,7 @@ export const PIPELINE_DEFINITION_SOURCES = [
   'shared',
 ] as const;
 
+/** A serialized run owner: `personal` or `org:<uuid>`, in lower case. */
 export const PipelineRunOwnerSchema = z
   .string()
   .regex(

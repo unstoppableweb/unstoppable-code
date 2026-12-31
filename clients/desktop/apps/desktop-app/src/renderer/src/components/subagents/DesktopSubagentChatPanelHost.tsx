@@ -160,6 +160,7 @@ function UnavailableSubagentChat(): JSX.Element {
   );
 }
 
+/** A tree that failed to load, such as an evicted root whose reload failed. */
 function SubagentChatLoadError({
   error,
   onRetry,
@@ -184,6 +185,7 @@ function SubagentChatLoadError({
   );
 }
 
+// A busy Try again swallows clicks; it only needs a handler to stay mounted.
 const RETRY_IN_PROGRESS = (): void => undefined;
 
 function LoadingSubagentChat(): JSX.Element {
@@ -233,7 +235,11 @@ function DesktopSubagentChatContent({
   );
   const [workflowTarget, setWorkflowTarget] =
     useState<WorkflowRunDialogTarget | null>(null);
+  // A cloud scope's delegates don't run here: their pages come from the web
+  // core and nothing reaches main with its ids (CAN-7133).
   const cloud = isWebCoreScope(scope.projectId);
+  // A paired chat's output, cost and root sends stay on its computer
+  // (CAN-9433).
   const paired = isPairedComputerId(scope.projectId);
   const capabilities = useMemo(() => {
     const narrowed = subagentCapabilitiesForKind(baseCapabilities, node.kind);
@@ -256,6 +262,8 @@ function DesktopSubagentChatContent({
       enabled: !cloud && !paired && node.kind !== 'workflow-agent',
     },
   );
+  // The delegate's lifecycle re-reads its open pages, as on its card; read
+  // only while its scope serves it (CAN-7245).
   const cloudLive = useCloudDelegationLiveState(
     cloud && baseCapabilities.stop && node.kind === 'managed'
       ? { ...scope, chatId: rootChatId }
@@ -266,6 +274,8 @@ function DesktopSubagentChatContent({
   const cloudEpoch = cloudLive?.epochs.get(node.id) ?? 0;
   const workflowAgentIds =
     node.kind === 'workflow-agent' ? parseWorkflowAgentNodeId(node.id) : null;
+  // A paired root's run and agents are read on its computer by its ids
+  // (CAN-9433).
   const pairedRoot = useMemo(
     () =>
       isPairedComputerId(scope.projectId)
@@ -371,6 +381,8 @@ function DesktopSubagentChatContent({
     return buildSubagentChatTranscript({
       tree,
       node,
+      // Project canonical receipts before selecting this child's rows, just
+      // as the parent chat does before folding its tool results.
       rootMessages: placeSafetyDenialReceipts([...rootMessages]),
       runs: transcriptRuns,
     });
@@ -593,6 +605,10 @@ function DesktopSubagentChatContent({
   );
 }
 
+/**
+ * The panel's full output reader: this computer's own for its chats, and for
+ * a paired root its computer's, or none where it doesn't serve it (CAN-9186).
+ */
 export function useSubagentToolOutputReader(
   scope: { projectId: string; worktreeId: string },
   rootChatId: string,
@@ -603,6 +619,7 @@ export function useSubagentToolOutputReader(
   const localReadToolOutput = useMemo<ToolOutputReader>(
     () =>
       async (identity, offset, signal): Promise<ChatToolOutputResponse> => {
+        // A cloud chat's tool output isn't on this computer (CAN-7133).
         if (identity.kind !== 'reference' || cloud)
           throw new Error("Couldn't load full output in this view.");
         const { messageId, toolUseId, reference } = identity;
@@ -634,6 +651,7 @@ export function useSubagentToolOutputReader(
       },
     [cloud, rootChatId, scope.projectId, scope.worktreeId],
   );
+  // A paired root reads from its computer, or not at all (CAN-9186).
   const readToolOutput = useMemo<ToolOutputReader | null>(
     () =>
       isPairedComputerId(scope.projectId)
@@ -654,6 +672,10 @@ export function useSubagentToolOutputReader(
   return readToolOutput;
 }
 
+/**
+ * Desktop binding for a subagent's chat panel. A cloud scope's panel mounts
+ * the reading host only once the web core serves it (CAN-7133).
+ */
 export function DesktopSubagentChatPanelHost(
   props: DesktopSubagentChatPanelHostProps,
 ): JSX.Element {
@@ -687,10 +709,12 @@ export function DesktopSubagentChatPanelHost(
   );
 }
 
+/** Try again on a failed manifest read; the read stays one at a time. */
 function retryManifest(): void {
   retryWebCoreServedOperations();
 }
 
+/** A subagent's shared chat panel and transcript over the scope's data. */
 function ServedSubagentChatPanelHost({
   scope,
   rootChatId,
@@ -707,6 +731,8 @@ function ServedSubagentChatPanelHost({
     liveReads: baseCapabilities.stop,
   });
   const { treeState } = treeQuery;
+  // Try again keeps the failure on screen, busy, until the reload settles, so
+  // the panel never blanks between tries and the button keeps focus.
   const [retriedError, setRetriedError] = useState<string | null>(null);
   if (retriedError !== null && treeState.status !== 'loading') {
     setRetriedError(null);

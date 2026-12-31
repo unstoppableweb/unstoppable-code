@@ -53,6 +53,10 @@ const SUMMARY_LOAD_CALLER: CanopyCallerDescriptor = {
   grants: ['core.summary.read'],
 };
 
+/**
+ * CAN-4114: a projection of core.summary.get. Only while the desktop core is
+ * not accepting requests does it read the summary file directly.
+ */
 async function loadWorktreeSummary(
   projectId: string,
   worktreeId: string,
@@ -115,6 +119,11 @@ export function registerWorktreeSummaryHandlers(
     async (event, request) => {
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
+      // Cowork workspaces have summaries too (workspaces/{id}/summaries/
+      // home.json); the scheduler summarizes folder activity instead of git
+      // diffs for them. CAN-9912 routes eligible workspace reads to the daemon.
+      // This computer's own windows fail closed on a daemon outage
+      // (unavailable); Remote Control keeps its path (CAN-9913 PR 7.11g).
       if (!isRemoteBridgeSender(event.sender)) {
         return readWorktreeSummaryInDaemonFailClosed(
           request.projectId,
@@ -163,6 +172,9 @@ export function registerWorktreeSummaryHandlers(
   registerIpcHandler<[WorktreeSummaryRefreshRequest], void>(
     IPC_CHANNELS.worktreeSummaryRefresh,
     (event, request) => {
+      // Another computer's Refresh starts a model run here, so it goes only
+      // while its pairing holds: checked as it is scheduled, and again as the
+      // schedule admits it, which can wait behind another request (CAN-8903).
       const canCommit = remoteBridgeCommitGuard(event.sender);
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');

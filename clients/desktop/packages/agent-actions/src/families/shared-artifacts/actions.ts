@@ -1,8 +1,6 @@
 import { z } from 'zod';
 import {
-  MAX_LIVE_ARTIFACT_PORT,
   MAX_SHARED_ARTIFACT_TITLE_LENGTH,
-  MIN_LIVE_ARTIFACT_PORT,
   SHARED_ARTIFACT_SITE_REFUSAL_REASONS,
 } from '@canopy/protocol/shared-artifacts';
 
@@ -12,33 +10,23 @@ export const SHARED_ARTIFACT_ACTION_TYPES = [
   'shared_artifact.list_audiences',
 ] as const;
 
-const visualSource = z.strictObject({
-  type: z.literal('visual'),
-  visualId: z.string().trim().min(1).max(4096),
-});
-const fileSource = z.strictObject({
-  type: z.literal('file'),
-  path: z.string().trim().min(1).max(4096),
-});
-
-const source = z.discriminatedUnion('type', [visualSource, fileSource]);
-
-const localPortSource = z.strictObject({
-  type: z.literal('localPort'),
-  port: z
-    .number()
-    .int()
-    .min(MIN_LIVE_ARTIFACT_PORT)
-    .max(MAX_LIVE_ARTIFACT_PORT),
-  artifactId: z.uuid().optional(),
-});
-
-const publishSource = z.discriminatedUnion('type', [
-  visualSource,
-  fileSource,
-  localPortSource,
+/** A `vis_` id this chat showed, or a workspace file or site folder. */
+const source = z.discriminatedUnion('type', [
+  z.strictObject({
+    type: z.literal('visual'),
+    visualId: z.string().trim().min(1).max(4096),
+  }),
+  z.strictObject({
+    type: z.literal('file'),
+    path: z.string().trim().min(1).max(4096),
+  }),
 ]);
 
+/**
+ * Who can open an artifact, as the person chose it: only themselves, one of
+ * their teams, or their organization. The ids come from
+ * `shared_artifact.list_audiences`; the server checks membership.
+ */
 const audience = z.discriminatedUnion('scope', [
   z.strictObject({ scope: z.literal('private') }),
   z.strictObject({ scope: z.literal('team'), teamId: z.uuid() }),
@@ -48,22 +36,41 @@ const audience = z.discriminatedUnion('scope', [
   }),
 ]);
 
+/**
+ * `shared_artifact.republish` (CAN-8019): publish new content to the shared
+ * artifact this automation run was given. The source is the same shape as
+ * `sharing.open_dialog`'s artifact target, resolved against the calling
+ * chat's own scope. It names no title, audience, automation or grant: the
+ * host reads the automation from its own run state and the grant from the
+ * automation's binding, never from arguments.
+ *
+ * `shared_artifact.publish`: publish a source as a shared artifact for the
+ * audience the person chose, with no dialog. The first publish of a source
+ * creates the artifact; a later one updates its content and access in place,
+ * so the link stays the same.
+ *
+ * `shared_artifact.list_audiences`: the teams and organizations the signed-in
+ * person can share with, so the agent can ask them which one.
+ */
 export const sharedArtifactActionSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('shared_artifact.republish'),
+    /** Optional: omitted uses the run's bound artifact; present must equal it. */
     artifactId: z.uuid().optional(),
     source,
   }),
   z.strictObject({
     type: z.literal('shared_artifact.publish'),
-    source: publishSource,
+    source,
     title: z
       .string()
       .trim()
       .min(1)
       .max(MAX_SHARED_ARTIFACT_TITLE_LENGTH)
       .optional(),
+    /** Required for a new artifact; omitted keeps an existing one's access. */
     audience: audience.optional(),
+    /** Turns the anyone-with-the-link URL on or off; omitted keeps it. */
     public: z.boolean().optional(),
   }),
   z.strictObject({ type: z.literal('shared_artifact.list_audiences') }),
@@ -71,6 +78,14 @@ export const sharedArtifactActionSchema = z.discriminatedUnion('type', [
 
 export type SharedArtifactAction = z.output<typeof sharedArtifactActionSchema>;
 
+/**
+ * The Orchestrator's `shared_artifact.publish` and `list_audiences` (the
+ * surface a Slack or Bot turn uses). It has no worktree of its own, so a
+ * file publish names the task whose workspace holds the file with
+ * `projectId` and `worktreeId`, as its `pipeline.run` does; main validates
+ * the pair and strips it before the shared action runs. Without them, the
+ * source resolves in the Orchestrator chat itself (a visual it showed).
+ */
 export const appAdvisorSharedArtifactActionSchema = z
   .discriminatedUnion('type', [
     sharedArtifactActionSchema.options[1].extend({
@@ -103,14 +118,23 @@ export type SharedArtifactPublishAction = Extract<
 >;
 
 export type AgentSharedArtifactSource = z.output<typeof source>;
-export type AgentLiveArtifactSource = z.output<typeof localPortSource>;
 export type AgentSharedArtifactAudience = z.output<typeof audience>;
 
+/** What the port publishes; the host supplies the automation and grant. */
 export interface AgentSharedArtifactRepublishRequest {
   readonly artifactId?: string;
   readonly source: AgentSharedArtifactSource;
 }
 
+/**
+ * Why a republish published nothing. `grantRequired` covers every reason the
+ * call holds no grant (no automation run, no binding, another artifact or
+ * account, or a server refusal), so a caller can't tell them apart.
+ * `surface_unavailable`: the feature is off, nobody is signed in, or the
+ * network failed. The site details (CAN-8079) say why a folder couldn't be
+ * prepared as a site; they refine `unsupportedContent` and are never sent to
+ * the server.
+ */
 export const SHARED_ARTIFACT_REPUBLISH_REFUSALS = [
   'grantRequired',
   'tooLarge',
@@ -126,6 +150,7 @@ export const SHARED_ARTIFACT_REPUBLISH_REFUSALS = [
 export type SharedArtifactRepublishRefusal =
   (typeof SHARED_ARTIFACT_REPUBLISH_REFUSALS)[number];
 
+/** The port's answer: a publication, a no-op, or a typed refusal. */
 export type SharedArtifactRepublishOutcome =
   | {
       readonly status: 'published' | 'unchanged';
@@ -135,9 +160,11 @@ export type SharedArtifactRepublishOutcome =
   | {
       readonly status: 'refused';
       readonly reason: SharedArtifactRepublishRefusal;
+      /** A site refusal's failing page, site-relative (CAN-8079, R13). */
       readonly page?: string;
     };
 
+/** What `shared_artifact.publish` asks the port to do. */
 export interface AgentSharedArtifactPublishRequest {
   readonly source: AgentSharedArtifactSource;
   readonly title?: string;
@@ -145,6 +172,12 @@ export interface AgentSharedArtifactPublishRequest {
   readonly public?: boolean;
 }
 
+/**
+ * Why a publish published nothing, or stopped partway. `audienceRequired`:
+ * a new artifact needs the person's choice of audience. `audienceUnavailable`:
+ * the account can't share with that team or organization.
+ * `publicSharingDisabled`: the organization doesn't allow public links.
+ */
 export const SHARED_ARTIFACT_PUBLISH_REFUSALS = [
   'audienceRequired',
   'audienceUnavailable',
@@ -162,6 +195,7 @@ export const SHARED_ARTIFACT_PUBLISH_REFUSALS = [
 export type SharedArtifactPublishRefusal =
   (typeof SHARED_ARTIFACT_PUBLISH_REFUSALS)[number];
 
+/** Who can open the artifact now, by the share panel's General access rule. */
 export type SharedArtifactPublishedAccess =
   | { readonly audience: 'private' }
   | {
@@ -173,73 +207,36 @@ export type SharedArtifactPublishedAccess =
 
 export type SharedArtifactPublishOutcome =
   | {
+      /** created: a new artifact; updated: new content or access; unchanged: neither. */
       readonly status: 'created' | 'updated' | 'unchanged';
       readonly artifactId: string;
       readonly title: string;
       readonly revisionNumber: number;
       readonly url: string;
       readonly access: SharedArtifactPublishedAccess;
+      /** The public link is on but the organization has paused public links. */
       readonly publicLinkPaused?: true;
     }
   | {
       readonly status: 'refused';
       readonly reason: SharedArtifactPublishRefusal;
       readonly page?: string;
+      /**
+       * Set when the artifact exists but an access change failed, so the
+       * agent can say what is live.
+       */
       readonly artifactId?: string;
       readonly url?: string;
+      /** The new content is live; only the access change failed. */
       readonly contentPublished?: true;
     };
 
-export interface AgentLiveArtifactPublishRequest {
-  readonly port: number;
-  readonly artifactId?: string;
-  readonly title?: string;
-  readonly audience?: AgentSharedArtifactAudience;
-  readonly public?: boolean;
-}
-
-export const LIVE_ARTIFACT_PUBLISH_REFUSALS = [
-  'notListening',
-  'portNotInWorkspace',
-  'portOwnershipUnavailable',
-  'liveArtifactsDisabled',
-  'tooManyLiveArtifacts',
-  'portInUse',
-  'portSharedByPerson',
-  'audienceRequired',
-  'audienceUnavailable',
-  'publicSharingDisabled',
-  'publicationDisabled',
-  'takenDown',
-  'notFound',
-  'surface_unavailable',
-] as const;
-export type LiveArtifactPublishRefusal =
-  (typeof LIVE_ARTIFACT_PUBLISH_REFUSALS)[number];
-
-export type LiveArtifactPublishOutcome =
-  | {
-      readonly status: 'created' | 'repointed' | 'updated' | 'unchanged';
-      readonly artifactId: string;
-      readonly title: string;
-      readonly url: string;
-      readonly access: SharedArtifactPublishedAccess;
-      readonly live: {
-        readonly port: number;
-        readonly connected: boolean;
-      };
-    }
-  | {
-      readonly status: 'refused';
-      readonly reason: LiveArtifactPublishRefusal;
-      readonly artifactId?: string;
-      readonly url?: string;
-    };
-
+/** One place the signed-in person can share to. */
 export interface SharedArtifactAudienceOption {
   readonly scope: 'team' | 'organization';
   readonly id: string;
   readonly name: string;
+  /** For a team, the organization it belongs to. */
   readonly organizationId?: string;
   readonly organizationName?: string;
 }
@@ -248,6 +245,7 @@ export type SharedArtifactListAudiencesOutcome =
   | {
       readonly status: 'listed';
       readonly audiences: readonly SharedArtifactAudienceOption[];
+      /** More teams or organizations exist than one list holds. */
       readonly truncated?: true;
     }
   | { readonly status: 'refused'; readonly reason: 'surface_unavailable' };

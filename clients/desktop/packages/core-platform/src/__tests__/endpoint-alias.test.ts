@@ -20,6 +20,10 @@ import type {
   PlatformUnixSocketAddress,
 } from '@canopy/core-runtime';
 
+// CAN-5694: a data root too long for its own socket path is reached through a
+// private per-user alias, re-checked on every use. The alias root is a
+// temporary directory so the user's real one is never touched.
+
 const os: PlatformOperatingSystem =
   process.platform === 'win32'
     ? 'win32'
@@ -60,6 +64,7 @@ async function connects(target: string): Promise<boolean> {
 posix('long data root socket alias (CAN-5694)', () => {
   beforeEach(async () => {
     base = await realpath(await mkdtemp(path.join(tmpdir(), 'alias-')));
+    // Short, like the real `/tmp` root, wherever the test's temporary directory is.
     aliasRoot = await realpath(await mkdtemp('/tmp/canopy-alias-'));
     longRoot = path.join(base, 'd'.repeat(60), 'e'.repeat(60));
     await mkdir(path.join(longRoot, 'runtime'), {
@@ -128,6 +133,7 @@ posix('long data root socket alias (CAN-5694)', () => {
     expect(await port.probe(address)).toEqual({ state: 'live' });
     expect(await connects(address.path)).toBe(true);
 
+    // A temporary cleaner removed the link: the next use recreates it.
     if (!address.alias) throw new Error('No alias');
     await unlink(address.alias.link);
     await port.prepare(address);

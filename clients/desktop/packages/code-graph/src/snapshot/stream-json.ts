@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 
 export type SnapshotArrayKey = 'files' | 'symbols' | 'edges';
 
+/** How much of a snapshot file one read takes. */
 const SNAPSHOT_READ_CHUNK_BYTES = 1024 * 1024;
 
 const QUOTE = 0x22;
@@ -18,6 +19,9 @@ function isWhitespace(byte: number): boolean {
   return byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d;
 }
 
+// `JSON.parse` makes every key an own data property, "__proto__" included;
+// plain assignment would run the `__proto__` setter and let the document
+// choose the skeleton's prototype.
 function setOwn(
   target: Record<string, unknown>,
   key: string,
@@ -35,14 +39,28 @@ function isSnapshotArrayKey(value: unknown): value is SnapshotArrayKey {
   return value === 'files' || value === 'symbols' || value === 'edges';
 }
 
+/**
+ * A snapshot document's top level without the contents of its arrays: each
+ * top-level `files`, `symbols` or `edges` array is empty, and every other
+ * top-level value is parsed whole. A root that isn't an object is itself.
+ * The whole document and this skeleton fail the same top-level checks.
+ */
 export interface SnapshotJsonShape {
   skeleton: unknown;
+  /** The top-level keys in document order. */
   keyOrder: string[];
+  /** The SHA-256 of every byte read, so later passes can prove the same file. */
   digest: string;
 }
 
+/**
+ * The largest single value a scan parses: a whole element or top-level
+ * value. Real elements are a few KB; the cap bounds what one value can make
+ * the reader buffer.
+ */
 export const SNAPSHOT_MAX_VALUE_BYTES = 64 * 1024 * 1024;
 
+/** Thrown for a value longer than {@link SNAPSHOT_MAX_VALUE_BYTES}. */
 export class SnapshotValueTooLargeError extends Error {
   public constructor(offset: number) {
     super(
@@ -53,6 +71,7 @@ export class SnapshotValueTooLargeError extends Error {
   }
 }
 
+/** Thrown when a later pass over a snapshot file reads different bytes. */
 export class SnapshotFileChangedError extends Error {
   public constructor() {
     super('Snapshot import: the snapshot file changed while it was imported.');
@@ -60,6 +79,7 @@ export class SnapshotFileChangedError extends Error {
   }
 }
 
+/** Thrown for a snapshot file that isn't one JSON document. */
 export class SnapshotJsonSyntaxError extends SyntaxError {
   public constructor(offset: number, detail: string) {
     super(
@@ -69,6 +89,9 @@ export class SnapshotJsonSyntaxError extends SyntaxError {
   }
 }
 
+// Reads a file forward a chunk at a time. Byte scanning is safe on UTF-8:
+// every byte of a multi-byte character is above 0x7f, so it is never taken
+// for a quote, a backslash or a bracket.
 class SnapshotByteReader {
   private buffer: Buffer = Buffer.alloc(0);
   private position = 0;
@@ -103,10 +126,12 @@ class SnapshotByteReader {
     return bytesRead > 0;
   }
 
+  /** The SHA-256 of every byte read so far, as hex. */
   public digest(): string {
     return this.hash.digest('hex');
   }
 
+  /** The next byte that isn't whitespace, left unread, or null at the end. */
   public async peekToken(): Promise<number | null> {
     for (;;) {
       while (this.position < this.buffer.length) {
@@ -129,6 +154,11 @@ class SnapshotByteReader {
     this.position += 1;
   }
 
+  /**
+   * Reads the JSON value starting at the next token and returns its bytes,
+   * or skips it when `keep` is false. Only the value's extent is found here;
+   * `JSON.parse` of the bytes checks the value itself.
+   */
   public async readValue(keep: boolean): Promise<Buffer | null> {
     const first = await this.peekToken();
     if (first === null) {
@@ -137,6 +167,8 @@ class SnapshotByteReader {
     const parts: Buffer[] = [];
     const valueOffset = this.offset;
     let kept = 0;
+    // Keeps the bytes from `start` to the read position, checking the cap
+    // once per chunk, so at most one chunk past it is ever buffered.
     const keepSegment = (start: number): void => {
       if (!keep) {
         return;
@@ -254,6 +286,16 @@ async function scanArray(
   }
 }
 
+/**
+ * Reads a snapshot file once without holding it: `onElement` gets each
+ * element of the top-level `arrays` asked for, parsed with `JSON.parse`, in
+ * document order with its index, and the returned shape describes the top
+ * level. Elements of the other top-level arrays are skipped unparsed, so
+ * only a scan that asks for every array checks the whole file. Throws
+ * {@link SnapshotJsonSyntaxError} for text that isn't one JSON document, and
+ * for a top-level key that appears twice, which `JSON.parse` would resolve
+ * by keeping the last.
+ */
 export async function scanSnapshotJsonFile(input: {
   path: string;
   arrays: readonly SnapshotArrayKey[];

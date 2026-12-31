@@ -1,4 +1,29 @@
+/**
+ * Segmented live-index storage for the chat delta journal (CAN-9870 / T5).
+ *
+ * Keeps the hot active segment (`live-index.json`) bounded in tab count and
+ * byte size while cold tabs live in immutable, SHA-256-verified archived
+ * segments under `live-index-segments/<id>.json`.
+ *
+ * Invariants:
+ * - Scopes within the active budget stay plain monolithic `live-index.json`
+ *   with no `liveIndexSegments` field and no `live-index-segments/` directory,
+ *   preserving byte-identity with version 2 storage.
+ * - Existing monolithic `live-index.json` files of any size load transparently
+ *   and migrate lazily into segments on their next checkpoint.
+ * - Archived segment files are write-once, immutable, and written + synced
+ *   before `live-index.json.checkpoint` and the `publishing` marker appear.
+ * - Retired/compacted segment files are pruned only after publication completes
+ *   and the checkpoint marker is removed, so a crash at any point recovers
+ *   cleanly from either the previous checkpoint + journal replay or the
+ *   staged `publishing` checkpoint.
+ * - Reconstructed `ChatLiveIndex` objects are structurally and order-identical
+ *   to monolithic `live-index.json` (preserving top-level key order, `tabs`
+ *   order, and `runtimeByChatId` key order), and never expose internal segment
+ *   metadata to callers.
+ */
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { ChatIndexEntry, ChatLiveIndex } from '../chat-storage-v2';
@@ -11,7 +36,6 @@ import {
   writeChatScopeRecordValues,
   type ChatScopeSealing,
 } from '../chat-scope-file-codec';
-import { mkdir, readdir, readFile, rename, rm } from '../confined-fs';
 import { fsyncDirectory } from '../directory-sync';
 import { isErrnoException, isRecord } from '../../../type-guards';
 import {
@@ -21,14 +45,19 @@ import {
 
 export const LIVE_INDEX_SEGMENTS_DIRECTORY = 'live-index-segments';
 export const LIVE_INDEX_SEGMENT_FORMAT = 'segmented-v1';
+// Older readers require version 2 and must refuse a partial active index.
 const SEGMENTED_LIVE_INDEX_VERSION = 3;
 
+/** Default active-segment bounds: small scopes stay monolithic. */
 export const DEFAULT_MAX_ACTIVE_TABS = 64;
 export const DEFAULT_MAX_ACTIVE_BYTES = 256 * 1024;
+/** Default immutable archived-segment bounds. */
 export const DEFAULT_MAX_ARCHIVED_SEGMENT_TABS = 256;
 export const DEFAULT_MAX_ARCHIVED_SEGMENT_BYTES = 1024 * 1024;
 
+/** Maximum fragmented archived segments compacted in one checkpoint. */
 const MAX_COMPACTED_SEGMENTS_PER_CHECKPOINT = 2;
+/** Yield threshold while scanning large live indexes on the event loop. */
 const COOPERATIVE_SCAN_YIELD_INTERVAL = 64;
 
 const SEGMENT_ID_PATTERN = /^seg-\d{6,}-[a-f0-9]{16}$/;
@@ -38,9 +67,13 @@ const SEGMENT_TEMP_PATTERN =
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
 
 export interface LiveIndexSegmentationOptions {
+  /** Max tabs kept in the hot active segment (`live-index.json`). Default 64. */
   maxActiveTabs?: number;
+  /** Max estimated UTF-8 JSON bytes in the hot active segment. Default 256 KiB. */
   maxActiveBytes?: number;
+  /** Max tabs per immutable archived segment file. Default 256. */
   maxArchivedSegmentTabs?: number;
+  /** Target max bytes per immutable archived segment file. Default 1 MiB. */
   maxArchivedSegmentBytes?: number;
 }
 
@@ -79,6 +112,11 @@ export interface LiveIndexArchivedSegmentFile {
   runtimeByChatId: Record<string, Record<string, unknown>>;
 }
 
+/**
+ * In-memory tracking of immutable archived segments on disk so subsequent
+ * checkpoints identify unchanged archived tabs/runtime entries in O(1)
+ * reference checks without re-reading or rewriting archived segment files.
+ */
 export interface LiveIndexSegmentTracking {
   nextSequence: number;
   segments: LiveIndexSegmentDescriptor[];
@@ -179,6 +217,10 @@ export function resolveSegmentationOptions(
   };
 }
 
+/**
+ * Fast, allocation-free approximate UTF-8 JSON byte estimator using an explicit
+ * stack (no recursion limit, no large intermediate strings).
+ */
 export function estimateJsonBytes(value: unknown): number {
   let bytes = 0;
   const stack: unknown[] = [value];
@@ -397,6 +439,15 @@ function extractActiveRuntime(
   return runtime;
 }
 
+/**
+ * Lazy reader for a scope's live index (segmented or monolithic).
+ *
+ * Opening reads ONLY `live-index.json`; archived segment files under
+ * `live-index-segments/` are loaded on demand when a tab outside the active
+ * segment is requested (or when `loadAll()` materializes the full index), and
+ * immutable segments are cached by `(id, sha256)` so they are verified and
+ * parsed at most once.
+ */
 export class LiveIndexSegmentLoader {
   private readonly cache = new Map<string, LiveIndexArchivedSegmentFile>();
   private readonly activeTabsById: Map<string, RawTabRecord>;
@@ -413,6 +464,7 @@ export class LiveIndexSegmentLoader {
     this.activeTabsById = new Map(activeTabs.map((tab) => [tab.id, tab]));
     this.activeRuntime = extractActiveRuntime(raw);
     if (metadata) {
+      // Oldest to newest: later segments win over earlier segments.
       for (const segment of metadata.segments) {
         for (const tabId of segment.tabIds)
           this.tabOwnerById.set(tabId, segment);
@@ -436,6 +488,7 @@ export class LiveIndexSegmentLoader {
     return Array.from(this.cache.values(), (segment) => segment.id);
   }
 
+  /** Lazily load and verify one immutable archived segment, caching by id+sha256. */
   public async loadSegment(
     descriptor: LiveIndexSegmentDescriptor,
   ): Promise<LiveIndexArchivedSegmentFile> {
@@ -465,6 +518,10 @@ export class LiveIndexSegmentLoader {
     return parsed;
   }
 
+  /**
+   * Look up a single tab lazily: hits the active segment in O(1), or loads at
+   * most the single immutable archived segment that owns `tabId`.
+   */
   public async getTab(tabId: string): Promise<RawTabRecord | undefined> {
     const active = this.activeTabsById.get(tabId);
     if (active) return active;
@@ -477,6 +534,11 @@ export class LiveIndexSegmentLoader {
     return segment.tabs.find((tab) => tab.id === tabId);
   }
 
+  /**
+   * Materialize the complete canonical `ChatLiveIndex`, preserving exact key
+   * order, tab order, and runtime entry order, and returning tracking state for
+   * incremental subsequent checkpoints.
+   */
   public async loadAll(): Promise<{
     live: unknown;
     tracking: LiveIndexSegmentTracking | undefined;
@@ -496,6 +558,7 @@ export class LiveIndexSegmentLoader {
       string,
       { segmentId: string; runtime: Record<string, unknown> }
     >();
+    // Oldest to newest so later segments supersede earlier ones.
     for (const descriptor of this.metadata.segments) {
       const segment = loadedBySegmentId.get(descriptor.id);
       if (!segment) continue;
@@ -546,6 +609,8 @@ export class LiveIndexSegmentLoader {
       defineProperty(runtimeByChatId, key, fromArchive.runtime);
     }
 
+    // Reconstruct the canonical top-level object in exact key order, stripping
+    // the internal `liveIndexSegments` property.
     const reconstructed: Record<string, unknown> = {};
     for (const key of Object.keys(this.raw)) {
       if (key === 'liveIndexSegments') continue;
@@ -556,6 +621,8 @@ export class LiveIndexSegmentLoader {
       else defineProperty(reconstructed, key, this.raw[key]);
     }
 
+    // Track only the archived entries that are currently authoritative (not
+    // overridden by the active segment and not deleted).
     const trackedTabs = new Map<string, { segmentId: string; tab: object }>();
     for (const tabId of this.metadata.tabOrder) {
       if (this.activeTabsById.has(tabId)) continue;
@@ -584,6 +651,12 @@ export class LiveIndexSegmentLoader {
   }
 }
 
+/**
+ * Open a lazy live-index segment loader by reading ONLY `live-index.json` (or a
+ * specified file name such as `live-index.json.checkpoint`). Archived segments
+ * remain unread on disk until accessed via `getTab()` / `loadSegment()` /
+ * `loadAll()`.
+ */
 export async function openLiveIndexSegmentLoader(
   directory: string,
   scopeId: string,
@@ -608,11 +681,20 @@ export async function openLiveIndexSegmentLoader(
   return new LiveIndexSegmentLoader(directory, sealing, raw, metadata);
 }
 
+/**
+ * Decode already-read `live-index.json` (or `live-index.json.checkpoint`) bytes
+ * and transparently materialize any referenced archived segments.
+ */
 export async function readLiveIndexFromDisk(
   directory: string,
   sealing: ChatScopeSealing,
   rawBytes: Buffer,
   recordName = 'live-index.json',
+  /**
+   * Re-reads the live index file. A checkpoint that publishes and prunes
+   * between this reader's index read and its segment reads removes segments
+   * the stale bytes still reference; re-reading selects the new index.
+   */
   reread?: () => Promise<Buffer>,
 ): Promise<{
   live: unknown;
@@ -663,6 +745,16 @@ function sameEntry(a: unknown, b: unknown): boolean {
   return a === b || isDeepStrictEqual(a, b);
 }
 
+/**
+ * Plan how `nextLive` should be written at checkpoint time:
+ * - If no archived segments exist and `nextLive` fits within the active segment
+ *   budget, returns `{ kind: 'monolithic' }` so small scopes stay byte-identical
+ *   to version 2 storage.
+ * - Otherwise, keeps unchanged archived tabs/runtime entries in their immutable
+ *   segments without re-reading or rewriting them, promotes modified/new tabs
+ *   into the active segment, drops dead segments, bounds compaction, and rolls
+ *   overflow cold tabs into new immutable archived segments.
+ */
 export async function planSegmentedLiveIndex(
   nextLive: ChatLiveIndex,
   previousTracking: LiveIndexSegmentTracking | undefined,
@@ -672,6 +764,7 @@ export async function planSegmentedLiveIndex(
   const config = resolveSegmentationOptions(options);
   const existingSegments = previousTracking?.segments ?? [];
 
+  // Fast path: small unsegmented scope stays plain monolithic live-index.json.
   if (
     existingSegments.length === 0 &&
     nextLive.tabs.length <= config.maxActiveTabs
@@ -713,6 +806,7 @@ export async function planSegmentedLiveIndex(
     nextLive.tabs.map((tab) => [tab.id, tab]),
   );
 
+  // Classify each tab and runtime entry as either unchanged-archived or active.
   const unchangedArchivedTabs = new Map<
     string,
     { segmentId: string; tab: object }
@@ -759,6 +853,8 @@ export async function planSegmentedLiveIndex(
       await yieldToEventLoop();
   }
 
+  // Count how many live tabs/runtime entries each existing archived segment
+  // still owns so dead segments can be dropped and fragmented ones compacted.
   const liveCountBySegment = new Map<string, number>();
   for (const { segmentId } of unchangedArchivedTabs.values())
     liveCountBySegment.set(
@@ -778,6 +874,7 @@ export async function planSegmentedLiveIndex(
   for (const segment of existingSegments) {
     const liveCount = liveCountBySegment.get(segment.id) ?? 0;
     if (liveCount === 0) {
+      // 100% dead: drop immediately (file pruned only after publication).
       continue;
     }
     const totalEntries = segment.tabIds.length + segment.runtimeIds.length;
@@ -793,6 +890,9 @@ export async function planSegmentedLiveIndex(
     retainedSegments.push(segment);
   }
 
+  // Move any live entries belonging to compacted segments back into the active
+  // pool so they can either stay active or roll over cleanly into a new compact
+  // segment.
   if (compactedSegmentIds.size > 0) {
     for (const [tabId, entry] of Array.from(unchangedArchivedTabs.entries())) {
       if (!compactedSegmentIds.has(entry.segmentId)) continue;
@@ -808,6 +908,8 @@ export async function planSegmentedLiveIndex(
     }
   }
 
+  // Decide which entries in `activeTabPool` stay hot in `live-index.json` vs
+  // roll over into new immutable archived segments.
   const tabBytes = new Map<string, number>();
   let totalActivePoolBytes = 0;
   for (let i = 0; i < activeTabPool.length; i += 1) {
@@ -824,6 +926,9 @@ export async function planSegmentedLiveIndex(
       await yieldToEventLoop();
   }
 
+  // Runtime entries changed without their tab (an unchanged archived tab, or
+  // no tab at all) also land in the active segment, so they count against its
+  // budget and roll over like cold tabs instead of growing it without bound.
   const orphanRuntime: Array<{
     key: string;
     runtime: ChatRuntimeState;
@@ -836,6 +941,8 @@ export async function planSegmentedLiveIndex(
     totalActivePoolBytes += size;
   }
 
+  // If all archived segments are gone and everything fits in active budget,
+  // collapse cleanly back to monolithic `live-index.json`.
   if (
     retainedSegments.length === 0 &&
     activeTabPool.length <= config.maxActiveTabs &&
@@ -853,6 +960,8 @@ export async function planSegmentedLiveIndex(
   let nextSequence = previousTracking?.nextSequence ?? 1;
 
   if (needsRollover && (activeTabPool.length > 1 || orphanRuntime.length > 0)) {
+    // Keep the currently active tab, recently touched tabs, and newest tabs in
+    // the active segment up to budget (always retaining at least 1 tab).
     const keepIds = new Set<string>();
     let keptBytes = 0;
 
@@ -879,6 +988,8 @@ export async function planSegmentedLiveIndex(
       if (keepIds.size >= config.maxActiveTabs) break;
     }
 
+    // Hot runtime-only entries keep their place while the budget allows,
+    // touched chats first; the rest roll over below.
     const keptOrphans = new Set<string>();
     const orphanOrder = [
       ...orphanRuntime.filter((item) => touchedChatIds.has(item.key)),
@@ -898,6 +1009,7 @@ export async function planSegmentedLiveIndex(
     }
     activeTabs = hotTabs;
 
+    // Partition `coldTabs` into bounded immutable archived segments.
     let chunkTabs: ChatIndexEntry[] = [];
     let chunkRuntime: Array<[string, ChatRuntimeState]> = [];
     let chunkBytes = 0;
@@ -933,6 +1045,7 @@ export async function planSegmentedLiveIndex(
     }
     flushChunk();
 
+    // Cold runtime-only entries get their own bounded segments.
     for (const item of orphanOrder) {
       if (keptOrphans.has(item.key)) continue;
       if (
@@ -948,6 +1061,7 @@ export async function planSegmentedLiveIndex(
     flushChunk();
   }
 
+  // If no segments exist (neither retained nor newly rolled over), stay monolithic.
   if (retainedSegments.length === 0 && newSegments.length === 0) {
     return { kind: 'monolithic' };
   }
@@ -1015,6 +1129,7 @@ export async function planSegmentedLiveIndex(
   };
 }
 
+/** Build the serialized active `live-index.json` object for a segmented plan. */
 export function buildSegmentedLiveIndexObject(
   plan: SegmentedLiveIndexPlan,
   writtenDescriptors: readonly LiveIndexSegmentDescriptor[],
@@ -1043,6 +1158,10 @@ export function buildSegmentedLiveIndexObject(
   return output;
 }
 
+/**
+ * In-process writer for one immutable archived segment (used for sealed
+ * workflow scopes or when off-thread checkpointing is disabled).
+ */
 export async function writeArchivedSegmentInProcess(
   scopeDirectory: string,
   sealing: ChatScopeSealing,
@@ -1099,6 +1218,7 @@ export async function writeArchivedSegmentInProcess(
   };
 }
 
+/** Remove unpublished `.tmp` segment files left by a crash mid-write. */
 export async function removeLiveIndexSegmentTemporaries(
   scopeDirectory: string,
 ): Promise<boolean> {
@@ -1121,6 +1241,11 @@ export async function removeLiveIndexSegmentTemporaries(
   return removed;
 }
 
+/**
+ * Remove segment files no longer referenced by the published `live-index.json`
+ * (and any `.tmp` leftovers). Must ONLY be called after publication completes
+ * and the checkpoint marker is gone (or during recovery with no active marker).
+ */
 export async function pruneUnreferencedLiveIndexSegments(
   scopeDirectory: string,
   referencedSegmentIds: ReadonlySet<string>,

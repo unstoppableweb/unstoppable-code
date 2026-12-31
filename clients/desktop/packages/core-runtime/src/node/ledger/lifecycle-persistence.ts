@@ -1,11 +1,6 @@
 import { readFile, stat } from 'node:fs/promises';
 import type { WorkspaceType } from '@canopy/protocol/workspace-type';
 import { worktreeSavedReferencesOfRow } from '../w5/worktree-storage-keys';
-import type {
-  ArchivedContainerManifest,
-  LedgerHostWorkEntryRow,
-  LedgerHostWorktreeRow,
-} from './host-ports';
 import {
   getArchivedContainerDir,
   getArchivedContainerManifestPath,
@@ -14,6 +9,7 @@ import {
   isArchivedContainerManifest,
   parseWorkEntriesFile,
   readWorkspaceWorktreesUnlocked,
+  type ArchivedContainerManifest,
 } from './host-ports';
 import type {
   LedgerArchivedContainerRead,
@@ -23,6 +19,13 @@ import type {
   LedgerLifecyclePersistence,
 } from './lifecycle';
 
+/*
+ * The Ledger lifecycle's strict readers of the persistence that owns
+ * containers (CAN-9905 LG-3b). They run where that persistence is written:
+ * Electron main, which answers core-daemon's lifecycle read-backs with them
+ * until L6 moves the W5 stores. Imports no Ledger engine module.
+ */
+
 const UNREADABLE_REGISTRY: LedgerContainerRegistryRead = {
   status: 'unreadable',
 };
@@ -30,44 +33,33 @@ const UNREADABLE_ARCHIVE: LedgerArchivedContainerRead = {
   status: 'unreadable',
 };
 
-export type LedgerPersistenceRawFileRead =
-  | { readonly state: 'present'; readonly raw: string }
-  | { readonly state: 'absent' }
-  | { readonly state: 'unreadable' };
-
-export interface LedgerLifecyclePersistenceSources {
-  readonly readWorkspaceIndex: () => Promise<{
-    readonly entries: readonly {
-      readonly id: string;
-      readonly type: WorkspaceType;
-    }[];
-    readonly authority: string;
-  }>;
-  readonly readWorktreesUnlocked: (workspaceId: string) => Promise<{
-    readonly worktrees: readonly LedgerHostWorktreeRow[];
-    readonly authority: string;
-  }>;
-  readonly readWorkEntriesRaw: (
-    parentId: string,
-  ) => Promise<LedgerPersistenceRawFileRead>;
-  readonly parseWorkEntriesFile: (raw: string) => {
-    readonly entries: readonly LedgerHostWorkEntryRow[];
-  };
-  readonly readArchivedContainerManifestRaw: (
-    parentId: string,
-    containerId: string,
-  ) => Promise<LedgerPersistenceRawFileRead>;
-  readonly isArchivedContainerManifest: (
-    value: unknown,
-  ) => value is ArchivedContainerManifest;
-}
-
 function isMissingPath(error: unknown): boolean {
   const code =
     typeof error === 'object' && error !== null && 'code' in error
       ? error.code
       : undefined;
   return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/**
+ * The index through its W5 repository, without its lock (CAN-5478). Only an
+ * `ok` read whose every entry has an id and one type is a proof.
+ */
+async function readDesktopWorkspaceIndex(): Promise<ReadonlyMap<
+  string,
+  WorkspaceType
+> | null> {
+  const { entries, authority } = await getWorkspaceIndexRepository().read();
+  if (authority !== 'ok') return null;
+  const workspaces = new Map<string, WorkspaceType>();
+  for (const entry of entries) {
+    const known = workspaces.get(entry.id);
+    if (!entry.id || (known !== undefined && known !== entry.type)) {
+      return null;
+    }
+    workspaces.set(entry.id, entry.type);
+  }
+  return workspaces;
 }
 
 function registryRead<T extends { readonly createdAt: string }>(
@@ -79,6 +71,7 @@ function registryRead<T extends { readonly createdAt: string }>(
   const idBySavedReference = new Map<string, string>();
   for (const row of rows) {
     for (const savedReference of savedReferencesOfRow(row)) {
+      // Two rows claiming one saved reference leave its incarnation ambiguous.
       if (createdAtById.has(savedReference)) return UNREADABLE_REGISTRY;
       createdAtById.set(savedReference, row.createdAt);
       idBySavedReference.set(savedReference, idOfRow(row));
@@ -90,6 +83,47 @@ function registryRead<T extends { readonly createdAt: string }>(
     idBySavedReference,
     rows: rows.map((row) => ({ id: idOfRow(row), createdAt: row.createdAt })),
   };
+}
+
+/**
+ * Every row of the list, tombstoned ones included, through its W5
+ * repository and without its lock: a lifecycle task inherits its
+ * participant's lock context. A row the list could not read leaves it
+ * unproven.
+ */
+async function readDesktopWorktreeRegistry(
+  workspaceId: string,
+): Promise<LedgerContainerRegistryRead> {
+  const { worktrees, authority } =
+    await readWorkspaceWorktreesUnlocked(workspaceId);
+  if (authority === 'absent') return { status: 'absent' };
+  return authority === 'ok'
+    ? registryRead(worktrees, (row) => row.uuid, worktreeSavedReferencesOfRow)
+    : UNREADABLE_REGISTRY;
+}
+
+async function readDesktopContainerRegistry(
+  registry: LedgerContainerRegistryKind,
+  parentId: string,
+): Promise<LedgerContainerRegistryRead> {
+  if (registry === 'worktrees') return readDesktopWorktreeRegistry(parentId);
+  let raw: string;
+  try {
+    raw = await readFile(getWorkspaceWorkEntriesFilePath(parentId), 'utf8');
+  } catch (error) {
+    return isMissingPath(error) ? { status: 'absent' } : UNREADABLE_REGISTRY;
+  }
+  let rows: readonly { readonly id: string; readonly createdAt: string }[];
+  try {
+    rows = parseWorkEntriesFile(raw).entries;
+  } catch {
+    return UNREADABLE_REGISTRY;
+  }
+  return registryRead(
+    rows,
+    (row) => row.id,
+    (row) => [row.id],
+  );
 }
 
 function toArchivedContainerRecord(
@@ -112,137 +146,52 @@ function toArchivedContainerRecord(
   };
 }
 
-export function createLedgerLifecyclePersistence(
-  sources: LedgerLifecyclePersistenceSources,
-): LedgerLifecyclePersistence {
-  const readWorkspaceIndex = async (): Promise<ReadonlyMap<
-    string,
-    WorkspaceType
-  > | null> => {
-    const { entries, authority } = await sources.readWorkspaceIndex();
-    if (authority !== 'ok') return null;
-    const workspaces = new Map<string, WorkspaceType>();
-    for (const entry of entries) {
-      const known = workspaces.get(entry.id);
-      if (!entry.id || (known !== undefined && known !== entry.type)) {
-        return null;
-      }
-      workspaces.set(entry.id, entry.type);
-    }
-    return workspaces;
-  };
-
-  const readWorktreeRegistry = async (
-    workspaceId: string,
-  ): Promise<LedgerContainerRegistryRead> => {
-    const { worktrees, authority } =
-      await sources.readWorktreesUnlocked(workspaceId);
-    if (authority === 'absent') return { status: 'absent' };
-    return authority === 'ok'
-      ? registryRead(worktrees, (row) => row.uuid, worktreeSavedReferencesOfRow)
-      : UNREADABLE_REGISTRY;
-  };
-
-  const readContainerRegistry = async (
-    registry: LedgerContainerRegistryKind,
-    parentId: string,
-  ): Promise<LedgerContainerRegistryRead> => {
-    if (registry === 'worktrees') return readWorktreeRegistry(parentId);
-    const read = await sources.readWorkEntriesRaw(parentId);
-    if (read.state === 'absent') return { status: 'absent' };
-    if (read.state !== 'present') return UNREADABLE_REGISTRY;
-    let rows: readonly { readonly id: string; readonly createdAt: string }[];
-    try {
-      rows = sources.parseWorkEntriesFile(read.raw).entries;
-    } catch {
-      return UNREADABLE_REGISTRY;
-    }
-    return registryRead(
-      rows,
-      (row) => row.id,
-      (row) => [row.id],
+async function readDesktopArchivedContainer(
+  parentId: string,
+  containerId: string,
+): Promise<LedgerArchivedContainerRead> {
+  try {
+    const info = await stat(getArchivedContainerDir(parentId, containerId));
+    if (!info.isDirectory()) return UNREADABLE_ARCHIVE;
+  } catch (error) {
+    return isMissingPath(error) ? { status: 'absent' } : UNREADABLE_ARCHIVE;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(
+      await readFile(
+        getArchivedContainerManifestPath(parentId, containerId),
+        'utf8',
+      ),
     );
-  };
-
-  const readArchivedContainer = async (
-    parentId: string,
-    containerId: string,
-  ): Promise<LedgerArchivedContainerRead> => {
-    const read = await sources.readArchivedContainerManifestRaw(
-      parentId,
-      containerId,
-    );
-    if (read.state === 'absent') return { status: 'absent' };
-    if (read.state !== 'present') return UNREADABLE_ARCHIVE;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(read.raw);
-    } catch {
-      return UNREADABLE_ARCHIVE;
-    }
-    if (
-      !sources.isArchivedContainerManifest(parsed) ||
-      parsed.id !== containerId ||
-      parsed.projectId !== parentId
-    ) {
-      return UNREADABLE_ARCHIVE;
-    }
-    return { status: 'ok', record: toArchivedContainerRecord(parsed) };
-  };
-
-  return {
-    readWorkspaceIndex,
-    readContainerRegistry,
-    readArchivedContainer,
-  };
+  } catch {
+    // A directory without a readable manifest: a capture or purge in
+    // progress, or damage. Either way it proves nothing.
+    return UNREADABLE_ARCHIVE;
+  }
+  if (
+    !isArchivedContainerManifest(parsed) ||
+    parsed.id !== containerId ||
+    parsed.projectId !== parentId
+  ) {
+    return UNREADABLE_ARCHIVE;
+  }
+  return { status: 'ok', record: toArchivedContainerRecord(parsed) };
 }
 
+/**
+ * Strict readers of `workspaces/index.json`, `worktrees.json`,
+ * `work-entries.json` (the App Advisor's under `app-workspaces/app-advisor/`)
+ * and archived-container manifests.
+ */
 export const DESKTOP_LEDGER_LIFECYCLE_PERSISTENCE: LedgerLifecyclePersistence =
-  createLedgerLifecyclePersistence({
-    readWorkspaceIndex: () => getWorkspaceIndexRepository().read(),
-    readWorktreesUnlocked: (workspaceId) =>
-      readWorkspaceWorktreesUnlocked(workspaceId),
-    readWorkEntriesRaw: async (parentId) => {
-      try {
-        return {
-          state: 'present',
-          raw: await readFile(
-            getWorkspaceWorkEntriesFilePath(parentId),
-            'utf8',
-          ),
-        };
-      } catch (error) {
-        return isMissingPath(error)
-          ? { state: 'absent' }
-          : { state: 'unreadable' };
-      }
-    },
-    parseWorkEntriesFile: (raw) => parseWorkEntriesFile(raw),
-    readArchivedContainerManifestRaw: async (parentId, containerId) => {
-      try {
-        const info = await stat(getArchivedContainerDir(parentId, containerId));
-        if (!info.isDirectory()) return { state: 'unreadable' };
-      } catch (error) {
-        return isMissingPath(error)
-          ? { state: 'absent' }
-          : { state: 'unreadable' };
-      }
-      try {
-        return {
-          state: 'present',
-          raw: await readFile(
-            getArchivedContainerManifestPath(parentId, containerId),
-            'utf8',
-          ),
-        };
-      } catch {
-        return { state: 'unreadable' };
-      }
-    },
-    isArchivedContainerManifest: (value): value is ArchivedContainerManifest =>
-      isArchivedContainerManifest(value),
-  });
+  {
+    readWorkspaceIndex: readDesktopWorkspaceIndex,
+    readContainerRegistry: readDesktopContainerRegistry,
+    readArchivedContainer: readDesktopArchivedContainer,
+  };
 
+/** One strict read the daemon's lifecycle asks of the persistence's writer. */
 export type LedgerLifecycleRead =
   | { readonly read: 'workspaceIndex' }
   | {
@@ -256,6 +205,7 @@ export type LedgerLifecycleRead =
       readonly containerId: string;
     };
 
+/** Answers a read with the readers above, maps as entry lists (JSON). */
 export async function answerLedgerLifecycleRead(
   request: LedgerLifecycleRead,
   persistence: LedgerLifecyclePersistence = DESKTOP_LEDGER_LIFECYCLE_PERSISTENCE,
@@ -290,6 +240,10 @@ export async function answerLedgerLifecycleRead(
 const pairs = (value: unknown): [string, string][] =>
   Array.isArray(value) ? (value as [string, string][]) : [];
 
+/**
+ * The lifecycle's persistence read back from its writer. A read that fails
+ * or cannot be decoded proves nothing: unreadable, or a null index.
+ */
 export function ledgerLifecyclePersistenceReadBack(
   ask: (request: LedgerLifecycleRead) => Promise<unknown>,
 ): LedgerLifecyclePersistence {
@@ -323,6 +277,7 @@ export function ledgerLifecyclePersistenceReadBack(
         .then((value) => value as LedgerArchivedContainerRead | null)
         .catch(() => null);
       if (read?.status === 'absent') return { status: 'absent' };
+      // Only a record of the container asked about proves anything.
       return read?.status === 'ok' &&
         read.record?.id === containerId &&
         read.record.projectId === parentId

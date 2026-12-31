@@ -39,3 +39,7 @@ export function recordRealisticStartupPerformanceEvent(
     ...(details ? { details } : {}),
   });
 }
+
+export function resetRealisticStartupPerformanceEvents(): void {
+  delete globalThis.__CANOPY_PERFORMANCE_REALISTIC_STARTUP_EVENTS__;
+}

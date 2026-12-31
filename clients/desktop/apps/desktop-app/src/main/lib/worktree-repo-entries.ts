@@ -22,6 +22,7 @@ interface WorkspaceRepoEntries {
   entries: WorktreeRepoEntry[];
 }
 
+/** Reads one workspace's normalized manifest. */
 export type WorkspaceConfigReader = (
   workspaceId: string,
 ) => Promise<WorkspaceConfigFile>;
@@ -43,6 +44,7 @@ async function loadWorkspaceWorktreeRepoEntries(
   return enumerateWorkspaceWorktreeRepoEntries(worktreePath, config, signal);
 }
 
+/** A `signal` stops the listing before each later read or Git launch. */
 async function enumerateWorkspaceWorktreeRepoEntries(
   worktreePath: string,
   config: WorkspaceConfigFile,
@@ -68,18 +70,25 @@ async function enumerateWorkspaceWorktreeRepoEntries(
         }
       : isGitRepo,
   );
-  const repoEntries = repositories.map((repository): WorktreeRepoEntry => ({
-    repoId: repository.repoId,
-    repoName:
-      repository.repoId === WORKSPACE_ROOT_REPO_ID
-        ? WORKSPACE_ROOT_REPO_NAME
-        : (repoNameById.get(repository.repoId) ?? repository.repoId),
-    repoPath: repository.rootPath,
-  }));
+  const repoEntries = repositories.map(
+    (repository): WorktreeRepoEntry => ({
+      repoId: repository.repoId,
+      repoName:
+        repository.repoId === WORKSPACE_ROOT_REPO_ID
+          ? WORKSPACE_ROOT_REPO_NAME
+          : (repoNameById.get(repository.repoId) ?? repository.repoId),
+      repoPath: repository.rootPath,
+    }),
+  );
 
   return { config, entries: repoEntries };
 }
 
+/**
+ * `readConfig` defaults to today's manifest read; only the read-cache
+ * readers (CAN-7835) pass their own. Worktree health keeps the default on
+ * purpose: it must agree with the daemon's reader on disk.
+ */
 export async function listWorkspaceWorktreeRepoEntries(
   workspaceId: string,
   worktreePath: string,
@@ -96,6 +105,7 @@ export async function listWorkspaceWorktreeRepoEntries(
   ).entries;
 }
 
+/** Stats phase enumeration uses its own normalized local config, not effective repos. */
 export async function listWorkspaceWorktreeRepoEntriesFromConfig(
   worktreePath: string,
   config: WorkspaceConfigFile,
@@ -104,6 +114,7 @@ export async function listWorkspaceWorktreeRepoEntriesFromConfig(
     .entries;
 }
 
+/** Canonical graph descriptor resolution shared by scheduler and tool builds. */
 export async function resolveWorktreeCodeGraphRepositories(
   workspaceId: string,
   worktreePath: string,

@@ -6,6 +6,17 @@ import {
 } from '../../definitions';
 import { inherentOperationErrorSchema } from '../shared';
 
+/*
+ * The resume queue (CAN-9909, CAN-4708) on core-daemon, its single writer on
+ * macOS, Linux and Windows: `<data>/resume-queue.json` (`resume_queue`).
+ * Electron main loads and saves the version 1 snapshot through these
+ * operations as the launching desktop's proven peer and never reads or writes
+ * the file itself. Callers name chats and pipeline executions by their IDs,
+ * never a path. Both operations are instructions on the usage-limit host
+ * grant (`core.agent.usageLimit.host`); `load` is inherently idempotent.
+ */
+
+/** Only the launching desktop's proven peer holds it. */
 export const CORE_AGENT_RESUME_QUEUE_GRANTS = {
   host: 'core.agent.usageLimit.host',
 } as const;
@@ -23,7 +34,6 @@ export const CORE_AGENT_RESUME_QUEUE_MAX_PROVIDERS = 4;
 const ERROR_CODES = [
   'core.agent.usageLimit.unavailable',
   'core.agent.usageLimit.unreadable',
-  'core.agent.usageLimit.queueFull',
 ] as const;
 
 const IdSchema = z.string().min(1).max(CORE_AGENT_RESUME_QUEUE_MAX_ID);
@@ -49,22 +59,6 @@ export const CoreAgentResumeQueueSuppressedSchema = z.strictObject({
   targetKey: z.string().max(CORE_AGENT_RESUME_QUEUE_MAX_TARGET_KEY),
   interruptionId: z.string().max(CORE_AGENT_RESUME_QUEUE_MAX_INTERRUPTION_ID),
 });
-
-export const CoreAgentResumeQueueItemSchema = z.strictObject({
-  target: CoreAgentResumeQueueTargetSchema,
-  interruptionId: z.string().max(CORE_AGENT_RESUME_QUEUE_MAX_INTERRUPTION_ID),
-  accountProxyConnectionId: IdSchema.optional(),
-  accountProxyDetectedAt: z.number().finite().optional(),
-  title: z.string().max(CORE_AGENT_RESUME_QUEUE_MAX_TITLE),
-  workspaceName: z.string().max(CORE_AGENT_RESUME_QUEUE_MAX_TITLE),
-  providers: z
-    .array(z.enum(['claude', 'codex', 'ollama', 'cursor']))
-    .max(CORE_AGENT_RESUME_QUEUE_MAX_PROVIDERS)
-    .optional(),
-});
-export type CoreAgentResumeQueueItem = z.output<
-  typeof CoreAgentResumeQueueItemSchema
->;
 
 export const CoreAgentResumeQueueEntrySchema = z.strictObject({
   id: IdSchema,
@@ -121,6 +115,9 @@ const common = {
 
 export const CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
+    // A strict read: missing file returns { snapshot: null }; corrupt or
+    // unsupported state fails unavailable with code
+    // `core.agent.usageLimit.unreadable` and never discards the file.
     'core.agent.usageLimit.resumeQueue.load': defineCanopyInstruction({
       ...common,
       idempotency: 'inherent',
@@ -136,30 +133,6 @@ export const CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS =
         snapshot: CoreAgentResumeQueueSnapshotSchema,
       }),
       result: EmptyResultSchema,
-    }),
-    'core.agent.usageLimit.resumeQueue.get': defineCanopyInstruction({
-      ...common,
-      idempotency: 'inherent',
-      params: z.strictObject({}),
-      result: z.strictObject({
-        snapshot: CoreAgentResumeQueueSnapshotSchema,
-      }),
-    }),
-    'core.agent.usageLimit.resumeQueue.enqueue': defineCanopyInstruction({
-      ...common,
-      idempotency: 'none',
-      params: z.strictObject({
-        items: z
-          .array(CoreAgentResumeQueueItemSchema)
-          .max(CORE_AGENT_RESUME_QUEUE_MAX_ENTRIES),
-        automatic: z.boolean().optional(),
-        admissionBlocked: z.boolean().optional(),
-        dispatchingId: IdSchema.optional(),
-      }),
-      result: z.strictObject({
-        snapshot: CoreAgentResumeQueueSnapshotSchema,
-        changed: z.boolean(),
-      }),
     }),
   });
 

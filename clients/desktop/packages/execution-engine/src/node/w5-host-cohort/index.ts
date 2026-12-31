@@ -33,16 +33,33 @@ import {
   type W5ProcessLiveness,
 } from './records';
 
+/*
+ * TRANSITIONAL (CAN-3797 W11): a cross-process cohort of legacy W5 hosts per
+ * canonical data root, so offline maintenance can refuse while any of them
+ * lives. Storage admission stays process-local. Remove when the W5 rows move
+ * to `daemon` and the legacy writers are deleted (CAN-3795 / CAN-3802).
+ * Assumes a local filesystem with ordered directory operations, like the
+ * startup claim.
+ */
+
 export { W5_START_MATCH_WINDOW_MS, type W5HostKind } from './records';
 
 export type W5HostCohortRefusal =
+  /** Registration: a live or unprovable maintenance record. */
   | 'maintenance-held'
+  /** Registration: the private runtime directory is unavailable. */
   | 'runtime-unavailable'
+  /** Backstop: this process runs read-only because it could not register. */
   | 'cohort-unavailable'
+  /** Registration: this process holds maintenance for a root. */
   | 'maintenance-process'
+  /** Backstop under tests: a shared W5 write before registration. */
   | 'unregistered-writer'
+  /** Maintenance: a member is live or unprovable. */
   | 'host-active'
+  /** Maintenance: an earlier record or the member list is unprovable. */
   | 'cohort-ambiguous'
+  /** Maintenance: this host has no qualified maintenance exclusion. */
   | 'platform-unsupported';
 
 const MESSAGES: Record<W5HostCohortRefusal, string> = {
@@ -64,7 +81,9 @@ const MESSAGES: Record<W5HostCohortRefusal, string> = {
 export class W5HostCohortRefusedError extends Error {
   constructor(
     readonly reason: W5HostCohortRefusal,
+    /** The failure behind a `runtime-unavailable` refusal. */
     readonly underlying?: unknown,
+    /** Set when only filesystem write access stopped registration. */
     readonly unwritable?: W5HostCohortUnwritable,
   ) {
     super(MESSAGES[reason]);
@@ -72,6 +91,7 @@ export class W5HostCohortRefusedError extends Error {
   }
 }
 
+/** The path a sandboxed or read-only process could not create or write. */
 export interface W5HostCohortUnwritable {
   readonly path: string;
   readonly code: 'EACCES' | 'EPERM' | 'EROFS';
@@ -79,24 +99,33 @@ export interface W5HostCohortUnwritable {
 
 export type W5HostRegistration =
   | { readonly kind: 'registered' }
+  /** Read-only: every shared W5 write in this process refuses. */
   | ({ readonly kind: 'read-only' } & W5HostCohortUnwritable);
 
+/** Platform supervision's `inspectProcess`, as a plain function. */
 export type W5ProcessInspector = (
   pid: number,
   signal?: AbortSignal,
 ) => Promise<PlatformProcessInspection>;
 
+/** Test seams; production composition passes none. */
 export interface W5HostRegistrationOptions {
   readonly inspect?: W5ProcessInspector;
+  /** Back-off before each retry while maintenance is held. */
   readonly retryDelaysMs?: readonly number[];
   readonly dataRoot: string;
   readonly hostKind: W5HostKind;
   readonly signal?: AbortSignal;
+  /**
+   * CLI only: when write access alone stops registration (a sandbox or a
+   * read-only data folder), continue read-only instead of refusing.
+   */
   readonly readOnlyWhenUnwritable?: boolean;
 }
 
 interface Membership {
   readonly root: string;
+  /** null where registration is a no-op (win32). */
   readonly file: string | null;
 }
 
@@ -109,8 +138,11 @@ const byRequested = new Map<string, Membership>();
 const byCanonical = new Map<string, Membership>();
 const registering = new Map<string, Promise<Membership>>();
 const registeringCanonical = new Map<string, Promise<Membership>>();
+/** Requested and canonical spellings of roots this process reads only. */
 const readOnlyRoots = new Set<string>();
 let maintenanceHolds = 0;
+// Captured at module load, close to process start: a later wall-clock step
+// would move a late estimate outside the `ps` match window.
 const START_ESTIMATE_MS = Math.round(Date.now() - process.uptime() * 1000);
 
 function errorCode(error: unknown): unknown {
@@ -119,6 +151,10 @@ function errorCode(error: unknown): unknown {
     : undefined;
 }
 
+/**
+ * Rethrows a create or write failure, typed; access errors may degrade.
+ * `path` names the directory being created or written into.
+ */
 function refuseCreate(error: unknown, path: string): never {
   if (error instanceof W5HostCohortRefusedError) throw error;
   const code = errorCode(error);
@@ -136,6 +172,10 @@ function isWindows(): boolean {
 }
 
 let hostInspector: Promise<W5ProcessInspector> | undefined;
+/**
+ * Loaded only when a maintenance record exists, which is rare, keeping
+ * core-platform and `ps` off the startup path.
+ */
 function inspectorFor(
   inspect?: W5ProcessInspector,
 ): Promise<W5ProcessInspector> {
@@ -156,6 +196,7 @@ function inspectorFor(
   return hostInspector;
 }
 
+/** Bounded read of a private record; `null` when absent. */
 async function readRecord(path: string): Promise<string | null> {
   try {
     const stat = await lstat(path);
@@ -175,6 +216,7 @@ async function unlinkIfPresent(path: string): Promise<void> {
   }
 }
 
+/** A complete file appears atomically, never replacing one (`EEXIST`). */
 async function publishExclusive(target: string, text: string): Promise<void> {
   const temporary = join(
     dirname(target),
@@ -227,6 +269,11 @@ async function maintenanceLiveness(
   };
 }
 
+/**
+ * Owner and mode only, so startup spawns nothing: a Darwin ACL needs a probe.
+ * Maintenance verifies `runtime` and `hosts` through the platform helper,
+ * ACLs included, before it trusts the member list.
+ */
 async function ensureRuntimeDirectory(path: string): Promise<void> {
   try {
     await ensureW5PrivateRuntimeDirectory(path);
@@ -235,6 +282,10 @@ async function ensureRuntimeDirectory(path: string): Promise<void> {
   }
 }
 
+/**
+ * Checked parent first: a create that fails, and so may degrade to
+ * read-only, only ever happens inside a verified directory.
+ */
 async function prepareRuntime(
   root: string,
 ): Promise<{ runtime: string; hosts: string }> {
@@ -254,6 +305,7 @@ function isProcessAbsent(pid: number): boolean {
   }
 }
 
+/** Off the startup path: only `kill(pid, 0)` → ESRCH proves a member departed. */
 async function pruneDepartedMembers(hosts: string): Promise<void> {
   for (const name of await readdir(hosts)) {
     const temporary = TEMPORARY.exec(name);
@@ -270,6 +322,7 @@ async function pruneDepartedMembers(hosts: string): Promise<void> {
   }
 }
 
+/** Unreadable records refuse; an undecodable one reads as unknown. */
 async function readMaintenanceLiveness(
   runtime: string,
   inspect: W5ProcessInspector | undefined,
@@ -283,6 +336,7 @@ async function readMaintenanceLiveness(
   }
 }
 
+/** True when no maintenance record is live, unknown or unreadable. */
 async function maintenanceClear(
   runtime: string,
   options: W5HostRegistrationOptions,
@@ -295,6 +349,7 @@ async function maintenanceClear(
   return state.kind === 'absent' || state.liveness === 'departed';
 }
 
+/** The back-off before the next attempt, or `maintenance-held`. */
 async function backOff(
   options: W5HostRegistrationOptions,
   attempt: number,
@@ -317,6 +372,7 @@ async function admit(
   });
   for (let attempt = 0; ; attempt += 1) {
     options.signal?.throwIfAborted();
+    // Write intent first; maintenance writes its record before listing us.
     const file = join(paths.hosts, `${randomUUID()}.json`);
     await publishExclusive(file, text).catch((error: unknown) =>
       refuseCreate(error, paths.hosts),
@@ -325,11 +381,13 @@ async function admit(
     try {
       admitted = await maintenanceClear(paths.runtime, options);
     } finally {
+      // Withdrawn before any back-off, so maintenance never waits on us.
       if (!admitted) await unlinkIfPresent(file).catch(() => undefined);
     }
     if (admitted) {
       const membership: Membership = { root, file };
       byCanonical.set(root, membership);
+      // Detached: pruning never delays admission.
       void pruneDepartedMembers(paths.hosts).catch(() => undefined);
       return membership;
     }
@@ -352,6 +410,7 @@ async function register(
   }
   const existing = byCanonical.get(root);
   if (existing) return existing;
+  // Two spellings of one root registering at once share one member file.
   let pending = registeringCanonical.get(root);
   if (!pending) {
     pending = admit(root, options).finally(() =>
@@ -362,6 +421,12 @@ async function register(
   return pending;
 }
 
+/**
+ * The CLI's degraded path. No member file can be written, so the process
+ * only reads: it still refuses while a maintenance record is live, unknown
+ * or unreadable, and the atomic-file backstop refuses its shared writes. Any
+ * `runtime` or `hosts` that exists was verified before the failed create.
+ */
 async function continueReadOnly(
   requested: string,
   unwritable: W5HostCohortUnwritable,
@@ -378,6 +443,11 @@ async function continueReadOnly(
   return { kind: 'read-only', ...unwritable };
 }
 
+/**
+ * Registers this process for `dataRoot` before any W5 call and keeps the
+ * membership until process death (or `leaveW5HostCohortSync`). Idempotent per
+ * canonical root; a no-op on win32, where maintenance refuses instead.
+ */
 export async function registerW5Host(
   options: W5HostRegistrationOptions,
 ): Promise<W5HostRegistration> {
@@ -410,12 +480,20 @@ export async function registerW5Host(
   return { kind: 'registered' };
 }
 
+/**
+ * The atomic-file backstop for shared (`desktop_cli`) W5 writes: the process
+ * must be registered for its own data root. Tests fail; production registers
+ * that root late, which still refuses while maintenance is held. Remove with
+ * the cohort.
+ */
 export async function ensureW5HostMembership(): Promise<void> {
   if (isWindows()) {
     if (maintenanceHolds > 0)
       throw new W5HostCohortRefusedError('maintenance-process');
     return;
   }
+  // Lazy: atomic-file imports this module, and its importers must not load
+  // canopy-paths (or their mocks of it) at module load.
   const { getCanopyDataDir } = await import('../../canopy-paths');
   const requested = resolve(getCanopyDataDir());
   if (byRequested.has(requested)) return;
@@ -425,6 +503,7 @@ export async function ensureW5HostMembership(): Promise<void> {
     byRequested.set(requested, canonical);
     return;
   }
+  // No lazy retry: a read-only process stays read-only.
   if (readOnlyRoots.has(requested) || readOnlyRoots.has(root))
     throw new W5HostCohortRefusedError('cohort-unavailable');
   if (process.env.NODE_ENV === 'test')
@@ -432,6 +511,10 @@ export async function ensureW5HostMembership(): Promise<void> {
   await registerW5Host({ dataRoot: requested, hostKind: 'lazy-writer' });
 }
 
+/**
+ * CLI only, on a natural event-loop exit (`beforeExit`): the drained loop is
+ * the evidence that no W5 I/O is in flight. Electron relies on process death.
+ */
 export function leaveW5HostCohortSync(): void {
   const memberships = Array.from(new Set(byCanonical.values()));
   byCanonical.clear();
@@ -440,25 +523,34 @@ export function leaveW5HostCohortSync(): void {
     if (!file) continue;
     try {
       unlinkSync(file);
-    } catch {}
+    } catch {
+      // A remaining file is pruned once this process is gone.
+    }
   }
 }
 
 export interface W5MaintenanceExclusionOptions {
+  /** Canonical root whose private runtime directory the caller verified. */
   readonly dataRoot: string;
   readonly inspect: W5ProcessInspector;
+  /** Proves `runtime/hosts` private, ACLs included. */
   readonly secureFiles: Pick<PlatformSecureFileServices, 'permissions'>;
   readonly owner: { readonly pid: number; readonly startIdentity: string };
+  /** Offline migration only: coordination plus repeated native cold snapshots. */
   readonly offlineMigration?: () => Promise<void>;
   readonly signal?: AbortSignal;
+  /** Trusted bootstrap only: this process has no running W5 worker yet. */
   readonly allowCurrentHost?: boolean;
 }
 
 export interface W5MaintenanceExclusion {
+  /** True while the record still names this exclusion's token. */
   isHeld(): Promise<boolean>;
+  /** Removes the record if it still names this token; I/O failures throw. */
   release(): Promise<void>;
 }
 
+/** Advisory pre-check only. RX2 rechecks under exclusion; this never prunes. */
 export async function listW5HostPeers(options: {
   readonly dataRoot: string;
   readonly inspect: W5ProcessInspector;
@@ -508,6 +600,7 @@ export async function listW5HostPeers(options: {
   return peers;
 }
 
+/** Read-only offline preflight: reuse the maintenance record and liveness policy. */
 export async function inspectW5MaintenanceOwner(options: {
   readonly dataRoot: string;
   readonly inspect: W5ProcessInspector;
@@ -541,6 +634,7 @@ export async function inspectW5MaintenanceOwner(options: {
   return state.kind === 'present' && state.liveness !== 'departed';
 }
 
+/** Only claim holders write the record, so a departed one may be replaced. */
 async function publishMaintenanceRecord(
   runtime: string,
   text: string,
@@ -567,6 +661,7 @@ async function publishMaintenanceRecord(
   }
 }
 
+/** Prunes proven-departed members; true while any other member may live. */
 async function anyMemberMayLive(
   hosts: string,
   options: W5MaintenanceExclusionOptions,
@@ -577,6 +672,7 @@ async function anyMemberMayLive(
   } catch (error) {
     if (errorCode(error) !== 'ENOENT') throw error;
   }
+  // A list another user could edit proves nothing about its members.
   const listed = entries.filter((name) => !name.startsWith('.'));
   if (listed.length === 0) return false;
   const permission = await options.secureFiles.permissions({
@@ -588,6 +684,7 @@ async function anyMemberMayLive(
   if (permission.state !== 'private')
     throw new W5HostCohortRefusedError('cohort-ambiguous');
   let blocked = false;
+  // Dot names are staging files or OS metadata, never members.
   for (const name of listed) {
     const path = join(hosts, name);
     const text = MEMBER.test(name) ? await readRecord(path) : '';
@@ -608,6 +705,10 @@ async function anyMemberMayLive(
   return blocked;
 }
 
+/**
+ * Call only while holding the startup claim. Never waits. On refusal the
+ * record is already withdrawn; the caller releases the claim.
+ */
 export async function acquireW5MaintenanceExclusion(
   options: W5MaintenanceExclusionOptions,
 ): Promise<W5MaintenanceExclusion> {
@@ -635,6 +736,7 @@ export async function acquireW5MaintenanceExclusion(
     );
   }
   const isHeld = (): Promise<boolean> => names().catch(() => false);
+  // Unlike isHeld, an unreadable record fails the release.
   async function release(): Promise<void> {
     if (await names()) await unlink(recordPath);
   }
@@ -653,6 +755,7 @@ export async function acquireW5MaintenanceExclusion(
     if (!(await isHeld()))
       throw new W5HostCohortRefusedError('cohort-ambiguous');
   } catch (error) {
+    // A record this process cannot remove stays live until it exits.
     await release().catch(() => undefined);
     maintenanceHolds -= 1;
     throw error;

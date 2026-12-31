@@ -26,8 +26,17 @@ import {
   type ArchivedContainerSummary,
 } from './core-archive-list';
 
+/*
+ * CAN-9912: daemon-side instruction handlers for `core.archive.container.update`
+ * and `core.archive.container.restore`. Both stay gated on the
+ * `archived_containers` single-writer ownership flip and #14621 before Electron
+ * main routes writes to them.
+ */
+
+/** The grants a daemon client needs for archive container writes. */
 export const CORE_ARCHIVE_WRITE_CALLER_GRANTS = [ARCHIVE_GRANTS.write] as const;
 
+/** Operation names served by the daemon archive writes module. */
 export const CORE_ARCHIVE_WRITE_OPERATIONS = [
   'core.archive.container.update',
   'core.archive.container.restore',
@@ -58,12 +67,14 @@ export interface CoreArchiveContainerRestoreHostResult {
   readonly branchName?: string;
 }
 
+/** The daemon host backing `core.archive.container.{update,restore}`. */
 export interface CoreArchiveWriteHost {
   setLocked(input: {
     readonly workspaceId: string;
     readonly archiveId: string;
     readonly locked: boolean;
   }): Promise<ArchivedContainerSummary>;
+  /** The project's name, or null when the index has no such project. */
   workspaceName(workspaceId: string): Promise<string | null>;
   restoreArchive(
     input: CoreArchiveContainerRestoreHostInput,
@@ -244,6 +255,11 @@ export function createCoreArchiveWriteHandlers(
   };
 }
 
+/**
+ * `core.archive.container.update` and `core.archive.container.restore` over
+ * `host`, with keyed idempotency replay and parameter/scope validation matching
+ * the desktop protocol contracts.
+ */
 export function createCoreArchiveWriteModule(
   host: CoreArchiveWriteHost,
   options?: {

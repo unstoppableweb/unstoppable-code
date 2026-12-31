@@ -6,6 +6,7 @@ import type {
 
 export const MAX_BYTES = 64 * 1024;
 
+/** The socket's open descriptor; undefined for a pipe handle or once closed. */
 function socketDescriptor(socket: Socket): number | undefined {
   const handle: unknown = Reflect.get(socket, '_handle');
   if (socket.destroyed || typeof handle !== 'object' || handle === null)
@@ -16,6 +17,10 @@ function socketDescriptor(socket: Socket): number | undefined {
     : undefined;
 }
 
+/**
+ * One outstanding read/write per stream; no application-side unbounded queue.
+ * `pipePeer` is the Windows pipe client's identity read after first input (CAN-6986).
+ */
 export function byteStream(
   socket: Socket,
   pipePeer?: () => PlatformPipePeer,

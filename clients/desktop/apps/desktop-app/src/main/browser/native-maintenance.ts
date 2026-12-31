@@ -25,6 +25,7 @@ export interface BrowserVerifiedSite {
   opfsEntries: number;
 }
 export interface BrowserNetworkFence {
+  /** One permanent Session policy listener; maintenance never replaces it. */
   allowControl(contentsId: number): () => void;
 }
 export const SITE_DATA_TYPES = [
@@ -36,6 +37,7 @@ export const SITE_DATA_TYPES = [
   'cache',
 ] satisfies NonNullable<Electron.ClearDataOptions['dataTypes']>;
 
+/** Only origins, never supplied document paths or executable HTML. */
 export function verificationOrigin(value: string): string {
   let parsed: URL;
   try {
@@ -62,7 +64,7 @@ export function verificationOrigin(value: string): string {
     );
   return parsed.origin;
 }
-function bounded<T>(operation: Promise<T>): Promise<T> {
+function bounded<T>(operation: Promise<T>, timeoutMs = 15_000): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
   return Promise.race([
     operation,
@@ -75,12 +77,13 @@ function bounded<T>(operation: Promise<T>): Promise<T> {
               'Storage verification did not finish. The profile remains paused; retry or choose a whole-profile reset.',
             ),
           ),
-        15_000,
+        timeoutMs,
       );
     }),
   ]).finally(() => clearTimeout(timer));
 }
 
+/** Used only while every real view/producer is fenced and closed. Never opens site code. */
 export class BrowserNativeMaintenance {
   private readonly view: WebContentsView;
   readonly contents: WebContents;
@@ -140,6 +143,8 @@ export class BrowserNativeMaintenance {
           : undefined;
       if (typeof context !== 'string' || !context)
         throw new Error('Unknown worker ownership');
+      // Last-client closure stops dedicated/shared workers in the pinned runtime.
+      // Prove termination in this Session before invoking a destructive API.
       await bounded(
         (async (): Promise<void> => {
           while (true) {
@@ -192,6 +197,7 @@ export class BrowserNativeMaintenance {
         'recovery_required',
         'Storage verification is no longer active.',
       );
+    // A per-inspection path prevents an existing cached/SW resource matching the document.
     const segment = `/__browser_profile_verification_${randomUUID()}`;
     const inspectUrl = origin + segment;
     const topUrl = topLevelOrigin + segment;
@@ -339,6 +345,7 @@ export class BrowserNativeMaintenance {
             )
           )
             throw new Error('Incomplete verification');
+          // The browser supplies its public-suffix-aware domain; never approximate it by splitting a hostname.
           const frameTree: unknown =
             await this.contents.debugger.sendCommand('Page.getFrameTree');
           const findDomain = (tree: unknown): string | undefined => {
@@ -359,6 +366,8 @@ export class BrowserNativeMaintenance {
           let registrableDomain = findDomain(
             isProfileRecord(frameTree) ? frameTree.frameTree : undefined,
           );
+          // Out-of-process frames are absent from the parent target's tree.
+          // Read their own CDP session; this still obtains Chromium's domain.
           for (const sessionId of Array.from(childSessions)) {
             if (registrableDomain !== undefined) break;
             const childTree = await send('Page.getFrameTree', {}, sessionId);
@@ -435,12 +444,14 @@ export class BrowserNativeMaintenance {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    // The control never gets a path back to the network if teardown is interrupted.
     if (!this.contents.isDestroyed())
       this.contents.close({ waitForBeforeUnload: false });
     this.disallow();
   }
 }
 
+/** Exact Session ownership comes from the profile adapter, never a caller path. */
 export async function closeProfileSessionViews(native: Session): Promise<void> {
   const owned = webContents
     .getAllWebContents()

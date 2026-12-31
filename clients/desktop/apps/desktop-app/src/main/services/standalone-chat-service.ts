@@ -4,7 +4,10 @@ import { hasChatContinuationSession } from '@canopy/desktop-shared/lib/chat-mode
 import { chatLastMessageRole } from '../lib/chat-last-message-role';
 import { inputDeliveryViews } from '@canopy/desktop-shared/chat-input-delivery';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
-import { queuedMessageWaitingFields } from './chat-queue-service';
+import {
+  getChatQueueService,
+  queuedMessageWaitingFields,
+} from './chat-queue-service';
 import {
   getModelDisplayName,
   COWORK_HOME_WORKTREE_ID,
@@ -39,6 +42,7 @@ import {
   type WorkEntryChatSummaryListItem,
 } from '../lib/cowork-work-entries';
 import { peekRemoteControlProviderAvailability } from '../auth/provider-auth-state';
+import { readChatTabsFile } from '../lib/chat-tabs-reader';
 import {
   getActiveChatIds,
   getActiveSessionInfos,
@@ -47,6 +51,7 @@ import {
 import { projectRemoteControlQuestionStates } from '../lib/remote-control-question-states';
 import { projectRemoteControlLastTurnEnd } from '../lib/remote-control-turn-end';
 import { requestDesktopSessionSnapshotInvalidation } from './desktop-session-snapshot-invalidation';
+import { readChatArchivesFile } from '../lib/chat-archives';
 import { listHistoryChatIds } from '../lib/standalone-history-index';
 import { hasPendingApprovalForChat } from '../approvals/pending-approvals';
 import {
@@ -54,15 +59,15 @@ import {
   scheduledMessageChatKey,
 } from '../automations/service';
 import { notificationSpaceIdFor } from '../lib/space-notification-gate';
+import { getChatStateService } from './chat-state-service';
 import {
-  isSessionChatArchived,
-  readDaemonChatTurns,
-  readSessionChatScope,
-  sessionChatBackgroundTasks,
-  type SessionChatTurn,
-} from './session-chat-scope-reads';
-import { summaryTurnActive } from '@canopy/agent-transcript/lib/background-work';
-import { runningHarnessOf } from '@canopy/agent-transcript/lib/leftover-harness';
+  backgroundTaskCount,
+  summaryTurnActive,
+} from '@canopy/agent-transcript/lib/background-work';
+import {
+  foregroundTurnUserMessageId,
+  type PersistedChatTurnState,
+} from '@canopy/agent-transcript/turn';
 import { CanopyClientError } from '@canopy/core-client';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
@@ -81,21 +86,32 @@ import {
 } from '../canopy-runtime/electron-daemon-connection';
 import { RemoteControlServiceError } from './remote-control-service-error';
 
+/**
+ * A standalone summary's turn fields, from the chat's live session: whether
+ * a turn runs and, for a session that applies setters only from its next
+ * turn, its declaration and the running turn's settings, so a composer can
+ * show a mid-turn change as pending. The canonical turn names the running
+ * turn, which a typed send from another device names to steer it
+ * (CAN-10289).
+ */
 export function standaloneTurnFields(
   session: ChatActiveSessionInfo | undefined,
-  turnActive: boolean,
+  canonicalTurn: PersistedChatTurnState | undefined,
 ): Pick<
   RemoteControlStandaloneChatSummary,
-  'turnActive' | 'settingApplication' | 'turnSettings'
+  'turnActive' | 'settingApplication' | 'turnSettings' | 'runningTurnId'
 > {
+  const turnActive = session?.turnActive === true;
+  const runningTurnId = foregroundTurnUserMessageId(canonicalTurn);
   return {
     turnActive,
     ...(session?.settingApplication
       ? { settingApplication: { ...session.settingApplication } }
       : {}),
-    ...(turnActive && session?.turnActive && session.turnSettings
+    ...(turnActive && session?.turnSettings
       ? { turnSettings: { ...session.turnSettings } }
       : {}),
+    ...(runningTurnId !== undefined ? { runningTurnId } : {}),
   };
 }
 
@@ -118,8 +134,11 @@ async function readStandaloneProjects(
 
 interface ResolvedStandaloneChatTarget {
   workspaceId: string;
+  /** Work entry whose live tabs contain the chat; null when the chat is new. */
   entryId: string | null;
+  /** Work entry whose archive contains the chat; null for live/new chats. */
   archivedInEntryId: string | null;
+  /** Includes retained pre-entry archives that have no owning Work Entry. */
   isArchived: boolean;
 }
 
@@ -127,18 +146,29 @@ async function isLegacyArchivedChat(
   workspaceId: string,
   chatId: string,
 ): Promise<boolean> {
-  const [historyChatIds, archivedAtHome] = await Promise.all([
+  const [historyChatIds, unifiedArchives] = await Promise.all([
     listHistoryChatIds(workspaceId),
-    isSessionChatArchived(workspaceId, COWORK_HOME_WORKTREE_ID, chatId),
+    readChatArchivesFile(workspaceId, COWORK_HOME_WORKTREE_ID),
   ]);
-  return historyChatIds.includes(chatId) || archivedAtHome;
+  return (
+    historyChatIds.includes(chatId) ||
+    unifiedArchives.archived.some((entry) => entry.tab.id === chatId)
+  );
 }
 
+/**
+ * Resolves a portal standalone-chat reference — `(projectId?, chatId)`, no
+ * entry dimension on the wire — to its cowork workspace + work entry. An
+ * explicit workspace id wins; otherwise every cowork workspace is scanned
+ * for the chat when its root is known. Only an unambiguous new chat falls
+ * back to the default workspace with `entryId: null`.
+ */
 export async function resolveStandaloneChatTarget(
   input?: {
     projectId?: string;
     projectLocalId?: string;
     chatId?: string;
+    /** Archive only: the displayed Work Entry; other retained archives are skipped unread. */
     workEntryId?: string;
   },
   options?: { forArchive: boolean },
@@ -205,6 +235,7 @@ export async function resolveStandaloneChatTarget(
   };
 }
 
+/** Mutation-only resolution: no first-match or new-chat fallback. */
 async function resolveStandaloneArchiveTarget(
   input:
     | {
@@ -237,6 +268,8 @@ async function resolveStandaloneArchiveTarget(
     readArchivedContainerChatArchives,
     readArchivedContainerManifestIncludingExpired,
   } = await import('../lib/archived-containers');
+  // A listed archive that is restored, purged or expired before its payload
+  // is read no longer retains any chat, so it cannot be the target.
   const leftRetention = async (
     projectId: string,
     containerId: string,
@@ -258,14 +291,26 @@ async function resolveStandaloneArchiveTarget(
   const matches: ResolvedStandaloneChatTarget[] = [];
   for (const project of scoped) {
     const requestedId = input?.workEntryId;
+    // With the displayed Work Entry named, read only that entry: another
+    // entry's unreadable files must not fail a first archive or a retry.
+    // A transcript archived inside a still-live Work Entry is not a retained
+    // container. Archive that Work Entry through the same authority.
     const liveIds = await listWorkEntryIds(project.id);
     let matchedLiveId: string | null = null;
+    // Set when the named entry is still registered but no longer holds the
+    // chat: either a partial archive (live data cleaned, row removal failed)
+    // or a new entry that reused the ID. Only a retained archive of the same
+    // incarnation (same creation time) may resume; otherwise refuse, so the
+    // deletion can never remove a live replacement.
     let liveIncarnation: string | undefined;
     if (requestedId !== undefined) {
       if (liveIds.includes(requestedId)) {
         if (await workEntryHoldsChat(project.id, requestedId, chatId)) {
           matchedLiveId = requestedId;
         } else {
+          // A row that disappeared between the two reads is no longer live
+          // (a concurrent archive removed it): leave the incarnation unset so
+          // the retained archive can settle the request as already archived.
           liveIncarnation = (
             await listWorkEntries(project.id, { strictRead: true })
           ).find((entry) => entry.id === requestedId)?.createdAt;
@@ -295,6 +340,8 @@ async function resolveStandaloneArchiveTarget(
         manifest.restoredTo !== undefined ||
         !manifest.lockedAt ||
         manifest.originalEntry?.id !== manifest.id ||
+        // Only the requested entry can match: never read (or fail on) an
+        // unrelated retained archive's payload.
         (input?.workEntryId !== undefined && manifest.id !== input.workEntryId)
       )
         continue;
@@ -338,6 +385,11 @@ async function resolveStandaloneArchiveTarget(
   return match;
 }
 
+/**
+ * The single projection of a Work Entry's grouping facts onto its chats. Every
+ * snapshot and delta builder routes through here so a chat's container order,
+ * pin and status can never drift between the two paths.
+ */
 function projectWorkEntryFields(
   entry: WorkEntryChatSummaryListItem,
   projectId: string,
@@ -365,14 +417,22 @@ function projectWorkEntryFields(
   };
 }
 
+/**
+ * CAN-9199 CQ-2c-S: a Work Entry's queue as core-daemon holds it under the
+ * `daemon` route (its rows, and the chats running a queue turn).
+ */
 export interface StandaloneDaemonQueue {
   readonly snapshots: readonly ChatQueueUpdatedEvent[];
   readonly runningChatIds: ReadonlySet<string>;
-  readonly unreadChatIds?: ReadonlySet<string>;
-  readonly turnByChatId?: Readonly<Record<string, SessionChatTurn>>;
-  readonly turnsUnread?: boolean;
 }
 
+/**
+ * CAN-9199 CQ-2c-S: a session that could not be opened or kept (host
+ * identity, data folder, connect, lost connection), or any untyped failure
+ * while opening it, is a typed `unavailable` with a safe message; the host
+ * error stays only as the cause. It retries unless a new attempt would only
+ * repeat it. A daemon refusal stays typed as it was.
+ */
 function typedDaemonQueueReadError(error: unknown, opening: boolean): unknown {
   const reason =
     daemonUnreachableReason(error) ??
@@ -395,6 +455,14 @@ function typedDaemonQueueReadError(error: unknown, opening: boolean): unknown {
   );
 }
 
+/**
+ * CAN-9199 CQ-2c-S: one cowork Work Entry's daemon queue, read on main's
+ * shared read-only chat session: the queued rows in the reader projection
+ * (no host path, whatever grants the daemon gave the session) and then
+ * the chats running a queue turn. `null` under `in_process`; a
+ * failed read throws typed, with no fallback. A cowork scope needs no
+ * legacy standalone alias mapping.
+ */
 export async function readStandaloneDaemonQueue(
   scope: { projectId: string; worktreeId: string },
   options: ChatLiveTurnRouteOptions = {},
@@ -413,6 +481,10 @@ export async function readStandaloneDaemonQueue(
   });
   try {
     const wire = { workspaceId: scope.projectId, worktreeId: scope.worktreeId };
+    // Rows first, then turns, never in parallel: a row that leaves the queue
+    // to start its turn while the rows are read is running by the time the
+    // turns are read. Turns read first (or alongside) could miss it in both
+    // answers and report the chat idle, unlocking its model and harness.
     const full = await client.query('core.chat.queue.snapshot.get', {
       scope: wire,
     });
@@ -424,15 +496,16 @@ export async function readStandaloneDaemonQueue(
       snapshots: readerQueueSnapshots(full)
         .snapshots as unknown as ChatQueueUpdatedEvent[],
       runningChatIds: new Set(runningTurns?.map(({ chatId }) => chatId)),
-      ...(full.unreadChatIds && {
-        unreadChatIds: new Set(full.unreadChatIds),
-      }),
     };
   } catch (error) {
     throw typedDaemonQueueReadError(error, false);
   }
 }
 
+/**
+ * Build the summary for a single standalone/cowork chat tab. Shared by the
+ * snapshot list and the compact Work Entry listing so the two never drift.
+ */
 function buildStandaloneChatSummary(
   projectId: string,
   projectName: string,
@@ -446,30 +519,39 @@ function buildStandaloneChatSummary(
     includeDelivery?: boolean;
     lastMessageAt?: string;
     workEntry?: WorkEntryChatSummaryListItem;
+    /** The Work Entry's file-backed questions; omit for streaming updates. */
     pendingQuestions?: readonly PersistedPendingQuestion[];
+    /** The Work Entry's daemon queue; main's own queue is not read. */
     daemonQueue?: StandaloneDaemonQueue;
   },
 ): RemoteControlStandaloneChatSummary {
   const workEntryId = options?.workEntry?.entryId;
   const daemonQueue = options?.daemonQueue;
-  const turn = daemonQueue?.turnByChatId?.[tab.id];
-  const showTurnFacts = workEntryId !== undefined && daemonQueue !== undefined;
-  const runsInDaemon =
-    workEntryId !== undefined &&
-    daemonQueue?.runningChatIds.has(tab.id) === true;
+  // The canonical turn decides, as for worktree chats (turn-state phase 41b).
+  const chatState = getChatStateService();
+  const canonicalTurn =
+    workEntryId !== undefined
+      ? chatState.getTurnState({
+          projectId,
+          worktreeId: workEntryId,
+          chatId: tab.id,
+        })
+      : undefined;
   const hasActiveChat =
-    options?.hasActiveChat === undefined && turn === undefined
+    options?.hasActiveChat === undefined && canonicalTurn === undefined
       ? undefined
       : summaryTurnActive(
-          options?.hasActiveChat === true || runsInDaemon,
-          turn?.phase,
+          options?.hasActiveChat === true ||
+            (workEntryId !== undefined &&
+              (daemonQueue
+                ? daemonQueue.runningChatIds.has(tab.id)
+                : getChatQueueService().isTurnActive({
+                    projectId,
+                    worktreeId: workEntryId,
+                    chatId: tab.id,
+                  }))),
+          canonicalTurn?.phase,
         );
-  const session =
-    workEntryId !== undefined
-      ? getActiveSessionInfos(projectId, workEntryId).find(
-          ({ chatId }) => chatId === tab.id,
-        )
-      : undefined;
   const lastTurnEnd = projectRemoteControlLastTurnEnd(tab);
   const lastMessageAt = tab.transcript
     ? tab.transcript.lastMessageAt
@@ -484,7 +566,10 @@ function buildStandaloneChatSummary(
     ? getSession(projectId, workEntryId, tab.id)?.getSteeringCapabilities?.()
     : undefined;
   const queueSnapshot = workEntryId
-    ? daemonQueue?.snapshots.find((snapshot) => snapshot.chatId === tab.id)
+    ? (
+        daemonQueue?.snapshots ??
+        getChatQueueService().getWorktreeSnapshots(projectId, workEntryId)
+      ).find((snapshot) => snapshot.chatId === tab.id)
     : undefined;
   const queuedMessages = queueSnapshot
     ? queueSnapshot.queue.map((message) => ({
@@ -503,7 +588,6 @@ function buildStandaloneChatSummary(
         ...(message.retryBlockedReason
           ? { retryBlockedReason: message.retryBlockedReason }
           : {}),
-        ...(message.heldUntilRetry ? { heldUntilRetry: true as const } : {}),
         ...(message.editLocked ? { editLocked: true } : {}),
         ...(message.canSteer === true ? { canSteer: true } : {}),
         ...(message.agentSent ? { agentSent: message.agentSent } : {}),
@@ -511,6 +595,7 @@ function buildStandaloneChatSummary(
           ? { steerBlockedByCapabilityChange: true }
           : {}),
         ...queuedMessageWaitingFields(message),
+        // A daemon row in the reader projection carries only the flag.
         ...((message as { hasAttachments?: boolean }).hasAttachments ||
         message.attachmentPaths?.length ||
         message.fileReferences?.length ||
@@ -519,9 +604,11 @@ function buildStandaloneChatSummary(
           : {}),
       }))
     : [];
-  const queueUnread = daemonQueue?.unreadChatIds?.has(tab.id) === true;
   return {
-    ...(queueUnread ? {} : { queuedMessages }),
+    // Remote Control shows a Cowork chat's queue from this row alone
+    // (CAN-9939), so even a compact row carries it. Only the delivery ledger
+    // needs the full tab.
+    queuedMessages,
     steeringCapabilities: capabilities,
     ...(options?.includeDelivery === false
       ? {}
@@ -548,15 +635,20 @@ function buildStandaloneChatSummary(
         : tab.createdAt),
     lastMessageRole: chatLastMessageRole(tab),
     createdAt: tab.createdAt,
+    // Live tabs in `chat-tabs.json` are never archived; archived
+    // chats live in a separate `standalone-chat/{projectId}/history/`
+    // tree projected through a different service. Surface `false`
+    // here so the wire shape stays deterministic.
     archived: false,
     ...(hasActiveChat !== undefined ? { hasActiveChat } : {}),
-    ...(showTurnFacts && workEntryId !== undefined
+    ...(canonicalTurn && workEntryId !== undefined
       ? {
           awaitingApproval: hasPendingApprovalForChat({
             projectId,
             worktreeId: workEntryId,
             chatId: tab.id,
           }),
+          // Omitted when the index is unknown, rather than reported as 0.
           ...(options?.scheduledMessagesIndex
             ? {
                 scheduledMessages: options.scheduledMessagesIndex.get(
@@ -568,9 +660,10 @@ function buildStandaloneChatSummary(
                 ) ?? { count: 0 },
               }
             : {}),
-          ...(turn
-            ? { backgroundTasks: sessionChatBackgroundTasks(turn) }
-            : {}),
+          backgroundTasks: backgroundTaskCount(
+            canonicalTurn.background.managed,
+            canonicalTurn.background.native,
+          ),
         }
       : {}),
     hasUnread: tab.unread === true,
@@ -593,7 +686,7 @@ function buildStandaloneChatSummary(
           },
         }
       : {}),
-    executionHarness: runningHarnessOf(tab),
+    executionHarness: tab.executionHarness,
     ...(tab.claudeConnectorAvailability
       ? { claudeConnectorAvailability: tab.claudeConnectorAvailability }
       : {}),
@@ -603,10 +696,13 @@ function buildStandaloneChatSummary(
         tab.transcript?.committedMessageCount ??
         tab.messages.length) > 0 ||
       queuedMessages.length > 0 ||
-      queueUnread ||
       options?.hasActiveChat === true,
 
+    // Projected composer state (CAN-1219) so the portal's standalone model
+    // picker seeds from and reconciles against the desktop.
     model: tab.model,
+    // Bot projects' catalogs leave Antigravity out, so their pickers get no
+    // Antigravity setup reason either.
     providerAvailability: peekRemoteControlProviderAvailability({
       antigravity: !isBotProjectId(projectId),
     }),
@@ -615,11 +711,10 @@ function buildStandaloneChatSummary(
       options?.deferredToolsAllowed ?? tab.deferredToolsAllowed,
     ...(workEntryId !== undefined
       ? standaloneTurnFields(
-          session,
-          summaryTurnActive(
-            session?.turnActive === true || runsInDaemon,
-            turn?.phase,
+          getActiveSessionInfos(projectId, workEntryId).find(
+            (session) => session.chatId === tab.id,
           ),
+          canonicalTurn,
         )
       : {}),
     ...(lastTurnEnd ? { lastTurnEnd } : {}),
@@ -642,7 +737,7 @@ function buildCompactStandaloneChatSummary(
   scheduledMessagesIndex:
     | ReadonlyMap<string, RemoteControlChatScheduledMessages>
     | undefined,
-  daemonQueue: StandaloneDaemonQueue,
+  daemonQueue: StandaloneDaemonQueue | undefined,
 ): RemoteControlStandaloneChatSummary {
   const { pluginSelectionsDetail, ...summary } = buildStandaloneChatSummary(
     projectId,
@@ -657,26 +752,28 @@ function buildCompactStandaloneChatSummary(
       messages: [],
       providerType: chat.providerType,
       executionHarness: chat.executionHarness,
-      executionHarnessExplicitlyChosen:
-        chat.executionHarnessExplicitlyChosen ?? true,
       claudeConnectorAvailability: chat.claudeConnectorAvailability,
       model: chat.model,
       unread: chat.unread,
       pluginSelections: chat.pluginSelections,
     },
     {
+      // CAN-9199 CQ-2c-S: under the `daemon` route the turn runs there.
       hasActiveChat:
         getActiveChatIds(projectId, entry.entryId).includes(chat.id) ||
-        daemonQueue.runningChatIds.has(chat.id) ||
-        daemonQueue.turnsUnread === true,
+        daemonQueue?.runningChatIds.has(chat.id) === true,
       lastMessageAt: chat.lastMessageAt,
       workEntry: entry,
       includeDelivery: false,
       scheduledMessagesIndex,
-      daemonQueue,
+      ...(daemonQueue ? { daemonQueue } : {}),
     },
   );
+  // Compact entries do not retain this policy. Omit the unknown value so a
+  // Work Entry refresh cannot overwrite a policy verified from the full tab.
   delete summary.deferredToolsAllowed;
+  // An unopened version 1 scope's summary can lack selections. They stay
+  // unknown, never a verified empty set; opening the chat projects its tab.
   return chat.pluginSelections
     ? {
         ...summary,
@@ -688,7 +785,9 @@ function buildCompactStandaloneChatSummary(
 
 export async function listStandaloneChats(options?: {
   strict?: boolean;
+  /** Share session discovery without putting provisioning inside its view. */
   sidebarSnapshot?: SidebarItemsSnapshot;
+  /** Authorized visible parents for a complete Activity inventory. */
   projectIds?: readonly string[];
 }): Promise<RemoteControlStandaloneChatSummary[]> {
   const projects = await readStandaloneProjects(
@@ -699,6 +798,9 @@ export async function listStandaloneChats(options?: {
   const summaries: RemoteControlStandaloneChatSummary[] = [];
   const scheduledMessagesIndex =
     await getAutomationsService().getScheduledMessagesIndex();
+  // The desktop shell needs chat metadata, not transcript bodies. The Work
+  // Entry registry's write-through summaries keep this startup projection
+  // proportional to chat count rather than transcript bytes.
   for (const project of projects) {
     if (options?.projectIds && !options.projectIds.includes(project.id))
       continue;
@@ -707,54 +809,26 @@ export async function listStandaloneChats(options?: {
       : await listWorkEntryChatSummaries(project.id);
     for (const entry of entries) {
       if (entry.chats.length === 0) continue;
-      const queue = await readStandaloneDaemonQueue({
-        projectId: project.id,
-        worktreeId: entry.entryId,
-      });
-      if (!queue) throw new Error('The daemon serves no chat queue now');
-      const complete = options?.projectIds !== undefined;
-      const scope = complete
-        ? await readSessionChatScope(project.id, entry.entryId, undefined, {
-            askOnce: true,
-          }).catch(() => undefined)
-        : undefined;
-      const turnByChatId =
-        scope?.daemon?.turnByChatId ??
-        (await readDaemonChatTurns(project.id, entry.entryId).catch(
-          () => undefined,
-        ));
-      const daemonQueue = {
-        ...queue,
-        ...(turnByChatId ? { turnByChatId } : { turnsUnread: true }),
-      };
-      const tabs =
-        complete && scope
-          ? new Map(scope.tabsFile.tabs.map((tab) => [tab.id, tab]))
-          : undefined;
+      // CAN-9199 CQ-2c-S: under the `daemon` route core-daemon owns this
+      // queue. A failed read fails the snapshot, never an empty queue.
+      const daemonQueue =
+        (await readStandaloneDaemonQueue({
+          projectId: project.id,
+          worktreeId: entry.entryId,
+        })) ?? undefined;
       for (const chat of entry.chats) {
-        const summary = buildCompactStandaloneChatSummary(
-          project.id,
-          project.name,
-          entry,
-          chat,
-          scheduledMessagesIndex,
-          daemonQueue,
-        );
-        if (tabs && scope) {
-          const tab = tabs.get(chat.id);
-          summaries.push({
-            ...summary,
-            ...(tab
-              ? { lastTurnEnd: projectRemoteControlLastTurnEnd(tab) }
-              : {}),
-            pendingQuestions: projectRemoteControlQuestionStates(
-              chat.id,
-              scope.tabsFile.pendingQuestions ?? [],
+        summaries.push(
+          await withLiveSessionQuestions(
+            buildCompactStandaloneChatSummary(
+              project.id,
+              project.name,
+              entry,
+              chat,
+              scheduledMessagesIndex,
+              daemonQueue,
             ),
-          });
-        } else {
-          summaries.push(await withLiveSessionQuestions(summary));
-        }
+          ),
+        );
       }
     }
   }
@@ -834,16 +908,23 @@ export function projectStandaloneChatSnapshot(
   };
 }
 
+/**
+ * Add one chat's AskUserQuestion state and latest turn end, read from its Work
+ * Entry's tabs file. Registry summaries lack both, so only chats with a live session and a
+ * snapshot that targets one chat pay for the read. A failed read throws:
+ * cached payloads are replaced whole, so publishing without the questions
+ * would erase one that is still awaited. Delta publishers skip that update,
+ * and a snapshot fails so it can be retried.
+ */
 export async function withStandalonePendingQuestions(
   chat: RemoteControlStandaloneChatSummary,
 ): Promise<RemoteControlStandaloneChatSummary> {
   if (chat.workEntryId === undefined || chat.pendingQuestions !== undefined)
     return chat;
-  const { tabsFile } = await readSessionChatScope(
+  const tabsFile = await readChatTabsFile(
     chat.projectLocalId,
     chat.workEntryId,
     { chatIds: [chat.chatId], pageOnly: true },
-    { askOnce: true },
   );
   const tab = tabsFile.tabs.find((candidate) => candidate.id === chat.chatId);
   const lastTurnEnd = tab ? projectRemoteControlLastTurnEnd(tab) : undefined;
@@ -857,6 +938,12 @@ export async function withStandalonePendingQuestions(
   };
 }
 
+/**
+ * An awaited question lives in its chat's session, which pauses its turn
+ * (`turnActive: false`) while it waits. So every summary of a chat with a
+ * live session carries its questions: payloads replace cached ones whole, and
+ * one without them would drop a question that is still awaited.
+ */
 async function withLiveSessionQuestions(
   chat: RemoteControlStandaloneChatSummary,
 ): Promise<RemoteControlStandaloneChatSummary> {
@@ -868,18 +955,27 @@ async function withLiveSessionQuestions(
   return hasLiveSession ? withStandalonePendingQuestions(chat) : chat;
 }
 
+/**
+ * Stale the desktop session snapshot after a Work Entry's container title or
+ * primary chat changes, so its sibling chats are re-read.
+ */
 export function emitStandaloneWorkEntrySummary(): void {
   requestDesktopSessionSnapshotInvalidation(
     'standalone-chat.work-entry-summary',
   );
 }
 
+/**
+ * Stale the desktop session snapshot after a cowork workspace's Work Entry
+ * list changes. A reorder rewrites every Work Entry's registry index at once.
+ */
 export function emitStandaloneWorkspaceWorkEntrySummaries(): void {
   requestDesktopSessionSnapshotInvalidation(
     'standalone-chat.workspace-summaries',
   );
 }
 
+/** Stale the desktop session snapshot after cowork chats are removed. */
 export function emitStandaloneChatRemovals(): void {
   requestDesktopSessionSnapshotInvalidation('standalone-chat.removals');
 }

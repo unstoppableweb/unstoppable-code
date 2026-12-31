@@ -18,6 +18,7 @@ function deniedKeys(usage: unknown): UsageDataKey[] {
   );
 }
 
+/** Record revocations before any primary-save bookkeeping can fail. */
 export async function recordUsageDataRevocations(
   journal: ConsentJournal,
   usage: unknown,
@@ -42,6 +43,7 @@ function parseDocument(
   return { ...parsed, preferences: parsed.preferences };
 }
 
+/** Write-ahead revocations survive a failed primary save and last-good recovery. */
 export function withUsageDataConsentJournal(
   document: PreferencesDocument,
   journal: ConsentJournal,
@@ -52,6 +54,7 @@ export function withUsageDataConsentJournal(
       const text = await document
         .readText(slot)
         .catch(async (error: unknown): Promise<string> => {
+          // A retained revocation is existing consent state, not a fresh profile.
           if (
             slot === 'primary' &&
             isRecord(error) &&
@@ -67,6 +70,8 @@ export function withUsageDataConsentJournal(
       if (slot === 'generation') return text;
       const denied = await journal.read();
       if (!denied.length) return text;
+      // Keep malformed bytes as a parse failure owned by the repository, so
+      // its normal recovery can still use a current last-good document.
       let parsed: ReturnType<typeof parseDocument>;
       try {
         parsed = parseDocument(text);
@@ -92,6 +97,7 @@ export function withUsageDataConsentJournal(
         preferences.usageData,
       );
       await document.install(slot, content);
+      // Never lift a revocation before the allowing primary is durable.
       if (pending.some((key) => !denied.includes(key)))
         await journal.write(denied);
     },

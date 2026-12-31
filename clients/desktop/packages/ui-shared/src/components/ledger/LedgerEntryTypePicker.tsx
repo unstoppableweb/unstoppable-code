@@ -22,10 +22,16 @@ export interface LedgerEntryTypePickerProps {
   value: LedgerPublicEntryType;
   onChange: (type: LedgerPublicEntryType) => void;
   disabled?: boolean;
+  /** The trigger's ID, which the form's visible label activates. */
   id?: string;
+  /** The visible label; the trigger reads as that label, then the value. */
   labelId: string;
 }
 
+/**
+ * Chooses a new entry's type inside the entry form. A picker rather than a
+ * native select so each type keeps its glyph, in the field and in the menu.
+ */
 export function LedgerEntryTypePicker({
   value,
   onChange,

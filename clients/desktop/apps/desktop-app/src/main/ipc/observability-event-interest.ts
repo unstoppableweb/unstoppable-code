@@ -1,5 +1,6 @@
 import type { ChatInterestDeclaration } from '@canopy/desktop-shared/types';
 
+/** Whether one receiver opted out of audit-entry updates. */
 export function shouldDropObservabilityEvent(
   declaration: ChatInterestDeclaration | undefined,
   message: unknown,

@@ -18,6 +18,7 @@ export default defineConfig({
     fs: {
       allow: [repoRoot],
     },
+    // Build output, specs, and Playwright artifacts never affect the lab.
     watch: {
       ignored: [
         '**/out/**',
@@ -25,6 +26,7 @@ export default defineConfig({
         '**/.playwright/**',
         '**/tests/**',
         '**/apps/web/**',
+        // build:e2e restages the PDF worker assets here on every build.
         '**/public/**',
       ],
     },

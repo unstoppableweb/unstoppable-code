@@ -5,6 +5,11 @@ import type { SettingsPageProps } from '../pages/page-props';
 import { TeamPage } from './team-page';
 import { teamPagePropsFromData } from './team-page-props';
 
+/**
+ * `/organization/[orgId]/statistics`: the organization usage and cost
+ * dashboard. The tab gates its own content on the viewer's
+ * `canViewUsageStats`.
+ */
 export function OrganizationStatisticsPage({
   page,
 }: SettingsPageProps<'organization.statistics'>): JSX.Element {

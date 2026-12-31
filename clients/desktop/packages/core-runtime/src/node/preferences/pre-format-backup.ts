@@ -10,14 +10,30 @@ import { PREFERENCES_BACKUPS_FOLDER, PREFERENCES_FAMILY_FILES } from './family';
 import { backupPreferences } from './preferences-backup';
 import { PREFERENCES_FLIP_ENVELOPE_VERSION } from './silent-restore';
 
+/*
+ * The copy of the preferences family taken before a build first saves it at
+ * envelope version 2 while Electron main still writes it (CAN-8422). One
+ * copy, under its own name in the backups folder, never replaced and never
+ * deleted by this release: the rotating `preferences.backup-*` prune and the
+ * owner flip's `discardUncitedCopies` match neither its folder nor its name.
+ * Its record is not persisted; `namespace-backup.json` is the owner flip's.
+ */
+
+/** `pre-format-v2-<stamp>-<random>`, directly under the backups folder. */
 export const PRE_FORMAT_V2_COPY = /^pre-format-v2-\d{8}T\d{9}Z-[0-9a-f]{8}$/;
 
+/**
+ * The same copy while it is taken. It gets its final name only once it is
+ * verified, so a copy cut short by a crash is never taken for a finished one.
+ */
 const PRE_FORMAT_V2_STAGING_PREFIX = 'pre-format-v2-staging-';
 const PRE_FORMAT_V2_STAGING =
   /^pre-format-v2-staging-\d{8}T\d{9}Z-[0-9a-f]{8}$/;
+/** A staging folder a crash left, or the restore-test scratch beside it. */
 const PRE_FORMAT_V2_LEFTOVER =
   /^pre-format-v2-staging-\d{8}T\d{9}Z-[0-9a-f]{8}(\.restore-test-[0-9a-f-]{36})?$/;
 
+/** Trusted host proof for this copy: only its own names under the data root. */
 export function isPreFormatV2CopyPath(dataRootRelativePath: string): boolean {
   const name = posix.basename(dataRootRelativePath);
   return (
@@ -28,15 +44,21 @@ export function isPreFormatV2CopyPath(dataRootRelativePath: string): boolean {
 
 export interface PreFormatV2BackupOptions {
   readonly dataRoot: string;
+  /** The host's folder flush; any answer but `flushed` fails the copy. */
   readonly syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>;
+  /** Host fact: a file flush needs a handle opened for writing (Windows). */
   readonly flushRequiresWriteHandle: boolean;
+  /** Trusted host proof that a path is outside every checkout. */
   readonly isOutsideCheckouts: (dataRootRelativePath: string) => boolean;
+  /** Trusted composition only; defaults to the compiled ownership rows. */
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly clock?: () => number;
 }
 
 export type PreFormatV2BackupOutcome =
+  /** An earlier save already took the copy. */
   | { readonly kind: 'kept'; readonly backupPath: string }
+  /** The primary is already version 2, or nothing is stored to convert. */
   | { readonly kind: 'not-needed'; readonly reason: 'version-2' | 'fresh' }
   | { readonly kind: 'taken'; readonly backupPath: string }
   | { readonly kind: 'failed'; readonly error: unknown };
@@ -54,6 +76,7 @@ async function backupNames(dataRoot: string): Promise<string[]> {
   }
 }
 
+/** Clears what a copy cut short left, then finds the finished copy, if any. */
 async function existingCopy(dataRoot: string): Promise<string | undefined> {
   const names = await backupNames(dataRoot);
   for (const leftover of names)
@@ -99,6 +122,12 @@ async function hasFamilyFile(dataRoot: string): Promise<boolean> {
   return false;
 }
 
+/**
+ * Takes the pre-format-v2 copy unless one exists, the stored primary is
+ * already version 2, or no family file is stored. Call it with the family's
+ * writer stopped, inside a save before the generation record moves. Never
+ * throws: a failure is returned, and the caller's save goes on.
+ */
 export async function backUpBeforeFormatV2(
   options: PreFormatV2BackupOptions,
 ): Promise<PreFormatV2BackupOutcome> {

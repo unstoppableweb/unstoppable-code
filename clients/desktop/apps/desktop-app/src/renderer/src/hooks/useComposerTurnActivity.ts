@@ -14,13 +14,26 @@ import {
 } from '@/stores/chat/turn-confirmation';
 
 export interface ComposerTurnActivityState {
+  /** What the composer shows: canonical runtime plus a pending send. */
   activity: ComposerTurnActivity;
+  /** An awaited read of this chat's canonical runtime from main. */
   confirmTurn: () => Promise<CanonicalTurnConfirmation>;
+  /**
+   * True only when a fresh read finds the chat running the turn the renderer
+   * shows as active (any active turn when the renderer knows none). A failed
+   * or unknown read answers false.
+   */
   confirmStuckTurn: () => Promise<boolean>;
 }
 
 const UNKNOWN_TURN: CanonicalTurnConfirmation = { state: 'unknown' };
 
+/**
+ * The composer's turn activity for one chat. Canonical runtime decides; a
+ * pending sending lease counts until its deadline, and the hook re-renders
+ * at that deadline. `status` is the tab's own status, used only when the
+ * chat has no canonical runtime entry.
+ */
 export function useComposerTurnActivity(
   target: ChatRenderTarget | null,
   status: ChatTab['status'] | undefined,
@@ -29,15 +42,10 @@ export function useComposerTurnActivity(
     target,
     (entry) => entry.tab?.sendingLease,
   );
-  const runtimeStatus = useChatTabRenderState(
-    target,
-    (entry) => entry.runtime?.status,
-  );
-  const activeTurnId = useChatTabRenderState(
-    target,
-    (entry) => entry.runtime?.activeTurn?.userMessageId,
-  );
+  const runtime = useChatTabRenderState(target, (entry) => entry.runtime);
 
+  // Advanced only at a pending lease's deadline, so a lease issued later is
+  // always compared against an earlier time and reads as sending.
   const [now, setNow] = useState(() => Date.now());
   const leaseDeadline =
     sendingLease?.state === 'pending' ? sendingLease.deadline : undefined;
@@ -52,14 +60,14 @@ export function useComposerTurnActivity(
 
   const activity = composerTurnActivity(
     { status: status ?? 'idle', sendingLease },
-    runtimeStatus === undefined ? undefined : { status: runtimeStatus },
+    runtime,
     now,
   );
 
   const activeTurnIdRef = useRef<string | undefined>(undefined);
   useEffect(() => {
-    activeTurnIdRef.current = activeTurnId;
-  }, [activeTurnId]);
+    activeTurnIdRef.current = runtime?.activeTurn?.userMessageId;
+  }, [runtime]);
 
   const projectId = target?.projectId;
   const worktreeId = target?.worktreeId;

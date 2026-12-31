@@ -8,8 +8,22 @@ import {
   type ClaudeWorkerPluginResolution,
 } from './types';
 
+/*
+ * Plugins for daemon Claude workers (CAN-9909 B3a). Resolving them belongs to
+ * the plugins lane (B3b); B3a only fixes the seam. The default port refuses,
+ * so a worker launches with no plugins and no plugin MCP entries, and every
+ * answer reaches the launch through mergeWorkerPluginLaunch, the one place it
+ * touches the settings JSON and the 0600 MCP config.
+ */
+
+/** The refusal reason of the default plugin port. */
 export const CLAUDE_WORKER_PLUGINS_NOT_ADMITTED = 'plugins-not-admitted';
 
+/**
+ * The default plugin port: refuses every launch, logs the first refusal
+ * through [log] and never throws. It reads no plugin folder, marketplace cache
+ * or catalog. A host makes one per process.
+ */
 export function createRefusingClaudeWorkerPluginPort(
   log: (message: string) => void,
 ): ClaudeWorkerPluginPort {
@@ -22,7 +36,9 @@ export function createRefusingClaudeWorkerPluginPort(
           log(
             'Claude worker plugins are not admitted yet; workers launch without plugins.',
           );
-        } catch {}
+        } catch {
+          // A failing log sink never fails a launch.
+        }
       }
       return Promise.resolve({
         ok: false,
@@ -43,13 +59,27 @@ export interface WorkerPluginLaunchMerge {
 }
 
 export interface WorkerPluginMergeOptions {
+  /** MCP entry names no plugin may take (the launch's own bearer entry). */
   readonly reservedServerNames: readonly string[];
+  /**
+   * Env names a plugin MCP server never receives: every branded spelling of
+   * the hook token's and of the launch's own keys.
+   */
   readonly withheldEnvNames: readonly string[];
+  /** The launch's platform: a Windows stdio command must be absolute. */
   readonly platform: ClaudeLaunchPlatform;
 }
 
+/** Keys that would reach an object's prototype instead of naming a server. */
 const PROTOTYPE_KEYS = ['__proto__', 'constructor', 'prototype'];
 
+/*
+ * The worker env allowlist's boundary, applied to a plugin server's env: a
+ * plugin never sets a name that steers Claude, a loader, TLS or a proxy, nor
+ * one the worker allowlist itself governs (the OS basics, Windows' pinned
+ * shell names, RTK, GitHub). Its server-specific keys (an API key, a level)
+ * pass; they reach that MCP server's process only, never the worker's env.
+ */
 const PLUGIN_ENV_DENIED_PREFIXES = [
   'CLAUDE_',
   'ANTHROPIC_',
@@ -65,6 +95,9 @@ const PLUGIN_ENV_DENIED_PREFIXES = [
   'RTK_',
   'LC_',
   'XDG_',
+  // Interpreter and runtime startup hooks: each loads code before the
+  // server's own (RUBYOPT -r, PERL5OPT -M, PYTHONSTARTUP, JAVA_TOOL_OPTIONS
+  // -javaagent, DOTNET_STARTUP_HOOKS, a CLR profiler).
   'RUBY',
   'GEM_',
   'BUNDLE_',
@@ -128,10 +161,12 @@ const PLUGIN_ENV_DENIED_NAMES = new Set([
   'NODEFAULTCURRENTDIRECTORYINEXEPATH',
 ]);
 
+/** A portable env name; anything else (an `=`, a space) is never passed. */
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}$/;
 const MAX_FIELD_LENGTH = 32_768;
 
+/** A plugin stdio server's env, inside the worker allowlist's boundary. */
 function scrubPluginEnv(
   env: Readonly<Record<string, string>>,
   withheld: ReadonlySet<string>,
@@ -184,6 +219,17 @@ function stringRecord(value: unknown): Record<string, string> | undefined {
   return result;
 }
 
+/**
+ * A worker MCP server entry (a plugin's or a caller's), rebuilt from its
+ * checked fields only: a remote `http`/`sse` entry with an http(s) URL and
+ * plain headers, or a stdio entry with a command, string args and an env
+ * scrubbed to the allowlist's boundary. Anything else answers undefined.
+ *
+ * On Windows a stdio command must be an absolute path: Claude starts the
+ * server in the checkout, and a bare name (`node`) would resolve to a
+ * checkout-local `node.exe` before PATH, before any tool approval. On POSIX
+ * a relative path with a `/` is refused for the same reason.
+ */
 export function workerMcpServerEntry(
   entry: unknown,
   withheldEnvNames: readonly string[],
@@ -213,6 +259,9 @@ export function workerMcpServerEntry(
   if (!plainText(command, true) || command.length === 0) return undefined;
   if (platform === 'win32' && !isClaudeWorkerAbsolutePath('win32', command))
     return undefined;
+  // On POSIX a relative path (`./bin/server`) would run from the checkout
+  // once the entry's own cwd is dropped; only a bare name (searched on the
+  // checked PATH) or an absolute path is kept.
   if (
     platform !== 'win32' &&
     command.includes('/') &&
@@ -241,6 +290,12 @@ export function workerMcpServerEntry(
   return result;
 }
 
+/**
+ * A plugin port answer as data: only `ok: true` with an array of folders and
+ * a plain object of entries admits; a refusal keeps its reason; any other
+ * shape is a refusal (`plugin-port-invalid`), so a malformed answer launches
+ * the worker with no plugins.
+ */
 export function normalizeWorkerPluginResolution(
   answer: unknown,
 ): ClaudeWorkerPluginResolution {
@@ -265,6 +320,17 @@ export function normalizeWorkerPluginResolution(
   return { ok: false, reason: 'plugin-port-invalid' };
 }
 
+/**
+ * The one merge of a plugin port answer into a launch (B3b-2 changes this call
+ * site only). Unset answers leave [base] as it is: a host that resolved its own
+ * plugins already put them in. Any answer pins `CLAUDE_CODE_PLUGIN_DIRS` empty
+ * in the flag-tier settings env, so an inherited value loads nothing; an
+ * admitted answer adds its MCP entries. A refusal answer adds nothing. Refused
+ * (the launch fails): an entry that names a reserved, taken or prototype key,
+ * and any plugin folder, since Claude would load a folder's own MCP servers
+ * and hooks around this merge until the port can hand over projected folders
+ * (B3b-2). A stdio entry's env is scrubbed to the allowlist's boundary.
+ */
 export function mergeWorkerPluginLaunch(
   base: WorkerPluginLaunchBase,
   resolution: ClaudeWorkerPluginResolution | undefined,

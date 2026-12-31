@@ -1,6 +1,9 @@
+// Pure requirement evaluators over recorded facts (init messages, captured
+// request bodies, scripted-loop events). No provider or filesystem access.
 import { advertisedToolNames, toolResultText } from './anthropic-bytes.mjs';
 import { ROTATION_LOOP, browserToolName } from './scripts.mjs';
 
+/** Built-in tools whose presence with `tools: []` the plan asks about (05 L419). */
 export const QUESTIONED_BUILTINS = Object.freeze([
   'ToolSearch',
   'Agent',
@@ -13,6 +16,7 @@ const names = (list) =>
     .map((entry) => (typeof entry === 'string' ? entry : entry?.name))
     .filter(Boolean);
 
+/** Compare an advertised tool list with the exact expected set. */
 export function compareToolSet(advertised, expected) {
   const have = new Set(advertised);
   const want = new Set(expected);
@@ -28,6 +32,7 @@ export function compareToolSet(advertised, expected) {
   };
 }
 
+/** launch.claude-init: the init message is minimal and fixture-free. */
 export function evaluateInit(init, { expectedTools, cwd }) {
   if (!init)
     return {
@@ -84,6 +89,7 @@ export function evaluateInit(init, { expectedTools, cwd }) {
   };
 }
 
+/** launch.tool-surface at one phase: every request's `tools` array plus init.tools. */
 export function evaluateToolSurface({
   initTools,
   requestBodies,
@@ -105,6 +111,7 @@ export function evaluateToolSurface({
   };
 }
 
+/** close.claude-tools-empty: ToolSearch / Agent / Task / Skill absent from init and every request. */
 export function evaluateToolsEmpty({
   initTools,
   requestBodies,
@@ -137,6 +144,7 @@ export function evaluateToolsEmpty({
   };
 }
 
+/** The is_error tool_result (if any) answering a scripted unavailable native tool. */
 export function findUnavailableToolResult(requestBodies, toolName = 'Bash') {
   for (const body of requestBodies) {
     const messages = Array.isArray(body?.messages) ? body.messages : [];
@@ -161,6 +169,11 @@ export function findUnavailableToolResult(requestBodies, toolName = 'Bash') {
   return null;
 }
 
+/**
+ * close.claude-between-tool across every consecutive request pair.
+ *
+ * @param {{ epoch: number, diffs: ReturnType<typeof import('./anthropic-bytes.mjs').betweenToolDiff>[] }[]} loops
+ */
 export function evaluateBetweenTool(loops) {
   const all = loops.flatMap((loop) =>
     loop.diffs.map((diff, index) => ({
@@ -200,6 +213,7 @@ export function evaluateBetweenTool(loops) {
   };
 }
 
+/** close.claude-disable-mds: B (without) versus C (with) and instruction canaries in C. */
 export function evaluateDisableMds({ comparison, instructionHitsWithFlag }) {
   if (!comparison || comparison.compared === 0)
     return { status: 'unobserved', reason: 'no comparable request pair' };
@@ -222,6 +236,11 @@ export function evaluateDisableMds({ comparison, instructionHitsWithFlag }) {
   };
 }
 
+/**
+ * Rotation requirements from per-epoch facts.
+ *
+ * @param {{ epoch: number, sessionId: string|null, sentinel: string, firstRequestMessageCount: number|null, oldCanary: Record<string,string>, sentinelInToolResults: boolean, toolsExecuted: string[], resultOk: boolean }[]} epochs
+ */
 export function evaluateRotation(epochs, { resumeOptionUsed = false } = {}) {
   const later = epochs.filter((entry) => entry.epoch > 1);
   const oldStatuses = later.flatMap((entry) => Object.values(entry.oldCanary));
@@ -290,6 +309,7 @@ export function evaluateRotation(epochs, { resumeOptionUsed = false } = {}) {
   };
 }
 
+/** The induced launch failure must actually fail before canary results mean anything. */
 export function evaluateLaunchFailure({
   result,
   error,

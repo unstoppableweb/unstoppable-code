@@ -1,3 +1,16 @@
+// Claude half of the browser-agent Phase 0 probe (spikes S0.1 and S0.2).
+//
+// Run ONLY through provider-probe.mjs, which serializes native runs and
+// supplies the synthetic root, manifest and canary tokens:
+//   node --import tsx scripts/probes/browser-agent-phase0/provider/claude/run.mjs
+//
+// Variants (each a separate SDK query(), own epoch dir, scenario marker):
+//   A positive control (NOT an isolated launch)   B isolated launch (05 1.4)
+//   C isolated + CLAUDE_CODE_DISABLE_CLAUDE_MDS   D1-D3 rotation epochs
+//   E induced launch failure                      F PostToolBatch budget-hook experiment
+//
+// Planning evidence only: loopback mock model, synthetic HOME/config, no real
+// credentials, no external network. Nothing here is a production contract.
 import {
   createSdkMcpServer,
   HOOK_EVENTS,
@@ -104,7 +117,9 @@ async function killStragglers() {
     });
     try {
       process.kill(proc.pid, 'SIGKILL');
-    } catch {}
+    } catch {
+      /* exited */
+    }
   }
   return survivors.map((proc) => proc.pid);
 }
@@ -138,6 +153,7 @@ function toolNamesExpected() {
   return deriveBrowserToolSchemas().map(({ name }) => browserToolName(name));
 }
 
+// ── Variant runner ───────────────────────────────────────────────────────────
 async function runVariant(spec) {
   const {
     id,
@@ -155,6 +171,7 @@ async function runVariant(spec) {
     envDelta,
     extraState,
   } = spec;
+  // Every await stays inside the child deadline: clamp to the time left minus cleanup and report writing.
   const remainingMs = startedAt + ctx.deadlineMs - 30_000 - Date.now();
   const timeoutMs = Math.max(8_000, Math.min(spec.timeoutMs, remainingMs));
   const key = scenarioKey(markerLabel);
@@ -194,6 +211,7 @@ async function runVariant(spec) {
     ? (await listFiles(cwd)).map((entry) => entry.path)
     : null;
 
+  // The last arrival detected no later than the result message (plus one polling step) is the final pre-result item.
   let resultSeq = null;
   if (driven.timeline.resultAtMs !== null) {
     const before = arrivals.filter(
@@ -330,6 +348,7 @@ async function finalizeReport(exitCode, extra = {}) {
   return exitCode;
 }
 
+// ── Main ─────────────────────────────────────────────────────────────────────
 async function main() {
   ctx = loadChildContext('claude');
   const { layout, canaries, outputDir } = ctx;
@@ -506,6 +525,7 @@ async function main() {
     });
   }
 
+  // ── Variants ───────────────────────────────────────────────────────────────
   const controlDenials = [];
   await guarded('A', 'positive control (not an isolated launch)', async () => {
     const { env, envDelta } = identityExtras.envs.B;
@@ -648,6 +668,7 @@ async function main() {
     }),
   );
 
+  // ── Analysis ───────────────────────────────────────────────────────────────
   const schemaOverhead = schemaOverheadSummary();
   let analysis = null;
   try {
@@ -677,6 +698,7 @@ async function main() {
     );
   }
 
+  // compaction / restart
   ledger.record('phase.compaction', 'compaction', STATUS.unobserved, {
     reason:
       'Provider compaction is not induced: the scripted mock carries no history near the model context window, and ~100 KB requests never trigger it. PreCompact/PostCompact hook events exist but no compaction happened in any variant. Canary absence after compaction therefore remains unproven.',
@@ -686,6 +708,7 @@ async function main() {
       'An application restart is a Canopy-level event. The probe never resumes (persistSession: false, no resume/continue); each epoch is a cold process, which is not equivalent to a restart-and-recover test.',
   });
 
+  // keychain / apiKeySource evidence
   const keychainTotal = Object.values(variants).reduce(
     (sum, variant) => sum + (variant?.keychainAttempts ?? 0),
     0,
@@ -710,6 +733,7 @@ async function main() {
       `init.apiKeySource was not ANTHROPIC_API_KEY in every variant: ${JSON.stringify(apiKeySources)}`,
     );
 
+  // hygiene (the orchestrator overwrites these with its own evidence)
   const proxySummary = proxy.summary();
   ledger.record('hygiene.no-external-requests', 'run', STATUS.measured, {
     refusingProxy: proxySummary,
@@ -725,6 +749,7 @@ async function main() {
     cleanupResult,
   );
 
+  // ── Notes ──────────────────────────────────────────────────────────────────
   notes.push(...probeNotes({ fixtures, pins, verificationB }));
   const binaryVersionFile = await readFile(
     path.join(path.dirname(binaryPath), '.claude-version'),
@@ -812,10 +837,14 @@ async function cleanup() {
   }
   try {
     await proxy?.close();
-  } catch {}
+  } catch {
+    /* best effort */
+  }
   try {
     await capture?.close();
-  } catch {}
+  } catch {
+    /* best effort */
+  }
   try {
     for (const name of await readdir(ctx.layout.epochs).catch(() => [])) {
       await rm(path.join(ctx.layout.epochs, name), {
@@ -824,11 +853,15 @@ async function cleanup() {
       });
       result.epochDirsRemoved.push(name);
     }
-  } catch {}
+  } catch {
+    /* best effort */
+  }
   result.trackedProcessCount = trackedPids.size;
   return result;
 }
 
+// Entry point. Exit codes follow shared/constants.mjs EXIT. This file is an
+// entry script only (spawned by provider-probe.mjs); tests import the helper modules.
 main().then(
   (code) => {
     process.exitCode = code;
@@ -845,7 +878,9 @@ main().then(
         await finalizeReport(EXIT.crash, {
           unreachedReason: 'probe crashed before this step',
         });
-    } catch {}
+    } catch {
+      /* report best effort */
+    }
     process.exit(EXIT.crash);
   },
 );

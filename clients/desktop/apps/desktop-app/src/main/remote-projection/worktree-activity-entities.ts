@@ -1,3 +1,9 @@
+/**
+ * A worktree's panel rows (plans, scripts, hooks, pipelines and its summary)
+ * as entity envelopes. Remote Control controllers read them over
+ * `worktree:activity-entities` (CAN-5985); Portal's `worktree` snapshot reuses
+ * the same section readers while it still runs.
+ */
 import type {
   RemoteControlEntityEnvelope,
   RemoteControlHookRun,
@@ -182,6 +188,12 @@ export async function listSummaryEntitiesForWorktree(input: {
   ];
 }
 
+/**
+ * One worktree's plan, script, hook, pipeline and summary entities, built by
+ * the same section readers a Portal `worktree` snapshot uses. Browser Remote
+ * Control controllers read them over `worktree:activity-entities` (CAN-5985),
+ * so their panels list exactly the rows a Portal session would.
+ */
 export async function listWorktreeActivityEntities(input: {
   workspaceLocalId: string;
   worktreeLocalId: string;

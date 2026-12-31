@@ -11,6 +11,7 @@ export interface DrawerWatcherPreviewRow {
   readonly details: readonly string[];
 }
 
+/** Quiet watcher action and preview shared by the drawer and its design mock. */
 export function DrawerWatcherControl({
   count,
   label,
@@ -67,6 +68,7 @@ export function DrawerWatcherControl({
     >
       {label !== undefined ? (
         <DrawerInspectorAction
+          // It sits at the row's end among the row's controls.
           alignment="inline"
           aria-label={ariaLabel}
           aria-haspopup="dialog"

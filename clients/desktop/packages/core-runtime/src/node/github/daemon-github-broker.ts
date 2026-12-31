@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
-import { BRANCH_PR_LIMIT } from '@canopy/protocol/pull-requests';
 import type { GitHubCredentialAudience } from '../git/github-credential-lease';
 import {
   createGitHubBroker,
@@ -23,11 +22,13 @@ import {
   validatePullRequestSweepEnvelope,
 } from './pr-sweep';
 
+/** The pull request reads the daemon's `github-api` lease may authorize. */
 export type GitHubReadOperation = Extract<
   GitHubCredentialAudience['operation'],
   `core.pullRequest.${string}`
 >;
 
+/** The pull request writes the daemon's `github-api-write` lease may authorize. */
 export type GitHubWriteOperation = Extract<
   GitHubReadOperation,
   | 'core.pullRequest.create'
@@ -61,6 +62,7 @@ export interface GitHubReadResponse {
   readonly data: unknown;
 }
 
+/** The daemon's GitHub client: GraphQL queries over `POST /graphql`, nothing else. */
 export interface GitHubReadClient {
   request(
     route: string,
@@ -78,25 +80,50 @@ export interface GitHubSendRequest {
   readonly ifNoneMatch?: string;
 }
 
+/**
+ * The daemon's GitHub client: the read queries, and inside a write dispatch
+ * only that write's own calls (CAN-4109, E1). The caller maps a status of 300
+ * or more; `send` returns every response GitHub gives.
+ */
 export interface GitHubDaemonClient extends GitHubReadClient {
   send(request: GitHubSendRequest): Promise<GitHubReadResponse>;
 }
 
 export type DaemonGitHubReadBroker = GitHubBroker<GitHubDaemonClient>;
 
+/**
+ * The host's side of one GraphQL query: it leases the credential for
+ * `audience`, sends `body` to GitHub with it and returns GitHub's response.
+ * Core never sees the credential.
+ */
 export type GitHubReadTransport = (request: {
   readonly audience: GitHubCredentialAudience;
+  /** Process-local credential identity to recheck at delivery. */
   readonly githubCliScope?: string;
+  /** Derived stored-PAT `pr-tracking` scope to recheck at delivery. */
   readonly credentialScope?: string;
+  /** With `path`, a write's call; both absent for a GraphQL query. */
   readonly method?: GitHubSendRequest['method'];
   readonly path?: string;
   readonly body?: string;
   readonly ifNoneMatch?: string;
   readonly signal: AbortSignal;
+  /**
+   * The caller's check for this request: made right before it is sent, after
+   * the credential is delivered. False sends nothing (`cancelled`).
+   */
   readonly stands?: () => boolean;
 }) => Promise<Response>;
 
 export interface DaemonGitHubBroker {
+  /**
+   * Runs one pull request read dispatch. Every GitHub request it starts is
+   * authorized by its own `github-api` lease, whose audience names this
+   * operation and a key for this dispatch. `githubCliScope` identifies a
+   * dispatch only the `gh` sign-in serves (CAN-9912): it runs on its own
+   * broker, so its rate-limit pauses, quota and shared requests are never the
+   * stored token's, as each credential's are apart in Electron main.
+   */
   dispatch<T>(
     operation: GitHubReadOperation,
     read: () => Promise<T>,
@@ -106,13 +133,17 @@ export interface DaemonGitHubBroker {
     },
   ): Promise<T>;
   current(): DaemonGitHubReadBroker;
-  subscribeRateLimits: DaemonGitHubReadBroker['subscribeRateLimits'];
   resetCredentials(scope?: 'all' | 'stored'): void;
   shutdown(): void;
 }
 
 const GRAPHQL_ROUTE = 'POST /graphql';
 
+/**
+ * sha256 of the merge policy's merge queue state query: the only GraphQL
+ * document a write sends (E1, G1). desktop-shared's write client checks the
+ * same text; this is the core's own check of what reaches the transport.
+ */
 export const MERGE_QUEUE_STATE_QUERY_SHA256 =
   'a68b634ed7c167e100fe4cfbfecbf382c7f9690346095999d5b340e8972ef3ab';
 
@@ -131,7 +162,7 @@ export function isValidIfNoneMatch(value: string): boolean {
 }
 
 const POLLER_GET_ROUTES: readonly RegExp[] = [
-  `${REPOSITORY_PATH}/pulls\\?head=${QUERY_VALUE}&(?:state=(?:open|all)&per_page=1|state=all&per_page=${BRANCH_PR_LIMIT})`,
+  `${REPOSITORY_PATH}/pulls\\?head=${QUERY_VALUE}&state=(?:open|all)&per_page=1`,
   `${REPOSITORY_PATH}/pulls/${NUMBER}`,
   `${REPOSITORY_PATH}/commits/${COMMIT_SHA}/check-runs\\?per_page=100(?:&page=${NUMBER})?`,
   `${REPOSITORY_PATH}/(?:pulls/${NUMBER}/(?:reviews|comments)|issues/${NUMBER}/comments)\\?per_page=100&page=${NUMBER}`,
@@ -144,6 +175,7 @@ const sendRoute = (
   new RegExp(`^${path}$`),
 ];
 
+/** Each write's calls, as the write client builds them, and nothing else. */
 const SEND_ROUTES: Readonly<
   Record<
     GitHubWriteOperation,
@@ -185,6 +217,11 @@ const SEND_ROUTES: Readonly<
   ],
 };
 
+/**
+ * Whether the path before any query names a `.` or `..` segment, literally,
+ * percent-encoded, or once decoded with `/` or `\` inside it. A segment that
+ * does not decode is refused too.
+ */
 function hasDotSegment(path: string): boolean {
   for (const segment of (path.split('?')[0] ?? '').split('/')) {
     let decoded: string;
@@ -232,6 +269,11 @@ function pollerGetAllowed(request: GitHubSendRequest): boolean {
   );
 }
 
+/**
+ * True when every operation in a GraphQL document is a query. Strings and
+ * comments are dropped first; a `mutation` or `subscription` keyword at the
+ * document's top level, unbalanced braces or no selection refuses it.
+ */
 export function isGitHubQueryDocument(document: string): boolean {
   const source = document
     .replace(/"""[\s\S]*?"""/g, ' ')
@@ -311,6 +353,13 @@ function parseStrictJson(text: string, status: number, obj: boolean): unknown {
   return value;
 }
 
+/**
+ * The daemon's GitHub broker for pull request reads (CAN-4109). It holds no
+ * credential: every HTTP request goes through the host's transport with the
+ * audience of the dispatch that started it. Only GraphQL query documents are
+ * sent, and only inside a dispatch.
+ */
+/** The only GraphQL documents each read operation may send. */
 export type GitHubReadDocuments = Readonly<
   Record<GitHubReadOperation, readonly string[]>
 >;
@@ -335,6 +384,9 @@ export function createDaemonGitHubBroker(options: {
       readonly githubCliFallback?: true;
     }
   >();
+  // A dispatch's audience lives while the dispatch runs and while any read it
+  // started is in flight: the read models share one in-flight read between
+  // dispatches, so a cancelled starter must not revoke a joined caller's read.
   const running = new WeakSet<object>();
   const inFlight = new WeakMap<object, number>();
   const cliScopes = new WeakMap<object, string>();
@@ -507,11 +559,10 @@ export function createDaemonGitHubBroker(options: {
     return read;
   }
 
-  const rateLimitListeners = new Set<
-    Parameters<DaemonGitHubReadBroker['subscribeRateLimits']>[0]
-  >();
-  const brokerFor = (scope?: string): GitHubBroker<GitHubDaemonClient> => {
-    const broker = createGitHubBroker<GitHubDaemonClient>({
+  // The scheduler pauses by resource. Give each gh credential its own
+  // scheduler, quota ledger and in-flight requests, separate from the PAT.
+  const brokerFor = (scope?: string): GitHubBroker<GitHubDaemonClient> =>
+    createGitHubBroker<GitHubDaemonClient>({
       credentials: {
         defaultLease,
         verify: async (lease) => {
@@ -541,11 +592,6 @@ export function createDaemonGitHubBroker(options: {
       invalidateTokenCache: () => undefined,
       logMainProcessInfo: options.log,
     });
-    broker.subscribeRateLimits((state) => {
-      for (const listener of [...rateLimitListeners]) listener(state);
-    });
-    return broker;
-  };
   const storedBroker = brokerFor();
   const cliBrokers = new Map<string, DaemonGitHubReadBroker>();
   let stopped = false;
@@ -567,6 +613,7 @@ export function createDaemonGitHubBroker(options: {
     const broker = cliBrokers.get(scope) ?? brokerFor(scope);
     cliBrokers.delete(scope);
     cliBrokers.set(scope, broker);
+    // Retain pauses on switching back, but bound state across token rotations.
     if (cliBrokers.size > 8) {
       const oldest = cliBrokers.keys().next();
       if (!oldest.done) {
@@ -644,10 +691,6 @@ export function createDaemonGitHubBroker(options: {
       const lease = dispatches.getStore();
       if (!lease || !running.has(lease)) throw outside();
       return bound(lease);
-    },
-    subscribeRateLimits: (listener) => {
-      rateLimitListeners.add(listener);
-      return () => rateLimitListeners.delete(listener);
     },
     resetCredentials,
     shutdown,

@@ -17,6 +17,7 @@ import { writeMcpOAuthCallbackPage } from '../../mcp/oauth-callback-page';
 import { relayMcpSignInCallback } from '../../mcp/relayed-sign-in-callbacks';
 import { errorCode, listen, loopbackPortInUse } from './account-proxy-sign-in';
 
+/** The callback paths an MCP sign-in redirects to (`oauth-client.ts`). */
 const PROXY_CALLBACK_PATH = '/oauth/callback';
 const VENDOR_CALLBACK_PATH = '/callback';
 const CALLBACK_PATHS: ReadonlySet<string> = new Set([
@@ -25,6 +26,10 @@ const CALLBACK_PATHS: ReadonlySet<string> = new Set([
 ]);
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost']);
 
+/**
+ * Sign-in errors are fixed copy with no paths, so they extend
+ * `RpcPublicError` and reach the computer that started the sign-in.
+ */
 export class McpSignInPortBusyError extends RpcPublicError {
   override readonly code = 'mcp_sign_in_port_busy';
   constructor(port: number) {
@@ -38,6 +43,11 @@ export class McpSignInPortBusyError extends RpcPublicError {
 const UNEXPECTED_PAGE_MESSAGE =
   'The other computer sent an unexpected sign-in page.';
 
+/**
+ * Where the browser comes back to, if the page the host sent is one this
+ * computer opens: an https page that redirects with that sign-in's state to
+ * a loopback callback, and nothing else. Null otherwise.
+ */
 export function mcpSignInCallbackTarget(
   params: McpSignInOpenParams,
 ): { port: number; path: string; localhost: boolean } | null {
@@ -67,6 +77,7 @@ export function mcpSignInCallbackTarget(
     !CALLBACK_PATHS.has(redirect.pathname)
   )
     return null;
+  // An http URL drops its default port 80.
   const port = redirect.port === '' ? 80 : Number(redirect.port);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) return null;
   return {
@@ -77,21 +88,27 @@ export function mcpSignInCallbackTarget(
 }
 
 export interface RemoteMcpSignInsOptions {
+  /** Opens a page in this computer's browser. */
   openExternal: (url: string) => Promise<void>;
+  /** Sends a caught redirect to the computer that started the sign-in. */
   forward: (
     callback: McpSignInCallbackParams,
   ) => Promise<McpSignInCallbackResult>;
+  /** The port this computer's MCP proxy serves `/oauth/callback` on, if running. */
   proxyPort: () => Promise<number | null>;
+  /** Whether something on this computer already answers on `port`. */
   portInUse?: (port: number) => Promise<boolean>;
   timeoutMs?: number;
 }
 
 interface Waiting {
+  /** The controlled computer's sign-ins this one belongs to. */
   readonly owner: RemoteMcpSignIns;
   readonly state: string;
   readonly path: string;
   stop: () => void;
   timer: ReturnType<typeof setTimeout> | null;
+  /** Its callback is on its way; closing the sign-ins still ends it. */
   forwarding?: boolean;
 }
 
@@ -107,6 +124,7 @@ export function mcpSignInCallbackFrom(
   url: URL,
   state: string,
 ): McpSignInCallbackParams | null {
+  // Exactly as received; a malformed value is refused, never dropped.
   const value = (name: string): string | null => url.searchParams.get(name);
   const parsed = McpSignInCallbackParamsSchema.safeParse({
     state,
@@ -118,11 +136,21 @@ export function mcpSignInCallbackFrom(
   return parsed.success ? parsed.data : null;
 }
 
+/**
+ * MCP sign-ins a controlled computer opened in this computer's browser
+ * (CAN-7788). Each catches its redirect on the loopback port the sign-in
+ * names: through this computer's MCP proxy when the proxy serves that port,
+ * otherwise on a listener held only while sign-ins wait there. A redirect
+ * goes to the controlled computer only for a state it is waiting for, once.
+ * Nothing here holds a code verifier or a token.
+ */
+/** Listeners by port, shared by every controlled computer's sign-ins. */
 const starting = new Map<number, Promise<PortListener>>();
 const listening = new Map<number, PortListener>();
 
 export class RemoteMcpSignIns {
   private readonly waiting = new Map<string, Waiting>();
+  /** Sign-ins still setting up; `end` removes one so it never opens. */
   private readonly opening = new Map<string, symbol>();
 
   constructor(private readonly options: RemoteMcpSignInsOptions) {}
@@ -147,6 +175,7 @@ export class RemoteMcpSignIns {
         target.path === PROXY_CALLBACK_PATH && !target.localhost
           ? await this.options.proxyPort().catch(() => null)
           : null;
+      // Cancelled while asking: nothing is probed, bound or registered.
       if (cancelled()) throw new RpcPublicError('The sign-in was cancelled.');
       if (proxyPort === target.port) {
         entry.stop = relayMcpSignInCallback(params.state, (url) =>
@@ -154,6 +183,7 @@ export class RemoteMcpSignIns {
         );
       } else {
         let listener = await this.listenerFor(target.port);
+        // Other sign-ins on the port may have ended while this one waited.
         while (listener.closed && !cancelled())
           listener = await this.listenerFor(target.port);
         if (listener.closed)
@@ -170,6 +200,7 @@ export class RemoteMcpSignIns {
       stillOpening = !cancelled();
       if (stillOpening) this.opening.delete(params.state);
     }
+    // The other computer ended the sign-in while this one was setting up.
     if (!stillOpening) {
       entry.stop();
       throw new RpcPublicError('The sign-in was cancelled.');
@@ -183,6 +214,11 @@ export class RemoteMcpSignIns {
     }
   }
 
+  /**
+   * Stops catching `state`'s redirect; other sign-ins are left alone. One
+   * whose callback is on its way stops once its page is sent, unless
+   * `immediately` (session loss, its deadline).
+   */
   end(state: string, immediately = false): void {
     this.opening.delete(state);
     const entry = this.waiting.get(state);
@@ -192,11 +228,13 @@ export class RemoteMcpSignIns {
     entry.stop();
   }
 
+  /** Stops every sign-in: the session closed or the window went away. */
   closeAll(): void {
     for (const state of [...this.opening.keys(), ...this.waiting.keys()])
       this.end(state, true);
   }
 
+  /** The sign-ins this computer is catching, for diagnostics and tests. */
   get catching(): readonly string[] {
     return Array.from(this.waiting.keys());
   }
@@ -210,6 +248,10 @@ export class RemoteMcpSignIns {
     this.waiting.set(entry.state, entry);
   }
 
+  /**
+   * Takes the first redirect for `entry` and forwards it. The caller stops
+   * catching once it has answered the browser, so its page is never cut off.
+   */
   private async forward(
     entry: Waiting,
     url: URL,
@@ -219,6 +261,7 @@ export class RemoteMcpSignIns {
     entry.forwarding = true;
     const callback = mcpSignInCallbackFrom(url, entry.state);
     try {
+      // A malformed redirect still ends the sign-in on the other computer.
       return await this.options.forward(
         callback ?? {
           state: entry.state,
@@ -234,6 +277,7 @@ export class RemoteMcpSignIns {
         message: 'The other computer did not accept the sign-in.',
       };
     } finally {
+      // Still listed while forwarding, so closing the sign-ins releases it.
       if (this.waiting.get(entry.state) === entry) {
         this.waiting.delete(entry.state);
         if (entry.timer) clearTimeout(entry.timer);
@@ -267,6 +311,8 @@ export class RemoteMcpSignIns {
     const listener: PortListener = {
       port,
       servers: [],
+      // Reserved before binding: a paired computer's web preview never
+      // reaches the callback (CAN-7679).
       releasePort: reserveLoopbackPort(port),
       states: new Map(),
       closed: false,
@@ -293,6 +339,7 @@ export class RemoteMcpSignIns {
       try {
         await listen(ipv6, '::1', port);
       } catch (error) {
+        // A computer without IPv6 loopback is reached on 127.0.0.1 alone.
         if (errorCode(error) === 'EADDRINUSE') throw error;
       }
     } catch (error) {
@@ -331,6 +378,10 @@ export class RemoteMcpSignIns {
       });
       return;
     }
+    // Only the request that takes the callback closes the listener, after
+    // its page is sent, or when its browser leaves during the exchange; a
+    // refused duplicate leaves it alone.
+    // The listener may be shared: the sign-in's own computer answers.
     const owner = entry.owner;
     if (owner.waiting.get(entry.state) === entry && !entry.forwarding)
       response.once('close', () => {

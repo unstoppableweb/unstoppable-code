@@ -52,6 +52,7 @@ function assertGateName(name) {
   return name;
 }
 
+/** Read and validate the opt-in lifecycle replay environment configuration. */
 export function readReplayEnv(env = process.env) {
   const rawFixturePath = env[REPLAY_FIXTURE_ENV];
   if (rawFixturePath === undefined) return undefined;
@@ -121,6 +122,7 @@ export function readReplayEnv(env = process.env) {
   };
 }
 
+/** Read JSON from an absolute path and validate it against the fixture contract. */
 export function loadReplayFixture(absPath) {
   const fixturePath = requireAbsolutePath(absPath, 'Lifecycle fixture path');
   let source;
@@ -262,6 +264,7 @@ function flattenGroup(group, output) {
   }
 }
 
+/** Flatten steps into deterministic emission order, respecting group lane dependencies. */
 export function scheduleSteps(fixture) {
   const output = [];
   for (const step of fixture.steps) {
@@ -274,6 +277,7 @@ export function scheduleSteps(fixture) {
   return output;
 }
 
+/** Create a synchronous JSON-lines logger containing replay metadata only. */
 export function createReplayLog(logPath) {
   return {
     write(record) {
@@ -287,6 +291,7 @@ export function createReplayLog(logPath) {
   };
 }
 
+/** Create opt-in filesystem gates for pausing individual replay steps. */
 export function createGates({ dir, armed = [], timeoutMs = 30000 }) {
   if (!Array.isArray(armed))
     throw new TypeError('Replay gates must be an array of names');
@@ -347,6 +352,7 @@ async function waitForGate(gates, log, name, index) {
   await gates.wait(name);
 }
 
+/** Replay scheduled steps through a provider-specific adapter. */
 export async function runReplay({ fixture, adapter, log, gates, delays = {} }) {
   try {
     for (const { step, index } of scheduleSteps(fixture)) {

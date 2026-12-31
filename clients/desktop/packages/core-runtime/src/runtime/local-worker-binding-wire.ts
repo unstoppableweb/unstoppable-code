@@ -22,6 +22,7 @@ import {
   canopyUnavailableError,
 } from './errors';
 
+/** Host adapter owns serialization, envelope framing, and bounded delivery. */
 export interface WorkerBindingConnection {
   readonly signal: AbortSignal;
   send(message: CanopyJsonRpcMessage): Promise<void>;
@@ -29,11 +30,13 @@ export interface WorkerBindingConnection {
   close(error?: CanopyErrorPayload): void;
 }
 
+/** Structurally compatible with L0's pair; concrete transport stays in the host. */
 export interface WorkerBindingPair {
   readonly client: WorkerBindingConnection;
   readonly server: WorkerBindingConnection;
 }
 
+/** The worker dispatcher's maps; a dispatcher exposes only its queries. */
 export type WorkerBindingDefinitions = CanopyRuntimeDefinitionMaps<
   CanopyQueryDefinitionMap,
   CanopyInstructionDefinitionMap,
@@ -47,15 +50,19 @@ export interface BoundOperation {
     | CanopyInstructionDefinition
     | CanopyStreamDefinition;
   readonly envelopes: CanopyOperationEnvelopes;
+  /** The params schema declares `_meta`, so the worker keeps it in params. */
   readonly declaresMeta: boolean;
 }
 
 export const MAX_PENDING = 128;
 export const MAX_STREAMS = 128;
+/** Binding-private; `worker.binding` has no profile row, so no operation can share it. */
 export const CANCEL_METHOD = 'worker.binding.cancel';
+/** Binding-private like cancel: a receipt lookup and its release. */
 export const RECEIPT_METHOD = 'worker.binding.receipt';
 export const RELEASE_METHOD = 'worker.binding.receipt.release';
 
+/** Composed eagerly: a definition the wire cannot carry fails at build. */
 export function bindOperations(
   definitions: WorkerBindingDefinitions,
 ): Record<CallKind, Map<string, BoundOperation>> {
@@ -91,6 +98,7 @@ export function capacityError(message: string): CanopyOperationError {
   });
 }
 
+/** An untyped failure keeps its diagnostic only under the call's definition. */
 export function errorResponse(
   id: CanopyJsonRpcId,
   error: unknown,
@@ -115,6 +123,10 @@ export function without(value: object, key: string): Record<string, unknown> {
   );
 }
 
+/**
+ * The dispatcher's retry class for a failure the binding raises itself, so a
+ * lost reply never invites a blind repeat of a non-idempotent effect.
+ */
 export function directed(
   definition: BoundOperation['definition'],
   error: CanopyOperationError,
@@ -147,6 +159,11 @@ export function subscriptionOf(result: unknown): string | undefined {
     : undefined;
 }
 
+/**
+ * Whether a send failure is the transport's own refusal before it wrote any
+ * of the message: core-transport's `CanopyTransportError`, known by its name
+ * and typed payload because this package may not import the transport.
+ */
 export function isTransportRefusal(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -156,6 +173,7 @@ export function isTransportRefusal(error: unknown): boolean {
   );
 }
 
+/** A send or read failure's typed payload, or `unavailable`. */
 export function transportStopError(error: unknown): CanopyOperationError {
   const payload = CanopyErrorPayloadSchema.safeParse(
     typeof error === 'object' && error !== null && 'payload' in error

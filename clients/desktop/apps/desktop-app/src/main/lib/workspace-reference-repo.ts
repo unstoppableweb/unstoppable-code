@@ -14,6 +14,8 @@ import type {
   CoreWorkspaceSettingsGetResult,
   CoreWorkspaceWorktreeEnvironmentDiscoverParams,
   CoreWorkspaceWorktreeEnvironmentDiscoverResult,
+  WorkerGitRepoShadowEnsureResult,
+  WorkerGitRepoShadowPurpose,
 } from '@canopy/protocol/canopy-core';
 import {
   createStrictRepositoryRoute,
@@ -47,22 +49,55 @@ export async function resolveWorkspaceReferenceRepoPath(
   }
 }
 
+/**
+ * Electron main's client of the repository shadow single writer on
+ * core-daemon (CAN-9912). Main names a recorded repository by its workspace
+ * and repository ids only; the daemon resolves it from its own records and
+ * owns every shadow write, lock, cache and cleanup. Nothing here falls back
+ * to Git in process: an unavailable daemon fails the shadow request.
+ */
+export interface RepoShadowScope {
+  readonly workspaceId: string;
+  readonly repoId?: string;
+}
+
+/** Which hosts keep repository shadows on the daemon. All three (R6). */
 export const DAEMON_REPO_SHADOW_PLATFORMS: Readonly<
   Record<'darwin' | 'linux' | 'win32', boolean>
 > = { darwin: true, linux: true, win32: true };
 
-const { sendStrict: sendShadow } = createStrictRepositoryRoute(
-  'worktree_reads',
-  () => hostSelects(DAEMON_REPO_SHADOW_PLATFORMS),
-  {
-    principalId: coreCheckoutWriteCaller.principalId,
-    clientInstanceId: coreCheckoutWriteCaller.clientInstanceId,
-    grants: coreCheckoutWriteCaller.grants,
-  },
-  undefined,
-  coreGitSessionOwner.signal,
-);
+// Main's existing core Git caller and session (CAN-10106): shadow sends add
+// no daemon caller or connection, and stop when the app quits.
+const { sendStrict: sendShadow, reset: resetShadowSession } =
+  createStrictRepositoryRoute(
+    'worktree_reads',
+    () => hostSelects(DAEMON_REPO_SHADOW_PLATFORMS),
+    {
+      principalId: coreCheckoutWriteCaller.principalId,
+      clientInstanceId: coreCheckoutWriteCaller.clientInstanceId,
+      grants: coreCheckoutWriteCaller.grants,
+    },
+    undefined,
+    coreGitSessionOwner.signal,
+  );
 
+/** A foreground shadow for Home discovery, the Home file index or health. */
+export function ensureRepoShadowInDaemon(
+  scope: RepoShadowScope,
+  purpose: WorkerGitRepoShadowPurpose,
+): Promise<WorkerGitRepoShadowEnsureResult> {
+  return sendShadow(
+    'worker.git.checkout.repoShadow.ensure',
+    (client, authorityId, signal) =>
+      client.instruction(
+        'worker.git.checkout.repoShadow.ensure',
+        { scope: { ...scope, authorityId }, purpose },
+        { signal, execution: daemonGitRequestExecution('repository-read') },
+      ),
+  );
+}
+
+/** Reaps shadows no workspace records; returns the reaped shadow keys. */
 export async function reconcileRepoShadowsInDaemon(
   reason: 'baselineRead' | 'workspaceDeleted',
 ): Promise<string[]> {
@@ -74,11 +109,16 @@ export async function reconcileRepoShadowsInDaemon(
         { reason },
         { signal, execution: daemonGitRequestExecution('repository-read') },
       ),
+    // A baseline read's hint is best effort and leaves daemon health alone.
     reason === 'baselineRead',
   );
   return reapedShadowKeys;
 }
 
+/**
+ * `workspace:read-settings-data` (CAN-9912): the daemon composes it from its
+ * own records and its reference repository status. Nothing is read here.
+ */
 export function readWorkspaceSettingsInDaemon(
   workspaceId: string,
   worktreeId?: string,
@@ -94,6 +134,11 @@ export function readWorkspaceSettingsInDaemon(
   );
 }
 
+/**
+ * `remote-control:computer-project-facts` (CAN-9912): the daemon reads each
+ * project's cloud binding and credential-free repository origins from its own
+ * W5 manifests and Git host. Nothing is read in Electron main.
+ */
 export function readLocalProjectFactsInDaemon(
   workspaceIds: readonly string[],
   requestSignal?: AbortSignal,
@@ -132,6 +177,15 @@ function toWireDiscoveryPluginSelections(
   };
 }
 
+/**
+ * Discovery reads a chat's plugin selection layers through main's answer to
+ * the daemon's `owner.catalog.mainFacts` (CAN-9911). Register that answer and
+ * open the owner subscription that delivers it before the first discovery,
+ * which can precede any catalog route call; without them the daemon refuses
+ * every selection read. A subscription that can't open fails nothing here:
+ * the daemon then refuses the selection read itself, and its own answer
+ * (including any other refusal) reaches the caller unchanged.
+ */
 async function answerDiscoveryCatalogFacts(): Promise<void> {
   const [
     { registerDaemonCatalogOwnerHandler },
@@ -144,6 +198,12 @@ async function answerDiscoveryCatalogFacts(): Promise<void> {
   await ensureDaemonPipelineOwnerSettlement().catch(() => undefined);
 }
 
+/**
+ * `home:discover-environment` (CAN-9912): core-daemon resolves the target
+ * working directory, owns the 5-minute TTL cache, ensures baseline shadows
+ * when needed, and runs Claude/Codex provider discovery. Nothing spawns in
+ * Electron main.
+ */
 export function discoverHomeEnvironmentInDaemon(
   params: {
     readonly workspaceId: string;
@@ -170,16 +230,28 @@ export function discoverHomeEnvironmentInDaemon(
   };
   return sendShadow(
     'core.workspace.homeEnvironment.discover',
-    (client, _authorityId, signal) =>
-      client.query('core.workspace.homeEnvironment.discover', wireParams, {
-        signal,
-      }),
+    // After sendStrict's abort, selection and latch guards.
+    async (client, _authorityId, signal) => {
+      await answerDiscoveryCatalogFacts();
+      return client.query(
+        'core.workspace.homeEnvironment.discover',
+        wireParams,
+        {
+          signal,
+        },
+      );
+    },
     false,
     requestSignal,
-    answerDiscoveryCatalogFacts,
   );
 }
 
+/**
+ * `worktree:discover` and `runProviderDiscovery` (CAN-9912): core-daemon
+ * resolves the worktree/Bot/App Advisor scope and runs Claude/Codex/Ollama
+ * provider discovery; it writes nothing. The caller records a worktree-level
+ * result in the worktree's discovery sidecar. Nothing spawns in Electron main.
+ */
 export function discoverWorktreeEnvironmentInDaemon(
   params: {
     readonly workspaceId: string;
@@ -210,13 +282,19 @@ export function discoverWorktreeEnvironmentInDaemon(
   };
   return sendShadow(
     'core.workspace.worktreeEnvironment.discover',
-    (client, _authorityId, signal) =>
-      client.query('core.workspace.worktreeEnvironment.discover', wireParams, {
-        signal,
-      }),
+    // After sendStrict's abort, selection and latch guards.
+    async (client, _authorityId, signal) => {
+      await answerDiscoveryCatalogFacts();
+      return client.query(
+        'core.workspace.worktreeEnvironment.discover',
+        wireParams,
+        {
+          signal,
+        },
+      );
+    },
     false,
     requestSignal,
-    answerDiscoveryCatalogFacts,
   );
 }
 
@@ -225,6 +303,7 @@ interface FileIndexPage {
   'core.workspace.coworkFileIndex.get': CoreWorkspaceCoworkFileIndexGetResult;
 }
 
+/** Reads a Home file index to its last page, joining each repo's files. */
 async function readFileIndexPages<Operation extends keyof FileIndexPage>(
   operation: Operation,
   params: { workspaceId: string; repoId?: string; force?: boolean },
@@ -249,6 +328,7 @@ async function readFileIndexPages<Operation extends keyof FileIndexPage>(
   return { repos };
 }
 
+/** Home's baseline file index (CAN-9912 G3): main only joins the pages. */
 export function readBaselineFileIndexInDaemon(
   workspaceId: string,
   repoId: string | undefined,
@@ -261,6 +341,11 @@ export function readBaselineFileIndexInDaemon(
   });
 }
 
+/**
+ * Home's Cowork file index (CAN-9912, Ruling 08:25): the daemon walks the
+ * folder; main joins the pages and keeps its own spelling of the data root
+ * for the managed folder. Nothing is walked here.
+ */
 export async function readCoworkFileIndexInDaemon(
   workspaceId: string,
 ): Promise<Pick<CoreWorkspaceCoworkFileIndexGetResult, 'repos'>> {
@@ -272,6 +357,7 @@ export async function readCoworkFileIndexInDaemon(
   const from = repo.absolutePath;
   const folder = getCoworkWorkspaceRootDir(workspaceId);
   const dataRoot = getDataDir();
+  // Only the same managed folder under the daemon's realpath of the root.
   if (
     from !== folder &&
     folder.startsWith(dataRoot) &&
@@ -284,6 +370,7 @@ export async function readCoworkFileIndexInDaemon(
   return { repos };
 }
 
+/** A reference repository refresh on the daemon's status owner; a warning forces one. */
 export async function refreshReferenceRepoInDaemon(
   workspaceId: string,
   force: boolean,
@@ -301,6 +388,7 @@ export async function refreshReferenceRepoInDaemon(
   );
 }
 
+/** Main's own refresh hints (source changes applied): best effort. */
 export function requestRefresh(workspaceId: string, force = false): void {
   void refreshReferenceRepoInDaemon(workspaceId, force, true).catch(
     () => undefined,
@@ -324,6 +412,7 @@ function sendTracked(): void {
   ).catch(() => undefined);
 }
 
+/** The sidebar's multi-repo projects with a source, by id only: the daemon resolves each. */
 export function syncTrackedWorkspaces(
   items: SidebarItem[],
   preserveWorkspaceIds: ReadonlySet<string> = new Set(),
@@ -339,6 +428,11 @@ export function syncTrackedWorkspaces(
   sendTracked();
 }
 
+/**
+ * Forwards the daemon owner's status events to the window, as the in-process
+ * poller sent them, and reopens a lost stream. A reopened stream resends the
+ * tracked ids: a restarted daemon starts with none.
+ */
 export function startReferenceRepoStatusEvents(
   getWindow: () => SendableBrowserWindow | null,
 ): () => void {
@@ -395,6 +489,12 @@ export function startReferenceRepoStatusEvents(
 
 let lastBaselineHintAt = 0;
 
+/**
+ * The baseline checkout for config, script and manifest reads, read-only: a
+ * completed shadow, else the repository itself. It never waits on the
+ * network. Stale or missing shadows of recorded sources are refreshed by the
+ * daemon in the background; a path never names what the daemon refreshes.
+ */
 export async function getBaselineReadPath(
   sourceRepoPath: string,
 ): Promise<string> {
@@ -418,10 +518,19 @@ export async function getBaselineReadPath(
         fresh = Date.now() - syncedAt < 15 * 60_000;
       }
     }
-  } catch {}
+  } catch {
+    // No completed shadow yet: read the repository itself.
+  }
   if (!fresh && Date.now() - lastBaselineHintAt >= 60_000) {
     lastBaselineHintAt = Date.now();
     void reconcileRepoShadowsInDaemon('baselineRead').catch(() => undefined);
   }
   return path;
+}
+
+/** Tests only: abort and reset the shared main-process session owner. */
+export function resetRepoShadowSessionForTests(): void {
+  resetShadowSession();
+  lastBaselineHintAt = 0;
+  tracked = undefined;
 }

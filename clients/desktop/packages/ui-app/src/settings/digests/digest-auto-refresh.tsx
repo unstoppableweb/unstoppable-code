@@ -10,6 +10,10 @@ interface DigestAutoRefreshProps {
 
 const REFRESH_MS = 10_000;
 
+/**
+ * Refresh the archive's page data while digest work is in flight. Web
+ * re-renders the server tree; desktop refetches the route's page data.
+ */
 export function DigestAutoRefresh({
   active,
 }: DigestAutoRefreshProps): JSX.Element | null {

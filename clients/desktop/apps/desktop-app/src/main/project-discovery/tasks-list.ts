@@ -10,11 +10,11 @@ import type {
   WorktreeData,
 } from '@canopy/desktop-shared/types';
 import { readTaskCreator } from '@canopy/desktop-shared/lib/task-creator';
-import type { ProjectTask } from '@canopy/desktop-shared/lib/project-tasks';
+import { COWORK_HOME_WORKTREE_ID } from '@canopy/desktop-shared/types';
 import type { ProjectDiscoveryCaller } from './index';
 import { DiscoveryError } from './errors';
 import { requireAuthorizedProject } from './owner-policy';
-import { listDiscoverableTasks } from './chats-list';
+import { readProjectEntries, readProjectWorktrees } from './sources';
 import { readTasksRunningChats, type TaskRunningChats } from './runtime-state';
 
 export async function listTaskRows(
@@ -26,34 +26,48 @@ export async function listTaskRows(
   assertSupportedFilters(action, projectType);
   assertProjectAvailable(project.readiness);
 
-  const candidates = (
-    await listDiscoverableTasks(project.projectId, projectType)
-  )
-    .map((task) => ({ task, row: taskBase(project.projectId, task) }))
-    .filter(({ task, row }) =>
-      matchesTaskFilters(
+  if (projectType === 'cowork') {
+    const entries = (await readProjectEntries(project.projectId)).entries;
+    const candidates = entries
+      .filter((entry) => entry.id !== COWORK_HOME_WORKTREE_ID)
+      .map((entry) => ({ entry, row: workEntryBase(project.projectId, entry) }))
+      .filter(({ entry, row }) =>
+        matchesTaskFilters(action, row, projectType, entry.id),
+      );
+    return {
+      projectType,
+      items: await withRunningChats(
         action,
-        row,
-        projectType,
-        task.runsIn === 'worktree' ? task.record.branchName : task.id,
+        project.projectId,
+        candidates.map(({ entry, row }) => ({ taskId: entry.id, row })),
       ),
+    };
+  }
+
+  const worktrees = await readProjectWorktrees(project.projectId);
+  const candidates = worktrees
+    .filter(isDiscoverableWorktree)
+    .map((worktree) => ({
+      worktree,
+      row: worktreeBase(project.projectId, worktree),
+    }))
+    .filter(({ worktree, row }) =>
+      matchesTaskFilters(action, row, projectType, worktree.branchName),
     );
   return {
     projectType,
     items: await withRunningChats(
       action,
       project.projectId,
-      candidates.map(({ task, row }) => ({ taskId: task.id, row })),
+      candidates.map(({ worktree, row }) => ({ taskId: worktree.uuid, row })),
     ),
   };
 }
 
-function taskBase(projectId: string, task: ProjectTask): ProjectTaskRow {
-  return task.runsIn === 'worktree'
-    ? worktreeBase(projectId, task.record)
-    : workEntryBase(projectId, task.record);
-}
-
+/**
+ * CAN-10115: add each row's chat count and running state, read through the
+ * route that serves chat state, and apply the `hasRunningChats` filter.
+ */
 export async function withRunningChats<Row extends object>(
   action: { readonly hasRunningChats?: boolean },
   projectId: string,
@@ -66,6 +80,7 @@ export async function withRunningChats<Row extends object>(
   const items: Array<Row & TaskRunningChats> = [];
   for (const [index, { row }] of rows.entries()) {
     const facts = chats[index];
+    // One answer per row, in order; a missing one is never shown as unknown.
     if (!facts)
       throw new DiscoveryError(
         'execution_failed',
@@ -104,6 +119,7 @@ function assertProjectAvailable(
     );
 }
 
+/** BOTS-21: only a well-formed stored creator reaches a task row. */
 function creatorField(value: unknown): { createdBy?: TaskCreator } {
   const createdBy = readTaskCreator(value);
   return createdBy ? { createdBy } : {};
@@ -219,4 +235,8 @@ export function matchesTaskFilters(
   )
     return false;
   return true;
+}
+
+function isDiscoverableWorktree(worktree: WorktreeData): boolean {
+  return worktree.hidden !== true && worktree.uuid !== COWORK_HOME_WORKTREE_ID;
 }

@@ -63,24 +63,53 @@ export type AccountChangeResumeReason = Exclude<
   'auth_recovery'
 >;
 
+/** A single chat surfaced by `listUsageLimitedIdleChats`, grouped by workspace. */
 export interface UsageLimitedChatItem extends UsageLimitedChatTarget {
   accountProxyConnectionId?: string;
   provider: AgentProviderType;
   chatTitle: string;
   detectedAt: number;
   resetsAt?: number;
+  /** Missing only for legacy persisted usage-limit entries. */
   resumeReason?: AccountChangeResumeReason;
   authenticationAttemptId?: string;
+  /**
+   * Display name of the chat's worktree (`label ?? branchName ?? worktreeId`),
+   * used to group and identify worktree chats under a per-worktree sub-header.
+   * Empty for cowork workspaces, which have no branches and render flat.
+   */
   worktreeName: string;
+  /** Preview only; execution re-evaluates its existing prompt policy. */
   resumePromptKind?: 'continue' | 'resend_user_message';
-  resumesAutomaticMessage?: true;
+  /** Last persisted invocation in the current turn, not proof it was interrupted. */
   lastStep?: {
     toolName: string;
     detail?: string;
+    /**
+     * true requires an unambiguous matching later result with isError false.
+     * false requires positive evidence the invocation did not finish; current
+     * transcript evidence does not establish this, so previews never derive it.
+     * Missing/error/unspecified or ambiguous results leave this absent. Even a
+     * synthetic interruption records no outcome, not proof of no side effects.
+     * Completion describes this invocation, not the original request.
+     */
     finished?: boolean;
   };
 }
 
+/**
+ * Shape of the Claude SDK thinking options produced by
+ * {@link buildClaudeThinkingOptions}.
+ *
+ * - `thinking` uses the current SDK shape (`disabled` / `adaptive`), with
+ *   summarized display so supported Claude models return visible thinking text.
+ * - `effort` is the typed SDK option (`low | medium | high | xhigh | max`).
+ * - `settings` carries session flag settings that have no first-class SDK
+ *   option (currently only `ultracode`). It merges into the SDK's `--settings`
+ *   layer.
+ * - `extraArgs` is available for CLI passthroughs that are not represented as
+ *   first-class SDK options.
+ */
 export interface ClaudeThinkingSdkOptions {
   thinking: { type: 'disabled' } | { type: 'adaptive'; display: 'summarized' };
   effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
@@ -88,6 +117,17 @@ export interface ClaudeThinkingSdkOptions {
   extraArgs?: Record<string, string | null>;
 }
 
+/**
+ * Build the Claude SDK option payload for a requested thinking level.
+ *
+ * - `off` → disabled thinking, no effort.
+ * - `ultra` → adaptive thinking with the session-scoped `ultracode` flag
+ *   setting. The Claude SDK has no `ultra` effort value: ultracode is the
+ *   verified mechanism (`Settings.ultracode` — "xhigh effort plus standing
+ *   dynamic-workflow orchestration"), so effort is pinned to `xhigh` per the
+ *   SDK contract and the extra capability comes from the orchestration layer.
+ * - everything else → adaptive thinking with the typed `effort` field.
+ */
 export function buildClaudeThinkingOptions(
   level: ThinkingLevel,
 ): ClaudeThinkingSdkOptions {
@@ -111,6 +151,7 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Serializable app-server capability root selected for a Codex thread. */
 export interface CodexSelectedCapabilityRoot {
   id: string;
   location: {
@@ -135,6 +176,12 @@ export interface CreateTrackedPlanRequest extends TrackedPlanListRequest {
   proposalRequestId?: string;
   source: TrackedPlanSource;
   content: string;
+  /**
+   * Optional explicit plan id. When provided, the plan is created with this id;
+   * if a plan with this id already exists in the worktree it is returned
+   * unchanged (idempotent). Used to promote a pending plan-mode tab into a
+   * persisted tracked plan while keeping the tab's `trackedPlanId` consistent.
+   */
   id?: string;
   title?: string;
   reviewStatus?: TrackedPlanReviewStatus;
@@ -146,6 +193,10 @@ export interface CreateTrackedPlanRequest extends TrackedPlanListRequest {
 }
 
 export interface UpdateTrackedPlanRequest extends TrackedPlanGetRequest {
+  /**
+   * What the write was read against (CAN-8678): with any of them, a write
+   * against a plan that has since moved on is refused as a revision conflict.
+   */
   expectedRevision?: number;
   expectedSource?: TrackedPlanSource;
   expectedReviewStatus?: TrackedPlanReviewStatus;
@@ -172,14 +223,27 @@ export interface ScriptDescriptor {
   target: 'project' | 'workspace-repo' | 'workspace-root';
   repoId?: string;
   repoName?: string;
+  /**
+   * Optional dev-server URL pattern(s) carried alongside the script command on
+   * every IPC `started` / `output` / `complete` event. The main process and
+   * the renderer both populate this from `getScriptDevServerPattern` against
+   * the same effective scripts map so optimistic-start descriptors agree with
+   * the descriptors the main process emits.
+   *
+   * Streaming output events MUST preserve `devServerPattern` even when
+   * stripping `command`, otherwise the renderer would silently lose the
+   * pattern attached at start time.
+   */
   devServerPattern?: ScriptDevServerPattern;
   shell?: CommandShellDefinition;
+  /** True when this run is backed by a worktree terminal PTY. */
   interactive?: true;
 }
 
 export interface ScriptStartedEvent {
   projectId: string;
   worktreeId: string;
+  /** Stable identity for one execution across start, output, and completion. */
   runId?: string;
   script: ScriptDescriptor;
   invocation:
@@ -189,6 +253,7 @@ export interface ScriptStartedEvent {
     | 'workspace-lifecycle';
 }
 
+/** API-only gateway catalog row kept separate from managed registries. */
 export interface AiGatewayModelEntry extends ConfiguredModelBillingMetadata {
   id: string;
   cursorModelId?: string;
@@ -207,6 +272,7 @@ export interface AiGatewayModelEntry extends ConfiguredModelBillingMetadata {
   sortOrder?: number;
 }
 
+/** Serializable gateway route metadata; contains no credentials or prompts. */
 export type GatewayRouteEntry = GatewayModelEntry;
 
 export type ResourceGroupId =
@@ -283,6 +349,13 @@ export type ResourceMetadata =
   | { type: 'script'; script: ScriptResourceMetadata }
   | { type: 'generic' };
 
+/**
+ * Optional watcher setup embedded in actions that start asynchronous work.
+ * The action target itself supplies the watched chat/pipeline ids; callers
+ * only provide watcher metadata and, for pipeline runs, optional terminal
+ * status filtering. Pipeline pause notifications are sent regardless of this
+ * filter and leave the watcher active.
+ */
 export interface AppAdvisorInlineWatcherSetup {
   label?: string;
   followUpInstruction?: string;

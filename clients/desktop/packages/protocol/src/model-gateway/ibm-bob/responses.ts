@@ -1,3 +1,6 @@
+// OpenAI Responses <-> Bob Chat Completions. Codex speaks the Responses API;
+// Bob's Inference keys answer only Chat Completions.
+
 import { BOB_OMITTED_DOCUMENT_TEXT, BOB_OMITTED_IMAGE_TEXT } from './anthropic';
 import type { TranslatedRequest } from './anthropic';
 import {
@@ -21,6 +24,11 @@ import {
   type JsonRecord,
 } from './shared';
 
+/**
+ * Codex's freeform tools (such as `apply_patch`) take raw text. Chat
+ * Completions has only JSON functions, so each is offered as a function with
+ * one string argument, and its calls are returned as `custom_tool_call`.
+ */
 const CUSTOM_TOOL_ARGUMENT = 'input';
 
 function contentText(content: unknown): string {
@@ -45,6 +53,7 @@ function contentText(content: unknown): string {
         parts.push(stringField(part, 'refusal') ?? '');
         break;
       default:
+        // Content Bob can't take becomes a note, as on the Messages side.
         parts.push(
           `[${String(part.type)} content from this chat was not sent to IBM Bob.]`,
         );
@@ -53,6 +62,8 @@ function contentText(content: unknown): string {
   return parts.filter((part) => part.length > 0).join('\n\n');
 }
 
+// History items with nothing Bob can take: reasoning Bob never produced, and
+// hosted tool calls whose tools are never offered to it.
 const DROPPED_ITEMS: ReadonlySet<string> = new Set([
   'reasoning',
   'web_search_call',
@@ -74,6 +85,8 @@ function translateInput(input: unknown, system: string[]): JsonRecord[] {
   if (!Array.isArray(input))
     throw new BobTranslationError('The request has no input.');
   const out: JsonRecord[] = [];
+  // Consecutive calls join the assistant message before them, as Chat
+  // Completions puts every parallel call on one assistant message.
   let assistant: JsonRecord | undefined;
   const pushCall = (id: string, name: string, args: string): void => {
     if (!assistant) {
@@ -156,6 +169,8 @@ function translateInput(input: unknown, system: string[]): JsonRecord[] {
         continue;
       }
       default:
+        // Codex resends the whole history, so an item type this adapter
+        // doesn't know is left out rather than refused on every turn.
         continue;
     }
   }
@@ -204,20 +219,26 @@ function translateTools(tools: unknown[]): TranslatedTools {
         },
       });
     }
+    // Hosted tools (web search, local shell, image generation) run at the
+    // provider; Bob can't run them, so they are not offered.
   }
   return { tools: out, customNames };
 }
 
 export interface TranslatedResponsesRequest extends TranslatedRequest {
+  /** Tools Codex declared freeform; their calls return as custom calls. */
   readonly customToolNames: ReadonlySet<string>;
 }
 
+/** A Responses request as a Bob Chat Completions request. */
 export function translateResponsesRequest(
   request: JsonRecord,
 ): TranslatedResponsesRequest {
   const model = stringField(request, 'model');
   if (!model) throw new BobTranslationError('The request names no model.');
   const messages: JsonRecord[] = [];
+  // Instructions and every system or developer item join one leading system
+  // message: some Chat Completions backends refuse a system message later on.
   const system: string[] = [];
   const instructions = stringField(request, 'instructions');
   if (instructions) system.push(instructions);
@@ -236,6 +257,10 @@ export function translateResponsesRequest(
   if (topP !== undefined) body.top_p = topP;
   const translated = translateTools(arrayField(request, 'tools') ?? []);
   const choice = request.tool_choice;
+  // A forced tool must be one Bob was offered, not a dropped hosted tool,
+  // even when every offered tool was dropped.
+  // An object form that names no tool (such as `allowed_tools`) has no
+  // Chat Completions equivalent and is left out, so the default applies.
   const forced = isRecord(choice) ? stringField(choice, 'name') : undefined;
   if (forced !== undefined) {
     if (
@@ -269,6 +294,9 @@ export function translateResponsesRequest(
       },
     };
   }
+  // Not sent: `reasoning` (Bob's aliases are not qualified for reasoning
+  // control), `store`, `include`, `prompt_cache_key`, `service_tier` and
+  // client metadata, which Chat Completions doesn't define for Bob.
   return { body, stream, model, customToolNames: translated.customNames };
 }
 
@@ -338,6 +366,7 @@ function responseObject(
   };
 }
 
+/** A complete Bob response as a Responses object. */
 export function responsesObjectFromChat(
   chat: JsonRecord,
   request: TranslatedResponsesRequest,
@@ -391,6 +420,11 @@ interface OpenTool {
   arguments: string;
 }
 
+/**
+ * Turns Bob's `chat.completion.chunk` events into Responses stream events.
+ * Codex keeps the items from `response.output_item.done` and ends the turn on
+ * `response.completed`, which waits for Bob's usage chunk and `[DONE]`.
+ */
 export class ResponsesStreamTranslator {
   private started = false;
   private settled = false;
@@ -440,6 +474,7 @@ export class ResponsesStreamTranslator {
       if (delta) {
         const text = stringField(delta, 'content');
         if (text) this.textDelta(text, out);
+        // Closing a freeform call can fail the response; nothing follows it.
         if (this.settled) return out;
         for (const call of arrayField(delta, 'tool_calls') ?? []) {
           if (!isRecord(call)) continue;
@@ -565,6 +600,8 @@ export class ResponsesStreamTranslator {
         custom,
         arguments: '',
       };
+      // A freeform call's input is known only once its JSON is complete, so
+      // it is announced whole at the end rather than streamed.
       if (!custom)
         out.push(
           this.event('response.output_item.added', {
@@ -598,6 +635,7 @@ export class ResponsesStreamTranslator {
     return undefined;
   }
 
+  /** Close the open item; a failure when a freeform call's input is malformed. */
   private close(out: Uint8Array[]): Uint8Array[] | undefined {
     const open = this.open;
     if (!open) return undefined;
@@ -709,6 +747,7 @@ export class ResponsesStreamTranslator {
     return out;
   }
 
+  /** End the response with `response.failed`, once. */
   fail(message: string): Uint8Array[] {
     if (this.settled) return [];
     this.settled = true;

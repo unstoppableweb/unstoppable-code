@@ -1,6 +1,7 @@
 import type { QueuedChatMessage } from '@/stores/chatStore';
 import type { ScheduledQueuedMessage } from '@/lib/worktreeSessionPromptAutomations';
 
+/** A one-time scheduled send, shaped as a queued message for its bubble and editor. */
 export function scheduledMessageAsQueuedMessage(
   scheduled: ScheduledQueuedMessage,
 ): QueuedChatMessage {

@@ -10,6 +10,7 @@ function hasErrnoCode(error: unknown, code: string): boolean {
   );
 }
 
+/** Only call with a PID owned by a still-tracked process/terminal record. */
 export async function drainOwnedProcess(
   pid: number,
   isOwned: () => boolean = () => true,
@@ -24,18 +25,23 @@ export async function drainOwnedProcess(
   };
   let ownershipReleased = false;
   const exists = (target: number): boolean => {
+    // Once the tracked root reports exit, never probe a potentially reused PID;
+    // the root leads its group, so the -pid probe still covers it if alive.
     if (ownershipReleased && target === pid) return false;
     try {
       process.kill(target, 0);
       return true;
     } catch (error) {
       if (hasErrnoCode(error, 'ESRCH')) return false;
+      // A group member the signal could not end leaves nothing to wait for;
+      // EPERM on the owned root itself is unexpected, so it still throws.
       if (target < 0 && hasErrnoCode(error, 'EPERM')) return false;
       throw error;
     }
   };
   assertOwned();
   if (process.platform === 'win32') {
+    // Await taskkill's process-tree operation, not a renderer/PTY exit timer.
     await new Promise<void>((resolve, reject) => {
       execFile(
         'taskkill',
@@ -78,9 +84,14 @@ export async function drainOwnedProcess(
   }
   const deadline = Date.now() + 5_000;
   while (true) {
+    // The root can report exit while its SIGKILLed descendants are still
+    // exiting, so keep waiting for the process group: its ID stays reserved
+    // while any member remains.
     ownershipReleased ||= !isOwned();
     if (!exists(pid) && (process.platform === 'win32' || !exists(-pid))) break;
     if (Date.now() >= deadline) {
+      // Only a still-owned root fails the drain; an unreaped zombie can hold
+      // the group until the deadline, which then ends the wait as before.
       if (ownershipReleased) return;
       throw new Error(
         'An owned worktree process did not exit; archive cleanup remains pending.',
@@ -109,6 +120,7 @@ export function killChildProcessGroup(
   try {
     process.kill(-child.pid, signal);
   } catch {
+    // Process may already be gone or process groups may not be supported.
     try {
       child.kill(signal);
     } catch {

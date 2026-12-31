@@ -173,6 +173,7 @@ type HostOperationRefusal = Readonly<{
   retry: 'never' | 'same_request';
 }>;
 
+/** A typed host refusal (`operation`, revision 3), when complete. */
 function hostOperationRefusal(
   detail: CoreAgentSharingSerializedHostError,
 ): HostOperationRefusal | undefined {
@@ -183,11 +184,19 @@ function hostOperationRefusal(
     : undefined;
 }
 
+// The seam's own fixed sentences (desktop `daemonUnavailableError` and
+// `daemonNotOfferedError`), so a share failure never echoes host text.
 const HOST_SERVICE_UNAVAILABLE_MESSAGE =
   "The app's background service is unavailable. Try again in a moment.";
-export const HOST_SERVICE_NOT_OFFERED_MESSAGE =
-  'Restart the app to update it and its background service, then try again.';
+const HOST_SERVICE_NOT_OFFERED_MESSAGE =
+  'Restart the app to update its background service, then try again.';
 
+/**
+ * CAN-10577: the typed host refusal as this operation's error, with the same
+ * kind and retry. A host step that sent no Cloud write claims `effects:
+ * 'none'`, which IPC presentation requires (`OPERATION_CODE_PRESENTATIONS`);
+ * one that did proves nothing, so it presents as unexpected.
+ */
 function hostOperationError(
   refusal: HostOperationRefusal,
   message: string,
@@ -265,6 +274,8 @@ export function classifyAgentShareFailure(
     }
     const refusal = hostOperationRefusal(error.detail);
     const refusalStage = error.detail.shareStage ?? stage;
+    // A refusal after the publication write was sent proves nothing about
+    // it: that stays the generic, uncertain failure below.
     if (refusal && !(refusalStage === 'publish' && writeSent)) {
       const notOffered = refusal.operationKind === 'capability_unavailable';
       const committed = refusalStage === 'finish';
@@ -310,20 +321,6 @@ export function classifyAgentShareFailure(
   }
   if (
     !(stage === 'publish' && options.writeSent) &&
-    error instanceof CanopyOperationError &&
-    error.payload.code === 'core.agentSharing.hostServiceNotOffered'
-  ) {
-    return {
-      version: 1,
-      kind: 'unavailable',
-      stage,
-      message: HOST_SERVICE_NOT_OFFERED_MESSAGE,
-      commitState: stage === 'finish' ? 'committed' : 'not-committed',
-      retryable: false,
-    };
-  }
-  if (
-    !(stage === 'publish' && options.writeSent) &&
     error instanceof Error &&
     RESOURCE_REFUSAL.test(error.message.trim())
   ) {
@@ -364,6 +361,12 @@ const AGENT_SHARING_ERROR_CODES: ReadonlySet<string> =
     'core.agentSharing.hostServiceNotOffered',
   ]);
 
+/**
+ * The shared `AgentDefinitionsStore` throws `core.agentDefinitions.*` codes,
+ * which `core.agentSharing.*` error schemas reject (the dispatcher would then
+ * replace the error with a generic internal one). Map them onto the sharing
+ * code with the same meaning, keeping the kind, message and retry directive.
+ */
 function sharingCodeFor(
   code: string,
   fallbackCode: CoreAgentSharingErrorCode,

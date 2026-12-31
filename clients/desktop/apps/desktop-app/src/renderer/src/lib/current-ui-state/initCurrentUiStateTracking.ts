@@ -15,11 +15,17 @@ import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useTerminalStore } from '@/stores/terminalStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { useWorkspaceLayoutModeStore } from '@/stores/workspaceLayoutModeStore';
-import { chatUiStateInputsChanged } from './chat-ui-state-inputs';
 import { throttleTrailing } from './throttle-trailing';
 
+/**
+ * `setWidth` fires once per `mousemove` while the sidebar resize handle is
+ * being dragged, and each notification triggers a full snapshot build+hash.
+ * Throttle only this subscription (trailing edge, so the final width always
+ * lands) to cap recomputes at roughly 1 per 100ms during a drag. See
+ * `throttle-trailing.ts` for why 100ms was chosen over a
+ * `requestAnimationFrame` batch.
+ */
 const SIDEBAR_RECOMPUTE_THROTTLE_MS = 100;
-const CHAT_CONTENT_RECOMPUTE_THROTTLE_MS = 1_000;
 
 interface RelevantPipelinePauseFacts {
   executionId: string | null;
@@ -77,9 +83,23 @@ function pipelinePauseFactsChanged(
   );
 }
 
+/**
+ * Wire the current-UI-state envelope to recompute whenever any of the
+ * top-level renderer stores publish a new value. Component-local reporters
+ * call {@link useCurrentUiStateReporter} for state that lives outside these
+ * stores.
+ *
+ * Returns a disposer so the App.tsx mount effect can detach the
+ * subscriptions on unmount (matters for renderer hot-reload but not for the
+ * production process).
+ */
 export function initCurrentUiStateTracking(): () => void {
   let disposed = false;
   let queued = false;
+  // A navigation writes to several of these stores, about a dozen times in
+  // one switch, and each write rebuilt and hashed the whole snapshot inside
+  // the switch's first frame. Writes made together rebuild it once, in a
+  // microtask once the code that made them returns.
   const recompute = (): void => {
     if (queued) return;
     queued = true;
@@ -91,14 +111,7 @@ export function initCurrentUiStateTracking(): () => void {
 
   const unsubNav = useNavigationStore.subscribe(recompute);
   const unsubNavigationHistory = useNavigationHistoryStore.subscribe(recompute);
-  const throttledChatContentRecompute = throttleTrailing(
-    recompute,
-    CHAT_CONTENT_RECOMPUTE_THROTTLE_MS,
-  );
-  const unsubChat = useChatStore.subscribe((state, previousState) => {
-    if (chatUiStateInputsChanged(state, previousState)) recompute();
-    else throttledChatContentRecompute();
-  });
+  const unsubChat = useChatStore.subscribe(recompute);
   const unsubFeatureFlags = useFeatureFlagsStore.subscribe(recompute);
   const unsubLabs = useLabsExperimentsStore.subscribe(
     (state, previousState) => {
@@ -122,6 +135,11 @@ export function initCurrentUiStateTracking(): () => void {
   );
   const unsubPipelineRuns = usePipelineRunsStore.subscribe(
     (state, previousState) => {
+      // The hidden UI snapshot deliberately excludes pipeline logs and
+      // detail. Step output lives in `pipelineStepLogStore`; row changes only
+      // matter when the relevant run's state-exists or input-pause facts
+      // change. Avoid rebuilding + hashing the full snapshot for step/job
+      // events that do not affect those facts.
       const selectionChanged =
         state.currentProjectId !== previousState.currentProjectId ||
         state.currentWorktreeId !== previousState.currentWorktreeId ||
@@ -138,9 +156,14 @@ export function initCurrentUiStateTracking(): () => void {
   const unsubPanelLayout = usePanelLayoutStore.subscribe(recompute);
   const unsubWorkspaceLayoutMode =
     useWorkspaceLayoutModeStore.subscribe(recompute);
+  // Browser summary is derived centrally from the panel layout + browser
+  // store (no per-surface `browser.drawer` reporter), so browser-store
+  // changes (active browser, titles, loading, diagnostics) recompute too.
   const unsubBrowser = useBrowserStore.subscribe(recompute);
   const unsubAppAdvisorWindow =
     window.api?.appAdvisor?.onWindowUiStateChanged?.((state) => {
+      // The popout nav's bulk removal dialog, read by the snapshot builder
+      // beside the main rail's.
       useCurrentUiStateStore
         .getState()
         .updateSlice(
@@ -153,9 +176,13 @@ export function initCurrentUiStateTracking(): () => void {
       useCurrentUiStateStore.getState().updateSlice('appAdvisor.window', {
         activeWorkEntryId: state.activeWorkEntryId,
         activeChatId: state.activeChatId,
+        // The Bot page's selected entry; the mirror reads it as seen while
+        // the page is on screen (CAN-9868).
         shownWorkEntryId: state.shownWorkEntryId ?? null,
         navCollapsed: state.navCollapsed,
         groupEditorId: state.groupEditorId ?? null,
+        // The custom Bot the Bot renderer shows; `useShownCustomBot` reads it
+        // so the main window's Bot row and top bar follow that Bot.
         botId: typeof state.botId === 'string' ? state.botId : null,
         settingsModalOpen: state.settingsModalOpen,
         archivedOverviewOpen: state.archivedOverviewOpen,
@@ -174,6 +201,8 @@ export function initCurrentUiStateTracking(): () => void {
   );
   const unsubSidebar = useSidebarStore.subscribe(throttledSidebarRecompute);
 
+  // Compute once so consumers reading the envelope at startup see a
+  // non-empty snapshot.
   useCurrentUiStateStore.getState().recomputeEnvelope();
 
   return (): void => {
@@ -181,7 +210,6 @@ export function initCurrentUiStateTracking(): () => void {
     unsubNav();
     unsubNavigationHistory();
     unsubChat();
-    throttledChatContentRecompute.cancel();
     unsubFeatureFlags();
     unsubLabs();
     unsubWorkspaceContext();

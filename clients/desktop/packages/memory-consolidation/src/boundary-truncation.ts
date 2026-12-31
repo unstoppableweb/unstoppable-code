@@ -1,5 +1,6 @@
 import { utf8ByteLength } from './text';
 
+/** Appended where recalled memory was shortened, pointing at the full text. */
 export const LOCAL_MEMORY_MORE_MARKER =
   '[More is saved; use SearchMemory or ReadMemory to see it.]';
 
@@ -10,7 +11,13 @@ export interface BoundaryLimits {
 }
 
 export interface BoundaryClipOptions {
+  /** Appended on its own line when anything is cut; counted in the limits. */
   marker?: string;
+  /**
+   * When not even one whole line fits, keep the leading whole sentences of
+   * the first line instead of nothing. For free-text notes, whose body is
+   * often a single paragraph.
+   */
   sentences?: boolean;
 }
 
@@ -23,6 +30,10 @@ const HEADING = /^#{1,6}\s/;
 const FENCE = /^\s*(```|~~~)/;
 const SENTENCE_END = /(?<=[.!?])\s+/;
 
+/**
+ * Lines in a memory file, the way the index limits count them: trailing
+ * newlines end the last line rather than starting another.
+ */
 export function countMemoryLines(text: string): number {
   const normalized = text.replace(/\r\n/g, '\n').replace(/\n+$/g, '');
   return normalized.length === 0 ? 0 : normalized.split('\n').length;
@@ -37,6 +48,7 @@ function fits(text: string, limits: BoundaryLimits): boolean {
   );
 }
 
+/** Splits at headings outside code fences; each section keeps its heading. */
 function splitSections(lines: string[]): string[][] {
   const sections: string[][] = [[]];
   let inFence = false;
@@ -57,6 +69,7 @@ function hasBody(lines: string[]): boolean {
   return lines.some((line) => line.trim() !== '' && !HEADING.test(line));
 }
 
+/** Drops a trailing unclosed code fence and trailing headings or blanks. */
 function tidyCut(lines: string[]): string[] {
   const kept = [...lines];
   let openFence = -1;
@@ -87,6 +100,14 @@ function leadingSentences(
   return kept;
 }
 
+/**
+ * Shortens Markdown to the limits without cutting inside a line. Whole
+ * sections (a heading and its body) are kept in order; the first section
+ * that does not fit is dropped with everything after it. Only when no
+ * section body fits at all is that section cut at a line boundary, so a
+ * single long section still yields its leading lines. Order is preserved;
+ * nothing is reordered or skipped over.
+ */
 export function clipAtBoundaries(
   text: string,
   limits: BoundaryLimits,
@@ -116,6 +137,11 @@ export function clipAtBoundaries(
   return { text: clipped, truncated: true };
 }
 
+/**
+ * The leading whole lines of a section too big to keep whole, or with
+ * `sentences`, the leading whole sentences of its first line when no line
+ * fits.
+ */
 function leadingPartOf(
   section: string[],
   kept: string[],

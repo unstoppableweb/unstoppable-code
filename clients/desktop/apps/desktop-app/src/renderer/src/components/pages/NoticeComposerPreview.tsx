@@ -7,12 +7,46 @@ import {
 } from './noticeStateGalleryData';
 import { Stack, Chip, Heading, Surface } from '@canopy/ui-shared/components';
 
+/**
+ * The composer preview at the top of the Notice States gallery: the real
+ * `ChatInput` on the real chat ground, so a notice is reviewed at the width
+ * and against the surface it actually ships on rather than in an isolated
+ * row. The selected notice rides in `beforeComposer`, the slot just under
+ * the live notice stack, and carries that stack's own bottom margin so it
+ * sits exactly where a raised notice does.
+ *
+ * The composer is the shipping component, not a mock, so it is pointed at a
+ * chat that cannot exist. That matters: several of its controls fall back to
+ * the SELECTED worktree's active tab when no `targetOverride` is given
+ * (`getWorktreeChatContext` and `togglePlanMode` both read `selectedWorktree`
+ * plus `activeTabId`), so an unpointed preview would edit whichever real chat
+ * the developer had open. With the synthetic target every one of those
+ * lookups misses its `worktreeChats` key and bails.
+ *
+ * The inert `onSendMessage` is load-bearing too, not decoration: passing it
+ * without `nativeSessionComposer` is what nulls `bannerTarget` and
+ * `sessionChatTarget` inside `ChatInput`, which stands down the live banner
+ * stack, the tool-approval dock, scheduled send, and usage-limit resume. It
+ * also swallows every send. Paste and drop are swallowed here, because those
+ * two handlers copy files into a workspace before any target check.
+ *
+ * One residual: the composer's own attach item still opens a file dialog,
+ * and picking a file writes under the synthetic workspace id rather than a
+ * real one. Nothing reads that directory and no shipping prop hides the
+ * affordance, so it is left alone rather than bent around a dev page.
+ */
+
+/**
+ * Ids that no real project, worktree, or chat can hold, so every target-keyed
+ * store lookup inside the composer misses.
+ */
 const PREVIEW_TARGET = {
   projectId: 'notice-states-preview',
   worktreeId: 'notice-states-preview',
   chatId: 'notice-states-preview',
 } as const;
 
+/** A chat that exists only for layout. */
 const PREVIEW_TAB: ActiveComposerView = {
   id: 'notice-states-preview',
   title: 'Notice preview',
@@ -34,6 +68,7 @@ const COMPOSER_ENTRIES: readonly NoticeGalleryEntry[] =
 export function NoticeComposerPreview({
   renderNotice,
 }: {
+  /** Renders one gallery entry through the shared `Notice`. */
   renderNotice: (entry: NoticeGalleryEntry) => JSX.Element;
 }): JSX.Element {
   const [selectedId, setSelectedId] = useState<string | null>(
@@ -43,6 +78,14 @@ export function NoticeComposerPreview({
     COMPOSER_ENTRIES.find((entry) => entry.id === selectedId) ?? null;
   const surfaceRef = useRef<HTMLDivElement>(null);
 
+  // Paste and drop reach `importWorktreeAttachments` before any target
+  // check, so they would copy a pasted screenshot into a real workspace.
+  // This takes plain-text paste with it, which is the accepted cost: the
+  // handler cannot tell the two apart before it has already resolved a
+  // destination.
+  // `ChatInput` takes drops on its chat area, or on its own root when no
+  // ancestor is marked as one (as here), so this ancestor capture listener
+  // still wins.
   useEffect(() => {
     const el = surfaceRef.current;
     if (!el) return undefined;
@@ -99,6 +142,9 @@ export function NoticeComposerPreview({
         ))}
       </div>
 
+      {/* The composer centers itself at `--chat-composer-shell-width`, so the
+          frame stays full width and lets it find its own measure, exactly as
+          the chat panel does. */}
       <Surface variant="sunken" corner="8">
         <div
           className="flex flex-col justify-end min-h-155"
@@ -109,6 +155,7 @@ export function NoticeComposerPreview({
             tab={PREVIEW_TAB}
             targetOverride={PREVIEW_TARGET}
             composerShortcutsEnabled={false}
+            // A plan-mode toggle with no session behind it can only mislead.
             hidePlanMode
             hideDirectoryPicker
             disableFileTypeahead
@@ -116,6 +163,9 @@ export function NoticeComposerPreview({
             onSendMessage={(): Promise<void> => Promise.resolve()}
             {...(selected
               ? {
+                  // `mb-1.5` mirrors the live stack's own bottom margin
+                  // (`chat-input-notices` in `ChatInput`); keep the two in
+                  // step so this page shows the real gap.
                   beforeComposer: (
                     <div className="pb-1.5">{renderNotice(selected)}</div>
                   ),

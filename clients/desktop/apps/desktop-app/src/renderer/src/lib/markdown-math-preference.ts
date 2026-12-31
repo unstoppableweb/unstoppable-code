@@ -9,9 +9,15 @@ let unsubscribeLocal: (() => void) | null = null;
 
 function applyPreferences(preferences: PreferencesData): void {
   revision += 1;
+  // Absent means a file from before the setting existed: keep the default.
   setSingleDollarMathEnabled(preferences.singleDollarMath !== false);
 }
 
+/**
+ * Applies the Display setting for `$...$` math (CAN-5124) to shared Markdown
+ * before React mounts, then follows saves. A newer broadcast wins over the
+ * initial load; a failed load keeps the default (on).
+ */
 export function initializeMarkdownMathPreference(): Promise<void> {
   if (initialization !== null) return initialization;
   const before = revision;
@@ -21,7 +27,9 @@ export function initializeMarkdownMathPreference(): Promise<void> {
     try {
       const preferences = await window.api.loadPreferences();
       if (revision === before) applyPreferences(preferences);
-    } catch {}
+    } catch {
+      // Keep the default until a preference broadcast arrives.
+    }
   })();
   return initialization;
 }

@@ -9,17 +9,29 @@ import type {
   StoredPipelineLock,
 } from './definitions-store';
 
+/** The module the daemon's definitions writes claim for admission. */
 export const DAEMON_PIPELINE_DEFINITION_STORE_MODULE =
   'packages/core-runtime/src/node/pipeline/store/definitions-store.ts';
 
 export interface DaemonPipelineDefinitionStoreEnvironmentOptions {
+  /** The data root the daemon checked at startup. */
   readonly dataRoot: string;
+  /** The packaged daemon's bundled definitions folder. */
   readonly bundledPipelinesDir: string;
+  /** core-platform's owner lock, the one Electron main and the CLI take. */
   readonly lock: StoredPipelineLock;
+  /** core-platform's directory flush. */
   readonly flushDirectorySync: (directory: string) => void;
+  /** The daemon's own OS, which its writes claim (CAN-7524). */
   readonly platform: StorageHostPlatform;
 }
 
+/**
+ * The definitions store's environment over the daemon's own data root
+ * (CAN-5092): the same layout and lock file as Electron main's, its own
+ * durable install, and the daemon as the default writer. Dormant: nothing
+ * in production builds a store over it.
+ */
 export function createDaemonPipelineDefinitionStoreEnvironment(
   options: DaemonPipelineDefinitionStoreEnvironmentOptions,
 ): PipelineDefinitionStoreEnvironment {
@@ -59,6 +71,8 @@ export function createDaemonPipelineDefinitionStoreEnvironment(
       pruneDamagedCopiesSync(join(userDir(), 'index.json'));
     },
     defaultWriter: () => 'daemon',
+    // The daemon owns the definitions (CAN-9910): its index format keeps
+    // earlier builds from writing beside it.
     claimsIndexVersion: true,
     defaultPlatform: () => options.platform,
     writerModule: DAEMON_PIPELINE_DEFINITION_STORE_MODULE,

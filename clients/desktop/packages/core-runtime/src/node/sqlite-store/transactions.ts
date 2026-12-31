@@ -149,6 +149,7 @@ export function executeSqliteStoreWrite(
         };
       }
     }
+    // A full write keeps the new page limit on commit and restores the prior limit on rollback.
     captureLimit();
     const result = runInSqliteStoreScope(db, 'write', (scoped) =>
       call.run({ sql: scoped.sql, now: options.now, readOnly: false }),

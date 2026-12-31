@@ -1,12 +1,6 @@
 'use client';
 
-import {
-  createContext,
-  useContext,
-  useMemo,
-  type JSX,
-  type ReactNode,
-} from 'react';
+import { createContext, useContext, type JSX, type ReactNode } from 'react';
 import {
   useOptionalCanopyClient,
   useWorkEntryAutoDeleteStore,
@@ -25,7 +19,6 @@ import type { WorkEntryAutoDeleteRowState } from '@canopy/protocol';
 interface SidebarAutoDeleteContextValue {
   readonly state: WorkEntryAutoDeleteState;
   readonly client: CanopyClient;
-  readonly manageableTargets: string;
 }
 const SidebarAutoDeleteContext =
   createContext<SidebarAutoDeleteContextValue | null>(null);
@@ -37,6 +30,10 @@ export interface SidebarAutoDeleteRowBinding {
   readonly onAutoDeleteDisarm?: () => void;
 }
 
+/**
+ * Whether a row has removal armed, so its auto-delete badge holds the row's
+ * end. Unlike the menu item, this holds in read-only hosts too.
+ */
 export function useSidebarAutoDeleteArmed(): (
   workspaceId: string,
   targetId: string,
@@ -46,24 +43,20 @@ export function useSidebarAutoDeleteArmed(): (
     context?.state.workspaces[workspaceId]?.[targetId] !== undefined;
 }
 
-function managesAutoDelete(client: CanopyClient, targetId: string): boolean {
-  const capabilities =
-    client.capabilitiesFor?.(targetId) ?? client.capabilities;
-  return (
-    capabilities.workEntryAutoDelete === 'manage' &&
-    client.disarmWorkEntryAutoDelete !== undefined &&
-    client.resolveWorkEntryAutoDeleteBranch !== undefined
-  );
-}
-
+/** Both shared and host-owned Work Entry adapters use this same intent binding. */
 export function useSidebarAutoDelete(
   target: AutoDeleteTarget,
 ): SidebarAutoDeleteRowBinding {
   const context = useContext(SidebarAutoDeleteContext);
   const autoDelete =
     context?.state.workspaces[target.workspaceId]?.[target.targetId];
+  const capabilities =
+    context?.client.capabilitiesFor?.(target.targetId) ??
+    context?.client.capabilities;
   const manage =
-    context !== null && managesAutoDelete(context.client, target.targetId);
+    capabilities?.workEntryAutoDelete === 'manage' &&
+    context?.client.disarmWorkEntryAutoDelete !== undefined &&
+    context?.client.resolveWorkEntryAutoDeleteBranch !== undefined;
   return {
     autoDelete,
     autoDeleteReadOnly: !manage,
@@ -115,16 +108,8 @@ function ConnectedSidebarAutoDeleteProvider({
   const retentionDays = question
     ? retentionDaysFor?.(question.workspaceId)
     : undefined;
-  const manageableTargets = Object.values(state.workspaces)
-    .flatMap((targets) => Object.keys(targets ?? {}))
-    .filter((targetId) => managesAutoDelete(client, targetId))
-    .join('\n');
-  const value = useMemo(
-    (): SidebarAutoDeleteContextValue => ({ state, client, manageableTargets }),
-    [state, client, manageableTargets],
-  );
   return (
-    <SidebarAutoDeleteContext.Provider value={value}>
+    <SidebarAutoDeleteContext.Provider value={{ state, client }}>
       {children}
       {question && row?.state === 'awaiting-branch-confirmation' && (
         <ConfirmDialog
@@ -168,6 +153,7 @@ function ConnectedSidebarAutoDeleteProvider({
   );
 }
 
+/** Optional so standalone previews without a client keep their existing behavior. */
 export function SidebarAutoDeleteProvider({
   children,
   retentionDaysFor,
@@ -188,6 +174,7 @@ export function SidebarAutoDeleteProvider({
   );
 }
 
+/** Shared worktree menu insertion; bulk menus intentionally do not inherit it. */
 export function useSidebarAutoDeleteMenu(): (
   workspaceId: string,
   targetId: string,

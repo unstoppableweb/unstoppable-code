@@ -31,20 +31,27 @@ import {
   onElectronDaemonLeaseActive,
   peekElectronDaemonHost,
 } from './electron-daemon-access';
-import { isReadLeaseLost } from './daemon-read-lease';
 import { getElectronDaemonHealth } from './electron-daemon-health';
-import { isLeaseRefusal } from './electron-daemon-worktree-access';
 import type { ElectronDaemonSession } from './electron-daemon-connection';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
 type DaemonSession = ElectronDaemonSession<ElectronDaemonClient>;
 
+/** Whether a session's manifest offers this desktop the Agent definitions. */
 function offersAgentDefinitions(client: {
   readonly manifest: { has(kind: 'operations', name: string): boolean };
 }): boolean {
   return client.manifest.has('operations', 'core.agentDefinitions.list');
 }
 
+/**
+ * Platforms routing all 10 `core.agentDefinitions.*` ops to core-daemon:
+ * proven peer only (Windows main too since CAN-5771 D19). core-daemon is the
+ * only writer of agent-models.json (CAN-9909): an unselected host, or an
+ * attached desktop the daemon offers none of the ops, fails closed as
+ * unavailable and never reads or writes the file in process. A session that
+ * attached before the owner handover is replaced once (reprobe naming it).
+ */
 export const DAEMON_AGENT_DEFINITIONS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -59,36 +66,35 @@ export type AgentDefinitionsDaemonClient = Pick<
 >;
 export interface DaemonAgentDefinitionsRouteOptions {
   readonly connect: () => Promise<AgentDefinitionsDaemonClient>;
+  readonly reattachDelayMs?: number;
+  readonly selectDaemon?: () => boolean;
   readonly onClose?: () => void;
   readonly onDaemonReady?: (listener: () => void) => () => void;
   readonly canAttachStream?: () => boolean;
+  /**
+   * Called when the daemon refuses an Agent definition operation on this
+   * session (an attached, non-peer desktop). Once this process is the
+   * launching peer (CAN-6986 owner handover) it replaces the session that
+   * attached before the handover and resolves the replacement's client, on
+   * which the call is sent once more; null when no re-attach can help.
+   */
   readonly reattachAsPeer?: () => Promise<AgentDefinitionsDaemonClient | null>;
-  readonly settleAccount?: () => Promise<unknown>;
 }
 
 type QOpt<K extends QName> = (p?: QIn<K>, o?: QOpts) => Promise<QOut<K>>;
 type Q<K extends QName> = (p: QIn<K>, o?: QOpts) => Promise<QOut<K>>;
 type I<K extends IName> = (p: IIn<K>, o?: IOpts) => Promise<IOut<K>>;
-type Removal<K extends IName> = (
-  p: IIn<K>,
-  o?: IOpts,
-  assertCanRemove?: () => void,
-) => Promise<IOut<K>>;
 
 export interface DaemonAgentDefinitionsRoute {
   list: QOpt<'core.agentDefinitions.list'>;
   get: Q<'core.agentDefinitions.get'>;
-  listAllowed(
-    options?: IOpts,
-  ): Promise<IOut<'core.agentDefinitions.access.list'>>;
-  getAllowed: I<'core.agentDefinitions.access.get'>;
   save: I<'core.agentDefinitions.save'>;
-  delete: Removal<'core.agentDefinitions.delete'>;
+  delete: I<'core.agentDefinitions.delete'>;
   detectPublic: Q<'core.agentDefinitions.detectPublic'>;
   importPublic: I<'core.agentDefinitions.importPublic'>;
   importReadiness: Q<'core.agentDefinitions.importReadiness'>;
   publicImportReadiness: Q<'core.agentDefinitions.publicImportReadiness'>;
-  uninstallPublic: Removal<'core.agentDefinitions.uninstallPublic'>;
+  uninstallPublic: I<'core.agentDefinitions.uninstallPublic'>;
   subscribeEvents(listener: (item: EventItem) => void): () => void;
   close(): void;
 }
@@ -101,12 +107,14 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
+/** Whether agent-definition operations route to core-daemon on this host. */
 export function selectDaemonAgentDefinitions(
   platform: PlatformOperatingSystem | null = hostPlatform(),
 ): boolean {
   return platform !== null && DAEMON_AGENT_DEFINITIONS_PLATFORMS[platform];
 }
 
+/** Unwraps a daemon protocol error into a plain `Error` for legacy IPC contracts. */
 export function unwrapAgentDefinitionsError(error: unknown): never {
   if (
     error instanceof CanopyClientError ||
@@ -117,7 +125,6 @@ export function unwrapAgentDefinitionsError(error: unknown): never {
   throw error;
 }
 
-const REATTACH_MS = 500;
 const MAX_REATTACH_MS = 30_000;
 const UNAVAILABLE = {
   kind: 'unavailable',
@@ -126,9 +133,11 @@ const UNAVAILABLE = {
 } as const;
 const isOperationRefusal = (e: unknown): boolean =>
   e instanceof CanopyClientError && e.payload.kind === 'capability_unavailable';
+/** A call its session's replacement or close cut short: never surfaced raw. */
 const isCancelled = (e: unknown): boolean =>
   (e instanceof CanopyClientError || e instanceof CanopyOperationError) &&
   e.payload.kind === 'cancelled';
+/** The fail-closed answer wherever core-daemon can't serve the operation. */
 const unavailable = (): CanopyClientError => new CanopyClientError(UNAVAILABLE);
 const isTerminalRefusal = (e: unknown): boolean =>
   e instanceof CanopyClientError &&
@@ -138,27 +147,31 @@ const isTerminalRefusal = (e: unknown): boolean =>
 export function createDaemonAgentDefinitionsRoute(
   options: DaemonAgentDefinitionsRouteOptions,
 ): DaemonAgentDefinitionsRoute {
-  const { canAttachStream = (): boolean => true } = options;
+  const {
+    reattachDelayMs = 500,
+    selectDaemon = (): boolean => selectDaemonAgentDefinitions(),
+    canAttachStream = (): boolean => true,
+  } = options;
   const listeners = new Set<(item: EventItem) => void>();
   let daemonReadySeen = options.onDaemonReady === undefined;
   let closed = false;
-  let nextDelayMs = REATTACH_MS;
+  let nextDelayMs = reattachDelayMs;
   let attachedBefore = false;
   let connecting = false;
   let reattachTimer: ReturnType<typeof setTimeout> | undefined;
-  let openingSignal: AbortSignal | undefined;
   let activeStream: { handle: unknown; cleanup: () => void } | undefined;
   const notifyListeners = (item: EventItem): void => {
     for (const listener of Array.from(listeners)) {
       try {
         listener(item);
-      } catch {}
+      } catch {
+        // One listener failing never stops sibling notifications.
+      }
     }
   };
   const markDaemonReady = (): void => {
     daemonReadySeen = true;
-    if (!closed && listeners.size > 0 && selectDaemonAgentDefinitions())
-      ensureStream();
+    if (!closed && listeners.size > 0 && selectDaemon()) ensureStream();
   };
   let stopDaemonReady = options.onDaemonReady?.(() => markDaemonReady());
   const reattachAsPeer =
@@ -167,6 +180,12 @@ export function createDaemonAgentDefinitionsRoute(
   type Attempt<T> = (
     client: AgentDefinitionsDaemonClient,
   ) => Promise<{ readonly refused: true } | { readonly value: T }>;
+  /**
+   * Runs one attempt; on a refusal (the session is not the proven peer) asks
+   * for one replacement session after the owner handover and runs the call
+   * once more on it. Still refused, or no replacement: unavailable, never
+   * answered or written in process. Two attempts at most.
+   */
   const withPeerSession = async <T>(
     connectFirst: () => Promise<AgentDefinitionsDaemonClient>,
     attempt: Attempt<T>,
@@ -185,7 +204,7 @@ export function createDaemonAgentDefinitionsRoute(
     params: QIn<K>,
     callOptions: QOpts | undefined,
   ): Promise<QOut<K>> => {
-    if (!selectDaemonAgentDefinitions()) throw unavailable();
+    if (!selectDaemon()) throw unavailable();
     return withPeerSession<QOut<K>>(
       async () => {
         const client = await options.connect().catch((error: unknown) => {
@@ -204,8 +223,9 @@ export function createDaemonAgentDefinitionsRoute(
             ),
           };
         } catch (error) {
+          // An attached (non-peer) desktop is refused the read.
           if (isOperationRefusal(error)) return { refused: true };
-          if (isCancelled(error) || isReadLeaseLost(error)) throw unavailable();
+          if (isCancelled(error)) throw unavailable();
           throw error;
         }
       },
@@ -215,9 +235,8 @@ export function createDaemonAgentDefinitionsRoute(
     op: K,
     params: IIn<K>,
     callOptions: IOpts | undefined,
-    assertCanSend?: () => void,
   ): Promise<IOut<K>> => {
-    if (!selectDaemonAgentDefinitions()) throw unavailable();
+    if (!selectDaemon()) throw unavailable();
     return withPeerSession<IOut<K>>(
       async () => {
         let client: AgentDefinitionsDaemonClient;
@@ -230,13 +249,8 @@ export function createDaemonAgentDefinitionsRoute(
         return client;
       },
       async (client) => {
+        // An attached (non-peer) desktop is not offered the write: unsent.
         if (!client.manifest.has('operations', op)) return { refused: true };
-        if (
-          op === 'core.agentDefinitions.access.list' ||
-          op === 'core.agentDefinitions.access.get'
-        )
-          await options.settleAccount?.().catch(() => undefined);
-        assertCanSend?.();
         try {
           return {
             value: await client.instruction(
@@ -246,7 +260,7 @@ export function createDaemonAgentDefinitionsRoute(
             ),
           };
         } catch (error) {
-          if (isCancelled(error) || isLeaseRefusal(error)) throw unavailable();
+          if (isCancelled(error)) throw unavailable();
           throw error;
         }
       },
@@ -274,22 +288,13 @@ export function createDaemonAgentDefinitionsRoute(
   };
 
   function ensureStream(): void {
-    if (
-      !canAttach() ||
-      connecting ||
-      activeStream ||
-      (reattachTimer !== undefined && openingSignal && !openingSignal.aborted)
-    )
-      return;
-    clearReattachTimer();
-    openingSignal = undefined;
+    if (!canAttach() || connecting || activeStream) return;
     connecting = true;
     let suppressReattach = false;
     void options
       .connect()
       .then(async (client) => {
         if (closed || listeners.size === 0 || client.signal.aborted) return;
-        openingSignal = client.signal;
         const handle = await client.openStream('core.agentDefinitions.events', {
           cursor: null,
         });
@@ -297,7 +302,6 @@ export function createDaemonAgentDefinitionsRoute(
           handle.close();
           return;
         }
-        openingSignal = undefined;
         let endedSynchronously = false;
         let unsubscribeFrames = (): void => undefined;
         const dropAndReattach = (): void => {
@@ -325,7 +329,7 @@ export function createDaemonAgentDefinitionsRoute(
         if (endedSynchronously || activeStream?.handle !== handle)
           return unsubscribeFrames();
         clearReattachTimer();
-        nextDelayMs = REATTACH_MS;
+        nextDelayMs = reattachDelayMs;
         const reattached = attachedBefore;
         attachedBefore = true;
         if (reattached) {
@@ -354,11 +358,8 @@ export function createDaemonAgentDefinitionsRoute(
   return {
     list: (p = {}, o) => sendQuery('core.agentDefinitions.list', p, o),
     get: (p, o) => sendQuery('core.agentDefinitions.get', p, o),
-    listAllowed: (o) => sendWrite('core.agentDefinitions.access.list', {}, o),
-    getAllowed: (p, o) => sendWrite('core.agentDefinitions.access.get', p, o),
     save: (p, o) => sendWrite('core.agentDefinitions.save', p, o),
-    delete: (p, o, assertCanRemove) =>
-      sendWrite('core.agentDefinitions.delete', p, o, assertCanRemove),
+    delete: (p, o) => sendWrite('core.agentDefinitions.delete', p, o),
     detectPublic: (p, o) =>
       sendQuery('core.agentDefinitions.detectPublic', p, o),
     importPublic: (p, o) =>
@@ -367,12 +368,12 @@ export function createDaemonAgentDefinitionsRoute(
       sendQuery('core.agentDefinitions.importReadiness', p, o),
     publicImportReadiness: (p, o) =>
       sendQuery('core.agentDefinitions.publicImportReadiness', p, o),
-    uninstallPublic: (p, o, assertCanRemove) =>
-      sendWrite('core.agentDefinitions.uninstallPublic', p, o, assertCanRemove),
+    uninstallPublic: (p, o) =>
+      sendWrite('core.agentDefinitions.uninstallPublic', p, o),
     subscribeEvents(listener): () => void {
       if (closed) return () => undefined;
       listeners.add(listener);
-      if (selectDaemonAgentDefinitions()) ensureStream();
+      if (selectDaemon()) ensureStream();
       return () => {
         listeners.delete(listener);
         if (listeners.size === 0) {
@@ -409,6 +410,11 @@ export function getDaemonAgentDefinitionsRoute(): DaemonAgentDefinitionsRoute {
       CORE_AGENT_DEFINITIONS_GRANTS.write,
     ],
   });
+  // The session this route last used, and the replacements made after the
+  // owner handover: their handshake carries the peer proof, so a refusal on
+  // one is final and never replaced again. A plain attach is never final: on
+  // the shared events lane the pool can hand back a view of a socket that
+  // handshook before the handover.
   let current: DaemonSession | undefined;
   const finalSessions = new WeakSet<object>();
   const route = createDaemonAgentDefinitionsRoute({
@@ -420,6 +426,12 @@ export function getDaemonAgentDefinitionsRoute(): DaemonAgentDefinitionsRoute {
       current = session;
       return session.client;
     },
+    // CAN-10353 pattern (daemon-provider-auth-route.ts, same shared lane): a
+    // reopened desktop can attach to a surviving daemon before the CAN-6986
+    // owner handover adopts the peer credential. Once this process is the
+    // launching peer, replace that session (closing a view would leave the
+    // shared socket and its pre-handover handshake in place), once more if
+    // the pool hands back a view opened before the handover.
     reattachAsPeer: async () => {
       const stale = current;
       if (
@@ -439,6 +451,8 @@ export function getDaemonAgentDefinitionsRoute(): DaemonAgentDefinitionsRoute {
             { reprobe: true, replacing: [session] },
           );
         } catch (error) {
+          // Another call still holds the stale session: the next one
+          // replaces it. Unavailable until then.
           if (isCancelled(error)) return null;
           throw error;
         }
@@ -450,12 +464,6 @@ export function getDaemonAgentDefinitionsRoute(): DaemonAgentDefinitionsRoute {
       finalSessions.add(entry);
       current = entry;
       return entry.client;
-    },
-    settleAccount: async () => {
-      if (current === undefined) return;
-      const { daemonCloudAccountAdmissionIdentity } =
-        await import('../canopy-cloud/daemon-account-provisioning');
-      await daemonCloudAccountAdmissionIdentity(current.client);
     },
     onDaemonReady: onElectronDaemonLeaseActive,
     canAttachStream: () => !getElectronDaemonHealth().isLatched(),
@@ -470,6 +478,7 @@ export function getDaemonAgentDefinitionsRoute(): DaemonAgentDefinitionsRoute {
   return (defaultRoute = route);
 }
 
+/** Test-only seam for injecting a route backed by a live test daemon. */
 export function setDaemonAgentDefinitionsRouteForTests(
   route: DaemonAgentDefinitionsRoute | undefined,
 ): void {

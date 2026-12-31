@@ -15,6 +15,7 @@ import {
   readDesktopPipelineSnapshot,
 } from '../canopy-runtime/pipeline-definition-dispatch';
 import {
+  assertStoredPipelineContext,
   filterPersonalStoredPipelines,
   filterStoredPipelineContexts,
   filterProjectPipelineContexts,
@@ -24,7 +25,15 @@ import {
   PERSONAL_WORKSPACE_CONTEXT,
   serializeWorkspaceContext,
 } from '@canopy/protocol/workspace-context';
+import { isThinkingLevel } from '@canopy/desktop-shared/types';
+import {
+  codexSpeedFastMode,
+  isCodexSpeed,
+  readCodexSpeedRecord,
+  withCodexSpeed,
+} from '@canopy/execution-engine/lib/codex-speed';
 import type {
+  AgentModelConfig,
   RemoteControlEntityEnvelope,
   RemoteControlPipelineExecutionListPayload,
   RemoteControlPipelineExecutionListResult,
@@ -33,6 +42,8 @@ import type {
   RemoteControlPipelineGetResult,
   RemoteControlPipelineListPayload,
   RemoteControlPipelineRun,
+  RemoteControlPipelineRunPayload,
+  RemoteControlPipelineResumePayload,
   RemoteControlPipelineRunVariant,
   RemoteControlPipelinePauseCheckpoint,
   RemoteControlPipelineSummary,
@@ -47,9 +58,9 @@ import {
   portablePipelineTriggerTypes,
 } from '@canopy/protocol/pipelines';
 import { normalizeInstalledAt } from '@canopy/protocol/installed-items';
+import { sanitizePipelineSummaryForSync } from './sync-safe-pipeline-summary';
 import { pipelineDocumentRevision } from '../pipelines/pipeline-file-revision';
 import { normalizePipeline } from '@canopy/execution-engine/pipelines/normalize-pipeline';
-import { pausedActionMessage } from '@canopy/execution-engine/pipelines/paused-action-message';
 import { getDefaultShellTypeForCurrentProcess } from '@canopy/execution-engine/node/pipelines/default-shell';
 import { join, resolve } from 'node:path';
 import { COWORK_WORKSPACE_FILE_ROOT_ID } from '@canopy/protocol/ui-labels';
@@ -61,8 +72,10 @@ import {
   executionOwnerKind,
   stepBillingRoute,
 } from '@canopy/execution-engine/pipelines/step-billing-route';
+import { assertNotSplitLocked } from './split-lock-service';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { RemoteControlServiceError } from './remote-control-service-error';
-import { readPipelineFailureDebugContext } from '@canopy/execution-engine/node/pipelines/failure-debug-context';
+import { buildPipelineFailureDebugPrompt } from '@canopy/desktop-shared/lib/pipelineFailureDebugPrompt';
 import { isPathInside } from '../lib/path-safety';
 import { getFileBrowserRoots } from '../lib/file-browser-roots';
 import {
@@ -73,6 +86,7 @@ import {
 import { readAllSidebarItems } from '../lib/sidebar-items';
 import {
   UNATTENDED_PROJECT_DISCOVERY_LIMITS,
+  discoverProjectPipelines,
   discoverProjectPipelinesBoundedWithDocuments,
   type DiscoverProjectPipelinesLimits,
   loadProjectPipelineFromDisk,
@@ -81,6 +95,7 @@ import {
   validateProjectCheckoutRoot,
 } from '../pipelines/project-pipeline-discovery';
 import {
+  getStoredPipeline,
   getStoredPipelinePath,
   listStoredPipelines,
   withStoredPipelineIndexSnapshot,
@@ -91,7 +106,12 @@ import {
   loadExecutionState,
   parseExecutionStateText,
 } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
-import { listSharedPipelines } from '../pipelines/canopy-server-client';
+import { startPipelineExecutionFromMain } from '../pipelines/pipeline-handlers';
+import {
+  getSharedPipeline,
+  listSharedPipelines,
+} from '../pipelines/canopy-server-client';
+import { getSharedPackageReadinessFromDetail } from '../pipelines/pipeline-package-service';
 import {
   loadCanopyCloudAccountPublicState,
   subscribeCanopyCloudAccountChanges,
@@ -105,11 +125,17 @@ import {
   isSharedPipelineLocalId,
   parseSharedPipelineLocalId,
 } from '@canopy/desktop-shared/pipelines/shared-pipeline-id';
+import {
+  isPipelinePackageRunBlocked,
+  PIPELINE_PACKAGE_SETUP_REQUIRED_REMOTE_MESSAGE,
+} from '@canopy/desktop-shared/pipelines/package-readiness';
 import { createElectronExecutionRuntime } from '../pipelines/execution-runtime';
 import { getStepLogFilePath } from '@canopy/execution-engine/node/pipelines/executor/step-runner';
 import type {
   ExecutionState,
+  ExecutionEvent,
   JobResult,
+  StepOutputEvent,
   StepResult,
 } from '@canopy/execution-engine/node/pipelines/executor/types';
 import {
@@ -118,12 +144,13 @@ import {
   setTriggerTypes,
   type Pipeline,
   type PipelineInputDef,
+  type StepLogLocator,
 } from '@canopy/execution-engine/types/pipeline';
 import { withInferredInputPickers } from '@canopy/execution-engine/pipelines/input-pickers';
 import {
+  REMOTE_CONTROL_EVENT_BATCH_MAX_BYTES,
   projectRemoteControlPipelineDispatchInputs,
   projectRemoteControlPipelineMetadata,
-  sanitizePipelineSummaryForSync,
   worktreeScopedParentLocalId,
   type RemoteControlPipelineChatFollowUpPreparePayload,
   type RemoteControlPipelineListResult,
@@ -135,13 +162,30 @@ import {
 import { logMainProcessError } from '../lib/main-process-logging';
 import { toPipelineDefinitionViewModelWithoutCanonicalYaml } from '@canopy/desktop-shared/pipelines/pipeline-read-detail-adapter';
 import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
-import { listExecutions } from '../canopy-tools/worktree-actions';
+import { canResumeExecution } from '@canopy/ui-shared/lib/execution-actions';
+import {
+  listExecutions,
+  resumeExecution,
+  type WorktreeActionRuntime,
+} from '../canopy-tools/worktree-actions';
 
 function getPipelineExecutionsDir(): string {
   return join(getDataDir(), 'pipeline-executions');
 }
 const RUN_TAIL_MAX_BYTES = 8 * 1024;
+// Reserve most of the unsplittable event budget for the run skeleton and
+// envelope. Live tails use an LRU slice of the remaining eighth.
+const STREAM_STEP_TAILS_MAX_BYTES = Math.floor(
+  REMOTE_CONTROL_EVENT_BATCH_MAX_BYTES / 8,
+);
+const STREAM_STEP_TAILS_MAX_ENTRIES = 256;
+const STREAM_STEP_TAILS_TRUNCATION_MARKER =
+  '[Earlier live step output omitted to fit the transfer limit]\n';
 const REMOTE_CONTROL_PAUSE_REQUESTS_MAX_BYTES = 64 * 1024;
+const pipelineRunUpdateListeners = new Set<
+  (run: RemoteControlPipelineRun) => void
+>();
+const remoteControlPipelineMutationQueues = new Map<string, Promise<void>>();
 const remoteControlPipelineProjectionQueues = new Map<string, Promise<void>>();
 
 function serializeKeyedOperation<T>(
@@ -161,6 +205,22 @@ function serializeKeyedOperation<T>(
   return result;
 }
 
+function serializeRemoteControlPipelineMutation<T>(
+  executionId: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  return serializeKeyedOperation(
+    remoteControlPipelineMutationQueues,
+    executionId,
+    operation,
+  );
+}
+
+/**
+ * A trigger's input definitions for Remote Control, with the picker each
+ * input's steps imply added where the author declared none, so web shows
+ * the same pickers the desktop Run dialog does.
+ */
 function remoteControlInputDefs(
   pipeline: Pipeline,
   triggerType: 'dispatch' | 'plan_ready' | 'task_ready',
@@ -169,6 +229,40 @@ function remoteControlInputDefs(
   return defs ? withInferredInputPickers(defs, pipeline) : undefined;
 }
 
+function projectRemoteControlPipelineRun(
+  executionId: string,
+  projection: () => Promise<RemoteControlPipelineRun | null>,
+  options: {
+    portalCommandId?: string;
+    onRunUpdate?: (run: RemoteControlPipelineRun) => void;
+  } = {},
+): Promise<RemoteControlPipelineRun | null> {
+  return serializeKeyedOperation(
+    remoteControlPipelineProjectionQueues,
+    executionId,
+    async () => {
+      const run = await projection();
+      if (run) notifyPipelineRunUpdate(run, options);
+      return run;
+    },
+  );
+}
+
+export function subscribePipelineRunUpdates(
+  listener: (run: RemoteControlPipelineRun) => void,
+): () => void {
+  pipelineRunUpdateListeners.add(listener);
+  return (): void => {
+    pipelineRunUpdateListeners.delete(listener);
+  };
+}
+
+/**
+ * Desktop-attributed chat turns for one run (CAN-3619). Every projected
+ * `pipeline_run` carries them, with an explicit empty list when the run has
+ * no links so clients clear removed links. On a read failure the field is
+ * omitted, which clients treat as "unchanged".
+ */
 async function pipelineRunChatTurns(
   scope: PipelineRunChatLinksScope,
   executionId: string,
@@ -189,6 +283,11 @@ async function pipelineRunChatTurns(
 const STEP_TAIL_MAX_BYTES = 2 * 1024;
 const STEP_TAIL_READ_BYTES = STEP_TAIL_MAX_BYTES * 2 + 4;
 const STEP_TAIL_READ_CONCURRENCY = 8;
+const TERMINAL_PIPELINE_STATUSES = new Set<ExecutionState['status']>([
+  'success',
+  'failure',
+  'cancelled',
+]);
 
 interface AsyncLimit {
   run<T>(operation: () => Promise<T>): Promise<T>;
@@ -231,6 +330,15 @@ function createAsyncLimit(maxConcurrency: number): AsyncLimit {
 
 const stepTailReadLimit = createAsyncLimit(STEP_TAIL_READ_CONCURRENCY);
 
+interface RequestedRemoteControlStep {
+  jobId: string;
+  stepId: string;
+  attempt: number;
+  iteration: number;
+  recovery: number;
+  outputTail: string;
+}
+
 function mapRunStatus(status: string): RemoteControlPipelineRun['status'] {
   return status === 'failure' ? 'failed' : status;
 }
@@ -255,10 +363,14 @@ async function resolvePipelineDefinitionTarget(
   if (!item) return null;
   const worktrees = 'worktrees' in item ? item.worktrees : [];
   if (requestedWorktreeId !== undefined) {
+    // A requested worktree must belong to the workspace: the id is joined
+    // into a filesystem path, so an unknown one must never be resolved.
     return worktrees.some((worktree) => worktree.uuid === requestedWorktreeId)
       ? { item, worktreeId: requestedWorktreeId }
       : null;
   }
+  // Default to the top of the manual order. New worktrees lead it and are
+  // persisted before their checkout exists, so skip one still being set up.
   const worktreeId = (
     worktrees.find((worktree) => worktree.setupPhase !== 'git-pending') ??
     worktrees[0]
@@ -266,15 +378,143 @@ async function resolvePipelineDefinitionTarget(
   return worktreeId ? { item, worktreeId } : null;
 }
 
+/**
+ * Normalize a Portal run's model config. The exact Codex speed is read with
+ * canonical precedence (`speed`, then `fastMode`, then the deprecated
+ * top-level boolean) and preserved. Pipelines cannot run Ultra fast, so it is
+ * rejected — as are an unknown speed and a boolean contradicting its speed —
+ * before any receipt read, registration, or launch.
+ */
+function normalizeRemoteControlModelConfig(
+  request: RemoteControlPipelineRunPayload,
+): AgentModelConfig | undefined {
+  const requested = request.modelConfig;
+  const requestedSpeed: unknown = requested?.speed;
+  if (requestedSpeed !== undefined) {
+    if (!isCodexSpeed(requestedSpeed)) {
+      throw new RemoteControlServiceError(
+        'invalid_payload',
+        'modelConfig.speed must be standard, fast, or ultrafast.',
+      );
+    }
+    if (
+      typeof requested?.fastMode === 'boolean' &&
+      requested.fastMode !== codexSpeedFastMode(requestedSpeed)
+    ) {
+      throw new RemoteControlServiceError(
+        'invalid_payload',
+        'modelConfig.fastMode must match modelConfig.speed.',
+      );
+    }
+  }
+  const speed = readCodexSpeedRecord(requested, request.codexFastModeEnabled);
+  if (speed === 'ultrafast') {
+    throw new RemoteControlServiceError(
+      'invalid_payload',
+      'Workflows do not support Ultra fast. Choose Regular or Fast.',
+    );
+  }
+  const modelConfig: AgentModelConfig = {};
+  if (isThinkingLevel(requested?.thinkingLevel)) {
+    modelConfig.thinkingLevel = requested.thinkingLevel;
+  }
+  if (speed !== undefined) {
+    return withCodexSpeed(modelConfig, speed);
+  }
+  return Object.keys(modelConfig).length > 0 ? modelConfig : undefined;
+}
+
+function normalizeRemoteControlPipelineEvent(
+  request: RemoteControlPipelineRunPayload,
+): {
+  planId?: string;
+  eventName?: 'task_ready' | 'plan_ready';
+  eventData?: {
+    task_ready?: { task_text?: string };
+    plan_ready?: { plan_text?: string; planId?: string };
+  };
+} {
+  if (request.eventName === undefined) {
+    if (request.eventData !== undefined) {
+      throw new RemoteControlServiceError(
+        'invalid_payload',
+        'eventData requires an eventName.',
+      );
+    }
+    return request.planId === undefined ? {} : { planId: request.planId };
+  }
+  switch (request.eventName) {
+    case 'task_ready': {
+      const taskText = request.eventData?.task_ready?.task_text;
+      if (typeof taskText !== 'string' || !taskText.trim()) {
+        throw new RemoteControlServiceError(
+          'invalid_payload',
+          'task_ready requires a non-empty task_text.',
+        );
+      }
+      if (request.planId !== undefined) {
+        throw new RemoteControlServiceError(
+          'invalid_payload',
+          'task_ready cannot target a plan.',
+        );
+      }
+      return {
+        eventName: 'task_ready',
+        eventData: { task_ready: { task_text: taskText } },
+      };
+    }
+    case 'plan_ready': {
+      const planText = request.eventData?.plan_ready?.plan_text;
+      if (typeof planText !== 'string' || !planText.trim()) {
+        throw new RemoteControlServiceError(
+          'invalid_payload',
+          'plan_ready requires a non-empty plan_text.',
+        );
+      }
+      const planId = request.planId ?? request.eventData?.plan_ready?.planId;
+      if (planId !== undefined) {
+        validateId(planId, 'planId');
+      }
+      return {
+        ...(planId !== undefined ? { planId } : {}),
+        eventName: 'plan_ready',
+        eventData: {
+          plan_ready: {
+            plan_text: planText,
+            ...(planId !== undefined ? { planId } : {}),
+          },
+        },
+      };
+    }
+    default:
+      throw new RemoteControlServiceError(
+        'invalid_payload',
+        'Unsupported pipeline eventName.',
+      );
+  }
+}
+
 async function resolvePipelineCwd(
   projectId: string,
   worktreeId: string,
+  requestedCwd?: string,
 ): Promise<string> {
   const { items } = await readAllSidebarItems();
   const item = items.find((candidate) => candidate.id === projectId);
-  return item?.type === 'single-repo'
-    ? getWorktreeDir(projectId, worktreeId)
-    : getWorkspaceWorktreeRootRepoDir(projectId, worktreeId);
+  const worktreeRoot =
+    item?.type === 'single-repo'
+      ? getWorktreeDir(projectId, worktreeId)
+      : getWorkspaceWorktreeRootRepoDir(projectId, worktreeId);
+  if (!requestedCwd) return worktreeRoot;
+
+  const resolvedCwd = resolve(worktreeRoot, requestedCwd);
+  if (!isPathInside(worktreeRoot, resolvedCwd)) {
+    throw new RemoteControlServiceError(
+      'invalid_payload',
+      'cwd must be inside the selected worktree.',
+    );
+  }
+  return resolvedCwd;
 }
 
 interface PipelineExecutionScope {
@@ -315,8 +555,10 @@ function assertExecutionMatchesScope(
   }
 }
 
+/** Largest serialized summary the synced pipeline document may carry. */
 const STRICT_PIPELINE_SUMMARY_MAX_BYTES = 16 * 1024;
 
+/** Bounds for unattended (inventory sync) discovery across every worktree. */
 const STRICT_DISCOVERY_LIMITS: DiscoverProjectPipelinesLimits =
   UNATTENDED_PROJECT_DISCOVERY_LIMITS;
 
@@ -326,6 +568,12 @@ export interface PipelineListTarget {
   cwd: string;
 }
 
+/**
+ * The checkout a worktree's project pipelines are discovered from, for a
+ * sidebar item the caller has already loaded (the inventory sync iterates
+ * every worktree of every item and must not reload the sidebar per
+ * worktree).
+ */
 export function pipelineListTargetFor(
   item: Awaited<ReturnType<typeof readAllSidebarItems>>['items'][number],
   worktreeLocalId: string,
@@ -351,6 +599,14 @@ export async function resolvePipelineListTarget(
   return pipelineListTargetFor(target.item, target.worktreeId);
 }
 
+/**
+ * The live list's local definitions, which core lists for the worktree:
+ * bundled, user and the checkout's project ones, a project definition
+ * shadowing a stored one with its id. A stored row keeps its file path, as
+ * {@link listStoredPipelineInfos} does, since it can be shared; one whose
+ * file is gone is dropped. A store or checkout that cannot be read is left
+ * out rather than failing the snapshot.
+ */
 async function listRemoteControlPipelineInfos(scope: {
   workspaceId: string;
   worktreeId: string;
@@ -362,9 +618,11 @@ async function listRemoteControlPipelineInfos(scope: {
       { sources, scope },
       PIPELINE_DEFINITION_REMOTE_CONTROL_CALLER,
     ).then((listing) => listing.rows);
+  // An unreadable store still lists the checkout's own definitions.
   const rows = await list(['bundled', 'user', 'project']).catch(() =>
     list(['project']).catch((): PipelineInfo[] => []),
   );
+  // One read of each index for every lookup, not one per stored row.
   const stored = withStoredPipelineIndexSnapshot(() => {
     const resolvedRows: PipelineInfo[] = [];
     for (const info of rows) {
@@ -381,11 +639,29 @@ async function listRemoteControlPipelineInfos(scope: {
   );
 }
 
+/**
+ * Bundled presets and the user's own stored pipelines, which live outside any
+ * worktree checkout (CAN-3019).
+ *
+ * `discoverProjectPipelines` only walks the checkout, so before this the portal
+ * could see nothing but repo-local pipelines while the desktop modal offered
+ * Bundled, Custom, and Project side by side. `filePath` is attached here
+ * because {@link summarizePipelines} needs one to read a pipeline's declared
+ * `plan_ready` / `task_ready` inputs, and stored index entries carry only a
+ * filename. A stored entry whose file cannot be resolved is dropped rather
+ * than listed without its inputs.
+ *
+ * Shared/org pipelines are not here because they are not in the local store at
+ * all; they come from Canopy Cloud and are appended separately by
+ * {@link listSharedPipelineSummaries} (CAN-3021).
+ */
 async function listStoredPipelineInfos(options: {
   strict: boolean;
   projectId: string;
   personalOnly?: boolean;
 }): Promise<PipelineInfo[]> {
+  // The listing and every path lookup share one read of each index; a lookup
+  // per row used to re-read and re-parse the whole user index.
   const listing = withStoredPipelineIndexSnapshot(
     (): { infos: PipelineInfo[] } | { error: string | undefined } => {
       const stored = listStoredPipelines();
@@ -393,6 +669,9 @@ async function listStoredPipelineInfos(options: {
       const resolvedInfos: PipelineInfo[] = [];
       for (const info of stored.data) {
         const resolved = getStoredPipelinePath(info.id);
+        // A single unresolvable file is dropped on both paths: it is a real,
+        // specific absence (the YAML is gone), not a failure to read the
+        // store.
         if (!resolved.success || !resolved.data) continue;
         resolvedInfos.push({ ...info, filePath: resolved.data });
       }
@@ -400,6 +679,10 @@ async function listStoredPipelineInfos(options: {
     },
   );
   if ('error' in listing) {
+    // The unattended sync turns absence into removals, so an unreadable store
+    // must propagate there rather than publish an inventory that silently
+    // dropped every bundled and user pipeline. The live command answers a
+    // user's own request and degrades to the project pipelines instead.
     if (options.strict) {
       throw new Error(
         listing.error ?? 'Could not read the local pipeline store.',
@@ -413,6 +696,15 @@ async function listStoredPipelineInfos(options: {
     : filterStoredPipelineContexts(infos, options.projectId);
 }
 
+/**
+ * Every pipeline the portal may list or run for one target: stored first, then
+ * project.
+ *
+ * A project pipeline SHADOWS a stored one with the same id. Both lists are
+ * keyed by bare id and a portal run command carries only that id, so listing
+ * both would make the run ambiguous; the repo-local definition is the more
+ * specific one and wins. {@link runPipeline} resolves the same way.
+ */
 function mergeRemoteControlPipelineInfos(
   storedInfos: PipelineInfo[],
   projectInfos: PipelineInfo[],
@@ -424,7 +716,18 @@ function mergeRemoteControlPipelineInfos(
   ];
 }
 
+/**
+ * Truncation past this cap is silent and intentional: the inventory document
+ * is an ambient list, not a searchable browser.
+ */
 const SHARED_PIPELINE_LIST_LIMIT = 50;
+/**
+ * One inventory sync pass walks every worktree, and each one would otherwise
+ * repeat the identical account-scoped cloud fetch. The memo collapses the pass
+ * into a single request; the in-flight promise collapses concurrent worktrees
+ * into the same one. Short enough (60s) that a pipeline shared moments ago
+ * still shows up on the next pass.
+ */
 const SHARED_PIPELINE_LIST_TTL_MS = 60_000;
 
 interface SharedPipelineListMemo {
@@ -432,11 +735,17 @@ interface SharedPipelineListMemo {
   rows: UnstampedSharedPipelineSummary[];
 }
 
+/**
+ * A shared row before it is stamped with the target it is being listed for.
+ * `createdById` and `remoteId` feed the author filter in
+ * {@link listSharedPipelineSummaries} and are stripped before stamping.
+ */
 type UnstampedSharedPipelineSummary = Omit<
   RemoteControlPipelineSummary,
   'workspaceLocalId' | 'worktreeLocalId'
 > & {
   createdById?: string;
+  /** The raw cloud id `pipelineId` wraps, so the filter never parses it. */
   remoteId: string;
 };
 
@@ -444,6 +753,16 @@ let sharedPipelineListMemo: SharedPipelineListMemo | null = null;
 let sharedPipelineListInFlight: Promise<
   UnstampedSharedPipelineSummary[]
 > | null = null;
+/**
+ * Set when the last fetch rejected. Without it a failing cloud read repeats
+ * once per worktree per sync pass: `listWorktreePipelineInventoryDocuments`
+ * walks worktrees sequentially, so the in-flight dedupe settles before the
+ * next worktree starts, and `requestCanopyCloudJson` retries idempotent GETs
+ * up to three times with backoff. Offline or rate-limited, that turned one
+ * pass into dozens of requests and tens of seconds — and the 429 case fed
+ * itself. Failures are held for a shorter window than successes so recovery
+ * stays quick.
+ */
 let sharedPipelineListFailedAt: number | null = null;
 let personalSharedPipelineListMemo: SharedPipelineListMemo | null = null;
 let personalSharedPipelineListInFlight: Promise<
@@ -455,10 +774,37 @@ let personalSharedPipelineListContextMismatchAt: number | null = null;
 
 const SHARED_PIPELINE_LIST_FAILURE_TTL_MS = 10_000;
 
+/**
+ * How long the LIVE list waits on the cloud before answering without shared
+ * rows. Sized well inside the portal small-RPC window so a stalled cloud costs
+ * the shared rows rather than the whole worktree snapshot.
+ */
 const LIVE_SHARED_PIPELINE_DEADLINE_MS = 1_500;
 
+/**
+ * Bumped on every cache clear so a fetch that is already in flight cannot
+ * write its result back afterwards.
+ *
+ * Clearing the memo is not enough on its own: the continuations below run
+ * after the account has already changed, and an unconditional write would
+ * repopulate the memo with the PREVIOUS account's rows for the full TTL —
+ * exactly the leak {@link clearSharedPipelineListCache} exists to prevent,
+ * only one step later. The rejection path matters for the same reason: a
+ * failure recorded under account A would otherwise suppress account B's first
+ * fetch for {@link SHARED_PIPELINE_LIST_FAILURE_TTL_MS}.
+ */
 let sharedPipelineListGeneration = 0;
 
+/**
+ * Drop the cross-worktree memo.
+ *
+ * Sign-in, sign-out, guest upgrade, and token replacement all flow through the
+ * account store. A memo filled under the previous account must not survive one
+ * of those writes: these rows are stamped onto every worktree inventory
+ * document and uploaded under the *current* session, so a stale hit would
+ * publish one account's shared pipeline names and descriptions under another's
+ * identity.
+ */
 export function clearSharedPipelineListCache(): void {
   sharedPipelineListMemo = null;
   sharedPipelineListInFlight = null;
@@ -482,24 +828,33 @@ async function fetchSharedPipelineSummaries(): Promise<
     limit: SHARED_PIPELINE_LIST_LIMIT,
     triggerType: 'plan_ready',
   });
-  return response.data
-    .filter((row) => isAddressableSharedPipelineRemoteId(row.id))
-    .slice(0, SHARED_PIPELINE_LIST_LIMIT)
-    .map((row): UnstampedSharedPipelineSummary => {
-      return {
-        pipelineId: buildSharedPipelineId(CANOPY_CLOUD_SERVER_ID, row.id),
-        remoteId: row.id,
-        createdById: row.createdBy.id,
-        name: row.name,
-        ...(row.description ? { description: row.description } : {}),
-        source: '',
-        origin: 'shared',
-        ...(row.triggerTypes
-          ? { triggerTypes: portablePipelineTriggerTypes(row.triggerTypes) }
-          : {}),
-        scopes: row.scopes ?? ['directory'],
-      };
-    });
+  return (
+    response.data
+      // A row whose id the locator validator will later reject is an offer that
+      // can never be honored: BOTH hydration (`portal.pipeline.get`) and Run
+      // answer `invalid_payload` for it. Dropping it here is consistent with how
+      // this list already bounds itself — truncation past the row limit is
+      // silent and intentional.
+      .filter((row) => isAddressableSharedPipelineRemoteId(row.id))
+      .slice(0, SHARED_PIPELINE_LIST_LIMIT)
+      .map((row): UnstampedSharedPipelineSummary => {
+        return {
+          pipelineId: buildSharedPipelineId(CANOPY_CLOUD_SERVER_ID, row.id),
+          remoteId: row.id,
+          createdById: row.createdBy.id,
+          name: row.name,
+          ...(row.description ? { description: row.description } : {}),
+          // Long-standing shape: `source` is the FILENAME, and a shared
+          // pipeline has no file.
+          source: '',
+          origin: 'shared',
+          ...(row.triggerTypes
+            ? { triggerTypes: portablePipelineTriggerTypes(row.triggerTypes) }
+            : {}),
+          scopes: row.scopes ?? ['directory'],
+        };
+      })
+  );
 }
 
 async function fetchPersonalSharedPipelineSummaries(): Promise<
@@ -541,6 +896,9 @@ async function loadSharedPipelineSummaries(): Promise<
   ) {
     return sharedPipelineListMemo.rows;
   }
+  // A recent failure is memoized too, so one sync pass makes at most one
+  // request whether or not the cloud answered. Callers treat shared rows as
+  // fail-soft, so an empty list is the same degradation they already handle.
   if (
     sharedPipelineListFailedAt !== null &&
     now - sharedPipelineListFailedAt < SHARED_PIPELINE_LIST_FAILURE_TTL_MS
@@ -548,6 +906,9 @@ async function loadSharedPipelineSummaries(): Promise<
     return [];
   }
   if (sharedPipelineListInFlight) return sharedPipelineListInFlight;
+  // Captured BEFORE the fetch starts. Both continuations refuse to write when
+  // the account changed while the request was in flight: the rows they are
+  // holding belong to the account that is no longer signed in.
   const generation = sharedPipelineListGeneration;
   const operation = fetchSharedPipelineSummaries().then(
     (rows) => {
@@ -638,11 +999,43 @@ async function loadPersonalSharedPipelineSummaries(): Promise<
   return operation;
 }
 
+/**
+ * Shared (Canopy Cloud) pipelines the paired desktop can see, projected as
+ * portal list rows for one target (CAN-3021).
+ *
+ * The desktop produces these because it is the side already signed into the
+ * cloud: the browser performs no access-scoped read of its own, so there is no
+ * browser-vs-desktop account-identity question to answer, and a desktop that
+ * predates this simply reports no shared rows.
+ *
+ * Only `plan_ready` pipelines are fetched — the plan picker is the single
+ * surface these rows reach.
+ *
+ * Rows carry NO trigger inputs. A shared pipeline has no `filePath`, and the
+ * cloud list row has no `rawPipeline`, so there is nothing to read them from
+ * here; the picker hydrates them on select through {@link getPipeline}. Nor do
+ * they carry `shareable` — an already-cloud-hosted pipeline is not re-shared.
+ *
+ * FAILS SOFT, always. `listPipelinesStrict` is fail-closed because the
+ * unattended sync turns absence into cloud removals — but that contract is
+ * about the LOCAL inventory it is publishing. A signed-out desktop, an offline
+ * one, or a cloud blip must not fail the whole document and wipe every local
+ * pipeline from the portal; it just means no shared rows this pass.
+ *
+ * The viewer's own share that exactly one of `localPipelines` links to is
+ * dropped: the author sees one row for what they shared, the local one, which
+ * carries `shareRemoteId` and `shareScope` (see {@link summarizePipelines}).
+ * Pass only the local rows the list publishes (see
+ * {@link publishedLocalPipelines}), so a share never folds into a row the
+ * author cannot see. The filter runs after the memo so it always reads current
+ * local links.
+ */
 async function listSharedPipelineSummaries(
   target: PipelineListTarget,
   localPipelines: readonly PipelineInfo[],
   options: { deadlineMs?: number; personalOnly?: boolean } = {},
 ): Promise<RemoteControlPipelineSummary[]> {
+  // The author filter's account read rides the same deadline as the fetch.
   const load = (
     options.personalOnly
       ? loadPersonalSharedPipelineSummaries()
@@ -679,6 +1072,11 @@ async function listSharedPipelineSummaries(
   });
 }
 
+/**
+ * Drop shares the signed-in account created that one listed local pipeline
+ * links to. A signed-out desktop, or an account read that fails, folds
+ * nothing; the list never fails for it.
+ */
 async function withoutAuthorLinkedShares(
   rows: UnstampedSharedPipelineSummary[],
   localPipelines: readonly PipelineInfo[],
@@ -700,6 +1098,11 @@ async function withoutAuthorLinkedShares(
   );
 }
 
+/**
+ * The local pipelines a list publishes as pipeline rows: the summary was
+ * produced (and kept, for a budgeted list) and is not folded under its
+ * automation.
+ */
 function publishedLocalPipelines(
   pipelines: readonly PipelineInfo[],
   published: readonly (RemoteControlPipelineSummary | null)[],
@@ -711,6 +1114,19 @@ function publishedLocalPipelines(
   return pipelines.filter((pipeline) => ids.has(pipeline.id));
 }
 
+/**
+ * Resolve to no shared rows once `deadlineMs` elapses, leaving the underlying
+ * fetch running so it still populates the memo for the next pass.
+ *
+ * The live list backs the portal worktree snapshot, which answers a small RPC
+ * with a single-digit-second budget. `requestCanopyCloudJson` retries
+ * idempotent GETs, so a blackholing cloud can hold its own promise for tens of
+ * seconds — long enough that the browser loses the ENTIRE worktree view rather
+ * than just the shared rows. Failing soft protects correctness but not
+ * latency; this bounds it. The background sync (`listPipelinesStrict`) passes
+ * no deadline: it is unattended and would rather wait than publish a document
+ * missing rows the cloud would have returned.
+ */
 async function raceSharedPipelineDeadline(
   load: Promise<UnstampedSharedPipelineSummary[]>,
   deadlineMs: number,
@@ -718,6 +1134,7 @@ async function raceSharedPipelineDeadline(
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<UnstampedSharedPipelineSummary[]>((resolve) => {
     timer = setTimeout((): void => resolve([]), deadlineMs);
+    // Never hold the event loop open for a list that already failed soft.
     timer.unref?.();
   });
   try {
@@ -727,6 +1144,7 @@ async function raceSharedPipelineDeadline(
   }
 }
 
+/** The live portal list: lenient, a discovery failure reads as empty. */
 export async function listPipelines(
   request: RemoteControlPipelineListPayload = {},
 ): Promise<RemoteControlPipelineSummary[]> {
@@ -746,6 +1164,7 @@ export async function listPipelines(
     workspaceId: target.workspaceLocalId,
     worktreeId: target.worktreeLocalId,
   };
+  // One checkout discovery serves the listing and every row's read.
   let infos: PipelineInfo[] = [];
   const summaries = await withSharedProjectDiscovery(async () => {
     infos = await listRemoteControlPipelineInfos(scope);
@@ -763,6 +1182,10 @@ export async function listPipelines(
   });
   return [
     ...summaries.filter((summary) => summary !== null),
+    // Appended last so a prefix-cut for the result budget drops shared rows
+    // before it drops a local pipeline (CAN-3021). Deadline-bounded because
+    // this list backs the portal worktree snapshot: see
+    // `raceSharedPipelineDeadline`.
     ...(await listSharedPipelineSummaries(
       target,
       publishedLocalPipelines(infos, summaries),
@@ -873,8 +1296,20 @@ function toLocalPipelineInfo(
   };
 }
 
+/**
+ * Wall-clock budget for the compatibility reader's checkout scan. Past it the
+ * scan stops and the list is reported as truncated.
+ */
 export const WORKTREE_COMPAT_PROJECT_DISCOVERY_BUDGET_MS = 5_000;
 
+/**
+ * The checkout the compatibility reader may scan, selected and validated the
+ * way the daemon's `core.pipeline.worktree.list` does: the worktree's
+ * workspace root (or cowork workspace, or its only non-attachment root),
+ * which must be the list target's checkout, a real directory reached without
+ * symlink redirection, and scanned with its descendant roots (a multi-repo
+ * workspace's child repos) excluded. `null` refuses the scan.
+ */
 async function resolveCompatProjectCheckout(
   target: PipelineListTarget,
 ): Promise<{ readonly excludedDescendantRoots: readonly string[] } | null> {
@@ -908,12 +1343,19 @@ async function resolveCompatProjectCheckout(
   }
 }
 
+/**
+ * Side-effect-free compatibility reader for `pipelines:list-for-worktree` when
+ * the daemon route is unserved or reports a partial/legacy catalog. Unlike
+ * `listPipelines`, this never invokes write-granted
+ * `core.pipeline.project.discover` and never mutates the share-link registry.
+ */
 export async function listPipelinesForWorktreeReadOnlyFallback(
   target: PipelineListTarget,
+  options: { readonly budgetMs?: number } = {},
 ): Promise<RemoteControlPipelineListResult> {
   const checkout = await resolveCompatProjectCheckout(target);
   const signal = AbortSignal.timeout(
-    WORKTREE_COMPAT_PROJECT_DISCOVERY_BUDGET_MS,
+    options.budgetMs ?? WORKTREE_COMPAT_PROJECT_DISCOVERY_BUDGET_MS,
   );
   const [storedInfos, boundedProject] = await Promise.all([
     listStoredPipelineInfos({
@@ -929,8 +1371,11 @@ export async function listPipelinesForWorktreeReadOnlyFallback(
             excludedDescendantRoots: checkout.excludedDescendantRoots,
             signal,
           },
+          // A failed or timed-out scan lists no project rows, so the list is
+          // reported as cut rather than as a complete inventory.
         ).catch(() => ({ pipelines: [], truncated: true }))
-      : Promise.resolve({ pipelines: [], truncated: true }),
+      : // A checkout that fails the daemon's root checks is never scanned.
+        Promise.resolve({ pipelines: [], truncated: true }),
   ]);
 
   const allowedProject = await filterProjectPipelineContexts(
@@ -978,10 +1423,18 @@ export async function listPipelinesForWorktreeReadOnlyFallback(
         },
       )),
     ],
+    // A budget spent before every reread finished left rows out.
     ...(boundedProject.truncated || signal.aborted ? { truncated: true } : {}),
   };
 }
 
+/**
+ * Projects daemon `core.pipeline.worktree.list` items into the Portal list
+ * shape, enforcing strict checkout path + realpath containment, resource-
+ * context authorization BEFORE project-over-stored shadowing, `summarizePipelines`
+ * + `rereadMatchesDiscovery` parity, automation ownership (`ownedByAutomation`),
+ * and deadline-bounded shared cloud rows.
+ */
 export async function projectWorktreePipelineList(
   target: PipelineListTarget,
   daemonResult: Pick<
@@ -1040,6 +1493,8 @@ export async function projectWorktreePipelineList(
       realCwd,
       item.checkoutRelativePath,
     );
+    // Drop project rows with invalid or escaped paths BEFORE context filtering,
+    // regardless of whether resource contexts are enabled.
     if (!safeFilePath) continue;
     seenProjectIds.add(item.pipelineId);
     projectCandidates.push({
@@ -1078,6 +1533,10 @@ export async function projectWorktreePipelineList(
     ),
   ]);
 
+  // Apply project-over-stored shadowing AFTER visibility authorization so a
+  // rejected project row keeps the eligible stored row, while an authorized
+  // local-only (`workflow`) project row still shadows a stored row with the
+  // same ID before being hidden from Portal.
   const authorizedProjectIds = new Set(allowedProject.map((entry) => entry.id));
   const survivingStored = allowedStored
     .filter((entry) => !authorizedProjectIds.has(entry.id))
@@ -1125,6 +1584,10 @@ export async function projectWorktreePipelineList(
   ];
 }
 
+/**
+ * Projects a parsed worktree pipeline definition into the Portal get result,
+ * rejecting workflows that only declare local triggers (CAN-3166 S4).
+ */
 export function projectWorktreePipelineGetResult(
   pipeline: Pipeline,
 ): RemoteControlPipelineGetResult {
@@ -1153,22 +1616,37 @@ export function projectWorktreePipelineGetResult(
 
 export interface StrictPipelineList {
   pipelines: RemoteControlPipelineSummary[];
+  /** True when a discovery bound skipped files; see the discovery limits. */
   truncated: boolean;
 }
 
 export interface StrictPipelineListPass {
+  /** The personal stored list; throws exactly as the strict read does today. */
   storedInfos(): Promise<PipelineInfo[]>;
+  /** Parses each stored YAML at most once per pass. */
   loadStoredDefinition(
     pipeline: PipelineInfo,
   ): Promise<{ pipeline: Pipeline } | null>;
 }
 
+/**
+ * State one inventory pass shares across its worktrees: the personal stored
+ * list and the parsed stored definitions, which do not depend on the
+ * worktree. Each used to be re-read and re-parsed once per worktree.
+ *
+ * A pass must not outlive one inventory read: it holds every parsed stored
+ * definition and would serve stale ones. A definition that fails to read is
+ * `null` for the rest of the pass, so a transient failure affects every
+ * worktree of that pass instead of one. A failed stored list is not kept, so
+ * the next worktree retries it.
+ */
 export function createStrictPipelineListPass(): StrictPipelineListPass {
   let stored: Promise<PipelineInfo[]> | undefined;
   const definitions = new Map<string, Promise<{ pipeline: Pipeline } | null>>();
   return {
     storedInfos() {
       if (stored) return stored;
+      // The personal list never depends on the project (CAN-3019).
       const read = listStoredPipelineInfos({
         strict: true,
         projectId: '',
@@ -1196,15 +1674,31 @@ export function createStrictPipelineListPass(): StrictPipelineListPass {
   };
 }
 
+/**
+ * The cloud inventory sync's list for one already-resolved target (see
+ * {@link pipelineListTargetFor}): a discovery failure or a missing or
+ * unreadable worktree checkout propagates instead of reading as an empty
+ * inventory, because the sync turns absence into removals; discovery is
+ * bounded (entries, files, bytes) and contained to the checkout because it
+ * runs unattended across every worktree, and reports when a bound cut it.
+ */
 export async function listPipelinesStrict(
   target: PipelineListTarget,
   pass?: StrictPipelineListPass,
 ): Promise<StrictPipelineList> {
+  // An absent or unreadable checkout must surface as a failure: discovery
+  // itself treats missing pipeline directories as an empty result, which
+  // is only legitimate beneath a root that exists.
   await access(target.cwd);
   const discovered = await discoverProjectPipelinesBoundedWithDocuments(
     target.cwd,
     STRICT_DISCOVERY_LIMITS,
   );
+  // Bundled and user pipelines join the synced inventory too (CAN-3019), so
+  // the web reads the same list the live command answers. They are not
+  // repository-controlled and so are not subject to the discovery bounds
+  // above, but every summary still passes the same redaction and size budget
+  // below.
   const merged = mergeRemoteControlPipelineInfos(
     await (pass
       ? pass.storedInfos()
@@ -1220,11 +1714,19 @@ export async function listPipelinesStrict(
       serializeWorkspaceContext(PERSONAL_WORKSPACE_CONTEXT),
     ),
   );
+  // Every summary (trigger inputs included) comes from repository-controlled
+  // YAML whose aliases js-yaml keeps as shared references. The definition is
+  // bounded before its inputs are projected (the projection copies), and
+  // the finished summary is bounded again; both checks stop at the budget
+  // instead of expanding the aliases, and a drop is reported as truncation.
   const summaries = await summarizePipelines(target, merged, {
     definitionBudget: {
       remainingBytes: STRICT_DISCOVERY_LIMITS.maxSerializedBytes,
     },
     checkoutDocuments: discovered.documents,
+    // Stored definitions are parsed once per pass and shared read-only;
+    // a project row (including one shadowing a stored id) reads its own
+    // checkout file. The budget is still charged per worktree.
     ...(pass
       ? {
           loadDefinition: (
@@ -1240,14 +1742,24 @@ export async function listPipelinesStrict(
   for (const summary of summaries) {
     if (
       summary &&
+      // CAN-5239: the optional install date never decides whether a row
+      // fits, so dating a pipeline cannot remove it from the inventory.
       !exceedsSerializedBudget(
         withoutInstalledAt(summary),
         STRICT_PIPELINE_SUMMARY_MAX_BYTES,
       )
     ) {
+      // Durable cloud storage, built unattended from repository-controlled
+      // YAML: credential-like input defaults, options and descriptions
+      // never leave the machine.
       pipelines.push(sanitizePipelineSummaryForSync(summary));
     }
   }
+  // Shared/cloud rows join the same document (CAN-3021), appended AFTER every
+  // local row: `fitPipelineListResult` prefix-cuts, so the tail is what a byte
+  // budget drops first and a shared row can never evict a local pipeline.
+  // They are fetched fail-soft, so a signed-out or offline desktop publishes
+  // the local inventory unchanged instead of failing the pass.
   const shared = await listSharedPipelineSummaries(
     target,
     publishedLocalPipelines(merged, pipelines),
@@ -1261,6 +1773,13 @@ export async function listPipelinesStrict(
   }
   return {
     pipelines,
+    // Scoped to the LOCAL inventory. `truncated` is what the web Plugins page
+    // renders as "some of this workspace's pipelines were left out" — and that
+    // page does not show shared rows at all, so a dropped shared row (one
+    // oversized cloud-authored description is enough) would raise a warning
+    // about pipelines the reader cannot see and cannot act on. The shared list
+    // is already silently bounded at SHARED_PIPELINE_LIST_LIMIT and fails soft
+    // besides, so it has no truncation contract to report here.
     truncated: discovered.truncated || localPipelineCount < summaries.length,
   };
 }
@@ -1273,10 +1792,18 @@ function withoutInstalledAt(
   return undated;
 }
 
+/**
+ * Whether the desktop can share this pipeline. It needs YAML on disk to
+ * publish; a pipeline whose source is already Cloud-hosted is not re-shared.
+ */
 function canShareRemoteControlPipeline(pipeline: PipelineInfo): boolean {
   return pipeline.source !== 'shared' && Boolean(pipeline.filePath);
 }
 
+/**
+ * The user pipelines live automations own (CAN-4551), which the Portal folds
+ * into their automations. A failed read folds nothing; the list still loads.
+ */
 async function ownedByAutomations(): Promise<ReadonlySet<string>> {
   try {
     const { automationOwnedPipelineIds } =
@@ -1294,8 +1821,15 @@ const sameSet = (
   JSON.stringify([...(a ?? [])].sort()) ===
   JSON.stringify([...(b ?? [])].sort());
 
+/** Reread definitions larger than this publish no revision (CAN-7513). */
 const REVISION_DEFINITION_MAX_SERIALIZED_BYTES = 1024 * 1024;
 
+/**
+ * Whether a reread definition still has the name, triggers and scopes its
+ * discovery record shows (CAN-7513). One that doesn't, is too large to
+ * normalize, or fails to normalize publishes no revision, so Send reviews
+ * it; none of these fail the listing.
+ */
 function rereadMatchesDiscovery(
   definition: Pipeline,
   pipeline: PipelineInfo,
@@ -1320,6 +1854,7 @@ function rereadMatchesDiscovery(
   }
 }
 
+/** A listed definition read from its file; a failed read is `null`. */
 function loadDefinitionFromDisk(
   pipeline: PipelineInfo,
 ): Promise<{ pipeline: Pipeline } | null> {
@@ -1335,10 +1870,27 @@ async function summarizePipelines(
   { workspaceLocalId, worktreeLocalId }: PipelineListTarget,
   pipelines: PipelineInfo[],
   options: {
+    /**
+     * Unattended callers only: one serialized-size budget for every re-read
+     * definition of the list, charged for the measuring work whether or not
+     * a definition fit; a definition that does not fit what is left is not
+     * projected at all and yields `null`.
+     */
     definitionBudget?: { remainingBytes: number };
+    /**
+     * Reads a listed definition; the file on disk by default. A read that
+     * returns the document it authorized lets the row publish that
+     * document's revision (CAN-7513); the default read publishes none.
+     */
     loadDefinition?: (
       pipeline: PipelineInfo,
     ) => Promise<{ pipeline: Pipeline; document?: string } | null>;
+    /**
+     * Checkout documents discovery already read, bounded and measured for
+     * this list, keyed by file path (CAN-9395). A checkout row is summarized
+     * from its entry and charged its recorded size, never read again; a row
+     * without an entry gets no definition, as a failed read does.
+     */
     checkoutDocuments?: ReadonlyMap<
       string,
       { pipeline: Pipeline; serializedBytes: number }
@@ -1365,6 +1917,9 @@ async function summarizePipelines(
     return load(pipeline);
   };
   const owned = await ownedByAutomations();
+  // The Portal never sees `workflow` (CAN-5782): a pipeline that can only
+  // start from the Workflows page is left out, and the others report only
+  // the triggers web knows.
   return Promise.all(
     pipelines
       .filter(
@@ -1379,6 +1934,11 @@ async function summarizePipelines(
             ? await loadRow(pipeline)
             : null;
         const definition = loaded?.pipeline ?? null;
+        // The row's inputs and its revision come from the one document core
+        // authorized and parsed (CAN-7513). Its name, triggers and scopes
+        // come from discovery's earlier read; a document that disagrees with
+        // them was edited in between, so the row publishes no revision and
+        // Send reviews it.
         const revision =
           loaded?.document !== undefined &&
           rereadMatchesDiscovery(loaded.pipeline, pipeline)
@@ -1403,6 +1963,9 @@ async function summarizePipelines(
         const planReadyInputs = definition
           ? remoteControlInputDefs(definition, 'plan_ready')
           : undefined;
+        // CAN-5239: only a stored user pipeline is an installed copy, dated
+        // by its store entry's first save. An unknown or invalid date is
+        // left out; bundled, checkout and shared rows are never dated.
         const installedAt =
           pipeline.source === 'user'
             ? normalizeInstalledAt(pipeline.createdAt)
@@ -1423,6 +1986,9 @@ async function summarizePipelines(
               }
             : {}),
           description: pipeline.description,
+          // Long-standing shape: `source` is the FILENAME. The origin the UI
+          // labels and filters by rides `origin` (CAN-3019); `shared` is not
+          // projected, so anything else reads as a project pipeline.
           source: pipeline.filename,
           origin:
             pipeline.source === 'bundled' || pipeline.source === 'user'
@@ -1442,6 +2008,8 @@ async function summarizePipelines(
           ...(canShareRemoteControlPipeline(pipeline)
             ? { shareable: true }
             : {}),
+          // The author-side link, so the web can fold the author's own share
+          // into this row and label it with its audience.
           ...(pipeline.remote
             ? {
                 shareRemoteId: pipeline.remote.remoteId,
@@ -1452,18 +2020,31 @@ async function summarizePipelines(
             ? { ownedByAutomation: true }
             : {}),
           ...(installedAt === undefined ? {} : { installedAt }),
+          // `PipelineInputDef.default` is wider than the browser-safe portal
+          // projection (`RemoteControlPipelineInputDefinition` stays scalar and keeps
+          // its four input types). Narrow through the protocol's own projector
+          // rather than widening the external portal contract.
           ...(taskReadyInputs && Object.keys(taskReadyInputs).length > 0
             ? projectRemoteControlPipelineMetadata({ taskReadyInputs })
             : {}),
           ...(planReadyInputs && Object.keys(planReadyInputs).length > 0
             ? projectRemoteControlPipelineMetadata({ planReadyInputs })
             : {}),
+          // Lets the web check that a workflow chosen earlier still runs the
+          // same steps before it starts it (CAN-7513).
           ...(revision ? { revision } : {}),
         };
       }),
   );
 }
 
+/**
+ * A `shared:` locator this desktop can actually resolve, or `null`.
+ *
+ * Canopy Cloud is the only shared-pipeline server the desktop talks to, so an
+ * id naming any other server is treated as "not a shared pipeline" and falls
+ * through to the ordinary not-found path rather than being fetched.
+ */
 function parseCanopyCloudPipelineId(
   pipelineId: string,
 ): { serverId: string; remoteId: string } | null {
@@ -1473,6 +2054,37 @@ function parseCanopyCloudPipelineId(
   return parsed;
 }
 
+/**
+ * Resolves a non-shared pipeline the way `listPipelines` merges: a repo-local
+ * pipeline shadows a stored (bundled or user) one sharing its id (CAN-3019).
+ * `get` and `run` share it so the form a client loads is always for the
+ * pipeline that Run would start (CAN-3174).
+ */
+async function resolveLocalPipeline(
+  cwd: string,
+  pipelineId: string,
+): Promise<{ pipeline: Pipeline; pipelineInfo: PipelineInfo | undefined }> {
+  const pipelineInfo = (await discoverProjectPipelines(cwd)).find(
+    (candidate) => candidate.id === pipelineId,
+  );
+  if (pipelineInfo?.filePath) {
+    return {
+      pipeline: await loadProjectPipelineWithinBounds(
+        cwd,
+        pipelineInfo.filePath,
+      ),
+      pipelineInfo,
+    };
+  }
+  await assertStoredPipelineContext(pipelineId);
+  const stored = getStoredPipeline(pipelineId);
+  if (!stored.success || !stored.data?.content) {
+    throw new RemoteControlServiceError('not_found', 'Workflow not found.');
+  }
+  return { pipeline: stored.data.content, pipelineInfo };
+}
+
+/** Returns true when the given project (and optional worktree) is known to this desktop session. */
 export async function resolveWorktreeScope(
   projectId: string,
   worktreeId?: string,
@@ -1497,6 +2109,10 @@ export async function getPipeline(
       error instanceof Error ? error.message : 'Invalid pipeline locator.',
     );
   }
+  // A shared/cloud pipeline has no file to discover, so it resolves before the
+  // checkout walk. This is also the plan picker's hydrate-on-select path
+  // (CAN-3021): the list row carries no trigger inputs, and this is where they
+  // come from.
   const sharedRef = parseCanopyCloudPipelineId(request.pipelineId);
   if (sharedRef) {
     const pipeline = await readDesktopPipeline(
@@ -1510,12 +2126,20 @@ export async function getPipeline(
     if (!pipeline) {
       throw new RemoteControlServiceError('not_found', 'Workflow not found.');
     }
+    // Same `plan_ready` scoping `runPipeline` enforces. This path exists only
+    // to hydrate a plan-picker row, and only `plan_ready` shares are ever
+    // listed — so without it a bare `portal.pipeline.get` would read back the
+    // full definition of ANY cloud pipeline the desktop's account can see,
+    // including ones no surface ever offered.
     if (!getTriggerTypes(pipeline.on).includes('plan_ready')) {
       throw new RemoteControlServiceError('not_found', 'Workflow not found.');
     }
     const planReadyInputs = remoteControlInputDefs(pipeline, 'plan_ready');
     return {
       definition: toPipelineDefinitionViewModelWithoutCanonicalYaml(pipeline),
+      // `PipelineInputDef.default` is wider than the browser-safe portal
+      // projection; narrow through the protocol's own projector rather than
+      // widening the external contract.
       ...(planReadyInputs && Object.keys(planReadyInputs).length > 0
         ? projectRemoteControlPipelineMetadata({ planReadyInputs })
         : {}),
@@ -1542,6 +2166,9 @@ export async function getPipeline(
       throw new RemoteControlServiceError('not_found', 'Workflow not found.');
     throw pipelineSourceFailure(error);
   }
+  // The Portal never sees `workflow` (CAN-5782): a pipeline that starts only
+  // from the Workflows page reads as missing, as it is missing from the list,
+  // and a mixed one is described by its portable triggers.
   const triggerTypes = getTriggerTypes(pipeline.on);
   if (hasOnlyLocalPipelineTriggers(triggerTypes)) {
     throw new RemoteControlServiceError('not_found', 'Workflow not found.');
@@ -1557,6 +2184,8 @@ export async function getPipeline(
     definition: toPipelineDefinitionViewModelWithoutCanonicalYaml(
       remoteControlPipeline,
     ),
+    // Dispatch inputs ride `get` rather than every list row so the worktree
+    // snapshot never re-reads every pipeline's YAML (CAN-3174).
     ...(getTriggerTypes(pipeline.on).includes('dispatch')
       ? projectRemoteControlPipelineDispatchInputs(
           remoteControlInputDefs(pipeline, 'dispatch'),
@@ -1613,6 +2242,506 @@ export async function listPipelineRuns(
   return runs.flatMap((run) => (run ? [run] : []));
 }
 
+interface RunPipelineOptions {
+  portalCommandId?: string;
+  onRunUpdate?: (run: RemoteControlPipelineRun) => void;
+}
+
+/**
+ * `request` with each worktree a caller saved before UUID IDs, and so names
+ * by its old ID, named by its current ID. An ID that names no worktree, or a
+ * request that fails validation, is left for the run's own checks.
+ */
+function withCurrentRunWorktrees(
+  request: RemoteControlPipelineRunPayload,
+): RemoteControlPipelineRunPayload {
+  const { projectId, worktreeId, definitionWorktreeId } = request;
+  if (!projectId || !worktreeId) return request;
+  try {
+    validateId(projectId, 'projectId');
+  } catch {
+    return request;
+  }
+  return {
+    ...request,
+    worktreeId: worktreeIdForSavedReference(projectId, worktreeId),
+    ...(definitionWorktreeId !== undefined && {
+      definitionWorktreeId: worktreeIdForSavedReference(
+        projectId,
+        definitionWorktreeId,
+      ),
+    }),
+  };
+}
+
+/** Remote Control's workflow start. */
+export function runPipeline(
+  request: RemoteControlPipelineRunPayload,
+  options: RunPipelineOptions = {},
+): Promise<{ executionId: string }> {
+  // Resolved before the split-lock, cwd and receipt checks, so a repeated
+  // command matches the receipt its run recorded under the current ID.
+  return runPipelineWithCurrentIds(withCurrentRunWorktrees(request), options);
+}
+
+async function runPipelineWithCurrentIds(
+  request: RemoteControlPipelineRunPayload,
+  options: RunPipelineOptions,
+): Promise<{ executionId: string }> {
+  try {
+    validatePipelineDefinitionLocator(request.pipelineId, 'pipelineId');
+  } catch (error) {
+    // A readable `invalid_payload` is the downgrade story (CAN-3021): a synced
+    // document that still offers a shared row to a desktop which no longer
+    // understands `shared:` ids fails here, inline in the picker, instead of
+    // degrading to an opaque `execution_failed`.
+    throw new RemoteControlServiceError(
+      'invalid_payload',
+      error instanceof Error ? error.message : 'Invalid pipeline locator.',
+    );
+  }
+  const remoteControlModelConfig = normalizeRemoteControlModelConfig(request);
+  const remoteControlEvent = normalizeRemoteControlPipelineEvent(request);
+  if (!request.projectId || !request.worktreeId) {
+    throw new RemoteControlServiceError(
+      'invalid_payload',
+      'projectId and worktreeId are required.',
+    );
+  }
+  validateId(request.projectId, 'projectId');
+  validateId(request.worktreeId, 'worktreeId');
+  if (request.definitionWorktreeId !== undefined) {
+    validateId(request.definitionWorktreeId, 'definitionWorktreeId');
+  }
+  // CAN-6187: a run located elsewhere never runs on this computer.
+  if (request.targetId !== undefined) {
+    const { remoteControlRunLocationRefusal } =
+      await import('../pipelines/cloud-pipeline-runs');
+    throw new RemoteControlServiceError(
+      'invalid_payload',
+      remoteControlRunLocationRefusal(String(request.targetId)),
+    );
+  }
+  if (options.portalCommandId) {
+    validateId(options.portalCommandId, 'portalCommandId');
+    const receipt = await loadExecutionState(
+      options.portalCommandId,
+      getPipelineExecutionsDir(),
+    );
+    if (receipt) {
+      assertExecutionMatchesScope(receipt, request);
+      if (receipt.pipeline_id !== request.pipelineId) {
+        throw new RemoteControlServiceError(
+          'not_found',
+          'Pipeline execution receipt does not match this command.',
+        );
+      }
+      await projectRemoteControlPipelineRun(
+        receipt.id,
+        () => stateToRemoteControlRun(receipt),
+        options,
+      );
+      return { executionId: receipt.id };
+    }
+  }
+  assertNotSplitLocked(
+    request.projectId,
+    request.worktreeId,
+    'running a workflow',
+  );
+  const cwd = await resolvePipelineCwd(
+    request.projectId,
+    request.worktreeId,
+    request.cwd,
+  );
+  // A shared/cloud pipeline is neither in the checkout nor in the local store,
+  // so it resolves entirely ahead of the local lookup (CAN-3021).
+  const sharedRef = parseCanopyCloudPipelineId(request.pipelineId);
+  let pipelineInfo: PipelineInfo | undefined;
+  let pipeline: Pipeline | undefined;
+  if (sharedRef) {
+    // Fetched once and reused: the trigger-type gate below needs the YAML, and
+    // `distributionMode` decides whether local package readiness is even
+    // relevant. The executor refetches the cloud YAML and REPLACES this
+    // content, so it is never what runs.
+    const detail = await getSharedPipeline(sharedRef.remoteId).catch(
+      () => null,
+    );
+    if (!detail) {
+      throw new RemoteControlServiceError('not_found', 'Workflow not found.');
+    }
+    // Readiness is gated here rather than projected onto every list row: a
+    // package-backed shared pipeline whose requirements are not installed
+    // locally must refuse BEFORE anything starts, but probing all 50 rows on
+    // every worktree of every sync pass is not affordable.
+    //
+    // Only `package` shares can be blocked. `getPackageReadiness` reports
+    // `status: 'invalid'` for every non-package share, and `definition_only`
+    // is the ordinary share mode — the default whenever packaging is
+    // unsupported. Gating on readiness alone would refuse every plain shared
+    // pipeline with a message naming setup that does not exist for it
+    // (CAN-3021).
+    if (detail.distributionMode === 'package') {
+      // The detail above is handed straight to readiness. The IPC-shaped
+      // `getPackageReadiness` would re-fetch the same `remoteId`, making a
+      // package dispatch cost two cloud round trips before the executor's own
+      // refetch.
+      // Fails CLOSED. `isPipelinePackageRunBlocked(null)` is `false`, which is
+      // right for the renderer — there `null` means "still probing" and the
+      // modal re-renders when the answer lands. Here there is no second
+      // chance: this is the terminal decision, and the whole point of the gate
+      // is that an unsatisfied package share refuses BEFORE anything starts.
+      // So a readiness probe that THREW is treated as "not known to be ready"
+      // rather than inheriting a permissive default written for a different
+      // caller.
+      const readiness = await getSharedPackageReadinessFromDetail(detail).catch(
+        () => null,
+      );
+      if (readiness === null || isPipelinePackageRunBlocked(readiness)) {
+        throw new RemoteControlServiceError(
+          'invalid_payload',
+          PIPELINE_PACKAGE_SETUP_REQUIRED_REMOTE_MESSAGE,
+        );
+      }
+    }
+    pipeline = parsePipelineText(detail.rawPipeline);
+  } else {
+    // Project first, then the stored bundled/user pipeline (CAN-3019); see
+    // `resolveLocalPipeline`. `pipelineFilePath` stays absent for a stored
+    // pipeline, matching what the desktop's own plan-ready run passes.
+    // A run chosen against another worktree's copy finds the workflow
+    // there; the start reads and checks that copy (CAN-7513).
+    const definitionCwd =
+      request.definitionWorktreeId === undefined
+        ? cwd
+        : await resolvePipelineCwd(
+            request.projectId,
+            request.definitionWorktreeId,
+          );
+    ({ pipeline, pipelineInfo } = await resolveLocalPipeline(
+      definitionCwd,
+      request.pipelineId,
+    ));
+  }
+  if (!pipeline) {
+    throw new RemoteControlServiceError('not_found', 'Workflow not found.');
+  }
+  // A Portal start with no event runs as `dispatch`; the Portal never lists a
+  // pipeline that can only start from the Workflows page, so refuse one sent
+  // anyway. `plan_ready`- and `task_ready`-only pipelines keep starting from
+  // the sidebar picker with no event, as before.
+  if (
+    remoteControlEvent.eventName === undefined &&
+    hasOnlyLocalPipelineTriggers(getTriggerTypes(pipeline.on))
+  ) {
+    throw new RemoteControlServiceError(
+      'invalid_payload',
+      'This workflow can only start from the Workflows page.',
+    );
+  }
+  if (
+    remoteControlEvent.eventName !== undefined &&
+    !getTriggerTypes(pipeline.on).includes(remoteControlEvent.eventName)
+  ) {
+    throw new RemoteControlServiceError(
+      'invalid_payload',
+      `The selected workflow does not support ${remoteControlEvent.eventName}.`,
+    );
+  }
+  // A shared pipeline must additionally declare `plan_ready`, whether or not
+  // an `eventName` was sent. The gate above is skipped entirely when
+  // `eventName` is absent, and only `plan_ready` shares are ever listed
+  // (`loadSharedPipelineSummaries` filters on it) — so without this a dispatch
+  // that simply omits `eventName` could run ANY cloud pipeline the desktop's
+  // account can read, including one that never appeared in any picker
+  // (CAN-3021).
+  if (sharedRef && !getTriggerTypes(pipeline.on).includes('plan_ready')) {
+    throw new RemoteControlServiceError(
+      'invalid_payload',
+      'The selected workflow does not support plan_ready.',
+    );
+  }
+  const remoteControlForwarder = createRemoteControlPipelineForwarder(options);
+  const result = await startPipelineExecutionFromMain({
+    pipeline,
+    getWindow: () => null,
+    options: {
+      cwd,
+      projectId: request.projectId,
+      worktreeId: request.worktreeId,
+      scope: 'worktree',
+      target: {
+        scope: 'worktree',
+        workspace_id: request.projectId,
+        worktree_id: request.worktreeId,
+        path: cwd,
+        created: false,
+      },
+      pipelineId: request.pipelineId,
+      // Exactly what the desktop's own plan-ready run passes: the shared
+      // reference and no file path, so the executor refetches and caches the
+      // cloud YAML itself.
+      ...(sharedRef
+        ? {
+            sharedPipeline: {
+              serverId: sharedRef.serverId,
+              remoteId: sharedRef.remoteId,
+            },
+          }
+        : {}),
+      ...(pipelineInfo?.filePath
+        ? { pipelineFilePath: pipelineInfo.filePath }
+        : {}),
+      inputs: request.inputs,
+      // Checked by the start against the bytes it reads and runs (CAN-7513).
+      ...(request.expectedRevision !== undefined
+        ? { expectedRevision: request.expectedRevision }
+        : {}),
+      ...(request.definitionWorktreeId !== undefined
+        ? { definitionWorktreeId: request.definitionWorktreeId }
+        : {}),
+      modelConfig: remoteControlModelConfig,
+      planId: remoteControlEvent.planId,
+      eventName: remoteControlEvent.eventName,
+      eventData: remoteControlEvent.eventData,
+      initiationSource: 'portal',
+      initiator: { kind: 'portal' },
+      executionId: options.portalCommandId,
+    },
+    onEvent: remoteControlForwarder.onEvent,
+    onStepOutput: remoteControlForwarder.onStepOutput,
+  });
+  if (!result.success) {
+    throw new RemoteControlServiceError('execution_failed', result.error);
+  }
+  await getPipelineExecution({ executionId: result.data.id }, options);
+  return { executionId: result.data.id };
+}
+
+function createRemoteControlPipelineForwarder(options: {
+  portalCommandId?: string;
+  onRunUpdate?: (run: RemoteControlPipelineRun) => void;
+}): {
+  onEvent: (event: ExecutionEvent) => void;
+  onStepOutput: (event: StepOutputEvent) => void;
+} {
+  type RetainedOutputTail = {
+    jobId: string;
+    stepId: string;
+    attempt: number;
+    iteration: number;
+    recovery: number;
+    outputTail: string;
+  };
+  const outputTails = new Map<string, RetainedOutputTail>();
+  const outputTailBytesByExecution = new Map<string, number>();
+  const outputTailCountByExecution = new Map<string, number>();
+  const truncatedOutputExecutions = new Set<string>();
+  const terminalExecutions = new Set<string>();
+  const outputProjectionLanes = new Map<
+    string,
+    {
+      active: boolean;
+      pendingExecutionId?: string;
+    }
+  >();
+  const stepKey = (event: StepOutputEvent): string =>
+    [
+      event.executionId,
+      event.jobId,
+      event.stepId,
+      String(event.attempt),
+      String(event.iteration ?? 1),
+      String(event.recovery ?? 0),
+    ].join('\0');
+  const retainedOutputTailByteLength = (
+    key: string,
+    output: RetainedOutputTail,
+  ): number =>
+    measureSerializedBytes([key, output], STREAM_STEP_TAILS_MAX_BYTES).bytes;
+  const clearExecutionTails = (executionId: string): void => {
+    truncatedOutputExecutions.delete(executionId);
+    outputTailBytesByExecution.delete(executionId);
+    outputTailCountByExecution.delete(executionId);
+    for (const key of Array.from(outputTails.keys())) {
+      if (key.startsWith(`${executionId}\0`)) {
+        outputTails.delete(key);
+      }
+    }
+  };
+  const requestedStepsForExecution = (
+    executionId: string,
+  ): RequestedRemoteControlStep[] => {
+    const requestedSteps = Array.from(outputTails.entries())
+      .filter(([key]) => key.startsWith(`${executionId}\0`))
+      .map(([, output]) => ({
+        jobId: output.jobId,
+        stepId: output.stepId,
+        attempt: output.attempt,
+        iteration: output.iteration,
+        recovery: output.recovery,
+        outputTail: output.outputTail,
+      }));
+    if (
+      truncatedOutputExecutions.has(executionId) &&
+      requestedSteps.length > 0
+    ) {
+      const oldestRetained = requestedSteps[0];
+      const markerBytes = Buffer.byteLength(
+        STREAM_STEP_TAILS_TRUNCATION_MARKER,
+        'utf8',
+      );
+      oldestRetained.outputTail = `${STREAM_STEP_TAILS_TRUNCATION_MARKER}${trimUtf8Tail(
+        oldestRetained.outputTail,
+        STEP_TAIL_MAX_BYTES - markerBytes,
+      )}`;
+    }
+    return requestedSteps;
+  };
+  const scheduleOutputProjection = (executionId: string): void => {
+    if (terminalExecutions.has(executionId)) return;
+    const lane = outputProjectionLanes.get(executionId) ?? {
+      active: false,
+    };
+    lane.pendingExecutionId = executionId;
+    outputProjectionLanes.set(executionId, lane);
+    if (lane.active) return;
+    lane.active = true;
+    void (async (): Promise<void> => {
+      try {
+        while (
+          lane.pendingExecutionId &&
+          !terminalExecutions.has(executionId)
+        ) {
+          const pendingExecutionId = lane.pendingExecutionId;
+          lane.pendingExecutionId = undefined;
+          await projectRemoteControlPipelineRun(
+            pendingExecutionId,
+            async () => {
+              const state = await loadExecutionState(
+                pendingExecutionId,
+                getPipelineExecutionsDir(),
+              );
+              const requestedSteps =
+                requestedStepsForExecution(pendingExecutionId);
+              return stateToRemoteControlRun(state, {
+                requestedSteps,
+                streamProjection: true,
+              });
+            },
+            options,
+          ).catch(() => undefined);
+        }
+      } finally {
+        lane.active = false;
+        if (!lane.pendingExecutionId || terminalExecutions.has(executionId)) {
+          outputProjectionLanes.delete(executionId);
+        } else {
+          const pendingExecutionId = lane.pendingExecutionId;
+          lane.pendingExecutionId = undefined;
+          scheduleOutputProjection(pendingExecutionId);
+        }
+      }
+    })();
+  };
+  return {
+    onEvent: (event): void => {
+      const lane = outputProjectionLanes.get(event.executionId);
+      if (lane) lane.pendingExecutionId = undefined;
+      if (TERMINAL_PIPELINE_STATUSES.has(event.state.status)) {
+        terminalExecutions.add(event.executionId);
+        clearExecutionTails(event.executionId);
+      }
+      void projectRemoteControlPipelineRun(
+        event.executionId,
+        () => stateToRemoteControlRun(event.state),
+        options,
+      ).catch(() => undefined);
+    },
+    onStepOutput: (event): void => {
+      if (terminalExecutions.has(event.executionId)) return;
+      const key = stepKey(event);
+      const previous = outputTails.get(key);
+      const outputTail = trimUtf8Tail(
+        `${previous?.outputTail ?? ''}${event.data}`,
+        STEP_TAIL_MAX_BYTES,
+      );
+      let retainedBytes =
+        (outputTailBytesByExecution.get(event.executionId) ?? 0) -
+        (previous ? retainedOutputTailByteLength(key, previous) : 0);
+      let retainedCount =
+        (outputTailCountByExecution.get(event.executionId) ?? 0) +
+        (previous ? 0 : 1);
+      const nextOutputTail: RetainedOutputTail = {
+        jobId: event.jobId,
+        stepId: event.stepId,
+        attempt: event.attempt,
+        iteration: event.iteration ?? 1,
+        recovery: event.recovery ?? 0,
+        outputTail,
+      };
+      outputTails.delete(key);
+      outputTails.set(key, nextOutputTail);
+      retainedBytes += retainedOutputTailByteLength(key, nextOutputTail);
+      if (retainedBytes > STREAM_STEP_TAILS_MAX_BYTES) {
+        truncatedOutputExecutions.add(event.executionId);
+      }
+      const markerBytes = truncatedOutputExecutions.has(event.executionId)
+        ? Buffer.byteLength(STREAM_STEP_TAILS_TRUNCATION_MARKER, 'utf8')
+        : 0;
+      const retainedLimit = STREAM_STEP_TAILS_MAX_BYTES - markerBytes;
+      while (
+        retainedBytes > retainedLimit ||
+        retainedCount > STREAM_STEP_TAILS_MAX_ENTRIES
+      ) {
+        const oldest = Array.from(outputTails.entries()).find(([candidate]) =>
+          candidate.startsWith(`${event.executionId}\0`),
+        );
+        if (!oldest) break;
+        outputTails.delete(oldest[0]);
+        retainedBytes -= retainedOutputTailByteLength(oldest[0], oldest[1]);
+        retainedCount -= 1;
+        truncatedOutputExecutions.add(event.executionId);
+      }
+      outputTailBytesByExecution.set(event.executionId, retainedBytes);
+      outputTailCountByExecution.set(event.executionId, retainedCount);
+      scheduleOutputProjection(event.executionId);
+    },
+  };
+}
+
+type PipelineControlOptions = {
+  portalCommandId?: string;
+  onRunUpdate?: (run: RemoteControlPipelineRun) => void;
+};
+
+function remoteControlPipelineActionRuntime(
+  state: ExecutionState,
+  options: PipelineControlOptions,
+): WorktreeActionRuntime {
+  if (!state.project_id || !state.worktree_id) {
+    throw new RemoteControlServiceError(
+      'invalid_target',
+      'Pipeline execution is missing its workspace target.',
+    );
+  }
+  const forwarder = createRemoteControlPipelineForwarder(options);
+  return {
+    projectId: state.project_id,
+    worktreeId: state.worktree_id,
+    chatId: options.portalCommandId ?? `portal-pipeline-${state.id}`,
+    cwd: state.cwd,
+    pipelineInitiationSource: 'portal',
+    ...(options.portalCommandId
+      ? { portalCommandId: options.portalCommandId }
+      : {}),
+    getWindow: () => null,
+    interfacePort: windowAgentInterfacePort(() => null),
+    onPipelineEvent: forwarder.onEvent,
+    onPipelineStepOutput: forwarder.onStepOutput,
+  };
+}
+
 function throwForPipelineActionFailure(response: {
   ok: boolean;
   error?: { code: string; message: string };
@@ -1626,6 +2755,119 @@ function throwForPipelineActionFailure(response: {
   throw new RemoteControlServiceError(
     code,
     response.error?.message ?? 'Workflow execution action failed.',
+  );
+}
+
+async function loadScopedPipelineExecution(
+  request: { executionId: string } & PipelineExecutionScope,
+): Promise<ExecutionState> {
+  validateId(request.executionId, 'executionId');
+  validatePipelineExecutionScope(request);
+  if (!request.projectId || !request.worktreeId) {
+    throw new RemoteControlServiceError(
+      'invalid_target',
+      'projectId and worktreeId are required.',
+    );
+  }
+  const state = await loadExecutionState(
+    request.executionId,
+    getPipelineExecutionsDir(),
+  );
+  assertExecutionMatchesScope(state, request);
+  return state;
+}
+
+async function updatedRemoteControlRun(
+  executionId: string,
+  scope: PipelineExecutionScope,
+  options: PipelineControlOptions,
+): Promise<RemoteControlPipelineRun> {
+  const run = await projectRemoteControlPipelineRun(
+    executionId,
+    async () => {
+      const state = await loadExecutionState(
+        executionId,
+        getPipelineExecutionsDir(),
+      );
+      assertExecutionMatchesScope(state, scope);
+      return stateToRemoteControlRun(state);
+    },
+    options,
+  );
+  if (!run) {
+    throw new RemoteControlServiceError(
+      'not_found',
+      'Workflow execution not found.',
+    );
+  }
+  return run;
+}
+
+function hasRemoteControlCommandReceipt(
+  state: ExecutionState,
+  commandId: string | undefined,
+): boolean {
+  return (
+    commandId !== undefined &&
+    state.portal_command_ids?.includes(commandId) === true
+  );
+}
+
+async function projectRemoteControlCommandReceipt(
+  state: ExecutionState,
+  options: PipelineControlOptions,
+): Promise<RemoteControlPipelineRun> {
+  const run = await projectRemoteControlPipelineRun(
+    state.id,
+    () => stateToRemoteControlRun(state),
+    options,
+  );
+  if (!run) {
+    throw new RemoteControlServiceError(
+      'not_found',
+      'Pipeline execution receipt could not be projected.',
+    );
+  }
+  return run;
+}
+
+async function resumePipelineUnlocked(
+  request: RemoteControlPipelineResumePayload & PipelineExecutionScope,
+  options: PipelineControlOptions = {},
+): Promise<RemoteControlPipelineRun> {
+  if (options.portalCommandId) {
+    validateId(options.portalCommandId, 'portalCommandId');
+  }
+  const state = await loadScopedPipelineExecution(request);
+  if (hasRemoteControlCommandReceipt(state, options.portalCommandId)) {
+    return projectRemoteControlCommandReceipt(state, options);
+  }
+  if (!canResumeExecution(state)) {
+    throw new RemoteControlServiceError(
+      'execution_failed',
+      'Only paused root workflow executions can be resumed.',
+    );
+  }
+  const response = await resumeExecution(
+    {
+      type: 'pipeline.execution_resume',
+      executionId: request.executionId,
+      ...(request.pauseResponses
+        ? { pauseResponses: request.pauseResponses }
+        : {}),
+    },
+    remoteControlPipelineActionRuntime(state, options),
+  );
+  throwForPipelineActionFailure(response);
+  return updatedRemoteControlRun(request.executionId, request, options);
+}
+
+export function resumePipeline(
+  request: RemoteControlPipelineResumePayload & PipelineExecutionScope,
+  options: PipelineControlOptions = {},
+): Promise<RemoteControlPipelineRun> {
+  return serializeRemoteControlPipelineMutation(request.executionId, () =>
+    resumePipelineUnlocked(request, options),
   );
 }
 
@@ -1760,6 +3002,7 @@ export type DaemonExecutionStateLoader = () => Promise<
 async function getPipelineExecutionUnlocked(
   request: RemoteControlPipelineExecutionGetPayload & PipelineExecutionScope,
   options: {
+    portalCommandId?: string;
     loadFromDaemon?: DaemonExecutionStateLoader;
   } = {},
 ): Promise<RemoteControlPipelineRun | null> {
@@ -1782,12 +3025,14 @@ async function getPipelineExecutionUnlocked(
   }
   assertExecutionMatchesScope(state, request);
   const run = state ? await stateToRemoteControlRun(state) : null;
+  if (run) notifyPipelineRunUpdate(run, options);
   return run;
 }
 
 export function getPipelineExecution(
   request: RemoteControlPipelineExecutionGetPayload & PipelineExecutionScope,
   options: {
+    portalCommandId?: string;
     loadFromDaemon?: DaemonExecutionStateLoader;
   } = {},
 ): Promise<RemoteControlPipelineRun | null> {
@@ -1798,6 +3043,11 @@ export function getPipelineExecution(
   );
 }
 
+/**
+ * The saved reference a chat follow-up reviews, with the same precedence as
+ * the desktop's follow-up actions (`usePipelineExecutionActions`). Paths stay
+ * on the host: clients only learn whether one exists.
+ */
 function pipelineChatFollowUpReference(
   state: ExecutionState,
   output: RemoteControlPipelineChatFollowUpPreparePayload['output'],
@@ -1817,24 +3067,97 @@ export async function getPipelineFailureDebugContext(
   includedReportKinds: Array<'text' | 'json'>;
 }> {
   validateId(executionId, 'executionId');
-  const context = await readPipelineFailureDebugContext(
-    executionId,
-    createElectronExecutionRuntime(),
-  );
-  if (!context) {
+  const runtime = createElectronExecutionRuntime();
+  const state = await loadExecutionState(executionId, runtime.executionsDir);
+  if (!state) {
     throw new RemoteControlServiceError(
       'not_found',
       'Workflow execution not found.',
     );
   }
-  return context;
+
+  return buildPipelineFailureDebugPrompt(state, {
+    readReportFile: async (id, kind) => {
+      if (id !== executionId) {
+        return { success: false, error: 'Invalid execution id' };
+      }
+      const filePath =
+        kind === 'text'
+          ? state.report_outputs?.report_file
+          : state.report_outputs?.report_json_file;
+      if (!filePath) {
+        return { success: false, error: `${kind} report was not available` };
+      }
+      const resolvedPath = resolve(filePath);
+      if (!isPathInsideExecutionsDir(runtime.executionsDir, resolvedPath)) {
+        return { success: false, error: 'Invalid report file path' };
+      }
+      return {
+        success: true,
+        data: {
+          content: await readFile(resolvedPath, 'utf8'),
+          filePath: resolvedPath,
+        },
+      };
+    },
+    readStepLog: async (locator: StepLogLocator) => {
+      const physicalJobId = locator.jobId;
+      const definition = physicalJobId
+        ? state.job_definitions[physicalJobId]
+        : undefined;
+      const stepResult = physicalJobId ? state.jobs[physicalJobId] : undefined;
+      const step = stepResult?.steps[locator.stepId];
+      const logPath =
+        locator.logFilePath ??
+        step?.log_file ??
+        getStepLogFilePath(
+          runtime,
+          locator.executionId,
+          definition?.artifact_locator?.job_id ?? locator.jobId,
+          locator.stepId,
+          locator.attempt ?? currentAttempt(stepResult),
+          locator.iteration ?? currentIteration(stepResult),
+          locator.recovery ?? 0,
+          definition?.artifact_locator?.matrix_child_id,
+        );
+      const resolvedPath = resolve(logPath);
+      if (!isPathInsideExecutionsDir(runtime.executionsDir, resolvedPath)) {
+        return { success: false, error: 'Invalid log file path' };
+      }
+      try {
+        const raw = await readFile(resolvedPath, 'utf8');
+        const lines = raw.replace(/\r\n/g, '\n').split('\n');
+        if (lines[lines.length - 1] === '') lines.pop();
+        return { success: true, data: { lines } };
+      } catch (error: unknown) {
+        if (
+          typeof error === 'object' &&
+          error !== null &&
+          Reflect.get(error, 'code') === 'ENOENT'
+        ) {
+          return { success: true, data: { lines: [] } };
+        }
+        return { success: false, error: String(error) };
+      }
+    },
+  });
 }
 
 export async function stateToRemoteControlRun(
   state: Awaited<ReturnType<typeof loadExecutionState>>,
+  options: {
+    requestedStep?: RequestedRemoteControlStep;
+    requestedSteps?: readonly RequestedRemoteControlStep[];
+    streamProjection?: boolean;
+  } = {},
 ): Promise<RemoteControlPipelineRun | null> {
   if (!state?.project_id || !state.worktree_id) return null;
-  const jobs = await buildRemoteControlPipelineJobs(state);
+  const jobs = await buildRemoteControlPipelineJobs(
+    state,
+    options.requestedSteps ??
+      (options.requestedStep ? [options.requestedStep] : undefined),
+    options.streamProjection ?? false,
+  );
   const outputTail = trimUtf8Tail(
     jobs
       .flatMap((job) => [
@@ -1858,14 +3181,14 @@ export async function stateToRemoteControlRun(
       logicalJobId: checkpoint.logical_job_id,
       stepId: checkpoint.step_id,
     };
-    const message =
-      checkpoint.request?.message ?? pausedActionMessage(state, checkpoint);
-    if (!checkpoint.request && message === undefined) return identity;
+    if (!checkpoint.request) return identity;
 
     const request = {
-      ...(checkpoint.request?.title ? { title: checkpoint.request.title } : {}),
-      ...(message ? { message } : {}),
-      fields: (checkpoint.request?.fields ?? []).map((field) => ({ ...field })),
+      ...(checkpoint.request.title ? { title: checkpoint.request.title } : {}),
+      ...(checkpoint.request.message
+        ? { message: checkpoint.request.message }
+        : {}),
+      fields: checkpoint.request.fields.map((field) => ({ ...field })),
     };
     const measurement = measureSerializedBytes(
       request,
@@ -1927,6 +3250,23 @@ function currentRecovery(step: StepResult): number {
   return step.recovery_count ?? 0;
 }
 
+function findRequestedRemoteControlStep(
+  requestedSteps: readonly RequestedRemoteControlStep[] | undefined,
+  jobId: string,
+  stepId: string,
+  job: JobResult,
+  step: StepResult,
+): RequestedRemoteControlStep | undefined {
+  return requestedSteps?.find(
+    (requestedStep) =>
+      requestedStep.jobId === jobId &&
+      requestedStep.stepId === stepId &&
+      requestedStep.attempt === currentAttempt(job) &&
+      requestedStep.iteration === currentIteration(job) &&
+      requestedStep.recovery === currentRecovery(step),
+  );
+}
+
 function shouldHydrateMatrixStep(step: StepResult): boolean {
   return (
     step.status === 'running' ||
@@ -1937,6 +3277,8 @@ function shouldHydrateMatrixStep(step: StepResult): boolean {
 
 async function buildRemoteControlPipelineJobs(
   state: ExecutionState,
+  requestedSteps?: readonly RequestedRemoteControlStep[],
+  streamProjection = false,
 ): Promise<NonNullable<RemoteControlPipelineRun['jobs']>> {
   return Promise.all(
     Object.entries(state.pipeline_snapshot.jobs).map(
@@ -1951,12 +3293,25 @@ async function buildRemoteControlPipelineJobs(
           const steps = await Promise.all(
             definition.steps.map(async (stepDef) => {
               const step = result?.steps[stepDef.id];
+              const requestedStep =
+                step !== undefined &&
+                result !== undefined &&
+                findRequestedRemoteControlStep(
+                  requestedSteps,
+                  physicalJobId,
+                  stepDef.id,
+                  result,
+                  step,
+                );
+              const shouldRead =
+                !streamProjection &&
+                step !== undefined &&
+                result !== undefined &&
+                (group?.kind !== 'matrix' || shouldHydrateMatrixStep(step));
               let outputTail: string | undefined;
-              if (
-                step &&
-                result &&
-                (group?.kind !== 'matrix' || shouldHydrateMatrixStep(step))
-              ) {
+              if (requestedStep) {
+                outputTail = requestedStep.outputTail;
+              } else if (shouldRead && step && result) {
                 outputTail = await readStepOutputTail(
                   state,
                   definition.artifact_locator?.job_id ?? physicalJobId,
@@ -1995,6 +3350,8 @@ async function buildRemoteControlPipelineJobs(
             jobId: logicalJobId,
             name: logicalJob.name ?? logicalJobId,
             status: mapRunStatus(group.status),
+            // Always emitted (empty when the job has no dependencies) so a
+            // missing field unambiguously means "older desktop" (CAN-2511).
             needs: [...logicalJob.needs],
             steps: [],
             variants,
@@ -2095,4 +3452,23 @@ export function pipelineToRemoteControlEntity(
     ),
     payload: pipeline,
   };
+}
+
+function notifyPipelineRunUpdate(
+  run: RemoteControlPipelineRun,
+  options: {
+    portalCommandId?: string;
+    onRunUpdate?: (run: RemoteControlPipelineRun) => void;
+  } = {},
+): void {
+  options.onRunUpdate?.(run);
+  pipelineRunUpdateListeners.forEach((listener): void => {
+    // A throwing subscriber must not gate other listeners; this registry is
+    // observational only.
+    try {
+      listener(run);
+    } catch {
+      // Ignore listener failures.
+    }
+  });
 }

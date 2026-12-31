@@ -4,6 +4,12 @@ import { ONBOARDING_TIP_IDS } from '@canopy/protocol/onboarding-tips';
 import { useStore } from 'zustand';
 import { getPlanModeHintStore } from '@/lib/planModeHint';
 
+/**
+ * What decides whether "Show tips again" has anything to bring back: the
+ * tips are read (`ready`) and a contextual tip or the plan hint has been
+ * retired (`retired`). The About page's row and Settings search both ask
+ * here, so search offers the row exactly when the page has it.
+ */
 export function useTipsToShowAgain(): {
   readonly ready: boolean;
   readonly retired: boolean;

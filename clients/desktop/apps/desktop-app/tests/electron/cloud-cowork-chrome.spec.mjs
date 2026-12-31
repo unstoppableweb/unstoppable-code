@@ -14,11 +14,17 @@ import { SEEDED_CLOUD_CHATS } from './fixtures/cloudChatsWorld.js';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 import { connectMockCloudAccount } from './seeders/connectMockCloudAccount.mjs';
 
+// CAN-6175 R14: the cowork page's chrome follows each task's scope in the
+// running app. A local cowork task and the seeded cloud task (CAN-6280) open
+// side by side in one window: the local task's top bar offers Open in and its
+// add menu offers the sections this computer serves; the cloud task's top bar
+// has no Open in, since a cloud project has no folder here, and its add menu
+// offers the sections the web core feeds, including MCP servers from the
+// chat's catalog (CAN-6608). No IPC handler on main is given a cloud id.
+
+/** The activity cards the open add menu offers, by section id. */
 async function offeredCards(window) {
-  await window
-    .locator('[data-testid^="panel-add-tab-"]')
-    .first()
-    .click({ button: 'right' });
+  await window.locator('[data-testid^="panel-add-tab-"]').first().click();
   const items = window.locator(
     '[data-testid^="panel-add-menu-item-activity-card-"]',
   );
@@ -35,33 +41,18 @@ async function offeredCards(window) {
   return ids;
 }
 
-async function openActivity(window) {
-  const page = window.getByTestId('page-chat');
-  const toggle = page
-    .getByTestId('panel-group-title-group-chat')
-    .getByTestId('worktree-activity-card-toggle');
-  await expect(toggle).toBeVisible({ timeout: 30_000 });
-  if ((await toggle.getAttribute('aria-expanded')) !== 'true')
-    await toggle.click();
-  const card = page.getByTestId('activity-card-content');
-  const environment = card.getByTestId('activity-card-row-environment');
-  if ((await environment.getAttribute('aria-expanded')) !== 'true')
-    await environment.click();
-  return card;
+function openIn(window) {
+  return window
+    .getByTestId('cowork-top-bar')
+    .locator('[data-testid^="worktree-open"]');
 }
 
-async function expectLocalOpenIn(window) {
-  const card = await openActivity(window);
-  const actions = card.getByTestId('activity-card-row-actions');
-  if ((await actions.getAttribute('aria-expanded')) !== 'true')
-    await actions.click();
-  await expect(card.getByTestId('worktree-open-trigger')).toBeVisible();
-  await window
-    .getByTestId('page-chat')
-    .getByTestId('worktree-activity-card-toggle')
-    .click();
-}
-
+/**
+ * Installs the main-process IPC channel spy for cloud ids.
+ *
+ * Wrap invoke handlers directly and observe sends and sync calls via `ipcMain.emit`.
+ * `globalThis.__cloudIdChannelsTeardown()` restores every override and patch.
+ */
 function installCloudIdChannelSpy({ ipcMain }, ids) {
   if (typeof globalThis.__cloudIdChannelsTeardown === 'function') {
     globalThis.__cloudIdChannelsTeardown();
@@ -97,7 +88,9 @@ function installCloudIdChannelSpy({ ipcMain }, ids) {
       const restore = restores.pop();
       try {
         restore();
-      } catch {}
+      } catch {
+        // Continue restoring remaining overrides and ipcMain hooks.
+      }
     }
     if (globalThis.__cloudIdChannelsTeardown === teardown) {
       delete globalThis.__cloudIdChannelsTeardown;
@@ -153,6 +146,7 @@ function installCloudIdChannelSpy({ ipcMain }, ids) {
       }
     });
 
+    // A renderer's send / sendSync reaches its ipcMain.on listeners through emit.
     const hadOwnEmit = Object.prototype.hasOwnProperty.call(ipcMain, 'emit');
     const originalEmitDescriptor = hadOwnEmit
       ? Object.getOwnPropertyDescriptor(ipcMain, 'emit')
@@ -199,7 +193,7 @@ function teardownCloudIdChannelSpy() {
   }
 }
 
-test("the Cowork tab strip and Activity follow each task's scope, local and cloud", async () => {
+test("the cowork top bar and activity rail follow each task's scope, local and cloud", async () => {
   test.setTimeout(180_000);
   const cloud = await startCloudChatsWebCore();
   const userDataDir = mkdtempSync(
@@ -218,6 +212,10 @@ test("the Cowork tab strip and Activity follow each task's scope, local and clou
         }),
       },
     }));
+    // Every IPC channel a cloud id reaches, invoked or sent. Only the web core
+    // relay may take one; a local handler's refusal of a cloud id need not
+    // name it, so the calls themselves are recorded rather than main's error
+    // reports (CAN-6395).
     const spyInstall = await electronApp.evaluate(installCloudIdChannelSpy, [
       'web-core:',
       SEEDED_CLOUD_CHATS.taskId,
@@ -231,29 +229,28 @@ test("the Cowork tab strip and Activity follow each task's scope, local and clou
     await app.waitForShell({ timeout: 30_000 });
     await connectMockCloudAccount(window, 'csk_cloud_chats');
 
+    // A local cowork task: Open in, and the sections this computer serves.
     await expandCoworkWorkspace(window, WORKSPACE_ID);
     await window.getByTestId(`sidebar-work-entry-${ENTRY_ID}`).click();
-    await expectLocalOpenIn(window);
+    await expect(window.getByTestId('cowork-top-bar')).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(openIn(window).first()).toBeVisible();
     const local = await offeredCards(window);
     expect(local).toEqual(expect.arrayContaining(['summary', 'notes']));
 
+    // The cloud task in the same window: no Open in. The add menu offers the
+    // web core's sections, including MCP servers (CAN-6608).
     const task = window.locator(
       `[data-worktree-id="web-core:${SEEDED_CLOUD_CHATS.taskId}"]`,
     );
     await expect(task.first()).toBeVisible({ timeout: 30_000 });
     await task.first().click();
-    await expect(window.getByTestId('page-chat')).toHaveAccessibleName(
+    await expect(window.getByTestId('cowork-top-workspace-name')).toHaveText(
       SEEDED_CLOUD_CHATS.workspaceName,
     );
-    const card = await openActivity(window);
-    await expect(card.getByTestId('cowork-workspace-name')).toHaveText(
-      SEEDED_CLOUD_CHATS.workspaceName,
-    );
-    await expect(card.getByTestId('worktree-open-trigger')).toHaveCount(0);
-    await window
-      .getByTestId('page-chat')
-      .getByTestId('worktree-activity-card-toggle')
-      .click();
+    await expect(window.getByTestId('cowork-top-bar')).toBeVisible();
+    await expect(openIn(window)).toHaveCount(0);
     const cloudCards = await offeredCards(window);
     expect(cloudCards).toEqual(
       expect.arrayContaining(['todo', 'background-processes', 'mcp-servers']),
@@ -269,9 +266,10 @@ test("the Cowork tab strip and Activity follow each task's scope, local and clou
     ])
       expect(cloudCards).not.toContain(local);
 
+    // Back to the local task: its chrome comes back with it.
     await expandCoworkWorkspace(window, WORKSPACE_ID);
     await window.getByTestId(`sidebar-work-entry-${ENTRY_ID}`).click();
-    await expectLocalOpenIn(window);
+    await expect(openIn(window).first()).toBeVisible();
 
     await window.waitForTimeout(1_000);
     const reached = await electronApp.evaluate(() => [

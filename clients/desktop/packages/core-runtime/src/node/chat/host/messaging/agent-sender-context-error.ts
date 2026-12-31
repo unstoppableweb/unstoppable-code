@@ -9,16 +9,13 @@ export type AgentSenderContextErrorCode =
   | 'validation_failed'
   | 'unsupported_action';
 
+/** A fail-closed refusal while capturing or revalidating trusted sender context. */
 export class AgentSenderContextError extends Error {
-  declare readonly cause?: unknown;
-
   constructor(
     readonly code: AgentSenderContextErrorCode,
     message: string,
-    cause?: unknown,
   ) {
     super(message);
     this.name = 'AgentSenderContextError';
-    if (cause !== undefined) this.cause = cause;
   }
 }

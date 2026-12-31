@@ -6,7 +6,6 @@ import {
   AdvisorPickerMetadataSchema,
   type AppAdvisorDiscovery,
   type CoreAgentDefinition,
-  type CoreAgentDefinitionsAccessListResult,
   type CoreAppAdvisorSettingsViewResult,
   type CoreProviderAuthSnapshot,
   type CoreWorkspaceContextOrganization,
@@ -30,7 +29,6 @@ import type { UsageLimitsSnapshot } from '@canopy/protocol/provider-usage';
 import { clampModelThinkingLevel } from '@canopy/protocol/thinking';
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CatalogSnapshotSources } from '../catalog/host';
-import { untilAborted } from '../mcp-oauth/abort';
 import {
   decideBotStartModel,
   modelPreferenceFallbacks,
@@ -55,45 +53,6 @@ export interface AdvisorViewInputs {
   auth: CoreProviderAuthSnapshot;
   usage: UsageLimitsSnapshot | null;
   installedOllama: readonly string[] | undefined;
-}
-
-const AGENT_CHECK_LIMIT_MS = 1_500;
-const AGENT_LIST_LIMIT_MS = 2_000;
-
-export async function readAdvisorAgents(
-  discovery: AppAdvisorDiscovery,
-  listAllowed: (
-    signal: AbortSignal,
-    checkLimit: AbortSignal,
-  ) => Promise<
-    Pick<CoreAgentDefinitionsAccessListResult, 'allowed' | 'unchecked'>
-  >,
-  signal: AbortSignal,
-): Promise<Pick<AdvisorViewInputs, 'discovery' | 'agents'>> {
-  if (discovery.agents.length === 0) return { discovery, agents: [] };
-  const checkLimit = new AbortController();
-  const listLimit = new AbortController();
-  const timers = [
-    setTimeout(() => checkLimit.abort(), AGENT_CHECK_LIMIT_MS),
-    setTimeout(() => listLimit.abort(), AGENT_LIST_LIMIT_MS),
-  ];
-  const ended = AbortSignal.any([signal, listLimit.signal]);
-  try {
-    const { allowed, unchecked } = await untilAborted(
-      listAllowed(ended, checkLimit.signal),
-      ended,
-    );
-    return {
-      discovery:
-        unchecked.length > 0 ? { ...discovery, agentModels: false } : discovery,
-      agents: allowed.map(({ agent }) => agent),
-    };
-  } catch {
-    signal.throwIfAborted();
-    return { discovery: { ...discovery, agentModels: false }, agents: [] };
-  } finally {
-    timers.forEach(clearTimeout);
-  }
 }
 
 export function advisorViewUnavailable(
@@ -127,6 +86,8 @@ function availability({
   for (const provider of ['cursor', 'copilot', 'opencode'] as const) {
     const facts = discovery[provider];
     if (facts.available !== undefined) result[provider] = facts.available;
+    // Passive usage can explain an unavailable runtime, never authenticate
+    // it or turn a cold probe into a negative. Never expose account data.
     const needsSignIn =
       provider === 'opencode' &&
       facts.available === false &&
@@ -473,6 +434,8 @@ export async function projectAdvisorSettings(
 > {
   const { preferences, discovery, sources, botsEnabled } = inputs;
   if (!sources.collections) throw advisorViewUnavailable();
+  // Intersect authorized discovery with the daemon's current Agent store.
+  // Never reuse an inspection across edits or emit a removed Agent.
   const agents = discovery.agents.flatMap((entry) =>
     inputs.agents.filter(
       (agent) => agent.id === entry.id && agent.updatedAt === entry.updatedAt,

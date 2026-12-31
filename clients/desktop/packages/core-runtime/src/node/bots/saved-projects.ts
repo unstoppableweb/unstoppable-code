@@ -26,6 +26,7 @@ async function readProjects(
   return readWorkspaceIndex({ state: 'present', raw }, () => undefined);
 }
 
+/** One snapshot per setup. A partial index can confirm only its readable rows. */
 export async function readSavedSetupPins(
   dataRoot: string,
   projectIds: readonly string[],
@@ -39,6 +40,14 @@ export async function readSavedSetupPins(
   return candidates.filter((id) => index.rawEntriesById.has(id));
 }
 
+/**
+ * Checks whether `projectId` names a saved local project in
+ * `<dataRoot>/workspaces/index.json`, matching Electron main's
+ * `savedLocalProjectExists` (never app-managed Bot workspaces).
+ *
+ * Uses a `(dev, ino, size, mtimeMs)` stat-stamp cache so multi-Bot list calls
+ * don't re-read and re-parse `workspaces/index.json` once per pin.
+ */
 export function createSavedLocalProjectExists(
   dataRoot: string,
 ): (projectId: string) => Promise<boolean> {
@@ -80,6 +89,8 @@ export function createSavedLocalProjectExists(
     if (index.authority === 'unreadable' || index.authority === 'partial') {
       cachedStamp = null;
       cachedIds = null;
+      // A partial index still confirms the projects it names. It can't say
+      // that another one is gone.
       if (ids.has(projectId)) return true;
       throw new Error('Saved project inventory could not be read.');
     }

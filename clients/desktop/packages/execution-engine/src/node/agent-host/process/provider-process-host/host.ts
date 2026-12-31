@@ -21,6 +21,12 @@ import {
   type ProviderProcessHostResponse,
 } from './protocol';
 
+/*
+ * The provider process host (CAN-4118): spawns provider CLIs for its launcher
+ * and relays their stdio. Spawn requests carry the user's environment, so
+ * nothing here logs, persists or echoes a request (CAN-4118 H1 to H4).
+ */
+
 const SHUTDOWN_STOP_TIMEOUT_MS = 5_000;
 
 export interface ProviderProcessHostChildSnapshot {
@@ -31,6 +37,7 @@ export interface ProviderProcessHostChildSnapshot {
 }
 
 export interface ProviderProcessHostHandle {
+  /** SIGKILL every tracked child group, post shutdown-complete, exit(0). Idempotent. */
   shutdown(): Promise<void>;
   liveChildren(): readonly ProviderProcessHostChildSnapshot[];
 }
@@ -39,13 +46,18 @@ interface HostedChild {
   readonly requestId: string;
   readonly child: ProviderProcess;
   readonly owner: ProviderProcessOwner;
+  /** Set once the child exited: its pid may be reused, its group may not. */
   exited: boolean;
   credit: number;
+  /** Set once the child is being stopped: stdout drains without credit. */
   draining: boolean;
+  /** Set once a stopping child's stdout was cut: nothing more is relayed. */
   stdoutTruncated: boolean;
   stderrBytes: number;
   stderrTruncated: boolean;
+  /** CAN-6726: its stop traces and reaps descendants in their own groups. */
   readonly reapsDescendants: boolean;
+  /** The first stop, settled once its cleanup outcome was posted (CAN-6738). */
   stop?: Promise<void>;
 }
 
@@ -57,7 +69,19 @@ export function startProviderProcessHost(
   spawner: ProviderProcessSpawner = spawnProviderProcessDirect,
 ): ProviderProcessHostHandle {
   const tracked = new Map<string, HostedChild>();
+  /**
+   * Stops still running, which may outlive their child's close while
+   * reaping. Each settles only after its cleanup outcome was posted, so a
+   * shutdown that waits for it reports the outcome before exiting.
+   */
   const stopsInFlight = new Set<Promise<void>>();
+  /**
+   * Reaping children that closed before their stop finished: one not yet
+   * stopped is reaped when its stop arrives, as the direct spawner does, or
+   * at shutdown; one already stopping is kept until its outcome is posted,
+   * so a stop arriving meanwhile waits for that outcome (CAN-6738). Owners
+   * always stop a reaping child, so each entry is released.
+   */
   const closedReapers = new Map<string, HostedChild>();
   let shuttingDown = false;
   let shutdownPromise: Promise<void> | undefined;
@@ -65,7 +89,9 @@ export function startProviderProcessHost(
   const post = (message: ProviderProcessHostResponse): void => {
     try {
       channel.postMessage(message);
-    } catch {}
+    } catch {
+      // The launcher is gone; its exit handling reaps the children.
+    }
   };
 
   const refuse = (requestId: string): void => {
@@ -104,13 +130,19 @@ export function startProviderProcessHost(
       stdoutTruncated: false,
       stderrBytes: 0,
       stderrTruncated: false,
+      // As the spawner: Windows' forced tree kill already covers descendants.
       reapsDescendants:
         request.reapDescendantGroups === true &&
         hostPlatformOperatingSystem() !== 'win32',
     };
     tracked.set(requestId, hosted);
+    // An exited child's stdin is closed; its close reports the end.
     child.stdin?.on('error', () => undefined);
     child.stdout.on('data', (chunk: Buffer) => {
+      // Unacknowledged stdout never exceeds the credit window: a chunk that
+      // crosses it is cut there. A running child's rest waits, unread, for
+      // the launcher's ack. A stopping child keeps being read so its pipe can
+      // end, so its rest is dropped, and relayed stdout stays a prefix.
       if (hosted.stdoutTruncated) return;
       const forwarded = chunk.subarray(0, Math.max(hosted.credit, 0));
       if (forwarded.length > 0)
@@ -125,6 +157,7 @@ export function startProviderProcessHost(
           hosted.stdoutTruncated = true;
           return;
         }
+        // Paused first, so the rest is buffered rather than emitted again.
         child.stdout.pause();
         child.stdout.unshift(chunk.subarray(forwarded.length));
         return;
@@ -132,6 +165,7 @@ export function startProviderProcessHost(
       if (hosted.credit <= 0 && !hosted.draining) child.stdout.pause();
     });
     child.stderr.on('data', (chunk: Buffer) => {
+      // Relayed stderr stays a prefix: nothing after the first dropped chunk.
       if (hosted.stderrTruncated) return;
       if (
         hosted.stderrBytes + chunk.length >
@@ -147,6 +181,7 @@ export function startProviderProcessHost(
         dataBase64: chunk.toString('base64'),
       });
     });
+    // The spawner already reduced the error to a code and a fixed message (H3).
     child.once('error', (error) => {
       post({
         type: 'error',
@@ -168,9 +203,12 @@ export function startProviderProcessHost(
     if (pid !== undefined) post({ type: 'started', requestId, pid });
   };
 
+  // A paused stdout never reads its end, so the child's close (and stop)
+  // would wait on a reader that may be gone.
   const stopChild = (hosted: HostedChild, graceMs: number): Promise<void> => {
     hosted.draining = true;
     hosted.child.stdout.resume();
+    // A child stops once; a later call (a shutdown mid-stop) waits for it.
     if (hosted.stop) return hosted.stop;
     const stopping = hosted.child.stop({ graceMs });
     const settled = hosted.reapsDescendants
@@ -194,6 +232,18 @@ export function startProviderProcessHost(
   const shutdown = (): Promise<void> => {
     shutdownPromise ??= (async (): Promise<void> => {
       shuttingDown = true;
+      // A child already stopping keeps its own grace; shutdown does not wait
+      // for it, so every tracked group is killed now. A child that reaps its
+      // descendants is stopped below instead (CAN-6726, CAN-6738). One not
+      // yet stopping gets a forced stop: its group is killed at once and its
+      // recorded descendants get one SIGKILL round and a check, about 4 s,
+      // inside the 5 s bound. One already stopping keeps its own grace: with
+      // the default grace its reap can run past the bound, so a descendant
+      // group that ignores SIGTERM may survive a shutdown arriving mid-stop,
+      // and the launcher reports that cleanup unverified when this host
+      // exits. Every stop below settles only after posting its outcome. Any
+      // root group still open when this host exits is killed by the
+      // launcher's exit handling.
       for (const hosted of tracked.values()) {
         const pid = hosted.child.pid;
         if (pid === undefined) continue;
@@ -209,6 +259,8 @@ export function startProviderProcessHost(
               [...tracked.values(), ...closedReapers.values()],
               (hosted) => stopChild(hosted, 0),
             ),
+            // Includes stops whose child already closed but whose reap of
+            // descendant groups is still running.
             ...Array.from(stopsInFlight, (stop) => stop.catch(() => undefined)),
           ]),
           new Promise<void>((resolve) => {
@@ -236,12 +288,17 @@ export function startProviderProcessHost(
     if (request.type === 'stop') {
       const closed = closedReapers.get(request.requestId);
       if (closed) {
+        // Starts its stop, or joins the one in flight, whose outcome is
+        // posted once.
         void stopChild(closed, request.graceMs);
         return;
       }
     }
     const hosted = tracked.get(request.requestId);
     if (!hosted) {
+      // A stop for a child this host no longer holds: one that never reaped,
+      // or whose stop already settled and posted its outcome. Answer, so a
+      // launcher waiting for a cleanup is never left waiting (CAN-6738).
       if (request.type === 'stop')
         post({
           type: 'stopped',
@@ -255,7 +312,9 @@ export function startProviderProcessHost(
       case 'stdin':
         try {
           child.stdin?.write(Buffer.from(request.dataBase64, 'base64'));
-        } catch {}
+        } catch {
+          // As above: the close reports the end.
+        }
         return;
       case 'stdin-end':
         child.stdin?.end();
@@ -292,10 +351,13 @@ export function startProviderProcessHost(
   };
 }
 
+/** Serves the host over a launched channel; a lost launcher shuts it down. */
 export function serveProviderProcessHost(
   channel: ConnectedExecutionHostChannel,
 ): ProviderProcessHostHandle {
   const host = startProviderProcessHost(channel, (code) => channel.exit(code));
+  // A launcher that can no longer be reached leaves no one to stop the
+  // children, which run in their own process groups.
   channel.onDisconnect(() => {
     void host.shutdown();
   });

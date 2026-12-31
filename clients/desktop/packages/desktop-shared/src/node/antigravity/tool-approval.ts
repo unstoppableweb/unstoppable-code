@@ -28,6 +28,8 @@ export function antigravityNativeOperation(
   const raw = call.rawInput;
   if (!isRecord(raw)) return undefined;
   let operation: AntigravityNativeOperation | undefined;
+  // Never approve one alias while the native tool executes another. Missing
+  // aliases are fine; supplied aliases must identify the exact same path.
   const paths = [raw.Path, raw.TargetFile, raw.AbsolutePath].filter(
     (value) => value !== undefined,
   );
@@ -68,6 +70,15 @@ export function antigravityNativeOperation(
   return operation;
 }
 
+/**
+ * Whether a permission request is for a tool on one of the turn's host-routed
+ * MCP servers (`mcp_<server>_<tool>`, the approval hook's rule). Antigravity
+ * 1.5.14 asks ACP permission for MCP calls, which 1.5.1 ran without asking.
+ * Every routed server authorizes each call in the host immediately before
+ * execution, so this request is answered without a second approval. As in the
+ * hook, a server name may contain `_`; that is safe only because no unrouted
+ * server can be present (see antigravityToolGateHeader in runtime.ts).
+ */
 export function isRoutedAntigravityMcpCall(
   request: AcpPermissionRequest,
   routedServers: readonly string[],
@@ -91,9 +102,15 @@ export function isRoutedAntigravityMcpCall(
   );
 }
 
+/** Plan mode refuses every mutating native call without a prompt. */
 export const ANTIGRAVITY_PLAN_MODE_DENIED_MESSAGE =
   'Plan mode is read-only; the command was not run.';
 
+/**
+ * The decision and, for a denial, the text the transcript shows as the tool's
+ * result. ACP's permission reply carries only an option id, so this text never
+ * reaches the model; the host renders it in place of the runtime's empty one.
+ */
 export interface AntigravityToolAuthorization {
   decision: 'allow' | 'deny';
   message?: string;
@@ -106,6 +123,7 @@ interface AntigravityAuthorizationContext {
   stopTurn: () => void;
 }
 
+/** Unknown native operations remain denied until their effects have a policy mapping. */
 export async function authorizeAntigravityToolCall(
   request: AcpPermissionRequest,
   context: AntigravityAuthorizationContext,
@@ -163,6 +181,7 @@ export async function authorizeAntigravityToolCall(
   return { decision: 'allow' };
 }
 
+/** The bare decision, for callers that render no denial text. */
 export async function authorizeAntigravityTool(
   request: AcpPermissionRequest,
   context: AntigravityAuthorizationContext,

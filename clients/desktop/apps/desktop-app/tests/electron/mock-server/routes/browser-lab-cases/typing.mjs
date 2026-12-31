@@ -1,3 +1,5 @@
+// Browser Lab interaction case `typing` (CAN-1570).
+
 const ENTRY_PATH = '/browser-lab/typing';
 const SUBMIT_PATH = '/browser-lab/typing/submit';
 

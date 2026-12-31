@@ -14,38 +14,34 @@ import type {
   SidebarItem,
 } from '@canopy/desktop-shared/types';
 
-interface MoveOptions {
-  assertCanStart?: () => void;
-}
-
 export interface OrgProjectMoverDeps {
   readItems(): Promise<SidebarItem[]>;
+  /**
+   * Membership-scoped eligibility: `code` is the member Code project check,
+   * `cowork` the Cowork one. Throws when the account cannot be read.
+   */
   eligible(organizationId: string, kind: 'code' | 'cowork'): Promise<boolean>;
   code: {
     create(
       request: CreateOrgMemberCodeProjectRequest,
-      options: MoveOptions & { scope: 'membership' },
+      options: { scope: 'membership' },
     ): Promise<CreateOrgMemberCodeProjectResult>;
   };
   multiRepo: {
     create(
       request: CreateOrgMemberMultiRepoProjectRequest,
-      options: MoveOptions & { scope: 'membership' },
+      options: { scope: 'membership' },
     ): Promise<CreateOrgMemberMultiRepoProjectResult>;
   };
   materialization: {
     convertCoworkWorkspace(
       request: OrgProjectConvertCoworkWorkspaceRequest,
-      options?: MoveOptions,
     ): Promise<OrgProjectConversionResult>;
   };
 }
 
 export interface OrgProjectMover {
-  move(
-    request: OrgProjectMoveRequest,
-    assertCanMove?: () => void,
-  ): Promise<OrgProjectMoveResult>;
+  move(request: OrgProjectMoveRequest): Promise<OrgProjectMoveResult>;
 }
 
 type MoveFailure = Extract<OrgProjectMoveResult, { ok: false }>;
@@ -59,6 +55,7 @@ function failure(
     : { ok: false, code, organizationProjectId };
 }
 
+/** The move's answer for a refused or failed in-place conversion. */
 export function moveCodeForConversion(
   code: OrgProjectConversionErrorCode,
 ): OrgProjectMoveErrorCode {
@@ -96,6 +93,7 @@ function moveCodeForRefusal(
     reason === 'ambiguous'
   )
     return 'repository-outside-organization';
+  // A folder, remote, or catalog read that failed may succeed on a retry.
   return reason === 'unreadable' ? 'move-failed' : 'unsupported-workspace';
 }
 
@@ -130,32 +128,25 @@ function createFailure(
   }
 }
 
+/**
+ * Move a Personal project, with every worktree in it, to one of the member's
+ * organizations, chosen explicitly in the sidebar. The organization is
+ * checked against the member's organizations, not the selected context, and
+ * the context is never switched. Single-repo and multi-repo projects go
+ * through the member create flows, which find or create the organization's
+ * definition and convert in place; Cowork projects convert in place to a new
+ * private Cowork project. A second move of the same project while one runs
+ * is `busy` before anything is created on the server.
+ */
 export function createOrgProjectMover(
   deps: OrgProjectMoverDeps,
 ): OrgProjectMover {
   const moving = new Set<string>();
   return {
-    async move(request, assertCanMove): Promise<OrgProjectMoveResult> {
+    async move(request): Promise<OrgProjectMoveResult> {
       const { workspaceId, organizationId } = request;
       if (moving.has(workspaceId)) return failure('busy');
       moving.add(workspaceId);
-      const refused: { error?: Error } = {};
-      const guard: MoveOptions = assertCanMove
-        ? {
-            assertCanStart: (): void => {
-              try {
-                assertCanMove();
-              } catch (error) {
-                if (error instanceof Error) refused.error = error;
-                throw error;
-              }
-            },
-          }
-        : {};
-      const answer = (result: OrgProjectMoveResult): OrgProjectMoveResult => {
-        if (refused.error) throw refused.error;
-        return result;
-      };
       try {
         const item = (await deps.readItems()).find(
           (candidate) => candidate.id === workspaceId,
@@ -178,23 +169,21 @@ export function createOrgProjectMover(
         )
           return failure('unavailable');
         if (item.type === 'cowork') {
-          const converted = await deps.materialization.convertCoworkWorkspace(
-            { workspaceId: item.id, organizationId },
-            guard,
-          );
-          return answer(
-            converted.ok
-              ? {
-                  ok: true,
-                  workspaceId: converted.workspaceId,
-                  organizationId,
-                  projectId: converted.owner.projectId,
-                }
-              : failure(
-                  moveCodeForConversion(converted.code),
-                  converted.organizationProjectId,
-                ),
-          );
+          const converted = await deps.materialization.convertCoworkWorkspace({
+            workspaceId: item.id,
+            organizationId,
+          });
+          return converted.ok
+            ? {
+                ok: true,
+                workspaceId: converted.workspaceId,
+                organizationId,
+                projectId: converted.owner.projectId,
+              }
+            : failure(
+                moveCodeForConversion(converted.code),
+                converted.organizationProjectId,
+              );
         }
         const created =
           item.type === 'single-repo'
@@ -204,24 +193,21 @@ export function createOrgProjectMover(
                   name: item.name,
                   folderPath: item.repoPath,
                 },
-                { scope: 'membership', ...guard },
+                { scope: 'membership' },
               )
             : await deps.multiRepo.create(
                 { organizationId, name: item.name, localWorkspaceId: item.id },
-                { scope: 'membership', ...guard },
+                { scope: 'membership' },
               );
-        return answer(
-          created.ok
-            ? {
-                ok: true,
-                workspaceId: created.localWorkspaceId,
-                organizationId,
-                projectId: created.organizationProjectId,
-              }
-            : createFailure(created),
-        );
-      } catch (error) {
-        if (refused.error) throw error;
+        return created.ok
+          ? {
+              ok: true,
+              workspaceId: created.localWorkspaceId,
+              organizationId,
+              projectId: created.organizationProjectId,
+            }
+          : createFailure(created);
+      } catch {
         return failure('move-failed');
       } finally {
         moving.delete(workspaceId);

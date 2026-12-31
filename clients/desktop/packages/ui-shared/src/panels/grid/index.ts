@@ -1,3 +1,13 @@
+/**
+ * Canopy panels grid engine, ported from VS Code OSS (commit c4632cac).
+ *
+ * The primary API is the model-oriented {@link Grid} / {@link SerializableGrid}
+ * layer. The lower-level, index-addressed {@link GridView} is exported for
+ * advanced use. Serialized shapes ({@link ISerializedGrid}) are engine-level
+ * and unversioned; persist them wrapped in the versioned envelope defined in
+ * `@canopy/protocol`.
+ */
+
 export {
   Direction,
   Grid,

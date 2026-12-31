@@ -2,10 +2,6 @@ import {
   redactSecrets,
   SECRET_ASSIGNMENT_KEYS_SOURCE,
 } from '@canopy/execution-engine/lib/redaction';
-import type {
-  ReachBackApprovalDecision,
-  ReachBackApprovalRequest,
-} from '@canopy/core-runtime/node/mcp-host-requests';
 import {
   CLOUD_REACH_BACK_APPROVAL_PROJECT_ID,
   type ApprovalRule,
@@ -15,10 +11,42 @@ import type {
   ApprovalSessionHandle,
 } from '../../approvals/approval-service';
 import type { SendableBrowserWindow } from '../../lib/window-send';
+import type { ReachBackDecision } from './activity-log';
+
+/**
+ * The reach-back approval (CAN-6176 Q3): before a cloud chat runs a tool on
+ * this computer that its server doesn't mark read-only, and that wasn't
+ * chosen at opt-in to run without asking, the person is asked here.
+ *
+ * One app-level approval session (`createApprovalSession`) shows the prompt
+ * in the main window. It is never auto-approved: the session asks in `ask`
+ * mode with no session rules, and each prompt checks a tool name unique to
+ * its request, so no saved rule (an "always allow" for the real tool name
+ * included) can match it. The prompt offers no rule to save. It denies when
+ * no window can show it, or after {@link REACH_BACK_APPROVAL_TIMEOUT_MS}.
+ */
 
 export const REACH_BACK_APPROVAL_TIMEOUT_MS = 120_000;
 const SUMMARY_LIMIT = 300;
+/** The approval scope the session reports under; it holds no chat. */
 const SCOPE = CLOUD_REACH_BACK_APPROVAL_PROJECT_ID;
+
+export type ReachBackApprovalDecision = Extract<
+  ReachBackDecision,
+  'asked_allowed' | 'asked_denied' | 'approval_timeout' | 'no_window'
+>;
+
+export interface ReachBackApprovalRequest {
+  /** The request's id: the checked tool name is unique to it. */
+  readonly requestId: string;
+  readonly chat: { readonly id: string; readonly title: string } | null;
+  readonly serverName: string;
+  /** The tool to run; null to start the server's process (a stdio server). */
+  readonly toolName: string | null;
+  readonly arguments: unknown;
+  /** Withdrawn or past its deadline: the prompt is taken down. */
+  readonly signal: AbortSignal;
+}
 
 export interface ReachBackApprover {
   ask(request: ReachBackApprovalRequest): Promise<ReachBackApprovalDecision>;
@@ -28,6 +56,10 @@ export interface ReachBackApprover {
 const SECRET_KEY = new RegExp(SECRET_ASSIGNMENT_KEYS_SOURCE, 'i');
 const MASK_DEPTH_LIMIT = 32;
 
+/**
+ * Every value under a secret-named key, at any depth, replaced whole: the
+ * free-text pass after it masks a value only up to its first space or comma.
+ */
 function maskSecretKeys(value: unknown, depth = 0): unknown {
   if (depth > MASK_DEPTH_LIMIT) return '<redacted>';
   if (Array.isArray(value))
@@ -42,6 +74,7 @@ function maskSecretKeys(value: unknown, depth = 0): unknown {
   return value;
 }
 
+/** A short, one-line argument summary with secret-looking values redacted. */
 export function argumentSummary(value: unknown): string {
   let text: string;
   try {
@@ -71,14 +104,17 @@ export function createReachBackApprover(deps: {
   readonly timeoutMs?: number;
 }): ReachBackApprover {
   const timeoutMs = deps.timeoutMs ?? REACH_BACK_APPROVAL_TIMEOUT_MS;
+  /** Emptied after every check, so a session-scope grant never carries over. */
   const sessionRules: ApprovalRule[] = [];
   const session = deps.createSession({
     sessionKey: SCOPE,
     projectId: SCOPE,
     worktreeId: SCOPE,
     chatId: SCOPE,
+    // A cloud reach-back request, no chat tab (CAN-10162 C4).
     chatTurn: false,
     provider: 'claude',
+    // Rule tiers are keyed by this; no rule names a reach-back request.
     workspaceRoot: SCOPE,
     mode: 'ask',
     sessionRules,
@@ -121,6 +157,8 @@ export function createReachBackApprover(deps: {
         if (outcome.decision === 'allow') return 'asked_allowed';
         return windowCanShow(deps.getWindow()) ? 'asked_denied' : 'no_window';
       } catch {
+        // The prompt was taken down: by the timer, or because the cloud
+        // withdrew the request. Either way it did not run.
         return timedOut ? 'approval_timeout' : 'asked_denied';
       } finally {
         clearTimeout(handle);

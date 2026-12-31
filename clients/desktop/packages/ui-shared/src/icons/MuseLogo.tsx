@@ -2,6 +2,12 @@ import { useId, type JSX, type SVGProps } from 'react';
 
 /* eslint-disable shadcn/no-raw-colors -- Meta Muse's official gradient colors. DESIGN.md keeps provider-owned brand colors literal. */
 
+/**
+ * Meta Muse's gradient "M" mark, from
+ * https://upload.wikimedia.org/wikipedia/commons/8/88/Muse_icon.svg.
+ * Keeps its brand gradient rather than `currentColor`; the gradient id is
+ * per-instance so several marks on one page don't share a definition.
+ */
 export function MuseLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   const gradientId = useId();
   return (

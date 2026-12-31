@@ -1,48 +1,31 @@
 import type { JSX } from 'react';
-import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { Button, LoadingSpinner, Stack } from '@canopy/ui-shared/components';
 import { RemoteControlPairingCode } from '@canopy/ui-shared/components/RemoteControlPairingCode';
 import { deviceKindLabel } from '@canopy/ui-app/remote-control';
 import type { RemoteIncomingPairing } from '@canopy/desktop-shared/types';
 import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
-import { brandText } from '@/lib/brand';
 import type { InlineFailure } from '@/lib/inline-app-error';
 import type { IncomingPairingAnswer } from './incoming-pairing-response';
 
+/**
+ * What a hosted agents controller may and may not do here (CAN-5985 A6):
+ * its host profile admits chats, file reads and pipelines only.
+ */
 const HOSTED_AGENTS_EFFECTS =
   "Agents you connect can start and follow chats, read files and run pipelines. They can't use terminals, answer approvals or delete work.";
 const CONTROL_EFFECTS =
   'It will be able to see and change everything on this computer, including running commands.';
-
-export function PairedDeviceName({
-  device,
-}: {
-  readonly device: Pick<RemoteIncomingPairing, 'kind' | 'name'>;
-}): JSX.Element {
-  return device.kind === 'hosted' ? (
-    <>{`${brandText.appName} agents`}</>
-  ) : (
-    <span className={POSTHOG_REPLAY_MASK_CLASS}>{device.name}</span>
-  );
-}
-
-export function IncomingPairingTitle({
-  request,
-}: {
-  readonly request: RemoteIncomingPairing;
-}): JSX.Element {
-  return (
-    <>
-      <PairedDeviceName device={request} /> wants to control this computer
-    </>
-  );
-}
 
 export interface IncomingPairingRequestBodyProps {
   readonly request: RemoteIncomingPairing;
   readonly error: InlineFailure | null;
 }
 
+/**
+ * What the person compares and what they grant: the kind, the code both
+ * devices show and what the device may do here. A hosted agents controller
+ * is held to restricted effects, so its sentence says what it can't do.
+ */
 export function IncomingPairingRequestBody({
   request,
   error,
@@ -82,6 +65,7 @@ export interface IncomingPairingRequestActionsProps {
   readonly onRespond: (approve: boolean) => void;
 }
 
+/** Allow and Deny, as every approval prompt here names them. */
 export function IncomingPairingRequestActions({
   busy,
   onRespond,

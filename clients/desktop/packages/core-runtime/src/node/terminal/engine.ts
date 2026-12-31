@@ -54,6 +54,7 @@ import {
 } from './shells';
 
 export const TERMINAL_REPLAY_BUFFER_MAX_BYTES = 256 * 1024;
+/** A restored terminal's replay window, which starts with its history. */
 export const TERMINAL_RESTORED_REPLAY_MAX_BYTES = 1024 * 1024;
 export const TERMINAL_FLUSH_THRESHOLD_BYTES = 8 * 1024;
 export const TERMINAL_MAX_UNFLUSHED_BYTES = 2 * 1024 * 1024;
@@ -67,6 +68,7 @@ const INITIAL_COMMAND_SUPPRESSION_MAX_BYTES = 64 * 1024;
 const INITIAL_COMMAND_READY_DEBOUNCE_MS = 100;
 const INITIAL_COMMAND_FALLBACK_MS = 1000;
 const TRUNCATION_MARKER = '\r\n\x1b[33m[output truncated]\x1b[0m\r\n';
+/** Prefixes a restored terminal's replay once older bytes left its window. */
 export const TRUNCATION_MARKER_BYTES = Buffer.from(TRUNCATION_MARKER, 'utf8');
 const RESTORE_MARKER = '[Terminal restarted]';
 const CTRL_C = '\x03';
@@ -215,7 +217,9 @@ class TerminalUnsupportedPlatformError extends Error {
 
 interface TerminalReleaseDrain {
   completion: Promise<void>;
+  /** The exit reason to restore if the drain fails. */
   previousOverride: string | null;
+  /** Only this revision belongs to the drain; a newer kill owns its reason. */
   overrideRevision: number | null;
 }
 
@@ -232,6 +236,7 @@ interface TerminalRecord {
   queuedBytes: number;
   flushScheduled: boolean;
   replay: TerminalReplayWindow;
+  /** Restored: replays start with a marker once older history is gone. */
   replayMarksTruncation: boolean;
   attachmentSource: TerminalAttachmentSource;
   initialCommandSuppression: {
@@ -241,6 +246,7 @@ interface TerminalRecord {
     sendTimer: NodeJS.Timeout | null;
   } | null;
   running: boolean;
+  /** Last-emitted foreground process name; `null` when the shell is in the foreground. */
   lastProcessName: string | null;
   lastWindowsProcessProbeAt: number;
   lastWindowsDescendantProcessName: string | null;
@@ -252,7 +258,12 @@ interface TerminalRecord {
   exited: boolean;
   pendingExitSignalOverride: string | null;
   exitSignalOverrideRevision: number;
+  /**
+   * Killed by an app shutdown or under a signal that ends no command: no
+   * idle reaches listeners before its exit, whatever the exit signal.
+   */
   killEndsNoCommand: boolean;
+  /** An idle dropped during a release drain; reported if the drain fails. */
   heldIdle: { interruptedByUser: boolean } | null;
   pendingUserInterruptAt: number | null;
   pendingUserInterruptProcessName: string | null;
@@ -309,6 +320,10 @@ function normalizeSignal(signal: number | undefined): string | null {
   return `${signal}`;
 }
 
+/**
+ * Whether a persisted shell may be restarted. A terminal whose host process
+ * ended under it (CAN-5088) restarts like one the app quit under.
+ */
 export function isRestorableExitSignal(signal: string | null): boolean {
   return (
     signal === null ||
@@ -320,6 +335,7 @@ export function isRestorableExitSignal(signal: string | null): boolean {
   );
 }
 
+/** A deliberate close never comes out restorable, whichever came first. */
 function keepsExitReason(current: string | null, next: string): boolean {
   return (
     current !== null &&
@@ -328,6 +344,10 @@ function keepsExitReason(current: string | null, next: string): boolean {
   );
 }
 
+/**
+ * Whether an exit was caused by the app or the environment rather than by
+ * the shell: it finishes no command, so it gets no idle `runningChanged`.
+ */
 export function exitEndsNoCommand(signal: string | null): boolean {
   return (
     signal === TERMINAL_WORKTREE_CLEANUP_SIGNAL ||
@@ -339,6 +359,7 @@ export function exitEndsNoCommand(signal: string | null): boolean {
   );
 }
 
+/** The marker a restored terminal's replay and scrollback end with. */
 export function buildRestoreMarker(hasReplay: boolean): Buffer {
   const prefix = hasReplay ? '\r\n' : '';
   return Buffer.from(`${prefix}\x1b[2m${RESTORE_MARKER}\x1b[0m\r\n`, 'utf8');
@@ -348,6 +369,7 @@ function isAbsolutePath(value: string): boolean {
   return path.isAbsolute(value);
 }
 
+/** Prepends managed PATH entries, as the engine does for a managed command (CAN-5097 reuses it for daemon placement). */
 export function prependPathEntries(
   env: Record<string, string | undefined>,
   entries: string[] | undefined,
@@ -371,6 +393,8 @@ function buildPtySpawnOptions(
   platform: PlatformOperatingSystem | null,
 ): TerminalPtySpawnOptions {
   const baseOptions: TerminalPtySpawnOptions = {
+    // POSIX node-pty writes `name` into the child's TERM: keep the requested
+    // one so an exact environment reaches the child unchanged.
     name: options.env.TERM ?? 'xterm-256color',
     cols: options.cols,
     rows: options.rows,
@@ -595,6 +619,7 @@ function forceKillPtyProcessTree(
 ): void {
   if (Number.isInteger(pty.pid) && pty.pid > 0) {
     if (platform === 'win32') {
+      // The PTY can already be gone after taskkill fails; cleanup is best effort.
       processes.killWindowsTree(pty.pid, () => pty.kill());
       return;
     }
@@ -609,7 +634,9 @@ function forceKillPtyProcessTree(
 
   try {
     pty.kill();
-  } catch {}
+  } catch {
+    // The PTY can already be gone; cleanup is best effort.
+  }
 }
 
 function destroyPtyIfAvailable(pty: TerminalPty): void {
@@ -622,7 +649,9 @@ function destroyPtyIfAvailable(pty: TerminalPty): void {
   }
   try {
     destroy.call(pty);
-  } catch {}
+  } catch {
+    // Best effort: node-pty may already have torn down its streams.
+  }
 }
 
 class TerminalCapacityError extends Error {
@@ -647,8 +676,18 @@ function isPathInside(parentDir: string, childPath: string): boolean {
   );
 }
 
+/**
+ * The engine emits only the renderer events: the byte-free status events
+ * come from the port in front of it (CAN-8071).
+ */
 type EngineEventListener = (event: WorkerTerminalRendererEvent) => void;
 
+/**
+ * The terminal engine behind the in-process `worker.terminal` port. It owns
+ * live PTYs, their replay and running state; every host fact and effect
+ * (PTY spawning, shells, environment, checkouts, accounting, persistence and
+ * process control) comes from {@link TerminalEngineHost}.
+ */
 export class TerminalEngine
   implements WorkerTerminalPort, RunningDetectorStore
 {
@@ -720,6 +759,10 @@ export class TerminalEngine
     forceKillPtyProcessTree(pty, this.platform(), this.host.processes);
   }
 
+  /**
+   * Claims a PTY's process tree in execution accounting so a shell and the
+   * commands run in it are not counted as processes the host itself runs.
+   */
   private registerResource(
     session: TerminalSession,
     pid: number,
@@ -771,6 +814,10 @@ export class TerminalEngine
       this.host.workspace.worktreeCwd(projectId, worktreeId, selectedRepoId);
     let env: TerminalEnvironment;
     if (options.exactEnvironment === true && options.environmentOverride) {
+      // Exact-environment launches (e.g. daemon Claude workers built by
+      // B3a-v2's buildClaudeWorkerLaunch) carry a complete allowlisted env:
+      // never merge host.environment, never rewrite TERM/COLORTERM/LANG, and
+      // never double-prepend pathPrepend.
       env = { ...options.environmentOverride };
     } else {
       const mergedEnv = options.environmentOverride ?? {
@@ -789,10 +836,14 @@ export class TerminalEngine
         shellBasename === 'bash'
           ? { BASH_SILENCE_DEPRECATION_WARNING: '1' }
           : {};
+      // This is the agent's payload environment. Private-Node hook stubs scrub
+      // their own startup variables without removing the agent's CA/tool settings.
       env = {
         ...processEnv,
         TERM: 'xterm-256color',
         COLORTERM: 'truecolor',
+        // A caller-supplied environment keeps its locale (a daemon's own may
+        // differ); in process both are the app's.
         LANG:
           options.environmentOverride?.LANG ??
           this.host.environment.variable('LANG') ??
@@ -813,6 +864,7 @@ export class TerminalEngine
       if (!this.host.shells.linuxLoginShellsSupported() || managedCommand) {
         throw error;
       }
+      // Name the shell that failed; never retry another one on the user's behalf.
       const detail = error instanceof Error ? error.message : String(error);
       throw unavailableShellError(`${shell} couldn't start: ${detail}`);
     }
@@ -911,6 +963,10 @@ export class TerminalEngine
         );
       });
 
+      // node-pty 1.1.0 exposes onData/onExit for its output socket but leaves
+      // the separate Windows input socket without an error listener. Keep this
+      // narrowly scoped adapter with the pinned dependency; a public PTY error
+      // listener does not receive input-socket EOF/EPIPE events.
       const input = getPtyInputSocket(pty);
       input?.on('error', (error) => {
         if (record.exited || this.records.get(session.id) !== record) return;
@@ -919,6 +975,7 @@ export class TerminalEngine
           code: getErrnoDetail(error, 'code'),
           syscall: getErrnoDetail(error, 'syscall'),
         });
+        // Finalize first: killing the PTY can synchronously emit onExit.
         this.handlePtyExit(session.id, null, 'pipe-error');
         this.forceKill(pty);
       });
@@ -964,6 +1021,7 @@ export class TerminalEngine
     return session;
   }
 
+  /** Lower a live PTY process after spawn when the platform cannot wrap it. */
   public lowerPriority(terminalId: string): void {
     const record = this.records.get(terminalId);
     if (!record || record.exited) return;
@@ -1133,6 +1191,10 @@ export class TerminalEngine
     record.pty.resize(cols, rows);
   }
 
+  /**
+   * Its exit reports `signal`, unless a restorable one would replace a
+   * deliberate close's (a quit during a cleanup, CAN-7051).
+   */
   public kill(
     terminalId: string,
     options: { signal?: string | null } = {},
@@ -1153,6 +1215,7 @@ export class TerminalEngine
         drain.overrideRevision === record.exitSignalOverrideRevision &&
         !keepsExitReason(drain.previousOverride, signal)
       ) {
+        // The drain's reason wins; this kill's is the one its failure restores.
         drain.previousOverride = signal;
       }
       record.killEndsNoCommand ||= exitEndsNoCommand(signal);
@@ -1396,6 +1459,12 @@ export class TerminalEngine
     }
   }
 
+  /**
+   * Stops the terminal's process tree. Its exit reports `signal`, or a
+   * worktree cleanup without one. A reason a kill or an earlier release
+   * already named stands unless it is restorable and this one is not
+   * (CAN-7051); a failed drain restores the reason from before it.
+   */
   public async release(
     terminalId: string,
     options: { signal?: string | null } = {},
@@ -1404,12 +1473,14 @@ export class TerminalEngine
     if (!record) return;
     const signal = options.signal || TERMINAL_WORKTREE_CLEANUP_SIGNAL;
     const current = record.pendingExitSignalOverride;
+    // A deliberate close never comes out restorable, whichever came first.
     const outranks =
       current === null ||
       (isRestorableExitSignal(current) && !isRestorableExitSignal(signal));
     const joined = record.archiveDrain;
     if (joined) {
       if (outranks) {
+        // A kill since the drain began owns the reason a failure restores.
         if (record.exitSignalOverrideRevision !== joined.overrideRevision)
           joined.previousOverride = current;
         record.pendingExitSignalOverride = signal;
@@ -1419,6 +1490,7 @@ export class TerminalEngine
       return;
     }
     let overrideRevision: number | null = null;
+    // Without a reason, a release reports a cleanup over any kill's (slice 1).
     if (!options.signal || outranks) {
       record.pendingExitSignalOverride = signal;
       overrideRevision = ++record.exitSignalOverrideRevision;
@@ -1436,6 +1508,7 @@ export class TerminalEngine
             record.pty.pid === ownedPid,
         )
         .then(() => {
+          // A restorable exit can replace this lifetime before its drain ends.
           if (this.records.get(terminalId) !== record || record.exited) return;
           this.handlePtyExit(
             terminalId,
@@ -1735,10 +1808,13 @@ export class TerminalEngine
       return;
     }
 
+    // Fence reentrant PTY callbacks before disposal; final output is flushed
+    // synchronously below, not by the now-fenced output microtask.
     record.exited = true;
     this.disposeRecordResources(record, { destroyPty: true });
     this.flushQueuedOutput(terminalId);
     const resolvedSignal = record.pendingExitSignalOverride ?? signal;
+    // `signal`, not the override: an override can outlive a failed release.
     const shouldEmitRunningChanged = !exitEndsNoCommand(signal);
 
     if (record.running || record.lastProcessName !== null) {
@@ -1813,12 +1889,16 @@ export class TerminalEngine
 
     try {
       record.dataDisposable?.dispose();
-    } catch {}
+    } catch {
+      // best effort
+    }
     record.dataDisposable = null;
 
     try {
       record.exitDisposable?.dispose();
-    } catch {}
+    } catch {
+      // best effort
+    }
     record.exitDisposable = null;
     record.resourceHandle?.unregister();
     record.resourceHandle = undefined;
@@ -1832,6 +1912,8 @@ export class TerminalEngine
     record: TerminalRecord,
     interruptedByUser = false,
   ): void {
+    // The running detector can poll between such a kill and its exit; an
+    // in-flight release drain ends no command either.
     if (
       !record.running &&
       (record.killEndsNoCommand || record.archiveDrain !== undefined)

@@ -28,6 +28,7 @@ export function copilotMcpCallIdentity(
   return canonicalCopilotValue([server, tool, args]);
 }
 
+/** The SDK hook omits call ids; the preceding execution_start supplies provenance. */
 export class CopilotToolCorrelation {
   private readonly pending = new Map<string, ToolIdentity[]>();
   private count = 0;

@@ -57,6 +57,7 @@ const step = (
   script: fields.script ?? false,
 });
 
+/** A typical workflow: a chain, a parallel group, then a router. */
 const TYPICAL: readonly WorkflowDesignerNode[] = [
   step('gather', 0, {
     name: 'Read the changes',
@@ -127,6 +128,7 @@ const TYPICAL: readonly WorkflowDesignerNode[] = [
   },
 ];
 
+/** A new split: empty paths, and a router with nothing to decide on yet. */
 const NEW_SPLIT: readonly WorkflowDesignerNode[] = [
   step('triage', 0, { name: 'Read the request', script: true }),
   step('triage', 1, {
@@ -156,6 +158,7 @@ const NEW_SPLIT: readonly WorkflowDesignerNode[] = [
   },
 ];
 
+/** Edge states: long text, unknown actions, an empty job, a wide group. */
 const EDGES: readonly WorkflowDesignerNode[] = [
   step('long', 0, {
     name: 'Summarize every open pull request in the repository and post a digest to the team channel each morning',
@@ -189,6 +192,7 @@ const EDGES: readonly WorkflowDesignerNode[] = [
   },
 ];
 
+/** A read-only group's job with one step per name. */
 function groupJob(
   jobId: string,
   name: string,
@@ -335,6 +339,7 @@ function Specimen({
   );
 }
 
+/** One details panel at the Designer's 384 px, in a fixed-height frame. */
 function PanelSpecimen({
   title,
   children,
@@ -372,6 +377,7 @@ const FIELDS = (count: number): JSX.Element => (
   </>
 );
 
+/** The details panel shell in each state (CAN-7836). */
 function DetailsPanelSpecimens(): JSX.Element {
   return (
     <div className="flex flex-wrap gap-6">
@@ -431,6 +437,7 @@ function DetailsPanelSpecimens(): JSX.Element {
   );
 }
 
+/** One Settings tab, as a step's panel shows it. */
 function SettingsSpecimen({
   title,
   condition,
@@ -466,6 +473,7 @@ function SettingsSpecimen({
   );
 }
 
+/** The step Settings tab in each state (CAN-7836 phase 02). */
 function StepSettingsSpecimens(): JSX.Element {
   return (
     <div className="flex flex-wrap gap-6">
@@ -516,6 +524,7 @@ function StepSettingsSpecimens(): JSX.Element {
   );
 }
 
+/** One Ask an agent Setup, live over its own inputs. */
 function AskAnAgentSpecimen({
   title,
   initial,
@@ -539,6 +548,7 @@ function AskAnAgentSpecimen({
         onInputsChange={setInputs}
         harnessOf={() => harness}
         renderModelPicker={({ model }) => (
+          // The lab has no model catalog: the host's picker stands here.
           <Badge tone="neutral">{model ?? 'Default model'}</Badge>
         )}
         thinkingLevels={['off', 'low', 'medium', 'high', 'max']}
@@ -551,6 +561,7 @@ function AskAnAgentSpecimen({
   );
 }
 
+/** Ask an agent Setup in each state (CAN-7836 phase 03). */
 function AskAnAgentSetupSpecimens(): JSX.Element {
   return (
     <div className="flex flex-wrap gap-6">
@@ -612,6 +623,7 @@ function AskAnAgentSetupSpecimens(): JSX.Element {
   );
 }
 
+/** The workflow designer's stack in each state (CAN-4224). */
 export function WorkflowDesignerSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-8">

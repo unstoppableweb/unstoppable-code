@@ -1,3 +1,10 @@
+/**
+ * Which of a chat automation's plugin selections its owned pipeline carries
+ * as `chat_plugins` defaults (CAN-5479): an installed skill or plugin with a
+ * shareable ref that resolves back to that same selection, as a run resolves
+ * the defaults. Anything else stays a preference on this machine, so the
+ * conversion stays lossless.
+ */
 import type {
   ChatPluginPortability,
   ChatPluginSelection,
@@ -19,6 +26,7 @@ function selectionKey(selection: ChatPluginSelection): string {
     : `plugin:${selection.marketplaceId}/${selection.pluginName}`;
 }
 
+/** The ref `selection` travels as, if it resolves back to `selection`. */
 function travellingRef(
   selection: ChatPluginSelection,
   catalog: ShareablePluginCatalog,
@@ -35,8 +43,13 @@ function travellingRef(
     : undefined;
 }
 
+/**
+ * The portability of `selections`' skills and plugins. A catalog that can't
+ * load leaves every selection local.
+ */
 export async function chatPluginPortability(
   selections: ChatTabPluginSelections | undefined,
+  loadCatalog: () => Promise<ShareablePluginCatalog> = loadShareablePluginCatalog,
 ): Promise<ChatPluginPortability | undefined> {
   if (
     selections === undefined ||
@@ -45,7 +58,7 @@ export async function chatPluginPortability(
     return undefined;
   let catalog: ShareablePluginCatalog;
   try {
-    catalog = await loadShareablePluginCatalog();
+    catalog = await loadCatalog();
   } catch (error) {
     logMainProcessWarn('Kept chat plugins local; the catalog failed to load', {
       operation: 'chat-plugin-portability',

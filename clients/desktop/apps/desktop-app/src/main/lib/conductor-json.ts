@@ -1,5 +1,7 @@
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { CONDUCTOR_JSON_FILE_NAME } from '@canopy/protocol/canopy-json';
+import { isMissingFileError } from './fs-utils';
+import { recordMetadataRead } from '@canopy/desktop-shared/node/work-counters';
 import { isRecord } from './type-guards';
 
 export interface ConductorJsonScripts {
@@ -8,8 +10,30 @@ export interface ConductorJsonScripts {
   teardown?: string;
 }
 
+export async function readConductorJson(
+  repoPath: string,
+): Promise<ConductorJsonScripts | null> {
+  const filePath = getConductorJsonPath(repoPath);
+
+  try {
+    recordMetadataRead('config.read.conductor');
+    const raw = await readFile(filePath, 'utf8');
+    return parseConductorJson(raw);
+  } catch (error) {
+    if (isMissingFileError(error)) {
+      return null;
+    }
+
+    if (error instanceof Error) {
+      throw error;
+    }
+
+    throw new Error(`Failed to read ${filePath}`);
+  }
+}
+
 export function getConductorJsonPath(repoPath: string): string {
-  return join(repoPath, CONDUCTOR_JSON_FILE_NAME);
+  return join(repoPath, 'conductor.json');
 }
 
 export function parseConductorJson(raw: string): ConductorJsonScripts | null {

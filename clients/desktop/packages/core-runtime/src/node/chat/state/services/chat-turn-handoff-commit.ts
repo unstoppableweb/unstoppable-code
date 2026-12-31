@@ -1,6 +1,10 @@
+/**
+ * The turn-handoff commit layer: how a chat's turn-state handoff snapshot
+ * rides a canonical chat transaction. Main's chat state service builds it over a
+ * late-bound host, so repository spies installed after construction apply.
+ */
 import { randomUUID } from 'node:crypto';
 import type {
-  ChatTurnOutcome,
   ChatTurnRecord,
   PersistedChatTurnState,
 } from '@canopy/agent-transcript/turn';
@@ -39,6 +43,8 @@ type ChatStateRepositoryPort = Pick<
   'transactWith' | 'transactProviderEventWith'
 >;
 
+/** Carries a handoff snapshot on the chat's runtime patch, adding one if absent. */
+/** The tab's Auto-routed models, which the Portal's live timer chip reads. */
 function tabAutoRoutedModels(
   current: CanonicalChatState,
   chatId: string,
@@ -77,6 +83,13 @@ function withTurnSnapshot(
   });
 }
 
+/**
+ * The chat's turn ends as a canonical snapshot places them: each `turn.ended`
+ * effect records how its turn ended, and the turn that runs drops its
+ * record. The canonical reducer owns turn ends, so these records follow its
+ * outbox rather than a runtime status change; only an empty completion,
+ * which the runtime fails, records `failed` for a completed end.
+ */
 function recordSnapshotTurnEnds(
   mutations: ChatCoreMutation[],
   current: CanonicalChatState,
@@ -95,6 +108,7 @@ function recordSnapshotTurnEnds(
     snapshot.turn.current,
   ])
     if (record) records.set(record.id, record);
+  // This commit's own runtime and turn ends, when it writes them, are newer.
   let runtime = current.runtimeByChatId[chatId];
   let recorded = tab.turnEnds;
   for (const mutation of mutations)
@@ -142,6 +156,11 @@ function recordSnapshotTurnEnds(
     });
 }
 
+/**
+ * The owner a marker write records (CAN-6014): setting the marker takes the
+ * turn running now, or none while the chat is idle, which the next turn then
+ * adopts; clearing it clears its owner.
+ */
 export function autoArchiveOwnerPatch(
   autoArchive: boolean | null | undefined,
   turn: PersistedChatTurnState | undefined,
@@ -150,14 +169,22 @@ export function autoArchiveOwnerPatch(
   return { autoArchiveTurnId: (autoArchive && turn?.current?.id) || null };
 }
 
+/**
+ * Settles the auto-archive marker's one-turn lifetime as a turn-state commit
+ * lands (CAN-6014). A marker without an owner, set while the chat was idle or
+ * written by a hook chat or before owners existed, is adopted by the first
+ * turn this commit starts, else the turn it runs. Any turn that
+ * starts after the owner drops its marker, even one that also ends in this
+ * commit, and the owner ending without completing drops it too.
+ */
 function settleAutoArchiveOwner(
   mutations: ChatCoreMutation[],
   current: CanonicalChatState,
   chatId: string,
-  snapshot: Pick<ChatTurnStateHandoffSnapshot, 'effects' | 'lifecycle'> & {
-    readonly turn: { readonly current?: Pick<ChatTurnRecord, 'id'> };
-  },
+  snapshot: ChatTurnStateHandoffSnapshot,
 ): void {
+  // The tab as this commit leaves it: a tab it restores or creates, then its
+  // own patches, are newer than the stored tab.
   const tab = current.tabsFile.tabs.find(
     (candidate) => candidate.id === chatId,
   );
@@ -193,7 +220,10 @@ function settleAutoArchiveOwner(
     if (entry.transition === 'start' && !starts.includes(entry.turnId))
       starts.push(entry.turnId);
   const running = snapshot.turn.current?.id;
+  // Never the turn that just ended: a marker set while idle is for the next.
   const adopted = owner ?? starts[0] ?? running;
+  // Starts before the owner's are older turns; an owner from an earlier
+  // commit precedes them all.
   const newerStart =
     adopted !== undefined &&
     starts.slice(starts.indexOf(adopted) + 1).some((id) => id !== adopted);
@@ -219,26 +249,11 @@ function settleAutoArchiveOwner(
     });
 }
 
-export function autoArchiveTurnMutations(
-  current: CanonicalChatState,
-  chatId: string,
-  turn: { readonly id: string; readonly outcome?: ChatTurnOutcome },
-): ChatCoreMutation[] {
-  const { id, outcome } = turn;
-  const mutations: ChatCoreMutation[] = [];
-  settleAutoArchiveOwner(mutations, current, chatId, {
-    turn: outcome === undefined ? { current: { id } } : {},
-    lifecycle: [
-      { turnId: id, generation: 0, transition: 'start', inputIds: [] },
-    ],
-    effects:
-      outcome === undefined
-        ? []
-        : [{ type: 'turn.ended', turnId: id, outcome }],
-  });
-  return mutations;
-}
-
+/**
+ * What the commit layer reads from its host. Each member is read at call
+ * time, never captured, so a host's later-installed repository or handoff
+ * (and test spies on them) apply.
+ */
 export interface ChatTurnHandoffCommitHost {
   repository(): ChatStateRepositoryPort;
   turnHandoff(): ChatTurnStateHandoff;
@@ -248,7 +263,9 @@ export interface ChatTurnHandoffCommitHost {
 }
 
 export interface ChatTurnHandoffCommits {
+  /** The handoff's `commit`: writes a snapshot no transaction carried. */
   commitHandoffSnapshot: ChatTurnStateHandoffOptions['commit'];
+  /** A chat transaction that carries the handoff snapshots it touches. */
   transactWithTurnHandoff(
     scope: ChatScopeKey,
     build: Parameters<ChatStateRepositoryPort['transactWith']>[1],
@@ -266,11 +283,19 @@ export function createChatTurnHandoffCommits(
   const turnHandoffNonce = randomUUID();
   let turnHandoffCommitSequence = 0;
 
+  /**
+   * Carry a handoff snapshot on a transaction. In canonical mode, also apply
+   * its ordered timer effects and project root runtime from canonical state.
+   * Returns false when the effects cannot be placed in this view (a turn
+   * anchor outside the selected window, say); the snapshot then stays
+   * unacknowledged and the fallback commit places it over the full transcript.
+   */
   function attachTurnSnapshot(
     mutations: ChatCoreMutation[],
     current: CanonicalChatState,
     chatId: string,
     snapshot: ChatTurnStateHandoffSnapshot,
+    /** `skip` (fallback commit): drop only a turn whose timer cannot apply. */
     placement: 'defer' | 'skip' = 'defer',
   ): boolean {
     try {
@@ -318,7 +343,6 @@ export function createChatTurnHandoffCommits(
         tabId: chatId,
         patch: { aiCreditsNoBillingSource: null },
       });
-    dropSupersededRefusals(mutations, current, chatId, snapshot);
     recordSnapshotTurnEnds(mutations, current, chatId, snapshot, host.now());
     settleAutoArchiveOwner(mutations, current, chatId, snapshot);
     const ownership = host.turnOwnership(snapshot.scope);
@@ -326,37 +350,6 @@ export function createChatTurnHandoffCommits(
       projectTurnRuntime(runtime, snapshot.turn, ownership),
     );
     return true;
-  }
-
-  function dropSupersededRefusals(
-    mutations: ChatCoreMutation[],
-    current: CanonicalChatState,
-    chatId: string,
-    snapshot: ChatTurnStateHandoffSnapshot,
-  ): void {
-    const refused = current.tabsFile.tabs.find(
-      ({ id }) => id === chatId,
-    )?.aiCreditsRefusedInputs;
-    if (refused === undefined || refused.length === 0) return;
-    const started = [
-      ...(snapshot.turnRecords ?? []),
-      snapshot.turn.current,
-      snapshot.turn.lastEnded,
-    ];
-    const kept = refused.filter(
-      (entry) =>
-        !started.some(
-          (turn) =>
-            turn?.userMessageId === entry.userMessageId &&
-            turn.startedAtMs > entry.detectedAt,
-        ),
-    );
-    if (kept.length === refused.length) return;
-    mutations.push({
-      type: 'tab.metadata_patched',
-      tabId: chatId,
-      patch: { aiCreditsRefusedInputs: kept.length > 0 ? kept : null },
-    });
   }
 
   async function commitHandoffSnapshot(
@@ -383,6 +376,8 @@ export function createChatTurnHandoffCommits(
           (tab) => tab.id === snapshot.scope.chatId,
         );
         if (!exists) {
+          // A fresh start on an auto-archived chat stays staged: its
+          // content restores the chat and commits this turn with it.
           const archived = current.archivesFile.archived.find(
             (entry) => entry.tab.id === snapshot.scope.chatId,
           );
@@ -390,6 +385,8 @@ export function createChatTurnHandoffCommits(
             host.turnHandoff().invalidate(snapshot.scope);
           return [];
         }
+        // A transaction queued ahead may already have made newer state
+        // durable; write only what is still unacknowledged at this point.
         written = host.turnHandoff().snapshotNow(snapshot.scope);
         if (!written) return [];
         const mutations: ChatCoreMutation[] = [];
@@ -408,6 +405,9 @@ export function createChatTurnHandoffCommits(
             snapshot.scope.chatId,
           );
         } else {
+          // These timer effects cannot apply at all (for example, a chat
+          // that is gone): commit the turn without its rows rather than
+          // retrying the same snapshot forever.
           const ownership = host.turnOwnership(snapshot.scope);
           const turn = written.turn;
           mutations.length = 0;
@@ -423,7 +423,11 @@ export function createChatTurnHandoffCommits(
       },
       {
         source: 'automation',
+        // A timer row being closed can lie outside the active window of
+        // a long transcript; outside it, the row would look absent.
         fullTranscript: true,
+        // A recreated entry restarts its generations, so ids carry this
+        // service instance and a commit sequence instead.
         mutationId: `turn-state-handoff:${snapshot.scope.chatId}:${turnHandoffNonce}:${turnHandoffCommitSequence}`,
         chatIds: [snapshot.scope.chatId],
       },
@@ -443,6 +447,7 @@ export function createChatTurnHandoffCommits(
     visualAdmission?: { resolveToolKey: VisualToolIdentityResolver },
     requireTurnPlacement = false,
     stagedStop?: () => ChatTurnStopStage | undefined,
+    /** The caller closes removed questions' pauses once the commit applies. */
     closesPausesAfterCommit = false,
   ): Promise<ChatStateCommit> {
     const snapshots: Array<{
@@ -523,6 +528,8 @@ export function createChatTurnHandoffCommits(
         ) {
           continue;
         }
+        // Never await the handoff here: its first load reads this scope, which
+        // queues behind this transaction. Unreduced events ride a later commit.
         const target = {
           projectId: scope.projectId,
           worktreeId: scope.worktreeId,
@@ -537,6 +544,7 @@ export function createChatTurnHandoffCommits(
             ? host.turnHandoff().stagedSnapshot(stage)
             : host.turnHandoff().snapshotNow(target);
         if (!snapshot || !host.turnHandoff().isCurrent(snapshot)) continue;
+        // An unplaced snapshot stays unacknowledged for the fallback commit.
         if (!attachTurnSnapshot(merged, current, chatId, snapshot)) {
           if (requireTurnPlacement)
             throw new Error('Canonical turn snapshot could not be committed');

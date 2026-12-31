@@ -1,9 +1,17 @@
 import type { JSX } from 'react';
 
+// Its own module so every Button does not also ship the key caps and legend.
 export interface KbdChipProps {
+  /** The display string for the binding (`⌘P`, `Ctrl P`). */
   shortcut: string;
 }
 
+/**
+ * A button's own shortcut, drawn inside it after the label as one filled
+ * chip with no border. The fill and ink derive from the button's ink, so the
+ * chip reads on a secondary, primary or destructive surface alike. Hidden
+ * from assistive technology, so the button's name stays its label.
+ */
 export function KbdChip({ shortcut }: KbdChipProps): JSX.Element {
   return (
     <kbd

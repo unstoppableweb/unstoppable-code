@@ -12,6 +12,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { TextDecoder } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { loadBrand } from './brand/load-brand.mjs';
+import { LINUX_DICTATION_TARGETS } from './lib/linux-dictation.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const outputPath = join(root, 'dist', 'legal', 'THIRD_PARTY_NOTICES.txt');
@@ -34,13 +35,35 @@ const PACKAGE_ROOTS = [
 
 const MOONSHINE_RUNTIME_VERSION = 'v0.1.6';
 
+/**
+ * The desktop speech engine on every platform (CAN-8467) is Moonshine
+ * Voice's WebAssembly build, an npm production dependency. Its package
+ * notice covers only the package; moonshine.wasm compiles in ONNX Runtime
+ * and Moonshine's other components, whose notices are the Linux runtime's.
+ * Both must stay on one Moonshine Voice version.
+ */
 function assertMoonshineWasmPin() {
   const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   const pinned = manifest.dependencies?.['@moonshine-ai/moonshine-wasm'];
   if (`v${pinned}` !== MOONSHINE_RUNTIME_VERSION) {
     throw new Error(
-      `package.json must pin @moonshine-ai/moonshine-wasm to ${MOONSHINE_RUNTIME_VERSION.slice(1)}, the Moonshine Voice version declared in BUNDLED_TOOLS (found ${String(pinned)}). Bump both together, recheck the ONNX Runtime version moonshine.wasm compiles in, and re-vendor scripts/vendor/moonshine-voice and scripts/vendor/onnxruntime.`,
+      `package.json must pin @moonshine-ai/moonshine-wasm to ${MOONSHINE_RUNTIME_VERSION.slice(1)}, the Moonshine Voice version declared in BUNDLED_TOOLS (found ${String(pinned)}). Bump both together and re-vendor scripts/vendor/moonshine-voice and scripts/vendor/onnxruntime.`,
     );
+  }
+}
+
+function assertMoonshineRuntimePin() {
+  const pinPath = 'apps/canopy-dictate-linux/moonshine-runtime.txt';
+  const pins = readFileSync(join(root, pinPath), 'utf8')
+    .split('\n')
+    .map((line) => line.trim().split(/\s+/));
+  for (const target of LINUX_DICTATION_TARGETS) {
+    const pin = pins.find(([pinnedTarget]) => pinnedTarget === target);
+    if (pin?.[1] !== MOONSHINE_RUNTIME_VERSION) {
+      throw new Error(
+        `${pinPath} must pin ${target} to ${MOONSHINE_RUNTIME_VERSION}, the Moonshine Voice version declared in BUNDLED_TOOLS. Update the Moonshine Voice and ONNX Runtime entries and re-vendor scripts/vendor/moonshine-voice and scripts/vendor/onnxruntime.`,
+      );
+    }
   }
 }
 
@@ -77,15 +100,20 @@ const BUNDLED_TOOLS = [
     license: 'LGPL-2.0-or-later',
     licensePath: 'scripts/vendor/bubblewrap/COPYING',
   },
+  // The Linux dictation runtime. Its versions are static because the pin lives
+  // in apps/canopy-dictate-linux/moonshine-runtime.txt (read by build.sh), not
+  // in package.json; assertMoonshineRuntimePin() keeps the two in step.
   {
-    label: 'Moonshine Voice (moonshine.wasm, desktop speech engine)',
+    label:
+      'Moonshine Voice (libmoonshine.so, Linux dictation runtime; moonshine.wasm, desktop speech engine)',
     version: MOONSHINE_RUNTIME_VERSION,
     source: `https://github.com/moonshine-ai/moonshine/tree/${MOONSHINE_RUNTIME_VERSION}`,
-    license: `MIT and bundled third-party licenses. Components compiled into moonshine.wasm keep their own licenses, listed under core/third-party/ in the upstream source at ${MOONSHINE_RUNTIME_VERSION}.`,
+    license: `MIT and bundled third-party licenses. Components compiled into libmoonshine.so and moonshine.wasm keep their own licenses, listed under core/third-party/ in the upstream source at ${MOONSHINE_RUNTIME_VERSION}.`,
     licensePath: 'scripts/vendor/moonshine-voice/LICENSE',
   },
   {
-    label: 'ONNX Runtime (compiled into moonshine.wasm, desktop speech engine)',
+    label:
+      'ONNX Runtime (libonnxruntime.so.1, Linux dictation runtime; compiled into moonshine.wasm, desktop speech engine)',
     version: '1.23.2',
     source: 'https://github.com/microsoft/onnxruntime/tree/v1.23.2',
     license:
@@ -225,6 +253,12 @@ function loadPackageJson(lockPath) {
   return readJson(packageJsonPath);
 }
 
+/**
+ * The installed node_modules tree in the shape of a package-lock `packages`
+ * map: keys are install paths, values carry the manifest fields the walk reads.
+ * The flat layout (nodeLinker: hoisted) is the one npm produced. Workspace
+ * links are leaves, as they were in the npm lockfile.
+ */
 function installedPackages() {
   const entries = new Map();
   const read = (installPath) => {
@@ -524,6 +558,7 @@ function renderNotices(
   return `${lines.join('\n').trimEnd()}\n`;
 }
 
+assertMoonshineRuntimePin();
 assertMoonshineWasmPin();
 const rootPackage = readJson(join(root, 'package.json'));
 const lock = { packages: installedPackages() };

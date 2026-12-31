@@ -2,6 +2,24 @@ import {
   isValidSharedAgentModelId,
   parseAgentRouteModelId,
 } from '@canopy/protocol/agents';
+/**
+ * Shell commands (CAN-5985) over desktop IPC: the chat, standalone chat and
+ * editor operations the web shell used to reach only through Portal
+ * commands. Each maps onto the channels the desktop renderer, mobile and
+ * Portal's own executor use: the revisioned `chat:command` envelope for chat
+ * changes, `chat:cancel` for stops, `work-entries:create` for a new
+ * standalone chat, and file roots plus the file index for `@` mentions.
+ *
+ * Receipts keep the Portal reply shape shell code reads. A definite refusal
+ * from the computer resolves `{ ok: false, error }`; anything that may have
+ * run without a reply rejects, and nothing is retried here.
+ *
+ * The Orchestrator commands are in `./orchestrator`. Composer menus and the
+ * plugin catalog use read-only host operations; pipeline reads use the
+ * worktree-scoped pipeline channels; activity actions use their desktop
+ * channels, and a hook pause is one host operation that applies the change to
+ * the latest worktree row.
+ */
 import type {
   CommandMap,
   QueryMap,
@@ -32,7 +50,6 @@ import {
 import { isRecord, recordWith, recordWithArray, reply } from './decoders';
 import {
   createOrchestratorHandlers,
-  FOREIGN_CHAT,
   type OrchestratorHandlers,
 } from './orchestrator';
 import {
@@ -70,23 +87,37 @@ export type ShellCommandHandlers = {
 
 export interface ShellCommandDeps {
   readonly channels: ChannelClient;
+  /** The controller's App Advisor surface, for Orchestrator questions. */
   readonly appAdvisorSurface: ChannelClient | null;
+  /** Whether the computer announced Bot targets; absent, the default Bot only. */
   readonly botsSupport?: () => 'supported' | 'unsupported' | 'unknown';
+  /** The host takes a plan approval's revision guard (CAN-9483). */
   readonly planApprovalRevisionSupported?: () => boolean;
   readonly randomId: () => string;
   readonly now: () => string;
+  /**
+   * Stores a composer attachment on the computer (`upload.put`) and returns
+   * its path there. Absent: attachments are refused.
+   */
   readonly uploadFile?: (
     fileName: string,
     bytes: Uint8Array,
   ) => Promise<string>;
+  /**
+   * A change to a worktree's panel rows this client made that the computer
+   * does not announce (a log read, a hook pause): rows are read again.
+   */
   readonly activityChanged?: (
     scope: { readonly projectId: string; readonly worktreeId: string },
     reason: 'hooks' | 'scripts',
   ) => void;
+  /** The host's own plan writes; absent, the tracked-plans channels. */
   readonly plans?: PlanClient;
-  readonly admitsChatId?: (chatId: string) => boolean;
 }
 
+/** Shown when a shell action has no mapping on this connection. */
+export const SHELL_COMMAND_UNAVAILABLE =
+  "This action isn't available on this connection yet.";
 const ATTACHMENTS_UNAVAILABLE =
   "Attachments can't be sent on this connection yet. Remove them and try again.";
 const ATTACHMENT_UNKNOWN = 'Attach the file again, then send.';
@@ -100,9 +131,13 @@ const CLOSE_BLOCKED =
   'The chat cannot be closed while work is active or awaiting review.';
 const INVALID_SEND_INTENT = "This message can't be sent as written.";
 const STANDALONE_NOT_FOUND = 'This chat is no longer available.';
+// A computer on an older release refuses `work-entries:delete` from a browser
+// (CAN-7438); updating it is the only fix, so the archive offers no retry.
+// Matches the archived overview's copy for the same case (CAN-5986).
 const STANDALONE_ARCHIVE_HOST_OUTDATED =
   'Update the desktop app to archive this chat.';
 
+/** Runtime statuses during which a tab may not close (as Portal refuses). */
 const ACTIVE_RUNTIME_STATUSES: ReadonlySet<string> = new Set([
   'queued',
   'starting',
@@ -111,6 +146,7 @@ const ACTIVE_RUNTIME_STATUSES: ReadonlySet<string> = new Set([
   'completing',
 ]);
 
+/** References this client minted; oldest are dropped past the bound. */
 const MAX_FILE_REFERENCES = 5_000;
 const MAX_MENTIONS = 200;
 const DEFAULT_MENTIONS = 50;
@@ -190,6 +226,7 @@ const isStandaloneSnapshot = reply<{
     ),
 );
 
+/** The computer does not serve this channel to this controller (an older release). */
 export function isChannelUnavailable(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -202,8 +239,6 @@ export function isChannelUnavailable(error: unknown): boolean {
 function unsupported(operation: string, message: string): Promise<never> {
   return Promise.reject(new UnsupportedOperationError(operation, message));
 }
-
-const CLOSE_CONFLICT_ATTEMPTS = 3;
 
 function isApplied(result: WireChatCommandResult): boolean {
   return result.outcome === 'applied' || result.outcome === 'already_applied';
@@ -248,6 +283,7 @@ function refusedReceipt(
   };
 }
 
+/** A `chat:command` reply as a receipt: applied, or a definite refusal. */
 function chatCommandReceipt(
   commandId: string,
   reply: WireChatCommandResult,
@@ -273,6 +309,7 @@ function chatCommandReceipt(
       );
 }
 
+/** The composer settings a send carries, as the Portal executor merges them. */
 function sendModelConfig(
   payload: RemoteControlChatSendPayload,
 ): RemoteControlAgentModelConfig | undefined {
@@ -288,6 +325,7 @@ function sendModelConfig(
   return Object.keys(config).length > 0 ? config : undefined;
 }
 
+/** A model's provider from the computer's registry, or null when unknown. */
 function providerForModel(
   registry: WireModelRegistry,
   requested: string,
@@ -324,6 +362,8 @@ function providerForModel(
   const resolvedBase = registry.aliases?.[base] ?? base;
   const provider = find(resolvedBase);
   if (provider !== null || route === null) return provider;
+  // A cold Agent route needs only a dispatch hint here. Host admission still
+  // validates the exact model, Agent authorization, plugins and policy.
   for (const accountProvider of ['cursor', 'copilot', 'opencode'] as const) {
     if (
       registry[accountProvider] === undefined &&
@@ -342,6 +382,11 @@ interface MintedReference {
   readonly kind?: string;
 }
 
+/**
+ * File references for `@` mentions. As Portal's reference broker, the client
+ * hands shell code opaque ids and keeps the computer paths they stand for;
+ * a send resolves them back. Ids are stable per path for the client's life.
+ */
 function createReferenceRegistry(): {
   mint(root: WireFileTreeRoot, relativePath: string, kind?: string): string;
   resolve(referenceId: string): MintedReference | undefined;
@@ -382,6 +427,7 @@ function basename(relativePath: string): string {
   return segments[segments.length - 1] ?? relativePath;
 }
 
+/** The worktree a shell command's navigation target names, if any. */
 function targetWorktree(
   target: ShellCommandTarget | undefined,
 ): { projectId: string; worktreeId: string } | null {
@@ -390,6 +436,7 @@ function targetWorktree(
   return projectId && worktreeId ? { projectId, worktreeId } : null;
 }
 
+/** A field the payload type does not declare (Portal-only markers). */
 function extraField(payload: object, key: string): unknown {
   return Reflect.get(payload, key);
 }
@@ -398,6 +445,7 @@ interface UploadedAttachment {
   readonly path: string;
 }
 
+/** Files this client stored on the computer, by the reference it minted. */
 function createAttachmentRegistry(): {
   mint(path: string): string;
   resolve(attachmentId: string): UploadedAttachment | undefined;
@@ -432,6 +480,10 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
   const references = createReferenceRegistry();
   const attachments = createAttachmentRegistry();
 
+  /**
+   * Attachments for a send: every reference must be one this client
+   * uploaded, sent as its computer path. Null when one is not.
+   */
   const resolveAttachments = (
     refs: readonly RemoteControlChatCloudAttachmentRef[] | undefined,
     paths: readonly string[] | undefined,
@@ -447,24 +499,6 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
       resolved.push(uploaded.path);
     }
     return resolved;
-  };
-
-  const closeQueues = new Map<string, Promise<unknown>>();
-  const oneCloseAtATime = <T>(
-    target: { readonly projectId: string; readonly worktreeId: string },
-    run: () => Promise<T>,
-  ): Promise<T> => {
-    const key = JSON.stringify([target.projectId, target.worktreeId]);
-    const next = (closeQueues.get(key) ?? Promise.resolve()).then(run);
-    const settled = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    closeQueues.set(key, settled);
-    void settled.then(() => {
-      if (closeQueues.get(key) === settled) closeQueues.delete(key);
-    });
-    return next;
   };
 
   const chatCommand = async (
@@ -486,6 +520,9 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
     return { commandId, reply };
   };
 
+  // Plan-exit approval and failed-turn retry build their own sends: their
+  // fields come from the computer's transcript and tracked plan, not from
+  // attachments or references this client minted.
   const recovery = createChatRecoveryHandlers({
     channels,
     now: deps.now,
@@ -496,6 +533,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
       : {}),
   });
 
+  /** One revisioned chat change, as a receipt. */
   const chatChange = async (
     target: { readonly projectId: string; readonly worktreeId: string },
     command: Record<string, unknown>,
@@ -531,6 +569,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
       : null;
   };
 
+  /** A standalone chat's Work Entry, from the computer's session snapshot. */
   const standaloneTarget = async (
     projectLocalId: string | undefined,
     chatId: string,
@@ -555,6 +594,10 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
     return { projectId: chat.projectLocalId, worktreeId: chat.workEntryId };
   };
 
+  /**
+   * A standalone chat as the computer's session snapshot lists it. The
+   * snapshot lists live chats only, so an archived chat reads as absent.
+   */
   const standaloneListing = async (
     projectLocalId: string,
     chatId: string,
@@ -573,6 +616,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
     );
   };
 
+  /** Resolve this client's references for a send; unknown ids never reach the computer. */
   const resolveReferences = (
     refs: readonly RemoteControlChatFileReference[] | undefined,
   ): Record<string, unknown>[] | null | undefined => {
@@ -600,11 +644,12 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
     modelProvider,
     resolveReferences,
     botsAnnounced: (): boolean => deps.botsSupport?.() === 'supported',
-    ...(deps.admitsChatId !== undefined
-      ? { admitsChatId: deps.admitsChatId }
-      : {}),
   });
 
+  /**
+   * One pause or resume, applied by the computer to the latest worktree row
+   * (as Portal's hook pause): a competing change is kept, never overwritten.
+   */
   const changeHookPause = async (
     kind: 'pause' | 'resume',
     payload: CommandMap['hook.pause']['args']['payload'],
@@ -643,6 +688,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
     });
   };
 
+  /** A pipeline channel's `IPCResult` as a receipt. */
   const pipelineReceipt = (
     reply: WireIpcResult<unknown>,
     result: Record<string, unknown> = {},
@@ -654,6 +700,10 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
           reply.error ?? "The computer didn't apply this change.",
         );
 
+  /**
+   * A refusal for a send intent the host would reject, checked before the send
+   * creates a chat or Work Entry so a refused send leaves nothing behind.
+   */
   const invalidSendIntent = (
     intent: Pick<
       RemoteControlChatSendPayload,
@@ -686,6 +736,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
       userMessageId: input.userMessageId,
       text: input.text,
       ...input.fields,
+      // Worktree and standalone sends carry the intent unchanged (CAN-7349).
       ...(input.intent.sendWhileRunning === undefined
         ? {}
         : { sendWhileRunning: input.intent.sendWhileRunning }),
@@ -706,6 +757,8 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
     'editor.fileMentions': async ({ payload }) => {
       const commandId = randomId();
       if (payload.rebind !== undefined) {
+        // This client's references name computer paths, which hold in every
+        // worktree; a reference minted elsewhere cannot be rebound here.
         const rebound = payload.rebind.fileReferences;
         if (
           !rebound.every(
@@ -872,6 +925,8 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
         ? refusedReceipt(commandId, RUN_GONE)
         : acceptedReceipt(commandId, run);
     },
+    // Portal's archived list result, unchanged, so the overview's parser
+    // reads it as before (CAN-5986).
     'workEntries.archived': async ({ payload }) => {
       const commandId = randomId();
       const listed = await channels.invoke(
@@ -917,8 +972,9 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
         worktreeId: payload.worktreeId,
       };
       let chatId = payload.chatId;
-      let madeChat = false;
       if (chatId === undefined) {
+        // Portal lets the computer mint the chat; here the client mints it
+        // and creates it before the message, in that order.
         const minted = randomId();
         const created = await chatCommand(target, {
           type: 'chat.create_tab',
@@ -928,18 +984,17 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
           return chatCommandReceipt(created.commandId, created.reply);
         }
         chatId = created.reply.entityId ?? minted;
-        if (deps.admitsChatId?.(chatId) === false)
-          return refusedReceipt(created.commandId, FOREIGN_CHAT);
-        madeChat = created.reply.outcome === 'applied' && chatId === minted;
       }
       const modelConfig = sendModelConfig(payload);
-      const receipt = await sendMessage(target, {
+      return sendMessage(target, {
         chatId,
         userMessageId: payload.userMessageId ?? randomId(),
         text: payload.text,
         intent: payload,
         fileReferences,
         fields: {
+          // A worktree send runs on the chat's own model, as Portal's
+          // canonical path does; the persistent setters change it.
           ...(payload.modelSelectionMode === 'auto'
             ? { modelSelectionMode: 'auto' }
             : {}),
@@ -962,17 +1017,13 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
           ...(attachmentPaths === undefined ? {} : { attachmentPaths }),
         },
       });
-      if (madeChat && !receipt.ok)
-        await chatCommand(target, {
-          type: 'chat.close_tab',
-          tabId: chatId,
-          mode: 'discard_empty',
-        }).catch(() => undefined);
-      return receipt;
     },
     'chat.cancel': async ({ payload, target }) => {
       const commandId = randomId();
       if (extraField(payload, 'withdrawFirstMessage') === true) {
+        // No server holds the first message here: the computer already has
+        // it. Stop stops that turn; Dismiss (of a message that never reached
+        // the computer) has nothing to take back.
         if (extraField(payload, 'firstMessageWithdrawalMode') === 'dismiss') {
           return acceptedReceipt(commandId, {});
         }
@@ -1001,6 +1052,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
         projectId: payload.projectId,
         worktreeId: payload.worktreeId,
         chatId: payload.chatId,
+        // The turn is named by the user message that started it.
         expectedUserMessageId: payload.turnId,
       });
       return acceptedReceipt(commandId, { outcome: result.outcome });
@@ -1033,58 +1085,41 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
         projectId: payload.projectId,
         worktreeId: payload.worktreeId,
       };
-      const attempt = async (): Promise<
-        ShellCommandReceipt | { conflict: ShellCommandReceipt }
-      > => {
-        const state = await channels.invoke(
-          C.chatGetState,
-          isChatState,
-          target,
-        );
-        const tab = state.tabsFile.tabs.find(
-          (candidate) => candidate.id === payload.chatId,
-        );
-        if (tab === undefined) return acceptedReceipt(randomId(), {});
-        const runtime = state.runtimeByChatId?.[payload.chatId];
-        if (
-          tab.pendingPlanExit !== undefined ||
-          (runtime?.status !== undefined &&
-            ACTIVE_RUNTIME_STATUSES.has(runtime.status)) ||
-          (runtime?.queuedMessageIds?.length ?? 0) > 0
-        ) {
-          return refusedReceipt(randomId(), CLOSE_BLOCKED);
-        }
-        const messageCount =
-          tab.transcript?.messageCount ??
-          tab.transcript?.committedMessageCount ??
-          tab.messages?.length ??
-          0;
-        const { commandId, reply } = await chatCommand(
-          target,
-          {
-            type: 'chat.close_tab',
-            tabId: payload.chatId,
-            mode: messageCount > 0 ? 'archive' : 'discard_empty',
-            ...(state.tabsFile.tabs.length === 1
-              ? { replacementTabId: randomId() }
-              : {}),
-          },
-          state.revision === undefined
-            ? {}
-            : { expectedRevision: state.revision },
-        );
-        const receipt = chatCommandReceipt(commandId, reply);
-        return reply.outcome === 'conflict' ? { conflict: receipt } : receipt;
-      };
-      return oneCloseAtATime(target, async () => {
-        let last: ShellCommandReceipt | undefined;
-        for (let tries = 0; tries < CLOSE_CONFLICT_ATTEMPTS; tries += 1) {
-          const result = await attempt();
-          if (!('conflict' in result)) return result;
-          last = result.conflict;
-        }
-        return last ?? refusedReceipt(randomId(), refusalMessage('conflict'));
-      });
+      const state = await channels.invoke(C.chatGetState, isChatState, target);
+      const tab = state.tabsFile.tabs.find(
+        (candidate) => candidate.id === payload.chatId,
+      );
+      // Closing a tab the computer does not have changes nothing, as on Portal.
+      if (tab === undefined) return acceptedReceipt(randomId(), {});
+      const runtime = state.runtimeByChatId?.[payload.chatId];
+      if (
+        tab.pendingPlanExit !== undefined ||
+        (runtime?.status !== undefined &&
+          ACTIVE_RUNTIME_STATUSES.has(runtime.status)) ||
+        (runtime?.queuedMessageIds?.length ?? 0) > 0
+      ) {
+        return refusedReceipt(randomId(), CLOSE_BLOCKED);
+      }
+      const messageCount =
+        tab.transcript?.messageCount ??
+        tab.transcript?.committedMessageCount ??
+        tab.messages?.length ??
+        0;
+      const { commandId, reply } = await chatCommand(
+        target,
+        {
+          type: 'chat.close_tab',
+          tabId: payload.chatId,
+          mode: messageCount > 0 ? 'archive' : 'discard_empty',
+          ...(state.tabsFile.tabs.length === 1
+            ? { replacementTabId: randomId() }
+            : {}),
+        },
+        state.revision === undefined
+          ? {}
+          : { expectedRevision: state.revision },
+      );
+      return chatCommandReceipt(commandId, reply);
     },
     'chat.setModel': async ({ payload }) => {
       const target = {
@@ -1114,6 +1149,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
     },
     'chat.setThinkingLevel': ({ payload }) => {
       if (!isChatThinkingLevel(payload.thinkingLevel)) {
+        // `default` clears a cloud chat's override; computers keep a level.
         return unsupported(
           'chat.setThinkingLevel',
           DEFAULT_THINKING_UNAVAILABLE,
@@ -1147,9 +1183,6 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
             ? {}
             : { deferredToolsAllowed: payload.deferredToolsAllowed }),
         },
-        ...(payload.basedOnChatPlugins === undefined
-          ? {}
-          : { basedOnChatPlugins: payload.basedOnChatPlugins }),
       }),
     'chat.answerQuestion': ({ payload }) =>
       chatChange(payload, {
@@ -1214,6 +1247,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
       const projectLocalId = payload.projectLocalId ?? payload.projectId;
       let target = await standaloneTarget(projectLocalId, payload.chatId);
       if (target === null) {
+        // A chat's first send creates it, as older Portal desktops do.
         if (projectLocalId === undefined) {
           return refusedReceipt(randomId(), STANDALONE_NOT_FOUND);
         }
@@ -1260,6 +1294,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
         intent: payload,
         fileReferences,
         fields: {
+          // Cowork sends carry their model, as Portal's executor sends them.
           ...(payload.model === undefined ? {} : { model: payload.model }),
           ...(providerType === undefined ? {} : { providerType }),
           ...(modelConfig === undefined ? {} : { modelConfig }),
@@ -1284,6 +1319,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
           worktreeId,
           workEntryId: worktreeId,
         });
+      // Idempotent: a chat that already has its Work Entry is created.
       if (existing !== null) return created(existing.worktreeId);
       const entry = await channels.invoke(
         C.workEntriesCreate,
@@ -1324,6 +1360,10 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
       });
       return acceptedReceipt(commandId, {});
     },
+    // A locked archive of the chat's Work Entry (CAN-7438), as the desktop
+    // sidebar's Archive does; restore stays on the computer's Archived and
+    // deleted list. The result matches the retired Portal archive's
+    // (CAN-6419): a durable success, never a queued acceptance.
     'standaloneChat.archive': async ({ payload }) => {
       const { chatId, projectLocalId, workEntryId } = payload;
       const archived = (): ShellCommandReceipt =>
@@ -1332,6 +1372,9 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
           { chatId, projectLocalId, workEntryId, alreadyArchived: true },
           chatId,
         );
+      // The snapshot lists live chats only: an archived chat leaves it, and
+      // its Work Entry shows as a locked item (`state: 'archived'`) in the
+      // project's archived list, keyed by the Work Entry id.
       const lockedArchive = async (): Promise<boolean> => {
         const list = await channels.invoke(
           C.workEntriesListArchived,
@@ -1347,11 +1390,14 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
       };
       const listed = await standaloneListing(projectLocalId, chatId);
       if (listed === null) {
+        // Absent: already archived (a retry, or archived on the computer
+        // since the row was read), or gone.
         return (await lockedArchive().catch(() => false))
           ? archived()
           : refusedReceipt(randomId(), STANDALONE_NOT_FOUND);
       }
       if (listed.workEntryId !== workEntryId) {
+        // The row now names a restored or rebound Work Entry.
         return refusedReceipt(randomId(), STANDALONE_NOT_FOUND);
       }
       const commandId = randomId();
@@ -1365,6 +1411,9 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
         if (isChannelUnavailable(error)) {
           return refusedReceipt(commandId, STANDALONE_ARCHIVE_HOST_OUTDATED);
         }
+        // The entry may have been archived on the computer after the read
+        // above; the delete then refuses an unknown entry. Answer that as
+        // already archived, never as an error.
         const archivedMeanwhile = await standaloneListing(
           projectLocalId,
           chatId,
@@ -1420,9 +1469,6 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
             ? {}
             : { deferredToolsAllowed: payload.deferredToolsAllowed }),
         },
-        ...(payload.basedOnChatPlugins === undefined
-          ? {}
-          : { basedOnChatPlugins: payload.basedOnChatPlugins }),
       });
     },
     ...orchestrator.commands,
@@ -1444,6 +1490,8 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
       };
       const enable = resolved.enable;
       if (enable === undefined) return acceptedReceipt(randomId(), text);
+      // Enabling conflicts when the chat's selections changed meanwhile, as
+      // Portal's executor commits it.
       const { commandId, reply } = await chatCommand(
         { projectId: enable.projectId, worktreeId: enable.worktreeId },
         {
@@ -1491,6 +1539,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
         ),
       ),
     'pipeline.requestLog': async ({ payload }) => {
+      // Portal pushes the log into its event stream; here it is the reply.
       const read = await channels.invoke(
         C.pipelinesReadStepLog,
         isIpcResult,
@@ -1531,6 +1580,8 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
         return refusedReceipt(randomId(), NO_TARGET);
       }
       const commandId = randomId();
+      // Portal pushes the run's tail into its event stream; here it is the
+      // reply, and the worktree's rows are read again with the new tail.
       const log = await channels.invoke(C.scriptReadRunLog, isScriptRunLog, {
         projectId,
         worktreeId,
@@ -1555,6 +1606,7 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
     },
     'summary.refresh': async ({ payload }) => {
       const commandId = randomId();
+      // Generation runs on; its result arrives with the worktree summary.
       await channels.invokeVoid(C.worktreeSummaryRefresh, {
         projectId: payload.projectId,
         worktreeId: payload.worktreeId,

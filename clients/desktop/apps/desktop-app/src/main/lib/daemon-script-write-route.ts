@@ -15,10 +15,19 @@ import {
   selectedScriptRoute,
   scriptRouteError,
 } from './daemon-script-read-route';
-import type * as DaemonScriptRoute from './daemon-script-route';
 
-export type DaemonScriptRouteModule = typeof DaemonScriptRoute;
+/**
+ * Electron main's clear of a finished script run on the daemon (CAN-7663).
+ * Both hosts change the run logs under the same cross-process lock
+ * (CAN-5839), so on a selected host the daemon removes the run, sent with the
+ * caller's key. A daemon that is latched or can't be reached before the send
+ * fails the clear closed as `unavailable`, so a retry with the same key
+ * reaches the daemon, and nothing is cleared in process (CAN-9913); once
+ * sent, the daemon's answer, or its loss, is the answer. Each clear is
+ * counted in the `route` work counters.
+ */
 
+/** Which hosts clear script runs on the daemon. macOS, Linux and Windows. */
 export const DAEMON_SCRIPT_WRITE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -27,6 +36,11 @@ export const DAEMON_SCRIPT_WRITE_PLATFORMS: Readonly<
   win32: true,
 };
 
+/**
+ * The key a routed clear is sent with. The daemon scopes keys per peer, and
+ * every routed clear shares main's script session, so the caller's key is
+ * bound to its principal, as the in-process handler scopes it.
+ */
 export function forwardedClearKey(
   principalId: string,
   idempotencyKey: string,
@@ -48,15 +62,16 @@ export function forwardedScriptKey(
     .digest('hex');
 }
 
+/**
+ * A write may only report a pre-send outage until it has a session.
+ * After that point a lost response must never cause a local replay.
+ */
 export async function writeToDaemon<T>(
   selected: boolean,
   send: (session: ElectronDaemonClient) => Promise<T>,
   inProcess: () => Promise<T>,
   record: (outcome: Parameters<typeof recordScriptWriteRoute>[1]) => void,
   scope?: WorkerScriptExecutionClearParams['scope'],
-  connect: (route: DaemonScriptRouteModule) => Promise<ElectronDaemonClient> = (
-    route,
-  ) => route.daemonScriptSession(),
 ): Promise<T> {
   const route = await selectedScriptRoute(selected, scope);
   if (!route) {
@@ -66,7 +81,7 @@ export async function writeToDaemon<T>(
   let session: ElectronDaemonClient | undefined;
   try {
     if (!getElectronDaemonHealth().isLatched()) {
-      session = await connect(route);
+      session = await route.daemonScriptSession();
       const result = await send(session);
       record('daemon.served');
       return result;
@@ -74,6 +89,7 @@ export async function writeToDaemon<T>(
   } catch (error) {
     if (session || !route.noteDaemonScriptFallback(error)) {
       record('daemon.failed');
+      // Definition writes preserve a non-outage session acquisition error.
       throw session || scope ? scriptRouteError(error) : error;
     }
   }

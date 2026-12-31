@@ -80,13 +80,25 @@ const USERNAME_DESCRIPTION =
 
 interface PublicProfileSectionProps {
   initialSettings: PublicProfileSettings | null;
+  /**
+   * Signed-in user's display name. The name and photo are edited on the
+   * Account page; kept in the page data for shipped builds.
+   */
   displayName: string;
+  /** Signed-in user's avatar URL, kept for the same reason. */
   avatarUrl: string | null;
+  /**
+   * `initialSettings` is what an earlier visit read, shown until this visit's
+   * read answers. The links save as a whole list, so they cannot change from
+   * such a copy: a link added elsewhere since would be removed.
+   */
   awaitingRead?: boolean;
 }
 
+/** The rows of this page that save through the profile editor. */
 type ProfileRow = 'publish' | 'username' | 'bio' | 'links' | 'cost' | 'heatmap';
 
+/** The profile content as saved. */
 interface ContentDraft {
   bio: string;
   links: SocialLink[];
@@ -101,6 +113,10 @@ function draftFromSettings(
   };
 }
 
+/**
+ * One content row's save: the bio or the links, never both, so a row never
+ * writes back a value of the other that this page read a while ago.
+ */
 type ContentPatch =
   | { readonly bio: string | null }
   | { readonly links: SocialLink[] };
@@ -125,11 +141,18 @@ function sameSettings(
   );
 }
 
+/**
+ * The page's settings after a save answered. The answer is the whole profile
+ * as it stood when the server applied that save, and answers can arrive out
+ * of order: one from before another row's save would put that row's older
+ * value back. So only the fields the save sent are taken from its answer.
+ */
 function withSavedFields(
   current: PublicProfileSettings | null,
   patch: UpdatePublicProfileRequest,
   saved: PublicProfileSettings,
 ): PublicProfileSettings {
+  // No profile on the page yet (the first claim): the answer is all of it.
   if (current === null) return saved;
   const next = { ...current };
   if (patch.username !== undefined) next.username = saved.username;
@@ -141,6 +164,13 @@ function withSavedFields(
   return next;
 }
 
+/**
+ * The Public profile page, for the signed-in account. A host can keep this
+ * page mounted while the account changes under it, and saves go to whichever
+ * account is signed in when they are sent. So the page starts over with the
+ * account: nothing typed for one account, saved or waiting to save, carries
+ * to the next.
+ */
 export function PublicProfileSection(
   props: PublicProfileSectionProps,
 ): JSX.Element {
@@ -148,6 +178,24 @@ export function PublicProfileSection(
   return <PublicProfileEditor key={accountKey ?? ''} {...props} />;
 }
 
+/**
+ * One account's Public profile page: whether a public page exists and what
+ * it shows.
+ *
+ * - **Profile**: Publish profile (needs a username first), Username (claimed
+ *   in place, with the live availability check; claiming publishes in one
+ *   step), and Edit profile, with the bio, links and featured work always
+ *   shown under its row. The public page has no owner editing of its own, so the
+ *   content is edited here, in place.
+ * - **Shown on your profile**: the savings and heatmap switches, saved as
+ *   they change, and the Personal projects switch: this device's choice where
+ *   the host has one, otherwise the web's way to remove the list.
+ *
+ * A save that fails is stated by the row that tried it, in its subtitle
+ * (a link's, in its dialog), so the page draws no banner under a box.
+ *
+ * The name and photo are the Account page's rows; they are not repeated.
+ */
 function PublicProfileEditor({
   initialSettings,
   awaitingRead = false,
@@ -159,6 +207,9 @@ function PublicProfileEditor({
   const [settings, setSettings] = useState<PublicProfileSettings | null>(
     initialSettings,
   );
+  // The page's values read again (a change made elsewhere) replace what is
+  // shown. Compared by value: the same values in a new object must not undo
+  // what a save here answered since.
   const [readSettings, setReadSettings] = useState(initialSettings);
   if (!sameSettings(readSettings, initialSettings)) {
     setReadSettings(initialSettings);
@@ -168,8 +219,13 @@ function PublicProfileEditor({
   const enabled = settings?.enabled ?? false;
   const claimedUsername = settings?.username ?? null;
 
+  // The row whose save failed last; the editor holds why.
   const [failedRow, setFailedRow] = useState<ProfileRow | null>(null);
 
+  // The saves of this page still out. The bio saves beside another row's
+  // save, and the editor's own flag clears when the first of the two settles:
+  // a switch, the username or a link would then start a second save of a
+  // field whose first is still out. They wait for every save instead.
   const [savesOut, setSavesOut] = useState(0);
   const busy = savesOut > 0;
 
@@ -220,6 +276,7 @@ function PublicProfileEditor({
     catalog.enabled &&
     (catalog.state.kind === 'ready' ||
       catalog.state.kind === 'removed' ||
+      // The list could not be read: the row says so.
       catalog.state.kind === 'unknown');
   const showShownSection =
     claimedUsername !== null ||
@@ -235,6 +292,8 @@ function PublicProfileEditor({
         dataTestId="public-profile-header-card"
         titleLink={
           claimedUsername !== null && enabled ? (
+            // The page's own link out, in the ghost button's look with the
+            // arrow that says it leaves Settings.
             <SettingsLink
               href={PROFILE_PUBLIC_PATH(claimedUsername)}
               className={`${buttonClassName({ variant: 'ghost', size: 'compact' })} -mr-3 gap-1.5`}
@@ -403,8 +462,15 @@ function PublicProfileEditor({
   );
 }
 
+/** How long typing in the bio rests before it saves. */
 const BIO_SAVE_DELAY_MS = 800;
 
+/**
+ * The profile's bio and links. Every change saves on its own: the bio a
+ * moment after typing stops (or when the field loses focus), a link as soon
+ * as it is added or its removal is confirmed. Returns the Bio row for the
+ * Profile box and the link rows for the Links box.
+ */
 function useProfileContentRows({
   settings,
   busy,
@@ -415,19 +481,30 @@ function useProfileContentRows({
 }: {
   readonly settings: PublicProfileSettings | null;
   readonly busy: boolean;
+  /** The links shown may be out of date, so they cannot change yet. */
   readonly linksLocked: boolean;
+  /** The bio did not save: the Bio row says so. */
   readonly bioFailure: SettingsRowFailure | null;
+  /** A link did not save: its dialog says so. */
   readonly linksFailure: SettingsFailure | null;
+  /** Resolves `true` once saved; `row` is the row the save is for. */
   readonly onSave: (
     patch: ContentPatch,
     row: 'bio' | 'links',
   ) => Promise<boolean>;
 }): { readonly bioRows: JSX.Element; readonly linkRows: JSX.Element } {
   const baseline = draftFromSettings(settings);
+  // True from the bio's save going out until the field's text is saved.
   const [bioSaving, setBioSaving] = useState(false);
   const [bio, setBio] = useFollowingDraft(baseline.bio, bioSaving);
+  // Counts the person's edits of the bio.
   const bioEditRef = useRef(0);
+  // The bio whose save failed last, and the edit it was tried at. Only that
+  // attempt is not sent again by itself (the pause that ends after a blur's
+  // save failed, a blur with nothing typed since). Any later edit, a save
+  // that succeeds or a changed saved bio lets the same text save.
   const failedBioRef = useRef<{ text: string; edit: number } | null>(null);
+  // The bio a save is out for, and newer text that asked to save meanwhile.
   const savingBioRef = useRef<string | null>(null);
   const queuedBioRef = useRef<string | null>(null);
   const saveRef = useRef(onSave);
@@ -435,10 +512,13 @@ function useProfileContentRows({
   const bioRef = useRef(bio);
   useEffect(() => {
     saveRef.current = onSave;
+    // A failed save was tried against the bio saved then.
     if (savedBioRef.current !== baseline.bio) failedBioRef.current = null;
     savedBioRef.current = baseline.bio;
     bioRef.current = bio;
   });
+  // False once the page is gone (closed, or started over for another
+  // account): a save sent later would go to whoever is signed in by then.
   const mountedRef = useRef(false);
   useEffect(() => {
     mountedRef.current = true;
@@ -449,6 +529,8 @@ function useProfileContentRows({
 
   const saveBio = useCallback((next: string): void => {
     if (!mountedRef.current) return;
+    // One save at a time, so the last text typed is the last one saved:
+    // text newer than the bio being saved goes out when that save settles.
     if (savingBioRef.current !== null) {
       queuedBioRef.current = next === savingBioRef.current ? null : next;
       return;
@@ -464,15 +546,21 @@ function useProfileContentRows({
         }
         savingBioRef.current = text;
         setBioSaving(true);
+        // A save that throws counts as failed, so later text still saves.
         const saved = await saveRef
           .current({ bio: text || null }, 'bio')
           .catch(() => false);
         savingBioRef.current = null;
+        // Edits made while it was out are later edits: they can save its text.
         failedBioRef.current = saved ? null : { text, edit };
+        // Known here before the page draws the answer.
         if (saved) savedBioRef.current = text;
         const queued = queuedBioRef.current;
         queuedBioRef.current = null;
+        // Text that waited behind this save is dropped with the page.
         if (!mountedRef.current) break;
+        // Text typed since is waiting out its pause: it saves from there,
+        // and the answer just received must not replace it meanwhile.
         if (saved && queued === null && bioRef.current !== text) return;
         text = queued;
       }
@@ -508,6 +596,8 @@ function useProfileContentRows({
             }}
             onBlur={() => saveBio(bio)}
             rows={2}
+            // The whole bio shows as it is typed, instead of two lines and
+            // a scrollbar.
             autoGrow
             placeholder="Tell people what you build."
             data-testid="public-profile-bio-input"
@@ -533,8 +623,10 @@ interface UsernameRowProps {
   busy: boolean;
   check: ReturnType<typeof usePublicProfileEditor>['checkUsername'];
   onClaim: (username: string) => void;
+  /** The public page, while it is published. */
   viewHref: string | null;
   privacyClassName: string;
+  /** Claiming or renaming did not save. */
   failure: SettingsRowFailure | null;
 }
 
@@ -543,6 +635,11 @@ type RemoteResult = {
   status: 'available' | UsernameUnavailableReason;
 };
 
+/**
+ * The Username row: the handle in a field, checked as you type. A free,
+ * valid handle shows Claim (or Save, to rename) beside the field; Enter
+ * does the same and Escape puts the current handle back.
+ */
 function UsernameRow({
   currentUsername,
   busy,
@@ -553,6 +650,9 @@ function UsernameRow({
   failure,
 }: UsernameRowProps): JSX.Element {
   const [value, setValue] = useFollowingDraft(currentUsername ?? '');
+  // Only the async network result lives in state (set inside the debounce
+  // callback); everything else is derived during render so the effect never
+  // calls setState synchronously.
   const [remote, setRemote] = useState<RemoteResult | null>(null);
 
   const clientValidation = useMemo(
@@ -603,6 +703,8 @@ function UsernameRow({
     if (canClaim) onClaim(value);
   };
 
+  // A failed claim shows until the handle is edited into something the
+  // field itself has to answer for (checking, or not allowed).
   const shownFailure =
     failure !== null &&
     (availability === 'unknown' || availability === 'available')
@@ -654,6 +756,7 @@ function UsernameRow({
               privacyClassName,
             )}
           >
+            {/* The "@" is a fixed prefix inside the field edge. */}
             <TextInput
               id="public-profile-username"
               density="settings"
@@ -689,12 +792,23 @@ function UsernameRow({
 
 interface SocialLinksFieldProps {
   links: SocialLink[];
+  /** A save is running: the dialogs' actions wait for it. */
   busy: boolean;
+  /**
+   * `links` may be out of date (an earlier visit's copy). Every change saves
+   * the whole list, so none can start until the current list is shown.
+   */
   locked: boolean;
+  /** Why the last save of the links failed, or `null`. */
   failure: SettingsFailure | null;
+  /** Saves the new list. Resolves `true` once saved. */
   onChange: (links: SocialLink[]) => Promise<boolean>;
 }
 
+/**
+ * The link rows of the profile box: one per link, then the row that adds
+ * one. Add and remove update the parent form's draft directly.
+ */
 function SocialLinksField({
   links,
   busy,
@@ -710,6 +824,10 @@ function SocialLinksField({
   const [url, setUrl] = useState('');
   const [adding, setAdding] = useState(false);
   const [removeAsked, setRemoveAsked] = useState<SocialLink | null>(null);
+  // The link the open Remove dialog asks about, while it is still on the
+  // profile as the dialog's row showed it. Fresh profile data can replace a
+  // site's address under an open dialog; the dialog then closes, so a
+  // confirm never removes an address the person did not see.
   const removing =
     removeAsked === null
       ? null
@@ -717,6 +835,8 @@ function SocialLinksField({
           (l) =>
             l.platform === removeAsked.platform && l.url === removeAsked.url,
         ) ?? null);
+  // The open dialog's own attempt failed, so it shows why; a dialog opened
+  // later starts clean.
   const [attemptFailed, setAttemptFailed] = useState(false);
   const dialogFailure = attemptFailed ? failure : null;
   const { blockClassName } = useSettingsPrivacy();
@@ -737,11 +857,14 @@ function SocialLinksField({
     ) {
       return;
     }
+    // The dialog stays open if the save fails, with what was typed.
     if (await onChange([...links, { platform, url }])) closeDialog();
     else setAttemptFailed(true);
   };
 
   const removeLink = async (link: SocialLink): Promise<void> => {
+    // The rows cannot open this dialog while locked; a dialog left open
+    // across the lock still sends nothing.
     if (locked) return;
     if (await onChange(links.filter((l) => l !== link))) {
       setAttemptFailed(false);
@@ -753,6 +876,7 @@ function SocialLinksField({
 
   return (
     <>
+      {/* One row per link: the platform, its address, and Remove. */}
       {links.map((link) => {
         const meta = platformMeta(link.platform);
         const Icon = meta.icon;
@@ -764,6 +888,9 @@ function SocialLinksField({
                 mark={<Icon size="md" aria-hidden="true" />}
                 title={meta.label}
                 subtitle={
+                  // The address names the person's account on that site. A
+                  // blocked element keeps none of its attributes, so the
+                  // title is hidden with the text.
                   <span
                     className={withPrivacyClass(
                       'block truncate',

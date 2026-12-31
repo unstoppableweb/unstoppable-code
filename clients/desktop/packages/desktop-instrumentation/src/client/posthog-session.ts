@@ -29,6 +29,8 @@ export interface PostHogSessionConnection {
   dispose(this: void): void;
 }
 
+/** Owns the SDK subscription for one renderer. Only main's snapshots may
+ * authorize captures; SDK rotations are proposals until main replies. */
 export async function connectPostHogSession(
   sdk: SessionSdk,
   bridge: PostHogSessionBridge,
@@ -52,7 +54,9 @@ export async function connectPostHogSession(
     for (const listener of Array.from(captureAvailableListeners)) {
       try {
         listener();
-      } catch {}
+      } catch {
+        // Instrumentation listeners cannot interrupt session recovery.
+      }
     }
   };
 
@@ -74,11 +78,15 @@ export async function connectPostHogSession(
         for (const listener of Array.from(adoptedListeners)) {
           try {
             listener(next.sessionId);
-          } catch {}
+          } catch {
+            // Instrumentation listeners cannot interrupt authoritative
+            // adoption or the buffered-event drain ordered after it.
+          }
         }
       }
     }
   };
+  // Subscribe before fetching so an update racing the initial response wins.
   const unsubscribeHost = bridge.subscribe((next) => {
     const wasAvailable = allowsCapture();
     try {
@@ -144,6 +152,7 @@ export async function connectPostHogSession(
     },
     start(): void {
       started = true;
+      // Catch up to a host update received between bootstrap and SDK init.
       if (!state) throw new Error('PostHog session is unavailable');
       apply(state);
       unsubscribeSdk = sdk.onSessionId((sessionId) => {
@@ -166,6 +175,8 @@ export async function connectPostHogSession(
             notifyIfCaptureRestored(wasAvailable);
           })
           .catch(() => {
+            // Fail closed on a disconnected host. A later host broadcast can
+            // restore authority; never send a renderer-only session.
             queued.length = 0;
             pending = false;
             unavailable = true;
@@ -195,6 +206,7 @@ export async function connectPostHogSession(
     filter(event: CaptureResult | null): CaptureResult | null {
       if (!event || disposed || unavailable || !state) return null;
       if (pending) {
+        // Bound memory while IPC is unavailable. Only sanitized events enter.
         if (queued.length < 100) queued.push(event);
         return null;
       }

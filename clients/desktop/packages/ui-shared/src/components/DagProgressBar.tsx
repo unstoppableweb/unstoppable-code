@@ -24,6 +24,11 @@ import {
 } from '../primitives/Progress';
 import { HoverCard } from '../primitives/HoverCard';
 
+/**
+ * Closed enumeration of DAG job statuses understood by the shared progress
+ * bar. Mirrors the desktop executor enum but is intentionally portable so
+ * the web portal can map its own status strings into this shape.
+ */
 export type DagJobStatus =
   | 'pending'
   | 'running'
@@ -35,25 +40,50 @@ export type DagJobStatus =
   | 'skipped';
 
 export interface DagJobMeta {
+  /** Job id used as the React key and the `data-job-id` selector. */
   jobId: string;
+  /** Human-readable job name shown in the popover title. */
   name: string;
   status: DagJobStatus | undefined;
+  /**
+   * The source's own word for a finished job when `status` is broader than
+   * it: GitHub's `neutral` and `stale` both draw as `skipped`. Lists that
+   * name a job's outcome show this instead of the status.
+   */
   outcomeLabel?: string;
+  /** Optional started-at ISO 8601 timestamp; drives the duration field. */
   startedAt?: string;
+  /** Optional completed-at ISO 8601 timestamp; clamps the duration. */
   completedAt?: string;
+  /** Optional `completed/total` step progress for the popover. Caller pre-
+   * computes this so the shared component does not need to walk the
+   * executor's step result map. */
   stepProgress?: string;
+  /** Optional `3 / 5 complete` progress for a logical matrix group. */
   variantProgress?: string;
+  /** Optional `3 succeeded · 1 failed · 1 running` aggregate variant counts. */
   variantBreakdown?: string;
+  /** Optional resolved concurrency limit, rendered verbatim. */
   maxParallel?: number;
 }
 
 export interface DagProgressBarProps {
+  /** Tiers of job ids, layered by dependency depth. Caller computes this
+   * (desktop uses `computeDagTiers` against the executor snapshot; the web
+   * portal does the equivalent from the protocol payload). */
   tiers: string[][];
+  /** Job lookup keyed by job id. */
   jobs: Record<string, DagJobMeta>;
+  /** Render the bar in a low-opacity muted form (used for completed runs). */
   muted?: boolean;
+  /** Click handler invoked when a job dot is clicked. */
   onJobClick?: (jobId: string) => void;
 }
 
+/**
+ * A job's place on the shared status glyph map. A job that has not started
+ * yet is queued; a skipped one ends without an outcome, like a cancelled one.
+ */
 function jobGlyphState(status: DagJobStatus | undefined): StatusGlyphState {
   return runStatusGlyphState(status) ?? 'queued';
 }
@@ -120,6 +150,7 @@ function formatDuration(
   return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
 }
 
+/** Pixels to scroll per arrow click. */
 const SCROLL_STEP = 80;
 const OVERFLOW_MEASUREMENTS_PER_FRAME = 8;
 const pendingOverflowMeasurements = new Set<() => void>();
@@ -257,6 +288,8 @@ function JobDot({
     </div>
   );
 
+  // The press stops here, past the card's own press handler, so it opens
+  // the job (or its card) without also reaching the row around the strip.
   return (
     <span
       className="contents"
@@ -264,10 +297,14 @@ function JobDot({
     >
       <HoverCard
         content={detail}
+        // The job's card: the menu's corners and shadow, above the dot and
+        // below it when there is no room.
         elevation="menu"
         surfacePadding="card"
         surfaceClassName="min-w-45 max-w-55"
         dataTestId={`dag-job-detail-${job.jobId}`}
+        // A strip with nowhere to go (the read-only web run list) opens the
+        // card on press too, since a tap neither hovers nor, on iOS, focuses.
         showOnPress={onJobClick === undefined}
       >
         <ControlButton
@@ -321,6 +358,9 @@ function DagProgressBarInner({
     return ids.join(',');
   }, [tiers, jobs]);
 
+  // A mark's width follows its state (the running comet is wider than a
+  // dot), so a status change can resize the strip without resizing the
+  // scroller or changing its tiers.
   const markStateKey = useMemo(
     (): string =>
       tiers
@@ -376,6 +416,10 @@ function DagProgressBarInner({
     return (): void => cancelOverflowMeasurement(recalcOverflow);
   }, [tierStructureKey, markStateKey, recalcOverflow]);
 
+  // The same change moves every mark after the one that changed, without
+  // resizing anything an open job card watches. Announce it as a scroll of
+  // the strip: the card re-anchors on scroll (it listens in the capture
+  // phase), so it stays on its mark while the run goes on.
   useLayoutEffect(() => {
     scrollRef.current?.dispatchEvent(new Event('scroll'));
   }, [markStateKey]);
@@ -417,8 +461,14 @@ function DagProgressBarInner({
         {overflow.left && (
           <ScrollArrow direction="left" onClick={handleScrollLeft} />
         )}
+        {/* The same dots, spacing and stage rules as the drawer's
+            `DagProgressDots` (`ProgressSteps` dots), with each job a button
+            that opens its card. The 4px inset keeps focus rings and the
+            hover scale inside the scroller's clip. */}
         <div
           ref={scrollRef}
+          // min-h-5 fits the 12px running comet and the inset, so the strip
+          // keeps its height as jobs start and finish.
           className="scrollbar-hide flex min-h-5 min-w-0 flex-1 items-center gap-1 overflow-x-auto p-1"
         >
           {tiers.map((tier, tierIndex) => (
@@ -453,11 +503,18 @@ function DagProgressBarInner({
 
 export const DagProgressBar = memo(DagProgressBarInner);
 
+/**
+ * The progress bar inline, for the composer's background drawer rows: the
+ * same dots as {@link DagProgressBar}, drawn by the shared
+ * {@link ProgressSteps}, with no popovers or clicks. Decorative: the row is
+ * itself the control and names the run's state.
+ */
 export const DagProgressDots = memo(function DagProgressDots({
   tiers,
   jobs,
   className,
 }: Pick<DagProgressBarProps, 'tiers' | 'jobs'> & {
+  /** Placement only. */
   readonly className?: string;
 }): JSX.Element | null {
   const stages = useMemo(

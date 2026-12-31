@@ -19,6 +19,17 @@ import {
 import type { JsonValue } from '../codex-runtime/generated/serde_json/JsonValue';
 import type { LedgerToolKey, LedgerToolsRuntime } from './runtime';
 
+/*
+ * A pipeline step's Feed tools as an MCP server on the loopback interface,
+ * for a Claude action subprocess on a cloud runner (CAN-6422). It speaks the
+ * JSON subset desktop's own route does (initialize, tools/list, tools/call)
+ * over HTTP POST, takes only the step's bearer token, and serves exactly the
+ * three Feed tools of one attempt, until the attempt closes it. A local
+ * daemon step that may post a code review as the GitHub App also gets the
+ * owner's SearchActions and DispatchAction beside them (CAN-7742).
+ */
+
+/** A request body larger than this is refused unread. */
 const MAX_BODY_BYTES = 1024 * 1024;
 
 const TOOLS: readonly {
@@ -43,16 +54,26 @@ const TOOLS: readonly {
   },
 ];
 
+/** The MCP server a Claude subprocess is given, and how to end it. */
 export interface LedgerToolsMcpRoute {
+  /** The `mcpServers` entry: the brand's injected server name to its route. */
   readonly mcpServers: Record<string, JsonValue>;
+  /** The route's bearer token, which the step masks in its output. */
   readonly token: string;
+  /** The tools a Claude subprocess may call, by their Claude names. */
   readonly allowedTools: readonly string[];
   close(): Promise<void>;
 }
 
+/**
+ * Tools the route serves beside the Feed tools (CAN-7742): listed after them
+ * and run by `call`, which settles every outcome as a tool result.
+ */
 export interface LedgerToolsMcpExtraTools {
   readonly tools: readonly {
+    /** The MCP short name. */
     readonly name: string;
+    /** The Claude name a subprocess allows it by. */
     readonly claudeToolName: string;
     readonly description: string;
     readonly inputSchema: unknown;
@@ -99,6 +120,14 @@ function authorized(request: IncomingMessage, token: Buffer): boolean {
   return given.length === token.length && timingSafeEqual(given, token);
 }
 
+/**
+ * The key a call's Ledger writes dedupe on. The bundled Claude CLI sends the
+ * call's tool_use ID as `_meta["claudecode/toolUseId"]` and resends it when
+ * it retries the call, as desktop's route relies on. A JSON-RPC ID is no key:
+ * every connection counts from 1, and an attempt's route can serve more than
+ * one subprocess. Without the tool_use ID the runtime keys the call on its
+ * own, which can't dedupe a retry but never replays another call.
+ */
 function invocationOf(params: Record<string, unknown>): {
   readonly invocationId?: string;
 } {
@@ -109,23 +138,30 @@ function invocationOf(params: Record<string, unknown>): {
     : {};
 }
 
+/** Whether the step's approval allows a call to the tool. */
 export type LedgerToolsRouteAuthorize = (tool: LedgerToolKey) => boolean;
 
 const NOT_ALLOWED = 'This workflow step may not use this tool.';
 
+/** What one HTTP request's messages share. */
 interface RouteRequest {
   readonly tools: LedgerToolsRuntime;
   readonly authorize: LedgerToolsRouteAuthorize;
   readonly extra?: LedgerToolsMcpExtraTools;
+  /** Aborts when the client hangs up. */
   readonly signal: AbortSignal;
+  /** The calls in flight on this route, by session and JSON-RPC ID. */
   readonly calls: Map<string, AbortController>;
+  /** The client's MCP session, which keys its request IDs. */
   readonly session: string;
 }
 
+/** A JSON-RPC ID within its MCP session: IDs repeat across sessions. */
 function callKey(session: string, id: unknown): string {
   return JSON.stringify([session, id]);
 }
 
+/** Answers one JSON-RPC message; null for a notification. */
 async function answer(
   route: RouteRequest,
   message: unknown,
@@ -133,6 +169,7 @@ async function answer(
   if (!isRecord(message)) return rpcError(null, -32600, 'Invalid request');
   const { method } = message;
   if (!('id' in message)) {
+    // A cancelled request aborts its call, which withdraws its owner request.
     if (method === 'notifications/cancelled' && isRecord(message.params))
       route.calls
         .get(callKey(route.session, message.params.requestId))
@@ -177,6 +214,8 @@ async function answer(
   )
     return callExtra(route, extra, id, params.name, params);
   if (tool === undefined) return rpcError(id, -32602, 'Unknown tool');
+  // The subprocess runs outside any chat, so no hook checks its calls: each
+  // passes the step's approval here, and a denial is the tool's error.
   if (!route.authorize(tool.key))
     return rpcResult(id, {
       content: [{ type: 'text', text: NOT_ALLOWED }],
@@ -204,6 +243,11 @@ async function answer(
   });
 }
 
+/**
+ * Runs one extra tool call. Its key is the call's tool_use id, as for the
+ * Feed tools, which a retry resends; without one, a key of its own that
+ * never replays another call but can't dedupe a retry.
+ */
 async function callExtra(
   route: RouteRequest,
   extra: LedgerToolsMcpExtraTools,
@@ -234,6 +278,10 @@ async function callExtra(
   });
 }
 
+/**
+ * Starts the Feed tools' MCP route for one attempt on a random loopback
+ * port, behind a random bearer token, with any extra tools beside them.
+ */
 export async function startLedgerToolsMcpRoute(
   tools: LedgerToolsRuntime,
   authorize: LedgerToolsRouteAuthorize,
@@ -262,10 +310,14 @@ export async function startLedgerToolsMcpRoute(
       response.writeHead(400).end();
       return;
     }
+    // A client that hangs up cancels its calls, which withdraws their owner
+    // requests.
     const cancelled = new AbortController();
     response.once('close', () => {
       if (!response.writableFinished) cancelled.abort();
     });
+    // Initialize opens an MCP session; the client names it on every later
+    // request, so its cancellations reach only its own calls.
     const named = request.headers['mcp-session-id'];
     const session =
       typeof named === 'string' && named.length > 0
@@ -318,6 +370,7 @@ export async function startLedgerToolsMcpRoute(
         url: `http://127.0.0.1:${String(address.port)}${path}`,
         headers: { Authorization: `Bearer ${token}` },
         alwaysLoad: true,
+        // A review the GitHub App posts can take its publish deadline.
         ...(extra !== undefined ? { timeout: CANOPY_MCP_TOOL_TIMEOUT_MS } : {}),
       },
     },

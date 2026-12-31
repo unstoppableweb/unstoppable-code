@@ -1,9 +1,13 @@
+// S0.3 probe: runs the finite vector matrix against one binding and records
+// raw evidence per case. Electron main process only.
+
 import { randomBytes } from 'node:crypto';
 import { buildCases, classifyCase } from '../vectors.mjs';
 import { extractEvidence } from '../evidence.mjs';
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Resolves with the promise's value or rejects after `ms` with `label`. */
 export function withTimeout(promise, ms, label) {
   let timer;
   return Promise.race([
@@ -40,7 +44,9 @@ async function pollResult(contents, ms) {
         last = JSON.parse(raw);
         if (last.state === 'done') return last;
       }
-    } catch {}
+    } catch {
+      // The page may be mid-navigation; retry until the deadline.
+    }
     await sleep(100);
   }
   return last;
@@ -53,6 +59,19 @@ function fill(template, values) {
   });
 }
 
+/**
+ * @param {{
+ *   binding: Awaited<ReturnType<typeof import('./binding.mjs').createBinding>>,
+ *   leased: { contents: Electron.WebContents, id: number, lease: { token: string } },
+ *   control: { contents: Electron.WebContents, id: number } | null,
+ *   canaries: Record<'local'|'public'|'user'|'recorder', { hitsFor(n: string): unknown[] }>,
+ *   ports: Record<string, number>,
+ *   vectorOrigin: string,
+ *   caseTimeoutMs: number,
+ *   settleMs: number,
+ *   deadlineAt: number,
+ * }} context
+ */
 export async function runBindingCases(context) {
   const {
     binding,
@@ -136,6 +155,8 @@ export async function runBindingCases(context) {
           'load vector page',
         );
         if (spec.manual) {
+          // A user-gesture evaluation gives the page transient activation for
+          // window.open, input.click() and anchor clicks.
           await evaluate(
             tab.contents,
             'typeof window.__s03Run === "function" ? (window.__s03Run(), "run") : "missing"',
@@ -153,6 +174,8 @@ export async function runBindingCases(context) {
       page.error = String(error?.message ?? error).slice(0, 200);
     }
     await sleep(settleMs);
+    // Stop page activity before the next case; service workers are cleared so
+    // a lingering worker cannot produce evidence inside a later case window.
     await withTimeout(
       tab.contents.loadURL('about:blank'),
       3000,

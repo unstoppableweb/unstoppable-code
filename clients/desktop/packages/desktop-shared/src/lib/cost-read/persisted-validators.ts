@@ -43,6 +43,7 @@ function isTokenTotals(value: unknown): boolean {
   );
 }
 
+/** Preserve unsplit usage without accepting malformed optional token counts. */
 function hasValidTotalTokens(value: unknown): boolean {
   return (
     isRecord(value) &&
@@ -50,6 +51,11 @@ function hasValidTotalTokens(value: unknown): boolean {
   );
 }
 
+/**
+ * Billing bases added after version 1 files were first written. A file from
+ * an earlier release has no total for them, which means nothing was billed
+ * there; reading it as corrupt would throw the user's cost history aside.
+ */
 const BILLING_BASES_ADDED_AFTER_V1: readonly CostBillingBasis[] = [
   'account_proxy',
 ];
@@ -80,6 +86,10 @@ function isCostTotals(value: unknown): value is CostTotals {
   );
 }
 
+/**
+ * The per-basis unpriced split (CAN-7305). Files sealed before it omit the
+ * field; when present it holds only known bases with positive counts.
+ */
 function isOptionalNotPricedByBilling(value: unknown): boolean {
   if (value === undefined) return true;
   if (!isRecord(value)) return false;
@@ -92,6 +102,7 @@ function isOptionalNotPricedByBilling(value: unknown): boolean {
   );
 }
 
+// Typed as a full record so a new provider must be listed before it compiles.
 const PERSISTED_PROVIDERS: Readonly<Record<AgentProviderType, true>> = {
   claude: true,
   codex: true,
@@ -364,6 +375,10 @@ export function isCostChatFile(value: unknown): value is CostChatFile {
   );
 }
 
+/**
+ * Sealed runs carry their own run and step totals, which later merges add to,
+ * so they go through the same totals check as every other persisted total.
+ */
 function isSealedRuns(value: unknown): boolean {
   if (!isRecord(value)) return false;
   return Object.values(value).every(
@@ -500,16 +515,19 @@ function isCheckpoint(value: unknown): value is CostIndexCheckpoint {
   return validCursors && validLastRefresh;
 }
 
+/** Upgrades a checkpoint from one file version to the next. */
 export type CheckpointUpgradeStep = (
   value: Readonly<Record<string, unknown>>,
 ) => Record<string, unknown>;
 
 export interface CheckpointMigrations<Checkpoint> {
   readonly currentVersion: number;
+  /** Keyed by the version a step upgrades from; it returns the next version. */
   readonly steps: Readonly<Record<number, CheckpointUpgradeStep>>;
   readonly isCurrent: (value: unknown) => value is Checkpoint;
 }
 
+/** What a checkpoint written by a later release keeps when this one reads it. */
 export interface NewerCheckpointState {
   readonly firstBuild?: CostIndexCheckpoint['firstBuild'];
   readonly retainedFillComplete?: boolean;
@@ -529,12 +547,20 @@ export type CheckpointMigration<Checkpoint> =
     }
   | { readonly kind: 'corrupt' };
 
+/**
+ * The file version is the checkpoint's shape. It is separate from
+ * `generation`, which records the classification rules its records follow.
+ */
 const CHECKPOINT_MIGRATIONS: CheckpointMigrations<CostIndexCheckpoint> = {
   currentVersion: 1,
   steps: {},
   isCurrent: isCheckpoint,
 };
 
+/**
+ * The state every upgrade step carries unchanged: the audit byte cursors, the
+ * first build, the retained fill flag, the generation and the last refresh.
+ */
 export function carryCheckpointFields(
   value: Readonly<Record<string, unknown>>,
   version: number,
@@ -559,6 +585,7 @@ export function migrateCheckpoint(
   return migrateCheckpointWith(raw, CHECKPOINT_MIGRATIONS);
 }
 
+/** Upgrades `raw` one version at a time; nothing here writes the file. */
 export function migrateCheckpointWith<Checkpoint>(
   raw: unknown,
   migrations: CheckpointMigrations<Checkpoint>,
@@ -586,6 +613,7 @@ export function migrateCheckpointWith<Checkpoint>(
     : { kind: 'corrupt' };
 }
 
+/** Cursors of a later file shape have no known meaning and are not kept. */
 function newerCheckpointState(
   raw: Readonly<Record<string, unknown>>,
 ): NewerCheckpointState {

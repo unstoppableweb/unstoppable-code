@@ -1,3 +1,9 @@
+/*
+ * Smooth streaming (Labs): a streaming reply's newest words fade in. The
+ * renderer wraps only unsettled words in `.stream-word-fade` and places each
+ * one in the fade with a negative animation-delay, so a re-mounted word keeps
+ * its place. Keep the duration in step with STREAMING_WORD_FADE_MS.
+ */
 @keyframes stream-word-fade-in {
   from {
     opacity: 0;

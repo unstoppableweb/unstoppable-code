@@ -11,6 +11,14 @@ import {
 } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
 import { PLAN_EXPLORE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
 
+/**
+ * CAN-9908 G7: the daemon's read-only view of Electron main's legacy plan
+ * explore registry (lib/plan-explore-registry.ts, its only writer, which
+ * writes no new rows), for the served-scope gate. The daemon serves a plan
+ * explore scope only for a plan id with its own row, and only while
+ * `plan-explore-chat` is not indexed as a user workspace. Any other answer
+ * refuses, so main stays the registry's one owner.
+ */
 export type DaemonPlanExploreScope =
   | {
       readonly served: true;
@@ -34,6 +42,7 @@ function own(record: Record<string, unknown>, key: string): unknown {
     : undefined;
 }
 
+/** main's row shape (plan-explore-registry.ts `isPlanExploreTargetRef`). */
 function isRow(value: unknown): value is Record<string, unknown> {
   return (
     isRecord(value) &&
@@ -68,6 +77,7 @@ export function readDaemonPlanExploreScope(
     return { served: false, reason: 'unreadable' };
   }
   const targets = isRecord(parsed) ? own(parsed, 'targets') : undefined;
+  // main reads a damaged file as an empty registry (`parseRegistry`).
   if (
     !isRecord(parsed) ||
     own(parsed, 'version') !== 1 ||
@@ -87,6 +97,10 @@ export function readDaemonPlanExploreScope(
 const exists = (path: string): boolean =>
   lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 
+/**
+ * CAN-9908 G7: the shared plan explore fence (chat-scope-paths.ts
+ * `planExploreLegacyFenceRefusal`) over this host's file system.
+ */
 export function planExploreFenceRefusal(
   dataRoot: string,
   paths: PlanExploreLegacyPaths,

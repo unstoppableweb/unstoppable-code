@@ -1,5 +1,12 @@
 import { parseSettingsRoutePath } from '@canopy/protocol/settings';
 
+/**
+ * Returns the settings path (with query and fragment) for a link to a web
+ * account or organization settings page on the configured web origin, or
+ * `null` for any other link. The main-process twin of the renderer's
+ * `resolveHostedSettingsHref` origin check; the route grammar stays owned by
+ * `parseSettingsRoutePath`.
+ */
 export function resolveWebSettingsLink(
   url: string,
   webOrigin: string,

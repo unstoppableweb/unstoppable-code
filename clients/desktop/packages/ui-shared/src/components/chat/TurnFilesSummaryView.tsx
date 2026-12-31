@@ -23,11 +23,14 @@ import {
 } from './transcript-card';
 import { TranscriptCardToggle, useTranscriptCardHover } from './TranscriptCard';
 
+/** Git rows the list renders by index, so a long list mounts only those in view. */
 export interface TurnChangedFileRows {
   readonly count: number;
+  /** One keyed row. */
   readonly renderRow: (index: number) => ReactNode;
 }
 
+/** Rows from a list already built, for short fixed lists such as samples. */
 export function turnChangedFileRowsFrom(
   rows: readonly ReactNode[],
 ): TurnChangedFileRows {
@@ -43,13 +46,22 @@ export interface TurnFilesSummaryViewProps {
   readonly onToggle: () => void;
   readonly showFiles?: boolean;
   readonly turnId?: string;
+  /** A single file takes the header's content slot, without a duplicate row. */
   readonly singleFile?: ReactNode;
+  /**
+   * The type of the card's one file (`FileTypeIcon`), drawn in the header
+   * tile when the card holds a single file or output. Without it the tile
+   * shows the generic file glyph.
+   */
   readonly fileIcon?: ReactNode;
+  /** Git rows form their own list, separated from saved outputs by a hairline. */
   readonly changedFiles?: TurnChangedFileRows;
+  /** Count stays available while a folded host defers its Git row elements. */
   readonly changedFileCount?: number;
   readonly children: ReactNode;
 }
 
+/** Restore a file viewer's origin, or its disclosure while the list is folded. */
 export function restoreTurnFileFocus(origin: HTMLElement): void {
   if (!origin.isConnected) return;
   const hidden = origin.closest<HTMLElement>('[hidden]');
@@ -65,6 +77,7 @@ export function restoreTurnFileFocus(origin: HTMLElement): void {
   disclosure?.focus({ preventScroll: true });
 }
 
+/** Bounded list: ordinary pointer rows are 32px; touch and status rows can grow. */
 function FileList({
   children,
   label,
@@ -78,6 +91,7 @@ function FileList({
   focusable?: boolean;
   viewportRef?: Ref<HTMLDivElement>;
 }): JSX.Element {
+  // The wrapper is stable for 1, 2, 3 and 4+ files, preserving host file state.
   return (
     <div className={inline ? 'contents' : 'px-1'}>
       <OverlayScrollArea
@@ -100,8 +114,14 @@ function FileList({
   );
 }
 
+/**
+ * Above this many Git rows the list mounts only the rows in view, so a turn
+ * that touched thousands of files stays cheap. Every row is still reachable by
+ * scrolling; shorter lists keep every row in the DOM and in the tab order.
+ */
 const MOUNT_ALL_ROWS_UP_TO = 100;
 const ROW_HEIGHT = 32;
+/** The 120px viewport, so the first render (and server render) fills it. */
 const INITIAL_VIEWPORT = { width: 0, height: 120 };
 
 function VirtualRows({
@@ -111,10 +131,13 @@ function VirtualRows({
   rows: TurnChangedFileRows;
   viewport: HTMLDivElement | null;
 }): JSX.Element {
+  // A focused row stays mounted when it scrolls away, so keyboard focus
+  // never falls to the page body.
   const focusedIndex = useRef<number | null>(null);
   const rangeExtractor = useCallback((range: Range): number[] => {
     const indexes = defaultRangeExtractor(range);
     const focused = focusedIndex.current;
+    // A row removed while focused may never blur, so its index can outlive the list.
     if (focused === null || focused >= range.count || indexes.includes(focused))
       return indexes;
     return [...indexes, focused].sort((a, b) => a - b);
@@ -133,6 +156,7 @@ function VirtualRows({
     },
     [virtualizer],
   );
+  // Rows sit at their own offsets: the focused row can be far from the rest.
   return (
     <div className="relative" style={{ height: virtualizer.getTotalSize() }}>
       {virtualizer.getVirtualItems().map((item) => (
@@ -199,6 +223,7 @@ function SummaryFiles({
   );
 }
 
+/** Shared summary chrome; file authorization, diff policy and actions stay in hosts. */
 export function TurnFilesSummaryView({
   heading,
   detail,
@@ -238,7 +263,7 @@ export function TurnFilesSummaryView({
       }}
       onPointerLeave={(): void => setHeaderHovered(false)}
       onPointerCancel={(): void => setHeaderHovered(false)}
-      className={`@container/turn-files focus-rings-inset cursor-default select-none ${TRANSCRIPT_CARD_CLASS} ${singleOutput ? `group/turn-file relative isolate grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 pl-3 pr-1 py-3 before:pointer-events-none before:absolute before:inset-1 before:-z-10 before:rounded-lg before:content-[''] ${headerHovered ? 'before:bg-subtle' : ''}` : ''}`}
+      className={`@container/turn-files cursor-default select-none ${TRANSCRIPT_CARD_CLASS} ${singleOutput ? `group/turn-file relative isolate grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 pl-3 pr-1 py-3 before:pointer-events-none before:absolute before:inset-1 before:-z-10 before:rounded-lg before:content-[''] ${headerHovered ? 'before:bg-subtle' : ''}` : ''}`}
     >
       <div className={singleOutput ? 'contents' : 'p-1'}>
         <div
@@ -299,6 +324,18 @@ export function TurnFilesSummaryView({
             />
           ) : null}
           {actions && (
+            // In a narrow card the title row takes the whole line and the
+            // actions wrap under it. There they start on the title's line
+            // (8px toggle inset + 36px tile + 12px gap = 56px), not at the
+            // right edge, where they lined up with nothing. A wide card
+            // keeps them at the end of the title row.
+            //
+            // The actions keep the hosts' order at every width (the
+            // alternative first, the main action last: Undo, View changes),
+            // so Tab always follows what is drawn. Wrapped under the title, a
+            // pair starts with the ghost alternative, whose label sits 10px
+            // inside its box: the pair moves left by that much so the label,
+            // not the invisible box, is on the title's line.
             <span
               className={`relative z-10 flex shrink-0 ${singleOutput ? 'col-start-3 row-start-1 ml-auto' : 'pb-2 pl-14 @max-[32rem]/turn-files:[&>*:has(>:nth-child(2))]:-ml-2.5 @min-[32rem]/turn-files:ml-auto @min-[32rem]/turn-files:pb-0 @min-[32rem]/turn-files:pl-0'}`}
             >

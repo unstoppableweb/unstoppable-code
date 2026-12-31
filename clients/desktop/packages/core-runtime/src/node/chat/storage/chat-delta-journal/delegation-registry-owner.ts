@@ -7,6 +7,7 @@ import type {
 
 export type RegistryIdentity = DelegationRegistryCheckpoint['identity'];
 
+/** The legacy two-field identity remains the delegation wire representation. */
 export function registryOwner(
   identity: RegistryIdentity,
 ): DelegationRegistryOwner {

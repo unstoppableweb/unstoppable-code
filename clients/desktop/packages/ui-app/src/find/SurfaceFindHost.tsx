@@ -18,6 +18,11 @@ const FindInSurfaceBar = lazy(() =>
   })),
 );
 
+/**
+ * Mounts the floating find bar (CAN-3048) for the active find controller.
+ * Renders nothing while closed; the bar portals into the searched surface's
+ * own document so a popped-out panel window gets it in that window.
+ */
 export function SurfaceFindHost(): JSX.Element | null {
   const controller = useSurfaceFindStore(getActiveFindController);
   const controllerState = useSurfaceFindStore((s) => {
@@ -33,6 +38,8 @@ export function SurfaceFindHost(): JSX.Element | null {
     controller?.anchor.closest<HTMLElement>(
       '[role="dialog"], [aria-modal="true"]',
     ) ?? null;
+  // Recomputed per open and switch too: page visibility (the hidden main
+  // page) can change without the registry changing.
   const { availableModes, scopes } = useMemo(() => {
     const doc = controller?.anchor.ownerDocument;
     const localControllers = Object.fromEntries(

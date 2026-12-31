@@ -27,7 +27,7 @@ To use a server you run, build the desktop app from source with
 
 ## At a glance
 
-- **Your code stays on your machine.** Your projects, worktrees, code graph,
+- **Your code stays on your machine.** Your projects, worktrees
   and local memory stay on your computer unless you use one of the features
   listed below.
 - **Your own plan goes straight to your provider.** With your own Claude,

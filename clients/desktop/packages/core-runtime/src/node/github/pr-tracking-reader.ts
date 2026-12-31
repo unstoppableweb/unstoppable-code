@@ -1,3 +1,5 @@
+// CAN-9912 S2c: desktop main/lib/github-pr.ts's tracked PR reads over the
+// daemon broker's poller dispatch (S1 REST allowlist + GraphQL). No Octokit.
 import { isRecord } from '../type-guards';
 import type { GitHubBrokerRequestOptions } from './broker/broker';
 import { GitHubBrokerError, isGitHubBrokerError } from './broker/errors';
@@ -7,11 +9,6 @@ import type {
   GitHubReadResponse,
 } from './daemon-github-broker';
 import { OPEN_PR_GRAPHQL_STATE_QUERY } from './pr-sweep';
-import {
-  listBranchPullRequests,
-  readRelatedPullRequests,
-  withRelatedPullRequests,
-} from './pr-related';
 import * as gql from './pr-tracking-graphql';
 import * as model from './pr-tracking-model';
 import * as snap from './pr-tracking-snapshot';
@@ -42,19 +39,23 @@ const isCheckRuns = (v: unknown): v is { check_runs: unknown[] } =>
 const isBody = (v: unknown): v is unknown => v !== undefined;
 const malformed = (what: string): GitHubBrokerError =>
   new GitHubBrokerError('invalid_response', `Malformed ${what}.`);
+/** Rate limits (as desktop), credential refusals and aborts end the read. */
 const FATAL = /^(?:rate_limited|not_authenticated|credential_reset|cancelled)$/;
 export const isPrTrackingFatal = (error: unknown): boolean =>
   isGitHubBrokerError(error) && FATAL.test(error.code);
+/** RFC 3986 query encoding: S1's allowlist admits unreserved and `%XX` only. */
 const encodeQuery = (value: string): string =>
   encodeURIComponent(value).replace(
     /[!'()*]/g,
     (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
   );
+/** The broker's terminal abort: never retried, and it ends the whole read. */
 const readCancelled = (): GitHubBrokerError =>
   new GitHubBrokerError('cancelled', 'The PR read no longer stands.');
 const readStands = (options?: snap.PrTrackingReadOptions): boolean =>
   !options?.signal?.aborted &&
   (!options?.requestStands || options.requestStands());
+/** One logical read's requests; `get` revalidates by path with the ETag cache. */
 function readerFor(
   broker: Broker,
   options?: snap.PrTrackingReadOptions,
@@ -65,6 +66,8 @@ function readerFor(
     try {
       const result = await broker.current().execute(
         async (client) => {
+          // Before the request; the transport checks again right before it
+          // sends, after its credential wait.
           if (!readStands(options)) throw readCancelled();
           const { status, headers, data } = await run(client);
           if (status === 200 && !isData(data)) throw malformed('read');
@@ -78,12 +81,16 @@ function readerFor(
           ...(options?.caller ? { caller: options.caller } : {}),
           ...(options?.signal ? { signal: options.signal } : {}),
           ...extra,
+          // A guarded read is never shared: each caller's request runs under
+          // its own guard (the ETag cache still serves it).
           ...(requestStands ? { requestStands, coalesce: false as const } : {}),
         },
       );
       if (!readStands(options)) throw readCancelled();
       return result.data;
     } catch (error) {
+      // An abort the broker saw as a network failure is still the read's
+      // own cancellation: terminal, so no optional collection swallows it.
       if (!readStands(options)) throw readCancelled();
       throw error;
     }
@@ -117,6 +124,7 @@ async function collection(
     return { items: [], isComplete: false };
   }
 }
+/** Open PR thread/queue state; `undefined` + `incomplete` when unreadable. */
 async function fetchOpenPrGraphQlState(
   { read }: Reader,
   remote: GitHubRepositoryRef,
@@ -125,6 +133,7 @@ async function fetchOpenPrGraphQlState(
   let progress = gql.initialOpenPrGraphQlProgress();
   try {
     let cursor: string | null = null;
+    // Defensive page cap; PRs almost never have more than a few hundred threads.
     for (let page = 0; page < gql.OPEN_PR_GRAPHQL_MAX_PAGES; page += 1) {
       const withQueueEvents = page === 0;
       const { owner, repo } = remote;
@@ -138,6 +147,7 @@ async function fetchOpenPrGraphQlState(
         isBody,
         { resource: 'graphql' },
       );
+      // octokit.graphql rejects any `errors`; page 0 salvages queueEvents-only.
       const errors = isRecord(body) ? body.errors : undefined;
       const salvaged =
         errors !== undefined && withQueueEvents
@@ -184,12 +194,14 @@ async function readTrackedPullRequest(
       reader.get(`${base}/${checksPath}`, isCheckRuns),
       paginate(reviewPage),
     ]);
+  // A degraded read would make the next good read look like a new PR.
   for (const result of [detailsResult, checkRunsResult, reviewsResult]) {
     if (result.status === 'rejected' && isPrTrackingFatal(result.reason))
       throw result.reason;
   }
   const details =
     detailsResult.status === 'fulfilled' ? detailsResult.value : null;
+  // Checks read for a head the details no longer name are dropped, incomplete.
   const checksOk =
     checkRunsResult.status === 'fulfilled' &&
     (details === null ||
@@ -225,6 +237,8 @@ async function readTrackedPullRequest(
     };
   }
   const shouldFetchComments = options?.includeCommentCollections === true;
+  // A 304 replays the cached response's headers, so read GitHub's latest
+  // count from the broker rather than from the details response.
   const quota = broker.current().currentQuota();
   const canFetchComments =
     shouldFetchComments &&
@@ -257,6 +271,9 @@ async function readTrackedPullRequest(
     reviews: pagedReviews,
     reviewComments,
   });
+  // Fetched last so it never shifts the ordered REST/comment requests above.
+  // Closed/merged PRs skip the GraphQL call. Drafts read it for queue hooks
+  // only (a draft conversion dequeues); their status output stays unchanged.
   let graphQlComplete = true;
   if (status.state === 'open' || status.state === 'draft') {
     const graphQlState =
@@ -283,6 +300,11 @@ async function readTrackedPullRequest(
           snapshot.includesReviewComments)),
   };
 }
+/**
+ * The poller's tracked pull request reader. Each call is one poller dispatch
+ * under `options.dispatchScope`, or the scope `resolveScope` samples when the
+ * caller brings none.
+ */
 export function createPrTrackingReader(deps: {
   readonly broker: Pick<DaemonGitHubBroker, 'dispatch' | 'current'>;
   readonly resolveScope: () => Promise<snap.PrTrackingDispatchScope>;
@@ -294,6 +316,7 @@ export function createPrTrackingReader(deps: {
   ): Promise<T> => {
     const scope = options?.dispatchScope ?? (await deps.resolveScope());
     const read = await broker.dispatch(PR_TRACKING_OPERATION, run, scope);
+    // An aborted read never yields data.
     if (!readStands(options)) throw readCancelled();
     return read;
   };
@@ -303,38 +326,20 @@ export function createPrTrackingReader(deps: {
         const { get } = readerFor(broker, options);
         const repo = `${remote.owner}/${remote.repo}`;
         const head = encodeQuery(`${remote.owner}:${branchName}`);
-        const pulls = await listBranchPullRequests(
-          async (state, limit) =>
-            (
-              await get(
-                `/repos/${repo}/pulls?head=${head}&state=${state}&per_page=${limit}`,
-                isArray,
-              )
-            ).map((item) => {
-              const pr = snap.toPullRequestListItem(item);
-              if (!pr) throw malformed('pull request list');
-              return pr;
-            }),
-          options?.includeActivity === true,
-        );
-        const { current } = pulls;
-        if (!current)
+        const list = (state: 'open' | 'all'): Promise<unknown[]> =>
+          get(
+            `/repos/${repo}/pulls?head=${head}&state=${state}&per_page=1`,
+            isArray,
+          );
+        const open = await list('open');
+        const pulls = open.length > 0 ? open : await list('all');
+        if (pulls.length === 0)
           return { status: null, snapshot: null, branchName, remote };
-        const { trackingData } = await readTrackedPullRequest(
-          broker,
-          remote,
-          branchName,
-          current,
-          options,
-        );
-        return withRelatedPullRequests(
-          trackingData,
-          await readRelatedPullRequests(pulls, {
-            stateOf: snap.getPrState,
-            readSize: (number) =>
-              get(`/repos/${repo}/pulls/${number}`, isDetail),
-          }),
-        );
+        const pr = snap.toPullRequestListItem(pulls[0]);
+        if (!pr) throw malformed('pull request list');
+        return (
+          await readTrackedPullRequest(broker, remote, branchName, pr, options)
+        ).trackingData;
       }),
     fetchTrackedPullRequestData: ({ pullRequest: seed, ...args }) =>
       dispatch(args.options, () =>

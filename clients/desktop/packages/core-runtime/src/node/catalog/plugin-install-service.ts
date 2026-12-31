@@ -36,7 +36,6 @@ import {
   type CoreCatalogHost,
 } from './host';
 import {
-  automaticInstallRestricted,
   hasPluginSkills,
   planInstalledCopy,
   PluginListingChanged,
@@ -80,8 +79,16 @@ interface ProviderOutcome {
   readonly error?: string;
 }
 
+/** Alongside T06 MarketplaceProviderPort. Registration, receipt verification
+ * and the bounded CLI call use ProviderLaunchPort. No launch environment in
+ * core policy. T06's read-only plugin admin cannot send plugin/install. */
 export interface PluginInstallProviderPort {
+  /** Advertise only working engines. The local-manifest plugin/install call
+   * needs a process-bound admin session, not a remote marketplace name. */
   readonly supportedProviders: readonly PluginProvider[];
+  /** Resolve the managed root from its id, register under the provider lock
+   * and verify the registration receipt before launching. Never forward
+   * command output in an outcome. A duplicate needs a fresh status scan. */
   install(
     provider: PluginProvider,
     target: InstallTarget,
@@ -90,6 +97,7 @@ export interface PluginInstallProviderPort {
 
 export interface PluginInstallOptions {
   readonly lock: { run<T>(work: () => Promise<T>): Promise<T> };
+  /** T06 D1: the very same T03 instance serving worker.catalog.cache.*. */
   readonly store: {
     token(): Promise<WorkerCatalogCacheToken>;
     publish(request: Publication): Promise<unknown>;
@@ -97,6 +105,7 @@ export interface PluginInstallOptions {
       request: Publication & { readonly index: CopySnapshot['index'] },
     ): Promise<unknown>;
   };
+  /** Validated recovery-aware reads. Refuse legacy V1 before any effect. */
   readCatalog(): Promise<Catalog>;
   readIndex(catalog: Catalog): Promise<PluginCopyIndex>;
   readonly registry: Omit<ClaudeIdentityPort, 'parseSource'>;
@@ -105,17 +114,21 @@ export interface PluginInstallOptions {
   readonly provider: PluginInstallProviderPort;
   readonly payload: PluginPayloadPort;
   readonly ownership: PluginOwnershipPort;
+  /** Use exactly the paired controller's projector, including its safe query rules. */
   credentialFreeGitUrl(url: string): string;
   scrubRemoteErrorText(text: string, url: string): string;
   readonly dnsLookup?: PluginDnsLookup;
+  /** Preserve repair fences, including an index-only or uncertain install. */
   noteMutation(
     target: InstallTarget,
     copy?: { entryName: string; cachePath: string },
   ): void;
+  /** CAN-10046: every key a share may have recorded the plugin under. */
   sharedPinKeys?(
     marketplace: MarketplaceInfo,
     names: readonly string[],
   ): readonly string[];
+  /** Scan within the held D3 scope. Do not queue behind another lock waiter. */
   refreshAfterExternal(): Promise<void>;
 }
 
@@ -216,6 +229,8 @@ function replace(catalog: Catalog, marketplace: MarketplaceInfo): Catalog {
   };
 }
 
+/** CAN-10046: the person's own Install or Update moves a copy a share pinned
+ * to the listing's version and clears the pin, in the same index write. */
 function withoutSharedPins(
   index: PluginCopyIndex,
   keys: readonly string[],
@@ -232,6 +247,8 @@ function withoutSharedPins(
   return moved ? { ...index, shared } : index;
 }
 
+/** Component commands, arguments and server endpoints belong to the local
+ * scanner. The install receipt only needs their display metadata. */
 function projectDetails(
   details: PluginInfo['details'],
 ): PluginDetails | null | undefined {
@@ -272,6 +289,8 @@ function projectDetails(
   };
 }
 
+/** Keep the required wire strings, but never put the machine's paths or
+ * credential-bearing source on the wire. JSON also drops optional undefineds. */
 function project(row: PluginInfo, options: PluginInstallOptions): unknown {
   const safe = (url?: string): string | undefined =>
     url === undefined ? undefined : options.credentialFreeGitUrl(url);
@@ -347,6 +366,9 @@ async function publishFresh<T>(
   }
 }
 
+/** One instance serves both existing receipt owners: plugin-write handlers
+ * and CatalogMutationRuns. Never introduce a second replay ledger or retry
+ * provider/checkout effects when only the publication fence is stale. */
 export function createPluginInstallService(
   options: PluginInstallOptions,
 ): InstallHost {
@@ -408,6 +430,9 @@ export function createPluginInstallService(
         return reject(PLUGIN_NOT_IN_MARKETPLACE_MESSAGE, 'plugin-not-found');
       if (hasPluginSkills(plugin)) unavailable();
       const duplicates: PluginProvider[] = [];
+      // A typed provider failure is that provider's outcome: it never discards
+      // an earlier provider's completed install. It aborts only when nothing
+      // completed, so there is no effect left to publish or release.
       let typedFailure: CanopyOperationError | undefined;
       try {
         for (const name of ['claude', 'codex'] as const) {
@@ -521,10 +546,10 @@ export function createPluginInstallService(
     target: InstallTarget,
     sourceUrl: string,
     origin: PluginWriteOriginatingCaller | 'catalog',
-    { companion = false, automatic = false } = {},
+    companion = false,
   ): Promise<Outcome> {
     const importing = origin !== 'catalog' && origin.kind === 'main';
-    const strict =
+    const restricted =
       origin === 'catalog' ||
       origin.kind === 'remoteDevice' ||
       (importing && origin.strict);
@@ -533,9 +558,11 @@ export function createPluginInstallService(
     );
     if (!market)
       return reject(PLUGIN_NOT_IN_MARKETPLACE_MESSAGE, 'plugin-not-found');
-    const listed = (from: Catalog): boolean =>
-      stored(from, target, origin === 'catalog' || automatic) === sourceUrl;
-    if (!sourceUrl || (strict && !listed(catalog)))
+    if (
+      !sourceUrl ||
+      (restricted &&
+        stored(catalog, target, origin === 'catalog') !== sourceUrl)
+    )
       return reject(REMOTE_PLUGIN_SOURCE_MISMATCH, 'plugin-source-rejected');
     if (await uninstallPending(ownership, catalog.marketplaces, target))
       return reject(
@@ -553,6 +580,9 @@ export function createPluginInstallService(
         sourceUrl,
         payload,
       );
+      // Imports must honor a previously reviewed commit (CAN-10046). Main
+      // verifies branch reachability and can reuse its pinned copy offline.
+      // Check on the initial read and every publication retry under D3.
       if (importing) {
         const keys = options.sharedPinKeys?.(m, [
           target.pluginName,
@@ -575,31 +605,10 @@ export function createPluginInstallService(
       }
       return selection;
     };
-    const isRestricted = (
-      snapshot: CopySnapshot,
-      m: MarketplaceInfo,
-      selection: ReturnType<typeof selectPluginCopy>,
-    ): boolean =>
-      strict ||
-      (automatic &&
-        automaticInstallRestricted({
-          index: snapshot.index,
-          marketplace: m,
-          requestedName: target.pluginName,
-          selection,
-          sourceUrl,
-          payload,
-          sharedKeys: options.sharedPinKeys?.(m, [
-            target.pluginName,
-            selection.entryName,
-          ]),
-        }));
-    const copies = await readCopies(catalog);
-    const before = select(copies, market);
-    const restricted = isRestricted(copies, market, before);
-    if (restricted && !listed(catalog))
-      return reject(REMOTE_PLUGIN_SOURCE_MISMATCH, 'plugin-source-rejected');
+    const before = select(await readCopies(catalog), market);
     if (before.row && hasPluginSkills(before.row)) unavailable();
+    // The handler's preflight precedes this lock. Re-read inside it and
+    // validate the exact string going to the worker, including for the alias.
     if (restricted) {
       const refusal = await restrictedPluginSourceRefusal(
         sourceUrl,
@@ -616,11 +625,13 @@ export function createPluginInstallService(
         origin,
       })
       .catch((error: unknown) => {
+        // A host's pre-write hand-back (CAN-9911 S1) reaches the caller as itself.
         if (
           error instanceof CanopyOperationError &&
           error.payload.code === CORE_CATALOG_PLUGIN_WRITE_CODES.hostDeclined
         )
           throw error;
+        // Never let git diagnostics, even partial URLs, enter receipts or causes.
         const reason = remoteInstallFailureReason(
           error instanceof Error ? error.message : '',
         );
@@ -629,21 +640,23 @@ export function createPluginInstallService(
     if ('error' in copy) return reject(copy.error);
     if (copy.details.skills.length) unavailable();
     const cachedAt = new Date().toISOString();
+    // Names proven to identify the copy this attempt replaced: the resolved
+    // marketplace entry and the row it replaces. Set by the landed attempt.
     let replacedNames: readonly string[] = [];
     const installed = await publishFresh(options, async (latest, expected) => {
       const current = latest.marketplaces.find(
         (m) => m.id === target.marketplaceId,
       );
-      if (!current || (restricted && !listed(latest)))
+      if (
+        !current ||
+        (restricted &&
+          stored(latest, target, origin === 'catalog') !== sourceUrl)
+      )
         throw new PluginListingChanged();
       const snapshot = await readCopies(latest);
       const selection = select(snapshot, current);
       if (selection.row && hasPluginSkills(selection.row)) unavailable();
-      if (
-        !sameCheckout(before, selection) ||
-        isRestricted(snapshot, current, selection) !== restricted
-      )
-        throw new PluginListingChanged();
+      if (!sameCheckout(before, selection)) throw new PluginListingChanged();
       const plan = planInstalledCopy({
         snapshot,
         selection,
@@ -662,6 +675,7 @@ export function createPluginInstallService(
         await store.publishPair({
           form: 'host',
           expected,
+          // Only a personal Install or Update moves a share's pin.
           index: importing
             ? plan.index
             : withoutSharedPins(
@@ -678,6 +692,7 @@ export function createPluginInstallService(
           !(error instanceof CanopyOperationError) ||
           error.payload.code !== WORKER_CATALOG_CACHE_CODES.stale
         ) {
+          // The index can land alone. Never delete or retry an uncertain copy.
           const landed = await options
             .readCatalog()
             .then((fresh) => options.readIndex(fresh))
@@ -707,6 +722,12 @@ export function createPluginInstallService(
       ];
       return row;
     });
+    // Companion records and the direct-add fence are keyed by plugin name.
+    // The copy's manifest may rename the listing, and claims exist under every
+    // name (the coordinator keys the listed item before the install), so
+    // release and fence the request, the installed name, the resolved entry
+    // and the replaced row. A reinstall by the installed name still reaches
+    // the listing-name link through the entry its provenance records.
     if (!companion)
       await releasePluginCompanions(
         ownership,
@@ -724,6 +745,8 @@ export function createPluginInstallService(
       options.scrubRemoteErrorText(text, url),
     readStoredPluginSource: async (marketplaceId, pluginName) =>
       stored(await options.readCatalog(), { marketplaceId, pluginName }),
+    // A plugin already in the cache is found at once; a miss waits behind
+    // queued install and marketplace mutations that may still publish it.
     findPlugin: async (entryId) =>
       locate(await options.readCatalog(), entryId) ??
       exclusive(async () => locate(await options.readCatalog(), entryId)),
@@ -775,7 +798,7 @@ export function createPluginInstallService(
           },
           request.sourceUrl,
           request.origin,
-          { companion: request.asCompanion, automatic: request.automatic },
+          request.asCompanion,
         ).catch((error: unknown) => {
           if (error instanceof PluginListingChanged)
             return reject(error.message);

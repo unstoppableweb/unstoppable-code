@@ -19,6 +19,11 @@ export function getGitRequestContext(): GitRequestContext | undefined {
   return gitRequestStorage.getStore();
 }
 
+/**
+ * Adds non-secret logical attribution to Git's child environment. Keeping this
+ * at the process-launch boundary means app-main and desktop-shared helpers emit
+ * the same source/request pair throughout one async stats computation.
+ */
 export function withGitRequestContextEnv(
   env: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {

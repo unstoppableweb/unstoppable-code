@@ -4,11 +4,20 @@ import type {
   CapabilityPackageRepairBinding,
   CapabilityPackageRepairLaunch,
 } from '@canopy/ui-app/sharing';
-import { newComposerMessageId } from '@/stores/chat/ids';
 import { useChatStore } from '@/stores/chatStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { CUSTOM_SKILL_SOURCE_ID } from './sharedSkillImport';
+
+/**
+ * "Fix it with AI" for a blocked skill or pipeline share (CAN-3488). The
+ * shared dialog builds the request and prompt; this module decides which
+ * items can be repaired and opens the one chat that repairs them.
+ *
+ * Custom skills and saved pipelines repair in a new Cowork chat. A project
+ * pipeline lives in a worktree checkout, so it repairs in a new chat of that
+ * worktree, where the agent's file and pipeline tools resolve against it.
+ */
 
 export type ShareRepairChatTarget =
   | { kind: 'cowork' }
@@ -34,6 +43,7 @@ export type ShareRepairEligibility =
     }
   | { status: 'ineligible'; reason: ShareRepairIneligibleReason };
 
+/** Only custom skills are editable by the skill-update tools. */
 export function skillShareRepairEligibility(skill: {
   sourceId: string;
   name: string;
@@ -52,6 +62,11 @@ export function skillShareRepairEligibility(skill: {
   };
 }
 
+/**
+ * Saved pipelines repair in Cowork. A project pipeline needs its owning
+ * worktree and its repository-relative file path; without either it is
+ * unavailable rather than guessed.
+ */
 export function pipelineShareRepairEligibility(
   info: Pick<PipelineInfo, 'id' | 'source'>,
   project?: {
@@ -97,6 +112,10 @@ export function pipelineShareRepairEligibility(
   }
 }
 
+/**
+ * A chat this module created whose follow-up (send or navigation) failed.
+ * Retrying recovers it instead of creating another chat.
+ */
 type RepairChatRecord =
   | {
       kind: 'cowork';
@@ -167,6 +186,7 @@ async function openWorktreeRepairChat(
       worktreeId,
       ...(target.repoId ? { selectedRepoId: target.repoId } : {}),
     });
+    // Capture the optimistic id before a hydration can swap the active tab.
     const chatId =
       useChatStore.getState().worktreeChats[`${projectId}/${worktreeId}`]
         ?.activeTabId;
@@ -176,7 +196,7 @@ async function openWorktreeRepairChat(
       projectId,
       worktreeId,
       chatId,
-      messageId: newComposerMessageId(crypto.randomUUID()),
+      messageId: crypto.randomUUID(),
       prompt,
       sent: false,
     };
@@ -188,7 +208,7 @@ async function openWorktreeRepairChat(
   useChatStore.getState().switchTab(record.chatId);
   if (record.prompt !== prompt) {
     record.prompt = prompt;
-    record.messageId = newComposerMessageId(crypto.randomUUID());
+    record.messageId = crypto.randomUUID();
     record.sent = false;
   }
   if (!record.sent) {
@@ -235,7 +255,7 @@ async function openCoworkRepairChat(
     });
     if (previous.prompt !== prompt) {
       previous.prompt = prompt;
-      previous.messageId = newComposerMessageId(crypto.randomUUID());
+      previous.messageId = crypto.randomUUID();
       previous.sent = false;
     }
     if (!previous.sent) {
@@ -260,7 +280,7 @@ async function openCoworkRepairChat(
         throw new Error('The repair message was not accepted.');
     }
   } else {
-    const messageId = newComposerMessageId(crypto.randomUUID());
+    const messageId = crypto.randomUUID();
     await useStandaloneChatStore.getState().createStandaloneChatWithMessage({
       message: prompt,
       ...(subject.kind === 'skill'
@@ -296,6 +316,11 @@ async function openCoworkRepairChat(
   useNavigationStore.getState().navigate('chat');
 }
 
+/**
+ * Opens one repair chat and submits the prompt. Concurrent calls for the same
+ * subject share one launch; a retry after a partial failure reuses the chat
+ * that was already created. Rejects when the chat could not be started.
+ */
 export function openShareRepairChat(
   chat: ShareRepairChatTarget,
   launch: CapabilityPackageRepairLaunch,
@@ -324,6 +349,7 @@ export function openShareRepairChat(
   return run;
 }
 
+/** The dialog binding for an eligible item, or `undefined` to hide the button. */
 export function shareRepairBinding(
   eligibility: ShareRepairEligibility,
   displayName: string,

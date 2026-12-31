@@ -19,12 +19,12 @@ type SaveEditedMessage<Target> = (
   inputMode: 'typed' | 'voice',
   scheduledSendDraft: { runAt: string } | undefined,
   expected?: QueuedChatMessage,
-  localAccountEpoch?: number,
 ) => void;
 
 export interface QueuedMessageComposerEditorOptions {
   queuedMessages: readonly QueuedChatMessage[] | undefined;
   editingQueuedMessageIndex: number | undefined;
+  /** False when focus moved elsewhere while the edit was opening. */
   autoFocus?: boolean;
   onCancelEditQueuedMessage?: () => void;
   onSaveEditQueuedMessage?: SaveEditedMessage<number>;
@@ -33,10 +33,19 @@ export interface QueuedMessageComposerEditorOptions {
   onCancelEditScheduledMessage?: () => void;
   onSaveEditScheduledMessage?: SaveEditedMessage<string>;
   composerTab: ActiveComposerView | null;
+  /** Allow the editor to add, change or remove a one-time schedule. */
   scheduleEnabled?: boolean;
+  /** Offer Files and folders and Plugins in the queued message's editor. */
   pickersEnabled?: boolean;
 }
 
+/**
+ * The editor for the queued or scheduled message being edited, rendered in
+ * the composer's place through `QueuedEditComposerSlot` (CAN-3607), or null
+ * when nothing is being edited. Keyed by the message so switching the edit
+ * target remounts the editor, while a queue-head drain that only shifts
+ * indices keeps the edit in progress.
+ */
 export function useQueuedMessageComposerEditor({
   queuedMessages,
   editingQueuedMessageIndex,
@@ -101,8 +110,6 @@ export function useQueuedMessageComposerEditor({
           attachmentPromptContexts,
           inputMode,
           scheduledSendDraft,
-          expected,
-          localAccountEpoch,
         ): void =>
           onSaveEditScheduledMessage(
             scheduled.automationId,
@@ -112,8 +119,6 @@ export function useQueuedMessageComposerEditor({
             attachmentPromptContexts,
             inputMode,
             scheduledSendDraft,
-            expected,
-            localAccountEpoch,
           )
         }
         scheduleEnabled={scheduleEnabled}

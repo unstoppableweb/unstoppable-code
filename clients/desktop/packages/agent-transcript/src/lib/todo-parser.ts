@@ -37,11 +37,13 @@ export function parseTodoItems(input: string): TodoItem[] {
           typeof item.content === 'string' &&
           isTodoStatus(item.status),
       )
-      .map((item, i): TodoItem => ({
-        id: typeof item.id === 'string' ? item.id : `_idx:${i}`,
-        content: item.content,
-        status: item.status,
-      }));
+      .map(
+        (item, i): TodoItem => ({
+          id: typeof item.id === 'string' ? item.id : `_idx:${i}`,
+          content: item.content,
+          status: item.status,
+        }),
+      );
   } catch {
     return [];
   }

@@ -10,6 +10,8 @@ const SESSION_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_PAYLOAD = 16_384;
 
+// 1.5.17 stores a serialized CortexStep, not a JSON record. Never search
+// the entire payload: sibling fields include prose, headers and a stack.
 function field(
   bytes: Uint8Array,
   wanted: number,
@@ -112,6 +114,7 @@ export async function readAntigravityTurnVerification(
         .get(MAX_PAYLOAD);
       if (!row || !isUint8Array(row.meta) || !isUint8Array(row.payload))
         return undefined;
+      // Metadata field 1 is the step's creation Timestamp (seconds, nanos).
       const timestamp = message(row.meta, 1);
       if (!timestamp) return undefined;
       const seconds = field(timestamp, 1);
@@ -123,6 +126,8 @@ export async function readAntigravityTurnVerification(
       )
         return undefined;
       const ms = seconds * 1000 + Math.floor(nanos / 1e6);
+      // Date.now() is rounded to milliseconds. A record in the starting
+      // millisecond could precede this prompt.
       if (ms <= started || ms > ended) return undefined;
       const body = message(message(message(row.payload, 24), 3), 5);
       return body ? verification(body) : undefined;
@@ -130,6 +135,8 @@ export async function readAntigravityTurnVerification(
       db.close();
     }
   } catch {
+    // Optional, provider-owned format. Missing, busy or unrecognized data
+    // cannot turn streamed assistant content into an account action.
     return undefined;
   }
 }

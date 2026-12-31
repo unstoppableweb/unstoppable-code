@@ -19,6 +19,11 @@ import { designerAgentHarness } from '@/lib/designerAgentHarness';
 import { DesignerModelChoice } from './DesignerModelChoice';
 import { KeyValueEditor } from './shared/KeyValueEditor';
 
+/**
+ * Setup for an action whose inputs are plain values in the desktop Designer
+ * (CAN-7836 phase 05): the shared form for its spec, with the desktop model
+ * picker and today's key/value editor for More inputs.
+ */
 export function DesignerActionSetup({
   spec,
   pipeline,
@@ -31,15 +36,20 @@ export function DesignerActionSetup({
 }: {
   readonly spec: ActionSetupSpec;
   readonly pipeline: Pipeline;
+  /** The step being set up, as it is now: drafts belong to it. */
   readonly step: object;
   readonly inputs: Record<string, PipelineScalar>;
   readonly onInputsChange: (next: Record<string, PipelineScalar>) => void;
   readonly readonly: boolean;
   readonly action: ReactNode;
+  /** The host's own section after the fields (where a workflow runs). */
   readonly extra?: ReactNode;
 }): JSX.Element {
   const [moreError, setMoreError] = useState<string | null>(null);
   const moreErrorId = useId();
+  // What More inputs edits is decided when Setup opens (or the step is
+  // replaced some other way), so a row being edited there stays even once
+  // its value is one a field could show.
   const [opened, setOpened] = useState(() => ({
     step,
     edited: actionSetupEditedInputs(spec, inputs),
@@ -80,6 +90,9 @@ export function DesignerActionSetup({
           <KeyValueEditor
             value={more}
             onChange={(shown) => {
+              // A field's input given a value here the field can't show (an
+              // expression, a method it doesn't list) is taken over by More
+              // inputs: a field sets only what it can show.
               const takenOver = spec.fields
                 .filter(
                   (field) =>
@@ -97,6 +110,7 @@ export function DesignerActionSetup({
                 [...edited].filter((key) => !takenOver.includes(key)),
               );
               const next = mergeMoreInputs(inputs, editable, shown);
+              // Any other input a field edits is set above, never here.
               if (next === null) {
                 setMoreError(
                   'That input is set above. To set it from an expression, enter the expression first.',
@@ -106,12 +120,17 @@ export function DesignerActionSetup({
               const refused = apply(next);
               setMoreError(refused);
               if (refused !== null) return;
+              // A field's input emptied or removed here is the field's
+              // again, so typing into it never hands it back mid-word.
               const regained = spec.fields
                 .filter(
                   (field) =>
                     !edited.has(field.key) &&
+                    // Only once it's emptied or removed here: typing into
+                    // the row keeps it here, whatever it reads as.
                     (next[field.key] === undefined ||
                       String(next[field.key]).trim() === '') &&
+                    // A blank that is itself an override stays here.
                     readActionSetupValue(field, next).kind !== 'held',
                 )
                 .map((field) => field.key);
@@ -134,6 +153,7 @@ export function DesignerActionSetup({
         </Stack>
       )}
       moreInputsCount={Object.keys(more).length}
+      // Ask for input's rows are checked as the executor checks them.
       confirmInputRows={(fields): boolean =>
         validatePauseInputRequest({ fields }) !== undefined
       }

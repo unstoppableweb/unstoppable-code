@@ -15,6 +15,25 @@ import {
   CanopyQueryRetryDirectiveSchema,
 } from '../shared';
 
+/*
+ * Account proxy session attribution (`account-proxy:session-accounts`,
+ * CAN-9912 L6 row 33): which proxy accounts served each chat session's
+ * requests, derived from the proxy's `X-CPA-TRACE-ID` response headers.
+ *
+ * core-daemon holds the bounded in-memory LRU attribution registry and answers
+ * `core.integration.accountProxy.sessionAccounts.list` as the launching
+ * desktop's proven peer. While the loopback broker remains in Electron main
+ * (CAN-6997), main records each proxied response through
+ * `core.integration.accountProxy.sessionAccounts.record`; once the broker
+ * moves to core-daemon it writes to the same store directly.
+ *
+ * Only non-secret attribution metadata crosses this boundary (session key,
+ * connection id, account authIndex, display label, provider name, request
+ * count and current-account flag). No management key, client key, token or
+ * host path is ever sent or stored here.
+ */
+
+/** Only the launching desktop's proven peer holds it. */
 export const CORE_INTEGRATION_ACCOUNT_PROXY_SESSION_ACCOUNTS_GRANTS = {
   host: 'core.integration.accountProxy.sessionAccounts.host',
 } as const;
@@ -28,6 +47,7 @@ const POSITIVE_COUNT = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const RECORD_INCREMENT_MAX = 1_000_000;
 export const CORE_INTEGRATION_ACCOUNT_PROXY_MAX_SESSION_ACCOUNTS = 512;
 
+/** One proxy account that served requests for a chat session. */
 export const CoreIntegrationAccountProxySessionAccountSchema = z.strictObject({
   connectionId: CONNECTION_ID,
   authIndex: AUTH_INDEX,
@@ -51,6 +71,7 @@ export type CoreIntegrationAccountProxySessionAccountsListParams = z.output<
 
 export const CoreIntegrationAccountProxySessionAccountsListResultSchema =
   z.strictObject({
+    /** Identifies this daemon store instance; changes after a daemon restart. */
     storeInstanceId: z.string().uuid(),
     accounts: z
       .array(CoreIntegrationAccountProxySessionAccountSchema)
@@ -60,6 +81,7 @@ export type CoreIntegrationAccountProxySessionAccountsListResult = z.output<
   typeof CoreIntegrationAccountProxySessionAccountsListResultSchema
 >;
 
+/** One proxy account entry in an atomic whole-session snapshot replacement. */
 export const CoreIntegrationAccountProxySessionSnapshotAccountSchema =
   z.strictObject({
     authIndex: AUTH_INDEX,
@@ -79,13 +101,27 @@ export const CoreIntegrationAccountProxySessionAccountsRecordParamsSchema = z
     authIndex: AUTH_INDEX.optional(),
     label: LABEL.nullable().optional(),
     provider: PROVIDER.nullable().optional(),
+    /**
+     * Whether this response updates the session's current account (default
+     * true). Token counts and failed attempts pass false so they increment
+     * request counts without changing `current`.
+     */
     movesChat: z.boolean().optional(),
+    /** Request increment to add (default 1) for a single-response record. */
     requests: z.number().int().positive().max(RECORD_INCREMENT_MAX).optional(),
+    /**
+     * Atomically replaces the entire stored account map for `sessionId` in one
+     * instruction (used when replaying a session snapshot after a daemon
+     * restart or missed background record). Mutually exclusive with single
+     * response fields (`authIndex`, `label`, `provider`, `movesChat`,
+     * `requests`).
+     */
     replaceAccounts: z
       .array(CoreIntegrationAccountProxySessionSnapshotAccountSchema)
       .min(1)
       .max(CORE_INTEGRATION_ACCOUNT_PROXY_MAX_SESSION_ACCOUNTS)
       .optional(),
+    /** Optional monotonic publisher sequence for retry deduplication. */
     publisherId: z.string().uuid().optional(),
     seq: POSITIVE_COUNT.optional(),
     _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),

@@ -26,10 +26,16 @@ interface InvocableDetailsModalProps {
   target: InvocableMentionTarget;
   content: InvocableMentionContent | null;
   loading: boolean;
+  /** Document of the element that opened the details (a pop-out's own). */
   ownerDocument: Document;
   onClose: () => void;
 }
 
+/**
+ * The details dialog a skill or command mention opens. When the item (or the
+ * plugin that owns it) can be shared, the header carries the common Share
+ * action and, once shared, who it is shared with.
+ */
 export function InvocableDetailsModal({
   target,
   content,
@@ -61,6 +67,8 @@ export function InvocableDetailsModal({
 
   const handleShare = (): void => {
     if (!shareTarget) return;
+    // One modal at a time: the details dialog (its scrim and focus trap) goes
+    // away before the share dialog is requested.
     onClose();
     requestShare(shareTarget, { source: 'mention_detail', ownerDocument });
   };
@@ -114,6 +122,10 @@ interface InvocableDetailsButtonProps {
   children: ReactNode;
 }
 
+/**
+ * A skill name that opens its details, used by the transcript's
+ * "Using skill" row. Hovering shows nothing; only a click opens the dialog.
+ */
 export function InvocableDetailsButton({
   target,
   children,
@@ -128,7 +140,7 @@ export function InvocableDetailsButton({
         type="button"
         data-testid="using-skill-details"
         aria-label={`Open ${target.label} details`}
-        presentation="ledger-file"
+        presentation="transcript-command-token"
         onClick={() => setOpen(true)}
       >
         {children}

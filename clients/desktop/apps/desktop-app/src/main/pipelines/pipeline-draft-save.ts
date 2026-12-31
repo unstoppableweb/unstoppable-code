@@ -1,3 +1,29 @@
+/**
+ * Draft-scoped save, promotion, receipt replay, and conflict reconciliation
+ * for `saveEditorPipeline` (CAN-8244 phase 02a).
+ *
+ * When a workflow editor save carries `input.draftKey`, this module:
+ * 1. Recovers pending version-7 import receipts and sealed upsert intents
+ *    before inspecting draft state or admitting retries.
+ * 2. Validates the active `draft:<draftKey>` scope and pins ownership to
+ *    `draft:<draftKey>.owner` (failing closed on invalid, retired, or
+ *    cross-owner draft keys).
+ * 3. Handles all three draft states:
+ *    - Case 1 (already promoted): unconditionally rejects every save while
+ *      `interruptedUpsertConflict` is latched; validates identical create/
+ *      import or post-promotion retries against stored `(revision, checksum,
+ *      enabled)` (and rejects checksum-less legacy receipts without rerunning);
+ *      refuses unreconciled post-import payloads (`import_unreconciled`); and
+ *      runs keyed revision-checked updates at `input.expectedRevision ??
+ *      promotedRevision` while keeping `promotedRevision` immutable.
+ *    - Case 2 (unpromoted first save or identical retry): stages
+ *      `StagedDraftWorkflowCreate`, submits keyed `saveUserPipeline` /
+ *      `importRemotePipeline`, and promotes `draft:<draftKey>` -> `user:<id>`.
+ *    - Case 3 (unpromoted with amended payload): reconciles the staged key
+ *      against pending intents and the replay ledger before either promoting
+ *      and delegating to Case 1 or minting a fresh key on definitive
+ *      non-commit.
+ */
 import { randomUUID } from 'node:crypto';
 import {
   CANOPY_OUTCOME_UNKNOWN_MESSAGE,
@@ -69,13 +95,15 @@ import {
   selectedOwnerContext,
   validatePipelineOwnerTargetsOnSave,
 } from './pipeline-owner-policy';
-import type { authorAfterAgentSave } from './pipeline-local-metadata-store';
 import { pipelineResourceContextEnabled } from './resource-lanes';
 import { withWorkflowInstallAuthor } from './workflow-install-provenance';
 import { withPipelineScheduleGuard } from './pipeline-schedule-guard';
 
 const MAX_DRAFT_KEY_LENGTH = 128;
 
+// Serializes draft save recovery, staging, dispatch, and promotion per
+// (owner, draftKey) so concurrent saves on the same draft cannot mint two keys
+// or create duplicate workflows.
 const draftSaveLocks = new Map<string, Promise<void>>();
 
 async function withDraftSaveLock<T>(
@@ -117,9 +145,6 @@ export interface DraftEditorSaveCallbacks {
     name: string,
     provenance?: WorkflowProvenanceAuthor,
   ) => Promise<void>;
-  readonly authorOfSave: (
-    pipelineId?: string,
-  ) => ReturnType<typeof authorAfterAgentSave>;
   readonly withCrudTelemetry: <T>(
     action: 'create' | 'update',
     hasPipelineId: boolean,
@@ -206,6 +231,12 @@ async function hasLegacyChecksumlessReceipt(
   );
 }
 
+/**
+ * Finalizes a committed draft-keyed upsert (first create or post-promotion
+ * update) through the same sealed-intent finalizer used by startup recovery.
+ * Keeps the sealed intent on disk and returns `outcome: 'unknown'` if the
+ * registry receipt or promotion cannot be durably persisted.
+ */
 async function settleCommittedDraftUpsert(params: {
   readonly kind: 'create' | 'update';
   readonly draftKey: string;
@@ -260,6 +291,9 @@ async function settleCommittedDraftUpsert(params: {
     };
   }
 
+  // No sealed intent on disk (e.g. core replayed an already-committed key):
+  // settle from the committed replay receipt, falling back to live state only
+  // when no replay entry exists.
   const registry = getWorkflowChatRegistry();
   const replays = getDesktopCanopyRuntime().pipelineDefinitionReplays;
   const lookup = await replays.getReceipt(
@@ -335,6 +369,13 @@ async function settleCommittedDraftUpsert(params: {
   return null;
 }
 
+/**
+ * Replays a committed draft create/import or post-promotion update only after
+ * an authorized core definition read (re-checking share access and workspace
+ * context) and a write-guarded synchronous revalidation of revision, checksum,
+ * and enabled state so neither revoked shares nor intervening agent writes can
+ * be returned or stamped with person approval.
+ */
 async function replayVerifiedPromotedSave(params: {
   readonly definitionId: string;
   readonly operation: PipelineDefinitionWriteOperation;
@@ -404,6 +445,8 @@ async function replayVerifiedPromotedSave(params: {
       }
       const prefs = await readPreferencesFile();
       const enabled = !prefs.disabledPipelineIds.includes(definitionId);
+      // Re-inspect on disk synchronously after all awaits while holding the
+      // workflow write guard so no intervening revision can be stamped.
       const verified = inspectStoredPipelineDocument(definitionId);
       const verifiedRevision =
         verified.kind === 'stored' ? verified.revision : latestRevision;
@@ -493,6 +536,9 @@ async function handlePromotedDraftSave(params: {
   const live = await readLiveStoredPipelineState(definitionId);
   const latestRevision = live.revision ?? promoted.promotedRevision;
 
+  // 1. Unconditional interrupted-save conflict guard: every save attempt
+  // (regardless of expectedRevision or payload) is blocked until main's
+  // acknowledgeWorkflowDraftReconciliation clears interruptedUpsertConflict.
   if (promoted.interruptedUpsertConflict !== undefined) {
     return {
       success: false,
@@ -514,6 +560,7 @@ async function handlePromotedDraftSave(params: {
   const isImportRequest = remoteDefinitionId !== undefined;
   const expectedRemoteVersion = input.expectedRemoteVersion ?? null;
 
+  // 2. Identical retry of the original staged create or import.
   const isIdenticalCreateRetry =
     promoted.stagedCreate.kind === 'import'
       ? isImportRequest &&
@@ -551,6 +598,8 @@ async function handlePromotedDraftSave(params: {
     });
   }
 
+  // 3. Unreconciled post-import payload (or attempting a fresh import on an
+  // already promoted draft without reconciling first).
   if (
     (promoted.stagedCreate.kind === 'import' &&
       input.expectedRevision === undefined) ||
@@ -570,6 +619,8 @@ async function handlePromotedDraftSave(params: {
     };
   }
 
+  // Legacy retries without a revision can only replay an already committed
+  // receipt. The promotion revision never authorizes a new write.
   const receiptBaseRevision =
     input.expectedRevision ?? promoted.promotedRevision;
   const updateFingerprint = upsertFingerprint(
@@ -645,8 +696,6 @@ async function handlePromotedDraftSave(params: {
     }
     const refusal = await callbacks.checkScheduleRefusal(definitionId, input);
     if (refusal) return refusal;
-    const marker = callbacks.authorOfSave(definitionId);
-    if ('refusal' in marker) return { success: false, error: marker.refusal };
     const saved = await callbacks.withCrudTelemetry('update', true, () =>
       saveUserPipeline(
         {
@@ -660,10 +709,11 @@ async function handlePromotedDraftSave(params: {
             ? {}
             : { rawContent: input.rawContent }),
           idempotencyKey: updateIdempotencyKey,
+          draftKey,
         },
         PIPELINE_DEFINITION_DESKTOP_CALLER,
         {
-          author: marker.author,
+          author: null,
           owner: ownerContext,
           provenance,
           ...(restoreProvenance ? { restoreProvenance } : {}),
@@ -715,6 +765,10 @@ async function handlePromotedDraftSave(params: {
     : result;
 }
 
+/**
+ * Executes a draft-keyed `saveEditorPipeline` save with recovery, staging,
+ * promotion, receipt replay validation, and conflict reconciliation guards.
+ */
 export async function saveDraftEditorPipeline(params: {
   readonly input: PipelineSaveInput & { readonly draftKey: string };
   readonly provenance?: WorkflowProvenanceAuthor;
@@ -765,6 +819,11 @@ export async function saveDraftEditorPipeline(params: {
   const callerOwnerContext = serializeWorkspaceContext(callerOwner);
   return withDraftSaveLock(callerOwnerContext, draftKey, async () => {
     if (!selectionMatches()) return selectionChanged;
+    // Wait for the one-time startup install-journal recovery barrier, then
+    // recover only unresolved committed import receipts and sealed upsert
+    // intents scoped to this (owner, draftKey). Because we hold the per-draft
+    // lock above, no live writer exists for this draft, and live imports or
+    // writes belonging to other drafts are never touched or rolled back.
     try {
       await whenPipelineInstallsRecovered();
     } catch {
@@ -871,6 +930,7 @@ export async function saveDraftEditorPipeline(params: {
     );
     if (!selectionMatches()) return selectionChanged;
 
+    // Case 1: Draft is already promoted.
     if (draftState.kind === 'promoted') {
       return handlePromotedDraftSave({
         draftKey,
@@ -912,6 +972,7 @@ export async function saveDraftEditorPipeline(params: {
 
     let activeStaged: StagedDraftWorkflowCreate;
 
+    // Case 2 & Case 3: Unpromoted draft (staged or fresh).
     if (draftState.kind === 'staged') {
       const staged = draftState.stagedCreate;
       const stagedOp: PipelineDefinitionWriteOperation =
@@ -994,6 +1055,8 @@ export async function saveDraftEditorPipeline(params: {
         });
       }
 
+      // Staged key did not commit. Identical retry reuses staged key; amended
+      // payload mints a fresh key (never reusing createIdempotencyKey).
       if (
         staged.kind === currentKind &&
         staged.requestFingerprint === currentFingerprint
@@ -1077,7 +1140,6 @@ export async function saveDraftEditorPipeline(params: {
         const pendingImport = await findUnresolvedCommittedImport({
           draftKey,
           owner: ownerContext,
-          ignoreUnopenable: true,
         });
         if (pendingImport !== null) {
           await resumeCommittedImportIntent(pendingImport.intentId).catch(
@@ -1087,7 +1149,6 @@ export async function saveDraftEditorPipeline(params: {
             (await findUnresolvedCommittedImport({
               draftKey,
               owner: ownerContext,
-              ignoreUnopenable: true,
             })) !== null
           ) {
             return {
@@ -1185,8 +1246,6 @@ export async function saveDraftEditorPipeline(params: {
       ownerContext,
     );
     if (ownerRefusal !== null) return { success: false, error: ownerRefusal };
-    const marker = callbacks.authorOfSave();
-    if ('refusal' in marker) return { success: false, error: marker.refusal };
 
     const saved = await callbacks.withCrudTelemetry('create', false, () =>
       saveUserPipeline(
@@ -1200,10 +1259,11 @@ export async function saveDraftEditorPipeline(params: {
             : { rawContent: input.rawContent }),
           owner: { owner: ownerContext, agentAuthor: null },
           idempotencyKey: activeStaged.createIdempotencyKey,
+          draftKey,
         },
         PIPELINE_DEFINITION_DESKTOP_CALLER,
         {
-          author: marker.author,
+          author: null,
           owner: ownerContext,
           provenance,
           ...(restoreProvenance ? { restoreProvenance } : {}),

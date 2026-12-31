@@ -45,6 +45,7 @@ import {
   type DelegationTranscriptTarget,
 } from '../transcript-port';
 
+/** Stream descriptor fields read by the metadata-only delegation record reader. */
 export interface DelegationRecordReadStreamState {
   readonly cardState?: CardState | null;
   readonly target: DelegationTranscriptTarget;
@@ -54,6 +55,11 @@ export interface DelegationRecordReadStreamState {
   readonly latestRowTimestamp?: number | null;
 }
 
+/**
+ * Narrow read-only repository seam for stream-backed delegation metadata
+ * resolution. Parent cards come from the stored point-row reader, never the
+ * descriptor overlay; registry access never reads row bodies.
+ */
 export interface DelegationRecordReadPort {
   generation(
     scope: ChatScopeKey,
@@ -759,6 +765,7 @@ class CoreRepositoryDelegationRecordReader implements DelegationRecordReader {
   }
 }
 
+/** Creates a read-only stream-backed delegation record reader over `port`. */
 export function createCoreDelegationRecordReader(
   dependencies: DelegationRecordReaderDependencies,
 ): DelegationRecordReader {

@@ -1,3 +1,24 @@
+// ---------------------------------------------------------------------------
+// Canonical normalization for {@link ChatTabPluginSelections}.
+//
+// Both the renderer and the main process consume this helper so the
+// "Bundles → Collections" migration goes through a single code path. Every
+// load site that touches persisted plugin selections must funnel through
+// `normalizePluginSelections` so legacy `bundleIds` reliably becomes
+// `collectionIds` on output.
+//
+// On persist:
+//   - writes ONLY `collectionIds`
+//   - drops the deprecated `bundleIds` field entirely
+//
+// On read:
+//   - accepts either or both of `collectionIds` and `bundleIds`
+//   - merges + de-duplicates them into the canonical `collectionIds`
+//
+// This module is intentionally framework-free: it is a pure data transform
+// that runs on both Node and the browser without IO.
+// ---------------------------------------------------------------------------
+
 import {
   isTryItCapabilityArray,
   normalizeTryItCapabilities,
@@ -7,7 +28,6 @@ import {
   readSelectionRefOwner,
   selectionRefOwnerKey,
   withSelectionRefOwner,
-  type SelectionRefOwner,
 } from '@canopy/protocol/plugins';
 import type { ChatTabPluginSelections } from '../execution-types';
 import type {
@@ -278,6 +298,25 @@ function normalizeAuthPreferences(value: unknown): McpHttpAuthPreference[] {
   return result;
 }
 
+/**
+ * Single source of truth for migrating persisted / inbound
+ * {@link ChatTabPluginSelections} into the canonical Collections-first shape.
+ *
+ * Accepts arbitrary input (typically a parsed JSON blob or a strongly-typed
+ * selections object) and returns a fresh selections object whose:
+ *
+ *   - `collectionIds` is the de-duplicated union of `input.collectionIds`
+ *     and the legacy `input.bundleIds`. Order follows the input
+ *     (`collectionIds` first, then any legacy ids not already present).
+ *   - `bundleIds` is intentionally absent from the result. Persisters must
+ *     write only the canonical output of this helper.
+ *   - `skillRefs`, `pluginRefs`, `mcpServerRefs`, and
+ *     `mcpHttpAuthPreferences` are each independently sanitized so corrupt
+ *     entries are dropped without breaking the whole selections object.
+ *
+ * The result is deterministic for a given input; callers can rely on it for
+ * stable hashes / equality checks.
+ */
 export function normalizePluginSelections(
   input: unknown,
 ): ChatTabPluginSelections {
@@ -317,6 +356,11 @@ export function normalizePluginSelections(
   return result;
 }
 
+/**
+ * Strict structural guard for persisted or IPC-provided chat plugin
+ * selections. Unlike {@link normalizePluginSelections}, this does not repair
+ * malformed input; callers can use it at trust boundaries before normalizing.
+ */
 export function isChatTabPluginSelections(
   input: unknown,
 ): input is ChatTabPluginSelectionsReadInput {
@@ -355,6 +399,11 @@ export function isChatTabPluginSelections(
   return true;
 }
 
+/**
+ * Convenience helper that returns an empty, canonical
+ * {@link ChatTabPluginSelections} object. Use this anywhere that previously
+ * spelled out `{ bundleIds: [], skillRefs: [], pluginRefs: [] }`.
+ */
 export function emptyPluginSelections(): ChatTabPluginSelections {
   return {
     collectionIds: [],
@@ -363,6 +412,7 @@ export function emptyPluginSelections(): ChatTabPluginSelections {
   };
 }
 
+/** Count concrete selections after applying read-side legacy normalization. */
 export function countPluginSelections(input: unknown): number {
   const selections = normalizePluginSelections(input);
   return (
@@ -372,146 +422,4 @@ export function countPluginSelections(input: unknown): number {
     (selections.unresolvedCapabilities?.length ?? 0) +
     (selections.mcpServerRefs?.length ?? 0)
   );
-}
-
-function withSavedMcpHttpAuthPreferences(
-  next: ChatTabPluginSelections,
-  saved: ChatTabPluginSelections | undefined,
-): ChatTabPluginSelections {
-  if (
-    next.mcpHttpAuthPreferences !== undefined ||
-    !saved?.mcpHttpAuthPreferences?.length
-  )
-    return next;
-  return { ...next, mcpHttpAuthPreferences: saved.mcpHttpAuthPreferences };
-}
-
-function withSavedOwners<R extends { owner?: SelectionRefOwner }>(
-  refs: R[],
-  saved: readonly R[] | undefined,
-  key: (ref: R) => string,
-): R[] {
-  const variants = new Map<string, R[]>();
-  for (const ref of saved ?? [])
-    variants.set(key(ref), [...(variants.get(key(ref)) ?? []), ref]);
-  const seen = new Set<string>();
-  return refs
-    .flatMap((ref) =>
-      ref.owner === undefined ? (variants.get(key(ref)) ?? [ref]) : [ref],
-    )
-    .filter((ref) => {
-      const id = `${key(ref)}\u0000${JSON.stringify(ref.owner ?? null)}`;
-      if (seen.has(id)) return false;
-      seen.add(id);
-      return true;
-    });
-}
-
-export function withSavedRemoteSelectionFields(
-  next: ChatTabPluginSelections,
-  saved: ChatTabPluginSelections | undefined,
-): ChatTabPluginSelections {
-  const merged = withSavedMcpHttpAuthPreferences(next, saved);
-  if (saved === undefined) return merged;
-  return {
-    ...merged,
-    skillRefs: withSavedOwners(
-      merged.skillRefs,
-      saved.skillRefs,
-      (ref) => `${ref.sourceId}\u0000${ref.skillName}`,
-    ),
-    pluginRefs: withSavedOwners(
-      merged.pluginRefs,
-      saved.pluginRefs,
-      (ref) => `${ref.marketplaceId}\u0000${ref.pluginName}`,
-    ),
-    ...(merged.mcpServerRefs === undefined
-      ? {}
-      : {
-          mcpServerRefs: withSavedOwners(
-            merged.mcpServerRefs,
-            saved.mcpServerRefs,
-            (ref) => `${ref.serverId}\u0000${ref.configId}`,
-          ),
-        }),
-    ...(merged.unresolvedCapabilities === undefined &&
-    saved.unresolvedCapabilities?.length
-      ? { unresolvedCapabilities: saved.unresolvedCapabilities }
-      : {}),
-  };
-}
-
-type McpHttpAuthPreferences = ChatTabPluginSelections['mcpHttpAuthPreferences'];
-
-export const DEFERRED_TOOLS_RELOAD_CONTINUATION_TEMPLATE =
-  '<system_instruction>Requested items now enabled, continue the interrupted request.</system_instruction>';
-
-export function mergeChatPluginSelections(
-  base: ChatTabPluginSelections,
-  incoming: ChatTabPluginSelections,
-): ChatTabPluginSelections {
-  const normalizedBase = normalizePluginSelections(base);
-  const normalizedIncoming = normalizePluginSelections(incoming);
-  const join = (left: string, right: string): string =>
-    `${encodeURIComponent(left)}/${encodeURIComponent(right)}`;
-  const skillKey = (r: { sourceId: string; skillName: string }): string =>
-    join(r.sourceId, r.skillName);
-  const pluginKey = (r: {
-    marketplaceId: string;
-    pluginName: string;
-  }): string => join(r.marketplaceId, r.pluginName);
-  const mcpKey = (r: { serverId: string; configId: string }): string =>
-    join(r.serverId, r.configId);
-
-  const collectionIds = unionBy(
-    normalizedBase.collectionIds,
-    normalizedIncoming.collectionIds,
-    (id) => id,
-  );
-  const skillRefs = unionBy(
-    normalizedBase.skillRefs,
-    normalizedIncoming.skillRefs,
-    skillKey,
-  );
-  const pluginRefs = unionBy(
-    normalizedBase.pluginRefs,
-    normalizedIncoming.pluginRefs,
-    pluginKey,
-  );
-  const mcpServerRefs = unionBy(
-    normalizedBase.mcpServerRefs ?? [],
-    normalizedIncoming.mcpServerRefs ?? [],
-    mcpKey,
-  );
-
-  const mcpHttpAuthPreferences: McpHttpAuthPreferences =
-    normalizedBase.mcpHttpAuthPreferences;
-
-  const merged: ChatTabPluginSelections = {
-    collectionIds,
-    skillRefs,
-    pluginRefs,
-  };
-  if (mcpServerRefs.length > 0) {
-    merged.mcpServerRefs = mcpServerRefs;
-  }
-  if (mcpHttpAuthPreferences && mcpHttpAuthPreferences.length > 0) {
-    merged.mcpHttpAuthPreferences = mcpHttpAuthPreferences;
-  }
-  if (normalizedBase.unresolvedCapabilities) {
-    merged.unresolvedCapabilities = normalizedBase.unresolvedCapabilities;
-  }
-  return merged;
-}
-
-function unionBy<T>(base: T[], incoming: T[], key: (item: T) => string): T[] {
-  const seen = new Set<string>(base.map(key));
-  const result = [...base];
-  for (const item of incoming) {
-    const k = key(item);
-    if (seen.has(k)) continue;
-    seen.add(k);
-    result.push(item);
-  }
-  return result;
 }

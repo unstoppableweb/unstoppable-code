@@ -1,10 +1,23 @@
+/**
+ * Each background task's output file in one chat's session, as its own
+ * provider reported it (CAN-8752), so a read names only the task. The file
+ * comes from the launch receipt, a `task_updated` patch or the final
+ * `task_notification`, the last two being the task's own report; a receipt
+ * counts only for the task the provider started for that tool use and only
+ * when it names that task.
+ */
 const MAX_RECORDS = 64;
 const MAX_RECEIPT_CHARS = 4096;
 const RECEIPT =
   /ID: ([A-Za-z0-9](?:[\w.-]*[\w-])?)\)?[^\n]*?Output is being written to:? ((?:[A-Za-z]:\\|\/)[^\n]*)/g;
+/**
+ * The provider's closing sentence, with whatever its current wording adds
+ * after it on the line ("To check interim output, ..."), the last one taken.
+ */
 const CLOSING =
   /^([^\n]*)\s+You will be notified (?:automatically )?when it completes\.?(?:\s[^\n]*)?$/;
 
+/** The path: up to that sentence, or the whole line, less a final period. */
 const receiptPath = (rest: string): string =>
   (CLOSING.exec(rest)?.[1] ?? rest).trimEnd().replace(/\.$/, '');
 
@@ -15,6 +28,11 @@ const text = (value: unknown, key: string): string | undefined => {
   return typeof field === 'string' && field !== '' ? field : undefined;
 };
 
+/**
+ * The first value for a key wins, unless `replace` (a task's own report).
+ * Past the cap, the oldest key that isn't `live` goes first, even the one
+ * just added, so a finished task never displaces a running one.
+ */
 function remember<T>(
   map: Map<string, T>,
   key: string,
@@ -29,6 +47,7 @@ function remember<T>(
   map.delete(keys.find((old) => !live(old)) ?? keys[0]);
 }
 
+/** The last launch receipt in a tool result: its task id and output file. */
 function lastReceipt(block: Record<string, unknown>): [string, string] | null {
   const { content } = block;
   const body = Array.isArray(content)
@@ -44,12 +63,15 @@ function lastReceipt(block: Record<string, unknown>): [string, string] | null {
 
 export class TaskOutputRecords {
   private readonly byTask = new Map<string, string>();
+  /** Receipts whose task the provider hasn't started yet, by tool use. */
   private readonly byToolUse = new Map<string, [string, string]>();
 
+  /** The recorded output file of one task. */
   get(taskId: string): string | undefined {
     return this.byTask.get(taskId);
   }
 
+  /** Notes one provider event, after the session's live tasks took it. */
   note(
     data: unknown,
     backgroundTaskOf: (toolUseId: string) => string | undefined,

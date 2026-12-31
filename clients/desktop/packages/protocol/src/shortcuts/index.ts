@@ -1,5 +1,19 @@
+/**
+ * Strict, environment-neutral handling of Electron accelerator strings for
+ * the user-configurable OS-level focus shortcut (CAN-1963).
+ *
+ * Electron's own parser is permissive: `globalShortcut.register('Bogus+Q')`
+ * silently registers a bare `Q`, and chords the OS reserves (⌘Space, ⌘Tab,
+ * ⌘⇧4) "register" successfully but never fire. Everything the app saves,
+ * displays, or hands to Electron therefore goes through this module first.
+ *
+ * The primary platform modifier is always stored as `CommandOrControl` so a
+ * saved value reads the same on every platform and matches the default.
+ */
+
 export type ShortcutPlatform = 'darwin' | 'win32' | 'linux';
 
+/** Collapses a Node `process.platform` value onto the three shortcut platforms. */
 export function toShortcutPlatform(platform: string): ShortcutPlatform {
   if (platform === 'darwin') return 'darwin';
   if (platform === 'win32') return 'win32';
@@ -17,6 +31,7 @@ export type AcceleratorModifier =
   | 'Shift'
   | 'Super';
 
+/** Canonical output order for modifiers. */
 const MODIFIER_ORDER: readonly AcceleratorModifier[] = [
   'CommandOrControl',
   'Command',
@@ -74,6 +89,7 @@ const PUNCTUATION_KEYS: ReadonlySet<string> = new Set([
   '/',
 ]);
 
+/** `KeyboardEvent.code` → canonical accelerator key. */
 const CODE_TO_KEY: Readonly<Record<string, string>> = {
   Space: 'Space',
   Tab: 'Tab',
@@ -120,6 +136,12 @@ function normalizeKeyToken(token: string): string | null {
   return NAMED_KEYS[trimmed.toLowerCase()] ?? null;
 }
 
+/**
+ * Parses an accelerator string into canonical modifiers plus one key.
+ * Returns `null` for anything Electron would silently mangle: unknown
+ * tokens, duplicate modifiers, a missing key, or a modifier-only chord.
+ * Accepts `unknown` because persisted preference values reach it untyped.
+ */
 export function parseAccelerator(value: unknown): ParsedAccelerator | null {
   if (typeof value !== 'string') return null;
   const tokens = value.split('+').map((token) => token.trim());
@@ -146,6 +168,7 @@ export function formatAccelerator(parsed: ParsedAccelerator): string {
   return [...parsed.modifiers, parsed.key].join('+');
 }
 
+/** Canonical form of `value`, or `null` when it does not parse. */
 export function normalizeAccelerator(value: unknown): string | null {
   const parsed = parseAccelerator(value);
   return parsed === null ? null : formatAccelerator(parsed);
@@ -170,6 +193,12 @@ function keyFromEventCode(code: string): string | null {
   return CODE_TO_KEY[code] ?? null;
 }
 
+/**
+ * Builds the accelerator a keydown represents, keyed on the PHYSICAL key
+ * (`event.code`) so macOS Option composition (⌥O → `ø` in `event.key`) does
+ * not change the binding. Returns `null` for modifier-only presses and keys
+ * the accelerator grammar does not cover.
+ */
 export function acceleratorFromKeyboardEvent(
   event: AcceleratorKeyboardEventLike,
   platform: ShortcutPlatform,
@@ -194,6 +223,12 @@ export function acceleratorFromKeyboardEvent(
 
 type ResolvedModifier = 'Command' | 'Control' | 'Alt' | 'Shift' | 'Super';
 
+/**
+ * Collapses `CommandOrControl` onto the platform's real modifier, and `Super`
+ * onto `Command` on macOS, where Electron treats the two as the same key (the
+ * display layer already renders both as ⌘). Without that collapse `Super+C`
+ * would slip past the ⌘C reservation.
+ */
 function resolveModifiers(
   modifiers: readonly AcceleratorModifier[],
   platform: ShortcutPlatform,
@@ -227,6 +262,7 @@ const OTHER_LABELS: Readonly<Record<ResolvedModifier, string>> = {
   Command: 'Cmd',
 };
 
+/** Display order mirrors the in-app shortcut table (`⌘⇧K`, `Ctrl Alt ←`). */
 const MAC_DISPLAY_ORDER: readonly ResolvedModifier[] = [
   'Control',
   'Command',
@@ -264,6 +300,13 @@ const OTHER_KEY_LABELS: Readonly<Record<string, string>> = {
   Escape: 'Esc',
 };
 
+/**
+ * Platform display string in the shape `Kbd` / `splitShortcutKeys`
+ * expect: a spaceless glyph run on macOS (`⌘⇧O`) and space-separated words
+ * elsewhere (`Ctrl Shift O`). A macOS key label longer than one glyph
+ * (`F5`, `Space`) is space-separated too, because `splitShortcutKeys` splits
+ * a spaceless string per character.
+ */
 export function formatAcceleratorForDisplay(
   accelerator: string,
   platform: ShortcutPlatform,
@@ -298,6 +341,14 @@ export type GlobalShortcutValidation =
   | { ok: true; accelerator: string }
   | { ok: false; reason: GlobalShortcutValidationFailure };
 
+/**
+ * Chords the OS handles before any application sees them. Electron reports
+ * these as registered, so they must be refused up front. Written with
+ * `CommandOrControl` where the chord is the platform-primary modifier so the
+ * comparison resolves the same way user input does. `RESERVED_EVERYWHERE`
+ * below adds the editing chords that are not OS-owned but would break every
+ * other application.
+ */
 const RESERVED_BY_PLATFORM: Readonly<
   Record<ShortcutPlatform, readonly string[]>
 > = {
@@ -317,11 +368,23 @@ const RESERVED_BY_PLATFORM: Readonly<
     'CommandOrControl+Shift+5',
     'CommandOrControl+Alt+Escape',
     'CommandOrControl+Control+F',
+    // Mission Control, App Exposé, and Spaces switching.
     'Control+Up',
     'Control+Down',
     'Control+Left',
     'Control+Right',
+    // Application-menu accelerator (Settings). Unreachable via the recorder,
+    // but a hand-edited preferences file must not claim it.
     'CommandOrControl+,',
+    // Control-modifier chords are not the primary modifier on macOS, so the
+    // everywhere-list does not cover them, yet the recorder produces
+    // `Control+C` from a real Ctrl+C press. ⌃C is SIGINT in every terminal,
+    // ⌃D ends input, ⌃Z suspends, ⌃Space switches input sources or triggers
+    // autocomplete, and the rest are the standard Cocoa text bindings
+    // (`StandardKeyBinding.dict`) that every macOS text field honours:
+    // ⌃A/⌃E line ends, ⌃B/⌃F characters, ⌃N/⌃P lines, ⌃H delete, ⌃K/⌃U/⌃W
+    // kill, ⌃Y yank, ⌃T transpose, ⌃O insert newline, ⌃V page down, ⌃L
+    // centre selection.
     'Control+A',
     'Control+B',
     'Control+C',
@@ -350,7 +413,12 @@ const RESERVED_BY_PLATFORM: Readonly<
     'Alt+Shift+Tab',
     'Alt+Escape',
     'Alt+F4',
+    // The window system menu; unlike most Super chords, Electron would
+    // register it and claim it application-wide.
     'Alt+Space',
+    // Shell-owned Windows key chords: lock, desktop, task view, Action
+    // Center, Explorer, Game Bar, Settings, Project, Run, Search, and the
+    // power-user menu. The shell takes them before any window sees the key.
     'Super+L',
     'Super+D',
     'Super+Tab',
@@ -373,6 +441,12 @@ const RESERVED_BY_PLATFORM: Readonly<
   ],
 };
 
+/**
+ * Standard editing chords every application relies on. Electron would register
+ * them, and nothing else would warn: claiming ⌘C system-wide breaks copy in
+ * every other app, and recovery means returning here to change the chord. So
+ * they are reserved on every platform (`CommandOrControl` resolves per OS).
+ */
 const RESERVED_EVERYWHERE: readonly string[] = [
   'CommandOrControl+A',
   'CommandOrControl+C',
@@ -383,6 +457,8 @@ const RESERVED_EVERYWHERE: readonly string[] = [
   'CommandOrControl+Y',
   'CommandOrControl+S',
   'CommandOrControl+F',
+  // Window and document chords: claiming ⌘W system-wide stops the user
+  // closing a tab or window in any other application.
   'CommandOrControl+W',
   'CommandOrControl+P',
   'CommandOrControl+N',
@@ -415,6 +491,12 @@ function isReserved(
 
 type ParsedGlobalShortcut = NonNullable<ReturnType<typeof parseAccelerator>>;
 
+/**
+ * Drop modifiers that duplicate `CommandOrControl` on this platform
+ * (`Command` and `Super` on macOS, `Control` elsewhere) so the saved,
+ * displayed, and bound chords agree. Only a hand-edited preferences file can
+ * spell such a chord; the recorder never emits one.
+ */
 function collapseRedundantModifiers(
   parsed: ParsedGlobalShortcut,
   platform: ShortcutPlatform,
@@ -430,12 +512,24 @@ function collapseRedundantModifiers(
     : { ...parsed, modifiers };
 }
 
+/**
+ * Whether a chord may be registered system-wide: it must parse, it must not
+ * be an OS-reserved chord, and it must carry a modifier other than Shift.
+ * That rule covers function keys too: a bare F5 would never intercept
+ * typing, but it would swallow browser refresh, IDE run, and every other
+ * single-key binding in every application. On macOS `Alt` (⌥) does not
+ * satisfy it either: ⌥+key is the special-character layer (⌥e→´, ⌥o→ø,
+ * ⌥Space→NBSP), so a bare ⌥ chord would intercept typing everywhere.
+ */
 export function validateGlobalShortcut(
   accelerator: unknown,
   platform: ShortcutPlatform,
 ): GlobalShortcutValidation {
   const raw = parseAccelerator(accelerator);
   if (raw === null) return { ok: false, reason: 'invalid' };
+  // Electron ignores `Command` outside macOS, so such a chord parses but can
+  // never fire; saving it would leave the status waiting for a press that
+  // cannot come.
   if (platform !== 'darwin' && raw.modifiers.includes('Command')) {
     return { ok: false, reason: 'invalid' };
   }
@@ -451,6 +545,7 @@ export function validateGlobalShortcut(
   return { ok: true, accelerator: formatAccelerator(parsed) };
 }
 
+/** Identity of the physical chord, shared by authoritative and UI conflicts. */
 export function acceleratorSignature(
   accelerator: string,
   platform: ShortcutPlatform,

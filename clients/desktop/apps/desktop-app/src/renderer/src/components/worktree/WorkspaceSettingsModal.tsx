@@ -12,7 +12,6 @@ import {
   Surface,
   clearProjectAppearance,
 } from '@canopy/ui-shared/components';
-import { projectDeletionWarning } from '@canopy/ui-shared/lib/project-deletion-discard-copy';
 import { resolveHookComposerContext } from '@/lib/configurationComposerTargets';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import {
@@ -65,7 +64,6 @@ import {
 } from '@canopy/execution-engine/plugin-refs';
 import { getDefaultWorkspaceClaudeMd } from '@canopy/desktop-shared/constants/workspace-templates';
 import { EMPTY_SELECTIONS, normalizeSelections } from '@/lib/pluginSelections';
-import { canSubmitProjectSourceDraft } from '@/lib/projectSettingsModalState';
 import {
   DEFAULT_AUTO_ARCHIVE_DAYS,
   DEFAULT_ARCHIVE_RETENTION_DAYS,
@@ -79,7 +77,6 @@ import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
   extractIpcErrorMessage,
-  projectDeletionRefusalMessage,
   detailsFor,
   failureDetails,
   type FailureDetails,
@@ -103,7 +100,6 @@ import {
   type EditableScript,
   type EditableScripts,
 } from '@/lib/editableScripts';
-import { isFinishedByProjectDeletion } from '@/lib/worktreeRemovalAdmission';
 import { useProjectsStore, TeardownFailedError } from '@/stores/projectsStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useChatSidebarStore } from '@/stores/chatSidebarStore';
@@ -175,11 +171,8 @@ import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { WorkspaceReadinessRecommendations } from './WorkspaceReadinessRecommendations';
 import { resolveWorkspaceReadinessWorktreeId } from '@/lib/workspaceReadinessLauncher';
 import { worktreeNameForId } from '@/lib/worktreeNameForId';
-import { ProjectIssueTrackerSetting } from '../settings/issue-tracker/ProjectIssueTrackerSetting';
-import { useProjectIssueTrackerDraft } from '../settings/issue-tracker/useProjectIssueTrackerDraft';
 import { CodeStartPageSettings } from '../settings/start-page/CodeStartPageSettings';
 import type { StartPageSettingsIntent } from '@/stores/navigationStore';
-import { removePromptStashesForProject } from '@/lib/promptStashStorage';
 
 type AddRepoStep = 'list' | 'add-repo';
 type AddRepoMode = 'existing' | 'browse' | 'remote';
@@ -225,6 +218,7 @@ const tabs: {
     label: 'Instructions',
   },
   { id: 'plugins', label: 'Plugins', icon: <PluginsIcon /> },
+  // Organization projects only (CAN-6239); see `visibleTabs`.
   { id: 'shared-setup', label: 'Shared setup', icon: <SkillIcon /> },
   { id: 'environment', label: 'Environment' },
   { id: 'start-page', label: 'Start page' },
@@ -266,12 +260,19 @@ function serializeScripts(scripts: EditableScripts): string {
   return serializeEditableScriptsForSettings(toScriptInputMap(scripts));
 }
 
+/**
+ * Stable serializer for `ShareablePluginRef[]` arrays. Sorts canonical keys
+ * before joining so two arrays with the same refs (in any order) compare
+ * equal — used to drive the source-controlled plugin dirty-flag.
+ */
 function serializeShareablePluginRefs(refs: ShareablePluginRef[]): string {
   const keys: string[] = [];
   for (const ref of refs) {
     try {
       keys.push(getShareablePluginRefKey(ref));
-    } catch {}
+    } catch {
+      // Malformed refs cannot round-trip; ignore them in the comparison.
+    }
   }
   keys.sort();
   return keys.join('|');
@@ -306,6 +307,7 @@ function getWorkspaceRootScriptPlaceholder(
 
 const noop = (): void => undefined;
 
+/** Sample setup scripts the loading skeleton lays out as the script editors. */
 const SAMPLE_SOURCE_SCRIPTS = [
   {
     label: 'Before setup',
@@ -319,8 +321,13 @@ const SAMPLE_SOURCE_SCRIPTS = [
   },
 ] as const;
 
+/** Sample timeout the skeleton's script editors show. */
 const SAMPLE_SCRIPT_TIMEOUT_SECONDS = 300;
 
+/**
+ * The source-controlled scripts while canopy.json loads: the "Project root"
+ * box and its script editors, rendered from sample scripts.
+ */
 function SourceScriptsSkeleton(): JSX.Element {
   return (
     <DelayedLoadingPlaceholder slowNote="Still loading scripts…">
@@ -351,6 +358,11 @@ function SourceScriptsSkeleton(): JSX.Element {
   );
 }
 
+/**
+ * The source-controlled hooks while canopy.json loads: the "Project root"
+ * box and the add-action form the hook editor opens with, built from the
+ * same field primitives (the editor itself needs live chat context).
+ */
 function SourceHooksSkeleton(): JSX.Element {
   return (
     <DelayedLoadingPlaceholder slowNote="Still loading hooks…">
@@ -394,6 +406,11 @@ function SourceHooksSkeleton(): JSX.Element {
   );
 }
 
+/**
+ * The source-controlled plugin recommendations while canopy.json loads: the
+ * selector's helper line. The plugin table below it keeps its own loading
+ * state once the selector mounts.
+ */
 function SourcePluginsSkeleton({
   helperText,
 }: {
@@ -415,6 +432,9 @@ function SourcePluginsSkeleton({
 const SOURCE_PLUGINS_HELPER_TEXT =
   'These recommendations are saved to canopy.json. They are offered when worktrees or scoped child-repo chats are created, but they do not change local chat defaults until a user applies them.';
 
+// The default folder belongs to the desktop, independent of the project.
+// Keep a single IPC request across picker closes and modal remounts. Only
+// the open pickers consume its result, and a later retry always scans anew.
 let defaultRepoScan: Promise<RepoSelection[]> | undefined;
 
 function scanDefaultRepos(): Promise<RepoSelection[]> {
@@ -442,17 +462,12 @@ export function WorkspaceSettingsModal({
   const projects = useProjectsStore((state) => state.projects);
   const removeProject = useProjectsStore((state) => state.removeProject);
   const archiveWorktree = useProjectsStore((state) => state.archiveWorktree);
-  const reconcileArchivedWorktree = useProjectsStore(
-    (state) => state.reconcileArchivedWorktree,
-  );
   const forceArchiveWorktree = useProjectsStore(
     (state) => state.forceArchiveWorktree,
   );
   const loadProjects = useProjectsStore((state) => state.loadProjects);
   const privateMemory = usePrivateMemoryDraft(workspace);
   const resetPrivateMemory = privateMemory.reset;
-  const issueTracker = useProjectIssueTrackerDraft(workspace);
-  const resetIssueTracker = issueTracker.reset;
   const hasActiveWorktrees = useChatSidebarStore((state) =>
     workspace.worktrees.some((wt) => {
       const wc = state.worktrees[`${workspace.id}/${wt.uuid}`];
@@ -486,6 +501,8 @@ export function WorkspaceSettingsModal({
       : null,
   );
 
+  // Insert the Code Graph tab before Danger without mutating the shared base
+  // tab list.
   const showsSharedSetup = useShowsProjectSharedSetup(workspace.owner);
   const visibleTabs = useMemo(() => {
     const enabledTabs = tabs.filter(
@@ -542,12 +559,17 @@ export function WorkspaceSettingsModal({
     destinationDir: string;
     reusablePath: string;
   } | null>(null);
+  // An organization's project refuses a chosen folder or URL here, beside
+  // its tab, instead of staging it (CAN-3546).
   const [addRepoRefusal, setAddRepoRefusal] = useState('');
   const githubPermissions = useGitHubPermissions('any');
   const canListGithubRepos = githubPermissions?.canListRepos === true;
   const isTemporaryWorkspace = workspace.temporary === true;
   const [claudeMd, setClaudeMd] = useState('');
   const [loadedClaudeMd, setLoadedClaudeMd] = useState('');
+  // CAN-1207: instructions must not become editable or saveable until their
+  // initial read succeeds. A pending or failed read could otherwise overwrite
+  // the real file with the blank draft.
   const [claudeMdLoadState, setClaudeMdLoadState] =
     useState<ClaudeMdLoadState>('loading');
   const [claudeMdRetrying, setClaudeMdRetrying] = useState(false);
@@ -562,6 +584,7 @@ export function WorkspaceSettingsModal({
   const [isSaving, setIsSaving] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  // A discard confirmation outlives this modal; its retry runs only here.
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -578,6 +601,7 @@ export function WorkspaceSettingsModal({
   const [newWorkspaceScript, setNewWorkspaceScript] = useState<{
     name: string;
     command: string;
+    // Tri-state matching the `EditableScript.timeoutSeconds` contract.
     timeoutSeconds: number | null | undefined;
     devServerPatterns: EditableDevServerPattern[] | undefined;
     shell: CommandShellDefinition | undefined;
@@ -603,6 +627,8 @@ export function WorkspaceSettingsModal({
       }
     >
   >({});
+  // Map of "validity scope id" → array of offending row ids; aggregated to a
+  // single `hasInvalidDevServerPatterns` boolean below.
   const [devServerPatternsInvalidRows, setDevServerPatternsInvalidRows] =
     useState<Record<string, string[]>>({});
   const [collapsedRepoScripts, setCollapsedRepoScripts] = useState<Set<string>>(
@@ -614,9 +640,6 @@ export function WorkspaceSettingsModal({
   const [teardownError, setTeardownError] =
     useState<TeardownFailedError | null>(null);
   const [isTeardownRetrying, setIsTeardownRetrying] = useState(false);
-  const [teardownFinishWithProject, setTeardownFinishWithProject] = useState<
-    readonly string[]
-  >([]);
   const [isConverting, setIsConverting] = useState(false);
   const [confirmingConvertToSingle, setConfirmingConvertToSingle] =
     useState(false);
@@ -640,6 +663,7 @@ export function WorkspaceSettingsModal({
   const [pendingAutoArchiveDeleteBranch, setPendingAutoArchiveDeleteBranch] =
     useState(workspace.autoArchiveDeleteBranch === true);
   const defaultScriptTimeoutSeconds = useDefaultScriptTimeoutSeconds(isOpen);
+  // Worktree selector for source-controlled view
   const [blockedHookScopes, setBlockedHookScopes] = useState<
     Record<string, boolean>
   >({});
@@ -695,10 +719,6 @@ export function WorkspaceSettingsModal({
     worktreeId: sourceInspectWorktreeId,
     fallbackErrorMessage: 'Failed to load source-controlled settings.',
   });
-  const sourceSettingsReady = canSubmitProjectSourceDraft(
-    hasLoadedWorkspaceSettingsData,
-    healthData,
-  );
   const [addToWorktreeFeedback, setAddToWorktreeFeedback] =
     useState<AddToWorktreeFeedback>({ phase: 'idle' });
   const [worktreeDropdownOpen, setWorktreeDropdownOpen] = useState(false);
@@ -742,6 +762,8 @@ export function WorkspaceSettingsModal({
   });
   const alwaysShowDirty =
     pendingAlwaysShow !== (workspace.alwaysShow !== false);
+  // Dirty compares effective always-on deletion retention. A never-set
+  // workspace left at the 7-day default stays clean.
   const archiveRetentionDirty = isArchiveRetentionDraftDirty(
     'multi-repo',
     workspace.archiveRetentionDays,
@@ -825,7 +847,6 @@ export function WorkspaceSettingsModal({
     archiveRetentionDirty ||
     autoArchiveDirty ||
     privateMemory.dirty ||
-    issueTracker.dirty ||
     pendingAdds.some((a) => isTemporaryWorkspace || !a.addToSourceControl) ||
     localOnlyPendingRemoveIds.length > 0 ||
     workspaceScriptsDirty ||
@@ -941,6 +962,9 @@ export function WorkspaceSettingsModal({
       setLoadedClaudeMd(content);
       setClaudeMdLoadState('ready');
     } catch {
+      // The main process returns '' only for a missing file and rejects on
+      // every other read error. Keep the editor empty but mark it failed so
+      // neither the local save nor the source-change apply can write it back.
       setClaudeMd('');
       setLoadedClaudeMd('');
       setClaudeMdLoadState('failed');
@@ -954,9 +978,9 @@ export function WorkspaceSettingsModal({
     });
   }, [loadInstructions]);
 
+  // Reset state when modal opens/closes
   useEffect(() => {
     resetPrivateMemory();
-    resetIssueTracker();
     if (!isOpen) {
       setAddStep('list');
       setRemoteSource('url');
@@ -1008,6 +1032,9 @@ export function WorkspaceSettingsModal({
       setAttachRemoteUrl('');
       setTeardownError(null);
       setClaudeMdLoadState('loading');
+      // hasLoadedWorkspaceSettingsData / workspaceSettingsLoadError are owned
+      // by useWorkspaceSettingsData and reset automatically when the load
+      // effect re-runs on isOpen / workspaceId / worktreeId changes.
       setHealthData(null);
       setExistingRepoSourceControlState({});
       setIsConverting(false);
@@ -1046,6 +1073,7 @@ export function WorkspaceSettingsModal({
     );
     setWorkspaceScripts(createEditableScripts(workspace.scripts));
 
+    // Initialize repo scripts from workspace config
     const scripts: Record<string, EditableScripts> = {};
     const collapsed = new Set<string>();
     for (const repo of workspace.repos) {
@@ -1075,9 +1103,12 @@ export function WorkspaceSettingsModal({
     setHookEditMode(
       !isTemporaryWorkspace && driftWorktreeId ? 'source' : 'local',
     );
+    setSourceWorkspaceHooks({});
+    setSourceRepoHooks({});
     setPluginEditMode(
       !isTemporaryWorkspace && driftWorktreeId ? 'source' : 'local',
     );
+    setSourcePlugins([]);
 
     const load = async (): Promise<void> => {
       try {
@@ -1100,16 +1131,13 @@ export function WorkspaceSettingsModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- Intentionally only re-initialize drafts on modal open or workspace.id change, not on every prop update
   }, [initialTab, isOpen, workspace.id]);
 
-  useEffect(() => {
-    setSourceWorkspaceHooks({});
-    setSourceRepoHooks({});
-    setSourcePlugins([]);
-  }, [isOpen, workspace.id]);
-
+  // Clear the reuse/clone prompt when the user changes inputs so they are
+  // not acting on stale probe data.
   useEffect(() => {
     setReuseClonePrompt(null);
   }, [remoteUrl, destinationDir, selectedGithubRepoFullName, addMode]);
 
+  // Load default clone directory when switching to remote mode
   useEffect(() => {
     if (
       !isOpen ||
@@ -1128,7 +1156,9 @@ export function WorkspaceSettingsModal({
         if (!canceled) {
           setDestinationDir(defaultDir);
         }
-      } catch {}
+      } catch {
+        // Silently ignore — user can browse manually
+      }
     };
 
     void loadDefaultCloneDir();
@@ -1138,6 +1168,8 @@ export function WorkspaceSettingsModal({
     };
   }, [isOpen, addStep, addMode, destinationDir]);
 
+  // Load repos in the default location whenever the add-repo flow is opened
+  // so they can be merged into the "Existing" list.
   useEffect(() => {
     if (!isOpen || addStep !== 'add-repo') {
       return;
@@ -1195,6 +1227,7 @@ export function WorkspaceSettingsModal({
     setRemoteSourceManuallySelected(true);
   }, []);
 
+  // Auto-select GitHub source when entering remote mode if permissions allow.
   useEffect(() => {
     if (
       !isOpen ||
@@ -1221,6 +1254,7 @@ export function WorkspaceSettingsModal({
     remoteUrl,
   ]);
 
+  // Fetch GitHub repos when remote+github is the active source.
   useEffect(() => {
     if (
       !isOpen ||
@@ -1245,6 +1279,7 @@ export function WorkspaceSettingsModal({
     remoteSource,
   ]);
 
+  // Reset GitHub picker state when leaving remote+github.
   useEffect(() => {
     if (
       !isOpen ||
@@ -1271,6 +1306,8 @@ export function WorkspaceSettingsModal({
     remoteSource,
   ]);
 
+  // If GitHub permissions become unavailable while github source is selected,
+  // fall back to URL.
   useEffect(() => {
     if (
       !isOpen ||
@@ -1307,28 +1344,34 @@ export function WorkspaceSettingsModal({
     );
   }, [githubRepos, selectedGithubRepoFullName]);
 
+  // healthData / hasLoadedWorkspaceSettingsData / workspaceSettingsLoadError
+  // are owned by useWorkspaceSettingsData above.
+
   useEffect(() => {
-    if (!isOpen || !healthData) return;
+    if (!isOpen || !healthData?.manifest) return;
     setSourceWorkspaceScripts(
-      createEditableScripts(healthData.manifest?.scripts),
+      createEditableScripts(healthData.manifest.scripts),
     );
     const sourceRepoMap: Record<string, EditableScripts> = {};
-    for (const repo of healthData.manifest?.repos ?? []) {
+    for (const repo of healthData.manifest.repos ?? []) {
       sourceRepoMap[repo.id] = createEditableScripts(repo.scripts);
     }
     setSourceRepoScripts(sourceRepoMap);
-  }, [isOpen, healthData]);
+  }, [isOpen, healthData?.manifest]);
 
   useEffect(() => {
-    if (!isOpen || !healthData) return;
-    setSourceWorkspaceHooks(createEditableHooks(healthData.manifest?.hooks));
+    if (!isOpen || !healthData?.manifest) return;
+    setSourceWorkspaceHooks(createEditableHooks(healthData.manifest.hooks));
     const sourceRepoHookMap: Record<string, EditableHooks> = {};
-    for (const repo of healthData.manifest?.repos ?? []) {
+    for (const repo of healthData.manifest.repos ?? []) {
       sourceRepoHookMap[repo.id] = createEditableHooks(repo.hooks);
     }
     setSourceRepoHooks(sourceRepoHookMap);
-  }, [isOpen, healthData]);
+  }, [isOpen, healthData?.manifest]);
 
+  // Initialize source-controlled plugin recommendations from the manifest.
+  // Mirrors the scripts/hooks hydration above so the dirty-flag round-trips
+  // after `Add to Worktree` re-fetches `healthData`.
   useEffect(() => {
     if (!isOpen || !healthData) return;
     setSourcePlugins(healthData.manifest?.plugins ?? []);
@@ -1400,6 +1443,7 @@ export function WorkspaceSettingsModal({
     setIsSaving(true);
     setError('');
     try {
+      // Only apply local repo adds (not source-controlled ones)
       for (const add of pendingAdds.filter(
         (a) => isTemporaryWorkspace || !a.addToSourceControl,
       )) {
@@ -1472,15 +1516,19 @@ export function WorkspaceSettingsModal({
           autoArchiveDeleteBranch: pendingAutoArchiveDeleteBranch,
         });
       }
-      const issueTrackerSaved = await issueTracker.save();
-      if (!(await privateMemory.save()) || !issueTrackerSaved) {
+      // Last, so a refusal (the value became organization-managed) keeps
+      // the dialog open on the reloaded value with everything else saved.
+      if (!(await privateMemory.save())) {
         await loadProjects();
         return;
       }
       await loadProjects();
+      // The sidebar shows the added repository; Overview is a Labs page that
+      // is off by default, so there is no page to open (CAN-3678).
       onClose();
     } catch (cause) {
       await loadProjects();
+      // An organization's project may refuse a repository by name (CAN-3546).
       setError(
         cause instanceof Error
           ? extractIpcErrorMessage(cause)
@@ -1494,7 +1542,7 @@ export function WorkspaceSettingsModal({
   const handleAddToWorktree = async (
     target: { mode: 'new' } | { mode: 'existing'; worktreeId: string },
   ): Promise<void> => {
-    if (hookComposerBlocked || !sourceSettingsReady) return;
+    if (hookComposerBlocked) return;
     const clientRequestId =
       window.crypto.randomUUID?.() ??
       `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -1582,17 +1630,6 @@ export function WorkspaceSettingsModal({
       });
       const repoAdds = [...pendingRepoAdds, ...existingRepoAdds];
 
-      const sourceScriptChanges = toScriptInputMap(
-        sourceWorkspaceScripts,
-        healthData?.manifest?.scripts,
-      );
-      const sourceHookChanges = toHookInputMap(
-        sourceWorkspaceHooks,
-        healthData?.manifest?.hooks,
-        false,
-      );
-      const sourceHasManifest = Boolean(healthData?.manifest);
-
       const response = await window.api.applyWorkspaceSourceChanges({
         clientRequestId,
         workspaceId: workspace.id,
@@ -1608,14 +1645,13 @@ export function WorkspaceSettingsModal({
                   worktreeNameOf(worktree),
                 ),
               },
-        claudeMd:
-          claudeMdUnavailable || (target.mode === 'existing' && !claudeMdDirty)
-            ? undefined
-            : claudeMd,
-        workspaceScripts:
-          sourceHasManifest || Object.keys(sourceScriptChanges).length > 0
-            ? sourceScriptChanges
-            : undefined,
+        // An undefined claudeMd leaves the source instruction file untouched;
+        // never send a draft until the initial read succeeds (CAN-1207).
+        claudeMd: claudeMdUnavailable ? undefined : claudeMd,
+        workspaceScripts: toScriptInputMap(
+          sourceWorkspaceScripts,
+          healthData?.manifest?.scripts,
+        ),
         repoScriptChanges: Object.entries(sourceRepoScripts)
           .filter(([repoId]) => manifestRepoIds.has(repoId))
           .map(([repoId, scripts]) => {
@@ -1627,10 +1663,11 @@ export function WorkspaceSettingsModal({
               scripts: toScriptInputMap(scripts, manifestRepo?.scripts),
             };
           }),
-        workspaceHooks:
-          sourceHasManifest || Object.keys(sourceHookChanges).length > 0
-            ? sourceHookChanges
-            : undefined,
+        workspaceHooks: toHookInputMap(
+          sourceWorkspaceHooks,
+          healthData?.manifest?.hooks,
+          false,
+        ),
         repoHookChanges: Object.entries(sourceRepoHooks)
           .filter(([repoId]) => manifestRepoIds.has(repoId))
           .map(([repoId, hooks]) => {
@@ -1642,10 +1679,7 @@ export function WorkspaceSettingsModal({
               hooks: toHookInputMap(hooks, manifestRepo?.hooks, false),
             };
           }),
-        workspacePlugins:
-          sourceHasManifest || sourcePlugins.length > 0
-            ? sourcePlugins
-            : undefined,
+        workspacePlugins: sourcePlugins,
         repoAdds,
         repoRemovals: sourceControlledPendingRemoveIds,
       });
@@ -1681,6 +1715,8 @@ export function WorkspaceSettingsModal({
               .getState()
               .selectWorktree(workspace.id, response.worktreeId);
             void useProjectsStore.getState().refreshDiffStats();
+            // Surface a non-blocking install prompt for any newly authored chat
+            // hook plugins that aren't installed locally yet.
             void useProjectsStore
               .getState()
               .inspectHookChatPluginDependencies(
@@ -1743,10 +1779,12 @@ export function WorkspaceSettingsModal({
 
   const isOrganizationProject = workspace.owner?.type === 'organization';
 
+  // A refusal is about the folder or URL just chosen; choosing again clears it.
   useEffect(() => {
     setAddRepoRefusal('');
   }, [addStep, addMode, remoteSource, remoteUrl, selectedGithubRepoFullName]);
 
+  /** Says why the organization refuses a candidate; `true` when it may be staged. */
   const acceptsOrgRepository = async (
     candidate: OrgRepositoryCandidate,
   ): Promise<boolean> => {
@@ -1760,6 +1798,10 @@ export function WorkspaceSettingsModal({
     setError('');
     setAddRepoRefusal('');
     try {
+      // Adding a repo to an existing multi-repo workspace requires an
+      // actual git repository, so this intentionally omits `allowNonGit`
+      // and rejects non-git folders at browse time instead of only
+      // failing later when the pending add is confirmed.
       const selected = await window.api.browseForRepo();
       if (!selected) return;
       const name =
@@ -1835,6 +1877,7 @@ export function WorkspaceSettingsModal({
     setIsSubmitting(true);
 
     try {
+      // Checked before cloning, so a refused repository is never cloned.
       if (
         !(await acceptsOrgRepository({
           kind: 'remote',
@@ -2019,16 +2062,16 @@ export function WorkspaceSettingsModal({
         </span>
         ...
       </>
-    ) : workspaceSettingsLoadError ? (
-      "Couldn't load settings"
-    ) : !sourceSettingsReady ? (
-      'Loading settings…'
     ) : sourceInspectWorktreeId ? (
       'Add to worktree'
     ) : (
       'Add to new worktree'
     );
 
+  // Resolve cwds for project pipeline discovery in the hook editors. The
+  // workspace-root hook editor uses the selected worktree's root path (or
+  // the source repo path), while each per-repo editor uses the inspected
+  // worktree's repo path (or the repo's configured `repoPath`).
   const [workspaceRootPipelineCwd, setWorkspaceRootPipelineCwd] = useState<
     string | undefined
   >(undefined);
@@ -2090,19 +2133,25 @@ export function WorkspaceSettingsModal({
     sourceInspectWorktreeId,
   ]);
 
+  /**
+   * CAN-5337: a refused deletion offers its discards. The confirmation opens
+   * only when discardable items are all that block it, and then replaces the
+   * refusal shown here; it re-runs this deletion once they are discarded.
+   * A refusal that settles after this modal closed offers nothing: its retry
+   * could not run.
+   */
   const offerDeletionDiscard = (message: string): void => {
     if (!mountedRef.current) return;
     offerProjectDeletionDiscard({
       workspaceId: workspace.id,
       projectName: workspace.name,
       message,
-      retry: (finishWithProject) => {
-        if (mountedRef.current) void handleDeleteWorkspace(finishWithProject);
+      retry: () => {
+        if (mountedRef.current) void handleDeleteWorkspace();
       },
       onOpen: () => setError(''),
       onDeleted: () => {
         clearProjectAppearance(workspace.id);
-        removePromptStashesForProject(workspace.id);
         void removeProject(workspace.id);
         onClose();
         onDelete?.(workspace.id);
@@ -2110,13 +2159,12 @@ export function WorkspaceSettingsModal({
     });
   };
 
-  const handleDeleteWorkspace = async (
-    finishWithProject: readonly string[] = [],
-  ): Promise<void> => {
+  const handleDeleteWorkspace = async (): Promise<void> => {
     setError('');
     setIsDeleting(true);
 
     try {
+      // Read live worktree list from store to avoid re-archiving already-removed worktrees
       const liveWorkspace = useProjectsStore
         .getState()
         .projects.find(
@@ -2131,25 +2179,16 @@ export function WorkspaceSettingsModal({
       );
       if (removalReason !== undefined) {
         setError(removalReason);
-        if (finishWithProject.length === 0) offerDeletionDiscard(removalReason);
+        offerDeletionDiscard(removalReason);
         return;
       }
 
-      const leftToDeletion: string[] = [];
       for (const wt of worktrees) {
-        if (
-          finishWithProject.includes(wt.uuid) ||
-          (await isFinishedByProjectDeletion(workspace.id, wt.uuid))
-        ) {
-          leftToDeletion.push(wt.uuid);
-          continue;
-        }
         try {
           await archiveWorktree(workspace.id, wt.uuid);
         } catch (err) {
           if (err instanceof TeardownFailedError) {
             setTeardownError(err);
-            setTeardownFinishWithProject(finishWithProject);
             setIsDeleting(false);
             setConfirmingDelete(false);
             return;
@@ -2158,30 +2197,31 @@ export function WorkspaceSettingsModal({
         }
       }
 
+      // Remove workspace persisted directory (config, CLAUDE.md, chats)
       await window.api.deleteWorkspace({ workspaceId: workspace.id });
       clearProjectAppearance(workspace.id);
-      removePromptStashesForProject(workspace.id);
 
       await removeProject(workspace.id);
       onClose();
       onDelete?.(workspace.id);
-      for (const worktreeId of leftToDeletion)
-        void reconcileArchivedWorktree(workspace.id, worktreeId);
     } catch (cause) {
       offerLifecycleJournalQuarantine(cause);
       const message =
         cause instanceof Error ? cause.message : 'Failed to delete project';
-      const refusal = projectDeletionRefusalMessage(cause);
-      const shown = refusal ?? "Couldn't delete the project. Try again.";
-      setError(shown);
-      setErrorFailure(refusal ? null : failureDetails(shown, cause));
-      if (finishWithProject.length === 0) offerDeletionDiscard(message);
+      setError('Couldn’t delete the project. Try again.');
+      setErrorFailure(
+        failureDetails('Couldn’t delete the project. Try again.', cause),
+      );
+      // Any failure, the archive loop's included: CAN-5035 arrives as a plain
+      // error. The description decides whether there is anything to discard.
+      offerDeletionDiscard(message);
     } finally {
       setIsDeleting(false);
       setConfirmingDelete(false);
     }
   };
 
+  // The Existing choices an organization's project is checked for.
   const existingChoicePaths = useMemo(
     (): string[] => [
       ...projects.flatMap((project): string[] =>
@@ -2200,6 +2240,9 @@ export function WorkspaceSettingsModal({
 
   if (!isOpen) return null;
 
+  // Get existing single-repo projects that aren't already in this workspace,
+  // then append any git repos in Canopy's default repos directory that aren't
+  // already represented, deduped by repoPath.
   const projectRepos = projects
     .filter(
       (p): p is SingleRepoSidebarItem =>
@@ -2256,6 +2299,7 @@ export function WorkspaceSettingsModal({
                   helpTooltipId="workspace-settings-help-tooltip"
                 />
               )}
+              {/* Action buttons — right side */}
               <div className="flex items-center gap-2">
                 {isLocalDirty && (
                   <SaveLocalButton
@@ -2279,8 +2323,7 @@ export function WorkspaceSettingsModal({
                     isSaving ||
                     isApplyingToWorktree ||
                     hookComposerBlocked ||
-                    hasInvalidDevServerPatterns ||
-                    !sourceSettingsReady
+                    hasInvalidDevServerPatterns
                   }
                   existingDropdownOpen={existingWorktreeDropdownOpen}
                   onExistingDropdownOpenChange={setExistingWorktreeDropdownOpen}
@@ -2440,12 +2483,6 @@ export function WorkspaceSettingsModal({
               onChange={setPendingAlwaysShow}
             />
 
-            <ProjectIssueTrackerSetting
-              project={workspace}
-              surface="card"
-              draft={issueTracker}
-            />
-
             <PrivateMemoryCard
               checked={privateMemory.checked}
               onChange={privateMemory.setChecked}
@@ -2579,6 +2616,7 @@ export function WorkspaceSettingsModal({
                     />
                   </div>
 
+                  {/* The Existing tab can be absent until the scan succeeds. */}
                   {defaultRepoFailure && (
                     <ErrorBanner
                       errorSource="workspace-settings-default-repositories"
@@ -4235,6 +4273,7 @@ export function WorkspaceSettingsModal({
               </Surface>
             ) : (
               <>
+                {/* Workspace-level hooks */}
                 <Surface variant="outline" padding="compact">
                   <div className="flex flex-col gap-3">
                     <Heading level={4} variant="title">
@@ -4265,6 +4304,7 @@ export function WorkspaceSettingsModal({
                   </div>
                 </Surface>
 
+                {/* Per-repo hooks */}
                 {workspace.repos.map((repo) => {
                   const hooks = activeRepoHooksForTab[repo.id] ?? {};
                   return (
@@ -4548,9 +4588,12 @@ export function WorkspaceSettingsModal({
 
             <SettingsDangerConfirmBlock
               title="Delete project"
-              description={projectDeletionWarning(workspace.type)}
+              description="This will remove the project and all its worktrees. Repository source code is not affected."
               warnings={[
                 removalDisabledReason ? (
+                  // Why delete is unavailable: a blocking condition in the
+                  // same attention ink as the convert block's warnings, not
+                  // an error line.
                   <p className="text-xs fg-warning">{removalDisabledReason}</p>
                 ) : hasActiveWorktrees ? (
                   <p className="text-xs fg-warning">
@@ -4578,7 +4621,7 @@ export function WorkspaceSettingsModal({
         isRetrying={isTeardownRetrying}
         archiveWorktree={archiveWorktree}
         forceArchiveWorktree={forceArchiveWorktree}
-        onRetryDelete={() => handleDeleteWorkspace(teardownFinishWithProject)}
+        onRetryDelete={handleDeleteWorkspace}
         onRetryingChange={setIsTeardownRetrying}
         onErrorChange={setTeardownError}
         onFailure={setError}
@@ -4587,6 +4630,13 @@ export function WorkspaceSettingsModal({
   );
 }
 
+/**
+ * Settings-block UI for converting a temporary adhoc multi-repo workspace
+ * into a permanent, source-controllable one. Only mounted when the workspace
+ * has `temporary === true`. Wraps `window.api.promoteTemporaryWorkspace` and
+ * surfaces backend errors locally so they don't disrupt the rest of the
+ * General tab.
+ */
 function TemporaryWorkspacePromotionCard({
   workspaceId,
   defaultName,

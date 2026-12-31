@@ -4,6 +4,7 @@ import type {
   McpServerConnectionStatus,
 } from '../../mcp-servers';
 
+/** Deliberately excludes service errors, credentials and configuration contents. */
 export interface RemoteControlMcpServerStatus {
   connectionStatus: McpServerConnectionStatus;
   reachability: 'reachable' | 'unreachable' | 'unknown';
@@ -44,6 +45,7 @@ function timestamp(value: unknown): string | undefined {
     : undefined;
 }
 
+/** Runtime allowlist: never spread service objects, including nested configs. */
 export function projectRemoteControlMcpStatus(
   value: unknown,
 ): RemoteControlMcpServerStatus | undefined {
@@ -94,4 +96,33 @@ export function projectRemoteControlMcpStatus(
     configs,
     ...(lastCheckedAt === undefined ? {} : { lastCheckedAt }),
   };
+}
+
+/** Strict portable result guard for version-skewed peers. */
+export function isRemoteControlMcpTestConnectionResult(
+  value: unknown,
+): value is RemoteControlMcpTestConnectionResult {
+  return (
+    record(value) &&
+    typeof value.serverId === 'string' &&
+    typeof value.configId === 'string' &&
+    typeof value.success === 'boolean' &&
+    typeof value.message === 'string' &&
+    value.message.length <= 512 &&
+    (value.error === undefined ||
+      (typeof value.error === 'string' && value.error.length <= 512)) &&
+    (value.endpointReachable === undefined ||
+      typeof value.endpointReachable === 'boolean') &&
+    (value.responseTime === undefined ||
+      (typeof value.responseTime === 'number' &&
+        Number.isFinite(value.responseTime) &&
+        value.responseTime >= 0)) &&
+    (value.tools === undefined ||
+      (Array.isArray(value.tools) &&
+        value.tools.length <= 1000 &&
+        value.tools.every(
+          (tool: unknown) =>
+            typeof tool === 'string' && /^[A-Za-z0-9_.-]{1,128}$/.test(tool),
+        )))
+  );
 }

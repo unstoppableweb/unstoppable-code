@@ -19,10 +19,14 @@ import {
   type DeferredToolsExecutionResult,
   type DeferredToolsExecutorRuntime,
 } from '../deferred-tools/executor';
-import { withLoadingTurn } from '../deferred-tools/reload-coordinator';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { activeAgentCoreOperations } from './active-agent-core-operations';
 
+/**
+ * The deferred tools act as their own principal, each call with only its
+ * operation's grant (CAN-5995). Kept private to this module: the chat write
+ * grant reaches only `core.agent.deferredTools.load`.
+ */
 const AGENT_DEFERRED_TOOLS_CALLER: CanopyCallerDescriptor = {
   principalId: 'desktop-agent-deferred-tools',
   clientInstanceId: 'desktop-main',
@@ -38,6 +42,7 @@ function plainJson(value: object): unknown {
   return JSON.parse(JSON.stringify(value));
 }
 
+/** The calling session's chat; never anything from tool input. */
 function recipientOf(
   runtime: DeferredToolsExecutorRuntime,
 ): DeferredToolsRecipient {
@@ -71,14 +76,14 @@ function toolResult(report: DeferredToolsReport): DeferredToolsExecutionResult {
     : { text: report.report, isError: true };
 }
 
-const FROM_THE_NEXT_MESSAGE =
-  "Saved, but not available in this turn: the enabled items below will be there from the person's next message. This turn does not stop or resume for them. Continue with the tools you have, and tell the person if the task needs these.";
-
 export async function searchDeferredToolsThroughCore(
   rawArgs: unknown,
   runtime: DeferredToolsExecutorRuntime,
   call: { signal?: AbortSignal } = {},
 ): Promise<DeferredToolsExecutionResult> {
+  // A managed delegate searches and loads in process against its run's own
+  // reload controller, so the refs it is issued and the refs its load accepts
+  // live in one place (main's issued-ref registry), never a copy.
   if (runtime.reloadSink) return executeSearchDeferredTools(rawArgs, runtime);
   if (runtime.allowed === false) return deferredToolsUnavailable();
   const parsed = searchDeferredToolsSchema.safeParse(rawArgs);
@@ -103,6 +108,11 @@ export async function searchDeferredToolsThroughCore(
   );
 }
 
+/**
+ * Loads through core. A managed delegate's load goes to its run's own reload
+ * controller in process, which is not a chat write; it applies the same
+ * issued-ref and catalog checks.
+ */
 export async function loadDeferredToolsThroughCore(
   rawArgs: unknown,
   runtime: DeferredToolsExecutorRuntime,
@@ -120,29 +130,26 @@ export async function loadDeferredToolsThroughCore(
   const parsed = loadDeferredToolsSchema.safeParse(rawArgs);
   if (!parsed.success)
     return { text: 'Invalid arguments for LoadDeferredTools.', isError: true };
+  // Only the provider's invocation identity is stable across a call's
+  // replays; without one every call gets its own key. The tool call id the
+  // reload waits for is part of the key too: a retry over a new connection
+  // carries a new one, so it is a new load, which a live reload refuses.
   const idempotencyKey = `agent-deferred-load:${runtime.scope.chatId}:${call.invocationId ?? randomUUID()}:${call.toolUseId ?? ''}`;
-  const { result: report, savedForNextMessage } = await withLoadingTurn(
-    runtime.scope,
-    call.toolUseId,
-    () =>
-      activeAgentCoreOperations('deferredTools').instruction(
-        'core.agent.deferredTools.load',
-        {
-          recipient: recipientOf(runtime),
-          session: sessionOf(runtime),
-          input: DeferredToolsJsonObjectSchema.parse(plainJson(parsed.data)),
-          ...(call.toolUseId ? { toolCallId: call.toolUseId } : {}),
-          _meta: { idempotencyKey },
-        },
-        {
-          caller: AGENT_DEFERRED_TOOLS_CALLER,
-          metadata: { idempotencyKey },
-          ...(call.signal ? { signal: call.signal } : {}),
-        },
-      ),
+  return toolResult(
+    await activeAgentCoreOperations('deferredTools').instruction(
+      'core.agent.deferredTools.load',
+      {
+        recipient: recipientOf(runtime),
+        session: sessionOf(runtime),
+        input: DeferredToolsJsonObjectSchema.parse(plainJson(parsed.data)),
+        ...(call.toolUseId ? { toolCallId: call.toolUseId } : {}),
+        _meta: { idempotencyKey },
+      },
+      {
+        caller: AGENT_DEFERRED_TOOLS_CALLER,
+        metadata: { idempotencyKey },
+        ...(call.signal ? { signal: call.signal } : {}),
+      },
+    ),
   );
-  const result = toolResult(report);
-  return savedForNextMessage && !result.isError
-    ? { text: `${FROM_THE_NEXT_MESSAGE}\n${result.text}` }
-    : result;
 }

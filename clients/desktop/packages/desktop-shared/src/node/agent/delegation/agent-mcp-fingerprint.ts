@@ -1,9 +1,30 @@
 import { realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { mcpTransportDigest } from '@canopy/core-runtime/node/catalog/mcp-transport-digest';
 
-export { mcpTransportDigest };
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (typeof value === 'object' && value !== null) {
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter((entry) => entry[1] !== undefined)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, entry]) => [key, canonical(entry)]),
+    );
+  }
+  return value;
+}
 
+/** Pin all static selected configuration without retaining its secret values. */
+export function mcpTransportDigest(
+  raw: unknown,
+  identity: Readonly<Record<string, string>>,
+): string {
+  return createHash('sha256')
+    .update(JSON.stringify(canonical({ identity, raw })))
+    .digest('hex');
+}
+
+/** Pins an account selection to the connection it resolved to; no secrets. */
 export function accountMcpTransportDigest(connection: {
   id: string;
   serverKey: string;
@@ -15,6 +36,60 @@ export function accountMcpTransportDigest(connection: {
   );
 }
 
+export function standaloneMcpTransportDigest(
+  serverId: string,
+  configId: string,
+  definition: unknown,
+  config: unknown,
+): string {
+  const record = (value: unknown): Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value))
+      : {};
+  const source = record(definition);
+  const variant = record(config);
+  const credentialAware = (value: unknown): Record<string, unknown> => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value))
+      return {};
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [
+        key,
+        /(?:^|[_-])(?:auth(?:orization)?|token|secret|password|credential|api[_-]?key|private[_-]?key)(?:$|[_-])/i.test(
+          key,
+        )
+          ? '<credential>'
+          : entry,
+      ]),
+    );
+  };
+  const oauth = Object.fromEntries(
+    Object.entries(record(source.oauth)).filter(
+      ([key]) => key !== 'clientSecret',
+    ),
+  );
+  return mcpTransportDigest(
+    {
+      definition: {
+        type: source.type,
+        command: source.command,
+        args: source.args,
+        url: source.url,
+        headers: credentialAware(source.headers),
+        oauth,
+        httpAuthHandler: source.httpAuthHandler,
+      },
+      config: {
+        enabled: variant.enabled,
+        extraArgs: variant.extraArgs,
+        envVars: credentialAware(variant.envVars),
+        extraHeaders: credentialAware(variant.extraHeaders),
+      },
+    },
+    { serverId, configId },
+  );
+}
+
+/** Credential rotation keeps an inherited plugin's transport identity. */
 export function inheritedPluginMcpTransportDigest(
   raw: unknown,
   identity: Readonly<Record<string, string>>,
@@ -34,6 +109,7 @@ export function inheritedPluginMcpTransportDigest(
       }
       return url.toString();
     } catch {
+      // Keep unresolved URL templates pinned until the host resolves them.
       return value;
     }
   };
@@ -43,6 +119,7 @@ export function inheritedPluginMcpTransportDigest(
     if (typeof value !== 'object' || value === null) return value;
     return Object.fromEntries(
       Object.entries(value).map(([key, entry]) => {
+        // These values name environment selectors, not the credentials they read.
         if (key === 'env_http_headers') return [key, entry];
         if (credentialKey(key)) return [key, '<credential>'];
         if (key === 'args' && Array.isArray(entry)) {
@@ -71,6 +148,7 @@ export function inheritedPluginMcpTransportDigest(
   return mcpTransportDigest(redact(raw), identity);
 }
 
+/** Pins the host-owned installation without retaining its local path. */
 export function inheritedPluginInstallDigest(root: string): string {
   return createHash('sha256').update(realpathSync(root)).digest('hex');
 }

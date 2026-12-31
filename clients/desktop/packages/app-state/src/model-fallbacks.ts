@@ -5,9 +5,15 @@ import type {
   ModelPreferenceFallback,
 } from '@canopy/protocol/preferences';
 
+/**
+ * One replaced saved model choice as a warning shows it (CAN-8111), merged
+ * over every preference key that choice sets.
+ */
 export interface ModelFallbackNoticeFacts {
   readonly storedModel: string;
+  /** Null when the keys use different models, or a slot is left empty. */
   readonly inUseModel: string | null;
+  /** `checking` while any of its keys is still being checked. */
   readonly status: ModelFallbackStatus;
 }
 
@@ -34,6 +40,12 @@ const DEFAULT_PROVIDER_KEY: ModelFallbackKey = 'defaultWorktreeProvider';
 const CREDITS_KEY: ModelFallbackKey =
   'defaultWorktreeModelByProvider.aiCredits';
 
+/**
+ * The replaced choice a task row of Settings, Models shows. The default
+ * model row uses {@link defaultModelFallback}, and its credits row
+ * {@link creditsModelFallback}: their row also lists provider slots that
+ * new chats do not start on.
+ */
 export function taskRowModelFallback(
   fallbacks: readonly ModelPreferenceFallback[] | null,
   row: Exclude<ModelFallbackRow, 'defaultModel'>,
@@ -41,6 +53,11 @@ export function taskRowModelFallback(
   return merged((fallbacks ?? []).filter((entry) => entry.row === row));
 }
 
+/**
+ * The replaced default model new chats start on: the default-provider
+ * switch, or else the saved default provider's own model. A switch also
+ * empties that provider's slot, which new chats no longer start on.
+ */
 export function defaultModelFallback(
   fallbacks: readonly ModelPreferenceFallback[] | null,
   storedProvider: string,
@@ -57,12 +74,19 @@ export function defaultModelFallback(
   );
 }
 
+/** The replaced model of chats that run on credits. */
 export function creditsModelFallback(
   fallbacks: readonly ModelPreferenceFallback[] | null,
 ): ModelFallbackNoticeFacts | null {
   return merged((fallbacks ?? []).filter((entry) => entry.key === CREDITS_KEY));
 }
 
+/**
+ * The replaced default a new chat's composer warns about, while the chat
+ * starts on the replacement: the default model, or for an Orchestrator chat
+ * its own, which with Bots on is the Default Bot model. The caller
+ * leaves out a chat whose model someone picked.
+ */
 export function newChatModelFallback(
   fallbacks: readonly ModelPreferenceFallback[] | null,
   startingModel: string | undefined,

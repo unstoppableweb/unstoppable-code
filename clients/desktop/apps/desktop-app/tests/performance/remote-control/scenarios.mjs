@@ -1,5 +1,22 @@
+/**
+ * Remote Control workload scenarios (CAN-7754): what the controlled computer
+ * (host) and the controlling computer (controller) send each other, and the
+ * deterministic payloads they send. Shared by the runner, which reads the
+ * names and durations, and by the computer worker, which drives the traffic.
+ *
+ * Payload shapes follow the tunnelled IPC channels the separate remote window
+ * uses today: `chat:event` pushes carrying Claude stream events, the
+ * `chat:get-transcript-page` invoke and its page of messages, and
+ * `terminal:output` pushes that the host merges per 16 ms or 64 KiB.
+ */
+
+/** One keystroke probe: a `terminal:write` invoke answered by an echo push. */
 export const ECHO_PROBE_INTERVAL_MS = 100;
 
+/**
+ * Bump when the payloads change without a change to `SCENARIOS`, so a saved
+ * artifact recorded with other payloads is not compared with this workload.
+ */
 export const WORKLOAD_VERSION = 2;
 
 export const SCENARIOS = Object.freeze({
@@ -15,10 +32,26 @@ export const SCENARIOS = Object.freeze({
     description:
       'the controller opens a long chat and pages back through its transcript',
     pages: 4,
+    /**
+     * Turns per `view: 'turns'` page: the host's page size (the turn pager
+     * in `chat-transcript-log.ts` selects the last 100 turns before the
+     * cursor).
+     */
     turnsPerPage: 100,
+    /**
+     * Rows per turn, composed like the suite's stress transcript: prompt,
+     * turn timer, intro, then batches of a progress note and three tool
+     * exchanges, then the final report.
+     */
     rowsPerTurn: 122,
+    /**
+     * Rows the turn view sends from the end of each completed turn
+     * (`COMPLETED_TURN_TAIL_SIZE`); the newest turn is sent whole.
+     */
     completedTurnTailRows: 16,
+    /** The stress transcript's 26 KB Markdown final report. */
     finalReportWords: 3_600,
+    /** The person reads each page before scrolling back to the next. */
     pageIntervalMs: 400,
     echoProbes: true,
   },
@@ -35,6 +68,7 @@ export const SCENARIOS = Object.freeze({
 
 export const SCENARIO_NAMES = Object.freeze(Object.keys(SCENARIOS));
 
+/** Mulberry32: a small deterministic PRNG, so every run sends the same bytes. */
 export function createRandom(seed) {
   let state = seed >>> 0;
   return () => {
@@ -73,6 +107,11 @@ const SYLLABLES = [
   'ple',
 ];
 
+/**
+ * A fixed vocabulary of 4,096 made-up words plus identifiers, so text
+ * deflates about as much as English prose and code output do (2 to 4
+ * times), not as much as a small repeated word list would.
+ */
 const VOCABULARY = (() => {
   const random = createRandom(0x7754);
   const list = [];
@@ -102,6 +141,7 @@ export function words(random, count) {
   return parts.join(' ');
 }
 
+/** A `chat:event` push carrying one Claude text delta. */
 export function chatDeltaPush(random, { chatIndex, seq, sentAtMs }) {
   return {
     projectId: 'perf-project',
@@ -126,6 +166,7 @@ export function chatDeltaPush(random, { chatIndex, seq, sentAtMs }) {
   };
 }
 
+/** A Markdown final report of about `count` words. */
 function finalReport(random, count) {
   const sections = [];
   let written = 0;
@@ -142,10 +183,12 @@ function finalReport(random, count) {
   return sections.join('\n\n');
 }
 
+/** Rows of a turn that its frame always carries: the prompt and turn timer. */
 const TURN_FRAME_ROWS = 2;
 
 const TOOL_NAMES = ['Read', 'Grep', 'Bash', 'Edit'];
 
+/** Row `offset` of a turn starting at `start`, in the persisted shape. */
 function transcriptRow(random, scenario, turn, start, offset) {
   const ordinal = start + offset;
   const id = `perf-message-${String(ordinal)}`;
@@ -177,6 +220,7 @@ function transcriptRow(random, scenario, turn, start, offset) {
   if (offset === scenario.rowsPerTurn - 1) {
     return text('assistant', finalReport(random, scenario.finalReportWords));
   }
+  // Batches of a progress note followed by three tool exchanges.
   const position = (offset - 3) % 4;
   if (position === 0) return text('assistant', words(random, 36));
   const toolUseId = `perf-tool-${String(ordinal)}`;
@@ -202,6 +246,7 @@ function transcriptRow(random, scenario, turn, start, offset) {
   };
 }
 
+/** Rows a turn-view page carries for one turn: its frame and its tail. */
 function turnPageOffsets(scenario, newest) {
   const tail = newest
     ? scenario.rowsPerTurn
@@ -219,6 +264,7 @@ function turnPageOffsets(scenario, newest) {
   return [...offsets].sort((left, right) => left - right);
 }
 
+/** How many messages page `page` carries, for the controller's check. */
 export function transcriptPageMessageCount(scenario, page) {
   const completed = turnPageOffsets(scenario, false).length;
   const newest =
@@ -226,6 +272,15 @@ export function transcriptPageMessageCount(scenario, page) {
   return completed * (scenario.turnsPerPage - 1) + newest;
 }
 
+/**
+ * One `chat:get-transcript-page` result in the turn view the chat pages its
+ * history with (`view: 'turns'`), shaped as the host's turn pager builds it:
+ * `turnsPerPage` turns, each with its frame (prompt, turn timer) and its
+ * last `completedTurnTailRows` rows (the newest turn whole), in the
+ * persisted message shape (`PersistedChatMessage`: blocks, numeric
+ * timestamps), with a summary per turn and the gap cursor of each
+ * compacted turn. Page 0 is the newest.
+ */
 export function transcriptPage(random, scenario) {
   const { page, pages, turnsPerPage, rowsPerTurn } = scenario;
   const turnCount = pages * turnsPerPage;
@@ -281,6 +336,7 @@ export function transcriptPage(random, scenario) {
   };
 }
 
+/** One merged `terminal:output` frame of build-log text. */
 export function terminalOutputPush(
   random,
   { terminalIndex, seq, bytes, sentAtMs },

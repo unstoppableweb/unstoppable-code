@@ -6,7 +6,14 @@ import type {
   SidebarItem,
 } from '@canopy/desktop-shared/types';
 import { useChatStore } from '@/stores/chatStore';
-import { useSidebarProjects } from './sidebar-projects';
+import { useProjectsStore } from '@/stores/projectsStore';
+
+/*
+ * Early access names sidebar worktree rows after the chat that started them;
+ * the second line stays the worktree's own name. Loaded worktrees read their live chat
+ * tabs; the rest read the `chatBadges.chatName` main saves with every chat
+ * write, so no transcript loads just to name a row.
+ */
 
 type ChatNameTab = Pick<
   PersistedChatTab,
@@ -16,30 +23,27 @@ type ChatNameTab = Pick<
 const EMPTY_NAMINGS: Readonly<Record<string, WorktreeRowNaming>> = {};
 const EMPTY_LIVE_NAMES: Readonly<Record<string, string | null>> = {};
 
-const liveNamesByTabs = new WeakMap<readonly ChatNameTab[], string | null>();
-
-function liveChatName(tabs: readonly ChatNameTab[]): string | null {
-  const known = liveNamesByTabs.get(tabs);
-  if (known !== undefined) return known;
-  const name = deriveWorktreeChatName(tabs) ?? null;
-  liveNamesByTabs.set(tabs, name);
-  return name;
-}
-
+/**
+ * Chat names for the loaded worktrees, keyed `projectId/worktreeId`. `null`
+ * marks a loaded worktree whose chats are still unnamed, so a stale saved name
+ * does not stand in for it.
+ */
 export function liveWorktreeChatNames(
   worktreeChats: Readonly<Record<string, { tabs: readonly ChatNameTab[] }>>,
 ): Record<string, string | null> {
   const names: Record<string, string | null> = {};
   for (const [key, chats] of Object.entries(worktreeChats)) {
-    names[key] = liveChatName(chats.tabs);
+    names[key] = deriveWorktreeChatName(chats.tabs) ?? null;
   }
   return names;
 }
 
 export interface WorktreeRowNaming {
+  /** Replacement row title; `undefined` keeps the stored label or branch. */
   readonly title: string | undefined;
 }
 
+/** A label the user set keeps the title; otherwise the chat name takes it. */
 export function deriveWorktreeRowNaming({
   storedLabel,
   chatName,
@@ -51,6 +55,12 @@ export function deriveWorktreeRowNaming({
   return { title: chatName };
 }
 
+/**
+ * Naming for every stored worktree, keyed `projectId/worktreeId`: live chat
+ * names first, then each worktree's saved chat name. Reads the label the user
+ * set from the store, not the snapshot, whose `label` also carries generated
+ * names.
+ */
 export function deriveWorktreeRowNamings(
   live: Readonly<Record<string, string | null>>,
   projects: readonly SidebarItem[],
@@ -72,6 +82,7 @@ export function deriveWorktreeRowNamings(
   return namings;
 }
 
+/** Every stored worktree's row naming while `enabled`; empty otherwise. */
 export function useWorktreeRowNamings(
   enabled: boolean,
 ): Readonly<Record<string, WorktreeRowNaming>> {
@@ -80,7 +91,7 @@ export function useWorktreeRowNamings(
       enabled ? liveWorktreeChatNames(state.worktreeChats) : EMPTY_LIVE_NAMES,
     ),
   );
-  const projects = useSidebarProjects();
+  const projects = useProjectsStore((state) => state.projects);
   return useMemo(
     () => (enabled ? deriveWorktreeRowNamings(live, projects) : EMPTY_NAMINGS),
     [enabled, live, projects],

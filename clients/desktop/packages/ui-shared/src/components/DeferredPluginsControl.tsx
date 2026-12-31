@@ -8,6 +8,7 @@ export interface DeferredPluginsControlProps {
   onChange: (allowed: boolean) => void;
 }
 
+/** One policy control for chats that support deferred capability loading. */
 export function DeferredPluginsControl({
   allowed,
   disabled = false,

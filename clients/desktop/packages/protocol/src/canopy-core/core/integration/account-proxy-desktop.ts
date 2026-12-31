@@ -18,6 +18,9 @@ import {
   CanopyQueryRetryDirectiveSchema,
 } from '../shared';
 
+// The public, keyed accountProxy.connect proposal takes a management key.
+// These private operations never take one. The proven desktop applies the
+// result against its original key/launch and checks the connection again.
 export const ACCOUNT_PROXY_DESKTOP_GRANT =
   'core.integration.accountProxy.desktop.host';
 const common = {
@@ -57,6 +60,7 @@ const settings = z.strictObject({
 });
 export type AccountProxyDesktopSettings = z.output<typeof settings>;
 
+/** Same projection for the authority and the desktop broker’s commit fence. */
 export function accountProxySettings(
   prefs: Partial<PreferencesData>,
 ): AccountProxyDesktopSettings {
@@ -125,6 +129,8 @@ const denied = z.strictObject({
   reason: z.enum(['disconnected', 'server-only']),
 });
 const cleanup = z.enum(['stop', 'revoke', 'none']);
+// The broker keeps a synchronous mirror for in-flight replies. Keep the
+// wire as ordered entries so session keys never become object properties.
 const session = z.string().min(1).max(1024);
 const storedPin = z.strictObject({
   harness,

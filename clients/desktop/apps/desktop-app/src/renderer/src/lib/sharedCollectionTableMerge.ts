@@ -107,6 +107,7 @@ function findCatalogKeyForItem(
             )
           : findGitHubMarketplace(marketplaces, item.marketplace.repo);
       if (!matchedMarketplace) return null;
+      // By its listed name, or an older share's own name (CAN-10032).
       const matchedPlugin = sharedPluginRow(
         matchedMarketplace.plugins,
         item.pluginName,
@@ -219,6 +220,7 @@ export interface SharedCollectionTableMergeInput {
 export interface SharedCollectionTableMergeResult {
   rows: UnifiedTableRow[];
   selectedKeys: Set<string>;
+  /** Maps the row key shown in the table back to the editable.items index. */
   rowKeyToItemIndex: Map<string, number>;
 }
 
@@ -273,6 +275,12 @@ export interface BuildItemForRowContext {
   generateClientKey: () => string;
 }
 
+/**
+ * Build the `EditableCollectionItem` that should be appended when the user
+ * checks an unselected catalog row. Returns `null` when the row cannot be
+ * expressed as a portable share ref (e.g. local-filesystem skill or an
+ * unsupported marketplace).
+ */
 export function buildItemForCatalogRow(
   row: UnifiedTableRow,
   ctx: BuildItemForRowContext,
@@ -302,6 +310,7 @@ export function buildItemForCatalogRow(
       (entry) => entry.id === plugin.marketplaceId,
     );
     if (!marketplace) return null;
+    // Named as its marketplace lists it (CAN-10032).
     const listedName = listedPluginName(plugin).trim() || plugin.name;
     if (
       marketplace.builtIn === true ||

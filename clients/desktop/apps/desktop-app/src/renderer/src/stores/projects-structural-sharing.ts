@@ -1,5 +1,10 @@
 import type { SidebarItem, WorktreeData } from '@canopy/desktop-shared/types';
 
+// Projects arrive over IPC as fresh copies on every reload and worktree event.
+// Reusing the previous objects for unchanged data keeps identities stable, so
+// unchanged reloads do not re-render, and any older list something still holds
+// shares its worktrees and discovery data instead of carrying a copy of each.
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return false;
@@ -8,6 +13,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return prototype === Object.prototype || prototype === null;
 }
 
+/** Deep equality for the plain (JSON-like) data the projects IPC delivers. */
 function plainDataEqual(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   if (Array.isArray(left)) {
@@ -46,6 +52,7 @@ function shareById<T>(
   return unchanged ? previous : shared;
 }
 
+/** `next`, reusing `previous` or its `discovery` wherever they are equal. */
 function shareUnchangedWorktree(
   previous: WorktreeData,
   next: WorktreeData,
@@ -62,6 +69,7 @@ function shareUnchangedWorktree(
   return next;
 }
 
+/** `next`, reusing the previous worktrees that are unchanged (matched by uuid). */
 function shareUnchangedWorktrees(
   previous: WorktreeData[],
   next: WorktreeData[],
@@ -84,6 +92,10 @@ function shareUnchangedProject(
   return worktrees === next.worktrees ? next : { ...next, worktrees };
 }
 
+/**
+ * `next`, reusing every previous project, worktree and discovery object that
+ * is unchanged, and the previous array itself when nothing changed.
+ */
 export function shareUnchangedProjects(
   previous: SidebarItem[],
   next: SidebarItem[],

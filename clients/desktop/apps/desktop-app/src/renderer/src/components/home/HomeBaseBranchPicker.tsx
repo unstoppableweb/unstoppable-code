@@ -34,6 +34,7 @@ const BASE_BRANCH_TOOLTIP = (
   </div>
 );
 
+/** Desktop Home's single-repository base picker over the Home composer store. */
 export function HomeBaseBranchPicker(): JSX.Element | null {
   const [pullRequests, setPullRequests] = useState<PullRequestSummary[]>([]);
   const [prState, setPrState] = useState<
@@ -75,6 +76,7 @@ export function HomeBaseBranchPicker(): JSX.Element | null {
         ? project.worktrees.map((worktree) => ({
             id: worktree.uuid,
             branchName: worktree.branchName,
+            // A row without a branch shows its name, never its UUID.
             ...(worktree.branchName ? {} : { label: worktree.displayName }),
           }))
         : [],
@@ -127,6 +129,7 @@ export function HomeBaseBranchPicker(): JSX.Element | null {
 
   const handleChange = useCallback(
     (target: BaseBranchTarget): void => {
+      // Desktop offers no default row, so every selection is concrete.
       if (target.kind === 'default') return;
       setNewWorktreeBaseTarget(target);
     },

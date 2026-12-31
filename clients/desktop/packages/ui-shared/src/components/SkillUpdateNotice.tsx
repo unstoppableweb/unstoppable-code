@@ -13,10 +13,22 @@ import {
 } from './CapabilityDetailLayout';
 
 export interface SkillUpdateNoticeProps {
+  /** Omitted when the skill is not updatable: nothing renders. */
   action: SkillUpdateAction | undefined;
+  /**
+   * Opens the host's remove confirmation, offered when the skill is no longer
+   * in its source. Omit when the host cannot remove it.
+   */
   onRemove?: () => void;
 }
 
+/**
+ * The installed skill detail's one update notice (CAN-4264), under the page
+ * header: a failure first, then an update in progress, then an available
+ * update with its Update action. A host that cannot run updates shows the
+ * cached availability and says where to update. Renders nothing when there
+ * is nothing to say; the meta line reports checks and "Up to date".
+ */
 export function SkillUpdateNotice({
   action,
   onRemove,
@@ -129,12 +141,14 @@ export interface SkillUpdateStatusProps {
   action: SkillUpdateAction | undefined;
 }
 
+/** The Version row's "Checked just now", then "Checked 5m ago". */
 function checkedAgo(checkedAt: number, now: number): string {
   const age =
     now - checkedAt < 60_000 ? 'just now' : formatRelativeTime(checkedAt, now);
   return `Checked ${age}`;
 }
 
+/** Whether {@link SkillUpdateStatus} has anything to say for `action`. */
 export function hasSkillUpdateStatus(
   action: SkillUpdateAction | undefined,
 ): boolean {
@@ -147,6 +161,12 @@ export function hasSkillUpdateStatus(
   );
 }
 
+/**
+ * The update state in the detail header's meta line: a check in progress,
+ * or "Up to date" once a check in this session found nothing newer. A
+ * cached "no update known" says nothing, so the page never claims more than
+ * it knows.
+ */
 export function SkillUpdateStatus({
   action,
 }: SkillUpdateStatusProps): JSX.Element | null {
@@ -183,6 +203,10 @@ export function SkillUpdateStatus({
   );
 }
 
+/**
+ * The detail More menu's "Check for updates" item: disabled while an update
+ * operation runs, and with the reason on a host that cannot run updates.
+ */
 export function skillUpdateMenuItem(
   action: SkillUpdateAction | undefined,
 ): DetailMoreMenuItem | null {
@@ -208,6 +232,13 @@ export function skillUpdateMenuItem(
   };
 }
 
+/**
+ * New Customize's Version row for an installed skill, the row every entity
+ * uses: `unknown` until a check this session, `current` only once one found
+ * nothing newer, `checking` or `applying` while work runs, `available` with
+ * its update action, and a failure in place of the state. A skill with no
+ * update action (nothing to check or update here) says `unknown`, with no icon.
+ */
 export function SkillVersionFact({
   action,
   version,
@@ -217,10 +248,14 @@ export function SkillVersionFact({
   sourceChanged,
 }: {
   readonly action: SkillUpdateAction | undefined;
+  /** From SKILL.md: shown under session replay's block. */
   readonly version?: string;
   readonly onRemove?: () => void;
+  /** A failure after an update (reading the new content), on this row. */
   readonly refreshError?: string;
+  /** A shared copy's update: the one available, and the one the icon runs. */
   readonly onShareUpdate?: () => void;
+  /** A shared copy's source changed but its update cannot run here: no icon. */
   readonly sourceChanged?: boolean;
 }): JSX.Element {
   const now = useMinuteClock();
@@ -242,6 +277,7 @@ export function SkillVersionFact({
         : ready.onApply;
     return {
       text: label,
+      // The installer's diagnostic can carry the skill's path.
       ...(error.kind !== 'missing-source' && error.detail
         ? { detail: error.detail }
         : {}),
@@ -257,6 +293,7 @@ export function SkillVersionFact({
         : {}),
     };
   })();
+  // A skill gone from its source has nothing of its own to update to.
   const available =
     onShareUpdate !== undefined ||
     sourceChanged === true ||
@@ -271,6 +308,7 @@ export function SkillVersionFact({
           : hasSkillUpdateStatus(ready)
             ? 'current'
             : 'unknown';
+  // Only "Up to date" has a check behind it, and it reads as the header's did.
   const checkedAt =
     state === 'current' && !failure ? ready?.checkedAt : undefined;
   return (
@@ -284,6 +322,7 @@ export function SkillVersionFact({
           : {}),
         ...(onShareUpdate || ready
           ? {
+              // A change only the source shows has no update to run here.
               run:
                 onShareUpdate ??
                 (sourceChanged && !action?.updateAvailable
@@ -292,6 +331,7 @@ export function SkillVersionFact({
               check: ready?.onCheck,
             }
           : {}),
+        // A host that cannot run updates says where to; a share needs none.
         ...(action?.status === 'blocked' && !onShareUpdate
           ? { note: action.reason }
           : {}),

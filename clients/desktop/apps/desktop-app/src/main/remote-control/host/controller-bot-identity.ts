@@ -16,16 +16,37 @@ import {
   type RemoteChatBotIdentity,
 } from '@canopy/protocol/remote-control';
 
+/**
+ * A phone's display-only Bot identity per chat: the Remote Control host
+ * adds the chat's Bot (ID, name, glyph, and its picture's URL) to a
+ * `chat:get-state` reply for a mobile controller, so voice mode and the chat
+ * header can show who the phone is talking to. The core's reply is never
+ * changed for any other controller, and a lookup that fails or finds no Bot
+ * leaves the reply as it was: never a failed reply, and never one that waits
+ * on a picture's upload.
+ */
+
+/** Reads the Bot behind a Bot ID from the host's Bots registry snapshot. */
 export type ControllerBotIdentityRead = (
   botId: BotId,
 ) => RemoteChatBotIdentity | undefined;
 
+/**
+ * Where the cloud stores a Bot's image avatar (CAN-10020): undefined without
+ * one, signed out, or while its upload runs. Never waits on the upload.
+ */
 export type ControllerBotImageUrlRead = (
   botId: BotId,
 ) => Promise<string | undefined>;
 
+/**
+ * Reloads the registry the identity read answers from, when it changed on
+ * disk: a Bot's edits commit in the core daemon, so main's snapshot only
+ * follows them when something reloads it. Never rejects.
+ */
 export type ControllerBotRegistryRefresh = () => Promise<void>;
 
+/** The reads a phone's Bot identity takes, beside the identity read. */
 export interface ControllerBotIdentityExtras {
   readonly imageUrl?: ControllerBotImageUrlRead;
   readonly refresh?: ControllerBotRegistryRefresh;
@@ -35,6 +56,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** A Bot's identity as the wire bounds it, or undefined for none. */
 function readIdentity(
   botId: BotId,
   read: ControllerBotIdentityRead,
@@ -46,10 +68,12 @@ function readIdentity(
     return undefined;
   }
   if (identity === undefined) return undefined;
+  // Bounded as the wire declares; a record that doesn't fit sends nothing.
   const parsed = RemoteChatBotIdentitySchema.safeParse(identity);
   return parsed.success ? parsed.data : undefined;
 }
 
+/** A Bot picture's URL as the wire bounds it, or undefined for none. */
 async function readImageUrl(
   botId: BotId,
   readImage: ControllerBotImageUrlRead | undefined,
@@ -66,8 +90,14 @@ async function readImageUrl(
     : undefined;
 }
 
+/**
+ * How long a phone's identity read waits for the registry reload. A slower
+ * reload answers from main's last snapshot, as before the reload existed,
+ * rather than delay the reply; the reload still finishes for the next read.
+ */
 const REFRESH_WAIT_MS = 500;
 
+/** Waits for the reload, but never longer than {@link REFRESH_WAIT_MS}. */
 async function refreshWithin(
   refresh: ControllerBotRegistryRefresh | undefined,
 ): Promise<void> {
@@ -82,6 +112,11 @@ async function refreshWithin(
   clearTimeout(timer);
 }
 
+/**
+ * A Bot's identity with its picture's URL, from a registry reloaded when it
+ * changed, for a Bot the identity read names (so the Bots experiment gate
+ * applies to both).
+ */
 async function readIdentityWithImage(
   botId: BotId,
   read: ControllerBotIdentityRead,
@@ -94,6 +129,7 @@ async function readIdentityWithImage(
   return imageUrl === undefined ? identity : { ...identity, imageUrl };
 }
 
+/** The identity to send, or undefined for no field. */
 function identityFor(
   request: unknown,
   read: ControllerBotIdentityRead,
@@ -106,6 +142,12 @@ function identityFor(
   return readIdentityWithImage(botId, read, extras);
 }
 
+/**
+ * The Orchestrator's picked avatar for a phone's hello (CAN-10020), from
+ * the same read as its chats' identity, so the Bots experiment gate and the
+ * image rule apply alike; undefined for the default mark or a failed read,
+ * never a failed hello.
+ */
 export function orchestratorHelloGlyph(
   read: ControllerBotIdentityRead | undefined,
 ): HelloResult['orchestratorGlyph'] {
@@ -114,6 +156,12 @@ export function orchestratorHelloGlyph(
   return glyph?.kind === 'default' ? undefined : glyph;
 }
 
+/**
+ * The Orchestrator as a phone's `bots:list` names and draws it (CAN-10020):
+ * the hello's name and avatar, and its picture's URL, from the registry as
+ * it is now. Empty with Bots off or a registry that can't be read, never a
+ * failed reply.
+ */
 export async function phoneOrchestratorIdentity(
   readName: () => string | undefined,
   read: ControllerBotIdentityRead | undefined,
@@ -123,6 +171,7 @@ export async function phoneOrchestratorIdentity(
     read === undefined
       ? undefined
       : await readIdentityWithImage(APP_ADVISOR_BOT_ID, read, extras);
+  // After the reload, so a rename shows too.
   const name = readName();
   const parsed = PhoneOrchestratorIdentitySchema.safeParse({
     ...(name === undefined ? {} : { name }),
@@ -136,15 +185,28 @@ export async function phoneOrchestratorIdentity(
   return parsed.success ? parsed.data : {};
 }
 
+/** An active custom Bot and the Primary chat a person's send may address. */
 export interface ControllerCustomBotPrimary {
   readonly botId: BotId;
   readonly primaryChatId: string | null;
 }
 
+/**
+ * Lists the custom Bots a phone's `bots:list` names: the Bots section's
+ * custom rows in its rule and order (`botsSectionRows`), leaving out a Bot
+ * still archiving. Read after the registry reload, so a new Bot shows.
+ */
 export type ControllerCustomBotsRead = () => Promise<
   readonly ControllerCustomBotPrimary[]
 >;
 
+/**
+ * The custom Bots a phone's `bots:list` lists after the Orchestrator's entry:
+ * each active Bot with its Primary chat ID, name, glyph and picture URL, from
+ * the same identity read as its chats, so the Bots experiment gate and the
+ * image rule apply alike. A Bot whose identity can't be read is left out;
+ * a failed list read sends none, never a failed reply.
+ */
 export async function phoneCustomBots(
   list: ControllerCustomBotsRead | undefined,
   read: ControllerBotIdentityRead | undefined,
@@ -177,6 +239,10 @@ export async function phoneCustomBots(
   return entries.filter((entry) => entry !== undefined);
 }
 
+/**
+ * A `chat:get-state` result with the chat's Bot identity, for a mobile
+ * controller; any other channel, controller or result passes through.
+ */
 export async function projectControllerBotIdentity(
   channel: string,
   controllerKind: string,

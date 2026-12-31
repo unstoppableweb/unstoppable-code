@@ -1,3 +1,10 @@
+/**
+ * CAN-9912 D3-3a (CAN-10006 I3/I4): Electron main saves the destructive
+ * lifecycle journal only through core-daemon. With the daemon away nothing
+ * is written in process, and a step whose intent save is refused never runs
+ * its effect. Registered from w5-daemon-record-unreachable.test.ts, whose
+ * hooks give it a private data root.
+ */
 import { mkdir, readFile, writeFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createDestructiveJournalStore } from '@canopy/core-runtime/node/w5/destructive-journal-store';
@@ -66,6 +73,7 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
     test.each(['host', 'win32'] as const)(
       'with the daemon away nothing is written and the save throws journal-unavailable (%s)',
       async (platform) => {
+        // The client has no platform branch; Windows behaves the same.
         const original = Object.getOwnPropertyDescriptor(process, 'platform');
         if (platform === 'win32')
           Object.defineProperty(process, 'platform', { value: 'win32' });
@@ -80,6 +88,7 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
           await expect(
             removeDestructiveJournalEntry(path()),
           ).rejects.toMatchObject({ code: 'journal-unavailable' });
+          // One retry with the same write id, then not saved.
           expect(write).toHaveBeenCalledTimes(4);
           expect(write.mock.calls[0]?.[0].writeId).toBe(
             write.mock.calls[1]?.[0].writeId,
@@ -147,6 +156,8 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
         if (scan.status !== 'unreadable-entries' || !scan.entries[0])
           throw new Error('Missing reviewed entry');
         const { name, identity } = scan.entries[0];
+        // Inject the Windows host, keeping POSIX directory handles out of
+        // its flush implementation. Host rows use the normal schema checks.
         const windows = createDestructiveJournalStore({
           dataRoot: getDataDir(),
           windows: true,
@@ -162,6 +173,7 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
         const write = jest
           .spyOn(destructiveJournalTransport, 'write')
           .mockRejectedValue(unavailable());
+        // A failure obtaining the owner session never submits a move.
         const offline = new DestructiveJournalUnavailableError(unavailable());
         write.mockRejectedValueOnce(offline).mockRejectedValueOnce(offline);
         await expect(
@@ -215,6 +227,8 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
           quarantineLifecycleJournalEntry({ name, identity }, label),
         ).rejects.toMatchObject({ reason: 'unconfirmed' });
         expect(await readFile(path(), 'utf8')).toBe('{');
+        // Even if both replies were lost while the handler was still
+        // moving, direct readers cannot pass until a drain succeeds.
         await expect(inspectLifecycleJournal(label)).rejects.toThrow();
         const uncertain = write.mock.calls[0]?.[0];
         expect(write.mock.calls[2]?.[0]).toEqual({
@@ -226,6 +240,7 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
           'unreadable-entries',
         );
         if (!uncertain) throw new Error('Missing original move');
+        // Delayed delivery of a drained request must not move anything.
         expect((await real(uncertain)).refusal?.reason).toBe('unconfirmed');
         expect(await readFile(path(), 'utf8')).toBe('{');
         write.mockImplementationOnce(async (params) => {
@@ -293,6 +308,8 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
           await mkdir(getW5DestructiveLifecycleDir(), { recursive: true });
           await writeFile(path(), '{');
           const read = jest.spyOn(destructiveJournalTransport, 'read');
+          // A retryable unavailable error retries once without ever falling
+          // back to an in-process filesystem scan.
           read.mockRejectedValue(
             new CanopyClientError({
               kind: 'unavailable',
@@ -307,6 +324,8 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
           });
           expect(read).toHaveBeenCalledTimes(2);
 
+          // Refusals, terminal retry: never errors (including non-retryable
+          // unavailable), and confirmed timeouts are not retried.
           for (const terminalError of [
             unavailable(),
             new CanopyClientError({
@@ -332,6 +351,9 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
             expect(read).toHaveBeenCalledTimes(1);
           }
 
+          // Restoring daemon transport preserves per-sender label projection
+          // and filters Electron's recently-removed worktree tombstones while
+          // stripping internal worktreeCreatedAt from the shell DTO.
           read.mockRestore();
           const removedWorktreeId = '44444444-4444-4444-8444-444444444444';
           const keptWorktreeId = '55555555-5555-4555-8555-555555555555';
@@ -398,6 +420,8 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
             removedWorktreeId,
             removedCreatedAt,
           );
+          // A tombstone for a DIFFERENT incarnation of keptWorktreeId must NOT
+          // suppress the legacy empty-string createdAt row.
           workspacePersistenceTestExports.markWorktreeRecentlyRemoved(
             'ws-tombstone',
             keptWorktreeId,
@@ -432,6 +456,8 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
             locationLabel: localLabel(getW5DestructiveLifecycleDir()),
           });
 
+          // Exercise the unmocked Electron route session path (owner handover
+          // on a surviving daemon + wire deadlineAt < client bound).
           const staleClient = {
             identity: { runtimeVersion: 'test', dataRootHash: 'hash' },
             signal: new AbortController().signal,
@@ -439,8 +465,9 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
             query: jest.fn(),
             close: jest.fn((): Promise<void> => Promise.resolve()),
           };
-          const freshQuery = jest.fn((): Promise<{ status: 'clear' }> =>
-            Promise.resolve({ status: 'clear' as const }),
+          const freshQuery = jest.fn(
+            (): Promise<{ status: 'clear' }> =>
+              Promise.resolve({ status: 'clear' as const }),
           );
           const freshClient = {
             identity: { runtimeVersion: 'test', dataRootHash: 'hash' },
@@ -531,6 +558,8 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
             startedAt + DESTRUCTIVE_JOURNAL_INSPECT_TIMEOUT_MS + 1_000,
           );
 
+          // Post-dispatch lost connection and lease not_found refusals through
+          // the production route runner must NEVER trigger a second query.
           for (const postDispatchError of [
             new CanopyClientError({
               kind: 'not_found',
@@ -540,8 +569,8 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
             }),
             new Error('socket closed mid-reply'),
           ]) {
-            const singleQuery = jest.fn((): Promise<never> =>
-              Promise.reject(postDispatchError),
+            const singleQuery = jest.fn(
+              (): Promise<never> => Promise.reject(postDispatchError),
             );
             const dropClient = {
               identity: { runtimeVersion: 'test', dataRootHash: 'hash' },
@@ -600,8 +629,11 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
             wiredRead.mockRestore();
           }
 
-          const slowQuery = jest.fn((): Promise<{ status: 'clear' }> =>
-            Promise.resolve({ status: 'clear' as const }),
+          // Slow acquisition deducts from the original call-start deadline so
+          // the wire deadline never exceeds callStart + daemonDeadlineMs.
+          const slowQuery = jest.fn(
+            (): Promise<{ status: 'clear' }> =>
+              Promise.resolve({ status: 'clear' as const }),
           );
           const slowClient = {
             identity: { runtimeVersion: 'test', dataRootHash: 'hash' },
@@ -683,6 +715,8 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
         return state;
       };
 
+      // 1) Electron's own 30s timeout: no daemon reply, so no release until
+      // a later daemon scan result proves the abandoned scan finished.
       let answerProbe: ((result: { status: 'clear' }) => void) | undefined;
       const read = jest
         .spyOn(destructiveJournalTransport, 'read')
@@ -724,6 +758,8 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
         read.mockRestore();
       }
 
+      // 1b) A timeout while the session was still being acquired sent
+      // nothing: no hold and no drain probe.
       const unsent = jest
         .spyOn(destructiveJournalTransport, 'read')
         .mockImplementation(() => new Promise(() => undefined));
@@ -748,6 +784,8 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
         unsent.mockRestore();
       }
 
+      // 1c) A dispatched scan the daemon never confirms (it stays away) holds
+      // only up to the ceiling past the call's wire deadline, then releases.
       const away = jest
         .spyOn(destructiveJournalTransport, 'read')
         .mockImplementationOnce((_params, _signal, _deadline, onDispatched) => {
@@ -782,6 +820,8 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
         away.mockRestore();
       }
 
+      // 2) A locally generated deadline_exceeded (lost reply) is not a drained
+      // daemon reply; the same error kind sent by the daemon is.
       const deadlineAt = (): string =>
         new Date(
           Date.now() + DESTRUCTIVE_JOURNAL_INSPECT_TIMEOUT_MS,
@@ -857,6 +897,7 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
       const answeredWriter = exclusiveState();
       await answeredWriter.done;
       expect(answeredWriter.ran).toBe(true);
+      // A drained daemon reply needs no confirmation probe.
       expect(answeredRead).toHaveBeenCalledTimes(1);
       answeredRead.mockRestore();
     });
@@ -881,10 +922,13 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
         await jest.advanceTimersByTimeAsync(
           DESTRUCTIVE_JOURNAL_INSPECT_TIMEOUT_MS - 1,
         );
+        // Never launches a second overlapping inspection before the timeout.
         expect(read).toHaveBeenCalledTimes(1);
         await jest.advanceTimersByTimeAsync(1);
         await settled;
         expect(read.mock.calls[0]?.[1]?.aborted).toBe(true);
+        // The unanswered scan is only confirmed drained by a later daemon
+        // scan result; the first drain probe also goes unanswered here.
         read.mockImplementation(() =>
           Promise.resolve({ status: 'clear' as const }),
         );
@@ -898,6 +942,8 @@ export function registerW5DestructiveJournalUnreachableSuite(): void {
       }
       read.mockRestore();
 
+      // Main's exclusive journal lock (used by D3-3b-2 writers) holds back
+      // daemon inspection until released.
       let releaseExclusive: (() => void) | undefined;
       const exclusiveHeld = new Promise<void>((resolve) => {
         releaseExclusive = resolve;

@@ -2,10 +2,22 @@ import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { reportRendererConsoleError } from './renderer-error-logging';
 
+/** How long a request waits for main to list the organization. */
 const LISTING_TIMEOUT_MS = 15_000;
 
 let cancelPending: (() => void) | null = null;
 
+/**
+ * Select an organization in the workspace context as soon as main lists it
+ * as a membership, e.g. one settings just created or joined. Main refuses a
+ * context it does not list, and this window may apply main's membership
+ * broadcast a moment after the settings write resolves, so the switch waits
+ * for it. A later request replaces an earlier one; a request never listed
+ * within the timeout is dropped.
+ *
+ * `onSettled`, when given, hears once whether the organization ended up
+ * selected: `false` for a timeout, a replacing request, or a refused switch.
+ */
 export function selectOrganizationWhenListed(
   organizationId: string,
   onSettled?: (selected: boolean) => void,
@@ -74,6 +86,10 @@ export function selectOrganizationWhenListed(
   else attempt();
 }
 
+/**
+ * Select the Personal context, chosen in settings. A pending organization
+ * request would otherwise land after it and win, so this drops it first.
+ */
 export function selectPersonalContext(): void {
   cancelPending?.();
   useWorkspaceContextStore

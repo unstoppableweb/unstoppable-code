@@ -18,6 +18,8 @@ import {
 import type { WorkspaceOwnershipChange } from './background-execution-rebinding';
 import { logMainProcessError } from '../lib/main-process-logging';
 
+export { selectLostOrganizationIds } from '../lib/organization-access-loss-record';
+
 export interface OrganizationAccessLossDeps {
   listWorkspaceIds(): Promise<string[]>;
   readOwnership(workspaceId: string): Promise<WorkspaceOwnershipRead>;
@@ -64,6 +66,7 @@ function sameBinding(
   );
 }
 
+/** Durable receipts make this an at-least-once queue, bounded by refresh lifecycle. */
 export function createOrganizationAccessLossService(
   deps: OrganizationAccessLossDeps,
 ): OrganizationAccessLossService {
@@ -89,6 +92,8 @@ export function createOrganizationAccessLossService(
     );
     for (const record of unique.values()) {
       try {
+        // Enumerate only once, then freeze the indexed membership in the handoff.
+        // A later recovery never sweeps newly added projects or absent orgs.
         const initialized = await deps.withCurrent(record, async (context) => {
           if (!context.record.workspaces) {
             const ids = [...new Set(await deps.listWorkspaceIds())];
@@ -152,6 +157,7 @@ export function createOrganizationAccessLossService(
                     return 'declined';
                   }
                   owner ??= current.owner;
+                  // Persist the exact binding before submitting the conditional write.
                   await checkpoint({ ...held, owner });
                   const expected = owner;
                   status = await deps.recordOwner({
@@ -180,6 +186,8 @@ export function createOrganizationAccessLossService(
                   owner = history.owner;
                 }
                 if (!owner) throw new Error('Detached binding is unavailable');
+                // Rebinding rejects on any failed store. The pending receipt remains
+                // until it and delivery both succeed, without rewriting the manifest.
                 await deps.rebind({
                   workspaceId: held.workspaceId,
                   from: {

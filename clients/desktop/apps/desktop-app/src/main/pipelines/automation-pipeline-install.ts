@@ -13,7 +13,6 @@ import type { StoredPipelineInfo } from '@canopy/execution-engine/pipelines/stor
 import type {
   AutomationCapabilityPackageRequest,
   AutomationExistingPipelineInstall,
-  AutomationInstalledFromMetadata,
   InstallAutomationPipelinesRequest,
   InstallAutomationPipelinesResponse,
   PreviewAutomationPipelinesRequest,
@@ -27,7 +26,6 @@ import type {
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type { PipelineDefinitionInstall } from '@canopy/core-runtime/node/pipeline';
 import { SHARED_AUTOMATION_ACTION_PIPELINE_KEY } from '@canopy/protocol/automations';
-import { normalizePipelineAssets } from '@canopy/pipeline-interop/assets';
 import {
   AUTOMATION_PIPELINE_TREE_ENTRY_PATH,
   buildPackagedPipelineId,
@@ -45,22 +43,11 @@ import {
   type PipelineInstallIntent,
 } from './pipeline-install-intents';
 import {
-  hasCurrentRequiredPipelineAssets,
   installPipelineAssets,
   previewPipelineAssetChanges,
 } from './pipeline-asset-install';
 import { pipelineInstallAsCapabilityRecord } from './pipeline-package-install-store';
 import { upsertPackageInstallInDaemon } from '../lib/daemon-pipeline-package-route';
-import {
-  canInheritUserPipelineState,
-  inheritUserPipelineState,
-  readPipelineLocalMetadata,
-  WORKFLOW_STATE_UNAVAILABLE,
-} from './pipeline-local-metadata-store';
-import {
-  getUserPipelineOwner,
-  selectedOwnerContext,
-} from './pipeline-owner-policy';
 import {
   cacheAutomationCapabilityPackage,
   downloadAutomationCapabilityPackage,
@@ -69,9 +56,50 @@ import {
   recordInstalledPipelineOwner,
 } from './pipeline-package-service';
 import * as localPipelineService from './pipeline-service';
-import { copyRevisionPreferences } from './revision-preferences';
 import { writeInstalledDefinition } from './installed-definition-writes';
-import { possibleStoredSchedulePipelineId } from '../automations/workflow-schedules';
+
+/**
+ * Stage A of an automation install: materialize the package's
+ * `automation_pipeline` resources as local user pipelines before the
+ * automation exists, link each to the package with a pipeline-owner install
+ * record, and install the files each declares. Each pipeline installs
+ * through `core.pipeline.definition.import` of its `package-pipeline:`
+ * remote, which reads it from the verified package
+ * ({@link readPackagedPipelineRemote}); Stage A decides where each one goes
+ * and names the local pipeline it updates. Electron-main compatibility path
+ * for `core.initiatedWork`; no daemon route serves packages yet.
+ *
+ * Outcomes, per packaged pipeline key:
+ * - `kept`: the recorded local pipeline (`existingPipelines`) already has
+ *   this exact YAML; nothing is rewritten.
+ * - `reused`: an existing local pipeline is used. Either the recorded one,
+ *   rewritten in place with the new YAML because the share changed it
+ *   upstream (an update; its local copy still matched what was installed),
+ *   or one already linked to this package and hash (a retried Stage A), or,
+ *   for a dependency, an unlinked local pipeline with identical YAML. The
+ *   automation's own action pipeline never reuses an unlinked one: the
+ *   automation owns it and deletes it with itself (CAN-7285).
+ * - `created`: a new user pipeline was saved. Project pipelines install as
+ *   user pipelines with the same name.
+ *
+ * Every recorded pipeline and every blob is checked before anything is
+ * written, so a refusal (a locally edited pipeline, a blob that doesn't
+ * match its hash) leaves no pipeline, record or file behind. Each pipeline's
+ * files are installed before its document is saved, so a run never sees the
+ * new document without them (CAN-7336), and the document before its install
+ * record. Every write is noted in
+ * the install's intent record first (CAN-5633): a failure, or an exit that
+ * startup recovery finds, removes the pipelines it created and restores the
+ * ones it rewrote or linked, with their records and the supporting files it
+ * overwrote or added (CAN-5677). A retry is idempotent.
+ *
+ * {@link previewAutomationPipelines} runs the same checks and decisions for
+ * the update review and writes nothing but the package cache.
+ *
+ * `existingPipelines` entries whose key the package no longer lists are
+ * ignored here: the dependency keeps its local pipeline, and Stage B unlinks
+ * it from the previous package once the automation moves to the new one.
+ */
 
 interface PackagedPipelineResource {
   key: string;
@@ -86,25 +114,18 @@ interface PackagedPipelineDocument extends PackagedPipelineResource {
   pipeline: Pipeline;
 }
 
+/** Host facts for Stage A that never come from the renderer's request. */
 export interface AutomationPipelineInstallOptions {
+  /**
+   * Local pipelines installed automations already record. Stage A never
+   * takes one over for another key or another copy of the share: each
+   * installed copy keeps its own pipelines, so updating or removing one copy
+   * never changes another's.
+   */
   recordedPipelineIds?: ReadonlySet<string>;
-  installedFrom?: AutomationInstalledFromMetadata;
-  otherScheduledPipelineIds?: ReadonlySet<string>;
 }
 
-export function pipelinesOtherSchedulesRun(
-  activities: readonly ScheduledActivity[],
-  exceptAutomationId: string | undefined,
-): Set<string> {
-  const scheduled = new Set<string>();
-  for (const activity of activities) {
-    if (activity.id === exceptAutomationId) continue;
-    const id = possibleStoredSchedulePipelineId(activity);
-    if (id !== undefined) scheduled.add(id);
-  }
-  return scheduled;
-}
-
+/** The local pipelines installed automations record, by `installedFrom`. */
 export function pipelinesRecordedByAutomations(
   activities: readonly ScheduledActivity[],
 ): Set<string> {
@@ -122,67 +143,10 @@ export function pipelinesRecordedByAutomations(
   return recorded;
 }
 
-const stagedAssetRevisions = new Map<string, number>();
-
-export function rememberStagedAutomationAssets(
-  id: string,
-  revision: number | undefined,
-): void {
-  if (revision === undefined) return;
-  stagedAssetRevisions.set(id, revision);
-  if (stagedAssetRevisions.size > 256) {
-    const oldest = stagedAssetRevisions.keys().next().value;
-    if (oldest !== undefined) stagedAssetRevisions.delete(oldest);
-  }
-}
-
-export function stagedAutomationAssetRevision(id: string): number | undefined {
-  return stagedAssetRevisions.get(id);
-}
-
-export function forgetStagedAutomationAssets(id: string): void {
-  stagedAssetRevisions.delete(id);
-}
-
-const stagingInlineRevisions = new Set<string>();
-
-export const INLINE_REVISION_STAGING_MESSAGE =
-  'This workflow is still being set up. Try again in a moment.';
-
-export const INLINE_REVISION_INTERRUPTED_MESSAGE =
-  "This workflow's update didn't finish, so it doesn't run. Delete it, then update the automation again.";
-
-export function beginInlineRevisionStaging(id: string): void {
-  stagingInlineRevisions.add(id);
-}
-
-export function endInlineRevisionStaging(id: string): void {
-  stagingInlineRevisions.delete(id);
-}
-
-export function isInlineRevisionStaging(id: string): boolean {
-  return stagingInlineRevisions.has(id);
-}
-
-export function inlineRevisionRunRefusal(
-  pipelineId: string,
-): string | undefined {
-  if (isInlineRevisionStaging(pipelineId))
-    return INLINE_REVISION_STAGING_MESSAGE;
-  const metadata = readPipelineLocalMetadata({
-    type: 'stored',
-    source: 'user',
-    value: pipelineId,
-  });
-  if (metadata.installStaging === true)
-    return INLINE_REVISION_INTERRUPTED_MESSAGE;
-  return undefined;
-}
-
 type PipelineInstallPlan =
-  | { outcome: 'kept'; localPipelineId: string; alreadyInstalled?: true }
+  | { outcome: 'kept'; localPipelineId: string }
   | { outcome: 'reused'; localPipelineId: string; rewrite: boolean }
-  | { outcome: 'created'; previousPipelineId?: string };
+  | { outcome: 'created' };
 
 function invalidPackage(detail: string): Error {
   return new Error(
@@ -190,6 +154,7 @@ function invalidPackage(detail: string): Error {
   );
 }
 
+/** The package's pipelines and the files each declares, validated. */
 function packagedPipelineResources(
   manifest: PipelinePackageManifestV1,
 ): PackagedPipelineResource[] {
@@ -210,6 +175,7 @@ function packagedPipelineResources(
     ) {
       throw invalidPackage(`pipeline ${resource.id}`);
     }
+    // The blob must be the pipeline the share document pins.
     if (entry.sha256 !== pipelineContentHash) {
       throw invalidPackage(`"${resource.displayName}" doesn't match its hash`);
     }
@@ -233,6 +199,7 @@ function packagedPipelineResources(
   return Array.from(pipelines.values());
 }
 
+/** The local pipeline's current YAML hash, or undefined when it is gone. */
 function currentPipelineHash(localPipelineId: string): string | undefined {
   const raw = localPipelineService.getPipelineText(localPipelineId);
   return raw.success && raw.data !== undefined
@@ -240,6 +207,7 @@ function currentPipelineHash(localPipelineId: string): string | undefined {
     : undefined;
 }
 
+/** Refuses a local pipeline that doesn't hold the shared YAML exactly. */
 function assertStoredAsShared(
   localPipelineId: string,
   document: PackagedPipelineDocument,
@@ -248,22 +216,6 @@ function assertStoredAsShared(
     throw new Error(
       `"${document.displayName}" could not be saved exactly as shared. Try installing again.`,
     );
-}
-
-async function keptPipelineAssetsCurrent(
-  localPipelineId: string,
-  resources: PackagedPipelineDocument['assets'],
-): Promise<boolean> {
-  if (!(await hasCurrentRequiredPipelineAssets({ localPipelineId, resources })))
-    return false;
-  return !(
-    await previewPipelineAssetChanges({ localPipelineId, resources })
-  ).some(
-    (change) =>
-      change.added.length > 0 ||
-      change.updated.length > 0 ||
-      change.overwritten.length > 0,
-  );
 }
 
 async function readPackagedPipeline(
@@ -279,6 +231,7 @@ async function readPackagedPipeline(
   } catch {
     throw invalidPackage(`"${resource.displayName}" isn't text`);
   }
+  // The local store compares string hashes, so check the decoded text too.
   if (hashPipelinePackageYaml(rawPipeline) !== resource.pipelineContentHash) {
     throw invalidPackage(`"${resource.displayName}" doesn't match its hash`);
   }
@@ -296,19 +249,26 @@ interface PlannedAutomationPipelines {
   packagePath: string;
   documents: PackagedPipelineDocument[];
   plans: PipelineInstallPlan[];
-  revisionOwner?: string;
 }
 
+/**
+ * Everything Stage A checks and decides before it writes: the package is the
+ * reviewed one, no recorded pipeline was edited locally, every blob matches
+ * its hash, and where each pipeline goes. Writes only the package cache.
+ */
 async function planAutomationPipelines(
   request: AutomationCapabilityPackageRequest & {
     existingPipelines?: AutomationExistingPipelineInstall[];
   },
   options: AutomationPipelineInstallOptions,
+  /**
+   * Runs once the package's pipelines are read and checked, before any
+   * decision on where they go (Stage A's pin step).
+   */
   beforeDecide?: (
     documents: readonly PackagedPipelineDocument[],
     packageDigest: string,
   ) => Promise<void>,
-  { preview = false }: { preview?: boolean } = {},
 ): Promise<PlannedAutomationPipelines> {
   const download = await downloadAutomationCapabilityPackage(request);
   const resources = packagedPipelineResources(download.manifest);
@@ -319,35 +279,14 @@ async function planAutomationPipelines(
     string,
     { localPipelineId: string; expectedContentHash: string }
   >();
-  const existingRevisionKeys = new Set<string>();
-  const { installedFrom } = options;
-  const existingPipelines = installedFrom
-    ? (installedFrom.pipelineDependencies ?? []).map((dependency) => ({
-        key: dependency.key,
-        localPipelineId: dependency.localPipelineId,
-        expectedContentHash: dependency.pipelineContentHash,
-      }))
-    : (request.existingPipelines ?? []);
-  if (installedFrom?.bundledPipelineLocalId !== undefined) {
-    const expectedContentHash =
-      installedFrom.bundledPipelineContentHash ??
-      resourceByKey.get(SHARED_AUTOMATION_ACTION_PIPELINE_KEY)
-        ?.pipelineContentHash;
-    if (expectedContentHash !== undefined) {
-      existingPipelines.push({
-        key: SHARED_AUTOMATION_ACTION_PIPELINE_KEY,
-        localPipelineId: installedFrom.bundledPipelineLocalId,
-        expectedContentHash,
-      });
-    }
-  }
-  const revisionOwner =
-    installedFrom === undefined ? undefined : await selectedOwnerContext();
-  for (const existing of existingPipelines) {
+  for (const existing of request.existingPipelines ?? []) {
     validateId(existing.localPipelineId, 'pipeline id');
     if (!resourceByKey.has(existing.key)) continue;
     recordedByKey.set(existing.key, existing);
   }
+  // A recorded pipeline edited since it was installed refuses the whole
+  // install, before anything is written. One that already has the new YAML
+  // is not an edit.
   const assertRecordedUnedited = (): void => {
     for (const [key, recorded] of Array.from(recordedByKey)) {
       const current = currentPipelineHash(recorded.localPipelineId);
@@ -361,25 +300,6 @@ async function planAutomationPipelines(
     }
   };
   assertRecordedUnedited();
-  for (const [key, recorded] of Array.from(recordedByKey)) {
-    const current = currentPipelineHash(recorded.localPipelineId);
-    if (revisionOwner === undefined || current === undefined) continue;
-    await assertStoredPipelineContext(recorded.localPipelineId);
-    const unowned =
-      preview &&
-      readPipelineLocalMetadata({
-        type: 'stored',
-        source: 'user',
-        value: recorded.localPipelineId,
-      }).owner === undefined;
-    if (!preview) await getUserPipelineOwner(recorded.localPipelineId);
-    if (
-      !unowned &&
-      !canInheritUserPipelineState(recorded.localPipelineId, revisionOwner)
-    )
-      throw new Error(WORKFLOW_STATE_UNAVAILABLE);
-    existingRevisionKeys.add(key);
-  }
   const packagePath = await cacheAutomationCapabilityPackage(download);
   const documents: PackagedPipelineDocument[] = [];
   for (const resource of resources) {
@@ -387,84 +307,39 @@ async function planAutomationPipelines(
   }
   if (beforeDecide) {
     await beforeDecide(documents, download.digest);
+    // It may take a while (a download): check the recorded pipelines again.
     assertRecordedUnedited();
   }
 
+  // Decide where each pipeline goes, still without writing.
   const installs = await listPackageInstalls();
   const assigned = new Set<string>();
   const plans: PipelineInstallPlan[] = [];
   for (const document of documents) {
-    const recorded = recordedByKey.get(document.key);
-    const canKeep =
-      revisionOwner !== undefined &&
-      recorded !== undefined &&
-      existingRevisionKeys.has(document.key) &&
-      !assigned.has(recorded.localPipelineId) &&
-      !isPipelineDefinitionClaimed(recorded.localPipelineId) &&
-      currentPipelineHash(recorded.localPipelineId) ===
-        document.pipelineContentHash &&
-      installs.some(
-        (install) =>
-          install.localPipelineId === recorded.localPipelineId &&
-          install.distributionMode !== 'definition_only' &&
-          install.packageDigest === download.digest &&
-          install.pipelineContentHash === document.pipelineContentHash,
-      ) &&
-      (await keptPipelineAssetsCurrent(
-        recorded.localPipelineId,
-        document.assets,
-      ));
-    if (canKeep) {
-      assigned.add(recorded.localPipelineId);
-      plans.push({
-        outcome: 'kept',
-        localPipelineId: recorded.localPipelineId,
-        alreadyInstalled: true,
-      });
-      continue;
-    }
-    const plan: PipelineInstallPlan =
-      revisionOwner !== undefined &&
-      !(
-        recorded !== undefined &&
-        options.otherScheduledPipelineIds?.has(recorded.localPipelineId)
-      )
-        ? {
-            outcome: 'created',
-            ...(recorded && existingRevisionKeys.has(document.key)
-              ? { previousPipelineId: recorded.localPipelineId }
-              : {}),
-          }
-        : await planPipelineInstall(
-            document,
-            recorded,
-            installs,
-            download.digest,
-            assigned,
-            options.recordedPipelineIds ?? new Set(),
-          );
+    const plan = await planPipelineInstall(
+      document,
+      recordedByKey.get(document.key),
+      installs,
+      download.digest,
+      assigned,
+      options.recordedPipelineIds ?? new Set(),
+    );
     if (plan.outcome !== 'created') assigned.add(plan.localPipelineId);
     plans.push(plan);
   }
-  return {
-    packageDigest: download.digest,
-    packagePath,
-    documents,
-    plans,
-    revisionOwner,
-  };
+  return { packageDigest: download.digest, packagePath, documents, plans };
 }
 
+/**
+ * The update review's dry run of Stage A: the same checks and decisions,
+ * plus each pipeline's shared YAML and what install would do to the files of
+ * a pipeline already on this computer. Saves no pipeline, record or file.
+ */
 export async function previewAutomationPipelines(
   request: PreviewAutomationPipelinesRequest,
   options: AutomationPipelineInstallOptions = {},
 ): Promise<PreviewAutomationPipelinesResponse> {
-  const { documents, plans } = await planAutomationPipelines(
-    request,
-    options,
-    undefined,
-    { preview: true },
-  );
+  const { documents, plans } = await planAutomationPipelines(request, options);
   const pipelines: PreviewAutomationPipelinesResponse['pipelines'] = [];
   for (let index = 0; index < documents.length; index += 1) {
     const document = documents[index];
@@ -472,8 +347,6 @@ export async function previewAutomationPipelines(
     if (!document || !plan) continue;
     const localPipelineId =
       plan.outcome === 'created' ? undefined : plan.localPipelineId;
-    const previewAgainst =
-      plan.outcome === 'created' ? plan.previousPipelineId : localPipelineId;
     pipelines.push({
       key: document.key,
       ...(localPipelineId !== undefined ? { localPipelineId } : {}),
@@ -482,9 +355,9 @@ export async function previewAutomationPipelines(
       rewrites: plan.outcome === 'reused' && plan.rewrite,
       rawPipeline: document.rawPipeline,
       assetChanges:
-        previewAgainst !== undefined && document.assets.length > 0
+        localPipelineId !== undefined && document.assets.length > 0
           ? await previewPipelineAssetChanges({
-              localPipelineId: previewAgainst,
+              localPipelineId,
               resources: document.assets,
             })
           : [],
@@ -498,6 +371,8 @@ export async function installAutomationPipelines(
   options: AutomationPipelineInstallOptions = {},
 ): Promise<InstallAutomationPipelinesResponse> {
   const intent = await beginPipelineInstallIntent('automation');
+  // Held until every install record names the package, so another install's
+  // rollback cannot remove it in between.
   const lease = leasePipelinePackage(
     getPipelinePackagesDir(),
     request.packageRef.digest,
@@ -509,6 +384,9 @@ export async function installAutomationPipelines(
       await planAutomationPipelines(
         request,
         options,
+        // CAN-10044 rule C3: the packaged workflow's pinned plugins install
+        // before any pipeline, record or file is written; a refused pin
+        // refuses the whole stage.
         async (documents, packageDigest) => {
           const { installPackagedWorkflowPluginPins } =
             await import('../automations/shared-automation-install');
@@ -520,6 +398,7 @@ export async function installAutomationPipelines(
             remoteId: request.remoteId,
             source:
               request.source ?? (request.publicShare ? 'public' : 'shared'),
+            // IPC input: anything but text is an older caller's "none".
             ...(typeof request.shareContentHash === 'string'
               ? { shareContentHash: request.shareContentHash }
               : {}),
@@ -531,15 +410,6 @@ export async function installAutomationPipelines(
       committed,
     );
     await intent.finish(committed);
-    const created = new Set(
-      response.pipelines
-        .filter((item) => item.outcome === 'created')
-        .map((item) => item.localPipelineId),
-    );
-    for (const { definitionId, revision } of committed) {
-      if (created.has(definitionId))
-        rememberStagedAutomationAssets(definitionId, revision);
-    }
     return response;
   } catch (error) {
     await intent.rollBack().catch((rollbackError: unknown) => {
@@ -554,14 +424,14 @@ export async function installAutomationPipelines(
   }
 }
 
+/** The Stage A install a packaged pipeline's remote installs into. */
 interface AutomationPipelineInstallSession {
   readonly intent: PipelineInstallIntent;
   readonly packageDigest: string;
   readonly packagePath: string;
   readonly resources: ReadonlyMap<string, PackagedPipelineResource>;
+  /** The keys Stage A planned to rewrite in place; others are only linked. */
   readonly rewrites: ReadonlySet<string>;
-  readonly previousPipelineIds: ReadonlyMap<string, string>;
-  readonly revisionOwner?: string;
   readonly committed: CommittedMarkerClear[];
 }
 
@@ -570,13 +440,7 @@ const automationPipelineInstalls =
 
 async function installPlannedAutomationPipelines(
   intent: PipelineInstallIntent,
-  {
-    packageDigest,
-    packagePath,
-    documents,
-    plans,
-    revisionOwner,
-  }: PlannedAutomationPipelines,
+  { packageDigest, packagePath, documents, plans }: PlannedAutomationPipelines,
   committed: CommittedMarkerClear[],
 ): Promise<InstallAutomationPipelinesResponse> {
   const { importRemotePipeline } =
@@ -585,17 +449,8 @@ async function installPlannedAutomationPipelines(
     intent,
     packageDigest,
     packagePath,
-    revisionOwner,
     committed,
     resources: new Map(documents.map((document) => [document.key, document])),
-    previousPipelineIds: new Map(
-      documents.flatMap((document, index) => {
-        const plan = plans[index];
-        return plan?.outcome === 'created' && plan.previousPipelineId
-          ? [[document.key, plan.previousPipelineId] as const]
-          : [];
-      }),
-    ),
     rewrites: new Set(
       documents
         .filter((_document, index) => {
@@ -611,30 +466,6 @@ async function installPlannedAutomationPipelines(
       const document = documents[index];
       const plan = plans[index];
       if (!document || !plan) continue;
-      if (plan.outcome === 'kept' && plan.alreadyInstalled) {
-        if (
-          revisionOwner === undefined ||
-          !canInheritUserPipelineState(plan.localPipelineId, revisionOwner)
-        )
-          throw new Error(WORKFLOW_STATE_UNAVAILABLE);
-        assertStoredAsShared(plan.localPipelineId, document);
-        if (
-          !(await keptPipelineAssetsCurrent(
-            plan.localPipelineId,
-            document.assets,
-          ))
-        )
-          throw new Error(
-            'Workflow files changed during the update. Try again.',
-          );
-        pipelines.push({
-          key: document.key,
-          localPipelineId: plan.localPipelineId,
-          pipelineContentHash: document.pipelineContentHash,
-          outcome: plan.outcome,
-        });
-        continue;
-      }
       let installed: PipelineInfo;
       try {
         installed = await importRemotePipeline({
@@ -643,6 +474,7 @@ async function installPlannedAutomationPipelines(
             pipelineKey: document.key,
           }),
           expectedRemoteVersion: document.pipelineContentHash,
+          // Prompts name a project pipeline by the name the author saw.
           nameOverride: document.displayName || document.pipeline.name,
           ...(plan.outcome === 'created'
             ? {}
@@ -664,6 +496,7 @@ async function installPlannedAutomationPipelines(
   });
 }
 
+/** A packaged pipeline as the desktop's remote reader hands it to core. */
 export interface PackagedPipelineRemote {
   readonly name: string;
   readonly description: string;
@@ -673,6 +506,16 @@ export interface PackagedPipelineRemote {
   install(write: PipelineDefinitionInstall): Promise<PipelineInfo>;
 }
 
+/**
+ * A pipeline the capability package of a running Stage A install carries,
+ * read from the verified package cache, as a remote core installs from.
+ * Its version is the pipeline's content hash. The install creates the
+ * local pipeline under the id core chose, or updates the one Stage A named
+ * (keeping the recipient's name, description and icon, or only linking it
+ * when it already has this YAML). Its files are installed before the
+ * document is saved, and its install record after, each write noted in the
+ * install's intent record first.
+ */
 export async function readPackagedPipelineRemote(
   remoteDefinitionId: string,
 ): Promise<PackagedPipelineRemote | null> {
@@ -693,56 +536,22 @@ export async function readPackagedPipelineRemote(
     remoteVersion: document.pipelineContentHash,
     install: async (write) => {
       const localPipelineId = write.definitionId;
-      const previousPipelineId = session.previousPipelineIds.get(document.key);
-      const { revisionOwner } = session;
       const written = await materializePipeline(
         document,
         write,
         session.rewrites.has(document.key),
         intent,
         async (id) => {
-          if (
-            previousPipelineId !== undefined &&
-            (revisionOwner === undefined ||
-              !canInheritUserPipelineState(previousPipelineId, revisionOwner))
-          )
-            throw new Error(WORKFLOW_STATE_UNAVAILABLE);
-          if (previousPipelineId !== undefined && previousPipelineId !== id) {
-            const predecessor =
-              localPipelineService.getPipeline(previousPipelineId);
-            if (!predecessor.success || !predecessor.data)
-              throw new Error(WORKFLOW_STATE_UNAVAILABLE);
-            await copyRevisionPreferences(
-              { id: previousPipelineId, content: predecessor.data.content },
-              { id, content: document.pipeline },
-            );
-          }
-          const declaredAssetIds =
-            normalizePipelineAssets(document.pipeline.assets)?.map(
-              (asset) => asset.id,
-            ) ?? [];
-          if (
-            document.assets.length === 0 &&
-            (previousPipelineId === undefined || declaredAssetIds.length === 0)
-          )
-            return;
+          if (document.assets.length === 0) return;
           await installPipelineAssets({
             localPipelineId: id,
             packagePath: session.packagePath,
             resources: document.assets,
-            declaredAssetIds,
-            previousPipelineId,
             beforeWrite: (plan) => intent.noteAssetFiles(id, plan),
           });
         },
-        revisionOwner,
       );
       assertStoredAsShared(localPipelineId, document);
-      if (
-        previousPipelineId !== undefined &&
-        !inheritUserPipelineState(previousPipelineId, localPipelineId)
-      )
-        throw new Error(WORKFLOW_STATE_UNAVAILABLE);
       const record = {
         localPipelineId,
         pipelineContentHash: document.pipelineContentHash,
@@ -792,6 +601,8 @@ async function planPipelineInstall(
   if (recorded && !assigned.has(recorded.localPipelineId)) {
     const current = currentPipelineHash(recorded.localPipelineId);
     if (current !== undefined) {
+      // The recorded pipeline belongs to this automation's earlier install;
+      // it must still be usable in the current context.
       await assertStoredPipelineContext(recorded.localPipelineId);
       if (isPipelineDefinitionClaimed(recorded.localPipelineId))
         throw new Error(
@@ -806,10 +617,14 @@ async function planPipelineInstall(
           };
     }
   }
+  // Past this point a pipeline is reused only when no installed automation
+  // records it: another copy's pipeline stays that copy's.
   const taken = new Set(assigned);
   recordedByAutomations.forEach((localPipelineId) => {
     taken.add(localPipelineId);
   });
+  // A pipeline an earlier attempt linked to this package and hash; never
+  // one an install still running created, which its rollback would remove.
   for (const install of installs) {
     if (
       install.distributionMode === 'definition_only' ||
@@ -831,6 +646,9 @@ async function planPipelineInstall(
       rewrite: false,
     };
   }
+  // CAN-7285: the automation owns the pipeline its action runs and deletes
+  // it with itself, so that one is never a local pipeline the person
+  // already had; only a dependency reuses one.
   if (document.key === SHARED_AUTOMATION_ACTION_PIPELINE_KEY)
     return { outcome: 'created' };
   const unlinked = await findReusableUnlinkedPipeline(
@@ -848,21 +666,31 @@ async function materializePipeline(
   write: PipelineDefinitionInstall,
   rewrite: boolean,
   intent: PipelineInstallIntent,
+  /**
+   * Installs the pipeline's files. It runs after the definition is noted and
+   * before the document is saved: the saved document is the install's
+   * commit point, so a run never reads it without its files (CAN-7336). A
+   * pipeline that is only linked saves nothing, so its files wait for the
+   * exact-bytes check instead.
+   */
   installFiles: (localPipelineId: string) => Promise<void>,
-  revisionOwner?: string,
 ): Promise<StoredPipelineInfo | null> {
   const localPipelineId = write.definitionId;
   if (write.replaces) {
+    // Kept, or reused as it is: only linked, so an edit made since Stage A
+    // planned fails the exact-bytes check instead of being overwritten.
     if (!rewrite) {
       await intent.noteDefinition({
         definitionId: localPipelineId,
         change: 'linked',
         contentHash: document.pipelineContentHash,
       });
+      // No document is saved here, so the check comes before any file.
       assertStoredAsShared(localPipelineId, document);
       await installFiles(localPipelineId);
       return null;
     }
+    // Rewrite in place, keeping the recipient's name, description and icon.
     const existing = localPipelineService.getPipeline(localPipelineId);
     if (!existing.success || !existing.data) {
       throw new Error(
@@ -914,12 +742,6 @@ async function materializePipeline(
       saved.error ?? `"${document.displayName}" could not be saved`,
     );
   }
-  await recordInstalledPipelineOwner(
-    saved.data.id,
-    true,
-    undefined,
-    undefined,
-    revisionOwner,
-  );
+  await recordInstalledPipelineOwner(saved.data.id, true);
   return saved.data;
 }

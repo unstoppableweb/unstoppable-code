@@ -36,6 +36,7 @@ export interface BrowserBarActions {
   readonly urlDraft: string;
   readonly setUrlDraft: (value: string) => void;
   readonly urlError: string | null;
+  /** Names the search engine that typed keywords go to. */
   readonly urlPlaceholder: string;
   readonly urlInputRef: RefObject<HTMLInputElement | null>;
   readonly handleKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void;
@@ -48,12 +49,19 @@ export interface BrowserBarActions {
   readonly togglePick: () => void;
   readonly screenshot: () => void;
   readonly openExternally: () => void;
+  /**
+   * `file:` pages open in the default web browser through the session-bound
+   * main path; blank tabs stay disabled.
+   */
   readonly canOpenExternally: boolean;
+  /** Why the current local page's latest external open failed, if it did. */
   readonly externalOpenFailure: InlineFailure | null;
+  /** Clears {@link externalOpenFailure}. */
   readonly dismissExternalOpenFailure: () => void;
   readonly isLoading: boolean;
 }
 
+/** Whether the tab shows as failed, so its view may be gone in main. */
 function isFailedTab(
   projectId: string,
   worktreeId: string,
@@ -65,6 +73,11 @@ function isFailedTab(
   );
 }
 
+/**
+ * Everything a browser bar does, independent of how it is drawn: the address
+ * draft and its validation, navigation, and the page tools. Both the classic
+ * bar and the early-access address bar render from this.
+ */
 export function useBrowserBarActions(
   browserId: string,
   snapshot: BrowserSessionSnapshot,
@@ -83,10 +96,14 @@ export function useBrowserBarActions(
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const [externalOpenFailure, setExternalOpenFailure] =
     useState<InlineFailure | null>(null);
+  // Bumped by each external open, navigation, reload, browser or runtime
+  // change and unmount, so a rejection that arrives after any of them is
+  // dropped.
   const externalOpenAttemptRef = useRef(0);
   const runtimeGeneration = snapshot.profile?.runtimeGeneration;
   const documentLoading = snapshot.loading;
 
+  // Keep the input in sync with committed navigation (back/forward/redirects).
   useEffect(() => {
     setUrlDraft(snapshot.url);
     setUrlError(null);
@@ -94,6 +111,9 @@ export function useBrowserBarActions(
     setExternalOpenFailure(null);
   }, [snapshot.url]);
 
+  // A reused bar can switch browsers, and a profile switch replaces the
+  // runtime under the same tab and URL; a closed bar must not take a late
+  // result either.
   useEffect(() => {
     externalOpenAttemptRef.current += 1;
     setExternalOpenFailure(null);
@@ -102,12 +122,19 @@ export function useBrowserBarActions(
     };
   }, [browserId, runtimeGeneration]);
 
+  // Main marks every new document load as loading, a same-URL reload
+  // included; title and favicon updates leave it unchanged.
   useEffect(() => {
     if (!documentLoading) return;
     externalOpenAttemptRef.current += 1;
     setExternalOpenFailure(null);
   }, [documentLoading]);
 
+  // Address-bar focus requests (ECW-7984): ⌘/Ctrl+T creates a browser tab
+  // whose bar should come up focused, and ⌘/Ctrl+L focuses the active tab's
+  // bar — from both the renderer chord path and the main-process native-page
+  // path. The pending request survives until this bar mounts (a brand-new
+  // tab's bar renders one commit later).
   useEffect(() => {
     const focusUrlInput = (): void => {
       const input = urlInputRef.current;
@@ -140,6 +167,9 @@ export function useBrowserBarActions(
   );
 
   const handleNavigate = useCallback((): void => {
+    // One classifier, shared with main, picks both the verdict and the copy —
+    // the bar no longer re-parses the scheme to guess which message to show.
+    // Keywords search with the engine chosen in Settings → Browser.
     const verdict = classifyBrowserBarInput(
       urlDraft,
       localServersOnly,
@@ -150,12 +180,20 @@ export function useBrowserBarActions(
       return;
     }
     setUrlError(null);
+    // A submit replaces the document, even for the same URL and before main
+    // reports the load.
     externalOpenAttemptRef.current += 1;
     setExternalOpenFailure(null);
     const url = verdict.url;
     void (async (): Promise<void> => {
       const store = useBrowserStore.getState();
+      // A tab can be typed into while it is still opening (or before a
+      // restored tab rematerializes): show the URL loading now, and navigate
+      // once its session exists. A tab that could not be opened shows that
+      // failure with Retry instead.
       const pending = store.startPendingNavigation(browserId, url);
+      // A failed tab may be marked live although main already retired it:
+      // it opens again on the typed address, loaded once by its new view.
       if (isFailedTab(projectId, worktreeId, browserId)) {
         if (await store.reopenLiveView(projectId, worktreeId, browserId, url))
           return;
@@ -167,6 +205,10 @@ export function useBrowserBarActions(
       ) {
         return;
       }
+      // Recreating an inert tab loads the submitted URL in its create; only
+      // a session that came up blank (or was already live) still needs it.
+      // When several URLs were submitted while opening, only the latest one
+      // navigates.
       if (pending && pendingBrowserNavigationUrl(browserId) !== url) {
         return;
       }
@@ -203,10 +245,13 @@ export function useBrowserBarActions(
 
   const refresh = useCallback((): void => {
     setUrlError(null);
+    // Reload replaces the document, even before main reports the load.
     externalOpenAttemptRef.current += 1;
     setExternalOpenFailure(null);
     void (async (): Promise<void> => {
       const store = useBrowserStore.getState();
+      // A failed tab may be marked live although main already retired it; a
+      // view opened again already loads its URL.
       if (isFailedTab(projectId, worktreeId, browserId)) {
         if (await store.reopenLiveView(projectId, worktreeId, browserId))
           return;
@@ -288,6 +333,8 @@ export function useBrowserBarActions(
   }, [addScreenshot, browserId, setInspectorOpen, setInspectorTab]);
 
   const hasUrl = snapshot.url.length > 0;
+  // `file:` pages open in the default web browser: main checks that the URL is
+  // this tab's current page and never hands it to the file type's handler.
   const canOpenExternally = hasUrl;
 
   const openExternally = useCallback((): void => {
@@ -299,6 +346,9 @@ export function useBrowserBarActions(
     void window.api.browser
       .openExternal({ url, browserId })
       .catch((caught: unknown) => {
+        // HTTP(S) failures keep showing nothing (CAN-9156 scope), and a newer
+        // attempt, navigation or browser change makes this one obsolete. Main
+        // already recorded every rejection.
         if (
           !isFileBrowserUrl(url) ||
           attempt !== externalOpenAttemptRef.current
@@ -309,6 +359,9 @@ export function useBrowserBarActions(
           setExternalOpenFailure(
             inlineFailureWithMainSentence(
               appError,
+              // Only for a local file: page failing to open from the
+              // built-in browser: "this page" is the one in this tab, and
+              // "your web browser" is the default one it was handed to.
               "Couldn't open this page in your web browser.",
             ),
           );

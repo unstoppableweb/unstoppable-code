@@ -4,6 +4,7 @@ import type { MarketplaceInfo } from '@canopy/execution-engine/types/plugins';
 import { entryIdForSelection } from '@/lib/relatedCapabilities';
 import { useNavigationStore } from '@/stores/navigationStore';
 
+/** Opens a catalog plugin's entry on the Plugins page, curated ones included. */
 export function openClaudeModPluginDetails(
   details: ClaudeModPluginDetailsTarget,
 ): void {
@@ -16,6 +17,7 @@ export function openClaudeModPluginDetails(
       }
     } catch (error) {
       reportClientAppError(error);
+      // Without the list, a non-curated entry id is still the right one.
     }
     useNavigationStore.getState().openPluginsNavigation({
       kind: 'entry-detail',

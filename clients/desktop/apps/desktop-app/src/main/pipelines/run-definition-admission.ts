@@ -15,10 +15,15 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-id
 import { withPipelinePresentation } from './pipeline-definition-presentation';
 
 export interface AdmittedRunDefinition {
+  /** The validated document the run executes and snapshots. */
   readonly pipeline: Pipeline;
   readonly definition: PipelineDefinition;
 }
 
+/**
+ * Electron main's run start path. It alone may read a definition for a run
+ * owner, once it has resolved and authorized that owner.
+ */
 export const PIPELINE_RUN_ADMISSION_CALLER: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
   clientInstanceId: 'electron-main-pipeline-run-admission',
@@ -28,10 +33,22 @@ export const PIPELINE_RUN_ADMISSION_CALLER: CanopyCallerDescriptor = {
 };
 
 export interface RunDefinitionAdmission {
+  /**
+   * The owner a global run was authorized for. Core reads the definition as
+   * that owner may use it; without one, through the navigation context.
+   */
   readonly owner?: string;
+  /** The project a run without an owner read is authorized in. */
   readonly projectId?: string;
 }
 
+/**
+ * The validated definition a stored (user or bundled) run executes, read
+ * through `core.pipeline.definition.get` rather than taken from the caller.
+ * `null` when core has no such definition, as for an inline one. A stored
+ * definition that no longer validates refuses the run with its first
+ * diagnostic.
+ */
 export async function admitStoredRunDefinition(
   definitionId: string,
   admission: RunDefinitionAdmission = {},
@@ -68,10 +85,15 @@ export async function admitStoredRunDefinition(
 }
 
 export interface AdmittedCuratedRunDefinition extends AdmittedRunDefinition {
+  /**
+   * The managed revision the same read refreshed, with its cached file.
+   */
   readonly managed: PipelineData;
+  /** The revision's package, which the run executes with. */
   readonly pipelinePackage?: NonNullable<ExecutionOptions['pipelinePackage']>;
 }
 
+/** A refusal in the words of the source that refused it. */
 function sourceMessage(error: CanopyOperationError): string {
   const cause = error.runtimeCause;
   return cause instanceof Error && cause.message
@@ -79,6 +101,12 @@ function sourceMessage(error: CanopyOperationError): string {
     : error.payload.message;
 }
 
+/**
+ * The validated revision a curated run executes, read through
+ * `core.pipeline.definition.get` like a stored run's. Core's curated source
+ * refreshes the managed revision and its package in that one read; a revision
+ * that does not validate refuses the run with its first diagnostic.
+ */
 export function admitCuratedRunDefinition(
   definitionId: string,
 ): Promise<AdmittedCuratedRunDefinition> {

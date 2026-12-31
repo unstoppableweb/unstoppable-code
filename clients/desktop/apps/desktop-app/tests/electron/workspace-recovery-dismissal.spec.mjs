@@ -4,6 +4,8 @@ import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 let nextRecoveryFixtureToken = 0;
 
 async function installBlockedRecoveryFixture(electronApp, recoverable = false) {
+  // Stand in for a blocked daemon at the IPC seam; exercise the real host,
+  // preload, polling and shared notice without changing recovery records.
   nextRecoveryFixtureToken += 1;
   const fixtureToken = nextRecoveryFixtureToken;
   await electronApp.evaluate(
@@ -147,7 +149,9 @@ async function installBlockedRecoveryFixture(electronApp, recoverable = false) {
       } catch (error) {
         try {
           cleanup();
-        } catch {}
+        } catch {
+          // Preserve the original install error.
+        }
         throw error;
       }
     },
@@ -168,6 +172,8 @@ async function installBlockedRecoveryFixture(electronApp, recoverable = false) {
 }
 
 test('dismissed workspace recovery returns for new entries and relaunch without changing recovery', async () => {
+  // Two Electron + core-daemon launches, three renderer reloads, and three
+  // ordinary 10 s recovery polls (~30 s floor) exceed the 60 s default under load.
   test.setTimeout(120_000);
   const { electronApp: initialApp, userDataDir } = await launchCanopy();
   let electronApp = initialApp;
@@ -182,9 +188,8 @@ test('dismissed workspace recovery returns for new entries and relaunch without 
     await window.reload();
     let notice = window.getByTestId('w5-recovery-notice');
     await expect(notice).toBeVisible();
-    await expect(notice.getByTestId('w5-recovery-details-count')).toHaveText(
-      'Copy details lists 1 item.',
-    );
+    await expect(notice.locator('li')).toHaveCount(1);
+    // A failed create reservation is diagnostic only, not a cold-recovery target.
     await expect(notice.getByTestId('w5-recovery-start')).toHaveCount(0);
     await notice
       .getByRole('button', {
@@ -196,6 +201,8 @@ test('dismissed workspace recovery returns for new entries and relaunch without 
     expect(await readFixture()).toEqual(initial);
 
     await electronApp.evaluate(() => {
+      // The live controller grants recovery for a recoverable commit, never
+      // for the lone core.worktree.create reservation above.
       globalThis.workspaceRecoveryFixture.status.entries.push({
         id: 'commit:1',
         operation: 'Commit 1',
@@ -203,10 +210,9 @@ test('dismissed workspace recovery returns for new entries and relaunch without 
       });
       globalThis.workspaceRecoveryFixture.status.canRecover = true;
     });
+    // The running host's ordinary status refresh discovers the new entry.
     await expect(notice).toBeVisible({ timeout: 20_000 });
-    await expect(notice.getByTestId('w5-recovery-details-count')).toHaveText(
-      'Copy details lists 2 items.',
-    );
+    await expect(notice.locator('li')).toHaveCount(2);
     await expect(notice.getByTestId('w5-recovery-start')).toBeVisible();
     const withNewEntry = await readFixture();
     await notice
@@ -218,10 +224,12 @@ test('dismissed workspace recovery returns for new entries and relaunch without 
     await expect(notice).toHaveCount(0);
     expect(await readFixture()).toEqual(withNewEntry);
 
+    // q-30: acknowledging both records also hides the remaining commit alone.
     const readsBeforeRemoval = await electronApp.evaluate(() => {
       globalThis.workspaceRecoveryFixture.status.entries.shift();
       return globalThis.workspaceRecoveryStatusReads;
     });
+    // Observe two ordinary polls so this cannot pass before the removal is read.
     await expect
       .poll(
         () =>
@@ -239,6 +247,7 @@ test('dismissed workspace recovery returns for new entries and relaunch without 
       },
     });
 
+    // A renderer reload restores the same recovery action without preparing it.
     await window.reload();
     await expect(notice.getByTestId('w5-recovery-start')).toBeVisible();
     expect(await readFixture()).toEqual(recoverable);
@@ -250,6 +259,8 @@ test('dismissed workspace recovery returns for new entries and relaunch without 
       .click();
     await expect(notice).toHaveCount(0);
 
+    // Dismissal lasts only in renderer memory. Relaunch with the same profile
+    // and unchanged blocked IDs to recover the Restart for recovery action.
     await restoreFixture();
     restoreFixture = null;
     await closeCanopy(electronApp, userDataDir, { keepUserData: true });
@@ -260,9 +271,7 @@ test('dismissed workspace recovery returns for new entries and relaunch without 
     await window.reload();
     notice = window.getByTestId('w5-recovery-notice');
     await expect(notice).toBeVisible();
-    await expect(notice.getByTestId('w5-recovery-details-count')).toHaveText(
-      'Copy details lists 1 item.',
-    );
+    await expect(notice.locator('li')).toHaveCount(1);
     expect(await readFixture()).toEqual(recoverable);
     await notice.getByTestId('w5-recovery-start').click();
     await expect.poll(async () => (await readFixture()).restarts).toBe(1);
@@ -288,6 +297,7 @@ test('dismissed workspace recovery returns for new entries and relaunch without 
     try {
       await restoreFixture?.();
     } catch {
+      // Best-effort restore when tearing down after an earlier failure.
     } finally {
       await closeCanopy(electronApp, userDataDir);
     }

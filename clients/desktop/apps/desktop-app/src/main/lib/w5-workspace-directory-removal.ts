@@ -10,8 +10,7 @@ import {
   isWorkEntryRegistryLockEntry,
   isWorkEntryRegistryRetiredEntry,
 } from '@canopy/core-runtime/node/work-entries';
-import './local-git-host';
-import { removeArchiveTree } from '@canopy/core-runtime/node/archive/io/archive-file-operations';
+import { removeArchiveTree } from '../archive/archive-file-operations';
 import { getWorkspaceDir } from './paths';
 import { currentW5CommitScope } from './w5-commit-scope';
 import { logMainProcessWarn } from './main-process-logging';
@@ -40,6 +39,9 @@ async function isReservedRecordEntry(
   directory: string,
   child: string,
 ): Promise<boolean> {
+  // CAN-9912: another process may hold the Work Entry registry lock, and the
+  // retired marker fences its writers. Keep both until the index removal
+  // commits; the folder stage drops them under the lock.
   if (
     child.toLowerCase() === INCARNATION_MARKER ||
     /^(?:workspace|worktrees)\.json$/iu.test(child) ||
@@ -52,6 +54,7 @@ async function isReservedRecordEntry(
     return true;
   const entry = await entryIdentity(join(directory, child));
   if (!entry) return true;
+  // Filesystem alias rules need not match Unicode case folding. Do not follow links.
   for (const recordName of [
     INCARNATION_MARKER,
     'workspace.json',
@@ -71,6 +74,12 @@ function assertOutsideCommit(): void {
     );
 }
 
+/**
+ * Maps `storageKey -> uuid` from `worktrees.json` using the normalized
+ * `readWorktreeList` parser (which derives canonical UUIDs for v1 rows) so
+ * workspace deletion publishes the `dataCleanup` hold under the canonical
+ * worktree ID rather than a legacy storage-key alias (CAN-9905).
+ */
 async function readStorageKeyToWorktreeIdMap(
   workspaceId: string,
   workspaceDirectory: string,
@@ -89,10 +98,17 @@ async function readStorageKeyToWorktreeIdMap(
       }
       return map;
     }
-  } catch {}
+  } catch {
+    // Missing or unreadable worktrees.json falls back to captured scope/storageKey.
+  }
   return map;
 }
 
+/**
+ * Single workspace-wide confirmation budget across all targets in a workspace
+ * deletion so a stalled daemon fails fast and defers remaining targets instead
+ * of waiting serially per worktree (CAN-9905).
+ */
 const WORKSPACE_HOLD_CONFIRMATION_BUDGET_MS = 6_000;
 
 export interface WorkspacePanelLayoutTarget {
@@ -106,6 +122,7 @@ interface ActiveWorkspacePanelLayoutHoldScope {
   readonly deferredTargets: Map<string, WorkspacePanelLayoutTarget>;
   readonly storageKeyToWorktreeId: Map<string, string>;
   readonly unconfirmedWorktreeIds: Set<string>;
+  /** When the workspace-wide confirmation budget started. */
   readonly startedAt: number;
   daemonUnavailable: boolean;
 }
@@ -123,12 +140,23 @@ function currentActiveWorkspaceHoldScope(
   return stack[stack.length - 1] ?? null;
 }
 
+/** Whether a caller already holds a workspace-level panel-layout cleanup scope. */
 export function hasActiveWorkspacePanelLayoutHoldScope(
   workspaceId: string,
 ): boolean {
   return currentActiveWorkspaceHoldScope(workspaceId) !== null;
 }
 
+/**
+ * Inside an active workspace deletion, holds one entry's data under that
+ * deletion's scope instead of a fresh per-entry confirmation (CAN-9905).
+ * Returns null outside a workspace deletion. An entry the scope already
+ * holds is reused; once the daemon proved unavailable or the shared budget
+ * ran out, the entry is deferred without another confirmation and queued
+ * with the scope's other targets after the commit. A hold confirmed here is
+ * adopted by the scope, so it stays until the workspace removal settles.
+ * The returned release is a no-op: the scope owns every hold.
+ */
 export async function holdWorktreeDataInWorkspaceDeletion(
   workspaceId: string,
   worktreeId: string,
@@ -176,6 +204,11 @@ function recordDeferredWorkspaceLayoutTarget(
   }
 }
 
+/**
+ * Reads canonical Work Entry IDs from `work-entries.json` when present and
+ * readable, so workspace-level holds fence every live Cowork/Work Entry scope
+ * even if it has not yet written `panel-layout.json`.
+ */
 async function readWorkEntryIdsFromDisk(
   workspaceDirectory: string,
 ): Promise<readonly string[]> {
@@ -208,12 +241,43 @@ async function readWorkEntryIdsFromDisk(
 }
 
 export interface WorkspacePanelLayoutCleanupHolds {
+  /**
+   * Queues deferred `workspaceDeleted` panel-layout cleanups for every target
+   * whose daemon fence hold or daemon layout cleanup could not be confirmed
+   * before W5 removal committed.
+   */
   readonly queueFailedForPostCommit: () => Promise<void>;
+  /**
+   * Queues deferred `workspaceDeleted` panel-layout cleanups for EVERY target
+   * in the workspace when a staged W5 removal ends with an uncertain outcome,
+   * so even previously cleaned layouts are swept if a save lands before
+   * recovery commits the removal.
+   */
   readonly queueAllForUncertainCommit: () => Promise<void>;
+  /**
+   * Detaches this call's active scope stack frame without releasing the
+   * underlying daemon `dataCleanup` holds (used when an uncertain staged W5
+   * commit retains the daemon holds until recovery settles).
+   */
   readonly detachScope: () => void;
+  /** Releases all confirmed daemon `dataCleanup` holds idempotently. */
   readonly releaseAll: () => void;
 }
 
+/**
+ * Captures every canonical worktree / Work Entry scope (and any existing
+ * `worktree-data/*` folder) for a workspace before destructive cleanup begins,
+ * cancels pending saves, and holds confirmed daemon `dataCleanup` fences across
+ * both non-W5 child cleanup and the W5 canonical record removal commit.
+ *
+ * Also registers an active workspace hold scope so any additional hold
+ * confirmed while cleaning `worktree-data/*` is adopted into the same scope
+ * and held through record removal, and any failed cleanup is deferred to
+ * `queueFailedForPostCommit()` rather than queued before commit.
+ *
+ * Targets that have no `panel-layout.json` yet are still fenced so a concurrent
+ * debounced save cannot create a layout after enumeration while the row exists.
+ */
 export async function acquireWorkspacePanelLayoutCleanupHolds(
   workspaceId: string,
   options?: {
@@ -267,7 +331,9 @@ export async function acquireWorkspacePanelLayoutCleanupHolds(
         addTarget(worktreeId, storageKey);
       }
     }
-  } catch {}
+  } catch {
+    // Missing or unreadable worktree-data directory; canonical rows above still hold.
+  }
 
   const { panelLayoutPersistenceStore } = await import('../panels/persistence');
   const scope: ActiveWorkspacePanelLayoutHoldScope = {
@@ -371,6 +437,14 @@ export async function acquireWorkspacePanelLayoutCleanupHolds(
   };
 }
 
+/**
+ * Cleans `<workspace>/worktree-data` during whole-workspace teardown without
+ * ever unlinking daemon-owned `panel-layout.json` from Electron main
+ * (CAN-9905). Each entry delegates `panel-layout.json` unlink to `core-daemon`
+ * under an active or newly confirmed `dataCleanup` hold, queues a
+ * `workspaceDeleted` deferred purge if hold confirmation or daemon cleanup
+ * fails, removes only sibling entries, and tidies empty folders with `rmdir`.
+ */
 export async function removeWorkspaceWorktreeDataPreservingPanelLayout(
   workspaceId: string,
   workspaceDirectory: string,
@@ -458,6 +532,10 @@ export async function removeWorkspaceWorktreeDataPreservingPanelLayout(
         activeScope.unconfirmedWorktreeIds.has(worktreeId));
     if (!skipUnconfirmedInScope) {
       try {
+        // Reuse the caller's workspace-deletion hold when already confirmed so
+        // the fence stays active through W5 record removal; when a new hold is
+        // confirmed inside an active workspace deletion scope, adopt it into
+        // that scope so it is never released before workspace removal commits.
         if (!hasConfirmedWorktreeDataHold(workspaceId, worktreeId)) {
           const acquiredRelease = await confirmTrackedWorktreeDataHold(
             workspaceId,
@@ -476,6 +554,8 @@ export async function removeWorkspaceWorktreeDataPreservingPanelLayout(
         );
         cleaned = true;
       } catch {
+        // Fence confirmation or daemon cleanup failed; preserve panel-layout.json
+        // on disk and queue a deferred purge below (or at post-commit if scoped).
         if (activeScope !== null) {
           activeScope.daemonUnavailable = true;
           activeScope.unconfirmedWorktreeIds.add(worktreeId);
@@ -540,6 +620,7 @@ export async function removeWorkspaceWorktreeDataPreservingPanelLayout(
   await rmdir(worktreeDataDir).catch(() => undefined);
 }
 
+/** Q2(b): clean non-W5 children before committing record removals. */
 export async function removeWorkspaceNonW5Children(
   workspaceId: string,
 ): Promise<void> {
@@ -590,6 +671,8 @@ export async function removeWorkspaceNonW5Children(
       );
       continue;
     }
+    // The archive boundary rechecks before permission repair; no unchecked retries.
+    // Path-based removal still has a last-check/syscall race, including descendants.
     await removeArchiveTree(
       join(directory, child),
       directory,
@@ -601,11 +684,16 @@ export async function removeWorkspaceNonW5Children(
   }
 }
 
+/** Never recursively remove here: a peer may have recreated the records. */
 export async function removeWorkspaceDirectoryAfterRecordRemoval(
   workspaceId: string,
 ): Promise<void> {
   assertOutsideCommit();
   await drainDirectoryEffects(getWorkspaceDir(workspaceId));
+  // Waits out a live holder and reclaims a dead one's lockfile, lifts the
+  // retired marker under it, and releasing unlinks the lock. A missing folder
+  // takes no lock. The index removal already committed, so a failure here only
+  // keeps the folder (logged below).
   await clearWorkEntryRegistryRetired(
     join(getWorkspaceDir(workspaceId), WORK_ENTRIES_FILE_NAME),
     { platform: hostPlatformOperatingSystem() },
@@ -619,6 +707,10 @@ export async function removeWorkspaceDirectoryAfterRecordRemoval(
     ),
   );
   const workspaceDir = getWorkspaceDir(workspaceId);
+  // Recheck worktree-data once more after canonical record removal while any
+  // workspace-level panel-layout holds are still held, strictly limited to
+  // daemon panel-layout cleanup and empty-dir rmdir so a peer that recreated
+  // the workspace never loses its new sibling metadata (CAN-9905).
   await removeWorkspaceWorktreeDataPreservingPanelLayout(
     workspaceId,
     workspaceDir,

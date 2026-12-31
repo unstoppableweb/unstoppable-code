@@ -47,6 +47,7 @@ const CURRENT: SharedBotDocument = {
   ].join('\n'),
 };
 
+/** A card that publishes after a short wait, or fails when told to. */
 function LiveCard({
   initial,
   fails = false,
@@ -90,6 +91,7 @@ const TEAM: ShareAccessChoice = {
   target: { id: 'team-1', name: 'Design' },
 };
 
+/** The share panel is a dialog: it opens on demand, one at a time. */
 function StagedFooter({
   initial,
   label,

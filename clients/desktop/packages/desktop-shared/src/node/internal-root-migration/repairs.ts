@@ -153,6 +153,7 @@ const git: RelocationGit = async (cwd, args) => {
     ...process.env,
     LC_ALL: 'C',
   };
+  // Inherited Git overrides, including config, can redirect the checkout probe.
   for (const key of Object.keys(env))
     if (key.toUpperCase().startsWith('GIT_')) delete env[key];
   env.GIT_OPTIONAL_LOCKS = '0';
@@ -160,6 +161,7 @@ const git: RelocationGit = async (cwd, args) => {
     return await execute('git', command, {
       cwd,
       env,
+      // Cloned indexes can need minutes to re-hash; the operator watchdog owns stalls.
       timeout: args[0] === 'status' ? 0 : 30_000,
       signal: internalRootMigrationAbortSignal(),
       maxBuffer: 64 * 1024 * 1024,
@@ -189,6 +191,7 @@ const git: RelocationGit = async (cwd, args) => {
   }
 };
 
+/** Reuses the migration's read-only Git host, not a new execution surface. */
 export async function reportInternalRootCleanup(
   identity: InternalRootIdentity,
   applied: boolean,
@@ -197,6 +200,7 @@ export async function reportInternalRootCleanup(
   abandonArchives: readonly string[] = [],
   abandonCheckouts: readonly string[] = [],
 ): Promise<InternalRootCleanupReport> {
+  // Only the exclusive holder can distinguish abandoned staging from a live writer.
   const release = await coordinateInternalRootMigration(identity, host);
   try {
     if (abandonCheckouts.length) {
@@ -307,6 +311,7 @@ async function relocationAbandonedPaths(
   ];
 }
 
+/** Best-effort read scope; canonical preparation and cold proof remain the backstop. */
 async function coldGitScope(
   source: string,
   abandonArchives: readonly string[],
@@ -401,6 +406,7 @@ async function coldGitScope(
           const target = resolve(admin, name, backlink);
           if (ignored(dirname(target))) return;
           if (!(await statIfPresent(target))?.isFile()) return;
+          // Mirror journaled sibling backlinks so apply-peak prediction is not low.
           await checkout(target, join(admin, name));
         });
     });
@@ -410,6 +416,7 @@ async function coldGitScope(
       if (ignored(file) || isWithin(join(source, 'w5'), file)) return;
       const state = await statIfPresent(file);
       if (state?.isDirectory()) {
+        // A checkout's .git directory is common, not a linked admin directory.
         if (await statIfPresent(join(file, 'commondir'))) incomplete = true;
         else await directory(file);
       } else if (state?.isFile()) {
@@ -441,6 +448,7 @@ async function coldGitScope(
     ancestors: ReadonlySet<string>,
   ): Promise<void> {
     await hint(async () => {
+      // Omit interpretation only; the independent metadata census excludes nothing.
       if (
         ignored(file) ||
         isWithin(join(source, 'w5'), file) ||
@@ -466,6 +474,7 @@ async function coldGitScope(
         if (state.size > 32 * 1024 * 1024)
           throw new Error('Oversize owner image');
         if (basename(file) === 'worktrees.json') {
+          // List paths alone do not grant external checkout interpretation.
           const list = await createWorktreeListRepository({
             store: readonlyStore,
             filePath: () => file,
@@ -498,6 +507,7 @@ async function coldGitScope(
         throw new Error(`Cyclic Git census scope: ${JSON.stringify(file)}`);
       const nested = new Set([...ancestors, key]);
       const names = await readdir(file);
+      // Canonical inventory stops at a checkout; nested repositories are opaque.
       if (!isWithin(join(source, 'w5'), file) && names.includes('.git')) {
         await checkout(join(file, '.git'));
         return;
@@ -514,6 +524,7 @@ async function coldGitScope(
     if (state) {
       if (!state.isFile() || !unlinkedStoragePath(log))
         throw new Error('Unreadable W5 log');
+      // SQLite readOnly may write source WAL/SHM. Query a disposable copy, never the source.
       temporary = await mkdtemp(join(tmpdir(), 'canopy-cold-scope-'));
       for (const suffix of ['', '-wal', '-journal']) {
         const file = `${log}${suffix}`;
@@ -539,6 +550,7 @@ async function coldGitScope(
       db = new DatabaseSync(join(temporary, 'commit-log.sqlite'), {
         readOnly: true,
       });
+      // Pending images may replace membership; only W5 settlement projects them.
       ownersSettled =
         db
           .prepare("SELECT 1 FROM w5_commits WHERE state != 'applied' LIMIT 1")
@@ -566,6 +578,7 @@ async function coldGitScope(
   return [...roots];
 }
 
+/** Inventory links and Git roots; W5 supplies the other exact owned path fields. */
 async function inventoryTree(
   root: string,
   opaqueDirectories: ReadonlySet<string>,
@@ -628,6 +641,8 @@ async function freeze(
     knownRowFields: new Set(),
     readRow: (row) => row,
   });
+  // Unindexed sidecars carry no Git/owned-path discovery grant. Lifecycle and
+  // indexed records still supply their explicit owner paths below.
   const opaqueDirectories = new Set<string>();
   if (await statIfPresent(workspaceRoot)) {
     for (const entry of await readdir(workspaceRoot, { withFileTypes: true })) {
@@ -686,6 +701,7 @@ async function freeze(
         );
     }
     inventory.paths.push(repository.commonDir);
+    // The saved linked checkout is historical; Git common-directory ownership survives it.
     const listing = await git(repository.commonDir, [
       'worktree',
       'list',
@@ -749,10 +765,12 @@ async function freeze(
             ? [entry.abandoned.worktreeId]
             : [],
         );
+        // Journals hold saved worktree references: match by UUID or storage key.
         for (const row of trees.worktrees.filter(
           (row) =>
             !abandonedIds.some((id) => isSavedReferenceOfWorktreeRow(row, id)),
         ))
+          // Read rows are normalized to version 2.
           for (const path of relocationWorktreeOwnedPaths(
             JSON.stringify({ version: 2, worktrees: [row] }),
             workspaceId,
@@ -763,6 +781,7 @@ async function freeze(
       for (const path of repoPaths) {
         if (ignored(path))
           refuse(`Abandoned omission overlaps repository ${path}`);
+        // External owner references are read only, never a recursive walk grant.
         if (
           (await statIfPresent(path)) &&
           (await statIfPresent(join(path, '.git')))
@@ -797,6 +816,7 @@ async function freeze(
       );
     }
   }
+  // Complete each common repository's membership, including external linked checkouts.
   const checkouts = new Set(
     inventory.checkouts.filter((path) => !ignored(path)),
   );
@@ -925,6 +945,7 @@ async function freeze(
   };
 }
 
+/** Legacy inventory included external payload targets, which confer no owner authority. */
 function ownedPathsForProof(plan: InternalRootRepairPlan): readonly string[] {
   return [
     ...plan.ownedPaths.filter((path) =>
@@ -988,10 +1009,12 @@ function checkedPlan(
     refuse('External repair membership changed');
 }
 
+/** Live B/C composition. It has no dependency on ordinary routing or destination startup. */
 export function createInternalRootRelocationRepairs(options: {
   readonly abandonArchives?: readonly string[];
   readonly abandonCheckouts?: readonly string[];
   readonly durability: W5DurabilityPort;
+  /** Host-selected TokenUser observer; Windows refuses when it is absent. */
   readonly windowsPrincipal?: () => Promise<string>;
   readonly ownedChildPath?: string;
   readonly filesystemHost?: InternalRootFilesystemHost;
@@ -1023,11 +1046,13 @@ export function createInternalRootRelocationRepairs(options: {
                 bigint: true,
                 throwIfNoEntry: false,
               });
+              // A published backlink no longer owns a reused temporary path.
               if (current?.dev === identity.dev && current.ino === identity.ino)
                 rmSync(temp, { force: true });
             };
             process.once('exit', cleanupOnExit);
             try {
+              // Only the private copy becomes writable; the preimage stays untouched.
               await chmod(temp, 0o600);
               const handle = await open(temp, 'r+');
               try {
@@ -1083,6 +1108,7 @@ export function createInternalRootRelocationRepairs(options: {
       for (const repository of internalRootArchiveRecoveryRepositories(
         plan.archiveRecovery,
       )) {
+        // The Git plan qualifies tracked checkouts; a missing historical path can be reused after freeze.
         if (
           plan.gitPlan.checkouts.some(
             (checkout) => checkout.path === repository.referenceRepoPath,
@@ -1124,6 +1150,7 @@ export function createInternalRootRelocationRepairs(options: {
         context.externalFiles,
         host,
       );
+      // Shared repositories outlive either root; startup may prune the original archive refs.
       for (const common of new Set(
         plan.gitPlan.checkouts.map((row) => row.commonDirectory),
       )) {
@@ -1251,6 +1278,8 @@ export function createInternalRootRelocationRepairs(options: {
           .listPendingCommits()
           .find((entry) => entry.commitId === decision.commitId);
         if (!pending) refuse('Missing relocation decision');
+        // Historical/new log paths are final identities; only the execution projection
+        // points at private staging. No daemon/ordinary writer runs here.
         const result = await applyW5Commit(
           log,
           {
@@ -1277,6 +1306,7 @@ export function createInternalRootRelocationRepairs(options: {
     verify: async (context, plan, images, published) => {
       checkedPlan(context, plan);
       const evidence = pipelineRecordRepairEvidence(context);
+      // Older builds can already have sealed this tree; preserve their resume path.
       if (await statIfPresent(evidence.path)) {
         await assertPrivateMigrationFile(evidence.path, host);
         if (
@@ -1398,6 +1428,7 @@ export function createInternalRootRelocationRepairs(options: {
   };
   return {
     ...createInternalRootRepairs(worker),
+    // Git admin omissions are discovered later by freeze(); project operator selections only.
     preflightOmissions: async (identity) => [
       ...(await selectedAbandonedArchivePaths(
         identity.source,

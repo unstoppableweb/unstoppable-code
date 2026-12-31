@@ -8,12 +8,21 @@ import {
   refExists,
   resolveTreeId,
   type GitCommandScope,
-} from './desktop-git-tree-snapshot';
+} from './git-tree-snapshot';
 
 const attributeSourceStorage = new AsyncLocalStorage<
   ReadonlyMap<string, string>
 >();
 
+/**
+ * CAN-6776: runs `work` so each `git worktree add` that `git.ts`'s `runGit`
+ * starts in one of `sources`' repository paths reads `.gitattributes` from
+ * that path's tree instead of the checkout. An archive restore uses it so the
+ * destination's initial checkout already moves bytes unchanged, and refuses
+ * a start point an external attribute would transform. Limited to
+ * that subcommand: a timer or status read that inherits the async call chain
+ * keeps Git's normal attribute lookup.
+ */
 export function runWithGitAttributeSources<T>(
   sources: ReadonlyMap<string, string>,
   work: () => T,
@@ -27,6 +36,7 @@ export function runWithGitAttributeSources<T>(
   );
 }
 
+/** Whether the caller runs inside a {@link runWithGitAttributeSources} scope. */
 export function hasGitAttributeSources(): boolean {
   return attributeSourceStorage.getStore() !== undefined;
 }
@@ -56,10 +66,19 @@ const WORKTREE_ADD_NO_ATTACH_OPTIONS = new Set([
 ]);
 
 interface WorktreeAddStartPoint {
+  /** The branch Git attaches, and checks out, when that exact ref exists. */
   attachRef?: string;
+  /** Otherwise the commit-ish Git checks out, by revision lookup. */
   commitish: string;
 }
 
+/**
+ * What `git worktree add <path> [<commit-ish>]` checks out. Without `-b`,
+ * `-B`, `--detach` or `--orphan`, Git attaches `refs/heads/<commit-ish>` when
+ * that exact ref exists, even when a same-named tag would win a revision
+ * lookup. Without a commit-ish Git starts from HEAD; the desktop always names
+ * one.
+ */
 function worktreeAddStartPoint(args: readonly string[]): WorktreeAddStartPoint {
   const positional: string[] = [];
   let optionsEnded = false;
@@ -82,6 +101,24 @@ function worktreeAddStartPoint(args: readonly string[]): WorktreeAddStartPoint {
     : { commitish };
 }
 
+/**
+ * The one state a scoped `worktree add` runs under and its start-point check
+ * reads trees and attributes under, so the check covers exactly the paths and
+ * attributes the checkout writes. In-tree attributes come from the attribute
+ * source, and `core.attributesFile` is ignored: configuration
+ * (`includeIf onbranch:`, for one) is the only way the destination's
+ * attributes can differ from the reference repository's, and ignoring it,
+ * rather than adding the worktree with `--no-checkout`, keeps a
+ * branch-specific filter from running before replay refuses it. For the same
+ * reason a driver named `unset` or `unspecified`, which an external `-filter`
+ * can select, is emptied and made optional. System attributes are skipped
+ * with the user file, whose macros or `-filter` could otherwise mask one of
+ * them. Both start from `archiveGitEnv`, as every archive read does:
+ * replacement objects are off, so a replace ref cannot swap in a tree the
+ * check never read, and an inherited repository, object directory or
+ * configuration variable cannot point the checkout at state the check did not
+ * read.
+ */
 function scopedCheckoutGit(attributeSource: string): GitCommandScope {
   return {
     config: [
@@ -97,6 +134,10 @@ function scopedCheckoutGit(attributeSource: string): GitCommandScope {
   };
 }
 
+/**
+ * The arguments `runGit` launches `args` with, and the environment it builds
+ * from the one it would otherwise use.
+ */
 export function scopedWorktreeAddLaunch(
   cwd: string | undefined,
   args: string[],
@@ -126,6 +167,7 @@ async function assertStartPointAttributes(
       ? startPoint.attachRef
       : startPoint.commitish;
   const tree = await resolveTreeId(repoPath, checked, scope);
+  // An unresolvable start point is left to `worktree add` to report.
   if (tree === undefined) return;
   await assertNoExternalTransformingAttributeInTrees(
     repoPath,
@@ -135,6 +177,12 @@ async function assertStartPointAttributes(
   );
 }
 
+/**
+ * Before a scoped `worktree add` creates its checkout: refuses, with a typed
+ * snapshot refusal, when an attribute from outside the tree, which the
+ * attribute source does not override, would transform a start-point path.
+ * `undefined`, synchronously, for every other Git command.
+ */
 export function assertScopedWorktreeAddAttributes(
   cwd: string | undefined,
   args: readonly string[],
@@ -148,6 +196,13 @@ export function assertScopedWorktreeAddAttributes(
   );
 }
 
+/**
+ * The same refusal for every start point of a restore, so it comes before the
+ * destination is reserved or any sibling checkout exists. `startPoint` may be
+ * a resolver, called only for a repository the scope covers. Returns the
+ * start point it checked, or `undefined`, as a no-op, outside a scope or for
+ * a repository the scope does not cover.
+ */
 export async function assertScopedStartPointAttributes(
   repoPath: string,
   startPoint: string | (() => Promise<string>),

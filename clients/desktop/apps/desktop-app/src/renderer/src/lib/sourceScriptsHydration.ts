@@ -4,6 +4,11 @@ import {
   type EditableScripts,
 } from './editableScripts';
 
+/**
+ * Canonical serializer for a single {@link EditableScript} entry. Produces a
+ * string suitable for structural equality checks; `undefined` is encoded
+ * distinctly from `{ command: '' }` so missing-vs-empty cases stay separable.
+ */
 function serializeScript(script: EditableScript | undefined): string {
   if (script === undefined) {
     return 'undefined';
@@ -56,6 +61,8 @@ export function applyHydratedSourceScripts(
   for (const scriptName of Object.keys(draftScriptNames)) {
     const currentDraftValue = currentSourceScripts[scriptName];
     const currentLoadedValue = currentLoadedSourceScripts[scriptName];
+    // Structural comparison: the editable model now holds objects, so
+    // reference equality is no longer sufficient to detect "no draft edit."
     if (
       serializeScript(currentDraftValue) === serializeScript(currentLoadedValue)
     ) {

@@ -26,14 +26,23 @@ import {
 
 const TEST_ID = 'cloud-more-tasks';
 
+/** Said when a restore the user asked for didn't happen. */
 export const CLOUD_TASK_RESTORE_FAILED =
   "Couldn't restore the task. Try again.";
 
+/**
+ * A cloud project's More page on desktop (CAN-6511): its hidden tasks (from
+ * the shared sidebar, which keeps their actions) and its archived and deleted
+ * tasks on the shared More page, each restored in place through the web
+ * core. The web core keeps them; desktop offers Restore only, as the relay
+ * carries no other archive change.
+ */
 export function CloudArchivedTasksPage({
   projectId,
   onClose,
 }: {
   readonly projectId: string;
+  /** Leaves the page: its Back and Escape (CAN-6791). */
   readonly onClose?: () => void;
 }): JSX.Element {
   const entry = useCloudArchivedTasksStore((s) => s.byProject[projectId]);
@@ -46,12 +55,18 @@ export function CloudArchivedTasksPage({
       s.projects.find((project) => project.workspaceId === workspaceId)?.name,
   );
 
+  // A new connection forgets the list (CAN-6511): read it again once the
+  // connection is back, and never while offline.
   const online = useStore(cloudCoworkStore, (s) => s.status === 'online');
   const generation = useStore(cloudCoworkStore, (s) => s.generation);
   useEffect(() => {
     if (online) void load(projectId);
   }, [generation, load, online, projectId]);
 
+  // The project this page shows now, or null once it has gone. A restore
+  // closes the page only while the page that started it is still showing the
+  // same project (CAN-6791): one that lands after Back, or after the user
+  // moved to another project's More page, closes nothing.
   const showing = useRef<string | null>(projectId);
   useEffect(() => {
     showing.current = projectId;
@@ -60,6 +75,7 @@ export function CloudArchivedTasksPage({
     };
   }, [projectId]);
 
+  // A page's Escape sits beneath any dialog open over it.
   useOverlayEscape(onClose !== undefined, () => onClose?.(), undefined, {
     layer: 'page',
   });
@@ -70,6 +86,8 @@ export function CloudArchivedTasksPage({
   });
 
   const items = useMemo((): readonly MoreWorktreeItem[] | null => {
+    // Loading for the first time; a reload keeps showing the last list, and a
+    // failed load shows none beside its notice. Hidden tasks never wait.
     if (
       hiddenItems.length === 0 &&
       (entry === undefined ||
@@ -92,6 +110,8 @@ export function CloudArchivedTasksPage({
         ...(busy ? { progressLabel: 'Restoring…' } : {}),
         primaryAction: {
           label: 'Restore',
+          // A restored task is back in the sidebar: the page closes over it
+          // (CAN-6791); a refused one keeps the page with its notice.
           onClick: () =>
             void restore(projectId, task.archiveId).then((restored) => {
               if (restored && showing.current === projectId) onClose?.();
@@ -143,11 +163,16 @@ export function CloudArchivedTasksPage({
   );
 }
 
+/**
+ * A cloud project's More row in the sidebar: its archived and deleted tasks,
+ * read once the row mounts, opening the project's More page.
+ */
 export function CloudArchivedNavLink({
   projectId,
   hiddenCount = 0,
 }: {
   readonly projectId: string;
+  /** Hidden tasks, which wait on the same More page. */
   readonly hiddenCount?: number;
 }): JSX.Element | null {
   const count = useCloudArchivedTasksStore((s) =>
@@ -157,6 +182,11 @@ export function CloudArchivedNavLink({
   const selected = useArchivedContainersStore(
     (s) => s.overview?.workspaceId === projectId,
   );
+  // Read each time the row mounts (the sidebar shows the project again) and
+  // each time the cloud comes back online, as a row kept offline stays
+  // mounted (CAN-6374): a list read earlier, empty or failed, may miss a task
+  // another client archived since, and an empty one hides the row. A read
+  // failing while mounted is not retried in a loop.
   const online = useStore(cloudCoworkStore, (s) => s.status === 'online');
   const generation = useStore(cloudCoworkStore, (s) => s.generation);
   useEffect(() => {

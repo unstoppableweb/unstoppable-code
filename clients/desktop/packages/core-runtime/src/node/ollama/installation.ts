@@ -2,7 +2,6 @@ import { execFile, type ChildProcess } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 import { access, mkdtemp, rm, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { randomUUID } from 'node:crypto';
 import { get } from 'node:https';
 import type { ClientRequest, IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -14,9 +13,8 @@ import type {
   OllamaInstallationStatus,
   OllamaServiceHost,
 } from './host';
-import { installMacOllamaPackage, settleMacOllamaSwap } from './install-macos';
+import { installMacOllamaPackage } from './install-macos';
 import { installWindowsOllamaPackage } from './install-windows';
-import type { OllamaRuntimeRecord } from './runtime-record';
 
 const OLLAMA_MACOS_DOWNLOAD_URL =
   'https://ollama.com/download/Ollama-darwin.zip';
@@ -26,9 +24,6 @@ const COMMAND_OUTPUT_LIMIT_BYTES = 8 * 1024;
 const VALIDATION_TIMEOUT_MS = 5_000;
 const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 const MAX_DOWNLOAD_REDIRECTS = 5;
-const INSTALL_CANCELED_MESSAGE = 'Ollama installation cleanup requested.';
-const UNFINISHED_INSTALL_MESSAGE =
-  'The last Ollama installation did not finish. Install Ollama again.';
 const SAFE_INSTALL_FAILURE_MESSAGE =
   'Ollama installation could not be completed. Try again or install Ollama manually.';
 
@@ -42,9 +37,6 @@ interface ExecFileBoundedOptions {
   timeoutMs: number;
   allowNonZeroExit?: boolean;
   windowsHide?: boolean;
-  signal?: AbortSignal;
-  wholeTree?: boolean;
-  onStarted?: (pid: number) => void;
 }
 
 interface Candidate {
@@ -56,15 +48,21 @@ let detectionPromise: Promise<OllamaInstallationStatus> | null = null;
 let installPromise: Promise<OllamaInstallationStatus> | null = null;
 const activeTempDirs = new Set<string>();
 const activeDownloadRequests = new Set<ClientRequest>();
-const activeCommandChildren = new Map<ChildProcess, () => void>();
-let installController: AbortController | null = null;
+const activeCommandChildren = new Set<ChildProcess>();
 
+/*
+ * The service binds its host here once (CAN-9909 P1): the daemon's
+ * preferences, its own process environment (never the call's forwarded
+ * settings), and its log. The search, validation and install state below
+ * is module-wide, as it was in main.
+ */
 let boundHost: OllamaServiceHost | null = null;
 
 export function bindOllamaInstallationHost(host: OllamaServiceHost): void {
   boundHost = host;
 }
 
+/** The bound host's platform; the service reads it here too. */
 export function hostOperatingSystem(): NodeJS.Platform {
   return installationHost().platform;
 }
@@ -74,10 +72,7 @@ function installationHost(): OllamaServiceHost {
   return boundHost;
 }
 
-function runtimeRecord(): OllamaRuntimeRecord {
-  return installationHost().runtimeRecord;
-}
-
+/** Ollama runs on every desktop the daemon serves; main gates the build. */
 function isOllamaSupportedOnPlatform(): boolean {
   const os = hostOperatingSystem();
   return os === 'darwin' || os === 'win32' || os === 'linux';
@@ -87,10 +82,12 @@ function environment(): Readonly<Record<string, string | undefined>> {
   return installationHost().environment();
 }
 
+/** The search's PATH and overrides: own environment plus main's discovery. */
 function discoveryEnvironment(): Readonly<Record<string, string | undefined>> {
   return installationHost().discoveryEnvironment();
 }
 
+/** The first set `<BRAND prefix>_<suffix>` variable, as execution-engine's getBrandEnv. */
 function getBrandEnv(
   env: Readonly<Record<string, string | undefined>>,
   suffix: string,
@@ -162,21 +159,18 @@ export function execFileBounded(
   options: ExecFileBoundedOptions,
 ): Promise<ExecFileBoundedResult> {
   return new Promise((resolve, reject) => {
-    options.signal?.throwIfAborted();
     const child: ChildProcess = execFile(
       file,
       args,
       {
         encoding: 'utf8',
-        timeout: options.wholeTree ? 0 : options.timeoutMs,
+        timeout: options.timeoutMs,
         killSignal: 'SIGKILL',
         windowsHide: options.windowsHide ?? hostOperatingSystem() === 'win32',
         maxBuffer: COMMAND_OUTPUT_LIMIT_BYTES,
       },
       (error, stdout, stderr) => {
         activeCommandChildren.delete(child);
-        clearTimeout(treeTimer);
-        options.signal?.removeEventListener('abort', kill);
         const exitCode = getNumericExitCode(error);
         const result = {
           stdout: String(stdout ?? '').slice(-COMMAND_OUTPUT_LIMIT_BYTES),
@@ -194,30 +188,7 @@ export function execFileBounded(
         resolve(result);
       },
     );
-    let ending = false;
-    const kill = (): void => {
-      if (ending) return;
-      ending = true;
-      const { pid } = child;
-      if (!options.wholeTree || pid === undefined) {
-        child.kill('SIGKILL');
-        return;
-      }
-      void installationHost()
-        .processes.killTree(pid)
-        .catch((error: unknown) => {
-          installationHost().logWarn('Ending the Ollama installer failed.', {
-            error: error instanceof Error ? error.message : String(error),
-          });
-          child.kill('SIGKILL');
-        });
-    };
-    const treeTimer = options.wholeTree
-      ? setTimeout(kill, options.timeoutMs)
-      : undefined;
-    activeCommandChildren.set(child, kill);
-    options.signal?.addEventListener('abort', kill, { once: true });
-    if (child.pid !== undefined) options.onStarted?.(child.pid);
+    activeCommandChildren.add(child);
     child.stdout?.on('data', () => {});
   });
 }
@@ -440,36 +411,6 @@ function collectCandidates(persistedPath?: string): Candidate[] {
   return candidates;
 }
 
-async function fingerprintOf(path: string): Promise<string | null> {
-  try {
-    const found = await stat(path);
-    return [found.size, found.mtimeMs, found.ctimeMs].join(':');
-  } catch {
-    return null;
-  }
-}
-
-async function isUnfinishedInstall(path: string): Promise<boolean> {
-  const { unfinished } = await runtimeRecord().read();
-  if (
-    !unfinished ||
-    normalizeCandidatePath(path) !== normalizeCandidatePath(unfinished.path)
-  )
-    return false;
-  if ((await fingerprintOf(path)) === unfinished.fingerprint) return true;
-  await trustOllamaExecutable(path);
-  return false;
-}
-
-export async function trustOllamaExecutable(path: string): Promise<void> {
-  const { unfinished } = await runtimeRecord().read();
-  if (
-    unfinished &&
-    normalizeCandidatePath(path) === normalizeCandidatePath(unfinished.path)
-  )
-    await runtimeRecord().update((state) => ({ ...state, unfinished: null }));
-}
-
 async function detectOllamaInstallationInner(
   persistedPath?: string,
   persistDetectedPath = true,
@@ -481,12 +422,7 @@ async function detectOllamaInstallationInner(
   }
 
   let lastFailure: OllamaInstallationStatus | null = null;
-  let unfinished = false;
   for (const candidate of collectCandidates(persistedPath)) {
-    if (await isUnfinishedInstall(candidate.path)) {
-      unfinished = true;
-      continue;
-    }
     const status = await validateOllamaExecutable(
       candidate.path,
       candidate.source,
@@ -502,9 +438,7 @@ async function detectOllamaInstallationInner(
     lastFailure = status;
   }
 
-  return createUnavailableOllamaInstallationStatus(
-    unfinished ? UNFINISHED_INSTALL_MESSAGE : lastFailure?.error,
-  );
+  return createUnavailableOllamaInstallationStatus(lastFailure?.error);
 }
 
 export function detectOllamaInstallation(options?: {
@@ -538,14 +472,12 @@ async function cleanupTempDir(dir: string): Promise<void> {
 async function downloadToFile(
   url: string,
   destination: string,
-  signal: AbortSignal,
   onProgress?: (
     progress: Pick<OllamaInstallProgress, 'downloadedBytes' | 'totalBytes'>,
   ) => void,
   redirectCount = 0,
   deadlineMs = Date.now() + DOWNLOAD_TIMEOUT_MS,
 ): Promise<void> {
-  signal.throwIfAborted();
   const parsedUrl = new URL(url);
   if (parsedUrl.protocol !== 'https:') {
     throw new Error('Ollama downloads must use HTTPS.');
@@ -603,7 +535,6 @@ async function downloadToFile(
           downloadToFile(
             redirectUrl.href,
             destination,
-            signal,
             onProgress,
             redirectCount + 1,
             deadlineMs,
@@ -663,55 +594,13 @@ function emitProgress(
 
 function toRendererSafeInstallError(error: unknown): string {
   const message = error instanceof Error ? error.message : '';
-  if (message === INSTALL_CANCELED_MESSAGE) {
+  if (message === 'Ollama installation cleanup requested.') {
     return message;
   }
   return SAFE_INSTALL_FAILURE_MESSAGE;
 }
 
-async function finishInstall(
-  target: string | null,
-  keepInstall = false,
-): Promise<void> {
-  const fingerprint = target === null ? null : await fingerprintOf(target);
-  await runtimeRecord().update((state) => ({
-    ...state,
-    install: keepInstall ? state.install : null,
-    unfinished:
-      target !== null && fingerprint !== null
-        ? { path: target, fingerprint }
-        : state.unfinished,
-  }));
-}
-
-export async function recoverOllamaInstallation(): Promise<void> {
-  const { install } = await runtimeRecord().read();
-  if (!install) return;
-  const host = installationHost();
-  try {
-    if (install.installer && !(await host.processes.end(install.installer))) {
-      host.logWarn('The interrupted Ollama installer could not be ended.');
-      await finishInstall(install.target, true);
-      return;
-    }
-    if (host.platform === 'darwin') await settleMacOllamaSwap(install.swapId);
-    if (basename(install.tempDir).startsWith(`${host.brand.id}-ollama-`))
-      await rm(install.tempDir, { force: true, recursive: true });
-  } catch (error) {
-    host.logWarn('Cleaning up an interrupted Ollama installation failed.', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-  await finishInstall(install.target);
-}
-
-function windowsInstallTarget(): string | null {
-  const local = environment().LOCALAPPDATA;
-  return local ? join(local, 'Programs', 'Ollama', 'ollama.exe') : null;
-}
-
 async function installOllamaInner(
-  signal: AbortSignal,
   onProgress?: (progress: OllamaInstallProgress) => void,
 ): Promise<OllamaInstallationStatus> {
   if (!isSupportedInstallPlatform()) {
@@ -742,13 +631,7 @@ async function installOllamaInner(
   });
 
   const tempDir = await createTempDir(`${installationHost().brand.id}-ollama-`);
-  const swapId = randomUUID();
-  let target: string | null = null;
   try {
-    await runtimeRecord().update((state) => ({
-      ...state,
-      install: { tempDir, swapId, installer: null, target: null },
-    }));
     const downloadUrl =
       hostOperatingSystem() === 'darwin'
         ? OLLAMA_MACOS_DOWNLOAD_URL
@@ -763,7 +646,7 @@ async function installOllamaInner(
       phase: 'downloading',
       message: 'Downloading Ollama...',
     });
-    await downloadToFile(downloadUrl, downloadPath, signal, (progress) => {
+    await downloadToFile(downloadUrl, downloadPath, (progress) => {
       report({
         phase: 'downloading',
         message: 'Downloading Ollama...',
@@ -771,7 +654,6 @@ async function installOllamaInner(
       });
     });
 
-    signal.throwIfAborted();
     report({
       phase: 'verifying',
       message: 'Verifying the Ollama download...',
@@ -782,8 +664,6 @@ async function installOllamaInner(
       installedExecutablePath = await installMacOllamaPackage(
         downloadPath,
         extractDir,
-        swapId,
-        signal,
         () =>
           report({
             phase: 'installing',
@@ -791,29 +671,12 @@ async function installOllamaInner(
           }),
       );
     } else if (hostOperatingSystem() === 'win32') {
-      let recorded: Promise<void> = Promise.resolve();
-      await installWindowsOllamaPackage(
-        downloadPath,
-        signal,
-        async () => {
-          signal.throwIfAborted();
-          report({ phase: 'installing', message: 'Installing Ollama...' });
-          target = windowsInstallTarget();
-          await runtimeRecord().update((state) => ({
-            ...state,
-            install: { tempDir, swapId, installer: null, target },
-          }));
-        },
-        (pid) => {
-          recorded = recordInstaller(pid);
-        },
-      ).finally(() => recorded);
-      target = null;
-      await runtimeRecord().update((state) => ({
-        ...state,
-        install: null,
-        unfinished: null,
-      }));
+      await installWindowsOllamaPackage(downloadPath, () =>
+        report({
+          phase: 'installing',
+          message: 'Installing Ollama...',
+        }),
+      );
     } else {
       throw new Error('Automatic Ollama installation is unsupported here.');
     }
@@ -842,8 +705,8 @@ async function installOllamaInner(
       ...status,
       source: 'installed',
     };
-  } catch (thrown) {
-    const error: unknown = signal.aborted ? signal.reason : thrown;
+  } catch (error) {
+    // The renderer only receives a generic message, so the cause is kept here.
     installationHost().logWarn('Ollama installation failed', {
       phase: currentPhase,
       error: error instanceof Error ? error.message : String(error),
@@ -856,28 +719,7 @@ async function installOllamaInner(
     });
     return createUnavailableOllamaInstallationStatus(message);
   } finally {
-    await finishInstall(target);
     await cleanupTempDir(tempDir);
-  }
-}
-
-async function recordInstaller(pid: number): Promise<void> {
-  const host = installationHost();
-  try {
-    const startIdentity = await host.processes.startIdentity(pid);
-    if (startIdentity === null) return;
-    await host.runtimeRecord.update((state) =>
-      state.install
-        ? {
-            ...state,
-            install: { ...state.install, installer: { pid, startIdentity } },
-          }
-        : state,
-    );
-  } catch (error) {
-    host.logWarn('The Ollama installer could not be recorded.', {
-      error: error instanceof Error ? error.message : String(error),
-    });
   }
 }
 
@@ -889,24 +731,21 @@ export function installOllama(
       new Error('An Ollama installation is already running.'),
     );
   }
-  const controller = new AbortController();
-  installController = controller;
-  installPromise = installOllamaInner(controller.signal, onProgress).finally(
-    () => {
-      installPromise = null;
-      installController = null;
-    },
-  );
+  installPromise = installOllamaInner(onProgress).finally(() => {
+    installPromise = null;
+  });
   return installPromise;
 }
 
 export async function cleanupOllamaInstallationWork(): Promise<void> {
-  installController?.abort(new Error(INSTALL_CANCELED_MESSAGE));
   for (const request of Array.from(activeDownloadRequests)) {
-    request.destroy(new Error(INSTALL_CANCELED_MESSAGE));
+    request.destroy(new Error('Ollama installation cleanup requested.'));
   }
-  for (const [child, kill] of Array.from(activeCommandChildren))
-    if (!child.killed) kill();
+  for (const child of Array.from(activeCommandChildren)) {
+    if (!child.killed) {
+      child.kill('SIGKILL');
+    }
+  }
   const pendingInstall = installPromise;
   if (pendingInstall) {
     await pendingInstall.catch(() => undefined);

@@ -1,4 +1,3 @@
-import { withoutRefusedRows } from './local-refusal';
 import { normalizeFingerprintText } from '@canopy/desktop-shared/lib/transcript-fingerprint';
 import { reconcilePendingTurn } from './optimistic-presentation';
 import type { FileReference } from '@canopy/desktop-shared/types';
@@ -47,12 +46,18 @@ function provisionalPendingTurn(
   };
 }
 
+/** The current preparation attempt; the first one shares the message id. */
 export function provisionalFirstSendAttemptId(
   record: ProvisionalFirstSend,
 ): string {
   return record.attemptId ?? record.userMessageId;
 }
 
+/**
+ * Presents the echo, a renderer-only turn and the first-message title on an
+ * empty, idle chat. Returns the same tab when this submission is already
+ * presented, and `null` when the tab is not a safe target.
+ */
 export function presentProvisionalFirstSendOnTab(
   tab: ChatTab,
   input: ProvisionalFirstSendInput,
@@ -109,10 +114,7 @@ export function presentProvisionalFirstSendOnTab(
   };
 }
 
-function ownsTitle(
-  tab: ChatTab,
-  record: Pick<ProvisionalFirstSend, 'ownedTitle'>,
-): boolean {
+function ownsTitle(tab: ChatTab, record: ProvisionalFirstSend): boolean {
   return (
     record.ownedTitle !== undefined &&
     !tab.customTitle &&
@@ -121,6 +123,11 @@ function ownsTitle(
   );
 }
 
+/**
+ * Removes this submission's echo and turn bridge. A canonical copy of the
+ * message (no longer pending) and another submission's turn are kept.
+ * `restoreTitle` reverts the title only while this submission still owns it.
+ */
 function retireProvisionalEcho(
   tab: ChatTab,
   record: ProvisionalFirstSend,
@@ -155,12 +162,17 @@ function retireProvisionalEcho(
   return next;
 }
 
+/**
+ * Withdraws a submission that never reached a turn or a queue. A no-op once
+ * it was adopted or queued, so a late failure cannot remove an accepted turn.
+ */
 export function withdrawProvisionalFirstSendFromTab(
   tab: ChatTab,
   userMessageId: string,
   replacementFailureId?: string,
 ): ChatTab {
   const record = tab.provisionalFirstSend;
+  // Once `sendMessage` adopts the echo, its own failure handling owns it.
   if (
     record?.userMessageId !== userMessageId ||
     (record.phase !== 'preparing' &&
@@ -171,6 +183,8 @@ export function withdrawProvisionalFirstSendFromTab(
       ))
   )
     return tab;
+  // A canonical echo can arrive before the send promise settles. Its title
+  // belongs to that accepted turn even if a transport callback later fails.
   if (!tab.pendingUserMessages?.some((message) => message.id === userMessageId))
     return tab;
   const next = retireProvisionalEcho(tab, record, true);
@@ -181,11 +195,18 @@ export function withdrawProvisionalFirstSendFromTab(
   return next;
 }
 
+/**
+ * Marks the current attempt failed because its model was refused
+ * (CAN-5021). The unsent prompt and title stay, so the chat never falls back
+ * to its empty state, and the starting turn ends. A dispatched, queued,
+ * claimed, or replaced attempt is left alone.
+ */
 export function failProvisionalFirstSendOnTab(
   tab: ChatTab,
   userMessageId: string,
   attemptId: string,
   failure: ProvisionalFirstSendFailure,
+  /** The send was refused before dispatch: its claim never took effect. */
   refusedBeforeDispatch = false,
 ): ChatTab {
   const record = tab.provisionalFirstSend;
@@ -214,6 +235,11 @@ export function failProvisionalFirstSendOnTab(
   return next;
 }
 
+/**
+ * Claims a failed first send for one retry under a new attempt: the same
+ * prompt resumes preparing in place, never withdrawn and re-presented. A
+ * second claim of the same failure is a no-op.
+ */
 export function retryFailedProvisionalFirstSendOnTab(
   tab: ChatTab,
   userMessageId: string,
@@ -227,10 +253,8 @@ export function retryFailedProvisionalFirstSendOnTab(
     record.failure?.failureId !== failureId
   )
     return tab;
-  const retryStartedAt = Date.now();
   const resumed: ProvisionalFirstSend = {
     ...record,
-    retryStartedAt,
     phase: 'preparing',
     attemptId,
     dispatchClaimed: false,
@@ -238,11 +262,12 @@ export function retryFailedProvisionalFirstSendOnTab(
   delete resumed.failure;
   return {
     ...tab,
-    pendingTurn: provisionalPendingTurn(userMessageId, retryStartedAt),
+    pendingTurn: provisionalPendingTurn(userMessageId, record.submittedAt),
     provisionalFirstSend: resumed,
   };
 }
 
+/** Only for a native preparation confirmed cancelled before host dispatch. */
 export function rejectUndispatchedProvisionalFirstSend(
   tab: ChatTab,
   userMessageId: string,
@@ -252,6 +277,8 @@ export function rejectUndispatchedProvisionalFirstSend(
   if (record?.userMessageId !== userMessageId || record.phase !== 'dispatched')
     return tab;
   const next = retireProvisionalEcho(tab, record, true);
+  // Legacy adoption has already removed the pending-user marker. The caller
+  // knows no host request was made, so these exact adopted rows remain ours.
   next.messages = next.messages.filter(
     (message) => message.id !== userMessageId && message.id !== timerMessageId,
   );
@@ -261,6 +288,10 @@ export function rejectUndispatchedProvisionalFirstSend(
   return next;
 }
 
+/**
+ * Hands the submission to a queue row: the echo and bridge go in the same
+ * update that adds the row, and the question title stays.
+ */
 export function handOffProvisionalFirstSendToQueue(
   tab: ChatTab,
   userMessageId: string | undefined,
@@ -294,6 +325,10 @@ export function cancelProvisionalFirstSendQueue(
   return next;
 }
 
+/**
+ * The submission `sendMessage` is adopting, when its message id matches the
+ * presented echo.
+ */
 export function adoptableProvisionalFirstSend(
   tab: ChatTab | undefined,
   userMessageId: string | undefined,
@@ -304,6 +339,11 @@ export function adoptableProvisionalFirstSend(
     : undefined;
 }
 
+/**
+ * The tab as an empty-chat check sees it: the echo of the submission that is
+ * being sent, still waiting for that send, is presentation, not conversation.
+ * Everything else, including another submission's echo, still counts.
+ */
 export function withoutOwnPresentedFirstSend(
   tab: ChatTab,
   userMessageId: string | undefined,
@@ -324,6 +364,10 @@ export function withoutOwnPresentedFirstSend(
   };
 }
 
+/**
+ * Keeps an owned question title over a canonical placeholder title. A
+ * generated or user-assigned title wins.
+ */
 export function preserveProvisionalFirstSendTitle(
   previous: ChatTab,
   next: ChatTab,
@@ -346,6 +390,7 @@ export function preserveProvisionalFirstSendTitle(
   };
 }
 
+/** Admission outlives the presentation lease until the first send is acknowledged. */
 export function isProvisionalFirstSendAdmissionPending(
   tab: ChatTab | undefined,
 ): boolean {
@@ -358,8 +403,8 @@ export function isProvisionalFirstSendAdmissionPending(
       ) === true
     );
   }
+  // A failed first send stays the chat's only first send until it is retried.
   if (record.phase === 'failed') return true;
-  if (record.phase === 'unconfirmed') return false;
   if (tab.status === 'error') return false;
   return (
     record.phase === 'preparing' ||
@@ -370,13 +415,17 @@ export function isProvisionalFirstSendAdmissionPending(
   );
 }
 
+/**
+ * The user message whose turn shows the pending "Starting…" status: the
+ * provisional first send, until it queues or the chat errors. The turn
+ * renderer ends it on the first visible output or a finished timer.
+ */
 export function startingTurnUserMessageId(tab: ChatTab): string | undefined {
   const record = tab.provisionalFirstSend;
   if (
     !record ||
     record.phase === 'queued' ||
     record.phase === 'failed' ||
-    record.phase === 'unconfirmed' ||
     tab.status === 'error'
   ) {
     return undefined;
@@ -384,6 +433,7 @@ export function startingTurnUserMessageId(tab: ChatTab): string | undefined {
   return record.terminalUserMessageId ?? record.userMessageId;
 }
 
+/** A terminal import keeps its canonical id; retire only this submission's echo. */
 export function reconcileProvisionalTerminalFirstSend(
   tab: ChatTab,
   incoming: readonly ChatMessage[],
@@ -395,6 +445,7 @@ export function reconcileProvisionalTerminalFirstSend(
     (message) => message.id === record.userMessageId,
   );
   if (!pending) return tab;
+  // Claude imports images separately; compare without this submission's paths.
   const attachmentPaths = new Set(pending.attachmentPaths ?? []);
   const comparableText = (text: string): string =>
     normalizeFingerprintText(
@@ -450,31 +501,33 @@ export function reconcileProvisionalTerminalFirstSend(
   return reconcilePendingTurn(next);
 }
 
+/** Leaves the unsent echo and its title patch out of a persisted snapshot. */
 export function persistableProvisionalFirstSendView(
   tab: ChatTab,
 ): Pick<ChatTab, 'messages' | 'title' | 'automaticTitleState'> {
-  tab = withoutRefusedRows(tab);
   const record = tab.provisionalFirstSend;
-  const local = tab.pendingUserMessages?.filter((row) => row.localSend);
-  const title =
-    record ?? local?.find((row) => row.localSend?.ownedTitle)?.localSend;
-  const restore =
-    title?.priorTitle && ownsTitle(tab, title) ? title.priorTitle : tab;
-  const hidden = new Set<string>();
-  for (const row of local ?? []) {
-    hidden.add(row.id);
-    if (row.localSend?.timerId) hidden.add(row.localSend.timerId);
+  if (!record) {
+    return {
+      messages: tab.messages,
+      title: tab.title,
+      automaticTitleState: tab.automaticTitleState,
+    };
   }
-  if (
-    (record?.phase === 'preparing' || record?.phase === 'failed') &&
-    tab.pendingUserMessages?.some((row) => row.id === record.userMessageId)
-  )
-    hidden.add(record.userMessageId);
+  const restoreTitle =
+    record.priorTitle !== undefined && ownsTitle(tab, record);
   return {
-    messages: hidden.size
-      ? tab.messages.filter((row) => !hidden.has(row.id))
-      : tab.messages,
-    title: restore.title,
-    automaticTitleState: restore.automaticTitleState,
+    messages:
+      (record.phase === 'preparing' || record.phase === 'failed') &&
+      tab.pendingUserMessages?.some(
+        (message) => message.id === record.userMessageId,
+      )
+        ? tab.messages.filter((message) => message.id !== record.userMessageId)
+        : tab.messages,
+    title:
+      restoreTitle && record.priorTitle ? record.priorTitle.title : tab.title,
+    automaticTitleState:
+      restoreTitle && record.priorTitle
+        ? record.priorTitle.automaticTitleState
+        : tab.automaticTitleState,
   };
 }

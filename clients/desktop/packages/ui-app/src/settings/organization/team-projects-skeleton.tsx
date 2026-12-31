@@ -13,6 +13,7 @@ import {
   OrgProjectRow,
 } from '../../org-projects/OrgProjectRow';
 
+/** One sample project for the loading state: plain, of the loaded shape. */
 function sampleProject(id: string, name: string): OrgProjectSummary {
   return {
     id,
@@ -52,6 +53,11 @@ const SAMPLE_PROJECTS: readonly OrgProjectSummary[] = [
 
 const noop = (): void => undefined;
 
+/**
+ * The project list while it loads: the search row, the count and the real
+ * rows with sample projects inside `Skeleton`, so skullet measures them into
+ * bars where the loaded list draws them.
+ */
 export function ProjectListSkeleton(): JSX.Element {
   return (
     <Skeleton
@@ -73,21 +79,27 @@ export function ProjectListSkeleton(): JSX.Element {
         <div
           className={`${ORG_PROJECT_ROW_COLUMNS_CLASS} divide-y ${SETTINGS_GROUP_SURFACE_CLASS}`}
         >
-          {SAMPLE_PROJECTS.map((project): JSX.Element => (
-            <OrgProjectRow
-              key={project.id}
-              project={project}
-              testIdPrefix="team-projects"
-              columns
-              description={`sample/${project.name}`}
-            />
-          ))}
+          {SAMPLE_PROJECTS.map(
+            (project): JSX.Element => (
+              <OrgProjectRow
+                key={project.id}
+                project={project}
+                testIdPrefix="team-projects"
+                columns
+                description={`sample/${project.name}`}
+              />
+            ),
+          )}
         </div>
       </div>
     </Skeleton>
   );
 }
 
+/**
+ * The Projects page body while its data loads: the section and list
+ * wrappers `TeamProjectsSection` draws, around the list's own skeleton.
+ */
 export function organizationProjectsLoadingBody(): JSX.Element {
   return (
     <section className="flex flex-col gap-6">

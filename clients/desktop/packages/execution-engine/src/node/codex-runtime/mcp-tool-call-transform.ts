@@ -4,9 +4,15 @@ export type McpToolCallTranslation =
   | { forward: { name: string; arguments: Record<string, unknown> } }
   | {
       result: CallToolResult;
+      /**
+       * Checked synchronously right before the local answer is written, after
+       * the relay's own last await: false withholds it (for example, consent
+       * withdrawn since the translation read it).
+       */
       current?: () => boolean;
     };
 
+/** May settle asynchronously, for example to read live consent first. */
 export type CodexStdioMcpToolCallTransform = (call: {
   toolName: string;
   arguments: Record<string, unknown>;
@@ -27,6 +33,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Prepare a single answerable tools/call. No translation outcome grants approval. */
 export async function prepareTranslatedToolCall(
   request: Record<string, unknown>,
   transform: CodexStdioMcpToolCallTransform,
@@ -67,6 +74,8 @@ export async function prepareTranslatedToolCall(
       ...request,
       params: { ...params, name: target.name, arguments: target.arguments },
     });
+    // Bind approval to the bytes we will send, not live adapter-owned objects
+    // that could change while the request waits or serialize differently.
     const wire: unknown = JSON.parse(body);
     if (
       !isRecord(wire) ||
@@ -83,6 +92,7 @@ export async function prepareTranslatedToolCall(
       body,
     };
   } catch {
+    // A broken session adapter cannot fall back to forwarding the wrapper.
     return { kind: 'failed' };
   }
 }

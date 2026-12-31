@@ -31,9 +31,13 @@ export function getOrgProjectMover(): OrgProjectMover {
         getOrgMemberMultiRepoCreator().create(request, options),
     },
     materialization: {
-      convertCoworkWorkspace: (request, options) =>
-        getOrgProjectMaterialization().convertCoworkWorkspace(request, options),
+      convertCoworkWorkspace: (request) =>
+        getOrgProjectMaterialization().convertCoworkWorkspace(request),
     },
   });
   return mover;
+}
+
+export function resetOrgProjectMoverForTests(): void {
+  mover = undefined;
 }

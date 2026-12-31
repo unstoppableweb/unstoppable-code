@@ -32,6 +32,7 @@ function composerUiState(
   };
 }
 
+/** The selected scope by its IDs: a task's, or a global Ledger's. */
 function selectedScopeUiState(
   scope: LedgerViewScope,
 ): Readonly<Record<string, string>> {
@@ -43,6 +44,12 @@ function selectedScopeUiState(
     : { selectedScopeKind: 'global', selectedLedgerId: scope.ledgerId };
 }
 
+/**
+ * App Advisor awareness of the Feed: whose entries, how many rows and what
+ * is selected, as counts and IDs, and while the new entry's form is open, the
+ * project and task chosen for it. A draft set aside is not on screen, so it
+ * is not reported. Entry text never leaves the page this way.
+ */
 export function ledgerFeedUiState(
   state: LedgerFeedState,
   work: FeedWorkUiState,

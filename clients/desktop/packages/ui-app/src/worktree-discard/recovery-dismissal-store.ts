@@ -20,6 +20,8 @@ function createDismissalStore(): WorkspaceRecoveryDismissalStore {
     },
     dismiss: (keys: readonly string[]): void => {
       if (keys.every((key) => dismissed.has(key))) return;
+      // Like archive recovery, acknowledgements only grow. Removing entries or
+      // observing hidden/unavailable status never revives acknowledged IDs.
       dismissed = new Set([...dismissed, ...keys]);
       notify();
     },
@@ -31,6 +33,7 @@ const stores = new WeakMap<
   Map<string | null, WorkspaceRecoveryDismissalStore>
 >();
 
+/** Memory only: remounts keep dismissal; reload restores the recovery action. */
 export function getWorkspaceRecoveryDismissalStore(
   scope: object,
   namespace: string | null,

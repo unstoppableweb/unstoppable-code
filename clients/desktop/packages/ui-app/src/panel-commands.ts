@@ -1,3 +1,6 @@
+/**
+ * Deep-import shim for the shared panel command layer.
+ */
 export {
   findEditableSafePanelShortcut,
   getPanelCommand,

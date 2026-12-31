@@ -1,21 +1,36 @@
 import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
-import type { ReachBackServer } from '@canopy/core-runtime/node/mcp-host-requests';
 import { writeFileAtomically } from '@canopy/execution-engine/node/lib/atomic-file';
 import { isMissingFileError } from '../../lib/fs-utils';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
+
+/**
+ * Reach-back allow list (CAN-6176 PR 7a): the MCP servers each account let
+ * its cloud chats call on this computer, with the tools chosen at opt-in.
+ *
+ * Main-owned and written only here, atomically, to `cloud-reach-back.json`
+ * in the data directory; never part of MCP config. Keyed by the cloud account
+ * id, so another account signed in on this computer serves nothing of it,
+ * and an account's servers are dropped when it signs out. Turning a server
+ * off removes it here first, so serving stops before the cloud row changes.
+ */
 
 const id = z.string().min(1).max(512);
 
 const serverSchema = z.object({
   serverId: id,
   configId: id,
+  /** The cloud `DESKTOP` connection created at opt-in. */
   connectionId: id,
   displayName: z.string().min(1).max(200),
+  /** The tools cloud chats may list and call; null allows every tool. */
   enabledTools: z.array(z.string().min(1).max(256)).max(500).nullable(),
+  /** Tools called without a prompt on this computer (Q3), chosen at opt-in. */
   allowWithoutAsking: z.array(z.string().min(1).max(256)).max(500),
   allowedAt: z.iso.datetime({ offset: true }),
 });
+
+export type ReachBackServer = z.output<typeof serverSchema>;
 
 const fileSchema = z.object({
   version: z.literal(1),
@@ -26,12 +41,15 @@ type Accounts = Map<string, readonly ReachBackServer[]>;
 
 export interface ReachBackAllowListOptions {
   readonly filePath: () => string;
+  /** Defaults to the file system; tests inject a fake. */
   readonly read?: (path: string) => Promise<string | null>;
   readonly write?: (path: string, data: string) => Promise<void>;
 }
 
 export interface ReachBackAllowList {
+  /** The servers `accountId` allowed, in opt-in order. */
   list(accountId: string): Promise<readonly ReachBackServer[]>;
+  /** The allowed server a request names, or null: all three ids must match. */
   find(
     accountId: string,
     target: {
@@ -40,13 +58,17 @@ export interface ReachBackAllowList {
       readonly configId: string;
     },
   ): Promise<ReachBackServer | null>;
+  /** Adds or replaces the server and config. */
   allow(accountId: string, server: ReachBackServer): Promise<void>;
+  /** Stops serving the server and config; true when it was allowed. */
   disallow(
     accountId: string,
     serverId: string,
     configId: string,
   ): Promise<boolean>;
+  /** Drops every server of an account that signed out. */
   forgetAccount(accountId: string): Promise<void>;
+  /** Called after every change, with the account it changed. */
   onChange(listener: (accountId: string) => void): () => void;
 }
 
@@ -59,6 +81,7 @@ async function readText(path: string): Promise<string | null> {
   }
 }
 
+/** Unreadable files and invalid rows are dropped: nothing is served from them. */
 function parse(text: string | null): Accounts {
   const accounts: Accounts = new Map();
   if (text === null) return accounts;
@@ -94,6 +117,7 @@ export function createReachBackAllowList(
       writeFileAtomically(path, data, { durable: true, mode: 0o600 }));
   const listeners = new Set<(accountId: string) => void>();
   let loaded: Promise<Accounts> | null = null;
+  /** Writes run one at a time, each from the state the last one left. */
   let queue: Promise<unknown> = Promise.resolve();
 
   const accounts = (): Promise<Accounts> => {
@@ -120,6 +144,7 @@ export function createReachBackAllowList(
         options.filePath(),
         `${JSON.stringify({ version: 1, accounts: Object.fromEntries(updated) }, null, 2)}\n`,
       );
+      // Only a written change is served.
       loaded = Promise.resolve(updated);
       for (const listener of listeners) {
         try {
@@ -145,6 +170,7 @@ export function createReachBackAllowList(
 
   return {
     async list(accountId) {
+      // After any queued write, so a turned-off server is never listed.
       await queue;
       return (await accounts()).get(accountId) ?? [];
     },
@@ -195,6 +221,10 @@ export function createReachBackAllowList(
   };
 }
 
+/**
+ * Drops an account's allow list and call log once it signs out, or another
+ * account replaces it: one account is signed in on this computer at a time.
+ */
 export function forgetSignedOutAccounts(
   stores: readonly {
     forgetAccount(accountId: string): Promise<void>;

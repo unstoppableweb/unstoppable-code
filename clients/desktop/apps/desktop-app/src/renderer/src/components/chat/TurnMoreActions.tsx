@@ -16,6 +16,13 @@ import {
   type TurnFeedbackTarget,
 } from './TurnFeedbackHosts';
 
+/**
+ * The clean chat look's "•••" menu on a finished turn: Branch into a new
+ * worktree, Share (with Run comments and Stop sharing once shared), then
+ * Good response and Bad response, the same actions today's footer shows as
+ * separate icons. The share and feedback dialogs live here, outside the
+ * menu, so they stay open after the menu closes.
+ */
 export function TurnMoreActions({
   projectId,
   worktreeId,
@@ -34,6 +41,7 @@ export function TurnMoreActions({
     busy: boolean;
     sharedRun?: SharedRunMetadata;
   };
+  /** Rate the turn: Good response / Bad response rows. */
   feedback?: { target: TurnFeedbackTarget; userMessageId: string };
 }): JSX.Element | null {
   const [open, setOpen] = useState(false);

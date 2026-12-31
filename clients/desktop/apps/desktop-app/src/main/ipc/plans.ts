@@ -1,6 +1,4 @@
-import { assertWindowPress } from '../lib/window-press';
 import { randomUUID } from 'node:crypto';
-import { setTimeout as sleep } from 'node:timers/promises';
 import type { ShareOperationResult } from '@canopy/protocol/sharing';
 import { toShareOperationResult } from '../sharing/share-operation-result';
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron';
@@ -13,17 +11,12 @@ import {
   PLAN_RESOURCE,
 } from '@canopy/protocol/canopy-core/core';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
-import { IpcAppErrorRejection } from '@canopy/desktop-shared/ipc/app-error-rejection';
-import { readSessionChatScope } from '../services/session-chat-scope-reads';
-import {
-  readHostedTurnSettings,
-  type HostedTurnField,
-} from '../canopy-runtime/daemon-chat-hosted-turn-settings';
-import { logMainProcessWarn } from '../lib/main-process-logging';
+import { getChatStateService } from '../services/chat-state-service';
 
+/** This file's one chat state handle (the core chat boundary). */
+const chatStateService = getChatStateService;
 import {
   IPC_CHANNELS,
-  type PersistedChatTab,
   type CreateTrackedPlanRequest,
   type DeleteTrackedPlanRequest,
   type GenerateTrackedPlanDiagramsRequest,
@@ -46,13 +39,7 @@ import {
   unshareTrackedPlanData,
 } from '../services/plans-service';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
-import { remoteBridgeOfCaller } from '../canopy-runtime/desktop-ipc-caller';
-import {
-  pairedTaskOpen,
-  PairedChatRefusedError,
-} from '../remote-control/host/paired-chat-access';
 import { withTrackedPlansIpcProjection } from '../canopy-runtime/plan-update-publisher';
-import { asOneSend } from '../canopy-runtime/service-overload-repeat';
 import { servePlanDiagramOwnerRequests } from '../lib/daemon-plan-diagram-route';
 import {
   legacyError,
@@ -111,22 +98,15 @@ async function projected<Result>(call: () => Promise<Result>): Promise<Result> {
   }
 }
 
-function planReadScope(
-  caller: CanopyCallerDescriptor,
-  request: TrackedPlanListRequest,
-): { projectId: string; worktreeId: string } {
-  const scope = validateScope(request);
-  if (!pairedTaskOpen(scope) && remoteBridgeOfCaller(caller))
-    throw new PairedChatRefusedError();
-  return scope;
-}
-
 export async function listTrackedPlansForIpc(
   dispatcher: PlanDispatcher,
   caller: CanopyCallerDescriptor,
   request: TrackedPlanListRequest,
 ): Promise<TrackedPlanListWithSkippedResult> {
-  const scope = planReadScope(caller, request);
+  const scope = validateScope(request);
+  // Cowork workspaces have no tracked-plan storage (worktree-only feature);
+  // shared callers (e.g. the pipeline-runs subscription's plan-event reload)
+  // get an empty list instead of a refusal on the cowork surface.
   if (isCoworkWorkspace(scope.projectId)) return { plans: [] };
   return projected(async () => {
     const listed = await dispatcher.query(
@@ -144,6 +124,12 @@ export async function listTrackedPlansForIpc(
   });
 }
 
+/**
+ * A plan as a paired one-window controller's plan list reads it (CAN-7777,
+ * CAN-8945): the fields its plan card shows. Its revisions, runs, diagrams,
+ * comments and share state stay on this computer. Other Remote Control
+ * windows open plans from this list, so they still get them whole.
+ */
 function remotePlanCard(plan: TrackedPlanData): TrackedPlanListEntry {
   return {
     id: plan.id,
@@ -173,7 +159,7 @@ export async function getTrackedPlanForIpc(
   caller: CanopyCallerDescriptor,
   request: TrackedPlanGetRequest,
 ): Promise<TrackedPlanData | null> {
-  const scope = planReadScope(caller, request);
+  const scope = validateScope(request);
   validateId(request.planId, 'planId');
   return projected(async () => {
     const { plan } = await dispatcher.query(
@@ -189,10 +175,14 @@ export async function createTrackedPlanForIpc(
   dispatcher: PlanDispatcher,
   caller: CanopyCallerDescriptor,
   request: CreateTrackedPlanRequest,
+  /** Present for a remote controller's create. */
   canCommit?: ChatPairingCheck,
 ): Promise<TrackedPlanData> {
   const scope = validateScope(request);
   assertWritableScope(scope.projectId);
+  // Another computer names a plan id only to create a chat's untracked plan
+  // under it. With a proposal request too, it could bind an id another chat
+  // still links to that request, which a remote link trusts (CAN-8727).
   if (
     canCommit &&
     request.id !== undefined &&
@@ -219,6 +209,7 @@ export async function updateTrackedPlanForIpc(
   dispatcher: PlanDispatcher,
   caller: CanopyCallerDescriptor,
   request: UpdateTrackedPlanRequest,
+  /** A remote controller's pairing, captured at the handler's entry. */
   canCommit?: ChatPairingCheck,
 ): Promise<TrackedPlanData | null> {
   assertPlanChangeAuthorized(canCommit);
@@ -226,45 +217,10 @@ export async function updateTrackedPlanForIpc(
   assertWritableScope(scope.projectId);
   validateId(request.planId, 'planId');
   const params = planUpdateParams(scope, request);
-  if (request.reviewStatus === 'approved' && request.chatId !== undefined) {
-    validateId(request.chatId, 'chatId');
-    const { checkTerminalPlanTarget, TERMINAL_PLAN_REFUSALS } =
-      await import('../services/plan-terminal-send');
-    try {
-      await checkTerminalPlanTarget(
-        { ...scope, chatId: request.chatId },
-        caller,
-        canCommit !== undefined,
-        request.expectedRevision,
-      );
-    } catch (error) {
-      if (
-        !(error instanceof Error) ||
-        !TERMINAL_PLAN_REFUSALS.includes(error.message)
-      )
-        throw error;
-      throw new IpcAppErrorRejection(
-        `Error: ${error.message}`,
-        undefined,
-        error,
-      );
-    }
-  }
   if (canCommit) await assertRemoteApprovalDecided(scope, request);
-  const implementing =
-    request.reviewStatus === 'approved' &&
-    request.chatId !== undefined &&
-    !(canCommit && request.expectedRevision !== undefined)
-      ? await assertImplementationStarts(
-          { ...scope, chatId: request.chatId },
-          caller,
-          request.planId,
-        )
-      : undefined;
-  const updated = await projected(async () => {
+  return projected(async () => {
+    // Checked again as the write is issued (CAN-8632).
     assertPlanChangeAuthorized(canCommit);
-    if (!canCommit && 'composerOwner' in request)
-      assertWindowPress(request.composerOwner);
     const idempotencyKey = randomUUID();
     const { plan } = await dispatcher.instruction('core.plan.update', params, {
       caller: planCaller(caller, 'write'),
@@ -272,126 +228,18 @@ export async function updateTrackedPlanForIpc(
     });
     return plan ? writtenTrackedPlan(plan) : null;
   });
-  if (updated) implementing?.(updated);
-  return updated;
 }
 
-async function assertImplementationStarts(
-  chat: { projectId: string; worktreeId: string; chatId: string },
-  caller: CanopyCallerDescriptor,
-  planId: string,
-): Promise<((approved: TrackedPlanData) => void) | undefined> {
-  const [{ implementationRefusal }, { holdPlanApproval }, { getTrackedPlan }] =
-    await Promise.all([
-      import('../services/plan-hosted-send'),
-      import('../services/plan-approval-hold'),
-      import('../lib/plan-persistence'),
-    ]);
-  const refusal = await implementationRefusal(chat, caller);
-  if (refusal !== undefined)
-    throw new IpcAppErrorRejection(
-      `Error: ${refusal}`,
-      undefined,
-      new Error(refusal),
-      {
-        status: 'failed_precondition',
-        retry: { kind: 'never' },
-        effects: 'none',
-      },
-    );
-  const before = await getTrackedPlan(chat.projectId, chat.worktreeId, planId);
-  if (!before || before.reviewStatus === 'approved') return undefined;
-  return ({ latestRevisionNumber }) =>
-    holdPlanApproval(chat, caller, {
-      planId,
-      revisionNumber: latestRevisionNumber,
-      recordWas: before,
-    });
-}
-
-const APPROVAL_READ_TIMEOUT_MS = 5_000;
-const APPROVAL_RETRY_MS = 300;
-
-type ApprovalChat = Pick<
-  PersistedChatTab,
-  | 'kind'
-  | 'readOnly'
-  | 'trackedPlanId'
-  | 'trackedPlanReviewStatus'
-  | 'latestRevisionNumber'
-  | 'pendingPlanExit'
-  | 'pendingPlanExitRequestId'
->;
-
-const APPROVAL_CHAT_FIELDS = [
-  'trackedPlanId',
-  'trackedPlanReviewStatus',
-  'latestRevisionNumber',
-  'pendingPlanExit',
-  'pendingPlanExitRequestId',
-] as const satisfies readonly HostedTurnField[];
-
-function approvalNotChecked(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'capability_unavailable',
-    message: "Couldn't approve this plan. Its chat can't be checked yet.",
-    retry: { kind: 'never' },
-  });
-}
-
-async function readApprovalChat(
-  scope: { projectId: string; worktreeId: string },
-  chatId: string,
-): Promise<ApprovalChat | undefined> {
-  const { projectId, worktreeId } = scope;
-  let row: PersistedChatTab | undefined;
-  try {
-    const readRow = (): ReturnType<typeof readSessionChatScope> =>
-      readSessionChatScope(projectId, worktreeId, { chatIds: [chatId] });
-    const { tabsFile } = await readRow().catch(async () => {
-      await sleep(APPROVAL_RETRY_MS);
-      return readRow();
-    });
-    row = tabsFile.tabs.find(({ id }) => id === chatId);
-  } catch (error) {
-    logMainProcessWarn("[plans] Could not read an approval's chat", {
-      kind:
-        error instanceof CanopyOperationError ? error.payload.kind : 'other',
-    });
-    throw approvalNotChecked();
-  }
-  if (!row) return undefined;
-  const readPlan = (): ReturnType<typeof readHostedTurnSettings> =>
-    readHostedTurnSettings(
-      { ...scope, chatId },
-      { timeoutMs: APPROVAL_READ_TIMEOUT_MS },
-    );
-  let read = await readPlan();
-  if (read.status === 'unread') {
-    await sleep(APPROVAL_RETRY_MS);
-    read = await readPlan();
-  }
-  if (read.status === 'missing') return undefined;
-  if (
-    read.status !== 'read' ||
-    APPROVAL_CHAT_FIELDS.some(
-      (field) =>
-        !read.answered.includes(field) || read.unreadable.includes(field),
-    )
-  )
-    throw approvalNotChecked();
-  const { stored } = read;
-  return {
-    kind: row.kind,
-    readOnly: row.readOnly,
-    trackedPlanId: stored.trackedPlanId,
-    trackedPlanReviewStatus: stored.trackedPlanReviewStatus,
-    latestRevisionNumber: stored.latestRevisionNumber,
-    pendingPlanExit: stored.pendingPlanExit,
-    pendingPlanExitRequestId: stored.pendingPlanExitRequestId,
-  };
-}
-
+/**
+ * A remote controller's approval bound to the chat review it read (its chat
+ * and revision, as the shared resolvePlanExit sends it) records that chat's
+ * decision (CAN-8569 part 3a-2): it lands only after the chat committed the
+ * decision for this plan and revision, in a chat that isn't read-only, with
+ * no newer request waiting. Otherwise it is refused as the plan's revision
+ * conflict, before anything is written. An unbound approval (a separate
+ * window's renderer approval or Implement, web's plan-level Approve) is
+ * unchanged (CAN-8808).
+ */
 async function assertRemoteApprovalDecided(
   scope: { projectId: string; worktreeId: string },
   request: UpdateTrackedPlanRequest,
@@ -403,9 +251,13 @@ async function assertRemoteApprovalDecided(
   )
     return;
   validateId(request.chatId, 'chatId');
-  if (!pairedTaskOpen(scope)) throw new PairedChatRefusedError();
-  const { chatId } = request;
-  const tab = await asOneSend(() => readApprovalChat(scope, chatId));
+  // The chat's committed record only: getState would also recover the
+  // worktree's runtime, writing to other chats on a refused approval.
+  const { tabs } = await chatStateService().getCompatibilityTabs(scope, {
+    chatIds: [request.chatId],
+    pageOnly: true,
+  });
+  const tab = tabs.find(({ id }) => id === request.chatId);
   if (
     tab &&
     tab.kind !== 'file' &&
@@ -425,6 +277,7 @@ async function assertRemoteApprovalDecided(
   });
 }
 
+/** Starts or queues a plan's diagrams; a plan the worktree lacks does nothing. */
 export async function generateTrackedPlanDiagramsForIpc(
   dispatcher: PlanDispatcher,
   caller: CanopyCallerDescriptor,
@@ -447,6 +300,7 @@ export async function deleteTrackedPlanForIpc(
   dispatcher: PlanDispatcher,
   caller: CanopyCallerDescriptor,
   request: DeleteTrackedPlanRequest,
+  /** A remote controller's pairing, captured at the handler's entry. */
   canCommit?: ChatPairingCheck,
 ): Promise<void> {
   assertPlanChangeAuthorized(canCommit);
@@ -454,6 +308,7 @@ export async function deleteTrackedPlanForIpc(
   assertWritableScope(scope.projectId);
   validateId(request.planId, 'planId');
   await projected(async () => {
+    // Checked again as the write is issued (CAN-8632).
     assertPlanChangeAuthorized(canCommit);
     const idempotencyKey = randomUUID();
     await dispatcher.instruction(
@@ -491,6 +346,8 @@ export async function importTrackedPlanFromFile(
   dispatcher: PlanDispatcher,
   caller: CanopyCallerDescriptor,
   request: ImportTrackedPlanRequest,
+  /** IPC event the request arrived on, so the open panel is owned by the
+   * requesting window rather than floating free of the app (CAN-2706). */
   event?: Pick<IpcMainInvokeEvent, 'sender'>,
 ): Promise<ImportTrackedPlanResponse> {
   validateId(request.projectId, 'projectId');
@@ -516,6 +373,8 @@ export async function importTrackedPlanFromFile(
       ),
     };
   }
+  // A dialog-picked file may be anywhere, which no portable path can name, so
+  // this branch still creates in process (CAN-4165 debt).
   return importTrackedPlanFromPath({
     projectId: request.projectId,
     worktreeId: request.worktreeId,
@@ -525,23 +384,7 @@ export async function importTrackedPlanFromFile(
   });
 }
 
-async function queueImportInstruction(
-  scope: { projectId: string; worktreeId: string },
-  chatId: string,
-  plan: TrackedPlanData,
-  canCommit: ChatPairingCheck | undefined,
-): Promise<void> {
-  const instruction = {
-    id: `plan-import-${plan.id}-${Date.now()}`,
-    text: `The user imported the plan document at ${plan.sourceFilePath ?? plan.title} as a tracked plan. Reference this plan when continuing.`,
-  };
-  const { appendDaemonChatInstruction } =
-    await import('../canopy-runtime/daemon-chat-sessions-route');
-  await appendDaemonChatInstruction({ ...scope, chatId }, instruction, {
-    ...(canCommit && { canCommitSettings: canCommit }),
-  });
-}
-
+/** The window's tracked plan share, which App Advisor's plan.share shares (CAN-6003). */
 export async function shareTrackedPlanForWindow(
   request: ShareTrackedPlanRequest,
 ): Promise<ShareOperationResult<TrackedPlanData | null>> {
@@ -557,6 +400,7 @@ export async function shareTrackedPlanForWindow(
   return toShareOperationResult(() => shareTrackedPlanData(request));
 }
 
+/** Stop sharing the window's tracked plan, which App Advisor's plan.unshare calls (CAN-5904). */
 export async function unshareTrackedPlanForWindow(
   request: UnshareTrackedPlanRequest,
 ): Promise<ShareOperationResult<TrackedPlanData | null>> {
@@ -641,6 +485,8 @@ export function registerPlansHandlers(
           worktreeId: request.worktreeId,
           plan: updated,
         });
+        // Propagate the owner's comments to a shared plan so the teammate can
+        // see them (no-op when the plan isn't shared).
         queueSharedPlanSync(updated, 'plan');
       }
       return updated;
@@ -681,6 +527,7 @@ export function registerPlansHandlers(
         validateId(originChatId, 'originChatId');
         assertWritableScope(projectId);
       }
+      // A paired controller's write commits only while it is still paired.
       const canCommit = remoteBridgeCommitGuard(event.sender);
       const response =
         alreadyTrackedPlanId === undefined
@@ -705,6 +552,9 @@ export function registerPlansHandlers(
                 worktreeId,
               ),
             };
+      // Only a new import is news, sent as it commits: an upsert that waited
+      // for the chat write, or an already-tracked lookup's, could land after
+      // another window deleted that plan.
       if (response.plan && alreadyTrackedPlanId === undefined) {
         sendToWindow(getWindow(), IPC_CHANNELS.trackedPlansUpdated, {
           projectId: request.projectId,
@@ -712,19 +562,38 @@ export function registerPlansHandlers(
           plan: response.plan,
         });
       }
+      // The host queues the import's instruction for the chat it came from,
+      // before answering, so no window writes it (CAN-9225).
+      // A read-only chat takes none, and a failed write still answers the
+      // committed plan.
       const { plan } = response;
       if (plan && originChatId !== undefined)
-        try {
-          await queueImportInstruction(
+        await chatStateService()
+          .updateCompatibilityTab(
             { projectId, worktreeId },
             originChatId,
-            plan,
-            canCommit,
-          );
-        } catch (error) {
-          reportMainAppError(error);
-          return { ...response, originChatNotTold: true };
-        }
+            (tab) =>
+              tab.readOnly === true || tab.kind === 'file'
+                ? null
+                : {
+                    ...tab,
+                    pendingSystemInstructions: [
+                      ...(tab.pendingSystemInstructions ?? []),
+                      {
+                        id: `plan-import-${plan.id}-${Date.now()}`,
+                        text: `The user imported the plan document at ${plan.sourceFilePath ?? plan.title} as a tracked plan. Reference this plan when continuing.`,
+                      },
+                    ],
+                  },
+            undefined,
+            {
+              metadataOnly: true,
+              beforePublish: () => assertPlanChangeAuthorized(canCommit),
+            },
+          )
+          .catch((error: unknown) => {
+            reportMainAppError(error);
+          });
       return response;
     },
   );
@@ -736,6 +605,8 @@ export function registerPlansHandlers(
     validateId(request.projectId, 'projectId');
     validateId(request.worktreeId, 'worktreeId');
     validateId(request.planId, 'planId');
+    // refreshSharedPlanFromServer emits trackedPlansUpdated itself when the
+    // merge changes anything; the returned plan lets the caller update eagerly.
     return refreshSharedPlanFromServer({
       projectId: request.projectId,
       worktreeId: request.worktreeId,

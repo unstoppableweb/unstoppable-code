@@ -39,6 +39,10 @@ interface StartPageSettingControlProps {
   onChange: (value: StartPageSettingValue) => void;
   onValidityChange?: (isValid: boolean) => void;
   allowUseTeamSetting?: boolean;
+  /**
+   * `card` frames the setting with its own title. `row` is a settings row,
+   * label leading and the picker trailing, for a page that groups rows.
+   */
   layout?: 'card' | 'row';
 }
 
@@ -60,6 +64,7 @@ function choiceFor(
   return value.kind;
 }
 
+/** One settings row in the `row` layout; a hairline card in a dialog of cards. */
 function StartPageFrame({
   layout,
   children,
@@ -185,6 +190,9 @@ export function StartPageSettingControl({
 
   return (
     <StartPageFrame layout={layout}>
+      {/* One settings row in both layouts: the label and its explanation
+          leading, the 144px dropdown trailing. The card frames that row for
+          a dialog of cards. */}
       <Stack gap="item">
         <SettingsRowsRow
           htmlFor="start-page-choice"

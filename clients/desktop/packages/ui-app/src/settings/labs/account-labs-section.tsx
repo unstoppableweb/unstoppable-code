@@ -35,6 +35,11 @@ function parseExperiments(value: unknown): AccountLabsExperiment[] {
   return parsed.data.experiments;
 }
 
+/**
+ * Sample experiments for the loading state, about as many as Labs usually
+ * lists. They never show: `Skeleton` measures the real section rendered with
+ * them into bars.
+ */
 const SAMPLE_PORT: LabsSettingsPort = {
   rows: [
     {
@@ -66,6 +71,12 @@ const SAMPLE_PORT: LabsSettingsPort = {
   onToggle: () => undefined,
 };
 
+/**
+ * Account Labs over the `account.labs.*` settings operations, for hosts
+ * without a Labs port of their own. The server lists the experiments and
+ * resolves each one's state; a switch shows its requested value while the
+ * save runs and goes back if the save fails.
+ */
 export function AccountLabsSection(): JSX.Element {
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy(ACCOUNT_LABS_ERROR_SCOPE);
@@ -75,6 +86,7 @@ export function AccountLabsSection(): JSX.Element {
   const [pending, setPending] = useState<Readonly<Record<string, boolean>>>({});
   const [loadError, setLoadError] = useState<SettingsFailure | null>(null);
   const [error, setError] = useState<SettingsFailure | null>(null);
+  // Bumped by Retry so the load effect runs again.
   const [loadAttempt, setLoadAttempt] = useState(0);
   const mounted = useRef(true);
 
@@ -130,6 +142,9 @@ export function AccountLabsSection(): JSX.Element {
               errorCopy.actionFailure(caught, { action: 'save your choice' }),
             );
         } finally {
+          // Never guarded: `mounted` is also false while a kept page is
+          // hidden, and a switch left pending then would still be locked when
+          // the page is shown. The read made then brings its value.
           setPending((current) =>
             Object.fromEntries(
               Object.entries(current).filter(([id]) => id !== experimentId),

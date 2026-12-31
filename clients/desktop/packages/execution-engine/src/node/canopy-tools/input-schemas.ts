@@ -1,3 +1,11 @@
+/**
+ * Input schemas the daemon-resident Canopy tool executor parses with
+ * (CAN-9911 A8). They are declared next to the executor ports so the
+ * executor never imports the desktop tool definitions; the tool surface
+ * golden (`agent-actions/__tests__/tool-surface-golden.test.ts`) pins each
+ * one to the desktop definition of the same tool until the definitions move
+ * here.
+ */
 import { z } from 'zod/v4';
 
 export {
@@ -214,19 +222,6 @@ export const getFileCommentsSchema = getReviewCommentsSchema;
 
 export const respondToFileCommentSchema = respondToCommentSchema;
 
-export const watchCommandSchema = z
-  .object({
-    command: z
-      .string()
-      .min(1)
-      .max(16 * 1024)
-      .refine((value) => value.trim().length > 0, 'command must not be blank'),
-    intervalSeconds: z.number().int().min(5).max(3600),
-    maxAttempts: z.number().int().min(1).max(100),
-    followUpInstruction: z.string().max(8000).optional(),
-  })
-  .strict();
-
 export const searchChatsSchema = z.strictObject({
   query: z.string().trim().min(1).max(1000),
   limit: z.number().int().min(1).max(10).default(5),
@@ -234,30 +229,3 @@ export const searchChatsSchema = z.strictObject({
 export const readChatExcerptSchema = z.strictObject({
   matchId: z.string().uuid(),
 });
-
-export const setAutoArchiveSchema = z
-  .object({
-    enabled: z
-      .boolean()
-      .describe(
-        'Whether this chat should be archived automatically when the active turn completes.',
-      ),
-  })
-  .strict();
-
-export const showVisualSchema = z.object({
-  html: z.string().refine((value) => {
-    const byteLength = new TextEncoder().encode(value).byteLength;
-    return byteLength >= 1 && byteLength <= 512_000;
-  }, 'html must contain 1 to 512,000 UTF-8 bytes.'),
-  title: z.string().trim().min(1).max(120),
-  height: z.number().int().min(80).max(2_000),
-});
-
-export const previewVisualSchema = z
-  .object({
-    html: showVisualSchema.shape.html,
-    width: z.number().int().min(240).max(1_600).optional(),
-    appearance: z.enum(['light', 'dark']).optional(),
-  })
-  .strict();

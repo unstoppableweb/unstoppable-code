@@ -71,6 +71,10 @@ const SETUP_RUNNING_FAILURE: InlineFailure = {
   error: 'Setup is still running. Try again when it finishes.',
 };
 
+/**
+ * Whether main refused because setup is still running. The reason arrives
+ * inside Electron's IPC wrapper, or as the message of the error main recorded.
+ */
 function isSetupRunning(reason: string | undefined): boolean {
   return (
     reason !== undefined &&
@@ -78,11 +82,13 @@ function isSetupRunning(reason: string | undefined): boolean {
   );
 }
 
+/** A caught combine or join failure, led by the action's own sentence. */
 function combineFailure(appError: AppError, copy: string): InlineFailure {
   if (isSetupRunning(appError.detail.message)) return SETUP_RUNNING_FAILURE;
   return inlineFailure(appError, copy);
 }
 
+/** The failure the projects store recorded for a combine that returned none. */
 function storedCombineFailure(
   failure: InlineFailure | null,
   copy: string,
@@ -99,22 +105,33 @@ function renderReportAction(error: AppError): JSX.Element {
 
 interface AddRepoToWorktreeModalProps {
   onOpenSharedDestination?: (workspaceId: string) => void;
+  /** Workspace that owns the source worktree the user just acted on. */
   sourceWorkspaceId: string;
+  /** Worktree the user wants to combine into a multi-repo destination. */
   sourceWorktreeId: string;
   onClose: () => void;
 }
 
+/**
+ * Lands in the navigation context that owns a freshly joined destination, so
+ * the sidebar shows its row before the worktree is selected. Resolves `false`
+ * when the switch was refused or the owner cannot be resolved. The join is
+ * already committed by then, so a navigation failure is contained here
+ * instead of being reported as a failed join.
+ */
 async function showDestinationContext(
   destinationWorkspaceId: string,
 ): Promise<boolean> {
   try {
     return await switchContextForWorkspace(destinationWorkspaceId);
   } catch (error) {
+    // The caller explains where the destination lives instead.
     reportClientAppError(error);
     return false;
   }
 }
 
+/** A committed move must either open its destination or explain where it lives. */
 function finishCombinedDestination(
   response: AdhocMultiRepoCombineResponse,
   visible: boolean,
@@ -129,6 +146,8 @@ function finishCombinedDestination(
     visible &&
     isWorkspaceIdInScopingContext(response.destinationWorkspaceId)
   ) {
+    // Selection alone does not leave Home/New task. Reassert it only after
+    // every canonical tab migration has settled, so the moved chat is ready.
     useNavigationStore.getState().navigate('main');
     useChatStore
       .getState()
@@ -160,6 +179,11 @@ function finishCombinedDestination(
   );
 }
 
+/**
+ * Clear the selection only while it still points at a worktree this join
+ * consumed, so tab migration cannot activate a row the sidebar is hiding.
+ * A selection the user changed meanwhile is left alone.
+ */
 function clearConsumedWorktreeSelection(
   projectId: string,
   worktreeId: string,
@@ -173,6 +197,32 @@ function clearConsumedWorktreeSelection(
   }
 }
 
+/**
+ * "Add repo" modal that combines an existing worktree with another workspace
+ * into an adhoc multi-repo destination worktree. Calls
+ * `projectsStore.combineWorktreeWithWorkspace`, and on success threads chat
+ * and file tabs onto the destination via
+ * `chatStore.migrateWorktreeTabsToAdhocWorkspace`. Once the projects store has
+ * registered the destination, the modal switches to the context that owns it
+ * (its organization, or Personal when it is unowned) and then selects it, with
+ * generic tab hydration deferred so migration can safely stage the destination
+ * tabs. If that switch is refused the join still completes and its tabs still
+ * migrate; the destination is just not selected, because the sidebar would be
+ * hiding it. The picker is
+ * loaded from the main process so workspaces that add no new repo are filtered
+ * using the same repo identity rules as the combine flow.
+ *
+ * For non-temporary multi-repo source workspaces, the user can choose
+ * whether to land in a brand-new temporary destination workspace or to
+ * extend the source workspace itself (the "Update project" mode). For
+ * single-repo and temporary multi-repo sources, the mode is locked to
+ * temporary.
+ *
+ * Temporary never depends on the shared-project classification. An Update of
+ * shared organization sources routes to shared setup once classified, and one
+ * that is unclassified cannot be submitted. An organization source can also
+ * ask for shared setup directly, keeping the current selection.
+ */
 export function AddRepoToWorktreeModal(
   props: AddRepoToWorktreeModalProps,
 ): JSX.Element {
@@ -222,6 +272,8 @@ function AddRepoToWorktreeModalContent({
   const [mode, setMode] = useState<AdhocMultiRepoMode>('temporary');
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<InlineFailure | null>(null);
+  // Which load failed, so Try again repeats it. Combine and join failures
+  // offer no repeat: a partial combine may not be safe to run again.
   const [failedLoad, setFailedLoad] = useState<'projects' | 'worktrees' | null>(
     null,
   );
@@ -269,11 +321,14 @@ function AddRepoToWorktreeModalContent({
       ? [sourceWorkspaceId, ...selectedIds]
       : [],
   );
+  // Only a classification that admits the update may reach the mutating path.
   const updateBlocked = updatingSource && updateRouting !== 'legacy';
+  // Remembered per source, so another source starts back at the picker.
   const sharedSetupSource = `${sourceWorkspaceId}:${sourceWorktreeId}`;
   const [sharedSetupRequestedFor, setSharedSetupRequestedFor] = useState<
     string | null
   >(null);
+  // A combine in flight refreshes projects; it must not swap the dialog away.
   const showSharedSetup =
     !submitting &&
     (sharedSetupRequestedFor === sharedSetupSource ||
@@ -310,6 +365,10 @@ function AddRepoToWorktreeModalContent({
     sharedSetupVisible: showSharedSetup,
   });
 
+  // Track the modal's mounted lifetime and the latest in-flight existing-load
+  // request so a superseded or post-unmount response is ignored. Loads run
+  // imperatively (mount, first switch, manual refresh) rather than as an
+  // effect so switching pills never re-fetches.
   const mountedRef = useRef(true);
   const existingRequestIdRef = useRef(0);
   useEffect(() => {
@@ -383,6 +442,9 @@ function AddRepoToWorktreeModalContent({
     }
   }, [showFailure, sourceWorkspaceId, sourceWorktreeId]);
 
+  // Lazily load the existing-worktree picker the first time it is shown, then
+  // keep the result for the modal's lifetime. Switching pills never refetches;
+  // the Refresh button is the only way to repopulate.
   const showExistingPicker = useCallback((): void => {
     setPickerMode('existing-worktrees');
     showFailure(null);
@@ -405,6 +467,8 @@ function AddRepoToWorktreeModalContent({
     showFailure(null);
     setSubmitting(true);
     try {
+      // Flush any pending chat-tab persistence on the source so the migration
+      // sees the latest state. Mirrors the chatStore migration contract.
       await flushWorktreeTabs(sourceWorkspaceId, sourceWorktreeId);
 
       const response = await combineWorktreeWithWorkspace({
@@ -415,6 +479,8 @@ function AddRepoToWorktreeModalContent({
       });
 
       if (!response) {
+        // projectsStore set `worktreeError`; read it directly so we keep the
+        // modal-local error area in sync with whatever the backend reported.
         showFailure(
           storedCombineFailure(
             useProjectsStore.getState().worktreeError,
@@ -424,6 +490,11 @@ function AddRepoToWorktreeModalContent({
         return;
       }
 
+      // `combineWorktreeWithWorkspace` has already refreshed projects, so the
+      // destination row and its persisted owner are now known. Land in its
+      // context, then activate it before potentially slow tab migration; defer
+      // generic hydration so it cannot race and overwrite the migrated
+      // destination state.
       const destinationVisible = await showDestinationContext(
         response.destinationWorkspaceId,
       );
@@ -480,6 +551,8 @@ function AddRepoToWorktreeModalContent({
     showFailure(null);
     setSubmitting(true);
     try {
+      // Flush pending chat-tab persistence on both consumed worktrees so the
+      // migrations below see the latest state.
       await flushWorktreeTabs(sourceWorkspaceId, sourceWorktreeId);
       await flushWorktreeTabs(
         selectedExisting.workspaceId,
@@ -503,6 +576,9 @@ function AddRepoToWorktreeModalContent({
         return;
       }
 
+      // Land in the destination's context, then make the resulting worktree
+      // active as soon as it is visible there. The two source migrations can
+      // hydrate and fork tabs afterward without delaying the visible selection.
       const destinationVisible = await showDestinationContext(
         response.destinationWorkspaceId,
       );
@@ -523,6 +599,8 @@ function AddRepoToWorktreeModalContent({
         }
         await migrateWorktreeTabsToAdhocWorkspace(response);
       }
+      // The joined worktree is always consumed: run the same migration with
+      // the joined side substituted in as the "source" of the move.
       const joined = response.joinedWorktree;
       if (!destinationVisible) {
         clearConsumedWorktreeSelection(joined.workspaceId, joined.worktreeId);

@@ -16,16 +16,23 @@ const VIEWS: ReadonlyArray<{
   { key: 'ops', label: 'Operations', suffix: '/ops' },
 ];
 
+/** The list page of a Memory view. */
 export function memoryViewHref(orgId: string, view: MemoryView): string {
   const suffix = VIEWS.find((entry) => entry.key === view)?.suffix ?? '';
   return `/organization/${orgId}/memory${suffix}`;
 }
 
+/** The fact page's provenance beside its source transcript. */
 export const MEMORY_FACT_PAGE_GRID_CLASS =
   'grid items-start gap-5 xl:grid-cols-[minmax(320px,0.8fr)_minmax(0,1.2fr)]';
 
 const noop = (): void => undefined;
 
+/**
+ * A Memory view under the organization page header: the Facts / Graph /
+ * Operations tabs, then the view. Without `onViewChange` the tabs are an
+ * inert copy, for the view's loading skeleton.
+ */
 export function MemoryViewFrame({
   view,
   onViewChange,
@@ -66,6 +73,7 @@ export function MemoryViewFrame({
   );
 }
 
+/** The "← Facts" link a drill-down under the Facts view leads with. */
 export function MemoryFactsBackLink({
   orgId,
 }: {

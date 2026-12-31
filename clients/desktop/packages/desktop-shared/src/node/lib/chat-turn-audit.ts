@@ -1,8 +1,21 @@
 import { isRecord } from '@canopy/core-runtime/node/type-guards';
 import type { AgentProviderType } from '../../types';
 
+// SDK `TerminalReason` values that represent a user-initiated abort rather than
+// a real error. The Claude SDK can end a streaming turn by gracefully yielding a
+// `result` message with `is_error: true` and one of these terminal reasons (e.g.
+// the user hit Stop mid-stream); that must be classified as a user interrupt, not
+// a failure. See node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts (TerminalReason).
+// NOTE: keep this list in sync with the duplicate in the renderer's chatStore
+// (`USER_ABORT_TERMINAL_REASONS` in stores/chatStore.ts). They live in separate
+// process bundles (main vs renderer) so a shared import isn't appropriate here.
 const USER_ABORT_TERMINAL_REASONS = ['aborted_streaming', 'aborted_tools'];
 
+/**
+ * Whether a result ends its turn by a user-initiated abort. Abort reasons only
+ * ever arrive on `result` events; guard on the type so a future non-result
+ * event carrying a matching string can't be misclassified.
+ */
 export function isUserAbortResult(eventData: Record<string, unknown>): boolean {
   return (
     eventData.type === 'result' &&
@@ -11,6 +24,11 @@ export function isUserAbortResult(eventData: Record<string, unknown>): boolean {
   );
 }
 
+/**
+ * Whether a result ends a Claude turn whose plan went to Canopy's review: the
+ * session interrupts the turn on purpose and marks its result, which the SDK
+ * reports as an aborted tool call.
+ */
 export function isPlanHandoffResult(
   eventData: Record<string, unknown>,
 ): boolean {
@@ -21,6 +39,8 @@ export function getChatTurnAuditStatus(
   eventData: Record<string, unknown>,
 ): 'success' | 'failure' | 'cancelled' | 'interrupted' {
   if (isPlanHandoffResult(eventData)) return 'success';
+  // A user-initiated abort can surface as a gracefully-yielded result with
+  // `is_error: true`, so check `terminal_reason` before the error branch below.
   if (isUserAbortResult(eventData)) return 'interrupted';
 
   if (
@@ -135,6 +155,11 @@ export function isCodexSubagentTerminalEvent(
   );
 }
 
+/**
+ * Late subagent lifecycle and hydration events may arrive after the root turn
+ * settles. They update an existing child card and must not revive the root
+ * runtime or admit unrelated late Codex output.
+ */
 export function isCodexSubagentFollowupEvent(
   data: unknown,
   rootThreadId: string | undefined,
@@ -213,6 +238,7 @@ export function isAgentContinuationEvent(data: unknown): boolean {
   );
 }
 
+/** A Claude stream-json assistant/user frame owned by a child tool use. */
 export function isClaudeChildFrame(data: unknown): boolean {
   return (
     isRecord(data) &&
@@ -221,6 +247,7 @@ export function isClaudeChildFrame(data: unknown): boolean {
   );
 }
 
+/** Continuations that may revive the root turn, excluding Claude child frames. */
 export function isRootAgentContinuationEvent(data: unknown): boolean {
   return isAgentContinuationEvent(data) && !isClaudeChildFrame(data);
 }

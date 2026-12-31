@@ -19,6 +19,7 @@ import {
   type W5FileImage,
 } from './capture-contract';
 
+// Darwin's atomic whole-path no-follow flag cannot be combined with O_NOFOLLOW.
 const O_NOFOLLOW_ANY = 0x20000000;
 
 type CaptureReader =
@@ -33,6 +34,8 @@ function captureLimit(): never {
   );
 }
 
+// Typed, so the host keeps its worker: nothing was read or committed. Either
+// refusal fails the whole query closed, before any log evidence is read.
 function rootUnavailable(message: string, code?: string): W5CommitRefusedError {
   return new W5CommitRefusedError('invalid-state', message, {
     capture: 'root-unavailable',
@@ -52,6 +55,7 @@ function captureFilePath(root: string, file: W5CaptureFile): string {
   return join(root, ...w5CaptureFileComponents(file));
 }
 
+/** Refuses before any capture file or log evidence is read. */
 function captureReader(
   platform: NodeJS.Platform | null,
   confined: W5ConfinedFileReaderSource | undefined,
@@ -64,6 +68,7 @@ function captureReader(
     } catch {
       reader = null;
     }
+    // Never a pathname-only fallback: path checks cannot stop ancestor swaps.
     if (reader) return { platform, confined: reader };
     throw new W5CommitRefusedError(
       'invalid-state',
@@ -78,6 +83,7 @@ function captureReader(
   );
 }
 
+/** Windows: the host reader holds every check; bytes come only from its handles. */
 async function readConfinedImage(
   reader: W5ConfinedFileReader,
   root: string,
@@ -108,6 +114,7 @@ async function readConfinedImage(
       return { ...file, state: 'absent' };
     case 'unreadable':
       return { ...file, state: 'unreadable', reason: read.reason };
+    // The root moved or vanished after it was resolved: not one file's image.
     case 'root-unavailable':
       throw rootUnavailable('The W5 data root could not be opened.');
     case 'root-changed':
@@ -125,6 +132,7 @@ async function readImage(
   let acquired = false;
   try {
     const parent = dirname(path);
+    // Reject even in-root directory aliases, as well as final-component links.
     if (
       parent !== root &&
       ((await lstat(parent)).isSymbolicLink() ||
@@ -147,6 +155,8 @@ async function readImage(
       const opened = await handle.stat();
       if (!opened.isFile())
         return { ...file, state: 'unreadable', reason: 'not-file' };
+      // Inspect the opened descriptor, not a pathname an ancestor swap can restore.
+      // No procfs (or a deleted/renamed file) fails closed before reading bytes.
       if (
         platform === 'linux' &&
         (await readlink(`/proc/self/fd/${handle.fd}`).catch(() => null)) !==
@@ -197,18 +207,25 @@ async function readImage(
     if (error instanceof W5CommitRefusedError) throw error;
     if (isRecord(error) && error.code === 'ELOOP')
       return { ...file, state: 'unreadable', reason: 'unsafe-path' };
+    // Descriptor/revalidation failures are not evidence that a file was absent.
     return !acquired && isRecord(error) && error.code === 'ENOENT'
       ? { ...file, state: 'absent' }
       : { ...file, state: 'unreadable', reason: 'io' };
   }
 }
 
+/** Read-only after worker readiness. Never calls recovery or receipt admission. */
 export async function captureW5Files(
   log: W5CommitLog,
   trustedRoot: string,
   request: W5CaptureRequest,
   platform: NodeJS.Platform | null,
+  /** Windows handle confinement (CAN-5202); without it Windows refuses. */
   confined?: W5ConfinedFileReaderSource,
+  /**
+   * Windows: the trusted root's realpath, resolved once by the host before
+   * any capture (`W5CommitLogWorkerData.captureRoot`). Unused elsewhere.
+   */
   anchoredRoot?: string,
 ): Promise<W5CaptureResult> {
   const reader = captureReader(platform, confined);
@@ -217,6 +234,7 @@ export async function captureW5Files(
   try {
     root = await realpath(resolved);
   } catch (error) {
+    // A root mid-swap or removed fails the query's reads closed.
     throw rootUnavailable(
       'The W5 data root could not be resolved.',
       isRecord(error) && typeof error.code === 'string'
@@ -224,6 +242,11 @@ export async function captureW5Files(
         : undefined,
     );
   }
+  // An ancestor swapped for a junction redirects realpath too, so Windows
+  // confines reads to the root the host anchored before any capture. A
+  // stable alias (junction, 8.3 name, case) resolves to it; a later swap does
+  // not, and fails the query's reads closed. A swap after this check is the
+  // reader's `root-changed` or `root-unavailable`, which refuses the same way.
   if (reader.platform === 'win32') {
     if (anchoredRoot === undefined)
       throw rootUnavailable(
@@ -243,6 +266,7 @@ export async function captureW5Files(
   let discovery: W5CaptureResult['discovery'] = request.discoverWorkspaces
     ? 'unavailable'
     : 'not-requested';
+  // Map iteration includes dependencies added from the captured index image.
   const pending = requested.values();
   for (let next = pending.next(); !next.done; next = pending.next()) {
     const file = next.value;

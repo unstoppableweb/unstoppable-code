@@ -58,6 +58,7 @@ export interface AuthorizedProject {
   readiness: ProjectReadiness;
   synthetic: boolean;
   inventoryAuthority: LegacyReadAuthority;
+  inventoryOwnerMalformed: boolean;
   config?: WorkspaceConfigFile;
   configAuthority?: LegacyReadAuthority;
 }
@@ -75,6 +76,7 @@ export type AuthorizedProjectIdentity = Pick<
 
 export interface AuthorizedProjectInventory {
   projects: AuthorizedProject[];
+  /** Authority of the index, not of unrelated project manifests. */
   authority: LegacyReadAuthority;
 }
 
@@ -95,6 +97,7 @@ export async function getCallerOwner(
   caller: ProjectDiscoveryCaller,
 ): Promise<ProjectOwnerContext | null> {
   if (caller.kind === 'app_advisor') return null;
+  // A pipeline run reads as its own recorded owner, even when an agent started it.
   if (caller.kind === 'pipeline') return caller.owner;
   const resolved = await resolveProjectSavedOwner({
     projectId: caller.projectId,
@@ -226,6 +229,7 @@ function makeAuthorizedProject(
       ? { lastActivityAt: latestWorktreeActivity(item) }
       : {}),
     isDefault,
+    inventoryOwnerMalformed: inventory.ownerMalformed,
     ...(configSnapshot ? { config: configSnapshot.config } : {}),
     ...(configSnapshot ? { configAuthority: configSnapshot.authority } : {}),
   };
@@ -410,6 +414,8 @@ export async function listAuthorizedProjectInventory(
 ): Promise<AuthorizedProjectInventory> {
   const callerOwner = await getCallerOwner(caller);
   const inventory = await readProjectInventory();
+  // An absent index is a fresh-install empty success, not evidence that Chats
+  // was missing and should be represented with a synthetic descriptor.
   if (inventory.indexAuthority === 'absent') {
     return { projects: [], authority: inventory.indexAuthority };
   }
@@ -474,6 +480,8 @@ export async function listAuthorizedProjectInventory(
     );
   }
 
+  // Saved origin ownership may outlive account membership. Advertise only an
+  // unavailable missing-Chats descriptor, never task contents or a fallback.
   const chatsOrganizations = [...organizations];
   if (
     callerOwner?.kind === 'organization' &&
@@ -502,6 +510,7 @@ export async function listAuthorizedProjectInventory(
   return { projects, authority: inventory.indexAuthority };
 }
 
+/** Authorize one indexed project without sidebar, script or hook projection. */
 export async function requireAuthorizedProjectIdentity(
   projectId: string,
   caller: ProjectDiscoveryCaller,

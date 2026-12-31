@@ -9,6 +9,11 @@ import type { ChatMessage } from '@/stores/chatStore';
 import { subagentScopeKey, type SubagentHostScope } from './subagent-scope';
 
 const TRANSCRIPT_PAGE_SIZE = 100;
+/**
+ * How often an open chat re-reads its subagent's running run. The root chat
+ * commits an idle parent's delegate card at most every 10 seconds, so the
+ * chat reads the live run itself.
+ */
 const LIVE_REFRESH_MS = 1_000;
 
 export interface SubagentTranscriptPageRun {
@@ -18,6 +23,10 @@ export interface SubagentTranscriptPageRun {
     readonly executionMode: 'foreground' | 'background';
   };
   readonly messages: readonly ChatMessage[];
+  /**
+   * The page holds the run's latest rows, so it replaces the root chat's copy
+   * of them. Their row IDs differ, so the two cannot be merged.
+   */
   readonly replacesRootRows: boolean;
 }
 
@@ -30,9 +39,13 @@ export interface SubagentTranscriptPagesQuery {
 }
 
 interface RunPage extends SubagentTranscriptPageRun {
+  /** The earliest loaded page reported more items before it. */
   readonly hasMore: boolean;
+  /** An older page was read, so `hasMore` describes that page. */
   readonly olderLoaded: boolean;
+  /** An older read reached the run's first item. */
   readonly exhausted: boolean;
+  /** Fingerprint of the latest page, to skip refreshes that changed nothing. */
   readonly latestSignature?: string;
 }
 
@@ -142,12 +155,15 @@ function mergeTranscriptItems(
   );
 }
 
+// Covers every item field, so an edit that keeps an item's length still
+// replaces the cached page.
 function pageSignature(
   page: Extract<ManagedDelegationTranscriptPageResult, { ok: true }>,
 ): string {
   return JSON.stringify([page.task.prompt, page.hasMore, page.items]);
 }
 
+/** The run's direct rows: its page alone, or the root chat's plus older pages. */
 function runRows(
   page: RunPage | undefined,
   rootRows: readonly ChatMessage[],
@@ -166,6 +182,12 @@ function runHasOlder(
   return page?.hasMore === true || (firstSequence(rows) ?? 0) > 1;
 }
 
+/**
+ * Reads a managed subagent's runs from its delegation record. Every run the
+ * root chat has no rows for is read once, and a running run is re-read while
+ * the chat is open so it updates as the subagent works. Earlier runs stay
+ * loaded when a follow-up starts a new one.
+ */
 export function useSubagentTranscriptPages(
   scope: SubagentHostScope,
   rootChatId: string,
@@ -209,6 +231,8 @@ export function useSubagentTranscriptPages(
   keyRef.current = key;
   const inFlight = useRef(new Set<string>());
   const requested = useRef(new Map<string, string>());
+  // The latest transcript revision read per run, so a live re-read can ask
+  // for items only when something changed.
   const revisions = useRef(new Map<string, number>());
   const projectId = scope.projectId;
   const worktreeId = scope.worktreeId;
@@ -274,6 +298,9 @@ export function useSubagentTranscriptPages(
           const incoming = result.items.map((item) =>
             messageFromItem(item, agentBlockId),
           );
+          // A latest read is authoritative for its window: an item it no
+          // longer has (such as a message the broker moved into the next
+          // run) leaves the cache. Older items below the window stay.
           const windowStart =
             loadOlder || !result.hasMore
               ? Number.NEGATIVE_INFINITY
@@ -326,12 +353,17 @@ export function useSubagentTranscriptPages(
     [key, managed, projectId, rootChatId, worktreeId],
   );
 
+  // Read each run the root chat lacks, and re-read the latest run when its
+  // status changes while it is read from its record.
   useEffect(() => {
     if (!options.enabled || !managed || key === undefined) return;
     for (const generation of generations) {
       const latest = generation === latestGeneration;
       const page = current?.runs.get(generation);
       const missingRows = (rootRowsByRun.get(generation)?.length ?? 0) === 0;
+      // A run read while it was the latest is read once more after a
+      // continuation starts: the broker may move its last message into the
+      // new run.
       if (!missingRows && !(latest && live) && page?.replacesRootRows !== true)
         continue;
       const token = latest ? `status:${status ?? ''}` : 'once';
@@ -353,6 +385,7 @@ export function useSubagentTranscriptPages(
     status,
   ]);
 
+  // Follow a running run as the subagent works.
   useEffect(() => {
     if (!options.enabled || !live || latestGeneration === undefined)
       return undefined;

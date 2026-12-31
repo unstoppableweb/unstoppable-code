@@ -9,9 +9,18 @@ import {
 } from '../../cloud-attachments';
 import { THINKING_LEVELS } from '../../thinking';
 
+/*
+ * Values the project, bot and chat host steps carry across the local worker
+ * boundary (CAN-5077): the `send-agent-message` settings and text references,
+ * and the send record a step returns. The executor's parsers and the shared
+ * validators stay the authority on content; these schemas bound and close
+ * the shapes those parsers already produce.
+ */
+
 const id = z.string().min(1).max(512);
 const name = z.string().min(1).max(512);
 
+/** The longest text a `send-agent-message` request carries, in UTF-16 code units. */
 export const WORKER_PIPELINE_HOST_TEXT_MAX = 4 * 1024 * 1024;
 
 const ShareablePluginSourceSchema = z.discriminatedUnion('type', [
@@ -19,6 +28,7 @@ const ShareablePluginSourceSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('github'), repo: name }),
 ]);
 
+/** A portable plugin or skill reference (`ShareablePluginRef`). */
 export const WorkerPipelinePluginRefSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('skill'),
@@ -47,6 +57,7 @@ const referenceText = {
   displayText: z.string().min(1).max(WORKER_PIPELINE_HOST_TEXT_MAX),
 };
 
+/** A configured prompt reference (`ConfiguredPromptReference`). */
 export const WorkerPipelinePromptReferenceSchema = z.discriminatedUnion(
   'kind',
   [
@@ -82,6 +93,10 @@ const refs = <Shape extends z.ZodRawShape>(
 ): z.ZodArray<z.ZodObject<Shape, z.core.$strict>> =>
   z.array(z.strictObject(shape)).max(1024);
 
+/**
+ * Local plugin selections (`ChatTabPluginSelections`) as the step parser
+ * normalizes them: legacy `bundleIds` already merged into `collectionIds`.
+ */
 export const WorkerPipelinePluginSelectionsSchema = z.strictObject({
   collectionIds: z.array(name).max(1024),
   skillRefs: refs({
@@ -123,10 +138,12 @@ export const WorkerPipelinePluginSelectionsSchema = z.strictObject({
   }).optional(),
 });
 
+/** A send's per-turn settings; `model` is already resolved from its alias. */
 export const WorkerPipelineSendSettingsSchema = z.strictObject({
   model: name.optional(),
   thinkingEffort: z.enum(THINKING_LEVELS).optional(),
   fastMode: z.boolean().optional(),
+  /** The Codex speed, Ultra fast included; never with `fastMode`. */
   speed: z.enum(CODEX_SPEEDS).optional(),
   planMode: z.boolean().optional(),
   approvalMode: z.enum(['ask', 'auto', 'full-access']).optional(),
@@ -135,11 +152,23 @@ export const WorkerPipelineSendSettingsSchema = z.strictObject({
   interfaceMode: z.enum(['canopy', 'claude-code', 'auto']).optional(),
 });
 
+/**
+ * The most bytes the files one `send-agent-message` request attaches may
+ * hold together (CAN-6857, G6). An owner that can't read the step's host
+ * paths (the cloud) gets a copy of each file with the request, so the
+ * request, with its text, stays within one relay message.
+ */
 export const WORKER_PIPELINE_HOST_ATTACHMENTS_MAX_BYTES = 2 * 1024 * 1024;
 
+/** The most files one request attaches: a cloud message's own limit. */
 export const WORKER_PIPELINE_HOST_ATTACHMENTS_MAX =
   CLOUD_ATTACHMENTS_MAX_PER_MESSAGE;
 
+/**
+ * A copy of one file a `send-agent-message` step attaches, for an owner that
+ * can't read the step's host paths (CAN-6857): its name, never its path, and
+ * its bytes as base64, with their size and digest, which the owner checks.
+ */
 export const WorkerPipelineHostAttachmentSchema = z.strictObject({
   filename: z.string().refine(isCloudAttachmentFilename, {
     message: 'Not a portable file name.',
@@ -147,6 +176,7 @@ export const WorkerPipelineHostAttachmentSchema = z.strictObject({
   mediaType: z.enum(CLOUD_ATTACHMENT_MEDIA_TYPES),
   size: z.number().int().min(0).max(WORKER_PIPELINE_HOST_ATTACHMENTS_MAX_BYTES),
   contentSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  /** Base64 of the whole file. */
   data: z
     .string()
     .max(Math.ceil(WORKER_PIPELINE_HOST_ATTACHMENTS_MAX_BYTES / 3) * 4)
@@ -168,30 +198,6 @@ export const WorkerPipelineHostAttachmentsSchema = z
     'The attached files are too large together.',
   );
 
-const sendHostPath = z.string().max(32_768);
-const sendHostPathList = <T extends z.ZodType>(item: T): z.ZodArray<T> =>
-  z.array(item).max(1024);
-
-export const WorkerPipelineSendHostPathsSchema = z.strictObject({
-  attachments: sendHostPathList(sendHostPath).optional(),
-  attachmentPaths: sendHostPathList(sendHostPath).optional(),
-  attachmentPromptContexts: sendHostPathList(
-    z.strictObject({
-      attachmentPath: sendHostPath,
-      promptKind: z.enum(['in-app-browser-resource', 'linear-ticket']),
-    }),
-  ).optional(),
-  fileReferences: sendHostPathList(
-    z.strictObject({
-      displayPath: sendHostPath,
-      absolutePath: sendHostPath,
-      repoName: sendHostPath.optional(),
-      kind: sendHostPath.optional(),
-      textStart: z.number().optional(),
-    }),
-  ).optional(),
-});
-
 export const WorkerPipelineChatAddressSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('project'),
@@ -207,9 +213,15 @@ export const WorkerPipelineChatAddressSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
+/**
+ * The message a `send-agent-message` step sent (`PipelineChatSendRecord`).
+ * The executor records it on the step, including on a failure whose message
+ * was already accepted.
+ */
 export const WorkerPipelineChatSendRecordSchema = z.strictObject({
   version: z.literal(1),
   address: WorkerPipelineChatAddressSchema,
+  /** The accepted input id; `automation_run` watchers match it as `userMessageId`. */
   userMessageId: id,
   queuedMessageId: id.optional(),
   state: z.enum(['sent', 'queued', 'steered']),

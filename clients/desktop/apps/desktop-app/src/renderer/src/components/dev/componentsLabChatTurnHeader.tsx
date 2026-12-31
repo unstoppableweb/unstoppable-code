@@ -22,6 +22,7 @@ import {
 
 const noop = (): void => undefined;
 
+// A fixed start keeps every finished header's words the same on each visit.
 const START = Date.UTC(2026, 9, 30, 12, 0, 0);
 
 const OUTCOMES: TurnOutcomeCounts = { blocked: 1, failed: 2, interrupted: 1 };
@@ -68,6 +69,7 @@ function Wide({ children }: { readonly children: JSX.Element }): JSX.Element {
   return <div className="w-full">{children}</div>;
 }
 
+/** A header whose chevron folds and unfolds like the transcript's. */
 function ToggleHeader(props: TurnWorkHeaderProps): JSX.Element {
   const [open, setOpen] = useState(props.isOpen ?? false);
   return (
@@ -80,6 +82,7 @@ function ToggleHeader(props: TurnWorkHeaderProps): JSX.Element {
   );
 }
 
+/** A running header, started 28 seconds before the sheet mounted. */
 function LiveHeader(props: TurnWorkHeaderProps): JSX.Element {
   const [startedAt] = useState(() => Date.now() - 28_000);
   return <TurnWorkHeader startedAt={startedAt} {...props} />;

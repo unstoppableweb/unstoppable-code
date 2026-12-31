@@ -32,6 +32,11 @@ const SECTION_COPY: Record<
   hook: { title: 'Hooks', empty: 'No hooks in this project yet' },
 };
 
+/**
+ * The quiet provenance line under each row's name. Each says where the
+ * script or hook is changed: the repository's config file (named as this
+ * computer reads it, which depends on the brand), or this computer.
+ */
 function sourceLabel(row: ProjectLocalRow): string {
   const file = row.configFile;
   switch (row.source) {
@@ -56,17 +61,29 @@ type Load =
   | { readonly kind: 'absent' }
   | { readonly kind: 'ready'; readonly setup: ProjectLocalSetup };
 
+/**
+ * A project's scripts and hooks on the Shared setup panel (CAN-6239), read
+ * only: what this computer runs for the project and where each comes from,
+ * with "Edit in repo" for each repository's config file. They live in the
+ * project's checkout, so without a host that has one (`port` absent) the
+ * sections say to open the desktop app.
+ */
 export function ProjectLocalSections({
   port,
   privacy,
 }: {
   port: ProjectLocalSetupPort | undefined;
+  /**
+   * Session-replay privacy: commands are blocked and repository and project
+   * names (user-authored) are masked; inert where replay is off.
+   */
   privacy?: SettingsReplayPrivacy;
 }): JSX.Element {
   const blockClassName = privacy?.blockClassName ?? '';
   const maskClassName = privacy?.maskClassName ?? '';
   const [load, setLoad] = useState<Load>({ kind: 'loading' });
   const [attempt, setAttempt] = useState(0);
+  /** The config file that failed to open, to name it. */
   const [openFailed, setOpenFailed] = useState<string | null>(null);
 
   useEffect(() => {
@@ -228,6 +245,8 @@ function LocalSection({
             <Button
               variant="secondary"
               size="compact"
+              // The row's text names the repository; the button's own
+              // label stays free of the user-authored name for replay.
               data-testid={`project-setup-edit-in-repo-${kind}-${repository.key}`}
               onClick={() => onEdit(repository)}
             >

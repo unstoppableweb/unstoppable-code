@@ -54,10 +54,18 @@ let cache:
   | undefined;
 const pending = new Map<string, Promise<AccountMcpConnection[]>>();
 
+/** Bumped by every invalidation: a daemon read across one is not kept. */
 export function accountMcpConnectionsGeneration(): number {
   return generation;
 }
 
+/**
+ * A full list the daemon answered main's readers (CAN-9911 S2): it renews
+ * main's cache until 60 s after the cloud answered and hands its claims to the
+ * "All projects" fills, as a list main fetched itself does. Only a list newer
+ * than the cached one, for the account it was asked for, under no
+ * invalidation since, is kept or handed on.
+ */
 export async function acceptDaemonAccountMcpList(
   listed: {
     readonly connections: AccountMcpConnection[];
@@ -99,6 +107,13 @@ export function invalidateAccountMcpConnections(): void {
   pending.clear();
 }
 
+/**
+ * After an account is added, signed in, disconnected, renamed, made the
+ * default or removed: drops the cached list, and the record of which account
+ * each bound server name stands for, since that can change; its approvals
+ * name none until the next bind records it again (CAN-6228). A plain list
+ * refresh keeps the record.
+ */
 export function accountMcpConnectionsChanged(): void {
   invalidateAccountMcpConnections();
   forgetAccountMcpServerAccounts();
@@ -106,6 +121,7 @@ export function accountMcpConnectionsChanged(): void {
 
 const CONNECTIONS_PATH = '/api/v1/mcp-connections';
 
+/** Who a credential reads as: one cache, and one fill, per base URL and key. */
 export function credentialOwner(
   credentials: Pick<CanopyCloudCredentialContext, 'baseUrl' | 'apiKey'>,
 ): string {
@@ -114,6 +130,13 @@ export function credentialOwner(
     .digest('hex');
 }
 
+/**
+ * One fetched account list's "All projects" claims (CAN-7661), for the
+ * signed-in Canopy account it names: `claims` to fill from, and
+ * `storedClaims`, every claim whatever its account's state, for the Projects
+ * editor (CAN-8553). `connectionIds` are every listed account, whatever its
+ * state.
+ */
 export interface McpScopeAccountsSnapshot {
   readonly owner: string;
   readonly accountId: string;
@@ -128,12 +151,18 @@ let scopeAccountsListener:
   | ((snapshot: McpScopeAccountsSnapshot | null) => unknown)
   | undefined;
 
+/** Hands each account list fetched from the cloud to `listener`. */
 export function subscribeMcpScopeAccounts(
   listener: (snapshot: McpScopeAccountsSnapshot | null) => unknown,
 ): void {
   scopeAccountsListener = listener;
 }
 
+/**
+ * The claims a list response carries for the signed-in account, or null: a
+ * cloud that predates "All projects" sends none, and a list for an account
+ * this credential doesn't name, or doesn't know, is not this account's.
+ */
 export function mcpScopeAccountsSnapshot(
   payload: unknown,
   credentials: CanopyCloudCredentialContext,
@@ -151,6 +180,7 @@ export function mcpScopeAccountsSnapshot(
     owner: credentialOwner(credentials),
     accountId: listed.data.accountId,
     claims: listed.data.claims,
+    // A cloud that sends no stored claims shows the ones it fills from.
     storedClaims:
       listed.data.storedClaims ??
       listed.data.claims.map((claim) => ({ ...claim, usable: true })),
@@ -219,6 +249,7 @@ function readConnection(payload: unknown): AccountMcpConnection {
   return projectConnection(payload.connection);
 }
 
+/** Only the public fields; never forward additional server payloads. */
 function projectConnection(row: AccountMcpConnection): AccountMcpConnection {
   return {
     id: row.id,
@@ -237,6 +268,7 @@ function projectConnection(row: AccountMcpConnection): AccountMcpConnection {
       ? { hasExtraHeaders: row.hasExtraHeaders }
       : {}),
     ...(typeof row.enabled === 'boolean' ? { enabled: row.enabled } : {}),
+    // Several accounts per connector (CAN-6226); absent from older clouds.
     ...(typeof row.label === 'string' && row.label ? { label: row.label } : {}),
     ...(typeof row.isDefault === 'boolean' ? { isDefault: row.isDefault } : {}),
   };
@@ -245,6 +277,9 @@ function projectConnection(row: AccountMcpConnection): AccountMcpConnection {
 export async function startAccountMcpConnection(
   request: StartAccountMcpConnectionRequest,
 ): Promise<StartAccountMcpConnectionResponse> {
+  // Bind the secret-bearing request to the account the caller captured it
+  // under before anything leaves the process: resolve once, refuse a mismatch,
+  // and send with exactly that credential context.
   const { expectedAccountId, browser, ...body } = request;
   const credentials = await resolveCanopyCloudCredentialContext();
   if (
@@ -277,6 +312,11 @@ export async function startAccountMcpConnection(
         'invalid-response',
         'Invalid account authorization URL.',
       );
+    // The callback needs the browser signed in as this account, so open the
+    // cloud's sign-in page through an auth link minted for the account the
+    // start ran under; it sends that account on to the provider. An older
+    // cloud names no sign-in page, and a browser that could not be opened at
+    // all still gets the provider's page directly.
     const signInPath =
       'signInPath' in payload && isAccountMcpSignInPath(payload.signInPath)
         ? payload.signInPath
@@ -291,6 +331,8 @@ export async function startAccountMcpConnection(
           credentials,
         );
         if (embeddedUrl === null) {
+          // A signed-out fallback must satisfy the same origin and scheme
+          // restrictions as a minted page, even with a malformed cloud base.
           try {
             const base = new URL(credentials.baseUrl);
             const page = new URL(signInPath, base);
@@ -301,9 +343,14 @@ export async function startAccountMcpConnection(
               page.origin === base.origin
             )
               embeddedUrl = page.toString();
-          } catch {}
+          } catch {
+            // Invalid configuration cannot supply a trusted page; use the
+            // already validated provider URL below.
+          }
         }
       }
+      // Minting is asynchronous: refuse to return an old account's consume
+      // URL if the credential changed after the connection request completed.
       const current = await resolveCanopyCloudCredentialContext();
       if (
         current.apiKey !== credentials.apiKey ||
@@ -322,6 +369,13 @@ export async function startAccountMcpConnection(
   return { connection: readConnection(payload) };
 }
 
+/**
+ * Opens an OAuth start's sign-in in the browser: the cloud's sign-in page
+ * through an auth link minted for `credentials`' account when the cloud named
+ * one, else, or when the browser could not be opened that way, the
+ * provider's page directly. `authorizationUrl` is an https URL already
+ * checked to carry no credentials.
+ */
 export async function openAccountMcpSignIn(
   authorizationUrl: string,
   signInPath: string | null,
@@ -340,12 +394,27 @@ export async function openAccountMcpSignIn(
 
 export async function getAccountMcpConnection(
   id: string,
+  signal?: AbortSignal,
+  boundCredentials?: CanopyCloudCredentialContext,
 ): Promise<AccountMcpConnection> {
-  return readConnection(await connectionRequest(`/${encodeURIComponent(id)}`));
+  return readConnection(
+    await connectionRequest(
+      `/${encodeURIComponent(id)}`,
+      signal ? { signal } : {},
+      boundCredentials,
+    ),
+  );
 }
 
 const SIGN_IN_ERROR_CODE = /^[a-z0-9_-]{1,64}$/i;
 
+/**
+ * The code a pending connection's last browser sign-in failed with. A
+ * provider that answers the callback with `error` (the user denied consent,
+ * a misconfigured client) leaves the connection PENDING and records the
+ * mapped code (`access_denied`, `oauth_error`) in `lastError`; a start clears
+ * it, so a code seen while awaiting belongs to this sign-in.
+ */
 function pendingSignInError(payload: unknown): string | null {
   if (
     !payload ||
@@ -364,6 +433,7 @@ function pendingSignInError(payload: unknown): string | null {
     : null;
 }
 
+/** Three seconds between polls, cut short by `signal`. */
 function pause(signal: AbortSignal): Promise<void> {
   return new Promise<void>((resolve): void => {
     const done = (): void => {
@@ -398,6 +468,7 @@ export async function setAccountMcpConnectionTools(
   return connection;
 }
 
+/** Whether the signed-in cloud edits and removes connections. */
 export async function accountMcpConnectionsEditable(): Promise<boolean> {
   try {
     const credentials = await resolveCanopyCloudCredentialContext();
@@ -433,6 +504,8 @@ export async function updateAccountMcpConnection(
       accountMcpConnectionsChanged();
     }
   }
+  // A new token or header set is a secret: send it only under the account
+  // the editor captured it for, exactly like a start.
   const { expectedAccountId, ...body } = request;
   const credentials = await resolveCanopyCloudCredentialContext();
   if (
@@ -451,12 +524,22 @@ export async function updateAccountMcpConnection(
   return readConnection(payload);
 }
 
+/**
+ * Deletes the connection outright. A cloud without removal only disconnects
+ * it, which wipes its sign-in but keeps the row. A connection the cloud no
+ * longer has counts as removed, so a retried removal finishes.
+ * `unlessConnected` is a sign-in's own cleanup, sent to its own route
+ * (`POST …/{id}/abandon`): the cloud keeps a connection that connected
+ * meanwhile, and a server without the route answers 404 and changes nothing.
+ * Both answer `removed: false`; no request an older server could read as a
+ * removal or a disconnect is ever sent for it.
+ */
 export async function removeAccountMcpConnection(
   id: string,
   { unlessConnected = false }: { unlessConnected?: boolean } = {},
   validateCurrent?: () => Promise<void>,
 ): Promise<{ removed: boolean }> {
-  if (unlessConnected) return abandonAccountMcpConnection(id, validateCurrent);
+  if (unlessConnected) return abandonAccountMcpConnection(id);
   const editable = await accountMcpConnectionsEditable();
   try {
     await connectionRequest(
@@ -482,21 +565,18 @@ export async function removeAccountMcpConnection(
 
 async function abandonAccountMcpConnection(
   id: string,
-  validateCurrent?: () => Promise<void>,
 ): Promise<{ removed: boolean }> {
   try {
-    await connectionRequest(
-      `/${encodeURIComponent(id)}/abandon`,
-      { method: 'POST' },
-      undefined,
-      false,
-      validateCurrent,
-    );
+    await connectionRequest(`/${encodeURIComponent(id)}/abandon`, {
+      method: 'POST',
+    });
     return { removed: true };
   } catch (error) {
     if (error instanceof CanopyCloudClientError) {
+      // The connection is already gone.
       if (error.status === 404 && error.serverCode === 'not_found')
         return { removed: true };
+      // It connected meanwhile, or the server has no such route.
       if (error.serverCode === 'connection_connected' || error.status === 404)
         return { removed: false };
     }
@@ -533,6 +613,7 @@ export async function listAccountMcpUpstreamTools(
   try {
     payload = await connectionRequest(`/${encodeURIComponent(id)}/tools`);
   } catch (error) {
+    // IPC keeps only the message, so name the one outcome the UI acts on.
     if (
       error instanceof CanopyCloudClientError &&
       error.serverCode === ACCOUNT_MCP_TOOLS_REAUTH_REQUIRED
@@ -555,6 +636,11 @@ export async function listAccountMcpUpstreamTools(
     .filter((tool): tool is AccountMcpUpstreamTool => tool !== null);
 }
 
+/**
+ * Waits for a sign-in to leave PENDING. Every poll goes through `route`, the
+ * daemon's `core.catalog.mcpAccount.get` (CAN-9913); the caller hands it in,
+ * so this module never loads the route's Electron graph.
+ */
 export async function awaitAccountMcpConnection(
   id: string,
   { timeoutMs = 10 * 60_000 }: { timeoutMs?: number } = {},
@@ -567,6 +653,8 @@ export async function awaitAccountMcpConnection(
   const timeout = setTimeout((): void => controller.abort(), timeoutMs);
   let unsubscribe = (): void => undefined;
   try {
+    // Every owner read ends with the wait, so a stalled store never holds
+    // the caller past its deadline.
     const bounded = <T>(work: Promise<T>): Promise<T> =>
       new Promise<T>((resolve, reject): void => {
         const stop = (): void => {
@@ -581,11 +669,22 @@ export async function awaitAccountMcpConnection(
             controller.signal.removeEventListener('abort', stop),
           );
       });
+    // Any committed change of key or account fences the wait, so a read
+    // that finished across a sign-in never passes for the owner. Installed
+    // first: a change while the owner is read fails closed.
+    // A change aborts the wait as account-changed at once, cutting short a
+    // poll or a pause; a change seen before the owner is known is compared
+    // with it once read.
     type Entry = Parameters<
       Parameters<typeof subscribeCanopyCloudAccountChanges>[0]
     >[0];
     let fenceOwner: CanopyCloudCredentialContext | null = null;
+    // The account signed in when the wait starts, read before any await.
     const started = peekCanopyCloudAccountId();
+    // Latched by any change the start cannot vouch for, even one reverted
+    // before the owner read returns (A, then B, then A again).
+    // The latest change is also compared with the owner once read, so a
+    // key replaced for the same account while the read ran ends the wait.
     const seen: { unvouched: boolean; last?: { entry: Entry } } = {
       unvouched: false,
     };
@@ -606,9 +705,12 @@ export async function awaitAccountMcpConnection(
       seen.last = { entry };
       if (!started || entry?.account?.id !== started) seen.unvouched = true;
     });
+    // A store that can't be read throws its own error, never a sign-out.
     const strict = { preserveAccountReadErrors: true };
     const owner = await bounded(resolveCanopyCloudCredentialContext(strict));
     fenceOwner = owner;
+    // A read that returns another account, or an unvouched change while it
+    // ran, ends the wait.
     if (
       seen.unvouched ||
       (typeof started === 'string' && owner.account?.id !== started)
@@ -620,6 +722,8 @@ export async function awaitAccountMcpConnection(
       if (reason instanceof AccountMcpConnectionError) throw reason;
     };
     fenced();
+    // Before and after every poll: an answer read across a switch or a
+    // sign-out is never the new account's (CAN-9913).
     const assertOwner = async (): Promise<void> => {
       fenced();
       const current = await bounded(
@@ -639,18 +743,22 @@ export async function awaitAccountMcpConnection(
       )
         throw new AccountMcpConnectionError('account-changed');
     };
+    // The compatibility poll's guard before each attempt: never past the end.
     const beforeAttempt = async (): Promise<void> => {
       await assertOwner();
       controller.signal.throwIfAborted();
       if (Date.now() >= deadlineAt)
         throw new AccountMcpConnectionError('connection-timeout');
     };
+    // Every poll is bound to the owner's account on the daemon; with no
+    // account to bind, the wait ends instead of polling on main's key.
     const accountId = owner.account?.id;
     if (!accountId) throw new AccountMcpConnectionError('account-changed');
     let transientFailures = 0;
     for (;;) {
       controller.signal.throwIfAborted();
       await assertOwner();
+      // Bound to the owner captured above, re-checked before each attempt.
       const inProcess = async (): Promise<AccountMcpConnectionPoll> => {
         controller.signal.throwIfAborted();
         if (Date.now() >= deadlineAt) throw new Error('Wait ended.');
@@ -665,6 +773,7 @@ export async function awaitAccountMcpConnection(
         const signInError = pendingSignInError(payload);
         return { connection: readConnection(payload), signInError };
       };
+      // An outage ends the wait; only a definite decline polls in process.
       let poll: AccountMcpConnectionPoll | null = null;
       try {
         controller.signal.throwIfAborted();
@@ -679,6 +788,7 @@ export async function awaitAccountMcpConnection(
         fenced();
         if (controller.signal.aborted || Date.now() >= deadlineAt) throw error;
         await assertOwner();
+        // Two failed reads in a row poll again, as main's own GET retried.
         transientFailures += 1;
         if (!route.isTransient(error) || transientFailures > 2) throw error;
       }
@@ -689,9 +799,13 @@ export async function awaitAccountMcpConnection(
       }
       const { connection, signInError } = poll;
       controller.signal.throwIfAborted();
+      // Synchronously before the answer leaves: no change committed since,
+      // and the wait has not ended even if its timer is late.
       fenced();
       if (Date.now() >= deadlineAt)
         throw new AccountMcpConnectionError('connection-timeout');
+      // A refused sign-in stays PENDING; its code ends the wait at once, so
+      // the caller words it instead of waiting out the timeout (CAN-4451).
       if (signInError !== null)
         throw new AccountMcpConnectionError('connect-refused', undefined, {
           serverCode: signInError,
@@ -703,6 +817,7 @@ export async function awaitAccountMcpConnection(
       await pause(controller.signal);
     }
   } catch (error) {
+    // A typed answer keeps its code; anything else past the end timed out.
     if (error instanceof AccountMcpConnectionError) throw error;
     if (controller.signal.aborted || Date.now() >= deadlineAt)
       throw new AccountMcpConnectionError('connection-timeout');
@@ -756,6 +871,12 @@ function isConnection(value: unknown): value is AccountMcpConnection {
   );
 }
 
+/**
+ * Credentials are checked even on cache hits; a sign-out cannot reuse rows.
+ * With `preserveAccountReadErrors`, a credential store that can't be read
+ * throws its own error, on the first read and on the revalidation alike,
+ * instead of reading as signed out (`missing-api-key`).
+ */
 export async function listAccountMcpConnections(
   options: { preserveAccountReadErrors?: boolean } = {},
 ): Promise<AccountMcpConnection[]> {
@@ -775,6 +896,9 @@ export async function listAccountMcpConnections(
   const owner = credentialOwner(credentials);
   if (cache && cache.owner === owner && cache.expiresAt > Date.now())
     return structuredClone(cache.rows);
+  // Strict and lenient reads only share an in-flight read of the same
+  // strictness: a strict revalidation keeps storage errors (failing closed),
+  // while a lenient one maps them to `missing-api-key` for device fallback.
   const pendingKey = `${strict ? '1' : '0'}:${owner}`;
   const existing = pending.get(pendingKey);
   if (existing) return structuredClone(await existing);
@@ -804,6 +928,8 @@ export async function listAccountMcpConnections(
     )
       throw new AccountMcpConnectionError('account-changed');
     const rows = payload.connections.map(projectConnection);
+    // A list a change made stale, such as a claim ended meanwhile, is
+    // neither kept nor handed on: a newer read follows.
     if (generation === startedGeneration) {
       cache = { owner, rows, expiresAt: Date.now() + 60_000 };
       scopeAccountsListener?.(
@@ -820,6 +946,7 @@ export async function listAccountMcpConnections(
   }
 }
 
+/** Explicit ids are authoritative. Curated keys never match names or URLs. */
 function matchConnection(
   rows: AccountMcpConnection[],
   target: AccountMcpConnectionTarget,
@@ -833,6 +960,7 @@ export async function findAccountMcpConnection(
   return matchConnection(await listAccountMcpConnections(), target);
 }
 
+/** Preflight reads only the current account's fresh cache; never starts a request. */
 export async function getCachedAccountMcpConnection(
   target: AccountMcpConnectionTarget,
 ): Promise<AccountMcpConnection | undefined> {
@@ -847,6 +975,11 @@ export async function getCachedAccountMcpConnection(
   }
 }
 
+/**
+ * The cloud's MCP proxy base (`<cloud>`, without a trailing slash) once the
+ * signed-in cloud offers the proxy, for a route the caller already knows,
+ * such as a shared connection's (CAN-6246).
+ */
 export async function accountMcpProxyBaseUrl(): Promise<string> {
   const credentials = await resolveCanopyCloudCredentialContext();
   await assertCanopyCloudCapability('mcp-proxy-v1', credentials);

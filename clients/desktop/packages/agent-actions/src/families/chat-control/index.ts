@@ -54,6 +54,15 @@ const UNCERTAIN_INTERRUPT = (chatId: string): string =>
 const STILL_RUNNING = (chatId: string): string =>
   `Chat ${chatId} is still running. Stop it with chat.cancel first, then archive it.`;
 
+/**
+ * `chat.interrupt`, `chat.cancel` and `chat.archive`: stop or archive
+ * another chat of the calling chat's workspace, as its owner would from the
+ * chat's own controls. The target is resolved through the environment port,
+ * so it obeys the same workspace scope as `chat.get` and
+ * `chat.send_message`. Each write is keyed and recorded in the receipt
+ * store, so a retried tool call replays its original result. None of them
+ * starts work, so they take no limits reservation.
+ */
 export function createChatControlActionFamily<H>(options: {
   environment: AgentEnvironmentPort<H>;
   port: AgentChatControlPort<H>;
@@ -67,6 +76,8 @@ export function createChatControlActionFamily<H>(options: {
     archived: boolean,
     call: AgentActionCall<H>,
   ): Promise<AgentJson> {
+    // An archived chat runs nothing, and a host need not reach its session
+    // to say so.
     switch (action.type) {
       case 'chat.interrupt':
         return archived
@@ -108,6 +119,8 @@ export function createChatControlActionFamily<H>(options: {
             'not_found',
             `Chat ${action.chatId} was not found.`,
           );
+        // The host may resolve another spelling of an id (case, padding) to
+        // the same chat, so the resolved id is checked as well.
         if (chat.chatId === scope.chatId)
           return agentActionError(
             call,
@@ -133,6 +146,8 @@ export function createChatControlActionFamily<H>(options: {
           idempotencyKey,
           payload: action,
           prepare: (): Promise<AgentWritePreparation> => {
+            // State that can change after the write is checked only for a
+            // new write, so a replay never fails because the chat moved on.
             if (
               action.type === 'chat.archive' &&
               (chat.state === 'running' || chat.state === 'queued')
@@ -149,6 +164,9 @@ export function createChatControlActionFamily<H>(options: {
               ok: true,
               parentDepth: 0,
               write: async (attempt): Promise<AgentActionToolResult> => {
+                // An interrupt names no turn: it stops whichever runs. After
+                // an unknown outcome the turn it stopped may have been
+                // followed by a queued one, so a retry must not run again.
                 if (action.type === 'chat.interrupt' && attempt.uncertain)
                   throw new AgentPortError(
                     'execution_failed',
@@ -250,8 +268,10 @@ export const chatControlDispatchJsonSchema: AgentActionFamilyJsonSchema = {
       maxLength: ENVIRONMENT_MAX_ID_LENGTH,
     },
   },
-  allOf: CHAT_CONTROL_ACTION_TYPES.map((type): AgentJson => ({
-    if: { properties: { type: { const: type } }, required: ['type'] },
-    then: { required: ['chatId'] },
-  })),
+  allOf: CHAT_CONTROL_ACTION_TYPES.map(
+    (type): AgentJson => ({
+      if: { properties: { type: { const: type } }, required: ['type'] },
+      then: { required: ['chatId'] },
+    }),
+  ),
 };

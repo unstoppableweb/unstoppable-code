@@ -1,3 +1,21 @@
+// Sidebar and badge state, split out of the chat store (phase 15 of the
+// desktop performance plan, P2 renderer item 11).
+//
+// Sidebar rows, unread markers and the review/plan/question badges read a few
+// tab fields of every loaded worktree. As `useChatStore` selectors they ran
+// on every chat store publication — so for every streamed token of any chat —
+// and the badge derivation walked every worktree and tab each time. This
+// store holds exactly what they read and publishes only when one of those
+// values changes, which streamed content never does.
+//
+// It is fed from the chat store's frame-batched view (`chatStoreRenderView`),
+// the same publication every `useChatStore` selector reads, so its values are
+// always those selectors' values over the same snapshot: it can never
+// disagree with the chat store, and phase 12's render cadence carries over.
+// The live-delegate input of the badge keys comes from the delegation
+// activity store, as before, and the live provider-task input from the live
+// background-task store.
+
 import { createStore, useStore, type StoreApi } from 'zustand';
 import type {
   ApprovalRequestEvent,
@@ -20,6 +38,7 @@ import type {
   WorktreeChatState,
 } from './chat/types';
 
+/** The tab fields sidebar rows and badges read. */
 export interface ChatSidebarTab {
   readonly id: string;
   readonly title: ChatTab['title'];
@@ -29,17 +48,23 @@ export interface ChatSidebarTab {
   readonly pendingPlanExit?: ChatTab['pendingPlanExit'];
 }
 
+/** One loaded worktree's tabs, in tab order. */
 export interface ChatSidebarWorktree {
   readonly tabs: readonly ChatSidebarTab[];
 }
 
 export interface ChatSidebarState {
+  /** Every loaded worktree (`worktreeChats` keys), in the same order. */
   readonly worktrees: Readonly<Record<string, ChatSidebarWorktree>>;
+  /** The chat store's `unreadWorktreeKeys`, by identity. */
   readonly unreadWorktreeKeys: ChatState['unreadWorktreeKeys'];
+  /** The chat store's `pendingQuestions`, by identity. */
   readonly pendingQuestions: Readonly<Record<string, PendingQuestion>>;
+  /** Every row's attention keys (`deriveChatBadgeKeys`). */
   readonly badgeKeys: ChatBadgeKeys;
 }
 
+/** The chat store fields the sidebar state is derived from. */
 type ChatSidebarSource = Pick<
   ChatState,
   | 'worktreeChats'
@@ -83,7 +108,9 @@ function sameBadgeKeys(left: ChatBadgeKeys, right: ChatBadgeKeys): boolean {
   );
 }
 
+/** Inputs of the last derivation, to skip what did not change. */
 interface ChatSidebarDerivationMemo {
+  /** False until the first derivation, which always derives the badge keys. */
   derived: boolean;
   worktreeChats?: Record<string, WorktreeChatState>;
   sources: WeakMap<WorktreeChatState, ChatSidebarWorktree>;
@@ -154,6 +181,11 @@ const EMPTY_CHAT_SIDEBAR_STATE: ChatSidebarState = {
   badgeKeys: EMPTY_BADGE_KEYS,
 };
 
+/**
+ * Derive the sidebar state from the chat store's fields and the chats with
+ * live managed delegates. Returns `previous` itself when no value changed,
+ * and keeps every unchanged worktree and tab entry by identity.
+ */
 function deriveChatSidebarState(
   source: ChatSidebarSource,
   liveDelegateChats: LiveDelegateChats,
@@ -220,6 +252,11 @@ const sidebarStore = createStore<ChatSidebarState>()(
 );
 let connected = false;
 
+/**
+ * Feed the store from the chat store's view, the delegation activity store
+ * and the live background-task store. Runs on first use, then on every
+ * publication of any of them.
+ */
 function ensureChatSidebarStoreConnected(): void {
   if (connected) return;
   connected = true;
@@ -264,6 +301,10 @@ function useChatSidebarSelector<U>(
   return useStore(sidebarStore, selector);
 }
 
+/**
+ * React's sidebar and badge state. Select from it like any Zustand store; it
+ * is derived, so it has no setter. Imperative code reads the chat store.
+ */
 export const useChatSidebarStore: typeof useChatSidebarSelector &
   Pick<StoreApi<ChatSidebarState>, 'getState' | 'subscribe'> = Object.assign(
   useChatSidebarSelector,

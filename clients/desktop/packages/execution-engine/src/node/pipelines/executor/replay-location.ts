@@ -12,6 +12,7 @@ import {
   relocateExecutionCheckout,
 } from './execution-checkout-location';
 
+/** Normalize the local replay copy before the executor reads any retained location. */
 export async function resolveReplayLocation(
   state: ExecutionState,
   runtime: Pick<ExecutionRuntime, 'resolvePipelineTarget'>,
@@ -69,6 +70,7 @@ export async function resolveReplayLocation(
         ? [{ fromRoot: migration.destination, toRoot: migration.source }]
         : [],
     );
+    // The retained checkout may be a selected repository inside the worktree.
     const fromRoot =
       [previousRoot, currentRoot].find((root) => {
         const suffix = relative(root, checkoutRoot);
@@ -91,6 +93,8 @@ export async function resolveReplayLocation(
     destinationWorktreeId: worktreeId ?? '',
     rewrites,
   });
+  // A legacy replay otherwise reconstructs its target from the caller's cwd,
+  // which can still name the retained root after this state's relocation.
   if (!target && relocated.cwd !== state.cwd) {
     relocated.target = defaultTargetForExecution(scope, relocated.cwd, {
       projectId: workspaceId,
@@ -131,6 +135,7 @@ export async function resolveReplayLocation(
           }),
     };
   }
+  // Never accept the predecessor just because its complete backup still exists.
   for (const [before, after] of [
     [state.cwd, relocated.cwd],
     [state.repo_path, relocated.repo_path],

@@ -37,10 +37,6 @@ import {
 } from '@canopy/ui-shared/icons/AppIcons';
 import { CodeBlock } from '@canopy/ui-shared/primitives/CodeBlock';
 import {
-  AUTOCAPTURE_IGNORE_CLASS,
-  REPLAY_MASK_CLASS,
-} from '@canopy/ui-shared/lib/replay-privacy';
-import {
   DEFAULT_WORKFLOW_WEBHOOK_QUEUE_POLICY,
   WORKFLOW_WEBHOOK_LIMITS,
   workflowWebhookRunsPath,
@@ -68,8 +64,6 @@ import { MESSAGING_THIS_COMPUTER_OPTION_LABEL } from '../messaging/messaging-app
 import { webhookLastUsedText } from './webhook-copy';
 import type { WorkflowWebhooksController } from './use-workflow-webhooks';
 import {
-  BROWSER_USE_SITES_FALLBACK,
-  BROWSER_USE_TITLE,
   APPROVE_REVISION_LABEL,
   BACK_LABEL,
   BACK_TO_SETTINGS_LABEL,
@@ -163,9 +157,21 @@ import {
   workflowWebhookStepTitle,
 } from './workflow-webhook-copy';
 
+// ---------------------------------------------------------------------------
+// The one workflow webhook dialog (personal webhook workflows, approved UX
+// December 5, 2026). Settings → Connections → Webhooks and a workflow's
+// Trigger tab both open it: Add with a workflow picker or with the current
+// workflow fixed, Manage by binding ID. It owns setup (Workflow → Inputs &
+// results → Behavior → Review), enablement with the person's explicit
+// consent, token creation and the token shown once, revision review,
+// disable and tokens. Hosts pass context and callbacks only.
+// ---------------------------------------------------------------------------
+
+/** What the dialog opens on. */
 export type WorkflowWebhookDialogTarget =
   | {
       readonly kind: 'create';
+      /** The Trigger tab's workflow, fixed for this session. */
       readonly workflow?: {
         readonly key: string;
         readonly name: string;
@@ -176,9 +182,13 @@ export type WorkflowWebhookDialogTarget =
 export interface WorkflowWebhookDialogProps {
   readonly controller: WorkflowWebhooksController;
   readonly target: WorkflowWebhookDialogTarget;
+  /** Where Done returns: Connections or the workflow's Trigger tab. */
   readonly returnTo: 'settings' | 'workflow';
+  /** This desktop's relay device, to preselect "This computer". */
   readonly thisDeviceId: string | null;
+  /** The control that opened the dialog; focus returns there. */
   readonly restoreFocusRef?: RefObject<HTMLElement | null>;
+  /** Opens a request's run in Runs, under normal access checks. */
   readonly onOpenRun?: (run: WorkflowWebhookRecentRun) => void;
   readonly onClose: () => void;
 }
@@ -277,6 +287,7 @@ function emptyDraft(workflowKey: string | null): Draft {
   };
 }
 
+/** A binding's configuration as a draft for review, refresh or a retry. */
 function draftFromBinding(
   binding: WorkflowWebhookBindingView,
   publicationKey: string,
@@ -311,6 +322,7 @@ function draftFromBinding(
   };
 }
 
+/** A fixed value typed into the form, as the input's type reads it. */
 function parseFixed(
   definition: WorkflowWebhookInputDef,
   text: string,
@@ -390,6 +402,7 @@ function destinationOf(draft: Draft): WorkflowWebhookDestination | null {
   }
 }
 
+/** The destinations a workflow's declared scopes allow. */
 function allowedDestinations(
   workflow: WorkflowWebhookCatalogWorkflow,
 ): readonly WorkflowWebhookDestination['kind'][] {
@@ -480,6 +493,7 @@ function Section({
   );
 }
 
+/** The computers a binding may run on, this one first. */
 function computerOptions(
   computers: readonly {
     readonly remoteId: string;
@@ -505,15 +519,6 @@ function computerOptions(
         disabled: !computer.online,
       };
     });
-}
-
-function ComputerName({
-  children,
-}: {
-  readonly children: string;
-}): JSX.Element {
-  const privacy = useSettingsPrivacy();
-  return <span className={privacy.maskClassName || undefined}>{children}</span>;
 }
 
 export function WorkflowWebhookDialog({
@@ -551,6 +556,7 @@ export function WorkflowWebhookDialog({
     [computers, thisDeviceId],
   );
 
+  // The default computer: this one when it's online, else the first online.
   useEffect(() => {
     if (draft.remoteId !== null || view.kind !== 'wizard') return;
     const here = computers.find(
@@ -564,6 +570,7 @@ export function WorkflowWebhookDialog({
     if (remoteId !== null) setDraft((current) => ({ ...current, remoteId }));
   }, [computers, draft.remoteId, options, thisDeviceId, view.kind]);
 
+  // The selected computer's catalog, read live whenever it changes.
   const { readCatalog } = controller;
   const catalogFor = draft.remoteId;
   const wantsCatalog = view.kind === 'wizard' || view.kind === 'changes';
@@ -605,6 +612,7 @@ export function WorkflowWebhookDialog({
     readyCatalog?.workflows.find((each) => each.key === draft.workflowKey) ??
     null;
 
+  // A newly chosen workflow seeds its inputs, results and destination.
   const seededFor = useRef<string | null>(null);
   useEffect(() => {
     if (workflow === null) return;
@@ -659,6 +667,8 @@ export function WorkflowWebhookDialog({
 
   const backLabel =
     returnTo === 'workflow' ? BACK_TO_WORKFLOW_LABEL : BACK_TO_SETTINGS_LABEL;
+
+  // ---- validation ---------------------------------------------------------
 
   const stepError = (step: number): string | null => {
     if (step === 0) {
@@ -780,6 +790,8 @@ export function WorkflowWebhookDialog({
           setView({ kind: 'enabled', bindingId: result.binding.bindingId });
           return;
         }
+        // A pending binding keeps this publication key, so a retry
+        // completes it instead of creating another.
         if (result.bindingId !== null && draft.bindingId === null)
           setDraft((current) => ({ ...current, bindingId: result.bindingId }));
         setError(publishRefusalText(result.reason, result.message));
@@ -833,6 +845,8 @@ export function WorkflowWebhookDialog({
         error={actionError}
       />
     );
+
+  // ---- views ------------------------------------------------------------
 
   if (view.kind === 'wizard') {
     const step = view.step;
@@ -921,14 +935,9 @@ export function WorkflowWebhookDialog({
               draft={draft}
               setDraft={setDraft}
               workflow={workflow}
-              computerLabel={
+              computerName={
                 options.find((option) => option.value === draft.remoteId)
                   ?.label ?? ''
-              }
-              computerName={
-                computers.find(
-                  (computer) => computer.remoteId === draft.remoteId,
-                )?.name ?? ''
               }
               destination={destinationLabel(draft, readyCatalog)}
             />
@@ -999,8 +1008,7 @@ export function WorkflowWebhookDialog({
       >
         <div className="flex flex-col gap-5">
           <Notice intent="positive" title={binding.name}>
-            {`${binding.workflow.name} runs on `}
-            <ComputerName>{binding.computer.name}</ComputerName>.
+            {`${binding.workflow.name} runs on ${binding.computer.name}.`}
           </Notice>
           <Section title={CREATE_TOKEN_SECTION} text={CREATE_TOKEN_TEXT}>
             <FormField
@@ -1074,8 +1082,7 @@ export function WorkflowWebhookDialog({
             icon={<Workflow size={16} aria-hidden="true" />}
             title={binding.name}
           >
-            <ComputerName>{binding.computer.name}</ComputerName>
-            {` · ${binding.destination.label}`}
+            {`${binding.computer.name} · ${binding.destination.label}`}
           </Notice>
           {errorBanner}
         </div>
@@ -1141,6 +1148,8 @@ export function WorkflowWebhookDialog({
             </Surface>
           </FormField>
           <FormField label={EXAMPLE_REQUEST_LABEL}>
+            {/* The example names the token only as `cwh_…`, so it is
+                public text. */}
             <CodeBlock
               size="xs"
               wrap="anywhere"
@@ -1322,8 +1331,7 @@ export function WorkflowWebhookDialog({
         <div className="flex flex-col gap-5">
           {catalog.kind === 'loading' ? (
             <p className="text-s fg-secondary">
-              Reading the workflow on{' '}
-              <ComputerName>{binding.computer.name}</ComputerName>…
+              Reading the workflow on {binding.computer.name}…
             </p>
           ) : null}
           {catalog.kind === 'refused' ? (
@@ -1346,20 +1354,13 @@ export function WorkflowWebhookDialog({
             </Notice>
           ) : null}
           <FactList dataTestId="workflow-webhook-changes-facts">
-            <Fact label="Destination">
-              <ComputerName>{binding.computer.name}</ComputerName>
-              {` · ${binding.destination.label}`}
-            </Fact>
+            <Fact label="Destination">{`${binding.computer.name} · ${binding.destination.label}`}</Fact>
             <Fact label="Returned results">
               {Object.keys(binding.outputs).join(', ') || 'Status only'}
             </Fact>
             <Fact label="Pending requests">{CHANGES_PENDING_FACT}</Fact>
             <Fact label="Running work">{CHANGES_RUNNING_FACT}</Fact>
           </FactList>
-          <BrowserUseNotice
-            sites={current?.browserSites}
-            computerName={binding.computer.name}
-          />
           <ChoiceField
             label={CHANGES_CONSENT}
             checked={draft.consent}
@@ -1374,6 +1375,7 @@ export function WorkflowWebhookDialog({
     );
   }
 
+  // Manage.
   const changed = binding.state === 'needs_review';
   const disabled = binding.state === 'disabled';
   const pending = binding.state === 'pending';
@@ -1425,10 +1427,7 @@ export function WorkflowWebhookDialog({
         </Notice>
         <FactList dataTestId="workflow-webhook-manage-facts">
           <Fact label="Workflow">{binding.workflow.name}</Fact>
-          <Fact label="Computer">
-            <ComputerName>{binding.computer.name}</ComputerName>
-            {binding.computer.online ? null : ' (offline)'}
-          </Fact>
+          <Fact label="Computer">{`${binding.computer.name}${binding.computer.online ? '' : ' (offline)'}`}</Fact>
           <Fact label="Destination">{binding.destination.label}</Fact>
           <Fact label="Inputs">
             {[
@@ -1567,6 +1566,10 @@ export function WorkflowWebhookDialog({
   );
 }
 
+// ---------------------------------------------------------------------------
+// Steps
+// ---------------------------------------------------------------------------
+
 type SetDraft = (update: (current: Draft) => Draft) => void;
 
 function WorkflowStep({
@@ -1594,9 +1597,9 @@ function WorkflowStep({
   readonly fixedWorkflow:
     | { readonly key: string; readonly name: string }
     | undefined;
+  /** An existing binding keeps its computer and workflow. */
   readonly locked: boolean;
 }): JSX.Element {
-  const privacy = useSettingsPrivacy();
   const allowed = workflow === null ? [] : allowedDestinations(workflow);
   const projects = readyCatalog?.projects ?? [];
   const project =
@@ -1644,13 +1647,6 @@ function WorkflowStep({
             }))
           }
           placeholder="Choose a computer"
-          {...(privacy.maskClassName === ''
-            ? {}
-            : {
-                replayPrivacy: {
-                  maskClassName: `${privacy.maskClassName} ${AUTOCAPTURE_IGNORE_CLASS}`,
-                },
-              })}
           data-testid="workflow-webhook-computer"
         />
       </FormField>
@@ -2048,47 +2044,16 @@ function BehaviorStep({
   );
 }
 
-function BrowserUseNotice({
-  sites,
-  computerName,
-}: {
-  readonly sites: readonly string[] | undefined;
-  readonly computerName: string;
-}): JSX.Element | null {
-  if (sites === undefined) return null;
-  return (
-    <Notice
-      intent="attention"
-      title={BROWSER_USE_TITLE}
-      data-testid="workflow-webhook-browser-use"
-    >
-      Anyone with a token for this binding can start it. On{' '}
-      <ComputerName>{computerName}</ComputerName>, it can then open pages,
-      click, type and upload on{' '}
-      <span className={REPLAY_MASK_CLASS}>
-        {sites.join(', ') || BROWSER_USE_SITES_FALLBACK}
-      </span>
-      , with the accounts logged in there, and send back what it reads. Inputs
-      they send can change what it opens, types, clicks and uploads. It uses the
-      browser of its task, or of the Bot that wrote it. An upload your approval
-      rules allow goes ahead, even with a file the request picks. Any other
-      upload fails the run, unless it belongs to a Bot that can ask you first.
-    </Notice>
-  );
-}
-
 function ReviewStep({
   draft,
   setDraft,
   workflow,
-  computerLabel,
   computerName,
   destination,
 }: {
   readonly draft: Draft;
   readonly setDraft: SetDraft;
   readonly workflow: WorkflowWebhookCatalogWorkflow;
-  readonly computerLabel: string;
   readonly computerName: string;
   readonly destination: string;
 }): JSX.Element {
@@ -2121,10 +2086,7 @@ function ReviewStep({
         >
           {workflow.name}
         </Fact>
-        <Fact label="Destination">
-          <ComputerName>{computerLabel}</ComputerName>
-          {` · ${destination}`}
-        </Fact>
+        <Fact label="Destination">{`${computerName} · ${destination}`}</Fact>
         <Fact label="Inputs">{inputs.join('; ') || 'None'}</Fact>
         <Fact label="Returned results">
           {results.join(', ') || 'Status only'}
@@ -2135,10 +2097,6 @@ function ReviewStep({
           {deadlineText(draft.queue.deadlineMs)}
         </Fact>
       </FactList>
-      <BrowserUseNotice
-        sites={workflow.browserSites}
-        computerName={computerName}
-      />
       <Notice intent="neutral" title="Review">
         {REVIEW_AGAIN_NOTE}
       </Notice>

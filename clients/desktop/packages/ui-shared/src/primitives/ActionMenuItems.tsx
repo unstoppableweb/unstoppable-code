@@ -21,12 +21,22 @@ import {
 import { Notice } from './Notice';
 import { LoadingIndicator } from './LoadingIndicatorStyle';
 
+/** The one status line that closes a group of menu rows. */
 export interface ActionMenuStatus {
   readonly tone: 'default' | 'failure';
+  /** Unset while `loading`: the shared loading copy stands in. */
   readonly text?: string;
+  /**
+   * The first read is still running. The line shows the loading copy under
+   * the `text` loading style, or a spinner under `spinner`.
+   */
   readonly loading?: true;
 }
 
+/**
+ * A status line beneath a group of menu rows: what the group's last choice
+ * did (saved, still loading, failed). It wraps, unlike a row label.
+ */
 export function ActionMenuStatusLine({
   status,
   testId,
@@ -35,11 +45,17 @@ export function ActionMenuStatusLine({
   readonly testId?: string;
 }): JSX.Element {
   if (status.tone === 'failure' && !status.loading) {
+    // A failure in the menu's own terms: the warning glyph in the rows' icon
+    // column and the copy where their labels start, wrapping as needed. No
+    // tray: a banner's corners are larger than the menu's and cannot nest in
+    // it, and the menu is already the surface.
     return (
       <Notice
         intent="destructive"
         shape="menu"
         surface="none"
+        // The source name predates the shared line and is kept so existing
+        // error reports keep grouping.
         errorSource="space-notification-menu-status-line"
         data-testid={testId}
       >
@@ -47,6 +63,8 @@ export function ActionMenuStatusLine({
       </Notice>
     );
   }
+  // A plain row, not `MenuLabel`: the label truncates to one line and
+  // owns its ink, and this line must wrap.
   return (
     <div
       role="status"
@@ -61,25 +79,60 @@ export function ActionMenuStatusLine({
 interface ActionMenuItemBase<K extends string> {
   readonly key: K;
   readonly label: string;
+  /**
+   * Block the label text from session replays, for a label that quotes
+   * conversation content (Look up “selection”). The row and its icon stay
+   * recorded. Applies to action rows.
+   */
   readonly replayBlockLabel?: boolean;
+  /**
+   * The label is a user-authored title (a sidebar group's name): masked in
+   * session replays, and the row's click is not autocaptured, so its text
+   * never reaches analytics. Applies to action and label rows.
+   */
   readonly userAuthoredLabel?: boolean;
+  /**
+   * Every row leads with an icon, so the labels line up down the menu; a
+   * menu where every row's icon is `null` has no icon column at all. A run
+   * of similar rows in one group (Close, Close others, Close to the right)
+   * shares one icon: rows that repeat the icon above them leave the slot
+   * empty, so only the first row of the run shows it.
+   */
   readonly icon: ReactNode;
   readonly disabled?: boolean;
   readonly tooltip?: string;
   readonly richTooltip?: ReactNode;
   readonly richTooltipTestId?: string;
   readonly tone?: 'default' | 'destructive';
+  /** Starts a new group: a hairline divider is drawn above this row. */
   readonly separatorBefore?: boolean;
   readonly testId?: string;
+  /**
+   * The gesture that does the same thing without the menu, shown after the
+   * label (Select's `⌘ Click`), so the menu teaches the shortcut.
+   */
   readonly shortcut?: string;
+  /**
+   * A single choice within a group: announced as a radio with `checked`, and
+   * selecting it leaves the menu open so the group can show the outcome.
+   */
   readonly role?: 'menuitem' | 'menuitemradio';
   readonly checked?: boolean;
+  /** Work started by this row is in flight; announced via `aria-busy`. */
   readonly busy?: boolean;
+  /** Heading rendered above this row, opening a labelled group of rows. */
   readonly sectionLabel?: string;
+  /** One status line rendered beneath this row, closing its group. */
   readonly sectionStatus?: ActionMenuStatus;
   readonly sectionStatusTestId?: string;
 }
 
+/**
+ * One row of an action menu: the shared recipe behind the sidebar worktree
+ * menu and every other right-click or "…" menu. A leading icon on each row,
+ * groups split by `separatorBefore`, submenus that open beside their row with
+ * a trailing chevron, and removal rows in their own group at the bottom.
+ */
 export type ActionMenuItem<K extends string = string> = ActionMenuItemBase<K> &
   (
     | {
@@ -118,6 +171,11 @@ function sameIcon(a: ReactNode, b: ReactNode): boolean {
   );
 }
 
+/**
+ * The icon a row shows: none when it continues a run of rows with the same
+ * icon in its group, so a family of similar actions reads as one. The empty
+ * slot keeps its width, so the labels stay aligned with the first row's.
+ */
 export function actionMenuRowIcon<K extends string>(
   items: readonly ActionMenuItem<K>[],
   index: number,
@@ -135,6 +193,11 @@ export function actionMenuRowIcon<K extends string>(
   return continuesRun ? null : item.icon;
 }
 
+/**
+ * The row style every action menu uses, on every host: the sidebar worktree
+ * menu's quiet rows (small text, tertiary icons), so the labels lead, as
+ * DESIGN.md asks of supporting glyphs.
+ */
 export function ActionMenuRowStyle({
   children,
 }: {
@@ -147,6 +210,10 @@ export function ActionMenuRowStyle({
   );
 }
 
+/**
+ * A row's shortcut hint: plain trailing glyphs in the quietest menu ink, as
+ * native menus draw them (no key caps in a menu row).
+ */
 export function ActionMenuShortcut({
   shortcut,
 }: {
@@ -163,6 +230,7 @@ export function ActionMenuShortcut({
   );
 }
 
+/** A non-interactive label row, in the menu's row text style. */
 export function ActionMenuLabelRow({
   label,
   userAuthored = false,
@@ -180,6 +248,13 @@ export function ActionMenuLabelRow({
   );
 }
 
+/**
+ * A row whose label is a user-authored title: PostHog's click autocapture
+ * skips it, so a click anywhere on the row never sends the name
+ * (`$el_text`), while the label's mask class hides it from replays. The
+ * wrapper adds no box (`contents`), so the row lays out and is found by the
+ * menu's keyboard navigation as any other row.
+ */
 function ActionMenuUserAuthoredRow({
   userAuthored,
   children,
@@ -195,6 +270,7 @@ function ActionMenuUserAuthoredRow({
   );
 }
 
+/** Wraps a menu row in its hover card when the item supplies one. */
 export function ActionMenuRichTooltip<K extends string>({
   item,
   children,
@@ -234,6 +310,7 @@ export function ActionMenuRichTooltip<K extends string>({
   );
 }
 
+/** Renders action menu rows inside any menu surface or submenu. */
 export function ActionMenuItems<K extends string>({
   items,
   onSelect,
@@ -241,6 +318,9 @@ export function ActionMenuItems<K extends string>({
   items: readonly ActionMenuItem<K>[];
   onSelect: (item: ActionMenuItem<K>) => void;
 }): JSX.Element {
+  // A menu whose rows carry no icon at all (the approval card's scope
+  // choices) drops the icon column, so its labels start at the row's inset
+  // instead of after an empty slot.
   const iconColumn = items.some((item) => item.icon != null);
   return (
     <>
@@ -266,6 +346,8 @@ export function ActionMenuItems<K extends string>({
               <ActionMenuItems items={item.submenu} onSelect={onSelect} />
             </NestedMenuFlyout>
           ) : (
+            // A row folded into a submenu (Split PR in More) keeps the hover
+            // card that explains why it is disabled, as top-level rows do.
             <ActionMenuUserAuthoredRow
               userAuthored={item.userAuthoredLabel === true}
             >
@@ -291,6 +373,8 @@ export function ActionMenuItems<K extends string>({
                       {actionMenuRowIcon(items, index)}
                     </MenuItemIcon>
                   )}
+                  {/* A row is one line: a label too long for the menu ends in
+                      an ellipsis instead of wrapping out of its 32px row. */}
                   <span
                     className={`min-w-0 truncate ${item.replayBlockLabel === true ? REPLAY_BLOCK_CLASS : ''}${item.userAuthoredLabel === true ? ` ${REPLAY_MASK_CLASS}` : ''}`}
                   >

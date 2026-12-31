@@ -24,6 +24,20 @@ import {
   type ReviewGenerationResult,
 } from './scheduler';
 
+/*
+ * `core.review.create`, `core.review.view.setOpen`, `core.review.arm`,
+ * `core.review.comment.upsert` and `core.review.comment.reply` on core-daemon
+ * (CAN-9910).
+ *
+ * The daemon owns keyed orchestration for manual refreshes, arming, comment
+ * upserts, and comment replies, plus open-view consumer tracking and the
+ * single 25-second poll clock. Electron main remains the single writer of
+ * `code_review_state`, so the daemon dispatches review mutations and batched
+ * poll ticks back to the launching desktop owner over the proven-peer owner
+ * channel (`core:review`).
+ */
+
+/** Thrown when no execution harness is available for the configured review model. */
 export class ReviewModelUnavailableError extends Error {
   public constructor(
     message = 'No execution harness is available for the configured review model.',
@@ -33,6 +47,7 @@ export class ReviewModelUnavailableError extends Error {
   }
 }
 
+/** Granted only to the launching desktop's proven peer, never windows or other peers. */
 export const CORE_REVIEW_WRITE_CALLER_GRANTS = [REVIEW_GRANTS.write] as const;
 
 export const DAEMON_REVIEW_MAX_OPEN_SCOPES = 128;
@@ -80,6 +95,10 @@ export type DaemonReviewCommentReplyOutcome =
 
 const preDispatchErrors = new WeakSet<object>();
 
+/**
+ * Tags an error thrown before any owner refresh was dispatched, so
+ * `KeyedOutcomes` forgets the entry and allows a same-key retry.
+ */
 export function markReviewPreDispatchError<E extends object>(error: E): E {
   preDispatchErrors.add(error);
   return error;
@@ -121,8 +140,10 @@ export interface DaemonReviewControlHost<
     signal: AbortSignal,
     deadlineAt?: string,
   ): Promise<DaemonReviewCommentReplyOutcome>;
+  /** Verifies that an owner capable of receiving poll ticks is connected. */
   assertPollReady?(): void;
   pollTick(scopes: readonly ReviewScope[], signal: AbortSignal): Promise<void>;
+  /** Clears tracked open views when the desktop owner connection resets. */
   onOwnerReset?(listener: () => void): () => void;
   clock?: DaemonReviewControlClock<Timer>;
   pollIntervalMs?: number;
@@ -210,6 +231,10 @@ export function createCoreReviewControlModule<
 >(host: DaemonReviewControlHost<Timer>): CoreReviewControlModule {
   const customClock = host.clock;
   const pollIntervalMs = host.pollIntervalMs ?? DAEMON_REVIEW_POLL_INTERVAL_MS;
+  // A repeat under the same caller and key replays the settled result without
+  // re-running generation. Only failures proven to occur before any owner
+  // refresh was dispatched are forgotten for same-key retry; once the owner
+  // may have started work, the keyed outcome is retained through settlement.
   const forgetPreDispatch = (error: unknown): boolean =>
     isReviewPreDispatchError(error);
   const creates = new KeyedOutcomes<ReviewGenerationResult>({

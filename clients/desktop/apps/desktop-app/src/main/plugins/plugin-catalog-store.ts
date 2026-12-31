@@ -37,17 +37,14 @@ import {
   decodePluginCacheIndex,
   readPluginCatalog,
   readPluginCatalogAsync,
-  readPluginCatalogStateAsync,
   readPluginCacheIndex,
   readPluginCacheIndexAsync,
   type PluginCacheIndex,
-  type PluginCatalogState,
 } from '@canopy/execution-engine/node/plugins/catalog-read-health';
-import {
-  BUILTIN_PLUGIN_MARKETPLACE_ID,
-  type MarketplaceInfo,
-  type PluginInfo,
-  type PluginsCache,
+import type {
+  MarketplaceInfo,
+  PluginInfo,
+  PluginsCache,
 } from '@canopy/execution-engine/types/plugins';
 import { stripPluginSourceCredentials } from '@canopy/execution-engine/node/plugins/plugin-copy';
 import { observePluginCopyReferences } from '@canopy/execution-engine/node/plugins/plugin-copy-references';
@@ -89,18 +86,6 @@ export async function readPluginCatalogHealthAsync(): ReturnType<
   return result;
 }
 
-export async function readPluginCatalogHealthState(): Promise<PluginCatalogState> {
-  const result = await readPluginCatalogStateAsync(
-    join(getDataDir(), 'plugins-cache.json'),
-  );
-  if (
-    result.state !== 'absent' &&
-    (result.state !== 'valid' || result.recovered)
-  )
-    taintPluginCopyEvidence();
-  return result;
-}
-
 export function readPluginIndexHealth(): ReturnType<
   typeof readPluginCacheIndex
 > {
@@ -125,13 +110,21 @@ export async function readPluginIndexHealthAsync(): ReturnType<
   return result;
 }
 
+/** The daemon module storage-ownership.yaml admits for both documents. */
 const DAEMON_WRITER_MODULE =
   'packages/core-runtime/src/node/catalog/plugin-cache-store.ts';
 const generations = new Map<string, number>();
+/**
+ * The daemon publication token main last learned (CAN-9911 T03). Every
+ * publication main makes moves its own generation too, so while an
+ * observation is current by generation this is what the daemon held then.
+ */
 let daemonToken: WorkerCatalogCacheToken | null = null;
+/** A token no daemon run issues or accepts: its holder must learn the current one. */
 const UNOBSERVED_TOKEN: WorkerCatalogCacheToken = {
   instance: 'unobserved',
   revision: 0,
+  // Matches no pair of documents, so an earlier-run check never accepts it.
   digest: '0'.repeat(64),
 };
 export interface CatalogObservation {
@@ -142,6 +135,7 @@ export type CatalogPublicationOutcome = {
   readonly document: 'plugins_cache' | 'plugin_cache_index';
   readonly state: 'not_installed' | 'durable' | 'installed_uncertain';
   readonly committed?: PluginsCache | PluginCacheIndex;
+  readonly installedCandidate?: PluginsCache | PluginCacheIndex;
 };
 export class CatalogPublicationError extends Error {
   declare public readonly cause: unknown;
@@ -154,6 +148,11 @@ export class CatalogPublicationError extends Error {
     this.name = 'CatalogPublicationError';
   }
 }
+/**
+ * A publication that may have installed: the daemon reported an uncertain
+ * install, or its reply was lost after the send. Callers that already treat
+ * a storage outcome as unknown (D8) handle it the same way.
+ */
 export class CatalogPublicationUncertainError extends StorageOutcomeUnknownError {
   public constructor(
     message: string,
@@ -164,6 +163,12 @@ export class CatalogPublicationUncertainError extends StorageOutcomeUnknownError
   }
 }
 
+/**
+ * A publication stopped before any write by a proven daemon outage (latched,
+ * unreachable host/session, another data folder, or lapsed lease). Keeps the
+ * plain Error message for existing callers while letting window IPC handlers
+ * classify the outage consistently.
+ */
 export class CatalogPublicationOutageError extends Error {
   public readonly outage: string;
 
@@ -216,6 +221,10 @@ export function assertPluginCatalogObservation(
   }
 }
 
+/**
+ * Validates a catalog read taken after this call. Within a scan, the scan's
+ * own provider effects keep it valid; any other catalog change voids it.
+ */
 export function pluginCatalogReadValidator(): () => boolean {
   const currentScan = scan.getStore();
   if (currentScan?.active)
@@ -226,6 +235,7 @@ export function pluginCatalogReadValidator(): () => boolean {
   return () => isPluginCatalogObservationCurrent(observation);
 }
 
+/** Discovery may intentionally deregister a rejected provider; never replay that effect to rescan. */
 export async function withPluginCatalogScan<T>(
   work: () => Promise<T>,
 ): Promise<{ value: T; observation: CatalogObservation }> {
@@ -245,17 +255,25 @@ function advanceGeneration(root: string): void {
   generations.set(root, (generations.get(root) ?? 0) + 1);
 }
 
+/** Provider/payload attempts can change visible state even when they throw. */
 export function notePluginCatalogEffects(): void {
   const currentScan = scan.getStore();
   const followsOwnEffect =
     currentScan?.active &&
     isPluginCatalogObservationCurrent(currentScan.observation);
   advanceGeneration(resolve(getDataDir()));
+  // Only an uninterrupted observation may follow its own effect. A foreign
+  // publication/invalidation stays stale even if another owned effect follows.
   if (currentScan && followsOwnEffect)
     currentScan.observation = observePluginCatalog();
   onChange();
 }
 
+/**
+ * The daemon owns both catalog documents (CAN-9911 T03). Plugin changes stay
+ * blocked unless the ownership table admits exactly that writer, so a table
+ * that still names Electron main can never meet a main without a writer.
+ */
 export function assertPluginCatalogAdmission(): void {
   for (const namespace of ['plugins_cache', 'plugin_cache_index'] as const) {
     assertAdmittedWriter(
@@ -277,28 +295,25 @@ export function assertPluginPayloadAdmission(): void {
   assertPluginCatalogAdmission();
 }
 
+/** Only a legacy catalog waits for its explicit revalidation. Damaged, newer and unreadable files are read best-effort and rewritten by the next change (CAN-4481). */
 export function assertPluginCatalogHealth(allowLegacy = false): void {
   if (!allowLegacy) assertCurrentCatalogVersion(readPluginCatalogHealth());
 }
 
 export async function assertPluginCatalogHealthAsync(): Promise<void> {
-  assertCurrentCatalogVersion(await readPluginCatalogHealthState());
+  assertCurrentCatalogVersion(await readPluginCatalogHealthAsync());
 }
 
-export async function readCurrentPluginCatalog(): Promise<PluginsCache | null> {
-  const health = await readPluginCatalogHealthAsync();
-  assertCurrentCatalogVersion(health);
-  assertPluginCatalogAdmission();
-  return health.state === 'valid' ? health.data : null;
-}
-
-function assertCurrentCatalogVersion(health: PluginCatalogState): void {
+function assertCurrentCatalogVersion(
+  health: ReturnType<typeof readPluginCatalog>,
+): void {
   if (health.state !== 'legacy') return;
   throw new Error(
     "Couldn't use the plugin catalog because it is legacy. Plugin changes and execution are blocked.",
   );
 }
 
+/** One slot includes validation, both documents when requested, and their settled notification. */
 export function updatePluginCatalog<T>(work: () => Promise<T> | T): Promise<T> {
   const parent = publication.getStore();
   if (parent?.active) return Promise.resolve().then(work);
@@ -322,6 +337,7 @@ export function updatePluginCatalog<T>(work: () => Promise<T> | T): Promise<T> {
   return result;
 }
 
+/** Apply to fresh decoded documents so old catalogs are safe before any publication. */
 function redactPluginCatalogProvenance(cache: PluginsCache): void {
   for (const marketplace of cache.marketplaces)
     for (const plugin of marketplace.plugins)
@@ -337,6 +353,10 @@ function redactPluginCatalogProvenance(cache: PluginsCache): void {
           );
 }
 
+/**
+ * Validates a catalog the way its publication will, without writing. The
+ * daemon repeats this against the stored document when it publishes.
+ */
 export function normalizePluginCatalog(
   cache: PluginsCache,
   advanceProviderStamp = false,
@@ -354,6 +374,7 @@ export function normalizePluginCatalog(
     throw new Error(
       "Couldn't save the plugin catalog because the updated data doesn't match the supported format. The existing file hasn't changed.",
     );
+  // Every catalog writer redacts provenance, including retained rows in pair writes.
   redactPluginCatalogProvenance(outgoing.data);
   const serializable: unknown = JSON.parse(JSON.stringify(outgoing.data));
   const committed = decodePluginCatalog(serializable);
@@ -374,6 +395,7 @@ export function normalizePluginCacheIndex(
   return outgoing.data;
 }
 
+/** This host's spelling of every root a publication may reference. */
 function publicationRoots(root: string): PluginCacheRootPaths {
   const codexHome = resolveCodexHomeFromEnvironment();
   return {
@@ -384,6 +406,10 @@ function publicationRoots(root: string): PluginCacheRootPaths {
   };
 }
 
+/**
+ * A provider diagnostic cut to `max` characters, so one long row can't fail
+ * the whole scan request's schema. Never splits a surrogate pair.
+ */
 export function boundScanDiagnostic(
   text: string | undefined,
   max = MARKETPLACE_SCAN_TEXT_MAX,
@@ -395,6 +421,7 @@ export function boundScanDiagnostic(
   return `${text.slice(0, end)}\u2026`;
 }
 
+/** Whether every path `node` names lies under an admitted root. */
 function projects(node: unknown, roots: PluginCacheRootPaths): boolean {
   try {
     projectPluginCacheHostPaths(node, { roots });
@@ -405,6 +432,8 @@ function projects(node: unknown, roots: PluginCacheRootPaths): boolean {
   }
 }
 
+/** The scan shares publication's root projection. Never read a local fallback
+ * after a missing grant, stale daemon, invalid response or transport error. */
 export async function scanMarketplaceDisk(
   request: MarketplaceScanRequest,
 ): Promise<
@@ -422,6 +451,8 @@ export async function scanMarketplaceDisk(
         codex: { ...row.codex, error: boundScanDiagnostic(row.codex.error) },
       })),
     };
+  // The daemon cannot scan an unforwarded config directory. Keep reachable
+  // providers and defer retirement whenever an identity could be hidden there.
   const excluded = unreachableClaudeConfig();
   if (excluded && namesDir(request, excluded.dir)) {
     taintPluginCopyEvidence();
@@ -448,6 +479,11 @@ export async function scanMarketplaceDisk(
             ),
           };
   }
+  // A registration or Codex listing that names a folder outside the admitted
+  // roots is left out and taints the evidence, so one marketplace can't fail
+  // the whole refresh. Assembly reads every registration only as Claude
+  // identity evidence; a row's own registration still crosses with the row
+  // and refuses as before.
   const known = request.known.filter((entry) => projects(entry, roots));
   const listings =
     request.phase === 'discover'
@@ -522,8 +558,17 @@ function reportOmittedMarketplaces(names: readonly string[]): void {
   );
 }
 
+/**
+ * Whether a host path is under the out-of-root config folder and under no
+ * admitted root nested inside it (say a Codex config home under
+ * `CLAUDE_CONFIG_DIR`, whose paths do cross).
+ */
 type UnreachableDir = (hostPath: string) => boolean;
 
+/**
+ * Whether a path-named value in `node` names an unreachable host path, read
+ * the way the publication's projection reads it.
+ */
 function namesDir(
   node: unknown,
   dir: UnreachableDir,
@@ -543,6 +588,11 @@ function namesDir(
   );
 }
 
+/**
+ * The plugin without what names `dir`: an install path under it is dropped,
+ * and a Claude facet under it leaves the row to its Codex facet, rebuilt the
+ * way the plugin service merges facets. Null when nothing reachable is left.
+ */
 function pluginWithoutDir(
   plugin: PluginInfo,
   dir: UnreachableDir,
@@ -590,17 +640,25 @@ function pluginWithoutDir(
 const CLAUDE_CONFIG_UNREACHABLE =
   "Claude's config folder is outside the folders the background service can write for.";
 
+/**
+ * The marketplace without what names `dir`. Its Claude side is marked
+ * unavailable and its Codex plugins stay. Null when nothing reachable is
+ * left.
+ */
 function marketplaceWithoutDir(
   marketplace: MarketplaceInfo,
   dir: UnreachableDir,
 ): MarketplaceInfo | null {
   if (!namesDir(marketplace, dir)) return marketplace;
+  // Only the marketplace's own Claude paths make its Claude side unavailable.
   const claudeLost = namesDir({ ...marketplace, plugins: [] }, dir);
   const plugins = marketplace.plugins.flatMap((plugin) => {
     const kept = pluginWithoutDir(plugin, dir);
     return kept ? [kept] : [];
   });
   const codexStatus = marketplace.providerStatus.codex;
+  // A provider that lost facets to filtering is recounted from the facets
+  // kept, and one left with no plugins is no longer valid.
   const providerStatus = { ...marketplace.providerStatus };
   for (const provider of ['claude', 'codex'] as const) {
     const status = providerStatus[provider];
@@ -665,6 +723,13 @@ function unreachableClaudeConfig(): {
   return { configDir, dir };
 }
 
+/**
+ * A `CLAUDE_CONFIG_DIR` outside every admitted root can't cross to the
+ * daemon, and its paths are never sent raw. Rather than refuse the whole
+ * catalog, leave that folder out: what names it is dropped, Codex content of
+ * the same marketplaces stays. Any other host path under no admitted root is
+ * still refused by the projection.
+ */
 function withoutUnreachableClaudeConfig(cache: PluginsCache): PluginsCache {
   const excluded = unreachableClaudeConfig();
   if (!excluded) return cache;
@@ -691,6 +756,7 @@ function withoutUnreachableClaudeConfig(cache: PluginsCache): PluginsCache {
   return { ...cache, marketplaces };
 }
 
+/** Make documents portable; a host path under no admitted root is refused here. */
 function projectForDaemon(
   sent: readonly Sent[],
   root: string,
@@ -712,33 +778,21 @@ type Sent = {
   readonly data: PluginsCache | PluginCacheIndex;
 };
 
-function withoutBuiltInRows(sent: readonly Sent[]): readonly Sent[] {
-  return sent.map(({ document, data }) => ({
-    document,
-    data:
-      'marketplaces' in data
-        ? {
-            ...data,
-            marketplaces: data.marketplaces.filter(
-              (row) => row.id !== BUILTIN_PLUGIN_MARKETPLACE_ID,
-            ),
-          }
-        : data,
-  }));
-}
-
+/**
+ * Publish through the daemon, the documents' single writer (CAN-9911 T03),
+ * and record its outcomes the way the in-process writer did. `sent` is in
+ * install order; its normalized documents are what the daemon commits.
+ */
 async function publishThroughDaemon(
   observation: CatalogObservation,
   allowLegacy: boolean,
-  complete: readonly Sent[],
+  sent: readonly Sent[],
   send: (
     documents: readonly unknown[],
     roots: WorkerCatalogCacheRootDigests,
     guard: () => void,
   ) => Promise<CatalogCacheSettlement>,
-  next: readonly Sent[] = [],
 ): Promise<void> {
-  let sent = complete;
   const scope = publication.getStore();
   if (!scope?.active)
     throw new Error('Plugin publication requires an active store slot.');
@@ -752,6 +806,8 @@ async function publishThroughDaemon(
       document,
       state,
       ...(state === 'durable' && data && { committed: structuredClone(data) }),
+      ...(state === 'installed_uncertain' &&
+        data && { installedCandidate: structuredClone(data) }),
     });
     if (state !== 'not_installed') advanceGeneration(scope.root);
   };
@@ -763,39 +819,24 @@ async function publishThroughDaemon(
     assertPluginCatalogObservation(observation);
     if (scope.root !== observation.root || root !== scope.root)
       throw new Error('Plugin catalog root changed.');
+    const { documents, digests } = projectForDaemon(sent, root);
     for (const { document, data } of sent)
       if (document === 'plugins_cache')
+        // Observe before the send: an uncertain install may still expose it.
         observePluginCopyReferences(data, join(root, 'plugin-cache'));
-    const deliver = async (
-      checked: readonly Sent[],
-    ): Promise<{
-      builtIn: boolean;
-      settlement: CatalogCacheSettlement;
-    }> => {
-      const { documents, digests } = projectForDaemon(sent, root);
-      const roots = { ...projectForDaemon(checked, root).digests, ...digests };
-      return {
-        builtIn: roots.bundledPlugins !== undefined,
-        settlement: await send(documents, roots, () =>
-          assertPluginCatalogObservation(observation),
-        ),
-      };
-    };
-    const whole = await deliver(next);
-    settlement = whole.settlement;
-    if (
-      whole.builtIn &&
-      settlement.kind === 'refused' &&
-      settlement.payload.code === WORKER_CATALOG_CACHE_CODES.rootMismatch
-    ) {
-      sent = withoutBuiltInRows(sent);
-      settlement = (await deliver(withoutBuiltInRows(next))).settlement;
-    }
+    // Checked again once the session is ready, just before the send.
+    settlement = await send(documents, digests, () =>
+      assertPluginCatalogObservation(observation),
+    );
   } catch (error) {
     record(first, 'not_installed');
     throw error;
   }
   if (settlement.kind === 'published') {
+    // The in-process writer re-checked the observation just before each
+    // install. A provider effect that lands during the round trip still
+    // voids it: the documents are installed, but the caller rescans, as it
+    // did when that writer refused.
     const raced = !isPluginCatalogObservationCurrent(observation);
     daemonToken = settlement.result.token;
     for (const outcome of settlement.result.outcomes)
@@ -816,6 +857,9 @@ async function publishThroughDaemon(
     throw new Error(settlement.message);
   }
   if (settlement.kind === 'outcome_unknown') {
+    // Either document may have landed. Keep the old token, so the next
+    // publication meets a stale refusal and rescans; with none yet, send one
+    // no daemon accepts, so that publication learns the current token first.
     daemonToken ??= UNOBSERVED_TOKEN;
     for (const { document } of sent) record(document, 'installed_uncertain');
     throw new CatalogPublicationUncertainError(settlement.message, first);
@@ -826,6 +870,7 @@ async function publishThroughDaemon(
   if (settlement.outcomes.length === 0) record(first, 'not_installed');
   const { payload } = settlement;
   if (payload.code === WORKER_CATALOG_CACHE_CODES.stale) {
+    // A foreign publication: void every observation taken before it.
     advanceGeneration(scope.root);
     onChange();
     throw new Error(
@@ -848,6 +893,15 @@ async function publishThroughDaemon(
   throw new Error(payload.message);
 }
 
+/**
+ * After a write the daemon ran itself (CAN-9911 S1-S4, P1: the plugin write
+ * route's sends), learn the token its store now holds, so main's next
+ * publication isn't refused as stale. In the store slot, so no publication
+ * reply lands between and leaves an older token. Generation advances after
+ * the read: the write changed the catalog, so every observation taken before
+ * the token is void, as after a stale refusal. Never throws; an unread token
+ * stays as it was, and the next publication learns it from the refusal.
+ */
 export function syncDaemonCatalogToken(): Promise<void> {
   return updatePluginCatalog(async () => {
     const token = await daemonCatalogCacheRoute.token();
@@ -892,6 +946,11 @@ export function publishPluginCatalog(
   });
 }
 
+/**
+ * Validate both first. A failed or uncertain first install never attempts
+ * the second. As the in-process writer did, the catalog is published only
+ * while the observation, advanced by this index install alone, is current.
+ */
 export function publishPluginCachePair(
   index: PluginCacheIndex,
   cache?: PluginsCache,
@@ -909,8 +968,10 @@ export function publishPluginCachePair(
     const catalogSent: Sent[] = catalog
       ? [{ document: 'plugins_cache', data: catalog }]
       : [];
-    for (const document of projectForDaemon(catalogSent, observation.root)
-      .documents)
+    // Refuse an unpublishable catalog before the index lands: its host
+    // paths, its wire schema, and (with the index) its root attestations.
+    const preflight = projectForDaemon(catalogSent, observation.root);
+    for (const document of preflight.documents)
       WorkerCatalogCacheCatalogSchema.parse(document);
     await publishThroughDaemon(
       observation,
@@ -921,13 +982,13 @@ export function publishPluginCachePair(
           {
             index: WorkerCatalogCacheIndexSchema.parse(portableIndex),
             expected: daemonToken,
-            roots,
+            roots: { ...preflight.digests, ...roots },
           },
           guard,
         ),
-      catalogSent,
     );
     if (catalog) {
+      // Accept our index publication, not an intervening invalidation.
       const afterIndex = {
         root: observation.root,
         generation: observation.generation + 1,
@@ -972,10 +1033,13 @@ async function readLocalPluginsCacheMarketplaces(
     ) {
       return Array.from<unknown>(parsed.marketplaces);
     }
-  } catch {}
+  } catch {
+    // Missing or unreadable local file.
+  }
   return null;
 }
 
+/** The component list the daemon left out of a row too large for its reply. */
 function omittedDetails(
   portable: Record<string, unknown>,
   local: Record<string, unknown> | null | undefined,
@@ -985,6 +1049,15 @@ function omittedDetails(
     : {};
 }
 
+/**
+ * Trusted host projection: re-attaches local filesystem path fields
+ * (`installLocation`, `marketplacePath`, `cachePath`, `installPath`, and
+ * stripped absolute `sourcePath` values) and component lists the daemon left
+ * out (`details`) from `${dataRoot}/plugins-cache.json` onto a portable cache
+ * received from the daemon so `decodePluginCatalog` and desktop consumers
+ * receive the local paths without placing host paths in the portable protocol
+ * DTO.
+ */
 export async function hydrateLocalPluginsCachePaths(
   dataRoot: string,
   portableCache: unknown,
@@ -1151,6 +1224,7 @@ export async function hydrateLocalPluginsCachePaths(
   return { ...portableCache, marketplaces: hydratedMarketplaces };
 }
 
+/** Hydrates local cache paths from `${dataRoot}/plugins-cache.json` and decodes a valid `PluginsCache`. */
 export async function decodeHydratedPluginsCache(
   dataRoot: string,
   portableCache: unknown,
@@ -1171,6 +1245,13 @@ function toPortableRelativeDir(root: string, candidate: string): string | null {
   return sep === '/' ? rel : rel.split(sep).join('/');
 }
 
+/**
+ * Trusted host projection: maps desktop IPC's host-local `(installLocation,
+ * pluginSourcePath)` onto a portable {@link CatalogPluginComponentTarget} so no
+ * host path crosses the daemon protocol boundary. Returns `null` when the
+ * location is unregistered, desktop-only (such as bundled plugins), or attempts
+ * a cross-root jump, letting the caller fall back to the in-process check.
+ */
 export async function projectComponentReadTarget(
   dataRoot: string,
   installLocation: string,

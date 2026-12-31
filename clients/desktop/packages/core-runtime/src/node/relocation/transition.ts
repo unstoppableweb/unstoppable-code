@@ -12,6 +12,7 @@ export class RelocationRefusedError extends Error {
   }
 }
 
+/** Observed by the trusted bootstrap host, never supplied by a client. */
 export interface RelocationAuthority {
   readonly authorityId: string;
   readonly canonicalDataRoot: string;
@@ -41,6 +42,7 @@ export function isWithin(root: string, path: string): boolean {
   );
 }
 
+/** Exact mapping to persist in B's non-moving journal before any repair. */
 export function relocationTransition(
   input: RelocationTransition,
 ): RelocationTransition {
@@ -69,6 +71,7 @@ export function relocationTransition(
   });
 }
 
+/** Only an enumerated owner's path may be projected; never walk JSON strings. */
 export function movedOwnedPath(
   transition: RelocationTransition,
   path: string,

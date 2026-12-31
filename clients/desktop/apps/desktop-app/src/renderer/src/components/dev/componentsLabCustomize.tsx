@@ -37,6 +37,8 @@ import {
 
 const noop = (): void => undefined;
 
+// New Customize (CAN-6817): the offer to add existing installs to harnesses
+// set up later, in each of its states.
 const LAB_CATCH_UP_OFFER: HarnessCatchUpNoticeState['offer'] = {
   harnesses: ['cursor', 'opencode'],
   targets: [
@@ -254,11 +256,16 @@ export function labEntry(
   };
 }
 
+/** Transparent artwork, as a catalog serves it: dark ink and light ink. */
 const LAB_TRANSPARENT_DARK_LOGO =
   'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHBhdGggZD0iTTIwIDQ0YzAtNiA1LTkgMTMtOWg3di0yYzAtNC0yLTYtNy02LTQgMC03IDEtMTAgM2wtMi01YzQtMiA4LTMgMTMtMyA4IDAgMTIgNCAxMiAxMXYxOWgtNnYtM2MtMiAyLTUgNC0xMCA0LTYgMC0xMC00LTEwLTl6bTIwLTJ2LTNoLTZjLTUgMC04IDEtOCA0IDAgMiAyIDQgNSA0IDUgMCA5LTIgOS01eiIgZmlsbD0iIzExMTExMSIvPjxwYXRoIGQ9Ik0xNCA1MGMxMCA2IDI2IDcgMzggMSIgc3Ryb2tlPSIjMTExMTExIiBzdHJva2Utd2lkdGg9IjMiIGZpbGw9Im5vbmUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPjwvc3ZnPg==';
 const LAB_TRANSPARENT_LIGHT_LOGO =
   'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGNpcmNsZSBjeD0iMzIiIGN5PSIzMiIgcj0iMTQiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI0ZGRkZGRiIgc3Ryb2tlLXdpZHRoPSI2Ii8+PHBhdGggZD0iTTQyIDQybDEwIDEwIiBzdHJva2U9IiNGRkZGRkYiIHN0cm9rZS13aWR0aD0iNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+PC9zdmc+';
 
+/**
+ * Opaque artwork that fills its own square: a UD plugin's purple tile and a
+ * photo avatar. Neither takes the light plate (it would show as a ring).
+ */
 const LAB_OPAQUE_UD_LOGO = `data:image/svg+xml;utf8,${encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#6B3FD4"/><text x="32" y="41" text-anchor="middle" font-family="Arial,sans-serif" font-size="24" font-weight="700" fill="#FFFFFF">UD</text></svg>',
 )}`;
@@ -266,6 +273,7 @@ const LAB_PHOTO_AVATAR = `data:image/svg+xml;utf8,${encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="b" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8FB3C9"/><stop offset="1" stop-color="#3E5F73"/></linearGradient></defs><rect width="64" height="64" fill="url(#b)"/><circle cx="32" cy="25" r="11" fill="#E9C7A8"/><path d="M10 64c2-14 11-21 22-21s20 7 22 21Z" fill="#2F3B45"/></svg>',
 )}`;
 
+/** Harness rows as a host computes them, for the harness chip cases. */
 export function labHarnessRows(
   rows: Readonly<
     Record<string, 'Installed' | 'Not installed' | 'Not supported'>
@@ -284,6 +292,7 @@ export function labHarnessRows(
   }));
 }
 
+/** Slack's Claude copy, which serves Claude for the Codex copy's tile. */
 const LAB_SLACK_CLAUDE_COPY: UnifiedEntryAlternative = {
   entryId: 'lab-tile-slack-claude',
   label: 'Claude official',
@@ -302,6 +311,7 @@ const LAB_SLACK_CLAUDE_COPY: UnifiedEntryAlternative = {
   }),
 };
 
+/** The shared logo with the lab's data URIs read as remote logos. */
 function LabRemoteLogo(props: McpServerLogoProps): JSX.Element {
   return <McpServerLogo {...props} useRemoteLogo={(url) => url} />;
 }
@@ -313,6 +323,12 @@ export const LAB_MCP = {
   components: { skills: 0, mcpServers: 1, commands: 0, agents: 0 },
 } as const;
 
+/**
+ * Sergii's Customize QA (item 7): every tile case on one fixed layout. Line
+ * 1 is the name and type; line 2 the status or publisher (text only), the
+ * version for plugins only, then the harness logos; line 3 exists only for
+ * an update.
+ */
 const LAB_TILE_CASES: readonly {
   readonly label: string;
   readonly entry: UnifiedPluginEntry;
@@ -320,7 +336,9 @@ const LAB_TILE_CASES: readonly {
   readonly dimmed?: boolean;
   readonly signIn?: boolean;
   readonly update?: boolean;
+  /** A logo host other than the shared default, for remote-logo cases. */
   readonly logo?: ComponentType<McpServerLogoProps>;
+  /** The row's health line, as the host renders it. */
   readonly health?: ReactNode;
 }[] = [
   {
@@ -655,6 +673,7 @@ const LAB_TILE_CASES: readonly {
   },
 ];
 
+/** Every Customize tile case side by side, at two widths, light or dark. */
 export function CustomizeTileBenchmarkSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -734,6 +753,12 @@ const TRAIL: readonly CustomizeBreadcrumbItem[] = [
   { key: 'skill', label: 'Review changes' },
 ];
 
+/**
+ * The Customize page parts and compact MCP rows: the location trail, the
+ * capability-gated Installed state and a row's secondary-action menu.
+ * Hover and press are real pointer states here, not forced ones; point at a
+ * crumb or open a menu to see them.
+ */
 export function CustomizePartsSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

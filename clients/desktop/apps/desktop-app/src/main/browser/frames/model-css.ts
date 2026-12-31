@@ -5,9 +5,15 @@ import type {
   PageModelNode,
 } from './model-types';
 
+/**
+ * One compound of a generated selector: `tag`, `#id`, `tag#id`,
+ * `tag:nth-of-type(n)`, or `tag[data-testid="value"]` (frame owners).
+ */
 interface Compound {
   tag?: string;
+  /** The id as written in the selector, still escaped. */
   id?: string;
+  /** A test-id attribute whose value needs no escaping. */
   attribute?: { name: string; value: string };
   nth?: number;
 }
@@ -16,6 +22,7 @@ interface FrameCssIndex {
   elements: number[];
   byTag: Map<string, number[]>;
   byId: Map<string, number[]>;
+  /** Elements inside a secret select with an id, whose value is withheld. */
   unknownIds: number[];
   nthOfType: Map<number, number>;
 }
@@ -25,6 +32,10 @@ const COMPOUND =
 
 const indexes = new WeakMap<BrowserPageModel, Map<string, FrameCssIndex>>();
 
+/**
+ * Parses the selector forms the model and the preload generate: compounds
+ * joined by the child combinator. Anything else is unsupported.
+ */
 function parseGeneratedSelector(selector: string): Compound[] | undefined {
   const compounds: Compound[] = [];
   for (const part of selector.split(' > ')) {
@@ -89,6 +100,8 @@ function frameIndex(
         else push(index.byId, cssEscape(id), nodeIndex);
       }
     }
+    // `:nth-of-type` counts element siblings of the same tag, under an
+    // element, a document or a shadow root alike.
     const counts = new Map<string, number>();
     for (const childIndex of node.childIndexes) {
       const child = model.nodes[childIndex];
@@ -114,6 +127,7 @@ function matchesCompound(
   if (compound.id !== undefined) {
     const id = attributeForNode(node, 'id');
     if (id === undefined) return false;
+    // Inside a secret select the value is withheld: any id may match.
     if (!node.insideSecretSelect && cssEscape(id) !== compound.id) {
       return false;
     }
@@ -131,6 +145,13 @@ function matchesCompound(
   );
 }
 
+/**
+ * What `DOM.querySelectorAll` returns across a frame's document and every
+ * shadow root, for a selector the generators emit, as model node indexes.
+ * Undefined for any other selector, so callers can treat it as unverifiable.
+ * An element inside a secret select that has an id matches any id, since
+ * the value is withheld from the model.
+ */
 export function matchGeneratedSelector(
   model: BrowserPageModel,
   frame: PageModelFrame,
@@ -160,6 +181,8 @@ export function matchGeneratedSelector(
         break;
       }
       if (offset === 0) break;
+      // The child combinator stays inside one tree: a parent that is a
+      // document or shadow root ends the chain.
       const element = model.nodes[current];
       const parentIndex = element?.parentIndex;
       const parent =

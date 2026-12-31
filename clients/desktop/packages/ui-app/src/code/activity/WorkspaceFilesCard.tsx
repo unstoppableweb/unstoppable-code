@@ -15,9 +15,11 @@ import {
 } from './WorkspaceFilesList';
 
 export interface WorkspaceFilesCardRow extends WorkspaceFilesListRow {
+  /** The version a replacement must still find. */
   readonly versionId?: string;
 }
 
+/** One upload, kept so Try again sends it again under the same operation id. */
 export interface WorkspaceFileUpload {
   readonly file: File;
   readonly operationId: string;
@@ -27,11 +29,18 @@ export interface WorkspaceFileUpload {
 
 export interface WorkspaceFilesFailure {
   readonly message: string;
+  /** The file's saved copy is gone; its row says so instead of an error. */
   readonly gone?: boolean;
+  /** The files changed since they were read: drop Try again and read again. */
   readonly conflict?: boolean;
+  /**
+   * The write may have landed (it was sent and no answer came): read the
+   * files again and keep Try again, which resends under the same operation.
+   */
   readonly stale?: boolean;
 }
 
+/** Adding, replacing and removing files. */
 export interface WorkspaceFilesWrite {
   readonly upload: (
     upload: WorkspaceFileUpload,
@@ -40,6 +49,11 @@ export interface WorkspaceFilesWrite {
   readonly remove: (fileId: string) => Promise<void>;
 }
 
+/**
+ * The writes the card offers: the host's, only while it has
+ * `cloudWorkspaceFileWrite`. Without them the card shows no file picker,
+ * Replace, Remove or Try again.
+ */
 export function workspaceFilesCardWrite(
   capabilities: Pick<CanopyCapabilities, 'cloudWorkspaceFileWrite'>,
   write: WorkspaceFilesWrite | undefined,
@@ -51,6 +65,7 @@ export interface WorkspaceFilesCardHost {
   readonly write?: WorkspaceFilesWrite;
   readonly download?: (fileId: string, signal: AbortSignal) => Promise<void>;
   readonly describeFailure: (cause: unknown) => WorkspaceFilesFailure;
+  /** A write landed or conflicted: read the files again. */
   readonly onChanged: () => void;
   readonly onUnavailable: (fileId: string) => void;
 }
@@ -63,11 +78,19 @@ export interface WorkspaceFilesCardProps {
   readonly notice?: ReactNode;
   readonly onOpen?: (id: string) => void;
   readonly onMention?: (id: string) => void;
+  /** The host's capabilities for this project; they gate every write. */
   readonly capabilities: Pick<CanopyCapabilities, 'cloudWorkspaceFileWrite'>;
+  /** Without it the card only lists. */
   readonly host?: WorkspaceFilesCardHost;
+  /** Set to open the file picker, such as from a header's add button. */
   readonly uploadTriggerRef?: RefObject<(() => void) | null>;
 }
 
+/**
+ * A cloud project's shared workspace files with the actions its host offers
+ * (CAN-7008): the list, the file picker, Replace, Remove and an upload's Try
+ * again. The host reads the files and carries each action.
+ */
 export function WorkspaceFilesCard({
   phase,
   rows,
@@ -228,6 +251,8 @@ export function WorkspaceFilesCard({
       {...(!writable
         ? {}
         : {
+            // A replacement names the version it replaces, so a host whose
+            // rows carry none offers no Replace.
             ...(rows.every((row) => row.versionId !== undefined)
               ? {
                   onReplace: (id: string): void => {

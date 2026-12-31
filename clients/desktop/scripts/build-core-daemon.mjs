@@ -1,5 +1,77 @@
 #!/usr/bin/env node
 
+/**
+ * Builds the core daemon as a standalone executable for the host, in the
+ * shape `build:cli` produces: an esbuild CJS bundle, a Node SEA blob, and the
+ * blob injected into a copy of this Node binary at dist/core-daemon/<name>.
+ * `--targets darwin-arm64,darwin-x64` instead stages it for packaging at
+ * .cache/bin/<target>/<name> (CAN-4950), leaving dist/core-daemon untouched. A
+ * non-host target gets the matching Node from nodejs.org and a blob without a
+ * V8 code cache, which only the host architecture accepts. Signing matches
+ * the CLI's local build (ad hoc on macOS). Release signing happens inside the
+ * app bundle (CAN-3768 decision 2): scripts/mac-sign.cjs gives the staged
+ * daemon entitlements.daemon.mac.plist.
+ * Every build stages a Node-ABI node-pty beside the executable as node-pty/
+ * (CAN-5068; scripts/lib/daemon-node-pty.mjs), built from source for this
+ * Node, and scripts/smoke-daemon-node-pty.mjs probes it. The terminal host
+ * entry loads it (CAN-5088).
+ * Windows also stages the named-pipe security addon beside the executable as
+ * windows-pipe-security.node; the daemon fails closed without it. The packaged
+ * Windows smoke (C7b, CAN-3950) exercises that load. `--targets win32-x64` or
+ * `win32-arm64` (CAN-4965) stages <name>.exe, the addon and node-pty in
+ * .cache/bin/<target>, beside the process helper `build:windows-process-identity`
+ * built there; MSVC builds the addon and node-pty, so only a host of that
+ * target stages it. Release
+ * signing covers them with the existing identity; there is no new signer.
+ * `--targets linux-x64` or `linux-arm64` (CAN-4966) stages <name>, its
+ * node-pty and the W5 worker in .cache/bin/<target> on a host of that target
+ * only, since node-pty builds natively. Like the Linux CLI, its base runtime is
+ * package.json's pinned, hash-verified `cli-node` distribution, so the build
+ * Node must be that version. The app loads the owned-child addon from its CLI
+ * copy (`build:cli`), so this stages none.
+ * Every packaging target additionally carries the inert native vault addon
+ * and its build receipt; host-only development builds may omit it when its
+ * prerequisites are unavailable (CAN-5835). CAN-5853 composes present payloads
+ * through the authorized native owner; compiled absence leaves the vault unavailable.
+ * The SEA refuses NODE_OPTIONS, `--node-options` and SIGUSR1 inspector
+ * activation (CLOSED_SEA_RUNTIME); a release build must keep these options.
+ * CANOPY_BUILD_ID and CANOPY_RELEASE_FLAVOR define the daemon's own build and
+ * launcher flavor (CAN-4504 C-11; read once VA-6b wires them) and are written
+ * to <name>.identity.json for the migration-role package check. Without a
+ * build ID the daemon is a development build and never migrates.
+ * The host build also stages the code-graph runtime with build:cli's own
+ * staging (CAN-5072; scripts/lib/code-graph-runtime-staging.mjs): a real
+ * resources/code-graph/ directory and real web-tree-sitter, typescript and
+ * @typescript/old packages under node_modules/, which a SEA resolves beside its
+ * executable, without source maps and, for Linux targets, without source-map
+ * directive comments. Beside them, execution-hosts/ holds the bundled host
+ * entries the daemon runs in its execution host entry mode (CAN-5085). Every
+ * packaging target, Windows included (CAN-8013), stages the same runtime and
+ * every host entry beside its daemon, which serves terminals (CAN-5088),
+ * workflows (CAN-5086) and the code graph (CAN-5089).
+ * Every build, host or staged and of any flavor, carries the W5 commit log
+ * host (W5b, CAN-5450; CAN-5529) and stages the w5-commit-log-worker.js bundle
+ * beside the executable. The daemon composes it only for the W5 host flag,
+ * which no launcher passes. Every build also carries the operation ledger and
+ * its core.operation module (CAN-5092 S1a), composed only where the compiled
+ * ownership rows name the daemon the ledger's writer, which no build does yet.
+ * Every build also carries the core.pipeline.definition module and its host
+ * (CAN-5092 S1b) but no definitions store: the daemon composes them only
+ * where a trusted composition supplies the store and ownership rows naming
+ * the daemon the writer, which no build does.
+ * On Windows, host and win32-x64 / win32-arm64 staging builds also
+ * stage the owned-child addon beside them as core-owned-child.node, which the
+ * worker loads for confined capture reads (CAN-5530).
+ * On macOS and Linux every build also stages core-owned-child.node beside the
+ * daemon, which reads local socket peer credentials through it for the owner
+ * handover (CAN-6986): universal on macOS, the build host's architecture on
+ * Linux, and signed with the daemon in the app's signing pass.
+ * A successful host build last writes <name>.sources.json
+ * (scripts/lib/core-daemon-sources.mjs): the hashes of every bundled input,
+ * this script's own modules and the staged runtime packages, which dev runs
+ * compare to decide whether the daemon is current (GA5, CAN-5540).
+ */
+
 import { build } from 'esbuild';
 import { execFileSync } from 'node:child_process';
 import {
@@ -49,11 +121,9 @@ import {
   CODE_GRAPH_RUNTIME_MODULES,
   DAEMON_BUNDLED_PIPELINES_DIRECTORY,
   DAEMON_EXECUTION_HOST_ENTRIES,
-  DAEMON_ARCHIVE_IO_HOST_ENTRY,
   DAEMON_PIPELINE_HOST_ENTRY,
   DAEMON_SECRET_PROTECTION_FILE,
   DAEMON_SECRET_PROTECTION_MEMBERS,
-  STAGED_RUNTIME_ROOTS,
 } from '../packages/core-platform/src/execution-host/daemon-payload.ts';
 import {
   DAEMON_W5_CONFINEMENT_ADDON_FILE,
@@ -119,7 +189,6 @@ import {
 } from './lib/daemon-node-pty.mjs';
 import { bundleDaemonW5Worker } from './lib/core-daemon-w5-host.mjs';
 import { stageCodeGraphRuntime } from './lib/code-graph-runtime-staging.mjs';
-import { assertStagedCopilotSdk } from './lib/staged-runtime-subset.mjs';
 import {
   assertWin32Arm64PublishPlanSafe,
   buildWin32Arm64PublishPlan,
@@ -133,7 +202,6 @@ import {
   coreDaemonFacts,
   daemonSecureDirectoryDefines,
   coreDaemonStaticInputs,
-  readDaemonLaunchDarklyClientSideId,
 } from './lib/dev-core-daemon.mjs';
 import {
   filesUnder,
@@ -143,8 +211,11 @@ import {
   writeSourcesRecord,
 } from './lib/core-daemon-sources.mjs';
 
+// Inputs changed at or after this instant may be either version in the build.
 const startedAtMs = Date.now();
 
+// This Node generates the blob and becomes the daemon's runtime, so its
+// version is the artifact's.
 assertClosedSeaNode(process.version);
 
 const WINDOWS_STAGING_TARGETS = new Set(['win32-x64', 'win32-arm64']);
@@ -175,6 +246,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const rootPackage = createRequire(import.meta.url)(join(root, 'package.json'));
 const brand = loadBrand(process.env.CANOPY_BRAND ?? 'canopy');
 const identity = daemonBuildIdentity({ brand, version: rootPackage.version });
+// Never let a test-enabled daemon become the development/production binary.
 const outDir = join(
   root,
   ...(stagingTargets
@@ -202,6 +274,7 @@ for (const linuxTarget of linuxStagingTargets)
     throw new Error(
       `The ${linuxTarget} core daemon stages only on a ${linuxTarget} host, which builds its node-pty natively; this host is ${target}.`,
     );
+// The pinned runtime also generates the blob, so the code cache matches it.
 const linuxDistribution =
   linuxStagingTargets.length > 0
     ? getLinuxNodeDistribution(rootPackage, target)
@@ -338,6 +411,7 @@ if (buildsWin32Arm64) {
   }
 }
 
+// The staged daemon runs beside it; fail before bundling when it is stale.
 if (stagesWindows) {
   const windowsArch = windowsStagingTarget.slice('win32-'.length);
   try {
@@ -351,11 +425,16 @@ if (stagesWindows) {
 }
 
 const exePath = join(outDir, executableName(daemonName(brand), target));
+/**
+ * CAN-6986: whether this host's POSIX owned-child addon runs on `target`: the
+ * Darwin build is universal, the Linux one matches the build host.
+ */
 const ownedChildFits = (target) =>
   process.platform === 'darwin'
     ? target.startsWith('darwin-')
     : process.platform === 'linux' && target === `linux-${process.arch}`;
 
+/** Copies the owned-child addon beside a daemon; Linux packages need 0644. */
 function stageOwnedChild(addon, destination) {
   const staged = join(destination, DAEMON_W5_CONFINEMENT_ADDON_FILE);
   cpSync(addon, staged);
@@ -389,6 +468,8 @@ let arm64RenderedPipelinesSnapshot = null;
 let arm64RenderedSkillsSnapshot = null;
 let arm64PublishPlan = null;
 if (buildsWin32Arm64) {
+  // Validate bundled pipelines + skills and verify the whole publish plan's
+  // destination kinds BEFORE any persistent write (including .cache/cli/node).
   console.log('Staging the bundled pipeline definitions…');
   const renderedTemp = mkdtempSync(join(tmpdir(), 'core-daemon-pipelines-'));
   try {
@@ -442,6 +523,10 @@ if (buildsWin32Arm64) {
   mkdirSync(outDir, { recursive: true });
   clearSecretProtection(outDir);
   clearSecretProtection(join(outDir, 'native'));
+  // A failed build must not leave the previous build's identity behind, nor a
+  // previously staged daemon or addon for verification to accept. Packaging
+  // copies the whole staging directory, so every brand's daemon goes: one bundle
+  // ships one.
   rmSync(daemonIdentityPath(exePath), { force: true });
   rmSync(sourcesRecordPath(exePath), { force: true });
   for (const stagingTarget of stagingTargets ?? []) {
@@ -482,38 +567,7 @@ const bundlePath = join(buildDir, 'main.bundle.js');
 const blobPath = join(buildDir, 'sea-prep.blob');
 const workerPath = join(buildDir, DAEMON_W5_WORKER_FILE);
 
-const PRELUDE_MAX_BYTES = 128 * 1024;
-
-function assertNoUmdInputs({ metafile }) {
-  const umd = Object.keys(metafile.inputs).filter((input) =>
-    input.split(/[\\/]/).includes('umd'),
-  );
-  if (umd.length > 0)
-    throw new Error(
-      `The daemon bundle includes UMD files, which cannot load there: ${umd.slice(0, 5).join(', ')}`,
-    );
-}
-
-function assertPreludeIsSmall(name, { metafile, outputFiles }) {
-  const service = Object.keys(metafile.inputs)
-    .map((input) => input.replaceAll('\\', '/'))
-    .filter(
-      (input) =>
-        input.endsWith('apps/core-daemon/src/main.ts') ||
-        input.includes('packages/protocol/src/canopy-core/'),
-    );
-  if (service.length > 0)
-    throw new Error(
-      `The ${name} prelude includes the daemon service: ${service.slice(0, 5).join(', ')}`,
-    );
-  const bytes = Buffer.byteLength(outputFiles[0].text);
-  if (bytes > PRELUDE_MAX_BYTES)
-    throw new Error(
-      `The ${name} prelude is ${bytes} bytes; the limit is ${PRELUDE_MAX_BYTES}.`,
-    );
-  console.log(`Prelude ${name}: ${bytes} bytes`);
-}
-
+// Bundled inputs, resolved from esbuild's working directory.
 const bundledInputs = [];
 const recordInputs = (result) =>
   bundledInputs.push(...metafileInputs(result.metafile, process.cwd()));
@@ -558,6 +612,7 @@ try {
   });
 
   console.log('Bundling core daemon with esbuild…');
+  // Ship the fixed worker in the SEA. Only workerData contains document text.
   const memoryMerge = await build({
     entryPoints: [
       join(root, 'apps/core-daemon/src/memory-sync-merge-worker.ts'),
@@ -571,30 +626,10 @@ try {
     metafile: true,
   });
   recordInputs(memoryMerge);
-  const chatLearning = await build({
-    entryPoints: [join(root, 'apps/core-daemon/src/chat-learning-worker.ts')],
-    bundle: true,
-    platform: 'node',
-    target: 'node24',
-    format: 'cjs',
-    minify: true,
-    write: false,
-    metafile: true,
-  });
-  recordInputs(chatLearning);
-  const transcriptMasking = await build({
-    entryPoints: [
-      join(root, 'apps/core-daemon/src/transcript-masking-worker.ts'),
-    ],
-    bundle: true,
-    platform: 'node',
-    target: 'node24',
-    format: 'cjs',
-    minify: true,
-    write: false,
-    metafile: true,
-  });
-  recordInputs(transcriptMasking);
+  // CAN-9911: the Codex compat build worker, embedded the same way; only
+  // workerData carries the build's paths and names. Its build writes
+  // BRAND.displayName into the copy's manifest, so it reads the brand being
+  // built, as the main bundle does (CAN-7973).
   const codexCompatBuild = await build({
     entryPoints: [
       join(root, 'apps/core-daemon/src/codex-compat-build-worker.ts'),
@@ -611,74 +646,6 @@ try {
     ),
   });
   recordInputs(codexCompatBuild);
-  const externalStoreRead = await build({
-    entryPoints: [
-      join(
-        root,
-        'packages/core-runtime/src/node/external-projects/store-read-worker.ts',
-      ),
-    ],
-    bundle: true,
-    platform: 'node',
-    target: 'node24',
-    format: 'cjs',
-    minify: true,
-    write: false,
-    metafile: true,
-  });
-  recordInputs(externalStoreRead);
-  const openCodeSchemaWorker = await build({
-    entryPoints: [
-      join(
-        root,
-        'packages/desktop-shared/src/node/opencode/schema-validation-worker.ts',
-      ),
-    ],
-    bundle: true,
-    platform: 'node',
-    target: 'node24',
-    format: 'cjs',
-    minify: true,
-    write: false,
-    metafile: true,
-  });
-  recordInputs(openCodeSchemaWorker);
-  const hostPrelude = await build({
-    entryPoints: [join(root, 'apps', 'core-daemon', 'src', 'host-prelude.ts')],
-    bundle: true,
-    platform: 'node',
-    target: 'node24',
-    format: 'iife',
-    minify: true,
-    write: false,
-    external: ['node:*'],
-    metafile: true,
-  });
-  recordInputs(hostPrelude);
-  assertPreludeIsSmall('host', hostPrelude);
-  const identityDefines = {
-    __CANOPY_COMPILED_RUNTIME__: 'true',
-    __CANOPY_DAEMON_BUILD_BRAND_ID__: JSON.stringify(brand.id),
-    ...daemonSecureDirectoryDefines({ brand }),
-    ...daemonIdentityDefines(identity),
-  };
-  const servicePrelude = await build({
-    entryPoints: [
-      join(root, 'apps', 'core-daemon', 'src', 'service-prelude.ts'),
-    ],
-    bundle: true,
-    platform: 'node',
-    target: 'node24',
-    format: 'iife',
-    globalName: '__canopyServicePrelude',
-    minify: true,
-    write: false,
-    external: ['node:*'],
-    metafile: true,
-    define: identityDefines,
-  });
-  recordInputs(servicePrelude);
-  assertPreludeIsSmall('service', servicePrelude);
   const mainBuild = await build({
     entryPoints: [join(root, 'apps', 'core-daemon', 'src', 'main.ts')],
     bundle: true,
@@ -689,87 +656,66 @@ try {
     outfile: bundlePath,
     external: ['node:*'],
     metafile: true,
+    // CAN-9909 8a-H: the daemon serves its agent host in process, and that
+    // host's helper runner loads the Claude SDK, an ES module that reads
+    // import.meta.url when it loads; this CommonJS bundle gives it the
+    // bundle's own URL.
     banner: {
-      js: [
-        'var __canopyDaemonImportMetaUrl = require("node:url").pathToFileURL(__filename).href;',
-        'if (process.argv[2]?.startsWith("--canopy-execution-host=")) {',
-        hostPrelude.outputFiles[0].text,
-        'return;',
-        '}',
-        'const __canopyDaemon = (function (__CANOPY_DAEMON_SERVICE_WAIT__, __CANOPY_DAEMON_EXIT_RECORD__) {;',
-      ].join('\n'),
+      js: 'var __canopyDaemonImportMetaUrl = require("node:url").pathToFileURL(__filename).href;',
     },
-    footer: {
-      js: [
-        '});',
-        'if (process.argv.includes("--lifetime")) {',
-        servicePrelude.outputFiles[0].text,
-        'void __canopyServicePrelude.startService(__canopyDaemon);',
-        '} else __canopyDaemon();',
-      ].join('\n'),
-    },
-    alias: {
-      ...coreDaemonBrandAlias(root, brand.id, (id) =>
-        prepareBrand(id, { log: false }),
-      ),
-      'jsonc-parser': createRequire(import.meta.url).resolve(
-        'jsonc-parser/lib/esm/main.js',
-      ),
-    },
+    // CAN-7973: the canopy.json filler reads the brand being built.
+    alias: coreDaemonBrandAlias(root, brand.id, (id) =>
+      prepareBrand(id, { log: false }),
+    ),
     define: {
       __MEMORY_SYNC_MERGE_WORKER__: JSON.stringify(
         memoryMerge.outputFiles[0].text,
       ),
-      __CHAT_LEARNING_WORKER__: JSON.stringify(
-        chatLearning.outputFiles[0].text,
-      ),
-      __TRANSCRIPT_MASKING_WORKER__: JSON.stringify(
-        transcriptMasking.outputFiles[0].text,
-      ),
       __CODEX_COMPAT_BUILD_WORKER__: JSON.stringify(
         codexCompatBuild.outputFiles[0].text,
       ),
-      __EXTERNAL_PROJECT_STORE_READ_WORKER__: JSON.stringify(
-        externalStoreRead.outputFiles[0].text,
-      ),
-      __CANOPY_OPENCODE_SCHEMA_WORKER_SOURCE__: JSON.stringify(
-        openCodeSchemaWorker.outputFiles[0].text,
-      ),
       'import.meta.url': '__canopyDaemonImportMetaUrl',
-      ...identityDefines,
+      __CANOPY_COMPILED_RUNTIME__: 'true',
+      // CAN-6997: the Cloud account E2E composition also needs its runtime
+      // opt-in; production selection stays off.
       __CANOPY_E2E__: JSON.stringify(process.env.CANOPY_E2E_BUILD === '1'),
+      // CAN-9907: the egress-guarded build profile, as pipelineHostDefines()
+      // and the app pass it; only apps/core-daemon/src/egress-policy.ts reads
+      // it (check:local-only-egress).
       __CANOPY_LOCAL_ONLY__: JSON.stringify(readLocalOnlyBuildEnv(process.env)),
       __CANOPY_SELF_HOST__: JSON.stringify(readSelfHostBuildEnv(process.env)),
       __CANOPY_NATIVE_ARTIFACT_CATALOG__: JSON.stringify(
         encodeNativeVaultCatalog(nativeCatalog),
       ),
+      // The app's __CANOPY_APP_VERSION__ expression, so each release
+      // candidate's daemon and app report the same build (CAN-4729).
       __CANOPY_DAEMON_BUILD_VERSION__: JSON.stringify(
         canopyBuildVersion(process.env, rootPackage.version),
       ),
+      __CANOPY_DAEMON_BUILD_BRAND_ID__: JSON.stringify(brand.id),
       __CANOPY_DAEMON_BUILD_BRAND_DISPLAY_NAME__: JSON.stringify(
         brand.displayName,
       ),
-      __CANOPY_DAEMON_BUILD_CALLBACK_PAGE_STYLE__: JSON.stringify({
-        logoSvg: readFileSync(brand.__paths.logoSvg, 'utf8'),
-        light: brand.theme.default.light,
-        dark: brand.theme.default.dark,
-      }),
       __CANOPY_DAEMON_BUILD_BRAND_TOOL_NAMESPACE__: JSON.stringify(
         brand.tools.namespace,
       ),
+      // CAN-9907: the repository core.integration.sourceRepository.star stars.
       __CANOPY_DAEMON_BUILD_SOURCE_REPOSITORY_URL__: JSON.stringify(
         brand.web.marketing?.sourceRepository?.url ?? null,
       ),
+      ...daemonSecureDirectoryDefines({ brand }),
       __CANOPY_DAEMON_BUILD_COWORK_DIR_NAME__: JSON.stringify(
         brand.storage.projectConfigDirNames[0],
       ),
+      // CAN-9910 S1: project discovery scans each folder's pipelines.
       __CANOPY_DAEMON_BUILD_PROJECT_CONFIG_DIR_NAMES__: JSON.stringify(
         brand.storage.projectConfigDirNames,
       ),
-      __CANOPY_DAEMON_BUILD_CLI_NAME__: JSON.stringify(brand.cliName),
       __CANOPY_DAEMON_BUILD_TOOLS_NAMESPACE__: JSON.stringify(
         brand.tools.namespace,
       ),
+      // CAN-6997: the Cloud the account services verify keys against; null in
+      // a local-only build or when no base URL is configured.
       __CANOPY_DAEMON_CLOUD_ENDPOINT__: JSON.stringify(
         readCloudBaseUrlForBundle(process.env)
           ? {
@@ -779,6 +725,9 @@ try {
             }
           : null,
       ),
+      // CAN-6997: an E2E build only may re-point the daemon's Cloud at launch,
+      // as the app does with CANOPY_E2E_CLOUD_BASE_URL; other builds define
+      // null, so the branch and the variable name are eliminated.
       __CANOPY_DAEMON_E2E_CLOUD__: JSON.stringify(
         process.env.CANOPY_E2E_BUILD === '1'
           ? {
@@ -787,12 +736,8 @@ try {
             }
           : null,
       ),
-      __CANOPY_GOOGLE_OAUTH_CLIENT_SECRET__: JSON.stringify(
-        process.env.CANOPY_GOOGLE_OAUTH_CLIENT_SECRET?.trim() ?? '',
-      ),
-      __CANOPY_DAEMON_LAUNCHDARKLY_CLIENT_SIDE_ID__: JSON.stringify(
-        readDaemonLaunchDarklyClientSideId(process.env),
-      ),
+      // CAN-9909: pinned provider runtime artifacts and Ollama build gate for
+      // native `worker.agent.provider.platform.get` in the SEA daemon bundle.
       __CANOPY_CURSOR_CLI__: JSON.stringify(
         rootPackage['cursor-cli'] ?? { version: 'unknown', artifacts: {} },
       ),
@@ -805,9 +750,6 @@ try {
       __CANOPY_ANTIGRAVITY_CLI__: JSON.stringify(
         rootPackage['antigravity-cli'] ?? { version: 'unknown', artifacts: {} },
       ),
-      __CANOPY_CLIPROXYAPI__: JSON.stringify(
-        rootPackage.cliproxyapi ?? { version: 'unknown', artifacts: {} },
-      ),
       __CANOPY_OLLAMA_ENABLED__: JSON.stringify(
         process.env.CANOPY_OLLAMA_ENABLED === undefined
           ? true
@@ -815,9 +757,9 @@ try {
               process.env.CANOPY_OLLAMA_ENABLED.trim().toLowerCase(),
             ),
       ),
+      ...daemonIdentityDefines(identity),
     },
   });
-  assertNoUmdInputs(mainBuild);
   recordInputs(mainBuild);
   console.log('Bundling the W5 commit log worker…');
   recordInputs(await bundleDaemonW5Worker({ root, outfile: workerPath }));
@@ -839,6 +781,8 @@ try {
     ...(hostBaseNode && { nodeBinaryPath: hostBaseNode }),
     cwd: root,
   });
+  // V8 rejects a code cache from another architecture and warns on stderr at
+  // every launch, so a cross-built daemon gets a blob without one.
   const portableBlobPath = join(buildDir, 'sea-prep.portable.blob');
   if (stagingTargets?.some((stagingTarget) => stagingTarget !== target)) {
     console.log('Generating portable SEA blob for cross-built targets…');
@@ -852,6 +796,12 @@ try {
     });
   }
 
+  /**
+   * The bundled pipeline definitions the dormant definitions host reads
+   * (CAN-5092), rendered with the brand's tokens from the current sources
+   * on every build, never from a brand cache. They are platform-neutral, so
+   * every target stages them.
+   */
   function stageDaemonPipelineDefinitions(targetDir, platformTarget = target) {
     console.log('Staging the bundled pipeline definitions…');
     const rendered = mkdtempSync(join(tmpdir(), 'core-daemon-pipelines-'));
@@ -868,6 +818,12 @@ try {
     }
   }
 
+  /**
+   * The bundled skills the daemon's skill list reads (CAN-4483), rendered
+   * with the brand's tokens from the current sources the way the desktop's
+   * own resources are, so the two trees match. Platform-neutral: every
+   * target stages them.
+   */
   function stageDaemonSkillsTree(targetDir) {
     console.log('Staging the bundled skills…');
     const rendered = mkdtempSync(join(tmpdir(), 'core-daemon-skills-'));
@@ -896,9 +852,16 @@ try {
         throw new Error(
           `The staged code-graph runtime is missing ${required}.`,
         );
-    assertStagedCopilotSdk(targetDir, 'The staged Copilot SDK is incomplete');
   }
 
+  // Each entry is its own CJS bundle, loaded by the execution host shell on a
+  // worker thread. The graph runtime packages stay external and resolve from
+  // the staged node_modules/.
+  /**
+   * The keys and values scripts/build-cli.mjs defines, so the execution
+   * engine's executor builds in the pipeline host as it does in the CLI
+   * (CAN-5086).
+   */
   function pipelineHostDefines() {
     return {
       __CANOPY_COMPILED_RUNTIME__: 'true',
@@ -915,6 +878,7 @@ try {
       __CANOPY_CLOUD_BASE_URL__: JSON.stringify(
         readCloudBaseUrlForBundle(process.env),
       ),
+      // Same parser as electron.vite.config.ts and build-cli.mjs.
       __CANOPY_LOCAL_ONLY__: JSON.stringify(readLocalOnlyBuildEnv(process.env)),
       __CANOPY_SELF_HOST__: JSON.stringify(readSelfHostBuildEnv(process.env)),
       __CANOPY_RELEASE_FLAVOR__: JSON.stringify(
@@ -929,11 +893,6 @@ try {
       __CANOPY_LINEAR_API_BASE_URL__:
         process.env.CANOPY_E2E_BUILD === '1'
           ? (JSON.stringify(process.env.CANOPY_LINEAR_API_BASE_URL) ??
-            'undefined')
-          : 'undefined',
-      __CANOPY_JIRA_API_BASE_URL__:
-        process.env.CANOPY_E2E_BUILD === '1'
-          ? (JSON.stringify(process.env.CANOPY_JIRA_API_BASE_URL) ??
             'undefined')
           : 'undefined',
       __CANOPY_CURSOR_CLI__: JSON.stringify(
@@ -960,11 +919,6 @@ try {
     console.log('Bundling execution host entries…');
     for (const name of names) {
       const pipelineHost = name === DAEMON_PIPELINE_HOST_ENTRY;
-      const engineHost = pipelineHost
-        ? 'pipelines'
-        : name === DAEMON_ARCHIVE_IO_HOST_ENTRY
-          ? 'archive'
-          : null;
       const brandModule = join(
         root,
         '.cache',
@@ -972,18 +926,18 @@ try {
         brand.id,
         'desktop-brand.ts',
       );
-      if (engineHost && !existsSync(brandModule))
+      if (pipelineHost && !existsSync(brandModule))
         prepareBrand(brand.id, { log: false });
       const hostBuild = await build({
         entryPoints: [
-          engineHost
+          pipelineHost
             ? join(
                 root,
                 'packages',
                 'execution-engine',
                 'src',
                 'node',
-                engineHost,
+                'pipelines',
                 'daemon-host',
                 'entry.ts',
               )
@@ -1012,7 +966,7 @@ try {
             'src',
           ),
           '@canopy/code-graph': join(root, 'packages', 'code-graph', 'src'),
-          ...(engineHost && {
+          ...(pipelineHost && {
             '@canopy/execution-engine': join(
               root,
               'packages',
@@ -1020,13 +974,15 @@ try {
               'src',
             ),
           }),
-          ...(engineHost && { '@canopy/brand/current': brandModule }),
+          ...(pipelineHost && { '@canopy/brand/current': brandModule }),
         },
-        ...(engineHost && {
+        ...(pipelineHost && {
           tsconfig: join(root, 'tsconfig.base.json'),
         }),
         ...(pipelineHost && { define: pipelineHostDefines() }),
       });
+      // The host builds from the execution engine alone (CAN-6173): a
+      // desktop-shared module in its bundle is a boundary regression.
       const desktopShared = Object.keys(hostBuild.metafile.inputs).filter(
         (input) => input.split(/[\\/]/).includes('desktop-shared'),
       );
@@ -1045,9 +1001,14 @@ try {
     );
   }
 
-  const arm64CodeGraphSubtrees = STAGED_RUNTIME_ROOTS;
+  const arm64CodeGraphSubtrees = [
+    'resources/code-graph',
+    ...CODE_GRAPH_RUNTIME_MODULES.map((mod) => `node_modules/${mod}`),
+  ];
 
   if (stagingTargets) {
+    // Built before the daemon and staged after it, so a failed build of either
+    // stages neither.
     const workingWinDir = windowsStagingTarget
       ? isWin32Arm64Staging
         ? arm64PayloadDir
@@ -1065,6 +1026,7 @@ try {
       console.log('Building the W5 confinement addon…');
       buildOwnedChild({ out: workingConfinementAddon });
     }
+    // CAN-6986: one POSIX owned-child build, copied beside each daemon it fits.
     const posixOwnedChild =
       process.platform !== 'win32' &&
       stagingTargets.some((staged) => ownedChildFits(staged))
@@ -1076,6 +1038,9 @@ try {
             ),
           })
         : null;
+    // CAN-9055 B1: the daemon loads the peer-identity addon beside itself
+    // (main.ts) and desktop main reads its cdhash through it. One universal
+    // Darwin build, copied beside each staged macOS daemon.
     const darwinPeerIdentity =
       process.platform === 'darwin' &&
       stagingTargets.some((staged) => staged.startsWith('darwin-'))
@@ -1105,6 +1070,9 @@ try {
         ? join(arm64PayloadDir, daemonFile)
         : join(outDir, stagingTarget, daemonFile);
       if (!isArm64Target) {
+        // Built under its own name outside the packaged directory, then moved:
+        // an interrupted build must not leave a plain Node binary (or a partial
+        // file) where verification or packaging would pick it up.
         mkdirSync(dirname(workingPath), { recursive: true });
         mkdirSync(dirname(stagedPath), { recursive: true });
       }
@@ -1115,6 +1083,8 @@ try {
         blobPath: stagingTarget === target ? blobPath : portableBlobPath,
         cwd: root,
       });
+      // Before the daemon moves in: a staged daemon always has its node-pty
+      // and W5 worker.
       stageDaemonNodePty({
         root,
         target: stagingTarget,
@@ -1130,6 +1100,8 @@ try {
         stageDaemonPipelineDefinitions(stageTargetDir, stagingTarget);
         stageDaemonSkillsTree(stageTargetDir);
       }
+      // Every OS serves terminals, workflows and the code graph from these
+      // hosts (CAN-5088, CAN-5086, CAN-5089; Windows CAN-5091, CAN-8013).
       stageDaemonCodeGraphRuntime(stageTargetDir, stagingTarget);
       await stageExecutionHostEntries(stageTargetDir);
       stageSecretProtection({
@@ -1263,6 +1235,8 @@ try {
     writeIdentity(hostExe);
     if (secretProtection)
       assertFinalNativeVaultBytes({ daemonPath: hostExe, target });
+    // A dev host without the addon's toolchain still gets a daemon; it then
+    // composes no owner handover, so a reopened app fails closed (CAN-6986).
     if (process.platform !== 'win32') {
       try {
         const addon = buildOwnedChild({
@@ -1394,19 +1368,19 @@ try {
 
   if (!stagingTargets) {
     const hostFile = executableName(daemonName(brand), target);
-    const runtimeCompanions = (
-      isWin32Arm64Host ? arm64RuntimeSubtrees : STAGED_RUNTIME_ROOTS
-    ).flatMap((subtree) =>
-      walkOwnedReleaseTree(
-        join(outDir, ...subtree.split('/')),
-        'stage-dir',
-        '',
-        { anchorRoot: root, label: `${target} ${subtree}` },
-      )
-        .files.filter((e) => basename(e.fullPath) !== '.DS_Store')
-        .map((e) => e.fullPath)
-        .sort(),
-    );
+    const arm64RuntimeCompanions = isWin32Arm64Host
+      ? arm64RuntimeSubtrees.flatMap((subtree) =>
+          walkOwnedReleaseTree(
+            join(outDir, ...subtree.split('/')),
+            'stage-dir',
+            '',
+            { anchorRoot: root, label: `win32-arm64 ${subtree}` },
+          )
+            .files.filter((e) => basename(e.fullPath) !== '.DS_Store')
+            .map((e) => e.fullPath)
+            .sort(),
+        )
+      : [];
     const record = writeSourcesRecord({
       root,
       artifactPath: exePath,
@@ -1424,6 +1398,7 @@ try {
           platform: process.platform,
           arch: process.arch,
         }),
+        // CAN-9909: the provider runtime pins baked into the bundle.
         join(root, 'package.json'),
       ],
       inputDirectories: [
@@ -1451,7 +1426,7 @@ try {
               `${hostFile}.identity.json`,
             ].map((name) => join(outDir, name))
           : []),
-        ...runtimeCompanions,
+        ...arm64RuntimeCompanions,
       ],
       startedAtMs,
     });

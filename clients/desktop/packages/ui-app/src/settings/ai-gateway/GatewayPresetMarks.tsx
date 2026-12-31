@@ -9,14 +9,22 @@ import {
   type AiGatewayPresetId,
 } from '@canopy/protocol/model-gateway/presets';
 
+/** Every preset fits inline up to this many; beyond it the rest fold away. */
 const MAX_INLINE_PRESETS = 6;
 const SHOWN_WHEN_FOLDED = 5;
 
 export interface GatewayPresetMarksProps {
+  /** Open setup at this preset's key step. */
   readonly onPick: (presetId: AiGatewayPresetId) => void;
+  /** Open the full chooser; reached only when presets fold away. */
   readonly onMore: () => void;
 }
 
+/**
+ * The well-known gateways as muted marks beside an AI gateway link, so the
+ * term reads by example. Each mark is its own control: its name shows in a
+ * tooltip on hover and keyboard focus, and picking it skips the chooser.
+ */
 export function GatewayPresetMarks({
   onPick,
   onMore,
@@ -41,6 +49,7 @@ export function GatewayPresetMarks({
             data-testid={`ai-gateway-preset-mark-${preset.id}`}
             onClick={() => onPick(preset.id)}
           >
+            {/* Every gateway mark is monochrome in the button's ink. */}
             <ModelProviderIcon
               provider={preset.id}
               size="sm"

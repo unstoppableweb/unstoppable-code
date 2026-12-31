@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { BrowserWindow } from 'electron';
 import {
   buildSessionKey,
@@ -32,67 +32,40 @@ import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { sendToWindow } from '../lib/window-send';
 import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
 import type { DaemonPipelineOwnerAnswer } from '../pipelines/daemon-pipeline-owner';
-import {
-  getChatQueueService,
-  isMainChatQueueAdmitted,
-} from '../services/chat-queue-service';
+import { getChatQueueService } from '../services/chat-queue-service';
+
+/*
+ * CAN-9908: Electron main's answers to core-daemon's `chat.set_model` hooks
+ * (`owner.chat.modelChange.{prepare,apply}`, scope `core:chat-model-change`).
+ *
+ * - `prepare`: checks any registered live pairing/publication guard
+ *   (`publishGuardId`), checks whether the chat has an active turn or native
+ *   work, and resolves main's model-harness assignment rules before
+ *   core-daemon commits.
+ * - `apply`: runs main's post-commit effects (queued hook-chat model update,
+ *   live provider session update or recycle, restart hold refresh, and
+ *   standalone metadata push) exactly once after an `applied` commit.
+ */
 
 export interface ChatModelChangePublishGuardEntry {
   readonly canCommit?: () => boolean;
   readonly getWindow?: () => BrowserWindow | null;
 }
 
-const publishGuards = new Map<string, Set<ChatModelChangePublishGuardEntry>>();
+const publishGuards = new Map<string, ChatModelChangePublishGuardEntry>();
 
-function publishGuardOf(
-  id: string,
-):
-  | (ChatModelChangePublishGuardEntry & { readonly paired: boolean })
-  | undefined {
-  const entries = Array.from(publishGuards.get(id) ?? []);
-  if (entries.length === 0) return undefined;
-  const checks = entries.flatMap(({ canCommit }) =>
-    canCommit ? [canCommit] : [],
-  );
-  const getWindow = entries
-    .map((entry) => entry.getWindow)
-    .reverse()
-    .find((each) => each !== undefined);
-  return {
-    ...(checks.length > 0 && {
-      canCommit: (): boolean => checks.every((check) => check()),
-    }),
-    ...(getWindow && { getWindow }),
-    paired: checks.length > 0,
-  };
-}
-
+/** Registers a live guard/window handle for one in-flight `chat.set_model` commit. */
 export function registerChatModelChangePublishGuard(
   entry: ChatModelChangePublishGuardEntry,
-  key?: readonly string[],
 ): { readonly id: string; dispose(): void } {
-  const id = `mc-guard-${
-    key === undefined
-      ? randomUUID()
-      : createHash('sha256').update(JSON.stringify(key)).digest('hex')
-  }`;
-  const registered: ChatModelChangePublishGuardEntry = { ...entry };
-  const running =
-    publishGuards.get(id) ?? new Set<ChatModelChangePublishGuardEntry>();
-  running.add(registered);
-  publishGuards.set(id, running);
+  const id = `mc-guard-${randomUUID()}`;
+  publishGuards.set(id, entry);
   return {
     id,
     dispose: (): void => {
-      running.delete(registered);
-      if (running.size === 0 && publishGuards.get(id) === running)
-        publishGuards.delete(id);
+      publishGuards.delete(id);
     },
   };
-}
-
-export function chatModelChangePublishGuardIsPaired(id: string): boolean {
-  return publishGuardOf(id)?.paired ?? true;
 }
 
 export interface ChatModelChangeOwnerPrepareInput {
@@ -108,7 +81,6 @@ export interface ChatModelChangeOwnerPrepareInput {
   readonly currentHarnessExplicitlyChosen?: boolean;
   readonly legacyCodexEffort?: boolean;
   readonly publishGuardId?: string;
-  readonly ask?: 'paired';
 }
 
 export interface ChatModelChangeOwnerPrepareOutput {
@@ -121,7 +93,6 @@ export interface ChatModelChangeOwnerPrepareOutput {
   readonly supportsHarnessChoice: boolean;
   readonly isNativeOpenCodeCurrent: boolean;
   readonly isNativeOpenCodeNext: boolean;
-  readonly paired?: boolean;
 }
 
 export interface ChatModelChangeOwnerApplyInput {
@@ -183,10 +154,10 @@ function resolveStandaloneChatProjectId(
 export function createElectronChatModelChangeOwnerHost(
   options: { readonly getWindow?: () => BrowserWindow | null } = {},
 ): ChatModelChangeOwnerHost {
-  const host: ChatModelChangeOwnerHost = {
+  return {
     prepare: (input) => {
       if (input.publishGuardId !== undefined) {
-        const guard = publishGuardOf(input.publishGuardId);
+        const guard = publishGuards.get(input.publishGuardId);
         if (!guard || (guard.canCommit && !guard.canCommit())) {
           return Promise.resolve({
             allowed: false,
@@ -272,6 +243,9 @@ export function createElectronChatModelChangeOwnerHost(
     apply: async (input) => {
       const { projectId, worktreeId, chatId, model, providerType } = input;
       if (model !== null) {
+        // Loaded on first apply: a static import of lib/hook-chat puts this
+        // file (reached from desktop-runtime) into an init cycle through
+        // canopy-tools that leaves PIPELINE_AGENT_ACTION_TOOL_KEYS uninitialized.
         const { updateQueuedHookChatModel } = await import('../lib/hook-chat');
         await updateQueuedHookChatModel({
           projectId,
@@ -317,12 +291,11 @@ export function createElectronChatModelChangeOwnerHost(
           }
         }
       }
-      if (isMainChatQueueAdmitted())
-        getChatQueueService().refreshRestartHold({
-          projectId,
-          worktreeId,
-          chatId,
-        });
+      getChatQueueService().refreshRestartHold({
+        projectId,
+        worktreeId,
+        chatId,
+      });
       const standaloneChatProjectId = resolveStandaloneChatProjectId(
         projectId,
         worktreeId,
@@ -330,7 +303,7 @@ export function createElectronChatModelChangeOwnerHost(
       if (standaloneChatProjectId) {
         const guardEntry =
           input.publishGuardId !== undefined
-            ? publishGuardOf(input.publishGuardId)
+            ? publishGuards.get(input.publishGuardId)
             : undefined;
         const win = guardEntry?.getWindow?.() ?? options.getWindow?.() ?? null;
         if (win) {
@@ -342,18 +315,6 @@ export function createElectronChatModelChangeOwnerHost(
         }
       }
       return true;
-    },
-  };
-  return {
-    ...host,
-    prepare: async (input) => {
-      const prepared = await host.prepare(input);
-      return input.ask !== 'paired' || input.publishGuardId === undefined
-        ? prepared
-        : {
-            ...prepared,
-            paired: chatModelChangePublishGuardIsPaired(input.publishGuardId),
-          };
     },
   };
 }
@@ -371,6 +332,8 @@ const UNHANDLED: DaemonPipelineOwnerAnswer = {
   },
 };
 
+// The owner registry is process-wide and accepts a repeat registration
+// only when it receives the same function, even across desktop runtimes.
 const electronModelChangeHost = createElectronChatModelChangeOwnerHost();
 
 export function answerElectronChatModelChangeOwnerRequest(

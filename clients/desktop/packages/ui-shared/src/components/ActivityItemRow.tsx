@@ -22,6 +22,7 @@ function actionTrackCount(content: ReactNode): number {
   }, 0);
 }
 
+/** Shared configured-item row used by Scripts and Plugins activity sections. */
 export function ActivityItemRow({
   label,
   labelTitle,
@@ -34,6 +35,7 @@ export function ActivityItemRow({
   labelTitle?: string;
   icon?: ReactNode;
   children?: ReactNode;
+  /** Optional metadata below the label, extending through the action space. */
   secondaryContent?: ReactNode;
   dataTestId?: string;
 }): JSX.Element {

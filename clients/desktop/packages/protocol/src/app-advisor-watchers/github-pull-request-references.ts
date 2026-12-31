@@ -36,6 +36,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+// The URL parser silently strips tab, CR and LF anywhere in its input, which
+// would canonicalize a malformed host or number into a valid target.
 function hasControlCharacter(value: string): boolean {
   return Array.from(value).some((character) => {
     const codePoint = character.charCodeAt(0);
@@ -45,6 +47,11 @@ function hasControlCharacter(value: string): boolean {
 
 const DOT_SEGMENT = /^(?:\.|%2e){1,2}$/i;
 
+/**
+ * Reject URL syntax the parser would silently canonicalize into a different,
+ * valid-looking URL: an explicit (even default) port, backslashes, and dot
+ * segments, including percent-encoded ones.
+ */
 function nonCanonicalUrlFailure(value: string): ReferenceFailure | null {
   const match = value.match(/^[a-z][a-z\d+.-]*:\/\/([^/?#\\]*)([^?#]*)/i);
   if (!match) return null;
@@ -109,6 +116,11 @@ function resolveItem(
     : failure('repository_required', REPOSITORY_REQUIRED_MESSAGE);
 }
 
+/**
+ * Validate and canonicalize pull request items in request order. A numbered
+ * item without its own repository falls back to `repository`, then to the
+ * single `repositoryCandidates` entry when exactly one is known.
+ */
 export function normalizeGitHubPullRequestTargets(options: {
   items: readonly unknown[];
   repository?: unknown;

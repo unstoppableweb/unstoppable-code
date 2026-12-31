@@ -1,36 +1,50 @@
 import type { JSX, ReactNode } from 'react';
-import { Button } from '@canopy/ui-shared/primitives/Button';
 import {
   cloudSandboxNotAwakeFromDetails,
   sandboxStatusOf,
 } from '@canopy/protocol/cloud-session';
 import { cloudSandboxStatusCopy } from '../cloud-sandbox-status/cloud-sandbox-status-copy';
 
+/**
+ * Why a cloud chat's file link didn't open, as desktop and web both say it
+ * (CAN-6658, CAN-6648, CAN-6665).
+ *
+ * - `refused`: the link names nothing inside the task's folder. This is a
+ *   security boundary: the set of answers that refuse is pinned in the golden
+ *   and must not widen.
+ * - `missing`: inside the folder, but no such file.
+ * - `not-awake`: the task's sandbox is asleep (or expired, or failed to
+ *   start), with the project state Files shows.
+ * - `failed`: anything else; the link stays retryable.
+ */
 export type FileLinkFailure =
   | { readonly kind: 'refused' }
   | { readonly kind: 'missing' }
   | { readonly kind: 'not-awake'; readonly message: string }
-  | { readonly kind: 'outside' }
-  | { readonly kind: 'outside-folder' }
-  | { readonly kind: 'not-allowed' }
-  | { readonly kind: 'no-handler' }
-  | { readonly kind: 'link-failed' }
   | { readonly kind: 'failed' };
 
+/** The web core's link refusals that name nothing inside the task's folder. */
 export const REFUSED_FILE_LINK_CODES: readonly string[] = [
   'worker.filesystem.link.outsideRoots',
   'worker.filesystem.link.symlinkEscape',
   'worker.filesystem.link.unsupported',
 ];
 
+/** The web core's answer for a link inside the task's folder to no file. */
 export const MISSING_FILE_LINK_CODE = 'worker.filesystem.link.notFound';
 
+/** A `worker.filesystem.link.resolve` failure, as the web core sends it. */
 export interface FileLinkRefusal {
   readonly kind: string;
   readonly code?: string;
   readonly details?: unknown;
 }
 
+/**
+ * What a `worker.filesystem.link.resolve` failure means for the link. A
+ * resolve that names no file is `refused` too; its host decides that, since
+ * it holds the answer.
+ */
 export function classifyFileLinkRefusal(
   refusal: FileLinkRefusal,
 ): FileLinkFailure {
@@ -54,6 +68,7 @@ export function classifyFileLinkRefusal(
   return { kind: 'failed' };
 }
 
+/** What a link that didn't open says beside it. */
 export function fileLinkFailureText(failure: FileLinkFailure): string {
   switch (failure.kind) {
     case 'not-awake':
@@ -62,16 +77,6 @@ export function fileLinkFailureText(failure: FileLinkFailure): string {
       return 'File not found';
     case 'refused':
       return "This file isn't in the task's folder";
-    case 'outside':
-      return "Outside this chat's folder";
-    case 'outside-folder':
-      return 'This link goes to a folder';
-    case 'not-allowed':
-      return "Couldn't open this kind of file from a chat";
-    case 'no-handler':
-      return "Couldn't find an app for this link";
-    case 'link-failed':
-      return "Couldn't open this link";
     case 'failed':
       return "Couldn't open file";
   }
@@ -79,6 +84,10 @@ export function fileLinkFailureText(failure: FileLinkFailure): string {
 
 const FAILURE_KEY = 'fileLinkFailure';
 
+/**
+ * Marks `error` with why a link didn't open, so a host's rejection carries
+ * it to the shared link. Returns the same error.
+ */
 export function withFileLinkFailure<E extends object>(
   error: E,
   failure: FileLinkFailure,
@@ -86,6 +95,7 @@ export function withFileLinkFailure<E extends object>(
   return Object.assign(error, { [FAILURE_KEY]: failure });
 }
 
+/** The reason a rejection carries, or null for an unmarked one. */
 export function fileLinkFailureOf(error: unknown): FileLinkFailure | null {
   if (typeof error !== 'object' || error === null || !(FAILURE_KEY in error))
     return null;
@@ -95,11 +105,6 @@ export function fileLinkFailureOf(error: unknown): FileLinkFailure | null {
   switch (failure.kind) {
     case 'refused':
     case 'missing':
-    case 'outside':
-    case 'outside-folder':
-    case 'not-allowed':
-    case 'no-handler':
-    case 'link-failed':
     case 'failed':
       return { kind: failure.kind };
     case 'not-awake':
@@ -111,6 +116,11 @@ export function fileLinkFailureOf(error: unknown): FileLinkFailure | null {
   }
 }
 
+/**
+ * A link resolve for something other than opening the link, such as listing
+ * a turn's files: a missing file is no target, as before CAN-6665 marked it
+ * for the link, never a failure. Any other rejection still rejects.
+ */
 export async function fileLinkTargetOrNull<T>(
   resolving: Promise<T | null>,
 ): Promise<T | null> {
@@ -122,27 +132,21 @@ export async function fileLinkTargetOrNull<T>(
   }
 }
 
-export interface FileLinkDefaultAppAction {
-  readonly onOpen: () => void;
-  readonly opening: boolean;
-  readonly label?: string;
-}
-
+/**
+ * A link, and why it didn't open beside it. The two form one inline group
+ * with an 8px gap that may wrap as a unit in its paragraph; a link with no
+ * failure renders alone, unchanged.
+ */
 export function FileLinkStatus({
   failure,
-  defaultApp,
   children,
 }: {
   readonly failure: FileLinkFailure | null;
-  readonly defaultApp?: FileLinkDefaultAppAction;
   readonly children: ReactNode;
 }): JSX.Element {
   if (failure === null) return <>{children}</>;
   return (
-    <span
-      className="inline-flex max-w-full flex-wrap items-baseline gap-2"
-      data-testid="file-link-group"
-    >
+    <span className="inline-flex max-w-full flex-wrap items-baseline gap-2">
       {children}
       <span
         role="status"
@@ -152,20 +156,6 @@ export function FileLinkStatus({
       >
         {fileLinkFailureText(failure)}
       </span>
-      {(failure.kind === 'outside' || failure.kind === 'outside-folder') &&
-      defaultApp !== undefined ? (
-        <span className="text-xs">
-          <Button
-            variant="link"
-            data-testid="file-link-open-default-app"
-            disabled={defaultApp.opening}
-            aria-busy={defaultApp.opening || undefined}
-            onClick={defaultApp.onOpen}
-          >
-            {defaultApp.label ?? 'Open in default app'}
-          </Button>
-        </span>
-      ) : null}
     </span>
   );
 }

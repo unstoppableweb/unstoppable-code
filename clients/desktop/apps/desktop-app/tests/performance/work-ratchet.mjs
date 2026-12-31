@@ -30,7 +30,9 @@ export const WORK_SCENARIO_VARIANTS = Object.freeze([
 ]);
 export const DEFAULT_WORK_TOLERANCE_PERCENT = 1;
 
+// Methodology R2: five runs explore a counter, ten admit it.
 const ADMISSION_RUNS = 10;
+// Counts can shift with any of these, so ceilings hold only where they match.
 const FINGERPRINT_FIELDS = Object.freeze([
   'benchmarkKind',
   'configSha256',
@@ -76,14 +78,7 @@ export function workPlatform(environment) {
   return `${environment?.platform ?? 'unknown'}-${environment?.architecture ?? 'unknown'}`;
 }
 
-function ceilingKey(platform, fingerprint) {
-  const disabled = fingerprint?.codexPluginsDisabled;
-  if (disabled === undefined) return platform;
-  if (typeof disabled !== 'boolean')
-    fail('codexPluginsDisabled must be a boolean');
-  return `${platform}-codex-plugins-${disabled ? 'disabled' : 'enabled'}`;
-}
-
+/** What a run's counts depend on besides the code under test. */
 export function workRatchetFingerprint(result) {
   return {
     benchmarkKind: result.benchmarkKind,
@@ -93,17 +88,21 @@ export function workRatchetFingerprint(result) {
     electronVersion: result.environment?.electronVersion,
     viewport: result.environment?.viewport,
     windowVisible: result.environment?.windowVisible,
-    codexPluginsDisabled: result.environment?.codexPluginsDisabled,
   };
 }
 
 function fingerprintDifferences(recorded, fingerprint) {
-  return [...FINGERPRINT_FIELDS, 'codexPluginsDisabled'].filter(
+  return FINGERPRINT_FIELDS.filter(
     (field) =>
       canonicalJson(recorded[field]) !== canonicalJson(fingerprint[field]),
   );
 }
 
+/**
+ * The registry (`work-metrics.json`) is the gate policy. A counter gates only
+ * in a sequential scenario, after ten-run determinism within its tolerance and
+ * at least one correlation proof (methodology R2); concurrent variants report.
+ */
 export function validateWorkMetricRegistry(registry) {
   if (!isObject(registry) || registry.version !== 1) {
     fail('The work metric registry must be version 1');
@@ -170,6 +169,7 @@ export function validateWorkMetricRegistry(registry) {
       if (!qualification) {
         fail(`${key} cites unknown qualification ${evidence?.qualification}`);
       }
+      // Evidence holds only for the workload the qualification ran.
       if (!qualification.scenarios.includes(parsed.scenario)) {
         fail(
           `${key} cites qualification ${qualification.id}, which did not run ${parsed.scenario}`,
@@ -216,6 +216,11 @@ export function validateWorkMetricRegistry(registry) {
   return registry;
 }
 
+/**
+ * Ceilings (`work-ceilings.json`) are per platform, then per scenario. An
+ * intentional increase records a one-line reason under the platform's
+ * `reasons`, keyed by the full metric key.
+ */
 export function validateWorkCeilings(ceilings, registry) {
   if (!isObject(ceilings) || ceilings.version !== 1) {
     fail('Work ceilings must be version 1');
@@ -290,61 +295,50 @@ export function readWorkRatchetInputs({
   return { registry, ceilings };
 }
 
+/**
+ * `exceeded` and `below` both mean a change beyond the counter's tolerance;
+ * noise inside it is `within` or `within-tolerance`.
+ */
 function ceilingOutcome(value, ceiling, band) {
   if (value > ceiling + band) return 'exceeded';
   if (value > ceiling) return 'within-tolerance';
   return value < ceiling - band ? 'below' : 'within';
 }
 
-function* workCeilingGroups(recorded, legacy, fingerprint) {
-  for (const source of new Set([recorded, legacy])) {
-    if (!source) continue;
-    const differences = fingerprintDifferences(source, fingerprint);
-    for (const [name, values] of Object.entries(source.scenarios)) {
-      const current = recorded.scenarios[name] ?? {};
-      const counters = Object.entries(values).filter(
-        ([suffix]) => source === recorded || !Object.hasOwn(current, suffix),
-      );
-      if (counters.length > 0)
-        yield {
-          name,
-          counters,
-          differences,
-          qualifiedOn: source.workloads?.[name],
-        };
-    }
-  }
-}
-
+/**
+ * Compares a counters-profile run with the ceilings recorded for its
+ * platform. Only `gating` counters can fail the verdict; `advisory` and
+ * `evicted` ones are reported. A counter absent from a scenario that collected
+ * its source is zero; one whose source was not collected is `missing`.
+ */
 export function evaluateWorkRatchet(result, { registry, ceilings }) {
   const platform = workPlatform(result.environment);
-  const fingerprint = workRatchetFingerprint(result);
-  const legacy = ceilings.platforms[platform];
-  const recorded =
-    ceilings.platforms[ceilingKey(platform, fingerprint)] ?? legacy;
-  const otherProfile = result.profile !== ceilings.profile;
-  const incompatibilities = new Set();
-  if (otherProfile) incompatibilities.add('profile');
+  const recorded = ceilings.platforms[platform];
+  const incompatibilities = [];
+  if (result.profile !== ceilings.profile) incompatibilities.push('profile');
+  if (recorded) {
+    incompatibilities.push(
+      ...fingerprintDifferences(recorded, workRatchetFingerprint(result)),
+    );
+  }
   const scenarios = new Map(
     (result.scenarios ?? []).map((scenario) => [scenario.name, scenario]),
   );
   const entries = [];
-  for (const { name, counters, differences, qualifiedOn } of workCeilingGroups(
-    recorded,
-    legacy,
-    fingerprint,
-  )) {
+  for (const [name, values] of Object.entries(recorded?.scenarios ?? {})) {
     const scenario = scenarios.get(name);
-    if (scenario) {
-      for (const field of differences) incompatibilities.add(field);
-    }
     const collected = collectedWorkScopes(scenario);
+    // Ceilings hold for the workload they were qualified on: a scenario run
+    // at another version, or by other routes, measured other work under the
+    // same keys. Ceilings recorded before identities were saved hold for
+    // version 1.
+    const qualifiedOn = recorded.workloads?.[name];
     const otherWorkload =
       scenario !== undefined &&
       (qualifiedOn === undefined
         ? scenarioWorkloadVersion(scenario) !== 1
         : scenarioWorkloadIdentity(scenario) !== qualifiedOn);
-    for (const [suffix, ceiling] of counters) {
+    for (const [suffix, ceiling] of Object.entries(values)) {
       const key = `${name}.${suffix}`;
       const policy = registry.metrics[key];
       const band = (Math.abs(ceiling) * policy.tolerancePercent) / 100;
@@ -356,13 +350,16 @@ export function evaluateWorkRatchet(result, { registry, ceilings }) {
         allowed,
         tolerancePercent: policy.tolerancePercent,
       };
-      if (otherProfile || differences.length > 0 || otherWorkload)
+      if (incompatibilities.length > 0 || otherWorkload)
         entry.outcome = 'incompatible';
       else if (!scenario) entry.outcome = 'not-run';
       else if (
         scenario.status === 'error' ||
         !collected.has(workMetricScope(key))
       ) {
+        // A failed workload's counts are incomplete, whatever it recorded,
+        // and so are those of a source or task kind that was not collected
+        // in full: absence there is not a measured zero.
         entry.outcome = 'missing';
       } else {
         entry.value = result.metrics?.[key]?.value ?? 0;
@@ -380,7 +377,7 @@ export function evaluateWorkRatchet(result, { registry, ceilings }) {
     platform,
     ceilingsRecorded: Boolean(recorded),
     passed: failures.length === 0,
-    incompatibilities: [...incompatibilities],
+    incompatibilities,
     entries,
     failures,
     unregistered: Object.entries(result.metrics ?? {}).filter(
@@ -389,6 +386,11 @@ export function evaluateWorkRatchet(result, { registry, ceilings }) {
   };
 }
 
+/**
+ * The verdict a counters-profile run stores with its result. A registry or
+ * ceilings file that cannot be read or validated fails the ratchet instead of
+ * skipping it.
+ */
 export function judgeWorkRatchet(result, readInputs = readWorkRatchetInputs) {
   try {
     return evaluateWorkRatchet(result, readInputs());
@@ -459,6 +461,11 @@ export function formatWorkRatchetVerdict(verdict) {
   return lines;
 }
 
+/**
+ * Per-counter determinism over repeated runs of one build: the spread is
+ * (max - min) / median. An absent counter is zero in a run that collected its
+ * source; a zero median with any variation has no defined spread (`null`).
+ */
 export function summarizeWorkDeterminism(
   results,
   { scenarios, tolerancePercent = DEFAULT_WORK_TOLERANCE_PERCENT } = {},
@@ -501,6 +508,9 @@ export function summarizeWorkDeterminism(
         fail(`Run ${index + 1}: ${name} did not collect work`);
       }
     }
+    // Runs at different workload versions, or by different routes, measured
+    // different work under the same keys; a task one run never ran is not a
+    // measured zero.
     const identities = [...new Set(runs.map(scenarioWorkloadIdentity))];
     if (identities.length > 1) {
       fail(
@@ -523,6 +533,8 @@ export function summarizeWorkDeterminism(
         ),
       );
       for (const key of keys) {
+        // An absent counter is zero only where its scope was collected in
+        // full; a task scope a run did not collect has no count at all.
         if (!collected.every((scopes) => scopes.has(workMetricScope(key)))) {
           skipped.push({ scenario: name, source, key });
           continue;
@@ -559,6 +571,7 @@ export function summarizeWorkDeterminism(
     platform,
     fingerprint,
     commits: [...new Set(results.map((result) => result.source?.commit))],
+    // Evidence from an uncommitted tree says so, beside the commit it built on.
     dirty: results.some((result) => result.source?.dirty === true),
     scenarios: selected,
     workloads,
@@ -567,6 +580,13 @@ export function summarizeWorkDeterminism(
   };
 }
 
+/**
+ * Records a qualification's evidence in the registry and seeds or tightens
+ * ceilings for its deterministic counters. It never raises a ceiling: an
+ * intentional increase is a reviewed manual edit with a one-line reason.
+ * New counters start `advisory`. Reapplying a qualification id replaces all
+ * of its earlier evidence.
+ */
 export function applyWorkQualification({
   registry,
   ceilings,
@@ -582,12 +602,6 @@ export function applyWorkQualification({
       );
     }
   }
-  const key = ceilingKey(summary.platform, summary.fingerprint);
-  const previous = registry.qualifications.find((entry) => entry.id === id);
-  if (previous && ceilingKey(previous.platform, previous.fingerprint) !== key)
-    fail(
-      `Qualification id ${id} already belongs to another platform or Codex plugin setting`,
-    );
   const nextRegistry = structuredClone(registry);
   const nextCeilings = structuredClone(ceilings);
   nextRegistry.qualifications = [
@@ -610,7 +624,7 @@ export function applyWorkQualification({
       (evidence) => evidence.qualification !== id,
     );
   }
-  const platformEntry = (nextCeilings.platforms[key] ??= {
+  const platformEntry = (nextCeilings.platforms[summary.platform] ??= {
     ...summary.fingerprint,
     qualification: id,
     scenarios: {},
@@ -627,6 +641,7 @@ export function applyWorkQualification({
   for (const name of summary.scenarios) {
     const identity = summary.workloads?.[name] ?? 'v1';
     const recordedIdentity = platformEntry.workloads?.[name];
+    // Ceilings recorded before identities were saved hold for version 1.
     const differs =
       recordedIdentity === undefined
         ? !/^v1(\+|$)/.test(identity)
@@ -713,6 +728,7 @@ function readJson(filePath) {
   return JSON.parse(readFileSync(filePath, 'utf8'));
 }
 
+/** The local calendar date the qualification is recorded on. */
 function localDate(now = new Date()) {
   const pad = (value) => String(value).padStart(2, '0');
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
@@ -760,8 +776,7 @@ function runQualify(argv) {
   );
   if (!write) return;
   const qualificationId =
-    id ??
-    `${date}-${ceilingKey(summary.platform, summary.fingerprint)}-${summary.profile}-x${summary.runs}`;
+    id ?? `${date}-${summary.platform}-${summary.profile}-x${summary.runs}`;
   const { registry, ceilings } = readWorkRatchetInputs();
   const updated = applyWorkQualification({
     registry,
@@ -783,7 +798,7 @@ function runQualify(argv) {
     );
   }
   console.log(
-    `Recorded ${qualificationId}; run pnpm run format:dirty:fix before committing`,
+    `Recorded ${qualificationId}; run npm run prettier:dirty:fix before committing`,
   );
 }
 

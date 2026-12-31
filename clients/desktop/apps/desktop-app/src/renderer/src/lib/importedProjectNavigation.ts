@@ -6,6 +6,7 @@ import { getSidebarScopingContext } from '@/components/sidebar/useSidebarScoping
 import { navigateAfterRepositoryWorkspaceCreated } from '@/lib/postWorkspaceCreateNavigation';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
+/** The sidebar context when an import of Claude or Codex projects started. */
 export interface ProjectImportSubmission {
   readonly sidebarContext: WorkspaceContext | undefined;
   readonly accountEpoch: number;
@@ -23,6 +24,14 @@ export function captureProjectImportSubmission(): ProjectImportSubmission {
   };
 }
 
+/**
+ * Opens a project imported from Claude or Codex. Imports are Personal, so an
+ * organization sidebar switches to Personal first; if the account or context
+ * changed while the import ran, the member's newer choice wins and nothing
+ * opens. `stillWanted`, when given, is asked again after that switch, right
+ * before the project opens, so a choice made while it was pending (another
+ * page, another project) wins too.
+ */
 export async function openImportedProject(
   submission: ProjectImportSubmission,
   workspaceId: string,

@@ -29,11 +29,21 @@ import {
 } from '../../kernel/runtime-profile-graph';
 import { ResourceContextRefusal } from '../workspace/resource-context-guard';
 
+/*
+ * CAN-9913 L7: `core.share.resolve`, the deep-link landing's share read, on
+ * the daemon. Public shares are read without credentials; team and
+ * organization shares under the daemon's own cloud account, then checked
+ * against its workspace context as main's resource lanes did. Every failure
+ * is the landing's typed refusal. The scoped Agent arm stays on
+ * `core.agentSharing.get` and is not read here.
+ */
+
 export interface ShareResolveCloudResponse {
   readonly status: number;
   readonly body: unknown;
 }
 
+/** No cloud account credential to present: the landing asks to sign in. */
 export class ShareResolveSignedOut extends Error {
   constructor() {
     super('No cloud account is signed in.');
@@ -43,6 +53,11 @@ export class ShareResolveSignedOut extends Error {
 
 export interface ShareResolveHost {
   readonly apiNamespace: string;
+  /**
+   * One GET under the cloud origin's `/api/v1/`; `account` presents the
+   * daemon's cloud account credential (throws {@link ShareResolveSignedOut}
+   * without one), otherwise none. Transport failures throw.
+   */
   get(
     path: string,
     init: {
@@ -51,13 +66,16 @@ export interface ShareResolveHost {
       readonly signal: AbortSignal;
     },
   ): Promise<ShareResolveCloudResponse>;
+  /** Organization projects available: the policy plane is on. Read once per resolve. */
   contextEnabled(): boolean;
   contextSnapshot(): Promise<CoreWorkspaceContextSnapshot>;
+  /** Throws {@link ResourceContextRefusal} like main's lanes. */
   assertOwner(
     owner: unknown,
     before: CoreWorkspaceContextSnapshot,
     signal: AbortSignal,
   ): Promise<void>;
+  /** The reader's own organization owning a refused share, or null. */
   organizationSwitch(
     owner: unknown,
   ): Promise<{ id: string; name: string } | null>;
@@ -75,6 +93,7 @@ const CHANGED_CODES: ReadonlySet<string> = new Set([
 type Snapshot = Record<string, unknown>;
 type Refusal = Extract<CoreShareResolveResult, { ok: false }>;
 
+/** A cloud answer outside 2xx, as main's client error carried it. */
 class CloudStatus extends Error {
   constructor(
     readonly status: number,
@@ -85,6 +104,7 @@ class CloudStatus extends Error {
   }
 }
 
+/** A context refusal of a scoped read, with the owner it refused. */
 class ScopedRefusal extends Error {
   constructor(
     readonly reason: string,
@@ -127,6 +147,7 @@ function query(entries: Record<string, string | undefined>): string {
   return search.size > 0 ? `?${search.toString()}` : '';
 }
 
+/** Team or organization only; anything else is an unavailable share. */
 function scopedShare(detail: Record<string, unknown>): 'team' | 'organization' {
   const scope = detail['shareScope'];
   if (scope === 'team' || scope === 'organization') return scope;
@@ -150,6 +171,10 @@ function sharedBy(
     : {};
 }
 
+/**
+ * The snapshot as the wire carries it: keys the cloud left out (undefined)
+ * dropped, as main's IPC did, and refused past the snapshot byte bound.
+ */
 function wireJson(snapshot: Snapshot): Snapshot | undefined {
   const text = JSON.stringify(snapshot);
   if (
@@ -182,6 +207,7 @@ export function createShareResolver(host: ShareResolveHost): {
     return body;
   }
 
+  /** Speaks the newest package version, stepping down once when asked. */
   async function negotiated(
     path: string,
     account: boolean,
@@ -210,6 +236,7 @@ export function createShareResolver(host: ShareResolveHost): {
     }
   }
 
+  /** A scoped read, checked against the context taken before it. */
   async function scoped(
     read: () => Promise<Record<string, unknown>>,
     enabled: boolean,
@@ -544,6 +571,8 @@ export function createShareResolver(host: ShareResolveHost): {
       case 'workspace':
         return workspace(id, params, signal);
       case 'collection':
+        // The landing installs members through the pin-honouring install
+        // (CAN-10044 rule C7), so it reads plugin pins.
         return scopedRead
           ? scopedCollection(id, enabled, signal)
           : negotiated(
@@ -553,10 +582,12 @@ export function createShareResolver(host: ShareResolveHost): {
               signal,
             );
       case 'agent':
+        // Public only: main reads the scoped arm on core.agentSharing.get.
         return negotiated(publicPath('agent', id), false, {}, signal);
     }
   }
 
+  /** Collection pins the landing reviewed; any other answer changed. */
   function collectionChanged(
     params: CoreShareResolveParams,
     snapshot: Snapshot,
@@ -617,6 +648,7 @@ export function createShareResolver(host: ShareResolveHost): {
       )
         return { ok: false, reason: 'not-found' };
       try {
+        // The context gate is read once, so one resolve never mixes modes.
         const snapshot = wireJson(
           await read(params, host.contextEnabled(), signal),
         );

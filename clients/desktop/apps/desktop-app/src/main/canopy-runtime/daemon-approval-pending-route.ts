@@ -2,10 +2,6 @@ import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
   CORE_APPROVAL_PENDING_GRANTS,
-  CORE_APPROVAL_PENDING_LIST_EVERY_SCOPE_REVISION,
-  CORE_APPROVAL_PENDING_OPEN_DESKTOP_ONLY_REVISION,
-  CORE_APPROVAL_PENDING_SECRET_PLACE_REVISIONS,
-  withoutSecretPlace,
   type CanopyCallerDescriptor,
   type CoreApprovalPendingDecision,
   type CoreApprovalPendingEventItem,
@@ -24,6 +20,16 @@ import type { ElectronDaemonSession } from './electron-daemon-connection';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 import { getInProcessApprovalPendingHost } from '../approvals/in-process-approval-host';
 
+/**
+ * Which hosts may open approvals via the daemon broker. The daemon offers the
+ * pending approval operations only to the launching desktop's proven peer,
+ * which Windows main is too since its spawns carry the owner credential
+ * (CAN-5771 D19) and since the owner handover takes over a reopened desktop's
+ * daemon (CAN-6986). A desktop that only attached is no peer: the host choice
+ * reads that from the session's manifest on every platform and keeps such a
+ * request in process (`in-process-approval-host.ts`), so nothing is refused
+ * after the send.
+ */
 export const DAEMON_APPROVAL_PENDING_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -51,6 +57,7 @@ export function selectDaemonApprovalPending(): boolean {
 
 const owner = new AbortController();
 
+/** A responder whose eligibility lapsed while the daemon session was set up. */
 export class ApprovalResponderIneligibleError extends Error {
   constructor() {
     super('The approval responder is no longer eligible.');
@@ -58,6 +65,14 @@ export class ApprovalResponderIneligibleError extends Error {
   }
 }
 
+/**
+ * Every approval instruction and query (`open`, `cancel`, `revise`,
+ * `hostRelease`, `respond`, `dismiss`, `secretInput`, `list`) runs on the
+ * `control` connection so `open`, `revise` and `cancel` stay ordered on one
+ * socket; with `delivery: 'events'`, `open` returns at once and holds no
+ * slot while waiting. Long-lived `events` streams run on the `events`
+ * connection so worktree subscriptions never consume control request slots.
+ */
 export type ApprovalSessionLane = 'control' | 'events';
 
 const APPROVAL_LANE_CLIENT: Readonly<Record<ApprovalSessionLane, string>> = {
@@ -65,6 +80,7 @@ const APPROVAL_LANE_CLIENT: Readonly<Record<ApprovalSessionLane, string>> = {
   events: 'electron-main:approval-events',
 };
 
+/** The daemon session one approval lane runs on. */
 async function approvalSession(
   lane: ApprovalSessionLane,
 ): Promise<ElectronDaemonSession<ElectronDaemonClient>> {
@@ -95,6 +111,8 @@ export async function onApprovalSession<T>(
   lane: ApprovalSessionLane = 'control',
 ): Promise<T> {
   const session = (await approvalSession(lane)).client;
+  // An answer is dispatched only while its responder is still eligible; the
+  // awaits above can outlast a Remote Control pairing or a window change.
   if (stillEligible !== undefined && !stillEligible()) {
     throw new ApprovalResponderIneligibleError();
   }
@@ -107,29 +125,22 @@ export async function onApprovalSession<T>(
   }
 }
 
-function servedRevision(
-  { manifest }: ElectronDaemonClient,
-  operation: 'open' | 'list' | 'events',
-): number {
-  return (
-    manifest.schemaRevisions?.get(`core.approval.pending.${operation}`) ?? 1
-  );
-}
+// Census senders: all ops in both families must have actual dispatch calls here.
 
-const readsSecretPlaces = (
-  client: ElectronDaemonClient,
-  operation: 'open' | 'list' | 'events',
-): boolean =>
-  servedRevision(client, operation) >=
-  CORE_APPROVAL_PENDING_SECRET_PLACE_REVISIONS[operation];
-
+/**
+ * Opens a pending approval on the shared `control` lane so `open`, `revise`,
+ * and `cancel` stay ordered on one socket. Production callers always pass
+ * `delivery: 'events'`, which returns `{ state: 'open' }` immediately and
+ * never holds a control request slot while waiting; callers must not use
+ * blocking `delivery: 'wait'` concurrently on this lane.
+ */
 export async function openApprovalInDaemon(params: {
   requestId: string;
   presentation: CoreApprovalPendingPresentation;
   sessionKey: string;
   timeoutMs: number | null;
+  /** `events`: return `open` at once; the settlement arrives on the stream. */
   delivery?: 'wait' | 'events';
-  desktopOnly?: boolean;
   signal?: AbortSignal;
 }): Promise<CoreApprovalPendingOpenResult> {
   return onApprovalSession((s) =>
@@ -137,19 +148,10 @@ export async function openApprovalInDaemon(params: {
       'core.approval.pending.open',
       {
         requestId: params.requestId,
-        presentation:
-          params.presentation.details.kind !== 'agent-secret-use' ||
-          readsSecretPlaces(s, 'open')
-            ? params.presentation
-            : withoutSecretPlace(params.presentation),
+        presentation: params.presentation,
         sessionKey: params.sessionKey,
         timeoutMs: params.timeoutMs,
         ...(params.delivery !== undefined ? { delivery: params.delivery } : {}),
-        ...(params.desktopOnly !== undefined &&
-        servedRevision(s, 'open') >=
-          CORE_APPROVAL_PENDING_OPEN_DESKTOP_ONLY_REVISION
-          ? { desktopOnly: params.desktopOnly }
-          : {}),
       },
       params.signal ? { signal: params.signal } : undefined,
     ),
@@ -165,6 +167,7 @@ export async function cancelApprovalInDaemon(
   );
 }
 
+/** Advances the daemon's policy revision with main's verdict for each open request. */
 export async function reviseApprovalPolicyInDaemon(params: {
   verdicts: CoreApprovalPendingVerdict[];
   authorityRevision: number;
@@ -189,45 +192,20 @@ export async function hostReleaseApprovalInDaemon(
   );
 }
 
-export interface DaemonHeldApproval {
-  readonly requestId: string;
-  readonly policyRevision: number;
-  readonly presentation: CoreApprovalPendingPresentation;
-}
-
 export async function listApprovalsPendingInDaemon(params: {
   projectId: string;
   worktreeId: string;
   chatId: string | null;
-}): Promise<{ pending: DaemonHeldApproval[] }> {
+}): Promise<{
+  pending: {
+    requestId: string;
+    policyRevision: number;
+    presentation: CoreApprovalPendingPresentation;
+  }[];
+}> {
   return onApprovalSession((s) =>
-    s.query('core.approval.pending.list', {
-      ...params,
-      ...(readsSecretPlaces(s, 'list') && { secretPlaces: true }),
-    }),
+    s.query('core.approval.pending.list', params),
   );
-}
-
-export async function listEveryApprovalPendingInDaemon({
-  forPairedDevice,
-}: {
-  forPairedDevice: boolean;
-}): Promise<DaemonHeldApproval[] | null> {
-  return onApprovalSession(async (s) => {
-    if (
-      servedRevision(s, 'list') <
-      CORE_APPROVAL_PENDING_LIST_EVERY_SCOPE_REVISION
-    )
-      return null;
-    const { pending } = await s.query('core.approval.pending.list', {
-      projectId: null,
-      worktreeId: null,
-      chatId: null,
-      ...(forPairedDevice && { forPairedDevice }),
-      ...(readsSecretPlaces(s, 'list') && { secretPlaces: true }),
-    });
-    return pending;
-  });
 }
 
 export async function respondApprovalInDaemon(
@@ -281,11 +259,18 @@ export async function secretInputApprovalInDaemon(
   );
 }
 
+/**
+ * Subscribes to the daemon's approval-pending events stream for a scope.
+ * Returns an unsubscribe function. Used by main to bridge deliver/withdraw
+ * events to the renderer window via IPC (CAN-6995 S4).
+ */
 export async function subscribeApprovalEventsFromDaemon(params: {
   projectId: string;
   worktreeId: string;
+  /** null: every chat of the worktree. */
   chatId: string | null;
   onEvent: (event: CoreApprovalPendingEventItem) => void;
+  /** The stream ended or its connection was lost. */
   onEnd?: () => void;
 }): Promise<() => void> {
   const { onEvent, onEnd, projectId, worktreeId, chatId } = params;
@@ -296,7 +281,6 @@ export async function subscribeApprovalEventsFromDaemon(params: {
         worktreeId,
         chatId,
         cursor: null,
-        ...(readsSecretPlaces(s, 'events') && { secretPlaces: true }),
       });
       let closed = false;
       const ended = (): void => {
@@ -321,6 +305,11 @@ export async function subscribeApprovalEventsFromDaemon(params: {
   );
 }
 
+/**
+ * The broker one request is opened on and answered through: core-daemon, or
+ * the same broker in process where main cannot reach the daemon as its proven
+ * peer. A request stays on the host it was opened on until it settles.
+ */
 export interface ApprovalPendingHost {
   readonly kind: 'daemon' | 'in-process';
   open: typeof openApprovalInDaemon;
@@ -328,7 +317,6 @@ export interface ApprovalPendingHost {
   revise: typeof reviseApprovalPolicyInDaemon;
   hostRelease: typeof hostReleaseApprovalInDaemon;
   list: typeof listApprovalsPendingInDaemon;
-  listEvery: typeof listEveryApprovalPendingInDaemon;
   respond: typeof respondApprovalInDaemon;
   dismiss: typeof dismissApprovalInDaemon;
   secretInput: typeof secretInputApprovalInDaemon;
@@ -342,13 +330,13 @@ export const DAEMON_APPROVAL_PENDING_HOST: ApprovalPendingHost = {
   revise: reviseApprovalPolicyInDaemon,
   hostRelease: hostReleaseApprovalInDaemon,
   list: listApprovalsPendingInDaemon,
-  listEvery: listEveryApprovalPendingInDaemon,
   respond: respondApprovalInDaemon,
   dismiss: dismissApprovalInDaemon,
   secretInput: secretInputApprovalInDaemon,
   openEvents: subscribeApprovalEventsFromDaemon,
 };
 
+/** Offered by the daemon only to the launching desktop's proven peer. */
 const APPROVAL_PENDING_OPERATIONS = [
   'core.approval.pending.open',
   'core.approval.pending.cancel',
@@ -361,6 +349,7 @@ const APPROVAL_PENDING_OPERATIONS = [
 ] as const;
 const APPROVAL_PENDING_STREAM = 'core.approval.pending.events';
 
+/** Whether a daemon session's manifest offers this desktop the approval broker. */
 export function offersApprovalPending(client: {
   readonly manifest?: Pick<ElectronDaemonClient['manifest'], 'has'>;
 }): boolean {
@@ -374,24 +363,39 @@ export function offersApprovalPending(client: {
   );
 }
 
+/** This process spawned the running daemon or took it over (CAN-6986). */
 function isLaunchingPeer(): boolean {
   return peekElectronDaemonHost()?.owner.hasSpawned() === true;
 }
 
+// Sessions attached once this process was already the launching peer: their
+// manifest is final, so a missing broker is never reconnected for again.
 const attachedAsPeer = new WeakSet<object>();
 
+/** Whether one approval lane's session reaches the broker as the proven peer. */
 async function laneOffersApprovals(
   lane: ApprovalSessionLane,
 ): Promise<boolean> {
   const session = await approvalSession(lane);
   if (offersApprovalPending(session.client)) return true;
   if (attachedAsPeer.has(session) || !isLaunchingPeer()) return false;
+  // The session attached before an owner handover completed, so it carries no
+  // peer proof. No approval ever ran on it (its manifest offers none): close
+  // it and attach once more, now with the proof.
   await session.close().catch(() => undefined);
   const fresh = await approvalSession(lane);
   attachedAsPeer.add(fresh);
   return offersApprovalPending(fresh.client);
 }
 
+/**
+ * The host a new request opens on. The daemon broker where this platform is
+ * selected, the daemon is not latched and both approval lanes reach it as the
+ * proven peer; otherwise, or when no session could be set up, the in-process
+ * broker. Nothing has been sent yet, so the fallback never decides a request
+ * twice. A request stays on the host it opened on until it settles, so a
+ * handover mid-session moves only later requests to the daemon.
+ */
 export async function selectApprovalPendingHost(): Promise<ApprovalPendingHost> {
   if (!selectDaemonApprovalPending()) return getInProcessApprovalPendingHost();
   try {
@@ -400,6 +404,8 @@ export async function selectApprovalPendingHost(): Promise<ApprovalPendingHost> 
       laneOffersApprovals('events'),
     ]);
     if (lanes.every(Boolean)) return DAEMON_APPROVAL_PENDING_HOST;
-  } catch {}
+  } catch {
+    // No session: the daemon is unreachable, so nothing was sent.
+  }
   return getInProcessApprovalPendingHost();
 }

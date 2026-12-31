@@ -14,6 +14,24 @@ import { logMainProcessInfo } from '../lib/main-process-logging';
 import { conversationsChannelOf } from '../remote-control/host/hosted-orchestrator-desktop';
 import { messagingChannelEnabled } from '../remote-control/messaging-channel-enabled';
 
+// ---------------------------------------------------------------------------
+// The Orchestrator's `conversation.read` (CAN-9004): earlier messages of the
+// conversation behind a messaging channel tab's request, for every channel
+// after Slack (Slack tabs keep `slack_thread.read`). The tab and its channel
+// come from the turn, never from the model. It is offered only in a tab of a
+// channel this computer serves (`messagingChannelEnabled`: Telegram and
+// Discord are off in a local-only build) and whose platform keeps a history
+// to read (`history` is `platform`). The webhook has none, and Telegram's bot can't
+// read one (CAN-9005): its tab already holds every message the core received.
+//
+// Where a channel's earlier messages come from is that channel's own hosted
+// read (the platform's history for Discord); each channel ticket adds its
+// reader here. Until a
+// channel has one, the read answers that its earlier messages aren't
+// available, so the turn answers from the message and says so.
+// ---------------------------------------------------------------------------
+
+/** Every model-visible sentence this port returns; none holds content. */
 export const CONVERSATION_PORT_TEXTS = Object.freeze({
   notChannelTab:
     "The conversation can only be read from a messaging app's own conversations tab.",
@@ -31,6 +49,7 @@ export interface DesktopConversationCall {
   readonly signal?: AbortSignal;
 }
 
+/** One channel's reader of earlier messages; a channel ticket adds its own. */
 export type ConversationReader = (
   input: { readonly chatId: string; readonly cursor?: string },
   signal?: AbortSignal,
@@ -42,10 +61,16 @@ export interface DesktopConversationDeps {
     chatId: string,
   ): Promise<MessagingChannelId | null>;
   flagEnabled(channel: MessagingChannelId): boolean;
+  /** The channels with a hosted reader: Discord (CAN-9007); Telegram next. */
   readonly readers: Partial<Record<MessagingChannelId, ConversationReader>>;
+  /** Logs one outcome code; never content or cursors. */
   logOutcome(outcome: string): void;
 }
 
+/**
+ * Whether `conversation.read` is offered in a tab of this channel: any
+ * channel but Slack that this computer serves, with earlier messages to read.
+ */
 export function conversationReadOffered(
   channel: MessagingChannelId | null,
   flagEnabled: (channel: MessagingChannelId) => boolean,
@@ -144,13 +169,18 @@ export function createDesktopConversation(deps: DesktopConversationDeps): {
 let defaultConversation: ReturnType<typeof createDesktopConversation> | null =
   null;
 
+/** The Orchestrator's `conversation.read`, through the default port. */
 export function dispatchDesktopConversation(
   action: ConversationAction,
   call: DesktopConversationCall,
 ): Promise<AgentActionResponse<string>> {
   defaultConversation ??= createDesktopConversation({
     channelOf: conversationsChannelOf,
+    // Telegram and Discord are refused here, before any hosted read, in a
+    // local-only build (docs/local-only-build.md).
     flagEnabled: messagingChannelEnabled,
+    // Discord reads the platform's own history through the hosted bot
+    // (CAN-9007).
     readers: { discord: createDiscordConversationReader() },
     logOutcome: (outcome) =>
       logMainProcessInfo('Conversation read action', { outcome }),
@@ -158,6 +188,7 @@ export function dispatchDesktopConversation(
   return defaultConversation.dispatch(action, call);
 }
 
+/** Whether to list `conversation.read` for this tab. A failed read hides it. */
 export async function conversationReadOfferedIn(
   worktreeId: string,
   chatId: string,

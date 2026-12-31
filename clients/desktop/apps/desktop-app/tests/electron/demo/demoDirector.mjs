@@ -1,3 +1,34 @@
+/**
+ * Human-paced driving for `*.demo-spec.ts` demo videos.
+ *
+ * Playwright input is synthetic: `locator.click()` teleports, `fill()` pastes,
+ * and no pointer is ever painted. A demo built on those is unwatchable. The
+ * director instead:
+ *
+ *   - paints a cursor overlay (pointer-events: none) that follows the real
+ *     input events Playwright dispatches, with a press ripple on clicks;
+ *   - glides the mouse along curved, eased paths and dwells before clicking,
+ *     so hover states render the way they do for a person;
+ *   - types character by character with seeded jitter;
+ *   - shows lower-third captions and records step stills on the timeline.
+ *
+ * All randomness is seeded, so a demo replays identically. `CANOPY_DEMO_PACE`
+ * scales every delay (`0` runs the same script at test speed for a quick dry
+ * run; `1.5` slows it down).
+ *
+ * Usage (see `demo-chat-turn.demo-spec.ts`):
+ *
+ *   const demo = await startDemo(window, { dir, name: 'chat-turn' });
+ *   try {
+ *     await demo.caption('Ask the agent about the project');
+ *     await demo.click(composer);
+ *     await demo.type(composer, 'Summarize the README');
+ *     await demo.press('Enter');
+ *     await demo.step('Reply streamed');
+ *   } finally {
+ *     await demo.finish();
+ *   }
+ */
 import { expect } from '@playwright/test';
 import {
   clickPoint,
@@ -10,6 +41,7 @@ import { startDemoRecording } from './demoRecorder.mjs';
 
 const OVERLAY_ID = '__canopy-demo-overlay';
 
+/** Named pauses, in milliseconds at pace 1. */
 export const DEMO_BEATS = Object.freeze({
   tiny: 250,
   short: 600,
@@ -17,6 +49,10 @@ export const DEMO_BEATS = Object.freeze({
   result: 2_200,
 });
 
+/**
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {number}
+ */
 export function demoPace(env = process.env) {
   const raw = env.CANOPY_DEMO_PACE;
   if (raw === undefined || raw.trim() === '') return 1;
@@ -33,6 +69,12 @@ function sleep(ms) {
     : Promise.resolve();
 }
 
+/**
+ * Installs the cursor and caption overlay. Runs in the renderer; it must be
+ * self-contained. Idempotent.
+ *
+ * @param {{ id: string, x: number, y: number }} options
+ */
 function installOverlay({ id, x, y }) {
   if (document.getElementById(id)) return;
   const root = document.createElement('div');
@@ -96,6 +138,23 @@ function installOverlay({ id, x, y }) {
   );
 }
 
+/**
+ * @typedef {import('@playwright/test').Locator} Locator
+ * @typedef {import('@playwright/test').Page} Page
+ * @typedef {keyof typeof DEMO_BEATS | number} Beat
+ */
+
+/**
+ * Start a recorded demo on `page`.
+ *
+ * @param {Page} page the Electron window (or any Chromium page)
+ * @param {import('./demoRecorder.mjs').DemoRecordingOptions & {
+ *   seed?: number,
+ *   pace?: number,
+ *   record?: boolean,
+ * }} options `record: false` drives the same script without recording, for
+ *   iterating on a demo quickly (combine with `CANOPY_DEMO_PACE=0`).
+ */
 export async function startDemo(page, options) {
   const pace = options.pace ?? demoPace();
   const rng = createRng(options.seed ?? 1);
@@ -111,14 +170,17 @@ export async function startDemo(page, options) {
   const ensureOverlay = () =>
     page.evaluate(installOverlay, { id: OVERLAY_ID, ...cursor });
   await ensureOverlay();
+  // Park the real pointer where the overlay starts.
   await page.mouse.move(cursor.x, cursor.y);
 
   const recording =
     options.record === false ? null : await startDemoRecording(page, options);
 
+  /** @param {Beat} beat */
   const beatMs = (beat) =>
     Math.round((typeof beat === 'number' ? beat : DEMO_BEATS[beat]) * pace);
 
+  /** @param {{ x: number, y: number }} target */
   async function glideTo(target) {
     await ensureOverlay();
     const durationMs = cursorTravelMs(
@@ -127,12 +189,25 @@ export async function startDemo(page, options) {
     );
     const startedAt = Date.now();
     for (const point of cursorPath(cursor, target, { durationMs, rng })) {
+      // Schedule against the start time so CDP latency does not stretch moves.
       await sleep(startedAt + point.atMs - Date.now());
       await page.mouse.move(point.x, point.y);
     }
     cursor = { x: target.x, y: target.y };
   }
 
+  /**
+   * Scroll `locator` into view, wait until it is visible, enabled, stable,
+   * and not covered at the chosen point, and return that natural point
+   * inside it.
+   *
+   * These checks deliberately avoid `click({ trial: true })`: a trial click
+   * still dispatches a real mouse move to the target, which would snap the
+   * painted cursor there before the glide starts.
+   *
+   * @param {Locator} locator
+   * @param {{ scroll?: boolean }} [options]
+   */
   async function actionablePoint(locator, { scroll = true } = {}) {
     if (scroll) await locator.scrollIntoViewIfNeeded();
     await expect(locator).toBeVisible();
@@ -155,6 +230,7 @@ export async function startDemo(page, options) {
     }
     if (!box) throw new Error(`Demo target has no bounding box: ${locator}`);
     const point = clickPoint(box, rng);
+    // The overlay is pointer-events: none, so hit testing sees the app.
     const hitsLocator = () =>
       locator.evaluate((element, { x, y }) => {
         const hit = document.elementFromPoint(x, y);
@@ -172,11 +248,23 @@ export async function startDemo(page, options) {
     pace,
     page,
 
+    /**
+     * Glide the cursor onto `locator` and leave it hovering there.
+     *
+     * @param {Locator} locator
+     * @param {{ dwell?: Beat }} [options]
+     */
     async hover(locator, { dwell = 'short' } = {}) {
       await glideTo(await actionablePoint(locator));
       await sleep(beatMs(dwell));
     },
 
+    /**
+     * Glide to `locator`, pause briefly as a person would, and click it.
+     *
+     * @param {Locator} locator
+     * @param {{ label?: string, after?: Beat }} [options]
+     */
     async click(locator, { label, after = 'short' } = {}) {
       const point = await actionablePoint(locator);
       await glideTo(point);
@@ -188,6 +276,14 @@ export async function startDemo(page, options) {
       await sleep(beatMs(after));
     },
 
+    /**
+     * Type `text` into `locator` one character at a time. Clicks the field
+     * first unless it already has focus.
+     *
+     * @param {Locator} locator
+     * @param {string} text
+     * @param {{ wpm?: number, after?: Beat }} [options]
+     */
     async type(locator, text, { wpm = 120, after = 'tiny' } = {}) {
       const focused = await locator.evaluate(
         (element) =>
@@ -196,6 +292,8 @@ export async function startDemo(page, options) {
       );
       if (!focused) {
         await demo.click(locator, { after: 'tiny' });
+        // People move the pointer off a field before typing; park it just
+        // above so it does not cover the text.
         const box = await locator.boundingBox();
         if (box) await glideTo({ x: cursor.x, y: Math.max(8, box.y - 56) });
       }
@@ -208,6 +306,12 @@ export async function startDemo(page, options) {
       await sleep(beatMs(after));
     },
 
+    /**
+     * Press a key (e.g. `Enter`, `Meta+K`) with a short lead-in pause.
+     *
+     * @param {string} key
+     * @param {{ after?: Beat }} [options]
+     */
     async press(key, { after = 'short' } = {}) {
       await sleep(beatMs('tiny'));
       recording?.mark({ type: 'key', label: key });
@@ -215,6 +319,13 @@ export async function startDemo(page, options) {
       await sleep(beatMs(after));
     },
 
+    /**
+     * Smoothly scroll the element under `locator` by `deltaY` CSS pixels.
+     *
+     * @param {Locator} locator
+     * @param {number} deltaY
+     * @param {{ durationMs?: number, after?: Beat }} [options]
+     */
     async scroll(locator, deltaY, { durationMs = 900, after = 'short' } = {}) {
       await demo.hover(locator, { dwell: 'tiny' });
       const steps = Math.max(1, Math.round((durationMs * pace) / 16));
@@ -230,7 +341,18 @@ export async function startDemo(page, options) {
       await sleep(beatMs(after));
     },
 
+    /**
+     * Glide to `from`, press, drag with an eased motion to `to`, and release:
+     * selecting text, or resizing panels by a divider. Each end is a viewport
+     * point or a locator (its natural point, as for `click`).
+     *
+     * @param {Locator | { x: number, y: number }} from
+     * @param {Locator | { x: number, y: number }} to
+     * @param {{ label?: string, durationMs?: number, after?: Beat }} [options]
+     */
     async drag(from, to, { label, durationMs = 700, after = 'short' } = {}) {
+      // Finish all scrolling before measuring either point. A destination
+      // scroll may move the source, even when both locators share a container.
       if (!('x' in from)) await from.scrollIntoViewIfNeeded();
       if (!('x' in to)) await to.scrollIntoViewIfNeeded();
       const start =
@@ -256,10 +378,22 @@ export async function startDemo(page, options) {
       await sleep(beatMs(after));
     },
 
+    /**
+     * Pause on the current state so the viewer can take it in.
+     *
+     * @param {Beat} [beat]
+     */
     async beat(beat = 'read') {
       await sleep(beatMs(beat));
     },
 
+    /**
+     * Show a lower-third caption. It stays up until the next caption or
+     * `hideCaption()`.
+     *
+     * @param {string} text
+     * @param {{ hold?: Beat }} [options] pause after it appears
+     */
     async caption(text, { hold = 'read' } = {}) {
       await ensureOverlay();
       recording?.mark({ type: 'caption', label: text });
@@ -282,15 +416,32 @@ export async function startDemo(page, options) {
       await sleep(beatMs('tiny'));
     },
 
+    /**
+     * Mark a named step on the timeline and save a full-resolution still, so
+     * an agent can review the demo without playing the video.
+     *
+     * @param {string} label
+     */
     async step(label) {
       await recording?.still(label);
     },
 
+    /**
+     * Wait for an app state while the recording keeps rolling (for example a
+     * streamed reply), then hold on it.
+     *
+     * @param {Locator} locator
+     * @param {{ timeout?: number, hold?: Beat }} [options]
+     */
     async waitFor(locator, { timeout = 30_000, hold = 'result' } = {}) {
       await expect(locator).toBeVisible({ timeout });
       await sleep(beatMs(hold));
     },
 
+    /**
+     * Stop recording and write the artifacts. Call before closing the app.
+     * Returns null when recording was disabled.
+     */
     async finish() {
       if (!recording) return null;
       await demo.hideCaption().catch(() => {});

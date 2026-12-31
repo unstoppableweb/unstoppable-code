@@ -1,7 +1,7 @@
 'use client';
 
 import {
-  ListRow,
+  ControlButton,
   CustomizeEntryLogo,
   DetailFact,
 } from '@canopy/ui-shared/components';
@@ -39,25 +39,19 @@ export function CustomizeMcpVersions({
       {copies.map((copy) => {
         const canOpen = canOpenEntry?.(copy) ?? true;
         return (
-          <ListRow
+          <ControlButton
             key={copy.id}
-            size="lg"
+            type="button"
             disabled={!canOpen}
             onClick={() => onOpenEntryId(copy.id)}
             data-testid={`customize-mcp-versions-item-${copy.id}`}
-            icon={
-              <CustomizeEntryLogo
-                entry={customizeDiscoveryIdentity(copy)}
-                size={28}
-              />
-            }
-            trailing={
-              <span className="flex items-center gap-2 fg-secondary">
-                {versionStatus(copy)}
-                {!canOpen && <span>{MCP_MANAGEMENT_REASONS.desktopOnly}</span>}
-              </span>
-            }
+            presentation="customize-related-item"
+            appearance={{ list: true }}
           >
+            <CustomizeEntryLogo
+              entry={customizeDiscoveryIdentity(copy)}
+              size={28}
+            />
             <span
               className={
                 copy.ref.type === 'local-mcp' ? REPLAY_MASK_CLASS : undefined
@@ -65,7 +59,9 @@ export function CustomizeMcpVersions({
             >
               {copy.name}
             </span>
-          </ListRow>
+            <span className="fg-secondary">{versionStatus(copy)}</span>
+            {!canOpen && <span>{MCP_MANAGEMENT_REASONS.desktopOnly}</span>}
+          </ControlButton>
         );
       })}
     </div>

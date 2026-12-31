@@ -10,6 +10,22 @@ import {
   SUBAGENT_VIEWER_TREE_IDS,
 } from './subagentViewerCapture.mjs';
 
+/**
+ * Seed the real observed-cost input surfaces before Electron starts.
+ *
+ * CostIndex reads `{userDataDir}/agent-observability/audit/<UTC day>.jsonl`
+ * and classifies audit records; the first Cost view performs the normal open
+ * refresh. Chats, archived-chat metadata, and pipeline execution snapshots are
+ * persisted through the existing fixture writers, with no cost-only test API.
+ *
+ * @param {object} options
+ * @param {string} options.userDataDir isolated CANOPY_DATA_DIR
+ * @param {string} [options.workspaceId] project/workspace identity
+ * @param {string} [options.worktreeId] worktree or Work Entry identity
+ * @param {boolean} [options.earlyAccess] default true, for flows that drive
+ *   Early access layouts; false explicitly disables it. Cost needs neither.
+ * @returns {{ ids: object, expected: object, auditFiles: string[] }}
+ */
 export function seedCostInsights({
   userDataDir,
   workspaceId = 'demo-ts-pnpm-vite',
@@ -21,6 +37,7 @@ export function seedCostInsights({
       'seedCostInsights requires userDataDir, workspaceId, and worktreeId',
     );
   }
+  // Early access starts off without a stored choice.
   if (earlyAccess) seedEarlyAccess({ userDataDir });
 
   const now = Date.now();
@@ -36,6 +53,8 @@ export function seedCostInsights({
     scriptOnlyExecution: 'cost-script-only',
   };
 
+  // The existing subagent fixture supplies a navigable child chat record and
+  // stable managed-agent identity that the production subagent router reads.
   const seededRoot = seedSubagentViewerTreeChat({
     userDataDir,
     workspaceId,
@@ -95,6 +114,11 @@ export function seedCostInsights({
     cacheReadInputTokens: 0,
     cacheCreationInputTokens: 0,
   };
+  // Ids follow the shapes the observability service writes, slashes included:
+  // `chat:<project>/<worktree>/<chat>:<startedAt>`,
+  // `pipeline:<run>/<job>/<step>/<attempt>:<startedAt>` and
+  // `managed_delegation:<delegation>:<generation>`. The seed name keeps same
+  // instant entries distinct, as the service's uuid suffix does.
   const auditId = (name, eventType, startedAt, details) => {
     if (eventType === 'managed_delegation' && details.delegation) {
       return `managed_delegation:${details.delegation.delegationId}:${details.delegation.runGeneration}`;
@@ -127,6 +151,7 @@ export function seedCostInsights({
     assistantMessageCount: 1,
     toolUseCount: 3,
     subAgentCount: 0,
+    // `canopy` counts the app's own tools; the views name it after the brand.
     toolCounts: { read: 1, bash: 1, canopy: 1 },
     projectId: workspaceId,
     worktreeId,
@@ -178,6 +203,7 @@ export function seedCostInsights({
             costUsd: 0.4,
             label: 'Native parser review',
             model: 'claude-sonnet-4-5',
+            // The row's label counts cache reads too: 1.0k, not 400.
             tokens: { input: 320, output: 80, cacheReadInputTokens: 600 },
           },
         ],
@@ -271,6 +297,7 @@ export function seedCostInsights({
         stepId: 'agent-review',
         attempt: 0,
         totalCostUsd: 0.25,
+        // Cache tokens count toward a step's token label (13.5k, not 3.0k).
         tokens: {
           ...baseTokens,
           cacheReadInputTokens: 10_000,

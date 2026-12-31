@@ -14,33 +14,15 @@ export type AccountProxyErrorCode =
   | 'management-disabled'
   | 'remote-management-disabled'
   | 'storage-unavailable'
+  /** No proxy release is published for this platform. */
   | 'local-unsupported'
+  /** The proxy on this device could not be downloaded or started. */
   | 'local-failed'
   | 'unexpected';
 
-export type AccountProxyLocalPhase =
-  | 'unsupported'
-  | 'not-installed'
-  | 'installing'
-  | 'stopped'
-  | 'starting'
-  | 'running'
-  | 'error';
-
-export interface AccountProxyLocalRuntime {
-  readonly phase: AccountProxyLocalPhase;
-  readonly version: string | null;
-  readonly install: {
-    readonly step: 'downloading' | 'verifying' | 'installing';
-    readonly percent: number | null;
-  } | null;
-  readonly port: number | null;
-  readonly startWithApp: boolean;
-  readonly message: string | null;
-}
-
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 
+/** Paths users paste that are not the server's base URL. */
 const TRAILING_API_PATHS = [
   /\/v8\/management$/i,
   /\/v0\/management$/i,
@@ -57,6 +39,10 @@ export type AccountProxyUrlResult =
       >;
     };
 
+/**
+ * Normalizes a server URL the user typed. HTTPS is required except for
+ * loopback addresses, because the management key travels in every request.
+ */
 export function normalizeAccountProxyUrl(raw: string): AccountProxyUrlResult {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: false, code: 'invalid-url' };

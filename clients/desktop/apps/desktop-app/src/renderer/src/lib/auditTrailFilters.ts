@@ -9,6 +9,7 @@ import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { findCodeReviewTarget } from '@/stores/chat/code-review-registry';
 import { findPlanExploreTarget } from '@/stores/chat/plan-explore-registry';
 
+/** Workspace whose navigation context owns an audit entry, when it has one. */
 export function auditEntryWorkspaceId(
   entry: Pick<
     AgentAuditEntry,
@@ -40,10 +41,12 @@ export function auditEntryWorkspaceId(
   return undefined;
 }
 
+/** The providers the Audit trail's Provider filter offers, in order. */
 export const AUDIT_TRAIL_PROVIDERS = ['claude', 'codex', 'ollama'] as const;
 
 export type AuditTrailProvider = (typeof AUDIT_TRAIL_PROVIDERS)[number];
 
+/** The filter's pick for a request's provider: none for `all`. */
 export function auditTrailProviderSelection(
   provider: AgentAuditHistoryRequest['provider'],
 ): AuditTrailProvider[] {

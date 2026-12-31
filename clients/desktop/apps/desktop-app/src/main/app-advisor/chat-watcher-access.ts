@@ -12,10 +12,6 @@ import {
   type ProjectOwnerContext,
 } from '@canopy/desktop-shared/types';
 import {
-  findProjectTask,
-  type ProjectTaskLookupReader,
-} from '@canopy/desktop-shared/lib/project-tasks';
-import {
   botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
@@ -53,13 +49,15 @@ import {
   WatcherChatUnreadableError,
 } from '../project-discovery/runtime-state';
 import {
-  isDiscoverableTask,
+  isDiscoverableWorkEntry,
+  isDiscoverableWorktree,
   listDiscoverableTaskIds,
 } from '../project-discovery/chats-list';
-import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
-import { readSessionChatIds } from '../services/session-chat-scope-reads';
-import { readCommittedTaskSnapshot } from '../project-discovery/sources';
-import { discoveryTaskReader } from '../project-discovery/task-reader';
+import {
+  readCommittedTaskSnapshot,
+  readProjectEntries,
+  readProjectWorktree,
+} from '../project-discovery/sources';
 import {
   ensureBotRegistryLoaded,
   requireBot,
@@ -75,6 +73,7 @@ import {
   recordWatcherInspectResource,
 } from '../observability/work-aggregates';
 
+/** Safe to project: never propagate target-derived errors from policy/storage. */
 export class ChatWatcherAccessError extends Error {
   public constructor(public readonly reason: ChatWatcherAvailability) {
     super('Chat watcher access is unavailable.');
@@ -91,12 +90,14 @@ export type ChatWatcherAccessDecision =
       sourceOwner: ProjectOwnerContext | null;
       resourceIncarnation: string;
       primaryAlias?: { alias: true; primaryRevision: number };
+      /** Main-only, authorized scope for TranscriptReader's bound turn query. */
       context?: AuthorizedWatcherChatIdentity;
       botAdmission?: BotEffectAdmission;
     }
   | {
       allowed: false;
       reason: ChatWatcherAvailability;
+      /** CAN-10128: the chat state could not be read; not a denial. */
       stateUnreadable?: true;
     };
 
@@ -108,17 +109,6 @@ export type LegacyChatWatcherAccessResolution =
     }
   | { ok: false; reason: ChatWatcherAvailability };
 
-const watcherTaskReader: ProjectTaskLookupReader = {
-  readWorkEntries: (projectId) => {
-    recordWatcherAccessRead('registry.coworkEntries');
-    return discoveryTaskReader.readWorkEntries(projectId);
-  },
-  readWorktree: (projectId, taskId) => {
-    recordWatcherAccessRead('registry.worktrees');
-    return discoveryTaskReader.readWorktree(projectId, taskId);
-  },
-};
-
 const resourceCaller: ProjectDiscoveryCaller = {
   kind: 'app_advisor',
   chatId: 'chat-watcher-resource-policy',
@@ -128,6 +118,8 @@ function callerFor(
   trusted: TrustedChatWatcherRecipient,
 ): ProjectDiscoveryCaller {
   const { destination, recipient } = trusted;
+  // Reject inconsistent main-side identities rather than silently switching a
+  // delegate's authority or letting a destination decoration create a delegate.
   if (
     (recipient.kind === 'root' && destination.delegationId !== undefined) ||
     (recipient.kind === 'delegate' &&
@@ -164,6 +156,7 @@ function sameOwner(
 class AccountChangedDuringRead extends Error {}
 class PrimaryChangedDuringRead extends Error {}
 
+/** Every await drains already queued account transitions before using its result. */
 async function coherentRead<T>(
   epoch: number,
   read: () => Promise<T>,
@@ -215,6 +208,9 @@ function assertBotLiveScope(
 ): void {
   const { taskId } = address;
   if (taskId === COWORK_HOME_WORKTREE_ID) {
+    // A custom Bot's home, or a chat in the Orchestrator's home while it has
+    // a Primary (Bots on, BOTS-20 slice 3; chat tabs beside the Primary,
+    // owner decision 2026-12-03); never the Orchestrator's home as a whole.
     if (
       bot.kind !== 'custom' &&
       (address.chatId === undefined ||
@@ -290,6 +286,12 @@ type ResourceSnapshot = {
   context?: AuthorizedWatcherChatIdentity;
 };
 
+/**
+ * Discovery's JSON incarnation also contains mutable name/readiness metadata.
+ * Project watcher evidence binds only stable identity/generation facts. Apply
+ * the same projection to saved evidence so pre-change receipts survive renames;
+ * opaque incarnation formats (including bot IDs) retain exact equality.
+ */
 export function normalizeChatWatcherResourceIncarnation(
   incarnation: string,
 ): string {
@@ -317,6 +319,7 @@ export function normalizeChatWatcherResourceIncarnation(
   }
 }
 
+/** Advisor bypasses caller owner policy, never canonical resource eligibility. */
 async function inspectResource(
   sample: ResourceTargetSample,
   epoch: number,
@@ -351,7 +354,9 @@ async function inspectResource(
       const taskId = address.taskId;
       const chats = await coherentRead(epoch, () => {
         recordWatcherAccessRead('taskSnapshot');
-        return readTaskWatcherChats(bot.projectId, taskId, { askOnce: true });
+        // The daemon does not serve Bot scopes, so this stays main's
+        // committed read, projected as every watcher chat is (CAN-10128).
+        return readTaskWatcherChats(bot.projectId, taskId);
       });
       context = watcherChatIdentity(
         bot.projectId,
@@ -388,6 +393,7 @@ async function inspectResource(
     recordWatcherAccessRead('identity');
     return requireAuthorizedProjectIdentity(address.projectId, resourceCaller);
   });
+  // Policy maps legacy aliases; explicit watcher targets must be canonical.
   if (project.projectId !== address.projectId)
     throw new ChatWatcherAccessError('runtime_unavailable');
   if (project.readiness !== 'ready' || project.synthetic)
@@ -397,15 +403,27 @@ async function inspectResource(
   let taskCreatedAt: string | undefined;
   const requestedTaskId = address.taskId;
   if (requestedTaskId !== undefined) {
-    const task = await coherentRead(epoch, () =>
-      findProjectTask(
-        { projectId: address.projectId, type: project.type },
-        requestedTaskId,
-        watcherTaskReader,
-      ),
-    );
-    if (!task || !isDiscoverableTask(task))
-      throw new ChatWatcherAccessError('runtime_unavailable');
+    let task: { createdAt?: string } | undefined;
+    if (project.type === 'cowork')
+      task = (
+        await coherentRead(epoch, () => {
+          recordWatcherAccessRead('registry.coworkEntries');
+          return readProjectEntries(address.projectId);
+        })
+      ).entries.find(
+        (candidate) =>
+          candidate.id === requestedTaskId &&
+          isDiscoverableWorkEntry(candidate),
+      );
+    else {
+      const worktree = await coherentRead(epoch, () => {
+        recordWatcherAccessRead('registry.worktrees');
+        return readProjectWorktree(address.projectId, requestedTaskId);
+      });
+      task =
+        worktree && isDiscoverableWorktree(worktree) ? worktree : undefined;
+    }
+    if (!task) throw new ChatWatcherAccessError('runtime_unavailable');
     taskCreatedAt = task.createdAt;
   }
   let context: AuthorizedWatcherChatIdentity | undefined;
@@ -417,6 +435,7 @@ async function inspectResource(
       chatId: address.chatId,
     };
     context = await coherentRead(epoch, () => {
+      // Its one committed task snapshot read.
       recordWatcherAccessRead('taskSnapshot');
       return resolveAuthorizedWatcherChat(chatAddress, project, {
         id: taskId,
@@ -474,6 +493,12 @@ export async function captureChatWatcherBotAdmission(
   }
 }
 
+/**
+ * Current eligibility is sampled twice around caller policy. Comparing stable
+ * resource facts catches owner/parent recreation without an account event;
+ * runtime state, activity and transcript revision deliberately are not bindings.
+ * Reinvoke after enrichment and at each delivery ingress, never cache an allow.
+ */
 export async function decideChatWatcherAccess(
   recipient: TrustedChatWatcherRecipient,
   target: ResolvedChatWatcherTarget,
@@ -486,6 +511,8 @@ export async function decideChatWatcherAccess(
     target.kind === 'bot' ||
     isBotProjectId(target.address.projectId) ||
     isBotProjectId(recipient.destination.projectId);
+  // Account refreshes and Primary handoffs invalidate one sample, not the
+  // durable event. A handoff retries against the new alias target.
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       const caller = callerFor(recipient);
@@ -617,6 +644,7 @@ export async function decideChatWatcherAccess(
   return { allowed: false, reason: 'runtime_unavailable' };
 }
 
+/** Resolves main-owned project type and verifies the complete live parent chain. */
 export async function resolveChatWatcherTarget(
   entry: CanonicalChatWatcherEntry,
   recipient?: TrustedChatWatcherRecipient,
@@ -688,6 +716,11 @@ export async function resolveChatWatcherTarget(
   throw new ChatWatcherAccessError('runtime_unavailable');
 }
 
+/**
+ * Historical rows remain untouched. Resolve live cowork metadata through the
+ * dispatcher, never assume task=chat or accept an archive-only match. Multiple
+ * live parents are corruption, not permission to pick the first one.
+ */
 export async function resolveLegacyChatWatcher(
   legacy: UnresolvedLegacyChatWatcher,
 ): Promise<LegacyChatWatcherAccessResolution> {
@@ -712,15 +745,12 @@ export async function resolveLegacyChatWatcher(
       const matches: string[] = [];
       for (const taskId of tasks) {
         assertLiveScope(project.projectId, taskId);
-        const live = await coherentRead(epoch, async () => {
+        const snapshot = await coherentRead(epoch, () => {
           recordWatcherAccessRead('taskSnapshot');
-          if (!isChatStateConstructionAdmitted())
-            return (await readSessionChatIds(project.projectId, taskId)).live;
-          return (await readCommittedTaskSnapshot(project.projectId, taskId))
-            .tabsFile.tabs;
+          return readCommittedTaskSnapshot(project.projectId, taskId);
         });
         if (
-          live.some(
+          snapshot.tabsFile.tabs.some(
             (tab) => tab.kind !== 'file' && tab.id === legacy.target.chatId,
           )
         )

@@ -4,6 +4,9 @@ import path from 'node:path';
 import { seedDemoWorkspaces } from '../demoWorkspaces.mjs';
 import { seedWorktreeChat } from './index.mjs';
 
+// Root-H [ A | V[H[B,C],D] | V[E,F,G] | V[H,I] ]. Independent
+// vertical boundaries deliberately do not line up. Only B owns a chat;
+// C is an idle terminal placeholder; the others are seeded activity sections.
 export function seedInnerPanelLayout(
   userDataDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-inner-panels-')),
 ) {
@@ -20,7 +23,7 @@ export function seedInnerPanelLayout(
         blocks: [
           {
             type: 'text',
-            text: 'Use the side panel toggle to hide A and bring it back. The chat stays open.',
+            text: 'B and C share a full edge. Collapse either panel to give its sibling more space. This chat remains mounted while collapsed.',
           },
         ],
       },
@@ -37,7 +40,7 @@ export function seedInnerPanelLayout(
   };
   const leaf = (id, size) => ({
     type: 'leaf',
-    groupId: id === 'A' ? 'group-extras' : `inner-${id}`,
+    groupId: `inner-${id}`,
     panels: [
       {
         panelId: id === 'B' ? 'panel-chat-seed-chat' : `inner-panel-${id}`,

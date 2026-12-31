@@ -4,6 +4,8 @@ import {
   type PersistedChatMessage,
 } from '@canopy/agent-transcript';
 
+// The resume rule lives in `@canopy/agent-transcript` so the browser-safe
+// Remote Control adapter shares it; re-exported here for existing importers.
 export {
   computeUsageLimitResumePrompt,
   isAgentActivityBlock,
@@ -14,6 +16,7 @@ export {
   type UsageLimitResumePrompt,
 } from '@canopy/agent-transcript';
 
+/** Missing, empty or promptless history cannot support a confident preview. */
 export function describeUsageLimitResumePromptKind(
   messages: readonly PersistedChatMessage[] | undefined,
 ): UsageLimitedChatItem['resumePromptKind'] {

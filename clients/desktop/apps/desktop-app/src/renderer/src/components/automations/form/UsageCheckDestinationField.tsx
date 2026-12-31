@@ -14,18 +14,30 @@ import {
 import { openChatTurnDestination } from '../resolveAutomationRunDestination';
 import type { WorktreeSessionTarget } from '../worktreeSessionPrompt';
 
+/** A chat saved without a title. */
 export const USAGE_CHECK_UNTITLED_CHAT_LABEL = `Untitled ${CHAT_UNIT_LABEL.toLowerCase()}`;
 
+/** A custom Bot the Bots registry doesn't list (Bots off, not loaded, deleted). */
 export const USAGE_CHECK_UNAVAILABLE_BOT_LABEL = 'Unavailable Bot';
 
+/** A project chat's check saved without its project's name. */
 export const USAGE_CHECK_UNNAMED_PROJECT_LABEL = 'Project';
 
+/** One part of the destination's name; user-authored parts are masked. */
 interface DestinationPart {
   readonly key: string;
   readonly label: string;
   readonly userAuthored: boolean;
 }
 
+/**
+ * CAN-9862: the destination of a usage check ("Resume chat when … is back"),
+ * read-only. The check was made for one chat's interruption (an Orchestrator,
+ * Bot or project chat), and main refuses any save that changes its chat, so the
+ * editor names that chat instead of offering the Target controls. The names
+ * are the ones saved when the check was made; Open chat checks the chat
+ * still exists.
+ */
 export function UsageCheckDestinationField({
   target,
 }: {
@@ -42,6 +54,8 @@ export function UsageCheckDestinationField({
       : snapshot.bots.find(
           (bot) => bot.botId === botId && bot.deletedAt === null,
         );
+  // A Bot chat is named by its Bot; a project chat by its project and
+  // worktree as saved when the check was made.
   const place: DestinationPart[] =
     botId === APP_ADVISOR_BOT_ID
       ? [{ key: 'bot', label: ORCHESTRATOR_LABEL, userAuthored: false }]
@@ -98,6 +112,7 @@ export function UsageCheckDestinationField({
           {parts.map((part, index) => (
             <span key={part.key}>
               {index > 0 ? ' · ' : null}
+              {/* Bot, project, worktree and chat names are user-authored. */}
               <span
                 className={
                   part.userAuthored ? POSTHOG_REPLAY_MASK_CLASS : undefined

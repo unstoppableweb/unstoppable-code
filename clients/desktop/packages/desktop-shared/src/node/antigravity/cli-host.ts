@@ -11,6 +11,10 @@ import type { AntigravityPromptHost } from '../pipelines/antigravity-prompt-runn
 import { openAntigravityRuntime } from './runtime';
 import { authorizeAntigravityTool } from './tool-approval';
 
+/**
+ * Run-start check for a workflow that still needs Google: the saved
+ * connection, without opening the native runtime.
+ */
 export async function preflightCliAntigravity(
   signal?: AbortSignal,
 ): Promise<void> {
@@ -22,6 +26,7 @@ export async function preflightCliAntigravity(
     );
 }
 
+/** Source and packaged CLI use native auth without a desktop process. */
 export function createCliAntigravityHost(
   request: AntigravityPromptRunnerRequest,
 ): AntigravityPromptHost {
@@ -40,6 +45,7 @@ export function createCliAntigravityHost(
     signal.throwIfAborted();
   };
   return {
+    // Admission before open checks preferences; the live watch starts in open.
     async assertEnabled() {
       if (opened) return assertEnabled();
       signal.throwIfAborted();

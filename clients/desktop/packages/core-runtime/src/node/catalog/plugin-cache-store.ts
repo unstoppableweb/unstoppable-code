@@ -49,22 +49,49 @@ import {
   projectPluginCacheHostPaths,
 } from './plugin-cache-paths';
 
+/*
+ * CAN-9911 T03: the daemon-owned publication of the plugin catalog metadata
+ * (`plugins_cache`) and the plugin cache index (`plugin_cache_index`). One
+ * serialized slot per daemon validates, normalizes and installs each document;
+ * the port supplies the format rules and the admitted atomic write. Electron
+ * main keeps producing the documents and publishes only through here.
+ */
+
 export type PluginCacheDocument = 'plugins_cache' | 'plugin_cache_index';
 
+/** Disk-facing rules for the two documents, composed by the daemon. */
 export interface PluginCacheDocumentPort {
+  /** True when the stored catalog is a legacy (version 1) document. */
   readonly catalogIsLegacy: () => Promise<boolean>;
+  /**
+   * Validate a catalog with host paths, merge it over the stored one (keeping
+   * the stored provider stamp unless `advanceProviderStamp`), redact source
+   * credentials, and return the serializable committed document. Throws when
+   * the document is not a valid catalog.
+   */
   readonly normalizeCatalog: (
     catalog: unknown,
     advanceProviderStamp: boolean,
   ) => Promise<unknown>;
+  /** Validate an index with host paths and return its serializable form. */
   readonly normalizeIndex: (index: unknown) => unknown;
+  /**
+   * Install one normalized document atomically and durably as the admitted
+   * daemon writer. A {@link StorageOutcomeUnknownError} means it may be
+   * installed. {@link createPluginCacheDiskInstall} is the production one.
+   */
   readonly install: (
     document: PluginCacheDocument,
     data: unknown,
   ) => Promise<void> | void;
+  /**
+   * sha256 of both documents as they are on disk now (an absent file counts
+   * as empty). {@link createPluginCacheDiskDigest} is the production one.
+   */
   readonly digest: () => Promise<string>;
 }
 
+/** The module both ownership rows admit as their one writer. */
 export const PLUGIN_CACHE_WRITER_MODULE =
   'packages/core-runtime/src/node/catalog/plugin-cache-store.ts';
 
@@ -74,11 +101,15 @@ const DOCUMENT_FILES: Readonly<Record<PluginCacheDocument, string>> = {
 };
 
 export interface PluginCacheDiskInstallOptions {
+  /** The daemon's canonical data root. */
   readonly dataRoot: string;
+  /** core-platform's directory flush. */
   readonly flushDirectorySync: (directory: string) => void;
+  /** Trusted composition only; defaults to the compiled ownership rows. */
   readonly ownership?: readonly StorageOwnershipRow[];
 }
 
+/** The digest of both documents on disk, for tokens that outlive a daemon run. */
 export function createPluginCacheDiskDigest(
   dataRoot: string,
 ): PluginCacheDocumentPort['digest'] {
@@ -101,6 +132,13 @@ export function createPluginCacheDiskDigest(
   };
 }
 
+/**
+ * The daemon's admitted install of one catalog document: the claim is
+ * admitted before anything is written, a complete synced sibling is renamed
+ * over the target, then the folder is flushed. A failed flush after the
+ * rename is a storage outcome-unknown error; an earlier failure removes the
+ * sibling and leaves the target as it was.
+ */
 export function createPluginCacheDiskInstall(
   options: PluginCacheDiskInstallOptions,
 ): PluginCacheDocumentPort['install'] {
@@ -119,24 +157,26 @@ export function createPluginCacheDiskInstall(
     );
     let installed = false;
     try {
-      // eslint-disable-next-line admitted-writers/no-unadmitted-write -- installs only plugins-cache.json and plugin-cache-index.json, never plugin_cache payloads; remove when matching tells plugin-cache from plugin-cache-index.json
+      // eslint-disable-next-line admitted-writers/no-unadmitted-write -- Only installs plugins-cache.json and plugin-cache-index.json (plugins_cache, plugin_cache_index), never plugin_cache payloads; remove when namespace matching distinguishes plugin-cache from plugin-cache-index.json.
       const fd = openSync(tempPath, 'wx', 0o600);
       try {
-        // eslint-disable-next-line admitted-writers/no-unadmitted-write -- installs only plugins-cache.json and plugin-cache-index.json, never plugin_cache payloads; remove when matching tells plugin-cache from plugin-cache-index.json
+        // eslint-disable-next-line admitted-writers/no-unadmitted-write -- Only installs plugins-cache.json and plugin-cache-index.json (plugins_cache, plugin_cache_index), never plugin_cache payloads; remove when namespace matching distinguishes plugin-cache from plugin-cache-index.json.
         writeFileSync(fd, JSON.stringify(data, null, 2), { encoding: 'utf8' });
         fsyncSync(fd);
       } finally {
         closeSync(fd);
       }
-      // eslint-disable-next-line admitted-writers/no-unadmitted-write -- installs only plugins-cache.json and plugin-cache-index.json, never plugin_cache payloads; remove when matching tells plugin-cache from plugin-cache-index.json
+      // eslint-disable-next-line admitted-writers/no-unadmitted-write -- Only installs plugins-cache.json and plugin-cache-index.json (plugins_cache, plugin_cache_index), never plugin_cache payloads; remove when namespace matching distinguishes plugin-cache from plugin-cache-index.json.
       renameWithRetry(tempPath, filePath);
       installed = true;
     } finally {
       if (!installed) {
         try {
-          // eslint-disable-next-line admitted-writers/no-unadmitted-write -- installs only plugins-cache.json and plugin-cache-index.json, never plugin_cache payloads; remove when matching tells plugin-cache from plugin-cache-index.json
+          // eslint-disable-next-line admitted-writers/no-unadmitted-write -- Only installs plugins-cache.json and plugin-cache-index.json (plugins_cache, plugin_cache_index), never plugin_cache payloads; remove when namespace matching distinguishes plugin-cache from plugin-cache-index.json.
           unlinkSync(tempPath);
-        } catch {}
+        } catch {
+          // The sibling may never have been created.
+        }
       }
     }
     try {
@@ -148,8 +188,14 @@ export function createPluginCacheDiskInstall(
 }
 
 export interface PluginCacheStoreOptions {
+  /** Roots this daemon resolved itself; `data` is its canonical data root. */
   readonly roots: PluginCacheRootPaths;
   readonly port: PluginCacheDocumentPort;
+  /** Called after any install that may have changed a document. */
+  readonly onPublished?: (document: PluginCacheDocument) => void;
+  readonly maxIdempotencyEntries?: number;
+  /** Test seam for the run identity. */
+  readonly instance?: string;
 }
 
 export type WorkerCatalogCacheHandlers = CanopyDispatcherInstructionHandlerMap<
@@ -157,8 +203,9 @@ export type WorkerCatalogCacheHandlers = CanopyDispatcherInstructionHandlerMap<
 >;
 
 const NEVER: CanopyRetryDirective = { kind: 'never' };
+/** Stands in for a digest that could not be read; never matches disk. */
 const UNREADABLE_DIGEST = '0'.repeat(64);
-const MAX_IDEMPOTENCY_ENTRIES = 256;
+const DEFAULT_MAX_IDEMPOTENCY_ENTRIES = 256;
 
 type Definitions = typeof WORKER_CATALOG_CACHE_INSTRUCTION_DEFINITIONS;
 type PublishResult = CanopySchemaOutput<
@@ -227,10 +274,18 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/*
+ * CAN-9911 T06 (D1): the store behind the `worker.catalog.cache.*` handlers,
+ * shared in process with the daemon's marketplace service so both publish
+ * through one queue, one revision and one instance id. The handlers add only
+ * keyed replay; every fence, validation and install runs here.
+ */
+
 type PairResult = CanopySchemaOutput<
   Definitions['worker.catalog.cache.publishPair']['result']
 >;
 
+/** A document as the wire carries it (portable, with attested roots) or already in host form. */
 export type PluginCacheDocumentForm =
   | {
       readonly form: 'portable';
@@ -251,6 +306,7 @@ export type PluginCachePublishPairRequest = PluginCacheDocumentForm & {
   readonly expected: WorkerCatalogCacheToken | null;
 };
 
+/** In process only: the normalized catalog this publication installed. */
 export interface PluginCacheCommittedCatalog {
   readonly committedCatalog?: unknown;
 }
@@ -258,6 +314,7 @@ export interface PluginCacheCommittedCatalog {
 export interface PluginCacheStore {
   readonly instance: string;
   token(): Promise<WorkerCatalogCacheToken>;
+  /** Refuses, as `publish` would, while the stored catalog is legacy. */
   assertCurrent(): Promise<void>;
   publish(
     request: PluginCachePublishRequest,
@@ -267,6 +324,19 @@ export interface PluginCacheStore {
   ): Promise<PairResult & PluginCacheCommittedCatalog>;
 }
 
+/** Either the store's own options (a private store) or a store to share. */
+export type WorkerCatalogCacheHandlerOptions =
+  | PluginCacheStoreOptions
+  | {
+      readonly store: PluginCacheStore;
+      readonly maxIdempotencyEntries?: number;
+    };
+
+function storeOf(options: WorkerCatalogCacheHandlerOptions): PluginCacheStore {
+  return 'store' in options ? options.store : createPluginCacheStore(options);
+}
+
+/** Local reads only. The caller retains provider processes, progress and publication. */
 export interface MarketplaceDiskScanPort {
   scan(request: MarketplaceScanRequest): Promise<{
     tainted: boolean;
@@ -276,11 +346,17 @@ export interface MarketplaceDiskScanPort {
   }>;
 }
 
+/**
+ * The `worker.catalog.cache.*` module: the only writer of `plugins_cache` and
+ * `plugin_cache_index` once composed.
+ */
 export function createWorkerCatalogCacheModule(
   options: PluginCacheStoreOptions,
   scan: MarketplaceDiskScanPort,
+  /** The store this module serves, when the host shares it (CAN-9911 S1). */
   store?: PluginCacheStore,
 ): RuntimeModule {
+  // One store answers the token and serves the publications it fences.
   const served = store ?? createPluginCacheStore(options);
   return defineRuntimeModule({
     name: 'worker.catalog.cache',
@@ -338,7 +414,10 @@ export function createWorkerCatalogCacheModule(
           }
         },
       },
-      instructions: createWorkerCatalogCacheHandlers(served),
+      instructions: createWorkerCatalogCacheHandlers({
+        store: served,
+        maxIdempotencyEntries: options.maxIdempotencyEntries,
+      }),
       streams: {},
     },
   });
@@ -347,9 +426,10 @@ export function createWorkerCatalogCacheModule(
 export function createPluginCacheStore(
   options: PluginCacheStoreOptions,
 ): PluginCacheStore {
-  const instance = randomUUID();
+  const instance = options.instance ?? randomUUID();
   let revision = 0;
   let tail: Promise<unknown> = Promise.resolve();
+  // Read per call: the roots object is the daemon's own resolution.
   const digestOf = (root: string): string | undefined => {
     const spelling = WORKER_CATALOG_CACHE_ROOTS.find(
       (candidate) => candidate === root,
@@ -358,6 +438,8 @@ export function createPluginCacheStore(
     return path ? pluginCacheRootDigest(path) : undefined;
   };
 
+  // An unreadable document must not erase an outcome already recorded: the
+  // token then carries a digest no disk state matches, valid only in-run.
   const diskDigest = (): Promise<string> =>
     options.port.digest().catch(() => UNREADABLE_DIGEST);
   const token = async (): Promise<WorkerCatalogCacheToken> => ({
@@ -366,6 +448,7 @@ export function createPluginCacheStore(
     digest: await diskDigest(),
   });
 
+  /** A refusal carrying the token after the attempt and its outcomes. */
   const refuse = async (
     kind: CanopyErrorKind,
     code: CanopyOperationCode,
@@ -400,6 +483,11 @@ export function createPluginCacheStore(
     }
   };
 
+  /**
+   * The optimistic fence. Within one daemon run the revision must match. A
+   * token from an earlier run is current only while this run has published
+   * nothing and both documents on disk are still the ones that token saw.
+   */
   const checkToken = async (
     expected: WorkerCatalogCacheToken | null,
   ): Promise<void> => {
@@ -418,6 +506,7 @@ export function createPluginCacheStore(
       );
   };
 
+  /** Resolve against the attested roots only; any other root is refused. */
   const resolve = async (
     document: unknown,
     attested: Readonly<Record<string, string | undefined>>,
@@ -442,6 +531,7 @@ export function createPluginCacheStore(
     }
   };
 
+  /** A host-form document is used as given; a portable one is resolved. */
   const hostForm = (
     document: unknown,
     form: PluginCacheDocumentForm,
@@ -458,6 +548,7 @@ export function createPluginCacheStore(
       throw await refuse(
         'invalid_argument',
         WORKER_CATALOG_CACHE_CODES.invalid,
+        // The format rules' own messages name no path.
         errorMessage(error),
         [],
         error,
@@ -474,6 +565,7 @@ export function createPluginCacheStore(
       );
   };
 
+  /** Install one document; a refusal carries every outcome so far. */
   const install = async (
     document: 'plugins_cache' | 'plugin_cache_index',
     data: unknown,
@@ -489,7 +581,10 @@ export function createPluginCacheStore(
         document,
         state: uncertain ? 'installed_uncertain' : 'not_installed',
       });
-      if (uncertain) revision += 1;
+      if (uncertain) {
+        revision += 1;
+        options.onPublished?.(document);
+      }
       if (
         error instanceof CanopyOperationError &&
         error.payload.code === WORKER_CATALOG_CACHE_CODES.legacy
@@ -501,6 +596,7 @@ export function createPluginCacheStore(
           outcomes,
           error,
         );
+      // The reply names no host path: only the error's code crosses.
       const code: unknown = Reflect.get(Object(error), 'code');
       throw await refuse(
         uncertain ? 'unavailable' : 'internal',
@@ -516,10 +612,13 @@ export function createPluginCacheStore(
     }
     outcomes.push({ document, state: 'durable' });
     revision += 1;
+    options.onPublished?.(document);
   };
 
   return {
     instance,
+    // Observe both documents and their revision in one publication slot.
+    // Replies and refusals already hold that slot and call token() directly.
     token: () => enqueue(token),
     assertCurrent: () => assertCatalogCurrent(false),
     publish: (request) =>
@@ -548,6 +647,8 @@ export function createPluginCacheStore(
         if (request.form === 'portable') await checkRoots(request.roots);
         await checkToken(request.expected);
         await assertCatalogCurrent(false);
+        // Validate both first; a failed or uncertain index never attempts
+        // the catalog.
         const resolvedIndex = await hostForm(request.index, request);
         const normalizedIndex = await normalize(() =>
           options.port.normalizeIndex(resolvedIndex),
@@ -577,9 +678,18 @@ export function createPluginCacheStore(
   };
 }
 
-function createWorkerCatalogCacheHandlers(
-  store: PluginCacheStore,
+export function createWorkerCatalogCacheHandlers(
+  options: WorkerCatalogCacheHandlerOptions,
 ): WorkerCatalogCacheHandlers {
+  const store = storeOf(options);
+  const maxEntries =
+    options.maxIdempotencyEntries ?? DEFAULT_MAX_IDEMPOTENCY_ENTRIES;
+
+  /**
+   * Keyed replay by caller, key and parameter fingerprint, per operation. The
+   * store serializes the effect; a pending receipt is recorded before it is
+   * queued, so a same-key retry never queues a second write.
+   */
   const createKeyed = <T>(): ((
     params: Record<string, unknown> & {
       readonly _meta: { readonly idempotencyKey: string };
@@ -591,9 +701,10 @@ function createWorkerCatalogCacheHandlers(
     const remember = (key: string, entry: Recorded<T>): void => {
       receipts.delete(key);
       receipts.set(key, entry);
-      if (receipts.size <= MAX_IDEMPOTENCY_ENTRIES) return;
+      if (receipts.size <= maxEntries) return;
+      // Never drop a pending receipt: a same-key retry would write twice.
       for (const [candidate, recorded] of receipts) {
-        if (receipts.size <= MAX_IDEMPOTENCY_ENTRIES) break;
+        if (receipts.size <= maxEntries) break;
         if (recorded.status !== 'pending') receipts.delete(candidate);
       }
     };

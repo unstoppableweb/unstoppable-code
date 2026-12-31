@@ -84,6 +84,7 @@ export function getPersonalOrganizationUpgradeService(): PersonalOrganizationUpg
       await reprobeAndApplyCanopyCloudEnforcedSettings();
       await getWorkspaceContextService().whenIdle();
       const after = await identity();
+      // This refresh may publish one same-account event; any further epoch is external.
       if (
         after.accountId !== before.accountId ||
         after.credentials.apiKey !== before.credentials.apiKey ||
@@ -123,6 +124,12 @@ export function getPersonalOrganizationUpgradeService(): PersonalOrganizationUpg
   return service;
 }
 
+/**
+ * Attaches Electron main's peer host responder bridge for daemon-owned
+ * personal-upgrade conversion and startup recovery (CAN-9912 L6).
+ * Core-daemon itself owns `<data>/personal-organization-upgrade.json` and
+ * runs `resume()` on startup and context/account changes.
+ */
 export function startPersonalOrganizationUpgradeRecovery(): void {
   const context = getWorkspaceContextService();
   const attach = (): void => {

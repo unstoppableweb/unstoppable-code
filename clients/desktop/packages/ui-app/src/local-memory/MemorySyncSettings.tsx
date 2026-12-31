@@ -35,33 +35,50 @@ import {
 
 export type { MemorySyncReviewUiState };
 
+/**
+ * The Sync section as its host's assistant context sees it: the switches,
+ * the user scope's state and counts, and the dialog open in it.
+ */
 export interface MemorySyncSettingsUiState {
+  /** Memory sync is offered here, so the section shows. */
   readonly available: boolean;
   readonly signedIn: boolean;
   readonly enabled: boolean;
   readonly userScope: 'sync' | 'device_only' | null;
   readonly cloudConsolidation: 'allowed' | 'disallowed' | null;
   readonly scopeState: LocalMemorySyncScopeState | null;
+  /** "This computer's memories aren't synced yet" shows with its review. */
   readonly needsReview: boolean;
   readonly conflicts: number;
   readonly waitingToSend: number;
   readonly keptOnDevice: number;
   readonly restoreBeforeMergeAvailable: boolean;
   readonly saving: boolean;
+  /** A control's failure is showing, as a code. */
   readonly failure: string | null;
   readonly review: MemorySyncReviewUiState | null;
   readonly confirming: 'delete' | 'restore' | null;
 }
 
+/**
+ * Where the sync controls render. `section` (the default) is the whole Sync
+ * section with its heading. `rows` is the switches only, as rows of the
+ * host's group: "Sync across computers", then each setting that depends on
+ * it as a row of its own, with the merge review prompt under the first.
+ * `manage` is the section a host shows beside the memories themselves: the
+ * merge review prompt, the status, the restore and deleting from the cloud.
+ */
 export type MemorySyncSettingsPlacement = 'section' | 'rows' | 'manage';
 
 export interface MemorySyncSettingsProps {
   readonly sync: LocalMemorySyncClient;
   readonly notify: LocalMemoryNotify;
+  /** What the section shows, for the host's assistant context. */
   readonly onUiStateChange?: (state: MemorySyncSettingsUiState | null) => void;
   readonly placement?: MemorySyncSettingsPlacement;
 }
 
+/** Sync is on for the user scope and this computer's memories wait for a review. */
 function memorySyncNeedsReview(state: LocalMemorySyncState): boolean {
   const user = state.user;
   return (
@@ -106,6 +123,12 @@ function memorySyncSettingsUiState(
   };
 }
 
+/**
+ * Settings › Memory's sync section (design §14.4, §17, D11): the account's
+ * opt-in, the switch for memories saved for every project, consent for the
+ * cloud to consolidate, the first-enable merge, the restore that undoes it,
+ * and deleting from the cloud, which is not the same as turning sync off.
+ */
 export function MemorySyncSettings({
   sync,
   notify,
@@ -122,13 +145,11 @@ export function MemorySyncSettings({
   const [confirming, setConfirming] = useState<'delete' | 'restore' | null>(
     null,
   );
-  const [confirmFor, setConfirmFor] = useState<{
-    readonly accountId: string | null;
-    readonly preMergeRevision: number | null;
-  }>({ accountId: null, preMergeRevision: null });
   const [busy, setBusy] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
+  // The host already recorded the rejection behind `confirmError`.
   const [confirmRecorded, setConfirmRecorded] = useState(false);
+  // A control's answer shows at once; the next broadcast replaces it.
   const [override, setOverride] = useState<LocalMemorySyncState | null>(null);
   useEffect(() => {
     setOverride(null);
@@ -169,10 +190,7 @@ export function MemorySyncSettings({
     setSaving(key);
     setFailure(null);
     try {
-      const result = await sync.updateSettings(
-        patch,
-        current.accountId ?? null,
-      );
+      const result = await sync.updateSettings(patch);
       setOverride(result.state);
       if (!result.ok) setFailure(result.code);
     } catch {
@@ -189,12 +207,9 @@ export function MemorySyncSettings({
     try {
       const result =
         confirming === 'delete'
-          ? await sync.deleteFromCloud(confirmFor.accountId)
-          : confirmFor.preMergeRevision !== null
-            ? await sync.restore(
-                confirmFor.preMergeRevision,
-                confirmFor.accountId,
-              )
+          ? await sync.deleteFromCloud()
+          : user?.preMergeRevision != null
+            ? await sync.restore(user.preMergeRevision)
             : null;
       if (result === null) return;
       setOverride(result.state);
@@ -215,15 +230,6 @@ export function MemorySyncSettings({
     } finally {
       setBusy(false);
     }
-  };
-
-  const openConfirm = (kind: 'delete' | 'restore'): void => {
-    setConfirmError(null);
-    setConfirmFor({
-      accountId: current.accountId ?? null,
-      preMergeRevision: user?.preMergeRevision ?? null,
-    });
-    setConfirming(kind);
   };
 
   const needsMerge = memorySyncNeedsReview(current);
@@ -369,7 +375,10 @@ export function MemorySyncSettings({
           <Button
             variant="secondary"
             size="compact"
-            onClick={() => openConfirm('restore')}
+            onClick={() => {
+              setConfirmError(null);
+              setConfirming('restore');
+            }}
             data-testid="memory-sync-restore-premerge"
           >
             Restore…
@@ -386,7 +395,10 @@ export function MemorySyncSettings({
           <Button
             variant="ghost-destructive"
             size="compact"
-            onClick={() => openConfirm('delete')}
+            onClick={() => {
+              setConfirmError(null);
+              setConfirming('delete');
+            }}
             data-testid="memory-sync-delete-cloud"
           >
             Delete…
@@ -396,6 +408,8 @@ export function MemorySyncSettings({
     ) : null;
 
   if (placement === 'rows') {
+    // Each setting is a row of the host's group, with a divider; the prompt,
+    // a failure and the review dialog ride under the first row.
     return (
       <>
         <SettingsRowsRow

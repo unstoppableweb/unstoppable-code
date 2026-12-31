@@ -20,6 +20,11 @@ import {
   selectedBackgroundProcessTaskId,
 } from '@/lib/current-ui-state/backgroundProcessesUiState';
 
+/**
+ * A paired task's processes come from its transcripts only, so their counts
+ * would claim too much: its computer's live status doesn't reach these rows
+ * yet, and an older computer serves none (CAN-7777, CAN-8856).
+ */
 const PAIRED_HEADER_CHROME = {
   update: { subtitle: 'Update needed', collapsedIconColor: 'muted' },
   transcript: {
@@ -38,6 +43,7 @@ export function useBackgroundProcessesHeaderChrome(
   return PAIRED_HEADER_CHROME[reads === 'update' ? 'update' : 'transcript'];
 }
 
+/** Owns the `chat.backgroundProcesses` App Advisor slice while the section body is mounted. */
 function BackgroundProcessesUiStateReporter({
   projectId,
   worktreeId,

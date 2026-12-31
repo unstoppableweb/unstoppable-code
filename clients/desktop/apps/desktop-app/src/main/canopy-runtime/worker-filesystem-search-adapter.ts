@@ -1,7 +1,6 @@
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { type CanopyHandlerContext } from '@canopy/core-runtime';
 import {
-  FILESYSTEM_SEARCH_REMOTE_DEVICE_MAX_WALKS,
   filesystemSearchError,
   type FilesystemSearchEngine,
   type FilesystemSearchPage,
@@ -40,9 +39,14 @@ export interface WorkerFilesystemSearchServices {
     worktreeId: string,
   ): Promise<FileBrowserRootsResult>;
   readFileIndexingPreferences(): Promise<FileIndexingPreferences>;
+  /** Desktop Git's `ls-files --others --ignored` listing, as today's index. */
   listIgnoredPathEntries(root: string, signal?: AbortSignal): Promise<string[]>;
 }
 
+/** Paused search walks one paired controller keeps; its oldest goes first. */
+export const REMOTE_DEVICE_MAX_SEARCH_WALKS = 4;
+
+/** Searches one paired controller may run at once; past it, retry. */
 export const REMOTE_SEARCHES_IN_FLIGHT = 2;
 
 function busy(): CanopyOperationError {
@@ -60,12 +64,15 @@ export const DEFAULT_FILE_SEARCH_SERVICES: WorkerFilesystemSearchServices = {
   listIgnoredPathEntries,
 };
 
+/** Per-request hooks the legacy `file-index:get` projection installs. */
 export interface WorkerFilesystemSearchProjection {
+  /** The root and preferences the projection already read, if any. */
   root(
     projectId: string,
     worktreeId: string,
     fileRootId: string,
   ): { root: FileBrowserRoot; fileIndexing: FileIndexingPreferences } | null;
+  /** The engine's page, with each match's local path. */
   capture(page: FilesystemSearchPage): void;
 }
 
@@ -80,6 +87,12 @@ type WorkerFilesystemSearchHandlerMap = Pick<
   'worker.filesystem.search'
 >;
 
+/**
+ * Keeps typed `worker.filesystem.search.*` failures; anything else (a roots
+ * read, an ID check, a walk error) is translated as the Files adapter
+ * translates it, with the original error as its runtime cause, so the legacy
+ * projection can rethrow it unchanged.
+ */
 function toSearchError(error: unknown): unknown {
   if (
     error instanceof CanopyOperationError &&
@@ -94,11 +107,24 @@ function toSearchError(error: unknown): unknown {
   );
 }
 
+/**
+ * `worker.filesystem.search` on the desktop dispatcher. A new walk resolves
+ * its root from the desktop file-browser roots (or from the legacy
+ * projection that already read them); the walk is the core-runtime engine,
+ * and Git-aware roots are marked with desktop Git's ignored listing.
+ *
+ * Any caller may be the renderer relay, which refuses a reply over its cap,
+ * so pages are byte-bounded and continue by cursor. The `file-index:get`
+ * projection runs in process and pages unbounded, as its walk always did.
+ */
 export function createWorkerFilesystemSearchAdapter(
   options: WorkerFilesystemSearchAdapterOptions,
 ): WorkerFilesystemSearchHandlerMap {
   const services = options.services ?? DEFAULT_FILE_SEARCH_SERVICES;
   const policy = createFileIndexingMatchPolicy(hostPlatformOperatingSystem());
+  // A paired controller's searches running now, by principal. A place is
+  // held until the handler settles, past an aborted request, so a walk still
+  // reading a directory counts (CAN-8398 1c).
   const running = new Map<string, number>();
   return {
     'worker.filesystem.search': async (
@@ -116,6 +142,8 @@ export function createWorkerFilesystemSearchAdapter(
           worktreeId,
           params.fileRootId,
         );
+        // A paired controller's own searches (not the file index it reads
+        // through the bridge) are bounded per controller.
         const remote =
           !projected && owner.startsWith(REMOTE_DEVICE_PRINCIPAL_PREFIX);
         if (remote) {
@@ -163,9 +191,7 @@ export function createWorkerFilesystemSearchAdapter(
           signal: context.signal,
           ...(deadlineAt !== undefined && { deadlineAt }),
           owner,
-          ...(remote && {
-            maxOwnerWalks: FILESYSTEM_SEARCH_REMOTE_DEVICE_MAX_WALKS,
-          }),
+          ...(remote && { maxOwnerWalks: REMOTE_DEVICE_MAX_SEARCH_WALKS }),
         });
         options.projection?.capture(page);
         return page.result;

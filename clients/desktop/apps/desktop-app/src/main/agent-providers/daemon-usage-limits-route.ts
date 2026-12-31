@@ -38,29 +38,60 @@ import { getDataDir, isSameDataRoot } from '../lib/paths';
 import { peekObservabilityService } from '../observability';
 import { createDesktopUsageLimitsHost } from './desktop-usage-limits-host';
 
+/*
+ * `provider-usage:limits-get` (`worker.agent.usageLimits.get`) on core-daemon
+ * (CAN-9909), darwin, linux and win32.
+ *
+ * Interim host-fact snapshot (CR 805): main keeps the passive usage-limits
+ * authority (peeking already-created observability caches and passive account
+ * proxy inventory; never starting services or refreshing providers) and
+ * publishes the sanitized `UsageLimitsSnapshot` as
+ * `worker.agent.usageLimits.snapshot.publish`; the daemon holds it in memory
+ * and answers `worker.agent.usageLimits.get`. Main republishes before a read
+ * only when its passive facts changed, and after each reconnect, usage event,
+ * Codex account change, proxy inventory change, proxy preference commit, or AI
+ * Credits routing change. Native sign-in changes invalidate the held revision
+ * at once; proxy/routing changes invalidate it when the listed accounts
+ * differ. An outage refuses typed with no in-process fallback.
+ */
+
 export const DAEMON_USAGE_LIMITS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
 const GET = 'worker.agent.usageLimits.get' as const;
 const PUBLISH = 'worker.agent.usageLimits.snapshot.publish' as const;
+/** Bounds each call, its session setup and owner handover included. */
 const CALL_TIMEOUT_MS = 5_000;
+/** Fact checks one read may wait for before it gives up. */
 const MAX_LOAD_SYNCS = 4;
+/** Bounds a read's wait for main's facts to reach the daemon. */
 const SYNC_TIMEOUT_MS = 10_000;
 
+/** Main's passive usage-limits facts and change signals; no provider I/O. */
 export interface UsageLimitsSnapshotSource {
+  /** Strictly passive read over already-created caches. */
   read(): UsageLimitsSnapshot | null | Promise<UsageLimitsSnapshot | null>;
-  attachObservers(callbacks: {
+  /**
+   * Attaches any passive listeners not yet subscribed (for example once the
+   * observability service is created). Returns newly created cleanup handles.
+   */
+  attachObservers?(callbacks: {
     readonly onUsageChanged: () => void;
     readonly onSignInChanged: () => void;
-  }): void;
-  onAccountsChanged(listener: () => void): void;
+  }): readonly (() => void)[];
+  /** Passive account-proxy inventory/preference or AI Credits routing change. */
+  onAccountsChanged(listener: () => void): () => void;
 }
 
 export interface UsageLimitsDaemonRoute {
+  /** The passive usage-limits snapshot the daemon holds for this run. */
   get(): Promise<UsageLimitsSnapshot>;
+  /** Stops following changes; for tests and shutdown. */
+  dispose(): void;
 }
 
+/** The retryable outage refusal every unreachable-daemon path answers. */
 export function createUsageLimitsUnavailableError(
   cause?: unknown,
 ): CanopyOperationError {
@@ -77,6 +108,7 @@ export function createUsageLimitsUnavailableError(
 
 const unavailable = createUsageLimitsUnavailableError;
 
+/** The route's sessions on main's shared lane, with owner handover. */
 export function createUsageLimitsRouteSessions(
   host: Omit<
     ElectronDaemonRouteSessionOptions<ElectronDaemonClient>,
@@ -116,6 +148,7 @@ function typed(error: unknown): unknown {
     : error;
 }
 
+/** Matches `worker-agent-usage-limits.ts`'s vetted-observation requirement. */
 function hasObservedUsageSource(snapshot: UsageLimitsSnapshot): boolean {
   return (
     snapshot.accounts.length > 0 ||
@@ -127,6 +160,7 @@ function hasObservedUsageSource(snapshot: UsageLimitsSnapshot): boolean {
   );
 }
 
+/** Whether `worker.agent.usageLimits.get` reported an absent snapshot. */
 function isAbsentSnapshotError(error: unknown): boolean {
   return (
     (error instanceof CanopyClientError ||
@@ -137,6 +171,10 @@ function isAbsentSnapshotError(error: unknown): boolean {
   );
 }
 
+/**
+ * What a publish compares: the state without `snapshotAt`, which main stamps
+ * on every read, so unchanged passive facts are not sent again.
+ */
 function fingerprintOf(state: WorkerAgentUsageLimitsSnapshotState): string {
   return JSON.stringify(
     state.kind === 'present'
@@ -145,6 +183,11 @@ function fingerprintOf(state: WorkerAgentUsageLimitsSnapshotState): string {
   );
 }
 
+/**
+ * Whose accounts a snapshot lists, without quota numbers. An inventory or
+ * routing change that preserves the account set republishes without first
+ * invalidating the held revision.
+ */
 function accountsOf(state: WorkerAgentUsageLimitsSnapshotState): string {
   if (state.kind !== 'present') return state.kind;
   return JSON.stringify(
@@ -159,6 +202,7 @@ function accountsOf(state: WorkerAgentUsageLimitsSnapshotState): string {
   );
 }
 
+/** Settles with `pending`, or refuses typed once `ms` passes. */
 function within<T>(pending: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<never>((_resolve, reject) => {
@@ -186,20 +230,28 @@ export function createUsageLimitsDaemonRoute(options: {
     ElectronDaemonRouteSessions<ElectronDaemonClient>,
     'run'
   >;
-  readonly onReconnect: (listener: () => void) => void;
+  /** Each time the daemon lease is active again, as after a reconnect. */
+  readonly onReconnect: (listener: () => void) => () => void;
+  readonly publisherId?: string;
 }): UsageLimitsDaemonRoute {
   const { source, sessions } = options;
-  const publisherId = randomUUID();
+  const publisherId = options.publisherId ?? randomUUID();
+  /** The newest revision sent. */
   let revision = 0;
+  /** Advanced by every change; a fact check or read from before is fenced. */
   let generation = 0;
   let running = false;
   let pending = false;
   let waiters: ReadWaiter[] = [];
+  /** A native sign-in change's invalidation, pending until the daemon takes it. */
   let invalidate = false;
+  /** A proxy or routing change, pending until a read compares its accounts. */
   let recheck = false;
+  /** The state last confirmed; an unchanged state is not sent again. */
   let held: string | undefined;
+  /** Whose accounts the state last confirmed lists; kept across reconnects. */
   let heldAccounts: string | undefined;
-  let following = false;
+  let stops: (() => void)[] | undefined;
 
   const publish = async (
     state: WorkerAgentUsageLimitsSnapshotState,
@@ -344,15 +396,17 @@ export function createUsageLimitsDaemonRoute(options: {
   };
 
   const follow = (): void => {
-    if (!following) {
-      source.onAccountsChanged(() => changed('accounts'));
-      options.onReconnect(() => changed('reconnect'));
-      following = true;
+    if (!stops) {
+      stops = [
+        source.onAccountsChanged(() => changed('accounts')),
+        options.onReconnect(() => changed('reconnect')),
+      ];
     }
-    source.attachObservers({
+    const extra = source.attachObservers?.({
       onUsageChanged: () => changed('usage'),
       onSignInChanged: () => changed('signIn'),
     });
+    if (extra && extra.length > 0) stops.push(...extra);
   };
 
   const refreshed = (): Promise<VerifiedSnapshot | undefined> =>
@@ -385,6 +439,8 @@ export function createUsageLimitsDaemonRoute(options: {
           );
         } catch (error) {
           if (snapshot.generation !== generation) continue;
+          // The daemon restarted inside this read's own session and lost the
+          // in-memory snapshot we had just confirmed: republish once.
           if (!resent && snapshot.present && isAbsentSnapshotError(error)) {
             resent = true;
             held = undefined;
@@ -408,22 +464,36 @@ export function createUsageLimitsDaemonRoute(options: {
         };
       }
     },
+    dispose(): void {
+      for (const stop of stops?.splice(0) ?? []) stop();
+    },
   };
 }
 
+/** Whether this platform reads passive usage limits through core-daemon. */
 export function selectDaemonUsageLimits(): boolean {
   const platform = resolveReadRoutePlatform();
   return platform !== null && DAEMON_USAGE_LIMITS_PLATFORMS[platform] === true;
 }
 
-function onPassiveAccountSourcesChanged(listener: () => void): void {
-  onAccountProxyInventoryChanged(listener);
-  subscribeAiCreditsRoutingModeChanges(listener);
-  onAccountProxyPreferencesCommitted(listener);
+function onPassiveAccountSourcesChanged(listener: () => void): () => void {
+  const stopInventory = onAccountProxyInventoryChanged(listener);
+  const stopRouting = subscribeAiCreditsRoutingModeChanges(listener);
+  const stopPreferences = onAccountProxyPreferencesCommitted(listener);
+  return (): void => {
+    stopInventory();
+    stopRouting();
+    stopPreferences();
+  };
 }
 
 let daemonRoute: UsageLimitsDaemonRoute | null = null;
 
+/**
+ * `provider-usage:limits-get` through core-daemon (CAN-9909): main publishes
+ * the passive snapshot {@link createDesktopUsageLimitsHost} derives without
+ * starting services or refreshing providers, and core-daemon answers it.
+ */
 export function getUsageLimitsDaemonRoute(): UsageLimitsDaemonRoute {
   if (daemonRoute) return daemonRoute;
   const host = createDesktopUsageLimitsHost();
@@ -445,12 +515,19 @@ export function getUsageLimitsDaemonRoute(): UsageLimitsDaemonRoute {
         }),
       attachObservers: ({ onUsageChanged, onSignInChanged }) => {
         const service = peekObservabilityService();
-        if (!service || service === attachedObservability) return;
+        if (!service || service === attachedObservability) return [];
         attachedObservability = service;
-        service.subscribe((event) => {
+        const stopUsage = service.subscribe((event) => {
           if (event.type === 'usage') onUsageChanged();
         });
-        service.onCodexAccountUpdated(onSignInChanged);
+        const stopSignIn = service.onCodexAccountUpdated(onSignInChanged);
+        return [
+          (): void => {
+            stopUsage();
+            stopSignIn();
+            if (attachedObservability === service) attachedObservability = null;
+          },
+        ];
       },
       onAccountsChanged: onPassiveAccountSourcesChanged,
     },

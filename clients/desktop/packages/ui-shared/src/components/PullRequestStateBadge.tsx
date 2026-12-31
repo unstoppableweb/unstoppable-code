@@ -26,6 +26,11 @@ const STATE_BADGE: Record<
   closed: { label: 'Closed', tone: 'danger', icon: GitPullRequestClosedIcon },
 };
 
+/**
+ * Pull request state badge (Open / Draft / Merged / Closed): the shared
+ * Badge with the state's glyph. Open is success, draft neutral, merged
+ * special and closed danger.
+ */
 export function PullRequestStateBadge({
   state,
   dataTestId,

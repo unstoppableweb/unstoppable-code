@@ -1,36 +1,19 @@
-import { availableParallelism, totalmem } from 'node:os';
-
+/**
+ * A concurrency limit that is not a finite number of at least one means one
+ * at a time, never none: `Math.max(1, NaN)` is `NaN`, and a worker count of
+ * `NaN` starts no workers at all, which maps nothing and reports no error.
+ */
 export function normalizeLimit(limit: number): number {
   return Number.isFinite(limit) && limit >= 1 ? Math.floor(limit) : 1;
 }
 
-export interface MachineSize {
-  readonly cpuCount: number;
-  readonly memoryBytes: number;
-}
-
-export interface MachineSlotLimits {
-  readonly min: number;
-  readonly max: number;
-  readonly cpusPerSlot: number;
-  readonly memoryBytesPerSlot: number;
-}
-
-export function machineSlots(
-  limits: MachineSlotLimits,
-  machine: MachineSize = {
-    cpuCount: availableParallelism(),
-    memoryBytes: totalmem(),
-  },
-): number {
-  const fitting = Math.min(
-    limits.max,
-    Math.floor(machine.cpuCount / limits.cpusPerSlot),
-    Math.floor(machine.memoryBytes / limits.memoryBytesPerSlot),
-  );
-  return Math.max(limits.min, fitting);
-}
-
+/**
+ * Maps `items` through `mapper` with at most `concurrency` calls in flight,
+ * resolving the results in input order regardless of completion order. A
+ * mapper that rejects rejects the whole map: callers handle their own
+ * errors, and an escaped rejection is a bug that must surface rather than
+ * leave a silent gap in the results.
+ */
 export async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,

@@ -1,37 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
-import {
-  BOT_PRIMARY_SCOPE_ID,
-  projectIdForBotId,
-  type BotId,
-} from '@canopy/protocol/chat-targets';
-import type { CommitBotFirstTask } from './bots-first-task';
-import {
-  botAnswersWithoutApp,
-  type AnswerBotWithoutApp,
-  type BotLocalServices,
-} from './bots-no-app';
-import {
-  assertDerivedChatStorageConfined,
-  DerivedChatStorageConfinementTransientError,
-} from './chat-host-reads';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
-import {
-  CanopyOperationError,
-  type PlatformOperatingSystem,
-  type RuntimeModule,
+import type {
+  PlatformOperatingSystem,
+  RuntimeModule,
 } from '@canopy/core-runtime';
 import {
   createLabsChoicesBotsGate,
   type LabsChoicesBotsGate,
 } from '@canopy/core-runtime/node/bots/labs-gate';
 import { createSavedLocalProjectExists } from '@canopy/core-runtime/node/bots/saved-projects';
-import type { BotBrowserProfileHost } from '@canopy/core-runtime/node/bots/browser-profile-setting';
-import { createDaemonBotBrowserProfileHost } from './bots-browser-profiles';
-import {
-  BotRegistryError,
-  type BotPinScopeSource,
-} from '@canopy/core-runtime/node/bots/registry-store';
+import type { BotPinScopeSource } from '@canopy/core-runtime/node/bots/registry-store';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { readWorkspaceConfigDetailedFromDataRoot } from './telemetry-sync/data-root-readers';
 import {
@@ -41,7 +19,6 @@ import {
 } from '@canopy/core-runtime/node/bots/legacy-task-migration';
 import {
   createCoreBotsModule,
-  type BotModeReader,
   type CoreBotsModuleResult,
 } from '@canopy/core-runtime/node/bots/module';
 import {
@@ -60,195 +37,40 @@ const BOT_PROVISION_PRIMARY_DEADLINE_MS = 30_000;
 const BOT_LEGACY_MIGRATION_ARCHIVE_DEADLINE_MS = 300_000;
 
 export interface DaemonBotsModuleOptions {
-  readonly readMode?: BotModeReader;
   readonly dataRoot: string;
   readonly os: PlatformOperatingSystem;
   readonly brandInternalName?: string;
   readonly owner?: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>;
-  readonly noApp?: BotLocalServices;
   readonly provisionPrimaryDeadlineMs?: number;
-  readonly getChatRepository?: () => ChatStateV2Repository | undefined;
-  readonly admitChatScopeWrite?: <T>(
-    scope: { readonly projectId: string; readonly worktreeId: string },
-    run: () => Promise<T>,
-  ) => Promise<T>;
-  readonly commitFirstTask?: CommitBotFirstTask;
-}
-
-type ChatMutation = Parameters<ChatStateV2Repository['transact']>[1][number];
-
-function homeChatError(
-  kind: 'unavailable' | 'failed_precondition',
-  cause?: unknown,
-): CanopyOperationError {
-  return new CanopyOperationError(
-    {
-      kind,
-      code: 'core.bots.storageFailed',
-      message:
-        kind === 'unavailable'
-          ? "This Bot's chat isn't available right now. Try again in a moment."
-          : "This Bot's chat couldn't be opened.",
-      details: { reason: 'storage_failed' },
-      retry: { kind: 'never' },
-    },
-    cause,
-  );
-}
-
-export function daemonBotChatUnavailable(): CanopyOperationError {
-  return homeChatError('unavailable');
-}
-
-const HOST_WIDE_FAULTS: ReadonlySet<unknown> = new Set([
-  'EDQUOT',
-  'EMFILE',
-  'ENFILE',
-  'ENOMEM',
-  'ENOSPC',
-  'EROFS',
-]);
-
-const ONE_BOT_FAULTS: ReadonlySet<unknown> = new Set([
-  'EACCES',
-  'EIO',
-  'EPERM',
-]);
-
-function homeChatFailureKind(
-  error: unknown,
-): 'unavailable' | 'failed_precondition' {
-  let passing = false;
-  let current: unknown = error;
-  for (
-    let depth = 0;
-    depth < 8 && typeof current === 'object' && current !== null;
-    depth += 1
-  ) {
-    const code: unknown = Reflect.get(current, 'code');
-    if (HOST_WIDE_FAULTS.has(code)) return 'unavailable';
-    if (ONE_BOT_FAULTS.has(code)) return 'failed_precondition';
-    if (
-      current instanceof CanopyOperationError &&
-      current.payload.kind === 'unavailable'
-    )
-      return 'unavailable';
-    if (current instanceof DerivedChatStorageConfinementTransientError) {
-      passing = true;
-      current = current.fsCause;
-    } else current = Reflect.get(current, 'cause');
-  }
-  return passing ? 'unavailable' : 'failed_precondition';
-}
-
-async function writeForOneBot(write: () => Promise<void>): Promise<void> {
-  try {
-    await write();
-  } catch (error) {
-    if (error instanceof BotRegistryError) throw error;
-    throw homeChatError(homeChatFailureKind(error), error);
-  }
-}
-
-async function writePrimaryTab(
-  options: DaemonBotsModuleOptions,
-  botId: BotId,
-  tabId: string,
-  assertCurrent: () => void,
-): Promise<void> {
-  const repository = options.getChatRepository?.();
-  if (!repository) throw daemonBotChatUnavailable();
-  const scope = {
-    projectId: projectIdForBotId(botId),
-    worktreeId: BOT_PRIMARY_SCOPE_ID,
-  };
-  const write = (): Promise<void> =>
-    reconcilePrimaryTab(options.dataRoot, repository, scope, {
-      tabId,
-      assertCurrent,
-    });
-  await writeForOneBot(async () => {
-    await (options.admitChatScopeWrite
-      ? options.admitChatScopeWrite(scope, write)
-      : write());
-  });
-}
-
-async function reconcilePrimaryTab(
-  dataRoot: string,
-  repository: ChatStateV2Repository,
-  scope: { readonly projectId: string; readonly worktreeId: string },
-  {
-    tabId,
-    assertCurrent,
-  }: { readonly tabId: string; readonly assertCurrent: () => void },
-): Promise<void> {
-  await assertDerivedChatStorageConfined(dataRoot, {
-    workspaceId: scope.projectId,
-    worktreeId: scope.worktreeId,
-  });
-  await repository.transactWith(
-    scope,
-    ({ tabsFile }): ChatMutation[] => {
-      assertCurrent();
-      const existing = tabsFile.tabs.find((tab) => tab.id === tabId);
-      if (existing?.kind === 'file')
-        throw new Error('A Primary chat tab cannot use a file tab id.');
-      const mutations: ChatMutation[] = [];
-      for (const tab of tabsFile.tabs) {
-        const primary = tab.id === tabId;
-        if (primary === (tab.role === 'primary')) continue;
-        const role: 'primary' | null = primary ? 'primary' : null;
-        const patch = { title: tab.title, role };
-        mutations.push({ type: 'tab.metadata_patched', tabId: tab.id, patch });
-      }
-      if (!existing) {
-        mutations.push({
-          type: 'tab.created',
-          tab: {
-            id: tabId,
-            title: 'New chat',
-            createdAt: new Date().toISOString(),
-            messages: [],
-            role: 'primary',
-          },
-        });
-        if (!tabsFile.activeTabId)
-          mutations.push({ type: 'tab.active_changed', activeTabId: tabId });
-      }
-      return mutations;
-    },
-    {
-      source: 'migration',
-      mutationId: randomUUID(),
-      checkpoint: true,
-      chatIds: [tabId],
-      trustedPrimaryRoleChange: true,
-      beforePublish: assertCurrent,
-    },
-  );
 }
 
 export interface DaemonBotsCoreBundle {
   readonly core: CoreBotsModuleResult;
-  readonly answerWithoutApp?: AnswerBotWithoutApp;
   readonly gate: LabsChoicesBotsGate;
-  readonly browserProfiles?: BotBrowserProfileHost;
   readonly provisionPrimary?: (
     bot: BotRecord,
     signal: AbortSignal,
   ) => Promise<void>;
 }
 
+/**
+ * Composes B1's core Bots registry/home/settings module and exposes its
+ * handles so `bots-monitors-proposals.ts` shares the single registry store,
+ * visibility projection, home service, Labs gate, and event stream.
+ */
 export function createDaemonBotsCore(
   options: DaemonBotsModuleOptions,
 ): DaemonBotsCoreBundle {
   const deadlineMs =
     options.provisionPrimaryDeadlineMs ?? BOT_PROVISION_PRIMARY_DEADLINE_MS;
   const gate = createLabsChoicesBotsGate(options.dataRoot);
-  const askOwner = options.owner
+  const provisionPrimary = options.owner
     ? async (bot: BotRecord, signal: AbortSignal): Promise<void> => {
         const owner = options.owner;
+        // Headless/CLI/standalone callers without a connected desktop owner
+        // (or an owner that does not advertise `owner.bots.provisionPrimary`)
+        // skip eager primary provisioning here; Electron main's lazy
+        // `ensureBotPrimaryReady` repairs the primary chat when opened.
         if (
           !owner ||
           !owner.ownerSubscribed() ||
@@ -300,24 +122,13 @@ export function createDaemonBotsCore(
         }
       }
     : undefined;
-  const provisionPrimary = options.commitFirstTask
-    ? async (bot: BotRecord, signal: AbortSignal): Promise<void> => {
-        await core.completePrimary(bot.botId);
-        await askOwner?.(bot, signal);
-      }
-    : askOwner;
 
-  const browserProfiles = options.owner
-    ? createDaemonBotBrowserProfileHost(options.owner)
-    : undefined;
-  const { commitFirstTask } = options;
   const core = createCoreBotsModule({
     dataRoot: options.dataRoot,
     isEnabled: gate.isEnabled,
     refreshEnabled: gate.refresh,
     projectExists: createSavedLocalProjectExists(options.dataRoot),
     pinScope: savedProjectOwnerSource(options.dataRoot),
-    ...(options.readMode && { readMode: options.readMode }),
     platform: options.os,
     ...(options.brandInternalName === undefined
       ? {}
@@ -325,28 +136,21 @@ export function createDaemonBotsCore(
     syncDirectory: async (directoryPath) => {
       await flushDirectory(directoryPath, { os: options.os });
     },
-    ...(options.getChatRepository && {
-      writePrimaryTab: (botId, tabId, assertCurrent): Promise<void> =>
-        writePrimaryTab(options, botId, tabId, assertCurrent),
-    }),
-    ...(commitFirstTask && {
-      commitFirstTask: (botId, assertCurrent): Promise<void> =>
-        writeForOneBot(() => commitFirstTask(botId, assertCurrent)),
-    }),
     ...(provisionPrimary ? { provisionPrimary } : {}),
-    ...(browserProfiles ? { browserProfiles } : {}),
   });
 
-  const answerWithoutApp = botAnswersWithoutApp(options, core, gate);
   return {
     core,
     gate,
-    ...(options.noApp && { answerWithoutApp }),
-    ...(browserProfiles ? { browserProfiles } : {}),
     ...(provisionPrimary ? { provisionPrimary } : {}),
   };
 }
 
+/**
+ * CAN-10694: a pinned project's owner from its saved workspace.json, as
+ * main reads it; unreadable or malformed is unknown, so the pin stays. The
+ * daemon has no membership list (`memberships` unknown).
+ */
 function savedProjectOwnerSource(dataRoot: string): BotPinScopeSource {
   return {
     projectOwner: async (projectId): Promise<WorkspaceContext | null> => {
@@ -365,6 +169,12 @@ function savedProjectOwnerSource(dataRoot: string): BotPinScopeSource {
   };
 }
 
+/**
+ * Core-daemon Bots registry, placement, settings, and change-stream module
+ * (CAN-9910, Slice B1). Reads the Labs choice file directly under `dataRoot`
+ * and delegates post-create primary chat provisioning back to Electron main
+ * through the owner host-request channel when an owner is connected.
+ */
 export function createDaemonBotsModule(
   options: DaemonBotsModuleOptions,
 ): RuntimeModule {
@@ -441,38 +251,11 @@ async function raiseLegacyMigrationOwner(
   return settlement.result.value;
 }
 
-export async function ensureMigrationPrimary(
-  {
-    owner,
-    botsBundle,
-  }: Pick<DaemonBotsLegacyMigrationModuleOptions, 'owner' | 'botsBundle'>,
-  botId: BotId,
-  deadlineMs: number,
-): Promise<void> {
-  const request = {
-    action: 'owner.bots.legacyMigration.ensurePrimary',
-    botId,
-  } as const;
-  try {
-    const answer =
-      !owner?.ownerSubscribed() && botsBundle.answerWithoutApp
-        ? await botsBundle.answerWithoutApp(
-            request,
-            AbortSignal.timeout(deadlineMs),
-          )
-        : await raiseLegacyMigrationOwner(owner, request, deadlineMs);
-    if (answer.kind !== 'bots.legacyMigration.ensurePrimary') {
-      throw new Error(
-        'Unexpected owner response for owner.bots.legacyMigration.ensurePrimary.',
-      );
-    }
-  } catch (error) {
-    if (error instanceof PipelineHostUnavailableError)
-      throw new LegacyTaskMigrationHostUnavailableError();
-    throw error;
-  }
-}
-
+/**
+ * Core-daemon legacy Orchestrator task migration module (CAN-9910, Slice B3a).
+ * Shares B1's Bot registry, home, visibility, and Labs gate while bridging
+ * work-entry/archive/primary checks through the proven desktop owner channel.
+ */
 export function createDaemonBotsLegacyMigrationModule(
   options: DaemonBotsLegacyMigrationModuleOptions,
 ): RuntimeModule {
@@ -482,8 +265,7 @@ export function createDaemonBotsLegacyMigrationModule(
     options.archiveDeadlineMs ?? BOT_LEGACY_MIGRATION_ARCHIVE_DEADLINE_MS;
   const owner = options.owner;
 
-  const canMigrate = owner || options.botsBundle.answerWithoutApp;
-  const host: CoreBotsLegacyMigrationHost | undefined = canMigrate
+  const host: CoreBotsLegacyMigrationHost | undefined = owner
     ? {
         readTaskRowState: async (taskId) => {
           const answer = await raiseLegacyMigrationOwner(
@@ -536,8 +318,18 @@ export function createDaemonBotsLegacyMigrationModule(
               : { lockedAt: answer.outcome.lockedAt }),
           };
         },
-        ensurePrimary: (botId) =>
-          ensureMigrationPrimary(options, botId, deadlineMs),
+        ensurePrimary: async (botId) => {
+          const answer = await raiseLegacyMigrationOwner(
+            owner,
+            { action: 'owner.bots.legacyMigration.ensurePrimary', botId },
+            deadlineMs,
+          );
+          if (answer.kind !== 'bots.legacyMigration.ensurePrimary') {
+            throw new Error(
+              'Unexpected owner response for owner.bots.legacyMigration.ensurePrimary.',
+            );
+          }
+        },
         archiveWorkEntry: async ({ taskId, botId }) => {
           const answer = await raiseLegacyMigrationOwner(
             owner,

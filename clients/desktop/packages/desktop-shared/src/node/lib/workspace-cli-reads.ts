@@ -30,6 +30,9 @@ import {
 } from './cli-record-images';
 import { settleAll } from './detached-work';
 
+// CLI reads of the workspace index, manifests and worktree lists. Writers
+// live in ./workspace-service; this module must not import it.
+
 async function readWorkspaceRecord(
   filePath: string,
   store?: W5FileStore,
@@ -121,10 +124,12 @@ function normalizeActivitySectionOrder(
 
 interface LoadedWorkspaceIndex {
   entries: WorkspaceIndexEntry[];
+  /** File contents when every entry normalized; `null` when absent or partial. */
   completeRaw: string | null;
   partial: boolean;
 }
 
+/** `null` when the index exists but cannot be read or parsed. */
 export async function loadWorkspaceIndex(
   store?: W5FileStore,
 ): Promise<LoadedWorkspaceIndex | null> {
@@ -158,6 +163,12 @@ export async function readWorkspaceIndex(): Promise<WorkspaceIndexEntry[]> {
   return (await loadWorkspaceIndex())?.entries ?? [];
 }
 
+/**
+ * Whether `capture` holds both files of `workspaceId` and of every project
+ * its index names, as this module reads that index. Discovery skips an id
+ * outside the capture grammar, so such a command reads live, as Electron
+ * main's read view does.
+ */
 export async function cliCaptureCoversWorkspaces(
   capture: W5CaptureResult,
   workspaceId?: string,
@@ -221,10 +232,17 @@ function normalizeStringArray(value: unknown): string[] | undefined {
   return normalized.length > 0 ? normalized : undefined;
 }
 
+/**
+ * Reads a workspace's manifest so this process's checkout path helpers know
+ * its checkout root. `known` says whether they do; when they don't, `error`
+ * is the read failure, or `undefined` for a missing manifest. Either way the
+ * helpers resolve `worktrees`.
+ */
 export async function loadWorkspaceWorktreeCheckoutRoot(
   workspaceId: string,
 ): Promise<{ known: boolean; error?: Error }> {
   if (isWorkspaceWorktreeCheckoutRootKnown(workspaceId)) return { known: true };
+  // The read reports the root, but turns every failure into a default config.
   await readWorkspaceConfig(workspaceId);
   if (isWorkspaceWorktreeCheckoutRootKnown(workspaceId)) return { known: true };
   try {

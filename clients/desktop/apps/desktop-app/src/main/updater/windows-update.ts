@@ -27,6 +27,7 @@ const WINDOWS_UPDATE_MESSAGES = {
 type WindowsUpdateErrorCode = keyof typeof WINDOWS_UPDATE_MESSAGES;
 
 class WindowsUpdateError extends Error {
+  // `declare`: only some programs' libs (via type-fest) give Error a `cause`.
   declare readonly cause?: unknown;
 
   constructor(
@@ -48,6 +49,7 @@ export function windowsUpdateErrorMessage(error: unknown): string | null {
   return null;
 }
 
+/** The closed code of a Windows update failure, or null for any other error. */
 export function windowsUpdateErrorCode(error: unknown): string | null {
   if (typeof error !== 'object' || error === null || !('code' in error))
     return null;
@@ -68,7 +70,7 @@ function signatureCommand(file: string): string {
   ].join('; ');
 }
 
-function runSignatureCheck(file: string): Promise<string> {
+function runSignatureCheck(file: string, timeoutMs: number): Promise<string> {
   return new Promise((resolve, reject) => {
     let timedOut = false;
     let termination: Promise<void> | null = null;
@@ -76,6 +78,7 @@ function runSignatureCheck(file: string): Promise<string> {
       includeCanopySecrets: false,
       environment: false,
     });
+    // Preserve electron-updater's module-path reset without cmd.exe/chcp.
     for (const name of Object.keys(env)) {
       if (name.toLowerCase() === 'psmodulepath') delete env[name];
     }
@@ -94,6 +97,8 @@ function runSignatureCheck(file: string): Promise<string> {
       { env, windowsHide: true, shell: false, encoding: 'utf8' },
       (error, stdout, stderr) => {
         clearTimeout(timer);
+        // The callback can run while taskkill is still draining descendants.
+        // Keep the download mutex held until both operations finish.
         void (async (): Promise<void> => {
           if (termination) await termination;
           if (timedOut)
@@ -107,11 +112,13 @@ function runSignatureCheck(file: string): Promise<string> {
         })().catch(reject);
       },
     );
+    // Own the deadline: Node's built-in timeout would kill the parent before
+    // taskkill /T could discover its descendants.
     const timer = setTimeout(() => {
       timedOut = true;
       logMainProcessWarn('Windows update signature verification timed out', {
         file,
-        timeoutMs: SIGNATURE_TIMEOUT_MS,
+        timeoutMs,
         pid: child.pid,
       });
       if (child.pid === undefined) return;
@@ -119,6 +126,8 @@ function runSignatureCheck(file: string): Promise<string> {
         child.pid,
         () => child.exitCode === null && child.signalCode === null,
       ).catch(async (error: unknown): Promise<never> => {
+        // Direct execution also lets us terminate the actual reader if the
+        // tree operation fails. Never retry a failed tree cleanup.
         if (child.exitCode === null && child.signalCode === null) {
           const closed = new Promise<void>((resolve) => {
             child.once('close', () => resolve());
@@ -132,7 +141,7 @@ function runSignatureCheck(file: string): Promise<string> {
         );
       });
       void termination.catch(reject);
-    }, SIGNATURE_TIMEOUT_MS);
+    }, timeoutMs);
   });
 }
 
@@ -166,7 +175,12 @@ function validateSignature(
   return matches ? null : 'The downloaded update has an unexpected publisher.';
 }
 
-export function createWindowsUpdateVerifier(): VerifyUpdateCodeSignature {
+export function createWindowsUpdateVerifier(
+  options: { timeoutMs?: number } = {},
+): VerifyUpdateCodeSignature {
+  const timeoutMs = options.timeoutMs ?? SIGNATURE_TIMEOUT_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)
+    throw new Error('Invalid Windows update signature timeout.');
   return async (publishers, file): Promise<string | null> => {
     for (let attempt = 1; ; attempt += 1) {
       const started = Date.now();
@@ -175,7 +189,7 @@ export function createWindowsUpdateVerifier(): VerifyUpdateCodeSignature {
         attempt,
       });
       try {
-        const output = await runSignatureCheck(file);
+        const output = await runSignatureCheck(file, timeoutMs);
         const result = validateSignature(output, file, publishers);
         logMainProcessInfo('Windows update signature verification completed', {
           file,
@@ -207,6 +221,8 @@ export function createWindowsUpdateVerifier(): VerifyUpdateCodeSignature {
 }
 
 async function pendingDirectory(updater: object): Promise<string> {
+  // electron-updater documents this runtime property as public but strips it
+  // from its .d.ts as @internal. Validate it rather than casting its type.
   if (
     !('configOnDisk' in updater) ||
     typeof updater.configOnDisk !== 'object' ||

@@ -80,6 +80,8 @@ async function nativeSettingsBlocker(
   try {
     const value: unknown = JSON.parse(await readFile(file, 'utf8'));
     if (!record(value)) return 'configuration-unverified';
+    // No unknown setting may gain authority merely by not matching today's
+    // dependency denylist. Expand this subset only with a classified source.
     for (const [key, setting] of Object.entries(value)) {
       if (
         ['env', 'hooks', 'mcpServers', 'enabledPlugins'].includes(key) &&
@@ -127,6 +129,7 @@ async function nativeSettingsBlocker(
   }
 }
 
+/** Uses the existing Mod resolver, bracketed by independent disk observations. */
 export async function buildNativePipelineStartSetup(input: {
   readonly launch: Omit<WorkerPipelineHostLaunch, 'secretEnv'>;
   readonly selections: readonly DaemonPipelineModelSelection[];
@@ -150,6 +153,7 @@ export async function buildNativePipelineStartSetup(input: {
   };
   if (operatingSystem !== 'darwin' && operatingSystem !== 'linux')
     return decline('unsupported-platform');
+  // Collections and inherited selections still need their own provenance proof.
   if (
     Object.keys(launch.pluginCollectionSnapshots ?? {}).length > 0 ||
     Object.keys(launch.modelAliasResolutions ?? {}).some(
@@ -186,6 +190,7 @@ export async function buildNativePipelineStartSetup(input: {
       relativePath: 'workspace-context.json',
       projection: 'content',
     });
+    // Even a retained/tombstoned receipt makes local provenance unproven.
     add({
       root: 'data',
       relativePath: 'resource-install-receipts.json',
@@ -246,6 +251,8 @@ export async function buildNativePipelineStartSetup(input: {
     initialAliases.set(aliasId, result.data);
   }
   if (resourcePolicy) {
+    // Installed-item policy reads the app's canonical vendor profiles, not
+    // per-step environment overrides. Do not fingerprint a different source.
     const policyRoots = pipelineSetupFactRoots({
       cwd: worktreeRoot,
       dataRoot: roots.data,
@@ -265,6 +272,7 @@ export async function buildNativePipelineStartSetup(input: {
       return decline('resource-selection');
   }
   if (selections.some((selection) => selection.harness === 'claude')) {
+    // WSL's additional Windows registry/policy chain is not classified here.
     if (environment.WSL_DISTRO_NAME || environment.WSL_INTEROP) {
       return decline('managed-policy', 'managed-configuration');
     }
@@ -298,6 +306,8 @@ export async function buildNativePipelineStartSetup(input: {
   const hasCodex = selections.some(
     (selection) => selection.harness === 'codex',
   );
+  // Codex strips injected home/profile overrides. Fingerprint only the profile
+  // the real app-server will use, rather than a discarded override.
   if (
     hasCodex &&
     Object.entries(environment).some(
@@ -416,6 +426,8 @@ export async function buildNativePipelineStartSetup(input: {
     }
   }
   if (selections.some((selection) => selection.harness === 'codex')) {
+    // Ask the same vendor runtime that starts desktop Codex turns; a model
+    // label cannot reveal layered provider overrides or enterprise policy.
     const response: unknown = await getCodexRuntimeService()
       .admin()
       .request(
@@ -441,6 +453,7 @@ export async function buildNativePipelineStartSetup(input: {
       return decline('codex-provider');
     if (config.openai_base_url !== null && config.openai_base_url !== undefined)
       return decline('codex-connection');
+    // Owner-bound MCP, hooks and app capabilities are not a native route.
     for (const key of ['mcp_servers', 'hooks', 'apps']) {
       const value = config[key];
       if (
@@ -461,6 +474,9 @@ export async function buildNativePipelineStartSetup(input: {
       if (!record(layer) || !record(layer.name)) return decline('codex-layer');
       const source = layer.name;
       if (source.type === 'sessionFlags') {
+        // The runtime's process `-c` flags are the only session settings on
+        // our empty configArgs. Any additional session setting must be
+        // classified, not silently trusted.
         const flags = layer.config;
         if (
           !record(flags) ||
@@ -476,6 +492,8 @@ export async function buildNativePipelineStartSetup(input: {
         continue;
       }
       if (source.type === 'system' && typeof source.file === 'string') {
+        // The exact pinned system source must be absent in both disk observations.
+        // Never read or execute a configured system layer to gain admission.
         if (
           path.resolve(source.file) !==
             path.resolve('/etc/codex/config.toml') ||
@@ -512,6 +530,8 @@ export async function buildNativePipelineStartSetup(input: {
   }
   const leases: WorkerPipelineStartSetup['leases'] = [];
   if (codexResourcePolicy) {
+    // Same home-only, local listing used by readInstalledItemPolicy. Native
+    // installs are not covered by a worktree-local reference/content lease.
     const installed: unknown = await getCodexRuntimeService()
       .admin()
       .request('plugin/list', { cwds: null, marketplaceKinds: ['local'] });
@@ -556,6 +576,8 @@ export async function buildNativePipelineStartSetup(input: {
         return decline('resource-selection');
       const selected = alias?.pluginSelections;
       if (selected && selected.pluginRefs.length > 0) {
+        // The same installed-item/context authority used by live owner calls.
+        // A filtered reference is not permission to launch with empty resources.
         const refs = await resolveEffectivePluginSelectionRefs(selected);
         if (
           refs.disabledRefs.length ||
@@ -581,6 +603,7 @@ export async function buildNativePipelineStartSetup(input: {
             },
             warnings: refs.warnings,
           });
+          // Bounded by the owner request it answers, not a generic JSON value.
           const selectionsJson: unknown = JSON.parse(
             JSON.stringify(normalizePluginSelections(selected)),
           );
@@ -615,6 +638,8 @@ export async function buildNativePipelineStartSetup(input: {
     await assertAgentContextSnapshot(context);
   }
   for (const request of modRequests) {
+    // The Mod feature flag does not disable native auto-loading. Inspect it
+    // independently before accepting a flag-off null admission result.
     const gitRoot = findClaudeProjectGitRoot(request.cwd);
     if (
       listClaudeAutoLoadedPlugins({
@@ -628,6 +653,8 @@ export async function buildNativePipelineStartSetup(input: {
       return decline('ambient-resources', 'owner-mcp');
     }
     const context = await resolveClaudeModAdmissionContext(request);
+    // Ambient plugin MCP/auth and hook dependencies have not been classified
+    // for survival yet. Preserve their normal app-bound execution.
     if (
       (context?.ambientPlugins.length ?? 0) > 0 ||
       (context?.sessionModIds?.length ?? 0) > 0
@@ -675,6 +702,7 @@ export async function buildNativePipelineStartSetup(input: {
   return parsed.success ? parsed.data : decline('invalid-snapshot');
 }
 
+/** Bracket route inspection with the same independently verifiable setup facts. */
 export async function prepareNativePipelineStartAdmission(input: {
   readonly launch: Omit<WorkerPipelineHostLaunch, 'secretEnv'>;
   readonly selections: readonly DaemonPipelineModelSelection[];
@@ -689,6 +717,9 @@ export async function prepareNativePipelineStartAdmission(input: {
   readonly blockers: readonly SetupBlocker[];
   readonly failure?: WorkerPipelineSetupFailure;
 }> {
+  // Resolver reads initialize policy/gateway projections on a cold app. Retry
+  // once from fresh facts, including a fresh route decision, never bless the
+  // old changed snapshot or loop indefinitely under configuration churn.
   for (let attempt = 0; ; attempt += 1) {
     const blockers: SetupBlocker[] = [];
     let failure: WorkerPipelineSetupFailure | undefined;

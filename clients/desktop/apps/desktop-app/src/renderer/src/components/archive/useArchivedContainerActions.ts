@@ -1,39 +1,32 @@
-import {
-  archiveFailurePlace,
-  raiseActionFailure,
-} from '@/stores/actionFailureStore';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { navigateToRestoredContainerDestination } from '@/lib/archivedContainerNavigation';
-import { getArchivedContainerDisplayName } from '@/lib/archivedContainerDisplay';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
-import { useBranchDisplayStore } from '@/stores/branchDisplayStore';
 import { useGitHubStore } from '@/stores/githubStore';
-import { offerRetainedArchiveDiscard } from './offerRetainedArchiveDiscard';
-
-function itemSubject(workspaceId: string, containerId: string): string {
-  const entry = useArchivedContainersStore
-    .getState()
-    .byWorkspace[workspaceId]?.find((item) => item.id === containerId);
-  return entry
-    ? `“${getArchivedContainerDisplayName(
-        entry,
-        useBranchDisplayStore.getState().getDisplayName,
-      )}”`
-    : 'this item';
-}
+import {
+  ARCHIVED_ITEM_DELETE_FAILED,
+  offerRetainedArchiveDiscard,
+} from './offerRetainedArchiveDiscard';
 
 export interface ArchivedContainerActions {
+  /** True while a Deleted ⇄ Archived state change is in flight. */
   changingState: boolean;
   restoring: boolean;
   deleting: boolean;
+  /**
+   * Move the container between its two retained states: `true` archives it
+   * (locked, kept until the user deletes it), `false` deletes it (unlocked,
+   * removed after the retention window restarts from now).
+   */
   setArchived: (archived: boolean) => Promise<void>;
   restore: () => Promise<void>;
   deletePermanently: () => Promise<void>;
 }
 
+/** The lifecycle change in flight for a container. */
 export type ArchivedContainerChange = 'state' | 'restore' | 'delete';
 
 export interface ArchivedContainerBatchActions {
+  /** Containers with a change in flight, and which change. */
   readonly busy: ReadonlyMap<string, ArchivedContainerChange>;
   readonly setArchived: (
     containerId: string,
@@ -43,6 +36,11 @@ export interface ArchivedContainerBatchActions {
   readonly deletePermanently: (containerId: string) => Promise<void>;
 }
 
+/**
+ * One behavior source for archive actions, keyed by container: the More page
+ * lists every container of a workspace and acts on each. One change at a time
+ * per container.
+ */
 export function useArchivedContainerBatchActions(
   workspaceId: string,
 ): ArchivedContainerBatchActions {
@@ -81,16 +79,15 @@ export function useArchivedContainerBatchActions(
       track(containerId, 'state', async () => {
         const result = await setLocked(workspaceId, containerId, nextArchived);
         if (result === null) {
-          raiseActionFailure(archiveFailurePlace(workspaceId), {
-            source: 'archive-change-state',
-            message: nextArchived
-              ? `Couldn't archive ${itemSubject(workspaceId, containerId)}.`
-              : `Couldn't move ${itemSubject(workspaceId, containerId)} to deleted.`,
-            retry: () => setArchived(containerId, nextArchived),
-          });
+          addToast(
+            nextArchived
+              ? "Couldn't archive this item"
+              : "Couldn't move this item to deleted",
+            'error',
+          );
         }
       }),
-    [setLocked, track, workspaceId],
+    [addToast, setLocked, track, workspaceId],
   );
 
   const restore = useCallback(
@@ -98,11 +95,7 @@ export function useArchivedContainerBatchActions(
       track(containerId, 'restore', async () => {
         const result = await restoreContainer(workspaceId, containerId);
         if (result === null) {
-          raiseActionFailure(archiveFailurePlace(workspaceId), {
-            source: 'archive-restore',
-            message: `Couldn't restore ${itemSubject(workspaceId, containerId)}.`,
-            retry: () => restore(containerId),
-          });
+          addToast("Couldn't restore this item", 'error');
           return;
         }
         if (result.warnings.length > 0) {
@@ -113,9 +106,9 @@ export function useArchivedContainerBatchActions(
         const stillPresent =
           useArchivedContainersStore
             .getState()
-            .byWorkspace[workspaceId]?.some(
-              (entry) => entry.id === containerId,
-            ) ?? false;
+            .byWorkspace[
+              workspaceId
+            ]?.some((entry) => entry.id === containerId) ?? false;
         if (!stillPresent) {
           await navigateToRestoredContainerDestination(workspaceId, result);
         }
@@ -128,6 +121,9 @@ export function useArchivedContainerBatchActions(
       const run = (): Promise<void> =>
         track(containerId, 'delete', async () => {
           const ok = await deleteContainer(workspaceId, containerId);
+          // CAN-5338: a retained worktree whose deletion can't finish offers
+          // its discard, whose Retry runs this again; anything else keeps the
+          // toast.
           if (
             !ok &&
             !(await offerRetainedArchiveDiscard(
@@ -138,16 +134,12 @@ export function useArchivedContainerBatchActions(
               },
             ))
           ) {
-            raiseActionFailure(archiveFailurePlace(workspaceId), {
-              source: 'archive-delete',
-              message: `Couldn't permanently delete ${itemSubject(workspaceId, containerId)}.`,
-              retry: run,
-            });
+            addToast(ARCHIVED_ITEM_DELETE_FAILED, 'error');
           }
         });
       return run();
     },
-    [deleteContainer, track, workspaceId],
+    [addToast, deleteContainer, track, workspaceId],
   );
 
   return useMemo(
@@ -156,6 +148,10 @@ export function useArchivedContainerBatchActions(
   );
 }
 
+/**
+ * One behavior source for archive actions used by the full viewer, the
+ * overview page rows, and every archived-container menu.
+ */
 export function useArchivedContainerActions(
   workspaceId: string,
   containerId: string,

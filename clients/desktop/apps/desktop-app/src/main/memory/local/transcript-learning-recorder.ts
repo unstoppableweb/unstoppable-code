@@ -11,7 +11,6 @@ import {
   readMemoryText,
   writeMemoryFileAtomically,
 } from '@canopy/memory-store/memory-files';
-import { canopyMemoryEnabled } from '../../lib/canopy-memory-setting';
 import { subscribeCommittedPreferences } from '../../lib/preferences-committed';
 import {
   peekCanopyCloudAccount,
@@ -20,13 +19,16 @@ import {
 import { withMemoryWriteLock } from './edit-coordination';
 import { resolveLocalMemoryScope } from './scope-resolver';
 
-const desktopLearningStateStorage: LearningStateStoragePort = {
+export { isChatLearningFlagEnabled };
+
+export const desktopLearningStateStorage: LearningStateStoragePort = {
   withMemoryWriteLock,
   assertMemoryPathContained,
   readMemoryText,
   writeMemoryFileAtomically,
 };
 
+/** Unknown snapshots and credentials without a stable account ID fail closed. */
 export function chatLearningAccountId(): string | null | undefined {
   const id = peekCanopyCloudAccountId();
   if (typeof id === 'string' && id.trim().length === 0) return undefined;
@@ -38,7 +40,7 @@ export async function chatLearningEnabled(): Promise<boolean> {
   const p = await (
     await import('../../lib/preferences-store')
   ).readPreferencesFile();
-  return p.localMemoryLearnFromChats && (await canopyMemoryEnabled(p));
+  return p.localMemoryEnabled && p.localMemoryLearnFromChats;
 }
 
 const gateListeners = new Set<() => void>();
@@ -104,6 +106,7 @@ async function capture(
   };
 }
 
+/** Records IDs, never prompt/stream contents. No pipelines, CLI or synthetic turns. */
 export const chatLearningTurnRecorder = {
   begin(key: string, auditId: string, options: TurnRecorderBeginOptions): void {
     open.delete(key);

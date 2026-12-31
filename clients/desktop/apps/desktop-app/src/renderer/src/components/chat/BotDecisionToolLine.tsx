@@ -1,5 +1,4 @@
-import { localSendOwner, ownsLocalSend } from '@/stores/chat/local-send-owner';
-import { memo, useCallback, useRef, useState, type JSX } from 'react';
+import { memo, useCallback, useMemo, useRef, useState, type JSX } from 'react';
 import { BotDecisionLine } from '@canopy/ui-shared/components/bots';
 import {
   botDecisionOverrideFollowUp,
@@ -15,10 +14,11 @@ import {
   type ChatMessage,
 } from '@/stores/chatStore';
 import { localProposalChat } from './bot-proposal-rows';
-import { useChatHere } from './resolve-chat-target';
+import { resolveChat } from './resolve-chat-target';
 
 const NO_MESSAGES: readonly ChatMessage[] = [];
 
+// One scan per transcript snapshot, shared by every Decided row of the chat.
 const overridesByTranscript = new WeakMap<
   readonly ChatMessage[],
   ReadonlyMap<string, BotDecisionOverrideKind>
@@ -48,6 +48,12 @@ const NOT_SENT =
 const FAILED = "Couldn't override. Try again.";
 const UNAVAILABLE = "This decision can't be overridden here.";
 
+/**
+ * A Bot's recorded decision as a "Decided" row (CAN-10156). Override asks
+ * main to record it once in the chat's history, then sends the person's
+ * follow-up to the Bot; the Bot does any undo with its normal actions.
+ * Another computer's chat shows the row without Override.
+ */
 export const BotDecisionToolLine = memo(function BotDecisionToolLine({
   decision,
   toolUseId,
@@ -58,7 +64,11 @@ export const BotDecisionToolLine = memo(function BotDecisionToolLine({
   chatId: string | undefined;
 }): JSX.Element {
   const localChat = localProposalChat(chatId);
-  const { target } = useChatHere(localChat);
+  const target = useMemo(
+    () => (localChat ? (resolveChat(localChat)?.target ?? null) : null),
+    [localChat],
+  );
+  // Only this row's Override kind, so other commits don't re-render it.
   const recordedKind = useChatTabRenderState(
     target,
     ({ tab }) =>
@@ -69,11 +79,11 @@ export const BotDecisionToolLine = memo(function BotDecisionToolLine({
   );
   const [pending, setPending] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  // Blocks a second click before React re-renders the busy button.
   const sending = useRef(false);
 
   const onOverride = useCallback((): void => {
     if (target === null || sending.current) return;
-    const localAccountEpoch = localSendOwner(target.projectId);
     sending.current = true;
     setPending(true);
     setProblem(null);
@@ -83,7 +93,6 @@ export const BotDecisionToolLine = memo(function BotDecisionToolLine({
           ...target,
           toolUseId,
         });
-        if (!ownsLocalSend(localAccountEpoch)) return;
         if (result.status === 'already') {
           setSentKind(result.kind);
           return;
@@ -101,7 +110,6 @@ export const BotDecisionToolLine = memo(function BotDecisionToolLine({
               undefined,
               target,
               'typed',
-              { localAccountEpoch },
             );
         } catch (error: unknown) {
           reportClientAppError(error);

@@ -1,3 +1,17 @@
+/**
+ * Main's one way to the shared-Bot update logic (CAN-10050), built as
+ * `out/main/shared-bot-update-logic.js` and loaded on the first Update
+ * check, review or apply, so it stays out of main's bundle and startup runs
+ * none of its code.
+ *
+ * - `check:main-bundle-eviction` refuses a static import of `bot-update.ts`
+ *   or `bot-update-apply.ts` in main (MAIN_BUNDLE_FORBIDDEN_INPUTS): a
+ *   second copy of `bot-update-apply.ts` would have its own per-Bot Update
+ *   queue.
+ * - `require` is synchronous, so two calls can't both start a load. A load
+ *   that throws fails that call with the load's own error and keeps nothing,
+ *   so the next call loads again.
+ */
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import type * as SharedBotUpdateLogic from './shared-bot-update-logic';
@@ -27,6 +41,7 @@ function loadBuiltSharedBotUpdateLogic(): typeof SharedBotUpdateLogic {
   return built;
 }
 
+/** `load()` on the first call that succeeds, then the same module. */
 export function lazySharedBotUpdateLogic(
   load: SharedBotUpdateLogicLoader = loadBuiltSharedBotUpdateLogic,
 ): SharedBotUpdateLogicLoader {

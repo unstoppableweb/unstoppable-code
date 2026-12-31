@@ -1,5 +1,11 @@
 'use client';
 
+/**
+ * CAN-10162 R5: which of a Bot's schedules can't run on their own at its
+ * mode, shown where the mode is set (its Bot mode dialog) and where its
+ * routines are listed (its Schedules tab). Pure display: the host reads
+ * the facts and the modes, and owns every action.
+ */
 import type { JSX } from 'react';
 import type { BotMode } from '@canopy/protocol/bots/bot-mode';
 import { Button, Notice, NoticeButton } from '@canopy/ui-shared/components';
@@ -9,18 +15,23 @@ import { botModeLabel } from './bot-mode-copy';
 export interface BotModeScheduleImpactItem {
   readonly id: string;
   readonly name: string;
+  /** The mode its known steps need to run unattended. */
   readonly requiredMode: BotMode;
   readonly enabled: boolean;
 }
 
 export interface BotModeScheduleImpactProps {
+  /** The mode the Bot is on now, or the one just chosen. */
   readonly mode: BotMode;
   readonly items: readonly BotModeScheduleImpactItem[];
+  /** Opens the Bot mode dialog; absent inside it. */
   readonly onReview?: () => void;
+  /** Opens a schedule, to pause or change it there. */
   readonly onOpenSchedule?: (id: string) => void;
   readonly testId?: string;
 }
 
+/** Nothing when every schedule can run at `mode`. */
 export function BotModeScheduleImpact({
   mode,
   items,

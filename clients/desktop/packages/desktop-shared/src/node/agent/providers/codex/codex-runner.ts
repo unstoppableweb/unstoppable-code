@@ -10,7 +10,6 @@ import {
 } from '@canopy/execution-engine/lib/codex-model-config';
 import { applyCodexMultiAgentConfig } from '@canopy/execution-engine/lib/codex-multi-agent';
 import type { CodexSelectedCapabilityRoot } from '@canopy/desktop-shared/types';
-import { missingCodexGuardedPaths } from '@canopy/desktop-shared/node/delegation/codex-sandbox-profile';
 import { delegationCommandEnvironment } from '@canopy/desktop-shared/node/delegation/command-environment';
 import {
   LocalDelegationRunner,
@@ -38,8 +37,6 @@ import type {
   AgentDelegationUsage,
 } from '@canopy/protocol/delegation';
 import { CANOPY_INJECTED_TOOL_REGISTRY } from '@canopy/execution-engine/lib/canopy-injected-tools';
-import { isCodexThreadWriterConflictError } from '@canopy/execution-engine/node/codex-runtime';
-import { CodexResumeLooserError } from '@canopy/execution-engine/node/codex-runtime/resume-permissions';
 import type { ThreadStartParams } from '@canopy/execution-engine/node/codex-runtime/generated/v2/ThreadStartParams';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
 import type { UserInput } from '@canopy/execution-engine/node/codex-runtime/generated/v2/UserInput';
@@ -72,14 +69,14 @@ import {
   type DelegationNativePolicy,
 } from './host-bridge';
 
-export { createCodexDelegateTools as createCodexToolsOfDelegate } from '@canopy/desktop-shared/node/delegation/delegation-tools';
-
 const CODEX_DELEGATION_READ_ONLY_PROFILE = 'delegated_read_only';
 const CODEX_DELEGATION_WRITE_PROFILE = 'delegated_write';
 type CodexDelegationSandboxProfileName =
   | typeof CODEX_DELEGATION_READ_ONLY_PROFILE
   | typeof CODEX_DELEGATION_WRITE_PROFILE;
 
+// Settings-configured hooks stay as the user's Codex config defines them, as
+// in a parent chat; these are tool and runtime features a child must not use.
 const DISABLED_FEATURES = [
   'shell_snapshot',
   'multi_agent',
@@ -103,24 +100,57 @@ const DISABLED_FEATURES = [
   'workspace_dependencies',
 ];
 
+/**
+ * Hidden continuation after the root chat started planning during a turn
+ * under the write profile. The run goes on under the read-only profile.
+ */
 export const CODEX_DELEGATION_PLANNING_CONTINUATION =
   '<system_instruction>The parent chat started planning, so the rest of this task is read-only: shell commands and file edits can no longer write. Continue the interrupted request without writing, and report any changes that are still needed.</system_instruction>';
 
+/**
+ * Hidden continuation after the parent's rules stopped allowing writes
+ * within a grant (a deny rule or protected path inside it, or a grant that
+ * now fails the path checks) during a turn under the write profile. The run
+ * goes on under the read-only profile; native file edits still ask the
+ * parent, whose rules refuse the denied paths.
+ */
 export const CODEX_DELEGATION_GRANTS_REVOKED_CONTINUATION =
-  "<system_instruction>The parent chat's rules changed, so shell commands can no longer write. File edits may still work, and each may need the parent's approval. Continue the interrupted request, and report any changes that are still needed.</system_instruction>";
+  "<system_instruction>The parent chat's rules no longer allow writes within your granted paths, so the rest of this task is read-only: shell commands can no longer write, and each file edit needs the parent's approval. Continue the interrupted request, and report any changes that are still needed.</system_instruction>";
 
+/**
+ * Hidden continuation after the parent's rules stopped allowing network
+ * access (or Bot mode held the root's turn) during a turn with hosted web
+ * search. The run goes on with search off.
+ */
 const CODEX_DELEGATION_SEARCH_REVOKED_CONTINUATION =
   "<system_instruction>The parent chat's rules no longer allow network access, so web search is no longer available. Continue the interrupted request without it, and say what you couldn't check.</system_instruction>";
 
+/** Hidden continuation when planning ended before the new thread opened. */
 const CODEX_DELEGATION_RESUME_CONTINUATION =
   '<system_instruction>Continue the interrupted request.</system_instruction>';
 
+/**
+ * How often a write-profile turn rechecks the root's plan state between
+ * provider events. Events and approval requests also recheck it.
+ */
 const CODEX_DELEGATION_PLAN_CHECK_MS = 250;
 
+/**
+ * The least time between two evaluations of a write-profile turn's grants
+ * against the parent's policy, which read the filesystem. A changed policy
+ * context key (the mode, or project or global rules) or a native approval
+ * request rechecks at once; this spacing bounds how late a change the key
+ * does not reflect (a session rule, a repository manifest rule, a replaced
+ * grant path) is found.
+ */
 const CODEX_DELEGATION_GRANT_CHECK_MS = 1_000;
 
-export interface CodexDelegationPreparation<AppTools = DelegateCanopyTools> {
+export interface CodexDelegationPreparation {
   readonly waitForQuotaRecovery?: AccountProxyQuotaWait;
+  /**
+   * Allowed models recheck before a later provider turn of this run (after a
+   * quota wait or for an undelivered steer). Returns the refusal, if any.
+   */
   readonly admitContinuation?: () => Promise<string | undefined>;
   readonly model: string;
   readonly config?: NonNullable<ThreadStartParams['config']>;
@@ -128,14 +158,25 @@ export interface CodexDelegationPreparation<AppTools = DelegateCanopyTools> {
   readonly tools: DelegationNativePolicy;
   readonly selectedCapabilityRoots?: readonly CodexSelectedCapabilityRoot[];
   readonly selectedMcpServers?: CodexConfig;
-  readonly appTools?: AppTools;
+  /** App-owned tools for this run, exposed as dynamic tools. */
+  readonly appTools?: DelegateCanopyTools;
+  /**
+   * Selected servers the provider reaches directly (no host proxy or
+   * broker gate). Their tool calls are approved by the runner instead.
+   */
   readonly providerGatedMcpServers?: readonly string[];
+  /** Enables Load Deferred Tools to change capabilities inside this run. */
   readonly capabilityReload?: {
     readonly controller: DelegationCapabilityReloadController;
-    readonly host: DelegationCapabilityReloadHost<
-      CodexDelegationPreparation<AppTools>
-    >;
+    readonly host: DelegationCapabilityReloadHost<CodexDelegationPreparation>;
   };
+  /**
+   * The native shell's environment beyond the validated Git executable: the
+   * host's captured login-shell PATH (the same PATH a Claude child's Bash
+   * receives), read access to the toolchains on it (inside the home
+   * directory, only PATH directories and their runtime directories), and a
+   * private writable directory for TMPDIR.
+   */
   readonly commandEnvironment?: {
     readonly commandPath: string;
     readonly toolchainReadRoots: readonly string[];
@@ -167,7 +208,15 @@ export function buildCodexDelegationThreadParams(options: {
   readonly selectedCapabilityRoots?: readonly CodexSelectedCapabilityRoot[];
   readonly selectedMcpServers?: CodexConfig;
   readonly fastMode?: boolean;
+  /**
+   * Validated write grants. They define the `delegated_write` profile and
+   * never appear in `delegated_read_only`.
+   */
   readonly writePaths?: readonly string[];
+  /**
+   * The profile the thread runs under. The bundled runtime selects a profile
+   * per thread only, so the runner opens a thread for each turn.
+   */
   readonly permissionProfile?: CodexDelegationSandboxProfileName;
   readonly readRoots?: readonly string[];
   readonly gitRoots?: readonly string[];
@@ -177,10 +226,15 @@ export function buildCodexDelegationThreadParams(options: {
   readonly commandPath?: string;
   readonly toolchainReadRoots?: readonly string[];
   readonly temporaryDirectory?: string;
-  readonly missingPaths?: readonly string[];
+  /**
+   * Turns the provider's hosted search off: the parent's policy denies the
+   * network access a search needs, and hosted search bypasses app approvals.
+   */
   readonly webSearchDisabled?: boolean;
 }): ThreadStartParams {
   const config = applyCodexMultiAgentConfig(options.config, { enabled: false });
+  // Dotted overrides otherwise retain their insertion order and can outrank
+  // the nested locked feature table when the runtime flattens this config.
   for (const name of [
     ...DISABLED_FEATURES,
     'request_permissions_tool',
@@ -200,11 +254,15 @@ export function buildCodexDelegationThreadParams(options: {
     cwd: options.cwd,
     model: options.model,
     serviceTier: codexServiceTierForModelConfig(options),
+    // Thread params outrank repository config, so delegated tool results stay
+    // on the host-captured native or routed provider.
     modelProvider:
       typeof configuredProvider === 'string' && configuredProvider.length > 0
         ? configuredProvider
         : 'openai',
     allowProviderModelFallback: false,
+    // Granular/on-request skips the host for commands inside the sandbox.
+    // Keep this gate enabled even in Full so mode changes take effect live.
     approvalPolicy: 'untrusted',
     approvalsReviewer: 'user',
     permissions: permissionProfile,
@@ -217,6 +275,9 @@ export function buildCodexDelegationThreadParams(options: {
     config: {
       ...config,
       ...CODEX_PROJECT_DOC_THREAD_CONFIG,
+      // The bundled prompt builder still preloads host skills when discovery is
+      // skipped. Its minimum valid budget omits that ambient catalog while
+      // selectedCapabilityRoots remain available to native skills.list/read.
       skills: { max_context_tokens: 1 },
       shell_environment_policy: {
         inherit: 'core',
@@ -230,6 +291,9 @@ export function buildCodexDelegationThreadParams(options: {
         }),
       },
       permissions: profiles,
+      // Native ChatGPT routing rebuilds config from retained session layers,
+      // without the typed thread/start `permissions` override. Keep that
+      // rebuild on the same confined profile rather than an ambient default.
       default_permissions: permissionProfile,
       mcp_servers: Object.fromEntries([
         ...Object.keys(options.ambientMcp).map(
@@ -246,12 +310,16 @@ export function buildCodexDelegationThreadParams(options: {
         unified_exec: true,
         skip_host_skill_discovery: true,
       },
+      // Otherwise no `web_search` override: a child, read-only ones included,
+      // gets the provider's native web search exactly as its parent chat
+      // does. The user's own Codex config and managed requirements decide it.
       ...(options.webSearchDisabled ? { web_search: 'disabled' } : {}),
       'features.memories': false,
     },
   };
 }
 
+/** Adds one turn's usage to the run's running total. */
 function addUsage(
   total: AgentDelegationUsage,
   usage: AgentDelegationUsage | undefined,
@@ -278,6 +346,7 @@ function addUsage(
   return next;
 }
 
+/** The call's server when the runner, not a host transport, gates it. */
 function providerGatedServer(
   serverName: string,
   gated: ReadonlySet<string>,
@@ -285,8 +354,10 @@ function providerGatedServer(
   return gated.has(serverName) ? serverName : undefined;
 }
 
+/** Bounds the provider's own words in a delegated turn failure. */
 const PROVIDER_ERROR_MAX_CHARACTERS = 500;
 
+/** A provider refusing the model for this account or plan. */
 const MODEL_REJECTION_PATTERNS = [
   /\bmodel\b.*\bnot supported\b/i,
   /\bunsupported model\b/i,
@@ -297,6 +368,10 @@ const MODEL_REJECTION_PATTERNS = [
 const AUTH_FAILURE_PATTERN =
   /\b(?:unauthori[sz]ed|not (?:logged|signed) in|authentication (?:failed|required)|invalid (?:api key|token|credentials?)|(?:access token|token|session) (?:has )?expired|(?:log|sign) ?in required|please (?:log|sign) in)\b/i;
 
+/**
+ * The provider's own message from a Codex turn error. The runtime reports
+ * an HTTP error body as JSON text, sometimes after a status prefix.
+ */
 function providerErrorText(raw: string): { text: string; status?: number } {
   const trimmed = raw.trim();
   const prefixStatus = /\bstatus:?\s*(\d{3})\b/i.exec(trimmed)?.[1];
@@ -325,7 +400,9 @@ function providerErrorText(raw: string): { text: string; status?: number } {
           text: message.trim(),
           ...(status !== undefined ? { status } : {}),
         };
-    } catch {}
+    } catch {
+      // Not a JSON body: report the text as written.
+    }
   }
   return {
     text: trimmed,
@@ -333,8 +410,10 @@ function providerErrorText(raw: string): { text: string; status?: number } {
   };
 }
 
+/** Redacted, single-line and bounded, for the result and Inspect. */
 function safeProviderMessage(text: string): string {
   const safe = redactSecrets(text)
+    // Opaque credentials the named patterns do not recognize.
     .replace(/[A-Za-z0-9_\-+/=]{40,}/g, '[REDACTED]')
     .replace(/\s+/g, ' ')
     .trim();
@@ -343,6 +422,7 @@ function safeProviderMessage(text: string): string {
     : safe;
 }
 
+/** Maps a failed native turn to the delegation error the parent sees. */
 function codexTurnFailure(options: {
   readonly error?: string;
   readonly errorInfo?: CodexErrorInfo;
@@ -391,67 +471,32 @@ function codexTurnFailure(options: {
   };
 }
 
-export interface CodexDelegationRunnerOptions<AppTools, Ledger> {
+/** Uses the application's shared service and canonical native HOME exclusively. */
+export function createCodexDelegationRunner(options: {
   available: (route: ResolvedAgentRouteSnapshot) => Promise<RunnerAvailability>;
   prepare: (
     context: LocalDelegationContext,
-  ) => Promise<CodexDelegationPreparation<AppTools>>;
+  ) => Promise<CodexDelegationPreparation>;
   reportError: (error: unknown) => void;
   delegation?: (
     context: LocalDelegationContext,
   ) => DelegationParent | undefined;
-  ledger?: (context: LocalDelegationContext) => Promise<Ledger | undefined>;
+  /**
+   * The Agent Ledger tools for this run, when the Ledger is exposed to it.
+   * They join the child's host-owned dynamic tools.
+   */
+  ledger?: (
+    context: LocalDelegationContext,
+  ) => Promise<ChildLedgerTools | undefined>;
   runtime?: () => CodexRuntimeService;
   loadResumeItems?: (
     runtime: CodexRuntimeService,
     threadId: string,
   ) => Promise<JsonValue[]>;
   transcriptPort?: DelegationTranscriptPort;
+  /** Command-output spools for a stream-backed run; one owner per run. */
   spools?: () => DelegationCommandSpools;
-}
-
-export interface CodexDelegationToolHost<AppTools, Ledger> {
-  readonly createTools: (options: {
-    readonly delegation?: DelegationParent;
-    readonly appTools?: AppTools;
-    readonly ledger?: Ledger;
-    readonly authorizeLedger?: (
-      tool: string,
-      readOnly: boolean,
-      callId: string,
-      signal?: AbortSignal,
-    ) => Promise<boolean>;
-    readonly threadId: string;
-  }) => ReturnType<typeof createCodexDelegateTools>;
-  readonly appToolGuidance: (appTools: AppTools | undefined) => string;
-  readonly ledgerGuidance: (ledger: Ledger | undefined) => string;
-  readonly retainLedger: (
-    context: LocalDelegationContext,
-    delegation: DelegationParent | undefined,
-    open:
-      | ((context: LocalDelegationContext) => Promise<Ledger | undefined>)
-      | undefined,
-  ) => Promise<Ledger | undefined>;
-}
-
-export function createCodexDelegationRunner(
-  options: CodexDelegationRunnerOptions<DelegateCanopyTools, ChildLedgerTools>,
-): LocalDelegationRunner {
-  return createCodexDelegationRunnerWithTools(options, {
-    createTools: createCodexDelegateTools,
-    appToolGuidance: (appTools) => delegateAppToolGuidance(appTools, 'codex'),
-    ledgerGuidance: childLedgerGuidance,
-    retainLedger: retainChildLedgerTools,
-  });
-}
-
-export function createCodexDelegationRunnerWithTools<
-  AppTools extends object,
-  Ledger extends object,
->(
-  options: CodexDelegationRunnerOptions<AppTools, Ledger>,
-  toolHost: CodexDelegationToolHost<AppTools, Ledger>,
-): LocalDelegationRunner {
+}): LocalDelegationRunner {
   return new LocalDelegationRunner(
     'codex',
     'codex-app-server',
@@ -464,13 +509,13 @@ export function createCodexDelegationRunnerWithTools<
           delegation.detach();
           return Promise.resolve();
         });
-      const ledger = await toolHost.retainLedger(
+      const ledger = await retainChildLedgerTools(
         context,
         delegation,
         options.ledger,
       );
       const assertRestricted = (
-        candidate: CodexDelegationPreparation<AppTools>,
+        candidate: CodexDelegationPreparation,
       ): void => {
         if (
           candidate.profile.environmentPolicy !== 'restricted' ||
@@ -501,35 +546,45 @@ export function createCodexDelegationRunnerWithTools<
       const ambientMcp = record(ambient?.mcp_servers);
       if (context.signal.aborted)
         throw new Error('Delegation cancelled before native launch');
+      // The literal write grants each native policy admits to the sandbox. A
+      // capability reload can bring a new policy; each is prepared once it
+      // admits its grants.
       const sandboxWrites = new Map<
         DelegationNativePolicy,
         readonly string[]
       >();
       const sandboxWriteRoots = async (
-        candidate: CodexDelegationPreparation<AppTools>,
+        candidate: CodexDelegationPreparation,
       ): Promise<readonly string[]> => {
         const known = sandboxWrites.get(candidate.tools);
         if (known) return known;
         const roots = await candidate.tools.prepareCodexSandboxWrites();
+        // Empty when a grant was denied: prepare again for a later thread.
         if (roots.length) sandboxWrites.set(candidate.tools, roots);
         return roots;
       };
+      // The write profile only while the root chat is not planning and the
+      // parent's rules still allow every grant. The bundled runtime selects
+      // a profile per thread: `turn/start` `permissions` reloads the
+      // configuration stack without the thread's profiles and fails, and
+      // `thread/resume` keeps a loaded thread's profile. Each turn therefore
+      // follows a thread opened for it (at launch, after a capability reload,
+      // and when the root starts planning or the parent's rules deny a grant
+      // during a write-profile turn, which the runner then stops).
       const sandboxProfile = (
-        candidate: CodexDelegationPreparation<AppTools>,
+        candidate: CodexDelegationPreparation,
         writePaths: readonly string[],
       ): CodexDelegationSandboxProfileName =>
         writePaths.length && candidate.tools.writable()
           ? CODEX_DELEGATION_WRITE_PROFILE
           : CODEX_DELEGATION_READ_ONLY_PROFILE;
       const threadParams = (
-        candidate: CodexDelegationPreparation<AppTools>,
+        candidate: CodexDelegationPreparation,
         writePaths: readonly string[] = [],
         permissionProfile: CodexDelegationSandboxProfileName = CODEX_DELEGATION_READ_ONLY_PROFILE,
         webSearchDisabled = false,
-        missingPaths: readonly string[] = [],
       ): ThreadStartParams =>
         buildCodexDelegationThreadParams({
-          missingPaths,
           cwd: candidate.tools.cwd,
           webSearchDisabled,
           model: candidate.model,
@@ -537,7 +592,7 @@ export function createCodexDelegationRunnerWithTools<
           config: candidate.config ?? {},
           writePaths,
           permissionProfile,
-          instructions: `${candidate.tools.instructions('codex', permissionProfile === CODEX_DELEGATION_WRITE_PROFILE)}${childDelegationGuidance(delegation)}${toolHost.appToolGuidance(candidate.appTools)}\nNative shell commands run with your login-shell PATH, a private writable TMPDIR and no network. For current or public information, use your web search tool when you have one; say so when you have none. Use exec_command with login:false to preserve the delegated command environment. Global/system Git configuration is disabled. Git metadata remains read-only even when source edits have explicit grants.${candidate.tools.gitAccess.commandDirectories[0] ? ` The native Git executable is ${path.join(candidate.tools.gitAccess.commandDirectories[0], hostOperatingSystem() === 'win32' ? 'git.exe' : 'git')}; use that absolute path if a login shell overrides PATH.` : ''}${toolHost.ledgerGuidance(ledger)}`,
+          instructions: `${candidate.tools.instructions('codex')}${childDelegationGuidance(delegation)}${delegateAppToolGuidance(candidate.appTools, 'codex')}\nNative shell commands run with your login-shell PATH, a private writable TMPDIR and no network. For current or public information, use your web search tool when you have one; say so when you have none. Use exec_command with login:false to preserve the delegated command environment. Global/system Git configuration is disabled. Git metadata remains read-only even when source edits have explicit grants.${candidate.tools.gitAccess.commandDirectories[0] ? ` The native Git executable is ${path.join(candidate.tools.gitAccess.commandDirectories[0], hostOperatingSystem() === 'win32' ? 'git.exe' : 'git')}; use that absolute path if a login shell overrides PATH.` : ''}${childLedgerGuidance(ledger)}`,
           ambientMcp: ambientMcp ?? {},
           selectedCapabilityRoots: candidate.selectedCapabilityRoots,
           selectedMcpServers: candidate.selectedMcpServers,
@@ -557,15 +612,16 @@ export function createCodexDelegationRunnerWithTools<
             : {}),
         });
       const delegateTools = (
-        candidate: CodexDelegationPreparation<AppTools>,
+        candidate: CodexDelegationPreparation,
         threadId: string,
       ): ReturnType<typeof createCodexDelegateTools> =>
-        toolHost.createTools({
+        createCodexDelegateTools({
           ...(delegation ? { delegation } : {}),
           ...(candidate.appTools ? { appTools: candidate.appTools } : {}),
           ...(ledger
             ? {
                 ledger,
+                // Ledger calls pass the parent's policy, as app tools do.
                 authorizeLedger: (
                   tool,
                   readOnly,
@@ -584,7 +640,7 @@ export function createCodexDelegationRunnerWithTools<
           threadId,
         });
       const ownership = (
-        candidate: CodexDelegationPreparation<AppTools>,
+        candidate: CodexDelegationPreparation,
       ): {
         capabilitySnapshotId: string;
         capabilityLeaseKind: 'ephemeral';
@@ -608,21 +664,29 @@ export function createCodexDelegationRunnerWithTools<
           );
         return loaded.items;
       };
+      // Whether the live thread runs under the write profile, and otherwise
+      // why it does not: the root is planning, or the parent's rules no
+      // longer allow a grant.
       let threadWrites = false;
       let threadReadOnly: 'planning' | 'grants' | undefined;
+      // Whether the live thread opened with hosted search off, and the
+      // parent's policy context key that decision was made under.
       let threadWebSearchDisabled = false;
       let threadSearchPolicyKey: string | undefined;
       const openThread = async (
-        candidate: CodexDelegationPreparation<AppTools>,
+        candidate: CodexDelegationPreparation,
         resumeSessionId: string | undefined,
       ): Promise<CodexThreadHandle> => {
         const grants = await sandboxWriteRoots(candidate);
+        // Preparation is cached per policy, but the parent's rules can deny
+        // a grant later: such a thread defines no write profile at all.
         const revoked =
           grants.length > 0 &&
           (await candidate.tools.codexSandboxWritesRevoked());
         const writePaths = revoked ? [] : grants;
         const permissionProfile = sandboxProfile(candidate, writePaths);
         const searchPolicyKey = candidate.tools.policyContextKey();
+        // Fails closed, as the check during a turn does.
         const webSearchDisabled = await candidate.tools
           .codexWebSearchDenied()
           .catch((error: unknown): boolean => {
@@ -634,18 +698,19 @@ export function createCodexDelegationRunnerWithTools<
           writePaths,
           permissionProfile,
           webSearchDisabled,
-          await missingCodexGuardedPaths({
-            cwd: candidate.tools.cwd,
-            gitRoots: candidate.tools.gitAccess.metadataRoots,
-            gitPrivateRoots: candidate.tools.gitAccess.privateMetadataRoots,
-          }),
         );
         const advertisedTools = delegateTools(candidate, '');
         if (advertisedTools) params.dynamicTools = advertisedTools.specs;
+        // Resume does not carry dynamic tools or capability roots, so any run
+        // that advertises them is re-materialized from retained history. So
+        // is any run with write grants, or after a write-profile thread:
+        // resuming a still-loaded thread keeps the profile of the run before,
+        // whatever the root's plan state or the parent's rules now.
         const refreshDelegationTools =
           advertisedTools !== undefined ||
           grants.length > 0 ||
           threadWrites ||
+          // Resuming a loaded thread keeps its config, `web_search` included.
           webSearchDisabled !== threadWebSearchDisabled ||
           Boolean(candidate.selectedCapabilityRoots?.length) ||
           Boolean(Object.keys(candidate.selectedMcpServers ?? {}).length);
@@ -661,46 +726,38 @@ export function createCodexDelegationRunnerWithTools<
               : undefined;
         if (!resumeSessionId)
           return runtime.startThread({ ...ownership(candidate), params });
-        const onNewThread = async (): Promise<CodexThreadHandle> =>
-          runtime.materializeThread({
+        if (refreshDelegationTools)
+          return runtime.materializeThread({
             ...ownership(candidate),
             params,
             items: await seedItems(resumeSessionId),
           });
-        if (refreshDelegationTools) return onNewThread();
-        return runtime
-          .resumeThread({
-            ...ownership(candidate),
-            params: {
-              threadId: resumeSessionId,
-              cwd: params.cwd,
-              model: params.model,
-              serviceTier: params.serviceTier,
-              modelProvider: params.modelProvider,
-              approvalPolicy: params.approvalPolicy,
-              approvalsReviewer: params.approvalsReviewer,
-              permissions: params.permissions,
-              baseInstructions: params.baseInstructions,
-              developerInstructions: params.developerInstructions,
-              config: params.config,
-            },
-            refuseOtherProfile: true,
-          })
-          .catch((error: unknown) => {
-            if (
-              error instanceof CodexResumeLooserError ||
-              isCodexThreadWriterConflictError(error)
-            )
-              return onNewThread();
-            throw error;
-          });
+        return runtime.resumeThread({
+          ...ownership(candidate),
+          params: {
+            threadId: resumeSessionId,
+            cwd: params.cwd,
+            model: params.model,
+            serviceTier: params.serviceTier,
+            modelProvider: params.modelProvider,
+            approvalPolicy: params.approvalPolicy,
+            approvalsReviewer: params.approvalsReviewer,
+            permissions: params.permissions,
+            baseInstructions: params.baseInstructions,
+            developerInstructions: params.developerInstructions,
+            config: params.config,
+          },
+        });
       };
       let handle = await openThread(prepared, context.request.resumeSessionId);
+      // One closer follows the live thread across capability reloads.
       context.retain(() => handle.unsubscribe());
       context.setInterrupt(() => handle.interrupt());
       context.setSteer((request) =>
         handle.submitSteeringInput(request.message, request.attemptId),
       );
+      // Native saved rules are user approvals. Let Codex load and apply them
+      // on start/resume; unmatched requests still use the parent callback.
       await context.emit({ type: 'started', nativeSessionId: handle.threadId });
       if (context.signal.aborted)
         throw new Error('Delegation cancelled after native thread allocation');
@@ -715,7 +772,9 @@ export function createCodexDelegationRunnerWithTools<
       const reportWithoutMasking = (error: unknown): void => {
         try {
           options.reportError(error);
-        } catch {}
+        } catch {
+          // Diagnostics must never replace the primary runner/storage error.
+        }
       };
       const childNormalizer = appendChildChanges
         ? createDelegationChildNormalizer(
@@ -743,6 +802,8 @@ export function createCodexDelegationRunnerWithTools<
             childNormalizer?.acknowledge(changes),
           )
         : undefined;
+      // Provider events queue their rows and continue; settling waits until
+      // every queued row is durable.
       const queueNormalizedChanges = async (
         changes: readonly DelegationTranscriptChange[],
       ): Promise<void> => childAppends?.enqueue(changes);
@@ -783,12 +844,19 @@ export function createCodexDelegationRunnerWithTools<
       const reload = prepared.capabilityReload;
       let transcriptLimitExceeded = false;
       let transcriptInterrupt: Promise<void> | undefined;
+      // Written from the event callback while a turn runs. One interrupt
+      // stops the provider turn (not the delegated run) for a delivered
+      // capability reload, to continue read-only because the root started to
+      // plan or the parent's rules denied a grant, or to continue without
+      // hosted search because the parent's rules now deny network access.
       const turnStop: {
         interrupt?: Promise<void>;
         readOnly?: 'planning' | 'grants' | 'search';
       } = {};
       let lastTranscript = 0;
       let lastProgress = 0;
+      // Usage of turns already ended by a capability reload. A reload opens a
+      // new native thread, whose cumulative counters start again from zero.
       let settledUsage: AgentDelegationUsage = {};
       let outcomeUsage: AgentDelegationUsage = {};
       let finalProgress = '';
@@ -808,6 +876,15 @@ export function createCodexDelegationRunnerWithTools<
           const segmentWrites = threadWrites;
           const segmentSearch = !threadWebSearchDisabled;
           segmentPrepared.tools.setCodexTurnWrites(segmentWrites);
+          // Known-safe commands and commands a native `.rules` file approves
+          // run inside the sandbox without a parent approval, so declining
+          // approvals cannot stop a write-profile turn from writing once the
+          // root plans or the parent's rules deny writes inside a grant. The
+          // profile cannot change on a loaded thread: stop the provider turn
+          // (not the delegated run), and the loop below continues on a thread
+          // opened under the read-only profile. `interrupt()` before the
+          // runtime knows the native turn id would restart the shared
+          // app-server, so it waits for `turn/started`.
           let turnIdKnown = false;
           let currentTurnId: string | undefined;
           let turnSettled = false;
@@ -827,6 +904,10 @@ export function createCodexDelegationRunnerWithTools<
               options.reportError(error);
             });
           };
+          // The grants are evaluated against the parent's policy one at a
+          // time: at once when the policy context key changed or a native
+          // approval is requested, otherwise at most every
+          // CODEX_DELEGATION_GRANT_CHECK_MS. A failed evaluation fails closed.
           let grantCheck: Promise<void> | undefined;
           let grantCheckedAt = 0;
           let grantPolicyKey: string | undefined;
@@ -857,6 +938,9 @@ export function createCodexDelegationRunnerWithTools<
                 options.reportError(error);
               });
           };
+          // A rule save that may revoke a grant stops the turn at once: the
+          // grants' evaluation waits for the save, and the next thread opens
+          // under its outcome.
           const checkWriteAuthority = (force = false): void => {
             if (!stoppable()) return;
             if (!segmentPrepared.tools.writable()) stopReadOnly('planning');
@@ -864,6 +948,12 @@ export function createCodexDelegationRunnerWithTools<
               stopReadOnly('grants');
             else checkGrants(force);
           };
+          // Hosted search bypasses app approvals, so a thread that has it is
+          // checked like a grant: at once when the policy context key changed
+          // or a native approval is requested, otherwise at most every
+          // CODEX_DELEGATION_GRANT_CHECK_MS. Once the parent's rules deny
+          // network access, the turn stops and the next thread opens with
+          // search off. A failed evaluation fails closed.
           let searchCheck: Promise<void> | undefined;
           let searchCheckedAt = 0;
           let searchPolicyKey = threadSearchPolicyKey;
@@ -898,11 +988,13 @@ export function createCodexDelegationRunnerWithTools<
             checkSearchAuthority(force);
           };
           const turn = segment.runTurn({
-            input: input.map((text): UserInput => ({
-              type: 'text',
-              text,
-              text_elements: [],
-            })),
+            input: input.map(
+              (text): UserInput => ({
+                type: 'text',
+                text,
+                text_elements: [],
+              }),
+            ),
             ...(effort ? { effort: effort === 'off' ? 'none' : effort } : {}),
             serviceTier: threadParams(segmentPrepared).serviceTier,
             signal: context.signal,
@@ -910,6 +1002,11 @@ export function createCodexDelegationRunnerWithTools<
             ...(hostTools ? { hostToolPolicy: hostTools.policy } : {}),
             ...(selectedMcpNames.size
               ? {
+                  // Native Codex asks before calling an MCP tool. Servers the
+                  // host proxy or stdio broker gates are admitted here and
+                  // approved once at that transport. Provider-handled servers
+                  // bypass the host transport, so their calls are approved
+                  // here under the parent policy, as a parent chat's are.
                   mcpElicitationPolicy: {
                     allowExternalMutation: true,
                     evaluate: (
@@ -990,6 +1087,7 @@ export function createCodexDelegationRunnerWithTools<
                 typeof record(event.params.turn)?.id === 'string'
               ) {
                 turnIdKnown = true;
+                // The runtime records the turn id after this callback.
                 queueMicrotask(() => checkAuthority());
               } else checkAuthority();
               segmentPrepared.tools.observeCodex(event.method, event.params);
@@ -1012,6 +1110,10 @@ export function createCodexDelegationRunnerWithTools<
                 });
               }
               const item = record(event.params.item);
+              // The Load result has reached the model: stop this provider
+              // turn (not the delegated run) so the capabilities can change.
+              // A turn already stopping to continue read-only still records
+              // the delivery, since the model has seen the result.
               if (
                 reload &&
                 !reload.controller.delivered &&
@@ -1069,6 +1171,9 @@ export function createCodexDelegationRunnerWithTools<
               return childNormalizer ? events : undefined;
             },
           });
+          // Provider events can pause for a while (a silent command, or the
+          // model thinking), so the plan state, the grants and hosted search
+          // are also rechecked on a timer.
           const writeCheck =
             segmentWrites || segmentSearch
               ? setInterval((): void => {
@@ -1150,6 +1255,7 @@ export function createCodexDelegationRunnerWithTools<
                 context.signal,
               );
               context.signal.throwIfAborted();
+              // Allowed models: a later turn is admitted under the policy now.
               const refusal = await segmentPrepared.admitContinuation?.();
               if (refusal)
                 throw new DelegationRunnerError({
@@ -1161,10 +1267,15 @@ export function createCodexDelegationRunnerWithTools<
                 input = [CODEX_DELEGATION_RESUME_CONTINUATION];
                 continue;
               }
+              // A loaded write-profile thread retains its native approvals.
+              // Rebuild from history under the grants and plan state allowed
+              // now before a resumed turn can execute any command.
               quotaRecovered = true;
             }
           }
           const reloading = reload?.controller.delivered === true;
+          // A turn that finished before the read-only stop took effect has
+          // its result; only an interrupted one continues read-only.
           const continuingReadOnly =
             stoppedReadOnly !== undefined && outcome.status === 'interrupted';
           if (
@@ -1176,6 +1287,8 @@ export function createCodexDelegationRunnerWithTools<
             reload?.controller.discardUndelivered();
             break;
           }
+          // Same run generation: the broker run stays running, so the
+          // interrupted turn publishes no result and fires no watcher.
           let continuation: string[] = quotaRecovered
             ? [CODEX_DELEGATION_RESUME_CONTINUATION]
             : [];
@@ -1188,10 +1301,20 @@ export function createCodexDelegationRunnerWithTools<
             prepared = performed.prepared;
             continuation = [performed.continuation];
           } else {
+            // A Load whose result the stopped turn never delivered: the
+            // child can call it again on the new thread.
             reload?.controller.discardUndelivered();
           }
           settledUsage = addUsage(settledUsage, progress.usage);
           progress.usage = undefined;
+          // `thread/resume` cannot change selected capability roots, dynamic
+          // tools or the permission profile, so the history continues on a
+          // rebuilt thread, as a parent chat's capability transition does.
+          // It opens under the profile the root's plan state and the
+          // parent's rules allow now.
+          // Allowed models: every later provider turn of this run (capability
+          // reload, read-only restart, recovered quota) is admitted under the
+          // policy now; the turn that just ended has already run.
           const continuationRefusal = await prepared.admitContinuation?.();
           if (continuationRefusal) {
             reload?.controller.discardUndelivered();
@@ -1288,6 +1411,7 @@ export function createCodexDelegationRunnerWithTools<
               : {}),
             modelId: context.request.route.runtimeModelId,
           });
+        // Reason only: the provider's words stay in the delegation result.
         options.reportError(
           new Error(`Delegated Codex turn failed (${failure.code})`),
         );

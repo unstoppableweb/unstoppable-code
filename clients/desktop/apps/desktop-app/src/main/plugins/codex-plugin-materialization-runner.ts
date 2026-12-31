@@ -11,7 +11,7 @@ import type {
 
 const WORKER_ENTRY_FILENAME = 'codex-plugin-materialization-worker.js';
 const WORKER_SERVICE_NAME = 'codex-plugin-materialization';
-const CODEX_PLUGIN_MATERIALIZATION_TIMEOUT_MS = 20_000;
+export const DEFAULT_CODEX_PLUGIN_MATERIALIZATION_TIMEOUT_MS = 20_000;
 const SHUTDOWN_WAIT_MS = 2_000;
 
 interface PendingMaterialization {
@@ -128,20 +128,23 @@ export function materializeCodexPluginsOffMain(options: {
   nativeProjectionRoot: string;
   plugins: CodexPluginMaterializationPlugin[];
   skills: CodexPluginMaterializationSkill[];
+  timeoutMs?: number;
 }): Promise<CodexPluginMaterializationResult> {
   return ensureWorker().then(
     (child) =>
       new Promise((resolve, reject) => {
         const requestId = randomUUID();
+        const timeoutMs =
+          options.timeoutMs ?? DEFAULT_CODEX_PLUGIN_MATERIALIZATION_TIMEOUT_MS;
         const timeout = setTimeout(() => {
           const request = pending.get(requestId);
           if (!request || request.child !== child) return;
           pending.delete(requestId);
           const timeoutError = new CodexPluginMaterializationTimeoutError(
-            CODEX_PLUGIN_MATERIALIZATION_TIMEOUT_MS,
+            timeoutMs,
           );
           void terminateWorker(child).then(() => request.reject(timeoutError));
-        }, CODEX_PLUGIN_MATERIALIZATION_TIMEOUT_MS);
+        }, timeoutMs);
         timeout.unref?.();
         pending.set(requestId, { child, timeout, resolve, reject });
         child.postMessage({
@@ -188,4 +191,15 @@ export async function shutdownCodexPluginMaterializationWorker(): Promise<void> 
     } satisfies CodexPluginMaterializationRequest);
   });
   shuttingDown = false;
+}
+
+export function resetCodexPluginMaterializationWorkerForTests(): void {
+  const child = worker;
+  worker = null;
+  terminatingWorker = null;
+  shuttingDown = false;
+  if (child) {
+    child.kill();
+    rejectWorkerPending(child, new Error('Test reset.'));
+  }
 }

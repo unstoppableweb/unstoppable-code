@@ -19,31 +19,49 @@ import {
   type ScriptActionRunOutcome,
 } from './script-action-run-registry';
 
+/** Host terminal integration injected by each platform. */
 export interface ScriptActionRunHost {
+  /** Terminal-store hydration before the new PTY joins the layout. */
   readonly hydrate?: () => Promise<void>;
+  /** Add a new session to the host layout and show it. */
   readonly reveal?: (session: TerminalSession) => void;
+  /** Show and focus a still-running session instead of spawning. */
   readonly revealExisting?: (session: TerminalSession) => void;
+  /** PTY size for a new session; defaults to 80x24. */
   readonly spawnSize?: () => { readonly cols: number; readonly rows: number };
 }
 
 export interface UseRunScriptActionOptions {
   readonly projectId: string | null | undefined;
   readonly worktreeId: string | null | undefined;
+  /** Current snapshot actions; runs always use the current definition. */
   readonly actions: readonly ScriptAction[] | null | undefined;
+  /** The worktree is on screen and focused enough to take a run. */
   readonly active: boolean;
+  /** False while the worktree is locked (split, archive). Defaults to true. */
   readonly writable?: boolean;
+  /** The host's current selected repository, for `selected-repository` aliases. */
   readonly selectedRepoId?: string | null;
   readonly host: ScriptActionRunHost;
 }
 
 export interface UseRunScriptActionResult {
+  /** `scriptActions` and `terminalPty` are both available. */
   readonly supported: boolean;
+  /** Supported, with an active and writable worktree context. */
   readonly enabled: boolean;
+  /**
+   * Reveal the action's still-running terminal or start it in a new one.
+   * Rejects with {@link ScriptActionRunError} when refused, or the runner's
+   * `TerminalRunError` when the terminal failed. Never retries.
+   */
   readonly run: (
     action: ScriptAction,
     via: ScriptActionRunVia,
   ) => Promise<ScriptActionRunOutcome>;
+  /** Whether the terminal last started for `action` reports a running command. */
   readonly isRunning: (action: ScriptAction) => boolean;
+  /** Whether a run for `action` is being started. */
   readonly isPending: (action: ScriptAction) => boolean;
 }
 
@@ -73,12 +91,20 @@ function runKeyFor(
   });
 }
 
+/** {@link useRunScriptActionWithClient} with the provider's client. */
 export function useRunScriptAction(
   options: UseRunScriptActionOptions,
 ): UseRunScriptActionResult {
   return useRunScriptActionWithClient(useCanopyClient(), options);
 }
 
+/**
+ * Pin and shortcut execution for one worktree. Every call re-checks the
+ * capabilities, the context, and the CURRENT definition's approval, target
+ * and package directory, so a hidden or stale control cannot run anything
+ * the service no longer approves. Runs reuse a still-running terminal for the
+ * same action, revision and execution target; composer sends do not use this.
+ */
 export function useRunScriptActionWithClient(
   client: CanopyClient,
   {
@@ -107,6 +133,8 @@ export function useRunScriptActionWithClient(
       : null;
   const enabled = supported && active && writable && context !== null;
 
+  // `run` reads the latest render's inputs, so a pin rendered before an
+  // approval change still checks the definition current at click time.
   const latest = useRef({
     enabled,
     supported,
@@ -201,6 +229,8 @@ export function useRunScriptActionWithClient(
           if (!freshAction) throw new ScriptActionRunError('not-found');
           if (freshAction.revision !== requested.revision)
             throw new ScriptActionRunError('stale');
+          // The revision omits the runner: a shared checkout whose owner was
+          // removed keeps its id and revision but runs under another member.
           const freshTarget = resolveScriptActionTarget(
             freshAction,
             state.selectedRepoId,

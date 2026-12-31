@@ -7,6 +7,7 @@ interface FeedSubscription {
 }
 let subscription: FeedSubscription | undefined;
 
+/** Share the activity feed across consumers; the bound host owns its lifetime. */
 export function subscribeTerminalActivityFeed(): () => void {
   if (!subscription) {
     const unregister = registerTerminalClientLifecycle(
@@ -36,11 +37,14 @@ export function subscribeTerminalActivityFeed(): () => void {
                 useTerminalActivityStore.getState().handleExit(event);
             }),
           );
+          // list re-emits running snapshots, so both listeners must exist first.
           void client.query('terminal.list', {}).catch(() => undefined);
         } catch (error: unknown) {
           try {
             release();
-          } catch {}
+          } catch {
+            /* Preserve the acquisition failure. */
+          }
           throw error;
         }
         return release;

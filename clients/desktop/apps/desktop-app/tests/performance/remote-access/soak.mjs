@@ -1,3 +1,19 @@
+/**
+ * Device-to-device Remote Control soak (CAN-7876), restored from the
+ * `remote-access-soak` spec that commit 5c15612d262 deleted.
+ *
+ * Controller A keeps windows open on hosts B and C for the given duration
+ * while running, in every round and in parallel on both hosts: a burst of
+ * tunnelled calls, a streaming terminal job whose output must arrive
+ * complete, and every third round a 1 MB attachment upload. The relay is
+ * restarted three times mid-run; operations that fail while it is down are counted
+ * separately, and every window must reconnect and keep working. Memory and
+ * window counts are sampled each minute to catch leaks (for example bridge
+ * windows that outlive their sessions), and each computer's heap after a full
+ * GC must not grow past a bound from minute 2 to the end (CAN-7859). `local`
+ * runs the same work in each host's own window, without Remote Control, for
+ * comparison.
+ */
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -30,6 +46,7 @@ async function readProcessSample(desktop) {
 }
 
 async function processSample(desktop) {
+  // A window reload (after a reconnect) can briefly interrupt evaluation.
   try {
     return await readProcessSample(desktop);
   } catch {
@@ -51,11 +68,31 @@ async function invokeBurst(window, count) {
   }, count);
 }
 
+/**
+ * Each computer's heap after a full GC is read at this minute, once start-up
+ * code and caches have settled, and again after the final checks.
+ */
 const RETAINED_HEAP_BASELINE_MINUTE = 2;
+/**
+ * How much more heap any computer may keep after a full GC at the end of a
+ * soak than at the baseline (CAN-7859). A 15-minute soak measured 3 to 5 MB
+ * on each receiving host; the terminal record keeps about 0.9 KB per round
+ * (about 2 MB per 15 minutes), so the bound holds for soaks of several hours,
+ * while keeping one round's output or uploads would cross it in minutes.
+ */
 const RETAINED_HEAP_GROWTH_MAX_MB = 64;
 
+/**
+ * Main's heap after a full garbage collection, in MB: what it still holds,
+ * without the garbage a sampled heap includes. `--expose-gc` set after start
+ * reaches only contexts created later, so the collection runs in a new one.
+ */
 async function retainedHeapMb(desktop) {
   return desktop.electronApp.evaluate(async () => {
+    // Playwright drives main through an attached inspector, which keeps every
+    // console message's arguments alive, such as each error Electron logs for
+    // a rejected IPC handler (CAN-8049). A packaged app has no inspector, so
+    // its stored messages are dropped first: only they, nothing the app holds.
     const session = new (process.getBuiltinModule('inspector').Session)();
     session.connect();
     try {
@@ -73,6 +110,7 @@ async function retainedHeapMb(desktop) {
   });
 }
 
+/** `promise`, or a rejection naming `what` once the sample timeout passes. */
 async function withinSampleTimeout(promise, what) {
   promise.catch(() => undefined);
   let timer;
@@ -97,14 +135,35 @@ async function withinSampleTimeout(promise, what) {
 }
 
 const UPLOAD_BYTES = 1024 * 1024;
+/** How long one memory sample of the three computers may take. */
 const SAMPLE_TIMEOUT_MS = 30_000;
+/** How long each host has to run a fresh command after a relay restart. */
 const RESTART_PROBE_TIMEOUT_MS = 60_000;
+/** When in the soak the relay restarts, as fractions of its length. */
 const RESTART_AT = [0.25, 0.5, 0.75];
+/**
+ * How long a relay restart may take, from the kill until both hosts run a
+ * fresh command through their windows (CAN-8048). It takes about 3.5 s,
+ * including the relay's 2 s outage; the waits above are only outer limits.
+ */
 const RESTART_RECOVERY_MAX_MS = 30_000;
+/**
+ * A round whose every operation failed outside a relay restart waits before
+ * the next, from 1 s doubling to 10 s, so a controller that lost its relay is
+ * not hidden behind thousands of instant failures (CAN-8049). When every
+ * operation keeps failing for longer than the limit, timed from the start of
+ * the first failed round, the soak stops with that as its problem.
+ */
 const FAILED_ROUND_BACKOFF_MIN_MS = 1_000;
 const FAILED_ROUND_BACKOFF_MAX_MS = 10_000;
 const ALL_FAILING_MAX_MS = 60_000;
 
+/**
+ * Attaches a 1 MB file to the worktree. Through a remote window the file
+ * goes from memory to the controlled computer, which returns its path
+ * there; a local window has no upload, so `localDir` gives it a file on
+ * disk.
+ */
 async function uploadAttachment(window, projectId, localDir) {
   let localPath = null;
   if (localDir) {
@@ -142,10 +201,16 @@ async function uploadAttachment(window, projectId, localDir) {
       { projectId, worktreeId: WORKTREE_ID, localPath, size: UPLOAD_BYTES },
     );
   } finally {
+    // The import copies the file, so the fixture can go once it settles.
     if (localPath) rmSync(localPath, { force: true });
   }
 }
 
+/**
+ * Terminal output without its escape sequences: OSC (such as the shell's
+ * OSC 3008 context marks, which can share a line with the first output
+ * line), CSI and two-character escapes. They are control, not output.
+ */
 const ESC = String.fromCharCode(27);
 const BEL = String.fromCharCode(7);
 const ESCAPE_SEQUENCES = [
@@ -161,10 +226,17 @@ function withoutEscapes(text) {
   );
 }
 
+/**
+ * Whether the round's output holds every line from 1 to `count`, in order,
+ * each on a line of its own once escape sequences are removed: a numbered
+ * line that lost its line break, or any other damage to one, fails the check.
+ */
 function completeSequence(text, round, count) {
   const exact = new RegExp(`^soak-${String(round)}-(\\d+)$`);
   const numbered = new RegExp(`soak-${String(round)}-\\d`);
   const seen = [];
+  // Only LF ends a line. A CR at a line's start is the terminal returning
+  // the cursor; one inside a line (a CRLF that lost its LF) fails the match.
   for (const raw of withoutEscapes(text).split(/\r?\n/)) {
     const line = raw.replace(/^\r+/, '');
     if (!numbered.test(line)) continue;
@@ -195,6 +267,7 @@ async function waitForRemoteReady(remote, host, controller) {
 
 const TERMINAL_LINES = 2_000;
 
+/** One round's operations, each timed so a failure can be set against outages. */
 function roundWork(report, targets, round, localDir) {
   const timed = (operation) => {
     const record = { startedAt: Date.now(), endedAt: null };
@@ -248,6 +321,9 @@ function roundWork(report, targets, round, localDir) {
 }
 
 async function killTerminals(targets) {
+  // Clean up a round's terminals so PTYs do not accumulate. A round's
+  // shells exit on their own after their marker, so one can be gone
+  // between the list and the kill; that is not a failure.
   await Promise.all(
     targets.map(({ remote }) =>
       remote.window.evaluate(async () => {
@@ -266,6 +342,10 @@ async function killTerminals(targets) {
   );
 }
 
+/**
+ * Runs the soak. Returns the report and `problems`: failures outside relay
+ * outages, missed relay restarts, and bridge windows that leaked.
+ */
 export async function runSoak({ minutes, local = false, progress = {} }) {
   const relay = await startDeviceRelay();
   const apiKey = `csk_remote_soak_${randomUUID()}`;
@@ -273,6 +353,7 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
   const localDir = local
     ? mkdtempSync(path.join(os.tmpdir(), 'canopy-soak-uploads-'))
     : null;
+  // An interrupted soak skips its teardown; the cleanup still removes this.
   if (localDir) {
     onCleanupSync(() => rmSync(localDir, { recursive: true, force: true }));
   }
@@ -289,9 +370,13 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
     uploads: 0,
     samples: [],
     sampleFailures: [],
+    // Rounds that waited because all their operations failed outside a
+    // restart, and how long; and how long every operation had been failing
+    // when that ended the soak early.
     backoff: { rounds: 0, ms: 0 },
     allFailingMs: null,
   };
+  // The report so far, written to the artifact if the soak fails.
   progress.report = report;
   const sample = async (startedAt, [a, b, c]) => {
     const atMinute = Math.round((Date.now() - startedAt) / 6_000) / 10;
@@ -301,6 +386,8 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
     );
     report.samples.push({ atMinute, controller, hostB, hostC });
   };
+  // Each computer's heap after a full GC, at minute 2 and after the final
+  // checks; see RETAINED_HEAP_GROWTH_MAX_MB.
   report.retainedHeap = {
     inspectorConsole: 'discarded before each reading',
     baselineMinute: RETAINED_HEAP_BASELINE_MINUTE,
@@ -309,6 +396,8 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
     end: null,
     failures: [],
   };
+  // Too short to read a baseline after start-up has settled: neither
+  // reading is taken, so none can fail the run.
   const checkRetainedHeap = minutes > RETAINED_HEAP_BASELINE_MINUTE;
   if (!checkRetainedHeap) {
     report.retainedHeap.skipped = `the soak is not longer than ${String(RETAINED_HEAP_BASELINE_MINUTE)} minutes`;
@@ -363,6 +452,8 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
     const restartAt = RESTART_AT.map(
       (fraction) => startedAt + minutes * 60_000 * fraction,
     );
+    // Memory is sampled every minute on its own timer, so a round that
+    // hangs cannot hold back the samples that would show why.
     let sampling = true;
     let baselineDue = checkRetainedHeap;
     let sampleTimer = null;
@@ -404,6 +495,8 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
       wakeSampler();
       await sampler;
     };
+    // Each relay restart runs while rounds keep going: from the kill until
+    // every window works again. An operation that overlaps one may fail.
     const outages = [];
     const restarts = [];
     const restartFailures = [];
@@ -413,6 +506,10 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
       record.endedAt >= outage.startedAt;
     const overlapsOutage = (record) =>
       outages.some((outage) => overlaps(record, outage));
+    // Reconnected is not recovered: each host must run a fresh command
+    // through its window before the restart counts as recovered. The rounds'
+    // terminal cleanup waits while a probe runs, or it would kill the
+    // probe's own terminal. Returns how many attempts the command took.
     let probing = 0;
     const probeHost = async ({ remote, projectId }, label) => {
       let attempt = 0;
@@ -457,6 +554,7 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
       let probeAttempts;
       try {
         await relay.restart(2_000);
+        // Both hosts at once, so each one's 60 s starts at its own reconnect.
         probeAttempts = await Promise.all(
           targets.map(async (target, index) => {
             await waitForRemoteReady(target.remote, target.host, a);
@@ -464,6 +562,8 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
           }),
         );
       } finally {
+        // A failed restart closes its outage too, so later round failures
+        // are reported rather than counted as outage noise.
         outage.endedAt = Date.now();
       }
       report.relayRestarts.push({
@@ -476,6 +576,8 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
     let failingSince = null;
     let backoffStep = 0;
     while (Date.now() < deadline) {
+      // One restart at a time: the next waits until the previous one has
+      // recovered, so each restart record has its own recovery.
       if (
         !local &&
         !restartInFlight &&
@@ -525,16 +627,21 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
         !inOutage &&
         !overlappedRestart
       ) {
+        // A restart's own deadline judges the time around it, so a streak
+        // counts from the end of the latest restart at the earliest.
         const lastRestartEnd = Math.max(
           0,
           ...outages.map((outage) => outage.endedAt ?? 0),
         );
+        // From the start of the round, so time a round spent waiting on a
+        // suspended session counts.
         failingSince = Math.max(failingSince ?? roundStartedAt, lastRestartEnd);
         const expired = () => Date.now() - failingSince > ALL_FAILING_MAX_MS;
         if (expired()) {
           report.allFailingMs = Date.now() - failingSince;
           break;
         }
+        // Never past the limit: a restart due next would end the streak.
         const waitMs = Math.min(
           FAILED_ROUND_BACKOFF_MAX_MS,
           FAILED_ROUND_BACKOFF_MIN_MS * 2 ** backoffStep,
@@ -549,9 +656,13 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
           break;
         }
       } else {
+        // A success or a restart ends the streak.
         failingSince = null;
         backoffStep = 0;
       }
+      // Clean up the round's terminals so PTYs do not accumulate; during an
+      // outage the window may not answer, and the next round retries. While
+      // a restart probe runs, the next round after it cleans up instead.
       if (probing > 0) continue;
       const cleanup = { startedAt: Date.now(), endedAt: null };
       await killTerminals(targets).catch((error) => {
@@ -567,6 +678,8 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
     await Promise.all(restarts);
     report.operationsDuringOutages = outages.map((outage) => outage.operations);
     report.restartFailures = restartFailures;
+    // After the last restart every window must still work: one fresh
+    // command per host, outside any outage.
     report.finalChecks = await Promise.all(
       targets.map(({ host, projectId, remote }) =>
         runRemoteTerminal(remote.window, {
@@ -613,6 +726,7 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
   );
   if (report.rounds === 0) problems.push('the soak ran no rounds');
   if (report.allFailingMs !== null) {
+    // The rounds' own errors are listed above; this only says why it stopped.
     problems.push(
       `every operation failed for ${String(report.allFailingMs)} ms outside a relay restart, over the ${String(ALL_FAILING_MAX_MS / 1_000)} s limit, so the soak stopped`,
     );
@@ -653,6 +767,7 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
   }
   const first = report.samples[0];
   const last = report.samples.at(-1);
+  // One bridge window per connected controller: no leaks across reconnects.
   for (const key of ['hostB', 'hostC']) {
     if (first && last && last[key].windows !== first[key].windows) {
       problems.push(
@@ -691,6 +806,7 @@ export async function runSoak({ minutes, local = false, progress = {} }) {
       );
     }
   }
+  // Sampled heap includes garbage not yet collected: reported, not judged.
   const peakHeapMb = Object.fromEntries(
     ['controller', 'hostB', 'hostC'].map((key) => [
       key,

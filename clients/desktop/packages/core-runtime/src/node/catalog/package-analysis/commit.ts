@@ -26,6 +26,27 @@ import { hasCloudAccountCredential } from '../../cloud-account/record';
 import { echoes, echoesDecoded } from '../../cloud-account/request-port';
 import type { PackageAnalysisRegistry } from './registry';
 
+/**
+ * Daemon-side capability package upload commit engine (CAN-9911).
+ *
+ * Runs inside `core-daemon` over the sole-owner `PackageAnalysisRegistry` and
+ * the daemon's own `CloudAccountAuthority`:
+ * 1. Verifies the live analysis record in-process (`registry.prepareCommit`),
+ *    refusing missing, expired, cloud-copy-mismatched, blocked, stale, or
+ *    secret-holding records BEFORE reading Cloud credentials or sending any
+ *    HTTP request.
+ * 2. Scans every custom skill's `SKILL.md` in the selected manifest via
+ *    `scanSharedSkillForSecrets` + `packagedSkillSecretMessage` (CAN-7226)
+ *    before any upload request.
+ * 3. Pins one `CloudAccountAuthority` credential snapshot under a
+ *    `beginProbe()` fence, enforces `_meta.expectedCloudAccountId`, verifies
+ *    any `requiredCapability` against `/.well-known/<wellKnownNamespace>`, and
+ *    executes prepare -> bounded-concurrency blob PUTs (reading verified blobs
+ *    directly from `registry.readBlob`, never over the socket) -> commit with
+ *    426 version negotiation, transient retry/backoff, overall deadline,
+ *    validated-401 credential eviction, and credential-echo defense.
+ */
+
 const PACKAGE_API_PREFIX = '/api/v1';
 const CUSTOM_SKILL_SOURCE_ID = 'custom:app';
 const PACKAGE_REQUEST_TIMEOUT_MS = 30_000;
@@ -40,7 +61,13 @@ const PACKAGE_DEADLINE_MAX_MS = 10 * 60_000;
 const PACKAGE_DEADLINE_MESSAGE =
   "Couldn't upload the included files in time. Check your connection and try again.";
 const MAX_JSON_SUCCESS_BYTES = 1024 * 1024;
+/**
+ * The hosted commit receipt carries the package summary derived from the
+ * manifest (executable file paths per resource), so it is bounded by the
+ * manifest limit rather than by the generic 1 MiB JSON cap.
+ */
 const MAX_COMMIT_RECEIPT_BYTES = PIPELINE_PACKAGE_MAX_MANIFEST_BYTES;
+/** Re-admissions when the account changes between admission and `fetch`. */
 const MAX_SEND_READMISSIONS = 3;
 const MAX_ERROR_BYTES = 16 * 1024;
 const MAX_REQUEST_ID_LENGTH = 128;
@@ -67,11 +94,13 @@ export interface PackageAnalysisCommitCloudPort {
   readonly baseUrl: string;
   readonly wellKnownNamespace: string;
   readonly fetch?: typeof globalThis.fetch;
+  /** Optional pre-known capabilities (e.g. test seam); skips well-known fetch when matched. */
   readonly knownCapabilities?: readonly string[];
 }
 
 export interface PackageAnalysisCommitOptions {
   readonly cloud?: PackageAnalysisCommitCloudPort;
+  readonly now?: () => number;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
@@ -343,6 +372,10 @@ function manifestBlobDigests(manifest: CatalogPackageManifestV1): Set<string> {
   return digests;
 }
 
+/**
+ * CAN-7226: scan every custom skill's SKILL.md as the package would upload it
+ * before any upload request starts.
+ */
 function assertCustomSkillsHoldNoSecret(
   manifest: CatalogPackageManifestV1,
   readBlob: (sha256: string) => Uint8Array,
@@ -415,6 +448,8 @@ function isRetryableHttpError(
     }
     return false;
   }
+  // Prepare creates a fresh staging record on Cloud; only retry explicit
+  // throttling / service-unavailable responses, never ambiguous network drops.
   return (
     clientCode === 'http-error' && (httpStatus === 429 || httpStatus === 503)
   );
@@ -563,14 +598,21 @@ function toOperationError(
   );
 }
 
+/**
+ * Commit a live analyzed capability package inside `core-daemon` (CAN-9911).
+ */
 export async function commitPackageAnalysis(
   registry: PackageAnalysisRegistry,
   params: CatalogPackageAnalysisCommitParams,
   context: CanopyHandlerContext,
   options: PackageAnalysisCommitOptions = {},
 ): Promise<CatalogPackageAnalysisCommitResult> {
+  const now = options.now ?? Date.now;
   const sleep = options.sleep ?? defaultSleep;
 
+  // Step 1: Verify the live analysis in-process before touching Cloud custody
+  // or network. Generic commit passes no cloud-copy subject/account so a
+  // cloud-copy review can never be committed through this path.
   const prepared = await registry.prepareCommit({
     analysisId: params.analysisId,
     selectedOptionalResourceIds: [
@@ -664,6 +706,8 @@ export async function commitPackageAnalysis(
     return bytes;
   };
 
+  // Step 2 (CAN-7226): check every custom skill's SKILL.md before any Cloud
+  // credential read or HTTP upload request.
   assertCustomSkillsHoldNoSecret(manifest, (sha256) => {
     try {
       return registry.readBlob(params.analysisId, sha256);
@@ -684,6 +728,8 @@ export async function commitPackageAnalysis(
     }
   });
 
+  // Step 3: Require explicit caller account binding (_meta.expectedCloudAccountId)
+  // before touching Cloud custody or sending any network request.
   const expectedCloudAccountId =
     context.metadata?.expectedCloudAccountId?.trim();
   if (!expectedCloudAccountId) {
@@ -695,6 +741,8 @@ export async function commitPackageAnalysis(
     );
   }
 
+  // Step 4: Admit Cloud account custody, pinned to one credential generation
+  // and account ID for the whole commit, and re-verified before every send.
   const cloud = options.cloud;
   if (!cloud) {
     throw opError(
@@ -712,6 +760,8 @@ export async function commitPackageAnalysis(
   const fetcher = cloud.fetch ?? globalThis.fetch;
   const authority = cloud.authority;
   let anyWriteSent = false;
+  // Bumped synchronously by the authority's account-change notice, which a
+  // credential refusal raises before its persistence settles.
   let accountChangeEpoch = 0;
 
   interface PinnedCredential {
@@ -890,6 +940,7 @@ export async function commitPackageAnalysis(
     readonly headers?: Readonly<Record<string, string>>;
     readonly body?: string | Uint8Array;
     readonly timeoutMs: number;
+    /** Absolute stage deadline, rechecked after credential admission. */
     readonly deadlineAt: number;
     readonly expectJson: boolean;
     readonly maxJsonBytes?: number;
@@ -901,6 +952,10 @@ export async function commitPackageAnalysis(
       pinnedCredential,
       callerSignal,
     );
+    // A refusal or account change can land after admission's async custody
+    // read and before this send. Everything from this check to `fetch` is
+    // synchronous, so a notice that fired in between forces a re-admission,
+    // which sees the refusal (or a benign refresh) in a fresh snapshot.
     for (
       let readmissions = 0;
       admitted.accountChangeEpoch !== accountChangeEpoch;
@@ -921,6 +976,9 @@ export async function commitPackageAnalysis(
       );
     }
     const { apiKey, credentialGeneration, probe } = admitted;
+    // A refusal of an older generation while a credential replacement is
+    // still persisting raises no notice, so the epoch alone cannot see it.
+    // This read is synchronous and stays inside the check-to-fetch window.
     let refused: boolean;
     try {
       refused = authority.isCredentialRefused(credentialGeneration, apiKey);
@@ -963,6 +1021,8 @@ export async function commitPackageAnalysis(
         clientCode: 'missing-api-key',
       });
     }
+    // Admission can consume the budget the caller computed, so recompute it
+    // from the absolute deadline immediately before the send.
     const timeoutMs = Math.min(
       request.timeoutMs,
       remainingBudgetMs(request.stage, request.deadlineAt),
@@ -1015,7 +1075,7 @@ export async function commitPackageAnalysis(
     const reqId = boundedRequestId(fullReqId);
     const retryAfter = parseRetryAfterMs(
       response.headers.get('retry-after'),
-      Date.now(),
+      now(),
     );
     if (echoes(fullReqId, apiKey)) {
       await response.body?.cancel().catch(() => undefined);
@@ -1150,7 +1210,7 @@ export async function commitPackageAnalysis(
   }
 
   function remainingBudgetMs(stage: CommitStage, deadline: number): number {
-    const remaining = deadline - Date.now();
+    const remaining = deadline - now();
     if (remaining <= 0) {
       throw new PackageUploadHttpError(PACKAGE_DEADLINE_MESSAGE, {
         stage,
@@ -1218,7 +1278,7 @@ export async function commitPackageAnalysis(
         const willRetry =
           isRetryableHttpError(error, allowAmbiguousNetwork) &&
           attempt < attempts &&
-          Date.now() + delay < deadline;
+          now() + delay < deadline;
         if (!willRetry) throw error;
         try {
           await sleep(delay, signal);
@@ -1238,9 +1298,11 @@ export async function commitPackageAnalysis(
   }
 
   try {
-    const startedAt = Date.now();
+    const startedAt = now();
     const prepareDeadline = packageDeadline(0, startedAt);
 
+    // Step 5: Verify requiredCapability against /.well-known/<wellKnownNamespace>
+    // unless already known.
     if (
       params.requiredCapability !== undefined &&
       !cloud.knownCapabilities?.includes(params.requiredCapability)
@@ -1278,6 +1340,7 @@ export async function commitPackageAnalysis(
       }
     }
 
+    // Step 6: Prepare package upload.
     const digest = computeManifestDigest(manifest);
     const requiresPublisherNotes =
       Array.isArray(manifest.publisherNotes) &&
@@ -1366,6 +1429,7 @@ export async function commitPackageAnalysis(
       }
     }
 
+    // Step 7: Upload each missing blob directly from daemon's in-process registry.
     const uploadDeadline = packageDeadline(missingBlobs.length, startedAt);
     if (missingBlobs.length > 0) {
       await runBounded(missingBlobs, context.signal, async (sha256, signal) => {
@@ -1403,6 +1467,7 @@ export async function commitPackageAnalysis(
       });
     }
 
+    // Step 8: Commit the upload.
     const committedRaw = await withRetry(
       'commit',
       COMMIT_ATTEMPTS,
@@ -1485,6 +1550,7 @@ export async function commitPackageAnalysis(
       { stage: 'prepare', writeSent: anyWriteSent },
     );
   } finally {
+    // Every send has settled: runBounded awaits all upload workers.
     offAccountChanged();
   }
 }

@@ -24,6 +24,8 @@ function bundle(files: string[]): CapabilityBundleV1 {
   };
 }
 
+// The wire contract must remain portable even when local POSIX skill reads
+// accept literal backslashes/colons and case-neighbor files.
 it('accepts portable Unicode paths but rejects Windows-hostile bundle destinations', () => {
   expect(
     validateCapabilityBundle(

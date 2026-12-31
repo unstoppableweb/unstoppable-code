@@ -9,14 +9,29 @@ import {
 } from './SuggestionsProvider';
 
 export interface SuggestionClaim {
+  /** False when the host has no claim API: the caller keeps its old behavior. */
   readonly gated: boolean;
   readonly token: string;
+  /** `ungated` without a claim API. */
   readonly status: SuggestionClaimStatus | 'ungated';
+  /**
+   * The category could be granted: ungated, or ready, on and not dismissed.
+   * Ignores the corner cap and other claims; lets a caller avoid reserving
+   * other slots for a claim that would only be refused.
+   */
   readonly eligible: boolean;
+  /** The suggestion may be on screen now (active, or ungated). */
   readonly allowed: boolean;
+  /** Synchronous re-check for event handlers and effects. */
   readonly isAllowed: () => boolean;
+  /** The active activation, or null when this claim is not active. */
   readonly activation: number | null;
+  /**
+   * The suggestion is actually on screen. Confirms once per activation;
+   * returns false for a repeat, a stale activation, or no claim API.
+   */
   readonly confirmShown: () => boolean;
+  /** Don't show again for the whole category, through the shared path. */
   readonly dismiss: () => void;
 }
 
@@ -35,6 +50,12 @@ function subscribeTo(
   return api === null ? NO_SUBSCRIPTION : api.subscribe;
 }
 
+/**
+ * Whether a claim for this category could be granted: no claim API
+ * (ungated), or ready, on and not dismissed. Ignores the corner cap and
+ * other claims, so callers can avoid reserving other slots for a claim that
+ * would only be refused.
+ */
 export function useSuggestionEligible(
   suggestionId: SuggestionId,
   apiOverride?: SuggestionsClaimApi | null,
@@ -56,10 +77,20 @@ export function useSuggestionEligible(
   );
 }
 
+/**
+ * Takes part in one-at-a-time suggestion arbitration (CAN-4343) while
+ * `wants` is true. Claims are registered and released only in effects, so a
+ * render, Strict Mode replay or unmount never leaves a stale claim behind.
+ *
+ * A refused claim is not queued. It is asked again when `retryKey` changes,
+ * when `wants` turns on again, or when the shared state becomes ready or
+ * enabled; producers pick the natural trigger.
+ */
 export function useSuggestionClaim(
   suggestionId: SuggestionId,
   wants: boolean,
   retryKey?: string | number,
+  /** The specific offer; see the store's `claim`. */
   itemKey?: string,
   apiOverride?: SuggestionsClaimApi | null,
 ): SuggestionClaim {
@@ -81,6 +112,7 @@ export function useSuggestionClaim(
     },
     () => null,
   );
+  // Readiness or the switch turning on makes a refused claim worth asking again.
   const open = useSyncExternalStore(
     subscribe,
     (): boolean => {

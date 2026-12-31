@@ -23,6 +23,7 @@ import type { CloudChatsKeyState } from './CloudChatsKeySection';
 
 type SurfaceState = 'active' | 'add-key' | 'replace-key' | 'old-url' | 'off';
 
+// One word or short phrase per state; the key sections below say how to fix it.
 const STATE_BADGE: Record<SurfaceState, { tone: BadgeTone; label: string }> = {
   active: { tone: 'success', label: 'Active' },
   'add-key': { tone: 'warning', label: 'Add a key' },
@@ -47,6 +48,7 @@ function deviceState(
       return 'old-url';
     case 'not-used':
       return 'off';
+    // Not known yet, or secure storage can't be read: no claim either way.
     case 'loading':
     case 'unavailable':
       return null;
@@ -87,6 +89,7 @@ function SurfaceRow({
   readonly label: string;
   readonly state: SurfaceState | null;
   readonly testId: string;
+  /** The "Use on" switch for this place, Personal gateway only. */
   readonly use?: SurfaceUse;
 }): JSX.Element {
   return (
@@ -116,12 +119,20 @@ function SurfaceRow({
   );
 }
 
+/** The Personal gateway's "Use on" choice; a team gateway has none. */
 export interface AiGatewayUseOn {
+  /** "Use only my AI gateway" is on, which applies everywhere. */
   readonly locked: boolean;
+  /** A save is running or the gateway is off. */
   readonly disabled: boolean;
   readonly onUseInCloudChatsChange: (next: boolean) => void;
 }
 
+/**
+ * Where this gateway works right now. The switch is shared, but each place
+ * needs its own key: this device, where the host has one, and cloud chats,
+ * where the account takes a cloud key.
+ */
 export function AiGatewaySurfaceStatus({
   organizationId,
   baseUrl,
@@ -134,8 +145,10 @@ export function AiGatewaySurfaceStatus({
   readonly organizationId: string;
   readonly baseUrl: string;
   readonly enabled: boolean;
+  /** Whether cloud chats use the gateway while it is on. */
   readonly cloudEnabled: boolean;
   readonly revision: number;
+  /** `null` while unknown; `off` where cloud chats take no key. */
   readonly cloudKey: CloudChatsKeyState | null;
   readonly useOn?: AiGatewayUseOn;
 }): JSX.Element | null {

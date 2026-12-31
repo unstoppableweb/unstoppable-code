@@ -4,6 +4,13 @@ import type { CostApi } from '@canopy/desktop-shared/types';
 import { webCoreLocalId } from '../chat-authority';
 import { createWebCoreCostClient } from './web-core-cost-client';
 
+/*
+ * The desktop cost client: the preload's cost API, which reads through main's
+ * `core.cost.*` operations. `CostClient` calls resolve and never reject, so a
+ * transport failure (an IPC rejection, or a preload without the cost API)
+ * becomes a result the views can tell apart from "no cost yet".
+ */
+
 const COST_READ_FAILED = "Couldn't read cost.";
 
 const noop = (): void => undefined;
@@ -24,10 +31,15 @@ const RUNTIME_UNAVAILABLE: Extract<
   { status: 'unavailable' }
 > = { status: 'unavailable', reason: 'runtime_unavailable' };
 
+/** The preload cost API, or `undefined` in a host without it. */
 function defaultCostApi(): CostApi | undefined {
   return typeof window === 'undefined' ? undefined : window.api?.cost;
 }
 
+/**
+ * Runs one read against the API, folding a missing API into
+ * `runtime_unavailable` and a rejection into an `UNKNOWN` error.
+ */
 async function read<Value>(
   api: CostApi | undefined,
   call: (api: CostApi) => Promise<CostViewResult<Value>>,
@@ -77,6 +89,11 @@ export function createIpcCostClient(
   };
 }
 
+/**
+ * The cost client a scope reads through: a cloud task's (`web-core:` ids)
+ * goes to the web core over the relay, every other scope to main's cost
+ * index, so main never sees a cloud id (CAN-6180).
+ */
 export function createScopeRoutedCostClient(
   local: CostClient,
   cloud: CostClient,
@@ -89,10 +106,12 @@ export function createScopeRoutedCostClient(
     getPipelineRun: (request) => pick(request.scope).getPipelineRun(request),
     refresh: (request) => pick(request.scope).refresh(request),
     watchScope: (scope) => pick(scope).watchScope(scope),
+    // Only main's cost index announces updates.
     subscribeUpdates: (handler) => local.subscribeUpdates(handler),
   };
 }
 
+/** The renderer's one cost client. */
 export const desktopCostClient: CostClient = createScopeRoutedCostClient(
   createIpcCostClient(),
   createWebCoreCostClient(() =>

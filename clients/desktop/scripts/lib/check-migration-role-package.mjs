@@ -1,4 +1,19 @@
 #!/usr/bin/env node
+/*
+ * Migration-role package check (CAN-4504 VA-5; plan C-10, C-11, W6, W10, W14).
+ * Reports whether a packaged macOS app may host the vault migration role and
+ * fails only on contradictory or unreadable evidence: a staged daemon carrying
+ * the main app's library-validation-off or dyld entitlement, a team-signed app
+ * carrying either (CAN-9055 B0), or a daemon whose recorded flavor or build ID
+ * differs from the bundle's, or a team-compiled daemon without its
+ * team-signed peer-identity addon beside it (CAN-9055 B1), or one whose app
+ * seal that addon does not find vouching for it (CAN-9921). Anything merely
+ * missing (no staged daemon, no bundle build ID, an unclosed fuse) disables
+ * the role and is reported. macOS packages stage a development-build daemon
+ * (CAN-4950), so the role stays disabled until CAN-4507 adds the build ID.
+ * It reads a finished app: the afterSign hook runs it after fuses and release
+ * signing. Usage: node scripts/lib/check-migration-role-package.mjs <App.app>
+ */
 import { isMigrationRolePackageEligible } from '../../packages/core-platform/src/migration-package-eligibility.ts';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
@@ -22,16 +37,20 @@ import { compiledSigningTeamId } from './signing-team.mjs';
 
 export { compiledSigningTeamId };
 
+// Mirrors generate-electron-builder-config.mjs and canopy-paths.ts (W6).
 const RELEASE_FLAVORS = Object.freeze({
   stable: { suffix: '', secureMode: 'prod' },
   rc: { suffix: '.rc', secureMode: 'rc' },
   internal: { suffix: '.dev', secureMode: 'internal' },
 });
 
+/** The release workflow's counter: a positive integer, no leading zero. */
 const BUILD_NUMBER_PATTERN = /^[1-9]\d{0,8}$/;
 
+/** A daemon built without `CANOPY_BUILD_ID`; it never migrates. */
 export const DEVELOPMENT_FLAVOR = 'development';
 
+/** The launcher identifier and secure mode for one brand and release flavor (C-11). */
 export function migrationFlavorIdentity(brand, flavor) {
   if (!Object.hasOwn(RELEASE_FLAVORS, flavor))
     throw new Error(`Unsupported release flavor: ${flavor}`);
@@ -43,6 +62,12 @@ export function migrationFlavorIdentity(brand, flavor) {
   });
 }
 
+/**
+ * The identity a daemon build compiles in. `CANOPY_BUILD_ID` makes it a
+ * release build and then needs an explicit `CANOPY_RELEASE_FLAVOR`. Without a
+ * build ID it is a development build, whatever identifier its bundle has: the
+ * dev rule is keyed on the build, never on a `.dev` suffix (W6).
+ */
 export function daemonBuildIdentity({ brand, version, env = process.env }) {
   const base = {
     brandId: brand.id,
@@ -71,7 +96,9 @@ export function daemonBuildIdentity({ brand, version, env = process.env }) {
     );
   if (env.CANOPY_RELEASE_FLAVOR === undefined)
     throw new Error('CANOPY_BUILD_ID needs an explicit CANOPY_RELEASE_FLAVOR.');
+  // CAN-9055 Q2: the launcher's signing team. Unset, the daemon has no migration facts.
   const teamId = compiledSigningTeamId(env);
+  // CAN-9055 Q9a: the release workflow's counter orders builds. Unset, no cross-build resume.
   const buildNumber = env.CANOPY_BUILD_NUMBER ?? '';
   if (buildNumber !== '' && !BUILD_NUMBER_PATTERN.test(buildNumber))
     throw new Error(
@@ -86,6 +113,7 @@ export function daemonBuildIdentity({ brand, version, env = process.env }) {
   });
 }
 
+/** esbuild defines for the daemon's own flavor; read by the VA-6b wiring. */
 export function daemonIdentityDefines(identity) {
   return {
     ...buildIdentityDefines(
@@ -104,10 +132,12 @@ export function daemonIdentityDefines(identity) {
   };
 }
 
+/** The build writes the compiled identity beside the executable. */
 export function daemonIdentityPath(executablePath) {
   return `${executablePath}.identity.json`;
 }
 
+/** Electron fuse wire V1 order, named as in electron-builder's `electronFuses`. */
 export const ELECTRON_FUSES = Object.freeze([
   'runAsNode',
   'enableCookieEncryption',
@@ -119,6 +149,10 @@ export const ELECTRON_FUSES = Object.freeze([
   'grantFileProtocolExtraPrivileges',
 ]);
 
+/**
+ * What the migration role needs of main (C-10 option (ii), W14). No waiver
+ * input exists: option (i) needs one recorded next to C3 first.
+ */
 const MIGRATION_FUSE_REQUIREMENTS = Object.freeze({
   runAsNode: 'off',
   enableNodeOptionsEnvironmentVariable: 'off',
@@ -130,6 +164,7 @@ const MIGRATION_FUSE_REQUIREMENTS = Object.freeze({
 const FUSE_SENTINEL = Buffer.from('dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX', 'latin1');
 const FUSE_STATES = { 0x30: 'off', 0x31: 'on', 0x72: 'removed' };
 
+/** Fuse states from Electron Framework bytes; every slice must agree. */
 export function readFuseWire(bytes) {
   const wires = [];
   for (
@@ -157,16 +192,19 @@ export function readFuseWire(bytes) {
   );
 }
 
+/** W10: the main plist's keys a daemon must never carry. */
 export const FORBIDDEN_DAEMON_ENTITLEMENTS = Object.freeze([
   'com.apple.security.cs.disable-library-validation',
   'com.apple.security.cs.allow-dyld-environment-variables',
 ]);
 
+// CAN-9055 B3: hardened V8 needs both (entitlements.daemon.mac.plist).
 export const MIGRATION_DAEMON_ENTITLEMENTS = Object.freeze([
   'com.apple.security.cs.allow-jit',
   'com.apple.security.cs.allow-unsigned-executable-memory',
 ]);
 
+// CAN-9055 B3 (va-3): a debugger attach injects as surely as a dyld variable.
 const FORBIDDEN_TEAM_APP_ENTITLEMENTS = Object.freeze([
   ...FORBIDDEN_DAEMON_ENTITLEMENTS,
   'com.apple.security.get-task-allow',
@@ -181,10 +219,12 @@ function plistJson(input, path) {
   );
 }
 
+/** Reads a plist file through `plutil`. */
 function readPlist(path) {
   return plistJson(undefined, path);
 }
 
+/** Signed entitlements of a Mach-O; throws when it is not signed. */
 export function readCodeSignEntitlements(path, arch) {
   const xml = execFileSync(
     'codesign',
@@ -201,6 +241,7 @@ export function readCodeSignEntitlements(path, arch) {
   return xml.length === 0 ? {} : plistJson(xml, '-');
 }
 
+/** The Apple team that signed `path`; `null` when it is unsigned or has none. */
 export function readCodeSignTeamId(path) {
   const result = spawnSync('codesign', ['-d', '--verbose=2', path], {
     encoding: 'utf8',
@@ -212,6 +253,7 @@ export function readCodeSignTeamId(path) {
   return team === undefined || team === 'not set' ? null : team;
 }
 
+/** Every (brand, flavor) whose launcher identifier is `identifier`. */
 export function bundleFlavors(identifier, brands) {
   return brands.flatMap((brand) =>
     Object.keys(RELEASE_FLAVORS)
@@ -227,6 +269,8 @@ function loadBrands() {
   return listBrandIds().map((id) => loadBrand(id));
 }
 
+// Anywhere in the bundle, though staging puts it in Resources/bin (CAN-4950):
+// a stray copy elsewhere still counts.
 function findStagedDaemons(appPath, brands) {
   const names = new Set(brands.map((brand) => daemonName(brand)));
   return readdirSync(join(appPath, 'Contents'), {
@@ -240,6 +284,7 @@ function findStagedDaemons(appPath, brands) {
 
 const IDENTITY_FIELDS = ['buildId', 'flavor', 'identifier'];
 
+/** `null` when absent; `undefined` (with a violation) when present but bad. */
 function readDaemonIdentity(path, violations) {
   if (!existsSync(path)) return null;
   let value;
@@ -274,11 +319,13 @@ function inspectDaemon(
     violations.push(`daemon entitlements are unreadable: ${error.message}`);
     entitlements = {};
   }
+  // Presence alone fails: the inherit plist reached the daemon (W10).
   for (const key of FORBIDDEN_DAEMON_ENTITLEMENTS)
     if (Object.hasOwn(entitlements, key))
       violations.push(`daemon carries the main-app entitlement ${key}`);
 
   const identity = readDaemonIdentity(daemonIdentityPath(path), violations);
+  // CAN-9921: a build with a signing team ships a release daemon, whose seal is read below.
   if (
     signingTeamId !== '' &&
     (identity === null || identity?.flavor === DEVELOPMENT_FLAVOR)
@@ -287,9 +334,11 @@ function inspectDaemon(
       "this build's signing team needs a release daemon identity",
     );
   if (identity === null) disabled.push('daemon:identity-missing');
-  else if (identity?.flavor === DEVELOPMENT_FLAVOR)
+  else if (identity === undefined) {
+    // Present but unusable: already a violation.
+  } else if (identity.flavor === DEVELOPMENT_FLAVOR)
     disabled.push('daemon:development-build');
-  else if (identity !== undefined) {
+  else {
     if (identity.identifier !== bundle.identifier)
       violations.push(
         `daemon expects launcher ${identity.identifier} (${identity.flavor}); bundle is ${bundle.identifier}`,
@@ -301,6 +350,7 @@ function inspectDaemon(
       );
     const claimed = identity.teamId ?? '';
     if (isMigrationIdentity(identity)) {
+      // CAN-9055 Q9a: without a release order its daemon declines the copy.
       if (!identity.buildNumber) disabled.push('daemon:no-build-number');
       for (const key of MIGRATION_DAEMON_ENTITLEMENTS)
         if (entitlements[key] !== true)
@@ -308,17 +358,23 @@ function inspectDaemon(
     }
     if (typeof claimed !== 'string')
       violations.push('daemon identity teamId is not a string');
+    // CAN-9921: a team on either side needs the seal; neither is unsigned packaging.
+    // CAN-9055 B3: a migration-flavor app's own codesign team is a side too.
     else if (
       claimed !== '' ||
       signingTeamId !== '' ||
       (MIGRATION_RELEASE_FLAVORS.includes(bundle.flavor?.flavor) &&
         appTeamId() !== null)
     ) {
+      // CAN-9055: a daemon compiled for one signing team must ship in its app.
       if (appTeamId() !== claimed)
         violations.push(
           "daemon's compiled signing team is not the team that signed the app",
         );
+      // CAN-9055 B1: main reads the daemon's cdhash through this addon.
       const addon = join(dirname(path), PEER_IDENTITY_FILE);
+      // CAN-9921: the addon is loaded only under this build's own signing
+      // team, never a team the inspected bundle claims.
       if (signingTeamId === '')
         violations.push(
           'trusted signing team not configured (set CANOPY_SIGNING_TEAM_ID with CANOPY_BUILD_ID)',
@@ -334,6 +390,7 @@ function inspectDaemon(
           "peer-identity addon is not signed by the daemon's team",
         );
       else {
+        // CAN-9921: main takes that cdhash only through the app's seal.
         try {
           seal = readSealed(addon, signingTeamId, basename(path));
         } catch (error) {
@@ -354,7 +411,13 @@ function inspectDaemon(
   };
 }
 
+/**
+ * The bundled addon's sealed read of the app's daemon (CAN-9921), as main
+ * does it, with its duration in ms. The addon is loaded only once its own
+ * signature verifies under the team: it comes from the app being inspected.
+ */
 export function readSealedDaemonCdhash({ appPath, addon, team, identifier }) {
+  // codesign via PATH: the packaging env is trusted; a shadowed PATH is already game over.
   const verified = spawnSync('codesign', [
     '--verify',
     '--strict',
@@ -380,6 +443,7 @@ export function readSealedDaemonCdhash({ appPath, addon, team, identifier }) {
   };
 }
 
+/** Inspects a packaged `.app`; `fuses.states` is a `readFuseWire` result. */
 export function inspectMigrationRolePackage({
   appPath,
   fuses,
@@ -407,6 +471,7 @@ export function inspectMigrationRolePackage({
   for (const [name, required] of Object.entries(MIGRATION_FUSE_REQUIREMENTS))
     if (fuses.states[name] !== required) disabled.push(`fuse:${name}`);
 
+  // CAN-9055 B0: a team-signed app never carries LV-off or dyld; ad-hoc may.
   if (appTeamId !== null) {
     let main = {};
     try {
@@ -456,6 +521,7 @@ export function inspectMigrationRolePackage({
   };
 }
 
+/** Inspects a fused and signed `.app`, reading its Electron fuse wire. */
 export function inspectFinishedApp(appPath, options = {}) {
   const framework = join(
     appPath,
@@ -488,6 +554,8 @@ export function formatMigrationRoleReport(report) {
   ].join('\n');
 }
 
+// Reporting remains permissive for intentionally inert packages. Admission must
+// separately require positive eligibility and authenticated runtime verification.
 export function assertMigrationRolePackageEligible(report) {
   if (!isMigrationRolePackageEligible(report))
     throw new Error('Migration-role package is not eligible.');
@@ -500,6 +568,7 @@ export function assertMigrationRolePackage(report) {
     );
 }
 
+/** A build that migrates: a migrating release flavor and a signing team. */
 function isMigrationIdentity(identity) {
   return (
     MIGRATION_RELEASE_FLAVORS.includes(identity?.flavor) &&
@@ -508,8 +577,16 @@ function isMigrationIdentity(identity) {
   );
 }
 
+/**
+ * afterSign's gate (CAN-9055 B3). A migration build ships only when its
+ * finished app proves the device key's prerequisites, so the daemon lists
+ * none: va-3-injection-closure (Node fuses, no LV-off, dyld or get-task-allow
+ * on the team-signed app) and can-4507-entitlements (the daemon's
+ * entitlements, its build identity matching the bundle, and the app's seal).
+ */
 export function assertSignedMigrationPackage(report) {
   assertMigrationRolePackage(report);
+  // The bundle's flavor and signing team decide, so a missing daemon still fails.
   if (
     !isMigrationIdentity({
       flavor: report.bundle.flavor?.flavor,
@@ -517,6 +594,7 @@ export function assertSignedMigrationPackage(report) {
     })
   )
     return;
+  // A release daemon with no build number declines the copy: nothing to prove.
   const identity = report.daemon?.identity;
   if (isMigrationIdentity(identity) && identity.buildNumber === '') return;
   if (!isMigrationRolePackageEligible(report))

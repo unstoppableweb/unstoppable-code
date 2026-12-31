@@ -20,20 +20,27 @@ export {
   type CloudAccountHeaderAuthorization,
 } from './gateway-authorization';
 
+/** One request's credential presentation; callers receive a handle, not a token. */
 export interface CloudAccountAuthorizationLease extends CloudAccountHeaderAuthorization {
   readonly accountId: string | null;
   readonly credentialVersion: string;
+  /** Once only. Throws CloudAccountAuthorizationError if retired before delivery. */
   apply(headers: Headers): void;
+  /** Strips the applied header and retires this lease. Idempotent. */
   release(): void;
 }
 
 export interface CloudAccountAuthorizationPort {
+  /** Credential-free identity and policy from a fenced current read. */
   current(): Promise<CloudAccountAccessRead>;
+  /** Fires on account changes and custody invalidation, after retiring headers. */
   onAccountChanged(listener: () => void): () => void;
+  /** Transport authorization only; execution policy and paid consent remain the caller's gates. */
   lease(
     credentialGeneration: number,
     accepts?: (read: CloudAccountAccessRead) => boolean,
   ): Promise<CloudAccountAuthorizationLease>;
+  /** Retires every lease and strips its headers. */
   dispose(): void;
 }
 
@@ -51,7 +58,9 @@ export function createCloudAccountAuthorizationPort(
       if (!listeners.has(listener)) continue;
       try {
         listener();
-      } catch {}
+      } catch {
+        // A subscriber must not prevent other consumers retiring cached state.
+      }
     }
   };
   const unsubscribe = authority.onAccountChanged(invalidate);
@@ -67,6 +76,7 @@ export function createCloudAccountAuthorizationPort(
         throw new CloudAccountAuthorizationError('stale-lease');
       const access = projectCloudAccountAccess(read);
       if (access.kind !== 'ok') return access;
+      // Key-derived identities stay internal to broker route binding.
       return Object.freeze({
         ...access,
         routeIdentity:

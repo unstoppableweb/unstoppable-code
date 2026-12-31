@@ -31,6 +31,7 @@ function isWindowsNetworkOrDevicePath(path: string): boolean {
   );
 }
 
+/** Resolve roots once, before accepting any agent-supplied paths. */
 export async function getAuthorizedFileRoots(
   scope: { projectId: string; worktreeId: string },
   options: { images?: boolean; extraRoots?: readonly string[] } = {},
@@ -53,11 +54,14 @@ export async function getAuthorizedFileRoots(
   for (const candidate of candidates) {
     try {
       paths.push(await realpath(candidate));
-    } catch {}
+    } catch {
+      // Missing optional roots grant nothing.
+    }
   }
   return { paths };
 }
 
+/** Nonblocking, identity-checked open; the caller owns the returned handle. */
 export function openAuthorizedRegularFile(
   absolutePath: string,
   roots: AuthorizedFileRoots,
@@ -65,6 +69,11 @@ export function openAuthorizedRegularFile(
   return openRegularFileForRead(absolutePath, roots);
 }
 
+/**
+ * The same open for requests that name no project, such as the optional-scope
+ * `file:open-external`: `roots` null skips containment, every other check
+ * still applies.
+ */
 export async function openRegularFileForRead(
   absolutePath: string,
   roots: AuthorizedFileRoots | null,
@@ -75,6 +84,8 @@ export async function openRegularFileForRead(
     );
   }
   const canonical = await realpath(absolutePath);
+  // CAN-8244 phase 01f2: workflow assistant storage is never opened here,
+  // except a provider home for its scope's pinned owner.
   await assertWorkflowDataPathReadable(canonical);
   const root =
     roots === null
@@ -116,6 +127,7 @@ export async function openRegularFileForRead(
   }
 }
 
+/** Reads at most maxBytes + 1 so oversized files are rejected without an unbounded read. */
 export async function readAuthorizedRegularFile(
   absolutePath: string,
   roots: AuthorizedFileRoots,
@@ -134,6 +146,7 @@ export async function readAuthorizedRegularFile(
   }
 }
 
+/** At most `limit` bytes from the handle, whatever its earlier stat said. */
 export async function readUpTo(
   fileHandle: FileHandle,
   limit: number,

@@ -1,3 +1,18 @@
+/**
+ * In-app desktop sign-in wire contract (CAN-10018).
+ *
+ * The web server produces these shapes from `/api/v1/desktop-auth/*`; desktop
+ * main consumes them and projects a credential-free subset to the renderer and
+ * the shared account screen. Nothing here ever carries a credential, an
+ * authorization code, a PKCE verifier, a guest-link ticket, or a password.
+ *
+ * Capability contract: a server that answers `GET /api/v1/desktop-auth/options`
+ * with `version: 1` supports every endpoint below. Any other answer (404, an
+ * error, an unknown version) means the desktop keeps the legacy browser login
+ * through the `/desktop-auth` consent page, which old and new servers both keep.
+ */
+
+/** Wire ids of the identity providers the desktop can start directly. */
 export const DESKTOP_SIGN_IN_PROVIDER_IDS = [
   'google',
   'github',
@@ -18,13 +33,21 @@ export function isDesktopSignInProviderId(
 
 export const DESKTOP_SIGN_IN_OPTIONS_VERSION = 1;
 
+/** `GET /api/v1/desktop-auth/options`. */
 export interface DesktopSignInOptions {
   version: typeof DESKTOP_SIGN_IN_OPTIONS_VERSION;
+  /** Configured providers, in display order. `[]` means none. */
   providers: DesktopSignInProviderId[];
+  /** Email and password sign-in, sign-up, verification and reset. */
   emailPassword: boolean;
+  /** New accounts need an invite; the desktop cannot carry one. */
   signUpClosed: boolean;
 }
 
+/**
+ * Parses an options body defensively. Returns `null` for anything that is not
+ * a version-1 body, which the desktop treats as "legacy server".
+ */
 export function parseDesktopSignInOptions(
   value: unknown,
 ): DesktopSignInOptions | null {
@@ -46,23 +69,44 @@ export function parseDesktopSignInOptions(
   };
 }
 
+/**
+ * Closed vocabulary of outcomes the server reports for an in-app sign-in step.
+ * Values the desktop does not recognise are read as `failed`.
+ */
 export const DESKTOP_SIGN_IN_ERROR_CODES = [
+  /** The person backed out at the identity provider. */
   'access_denied',
+  /** The identity provider refused or failed for another reason. */
   'provider_error',
+  /** This provider is not configured on the server. */
   'provider_unavailable',
+  /** Sign-up needs an invite and the account does not exist yet. */
   'signup_closed',
+  /** The account exists but is waiting for access. */
   'account_pending',
+  /** The account is deactivated. */
   'account_inactive',
+  /** The attempt expired, was used already, or was cancelled. */
   'flow_expired',
+  /** Browser session or flow binding could not be proven. */
   'invalid_flow',
+  /** Email or password is wrong. */
   'invalid_credentials',
+  /** The email address has not been verified yet. */
   'verification_required',
+  /** A code (email or second factor) is wrong. */
   'invalid_code',
+  /** A code expired; ask for a new one. */
   'code_expired',
+  /** The password is too short, too long, or found in a breach. */
   'password_rejected',
+  /** The server could not send the email code. */
   'email_delivery_unavailable',
+  /** Email and password sign-in is off on this server. */
   'email_auth_unavailable',
+  /** Too many attempts. */
   'rate_limited',
+  /** Anything else. */
   'failed',
 ] as const;
 
@@ -75,6 +119,12 @@ export function normalizeDesktopSignInErrorCode(
   return DESKTOP_SIGN_IN_ERROR_CODES.find((code) => code === value) ?? 'failed';
 }
 
+/**
+ * Body of every `POST /api/v1/desktop-auth/email/*` and
+ * `/api/v1/desktop-auth/two-factor` answer. `code` is a one-time desktop
+ * authorization code for the ordinary token exchange and stays in desktop
+ * main; `challenge` likewise. Neither is ever handed to the renderer.
+ */
 export type DesktopSignInStepResponse =
   | { result: 'code'; code: string }
   | { result: 'two_factor_required'; challenge: string }
@@ -82,6 +132,7 @@ export type DesktopSignInStepResponse =
   | { result: 'ok' }
   | { error: DesktopSignInErrorCode; retryAfterSeconds?: number };
 
+/** Parses a step body; anything malformed becomes `{ error: 'failed' }`. */
 export function parseDesktopSignInStepResponse(
   value: unknown,
 ): DesktopSignInStepResponse {
@@ -120,6 +171,11 @@ export function parseDesktopSignInStepResponse(
   }
 }
 
+/**
+ * One step the in-app account screen asks its host to run (CAN-10018). The
+ * desktop host sends it to desktop main over IPC. Passwords and codes travel
+ * only for the request; nothing is stored or echoed back.
+ */
 export type AccountSignInStepRequest =
   | { method: 'browser' }
   | { method: 'provider'; provider: DesktopSignInProviderId }
@@ -130,6 +186,11 @@ export type AccountSignInStepRequest =
   | { method: 'email-reset'; email: string; code: string; password: string }
   | { method: 'two-factor'; code: string };
 
+/**
+ * Whether a step can sign someone in. Sign-up, verification and reset steps
+ * can't, so hosts skip sign-in preparation (guest linking, superseding a
+ * saved key) for them.
+ */
 export function accountSignInStepSignsIn(
   request: AccountSignInStepRequest,
 ): request is Extract<

@@ -13,6 +13,7 @@ const file = (
   mode: 'read',
 });
 
+/** A fixture analysis of a local plugin: two members, three files left out. */
 function analysis(
   gitIgnoreCheck: 'checked' | 'unavailable',
 ): PipelinePackageAnalysisSummary {
@@ -144,6 +145,11 @@ function Specimen({
   );
 }
 
+/**
+ * Adding a desktop plugin to the cloud account (CAN-6176 9c), rendered from
+ * fixtures: the files that go, and the secret-looking, git-ignored and linked
+ * files that don't, each with its reason.
+ */
 export function CloudCopyPluginSpecimen(): JSX.Element {
   return (
     <Specimen
@@ -154,6 +160,7 @@ export function CloudCopyPluginSpecimen(): JSX.Element {
   );
 }
 
+/** The same dialog when Git couldn't check the folder. */
 export function CloudCopyGitUncheckedSpecimen(): JSX.Element {
   return (
     <Specimen
@@ -164,6 +171,10 @@ export function CloudCopyGitUncheckedSpecimen(): JSX.Element {
   );
 }
 
+/**
+ * A skill installed from GitHub, a URL or a local folder (CAN-6943): its copy
+ * is never kept up to date, so the dialog doesn't offer it.
+ */
 export function CloudCopyInstalledSkillSpecimen(): JSX.Element {
   return (
     <Specimen

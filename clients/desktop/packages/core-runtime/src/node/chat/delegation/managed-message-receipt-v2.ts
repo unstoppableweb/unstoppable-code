@@ -8,7 +8,13 @@ import {
   type AgentDelegationStatus,
 } from '@canopy/protocol/delegation';
 
+/**
+ * Bounded managed-message receipts for stream-backed delegations (phase 11b,
+ * B5). Legacy receipts keep their unversioned format; this codec is selected
+ * once per operation, before the pending write, and never reselected.
+ */
 export const MANAGED_MESSAGE_RECEIPT_V2_MAX_BYTES = 64 * 1024;
+/** Each answer preview, measured as its JSON string encoding in UTF-8 bytes. */
 export const MANAGED_MESSAGE_PREVIEW_MAX_JSON_BYTES = 4096;
 export const MANAGED_MESSAGE_ERROR_MAX_CHARS = 4096;
 export const MANAGED_MESSAGE_CONTROL_ERROR_MAX_CHARS = 1024;
@@ -39,6 +45,7 @@ const ERROR_CODES = [
   'apply_failed',
   'terminated_by_parent',
 ] as const satisfies readonly AgentDelegationErrorCode[];
+/** Message operations only: apply and discard never produce these receipts. */
 const MESSAGE_OPERATIONS = [
   'follow_up',
   'resume',
@@ -56,10 +63,12 @@ const USAGE_KEYS = [
 
 type MessageOperation = (typeof MESSAGE_OPERATIONS)[number];
 
+/** Shared with the registry receipt replies (receipt-reply.ts). */
 export const MANAGED_MESSAGE_STATUSES = STATUSES;
 export const MANAGED_MESSAGE_ERROR_CODES = ERROR_CODES;
 export const MANAGED_MESSAGE_USAGE_KEYS = USAGE_KEYS;
 
+/** The strict v2 snapshot: a bounded whitelist of `AgentDelegationSnapshot`. */
 export interface ManagedMessageReceiptSnapshotV2 {
   readonly delegationId: string;
   readonly runGeneration?: number;
@@ -156,6 +165,7 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }
 
+/** Cut to at most `max` UTF-16 code units without splitting a surrogate pair. */
 function cutChars(value: string, max: number): { text: string; cut: boolean } {
   if (value.length <= max) return { text: value, cut: false };
   let end = max;
@@ -168,6 +178,7 @@ function cutChars(value: string, max: number): { text: string; cut: boolean } {
   return { text: value.slice(0, end), cut: true };
 }
 
+/** UTF-8 bytes `JSON.stringify` emits for one code unit or surrogate pair. */
 function jsonUnitBytes(code: number): number {
   if (code === 0x22 || code === 0x5c) return 2;
   if (
@@ -181,10 +192,14 @@ function jsonUnitBytes(code: number): number {
   if (code < 0x20) return 6;
   if (code < 0x80) return 1;
   if (code < 0x800) return 2;
-  if (isHighSurrogate(code) || isLowSurrogate(code)) return 6;
+  if (isHighSurrogate(code) || isLowSurrogate(code)) return 6; // lone: \uXXXX
   return 3;
 }
 
+/**
+ * Cut a preview so `JSON.stringify(preview)` is at most `maxBytes` UTF-8
+ * bytes, quotes included. Walks UTF-16 code units and never splits a pair.
+ */
 export function cutJsonPreview(
   value: string,
   maxBytes: number = MANAGED_MESSAGE_PREVIEW_MAX_JSON_BYTES,
@@ -210,6 +225,11 @@ const unrecordable: ManagedMessageFailureV2 = {
   error: MANAGED_MESSAGE_UNRECORDABLE_OUTCOME,
 };
 
+/**
+ * Total, deterministic bounding of a broker outcome. Every rule cuts or
+ * omits; only an outcome failing the identity or enum checks becomes the
+ * fixed bounded failure, returned identically on first reply and replay.
+ */
 export function boundManagedMessageSnapshot(
   snapshot: AgentDelegationSnapshot,
 ): ManagedMessageResultV2 {
@@ -360,14 +380,14 @@ const snapshotV2 = z.strictObject({
     })
     .optional(),
   stopReason: z
-    .custom<NonNullable<AgentDelegationSnapshot['stopReason']>>(
-      isDelegationStopReason,
-    )
+    .custom<
+      NonNullable<AgentDelegationSnapshot['stopReason']>
+    >(isDelegationStopReason)
     .optional(),
   stoppedBy: z
-    .custom<NonNullable<AgentDelegationSnapshot['stoppedBy']>>(
-      isDelegationStoppedBy,
-    )
+    .custom<
+      NonNullable<AgentDelegationSnapshot['stoppedBy']>
+    >(isDelegationStoppedBy)
     .optional(),
   cancelledByUser: z.boolean().optional(),
   requestedModelId: z
@@ -411,10 +431,15 @@ const receiptV2 = z.discriminatedUnion('status', [
   }),
 ]);
 
+/** Whether a decoded receipt file selects the versioned codec. */
 export function isVersionedManagedMessageReceipt(value: unknown): boolean {
   return typeof value === 'object' && value !== null && 'version' in value;
 }
 
+/**
+ * Decode a versioned receipt. Any other version, or a malformed v2 file,
+ * throws: the service maps it to its existing failed path, never re-executing.
+ */
 export function decodeManagedMessageReceiptV2(
   value: unknown,
 ): ManagedMessageReceiptV2 {
@@ -435,6 +460,7 @@ export function decodeManagedMessageReceiptV2(
   return parsed.data;
 }
 
+/** Compact JSON for a v2 receipt; refuses anything over the receipt cap. */
 export function encodeManagedMessageReceiptV2(
   receipt: ManagedMessageReceiptV2,
 ): string {

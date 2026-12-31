@@ -17,15 +17,25 @@ import {
 } from './vault-keys';
 import { zeroBytes } from './zero-bytes';
 
+/*
+ * Receipts let a durable intent recognize a same-key retry without storing
+ * the secret. A put receipt is keyed, because its input includes the secret;
+ * a delete receipt carries nothing secret, so it needs no key and can be
+ * honoured while the vault is locked.
+ */
+
 const { version, macHash, deleteReceiptHash, domains } = VAULT_RECORD_FORMAT;
 const RECEIPT_BYTES = 32;
 const IDEMPOTENCY_KEY_MAX_LENGTH = 512;
 const ExpiresAtSchema = VaultEntryMetadataSchema.shape.expiresAt;
 const EntryIdSchema = VaultSecretRefSchema.shape.entryId;
 
+/** Canonical put input. The idempotency key is bound too, so receipts cannot move between intents. */
 export interface VaultPutReceiptParams {
   readonly vaultId: string;
+  /** The writer's family; for a replace, the entry's fixed family. */
   readonly family: string;
+  /** Both null for a create; both set for a replace. */
   readonly entryId: string | null;
   readonly expectedRevision: number | null;
   readonly label: string;
@@ -47,6 +57,7 @@ function isEntryId(value: unknown): value is string {
   return isWellFormedText(value) && EntryIdSchema.safeParse(value).success;
 }
 
+// Returns the validated material too, so the digest reads exactly what was checked.
 function putReceiptInput(
   keys: VaultSubkeys,
   params: VaultPutReceiptParams,
@@ -92,6 +103,7 @@ function putReceiptInput(
   return { prefix, material };
 }
 
+/** `HMAC-SHA256(receipt subkey, canonical params)`, secret included. Invalid params are a TypeError. */
 export function vaultPutReceipt(
   keys: VaultSubkeys,
   params: VaultPutReceiptParams,
@@ -106,6 +118,7 @@ export function vaultPutReceipt(
   return receipt;
 }
 
+/** Constant-time; a stored receipt of the wrong shape never matches. */
 export function vaultPutReceiptMatches(
   keys: VaultSubkeys,
   params: VaultPutReceiptParams,
@@ -120,6 +133,7 @@ export function vaultPutReceiptMatches(
   return matches;
 }
 
+/** Keyless `SHA-256(canonical {ref, expectedRevision})`. Invalid params are a TypeError. */
 export function vaultDeleteReceipt(
   params: VaultDeleteReceiptParams,
 ): Uint8Array {

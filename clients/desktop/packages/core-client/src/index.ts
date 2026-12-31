@@ -1,3 +1,6 @@
+// Browser-safe facade: production code here imports only @canopy/protocol and
+// @canopy/core-transport/types. The Node connector lives under src/node/ and is
+// exported only as @canopy/core-client/node; it stays out of this file.
 export type {
   CanopyByteChannel,
   CanopyChannelCapsInput,
@@ -13,7 +16,6 @@ export type {
   CoreRuntimeInitializeResult,
 } from '@canopy/protocol/canopy-core';
 
-export { buildHookTerminalPrompt } from './hook-terminal-prompt';
 export { createCanopyClient } from './client';
 export {
   CANOPY_CONNECTION_DEFAULTS,

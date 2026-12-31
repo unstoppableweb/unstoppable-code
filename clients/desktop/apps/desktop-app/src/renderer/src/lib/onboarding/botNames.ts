@@ -1,3 +1,15 @@
+/**
+ * The names the first-run "Make it yours" step suggests for the Orchestrator
+ * (CAN-10526). Each time the step opens it draws a few at random from this
+ * pool, on the computer and with no model call, so every person sees their
+ * own set and the step stays instant, free and offline.
+ *
+ * Every entry is one capitalized ASCII word. The pool leaves out other
+ * assistants' and models' names (Siri, Claude, Gemini, Copilot, Sonnet,
+ * Haiku and the like), names of AI products that read as a brand (Otter,
+ * Jasper, Firefly, Atlas, Comet), and the app's own names.
+ */
+
 const PEOPLE = [
   'Ada',
   'Adair',
@@ -1294,6 +1306,7 @@ const MUSIC_AND_CRAFT = [
   'Ember',
 ];
 
+/** Lowercase names never offered: other assistants, models and AI products. */
 const LEFT_OUT = new Set([
   'orchestrator',
   'canopy',
@@ -1355,6 +1368,10 @@ const LEFT_OUT = new Set([
   'pixel',
 ]);
 
+/**
+ * Every name the step can suggest: one copy of each, in no meaningful order.
+ * A name that appears in two themes keeps its first place.
+ */
 export const BOT_NAME_POOL: readonly string[] = [
   ...new Set([
     ...PEOPLE,
@@ -1370,8 +1387,10 @@ export const BOT_NAME_POOL: readonly string[] = [
   ]),
 ].filter((name) => !LEFT_OUT.has(name.toLowerCase()));
 
+/** A uniform random integer in [0, bound), from the browser's crypto source. */
 function randomBelow(bound: number): number {
   const buffer = new Uint32Array(1);
+  // Rejection sampling keeps every index equally likely.
   const limit = Math.floor(0x1_0000_0000 / bound) * bound;
   do {
     globalThis.crypto.getRandomValues(buffer);
@@ -1379,9 +1398,14 @@ function randomBelow(bound: number): number {
   return (buffer[0] ?? 0) % bound;
 }
 
+/**
+ * `count` different names drawn at random from {@link BOT_NAME_POOL}, or the
+ * whole pool in random order when `count` is larger.
+ */
 export function pickBotNames(count: number): readonly string[] {
   const pool = [...BOT_NAME_POOL];
   const picked: string[] = [];
+  // A partial Fisher-Yates shuffle: each step takes one name not taken yet.
   for (let end = pool.length; end > 0 && picked.length < count; end -= 1) {
     const at = randomBelow(end);
     const name = pool[at];

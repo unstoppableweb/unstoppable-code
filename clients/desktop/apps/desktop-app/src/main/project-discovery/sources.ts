@@ -21,7 +21,6 @@ import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { getWorkspaceIndexRepository } from '../lib/sidebar-items';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { workspaceStorageUnavailable } from '../lib/workspace-storage-availability';
-import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
 import { noteProjectInventoryCall } from '../observability/chat-wait-diagnostics';
 import { DiscoveryError } from './errors';
 
@@ -35,7 +34,9 @@ export interface LegacyAuthoritySnapshot {
 
 export interface ProjectInventorySnapshot {
   items: SidebarItem[];
+  /** Aggregate authority includes every project's manifests. */
   authority: LegacyReadAuthority;
+  /** Index-only authority, falling back to the aggregate for older adapters. */
   indexAuthority: LegacyReadAuthority;
   ownerMalformed: boolean;
 }
@@ -50,6 +51,7 @@ export interface ProjectIndexSnapshot {
   authority: LegacyReadAuthority;
 }
 
+/** The trusted agent-discovery caller, with exactly one read grant. */
 export function readOptions(
   grant: CanopyCallerDescriptor['grants'][number],
 ): CanopyQueryOptions {
@@ -97,6 +99,7 @@ function sourceReadFailed(message: string): DiscoveryError {
   return new DiscoveryError('execution_failed', message);
 }
 
+/** The W5 index repository is authoritative without projecting sidebar rows. */
 export async function readProjectIndexSnapshot(
   projectId: string,
 ): Promise<ProjectIndexSnapshot> {
@@ -120,6 +123,7 @@ export async function readProjectIndexSnapshot(
   };
 }
 
+/** Read the compatibility workspace inventory through the authorized dispatcher. */
 export async function readProjectInventory(): Promise<ProjectInventorySnapshot> {
   noteProjectInventoryCall();
   const response =
@@ -149,6 +153,13 @@ export async function readProjectInventory(): Promise<ProjectInventorySnapshot> 
   };
 }
 
+/** Read one trusted workspace configuration; never use its owner field as authorization. */
+export async function readProjectConfig(
+  projectId: string,
+): Promise<WorkspaceConfigFile> {
+  return (await readProjectConfigSnapshot(projectId)).config;
+}
+
 export async function readProjectConfigSnapshot(
   projectId: string,
 ): Promise<ProjectConfigSnapshot> {
@@ -176,6 +187,15 @@ interface ProjectWorktreeReadMemo {
 const projectWorktreeReadMemo =
   new AsyncLocalStorage<ProjectWorktreeReadMemo>();
 
+/**
+ * Shares one scoped worktree list per project across a single listing or
+ * discovery call (CAN-7129). The memo closes when `work` settles, so it never
+ * spans calls; a nested call gets its own memo, so its fresh re-reads stay
+ * fresh. Callers keep their account-epoch checks: a shared list is keyed by
+ * the epoch it started under and is shared only when that epoch held across a
+ * drain of account transitions, so a retry under a later epoch never reuses a
+ * sample from before or during its transition.
+ */
 export async function withProjectWorktreeReadMemo<T>(
   work: () => Promise<T>,
 ): Promise<T> {
@@ -188,11 +208,13 @@ export async function withProjectWorktreeReadMemo<T>(
   }
 }
 
+/** Read a scoped worktree list; only an authoritative absent file means empty. */
 export async function readProjectWorktrees(
   projectId: string,
 ): Promise<WorktreeData[]> {
   const memo = projectWorktreeReadMemo.getStore();
   if (!memo?.open) return queryProjectWorktrees(projectId);
+  // Each caller gets its own array; rows stay shared read-only legacy data.
   return [...(await memoizedProjectWorktrees(memo, projectId))];
 }
 
@@ -205,6 +227,10 @@ async function memoizedProjectWorktrees(
   const keyAt = (epoch: number): string => JSON.stringify([epoch, workspaceId]);
   const shared = memo.lists.get(keyAt(service.accountEpoch()));
   if (shared) return shared;
+  // The epoch bumps when a transition starts, so a sample is shared only if
+  // the epoch held across the drain: no transition was running when the read
+  // began, and one starting later bumps past this key. Otherwise a retry
+  // under the new epoch would reuse a mid-transition sample.
   const drainedFrom = service.accountEpoch();
   await service.whenIdle();
   const epoch = service.accountEpoch();
@@ -217,6 +243,12 @@ async function memoizedProjectWorktrees(
   return read;
 }
 
+/**
+ * One task row under the authority rules of {@link readProjectWorktrees}:
+ * undefined only when an authoritative list lacks it. A memo scope reuses its
+ * list; otherwise the row is read by id, and any by-id failure is reclassified
+ * by the list read, so missing rows and unreadable lists keep their errors.
+ */
 export async function readProjectWorktree(
   projectId: string,
   worktreeId: string,
@@ -263,12 +295,14 @@ async function queryProjectWorktrees(
   throw sourceReadFailed('Project worktrees could not be read.');
 }
 
+/** Strict registry-only read. A failure is intentionally left for the caller to type. */
 export async function readProjectEntries(
   projectId: string,
 ): Promise<CoworkWorkEntriesFile> {
   return readWorkEntriesFileStrict(resolveCoworkWorkspaceId(projectId));
 }
 
+/** One runtime snapshot for an authorized task; transcript/session data is not read. */
 export async function readTaskSnapshot(
   projectId: string,
   taskId: string,
@@ -297,20 +331,15 @@ export async function readTaskSnapshot(
   return snapshot;
 }
 
+/** Read committed parent and tab evidence without starting runtime recovery. */
 export async function readCommittedTaskSnapshot(
   projectId: string,
   taskId: string,
 ): Promise<ChatStateSnapshot> {
-  const scope = {
-    projectId: resolveCoworkWorkspaceId(projectId),
-    worktreeId: taskId,
-  };
-  if (!isChatStateConstructionAdmitted()) {
-    const { readDaemonTurnSnapshot } =
-      await import('../services/daemon-chat-turn-outcome');
-    return readDaemonTurnSnapshot(scope);
-  }
   const { getChatStateService } =
     await import('../services/chat-state-service');
-  return getChatStateService().getCommittedWatcherSnapshot(scope);
+  return getChatStateService().getCommittedWatcherSnapshot({
+    projectId: resolveCoworkWorkspaceId(projectId),
+    worktreeId: taskId,
+  });
 }

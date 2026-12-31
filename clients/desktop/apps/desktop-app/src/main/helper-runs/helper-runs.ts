@@ -138,6 +138,11 @@ export async function runHelperThroughWorker<T>(
   });
 }
 
+/**
+ * Runs a structured helper through the runtime's structured helper host
+ * (CAN-9909): policy pre-flight, routing and audit, then a `core.helper.run`
+ * whose `worker.agent.helper.run` dispatch runs the staged request.
+ */
 export async function runStructuredHelperThroughWorker<T>(
   request: StructuredHelperRequest<T>,
 ): Promise<StructuredHelperOutcome<T>> {
@@ -146,6 +151,7 @@ export async function runStructuredHelperThroughWorker<T>(
   return runtime.structuredHelpers.run(request);
 }
 
+/** Refuses unless `model` resolves to an on-device helper route. */
 export async function assertOnDeviceHelperModel(
   model: string,
   signal: AbortSignal,

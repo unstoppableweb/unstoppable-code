@@ -10,6 +10,7 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import { collectTurnAgentArtifacts } from './turn-agent-artifacts';
 
+// Without live keys from the host, each run stays in its home turn.
 const NO_LIVE_RUNS: ReadonlySet<string> = new Set();
 
 interface TurnReceipts {
@@ -27,6 +28,13 @@ function sameMessages(
   );
 }
 
+/**
+ * Each turn's Agent activity receipts after placing every run once across
+ * the chat (`placeAgentActivity`, CAN-4690); a run in `liveRunKeys` is the
+ * host's to list while live, so no turn lists it. A turn whose messages are
+ * unchanged reuses its collected receipts, and placement keeps unchanged
+ * turns' arrays, so streaming a delta re-collects only the turn it touched.
+ */
 export function useChatAgentActivityPlacement(
   turnGroups: readonly RemoteControlChatTurnGroup[],
   messagesById: Readonly<Record<string, RemoteControlChatMessage | undefined>>,

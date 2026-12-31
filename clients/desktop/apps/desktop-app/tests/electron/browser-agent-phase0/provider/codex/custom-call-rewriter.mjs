@@ -1,3 +1,21 @@
+// A loopback pass-through between the Codex app-server and the capture
+// listener, used only by the follow-up probe.
+//
+// Why it exists: the shared mock can only script `function_call` items, but
+// the pinned Codex advertises its code-mode wrapper (`exec`) as a *custom*
+// (freeform) tool whose calls are `custom_tool_call` items. To attempt
+// `exec` natively the probe scripts a marked function_call and this layer
+// turns exactly that item into a custom_tool_call on the way back to Codex.
+//
+// Scope and limits:
+// - Requests are forwarded byte for byte. The capture listener behind this
+//   layer therefore records exactly what Codex sent (the tests assert this).
+// - Only server-to-client Responses output items are touched, and only a
+//   `function_call` for a listed tool whose arguments are exactly
+//   `{ "__custom_input": "<text>" }`. Everything else passes unchanged.
+// - WebSocket upgrades are tunnelled raw, not rewritten (counted in
+//   `stats.upgrades` so an unrewritable transport is visible, never assumed).
+// - It adds no authentication, no model proxying and no non-loopback traffic.
 import { request as httpRequest, createServer } from 'node:http';
 import net from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
@@ -35,6 +53,10 @@ function rewriteItem(item, toolNames) {
   };
 }
 
+/**
+ * Rewrite one parsed Responses event. Returns the (possibly new) event and
+ * the number of items converted. Never mutates the input.
+ */
 export function rewriteResponsesEvent(event, { toolNames }) {
   if (event === null || typeof event !== 'object')
     return { event, rewritten: 0 };
@@ -49,6 +71,7 @@ export function rewriteResponsesEvent(event, { toolNames }) {
       : { event, rewritten: 0 };
   }
   if (event.object === 'response' && Array.isArray(event.output)) {
+    // A non-streaming reply is the response object itself.
     const inner = rewriteResponsesEvent({ response: event }, { toolNames });
     return inner.rewritten > 0
       ? { event: inner.event.response, rewritten: inner.rewritten }
@@ -72,6 +95,7 @@ export function rewriteResponsesEvent(event, { toolNames }) {
   return { event, rewritten: 0 };
 }
 
+/** Incremental SSE transformer (text in, text out), safe at any chunk split. */
 export function createSseRewriter({ toolNames }) {
   const stats = { frames: 0, rewrittenItems: 0, unparsedFrames: 0 };
   let buffer = '';
@@ -116,6 +140,10 @@ export function createSseRewriter({ toolNames }) {
   };
 }
 
+/**
+ * @param {{ upstreamPort: number, upstreamHost?: string, toolNames?: string[] }} options
+ * @returns {{ server: import('node:http').Server, stats: object, close: () => Promise<void> }}
+ */
 export function createCustomCallRewriter({
   upstreamPort,
   upstreamHost = '127.0.0.1',
@@ -181,7 +209,9 @@ export function createCustomCallRewriter({
                 stats.rewrittenItems += result.rewritten;
                 body = Buffer.from(JSON.stringify(result.event));
               }
-            } catch {}
+            } catch {
+              // Not JSON after all: forward the original bytes.
+            }
             headers['content-length'] = String(body.length);
             res.writeHead(upstreamRes.statusCode ?? 502, headers);
             res.end(body);

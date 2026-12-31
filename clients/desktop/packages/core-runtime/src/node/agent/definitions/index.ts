@@ -2,7 +2,6 @@ export {
   CORE_AGENT_DEFINITIONS_CALLER_GRANTS,
   CORE_AGENT_DEFINITIONS_OPERATIONS,
   createCoreAgentDefinitionsModule,
-  type AgentDefinitionsAccess,
   type CoreAgentDefinitionsModuleOptions,
   type CoreAgentDefinitionsModuleResult,
 } from './module';

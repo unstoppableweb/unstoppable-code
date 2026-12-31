@@ -19,6 +19,8 @@ export interface ScriptActionsApi extends ScriptActionsClient {
 export function createScriptActionsBridge(
   transport: ScriptActionsTransport,
 ): ScriptActionsApi {
+  // Listen for the lifetime of the preload so a fast add cannot beat React's
+  // subscription. Retain only bounded, validated receipts; hosts dedupe IDs.
   const found = new Map<string, ScriptActionsAddReceipt>();
   const listeners = new Set<(receipt: ScriptActionsAddReceipt) => void>();
   transport.subscribe(SCRIPT_ACTIONS_CHANNELS.found, (value) => {

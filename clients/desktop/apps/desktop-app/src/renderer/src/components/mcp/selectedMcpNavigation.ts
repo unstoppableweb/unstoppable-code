@@ -5,6 +5,7 @@ import type { PluginsNavigationIntent } from '@/stores/navigationStore';
 
 let request = 0;
 
+/** Exact refs only: an account key must never resolve through a catalog aggregate. */
 export function selectedMcpNavigation(
   server: DetectedMcpServerInfo,
   settings: boolean,

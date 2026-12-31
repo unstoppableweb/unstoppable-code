@@ -1,3 +1,10 @@
+/**
+ * A cloud delegate's subagent chat (CAN-7133). Its rows aren't in the root
+ * chat: they're its own stream, read page by page from the web core with
+ * the root chat as the source, as its card in that chat reads them, and as
+ * the web's subagent chat does. Only a delegate on the root chat's own
+ * cards is read; any other shows nothing and asks for nothing.
+ */
 import { Fragment, memo, useCallback, useMemo, type JSX } from 'react';
 import {
   buildSubagentChatTranscript,
@@ -29,11 +36,16 @@ export interface CloudSubagentTranscriptProps {
   readonly tree: SubagentTree;
   readonly node: SubagentNode;
   readonly rootMessages: readonly ChatMessage[];
+  /** Bumps when the web core reads this delegate's lifecycle change. */
   readonly epoch: number;
   readonly streaming: boolean;
   readonly receivingContext: AgentSentReceivingContext;
 }
 
+/**
+ * The root chat's own card for each of the delegate's runs: a top-level
+ * block of that chat, never a card nested in another delegate's rows.
+ */
 function ownCardsByRun(
   messages: readonly ChatMessage[],
   delegationId: string,
@@ -49,6 +61,11 @@ function ownCardsByRun(
   return cards;
 }
 
+/**
+ * One run's pages. `finalText` is that run's own answer, shown after them:
+ * the rows leave out text that repeats it, as on its card. A run drawn from
+ * another run's card has none, so nothing of its own is left out.
+ */
 function CloudRunPages({
   source,
   card,
@@ -79,7 +96,7 @@ function CloudRunPages({
     [rootChatId, streaming],
   );
   return (
-    <div className="contents" data-role="assistant">
+    <>
       <DelegationChildPages
         source={source}
         delegationId={card.delegationId}
@@ -109,10 +126,15 @@ function CloudRunPages({
           />
         </div>
       ) : null}
-    </div>
+    </>
   );
 }
 
+/**
+ * Each run's task, then its own pages, read by that run's generation. A run
+ * the web core reports beyond the root's cards renders with the latest of
+ * them; a delegate with no card on the root has nothing to read.
+ */
 export const CloudSubagentTranscript = memo(function CloudSubagentTranscript({
   scope,
   rootChatId,

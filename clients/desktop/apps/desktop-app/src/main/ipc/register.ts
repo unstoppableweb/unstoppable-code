@@ -4,102 +4,59 @@ import {
   recordIpcInvoke,
   runWithW5Caller,
 } from '@canopy/desktop-shared/node/work-counters';
-import {
-  refuseUnknownSendTime,
-  runWithReturnedSendTime,
-} from '../lib/unknown-send-time';
 import { runRendererDeliveryBarriers } from '../lib/web-contents-send';
-import { refuseGoneBridge } from './gone-bridge-guard';
 import { refuseOversizedIpcReply } from './ipc-reply-limit';
 import { refusePairedComputerIds } from './paired-computer-id-guard';
-import { refuseChangeOfOtherProject } from './other-project-guard';
-import { refusePairedWorkflowScopes } from './paired-workflow-scope-guard';
-import { stoppedSendAnswer } from './stopped-send-answer';
 import { refuseSparseArrays } from '@canopy/core-runtime/runtime/array-bounds';
 import {
   runWithWorkflowScopeAccess,
   workflowScopeOfRequest,
   type WorkflowChatScopeAccessError,
 } from '../pipeline-editor/workflow-scope-access';
-import type { SecretCheckedChannel } from '../agent-secrets/secret-safe-view';
 
 export function registerIpcHandler<Args extends unknown[], Result>(
-  channel: SecretCheckedChannel<Result>,
+  channel: string,
   handler: (
     event: IpcMainInvokeEvent,
     ...args: Args
   ) => Result | Promise<Result>,
   options?: {
-    beforePreflight?: (
-      event: IpcMainInvokeEvent,
-      ...args: Args
-    ) => Result | undefined;
-    isOwnComposerFrame?: (event: IpcMainInvokeEvent) => boolean;
     onWorkflowScopeAccessDenied?: (
       error: WorkflowChatScopeAccessError,
     ) => Result;
-    onPairedScopeRefused?: (...args: Args) => Result;
-    inWorkflowOrder?: (
-      send: () => Promise<Result>,
-      ...args: Args
-    ) => Promise<Result>;
   },
 ): void {
   ipcMain.removeHandler(channel);
-  ipcMain.handle(channel, (event, ...args: Args): Promise<unknown> => {
+  ipcMain.handle(channel, (event, ...args: Args): Promise<Result> => {
+    // Work counter only: an increment that never throws or reorders the call.
     recordIpcInvoke(channel);
     let settled: Promise<Result>;
     try {
       refuseSparseArrays('Invalid request', args);
       refusePairedComputerIds(channel, args);
-      refuseGoneBridge(channel, event.sender);
-      refuseChangeOfOtherProject(channel, args);
-      const early = options?.beforePreflight?.(event, ...args);
-      if (early !== undefined) return Promise.resolve(early);
-      try {
-        refusePairedWorkflowScopes(channel, event.sender, args);
-      } catch (error) {
-        if (!options?.onPairedScopeRefused) throw error;
-        return Promise.resolve(options.onPairedScopeRefused(...args));
-      }
+      // CAN-8244 phase 01f1: a request naming a workflow assistant scope runs
+      // only for the scope's pinned owner.
       const workflowScope = workflowScopeOfRequest(args[0]);
-      const run = (): Result | Promise<Result> =>
-        runWithReturnedSendTime(channel, event, args, () =>
-          runWithW5Caller(channel, () => handler(event, ...args)),
-        ) as Result | Promise<Result>;
-      const refusal: Promise<unknown> | undefined = workflowScope
-        ? undefined
-        : refuseUnknownSendTime(
-            channel,
-            event,
-            args,
-            () => options?.isOwnComposerFrame?.(event) === true,
-          );
-      if (workflowScope) {
-        const send = (): Promise<Result> =>
-          runWithWorkflowScopeAccess(
+      settled = workflowScope
+        ? runWithWorkflowScopeAccess(
             workflowScope,
-            run,
+            () => runWithW5Caller(channel, () => handler(event, ...args)),
             options?.onWorkflowScopeAccessDenied,
+          )
+        : Promise.resolve(
+            runWithW5Caller(channel, () => handler(event, ...args)),
           );
-        settled = options?.inWorkflowOrder
-          ? options.inWorkflowOrder(send, ...args)
-          : send();
-      } else if (refusal)
-        settled = refusal.then((refused) =>
-          refused === undefined ? run() : (refused as Result),
-        );
-      else settled = Promise.resolve(run());
     } catch (error) {
       settled = Promise.reject(toIpcRejection(channel, error, true));
     }
+    // Messages held back for this renderer (coalesced chat state) are sent
+    // before the reply, so a reply's continuation never runs ahead of a
+    // commit published before the handler settled.
     const sender = event.sender;
     return settled
       .then((reply) => refuseOversizedIpcReply(channel, reply))
-      .catch(async (error: unknown) => {
-        const answer = await stoppedSendAnswer(channel, args, sender, error);
-        if (answer && !(answer instanceof Error)) return answer;
-        throw toIpcRejection(channel, answer ?? error);
+      .catch((error: unknown): never => {
+        throw toIpcRejection(channel, error);
       })
       .finally(() => {
         runRendererDeliveryBarriers(sender, channel);
@@ -107,6 +64,12 @@ export function registerIpcHandler<Args extends unknown[], Result>(
   });
 }
 
+/**
+ * Listens for a one-way message from a renderer. A message whose arguments
+ * address a paired computer is dropped, as `registerIpcHandler` refuses such
+ * a call (CAN-8065): nothing awaits a message, so there is no one to tell.
+ * Returns a function that stops listening.
+ */
 export function onIpcMessage<Args extends unknown[]>(
   channel: string,
   listener: (event: IpcMainEvent, ...args: Args) => void,
@@ -115,7 +78,6 @@ export function onIpcMessage<Args extends unknown[]>(
     try {
       refuseSparseArrays('Invalid request', args);
       refusePairedComputerIds(channel, args);
-      refusePairedWorkflowScopes(channel, event.sender, args);
     } catch {
       return;
     }

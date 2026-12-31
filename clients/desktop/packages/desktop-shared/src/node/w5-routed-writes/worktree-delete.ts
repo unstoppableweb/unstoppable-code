@@ -35,7 +35,6 @@ import {
 import {
   type WorktreeDeletePlan,
   assertDeleteLifecycleClear,
-  assertDeleteRootNotShared,
   assertDeleteTargetUnaliased,
   assertNoConflictingW5Reservation,
   deletionRecordPaths,
@@ -44,7 +43,7 @@ import {
 } from './worktree-delete-records';
 
 const SIDECAR_WARNING =
-  'Any chats, plans, summaries and logs of this worktree stay on this computer.';
+  'Any remaining chats, summaries and observability sidecars need desktop reconciliation the next time the app starts.';
 
 function decodeOutcome(value: unknown): ArchiveWorktreeResponse {
   if (
@@ -61,6 +60,9 @@ function decodeOutcome(value: unknown): ArchiveWorktreeResponse {
       throw new Error('The saved deletion warnings are unreadable.');
     warnings.push(warning);
   }
+  // Outcomes saved before CAN-7117 have no code. A saved value outside this
+  // build's allowlist (a wider allowlist, or a hand edit) reads as `other`
+  // rather than failing the replay or echoing an unvetted string.
   const code = value.cleanupErrorCode;
   return {
     success: value.success,
@@ -71,16 +73,13 @@ function decodeOutcome(value: unknown): ArchiveWorktreeResponse {
   };
 }
 
+/** I3/A14′: one admitted CLI hard delete; never a retained-container writer. */
 export function deleteRoutedCliWorktree(
   options: { workspaceId: string; worktreeId: string },
   context: {
     store: W5CommitLogFileStore;
     idempotencyKey: string;
     signal: AbortSignal;
-    assertNotInUse: (worktree: {
-      readonly references: readonly string[];
-      readonly root: string;
-    }) => Promise<void>;
   },
 ): Promise<ArchiveWorktreeResponse> {
   const { store, signal } = context;
@@ -123,6 +122,7 @@ export function deleteRoutedCliWorktree(
           idempotencyKey: context.idempotencyKey,
           parameters: options,
           isPreEffectRefusal: () => false,
+          // Receipt replay precedes presence admission, even after the owner was removed.
           hold: async (run) => {
             validateId(options.workspaceId, 'workspaceId');
             validateId(options.worktreeId, 'worktreeId');
@@ -137,17 +137,6 @@ export function deleteRoutedCliWorktree(
                 store,
                 options.workspaceId,
               );
-              const target = await readWorktreeDeletePlan(
-                store,
-                options.workspaceId,
-                options.worktreeId,
-              );
-              await context.assertNotInUse({
-                references: [
-                  ...new Set([target.worktreeId, target.storageKey]),
-                ],
-                root: target.root,
-              });
               const result = await lockCheckout(
                 options.workspaceId,
                 options.worktreeId,
@@ -203,7 +192,6 @@ export function deleteRoutedCliWorktree(
                 reservationId,
               );
               await assertDeleteLifecycleClear(admitted);
-              await assertDeleteRootNotShared(admitted);
               await assertDeleteTargetUnaliased(admitted.root);
               for (const checkout of admitted.checkouts)
                 await assertDeleteTargetUnaliased(checkout.checkoutPath);
@@ -212,6 +200,7 @@ export function deleteRoutedCliWorktree(
                 admitted.storageKey,
               );
               await assertDeleteTargetUnaliased(worktreeDataTargetPath);
+              // Diagnostics alone are safe to release, even if their reply is lost.
               await store.updateReservationDiagnostics(reservationId, {
                 ...diagnostics,
                 ownedPaths: [
@@ -251,6 +240,8 @@ export function deleteRoutedCliWorktree(
                 createdAt: plan.createdAt,
               },
               () => {
+                // Cowork/App Advisor inventories are not served by W6g. Never substitute
+                // local registries to prove this legacy locator has no colliding owner.
                 throw deleteRefusal(
                   'Legacy browser ownership needs desktop reconciliation.',
                 );
@@ -317,10 +308,14 @@ export function deleteRoutedCliWorktree(
           const warnings = browserDeferred
             ? [DEFERRED_BROWSER_RETIREMENT_WARNING]
             : [];
+          // Every successful headless deletion leaves these desktop-owned sidecars.
           warnings.push(SIDECAR_WARNING);
           signal.throwIfAborted();
           let cleanupCode: string | undefined;
           try {
+            // Preserves daemon-owned `panel-layout.json` on disk (CAN-9905);
+            // live Desktop reconciliation or next-boot recovery delegates its
+            // unlink to `core-daemon` under a confirmed `dataCleanup` hold.
             await removePersistedWorktreeDataDirectory(
               options.workspaceId,
               options.worktreeId,
@@ -334,7 +329,7 @@ export function deleteRoutedCliWorktree(
             );
           } catch (error) {
             warnings.push(
-              "Couldn't remove all of the worktree's other data from this computer.",
+              'Failed to remove persisted worktree data. Desktop reconciliation must finish cleanup.',
             );
             cleanupCode = allowlistedErrnoOrOther(error);
           }
@@ -345,6 +340,7 @@ export function deleteRoutedCliWorktree(
               ? {}
               : { cleanupErrorCode: cleanupCode }),
           };
+          // Removal and outcome are separate: keep the reservation through all tails.
           await store.withCommit(
             {
               ...binding,

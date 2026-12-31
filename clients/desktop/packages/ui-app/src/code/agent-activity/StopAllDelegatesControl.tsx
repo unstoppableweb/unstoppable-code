@@ -10,11 +10,22 @@ import { StopAllConfirmControl } from './StopAllConfirmControl';
 export interface StopAllDelegatesControlProps {
   liveDelegationIds: readonly string[];
   onStopAll: () => Promise<boolean>;
+  /**
+   * The resting action's visible caption. Defaults to `Stop all delegates`;
+   * a toolbar short on room passes `Stop all`. The accessible name always
+   * says `Stop all delegates`, and the confirm step names the count.
+   */
   label?: string;
+  /** A section heading's quiet 28px action; confirmation stays explicit. */
   appearance?: 'default' | 'section';
+  /** Test id of the resting action; its confirm parts add suffixes. */
   testId?: string;
 }
 
+/**
+ * Stop all delegates and their descendants. Section actions confirm in a
+ * dialog to preserve the heading; existing toolbar actions confirm inline.
+ */
 export function StopAllDelegatesControl({
   liveDelegationIds,
   onStopAll,

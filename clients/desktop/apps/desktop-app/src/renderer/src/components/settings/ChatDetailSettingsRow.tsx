@@ -14,6 +14,12 @@ import { SettingsRow } from './SettingsLayout';
 
 const SAVE_ERROR_MESSAGE = 'Could not save this setting. Try again.';
 
+/**
+ * Desktop saves the shared Chat detail picker on this computer, so
+ * open chats change as soon as it does, and a change saved in another window
+ * shows here too. Saves are optimistic and roll back to the last saved level
+ * if they fail.
+ */
 export function ChatDetailSettingsRow(): JSX.Element {
   const detail = useChatDetailStore((state) => state.detail);
   const hydrated = useChatDetailStore((state) => state.hydrated);

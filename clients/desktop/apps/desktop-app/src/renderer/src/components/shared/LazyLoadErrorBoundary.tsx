@@ -7,7 +7,9 @@ import { RenderFaultProbe } from '@/lib/e2e-render-fault';
 
 interface LazyLoadErrorBoundaryProps {
   children: ReactNode;
+  /** What failed to load: the dialog's title. */
   label: string;
+  /** One sentence for the dialog's body: `Couldn't load project settings.` */
   message: string;
   onClose?: () => void;
   onRetry: () => void;
@@ -33,6 +35,10 @@ export function LazyLoadErrorBoundary({
       context={{ label }}
       resetKey={resetKey}
       onRecover={onRetry}
+      // A load failure opens without the user asking, so focus lands on the
+      // card rather than on a button the next keypress would press. With no
+      // Close there is no way out but Try again: Escape and the scrim do
+      // nothing.
       renderFrame={(fallback) => (
         <DialogModal
           variant="confirm"

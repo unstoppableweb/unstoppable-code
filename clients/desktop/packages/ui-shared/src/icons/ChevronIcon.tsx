@@ -1,6 +1,7 @@
 import type { JSX } from 'react';
 import { ChevronRightMediumIcon as AppCatalogChevronRightMediumIcon } from './AppIcons';
 
+/** Right-pointing chevron used to expand inline rows; rotates 90° when open. */
 export function ChevronIcon({ open }: { open: boolean }): JSX.Element {
   return (
     <span

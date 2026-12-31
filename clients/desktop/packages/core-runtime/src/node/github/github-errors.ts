@@ -1,32 +1,40 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import {
-  legacySecretNeedsAppMessage,
-  type CanopyErrorPayload,
-  type CanopyOperationCode,
+import type {
+  CanopyErrorPayload,
+  CanopyOperationCode,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
-import { GITHUB_PAT_NEEDS_APP_REFUSAL } from './broker/errors';
 import { GitHubRequestError } from './request-handle';
 
+/** The operation codes a GitHub failure maps to, per operation family. */
 export interface GitHubFailureCodes {
   readonly notAuthenticated: CanopyOperationCode;
   readonly notFound?: CanopyOperationCode;
   readonly baseRejected?: CanopyOperationCode;
+  /**
+   * CAN-9827: the core holds no GitHub credential, so nothing was sent. Only
+   * a lease refused as absent answers it; a credential GitHub rejected keeps
+   * `notAuthenticated`.
+   */
   readonly noCredential?: CanopyOperationCode;
 }
 
-function credentialRefusalOf(error: GitHubRequestError): unknown {
+/**
+ * Whether a lease for this request was refused because no credential is
+ * stored: the daemon transport's structured refusal, below the request
+ * error, before anything was sent (CAN-9827).
+ */
+function refusedForAbsentCredential(error: GitHubRequestError): boolean {
   let cause: unknown = error.cause;
   for (
     let depth = 0;
     depth < 4 && typeof cause === 'object' && cause;
     depth++
   ) {
-    const refusal: unknown = Reflect.get(cause, 'credentialRefusal');
-    if (refusal !== undefined) return refusal;
+    if (Reflect.get(cause, 'credentialRefusal') === 'absent') return true;
     cause = Reflect.get(cause, 'cause');
   }
-  return undefined;
+  return false;
 }
 
 const NEVER = { kind: 'never' } as const;
@@ -37,16 +45,8 @@ function payloadFor(
   codes: GitHubFailureCodes,
 ): CanopyErrorPayload {
   switch (error.code) {
-    case 'not_authenticated': {
-      const refusal = credentialRefusalOf(error);
-      if (refusal === GITHUB_PAT_NEEDS_APP_REFUSAL)
-        return {
-          kind: 'failed_precondition',
-          code: codes.noCredential ?? codes.notAuthenticated,
-          message: legacySecretNeedsAppMessage('github-pat'),
-          retry: { kind: 'after_refresh', resource: 'github-credential' },
-        };
-      if (codes.noCredential && refusal === 'absent')
+    case 'not_authenticated':
+      if (codes.noCredential && refusedForAbsentCredential(error))
         return {
           kind: 'failed_precondition',
           code: codes.noCredential,
@@ -59,7 +59,6 @@ function payloadFor(
         message: 'No GitHub credential is configured, or GitHub rejected it.',
         retry: { kind: 'after_refresh', resource: 'github-credential' },
       };
-    }
     case 'not_found':
       return {
         kind: 'not_found',
@@ -136,6 +135,11 @@ function payloadFor(
   }
 }
 
+/**
+ * The canonical error for a failure of the request handle. The host's own
+ * error stays the runtime cause, so in-process projections rethrow it; the
+ * canonical message never carries a URL, path or provider text.
+ */
 export function gitHubFailure(
   error: unknown,
   codes: GitHubFailureCodes,
@@ -156,6 +160,10 @@ export function gitHubFailure(
   );
 }
 
+/**
+ * {@link gitHubFailure} for a keyed instruction: a request a retry may
+ * repeat is retried with the same idempotency key.
+ */
 export function keyedGitHubFailure(
   error: unknown,
   codes: GitHubFailureCodes,
@@ -175,6 +183,11 @@ export function keyedGitHubFailure(
   );
 }
 
+/**
+ * Opaque continuations authenticated with a per-process key: a cursor names
+ * a position for exactly the params (and snapshot) it was minted for, and
+ * becomes invalid on restart, as a listing continuation may.
+ */
 export function createContinuations(): {
   mint(position: string, binding: string): string;
   read(cursor: string, binding: string): string | null;

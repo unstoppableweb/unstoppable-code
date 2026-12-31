@@ -8,11 +8,22 @@ import {
 import { posix, win32 } from 'node:path';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 
+/*
+ * Shell lookups every host that starts Windows shells shares: Electron main,
+ * desktop-shared and the core daemon, which may not import either (CAN-5091).
+ */
+
 type FileExists = (filePath: string) => boolean;
 
+/**
+ * The first executable named `name` in `pathEnv`'s absolute directories,
+ * resolved through links. Windows tries each `PATHEXT` extension when the
+ * name has none, and needs no execute bit.
+ */
 export function findExecutableOnPath(
   name: string,
   options: {
+    /** Anything but `win32` searches as POSIX. */
     readonly os: PlatformOperatingSystem | null;
     readonly pathEnv: string;
     readonly pathExt?: string;

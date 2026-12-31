@@ -115,6 +115,10 @@ function sameStatus(
   );
 }
 
+/**
+ * Watches the daemon telemetry sync engine, confirms stalls, records app
+ * diagnostics, and composes `pausedReason` onto every published status.
+ */
 export class DaemonTelemetrySyncPauseMonitor {
   private readonly deps: TelemetrySyncPauseMonitorDeps;
   private readonly now: () => number;

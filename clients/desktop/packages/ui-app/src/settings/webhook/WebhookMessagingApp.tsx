@@ -91,6 +91,19 @@ import {
   webhookRevokeTitle,
 } from './webhook-copy';
 
+// ---------------------------------------------------------------------------
+// Message webhooks in Settings → Connections → Webhooks (CAN-9006, moved out
+// of Messaging apps by personal webhook workflows), shared by desktop and
+// web. Manage tokens, Create, the token shown once and Revoke are dialogs. A
+// created token's value lives only in the shown-once dialog's state and is
+// dropped when it closes. Where the webhook isn't offered (its flag is off)
+// it has no rows.
+// On a desktop, this computer is always a choice in Create, set up for
+// agents or not: choosing it runs the setup every channel shares (listening
+// for the webhook, Allow incoming, and a prompt-free pairing for agents) and
+// waits for it before the token is made, as Connect Slack does.
+// ---------------------------------------------------------------------------
+
 type Dialog =
   | { readonly kind: 'none' }
   | { readonly kind: 'manage' }
@@ -132,6 +145,7 @@ function listedComputerOptions(
     });
 }
 
+/** The desktop's own computer first, else the first online one. */
 function defaultComputer(
   options: readonly MessagingComputerOption[],
   computers: readonly WebhookTokenComputer[],
@@ -240,6 +254,7 @@ function CreateTokenDialog({
 }: {
   readonly controller: WebhookTokensController;
   readonly computers: readonly WebhookTokenComputer[];
+  /** `setUp`: this computer was set up for the webhook just now. */
   readonly onCreated: (
     name: string,
     secret: string,
@@ -252,6 +267,7 @@ function CreateTokenDialog({
   const nameId = useId();
   const brand = useSettingsBrand();
   const thisComputer = useMessagingThisComputer();
+  // On a desktop, this computer first, even before it is set up for agents.
   const options = withThisComputerOption(
     listedComputerOptions(computers, thisComputer.deviceId),
     thisComputer,
@@ -272,6 +288,10 @@ function CreateTokenDialog({
   };
   const busy = preparing || controller.creating;
   const canCreate = name.trim() !== '' && remoteId !== null;
+  /**
+   * This computer is set up for agents first, and the token made only once
+   * it is ready; any other computer is used as it is.
+   */
   const createFor = async (tokenName: string, value: string): Promise<void> => {
     const wanted = attempts.begin();
     setRefusal(null);
@@ -286,6 +306,7 @@ function CreateTokenDialog({
       ),
       thisComputer,
     ).finally(() => setPreparing(false));
+    // Closed while this computer was being set up: make no token.
     if (!wanted()) return;
     if (!target.ok) {
       setRefusal(
@@ -467,6 +488,8 @@ function TokenCreatedDialog({
           </Surface>
         </FormField>
         <FormField label={WEBHOOK_EXAMPLE_LABEL}>
+          {/* The example names the token only as `cwh_…`, so it is
+              public text. */}
           <CodeBlock
             size="xs"
             wrap="anywhere"
@@ -481,15 +504,20 @@ function TokenCreatedDialog({
   );
 }
 
+/** What the message webhook contributes to the Webhooks section. */
 export interface MessageWebhooksPart {
+  /** False where the message webhook isn't offered (its flag is off). */
   readonly offered: boolean;
   readonly loading: boolean;
+  /** The parent row and its token rows. */
   readonly rows: ReactNode;
   readonly overlays: ReactNode;
 }
 
 export interface MessageWebhooksProps {
+  /** The signed-in session user; a change drops pending work and reloads. */
   readonly userId: string;
+  /** Whether the page offers the message webhook (its flag is on). */
   readonly offered: boolean;
   readonly children: (part: MessageWebhooksPart) => ReactNode;
 }
@@ -501,6 +529,13 @@ const NOT_OFFERED: MessageWebhooksPart = {
   overlays: null,
 };
 
+/**
+ * Message webhooks in Settings → Connections → Webhooks: the parent row (the
+ * messaging mark, what it does, Add) and one compact child row per token,
+ * each with Manage. Add opens Create token over the page; Manage opens the
+ * token list with Revoke. Message tokens still message the Orchestrator and
+ * nothing else.
+ */
 export function MessageWebhooks({
   userId,
   offered,
@@ -533,6 +568,9 @@ function OfferedMessageWebhooks({
     thisComputer.deviceId !== null &&
     computer.deviceId !== undefined &&
     computer.deviceId === thisComputer.deviceId;
+  // Desktop only: whether this computer listens for webhook messages, and
+  // the one control that changes it. A token for this computer turns it on,
+  // and revoking its last token here turns it off.
   const changeListening = (listening: boolean): Promise<void> => {
     const { setListening } = thisComputer;
     if (setListening === undefined) return Promise.resolve();
@@ -566,6 +604,7 @@ function OfferedMessageWebhooks({
           computers={computers}
           onCreated={(name, secret, remoteId, setUp) => {
             setDialog({ kind: 'created', name, secret });
+            // The setup already turned listening on for the webhook.
             if (setUp) return;
             const computer = computers.find(
               (each) => each.remoteId === remoteId,

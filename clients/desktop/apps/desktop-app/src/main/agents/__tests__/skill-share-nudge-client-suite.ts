@@ -2,6 +2,17 @@ import { CanopyClientError } from '@canopy/core-client';
 import { commitSuggestionsGate } from '../../lib/suggestions-gate';
 import { createSkillShareNudgeClient } from '../skill-share-nudge-state';
 
+/*
+ * CAN-9911: Electron main's skill share nudge client over a fake core-daemon
+ * session. While share suggestions are off it fails closed in process, before
+ * the daemon acknowledges the gate. Every call first brings the daemon to
+ * main's gate revision with a reset, so a nudge from before an opt-out the
+ * daemon missed never survives it, and a restarted daemon that refuses as
+ * unconfigured gets the gate again. An ended events stream empties the
+ * read-only mirror. Folded into this golden (jest budget full): the same
+ * fail-closed-on-outage contract.
+ */
+
 const ORIGIN = { projectId: 'p1', worktreeId: 'w1', chatId: 'c1' };
 const SKILL = { kind: 'skill', sourceId: 'local', name: 'deploy' } as const;
 const CONFIGURE = 'core.catalog.skillShareNudge.configure';
@@ -89,6 +100,7 @@ export function registerSkillShareNudgeClientSuite(): void {
     it('fails closed while off and resets a daemon that missed a gate change', async () => {
       gate(true);
       const first = fakeDaemon();
+      // The session's client follows the adopted connection, like main's.
       let current = first;
       const hooks: { issue?: (lease: unknown, client: object) => void } = {};
       const nudges = createSkillShareNudgeClient(
@@ -122,6 +134,7 @@ export function registerSkillShareNudgeClientSuite(): void {
       nudges.subscribe((origin) => changed.push(origin));
       const live = (): boolean => true;
       await nudges.recordUse(ORIGIN, SKILL, live);
+      // The first configure resets an earlier main's nudges, before any use.
       expect(names(first)).toEqual(['configure', 'recordUse']);
       expect(first.sent[0]?.params).toEqual({ allowed: true, reset: true });
       first.push({ pendingOrigins: [ORIGIN], changed: ORIGIN });
@@ -129,6 +142,8 @@ export function registerSkillShareNudgeClientSuite(): void {
       expect(nudges.hasPending(ORIGIN)).toBe(true);
       expect(changed).toEqual([ORIGIN]);
 
+      // Off and on again while the daemon is unreachable: nothing shows and
+      // nothing is sent while off.
       first.failing = true;
       gate(false);
       await settle();
@@ -143,10 +158,13 @@ export function registerSkillShareNudgeClientSuite(): void {
       ).resolves.toBe(false);
       await nudges.recordUse(ORIGIN, SKILL, live);
       expect(first.sent.length).toBe(sentWhileOff);
+      // The session ends while the daemon is unreachable: the clear waits.
       nudges.clear(ORIGIN, live);
       gate(true);
       await settle();
 
+      // A new connection never saw the opt-out: the mirror is not trusted,
+      // and the next call resets the daemon before it reads.
       const second = fakeDaemon();
       current = second;
       hooks.issue?.({}, second);
@@ -156,11 +174,14 @@ export function registerSkillShareNudgeClientSuite(): void {
       expect(names(second)).toEqual(['configure', 'clear', 'getPending']);
       expect(second.sent[0]?.params).toEqual({ allowed: true, reset: true });
 
+      // A restarted daemon refuses as unconfigured: main passes the gate
+      // again and the use is sent once more.
       second.sent.length = 0;
       second.unconfigured = true;
       await nudges.recordUse(ORIGIN, SKILL, (): boolean => true);
       expect(names(second)).toEqual(['recordUse', 'configure', 'recordUse']);
 
+      // An ended stream empties the mirror and tells the chat's windows.
       second.push({ pendingOrigins: [ORIGIN], changed: ORIGIN });
       await settle();
       expect(nudges.hasPending(ORIGIN)).toBe(true);
@@ -169,6 +190,7 @@ export function registerSkillShareNudgeClientSuite(): void {
       await settle();
       expect(nudges.hasPending(ORIGIN)).toBe(false);
       expect(changed).toEqual([ORIGIN]);
+      // The next call reopens it, and the mirror follows the daemon again.
       await nudges.getPending(ORIGIN, 1);
       second.push({ pendingOrigins: [ORIGIN], changed: ORIGIN });
       await settle();

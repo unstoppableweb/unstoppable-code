@@ -1,3 +1,7 @@
+/**
+ * Applies partial Orchestrator settings patches for desktop and Remote
+ * Control. Both clients read the settings view through the daemon route.
+ */
 import { broadcastPreferencesSynced } from '../lib/preferences-broadcast';
 import {
   IPC_CHANNELS,
@@ -64,11 +68,17 @@ function isRemoteControlAppAdvisorProjectAgentAccess(
   });
 }
 
+/** Whether the `bots` Labs experiment is on (lazy: the gate loads Labs). */
 async function botsExperimentEnabled(): Promise<boolean> {
   const { isBotsExperimentEnabled } = await import('../bots/gate');
   return isBotsExperimentEnabled();
 }
 
+/**
+ * Save a partial settings patch through the desktop's canonical stores. An
+ * invalid patch is refused whole before any store is written; both desktop
+ * windows hear the change, as after the native preferences save.
+ */
 export async function applyAppAdvisorSettingsPatch(
   payload: unknown,
   surfaces: Pick<
@@ -128,6 +138,9 @@ export async function applyAppAdvisorSettingsPatch(
       error: `Invalid ${ORCHESTRATOR_LABEL} settings.`,
     };
   }
+  // With Bots on the model and thinking level are the Default Bot model's
+  // (BOTS-26). A model the catalog cannot place is refused before any store
+  // is written, rather than filed under the wrong provider.
   const model = typeof payload.model === 'string' ? payload.model : undefined;
   const thinkingLevel = isAppAdvisorThinkingLevel(payload.thinkingLevel)
     ? payload.thinkingLevel
@@ -149,6 +162,7 @@ export async function applyAppAdvisorSettingsPatch(
       code: 'invalid_payload',
       error: "Couldn't save this model.",
     };
+  // Refuse conflicts before writing preferences or retention.
   let instructionsRevision: string | undefined;
   if (instructionDraft !== undefined) {
     try {
@@ -182,6 +196,9 @@ export async function applyAppAdvisorSettingsPatch(
       : {}),
   };
   if (Object.keys(preferencePatch).length > 0 || defaultBotPatch) {
+    // Apply the access cache inside the serialized commit, in the same
+    // order as the desktop preferences save. The Default Bot map is built
+    // from the latest stored one, so another window's change survives.
     const saved = await updatePreferencesFile(
       (latest) => ({
         ...preferencePatch,
@@ -194,6 +211,8 @@ export async function applyAppAdvisorSettingsPatch(
             )
         : undefined,
     );
+    // Keep both desktop windows in sync with a settings change made remotely,
+    // matching the native preferences-save broadcast.
     broadcastPreferencesSynced(saved, projectPreferencesForRuntime);
     trackDetachedWork(() =>
       refreshCatalogAgentDefaults(

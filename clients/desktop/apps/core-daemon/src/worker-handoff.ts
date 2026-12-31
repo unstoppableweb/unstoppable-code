@@ -1,14 +1,22 @@
 import type { Readable } from 'node:stream';
 
+/** The one stdout line a worker writes, once its endpoint is bound. */
 export const DAEMON_WORKER_READY = 'canopy-daemon-worker-v1 ready\n';
+/** Bounds the handoff a supervising core writes to the worker's stdin. */
 const DAEMON_WORKER_HANDOFF_LIMIT = 4 * 1024;
 
+/**
+ * The private handoff from the supervising core: where to listen and the
+ * binding's handshake material. Never argv or environment.
+ */
 export interface DaemonWorkerHandoff {
   readonly version: 1;
   readonly endpointName: string;
+  /** 64 lowercase hex digits each. */
   readonly secret: string;
   readonly dataRootHash: string;
   readonly authorityId: string;
+  /** The core's build brand Cowork folder name, so both resolve scopes alike. */
   readonly coworkManagedDirName: string;
 }
 
@@ -76,6 +84,7 @@ export function encodeDaemonWorkerHandoff(
   return `${JSON.stringify(parsed)}\n`;
 }
 
+/** Reads the core's one-line handoff from `stream`, which the core then closes. */
 export async function readDaemonWorkerHandoff(
   stream: Readable,
 ): Promise<DaemonWorkerHandoff> {

@@ -26,13 +26,21 @@ import {
 } from './w5-maintenance-records';
 
 export type W5HostCohortRefusal =
+  /** Registration: a live or unprovable maintenance record. */
   | 'maintenance-held'
+  /** Registration: the private runtime directory is unavailable. */
   | 'runtime-unavailable'
+  /** Backstop: this process runs read-only because it could not register. */
   | 'cohort-unavailable'
+  /** Registration: this process holds maintenance for a root. */
   | 'maintenance-process'
+  /** Backstop under tests: a shared W5 write before registration. */
   | 'unregistered-writer'
+  /** Maintenance: a member is live or unprovable. */
   | 'host-active'
+  /** Maintenance: an earlier record or the member list is unprovable. */
   | 'cohort-ambiguous'
+  /** Maintenance: this host has no qualified maintenance exclusion. */
   | 'platform-unsupported';
 
 const MESSAGES: Record<W5HostCohortRefusal, string> = {
@@ -54,7 +62,9 @@ const MESSAGES: Record<W5HostCohortRefusal, string> = {
 export class W5HostCohortRefusedError extends Error {
   constructor(
     readonly reason: W5HostCohortRefusal,
+    /** The failure behind a `runtime-unavailable` refusal. */
     readonly underlying?: unknown,
+    /** Set when only filesystem write access stopped registration. */
     readonly unwritable?: W5HostCohortUnwritable,
   ) {
     super(MESSAGES[reason]);
@@ -62,11 +72,13 @@ export class W5HostCohortRefusedError extends Error {
   }
 }
 
+/** The path a sandboxed or read-only process could not create or write. */
 export interface W5HostCohortUnwritable {
   readonly path: string;
   readonly code: 'EACCES' | 'EPERM' | 'EROFS';
 }
 
+/** Platform supervision's `inspectProcess`, as a plain function. */
 export type W5ProcessInspector = (
   pid: number,
   signal?: AbortSignal,
@@ -88,6 +100,10 @@ function isWindows(): boolean {
 
 let hostInspector: Promise<W5ProcessInspector> | undefined;
 
+/**
+ * Loaded only when a maintenance record exists, which is rare, keeping
+ * core-platform and `ps` off the startup path.
+ */
 function inspectorFor(
   inspect?: W5ProcessInspector,
 ): Promise<W5ProcessInspector> {
@@ -110,6 +126,7 @@ function inspectorFor(
   return hostInspector;
 }
 
+/** Bounded read of a private record; `null` when absent. */
 async function readRecord(path: string): Promise<string | null> {
   try {
     const stat = await lstat(path);
@@ -129,6 +146,7 @@ async function unlinkIfPresent(path: string): Promise<void> {
   }
 }
 
+/** A complete file appears atomically, never replacing one (`EEXIST`). */
 async function publishExclusive(target: string, text: string): Promise<void> {
   const temporary = join(
     dirname(target),
@@ -182,21 +200,34 @@ async function maintenanceLiveness(
 }
 
 export interface W5MaintenanceExclusionOptions {
+  /** Canonical root whose private runtime directory the caller verified. */
   readonly dataRoot: string;
   readonly inspect: W5ProcessInspector;
+  /** Proves `runtime/hosts` private, ACLs included. */
   readonly secureFiles: Pick<PlatformSecureFileServices, 'permissions'>;
   readonly owner: { readonly pid: number; readonly startIdentity: string };
+  /** Offline migration only: coordination plus repeated native cold snapshots. */
   readonly offlineMigration?: () => Promise<void>;
+  /**
+   * Windows daemon recovery only (CAN-10396): the caller holds the startup
+   * claim and EXCLUSIVE root presence. The record still serializes against
+   * migration's. Builds before v1.22.0, which shipped root presence, are not
+   * detected (accepted for CAN-10396).
+   */
   readonly windowsFence?: 'root-presence';
   readonly signal?: AbortSignal;
+  /** Trusted bootstrap only: this process has no running W5 worker yet. */
   readonly allowCurrentHost?: boolean;
 }
 
 export interface W5MaintenanceExclusion {
+  /** True while the record still names this exclusion's token. */
   isHeld(): Promise<boolean>;
+  /** Removes the record if it still names this token; I/O failures throw. */
   release(): Promise<void>;
 }
 
+/** Only claim holders write the record, so a departed one may be replaced. */
 async function publishMaintenanceRecord(
   runtime: string,
   text: string,
@@ -223,6 +254,7 @@ async function publishMaintenanceRecord(
   }
 }
 
+/** Prunes proven-departed members; true while any other member may live. */
 async function anyMemberMayLive(
   hosts: string,
   options: W5MaintenanceExclusionOptions,
@@ -233,6 +265,7 @@ async function anyMemberMayLive(
   } catch (error) {
     if (errorCode(error) !== 'ENOENT') throw error;
   }
+  // A list another user could edit proves nothing about its members.
   const listed = entries.filter((name) => !name.startsWith('.'));
   if (listed.length === 0) return false;
   const permission = await options.secureFiles.permissions({
@@ -244,6 +277,7 @@ async function anyMemberMayLive(
   if (permission.state !== 'private')
     throw new W5HostCohortRefusedError('cohort-ambiguous');
   let blocked = false;
+  // Dot names are staging files or OS metadata, never members.
   for (const name of listed) {
     const path = join(hosts, name);
     const text = MEMBER.test(name) ? await readRecord(path) : '';
@@ -264,6 +298,10 @@ async function anyMemberMayLive(
   return blocked;
 }
 
+/**
+ * Call only while holding the startup claim. Never waits. On refusal the
+ * record is already withdrawn; the caller releases the claim.
+ */
 export async function acquireW5MaintenanceExclusion(
   options: W5MaintenanceExclusionOptions,
 ): Promise<W5MaintenanceExclusion> {
@@ -288,6 +326,7 @@ export async function acquireW5MaintenanceExclusion(
     );
   }
   const isHeld = (): Promise<boolean> => names().catch(() => false);
+  // Unlike isHeld, an unreadable record fails the release.
   async function release(): Promise<void> {
     if (await names()) await unlink(recordPath);
   }
@@ -305,6 +344,7 @@ export async function acquireW5MaintenanceExclusion(
     if (!(await isHeld()))
       throw new W5HostCohortRefusedError('cohort-ambiguous');
   } catch (error) {
+    // A record this process cannot remove stays live until it exits.
     await release().catch(() => undefined);
     throw error;
   }

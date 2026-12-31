@@ -1,3 +1,6 @@
+// User-facing text for the account proxy settings (CAN-4019). Main returns
+// error codes only, so every sentence the user reads lives here.
+
 import { subscriptionLabelForPlanType } from '@canopy/protocol/telemetry';
 import {
   accountProxyAccountsForHarness,
@@ -7,25 +10,23 @@ import type {
   AccountProxyAccount,
   AccountProxyErrorCode,
   AccountProxyLimit,
-  AccountProxyRoutingStrategy,
   AccountProxyStatus,
 } from '@canopy/desktop-shared/types/account-proxy';
 
+/** The proxy's Providers row subtitle, and its dialog's. */
 export const ACCOUNT_PROXY_PAGE_DESCRIPTION =
   'Run agents on several accounts through CLIProxyAPI.';
 
+/**
+ * The name of the proxy's Settings page. Copy that points the user to the
+ * page uses it; copy about the proxy itself says "account proxy".
+ */
 export const ACCOUNT_PROXY_SETTINGS_TITLE = 'Multi-account proxy';
 
+/** What Automatic uses for a Claude chat that can also use its Claude login. */
 export const ACCOUNT_PROXY_AUTOMATIC_DEFAULT = 'Default: multi-account proxy';
 
-export const ACCOUNT_PROXY_ROUTING_STRATEGY_LABELS: Readonly<
-  Record<AccountProxyRoutingStrategy, string>
-> = {
-  'round-robin': 'Round robin',
-  'weighted-round-robin': 'Weighted round robin',
-  'fill-first': 'Fill first',
-};
-
+/** Marks an account, or its limits, as reached through the account proxy. */
 export const ACCOUNT_PROXY_VIA_LABEL = 'Via account proxy';
 
 const PROVIDER_LABELS: Readonly<Record<string, string>> = {
@@ -49,6 +50,7 @@ export function accountProxyProviderLabel(provider: string): string {
   );
 }
 
+/** The subscription name when known, `API key` for config keys. */
 export function accountProxyPlanLabel(account: AccountProxyAccount): string {
   if (account.source === 'api-key') return 'API key';
   if (account.provider === 'claude' || account.provider === 'codex') {
@@ -82,10 +84,15 @@ export function accountProxyClock(at: number): string {
       });
 }
 
+/**
+ * One line under an account: plan, then limits or why it can't be used.
+ * `withLimits: false` leaves the limits to a usage view shown beside it.
+ */
 export function accountProxyAccountDescription(
   account: AccountProxyAccount,
   options: {
     readonly withLimits?: boolean;
+    /** This device can sign the account in again (shows a Sign in button). */
     readonly signInHere?: boolean;
   } = {},
 ): string {
@@ -106,6 +113,7 @@ export function accountProxyAccountDescription(
     case 'pending':
       return `${plan} · Finishing login on the server.`;
     case 'sign-in-required':
+      // The proxy also flags revoked or reused tokens, so not "expired".
       return options.signInHere
         ? "This login can't be renewed. Log in again to use this account."
         : "This login can't be renewed. Log in again on the server to use this account.";
@@ -122,6 +130,7 @@ export function accountProxyAccountDescription(
   }
 }
 
+/** A short state beside an account: its plan, or why it can't serve now. */
 export function accountProxyAccountState(account: AccountProxyAccount): string {
   switch (account.status) {
     case 'disabled':
@@ -142,6 +151,10 @@ export function accountProxyAccountState(account: AccountProxyAccount): string {
   }
 }
 
+/**
+ * Why no account proxy account can be shown for a harness whose work the
+ * proxy serves, or null when its accounts can be listed.
+ */
 export function accountProxyPoolNotice(
   status: AccountProxyStatus | null,
   harness: AccountProxyHarness,
@@ -156,6 +169,7 @@ export function accountProxyPoolNotice(
   return null;
 }
 
+/** Where an error belongs on the setup form. */
 export type AccountProxyErrorField = 'url' | 'key' | 'connection';
 
 export function accountProxyErrorField(

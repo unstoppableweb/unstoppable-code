@@ -4,6 +4,10 @@ import {
   PASSWORD_MIN_LENGTH,
 } from '@canopy/protocol/settings/account';
 
+// Copy for the in-app account screen (CAN-10018). Wording matches the web
+// login page's email steps and two-factor page where the same step exists, so
+// the two surfaces read the same (docs/ux-writing.md).
+
 export const ACCOUNT_SIGN_IN_LOG_IN = 'Log in';
 export const ACCOUNT_SIGN_IN_PASSWORD_HINT = `Use at least ${PASSWORD_MIN_LENGTH} characters.`;
 export const ACCOUNT_SIGN_IN_SIGNUP_NEXT =
@@ -28,6 +32,10 @@ function waitCopy(seconds: number | undefined): string {
   return `Try again in ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}.`;
 }
 
+/**
+ * Local copy for a server refusal. Never renders server text. `null` means
+ * the outcome needs no message (the person backed out at the provider).
+ */
 export function accountSignInErrorCopy(
   error: DesktopSignInErrorCode,
   retryAfterSeconds?: number,

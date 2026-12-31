@@ -11,18 +11,29 @@ import { watcherFiredPresentation } from './WatcherFiredTitle';
 
 export interface QueuedWatcherRowProps {
   readonly watcherFired: ChatWatcherFiredInfo;
+  /** The queued message's text; its readable part goes in the details. */
   readonly text: string;
   readonly reason?: string;
   readonly waitingReason?: QueuedMessageWaitingReason;
   readonly onCancel?: () => void;
+  /** The message is being handed to the agent: Clear is disabled. */
   readonly pending?: boolean;
   readonly cancelLabel?: string;
+  /** The host's Steer, Interrupt, Retry and Run now strip. */
   readonly footer?: ReactNode;
+  /** Replaces the Queued status, such as an input delivery's “Sending…”. */
   readonly status?: ReactNode;
+  /** Replaces Clear at the row's end with the host's own controls. */
   readonly actions?: ReactNode;
   readonly dataTestId?: string;
 }
 
+/**
+ * A fired watcher's message waiting behind the running turn. It is the same
+ * quiet row as the wake it becomes (chat-blocks.md, Watchers), saying “Will
+ * wake” with a Queued status, instead of an info bubble. Clear sits at the
+ * row's end on hover; the host's queue actions keep their place below.
+ */
 export const QueuedWatcherRow = memo(function QueuedWatcherRow({
   watcherFired,
   text,

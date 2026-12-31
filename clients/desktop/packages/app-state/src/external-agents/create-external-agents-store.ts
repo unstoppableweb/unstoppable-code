@@ -112,6 +112,7 @@ export interface ExternalAgentState {
     readonly expiry: ExternalAgentExpiryChange;
     readonly confirmation?: ExternalAgentConfirmationChange;
     readonly textContentCompatibility?: boolean;
+    /** Omitted keeps the label; null removes it. */
     readonly label?: string | null;
   }) => Promise<boolean>;
   readonly pause: () => Promise<boolean>;

@@ -1,4 +1,24 @@
 #!/usr/bin/env node
+/**
+ * Remote Control workload runner (CAN-7754). Canonical documentation:
+ * docs/desktop-app-performance.md, "Remote Control workload".
+ *
+ *   pnpm run perf:desktop:remote-control [options]
+ *
+ * --scenarios <a,b>      streaming-chat, large-transcript, busy-terminal (all)
+ * --repeat <n>           samples per scenario and side (7)
+ * --candidate-root <dir> checkout to measure (this checkout)
+ * --baseline-root <dir>  also measure this checkout, interleaved per sample
+ * --order abba|alternate who goes first in each interleaved sample (abba)
+ * --compare <artifact>   judge the candidate against a saved artifact's
+ *                        candidate samples (not matched; for a quick look)
+ * --runtime electron|node  run the computers under Electron's Node (electron)
+ * --out <file>           artifact path (.performance/remote-control/<time>.json)
+ *
+ * Every sample is a fresh process with fresh workers. Exit status: 0 when
+ * every sample drained, 1 when one did not or a verdict regressed, 2 on a
+ * usage or setup error.
+ */
 import { execFileSync, spawn } from 'node:child_process';
 import {
   mkdirSync,
@@ -21,8 +41,14 @@ const repoRoot = path.resolve(here, '../../../../..');
 const SAMPLE_ENTRY = path.join(here, 'sample.mjs');
 export const ARTIFACT_SCHEMA = 'canopy-remote-control-workload/v1';
 const MAX_REPEAT = 100;
+/** A sample takes under a minute; its drains alone may wait two. */
 const SAMPLE_TIMEOUT_MS = 5 * 60_000;
 
+/**
+ * Metrics in the artifact. `judged` metrics decide verdicts; the rest are
+ * reported. Floors are the smallest change worth calling a regression, on
+ * top of the comparator's 5% (see verdicts.mjs).
+ */
 const SIDE_METRICS = [
   {
     key: 'event_loop_delay.p99_ms',
@@ -138,6 +164,7 @@ const METRICS = Object.freeze([
   })),
 ]);
 
+/** One sample's flat metrics; null where the scenario has no such sample. */
 function flattenSample(result) {
   const metrics = {};
   for (const metric of METRICS) {
@@ -278,6 +305,7 @@ function runSampleProcess(command, config) {
     child.stderr.on('data', (chunk) => {
       stderr += chunk;
     });
+    // A sample that stops making progress is killed and recorded invalid.
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -319,6 +347,7 @@ function sideOrder(sides, index, order) {
   return flipped ? [...sides].reverse() : sides;
 }
 
+/** Per side and scenario: every metric's samples and their summary. */
 function summarizeSamples(samples) {
   const summary = {};
   for (const sample of samples) {
@@ -342,11 +371,13 @@ function summarizeSamples(samples) {
   return summary;
 }
 
+/** Judges each scenario's candidate samples against the baseline samples. */
 function compareSummaries(baseline, candidate, scenarios) {
   const verdicts = {};
   for (const scenario of scenarios) {
     const baselineMetrics = baseline?.[scenario];
     const candidateMetrics = candidate?.[scenario];
+    // A side with no valid sample cannot be compared; that fails the run.
     if (!baselineMetrics || !candidateMetrics) {
       verdicts[scenario] = {
         verdict: 'invalid',
@@ -425,6 +456,10 @@ function printSummary(summary, verdicts) {
   }
 }
 
+/**
+ * Reads and checks a `--compare` artifact before any sample runs: it must
+ * hold valid candidate samples for every requested scenario.
+ */
 function loadComparison(file, scenarios) {
   let saved;
   try {
@@ -437,6 +472,7 @@ function loadComparison(file, scenarios) {
       `${file} is not a ${ARTIFACT_SCHEMA} artifact with candidate samples`,
     );
   }
+  // Every requested scenario needs samples for at least one judged metric.
   const missing = scenarios.filter((scenario) => {
     const metrics = saved.summary.candidate[scenario];
     return !METRICS.some(
@@ -449,6 +485,7 @@ function loadComparison(file, scenarios) {
   if (missing.length > 0) {
     usage(`${file} has no valid samples for ${missing.join(', ')}`);
   }
+  // Samples of another workload are not comparable with this one.
   if (saved.workloadVersion !== WORKLOAD_VERSION) {
     usage(
       `${file} was recorded with workload version ${String(saved.workloadVersion)}, not ${String(WORKLOAD_VERSION)}`,
@@ -500,6 +537,7 @@ async function main() {
   }
   sides.push({ name: 'candidate', ...gitState(options.candidateRoot) });
 
+  // A fresh private directory, so nothing else can plant a worker bundle.
   const bundleRoot = mkdtempSync(
     path.join(os.tmpdir(), 'canopy-remote-workload-'),
   );
@@ -559,6 +597,8 @@ async function main() {
               seed: 0x7754 + index,
             });
           } catch (error) {
+            // An invalid sample stays in the artifact as evidence, out of
+            // the summaries and verdicts, and fails the run.
             failed = true;
             artifact.samples.push({
               ...record,

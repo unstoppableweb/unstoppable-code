@@ -1,3 +1,12 @@
+// ---------------------------------------------------------------------------
+// Per-collection editor used by `PipelinePluginCollectionsSection`.
+//
+// Renders a single `PipelinePluginCollection` as a collapsible card containing
+// an annotated `UnifiedTable`: matched defaults are badged on the local row,
+// unmatched defaults appear as synthetic rows, and bundles/extras are
+// toggleable normally.
+// ---------------------------------------------------------------------------
+
 import { useMemo, useState, type JSX } from 'react';
 import { UnifiedTable } from '@/components/shared/UnifiedTable';
 import { useUnifiedTableData } from '@/hooks/useUnifiedTableData';
@@ -94,7 +103,11 @@ export function PipelinePluginCollectionEditor({
     onChange(next);
   }
 
-  function handleView(): void {}
+  function handleView(): void {
+    // The pipeline-collection editor doesn't render detail modals — the global
+    // skills/plugins/bundles tabs already do that. Leave as a no-op so the
+    // table still has a valid `onView` handler.
+  }
 
   return (
     <Disclosure

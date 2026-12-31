@@ -37,24 +37,37 @@ import {
 import { primaryWindowFocus } from '../../lib/window-focus-recency';
 import { getUiAutomationWindowWebPreferences } from '../../lib/ui-automation-window';
 
+/** The paired computer a window shows. */
 export interface RemoteWindowHost {
   deviceId: string;
   name: string;
   platform: DevicePlatform;
 }
 
+/** Window-side effects on the controlling computer. */
 export interface RemoteControlWindows {
+  /** Opens or focuses the window that shows a paired computer. */
   open(host: RemoteWindowHost): void;
   close(deviceId: string): void;
   focusLocal(): void;
+  /** `surface` absent: every window that shows the computer. */
   deliverPush(
     deviceId: string,
     channel: string,
     args: unknown[],
     surface?: RemoteSurface,
   ): void;
+  /** Reloads a computer's windows after its session was re-established. */
   reload(deviceId: string): void;
+  /**
+   * A computer's session ended: settles its pending path pickers as
+   * cancelled and drops every reveal it left waiting for the person.
+   */
   endSession?(deviceId: string): void;
+  /**
+   * Shows, creates hidden, or hides the App Advisor window for a computer
+   * whose window is open.
+   */
   appAdvisorWindow(
     deviceId: string,
     params: AppAdvisorWindowParams,
@@ -69,31 +82,44 @@ export interface RemoteControlWindows {
 export interface RemoteWindowsOptions {
   preloadPath: string;
   title: (host: RemoteWindowHost, surface: RemoteSurface) => string;
+  /** Shared main-window chrome (title bar style, background, zoom). */
   baseWindowOptions: () => BrowserWindowConstructorOptions;
   loadRenderer: (
     window: BrowserWindow,
     surface: RemoteSurface,
   ) => Promise<void>;
   getMainWindow: () => BrowserWindow | null;
+  /** Shows this computer's main window, recreating it when it was closed. */
   showLocalWindow: () => void;
   isAllowedNavigation: (url: string) => boolean;
   onClosed: (deviceId: string) => void;
+  /** A computer's App Advisor window opened, closed, or changed focus. */
   onAppAdvisorStateChanged: (
     deviceId: string,
     state: AppAdvisorWindowStateParams,
   ) => void;
-  keepHidden: () => boolean;
-  isQuitting: () => boolean;
-  onWindowCreated: (window: BrowserWindow) => void;
-  openLink: (deviceId: string, url: string) => void;
+  /** Whether automation keeps windows hidden (E2E and headless runs). */
+  keepHidden?: () => boolean;
+  /** Whether the app is quitting, when closing must not be turned into hiding. */
+  isQuitting?: () => boolean;
+  /** Called with each window right after it is created. */
+  onWindowCreated?: (window: BrowserWindow) => void;
+  /**
+   * Opens a link the window navigated to or opened outside the app; defaults
+   * to this computer's browser. Remote web preview sends the paired
+   * computer's localhost links to its preview dock instead (CAN-8744).
+   */
+  openLink?: (deviceId: string, url: string) => void;
 }
 
 interface AppAdvisorWindowRecord {
   window: BrowserWindow;
+  /** Its page subscribed to pushes; until then they are held. */
   ready: boolean;
   held: Array<{ channel: string; args: unknown[] }>;
 }
 
+/** Pushes held for an App Advisor window still loading, oldest dropped. */
 const MAX_HELD_PUSHES = 2_000;
 
 interface PendingPicker {
@@ -107,6 +133,11 @@ export function remoteWindowPartition(deviceId: string): string {
   return `persist:canopy-remote-${deviceId}`;
 }
 
+/**
+ * A partition starts with Electron's permissive defaults. Match the main
+ * window: microphone only (voice dictation runs on this computer), and only
+ * where the app supports it.
+ */
 function restrictRemoteWindowPermissions(window: BrowserWindow): void {
   window.webContents.session.setPermissionRequestHandler(
     (_webContents, permission, callback, details) => {
@@ -118,6 +149,8 @@ function restrictRemoteWindowPermissions(window: BrowserWindow): void {
           permission === 'media' &&
           mediaTypes.length > 0 &&
           mediaTypes.every((type) => type === 'audio') &&
+          // Linux has no system microphone permission behind this one, so
+          // only the window's own page may ask, not a frame inside it.
           (platform !== 'linux' || details.isMainFrame),
       );
     },
@@ -129,9 +162,16 @@ export function openExternalIfSafe(url: string): void {
     if (SAFE_EXTERNAL_PROTOCOLS.has(new URL(url).protocol)) {
       void shell.openExternal(url).catch(() => undefined);
     }
-  } catch {}
+  } catch {
+    // Malformed URL — do not open.
+  }
 }
 
+/**
+ * Windows on this computer that show a paired computer. Each runs the normal
+ * renderer with the remote-routing preload; this class delivers that
+ * computer's pushes to it and shows pickers for its file dialogs.
+ */
 export class RemoteMachineWindows implements RemoteControlWindows {
   private readonly windows = new Map<string, BrowserWindow>();
   private readonly hosts = new Map<string, RemoteWindowHost>();
@@ -143,6 +183,7 @@ export class RemoteMachineWindows implements RemoteControlWindows {
 
   constructor(private readonly options: RemoteWindowsOptions) {}
 
+  /** The computer and window behind a sender, if it shows one. */
   surfaceForSender(
     sender: WebContents,
   ): { deviceId: string; surface: RemoteSurface } | null {
@@ -166,6 +207,11 @@ export class RemoteMachineWindows implements RemoteControlWindows {
     return this.surfaceForSender(sender)?.deviceId ?? null;
   }
 
+  /**
+   * Who `sender` is for the preview guard, if it is any remote window. Every
+   * remote surface shares the remote preload, so each one is reported; only
+   * a main window hosts preview tabs.
+   */
   previewSender(sender: WebContents): RemotePreviewSender | null {
     const surface = this.surfaceForSender(sender);
     return surface === null
@@ -176,11 +222,13 @@ export class RemoteMachineWindows implements RemoteControlWindows {
         };
   }
 
+  /** The open window that shows `deviceId`, if any. */
   windowFor(deviceId: string): BrowserWindow | null {
     const window = this.windows.get(deviceId);
     return window && !window.isDestroyed() ? window : null;
   }
 
+  /** Open windows, oldest first. */
   liveWindows(): BrowserWindow[] {
     return Array.from(this.windows.values()).filter(
       (window) => !window.isDestroyed(),
@@ -190,15 +238,19 @@ export class RemoteMachineWindows implements RemoteControlWindows {
   open(host: RemoteWindowHost): void {
     const existing = this.windows.get(host.deviceId);
     if (existing && !existing.isDestroyed()) {
-      if (!this.options.keepHidden()) revealWindow(existing);
+      if (this.options.keepHidden?.() !== true) revealWindow(existing);
       return;
     }
     this.hosts.set(host.deviceId, host);
     const window = this.createWindow(host, 'main');
     this.windows.set(host.deviceId, window);
     primaryWindowFocus.track(window);
+    // Shown at first paint, as before, unless automation keeps windows
+    // hidden. Its native background is visible only in the strip a live
+    // resize exposes, and it follows the paired computer's theme color as
+    // soon as this window's renderer publishes it.
     window.once('ready-to-show', () => {
-      if (!this.options.keepHidden()) revealWindow(window);
+      if (this.options.keepHidden?.() !== true) revealWindow(window);
     });
     window.on('closed', () => {
       cancelDeferredPresentation(window);
@@ -210,6 +262,7 @@ export class RemoteMachineWindows implements RemoteControlWindows {
         this.pickers.delete(requestId);
         picker.resolve(null);
       }
+      // App Advisor shows the same computer; it goes with its window.
       const appAdvisor = this.appAdvisorWindows.get(host.deviceId);
       this.appAdvisorWindows.delete(host.deviceId);
       if (appAdvisor && !appAdvisor.window.isDestroyed()) {
@@ -220,6 +273,10 @@ export class RemoteMachineWindows implements RemoteControlWindows {
     void this.options.loadRenderer(window, 'main').catch(() => undefined);
   }
 
+  /**
+   * App Advisor for a paired computer runs in its own window, like this
+   * computer's App Advisor, and hides rather than closes.
+   */
   appAdvisorWindow(
     deviceId: string,
     params: AppAdvisorWindowParams,
@@ -232,7 +289,7 @@ export class RemoteMachineWindows implements RemoteControlWindows {
       );
     }
     if (params.action === 'focus_main') {
-      if (!this.options.keepHidden()) {
+      if (this.options.keepHidden?.() !== true) {
         revealWindow(main, { stillWanted: this.sameSession(deviceId) });
       }
       return Promise.resolve(this.appAdvisorState(deviceId));
@@ -240,6 +297,7 @@ export class RemoteMachineWindows implements RemoteControlWindows {
     const existing = this.appAdvisorWindows.get(deviceId);
     if (params.action === 'close') {
       if (existing && !existing.window.isDestroyed()) {
+        // A close wins over an open still waiting for the person to return.
         cancelDeferredPresentation(existing.window);
         existing.window.hide();
       }
@@ -249,7 +307,9 @@ export class RemoteMachineWindows implements RemoteControlWindows {
       existing && !existing.window.isDestroyed()
         ? existing
         : this.createAppAdvisorWindow(host);
-    if (params.action === 'open' && !this.options.keepHidden()) {
+    if (params.action === 'open' && this.options.keepHidden?.() !== true) {
+      // A paired computer's agent can ask for this window: while the person
+      // is in another app it waits for them, as this computer's does.
       revealWindow(record.window, {
         focus: params.background !== true && params.focus !== false,
         stillWanted: this.sameSession(deviceId),
@@ -258,6 +318,11 @@ export class RemoteMachineWindows implements RemoteControlWindows {
     return Promise.resolve(this.appAdvisorState(deviceId));
   }
 
+  /**
+   * The App Advisor window's page subscribed; held pushes go through. Its
+   * state is reported again: after a reconnect the other computer starts
+   * from a closed window, while this one may still be showing.
+   */
   markAppAdvisorReady(deviceId: string): void {
     const record = this.appAdvisorWindows.get(deviceId);
     if (!record || record.window.isDestroyed()) return;
@@ -275,6 +340,8 @@ export class RemoteMachineWindows implements RemoteControlWindows {
   private appAdvisorState(deviceId: string): AppAdvisorWindowStateParams {
     const window = this.appAdvisorWindows.get(deviceId)?.window;
     if (!window || window.isDestroyed()) return { open: false, focused: false };
+    // An open waiting for the person counts as open, so a toggle closes it;
+    // a minimized one does not, so a toggle opens (restores) it.
     return {
       open:
         window.isVisible() ||
@@ -302,7 +369,7 @@ export class RemoteMachineWindows implements RemoteControlWindows {
     window.on('blur', report);
     window.on('close', (event) => {
       cancelDeferredPresentation(window);
-      if (this.options.isQuitting()) return;
+      if (this.options.isQuitting?.() === true) return;
       const main = this.windows.get(host.deviceId);
       if (!main || main.isDestroyed()) return;
       event.preventDefault();
@@ -318,6 +385,10 @@ export class RemoteMachineWindows implements RemoteControlWindows {
         });
       }
     });
+    // A reload subscribes again; hold pushes until it says it is ready.
+    // `did-navigate` fires only once a main-frame, cross-document navigation
+    // commits, so an iframe load or a navigation the guard cancels keeps the
+    // page that already said it is ready.
     window.webContents.on('did-navigate', () => {
       record.ready = false;
     });
@@ -333,6 +404,8 @@ export class RemoteMachineWindows implements RemoteControlWindows {
   ): BrowserWindow {
     const base = this.options.baseWindowOptions();
     const mainBounds = this.options.getMainWindow()?.getBounds();
+    // App Advisor shows the same paired computer as its main window, so it
+    // starts on that window's native background, the paired computer's theme.
     const pairedMain =
       surface === 'app-advisor' ? this.windows.get(host.deviceId) : undefined;
     const window = new BrowserWindow({
@@ -356,6 +429,9 @@ export class RemoteMachineWindows implements RemoteControlWindows {
         preload: this.options.preloadPath,
         sandbox: false,
         contextIsolation: true,
+        // Each paired computer gets its own storage, so renderer state kept in
+        // localStorage or IndexedDB never mixes with this computer's windows
+        // or another computer's.
         partition: remoteWindowPartition(host.deviceId),
         additionalArguments: [
           encodeRemoteWindowArgument({
@@ -368,8 +444,10 @@ export class RemoteMachineWindows implements RemoteControlWindows {
       },
     });
     restrictRemoteWindowPermissions(window);
-    const openLink = (url: string): void =>
-      this.options.openLink(host.deviceId, url);
+    const openLink = (url: string): void => {
+      if (this.options.openLink) this.options.openLink(host.deviceId, url);
+      else openExternalIfSafe(url);
+    };
     window.webContents.setWindowOpenHandler((details) => {
       openLink(details.url);
       return { action: 'deny' };
@@ -380,7 +458,7 @@ export class RemoteMachineWindows implements RemoteControlWindows {
       openLink(url);
     });
     window.on('page-title-updated', (event) => event.preventDefault());
-    this.options.onWindowCreated(window);
+    this.options.onWindowCreated?.(window);
     return window;
   }
 
@@ -428,10 +506,16 @@ export class RemoteMachineWindows implements RemoteControlWindows {
     );
   }
 
+  /** Bumped when a computer's session ends; waiting reveals compare it. */
   private readonly sessionEpochs = new Map<string, number>();
 
+  /** One check per window shared by its pickers' waiting reveals. */
   private readonly pickerChecks = new WeakMap<BrowserWindow, () => boolean>();
 
+  /**
+   * A picker reveal's check: this computer still has a picker open and the
+   * window still shows it. Shared, so many pending pickers add one entry.
+   */
   private pickerCheck(deviceId: string, window: BrowserWindow): () => boolean {
     const cached = this.pickerChecks.get(window);
     if (cached) return cached;
@@ -444,11 +528,13 @@ export class RemoteMachineWindows implements RemoteControlWindows {
     return check;
   }
 
+  /** One check per computer and session, shared by its waiting reveals. */
   private readonly sessionChecks = new Map<
     string,
     { epoch: number; check: () => boolean }
   >();
 
+  /** A waiting reveal's check: the computer's session has not ended since. */
   private sameSession(deviceId: string): () => boolean {
     const epoch = this.sessionEpochs.get(deviceId) ?? 0;
     const cached = this.sessionChecks.get(deviceId);
@@ -464,6 +550,8 @@ export class RemoteMachineWindows implements RemoteControlWindows {
       deviceId,
       (this.sessionEpochs.get(deviceId) ?? 0) + 1,
     );
+    // The session's own reveals expire through their session check; a
+    // window the person opened here keeps its waiting first show.
     this.cancelPickers(deviceId);
   }
 
@@ -476,6 +564,7 @@ export class RemoteMachineWindows implements RemoteControlWindows {
   }
 
   reload(deviceId: string): void {
+    // The reloaded page forgets its pickers.
     this.cancelPickers(deviceId);
     const window = this.windows.get(deviceId);
     if (window && !window.isDestroyed()) window.webContents.reload();
@@ -502,6 +591,9 @@ export class RemoteMachineWindows implements RemoteControlWindows {
     if (!window || window.isDestroyed()) {
       return { canceled: true, filePaths: [] };
     }
+    // Picking several files means attaching them: they come from this
+    // computer's disk and are copied over. Anything else (a folder, an
+    // executable, one document) is a path on the other computer.
     if (params.properties.includes('multiSelections')) {
       const result = await dialog.showOpenDialog(window, {
         title: params.title,
@@ -527,9 +619,13 @@ export class RemoteMachineWindows implements RemoteControlWindows {
         IPC_CHANNELS.remoteControlPathPickerRequest,
         request,
       );
-      if (this.options.keepHidden()) return;
+      // Waits for the person while they are in another app, and only for
+      // as long as this picker is still open (a session that ends drops it).
+      if (this.options.keepHidden?.() === true) return;
       revealWindow(window, { stillWanted: this.pickerCheck(deviceId, window) });
     });
+    // A resolved picker's waiting reveal expires through its check above,
+    // leaving any newer request for this window in place.
     return path === null
       ? { canceled: true, filePaths: [] }
       : { canceled: false, filePaths: [path] };

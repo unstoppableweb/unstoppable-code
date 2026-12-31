@@ -12,10 +12,15 @@ import {
   subagentStatusInk,
 } from '../common/SubagentStatusGlyph';
 
+/** Props for the non-interactive canvas/list card that represents one task. */
 export interface SubagentNodeCardProps {
+  /** The normalized subagent represented by this card. */
   readonly node: SubagentNode;
+  /** Whether the inspector currently describes this task. */
   readonly selected?: boolean;
+  /** Whether workspace and change metadata is available on this surface. */
   readonly showWorkspaceDetails?: boolean;
+  /** Optional, already-authorized worktree totals. */
   readonly changeTotals?: SubagentChangeTotals;
 }
 
@@ -23,6 +28,7 @@ function cardShell(selected: boolean): string {
   return `flex h-full w-full min-w-0 flex-col justify-center gap-1 rounded-lg border bg-card px-2.5 py-1.5 text-left ${selected ? 'border-line-accent ring-2 ring-line-accent/30' : ''}`;
 }
 
+/** Pure display for a task card. Clicks belong to the diagram wrapper. */
 export const SubagentNodeCard = memo(function SubagentNodeCard({
   node,
   selected = false,

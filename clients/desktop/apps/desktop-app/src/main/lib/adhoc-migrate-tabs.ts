@@ -1,16 +1,5 @@
-import {
-  type CopiedChatTab,
-  stripPendingBind,
-} from './remote-turn-pending-bind';
+import { stripPendingBind } from './remote-turn-pending-bind';
 import { randomUUID } from 'node:crypto';
-import {
-  adhocArtifactCarry,
-  adhocCopySource,
-  changedAdhocCopies,
-  isUnchangedAdhocCopy,
-  markAdhocCopy,
-  replacedEditableChat,
-} from '@canopy/core-runtime/node/chat/state/lib/adhoc-migration';
 import {
   captureWorktreeKeys,
   runWithCapturedWorktreeKeys,
@@ -25,7 +14,8 @@ import {
   type ChatTabsFile,
   type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
-import { forkCodexThreadForNewChat } from '../canopy-runtime/daemon-codex-thread-fork-route';
+import { forkCodexThreadByIdViaOneShot } from '@canopy/core-runtime/node/agent/providers/codex';
+import { normalizeAgentArtifactCarryByTurn } from '@canopy/desktop-shared/lib/agent-artifacts';
 import { prepareOpenCodeVisibleFork } from '@canopy/desktop-shared/lib/opencode-fork-context';
 import {
   codexSpeedFastMode,
@@ -33,9 +23,9 @@ import {
   readCodexSpeedRecord,
   withCodexSpeed,
 } from '@canopy/execution-engine/lib/codex-speed';
-import type { AdhocCopyRemoval } from '../services/chat-state-v2-backend';
 import { readChatTabsFile } from './chat-tabs-reader';
 import { getChatStateService } from '../services/chat-state-service';
+import { resolveWorktreeCwd } from './resolve-worktree';
 import { readWorkspaceWorktrees } from './workspace-persistence';
 
 interface AdhocMigrateTabsDependencies {
@@ -45,24 +35,13 @@ interface AdhocMigrateTabsDependencies {
     worktreeId: string,
     update: (current: ChatTabsFile) => ChatTabsFile,
   ) => Promise<ChatTabsFile>;
-  replaceTabs: (
-    projectId: string,
-    worktreeId: string,
-    tabsFile: ChatTabsFile,
-    change: {
-      expectedRevision?: number;
-      protectAdhocCopies: AdhocCopyRemoval;
-      changedTabIds: string[];
-      removedTabIds: string[];
-      activeTabId?: string;
-    },
-  ) => Promise<ChatTabsFile>;
   copyTabs: (
     request: ChatAdhocMigrateTabsRequest,
     data: ChatTabsFile,
     sourceChatIds: Readonly<Record<string, string>>,
   ) => Promise<void>;
-  forkCodexThread: typeof forkCodexThreadForNewChat;
+  resolveCwd: typeof resolveWorktreeCwd;
+  forkCodexThread: typeof forkCodexThreadByIdViaOneShot;
   nextId: () => string;
   now: () => Date;
 }
@@ -73,12 +52,6 @@ const DEFAULT_DEPENDENCIES: AdhocMigrateTabsDependencies = {
     getChatStateService().updateCompatibilityTabs(
       { projectId, worktreeId },
       update,
-    ),
-  replaceTabs: async (projectId, worktreeId, tabsFile, change) =>
-    getChatStateService().replaceCompatibilityTabs(
-      { projectId, worktreeId },
-      tabsFile,
-      change,
     ),
   copyTabs: async (request, data, sourceChatIds) =>
     getChatStateService().copyStorageChats(
@@ -94,7 +67,8 @@ const DEFAULT_DEPENDENCIES: AdhocMigrateTabsDependencies = {
       { version: 1, archived: [] },
       sourceChatIds,
     ),
-  forkCodexThread: forkCodexThreadForNewChat,
+  resolveCwd: resolveWorktreeCwd,
+  forkCodexThread: forkCodexThreadByIdViaOneShot,
   nextId: () => `chat-${randomUUID()}`,
   now: () => new Date(),
 };
@@ -109,6 +83,7 @@ function rewriteFilePathForMigration(
     if (filePath === fromRoot) {
       return toRoot;
     }
+    // Match on a path boundary so `foo/bar` does not match `foo/barbaz`.
     if (
       filePath.startsWith(fromRoot) &&
       (filePath[fromRoot.length] === '/' || filePath[fromRoot.length] === '\\')
@@ -152,6 +127,7 @@ function buildFileTabTitle(
   return filePath;
 }
 
+/** Relabel file tabs to the shortest path suffix unique among siblings. */
 function relabelPersistedFileTabs(
   tabs: readonly PersistedChatTab[],
 ): PersistedChatTab[] {
@@ -171,6 +147,13 @@ function relabelPersistedFileTabs(
   });
 }
 
+/**
+ * Model settings a migrated chat keeps: its exact requested Codex speed (the
+ * deprecated `codexFastModeEnabled` alias folds into `modelConfig.speed` with
+ * speed-first precedence) and the Codex speed a non-Codex chat retained. A
+ * chat with no recorded speed keeps inheriting the provider default rather
+ * than gaining an explicit Regular choice.
+ */
 function migratedModelSettings(
   source: PersistedChatTab,
   providerType: AgentProviderType | undefined,
@@ -197,14 +180,20 @@ function migratedModelSettings(
   };
 }
 
+/**
+ * Clone a canonical chat tab for placement in the ad-hoc destination. Mirrors
+ * the pre-cutover renderer clone policy: carries transcript and configuration
+ * plus `adhocMigrationSource` identity, drops delivery/sharing/archive/
+ * attention lifecycle, keeps Claude session continuity (forked on next send),
+ * and leaves the Codex thread to an explicit fork.
+ */
 export function cloneChatTabForMigration(
   source: PersistedChatTab,
   id: string,
   createdAt: string,
   request: ChatAdhocMigrateTabsRequest,
   selectedRepoId: string | undefined,
-  streamVersion?: string,
-): CopiedChatTab {
+): PersistedChatTab {
   const providerType =
     source.providerType ??
     (source.model ? getProviderForModel(source.model) : 'claude');
@@ -214,7 +203,16 @@ export function cloneChatTabForMigration(
   const forkAnchorMessageId = source.transcript
     ? source.transcript.lastMessageId
     : messages[messages.length - 1]?.id;
-  const agentArtifactCarryByTurn = adhocArtifactCarry(source);
+  const agentArtifactCarryByTurn = normalizeAgentArtifactCarryByTurn(
+    source.agentArtifactCarryByTurn,
+    source.transcript
+      ? undefined
+      : new Set(
+          messages
+            .filter((message) => message.role === 'user')
+            .map((message) => message.id),
+        ),
+  );
   const cloned: PersistedChatTab = {
     id,
     title: source.title,
@@ -242,12 +240,13 @@ export function cloneChatTabForMigration(
         ? { modelContext: 'fresh' }
         : {}),
     },
-    adhocMigrationSource: adhocCopySource(
-      request.sourceWorkspaceId,
-      request.sourceWorktreeId,
-      source,
-      streamVersion,
-    ),
+    adhocMigrationSource: {
+      projectId: request.sourceWorkspaceId,
+      worktreeId: request.sourceWorktreeId,
+      tabId: source.id,
+    },
+    // A chat another computer drives stays its until a turn of this
+    // computer's own starts in the copy (CAN-8335).
     ...(source.remoteTurnLatch !== undefined
       ? { remoteTurnLatch: source.remoteTurnLatch }
       : {}),
@@ -282,6 +281,8 @@ export function cloneChatTabForMigration(
       ? { latestRevisionNumber: source.latestRevisionNumber }
       : {}),
     ...(selectedRepoId ? { selectedRepoId } : {}),
+    // The source's unsent notes describe the source checkout; only the new
+    // address travels with the migrated chat.
     pendingSystemInstructions: withChatAddressChangedInstruction(
       undefined,
       agentChatAddress(
@@ -297,155 +298,18 @@ export function cloneChatTabForMigration(
     ),
   };
   if (providerType === 'opencode') prepareOpenCodeVisibleFork(cloned);
+  // Fields are listed one by one, but a pending bind never travels (CAN-8423).
   return stripPendingBind(cloned);
 }
 
-function migrationSourceKey(tab: PersistedChatTab): string | null {
-  if (tab.kind === 'file' || !tab.adhocMigrationSource) return null;
-  return `${tab.adhocMigrationSource.projectId}/${tab.adhocMigrationSource.worktreeId}/${tab.adhocMigrationSource.tabId}`;
-}
-
-function copiesOf(
-  destination: readonly PersistedChatTab[],
-  migrated: readonly PersistedChatTab[],
-  changed: ReadonlySet<string>,
-): { current: Map<string, string>; older: PersistedChatTab[] } {
-  const lastMessageIds = new Map(
-    migrated.map((tab) => [
-      migrationSourceKey(tab),
-      tab.forkedFrom?.atMessageId,
-    ]),
-  );
-  const current = new Map<string, string>();
-  const older: PersistedChatTab[] = [];
-  for (const tab of destination) {
-    const key = migrationSourceKey(tab);
-    if (key === null || !lastMessageIds.has(key)) continue;
-    const lastMessageId = lastMessageIds.get(key);
-    if (
-      !changed.has(tab.id) &&
-      (tab.forkedFrom === undefined ||
-        lastMessageId === undefined ||
-        tab.forkedFrom.atMessageId === lastMessageId)
-    )
-      current.set(key, tab.id);
-    else older.push(tab);
-  }
-  return { current, older };
-}
-
-function supersededCopyIds(
-  file: ChatTabsFile,
-  protectedCopies: ReadonlySet<string>,
-  migrated: readonly PersistedChatTab[],
-  changed: ReadonlySet<string>,
-): Map<string, string> {
-  const { current, older } = copiesOf(file.tabs, migrated, changed);
-  const replacements = new Map<string, string>();
-  for (const tab of older) {
-    const replacement = current.get(migrationSourceKey(tab) ?? '');
-    if (
-      replacement !== undefined &&
-      isUnchangedAdhocCopy(tab, file, protectedCopies)
-    )
-      replacements.set(tab.id, replacement);
-  }
-  return replacements;
-}
-
-async function removeTabs(
-  deps: Pick<AdhocMigrateTabsDependencies, 'readTabs' | 'replaceTabs'>,
-  request: ChatAdhocMigrateTabsRequest,
-  undo: boolean,
-  pick: (
-    file: ChatTabsFile,
-    protectedCopies: ReadonlySet<string>,
-  ) => ReadonlyMap<string, string | undefined>,
-): Promise<ChatTabsFile> {
-  const {
-    destinationWorkspaceId: projectId,
-    destinationWorktreeId: worktreeId,
-  } = request;
-  const removal = {
-    source: {
-      projectId: request.sourceWorkspaceId,
-      worktreeId: request.sourceWorktreeId,
-    },
-    undo,
-  };
-  const protectedCopies = new Set<string>();
-  const latest = await deps.readTabs(projectId, worktreeId, {
-    adhocMigration: { protectedCopies, removal },
-  });
-  const replacements = pick(latest, protectedCopies);
-  const removedTabIds = [...replacements.keys()];
-  if (removedTabIds.length === 0) return latest;
-  const kept = latest.tabs.filter(({ id }) => !removedTabIds.includes(id));
-  const tabs = relabelPersistedFileTabs(kept);
-  const activeTabId = kept.some(({ id }) => id === latest.activeTabId)
-    ? latest.activeTabId
-    : (replacements.get(latest.activeTabId) ?? kept[0]?.id);
-  const remembered = latest.lastActiveEditableChatId;
-  const lastActiveEditableChatId =
-    remembered && replacements.has(remembered)
-      ? replacedEditableChat(remembered, replacements, kept)
-      : remembered;
-  return deps.replaceTabs(
-    projectId,
-    worktreeId,
-    {
-      ...latest,
-      tabs,
-      activeTabId: activeTabId ?? '',
-      lastActiveEditableChatId,
-    },
-    {
-      expectedRevision: latest.revision,
-      protectAdhocCopies: removal,
-      changedTabIds: tabs
-        .filter((tab, index) => tab !== kept[index])
-        .map(({ id }) => id),
-      removedTabIds,
-      ...(activeTabId === undefined ? {} : { activeTabId }),
-    },
-  );
-}
-
-export async function undoAdhocMigrateWorktreeTabs(
-  request: ChatAdhocMigrateTabsRequest,
-  undoTabIds: readonly string[],
-  dependencies: Partial<AdhocMigrateTabsDependencies> = {},
-): Promise<readonly string[]> {
-  const fromSource = ({
-    adhocMigrationSource: from,
-    kind,
-  }: PersistedChatTab): boolean =>
-    kind !== 'file' &&
-    from?.projectId === request.sourceWorkspaceId &&
-    from.worktreeId === request.sourceWorktreeId;
-  const remaining = await removeTabs(
-    { ...DEFAULT_DEPENDENCIES, ...dependencies },
-    request,
-    true,
-    (file, protectedCopies) => {
-      const { tabs } = file;
-      const isUnusedCopy = (tab: PersistedChatTab): boolean =>
-        isUnchangedAdhocCopy(tab, file, protectedCopies);
-      const removed = [
-        ...tabs
-          .filter(fromSource)
-          .filter(isUnusedCopy)
-          .map(({ id }) => id),
-        ...tabs
-          .filter(({ kind, id }) => kind === 'file' && undoTabIds.includes(id))
-          .map(({ id }) => id),
-      ];
-      return new Map(removed.map((id) => [id, undefined]));
-    },
-  );
-  return remaining.tabs.filter(fromSource).map(({ id }) => id);
-}
-
+/**
+ * Migrate the canonical tabs of a source worktree into an ad-hoc multi-repo
+ * workspace destination. Main owns the whole durable mutation: clone with
+ * `adhocMigrationSource` identity, remap repos, rewrite file-tab paths, fork
+ * Codex threads, merge without clobbering existing destination tabs, and
+ * commit through the chat state service. Re-running the same migration is
+ * idempotent (`adhocMigrationSource`/file-path dedupe).
+ */
 export async function adhocMigrateWorktreeTabs(
   request: ChatAdhocMigrateTabsRequest,
   dependencies: Partial<AdhocMigrateTabsDependencies> = {},
@@ -467,6 +331,7 @@ export async function adhocMigrateWorktreeTabs(
           joined.worktreeId === request.sourceWorktreeId
         ? joined.sourceKeys
         : undefined;
+  // Never take storage keys from the renderer's migration payload.
   const capturedSource =
     sourceKeys?.workspaceId === request.sourceWorkspaceId &&
     sourceKeys.worktreeId === request.sourceWorktreeId
@@ -487,19 +352,9 @@ async function migrateWorktreeTabs(
   dependencies: Partial<AdhocMigrateTabsDependencies>,
 ): Promise<ChatAdhocMigrateTabsResponse> {
   const deps = { ...DEFAULT_DEPENDENCIES, ...dependencies };
-  const sourceStreams = new Map<string, string>();
   const source = await deps.readTabs(
     request.sourceWorkspaceId,
     request.sourceWorktreeId,
-    {
-      adhocMigration: {
-        sourceStreams,
-        destination: {
-          projectId: request.destinationWorkspaceId,
-          worktreeId: request.destinationWorktreeId,
-        },
-      },
-    },
   );
   if (source.tabs.length === 0) {
     return { migratedTabIds: [] };
@@ -520,6 +375,8 @@ async function migrateWorktreeTabs(
   )
     throw new PrimaryChatProtectedError('move');
 
+  // Defensive longest-fromRoot-first sort; the combine backend already
+  // guarantees this ordering.
   const rewrites = [...request.filePathRewrites].sort(
     (a, b) => b.fromRoot.length - a.fromRoot.length,
   );
@@ -545,6 +402,7 @@ async function migrateWorktreeTabs(
         id: deps.nextId(),
         filePath: nextPath,
         description: nextPath,
+        // Relabelled to the unique suffix among destination siblings below.
         title: nextPath,
         messages: [],
       };
@@ -554,6 +412,8 @@ async function migrateWorktreeTabs(
       continue;
     }
 
+    // Root-scoped single-repo chats map to the moved child repo, not the
+    // destination workspace root; the backend marks that case explicitly.
     const remappedSelectedRepoId =
       sourceTab.selectedRepoId !== undefined
         ? (request.selectedRepoIdRewrites[sourceTab.selectedRepoId] ??
@@ -565,7 +425,6 @@ async function migrateWorktreeTabs(
       createdAt,
       request,
       remappedSelectedRepoId,
-      sourceStreams.get(sourceTab.id),
     );
     idMap.set(sourceTab.id, cloned.id);
     migratedTabs.push(cloned);
@@ -579,6 +438,9 @@ async function migrateWorktreeTabs(
     }
   }
 
+  // Merge into any existing destination state instead of replacing it. The
+  // join-existing flow runs this migration twice into the same destination,
+  // so dedupe by id, file path, and adhoc-migration identity.
   const destination = await deps.readTabs(
     request.destinationWorkspaceId,
     request.destinationWorktreeId,
@@ -589,42 +451,32 @@ async function migrateWorktreeTabs(
       tab.kind === 'file' && tab.filePath ? [tab.filePath] : [],
     ),
   );
-  const changed = changedAdhocCopies(
-    {
-      projectId: request.sourceWorkspaceId,
-      worktreeId: request.sourceWorktreeId,
-    },
-    source.tabs,
-    destination.tabs,
-    sourceStreams,
+  const existingMigrationSources = new Set(
+    destination.tabs.flatMap((tab) =>
+      tab.kind !== 'file' && tab.adhocMigrationSource
+        ? [
+            `${tab.adhocMigrationSource.projectId}/${tab.adhocMigrationSource.worktreeId}/${tab.adhocMigrationSource.tabId}`,
+          ]
+        : [],
+    ),
   );
-  const allMigrated = migratedTabs;
-  const { current: existingMigrationSources, older } = copiesOf(
-    destination.tabs,
-    allMigrated,
-    changed,
-  );
-  const removeSuperseded = async (): Promise<void> => {
-    if (older.length > 0)
-      await removeTabs(deps, request, false, (file, protectedCopies) =>
-        supersededCopyIds(file, protectedCopies, allMigrated, changed),
-      );
-  };
   migratedTabs = migratedTabs.filter((tab) => {
     if (existingTabIds.has(tab.id)) return false;
     if (tab.kind === 'file' && tab.filePath) {
       return !existingFilePaths.has(tab.filePath);
     }
     if (tab.kind !== 'file' && tab.adhocMigrationSource) {
-      return !existingMigrationSources.has(migrationSourceKey(tab) ?? '');
+      const key = `${tab.adhocMigrationSource.projectId}/${tab.adhocMigrationSource.worktreeId}/${tab.adhocMigrationSource.tabId}`;
+      return !existingMigrationSources.has(key);
     }
     return true;
   });
   if (migratedTabs.length === 0) {
-    await removeSuperseded();
     return { migratedTabIds: [] };
   }
 
+  // A migrated Codex tab must not become sendable until its continuation has
+  // either been forked or definitively fallen back to a fresh session.
   const appendedIds = new Set(migratedTabs.map((tab) => tab.id));
   await Promise.all(
     codexForks
@@ -633,17 +485,27 @@ async function migrateWorktreeTabs(
         if (!sourceTab.sdkSessionId) return;
         try {
           tab.sdkSessionId = await deps.forkCodexThread({
+            cwd: deps.resolveCwd(
+              request.destinationWorkspaceId,
+              request.destinationWorktreeId,
+              tab.selectedRepoId,
+            ),
             projectId: request.destinationWorkspaceId,
             worktreeId: request.destinationWorktreeId,
             chatId: tab.id,
-            ...(tab.selectedRepoId
-              ? { selectedRepoId: tab.selectedRepoId }
-              : {}),
             sourceThreadId: sourceTab.sdkSessionId,
+            sourceProjectId: request.sourceWorkspaceId,
+            sourceWorktreeId: request.sourceWorktreeId,
+            sourceChatId: sourceTab.id,
+            ...(tab.pluginSelections
+              ? { pluginSelections: tab.pluginSelections }
+              : {}),
             ...(tab.modelConfig ? { modelConfig: tab.modelConfig } : {}),
             codexFastModeEnabled: tab.codexFastModeEnabled,
           });
         } catch {
+          // The transcript still transfers; the destination starts a fresh
+          // Codex thread on its next turn.
           delete tab.sdkSessionId;
         }
       }),
@@ -652,19 +514,12 @@ async function migrateWorktreeTabs(
   const migratedActiveTabId = source.activeTabId
     ? idMap.get(source.activeTabId)
     : undefined;
-  const copyingTranscripts = source.tabs.some((tab) => tab.transcript);
-  for (const tab of migratedTabs) markAdhocCopy(tab, copyingTranscripts);
-  if (copyingTranscripts) {
+  if (source.tabs.some((tab) => tab.transcript)) {
     const activeTabId =
       destination.activeTabId || migratedActiveTabId || migratedTabs[0].id;
     await deps.copyTabs(
       request,
-      {
-        version: 1,
-        tabs: migratedTabs,
-        activeTabId,
-        lastActiveEditableChatId: destination.lastActiveEditableChatId,
-      },
+      { version: 1, tabs: migratedTabs, activeTabId },
       Object.fromEntries(
         Array.from(idMap.entries())
           .filter(([, to]) => migratedTabs.some((tab) => tab.id === to))
@@ -674,12 +529,8 @@ async function migrateWorktreeTabs(
     await deps.updateTabs(
       request.destinationWorkspaceId,
       request.destinationWorktreeId,
-      (latest) => ({
-        ...latest,
-        tabs: relabelPersistedFileTabs(latest.tabs),
-      }),
+      (latest) => ({ ...latest, tabs: relabelPersistedFileTabs(latest.tabs) }),
     );
-    await removeSuperseded();
     return { migratedTabIds: migratedTabs.map((tab) => tab.id) };
   }
   let committedTabIds: string[] = [];
@@ -687,10 +538,14 @@ async function migrateWorktreeTabs(
     request.destinationWorkspaceId,
     request.destinationWorktreeId,
     (latestDestination) => {
-      const { current: latestSources } = copiesOf(
-        latestDestination.tabs,
-        allMigrated,
-        changed,
+      const latestSources = new Set(
+        latestDestination.tabs.flatMap((tab) =>
+          tab.adhocMigrationSource
+            ? [
+                `${tab.adhocMigrationSource.projectId}/${tab.adhocMigrationSource.worktreeId}/${tab.adhocMigrationSource.tabId}`,
+              ]
+            : [],
+        ),
       );
       const latestFilePaths = new Set(
         latestDestination.tabs.flatMap((tab) =>
@@ -702,7 +557,8 @@ async function migrateWorktreeTabs(
           return !latestFilePaths.has(tab.filePath);
         }
         if (tab.adhocMigrationSource) {
-          return !latestSources.has(migrationSourceKey(tab) ?? '');
+          const sourceKey = `${tab.adhocMigrationSource.projectId}/${tab.adhocMigrationSource.worktreeId}/${tab.adhocMigrationSource.tabId}`;
+          return !latestSources.has(sourceKey);
         }
         return true;
       });
@@ -750,6 +606,5 @@ async function migrateWorktreeTabs(
       };
     },
   );
-  await removeSuperseded();
   return { migratedTabIds: committedTabIds };
 }

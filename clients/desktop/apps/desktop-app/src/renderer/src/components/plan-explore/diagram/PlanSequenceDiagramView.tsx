@@ -50,8 +50,11 @@ import { CloseIcon as AppCatalogCloseIcon } from '@canopy/ui-shared/icons/AppIco
 
 export interface PlanSequenceDiagramProps {
   artifact: PlanDiagramArtifact<ParsedPlanGraph> | undefined;
+  /** Trigger on-demand generation/refresh of the diagrams. */
   onGenerate?: () => void;
+  /** True while a generation run is in flight. */
   isGenerating?: boolean;
+  /** Stage a comment anchored to the selected node. */
   onAddNodeComment?: (input: AddNodeCommentInput) => void;
 }
 
@@ -60,6 +63,7 @@ interface SelectedNode {
   data: PlanFlowNodeData;
 }
 
+/** Custom React Flow node: bold title + muted description, phase/task styling. */
 function PlanFlowNodeView({ data }: NodeProps<PlanFlowNode>): JSX.Element {
   const isPhase = data.kind === 'phase';
   return (
@@ -95,7 +99,7 @@ function PlanFlowNodeView({ data }: NodeProps<PlanFlowNode>): JSX.Element {
         <Badge size="compact" muted={!isPhase}>
           {data.kind}
         </Badge>
-        <span className="min-w-0 truncate text-xs font-medium fg-primary">
+        <span className="min-w-0 truncate text-xs font-semibold fg-primary">
           {data.title}
         </span>
       </div>
@@ -265,10 +269,18 @@ function SelectedNodeDetail({
   );
 }
 
+/** Lowercased searchable text for a plan node. */
 function nodeSearchText(data: PlanFlowNodeData): string {
   return `${data.title} ${data.description} ${data.detail ?? ''}`.toLowerCase();
 }
 
+/**
+ * Renders the persisted parsed-plan sequence diagram as a vertical, clickable
+ * dependency tree. Surfaces loading / updating / error states derived from the
+ * artifact envelope status, and an in-panel detail popover when a node is
+ * clicked. Exposes a `DiagramSearchHandle` so the Explore modal search can
+ * highlight and reveal matching nodes.
+ */
 export const PlanSequenceDiagram = forwardRef<
   DiagramSearchHandle,
   PlanSequenceDiagramProps
@@ -288,6 +300,8 @@ export const PlanSequenceDiagram = forwardRef<
     [data],
   );
 
+  // Keep the latest laid-out nodes and React Flow instance in refs so the
+  // imperative search handle (deps `[]`) always reads fresh values.
   const nodesRef = useRef<PlanFlowNode[]>(baseNodes);
   nodesRef.current = baseNodes;
   const instanceRef = useRef<ReactFlowInstance<
@@ -295,6 +309,7 @@ export const PlanSequenceDiagram = forwardRef<
     PlanFlowEdge
   > | null>(null);
 
+  // Merge the search outline state into node data for rendering.
   const nodes = useMemo<PlanFlowNode[]>(
     () =>
       baseNodes.map((node) => {
@@ -369,6 +384,8 @@ export const PlanSequenceDiagram = forwardRef<
     setSelected(null);
   }, []);
 
+  // Idle: no artifact has ever been generated for this plan, and nothing is in
+  // flight. Offer an explicit Generate action instead of a misleading spinner.
   if (artifact === undefined && !isGenerating) {
     return (
       <div
@@ -397,6 +414,8 @@ export const PlanSequenceDiagram = forwardRef<
     );
   }
 
+  // Loading: actively generating (or optimistically requested) with no prior
+  // data to show.
   if (
     !data &&
     (isGenerating || status === 'pending' || status === 'generating')
@@ -414,6 +433,7 @@ export const PlanSequenceDiagram = forwardRef<
     );
   }
 
+  // Error with no usable prior data.
   if (status === 'error' && !data) {
     return (
       <div
@@ -442,6 +462,7 @@ export const PlanSequenceDiagram = forwardRef<
     );
   }
 
+  // Ready (possibly with an updating/error overlay over existing data).
   if (nodes.length === 0) {
     return (
       <div

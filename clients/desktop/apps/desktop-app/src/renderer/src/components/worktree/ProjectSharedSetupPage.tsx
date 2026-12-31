@@ -11,7 +11,6 @@ import {
   POSTHOG_REPLAY_MASK_CLASS,
 } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
-import { useIssueTrackerOffers } from '@/hooks/useIssueTrackerOffers';
 import {
   createDesktopProjectLocalSetup,
   projectLocalSetupKey,
@@ -19,11 +18,17 @@ import {
 import { ProjectSetupPanel } from '@canopy/ui-app/capability/project-setup/ProjectSetupPanel';
 import { openAuthenticatedCloudPage } from '@/lib/openAuthenticatedCloudPage';
 
+/** Commands in script and hook rows are blocked from session replay. */
 const REPLAY_PRIVACY = {
   blockClassName: POSTHOG_REPLAY_BLOCK_CLASS,
   maskClassName: POSTHOG_REPLAY_MASK_CLASS,
 } as const;
 
+/**
+ * The hosted settings client the shared project setup panel reads and saves
+ * through, when this window has one; main answers its entries through the
+ * web core as the signed-in account (CAN-6239).
+ */
 function useProjectSetupClient(): AccountOrganizationSettingsClient | null {
   const client = useOptionalCanopyClient();
   return client?.capabilities.accountOrganizationSettings === true
@@ -31,6 +36,11 @@ function useProjectSetupClient(): AccountOrganizationSettingsClient | null {
     : null;
 }
 
+/**
+ * Whether project settings show the Shared setup page: only for a project
+ * an organization owns, in a window with the hosted settings client.
+ * Personal projects have no shared setup.
+ */
 export function useShowsProjectSharedSetup(
   owner: WorkspaceOwnerBinding | undefined,
 ): boolean {
@@ -38,6 +48,11 @@ export function useShowsProjectSharedSetup(
   return client !== null && owner?.type === 'organization';
 }
 
+/**
+ * The Shared setup page of an organization project's settings. Its scripts
+ * and hooks come from this checkout (CAN-6239); opening a local `canopy.json`
+ * runs `onClose`, so the file shows.
+ */
 export function ProjectSharedSetupPage({
   workspace,
   onClose,
@@ -57,10 +72,12 @@ export function ProjectSharedSetupPage({
         () => latest.current,
         () => close.current(),
       ),
+    // A new port, and so a new read, only when what it reads changes.
     [key],
   );
+  // Organization Agents install only while organization projects are on
+  // (CAN-6237, phase 10a), so only then does the panel list them.
   const agentsAndPipelinesEnabled = useCanopyOrgProjectsEnabled();
-  const issueTrackerOffers = useIssueTrackerOffers();
   const owner = workspace.owner;
   if (client === null || owner?.type !== 'organization') return null;
   return (
@@ -70,8 +87,9 @@ export function ProjectSharedSetupPage({
       localSetup={localSetup}
       privacy={REPLAY_PRIVACY}
       agentsAndPipelinesEnabled={agentsAndPipelinesEnabled}
+      // The sign-in page only sends its flow's owner on, so it opens in the
+      // browser signed in as this account.
       openSignIn={openAuthenticatedCloudPage}
-      issueTrackerOffers={issueTrackerOffers}
     />
   );
 }

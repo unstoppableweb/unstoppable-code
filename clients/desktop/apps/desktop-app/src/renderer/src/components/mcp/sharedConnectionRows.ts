@@ -7,6 +7,10 @@ type ConnectionStatus = Extract<
   { kind: 'connector' }
 >['status'];
 
+/**
+ * A shared connection's state in the words the Connectors page and project
+ * setup use. A project admin signs it in, so no state asks the person to.
+ */
 const STATUS: Record<
   ConnectionStatus,
   Pick<McpServersSectionItem, 'authStatus' | 'authStatusLabel'>
@@ -23,6 +27,12 @@ const STATUS: Record<
   },
 };
 
+/**
+ * The MCP servers card rows for the project's shared connections (CAN-6246)
+ * a chat loads: each organization-owned connector ref of its effective
+ * selections, named and stated by the workspace's organization layer.
+ * Display only: the hosted proxy serves them, so a row has no action.
+ */
 export function sharedConnectionRows(
   selections: ChatTabPluginSelections | null | undefined,
   view: OrganizationLayerView | null | undefined,

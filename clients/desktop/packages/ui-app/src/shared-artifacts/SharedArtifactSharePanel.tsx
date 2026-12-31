@@ -8,22 +8,11 @@ import {
   type JSX,
   type RefObject,
 } from 'react';
-import {
-  isSharedArtifactsClientError,
-  type SharedArtifactPeopleClient,
-  type SharedArtifactsClient,
-} from '@canopy/app-core';
-import type {
-  AnySharedArtifact,
-  SharedArtifact,
-  SharedArtifactPeople,
-  SharedArtifactPeopleAddResult,
-  SharedArtifactPersonRefusal,
-} from '@canopy/protocol/canopy-core';
+import type { SharedArtifactsClient } from '@canopy/app-core';
+import type { SharedArtifact } from '@canopy/protocol/canopy-core';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import {
   MAX_SHARED_ARTIFACT_TITLE_LENGTH,
-  SHARED_ARTIFACT_MAX_EMAILS_PER_ADD,
   sharedArtifactSharePath,
   type SharedArtifactSource,
 } from '@canopy/protocol/shared-artifacts';
@@ -32,40 +21,23 @@ import { RefreshIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   SharePanel,
   SHARE_PANEL_COPY,
-  SHARE_PEOPLE_COPY,
   personalWorkContext,
   useShareAccessOptions,
   type ShareAccessChoice,
   type ShareAccessKind,
   type ShareAccessUnavailable,
   type SharePanelMenuItem,
-  type SharePanelPeople,
   type SharePanelStopSharing,
-  type SharePeopleAdapter,
-  type SharePeopleResult,
-  type SharePerson,
 } from '../sharing';
 import { useResourceContext } from '../capability/ResourceContext';
 import { RepublishPublicArtifactConfirmDialog } from './RepublishPublicArtifactConfirmDialog';
 import {
-  applyLiveArtifactAccess,
   applySharedArtifactAccess,
   SharedArtifactAccessKeys,
   SharedArtifactAccessPartialError,
   sharedArtifactAccess,
-  type LiveArtifactAccessDraft,
 } from './shared-artifact-access';
-import { noteSharedArtifactPeople } from './shared-artifact-people-presence';
-import { formatArtifactRelativeTime } from './artifacts-gallery-model';
-import {
-  liveArtifactAppState,
-  type LiveArtifactLocalStatus,
-} from './live-artifact-share-state';
-import {
-  LIVE_ARTIFACT_COPY,
-  LIVE_ARTIFACT_OFFLINE_REASON_COPY,
-  SHARED_ARTIFACT_COPY,
-} from './shared-artifact-copy';
+import { SHARED_ARTIFACT_COPY } from './shared-artifact-copy';
 import {
   isSharedArtifactPublicLinkRefusal,
   sharedArtifactFailureNeedsReload,
@@ -88,26 +60,29 @@ const ARTIFACT_ACCESS: readonly ShareAccessKind[] = [
   'public',
 ];
 
-export const LIVE_ARTIFACT_SHARE_ACCESS: readonly ShareAccessKind[] = [
-  'private',
-  ...ARTIFACT_ACCESS,
-];
-
+/** The artifact copy the panel adds to its shared copy (CAN-8226). */
 export const SHARED_ARTIFACT_PANEL_COPY = {
   noun: 'artifact',
+  // A personal account has no organization setting to point at.
   publicNotAllowedInOrganization:
     "Your org doesn't allow public links. Ask an Owner or Admin.",
   publicNotAllowed: SHARED_ARTIFACT_COPY.publicLinkNotAllowed,
   publicNotPermitted: "You can't make this artifact public.",
+  // The work is Personal while an organization is selected (CAN-8225 work
+  // context), so switching organizations wouldn't change it.
   personalWork:
     "This is from your Personal work, so it can't be shared with a team or organization.",
-  justMeCreatorOnly: 'Only the person who created this can choose Just me.',
-  justMeUnknownViewer: "Just me isn't available right now.",
+  // A create can answer an artifact without its link when the publisher
+  // replays an earlier lost create of the same source (CAN-8225).
   publicLinkNotOn: "The public link didn't turn on. Try again.",
+  // A move can take the link off when the new owner disallows it, or the
+  // move drops a link its owner had paused (CAN-8225).
   publicLinkTurnedOff: (organization: string | null): string =>
     organization === null
       ? "Public link turned off: your organization doesn't allow public links."
       : `Public link turned off: ${organization} doesn't allow public links.`,
+  // Stop sharing deletes the published copy, never the person's own file
+  // or visual (CAN-8222 decision 2).
   stopSharingSubject: (source: SharedArtifactSource | undefined): string => {
     switch (source?.type) {
       case 'chatVisual':
@@ -122,144 +97,7 @@ export const SHARED_ARTIFACT_PANEL_COPY = {
   },
 } as const;
 
-export const SHARED_ARTIFACT_PEOPLE_COPY = {
-  description:
-    "They'll get an email with the link, and open it after logging in with that address.",
-  rateLimited: 'Too many invites right now. Try again later.',
-  tryAgain: "Couldn't do that right now. Try again.",
-  self: 'You already have access.',
-  invalid: (emails: readonly string[]): string =>
-    emails.length === 1
-      ? `${emails[0] ?? ''} isn't an email address.`
-      : `${String(emails.length)} entries aren't email addresses.`,
-  outsideOrganization: (
-    emails: readonly string[],
-    organization: string | null,
-  ): string => {
-    const name = organization ?? 'your organization';
-    const who =
-      emails.length === 1
-        ? `${emails[0] ?? ''} is outside ${name}.`
-        : `${String(emails.length)} people are outside ${name}.`;
-    return `${who} Only members can be added while ${name} doesn't allow public links.`;
-  },
-} as const;
-
-export function sharedArtifactPeopleResult({
-  answer,
-  viewerUserId,
-  organizationName,
-}: {
-  readonly answer: SharedArtifactPeople | SharedArtifactPeopleAddResult;
-  readonly viewerUserId: string | undefined;
-  readonly organizationName: string | null;
-}): SharePeopleResult {
-  const people = answer.people.map((person): SharePerson => ({
-    id: person.id,
-    email: person.email,
-    name: person.profile?.name ?? null,
-    image: person.profile?.image ?? null,
-    external: person.profile?.external === true,
-    pending: person.profile === undefined,
-    invitedBy:
-      viewerUserId !== undefined && person.invitedBy.userId === viewerUserId
-        ? null
-        : person.invitedBy.name,
-  }));
-  const refused = 'refused' in answer ? answer.refused : [];
-  const byReason = new Map<SharedArtifactPersonRefusal, string[]>();
-  for (const { email, reason } of refused)
-    byReason.set(reason, [...(byReason.get(reason) ?? []), email]);
-  const sentences = [...byReason].map(([reason, emails]): string => {
-    switch (reason) {
-      case 'limit':
-        return SHARE_PEOPLE_COPY.limit(answer.maxPeople);
-      case 'outsideOrganization':
-        return SHARED_ARTIFACT_PEOPLE_COPY.outsideOrganization(
-          emails,
-          organizationName,
-        );
-      case 'rateLimited':
-        return SHARED_ARTIFACT_PEOPLE_COPY.rateLimited;
-      case 'self':
-        return SHARED_ARTIFACT_PEOPLE_COPY.self;
-      case 'invalid':
-        return SHARED_ARTIFACT_PEOPLE_COPY.invalid(emails);
-    }
-  });
-  return {
-    ok: true,
-    people,
-    maxPeople: answer.maxPeople,
-    canInvite: true,
-    refusal: sentences.length === 0 ? null : sentences.join(' '),
-    retry: refused
-      .filter(
-        ({ reason }) =>
-          reason === 'rateLimited' ||
-          reason === 'invalid' ||
-          reason === 'limit',
-      )
-      .map(({ email }) => email),
-  };
-}
-
-function useSharedArtifactPeople({
-  peopleClient,
-  artifact,
-  viewerUserId,
-}: {
-  readonly peopleClient: SharedArtifactPeopleClient | undefined;
-  readonly artifact: AnySharedArtifact | null;
-  readonly viewerUserId: string | undefined;
-}): SharePanelPeople | undefined {
-  const artifactId = artifact?.id ?? null;
-  const manages = artifact?.permissions.canChangeAudience === true;
-  const organizationName =
-    artifact === null ? null : ownerOrganizationName(artifact);
-  return useMemo((): SharePanelPeople | undefined => {
-    if (peopleClient === undefined || artifactId === null || !manages)
-      return undefined;
-    const read = (
-      answer: SharedArtifactPeople | SharedArtifactPeopleAddResult,
-    ): SharePeopleResult => {
-      noteSharedArtifactPeople(peopleClient, artifactId, answer.people.length);
-      return sharedArtifactPeopleResult({
-        answer,
-        viewerUserId,
-        organizationName,
-      });
-    };
-    const adapter: SharePeopleAdapter = {
-      load: () => peopleClient.list(artifactId).then(read, peopleFailure),
-      add: (emails) =>
-        peopleClient.add({ artifactId, emails }).then(read, peopleFailure),
-      remove: (personId) =>
-        peopleClient.remove({ artifactId, personId }).then(read, peopleFailure),
-    };
-    return {
-      adapter,
-      copy: { description: SHARED_ARTIFACT_PEOPLE_COPY.description },
-      maxPerAdd: SHARED_ARTIFACT_MAX_EMAILS_PER_ADD,
-    };
-  }, [artifactId, manages, organizationName, peopleClient, viewerUserId]);
-}
-
-function peopleFailure(error: unknown): SharePeopleResult {
-  if (!isSharedArtifactsClientError(error)) return { ok: false };
-  switch (error.kind) {
-    case 'capability_unavailable':
-      return { ok: false, unavailable: true };
-    case 'unauthenticated':
-      return { ok: false, message: SHARED_ARTIFACT_COPY.signedOut };
-    case 'unavailable':
-    case 'deadline_exceeded':
-      return { ok: false, message: SHARED_ARTIFACT_PEOPLE_COPY.tryAgain };
-    default:
-      return { ok: false };
-  }
-}
-
+/** A create answered without the public link the person asked for. */
 class SharedArtifactPublicLinkNotOnError extends Error {
   public constructor() {
     super(SHARED_ARTIFACT_PANEL_COPY.publicLinkNotOn);
@@ -271,8 +109,13 @@ function trimmedTitle(title: string): string {
   return title.trim().slice(0, MAX_SHARED_ARTIFACT_TITLE_LENGTH).trim();
 }
 
+/**
+ * Whether the person looking created the artifact. Only an id the host knows
+ * decides it; a host without one (desktop) can say so only for a draft, so a
+ * manager never sees someone else's name labelled as theirs.
+ */
 function isYou(
-  artifact: AnySharedArtifact | null,
+  artifact: SharedArtifact | null,
   viewer: SharedArtifactViewer | undefined,
 ): boolean {
   if (artifact === null) return true;
@@ -281,7 +124,8 @@ function isYou(
   );
 }
 
-function ownerOrganizationName(artifact: AnySharedArtifact): string | null {
+/** The organization an artifact's owner answers to, by name. */
+function ownerOrganizationName(artifact: SharedArtifact): string | null {
   const { owner } = artifact;
   if (owner.type === 'team') return owner.organization.name ?? owner.name;
   if (owner.type === 'organization') return owner.name;
@@ -289,7 +133,7 @@ function ownerOrganizationName(artifact: AnySharedArtifact): string | null {
 }
 
 function publicUnavailable(
-  artifact: AnySharedArtifact | null,
+  artifact: SharedArtifact | null,
 ): string | undefined {
   if (artifact === null) return undefined;
   if (!artifact.permissions.canSetPublic)
@@ -301,6 +145,10 @@ function publicUnavailable(
   return undefined;
 }
 
+/**
+ * "Update artifact" in the ⚙ menu: publishes the source's current content
+ * as a new revision. A public artifact asks first.
+ */
 function useUpdateArtifact({
   artifact,
   draft,
@@ -429,136 +277,47 @@ function useUpdateArtifact({
 }
 
 export interface SharedArtifactSharePanelProps {
-  readonly artifact: AnySharedArtifact | null;
+  /** The artifact, or null for a draft nobody can open yet. */
+  readonly artifact: SharedArtifact | null;
+  /** The source the share started from, when it did. */
   readonly draft?: SharedArtifactDraft;
-  readonly liveDraft?: LiveArtifactAccessDraft;
-  readonly liveStatus?: LiveArtifactLocalStatus | null;
   readonly client: SharedArtifactsClient;
   readonly share: SharedArtifactShareHost;
   readonly viewer?: SharedArtifactViewer;
   readonly absoluteUrl: (path: string) => string;
   readonly copyText: (text: string) => Promise<boolean>;
+  /** Opens the artifact's page outside the panel, for Open. */
   readonly openArtifact?: (artifactId: string) => void;
-  readonly onArtifact: (artifact: AnySharedArtifact) => void;
-  readonly onChanging?: (changing: boolean) => void;
+  readonly onArtifact: (artifact: SharedArtifact) => void;
   readonly onReload: (notice?: string) => void;
   readonly onUnshared: () => void;
   readonly onClose: () => void;
   readonly notice?: string | null;
+  /**
+   * The organization that owns a draft's public link in org work, or null
+   * for Personal work (CAN-8225, `sharedArtifactWorkOrganizationId`).
+   */
   readonly publicLinkOrganizationId?: string | null;
+  /**
+   * The context that owns the work the share started from, when the host
+   * knows it; the selected navigation context otherwise. The audiences follow
+   * it, as the public link's owner does.
+   */
   readonly workContext?: WorkspaceContext;
   readonly anchorRef?: RefObject<HTMLElement | null>;
   readonly ownerDocument?: Document;
 }
 
-function latestInstant(a: string | null, b: string | null): string | null {
-  if (a === null) return b;
-  if (b === null) return a;
-  return Date.parse(a) >= Date.parse(b) ? a : b;
-}
-
-export function sharedArtifactShareUnavailable({
-  artifact,
-  viewer,
-  personalWorkInOrganization,
-}: {
-  readonly artifact: AnySharedArtifact | null;
-  readonly viewer: SharedArtifactViewer | undefined;
-  readonly personalWorkInOrganization: boolean;
-}): ShareAccessUnavailable {
-  const reasons: {
-    private?: string;
-    team?: string;
-    organization?: string;
-    public?: string;
-  } = {};
-  if (artifact !== null && !artifact.permissions.canChangeAudience) {
-    reasons.private = SHARED_ARTIFACT_COPY.audienceLockedHint;
-    reasons.team = SHARED_ARTIFACT_COPY.audienceLockedHint;
-    reasons.organization = SHARED_ARTIFACT_COPY.audienceLockedHint;
-  } else if (personalWorkInOrganization) {
-    reasons.team = SHARED_ARTIFACT_PANEL_COPY.personalWork;
-    reasons.organization = SHARED_ARTIFACT_PANEL_COPY.personalWork;
-  }
-  if (reasons.private === undefined && !isYou(artifact, viewer))
-    reasons.private =
-      viewer?.userId === undefined
-        ? SHARED_ARTIFACT_PANEL_COPY.justMeUnknownViewer
-        : SHARED_ARTIFACT_PANEL_COPY.justMeCreatorOnly;
-  const publicReason = publicUnavailable(artifact);
-  if (publicReason !== undefined) reasons.public = publicReason;
-  return reasons;
-}
-
-function LiveArtifactPanelNotice({
-  artifact,
-  local,
-}: {
-  readonly artifact: AnySharedArtifact | null;
-  readonly local: LiveArtifactLocalStatus | null;
-}): JSX.Element | null {
-  if (artifact === null || artifact.kind !== 'live') return null;
-  const { live } = artifact;
-  const state = liveArtifactAppState(artifact, local);
-  const connected = state === 'online';
-  const lastConnectedAt = latestInstant(
-    live.lastConnectedAt,
-    local?.lastConnectedAt ?? null,
-  );
-  const lastOnline =
-    lastConnectedAt === null
-      ? null
-      : LIVE_ARTIFACT_COPY.lastOnline(
-          formatArtifactRelativeTime(lastConnectedAt, Date.now()),
-        );
-  const offlineReason = local?.offlineReason ?? null;
-  const reason =
-    local === null || offlineReason === null
-      ? null
-      : LIVE_ARTIFACT_OFFLINE_REASON_COPY[offlineReason](local.port);
-  return (
-    <>
-      <Notice
-        intent={connected ? 'positive' : 'neutral'}
-        data-testid="share-artifact-live-status"
-        data-live-connected={connected ? 'true' : 'false'}
-        data-live-state={state}
-        {...(offlineReason === null
-          ? {}
-          : { 'data-offline-reason': offlineReason })}
-        {...(state === 'offline' && reason !== null
-          ? {
-              title: LIVE_ARTIFACT_COPY.panelOfflineTitle,
-              titleLayout: 'stacked' as const,
-            }
-          : {})}
-      >
-        {state === 'online'
-          ? LIVE_ARTIFACT_COPY.panelOnline
-          : state === 'connecting'
-            ? LIVE_ARTIFACT_COPY.panelConnecting
-            : [reason ?? LIVE_ARTIFACT_COPY.panelOffline, lastOnline]
-                .filter((line): line is string => line !== null)
-                .join(' ')}
-      </Notice>
-      {live.publicLinkOffForInactivityAt !== null &&
-        !artifact.public.enabled && (
-          <Notice
-            intent="attention"
-            data-testid="share-artifact-live-public-link-off"
-          >
-            {LIVE_ARTIFACT_COPY.publicLinkOffForInactivity}
-          </Notice>
-        )}
-    </>
-  );
-}
-
+/**
+ * Share panel v2 for an artifact (CAN-8226): General access applies at
+ * once, a draft stays unpublished until an audience is picked, and Stop
+ * sharing deletes only the published copy. Someone who can't manage the
+ * artifact sees who has access and Copy link. Every control follows the
+ * server's `permissions`.
+ */
 export function SharedArtifactSharePanel({
   artifact,
   draft,
-  liveDraft,
-  liveStatus = null,
   client,
   share,
   viewer,
@@ -566,7 +325,6 @@ export function SharedArtifactSharePanel({
   copyText,
   openArtifact,
   onArtifact,
-  onChanging,
   onReload,
   onUnshared,
   onClose,
@@ -579,57 +337,56 @@ export function SharedArtifactSharePanel({
   const keysRef = useRef(new SharedArtifactAccessKeys());
   const unsharedRef = useRef(false);
   const unshareKeyRef = useRef<string | null>(null);
-  const [title, setTitle] = useState(draft?.title ?? liveDraft?.title ?? '');
+  const [title, setTitle] = useState(draft?.title ?? '');
   const [linkTurnedOff, setLinkTurnedOff] = useState<string | null>(null);
   const access = useMemo(() => sharedArtifactAccess(artifact), [artifact]);
   const readOnly = artifact !== null && !canManageSharedArtifact(artifact);
-  const live =
-    artifact === null ? liveDraft !== undefined : artifact.kind === 'live';
-  const kind = artifact?.kind ?? draft?.kind ?? (live ? 'live' : undefined);
+  const kind = artifact?.kind ?? draft?.kind;
   const isDraft = artifact === null;
   const resolveErrorMessage = useCallback(
     (error: unknown): string =>
       error instanceof SharedArtifactPublicLinkNotOnError
         ? error.message
-        : isDraft && isSharedArtifactPublicLinkRefusal(error)
+        : // A draft refused its public link: nothing was created (CAN-8225).
+          isDraft && isSharedArtifactPublicLinkRefusal(error)
           ? SHARED_ARTIFACT_COPY.draftPublicSharingDisabled
           : sharedArtifactPublishFailureCopy(
               error,
-              live
-                ? LIVE_ARTIFACT_COPY.shareFailed
-                : SHARED_ARTIFACT_COPY.shareFailed,
+              SHARED_ARTIFACT_COPY.shareFailed,
               kind,
             ),
-    [isDraft, kind, live],
+    [isDraft, kind],
   );
 
+  // The audiences follow the context that owns the work, the same one
+  // `sharedArtifactWorkOrganizationId` gives the public link's owner.
   const { context: navigationContext, personalOrganizationId } =
     useResourceContext();
   const context = workContext ?? navigationContext;
+  // Personal work while an organization is selected: switching can't help.
   const personalWorkInOrganization =
     personalWorkContext(context, personalOrganizationId)?.kind === 'personal' &&
     personalWorkContext(navigationContext, personalOrganizationId)?.kind ===
       'organization';
 
-  const unavailable = useMemo(
-    () =>
-      sharedArtifactShareUnavailable({
-        artifact,
-        viewer,
-        personalWorkInOrganization,
-      }),
-    [artifact, personalWorkInOrganization, viewer],
-  );
-
-  const people = useSharedArtifactPeople({
-    peopleClient: client.people,
-    artifact,
-    viewerUserId: viewer?.userId,
-  });
+  const unavailable = useMemo((): ShareAccessUnavailable => {
+    const reasons: { team?: string; organization?: string; public?: string } =
+      {};
+    if (artifact !== null && !artifact.permissions.canChangeAudience) {
+      reasons.team = SHARED_ARTIFACT_COPY.audienceLockedHint;
+      reasons.organization = SHARED_ARTIFACT_COPY.audienceLockedHint;
+    } else if (personalWorkInOrganization) {
+      reasons.team = SHARED_ARTIFACT_PANEL_COPY.personalWork;
+      reasons.organization = SHARED_ARTIFACT_PANEL_COPY.personalWork;
+    }
+    const publicReason = publicUnavailable(artifact);
+    if (publicReason !== undefined) reasons.public = publicReason;
+    return reasons;
+  }, [artifact, personalWorkInOrganization]);
 
   const options = useShareAccessOptions({
     enabled: !readOnly,
-    offered: live ? LIVE_ARTIFACT_SHARE_ACCESS : ARTIFACT_ACCESS,
+    offered: ARTIFACT_ACCESS,
     current: access,
     unavailable,
     ...(context === undefined ? {} : { context }),
@@ -648,47 +405,30 @@ export function SharedArtifactSharePanel({
 
   const onChangeAccess = useCallback(
     async (next: ShareAccessChoice): Promise<{ readonly link: string }> => {
-      onChanging?.(true);
       try {
-        const updated: AnySharedArtifact = live
-          ? await applyLiveArtifactAccess({
-              client,
-              artifact:
-                artifact !== null && artifact.kind === 'live' ? artifact : null,
-              ...(liveDraft === undefined
-                ? {}
-                : {
-                    draft: {
-                      source: liveDraft.source,
-                      title: trimmedTitle(title) || liveDraft.title,
-                    },
-                  }),
-              next,
-              keys: keysRef.current,
-              publicLinkOrganizationId,
-            })
-          : await applySharedArtifactAccess({
-              client,
-              artifact:
-                artifact !== null && artifact.kind !== 'live' ? artifact : null,
-              ...(draft === undefined
-                ? {}
-                : {
-                    draft: {
-                      source: draft.source,
-                      title:
-                        trimmedTitle(title) ||
-                        SHARED_ARTIFACT_COPY.defaultTitle,
-                    },
-                  }),
-              next,
-              keys: keysRef.current,
-              publicLinkOrganizationId,
-            });
+        const updated = await applySharedArtifactAccess({
+          client,
+          artifact,
+          ...(draft === undefined
+            ? {}
+            : {
+                draft: {
+                  source: draft.source,
+                  title:
+                    trimmedTitle(title) || SHARED_ARTIFACT_COPY.defaultTitle,
+                },
+              }),
+          next,
+          keys: keysRef.current,
+          publicLinkOrganizationId,
+        });
         keysRef.current.clear();
         onArtifact(updated);
         if (next.kind === 'public' && !updated.public.enabled)
+          // A replayed create answered without its link: say so rather than
+          // copy a link nobody outside can open. A retry turns it on.
           throw new SharedArtifactPublicLinkNotOnError();
+        // A paused link the move dropped, or one the new owner disallows.
         setLinkTurnedOff(
           next.kind !== 'public' &&
             artifact !== null &&
@@ -705,10 +445,14 @@ export function SharedArtifactSharePanel({
         return { link: absoluteUrl(sharedArtifactSharePath(updated.id)) };
       } catch (failure) {
         if (failure instanceof SharedArtifactAccessPartialError) {
+          // Part of the change landed (a draft created without its link, or
+          // a link turned off before the owner moved): show the artifact as
+          // it is now, so a retry continues from there.
           onArtifact(failure.artifact);
           throw failure.failure;
         }
         if (sharedArtifactSourceChanged(failure)) keysRef.current.clear();
+        // A draft refused its public link has nothing stale to reload.
         if (
           sharedArtifactFailureNeedsReload(failure) &&
           !(artifact === null && isSharedArtifactPublicLinkRefusal(failure))
@@ -717,8 +461,6 @@ export function SharedArtifactSharePanel({
           onReload(resolveErrorMessage(failure));
         }
         throw failure;
-      } finally {
-        onChanging?.(false);
       }
     },
     [
@@ -726,10 +468,7 @@ export function SharedArtifactSharePanel({
       artifact,
       client,
       draft,
-      live,
-      liveDraft,
       onArtifact,
-      onChanging,
       onReload,
       publicLinkOrganizationId,
       resolveErrorMessage,
@@ -742,9 +481,7 @@ export function SharedArtifactSharePanel({
     const artifactId = artifact.id;
     return {
       body: SHARE_PANEL_COPY.stopSharingBody(
-        artifact.kind === 'live'
-          ? LIVE_ARTIFACT_COPY.stopSharingSubject
-          : SHARED_ARTIFACT_PANEL_COPY.stopSharingSubject(draft?.source),
+        SHARED_ARTIFACT_PANEL_COPY.stopSharingSubject(draft?.source),
       ),
       onStop: async (): Promise<void> => {
         unshareKeyRef.current ??= newSharedArtifactIdempotencyKey();
@@ -767,7 +504,7 @@ export function SharedArtifactSharePanel({
   }, [artifact, client, draft?.source, onReload, resolveErrorMessage]);
 
   const updateArtifact = useUpdateArtifact({
-    artifact: artifact !== null && artifact.kind !== 'live' ? artifact : null,
+    artifact,
     draft,
     client,
     onArtifact,
@@ -794,22 +531,16 @@ export function SharedArtifactSharePanel({
           error={notice}
         />
       )}
-      <LiveArtifactPanelNotice artifact={artifact} local={liveStatus} />
       {updateArtifact.view}
     </>
   );
 
   return (
     <SharePanel
-      resourceNoun={
-        live ? LIVE_ARTIFACT_COPY.noun : SHARED_ARTIFACT_PANEL_COPY.noun
-      }
-      {...(live
-        ? { publicConfirmNote: LIVE_ARTIFACT_COPY.publicConfirmNote }
-        : {})}
+      resourceNoun={SHARED_ARTIFACT_PANEL_COPY.noun}
       testIdPrefix="share-artifact"
       title={artifact === null ? title : artifact.title}
-      {...(artifact === null && (draft !== undefined || liveDraft !== undefined)
+      {...(artifact === null && draft !== undefined
         ? {
             onTitleChange: (next: string): void => setTitle(trimmedTitle(next)),
           }
@@ -822,8 +553,6 @@ export function SharedArtifactSharePanel({
         name: artifact?.createdBy.name ?? null,
         isYou: isYou(artifact, viewer),
       }}
-      peopleOwnerOnly={live}
-      {...(people === undefined ? {} : { people })}
       options={options}
       readOnly={readOnly}
       notice={panelNotice}

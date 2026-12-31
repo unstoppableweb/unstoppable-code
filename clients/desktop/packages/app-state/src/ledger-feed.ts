@@ -1,3 +1,8 @@
+/**
+ * The desktop Feed page's work and live-state stores and helpers. A separate
+ * entry, not the package root: re-exporting them from the root changed how the
+ * web app bundles this package and slowed its chat navigation.
+ */
 export {
   createLedgerFeedWorkStore,
   type LedgerFeedWorkActionResult,

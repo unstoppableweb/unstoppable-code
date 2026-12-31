@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Shared brand manifest loader/validator; direct execution prints normalized brand JSON.
+// Usage: node scripts/brand/load-brand.mjs [brand-id] (defaults to CANOPY_BRAND or canopy)
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
@@ -54,6 +56,7 @@ function validateHttpsUrl(value, label) {
   }
 }
 
+// Kept in step with the manifest validator in packages/protocol/src/brand.ts.
 const EMAIL_ADDRESS_PATTERN = /^[^\s@<>()]+@[^\s@<>()]+\.[^\s@<>()]+$/;
 const HOMEBREW_CASK_PATTERN =
   /^[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*$/;
@@ -63,6 +66,10 @@ const SHA256_FINGERPRINT_PATTERN = /^[0-9A-F]{2}(:[0-9A-F]{2}){31}$/;
 const HOSTNAME_PATTERN =
   /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
 
+/**
+ * Android Digital Asset Links (CAN-7958): package, certificate fingerprints
+ * and app-link hosts are declared together or not at all.
+ */
 function validateAndroidAppLinks(mobileApps) {
   const { androidPackage, androidCertFingerprints, androidAppLinkHosts } =
     mobileApps;
@@ -109,8 +116,33 @@ function validateAndroidAppLinks(mobileApps) {
   }
 }
 
+/**
+ * Origin used only to resolve a candidate root-relative href. Never fetched,
+ * never rendered; `.invalid` is reserved by RFC 2606 so it can never resolve.
+ */
 const ROOT_RELATIVE_PROBE_ORIGIN = 'https://brand-href-probe.invalid';
 
+/**
+ * Whether an href really is ROOT-RELATIVE — same origin, no matter who parses
+ * it.
+ *
+ * A `startsWith('/')` check is NOT that test, and the gap is exploitable rather
+ * than theoretical:
+ *
+ *   * `//evil.example.com` is protocol-relative and resolves cross-origin.
+ *   * `/\evil.example.com` resolves cross-origin too: the WHATWG URL parser
+ *     normalizes `\` to `/` for special schemes.
+ *   * `/<TAB>/evil.example.com` resolves cross-origin as well: ASCII tab, LF,
+ *     and CR are stripped BEFORE parsing.
+ *
+ * None of those are root-relative, yet all three start with `/`. It matters
+ * downstream because the marketing chrome classifies a link as external with
+ * `/^(?:https?:|mailto:)/`, so any of these shapes is treated as INTERNAL and
+ * rendered as a same-site `<Link>` — a cross-origin footer navigation with no
+ * `rel="noopener noreferrer"`. Resolving against a probe origin and requiring
+ * the result to stay on it is the only check that tracks what a browser will
+ * actually do.
+ */
 function isRootRelativeHref(href) {
   if (!href.startsWith('/')) return false;
   try {
@@ -313,6 +345,9 @@ function normalizeTheme(value) {
     value.default.recipe,
     'theme.default.recipe',
   );
+  // Only an omitted key falls back to the default. An explicitly declared
+  // value -- including `null` -- must survive validation on its own, so a
+  // manifest cannot smuggle an unsupported mode past `brand:validate`.
   const defaultColorMode =
     value.defaultColorMode === undefined ? 'system' : value.defaultColorMode;
   if (!BRAND_COLOR_MODES.has(defaultColorMode)) {
@@ -534,6 +569,13 @@ export function loadBrand(brandId, options = {}) {
     'desktopIntegration.tokenEnvVar',
   );
 
+  if (!isRecord(manifest.dictation)) throw new Error('dictation is required');
+  validateIdentifier(manifest.dictation.binaryName, 'dictation.binaryName');
+  validateDisplayString(
+    manifest.dictation.displayName,
+    'dictation.displayName',
+  );
+
   if (manifest.copilot !== undefined) {
     if (!isRecord(manifest.copilot)) {
       throw new Error('copilot must be an object when provided');
@@ -570,6 +612,8 @@ export function loadBrand(brandId, options = {}) {
     validateAndroidAppLinks(manifest.web.mobileApps);
   }
 
+  // Contact addresses (CAN-7958). Optional and additive like copyrightHolder;
+  // outside `marketing` because Terms and Privacy render without it.
   for (const field of ['supportEmail', 'legalEmail', 'privacyEmail']) {
     const value = manifest.web[field];
     if (value === undefined) continue;
@@ -591,6 +635,16 @@ export function loadBrand(brandId, options = {}) {
       validateHttpsUrl(marketing[field], `web.marketing.${field}`);
     }
 
+    // Footer copyright entity. Brand-owned so no marketing surface hard-codes a
+    // company name; the year itself is rendered dynamically, never stored here.
+    //
+    // OPTIONAL, defaulted from displayName — the same treatment shortName gets.
+    // Making it required would have invalidated every existing schema-v4
+    // marketing pack written before the field existed, which is precisely what
+    // a BrandSchemaVersion bump is for. There is nothing for a migration to do
+    // here (displayName is always present and is the right credit line for a
+    // brand that never stated otherwise), so the field is additive and v4 stays
+    // honest. A value that IS declared must still be a real string.
     if (marketing.copyrightHolder !== undefined) {
       assertString(marketing.copyrightHolder, 'web.marketing.copyrightHolder');
     }
@@ -609,6 +663,9 @@ export function loadBrand(brandId, options = {}) {
       group.links.forEach((link, linkIndex) => {
         validateMarketingLink(link, `${label}.links[${linkIndex}]`);
       });
+      // Link keys are namespaced by their group heading, so the same label may
+      // legitimately appear in two different groups — only within one group is
+      // it a collision.
       assertNoDuplicateStrings(
         group.links.map((link) => link.label),
         `${label}.links[].label`,
@@ -619,6 +676,9 @@ export function loadBrand(brandId, options = {}) {
       'web.marketing.footerLinkGroups[].heading',
     );
 
+    // The footer's bottom row (`footerUtilityLinks`) holds the legal links,
+    // Terms and Privacy among them, so it takes the same hrefs as a footer
+    // column; `socialLinks` stay https-only.
     for (const field of ['footerUtilityLinks', 'socialLinks']) {
       const links = marketing[field];
       if (!Array.isArray(links)) {
@@ -635,6 +695,9 @@ export function loadBrand(brandId, options = {}) {
       );
     }
 
+    // Public client source. OPTIONAL and additive like copyrightHolder: an
+    // omitted field hides every open-source surface. The license must look like
+    // an SPDX identifier so the web's SPDX license URL is always well formed.
     if (marketing.sourceRepository !== undefined) {
       const sourceRepository = marketing.sourceRepository;
       if (!isRecord(sourceRepository)) {
@@ -646,6 +709,8 @@ export function loadBrand(brandId, options = {}) {
         sourceRepository.url,
         'web.marketing.sourceRepository.url',
       );
+      // The web parses this with `new URL()` at render time to derive the fork
+      // command, so a value that is only https-prefixed must fail the build.
       if (!URL.canParse(sourceRepository.url)) {
         throw new Error(
           'web.marketing.sourceRepository.url must be a valid URL',
@@ -661,6 +726,9 @@ export function loadBrand(brandId, options = {}) {
       }
     }
 
+    // Canonical marketing origin (CAN-7958). Optional and additive: without
+    // it nothing redirects to a marketing apex and the support silo uses the
+    // request origin. A value must be a bare https origin.
     if (marketing.canonicalOrigin !== undefined) {
       validateHttpsUrl(
         marketing.canonicalOrigin,
@@ -770,6 +838,8 @@ export function loadBrand(brandId, options = {}) {
       'assets.faviconDarkSvg',
     ),
   };
+  // The two browser-tab marks come as a pair: one for a light browser, one for
+  // a dark one. Either alone would leave the other mode on the raster icon.
   if (
     (resolvedAssets.faviconLightSvg === undefined) !==
     (resolvedAssets.faviconDarkSvg === undefined)
@@ -854,6 +924,9 @@ export function loadBrand(brandId, options = {}) {
     web: {
       ...manifest.web,
       hostnames: normalizeHostnames(manifest.web.hostnames),
+      // Only re-key `marketing` when the brand declares one, so brands without
+      // a marketing surface keep `web.marketing === undefined` rather than
+      // gaining an explicit `undefined` property.
       ...(normalizedMarketing === undefined
         ? {}
         : { marketing: normalizedMarketing }),

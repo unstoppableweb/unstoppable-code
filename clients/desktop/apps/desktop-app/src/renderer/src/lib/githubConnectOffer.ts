@@ -13,6 +13,7 @@ import {
 import { useGitHubStore, worktreeKey } from '@/stores/githubStore';
 import { useHomeComposerStore } from '@/stores/homeComposerStore';
 
+/** Wait only for the operation that offered login, or stop waiting on cancel. */
 function waitForOriginalGitHubAction(
   continuation: GitHubActionContinuation,
 ): Promise<void> {
@@ -39,6 +40,7 @@ function waitForOriginalGitHubAction(
   });
 }
 
+/** A push or PR toast belongs to its worktree; a project add has none yet. */
 function offerToastMeta(continuation: GitHubConnectContinuation): {
   category: 'GitHub';
   projectId?: string;
@@ -49,6 +51,12 @@ function offerToastMeta(continuation: GitHubConnectContinuation): {
   return { category: 'GitHub', projectId, worktreeId };
 }
 
+/**
+ * Runs when the connect offer's sign-in closes, however it closed. Settles
+ * credentials once; when GitHub is now connected, claims and clears the offer
+ * before running its one continuation, so a repeated close, connection event
+ * or click never retries twice.
+ */
 export async function settleGitHubConnectOffer(): Promise<void> {
   const offers = useGitHubConnectOfferStore.getState();
   const offer = offers.offer;
@@ -59,7 +67,9 @@ export async function settleGitHubConnectOffer(): Promise<void> {
   let connection: Awaited<ReturnType<typeof settleGitHubLogin>> = 'unknown';
   try {
     connection = await settleGitHubLogin();
-  } catch {}
+  } catch {
+    // settleGitHubLogin does not reject; stay on the unknown path if it does.
+  }
   if (
     connection === 'connected' &&
     isGitHubActionContinuation(offer.continuation)
@@ -98,6 +108,7 @@ export async function settleGitHubConnectOffer(): Promise<void> {
   }
 }
 
+/** Runs the one continuation of an offer whose sign-in connected GitHub. */
 async function continueAfterGitHubConnect(
   continuation: GitHubConnectContinuation,
 ): Promise<void> {
@@ -119,6 +130,10 @@ async function continueAfterGitHubConnect(
   }
 }
 
+/**
+ * Restarts the setup with the destination the member already consented to,
+ * only under the account it was offered for and while its row remains.
+ */
 async function continueOrgProjectSetup(
   continuation: OrgProjectSetupContinuation,
 ): Promise<void> {
@@ -138,8 +153,15 @@ async function continueOrgProjectSetup(
   );
 }
 
+/** How long a resend waits for the link check that connecting started. */
 const HOME_LINK_RESOLVE_WAIT_MS = 10_000;
 
+/**
+ * Re-resolves the link, or resends the composer once while it still holds
+ * the submitted chat draft for the same link; otherwise the original failure
+ * comes back. Connecting re-checks the link, and the send gate stops a link
+ * that is still being checked, so the resend waits for that check first.
+ */
 async function continueHomeLinkAddProject(
   continuation: HomeLinkAddProjectContinuation,
 ): Promise<void> {
@@ -168,6 +190,7 @@ function homeLinkKey(): string | undefined {
   return linkTarget.status === 'idle' ? undefined : linkTarget.key;
 }
 
+/** Resolves once the composer stops checking `linkKey`, or after the wait. */
 function homeLinkCheckSettled(linkKey: string | undefined): Promise<void> {
   const checking = (): boolean => {
     const { linkTarget } = useHomeComposerStore.getState();
@@ -187,6 +210,11 @@ function homeLinkCheckSettled(linkKey: string | undefined): Promise<void> {
   });
 }
 
+/**
+ * Runs when an offer ends without a continuation: cancelled, or GitHub is
+ * still not connected. Only a Home send has something to restore, its
+ * original failure with Try again, while the composer still targets its link.
+ */
 export function abandonGitHubConnectOffer(
   continuation: GitHubConnectContinuation,
 ): void {
@@ -201,12 +229,10 @@ export function abandonGitHubConnectOffer(
         continuation.failureMessage &&
         homeLinkKey() === continuation.linkKey
       ) {
-        useHomeComposerStore
-          .getState()
-          .setLinkSendError(continuation.failureMessage, {
-            retryable: true,
-            needsGitHub: true,
-          });
+        useHomeComposerStore.setState({
+          sendError: { error: continuation.failureMessage },
+          sendErrorRetryable: true,
+        });
       }
       return;
     default: {

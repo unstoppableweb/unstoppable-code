@@ -21,7 +21,6 @@ import {
 } from './worktree-read-availability';
 import { rethrowGitReadOutage } from './git-error-classification';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
-import { FETCH_TIMEOUT_MS } from '@canopy/core-platform/git-write/host';
 import { matchesRecordedDirectoryIdentity } from '@canopy/core-runtime/node/w5/recorded-directory-identity';
 import { worktreeSourceFailure } from '@canopy/core-runtime/node/git';
 import { isNativeError } from 'node:util/types';
@@ -31,14 +30,11 @@ import {
 } from '@canopy/protocol/remote-control/shell';
 import { collectReservedWorktreeNames } from '@canopy/desktop-shared/node/lib/worktree-name-reservations';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
-import { anotherRowUsesCheckout } from '@canopy/core-runtime/node/w5/worktree-discard-journal';
 import {
   captureWorktreeKeys,
   runWithCapturedWorktreeKeys,
-  worktreeCheckoutName,
   type CapturedWorktreeKeys,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
-import { entryPresent } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
 import {
   includedMemberCheckouts,
   memberCheckoutDirName,
@@ -56,7 +52,6 @@ import { WorktreeArchiveRefusedError } from './worktree-archive-refusal';
 import { W5CommitRefusedError } from '@canopy/desktop-shared/node/w5-commit-log/errors';
 import {
   withDestructiveLifecycle,
-  assertRemovalAuthorized,
   readDestructiveRecovery,
   refuseInterruptedArchiveJournal,
   destructiveStep,
@@ -64,7 +59,6 @@ import {
   assertNoDestructiveRecovery,
   assertNoLegacyArchiveRecovery,
   hasDestructiveLifecycle,
-  isRestoreRollback,
   markDestructiveCleanupRequired,
   settleDestructiveCleanupDebt,
   destructiveTurnDiffCleanupRepair,
@@ -74,7 +68,6 @@ import {
   protectDestructivePath,
   destructiveArchiveOutcomeSchema,
   canResumeFailedChildArchive,
-  assertWorktreeNotHeldByDaemon,
   canResumeInterruptedArchive,
   type DestructivePhase,
   ambientDestructiveSteps,
@@ -173,7 +166,6 @@ import {
   getCurrentBranch,
   getCurrentBranchDisplayName,
   getDiffStats,
-  isOriginAbsent,
   getGitCommonDir,
   getRemoteUrl,
   hasBranchBeenPushedToRemote,
@@ -193,6 +185,7 @@ import {
   resolveExactRefStartPoint,
   resolveRefSha,
   validateBranchName,
+  WORKTREE_GIT_TIMEOUT_MS,
   withWorktreeRemovalLock,
   runWorktreeNameProbeGit,
 } from './git';
@@ -219,20 +212,13 @@ import {
   selectUnusedRestoredWorktreeUuid,
   singleRepoWorktreeCreatePorts,
   worktreeCreateReservationPorts,
-  addedBranchCommitKey,
-  type AddedBranchCommits,
   type WorktreeCreateReservationBinding,
 } from './worktree-create-ports';
 import {
-  assertExistingBranchUsable,
-  assertOriginChecked,
-  multiRepoCreateScope,
   reserveWorktreeCreation,
   runMultiRepoCreation,
   runSingleRepoCreation,
   WORKTREE_CREATE_NEEDS_REPAIR,
-  type ExistingBranchFact,
-  type MultiRepoCreateScopeCheck,
   type MultiRepoMemberCheckout,
   type WorktreeCreateLifecyclePort,
   type WorktreeCreateTarget,
@@ -288,9 +274,8 @@ import {
   readWorkspaceConfig,
   readWorkspaceConfigDetailed,
   readWorkspaceWorktrees,
-  readWorkspaceOwnership,
   readWorkspaceWorktreesDetailed,
-  resolveWorkspaceWorktreeDir,
+  removeWorkspaceWorktrees,
 } from './workspace-persistence';
 import { workspaceConfigUnavailable } from './workspace-config-unavailable';
 import {
@@ -333,7 +318,11 @@ import {
 } from './worktree-item-store';
 import { cleanupWorktreePipelines } from '../pipelines/worktree-cleanup';
 import { createElectronExecutionRuntime } from '../pipelines/execution-runtime';
-import type { ExecutionRuntime } from '@canopy/execution-engine/node/pipelines/executor/types';
+import { listExecutionSummaries } from '@canopy/execution-engine/node/pipelines/executor/execution-state';
+import type {
+  ExecutionRuntime,
+  ExecutionSummary,
+} from '@canopy/execution-engine/node/pipelines/executor/types';
 import { createCliExecutionRuntime } from '@canopy/desktop-shared/node/pipelines/cli-runtime';
 import { readPreferencesFile } from './preferences-store';
 import { panelLayoutModePersistenceStore } from '../panels/layout-mode-persistence';
@@ -341,7 +330,7 @@ import { logMainProcessWarn } from './main-process-logging';
 import {
   isWorktreeSnapshotRefusalError,
   worktreeSnapshotRefusalDiagnostic,
-} from '@canopy/core-runtime/node/git/worktree-snapshot-refusal';
+} from './worktree-snapshot-refusal';
 import { mapWithConcurrency } from './concurrency';
 import { validateWorktreeHealthForStats } from './worktree-health';
 import { recordWorktreeHealth } from './worktree-repair';
@@ -357,6 +346,8 @@ import {
 } from './worktree-setup-cancellation';
 import { cleanupCompatibilitySymlinks } from './adhoc-multi-repo-workspaces';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
+import { getChatQueueService } from '../services/chat-queue-service';
+import { getChatStateService } from '../services/chat-state-service';
 import { notifyLedgerContainerArchived } from '../ledger/lifecycle';
 import { endLiveShareOfRemovedEntry } from '../live-share/entry-removal';
 import {
@@ -371,7 +362,6 @@ import {
   stageExactMacosWorktreeDirectoryForRemoval,
 } from './macos-worktree-directory-cleanup';
 import { eagerSeedNewWorktreeCodeGraph } from './code-graph-eager-seed';
-import { ambientArchivedContainerCapture } from '../canopy-runtime/chat-scope-fence-hold';
 import {
   beginArchivedContainerCapture,
   broadcastArchivedContainersChanged,
@@ -389,8 +379,8 @@ import {
 import { scheduleArchivedContainerDiskUsage } from './archived-container-disk-usage';
 import { captureArchivedContainerProviderState } from './archived-container-provider-state';
 import { capturedChatsManifestFields } from './archived-container-capture';
-import { runArchiveIoRequest } from '../archive/desktop-archive-io-runner';
-import type { ArchiveIoOperationRequest } from '@canopy/core-runtime/node/archive/io/archive-io-protocol';
+import { runArchiveIoRequest } from '../archive/archive-io-runner';
+import type { ArchiveIoOperationRequest } from '../archive/archive-io-protocol';
 import { getResolvedGitExecutableForSpawn } from './git-executable';
 import { deferCodeGraphRefreshUntilPostCreateSetup } from './code-graph-scheduler';
 import { isErrnoException } from './type-guards';
@@ -420,10 +410,19 @@ import {
 import { publishWorktreeGitReady } from './worktree-git-ready-hooks';
 import { publishWorktreeLifecycleChange } from './worktree-lifecycle-signals';
 
+/**
+ * The worktree create service request. Its branch and base fields resolve to
+ * one typed selection ({@link resolveWorktreeCreationSelection}) before
+ * anything is read or reserved.
+ */
 export interface CreateWorktreeServiceOptions extends WorktreeSelectionFields {
+  /** The workspace worktrees collection revision read before creating. */
   expectedRevision?: number;
+  /** A containing composition/restore decision carries only its own revision advances. */
   w5BoundaryCommit?: W5CommitOptions;
+  /** Parent attempt signal without changing this service's existing rollback policy. */
   w5BoundaryAttempt?: W5KeyedAttempt;
+  /** Trusted keyed boundary; the initial row never completes this reservation. */
   w5KeyedCreation?: {
     attempt: W5KeyedAttempt;
     operationId?: string;
@@ -433,30 +432,90 @@ export interface CreateWorktreeServiceOptions extends WorktreeSelectionFields {
     ) => Promise<boolean>;
   };
   sidebarItemGroupId?: string;
+  /**
+   * BOTS-21: the Bot that creates this worktree, from the trusted caller
+   * only. Recorded on the row; never part of a keyed fingerprint.
+   */
   createdBy?: TaskCreator;
   workspaceId: string;
   existingWorktreeIds?: string[];
+  /** Trusted archive restore offer; carried only while unused in this workspace. */
   restoreWorktreeUuid?: string;
+  /**
+   * A client-claimed worktree id (CAN-6957). A UUID no listed row holds,
+   * with clean owned storage, becomes the worktree id, so a claiming
+   * client's pending row keeps its id; any other UUID falls back to a new
+   * one. A name-shaped claim is a name claim, as `claimedWorktreeName`.
+   * Callers validate it with `validateId` first: a malformed claim is an
+   * input error, not a fallback.
+   */
   claimedWorktreeId?: string;
+  /**
+   * A client-claimed worktree name, honored as the checkout folder's display
+   * name when free. A claim without the generator's shape for this host's
+   * mode, or one already taken or rejected by the candidate check, falls
+   * back to a generated name. Validated like `claimedWorktreeId`.
+   */
   claimedWorktreeName?: string;
+  /**
+   * How a default branch (no requested branch) is named. `worktree-id` names
+   * it after the generated worktree id, as pipeline-created worktrees always
+   * have. Omitted keeps the timestamped `<worktree id>-<epoch ms>` default.
+   */
   defaultBranchNaming?: 'worktree-id';
+  /** Defaults to true; archive restore validates local refs and disables fetch. */
   allowBaseBranchNetwork?: boolean;
+  /**
+   * Archive restore, single-repo: the exact start point of a new branch that
+   * has no base branch or base worktree, instead of fetching origin and
+   * asking it for its default branch.
+   */
   defaultStartPoint?: string;
+  /** Archive restore, multi-repo: {@link defaultStartPoint} by repository id. */
   defaultStartPointsByRepo?: ReadonlyMap<string, string>;
+  /** Portal picker intent: only the selected local/origin branch may supply the base. */
+  baseBranchResolution?: 'exact-branch';
+  /**
+   * Single-repo only: `existingBranch` names exactly this local branch or this
+   * origin branch. Omitted keeps the local-then-origin lookup.
+   */
   existingBranchNamespace?: 'local' | 'origin';
+  /**
+   * A single-repo `baseBranch`, or each `baseBranchesByRepo` value, is a full
+   * `refs/heads/` or `refs/remotes/origin/` ref: the Portal New Task
+   * catalogue's selection, or the base refs an archive restore checked.
+   */
   baseBranchIsQualified?: true;
+  /** Restrict multi-repo creation to these child repository ids. */
   includedRepoIds?: readonly string[];
   repairWorkspaceRoot?: boolean;
   restoreClaudeMd?: boolean;
   startPostCreateSetup?: boolean;
+  /** Defaults to true. Archive restore disables creation-time mode seeding. */
   seedPanelLayoutMode?: boolean;
+  /**
+   * Surface a needs-repair workspace root via the
+   * `CreateWorkspaceWorktreeResponse.needsRepair` response shape even when
+   * `startPostCreateSetup` is not set. Without either flag the non-deferred
+   * multi-repo path throws a CLI-worded `--repair` error, which desktop
+   * callers (e.g. session import) must never show to users.
+   */
   surfaceNeedsRepairInResponse?: boolean;
   startProjectPostCreateSetup?: ProjectWorktreePostCreateSetup;
   startWorkspacePostCreateSetup?: WorkspaceWorktreePostCreateSetup;
   getWindow?: () => BrowserWindow | null;
   deferGitSetup?: boolean;
-  checkoutStartCommits?: Map<string, string>;
+  /**
+   * Complete caller-owned initialization while the reservation is still
+   * `git-pending`, before readiness is persisted or published.
+   */
   beforeGitReady?: (event: WorktreeGitReadyEvent) => void | Promise<void>;
+  /**
+   * Runs exactly once when deferred Git setup reaches a terminal outcome,
+   * including cancellation paths that intentionally publish no ready/failure event.
+   * A needs-repair detour reported through `onNeedsRepair` is not terminal:
+   * the repair or the worktree's teardown settles that setup instead.
+   */
   onGitSetupSettled?: (event: {
     projectId: string;
     worktreeId: string;
@@ -464,11 +523,21 @@ export interface CreateWorktreeServiceOptions extends WorktreeSelectionFields {
   }) => void;
   onGitReady?: (event: WorktreeGitReadyEvent) => void;
   onGitFailed?: (event: WorktreeGitFailedEvent) => void;
+  /**
+   * Emitted only on the deferred (`deferGitSetup: true`) source-backed
+   * multi-repo path when Phase B adds the workspace-root checkout and finds
+   * blocking repair issues without `repairWorkspaceRoot` pre-authorization.
+   * Phase B retains the reservation and checkout for explicit recovery;
+   * the renderer opens the repair modal. The
+   * non-deferred path surfaces this synchronously via
+   * `CreateWorkspaceWorktreeResponse.needsRepair` instead.
+   */
   onNeedsRepair?: (event: WorktreeNeedsRepairEvent) => void;
 }
 
 export { selectUnusedRestoredWorktreeUuid };
 
+/** Reserve a restored row's storage UUID and display name before its files are installed. */
 export async function reserveRestoredWorktreeMetadataDir(
   workspaceId: string,
   offeredUuid: unknown,
@@ -479,6 +548,8 @@ export async function reserveRestoredWorktreeMetadataDir(
       const current = await readWorkspaceWorktrees(workspaceId, {
         persistRemovalCleanup: false,
       });
+      // Restore may be files-only, so do not probe a repository whose Git
+      // source may be unavailable. The locked list read is authoritative.
       const candidateNames = await collectReservedWorktreeNames(
         workspaceId,
         getWorkspaceWorktreesRootDir(workspaceId),
@@ -499,6 +570,7 @@ export async function reserveRestoredWorktreeMetadataDir(
   );
 }
 
+/** The default branch name of the generated worktree name for this request. */
 function defaultWorktreeBranchName(
   options: Pick<CreateWorktreeServiceOptions, 'defaultBranchNaming'>,
   worktreeName: string,
@@ -515,6 +587,7 @@ async function seedCreatedWorktreePanelLayoutMode(
 ): Promise<void> {
   if (
     options.seedPanelLayoutMode === false ||
+    // Default Bot only: skip workspace layout state for its legacy global slot.
     (options.workspaceId === APP_ADVISOR_PROJECT_ID &&
       worktreeId === APP_ADVISOR_WORKTREE_ID)
   ) {
@@ -567,6 +640,11 @@ type ArchivePhase =
 interface ArchiveDiagnosticContext {
   operationId: string;
   phase: ArchivePhase;
+  /**
+   * Browser profile retirement is subordinate to the archive: when it cannot
+   * be prepared or committed, the archive continues and the profile is retired
+   * as an owner-removed task once the worktree record is gone.
+   */
   browserRetirementDeferred?: boolean;
 }
 const archiveDiagnosticContext =
@@ -583,6 +661,7 @@ function deferArchiveBrowserRetirement(
 ): void {
   const context = archiveDiagnosticContext.getStore();
   if (context) context.browserRetirementDeferred = true;
+  // Log only the error code: errors from Git or storage can contain local paths.
   logMainProcessWarn('Worktree archive deferred browser profile retirement', {
     operation: 'worktree_archive',
     operationId: context?.operationId,
@@ -600,6 +679,10 @@ function archiveBrowserRetirementErrorCode(error: unknown): string {
     : 'other';
 }
 
+/**
+ * Commits the archive's browser profile retirement without letting profile
+ * metadata block an archive that has crossed its commit point.
+ */
 async function commitArchiveBrowserRetirement(
   workspaceId: string,
   worktreeId: string,
@@ -607,8 +690,12 @@ async function commitArchiveBrowserRetirement(
 ): Promise<string[]> {
   if (archiveDiagnosticContext.getStore()?.browserRetirementDeferred) return [];
   try {
+    // Defer browser lifecycle/session loading until the archive commit point;
+    // ordinary archive preparation must not initialize it.
     const { commitTaskBrowserRetirement } =
       await import('../browser/browser-profile-lifecycle');
+    // An abandoned commit still retires the profile once it runs: the archive
+    // is past its commit point, so nothing has to be settled for it.
     return (await withBrowserRetirementDeadline(() =>
       commitTaskBrowserRetirement(workspaceId, worktreeId, kind),
     ))
@@ -620,6 +707,15 @@ async function commitArchiveBrowserRetirement(
   }
 }
 
+/**
+ * Settles a retirement whose prepare outlasted the archive's deadline. The
+ * prepare can still finish while that archive, or a retry of it, is running,
+ * and until every archive of the worktree has ended the fence is theirs:
+ * settling sooner would abort a fence the worktree is about to be removed
+ * under, or one a retry was handed. Afterwards settling commits the
+ * retirement if the worktree is gone, aborts the fence if it is still there,
+ * and finds nothing if an archive already did either.
+ */
 async function settleLatePreparedBrowserRetirement(
   workspaceId: string,
   worktreeId: string,
@@ -635,6 +731,7 @@ async function settleLatePreparedBrowserRetirement(
 const DEFERRED_BROWSER_RETIREMENT_WARNING =
   'Browser data for this worktree will be cleared the next time the app starts.';
 
+/** Retires a deferred browser profile once its worktree record is removed. */
 async function retireDeferredArchiveBrowserProfile(
   workspaceId: string,
   worktreeId: string,
@@ -642,8 +739,13 @@ async function retireDeferredArchiveBrowserProfile(
   if (!archiveDiagnosticContext.getStore()?.browserRetirementDeferred)
     return { warnings: [], cleanupRequired: false };
   try {
+    // Deferred like commitArchiveBrowserRetirement: only a deferred retirement
+    // reaches this point, so ordinary archives never initialize the browser
+    // lifecycle/session module.
     const { retireRemovedBrowserTask } =
       await import('../browser/browser-profile-lifecycle');
+    // Skipped, not awaited, once an earlier profile call of this archive has
+    // expired: the retirement is idempotent, so completing late is harmless.
     await withBrowserRetirementDeadline(() =>
       retireRemovedBrowserTask(workspaceId, worktreeId),
     );
@@ -658,6 +760,13 @@ async function retireDeferredArchiveBrowserProfile(
           ? error.code
           : 'other',
     });
+    // A timeout is not a failure, so it is logged without a warning. An
+    // abandoned retirement still completes once metadata answers; a skipped
+    // one sits behind an earlier abandoned call, whose late prepare is settled
+    // and whose late commit retires the profile. Startup reconciliation
+    // retires profiles whose owner no longer exists, whatever is left.
+    // The deferred retirement is the archive's last chance to retire the
+    // profile; until it does, the archive keeps its cleanup marker.
     return {
       warnings:
         error instanceof BrowserRetirementTimeoutError
@@ -695,6 +804,13 @@ interface PreparedWorktreeArchiveContainer {
   teardownCompleted?: boolean;
 }
 
+/**
+ * Outcome of `performRootWorktreeSetup` (Task I1): the workspace-root checkout
+ * plus its branch reconciliation and repair validation. `needs-repair` means
+ * the root was created but has blocking issues and repair was not authorized —
+ * the caller decides whether to surface it via the create response (CLI) or the
+ * `onNeedsRepair` event (deferred desktop).
+ */
 export type ProjectWorktreePostCreateSetup = (params: {
   projectId: string;
   worktreeId: string;
@@ -712,28 +828,65 @@ export type WorkspaceWorktreePostCreateSetup = (params: {
 
 const REPO_DIFF_STATS_CONCURRENCY = 4;
 const WORKTREE_EFFECTIVE_REPO_CONCURRENCY = 4;
+// child_process.spawn performs synchronous setup in Electron's main process.
+// Serializing this per-worktree fan-out keeps that setup below the IPC
+// responsiveness budget even while chats and pipelines launch children too.
 const WORKTREE_STATS_GIT_CONCURRENCY = 1;
 const worktreeStatsInFlight = new Map<
   string,
   Promise<DiffStatsBatchResponseItem>
 >();
+export type WorktreeStatsFreshnessMode =
+  | 'cache-only'
+  | 'stale-ok'
+  | 'fresh-local'
+  | 'fresh-remote';
+
+/**
+ * Reads one repository's diff stats against its selected base branch. The
+ * diff-stats IPC projections pass one that dispatches `worker.git.diff.get`
+ * for their caller (CAN-4103); every other consumer reads directly.
+ */
 export type WorktreeRepoDiffStatsReader = (
   repository: { readonly repoId: string; readonly repoPath: string },
   baseBranch: string | undefined,
 ) => Promise<DiffStats>;
 
+// Compatibility debt (CAN-4103): callers without an IPC caller (the CLI, the
+// Portal and background cache refreshes) hold no `worker.git.read`.
 const readDiffStatsDirectly: WorktreeRepoDiffStatsReader = (
   { repoPath },
   baseBranch,
 ) => getDiffStats(repoPath, baseBranch);
 
 interface WorktreeStatsOptions {
+  /** @deprecated Prefer an explicit `freshness` mode. */
   skipFetch?: boolean;
+  freshness?: WorktreeStatsFreshnessMode;
   source?: WorktreeStatsRequestSource;
+  requestId?: string;
+  /**
+   * Pending computations share only this reader's route and caller lifetime.
+   * Completed samples are reusable by all readers.
+   */
   readDiffStats?: WorktreeRepoDiffStatsReader;
 }
 
+interface WorktreeStatsCacheEntry {
+  result: DiffStatsBatchResponseItem;
+  completedAt: number;
+  generation: number;
+  inputIdentity: string;
+  revision: number;
+}
+
+const WORKTREE_STATS_FRESH_RESULT_TTL_MS = 5_000;
+const WORKTREE_STATS_MAX_STALE_RESULT_MS = 60_000;
+const WORKTREE_STATS_MAX_COMPLETED_RESULTS = 2_000;
+const worktreeStatsCompleted = new Map<string, WorktreeStatsCacheEntry>();
 const worktreeStatsGenerations = new Map<string, number>();
+const worktreeStatsInputIdentities = new Map<string, string>();
+let worktreeStatsComputationRevision = 0;
 const WINDOWS_WORKTREE_DIRECTORY_REMOVE_MAX_RETRIES = 50;
 const DEFAULT_WORKTREE_DIRECTORY_REMOVE_MAX_RETRIES = 2;
 const WORKTREE_DIRECTORY_REMOVE_RETRY_DELAY_MS = 200;
@@ -757,6 +910,8 @@ function getWorktreeStatsGeneration(identityKey: string): number {
   return worktreeStatsGenerations.get(identityKey) ?? 0;
 }
 
+// A window reader closes over the caller and its route. Only successful
+// samples can cross that boundary. Direct readers share the default key.
 const readerIds = new WeakMap<WorktreeRepoDiffStatsReader, number>();
 let nextReaderId = 0;
 export function statsReaderId(reader?: WorktreeRepoDiffStatsReader): number {
@@ -815,6 +970,31 @@ async function resolveWorktreeStatsInputIdentity(
   });
 }
 
+function resolveWorktreeStatsFreshnessMode(
+  options?: WorktreeStatsOptions,
+): WorktreeStatsFreshnessMode {
+  if (options?.freshness) return options.freshness;
+  return options?.skipFetch === true ? 'fresh-local' : 'fresh-remote';
+}
+
+function pruneWorktreeStatsCompletedResults(): void {
+  if (worktreeStatsCompleted.size <= WORKTREE_STATS_MAX_COMPLETED_RESULTS) {
+    return;
+  }
+  const oldest = Array.from(worktreeStatsCompleted.entries())
+    .sort((left, right) => left[1].completedAt - right[1].completedAt)
+    .slice(
+      0,
+      worktreeStatsCompleted.size - WORKTREE_STATS_MAX_COMPLETED_RESULTS,
+    );
+  oldest.forEach(([key]) => worktreeStatsCompleted.delete(key));
+}
+
+/**
+ * Invalidates completed and in-flight stats for one logical worktree. Older
+ * computations may finish for their original callers, but their generation
+ * can no longer populate the completed-result cache.
+ */
 export function invalidateWorktreeStats(
   workspaceId: string,
   worktreeId: string,
@@ -824,8 +1004,16 @@ export function invalidateWorktreeStats(
     identityKey,
     getWorktreeStatsGeneration(identityKey) + 1,
   );
+  worktreeStatsCompleted.delete(identityKey);
+  worktreeStatsInputIdentities.delete(identityKey);
 }
 
+/**
+ * Bounded staleness for the periodic diff-stats fetch. Worktrees of the same
+ * repo share one git common dir, so `fetchOrigin`'s TTL keying by common dir
+ * collapses a fleet of worktrees into at most one remote fetch per repo per
+ * TTL window instead of one per worktree per poll cycle.
+ */
 const AUTOMATIC_FETCH_TTL_MS = 5 * 60_000;
 
 function isNodeErrorCode(error: unknown, code: string): boolean {
@@ -911,9 +1099,19 @@ function createSetupFailureHealthIssue(
   };
 }
 
+/**
+ * Deferred multi-repo Phase B result when the root checkout needs a repair
+ * the user must confirm. Unlike a cancellation (`null`), the Git setup stays
+ * pending until the repair completes or the worktree is torn down.
+ */
 const PHASE_B_NEEDS_REPAIR: typeof WORKTREE_CREATE_NEEDS_REPAIR =
   WORKTREE_CREATE_NEEDS_REPAIR;
 
+/**
+ * The create lifecycle hooks that are the same for every workspace kind: the
+ * eager graph seed, the post-create projections, the caller's hook, the
+ * failure report and the deferred setup's queue.
+ */
 function sharedCreateLifecycle(
   options: CreateWorktreeServiceOptions,
   worktreeId: string,
@@ -931,6 +1129,13 @@ function sharedCreateLifecycle(
 > {
   const startPostCreateSetup = options.startPostCreateSetup === true;
   return {
+    // Desktop creation has a post-create lifecycle that schedules the first
+    // full graph refresh after the setup script settles. Do not put eager
+    // graph cloning on the Git-ready critical path: large published graphs
+    // can take tens of seconds to clone, rebind, checkpoint, and fsync even
+    // in the utility process, leaving the row stuck at "Setting up…" after
+    // the checkout itself is usable. Callers without that lifecycle (for
+    // example the synchronous CLI path) still receive the eager snapshot.
     afterCheckout: async () => {
       if (startPostCreateSetup) return;
       await eagerSeedNewWorktreeCodeGraph({
@@ -960,6 +1165,7 @@ function sharedCreateLifecycle(
         ? beginWorktreePostCreateSetup(options.workspaceId, worktreeId)
         : undefined,
     failed: ({ error, healthIssue, storageUnavailable, storageFailure }) => {
+      // A synchronous create rethrows to its caller, which reports it.
       const recordedError =
         options.deferGitSetup === true
           ? reportGitSetupFailure(error)
@@ -994,6 +1200,10 @@ function sharedCreateLifecycle(
             worktreePath,
             runPhaseB,
           );
+          // A needs-repair detour keeps the setup pending: completing the
+          // repair settles it ready, and dismissing it tears the worktree
+          // down, which settles it cancelled. Sends held for the setup wait
+          // through the repair.
           if (branchName === PHASE_B_NEEDS_REPAIR) return;
           settleGitSetup(branchName === null ? 'cancelled' : 'ready');
           options.onGitSetupSettled?.({
@@ -1015,6 +1225,12 @@ function sharedCreateLifecycle(
   };
 }
 
+/**
+ * Deferred Phase B outlives its create's admission, so it is admitted again
+ * before its first git mutation. A refusal never reaches Phase B's own
+ * failure reporting, so it reports the failure here. The refused list keeps
+ * the git-pending reservation; the health issue shows it as broken.
+ */
 async function admitDeferredPhaseB<T>(
   options: CreateWorktreeServiceOptions,
   worktreeId: string,
@@ -1050,6 +1266,8 @@ function enqueueProjectGitSetup(
   runPhaseB: () => Promise<void>,
 ): void {
   const previous = projectGitSetupQueues.get(projectId) ?? Promise.resolve();
+  // Register the continuation outside creation's authority, not just its observer.
+  // Phase B takes its own routed admission after the queue releases it.
   detachedWorkCallback(() => {
     const current = previous.catch(() => undefined).then(runPhaseB);
     const settled = current.catch(() => undefined);
@@ -1073,11 +1291,14 @@ function startProjectPostCreateSetupSafely(
   }
 
   try {
+    // Setup admits at its sinks instead of holding the create's admission.
+    // `onSettled` runs for completed, failed, and skipped setups alike.
     detachedWorkCallback(() =>
       startSetup(params).catch(onFailure).finally(onSettled),
     )();
     return true;
   } catch {
+    // Post-create setup failure must never roll back git-ready completion.
     return false;
   }
 }
@@ -1093,11 +1314,14 @@ function startWorkspacePostCreateSetupSafely(
   }
 
   try {
+    // Setup admits at its sinks instead of holding the create's admission.
+    // `onSettled` runs for completed, failed, and skipped setups alike.
     detachedWorkCallback(() =>
       startSetup(params).catch(onFailure).finally(onSettled),
     )();
     return true;
   } catch {
+    // Post-create setup failure must never roll back git-ready completion.
     return false;
   }
 }
@@ -1144,7 +1368,6 @@ function archiveWorkerEnvironment(executable: string): {
 }
 
 export async function removeArchivedWorktreeWithWorker(args: {
-  verifyRemaining?: ArchivedContainerTeardownPlan['verifyRemaining'];
   projectId: string;
   containerId: string;
   expectedCreatedAt: string;
@@ -1158,7 +1381,9 @@ export async function removeArchivedWorktreeWithWorker(args: {
   );
   const executable = await getResolvedGitExecutableForSpawn(process.env);
   return withWorktreeRemovalLock(args.referenceRepoPath, async () => {
-    await args.verifyRemaining?.(args.repoId);
+    // Archive teardown already owns a guarded quarantine journal. Keep Git
+    // removal in the archive worker and let an interruption re-enter that
+    // journal on the next archive request.
     await runArchiveIoRequest({
       version: 1,
       type: 'remove-worktree',
@@ -1180,13 +1405,11 @@ export async function removeArchivedWorktreeWithWorker(args: {
 }
 
 export async function removeArchivedDirectoryWithWorker(args: {
-  verifyRemaining?: ArchivedContainerTeardownPlan['verifyRemaining'];
   projectId: string;
   containerId: string;
   expectedCreatedAt: string;
   path: string;
 }): Promise<void> {
-  await args.verifyRemaining?.();
   await runArchiveIoRequest({
     version: 1,
     type: 'remove-directory',
@@ -1364,6 +1587,9 @@ async function safeRemoveWorktreeLocked(
     });
   }
 
+  // Git may already have removed and unregistered the checkout before the
+  // post-removal writer check fails. Preserve that result instead of running
+  // a new pre-removal check which would falsely describe the path as retained.
   if (gitRemovalError instanceof WorktreeProcessCleanupError) {
     return [formatUnregisteredWorktreeWarning(worktreePath, gitRemovalError)];
   }
@@ -1388,6 +1614,10 @@ async function safeRemoveWorktreeLocked(
     }
 
     if (process.platform === 'darwin' && recoveryTarget) {
+      // The native fallback is intentionally reachable only after Git confirms
+      // this exact validated worktree path is no longer registered.
+      // Run as a lifecycle step so a refused or failed lifecycle never reaches
+      // the recursive native removal.
       const nativeRemovalError = await tolerateRemovalWork(
         'checkout-native-removal',
         () =>
@@ -1440,6 +1670,8 @@ async function safeRemoveWorktreeLocked(
       worktreePath,
       physicalRemovalError,
     );
+    // Preserve enough detail in main.log to diagnose why both removal paths
+    // failed while allowing metadata and auxiliary cleanup to continue.
     // eslint-disable-next-line no-console
     console.warn(warning, {
       gitRemovalError: getErrorMessage(gitRemovalError),
@@ -1491,6 +1723,7 @@ async function recoverTimedOutMacosWorktreeRemoval(options: {
   );
 
   try {
+    // A prune that finished during a timeout's helper walk still reports the timeout; the check below decides.
     await pruneWorktrees(options.repoPath).catch((error: unknown) => {
       if (!isWorktreeRemovalTimeoutError(error)) throw normalizeError(error);
     });
@@ -1569,6 +1802,7 @@ async function recoverTimedOutMacosWorktreeRemoval(options: {
   }
 }
 
+/** Platforms that report leftover files as a warning once Git has let go. */
 function tolerantResidueWarningPlatform(): boolean {
   const operatingSystem = hostOperatingSystem();
   return (
@@ -1578,6 +1812,12 @@ function tolerantResidueWarningPlatform(): boolean {
   );
 }
 
+/**
+ * Linux residue wording. A writer-verification failure already says whether
+ * the directory was retained (checked before removal) or removed (checked
+ * after), so its message is reported as is and never rewritten to claim the
+ * opposite.
+ */
 function formatLinuxResidueWarning(
   worktreePath: string,
   error: unknown,
@@ -1640,6 +1880,8 @@ async function removePhysicalWorktreeDirectory(
     await removeDirectory();
     return;
   }
+  // An unlink on Linux succeeds while an old writable descriptor survives, so
+  // check Canopy-owned writers before removal and again after it.
   await withLinuxWorktreeRemovalVerification(worktreePath, removeDirectory);
 }
 
@@ -1844,15 +2086,16 @@ async function recordCreationPhase(
   });
 }
 
+/**
+ * Claims and reserves a create's `git-pending` row through core's claim loop
+ * (CAN-4097 L5-2b), with this create's keyed and boundary attempts.
+ */
 async function reserveCreatedWorktree(
   options: CreateWorktreeServiceOptions,
-  {
-    scope,
-    ...row
-  }: Pick<
+  row: Pick<
     WorktreeCreateReservationBinding,
     'buildWorktree' | 'isCandidateUsable' | 'gitProbe' | 'memberRepos'
-  > & { scope?: MultiRepoCreateScopeCheck },
+  >,
 ): Promise<PersistedReservation> {
   const keyed = options.w5KeyedCreation;
   const boundaryCommit = options.w5BoundaryCommit;
@@ -1879,7 +2122,6 @@ async function reserveCreatedWorktree(
       expectedRevision: options.expectedRevision,
       keyed: keyed?.attempt,
       boundaryAttempt: options.w5BoundaryAttempt,
-      ...(scope ? { scope } : {}),
     },
   );
   return { id: claim.worktreeId, metadataDir: claim.metadataDir, worktree };
@@ -1900,6 +2142,14 @@ function resolveArchiveBranchDeleter(
   return deleteBranch;
 }
 
+// Only warnings that identify unfinished destructive work keep a completed
+// archive in cleanup-required state. Branch preservation, tolerated residue,
+// archive indexing and other informational diagnostics are retry-safe.
+/**
+ * Runs removal work whose own failure the caller handles. Returns that
+ * failure; a lifecycle refusal or journal failure propagates instead, so it
+ * can never fall through to a fallback removal.
+ */
 async function tolerateRemovalWork(
   phase: DestructivePhase,
   work: () => Promise<void>,
@@ -2018,6 +2268,11 @@ async function isSupersededByReusedWorktreeId(
   return worktree !== null && worktree.createdAt !== ref.createdAt;
 }
 
+/**
+ * How a cancelled setup deletes the branches it added: the cancelling
+ * archive's own choice first, else the delete-on-archive preference, by the
+ * archive's rule.
+ */
 async function cancelledSetupBranchDeleter(
   ref: WorktreeSetupCancellationRef,
 ): Promise<typeof deleteBranch | null> {
@@ -2028,28 +2283,28 @@ async function cancelledSetupBranchDeleter(
   );
 }
 
+/**
+ * Deletes a cancelled setup's branches once its cancelling archive has
+ * committed, with the deleter that archive's choice resolves to then: a
+ * choice taken earlier could belong to an attempt that was since abandoned.
+ * A branch that no longer points at the commit it had when cleanup started
+ * is no longer the setup's, so it is kept.
+ */
 async function deleteCancelledSetupBranches(
   ref: WorktreeSetupCancellationRef,
   branches: ReadonlyArray<{ repoPath: string; branchName: string }>,
-  addedCommits?: AddedBranchCommits,
 ): Promise<void> {
   const tipOf = ({
     repoPath,
     branchName,
   }: (typeof branches)[number]): Promise<string | null> =>
     resolveExactRefSha(repoPath, `refs/heads/${branchName}`).catch(() => null);
-  const tips = await settleAll(
-    branches.map((branch) => {
-      const key = addedBranchCommitKey(branch.repoPath, branch.branchName);
-      return addedCommits?.has(key) === true
-        ? Promise.resolve(addedCommits.get(key) ?? null)
-        : tipOf(branch);
-    }),
-  );
+  const tips = await settleAll(branches.map(tipOf));
   await afterWorktreeSetupCancellationCommits(ref, async () => {
     const deleter = await cancelledSetupBranchDeleter(ref);
     if (!deleter) return;
     for (const [index, branch] of branches.entries()) {
+      // shortcut: a branch moved between this read and the delete is still deleted if merged; pass the tip to the delete if that window matters.
       if (tips[index] && (await tipOf(branch)) === tips[index])
         await deleter(branch.repoPath, branch.branchName).catch(() => {});
     }
@@ -2062,9 +2317,9 @@ async function cleanupCancelledSingleRepoSetup(options: {
   worktreePath: string;
   metadataDir: string;
   createdBranchName: string | null;
-  addedCommits: AddedBranchCommits;
 }): Promise<void> {
   if (await isSupersededByReusedWorktreeId(options.setupRef)) {
+    // Nothing to delete, but the choice is still taken.
     await deleteCancelledSetupBranches(options.setupRef, []);
     return;
   }
@@ -2080,7 +2335,6 @@ async function cleanupCancelledSingleRepoSetup(options: {
     createdBranchName
       ? [{ repoPath: referenceRepoPath, branchName: createdBranchName }]
       : [],
-    options.addedCommits,
   );
 
   await removeMetadataDirIfReservationIsStale(
@@ -2094,17 +2348,22 @@ async function cleanupCancelledMultiRepoSetup(options: {
   workspaceId: string;
   worktreeId: string;
   referenceRepoPath: string | undefined;
+  /**
+   * Captured at create: a cancelling archive may already have removed the
+   * row that names these folders.
+   */
   worktreeDir: string;
   reposDir: string;
   rootWorktreePath: string;
   metadataDir: string;
+  /** Every configured member, so a shared repository resolves its owner's folder. */
   configuredRepos: WorkspaceRepoData[];
   repos: WorkspaceRepoData[];
   createdRepoBranches: Map<string, string>;
   rootBranchName: string | null;
-  addedCommits: AddedBranchCommits;
 }): Promise<void> {
   if (await isSupersededByReusedWorktreeId(options.setupRef)) {
+    // Nothing to delete, but the choice is still taken.
     await deleteCancelledSetupBranches(options.setupRef, []);
     return;
   }
@@ -2136,6 +2395,7 @@ async function cleanupCancelledMultiRepoSetup(options: {
 
   await removePhysicalWorktreeDirectory(options.worktreeDir).catch(() => {});
 
+  // Members sharing a repository share its branch: delete it once.
   const branches = new Map<string, { repoPath: string; branchName: string }>();
   for (const repo of options.repos) {
     const branchName = options.createdRepoBranches.get(repo.id);
@@ -2146,21 +2406,54 @@ async function cleanupCancelledMultiRepoSetup(options: {
       });
   }
   const { referenceRepoPath, rootBranchName } = options;
-  await deleteCancelledSetupBranches(
-    options.setupRef,
-    [
-      ...branches.values(),
-      ...(referenceRepoPath && rootBranchName
-        ? [{ repoPath: referenceRepoPath, branchName: rootBranchName }]
-        : []),
-    ],
-    options.addedCommits,
-  );
+  await deleteCancelledSetupBranches(options.setupRef, [
+    ...branches.values(),
+    ...(referenceRepoPath && rootBranchName
+      ? [{ repoPath: referenceRepoPath, branchName: rootBranchName }]
+      : []),
+  ]);
 
   await removeMetadataDirIfReservationIsStale(
     options.setupRef,
     options.metadataDir,
   );
+}
+
+export async function rollbackPersistedReservation(
+  workspaceId: string,
+  worktreeId: string,
+  metadataDir: string,
+  commitRemoval?: (remove: () => Promise<boolean>) => Promise<boolean>,
+): Promise<void> {
+  const storageKey = basename(metadataDir);
+  const layoutHold = await acquireWorktreePanelLayoutCleanupHold(
+    workspaceId,
+    worktreeId,
+    storageKey,
+  );
+  try {
+    const remove = (): Promise<boolean> =>
+      removeWorktreeRecord(workspaceId, worktreeId);
+    const [removed] = await settleEach([
+      commitRemoval ? commitRemoval(remove) : remove(),
+      removeWorktreeDataDirectoryPreservingPanelLayout(
+        workspaceId,
+        worktreeId,
+        {
+          worktreeDataRootDir: getWorktreeDataRootDir(workspaceId),
+          worktreeDataTargetPath: metadataDir,
+        },
+      ),
+    ]);
+    if (removed.status === 'fulfilled') {
+      await layoutHold.queueDeferredPurge();
+    }
+    // The old rollback settles both effects. A keyed outcome must also know its
+    // receipt decision succeeded; otherwise retain the uncertain reservation.
+    if (commitRemoval && removed.status === 'rejected') throw removed.reason;
+  } finally {
+    layoutHold.release();
+  }
 }
 
 function normalizeRequestedBranch(
@@ -2248,6 +2541,10 @@ async function normalizePendingArchiveBranchDeletions(
   return normalized;
 }
 
+/**
+ * A typed base-selection refusal. Only errors deliberately constructed by these
+ * read-only validators are releasable.
+ */
 function worktreeValidationError(
   reason: WorktreeCreationRefusal,
   message: string,
@@ -2280,37 +2577,10 @@ async function ensureBranchCanBeCreated(
       }
     }
   } catch (error) {
+    // These Git probes are read-only. Preserve their actionable failure while
+    // allowing the owning keyed attempt to release its pre-effect reservation.
     throw attempt?.validationError(normalizeError(error)) ?? error;
   }
-}
-
-async function readExistingBranchFact(
-  repoPath: string,
-  branchName: string,
-): Promise<ExistingBranchFact> {
-  let originRefreshed = true;
-  try {
-    await fetchOrigin(repoPath, {
-      nonInteractive: true,
-      timeoutMs: FETCH_TIMEOUT_MS,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      dropAskpass: true,
-    });
-  } catch {
-    originRefreshed = await isOriginAbsent(repoPath);
-  }
-  const [local, remote, checkedOut] = await settleAll([
-    doesLocalBranchExist(repoPath, branchName),
-    doesRemoteBranchExist(repoPath, branchName),
-    listCheckedOutBranches(repoPath),
-  ]);
-  const checkedOutAt = checkedOut.get(branchName);
-  return {
-    local,
-    remote,
-    originRefreshed,
-    ...(checkedOutAt === undefined ? {} : { checkedOutAt }),
-  };
 }
 
 async function ensureExistingBranchIsUsable(
@@ -2320,28 +2590,47 @@ async function ensureExistingBranchIsUsable(
   namespace?: 'local' | 'origin',
 ): Promise<void> {
   attempt?.beforeEffects();
-  const fact = await readExistingBranchFact(repoPath, branchName);
+  // The caller is still waiting to leave its composer, so a credential prompt
+  // or stalled remote must not hold creation open. The signal also bounds an
+  // in-flight fetch this call joins. A failed fetch falls back to the local
+  // and remote-tracking refs already present.
+  let originRefreshed = true;
+  try {
+    await fetchOrigin(repoPath, {
+      nonInteractive: true,
+      timeoutMs: WORKTREE_GIT_TIMEOUT_MS,
+      signal: AbortSignal.timeout(WORKTREE_GIT_TIMEOUT_MS),
+    });
+  } catch {
+    originRefreshed = false;
+  }
+  const [localExists, remoteExists] = await settleAll([
+    doesLocalBranchExist(repoPath, branchName),
+    doesRemoteBranchExist(repoPath, branchName),
+  ]);
   const found =
     namespace === 'local'
-      ? fact.local
+      ? localExists
       : namespace === 'origin'
-        ? fact.remote
-        : fact.local || fact.remote;
+        ? remoteExists
+        : localExists || remoteExists;
   if (!found) {
     throw new WorktreeCreationRefusedError(
       'branch-not-found',
-      fact.originRefreshed
+      originRefreshed
         ? `Branch "${branchName}" was not found`
         : `Branch "${branchName}" was not found, and origin could not be refreshed`,
     );
   }
-  if (namespace === 'origin' && fact.local) {
+  // The origin branch is a different identity from a same-named local branch.
+  if (namespace === 'origin' && localExists) {
     throw new WorktreeCreationRefusedError(
       'branch-reserved',
       `Branch "${branchName}" already exists locally`,
     );
   }
-  const usedAt = fact.checkedOutAt;
+  const checkedOut = await listCheckedOutBranches(repoPath);
+  const usedAt = checkedOut.get(branchName);
   if (usedAt) {
     throw new WorktreeCreationRefusedError(
       'branch-checked-out',
@@ -2351,6 +2640,13 @@ async function ensureExistingBranchIsUsable(
   }
 }
 
+/**
+ * Refuses a suggested branch another checkout of any target repository holds
+ * before the reservation. Found only in (deferred) setup, the failure leaves a
+ * recovery-required row that keeps the branch name, so every later create
+ * with it is refused as "already in use". Local and read-only; setup still
+ * checks again.
+ */
 async function ensureSuggestedBranchIsNotCheckedOut(
   repoPaths: readonly string[],
   branchName: string,
@@ -2359,6 +2655,7 @@ async function ensureSuggestedBranchIsNotCheckedOut(
   const lists = await settleEach(
     repoPaths.map((repoPath) => listCheckedOutBranches(repoPath)),
   );
+  // An unreadable list refuses nothing here; setup's own check decides.
   const usedAt = lists
     .map((list) =>
       list.status === 'fulfilled' ? list.value.get(branchName) : undefined,
@@ -2412,12 +2709,11 @@ async function isBranchNameAvailableInAllRepos(
 
 function usesExactBaseBranch(options: CreateWorktreeServiceOptions): boolean {
   return (
-    options.baseBranch !== undefined &&
-    isExplicitWorktreeBaseBranch(options.baseBranch)
+    options.baseBranchResolution === 'exact-branch' ||
+    (options.baseBranch !== undefined &&
+      isExplicitWorktreeBaseBranch(options.baseBranch))
   );
 }
-
-const ORIGIN_BASE_FETCH = { dropAskpass: true } as const;
 
 async function resolveExactBaseBranch(
   repoPath: string,
@@ -2429,7 +2725,7 @@ async function resolveExactBaseBranch(
   if (target) {
     if (target.isRemote && allowNetwork) {
       attempt?.beforeEffects();
-      await fetchOrigin(repoPath, ORIGIN_BASE_FETCH);
+      await fetchOrigin(repoPath);
     }
     const trackedBranch = target.branchName;
     const ref = target.isRemote
@@ -2439,6 +2735,8 @@ async function resolveExactBaseBranch(
       () => undefined,
     );
     if (commit && GIT_OBJECT_ID_RE.test(commit)) {
+      // The suffix makes Git parse a commit instead of preferring a branch
+      // whose name happens to be the same hexadecimal object ID.
       return {
         trackedBranch,
         startPoint: `${commit}^{commit}`,
@@ -2467,6 +2765,10 @@ async function resolveBaseBranch(
     );
   }
 
+  // Internal restore and shared-container callers can name an exact published
+  // commit instead of a movable branch. Prefer the local object already copied
+  // with a replica; existing workspaces get one ordinary origin fetch before
+  // falling back to branch resolution for valid 40-hex branch names.
   let fetchedOrigin = false;
   if (/^[a-fA-F0-9]{40}$/.test(baseBranch)) {
     let available = await hasLocalCommit(repoPath, baseBranch);
@@ -2485,7 +2787,7 @@ async function resolveBaseBranch(
     const trackedBranch = baseBranch.slice('origin/'.length);
     if (allowNetwork && !fetchedOrigin) {
       attempt?.beforeEffects();
-      await fetchOrigin(repoPath, ORIGIN_BASE_FETCH);
+      await fetchOrigin(repoPath);
     }
     if (!(await doesRemoteBranchExist(repoPath, trackedBranch))) {
       throw worktreeValidationError(
@@ -2501,6 +2803,8 @@ async function resolveBaseBranch(
   }
 
   if (baseBranch.startsWith('refs/')) {
+    // Legacy callers can name a local branch whose name itself starts with
+    // refs/. Resolve the actual local ref before treating the input as a revision.
     const startPoint = await resolveExactRefStartPoint(
       repoPath,
       `refs/heads/${baseBranch}`,
@@ -2524,6 +2828,9 @@ async function resolveBaseBranch(
       startPoint: `refs/remotes/origin/${baseBranch}`,
     };
   }
+  // A tag or abbreviated commit, which `git worktree add` accepts as a start
+  // point. Peeled to its commit so the start point can't move; a leading `-`
+  // would be read as an option.
   if (!baseBranch.startsWith('-')) {
     const commit = await resolveRefSha(
       repoPath,
@@ -2556,7 +2863,7 @@ async function resolveQualifiedBaseBranch(
   if (prefix) {
     if (prefix === remotePrefix && allowNetwork) {
       attempt?.beforeEffects();
-      await fetchOrigin(repoPath, ORIGIN_BASE_FETCH);
+      await fetchOrigin(repoPath);
     }
     const startPoint = await resolveExactRefStartPoint(repoPath, ref).catch(
       () => undefined,
@@ -2626,6 +2933,7 @@ async function resolveSingleRepoWorktreeEffective(
   };
 }
 
+/** `configuredRepos` maps a member sharing a repository to its owner's folder. */
 async function resolveWorkspaceWorktreeEffective(
   workspaceId: string,
   worktreeId: string,
@@ -2684,6 +2992,21 @@ async function resolveWorkspaceWorktreeEffective(
   };
 }
 
+/**
+ * Cheap, shadow-free workspace lookup for worktree-service flows.
+ *
+ * This must NOT route through `listWorkspaceItems`/`readAllSidebarItems`: the
+ * full sidebar read resolves baseline scripts/hooks/manifests, which for
+ * source-backed workspaces goes through `ensureRepoShadow` — a per-repo lock
+ * that can be network-bound (stale shadow refresh) or backed up behind other
+ * baseline readers. Callers here sit on latency-sensitive paths (worktree
+ * creation phase A, the diff-stats batch, archive/repair), and blocking them
+ * on the shadow lock froze the Home composer's new-worktree send for ~10s+ on
+ * real workspaces. The assembled item carries the identity, repo list, and
+ * persisted worktree rows those callers use — none of the resolved
+ * script/hook enrichment (`effectiveScripts`, `worktreeEffective`, ...) the
+ * full sidebar read adds. See docs/repo-shadow.md ("Latency invariant").
+ */
 async function getWorkspaceById(
   workspaceId: string,
   readOnly = false,
@@ -2957,6 +3280,20 @@ function recordCompletedWorktreeDeletionUsage(options: {
   }
 }
 
+/** The boot-recovery creation rollback's removal; archives decide theirs. */
+async function removeWorktreeRecord(
+  workspaceId: string,
+  worktreeId: string,
+): Promise<boolean> {
+  const removedWorktrees = await removeWorkspaceWorktrees(
+    workspaceId,
+    (worktree) => worktree.uuid === worktreeId,
+  );
+  return removedWorktrees.length > 0;
+}
+
+/** Refreshing refs during admission is not checkout or publication uncertainty.
+ * Keep fetch's ordinary accounting everywhere else, including setup. */
 function creationPreparationAttempt(
   attempt: W5KeyedAttempt | undefined,
 ): W5KeyedAttempt | undefined {
@@ -2984,6 +3321,8 @@ async function withCreationFailureAccounting<T>(
   try {
     return await create({ ...options, w5KeyedCreation: { ...keyed, attempt } });
   } catch (error) {
+    // These readers and branch/base probes cannot allocate a checkout or
+    // publish a row. Do not teach the generic keyed runner to release errors.
     if (!effectsStarted) throw attempt.validationError(normalizeError(error));
     throw error;
   }
@@ -2992,6 +3331,7 @@ async function withCreationFailureAccounting<T>(
 export function createSingleRepoWorktree(
   ...args: Parameters<typeof createAdmittedSingleRepoWorktree>
 ): Promise<CreateWorktreeResponse> {
+  // Admitted before git checks, the metadata reservation and its list row.
   return withCreationFailureAccounting(args[0], (options) =>
     withStorageAdmission([WORKTREE_LIST_STORAGE], () =>
       createAdmittedSingleRepoWorktree(options),
@@ -3146,6 +3486,9 @@ async function createAdmittedSingleRepoWorktree(
     },
   });
 
+  // Deferred desktop creation exposes the git-pending reservation to the
+  // renderer immediately. Seed its mode before that response can be observed
+  // so the first layout hydration cannot cache a missing file as Advanced.
   await seedCreatedWorktreePanelLayoutMode(options, reservation.id);
 
   const worktreePath = getWorktreeDir(options.workspaceId, reservation.id);
@@ -3221,14 +3564,11 @@ async function createAdmittedSingleRepoWorktree(
     workspaceId: options.workspaceId,
     worktreeId: reservation.id,
   };
-  const addedCommits: AddedBranchCommits = new Map();
 
   return runSingleRepoCreation(
     singleRepoWorktreeCreatePorts<CreateWorktreeResponse>({
       checkout: { target, repoPath: referenceRepoPath, worktreePath },
       deferred: shouldDeferGitSetup,
-      checkoutStartCommits: options.checkoutStartCommits,
-      addedCommits,
       branchFacts: {
         suggestedExists: (_target, branch) =>
           resolveSuggestedBranchExists(
@@ -3259,7 +3599,6 @@ async function createAdmittedSingleRepoWorktree(
             worktreePath,
             metadataDir: reservation.metadataDir,
             createdBranchName,
-            addedCommits,
           });
           consumeWorktreeSetupCancellation(setupRef);
         },
@@ -3435,48 +3774,13 @@ async function resolveMappedMultiRepoBaseBranches(
   return Object.fromEntries(entries);
 }
 
-async function readScopeOwner(workspaceId: string): Promise<string | null> {
-  const read = await readWorkspaceOwnership(workspaceId);
-  if (read.authority === 'absent') return null;
-  if (read.authority !== 'ok')
-    refuseWorktreeCreation(
-      'configuration-unavailable',
-      "Couldn't create this worktree because this project's settings couldn't be read.",
-    );
-  return read.owner
-    ? `${read.owner.organizationId}/${read.owner.projectId}`
-    : null;
-}
-
-async function readExistingBranchFacts(
-  groups: readonly IncludedCheckoutGroup[],
-  branchName: string,
-): Promise<ReadonlyMap<string, ExistingBranchFact>> {
-  return new Map(
-    await settleAll(
-      groups.map(
-        async (group) =>
-          [
-            group.dirName,
-            await readExistingBranchFact(group.repoPath, branchName),
-          ] as const,
-      ),
-    ),
-  );
-}
-
-function checkoutGroupNames(
-  groups: readonly IncludedCheckoutGroup[],
-): (dirName: string) => string {
-  const names = new Map(
-    groups.map((group) => [group.dirName, group.members[0].name]),
-  );
-  return (dirName) => names.get(dirName) ?? dirName;
-}
-
+/** A checkout a multi-repo create makes: one per repository its included members use. */
 interface IncludedCheckoutGroup {
+  /** The owner's id across every configured member: the folder under `repos/`. */
   dirName: string;
+  /** The owner's repository path text, which records and CLI delete compare. */
   repoPath: string;
+  /** The group's included members in config order; never empty. */
   members: [WorkspaceRepoData, ...WorkspaceRepoData[]];
 }
 
@@ -3504,6 +3808,7 @@ function includedCheckoutGroups(
   );
 }
 
+/** The first value a group's owner folder, then its included members, carries. */
 function groupValue<T>(
   group: IncludedCheckoutGroup,
   valueOf: (repoId: string) => T | undefined,
@@ -3515,6 +3820,12 @@ function groupValue<T>(
   return undefined;
 }
 
+/**
+ * Keys each group's mapped base under its first included member, which
+ * `repoPaths` resolves. A shared checkout has one start point, so the first
+ * mapped member in config order wins and a differing base is logged.
+ * Ungrouped keys pass through, so unknown repositories are still refused.
+ */
 function groupMappedBaseBranches(
   groups: readonly IncludedCheckoutGroup[],
   baseBranchesByRepo: Record<string, string>,
@@ -3552,6 +3863,7 @@ function ownValue<T>(record: Record<string, T>, key: string): T | undefined {
     : undefined;
 }
 
+/** Copies each group's value to every included member of the group. */
 function fanOutToGroupMembers<T>(
   byRepoId: Record<string, T>,
   groups: readonly IncludedCheckoutGroup[],
@@ -3565,9 +3877,45 @@ function fanOutToGroupMembers<T>(
   return result;
 }
 
+/** `repos` is every configured member, so a shared repository resolves its owner's folder. */
+export async function rollbackWorkspaceWorktree(
+  workspaceId: string,
+  worktreeId: string,
+  worktreeDir: string,
+  repos: WorkspaceConfigFile['repos'],
+  repoIds: string[],
+  sourceRepoPath?: string,
+): Promise<void> {
+  try {
+    for (const repo of memberCheckoutSweep(repos, repoIds)) {
+      const repoWorktreePath = getWorkspaceWorktreeRepoDir(
+        workspaceId,
+        worktreeId,
+        repo.id,
+      );
+
+      await safeRemoveWorktree(repo.repoPath, repoWorktreePath, {
+        workspaceId,
+        worktreeId,
+        repoId: repo.id,
+      }).catch(() => {});
+    }
+
+    if (sourceRepoPath) {
+      await safeRemoveWorktree(sourceRepoPath, worktreeDir, {
+        workspaceId,
+        worktreeId,
+      }).catch(() => {});
+    }
+  } finally {
+    await removePhysicalWorktreeDirectory(worktreeDir);
+  }
+}
+
 export function createMultiRepoWorktree(
   ...args: Parameters<typeof createAdmittedMultiRepoWorktree>
 ): Promise<CreateWorkspaceWorktreeResponse> {
+  // Admitted before git checks, the metadata reservation and its list row.
   return withCreationFailureAccounting(args[0], (options) =>
     withStorageAdmission([WORKTREE_LIST_STORAGE], () =>
       createAdmittedMultiRepoWorktree(options),
@@ -3588,11 +3936,15 @@ async function createAdmittedMultiRepoWorktree(
     validateId(options.baseWorktreeId, 'baseWorktreeId');
   }
 
-  const readOnlyRead =
+  // Phase A must stay fast and shadow-free so the reservation response is
+  // bounded by plain filesystem reads — `getWorkspaceById` guarantees that
+  // (see its doc comment and docs/repo-shadow.md "Latency invariant").
+  const workspace = await getWorkspaceById(
+    options.workspaceId,
     !!options.w5KeyedCreation ||
-    !!options.w5BoundaryCommit?.expectedRevisions ||
-    !!options.w5BoundaryCommit?.beforeDecision;
-  const workspace = await getWorkspaceById(options.workspaceId, readOnlyRead);
+      !!options.w5BoundaryCommit?.expectedRevisions ||
+      !!options.w5BoundaryCommit?.beforeDecision,
+  );
   if (workspace.type !== 'multi-repo') {
     refuseWorktreeCreation(
       'unsupported-workspace',
@@ -3634,25 +3986,11 @@ async function createAdmittedMultiRepoWorktree(
     ? workspace.repos.filter((repo) => requestedRepoIds.has(repo.id))
     : workspace.repos;
   const checkoutGroups = includedCheckoutGroups(workspace.repos, includedRepos);
-  const scopeCheck: MultiRepoCreateScopeCheck = {
-    admitted: multiRepoCreateScope(
-      await readScopeOwner(options.workspaceId),
-      workspace.repos,
-      includedRepoIds,
-    ),
-    read: async () => {
-      const owner = await readScopeOwner(options.workspaceId);
-      const current = await getWorkspaceById(options.workspaceId, readOnlyRead);
-      return {
-        owner,
-        repos: current.type === 'multi-repo' ? current.repos : [],
-      };
-    },
-  };
 
   const referenceRepoPath = workspace.sourceRepoPath
     ? await resolveWorkspaceReferenceRepoPath(workspace.sourceRepoPath)
     : undefined;
+  // One entry per checkout: members sharing a repository resolve and probe it once.
   const repoPaths = [
     ...(referenceRepoPath
       ? [{ repoId: WORKSPACE_ROOT_REPO_ID, repoPath: referenceRepoPath }]
@@ -3693,26 +4031,6 @@ async function createAdmittedMultiRepoWorktree(
   }
   const defaultBranchTimestamp = Date.now();
 
-  const existingBranchFacts =
-    existingBranch && !existingBranchRepoPaths
-      ? await readExistingBranchFacts(checkoutGroups, existingBranch)
-      : null;
-  const checkoutName = checkoutGroupNames(checkoutGroups);
-  const existingBranchFound =
-    existingBranch && existingBranchFacts
-      ? referenceRepoPath
-        ? new Map(
-            [...existingBranchFacts].map(([dirName, fact]) => [
-              dirName,
-              fact.local || fact.remote,
-            ]),
-          )
-        : assertExistingBranchUsable(
-            existingBranchFacts,
-            existingBranch,
-            checkoutName,
-          )
-      : null;
   let baseResolutions: Record<string, BaseBranchResolution> | null = null;
   if (
     existingBranch &&
@@ -3725,8 +4043,6 @@ async function createAdmittedMultiRepoWorktree(
       preparationAttempt,
     );
   }
-  if (existingBranch && referenceRepoPath && existingBranchFacts)
-    assertOriginChecked(existingBranchFacts, existingBranch, checkoutName);
   if (suggestedBranch) {
     await ensureSuggestedBranchIsNotCheckedOut(
       repoPaths.map((entry) => entry.repoPath),
@@ -3842,9 +4158,10 @@ async function createAdmittedMultiRepoWorktree(
       runGit: runWorktreeNameProbeGit,
     },
     memberRepos: workspace.repos,
-    scope: scopeCheck,
   });
 
+  // Keep creation-time layout policy ahead of the deferred reservation
+  // response for the same reason as the single-repository path above.
   await seedCreatedWorktreePanelLayoutMode(options, reservation.id);
 
   const worktreeDir = getWorkspaceWorktreeDir(
@@ -3884,7 +4201,8 @@ async function createAdmittedMultiRepoWorktree(
       throw new Error('The worktree checkout was not admitted.');
     return repoPath;
   };
-  const addedCommits: AddedBranchCommits = new Map();
+  // Phase B's host effects through core's ports (CAN-4097 L5-2c-a); its
+  // adds stay direct until L5-2c-b moves phase B into core.
   const hostPorts = multiRepoWorktreeCreateHostPorts({
     root: {
       target: rootTarget,
@@ -3894,6 +4212,7 @@ async function createAdmittedMultiRepoWorktree(
     members: checkoutGroups.map((group) => ({
       target: groupTarget(group),
       repoPath: group.members[0].repoPath,
+      // The probe reads the group's config path text, as it always has.
       branchNameProbeRepoPath: group.repoPath,
       worktreePath: join(reposDir, group.dirName),
     })),
@@ -3908,8 +4227,6 @@ async function createAdmittedMultiRepoWorktree(
       assertCreatable: (targets, branch) =>
         ensureBranchCanBeCreated(targets.map(repoPathOf), branch),
     },
-    checkoutStartCommits: options.checkoutStartCommits,
-    addedCommits,
   });
   const startPointOf = (
     repoId: string,
@@ -3940,12 +4257,7 @@ async function createAdmittedMultiRepoWorktree(
         memberIds: group.members.map((member) => member.id),
         ...startPointOf(repo.id),
         ...(defaultStartPoint ? { defaultStartPoint } : {}),
-        ...(existingBranchFound
-          ? {
-              existingBranchFound:
-                existingBranchFound.get(group.dirName) === true,
-            }
-          : {}),
+        // The archive may name the repository in any member's path text.
         ...(existingBranchRepoPaths
           ? {
               restoredBranchExpected: [...existingBranchRepoPaths].some(
@@ -3999,7 +4311,6 @@ async function createAdmittedMultiRepoWorktree(
             repos: includedRepos,
             createdRepoBranches: new Map(createdRepoBranches),
             rootBranchName,
-            addedCommits,
           });
           consumeWorktreeSetupCancellation(setupRef);
         },
@@ -4076,6 +4387,9 @@ async function createAdmittedMultiRepoWorktree(
           ),
         rootFailureHealthIssue: (error) =>
           createSetupFailureHealthIssue(worktreeDir, error),
+        // Deferred repair contract (Task I1): the root checkout exists but has
+        // blocking issues and repair was not pre-authorized. The row, metadata
+        // and checkout identity stay for explicit recovery.
         needsRepair: (event) => {
           if (options.onNeedsRepair) {
             options.onNeedsRepair({
@@ -4100,6 +4414,8 @@ async function createAdmittedMultiRepoWorktree(
               ? { ...response(branchName), setupPhase }
               : response(branchName);
           }
+          // Synchronous callers retain the existing throw / needsRepair
+          // response; the identity survives a repair requirement.
           if (
             !startPostCreateSetup &&
             options.surfaceNeedsRepairInResponse !== true
@@ -4166,11 +4482,16 @@ async function createAdmittedMultiRepoWorktree(
         isWorktreeSnapshotRefusalError(reason) ? reason.code : undefined,
       trackedRepoBaseBranches,
       deferred: shouldDeferGitSetup,
-      scope: scopeCheck,
     },
   );
 }
 
+/**
+ * Archive retention removes the checkout in a utility worker whose process
+ * tree excludes main's providers, so main verifies its own writers around
+ * that teardown: after live cleanup drained them, before and after removal.
+ * Without a retained container the in-process removal verifies on its own.
+ */
 function retainedArchiveWriterVerification(
   worktreePath: string,
   archiveContainer: PreparedWorktreeArchiveContainer | undefined,
@@ -4178,6 +4499,8 @@ function retainedArchiveWriterVerification(
   return (run) =>
     archiveContainer
       ? withLinuxWorktreeRemovalVerification(worktreePath, run, {
+          // Include the sibling before teardown starts: an interrupted archive
+          // may already have moved the checkout there before this retry.
           additionalPaths: [
             join(
               dirname(worktreePath),
@@ -4206,6 +4529,8 @@ async function cleanupLiveStateIfNeeded(
   );
 }
 
+// Check before recording quarantine intent, so a mismatch still admits
+// Keep worktree. Snapshot verification checks again after the move.
 async function assertAutoArchiveBranchesBeforeQuarantine(
   worktreePath: string,
   repositories: ArchivedContainerManifestV2['gitState']['repositories'],
@@ -4224,11 +4549,13 @@ async function assertAutoArchiveBranchesBeforeQuarantine(
 async function prepareWorktreeArchiveContainer(options: {
   workspaceId: string;
   worktreeId: string;
+  /** See {@link archivedContainerIdOfWorktree}; defaults to the worktree ID. */
   containerId?: string;
   workspaceType: 'single-repo' | 'multi-repo';
   worktreePath: string;
   persistedWorktree: WorktreeData | null;
   retainAsArchivedContainer: boolean;
+  requireArchivedContainer?: boolean;
   captureWorkspaceRootFiles?: boolean;
   expectedAutoArchiveBranches?: readonly AutoArchiveBranchPin[];
   resumeRecordedBranchDeletion?: boolean;
@@ -4255,6 +4582,7 @@ async function prepareWorktreeArchiveContainer(options: {
     options.workspaceId,
   );
 
+  // Retention may lapse before a failed archive's redo (CAN-5011).
   const committedManifest = await readArchivedContainerManifestIncludingExpired(
     options.workspaceId,
     containerId,
@@ -4272,12 +4600,12 @@ async function prepareWorktreeArchiveContainer(options: {
         'An archived container with this worktree id already exists.',
       );
     }
-    const saved = await saveNewestChats(options, committedManifest);
     return {
       manifest:
-        options.lockAfterArchive === true && saved.lockedAt === undefined
-          ? { ...saved, lockedAt: saved.archivedAt }
-          : saved,
+        options.lockAfterArchive === true &&
+        committedManifest.lockedAt === undefined
+          ? { ...committedManifest, lockedAt: committedManifest.archivedAt }
+          : committedManifest,
       warnings: [],
       teardownCompleted: true,
     };
@@ -4286,7 +4614,6 @@ async function prepareWorktreeArchiveContainer(options: {
   await requireArchivePublicationDaemon(
     options.lockAfterArchive ? 'core.worktree.archive' : 'core.worktree.delete',
   );
-  const captureChats = ambientArchivedContainerCapture();
   const capture = options.captureWorkspaceRootFiles
     ? await destructiveCall(
         'retained-payload-capture',
@@ -4298,8 +4625,6 @@ async function prepareWorktreeArchiveContainer(options: {
           managedRepoIds: options.managedRepoIds,
           expectedCreatedAt: options.persistedWorktree.createdAt,
           sourceWorktreeId: options.worktreeId,
-          retryWorktreeFenceRelease: true,
-          ...(captureChats ? { captureChats } : {}),
         },
       )
     : await destructiveCall(
@@ -4310,13 +4635,18 @@ async function prepareWorktreeArchiveContainer(options: {
         {
           expectedCreatedAt: options.persistedWorktree.createdAt,
           sourceWorktreeId: options.worktreeId,
-          retryWorktreeFenceRelease: true,
-          ...(captureChats ? { captureChats } : {}),
         },
       );
   try {
     setArchivePhase('git-capture');
     const persisted = options.persistedWorktree;
+    // A files-only restore deliberately stores its old linked .git pointer as
+    // evidence outside the checkout. If it is still Git-less, preserve the
+    // restored files through the same recovery path on a later archive. An
+    // installed pointer always goes through normal Git identity validation.
+    // A checkout already absent at admission has no Git effect to attempt.
+    // Preserve launch's established sidecar-only reconciliation without turning
+    // its expected read-only Git refusal into an uncertain captured effect.
     const staged = hasDestructiveLifecycle()
       ? await readArchivedGitStagedDescriptor(options.workspaceId, containerId)
       : null;
@@ -4377,11 +4707,15 @@ async function prepareWorktreeArchiveContainer(options: {
           )),
         };
       } catch (error) {
+        // A snapshot refusal takes the files-only recovery too (CAN-6776). It
+        // keeps the checkout, not the index, as that path always has; the
+        // archive warning and restore disclosure say so.
         const refusal = worktreeSnapshotRefusalDiagnostic(error);
         if (!refusal && !isArchivedGitCaptureRecoveryRequiredError(error))
           throw error;
         acknowledgeArchiveCaptureRefusal();
         if (refusal) {
+          // The message names the version of the Git the capture spawned.
           recordArchiveGitCaptureRefusal({
             message: refusal.message,
             gitExecutable: refusal.gitExecutable,
@@ -4456,6 +4790,9 @@ async function prepareWorktreeArchiveContainer(options: {
         });
       }
     }
+    // Per-chat archived chats keep their session ids and must resume after a
+    // later per-chat restore — capture their provider state alongside the live
+    // tabs'.
     const warnings = await destructiveCall(
       'provider-capture',
       captureArchivedContainerProviderState,
@@ -4497,6 +4834,16 @@ async function prepareWorktreeArchiveContainer(options: {
       ...(options.restoreScope ? { restoreScope: options.restoreScope } : {}),
       originalWorktree: persisted,
     };
+    if (!gitCapture) {
+      return {
+        warnings,
+        teardownCompleted: true,
+        manifest: {
+          version: 1,
+          ...manifestBase,
+        },
+      };
+    }
     return {
       warnings,
       manifest: {
@@ -4505,13 +4852,51 @@ async function prepareWorktreeArchiveContainer(options: {
       },
     };
   } catch (error) {
+    // Defer the scheduler-backed service to archive rollback; loading the
+    // worktree service must not initialize watcher process lifecycle state.
     const { getAppAdvisorWatcherService } =
       await import('../app-advisor/watchers');
-    await getAppAdvisorWatcherService()
-      .releaseLocalScopeFence(options.workspaceId, options.worktreeId, {
-        retryOnFailure: true,
-      })
-      .catch(() => undefined);
+    await getAppAdvisorWatcherService().releaseLocalScopeFence(
+      options.workspaceId,
+      options.worktreeId,
+    );
+    throw error;
+  }
+}
+
+async function resolveArchiveRetentionDecision(options: {
+  workspaceId: string;
+  /** The container its archive stages under. */
+  containerId: string;
+  worktreePath: string;
+  retainAsArchivedContainer?: boolean;
+  deleteWithoutRetentionIfMissing?: boolean;
+}): Promise<{
+  retainAsArchivedContainer: boolean;
+  worktreeMissing: boolean;
+}> {
+  if (options.retainAsArchivedContainer === false) {
+    return { retainAsArchivedContainer: false, worktreeMissing: false };
+  }
+  if (options.deleteWithoutRetentionIfMissing !== true) {
+    return { retainAsArchivedContainer: true, worktreeMissing: false };
+  }
+  try {
+    await lstat(options.worktreePath);
+    return { retainAsArchivedContainer: true, worktreeMissing: false };
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') {
+      const staged = await readArchivedGitStagedDescriptor(
+        options.workspaceId,
+        options.containerId,
+      );
+      if (staged?.status === 'ready' && staged.teardown) {
+        // A verified or pending archive quarantine owns the missing checkout.
+        // Resume its journal instead of treating this as an empty hard delete.
+        return { retainAsArchivedContainer: true, worktreeMissing: false };
+      }
+      return { retainAsArchivedContainer: false, worktreeMissing: true };
+    }
     throw error;
   }
 }
@@ -4526,6 +4911,16 @@ function consumeSetupCancellationOnError(
   throw normalizeError(error);
 }
 
+/**
+ * Tells the Ledger that a worktree was archived with retention or permanently
+ * deleted, so its scope becomes read-only or retires. Call only after the
+ * container's own commit: the archive manifest for a retained archive, the
+ * worktree record's removal for a deletion. `record` identifies the
+ * incarnation by its creation time: the manifest, which carries the verified
+ * original one, or the deletion's setup reference. The participant returns at
+ * once, so no archive lock is held while it waits on Ledger storage. The
+ * worktree's live share ends too (CAN-10455), whatever the record.
+ */
 function notifyLedgerOfWorktreeArchive(
   workspaceId: string,
   worktreeId: string,
@@ -4533,6 +4928,8 @@ function notifyLedgerOfWorktreeArchive(
   retained: boolean,
 ): void {
   endLiveShareOfRemovedEntry({ projectId: workspaceId, entryId: worktreeId });
+  // Without a persisted record no incarnation is known; startup
+  // reconciliation settles any scope left behind.
   if (!record?.createdAt) return;
   try {
     notifyLedgerContainerArchived(
@@ -4542,9 +4939,17 @@ function notifyLedgerOfWorktreeArchive(
       },
       { retained },
     );
-  } catch {}
+  } catch {
+    // The participant never throws. A defect in it must not fail an archive
+    // past its commit point; startup reconciliation settles the scope.
+  }
 }
 
+/**
+ * Journal decisions remain internal and precede Git removal. Carry forward only
+ * revisions this attempt itself advanced, so final removal still refuses a
+ * concurrent edit without conflicting with its own durable safety journal.
+ */
 async function updateArchiveJournalRow(
   commit: W5CommitOptions | undefined,
   workspaceId: string,
@@ -4583,9 +4988,11 @@ async function updateArchiveJournalRow(
 }
 
 interface FinalizeArchiveCleanupOptions {
+  /** Canonical row-removal decision only; never holds locks across teardown. */
   w5Commit?: W5CommitOptions;
   workspaceId: string;
   worktreeId: string;
+  /** See {@link archivedContainerIdOfWorktree}; defaults to the worktree ID. */
   containerId?: string;
   mode: 'persisted-only' | 'live-service';
   liveServices?: WorktreeArchiveLiveServices;
@@ -4604,6 +5011,7 @@ interface FinalizeArchiveCleanupOptions {
   onArchiveDeletionCommitted?: () => void;
 }
 
+/** Finalize's per-removal state, which core passes back to the host. */
 export interface ElectronFinalizeContext {
   w5Commit?: W5CommitOptions;
   workspaceId: string;
@@ -4625,6 +5033,7 @@ function archiveContainerOf(
   return context.archiveContainer;
 }
 
+/** Finalize's host members (CAN-4098 L6b-1); core orders and journals them. */
 export const electronFinalizeHost: W5FinalizeHost<ElectronFinalizeContext> = {
   setPhase: (_context, phase) => {
     setArchivePhase(phase);
@@ -4665,9 +5074,7 @@ export const electronFinalizeHost: W5FinalizeHost<ElectronFinalizeContext> = {
       observabilityMode: context.mode,
       purgeObservabilityData: context.liveServices?.purgeObservabilityData,
       chatSearchDisposition,
-      containerId: context.containerId,
       deferLocalWatcherCancellationCommit: true,
-      failWhileChatsStay: !isRestoreRollback(),
       ...(context.captured ? { captured: context.captured } : {}),
     }),
   cleanupCompatibilitySymlinks: (context) =>
@@ -4676,6 +5083,8 @@ export const electronFinalizeHost: W5FinalizeHost<ElectronFinalizeContext> = {
       : Promise.resolve([]),
   async publishArchivedContainer(context) {
     const warnings: string[] = [];
+    // Break the worktree-service ↔ chat-search initialization cycle; archive
+    // indexing is needed only after the container commit point.
     const { getChatSearchService } = await import('../chat-search/service');
     try {
       await getChatSearchService().worktreeContainerArchived(
@@ -4693,6 +5102,9 @@ export const electronFinalizeHost: W5FinalizeHost<ElectronFinalizeContext> = {
       });
     }
     broadcastArchivedContainersChanged(context.workspaceId);
+    // Every payload (chats, executions, attachments, workspace-root files)
+    // and the Git snapshot are in place; measure the footprint off the
+    // removal path so the caller never waits on a directory walk.
     scheduleArchivedContainerDiskUsage(
       context.workspaceId,
       context.containerId,
@@ -4700,6 +5112,8 @@ export const electronFinalizeHost: W5FinalizeHost<ElectronFinalizeContext> = {
     return warnings;
   },
   async refuseUnlessListAuthoritative(context) {
+    // This read shares the row-removal list lock, so an unreadable sibling
+    // cannot be lost between recovery validation and the canonical write.
     const list = await readWorkspaceWorktreesDetailed(context.workspaceId, {
       persistRemovalCleanup: false,
     });
@@ -4752,6 +5166,7 @@ export const electronFinalizeHost: W5FinalizeHost<ElectronFinalizeContext> = {
     warningRequiresDestructiveCleanup(warning),
 };
 
+/** Core's finalize (CAN-4098 L6b-1) over this process's ports. */
 async function finalizeArchiveCleanup(
   options: FinalizeArchiveCleanupOptions,
 ): Promise<{
@@ -4822,6 +5237,9 @@ async function finalizeArchiveCleanup(
     },
     options.onArchiveDeletionCommitted,
   );
+  // A failure with the row still there (or unreadable) leaves the setup's
+  // branches; once the row is gone the archive has committed, even if a later
+  // step failed, so the deletes run (a no-op if the commit already ran them).
   const { setupRef } = options;
   return setupRef
     ? finalized.catch(async (error: unknown) => {
@@ -4833,6 +5251,7 @@ async function finalizeArchiveCleanup(
     : finalized;
 }
 
+/** The row removal has committed: a cancelled setup's deferred deletes run. */
 function commitSetupCancellation(ref: WorktreeSetupCancellationRef): void {
   for (const deletes of commitWorktreeSetupCancellation(ref))
     detachedWorkCallback(deletes)();
@@ -4849,6 +5268,8 @@ export async function retryDeferredTemporaryWorkspaceDeletion(
   if (worktrees.length > 0) {
     return null;
   }
+  // Break the worktree-service ↔ archived-containers initialization cycle;
+  // this count is needed only for deferred temporary-workspace cleanup.
   const { countArchivedContainers } = await import('./archived-containers');
   if ((await countArchivedContainers(workspaceId)) > 0) {
     return null;
@@ -4862,12 +5283,13 @@ export async function retryDeferredTemporaryWorkspaceDeletion(
 }
 
 interface SingleRepoArchiveOptions {
-  recheckCheckouts?: () => Promise<void>;
+  /** Canonical row-removal decision only; never holds locks across teardown. */
   w5Commit?: W5CommitOptions;
   persistedWorktree?: WorktreeData | null;
   captured?: CapturedWorktreeKeys;
   workspaceId: string;
   worktreeId: string;
+  /** See {@link archivedContainerIdOfWorktree}; defaults to the worktree ID. */
   containerId?: string;
   expectedCreatedAt?: string;
   allowMissingRow?: boolean;
@@ -4887,21 +5309,31 @@ interface SingleRepoArchiveOptions {
   observabilityMode?: 'persisted-only' | 'live-service';
   liveServices?: WorktreeArchiveLiveServices;
   retainAsArchivedContainer?: boolean;
+  deleteWithoutRetentionIfMissing?: boolean;
+  /** Fail before teardown when retention was requested but cannot be prepared. */
   requireArchivedContainer?: boolean;
   lockAfterArchive?: boolean;
   onLiveSessionsDestroyed?: () => void;
   onArchiveDeletionCommitted?: () => void;
-  assertCanRemove?: () => void;
 }
 
 interface MultiRepoArchiveOptions extends Omit<
   SingleRepoArchiveOptions,
   'repoPath'
 > {
+  /** Preserve physical root files outside the managed child checkouts. */
   captureWorkspaceRootFiles?: boolean;
+  /** Limit a retained container to restoring the workspace root only. */
   restoreScope?: 'workspace-root-only';
 }
 
+// ---------------------------------------------------------------------------
+// CAN-4098 L6a: core-runtime's archive capture port over today's archive
+// functions, unchanged. The single-repo archive's teardown runs through it in
+// core (CAN-4737 D1a); its capture members wait for the capture's own move.
+// ---------------------------------------------------------------------------
+
+/** Everything a member's host function takes beyond the container target. */
 type BeyondTarget<Args> = Omit<
   Args,
   'workspaceId' | 'projectId' | 'containerId' | 'expectedCreatedAt'
@@ -4912,7 +5344,7 @@ interface ElectronArchiveCaptureTypes extends W5ArchiveCaptureTypes {
     BeyondTarget<
       NonNullable<Parameters<typeof beginArchivedContainerCapture>[2]>
     >,
-    'sourceWorktreeId' | 'retryWorktreeFenceRelease'
+    'sourceWorktreeId'
   >;
   readonly capture: ArchivedContainerCaptureBase;
   readonly gitCaptureInput: BeyondTarget<
@@ -4940,22 +5372,19 @@ interface ElectronArchiveCaptureTypes extends W5ArchiveCaptureTypes {
   >;
 }
 
+/**
+ * The capture port. `begin` fences the worktree scope as a joiner of the
+ * caller's fence holder, and the Git members read the running destructive
+ * lifecycle, so they stay in this process with the step runner.
+ */
 export const electronArchiveCapturePort: W5ArchiveCapturePort<ElectronArchiveCaptureTypes> =
   {
-    begin: (target, options) => {
-      const captureChats = ambientArchivedContainerCapture();
-      return beginArchivedContainerCapture(
-        target.workspaceId,
-        target.containerId,
-        {
-          ...options,
-          expectedCreatedAt: target.expectedCreatedAt,
-          sourceWorktreeId: target.worktreeId,
-          retryWorktreeFenceRelease: true,
-          ...(captureChats ? { captureChats } : {}),
-        },
-      );
-    },
+    begin: (target, options) =>
+      beginArchivedContainerCapture(target.workspaceId, target.containerId, {
+        ...options,
+        expectedCreatedAt: target.expectedCreatedAt,
+        sourceWorktreeId: target.worktreeId,
+      }),
     captureGit: (target, input) =>
       captureArchivedContainerGitState({
         ...input,
@@ -5003,47 +5432,6 @@ export const electronArchiveCapturePort: W5ArchiveCapturePort<ElectronArchiveCap
       }),
   };
 
-async function saveNewestChats(
-  { workspaceId, worktreeId }: { workspaceId: string; worktreeId: string },
-  manifest: ArchivedContainerManifest,
-): Promise<ArchivedContainerManifest> {
-  const {
-    id: containerId,
-    createdAt: expectedCreatedAt,
-    restoredTo,
-  } = manifest;
-  if (restoredTo)
-    throw new WorktreeArchiveRefusedError(
-      'archive-restored',
-      "Couldn't remove this worktree because its archive was already restored. It stays in the list.",
-    );
-  try {
-    await electronArchiveCapturePort.begin(
-      { workspaceId, worktreeId, containerId, expectedCreatedAt },
-      { appendToCommittedCapture: true },
-    );
-    const saved = await readArchivedContainerManifestIncludingExpired(
-      workspaceId,
-      containerId,
-    );
-    const retentionDays = await resolveContainerRetentionDays(workspaceId);
-    const { expiresAt } = createArchivedContainerTiming(retentionDays);
-    const operation = saved.lockedAt ? 'core.worktree.archive' : undefined;
-    const renewed =
-      expiresAt > saved.expiresAt
-        ? { ...saved, expiresAt, retentionDays }
-        : saved;
-    await commitArchivedContainer(renewed, operation ?? 'core.worktree.delete');
-    return renewed;
-  } catch (error) {
-    logMainProcessWarn('Could not save the newest chats in the archive', error);
-    throw new WorktreeArchiveRefusedError(
-      'chats-not-saved',
-      "Couldn't finish the archive, so this worktree stays in the list. Try again, or choose Send feedback in the account menu.",
-    );
-  }
-}
-
 function archiveIoTarget(target: {
   workspaceId: string;
   containerId: string;
@@ -5056,6 +5444,7 @@ function archiveIoTarget(target: {
   };
 }
 
+/** The project's repository, the worktree's checkout and its runtime. */
 interface ElectronArchiveContext {
   config: WorkspaceConfigFile;
   repoPath: string;
@@ -5080,6 +5469,7 @@ interface ElectronWorktreeArchiveHostTypes extends ElectronArchiveCaptureTypes {
   >;
 }
 
+/** The request and context the members both archive layouts share read. */
 interface ElectronSharedArchiveHostTypes extends Omit<
   ElectronWorktreeArchiveHostTypes,
   'request' | 'context'
@@ -5088,8 +5478,10 @@ interface ElectronSharedArchiveHostTypes extends Omit<
   readonly context: Omit<ElectronArchiveContext, 'repoPath'>;
 }
 
+/** A member's checkout, or the workspace root's, in a multi-repo worktree. */
 interface ElectronMemberCheckout {
   repoId: string;
+  /** The repository the checkout belongs to. */
   repoPath: string;
   worktreePath: string;
   recoveryTarget: { workspaceId: string; worktreeId: string; repoId?: string };
@@ -5101,6 +5493,7 @@ interface ElectronMultiRepoArchiveHostTypes extends Omit<
 > {
   readonly request: MultiRepoArchiveOptions;
   readonly context: Omit<ElectronArchiveContext, 'repoPath'> & {
+    /** The workspace root's repository, for a project with a source. */
     referenceRepoPath: string | undefined;
   };
   readonly pendingDeletion: NonNullable<
@@ -5130,6 +5523,7 @@ function archiveContainerView(
   };
 }
 
+/** A version 2 teardown plan's removals, less its checkouts. */
 function teardownPlanRemovals(
   plan: ArchivedContainerTeardownPlan,
 ): Omit<
@@ -5139,10 +5533,7 @@ function teardownPlanRemovals(
   const pending = plan.pendingBranchDeletions ?? [];
   return {
     alreadyRemoved: plan.alreadyRemoved,
-    quarantine: {
-      path: plan.quarantinePath,
-      verifyRemaining: plan.verifyRemaining,
-    },
+    quarantine: { path: plan.quarantinePath },
     pendingBranches: {
       branches: pending,
       mode: plan.branchDeletionMode ?? 'force',
@@ -5151,15 +5542,14 @@ function teardownPlanRemovals(
   };
 }
 
+/** A plan target's checkout removal, with its branch when it has one. */
 function teardownCheckout(
   target: ArchivedContainerTeardownPlan['targets'][number],
-  verifyRemaining: ArchivedContainerTeardownPlan['verifyRemaining'],
 ): NonNullable<
   W5ArchiveTeardownRemovals<ElectronWorktreeArchiveHostTypes>['checkout']
 > {
   return {
     removal: {
-      verifyRemaining,
       repoId: target.repoId,
       referenceRepoPath: target.referenceRepoPath,
       worktreePath: target.quarantineRepoPath,
@@ -5176,12 +5566,14 @@ function teardownCheckout(
   };
 }
 
+/** `HEAD` when detached; null when the checkout is gone or unreadable. */
 async function currentBranchOrNull(
   checkoutPath: string,
 ): Promise<string | null> {
   try {
     return (await getCurrentBranch(checkoutPath)) || null;
   } catch {
+    // Worktree may already be gone.
     return null;
   }
 }
@@ -5200,6 +5592,12 @@ function pendingDeletionView(
   };
 }
 
+/**
+ * Core-runtime's archive hosts (CAN-4737 D1a, D1b) over the helpers the
+ * single-repo and multi-repo archive bodies called before their orchestration
+ * moved into core.
+ */
+/** The members that fence the worktree scope sit in the archive bodies below. */
 type FencedArchiveHostMembers =
   | 'prepare'
   | 'cancelWatcherScope'
@@ -5358,9 +5756,7 @@ const electronWorktreeArchiveHost: Omit<
     );
     return {
       ...teardownPlanRemovals(plan),
-      ...(target
-        ? { checkout: teardownCheckout(target, plan.verifyRemaining) }
-        : {}),
+      ...(target ? { checkout: teardownCheckout(target) } : {}),
     };
   },
   async readPendingDeletion(row, context) {
@@ -5454,7 +5850,7 @@ const electronMultiRepoArchiveHost: Omit<
     ...teardownPlanRemovals(plan),
     targets: plan.targets.map((target) => ({
       repoId: target.repoId,
-      removal: teardownCheckout(target, plan.verifyRemaining).removal,
+      removal: teardownCheckout(target).removal,
     })),
   }),
   legacyLayout({ workspaceId, worktreeId }, context, row) {
@@ -5481,6 +5877,8 @@ const electronMultiRepoArchiveHost: Omit<
     });
     const { referenceRepoPath } = context;
     return {
+      // Members sharing a repository share one checkout and branch: at the
+      // owner's folder, or a member's own folder on a row from before grouping.
       groups: memberCheckouts(repos).map((group) => ({
         owner: checkoutOf({ id: group.dirName, repoPath: group.repoPath }),
         members: repos
@@ -5625,63 +6023,21 @@ const electronMultiRepoArchiveHost: Omit<
   },
 };
 
-type ArchiveWatcherCall =
-  W5ArchiveSharedHostPort<ElectronSharedArchiveHostTypes>['releaseWatcherFence'];
-
+/**
+ * A watcher fence call that loads the scheduler only when the archive reaches
+ * it: after deletion admission fences the scope, or when a failed teardown
+ * needs its rollback.
+ */
 function withAppAdvisorWatchers(
   call: (
     watchers: ReturnType<typeof getAppAdvisorWatcherService>,
-    ...args: Parameters<ArchiveWatcherCall>
+    target: { workspaceId: string; worktreeId: string },
   ) => Promise<void>,
-): ArchiveWatcherCall {
-  return async (...args) => {
+): (target: { workspaceId: string; worktreeId: string }) => Promise<void> {
+  return async (target) => {
     const { getAppAdvisorWatcherService } =
       await import('../app-advisor/watchers');
-    await call(getAppAdvisorWatcherService(), ...args);
-  };
-}
-
-async function readSingleRepoArchiveConfig({
-  workspaceId,
-  repoPath: requestedRepoPath,
-}: Pick<SingleRepoArchiveOptions, 'workspaceId' | 'repoPath'>): Promise<{
-  config: WorkspaceConfigFile;
-  repoPath: string;
-}> {
-  const config = await readWorkspaceConfig(workspaceId);
-  const repoPath = config.repoPath;
-  if (!repoPath) {
-    throw new Error(`Project ${workspaceId} is missing a repo path`);
-  }
-  if (requestedRepoPath && requestedRepoPath !== repoPath) {
-    throw new Error(
-      'Cannot archive the worktree because the requested repository does not match the project repository.',
-    );
-  }
-  return { config, repoPath };
-}
-
-function archiveStepsForAdmission(
-  options: SingleRepoArchiveOptions,
-): typeof ambientDestructiveSteps {
-  let recheck = options.recheckCheckouts;
-  if (!recheck && !options.assertCanRemove) return ambientDestructiveSteps;
-  return {
-    ...ambientDestructiveSteps,
-    async step(phase, work, settings) {
-      if (phase === 'teardown-script' || phase === 'live-state-teardown')
-        await assertRemovalAuthorized(options.assertCanRemove);
-      if (
-        phase === 'live-state-teardown' &&
-        options.observabilityMode !== 'live-service'
-      )
-        return work();
-      if (recheck) {
-        await recheck();
-        recheck = undefined;
-      }
-      return ambientDestructiveSteps.step(phase, work, settings);
-    },
+    await call(getAppAdvisorWatcherService(), target);
   };
 }
 
@@ -5695,11 +6051,23 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(
       ? options.persistedWorktree
       : await findPersistedWorktree(options.workspaceId, options.worktreeId);
   const { runAutoArchiveTeardown } = options;
+  // The container prepare and the watcher fences run here, inside the
+  // archive's holder that archiveSingleRepoWorktreeAdmitted opens.
   const host: W5WorktreeArchiveHostPort<ElectronWorktreeArchiveHostTypes> = {
     ...electronWorktreeArchiveHost,
     async prepare(options, persistedWorktree) {
-      await assertRemovalAuthorized(options.assertCanRemove);
-      const { config, repoPath } = await readSingleRepoArchiveConfig(options);
+      const config = await readWorkspaceConfig(options.workspaceId);
+      const repoPath = config.repoPath ?? '';
+      if (!repoPath) {
+        throw new Error(
+          `Project ${options.workspaceId} is missing a repo path`,
+        );
+      }
+      if (options.repoPath && options.repoPath !== repoPath) {
+        throw new Error(
+          'Cannot archive the worktree because the requested repository does not match the project repository.',
+        );
+      }
       const runtime = runtimeForMode(
         options.observabilityMode ?? 'persisted-only',
       );
@@ -5708,6 +6076,14 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(
         options.worktreeId,
       );
       const containerId = options.containerId ?? options.worktreeId;
+      const retention = await resolveArchiveRetentionDecision({
+        workspaceId: options.workspaceId,
+        containerId,
+        worktreePath,
+        retainAsArchivedContainer: options.retainAsArchivedContainer,
+        deleteWithoutRetentionIfMissing:
+          options.deleteWithoutRetentionIfMissing,
+      });
       const container = await prepareWorktreeArchiveContainer({
         workspaceId: options.workspaceId,
         worktreeId: options.worktreeId,
@@ -5715,13 +6091,15 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(
         workspaceType: 'single-repo',
         worktreePath,
         persistedWorktree,
-        retainAsArchivedContainer: options.retainAsArchivedContainer !== false,
+        retainAsArchivedContainer: retention.retainAsArchivedContainer,
+        requireArchivedContainer: options.requireArchivedContainer,
         expectedAutoArchiveBranches: options.expectedAutoArchiveBranches,
         resumeRecordedBranchDeletion: options.resumeRecordedBranchDeletion,
         lockAfterArchive: options.lockAfterArchive,
       });
       return {
         context: { config, repoPath, runtime, worktreePath },
+        worktreeMissing: retention.worktreeMissing,
         ...(container
           ? {
               container: {
@@ -5735,19 +6113,15 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(
     cancelWatcherScope: withAppAdvisorWatchers((watchers, target) =>
       watchers.cancelLocalScope(target.workspaceId, target.worktreeId),
     ),
-    releaseWatcherFence: withAppAdvisorWatchers((watchers, target, options) =>
-      watchers.releaseLocalScopeFence(
-        target.workspaceId,
-        target.worktreeId,
-        options,
-      ),
+    releaseWatcherFence: withAppAdvisorWatchers((watchers, target) =>
+      watchers.releaseLocalScopeFence(target.workspaceId, target.worktreeId),
     ),
   };
   return archiveSingleRepoWorktreeInCore(
     {
       host,
       capture: electronArchiveCapturePort,
-      steps: archiveStepsForAdmission(options),
+      steps: ambientDestructiveSteps,
     },
     {
       workspaceId: options.workspaceId,
@@ -5784,6 +6158,7 @@ function archiveTurnDiffRefusal(
   );
 }
 
+/** Never target mutable project configuration when repairing historical Git debt. */
 async function repairArchiveTurnDiffRefs(
   workspaceId: string,
   worktreeId: string,
@@ -5869,6 +6244,11 @@ async function repairArchiveBrowserRetirement(
   });
 }
 
+/**
+ * The container an archive of this listed row stages under: a resumed
+ * archive's own, which a build before UUID IDs began under the row's old
+ * name, else {@link archivedContainerIdOfWorktree}'s.
+ */
 async function archiveContainerIdForRow(
   workspaceId: string,
   worktreeId: string,
@@ -5888,6 +6268,7 @@ async function archiveContainerIdForRow(
   );
 }
 
+/** Called only under the existing worktree deletion and archive locks. */
 export async function finishInterruptedArchiveCleanup(
   options: {
     workspaceId: string;
@@ -5946,6 +6327,8 @@ export async function finishInterruptedArchiveCleanup(
       );
       return null;
     }
+    // A journal written before the UUID switch names a legacy row by its old
+    // ID, which the row keeps as its storage key.
     return (
       list.worktrees.find((row) =>
         isSavedReferenceOfWorktreeRow(row, options.worktreeId),
@@ -6004,7 +6387,7 @@ export async function finishInterruptedArchiveCleanup(
       options.worktreeId,
       'completed-repair-row-listed',
     );
-  const saved = target ? await saveNewestChats(options, manifest) : manifest;
+  // The row may already be gone: fall back to the manifest's copy of it.
   const rowKeys = captureWorktreeKeys(
     options.workspaceId,
     target ??
@@ -6013,6 +6396,8 @@ export async function finishInterruptedArchiveCleanup(
         displayName: options.worktreeId,
       },
   );
+  // Recovery of a journal written before the switch keeps its ID, which is the
+  // legacy row's storage key, so the cleanup's identity check matches it.
   const captured =
     rowKeys.worktreeId !== options.worktreeId &&
     rowKeys.storageKey === options.worktreeId
@@ -6096,22 +6481,25 @@ export async function finishInterruptedArchiveCleanup(
         mode,
         setupRef: {
           workspaceId: options.workspaceId,
+          // The listed row's ID: a journal written before the switch names it
+          // by its storage key, which the row removal does not match.
           worktreeId: target?.uuid ?? options.worktreeId,
           createdAt: manifest.createdAt,
         },
         persistedWorktree: target,
         captured,
-        archiveContainer: { manifest: saved, warnings: [] },
+        archiveContainer: { manifest, warnings: [] },
         archiveAlreadyCommitted: true,
         cleanupResult: {
           status: 'fulfilled',
-          value: { warnings: [], failedRelocationIds: [] },
+          value: { warnings: [], relocatedCount: 0, failedRelocationIds: [] },
         },
         turnDiffCleanupResult: { status: 'fulfilled', value: undefined },
         teardownResult: { status: 'fulfilled', value: [] },
         onArchiveDeletionCommitted,
       });
       if (options.exactJournal) {
+        // The transient deferred wrapper is not evidence of owner-level settlement.
         await repairArchiveBrowserRetirement(
           options.workspaceId,
           options.worktreeId,
@@ -6125,8 +6513,13 @@ export async function finishInterruptedArchiveCleanup(
 }
 
 export const WORKTREE_ARCHIVE_SOURCE_UNAVAILABLE_MESSAGE =
-  "Couldn't archive or delete this worktree because its source repositories couldn't be checked. Check repository access and try again.";
+  "Couldn't verify the worktree's source repositories. Check repository access and retry.";
 
+/**
+ * Read-only source admission for ordinary removal: the first of
+ * `worktreeIds` whose archive would be refused as `source-unavailable`, or
+ * `undefined`. It has no effects and reserves nothing; the archive admits again.
+ */
 export async function findWorktreeArchiveSourceRefusal(
   workspaceId: string,
   worktreeIds: readonly string[],
@@ -6140,8 +6533,10 @@ export async function findWorktreeArchiveSourceRefusal(
   for (const worktreeId of worktreeIds) {
     const target = list.worktrees.find((row) => row.uuid === worktreeId);
     if (!target) {
+      // An unreadable or partial list cannot prove the row absent.
       if (list.authority === 'unreadable' || list.authority === 'partial')
         return worktreeId;
+      // The lifecycle still validates absent rows and committed cleanup retries.
       continue;
     }
     if (
@@ -6157,50 +6552,11 @@ export async function findWorktreeArchiveSourceRefusal(
   return undefined;
 }
 
-export const WORKTREE_CHECKOUT_SHARED_MESSAGE =
-  "Couldn't archive or delete this worktree because another worktree in this project uses the same folder. No files were removed.";
-
-export async function findSharedWorktreeCheckout(
-  workspaceId: string,
-  worktreeIds: readonly string[],
-): Promise<string | undefined> {
-  if (worktreeIds.length === 0) return undefined;
-  const rows = await readWorkspaceWorktrees(workspaceId, {
-    persistRemovalCleanup: false,
-  });
-  for (const worktreeId of worktreeIds) {
-    const target = rows.find((row) =>
-      isSavedReferenceOfWorktreeRow(row, worktreeId),
-    );
-    const captured = {
-      worktreeId: target?.uuid ?? worktreeId,
-      checkoutName: worktreeCheckoutName(workspaceId, worktreeId),
-    };
-    if (
-      anotherRowUsesCheckout(captured, rows) &&
-      (await entryPresent(
-        await resolveWorkspaceWorktreeDir(workspaceId, worktreeId),
-      ))
-    )
-      return worktreeId;
-  }
-  return undefined;
-}
-
-async function assertWorktreeCheckoutNotShared(options: {
-  workspaceId: string;
-  worktreeId: string;
-}): Promise<void> {
-  const { workspaceId, worktreeId } = options;
-  if (
-    (await findSharedWorktreeCheckout(workspaceId, [worktreeId])) !== undefined
-  )
-    throw new WorktreeArchiveRefusedError(
-      'checkout-shared',
-      WORKTREE_CHECKOUT_SHARED_MESSAGE,
-    );
-}
-
+/**
+ * The worktree discard tail's host members that need this file's state
+ * (CAN-4098 L6b-1): the archive phase, the setup cancellation and the
+ * pipeline runtime. Core orders, journals and fences them.
+ */
 export const electronDiscardTailHost = {
   setPhase(phase: 'resource-drain' | 'teardown'): void {
     setArchivePhase(phase);
@@ -6245,16 +6601,14 @@ export const electronDiscardTailHost = {
     ),
 };
 
+/** Read-only source checks, after restore finishes are retried and before teardown. */
 async function admitWorktreeArchiveSource(
   options: {
     workspaceId: string;
     worktreeId: string;
-    expectedCreatedAt?: string;
-    sourceAdmission?: 'required' | 'untouched';
-    checkoutStartCommits?: ReadonlyMap<string, string>;
   },
   kind: 'single-repo' | 'multi-repo',
-): Promise<(() => Promise<void>) | undefined> {
+): Promise<void> {
   if (
     (await findWorktreeArchiveSourceRefusal(
       options.workspaceId,
@@ -6267,12 +6621,6 @@ async function admitWorktreeArchiveSource(
       WORKTREE_ARCHIVE_SOURCE_UNAVAILABLE_MESSAGE,
     );
   }
-  if (options.sourceAdmission === 'untouched') {
-    const { assertUntouchedAutomationWorktree } =
-      await import('./failed-automation-worktree');
-    return assertUntouchedAutomationWorktree(options, kind);
-  }
-  return undefined;
 }
 
 async function resumePendingRestoresBeforeWorktreeArchive(
@@ -6288,6 +6636,7 @@ async function resumePendingRestoresBeforeWorktreeArchive(
   ) {
     return;
   }
+  // Keep the worktree-service ↔ container-restore initialization cycle lazy.
   const { resumePendingRestoredWorktreeFinishesForArchive } =
     await import('./archived-container-restore');
   if (
@@ -6299,20 +6648,22 @@ async function resumePendingRestoresBeforeWorktreeArchive(
   ) {
     throw new WorktreeArchiveRefusedError(
       'restore-finish-pending',
-      "Couldn't archive or delete this worktree because its last restore is still finishing. Try again.",
+      "Couldn't archive this worktree because its previous restore is still finishing. Try again.",
     );
   }
 }
 
 export async function archiveSingleRepoWorktree(
   options: {
+    /** Canonical row-removal decision only; never holds locks across teardown. */
     w5Commit?: W5CommitOptions;
-    sourceAdmission?: 'required' | 'untouched';
-    checkoutStartCommits?: ReadonlyMap<string, string>;
+    /** Required by ordinary removal; internal recovery callers retain compatibility behavior. */
+    sourceAdmission?: 'required';
     archiveTrigger?: ArchiveTrigger;
     workspaceId: string;
     worktreeId: string;
     expectedCreatedAt?: string;
+    /** Internal needs-repair rollback only; never set from a request. */
     allowMissingRow?: boolean;
     expectedLastTouchedAt?: string;
     runAutoArchiveTeardown?: (executionId: string) => Promise<void>;
@@ -6330,9 +6681,10 @@ export async function archiveSingleRepoWorktree(
     observabilityMode?: 'persisted-only' | 'live-service';
     liveServices?: WorktreeArchiveLiveServices;
     retainAsArchivedContainer?: boolean;
+    deleteWithoutRetentionIfMissing?: boolean;
+    /** Fail before teardown when retention was requested but cannot be prepared. */
     requireArchivedContainer?: boolean;
     lockAfterArchive?: boolean;
-    assertCanRemove?: () => void;
   },
   telemetry?: ArchiveFailureTelemetryOptions,
 ): Promise<ArchiveWorktreeResponse> {
@@ -6343,6 +6695,11 @@ export async function archiveSingleRepoWorktree(
   );
 }
 
+/**
+ * Reads the confirmed checkout's branch before the row is hidden or any
+ * session stops, so a rename since confirmation refuses with nothing touched.
+ * The same check repeats at teardown for a change during the archive.
+ */
 async function assertConfirmedBranchBeforeArchive(
   expectedBranchName: string | undefined,
   checkoutPath: string,
@@ -6360,14 +6717,10 @@ async function assertConfirmedBranchBeforeArchive(
 async function archiveSingleRepoWorktreeAdmitted(
   options: Parameters<typeof archiveSingleRepoWorktree>[0],
 ): Promise<ArchiveWorktreeResponse> {
-  await assertWorktreeNotHeldByDaemon(options.workspaceId, options.worktreeId);
-  await assertWorktreeCheckoutNotShared(options);
   await assertConfirmedBranchBeforeArchive(
     options.expectedBranchName,
     getWorkspaceWorktreeDir(options.workspaceId, options.worktreeId),
   );
-  if (options.repoPath) await readSingleRepoArchiveConfig(options);
-  options.assertCanRemove?.();
   return runWithWorktreeArchiveDeletionLifecycle(
     options.workspaceId,
     options.worktreeId,
@@ -6382,10 +6735,8 @@ async function archiveSingleRepoWorktreeAdmitted(
           options.worktreeId,
           options.expectedCreatedAt,
         );
-        const recheckCheckouts = options.sourceAdmission
-          ? await admitWorktreeArchiveSource(options, 'single-repo')
-          : undefined;
-        options.assertCanRemove?.();
+        if (options.sourceAdmission === 'required')
+          await admitWorktreeArchiveSource(options, 'single-repo');
         await prepareBrowserRetirement();
         const recovered = await finishInterruptedArchiveCleanup(
           options,
@@ -6458,7 +6809,6 @@ async function archiveSingleRepoWorktreeAdmitted(
               ...options,
               containerId,
               persistedWorktree: target,
-              recheckCheckouts,
               captured,
               expectedCreatedAt: options.expectedCreatedAt ?? target?.createdAt,
               onLiveSessionsDestroyed,
@@ -6467,14 +6817,15 @@ async function archiveSingleRepoWorktreeAdmitted(
           },
         );
       }),
-    {
-      deferBrowserRetirementPreparation: true,
-      telemetryParent: 'inherit',
-      preserveLiveTurns: options.sourceAdmission === 'untouched',
-    },
+    { deferBrowserRetirementPreparation: true, telemetryParent: 'inherit' },
   );
 }
 
+/**
+ * The worktree deletion envelope (removal-pending row, chat/activity/queue and
+ * browser fences, archive drain) that archive, delete and the CAN-5334
+ * discard share. Never for a read: it hides the row at once.
+ */
 export function runWithWorktreeArchiveDeletionLifecycle<T>(
   workspaceId: string,
   worktreeId: string,
@@ -6485,17 +6836,12 @@ export function runWithWorktreeArchiveDeletionLifecycle<T>(
   ) => Promise<T>,
   options: {
     deferBrowserRetirementPreparation?: boolean;
-    preserveLiveTurns?: boolean;
   } & Partial<ArchiveFailureTelemetryOptions> = {},
 ): Promise<T> {
-  const host = options.preserveLiveTurns
-    ? {
-        ...electronRemovalEnvelopeHost,
-        withScopeDeletion: withIdleScopeDeletion,
-      }
-    : electronRemovalEnvelopeHost;
+  // Admitted before teardown: archive ends by publishing the worktree list.
+  // Admission starts the lifecycle synchronously unless ownership is changing.
   return withRemovalEnvelope(
-    host,
+    electronRemovalEnvelopeHost,
     electronLiveResourcePort,
     { workspaceId, worktreeId },
     options,
@@ -6503,18 +6849,12 @@ export function runWithWorktreeArchiveDeletionLifecycle<T>(
   );
 }
 
-const withIdleScopeDeletion: W5RemovalEnvelopeHost<ElectronRemovalEnvelopeOptions>['withScopeDeletion'] =
-  async ({ workspaceId, worktreeId }, work) => {
-    const { getChatScopeDeletion } =
-      await import('../canopy-runtime/daemon-chat-scope-queue-deletion');
-    return getChatScopeDeletion().runWithScopeDeletion(
-      { projectId: workspaceId, worktreeId },
-      () =>
-        runWithWorkspaceTargetActivityDeletion(workspaceId, worktreeId, work),
-      { keepAlive: true },
-    );
-  };
-
+/**
+ * The removal envelope's members (CAN-4098 L6b-1), which core composes in
+ * order inside the fence holder: archive, delete and the CAN-5334 discard
+ * share them.
+ */
+/** What the removal envelope's members read of their options. */
 export type ElectronRemovalEnvelopeOptions = W5RemovalEnvelopeOptions &
   Partial<ArchiveFailureTelemetryOptions>;
 
@@ -6531,6 +6871,10 @@ export const electronRemovalEnvelopeHost: W5RemovalEnvelopeHost<ElectronRemovalE
     withWorktreeListStorageAdmission: (work) =>
       withStorageAdmission([WORKTREE_LIST_STORAGE], work),
     async withRemovalPending({ workspaceId, worktreeId }, work) {
+      // Before any await, so the row leaves every projection before the archive
+      // waits on anything, admission included: an Auto Delete that is then refused
+      // hides the row until the release below. Persistence only syncs once the row
+      // is written out.
       const releaseRemovalPending = markWorkspaceTargetRemovalPending(
         workspaceId,
         worktreeId,
@@ -6539,6 +6883,8 @@ export const electronRemovalEnvelopeHost: W5RemovalEnvelopeHost<ElectronRemovalE
         scheduleDesktopStructureChanged('structural.worktree-service');
         return await work();
       } finally {
+        // Release before the sync: a failed or rejected archive shows the row
+        // again, and a finished one already removed it from the persisted list.
         releaseRemovalPending();
         scheduleDesktopStructureChanged('structural.worktree-service');
         publishWorktreeLifecycleChange('worktree-removal-settled');
@@ -6563,22 +6909,17 @@ export const electronRemovalEnvelopeHost: W5RemovalEnvelopeHost<ElectronRemovalE
         return runWithBrowserRetirementDeadlineScope(work);
       });
     },
-    async withScopeDeletion({ workspaceId, worktreeId }, work) {
-      const { getChatScopeDeletion } =
-        await import('../canopy-runtime/daemon-chat-scope-queue-deletion');
-      return getChatScopeDeletion().runWithScopeDeletionLifecycle(
+    withScopeDeletion: ({ workspaceId, worktreeId }, work) =>
+      getChatStateService().runWithScopeDeletionLifecycle(
         { projectId: workspaceId, worktreeId },
         () =>
           runWithWorkspaceTargetActivityDeletion(workspaceId, worktreeId, work),
-      );
-    },
+      ),
     async withQueueDeletion({ workspaceId, worktreeId }, work) {
-      const { beginChatQueueScopeDeletion } =
-        await import('../canopy-runtime/daemon-chat-scope-queue-deletion');
-      const queueDeletion = beginChatQueueScopeDeletion({
-        projectId: workspaceId,
+      const queueDeletion = getChatQueueService().beginWorktreeDeletion(
+        workspaceId,
         worktreeId,
-      });
+      );
       let queueDeletionCommitted = false;
       let sessionsDestroyed = false;
       const commitQueueDeletion = (): void => {
@@ -6606,6 +6947,8 @@ export const electronRemovalEnvelopeHost: W5RemovalEnvelopeHost<ElectronRemovalE
       deferPreparation,
       work,
     ) {
+      // Defer browser lifecycle/session loading until the fenced deletion
+      // transaction starts; ordinary worktree-service startup must not initialize it.
       const {
         prepareTaskBrowserRetirement,
         settleFailedTaskBrowserRetirement,
@@ -6618,6 +6961,8 @@ export const electronRemovalEnvelopeHost: W5RemovalEnvelopeHost<ElectronRemovalE
         try {
           browserRetirement = await withBrowserRetirementDeadline(
             () => prepareTaskBrowserRetirement(workspaceId, worktreeId),
+            // This archive stopped waiting, so it will not commit or
+            // abort a fence prepared after the deadline.
             (operationId) =>
               settleLatePreparedBrowserRetirement(
                 workspaceId,
@@ -6626,6 +6971,10 @@ export const electronRemovalEnvelopeHost: W5RemovalEnvelopeHost<ElectronRemovalE
               ),
           );
         } catch (error) {
+          // Profile metadata must never hold a worktree archive, by
+          // failing or by not answering. Without a fence the profile
+          // stays usable until the archive removes its owner, then it
+          // is retired as an owner-removed task.
           deferArchiveBrowserRetirement(error, 'prepare');
         }
       };
@@ -6633,12 +6982,19 @@ export const electronRemovalEnvelopeHost: W5RemovalEnvelopeHost<ElectronRemovalE
         if (!deferPreparation) await prepareBrowserRetirement();
         return await work(prepareBrowserRetirement);
       } catch (error) {
+        // Report the archive failure, not a secondary settle failure;
+        // an unsettled fence stays for this owner's next archive.
         if (!browserRetirementPrepared) throw error;
         if (hasBrowserRetirementDeadlineExpired()) {
+          // This archive skips its remaining profile calls, but a
+          // fence prepared in time still sits on a worktree that is
+          // staying. Settle it once the archive has ended, as for a
+          // late prepare: its own lock is often what expired.
           deferArchiveBrowserRetirement(
             new BrowserRetirementTimeoutError(),
             'settle',
           );
+          // Settles after the archive, outside its admission.
           detachedWorkCallback(() =>
             settleLatePreparedBrowserRetirement(
               workspaceId,
@@ -6684,7 +7040,9 @@ async function listWorkspaceTurnDiffRepoPaths(
         repoPaths.add(entry.repository.referenceRepoPath);
       }
     }
-  } catch {}
+  } catch {
+    // Teardown validates the same inventory before removing any checkout.
+  }
 
   return Array.from(repoPaths);
 }
@@ -6700,10 +7058,11 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(
       : await findPersistedWorktree(options.workspaceId, options.worktreeId);
   const { runAutoArchiveTeardown } = options;
   let deleteBranchOnArchive = false;
+  // The container prepare and the watcher fences run here, inside the
+  // archive's holder that archiveMultiRepoWorktreeAdmitted opens.
   const host: W5MultiRepoArchiveHostPort<ElectronMultiRepoArchiveHostTypes> = {
     ...electronMultiRepoArchiveHost,
     async prepare(options, persistedWorktree) {
-      await assertRemovalAuthorized(options.assertCanRemove);
       const config = await readWorkspaceConfig(options.workspaceId);
       const referenceRepoPath = config.sourceRepoPath
         ? await resolveWorkspaceReferenceRepoPath(config.sourceRepoPath)
@@ -6716,6 +7075,14 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(
         options.worktreeId,
       );
       const containerId = options.containerId ?? options.worktreeId;
+      const retention = await resolveArchiveRetentionDecision({
+        workspaceId: options.workspaceId,
+        containerId,
+        worktreePath,
+        retainAsArchivedContainer: options.retainAsArchivedContainer,
+        deleteWithoutRetentionIfMissing:
+          options.deleteWithoutRetentionIfMissing,
+      });
       deleteBranchOnArchive = (await readArchivePreferences())
         .deleteBranchOnArchive;
       const container = await prepareWorktreeArchiveContainer({
@@ -6725,7 +7092,8 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(
         workspaceType: 'multi-repo',
         worktreePath,
         persistedWorktree,
-        retainAsArchivedContainer: options.retainAsArchivedContainer !== false,
+        retainAsArchivedContainer: retention.retainAsArchivedContainer,
+        requireArchivedContainer: options.requireArchivedContainer,
         expectedAutoArchiveBranches: options.expectedAutoArchiveBranches,
         resumeRecordedBranchDeletion: options.resumeRecordedBranchDeletion,
         lockAfterArchive: options.lockAfterArchive,
@@ -6735,6 +7103,7 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(
       });
       return {
         context: { config, referenceRepoPath, runtime, worktreePath },
+        worktreeMissing: retention.worktreeMissing,
         ...(container
           ? {
               container: {
@@ -6745,23 +7114,20 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(
           : {}),
       };
     },
+    // Read in prepare, before the container, where the multi-repo body read it.
     deleteBranchOnArchive: () => Promise.resolve(deleteBranchOnArchive),
     cancelWatcherScope: withAppAdvisorWatchers((watchers, target) =>
       watchers.cancelLocalScope(target.workspaceId, target.worktreeId),
     ),
-    releaseWatcherFence: withAppAdvisorWatchers((watchers, target, options) =>
-      watchers.releaseLocalScopeFence(
-        target.workspaceId,
-        target.worktreeId,
-        options,
-      ),
+    releaseWatcherFence: withAppAdvisorWatchers((watchers, target) =>
+      watchers.releaseLocalScopeFence(target.workspaceId, target.worktreeId),
     ),
   };
   return archiveMultiRepoWorktreeInCore(
     {
       host,
       capture: electronArchiveCapturePort,
-      steps: archiveStepsForAdmission(options),
+      steps: ambientDestructiveSteps,
     },
     {
       workspaceId: options.workspaceId,
@@ -6786,13 +7152,15 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(
 
 export async function archiveMultiRepoWorktree(
   options: {
+    /** Canonical row-removal decision only; never holds locks across teardown. */
     w5Commit?: W5CommitOptions;
-    sourceAdmission?: 'required' | 'untouched';
-    checkoutStartCommits?: ReadonlyMap<string, string>;
+    /** Required by ordinary removal; internal recovery callers retain compatibility behavior. */
+    sourceAdmission?: 'required';
     archiveTrigger?: ArchiveTrigger;
     workspaceId: string;
     worktreeId: string;
     expectedCreatedAt?: string;
+    /** Internal needs-repair rollback only; never set from a request. */
     allowMissingRow?: boolean;
     expectedLastTouchedAt?: string;
     runAutoArchiveTeardown?: (executionId: string) => Promise<void>;
@@ -6809,11 +7177,14 @@ export async function archiveMultiRepoWorktree(
     observabilityMode?: 'persisted-only' | 'live-service';
     liveServices?: WorktreeArchiveLiveServices;
     retainAsArchivedContainer?: boolean;
+    deleteWithoutRetentionIfMissing?: boolean;
+    /** Fail before teardown when retention was requested but cannot be prepared. */
     requireArchivedContainer?: boolean;
     lockAfterArchive?: boolean;
+    /** Preserve physical root files outside the managed child checkouts. */
     captureWorkspaceRootFiles?: boolean;
+    /** Limit a retained container to restoring the workspace root only. */
     restoreScope?: 'workspace-root-only';
-    assertCanRemove?: () => void;
   },
   telemetry?: ArchiveFailureTelemetryOptions,
 ): Promise<ArchiveWorktreeResponse> {
@@ -6827,8 +7198,7 @@ export async function archiveMultiRepoWorktree(
 async function archiveMultiRepoWorktreeAdmitted(
   options: Parameters<typeof archiveMultiRepoWorktree>[0],
 ): Promise<ArchiveWorktreeResponse> {
-  await assertWorktreeNotHeldByDaemon(options.workspaceId, options.worktreeId);
-  await assertWorktreeCheckoutNotShared(options);
+  // Only a project with a source repository has a branch on its root.
   if (options.expectedBranchName !== undefined) {
     const config = await readWorkspaceConfig(options.workspaceId).catch(
       () => null,
@@ -6843,7 +7213,6 @@ async function archiveMultiRepoWorktreeAdmitted(
         WORKSPACE_ROOT_REPO_ID,
       );
   }
-  options.assertCanRemove?.();
   return runWithWorktreeArchiveDeletionLifecycle(
     options.workspaceId,
     options.worktreeId,
@@ -6858,10 +7227,8 @@ async function archiveMultiRepoWorktreeAdmitted(
           options.worktreeId,
           options.expectedCreatedAt,
         );
-        const recheckCheckouts = options.sourceAdmission
-          ? await admitWorktreeArchiveSource(options, 'multi-repo')
-          : undefined;
-        options.assertCanRemove?.();
+        if (options.sourceAdmission === 'required')
+          await admitWorktreeArchiveSource(options, 'multi-repo');
         await prepareBrowserRetirement();
         const recovered = await finishInterruptedArchiveCleanup(
           options,
@@ -6934,7 +7301,6 @@ async function archiveMultiRepoWorktreeAdmitted(
               ...options,
               containerId,
               persistedWorktree: target,
-              recheckCheckouts,
               captured,
               expectedCreatedAt: options.expectedCreatedAt ?? target?.createdAt,
               onLiveSessionsDestroyed,
@@ -6943,11 +7309,7 @@ async function archiveMultiRepoWorktreeAdmitted(
           },
         );
       }),
-    {
-      deferBrowserRetirementPreparation: true,
-      telemetryParent: 'inherit',
-      preserveLiveTurns: options.sourceAdmission === 'untouched',
-    },
+    { deferBrowserRetirementPreparation: true, telemetryParent: 'inherit' },
   );
 }
 
@@ -7158,6 +7520,9 @@ async function computeWorktreeStats(
       deletions: 0,
     };
 
+  // A deferred creation reservation is persisted and selectable before its
+  // checkout exists. Treat that state as pending rather than allowing any
+  // caller to persist the expected missing path as a broken health result.
   if (worktree?.setupPhase === 'git-pending') {
     return {
       projectId: workspaceId,
@@ -7181,6 +7546,10 @@ async function computeWorktreeStats(
     });
   }
 
+  // Single-repo worktrees cannot surface partial data, so any health issue
+  // short-circuits. Multi-repo worktrees keep aggregating healthy repos so
+  // the branch info modal can still show usable data; only a missing
+  // worktree root blocks all aggregation.
   const shouldShortCircuit =
     healthIssue !== null &&
     (workspace.type !== 'multi-repo' ||
@@ -7195,6 +7564,8 @@ async function computeWorktreeStats(
     };
   }
 
+  // Health reporting must still run when the checkout is missing. Admit the
+  // observation's Git work only after that result has been recorded.
   return withWorktreeGitRead<DiffStatsBatchResponseItem>(
     workspaceId,
     worktreeId,
@@ -7213,6 +7584,8 @@ async function computeWorktreeStats(
           options,
         ).catch((error: unknown) => {
           rethrowGitReadOutage(error);
+          // An unreadable `repos/` fails the repository listing; the health
+          // check already reported it, so the row keeps that issue (CAN-7114).
           if (healthIssue?.code === 'unreadable') return null;
           throw error;
         });
@@ -7375,7 +7748,7 @@ async function computeWorktreeStats(
   );
 }
 
-async function joinWorktreeStatsComputation(
+async function computeAndCacheWorktreeStats(
   workspaceId: string,
   worktreeId: string,
   mode: 'fresh-local' | 'fresh-remote',
@@ -7396,6 +7769,8 @@ async function joinWorktreeStatsComputation(
   if (existing) {
     return existing;
   }
+  worktreeStatsComputationRevision += 1;
+  const revision = worktreeStatsComputationRevision;
 
   const computation = runWithGitRequestContext(context, async () => {
     const startedAt = performance.now();
@@ -7418,6 +7793,23 @@ async function joinWorktreeStatsComputation(
       });
     }
     return result;
+  }).then((result) => {
+    const cached = worktreeStatsCompleted.get(identityKey);
+    if (
+      getWorktreeStatsGeneration(identityKey) === generation &&
+      worktreeStatsInputIdentities.get(identityKey) === inputIdentity &&
+      (cached === undefined || revision >= cached.revision)
+    ) {
+      worktreeStatsCompleted.set(identityKey, {
+        result,
+        completedAt: Date.now(),
+        generation,
+        inputIdentity,
+        revision,
+      });
+      pruneWorktreeStatsCompletedResults();
+    }
+    return result;
   });
   worktreeStatsInFlight.set(inFlightKey, computation);
   try {
@@ -7429,14 +7821,35 @@ async function joinWorktreeStatsComputation(
   }
 }
 
+/**
+ * Reads main-owned worktree stats with explicit freshness semantics. Fresh
+ * calls retain exact local/remote isolation and single-flight behavior.
+ * `stale-ok` serves a recent completed result across renderer, portal, and
+ * session consumers; after the fresh window it returns bounded stale data and
+ * starts one local revalidation. `cache-only` retains identity assembly and
+ * conditional cleanup, but starts no stats computation, health check or fetch.
+ */
+export function getWorktreeStats(
+  workspaceId: string,
+  worktreeId: string,
+  options: WorktreeStatsOptions & { freshness: 'cache-only' },
+): Promise<DiffStatsBatchResponseItem | null>;
+export function getWorktreeStats(
+  workspaceId: string,
+  worktreeId: string,
+  options?: WorktreeStatsOptions & {
+    freshness?: Exclude<WorktreeStatsFreshnessMode, 'cache-only'>;
+  },
+): Promise<DiffStatsBatchResponseItem>;
 export async function getWorktreeStats(
   workspaceId: string,
   worktreeId: string,
   options?: WorktreeStatsOptions,
-): Promise<DiffStatsBatchResponseItem> {
+): Promise<DiffStatsBatchResponseItem | null> {
+  const mode = resolveWorktreeStatsFreshnessMode(options);
   const context: GitRequestContext = {
     source: options?.source ?? 'user-explicit',
-    requestId: randomUUID(),
+    requestId: options?.requestId ?? randomUUID(),
   };
   const identityKey = worktreeStatsIdentityKey(workspaceId, worktreeId);
   let generation = getWorktreeStatsGeneration(identityKey);
@@ -7451,22 +7864,101 @@ export async function getWorktreeStats(
       worktreeId,
     );
   }
+  worktreeStatsInputIdentities.set(identityKey, inputIdentity);
+  const cached = worktreeStatsCompleted.get(identityKey);
+  const age = cached
+    ? Date.now() - cached.completedAt
+    : Number.POSITIVE_INFINITY;
+  const validCached =
+    cached &&
+    cached.generation === generation &&
+    cached.inputIdentity === inputIdentity &&
+    age >= 0
+      ? cached
+      : undefined;
 
-  return joinWorktreeStatsComputation(
+  if (cached && !validCached) {
+    worktreeStatsCompleted.delete(identityKey);
+  }
+
+  if (mode === 'cache-only') {
+    if (!validCached || age > WORKTREE_STATS_MAX_STALE_RESULT_MS) {
+      if (cached) worktreeStatsCompleted.delete(identityKey);
+      return null;
+    }
+    return validCached.result;
+  }
+
+  const pending = (
+    freshness: 'fresh-remote' | 'fresh-local',
+  ): Promise<DiffStatsBatchResponseItem> | undefined =>
+    worktreeStatsInFlight.get(
+      worktreeStatsInFlightKey(
+        identityKey,
+        generation,
+        freshness,
+        inputIdentity,
+        options?.readDiffStats,
+      ),
+    );
+  const compatibleInFlight =
+    mode === 'stale-ok'
+      ? (pending('fresh-remote') ?? pending('fresh-local'))
+      : undefined;
+
+  if (mode === 'stale-ok' && validCached) {
+    if (age < WORKTREE_STATS_FRESH_RESULT_TTL_MS) {
+      return validCached.result;
+    }
+    if (age <= WORKTREE_STATS_MAX_STALE_RESULT_MS) {
+      if (!compatibleInFlight) {
+        trackDetachedWork(() =>
+          computeAndCacheWorktreeStats(
+            workspaceId,
+            worktreeId,
+            'fresh-local',
+            context,
+            inputIdentity,
+            options?.readDiffStats,
+          ).catch(() => undefined),
+        );
+      }
+      return validCached.result;
+    }
+    worktreeStatsCompleted.delete(identityKey);
+  }
+
+  if (mode === 'stale-ok') {
+    // A structural projection can consume either freshness class while it is
+    // already being computed. Prefer an active remote-capable refresh, but do
+    // not let a completed local-only result satisfy a later fresh-remote call.
+    if (compatibleInFlight) {
+      return compatibleInFlight;
+    }
+  }
+
+  return computeAndCacheWorktreeStats(
     workspaceId,
     worktreeId,
-    options?.skipFetch === true ? 'fresh-local' : 'fresh-remote',
+    mode === 'fresh-remote' ? 'fresh-remote' : 'fresh-local',
     context,
     inputIdentity,
     options?.readDiffStats,
   );
 }
 
+/**
+ * Read only the two diff-stat integers needed by overview badges. This path
+ * deliberately uses persisted paths and tracked bases and performs no health,
+ * branch, remote, fetch, or workspace mutation work.
+ */
 export async function getWorktreeDiffStatsOnly(
   workspaceId: string,
   worktreeId: string,
   readDiffStats: WorktreeRepoDiffStatsReader = readDiffStatsDirectly,
 ): Promise<DiffStats> {
+  // Verification callers rely on rejection to distinguish unavailable from
+  // a successful clean source. Never turn failed admission into zero stats.
   return getAvailableWorktreeDiffStatsOnly(
     workspaceId,
     worktreeId,
@@ -7506,6 +7998,9 @@ async function getAvailableWorktreeDiffStatsOnly(
         repoPath,
         allowRemoteLookup: false,
       });
+      // Remote discovery is deliberately forbidden on the overview path. If
+      // persisted config and local Git metadata cannot resolve a base, retain
+      // the diff stats' HEAD-only fallback.
       return effective.branch ?? undefined;
     };
 
@@ -7614,4 +8109,48 @@ export async function getWorktreeCliRecord(
     pausedHookKeys: worktree.pausedHookKeys,
     stats: await getWorktreeStats(workspaceId, worktreeId, { source: 'cli' }),
   };
+}
+
+export async function listWorktreeCliRows(
+  workspaceId: string,
+): Promise<WorktreeCliRecord[]> {
+  const workspace = await getWorkspaceById(workspaceId);
+  return settleAll(
+    workspace.worktrees.map((worktree) =>
+      getWorktreeCliRecord(workspaceId, worktree.uuid),
+    ),
+  );
+}
+
+export async function listWorktreePipelineExecutions(options: {
+  workspaceId: string;
+  worktreeId: string;
+  limit?: number;
+  offset?: number;
+}): Promise<Array<{ id: string; pipelineName: string; status: string }>> {
+  validateId(options.workspaceId, 'workspaceId');
+  validateId(options.worktreeId, 'worktreeId');
+  const workspace = await getWorkspaceById(options.workspaceId);
+  if (!workspace.worktrees.some((entry) => entry.uuid === options.worktreeId)) {
+    throw new Error(`Worktree ${options.worktreeId} not found`);
+  }
+  const runtime = createCliExecutionRuntime({ cwd: process.cwd() });
+  const summaries: ExecutionSummary[] = await listExecutionSummaries(
+    runtime.executionsDir,
+  );
+  return summaries
+    .filter(
+      (summary) =>
+        summary.project_id === options.workspaceId &&
+        summary.worktree_id === options.worktreeId,
+    )
+    .slice(
+      options.offset ?? 0,
+      options.limit ? (options.offset ?? 0) + options.limit : undefined,
+    )
+    .map((summary) => ({
+      id: summary.id,
+      pipelineName: summary.pipeline_name,
+      status: summary.status,
+    }));
 }

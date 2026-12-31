@@ -1,8 +1,12 @@
 import { spawnProviderProcess } from '../agent-runs/provider-process-host';
 import { openAntigravityRuntime as openPortableRuntime } from '@canopy/desktop-shared/node/antigravity/runtime';
 export {
+  ANTIGRAVITY_RUNTIME_VERSION,
   antigravityProfileDirectory,
+  antigravityEnvironment,
+  antigravityArguments,
   prepareAntigravityProfile,
+  resolveAntigravityExecutable,
   type AntigravityRuntime,
 } from '@canopy/desktop-shared/node/antigravity/runtime';
 

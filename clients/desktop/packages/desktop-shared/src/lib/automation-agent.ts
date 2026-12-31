@@ -17,6 +17,7 @@ export interface ResolvedAutomationAgent extends SharedAutomationAgentReference 
   agentId: string;
 }
 
+/** A resolved Agent cannot travel as a hosted reference; packaging may carry it locally. */
 export class AutomationAgentNotShareableError extends Error {
   constructor(message: string) {
     super(message);
@@ -45,6 +46,7 @@ export function assertAutomationAgentReference(
   }
 }
 
+/** Provenance is resolved by each host; local IDs never serve as portable identity. */
 export async function resolveAutomationSharedAgent(
   model: string | undefined,
   port: {
@@ -91,6 +93,7 @@ export async function resolveAutomationSharedAgent(
   return { ...reference, localAgentId: local.id, agentId: detail.agent.id };
 }
 
+/** Local fingerprints detect edits, not hosted package swaps; packages need a receipt. */
 async function automationAgentContentMatches(
   local: AgentModelDefinition,
   detail: SharedAgentDetail,
@@ -116,6 +119,7 @@ async function automationAgentContentMatches(
   return pluginsMatch ? pluginsMatch(local, detail) : false;
 }
 
+/** No imports or installs: consent for Agent dependencies belongs to the Agents flow. */
 export async function findInstalledAutomationAgent(
   model: string,
   reference: SharedAutomationAgentReference,

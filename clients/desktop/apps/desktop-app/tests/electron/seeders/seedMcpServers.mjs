@@ -1,13 +1,36 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { writeJson } from './fsHelpers.mjs';
 
+/**
+ * Seed standalone MCP servers.
+ *
+ * On-disk paths (`apps/desktop-app/src/main/lib/paths.ts`):
+ *   - `mcp-servers/index.json`            (`McpServersIndexFile`)
+ *   - `mcp-servers/server-<id>.json`      (`McpServerFile`, one per server)
+ *
+ * Shapes (`packages/execution-engine/src/types/mcp-servers.ts`):
+ *   McpServersIndexFile = { version: 1, servers: McpServerIndexEntry[] }
+ *   McpServerFile       = { version: 1, server: McpServerData }
+ *   McpServerData       = { definition: McpServerDefinitionData,
+ *                           configs: McpServerConfigData[] }
+ *
+ * The IPC handler (`apps/desktop-app/src/main/ipc/mcp-servers.ts`) reads the
+ * index only when `version === 1` and `servers` is an array, reads each
+ * server file only when `version === 1` and `server` is present, and derives
+ * each index entry from the server via `toIndexEntry`. This seeder mirrors
+ * `toIndexEntry` so the index and per-server files stay consistent.
+ *
+ * @param {object} options
+ * @param {string} options.userDataDir absolute CANOPY_DATA_DIR
+ * @param {import('@canopy/execution-engine/types/mcp-servers').McpServerData[]} options.servers
+ * @returns {{
+ *   indexFilePath: string,
+ *   serverFilePaths: Record<string, string>,
+ *   index: import('@canopy/execution-engine/types/mcp-servers').McpServersIndexFile,
+ * }}
+ */
 export function seedMcpServers(options) {
-  const {
-    userDataDir,
-    servers = [],
-    preserveIndexEntries = false,
-  } = options ?? {};
+  const { userDataDir, servers = [] } = options ?? {};
 
   if (!userDataDir) {
     throw new Error('seedMcpServers requires userDataDir');
@@ -18,6 +41,7 @@ export function seedMcpServers(options) {
 
   const mcpDir = path.join(userDataDir, 'mcp-servers');
 
+  /** @type {Record<string, string>} */
   const serverFilePaths = {};
   for (const server of servers) {
     const id = server?.definition?.id;
@@ -29,30 +53,18 @@ export function seedMcpServers(options) {
     serverFilePaths[id] = serverFilePath;
   }
 
-  const indexFilePath = path.join(mcpDir, 'index.json');
-  const seededIds = new Set(servers.map((server) => server.definition.id));
-  const kept = preserveIndexEntries
-    ? readIndexEntries(indexFilePath).filter(
-        (entry) => !seededIds.has(entry?.id),
-      )
-    : [];
   const index = {
     version: 1,
-    servers: [...kept, ...servers.map((server) => toIndexEntry(server))],
+    servers: servers.map((server) => toIndexEntry(server)),
   };
+  const indexFilePath = path.join(mcpDir, 'index.json');
   writeJson(indexFilePath, index);
 
   return { indexFilePath, serverFilePaths, index };
 }
 
-function readIndexEntries(indexFilePath) {
-  if (!existsSync(indexFilePath)) return [];
-  const parsed = JSON.parse(readFileSync(indexFilePath, 'utf8'));
-  return parsed?.version === 1 && Array.isArray(parsed.servers)
-    ? parsed.servers
-    : [];
-}
-
+// Mirrors `toIndexEntry` in apps/desktop-app/src/main/ipc/mcp-servers.ts so the
+// seeded index matches what the app would write for the same server.
 function toIndexEntry(server) {
   return {
     id: server.definition.id,
@@ -75,6 +87,7 @@ function toIndexEntry(server) {
   };
 }
 
+// Mirrors toIndexEntry: only the host and scheme, never a path or credentials.
 function urlIndexFields(definition) {
   if (definition.type !== 'http' || !definition.url) return {};
   let parsed;
@@ -88,38 +101,4 @@ function urlIndexFields(definition) {
     urlHost: parsed.hostname,
     urlScheme: parsed.protocol.replace(/:$/, ''),
   };
-}
-
-export const LEGACY_MCP_OAUTH_TOKEN_FILE = 'mcp-oauth-tokens.json';
-
-export function seedLegacyMcpOAuthTokens(options) {
-  const { secureDataDir, records = [] } = options ?? {};
-  if (!secureDataDir) {
-    throw new Error('seedLegacyMcpOAuthTokens requires secureDataDir');
-  }
-  if (!Array.isArray(records)) {
-    throw new Error('seedLegacyMcpOAuthTokens requires a records array');
-  }
-  const file = { version: 1, records: {} };
-  for (const record of records) {
-    if (
-      typeof record?.serverId !== 'string' ||
-      typeof record.configId !== 'string' ||
-      typeof record.encryptedAccessTokenBase64 !== 'string' ||
-      typeof record.tokenType !== 'string' ||
-      typeof record.updatedAt !== 'string'
-    ) {
-      throw new Error(
-        'seedLegacyMcpOAuthTokens: each record requires serverId, configId, encryptedAccessTokenBase64, tokenType and updatedAt',
-      );
-    }
-    file.records[`${record.serverId}:${record.configId}`] = record;
-  }
-  mkdirSync(secureDataDir, { recursive: true, mode: 0o700 });
-  const filePath = path.join(secureDataDir, LEGACY_MCP_OAUTH_TOKEN_FILE);
-  writeFileSync(filePath, JSON.stringify(file, null, 2), {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-  return { filePath, file };
 }

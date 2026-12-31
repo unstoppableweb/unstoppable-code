@@ -9,6 +9,7 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Replace the native spawn receipt row with its canonical delegated-task card. */
 export function hideDelegationTransportParts<
   T extends { parts?: unknown; text?: string; content?: string },
 >(messages: readonly T[]): T[] {
@@ -49,6 +50,12 @@ export function hideDelegationTransportParts<
   });
 }
 
+/**
+ * A delegated task prompt as plain text, without the hidden instructions a
+ * host message carries: a watcher notification reads like its main-chat
+ * title, and a delegate's steering request names its sender. A host message
+ * folded into a queued follow-up reads as its own paragraph.
+ */
 export function visibleDelegationPrompt(prompt: string): string {
   return visibleMessageParts(prompt)
     .map((part): string => {

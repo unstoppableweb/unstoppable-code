@@ -2,6 +2,10 @@ import { useId, type JSX, type SVGProps } from 'react';
 
 /* eslint-disable shadcn/no-raw-colors -- OpenClaw's official lobster colors. DESIGN.md keeps provider-owned brand colors literal. */
 
+/**
+ * OpenClaw's lobster mark, from https://openclaw.ai/favicon.svg. The gradient
+ * id is per-instance so several marks on one page don't share a definition.
+ */
 export function OpenClawLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   const gradientId = useId();
   const fill = `url(#${gradientId})`;

@@ -1,4 +1,3 @@
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { Surface } from '@canopy/ui-shared/components';
 import { DialogActionFooter } from '@canopy/ui-shared/components';
 import {
@@ -125,6 +124,7 @@ import {
 import { Stack, ChoiceField, ErrorBanner } from '@canopy/ui-shared/components';
 
 const REFRESH_INTERVAL_MS = 30_000;
+/** Readiness is recomputed in memory on this clock; it never fetches. */
 const READINESS_CLOCK_MS = 30_000;
 const LOAD_ERROR = 'Couldn’t load interrupted work.';
 const RESUME_ERROR = 'Some work couldn’t be resumed. Try again.';
@@ -134,24 +134,42 @@ type ResumePromptOrigin = ReturnType<
   typeof useUsageLimitResumePromptStore.getState
 >['origin'];
 
+/**
+ * Origins whose provider snapshot describes the account the sessions resume
+ * on. Account-change and authentication prompts may still hold the previous
+ * account's snapshot, so they keep their selection and make no readiness
+ * claims.
+ */
 function isReadinessGatedOrigin(origin: ResumePromptOrigin): boolean {
   return (
     origin === 'home' || origin === 'usage-review' || origin === 'app-restart'
   );
 }
 
+/** One modal opening's usage refreshes; stale completions check `cancelled`. */
 interface ReadinessOpening {
   requestedProviders: Set<AgentProviderType>;
   initialRequestStarted: boolean;
   initialSessionKeys: Set<string> | null;
   selectionInitialized: boolean;
+  /** AI Credits scopes already read, so a refreshed listing never re-reads. */
   creditsScopesRequested: Set<string>;
   cancelled: boolean;
 }
 
+/** Providers whose chats the composer can continue on AI Credits. */
 const CREDITS_PROVIDERS: ReadonlySet<AgentProviderType> =
   new Set<AgentProviderType>(['claude', 'codex']);
 
+/**
+ * The AI Credits scope a waiting chat would spend in if continued on credits
+ * now (CAN-5013), or null when its chat view can't: App Advisor runs in its
+ * own window, code review and pipelines have no live chat banner, and only
+ * Claude and Codex route through credits. Main may settle the owner from the
+ * chat's captured owner, so `key` names the chat, not only its worktree. A
+ * cowork chat is read under the work entry its banner mounts in, resolved the
+ * way `openResumeQueueEntry` does.
+ */
 function continueOnCreditsScope(session: UsageLimitedSessionItem): {
   key: string;
   scope: () => Promise<AiCreditsScopeRequest | undefined>;
@@ -198,6 +216,7 @@ function continueOnCreditsScope(session: UsageLimitedSessionItem): {
   return null;
 }
 
+/** Code-review chats open in a retained-review dialog this modal can't host. */
 function canOpenWithoutResuming(session: UsageLimitedSessionItem): boolean {
   return (
     session.kind === 'pipeline' ||
@@ -205,6 +224,10 @@ function canOpenWithoutResuming(session: UsageLimitedSessionItem): boolean {
   );
 }
 
+/**
+ * A waiting row's one control (CAN-5013): `Continue`, opening a menu of the
+ * row's ways forward. The host owns which menu is open, so only one is.
+ */
 function ResumeRowContinueMenu({
   suffix,
   open,
@@ -223,12 +246,14 @@ function ResumeRowContinueMenu({
   busy: boolean;
   disabled: boolean;
   describedBy: string;
+  /** Registers the trigger as the row's schedule and undo focus target. */
   registerTrigger: (element: HTMLButtonElement | null) => void;
   children: JSX.Element[];
 }): JSX.Element {
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuId = useId();
   const visible = open && !disabled;
+  // A row that stops rendering its trigger takes its open menu with it.
   const closeOnUnmount = useRef<(() => void) | null>(null);
   closeOnUnmount.current = open ? (): void => onOpenChange(false) : null;
   useEffect(
@@ -276,14 +301,23 @@ function ResumeRowContinueMenu({
   );
 }
 
+/** A schedule created through the current opening's "Resume at reset". */
 interface OwnedSchedule extends OwnedInterruptedResume {
+  /** Set once the store lists the activity, before or after its response. */
   seen: boolean;
 }
 
+/**
+ * Schedules this opening created, keyed by session. Closing, reopening, or a
+ * scope change starts a new generation with no records; async completions
+ * from an earlier generation change nothing.
+ */
 interface ScheduleOwnership {
   generation: number;
+  /** Rows scheduling now, so an early store broadcast can't remove them. */
   provisional: ReadonlySet<string>;
   owned: ReadonlyMap<string, OwnedSchedule>;
+  /** Activities this opening deleted, hidden until the store drops them. */
   removedIds: ReadonlySet<string>;
 }
 
@@ -296,6 +330,10 @@ function emptyOwnership(generation: number): ScheduleOwnership {
   };
 }
 
+/**
+ * The owned activity while it is still a pending resume for its target. Before
+ * the store first lists it, the create response stands in for it.
+ */
 function currentOwnedActivity(
   record: OwnedSchedule,
   activities: readonly ScheduledActivity[],
@@ -311,14 +349,20 @@ function currentOwnedActivity(
     : null;
 }
 
+/**
+ * A focused row control whose operation may replace it. Focus moves to the
+ * replacement only if the user hasn't focused or pressed anything else.
+ */
 interface FocusHandoff {
   key: string;
   generation: number;
   control: HTMLButtonElement;
+  /** The control to focus once the operation settles; null clears intent. */
   replacement: InterruptedResumeOperation | null;
   settled: boolean;
 }
 
+/** Stable ready-first order; relative order holds within each partition. */
 function readyFirst(
   sessions: UsageLimitedSessionItem[],
   isEligible: (session: UsageLimitedSessionItem) => boolean,
@@ -335,6 +379,7 @@ interface WorktreeSubgroup {
   sessions: UsageLimitedSessionItem[];
 }
 
+/** Group a code workspace's chats by worktree, preserving encounter order. */
 function groupSessionsByWorktree(
   sessions: UsageLimitedSessionItem[],
 ): WorktreeSubgroup[] {
@@ -355,6 +400,7 @@ function groupSessionsByWorktree(
   return Array.from(byWorktree.values());
 }
 
+/** Subscribe only to the icon's repository path, not live worktree status. */
 function ResumeWorkspaceIdentity({
   group,
 }: {
@@ -376,6 +422,10 @@ function ResumeWorkspaceIdentity({
   ) : null;
 }
 
+/**
+ * A chat row's secondary line. Subscribes only to its own worktree's
+ * uncommitted flag; cowork and standalone chats have no worktree to read.
+ */
 function ChatSecondaryMetadata({
   session,
   hasWorktree,
@@ -405,6 +455,26 @@ function ChatSecondaryMetadata({
   );
 }
 
+/**
+ * Mounted once in App.tsx. Initial loading selects every interrupted session;
+ * focus and periodic refreshes keep the loaded list in place, retain valid
+ * choices, and leave newly discovered sessions unchecked. Confirmation queues
+ * the selected targets. An empty scoped result closes the prompt.
+ *
+ * For readiness-gated origins (Home, usage review, app restart) the opening
+ * first refreshes each listed provider's usage once, then selects only the
+ * sessions the Usage card rule says can resume now. Sessions waiting on a
+ * provider reset stay unchecked and disabled, and offer "Resume at reset".
+ *
+ * The `home` origin matches the Home row: it omits chats with a pending
+ * usage-limit resume automation (CAN-4970) and stays loading until the
+ * automations snapshot is loaded. A chat scheduled elsewhere while the prompt
+ * is open leaves the list and the selection. A chat scheduled through this
+ * opening stays listed, disabled, with its confirmation and an Undo that
+ * deletes exactly the created schedule (CAN-5015); reopening omits it.
+ * Confirmation re-checks the latest schedules so a stale selection never
+ * resumes a scheduled chat.
+ */
 function UsageLimitResumeModalContent(): JSX.Element | null {
   const isOpen = useUsageLimitResumePromptStore((s) => s.isOpen);
   const provider = useUsageLimitResumePromptStore((s) => s.provider);
@@ -430,6 +500,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     groups: UsageLimitedSessionGroup[];
   } | null>(null);
   const loadedGroups = loadedListing?.groups ?? null;
+  // Status polling replaces project objects frequently. Only publish a change
+  // here when a loaded session actually enters or leaves the Home scope.
   const visibleSessionKeys = useProjectsStore(
     useShallow((state) => {
       const scoped =
@@ -454,6 +526,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
   const generationRef = useRef(0);
   const focusHandoffRef = useRef<FocusHandoff | null>(null);
   const [, setFocusHandoffTick] = useState(0);
+  // Ownership of schedules made in this opening follows the store directly.
   const storeActivities = useAutomationsStore((s) => s.activities);
   const {
     settled: automationsReady,
@@ -478,6 +551,10 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     }
     return keys;
   }, [ownership, automationActivities, nowMs]);
+  // `automationsReady` ignores background loads: a hydrate (including
+  // scheduling's recheck) must not unmount the live region or its focused
+  // control. Context changes clear hydrated; confirmation separately waits
+  // for any current load to finish.
   const contextGroups = useMemo(() => {
     if (origin === 'home' && loadedListing?.contextKey !== contextKey)
       return null;
@@ -515,6 +592,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
   const [listingSucceeded, setListingSucceeded] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [submitting, setSubmitting] = useState(false);
+  // Guards a second confirmation before `submitting` re-renders the button.
   const confirmingRef = useRef(false);
   const mountedRef = useRef(false);
   useEffect(() => {
@@ -527,14 +605,17 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
   const [loadAttempt, setLoadAttempt] = useState(0);
   const gated = isReadinessGatedOrigin(origin);
   const readinessActive = isOpen && gated;
+  // Only an open gated dialog follows usage; a closed one never re-renders.
   const usage = useObservabilityStore((state) =>
     readinessActive ? state.usage : undefined,
   );
   const [readinessReady, setReadinessReady] = useState(false);
   const openingRef = useRef<ReadinessOpening | null>(null);
+  // AI Credits owners whose coverage can spend, read once per opening.
   const [spendableScopes, setSpendableScopes] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  // The waiting row whose Continue menu is open, by session key.
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
 
   const closePrompt = useCallback((): void => {
@@ -554,8 +635,14 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
   const isSubmitting = useEffectEvent((): boolean => submitting);
   const closeLoadedPrompt = useEffectEvent((): void => closePrompt());
 
+  // E2E hook: lets a Playwright spec open this modal through the same store
+  // the real account-change trigger uses, without needing a real provider
+  // CLI login. Hard-gated on __CANOPY_E2E__; inert (installer returns
+  // undefined) outside E2E builds.
   useEffect(() => installUsageLimitResumeTestApi(), []);
 
+  // Removed schedules and context visibility changes never restore a stale
+  // checkmark. A newly eligible session requires a deliberate choice.
   useEffect(() => {
     if (!excludesScheduledResumes || groups === null) return;
     const eligible = new Set(
@@ -598,6 +685,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
                 : origin === 'home'
                   ? {}
                   : { provider: provider ?? 'claude' };
+          // The dialog shows each chat's resume message and last step.
           result = await window.api.listUsageLimitedIdleSessions({
             ...filter,
             includeResumePreview: true,
@@ -624,6 +712,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
           result = await resolveInterruptedSessionProviders(result);
         }
         if (cancelled || isSubmitting()) return;
+        // Even an unchanged listing is an opportunity to expire a schedule.
         const nextSnapshot = JSON.stringify(result);
         if (origin === 'home' || snapshot !== nextSnapshot) {
           setListing({ groups: result, contextKey });
@@ -637,6 +726,10 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
             openingRef.current.initialSessionKeys = keys;
           }
           setSelected((current) => {
+            // Select everything on initial load; gated origins wait for the
+            // usage refresh and select eligible sessions only. Subsequent
+            // discoveries require a deliberate choice; preserve both checks
+            // and unchecks by identity.
             if (initialLoad) {
               return isReadinessGatedOrigin(origin) ? new Set<string>() : keys;
             }
@@ -672,6 +765,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
       window.clearInterval(interval);
       window.removeEventListener('focus', requestRefresh);
     };
+    // Submission state is read through an Effect Event so starting a resume
+    // does not restart the request or replace the pending selection.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isOpen,
@@ -686,6 +781,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     if (isOpen && groups !== null && groups.length === 0 && !error) {
       closeLoadedPrompt();
     }
+    // Effect Events read the latest dismissal policy without retriggering the
+    // effect when authentication verification changes for the same attempt.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, groups, error]);
 
@@ -694,6 +791,10 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     [groups],
   );
 
+  // Which waiting chats can offer "On AI Credits now": the same coverage read
+  // the chat's banner makes. Advisory only; the banner reads it again. Each
+  // owner is read once per opening, and a late answer from an earlier opening
+  // never lands.
   useEffect(() => {
     const opening = openingRef.current;
     if (!readinessActive || !opening) return;
@@ -716,6 +817,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
           },
           (error: unknown) => {
             if (opening.cancelled) return;
+            // The item stays hidden; the chat's own banner still offers credits.
             reportRendererConsoleError(
               'Failed to read AI Credits coverage for the resume dialog',
               { error },
@@ -725,6 +827,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     }
   }, [readinessActive, allSessions]);
 
+  // Each opening refreshes usage for its own providers; reopening starts over.
+  // A Home context switch reloads the listing, so it starts a new opening too.
   useEffect(() => {
     if (!isOpen) return;
     const opening: ReadinessOpening = {
@@ -750,10 +854,13 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
       opening.cancelled = true;
       if (openingRef.current === opening) openingRef.current = null;
       setOpenMenuKey(null);
+      // Closing keeps any created schedule; it only ends local ownership.
       startOwnership();
     };
   }, [isOpen, origin, provider, contextKey]);
 
+  // Release ownership once the owned activity fires, is removed, or stops
+  // being a pending resume, so a later schedule never inherits its Undo.
   useEffect(() => {
     if (ownership.owned.size === 0) return;
     setOwnership((current) => {
@@ -774,6 +881,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     });
   }, [ownership.owned, automationActivities, nowMs]);
 
+  // Another focus or press during an operation cancels its focus handoff.
   useEffect(() => {
     if (!isOpen) return;
     const cancelHandoff = (event: Event): void => {
@@ -820,11 +928,16 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     [loadedGroups],
   );
 
+  // After the first successful listing, refresh each distinct provider once
+  // per opening. Selection waits for that first round to settle (success or
+  // failure); providers discovered later refresh without blocking.
   useEffect(() => {
     const opening = openingRef.current;
     if (!readinessActive || !groupsLoaded || !opening) return;
     const refreshSnapshot =
       useObservabilityStore.getState().refreshProviderUsageSnapshot;
+    // Deduplicated per opening, so a changed listing only refreshes newly
+    // listed providers.
     const settled = Promise.allSettled(
       listedProviders
         .filter((candidate) => !opening.requestedProviders.has(candidate))
@@ -853,6 +966,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     }
     return readiness;
   }, [gated, allSessions, usage, nowMs]);
+  // Home's retained scheduled chats stay unselectable even if the limit clears.
   const isEligible = useCallback(
     (session: UsageLimitedSessionItem): boolean => {
       const key = targetKey(session);
@@ -869,6 +983,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     () => new Set(eligibleSessions.map(targetKey)),
     [eligibleSessions],
   );
+  // What the dialog shows and submits: never a missing or blocked session,
+  // even before the pruning effect below commits.
   const effectiveSelected = useMemo(
     () => new Set(Array.from(selected).filter((key) => eligibleKeys.has(key))),
     [selected, eligibleKeys],
@@ -932,6 +1048,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
       ),
     [groups],
   );
+  // The effect disclosure and confirmation describe only what would resume.
   const selectedSessions = useMemo(
     () =>
       allSessions.filter((session) =>
@@ -989,6 +1106,9 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
   );
   const controlRefs = useRef(new Map<string, HTMLButtonElement>());
 
+  // Runs after each commit: once an operation settles and its row re-renders,
+  // move focus from the initiating control to its replacement, unless the
+  // user focused elsewhere. Bumping the handoff tick guarantees that commit.
   useLayoutEffect(() => {
     const handoff = focusHandoffRef.current;
     if (!handoff?.settled || scheduling.operations.has(handoff.key)) return;
@@ -1044,6 +1164,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
   const title = resumeDialogTitle(
     listed === null ? null : countInterruptedWork(listed),
   );
+  // When nothing can resume yet, say when the one blocking limit resets.
   const waitingWindowLabels = new Set(
     Array.from(readinessByKey.values()).flatMap((readiness) =>
       readiness.state === 'waiting' ? [readiness.windowLabel] : [],
@@ -1059,6 +1180,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
           nowMs,
         )
       : undefined;
+  // Authentication and account-change prompts keep their guidance; the effect
+  // disclosure below still describes the selection.
   const subtitle =
     origin === 'authentication'
       ? authentication?.account?.authenticated
@@ -1076,6 +1199,9 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
       <DialogModal
         onClose={closePrompt}
         maxWidth="lg"
+        // It can open over another surface without being asked for (after a
+        // sign-in, over onboarding), so it holds focus and starts on the card,
+        // and gives it back on close.
         trapFocus
         initialFocus="dialog"
         title={title}
@@ -1104,6 +1230,9 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
       <DialogModal
         onClose={closePrompt}
         maxWidth="lg"
+        // It can open over another surface without being asked for (after a
+        // sign-in, over onboarding), so it holds focus and starts on the card,
+        // and gives it back on close.
         trapFocus
         initialFocus="dialog"
         title={title}
@@ -1118,6 +1247,9 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
       <DialogModal
         onClose={closePrompt}
         maxWidth="lg"
+        // It can open over another surface without being asked for (after a
+        // sign-in, over onboarding), so it holds focus and starts on the card,
+        // and gives it back on close.
         trapFocus
         initialFocus="dialog"
         title={title}
@@ -1201,11 +1333,15 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     if (confirmingRef.current) return;
     let confirmable = allSessions;
     if (excludesScheduledResumes) {
+      // A workspace can be visible in both contexts (a linked checkout).
+      // Even then, the old context's selection must not survive its switch.
       const currentContext = getSidebarScopingContext();
       const currentContextKey = currentContext
         ? `${serializeWorkspaceContext(currentContext)}:${useWorkspaceContextStore.getState().appliedGeneration}`
         : 'all';
       if (currentContextKey !== contextKey) return;
+      // Re-check the latest schedules; one may have been created since the
+      // list last rendered.
       const automations = useAutomationsStore.getState();
       if (
         !automations.hydrated ||
@@ -1222,6 +1358,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
         Date.now(),
       ).flatMap((group) => group.sessions);
     }
+    // Recheck against the newest snapshot and clock, not the last render.
     const latestUsage = useObservabilityStore.getState().usage;
     const confirmNowMs = Date.now();
     const selectedSessions = confirmable.filter(
@@ -1250,6 +1387,9 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
         });
         continue;
       }
+      // Queue requests identify a pipeline by execution, while the dialog
+      // selects provider targets independently. Submit every selected reason
+      // in one target so the queue cannot overwrite a provider's selection.
       const existing = pipelineTargets.get(session.executionId);
       if (existing) {
         existing.statusReasonIds = Array.from(
@@ -1265,6 +1405,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
         targets.push(target);
       }
     }
+    // The notice each chat showed before the resume awaited (CAN-8555 I3):
+    // its acceptance clears only that, never a limit hit meanwhile.
     const bannerState = useAiCreditsBannerStore.getState();
     const answeredNotices = new Map(
       targets.flatMap((target) =>
@@ -1278,6 +1420,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
           : [],
       ),
     );
+    // Set after the synchronous eligibility checks, so an early return never
+    // leaves confirmation locked.
     confirmingRef.current = true;
     setSubmitting(true);
     setOpenMenuKey(null);
@@ -1293,6 +1437,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
         const queue = useResumeQueueStore.getState();
         queue.apply(snapshot);
         queue.clearNavigationError();
+        // One chat opens directly, so its reply is visible as it streams or
+        // after it has finished. Anything else needs the queue's overview.
         const entry = directResumeEntry(snapshot, targets);
         if (!entry) {
           queue.open();
@@ -1300,6 +1446,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
           return;
         }
         close();
+        // A failed navigation never enqueues again; the queue is the retry route.
         const opened = await openResumeQueueEntry(entry);
         if (!opened.ok) {
           useResumeQueueStore.getState().openWithNavigationError(opened.error);
@@ -1392,6 +1539,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     }
   };
 
+  /** Track a focused control whose operation may replace it. */
   const beginFocusHandoff = (
     key: string,
     control: HTMLButtonElement,
@@ -1434,6 +1582,9 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
         ? { ...current, provisional: new Set(current.provisional).add(key) }
         : current,
     );
+    // Remember create broadcasts even if a later deletion/firing broadcast
+    // arrives before the response. That authoritative absence must win over
+    // the response snapshot instead of reviving stale confirmation and Undo.
     const observedIds = new Set<string>();
     const stopObserving = useAutomationsStore.subscribe((state) => {
       for (const activity of state.activities) observedIds.add(activity.id);
@@ -1500,6 +1651,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     settleFocusHandoff(handoff, result.kind === 'failed' ? 'undo' : 'schedule');
   };
 
+  /** Close the dialog and open the session without resuming it. */
   const openWithoutResuming = (session: UsageLimitedSessionItem): void => {
     setOpenMenuKey(null);
     close();
@@ -1520,6 +1672,10 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     openInterruptedChatWithoutResuming(session);
   };
 
+  /**
+   * Open the chat and let its usage-limit banner continue on AI Credits: the
+   * same routing and resend as choosing credits there (CAN-4756).
+   */
   const continueOnAiCredits = (
     session: Extract<UsageLimitedSessionItem, { kind: 'chat' }>,
   ): void => {
@@ -1529,9 +1685,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
       worktreeId: session.worktreeId,
       chatId: session.chatId,
     };
-    void requestContinueOnAiCredits(target).catch((error: unknown) => {
-      reportClientAppError(error);
-    });
+    requestContinueOnAiCredits(target);
     close();
     openInterruptedChatWithoutResuming(target);
   };
@@ -1555,11 +1709,14 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     const ownedActivity = owned
       ? currentOwnedActivity(owned, scheduleActivities, nowMs)
       : null;
+    // A schedule this opening owns stays confirmable and undoable even if the
+    // limit clears before it runs.
     if (readiness.state !== 'waiting' && !ownedActivity) return null;
     const suffix =
       session.kind === 'chat'
         ? `chat-${session.chatId}`
         : `pipeline-${session.executionId}`;
+    // While scheduling, an early broadcast doesn't replace the pending state.
     const scheduledAt =
       operation === 'schedule'
         ? null
@@ -1594,6 +1751,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
         ) : null}
       </span>
     );
+    // A row whose menu would hold only the schedule item keeps its direct
+    // button (CAN-5013); the choice is fixed per row, so it never flips.
     if (!canOpenWithoutResuming(session)) {
       return (
         <span className="shrink-0">
@@ -1645,6 +1804,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
       readiness.state === 'waiting'
         ? formatUsageLimitTimeLabel(readiness.displayResetMs)
         : null;
+    // Items run with focus on the trigger, so the focus handoff that follows
+    // a schedule or undo finds the control it started from.
     const fromTrigger =
       (
         run: (
@@ -1799,6 +1960,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
     );
   };
 
+  // Nothing can resume now: the rows' Continue menus are the ways forward,
+  // so the footer only closes (CAN-5013).
   const closeOnly = gated && !readinessPending && eligibleSessions.length === 0;
 
   return (
@@ -1854,6 +2017,8 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
           padding="dialog-header"
           className="flex items-center justify-between"
         >
+          {/* Pulled out by its own inset so the label stays on the rows'
+              left edge. */}
           <Button
             variant="ghost"
             size="compact"
@@ -1897,6 +2062,7 @@ function UsageLimitResumeModalContent(): JSX.Element | null {
                     aria-labelledby={groupLabelId}
                     className=""
                   >
+                    {/* One label: the icon and name toggle the checkbox too. */}
                     <div className="py-1">
                       <ChoiceField
                         data-testid={`usage-limit-resume-workspace-${group.groupId}`}

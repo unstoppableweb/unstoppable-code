@@ -9,7 +9,7 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import type { McpServerConfig } from '@anthropic-ai/claude-agent-sdk';
-import type { McpServer } from '@agentclientprotocol/sdk/unstable';
+import type { McpServer } from '@agentclientprotocol/sdk';
 import { BRAND } from '@canopy/brand/current';
 import { antigravityModelsFromConfig } from '@canopy/execution-engine/lib/antigravity-models';
 import { CANOPY_INJECTED_TOOL_REGISTRY } from '@canopy/execution-engine/lib/canopy-injected-tools';
@@ -71,6 +71,11 @@ import {
 } from './delegation-admission';
 import { ChildAppendQueue } from '@canopy/desktop-shared/node/agent/delegation/child-append-queue';
 
+/**
+ * Canopy-delivered capabilities: explicit spawn or Agent selections only.
+ * This does not bound what the native runtime discovers in the working
+ * directory (CAP-02); admission stays refused until that is enforced.
+ */
 export interface AntigravityDelegationPreparation {
   readonly profileDir: string;
   readonly tools: ProviderDelegationNativePolicy;
@@ -79,16 +84,19 @@ export interface AntigravityDelegationPreparation {
   readonly mcpServers: Readonly<Record<string, McpServerConfig>>;
 }
 
+/** Host seams. Production uses the Antigravity runtime and connection consent. */
 export interface AntigravityDelegationHost {
   openRuntime(
     input: Omit<Parameters<typeof openAntigravityRuntime>[0], 'spawnProcess'>,
   ): Promise<AntigravityRuntime>;
   connectionEnabled(): Promise<boolean>;
   connectionGeneration(): number;
+  /** Notifies each Google disconnect with its new connection generation. */
   onDisconnect(listener: (generation: number) => void): () => void;
 }
 
 const productionHost: AntigravityDelegationHost = {
+  // Loaded on first launch: the ACP SDK stays out of delegation startup.
   openRuntime: (input) =>
     antigravityHostPort().connection.openAntigravityRuntime(input),
   connectionEnabled: () =>
@@ -106,6 +114,13 @@ export const ANTIGRAVITY_DELEGATE_INHERITED_UNAVAILABLE =
 export const ANTIGRAVITY_DELEGATE_HOOKS_UNAVAILABLE =
   'Plugin hooks are not available for Antigravity delegates. Remove the plugin or choose another model.';
 
+/**
+ * Canopy delivers an Antigravity child only the capabilities named by its
+ * spawn request or its Agent. Inherited, home-captured or mid-run loaded
+ * content, hooks and MCP selections refuse before any provider launch,
+ * because no complete, qualified snapshot of them exists for this runtime.
+ * Native workspace discovery is outside this check (CAP-02).
+ */
 export function antigravityChildCapabilityRefusal(
   overlay: MaterializedCapabilityOverlay | undefined,
 ): string | undefined {
@@ -138,6 +153,13 @@ function unavailable(message: string): DelegationRunnerError {
   });
 }
 
+/**
+ * Native Antigravity tools reach a child only through the shared child
+ * policy: exact file reads, file writes within the child's grants, and shell
+ * commands in the child's working directory under the parent's command
+ * policy. Directory listings, searches, native subagents, browser and every
+ * unmapped native tool stay denied.
+ */
 export async function authorizeDelegatedAntigravityTool(
   request: AcpPermissionRequest,
   tools: ProviderDelegationNativePolicy,
@@ -146,12 +168,16 @@ export async function authorizeDelegatedAntigravityTool(
   if (signal.aborted || request.signal.aborted) return 'deny';
   const operation = antigravityNativeOperation(request);
   if (!operation) return 'deny';
+  // Hooks, MCP and agent configuration written into a discovery folder would
+  // run without a host approval: refuse before the shared policy, with no
+  // prompt, as the root path does (CAN-6713).
   if (await writesAntigravityExecutableConfiguration(operation, tools.cwd))
     return 'deny';
   const callId = request.request.toolCall.toolCallId;
   const requestSignal = AbortSignal.any([signal, request.signal]);
   if (operation.tool === 'Bash') {
     const cwd = operation.input.cwd;
+    // The child policy resolves commands against its captured workspace.
     if (
       cwd !== undefined &&
       (typeof cwd !== 'string' || path.resolve(tools.cwd, cwd) !== tools.cwd)
@@ -191,6 +217,15 @@ export async function authorizeDelegatedAntigravityTool(
 export const ANTIGRAVITY_DELEGATE_NATIVE_SUBAGENT =
   "Antigravity started a native subagent, which delegates can't use. The task was stopped.";
 
+/**
+ * Native tools that Antigravity 1.5.1 runs without an ACP permission request,
+ * so the host can't refuse them. A child that reports one is stopped after the
+ * fact by closing its native runtime. Native work in other process groups can
+ * outlive that (CAN-6726). The notification can follow native execution, so
+ * this is cleanup, not authorization. None of
+ * the child's managed delegation, app or Ledger tools uses these names, and
+ * selected MCP servers are refused for children.
+ */
 const NATIVE_SUBAGENT_TOOLS: ReadonlySet<string> = new Set([
   'define_subagent',
   'invoke_subagent',
@@ -201,6 +236,8 @@ const NATIVE_SUBAGENT_TOOLS: ReadonlySet<string> = new Set([
 export function isAntigravityNativeSubagentCall(update: unknown): boolean {
   if (!record(update)) return false;
   const inner = record(update.update) ? update.update : update;
+  // The tool-call name only, as antigravityNativeOperation reads it: titles
+  // and tool inputs are free-form and would stop ordinary calls.
   return (
     (inner.sessionUpdate === 'tool_call' ||
       inner.sessionUpdate === 'tool_call_update') &&
@@ -274,6 +311,7 @@ export function createAntigravityDelegationRunner(options: {
   host?: AntigravityDelegationHost;
 }): LocalDelegationRunner {
   const host = options.host ?? productionHost;
+  // A reporter failure never replaces a run's outcome; it leaves a trace.
   const report = (error: unknown): void => {
     try {
       options.reportError(error);
@@ -307,7 +345,11 @@ export function createAntigravityDelegationRunner(options: {
           message: 'Google was disconnected while this delegate ran.',
           retryable: false,
         });
+      // Set once the run must fail: a disconnect, a native subagent stop or a
+      // transcript failure. Always one Error instance, so identity holds.
       let updateFailure: Error | undefined;
+      // Consent that can't be read is treated as withdrawn, with its own
+      // message, since Google may still be connected.
       const unconfirmed = (started: boolean): DelegationRunnerError =>
         new DelegationRunnerError({
           code: 'auth_required',
@@ -316,6 +358,8 @@ export function createAntigravityDelegationRunner(options: {
             : "Google's connection couldn't be confirmed, so this delegate didn't start.",
           retryable: false,
         });
+      // Records the first failure and stops the native turn; returns the
+      // recorded one, so a later failure never replaces it.
       const fail = (error: Error): Error => {
         if (updateFailure === undefined) {
           updateFailure = error;
@@ -323,6 +367,8 @@ export function createAntigravityDelegationRunner(options: {
         }
         return updateFailure;
       };
+      // Stops only runs admitted under an earlier connection, synchronously,
+      // so a reconnect and a new spawn are never affected.
       const unsubscribe = host.onDisconnect((retired) => {
         if (
           retired <= generation ||
@@ -336,23 +382,38 @@ export function createAntigravityDelegationRunner(options: {
         unsubscribe();
         return Promise.resolve();
       });
+      // A recorded failure explains any abort it caused, wherever the run is.
       const recorded = (): Error | undefined => updateFailure;
+      // The cancellations a recorded failure causes are not separate faults.
+      // Transcript storage failures the shared runner reports itself once the
+      // run ends, so the run never reports them again.
       const transcriptFailures = new WeakSet<object>();
       const isTranscriptFailure = (error: unknown): boolean =>
         typeof error === 'object' &&
         error !== null &&
         transcriptFailures.has(error);
+      // Errors behind a recorded failure that aren't reported separately. The
+      // error that ends the run is still reported once by the shared runner,
+      // whatever its type, including an expected refusal.
       const isCancellation = (error: unknown): boolean =>
         error === updateFailure ||
         isTranscriptFailure(error) ||
+        // Behind a recorded failure, an expected refusal (the launch
+        // preflight, MCP or a model the runtime can't use, a mismatched
+        // binding) isn't a separate fault; runtime and auth runner errors
+        // still are.
         (error instanceof DelegationRunnerError &&
           error.detail.code === 'capability_unavailable') ||
         (signal.aborted && error === signal.reason) ||
         (error instanceof Error && error.name === 'AbortError') ||
         (error instanceof AcpClientError &&
           (error.code === 'cancelled' || error.code === 'closed'));
+      // An error captured while the run was live, before any failure was
+      // recorded, can't be a cancellation that failure caused; it is reported
+      // whatever its type.
       let liveError: { readonly error: unknown } | undefined;
       try {
+        // A consent read that rejects is reported and refuses the launch.
         const admitted = await connected().catch((error: unknown) => {
           report(error);
           throw unconfirmed(false);
@@ -364,6 +425,8 @@ export function createAntigravityDelegationRunner(options: {
             retryable: false,
           });
         const prepared = await options.prepare(context);
+        // External MCP stays unavailable until its schemas are validated and
+        // approved by the canonical host path for this native runtime.
         if (Object.keys(prepared.mcpServers).length > 0)
           throw unavailable(ANTIGRAVITY_DELEGATE_MCP_UNAVAILABLE);
         const model = antigravityDelegateRawModel(request.route.runtimeModelId);
@@ -380,6 +443,9 @@ export function createAntigravityDelegationRunner(options: {
           delegation,
           options.ledger,
         );
+        // A consent read that rejects fails closed: the first one on a live
+        // run is reported and recorded, which stops the turn. Once any
+        // failure is recorded, or the run is being stopped, it adds nothing.
         const consent = (): Promise<'confirmed' | 'withdrawn' | 'unreadable'> =>
           connected().then(
             (ok) => (ok ? 'confirmed' : 'withdrawn'),
@@ -397,7 +463,12 @@ export function createAntigravityDelegationRunner(options: {
           const before = recorded();
           if (before) throw before;
           signal.throwIfAborted();
+          // A failed check stops the turn, as a disconnect notice does, even
+          // when consent can't be confirmed without a notice. Recording it
+          // also keeps a trailing notice from adding a second auth failure.
           if (!(await consented())) {
+            // A recorded failure explains the check; a stop by the parent
+            // stays a cancellation.
             const failure = recorded();
             if (failure) throw failure;
             signal.throwIfAborted();
@@ -413,6 +484,7 @@ export function createAntigravityDelegationRunner(options: {
         const cwd = prepared.tools.cwd;
         if (request.resumeSessionId) {
           const binding = await readBinding(bindingFile);
+          // Still refused, but named as a runtime update, not this workspace.
           if (
             binding &&
             binding.sessionId === request.resumeSessionId &&
@@ -433,6 +505,8 @@ export function createAntigravityDelegationRunner(options: {
             );
         }
 
+        // Explicit selections are copied into a private root and described by
+        // instruction. Unsupported plugin facets refuse instead of being dropped.
         const notices: string[] = [],
           warnings: string[] = [];
         const projection = hostPort.plugins.buildCursorCapabilityProjection(
@@ -498,6 +572,8 @@ export function createAntigravityDelegationRunner(options: {
         ].map((tool) => {
           if (!isJsonValue(tool.inputSchema))
             throw new Error('Invalid delegated tool schema.');
+          // A managed tool sharing a native subagent tool name would be stopped
+          // as a native subagent.
           if (NATIVE_SUBAGENT_TOOLS.has(tool.name))
             throw new Error(
               'A delegated tool name collides with a native tool.',
@@ -514,11 +590,15 @@ export function createAntigravityDelegationRunner(options: {
             proxy.unregisterCanopyWorktreeSessionRoute(key);
             return Promise.resolve();
           });
+          // The runtime opener allows routed MCP calls without a prompt. Every
+          // managed call is authorized here, at its host execution.
           await proxy.registerCanopyWorktreeSessionRoute({
             sessionKey: key,
             projectId: request.parent.projectId,
             worktreeId: request.parent.worktreeId,
             chatId: request.parent.chatId,
+            // A delegate's calls run through its delegate tools, which read
+            // the root chat's turn.
             chatTurn: false,
             cwd,
             sdkSessionId: key,
@@ -629,6 +709,10 @@ export function createAntigravityDelegationRunner(options: {
               try {
                 await sharedAppend(changes);
               } catch (error) {
+                // Only storage failures become the shared runner's transcript
+                // error; a failed receipt emit is still reported here. This
+                // relies on transcript sinks never rejecting with a
+                // DelegationRunnerError, which none does today.
                 if (error instanceof DelegationRunnerError)
                   transcriptFailures.add(error);
                 throw error;
@@ -664,6 +748,7 @@ export function createAntigravityDelegationRunner(options: {
         const eventProjection = createAntigravityEventProjection({
           limitMessage: 'Antigravity delegate output exceeded the local limit.',
         });
+        // Provider updates are serialized so rows and previews keep their order.
         let updates: Promise<void> = Promise.resolve();
         const observe = async (
           event: Record<string, unknown>,
@@ -681,7 +766,9 @@ export function createAntigravityDelegationRunner(options: {
             await flush();
           }
         };
+        // Set only when the shared policy denied a native tool.
         let denied = false;
+        // Set when the approval service failed while the run was still live.
         let approvalFailed = false;
         const routedMcpServerNames = servers.map((server) => server.name);
         let runtime: AntigravityRuntime;
@@ -689,6 +776,8 @@ export function createAntigravityDelegationRunner(options: {
           runtime = await host.openRuntime({
             cwd,
             profile: path.join(prepared.profileDir, 'native'),
+            // The gate and session receive the same host-registered servers.
+            // Selected external MCP servers are refused above.
             mcpServerNames: routedMcpServerNames,
             signal,
             owner: {
@@ -734,6 +823,12 @@ export function createAntigravityDelegationRunner(options: {
                 if (decision === 'deny') denied = true;
                 return decision;
               } catch (error) {
+                // The tool is denied either way. A failed connection or ownership check
+                // is explained by the recorded failure or the final check, so only a
+                // failure on a live run is an approval-service fault. It is reported
+                // unless consent was withdrawn; a consent read that then fails stops
+                // the run separately, so it doesn't hide the approval fault. Only a
+                // connected run gives it its own message, not the policy-denial one.
                 if (!signal.aborted && updateFailure === undefined) {
                   const state = await consent();
                   if (state !== 'withdrawn') report(error);
@@ -744,6 +839,9 @@ export function createAntigravityDelegationRunner(options: {
             },
           });
         } catch (error) {
+          // The launch preflight refuses repository hooks, MCP and agent
+          // configuration before any native process starts; tell the parent
+          // why. Only its message is forwarded, never the filesystem error.
           if (isAntigravityWorkspaceConfigurationError(error))
             throw unavailable(error.message);
           throw error;
@@ -758,6 +856,7 @@ export function createAntigravityDelegationRunner(options: {
           throw unavailable(
             'This Antigravity runtime does not support delegated tools.',
           );
+        // The host delivers AGENTS.md and GEMINI.md, not native discovery.
         const repositoryInstructions =
           await readAntigravityRepositoryInstructions([cwd], signal);
         await check();
@@ -767,6 +866,8 @@ export function createAntigravityDelegationRunner(options: {
           mcpServers: servers,
           _meta: { antigravity: { systemPrompt: { append: instructions } } },
         };
+        // Keep ACP loading lazy, and refuse any routing drift before either
+        // session operation can deliver the servers to the native runtime.
         const { assertAntigravityMcpServersRouted } =
           await import('@canopy/desktop-shared/node/antigravity/runtime');
         await check();
@@ -805,6 +906,8 @@ export function createAntigravityDelegationRunner(options: {
             sessionId,
             {
               model,
+              // A captured level is exact. Catalog drift must fail before the
+              // prompt rather than silently changing the delegate's thinking.
               ...(thinking
                 ? {
                     thinkingLevel: thinking,
@@ -847,6 +950,7 @@ export function createAntigravityDelegationRunner(options: {
                 },
               ],
             },
+            // Resource generation of this run's MCP servers; it never changes.
             1,
             signal,
           );
@@ -858,6 +962,8 @@ export function createAntigravityDelegationRunner(options: {
             liveError = { error };
           } else if (!isCancellation(error)) report(error);
         }
+        // Drain recorded output. A cleanup failure never replaces the error that
+        // ended the run; it is reported instead.
         try {
           await updates;
           for (const event of eventProjection.finish()) await observe(event);
@@ -868,6 +974,8 @@ export function createAntigravityDelegationRunner(options: {
         } catch (cleanupError) {
           if (primary === undefined && updateFailure === undefined) {
             primary = { error: cleanupError };
+            // The error still ends the run as its primary error, but only a run
+            // that was still live captures it as a live error to report.
             if (!signal.aborted) liveError = { error: cleanupError };
           } else if (!isCancellation(cleanupError)) report(cleanupError);
         }
@@ -901,6 +1009,8 @@ export function createAntigravityDelegationRunner(options: {
               retryable: false,
             },
           };
+        // With partial text the run completes; a denied or failed tool only turns
+        // an empty answer into a failure.
         if (!text.trim() && approvalFailed)
           return {
             status: 'failed',
@@ -923,11 +1033,16 @@ export function createAntigravityDelegationRunner(options: {
               retryable: false,
             },
           };
+        // Output produced after consent was withdrawn is not a success.
         await check();
         return { status: 'completed', finalText: text, usage };
       } catch (error) {
         const failure = recorded();
         if (failure === undefined) throw error;
+        // The recorded failure explains the run. An error captured while the
+        // run was live, or any other error that isn't a cancellation the
+        // failure caused, is reported rather than dropped. A transcript
+        // storage failure is left to the shared runner, which reports it.
         if (
           ((liveError !== undefined && error === liveError.error) ||
             !isCancellation(error)) &&

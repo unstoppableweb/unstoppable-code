@@ -38,7 +38,12 @@ export type { ExternalAgentsNotify } from './external-agents-computers';
 
 interface ComputersHostProps {
   readonly onOpenPath: (path: string) => void;
+  /** Confirms a connected computer through the host's notification stack. */
   readonly notify: ExternalAgentsNotify;
+  /**
+   * The host can link to the desktop app's download page and this visit
+   * isn't from the app. Only the empty Computers state uses it.
+   */
   readonly desktopDownloadAvailable: boolean;
 }
 
@@ -72,6 +77,10 @@ export function ExternalAgentsPage({
   );
 }
 
+/**
+ * Owns the Computers list across the skeleton and the view, so it loads in
+ * parallel with the overview and is fetched once.
+ */
 function ExternalAgentsOverviewContent({
   client,
   computersClient,

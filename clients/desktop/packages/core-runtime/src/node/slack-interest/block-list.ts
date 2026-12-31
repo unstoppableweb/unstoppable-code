@@ -1,3 +1,23 @@
+// ---------------------------------------------------------------------------
+// The Slack interest terms the person removed (CAN-9803), kept on this
+// computer in `slack-interest-block-list.json`, so they never sync again.
+// Served by the core daemon as `core.slack.interestBlockList.*` (CAN-9910).
+//
+// - Each removal keeps its agent and its raw text (`removed`, version 2,
+//   CAN-9847), normalized again on every read, so a change to
+//   `normalizeSlackInterestText` still blocks every earlier removal.
+// - `blocked` keeps each removal's key (`slackInterestBlockListKey`), as
+//   version 1 did: version 1 files have only these, and an older app reading
+//   a version 2 file still blocks them.
+// - A term is blocked by either. The profile leaves a removed text out for
+//   every agent, whatever its kind.
+// - The core daemon is the only writer; writes are serialized and atomic
+//   (staged 0600 file, replacing rename). A missing file reads as empty. An
+//   unreadable one fails closed: no profile is shared and no removal is
+//   written until it is readable again. A file from a newer version still
+//   blocks what it lists, and isn't written.
+// ---------------------------------------------------------------------------
+
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -36,9 +56,16 @@ type BlockListRead =
   | { readonly kind: 'unreadable' };
 
 export interface SlackInterestBlockListDeps {
+  /** `<dataRoot>/slack-interest-block-list.json`. */
   readonly file: string;
+  /**
+   * Touches a lease in the daemon's registry, which ends it there and then
+   * if it has expired. Absent outside the daemon.
+   */
   readonly touchLease?: (leaseId: string) => void;
+  /** Only a Windows host retries a replacing rename. */
   readonly platform: string | null;
+  /** Logs carry no term. */
   readonly warn: (message: string) => void;
 }
 
@@ -54,9 +81,17 @@ function refused(
   });
 }
 
+/**
+ * When an add's call ends: the daemon's lease-fenced signal aborts, or its
+ * `deadlineAt` passes. An ended add writes nothing.
+ */
 export interface SlackInterestBlockListCallEnd {
   readonly signal?: AbortSignal;
   readonly deadlineAt?: string;
+  /**
+   * Checks the admitting lease now: an expired one ends (aborting `signal`)
+   * at this check, not only when its eviction timer runs.
+   */
   readonly checkLease?: () => void;
 }
 
@@ -81,6 +116,7 @@ function callEnded(
   return null;
 }
 
+/** Every key a file blocks: its stored keys, and its raw texts normalized now. */
 function blockedKeys(contents: BlockListContents): Set<string> {
   const keys = new Set(contents.blocked);
   for (const term of contents.removed)
@@ -135,7 +171,9 @@ export function createSlackInterestBlockList(
           removed: parsed.data.removed,
         };
       }
-    } catch {}
+    } catch {
+      // Read as unreadable below.
+    }
     deps.warn('Slack interest block list unreadable');
     return { kind: 'unreadable' };
   };
@@ -153,11 +191,15 @@ export function createSlackInterestBlockList(
       }
     | { readonly state: 'unreadable' }
   > => {
+    // After every add already admitted, so a read never sees the file
+    // from before an add whose answer it follows.
     await writes;
     const generation = currentGeneration;
     const read = await readFileContents();
     if (read.kind === 'unreadable') return { state: 'unreadable' };
     const keys = [...blockedKeys(read)];
+    // More than the wire carries (a later version's larger cap): fail
+    // closed, as for any file this version can't read.
     if (keys.length > 2 * SLACK_INTEREST_BLOCK_LIST_MAX) {
       deps.warn('Slack interest block list too large');
       return { state: 'unreadable' };
@@ -181,8 +223,17 @@ export function createSlackInterestBlockList(
         addedListeners.delete(listener);
       };
     },
+    /**
+     * Removes a term from the profile for good: it never syncs again.
+     * Refused while the file is from a newer version, can't be read
+     * (replacing it would let every earlier removal sync again), or is full.
+     * An add whose call ends (lease or deadline) before its rename writes
+     * nothing: checked before it queues, when its turn comes, and before
+     * every rename attempt (the lease checked live then).
+     */
     add: ({ agent, text }, end = {}) => {
       const key = slackInterestBlockListKey(agent, text);
+      // Longer than the file stores: refused, so the file stays readable.
       if (key.length > SLACK_INTEREST_BLOCK_LIST_STORED_KEY_MAX)
         return Promise.reject(
           new CanopyOperationError({
@@ -232,10 +283,12 @@ export function createSlackInterestBlockList(
                 null,
                 2,
               ),
+              // A fresh stage only: never truncate or follow an existing path.
               { mode: 0o600, flag: 'wx' },
             );
             await renameReplacing(temp, deps.file, {
               platform: deps.platform,
+              // Before every attempt, Windows retries included.
               rename: async (from, to) => {
                 const late = callEnded(end);
                 if (late) throw late;
@@ -251,7 +304,9 @@ export function createSlackInterestBlockList(
           for (const listener of Array.from(addedListeners)) {
             try {
               listener();
-            } catch {}
+            } catch {
+              // A listener failure never unwinds a committed block-list write.
+            }
           }
           return { outcome: 'added' };
         })
@@ -264,6 +319,7 @@ export function createSlackInterestBlockList(
   };
 }
 
+/** `core.slack.interestBlockList.*` over one block list file. */
 export function createCoreSlackInterestBlockListModule(
   deps: SlackInterestBlockListDeps & {
     readonly blockList?: SlackInterestBlockListService;

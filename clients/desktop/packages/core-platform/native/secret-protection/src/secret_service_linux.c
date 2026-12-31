@@ -1,4 +1,14 @@
+/* CAN-4503 PR A: inert Node-API mechanism; no host composes this addon.
+ * Accepted Linux policy (Mike, q-26, 2026-11-05): mutations drain even
+ * after abort. Transport ambiguity latches this process unavailable, since
+ * Secret Service cannot promise that a failed reply prevents a later effect.
+ * Concurrency domain is this process, with no file lock. A disconnected
+ * provider may still apply a mutation before the next daemon start.
+ * Data/secure paths belong to composition (q-25/CAN-5774), never this addon.
+ */
 #include <node_api.h>
+/* Qualified against libsecret 0.21.4. Raw mutation calls use its unstable
+ * session encoder to avoid convenience APIs that implicitly follow prompts. */
 #define SECRET_API_SUBJECT_TO_CHANGE
 #include <libsecret/secret.h>
 #include <pthread.h>
@@ -17,7 +27,7 @@
 #include "policy.h"
 
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
-static bool failed = false;
+static bool failed = false; /* Protected by gate; never reset or reconnected. */
 static _Atomic size_t owned_bytes = 0;
 static _Atomic unsigned long api_calls = 0, unlock_calls = 0, prompt_calls = 0, dismiss_calls = 0;
 typedef struct request request;
@@ -34,7 +44,7 @@ struct request {
     const char *code;
     bool allowed, submitted, reject_abort;
     _Atomic bool aborted;
-    _Atomic int submission;
+    _Atomic int submission; /* 0 preflight, 1 aborted, 2 mutation owned */
     GCancellable *cancel;
     GMainContext *context;
 };
@@ -76,8 +86,11 @@ static napi_value abort_call(napi_env env, napi_callback_info info) {
     int preflight = 0;
     atomic_compare_exchange_strong(&r->submission, &preflight, 1);
     atomic_store(&r->aborted, true);
+    /* Unlock has no slot effects; submitted mutations never use this cancel. */
     g_cancellable_cancel(r->cancel);
     g_main_context_wakeup(r->context);
+    /* Non-head FIFO entries have never reached libuv or the backend. Do not
+     * make their abort wait for the head's unanswered OS prompt. */
     if (r->previous) {
         r->reject_abort = true;
         complete(env, napi_ok, r);
@@ -115,6 +128,9 @@ static void owner_changed(GDBusConnection *bus, const char *sender, const char *
     (void)service; (void)old_owner;
     if (!*new_owner) ((prompt_state *)data)->lost = true;
 }
+/* q-28: abort never dismisses an OS unlock prompt. Detach our observations
+ * and leave its outcome to the user; no slot work can follow an aborted unlock.
+ */
 static bool unlock(request *r, GDBusConnection *bus, const char *owner,
                    const char *path, GError **error) {
     GVariantBuilder objects;
@@ -141,9 +157,12 @@ static bool unlock(request *r, GDBusConnection *bus, const char *owner,
         g_variant_new("(s)", ""), G_VARIANT_TYPE_UNIT, r->cancel, error);
     bool success = false;
     if (!started) {
+        /* Cancellation leaves any opened prompt up, with no slot effects. */
         if (!stopped(r)) failed = true;
     } else {
         g_variant_unref(started);
+        /* GIO may deliver shared-bus closure on another, idle context. Bound
+         * closed-state rechecks without imposing a lifetime on the OS prompt. */
         GSource *bus_tick = g_timeout_source_new(100);
         g_source_set_callback(bus_tick, prompt_bus_tick, NULL, NULL);
         g_source_attach(bus_tick, r->context);
@@ -158,6 +177,8 @@ static bool unlock(request *r, GDBusConnection *bus, const char *owner,
         if (state.dismissed) r->code = "denied";
         if (state.lost || g_dbus_connection_is_closed(bus)) failed = true;
     }
+    /* Same thread/context as subscription: unsubscribe prevents later callbacks
+     * from reaching this stack state, even if Completed was already queued. */
     g_dbus_connection_signal_unsubscribe(bus, subscription);
     g_dbus_connection_signal_unsubscribe(bus, owner_subscription);
     g_variant_unref(reply);
@@ -178,12 +199,19 @@ static void execute(napi_env env, void *data) {
     g_main_context_push_thread_default(r->context);
     r->code = "unavailable";
     if (stopped(r) || failed) goto done;
+    /* L-D4: only GIO's default session bus. Resolve it first to distinguish
+     * an unusable session from an absent Secret Service. */
     atomic_fetch_add(&api_calls, 1);
     bus = g_bus_get_sync(G_BUS_TYPE_SESSION, r->cancel, &error);
     if (!bus) { r->code = "unsupported_session"; goto done; }
     g_dbus_connection_set_exit_on_close(bus, FALSE);
     if (stopped(r)) goto done;
     atomic_fetch_add(&api_calls, 1);
+    /* SecretService forces its own bus type: g_initable_new with g-connection
+     * aborts inside GDBusProxy, even with G_BUS_TYPE_NONE (GLib 2.80).
+     * Use libsecret's supported non-shared service constructor, not its cached
+     * service singleton. The underlying GIO connection is shared: never close
+     * it on completion/failure and disrupt non-secret services. */
     service = secret_service_open_sync(SECRET_TYPE_SERVICE, NULL,
         SECRET_SERVICE_OPEN_SESSION, r->cancel, &error);
     if (!service) goto done;
@@ -196,13 +224,14 @@ static void execute(napi_env env, void *data) {
     atomic_fetch_add(&api_calls, 1);
     collection = secret_collection_for_alias_sync(service, SECRET_COLLECTION_DEFAULT,
         SECRET_COLLECTION_NONE, r->cancel, &error);
-    if (!collection) goto done;
+    if (!collection) goto done; /* Do not create/reset collections on recovery. */
     bool status = !strcmp(r->operation, "status");
     const char *collection_path = g_dbus_proxy_get_object_path(G_DBUS_PROXY(collection));
     if (secret_collection_get_locked(collection)) {
         r->code = "locked";
         if (status || !r->allowed || stopped(r)) goto done;
         if (!unlock(r, bus, owner, collection_path, &error)) goto done;
+        /* Re-read properties; cached Locked cannot establish unlock success. */
         g_clear_object(&collection);
         if (stopped(r)) goto done;
         collection = secret_collection_for_alias_sync(service, SECRET_COLLECTION_DEFAULT,
@@ -238,11 +267,14 @@ static void execute(napi_env env, void *data) {
         value = secret_item_get_secret(item);
         gsize size = 0;
         const char *bytes = value ? secret_value_get(value, &size) : NULL;
+        /* GNOME 46.1 normalizes MIME metadata on read. It is not an integrity
+         * marker: identity attributes and byte bounds define a key slot. */
         if (!bytes || size < 1 || size > LIMIT) {
             r->code = "corrupt"; goto done;
         }
         memcpy(r->output, bytes, size); r->output_len = size; r->code = "ok";
     } else {
+        /* No cancellable after this point. Abort must drain the true reply. */
         int preflight = 0;
         if (!atomic_compare_exchange_strong(&r->submission, &preflight, 2)) {
             r->reject_abort = true; goto done;
@@ -254,6 +286,8 @@ static void execute(napi_env env, void *data) {
                 SS ".Item", "Delete", NULL, G_VARIANT_TYPE("(o)"), NULL, &error);
             if (reply) {
                 const char *prompt; g_variant_get(reply, "(&o)", &prompt);
+                /* No implicit prompt following. A provider demanding one after
+                 * submission leaves the effect ambiguous: latch, never retry. */
                 if (strcmp(prompt, "/")) { r->code = "uncertain"; failed = true; }
                 else r->code = "ok";
                 g_variant_unref(reply);
@@ -294,10 +328,14 @@ static void execute(napi_env env, void *data) {
             if (encoded) g_variant_unref(encoded);
         }
         if (strcmp(r->code, "ok")) {
+            /* Even an error may follow a submitted effect. No further queries
+             * (including status) may reach the backend in this process. */
             failed = true; r->code = "uncertain";
         }
     }
 done:
+    /* Losing transport during a read/prompt must not silently reconnect on
+     * the next call either. Missing service at startup is not transport loss. */
     if ((bus && g_dbus_connection_is_closed(bus)) || (error && (
         g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CLOSED) ||
         g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_DISCONNECTED) ||
@@ -314,6 +352,8 @@ done:
     }
     if (failed) {
         r->code = r->submitted ? "uncertain" : "unavailable"; r->output_len = 0;
+        /* An owned prompt lost with the transport is not a confirmed abort.
+         * Preserve zero-call queued/pre-abort rejection (no bus acquired). */
         if (bus) r->reject_abort = false;
     }
     if (value) secret_value_unref(value);
@@ -365,6 +405,9 @@ static void complete(napi_env env, napi_status status, void *data) {
     else napi_resolve_deferred(env, deferred, result);
     if (was_head && q->head && napi_queue_async_work(env, q->head->work) != napi_ok) complete(env, napi_generic_failure, q->head);
 }
+/* Per-environment FIFO: an outstanding OS prompt must not fill libuv's pool
+ * with mutex waiters and starve non-secret services. The gate also covers
+ * cooperating Node environments in this process. */
 static napi_value run(napi_env env, napi_callback_info info) {
     size_t argc = 6;
     napi_value args[6], promise, label, aborted, method, event, listener, ignored;

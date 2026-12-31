@@ -41,6 +41,10 @@ export interface CopilotImportControls {
   cancel(operationId: string): Promise<void>;
   stop(): void;
 }
+/**
+ * Import controls for one migration attempt: the qualification channel's and
+ * the sealed seed import's. Supply commits; only finalize can publish.
+ */
 export function createCopilotImportControls(options: {
   state: CopilotPilotState;
   admitted(): boolean;
@@ -184,6 +188,8 @@ export function createCopilotImportControls(options: {
     )
       throw new Error('Host receipt unconfirmed.');
     const before = state.read();
+    // The binding and host receipt retain the import pin. A normal P4 refresh
+    // advances only the authority head; reconcile it without relabelling old use.
     const resolved = state.migration.resolve(b.attemptId);
     const head =
       latest.phase === 'published'
@@ -242,6 +248,7 @@ export function createCopilotImportControls(options: {
           },
         },
       });
+    // P1 and P4 writes are separate commits. Recovery always finishes this fence first.
     const migrationHead = state.migration.read().head;
     if (migrationHead.attemptId === b.attemptId)
       state.migration.supersede(
@@ -260,16 +267,6 @@ export function createCopilotImportControls(options: {
         const b = binding();
         const before = state.read();
         const p1 = state.migration.read().head;
-        const { head, mutation } = before.authority;
-        const resolved = state.migration.resolve(b.attemptId);
-        const lineage = (h: CopilotGrantHead): string =>
-          canonical({
-            operationId: h.operationId,
-            epoch: h.epoch,
-            account: h.account,
-            origin: h.origin,
-            pinGeneration: h.pinGeneration,
-          });
         return (
           !!mirror &&
           mirror.publication === publication &&
@@ -277,19 +274,18 @@ export function createCopilotImportControls(options: {
           p1.authority === 'vault' &&
           p1.attemptId === b.attemptId &&
           p1.epoch === b.migrationEpoch &&
-          !!head &&
-          lineage(head) === lineage(mirror.head) &&
-          resolved.kind === 'committed' &&
-          canonical(head.pin) === canonical(resolved.pin) &&
+          canonical(before.authority.head) === canonical(mirror.head) &&
           canonical({ ...mirror.head, pin: mirror.receipt.pin }) ===
             canonical(mirror.receipt) &&
-          (!mutation ||
-            (['refresh', 'replace'].includes(mutation.kind) &&
-              !mutation.cancelling &&
-              mutation.epoch === head.epoch &&
-              mutation.origin === head.origin &&
-              canonical(mutation.account) === canonical(head.account) &&
-              canonical(mutation.from) === canonical(head.pin))) &&
+          (!before.authority.mutation ||
+            (['refresh', 'replace'].includes(before.authority.mutation.kind) &&
+              !before.authority.mutation.cancelling &&
+              before.authority.mutation.epoch === mirror.head.epoch &&
+              before.authority.mutation.origin === mirror.head.origin &&
+              canonical(before.authority.mutation.account) ===
+                canonical(mirror.head.account) &&
+              canonical(before.authority.mutation.from) ===
+                canonical(mirror.head.pin))) &&
           !before.authority.removal
         );
       } catch {
@@ -305,6 +301,10 @@ export function createCopilotImportControls(options: {
     ): Promise<void> {
       close();
       const before = state.read();
+      // A new generation may replace a retired binding; storage refuses the
+      // retired identity, and the state requires its retirement control at the
+      // binding's own pin. The sealed import replaces only one whose put never
+      // landed.
       if (before.binding && before.binding.phase !== 'retired') {
         const b = binding(context);
         if (
@@ -349,6 +349,7 @@ export function createCopilotImportControls(options: {
         binding: b,
         authority: {
           ...before.authority,
+          // As P4 import create: a new import lineage ends any retired setup witness.
           ...(before.authority.version === 2 ? { setupLineage: null } : {}),
           mutation: {
             operationId: b.operationId,
@@ -478,7 +479,7 @@ export function createCopilotImportControls(options: {
       if (!b || b.operationId !== operationId)
         throw new Error('Import cancellation identity unavailable.');
       if (b.phase === 'retired') return;
-      await active?.catch(() => undefined);
+      await active?.catch(() => undefined); // actual settlement, never a session timeout
       await state.journal.reconcile(operationId);
       before = state.read();
       let control = before.controls.find((c) => c.operationId === operationId);

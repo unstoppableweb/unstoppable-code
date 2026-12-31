@@ -50,9 +50,45 @@ export interface AgentArmChatWatcherInput {
   target: AgentChatWatcherTarget;
   label?: string;
   followUpInstruction?: string;
+  /**
+   * Arm an idle chat for its next completed turn. Applies only to watchers
+   * without `forWrite`: a bound watcher waits for its write's turn whatever
+   * state the target is in, so a port never rejects it as idle.
+   */
   armForNextCompletion: boolean;
+  /**
+   * Arm another watcher even when the calling chat already has an identical
+   * active one. Absent: a port returns the identical active watcher (same
+   * target, label, and follow-up instruction) instead of arming another. A
+   * port may dedupe more broadly, for example by target alone. Inline
+   * watchers of `chat.create` and `chat.send_message` always set it: they
+   * belong to their write and are never shared.
+   */
   allowDuplicate?: boolean;
+  /**
+   * The write whose message this watcher waits for. The port completes the
+   * watcher only on the turn that the `startChat` or `postMessage` with this
+   * idempotency key submits, never on a turn already running or queued
+   * ahead of it, even after a retry of that write adopts an existing chat.
+   * It resolves against that turn alone and never waits for a later one: if
+   * the turn has already finished when the watcher is armed (a retry of a
+   * write whose outcome was unknown arms it after the fact) or when an
+   * existing watcher is returned for its key, the port fires the watcher
+   * for that turn at once, or on its next evaluation, exactly as the turn's
+   * completion would have. A turn not submitted yet, queued, or running
+   * leaves the watcher armed until it finishes.
+   * Inline watchers of `chat.create` and `chat.send_message` always set it;
+   * SetupWatchers never does, so those fire on the target's next completion.
+   * A bound watcher is private to its write: a port never dedupes another
+   * arming onto it, nor it onto another watcher, so only that write's
+   * rollback removes it.
+   */
   forWrite?: { idempotencyKey: string };
+  /**
+   * Arming again under a key the port already armed returns that watcher,
+   * also after it fired, and arms nothing new; a watcher the caller deleted
+   * no longer counts. A retried write therefore reuses its inline watchers.
+   */
   idempotencyKey: string;
 }
 
@@ -63,17 +99,25 @@ export interface AgentChatWatcherRecord {
   label: string | null;
 }
 
+/** A project chat by canonical ids, as `projects.list_task_chats` names it. */
 export interface AgentProjectChatAddress {
   projectId: string;
   taskId: string;
   chatId: string;
 }
 
+/** A project, or one of its tasks, whose new chats a watcher waits for. */
 export interface AgentProjectChatScope {
   projectId: string;
   taskId?: string;
 }
 
+/**
+ * A `project_task_chat_completion` watcher. As for chat watchers, except
+ * that the target is a canonical project chat, which the port resolves
+ * under its own target rules (for example, only projects with the calling
+ * chat's saved owner, anything else `not_found`).
+ */
 export interface AgentArmProjectChatWatcherInput {
   target: AgentProjectChatAddress;
   label?: string;
@@ -84,6 +128,11 @@ export interface AgentArmProjectChatWatcherInput {
   idempotencyKey: string;
 }
 
+/**
+ * A `project_new_chat_started` watcher: it fires once, on the first input
+ * of a chat in the scope that starts after it was armed, never the calling
+ * chat's own start.
+ */
 export interface AgentArmProjectNewChatWatcherInput {
   target: AgentProjectChatScope;
   label?: string;
@@ -106,11 +155,19 @@ export interface AgentProjectNewChatWatcherRecord {
   label: string | null;
 }
 
+/** A pipeline run's terminal status, as pipeline watchers filter on it. */
 export type AgentPipelineTerminalStatus = 'success' | 'failure' | 'cancelled';
 
+/**
+ * The pipeline runs a watcher follows, and the terminal statuses that fire
+ * it: one run (`executionId`), or the runs that start after it is armed
+ * (no `executionId`), of one workflow when `pipelineId` names it.
+ */
 export interface AgentPipelineWatcherTarget {
   executionId?: string;
+  /** With `executionId`, the run must be one of this workflow. */
   pipelineId?: string;
+  /** Omitted fires on every terminal status. */
   terminalStatuses?: readonly AgentPipelineTerminalStatus[];
 }
 
@@ -118,7 +175,9 @@ export interface AgentArmPipelineWatcherInput {
   target: AgentPipelineWatcherTarget;
   label?: string;
   followUpInstruction?: string;
+  /** As for chat watchers: absent dedupes onto an identical active watcher. */
   allowDuplicate?: boolean;
+  /** As for chat watchers: the same key returns the watcher it armed. */
   idempotencyKey: string;
 }
 
@@ -129,12 +188,18 @@ export interface AgentPipelineWatcherRecord {
   label: string | null;
 }
 
+/**
+ * A ScheduleWakeup (`scheduled_wakeup`): one notification of the calling
+ * chat once `delaySeconds` have passed since it was armed.
+ */
 export interface AgentArmScheduledWakeupInput {
   delaySeconds: number;
   followUpInstruction?: string;
+  /** As for chat watchers: the same key returns the wakeup it armed. */
   idempotencyKey: string;
 }
 
+/** What a wakeup waits for: its delay and when it is due (ISO 8601). */
 export interface AgentScheduledWakeupTarget {
   delaySeconds: number;
   scheduledFor: string;
@@ -161,12 +226,26 @@ export type AgentWatcherRecord =
 
 export type AgentWatcherDeleteStatus = 'deleted' | 'not_found' | 'busy';
 
+/**
+ * Host-side chat-completion watchers owned by the calling chat. A watcher
+ * notifies the calling chat once when its target finishes a turn.
+ */
 export interface AgentArmedChatWatcher {
   watcherId: string;
+  /**
+   * Whether this call created the watcher. False when the port returned an
+   * existing identical watcher (dedupe) that another call created; such a
+   * watcher is never removed when this call's write is rolled back.
+   */
   created: boolean;
 }
 
 export interface AgentChatWatcherPort<H> {
+  /**
+   * Where a target's chat is now, before any scope check. A host whose chats
+   * can move to another project (a cloud combine) maps a target naming the
+   * project the chat left to its current one; other hosts omit it.
+   */
   resolveTarget?(
     target: AgentChatWatcherTarget,
     call: AgentActionCall<H>,
@@ -175,18 +254,50 @@ export interface AgentChatWatcherPort<H> {
     input: AgentArmChatWatcherInput,
     call: AgentActionCall<H>,
   ): Promise<AgentArmedChatWatcher>;
+  /**
+   * Arms a watcher on the pipeline runs the calling chat may watch. It
+   * notifies the calling chat each time a watched run pauses, leaving the
+   * watcher armed, and once when a watched run reaches a terminal status it
+   * fires on, which consumes it. A host offers
+   * `worktree_pipeline_completion` only with this member; it refuses a run
+   * the calling chat may not watch with `not_found`, and one that already
+   * ended, or that is not a run of the named workflow, with
+   * `invalid_target`.
+   */
   armPipelineCompletion?(
     input: AgentArmPipelineWatcherInput,
     call: AgentActionCall<H>,
   ): Promise<AgentArmedChatWatcher>;
+  /**
+   * Arms a `project_task_chat_completion` watcher. A host offers the trigger
+   * only with this member. The tools refuse the calling chat before the
+   * port; the port answers a target the caller may not watch, or one that
+   * does not exist, with the same `not_found`, and an idle target without
+   * `armForNextCompletion` (unbound) with `invalid_target`.
+   */
   armProjectChatCompletion?(
     input: AgentArmProjectChatWatcherInput,
     call: AgentActionCall<H>,
   ): Promise<AgentArmedChatWatcher>;
+  /**
+   * Arms a `project_new_chat_started` watcher. A host offers the trigger only
+   * with this member, and answers a scope the caller may not watch with
+   * `not_found`.
+   */
   armProjectNewChatStarted?(
     input: AgentArmProjectNewChatWatcherInput,
     call: AgentActionCall<H>,
   ): Promise<AgentArmedChatWatcher>;
+  /**
+   * Arms a `scheduled_wakeup` watcher, which notifies the calling chat once
+   * its delay has passed. A host offers the trigger, and ScheduleWakeup, only
+   * with this member. While the calling chat has a pending wakeup with the
+   * same delay and follow-up instruction, the port returns it with its
+   * original due time (`created: false`) instead of arming another, as
+   * desktop does. The port refuses a calling chat it cannot wake later
+   * (`invalid_target`) and one with no room for another watcher
+   * (`quota_exceeded`).
+   */
   armScheduledWakeup?(
     input: AgentArmScheduledWakeupInput,
     call: AgentActionCall<H>,
@@ -227,11 +338,38 @@ function responseJson(response: AgentActionResponse): AgentJson {
     : { ok: true, result: response.result ?? null };
 }
 
+/**
+ * The watcher tools over chat-completion watchers, and pipeline-completion
+ * and canonical project chat watchers where the port arms them: target
+ * validation against the environment port, the host's watcher target scope,
+ * and per-entry results. They create only `worktree_chat_completion`
+ * watchers, `worktree_pipeline_completion` watchers with a port that has
+ * `armPipelineCompletion`, and `project_task_chat_completion` and
+ * `project_new_chat_started` watchers with a port that has
+ * `armProjectChatCompletion` and `armProjectNewChatStarted`, so
+ * capabilities that offer any other trigger are refused at construction: a
+ * host offers exactly the triggers its watcher tools accept.
+ *
+ * With a port that has `armScheduledWakeup` the tools also offer
+ * `scheduled_wakeup` and ScheduleWakeup, an idempotent write behind the
+ * host's receipts and limits like the other agent writes: a retried call
+ * replays its result, and each new wakeup takes a limits slot.
+ *
+ * A host offering a canonical trigger gets the canonical tools' behavior:
+ * SearchWatchers pages active watchers and filters them by canonical target
+ * ids, and lists the legacy chat rows only for an exact trigger lookup,
+ * while SetupWatchers still accepts them.
+ */
 export function createChatWatcherTools<H>(options: {
   capabilities: AgentActionHostCapabilities;
   environment: AgentEnvironmentPort<H>;
   watchers: AgentChatWatcherPort<H>;
+  /**
+   * Where ScheduleWakeup records its results, so a retried call replays the
+   * wakeup it armed. Required with `armScheduledWakeup`.
+   */
   receipts?: AgentActionReceiptStore<H>;
+  /** The limits a new wakeup counts against; null or omitted for none. */
   limits?: AgentActionLimitsPort | null;
 }): AgentActionWatcherPort<H, never> {
   const { capabilities, environment, watchers } = options;
@@ -396,6 +534,11 @@ export function createChatWatcherTools<H>(options: {
     };
   }
 
+  /**
+   * A canonical project chat watcher, armed through the port, which resolves
+   * the target under the host's own target rules. Bot triggers, and project
+   * triggers the host does not offer, are not available here.
+   */
   async function setupCanonical(
     entry: CanonicalChatWatcherEntry,
     index: number,
@@ -479,6 +622,8 @@ export function createChatWatcherTools<H>(options: {
         'Workflow runs here run in the cloud. Omit runOn to watch them.',
       );
     }
+    // The input schema admits only terminal statuses here, and needs one of
+    // executionId, pipelineId and terminalStatuses.
     const { executionId, pipelineId, terminalStatuses } = requested;
     const armed = await watchers.armPipelineCompletion(
       {
@@ -509,6 +654,11 @@ export function createChatWatcherTools<H>(options: {
     };
   }
 
+  /**
+   * ScheduleWakeup as an idempotent write: the key comes from the tool call,
+   * so a retried call replays the wakeup it armed, and a new wakeup reserves
+   * a limits slot before it is armed.
+   */
   async function scheduleWakeup(
     input: ScheduleWakeupInput,
     call: AgentActionCall<H>,
@@ -568,6 +718,7 @@ export function createChatWatcherTools<H>(options: {
                   trigger: 'scheduled_wakeup',
                   label: armed.label,
                   target: { ...armed.target },
+                  // A pending identical wakeup was returned instead.
                   deduped: !armed.created,
                 }),
               );
@@ -581,6 +732,8 @@ export function createChatWatcherTools<H>(options: {
     }
   }
 
+  // These tools watch only runs the calling chat started: one by its
+  // execution id, or the ones it starts later.
   const offeredCatalog = catalog
     .filter((entry) => capabilities.watcherTriggers.includes(entry.trigger))
     .map((entry) =>
@@ -606,6 +759,7 @@ export function createChatWatcherTools<H>(options: {
     hookTriggerNames: [],
     ...(watchers.armScheduledWakeup === undefined ? {} : { scheduleWakeup }),
     search: async (input, call): Promise<AgentActionToolResult> => {
+      // A canonical host lists a legacy chat row only for an exact lookup.
       const rows = searchAgentWatcherCatalog(
         canonical
           ? offeredCatalog.filter(
@@ -618,18 +772,21 @@ export function createChatWatcherTools<H>(options: {
       );
       const active =
         input.includeActive === false ? [] : await watchers.list(call);
-      const catalogJson = rows.map((row): AgentJson => ({
-        trigger: row.trigger,
-        title: row.title,
-        targetKind: row.targetKind,
-        setupTool: row.setupTool,
-        requiredFields: row.requiredFields,
-        optionalFields: row.optionalFields,
-        optionalEntryFields: row.optionalEntryFields,
-        ...(input.detailLevel === 'standard' && row.usageGuidance !== undefined
-          ? { usageGuidance: row.usageGuidance }
-          : {}),
-      }));
+      const catalogJson = rows.map(
+        (row): AgentJson => ({
+          trigger: row.trigger,
+          title: row.title,
+          targetKind: row.targetKind,
+          setupTool: row.setupTool,
+          requiredFields: row.requiredFields,
+          optionalFields: row.optionalFields,
+          optionalEntryFields: row.optionalEntryFields,
+          ...(input.detailLevel === 'standard' &&
+          row.usageGuidance !== undefined
+            ? { usageGuidance: row.usageGuidance }
+            : {}),
+        }),
+      );
       const watcherJson = (watcher: AgentWatcherRecord): AgentJson => ({
         watcherId: watcher.watcherId,
         trigger: watcher.trigger,
@@ -681,15 +838,18 @@ export function createChatWatcherTools<H>(options: {
     delete: async (input, call): Promise<AgentActionToolResult> => {
       const results = await watchers.delete(input.watcherIds, call);
       return json({
-        results: results.map((entry): AgentJson => ({
-          watcherId: entry.watcherId,
-          status: entry.status,
-        })),
+        results: results.map(
+          (entry): AgentJson => ({
+            watcherId: entry.watcherId,
+            status: entry.status,
+          }),
+        ),
       });
     },
   };
 }
 
+/** A SetupWatchers target naming a pipeline run, or null for another kind. */
 function pipelineTarget(
   target: SetupWatcherTargetInput<never>,
 ): Extract<SetupWatcherTargetInput<never>, { executionId?: string }> | null {
@@ -700,8 +860,14 @@ function pipelineTarget(
     : target;
 }
 
+/** The default page of active watchers a canonical SearchWatchers returns. */
 const DEFAULT_ACTIVE_WATCHER_PAGE_SIZE = 50;
 
+/**
+ * A watcher's canonical target ids, for SearchWatchers' target filters and
+ * `activeQuery`: a chat watcher's project, task and chat, and none for a
+ * pipeline watcher.
+ */
 function canonicalTargetIds(watcher: AgentWatcherRecord): {
   projectId?: string;
   taskId?: string;
@@ -723,6 +889,13 @@ function canonicalTargetIds(watcher: AgentWatcherRecord): {
   }
 }
 
+/**
+ * One page of active watchers, as desktop pages them: target filters match
+ * canonical ids exactly, `activeQuery` matches the watcher id, label and
+ * target ids case-insensitively, and a cursor (`v1.<offset>.<key>`) is valid
+ * only for the same query and filters. No watcher has a bot target here, so
+ * a bot filter matches none.
+ */
 function pageActiveWatchers(
   watchers: readonly AgentWatcherRecord[],
   input: SearchWatchersInput,

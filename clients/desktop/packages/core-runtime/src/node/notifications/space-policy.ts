@@ -1,3 +1,15 @@
+// ---------------------------------------------------------------------------
+// Per-space notification policy replica (CAN-3615), on core-daemon (CAN-9905).
+//
+// The server owns each user's saved choice per space (a code worktree or a
+// Cowork Work Entry). Core-daemon keeps an account-keyed replica under app
+// data, registers the spaces Electron main publishes and refreshes their
+// choices on publish, sign-in, focus and a bounded interval, and is the one
+// writer of the replica. Electron main mirrors each snapshot read-only so
+// native delivery still evaluates synchronously. Recording (history, unread,
+// audit) never consults it.
+// ---------------------------------------------------------------------------
+
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -29,9 +41,11 @@ export interface SpaceNotificationSetResult {
   snapshot: SpaceNotificationPolicySnapshot;
 }
 
+/** The module the `space_notification_policy` row admits as its one writer. */
 export const SPACE_NOTIFICATION_POLICY_WRITER_MODULE =
   'packages/core-runtime/src/node/notifications/space-policy.ts';
 
+/** Signed out, a guest, or no daemon account: every space follows the default. */
 export const EMPTY_SPACE_NOTIFICATION_POLICY_SNAPSHOT: SpaceNotificationPolicySnapshot =
   Object.freeze({
     accountKey: null,
@@ -41,20 +55,28 @@ export const EMPTY_SPACE_NOTIFICATION_POLICY_SNAPSHOT: SpaceNotificationPolicySn
     spaces: Object.freeze({}),
   });
 
+/** Same key as desktop-shared `spaceNotificationScopeKey`. */
 function spaceNotificationScopeKey(scope: SpaceNotificationScope): string {
   return `${scope.projectId}\u001f${scope.worktreeId}`;
 }
 
+/** Same derivation as main's `spaceNotificationRef` (CAN-3615). */
 export function spaceNotificationRef(producerId: string, id: string): string {
   return createHmac('sha256', producerId).update(id).digest('base64url');
 }
 
+/** A Cloud answer other than a 2xx; null: refused or unreachable. */
 export class SpaceNotificationCloudError extends Error {
   constructor(readonly status: number | null) {
     super(`Notification spaces request failed (${status ?? 'refused'}).`);
   }
 }
 
+/**
+ * The worktree keys main published (CAN-9905): a worktree created before UUID
+ * ids keeps its storage key, which saved choices and published ids still use.
+ * Core-daemon reads no W5 state; an unpublished worktree resolves to itself.
+ */
 export class SpaceNotificationKeys {
   private storageKeys = new Map<string, string>();
   private worktreeIds = new Map<string, string>();
@@ -99,7 +121,9 @@ export class SpaceNotificationKeys {
 
 const SPACES_PATH = '/api/v1/notification-spaces';
 const SPACE_SCOPE_SEPARATOR = '\u001f';
+/** Remote changes reach this install within this interval at most. */
 export const SPACE_NOTIFICATION_SYNC_INTERVAL_MS = 60_000;
+/** Focus-triggered refreshes are coalesced to at most one per window. */
 const FOCUS_SYNC_MIN_INTERVAL_MS = 10_000;
 
 const transitionSchema = z.object({
@@ -170,6 +194,7 @@ function sameSpaceState(
   );
 }
 
+/** Publish saved worktree keys under their current IDs without rewriting them. */
 function projectSnapshot(
   snapshot: SpaceNotificationPolicySnapshot,
   keys: SpaceNotificationKeys,
@@ -211,6 +236,7 @@ function projectSnapshot(
   return { ...snapshot, spaces };
 }
 
+/** Prefer the current saved key, then the older owner IDs for this worktree. */
 function savedScopeKey(
   projectId: string,
   worktreeId: string,
@@ -230,6 +256,8 @@ function savedScopeKey(
 
 export interface SpaceNotificationSourceListing {
   readonly sources: SpaceNotificationSource[];
+  /** False when some project's spaces could not be read: the listing is
+   * still worth synchronizing, but absence from it proves nothing. */
   readonly complete: boolean;
 }
 
@@ -238,6 +266,7 @@ function refKey(source: SpaceNotificationSource): string {
 }
 
 export interface SpaceNotificationPolicyServiceDeps {
+  /** The signed-in, non-guest account's id; null otherwise. */
   readonly account: () => Promise<string | null>;
   readonly onAccountChanged: (listener: () => void) => () => void;
   readonly keys: SpaceNotificationKeys;
@@ -245,6 +274,7 @@ export interface SpaceNotificationPolicyServiceDeps {
   readonly listSources: () => Promise<SpaceNotificationSourceListing>;
   readonly request: <T>(path: string, init?: RequestInit) => Promise<T>;
   readonly dir: () => string;
+  /** Host platform (core-platform's); only `win32` retries a transient rename. */
   readonly platform: string | null;
   readonly now: () => number;
   readonly warn: (message: string, error: unknown) => void;
@@ -260,9 +290,9 @@ export class SpaceNotificationPolicyService {
   private syncQueued = false;
   private lastFocusSyncAt = 0;
   private interval: ReturnType<typeof setInterval> | null = null;
-  private watchers = 0;
   private unsubscribeAccount: (() => void) | null = null;
   private accountReads = 0;
+  /** Bumped on every account change; stale responses are discarded. */
   private generation = 0;
 
   constructor(private readonly deps: SpaceNotificationPolicyServiceDeps) {}
@@ -272,32 +302,15 @@ export class SpaceNotificationPolicyService {
       void this.readAccount();
     });
     await this.readAccount();
+    this.interval = setInterval(() => {
+      void this.sync();
+    }, SPACE_NOTIFICATION_SYNC_INTERVAL_MS);
+    this.interval.unref?.();
   }
 
   stop(): void {
     this.unsubscribeAccount?.();
     this.unsubscribeAccount = null;
-    this.stopPolling();
-  }
-
-  watch(): () => void {
-    this.watchers += 1;
-    if (!this.interval) {
-      this.interval = setInterval(() => {
-        void this.sync();
-      }, SPACE_NOTIFICATION_SYNC_INTERVAL_MS);
-      this.interval.unref?.();
-    }
-    let held = true;
-    return (): void => {
-      if (!held) return;
-      held = false;
-      this.watchers -= 1;
-      if (this.watchers === 0) this.stopPolling();
-    };
-  }
-
-  private stopPolling(): void {
     if (this.interval) clearInterval(this.interval);
     this.interval = null;
   }
@@ -315,6 +328,7 @@ export class SpaceNotificationPolicyService {
     };
   }
 
+  /** Window focus: refresh, coalesced so focus churn stays cheap. */
   onFocus(): void {
     const now = this.deps.now();
     if (now - this.lastFocusSyncAt < FOCUS_SYNC_MIN_INTERVAL_MS) return;
@@ -322,6 +336,8 @@ export class SpaceNotificationPolicyService {
     void this.sync();
   }
 
+  /** Synchronize every local space. Concurrent calls share one pass, and a
+   * call during a pass schedules exactly one more. */
   sync(): Promise<void> {
     if (this.inFlight) {
       this.syncQueued = true;
@@ -333,6 +349,11 @@ export class SpaceNotificationPolicyService {
         const generation = this.generation;
         const known = Object.keys(this.snapshot.spaces);
         await this.syncSources(sources);
+        // Forget spaces deleted locally once a full pass has completed. A
+        // partial listing, or an empty one (indistinguishable from a failed
+        // read), never prunes: absence from it proves nothing, and forgetting
+        // a saved Mute would let local notifications through again. Spaces
+        // added during the pass are left alone.
         if (generation === this.generation && complete && sources.length > 0)
           await this.forgetUnlisted(known, sources);
       } catch (error) {
@@ -349,6 +370,7 @@ export class SpaceNotificationPolicyService {
     return this.inFlight;
   }
 
+  /** Register one space if needed and re-read its saved choice. */
   async refresh(
     scope: SpaceNotificationScope,
   ): Promise<SpaceNotificationPolicySnapshot> {
@@ -383,6 +405,7 @@ export class SpaceNotificationPolicyService {
         status: 'disabled',
         snapshot: projectSnapshot(this.snapshot, this.deps.keys),
       };
+    // All activity is stored as no override; send and compare it that way.
     const override = request.override === 'all' ? null : request.override;
     const generation = this.generation;
     try {
@@ -414,6 +437,8 @@ export class SpaceNotificationPolicyService {
           override: body.override,
           transitions: body.transitions,
         });
+        // A long history arrives paged from the oldest; re-read the recent
+        // window the replica evaluates against.
         if (typeof body.nextRevision === 'number') await this.refresh(request);
         return {
           status: 'saved',
@@ -451,6 +476,8 @@ export class SpaceNotificationPolicyService {
           snapshot: projectSnapshot(this.snapshot, this.deps.keys),
         };
       }
+      // Anything else, including a lost response, is settled by reading the
+      // space again rather than by assuming the write failed.
     }
     await this.refresh(request);
     const latest = this.snapshot.spaces[key];
@@ -472,6 +499,7 @@ export class SpaceNotificationPolicyService {
     };
   }
 
+  /** The newest account read wins; an older one in flight applies nothing. */
   private async readAccount(): Promise<void> {
     const read = ++this.accountReads;
     const accountKey = await this.deps.account().catch((): null => null);
@@ -482,6 +510,7 @@ export class SpaceNotificationPolicyService {
     if (accountKey === this.snapshot.accountKey) return;
     this.generation += 1;
     const generation = this.generation;
+    // The previous account's choices stop applying at once.
     this.snapshot = { ...EMPTY_SPACE_NOTIFICATION_POLICY_SNAPSHOT, accountKey };
     this.emit();
     if (!accountKey) return;
@@ -524,6 +553,8 @@ export class SpaceNotificationPolicyService {
       index < sources.length;
       index += SPACE_NOTIFICATION_SYNC_MAX_SPACES
     ) {
+      // The server sees only keyed references to local ids; answers are
+      // mapped back through the references this chunk sent.
       const local = new Map<string, SpaceNotificationSource>();
       const chunk = sources
         .slice(index, index + SPACE_NOTIFICATION_SYNC_MAX_SPACES)
@@ -570,6 +601,8 @@ export class SpaceNotificationPolicyService {
           transitions: entry.policy.transitions,
         };
         const previous = spaces[key];
+        // A late response never rolls a space back to an older revision. A
+        // different id is a recreated space, which always replaces the old.
         if (
           previous?.notificationSpaceId === next.notificationSpaceId &&
           previous.revision > next.revision
@@ -587,6 +620,7 @@ export class SpaceNotificationPolicyService {
         spaces,
       };
       if (changed) this.emit();
+      // `syncedAt` alone is not worth a disk write every minute.
       if (changed) await this.persist();
     }
   }
@@ -662,6 +696,8 @@ export class SpaceNotificationPolicyService {
 
   private persistChain: Promise<void> = Promise.resolve();
 
+  /** Writes run one at a time, and each writes the snapshot current when it
+   * starts, so an older write can never land after a newer one. */
   private persist(): Promise<void> {
     const write = this.persistChain.then(() => this.writeSnapshot());
     this.persistChain = write;
@@ -688,6 +724,7 @@ export class SpaceNotificationPolicyService {
   }
 }
 
+/** Admitted before anything is created; temp file then rename, mode 0600. */
 async function writeReplica(
   path: string,
   data: string,

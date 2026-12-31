@@ -9,6 +9,13 @@ import type {
   MemorySyncSettingsUiState,
 } from '@canopy/ui-app/local-memory';
 
+/*
+ * Memory sync's App Advisor context (CAN-5188): the Settings › Memory Sync
+ * section and the sync view open in a Memory panel, as the reporters in
+ * Personalization's memory rows and `MemorySection` publish them. Only known values pass;
+ * memory names and contents and the computer's name never do.
+ */
+
 export const MEMORY_SYNC_SETTINGS_UI_STATE_KEY = 'settings.memorySync';
 export const MEMORY_SYNC_VIEW_UI_STATE_KEYS = {
   settings: 'memory.syncView.settings',
@@ -74,6 +81,7 @@ function review(
   };
 }
 
+/** The Sync section's slice, or undefined when it is not mounted. */
 export function readMemorySyncSettingsState(
   value: AppAdvisorJson | undefined,
 ): AppAdvisorMemorySyncSettingsState | undefined {
@@ -101,6 +109,7 @@ export function readMemorySyncSettingsState(
   };
 }
 
+/** The sync view open in a Memory panel, Settings › Memory's first. */
 export function readMemorySyncViewState(
   slices: Readonly<Record<string, AppAdvisorJson | undefined>>,
 ): AppAdvisorUiStateSnapshot['memorySyncView'] {
@@ -114,6 +123,7 @@ export function readMemorySyncViewState(
   return undefined;
 }
 
+/** What `MemorySyncSettings` reports, as its reporter publishes it. */
 export function memorySyncSettingsSlice(
   state: MemorySyncSettingsUiState | null,
 ): AppAdvisorJson | null {
@@ -150,6 +160,7 @@ export function memorySyncSettingsSlice(
   };
 }
 
+/** What a `MemoryPanel` reports about its sync view. */
 export function memorySyncViewSlice(
   view: MemorySyncPanelUiState | null,
 ): AppAdvisorJson | null {

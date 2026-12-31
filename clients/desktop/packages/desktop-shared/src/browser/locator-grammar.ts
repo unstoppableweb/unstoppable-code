@@ -3,6 +3,10 @@ export type ParsedLocator =
       kind: 'css';
       selector: string;
       explicit: boolean;
+      /**
+       * A getByTestId(...) found anywhere in the original locator. Today's
+       * preload falls back to it when the explicit CSS matches nothing.
+       */
       testIdFallback?: string;
     }
   | { kind: 'testId'; value: string }
@@ -44,6 +48,10 @@ function parseRoleLocator(
     : { kind: 'role', role, name };
 }
 
+/**
+ * Extracts semantic helpers from the original locator text for the preload's
+ * post-CSS fallback. These intentionally retain the legacy unanchored regexes.
+ */
 export function parseSemanticLocator(
   locator: string,
 ): SemanticLocator | undefined {
@@ -66,6 +74,7 @@ export function parseSemanticLocator(
     trimmed.match(/getByText\(['"](.+?)['"]\)/)?.[1] ??
     (trimmed.startsWith('text=') ? trimmed.slice(5) : undefined);
   if (text) return { kind: 'text', value: text };
+  // Playwright's options form; exact rules out substring matches.
   const withOptions = trimmed.match(
     /getByText\(['"](.+?)['"]\s*,\s*\{([^}]*)\}\s*\)/,
   );
@@ -77,6 +86,10 @@ export function parseSemanticLocator(
   return undefined;
 }
 
+/**
+ * Extracts the legacy test-id form exactly as the preload resolver does.
+ * Deliberately unanchored and strict about the closing parenthesis.
+ */
 export function parseTestIdLocator(locator: string): string | undefined {
   return locator.match(/getByTestId\(['"](.+?)['"]\)/)?.[1];
 }
@@ -166,7 +179,15 @@ function parseFrameLocator(
   };
 }
 
+/**
+ * The argument of the first `locator(` as a string literal (E5): closed by
+ * its own delimiter, with the escapes frame selectors take, so a quoted
+ * attribute value inside it is kept. Unchanged from the earlier pattern:
+ * the call may appear anywhere and need not be closed. An empty or
+ * unterminated literal is no argument.
+ */
 function parseLocatorCallArgument(locator: string): string | undefined {
+  // As before: the first `locator(` whose argument starts with a quote.
   const call = /locator\(\s*(?=['"])/.exec(locator);
   if (!call) return undefined;
   const argument = parseFrameSelectorArgument(

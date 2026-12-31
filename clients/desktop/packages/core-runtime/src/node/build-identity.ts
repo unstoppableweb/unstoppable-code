@@ -1,9 +1,11 @@
+// Keep protocol imports type-only: Playwright discovery uses a CommonJS loader.
 import type { BrandBuildIdentity } from '@canopy/protocol/brand';
 
 declare const __CANOPY_COMPILED_RUNTIME__: boolean | undefined;
 declare const __CANOPY_BUILD_IDENTITY__: BrandBuildIdentity | undefined;
 declare const __CANOPY_TEST_DATA_OVERRIDES__: boolean | undefined;
 
+/** Bundlers mark compiled execution separately so an omitted identity fails closed. */
 function bundledBuildIdentity(): BrandBuildIdentity | undefined {
   if (typeof __CANOPY_BUILD_IDENTITY__ === 'undefined') {
     if (
@@ -41,6 +43,7 @@ export function compiledBuildIdentity(
   return identity;
 }
 
+/** Source, dev and compiled test hosts may propagate launcher roots without an explicit override. */
 export function isDevelopmentOrTestBuild(): boolean {
   const identity = bundledBuildIdentity();
   return (
@@ -55,6 +58,7 @@ export function dataDirectoryOverride(
   environment: Readonly<Record<string, string | undefined>>,
   name: 'CANOPY_DATA_DIR' | 'CANOPY_SECURE_DATA_DIR',
 ): string | undefined {
+  // Overrides bypass default routing, not compiled-identity validation.
   bundledBuildIdentity();
   const value = environment[name]?.trim();
   if (!value) return undefined;

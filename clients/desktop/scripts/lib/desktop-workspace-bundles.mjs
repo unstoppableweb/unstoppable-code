@@ -1,6 +1,8 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 
+// Only canopy-paths needs a mixed-module transform; source consumers stay lazy.
+// Retain node_modules inclusion for bundled CommonJS dependencies.
 export const workspaceCommonjsOptions = {
   include: [
     /node_modules/,
@@ -77,6 +79,8 @@ export function assertNoWorkspaceImports(code, fileName, parse) {
       (node?.type === 'CallExpression' && isFactory(node.callee))
     );
   }
+  // Track statically named loaders, including minified createRequire aliases.
+  // This is not general data-flow analysis of arbitrary computed specifiers.
   let previousSize;
   do {
     previousSize = loaders.size;
@@ -133,6 +137,8 @@ export function workspaceBundleGuardPlugin() {
     writeBundle() {
       bundleWritten = true;
     },
+    // Bytecode fallbacks, utility workers and the safe-storage helper are
+    // written by other plugins. Inspect their final JavaScript too.
     closeBundle: {
       order: 'post',
       sequential: true,

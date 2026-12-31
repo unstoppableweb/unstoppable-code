@@ -1,3 +1,24 @@
+/**
+ * Desktop `pipeline.history` (BOTS-17 phase 02): reads who made and changed
+ * one workflow and its schedules. It runs in Electron main, beside the one
+ * writer of the workflow metadata and automations files, and never writes.
+ *
+ * Visibility is `pipeline.get`'s: a scoped chat reads through its own
+ * runtime, Orchestrator through the window's caller path. Every way a
+ * workflow can't be read answers `not_found` with nothing that tells a
+ * missing workflow from a hidden one.
+ *
+ * The read discloses nothing the caller could not read already. A schedule
+ * shows only when the caller's own `automation.list` lists it now. A removed
+ * schedule shows only when that same list would list it were it live with
+ * the target and owner kept beside its history (CAN-8143); one removed
+ * before those were kept has neither, so it is left out. An actor's chat (address and title) shows only when the caller may read
+ * that chat's project, and another workflow's ID only when the caller may
+ * read that workflow. A hidden schedule, chat or workflow leaves no trace.
+ *
+ * Only actors are projected. Chat titles and Bot names are read now, never
+ * stored; a chat that is gone reads "a deleted chat".
+ */
 import type {
   AgentActionCall,
   AgentPipelineHistory,
@@ -27,10 +48,13 @@ import { worktreeWatcherDestination } from './desktop-watcher-port';
 
 type Call = AgentActionCall<CanopyInjectedToolRuntime>;
 
+/** The title of a chat the chat index no longer lists. */
 export const DELETED_CHAT_TITLE = 'a deleted chat';
+/** The title of a chat whose index could not be read. */
 const UNREAD_CHAT_TITLE = 'a chat';
 
 export interface DesktopPipelineHistoryDeps {
+  /** The workflow under `pipeline.get` visibility, or null. May throw. */
   readonly visibleWorkflow: (
     pipelineId: string,
     call: Call,
@@ -39,21 +63,34 @@ export interface DesktopPipelineHistoryDeps {
     pipelineId: string,
   ) => Promise<WorkflowProvenanceLog | undefined>;
   readonly scheduleProvenance: () => Promise<CommittedScheduleProvenance>;
+  /** A chat's title, or null once the chat index no longer lists it. */
   readonly chatTitle: (
     chat: WorkflowProvenanceChat,
     call: Call,
   ) => Promise<string | null>;
+  /** Names of the Bots the registry shows now; empty without it. */
   readonly botNames: () => Promise<ReadonlyMap<string, string>>;
+  /** The schedules the caller's `automation.list` lists now. */
   readonly listedScheduleIds: (call: Call) => Promise<ReadonlySet<string>>;
+  /**
+   * Which removed schedules the caller's `automation.list` would list were
+   * they live with their kept target and owner. Entries without them never
+   * come in.
+   */
   readonly listedRemovedScheduleIds: (
     call: Call,
     removed: readonly RemovedScheduleHistory[],
   ) => Promise<ReadonlySet<string>>;
+  /** Whether the caller may read a chat's project. */
   readonly chatReadDecider: (call: Call) => ProvenanceChatReadDecider;
 }
 
 const READS_NO_CHAT: ProvenanceChatReadDecider = () => Promise.resolve(false);
 
+/**
+ * The caller's chat, as its automation reads see it: a scoped chat's
+ * runtime, or Orchestrator's own chat.
+ */
 async function callerAutomationRuntime(
   call: Call,
 ): Promise<AgentResourceActionRuntime | null> {
@@ -81,6 +118,7 @@ async function defaultVisibleWorkflow(
       await import('../canopy-tools/resource-actions');
     return loadAgentPipelineById(pipelineId, host.worktreeActionRuntime);
   }
+  // Orchestrator: the same caller path as its `pipeline.get`.
   if (host.appAdvisorPipelineWindow) {
     const { getPipelineForCaller } =
       await import('../pipelines/pipeline-handlers');
@@ -158,6 +196,7 @@ const DEFAULT_DEPS: DesktopPipelineHistoryDeps = {
   },
 };
 
+/** Whether a schedule's history belongs to this workflow. */
 const namesWorkflow = workflowProvenanceLogNamesPipeline;
 
 function emptyLog(): AgentPipelineHistoryLog {
@@ -173,9 +212,11 @@ export async function readDesktopPipelineHistory(
   try {
     workflow = await deps.visibleWorkflow(action.pipelineId, call);
   } catch {
+    // A refusal, a context mismatch and a missing workflow answer alike.
     workflow = null;
   }
   if (!workflow) return { status: 'not_found' };
+  // Only this computer's own workflows keep a local log.
   if (workflow.info.source !== 'user')
     return {
       status: 'found',
@@ -191,6 +232,7 @@ export async function readDesktopPipelineHistory(
   const pipelineId = workflow.info.id;
   const workflowLog = await deps.workflowLog(pipelineId);
   const committed = await deps.scheduleProvenance();
+  // Only schedules the caller may list now.
   const candidates = committed.schedules.filter(
     (schedule) =>
       schedule.pipelineId === pipelineId ||
@@ -200,6 +242,9 @@ export async function readDesktopPipelineHistory(
     candidates.length > 0
       ? await deps.listedScheduleIds(call).catch(() => new Set<string>())
       : new Set<string>();
+  // CAN-8143: a removed schedule only when the same list would list it
+  // live with its kept target and owner. An entry kept without them (one
+  // removed before they were kept) is left out.
   const removedCandidates = committed.removed.filter(
     (entry) =>
       entry.target !== undefined &&
@@ -228,6 +273,7 @@ export async function readDesktopPipelineHistory(
   const canReadChat = deps.chatReadDecider(call);
   const readableChat = (chat: WorkflowProvenanceChat): Promise<boolean> =>
     canReadChat(chat).catch(() => false);
+  // Another workflow a schedule named, under the caller's own visibility.
   const workflowReads = new Map<string, Promise<boolean>>([
     [pipelineId, Promise.resolve(true)],
   ]);
@@ -264,6 +310,7 @@ export async function readDesktopPipelineHistory(
     return (await names).get(botId);
   };
 
+  /** The chat as `{ chat }`, or nothing when the caller can't read it. */
   const chatField = async (
     chat: WorkflowProvenanceChat,
   ): Promise<{ chat?: AgentPipelineHistoryChat }> =>
@@ -298,6 +345,7 @@ export async function readDesktopPipelineHistory(
         return {
           kind: 'agent',
           ...chat,
+          // A delegate's ID only beside a chat the caller may read.
           ...(chat.chat && actor.agentId !== undefined
             ? { agentId: actor.agentId }
             : {}),

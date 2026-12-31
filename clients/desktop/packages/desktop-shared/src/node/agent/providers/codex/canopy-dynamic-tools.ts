@@ -29,6 +29,26 @@ import {
   type CanopyInjectedToolRuntime,
 } from './host-bridge';
 
+/**
+ * Codex dynamic tool name for the bespoke comment-reply tool, kept for the
+ * code-review compatibility dispatch. It is intentionally NOT part of the
+ * canonical injected-tool registry.
+ */
+export const respondToCommentCodexToolName = `${BRAND.tools.namespace}_respond_to_comment`;
+
+/**
+ * Codex dynamic tool name for the bespoke code-review comment-read tool. It is
+ * intentionally NOT part of the canonical injected-tool registry. Code-review
+ * sessions reuse `respondToCommentCodexToolName` (with a review-specific
+ * description) for the reply side.
+ */
+export const getReviewCommentsCodexToolName = `${BRAND.tools.namespace}_get_review_comments`;
+
+/**
+ * Codex-only control tool used after an MCP OAuth refresh. It is deliberately
+ * bespoke rather than part of the shared Claude/Codex injected-tool registry:
+ * Claude can refresh its live MCP client without restarting the provider turn.
+ */
 export const immediateTurnRestartCodexToolName = `${BRAND.tools.namespace}_immediate_turn_restart`;
 
 const IMMEDIATE_TURN_RESTART_DESCRIPTION =
@@ -44,12 +64,56 @@ export { buildLedgerCodexDynamicToolSpecs };
 
 export function buildCanopyDynamicToolSpecs(options: {
   includeWorktreeActions?: boolean;
+  /**
+   * Tool-surface mode, mirroring the Claude allowlist split
+   * (`native-sdk` vs `native-sdk-standalone` in
+   * `@canopy/execution-engine/lib/canopy-injected-tools`):
+   * - `'worktree'` — full worktree set (equivalent to
+   *   `includeWorktreeActions: true`).
+   * - `'cowork'` — the Cowork directory-scoped set: ask-user,
+   *   read_pipeline_yaml, search/dispatch actions, watchers (including
+   *   GitHub watchers), the GitHub pull request status read,
+   *   get_script_output, and set_auto_archive; no git
+   *   preferences or code-graph.
+   * - `'minimal'` — base tools only (equivalent to
+   *   `includeWorktreeActions: false`).
+   * When omitted, derived from `includeWorktreeActions` for compatibility.
+   */
   mode?: 'worktree' | 'cowork' | 'minimal';
+  isCodeReview?: boolean;
+  /**
+   * Gates the nine code-graph dynamic tool specs. Set from the code-graph
+   * feature flag at the call site (codex-session.ts). Only consulted in
+   * `'worktree'` mode, since the code-graph specs live inside the
+   * worktree-actions block. Defaults to true so existing callers keep
+   * advertising them.
+   */
   includeCodeGraph?: boolean;
+  /**
+   * Adds AddFeedEntry, SearchFeedEntries and UpdateFeedEntry in
+   * `'worktree'` and `'cowork'` modes. Set only for a session that passed
+   * the Ledger exposure gate (`canopy-ledger-enabled`, "Agents add to the
+   * Feed" and a resolvable scope). Dynamic tools are fixed when a thread
+   * starts, so a thread keeps the Ledger tools it started with and every
+   * call re-checks the gate. Defaults to false.
+   */
   includeLedger?: boolean;
+  /**
+   * Adds RequestSecrets, RunWithSecrets (not on Windows yet) and
+   * WriteSecretsFile in `'worktree'` and `'cowork'` modes, for an
+   * interactive root chat. Defaults to false.
+   */
   includeSecretRequests?: boolean;
   includeChatVisuals: boolean;
+  /**
+   * ShowFiles is advertised only while the main window's interface lease
+   * serves it (CAN-4131). Defaults to true.
+   */
   includeShowFiles?: boolean;
+  /**
+   * Projection profile for advertised tool JSON Schemas. Runtime Zod
+   * validation is unaffected; the JSON schema is advisory to the model.
+   */
   toolSchemaProfile?: AiGatewayToolSchemaProfile;
 }): DynamicToolSpec[] {
   const catalog = codexProviderHostPort().tools.getCanopyToolDefinitions();
@@ -165,6 +229,8 @@ export function buildCanopyDynamicToolSpecs(options: {
       description: ASK_USER_QUESTION_DESCRIPTION,
       inputSchema: askUserQuestionJsonSchema,
     }),
+    // Cowork chats never have worktree scripts; GetScriptOutput would only
+    // hard-fail at execution (session-runtime), so it is not advertised.
     ...(mode !== 'cowork'
       ? [
           defineCodexFunctionToolSpec({
@@ -207,6 +273,7 @@ export function buildCanopyDynamicToolSpecs(options: {
         description: REQUEST_SECRETS_DESCRIPTION,
         inputSchema: REQUEST_SECRETS_JSON_SCHEMA,
       }),
+      // RunWithSecrets is not offered on Windows yet.
       ...(isRunWithSecretsSupported()
         ? [
             defineCodexFunctionToolSpec({
@@ -405,6 +472,8 @@ export function buildCanopyDynamicToolSpecs(options: {
   if (!includeCodeGraph) {
     return finalize([...worktreeActionTools, ...ledgerTools]);
   }
+  // Keep in sync with CODE_GRAPH_INJECTED_TOOL_KEYS in @canopy/desktop-shared
+  // (canopy-injected-tools.ts) — a new code-graph tool must be added here too.
   return finalize([
     ...worktreeActionTools,
     defineCodexFunctionToolSpec({
@@ -474,6 +543,75 @@ export async function handleCanopyDynamicToolCall(
     };
   }
 
+  if (params.tool === respondToCommentCodexToolName) {
+    const parsed = codexProviderHostPort()
+      .tools.getCanopyToolDefinitions()
+      .parseRespondToComment(params.arguments);
+    // Only legacy code-review sessions provide a reply hook; the retired
+    // plan-chat takeover's reply tool is no longer bound.
+    const respondFn = runtime.respondToReviewComment;
+    if (!parsed.success || !respondFn) {
+      return {
+        contentItems: [
+          {
+            type: 'inputText',
+            text: 'Invalid or unavailable RespondToComment call.',
+          },
+        ],
+        success: false,
+      };
+    }
+    const result = await respondFn({
+      threadId: parsed.data.threadId,
+      body: parsed.data.body,
+      resolve: parsed.data.resolve ?? false,
+    });
+    return {
+      contentItems: [
+        {
+          type: 'inputText',
+          text: result.ok
+            ? `Reply posted to thread ${parsed.data.threadId}${result.resolved ? ' and resolved' : ''}.`
+            : `Reply failed: ${result.error ?? 'unknown'}`,
+        },
+      ],
+      success: result.ok,
+    };
+  }
+
+  if (params.tool === getReviewCommentsCodexToolName) {
+    const parsed = codexProviderHostPort()
+      .tools.getCanopyToolDefinitions()
+      .parseGetReviewComments(params.arguments);
+    if (!parsed.success || !runtime.getReviewCommentThread) {
+      return {
+        contentItems: [
+          {
+            type: 'inputText',
+            text: 'Invalid or unavailable GetReviewComments call.',
+          },
+        ],
+        success: false,
+      };
+    }
+    const result = await runtime.getReviewCommentThread(
+      parsed.data.threadId !== undefined
+        ? { threadId: parsed.data.threadId }
+        : {},
+    );
+    return {
+      contentItems: [
+        {
+          type: 'inputText',
+          text: result.ok
+            ? result.text
+            : `Failed to read comments: ${result.error ?? 'unknown'}`,
+        },
+      ],
+      success: result.ok,
+    };
+  }
+
   const liveCodexTools = new Set([
     ...Object.values(CANOPY_INJECTED_TOOL_REGISTRY).map(
       (entry) => entry.codexToolName,
@@ -526,6 +664,7 @@ export async function handleCanopyDynamicToolCall(
     effectiveRuntime,
     {
       toolUseId: `codex-${params.callId}`,
+      // Codex's own call id, which it resends for the same call.
       toolUseIdStable: true,
       codexCallId: params.callId,
       ...(canonicalKey === 'preview_visual'
@@ -540,6 +679,9 @@ export async function handleCanopyDynamicToolCall(
           }
         : {}),
       ...(context?.signal ? { signal: context.signal } : {}),
+      // Codex resends the same thread, turn and call IDs for one call, so a
+      // Ledger or SaveMemory key derived from them dedupes its retries and
+      // replays.
       ...(isInvocationKeyedInjectedToolKey(canonicalKey)
         ? {
             invocationId: `codex:${params.threadId}:${params.turnId}:${params.callId}`,
@@ -577,6 +719,12 @@ export async function handleCanopyDynamicToolCall(
   return { contentItems, success };
 }
 
+/**
+ * Codex measures a dynamic tool response after JSON escaping, and page
+ * output can escape to six times its raw size. Cut the text to its share of
+ * the response as serialized, so the screenshot's share stays free and the
+ * text alone always fits.
+ */
 function fitPreviewTextForCodex(text: string): string {
   const codexTextBytes = getVisualPreviewBudgets().codexTextBytes;
   const fits = (value: string): boolean =>
@@ -590,6 +738,7 @@ function fitPreviewTextForCodex(text: string): string {
     if (fits(`${text.slice(0, middle)}${notice}`)) length = middle;
     else high = middle - 1;
   }
+  // Never end on the first half of a surrogate pair.
   const last = text.charCodeAt(length - 1);
   if (last >= 0xd800 && last <= 0xdbff) length--;
   return `${text.slice(0, length)}${notice}`;

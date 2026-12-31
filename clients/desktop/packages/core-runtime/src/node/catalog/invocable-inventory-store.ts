@@ -8,8 +8,10 @@ import type {
   InvocableInventoryProvider,
 } from '@canopy/protocol/canopy-core';
 
+/** Cache schema version persisted in `<data>/invocable-inventory-cache.json`. */
 export const INVOCABLE_INVENTORY_CACHE_VERSION = 6 as const;
 
+/** Wire/cache limits aligned with `@canopy/protocol/canopy-core`. */
 export const MAX_INVOCABLE_INVENTORY_ENTRIES = 20_000;
 const MAX_SHORT_TEXT = 512;
 const MAX_KEY_TEXT = 1_024;
@@ -32,7 +34,9 @@ export interface InvocableInventoryStore {
 }
 
 export interface CreateInvocableInventoryStoreOptions {
+  /** Canonical data root holding `invocable-inventory-cache.json`. */
   readonly dataRoot: string;
+  /** Optional platform directory flush invoked after atomic rename. */
   readonly flushDirectory?: (dirPath: string) => Promise<void>;
 }
 
@@ -132,6 +136,12 @@ function entryKindMatchesEnableRef(
   return enableRef.kind === 'none';
 }
 
+/**
+ * Clamp and normalize a single inventory entry so oversized frontmatter
+ * descriptions, empty optional labels, or unknown keys on `enableRef` can
+ * never poison whole-response Zod validation. Returns null only if required
+ * identity fields or kind/enableRef pairing are invalid.
+ */
 export function fitInvocableInventoryEntry(
   value: unknown,
 ): InvocableInventoryEntry | null {
@@ -176,6 +186,9 @@ export function fitInvocableInventoryEntry(
   };
 }
 
+/**
+ * Fit a cache record to wire/cache invariants prior to persistence.
+ */
 export function fitInvocableInventoryCache(
   cache: InvocableInventoryCacheRecord,
 ): InvocableInventoryCacheRecord {
@@ -204,6 +217,11 @@ export function fitInvocableInventoryCache(
   };
 }
 
+/**
+ * Validate and normalize a persisted `invocable-inventory-cache.json` payload.
+ * Returns null if the file version or required envelope shape is incompatible,
+ * causing the caller to schedule a clean rebuild.
+ */
 export function normalizeInvocableInventoryCache(
   raw: unknown,
 ): InvocableInventoryCacheRecord | null {
@@ -262,6 +280,14 @@ async function renameWithRetry(from: string, to: string): Promise<void> {
   }
 }
 
+/**
+ * Single admitted writer for `<data>/invocable-inventory-cache.json`
+ * (`invocable_inventory_cache` in `storage-ownership.yaml`, CAN-9911).
+ *
+ * Serializes all writes through an internal promise queue, writes exclusively
+ * to a `0o600` temp file with `sync()`, atomically renames with Windows retry
+ * and temp-file cleanup on failure, and flushes the parent directory.
+ */
 export function createInvocableInventoryStore(
   options: CreateInvocableInventoryStoreOptions,
 ): InvocableInventoryStore {

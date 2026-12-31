@@ -9,7 +9,6 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import {
   createWindowsMigrationVerifier,
@@ -28,6 +27,8 @@ import {
 } from '../supervision/owned-child';
 import { loadOwnedChildProbe } from './fixtures/owned-child-probe';
 
+// CAN-5864 / CAN-4504 §6 W2 migration evidence. Native custody/signature/pins
+// with an INJECTED trust fixture, not authenticated release-package eligibility.
 const suite = process.platform === 'win32' ? describe : describe.skip;
 const root = path.resolve(__dirname, '../../../..');
 const addon = process.env.CANOPY_OWNED_CHILD_ADDON
@@ -67,30 +68,12 @@ function deleteAccess(file: string): number {
   return result;
 }
 
-async function expectDeleteAccessAfterClose(executable: string): Promise<void> {
-  const started = performance.now();
-  const deadline = started + 2000;
-  let attempts = 0;
-  let code: number;
-  do {
-    code = deleteAccess(executable);
-    attempts++;
-    if (code === 0) return;
-    const remaining = deadline - performance.now();
-    if (code !== 32 || remaining <= 0) break;
-    await delay(Math.min(50, remaining));
-  } while (performance.now() < deadline);
-  const elapsed = Math.round(performance.now() - started);
-  throw new Error(
-    `Post-close delete access failed after ${elapsed} ms (attempts: ${attempts}, last code: ${code})`,
-  );
-}
-
 async function expectWriteRefused(executable: string): Promise<void> {
   const writing = open(executable, 'r+');
   try {
     await expect(writing).rejects.toHaveProperty('code');
   } finally {
+    // A regression must not leave an unexpectedly writable file locked.
     await writing.then(
       (file) => file.close(),
       () => undefined,
@@ -146,6 +129,8 @@ async function launch(
   const verifier = createWindowsMigrationVerifier({ trust, capture: api.captureWindowsMigrationPeer,
     requireCustody: ${JSON.stringify(scenario)} === 'custody' });
   const result = verifier.verifyLauncher(channel);
+  // Injected post-launch policy is intentional fixture evidence, not unit T
+  // prelaunch package authentication or a signed Canopy release.
   const { prepareWindowsMigrationTrust, createWindowsMigrationComposition, qualifyWindowsMigrationComposition } = await import(${JSON.stringify(compositionUrl)});
   const scenario = ${JSON.stringify(scenario)};
   const packageReport = { migrationRole: scenario === 'disabled' ? 'disabled' : 'eligible',
@@ -255,6 +240,7 @@ suite(
         }
         if (released) launches.delete(item);
       }
+      // Do not remove executable fixtures until every child is confirmed stopped.
       if (launches.size === 0) {
         for (const dir of directories) {
           try {
@@ -288,6 +274,7 @@ suite(
         expect(image.role).toBe('daemon');
         expect(image.parentPid).toBe(process.pid);
         expect(image.signing.status).toBe('valid');
+        // CAN-5865 Unit A: the channel root is hardened; this launcher is not.
         expect(image.custody).toEqual({
           localHardened: false,
           peerHardened: true,
@@ -522,6 +509,7 @@ suite(
       await copyFile(process.execPath, executable);
       const { channel, child } = await launch(executable);
       await report(channel);
+      // DELETE access alone does not rename/delete an executing image.
       expect(deleteAccess(executable)).toBe(0);
       const image = capture(channel);
       let retirementImage: WindowsMigrationCapture | undefined;
@@ -531,14 +519,16 @@ suite(
         ).rejects.toHaveProperty('code');
         await expectWriteRefused(executable);
         expect(image.current()).toBe(true);
-        expect(deleteAccess(executable)).toBe(32);
+        expect(deleteAccess(executable)).toBe(32); // ERROR_SHARING_VIOLATION
         image.close();
         expect(image.current()).toBe(false);
-        await expectDeleteAccessAfterClose(executable);
+        expect(deleteAccess(executable)).toBe(0);
+        // Recapture before retirement to retain the exited-process pin proof.
         retirementImage = capture(channel);
         expect(retirementImage.current()).toBe(true);
         await child.terminate(AbortSignal.timeout(10000));
         expect(retirementImage.current()).toBe(false);
+        // Image teardown alone cannot cause a DELETE-access sharing violation.
         expect(deleteAccess(executable)).toBe(32);
         await expect(
           rename(executable, executable + '.replaced'),
@@ -558,8 +548,8 @@ suite(
       const bytes = await readFile(process.execPath);
       const pe = bytes.readUInt32LE(0x3c),
         optional = pe + 24;
-      expect(bytes.readUInt16LE(optional)).toBe(0x20b);
-      bytes.fill(0, optional + 112 + 4 * 8, optional + 112 + 5 * 8);
+      expect(bytes.readUInt16LE(optional)).toBe(0x20b); // Supported Windows x64 target.
+      bytes.fill(0, optional + 112 + 4 * 8, optional + 112 + 5 * 8); // PE security directory.
       await writeFile(executable, bytes);
       const { channel } = await launch(executable);
       await report(channel);

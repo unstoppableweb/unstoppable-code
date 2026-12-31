@@ -1,3 +1,8 @@
+/**
+ * `@canopy/app-state/cost`: the observed-cost view stores. They live on a
+ * subpath, not the package root, so a host with no cost surface does not
+ * bundle them.
+ */
 export {
   createCostChatSummaryStore,
   createCostScopeStore,

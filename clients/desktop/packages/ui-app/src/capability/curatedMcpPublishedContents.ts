@@ -1,3 +1,7 @@
+/** Publisher-documented content, available without installing a connection.
+ * Human-facing capability names are not guessed MCP wire identifiers.
+ * Source: https://docs.slack.dev/ai/slack-mcp-server/ (2026-11-26).
+ */
 export interface PublishedMcpContent {
   readonly sourceUrl: string;
   readonly publisher: string;

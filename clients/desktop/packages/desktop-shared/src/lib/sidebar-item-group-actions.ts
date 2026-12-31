@@ -10,6 +10,7 @@ export type SidebarItemGroupAction = Extract<
   { type: `sidebar.item_groups.${string}` }
 >;
 
+/** Validate untrusted action input before it reaches the existing owner bridge. */
 export function isSidebarItemGroupAction(
   value: unknown,
 ): value is SidebarItemGroupAction {
@@ -117,32 +118,24 @@ export function isSidebarItemGroupAction(
   }
 }
 
+/** Group order follows the canonical item registry, including whole-group moves. */
 export function orderedSidebarItemGroups(
   groups: readonly SidebarItemGroup[],
   itemOrder: readonly string[],
-  pinnedItemIds?: ReadonlySet<string>,
 ): Array<SidebarItemGroup & { order: number }> {
   const positions = new Map(itemOrder.map((id, index) => [id, index]));
-  const ranked = groups.map((group) => {
-    const unpinnedMembers = group.memberIds.filter(
-      (id) => !pinnedItemIds?.has(id),
-    );
-    return {
-      group,
-      hasInFlowMembers: unpinnedMembers.length > 0,
-      position: Math.min(
-        itemOrder.length,
-        ...unpinnedMembers.map((id) => positions.get(id) ?? itemOrder.length),
-      ),
-    };
-  });
+  const ranked = groups.map((group) => ({
+    group,
+    position: Math.min(
+      itemOrder.length,
+      ...group.memberIds.map((id) => positions.get(id) ?? itemOrder.length),
+    ),
+  }));
   const blocks = new Map<string, number>();
-  for (const { group, hasInFlowMembers, position } of ranked)
-    if (hasInFlowMembers)
-      for (const id of group.memberIds)
-        if (!pinnedItemIds?.has(id)) blocks.set(id, position);
+  for (const { group, position } of ranked)
+    for (const id of group.memberIds) blocks.set(id, position);
   for (const entry of ranked) {
-    if (entry.hasInFlowMembers) continue;
+    if (entry.group.memberIds.length > 0) continue;
     const anchor = entry.group.emptyAnchorId;
     entry.position =
       anchor === undefined
@@ -153,11 +146,13 @@ export function orderedSidebarItemGroups(
     .sort(
       (left, right) =>
         left.position - right.position ||
-        Number(left.hasInFlowMembers) - Number(right.hasInFlowMembers),
+        Number(left.group.memberIds.length > 0) -
+          Number(right.group.memberIds.length > 0),
     )
     .map(({ group }, order) => ({ ...group, order }));
 }
 
+/** Descendants project their root's membership without becoming independent members. */
 export function sidebarItemGroupIds(
   groups: readonly SidebarItemGroup[],
   stackUnits: readonly (readonly string[])[],

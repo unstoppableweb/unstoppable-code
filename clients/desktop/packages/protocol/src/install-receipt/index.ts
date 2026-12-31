@@ -4,18 +4,25 @@ import {
 } from '../workspace-context';
 
 export interface InstallReceipt {
+  /** Durable local aliases; editing or account switching cannot erase origin. */
   localResourceIds?: string[];
+  /** Explicit removals retain provenance but no longer represent installed copies. */
   uninstalledLocalResourceIds?: string[];
+  /** Per-copy SHA-256 baselines. Absent legacy multi-alias copies stay unknown. */
   localContentHashes?: Record<string, string>;
+  /** A shared skill's dependencies retain origin but are not its replacement targets. */
   localResourceRoles?: Record<string, 'primary' | 'dependency'>;
   family: string;
   remoteId: string;
+  /** Omitted receipts retain their authenticated scoped origin. */
   sourceKind?: 'public-share';
   shareScope: 'private' | 'team' | 'organization';
   ownerContext: WorkspaceContext;
   hash: string;
   authorizedAt: string;
+  /** Historical display metadata from the authenticated source, never grants. */
   sharedByName?: string;
+  /** Organization name only; a personal owner's name is not an organization. */
   ownerName?: string;
   teamName?: string;
 }
@@ -25,6 +32,7 @@ type InstallReceiptDisplayNames = Pick<
   'sharedByName' | 'ownerName' | 'teamName'
 >;
 
+/** Use the same display snapshot normalization at install and storage boundaries. */
 export function normalizeInstallReceiptDisplayNames(
   names: InstallReceiptDisplayNames,
 ): InstallReceiptDisplayNames {
@@ -38,6 +46,7 @@ export function normalizeInstallReceiptDisplayNames(
   };
 }
 
+/** Receipts contain provenance, never an enduring grant of access. */
 export function isInstallReceipt(value: unknown): value is InstallReceipt {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     return false;

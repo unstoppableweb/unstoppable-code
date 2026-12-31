@@ -35,6 +35,13 @@ function DesktopSlackAgentConnection({
   );
 }
 
+/**
+ * Supplies the Slack tab's connection row to the agent settings below: the
+ * shared row over the Connections page's settings host and Slack ports, for
+ * this computer. No row (so the tab hides while Slack isn't listening) when
+ * signed out, on a host without account settings, or until this computer's
+ * remote access state has loaded.
+ */
 export function DesktopSlackConnectionSlotProvider({
   children,
 }: {
@@ -46,6 +53,11 @@ export function DesktopSlackConnectionSlotProvider({
     canopy?.capabilities.accountOrganizationSettings === true
       ? (canopy.settings ?? null)
       : null;
+  // The Orchestrator's window doesn't mirror main's remote access state, so
+  // it wouldn't know this computer's relay device id, which names the
+  // computer a Slack link reaches. Until main answers, a link to this
+  // computer would read as Not connected and offer a second Connect. A
+  // window without the bridge never answers, and has no id to wait for.
   useRemoteControlSubscription();
   const hydrated = useRemoteControlStore((store) => store.hydrated);
   const ready = hydrated || getRemoteControlApi() === null;

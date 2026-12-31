@@ -2,6 +2,13 @@ import { useCallback, useRef } from 'react';
 import type { BotsClient } from '@canopy/app-core';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 
+/**
+ * CAN-10616 P7: pins one more project to `bot` through the same edit
+ * General's Save sends, at the Bot's current revision. A retry for the same
+ * Bot, revision and project reuses its idempotency key, so an answer lost
+ * after the pin landed doesn't pin twice; once the revision moves, the next
+ * try is a new request. `null` when this host can't edit the Bot.
+ */
 export function useBotPinProject(
   bots: BotsClient | undefined,
   bot: BotRecord | null,

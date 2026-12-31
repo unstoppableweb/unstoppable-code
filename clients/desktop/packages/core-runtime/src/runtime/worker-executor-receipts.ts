@@ -16,11 +16,21 @@ import {
 import { dispatchTagScope, type DispatchTagScope } from './dispatch-tag-scope';
 import type { CanopyHandlerContext } from './types';
 
+/**
+ * What the worker knows about one keyed instruction it received: still
+ * running, or how its handler settled. The handler's own settlement, not the
+ * reply the dispatcher sent, which a cancel or deadline can cut short.
+ */
 export type WorkerExecutorReceipt =
   | { state: 'running' }
+  /** `result` is absent when it is not bounded JSON (32 KiB). */
   | { state: 'completed'; result?: CanopyJsonValue }
   | { state: 'failed'; error: CanopyErrorPayload };
 
+/**
+ * What a lookup answers (CAN-4733): never received this run, still running,
+ * settled, or received but no longer kept.
+ */
 export type WorkerExecutorReceiptView =
   | { state: 'absent' }
   | { state: 'running' }
@@ -32,6 +42,7 @@ export type WorkerExecutorReceiptView =
         | { status: 'failed'; error: CanopyErrorPayload };
     };
 
+/** A receipt that crossed the worker pair, or undefined when malformed. */
 export function parseWorkerExecutorReceipt(
   value: unknown,
 ): WorkerExecutorReceipt | undefined {
@@ -54,31 +65,60 @@ export function parseWorkerExecutorReceipt(
   return undefined;
 }
 
+// Method-derived, so typed instruction handler maps widen without casts.
 type InstructionHandler = {
   run(params: unknown, context: CanopyHandlerContext): unknown;
 }['run'];
 
 interface Entry {
+  /** Resolves when the handler settles; the receipt is final from then on. */
   readonly settled: Promise<void>;
   receipt: WorkerExecutorReceipt;
+  /** Set only for a replayed operation: the first request's parameters. */
   readonly fingerprint?: string;
+  /** A replayed operation's full completed result, whatever its size. */
   replayResult?: { readonly value: unknown; readonly size: number };
 }
 
+/** Settled receipts the core has not released yet, beyond which the oldest go. */
 export const WORKER_EXECUTOR_RECEIPTS_MAX = 4_096;
 
+/**
+ * Keys a replayed operation may accept in one worker run. Every accepted key
+ * is remembered for the run, by digest once its receipt is gone, so a late
+ * repeat is refused instead of run again; past the bound, new keys are
+ * refused instead of letting an old one become runnable.
+ */
 export const WORKER_EXECUTOR_REPLAYED_KEYS_MAX = 1_048_576;
 
+/**
+ * Dispatch tags one peer (an interface caller's principal and client
+ * instance, as the core scopes them) may record or seal in one worker run,
+ * so one peer exhausting its share leaves every other peer's tags working.
+ * The run-wide bound above still caps all peers together.
+ */
 export const WORKER_EXECUTOR_DISPATCH_TAGS_PER_PEER_MAX = 65_536;
 
+/**
+ * Serialized size, in UTF-16 code units, of the full results replayed
+ * operations keep for replay, whatever the receipt's bounded copy holds.
+ * Past it the oldest settled receipts are forgotten, and their keys refused.
+ */
 export const WORKER_EXECUTOR_REPLAY_RESULTS_MAX = 64 * 1024 * 1024;
 
+/**
+ * Keyed instructions whose repeated key replays the first request's
+ * settlement instead of running again (CAN-4733), the digest that binds a
+ * key to its parameters (it never sees `_meta`), and the short digest a key
+ * is remembered by once its receipt is gone.
+ */
 export interface WorkerExecutorReplay {
   readonly operations: ReadonlySet<string>;
   fingerprint(params: unknown): string;
   keyDigest(key: string): string;
 }
 
+/** Why a key was refused rather than run or replayed. */
 export type WorkerExecutorReplayRefusal =
   | 'key-reused'
   | 'not-retained'
@@ -120,8 +160,13 @@ const REFUSALS: Record<
   },
 };
 
+/** Which dispatch tag bound refused a tag. */
 export type WorkerExecutorTagBound = 'peer' | 'principal' | 'pool' | 'worker';
 
+/**
+ * A dispatch tag bound's message names its scope, because a worker binding
+ * carries the message across but not the details.
+ */
 const TAG_BOUND_MESSAGES: Record<WorkerExecutorTagBound, string> = {
   peer: 'This caller may record no more dispatch tags on this worker until it restarts.',
   principal:
@@ -152,21 +197,47 @@ function withoutMeta(params: unknown): unknown {
 }
 
 export interface WorkerExecutorReceipts {
+  /**
+   * Wraps the worker's instruction handlers. A keyed request is recorded
+   * under its caller, operation and idempotency key before its handler runs.
+   * For most operations a repeated key reaches its handler as before, and
+   * only the first is recorded. For a replayed operation a repeated key
+   * never runs the handler again: it waits for and returns the first
+   * request's settlement, and is refused when its parameters differ or that
+   * settlement is no longer kept.
+   */
   wrap<H extends Readonly<Record<string, InstructionHandler>>>(
     handlers: H,
   ): Record<string, InstructionHandler>;
+  /**
+   * The receipt for a keyed request once its handler settles; null when the
+   * worker never received it. Waits for a running handler.
+   */
   settled(
     principalId: string,
     operation: string,
     idempotencyKey: string,
     signal?: AbortSignal,
   ): Promise<WorkerExecutorReceipt | null>;
+  /** The core recorded this outcome; the worker forgets it. */
   release(principalId: string, operation: string, idempotencyKey: string): void;
+  /**
+   * How one dispatch stands, without waiting, replaying or recording
+   * anything: by a keyed request's idempotency key or by its report-only
+   * dispatch tag. Absent may still be a dispatch on its way.
+   */
   lookup(
     principalId: string,
     operation: string,
     lookup: { idempotencyKey: string } | { dispatchId: string },
   ): WorkerExecutorReceiptView;
+  /**
+   * How one tagged dispatch stands, sealing the tag when the worker never
+   * received it: in the same synchronous step a dispatch records its tag, so
+   * a dispatch carrying it that arrives later is refused before it runs, and
+   * absent is final for this worker run. Past the tag bound nothing can be
+   * sealed, so an unknown tag answers forgotten.
+   */
   seal(
     principalId: string,
     operation: string,
@@ -182,6 +253,15 @@ const dispatchKeyOf = (
   dispatchId: string,
 ): string => JSON.stringify([principalId, operation, 'dispatch', dispatchId]);
 
+/**
+ * The executor half of shared idempotency (`execution-targets.yaml`
+ * `shared_idempotency`): the bundled worker remembers each keyed instruction
+ * it received, so the core can resolve an unknown reply by asking for it
+ * instead of sending it again (`unknown_outcome`). In memory: the bundled
+ * worker shares the core's process, so a restart loses both, and the core's
+ * operation ledger reconciles the interrupted work. A worker in its own
+ * process needs these to persist (CAN-5073).
+ */
 export function createWorkerExecutorReceipts(
   definitions: CanopyInstructionDefinitionMap,
   options: {
@@ -189,9 +269,23 @@ export function createWorkerExecutorReceipts(
     replay?: WorkerExecutorReplay;
     maxReplayedKeys?: number;
     maxDispatchTagsPerPeer?: number;
+    /**
+     * Dispatch tags a caller principal may record or seal in one run,
+     * across all its peers, or undefined for a principal bounded only by
+     * the run-wide bound. It is given the principal as the tag carries it
+     * (`dispatchTagPrincipal`). A host whose callers can open new peers at
+     * will bounds them, so one principal rotating peers can't take the run.
+     */
     maxDispatchTagsForPrincipal?: (principal: string) => number | undefined;
+    /**
+     * Whether a tag principal draws on the pool: tags every pooled principal
+     * records or seals together, at most half the run-wide bound, so however
+     * many principals a host mints, the ones it leaves out of the pool keep
+     * the other half. Each pooled principal keeps its own bound inside it.
+     */
     pooledDispatchTagPrincipal?: (principal: string) => boolean;
     maxReplayResults?: number;
+    /** Flat digests of forgotten keys and tags; without it they are kept verbatim. */
     digest?: (text: string) => string;
   } = {},
 ): WorkerExecutorReceipts {
@@ -203,16 +297,23 @@ export function createWorkerExecutorReceipts(
     WORKER_EXECUTOR_DISPATCH_TAGS_PER_PEER_MAX;
   const maxReplayResults =
     options.maxReplayResults ?? WORKER_EXECUTOR_REPLAY_RESULTS_MAX;
+  // Kept replay results' total size, against `maxReplayResults`.
   let replayResultsSize = 0;
   const { replay } = options;
   const entries = new Map<string, Entry>();
+  // Settlement order, for eviction past the bound.
   const settledOrder = new Set<string>();
+  // Replayed keys whose receipt is gone, by digest; never evicted.
   const forgotten = new Set<string>();
+  // Replayed keys accepted this run; bounds `forgotten`.
   let replayedKeys = 0;
   const digest: ((text: string) => string) | undefined =
     options.digest ??
     (replay ? (text: string): string => replay.keyDigest(text) : undefined);
   const digestOf = (id: string): string => (digest ? digest(id) : id);
+  // Keys of other keyed operations whose receipt is gone, oldest first; only
+  // what a lookup reports, since those operations never replay. Once one is
+  // dropped, an unknown key reads forgotten: absent must mean never received.
   const lapsed = new Set<string>();
   let lapsedOverflowed = false;
   const rememberLapsed = (digest: string): void => {
@@ -232,10 +333,13 @@ export function createWorkerExecutorReceipts(
     if (entry?.fingerprint !== undefined) forgotten.add(digestOf(id));
     else if (entry) rememberLapsed(digestOf(id));
   };
+  // Report-only receipts by dispatch tag, for every instruction (CAN-4733).
   const dispatches = new Map<string, Entry>();
   const dispatchOrder = new Set<string>();
   const forgottenDispatches = new Set<string>();
+  // Tags sealed while absent; a dispatch carrying one is refused unrun.
   const sealedDispatches = new Set<string>();
+  // Tags dispatched or sealed this run; bounds both sets.
   let dispatchTags = 0;
   const peerDispatchTags = new Map<string, number>();
   const principalDispatchTags = new Map<string, number>();
@@ -246,6 +350,7 @@ export function createWorkerExecutorReceipts(
     pooledDispatchTagPrincipal?.(principal) ?? false;
   const maxPooledDispatchTags = Math.floor(maxReplayedKeys / 2);
   let pooledDispatchTags = 0;
+  /** Why a peer may record no more tags, or undefined when it may. */
   const tagBound = ({
     principal,
     peer,
@@ -268,6 +373,7 @@ export function createWorkerExecutorReceipts(
       (principalDispatchTags.get(principal) ?? 0) + 1,
     );
   };
+  /** The core-issued scope of a tag; a tag the core did not scope is refused. */
   const scopeOf = (tag: string): DispatchTagScope => {
     const scope = dispatchTagScope(tag);
     if (scope === undefined) throw replayRefusal('tag-unscoped');
@@ -287,6 +393,8 @@ export function createWorkerExecutorReceipts(
       await new Promise<void>((resolve, reject) => {
         const onAbort = (): void =>
           reject(
+            // The earlier request may still commit, so this answer never says
+            // whether it did: unavailable, as a lost reply reads (CAN-7196).
             new CanopyOperationError({
               kind: 'unavailable',
               message:
@@ -444,6 +552,8 @@ export function createWorkerExecutorReceipts(
               error: canopyInvalidHandlerResultError().payload,
             });
           else {
+            // The work completed either way; only a bounded result is kept,
+            // except that replay keeps the full result for its repeats.
             const json = CanopyJsonValueSchema.safeParse(parsed.data);
             settle(
               json.success

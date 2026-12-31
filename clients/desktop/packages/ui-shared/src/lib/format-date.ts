@@ -4,6 +4,7 @@ const DATE_FORMAT_OPTIONS: Intl.DateTimeFormatOptions = {
   day: 'numeric',
 };
 
+/** One formatter and a bounded ISO-string cache for large catalog tables. */
 const dateFormatter = new Intl.DateTimeFormat(undefined, DATE_FORMAT_OPTIONS);
 const formattedDateCache = new Map<string, string>();
 const FORMATTED_DATE_CACHE_LIMIT = 5_000;
@@ -36,6 +37,10 @@ export function formatDateOrEmpty(value: string | undefined): string {
   return Number.isNaN(new Date(value).getTime()) ? '' : formatDate(value);
 }
 
+/**
+ * Locale date and wall-clock time for an ISO timestamp (receipts, exports,
+ * key activity). Unparseable input is returned unchanged.
+ */
 export function formatDateTime(isoString: string): string {
   const parsed = new Date(isoString);
   return Number.isNaN(parsed.getTime()) ? isoString : parsed.toLocaleString();

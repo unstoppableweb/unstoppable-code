@@ -13,11 +13,8 @@ import { connect as netConnect, type Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import type { TunnelOpenFailureCode } from '@canopy/protocol/remote-control';
 import { reserveServerPort } from '../../../lib/loopback-listeners';
-import {
-  TunnelOpenError,
-  type TunnelAddress,
-  type TunnelSocket,
-} from '@canopy/core-runtime/node/loopback-tunnel';
+import type { TunnelAddress } from '../../host/tunnel-policy';
+import { TunnelOpenError, type TunnelSocket } from '../../tunnel/tunnel-socket';
 import {
   classifyPreviewDestination,
   parseAuthority,
@@ -27,6 +24,34 @@ import {
   type PreviewRefusal,
 } from './destination';
 
+/**
+ * The preview proxy (CAN-8742; docs/remote-control-protocol.md "Controller
+ * proxy"): an HTTP proxy on this computer's loopback interface that one
+ * paired computer's preview partition sends every request to. It answers
+ * only requests that carry its Basic credential, checked on every request
+ * and every CONNECT, not once per socket.
+ *
+ * - CONNECT (https, wss and ws, which Chromium always tunnels) is spliced
+ *   to the destination after `200 Connection Established`. TLS stays end to
+ *   end between the tab and the server.
+ * - An absolute-form request (plain `http://`) is forwarded with its Host
+ *   header unchanged, so dev servers' host checks pass, without hop-by-hop
+ *   headers or the proxy credential.
+ * - An upgrade outside CONNECT is spliced the same way; Chromium doesn't
+ *   send one, so it is defensive.
+ *
+ * Where each goes is `classifyPreviewDestination`'s decision: loopback
+ * travels as a tunnel stream to the paired computer, public addresses go
+ * directly from here, and the rest is refused. A plain `http://` failure
+ * renders a short page naming the paired computer and the port; a CONNECT
+ * failure can't carry a page, so Chromium shows its own error.
+ *
+ * The proxy outlives the session it carries: while no session is open it
+ * answers loopback requests with a page saying so, and carries them again
+ * once `setTunnels` hands it the next session.
+ */
+
+/** The streams of one session; a controller's `TunnelStreamMux`. */
 export interface PreviewTunnels {
   openStream(
     host: string,
@@ -36,11 +61,16 @@ export interface PreviewTunnels {
 }
 
 export interface PreviewProxyOptions {
+  /** The paired computer's name, for the pages the proxy shows. */
   hostName(): string;
   destinations: PreviewDestinationDeps;
+  /** Opens a direct connection to a checked public address. */
+  connectDirect?: (address: TunnelAddress, port: number) => Socket;
+  /** Ports, counts and fixed reasons only, never URLs or payloads. */
   log?: (message: string, fields: Record<string, number | string>) => void;
 }
 
+/** What the proxy may not answer with: a reason a page explains. */
 type ProxyFailure =
   | { kind: 'refused'; reason: PreviewRefusal }
   | { kind: 'open'; code: TunnelOpenFailureCode }
@@ -48,14 +78,23 @@ type ProxyFailure =
   | { kind: 'unreachable' }
   | { kind: 'bad-request' };
 
+/**
+ * A name the proxy answers itself, with 204, once the credential checks
+ * out. Nothing is looked up or dialed for it. The partition loads it right
+ * after `setProxy` so it holds the credential before any WebSocket can be
+ * its first request: Chromium never answers a proxy challenge for one.
+ */
 export const PREVIEW_WARM_UP_URL = 'http://proxy-warm-up.invalid/';
 
 const PROXY_USER = 'preview';
 const PROXY_REALM = 'Remote preview';
 const KEEP_ALIVE_IDLE_MS = 15_000;
+/** How long one direct address may take to connect before the next is tried. */
 const DIRECT_ATTEMPT_MS = 5_000;
+/** What a raw client may send before its destination is connected. */
 const MAX_HELD_BYTES = 64 * 1024;
 
+// Hop-by-hop headers (RFC 9110 7.6.1) and the proxy's own; never forwarded.
 const HOP_BY_HOP = new Set([
   'connection',
   'keep-alive',
@@ -82,6 +121,7 @@ function escapeHtml(text: string): string {
   );
 }
 
+/** Headers to forward: everything but hop-by-hop ones, in their order. */
 function forwardedHeaders(rawHeaders: readonly string[]): string[] {
   const named = new Set(HOP_BY_HOP);
   for (let index = 0; index + 1 < rawHeaders.length; index += 2) {
@@ -100,6 +140,7 @@ function forwardedHeaders(rawHeaders: readonly string[]): string[] {
   return kept;
 }
 
+/** `rawHeaders`' name and value pairs, as `http.request` takes them. */
 function headerPairs(raw: readonly string[]): OutgoingHttpHeaders {
   const headers: OutgoingHttpHeaders = {};
   for (let index = 0; index + 1 < raw.length; index += 2) {
@@ -114,6 +155,10 @@ function headerPairs(raw: readonly string[]): OutgoingHttpHeaders {
   return headers;
 }
 
+/**
+ * Resolves once `socket` connects. A timeout destroys it, and so does
+ * `leaving`, which cancels a tunnel stream still opening.
+ */
 function connected(
   socket: Duplex,
   timeoutMs: number | null,
@@ -127,6 +172,7 @@ function connected(
             socket.destroy();
             reject(new PreviewUnreachableError());
           }, timeoutMs);
+    // A destroy without an error resets a pending stream as cancelled.
     const onLeave = (): void => {
       socket.off('error', onError);
       onError(new PreviewClientLeftError());
@@ -150,6 +196,11 @@ function connected(
   });
 }
 
+/**
+ * A CONNECT or upgrade client until its destination is connected: it holds
+ * what the client sends and notices the client leaving, which a paused
+ * half-open socket would not show.
+ */
 class HeldClient {
   private readonly chunks: Buffer[] = [];
   private bytes = 0;
@@ -173,10 +224,12 @@ class HeldClient {
     return this.leaving.signal.aborted || this.socket.destroyed;
   }
 
+  /** Aborts when the client leaves. */
   get signal(): AbortSignal {
     return this.leaving.signal;
   }
 
+  /** Stops holding and returns what the client sent meanwhile. */
   release(): Buffer {
     this.socket.off('data', this.onData);
     this.socket.pause();
@@ -184,6 +237,7 @@ class HeldClient {
   }
 }
 
+/** Keeps sockets to one destination open between requests. */
 class StreamAgent extends Agent {
   constructor(private readonly dial: (host: string, port: number) => Duplex) {
     super({ keepAlive: true, timeout: KEEP_ALIVE_IDLE_MS, scheduling: 'lifo' });
@@ -194,6 +248,9 @@ class StreamAgent extends Agent {
     onCreate: (error: Error | null, socket: Duplex) => void,
   ): Duplex {
     const socket = this.dial(options.host ?? '', Number(options.port));
+    // The agent writes the request once the stream opened; until then the
+    // socket holds the writes. A refused open reaches the request as an
+    // error, as a refused TCP connection does.
     onCreate(null, socket);
     return socket;
   }
@@ -233,10 +290,13 @@ export class RemotePreviewProxy {
     });
   }
 
+  /** Listens on a free port of `127.0.0.1`. */
   static async start(
     options: PreviewProxyOptions,
   ): Promise<RemotePreviewProxy> {
     const server = createServer();
+    // Paired computers must never reach this listener through their own
+    // preview of this computer.
     reserveServerPort(server);
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
@@ -253,18 +313,25 @@ export class RemotePreviewProxy {
     return new RemotePreviewProxy(server, address.port, options);
   }
 
+  /** The credential the partition answers the proxy's challenge with. */
   get credentials(): { username: string; password: string } {
     return { username: PROXY_USER, password: this.password };
   }
 
+  /** The proxy rule for the partition's `setProxy`. */
   get proxyRules(): string {
     return `http://127.0.0.1:${String(this.port)}`;
   }
 
+  /**
+   * The open session's streams, or null while none is open. Streams of an
+   * earlier session close with it; this only picks where new ones go.
+   */
   setTunnels(tunnels: PreviewTunnels | null): void {
     this.tunnels = tunnels;
   }
 
+  /** Stops listening and drops every connection. */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -295,9 +362,18 @@ export class RemotePreviewProxy {
   }
 
   private connectDirect(address: TunnelAddress, port: number): Socket {
-    return netConnect({ host: address.address, port, family: address.family });
+    return (
+      this.options.connectDirect?.(address, port) ??
+      netConnect({ host: address.address, port, family: address.family })
+    );
   }
 
+  /**
+   * A connected socket to `destination`, or why there is none. A public
+   * name's checked addresses are tried in turn, never looked up again.
+   * Once `leaving` aborts, nothing more is dialed and a pending dial is
+   * dropped.
+   */
   private async dial(
     destination: Exclude<PreviewDestination, { kind: 'refuse' }>,
     leaving: AbortSignal,
@@ -391,6 +467,7 @@ export class RemotePreviewProxy {
     response.end(body);
   }
 
+  /** Answers a raw socket (CONNECT or upgrade) with a status and closes it. */
   private rejectSocket(socket: Duplex, status: number, reason: string): void {
     const extra =
       status === 407
@@ -414,6 +491,7 @@ export class RemotePreviewProxy {
       response.end();
       return;
     }
+    // Chromium sends the absolute form a proxy gets, exactly as loaded.
     if (request.url === PREVIEW_WARM_UP_URL) {
       request.resume();
       response.writeHead(204, { 'cache-control': 'no-store' });
@@ -432,6 +510,7 @@ export class RemotePreviewProxy {
       this.respondFailure(response, { kind: 'bad-request' }, null);
       return;
     }
+    // A response closed before it finished means the client left.
     const leaving = new AbortController();
     response.once('close', () => {
       if (!response.writableFinished) leaving.abort();
@@ -452,6 +531,8 @@ export class RemotePreviewProxy {
       return;
     }
     const headers = headerPairs(forwardedHeaders(request.rawHeaders));
+    // The body arrives decoded. Frame it again: Node sends a DELETE or
+    // OPTIONS body unframed unless told it is chunked.
     if (request.headers['transfer-encoding'] !== undefined)
       headers['transfer-encoding'] = 'chunked';
     const path = `${url.pathname}${url.search}`;
@@ -487,6 +568,8 @@ export class RemotePreviewProxy {
               path,
               headers,
               setHost: false,
+              // No agent: Node ignores `createConnection` when given one,
+              // `false` included, and would dial the name again.
               createConnection: () => connection ?? undefined,
             });
     } catch (error) {
@@ -587,6 +670,7 @@ export class RemotePreviewProxy {
       return;
     }
     const kept = forwardedHeaders(request.rawHeaders);
+    // An upgrade names itself in Connection and Upgrade; keep those two.
     const upgrade = request.headers.upgrade;
     const lines = [
       `${request.method ?? 'GET'} ${url.pathname}${url.search} HTTP/1.1`,
@@ -605,6 +689,11 @@ export class RemotePreviewProxy {
     );
   }
 
+  /**
+   * Connects to `destination`, sends `first` there, then copies bytes both
+   * ways until either side closes. `answer` goes to the client once the
+   * destination is connected.
+   */
   private async splice(
     client: Duplex,
     held: HeldClient,
@@ -643,6 +732,7 @@ export class RemotePreviewProxy {
   }
 }
 
+/** No session to the paired computer is open. */
 class PreviewDisconnectedError extends Error {
   constructor() {
     super('Not connected to the other computer.');
@@ -650,6 +740,7 @@ class PreviewDisconnectedError extends Error {
   }
 }
 
+/** The client left before its destination was connected. */
 class PreviewClientLeftError extends Error {
   constructor() {
     super('The client left.');
@@ -657,6 +748,7 @@ class PreviewClientLeftError extends Error {
   }
 }
 
+/** A direct destination had no address to dial. */
 class PreviewUnreachableError extends Error {
   constructor() {
     super('The address did not answer.');

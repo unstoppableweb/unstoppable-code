@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { IdentifierValidationError } from '@canopy/core-runtime/node/identifiers';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
@@ -9,17 +8,25 @@ import {
   type WorkEntryLifecycleHost,
   type WorkEntryRemovalRefusal,
 } from '@canopy/core-runtime/node/work-entries';
-import { refuseForOtherProject } from '../lib/other-project-refusal';
 import type * as WorkEntryRepositoryModule from '../lib/work-entry-repository';
 import type { DesktopDomainAdapter } from './desktop-runtime';
 import { LiveDelegationsError } from '@canopy/core-runtime/node/agent/session';
 
+/*
+ * `core.workEntry` writes on the in-process desktop dispatcher (CAN-4727).
+ * The Work Entry modules load on first use, so composing the dispatcher keeps
+ * them off Electron startup, as the IPC handlers do.
+ */
 let repositoryModule: typeof WorkEntryRepositoryModule | undefined;
 async function loadRepository(): Promise<typeof WorkEntryRepositoryModule> {
   repositoryModule ??= await import('../lib/work-entry-repository');
   return repositoryModule;
 }
 
+/**
+ * The refusal `deleteWorkEntry` and its preflight gave, by class or by the
+ * exact message they throw; anything else stays untyped.
+ */
 async function removalRefusal(
   error: Error,
   entryId: string,
@@ -37,11 +44,20 @@ async function removalRefusal(
   return undefined;
 }
 
+/**
+ * The two refusals the runtime-start reservation gives a rename or a status
+ * change while the entry is being removed. Both are raised before the update
+ * writes anything.
+ */
 const REMOVAL_IN_PROGRESS_MESSAGES: ReadonlySet<string> = new Set([
   'This worktree is being archived. Retry after archiving finishes.',
   'This workspace target is being automatically deleted. Retry after deletion finishes.',
 ]);
 
+/**
+ * The summary and telemetry refresh after an update gets past the checks,
+ * written or not, wherever it ran (adapted from work-entry-mutations.ts).
+ */
 export async function afterWorkEntryUpdate(
   workspaceId: string,
   entryId: string,
@@ -56,15 +72,6 @@ export async function afterWorkEntryUpdate(
   void getTelemetrySyncPort()
     .refreshWorktreeMetadata(workspaceId, entryId)
     .catch(() => undefined);
-}
-
-const removalCheck = new AsyncLocalStorage<(() => void) | undefined>();
-
-export function runWithWorkEntryRemovalCheck<T>(
-  assertCanRemove: (() => void) | undefined,
-  run: () => Promise<T>,
-): Promise<T> {
-  return removalCheck.run(assertCanRemove, run);
 }
 
 export const DESKTOP_WORK_ENTRY_HOST: WorkEntryLifecycleHost = {
@@ -99,15 +106,14 @@ export const DESKTOP_WORK_ENTRY_HOST: WorkEntryLifecycleHost = {
     const { assertWritableScope } = await import('../lib/read-only-scope');
     try {
       assertWritableScope(workspaceId);
-      refuseForOtherProject(workspaceId);
     } catch (error) {
       if (error instanceof Error)
         throw new WorkEntryRemovalRefusedError('readOnlyScope', error);
       throw error;
     }
   },
+  // The existing deletion path, rollback included (CAN-4727).
   async delete(workspaceId, entryId, options) {
-    const beforeTeardown = removalCheck.getStore();
     const { deleteWorkEntry } = await import('../lib/work-entry-delete');
     try {
       const { prepareWorkEntryRemovalOnDaemon } =
@@ -123,7 +129,6 @@ export const DESKTOP_WORK_ENTRY_HOST: WorkEntryLifecycleHost = {
         entryId,
         lockAfterArchive: options.lockAfterArchive,
         onArchiveCommitted: options.onArchiveCommitted,
-        ...(beforeTeardown ? { beforeTeardown } : {}),
       });
     } catch (error) {
       const refusal =
@@ -135,6 +140,7 @@ export const DESKTOP_WORK_ENTRY_HOST: WorkEntryLifecycleHost = {
       throw error;
     }
   },
+  // The existing update path, then `afterWorkEntryUpdate`.
   async update(workspaceId, entryId, patch) {
     const { updateWorkEntry } = await import('../lib/cowork-work-entries');
     let updated: boolean;
@@ -155,6 +161,7 @@ export const DESKTOP_WORK_ENTRY_HOST: WorkEntryLifecycleHost = {
     const { workEntryRepository } = await loadRepository();
     return workEntryRepository.isRetired(workspaceId);
   },
+  // A write loaded the repository first, so the signal stays synchronous.
   onListChanged(workspaceId) {
     repositoryModule?.notifyWorkEntryListChanged(workspaceId);
   },

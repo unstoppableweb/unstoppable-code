@@ -1,3 +1,12 @@
+// Main-owned chat persistence regression (backend plan).
+//
+// Run after `pnpm run build:e2e`:
+//   pnpm exec playwright test chat-main-owned-persistence.spec.mjs --reporter=line
+//
+// The provider response is delayed by the shared mock server. The spec closes
+// the only renderer after the user prompt is accepted, waits for Electron main
+// to journal the terminal response, then relaunches with the same userDataDir.
+// All fixtures and provider responses are local and deterministic.
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
@@ -22,12 +31,7 @@ import {
   seedWorktreeChat,
 } from './seeders/index.mjs';
 import { withBundledBinaryOverridesScrubbed } from './seeders/bundledBinaryOverrides.mjs';
-import {
-  closeCanopy,
-  launchCanopy,
-  removeTestDataDir,
-} from './launchCanopy.mjs';
-import { readChatStorageMutationIds } from './readChatStorage.mjs';
+import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 import { composerIdleAction } from './composerIdleAction.mjs';
 import { startCloudChatsWebCore } from './fixtures/cloudChatsWebCore.mjs';
 import { SEEDED_CLOUD_CHATS } from './fixtures/cloudChatsWorld.js';
@@ -90,6 +94,10 @@ function seedPreferences(userDataDir, provider) {
   );
 }
 
+/**
+ * The ID the app addresses a seeded worktree by. Seeds write version 1 rows,
+ * which read with a derived UUID; storage keeps the seeded name.
+ */
 async function liveWorktreeId(window, projectId, worktreeName) {
   const id = await window.evaluate(
     async ({ projectId, worktreeName }) => {
@@ -194,6 +202,23 @@ function readDurableTurn(userDataDir, testCase, userMessage) {
   }
 }
 
+function readManualCancellationRecord(userDataDir) {
+  try {
+    const recovery = JSON.parse(
+      readFileSync(
+        path.join(storageDirectory(userDataDir), 'recovery-index.json'),
+        'utf8',
+      ),
+    );
+    const mutationId = recovery.mutationIds.find((id) =>
+      id.startsWith('manual-cancellation:'),
+    );
+    return mutationId ? { mutationId } : null;
+  } catch {
+    return null;
+  }
+}
+
 async function chatTabIds(window) {
   const ids = await window
     .locator('[data-testid^="panel-tab-panel-chat-"]')
@@ -205,9 +230,11 @@ async function chatTabIds(window) {
   return ids.map((id) => id.replace('panel-tab-panel-chat-', ''));
 }
 
+/** Creates a new chat tab via the chat group's "+" button; returns its id. */
 async function createChatTab(window) {
   const before = new Set(await chatTabIds(window));
   await window.getByTestId('panel-add-tab-group-chat').click();
+  await window.getByTestId('panel-add-menu-item-new-chat').click();
   let created = null;
   await expect
     .poll(async () => {
@@ -277,6 +304,8 @@ test('an orphaned timer is settled with canonical runtime after app restart', as
 
     const composer = window.getByRole('textbox').first();
     await expect(composer).toBeVisible();
+    // The saved answer left nothing open, so the turn completed (CAN-7612):
+    // its footer never says Interrupted and nothing offers to resume it.
     await expect(
       panel.getByTestId('turn-timer-label').filter({ hasText: 'Interrupted' }),
     ).toHaveCount(0);
@@ -290,7 +319,7 @@ test('an orphaned timer is settled with canonical runtime after app restart', as
   }
 });
 
-test('Stop on an idle chat saves no cancellation and leaves the chat idle', async () => {
+test('manual cancellation is journaled before the renderer receives it', async () => {
   test.setTimeout(120_000);
   const userDataDir = mkdtempSync(
     path.join(os.tmpdir(), 'canopy-chat-main-owned-cancel-'),
@@ -314,7 +343,6 @@ test('Stop on an idle chat saves no cancellation and leaves the chat idle', asyn
   });
 
   const launched = await launchCanopy({ userDataDir });
-  let closed = false;
   try {
     const window = await launched.electronApp.firstWindow();
     const app = new CanopyAppDriver(window);
@@ -325,35 +353,30 @@ test('Stop on an idle chat saves no cancellation and leaves the chat idle', asyn
       window.getByTestId(`panel-tab-panel-chat-${CHAT_ID}`),
     ).toBeVisible({ timeout: 30_000 });
 
-    const stopped = await window.evaluate(
-      (request) => window.api.chat.cancel(request),
-      {
-        projectId: WORKSPACE_ID,
-        worktreeId: await liveWorktreeId(window, WORKSPACE_ID, WORKTREE_BRANCH),
-        chatId: CHAT_ID,
-      },
-    );
-
-    expect(stopped).toEqual({});
-    await expect(composerIdleAction(window)).toBeVisible();
-
-    await closeCanopy(launched.electronApp, userDataDir, {
-      keepUserData: true,
+    await window.evaluate((request) => window.api.chat.cancel(request), {
+      projectId: WORKSPACE_ID,
+      worktreeId: await liveWorktreeId(window, WORKSPACE_ID, WORKTREE_BRANCH),
+      chatId: CHAT_ID,
     });
-    closed = true;
-    const mutationIds = readChatStorageMutationIds(
-      path.join(userDataDir, 'workspaces', WORKSPACE_ID),
-      WORKTREE_ID,
-    );
-    expect(
-      mutationIds.filter((id) => id.startsWith('manual-cancellation:')),
-    ).toEqual([]);
+
+    await expect
+      .poll(() => readManualCancellationRecord(userDataDir), {
+        timeout: 15_000,
+      })
+      .toMatchObject({
+        mutationId: expect.stringContaining('manual-cancellation:'),
+      });
+    await expect(composerIdleAction(window)).toBeVisible();
   } finally {
-    if (!closed) await closeCanopy(launched.electronApp, userDataDir);
-    else await removeTestDataDir(userDataDir);
+    await closeCanopy(launched.electronApp, userDataDir);
   }
 });
 
+// Regression: a freshly created, unused draft tab must be committed to
+// main-owned canonical state immediately. Pre-fix the draft existed only in
+// the renderer, so returning to it dispatched an activation main rejected
+// with not_found — showing "This chat changed elsewhere. Your view has been
+// refreshed." and erasing the draft — and a relaunch lost the empty tab.
 test('an unused draft tab survives tab switching and app relaunch', async () => {
   test.setTimeout(180_000);
   const userDataDir = mkdtempSync(
@@ -394,6 +417,8 @@ test('an unused draft tab survives tab switching and app relaunch', async () => 
 
     draftId = await createChatTab(window);
 
+    // Click into the seeded tab, then return to the unused draft. Every tab
+    // keeps its own content element mounted, so scope by data-panel-id.
     const chatContentFor = (id) =>
       window.locator(
         `[data-testid="panel-content-chat"][data-panel-id="panel-chat-${id}"]`,
@@ -412,6 +437,7 @@ test('an unused draft tab survives tab switching and app relaunch', async () => 
       chatContentFor(draftId).getByRole('textbox').first(),
     ).toContainText(draftText);
 
+    // The draft must not be refreshed away as a conflict.
     await expect(window.getByTestId('chat-state-conflict-notice')).toHaveCount(
       0,
     );
@@ -419,6 +445,7 @@ test('an unused draft tab survives tab switching and app relaunch', async () => 
       window.getByTestId(`panel-tab-panel-chat-${draftId}`),
     ).toBeVisible();
 
+    // The empty draft must reach the v2 metadata index before shutdown.
     const tabsPath = path.join(
       storageDirectory(userDataDir),
       'live-index.json',
@@ -440,6 +467,7 @@ test('an unused draft tab survives tab switching and app relaunch', async () => 
     await closeCanopy(first.electronApp, userDataDir, { keepUserData: true });
     firstClosed = true;
 
+    // The empty draft is durable main-owned state and survives a relaunch.
     const second = await withBundledBinaryOverridesScrubbed(() =>
       launchCanopy({ userDataDir }),
     );
@@ -563,6 +591,13 @@ for (const testCase of CASES) {
         timeout: 30_000,
       });
 
+      // The optimistic renderer row can appear before the IPC handler has
+      // finished creating the provider session. Wait for main's canonical
+      // state to prove that the turn is genuinely live, then destroy the
+      // renderer while the delayed assistant response is still outstanding.
+      // V2 may keep the active turn in its sidecar until it settles, so this
+      // pre-close checkpoint deliberately uses the main-owned API rather than
+      // requiring an intermediate committed JSONL snapshot on disk.
       const worktreeId = await liveWorktreeId(
         window,
         WORKSPACE_ID,
@@ -573,18 +608,16 @@ for (const testCase of CASES) {
           () =>
             window.evaluate(
               async ({ projectId, worktreeId, chatId, prompt, reply }) => {
-                const [state, page] = await Promise.all([
-                  window.api.chat.getState({ projectId, worktreeId }),
-                  window.api.chat.getTranscriptPage({
-                    projectId,
-                    worktreeId,
-                    chatId,
-                  }),
-                ]);
-                const messages = page?.messages ?? [];
-                const serialized = JSON.stringify(messages);
+                const state = await window.api.chat.getState({
+                  projectId,
+                  worktreeId,
+                });
+                const tab = state.tabsFile.tabs.find(
+                  (candidate) => candidate.id === chatId,
+                );
+                const serialized = JSON.stringify(tab?.messages ?? []);
                 return {
-                  userCount: messages.filter(
+                  userCount: (tab?.messages ?? []).filter(
                     (message) =>
                       message.role === 'user' &&
                       JSON.stringify(message).includes(prompt),
@@ -616,6 +649,9 @@ for (const testCase of CASES) {
       );
       await expect(panel.getByText(userMessage)).toHaveCount(0);
 
+      // Closing the only BrowserWindow destroys the renderer while leaving the
+      // macOS Electron main process alive. The delayed provider response must
+      // therefore complete without any renderer-owned store or subscription.
       await window.close();
       await expect
         .poll(() => readDurableTurn(userDataDir, testCase, userMessage), {
@@ -623,6 +659,8 @@ for (const testCase of CASES) {
           intervals: [100, 250, 500],
         })
         .toEqual({
+          // A seeded meaningful creation title is a saved name, so the chat
+          // is never eligible for a generated initial title (CAN-3652).
           title: CHAT_TITLE,
           description: undefined,
           model: testCase.model,
@@ -679,6 +717,7 @@ for (const testCase of CASES) {
   });
 }
 
+// CAN-5624: an unsent composer draft is kept per chat across a relaunch.
 const DRAFT_OTHER_WORKSPACE_ID = 'demo-ts-npm-next';
 const DRAFT_OTHER_CHAT_ID = 'scroll-restore-other-worktree';
 const DRAFT_FIRST_CHAT_ID = 'scroll-restore-first';
@@ -740,6 +779,7 @@ function distanceFromBottom(scroller) {
   );
 }
 
+/** Two demo workspaces: a shown chat and a long background chat, and one more. */
 function seedBackgroundDraftChats(userDataDir) {
   seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite', 'ts-npm-next'] });
   seedWorktreeChat({
@@ -775,6 +815,7 @@ function seedBackgroundDraftChats(userDataDir) {
   });
 }
 
+// A row's ID is its UUID; the seeded worktree is found by its name.
 function worktreeRowOf(window, workspaceId) {
   return window.locator(
     `[data-testid="worktree-row"][data-project-id="${workspaceId}"][data-worktree-name="${WORKTREE_BRANCH}"]`,
@@ -790,6 +831,7 @@ function shownComposerOf(window) {
     .first();
 }
 
+/** Opens the first workspace's background chat and leaves `draft` in it. */
 async function typeBackgroundDraft(window, draft) {
   await worktreeRowOf(window, WORKSPACE_ID).click();
   await window
@@ -800,12 +842,17 @@ async function typeBackgroundDraft(window, draft) {
 }
 
 test('a background chat first shown after a worktree switch keeps its draft and opens at its latest message', async () => {
+  // Hidden chats may mount only once their tab is first shown. The first
+  // visit after a relaunch and a worktree switch must look exactly as when
+  // every hidden chat mounted with its worktree.
   const userDataDir = mkdtempSync(
     path.join(os.tmpdir(), 'canopy-chat-first-visit-'),
   );
   const draft = 'Background chat draft survives its first visit';
   seedBackgroundDraftChats(userDataDir);
 
+  // First launch: leave a draft in the background chat, then make the other
+  // chat the shown one so the next launch starts with the draft chat hidden.
   const { electronApp: firstApp } = await launchCanopy({ userDataDir });
   try {
     const window = await firstApp.firstWindow();
@@ -839,6 +886,7 @@ test('a background chat first shown after a worktree switch keeps its draft and 
     ).toBeVisible();
     await worktreeRowOf(window, WORKSPACE_ID).click();
 
+    // The background chat's first showing in this launch.
     const tab = window.getByTestId(
       `panel-tab-panel-chat-${DRAFT_SECOND_CHAT_ID}`,
     );
@@ -848,9 +896,6 @@ test('a background chat first shown after a worktree switch keeps its draft and 
     const scroller = window.locator(
       '[data-testid="chat-message-list-scroll"]:visible',
     );
-    await expect(
-      scroller.getByText('First seeded transcript line 48', { exact: true }),
-    ).toBeVisible({ timeout: 10_000 });
     await expect
       .poll(() => distanceFromBottom(scroller), { timeout: 10_000 })
       .toBeLessThanOrEqual(1);
@@ -870,6 +915,8 @@ test('a draft left by switching worktrees comes back when the palette opens its 
     'Go with full jitter and cap the delay at 30s. Also add a test that';
   seedBackgroundDraftChats(userDataDir);
 
+  // First launch: type, then leave through the worktree list without
+  // switching tabs.
   const { electronApp: firstApp } = await launchCanopy({ userDataDir });
   try {
     const window = await firstApp.firstWindow();
@@ -906,138 +953,6 @@ test('a draft left by switching worktrees comes back when the palette opens its 
       window.getByTestId(`panel-tab-panel-chat-${DRAFT_SECOND_CHAT_ID}`),
     ).toHaveAttribute('aria-selected', 'true');
     await expect(shownComposerOf(window)).toHaveText(draft);
-  } finally {
-    await closeCanopy(electronApp, userDataDir);
-  }
-});
-
-const STASH_CHORD = `${process.platform === 'darwin' ? 'Meta' : 'Control'}+S`;
-
-async function expectPromptStash(window, enabled) {
-  await expect
-    .poll(() =>
-      window.evaluate(
-        async () =>
-          (await window.api.experiments.getSnapshot()).experiments.find(
-            (entry) => entry.id === 'prompt-stash',
-          )?.enabled === true,
-      ),
-    )
-    .toBe(enabled);
-}
-
-async function setPromptStash(window, enabled) {
-  await window.evaluate(
-    (on) =>
-      window.api.experiments.setChoice({
-        experimentId: 'prompt-stash',
-        enabled: on,
-      }),
-    enabled,
-  );
-  await expectPromptStash(window, enabled);
-}
-
-function shownDraftOf(window) {
-  return shownComposerOf(window).evaluate((editor) => {
-    const copy = editor.cloneNode(true);
-    for (const placeholder of copy.querySelectorAll('[data-slate-placeholder]'))
-      placeholder.remove();
-    return (copy.textContent ?? '').replace(/\uFEFF/g, '').trim();
-  });
-}
-
-test('stashed drafts stay with their chat across a relaunch and come back from the stash', async () => {
-  const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-stash-'));
-  const first = 'Stashed first: retry with full jitter';
-  const second = 'Stashed second: cap the delay at 30s';
-  seedBackgroundDraftChats(userDataDir);
-
-  const { electronApp: firstApp } = await launchCanopy({ userDataDir });
-  try {
-    const window = await firstApp.firstWindow();
-    const app = new CanopyAppDriver(window);
-    await app.waitForShell({ timeout: 30_000 });
-    await app.openMainPage();
-    await worktreeRowOf(window, WORKSPACE_ID).click();
-    const firstTab = window.getByTestId(
-      `panel-tab-panel-chat-${DRAFT_FIRST_CHAT_ID}`,
-    );
-    await firstTab.click();
-    await expect(firstTab).toHaveAttribute('aria-selected', 'true');
-
-    await shownComposerOf(window).fill(first);
-    await window.keyboard.press(STASH_CHORD);
-    await expect(shownComposerOf(window)).toHaveText(first);
-    await setPromptStash(window, true);
-
-    for (const draft of [first, second]) {
-      await shownComposerOf(window).fill(draft);
-      await expect(shownComposerOf(window)).toHaveText(draft);
-      await window.keyboard.press(STASH_CHORD);
-      await expect.poll(() => shownDraftOf(window)).toBe('');
-    }
-
-    await window
-      .getByTestId(`panel-tab-panel-chat-${DRAFT_SECOND_CHAT_ID}`)
-      .click();
-    await shownComposerOf(window).click();
-    await window.keyboard.press(STASH_CHORD);
-    await expect(window.getByTestId('prompt-stash-menu')).toHaveCount(0);
-    await expect.poll(() => shownDraftOf(window)).toBe('');
-  } finally {
-    await closeCanopy(firstApp, userDataDir, { keepUserData: true });
-  }
-
-  const { electronApp } = await launchCanopy({ userDataDir });
-  try {
-    const window = await electronApp.firstWindow();
-    const app = new CanopyAppDriver(window);
-    await app.waitForShell({ timeout: 30_000 });
-    await app.openMainPage();
-    await expectPromptStash(window, true);
-    await worktreeRowOf(window, WORKSPACE_ID).click();
-    await window
-      .getByTestId(`panel-tab-panel-chat-${DRAFT_FIRST_CHAT_ID}`)
-      .click();
-    await shownComposerOf(window).click();
-
-    await window.keyboard.press(STASH_CHORD);
-    const menu = window.getByTestId('prompt-stash-menu');
-    await expect(menu).toBeVisible();
-    await expect(menu.getByTestId('prompt-stash-entry-preview')).toHaveText([
-      second,
-      first,
-    ]);
-    const firstRow = menu
-      .getByTestId('prompt-stash-row')
-      .filter({ hasText: first });
-    await firstRow.hover();
-    await firstRow.getByTestId('prompt-stash-entry-delete').click();
-    await expect(menu).toHaveCount(0);
-    await expect(shownComposerOf(window)).toBeFocused();
-    const deleted = window.getByTestId('chat-input-prompt-stash-deleted');
-    await deleted.getByRole('button', { name: 'Undo' }).click();
-    await expect(deleted).toHaveCount(0);
-    await shownComposerOf(window).click();
-    await window.keyboard.press(STASH_CHORD);
-    await expect(menu.getByTestId('prompt-stash-entry-preview')).toHaveText([
-      second,
-      first,
-    ]);
-
-    await firstRow.hover();
-    await firstRow.getByTestId('prompt-stash-entry-delete').click();
-    await expect(menu).toHaveCount(0);
-
-    await shownComposerOf(window).click();
-    await window.keyboard.press(STASH_CHORD);
-    await expect(shownComposerOf(window)).toHaveText(second);
-
-    await shownComposerOf(window).fill('');
-    await window.keyboard.press(STASH_CHORD);
-    await expect(window.getByTestId('prompt-stash-menu')).toHaveCount(0);
-    await expect.poll(() => shownDraftOf(window)).toBe('');
   } finally {
     await closeCanopy(electronApp, userDataDir);
   }

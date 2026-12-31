@@ -44,13 +44,25 @@ import {
 } from './workspace-repo-rules';
 import { worktreeCheckoutRootOfManifest } from './worktree-checkout-location';
 
+/*
+ * CAN-9912: the daemon's host for `core.workspace.repoRules.*`. The daemon
+ * owns `workspace_repo_rules` (its only writer) and the review sessions;
+ * Electron main sends all seven operations on its own session, including the
+ * session read new chats run (`compose`) and Settings' editor setup hint
+ * (`presence`), and reads no checkout or policy.
+ */
+
+// The session grants live beside the handlers, which Electron main also
+// loads, so main's route never bundles this module's store or reader.
 export {
   DAEMON_WORKSPACE_REPO_RULES_CALLER_GRANTS,
   DAEMON_WORKSPACE_REPO_RULES_PEER_GRANT,
   DAEMON_WORKSPACE_REPO_RULES_PEER_GRANTS,
 } from './workspace-repo-rules';
 
+/** Largest number of members a scan resolves, as in Electron main. */
 const MAX_SCAN_REPOS = 31;
+/** A scan's untracked listing, as Electron main bounded `ls-files`. */
 const UNTRACKED_LISTING_TIMEOUT_MS = 5_000;
 
 const UNAVAILABLE = 'The code workspace is unavailable.';
@@ -63,6 +75,11 @@ function nonEmpty(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
+/**
+ * The daemon's caller check: the peer-only marker, which core-daemon grants
+ * only to the launching desktop's proven peer, on the desktop interface.
+ * Electron main has already refused every caller but the local desktop user.
+ */
 export function isDaemonRepoRulesLocalCaller(
   caller: Pick<CanopyCallerDescriptor, 'interfaceKind' | 'grants'>,
 ): boolean {
@@ -73,15 +90,41 @@ export function isDaemonRepoRulesLocalCaller(
 }
 
 export interface DaemonRepoRuleCheckoutResolverOptions {
+  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
+  /** Whether a folder exists under a worktree's `repos/`; lstat by default. */
   readonly exists?: (path: string) => Promise<boolean>;
 }
 
+/**
+ * Resolves a request's authorized checkout roots from the trusted W5 records,
+ * as Electron main resolves them (resolveRepoRuleCheckouts): the manifest
+ * names the members and the checkout root, the worktree row names the
+ * checkout and the member folders its create recorded.
+ */
+export function createDaemonRepoRuleCheckoutResolver(
+  options: DaemonRepoRuleCheckoutResolverOptions,
+): (request: RepoRulesScanRequest) => Promise<RepoRuleCheckout[]> {
+  const resolveSession = createDaemonRepoRuleSessionResolver(options);
+  return async (request): Promise<RepoRuleCheckout[]> =>
+    (await resolveSession(request)).repos;
+}
+
+/** A request's checkouts and the folder a chat in its checkout runs in. */
 export interface DaemonRepoRuleSessionCheckouts {
   readonly repos: RepoRuleCheckout[];
+  /**
+   * The chat's working folder, as Electron main's resolveWorktreeCwd places
+   * it: the checkout, or the selected member's folder under its `repos/`.
+   * Undefined without a checkout.
+   */
   readonly cwd: string | undefined;
 }
 
+/**
+ * The resolver, also placing a chat's working folder in the checkout from
+ * the same records (CAN-9912), so a session read needs no host path.
+ */
 export function createDaemonRepoRuleSessionResolver(
   options: DaemonRepoRuleCheckoutResolverOptions,
 ): (
@@ -151,6 +194,8 @@ export function createDaemonRepoRuleSessionResolver(
     }
     if (configured.length > MAX_SCAN_REPOS)
       throw new Error('This workspace exceeds the repository scan limit.');
+    // The chat's folder (resolveWorktreeCwd): the checkout, or a selected
+    // member's own folder under its `repos/`.
     const recorded = worktree && readRecordedCheckouts(worktree.creation);
     const memberDir = (dir: string, repoId: string): Promise<string> =>
       presentMemberCheckoutDirName(configured, repoId, recorded, (dirName) =>
@@ -188,6 +233,9 @@ export function createDaemonRepoRuleSessionResolver(
       }
       return { repos, cwd };
     }
+    // Members sharing a repository share one checkout: scan each checkout
+    // once, labelled by the configured member whose folder holds it, as
+    // Electron main does.
     const reposDir = resolve(join(worktree.dir, 'repos'));
     const configuredIds = new Set(configured.map(({ id }) => id));
     const folders = new Set<string>();
@@ -209,13 +257,18 @@ export function createDaemonRepoRuleSessionResolver(
 }
 
 export interface DaemonWorkspaceRepoRulesHostOptions {
+  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
+  /** The daemon's read-only Git host, for a scan's untracked listing. */
   readonly git: Pick<GitRepositoryReader, 'read'>;
+  /** The host's folder flush (core-platform's `flushDirectory`). */
   readonly flush: (directoryPath: string) => Promise<unknown>;
+  /** The host's operating system, resolved at the platform boundary. */
   readonly os: PlatformOperatingSystem;
   readonly now?: () => number;
 }
 
+/** The daemon's policy instance: the row's writer and the review sessions. */
 export function createDaemonWorkspaceRepoRulesBinding(
   options: DaemonWorkspaceRepoRulesHostOptions,
 ): CoreWorkspaceRepoRulesBinding {
@@ -255,10 +308,17 @@ export function createDaemonWorkspaceRepoRulesBinding(
     policy,
     errorCode: repoRulesStoreErrorCode,
     compose: (params) => composeSession(policy, resolveSession, params),
+    // Settings' hint (CAN-9912), as Electron main read it: the checkouts a
+    // scan would read, file metadata only, under no policy or review.
     presence: (params) => policy.presence(params),
   };
 }
 
+/**
+ * A new chat's session block (CAN-9912), as Electron main composed it: the
+ * saved policy is read before any checkout is resolved or touched, and each
+ * checkout is labelled by its path from the chat's working folder.
+ */
 async function composeSession(
   policy: RepoRulesPolicy,
   resolveSession: ReturnType<typeof createDaemonRepoRuleSessionResolver>,
@@ -277,20 +337,21 @@ async function composeSession(
   );
 }
 
-export function createCoreWorkspaceRepoRulesHost(
+/** `core.workspace.repoRules.*` on the daemon (CAN-9912). */
+export function createCoreWorkspaceRepoRulesModule(
   options: DaemonWorkspaceRepoRulesHostOptions,
-): {
-  readonly module: RuntimeModule;
-  readonly compose: CoreWorkspaceRepoRulesBinding['compose'];
-} {
+): RuntimeModule {
   let binding: CoreWorkspaceRepoRulesBinding | undefined;
-  const bound = (): CoreWorkspaceRepoRulesBinding =>
-    (binding ??= createDaemonWorkspaceRepoRulesBinding(options));
   const { queries, instructions } = createCoreWorkspaceRepoRulesHandlers(
-    { load: () => Promise.resolve(bound()) },
+    {
+      load: () => {
+        binding ??= createDaemonWorkspaceRepoRulesBinding(options);
+        return Promise.resolve(binding);
+      },
+    },
     { isLocalCaller: isDaemonRepoRulesLocalCaller },
   );
-  const module = defineRuntimeModule({
+  return defineRuntimeModule({
     name: 'core.workspace.repoRules',
     plane: 'core',
     definitions: {
@@ -300,11 +361,4 @@ export function createCoreWorkspaceRepoRulesHost(
     },
     handlers: { queries, instructions, streams: {} },
   });
-  return { module, compose: (params) => bound().compose(params) };
-}
-
-export function createCoreWorkspaceRepoRulesModule(
-  options: DaemonWorkspaceRepoRulesHostOptions,
-): RuntimeModule {
-  return createCoreWorkspaceRepoRulesHost(options).module;
 }

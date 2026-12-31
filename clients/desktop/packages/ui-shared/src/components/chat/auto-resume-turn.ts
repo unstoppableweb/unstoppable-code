@@ -1,20 +1,11 @@
-import {
-  collectAutomaticTurns,
-  isScheduledPromptId,
-  persistedAutomaticTurns,
-  scheduledPromptIdOf,
-  type PromptOrigin,
-} from '@canopy/agent-transcript/lib/automatic-turns';
 import { isRootUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
 import { messageHasAgentActivity } from '@canopy/agent-transcript/lib/message-agent-activity';
 import type { PersistedChatMessage } from '@canopy/agent-transcript';
 import {
   readChatAutoResume,
-  readChatWatcherFired,
   type AutoResumeMetadata,
   type RemoteControlChatMessage,
 } from '@canopy/protocol/remote-control/shell';
-import { hasSteeringChatPart } from './SteeringTitle';
 
 interface TurnProjection<Message> {
   readonly root: (message: Message) => boolean;
@@ -135,63 +126,6 @@ export function outputlessProjectedAutoResumes(
       );
     },
   });
-}
-
-export function automaticPersistedResumes(
-  messages: readonly PersistedChatMessage[],
-): ReadonlySet<string> {
-  return persistedAutomaticTurns(messages).resumes;
-}
-
-function namesAutomation(message: RemoteControlChatMessage): boolean {
-  return (
-    message.parts?.some(
-      ({ kind, data }) =>
-        kind === 'automation_start' &&
-        typeof data === 'object' &&
-        data !== null &&
-        'activityName' in data &&
-        !!data.activityName,
-    ) === true
-  );
-}
-
-export function automaticProjectedResumes(
-  messages: readonly RemoteControlChatMessage[],
-): ReadonlySet<string> {
-  const scheduled = new Set(
-    messages.flatMap(
-      (message) =>
-        scheduledPromptIdOf({
-          id: message.messageId,
-          named: namesAutomation(message),
-        }) ?? [],
-    ),
-  );
-  return collectAutomaticTurns(
-    messages.flatMap((message): PromptOrigin[] => {
-      const { messageId: id } = message;
-      const joinsTurn = hasSteeringChatPart(message.parts);
-      if (
-        message.role !== 'user' ||
-        (message.continuesTurn === true && !joinsTurn)
-      )
-        return [];
-      const resume = readChatAutoResume(message);
-      return [
-        {
-          id,
-          joinsTurn,
-          automatic:
-            message.agentSent !== undefined ||
-            readChatWatcherFired(message) !== undefined ||
-            isScheduledPromptId(id) ||
-            scheduled.has(id),
-          ...(resume && { resume: { of: resume.resumesUserMessageId } }),
-        },
-      ];
-    }),
-  ).resumes;
 }
 
 export function autoResumeIsMarkerOnly(

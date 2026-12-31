@@ -1,3 +1,12 @@
+/*
+ * Electron main's answer to the Claude session's host port (CAN-9909, Lane 3
+ * PR 4b): `ClaudeRuntimeHostPort.session`, which the session in
+ * `@canopy/desktop-shared/node/agent/providers/claude/claude-session` reaches
+ * through its `./session-host` bridge. Every member forwards at call time to
+ * the main service the session imported before the move, so the session runs
+ * exactly as before, in main's process. Built by
+ * `createDesktopClaudeRuntimeHostPort`.
+ */
 import type {
   ClaudeSessionHostBillingPort,
   ClaudeSessionHostObservabilityPort,
@@ -16,6 +25,7 @@ import {
 import { secretFileReadRedirect } from '../agent-secrets/secret-files';
 import {
   detectAiCreditsNoBillingSource,
+  markProviderQuotaReached,
   startQuotaObservation,
 } from '../agents/ai-credits-quota-state';
 import {
@@ -27,21 +37,17 @@ import {
   getAiCreditsRoutingContext,
   hasUserSuppliedProviderCredential,
   isAiCreditsChosenOverAccountProxy,
+  markOrgGatewayCredentialRejected,
   resolveAiCreditsRoutingDecision,
   resolveOrgGatewayCredential,
   resolveSessionAiCreditsAttribution,
   routingAttemptOf,
 } from '../agents/ai-credits-routing';
-import {
-  limitIsOfAnotherLogin,
-  markLimitReachedIn,
-} from '../agents/claude-limit-login';
 import { recordHostedClaudeProcessDiagnostic } from '../agents/claude-process-diagnostics';
 import {
   spawnClaudeCodeProcessOffMain,
   withholdClaudeProcessStdoutCreditUntil,
 } from '../agents/claude-process-host-runner';
-import { assertBotSessionPays } from '../agents/bot-session-payer';
 import { managedDelegationEnabled } from '../agents/delegation/gate';
 import { SkillUsageTracker } from '../agents/skill-usage-tracker';
 import {
@@ -49,13 +55,7 @@ import {
   resolveSessionWorkOwner,
 } from '../agents/work-owner';
 import { ambientTurnClaudeToolRefusal } from '../app-advisor/ambient-turn-policy';
-import {
-  botModeToolRefusal,
-  CANOPY_CLAUDE_TOOL_NAMES,
-} from '../app-advisor/bot-mode-gate';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
-import { BotToolCheckParamsSchema } from '@canopy/protocol/canopy-core';
-import { BOT_MODE_CHECK_FAILED_MESSAGE } from '@canopy/desktop-shared/node/approvals/bot-mode-call';
+import { botModeToolRefusal } from '../app-advisor/bot-mode-gate';
 import {
   isProviderNativelyAuthenticated,
   isProviderNativelyAuthenticatedBeforeRefusal,
@@ -71,25 +71,25 @@ import {
 import { addSessionSlashCommands } from '../ipc/worktree-discovery';
 import { recordChatEventDropped } from '../lib/chat-event-drop-diagnostics';
 import { readChatTabsFile } from '../lib/chat-tabs-reader';
-import { readClaudeCodeGraphToolAnswer } from '@canopy/execution-engine/node/claude/code-graph-orientation';
+import {
+  beginClaudeCodeGraphToolCall,
+  isClaudeCodeGraphOrientationCurrent,
+  readClaudeCodeGraphToolAnswer,
+  recordClaudeCodeGraphOrientation,
+} from '../lib/claude-code-graph-orientation';
 import {
   CLAUDE_CODE_GRAPH_STEERING_CONTEXT,
+  buildClaudeCodeGraphPreToolUseContext,
   isClaudeCodeGraphBuildToolName,
   isClaudeCodeGraphPostToolUse,
   isClaudeCodeGraphToolName,
-} from '@canopy/execution-engine/node/claude/code-graph-search-steering';
-import {
-  claudeCodeGraphOrientation,
   loadConfiguredClaudeCodeGraphSourceExtensions,
-} from '../lib/claude-code-graph';
+} from '../lib/claude-code-graph-steering';
 import { isCodeGraphAvailableForWorkspace } from '../lib/code-graph-availability';
 import { buildCodeGraphAvailabilityPrompt } from '../lib/code-graph-availability-prompt';
 import { createE2eClaudeQueryWithPrelude } from '../lib/e2e-claude-query-prelude';
 import { getMockLlmOrigin } from '../lib/e2e-mock-control-plane';
-import {
-  logMainProcessError,
-  logMainProcessWarn,
-} from '../lib/main-process-logging';
+import { logMainProcessError } from '../lib/main-process-logging';
 import {
   checkModelGatewayRoute,
   getCurrentModelGatewayIndex,
@@ -118,17 +118,15 @@ import { bindInMemoryAttachments } from '../pipeline-editor/workflow-turn-attach
 import { resolveEffectiveChatPluginContext } from '../plugins/global-plugin-overlay';
 import { loadCachedInventory } from '../plugins/invocable-inventory-service';
 import { normalizeInvocationToken } from '../plugins/invocation-prefix-normalizer';
-import {
-  resolveClaudeSessionPlugins,
-  type ClaudeSessionPluginsOptions,
-} from '../plugins/claude-session-plugins';
+import { resolvePlugins } from '../plugins/plugin-resolver';
 import { getAttentionTracker } from '../services/attention-tracker';
 import { commitPendingPlanExit } from '../services/chat-state-plan-exit';
 
+// Main's own shapes for the slots the Claude session only passes through.
 declare module '@canopy/desktop-shared/node/agent/providers/claude/session-host-port' {
   interface ClaudeSessionHostExtensionRegistry {
     chatEventDrop: Parameters<typeof recordChatEventDropped>[0];
-    resolvePluginsOptions: ClaudeSessionPluginsOptions;
+    resolvePluginsOptions: NonNullable<Parameters<typeof resolvePlugins>[4]>;
     mcpHttpProxyService: ReturnType<typeof getMcpHttpProxyService>;
     ledgerChatToolsOptions: Parameters<typeof openLedgerChatTools>[0];
     workflowTurnAttachments: Parameters<typeof bindInMemoryAttachments>[0];
@@ -141,11 +139,8 @@ function createBilling(): ClaudeSessionHostBillingPort {
     buildClaudeProxyEnv: (...args) => buildClaudeProxyEnv(...args),
     buildBrokeredOrgGatewayClaudeEnv: (...args) =>
       buildBrokeredOrgGatewayClaudeEnv(...args),
-    resolveSessionAiCreditsAttribution: async (session) =>
-      assertBotSessionPays(
-        session,
-        await resolveSessionAiCreditsAttribution(session),
-      ),
+    resolveSessionAiCreditsAttribution: (...args) =>
+      resolveSessionAiCreditsAttribution(...args),
     emitAiCreditsRoutingStatus: (...args) =>
       emitAiCreditsRoutingStatus(...args),
     emitAiCreditsUsageLimitReached: (...args) =>
@@ -158,38 +153,20 @@ function createBilling(): ClaudeSessionHostBillingPort {
       hasUserSuppliedProviderCredential(...args),
     isAiCreditsChosenOverAccountProxy: (...args) =>
       isAiCreditsChosenOverAccountProxy(...args),
-    resolveAiCreditsRoutingDecision: (
-      stored,
-      provider,
-      signedIn,
-      override,
-      workspaceId,
-    ) =>
-      resolveAiCreditsRoutingDecision(
-        stored,
-        provider,
-        signedIn,
-        override,
-        undefined,
-        limitIsOfAnotherLogin(provider, workspaceId),
-      ),
+    resolveAiCreditsRoutingDecision: (...args) =>
+      resolveAiCreditsRoutingDecision(...args),
     routingAttemptOf: (...args) => routingAttemptOf(...args),
     resolveOrgGatewayCredential: (...args) =>
       resolveOrgGatewayCredential(...args),
+    markOrgGatewayCredentialRejected: (...args) =>
+      markOrgGatewayCredentialRejected(...args),
     checkModelGatewayRoute: (...args) => checkModelGatewayRoute(...args),
     getCurrentModelGatewayIndex: () => getCurrentModelGatewayIndex(),
     getMockLlmOrigin: () => getMockLlmOrigin(),
     detectAiCreditsNoBillingSource: (...args) =>
       detectAiCreditsNoBillingSource(...args),
     startQuotaObservation: (...args) => startQuotaObservation(...args),
-    markProviderQuotaReached: (provider, resetsAt, observation, workspaceId) =>
-      void markLimitReachedIn(
-        workspaceId,
-        'agent',
-        provider,
-        resetsAt,
-        observation,
-      ),
+    markProviderQuotaReached: (...args) => markProviderQuotaReached(...args),
     isProviderNativelyAuthenticated: (...args) =>
       isProviderNativelyAuthenticated(...args),
     isProviderNativelyAuthenticatedBeforeRefusal: (...args) =>
@@ -198,10 +175,8 @@ function createBilling(): ClaudeSessionHostBillingPort {
       isProviderNativelyAuthenticatedForRouting(...args),
     refreshProviderAuthAfterNativeFailure: (...args) =>
       refreshProviderAuthAfterNativeFailure(...args),
-    peekProviderAccountIdentity: (provider, workspaceId) =>
-      limitIsOfAnotherLogin(provider, workspaceId)
-        ? null
-        : peekProviderAccountIdentity(provider),
+    peekProviderAccountIdentity: (...args) =>
+      peekProviderAccountIdentity(...args),
     resolveAccountProxySessionRoute: (...args) =>
       resolveAccountProxySessionRoute(...args),
     watchAccountProxySwitches: (sessionId, emit) =>
@@ -232,49 +207,18 @@ function createObservability(): ClaudeSessionHostObservabilityPort {
   };
 }
 
-const botToolRefusal: ClaudeSessionHostToolsPort['botModeToolRefusal'] = (
-  chat,
-  toolName,
-  toolInput,
-) => {
-  if (!isBotProjectId(chat.projectId) || CANOPY_CLAUDE_TOOL_NAMES.has(toolName))
-    return botModeToolRefusal(chat, toolName, toolInput);
-  return (async () => {
-    try {
-      const { projectId, worktreeId, chatId } = chat;
-      const params = BotToolCheckParamsSchema.parse({
-        chat: { projectId, worktreeId, chatId },
-        toolName,
-        toolInput,
-        toolUseId: chat.toolUseId || null,
-      });
-      const { checkBotToolInDaemon } = await import('../lib/daemon-bots-route');
-      return await checkBotToolInDaemon(params);
-    } catch (error) {
-      logMainProcessWarn(
-        '[bots] Bot tool check failed closed: check_threw',
-        error instanceof Error ? error.name : typeof error,
-      );
-      return BOT_MODE_CHECK_FAILED_MESSAGE;
-    }
-  })();
-};
-
 function createTools(): ClaudeSessionHostToolsPort {
   return {
     resolvePlugins: (selections, projectId, worktreeId, chatId, options) =>
-      resolveClaudeSessionPlugins(
-        selections,
-        projectId,
-        worktreeId,
-        chatId,
-        options,
-      ),
-    resolveEffectiveChatPluginContext: (selections, target, overlay) =>
-      resolveEffectiveChatPluginContext(selections, target, overlay, 'claude'),
-    loadCachedInventory: (...args) => loadCachedInventory(...args),
+      resolvePlugins(selections, projectId, worktreeId, chatId, options),
+    resolveEffectiveChatPluginContext: (...args) =>
+      resolveEffectiveChatPluginContext(...args),
+    loadCachedInventory: () => loadCachedInventory(),
     normalizeInvocationToken: (...args) => normalizeInvocationToken(...args),
     createSkillUsageTracker: (origin) => new SkillUsageTracker(origin),
+    // The real service, not a wrapper: the session also hands it to
+    // `resolvePlugins`. Its route parameter is main's `CanopyWorktreeSessionRoute`,
+    // which the session builds in full; the port names the keys main requires.
     getMcpHttpProxyService: () => getMcpHttpProxyService(),
     rejectAllPendingMcpRequestsForSession: (sessionKey) =>
       rejectAllForSession(sessionKey),
@@ -282,9 +226,10 @@ function createTools(): ClaudeSessionHostToolsPort {
     openLedgerChatTools: (options) => openLedgerChatTools(options),
     ambientTurnClaudeToolRefusal: (...args) =>
       ambientTurnClaudeToolRefusal(...args),
-    botModeToolRefusal: (chat, toolName, toolInput) =>
-      botToolRefusal(chat, toolName, toolInput),
+    botModeToolRefusal: (...args) => botModeToolRefusal(...args),
     managedDelegationEnabled: (...args) => managedDelegationEnabled(...args),
+    // Loaded on first use, as the session did, to keep the delegation
+    // service's import cycle out of main's startup.
     createManagedDelegationSession: async (options) => {
       const { createManagedDelegationSession } =
         await import('../agents/delegation/service');
@@ -303,20 +248,20 @@ function createWorkspace(): ClaudeSessionHostWorkspacePort {
       get steeringContext(): string {
         return CLAUDE_CODE_GRAPH_STEERING_CONTEXT;
       },
-      steerToolUse: (...args) =>
-        claudeCodeGraphOrientation.steerToolUse(...args),
+      buildPreToolUseContext: (input) =>
+        buildClaudeCodeGraphPreToolUseContext(input),
       isBuildToolName: (toolName) => isClaudeCodeGraphBuildToolName(toolName),
       isPostToolUse: (hookEventName, toolName) =>
         isClaudeCodeGraphPostToolUse(hookEventName, toolName),
       isToolName: (toolName) => isClaudeCodeGraphToolName(toolName),
       loadConfiguredSourceExtensions: (scope) =>
         loadConfiguredClaudeCodeGraphSourceExtensions(scope),
-      beginToolCall: (...args) =>
-        claudeCodeGraphOrientation.beginToolCall(...args),
+      beginToolCall: (...args) => beginClaudeCodeGraphToolCall(...args),
+      isOrientationCurrent: (scope) =>
+        isClaudeCodeGraphOrientationCurrent(scope),
       readToolAnswer: (toolResponse) =>
         readClaudeCodeGraphToolAnswer(toolResponse),
-      recordOrientation: (...args) =>
-        claudeCodeGraphOrientation.recordOrientation(...args),
+      recordOrientation: (...args) => recordClaudeCodeGraphOrientation(...args),
     }),
     buildPlanFileSystemInstruction: (...args) =>
       buildPlanFileSystemInstruction(...args),
@@ -349,10 +294,14 @@ function createProcess(): ClaudeSessionHostProcessPort {
       withholdClaudeProcessStdoutCreditUntil(...args),
     recordHostedClaudeProcessDiagnostic: (...args) =>
       recordHostedClaudeProcessDiagnostic(...args),
+    // `__CANOPY_E2E__` is a build-time constant: production builds fold this
+    // to the plain query and drop the E2E prelude module, as the session did.
     createE2eClaudeQueryWithPrelude: (input) =>
       __CANOPY_E2E__
         ? createE2eClaudeQueryWithPrelude(input)
         : input.createQuery(input.prompt),
+    // Loaded on first use, as the session did: both modules sit on the
+    // preferences IPC graph.
     admitClaudeSessionMods: async (
       claudeConfigDir,
       sessionId,

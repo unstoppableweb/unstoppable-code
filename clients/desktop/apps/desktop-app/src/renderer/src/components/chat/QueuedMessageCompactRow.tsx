@@ -18,10 +18,7 @@ import {
   type QueuedMessageReorderProps,
 } from '@canopy/ui-shared/components';
 import { ArrowUpIcon } from '@canopy/ui-shared/icons/AppIcons';
-import {
-  queuedMessageRetryBlock,
-  type QueuedMessageForceKind,
-} from '@canopy/ui-shared/lib/queued-message-force';
+import type { QueuedMessageForceKind } from '@canopy/ui-shared/lib';
 import type { SettingsHeldChange } from '@canopy/desktop-shared/types';
 import { useImagePreviews } from '@/hooks/useSentAttachments';
 import {
@@ -34,6 +31,12 @@ import { QueuedMessageEditFailureBanner } from './QueuedMessageEditFailureBanner
 
 const NO_PATHS: readonly string[] = [];
 
+/**
+ * The queued message's attachments for the row: images with their preview,
+ * videos with their first frame (an empty tile where the OS draws none), and
+ * every other file by name. An
+ * image whose preview does not come back as an image shows as a file.
+ */
 function useQueuedAttachments(
   attachmentPaths: readonly string[] | undefined,
 ): QueuedMessageAttachment[] {
@@ -62,6 +65,8 @@ function useQueuedAttachments(
         const preview = previews.get(path);
         if (PREVIEWABLE_IMAGE_FILENAME.test(path) && preview !== null)
           return { key: path, kind: 'image', name, src: preview ?? null };
+        // The row's own file glyph, in its quiet ink: type icons such as the
+        // PDF mark lose their contrast on the dark card.
         return { key: path, kind: 'file', name };
       }),
     [frames, paths, previews],
@@ -76,15 +81,27 @@ interface QueuedMessageCompactRowProps {
   readonly forceKind?: QueuedMessageForceKind;
   readonly onSteer?: (index: number) => void;
   readonly steeringSupported?: boolean;
+  /** Settings that wait for live background work; see `QueuedMessageRow`. */
   readonly settingsHeld?: readonly SettingsHeldChange[];
   readonly onEdit?: (index: number, message: QueuedChatMessage) => void;
   readonly canForce?: boolean;
+  /** Another queued message is open in the editor. */
   readonly anyEditing?: boolean;
   readonly reorder?: QueuedMessageReorderProps;
+  /**
+   * `drawer`: a row of the composer work drawer's Queued tab, with Interrupt
+   * as the arrow-up icon button.
+   */
   readonly surface?: 'tray' | 'drawer';
+  /** This desktop controls the computer holding the row (CAN-7947). */
   readonly heldOn?: QueuedMessageHeldOn;
 }
 
+/**
+ * The desktop host of the shared {@link QueuedMessageRow}: it maps a queued
+ * chat message and the queue's handlers onto the row, with the same
+ * eligibility the transcript bubble uses.
+ */
 export const QueuedMessageCompactRow = memo(function QueuedMessageCompactRow({
   message,
   index,
@@ -101,6 +118,7 @@ export const QueuedMessageCompactRow = memo(function QueuedMessageCompactRow({
   surface = 'tray',
   heldOn,
 }: QueuedMessageCompactRowProps): JSX.Element {
+  // Only the computer holding the row can send it (CAN-7947).
   const heldElsewhere = queuedMessageHeldElsewhereReason(
     message.waitingReason,
     heldOn,
@@ -109,11 +127,15 @@ export const QueuedMessageCompactRow = memo(function QueuedMessageCompactRow({
   const receivingContext = useAgentSentReceivingContext();
   const attachments = useQueuedAttachments(message.attachmentPaths);
   const agentSent = message.agentSent ?? message.dispatchOptions?.agentSent;
+  // Host-mirror rows carry the marker directly; renderer-local rows carry it
+  // inside their queued dispatch options.
   const watcherFired =
     message.watcherFired ?? message.dispatchOptions?.watcherFired;
   const text = message.text.startsWith(`${SUBAGENT_REFERENCE_PREFIX} `)
     ? splitSubagentReference(message.text).body
     : message.text;
+  // Until the host queues the message its actions wait; the row shows them
+  // disabled, with the reason, rather than hiding Edit message.
   const sending = message.pendingSend === true;
   const canEdit =
     !message.editLocked &&
@@ -135,7 +157,9 @@ export const QueuedMessageCompactRow = memo(function QueuedMessageCompactRow({
         layout="inline"
       />
     ) : undefined);
-  const retryBlock = queuedMessageRetryBlock(message);
+  // Steer and Send now stay on the row whenever the chat offers them; when
+  // they can't run now they wait, disabled, and say why. A row the host
+  // locks (behind a turn its worktree's setup holds) waits for that step.
   const waitReason = sending
     ? QUEUED_MESSAGE_SENDING_TOOLTIP
     : anyEditing
@@ -149,6 +173,8 @@ export const QueuedMessageCompactRow = memo(function QueuedMessageCompactRow({
     !anyEditing &&
     !sending &&
     message.steerBlockedByCapabilityChange === true;
+  // On a chat that can steer, a row the host doesn't mark steerable yet
+  // (the agent is between steps) waits for the current step.
   const steerUnavailableReason =
     steeringSupported && !steerReady && !capabilityChange
       ? (waitReason ?? QUEUED_MESSAGE_BUSY_TOOLTIP)
@@ -184,7 +210,7 @@ export const QueuedMessageCompactRow = memo(function QueuedMessageCompactRow({
         steerBlockedByCapabilityChange={capabilityChange}
         settingsHeld={settingsHeld}
         onInterrupt={
-          interruptReady && retryBlock === undefined
+          interruptReady && message.retryBlockedReason === undefined
             ? (): void => onForce?.(index)
             : undefined
         }
@@ -197,7 +223,7 @@ export const QueuedMessageCompactRow = memo(function QueuedMessageCompactRow({
         }
         sendBlockedReason={
           canForce && !anyEditing && !message.editLocked
-            ? retryBlock
+            ? message.retryBlockedReason
             : undefined
         }
         onDelete={onClear ? (): void => onClear(index) : undefined}

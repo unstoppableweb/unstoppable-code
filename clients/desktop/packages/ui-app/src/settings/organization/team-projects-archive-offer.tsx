@@ -7,11 +7,22 @@ import { useSettingsErrorCopy, type SettingsFailure } from '../errors';
 import { PROJECTS_ERROR_SCOPE } from './team-projects-create-dialog';
 import { MaskedNameList } from './settings/shared-connection-display';
 
+/**
+ * What an archive offers to disconnect (CAN-6253): the organization's shared
+ * connections the archived project used that no active project uses now.
+ */
 export interface ArchiveDisconnectOffer {
   readonly projectName: string;
   readonly connections: readonly { id: string; name: string }[];
 }
 
+/**
+ * Asks the owner or admin who archived a project whether to disconnect the
+ * shared connections only it used. Disconnecting keeps each connection and
+ * the projects' setups, so restoring the project and reconnecting brings it
+ * back; declining changes nothing (the archived project can't use them
+ * either way).
+ */
 export function ArchiveDisconnectDialog({
   organizationId,
   offer,
@@ -27,6 +38,7 @@ export function ArchiveDisconnectDialog({
   const errorCopy = useSettingsErrorCopy(PROJECTS_ERROR_SCOPE);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<SettingsFailure | null>(null);
+  /** Connections still to disconnect: a retry skips those already done. */
   const [remaining, setRemaining] = useState(offer.connections);
   const several = offer.connections.length > 1;
 

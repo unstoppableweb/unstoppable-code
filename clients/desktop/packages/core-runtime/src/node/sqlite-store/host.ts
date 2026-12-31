@@ -5,7 +5,6 @@ import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import { STORAGE_OWNERSHIP } from '../../storage/storage-ownership.generated';
 import {
   evaluateAdmittedWriter,
-  evaluateDaemonStorageWrite,
   type StorageOwnershipRow,
   type StorageWriterPrincipal,
 } from '../../storage/writer-authority';
@@ -58,6 +57,7 @@ export interface SqliteStoreHostOptions {
   readonly maxQueuedCalls?: number;
   readonly maxOpenDatabases?: number;
   readonly idleCloseMs?: number;
+  /** An idle worker always stops after idleStopMs milliseconds. */
   readonly idleStopMs?: number;
   readonly receiptRetentionMs?: number;
   readonly restartLimit?: number;
@@ -288,7 +288,6 @@ class Session {
     private readonly config: Settings,
     private readonly ref: RegisteredDatabase,
     private readonly pump: () => void,
-    private readonly refuseStart: (error: SqliteStoreError) => void,
     private readonly onExit: (clean: boolean) => void,
   ) {
     this.worker = new Worker(config.workerEntry, {
@@ -477,12 +476,6 @@ class Session {
       return;
     }
     if (!this.ready) {
-      if (value.type === 'startFailed') {
-        this.retire();
-        this.refuseStart(fromPortableSqliteStoreError(value.error));
-        this.terminate();
-        return;
-      }
       if (value.type !== 'ready') return this.fail();
       clearTimeout(this.timer);
       this.ready = true;
@@ -732,18 +725,13 @@ class KeyQueue {
     }
     this.reserve();
     try {
-      let refused = false;
       const session = new Session(
         this.config,
         this.ref,
         (): void => this.pump(),
-        (error): void => {
-          refused = true;
-          this.rejectQueued(error);
-        },
         (clean): void => {
           if (this.session !== session) return;
-          if (!clean && !refused) this.failures.push(monotonicNow());
+          if (!clean) this.failures.push(monotonicNow());
           this.session = undefined;
           this.pump();
         },
@@ -760,28 +748,20 @@ export function createSqliteStoreHost(
   options: SqliteStoreHostOptions,
 ): SqliteStoreHost {
   const { store, writer, ownership = STORAGE_OWNERSHIP } = options;
-  const allowed = evaluateAdmittedWriter(
+  const decision = evaluateAdmittedWriter(
     store.namespaceId,
     writer,
     options.module,
     ownership,
     options.platform,
-  ).allowed;
-  const row: StorageOwnershipRow | undefined = ownership.find(
-    (candidate) => candidate.id === store.namespaceId,
   );
-  const soleWriter =
-    allowed &&
-    row !== undefined &&
-    row.currentWriters.every((principal) => principal === writer) &&
-    !row.transitionalWriters?.some((principal) => principal !== writer) &&
-    (writer === 'daemon' ||
-      !evaluateDaemonStorageWrite(
-        store.namespaceId,
-        ownership,
-        options.platform,
-      ).allowed);
-  const config = settingsFor(options, soleWriter);
+  const row = ownership.find((entry) => entry.id === store.namespaceId);
+  const config = settingsFor(
+    options,
+    decision.allowed &&
+      row?.currentWriters.length === 1 &&
+      row.currentWriters[0] === writer,
+  );
   const methods = new Map(Object.entries(store.methods));
   const queues = new Map<string, KeyQueue>();
   let starts = 0;
@@ -802,7 +782,7 @@ export function createSqliteStoreHost(
     writeOptions?: SqliteStoreWriteOptions,
   ): Promise<unknown> {
     const ref = registeredDatabase(host, key);
-    if (!allowed) throw new SqliteStoreError('STORE_WRITE_REFUSED');
+    if (!decision.allowed) throw new SqliteStoreError('STORE_WRITE_REFUSED');
     let queue = queues.get(key);
     if (!queue) {
       queue = new KeyQueue(config, ref, reserve);

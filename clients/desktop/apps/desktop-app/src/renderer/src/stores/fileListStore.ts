@@ -19,51 +19,81 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { workspaceFileSourceFor } from '@/lib/files/workspace-file-source';
 
+/**
+ * Cache entry for a full-worktree file index. Mention search is keyed by
+ * `${projectId}/${worktreeId}`; explorer search uses the suffixed key returned
+ * by {@link getFileTreeIndexCacheKey} so its inclusive results cannot leak
+ * into Cmd+P or `@` mentions.
+ */
 interface CachedIndexEntry {
   data: FileIndexResponse;
   fetchedAt: number;
 }
 
+/**
+ * Cache entry for the lazy file-tree explorer's root descriptors. Keyed by
+ * `${projectId}/${worktreeId}`.
+ */
 interface CachedRootsEntry {
   data: FileTreeRootsResponse;
   fetchedAt: number;
 }
 
+/**
+ * Cache entry for a single directory's immediate children in the lazy file
+ * tree. Keyed by `${projectId}/${worktreeId}::${repoId}::${relativeDir}`.
+ */
 interface CachedDirectoryEntry {
   data: FileTreeDirectoryResponse;
   fetchedAt: number;
 }
 
+/**
+ * Why a folder's children could not load. `reason` is the web core's own for
+ * a cloud chat's sandbox: asleep, or a wake it could not fund.
+ */
 export interface FileTreeLoadError {
   readonly message: string;
   readonly reason?: 'sandbox_sleeping' | 'insufficient_credits';
   readonly cloudCode?: string;
 }
 
+/** A cloud chat's sandbox that could not serve its files, as the web core said. */
 export interface FileTreeSandboxNotAwake {
   readonly code: CloudSandboxNotAwakeCode;
   readonly wakeAllowed: boolean;
 }
 
 interface FileListState {
+  // Full-worktree indexes for mention search and explorer search. Purpose-
+  // specific cache keys keep their different exclusion semantics isolated.
   indexCache: Record<string, CachedIndexEntry>;
   indexErrors: Record<string, string>;
   indexLoading: Set<string>;
   indexVersions: Record<string, number>;
 
+  // Explorer roots.
   rootsCache: Record<string, CachedRootsEntry>;
   rootsErrors: Record<string, string>;
   rootsLoading: Set<string>;
   rootsVersions: Record<string, number>;
 
+  // Explorer directory listings.
   directoryCache: Record<string, CachedDirectoryEntry>;
   directoryErrors: Record<string, FileTreeLoadError>;
   directoryLoading: Set<string>;
   directoryVersions: Record<string, number>;
 
+  // A cloud scope whose sandbox refused its files because it is not awake,
+  // by worktree key. Every folder and the explorer search share it.
   sandboxNotAwake: Record<string, FileTreeSandboxNotAwake>;
 
+  // Explorer UI state. The standalone tree uses the worktree key; embedded
+  // trees append their owning file-tab scope so surfaces never share state.
   fileTreeExpandedPaths: Record<string, Set<string>>;
+  // Explorer scroll offset, retained across remounts (navigation, panel
+  // collapse/expand, worktree switches) so the tree returns to where the user
+  // left it. Keyed by the same per-surface UI key as expansion state.
   fileTreeScrollPositions: Record<string, number>;
 
   fetchFileIndex: (projectId: string, worktreeId: string) => Promise<void>;
@@ -93,12 +123,23 @@ interface FileListState {
     scrollTop: number,
     uiStateScope?: string,
   ) => void;
+  /**
+   * Drops deleted entries from their folder's cached listing, and the
+   * listings below them, before any refresh. A listing that still shows one
+   * within {@link DELETED_ENTRY_TOMBSTONE_MS} keeps it out.
+   */
   removeFileTreeEntries: (
     projectId: string,
     worktreeId: string,
     repoId: string,
     relativePaths: readonly string[],
   ) => void;
+  /**
+   * Lets listings show deleted paths again on evidence newer than the delete:
+   * `entries` the explorer just created or moved something to (and the
+   * folders above them), or every delete made before `deletedBefore`, a
+   * {@link fileTreeSequenceNow} taken when a turn that has since ended began.
+   */
   retireFileTreeTombstones: (
     projectId: string,
     worktreeId: string,
@@ -111,6 +152,7 @@ interface FileListState {
         }
       | { readonly deletedBefore: number },
   ) => void;
+  /** Forgets that a cloud scope's sandbox was asleep, and its folders' sleeping errors. */
   clearSandboxNotAwake: (projectId: string, worktreeId: string) => void;
   markFileTreeStale: (projectId: string, worktreeId: string) => void;
   invalidate: (projectId: string, worktreeId: string) => void;
@@ -151,13 +193,25 @@ export function getDirectoryCacheKey(
   return `${getWorktreeCacheKey(projectId, worktreeId)}::${repoId}::${relativeDir}`;
 }
 
+/** How long a deleted entry stays out of listings that still show it. */
 export const DELETED_ENTRY_TOMBSTONE_MS = 60_000;
 
+/** A deleted entry kept out of listings: when it expires, and when it was made. */
 interface DeletedEntryTombstone {
   readonly expiresAt: number;
+  /** {@link fileTreeSequenceNow} when the delete landed. */
   readonly deletedAt: number;
 }
 
+/**
+ * Deleted entries a listing must not bring back, by their folder's cache key
+ * then path. It ends on evidence newer than the delete: a listing without the
+ * path, a listing from this computer requested after the delete, the
+ * explorer creating or moving something to the path, or a turn that started
+ * after the delete ending ({@link FileListState.retireFileTreeTombstones}).
+ * A cloud listing that still shows the path proves nothing on its own: the
+ * web core's listings lag a delete.
+ */
 const deletedEntryTombstones = new Map<
   string,
   Map<string, DeletedEntryTombstone>
@@ -165,6 +219,7 @@ const deletedEntryTombstones = new Map<
 
 let fileTreeSequence = 0;
 
+/** A point in the explorer's own order of deletes, reads and turns. */
 export function fileTreeSequenceNow(): number {
   fileTreeSequence += 1;
   return fileTreeSequence;
@@ -175,6 +230,11 @@ function parentRelativePath(relativePath: string): string {
   return slash === -1 ? '' : relativePath.slice(0, slash);
 }
 
+/**
+ * Drops tombstoned entries from a fresh listing and ends the tombstones it no
+ * longer needs. `authoritativeAfter` is set for a listing from this computer:
+ * it reads the disk, so it is the truth about every delete before it.
+ */
 function withoutDeletedEntries(
   key: string,
   incoming: FileTreeDirectoryResponse,
@@ -204,6 +264,7 @@ function withoutDeletedEntries(
   };
 }
 
+/** The directory listing state a delete rewrites. */
 interface DirectoryListings {
   directoryCache: Record<string, CachedDirectoryEntry>;
   directoryErrors: Record<string, FileTreeLoadError>;
@@ -211,6 +272,7 @@ interface DirectoryListings {
   directoryLoading: Set<string>;
 }
 
+/** Removes `relativePath` from the cached listing under `parentKey`, in place. */
 function dropFromParentListing(
   directoryCache: Record<string, CachedDirectoryEntry>,
   parentKey: string,
@@ -225,6 +287,10 @@ function dropFromParentListing(
   directoryCache[parentKey] = { ...parent, data: { ...parent.data, entries } };
 }
 
+/**
+ * Forgets a deleted folder's own listing and every listing below it, in
+ * place; a listing of them still in flight is discarded.
+ */
 function forgetListingsUnder(
   listings: DirectoryListings,
   ownKey: string,
@@ -242,6 +308,11 @@ function forgetListingsUnder(
     listings.directoryLoading.delete(key);
 }
 
+/**
+ * `errors` without the scope's `sandbox_sleeping` folder errors: once any read
+ * of the scope succeeds, the sandbox is awake, and a folder that failed while
+ * it slept (collapsed, say) must load again when it is shown.
+ */
 function withoutSleepingErrors(
   errors: Record<string, FileTreeLoadError>,
   worktreeKey: string,
@@ -277,12 +348,14 @@ function loadErrorOf(error: unknown, fallback: string): FileTreeLoadError {
   return { message: error instanceof Error ? error.message : fallback };
 }
 
+/** The not-awake sandbox a failed read names, or null for any other failure. */
 function sandboxNotAwakeOf(error: unknown): FileTreeSandboxNotAwake | null {
   return error instanceof CoreCoworkRequestError
     ? cloudSandboxNotAwakeFromDetails(error.payload.details)
     : null;
 }
 
+/** `record` with `key` set to the not-awake sandbox `error` names, or left out. */
 function withSandboxNotAwake(
   record: Record<string, FileTreeSandboxNotAwake>,
   key: string,
@@ -350,6 +423,11 @@ function sameFileTreeEntry(left: FileTreeEntry, right: FileTreeEntry): boolean {
   );
 }
 
+/**
+ * Reuse unchanged list items by stable path identity. An identical response
+ * keeps the whole array reference; additions/removals allocate one shallow
+ * list while preserving every unaffected item for memoized tree rows.
+ */
 function reconcileItems<T>(
   previous: T[],
   incoming: T[],
@@ -395,7 +473,11 @@ function reconcileDirectoryResponse(
   return entries === previous.entries ? previous : { entries };
 }
 
+// Root descriptors are shared by every file-tree surface in a worktree. Keep
+// overlapping consumers on the same request so an earlier waiter cannot be
+// invalidated by a redundant later fetch and resume before any roots commit.
 const inFlightRootsRequests = new Map<string, Promise<void>>();
+/** Extra reads a roots waiter makes when invalidations keep discarding them. */
 const MAX_INVALIDATED_ROOTS_RETRIES = 2;
 
 type FilesRendererEvidenceEvent = {
@@ -408,9 +490,17 @@ type FilesRendererEvidenceEvent = {
 const filesEvidence = createBoundedReadEvidence<FilesRendererEvidenceEvent>();
 let filesRequestSequence = 0;
 
+/**
+ * Number of released full file indexes kept after their last consumer lets
+ * go. Indexes a visible consumer retains are always kept; past this allowance
+ * the oldest released entry is evicted and fetched again on demand.
+ */
 export const FILE_INDEX_RELEASED_ALLOWANCE = 2;
 
+// Residency bookkeeping lives outside Zustand state, so retaining or
+// releasing an index never re-renders a subscriber. Only an eviction writes.
 const fileIndexRetainCounts = new Map<string, number>();
+/** Released, unretained index keys, oldest first. */
 const releasedFileIndexKeys: string[] = [];
 
 function removeReleasedFileIndexKey(key: string): void {
@@ -427,6 +517,11 @@ function hasResidentFileIndexState(key: string): boolean {
   );
 }
 
+/**
+ * Drops released entries past the allowance, oldest first. An evicted entry
+ * that is still refreshing is fenced by the version bump, so its in-flight
+ * response cannot repopulate the cache.
+ */
 function enforceReleasedFileIndexAllowance(): void {
   const evicted: string[] = [];
   while (releasedFileIndexKeys.length > FILE_INDEX_RELEASED_ALLOWANCE) {
@@ -451,11 +546,16 @@ function enforceReleasedFileIndexAllowance(): void {
   });
 }
 
+/** Moves a key to the newest end of the released list when nothing retains it. */
 let releasedFileIndexEnforcementQueued = false;
 
+// A view switching keys releases its old key in the same React commit that
+// retains the new one, cleanups first. Enforcing after the commit keeps a key
+// that is being retained again.
 function scheduleReleasedFileIndexEnforcement(): void {
   if (releasedFileIndexEnforcementQueued) return;
   releasedFileIndexEnforcementQueued = true;
+  // A promise job rather than queueMicrotask, which fake timers replace.
   void Promise.resolve().then((): void => {
     releasedFileIndexEnforcementQueued = false;
     enforceReleasedFileIndexAllowance();
@@ -470,6 +570,12 @@ function noteReleasedFileIndex(key: string): void {
   scheduleReleasedFileIndexEnforcement();
 }
 
+/**
+ * Keeps the full file index under `key` resident until the returned release
+ * runs. Counts are per key, so overlapping consumers share one entry; the
+ * release is idempotent. Retaining does not fetch: each consumer keeps its
+ * own fetch gate and fetches again when its entry is missing.
+ */
 export function retainFileIndex(key: string): () => void {
   fileIndexRetainCounts.set(key, (fileIndexRetainCounts.get(key) ?? 0) + 1);
   removeReleasedFileIndexKey(key);
@@ -487,6 +593,10 @@ export function retainFileIndex(key: string): () => void {
   };
 }
 
+/**
+ * Retains the index under `key` for as long as the calling component shows
+ * it. Pass `null` while nothing is shown.
+ */
 export function useRetainFileIndex(key: string | null): void {
   useEffect((): (() => void) | undefined => {
     if (key === null) return undefined;
@@ -494,6 +604,11 @@ export function useRetainFileIndex(key: string | null): void {
   }, [key]);
 }
 
+/**
+ * Holds a lease on `key` across an asynchronous fetch-then-read, so settling
+ * unretained fetches cannot evict the entry between the two. Releasing marks
+ * the entry as most recently used.
+ */
 export async function withRetainedFileIndex<T>(
   key: string,
   read: () => Promise<T>,
@@ -506,6 +621,11 @@ export async function withRetainedFileIndex<T>(
   }
 }
 
+/**
+ * One versioned full-index read. A response commits only while its version is
+ * current; invalidation and eviction bump the version to discard it. An entry
+ * that commits while nothing retains it joins the released list.
+ */
 async function loadFileIndex(
   key: string,
   worktreeKey: string,
@@ -611,6 +731,7 @@ export const useFileListStore = create<FileListState>((set, get) => ({
     const existing = inFlightRootsRequests.get(key);
     if (existing) return existing;
 
+    /** One roots read. Returns false when an invalidation discarded it. */
     const loadRoots = async (): Promise<boolean> => {
       const version = (get().rootsVersions[key] ?? 0) + 1;
       let committed = false;
@@ -690,7 +811,11 @@ export const useFileListStore = create<FileListState>((set, get) => ({
     inFlightRootsRequests.set(key, request);
     void (async (): Promise<void> => {
       try {
-        for (let attempt = 0; attempt <= MAX_INVALIDATED_ROOTS_RETRIES;) {
+        // Waiters read the cache right after this resolves, so it resolves
+        // only once current roots (or an error) commit. An invalidation
+        // discards the read in flight (a worktree's first diff stats do this
+        // at startup); follow the request that replaced it, or read again.
+        for (let attempt = 0; attempt <= MAX_INVALIDATED_ROOTS_RETRIES; ) {
           if (await loadRoots()) return;
           attempt += 1;
           const replacement = inFlightRootsRequests.get(key);
@@ -906,6 +1031,7 @@ export const useFileListStore = create<FileListState>((set, get) => ({
       }
       return;
     }
+    // The path and every folder above it exist again.
     for (const { repoId, relativePath } of which.entries) {
       for (
         let path = relativePath;
@@ -966,10 +1092,12 @@ export const useFileListStore = create<FileListState>((set, get) => ({
     const explorerIndexKey = getFileTreeIndexCacheKey(projectId, worktreeId);
     const directoryPrefix = `${worktreeKey}::`;
     inFlightRootsRequests.delete(worktreeKey);
+    // The entries are dropped below; a later commit re-joins the released list.
     removeReleasedFileIndexKey(worktreeKey);
     removeReleasedFileIndexKey(explorerIndexKey);
 
     set((state) => {
+      // Index
       const nextIndexCache = omitKey(state.indexCache, worktreeKey);
       delete nextIndexCache[explorerIndexKey];
       const nextIndexErrors = omitKey(state.indexErrors, worktreeKey);
@@ -984,6 +1112,7 @@ export const useFileListStore = create<FileListState>((set, get) => ({
         explorerIndexKey,
       );
 
+      // Roots
       const nextRootsCache = omitKey(state.rootsCache, worktreeKey);
       const nextRootsErrors = omitKey(state.rootsErrors, worktreeKey);
       const nextRootsVersions = {
@@ -992,6 +1121,7 @@ export const useFileListStore = create<FileListState>((set, get) => ({
       };
       const nextRootsLoading = removeFromSet(state.rootsLoading, worktreeKey);
 
+      // Directories — drop everything for this worktree.
       const nextDirectoryCache: Record<string, CachedDirectoryEntry> = {};
       for (const [key, value] of Object.entries(state.directoryCache)) {
         if (!key.startsWith(directoryPrefix)) {
@@ -1006,6 +1136,7 @@ export const useFileListStore = create<FileListState>((set, get) => ({
       }
       const nextDirectoryVersions: Record<string, number> = {};
       for (const [key, value] of Object.entries(state.directoryVersions)) {
+        // Bump versions for in-flight fetches so their results discard.
         nextDirectoryVersions[key] = key.startsWith(directoryPrefix)
           ? value + 1
           : value;
@@ -1089,6 +1220,7 @@ export interface FilesRendererEvidenceSnapshot extends ReadEvidenceSnapshot<
   itemCount: number;
 }
 
+/** Selectors are inputs only: neither paths, file contents nor errors leave the store. */
 export function snapshotFilesRendererEvidence(
   target: FilesRendererEvidenceTarget,
   after?: ReadEvidenceCursor,
@@ -1152,6 +1284,8 @@ const evidenceGlobal: PropertyDescriptorMap = {
     value: Object.freeze({ snapshot: snapshotFilesRendererEvidence }),
   },
 };
+// First evaluation wins, as in main: after a dev HMR reload of this store the
+// observer keeps reporting the first instance until the window reloads.
 if (
   Object.keys(evidenceGlobal).every(
     (key) => !Object.getOwnPropertyDescriptor(globalThis, key),

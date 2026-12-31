@@ -5,7 +5,7 @@ import {
 } from '@canopy/core-runtime';
 import { createCoreCatalogPackageAnalysisHandlers } from '@canopy/core-runtime/node/catalog/package-analysis/handlers';
 import { createPackageAnalysisRegistry } from '@canopy/core-runtime/node/catalog/package-analysis/registry';
-import { createPackageAnalyzers } from '@canopy/execution-engine/node/pipelines/subject-package-analysis';
+import { createSubjectPackageAnalyzer } from '@canopy/execution-engine/node/pipelines/subject-package-analysis';
 import {
   CORE_CATALOG_PACKAGE_ANALYSIS_GRANT,
   CORE_CATALOG_PACKAGE_ANALYSIS_INSTRUCTION_DEFINITIONS,
@@ -52,6 +52,14 @@ const CALLER: CanopyCallerDescriptor = {
   grants: [CORE_CATALOG_PACKAGE_ANALYSIS_GRANT],
 };
 
+/**
+ * Stands in for `../../lib/daemon-package-analysis-route` in Jest suites that
+ * run Electron main without a daemon socket (CAN-9911). Serves
+ * `core.catalog.packageAnalysis.*` through a real `CanopyDispatcher` over the
+ * exact `createPackageAnalysisRegistry` + handlers composed by `core-daemon`.
+ * `analyzeSubject` runs the daemon's subject analyzer on the test's data root
+ * over the inventory route the suite provides (usually the in-process one).
+ */
 export function inProcessPackageAnalysisRoute(): {
   readonly DAEMON_PACKAGE_ANALYSIS_PLATFORMS: Readonly<
     Record<'darwin' | 'linux' | 'win32', boolean>
@@ -123,11 +131,12 @@ export function inProcessPackageAnalysisRoute(): {
         baseUrl: 'https://cloud.example.test',
         wellKnownNamespace: 'canopy',
         knownCapabilities: ['collections-crud-v1'],
+        // Forward lazily so test suites spying on globalThis.fetch observe every upload call.
         fetch: (...args) => globalThis.fetch(...args),
       },
       sleep: () => Promise.resolve(),
     },
-    createPackageAnalyzers(
+    createSubjectPackageAnalyzer(
       {
         dataRoot: getDataDir,
         platform: process.platform,
@@ -137,7 +146,7 @@ export function inProcessPackageAnalysisRoute(): {
         },
       },
       registry,
-    ).analyzeSubject,
+    ),
   );
   const module = defineRuntimeModule({
     name: 'core.catalog.packageAnalysis',

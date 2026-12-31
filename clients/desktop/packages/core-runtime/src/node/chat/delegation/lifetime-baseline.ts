@@ -32,6 +32,7 @@ function parseLifetimeBaseline(text: string): number {
   return lifetimeBaselineDto.parse(value).baseline;
 }
 
+/** Dormant observation never prepares storage or reconciles an uncertain commit. */
 export async function readDelegationLifetimeBaselineReadOnly(
   storage: FileDelegationStorage,
 ): Promise<
@@ -55,6 +56,7 @@ export async function readDelegationLifetimeBaselineReadOnly(
   }
 }
 
+/** A missing baseline starts at zero; existing files must be strict DTOs. */
 export async function readDelegationLifetimeBaseline(
   storage: FileDelegationStorage,
 ): Promise<number> {
@@ -71,6 +73,7 @@ export async function readDelegationLifetimeBaseline(
   }
 }
 
+/** Persist the lifetime count using the same private atomic file path as runs. */
 export async function writeDelegationLifetimeBaseline(
   storage: FileDelegationStorage,
   baseline: number,

@@ -27,22 +27,38 @@ export class DelegationLifetimeCancelledError extends Error {
 }
 
 export interface DelegationLifetimeExtenderOptions {
+  /** Resolves the worktree's `delegation` directory on disk. */
   readonly delegationDirectory: (
     scope: DelegationLifetimeExtendScope,
   ) => string;
+  /** Checks whether the worktree scope currently exists and is available. */
   readonly worktreeExists: (
     scope: DelegationLifetimeExtendScope,
   ) => Promise<boolean>;
+  /** Returns true while the scope is closing or daemon is shutting down. */
   readonly isScopeClosing: (directory: string) => boolean;
+  /**
+   * Refuses a scope before its directory (or storage key) is resolved, so a
+   * refused scope such as a custom Bot never reaches storage.
+   */
   readonly isRefusedScope?: (scope: DelegationLifetimeExtendScope) => boolean;
+  /** Reads the configured `managedDelegationLifetimeLimit` preference value. */
   readonly readConfiguredLimit: () => Promise<
     | { readonly readable: true; readonly value: unknown }
     | { readonly readable: false }
   >;
+  /** Notified when an uncertain write fences admission until re-confirmed. */
   readonly onUncertainWrite?: (scope: DelegationLifetimeExtendScope) => void;
+  /** Optional measured cap override (defaults to MAX_MANAGED_DELEGATION_LIFETIME_LIMIT). */
   readonly measuredCap?: number;
 }
 
+/**
+ * Native file-backed delegation lifetime baseline extender for `core-daemon`
+ * (CAN-9909). Mirrors `ManagedDelegationLifetimeOwner.extendCommittedBaseline`:
+ * serialized per worktree directory, atomic private file commit via
+ * `FileDelegationStorage`, and uncertain-write re-read confirmation.
+ */
 export class DelegationLifetimeExtender {
   private readonly queues = new Map<string, Promise<void>>();
   private readonly uncertainDirs = new Set<string>();
@@ -78,6 +94,11 @@ export class DelegationLifetimeExtender {
     );
   }
 
+  /**
+   * Awaits any in-flight baseline commit queued for `directory`. Called after
+   * `isScopeClosing(directory)` has fenced new extensions so scope teardown
+   * never races an active `writeDelegationLifetimeBaseline` call.
+   */
   async drain(directory: string): Promise<void> {
     for (;;) {
       const pending = this.queues.get(directory);
@@ -217,11 +238,14 @@ export class DelegationLifetimeExtender {
       return { ok: false, reason: 'unavailable' };
     }
 
+    // Uncertain commit: fence until re-read confirms either the new or old value.
     this.uncertainDirs.add(directory);
     let confirmed: number | undefined;
     try {
       confirmed = await readDelegationLifetimeBaseline(baselineStorage);
-    } catch {}
+    } catch {
+      /* Remains fenced until confirmed. */
+    }
     if (confirmed === retained) {
       this.uncertainDirs.delete(directory);
       return extended();

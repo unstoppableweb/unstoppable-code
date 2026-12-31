@@ -24,9 +24,18 @@ const DEFINITIONS = {
   streams: {},
 };
 
+/**
+ * Asks the web core for one phone call's TURN credentials, as the signed-in
+ * account (CAN-8471). A local-only build never gets here: phone calls are
+ * off there, and the web core connection is a cloud client its chokepoint
+ * refuses. Null when it can't answer: signed out, a web core that doesn't offer the operation, a
+ * refusal such as the account's rate limit, or a failed connection. The call
+ * then connects directly or not at all.
+ */
 export async function issueWebTurnCredentials(): Promise<VoiceTurnCredentials | null> {
   const signal = AbortSignal.timeout(CALL_TIMEOUT_MS);
   try {
+    // Not behind the cloud chats flag: the web core gates the operation.
     const client = await createCanopyClient({
       connection: await connectWebCore(
         { ...desktopWebCoreBindingOptions(), isEnabled: (): boolean => true },

@@ -4,9 +4,26 @@ import {
   tryParseAndValidateYaml,
 } from './pipeline-yaml';
 
+/**
+ * Installed-state detection for the deep-link landing (CAN-2361 v2): a local
+ * user pipeline counts as "this share, installed" when its canonical YAML
+ * serialization equals the pinned snapshot's. Candidates are narrowed by
+ * name first — the landing's own install path saves under the pinned
+ * pipeline name, so a user-renamed copy intentionally stops matching (it has
+ * diverged from the share's identity).
+ *
+ * Self-contained package shares tighten that further: identity is the share,
+ * the YAML hash, AND the package digest together, so republished dependency
+ * content is reported as an available update rather than as already installed.
+ */
 export interface InstalledPipelineMatch {
   pipelineId: string;
+  /** Set when a package install ledger entry exists for this pipeline. */
   installedPackageDigest?: string;
+  /**
+   * True when the local copy's YAML matches but its packaged dependencies are
+   * pinned to an older digest than the share being reviewed.
+   */
   updateAvailable?: boolean;
 }
 
@@ -66,11 +83,19 @@ export async function findInstalledPipelineByContent(
         installedPackageDigest,
         updateAvailable: installedPackageDigest !== expectedPackageDigest,
       };
-    } catch {}
+    } catch {
+      // Unreadable candidate — treat as not-matched.
+    }
   }
   return null;
 }
 
+/**
+ * Reads the local package-install ledger entry for a pipeline. Resolves to
+ * null on any app build without the package install store. Legacy callers
+ * without a share id still use content-based detection; share-aware callers
+ * require provenance instead of reporting a false installed state.
+ */
 async function readInstalledPackageRecord(
   pipelineId: string,
 ): Promise<PipelinePackageInstallRecordV1 | null> {

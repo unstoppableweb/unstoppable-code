@@ -10,14 +10,17 @@ import {
 import {
   listPausedPipelineExecutions,
   readStoredPipelineExecution,
-  sendUnsentPipelineCancels,
 } from './pipeline-worker-host';
 
+/**
+ * Start the runtime's automatic transient retries with the desktop's ports
+ * (CAN-4175). Main calls this once the runtime exists and before it
+ * registers the IPC handlers.
+ */
 export function startPipelineTransientRetries(
   runtime: Pick<DesktopCanopyDispatcher, 'pipelineTransientRetries'>,
   getWindow: () => BrowserWindow | null,
 ): void {
-  void sendUnsentPipelineCancels();
   runtime.pipelineTransientRetries.start({
     emitEvent: broadcastPipelineExecutionEvent,
     resume: resumePipelineExecutionFromMain,

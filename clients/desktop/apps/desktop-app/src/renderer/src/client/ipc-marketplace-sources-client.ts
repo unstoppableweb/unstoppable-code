@@ -5,7 +5,6 @@ import {
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import { toAppError } from '@canopy/protocol/app-errors';
 import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
-import { raiseActionFailure } from '@/stores/actionFailureStore';
 import type {
   MarketplaceSource,
   MarketplaceSourcePluginInstallResult,
@@ -55,6 +54,7 @@ export interface IpcMarketplaceSourcesCacheSync {
   readonly subscribe?: (
     listener: (patch: MarketplaceCachePatcher) => void,
   ) => () => void;
+  /** Publish a refresh's answer or a plain read; returns what was published. */
   readonly cache: (
     next: PluginsCache,
     answer: 'refresh' | 'read',
@@ -62,6 +62,7 @@ export interface IpcMarketplaceSourcesCacheSync {
   readonly upsert: (marketplace: MarketplaceInfo) => void;
   readonly remove: (id: string, result: MarketplaceRemovalResult) => void;
   readonly plugin: typeof applyPluginUpdateToMarketplaceCaches;
+  /** The epoch of committed changes, from any surface or window. */
   readonly committedChanges: () => number;
 }
 
@@ -83,18 +84,14 @@ async function unwrap<T>(
 ): Promise<T> {
   const result = await call;
   if (!result.success || result.data === undefined) {
+    // A failure main recorded keeps its record, so the caller links to it
+    // instead of recording the failure again.
     throw Object.assign(new Error(result.error || fallback), {
       appError: result.appError,
     });
   }
   return result.data;
 }
-
-export const MARKETPLACE_SELECTIONS_INCOMPLETE =
-  "The marketplace was removed, but some saved plugin choices still list its plugins because they couldn't be updated. Try again to finish.";
-
-export const MARKETPLACE_ADDED_BACK =
-  'This marketplace was added back, so nothing changed. Saved plugin choices that list it are kept.';
 
 function partialRemovalWarning(result: MarketplaceRemovalResult): string {
   const failed = (
@@ -112,6 +109,12 @@ function partialRemovalWarning(result: MarketplaceRemovalResult): string {
     : 'Some providers still list this marketplace.';
 }
 
+/**
+ * Desktop source management over the existing `window.plugins` IPC. Every
+ * authoritative result is also patched into the mounted
+ * `useMarketplaceList` caches so the plugin details and catalog stay in step
+ * with the shared surface.
+ */
 export function createIpcMarketplaceSourcesClient(
   plugins: MarketplaceSourcesPluginsApi,
   sync: IpcMarketplaceSourcesCacheSync = DEFAULT_CACHE_SYNC,
@@ -151,6 +154,11 @@ export function createIpcMarketplaceSourcesClient(
     return loaded;
   };
 
+  // A read that a mutation overtook is discarded and retried, so it can never
+  // resurrect a removed source. A change committed meanwhile in any window
+  // overtakes it too: its installed-items notice already reloads every
+  // mounted list, and publishing this older read would discard that load.
+  // Bound the retries: steady cache patches must not keep re-issuing reads.
   const readCurrent = async (): Promise<PluginsCache> => {
     for (let attempt = 0; attempt < LIST_READ_ATTEMPTS; attempt += 1) {
       const revision = mutationRevision;
@@ -227,11 +235,17 @@ export function createIpcMarketplaceSourcesClient(
     },
 
     async refreshAll(): Promise<MarketplaceSourcesSnapshot> {
+      // A deliberate user gesture, so provider updates always run.
       const committed = sync.committedChanges();
       const cache = await unwrap(
         plugins.refreshMarketplaces('always'),
         'Failed to refresh marketplaces',
       );
+      // A change committed during the refresh, here or on any other surface,
+      // overtook it: answer with a fresh read instead, published like the
+      // refresh itself so Sources subscribers, which have already moved past
+      // this request, receive it too. A read published meanwhile is no newer
+      // than this response.
       const current =
         committed !== sync.committedChanges()
           ? sync.cache(await readCurrent(), 'read')
@@ -246,6 +260,8 @@ export function createIpcMarketplaceSourcesClient(
         plugins.updateMarketplace(sourceId),
         'Failed to update marketplace',
       );
+      // Fence reads that started after the request began but before its result
+      // was published, including clients without a mounted cache subscription.
       mutationRevision += 1;
       remember(marketplace);
       sync.upsert(marketplace);
@@ -254,34 +270,12 @@ export function createIpcMarketplaceSourcesClient(
 
     async remove(sourceId): Promise<MarketplaceSourceRemoveResult> {
       mutationRevision += 1;
-      const removeSource = (): Promise<MarketplaceRemovalResult> =>
-        unwrap(
-          plugins.removeMarketplace(sourceId),
-          'Failed to remove marketplace',
-        );
-      const result = await removeSource();
+      const result = await unwrap(
+        plugins.removeMarketplace(sourceId),
+        'Failed to remove marketplace',
+      );
       mutationRevision += 1;
       sync.remove(sourceId, result);
-      if (result.selectionsIncomplete)
-        raiseActionFailure('page:customize', {
-          source: 'marketplace-remove',
-          message: MARKETPLACE_SELECTIONS_INCOMPLETE,
-          retry: async (): Promise<void> => {
-            const { marketplaces } = await unwrap(
-              plugins.loadMarketplaces(),
-              'Failed to load marketplaces',
-            );
-            if (marketplaces.some(({ id }) => id === sourceId)) {
-              raiseActionFailure('page:customize', {
-                source: 'marketplace-remove',
-                message: MARKETPLACE_ADDED_BACK,
-              });
-              return;
-            }
-            if ((await removeSource()).selectionsIncomplete)
-              throw new Error(MARKETPLACE_SELECTIONS_INCOMPLETE);
-          },
-        });
       if (result.marketplace === null) {
         rows.delete(sourceId);
         return { removed: true };
@@ -312,6 +306,8 @@ export function createIpcMarketplaceSourcesClient(
         ),
         'Failed to install plugin.',
       );
+      // The source key names the catalog row; a manifest may use a different
+      // display name. Preserve that key through cache patches and reloads.
       const installed =
         result.name === plugin.name
           ? result

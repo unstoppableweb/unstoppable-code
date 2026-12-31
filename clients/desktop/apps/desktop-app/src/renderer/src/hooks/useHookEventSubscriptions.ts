@@ -2,10 +2,8 @@ import { useEffect } from 'react';
 import { useHooksStore } from '@/stores/hooksStore';
 import { useGitHubStore } from '@/stores/githubStore';
 import { addFailureToast, type ToastMeta } from '@/stores/toastStore';
-import { buildHookCompletionToast } from '@/lib/hook-completion-toast';
 import { worktreeToastOrigin } from '@/lib/toastWorktreeNavigation';
 import { ownWorkToastError } from '@canopy/ui-shared/lib';
-import { readHookChatStartNotice } from '@canopy/desktop-shared/lib/hook-chat-start-notice';
 import { useProjectsStore } from '@/stores/projectsStore';
 import type {
   HookCompleteEvent,
@@ -13,6 +11,73 @@ import type {
   HookSkippedPausedEvent,
   HookStartedEvent,
 } from '@canopy/desktop-shared/types';
+
+export interface HookCompletionToast {
+  message: string;
+  type: 'error' | 'warning';
+}
+
+const MAX_HOOK_FAILURE_TOAST_DETAIL_CHARS = 360;
+
+function formatHookFailureDetail(output: string): string | null {
+  const detail = output
+    .trim()
+    .split(/\s*\r?\n\s*/)
+    .filter((line) => line.length > 0)
+    .join(' ');
+  if (!detail) {
+    return null;
+  }
+
+  if (detail.length <= MAX_HOOK_FAILURE_TOAST_DETAIL_CHARS) {
+    return detail;
+  }
+
+  return `${detail.slice(0, MAX_HOOK_FAILURE_TOAST_DETAIL_CHARS).trimEnd()}...`;
+}
+
+export function buildHookCompletionToast(
+  event: HookCompleteEvent,
+): HookCompletionToast | null {
+  if (event.result.success) {
+    return null;
+  }
+
+  const prefix = event.hook.label;
+  if (event.result.stopped && event.result.exitCode === 2) {
+    return {
+      message: `${prefix} did not run because its if-command stopped the hook.`,
+      type: 'warning',
+    };
+  }
+
+  if (event.result.stopped) {
+    return {
+      message: `${prefix} stopped`,
+      type: 'warning',
+    };
+  }
+
+  if (event.result.timedOut) {
+    return {
+      message: `${prefix} timed out`,
+      type: 'error',
+    };
+  }
+
+  const detail = formatHookFailureDetail(event.result.output);
+  if (detail) {
+    return {
+      message: `${prefix} failed — exit ${event.result.exitCode ?? 'unknown'}: ${detail}`,
+      type: 'error',
+    };
+  }
+
+  return {
+    message: `${prefix} failed — exit ${event.result.exitCode ?? 'unknown'}`,
+    type: 'error',
+  };
+}
 
 export function useHookEventSubscriptions(): void {
   const appendOutput = useHooksStore((state) => state.appendOutput);
@@ -35,8 +100,7 @@ export function useHookEventSubscriptions(): void {
   useEffect(() => {
     const unsubscribe = window.api.onHookComplete(
       (event: HookCompleteEvent) => {
-        if (readHookChatStartNotice(event) === undefined)
-          useHooksStore.getState().completeRunFromEvent(event);
+        useHooksStore.getState().completeRunFromEvent(event);
         const toast = buildHookCompletionToast(event);
         if (!toast) {
           return;
@@ -59,6 +123,9 @@ export function useHookEventSubscriptions(): void {
           projectId: event.projectId,
           worktreeId: event.worktreeId,
         };
+        // Hooks are automated work in the space: a failed run is a failure,
+        // a stopped or skipped one is routine (CAN-3615). Hook events carry no
+        // run ID or time, so a later success can't safely clear a failure.
         if (toast.type === 'error') {
           addFailureToast({
             message: toast.message,

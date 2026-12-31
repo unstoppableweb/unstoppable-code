@@ -1,3 +1,18 @@
+/**
+ * Chat automation conversion (CAN-4551, step 7a): a chat automation's action
+ * as an automation-owned global pipeline built from the host steps, and back.
+ *
+ * Browser-safe; it reads only the model catalog, to keep a Claude interface
+ * mode for a Claude model alone. Conversion is lossless or refused: an action
+ * whose settings the steps can't carry exactly stays native. Every local ID,
+ * attachment and Agent is a pipeline input or an automation model preference,
+ * never a YAML literal. Plugin selections go through a plugin collection: one
+ * that travels as a shareable ref is one of its YAML defaults, and the rest
+ * are the pipeline's preferences on this machine. The prompt stays literal
+ * in the YAML (`literal_text`), so sharing, which strips input values, keeps
+ * it. A run restriction isn't converted: a valid one is the chat action's own
+ * single context, which desktop main checks before it drops it (CAN-5479).
+ */
 import {
   APP_ADVISOR_BOT_ID,
   botIdForProjectId,
@@ -42,6 +57,7 @@ import { parseSendAgentMessageInputs } from '@canopy/execution-engine/pipelines/
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { isSharedConnectionWriteList } from './automations';
 
+/** The generated pipeline's only job. */
 export const CHAT_AUTOMATION_JOB = 'chat';
 
 const STEP = {
@@ -51,12 +67,24 @@ const STEP = {
   reply: 'reply',
 } as const;
 
+/** The longest wait the reply step allows; the native watcher has no limit. */
 const REPLY_TIMEOUT_MINUTES = '720';
 
+/**
+ * The automation input that keeps a composer scheduled send's `purpose`
+ * through conversion (CAN-5479).
+ */
 const SCHEDULED_SEND_INPUT = 'purpose';
 
+/**
+ * The automation input that keeps the writes a chat automation allowed on its
+ * project's shared connections (CAN-6252), as JSON. No step reads it: main
+ * reads it for the send step of a run the automation started, and the edit
+ * form reads it back, so a converted automation keeps its list.
+ */
 export const SHARED_CONNECTION_WRITES_INPUT = 'shared_connection_writes';
 
+/** The automation input for an action's allowed writes, if any. */
 function sharedConnectionWritesInput(
   action: ChatAutomationAction,
 ): Record<string, string> {
@@ -69,6 +97,10 @@ function sharedConnectionWritesInput(
       };
 }
 
+/**
+ * The allowed writes an owned pipeline's automation inputs keep, or
+ * `undefined` when they keep none or a list that isn't valid.
+ */
 export function sharedConnectionWritesFromInputs(
   inputs: Readonly<Record<string, string>> | undefined,
 ): Record<string, string[]> | undefined {
@@ -83,30 +115,53 @@ export function sharedConnectionWritesFromInputs(
   return isSharedConnectionWriteList(parsed) ? parsed : undefined;
 }
 
+/** A Work Entry title is at most this long (`create-bot-entry`). */
 const ENTRY_TITLE_MAX = 200;
 
+/**
+ * The model alias an Agent model converts to: the send step can't name an
+ * Agent model id, so the automation's model preferences map the alias to the
+ * Agent, and the local Agent id stays out of the YAML.
+ */
 export const CHAT_AUTOMATION_MODEL_ALIAS = 'chat_model';
 
+/**
+ * The plugin collection plugin selections convert to (CAN-5479): a selection
+ * that travels is one of its YAML defaults, so the workflow shows and shares
+ * it; the rest are the pipeline's preferences on this machine, out of the
+ * YAML.
+ */
 export const CHAT_AUTOMATION_PLUGIN_COLLECTION = 'chat_plugins';
 
+/** The owned pipeline's plugin collection preferences on this machine. */
 export type ChatAutomationPluginCollectionPreferences = Record<
   string,
   PipelinePluginCollectionPreference
 >;
 
+/** An installed skill or plugin a chat automation selects. */
 export type ChatPluginSelection =
   | { kind: 'skill'; sourceId: string; skillName: string }
   | { kind: 'plugin'; marketplaceId: string; pluginName: string };
 
+/**
+ * A `chat_plugins` default and the selection it stood for when main wrote
+ * it, which converting back reads without the plugin catalog.
+ */
 export interface ChatPluginDefault {
   defaultKey: string;
   selection: ChatPluginSelection;
 }
 
+/**
+ * The shareable default a selection travels as, or none to keep it local:
+ * main answers only for a ref that resolves back to that same selection.
+ */
 export type ChatPluginPortability = (
   selection: ChatPluginSelection,
 ) => PipelinePluginDefault | undefined;
 
+/** The automation's model preferences for its owned pipeline's alias. */
 export type ChatAutomationModelAliasPreferences = Record<
   string,
   PipelineAgentModelAliasPreference
@@ -124,9 +179,16 @@ export type ChatAutomationAction = Extract<
 >;
 
 export type ChatAutomationConversionRefusal =
+  /** Not one of the four chat actions. */
   | 'not_a_chat_action'
+  /**
+   * A D4 send (a usage-limit resume or an agent's scheduled send), the Home
+   * scheduled task or a legacy standalone chat.
+   */
   | 'native_send'
+  /** An explicit Agent model route the pipeline alias cannot preserve. */
   | 'agent_route'
+  /** Settings D11 refuses for a run an agent's automation starts. */
   | 'agent_settings';
 
 export type ChatAutomationConvertibility =
@@ -160,12 +222,21 @@ function isChatAutomationAction(
 
 const EXPRESSION = '${{';
 
+/**
+ * An expression that evaluates to `${{`. Create steps interpolate their title
+ * and group once, so each `${{` written as this comes out as written.
+ */
 const ESCAPED_EXPRESSION = "${{ '${{' }}";
 
+/**
+ * Text a create step interpolates to `text`, exactly. The step editor's
+ * sidebar group picker writes a group this way too (CAN-5782).
+ */
 export function escapeExpressions(text: string): string {
   return text.split(EXPRESSION).join(ESCAPED_EXPRESSION);
 }
 
+/** The text an escaped create step input stands for. */
 export function unescapeExpressions(text: string): string {
   return text.split(ESCAPED_EXPRESSION).join(EXPRESSION);
 }
@@ -185,6 +256,7 @@ function selectsPlugins(
   );
 }
 
+/** Whether the action sets what D11 treats as authority over a chat. */
 function setsAuthority(action: ChatAutomationAction): boolean {
   return (
     action.model !== undefined ||
@@ -194,6 +266,10 @@ function setsAuthority(action: ChatAutomationAction): boolean {
   );
 }
 
+/**
+ * Whether the activity's action can become an owned pipeline. The refusals
+ * stay native, so they keep today's behavior.
+ */
 export function convertibleChatAutomation(
   activity: ConvertibleActivity,
 ): ChatAutomationConvertibility {
@@ -202,6 +278,10 @@ export function convertibleChatAutomation(
   ): ChatAutomationConvertibility => ({ convertible: false, reason });
   const { action } = activity;
   if (!isChatAutomationAction(action)) return refuse('not_a_chat_action');
+  // D4, the Home scheduled task and legacy standalone chats (5c-1, 5c-2). A
+  // person's composer scheduled send converts (CAN-5479), keeping its
+  // `purpose` as an automation input so the edit form still treats it as
+  // composer-authored.
   if (action.type === 'worktree_session_prompt') {
     if (
       action.purpose === 'usage_limit_resume' ||
@@ -218,6 +298,12 @@ export function convertibleChatAutomation(
     !parsePipelineAgentAliasRoute({ agent_id: action.model }).ok
   )
     return refuse('agent_route');
+  // D11: a send into an existing chat changes no authority (local plugin
+  // selections included), and an agent's run takes no plugins through a
+  // prompt reference or a file reference nothing contains. A chat an agent's automation creates keeps the plugins,
+  // approval mode and Orchestrator model its native action set (CAN-5479):
+  // main records them as the owned pipeline's native grant, and honors them
+  // only for that automation's run of that exact revision.
   if (activity.agentAuthor !== undefined) {
     if (
       action.promptReferences?.some((reference) => reference.kind === 'plugin')
@@ -234,6 +320,11 @@ export function convertibleChatAutomation(
   return { convertible: true };
 }
 
+/**
+ * Whether the native send could keep a Claude interface mode: for a Claude
+ * model, and for no model or an Agent that inherits one, where the default
+ * model decides at run time (desktop main resolves it then).
+ */
 function mayKeepInterfaceMode(model: string | undefined): boolean {
   if (model === undefined) return true;
   const known = resolveKnownModel(
@@ -243,17 +334,21 @@ function mayKeepInterfaceMode(model: string | undefined): boolean {
   return provider === undefined ? isAgentModel(model) : provider === 'claude';
 }
 
+/** The send step's settings inputs for an action. */
 function settingsInputs(action: ChatAutomationAction): Record<string, string> {
   const config = action.modelConfig;
   const thinking =
     config?.thinkingLevel ??
     ('thinking' in action ? action.thinking : undefined);
+  // `fast_mode` carries Regular and Fast, as it always has; only Ultra fast
+  // needs `speed`.
   const ultrafast = config?.speed === 'ultrafast';
   const fastMode = ultrafast
     ? undefined
     : config?.speed !== undefined
       ? config.speed === 'fast'
       : config?.fastMode;
+  // The native send drops the mode for a chat that isn't Claude's.
   const interfaceMode: ChatInterfaceMode | undefined =
     action.type === 'worktree_prompt' && mayKeepInterfaceMode(action.model)
       ? action.interfaceMode
@@ -282,6 +377,11 @@ function settingsInputs(action: ChatAutomationAction): Record<string, string> {
   };
 }
 
+/**
+ * Send step inputs whose values are local, so they are automation inputs, as
+ * target IDs are: a session prompt's composer payload (absolute attachment
+ * paths, their prompt contexts, legacy file references and voice input).
+ */
 const VALUE_INPUTS = [
   'attachment_paths',
   'attachment_prompt_contexts',
@@ -289,6 +389,7 @@ const VALUE_INPUTS = [
   'input_mode',
 ] as const;
 
+/** The automation inputs the send step reads with `VALUE_INPUTS`. */
 function valueInputs(action: ChatAutomationAction): Record<string, string> {
   const values: Record<string, string> = {};
   if (action.type !== 'worktree_session_prompt') return values;
@@ -298,18 +399,32 @@ function valueInputs(action: ChatAutomationAction): Record<string, string> {
     values.attachment_prompt_contexts = JSON.stringify(
       action.attachmentPromptContexts,
     );
+  // None sends as no input: an agent's run refuses any file references.
   if ((action.fileReferences?.length ?? 0) > 0)
     values.file_references = JSON.stringify(action.fileReferences);
   if (action.inputMode !== undefined) values.input_mode = action.inputMode;
   return values;
 }
 
+/** The action's plugin selections, split by whether they travel. */
 interface ChatPluginCollection {
+  /** The YAML defaults, in the order the action selects them. */
   defaults: PipelinePluginDefault[];
+  /** The selection each default stands for. */
   recorded: ChatPluginDefault[];
+  /**
+   * The rest, exactly as the preference store keeps them; none when every
+   * selection is a default.
+   */
   preferences?: ChatAutomationPluginCollectionPreferences;
 }
 
+/**
+ * The action's plugin collection: a skill or plugin `portable` answers for is
+ * a default, everything else (collections, MCP servers, sign-in choices,
+ * capabilities not yet installed, local skills and plugins) a preference.
+ * None when the action selects nothing.
+ */
 function chatPluginCollection(
   action: ChatAutomationAction,
   portable: ChatPluginPortability | undefined,
@@ -326,10 +441,12 @@ function chatPluginCollection(
   } = normalizePluginSelections(action.pluginSelections);
   const defaults: PipelinePluginDefault[] = [];
   const recorded: ChatPluginDefault[] = [];
+  /** Whether `selection` stays local: no default, or one already taken. */
   const staysLocal = (selection: ChatPluginSelection): boolean => {
     const ref = portable?.(selection);
     if (ref === undefined) return true;
     const defaultKey = getPipelinePluginDefaultKey(ref);
+    // One default can't come back as two selections.
     if (recorded.some((entry) => entry.defaultKey === defaultKey)) return true;
     defaults.push(ref);
     recorded.push({ defaultKey, selection });
@@ -373,6 +490,7 @@ function chatPluginCollection(
   };
 }
 
+/** The prompt, kept literal so the runner never evaluates it. */
 function textInputs(action: ChatAutomationAction): Record<string, string> {
   return {
     text: action.prompt,
@@ -387,13 +505,25 @@ const input = (name: string): string => `\${{ inputs.${name} }}`;
 const output = (step: string, name: string): string =>
   `\${{ steps.${step}.outputs.${name} }}`;
 
+/**
+ * The triggers a converted chat automation's pipeline may declare
+ * (CAN-5782): Workflow, Manual (`dispatch`), or both, each with the same
+ * inputs.
+ */
 export type ChatAutomationTrigger = 'workflow' | 'dispatch';
 
+/** What a new conversion declares: Workflow and Manual. */
 export const CHAT_AUTOMATION_TRIGGERS: readonly ChatAutomationTrigger[] = [
   'workflow',
   'dispatch',
 ];
 
+/**
+ * The chat automation triggers a stored pipeline declares, or `undefined`
+ * when it declares neither. A regeneration keeps this set exactly, so it
+ * never adds or removes Workflow or Manual; any other trigger it declares is
+ * dropped by the regeneration and reads as a hand edit.
+ */
 export function chatAutomationTriggers(
   pipeline: Pick<Pipeline, 'on'>,
 ): readonly ChatAutomationTrigger[] | undefined {
@@ -462,6 +592,7 @@ function sendStep(
   };
 }
 
+/** The automation's name, cut to the step's limit, then escaped. */
 function entryTitle(name: string): string {
   const title = name.trim();
   return escapeExpressions(
@@ -471,6 +602,15 @@ function entryTitle(name: string): string {
   );
 }
 
+/**
+ * A converted Orchestrator prompt renamed from one of `previousNames` (the
+ * names it was saved under), with its create step's title following the new
+ * name (CAN-5782). Only a title that still reads as one of those names
+ * follows, so a title someone wrote by hand stays; anything else returns
+ * `pipeline` itself. `titleName` is the name the title is generated from:
+ * the pipeline's own, or the name a save stored when the draft has since
+ * been renamed again.
+ */
 export function retitleChatAutomationEntry(
   pipeline: Pipeline,
   previousNames: readonly string[],
@@ -500,6 +640,7 @@ export function retitleChatAutomationEntry(
   };
 }
 
+/** A create step's `group`, escaped; a stacked worktree takes none. */
 function groupInput(name: string | undefined): Record<string, string> {
   return name !== undefined ? { group: escapeExpressions(name) } : {};
 }
@@ -519,6 +660,9 @@ function steps(
             task_id: action.existingWorktreeId,
           },
           steps: [
+            // An existing target's empty tab may be a person's draft, so the
+            // native send always opened its own chat; so does each existing
+            // Work Entry's below.
             sendStep(
               action,
               { ...project, task_id: taskId },
@@ -558,6 +702,8 @@ function steps(
                 ? { base_task_id: input('base_task_id') }
                 : {}),
               worktree_setup: 'run',
+              // A stacked worktree follows its root's group, so the native
+              // action makes no group call for it; one would unstack it.
               ...(action.baseWorktreeId === undefined
                 ? groupInput(action.sidebarGroupName)
                 : {}),
@@ -614,6 +760,7 @@ function steps(
     }
     case 'app_advisor_prompt': {
       const bot = { bot_id: input('bot_id') };
+      // The converting alias (BOTS-15): no botId is the default Bot.
       const botId = action.botId ?? APP_ADVISOR_BOT_ID;
       if (action.workEntryId !== undefined) {
         const taskId = input('task_id');
@@ -652,6 +799,7 @@ function steps(
       };
     }
     case 'worktree_session_prompt': {
+      // A chat in any Bot routes through the bot_id input.
       const sessionBotId = botIdForProjectId(action.workspaceId);
       const owner: Record<string, string> =
         sessionBotId !== null
@@ -669,6 +817,8 @@ function steps(
             : { project_id: action.workspaceId }),
           task_id: action.worktreeId,
           chat_id: action.chatId,
+          // No step reads it; the edit form does, to keep a composer's send
+          // read-only, so the reverse restores it (CAN-5479).
           ...(action.purpose === 'scheduled_send'
             ? { [SCHEDULED_SEND_INPUT]: action.purpose }
             : {}),
@@ -683,10 +833,25 @@ function steps(
 }
 
 export interface ChatAutomationToPipelineOptions {
+  /**
+   * Which selections travel as defaults; without it every selection is a
+   * preference on this machine.
+   */
   portable?: ChatPluginPortability;
+  /**
+   * The triggers the pipeline declares (CAN-5782); without it, both
+   * Workflow and Manual. A regeneration passes the stored set, and a shared
+   * conversion passes Manual alone, which curated records still require.
+   */
   triggers?: readonly ChatAutomationTrigger[];
 }
 
+/**
+ * The owned pipeline for a convertible activity, the automation's inputs and
+ * model preferences for it, and the pipeline's plugin collection preferences
+ * on this machine with the selection each default stands for. Throws for an
+ * activity `convertibleChatAutomation` refuses.
+ */
 export function chatAutomationToPipeline(
   activity: ConvertibleActivity,
   options: ChatAutomationToPipelineOptions = {},
@@ -756,6 +921,11 @@ export function chatAutomationToPipeline(
   };
 }
 
+// ---------------------------------------------------------------------------
+// The reverse: an owned pipeline back to its chat action.
+// ---------------------------------------------------------------------------
+
+/** Placeholders for the send step's targets, which hold expressions. */
 const TARGET_PLACEHOLDERS: Readonly<Record<string, string>> = {
   project_id: 'project',
   bot_id: 'bot',
@@ -763,10 +933,12 @@ const TARGET_PLACEHOLDERS: Readonly<Record<string, string>> = {
   chat_id: 'chat',
 };
 
+/** A well-formed Bot ID stored on a pipeline input, else undefined. */
 function inputBotId(value: string | undefined): BotId | undefined {
   return value !== undefined && isBotId(value) ? value : undefined;
 }
 
+/** The alias field for a Bot input; the default Bot stays implicit. */
 function aliasBotFields(botId: BotId): { botId?: BotId } {
   return botId === APP_ADVISOR_BOT_ID ? {} : { botId };
 }
@@ -781,6 +953,7 @@ function stringWith(step: Step | undefined): Record<string, string> | null {
   return values;
 }
 
+/** The Agent an automation's model preferences map the chat alias to. */
 function aliasAgent(
   pipeline: Pipeline,
   preferences: Readonly<Record<string, unknown>> | undefined,
@@ -803,6 +976,7 @@ function aliasAgent(
   return parsed.ok ? parsed.route : undefined;
 }
 
+/** Compare the effective route, not its embedded versus structured spelling. */
 function canonicalChatModelPreferences(
   pipeline: Pipeline,
   preferences: Readonly<Record<string, unknown>> | undefined,
@@ -820,12 +994,17 @@ function canonicalChatModelPreferences(
   };
 }
 
+/** What converting back reads of a pipeline's plugin collection. */
 interface ChatPluginState {
+  /** The pipeline's `chat_plugins` defaults. */
   defaults: readonly PipelinePluginDefault[];
+  /** The selection main recorded for each default. */
   recorded: readonly ChatPluginDefault[];
+  /** The collection preferences: the pipeline's on this machine, or a legacy automation's. */
   preferences: Readonly<Record<string, unknown>> | undefined;
 }
 
+/** The selection a default stands for, if main recorded one. */
 function recordedSelection(
   state: ChatPluginState,
   ref: PipelinePluginDefault,
@@ -835,6 +1014,7 @@ function recordedSelection(
     ?.selection;
 }
 
+/** The selections a preference's extras hold, or `null` when it isn't one. */
 function preferenceExtras(
   preferences: Readonly<Record<string, unknown>> | undefined,
 ): ChatTabPluginSelections | null | undefined {
@@ -846,6 +1026,12 @@ function preferenceExtras(
   return normalizePluginSelections(extras);
 }
 
+/**
+ * The chat's selections: each default's recorded selection, then the
+ * preferences' extras. `undefined` when nothing is selected, as after the
+ * editor removed the last default; `null` when a default has no recorded
+ * selection, as after a hand edit.
+ */
 function collectionSelections(
   state: ChatPluginState,
 ): ChatTabPluginSelections | null | undefined {
@@ -872,6 +1058,7 @@ function collectionSelections(
     skillRefs: [],
     pluginRefs: [],
   };
+  // The store keeps an empty list; the action had none.
   const selections: ChatTabPluginSelections = {
     ...rest,
     skillRefs: [...skillRefs, ...rest.skillRefs],
@@ -884,6 +1071,7 @@ function collectionSelections(
   return selectsPlugins(selections) ? selections : undefined;
 }
 
+/** The action fields the send step carries, through the step's own parser. */
 function sendFields(
   send: Record<string, string>,
   inputs: Readonly<Record<string, string>>,
@@ -906,6 +1094,7 @@ function sendFields(
   const values: Record<string, string> = { ...send };
   for (const [key, placeholder] of Object.entries(TARGET_PLACEHOLDERS))
     if (key in values) values[key] = placeholder;
+  // A value input reads its automation input, exactly as generated.
   for (const name of VALUE_INPUTS) {
     if (!(name in values)) continue;
     const value = inputs[name];
@@ -973,6 +1162,7 @@ function sendFields(
   };
 }
 
+/** The candidate action and name an owned pipeline's shape describes. */
 function candidate(
   pipeline: Pipeline,
   inputs: Readonly<Record<string, string>>,
@@ -1009,6 +1199,7 @@ function candidate(
     ...(fileReferences !== undefined ? { fileReferences } : {}),
     ...(inputMode !== undefined ? { inputMode } : {}),
   };
+  // Only a session prompt carries a composer payload.
   if (
     first.uses !== 'builtin/send-agent-message' &&
     Object.keys(composer).length > 0
@@ -1053,8 +1244,10 @@ function candidate(
         },
       };
     case 'builtin/create-bot-entry': {
+      // A malformed Bot input has no native form.
       const botId = inputBotId(inputs.bot_id ?? APP_ADVISOR_BOT_ID);
       if (botId === undefined) return null;
+      // The title is the automation's name, cut to the step's limit.
       return {
         name:
           firstWith.title !== undefined
@@ -1128,6 +1321,7 @@ function candidate(
   }
 }
 
+/** Structural equality for JSON-shaped values, ignoring key order. */
 function sameJson(left: unknown, right: unknown): boolean {
   if (left === right) return true;
   if (Array.isArray(left) || Array.isArray(right)) {
@@ -1156,11 +1350,17 @@ function sameJson(left: unknown, right: unknown): boolean {
   );
 }
 
+/**
+ * CAN-5479's next save upgrades an Orchestrator workflow that was generated
+ * before its reply step existed. Only the old generated shape matches.
+ */
 function matchesPreReplyOrchestratorPipeline(
   generated: Pipeline,
   existing: Pipeline,
   action: AutomationAction,
 ): boolean {
+  // Default Bot only: this upgrades legacy Orchestrator workflows, which
+  // predate custom Bots.
   const defaultBotPrompt =
     action.type === 'app_advisor_prompt' &&
     (action.botId === undefined || action.botId === APP_ADVISOR_BOT_ID);
@@ -1183,6 +1383,10 @@ function matchesPreReplyOrchestratorPipeline(
   return sameJson(legacy, existing);
 }
 
+/**
+ * The preferences without a `chat_plugins` entry that changes nothing, which
+ * the Run dialog can save; the converter writes none.
+ */
 function withoutEmptyChatPreference(
   preferences: Readonly<Record<string, unknown>> | undefined,
 ): Readonly<Record<string, unknown>> {
@@ -1203,6 +1407,10 @@ function withoutEmptyChatPreference(
   return rest;
 }
 
+/**
+ * `pipeline` without an empty `chat_plugins` collection and the step inputs
+ * that name it.
+ */
 function withoutEmptyChatCollection(pipeline: Pipeline): Pipeline {
   const collections = pipeline.plugin_collections ?? [];
   const chat = collections.find(
@@ -1233,12 +1441,26 @@ function withoutEmptyChatCollection(pipeline: Pipeline): Pipeline {
   };
 }
 
+/** What {@link ownedPipelineToChatAction} reads besides the pipeline's content. */
 export interface OwnedChatPipelineState {
+  /** The automation's `modelAliasPreferences`, which name its Agent. */
   modelAliasPreferences?: Readonly<Record<string, unknown>>;
+  /**
+   * The pipeline's plugin collection preferences on this machine; a legacy
+   * automation's own `pluginCollectionPreferences` instead, when it has them.
+   */
   pluginCollectionPreferences?: Readonly<Record<string, unknown>>;
+  /** The selections main recorded for the pipeline's `chat_plugins` defaults. */
   pluginDefaults?: readonly ChatPluginDefault[];
 }
 
+/**
+ * The chat action an owned pipeline was generated from, or `null` when the
+ * pipeline no longer has a shape the converter produces (a hand edit, for
+ * example). The candidate is regenerated and must match exactly.
+ * `isCoworkProject` tells an existing Work Entry from an existing worktree,
+ * whose pipelines are the same.
+ */
 export function ownedPipelineToChatAction(
   pipeline: Pipeline,
   inputs: Readonly<Record<string, string>>,
@@ -1272,6 +1494,12 @@ export function ownedPipelineToChatAction(
       : { ...found.action, sharedConnectionWrites: writes };
   const activity = { name: found.name, action };
   if (!convertibleChatAutomation(activity).convertible) return null;
+  // Each selection travels as the default it was read from, so the
+  // regenerated defaults are the stored ones unless someone changed them.
+  // The converter never writes `required`, so a default that sets it is a
+  // hand edit a regeneration would otherwise drop.
+  // CAN-5782: Manual, Workflow or both read back alike; a pipeline that
+  // declares neither regenerates with both and reads as a hand edit.
   const triggers = chatAutomationTriggers(pipeline);
   const regenerated = chatAutomationToPipeline(activity, {
     ...(triggers !== undefined ? { triggers } : {}),
@@ -1286,6 +1514,10 @@ export function ownedPipelineToChatAction(
       return ref;
     },
   });
+  // The pipeline's name is the automation's own; everything else must match,
+  // so any hand edit (a step, env, defaults, a model or plugin collection
+  // preference) keeps the pipeline as it is. A collection the editor emptied
+  // is the chat's choice of no plugins, which regenerates without it.
   const comparedPipeline: Pipeline = {
     ...(found.action.pluginSelections === undefined
       ? withoutEmptyChatCollection(pipeline)

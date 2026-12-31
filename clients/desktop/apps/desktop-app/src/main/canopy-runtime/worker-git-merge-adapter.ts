@@ -33,8 +33,10 @@ export const desktopWorkerGitMergeHost: WorkerGitMergeHost<string> = {
       if (store) store.failure = { error };
     }),
 };
-export function createWorkerGitMergeAdapter(): WorkerGitMergeHandlers {
-  return createWorkerGitMergeHandlers(desktopWorkerGitMergeHost);
+export function createWorkerGitMergeAdapter(
+  host: WorkerGitMergeHost<string> = desktopWorkerGitMergeHost,
+): WorkerGitMergeHandlers {
+  return createWorkerGitMergeHandlers(host);
 }
 export async function mergeForLegacyIpc(
   dispatcher: WorkerGitMergeDispatcher,
@@ -46,6 +48,8 @@ export async function mergeForLegacyIpc(
     dispatcher.instruction('worker.git.merge', params, options),
   );
   if (result.outcome === 'merged') return result.mergeCommitHash;
+  // A daemon-routed merge sends no Git text (CAN-7113, CAN-4731); either
+  // host has already aborted the merge, so nothing was merged.
   if (!store.failure)
     throw new Error('The merge stopped on conflicts. Nothing was merged.');
   throw store.failure.error;

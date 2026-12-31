@@ -1,3 +1,46 @@
+// CAN-9913 — Electron golden coverage for ten desktop route families already
+// switched to core-daemon on darwin, linux, and win32 under the zero-fallback
+// default (runs in the Electron `parallel` lane with no platform skips).
+//
+// SCOPE. Drives ten desktop domains whose production route selections are
+// enabled on `darwin`, `linux`, and `win32` (`win32: true`) and previously had
+// no Electron golden coverage:
+//   1. `files`, `file_mutations`, and `filesystem_watch` (`worker.filesystem.*`)
+//   2. `collection_store` (`core.catalog.collection.*`)
+//   3. `agent_definitions` (`core.agentDefinitions.*`)
+//   4. `terminal_settings` (`core.terminal.settings.*`)
+//   5. `panel_layout` (`core.panelLayout.*`)
+//   6. `workspace_repo_rules` (`core.workspace.repoRules.*`)
+//   7. `bots` (`core.bots.{create, update, delete, settings.get, settings.save}`)
+//   8. `memory_explorer` & `memory_sync` (`core.memory.document.*`, `core.memory.sync.state.get`)
+//   9. `script_definition_writes` & `script_definition_reads` (`core.script.definition.{upsert, list, delete}`)
+//  10. `hook_config` (`core.hookConfig.{save, delete}`)
+//
+// VERIFICATION SIGNALS.
+//   - Every launch runs under `launchCanopyApp`'s zero-fallback default with no
+//     `intentionalDaemonFault` exemption.
+//   - Installs a passive IPC-socket wire observer in Electron main on both
+//     launches (decoding Canopy's 4-byte length-prefixed JSON-RPC frames) to
+//     prove every exercised operation across all ten domains — including every
+//     proven-owner-only route — is transmitted to the live daemon and returns a
+//     daemon JSON-RPC result (or expected daemon `conflict` error), and that
+//     `worker.filesystem.watch` delivers a real non-overflow filesystem change
+//     item from the daemon rather than only the initial synthetic rescan.
+//   - Connects directly to the live daemon at `<userDataDir>/runtime/core.json`
+//     to verify public operations and `worker.filesystem.watch` are advertised
+//     and proven-owner-only operations are NOT leaked to an ordinary peer.
+//   - Reads Electron main's `__CANOPY_WORK_COUNTERS__` and
+//     `__CANOPY_FILES_MAIN_EVIDENCE__` to prove every Files read and mutation
+//     (`roots`, `directory`, `file`, `create-directory`, `create-file`, `save`,
+//     `copy`, `move`, `delete`) and `scriptDefinitions.{upsert,list,delete}`
+//     incremented `.daemon.served > 0` with `.direct === 0`,
+//     `.daemon.not_capable === 0`, and zero `daemon.fallback.*` / `daemon.bypassed`
+//     counters across the whole snapshot.
+//   - Reads `window.api.backgroundService.getStatus()` on both launches to
+//     verify `state === 'ok'` with no unreachable reason or fallback latch.
+//   - Relaunches Electron against the same data root to verify durable
+//     persistence across restart and delete/cleanup outcomes.
+
 import { createHash } from 'node:crypto';
 import {
   cpSync,
@@ -25,7 +68,14 @@ import {
 } from './launchCanopy.mjs';
 import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
 
+/**
+ * The E2E override snapshot hides Bots by default; turn it on so the Bots
+ * daemon routes (`core.bots.*`) run their live create/edit/settings/delete
+ * flows instead of refusing with `experiment_off`.
+ */
 const BOTS_ON_ENV = {
+  // Even a signed-out delete checks for a share before archiving the Bot.
+  // E2E daemons only serve that check with the Cloud account fixture enabled.
   CANOPY_E2E_DAEMON_CLOUD_ACCOUNT: '1',
   CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
     'canopy-desktop-labs-bots': 'on',
@@ -84,8 +134,15 @@ const PUBLIC_DAEMON_OPERATIONS = [
   'core.workspace.repoRules.status',
   'core.workspace.repoRules.check',
   'core.script.definition.list',
+  'core.script.definition.upsert',
+  'core.script.definition.delete',
 ];
 
+// Proven-desktop-owner operations must NOT be advertised to an unprivileged
+// ordinary client; Electron main connects as the proven owner that spawned the
+// daemon. Verifying these stay hidden from an ordinary peer while the main-side
+// IPC wire observer proves each one succeeds over Electron's live daemon socket
+// checks both the security boundary and real daemon execution.
 const OWNER_ONLY_DAEMON_OPERATIONS = [
   'core.catalog.collection.index.get',
   'core.catalog.collection.get',
@@ -93,8 +150,6 @@ const OWNER_ONLY_DAEMON_OPERATIONS = [
   'core.catalog.collection.delete',
   'core.agentDefinitions.list',
   'core.agentDefinitions.get',
-  'core.agentDefinitions.access.list',
-  'core.agentDefinitions.access.get',
   'core.agentDefinitions.save',
   'core.agentDefinitions.delete',
   'core.terminal.settings.update',
@@ -118,8 +173,6 @@ const OWNER_ONLY_DAEMON_OPERATIONS = [
   'core.memory.document.delete',
   'core.hookConfig.save',
   'core.hookConfig.delete',
-  'core.script.definition.upsert',
-  'core.script.definition.delete',
 ];
 
 const REQUIRED_DAEMON_STREAMS = ['worker.filesystem.watch'];
@@ -138,12 +191,13 @@ const LAUNCH1_DAEMON_WIRE_OPERATIONS = [
   'core.catalog.collection.get',
   'core.catalog.collection.index.get',
   'core.agentDefinitions.save',
-  'core.agentDefinitions.access.get',
-  'core.agentDefinitions.access.list',
+  'core.agentDefinitions.get',
+  'core.agentDefinitions.list',
   'core.terminal.settings.get',
   'core.terminal.settings.update',
   'core.panelLayout.default.save',
   'core.panelLayout.default.get',
+  'core.panelLayout.mode.initialize',
   'core.panelLayout.mode.get',
   'core.panelLayout.mode.save',
   'core.panelLayout.worktree.save',
@@ -170,7 +224,7 @@ const LAUNCH2_DAEMON_WIRE_OPERATIONS = [
   'worker.filesystem.file.read',
   'core.catalog.collection.get',
   'core.catalog.collection.delete',
-  'core.agentDefinitions.access.get',
+  'core.agentDefinitions.get',
   'core.agentDefinitions.delete',
   'core.terminal.settings.get',
   'core.panelLayout.default.get',
@@ -201,10 +255,17 @@ function isProcessAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (error) {
+    // EPERM means the process exists even when signaling is restricted.
     return error?.code === 'EPERM';
   }
 }
 
+/**
+ * Connects directly to the live running daemon at `<userDataDir>/runtime/core.json`
+ * and verifies it advertises every operation and stream exercised by this golden.
+ * Workspace TS modules load lazily via `tsx/cjs/api` so Playwright lane
+ * collection stays free of ESM/CJS protocol graph duplication (CAN-6351).
+ */
 async function assertLiveDaemonAdvertisesOperations(userDataDir) {
   const { connectCanopyClient, parseCanopyRuntimeDescriptor } = tsRequire(
     '@canopy/core-client/node',
@@ -264,6 +325,16 @@ async function readWorkCountersSnapshot(electronApp) {
   );
 }
 
+/**
+ * Installs a passive IPC-socket wire observer inside Electron main that decodes
+ * Canopy's 4-byte length-prefixed JSON-RPC frames (`packages/core-transport/src/codec.ts`)
+ * on Unix-domain / Windows named-pipe sockets (`remoteAddress === undefined`),
+ * correlating every outgoing JSON-RPC request with its incoming daemon response
+ * and capturing `worker.filesystem.watch.item` stream notifications.
+ *
+ * Test-only observation: forwards every write untouched and removes all
+ * listeners / restores `net.Socket.prototype.write` on uninstall.
+ */
 async function installDaemonWireObserver(electronApp) {
   await electronApp.evaluate(() => {
     const net = process.getBuiltinModule('node:net');
@@ -301,7 +372,9 @@ async function installDaemonWireObserver(electronApp) {
             if (tag === 0x7b) {
               try {
                 onMessage(JSON.parse(body.toString('utf8')));
-              } catch {}
+              } catch {
+                // Ignore malformed test-unrelated frames.
+              }
             } else if (tag === 0x01 && body.length >= 2) {
               const flags = body[1];
               messageParts ??= [];
@@ -311,9 +384,13 @@ async function installDaemonWireObserver(electronApp) {
                 messageParts = null;
                 try {
                   onMessage(JSON.parse(combined.toString('utf8')));
-                } catch {}
+                } catch {
+                  // Ignore malformed test-unrelated frames.
+                }
               }
-            } else if (tag !== 0x00) {
+            } else if (tag === 0x00) {
+              // Binary channel data frame: skip cleanly.
+            } else {
               nonCanopy = true;
               buffer = Buffer.alloc(0);
               return;
@@ -416,7 +493,9 @@ async function installDaemonWireObserver(electronApp) {
         try {
           const buf = toBuffer(data, 'utf8');
           if (buf) inDecoder.feed(buf);
-        } catch {}
+        } catch {
+          // Observer never interferes with transport delivery.
+        }
       };
       socket.on('data', onData);
       entry = { outDecoder, onData };
@@ -431,11 +510,15 @@ async function installDaemonWireObserver(electronApp) {
       encoding,
     ) {
       try {
+        // IPC sockets (Unix domain sockets & Windows named pipes) have no IP
+        // remoteAddress; ignore TCP/HTTP sockets completely.
         if (this && this.remoteAddress === undefined) {
           const buf = toBuffer(chunk, encoding);
           if (buf) ensureSocket(this).outDecoder.feed(buf);
         }
-      } catch {}
+      } catch {
+        // Observer never interferes with transport writes.
+      }
       return originalWrite.apply(this, arguments);
     };
     net.Socket.prototype.write = wrappedDaemonWireWrite;
@@ -459,7 +542,9 @@ async function installDaemonWireObserver(electronApp) {
         for (const { socket, onData } of attached) {
           try {
             socket.off('data', onData);
-          } catch {}
+          } catch {
+            // Ignore already-closed sockets during teardown.
+          }
         }
         attached.length = 0;
         delete globalThis[KEY];
@@ -507,6 +592,8 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
   test.beforeEach(() => {
     launchFailed = false;
     launchInFlight = false;
+    // Keep the root short so Unix daemon sockets stay under 103 B (macOS) and
+    // 107 B (Linux); Windows uses named pipes.
     owner = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'drd-')));
     const userDataDir = path.join(owner, 'data');
     seeded = seedDemoWorkspaces({ userDataDir });
@@ -520,6 +607,8 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
       path.basename(workspace.worktreePath),
     ));
 
+    // Seed a Cursor rule file in both the source repo (checked by
+    // editorSetup.presence) and the worktree (checked by repoRules.scan).
     const workspaceManifest = JSON.parse(
       readFileSync(
         path.join(userDataDir, 'workspaces', workspace.id, 'workspace.json'),
@@ -570,6 +659,10 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     } catch (error) {
       console.warn('Could not keep the failed run’s data root.', error);
     } finally {
+      // Only remove demo fixtures and the temp owner root when both launch and
+      // closeCanopy completed cleanly (and no launch is still pending at the
+      // test deadline) so a surviving process never loses files in use and
+      // cleanup failures never mask closeError.
       if (closeError === null && !launchUnsafeToClean) {
         try {
           cleanupDemoWorkspaces(seeded);
@@ -591,10 +684,12 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
   test('serves switched daemon routes without fallback and persists across restart', async () => {
     const userDataDir = path.join(owner, 'data');
 
+    // ---- Launch 1: exercise writes and reads across all 10 domains --------
     launched = await launchTracked({ userDataDir, env: BOTS_ON_ENV });
     const { electronApp, window } = launched;
     await installDaemonWireObserver(electronApp);
 
+    // 1. Files reads, mutations, and live filesystem watch (worker.filesystem.*)
     const rootsResult = await window.evaluate(
       (req) => window.api.getFileTreeRoots(req),
       { projectId: workspace.id, worktreeId },
@@ -608,6 +703,10 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
       'alpha.txt',
     );
 
+    // Attach the watch stream, wait for Electron main's initial debounced
+    // synthetic rescan on subscription acceptance to drain completely, and
+    // snapshot the baseline count BEFORE issuing mutations so the startup
+    // rescan can never satisfy our post-mutation renderer assertion.
     await window.evaluate(
       async ({ projectId, wtId }) => {
         const events = [];
@@ -621,6 +720,14 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
       },
       { projectId: workspace.id, wtId: worktreeId },
     );
+    await expect
+      .poll(
+        () =>
+          window.evaluate(() => globalThis.__daemonGoldenWatch.events.length),
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
+    // Drain past FILE_TREE_CHANGE_DEBOUNCE_MS (120 ms) before snapshotting.
     await new Promise((resolve) => setTimeout(resolve, 250));
     const watchBaselineCount = await window.evaluate(
       () => globalThis.__daemonGoldenWatch.events.length,
@@ -691,6 +798,13 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
       target: { repoId, relativePath: 'daemon-golden-dir/gamma.txt' },
     });
 
+    // Wait for BOTH a real non-overflow daemon watch item referencing our
+    // mutated subtree (proving native watcher delivery rather than only the
+    // synthetic `overflow` rescan emitted on subscription acceptance) AND a
+    // post-baseline renderer `onFileTreeChanged` delivery. If native watcher
+    // attachment lagged slightly behind subscription acceptance under CI load,
+    // re-save alpha.txt with identical content at most once per second while
+    // polling so a healthy build never flakes on attach timing.
     let lastProbeAt = Date.now();
     await expect
       .poll(
@@ -737,6 +851,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
       { projectId: workspace.id, worktreeId },
     );
 
+    // Verify filesystem mutation outcomes on disk.
     expect(readFileSync(targetFileAbsPath, 'utf8')).toBe(
       'served-by-core-daemon-v1\n',
     );
@@ -751,6 +866,8 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
       ),
     ).toBe(false);
 
+    // Verify the live daemon descriptor, advertised manifest, Files read AND
+    // mutation counters, and zero fallbacks across all work counters.
     const launch1Descriptor = readDaemonDescriptor(userDataDir);
     expect(launch1Descriptor).not.toBeNull();
     expect(isProcessAlive(Number(launch1Descriptor.pid))).toBe(true);
@@ -782,6 +899,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
       expect(routeCounters[`files.${op}.daemon.not_capable`] ?? 0).toBe(0);
     }
 
+    // 2. Collection store (core.catalog.collection.*)
     const savedCollection = await window.evaluate(() =>
       window.collections.saveCollection({
         name: 'Daemon Golden Collection',
@@ -804,6 +922,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
       savedCollection.id,
     );
 
+    // 3. Agent definitions (core.agentDefinitions.*)
     const savedAgent = await window.evaluate(() =>
       window.agents.save({
         name: 'Daemon Golden Agent',
@@ -831,6 +950,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     const agentList = await window.evaluate(() => window.agents.list());
     expect(agentList.agents.map((entry) => entry.id)).toContain(savedAgent.id);
 
+    // 4. Terminal settings (core.terminal.settings.*)
     const initialTerminalSettings = await window.evaluate(() =>
       window.api.terminal.getSettings(),
     );
@@ -873,6 +993,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     expect(conflictTerminalSettings.ok).toBe(false);
     expect(conflictTerminalSettings.error?.code).toBe('conflict');
 
+    // 5. Panel layout (core.panelLayout.*)
     await window.evaluate(
       (req) => window.api.panelLayout.saveDefaultLayout(req),
       { surface: 'code', layout: SAMPLE_PANEL_LAYOUT },
@@ -881,6 +1002,12 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
       window.api.panelLayout.loadDefaultLayout({ surface: 'code' }),
     );
     expect(loadedDefaultLayout.layout?.activeGroupId).toBe('g-daemon-golden');
+
+    const initializedMode = await window.evaluate(
+      (req) => window.api.panelLayout.initializeWorktreeMode(req),
+      { projectId: workspace.id, worktreeId, mode: 'minimal' },
+    );
+    expect(initializedMode.mode).toBe('minimal');
 
     await window.evaluate(
       (req) => window.api.panelLayout.saveWorktreeMode(req),
@@ -907,17 +1034,15 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     expect(loadedWorktreeLayout.fileState).toBe('present');
     expect(loadedWorktreeLayout.layout?.activeGroupId).toBe('g-daemon-golden');
 
+    // 6. Workspace repo rules (core.workspace.repoRules.*)
     const presence = await window.evaluate(
-      (workspaceId) =>
-        window.canopyClientTransport.invoke('editor-setup:presence', {
-          workspaceId,
-        }),
+      (workspaceId) => window.api.editorSetup.presence({ workspaceId }),
       workspace.id,
     );
     expect(presence.cursorRulesPresent).toBe(true);
 
     const scanResult = await window.evaluate(
-      (req) => window.canopyClientTransport.invoke('repo-rules:scan', req),
+      (req) => window.api.repoRules.scan(req),
       { workspaceId: workspace.id, worktreeId },
     );
     expect(scanResult.scanId).toBeTruthy();
@@ -928,7 +1053,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     expect(goldenRule).toBeTruthy();
 
     const previewResult = await window.evaluate(
-      (req) => window.canopyClientTransport.invoke('repo-rules:preview', req),
+      (req) => window.api.repoRules.preview(req),
       {
         workspaceId: workspace.id,
         scanId: scanResult.scanId,
@@ -938,7 +1063,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     expect(previewResult.body).toContain('zero-fallback defaults');
 
     const applyResult = await window.evaluate(
-      (req) => window.canopyClientTransport.invoke('repo-rules:apply', req),
+      (req) => window.api.repoRules.apply(req),
       {
         workspaceId: workspace.id,
         enabled: true,
@@ -949,23 +1074,18 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     expect(applyResult.enabled).toBe(true);
 
     const repoRulesStatus = await window.evaluate(
-      (workspaceId) =>
-        window.canopyClientTransport.invoke('repo-rules:status', {
-          workspaceId,
-        }),
+      (workspaceId) => window.api.repoRules.status({ workspaceId }),
       workspace.id,
     );
     expect(repoRulesStatus.enabled).toBe(true);
 
     const repoRulesCheck = await window.evaluate(
-      (workspaceId) =>
-        window.canopyClientTransport.invoke('repo-rules:check', {
-          workspaceId,
-        }),
+      (workspaceId) => window.api.repoRules.check({ workspaceId }),
       workspace.id,
     );
     expect(repoRulesCheck.blocked).toEqual([]);
 
+    // 7. Bots CRUD and settings (core.bots.*)
     const createdBot = await window.evaluate(() =>
       window.api.bots.create({
         idempotencyKey: 'daemon-golden-bot-create-1',
@@ -1011,11 +1131,14 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     expect(editedBot.ok).toBe(true);
     expect(editedBot.bot.name).toBe('Daemon Golden Bot Renamed');
 
+    // 8. Local memory explorer (core.memory.document.*) & memory sync state
     const memorySyncState = await window.evaluate(() =>
       window.api.getMemorySyncState(),
     );
     expect(memorySyncState.availability).toBe('signed_out');
 
+    // Bot memory scopes bypass cloud-account replica reconciliation and exercise
+    // core.memory.document.{list,read,write,delete} directly in core-daemon.
     const botMemoryTopicsDir = path.join(
       userDataDir,
       'bots',
@@ -1058,6 +1181,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     );
     expect(updatedMemoryDoc.revision).not.toBe(readMemoryDoc.revision);
 
+    // 9. Script definition writes (core.script.definition.upsert)
     await window.evaluate((req) => window.api.saveWorkspaceScripts(req), {
       workspaceId: workspace.id,
       scripts: {
@@ -1065,6 +1189,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
       },
     });
 
+    // 10. Hook config writes (core.hookConfig.save)
     await window.evaluate((req) => window.api.saveWorkspaceHooks(req), {
       workspaceId: workspace.id,
       hooks: {
@@ -1074,6 +1199,10 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
       },
     });
 
+    // Verify wire-level daemon execution for ALL ten domains on Launch 1,
+    // including every proven-owner-only operation, the stale-revision terminal
+    // settings conflict returned by core-daemon, script definition counters,
+    // and background service health.
     const wire1 = await readDaemonWireSnapshot(electronApp);
     expect(wire1).not.toBeNull();
     const missingLaunch1WireOps = LAUNCH1_DAEMON_WIRE_OPERATIONS.filter(
@@ -1105,14 +1234,18 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     expect(launch1BgStatus.settingsHeld).not.toBe(true);
     expect(launch1BgStatus.operationTrackingLost).not.toBe(true);
 
+    // Uninstall wire observer and close Launch 1 cleanly while preserving
+    // userDataDir for restart proof.
     await uninstallDaemonWireObserver(electronApp);
     await closeCanopy(electronApp, userDataDir, { keepUserData: true });
     launched = null;
 
+    // ---- Launch 2: prove persistence across restart & clean deletes -------
     launched = await launchTracked({ userDataDir, env: BOTS_ON_ENV });
     await installDaemonWireObserver(launched.electronApp);
     const window2 = launched.window;
 
+    // Files: file written in Launch 1 still reads through daemon.
     const persistedFile = await window2.evaluate(
       (req) => window.api.readFileContent(req),
       {
@@ -1123,6 +1256,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     );
     expect(persistedFile.content).toBe('served-by-core-daemon-v1\n');
 
+    // Collections: persisted across restart, then deleted.
     const persistedCollection = await window2.evaluate(
       (id) => window.collections.loadCollection(id),
       savedCollection.id,
@@ -1138,6 +1272,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     );
     expect(deletedCollection).toBeNull();
 
+    // Agent definitions: persisted across restart, then deleted.
     const persistedAgent = await window2.evaluate(
       (id) => window.agents.get(id),
       savedAgent.id,
@@ -1150,6 +1285,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     );
     expect(deletedAgent).toBeNull();
 
+    // Terminal settings: preset persisted across restart.
     const persistedTerminalSettings = await window2.evaluate(() =>
       window.api.terminal.getSettings(),
     );
@@ -1159,6 +1295,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
       ),
     ).toBe(true);
 
+    // Panel layout: default, mode, and worktree layout persisted; delete works.
     const persistedDefaultLayout = await window2.evaluate(() =>
       window.api.panelLayout.loadDefaultLayout({ surface: 'code' }),
     );
@@ -1186,6 +1323,7 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     expect(deletedWorktreeLayout.fileState).toBe('absent');
     expect(deletedWorktreeLayout.layout).toBeNull();
 
+    // Local memory explorer: updated Bot topic persisted, then deleted.
     const memorySyncState2 = await window2.evaluate(() =>
       window.api.getMemorySyncState(),
     );
@@ -1209,15 +1347,15 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
       'topics/daemon-golden.md',
     );
 
+    // Repo rules: opt-in persisted across restart.
     const persistedRepoRulesStatus = await window2.evaluate(
-      (workspaceId) =>
-        window.canopyClientTransport.invoke('repo-rules:status', {
-          workspaceId,
-        }),
+      (workspaceId) => window.api.repoRules.status({ workspaceId }),
       workspace.id,
     );
     expect(persistedRepoRulesStatus.enabled).toBe(true);
 
+    // Bots: renamed Bot & settings persisted across restart, then Bot deleted
+    // and verified absent.
     const persistedBotRecord = JSON.parse(
       readFileSync(path.join(userDataDir, 'bots.json'), 'utf8'),
     ).bots?.find((entry) => entry.botId === botId);
@@ -1242,6 +1380,9 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     }, botId);
     expect(botAfterDelete.loaded).toBe(false);
 
+    // Script definitions & hook config: persisted across restart, read back
+    // through core.script.definition.list, and deleted through
+    // core.script.definition.delete and core.hookConfig.delete.
     const persistedScripts = await window2.evaluate(
       (req) => window.api.readWorkspaceScripts(req),
       { workspaceId: workspace.id },
@@ -1284,6 +1425,8 @@ test.describe('daemon-routed desktop domains under zero-fallback default (CAN-99
     );
     expect(reloadedWorkspaceAfterClear?.hooks?.['after-setup']).toBeUndefined();
 
+    // Final Launch 2 daemon wire proof, background service health, and
+    // zero-fallback check.
     const wire2 = await readDaemonWireSnapshot(launched.electronApp);
     expect(wire2).not.toBeNull();
     const missingLaunch2WireOps = LAUNCH2_DAEMON_WIRE_OPERATIONS.filter(

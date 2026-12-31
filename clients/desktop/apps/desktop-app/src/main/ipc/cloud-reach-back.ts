@@ -16,6 +16,7 @@ import { getCloudReachBack } from '../mcp/cloud-reach-back/start';
 import { cloudChatsEnabled, signedInAccountId } from './cloud-chats';
 import { registerIpcHandler } from './register';
 
+/** The same id shapes the cloud's desktop connection route accepts. */
 const serverId = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
 const configId = z.string().regex(/^[a-zA-Z0-9._-]{1,128}$/);
 const toolName = z.string().min(1).max(256);
@@ -31,23 +32,32 @@ const allowSchema = z.strictObject({
 
 const DISABLED: CloudReachBackResult = { ok: false, reason: 'disabled' };
 
+/**
+ * The opt-in, off switch and call log of reach-back (CAN-6176 PR 7c): only
+ * the app's own main window may call them, by the same trusted-surface check
+ * as the cloud chats handlers; remote control blocks every channel.
+ */
 export function registerCloudReachBackHandlers(
   resolveSurface: (event: RendererRelayEvent) => RendererRelaySurfaceResolution,
+  reachBack: () => Promise<CloudReachBack | null> = getCloudReachBack,
 ): void {
   const requireMainWindow = (event: RendererRelayEvent): void => {
     let trusted = false;
     try {
       trusted = resolveSurface(event).surface === 'main';
-    } catch {}
+    } catch {
+      // An untrusted sender is refused below.
+    }
     if (!trusted) throw new Error('Untrusted cloud reach-back sender.');
   };
+  /** The service and the signed-in account, or null while either is missing. */
   const ready = async (): Promise<{
     service: CloudReachBack;
     accountId: string;
   } | null> => {
     if (!cloudChatsEnabled()) return null;
     const [service, accountId] = await Promise.all([
-      getCloudReachBack(),
+      reachBack(),
       signedInAccountId(),
     ]);
     return service === null || accountId === null
@@ -103,6 +113,7 @@ export function registerCloudReachBackHandlers(
       const current = await ready();
       if (current === null) return DISABLED;
       const { expectedAccountId, ...optIn } = input.data;
+      // The consent was given for the account shown then; never another.
       if (expectedAccountId !== current.accountId)
         return { ok: false, reason: 'signed_out' };
       try {
@@ -121,7 +132,8 @@ export function registerCloudReachBackHandlers(
         .tuple([serverId, configId])
         .safeParse([givenServerId, givenConfigId]);
       if (!ids.success) return { ok: false, reason: 'rejected' };
-      const service = await getCloudReachBack();
+      // Turning off works with the flag off too: it only ever stops serving.
+      const service = await reachBack();
       if (service === null) return DISABLED;
       try {
         const cloudRemoved = await service.controller.disallow(...ids.data);

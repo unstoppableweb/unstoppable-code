@@ -21,6 +21,8 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 
+// One proven-peer session and shutdown signal for execution reads and writes.
+// Visibility writes retain their key across uncertain outcomes.
 export const DAEMON_PIPELINE_EXECUTION_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -29,6 +31,7 @@ export const DAEMON_PIPELINE_EXECUTION_PLATFORMS: Readonly<
   win32: true,
 };
 
+/** Visibility writes select every host and retain the proven-peer capability check. */
 export const DAEMON_PIPELINE_EXECUTION_WRITE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -45,6 +48,7 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
+/** Reads only local state: a selected host and the daemon not latched unreachable. */
 export function selectDaemonPipelineExecutionRoute(): boolean {
   const platform = hostPlatform();
   return (
@@ -152,6 +156,11 @@ type DaemonPipelineVisibilityResult =
   | {
       readonly served: true;
       readonly found: false;
+      /**
+       * The daemon settled the key without writing: no stored run, or the
+       * store's owner fence refused because another live process (Electron
+       * main for a run it executes) owns the run.
+       */
       readonly reason: 'not_found' | 'owned_elsewhere';
     }
   | { readonly served: false };
@@ -180,6 +189,17 @@ function visibilityOutcomeUnknown(
   );
 }
 
+/**
+ * Enclose the complete IPC intent, including ownership selection and local
+ * fallback. This queue orders intents from this Electron main only. Across
+ * processes, every visibility write (main's and the daemon's) is a
+ * read-modify-write of `pipeline-executions/<id>.json` under the store's
+ * cross-process execution lock and owner fence, and the daemon refuses a
+ * disconnected caller's request under that lock, so a restart cannot let an
+ * older daemon request land after a newer local choice. (A live run's own
+ * executor saves its in-memory state whole, without merging `hidden`; that
+ * gap is recorded in CAN-9910-f12836-execution-visibility.yaml.)
+ */
 export async function withPipelineExecutionVisibilityWrite<T>(
   executionId: string,
   run: () => Promise<T>,
@@ -202,6 +222,7 @@ export async function withPipelineExecutionVisibilityWrite<T>(
   }
 }
 
+/** Called inside the complete visibility queue; retains uncertain keys across IPC calls. */
 export function setPipelineExecutionHiddenInDaemon(
   executionId: string,
   hidden: boolean,
@@ -209,6 +230,7 @@ export function setPipelineExecutionHiddenInDaemon(
   return settlePipelineExecutionVisibility(executionId, hidden);
 }
 
+/** Inside the visibility queue, settle older daemon work before a newly local write. */
 export async function reconcilePendingPipelineExecutionVisibilityInDaemon(
   executionId: string,
 ): Promise<void> {
@@ -221,10 +243,13 @@ export async function reconcilePendingPipelineExecutionVisibilityInDaemon(
 async function settlePipelineExecutionVisibility(
   executionId: string,
   hidden: boolean,
+  // False when only settling older work before main's own local write.
   dispatchCurrent = true,
 ): Promise<DaemonPipelineVisibilityResult> {
   const pending = pendingVisibilityWrites.get(executionId);
   const fallback = (): DaemonPipelineVisibilityResult => {
+    // An earlier dispatched request may still finish. Neither an unhealthy
+    // daemon nor a missing capability permits another writer to bypass it.
     if (pending) throw visibilityOutcomeUnknown(pending);
     return { served: false };
   };
@@ -282,6 +307,7 @@ async function settlePipelineExecutionVisibility(
         pipelineExecutionErrorCode(wrapped) ===
         'core.pipeline.executionOwnedElsewhere'
       ) {
+        // A durable owner_refused receipt: the request installed nothing.
         pendingVisibilityWrites.delete(executionId);
         return { served: true, found: false, reason: 'owned_elsewhere' };
       }
@@ -290,6 +316,8 @@ async function settlePipelineExecutionVisibility(
         pendingVisibilityWrites.delete(executionId);
         return { served: false };
       }
+      // Keep the key for all other failures, including incomplete receipts:
+      // a later IPC call must settle this request before admitting another.
       throw wrapped instanceof CanopyClientError
         ? new CanopyOperationError(wrapped.payload, wrapped)
         : wrapped;
@@ -298,6 +326,8 @@ async function settlePipelineExecutionVisibility(
 
   if (pending) {
     const settled = await send(pending, true);
+    // An owner_refused receipt records who owned the run when the earlier
+    // request ran, not now: dispatch the current choice under a fresh key.
     const refusedEarlier =
       dispatchCurrent &&
       settled.served &&

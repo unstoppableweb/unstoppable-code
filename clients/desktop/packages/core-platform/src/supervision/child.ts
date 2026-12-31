@@ -11,6 +11,7 @@ type Source = PlatformChildEnvironmentRequest['source'];
 type Check = (value: string) => boolean;
 
 const WIN32_DRIVE = /^[A-Za-z]:\\/;
+// Drive or UNC; rejects drive-relative, rooted-only, and `\\?\` / `\\.\` (as paths.ts).
 const WIN32_QUALIFIED =
   /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![?.][\\/])[^\\/]+[\\/]+[^\\/])/;
 const POSIX_SYSTEM_PATH = ['/usr/bin', '/bin', '/usr/sbin', '/sbin'];
@@ -19,6 +20,7 @@ function invalid(key: string): Error {
   return new Error(`Invalid child environment ${key}`);
 }
 
+/** Windows names are case-insensitive; never choose between conflicting values. */
 function selector(
   os: PlatformOperatingSystem,
   source: Source,
@@ -54,6 +56,7 @@ export function createChildServices(
     : (value): boolean => path.posix.isAbsolute(value);
   const safe = (value: string, check: Check): boolean =>
     check(value) && Array.from(value).every((c) => c >= ' ' && c !== '\x7f');
+  // Values that land in PATH must not smuggle extra list entries.
   const listable = (value: string, check: Check = absolute): boolean =>
     safe(value, check) && !value.includes(delimiter);
 
@@ -62,6 +65,7 @@ export function createChildServices(
   }: PlatformChildProcessRequest): PlatformChildProcessOptions {
     if (lifetime !== 'owned' && lifetime !== 'independent')
       throw new Error('Invalid child process lifetime');
+    // POSIX children lead their group; Windows independent children escape libuv's parent-exit job.
     return Object.freeze({
       detached: !win32 || lifetime === 'independent',
       windowsHide: win32,
@@ -104,14 +108,15 @@ export function createChildServices(
       required('USERPROFILE');
       required('APPDATA');
       for (const key of ['LOCALAPPDATA', 'TEMP', 'TMP']) take(key);
+      // Bad optional discovery hints must not prevent daemon startup.
       const readGitInput = selector(os, source, 'omit');
       for (const key of [
         'ProgramFiles',
         'ProgramFiles(x86)',
         'CANOPY_GIT_EXECUTABLE',
-        'PSModuleAnalysisCachePath',
       ]) {
         const value = readGitInput(key);
+        // Preserve rejected overrides for facts; execution validation stays with Git selection.
         const check = (candidate: string): boolean =>
           key === 'CANOPY_GIT_EXECUTABLE' || absolute(candidate);
         if (value && safe(value, check)) env[key] = value;
@@ -119,17 +124,18 @@ export function createChildServices(
     } else {
       required('HOME');
       take('TMPDIR');
-      if (os === 'linux') {
+      // XDG spec: unset, empty, or relative values are ignored, as in paths.ts.
+      if (os === 'linux')
         for (const key of [
           'XDG_DATA_HOME',
           'XDG_CONFIG_HOME',
           'XDG_RUNTIME_DIR',
         ])
           if (path.posix.isAbsolute(read(key) ?? '')) take(key);
-        const bus = read('DBUS_SESSION_BUS_ADDRESS');
-        if (bus && safe(bus, (value): boolean => value.trim() === value))
-          env.DBUS_SESSION_BUS_ADDRESS = bus;
-      }
+      // CAN-9913 PR 7.10c: the Git the desktop runs (its published or
+      // inherited override), as on Windows. Optional: a missing, relative or
+      // control-bearing value is omitted, never fatal; Git selection still
+      // validates it. PATH is unchanged.
       const git = read('CANOPY_GIT_EXECUTABLE');
       if (git && safe(git, absolute)) env.CANOPY_GIT_EXECUTABLE = git;
     }

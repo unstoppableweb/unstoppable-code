@@ -2,7 +2,6 @@ import { useEffect } from 'react';
 import { flushSync } from 'react-dom';
 import { subscribeToChatEvents } from '@/lib/chatEventFanout';
 import { chatStoreRenderView, useChatStore } from '@/stores/chatStore';
-import { installStoppedSends } from '@/lib/chatDraftInbox';
 import { windowFrameScheduler } from '@/stores/chat/frame-batched-store-view';
 import { applyChatStateChangedForRender } from '@/stores/chat/render-cadence';
 import {
@@ -22,8 +21,6 @@ import { decodeGatewayTurnFailure } from '@canopy/ipc-canopy-client';
 import { GATEWAY_TURN_FAILED_EVENT_TYPE } from '@canopy/desktop-shared/types';
 import { useIngestionLagStore } from '@/stores/ingestionLagStore';
 import { usePromptSuggestionStore } from '@/stores/promptSuggestionStore';
-import { useGitHubStore } from '@/stores/githubStore';
-import { getChatToastAttribution } from '@/stores/chat/notifications';
 import { invalidateAiCreditsAvailabilityCache } from '@/hooks/useAiCreditsAvailability';
 import { invalidateSharedAiCreditsRead } from '@/lib/openBillingPage';
 import {
@@ -60,14 +57,17 @@ import {
   isAiCreditsRoutingStatusEventData,
   isAiCreditsUsageLimitEventData,
   isChatIngestionLagEventData,
-  isChatNoticeEventData,
   isNoBillingSourceErrorEventData,
   isPromptSuggestionEventData,
-  isRefusedBeforeStartEventData,
   isTransientRetryStateEventData,
   PROMPT_SUGGESTION_EVENT_TYPE,
 } from '@canopy/desktop-shared/types';
 
+/**
+ * Bind a no-billing refusal to the composer submission it refused, so the
+ * composer can get the prompt back (CAN-5348). The event is already applied,
+ * so the transcript's newest user message is the refused turn's.
+ */
 function recordComposerRecoveryAbort(
   target: {
     projectId: string;
@@ -78,6 +78,7 @@ function recordComposerRecoveryAbort(
 ): void {
   if (!isRecord(data) || typeof data.canopy_turn_user_message_id !== 'string')
     return;
+  // A child refusal must never restore the root composer's inputs.
   if (typeof data.parent_tool_use_id === 'string') return;
   composerRecoveryStore.recordAbort(composerRecoveryKey(target), {
     lastUserMessageId: data.canopy_turn_user_message_id,
@@ -123,8 +124,8 @@ export function useChatEventSubscriptions(): void {
     (s) => s.handleDeferredToolsReloadEvent,
   );
 
-  useEffect(() => installStoppedSends(), []);
-
+  // Closing a tab/workspace releases snapshots even when its composer is not
+  // mounted. Temporary transcript loading keeps the tab and its recovery.
   useEffect(
     () =>
       useChatStore.subscribe((state, previous) => {
@@ -155,6 +156,8 @@ export function useChatEventSubscriptions(): void {
               composerRecoveryStore.forget(key);
               continue;
             }
+            // The claim covers our own reservation mutations only. Once it
+            // ends, every later user edit must invalidate delayed recovery.
             if (recovery?.claimed) continue;
             const selections = state.pendingEditorSelections[tab.id];
             const previousSelections = previous.pendingEditorSelections[tab.id];
@@ -176,6 +179,15 @@ export function useChatEventSubscriptions(): void {
     [],
   );
 
+  // Revisioned canonical chat-state stream. Registered before any snapshot
+  // query this renderer issues (listener-before-query): scopes hydrated via
+  // `hydrateChatScopeRevisioned` buffer events received while their snapshot
+  // request is pending and apply them in committed revision order.
+  //
+  // Every event applies to the store on arrival, so all non-React readers see
+  // it at once. Streamed content (`isStreamedContentEvent`) reaches React
+  // once per animation frame through `chatStoreRenderView`; any other store
+  // update, user input, the window hiding, and unsubscribe publish it sooner.
   useEffect(() => {
     const stateBackends = chatBackends().filter(
       (backend) => typeof backend.chat.onStateChanged === 'function',
@@ -183,6 +195,9 @@ export function useChatEventSubscriptions(): void {
     if (stateBackends.length === 0) return;
     const scheduler = windowFrameScheduler();
     const flush = (): void => chatStoreRenderView.flush();
+    // Input commits pending content before the event reaches React's
+    // handlers, so they act on what is current. A dispatched event gets no
+    // microtask checkpoint between listeners, so the render is flushed here.
     const flushForInput = (): void => {
       if (!chatStoreRenderView.hasPendingNotification()) return;
       flushSync(flush);
@@ -230,6 +245,9 @@ export function useChatEventSubscriptions(): void {
 
   useEffect(() => {
     let active = true;
+    // Track the turn that actually used credits, independently of which chat
+    // or model happens to be visible when it finishes. A fallback can turn
+    // routing off before the terminal event; retain that turn's charge flag.
     const chargedTurns = new Set<string>();
     const retryTargetsUpdatedAfterSnapshotRequest = new Set<string>();
     const syntheticGatewayErrorCandidates = new Map<
@@ -250,26 +268,11 @@ export function useChatEventSubscriptions(): void {
         }
         return;
       }
-      if (isChatNoticeEventData(event.data)) {
-        const { meta, onClick } = getChatToastAttribution({
-          projectId: event.projectId,
-          worktreeId: event.worktreeId,
-          chatId: event.chatId,
-        });
-        useGitHubStore
-          .getState()
-          .addToast(event.data.text, 'warning', onClick, {
-            category: 'Chat',
-            ...meta,
-            forceInApp: true,
-            suppressOsNotification: true,
-          });
-        return;
-      }
       if (
         isRecord(event.data) &&
         event.data.type === PROMPT_SUGGESTION_EVENT_TYPE
       ) {
+        // Transient, like ingestion lag: never reaches the transcript.
         if (isPromptSuggestionEventData(event.data)) {
           usePromptSuggestionStore.getState().setSuggestion(
             {
@@ -289,6 +292,9 @@ export function useChatEventSubscriptions(): void {
         isRecord(event.data) &&
         event.data.type === GATEWAY_TURN_FAILED_EVENT_TYPE
       ) {
+        // Composer state, never a transcript row (CAN-9268). A malformed or
+        // contradictory payload is dropped: it must never make a delivery
+        // claim.
         const failure = decodeGatewayTurnFailure(event.data);
         if (failure) {
           const target = {
@@ -307,9 +313,9 @@ export function useChatEventSubscriptions(): void {
           }
           const tab = useChatStore
             .getState()
-            .worktreeChats[`${event.projectId}/${event.worktreeId}`]?.tabs.find(
-              (candidate) => candidate.id === event.chatId,
-            );
+            .worktreeChats[
+              `${event.projectId}/${event.worktreeId}`
+            ]?.tabs.find((candidate) => candidate.id === event.chatId);
           useGatewayTurnFailureStore
             .getState()
             .setFailure(
@@ -325,6 +331,9 @@ export function useChatEventSubscriptions(): void {
       const startedAt = performance.now();
       handleChatEvent(event);
       recordChatEventApplied(event, startedAt);
+      // AI Credits routing status + usage-limit signals flow through the same
+      // event pipeline for every surface, so feed the shared target-keyed banner
+      // store here once — the shared banners then work on any surface (CAN-838).
       const target = {
         projectId: event.projectId,
         worktreeId: event.worktreeId,
@@ -360,11 +369,15 @@ export function useChatEventSubscriptions(): void {
         }
         if (data.type === 'canopy_user_prompt') {
           chargedTurns.delete(turnKey);
+          // A new turn, including Try again, supersedes the failed one; its
+          // own failure, if any, brings its own evidence.
           if (typeof data.canopy_turn_user_message_id === 'string') {
             useGatewayTurnFailureStore
               .getState()
               .clearForChat(target, data.canopy_turn_user_message_id);
           }
+          // Persistent sessions emit routing at spawn. A later turn inherits
+          // that authoritative route until main reports a route change.
           if (
             useAiCreditsBannerStore.getState().routingActiveByChat[
               chatBannerKey(target)
@@ -388,6 +401,8 @@ export function useChatEventSubscriptions(): void {
           refreshAiCreditsAfterChargedTurn();
         }
       }
+      // A successful root turn cannot need refusal recovery, including a
+      // tool-free completion in a background chat whose composer is unmounted.
       if (
         isRecord(data) &&
         typeof data.canopy_turn_user_message_id === 'string' &&
@@ -422,6 +437,7 @@ export function useChatEventSubscriptions(): void {
         useAiCreditsBannerStore.getState().setUsageLimit(target, {
           provider: event.data.provider,
           resetsAt: event.data.resetsAt,
+          // Main's identity for this interruption (CAN-8555).
           ...(typeof interruptedTurnId === 'string'
             ? { interruptedTurnId }
             : {}),
@@ -430,25 +446,63 @@ export function useChatEventSubscriptions(): void {
             ? { detectedAt: event.data.detectedAt }
             : {}),
         });
+        // Credits were just exhausted for this provider — drop all three cached
+        // AI Credits reads so they re-fetch immediately instead of showing stale
+        // state until the TTL lapses: the availability cache so the model picker
+        // re-gates gateway models (CAN-838), and the usage cache so the Usage
+        // tile and the sidebar low-balance alert reflect the new balance.
         invalidateAiCreditsAvailabilityCache();
         invalidateAiCreditsUsageCache();
+        // ...and the recovery flows' retained answer, which is a THIRD cache.
+        // It gates whether the recovery modal auto-commits a model on coverage,
+        // so leaving it behind here would let a click after exhaustion commit a
+        // model that can no longer run.
         invalidateSharedAiCreditsRead();
       } else if (isAiCreditsNoBillingSourceEventData(event.data)) {
+        // A turn reached the hosted gateway and nothing could pay for it
+        // (CAN-2413). Distinct from the pre-flight abort below: this one
+        // already failed mid-turn, so the composer banner is the only recovery
+        // affordance the user gets besides the in-transcript notice.
         useAiCreditsBannerStore.getState().setNoBillingSource(target, {
           provider: event.data.provider,
         });
+        // Same reason the usage-limit branch invalidates: the renderer's 60s
+        // caches would otherwise keep reporting credits as spendable, which
+        // both hides the banner's derived path and leaves gateway models
+        // selectable as if the balance were fine.
         invalidateAiCreditsAvailabilityCache();
         invalidateAiCreditsUsageCache();
+        // Same third cache as the usage-limit branch: this turn already proved
+        // nothing can pay, so a retained "covered" answer must not survive to
+        // auto-commit a model in the recovery modal.
         invalidateSharedAiCreditsRead();
+        // The composer decides later whether the refused turn did any work.
         recordComposerRecoveryAbort(target, event.data);
       } else if (isNoBillingSourceErrorEventData(event.data)) {
+        // The turn was aborted because nothing could pay for it (ECW-9091).
+        // `NoBillingSourceBanner` is the visible remedy, but it gates on the
+        // renderer's 60s availability cache while the backstop gates on the
+        // main process's 30s routing context — so across a credits-exhaustion
+        // transition the backstop can fire while the renderer still believes
+        // credits are spendable and hides the banner. That would be a fully
+        // silent send: no reply, no rendered error (the desktop transcript has
+        // no error-string surface), and no usage-limit event to invalidate on,
+        // because no provider request was ever made.
+        //
+        // Dropping all three cached reads closes that window: the banner and the
+        // model picker re-gate on the next render instead of waiting out the
+        // TTL. This is what makes the `error_code` an actual signal rather than
+        // a marker, matching the Ollama precedent it was modeled on.
         invalidateAiCreditsAvailabilityCache();
         invalidateAiCreditsUsageCache();
+        // The recovery flows' retained answer is the third; see the
+        // usage-limit branch above.
         invalidateSharedAiCreditsRead();
         recordComposerRecoveryAbort(target, event.data);
-      } else if (isRefusedBeforeStartEventData(event.data)) {
-        recordComposerRecoveryAbort(target, event.data);
       } else if (isTransientRetryStateEventData(event.data)) {
+        // Transient provider-error retry state flows through the same event
+        // pipeline; feed the shared target-keyed store so the retry banner
+        // renders on any surface. `active: false` clears it.
         retryTargetsUpdatedAfterSnapshotRequest.add(
           `${target.projectId}/${target.worktreeId}/${target.chatId}`,
         );
@@ -470,7 +524,10 @@ export function useChatEventSubscriptions(): void {
           useTransientRetryBannerStore.getState().setState(entry, entry.data);
         }
       })
-      .catch((): void => {});
+      .catch((): void => {
+        // Push events remain authoritative if the initial snapshot is
+        // unavailable during renderer startup.
+      });
     return (): void => {
       active = false;
       unsubscribe();

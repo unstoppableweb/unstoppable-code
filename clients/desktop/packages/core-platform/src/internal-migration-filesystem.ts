@@ -25,13 +25,18 @@ export interface WindowsMigrationFilesystem {
   inspect(path: string): MigrationFilesystemObservation;
   mkdir(path: string): void;
   copy(from: string, to: string): void;
+  /** Preserve admitted source ACL/attributes/times on an existing file or directory. */
   finish(from: string, to: string): void;
   read(path: string): Buffer;
+  /** Publish a private replacement without changing readonly destination attributes. */
   replace(from: string, to: string): void;
+  /** In-process copy-flush receipt, never reconstructed from disk. */
   hasReadonlyCopyFlush(path: string): boolean;
+  /** Only journaled construction/publication roots; descendants stay handle-relative. */
   removeRecordedTree(path: string, identity: string): void;
 }
 
+/** Trusted host injection only; no runtime lookup or enabled migration caller. */
 export function createWindowsMigrationFilesystem(
   ownedChildPath: string,
 ): WindowsMigrationFilesystem {
@@ -85,6 +90,8 @@ export function createWindowsMigrationFilesystem(
     },
     copy(from: string, to: string): void {
       const value = native('copy', from, to);
+      // Directories have no content-flush receipt; regular copies return one
+      // only after metadata/readonly and FlushFileBuffers on the retained handle.
       if (value !== undefined) {
         const copied = observation(value);
         if (copied.attributes & 1)

@@ -1,3 +1,15 @@
+/**
+ * Format 4 promotion qualification (CAN-6191, for the CAN-6189 switch).
+ *
+ * Promotion is one way, so before any build promotes a scope this suite pins:
+ * a load crashed at every promotion boundary reopens with every acknowledged
+ * row; a build with promotion off (every stable release so far, and any build
+ * after a stop) keeps a promoted or half-promoted scope as it is; the
+ * rollback round trip, where a promoting build's scope is read, written and
+ * checkpointed with promotion off and then reopened by the promoting build;
+ * and an older reader refusing a promoted scope without changing a byte.
+ * test:platform-services runs it on Linux, macOS and Windows.
+ */
 import { randomUUID } from 'node:crypto';
 import {
   cp,
@@ -14,12 +26,11 @@ import type { DelegationChildRow } from '@canopy/agent-transcript';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
 import { ChatStorageV2 } from '../lib/chat-storage-v2';
 import { ChatStorageNewerFormatError } from '../lib/chat-delta-journal/format';
-import '../lib/chat-storage-host-ports';
 import {
   ChatDeltaJournalWriter,
   promoteToFormat4Journal,
-} from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer';
-import type { DeltaJournalBoundary } from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer';
+} from '../lib/chat-delta-journal/writer';
+import type { DeltaJournalBoundary } from '../lib/chat-delta-journal/writer';
 import {
   CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
   releaseChatScopeWriterLock,
@@ -30,8 +41,8 @@ import {
   parseStreamCatalog,
   streamCatalogPath,
   streamRegistryPaths,
-} from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/stream-registry';
-import { delegationStreamKey } from '@canopy/core-runtime/node/chat/storage/transcript-stream-paths';
+} from '../lib/chat-delta-journal/stream-registry';
+import { delegationStreamKey } from '../lib/transcript-stream-paths';
 import {
   ChatStorageBackupError,
   backupChatStorage,
@@ -50,8 +61,7 @@ import {
   streaming,
 } from './helpers/chat-delta-journal-scope';
 
-const DAEMON_WRITER = { writerPrincipal: 'daemon' } as const;
-
+// Real syncs dominate: 79% of case time is F_FULLFSYNC on macOS, about 5x slower on the CI runner (CAN-6971).
 jest.setTimeout(60_000);
 
 const scope = { projectId: 'project', worktreeId: 'scope' };
@@ -64,6 +74,7 @@ const pathsAt = (
   journal: join(root, 'chat-journals', 'scope.jsonl'),
 });
 
+/** The options each kind of build passes, minus host probes. */
 const PROMOTING: ChatStateV2RepositoryOptions = {
   enableFormat4: true,
   deltaJournalIncrementalStreamMetadata: true,
@@ -93,6 +104,13 @@ afterEach(async () => {
   }
 });
 
+/**
+ * CAN-6995: a scope's writer lock stays open until the process exits, and on
+ * Windows an open lock file makes removing the test root fail EBUSY. Every
+ * writer is drained by now, so release each lock taken under `dir`
+ * (`<anchor>/chat-storage-writer-locks/<scope>.lock` guards
+ * `<anchor>/chat-storage-v2/<scope>`).
+ */
 async function releaseWriterLocksUnder(dir: string): Promise<void> {
   const entries = await readdir(dir, { recursive: true, withFileTypes: true });
   for (const entry of entries) {
@@ -118,7 +136,6 @@ function repository(
 ): ChatStateV2Repository {
   return drainAfterTest(
     new ChatStateV2Repository({
-      ...DAEMON_WRITER,
       resolvePaths: () => pathsAt(at),
       deltaJournalIdleCheckpointMs: 60_000,
       ...options,
@@ -126,6 +143,7 @@ function repository(
   );
 }
 
+/** A format 3 (delta journal) scope with one chat, as stable builds leave it. */
 async function seed(
   at = root,
 ): Promise<{ store: ChatStorageV2; backend: ChatStateV2Backend }> {
@@ -134,11 +152,8 @@ async function seed(
     scopeSource([
       { id: 'chat', messages: [message('initial', 'Initial', 'user')] },
     ]),
-    undefined,
-    DAEMON_WRITER,
   );
   const backend = new ChatStateV2Backend(store, {
-    ...DAEMON_WRITER,
     enableFormat4: true,
     deltaJournal: {},
   });
@@ -201,6 +216,7 @@ describe('promotion crash images', () => {
     'reopen',
   ]);
 
+  /** A child written after publication survives later loads unchanged. */
   async function retainPostPublicationChild(
     target: ChatStateV2Repository,
     at: string,
@@ -260,6 +276,7 @@ describe('promotion crash images', () => {
           retired = options?.writer;
           return promote(selected, options);
         });
+      // The image is taken at the fault, before recovery can repair it.
       const stop = async (): Promise<void> => {
         injected = true;
         await cp(live, crash, { recursive: true });
@@ -349,6 +366,8 @@ describe('promotion crash images', () => {
       );
       expect(await target.getRevision(scope)).toBe(2);
 
+      // The crash image itself, opened with promotion off, has every
+      // acknowledged row and keeps the format it reached.
       jest.restoreAllMocks();
       const imageStore = ChatStorageV2.fromLegacyPaths(pathsAt(crash));
       const image = repository(PROMOTION_OFF, crash);
@@ -365,6 +384,7 @@ describe('promotion crash images', () => {
         await retainPostPublicationChild(target, live);
         await retainPostPublicationChild(image, crash);
       }
+      // Fresh promoting repositories resume the image, twice.
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const resumed = repository(PROMOTING, crash);
         await resumed.getState(scope);
@@ -387,7 +407,6 @@ describe('promotion off keeps a promoted or half-promoted scope as it is', () =>
     backend.releaseJournal();
     await expect(
       promoteToFormat4Journal(store, {
-        ...DAEMON_WRITER,
         onBoundary: (point) =>
           point === 'manifest-temp-written'
             ? Promise.reject(new Error('before-publication'))
@@ -414,7 +433,6 @@ describe('promotion off keeps a promoted or half-promoted scope as it is', () =>
       );
       await expect(
         promoteToFormat4Journal(store, {
-          ...DAEMON_WRITER,
           onBoundary: (point) =>
             point === 'manifest-temp-written'
               ? Promise.reject(new Error('stop'))
@@ -430,10 +448,7 @@ describe('promotion off keeps a promoted or half-promoted scope as it is', () =>
       } else if (kind === 'nonempty') {
         const other = await seed(join(root, 'other'));
         other.backend.releaseJournal();
-        const writer = await promoteToFormat4Journal(
-          other.store,
-          DAEMON_WRITER,
-        );
+        const writer = await promoteToFormat4Journal(other.store);
         const current = writer.indexes();
         await writer.commit({
           expectedRevision: 0,
@@ -450,7 +465,7 @@ describe('promotion off keeps a promoted or half-promoted scope as it is', () =>
           await readFile(join(other.store.directory, 'delta-journal-v2.log')),
         );
       } else {
-        await promoteToFormat4Journal(store, DAEMON_WRITER);
+        await promoteToFormat4Journal(store);
         await writeFile(join(store.directory, 'delta-journal.log'), selectedV1);
       }
       const selected =
@@ -523,6 +538,9 @@ describe('rollback round trip', () => {
       }
     };
 
+    // The promoting build promotes on load, then writes three streams across
+    // two checkpoints; only the first changes in the second, so the other
+    // descriptors keep the earlier checkpoint's stamp (incremental metadata).
     const promoting = repository(PROMOTING);
     await promoting.getState(scope);
     expect(await store.format()).toBe('v4');
@@ -560,6 +578,9 @@ describe('rollback round trip', () => {
     for (const stamp of stamps.slice(1))
       expect(stamp).toBeLessThan(catalog.checkpointRevision);
 
+    // A build with promotion off (v1.18.0 and v1.19.0 ship that way) reads
+    // everything, writes the parent and a follow-up generation's stream, and
+    // checkpoints. The scope stays format 4.
     const rollback = repository(PROMOTION_OFF);
     await expectEveryStream(rollback);
     expect(await rollback.hasMessage(scope, 'chat', 'initial')).toBe(true);
@@ -582,6 +603,8 @@ describe('rollback round trip', () => {
     await rollback.drainAll();
     expect(await store.format()).toBe('v4');
 
+    // The promoting build reopens it, reads every stream and both parent
+    // writes, and keeps writing.
     const again = repository(PROMOTING);
     await expectEveryStream(again);
     expect(await again.hasMessage(scope, 'chat', 'during-rollback')).toBe(true);
@@ -589,6 +612,7 @@ describe('rollback round trip', () => {
     await again.flushScope(scope);
     await again.drainAll();
 
+    // And a second rollback reads the result.
     const second = repository(PROMOTION_OFF);
     await expectEveryStream(second);
     expect(await store.format()).toBe('v4');
@@ -596,13 +620,16 @@ describe('rollback round trip', () => {
 });
 
 describe('the new production defaults are inert while promotion is off (CAN-6192)', () => {
+  /** Production options before CAN-6192: no format 4 handling, full restaging. */
   const BEFORE: ChatStateV2RepositoryOptions = {};
+  /** Production options after CAN-6192, with the promotion flag off. */
   const AFTER: ChatStateV2RepositoryOptions = {
     enableFormat4: true,
     deltaJournalIncrementalStreamMetadata: true,
     format4Promotion: () => false,
   };
 
+  /** Loads, writes, checkpoints, asks spawn readiness and reopens the scope. */
   async function exercise(
     options: ChatStateV2RepositoryOptions,
     at: string,
@@ -661,6 +688,8 @@ describe('the new production defaults are inert while promotion is off (CAN-6192
   }
 
   it('a format 3 scope ends with byte-identical files under the old and new defaults', async () => {
+    // Only the clock is fixed, so the files' timestamps match; timers and IO
+    // stay real.
     jest.useFakeTimers({
       now: 1_800_000_000_000,
       doNotFake: [
@@ -696,6 +725,8 @@ describe('the new production defaults are inert while promotion is off (CAN-6192
     expect(await ChatStorageV2.fromLegacyPaths(pathsAt(after)).format()).toBe(
       'v3',
     );
+    // Neither the format 4 journal nor any stream metadata exists, so the
+    // incremental metadata writer had nothing to write.
     for (const path of Object.keys(expected)) {
       expect(path).not.toMatch(/delta-journal-v2\.log$/);
       expect(path).not.toMatch(/transcripts\/delegations\//);
@@ -733,6 +764,7 @@ describe('the new production defaults are inert while promotion is off (CAN-6192
 });
 
 describe('the promotion stop switch (CAN-6192)', () => {
+  /** The options a normal build passes, with the flag under the test's control. */
   function switched(flag: { on: boolean }): ChatStateV2RepositoryOptions {
     return { ...PROMOTING, format4Promotion: () => flag.on };
   }
@@ -824,6 +856,9 @@ describe('the promotion stop switch (CAN-6192)', () => {
     expect(attempts).toBe(1);
     expect(await store.format()).toBe('v3');
 
+    // The retry's backoff passes and the scope sees activity, so the retry is
+    // due, but the switch is now off. Cap the reconciliation loop so a
+    // regression fails here instead of spinning forever.
     flag.on = false;
     now += 10;
     const wantsRepromotion: unknown = Reflect.get(
@@ -855,11 +890,14 @@ describe('the promotion stop switch (CAN-6192)', () => {
       );
       await target.getRevision(scope);
     }
+    // The runaway loop queues itself after each reconcile, so give it real
+    // time to show.
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(asked).toBeLessThan(20);
     expect(attempts).toBe(1);
     expect(await store.format()).toBe('v3');
 
+    // Back on, the kept retry runs at the next activity.
     flag.on = true;
     await target.transact(
       scope,
@@ -912,10 +950,7 @@ describe('an older reader refuses a promoted scope', () => {
     const older = ChatStorageV2.fromLegacyPaths(pathsAt(root), {
       maxManifestVersion: 3,
     });
-    const reader = new ChatStateV2Backend(older, {
-      ...DAEMON_WRITER,
-      deltaJournal: {},
-    });
+    const reader = new ChatStateV2Backend(older, { deltaJournal: {} });
     await expect(reader.load()).rejects.toBeInstanceOf(
       ChatStorageNewerFormatError,
     );
@@ -959,6 +994,7 @@ describe('CAN-7167 chat storage backup and restore', () => {
   });
   const person = { confirmedBy: 'person' as const, log: (): void => undefined };
 
+  /** The chat store's files under `at`, by content only. */
   async function chatBytes(
     at: string,
   ): Promise<Array<{ path: string; size: number; sha256: string }>> {
@@ -971,6 +1007,7 @@ describe('CAN-7167 chat storage backup and restore', () => {
     return files;
   }
 
+  /** A promoted format 4 scope with one delegation stream, settled on disk. */
   async function promotedScope(at: string): Promise<void> {
     const { backend } = await seed(at);
     backend.releaseJournal();
@@ -1228,6 +1265,7 @@ describe('CAN-7167 chat storage backup and restore', () => {
     ).toEqual(['next']);
   });
 
+  /** Every folder at or below `top`. */
   async function foldersFrom(top: string): Promise<string[]> {
     const found = [top];
     for (const entry of await fs.readdir(top, { withFileTypes: true }))
@@ -1243,6 +1281,8 @@ describe('CAN-7167 chat storage backup and restore', () => {
       join(root, 'workspaces', 'ws', 'chat-storage-v2'),
       { recursive: true },
     );
+    // The backup names its folders from the real data root; a temp folder
+    // behind a link (macOS /var) or a short name (Windows) must match it.
     const at = await fs.realpath(root);
     const flushed = new Set<string>();
     const recording = {
@@ -1340,6 +1380,7 @@ describe('CAN-7167 chat storage backup and restore', () => {
     );
   });
 
+  /** The staging folders restores left beside the backups. */
   async function stagingFolders(): Promise<string[]> {
     const folder = join(root, 'backups', 'chat-storage');
     return (await fs.readdir(folder))

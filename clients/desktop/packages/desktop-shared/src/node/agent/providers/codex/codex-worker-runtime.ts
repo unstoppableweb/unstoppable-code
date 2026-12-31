@@ -29,6 +29,7 @@ let runtimeService: CodexRuntimeService | null = null;
 let shutdownPromise: Promise<void> | null = null;
 const replacementListeners = new Set<() => void>();
 
+/** Account-scoped caches built from the old runtime must not outlive it. */
 export function onCodexWorkerRuntimeReplaced(listener: () => void): () => void {
   replacementListeners.add(listener);
   return (): void => {
@@ -40,10 +41,18 @@ function notifyRuntimeReplaced(): void {
   for (const listener of Array.from(replacementListeners)) {
     try {
       listener();
-    } catch {}
+    } catch {
+      // A cache observer must never block runtime shutdown.
+    }
   }
 }
 
+/**
+ * The in-process worker's one Codex runtime (CAN-4117): the shared app-server
+ * pool, MCP secret broker and capability leases every desktop Codex session
+ * uses. Only this module creates it, and only the app-quit stage
+ * `codex-runtime` shuts it down (check:codex-runtime-ownership CX2).
+ */
 export function acquireCodexWorkerRuntime(): CodexRuntimeService {
   if (!runtimeService) {
     codexProviderHostPort().ensureRuntimeHostHooksConfigured();
@@ -56,6 +65,7 @@ export function acquireCodexWorkerRuntime(): CodexRuntimeService {
   return runtimeService;
 }
 
+/** Shuts the runtime down once; the next acquisition creates a new one. */
 export function shutdownCodexWorkerRuntime(): Promise<void> {
   if (shutdownPromise) {
     return shutdownPromise;
@@ -73,6 +83,11 @@ export async function resetCodexWorkerRuntimeForTests(): Promise<void> {
   shutdownPromise = null;
 }
 
+/**
+ * The worker-owned runtime for a Codex session (CAN-4117). Refuses, before
+ * the runtime is created or touched, unless the caller runs inside a worker
+ * turn, subagent or helper run.
+ */
 export function codexRuntimeForWorkerRun(
   entry: CodexWorkerRunEntry,
 ): CodexRuntimeService {
@@ -91,6 +106,8 @@ class DesktopCodexWorkerRuntime implements CodexWorkerRuntime {
     codexProviderHostPort().workerContext.assertAgentWorkerContext(
       'CodexWorkerRuntime.providerFor',
     );
+    // Keep this local import lazy to break the session-manager ↔ codex-session
+    // cycle; the packaged Electron main build exercises this resolution path.
     const { CodexProvider } = await import('./codex-session');
     const emitIngestionLag = (
       target: { projectId: string; worktreeId: string; chatId: string },

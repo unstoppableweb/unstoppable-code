@@ -1,4 +1,3 @@
-import { isBotTriggerLostMessageId } from '@canopy/protocol/bots/bot-triggers';
 import type { PersistedChatMessage } from '../types';
 
 export const HANDOFF_CONVERSATION_TEXT_LIMIT = 24_000;
@@ -14,13 +13,14 @@ function conversationTurns(
       (message) =>
         message.role === 'user' ||
         message.role === 'assistant' ||
-        (message.role === 'system' && !isBotTriggerLostMessageId(message.id)),
+        message.role === 'system',
     )
     .map((message) => {
       const text = message.blocks
         .flatMap((block) => (block.type === 'text' ? [block.text] : []))
         .join('\n')
         .trim();
+      // A pathless stand-in (a daemon archive keeps paths home) is no file.
       const fileReferences = message.blocks.flatMap((block) =>
         block.type === 'file_references'
           ? block.references.filter((reference) =>
@@ -91,6 +91,7 @@ function summaryFromTurns(turns: readonly string[]): string {
   return `${HANDOFF_TRUNCATION_NOTICE}\n\n${kept.join('\n\n')}`;
 }
 
+/** Keep enough rendered context for turn-aware truncation without retaining message blocks. */
 export async function buildHandoffSummaryInputFromTranscript(
   messages: AsyncIterable<PersistedChatMessage>,
 ): Promise<string> {
@@ -109,6 +110,7 @@ export async function buildHandoffSummaryInputFromTranscript(
         turns.shift();
         length -= first.length + 2;
       } else {
+        // Preserve the tail of an oversized turn when a short error follows it.
         turns[0] = first.slice(excess);
         length -= excess;
       }

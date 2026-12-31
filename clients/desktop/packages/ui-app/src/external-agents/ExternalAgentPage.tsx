@@ -92,6 +92,7 @@ const EXPOSE_NAMES_LABEL = 'Show device names to this agent';
 const EXPOSE_NAMES_DESCRIPTION =
   'The agent sees each device’s name next to its host ID. Device names often include your name. Leave this off unless the agent needs it.';
 
+/** Reads the brand's cloud product name from the settings host's brand helpers. */
 function HostCloudName({
   host,
   children,
@@ -124,6 +125,8 @@ export function ExternalAgentPage({
       onOpenPath={onOpenPath}
     />
   );
+  // Every web mount renders inside a settings host; outside one the switch
+  // reads "Cloud agents" rather than a literal product name.
   return settingsHost === null ? (
     view(CLOUD_AGENTS_FALLBACK_LABEL)
   ) : (
@@ -251,6 +254,7 @@ function ExternalAgentDetailView({
   readonly state: ExternalAgentState;
   readonly store: ExternalAgentStore;
   readonly desktops: DesktopListState;
+  /** The brand's cloud product name, which labels the Cloud agents switch. */
   readonly cloudName: string;
   readonly onOpenPath: (path: string) => void;
 }): JSX.Element {
@@ -277,6 +281,8 @@ function ExternalAgentDetailView({
   });
   const enabledTools = countEnabledAccessTools(source, draft);
   const overToolLimit = enabledTools > detail.maxTools;
+  // Compare with the loaded state's own projection, so a stored grant the
+  // form cannot show (Remote Control while off) never reads as an edit.
   const hasAccessChanges =
     JSON.stringify(buildAccess(source, draft, { keepUnusedScope: true })) !==
     JSON.stringify(
@@ -294,8 +300,10 @@ function ExternalAgentDetailView({
   const hasConfirmationChanges = Object.keys(confirmationChange).length > 0;
   const hasCompatibilityChange =
     textContentCompatibility !== detail.textContentCompatibility;
+  // A cleared field removes the label, falling back to the client's name.
   const nextLabel = labelDraft.trim() === '' ? null : labelDraft.trim();
   const hasLabelChange = nextLabel !== detail.label;
+  // A Tasks connection must reach at least one host.
   const hostsMissing = accessHostsMissing(source, draft, {
     keepUnusedScope: true,
   });
@@ -310,9 +318,17 @@ function ExternalAgentDetailView({
     state.pending === null;
   const disabled = state.pending !== null;
   const editorDisabled = disabled || detail.status === 'expired';
+  // A connection the product owns (CAN-7606: Slack) has fixed access: no
+  // editor, no Save. It is paused, resumed and disconnected in Settings →
+  // Connections (CAN-9004), so this page links there instead of offering
+  // its own Pause and Remove.
   const firstParty = detail.firstPartyClient !== undefined;
+  // A Linear account link (CAN-10227) has no Connections row and no pause: it
+  // is disconnected here, which ends the link with it.
   const linearLink = detail.firstPartyClient === 'linear';
   const openConnections = (): void => onOpenPath(CONNECTIONS_PATH);
+  // Pausing or resuming reloads the agent, so it waits until edits are saved
+  // or discarded rather than dropping them silently.
   const hasUnsavedEdits =
     hasAccessChanges ||
     hasConfirmationChanges ||
@@ -380,6 +396,9 @@ function ExternalAgentDetailView({
       onOpenPath(EXTERNAL_AGENTS_PATH);
       return;
     }
+    // The attempt records its own failure, so it counts once whether the
+    // dialog is still open, was dismissed while pending, or is reopened on
+    // the outcome the store keeps; the dialog records nothing.
     const outcome = store.getState().outcome;
     if (
       outcome !== previousOutcome &&
@@ -390,6 +409,8 @@ function ExternalAgentDetailView({
         chokePoint: 'notice',
         surface: 'inline',
         identifier: 'external-agent-remove',
+        // A structured error reaches the handler each time, so repeats count
+        // instead of being dropped as duplicate text sightings.
         error: createAppError('app.unexpected'),
       });
     }
@@ -849,6 +870,7 @@ function ExternalAgentDetailView({
           onCancel={(): void => setConfirmingRemoval(false)}
           confirmTestId="external-agent-remove-confirm"
           dataTestId="external-agent-remove-dialog"
+          // The attempt in confirmRemove records this failure.
           errorRecordingDisabled
           errorMessage={
             unavailableRemove ? 'Couldn’t remove the agent. Try again.' : null
@@ -859,12 +881,18 @@ function ExternalAgentDetailView({
   );
 }
 
+/** Settings → Connections, where Slack is paused, moved and disconnected. */
 const CONNECTIONS_PATH = settingsRouteToPath({
   scope: 'account',
   page: 'integrations',
 });
 const OPEN_CONNECTIONS_LABEL = 'Open Connections';
 
+/**
+ * Where a first-party connection is managed instead of here. Slack
+ * (CAN-7606) is the only one: its row in Settings → Connections holds Pause
+ * and Resume, Change computer and Disconnect (CAN-9004).
+ */
 function FirstPartyAccessNotice({
   onOpenConnections,
 }: {

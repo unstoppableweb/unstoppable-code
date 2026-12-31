@@ -10,7 +10,6 @@ import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/const
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
 import { isConclusiveAccountRead } from '@canopy/desktop-shared/lib/canopy-cloud-account-read';
-import { trackProductEvent } from '@canopy/ui-app/product-events';
 import { brandText } from '@/lib/brand';
 import { isCanopyCloudConnected } from '@/lib/canopy-cloud';
 import { describeSignInFailure } from '@/lib/sign-in-failure';
@@ -61,8 +60,22 @@ function describeCanopyCloudStatus(
   };
 }
 
+/**
+ * Local UI mode for the Canopy Cloud auth surfaces. `oauth` is the default for
+ * new users; `api_key` is the manual fallback. This is renderer-only UI state —
+ * the saved credential in secure storage remains the source of truth.
+ */
 export type CanopyCloudUiMode = 'oauth' | 'api_key';
 
+/**
+ * Resolve the initial mode from the loaded account so the UI never silently
+ * moves an existing manual user to OAuth:
+ *  - explicit OAuth credential → `oauth`
+ *  - guest credential → `oauth` (a guest is a browser/OAuth-style identity, not
+ *    a manually-entered API key, even though it carries a device `hasApiKey`)
+ *  - explicit manual / legacy saved key → `api_key`
+ *  - no saved credential → `oauth` (the default for new users)
+ */
 function resolveInitialCloudMode(
   account: CanopyCloudAccountPublicState,
 ): CanopyCloudUiMode {
@@ -86,6 +99,11 @@ function resolveInitialCloudMode(
 function isManualOrLegacyCloudCredential(
   account: CanopyCloudAccountPublicState | null,
 ): boolean {
+  // A guest is never a manual/legacy API-key credential. A normalized guest can
+  // carry `credentialSource: 'manual'` while `authMode: 'guest'` (the store's
+  // `normalizeCredentialSource` falls back to 'manual' for unrecognized values),
+  // and treating it as api-key-connected would render its synthetic
+  // `guest+<uuid>@guest.canopy.invalid` email as "Signed in as …" (CAN-936).
   if (isGuestAccount(account)) {
     return false;
   }
@@ -103,12 +121,22 @@ export interface CanopyCloudConnectSuccess {
   mode: CanopyCloudUiMode;
   account: CanopyCloudAccountPublicState;
   replacedManualKey: boolean;
+  /** The successful credential replaced a device-scoped guest identity. */
   upgradedFromGuest: boolean;
   guestDataMerged?: boolean;
 }
 
+// A Settings section can unmount while its system-browser OAuth request is
+// still live. Retain the connect completion in renderer memory so the next auth
+// surface announces it (for example a guest-merge failure) instead of treating
+// it as mount-time state. The app process owns the request, so a renderer reload cannot occur
+// while that same promise later resolves.
 let deferredConnectSuccess: CanopyCloudConnectSuccess | null = null;
 
+// Every hook instance writes the same credential. A write deferred behind an
+// earlier save (a queued clear or an unmount flush) submits only if no other
+// write or local edit started after it was queued, so a closed surface cannot
+// overwrite a newer sign-in or unsubmitted draft after Settings reopened.
 let cloudCredentialWriteGeneration = 0;
 
 function claimCloudCredentialWrite(): number {
@@ -118,7 +146,19 @@ function claimCloudCredentialWrite(): number {
 
 export interface UseCanopyCloudAuthOptions {
   onConnectedChange?: (connected: boolean) => void;
+  /**
+   * Fired ONCE, imperatively, from a user-initiated connect that succeeded.
+   * Never fired for a credential resolved at mount — that distinction is the
+   * whole reason this is a callback and not a `useEffect` on `connected`.
+   */
   onConnectSuccess?: (result: CanopyCloudConnectSuccess) => void;
+  /**
+   * Settings-tile behaviour: typing in the API-key field schedules a debounced
+   * save, and a pending save is flushed on unmount. The auth panel opts out
+   * (`false`) because it has an explicit submit button — keeping both means a
+   * partially-typed key validates mid-keystroke and paints "Invalid API key"
+   * while the user is still typing.
+   */
   autoSaveApiKey?: boolean;
 }
 
@@ -136,7 +176,15 @@ export interface UseCanopyCloudAuthResult {
   validating: boolean;
   oauthPending: boolean;
   disconnecting: boolean;
+  /**
+   * The authoritative credential on disk exists but could not be decrypted, so
+   * every signed-out-looking field below is inconclusive. Surfaces must offer
+   * recovery instead of ordinary sign-in while this is true — an OAuth or
+   * API-key write would land next to an unreadable entry the user still cannot
+   * get past.
+   */
   accountUnreadable: boolean;
+  /** A {@link UseCanopyCloudAuthResult.resetUnreadableAccount} call is in flight. */
   repairing: boolean;
   errorMessage: string | null;
   successMessage: string | null;
@@ -149,17 +197,39 @@ export interface UseCanopyCloudAuthResult {
   busy: boolean;
   statusGreen: boolean;
   connected: boolean;
+  /** A user-initiated connection has not yet notified its host. */
   connectCompletionPending: boolean;
   handleStartOAuthLogin: () => Promise<void>;
+  /** One in-app account screen step (CAN-10018). */
   runSignInStep: (
     request: CanopyCloudSignInRequest,
   ) => Promise<AccountSignInStepOutcome>;
+  /**
+   * Cancels the live sign-in attempt. Resolves `false` when no attempt is
+   * live, so a caller can end other waiting state itself.
+   */
   handleCancelOAuthLogin: () => Promise<boolean>;
   handleDisconnect: () => Promise<void>;
   handleSubmitApiKey: () => Promise<void>;
+  /**
+   * Back up and remove an unreadable authoritative credential, ending in an
+   * explicit signed-out state. Resolves `true` when the request settled (either
+   * the file was reset or it turned out not to need one) and `false` when it
+   * failed, so a host confirmation dialog knows whether to stay open.
+   */
   resetUnreadableAccount: () => Promise<boolean>;
 }
 
+/**
+ * The whole Canopy Cloud sign-in state machine, shared by every surface that
+ * can connect an account: the Settings → Account tile, the modal auth panel,
+ * and the blocking splash gate. Extracted so the three presentations differ
+ * only in layout — the credential handling and debounce/sequence machinery
+ * have exactly one implementation.
+ *
+ * Signing in shows no activity-sharing prompt. Sharing is off by default, so
+ * there is nothing to disclose at sign-in; people change it in Privacy.
+ */
 export function useCanopyCloudAuth({
   onConnectedChange,
   onConnectSuccess,
@@ -185,12 +255,15 @@ export function useCanopyCloudAuth({
   const apiKeySaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const apiKeySaveSequence = useRef(0);
   const apiKeyWriteInFlightRef = useRef<number | null>(null);
+  // Retain the submitted candidate even after failure: unmount must flush a
+  // newer draft, not silently retry the same submitted credential.
   const lastApiKeyWriteRef = useRef<{
     candidate: string;
     sequence: number;
     outcome: { state: 'queued' | 'submitted' | 'skipped' };
     settled: Promise<void>;
   } | null>(null);
+  // A skipped queued clear must not hide the credential already submitted.
   const lastSubmittedApiKeyRef = useRef<string | null>(null);
   const latestApiKeyInputRef = useRef(apiKeyInput);
   const hasApiKeyRef = useRef(false);
@@ -210,9 +283,18 @@ export function useCanopyCloudAuth({
   const repairingRef = useRef(false);
   const storageRetryActionRef = useRef<'api_key' | 'oauth' | null>(null);
 
+  // Latest-ref rather than a dep: `onConnectSuccess` is routinely an inline
+  // arrow, and in a `useCallback` dep array it would destabilise
+  // `handleStartOAuthLogin` / `saveApiKeyCandidate` and every memo downstream.
+  // Mirrors the existing `mountedRef` / `accountRef` pattern.
   const onConnectSuccessRef = useRef(onConnectSuccess);
+  // Latch: a re-validate of an already-good key (the debounce re-fires when the
+  // user edits then restores the value) must not announce a second time.
   const connectAnnouncedRef = useRef(false);
 
+  // A user-initiated connection waits here until the effect below notifies the
+  // host, so a host that closes itself from `onConnectSuccess` does so after
+  // the connected state has rendered.
   const [pendingConnectSuccess, setPendingConnectSuccess] =
     useState<CanopyCloudConnectSuccess | null>(null);
 
@@ -232,6 +314,9 @@ export function useCanopyCloudAuth({
       upgradedFromGuest: boolean,
       guestDataMerged?: boolean,
     ): void => {
+      // Guest creation can use the same OAuth-shaped response, but it is not a
+      // completed sign-in. Do not consume the one-shot announcement latch or a
+      // later real account connection in this mount would never reach the host.
       if (connectAnnouncedRef.current || isGuestAccount(next)) return;
       const success: CanopyCloudConnectSuccess = {
         mode,
@@ -241,14 +326,6 @@ export function useCanopyCloudAuth({
         ...(guestDataMerged === undefined ? {} : { guestDataMerged }),
       };
       connectAnnouncedRef.current = true;
-      trackProductEvent('Cloud account connected', {
-        auth_mode: mode,
-        replaced_manual_key: replacedManualKey,
-        upgraded_from_guest: upgradedFromGuest,
-        ...(guestDataMerged === undefined
-          ? {}
-          : { guest_data_merged: guestDataMerged }),
-      });
       if (!mountedRef.current) {
         deferredConnectSuccess = success;
         return;
@@ -311,6 +388,8 @@ export function useCanopyCloudAuth({
         lastSubmittedApiKeyRef.current !== apiKey &&
         isConclusiveAccountRead(next)
       ) {
+        // A confirmed replacement invalidates submitted-key deduplication.
+        // Retain the actual prior write so cleanup still waits for it.
         lastSubmittedApiKeyRef.current = null;
       }
       if (!preserveEditor && !sameCredential) {
@@ -327,6 +406,9 @@ export function useCanopyCloudAuth({
         setApiKeyInput(nextInput);
         setCloudMode(resolveInitialCloudMode(next));
         setValidating(false);
+        // The editor starts over from another credential: a failure kept
+        // from an earlier attempt (a hidden Settings page keeps it) is not
+        // about this one, and would hold the row off "connected".
         setErrorMessage(null);
       }
       if (deferredConnectSuccess) {
@@ -350,6 +432,11 @@ export function useCanopyCloudAuth({
     const sequence = ++accountReadSequenceRef.current;
     Promise.all([
       window.api.loadCanopyCloudAccount(),
+      // Degrade the key read on its own rather than through `Promise.all`'s
+      // all-or-nothing rejection. An unreadable credential must still reach
+      // `applyLoadedAccount` so `read: 'error'` survives into state and the
+      // recovery surfaces render; falling into the `catch` below would discard
+      // it and route the user into ordinary OAuth against a broken entry.
       window.api.loadCanopyCloudApiKey().catch(() => undefined),
     ])
       .then(([next, apiKey]) => {
@@ -361,6 +448,7 @@ export function useCanopyCloudAuth({
       })
       .catch(() => {
         if (cancelled) return;
+        // No credential could be loaded — default new users to OAuth.
         setCloudMode('oauth');
       })
       .finally(() => {
@@ -374,6 +462,9 @@ export function useCanopyCloudAuth({
   useEffect(() => {
     let cancelled = false;
     const refreshAccount = (): void => {
+      // A completion from an unmounted surface can arrive before this draft's
+      // debounce fires, or while its newer save is queued behind another write.
+      // Refresh the account without replacing that unsent input/timer.
       const preserveEditor =
         preserveEditorDuringDispatchRef.current ||
         (pendingApiKeyFlushRef.current &&
@@ -389,6 +480,7 @@ export function useCanopyCloudAuth({
         .then(([next, apiKey]) => {
           if (cancelled || sequence !== accountReadSequenceRef.current) return;
           if (!isConclusiveAccountRead(next)) {
+            // An unreadable snapshot cannot cancel a pending credential write.
             setSecureStorageFailure(next.secureStorageFailure ?? null);
             return;
           }
@@ -398,7 +490,9 @@ export function useCanopyCloudAuth({
             preserveEditor || editSequence !== apiKeySaveSequence.current,
           );
         })
-        .catch(() => {});
+        .catch(() => {
+          // Preserve the last-known-good snapshot on a transient read failure.
+        });
     };
     window.addEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, refreshAccount);
     return (): void => {
@@ -414,21 +508,31 @@ export function useCanopyCloudAuth({
     account?.storageAvailable !== false && !secureStorageFailure;
   const hasApiKey = !!account?.hasApiKey;
   const accountInfo = account?.account;
+  // API-key mode is "connected" only when a saved key resolved to account
+  // metadata and there is no outstanding validation error.
   const apiKeyConnected =
     isManualOrLegacyCloudCredential(account) && !!accountInfo && !errorMessage;
+  // OAuth mode is "connected" only when the saved credential was minted by the
+  // desktop OAuth flow and resolved to account metadata.
   const oauthConnected =
     account?.credentialSource === 'oauth_desktop' && !!accountInfo;
+  // A non-`ok` read collapses to a signed-out-shaped snapshot, so this is the
+  // ONLY signal separating "no account" from "an account we cannot decrypt".
   const accountUnreadable = account?.read === 'error';
   const busy = oauthPending || disconnecting || repairing || storageRetrying;
   const statusGreen =
     cloudMode === 'oauth' ? oauthConnected && !errorMessage : apiKeyConnected;
   const connected = (oauthConnected || apiKeyConnected) && !errorMessage;
 
+  // Surface the authoritative connection signal to an embedding host so it can
+  // gate dependent controls (e.g. the sync modal's Privacy section).
   useEffect(() => {
     if (loading) return;
     onConnectedChange?.(connected);
   }, [connected, loading, onConnectedChange]);
 
+  // Only a user-initiated connect creates `pendingConnectSuccess`; credentials
+  // resolved at mount never do. Complete the connection and notify the host.
   useEffect(() => {
     if (!pendingConnectSuccess) return;
     setPendingConnectSuccess(null);
@@ -491,6 +595,9 @@ export function useCanopyCloudAuth({
             lastSubmittedApiKeyRef.current = '';
             return window.api.clearCanopyCloudApiKey();
           };
+        // A stale initial save may have persisted a key without updating our
+        // snapshot. Clear after it settles, but only while empty is still the
+        // latest intent. Register the queued clear now so unmount won't copy it.
         const write = priorWrite
           ? priorWrite.settled.then(clearLatest)
           : clearLatest();
@@ -543,6 +650,8 @@ export function useCanopyCloudAuth({
         if (apiKeyWriteInFlightRef.current === sequence) {
           apiKeyWriteInFlightRef.current = null;
         }
+        // Whether or not the surface is on screen: a hidden Settings page
+        // keeps this state, and is shown again with it.
         if (
           sequence === apiKeySaveSequence.current &&
           latestApiKeyInputRef.current.trim().length === 0
@@ -595,6 +704,9 @@ export function useCanopyCloudAuth({
           lastSubmittedApiKeyRef.current = apiKey;
           return window.api.saveCanopyCloudApiKey({ apiKey });
         };
+        // The previous save must finish its persistence and identity transition
+        // before this candidate captures the expected account. Register queued
+        // ownership now so unmount does not submit the same draft twice.
         const write = priorWrite
           ? priorWrite.settled.then(submitLatest)
           : submitLatest();
@@ -613,6 +725,8 @@ export function useCanopyCloudAuth({
           sequence === apiKeySaveSequence.current &&
           latestApiKeyInputRef.current.trim() === apiKey;
         if (!isLatest) {
+          // A newer draft owns the editor, but this completed write still
+          // changed storage. Notify readers without announcing a stale connect.
           if (
             !mountedRef.current &&
             !describeCanopyCloudStatus(result.status, result.account)
@@ -654,6 +768,11 @@ export function useCanopyCloudAuth({
           latestApiKeyInputRef.current = apiKey;
           setApiKeyInput(apiKey);
           dispatchAccountChanged(true);
+          // Announce AFTER clearing the pending-flush latch and dispatching the
+          // account-changed event: the unmount cleanup would otherwise re-fire
+          // `saveCanopyCloudApiKey`, and every listener (CloudSyncStatus,
+          // RemoteControlModal, useSubscriptionStatus) must have refreshed
+          // before a host closes itself in response to this callback.
           announceConnectSuccess(
             'api_key',
             result.account,
@@ -676,6 +795,7 @@ export function useCanopyCloudAuth({
         if (apiKeyWriteInFlightRef.current === sequence) {
           apiKeyWriteInFlightRef.current = null;
         }
+        // Whether or not the surface is on screen, as in `clearSavedApiKey`.
         if (
           sequence === apiKeySaveSequence.current &&
           latestApiKeyInputRef.current.trim() === apiKey
@@ -728,20 +848,29 @@ export function useCanopyCloudAuth({
   );
 
   useEffect(() => {
+    // Settings keeps a page mounted while another is shown: this cleanup runs
+    // each time the page is hidden, the hook's state and refs outlive it, and
+    // this runs again when the page comes back.
     mountedRef.current = true;
     return (): void => {
       mountedRef.current = false;
+      // The debounced write this cleanup takes over, if one was still waiting.
       const debounced = apiKeySaveTimer.current !== null;
       if (apiKeySaveTimer.current) {
         clearTimeout(apiKeySaveTimer.current);
         apiKeySaveTimer.current = null;
       }
+      // Submit-only surfaces never schedule a debounced write, so there is
+      // nothing to flush and firing one here would save a half-typed key.
       if (!autoSaveApiKeyRef.current) return;
       const pendingApiKey = latestApiKeyInputRef.current.trim();
       const sequence = apiKeySaveSequence.current;
       const isLatest = (): boolean =>
         sequence === apiKeySaveSequence.current &&
         latestApiKeyInputRef.current.trim() === pendingApiKey;
+      // The debounced write owned the busy state, so however this cleanup
+      // ends it (a flush, or nothing to send), that state ends with it: a
+      // hidden page is shown again with it. A newer edit owns it instead.
       const settle = (): void => {
         if (debounced && isLatest()) setValidating(false);
       };
@@ -758,6 +887,8 @@ export function useCanopyCloudAuth({
         settle();
         return;
       }
+      // A skipped write of this same revision was superseded elsewhere.
+      // Closing its editor must not reclaim authority over that newer intent.
       if (
         priorWrite?.candidate === pendingApiKey &&
         ((priorWrite.outcome.state === 'submitted' &&
@@ -783,6 +914,9 @@ export function useCanopyCloudAuth({
           if (!failure) {
             window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
           }
+          // The write answered: the edit is no longer waiting to be sent, so
+          // a later hide does not send it again. A refused key says so when
+          // the page comes back.
           if (isLatest()) {
             pendingApiKeyFlushRef.current = false;
             if (failure) setErrorMessage(failure.message);
@@ -795,8 +929,12 @@ export function useCanopyCloudAuth({
           if (isLatest()) pendingApiKeyFlushRef.current = false;
         }
       };
+      // A newer draft must follow the submitted write, including when that
+      // write fails. Never race a cleanup clear/save against its predecessor.
       void (priorWrite ? priorWrite.settled.then(flush) : flush())
-        .catch(() => {})
+        .catch(() => {
+          // Best-effort flush on unmount.
+        })
         .finally(settle);
     };
   }, []);
@@ -809,10 +947,16 @@ export function useCanopyCloudAuth({
       setApiKeyInput(next);
       if (!autoSaveApiKeyRef.current) {
         if (validating) {
+          // A submit-only consumer normally disables this field while its save
+          // owns the credential write. If a programmatic change still arrives,
+          // invalidate the candidate and release the host's pending UI instead
+          // of leaving `validating` latched forever.
           apiKeySaveSequence.current += 1;
           pendingApiKeyFlushRef.current = false;
           setValidating(false);
         }
+        // Submit-only surface: the first keystroke after a failure clears the
+        // stale error so the field does not accuse the user while they retype.
         setErrorMessage(null);
         return;
       }
@@ -821,6 +965,8 @@ export function useCanopyCloudAuth({
     [scheduleApiKeySave, validating],
   );
 
+  // Explicit submit for the surfaces that offer a Connect button. Flushes any
+  // pending debounce timer and validates the current key immediately.
   const handleSubmitApiKey = useCallback(async (): Promise<void> => {
     const candidate = apiKeyInput.trim();
     if (
@@ -852,6 +998,9 @@ export function useCanopyCloudAuth({
 
   const handleCloudModeChange = useCallback(
     (next: CanopyCloudUiMode): void => {
+      // Switching modes never mutates the saved credential — it only flips the
+      // editor view. The OAuth credential survives a switch to API-key mode
+      // until the user enters a valid manual key or explicitly disconnects.
       if (
         next === cloudMode ||
         oauthPending ||
@@ -867,6 +1016,9 @@ export function useCanopyCloudAuth({
     [cloudMode, oauthPending, disconnecting],
   );
 
+  // Cancel any debounced manual-key save still in flight so it cannot land
+  // after — and clobber — a credential established by OAuth/disconnect. The
+  // claim also supersedes writes deferred by other, unmounted instances.
   const cancelPendingApiKeySave = useCallback((): void => {
     if (apiKeySaveTimer.current) {
       clearTimeout(apiKeySaveTimer.current);
@@ -883,10 +1035,19 @@ export function useCanopyCloudAuth({
     }
   }, []);
 
+  /**
+   * Runs one sign-in step through desktop main (CAN-10018): the legacy
+   * browser login, an in-app provider login, an email step, or the second
+   * factor. A step that signs in is handled exactly like the browser login
+   * always was (account state, announcement, replaced-key notice); every other
+   * outcome is returned for the account screen to act on.
+   */
   const runSignInStep = useCallback(
     async (
       request: CanopyCloudSignInRequest,
     ): Promise<AccountSignInStepOutcome> => {
+      // The state flag updates after render, so the ref also closes the small
+      // same-tick window in which two callers could both start a login.
       if (
         !storageAvailableRef.current ||
         activeOauthAttemptRef.current !== null ||
@@ -903,8 +1064,10 @@ export function useCanopyCloudAuth({
       setOauthPending(true);
       setErrorMessage(null);
       setSuccessMessage(null);
+      // A manual key currently in storage/input is being superseded by OAuth.
       const prior = accountRef.current;
       const upgradingGuest = isGuestAccount(prior);
+      // Only a step that can sign in supersedes a pending key save.
       if (accountSignInStepSignsIn(request)) cancelPendingApiKeySave();
       const replacingManual =
         !upgradingGuest && isManualOrLegacyCloudCredential(prior);
@@ -940,6 +1103,8 @@ export function useCanopyCloudAuth({
         setAccount(result.account);
         hasApiKeyRef.current = result.account.hasApiKey;
         if (failure) {
+          // The caller shows it: the legacy pane through `errorMessage`
+          // (handleStartOAuthLogin), the account screen beside the method.
           return { outcome: 'failed', message: failure.message };
         }
         pendingApiKeyFlushRef.current = false;
@@ -948,6 +1113,8 @@ export function useCanopyCloudAuth({
           setSuccessMessage('Your saved API key was replaced by this login.');
         }
         window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
+        // See the matching note in `saveApiKeyCandidate`: the ordering here is
+        // load-bearing, not stylistic.
         announceConnectSuccess(
           'oauth',
           result.account,
@@ -957,6 +1124,8 @@ export function useCanopyCloudAuth({
         );
         return { outcome: 'signed_in' };
       } catch (error: unknown) {
+        // A cancellation, including a sign-in replaced from another surface,
+        // shows nothing; `finally` still clears the pending state (CAN-6895).
         const failure = describeSignInFailure(
           error,
           `Couldn't finish logging in to ${cloudName}.`,
@@ -979,6 +1148,9 @@ export function useCanopyCloudAuth({
           ) {
             setErrorMessage(null);
           }
+          // The request has settled, whether or not the surface is on screen:
+          // a hidden Settings page keeps this state, and is shown again with
+          // it.
           setOauthPending(false);
           if (oauthCancelRequestedAttemptRef.current === attempt) {
             oauthCancelRequestedAttemptRef.current = null;
@@ -1008,6 +1180,9 @@ export function useCanopyCloudAuth({
     cancelPendingApiKeySave();
     try {
       const next = await window.api.disconnectCanopyCloudAccount();
+      // A later re-connect in the same mount is a fresh user-initiated
+      // connect and must be able to announce again. A hidden Settings page is
+      // the same mount when it is shown again.
       connectAnnouncedRef.current = false;
       if (!mountedRef.current) {
         window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
@@ -1023,11 +1198,21 @@ export function useCanopyCloudAuth({
         setErrorMessage(`Couldn't sign out of ${cloudName}.`);
       }
     } finally {
+      // Whether or not the surface is on screen, as for the browser sign-in.
       setDisconnecting(false);
     }
   }, [cloudName, disconnecting, cancelPendingApiKeySave]);
 
+  /**
+   * Explicit recovery for a credential this build wrote but can no longer
+   * decrypt. Main backs the file up, purges account-derived local replicas, and
+   * returns the resulting signed-out public state; nothing here is destructive
+   * on its own, and a `not-needed` outcome (the entry became readable or absent
+   * before the lock was acquired) must not be announced as a successful reset.
+   */
   const resetUnreadableAccount = useCallback(async (): Promise<boolean> => {
+    // Synchronous guard: `repairing` only updates after render, so two clicks
+    // in one frame would otherwise both reach IPC.
     if (repairingRef.current) return false;
     repairingRef.current = true;
     setRepairing(true);
@@ -1036,6 +1221,8 @@ export function useCanopyCloudAuth({
     cancelPendingApiKeySave();
     try {
       const result = await window.api.resetUnreadableCanopyCloudAccount();
+      // A later sign-in in this same mount is a fresh user-initiated connect
+      // and must be able to announce again.
       connectAnnouncedRef.current = false;
       if (!mountedRef.current) {
         window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
@@ -1053,6 +1240,8 @@ export function useCanopyCloudAuth({
       window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
       return true;
     } catch (error: unknown) {
+      // Main records a rejected reset itself; this only links to that record
+      // and records a failure that never reached main.
       reportClientAppError(error);
       if (mountedRef.current) {
         setErrorMessage(
@@ -1077,6 +1266,8 @@ export function useCanopyCloudAuth({
     try {
       await window.api.cancelCanopyCloudOAuthLogin();
     } catch {
+      // The start request remains authoritative. Allow another cancel attempt,
+      // but do not reopen the login CTA while that request is still live.
       if (activeOauthAttemptRef.current === attempt) {
         oauthCancelRequestedAttemptRef.current = null;
       }
@@ -1120,6 +1311,8 @@ export function useCanopyCloudAuth({
           await handleStartOAuthLogin();
         }
       } else {
+        // A recovered read is not a new connection, but mounted account
+        // consumers still need the conclusive snapshot. Preserve this editor.
         dispatchAccountChanged(true);
       }
     } catch {

@@ -70,9 +70,13 @@ import {
 const NOW_TICK_MS = 30_000;
 
 const STATUS_POLL_MS = 2000;
+/** The most events kept while a start is pending (a link and a prompt). */
 const MAX_EARLY_EVENTS = 256;
 const TERMINAL_AREA_HEIGHT = 380;
+// Claude Code prints nothing when the browser fails to open, so the
+// paste-code fallback opens on its own after a while.
 const CLAUDE_FALLBACK_REVEAL_MS = 2 * 60_000;
+// `claude auth login` keeps its localhost listener open indefinitely.
 const CLAUDE_ATTEMPT_TIMEOUT_MS = 10 * 60_000;
 
 type ModalView =
@@ -81,7 +85,9 @@ type ModalView =
   | {
       kind: 'login-failed';
       exitCode: number | null;
+      /** The provider's own failure line from the terminal output. */
       detail?: string;
+      /** The sign-in process couldn't start. */
       failure?: InlineFailure;
       timedOut?: boolean;
     };
@@ -90,10 +96,19 @@ interface AuthLoginModalProps {
   provider: AuthTerminalProvider;
   onClose: () => void;
   ownerDocument?: Document;
+  /** Why the sign-in is needed now, shown above the terminal. */
   intro?: string;
   introTestId?: string;
+  /** Explicitly abandon an interrupted action, separately from settling close. */
   onCancel?: () => void;
+  /** The window host owns close-time auth reconciliation and focus return. */
   windowHosted?: boolean;
+  /**
+   * Whether the current attempt's terminal started. A later attempt's result
+   * replaces an earlier one's; a result from a replaced attempt is dropped.
+   * A started terminal is not a finished sign-in. Terminal sign-ins only;
+   * Codex's own sign-in ignores it.
+   */
   onStartResult?: (started: boolean) => void;
 }
 
@@ -119,6 +134,10 @@ function invalidateProviderCache(provider: AuthTerminalProvider): void {
 async function fetchProviderStatus(
   provider: AuthTerminalProvider,
 ): Promise<AgentProviderAuthStatus> {
+  // Only ever called from `refreshStatus`, which first invalidates the renderer
+  // cache — i.e. this is always a deliberate re-probe (initial open, poll, or
+  // post-sign-in). Force a fresh main-process probe so the now-TTL-cached
+  // settings handler can't return a stale pre-login status after a login lands.
   if (provider === 'claude') {
     return window.api.getClaudeAuthStatus({ forceRefresh: true });
   }
@@ -158,6 +177,7 @@ function StatusFooter({
 }: {
   provider: AuthTerminalProvider;
   status: AgentProviderAuthStatus | null;
+  /** Optional control rendered flush-right in the footer (snapshots toggle). */
   trailing?: JSX.Element | null;
 }): JSX.Element {
   if (provider === 'opencode')
@@ -229,10 +249,10 @@ function LoginFailedView({
 }): JSX.Element {
   return (
     <div
-      className="flex flex-col items-center justify-center gap-4 text-center"
-      style={{ minHeight: TERMINAL_AREA_HEIGHT }}
+      className="flex flex-col items-center justify-center gap-4 px-6 text-center"
+      style={{ height: TERMINAL_AREA_HEIGHT }}
     >
-      <div className="flex w-full flex-col gap-1">
+      <div className="flex flex-col gap-1">
         <Heading level={3} variant="section">
           Couldn't connect {providerLabel(provider)}
         </Heading>
@@ -310,7 +330,13 @@ function TerminalAuthLoginModal({
   windowHosted = false,
   onStartResult,
 }: AuthLoginModalProps): JSX.Element {
+  // Claude Code exits 0 only after a sign-in completes, wherever it runs, and
+  // ends a failed one with a `Login failed: …` line.
   const claudeSignIn = provider === 'claude';
+  // Claude Code finishes sign-in through its own browser callback; its
+  // terminal stays available only as the paste-code fallback. Started from
+  // another computer, the host prints the link and paste-code prompt instead
+  // of opening its own browser, so the terminal is the sign-in.
   const browserSignIn = claudeSignIn && !isRemoteSignIn();
   const terminalFrameRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -319,6 +345,9 @@ function TerminalAuthLoginModal({
   const onCloseRef = useRef(onClose);
   const onStartResultRef = useRef(onStartResult);
   const loginOutputRef = useRef('');
+  // Captures the account status from the mount-time status fetch only. The
+  // login PTY waits for that fetch to settle so this stays the "before" side
+  // of the account-change comparison even when the login flow completes fast.
   const baselineStatusRef = useRef<AgentProviderAuthStatus | null>(null);
   const openResumePrompt = useUsageLimitResumePromptStore((s) => s.open);
   const initializeObservability = useObservabilityStore((s) => s.initialize);
@@ -332,9 +361,12 @@ function TerminalAuthLoginModal({
     top: number;
     left: number;
   } | null>(null);
+  // Default collapsed on every open: this component is conditionally mounted by
+  // its callers, so a fresh `false` here means each open starts collapsed.
   const [snapshotsOpen, setSnapshotsOpen] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [fallbackOpen, setFallbackOpen] = useState(false);
+  // Status polls every two seconds; a failing streak records once.
   const statusFailureReportedRef = useRef(false);
 
   useEffect(() => {
@@ -347,9 +379,12 @@ function TerminalAuthLoginModal({
     if (fallbackOpen) terminalRef.current?.focus();
   }, [fallbackOpen]);
 
+  // Snapshots only exist for the usage-tracked providers; GitHub has none.
   const snapshotProvider: AgentProviderType | null =
     provider === 'claude' || provider === 'codex' ? provider : null;
 
+  // Load the observability snapshot so `usage.accountSnapshots` is populated
+  // even when the user hasn't opened the Usage page this session.
   useEffect(() => {
     if (snapshotProvider) {
       void initializeObservability();
@@ -381,6 +416,7 @@ function TerminalAuthLoginModal({
   const hasSnapshots = relevantSnapshots.length > 0;
   const snapshotsPanelOpen = snapshotsOpen && hasSnapshots;
 
+  // Keep reset countdowns / future-window filtering fresh only while visible.
   useEffect(() => {
     if (!snapshotProvider || !snapshotsPanelOpen) {
       return;
@@ -405,6 +441,7 @@ function TerminalAuthLoginModal({
         setStatus(result);
         return result;
       } catch (error: unknown) {
+        // The footer keeps its last status and the next poll tries again.
         if (!statusFailureReportedRef.current) {
           statusFailureReportedRef.current = true;
           reportClientAppError(error);
@@ -421,6 +458,8 @@ function TerminalAuthLoginModal({
     return copyTextToClipboard(text);
   }, []);
 
+  // Initial fetch + polling. Continues across all views; cleared on unmount.
+  // Only this effect's own mount-time fetch may seed `baselineStatusRef`.
   useEffect(() => {
     let cancelled = false;
     baselineStatusRef.current = null;
@@ -446,6 +485,9 @@ function TerminalAuthLoginModal({
     };
   }, [refreshStatus]);
 
+  // PTY + xterm lifecycle. Re-runs each time `attempt` changes (e.g. user
+  // clicks Sign in after a failed attempt) so a fresh terminal and session
+  // are created. The cleanup tears down the prior xterm + session.
   useEffect(() => {
     if (view.kind !== 'running') {
       return;
@@ -473,6 +515,10 @@ function TerminalAuthLoginModal({
     term.open(host);
     const disposeLinks = installTerminalLinks(term, openSignInLink);
     terminalRef.current = term;
+    // Drop focus into the terminal as soon as it mounts — some login flows
+    // (notably `gh auth login`) prompt for input immediately, and the
+    // DialogModal's close button would otherwise hold focus. The Claude
+    // terminal starts hidden and takes focus when its fallback opens.
     if (!browserSignIn) term.focus();
 
     let cols = 80;
@@ -484,9 +530,14 @@ function TerminalAuthLoginModal({
         rows = term.rows;
       }
     } catch (error: unknown) {
+      // FitAddon skips a host with no layout yet; a throw is unexpected.
+      // Fall back to the size above.
       reportClientAppError(error);
     }
 
+    // Events that arrive while the start is pending, before this dialog
+    // knows its session: a sign-in can print its link, or even exit, before
+    // the start answers. Replayed in order once the answer names the session.
     let starting = true;
     const early: (
       | { kind: 'output'; event: AuthTerminalOutputEvent }
@@ -519,7 +570,11 @@ function TerminalAuthLoginModal({
       term.write(
         `\r\n\x1b[2m[process exited with code ${exitCode ?? '?'}]\x1b[0m\r\n`,
       );
+      // Forget the dead session immediately so cleanup writes don't try to
+      // stop a PTY that already exited on its own.
       sessionIdRef.current = null;
+      // The native Google sign-in exits zero after authentication. Model
+      // discovery is separate and can still be empty or unavailable.
       if (provider === 'antigravity') {
         if (exitCode === 0 && (event.signal == null || event.signal === '0')) {
           onCloseRef.current();
@@ -535,6 +590,8 @@ function TerminalAuthLoginModal({
       }
       setView({ kind: 'exit-checking', exitCode });
       void refreshStatus().then((result) => {
+        // Claude Code exits 0 only after a sign-in completes; a failed account
+        // change can leave the previous account signed in.
         if (
           (result?.authenticated && (!claudeSignIn || exitCode === 0)) ||
           (provider === 'opencode' && exitCode === 0)
@@ -569,6 +626,8 @@ function TerminalAuthLoginModal({
     const fallbackTimer = browserSignIn
       ? setTimeout(() => setFallbackOpen(true), CLAUDE_FALLBACK_REVEAL_MS)
       : null;
+    // Leaving `running` tears this effect down, which stops the session. A
+    // remote sign-in is bounded the same way: its paste prompt waits forever.
     const attemptTimer = claudeSignIn
       ? setTimeout(
           () =>
@@ -585,6 +644,8 @@ function TerminalAuthLoginModal({
       void window.api.authTerminal
         .write({ sessionId, data })
         .catch((error: unknown) => {
+          // A stale session id just no-ops on main, so a rejection is
+          // unexpected.
           reportClientAppError(error);
         });
     });
@@ -678,6 +739,7 @@ function TerminalAuthLoginModal({
           return;
         }
         sessionIdRef.current = response.sessionId;
+        // `disposed` drops a replaced attempt's result above.
         onStartResultRef.current?.(true);
         for (const entry of early.splice(0)) {
           if (entry.kind === 'output') handleOutput(entry.event);
@@ -717,9 +779,12 @@ function TerminalAuthLoginModal({
         starting = false;
         early.length = 0;
         if (disposed) return;
+        // Any rejected start is a failed start, shown or not.
         onStartResultRef.current?.(false);
         const appError = toAppError(resolveClientAppError(error));
         const message = `The ${providerLabel(provider)} login didn't open.`;
+        // Say so instead of waiting on a browser that never opened (Claude's
+        // terminal starts hidden) or on a terminal with no process behind it.
         setView({
           kind: 'login-failed',
           exitCode: null,
@@ -793,6 +858,7 @@ function TerminalAuthLoginModal({
   const terminalFrame = (
     <AuthLoginTerminalFrame
       ref={terminalFrameRef}
+      // An outer hairline: the terminal canvas covers an inset one.
       style={{
         height: TERMINAL_AREA_HEIGHT,
         backgroundColor: TERMINAL_BG_COLOR,
@@ -918,6 +984,9 @@ function TerminalAuthLoginModal({
           />
         </div>
         {snapshotsPanelOpen && snapshotProvider ? (
+          // `relative` host + `absolute inset-0` scroller keeps the panel's
+          // height pinned to the terminal column so tall snapshot content
+          // scrolls internally instead of growing the modal.
           <AuthLoginSnapshotRail data-testid="auth-login-snapshots-panel">
             <div className="absolute inset-0 overflow-y-auto overscroll-contain p-4">
               <OtherAccountSnapshotsPanel

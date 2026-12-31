@@ -15,6 +15,11 @@ export {
   type W5KeyedAttempt,
 } from '@canopy/core-runtime/node/w5/keyed-operation';
 
+/**
+ * The core keyed runner over desktop main's receipt store, resolved at call
+ * time so test injection and spies still intercept. A hoisted declaration
+ * with no module-level runner, so import cycles cannot reach it uninitialized.
+ */
 export function runKeyedW5Operation<T>(
   input: W5KeyedOperationInput,
   decode: (outcome: unknown) => T,
@@ -34,6 +39,7 @@ export function runKeyedW5Operation<T>(
         reserve: (input) =>
           store.reserve({
             ...input,
+            // Diagnostics must never introduce a new admission prerequisite.
             diagnostics: seed.data,
           }),
       };

@@ -6,6 +6,12 @@ import { ChoiceList, Skeleton } from '@canopy/ui-shared/components';
 import type { OrgProjectSummary } from '@canopy/protocol/org-projects';
 import { OrgProjectRow } from './OrgProjectRow';
 
+/**
+ * Loading states for the organization catalog. Each renders the catalog's own
+ * parts with plain samples inside `Skeleton`, so skullet measures them into
+ * bars and blocks and the loaded catalog replaces the skeleton in place.
+ */
+
 function sampleProject(
   id: string,
   name: string,
@@ -50,6 +56,7 @@ const SAMPLE_PROJECTS: readonly OrgProjectSummary[] = [
   sampleProject('org-project-skeleton-3', 'mobile', 'The mobile app'),
 ];
 
+/** The catalog's project rows, each with its Add action. */
 export function OrgProjectCatalogRowsSkeleton({
   addLabel,
 }: {
@@ -79,6 +86,10 @@ export function OrgProjectCatalogRowsSkeleton({
   );
 }
 
+/**
+ * The setup empty state, while the GitHub connection is checked: either
+ * outcome is a title, a line, and one action.
+ */
 export function OrgProjectCatalogSetupSkeleton({
   organizationLabel,
 }: {

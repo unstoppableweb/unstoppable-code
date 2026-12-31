@@ -1,3 +1,11 @@
+/**
+ * CAN-10162 R5: the words for a workflow a Bot's mode stopped, or would
+ * stop, before it runs unattended. Every surface (a run, its toast, a
+ * schedule's preflight, a Bot's Schedules tab) reads them from the
+ * structured block or facts, never from the gate's refusal text, and names
+ * no internal class, preset or rule. The gate's text stays in the run's
+ * details.
+ */
 import type { BotMode } from '@canopy/protocol/bots/bot-mode';
 import type {
   BotModeReadiness,
@@ -6,6 +14,7 @@ import type {
 } from '@canopy/protocol/bots/bot-mode-step-block';
 import { botModeLabel } from './bot-mode-copy';
 
+/** What a step does, in words a person reads after "a step that". */
 const STEP_DOES: Readonly<Record<BotModeStepActionClass, string>> = {
   read: 'reads',
   'local-change': 'makes a change on this computer',
@@ -21,12 +30,18 @@ export function botModeStepDoes(actionClass: BotModeStepActionClass): string {
   return STEP_DOES[actionClass];
 }
 
+/** A name for a Bot the window can't name. */
 const UNNAMED_BOT = 'This Bot';
 
 function possessive(name: string): string {
   return name === UNNAMED_BOT ? 'this Bot’s' : `${name}’s`;
 }
 
+/**
+ * The headline for a run a Bot's mode stopped: what stopped and why, in
+ * one line (`CI cost dashboard couldn’t run because Daedalus’s mode needs
+ * your approval.`). `started`: an earlier step already ran.
+ */
 export function botModeBlockHeadline(input: {
   readonly workflowName: string;
   readonly botName: string | null;
@@ -48,6 +63,10 @@ export function botModeBlockHeadline(input: {
   }
 }
 
+/**
+ * Why, and why no one was asked: a scheduled or background run has no one
+ * to ask, so a step that needs approval stops there instead of waiting.
+ */
 export function botModeBlockReason(input: {
   readonly botName: string | null;
   readonly block: BotModeStepBlock;
@@ -68,12 +87,18 @@ export function botModeBlockReason(input: {
   }
 }
 
+/**
+ * The short title for a stop: only a step the mode asks about needs the
+ * person's approval; one it never allows, or a mode that couldn't be read,
+ * is a stop, with nothing to approve.
+ */
 export function botModeBlockTitle(block: BotModeStepBlock): string {
   return block.reason === 'needs_approval'
     ? 'Needs your approval'
     : 'Stopped by Bot mode';
 }
 
+/** What the person can do next, for a block they can lift. */
 export function botModeBlockCanReview(block: BotModeStepBlock): boolean {
   return block.botId !== null && block.reason !== 'mode_unavailable';
 }
@@ -91,6 +116,11 @@ function stepList(names: readonly string[]): string {
     : shown.join(', ');
 }
 
+/**
+ * The preflight's words for a schedule: whether its runs can go ahead
+ * unattended at its Bots' modes now. Null when there is nothing to say.
+ * A step only the run can decide is named as such, never promised.
+ */
 export function botModeReadinessCopy(
   readiness: BotModeReadiness,
   botName: string | null,
@@ -128,6 +158,7 @@ export function botModeReadinessCopy(
   }
 }
 
+/** The mode a Bot needs for every known step of a schedule to run alone. */
 export function botModeReadinessNeeds(
   readiness: BotModeReadiness,
 ): BotMode | null {

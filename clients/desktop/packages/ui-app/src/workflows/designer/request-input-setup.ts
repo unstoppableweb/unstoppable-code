@@ -1,3 +1,11 @@
+/**
+ * Ask for input's `fields` (CAN-7836 phase 05b) as rows: the JSON array of
+ * input fields `builtin/request-input` pauses for, one row per field. Rows
+ * are a view of the stored array only when they write it back as it is;
+ * otherwise More inputs edits it as text. The rules mirror the executor's
+ * own check (`validatePauseInputRequest` in `@canopy/pipeline-interop`),
+ * which the host confirms before a write. Pure: no host, no React.
+ */
 import { isWorkflowInputExpression } from './ask-an-agent-setup';
 
 export type RequestInputType = 'string' | 'boolean' | 'number' | 'choice';
@@ -12,16 +20,20 @@ export const REQUEST_INPUT_TYPES: readonly {
   { value: 'choice', label: 'Choice' },
 ];
 
+/** One field the step asks for, as its row edits it. */
 export interface RequestInputRow {
   readonly key: string;
   readonly label: string;
   readonly type: RequestInputType;
   readonly description: string;
   readonly required: boolean;
+  /** The default as typed: `true`/`false` for a yes or no field. */
   readonly defaultText: string;
+  /** A choice field's choices, one per line. */
   readonly optionsText: string;
   readonly minText: string;
   readonly maxText: string;
+  /** A text field takes several lines. */
   readonly multiline: boolean;
 }
 
@@ -40,6 +52,7 @@ export const EMPTY_REQUEST_INPUT_ROW: RequestInputRow = {
 
 const KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+/** The properties a field has (`PauseInputField`): rows keep only these. */
 const FIELD_PROPERTIES: ReadonlySet<string> = new Set([
   'key',
   'label',
@@ -100,6 +113,7 @@ function finite(text: string): number | null {
   return Number.isFinite(value) && !unsafeWhole(value) ? value : null;
 }
 
+/** A whole number past 2^53, which isn't stored exactly. */
 function unsafeWhole(value: number): boolean {
   return Number.isInteger(value) && !Number.isSafeInteger(value);
 }
@@ -112,6 +126,7 @@ function choicesOf(row: RequestInputRow): string[] {
   return row.optionsText.split('\n').filter((line) => line !== '');
 }
 
+/** The field a row writes, in the order the action documents. */
 function fieldJson(row: RequestInputRow): FieldJson {
   const field: FieldJson = { key: row.key, label: row.label, type: row.type };
   if (row.description !== '') field.description = row.description;
@@ -133,6 +148,7 @@ function fieldJson(row: RequestInputRow): FieldJson {
   return field;
 }
 
+/** Rows as the `fields` text they write: unset when there are none. */
 export function writeRequestInputRows(
   rows: readonly RequestInputRow[],
 ): string | undefined {
@@ -152,8 +168,12 @@ function rowOf(value: unknown): RequestInputRow | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     return null;
   const record: Record<string, unknown> = { ...value };
+  // A property rows don't keep is never read (nor compared), so nothing
+  // nested in it can reach the code below.
   if (Object.keys(record).some((name) => !FIELD_PROPERTIES.has(name)))
     return null;
+  // Each property is of its own type before anything is compared: a
+  // nested value where a scalar belongs is never walked.
   const optional = (
     name: string,
     kind: 'string' | 'boolean' | 'number',
@@ -171,6 +191,9 @@ function rowOf(value: unknown): RequestInputRow | null {
   const type = record.type;
   if (key === null || label === null || !isType(type)) return null;
   const options = record.options;
+  // Choices are strings, or rows can't show them (and never read them). One
+  // with a line break can't be kept either: the choices box writes one per
+  // line, and a carriage return becomes a line break once edited.
   if (
     options !== undefined &&
     (!Array.isArray(options) ||
@@ -190,6 +213,7 @@ function rowOf(value: unknown): RequestInputRow | null {
         ? String(fallback)
         : null;
   if (defaultText === null) return null;
+  // Single-line boxes would drop a line break on the next edit.
   const description = text(record.description) ?? '';
   if (
     [key, label, description, defaultText].some((part) => /[\r\n]/.test(part))
@@ -209,6 +233,7 @@ function rowOf(value: unknown): RequestInputRow | null {
   };
 }
 
+/** JSON with each object's keys sorted: the same value whatever the order. */
 function canonical(value: unknown): string {
   return JSON.stringify(value, (_key, inner: unknown) => {
     if (typeof inner !== 'object' || inner === null || Array.isArray(inner))
@@ -222,6 +247,12 @@ function canonical(value: unknown): string {
   });
 }
 
+/**
+ * The rows for a stored `fields` value, or null when rows can't show it:
+ * not a JSON array of fields, an expression inside it, a property or value
+ * a row doesn't keep (`"required": false`, an unknown key), or fields the
+ * action would refuse. Key order and spacing may differ.
+ */
 export function readRequestInputRows(
   stored: string,
 ): readonly RequestInputRow[] | null {
@@ -244,12 +275,15 @@ export function readRequestInputRows(
   return canonical(parsed) === canonical(rows.map(fieldJson)) ? rows : null;
 }
 
+/** Why each row can't be written, or null for one that can. */
 export function requestInputRowProblems(
   rows: readonly RequestInputRow[],
 ): readonly (string | null)[] {
   const counts = new Map<string, number>();
   for (const row of rows) counts.set(row.key, (counts.get(row.key) ?? 0) + 1);
   return rows.map((row) => {
+    // Only what this row's type writes: choices left from a former Choice
+    // row (or bounds from a Number row) are hidden and never written.
     const values = [
       row.key,
       row.label,
@@ -271,6 +305,8 @@ export function requestInputRowProblems(
       const choices = choicesOf(row);
       if (choices.length === 0)
         return REQUEST_INPUT_REFUSALS.choicesNeeded(row.key);
+      // An answer of only spaces counts as missing
+      // (`validatePauseInputAnswerErrors`), so such a choice can't be picked.
       if (choices.some((choice) => choice.trim() === ''))
         return REQUEST_INPUT_REFUSALS.choiceBlank(row.key);
       if (row.defaultText !== '' && !choices.includes(row.defaultText))
@@ -294,6 +330,8 @@ export function requestInputRowProblems(
       const fallback = finite(row.defaultText);
       if (row.defaultText !== '' && fallback === null)
         return REQUEST_INPUT_REFUSALS.defaultNumber(row.key);
+      // A default the answer check would refuse (`validatePauseInputAnswerErrors`)
+      // couldn't be submitted as it stands.
       if (
         fallback !== null &&
         ((min !== null && fallback < min) || (max !== null && fallback > max))

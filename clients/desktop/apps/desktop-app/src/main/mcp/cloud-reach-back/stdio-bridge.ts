@@ -1,14 +1,42 @@
 import { randomUUID } from 'node:crypto';
-import type {
-  ReachBackAdmission,
-  ReachBackForwarder,
-  ReachBackServer,
-  ReachBackUpstreamResponse,
-} from '@canopy/core-runtime/node/mcp-host-requests';
 import type { StdioJsonRpcSession } from '@canopy/desktop-shared/node/mcp/stdio-json-rpc-session';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
 import { subscribeDesktopInventoryChanges } from '../../services/desktop-inventory-sync-signals';
+import type { ReachBackServer } from './allow-list';
+import type {
+  ReachBackAdmission,
+  ReachBackForwarder,
+  ReachBackUpstreamResponse,
+} from './serve';
 
+/**
+ * Reach-back for stdio MCP servers (CAN-6176 PR 7b, D25): one server process
+ * per cloud MCP session, started on `initialize` through the stdio broker's
+ * launcher (which supplies the server's own command and environment), and
+ * closed on DELETE, after {@link STDIO_SESSION_IDLE_MS} idle, or when the
+ * server is turned off. At most {@link MAX_STDIO_SESSIONS} run at once; the
+ * least recently used goes first.
+ *
+ * Every request is admitted with a ticket taken synchronously at its entry:
+ * the server's turn-off generation, the bridge's epoch and the settings
+ * revision, all as of that moment. Every later stage only checks the ticket
+ * against the bridge as it is now. A process is spawned only in
+ * {@link launch}, which checks the ticket and registers the session in the
+ * same synchronous section as the spawn, and turning a server off, closing
+ * the bridge or changing its settings ends every session started on an older
+ * ticket, one still starting included. A save or delete of a server's
+ * settings ends its sessions at once, not at their next request. A race that
+ * slips past a check is still cleaned up.
+ *
+ * Each request answers once with the server's JSON-RPC response (D24).
+ * Notifications from the server are dropped, and a request from it (such as
+ * sampling) is refused: reach-back has no server-to-client channel in v1.
+ */
+
+/**
+ * Calls `listener` after each save or delete of a desktop MCP server's
+ * settings; returns its unsubscribe.
+ */
 export function onMcpServerSettingsChange(listener: () => void): () => void {
   return subscribeDesktopInventoryChanges((kinds) => {
     if (kinds.includes('mcp_servers')) listener();
@@ -18,25 +46,32 @@ export function onMcpServerSettingsChange(listener: () => void): () => void {
 export const STDIO_SESSION_IDLE_MS = 600_000;
 export const MAX_STDIO_SESSIONS = 16;
 
+/** A launcher route for one server and config, released with its session. */
 export interface ReachBackStdioLaunch {
   readonly command: string;
   readonly args: readonly string[];
   readonly cwd?: string;
+  /** The launcher's own environment: the broker supplies the server's. */
   readonly env?: Readonly<Record<string, string>>;
   release(): Promise<void>;
 }
 
+/** A server's settings as read once, synchronously. */
 export interface ReachBackStdioSettings {
+  /** Whether it is a command (stdio) server, so `initialize` starts one. */
   readonly startsProcess: boolean;
+  /** A hash of its definition and config's content. */
   readonly configRevision: string;
 }
 
+/** What a request was admitted on; issued by {@link admit} only. */
 export interface ReachBackStdioTicket extends ReachBackAdmission {
   readonly key: string;
   readonly generation: number;
   readonly epoch: number;
 }
 
+/** The awaits on a start, where a test can turn the server off. */
 export type ReachBackStdioStartPoint =
   | 'admitted'
   | 'launch-resolved'
@@ -47,10 +82,13 @@ interface Session {
   readonly id: string;
   readonly key: string;
   readonly target: { readonly serverId: string; readonly configId: string };
+  /** The ticket the process was started on. */
   readonly ticket: ReachBackStdioTicket;
   readonly launch: ReachBackStdioLaunch;
+  /** Null while its process is still opening. */
   process: StdioJsonRpcSession | null;
   ended: boolean;
+  /** Requests awaiting the server's response, by JSON-RPC id. */
   readonly pending: Map<string, (message: unknown) => void>;
   timer: ReturnType<typeof setTimeout> | null;
   lastUsed: number;
@@ -85,24 +123,39 @@ const NOT_ALLOWED = (): ReachBackUpstreamResponse =>
   json(404, { error: 'mcp_server_not_allowed' });
 
 export function createReachBackStdioBridge(deps: {
+  /** The server's settings, read synchronously; null when unreadable. */
   readonly readSettings: (target: {
     readonly serverId: string;
     readonly configId: string;
   }) => ReachBackStdioSettings | null;
+  /**
+   * The launcher for a command (stdio) server's config on the settings at
+   * `revision`; null when it isn't a command server, `configChanged` when
+   * the settings it reads are no longer that revision.
+   */
   readonly resolveLaunch: (
     server: ReachBackServer,
     revision: string,
-    signal?: AbortSignal,
   ) => Promise<ReachBackStdioLaunch | null | 'configChanged'>;
+  /** Spawns the process before it first awaits. */
   readonly openSession: (
     launch: ReachBackStdioLaunch,
   ) => Promise<StdioJsonRpcSession>;
+  /**
+   * Subscribes to saves and deletes of MCP server settings; each one ends
+   * the sessions whose settings are no longer the revision they started on.
+   */
   readonly onSettingsChange?: (listener: () => void) => () => void;
+  /** Tests: runs at each await on a start. */
   readonly startPoint?: (point: ReachBackStdioStartPoint) => Promise<void>;
   readonly idleMs?: number;
   readonly maxSessions?: number;
   readonly now?: () => number;
 }): {
+  /**
+   * The ticket a request runs on, taken synchronously; call it before any
+   * await. Null when this desktop can't read the server's settings.
+   */
   admit(target: {
     readonly serverId: string;
     readonly configId: string;
@@ -113,16 +166,21 @@ export function createReachBackStdioBridge(deps: {
       readonly admission: ReachBackStdioTicket;
     },
   ): ReturnType<ReachBackForwarder['forward']>;
+  /** Ends the sessions of a server turned off, one still starting included. */
   forget(serverId: string, configId: string): void;
   close(): void;
+  /** Closes the bridge and stops listening for settings changes. */
   dispose(): void;
+  /** Open sessions, starting ones included; for tests and diagnostics. */
   size(): number;
 } {
   const idleMs = deps.idleMs ?? STDIO_SESSION_IDLE_MS;
   const maxSessions = deps.maxSessions ?? MAX_STDIO_SESSIONS;
   const now = deps.now ?? Date.now;
   const sessions = new Map<string, Session>();
+  /** Bumped when a server is turned off. */
   const generations = new Map<string, number>();
+  /** Bumped when the bridge closes; the next serving run starts afresh. */
   let epoch = 0;
   const keyOf = (serverId: string, configId: string): string =>
     JSON.stringify([serverId, configId]);
@@ -148,6 +206,10 @@ export function createReachBackStdioBridge(deps: {
       );
   };
 
+  /**
+   * Whether a ticket still holds: the server not turned off, the bridge not
+   * closed, and its settings still the revision admitted.
+   */
   const check = (
     ticket: ReachBackStdioTicket,
     target: { readonly serverId: string; readonly configId: string },
@@ -168,6 +230,7 @@ export function createReachBackStdioBridge(deps: {
       : 'configChanged';
   };
 
+  /** Ends each session whose server's settings changed or went away. */
   const reconcile = (): void => {
     for (const session of [...sessions.values()])
       if (check(session.ticket, session.target) !== 'current') end(session);
@@ -180,6 +243,12 @@ export function createReachBackStdioBridge(deps: {
     session.timer = setTimeout(() => end(session), idleMs);
   };
 
+  /**
+   * The only spawn: checks the ticket, registers the session and spawns its
+   * process in one synchronous section, so nothing comes between the check
+   * and the registration. A session ended while its process opens closes
+   * that process as soon as it exists.
+   */
   const launch = (
     server: ReachBackServer,
     ticket: ReachBackStdioTicket,
@@ -228,6 +297,7 @@ export function createReachBackStdioBridge(deps: {
         process.onMessage((message) => {
           if (!isRecord(message)) return;
           if ('method' in message) {
+            // A request from the server can't reach the cloud chat: refuse it.
             if ('id' in message)
               void process
                 .send({
@@ -255,6 +325,7 @@ export function createReachBackStdioBridge(deps: {
     return { session, opened };
   };
 
+  /** Sends a request and waits for its response; null when the session ends. */
   const call = (
     session: Session,
     message: Record<string, unknown>,
@@ -262,6 +333,8 @@ export function createReachBackStdioBridge(deps: {
   ): Promise<unknown> =>
     new Promise((resolve, reject) => {
       const process = session.process;
+      // Ended, or withdrawn already: never sent, so the server can't run it
+      // unanswered.
       if (process === null || session.ended) {
         resolve(null);
         return;
@@ -288,6 +361,7 @@ export function createReachBackStdioBridge(deps: {
       });
     });
 
+  /** Answers a start that stopped: nothing it began keeps running. */
   const stopped = (
     held: 'revoked' | 'configChanged' | 'withdrawn',
   ): ReachBackUpstreamResponse | 'configChanged' =>
@@ -297,6 +371,7 @@ export function createReachBackStdioBridge(deps: {
         ? NOT_ALLOWED()
         : json(499, { error: 'mcp_request_withdrawn' });
 
+  /** An `initialize`: starts a session on the ticket, then its first call. */
   const start = async (
     server: ReachBackServer,
     ticket: ReachBackStdioTicket,
@@ -311,11 +386,7 @@ export function createReachBackStdioBridge(deps: {
     await pause('admitted');
     const atEntry = holds();
     if (atEntry !== null) return stopped(atEntry);
-    const route = await deps.resolveLaunch(
-      server,
-      ticket.configRevision,
-      signal,
-    );
+    const route = await deps.resolveLaunch(server, ticket.configRevision);
     if (route === null) return json(501, { error: 'mcp_server_unsupported' });
     if (route === 'configChanged') return 'configChanged';
     await pause('launch-resolved').catch((error: unknown) => {
@@ -333,6 +404,7 @@ export function createReachBackStdioBridge(deps: {
       return stopped(launched);
     }
     const { session } = launched;
+    // Until its id reaches the cloud, nothing else would end this session.
     try {
       await launched.opened;
       await pause('spawned');
@@ -385,6 +457,10 @@ export function createReachBackStdioBridge(deps: {
         request.expectedConfigRevision !== ticket.configRevision
       )
         return 'configChanged';
+      // A process started on settings since edited stops; the client's next
+      // initialize starts one on the settings as they are now. Judged against
+      // the settings now, never this request's ticket, which may be the stale
+      // one.
       reconcile();
       const answer = await serve(server, ticket, request);
       return answer === 'configChanged'
@@ -409,6 +485,7 @@ export function createReachBackStdioBridge(deps: {
     size: () => sessions.size,
   };
 
+  /** One request on its ticket. */
   async function serve(
     server: ReachBackServer,
     ticket: ReachBackStdioTicket,
@@ -436,6 +513,7 @@ export function createReachBackStdioBridge(deps: {
     if (!isRecord(message)) return json(400, { error: 'invalid_json' });
     if (message.method === 'initialize' && 'id' in message)
       return start(server, ticket, message, request.signal);
+    // MCP: an unknown session answers 404, and the client initializes again.
     if (current === undefined)
       return json(404, { error: 'mcp_session_not_found' });
     const held = check(ticket, server);

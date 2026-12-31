@@ -12,6 +12,7 @@ export function showBranchCheckoutWarning(
     partial: 'Upstream is partially configured.',
     unset: 'Upstream is unset.',
   }[warning.upstream];
+  // Confirm the switch so a hook failure doesn't prompt another create.
   useGitHubStore
     .getState()
     .addToast(

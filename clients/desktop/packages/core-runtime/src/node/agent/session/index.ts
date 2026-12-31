@@ -1,8 +1,12 @@
+/**
+ * Host-specific option types attached to `AgentSessionOptions` by a host
+ * process (e.g. Electron main augments this with `AppAdvisorToolRuntime`,
+ * `PipelineEditorToolRuntime`, and `MaterializedCapabilityOverlay`).
+ */
 export interface AgentSessionHostExtensionRegistry {
   readonly __hostExtensionBrand?: never;
 }
 
-export { ARTIFACT_REPUBLISH_RUN_NOTE } from '../artifact-republish-note';
 export {
   buildChatSessionKey,
   buildChatSessionKey as buildSessionKey,
@@ -170,6 +174,7 @@ export {
   worktreeHasLiveDelegations,
 } from './delegation';
 export {
+  ARTIFACT_REPUBLISH_RUN_NOTE,
   accountResolutionSignature,
   anyChatTurnLivenessProbe,
   armTurnLifecycleContinuation,
@@ -177,10 +182,8 @@ export {
   getTurnLifecycleProducer,
   hasTurnLifecycleEnded,
   notifySteeringEligibilityChanged,
-  offerablePromptSuggestion,
   onTurnLifecycleSinkChange,
   readPromptSuggestionsEnabled,
-  readPromptSuggestionsEnabledForAdvertising,
   registerChatTurnLivenessProbe,
   releaseTurnLifecycleProducer,
   sendPromptSuggestion,
@@ -210,12 +213,10 @@ export {
   destroyWorktreeSessions,
   discardPendingTurnRoute,
   drainChatSessionEvents,
-  forceEndSessionTeardowns,
   generateChatSummary,
   getActiveChatIds,
   getActiveSessionInfos,
   getAllActiveSessionInfos,
-  getChatSessionLiveness,
   getChatTurnConcurrencySnapshot,
   getChildToolLiveness,
   getLiveBackgroundTasksForChat,
@@ -234,17 +235,14 @@ export {
   getSessionSelectedModel,
   getSessionTurnSettings,
   getTurnRootAcceptance,
-  getUnsettledChatSessions,
   hasActiveChatTurns,
   hasActiveChatTurnsForWorktree,
   hasActiveChatWork,
   hasAgentSessionRuntime,
-  hasLiveChatProviderSession,
   invalidateModelGatewaySessions,
   isOwnedDelegationEvent,
   isSessionAccountProxyRouted,
   isSessionAiCreditsRouted,
-  isSessionNativeLogin,
   markBotSessionsForInstructionsChange,
   markChatSessionIdle,
   markCodexSessionsForNextTurnRecreation,

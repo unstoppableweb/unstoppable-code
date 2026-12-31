@@ -32,6 +32,7 @@ export function FailedProjectRow(props: FailedProjectRowProps): JSX.Element {
   return <ProjectStatusRow {...props} />;
 }
 
+/** Keep progress and errors in the same slot as a regular project. */
 export function ProjectStatusRow({
   icon,
   indicator,

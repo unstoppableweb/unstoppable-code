@@ -1,5 +1,6 @@
 import { performance } from 'node:perf_hooks';
 
+/** An opt-in clock for journeys measured from launch rather than setup. */
 export function createLaunchWallClock(now = () => performance.now()) {
   let launchStartedAt;
   let fixturePrepareMs;

@@ -14,27 +14,45 @@ import {
 export interface PipelineAssistantSuggestion {
   readonly id: string;
   readonly label: string;
+  /**
+   * Put in the composer, never sent. A prompt that ends mid-sentence is for
+   * the person to finish.
+   */
   readonly prompt: string;
   readonly icon: ReactNode;
 }
 
+/** What the flow has selected, for a suggestion about it. */
 export interface PipelineAssistantSelection {
   readonly kind: 'job' | 'step';
+  /** The step or job as the flow names it. */
   readonly label: string;
+  /** The job a step is in; the job itself for a job. */
   readonly jobLabel: string;
 }
 
+/**
+ * The open saved workflow, as its edit shell has it, for the assistant's
+ * empty chat (CAN-4319). A new workflow has none.
+ */
 export interface PipelineAssistantContext {
   readonly name: string;
   readonly readOnly: boolean;
   readonly jobCount: number;
   readonly validationIssueCount: number;
   readonly selection: PipelineAssistantSelection | null;
+  /** Makes an editable copy, for a read-only workflow that offers one. */
   readonly duplicate?: () => void;
 }
 
+/** How many suggestions an empty chat shows. */
 const SUGGESTION_LIMIT = 3;
 
+/**
+ * Examples for a new workflow. Each asks the assistant to interview the
+ * person about outcome, tools, schedule, output and review points before it
+ * builds anything (CAN-4315).
+ */
 export const PIPELINE_STARTERS: readonly PipelineAssistantSuggestion[] = [
   {
     id: 'daily-todo-roundup',
@@ -66,6 +84,10 @@ const EXPLAIN: PipelineAssistantSuggestion = {
   icon: <InfoIcon aria-hidden="true" />,
 };
 
+/**
+ * What the assistant can do for a read-only workflow: explain it. It cannot
+ * change it, so nothing here asks it to.
+ */
 const READ_ONLY_SUGGESTIONS: readonly PipelineAssistantSuggestion[] = [
   {
     ...EXPLAIN,
@@ -100,6 +122,14 @@ function selectionSuggestion(
   };
 }
 
+/**
+ * The suggestions an empty assistant chat offers for an open workflow, most
+ * relevant first: a read-only workflow's questions, or for an editable one
+ * its validation issues, the flow's selection, then the usual changes. An
+ * editable workflow with no jobs yet gets the new-workflow examples. Only
+ * what the assistant's tools can do: it reads and changes the definition,
+ * not runs or schedules.
+ */
 export function pipelineAssistantSuggestions(
   context: PipelineAssistantContext,
 ): readonly PipelineAssistantSuggestion[] {

@@ -19,6 +19,8 @@ const SCALARS = new Set([
   'Unsupported',
 ]);
 
+/** Local declarations only: no database, client generation, env reads or schema validation.
+ * String/comment masking retains offsets and prevents attributes/defaults becoming facts. */
 export function extractPrismaFacts(
   input: NonCodeExtractorInput,
 ): CodeGraphFileFacts {

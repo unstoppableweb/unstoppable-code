@@ -1,5 +1,9 @@
 import type { JSX, ReactNode } from 'react';
 
+/**
+ * Hover and keyboard-focus scrim inside the image edit button. It stays up
+ * while the button is disabled so touch and keyboard users see the busy mark.
+ */
 export function MediaEditOverlay({
   children,
 }: {

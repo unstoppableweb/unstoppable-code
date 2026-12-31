@@ -14,6 +14,11 @@ export const MEMORY_CLOUD_SESSION_FILE_TREE_ROOT = '.canopy/memory';
 
 export const MEMORY_RECALL_BLOCK_MAX_BYTES = 16 * 1024;
 
+/**
+ * Limits the Cloud and Agentic Core share for a session's memory files: one
+ * file per document (`commitChangesMax` covers both scopes), each within the
+ * document limit, and a bounded total.
+ */
 export const MEMORY_CLOUD_SESSION_LIMITS = {
   filesMax: MEMORY_SYNC_LIMITS.commitChangesMax,
   fileMaxBytes: MEMORY_SYNC_LIMITS.documentMaxBytes,
@@ -44,6 +49,12 @@ export type MemoryCloudSessionFile = z.output<
   typeof MemoryCloudSessionFileSchema
 >;
 
+/**
+ * The memory handed to an Agentic Core session (contract section 24.1): the
+ * `<local_memory>` block, rendered by the shared recall renderer, and the
+ * scopes' documents as a content-addressed file list materialized under
+ * `.canopy/memory/` through the capability bundle's file trees.
+ */
 export const MemoryCloudSessionPayloadSchema = z
   .strictObject({
     schemaVersion: z.literal(1),

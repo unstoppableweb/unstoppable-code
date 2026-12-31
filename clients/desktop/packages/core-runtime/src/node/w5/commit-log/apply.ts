@@ -16,22 +16,33 @@ import {
   type W5PendingCommit,
 } from './commit-log';
 
+/** A point the applier passes; tests stop the process at each one. */
 export type W5ApplyStep =
   | { kind: 'before-file'; commitId: number; path: string }
   | { kind: 'after-file'; commitId: number; path: string }
   | { kind: 'before-mark-applied'; commitId: number };
 
+/**
+ * How the host makes the applier's writes durable. `writeFileDurably` installs
+ * complete contents atomically (sibling temp file, fsync, rename, then a sync
+ * of its folder); `syncDirectory` makes a folder's entries durable. The host
+ * decides what each means on its platform, such as skipping folder syncs
+ * where folders cannot be opened.
+ */
 export interface W5DurabilityPort {
   readonly syncDirectory: (directoryPath: string) => Promise<void>;
   readonly writeFileDurably: (path: string, contents: string) => Promise<void>;
 }
 
 export interface W5ApplyOptions {
+  /** The W5 data root; every file a commit writes must be inside it. */
   root: string;
   durability: W5DurabilityPort;
   onStep?: (step: W5ApplyStep) => void;
+  /** Explicit historical operation policy; cold maintenance hosts omit it. */
   healCleanConflictOperations?: ReadonlySet<string>;
   onAbandoned?: (entry: { commitId: number; operation: string }) => void;
+  /** Host-bound exclusion at the execution owner, including replay. */
   processLock?: W5ProcessFileLock;
 }
 
@@ -40,6 +51,7 @@ export type W5ProcessFileLock = <T>(
   work: () => Promise<T>,
 ) => Promise<T>;
 
+/** A typed live apply result proves this attempt wrote nothing. */
 export function isCleanApplyConflict(
   result: W5ApplyResult,
 ): result is Extract<W5ApplyResult, { status: 'recovery-required' }> {
@@ -51,6 +63,7 @@ export function isCleanApplyConflict(
   );
 }
 
+/** A live apply stopped on a transient I/O error before writing anything. */
 export function isTransientUnwrittenApplyFailure(
   result: W5ApplyResult,
 ): boolean {
@@ -68,8 +81,11 @@ export type W5ApplyResult =
   | { status: 'applied' }
   | {
       status: 'recovery-required';
+      /** Files whose contents match neither side of the change. */
       conflicts: W5FileConflict[];
+      /** Files this attempt wrote before it stopped. */
       written: string[];
+      /** An unexpected failure that stopped the apply, if any. */
       error?: string;
     };
 
@@ -96,6 +112,7 @@ async function readFingerprint(path: string): Promise<string | null> {
   }
 }
 
+/** Execution-owner preflight, while holding process exclusion and before decision. */
 export async function preflightW5CommitFiles(
   files: readonly W5FileChange[],
   root: string,
@@ -113,6 +130,10 @@ export async function preflightW5CommitFiles(
   }
 }
 
+/**
+ * fsync a file. Opened for writing: Windows flushes a file only through a
+ * handle with write access, and these are the app's own writable files.
+ */
 async function syncFile(path: string): Promise<void> {
   const handle = await open(path, 'r+');
   try {
@@ -122,6 +143,12 @@ async function syncFile(path: string): Promise<void> {
   }
 }
 
+/**
+ * Folder entries are made durable once per commit, by
+ * {@link syncFoldersToRoot}; files are flushed as they are written, and a file
+ * an earlier, crashed attempt already wrote is flushed here. Unchanged
+ * dependencies need no write access or file flush.
+ */
 async function syncDoneChange(file: W5FileChange): Promise<void> {
   if (
     file.contents !== null &&
@@ -131,6 +158,12 @@ async function syncDoneChange(file: W5FileChange): Promise<void> {
   }
 }
 
+/**
+ * Before a commit counts as applied, flush every existing folder from each
+ * of its files up to the root: entries an earlier, crashed attempt created
+ * or removed, new folders, and removals whose own folder is gone are all
+ * recorded in one of them.
+ */
 async function syncFoldersToRoot(
   files: readonly W5FileChange[],
   root: string,
@@ -139,6 +172,8 @@ async function syncFoldersToRoot(
   const resolvedRoot = resolve(root);
   const folders = new Set<string>();
   for (const file of files) {
+    // Compared as paths, not text, and bounded by the filesystem root, so
+    // any spelling of the root ends the walk.
     for (let folder = dirname(resolve(file.path)); ; folder = dirname(folder)) {
       folders.add(folder);
       if (relative(resolvedRoot, folder) === '' || dirname(folder) === folder)
@@ -164,6 +199,7 @@ function isInside(root: string, path: string): boolean {
   );
 }
 
+/** The nearest folder on the way up from `path` that exists. */
 async function nearestExistingFolder(path: string): Promise<string> {
   for (let folder = path; ; folder = dirname(folder)) {
     try {
@@ -174,6 +210,10 @@ async function nearestExistingFolder(path: string): Promise<string> {
   }
 }
 
+/**
+ * Every file must be inside the data root, both as a path and as resolved
+ * on disk: a symlinked folder inside the root cannot send a write elsewhere.
+ */
 async function assertInsideRoot(path: string, root: string): Promise<void> {
   const resolvedPath = resolve(path);
   const inside =
@@ -199,6 +239,19 @@ async function writeChange(
   await durability.writeFileDurably(file.path, file.contents);
 }
 
+/**
+ * Bring the files of one committed change up to date, then mark it applied.
+ * A file already holding the new contents (written before a crash) is kept
+ * and synced. A file holding anything other than the contents the change
+ * replaced was changed out of band: it is never overwritten, and the commit
+ * waits for manual recovery (CAN-3799 D3). Each file is checked again right
+ * before it is written, and any unexpected failure also leaves the commit
+ * waiting for recovery rather than failing the caller.
+ *
+ * Participating CLI list mutations and host workers share execution-owner
+ * process exclusion. Retained raw workspace/folder writers are inventoried
+ * compatibility debt, so the fingerprint check remains necessary.
+ */
 export async function applyW5Commit(
   log: W5CommitLog,
   commit: W5PendingCommit,
@@ -225,6 +278,8 @@ export async function applyW5Commit(
       ...(error === undefined ? {} : { error }),
     };
   };
+  // Every file operation uses the exact path that was checked: the OS would
+  // otherwise follow a symlink before applying a later `..` in the raw path.
   const files: W5FileChange[] = commit.files.map((file) => ({
     ...file,
     path: resolve(file.path),
@@ -270,6 +325,7 @@ export async function applyW5Commit(
   return { status: 'applied' };
 }
 
+/** A conflict when a file holds neither side of the change. */
 async function checkFile(file: W5FileChange): Promise<W5FileConflict | null> {
   const actual = await readFingerprint(file.path);
   if (
@@ -282,12 +338,15 @@ async function checkFile(file: W5FileChange): Promise<W5FileConflict | null> {
 }
 
 export interface W5RecoveryReport {
+  /** Oldest successful heals, bounded to the wire evidence-row limit. */
   abandoned?: Array<{ commitId: number; operation: string }>;
 
   applied: number[];
   recoveryRequired: number[];
   interruptedReservations: number;
+  /** Present when interrupted operations still require manual recovery. */
   recoveryRequiredReservations?: string[];
+  /** Worker-supplied summaries, excluding file images and raw error text. */
   recoveryRequiredDetails?: Array<{
     commitId: number;
     conflictCount: number;
@@ -296,6 +355,12 @@ export interface W5RecoveryReport {
   }>;
 }
 
+/**
+ * Launch recovery, before anything reads W5 state: finish every committed
+ * change in commit order, and mark each reservation an earlier process left
+ * held as needing manual recovery. Uncertain effects are never resumed or
+ * undone.
+ */
 export async function recoverW5CommitLog(
   log: W5CommitLog,
   options: W5ApplyOptions,
@@ -306,6 +371,9 @@ export async function recoverW5CommitLog(
     const result = await applyW5Commit(log, commit, options);
     if (result.status === 'applied') applied.push(commit.commitId);
   }
+  // CAN-5680: an unkeyed list write that stopped on a transient I/O error
+  // before writing anything is applied again. If the file changed meanwhile,
+  // the attempt ends as a clean conflict, which the loop below drops.
   for (const row of log.listRecoveryRequiredCommits()) {
     if (
       !options.healCleanConflictOperations?.has(row.operation) ||
@@ -320,6 +388,7 @@ export async function recoverW5CommitLog(
     if (!pending) continue;
     const result = await applyW5Commit(log, pending, options);
     if (result.status === 'applied') applied.push(row.commitId);
+    // Still failing: it stays pending, and the next write applies it first.
     else if (isTransientUnwrittenApplyFailure(result))
       log.retryRecoveryRequiredCommit(row.commitId);
   }
@@ -346,6 +415,7 @@ export async function recoverW5CommitLog(
   return {
     applied,
     ...(abandoned.length ? { abandoned } : {}),
+    // Every commit still waiting, including those an earlier launch found.
     recoveryRequired: log.listRecoveryRequiredCommitIds(),
     interruptedReservations,
     ...(recoveryRequiredReservations.length === 0

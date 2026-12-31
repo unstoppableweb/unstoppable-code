@@ -13,6 +13,7 @@ import {
 } from './filesystem-host';
 import { flush, privateDirectory, statIfPresent } from './filesystem';
 
+/** A separate startup choice, never a migration journal or a source inventory. */
 export async function createFreshInternalRoot(options: {
   readonly identity: InternalRootIdentity;
   readonly worker: InternalRootMigrationWorker;
@@ -31,6 +32,8 @@ export async function createFreshInternalRoot(options: {
   ): never => {
     throw new InternalRootMigrationRefused(reason, message);
   };
+  // The predecessor may be unrelated: even cold-proof membership reads use only
+  // the destination. Whole-user product/process inspection is still required.
   const freshIdentity = { ...identity, source: identity.destination };
   await worker.proveCold(freshIdentity);
   const release = await worker.coordinate(identity);
@@ -113,6 +116,7 @@ export async function createFreshInternalRoot(options: {
     }
     try {
       if (host.windows) {
+        // The temporary file inherits the private destination DACL, not HOME.
         host.windows.inspect(temp);
       }
       const after = await lstat(identity.destination, { bigint: true });
@@ -128,6 +132,7 @@ export async function createFreshInternalRoot(options: {
           'The internal folder changed before the startup choice was recorded.',
         );
       await flush(identity.destination);
+      // Atomic no-replace publication; a crash leaves at most an untrusted temp.
       await link(temp, path);
     } finally {
       await unlink(temp);

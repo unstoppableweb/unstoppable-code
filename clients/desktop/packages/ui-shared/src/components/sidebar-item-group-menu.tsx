@@ -13,6 +13,7 @@ import {
   type SidebarItemGroupUnitLabel,
 } from './SidebarItemGroup';
 
+/** One Move-to row per group, skipping the one the rows are already in. */
 function groupDestinations(
   groups: readonly SidebarItemGroup[],
   excludeId: string | undefined,
@@ -20,21 +21,24 @@ function groupDestinations(
 ): WorktreeMenuItem[] {
   return groups
     .filter((group) => group.id !== excludeId)
-    .map((group): WorktreeMenuItem => ({
-      key: `sidebar-group-${group.id}`,
-      label: group.name,
-      userAuthoredLabel: true,
-      icon: (
-        <span
-          aria-hidden="true"
-          className="h-2 w-2 rounded-full"
-          style={{ backgroundColor: sidebarItemGroupColor(group.color) }}
-        />
-      ),
-      onSelect: (): void => onMove(group.id),
-    }));
+    .map(
+      (group): WorktreeMenuItem => ({
+        key: `sidebar-group-${group.id}`,
+        label: group.name,
+        userAuthoredLabel: true,
+        icon: (
+          <span
+            aria-hidden="true"
+            className="h-2 w-2 rounded-full"
+            style={{ backgroundColor: sidebarItemGroupColor(group.color) }}
+          />
+        ),
+        onSelect: (): void => onMove(group.id),
+      }),
+    );
 }
 
+/** Hosts insert this one organizing entry immediately after their Pin action. */
 export function sidebarItemGroupRowMenu({
   groups,
   currentGroupId,
@@ -48,10 +52,14 @@ export function sidebarItemGroupRowMenu({
   groups: readonly SidebarItemGroup[];
   currentGroupId?: string;
   unitLabel: SidebarItemGroupUnitLabel;
+  /** False for pinned/hidden rows, stack children, placeholders and pinned copies. */
   eligible: boolean;
+  /** Omitted where the list's owner takes no new groups. */
   onNewGroup?: () => void;
   onMove: (groupId: string) => void;
+  /** Omitted where the list's owner takes no group edits. */
   onEdit?: (groupId: string) => void;
+  /** Omitted where the list's owner takes no group edits. */
   onToggle?: (groupId: string) => void;
   onRemove: () => void;
 }): WorktreeMenuItem[] {
@@ -109,6 +117,7 @@ export function sidebarItemGroupRowMenu({
           icon: <MinusIcon />,
           onSelect: onRemove,
         },
+        // No Move to heading over an empty list.
         ...(destinations.length > 0 || create.length > 0
           ? [
               {
@@ -130,6 +139,7 @@ export function sidebarItemGroupRowMenu({
           separatorBefore: index === 0 && create.length > 0,
         })),
       ];
+  // Nothing to offer: no New group here, and no other group to move to.
   if (submenu.length === 0) return [];
   return [
     {
@@ -150,6 +160,12 @@ export function sidebarItemGroupRowMenu({
   ];
 }
 
+/**
+ * A selection's group entry: moves every movable selected row together. Only
+ * the moves apply to many rows; Edit and Collapse act on one group and stay
+ * on the single row's menu. Keeps the single row's `sidebar-group-organize`
+ * key so its trigger and flyout carry the same test ids.
+ */
 export function sidebarItemGroupBulkMenu({
   groups,
   currentGroupIds,
@@ -158,13 +174,16 @@ export function sidebarItemGroupBulkMenu({
   onRemove,
 }: {
   groups: readonly SidebarItemGroup[];
+  /** Each movable selected row's group, `undefined` when ungrouped. */
   currentGroupIds: readonly (string | undefined)[];
+  /** Omitted where the list's owner takes no new groups. */
   onNewGroup?: () => void;
   onMove: (groupId: string) => void;
   onRemove: () => void;
 }): WorktreeMenuItem[] {
   if (currentGroupIds.length === 0) return [];
   const [first] = currentGroupIds;
+  // Rows that already share a group don't list it as a destination.
   const shared =
     first !== undefined && currentGroupIds.every((id) => id === first)
       ? first

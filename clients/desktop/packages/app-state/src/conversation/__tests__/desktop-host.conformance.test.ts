@@ -8,6 +8,10 @@ import {
   type ConversationConformanceHost,
 } from '../conformance';
 
+// Desktop host fixture: an in-memory presentation source shaped like the
+// shared chat contract desktop will read over the web-core connection
+// (CAN-4185). Nothing here is mounted.
+
 const IDENTITY: ConversationHostIdentity = {
   accountKey: 'desktop-account',
   authGeneration: 'desktop-auth-1',

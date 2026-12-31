@@ -83,10 +83,12 @@ async function canonicalizeProjectTaskReference(
   };
 }
 
+/** Whether this call's surface may offer the bot actions. */
 export function offersBotActions(actionTypes: readonly string[]): boolean {
   return actionTypes.some((type) => BOT_TYPES.has(type));
 }
 
+/** The trusted calling chat, or null when the surface supplied no scope. */
 export function desktopProjectAgentCaller(
   call: Pick<AgentActionCall<unknown>, 'scope'>,
 ): Extract<ProjectDiscoveryCaller, { kind: 'project_agent' }> | null {
@@ -101,15 +103,21 @@ export function desktopProjectAgentCaller(
     : null;
 }
 
+/**
+ * Bot actions are offered only while the calling chat's bot access is on.
+ * Read on every call; dispatch rechecks it in the bot service.
+ */
 export async function desktopBotAccessAllowed(
   call: Pick<AgentActionCall<unknown>, 'scope'>,
 ): Promise<boolean> {
   const caller = desktopProjectAgentCaller(call);
   if (!caller) return false;
+  // Deferred: the bot service imports the watcher and sidebar modules.
   const { isBotAccessAllowed } = await import('../project-discovery/bots');
   return isBotAccessAllowed(caller);
 }
 
+/** The environment port's admissions a root agent's project writes pass. */
 export type DesktopAgentAdmissions = Pick<
   DesktopEnvironmentPort,
   | 'agentMessageAdmission'
@@ -120,19 +128,29 @@ export type DesktopAgentAdmissions = Pick<
 
 let admissionPort: DesktopEnvironmentPort | undefined;
 
+/** The production admissions, from a lazily built desktop environment port. */
 async function desktopAgentAdmissions(): Promise<DesktopAgentAdmissions> {
+  // Deferred: the environment port imports the chat and approval services.
   const { createDesktopEnvironmentPort, desktopEnvironmentPortDeps } =
     await import('./desktop-environment-port');
   admissionPort ??= createDesktopEnvironmentPort(desktopEnvironmentPortDeps());
   return admissionPort;
 }
 
+/** No user or tool turn attends a pipeline or scheduled delivery. */
 export const unattendedDeliveryHost: CanopyInjectedToolRuntime = {
   requestUserAnswers: () =>
     Promise.reject(new Error('No user attends this delivery.')),
   loadScriptOutput: () => Promise.resolve({ found: false, lines: [] }),
 };
 
+/**
+ * Admits a project chat's scheduled message again as it is delivered, with
+ * the scheduling chat as the caller and `sent`, the tab settings the
+ * delivery carries, checked against the ones admitted. Throws its refusal.
+ * The automation commits through the legacy send, which runs no commit-time
+ * check.
+ */
 export async function admitScheduledProjectMessage(
   sender: { workspaceId: string; worktreeId: string; chatId: string },
   target: { workspaceId: string; worktreeId: string; chatId: string },
@@ -147,6 +165,14 @@ export async function admitScheduledProjectMessage(
   );
 }
 
+/**
+ * Admits a root agent's queued message again as it is dispatched, against
+ * the target chat as it is then; the dispatch runs with that chat's current
+ * approval settings. The first message of a chat the sender started in a new
+ * worktree is admitted as that start was, with the sender's approvals
+ * carried into the new worktree. Throws the sender-context refusal the queue
+ * cancels a delivery with.
+ */
 export async function readmitQueuedProjectMessage(
   sender: { workspaceId: string; worktreeId: string; chatId: string },
   target: { workspaceId: string; worktreeId: string; chatId: string },
@@ -180,6 +206,7 @@ function sendRefusalCode(error: AgentPortError): AgentSendRefusalCode {
     : 'target_not_ready';
 }
 
+/** Reads an admission, its port refusal typed as a send refusal. */
 async function readAdmission<T>(read: () => Promise<T>): Promise<T> {
   const { AgentChatSendError } =
     await import('../agent-messaging/send-orchestration');
@@ -192,6 +219,7 @@ async function readAdmission<T>(read: () => Promise<T>): Promise<T> {
   }
 }
 
+/** The admissions as the send orchestrations take them, with typed refusals. */
 function sendAdmissions(
   admissions: () => Promise<DesktopAgentAdmissions>,
   call: DesktopAgentActionCall,
@@ -233,6 +261,7 @@ function sendAdmissions(
   };
 }
 
+/** What a pipeline step or an automation's own send may pass to the orchestrations. */
 export type PipelineProjectBotOptions = Pick<
   AgentChatSendContext,
   | 'turnOverride'
@@ -250,6 +279,14 @@ export type PipelineProjectBotOptions = Pick<
   | 'beforeCommit'
 >;
 
+/**
+ * A pipeline step's project or bot write, through the same orchestrations and
+ * refusal mapping as the agent port. Not an agent action: a pipeline has no
+ * calling chat, so it is authorized by its run's owner, and an agent that
+ * wrote or started the run must still be current. It sends with the step's
+ * target and approvals, never that agent's admission. Never reachable from an
+ * agent surface or catalog.
+ */
 export async function dispatchPipelineProjectBotAction(
   action: ProjectAction | BotAction,
   caller: Extract<TrustedSendCaller, { kind: 'pipeline' }>,
@@ -260,6 +297,12 @@ export async function dispatchPipelineProjectBotAction(
   }));
 }
 
+/**
+ * The typed form of the pipeline entry: the orchestration's receipt, or an
+ * `AgentChatSendError`. `dispatchPipelineProjectBotAction` wraps it for the
+ * host step; the automations service uses it directly, so no JSON receipt is
+ * ever cast back.
+ */
 export async function runPipelineProjectBotAction(
   action: ProjectAction | BotAction,
   caller: Extract<TrustedSendCaller, { kind: 'pipeline' }>,
@@ -267,6 +310,10 @@ export async function runPipelineProjectBotAction(
 ): Promise<
   AcceptedInputReceipt | SteeredInputReceipt | CreatedTaskChatReceipt
 > {
+  // A run an agent wrote or started sends with the step's target and
+  // approvals, not the agent's: no agent admission applies to its messages
+  // or the chats it starts.
+  // A pipeline never holds a message (CAN-10290 R12).
   const sendContext: AgentChatSendContext & { acceptsHeld?: undefined } = {
     caller,
     ...options,
@@ -291,6 +338,8 @@ export async function runPipelineProjectBotAction(
     }
     case 'projects.create_task':
     case 'bots.create_task': {
+      // A task ID this caller has not pinned could not be found again on a
+      // replay, so a pipeline never creates a task without one.
       const { AgentChatSendError } =
         await import('../agent-messaging/send-orchestration');
       if (options.plannedTaskId === undefined)
@@ -313,6 +362,10 @@ export async function runPipelineProjectBotAction(
   }
 }
 
+/**
+ * A write's receipt, or its typed refusal. An owner boundary looks like a
+ * missing chat, and a target that is not ready is an invalid target.
+ */
 async function writeResponse(
   run: () => Promise<AgentJson>,
 ): Promise<Omit<AgentActionResponse<string>, 'requestId'>> {
@@ -341,6 +394,14 @@ async function writeResponse(
   }
 }
 
+/**
+ * The explicit-target project and bot actions, run by the project discovery
+ * services and the agent messaging orchestrations for the trusted calling
+ * chat. They authorize every target against the chat's saved owner; inline
+ * watchers notify the calling chat. Project messages, including scheduled
+ * ones and a created chat's first message, also pass the calling chat's
+ * approval admission, and a created project chat starts within it.
+ */
 export function createDesktopProjectBotPort(
   admissions: () => Promise<DesktopAgentAdmissions>,
 ): AgentProjectBotPort<CanopyInjectedToolRuntime> {
@@ -367,6 +428,7 @@ export function createDesktopProjectBotPort(
       const sendContext = {
         caller: { kind: 'project_root', source } as const,
         watcherDestination: source,
+        // The calling runtime's declaration (CAN-10162 C4).
         watcherChatTurn: worktreeWatcherChatTurn(call.host),
         ...sendAdmissions(admissions, call),
         ...(call.toolUseId ? { toolUseId: call.toolUseId } : {}),
@@ -408,6 +470,7 @@ export function createDesktopProjectBotPort(
             ...(
               await dispatchAgentChatSchedule(dispatchedAction, {
                 ...sendContext,
+                // A stopped turn schedules nothing.
                 ...(call.signal ? { signal: call.signal } : {}),
               })
             ).receipt,
@@ -439,19 +502,6 @@ export function createDesktopProjectBotPort(
             await import('../project-discovery/bots/monitor');
           return dispatchBotMonitorAction(action, caller, { chat: source });
         }
-        case 'bots.decision.list':
-        case 'bots.decision.open':
-        case 'bots.decision.update':
-        case 'bots.decision.withdraw':
-        case 'bots.decision.replace': {
-          const { dispatchBotDecisionAction } =
-            await import('../project-discovery/bots/decisions');
-          return dispatchBotDecisionAction(action, caller, {
-            chat: source,
-            ...(call.toolUseId ? { requestKey: call.toolUseId } : {}),
-            ...(call.signal ? { signal: call.signal } : {}),
-          });
-        }
         default: {
           const { dispatchBotAction } =
             await import('../project-discovery/bots');
@@ -466,6 +516,10 @@ export const desktopProjectBotPort = createDesktopProjectBotPort(
   desktopAgentAdmissions,
 );
 
+/**
+ * A creation-only host step's pipeline source. Its display fields stand in
+ * for a sender that is never built, as the port refuses a first message.
+ */
 function pipelineCreationSource(
   caller: PipelineTrustedCaller,
 ): PipelineSenderSource {
@@ -480,6 +534,11 @@ function pipelineCreationSource(
   };
 }
 
+/**
+ * The explicit-target actions for a pipeline host step, bound to its trusted
+ * caller at construction; the call's own scope is ignored. In this phase only
+ * task creation is available. `plannedTaskId` is the step's journaled task ID.
+ */
 export function createDesktopPipelineProjectBotPort(
   caller: PipelineTrustedCaller,
   plannedTaskId?: string,
@@ -496,6 +555,7 @@ export function createDesktopPipelineProjectBotPort(
           'unsupported_action',
           `${action.type} isn't available to pipelines yet.`,
         );
+      // No first message, so no pipeline sender is ever built from `source`.
       if (action.initialMessage !== undefined)
         throw new AgentPortError(
           'unsupported_action',

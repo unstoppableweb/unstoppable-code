@@ -1,27 +1,27 @@
 import { CanopyOperationError } from '@canopy/core-runtime';
 import type { ChatQueueWorktreeDeletion } from '@canopy/core-runtime/node/chat/queue/chat-queue-service';
-import { revokeScopeChatSecrets } from '../agent-secrets/lifecycle';
-import { logMainProcessWarn } from '../lib/main-process-logging';
-import { deleteLegacyPlanExploreScope } from '../lib/plan-explore-legacy-scope';
 import {
   getChatQueueService,
   isMainChatQueueAdmitted,
 } from '../services/chat-queue-service';
-import { getAdmittedChatStateService } from '../services/chat-state-service';
-import { readDaemonChatQueue } from './daemon-chat-live-turns-route';
+import { readDaemonChatQueueSnapshot } from './daemon-chat-live-turns-route';
 import {
-  chatScopeWritesUnservedError,
   createChatScopeRoute,
   daemonServesChatScope,
-  type ChatScopeRoute,
 } from './daemon-chat-scope-route';
 import { daemonOnly } from './daemon-chat-session';
-import { readDaemonChatActiveSessions } from './daemon-chat-sessions-route';
-import { runWithChatScopeFenceHold } from './chat-scope-fence-hold';
-import { withRemovalFence } from './unattended-removal';
+
+/*
+ * CAN-9199 CQ-2c-0: the chat queue half of a Work Entry or worktree
+ * deletion. It lives apart from daemon-chat-scope-route.ts because it reads
+ * main's chat queue, and the queue service reaches ChatStateService, which
+ * imports the scope route: kept there, the route and the queue service
+ * would import each other.
+ */
 
 type ScopeKey = { readonly projectId: string; readonly worktreeId: string };
 
+/** Why a scope's queue fence is refused under the daemon route (CQ-2c-0). */
 export const CHAT_SCOPE_QUEUE_UNSERVED_REASON = 'scope_queue_unserved';
 
 const DAEMON_FENCED_QUEUE_DELETION: ChatQueueWorktreeDeletion = Object.freeze({
@@ -29,6 +29,19 @@ const DAEMON_FENCED_QUEUE_DELETION: ChatQueueWorktreeDeletion = Object.freeze({
   rollback: (): void => undefined,
 });
 
+/**
+ * CAN-9199 CQ-2c-0: the chat queue half of a Work Entry or worktree
+ * deletion. In process, main's own queue freezes the scope as before. Under
+ * the daemon route main holds no queue (CQ-1): a scope the daemon serves is
+ * fenced by the daemon's `core.chat.scope.deletion.*` fence its caller takes
+ * (`runWithScopeDeletionLifecycle` / `runWithScopeDeletion`), and that fence
+ * freezes the daemon queue's half of the scope, discarding its queued sends
+ * when the fence completes (chat-host-scope.ts `queueDeletion`), so main has
+ * nothing to freeze or commit here. Until S27b, ChatStateService refuses
+ * those fences for such a scope (`scope_writes_unserved`) before this runs.
+ * Any other scope has no daemon queue yet (Ruling 19:57 Q1, CAN-9909 8a-H),
+ * so its deletion is refused typed before any teardown.
+ */
 export function beginChatQueueScopeDeletion(
   scope: ScopeKey,
 ): ChatQueueWorktreeDeletion {
@@ -41,6 +54,12 @@ export function beginChatQueueScopeDeletion(
   return DAEMON_FENCED_QUEUE_DELETION;
 }
 
+/**
+ * CAN-9199 CQ-2c-0: refuses, typed and with no I/O, a deletion whose chat
+ * queue half {@link beginChatQueueScopeDeletion} would refuse. A caller that
+ * tears anything down first (a Work Entry delete disposes the entry's browser
+ * views) runs this before that teardown, so the refusal comes first.
+ */
 export function assertChatQueueScopeDeletable(scope: ScopeKey): void {
   if (isMainChatQueueAdmitted() || daemonServesChatScope(scope)) return;
   throw new CanopyOperationError({
@@ -52,81 +71,43 @@ export function assertChatQueueScopeDeletable(scope: ScopeKey): void {
   });
 }
 
+/**
+ * CAN-9913 7.11bq: a scope's queued sends on core-daemon, a fenced scope's
+ * frozen rows included. A daemon that cannot answer throws typed; nothing
+ * reads main's queue.
+ */
 export async function countDaemonScopeQueue(scope: ScopeKey): Promise<number> {
-  const read = await readDaemonChatQueue(scope);
-  if (read === null) throw daemonOnly('core.chat.queue.snapshot.get');
-  if (read.unreadChatIds.length > 0)
-    throw new CanopyOperationError({
-      kind: 'unavailable',
-      message:
-        'The queued messages of a chat could not be read: its last turn is not settled yet, or another operation holds these chats. Try again.',
-      details: { reason: 'queue_unread', chatIds: [...read.unreadChatIds] },
-      retry: { kind: 'same_request' },
-    });
-  return read.snapshots.reduce(
-    (sum, { queue, waitingDelegationIds }) =>
-      sum +
-      queue.length +
-      Math.max(waitingDelegationIds?.length ?? 0, queue.length === 0 ? 1 : 0),
-    0,
-  );
+  const snapshots = await readDaemonChatQueueSnapshot(scope);
+  // Only an unselected platform reads in process: fail closed, never count 0.
+  if (snapshots === null) throw daemonOnly('core.chat.queue.snapshot.get');
+  return snapshots.reduce((sum, { queue }) => sum + queue.length, 0);
 }
 
-export async function daemonScopeTurnChats(
-  scope: ScopeKey,
-): Promise<readonly string[]> {
-  const active = await readDaemonChatActiveSessions(scope);
-  if (active === null) throw daemonOnly('core.chat.sessions.active.list');
-  return active.activeChatIds;
-}
-
-function isTurnLiveRefusal(error: unknown): boolean {
-  if (!(error instanceof CanopyOperationError)) return false;
-  const details: unknown = error.payload.details;
-  return (
-    typeof details === 'object' &&
-    details !== null &&
-    'reason' in details &&
-    details.reason === 'turn_live'
-  );
-}
-
-export async function daemonScopeRunsTurn(scope: ScopeKey): Promise<boolean> {
-  if ((await daemonScopeTurnChats(scope)).length === 0) return false;
-  try {
-    await createChatScopeRoute().withFence(
-      scope,
-      'service',
-      () => Promise.resolve(),
-      { shouldCommit: () => false },
-    );
-    return false;
-  } catch (error) {
-    if (isTurnLiveRefusal(error)) return true;
-    throw error;
-  }
-}
-
+/**
+ * CAN-9913 7.11bq: holds a scope's daemon queue for a Bot archive under a
+ * `service` scope deletion fence (`withFence`, nothing written inside it),
+ * which freezes its queued sends and admits no new turn there. Resolves once
+ * the fence is held, to its release: `true` completes the fence (the daemon
+ * discards the sends), `false` aborts it (they stay). A begin the daemon
+ * refuses (a live turn of the scope, another build) or cannot receive
+ * rejects typed, with no fence left.
+ */
 export async function holdDaemonScopeQueue(
   scope: ScopeKey,
 ): Promise<(commit: boolean) => Promise<void>> {
+  // Rejects the held operation so `withFence` aborts the fence.
   const released = new Error();
   let held!: () => void;
   let settle!: (commit: boolean) => void;
   const begun = new Promise<void>((resolve) => {
     held = resolve;
   });
-  const fence = createChatScopeRoute().withFence(
-    scope,
-    'service',
-    () => {
-      held();
-      return new Promise<void>((resolve, reject) => {
-        settle = (commit): void => (commit ? resolve() : reject(released));
-      });
-    },
-    { teardownLiveTurns: true },
-  );
+  const fence = createChatScopeRoute().withFence(scope, 'service', () => {
+    held();
+    return new Promise<void>((resolve, reject) => {
+      settle = (commit): void => (commit ? resolve() : reject(released));
+    });
+  });
   await Promise.race([begun, fence]);
   return (commit) => {
     settle(commit);
@@ -134,146 +115,4 @@ export async function holdDaemonScopeQueue(
       if (error !== released) throw error;
     });
   };
-}
-
-export async function discardDaemonScopeQueue(
-  scope: ScopeKey,
-  assertWanted: () => Promise<void>,
-): Promise<void> {
-  await assertWanted();
-  await createChatScopeRoute().withFence(scope, 'service', assertWanted);
-  if ((await countDaemonScopeQueue(scope)) > 0)
-    throw new CanopyOperationError({
-      kind: 'unavailable',
-      message:
-        'The queued messages could not be cleared: another operation holds these chats. Try again.',
-      details: { reason: 'queue_still_held' },
-      retry: { kind: 'same_request' },
-    });
-}
-
-export interface ChatScopeDeletion {
-  runWithScopeDeletion<T>(
-    scope: ScopeKey,
-    operation: () => Promise<T>,
-    options?: {
-      readonly shouldCommit?: () => boolean;
-      readonly keepAlive?: boolean;
-    },
-  ): Promise<T>;
-  runWithScopeDeletionLifecycle<T>(
-    scope: ScopeKey,
-    operation: () => Promise<T>,
-  ): Promise<T>;
-  deleteScope(scope: ScopeKey): Promise<void>;
-  assertScopeDeletable(scope: ScopeKey): void;
-  routesToDaemon?(scope: ScopeKey): boolean;
-}
-
-export interface ChatScopeDeletionOptions {
-  readonly route?: () => ChatScopeRoute;
-  readonly revokeScopeSecrets?: (scope: ScopeKey) => Promise<void>;
-}
-
-export function createChatScopeDeletion(
-  options: ChatScopeDeletionOptions = {},
-): ChatScopeDeletion {
-  let route: ChatScopeRoute | undefined;
-  const scopeRoute = (): ChatScopeRoute =>
-    (route ??= options.route?.() ?? createChatScopeRoute());
-  const revokeSecrets = options.revokeScopeSecrets ?? revokeScopeChatSecrets;
-
-  const routedDeleteScope = async (
-    target: ChatScopeRoute,
-    scope: ScopeKey,
-  ): Promise<void> => {
-    let wiped = false;
-    try {
-      await target.withFence(scope, 'service', async () => {
-        await target.wipe(scope);
-        wiped = true;
-      });
-    } catch (error) {
-      if (!wiped) throw error;
-      logMainProcessWarn(
-        '[chat-scope-deletion] Ending the service fence after a confirmed scope wipe failed',
-        error,
-      );
-    } finally {
-      if (wiped) {
-        const { forgetMainHostedChats } =
-          await import('./daemon-chat-provider-event-route');
-        forgetMainHostedChats(scope);
-        await revokeSecrets(scope);
-      }
-    }
-  };
-
-  return {
-    async runWithScopeDeletion(scope, operation, options = {}) {
-      const service = getAdmittedChatStateService();
-      if (service) return service.runWithScopeDeletion(scope, operation);
-      const target = scopeRoute();
-      if (!target.isDaemon(scope)) return operation();
-      return options.keepAlive === true
-        ? target.withFence(
-            scope,
-            'service',
-            (hold) => runWithChatScopeFenceHold(hold, operation),
-            {
-              keepAlive: true,
-              ...(options.shouldCommit
-                ? { shouldCommit: options.shouldCommit }
-                : {}),
-            },
-          )
-        : target.withFence(
-            scope,
-            'service',
-            operation,
-            options.shouldCommit ? { shouldCommit: options.shouldCommit } : {},
-          );
-    },
-    async runWithScopeDeletionLifecycle(scope, operation) {
-      const service = getAdmittedChatStateService();
-      if (service)
-        return service.runWithScopeDeletionLifecycle(scope, operation);
-      const target = scopeRoute();
-      if (!target.isDaemon(scope)) return operation();
-      return withRemovalFence(scope, operation, (fenced, teardownLiveTurns) =>
-        target.withFence(
-          scope,
-          'service',
-          (hold) => runWithChatScopeFenceHold(hold, fenced),
-          { teardownLiveTurns, keepAlive: true },
-        ),
-      );
-    },
-    async deleteScope(scope) {
-      const service = getAdmittedChatStateService();
-      if (service) return service.deleteScope(scope);
-      const target = scopeRoute();
-      if (target.isDaemon(scope)) return routedDeleteScope(target, scope);
-      if (!(await deleteLegacyPlanExploreScope(scope)))
-        throw chatScopeWritesUnservedError();
-      await revokeSecrets(scope);
-    },
-    assertScopeDeletable(scope) {
-      if (getAdmittedChatStateService()) return;
-      if (!scopeRoute().isDaemon(scope)) throw chatScopeWritesUnservedError();
-    },
-    routesToDaemon(scope) {
-      return !getAdmittedChatStateService() && scopeRoute().isDaemon(scope);
-    },
-  };
-}
-
-let chatScopeDeletion: ChatScopeDeletion | undefined;
-
-export function getChatScopeDeletion(): ChatScopeDeletion {
-  return (chatScopeDeletion ??= createChatScopeDeletion());
-}
-
-export function setChatScopeDeletionForTests(next?: ChatScopeDeletion): void {
-  chatScopeDeletion = next;
 }

@@ -1,6 +1,7 @@
 import type { BrowserProfileDataApi } from './data';
 export type * from './data';
 
+/** Local browser profile wire contracts. Native storage locators never cross IPC. */
 export type BrowserTaskScope =
   | { kind: 'worktree'; projectId: string; worktreeId: string }
   | { kind: 'cowork_work_entry'; workspaceId: string; workEntryId: string }
@@ -10,16 +11,8 @@ export type BrowserProfileSelection =
   | { kind: 'task' }
   | { kind: 'named'; profileId: string };
 
-export type AgentBrowserProfileSelection =
-  | { kind: 'task' }
-  | { kind: 'named'; profileId?: string; displayName?: string };
-
-export type BrowserProfileBindingSelection =
-  | BrowserProfileSelection
-  | { kind: 'bot' };
-
 export interface BrowserProfileBinding {
-  selection: BrowserProfileBindingSelection;
+  selection: BrowserProfileSelection;
   resolvedProfileId: string;
   storageGeneration: number;
   runtimeGeneration: number;
@@ -52,6 +45,7 @@ export interface BrowserTaskSlot {
   defaultSelection: BrowserProfileSelection;
   taskProfileId?: string;
   nextStorageGeneration: number;
+  /** False only while the original incarnation may still own an unallocated legacy store. */
   legacyOwnershipResolved?: boolean;
   agentClearAllowed: boolean;
   lifecycle: 'active' | 'retirement_pending' | 'retired';
@@ -80,13 +74,13 @@ export interface BrowserProfileUsage {
     projectId: string;
     worktreeId: string;
     runtimeGeneration: number;
+    /** Maintenance binds the original Task; optional for older delete previews. */
     taskIncarnationId?: string;
   }[];
   defaults: BrowserTaskScope[];
 }
 
 export interface BrowserProfileDeletePreview extends BrowserProfileUsage {
-  bots?: string[];
   token: string;
   profileId: string;
   storageGeneration: number;
@@ -94,22 +88,12 @@ export interface BrowserProfileDeletePreview extends BrowserProfileUsage {
   expiresAt: number;
 }
 
-export interface BrowserSharedProfilePreference {
-  profileId: string;
-  enabledAt: string | null;
-}
-
-export interface BrowserSharedProfileState {
-  preference: BrowserSharedProfilePreference | null;
-  profile: BrowserProfileRecord | null;
-}
-
+/** App-owned user IPC only. Scoped agent dispatch exposes a smaller read/use API. */
 export interface BrowserProfilesApi extends BrowserProfileDataApi {
   list(request?: {
     offset?: number;
     projectId?: string;
     worktreeId?: string;
-    named?: true;
   }): Promise<BrowserProfilePage>;
   get(request: { profileId: string }): Promise<BrowserProfileRecord>;
   create(request: {
@@ -142,21 +126,6 @@ export interface BrowserProfilesApi extends BrowserProfileDataApi {
     operationId: string;
     token: string;
   }): Promise<{ cleanupPending: boolean }>;
-  sharedState(): Promise<BrowserSharedProfileState>;
-  keepForAllTasks(request: {
-    operationId: string;
-    projectId: string;
-    worktreeId: string;
-  }): Promise<BrowserKeepForAllTasksResult>;
-  setSharedForNewTasks(request: {
-    enabled: boolean;
-  }): Promise<BrowserSharedProfileState>;
-}
-
-export interface BrowserKeepForAllTasksResult {
-  profile: BrowserProfileRecord;
-  slot: BrowserTaskSlot;
-  agentAccessRestored: boolean;
 }
 
 export interface ExistingBrowserTarget {
@@ -188,14 +157,6 @@ export interface ProfileMutationEnvelope<T> {
   payload: T;
 }
 
-export function sameBrowserProfileName(a: string, b: string): boolean {
-  const pattern = a
-    .trim()
-    .normalize('NFC')
-    .replace(/[\\^$.*+?()[\]{}|/]/gu, '\\$&');
-  return new RegExp(`^${pattern}$`, 'iu').test(b.trim().normalize('NFC'));
-}
-
 export function isProfileRecord(
   value: unknown,
 ): value is Record<string, unknown> {
@@ -222,6 +183,7 @@ export function isBrowserTaskScope(value: unknown): value is BrowserTaskScope {
   }
 }
 
+/** Stable, unambiguous namespace tuple; unlike legacy hyphen concatenation. */
 export function browserTaskScopeTuple(scope: BrowserTaskScope): string {
   if (!isBrowserTaskScope(scope))
     throw new Error('Invalid browser task scope.');
@@ -245,21 +207,12 @@ export function isBrowserProfileSelection(
   );
 }
 
-export function isBrowserProfileBindingSelection(
-  value: unknown,
-): value is BrowserProfileBindingSelection {
-  return (
-    isBrowserProfileSelection(value) ||
-    (isProfileRecord(value) && value.kind === 'bot')
-  );
-}
-
 export function isBrowserProfileBinding(
   value: unknown,
 ): value is BrowserProfileBinding {
   return (
     isProfileRecord(value) &&
-    isBrowserProfileBindingSelection(value.selection) &&
+    isBrowserProfileSelection(value.selection) &&
     isProfileId(value.resolvedProfileId) &&
     (value.selection.kind !== 'named' ||
       value.selection.profileId === value.resolvedProfileId) &&
@@ -268,29 +221,5 @@ export function isBrowserProfileBinding(
     Number(value.storageGeneration) >= 1 &&
     Number.isSafeInteger(value.runtimeGeneration) &&
     Number(value.runtimeGeneration) >= 1
-  );
-}
-
-export function isBrowserSharedProfilePreference(
-  value: unknown,
-): value is BrowserSharedProfilePreference {
-  return (
-    isProfileRecord(value) &&
-    isProfileId(value.profileId) &&
-    (value.enabledAt === null ||
-      (typeof value.enabledAt === 'string' &&
-        Number.isFinite(Date.parse(value.enabledAt))))
-  );
-}
-
-export function sharedProfileStartsTask(
-  preference: BrowserSharedProfilePreference | null | undefined,
-  ownerCreatedAt: string,
-): preference is BrowserSharedProfilePreference & { enabledAt: string } {
-  if (!preference || preference.enabledAt === null) return false;
-  const created = Date.parse(ownerCreatedAt);
-  const enabled = Date.parse(preference.enabledAt);
-  return (
-    Number.isFinite(created) && Number.isFinite(enabled) && created >= enabled
   );
 }

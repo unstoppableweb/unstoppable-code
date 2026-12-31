@@ -6,6 +6,11 @@ export interface OrgProjectLinkTarget {
 }
 export interface OrgProjectLinkDeps {
   accountId: () => Promise<string>;
+  /**
+   * Monotonic counter bumped on every account event. The id alone cannot see a
+   * sign-out and sign-in that lands back on the same account, so the epoch is
+   * what actually fences this operation.
+   */
   accountEpoch: () => number;
   enabled: () => boolean;
   projects: (organizationId: string) => Promise<readonly OrgProjectSummary[]>;
@@ -27,6 +32,9 @@ export async function openOrgProjectDeepLink(
       deps.unavailable();
       return;
     }
+    // Sampled BEFORE the first read: a transition inside that await would
+    // otherwise pair a pre-transition id with a post-transition epoch, and a
+    // same-id sign-out/sign-in would pass every later check.
     const epoch = deps.accountEpoch();
     const accountId = await deps.accountId();
     if (accountId.length === 0 || deps.accountEpoch() !== epoch) {

@@ -40,10 +40,12 @@ interface OwnerLockRecord {
   pid: number;
   nonce: string;
   createdAt: string;
+  /** Absent in records written by builds from before CAN-5736. */
   liveness?: string;
 }
 
 export interface OwnerLockFileOptions {
+  /** How long a waiter polls before it gives up. */
   maxWaitMs: number;
   pollMs?: number;
   timeoutMessage: string;
@@ -78,6 +80,7 @@ async function assertOwnedPath(
   }
 }
 
+/** Creates `directory` private to this user, refusing a link or a foreign owner. */
 export async function ensurePrivateLockDirectory(
   directory: string,
 ): Promise<void> {
@@ -97,6 +100,18 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+/*
+ * Lock owner liveness (CAN-5736). While a process holds any lock in a lock
+ * directory, it holds an exclusive SQLite transaction on
+ * `<lock dir>/.owner-liveness/<token>.sqlite`, and records the token in every
+ * lock it takes there. The file is removed with the process's last lock, so
+ * nothing stays open in a directory that may later be deleted. The OS releases that byte-range
+ * lock when the process exits or crashes, so a waiter that can take the
+ * transaction itself, or finds the file gone, has proven the owner dead, even
+ * when its PID now belongs to another process. Records without a token come
+ * from older builds and keep PID liveness. Never open and close a raw
+ * descriptor on a held token file: on POSIX that drops this process's lock.
+ */
 interface HeldLiveness {
   readonly token: string;
   readonly database: DatabaseSync;
@@ -114,13 +129,16 @@ function isSqliteBusy(error: unknown): boolean {
 function closeQuietly(database: DatabaseSync): void {
   try {
     database.close();
-  } catch {}
+  } catch {
+    // Closing releases nothing this caller still needs.
+  }
 }
 
 function livenessFile(lockDirectory: string, token: string): string {
   return path.join(lockDirectory, LIVENESS_DIRECTORY, `${token}.sqlite`);
 }
 
+/** Whether the process holding `token` for `lockDirectory` may still run. */
 function isLivenessHeld(lockDirectory: string, token: string): boolean {
   const directory = path.resolve(lockDirectory);
   if (heldLiveness.get(directory)?.token === token) return true;
@@ -137,6 +155,9 @@ function isLivenessHeld(lockDirectory: string, token: string): boolean {
   } catch {
     return true;
   }
+  // Remove the file before releasing the proof on POSIX: a process that is
+  // still creating this token then fails its lock or its inode check. Windows
+  // refuses to delete a file that a live owner holds open, so it removes after.
   const removeWhileHeld = hostOperatingSystem() !== 'win32';
   try {
     database.exec('PRAGMA busy_timeout = 0');
@@ -156,7 +177,9 @@ function isLivenessHeld(lockDirectory: string, token: string): boolean {
 function removeDeadLiveness(file: string): void {
   try {
     unlinkSync(file);
-  } catch {}
+  } catch {
+    // Another waiter proved the same owner dead and removed the file.
+  }
 }
 
 function sweepDeadLiveness(lockDirectory: string): void {
@@ -170,6 +193,7 @@ function sweepDeadLiveness(lockDirectory: string): void {
   }
 }
 
+/** Takes, or adds a hold on, this process's liveness token for `lockDirectory`. */
 function holdLiveness(lockDirectory: string): void {
   const directory = path.resolve(lockDirectory);
   const held = heldLiveness.get(directory);
@@ -194,6 +218,7 @@ function holdLiveness(lockDirectory: string): void {
       database.exec('PRAGMA busy_timeout = 0');
       database.exec('PRAGMA journal_mode = MEMORY');
       database.exec('BEGIN EXCLUSIVE');
+      // A sweeping waiter may have removed the file before the lock was taken.
       if (lstatSync(file, { bigint: true }).ino === created) {
         heldLiveness.set(directory, { token, database, holds: 1 });
         return;
@@ -209,6 +234,7 @@ function holdLiveness(lockDirectory: string): void {
   throw new Error(`Could not record lock owner liveness in ${directory}`);
 }
 
+/** Drops a hold; the last one removes the token file and releases its lock. */
 function releaseLiveness(lockDirectory: string): void {
   const directory = path.resolve(lockDirectory);
   const held = heldLiveness.get(directory);
@@ -221,7 +247,9 @@ function releaseLiveness(lockDirectory: string): void {
   if (removeWhileHeld) removeDeadLiveness(file);
   try {
     held.database.exec('ROLLBACK');
-  } catch {}
+  } catch {
+    // Closing below releases the transaction as well.
+  }
   closeQuietly(held.database);
   if (!removeWhileHeld) removeDeadLiveness(file);
 }
@@ -446,6 +474,13 @@ async function releaseOwnedLock(
   }
 }
 
+/**
+ * Runs `operation` while holding `lockPath`, an exclusively created
+ * `{pid, nonce, liveness}` file in a private directory, across every process
+ * of this user. A lock whose owner has exited is reclaimed, even when its PID
+ * was reused; a live owner is never displaced, so a waiter gives up after
+ * `maxWaitMs`.
+ */
 export async function withOwnerLockFile<T>(
   lockPath: string,
   operation: () => Promise<T>,
@@ -483,6 +518,8 @@ export async function withOwnerLockFile<T>(
       try {
         await handle.close();
       } catch (error) {
+        // Left in place, this live-PID lock is never reclaimed: every later
+        // waiter, in any process, times out after maxWaitMs.
         await unlink(lockPath).catch(() => undefined);
         throw error;
       }
@@ -521,6 +558,7 @@ function assertOwnedPathSync(
   }
 }
 
+/** Synchronous {@link ensurePrivateLockDirectory}. */
 export function ensurePrivateLockDirectorySync(directory: string): void {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   assertOwnedPathSync(directory, 'directory');
@@ -578,7 +616,9 @@ function tryReclaimStaleLockSync(lockPath: string): boolean {
       } catch (error) {
         try {
           rmdirSync(reclaimPath);
-        } catch {}
+        } catch {
+          // Preserve the original failure if cleanup also fails.
+        }
         throw error;
       }
     } catch (error) {
@@ -686,6 +726,10 @@ function releaseOwnedLockSync(lockPath: string, owner: OwnerLockRecord): void {
   }
 }
 
+/**
+ * Synchronous {@link withOwnerLockFile}. Blocks between attempts and refuses
+ * after `maxWaitMs`; `operation` must be synchronous.
+ */
 export function withOwnerLockFileSync<T>(
   lockPath: string,
   operation: () => T,
@@ -712,10 +756,14 @@ export function withOwnerLockFileSync<T>(
       } catch (error) {
         try {
           closeSync(fd);
-        } catch {}
+        } catch {
+          // Preserve the original failure if cleanup also fails.
+        }
         try {
           unlinkSync(lockPath);
-        } catch {}
+        } catch {
+          // Preserve the original failure if cleanup also fails.
+        }
         throw error;
       }
       try {
@@ -723,7 +771,9 @@ export function withOwnerLockFileSync<T>(
       } catch (error) {
         try {
           unlinkSync(lockPath);
-        } catch {}
+        } catch {
+          // Preserve the original failure if cleanup also fails.
+        }
         throw error;
       }
       assertOwnedPathSync(lockPath, 'file');

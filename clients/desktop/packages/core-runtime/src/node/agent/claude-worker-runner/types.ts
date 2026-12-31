@@ -10,9 +10,13 @@ import type {
 } from '../claude-worker-launch';
 import type { ClaudeWorkerRuntimeFiles } from '../claude-worker-runtime-files';
 import type { ClaudeWorkerToolApprovalPort } from '../host-requests/claude-worker-approvals';
-import type { ClaudeWorkerSignInWork } from './sign-in';
 import type { TranscriptReadFs } from './transcript-read';
 import type { TranscriptRootFs } from './transcript-root';
+
+/*
+ * Portable port interfaces for the daemon Claude worker runner (CAN-9909 B4).
+ * Zero Electron, desktop-shared, or execution-engine runtime imports.
+ */
 
 export type ClaudeWorkerMemoryExposure = 'read-write' | 'read-only' | 'none';
 
@@ -50,6 +54,7 @@ export interface ClaudeWorkerRunnerRouteSession {
   readonly signal?: AbortSignal;
 }
 
+/** B1 Canopy tool server route port for unattended Claude workers. */
 export interface ClaudeWorkerRunnerRoutePort {
   ensureStarted?(): Promise<void>;
   register(
@@ -58,6 +63,7 @@ export interface ClaudeWorkerRunnerRoutePort {
   has(sessionKey: string): boolean;
 }
 
+/** Exact-environment managed terminal port backed by a private supervisor. */
 export interface ClaudeWorkerRunnerTerminalPort {
   spawn(request: {
     readonly projectId: string;
@@ -75,12 +81,17 @@ export interface ClaudeWorkerRunnerTerminalPort {
       readonly exitCode: number | null;
       readonly signal: string | null;
     }) => void;
+    /**
+     * Aborts a create that has not reached the OS spawn yet. A terminal that
+     * was already created is still returned and released by the runner.
+     */
     readonly signal?: AbortSignal;
   }): Promise<{
     readonly terminalId: string;
     readonly unsubscribeExit?: () => void;
   }>;
   kill(terminalId: string, signal?: string): Promise<void>;
+  /** Stops the process tree and waits for confirmed exit before returning. */
   release?(terminalId: string, signal?: string): Promise<void>;
   onExit(
     terminalId: string,
@@ -89,62 +100,52 @@ export interface ClaudeWorkerRunnerTerminalPort {
       readonly signal: string | null;
     }) => void,
   ): () => void;
+  /**
+   * Classifies a rejected `spawn`: `no_terminal` proves no PTY exists, so the
+   * runtime folder may be removed. Defaults to `unconfirmed` (folder kept).
+   */
   classifySpawnError?(error: unknown): 'no_terminal' | 'unconfirmed';
 }
 
+/** Daemon-owned working-directory resolver: callers never pass host paths. */
 export interface ClaudeWorkerRunnerScopePort {
   resolveCwd(
     scope: CoreAgentClaudeWorkerScope,
     signal?: AbortSignal,
   ): Promise<string>;
+  /**
+   * Opaque identity of the resolved directory (canonical path plus file
+   * identity). Captured at stage and rechecked before launch and right before
+   * spawn, so a directory replaced at the same path is never launched.
+   */
   identify?(cwd: string, signal?: AbortSignal): Promise<string>;
+  /**
+   * Private per-run working folder for a worker with no checkout scope,
+   * keyed by the run's runtime id. Removed only after the terminal exit is
+   * confirmed, with the runtime folder.
+   */
   readonly scratch?: {
     create(runId: string, signal?: AbortSignal): Promise<string>;
     remove(runId: string): Promise<void>;
   };
 }
 
-export interface ClaudeWorkerRunGuard {
-  mayCallTool(signal: AbortSignal): Promise<boolean>;
-}
-
+/** Daemon-owned eligibility and concurrency policy for Claude workers. */
 export interface ClaudeWorkerRunnerPolicyPort {
   isEnabled(signal?: AbortSignal): Promise<boolean>;
-  readonly requiresStagedWork?: boolean;
-  ownerAtStage?(
-    projectId: string,
-    signal: AbortSignal,
-  ): Promise<ClaudeWorkerSignInWork['ownerAtStage']>;
-  recheckOwnerAfterSpawn?(
-    work: ClaudeWorkerSignInWork,
-    signal: AbortSignal,
-  ): Promise<void>;
-  isSignedIn(
-    signal?: AbortSignal,
-    work?: ClaudeWorkerSignInWork,
-  ): Promise<boolean>;
-  guardRun?(
-    work: ClaudeWorkerSignInWork,
-    ended: AbortSignal,
-    stop: () => void,
-  ): Promise<ClaudeWorkerRunGuard>;
+  isSignedIn(signal?: AbortSignal): Promise<boolean>;
   concurrencyLimit(signal?: AbortSignal): Promise<number>;
 }
-
-export type ClaudeWorkerNetworkEnvironment = (
-  scope: {
-    readonly projectId: string;
-    readonly worktreeId: string;
-    readonly chatId: string;
-  },
-  signal: AbortSignal,
-) => Promise<Readonly<Record<string, string | undefined>>>;
 
 export interface ClaudeWorkerRunnerOptions {
   readonly platform: ClaudeLaunchPlatform;
   readonly hostEnv: () => Readonly<Record<string, string | undefined>>;
   readonly launchPorts: ClaudeWorkerLaunchPorts;
-  readonly networkEnvironment?: ClaudeWorkerNetworkEnvironment;
+  /**
+   * Resolves `claude`, `rg`, `rtk`, and the private hook Node per launch. A
+   * rejection refuses only that launch (`launch_failed`). When present it
+   * replaces `launchPorts.binaries`.
+   */
   readonly resolveLaunchBinaries?: (
     signal: AbortSignal,
   ) => Promise<ClaudeLaunchBinaries>;
@@ -154,17 +155,33 @@ export interface ClaudeWorkerRunnerOptions {
   readonly terminals: ClaudeWorkerRunnerTerminalPort;
   readonly scope: ClaudeWorkerRunnerScopePort;
   readonly policy?: Partial<ClaudeWorkerRunnerPolicyPort>;
+  /**
+   * Writes Claude workspace trust for the launch folder. May return a release
+   * that undoes exactly that write; the runner calls it when it removes a
+   * per-run scratch folder (every exit path), so scratch trust never persists.
+   */
   readonly workspaceTrust?: (
     cwd: string,
     signal?: AbortSignal,
   ) => Promise<void | (() => Promise<void>)>;
+  /**
+   * Host file-system ports for #14856's pinned, handle-anchored transcript
+   * reader (Darwin `openAt`/`statAt`, Linux statx identity, Windows native
+   * directory handles). Without them transcript reads fail closed.
+   */
   readonly transcriptFs?: {
     readonly rootFs?: TranscriptRootFs;
     readonly readFs?: TranscriptReadFs;
   };
+  /** Additional root directories trusted for Claude JSONL transcript reads. */
   readonly allowedTranscriptRoots?: readonly string[];
   readonly allowedOwnerPrincipalId?: string;
+  /**
+   * Optional trusted in-process forwarder principal (set only by core-daemon
+   * when the outer bundled graph has already authenticated `owning-core`).
+   */
   readonly trustedForwarderPrincipalId?: string;
+  /** Optional teardown hook run in graph stop phase 4 after workers drain. */
   readonly onAfterShutdown?: () => Promise<void>;
   readonly now?: () => number;
   readonly maxStagedRuns?: number;

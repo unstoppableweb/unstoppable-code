@@ -1,9 +1,12 @@
+// Internal to the subtree; not exported from `index.ts`.
+
 export function abortReason(signal: AbortSignal): Error {
   return signal.reason instanceof Error
     ? signal.reason
     : new DOMException('Request canceled', 'AbortError');
 }
 
+/** Settles with `promise`, or rejects as soon as `signal` fires; the loser is left to settle unobserved. */
 export function untilAborted<T>(
   promise: Promise<T>,
   signal: AbortSignal,

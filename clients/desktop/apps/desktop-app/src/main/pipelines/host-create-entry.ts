@@ -1,9 +1,30 @@
+/**
+ * Desktop main's `create-project-entry` and `create-bot-entry` host steps.
+ *
+ * Both create a task (a Work Entry and its founding chat) through the
+ * explicit-target `projects.create_task` / `bots.create_task` actions, bound
+ * to a trusted pipeline caller: the same creation path agents use, with its
+ * owner, readiness and Orchestrator access checks. Neither writes a Work
+ * Entry itself.
+ *
+ * No double effects. The task ID is chosen and journaled before dispatch, and
+ * a created task's founding chat shares its ID, so a resumed attempt can tell
+ * whether its task exists and return it instead of creating another.
+ * Concurrent calls with one idempotency key share a live operation; the
+ * in-process receipt store answers a repeated dispatch with its first result.
+ * A job retry is a new attempt (a new key) and creates again.
+ *
+ * Group problems never fail the step (D12). Titles and group names are user
+ * text: never logged, never echoed in errors and never journaled.
+ */
 import { randomUUID } from 'node:crypto';
 import {
   AgentPortError,
   runIdempotentWrite,
   type AgentActionCall,
+  type AgentActionReceiptStore,
   type AgentActionToolResult,
+  type AgentProjectBotPort,
 } from '@canopy/agent-actions';
 import type {
   PipelineHostActionCaller,
@@ -61,6 +82,16 @@ import {
 
 export interface CreateEntryHostDeps {
   assertTargetOwner: PipelineHostOwnerCheck;
+  /** Injected in tests; production reads the Labs gate and the Bot registry. */
+  resolveBot?: typeof resolveHostBot;
+  /** Injected in tests; production builds a pipeline-bound port per call. */
+  projectBotPortFor?: (
+    caller: PipelineTrustedCaller,
+    plannedTaskId: string,
+  ) => AgentProjectBotPort<CanopyInjectedToolRuntime>;
+  receipts?: AgentActionReceiptStore<CanopyInjectedToolRuntime>;
+  /** Injected in tests; defaults to the automation's Primary tab rule (CAN-9022). */
+  primaryTab?: typeof automationPrimaryTabForStep;
 }
 
 type EntryRequest =
@@ -71,14 +102,18 @@ type CreateTaskAction =
   | { type: 'projects.create_task'; projectId: string; title?: string }
   | { type: 'bots.create_task'; botId: string; title?: string };
 
+/** The resolved target: where its entry and tabs live, and how it is named. */
 interface EntryTarget {
   label: EntryRequest['action'];
   entryWorkspaceId: string;
   tabsProjectId: string;
   scope: SidebarItemGroupScope;
+  /** Empty outputs with `project_id` or `bot_id` set. */
   baseOutputs: Record<string, string>;
+  /** `project_id` or `bot_id`, and its value. */
   idOutput: 'project_id' | 'bot_id';
   id: string;
+  /** `Project \`x\`` or `Bot \`x\``, for error text. */
   subject: string;
   action: CreateTaskAction;
   group?: string;
@@ -139,6 +174,11 @@ const creationResponseSchema = z.union([
 
 type CreationResponse = z.infer<typeof creationResponseSchema>;
 
+/**
+ * Step 4 of the flow: the target and the owner check, before any project-type
+ * refusal, journal read or dispatch. A cross-owner project reads like a
+ * missing one.
+ */
 async function resolveEntryTarget(
   request: EntryRequest,
   caller: PipelineHostActionCaller,
@@ -164,7 +204,8 @@ async function resolveEntryTarget(
       label: request.action,
       entryWorkspaceId: project.workspaceId,
       tabsProjectId: projectId,
-      scope: { workspaceLocalId: project.workspaceId },
+      // The sidebar service maps cowork ids in its own scope resolution.
+      scope: { workspaceLocalId: projectId },
       baseOutputs: {
         ...emptyCreateProjectEntryOutputs(),
         project_id: projectId,
@@ -176,9 +217,16 @@ async function resolveEntryTarget(
       ...(group !== undefined ? { group } : {}),
     };
   }
-  const bot = await resolveHostBot(request.inputs.botId, caller);
+  // App Advisor isn't owner-limited. An agent-originated run's Orchestrator
+  // access setting is checked at dispatch, and for a custom Bot before its
+  // registry record is read; other runs aren't gated.
+  const bot = await (deps.resolveBot ?? resolveHostBot)(
+    request.inputs.botId,
+    caller,
+  );
   const { botId } = bot;
   const defaultBot = botId === APP_ADVISOR_BOT_ID;
+  // A custom Bot's workspace has no sidebar groups yet: refused, never dropped.
   if (!defaultBot && group !== undefined) {
     throw new PipelineHostRefusal(
       'unsupported_action',
@@ -215,6 +263,7 @@ function failure(
   };
 }
 
+/** A port or receipt refusal as a typed failure; anything unmapped throws. */
 function mapRefusal(
   target: EntryTarget,
   error: { code: string; message: string },
@@ -231,6 +280,7 @@ function mapRefusal(
           : `${target.subject} isn't available to this pipeline`,
       );
     case 'advisor_access_disabled':
+      // The orchestration replaces the port's text with a generic one.
       return failure(
         target,
         'advisor_access_disabled',
@@ -254,6 +304,7 @@ function mapRefusal(
         'target_not_ready',
         'An earlier attempt of this step is still running.',
       );
+    // CAN-10101: a Bot's work limit (CAN-10092); a fixed sentence.
     case 'quota_exceeded':
       return failure(target, 'target_not_ready', error.message);
     case 'unsupported_action':
@@ -273,20 +324,24 @@ function mapRefusal(
   }
 }
 
+/** Dispatches the canonical action; a thrown port error reads like a response. */
 async function dispatchCreation(
   target: EntryTarget,
   trusted: PipelineTrustedCaller,
   caller: PipelineHostActionCaller,
+  deps: CreateEntryHostDeps,
   taskId: string,
 ): Promise<CreationResponse> {
-  const port = createDesktopPipelineProjectBotPort(trusted, taskId);
+  const port =
+    deps.projectBotPortFor?.(trusted, taskId) ??
+    createDesktopPipelineProjectBotPort(trusted, taskId);
   const call: AgentActionCall<CanopyInjectedToolRuntime> = {
     actorKey: `pipeline:${trusted.executionId}`,
     host: unattendedDeliveryHost,
   };
   const action = target.action;
   const toolResult = await runIdempotentWrite({
-    receipts: desktopAgentActionReceipts,
+    receipts: deps.receipts ?? desktopAgentActionReceipts,
     limits: null,
     kind: 'chat.create',
     call,
@@ -299,6 +354,8 @@ async function dispatchCreation(
         write: async (): Promise<AgentActionToolResult> => {
           try {
             const response = await port.dispatch(action, call);
+            // The author or owner check stopped creation before any effects.
+            // Leave the attempt open so a resume can recheck it.
             if (
               !response.ok &&
               response.error?.code === 'owner_context_unavailable'
@@ -338,6 +395,10 @@ async function dispatchCreation(
   return response.data;
 }
 
+/**
+ * Whether a journaled `creating` attempt created its task. Unreadable tabs
+ * are never proof that the chat is missing, nor that it exists.
+ */
 async function recoverCreating(
   target: EntryTarget,
   taskId: string,
@@ -353,6 +414,7 @@ async function recoverCreating(
   }
 }
 
+/** The planned task's Work Entry exists, but its founding chat isn't confirmed. */
 function unconfirmedFailure(
   target: EntryTarget,
   taskId: string,
@@ -365,10 +427,12 @@ function unconfirmedFailure(
   );
 }
 
+/** A recovered task; its founding chat shares its id. */
 function recoveredTask(taskId: string): CreatedTask {
   return { taskId, chatId: taskId, taskCreated: true, chatCreated: true };
 }
 
+/** Records the terminal result; a failed write is logged and changes nothing. */
 async function finalize(
   artifactsDir: string,
   record: EntryAttemptRecord,
@@ -388,6 +452,10 @@ async function finalize(
   return result;
 }
 
+/**
+ * Records the created task; a failed write is logged and changes nothing, as
+ * the `creating` record a resume reads already recovers the task.
+ */
 async function recordCreated(
   artifactsDir: string,
   record: EntryAttemptRecord,
@@ -424,11 +492,15 @@ async function runOperation(
       "This step's earlier attempt couldn't be read. Check the project before retrying.",
     );
   }
+  // CAN-9022: with Bots on, an automation's own Orchestrator workflow posts
+  // to its tab beside the Primary, so no task is created: the send step
+  // finds or opens the tab in the Primary scope. Decided only before any
+  // attempt was journaled; a resumed attempt finishes the task it started.
   if (
     read.kind === 'absent' &&
     request.action === 'create-bot-entry' &&
     target.id === APP_ADVISOR_BOT_ID &&
-    (await automationPrimaryTabForStep(caller)) !== null
+    (await (deps.primaryTab ?? automationPrimaryTabForStep)(caller)) !== null
   )
     return {
       status: 'success',
@@ -464,6 +536,7 @@ async function runOperation(
         chatCreated: true,
       };
     } else {
+      // `creating`: dispatch may have started before the app stopped.
       const recovered = await recoverCreating(target, record.taskId);
       if (recovered === 'unconfirmed') {
         return finalize(
@@ -486,6 +559,10 @@ async function runOperation(
       phase: 'creating',
       taskId: randomUUID(),
     };
+    // The last signal check, against the caller that started the operation;
+    // a caller that joins it shares that outcome. Once `creating` is on disk,
+    // dispatch may start and the operation runs to completion whatever its
+    // callers do.
     signal.throwIfAborted();
     await writeEntryAttempt(artifactsDir, record);
   }
@@ -495,9 +572,13 @@ async function runOperation(
       target,
       trusted,
       caller,
+      deps,
       record.taskId,
     );
     if (!response.ok) {
+      // The orchestration reports a creation it couldn't confirm, which may
+      // follow a commit, as `invalid_target`: settle it against the planned
+      // task like a resumed `creating` attempt.
       const recovered =
         response.error.code === 'invalid_target'
           ? await recoverCreating(target, record.taskId)
@@ -591,6 +672,7 @@ interface LiveOperation {
   result: Promise<PipelineHostActionResult>;
 }
 
+/** One live operation per idempotency key: concurrent callers share it. */
 const liveOperations = new Map<string, LiveOperation>();
 
 async function runCreateEntry(
@@ -600,6 +682,7 @@ async function runCreateEntry(
   signal: AbortSignal,
   controls: PipelineHostActionControls | undefined,
 ): Promise<PipelineHostActionResult> {
+  // Internal contract errors: no effects, not typed refusals.
   if (!controls) throw new Error(`${request.action} needs host controls`);
   if (!caller.idempotencyKey) {
     throw new Error(`${request.action} needs an idempotency key`);

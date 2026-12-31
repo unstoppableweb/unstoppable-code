@@ -101,9 +101,13 @@ import {
 } from '@canopy/protocol/shared-containers';
 
 const ANALYSIS_TTL_MS = 15 * 60 * 1_000;
+/** How a blocker shows an invocation token that looks like a secret. */
 const REDACTED_INVOCATION = '[redacted invocation]';
+/** How a blocker shows a name that looks like a secret. */
 const REDACTED_NAME = '[redacted name]';
+/** How a blocker shows a path that looks like a secret. */
 const REDACTED_PATH = '[redacted path]';
+/** How a blocker names a definition of each kind, never by its own name. */
 const DEFINITION_KIND_LABEL: Readonly<
   Record<CapabilityPackageDefinitionKind, string>
 > = {
@@ -118,6 +122,7 @@ const DENIED_BASENAME =
 export interface PipelinePackageSourceDescriptor {
   sourceRoot: string;
   memberPath: string;
+  /** Restricts package file collection while preserving source-root output paths. */
   exportRoot?: string;
   sourceVisibility: PipelinePackageResource['sourceVisibility'];
   runtimeKind: 'plugin_fragment' | 'standalone_skill';
@@ -125,6 +130,7 @@ export interface PipelinePackageSourceDescriptor {
   syntheticManifestName?: string;
 }
 
+/** What the analyzer resolves invocations against, for any subject. */
 export interface CapabilityPackageResolutionInput {
   invocableInventory: InvocableInventoryCache;
   capabilityInventoryEntryIdsByKey?: Record<string, string[]>;
@@ -132,20 +138,46 @@ export interface CapabilityPackageResolutionInput {
   repoLocalInvocables?: RepoLocalInvocableIndex;
   sourceByRepoLocalEntryId?: Record<string, PipelinePackageSourceDescriptor>;
   dismissedInvocations?: PipelinePackageInvocationDismissal[];
+  /**
+   * Pipelines a prompt source with `pipelineReferences` may name, from
+   * `automationPipelineKey`. Classified in the prompt scan by
+   * `classifyPipelineReference`, exactly as `resolveAutomationPipelineReferences`
+   * does for the host before it builds resources.
+   */
   pipelineInventory?: AutomationPipelineInventoryEntry[];
+  /** Stored and manually added pipeline dependencies; always required. */
   pipelineRequests?: AutomationPipelineRequest[];
+  /** Keys of optional (name-matched) pipelines the author selected. */
   pipelineSelections?: string[];
 }
 
 export type PipelinePackageProvider = 'claude' | 'codex';
 
+/**
+ * One way a step can run. A step whose model is a run-time expression can run
+ * under more than one provider; each variant names the provider one selection
+ * of trigger inputs resolves to, and those inputs, so the step's prompt is
+ * scanned as that selection would render it.
+ */
 export interface PipelinePackageStepVariant {
   provider: PipelinePackageProvider;
+  /** The input selection behind this variant; absent when it is unknown. */
   inputs?: Readonly<Record<string, PipelineInputValue>>;
+  /** Inputs this variant runs without, so their expressions render empty. */
   absentInputs?: readonly string[];
+  /**
+   * The step may run under this provider, but its model could not be
+   * resolved to confirm it. Dependencies found for it are packaged; missing
+   * ones are not reported, so an undeterminable model never blocks a share
+   * the confirmed provider alone would allow.
+   */
   unconfirmed?: boolean;
 }
 
+/**
+ * The provider a step runs under: a single provider for a fixed model, or
+ * every variant a run-time model expression can select.
+ */
 export type PipelinePackageStepProviders =
   | PipelinePackageProvider
   | readonly PipelinePackageStepVariant[];
@@ -165,27 +197,51 @@ export interface AnalyzePipelinePackageInput extends CapabilityPackageResolution
 export interface CapabilityPackagePortableResourceInput {
   kind: 'pipeline_action' | 'child_pipeline';
   displayName: string;
+  /**
+   * Every key a run may look this resource up by, the authored one first. A
+   * child pipeline written as `${{ env.X }}` carries both the expression and
+   * the value a run interpolates. Emitted deduplicated, in this order.
+   */
   invocationKeys: string[];
   bindingKey: string;
   descriptor: PipelinePackageSourceDescriptor;
+  /**
+   * The packaged pipeline that reaches this resource, when an analysis
+   * packages several: two pipelines with the same job and step ids that call
+   * the same ref still get distinct resources.
+   */
   idScope?: string;
 }
 
+/**
+ * One pipeline an automation share packages as an `automation_pipeline`
+ * resource: its YAML travels as a single `pipeline.yaml` blob. The content
+ * hash is the analyzer's to compute from `rawContent`, so the resource, the
+ * blob and the summary can't disagree.
+ */
 export interface AutomationPipelinePortableInput {
+  /** `action` for a `worktree_pipeline` action's pipeline, else the inventory key. */
   pipelineKey: string;
   name: string;
   source: AutomationPipelineSource;
+  /** The exact YAML bytes that travel. */
   rawContent: string;
+  /** The binding the pipeline is reached from, usually the automation action. */
   bindingKey: string;
+  /** The YAML file, so editing it after analysis makes the analysis stale. */
   sourcePath?: string;
 }
 
+/** A directory a packaged pipeline declares under `assets`. */
 export interface FileAssetPortableInput {
+  /** Key of the packaged pipeline that declares it. */
   pipelineKey: string;
   assetId: string;
+  /** The declared `path`; `~` is expanded against the analyzer's `homedir`. */
   sourcePath: string;
   required: boolean;
   installMode: PipelineAssetInstallMode;
+  /** The declaring pipeline's `local_state` entries, declared or expanded. */
   localState: string[];
 }
 
@@ -194,16 +250,44 @@ export interface CapabilityPackageRequest {
   provider: 'claude' | 'codex';
   required: boolean;
   bindingKey: string;
+  /**
+   * The subject may run under this provider, but that could not be confirmed.
+   * A match is still packaged; a miss is not reported as a blocker.
+   */
   unconfirmed?: boolean;
 }
 
 interface CapabilityPackagePromptSourceCommon {
+  /**
+   * Base provider for unprefixed tokens. A `$`-prefixed token self-selects
+   * Codex regardless, mirroring the per-step rule pipelines already use.
+   */
   provider: 'claude' | 'codex';
   text: string;
+  /**
+   * The text may run under this provider, but that could not be confirmed.
+   * Tokens that resolve are packaged; tokens that don't are not reported.
+   */
   unconfirmed?: boolean;
+  /**
+   * Also scan the text for pipeline references against `pipelineInventory`.
+   * Set on the automation's own prompt only: recorded spans index into this
+   * text, so at most one source should set it.
+   */
   pipelineReferences?: boolean;
 }
 
+/**
+ * Free-text a publisher authored that the agent will execute, scanned for
+ * invocation tokens. Prompt text is a package DISCOVERY source, not only a
+ * validation source: a resolved `/skill` token is packaged and bound even
+ * when no structured capability request named it. A pipeline derives one
+ * source per agent step; an automation has exactly one, its action prompt.
+ *
+ * A step-less subject — a skill body, an Agent's instructions, a Blueprint's
+ * prompts — uses the `subject` form and binds what it discovers to the whole
+ * share instead of to a synthetic step.
+ */
 export type CapabilityPackagePromptSource =
   | (CapabilityPackagePromptSourceCommon & { jobId: string; stepId: string })
   | (CapabilityPackagePromptSourceCommon & { target: 'subject' });
@@ -220,6 +304,7 @@ function promptSourceBindingKey(source: CapabilityPackagePromptSource): string {
     : capabilityPackageStepBindingKey(source.jobId, source.stepId);
 }
 
+/** Where a blocker or occurrence happened, or nothing for a step-less subject. */
 function promptSourceLocation(
   source: CapabilityPackagePromptSource,
 ): { jobId: string; stepId: string } | undefined {
@@ -229,7 +314,18 @@ function promptSourceLocation(
 }
 
 export interface AnalyzeCapabilityPackageInput extends CapabilityPackageResolutionInput {
+  /** The subject's content; the manifest is keyed to its hash. */
   rawContent: string;
+  /**
+   * A cloud copy of a skill or plugin (CAN-6176): files a share blocks on are
+   * withheld from its members instead, so the rest still goes, and listed
+   * with their reasons. `gitIgnored` answers, for each member packaged, the
+   * git-ignored paths in its own folder, with nested repositories git
+   * couldn't answer for withheld whole. When git could not answer for the
+   * folder's own repository (`checked` false, or null with nothing to
+   * withhold), the summary reports it. A dependency skill lives in its own
+   * folder, so one member's answer never stands in for another's.
+   */
   cloudCopy?: {
     gitIgnored: (descriptor: PipelinePackageSourceDescriptor) => Promise<{
       isIgnored: (absolutePath: string) => boolean;
@@ -238,35 +334,82 @@ export interface AnalyzeCapabilityPackageInput extends CapabilityPackageResoluti
   };
   requests: CapabilityPackageRequest[];
   promptSources?: CapabilityPackagePromptSource[];
+  /**
+   * Requirements the host already knows about, merged into the ones the
+   * analyzer derives. A step-less subject has no `dependencies:` manifest to
+   * read, so this is how a skill's extracted MCP and plugin names reach the
+   * package. An id the analyzer also derives wins, so a declared requirement
+   * is never silently replaced by a heuristic one.
+   */
   environmentRequirements?: PipelinePackageEnvironmentRequirement[];
   portableResources?: CapabilityPackagePortableResourceInput[];
+  /**
+   * Problems the host found while discovering portable resources, such as a
+   * child pipeline ref it cannot resolve before a run. They block the
+   * analysis like the analyzer's own.
+   */
   hostBlockers?: PipelinePackageAnalysisBlocker[];
+  /**
+   * Reference dismissals. `child_pipeline_ref` entries are ones the host
+   * applied and are echoed as given; `pipeline_reference` entries are
+   * candidates the analyzer applies to ambiguous prompt references and echoes
+   * only when one matched.
+   */
   dismissedReferences?: PipelinePackageReferenceDismissal[];
+  /** Pipelines an automation share carries, including the action pipeline. */
   automationPipelines?: AutomationPipelinePortableInput[];
+  /** Asset directories the packaged pipelines declare. */
   fileAssets?: FileAssetPortableInput[];
+  /** Home folder asset paths expand against and must stay inside. */
   homedir?: string;
+  /**
+   * Portable definitions (pipelines, automations, Agents, hooks) carried as
+   * one canonical document each. Omitted by every pre-existing subject, which
+   * keeps their analysis byte-identical.
+   */
   definitionResources?: CapabilityPackageDefinitionResourceInput[];
 }
 
 export type CapabilityPackageDefinitionKind = SharedContainerDefinitionKind;
 
+/**
+ * A structured capability a definition needs. `key` is either a key present
+ * in `capabilityInventoryEntryIdsByKey` (for example a shareable plugin ref
+ * key) or a local selection key, `skill:<sourceId>:<skillName>` or
+ * `plugin:<marketplaceId>:<pluginName>`, resolved against inventory enable
+ * refs.
+ */
 export interface CapabilityPackageDefinitionRequest {
   key: string;
   provider: PipelinePackageProvider;
+  /** A required request that resolves nothing blocks the analysis. */
   required: boolean;
+  /** Best effort, as for {@link CapabilityPackageRequest.unconfirmed}. */
   unconfirmed?: boolean;
 }
 
+/** Author text a definition executes, scanned like a prompt source. */
 export interface CapabilityPackageDefinitionPromptText {
   provider: PipelinePackageProvider;
   text: string;
   unconfirmed?: boolean;
 }
 
+/**
+ * One portable definition resource. The analyzer stores `document` (its
+ * canonical bytes) as the resource's single read-only file, and makes every
+ * capability its prompt texts and requests resolve to, plus every definition
+ * it depends on, part of its dependency closure.
+ */
 export interface CapabilityPackageDefinitionResourceInput {
   kind: CapabilityPackageDefinitionKind;
   displayName: string;
+  /**
+   * Stable canonical identity, unique per kind. The resource id derives from
+   * it, so the same definition keeps the same id across analyses.
+   */
   identity: string;
+  /** Canonical document bytes, as produced by the protocol encoder. */
   document: Uint8Array;
   bindingKey: string;
   sourceLabel?: string;
@@ -276,12 +419,19 @@ export interface CapabilityPackageDefinitionResourceInput {
   >;
   promptTexts?: CapabilityPackageDefinitionPromptText[];
   requestKeys?: CapabilityPackageDefinitionRequest[];
+  /** Identities of other definitions in the same input this one needs. */
   dependsOnIdentities?: string[];
+  /**
+   * Child pipelines and project actions the definition runs. They are
+   * packaged as `child_pipeline` / `pipeline_action` resources, bound with the
+   * definition, and made part of its dependency closure.
+   */
   portableResources?: Array<
     Omit<CapabilityPackagePortableResourceInput, 'bindingKey'>
   >;
 }
 
+/** Deterministic manifest resource id of a definition resource. */
 export function capabilityPackageDefinitionResourceId(
   kind: CapabilityPackageDefinitionKind,
   identity: string,
@@ -296,6 +446,7 @@ function compareCodeUnits(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
+/** Matches a local selection key such as `skill:custom:app:helper`. */
 function inventoryEntryMatchesSelectionKey(
   entry: InvocableInventoryEntry,
   key: string,
@@ -333,6 +484,13 @@ function definitionRequestCandidates(
   );
 }
 
+/**
+ * The CAN-10038 rule, shared by the preset share and an Agent inside a
+ * container share (CAN-10051): Codex reaches a Claude plugin through a
+ * compatibility copy generated from the Claude copy, so the Claude copy
+ * carries the plugin's Codex dependency. `rows` are the inventory rows bound
+ * to the request's key; one Claude row among them is that copy.
+ */
 function claudeCopyCarriesCodex(
   key: string,
   rows: readonly InvocableInventoryEntry[],
@@ -343,6 +501,15 @@ function claudeCopyCarriesCodex(
   );
 }
 
+/**
+ * An Agent definition (CAN-10051) needs no Codex copy of a plugin whose
+ * Claude copy its own confirmed Claude request selects, while this machine
+ * has no prepared Codex copy. That Codex request is dropped, not marked
+ * unconfirmed, so the all-or-nothing fallback never strips other best-effort
+ * finds. A prepared or native Codex copy stays required and ships. Pipeline,
+ * automation and hook definitions are left alone: a Codex step reads Codex
+ * trees only.
+ */
 function agentCodexRequestsBesideClaudeCopy(
   input: AnalyzeCapabilityPackageInput,
 ): AnalyzeCapabilityPackageInput {
@@ -378,6 +545,18 @@ function agentCodexRequestsBesideClaudeCopy(
   };
 }
 
+/**
+ * The structured requests of a step-less subject's skill and plugin keys,
+ * each required under both providers, with one exception (CAN-10038): the
+ * Codex request of a plugin whose Claude copy is installed is unconfirmed.
+ * Codex reaches such a plugin through a compatibility copy generated from
+ * the Claude copy, and a recipient derives its own from the Claude tree the
+ * share carries. So a prepared Codex copy is packaged, but its absence, or
+ * Codex compatibility turned off, never blocks the share (see
+ * `analyzeCapabilityPackage`). The Claude request stays required. A plugin
+ * that isn't on this machine, or a Codex-only plugin, has no Claude rows, so
+ * nothing changes for it.
+ */
 export function subjectCapabilityRequests(
   keys: readonly string[],
   inventory: InvocableInventoryCache,
@@ -400,9 +579,14 @@ export function subjectCapabilityRequests(
   });
 }
 
+/**
+ * The analysis of any shareable subject. A pipeline is one subject among
+ * several; its analysis carries no pipeline-specific state.
+ */
 export interface CapabilityPackageAnalysisInternal {
   summary: PipelinePackageAnalysisSummary;
   optionalBindings: PipelinePackageBinding[];
+  /** Internal-only source closure used to filter notes after optional selection. */
   publisherNoteSources?: Record<
     string,
     { direct: boolean; resourceIds: string[] }
@@ -417,17 +601,25 @@ export interface CapabilityPackageAnalysisInternal {
   sourceDirectories: Array<{
     path: string;
     entries: string[];
+    /** The path was absent when analyzed; its creation makes this stale. */
     missing?: true;
   }>;
+  /**
+   * A cloud copy's refusal of a SKILL.md or plugin.json that looks like it
+   * holds a secret, as the person reads it (CAN-7226): the publish answers
+   * with it. Never the matched text.
+   */
   secretRefusal?: string;
 }
 
+/** Pipeline-named alias kept for existing callers. */
 export type PipelinePackageAnalysisInternal = CapabilityPackageAnalysisInternal;
 
 type ResolvedInvocable =
   | { origin: 'inventory'; entry: InvocableInventoryEntry }
   | { origin: 'repo'; entry: RepoLocalInvocableEntry };
 
+/** Component paths a Claude plugin.json may declare (CAN-6176). */
 const DECLARED_COMPONENT_KEYS = ['skills', 'commands', 'agents'] as const;
 type DeclaredComponentKey = (typeof DECLARED_COMPONENT_KEYS)[number];
 
@@ -441,6 +633,7 @@ interface CollectionBudget {
   files: number;
   bytes: number;
   exhausted: boolean;
+  /** The biggest file reserved so far, named when the total cap is hit. */
   largest?: { subject: string; relativePath: string; size: number };
 }
 
@@ -527,6 +720,9 @@ function classifyInvocation(
   | { kind: 'ambiguous' }
   | { kind: 'ignored'; dismissed: boolean }
   | { kind: 'unresolved'; dismissible: boolean } {
+  // A token that looks like a secret is never dismissible, and a stored
+  // dismissal of one is ignored: a dismissal keeps the token and turns it
+  // into a publisher note the package uploads (CAN-7476).
   const dismissible =
     (origin === 'prompt' || origin === 'body') &&
     labelSecretRule(token.value, sharedTextLabelCheck) === null;
@@ -586,6 +782,9 @@ function finalizeBlockers(
     const key = `${blocker.code}\0${provider ?? ''}\0${blocker.subject ?? blocker.relativePath ?? blocker.message}`;
     const existing = deduped.get(key);
     if (existing) {
+      // A grouped blocker is dismissible only when every occurrence is. In
+      // particular, a prompt mention must not make a matching structured
+      // frontmatter reference dismissible.
       if (!existing.dismissal || !publicBlocker.dismissal) {
         delete existing.dismissal;
       }
@@ -679,6 +878,8 @@ function stepPromptText(
     typeof step.with?.system_prompt === 'string'
       ? step.with.system_prompt
       : undefined,
+    // A send step's message is the prompt of the chat it starts, as a
+    // converted chat automation's is, so its commands are packaged too.
     step.uses === SEND_AGENT_MESSAGE_ACTION &&
     typeof step.with?.text === 'string'
       ? step.with.text
@@ -873,6 +1074,11 @@ function declaredEnvironmentRequirements(
   return requirements;
 }
 
+/**
+ * Reserve one file against the package caps, recording the blocker that names
+ * the file to leave out when a cap is hit. Once a cap is hit the budget is
+ * exhausted and every later reservation fails without another blocker.
+ */
 function reserveCollectionFile(
   budget: CollectionBudget,
   blockers: PendingBlocker[],
@@ -896,6 +1102,8 @@ function reserveCollectionFile(
       message: `${current.subject} exceeds the file-count limit.`,
     };
   } else if (budget.bytes + size > PIPELINE_PACKAGE_MAX_TOTAL_BYTES) {
+    // The file that tipped the total over is arbitrary: it is whichever was
+    // read last. The largest one is what leaving out actually helps.
     const largest =
       budget.largest && budget.largest.size >= size ? budget.largest : current;
     exceeded = {
@@ -922,24 +1130,55 @@ function reserveCollectionFile(
 }
 
 interface CollectMemberFilesOptions {
+  /**
+   * Withhold mode, for file assets and cloud copies. Denied names, `.git`
+   * directories, symlinks, files whose content trips the secret scan and
+   * (with `isIgnored`) git-ignored paths are left out and reported here
+   * instead of blocking; native and opaque executables, escapes and package
+   * limits still block. With `memberContent`, a content hit is withheld only
+   * when its `withholdHits` says so.
+   */
   withhold?: (file: {
     relativePath: string;
     reason: Exclude<PipelinePackageWithheldReason, 'missing_optional_asset'>;
   }) => void;
+  /** Asset files are data: their contents are not followed as references and return no texts. */
   data?: boolean;
+  /** Whether git ignores an absolute path; withheld as `git_ignored`. */
   isIgnored?: (absolutePath: string) => boolean;
+  /**
+   * A share or a cloud copy (CAN-7226, CAN-7476): files are also read with
+   * the stricter shared check, and a path that looks like a secret is never
+   * shown. A SKILL.md or plugin.json it catches is refused through
+   * `refuse`. A supporting file it catches is withheld when `withhold` is
+   * set (a cloud copy) and blocks otherwise (a share).
+   */
   sharedProfile?: { refuse: (message: string) => void };
+  /**
+   * A workflow's asset, child pipeline or pipeline action (CAN-7492): file
+   * contents are read with the stricter shared check, and a hit names the
+   * owner, the rule and the file, never the value. Names and paths stay with
+   * the final check. A hit is withheld only when `withholdHits` is set (an
+   * asset in a cloud copy); otherwise it blocks.
+   */
   memberContent?: { owner: PackageFileOwner; withholdHits: boolean };
 }
 
+/** A name that looks like a secret, as a blocker may show it. */
 function shownSecretName(value: string): string {
   return displayableLabel(value, REDACTED_NAME, sharedTextLabelCheck);
 }
 
+/** A path that looks like a secret, as a blocker may show it. */
 function shownSecretPath(value: string): string {
   return displayableLabel(value, REDACTED_PATH, sharedTextLabelCheck);
 }
 
+/**
+ * A message that would show a value looking like a secret, with its details
+ * hidden. It covers every message, so a site that interpolates a raw name or
+ * path never reaches the dialog or Remote Control (CAN-7476).
+ */
 function withoutSecretDetails(message: string): string {
   const rule = labelSecretRule(message, sharedTextLabelCheck);
   return rule === null
@@ -947,6 +1186,10 @@ function withoutSecretDetails(message: string): string {
     : `Part of this package looks like it contains a secret (${sharedSkillSecretRuleLabel(rule)}), so the details are hidden. Rename it, then share again.`;
 }
 
+/**
+ * A blocker whose subject, path or message looks like a secret, with each
+ * redacted. A share's dialog and Remote Control show these (CAN-7476).
+ */
 function withSecretPathsRedacted(blocker: PendingBlocker): PendingBlocker {
   return {
     ...blocker,
@@ -960,6 +1203,14 @@ function withSecretPathsRedacted(blocker: PendingBlocker): PendingBlocker {
   };
 }
 
+/**
+ * The last check over every name and path a package carries or its summary
+ * shows, and the job and step names blockers are located at (CAN-7476). A
+ * value that looks like a secret is redacted in place and blocks: one blocker
+ * for names and one for paths, each listing every kind of field hit and the
+ * rule, never a value. The checks before it cover the cases they know; this
+ * one catches any field they miss.
+ */
 function blockSecretShapedNames(
   manifest: PipelinePackageManifestV1,
   summary: {
@@ -988,6 +1239,7 @@ function blockSecretShapedNames(
     if (hit === undefined) hits.set(shown, { kinds: [kind], rule });
     else if (!hit.kinds.includes(kind)) hit.kinds.push(kind);
   };
+  // Every manifest field, read from the list the hosted commit reads too.
   forEachPipelinePackageManifestText(
     manifest,
     ({ kind, value, isPath, replace }) => check(kind, value, replace, isPath),
@@ -1008,6 +1260,7 @@ function blockSecretShapedNames(
   }
   for (const reference of summary.dismissedReferences ?? [])
     check('pipeline reference', reference.token, (v) => (reference.token = v));
+  // Redacted where blockers show them, once they are grouped.
   for (const location of locations)
     for (const value of [location.jobId, location.stepId])
       if (value !== undefined) check('step name', value, () => undefined);
@@ -1034,6 +1287,9 @@ async function collectMemberFiles(
   options: CollectMemberFilesOptions = {},
 ): Promise<{ entries: PipelinePackageFileEntry[]; texts: string[] }> {
   const { data, isIgnored, sharedProfile, memberContent } = options;
+  // A path that itself looks like a secret, such as a file or skill folder
+  // named after a token, is never shown by a cloud copy, just as the
+  // scanner redacts it (CAN-7226).
   const shownPath = (relativePath: string): string =>
     sharedProfile === undefined
       ? relativePath
@@ -1073,9 +1329,15 @@ async function collectMemberFiles(
   const canonicalSourceRoot = await fs
     .realpath(sourceRoot)
     .catch(() => sourceRoot);
+  // Any casing: a case-insensitive volume loads `skill.md` as the SKILL.md
+  // the publish sends, so it is that same file (CAN-6176).
   const isPrimarySkillFile = (normalized: string): boolean =>
     path.dirname(normalized) === memberRoot &&
     path.basename(normalized).toLowerCase() === 'skill.md';
+  // A standalone skill's publish sends its SKILL.md as the skill itself, so
+  // that file blocks rather than being withheld: leaving it out of the
+  // package would not keep its content here (CAN-6176). A plugin uploads
+  // only the analysed files, so any of its files can be withheld.
   const withholdFor = (
     normalized: string,
   ): CollectMemberFilesOptions['withhold'] =>
@@ -1084,9 +1346,15 @@ async function collectMemberFiles(
     (normalized === memberRoot || isPrimarySkillFile(normalized))
       ? undefined
       : withhold;
+  // A plugin's skill is its SKILL.md, so a cloud copy never leaves one out.
   const isPluginSkillFile = (normalized: string): boolean =>
     descriptor.runtimeKind === 'plugin_fragment' &&
     path.basename(normalized).toLowerCase() === 'skill.md';
+  /**
+   * A cloud copy's refusal of a SKILL.md the shared check catches, in the
+   * words a share uses, or null (CAN-7226). The name comes from the skill's
+   * folder, and one that looks like a secret is never shown.
+   */
   const skillFileRefusal = (
     normalized: string,
     relativePath: string,
@@ -1114,6 +1382,8 @@ async function collectMemberFiles(
       files: scanned(relativePath),
     });
     if (finding !== null) return packagedSkillSecretMessage(finding);
+    // A folder above the skill that looks like a secret would travel in the
+    // package path, and a SKILL.md can't be left out, so it's refused.
     const pathRule = labelSecretRule(relativePath, sharedTextLabelCheck);
     return pathRule === null
       ? null
@@ -1134,6 +1404,8 @@ async function collectMemberFiles(
     });
     sharedProfile?.refuse(message);
   };
+  // The skill or plugin a share names in its messages, never by a name that
+  // looks like a secret (CAN-7476).
   const owner: PackageFileOwner = {
     kind: descriptor.runtimeKind === 'plugin_fragment' ? 'plugin' : 'skill',
     name: displayableLabel(
@@ -1142,6 +1414,7 @@ async function collectMemberFiles(
       sharedTextLabelCheck,
     ),
   };
+  /** Why a share stopped for a supporting file: the rule and the file. */
   const memberFileSecretMessage = (
     relativePath: string,
     rule: SharedTextCredentialRule | 'unreadable',
@@ -1179,6 +1452,7 @@ async function collectMemberFiles(
           return false;
         }
       } catch {
+        // The caller owns missing-path handling and whether absence blocks.
         return true;
       }
     }
@@ -1201,7 +1475,9 @@ async function collectMemberFiles(
         });
         return false;
       }
-    } catch {}
+    } catch {
+      // The caller owns missing-path handling and whether absence blocks.
+    }
     return true;
   };
   const releaseFile = (relativePath: string, size: number): void => {
@@ -1212,10 +1488,20 @@ async function collectMemberFiles(
   };
   const reserveFile = (relativePath: string, size: number): boolean =>
     reserveCollectionFile(budget, blockers, {
+      // Prefixed with the resource's root so a publisher with several
+      // packaged dependencies can tell which folder the file lives in.
       subject: `${descriptor.rootName}/${relativePath}`,
       relativePath,
       size,
     });
+  /**
+   * The plugin's own component paths from its Claude plugin.json (CAN-6176):
+   * kept only when each one resolves inside the plugin, so the analysed
+   * manifest declares the skills, commands and agents the plugin declares and
+   * never more. A path that is absolute, climbs with `..`, names the plugin
+   * root itself, or is or passes through a symbolic link out of the plugin
+   * blocks the analysis; a path that doesn't exist declares nothing.
+   */
   const declaredComponentPaths = async (
     sourceManifest: Record<string, unknown>,
     manifestPath: string,
@@ -1314,6 +1600,9 @@ async function collectMemberFiles(
     const sourceText = new TextDecoder('utf-8', { fatal: false }).decode(
       sourceBytes,
     );
+    // A plugin copy without its plugin.json would not load, so a cloud copy
+    // refuses one the shared check catches, naming the plugin, escapes
+    // decoded too, even for a key the generated manifest drops (CAN-7226).
     const manifestScan = (text: string): SharedSkillSecretFinding | null =>
       scanSharedSkillForSecrets({
         skillName: descriptor.rootName,
@@ -1331,6 +1620,8 @@ async function collectMemberFiles(
       return;
     }
     if (findPackageFileCredentialRule(sourceBytes) !== null) {
+      // A share blocks, and so does a cloud copy: leaving the manifest out
+      // would ship a plugin that doesn't load.
       const withholdManifest =
         sharedProfile === undefined ? withholdFor(normalized) : undefined;
       if (withholdManifest) {
@@ -1363,7 +1654,10 @@ async function collectMemberFiles(
       ) {
         sourceManifest = parsed as Record<string, unknown>;
       }
-    } catch {}
+    } catch {
+      // The provider inventory already validated discoverable manifests. Fall
+      // back to the descriptor identity rather than exporting malformed bytes.
+    }
     const identity = {
       name:
         typeof sourceManifest.name === 'string' && sourceManifest.name.trim()
@@ -1379,6 +1673,8 @@ async function collectMemberFiles(
     };
     const identityText = `${JSON.stringify(identity, null, 2)}\n`;
     const bytes = new TextEncoder().encode(identityText);
+    // What uploads is this generated manifest, whose strings are decoded, so
+    // an escape such as `\/` can't hide a credential the source scan missed.
     const identityFinding =
       sharedProfile === undefined ? null : manifestScan(identityText);
     if (identityFinding !== null) {
@@ -1506,6 +1802,7 @@ async function collectMemberFiles(
       normalized !== memberRoot &&
       path.basename(normalized) === '.git'
     ) {
+      // Listed once for the whole repository rather than file by file.
       withhold({
         relativePath: outputPath(normalized),
         reason: 'git_directory',
@@ -1561,6 +1858,10 @@ async function collectMemberFiles(
       });
       return;
     }
+    // A file whose own path looks like a secret is left out of a cloud copy
+    // and blocks a share, whatever it holds, since the path would travel in
+    // the package (CAN-7476). A SKILL.md a copy can't do without is refused
+    // by its name instead.
     const pathRule =
       sharedProfile === undefined || isPluginSkillFile(normalized)
         ? null
@@ -1620,6 +1921,8 @@ async function collectMemberFiles(
         withhold({ relativePath, reason: 'suspected_secret' });
         return;
       }
+      // A workflow file's path is redacted here only: a withheld one keeps
+      // its path for the final check, which blocks on it (CAN-7476).
       const shownFile =
         memberContent === undefined
           ? shownPath(relativePath)
@@ -1675,6 +1978,9 @@ async function collectMemberFiles(
       }
       for (const reference of Array.from(references)) {
         if (/^[a-z][a-z0-9+.-]*:/i.test(reference)) continue;
+        // Free-form prose and Markdown commonly mention paths in the target
+        // repository or use placeholders. Package them when they resolve to a
+        // real local source, but do not turn absent examples into blockers.
         await includePath(
           path.resolve(path.dirname(normalized), reference),
           false,
@@ -1714,6 +2020,9 @@ async function collectMemberFiles(
       const ignoredManifest = path.resolve(manifestPath);
       try {
         await fs.access(manifestPath);
+        // A git-ignored manifest's contents never leave, not even its name or
+        // description: it's withheld like any ignored file, and the copy is
+        // named from the plugin's own key.
         if (options.withhold && isIgnored?.(ignoredManifest) === true)
           withholdFor(ignoredManifest)?.({
             relativePath: outputPath(ignoredManifest),
@@ -1735,6 +2044,12 @@ async function collectMemberFiles(
   return { entries, texts };
 }
 
+/**
+ * The blocker for a dependency source that failed to read. Only a path that
+ * isn't there is missing; one that is there but can't be read is its own
+ * blocker, carrying just the allowlisted errno, never the error's message.
+ * An error with no errno is a defect, so it is rethrown.
+ */
 function sourceReadBlocker(
   error: unknown,
   missingMessage: string,
@@ -1756,7 +2071,9 @@ function sourceReadBlocker(
   };
 }
 
+/** The system error code of `error`, only when it is an allowlisted errno. */
 function errnoOf(error: unknown): string | undefined {
+  // Not `instanceof Error`: system errors can come from another realm.
   if (typeof error !== 'object' || error === null) return undefined;
   const parsed = AppErrorErrnoSchema.safeParse(Reflect.get(error, 'code'));
   return parsed.success ? parsed.data : undefined;
@@ -1784,15 +2101,22 @@ interface CollectionContext {
   sourceStats: CapabilityPackageAnalysisInternal['sourceStats'];
   sourceDirectories: CapabilityPackageAnalysisInternal['sourceDirectories'];
   budget: CollectionBudget;
+  /** A cloud copy, which withholds an asset file a share blocks on. */
   cloudCopy: boolean;
 }
 
 interface CollectedAutomationPipelines {
+  /** A pipeline is bound; its assets are reached through its dependencies. */
   resources: Array<{ resource: PipelinePackageResource; bindingKey?: string }>;
   packagedPipelines: PipelinePackagePackagedPipeline[];
   withheldFiles: PipelinePackageWithheldFile[];
 }
 
+/**
+ * How a share names a child pipeline or pipeline action file the stricter
+ * shared check catches (CAN-7492). One missing a file wouldn't run, so a
+ * cloud copy refuses it too rather than withholding the file.
+ */
 function portableMemberContent(
   resource: Pick<
     CapabilityPackagePortableResourceInput,
@@ -1811,6 +2135,10 @@ function portableMemberContent(
   };
 }
 
+/**
+ * One declared asset directory as a `file_asset` resource, collected in
+ * withhold mode. Returns nothing when the asset blocks or is absent.
+ */
 async function collectFileAsset(
   asset: FileAssetPortableInput,
   pipelineName: string,
@@ -1894,9 +2222,12 @@ async function collectFileAsset(
   }
   const collected = await collectMemberFiles(
     {
+      // The resolved root, so a symlinked asset folder is read in place and
+      // anything under it that leaves it is an escape.
       sourceRoot: realExpanded,
       memberPath: '.',
       sourceVisibility: 'local',
+      // Paths relative to the member root; nothing else of a skill applies.
       runtimeKind: 'standalone_skill',
       rootName: asset.assetId,
     },
@@ -1947,6 +2278,12 @@ async function collectFileAsset(
   };
 }
 
+/**
+ * The pipelines an automation share carries, each as one `pipeline.yaml`
+ * blob, with the asset folders they declare. Only the action pipeline and
+ * pipelines the reference resolution selected are packaged; unselected
+ * suggestions are listed in the summary but carry no resource.
+ */
 async function collectAutomationPipelines(
   input: AnalyzeCapabilityPackageInput,
   resolved: ReadonlyArray<{
@@ -1994,6 +2331,7 @@ async function collectAutomationPipelines(
     if (!pipeline) continue;
     const isActionPipeline = key === AUTOMATION_ACTION_PIPELINE_KEY;
     const resolution = resolvedByKey.get(key);
+    // Only pipelines the automation resolves travel.
     if (!isActionPipeline && !resolution) continue;
     const name = pipeline.name.trim() || key;
     const resourceId = automationPipelineResourceId(key);
@@ -2018,8 +2356,13 @@ async function collectAutomationPipelines(
       })
     )
       continue;
+    // The root YAML is read as it uploads, with the stricter shared check the
+    // hosted commit also runs on these bytes (CAN-7492), so a literal token in
+    // `env`, an escaped one or a URL password blocks while
+    // `${{ secrets.NAME }}` does not.
     const yamlRule = findSharedMemberFileCredentialRule(bytes);
     if (yamlRule !== null) {
+      // A name that looks like a secret is never shown (CAN-7476).
       const shownName = shownSecretName(name);
       const owner: PackageFileOwner = { kind: 'pipeline', name: shownName };
       blockers.push({
@@ -2050,7 +2393,9 @@ async function collectAutomationPipelines(
           mtimeMs: stat.mtimeMs,
           sha256: pipelineContentHash,
         });
-      } catch {}
+      } catch {
+        // Analyzed from content the host already read; nothing to watch.
+      }
     }
     const assetResourceIds: string[] = [];
     for (const asset of input.fileAssets ?? []) {
@@ -2100,6 +2445,7 @@ async function collectAutomationPipelines(
   return collected;
 }
 
+/** Dismissals in first-seen order, one per kind and token. */
 function uniqueReferenceDismissals(
   dismissals: readonly PipelinePackageReferenceDismissal[],
 ): PipelinePackageReferenceDismissal[] {
@@ -2123,6 +2469,22 @@ function blockerIdentity(blocker: PipelinePackageAnalysisBlocker): string {
   ].join('\0');
 }
 
+/**
+ * The package analyzer. Every subject reaches it as neutral input: the content
+ * the manifest is keyed to, the capabilities it requests, the prompt text it
+ * executes, and the requirements its host already knows about. A pipeline is
+ * translated into that input by `buildPipelineCapabilityPackageSources`.
+ *
+ * Unconfirmed requests and prompt sources are best effort: what they find is
+ * packaged only when it adds no blocker to the analysis of the confirmed
+ * input alone. Otherwise that confirmed analysis is the result, so an
+ * unconfirmed provider can never block a share.
+ *
+ * The fallback is all or nothing: one new blocker drops every unconfirmed
+ * find, including clean ones, because blockers aren't attributed to the
+ * sources that reached them. It also analyzes twice, collecting member files
+ * again, but only when unconfirmed input is present and blockers exist.
+ */
 export async function analyzeCapabilityPackage(
   original: AnalyzeCapabilityPackageInput,
 ): Promise<CapabilityPackageAnalysisInternal> {
@@ -2178,6 +2540,7 @@ async function analyzeCapabilityPackageOnce(
     {
       provider: 'claude' | 'codex';
       token: string;
+      /** The token appeared in a prompt source, not only via a dependency. */
       direct: boolean;
       occurrences: Array<{ jobId: string; stepId: string }>;
       resourceKeys: Set<string>;
@@ -2260,6 +2623,9 @@ async function analyzeCapabilityPackageOnce(
             occurrences: [],
             resourceKeys: new Set<string>(),
           };
+          // A step-less subject contributes no location, but the token was
+          // still dismissed here rather than reached transitively, so the note
+          // must stay attributed as direct.
           dismissed.direct = true;
           if (location) dismissed.occurrences.push(location);
           suppressedInvocations.set(dismissalKey, dismissed);
@@ -2302,6 +2668,10 @@ async function analyzeCapabilityPackageOnce(
       bindings.set(bindingKey, ids);
     }
   }
+  // Portable definitions. Each document is validated before anything it
+  // needs is resolved, so an invalid definition contributes no dependency.
+  // Inputs are processed in resource-id order, which keeps blocker order and
+  // resource selection independent of caller ordering.
   const definitions: Array<{
     input: CapabilityPackageDefinitionResourceInput;
     id: string;
@@ -2319,6 +2689,8 @@ async function analyzeCapabilityPackageOnce(
     }))
     .sort((left, right) => compareCodeUnits(left.id, right.id))) {
     const { candidate, id } = definition;
+    // A definition's name and identity travel in the package, so one that
+    // looks like a secret blocks before anything else reads it (CAN-7476).
     const nameRule =
       labelSecretRule(candidate.displayName, sharedTextLabelCheck) ??
       labelSecretRule(candidate.identity, sharedTextLabelCheck) ??
@@ -2333,6 +2705,8 @@ async function analyzeCapabilityPackageOnce(
       });
       continue;
     }
+    // Never reached with a secret-shaped name above; kept so no blocker
+    // below can show one (CAN-7476).
     const shownName = shownSecretName(candidate.displayName);
     const shownIdentity = shownSecretName(candidate.identity);
     if (definitionIds.has(id)) {
@@ -2344,6 +2718,7 @@ async function analyzeCapabilityPackageOnce(
       continue;
     }
     definitionIds.add(id);
+    // Shared, so a real value in placeholder brackets is refused (CAN-7226).
     const parsed = parseSharedContainerDefinitionDocument(candidate.document, {
       placeholderContents: 'checked',
     });
@@ -2458,11 +2833,14 @@ async function analyzeCapabilityPackageOnce(
     });
   }
   const blobs = new Map<string, Uint8Array>();
+  // Keyed by root and path: two members, or both providers, can reach one file.
   const withheldMemberFiles = new Map<
     string,
     CapabilityPackageWithheldMemberFile
   >();
+  /** A packaged member git could not check: the summary says so. */
   let gitIgnoreUnchecked = false;
+  /** The first refusal a cloud copy's shared check made, for the publish. */
   let secretRefusal: string | undefined;
   const sourceStats: CapabilityPackageAnalysisInternal['sourceStats'] = [];
   const sourceDirectories: CapabilityPackageAnalysisInternal['sourceDirectories'] =
@@ -2490,6 +2868,8 @@ async function analyzeCapabilityPackageOnce(
     );
     portableResources.push({
       input: resource,
+      // Keyed by the authored ref, so a literal child keeps the id it had
+      // before evaluated keys existed.
       id: createHash('sha256')
         .update(
           `${resource.kind}\0${resource.invocationKeys[0] ?? ''}\0${resource.bindingKey}${
@@ -2517,6 +2897,9 @@ async function analyzeCapabilityPackageOnce(
         },
       )
     : undefined;
+  // Child pipelines and actions a definition carries. Their ids include the
+  // owning definition's id: two definitions can name the same relative child
+  // path while meaning different files.
   const portableIdsByDefinitionId = new Map<string, string[]>();
   for (const definition of definitions) {
     const ids: string[] = [];
@@ -2604,9 +2987,13 @@ async function analyzeCapabilityPackageOnce(
       cloudCopy === undefined || descriptor.sourceVisibility === 'builtin'
         ? undefined
         : await cloudCopy.gitIgnored(descriptor);
+    // Unchecked whenever git couldn't answer for the member's own folder,
+    // even though nested repositories it couldn't answer for are withheld.
     if (gitAnswer === null || gitAnswer?.checked === false)
       gitIgnoreUnchecked = true;
     const isIgnored = gitAnswer?.isIgnored;
+    // A share and a cloud copy both read members with the shared check
+    // (CAN-7476). Only a cloud copy withholds; a share blocks instead.
     const sharedProfile = {
       refuse: (message: string): void => {
         secretRefusal ??= message;
@@ -2637,6 +3024,8 @@ async function analyzeCapabilityPackageOnce(
                   sharedProfile,
                 },
           );
+    // A member path that looks like a secret never reaches a blocker, which
+    // a share's dialog and Remote Control show (CAN-7476).
     blockers.push(...memberBlockers.map(withSecretPathsRedacted));
     discoveredText.push(...collected.texts);
     collectedByKey.set(key, { target, files: collected.entries });
@@ -2653,6 +3042,9 @@ async function analyzeCapabilityPackageOnce(
     for (const text of collected.texts) {
       for (const token of extractInvocationTokens(text)) {
         const invocation = token.value;
+        // Unqualified body tokens are indistinguishable from shell variables and
+        // path fragments. Follow them when inventory proves they are invocations;
+        // only unresolved, explicitly qualified references are blockers.
         const requiresResolution = invocation.includes(':');
         const previous = transitiveInvocations.get(invocation);
         transitiveInvocations.set(invocation, {
@@ -2673,6 +3065,8 @@ async function analyzeCapabilityPackageOnce(
           ? target.entry.enableRef.pluginName
           : undefined,
       )) {
+        // Frontmatter declarations are structured invocation references, so a
+        // missing inventory match must remain visible even when unqualified.
         transitiveInvocations.set(invocation, {
           token: { value: invocation, before: '', after: '' },
           requiresResolution: true,
@@ -2788,6 +3182,8 @@ async function analyzeCapabilityPackageOnce(
   const resources: PipelinePackageResource[] = [];
   for (const [key, collected] of Array.from(collectedByKey.entries())) {
     const { entry } = collected.target;
+    // A Cursor chat's inherited home-folder row has no package source: it is
+    // the user's own file, not a Canopy resource a pipeline can carry.
     if (entry.kind === 'inherited_skill' || entry.kind === 'inherited_command')
       continue;
     const descriptor = sourceDescriptor(input, collected.target);
@@ -2843,6 +3239,8 @@ async function analyzeCapabilityPackageOnce(
       ],
     });
   }
+  // Definition resources, after every other resource so their files reserve
+  // budget only once skills and portable files have.
   const emittedResourceIds = new Set(resources.map((resource) => resource.id));
   const emittedDefinitions = definitions.filter((definition) => {
     const size = definition.input.document.byteLength;
@@ -3012,6 +3410,8 @@ async function analyzeCapabilityPackageOnce(
       kind: 'connector',
       displayName: 'GitHub authentication',
       required: true,
+      // The subject binding key deliberately has no job id, so a step-less
+      // share lists the requirement with no location rather than a bogus one.
       affectedSteps: Array.from(bindings.keys()).flatMap((stepKey) => {
         const [jobId, stepId] = stepKey.split('\0');
         return jobId && stepId ? [{ jobId, stepId }] : [];
@@ -3019,6 +3419,8 @@ async function analyzeCapabilityPackageOnce(
       setupHint: 'Connect GitHub in Settings.',
     });
   }
+  // A token that looks like a secret can't be dismissed, and is never
+  // emitted as a publisher note or a dismissal either (CAN-7476).
   const dismissedInvocationValues = Array.from(
     suppressedInvocations.values(),
   ).filter(
@@ -3185,6 +3587,8 @@ async function analyzeCapabilityPackageOnce(
     blockers.map(withSecretPathsRedacted),
     occurrencesForResourceKey,
   );
+  // A blocker's location names a job and step, which come from the
+  // pipeline's keys; the final check blocked on any that looks like a secret.
   const hideSteps = (located: { jobId?: string; stepId?: string }): void => {
     for (const field of ['jobId', 'stepId'] as const) {
       const value = located[field];
@@ -3266,6 +3670,10 @@ async function analyzeCapabilityPackageOnce(
   };
 }
 
+/**
+ * A pipeline analyzed as a capability package: its steps, prompts, and
+ * `dependencies:` manifest become neutral analyzer input.
+ */
 export async function analyzePipelinePackage(
   input: AnalyzePipelinePackageInput,
 ): Promise<CapabilityPackageAnalysisInternal> {
@@ -3301,6 +3709,14 @@ function stepVariants(
   return typeof providers === 'string' ? [{ provider: providers }] : providers;
 }
 
+/**
+ * Requests for the skills and plugins a pipeline's plugin collections take on
+ * this machine: the collection preferences outside the YAML, such as the local
+ * selections a converted chat automation keeps in `chat_plugins`. Each `key`
+ * names an inventory capability, and each request binds to a step that uses
+ * the collection, under every provider the step can run with, as a YAML
+ * default's request does. They are required: the run that uses them has them.
+ */
 export function pluginCollectionSelectionRequests(
   pipeline: Pipeline,
   providerByStep: Record<string, PipelinePackageStepProviders>,
@@ -3342,6 +3758,7 @@ export function pluginCollectionSelectionRequests(
   );
 }
 
+/** The analyzer input a pipeline contributes: requests, prompts, requirements. */
 export function buildPipelineCapabilityPackageSources(
   pipeline: Pipeline,
   providerByStep: Record<string, PipelinePackageStepProviders>,
@@ -3350,8 +3767,11 @@ export function buildPipelineCapabilityPackageSources(
   promptSources: CapabilityPackagePromptSource[];
   environmentRequirements: PipelinePackageEnvironmentRequirement[];
 } {
+  // A step that can run under several providers needs its structured
+  // capabilities under each of them.
   const requests = structuredCapabilities(pipeline).flatMap((capability) =>
     capability.affectedSteps.flatMap((affectedStep) => {
+      // A provider is confirmed when any variant confirms it.
       const unconfirmedByProvider = new Map<PipelinePackageProvider, boolean>();
       for (const variant of stepVariants(
         providerByStep[`${affectedStep.jobId}.${affectedStep.stepId}`],
@@ -3380,6 +3800,11 @@ export function buildPipelineCapabilityPackageSources(
       return job.steps.flatMap((step, index) => {
         const stepId = stepIds[index];
         if (!stepId) return [];
+        // Only agent steps have a configured provider, and a step without one
+        // has no prompt the analyzer can attribute to an inventory. A variant
+        // with a known input selection scans the prompt as it would render,
+        // so a command only another provider's variant runs is not reported
+        // under this one.
         const text = stepPromptText(pipeline, step);
         const sources = new Map<string, CapabilityPackagePromptSource>();
         for (const variant of stepVariants(
@@ -3395,6 +3820,7 @@ export function buildPipelineCapabilityPackageSources(
               : text;
           const key = `${variant.provider}\0${variantText}`;
           const existing = sources.get(key);
+          // Confirmed by any variant that renders the same text.
           const unconfirmed =
             (existing ? existing.unconfirmed === true : true) &&
             variant.unconfirmed === true;
@@ -3415,4 +3841,60 @@ export function buildPipelineCapabilityPackageSources(
     promptSources,
     environmentRequirements: declaredEnvironmentRequirements(pipeline),
   };
+}
+
+export async function pipelinePackageAnalysisIsStale(
+  analysis: CapabilityPackageAnalysisInternal,
+): Promise<boolean> {
+  for (const directory of analysis.sourceDirectories) {
+    if (directory.missing) {
+      try {
+        await fs.lstat(directory.path);
+        return true;
+      } catch {
+        continue;
+      }
+    }
+    try {
+      const children = await fs.readdir(directory.path, {
+        withFileTypes: true,
+      });
+      const entries = children
+        .map((child) =>
+          [
+            child.name,
+            child.isDirectory()
+              ? 'directory'
+              : child.isFile()
+                ? 'file'
+                : child.isSymbolicLink()
+                  ? 'symlink'
+                  : 'other',
+          ].join('\0'),
+        )
+        .sort();
+      if (
+        entries.length !== directory.entries.length ||
+        entries.some((entry, index) => entry !== directory.entries[index])
+      ) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  for (const source of analysis.sourceStats) {
+    try {
+      const stat = await fs.stat(source.path);
+      if (stat.size !== source.size || stat.mtimeMs !== source.mtimeMs)
+        return true;
+      const sha256 = createHash('sha256')
+        .update(await fs.readFile(source.path))
+        .digest('hex');
+      if (sha256 !== source.sha256) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
 }

@@ -133,6 +133,11 @@ function safeSegment(value: string): string {
     : normalized;
 }
 
+/**
+ * A key for one source tree state and set of removals. Any write to the source
+ * changes a ctime, so a changed plugin gets a new projection, and launches of
+ * an unchanged plugin reuse one copy instead of adding a copy per launch.
+ */
 function projectionKey(
   sourceRoot: string,
   snapshot: readonly ProjectionSnapshotEntry[],
@@ -154,6 +159,7 @@ function projectionKey(
   return hash.digest('hex').slice(0, 24);
 }
 
+/** Re-check a projection before every use: it lives in a writable data folder. */
 function isValidProjection(
   projectedRoot: string,
   options: ClaudePluginProjectionOptions,
@@ -175,7 +181,9 @@ function isValidProjection(
 function cleanProjection(directory: string): void {
   try {
     rmSync(directory, { recursive: true, force: true });
-  } catch {}
+  } catch {
+    // The caller still fails closed if cleanup itself cannot complete.
+  }
 }
 
 function prepareProjectionRoot(
@@ -233,6 +241,7 @@ function stripTopLevelKey(filePath: string, keyToRemove: string): boolean {
   for (const [key, value] of Object.entries(parsed)) {
     if (key !== keyToRemove) next[key] = value;
   }
+  // A write failure propagates, so the launch can report its errno.
   writeFileSync(filePath, JSON.stringify(next, null, 2), 'utf8');
   return true;
 }
@@ -296,6 +305,14 @@ function removeModDeclarations(
   return true;
 }
 
+/**
+ * Return a plugin copy with only the requested top-level capabilities removed,
+ * reusing the copy made for the same source state. A failed copy or validation
+ * is deleted and never returns the installed source path. A failure carries
+ * the file-system or unexpected error behind it, for the host's error report;
+ * a refused source or copy has none. The error can name paths: never put it in
+ * a result that leaves the process.
+ */
 export function projectClaudePluginForLaunch(
   options: ClaudePluginProjectionOptions,
 ): { ok: true; path: string } | { ok: false; error?: unknown } {
@@ -371,6 +388,8 @@ export function projectClaudePluginForLaunch(
       cleanProjection(temporaryDirectory);
       return { ok: false };
     }
+    // An invalid copy at the final path is replaced; a valid one written by a
+    // concurrent launch wins and this launch's copy is dropped.
     if (existsSync(finalParent) && !isValidProjection(finalRoot, options)) {
       cleanProjection(finalParent);
     }

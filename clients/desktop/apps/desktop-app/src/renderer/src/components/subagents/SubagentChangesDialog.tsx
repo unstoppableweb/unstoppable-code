@@ -88,6 +88,7 @@ function ChangedFiles({
   );
 }
 
+/** Shows the bounded diff list for an isolated managed delegate. */
 export function SubagentChangesDialog({
   target,
   onClose,

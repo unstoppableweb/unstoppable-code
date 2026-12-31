@@ -58,13 +58,23 @@ export const CLOUD_WORKFLOW_RUN_DIALOG_COPY = {
 } as const;
 
 export interface CloudWorkflowRunDialogProps {
+  /** The host's web core carrier. */
   readonly invoker: CoreCoworkInvoker;
+  /** `curated:<key>` or `shared:canopy-cloud:<id>`. */
   readonly definitionId: string;
+  /** Shown while the workflow loads. */
   readonly name: string;
+  /** Who may own the run: Personal and the account's organizations. */
   readonly owners: readonly SelectOption[];
+  /** The owner chosen first, such as the selected workspace context. */
   readonly initialOwner: string;
   readonly onClose: () => void;
+  /** The run started; its execution id. */
   readonly onStarted: (executionId: string) => void;
+  /**
+   * The product name for the review approval "Link GitHub" notice above Run
+   * (CAN-7162). Absent: no notice.
+   */
   readonly reviewApprovalBrandName?: string;
 }
 
@@ -77,6 +87,14 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * Starts a cloud run of one workflow (CAN-6341): who owns it, the inputs it
+ * declares, then the web core's start. Model steps the cloud can't run as
+ * written are confirmed in the shared cloud model dialog first. Each launch
+ * keeps one idempotency key until it settles, so Try again after an
+ * uncertain answer never starts a second run. A cloud run goes to no
+ * project, as on desktop (CP-36).
+ */
 export function CloudWorkflowRunDialog({
   invoker,
   definitionId,
@@ -122,6 +140,9 @@ export function CloudWorkflowRunDialog({
     setErrors({});
   }, [inputs]);
 
+  // The review approval notice: a workflow that publishes a review, read for
+  // the entered pull request's base repository under the selected owner (a
+  // new owner re-reads). The library page has no workspace repository.
   const publishesReview =
     reviewApprovalBrandName !== undefined &&
     definition !== null &&
@@ -141,14 +162,20 @@ export function CloudWorkflowRunDialog({
   const [error, setError] = useState<string | null>(null);
   const [models, setModels] = useState<{
     readonly preflight: CloudModelPreflightResult;
+    /** Set when asked again: the earlier choices no longer apply. */
     readonly message: string | null;
   } | null>(null);
+  // One key per launch (workflow, owner and inputs), kept until it settles.
+  // A start whose answer was lost is sent again exactly, its confirmed
+  // models included: the web core answers it with the run it recorded.
   const launchKey = useRef<{
     readonly request: string;
     readonly key: string;
     readonly modelChoices?: CloudPipelineRunLaunch['modelChoices'];
     readonly uncertain: boolean;
   } | null>(null);
+  // A launch that settles after the dialog is gone does nothing more.
+  // Set in the effect too: Strict Mode replays it after a cleanup.
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -198,12 +225,16 @@ export function CloudWorkflowRunDialog({
             onStarted(outcome.executionId);
             return;
           case 'models':
+            // Nothing was recorded: the same key starts the run once the
+            // models are confirmed.
             setModels({
               preflight: outcome.preflight,
               message: sent === undefined ? null : outcome.message,
             });
             return;
           case 'refused': {
+            // A launch that couldn't be confirmed stays unconfirmed whatever
+            // a later press of it is answered: only a start settles its key.
             const uncertain = outcome.uncertain || current?.uncertain === true;
             launchKey.current = uncertain ? { ...launched, uncertain } : null;
             setError(uncertain ? CLOUD_RUN_START_UNCERTAIN : outcome.message);
@@ -230,6 +261,7 @@ export function CloudWorkflowRunDialog({
   return (
     <>
       <DialogModal
+        // A launch in flight finishes first: its run opens once it starts.
         onClose={(): void => {
           if (!busy) onClose();
         }}

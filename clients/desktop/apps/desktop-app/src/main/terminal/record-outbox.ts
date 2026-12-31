@@ -1,13 +1,6 @@
 import { constants as bufferConstants } from 'node:buffer';
 import { createHash, randomUUID } from 'node:crypto';
-import {
-  lstat,
-  open,
-  readdir,
-  rename,
-  rm,
-  type FileHandle,
-} from 'node:fs/promises';
+import { open, readdir, rename, rm, type FileHandle } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import {
   writeFileAtomically,
@@ -20,27 +13,51 @@ import type {
   WorkerTerminalRecordOp,
   WorkerTerminalRecordRetireParams,
 } from '@canopy/protocol/canopy-core';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/protocol/chat-targets';
-import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isRecord } from '../lib/type-guards';
 
+/**
+ * Electron main's durable outbox of in-process terminal record writes
+ * (CAN-7051): what it could not hand to the daemon's record authority, in
+ * order, until a drain applies it. Main never writes the daemon's record; it
+ * writes only here. It holds sessions, output tails, exits and layout
+ * membership; never terminal input or launch environments. One file in
+ * main's data root, so the synchronous quit seal needs no directory. The file
+ * is one JSON document with each queued batch on a line of its own: retained
+ * histories together can outgrow the longest string V8 builds, so neither a
+ * write nor a read ever holds the whole outbox as one string.
+ */
+
+/** One producer batch, applied at most once under its run's watermark. */
 export interface TerminalRecordOutboxEntry {
   readonly seq: number;
   readonly runId: string;
   readonly generation?: number;
+  /** Exact admission identity before the first send; absent in older outboxes. */
   client?: WorkerTerminalRecordClient;
   sealed?: { reason: string };
   ops: WorkerTerminalRecordOp[];
+  /**
+   * Sent at least once with an unknown outcome: never merged into, so a
+   * retry is the same batch under the same seq.
+   */
   attempted?: boolean;
+  /** Discovered behind an activated retirement: custody only, never admission. */
   quarantined?: boolean;
+  /** Pending discovery barriers this source predates, activated only on commit. */
   discoveryFenceIds?: string[];
 }
 
+/**
+ * Local activation order, independent of the frozen authority retirement DTO.
+ * Ordering is source provenance (`reconcileTerminalRecordDiscoverySource`),
+ * never wall-clock start times, which a clock moved back can invert.
+ */
 export interface TerminalRecordDiscoveryFence {
   readonly id: string;
   readonly projectId: string;
   readonly worktreeId?: string;
   activated: boolean;
+  /** Proven abandoned; retained until the reconciled merge ledger is installed. */
   cancelled?: boolean;
 }
 
@@ -54,11 +71,28 @@ export interface TerminalRecordOutboxFile {
   readonly producer: 'electron_main';
   scopes: TerminalRecordScopeOutbox[];
   retirements: WorkerTerminalRecordRetireParams[];
+  /** Unread predecessor sources must be quarantined when discovery succeeds. */
   discoveryFences?: TerminalRecordDiscoveryFence[];
+  /**
+   * Fence ids of retirements this file's custody already answered (drained,
+   * or its activated quarantine installed): a later replay of one finds this
+   * file a successor. Bounded; an evicted id only quarantines, never replays.
+   */
   reconciledRetirements?: string[];
+  /**
+   * When the run that wrote it started (epoch ms): runs' own files replay
+   * in this order, not their random names' (R5-F2).
+   */
   readonly runStartedAt?: number;
+  /**
+   * Shared file only: runs' own files it holds already, until they are
+   * discarded. A later read never merges them again, so their retirements
+   * never drop the newer writes merged after them.
+   */
   merged?: string[];
+  /** Generation of one asynchronous publication, referenced by its quit image. */
   readonly publicationId?: string;
+  /** Immutable quit image of the named publication's remaining custody. */
   seal?: { source?: { file: string; publicationId: string } };
 }
 
@@ -85,6 +119,7 @@ function isRunFileName(name: string): boolean {
 }
 
 function isOutboxArtifactName(name: string): boolean {
+  // Scrubbing a crash-left temp atomically can itself leave a temp of that temp.
   const temporaryTarget = name.replace(/^\.+/, '');
   return (
     name === FILE_NAME ||
@@ -176,6 +211,13 @@ export function emptyTerminalRecordOutbox(
   };
 }
 
+/**
+ * Appends a worktree's queued batches after the ones already queued for it,
+ * and returns the outbox holding them. They join the worktree's last outbox
+ * only when it has the same client incarnation (both unknown, or the same
+ * one); otherwise they get an outbox of their own after it, so batches
+ * never go out under another worktree's client and keep their order.
+ */
 export function appendScopeOutbox(
   scopes: TerminalRecordScopeOutbox[],
   outbox: TerminalRecordScopeOutbox,
@@ -199,6 +241,7 @@ export function appendScopeOutbox(
       );
       if (index < 0) last.entries.push(entry);
       else {
+        // A stale sibling image cannot undo an activation fence.
         if (last.entries[index].quarantined) entry.quarantined = true;
         entry.discoveryFenceIds = Array.from(
           new Set([
@@ -215,6 +258,7 @@ export function appendScopeOutbox(
   return outbox;
 }
 
+/** Queued first requests can still reach the daemon after their producer dies. */
 export function retainRetiredOutboxIdentities(
   retirement: WorkerTerminalRecordRetireParams,
   outbox: TerminalRecordScopeOutbox,
@@ -239,10 +283,12 @@ export function retainRetiredOutboxIdentities(
   return true;
 }
 
+/** An intent's identities are frozen at capture, never enlarged during replay. */
 export function dropRetiredOutboxEntries(
   retirement: WorkerTerminalRecordRetireParams,
   outbox: TerminalRecordScopeOutbox,
 ): boolean {
+  // Quarantined custody goes too when the intent captured its exact identity.
   outbox.entries = outbox.entries.filter((entry) => {
     const client = entry.client ?? outbox.client;
     if (
@@ -266,9 +312,12 @@ export function dropRetiredOutboxEntries(
   return outbox.entries.length === 0;
 }
 
+/** Earlier runs' outbox: the shared file and every run's own file, merged. */
 export interface TerminalRecordOutboxRead {
   readonly outbox: TerminalRecordOutboxFile;
+  /** Runs' own files merged here, to discard once the shared file holds them. */
   readonly runFiles: string[];
+  /** Exact source provenance, retained only until the owner installs this read. */
   readonly discoverySources?: readonly TerminalRecordOutboxFile[];
 }
 
@@ -285,6 +334,7 @@ function isDiscoveryFence(
   );
 }
 
+/** A retirement intent's fence key, independent of how a decoder ordered its keys. */
 export function terminalRecordDiscoveryFenceId(
   retirement: WorkerTerminalRecordRetireParams,
 ): string {
@@ -303,8 +353,10 @@ export function terminalRecordDiscoveryFenceId(
     .digest('hex');
 }
 
+/** Covers a replay of retained recipient intents for many launches. */
 const RECONCILED_RETIREMENTS_MAX = 64;
 
+/** Most recent last; a repeated id moves to the end. */
 export function rememberReconciledRetirements(
   outbox: TerminalRecordOutboxFile,
   ids: readonly string[],
@@ -317,6 +369,15 @@ export function rememberReconciledRetirements(
   ].slice(-RECONCILED_RETIREMENTS_MAX);
 }
 
+/**
+ * A source that holds a fence, the retirement it fences, or that
+ * retirement's reconciled id, was written by a run that knew of that
+ * retirement: its earlier custody was retired or quarantined then, so the
+ * rest follows activation. Any other source is a predecessor, even one a
+ * crash kept from reading the fence: ambiguous ordering is quarantined on
+ * activation, never replayed. No wall-clock time: a clock moved back can
+ * invert it.
+ */
 export function reconcileTerminalRecordDiscoverySource(
   source: TerminalRecordOutboxFile,
   fences: readonly TerminalRecordDiscoveryFence[],
@@ -378,16 +439,23 @@ export function mergeTerminalRecordDiscoveryFences(
   return Array.from(fences.values());
 }
 
+export interface TerminalRecordOutboxOptions {
+  /** The longest string the codec builds; V8's own limit by default. */
+  readonly maxStringLength?: number;
+}
+
 const SCOPES_OPEN = ',"scopes":[';
 const SCOPE_OPEN = '{"client":';
 const ENTRIES_OPEN = ',"entries":[';
 
+/** As V8 refuses a string past its limit; a lower limit tests the same path. */
 function boundedString(text: string, maxStringLength: number): string {
   if (text.length > maxStringLength)
     throw new RangeError('Invalid string length');
   return text;
 }
 
+/** The outbox as one JSON document, a line per batch (see the file comment). */
 function encodeOutbox(
   outbox: TerminalRecordOutboxFile,
   maxStringLength: number,
@@ -411,6 +479,7 @@ function encodeOutbox(
   return Buffer.concat(chunks);
 }
 
+/** The file's lines, split on bytes: no line is decoded before it is whole. */
 async function* fileLines(
   handle: FileHandle,
   maxStringLength: number,
@@ -447,6 +516,11 @@ function parseJson(text: string): unknown {
   }
 }
 
+/**
+ * The document a file holds, a line at a time; `undefined` when it is not
+ * one. A document without batch lines (an older or hand-written one) is
+ * parsed whole.
+ */
 async function decodeOutbox(
   lines: AsyncGenerator<string>,
   maxStringLength: number,
@@ -465,6 +539,7 @@ async function decodeOutbox(
   }
   const header = parseJson(`${first.slice(0, -SCOPES_OPEN.length)}}`);
   if (!isRecord(header)) return undefined;
+  // Separators are checked as the whole document's parse would check them.
   const scopes: { client: unknown; entries: unknown[] }[] = [];
   let scopeClosed: string | undefined = ']}';
   for (let line = await next(); line !== ']}'; line = await next()) {
@@ -493,6 +568,7 @@ async function decodeOutbox(
     scopeClosed = entry;
   }
   if (scopes.length > 0 && scopeClosed !== ']}') return undefined;
+  // Nothing follows the document's end.
   if ((await next()) !== undefined) return undefined;
   return { ...header, scopes };
 }
@@ -514,6 +590,7 @@ async function readOutboxDocument(
 
 function parseOutbox(parsed: unknown): TerminalRecordOutboxFile | null {
   if (!isRecord(parsed) || parsed.version !== 1) return null;
+  // A partially readable seal cannot certify custody of its source publication.
   if (
     isRecord(parsed.seal) &&
     (!Array.isArray(parsed.scopes) ||
@@ -567,15 +644,16 @@ function parseOutbox(parsed: unknown): TerminalRecordOutboxFile | null {
   };
 }
 
-function isRetiredViewer(scope: TerminalRecordScopeOutbox): boolean {
-  return scope.client.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID;
-}
-
 export class TerminalRecordOutbox {
   private operations: Promise<unknown> = Promise.resolve();
   private sealed = false;
   private active = false;
   private publication: { file: string; publicationId: string } | undefined;
+  private readonly recipientPolicies = new Map<
+    string,
+    (id: string) => boolean
+  >();
+  private readonly purgedLifetimes = new Map<string, Set<string | undefined>>();
 
   private serialize<T>(run: () => Promise<T>): Promise<T> {
     const result = this.operations
@@ -598,61 +676,152 @@ export class TerminalRecordOutbox {
     if (this.sealed) throw new Error('Terminal outbox sealed');
   }
 
-  private readonly maxStringLength = bufferConstants.MAX_STRING_LENGTH;
+  private readonly maxStringLength: number;
 
   private scrubbed(outbox: TerminalRecordOutboxFile): TerminalRecordOutboxFile {
     const copy = structuredClone(outbox);
-    copy.scopes = copy.scopes.filter((scope) => !isRetiredViewer(scope));
+    copy.scopes = copy.scopes.filter((scope) => {
+      const denied = this.purgedLifetimes.get(
+        `${scope.client.projectId}/${scope.client.worktreeId}`,
+      );
+      if (!denied) return true;
+      const current = this.recipientPolicies.get(
+        `${scope.client.projectId}/${scope.client.worktreeId}`,
+      );
+      scope.entries = scope.entries.filter((entry) => {
+        const id = (entry.client ?? scope.client).lifetimeId;
+        return (
+          !denied.has(id) &&
+          (current === undefined || (id !== undefined && current(id)))
+        );
+      });
+      return scope.entries.length > 0;
+    });
     return copy;
   }
 
-  public constructor(private readonly root: () => string) {}
+  /**
+   * Synchronous, so a quit seal or queued write issued after it already omits
+   * these lifetimes: only the on-disk scrub waits.
+   */
+  public denyRecipient(
+    target: {
+      projectId: string;
+      worktreeId: string;
+      lifetimeIds?: readonly string[];
+    },
+    isCurrentLifetime: (id: string) => boolean = () => false,
+  ): Set<string | undefined> {
+    const key = `${target.projectId}/${target.worktreeId}`;
+    const denied =
+      this.purgedLifetimes.get(key) ?? new Set<string | undefined>();
+    denied.add(undefined);
+    for (const id of target.lifetimeIds ?? []) denied.add(id);
+    this.purgedLifetimes.set(key, denied);
+    this.recipientPolicies.set(key, isCurrentLifetime);
+    return denied;
+  }
 
+  /** All plaintext recovery siblings belong to this writer, including crash leftovers. */
+  public scrubRecipient(
+    retirement: WorkerTerminalRecordRetireParams & { worktreeId: string },
+    isCurrentLifetime: (id: string) => boolean = () => false,
+  ): Promise<void> {
+    const denied = this.denyRecipient(retirement, isCurrentLifetime);
+    return this.serialize(async () => {
+      let names: string[];
+      try {
+        names = await readdir(this.root());
+      } catch (error) {
+        if (errorCode(error) === 'ENOENT') return;
+        throw error;
+      }
+      if (this.sealed) return;
+      const failures: unknown[] = [];
+      for (const name of names) {
+        if (this.sealed) return;
+        if (!isOutboxArtifactName(name)) continue;
+        const path = join(this.root(), name);
+        try {
+          const parsed = parseOutbox(
+            await readOutboxDocument(path, this.maxStringLength),
+          );
+          if (this.sealed) return;
+          if (!parsed) {
+            // Unreplayable evidence must not retain a prior recipient's plaintext.
+            await rm(path, { force: true });
+            continue;
+          }
+          for (const scope of parsed.scopes) {
+            if (
+              scope.client.projectId !== retirement.projectId ||
+              scope.client.worktreeId !== retirement.worktreeId
+            )
+              continue;
+            for (const client of [
+              scope.client,
+              ...scope.entries.map((entry) => entry.client ?? scope.client),
+            ]) {
+              if (
+                client.lifetimeId === undefined ||
+                !isCurrentLifetime(client.lifetimeId)
+              )
+                denied.add(client.lifetimeId);
+            }
+          }
+          await writeFileAtomically(
+            path,
+            encodeOutbox(this.scrubbed(parsed), this.maxStringLength),
+            {
+              mode: FILE_MODE,
+              durable: true,
+              admittedWriter: ADMITTED,
+              beforeInstall: () => {
+                this.assertMutable();
+                return Promise.resolve();
+              },
+            },
+          );
+        } catch (error) {
+          if (errorCode(error) !== 'ENOENT') failures.push(error);
+        }
+      }
+      // Unlinks, not just rewritten files, must survive successful purge.
+      if (!this.sealed) await syncDirectory(this.root());
+      if (failures.length > 0)
+        throw new AggregateError(
+          failures,
+          'Terminal outbox artifact scrub incomplete',
+        );
+    });
+  }
+  public constructor(
+    private readonly root: () => string,
+    options: TerminalRecordOutboxOptions = {},
+  ) {
+    this.maxStringLength =
+      options.maxStringLength ?? bufferConstants.MAX_STRING_LENGTH;
+  }
+
+  /**
+   * The shared file, or a run's own file: a run that could not merge the
+   * shared file (unreadable, or a quit before it was read) queues beside it.
+   */
   private path(runId: string | null = null): string {
     return join(this.root(), terminalRecordOutboxFileName(runId));
   }
 
-  private async installScrubbed(
-    path: string,
-    image: TerminalRecordOutboxFile,
-  ): Promise<void> {
-    await writeFileAtomically(path, encodeOutbox(image, this.maxStringLength), {
-      mode: FILE_MODE,
-      durable: true,
-      admittedWriter: ADMITTED,
-      beforeInstall: () => {
-        this.assertMutable();
-        return Promise.resolve();
-      },
-    });
-  }
-
-  private async readScrubbed(
-    path: string,
-  ): Promise<TerminalRecordOutboxFile | null> {
-    const parsed = parseOutbox(
-      await readOutboxDocument(path, this.maxStringLength),
-    );
-    if (parsed?.scopes.some(isRetiredViewer)) {
-      parsed.scopes = parsed.scopes.filter((scope) => !isRetiredViewer(scope));
-      if (this.sealed) return parsed;
-      await this.installScrubbed(path, parsed).catch((error: unknown) => {
-        logMainProcessWarn('Could not scrub retired terminal output', {
-          code: errorCode(error),
-        });
-      });
-    }
-    return parsed;
-  }
-
+  /** Reads one file; a damaged one is set aside as evidence and skipped. */
   private async readOne(path: string): Promise<TerminalRecordOutboxFile> {
+    let document: unknown;
     try {
-      const parsed = await this.readScrubbed(path);
-      if (parsed) return parsed;
+      document = await readOutboxDocument(path, this.maxStringLength);
     } catch (error) {
       if (errorCode(error) === 'ENOENT') return emptyTerminalRecordOutbox();
       throw error;
     }
+    const parsed = parseOutbox(document);
+    if (parsed) return parsed;
     if (this.sealed) return emptyTerminalRecordOutbox();
     await rename(path, damagedCopyPath(path)).catch((error: unknown) => {
       if (errorCode(error) !== 'ENOENT') throw error;
@@ -660,6 +829,10 @@ export class TerminalRecordOutbox {
     return emptyTerminalRecordOutbox();
   }
 
+  /**
+   * Every earlier run's queued writes, the shared file's first. Throws when
+   * the shared file cannot be read; it is then left as it is.
+   */
   public read(
     excludeRunId?: string,
     discoveryFences: readonly TerminalRecordDiscoveryFence[] = [],
@@ -675,34 +848,30 @@ export class TerminalRecordOutbox {
     const outbox = await this.readOne(this.path());
     let names: string[] = [];
     try {
-      names = (await readdir(this.root())).filter(isOutboxArtifactName);
+      names = (await readdir(this.root())).filter(isRunFileName);
     } catch (error) {
       if (errorCode(error) !== 'ENOENT') throw error;
     }
     const held = new Set(outbox.merged ?? []);
     const runs: { path: string; run: TerminalRecordOutboxFile }[] = [];
+    // Missing sources may have been unlinked before a failed directory flush.
     const runFiles = Array.from(held, (name) => join(this.root(), name));
     for (const name of names.sort()) {
-      if (name === FILE_NAME) continue;
       const path = join(this.root(), name);
-      if (!isRunFileName(name) || held.has(name)) {
-        try {
-          if (!this.sealed && (await lstat(path)).isFile())
-            await this.readScrubbed(path);
-        } catch (error) {
-          if (errorCode(error) !== 'ENOENT')
-            logMainProcessWarn('Could not read terminal recovery copy', {
-              code: errorCode(error),
-            });
-        }
-        continue;
-      }
       if (excludeRunId !== undefined && path === this.path(excludeRunId)) {
         runFiles.push(path);
         continue;
       }
+      // Merged into the shared file by a run that ended before it discarded it.
+      if (held.has(name)) {
+        continue;
+      }
+      // An unresolved source may contain an older mutation of any scope.
+      // Merge all sources, or none: newer writes cannot overtake it.
       runs.push({ path, run: await this.readOne(path) });
     }
+    // Oldest run first, by start time, not by the random names; a file
+    // without one predates them all. The sort is stable for ties.
     const startedAt = ({ run }: { run: TerminalRecordOutboxFile }): number =>
       run.runStartedAt ?? Number.NEGATIVE_INFINITY;
     runs.sort((a, b) =>
@@ -722,6 +891,8 @@ export class TerminalRecordOutbox {
     const replaced = new Set<string>();
     for (const { path, run } of runs) {
       const source = run.seal?.source;
+      // The generation ties this final custody image to the exact stale file.
+      // Missing, damaged or mismatched evidence only permits the ordinary merge.
       if (
         source &&
         source.file !== basename(path) &&
@@ -739,8 +910,11 @@ export class TerminalRecordOutbox {
       ...(!replaced.has(FILE_NAME) ? [{ path: this.path(), run: outbox }] : []),
       ...runs.filter(({ path }) => !replaced.has(basename(path))),
     ];
+    // appendScopeOutbox mutates arrays while merging. Preserve each source's
+    // envelope and entry identities for fences activated while read() awaited.
     const discoverySources = activeSources.map(({ run }) => ({
       ...run,
+      // The shared file's own provenance, before the merge appends others'.
       retirements: [...run.retirements],
       ...(run.reconciledRetirements && {
         reconciledRetirements: [...run.reconciledRetirements],
@@ -756,12 +930,17 @@ export class TerminalRecordOutbox {
     );
     for (const source of discoverySources)
       reconcileTerminalRecordDiscoverySource(source, fences);
+    // Pending barriers survive a restart between prepare and commit. Activation
+    // is monotonic, independent of the authority's retirement acknowledgement.
     if (fences.length > 0) outbox.discoveryFences = fences;
     for (const { path, run } of runs) {
       if (replaced.has(basename(path))) {
         runFiles.push(path);
         continue;
       }
+      // A run's own file is newer than the shared file it could not merge,
+      // and than every run that started before it: its retirements drop
+      // older writes, as they did in that run, and keep its own and later.
       for (const retirement of run.retirements)
         for (const scope of outbox.scopes)
           dropRetiredOutboxEntries(retirement, scope);
@@ -774,6 +953,7 @@ export class TerminalRecordOutbox {
     return { outbox, runFiles, discoverySources };
   }
 
+  /** Throws when the outbox cannot be written; the caller keeps the batch. */
   public write(
     outbox: TerminalRecordOutboxFile,
     runId: string | null = null,
@@ -782,6 +962,8 @@ export class TerminalRecordOutbox {
     const snapshot = structuredClone(outbox);
     return this.serialize(async () => {
       const image = this.scrubbed(snapshot);
+      // Only a complete publication from main is covered by its final custody
+      // image. A scrub/read of an undiscovered source never grants supersession.
       if (snapshot.publicationId)
         this.publication = {
           file: terminalRecordOutboxFileName(runId),
@@ -805,20 +987,24 @@ export class TerminalRecordOutbox {
     });
   }
 
+  /** Nothing is queued: the file goes. */
   public remove(runId: string | null = null): Promise<void> {
     return this.serialize(() => rm(this.path(runId), { force: true }));
   }
 
+  /** Runs' own files the shared file now holds. */
   public discard(paths: readonly string[]): Promise<void> {
     return this.serialize(async () => {
       for (const path of paths) {
         this.assertMutable();
         await rm(path, { force: true });
       }
+      // The merge ledger may go only after source deletions survive a crash.
       if (paths.length > 0) await syncDirectory(this.root());
     });
   }
 
+  /** Close mutation admission before transferring custody to an untargeted image. */
   public seal(
     outbox: TerminalRecordOutboxFile,
     runId: string | null,
@@ -829,6 +1015,8 @@ export class TerminalRecordOutbox {
     const image = this.scrubbed(outbox);
     let recovered = false;
     if (this.active) {
+      // Already-issued rename/unlink cannot be retracted. No ordinary operation
+      // knows this reserved name, and source suppression requires full coverage.
       try {
         this.installSealImage(
           {
@@ -839,7 +1027,9 @@ export class TerminalRecordOutbox {
           installed,
         );
         recovered = true;
-      } catch {}
+      } catch {
+        /* Still attempt the primary install. */
+      }
     }
     try {
       this.installSealImage(image, runId, installed);
@@ -848,6 +1038,7 @@ export class TerminalRecordOutbox {
     }
   }
 
+  /** Quit only: the process is ending and cannot wait. */
   private installSealImage(
     outbox: TerminalRecordOutboxFile,
     runId: string | null = null,

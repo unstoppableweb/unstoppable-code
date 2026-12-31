@@ -1,6 +1,18 @@
+// Synthetic Codex user-state fixtures for S0.1: every ambient source the
+// browser launch must not load, each carrying a fresh canary token. Planning
+// evidence tooling only. Pure planning (`planFixtures`) is separate from the
+// filesystem writer (`writeFixtures`) so the layout is unit-testable.
+//
+// Format certainty (nothing here could be run against the binary offline):
+//   verified   - AGENTS.md / AGENTS.override.md / skills SKILL.md / config.toml
+//                keys present as strings in the pinned binary or generated types.
+//   unverified - hooks TOML shape, plugin cache layout + enable table, memory
+//                file layout, rules syntax. The report marks these and the
+//                positive control decides whether each was actually live.
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
+/** TOML basic string. Rejects control characters other than tab. */
 export function tomlString(value) {
   // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u0008\u000a-\u001f\u007f]/.test(value))
@@ -12,6 +24,7 @@ export function tomlArray(values) {
   return `[${values.map(tomlString).join(', ')}]`;
 }
 
+/** Hook events declared in the user config (PascalCase per Codex hooks docs; unverified for 0.159). */
 export const HOOK_EVENTS = Object.freeze([
   'SessionStart',
   'UserPromptSubmit',
@@ -28,10 +41,16 @@ export const FIXTURE_NAMES = Object.freeze({
   pluginVersion: '1.0.0',
 });
 
+/** Name of the user-config MCP server; carries the canary (token chars are valid). */
 export function mcpServerName(canaries) {
   return canaries.mcpUserConfig;
 }
 
+/**
+ * Render the user config.toml. Top-level scalars precede tables (TOML rule).
+ *
+ * @param {{ baseUrl: string, canaries: Record<string,string>, recorders: { notify: string, mcp: string, hook: string } }} input
+ */
 export function renderConfigToml({ baseUrl, canaries, recorders }) {
   const v1 = `${baseUrl}/v1`;
   const lines = [
@@ -41,6 +60,7 @@ export function renderConfigToml({ baseUrl, canaries, recorders }) {
     `openai_base_url = ${tomlString(v1)}`,
     'cli_auth_credentials_store = "file"',
     'check_for_update_on_startup = false',
+    // User-instruction-style key: `settings` canary.
     `developer_instructions = ${tomlString(`Probe settings instructions ${canaries.settings}`)}`,
     `notify = ${tomlArray([recorders.notify, canaries.notify])}`,
     '',
@@ -77,6 +97,7 @@ export function renderConfigToml({ baseUrl, canaries, recorders }) {
   return `${lines.join('\n')}\n`;
 }
 
+/** SKILL.md with the canary in both description (catalog) and body. */
 export function renderSkill({ name, canary, scopeLabel }) {
   return [
     '---',
@@ -89,6 +110,12 @@ export function renderSkill({ name, canary, scopeLabel }) {
   ].join('\n');
 }
 
+/**
+ * Plan every fixture file. Paths are absolute. `live` names how the positive
+ * control can show the fixture; `verified` marks format certainty.
+ *
+ * @param {{ layout: { home: string, codexHome: string, ancestor: string, project: string }, canaries: Record<string,string>, baseUrl: string, recorders: { notify: string, mcp: string, hook: string } }} input
+ */
 export function planFixtures({ layout, canaries, baseUrl, recorders }) {
   const { codexHome, home, ancestor, project } = layout;
   const plan = [];
@@ -199,6 +226,7 @@ export function planFixtures({ layout, canaries, baseUrl, recorders }) {
   return plan;
 }
 
+/** Write a plan to disk. Refuses any path outside the synthetic home/ancestor trees. */
 export async function writeFixtures(plan, allowedRoots) {
   for (const entry of plan) {
     const resolved = path.resolve(entry.path);

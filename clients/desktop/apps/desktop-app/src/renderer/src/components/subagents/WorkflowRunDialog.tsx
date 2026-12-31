@@ -15,9 +15,12 @@ import { subagentScopeKey, type SubagentHostScope } from './subagent-scope';
 
 export interface WorkflowRunDialogTarget {
   readonly runId: string;
+  /** This computer's run dir; a paired chat's receipt names none. */
   readonly transcriptDir?: string;
+  /** The root chat that launched the run. */
   readonly chatId: string;
   readonly title: string;
+  /** The run's background task, when its launch receipt named one. */
   readonly taskId?: string;
 }
 
@@ -27,6 +30,11 @@ export interface WorkflowRunDialogProps {
   readonly onClose: () => void;
 }
 
+/**
+ * Reuses the activity surface for a workflow run opened from subagents. It
+ * reports the run as the selected background process while open, as the
+ * chat's own workflow modal does, so App Advisor sees the same UI state.
+ */
 export function WorkflowRunDialog({
   scope,
   target,
@@ -35,6 +43,7 @@ export function WorkflowRunDialog({
   const paired = isPairedComputerId(scope.projectId);
   const taskId = target?.taskId;
   const chatId = target?.chatId;
+  // A paired run whose task, in its own chat, has ended stops polling there.
   const processEnded = useActivityStore((state): boolean => {
     const process = paired
       ? state.bgProcesses[subagentScopeKey(scope)]?.find(
@@ -78,6 +87,7 @@ export function WorkflowRunDialog({
     >
       <div className="flex min-h-0 flex-1 flex-col overflow-auto">
         {paired ? (
+          // Read on its computer by the root chat's ids (CAN-9433).
           <PairedWorkflowRunView
             projectId={scope.projectId}
             worktreeId={scope.worktreeId}

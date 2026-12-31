@@ -122,6 +122,7 @@ function CloudExportRow({
 
 const SAMPLE_EXPORT_TIME = '2026-01-01T12:00:00.000Z';
 
+/** Plain exports the loading skeleton lays out as the export list. */
 const SAMPLE_EXPORTS: SessionCloudExportSummary[] = [
   {
     id: 'skeleton-export-1',
@@ -354,7 +355,10 @@ export function ImportSessionModal({
   const handleClose = useCallback(async (): Promise<void> => {
     try {
       await discardCurrentStaging();
-    } catch {}
+    } catch {
+      // App shutdown also clears the staging registry. Closing the modal must
+      // not be held hostage by a best-effort cleanup failure.
+    }
     if (mountedRef.current) onClose();
   }, [discardCurrentStaging, onClose]);
 
@@ -585,6 +589,8 @@ export function ImportSessionModal({
             {isMismatch &&
               inspection.workspaceTypeCompatible &&
               inspection.missingRepos.length > 0 && (
+                // The compatibility notice above already announces the
+                // mismatch; this list only itemizes it, so it stays polite.
                 <Notice
                   errorSource="import-session-missing-repositories"
                   displayErrorCode="input.not_accepted"

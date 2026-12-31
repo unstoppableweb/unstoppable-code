@@ -73,11 +73,13 @@ export function BranchPicker({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<InlineFailure | null>(null);
   const [loadError, setLoadError] = useState<InlineFailure | null>(null);
+  // Bumped by Try again on a failed branch load to fetch the list again.
   const [loadAttempt, setLoadAttempt] = useState(0);
   const refreshPending = useRef(false);
   const [search, setSearch] = useState('');
   const [switching, setSwitching] = useState<string | null>(null);
 
+  // Create branch state
   const [newBranchName, setNewBranchName] = useState('');
   const [newBaseBranch, setNewBaseBranch] = useState('');
   const [newBaseBranchIsRemote, setNewBaseBranchIsRemote] = useState(false);
@@ -99,6 +101,8 @@ export function BranchPicker({
   const baseBlurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
+  // A blur schedules the picker's hide. Any later focus, typing or pick must
+  // cancel it, or the stale timer closes the list under the person.
   const cancelBaseBlurTimer = useCallback(() => {
     if (baseBlurTimer.current === null) return;
     clearTimeout(baseBlurTimer.current);
@@ -114,6 +118,7 @@ export function BranchPicker({
     setView('list');
   }, []);
 
+  // Fetch branches on mount and reconcile a create when its first refresh failed.
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -151,21 +156,26 @@ export function BranchPicker({
     };
   }, [projectId, worktreeId, repoId, loadAttempt, consumeCreateDraft]);
 
+  // Focus search input when list view opens
   useEffect(() => {
     if (view === 'list' && !loading) {
       setTimeout(() => searchInputRef.current?.focus(), 0);
     }
   }, [view, loading]);
 
+  // Focus new branch input when create view opens
   useEffect(() => {
     if (view !== 'create') return;
     const timer = setTimeout(() => {
+      // The list's focused control unmounts on entry, leaving focus on body.
+      // Do not steal focus if the person has already moved it elsewhere.
       if (document.activeElement !== document.body) return;
       newBranchInputRef.current?.focus();
     }, 0);
     return (): void => clearTimeout(timer);
   }, [view]);
 
+  // Filter branches: hide remote entries when a same-name local exists
   const filteredBranches = useMemo(() => {
     return filterBranchesBySearch(collapseBranchDuplicates(branches), search);
   }, [branches, search]);
@@ -316,6 +326,7 @@ export function BranchPicker({
     refreshAfterCheckout,
   ]);
 
+  // Base branch picker filter for the create view
   const baseFilteredBranches = useMemo(() => {
     if (!showBasePicker) return [];
     return filterBranchesBySearch(
@@ -379,6 +390,7 @@ export function BranchPicker({
     <Surface variant="elevated" corner="16" className="w-full">
       {view === 'list' && (
         <>
+          {/* Search input */}
           <Surface variant="section" boundary="bottom" padding="tight">
             <SearchField
               ref={searchInputRef}
@@ -394,6 +406,7 @@ export function BranchPicker({
             />
           </Surface>
 
+          {/* Branch list */}
           <div
             ref={listRef}
             className="flex max-h-60 flex-col gap-1 overflow-y-auto p-1 [&>*]:shrink-0"
@@ -412,7 +425,7 @@ export function BranchPicker({
 
             {!loading && localBranches.length > 0 && (
               <div>
-                <div className="px-2 py-1 text-3xs font-medium fg-secondary">
+                <div className="px-2 py-1 text-3xs font-semibold fg-secondary">
                   Local
                 </div>
                 {localBranches.map(renderBranchItem)}
@@ -421,7 +434,7 @@ export function BranchPicker({
 
             {!loading && remoteBranches.length > 0 && (
               <div>
-                <div className="px-2 py-1 text-3xs font-medium fg-secondary">
+                <div className="px-2 py-1 text-3xs font-semibold fg-secondary">
                   Remote
                 </div>
                 {remoteBranches.map(renderBranchItem)}
@@ -429,6 +442,7 @@ export function BranchPicker({
             )}
           </div>
 
+          {/* Error display */}
           {(loadError || error) && (
             <Surface variant="section" boundary="top">
               <div className="flex flex-col gap-1.5 px-2 py-1.5">
@@ -451,6 +465,7 @@ export function BranchPicker({
             </Surface>
           )}
 
+          {/* New branch option */}
           <Surface variant="section" boundary="top" padding="menu-inset">
             <ListRow
               disabled={
@@ -496,11 +511,12 @@ export function BranchPicker({
             >
               <AppCatalogChevronLeftMediumIcon size="sm" />
             </Button>
-            <span className="text-xs font-medium fg-primary">
+            <span className="text-xs font-semibold fg-primary">
               Create new branch
             </span>
           </div>
 
+          {/* Branch name input */}
           <Stack gap="inline">
             <FormField label="Branch name">
               {(control) => (
@@ -529,6 +545,7 @@ export function BranchPicker({
               )}
             </FormField>
 
+            {/* Base branch input */}
             <div className="relative">
               <FormField label="From base branch">
                 {(control) => (
@@ -557,6 +574,7 @@ export function BranchPicker({
                       setShowBasePicker(true);
                     }}
                     onBlur={() => {
+                      // Delay to allow click on picker item
                       cancelBaseBlurTimer();
                       baseBlurTimer.current = setTimeout(() => {
                         baseBlurTimer.current = null;
@@ -572,12 +590,17 @@ export function BranchPicker({
                   />
                 )}
               </FormField>
+              {/* Suggestions while typing: focus stays in the field, and the
+                  shared menu layer places and dismisses the list. */}
               <Menu
                 open={showBasePicker && baseFilteredBranches.length > 0}
                 onOpenChange={setShowBasePicker}
                 anchorRef={baseBranchInputRef}
                 interaction="manual"
                 openOnArrowKeys={false}
+                // Any press outside closes the suggestions and still does
+                // what it says: Create, Cancel, the other field, or the
+                // dialog around the picker (its Close, tabs and rows).
                 outsidePressSwallowsClick={false}
                 heightLimit={160}
                 role="listbox"

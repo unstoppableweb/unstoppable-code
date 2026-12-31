@@ -1,8 +1,33 @@
+/**
+ * Redaction for pipeline summaries that become durable cloud inventory
+ * (CAN-2830), shared by the desktop's eager sync and the web's Remote
+ * Control write-through so both paths store exactly the same shape. The
+ * live `portal.pipeline.list` command answers a user's own live request;
+ * the synced document is durable cloud storage built from
+ * repository-controlled YAML, so credential-like content in trigger-input
+ * defaults, options and descriptions is dropped before it is ever stored.
+ *
+ * The policy fails closed: repository-defined values never sync. Input
+ * defaults and choice options are omitted entirely, whatever they hold
+ * (a `pin` of `123456` is a credential that no pattern can tell from a
+ * count), so a synced summary carries only the input's structure: name,
+ * type, required, min/max, UI hints, and a description that is short and
+ * does not look like a credential (known token shapes, URLs carrying a
+ * password, basic or bearer values, …). The live command, answering the
+ * user's own request on their own machine, keeps the full summary; the
+ * web asks the paired desktop live before it dispatches a run.
+ */
 import type {
   RemoteControlPipelineInputDefinition,
   RemoteControlPipelineSummary,
 } from './index';
 
+/**
+ * Whole-word credential vocabulary, matched against the tokens of an input
+ * name (snake_case, kebab-case and camelCase are all split), so `author`
+ * or `concert` are ordinary while `deploy_token`, `apiKey`, `ACCESS_KEY`
+ * and `client-secret` are sensitive.
+ */
 const SENSITIVE_TOKENS = new Set([
   'token',
   'tokens',
@@ -29,6 +54,7 @@ const SENSITIVE_TOKENS = new Set([
   'totp',
   'mfa',
 ]);
+/** Two-token compounds that are sensitive together, harmless apart. */
 const SENSITIVE_COMPOUNDS = new Set([
   'api key',
   'private key',
@@ -53,6 +79,7 @@ function tokenizeInputName(name: string): string[] {
     .filter((token) => token.length > 0);
 }
 
+/** Shapes of well-known credentials plus generic long high-entropy tokens. */
 const CREDENTIAL_LIKE_VALUE: readonly RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{20,}/,
@@ -99,8 +126,11 @@ function sanitizeInput(
   name: string,
   input: RemoteControlPipelineInputDefinition,
 ): RemoteControlPipelineInputDefinition {
+  // `default` and `options` are repository-defined values: never synced.
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- stripped on purpose
   const { default: _default, options: _options, description, ...rest } = input;
+  // A credential-named input's description is the likeliest place for an
+  // example value; it is dropped with the values.
   const keptDescription = isSensitivePipelineInputName(name)
     ? undefined
     : syncableDescription(description);
@@ -110,9 +140,16 @@ function sanitizeInput(
   };
 }
 
+/**
+ * The summary with every credential-like value removed; the shape stays a
+ * `RemoteControlPipelineSummary`, so the synced document still renders exactly
+ * like a live one, minus the values that must not leave the machine.
+ */
 export function sanitizePipelineSummaryForSync(
   summary: RemoteControlPipelineSummary,
 ): RemoteControlPipelineSummary {
+  // `revision` digests the whole file, redacted values included, so it never
+  // leaves the machine; a synced row is reviewed before it runs (CAN-7513).
   const {
     description,
     taskReadyInputs,

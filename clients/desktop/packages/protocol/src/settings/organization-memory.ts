@@ -1,3 +1,8 @@
+/**
+ * Browser-safe organization memory explorer contracts, moved from
+ * `apps/web/src/lib/memory-explorer/types.ts` (which re-exports them).
+ */
+
 import { z } from 'zod';
 import { settingsDtoSchema } from './operation-definition';
 
@@ -103,14 +108,20 @@ export interface ExplorerRetrievalPreviewDiagnostics {
   topScores: { rerank: number[]; cosine: number[]; rrf: number[] };
 }
 
+// A post-rerank candidate the pipeline considered but did not inject; only
+// entity links are hydrated so the graph view can spotlight near-misses.
 export interface ExplorerRetrievalCandidate {
   factId: string;
   score: number;
   entityIds: string[];
 }
 
+// "What would the agent see" for a query: the exact turn-time search pipeline
+// (gate + injection cap + rendered block), not the corpus-search ranking.
 export interface ExplorerRetrievalPreview {
   gatePassed: boolean;
+  // Ranked candidates considered by the gate; lets the UI distinguish
+  // "gate blocked N candidates" from "nothing retrieved at all".
   candidateCount: number;
   facts: ExplorerFact[];
   candidates: ExplorerRetrievalCandidate[];
@@ -145,6 +156,8 @@ export interface ExplorerGraphNode {
   id: string;
   canonicalName: string;
   entityType: ExplorerEntityType;
+  // Distinct facts linking this entity WITHIN the applied graph filters (and
+  // the link-scan cap), not the entity's global fact count.
   factCount: number;
   factIds: string[];
 }
@@ -162,6 +175,15 @@ export interface ExplorerEntityGraph {
   truncated: boolean;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Additions for hosted settings                                               */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The organization's memory pipeline configuration shown on the Ops view.
+ * Structurally equal to `MemoryConfigSnapshot` in `@canopy/memory-engine`,
+ * which protocol cannot depend on.
+ */
 export interface ExplorerMemoryConfigSnapshot {
   embedderId: string;
   rerankerId: string;
@@ -175,21 +197,25 @@ export interface ExplorerMemoryConfigSnapshot {
   judgeModel: string;
 }
 
+/** One page of `GET .../memory-explorer/facts`. Search results carry ranks. */
 export interface ExplorerFactPage {
   facts: Array<ExplorerFact | ExplorerRankedFact>;
   nextCursor: string | null;
 }
 
+/** `GET .../memory-explorer/facts/batch?ids=` body. */
 export interface ExplorerFactDetailBatch {
   facts: ExplorerFactDetail[];
 }
 
+/** One page of `GET .../memory-explorer/jobs`. */
 export interface ExplorerIngestJobPage {
   jobs: ExplorerIngestJob[];
   counts: Record<ExplorerIngestJobStatus, number>;
   nextCursor: string | null;
 }
 
+/** One page of `GET .../memory-explorer/search-log`. */
 export interface ExplorerSearchLogPage {
   entries: ExplorerSearchLogEntry[];
   nextCursor: string | null;
@@ -209,7 +235,10 @@ export const EXPLORER_INGEST_JOB_STATUSES = [
   'DEAD',
 ] as const;
 
+/** Liveness filter values the facts and graph routes accept. */
 export const EXPLORER_LIVENESS_FILTERS = ['live', 'superseded', 'all'] as const;
+
+/* Structural checks mirroring `components/memory-explorer/api.ts`. */
 
 const entityTypeSchema = z.enum(['SERVICE', 'CODE', 'TOOL']);
 

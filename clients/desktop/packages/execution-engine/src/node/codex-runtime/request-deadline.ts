@@ -1,3 +1,14 @@
+/**
+ * A request timeout that can be suspended and resumed.
+ *
+ * Codex app-server request timeouts measure app-server responsiveness. While
+ * the connection deliberately stops reading the shared stdout (the retained
+ * frame byte cap in `OwnerAdmissionLanes`), a reply can sit unread in the pipe
+ * through no fault of the app-server, so the deadline is suspended for that
+ * interval and resumes with its remaining budget. Once the response frame has
+ * been read, the deadline is cancelled even if delivery to its owner is still
+ * queued behind that owner's admission.
+ */
 export class RequestDeadline {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private remainingMs: number;
@@ -12,6 +23,7 @@ export class RequestDeadline {
     this.remainingMs = timeoutMs;
   }
 
+  /** Starts the deadline, or parks it until `resume()` when `suspended`. */
   start(suspended: boolean): void {
     if (this.state !== 'idle') return;
     if (suspended) {

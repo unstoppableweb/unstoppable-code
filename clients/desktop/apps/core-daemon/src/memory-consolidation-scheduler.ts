@@ -21,7 +21,6 @@ import { canRaiseOwner, raiseMemoryOwner } from './memory-chats-learn';
 import {
   daemonBackgroundConsolidationRun,
   daemonConsolidationScopeReads,
-  isMemoryReplicaDir,
   type DaemonMemoryConsolidationRunOptions,
 } from './memory-consolidation-run';
 
@@ -38,11 +37,19 @@ export interface DaemonConsolidationSchedulerOptions extends Pick<
   'dataRoot' | 'replicas' | 'runTracker' | 'host' | 'helperDeadlineMs'
 > {
   readonly owner?: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>;
+  /** The chats.learn coordinator, once its module is composed. */
   readonly learner?: () => ChatLearningCoordinator | undefined;
+  /** Test seam: the folder watch registry. */
   readonly watchRegistry?: MemoryScopeWatchRegistry;
+  /** Test seam: shorter debounce, hourly cap and sweep. */
   readonly timing?: ConsolidationSchedulerPorts['timing'];
 }
 
+/**
+ * Background memory consolidation on core-daemon (CAN-9910 O6). Idle comes
+ * from the owner's `owner.memory.chatsLearn.hostState` (global `chatsIdle`);
+ * no owner answer means no run. Bot memory is never scheduled.
+ */
 export function createDaemonConsolidationScheduler(
   options: DaemonConsolidationSchedulerOptions,
 ): ConsolidationScheduler {
@@ -90,6 +97,7 @@ export function createDaemonConsolidationScheduler(
     },
     memoryEnabled: async () =>
       (await readChatLearningPreferences(dataRoot)).localMemoryEnabled,
+    // The user scope and every project folder that holds memory.
     scopes: async () => {
       const projects = await readdir(join(dataRoot, 'workspaces'), {
         withFileTypes: true,
@@ -106,7 +114,8 @@ export function createDaemonConsolidationScheduler(
     },
     watch: (target, onDirty) => watchRegistry.watchScope(target, onDirty),
     scopeDir,
-    isReplica: (dir) => isMemoryReplicaDir(dataRoot, dir),
+    isReplica: (dir) =>
+      resolve(dir).startsWith(resolve(dataRoot, 'memory-replicas')),
     readState: reads.readState,
     collectInput: reads.collectInput,
     learnBefore: async (target, signal) => {

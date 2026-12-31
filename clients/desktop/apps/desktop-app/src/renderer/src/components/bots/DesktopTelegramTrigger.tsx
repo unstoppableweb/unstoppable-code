@@ -1,3 +1,8 @@
+/**
+ * This computer's Telegram link for a Bot (CAN-10499): the Triggers tab's
+ * Telegram tab and the New Bot setup's step 4 (CAN-10623) read it the same
+ * way, with the same setup steps.
+ */
 import type { JSX } from 'react';
 import type { AccountOrganizationSettingsClient } from '@canopy/app-core/settings';
 import type { AccountTelegramLinkMoveResult } from '@canopy/protocol/settings/account-telegram-link';
@@ -13,6 +18,11 @@ import { useCanopyCloudAccountId } from '@/hooks/useCanopyCloudConnected';
 import { useDesktopThisDeviceId } from '@/hooks/useDesktopThisDeviceId';
 import { openAuthenticatedCloudPage } from '@/lib/openAuthenticatedCloudPage';
 
+/**
+ * Settings → Connections, where Telegram is connected, moved and paused. Bot
+ * settings show in the Bot page's own window, which has no Settings, so it
+ * opens on the web, signed in.
+ */
 const CONNECTIONS_PATH = settingsRouteToPath({
   scope: 'account',
   page: 'integrations',
@@ -22,6 +32,11 @@ function openConnectionsOnWeb(): void {
   openAuthenticatedCloudPage(CONNECTIONS_PATH);
 }
 
+/**
+ * The Telegram tab for this computer (CAN-10499): the person's Telegram link
+ * as Connections reads it, compared with this computer's relay device, and
+ * whether this computer listens for Telegram, which Turn on changes.
+ */
 export function DesktopTelegramTrigger({
   client,
   thisDeviceId,
@@ -33,7 +48,9 @@ export function DesktopTelegramTrigger({
   readonly client: AccountOrganizationSettingsClient;
   readonly thisDeviceId: string | null | undefined;
   readonly answers: boolean | null;
+  /** Absent where Answer Telegram messages isn't changed (step 4). */
   readonly onAnswersChange?: (answers: boolean) => void;
+  /** Send Telegram here; step 4 leaves the move to the Triggers tab. */
   readonly moveHere?: boolean;
   readonly render: (telegram: BotTelegramTrigger) => JSX.Element;
 }): JSX.Element {
@@ -47,6 +64,8 @@ export function DesktopTelegramTrigger({
     answers,
     ...(onAnswersChange === undefined ? {} : { onAnswersChange }),
     onOpenConnections: openConnectionsOnWeb,
+    // Connect Telegram and Send Telegram here run the Connections row's
+    // own writes in the tab (CAN-10612).
     startLink: (remoteId) =>
       client.write('account.telegram.link.start', { remoteId }),
     ...(moveHere
@@ -69,10 +88,16 @@ export function DesktopTelegramTrigger({
   return render(telegram);
 }
 
+/** Telegram's one-time deep link opens in the person's browser. */
 function openTelegramInBrowser(url: string): void {
   void window.api.browser.openExternal({ url });
 }
 
+/**
+ * The signed-in account's link for step 4, keyed by the account so nothing
+ * read for one account shows for another. Signed out there is no link read:
+ * `render(undefined)`.
+ */
 export function DesktopAccountTelegramTrigger({
   answers,
   render,

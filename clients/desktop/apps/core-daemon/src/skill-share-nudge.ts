@@ -28,8 +28,11 @@ import {
   type SkillShareTarget as ShareTarget,
 } from '@canopy/protocol/canopy-core';
 
+// Skill share nudges (CAN-9911): sole writer of skill-usage.json, peer only.
+/** Ended agent sessions remembered, so a use reported late never surfaces. */
 const ENDED_SESSIONS_MAX = 4096;
 
+// Moved from Electron main's lib/skill-usage-registry.ts (CAN-9911).
 interface SkillUsageItem {
   count: number;
   nudge?: SkillShareNudgeResolution;
@@ -91,6 +94,7 @@ function serialize<T>(operation: () => Promise<T>): Promise<T> {
 }
 async function write(path: string, state: SkillUsageFile): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
+  // A complete sibling file renamed into place: never seen half-written.
   const temp = join(dirname(path), `.skill-usage.${randomUUID()}.tmp`);
   try {
     await writeFile(temp, JSON.stringify(state, null, 2), {
@@ -104,6 +108,7 @@ async function write(path: string, state: SkillUsageFile): Promise<void> {
     throw error;
   }
 }
+/** Machine-local daemon-owned state (CAN-9911). Lost/corrupt state can cause suggestions to recur. */
 function recordSkillUse(
   path: string,
   targetKey: string,
@@ -150,6 +155,7 @@ function resolveSkillShareNudge(
   });
 }
 
+// Moved from Electron main's agents/skill-share-nudge-state.ts (CAN-9911).
 const originKey = (origin: SkillShareNudgeOrigin): string =>
   JSON.stringify([origin.projectId, origin.worktreeId, origin.chatId]);
 interface PendingEntry {
@@ -158,6 +164,7 @@ interface PendingEntry {
   shownBy?: number;
   isLive: () => boolean;
 }
+/** Separate durable once-ever suppression from the banner currently displayed in one window. */
 class SkillShareNudgeState {
   constructor(
     private readonly usagePath: string,
@@ -243,11 +250,13 @@ class SkillShareNudgeState {
       this.changed(origin);
     });
   }
+  /** Every chat with a share suggestion pending, for main's mirror. */
   pendingOrigins(): SkillShareNudgeOrigin[] {
     return Array.from(this.pending.values(), (entry) => ({
       ...entry.origin,
     }));
   }
+  /** Whether any window has a share suggestion pending for this chat. */
   hasPending(origin: SkillShareNudgeOrigin): boolean {
     return this.pending.has(originKey(origin));
   }
@@ -280,6 +289,7 @@ class SkillShareNudgeState {
         shareTargetKey(entry.pending.target),
         request.resolution,
       );
+      // The entry can be removed synchronously by session disposal while persistence is in flight.
       if (request.resolution === 'shown') {
         entry.shownBy = senderId;
         entry.pending.state = 'shown';
@@ -293,6 +303,7 @@ class SkillShareNudgeState {
             shareTargetKey(request.target)
         )
           continue;
+        // Preserve an already visible banner until its frontend confirms sharing/dismissal.
         if (other.pending.state === 'shown') continue;
         this.pending.delete(otherKey);
         this.changed(other.origin);
@@ -317,6 +328,7 @@ function refuseUnlessPeer(context: CanopyHandlerContext): void {
     });
 }
 
+// No registry identities or skill content in errors.
 function failed(error: unknown): CanopyOperationError {
   return new CanopyOperationError(
     {
@@ -339,15 +351,8 @@ const unconfigured = (): CanopyOperationError =>
 
 function createDaemonSkillShareNudges(dataRoot: string): {
   readonly module: RuntimeModule;
+  /** Whether a chat has a share nudge pending (skill suggestions check it). */
   readonly hasPending: (origin: SkillShareNudgeOrigin) => boolean;
-  readonly uses: {
-    recordUse(
-      origin: SkillShareNudgeOrigin,
-      target: ShareTarget,
-      isLive: () => boolean,
-    ): Promise<void>;
-    clear(origin: SkillShareNudgeOrigin, isLive: () => boolean): void;
-  };
 } {
   let configured = false;
   let allowed = false;
@@ -477,14 +482,10 @@ function createDaemonSkillShareNudges(dataRoot: string): {
   return {
     module,
     hasPending: (origin): boolean => allowed && state.hasPending(origin),
-    uses: {
-      recordUse: (origin, target, isLive) =>
-        state.recordUse(origin, target, isLive),
-      clear: (origin, isLive) => state.clear(origin, isLive),
-    },
   };
 }
 
+/** The module, the peer-only grant and the lease-bound operations. */
 export const daemonSkillShareNudges = {
   create: createDaemonSkillShareNudges,
   callerGrants: [CORE_CATALOG_SKILL_SHARE_NUDGE_GRANTS.host],

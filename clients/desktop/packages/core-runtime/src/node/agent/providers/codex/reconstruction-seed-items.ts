@@ -1,10 +1,23 @@
-import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { redactToolCallInput } from '@canopy/agent-transcript/lib/tool-call-input-redaction';
 import type { CanopyJsonValue } from '@canopy/protocol/canopy-core';
 import type { CodexJsonValue } from './types';
 
+/*
+ * The Codex reconstruction seed file format (CAN-9909 P4-0), shared by its
+ * writer (`reconstruction-seed-writer.ts`) and its readers (Electron main's
+ * Codex provider today and core-daemon's Codex turn harness once wired in
+ * P4a/P4b). Reading never writes.
+ *
+ * Credential masking (CAN-9884): a seed is sent back to Codex as the history
+ * of a new thread, so each tool call's model-authored input is masked with
+ * the transcript's rule (CAN-9834, `redactToolCallInput`) when a seed is
+ * published and again when one is read, which covers seeds written before
+ * masking. A heuristic: a credential the redactor does not recognise passes
+ * through. Every other item and field (call ids, encrypted fields, messages,
+ * outputs) is kept as it is.
+ */
 const TOOL_CALL_INPUT_FIELDS: ReadonlyMap<string, string> = new Map([
   ['function_call', 'arguments'],
   ['custom_tool_call', 'input'],
@@ -52,6 +65,7 @@ function maskInput(value: CodexJsonValue): CodexJsonValue {
   if (masked === serialized) return value;
   try {
     const parsed: unknown = JSON.parse(masked);
+    // Masked JSON parses to JSON; never fall back to the unmasked value.
     return isCanopyJsonValue(parsed) ? parsed : '<redacted>';
   } catch {
     return '<redacted>';
@@ -80,6 +94,7 @@ export function maskCodexSeedItemInputs(
   });
 }
 
+/** `<data>/codex-reconstruction-seeds/v1`, the row's directory. */
 export function codexSeedRoot(dataRoot: string): string {
   return join(dataRoot, 'codex-reconstruction-seeds', 'v1');
 }
@@ -90,6 +105,7 @@ export function codexSeedPath(dataRoot: string, seedId: string): string {
   return join(codexSeedRoot(dataRoot), `${seedId}.json`);
 }
 
+/** Why a seed could not be read; nothing of the file's text is carried. */
 export type CodexReconstructionSeedUnreadableReason =
   | 'invalid_id'
   | 'missing'
@@ -112,6 +128,11 @@ function readFailureReason(
   return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'torn';
 }
 
+/**
+ * A seed's masked items. A missing file, one that is not version 1 JSON
+ * (torn, truncated or foreign) or holds no items fails typed; a caller never
+ * continues from part of a seed.
+ */
 export async function readCodexReconstructionSeedItems(
   dataRoot: string,
   seedId: string,
@@ -120,8 +141,6 @@ export async function readCodexReconstructionSeedItems(
   const text = await readFile(path, 'utf8').catch((error: unknown) => {
     throw new CodexReconstructionSeedUnreadableError(readFailureReason(error));
   });
-  if (createHash('sha256').update(text).digest('hex') !== seedId)
-    throw new CodexReconstructionSeedUnreadableError('torn');
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);

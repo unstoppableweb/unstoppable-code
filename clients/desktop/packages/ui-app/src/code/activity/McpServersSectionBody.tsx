@@ -1,5 +1,6 @@
 'use client';
 
+import { ControlButton } from '@canopy/ui-shared/components';
 import { type JSX, type ReactNode } from 'react';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
@@ -40,17 +41,34 @@ export interface McpServersSectionItem extends McpCardDisplayServer {
   readonly canRefresh?: boolean;
   readonly authStatusLabel: string;
   readonly canConnect: boolean;
+  /** Keep the Connect action visible but inert, e.g. while a token is missing. */
   readonly connectDisabled?: boolean;
+  /**
+   * This row's own connection attempt is in flight. Hosts that can connect
+   * several rows at once set it per row; `connectingKey` still marks a single
+   * row for hosts that connect one at a time.
+   */
   readonly connecting?: boolean;
   readonly waitingForSignIn?: boolean;
   readonly canCancelSignIn?: boolean;
+  /** This row's own disconnect is in flight; `disconnectingKey` still marks a single row. */
   readonly disconnecting?: boolean;
   readonly connectLabel?: string;
+  /**
+   * Replaces the row's Sign in or Reconnect label, e.g. **Enable** for an
+   * account server that needs no sign-in (web). It never adds an action to
+   * a row that has none.
+   */
   readonly connectActionLabel?: string;
   readonly canDisconnect?: boolean;
   readonly lastError?: string;
   readonly canToggleCanopyProxy?: boolean;
   readonly canopyProxyEnabled?: boolean;
+  /**
+   * The sign-in page of a sign-in that waits in another tab. The row reads
+   * **Waiting…** and offers **Reopen** and a cancel control in place of its
+   * Sign in or Reconnect.
+   */
   readonly signInUrl?: string;
 }
 
@@ -67,8 +85,11 @@ export interface McpServersSectionBodyProps {
   readonly proxyLogo: ReactNode;
   readonly onConnect?: (server: McpServersSectionItem) => void;
   readonly onDisconnect?: (server: McpServersSectionItem) => void;
+  /** Stops waiting on a row's {@link McpServersSectionItem.signInUrl}. */
   readonly onCancelSignIn?: (server: McpServersSectionItem) => void;
+  /** Host-owned content rendered under a row (token prompts, inline errors). */
   readonly renderRowExtra?: (server: McpServersSectionItem) => ReactNode;
+  /** Opt into the row-owned 6px footer gap; the callback then supplies no outer margin. */
   readonly rowExtraLayout?: 'footer';
   readonly onSetCanopyProxyEnabled?: (
     server: McpServersSectionItem,
@@ -82,9 +103,14 @@ export interface McpServersSectionBodyProps {
     server: McpServersSectionItem,
   ) => McpRowDestination | undefined;
   readonly emptyLabel?: string;
+  /**
+   * Opens what a load warning names (`unslop`), so the Activity card's
+   * failed rows lead somewhere to fix them. Absent, those rows are text.
+   */
   readonly onOpenLoadFailure?: (name: string) => void;
 }
 
+/** Plain servers the loading skeleton measures. */
 const SAMPLE_SERVERS: readonly McpServersSectionItem[] = [
   {
     key: 'mcp-sample-1',
@@ -194,6 +220,9 @@ export function McpServersSectionBody({
           data-testid="mcp-servers-card-list"
         >
           {servers.map((server) => {
+            // A shared connection is managed in its project's settings, not
+            // on this computer, so its row opens nothing here. It has no
+            // action either, so even a compact row keeps its source and state.
             const shared = server.source === 'shared';
             const compactRow = compact && !shared;
             const authConnectLabel = mcpAuthConnectLabel(
@@ -223,6 +252,7 @@ export function McpServersSectionBody({
             const signInUrl = server.signInUrl;
             const proxyActive = server.canopyProxyEnabled === true;
             const proxyUpdating = proxyUpdatingKey === server.key;
+            // In the card, a status earns space only when it needs the user.
             const compactStatusInk =
               server.authStatus === 'error'
                 ? 'fg-destructive'
@@ -310,7 +340,7 @@ export function McpServersSectionBody({
                         active={proxyActive}
                         updating={proxyUpdating}
                         ariaLabel={`Use ${brandAppName} proxy for ${server.displayName}`}
-                        revealOnRowHover={compact}
+                        bordered={!compact}
                         heading={toggleHeading}
                         action={toggleAction}
                         logo={proxyLogo}
@@ -363,6 +393,7 @@ export function McpServersSectionBody({
                               ? 'Connecting…'
                               : 'Opening login…'
                           }
+                          // A static name would hide the busy label from screen readers.
                           aria-label={
                             connectLabel === 'Log in' &&
                             !isConnecting &&
@@ -432,6 +463,7 @@ export function McpServersSectionBody({
   );
 }
 
+/** The row's "source · context" line under its name. */
 function McpRowSecondaryLine({
   server,
 }: {
@@ -445,6 +477,7 @@ function McpRowSecondaryLine({
       </p>
     );
   }
+  // A name the person gave the account or configuration, often an email.
   return (
     <p className="truncate text-2xs fg-secondary">
       <span className={REPLAY_BLOCK_CLASS} title={text}>
@@ -458,7 +491,8 @@ interface ProxyToggleProps {
   readonly active: boolean;
   readonly updating: boolean;
   readonly ariaLabel: string;
-  readonly revealOnRowHover: boolean;
+  /** Draws the outline; the card's compact rows go without. */
+  readonly bordered: boolean;
   readonly heading: string;
   readonly action: string;
   readonly logo: ReactNode;
@@ -469,40 +503,37 @@ function ProxyToggle({
   active,
   updating,
   ariaLabel,
-  revealOnRowHover,
+  bordered,
   heading,
   action,
   logo,
   onToggle,
 }: ProxyToggleProps): JSX.Element {
   return (
-    <span
-      className={`inline-flex shrink-0 ${
-        revealOnRowHover && !active
-          ? 'opacity-0 focus-within:opacity-100 group-hover/mcp-row:opacity-100 group-focus-within/mcp-row:opacity-100 pointer-coarse:opacity-100'
-          : ''
-      }`}
-    >
-      <Tooltip label={heading} description={action}>
-        <Button
-          variant="ghost"
-          size="sm"
-          iconOnly
-          iconShape="nested"
-          quietWhenDisabled
-          onClick={onToggle}
-          disabled={updating}
-          aria-label={ariaLabel}
-          aria-pressed={active}
-          data-testid="mcp-servers-card-proxy-toggle"
-        >
-          {logo}
-        </Button>
-      </Tooltip>
-    </span>
+    <Tooltip label={heading} description={action}>
+      <ControlButton
+        onClick={onToggle}
+        disabled={updating}
+        aria-label={ariaLabel}
+        aria-pressed={active}
+        data-testid="mcp-servers-card-proxy-toggle"
+        presentation={
+          bordered
+            ? active
+              ? 'proxy-toggle-panel-on'
+              : 'proxy-toggle-panel-off'
+            : active
+              ? 'proxy-toggle-card-on'
+              : 'proxy-toggle-card-off'
+        }
+      >
+        {logo}
+      </ControlButton>
+    </Tooltip>
   );
 }
 
+/** The grouped box a row sits in, except in the compact list, which has none. */
 function BoxUnlessCompact({
   compact,
   children,

@@ -1,3 +1,4 @@
+/** Compatibility path: these helpers live in `@canopy/protocol/preferences`. */
 export {
   BROWSER_SEARCH_QUERY_PLACEHOLDER,
   DEFAULT_BROWSER_SEARCH_ENGINE_ID,

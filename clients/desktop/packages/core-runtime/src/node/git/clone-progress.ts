@@ -1,4 +1,5 @@
 import type { CoreCloneJobPhase as CloneJobPhase } from '@canopy/protocol/canopy-core';
+/** One parsed `git clone --progress` status line. */
 export interface GitCloneProgressUpdate {
   phase: Exclude<CloneJobPhase, 'starting' | 'finishing'>;
   percent: number | null;
@@ -19,12 +20,17 @@ const PHASE_LABELS: ReadonlyArray<{
   { label: 'Resolving deltas', phase: 'resolving' },
   { label: 'Updating files', phase: 'checkout' },
   { label: 'Checking out files', phase: 'checkout' },
+  // Git LFS smudging during checkout.
   { label: 'Filtering content', phase: 'checkout' },
 ];
 
 const PROGRESS_LINE_RE =
   /^(?:remote:\s+)?([A-Za-z ]+?):\s+(?:(\d{1,3})%\s+\((\d+)\/(\d+)\)|(\d+))(?:,\s+([\d.]+\s+[KMGT]?i?B)\s+\|\s+([\d.]+\s+[KMGT]?i?B\/s))?/;
 
+/**
+ * Parse one CR/LF-delimited line of `git clone --progress` stderr. Returns
+ * null for anything that is not a recognized phase update.
+ */
 export function parseGitCloneProgressLine(
   line: string,
 ): GitCloneProgressUpdate | null {

@@ -8,6 +8,10 @@ import {
   TextInput,
 } from '@canopy/ui-shared/components';
 
+// The request form's display parts, apart from its requests, so the digests
+// pages' loading skeletons draw the same heading, intro and fields.
+
+/** The form's heading and what a request covers and costs. */
 export function DigestRequestIntro({
   testIdPrefix,
 }: {
@@ -34,7 +38,9 @@ export interface DigestRequestFieldsProps {
   readonly testIdPrefix: string;
   readonly startDate: string;
   readonly endDate: string;
+  /** Today in UTC, the last day a range may end; `null` before hydration. */
   readonly maxDate: string | null;
+  /** The dates can't change: a request runs or there are no credits. */
   readonly locked: boolean;
   readonly canSubmit: boolean;
   readonly submitting: boolean;
@@ -43,6 +49,7 @@ export interface DigestRequestFieldsProps {
   readonly onSubmit: (event: FormEvent<HTMLFormElement>) => void;
 }
 
+/** The range's two dates and Request digest. */
 export function DigestRequestFields({
   testIdPrefix,
   startDate,
@@ -80,6 +87,8 @@ export function DigestRequestFields({
             type="date"
             required
             value={endDate}
+            // The browser enforces the same rule the route re-checks: no end
+            // past today, and never before the start.
             min={startDate || undefined}
             max={maxDate ?? undefined}
             disabled={locked}

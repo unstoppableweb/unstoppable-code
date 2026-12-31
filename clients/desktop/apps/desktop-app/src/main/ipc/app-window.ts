@@ -5,16 +5,15 @@ import { restoreStartupEnvironmentForRelaunch } from '@canopy/execution-engine/p
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { UnsavedCloseGuard } from '../lifecycle/unsaved-close-guard';
 import { lookUpSelection } from '../lib/look-up-selection';
-import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
-import { onIpcMessage, registerIpcHandler } from './register';
-import { requestAlignmentFeedback } from '../lib/alignment-feedback';
-import { desktopRunId, workspaceStartup } from '../lib/workspace-startup';
+import { registerIpcHandler } from './register';
+import { workspaceStartup } from '../lib/workspace-startup';
 
 export interface AppWindowUnsavedCloseOptions {
   guard: Pick<
     UnsavedCloseGuard,
     'setDirty' | 'isDirty' | 'handleShown' | 'handleDecision'
   >;
+  /** Only the main window's renderer reports dirty state and answers. */
   isMainWindowSender: (sender: WebContents) => boolean;
 }
 
@@ -59,6 +58,9 @@ export function registerAppWindowHandlers(
       return false;
     }
 
+    // With unsaved workflow edits the quit would ask, and a relaunch queued
+    // for a quit the user then cancels would fire on their next quit. Report
+    // restart unavailable instead; callers already ask for a manual restart.
     if (unsavedClose?.guard.isDirty()) {
       return false;
     }
@@ -82,17 +84,6 @@ export function registerAppWindowHandlers(
       );
     },
   );
-
-  onIpcMessage<[]>(IPC_CHANNELS.appWindowAlignmentFeedback, (event) => {
-    if (
-      hostPlatformOperatingSystem() !== 'darwin' ||
-      event.sender.isDestroyed() ||
-      event.senderFrame !== event.sender.mainFrame ||
-      event.sender !== webContents.getFocusedWebContents()
-    )
-      return;
-    requestAlignmentFeedback();
-  });
 
   registerIpcHandler<[], void>(IPC_CHANNELS.appStartupUnlocked, () => {
     onStartupUnlocked();
@@ -122,15 +113,7 @@ export function registerAppWindowHandlers(
     },
   );
 
-  registerIpcHandler<[], { composerRunId: string; serviceFailed: boolean }>(
-    IPC_CHANNELS.appWorkspaceStartupWait,
-    async () => {
-      await workspaceStartup.wait();
-      const { handoff } = getElectronDaemonHealth().getStatus();
-      return {
-        composerRunId: desktopRunId,
-        serviceFailed: handoff !== undefined,
-      };
-    },
+  registerIpcHandler<[], void>(IPC_CHANNELS.appWorkspaceStartupWait, () =>
+    workspaceStartup.wait(),
   );
 }

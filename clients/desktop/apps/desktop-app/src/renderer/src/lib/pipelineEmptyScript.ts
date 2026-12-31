@@ -3,6 +3,11 @@ import type { Pipeline } from '@canopy/execution-engine/types/pipeline';
 export const EMPTY_SCRIPT_MESSAGE =
   'A script step is empty. Enter its script before saving.';
 
+/**
+ * The first script step whose script is empty, which a save can't store:
+ * `normalizePipeline` takes a step with exactly one of a truthy `run` or a
+ * truthy `uses`, so an empty `run` is refused only with no `uses` beside it.
+ */
 export function firstEmptyScriptStep(
   pipeline: Pipeline | null,
 ): { readonly jobId: string; readonly stepIndex: number } | null {

@@ -30,7 +30,26 @@ import {
 } from './notifications-device-slots';
 import { PushNotificationsRow } from './push-preferences-section';
 
+/**
+ * `/account/notifications`: where notifications reach the viewer, what they
+ * are about, and the emails the product sends.
+ *
+ * - "Show notifications": the device's places (desktop: in the app and on
+ *   this computer, from the host's {@link useNotificationsDeviceSlots}),
+ *   then "On your phone", the account's push switch.
+ * - The device's own sections, such as "Notify me about".
+ * - "Email": the work digest, updates to installed items and artifacts
+ *   shared with the viewer.
+ *
+ * Each row loads its own value. Without a host provider (web) the page shows
+ * the account's rows only.
+ */
+// `account.notifications` page data is empty, so the page takes no props
+// (it still satisfies the registry's `SettingsPageProps` component type).
 export function NotificationsPage(): JSX.Element {
+  // The unsubscribe endpoint redirects here with `?digestUnsubscribed=1` after
+  // a confirmed opt-out. Without this the redirect landed on an unchanged page
+  // and the user got no acknowledgement that anything happened.
   const params = useSettingsSearchParams();
   const unsubscribed = params.get('digestUnsubscribed') === '1';
   const installUpdatesNotice = installUpdatesUnsubscribedNotice(
@@ -87,17 +106,28 @@ export function NotificationsPage(): JSX.Element {
   );
 }
 
+/**
+ * The emails the product sends: the work digest (while digests exist for
+ * this viewer), updates to installed items (when the host offers them) and
+ * artifacts shared with the viewer (once its read says the setting exists,
+ * or the read failed). Until every read has answered, one skeleton of the
+ * rows known to show (as the route skeleton draws them), so the rows arrive
+ * together; nothing while no row is known, and nothing once none shows.
+ */
 function EmailNotificationsSection(): JSX.Element | null {
   const digest = useDigestPreferences(ACCOUNT_DIGEST_OWNER);
   const installUpdates = useInstallUpdateEmailPreference();
   const artifactShare = useArtifactShareEmailPreference();
   const known = useKnownEmailRows();
+  // With the flag off the digest read answers 404 and its rows never show.
   const digestShown = digest.available && !digest.loading;
   const loading =
     (digest.available && digest.loading) ||
     (installUpdates.offered && installUpdates.state.kind === 'loading') ||
     artifactShare.loading;
   if (loading) {
+    // A row shows here once its read has said so, or when a signal known
+    // before the read says it will.
     const digestRows = digestShown || (digest.available && known.digest);
     if (!digestRows && !installUpdates.offered && !artifactShare.shown) {
       return null;

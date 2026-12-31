@@ -35,19 +35,31 @@ export interface ChatTarget {
   chatId: string;
 }
 
+/** The main owners App Advisor's sharing actions use (CAN-6003). */
 export interface AdvisorSharingActionHost {
+  /** The organization the window's sidebar scopes to, if one. */
   selectedOrganizationId(): string | undefined;
+  /**
+   * The organizations the signed-in account belongs to now, read from the
+   * account itself, not the organization-projects rollout's projection.
+   */
   memberOrganizationIds(): Promise<ReadonlySet<string>>;
+  /** Whether the tracked plan is in the named worktree. */
   planExists(
     projectId: string,
     worktreeId: string,
     planId: string,
   ): Promise<boolean>;
+  /** Whether the tracked plan carries a share (CAN-5904); false when missing. */
   planShared(
     projectId: string,
     worktreeId: string,
     planId: string,
   ): Promise<boolean>;
+  /**
+   * The chat's stored tab, `archived` when the chat is only in the
+   * worktree's archive, or null when the worktree has no such chat.
+   */
   readChat(target: ChatTarget): Promise<{
     kind?: string;
     sharedRun?: SharedRunMetadata;
@@ -64,7 +76,9 @@ export interface AdvisorSharingActionHost {
     updatedAt: string;
   }>;
   revokeAgentPublicShare(agentId: string): Promise<void>;
+  /** Tells an open window the agent's public link changed. */
   announceAgentsChanged(): void;
+  /** Asks a person in this chat; only a person's answer confirms. */
   confirmPublicShare(
     agentId: string,
   ): Promise<'confirmed' | 'declined' | 'no_person'>;
@@ -92,12 +106,14 @@ export interface AdvisorSharingActionHost {
       organizationId?: string;
     },
   ): Promise<ShareOperationResult<{ externalId?: string | null }>>;
+  /** Stops sharing the plan; the answered plan has no `share`. */
   unsharePlan(request: {
     projectId: string;
     worktreeId: string;
     planId: string;
   }): Promise<ShareOperationResult<{ id: string } | null>>;
   unshareRun(target: ChatTarget): Promise<{ unshared: boolean }>;
+  /** core.chat.update chat.patch_tab_settings {sharedRun} on this chat only. */
   setSharedRunMarker(
     target: ChatTarget,
     sharedRun: SharedRunMetadata | null,
@@ -127,6 +143,11 @@ function failure(
 const ORGANIZATION_SHARE_CONTEXT_MESSAGE =
   'Choose an organization from the context switcher above the account in the sidebar, or pass organizationId, to share with an organization.';
 
+/**
+ * The organization a share targets: an explicit id only when the account
+ * belongs to it now, otherwise the one the window's sidebar scopes to. A
+ * forged or former organization is refused before any hosted call.
+ */
 export async function resolveOrganization(
   action: { shareScope?: string; organizationId?: string },
   host: Pick<
@@ -156,6 +177,7 @@ export async function resolveOrganization(
       };
 }
 
+/** A hosted share's failure, retryable only when nothing was published. */
 export function shareFailure(
   result: Extract<ShareOperationResult<unknown>, { ok: false }>,
 ): Response {
@@ -183,6 +205,8 @@ async function run(
       return { ok: true, result: { agentId: action.agentId } };
     case 'agents.publish_public_share': {
       validateId(action.agentId, 'shared agent id');
+      // Anyone with the link can read a public share: only a person's
+      // confirmation publishes one.
       const confirmed = await host.confirmPublicShare(action.agentId);
       if (confirmed === 'no_person')
         return failure(
@@ -219,6 +243,7 @@ async function run(
     case 'plan.share': {
       const organization = await resolveOrganization(action, host);
       if ('response' in organization) return organization.response;
+      // Only a plan in the named worktree, as the window's Share shares.
       if (
         !(await host.planExists(
           action.projectId,
@@ -256,6 +281,7 @@ async function run(
       };
     }
     case 'plan.unshare': {
+      // Only a plan in the named worktree, as the window's Stop sharing.
       if (
         !(await host.planExists(
           action.projectId,
@@ -281,6 +307,7 @@ async function run(
         planId: action.planId,
       });
       if (!unshared.ok) return shareFailure(unshared);
+      // The plan was removed after the checks above, so nothing was unshared.
       if (unshared.value === null)
         return failure(
           'not_found',
@@ -296,6 +323,7 @@ async function run(
         worktreeId: action.worktreeId,
         chatId: action.chatId,
       };
+      // Only a chat of the named worktree, as the window's Share shares.
       const chat = await host.readChat(target);
       if (chat?.archived)
         return failure('invalid_target', ARCHIVED_CHAT_MESSAGE);
@@ -322,17 +350,22 @@ async function run(
         chatId: action.chatId,
       };
       const chat = await host.readChat(target);
+      // Its consent marker is in the archive, which core.chat.update cannot
+      // clear; a hosted delete alone would be undone on restore (CAN-6068).
       if (chat?.archived)
         return failure('invalid_target', ARCHIVED_CHAT_MESSAGE);
       if (!chat || chat.kind === 'file')
         return failure('not_found', `Chat ${action.chatId} was not found.`);
       const prior = chat.sharedRun;
+      // Clear the consent marker first, so a turn finishing meanwhile cannot
+      // share the run again while the hosted grant is deleted.
       await host.setSharedRunMarker(target, null);
       try {
         const result = await host.unshareRun(target);
         return { ok: true, result: { unshared: result.unshared } };
       } catch (error) {
         if (prior) {
+          // The run stays shared as it was.
           await host.setSharedRunMarker(target, prior).catch(() => undefined);
         }
         return failure(
@@ -344,6 +377,12 @@ async function run(
   }
 }
 
+/**
+ * App Advisor's sharing actions in Electron main (CAN-6003) on the hosted
+ * clients the window's handlers use: the organization from the window's
+ * sidebar or an explicit current membership; only plans and chats of the
+ * named worktree; a public agent link only after a person confirms.
+ */
 export async function dispatchAdvisorSharingAction(
   action: AdvisorSharingAction,
   host: AdvisorSharingActionHost,

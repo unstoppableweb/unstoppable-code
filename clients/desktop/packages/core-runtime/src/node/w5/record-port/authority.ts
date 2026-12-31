@@ -64,6 +64,21 @@ import {
 } from './contract';
 import { validateW5RecordCaptureResult } from './capture-result';
 
+/*
+ * The daemon side of the W5 record port (W6g, CAN-5498): the only place a
+ * target becomes a host path. It checks ownership as `daemon`, then runs the
+ * authoritative fingerprint preflight and the decision in the host's final
+ * decision queue, which every authority-routed writer on that host shares, so
+ * a racing routed write is a pre-decision conflict, never a recovery (E9).
+ * A keyed commit already decided replays despite a preflight conflict, as the
+ * log orders it. Receipt lookups and reservations (CAN-5506) reach the same
+ * host unqueued, as in-process, once ownership admits `daemon` for every W5
+ * record namespace. Reservation diagnostics are Electron's opaque payload (DQ-7
+ * reading (i)): this side parses them as JSON, schema-checks an update as the
+ * log does, and stores and returns them, but never resolves or projects a path
+ * in them.
+ */
+
 function receiptForCaller(
   receipt: CoreWorkspaceRecordsReceipt,
   caller?: CanopyCallerDescriptor,
@@ -77,8 +92,14 @@ function receiptForCaller(
 }
 
 export interface W5RecordAuthorityOptions {
+  /** The daemon's W5 host; its identity keys the shared decision queue. */
   readonly host: W5CommitLogHostPort;
+  /**
+   * The view one caller's commits go through. W5e supplies an attributed
+   * view (`port({ publishedBy })`); until then every caller uses `host`.
+   */
   readonly portFor?: (caller: CanopyCallerDescriptor) => W5CommitLogHostPort;
+  /** Direct reads for the preflight; defaults to Node reads. */
   readonly readFile?: (filePath: string) => Promise<W5FileRead>;
 }
 
@@ -139,6 +160,11 @@ const MESSAGES: Readonly<Record<CoreWorkspaceRecordsErrorCode, string>> = {
     'This operation is no longer reserved.',
 };
 
+/**
+ * A receipt or reservation is part of a W5 decision, so writing one needs the
+ * daemon admitted for every W5 record namespace: while they are legacy the
+ * daemon fails closed and writes nothing, as a commit does.
+ */
 const KEYED_WRITE_NAMESPACES: readonly GuardedStorageNamespace[] = [
   'workspace_index',
   'workspace_manifest',
@@ -280,6 +306,7 @@ function refusalWireError(
         'core.workspaceRecords.invalidState',
         {
           reason: error.reason,
+          // A reservation in the wrong state names its id and both states.
           ...jsonField(details, 'reservationId'),
           ...jsonField(details, 'expected'),
           ...jsonField(details, 'actual'),
@@ -290,6 +317,7 @@ function refusalWireError(
   }
 }
 
+/** Projects a failure onto the wire: typed codes, no host path or raw text. */
 export function toW5RecordWireError(
   error: unknown,
   root: string,
@@ -358,6 +386,7 @@ export function toW5RecordWireError(
       NEVER,
       error,
     );
+  // A worker or host failure: the decision may or may not have been made.
   return canopyInternalError('The W5 record port call failed.', error);
 }
 
@@ -381,6 +410,11 @@ function capturedResult(
   return wire;
 }
 
+/**
+ * A saved outcome, which crosses only as bounded JSON data. Rebuilt from its
+ * JSON first: the log stores JSON text, and a worker's structured clone can
+ * carry another realm's prototypes.
+ */
 function portableOutcome(outcome: unknown): CanopyJsonValue {
   let value: unknown;
   try {
@@ -396,6 +430,7 @@ function portableOutcome(outcome: unknown): CanopyJsonValue {
   return value;
 }
 
+/** Opaque diagnostics text, as the log stores it. */
 function diagnosticsText(diagnostics: unknown): string {
   return JSON.stringify(diagnostics ?? null);
 }
@@ -410,6 +445,11 @@ function parseDiagnostics(text: string): unknown {
   }
 }
 
+/**
+ * A lookup projected onto the wire. The authority's own apply diagnostics,
+ * which name its paths, cross as counts; reservation diagnostics cross as
+ * the opaque text their host stored.
+ */
 function receiptLookupResult(
   lookup: W5ReceiptLookup,
 ): CoreWorkspaceRecordsReceiptLookup {
@@ -426,6 +466,7 @@ function receiptLookupResult(
     case 'replay-expired':
       return { status: 'replay-expired', commitId: lookup.commitId };
     case 'commit-recovery-required': {
+      // As the log counts its launch report's details.
       const diagnostics = isRecord(lookup.diagnostics)
         ? lookup.diagnostics
         : {};
@@ -452,6 +493,12 @@ function receiptLookupResult(
   }
 }
 
+/**
+ * The preflight, unless a keyed request was already decided: the log replays
+ * that whatever the files hold now, as the in-process host does, and a retry
+ * after a lost response names the fingerprints its own decision replaced.
+ * Every other key state keeps the conflict, as the in-process store orders it.
+ */
 async function preflightUnlessDecided(
   host: W5CommitLogHostPort,
   readFile: (filePath: string) => Promise<W5FileRead>,
@@ -520,12 +567,16 @@ export function createW5RecordAuthority(
         }));
         const keyed =
           params.receipt !== undefined || params.reservationId !== undefined;
+        // Every record the decision names, revisions included, as the
+        // authority's own principal; the caller's is never trusted.
         const namespaces = new Set([
           ...params.files.map((file) => w5RecordNamespace(file.target)),
           ...params.advance.map(w5ResourceNamespace),
           ...(params.expectedRevisions ?? []).map((entry) =>
             w5ResourceNamespace(entry.resource),
           ),
+          // A keyed commit may name no record: it records only its receipt
+          // or completes its reservation, as in-process.
           ...(keyed ? KEYED_WRITE_NAMESPACES : []),
         ]);
         if (!namespaces.size)
@@ -548,6 +599,9 @@ export function createW5RecordAuthority(
           outcome: params.outcome,
         };
         const outcome = await runInW5CommitQueue(host, async () => {
+          // A failed earlier call can retire the worker with a decided change
+          // its replacement applies only at launch recovery; finish that
+          // before the preflight reads, as the in-process store does.
           await host.recoveryReport();
           await preflightUnlessDecided(host, readFile, request);
           return portFor(caller).commit(request);
@@ -597,6 +651,8 @@ export function createW5RecordAuthority(
             return { status: 'replay-expired', commitId: outcome.commitId };
         }
       }),
+    // Keyed admission and reservations are not queued, as in-process: the
+    // log orders them, and only final decisions share the queue.
     lookupReceipt: (receipt, caller) =>
       wire(async () =>
         receiptLookupResult(
@@ -650,6 +706,7 @@ export function createW5RecordAuthority(
         const diagnostics = workspaceCreationDiagnosticsSchema.safeParse(
           parseDiagnostics(text),
         );
+        // The log's own refusal of diagnostics it would not store.
         if (!diagnostics.success)
           throw new W5CommitRefusedError(
             'invalid-state',

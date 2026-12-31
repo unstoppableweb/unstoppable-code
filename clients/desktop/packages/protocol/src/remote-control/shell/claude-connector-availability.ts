@@ -1,3 +1,4 @@
+/** Value-free observation of the last real Claude process launch for a chat. */
 export type ClaudeConnectorAvailability = { launchId: string } & (
   | {
       status: 'suppressed';
@@ -11,6 +12,7 @@ export type ClaudeConnectorAvailability = { launchId: string } & (
   | {
       status: 'unknown';
       cause: 'unknown';
+      /** Actual child launch configuration; CLI settings may override it. */
       launchRoute?: 'account_proxy' | 'ai_credits' | 'organization_gateway';
     }
 );
@@ -18,6 +20,7 @@ export type ClaudeConnectorAvailability = { launchId: string } & (
 export const CLAUDE_CONNECTOR_AVAILABILITY_EVENT =
   'canopy_claude_connector_availability';
 
+/** Reconstruct only the allowlisted fields; never retain raw provider context. */
 export function readClaudeConnectorAvailability(
   value: unknown,
 ): ClaudeConnectorAvailability | undefined {

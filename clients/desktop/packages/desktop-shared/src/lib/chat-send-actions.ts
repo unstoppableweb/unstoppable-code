@@ -11,6 +11,7 @@ import {
   type NewInlineWatcher,
 } from '@canopy/agent-actions/families/projects/messages';
 
+// The schemas moved to the shared projects and bots action families.
 export {
   botsCreateTaskActionSchema,
   botsCreateTaskChatActionSchema,
@@ -33,6 +34,7 @@ export {
   type ProjectsSendMessageAction,
   type ProjectsSteerQueuedMessageAction,
 } from '@canopy/agent-actions/families/projects/messages';
+// The receipts moved to the shared projects family, for the web host too.
 export type {
   AcceptedInputReceipt,
   CreatedTaskChatReceipt,
@@ -53,6 +55,13 @@ export const CHAT_SEND_ACTION_TYPES = [
   'projects.send_message',
   'bots.send_message',
 ] as const;
+export type ChatSendActionType = (typeof CHAT_SEND_ACTION_TYPES)[number];
+
+export function isChatSendActionType(
+  value: unknown,
+): value is ChatSendActionType {
+  return value === 'projects.send_message' || value === 'bots.send_message';
+}
 
 export const chatSendActionSchema = z.discriminatedUnion('type', [
   projectsSendMessageActionSchema,
@@ -96,6 +105,17 @@ export const PROJECT_MESSAGE_CONTROL_ACTION_TYPES = [
   'projects.steer_queued_message',
   'projects.schedule_message',
 ] as const;
+export type ProjectMessageControlActionType =
+  (typeof PROJECT_MESSAGE_CONTROL_ACTION_TYPES)[number];
+
+export function isProjectMessageControlActionType(
+  value: unknown,
+): value is ProjectMessageControlActionType {
+  return (
+    value === 'projects.steer_queued_message' ||
+    value === 'projects.schedule_message'
+  );
+}
 
 export const projectMessageControlActionSchema = z.discriminatedUnion('type', [
   projectsSteerQueuedMessageActionSchema,
@@ -127,6 +147,7 @@ export {
   projectsSteerQueuedMessageJsonSchema,
 };
 
+/** A saved one-time schedule; `runAt` is the resolved instant. */
 export type ScheduledMessageReceipt = {
   address: ProjectChatAddress;
   automationId: string;
@@ -189,6 +210,7 @@ export {
   projectsCreateTaskJsonSchema,
 };
 
+// Receipt IDs share the actions' opaque public ID validation.
 const idSchema = z.string().min(1).max(512).regex(/\S/);
 
 const projectAddressSchema = z.strictObject({
@@ -229,6 +251,7 @@ export const acceptedInputReceiptSchema = z.union([
   }),
 ]);
 
+/** Typed refusals for agent sends at acceptance or delayed delivery. */
 export type AgentSendRefusalCode =
   | 'not_found'
   | 'agent_origin_unavailable'
@@ -240,17 +263,32 @@ export type AgentSendRefusalCode =
   | 'cowork_folder_missing'
   | 'target_not_ready'
   | 'unsupported_action'
+  /** The queued input cannot be steered now; it stays queued. */
   | 'missing_capability'
+  /** A root agent's message to a chat with broader tool approvals. */
   | 'authorization_conflict'
+  /** The approvals changed while the send was checked; retry it. */
   | 'stale_ui_state'
+  /** An inline watcher's background authorization refused it; nothing was sent. */
   | 'policy_blocked'
+  /** CAN-8174: the message's schedule would put a Bot past its schedule limit. */
   | 'quota_exceeded';
 
+/**
+ * Main-only: inline completion watchers reserved before a send dispatches,
+ * pre-bound to the input ID the send will use. Never a public schema.
+ */
 export type InlineChatWatcherReservationInput = TrustedChatWatcherRecipient & {
+  /**
+   * The arming runtime's declaration (CAN-10162 C4): rows carry a Bot mode
+   * stamp only for a declared chat turn or a Bot's chat. Never stored.
+   */
   chatTurn: boolean;
   createdByToolUseId?: string;
+  /** The resolved send target; entries become completion watches on it. */
   target: CanonicalChatAddress;
   entries: NewInlineWatcher[];
+  /** The send's pre-minted input ID; the reservation binds to it. */
   acceptedInputId: string;
   commandId: string;
 };
@@ -260,6 +298,7 @@ export type InlineChatWatcherReservation = {
   receipts: WatcherReceipt[];
 };
 
+/** Main-only watcher service port used by the send orchestration. */
 export interface InlineChatWatcherReservationPort {
   reserveInlineChatWatchers(
     input: InlineChatWatcherReservationInput,
@@ -267,9 +306,11 @@ export interface InlineChatWatcherReservationPort {
     | { ok: true; reservation: InlineChatWatcherReservation }
     | { ok: false; code: AgentSendRefusalCode; error: string }
   >;
+  /** Binds to the accepted input and releases any deferred matching terminal once. */
   confirmInlineChatWatchers(
     reservationId: string,
     acceptance: AgentSendAcceptanceFacts,
   ): Promise<WatcherReceipt[]>;
+  /** Cancels only rows this reservation created; inert if already confirmed. */
   cancelInlineChatWatchers(reservationId: string): Promise<void>;
 }

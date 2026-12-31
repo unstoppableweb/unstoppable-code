@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import type { SessionConfigOption } from '@agentclientprotocol/sdk/unstable';
+import type { SessionConfigOption } from '@agentclientprotocol/sdk';
 import { CursorModelAuthenticationError } from './model-discovery-error';
 import { getObservabilityService } from '../observability';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -7,8 +7,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { connectAcp, type AcpClient } from '@canopy/desktop-shared/node/acp';
-import { isCursorLoginRefusal } from '@canopy/desktop-shared/node/cursor/acp-failure';
-import { cursorStatusHidesExpiredLogin } from '@canopy/core-platform/cursor-credentials';
 import type { CursorModelEntry } from '@canopy/desktop-shared/types';
 import {
   CURSOR_MODEL_NAMES_METHOD,
@@ -16,23 +14,14 @@ import {
   cursorModelsFromAcp,
 } from '@canopy/execution-engine/lib/cursor-models';
 import { cursorModelConfigOptionsFromListing } from '@canopy/execution-engine/lib/cursor-thinking';
-import {
-  forgetCachedCursorAccount,
-  getCursorAccountGeneration,
-  getManagedCursorRuntime,
-} from './connection';
-import {
-  beginCursorSignInObservation,
-  isCursorSignInObservationCurrent,
-  peekCursorSignInRequired,
-  settleCursorSignIn,
-} from './sign-in-state';
+import { getManagedCursorRuntime } from './connection';
 import { cursorConnectionStatus } from './runtime-status';
 import {
   runCursorRuntimeCommand,
   stopCursorProcessGroup,
 } from '@canopy/desktop-shared/node/cursor/runtime-process';
 
+/** Catalog discovery never prompts, opens a repo, or runs a tool. */
 export async function discoverCursorModels(
   signal: AbortSignal,
 ): Promise<CursorModelEntry[]> {
@@ -46,11 +35,21 @@ export async function discoverCursorModels(
   };
   signal.addEventListener('abort', abort, { once: true });
   try {
+    // Discovery runs inside the managed profile Connect signed in to, with
+    // HOME swapped for a private overlay under the temp directory, the same
+    // layering chats and delegation use. A profile built from scratch here
+    // only worked on macOS, where the Keychain is reachable from any HOME;
+    // the CLI keeps its Windows sign-in in `%APPDATA%\Cursor\auth.json`, so a
+    // fresh APPDATA reported signed out and emptied the picker. The CLI's
+    // config and data directories are throwaway too: `session/new` writes a
+    // session record and per-project worker state under them, and those die
+    // with the temp directory instead of piling up in the shared profile.
     const managed = await getManagedCursorRuntime(signal, undefined, {
       homeOverlay: join(directory, 'home'),
       stateOverlay: join(directory, 'state'),
     });
     const env = managed.env;
+    // Never initiate interactive sign-in from the model picker.
     const status = await runCursorRuntimeCommand(
       managed.launch,
       ['status', '--format', 'json'],
@@ -80,8 +79,6 @@ export async function discoverCursorModels(
     ) {
       throw new Error('Reconnect Cursor in Settings to load models.');
     }
-    if (await cursorStatusHidesExpiredLogin(auth, env, signal))
-      throw new CursorModelAuthenticationError();
     signal.throwIfAborted();
     const child = spawn(
       managed.launch.command,
@@ -122,17 +119,12 @@ export async function discoverCursorModels(
         .getInitialization()
         .authMethods?.some((method) => method.id === 'cursor_login')
     ) {
-      await client
-        .authenticate({ methodId: 'cursor_login' }, signal)
-        .catch((error: unknown) => {
-          signal.throwIfAborted();
-          throw isCursorLoginRefusal(error)
-            ? new CursorModelAuthenticationError()
-            : error;
-        });
+      await client.authenticate({ methodId: 'cursor_login' }, signal);
     }
     const session = await client.newSession({ cwd: directory, mcpServers: [] });
     signal.throwIfAborted();
+    // The vendor listing supplies display names and per-model thinking options.
+    // Discovery still succeeds when an older runtime cannot answer it.
     let names = new Map<string, string>();
     let listing: Map<string, SessionConfigOption[]> | undefined;
     try {
@@ -145,6 +137,8 @@ export async function discoverCursorModels(
       names = cursorModelNamesFromAcp(response);
       listing = cursorModelConfigOptionsFromListing(response);
     } catch (error) {
+      // Unknown support hides the composer control. Record the failed vendor
+      // request so an absent effort control can be diagnosed.
       signal.throwIfAborted();
       getObservabilityService().recordAppDiagnostic({
         version: 1,
@@ -167,46 +161,22 @@ export async function discoverCursorModels(
 
 const CACHE_MS = 60_000;
 let revision = 0;
-let stops = 0;
-let loginRefusedRevision: number | undefined;
 let cached: { models: CursorModelEntry[]; expiresAt: number } | undefined;
 let pending:
   | { controller: AbortController; done: Promise<CursorModelEntry[]> }
   | undefined;
 
-class StaleCursorDiscovery extends Error {
-  constructor() {
-    super('Cursor model discovery stopped.');
-    this.name = 'StaleCursorDiscovery';
-  }
-}
-
+/** One bounded discovery process for all pickers; refresh on reopen after a minute. */
 export async function listCursorModels(): Promise<CursorModelEntry[]> {
-  const stopsBefore = stops;
-  try {
-    return await listCursorModelsOnce();
-  } catch (error) {
-    if (!(error instanceof StaleCursorDiscovery)) throw error;
-  }
-  if (stops !== stopsBefore) throw new Error('Cursor model discovery stopped.');
-  return listCursorModelsOnce();
-}
-
-async function listCursorModelsOnce(): Promise<CursorModelEntry[]> {
   const generation = revision;
   const status = await cursorConnectionStatus();
-  if (generation !== revision) {
-    if (loginRefusedRevision !== revision)
-      throw new Error('Cursor model discovery stopped.');
-    throw peekCursorSignInRequired()
-      ? new CursorModelAuthenticationError()
-      : new StaleCursorDiscovery();
-  }
+  if (generation !== revision)
+    throw new Error('Cursor model discovery stopped.');
   if (!(status.enabled && status.supported && status.installed)) {
     await invalidateCursorModels();
     return [];
   }
-  if (cached && Date.now() < cached.expiresAt && !peekCursorSignInRequired())
+  if (cached && Date.now() < cached.expiresAt)
     return structuredClone(cached.models);
   if (!pending) {
     const controller = new AbortController();
@@ -214,45 +184,11 @@ async function listCursorModelsOnce(): Promise<CursorModelEntry[]> {
       controller.signal,
       AbortSignal.timeout(45_000),
     ]);
-    const accountGeneration = getCursorAccountGeneration();
-    const observation = beginCursorSignInObservation();
-    const done = discoverCursorModels(signal).then(
-      (models) => {
-        signal.throwIfAborted();
-        if (!isCursorSignInObservationCurrent(observation))
-          throw new StaleCursorDiscovery();
-        cached = { models, expiresAt: Date.now() + CACHE_MS };
-        if (
-          accountGeneration === getCursorAccountGeneration() &&
-          settleCursorSignIn(observation, false)
-        )
-          forgetCachedCursorAccount(true);
-        return models;
-      },
-      (error: unknown) => {
-        const refusal =
-          controller.signal.reason instanceof CursorModelAuthenticationError
-            ? controller.signal.reason
-            : error instanceof CursorModelAuthenticationError
-              ? error
-              : undefined;
-        if (!refusal) throw error;
-        if (
-          refusal === error &&
-          !controller.signal.aborted &&
-          accountGeneration === getCursorAccountGeneration() &&
-          settleCursorSignIn(observation, true)
-        )
-          forgetCachedCursorAccount(false);
-        if (peekCursorSignInRequired()) cached = undefined;
-        if (
-          peekCursorSignInRequired() &&
-          accountGeneration === getCursorAccountGeneration()
-        )
-          throw refusal;
-        throw new StaleCursorDiscovery();
-      },
-    );
+    const done = discoverCursorModels(signal).then((models) => {
+      signal.throwIfAborted();
+      cached = { models, expiresAt: Date.now() + CACHE_MS };
+      return models;
+    });
     const operation = { controller, done };
     pending = operation;
     void done
@@ -261,26 +197,13 @@ async function listCursorModelsOnce(): Promise<CursorModelEntry[]> {
       })
       .catch(() => {});
   }
-  const operation = pending;
-  try {
-    return structuredClone(await operation.done);
-  } catch (error) {
-    if (error instanceof StaleCursorDiscovery && pending === operation)
-      pending = undefined;
-    throw error;
-  }
+  return structuredClone(await pending.done);
 }
 
-export async function invalidateCursorModels(
-  options: { loginRefused?: boolean } = {},
-): Promise<void> {
+export async function invalidateCursorModels(): Promise<void> {
   revision++;
-  if (!options.loginRefused) stops++;
   cached = undefined;
-  loginRefusedRevision = options.loginRefused ? revision : undefined;
   const operation = pending;
-  operation?.controller.abort(
-    options.loginRefused ? new CursorModelAuthenticationError() : undefined,
-  );
+  operation?.controller.abort();
   await operation?.done.catch(() => undefined);
 }

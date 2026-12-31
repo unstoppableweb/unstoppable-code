@@ -5,6 +5,7 @@ import {
   redactToolResultOutput,
 } from '@canopy/agent-transcript/lib/tool-call-input-redaction';
 
+/** Field-by-field equality matching desktop-shared's live frame comparator. */
 export function sameDelegationItem(
   left: AgentDelegationTranscriptItem | undefined,
   right: AgentDelegationTranscriptItem,
@@ -69,8 +70,14 @@ export const DELEGATION_STREAM_PREVIEW_LIMITS = Object.freeze({
   totalBytes: 1_048_576,
 });
 
+/**
+ * Streamed command output kept per command until it completes: the first
+ * and the latest characters, near a Claude Bash result's size, so verbose
+ * commands stay well inside the per-item and total transcript budgets.
+ */
 const COMMAND_OUTPUT_HEAD_CHARACTERS = 16_000;
 const COMMAND_OUTPUT_TAIL_CHARACTERS = 16_000;
+/** Commands buffered at once; output of any further one is not kept. */
 const COMMAND_OUTPUT_BUFFERS = 64;
 
 interface CommandOutputBuffer {
@@ -83,6 +90,7 @@ export interface DelegationTranscriptRecorderOptions {
   readonly now?: () => number;
 }
 
+/** Bounded cumulative items, stable native ids and first-observed chronology. No raw session/config payload escapes. */
 export class DelegationTranscriptRecorder {
   private readonly now: () => number;
 
@@ -139,6 +147,8 @@ export class DelegationTranscriptRecorder {
       return;
     }
     const item: AgentDelegationTranscriptItem = {
+      // Every recorded tool input is masked here, so the delegation log and
+      // its live events never carry a recognised credential (CAN-9834).
       ...(content.type === 'tool'
         ? { ...content, input: redactToolCallInput(content.input) }
         : content),
@@ -245,6 +255,9 @@ export class DelegationTranscriptRecorder {
         this.delta(id, 'text', string(delta.text));
       if (id && delta?.type === 'thinking_delta')
         this.delta(id, 'thinking', string(delta.thinking));
+      // A streaming tool input is not recorded: a partial input can end
+      // mid-credential, where masking cannot recognise it. The completed
+      // `assistant` event records the whole, masked input (CAN-9834).
     }
     if (
       (event.type === 'assistant' || event.type === 'user') &&
@@ -289,6 +302,8 @@ export class DelegationTranscriptRecorder {
           id,
           {
             ...prior,
+            // Text that repeats the call's input is masked as it is
+            // (CAN-9904).
             output: redactToolResultOutput(
               prior.toolName,
               output(block.content),
@@ -300,6 +315,7 @@ export class DelegationTranscriptRecorder {
     }
   }
 
+  /** Buffers a command's streamed output; the completed item may omit it. */
   private commandDelta(id: string, text: string): void {
     if (!id || !text || this.limitExceeded || this.completed.has(id)) return;
     let buffer = this.commandOutput.get(id);
@@ -369,6 +385,7 @@ export class DelegationTranscriptRecorder {
         complete,
       );
     if (item.type === 'commandExecution') {
+      // The completed item can omit output that only streamed as deltas.
       const streamed = complete ? this.takeCommandOutput(itemId) : '';
       this.update(
         itemId,
@@ -398,6 +415,8 @@ export class DelegationTranscriptRecorder {
         {
           type: 'tool',
           toolName: 'file_change',
+          // Match the native Codex transcript's file-edit summary. These are
+          // structured changes, not Claude text content blocks.
           input: (Array.isArray(item.changes) ? item.changes : [])
             .flatMap((value) => {
               const change = record(value);

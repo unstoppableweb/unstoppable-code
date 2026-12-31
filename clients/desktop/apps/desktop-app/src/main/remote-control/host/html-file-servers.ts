@@ -11,6 +11,24 @@ import {
   type AuthorizedFileRoots,
 } from '../../lib/authorized-file-open';
 
+/**
+ * Serves a paired computer's HTML file, with the assets beside it, to the
+ * controller that asked (CAN-8743; docs/remote-control-protocol.md "HTML
+ * files in a preview tab"). Each server is default-deny:
+ *
+ * - it listens on `127.0.0.1` only, on a port only its own controller's
+ *   tunnel may dial (`ownsPort`); every request must name its own random
+ *   `h-<hex>.localhost` host and start with its random token;
+ * - it answers GET and HEAD only, with no listings and no writes;
+ * - it serves regular files inside the clicked file's folder, by realpath,
+ *   whose extension is a web asset's, and no path segment starting with `.`;
+ * - its pages run at their own origin, `http://h-<hex>.localhost:<port>`, so
+ *   they can't read the host-only cookies or the storage of the preview's
+ *   other loopback servers, and their requests to them are cross-origin;
+ * - it closes when idle, and its owner closes it when preview ends.
+ */
+
+/** The only types served; any other extension is refused. */
 const CONTENT_TYPES: ReadonlyMap<string, string> = new Map([
   ['.html', 'text/html; charset=utf-8'],
   ['.htm', 'text/html; charset=utf-8'],
@@ -39,19 +57,34 @@ const HTML_EXTENSIONS = new Set(['.html', '.htm']);
 export const HTML_SERVER_IDLE_MS = 10 * 60 * 1000;
 export const HTML_SERVERS_PER_OWNER = 4;
 
+/** Whether a segment of `relative` starts with `.`; a Windows host uses `\`. */
 function hasHiddenSegment(relative: string): boolean {
   return relative.split(/[\\/]/).some((segment) => segment.startsWith('.'));
 }
 
+/**
+ * The content type a file inside the folder is served as, by its own path
+ * relative to the folder, or undefined to refuse it: a segment starting with
+ * `.` (dotfiles, `.git`) or a type outside the allow-list. Applied to the
+ * requested path and again to the path it resolves to, so a link with an
+ * allowed name can't serve a denied file.
+ */
 export function servedType(relative: string): string | undefined {
   if (hasHiddenSegment(relative)) return undefined;
   return CONTENT_TYPES.get(extname(relative).toLowerCase());
 }
 
+/** Whether `fileName` may be served as the page a server starts on. */
 export function isServableHtmlFile(fileName: string): boolean {
   return HTML_EXTENSIONS.has(extname(fileName).toLowerCase());
 }
 
+/**
+ * The file a request names, relative to the served folder, or null to
+ * refuse it: anything but `/<token>/<path>`, malformed or encoded
+ * separators, a backslash or NUL, an empty, `.` or `..` segment, or any
+ * segment starting with `.` (dotfiles, `.git`). Decoded exactly once.
+ */
 export function servedRelativePath(
   rawUrl: string,
   token: string,
@@ -84,11 +117,15 @@ export function servedRelativePath(
 export interface HtmlFileServerDeps {
   now(): number;
   maxBytes: number;
+  idleMs?: number;
+  /** Serves a regular file inside `roots`; the server's folder is its only root. */
+  openFile?: typeof openRegularFileForRead;
 }
 
 interface RunningServer {
   owner: string;
   folder: string;
+  /** `h-<hex>.localhost`: the page's own origin, and a second key. */
   hostname: string;
   token: string;
   port: number;
@@ -98,16 +135,24 @@ interface RunningServer {
 }
 
 export interface ServedHtmlFile {
+  /** `h-<hex>.localhost`, which the controller's preview dials as loopback. */
   host: string;
   port: number;
+  /** The page's path on that server, token included: `/<token>/<name>`. */
   path: string;
 }
 
+/** Every HTML file server on this computer, by owning session. */
 export class HtmlFileServers {
   private readonly servers = new Set<RunningServer>();
 
   constructor(private readonly deps: HtmlFileServerDeps) {}
 
+  /**
+   * Serves `file`'s folder for `owner` and returns the page's address.
+   * `file` must already be authorized, as a realpath inside `roots`; the
+   * folder is checked against `roots` again.
+   */
   async serve(
     owner: string,
     file: string,
@@ -115,16 +160,20 @@ export class HtmlFileServers {
   ): Promise<ServedHtmlFile> {
     if (!isServableHtmlFile(file))
       throw new Error('Only HTML files open in a preview tab.');
-    const opened = await openRegularFileForRead(file, roots);
+    const open = this.deps.openFile ?? openRegularFileForRead;
+    const opened = await open(file, roots);
     await opened.fileHandle.close();
+    // The file a link leads to must be an HTML file too.
     if (!isServableHtmlFile(opened.absolutePath))
       throw new Error('Only HTML files open in a preview tab.');
+    // The folder of the page's realpath, inside a root (roots are realpaths).
     const folder = dirname(opened.absolutePath);
     const within = roots.paths.filter(
       (root) => folder === root || folder.startsWith(`${root}${sep}`),
     );
     if (within.length === 0)
       throw new Error('Cannot serve a folder outside the project.');
+    // A hidden folder would be the server's root, out of the dotfile rule.
     if (within.some((root) => hasHiddenSegment(folder.slice(root.length))))
       throw new Error('Cannot serve a hidden folder.');
     const running =
@@ -138,17 +187,20 @@ export class HtmlFileServers {
     };
   }
 
+  /** Whether `port` is one of `owner`'s servers; the tunnel dials no other. */
   ownsPort(owner: string, port: number): boolean {
     for (const running of this.servers)
       if (running.owner === owner && running.port === port) return true;
     return false;
   }
 
+  /** Whether `port` is any HTML file server's, whoever owns it. */
   isServerPort(port: number): boolean {
     for (const running of this.servers) if (running.port === port) return true;
     return false;
   }
 
+  /** Closes every server `owner` started. */
   closeFor(owner: string): void {
     for (const running of Array.from(this.servers))
       if (running.owner === owner) this.close(running);
@@ -210,7 +262,7 @@ export class HtmlFileServers {
     if (running.idleTimer) clearTimeout(running.idleTimer);
     running.idleTimer = setTimeout(
       () => this.close(running),
-      HTML_SERVER_IDLE_MS,
+      this.deps.idleMs ?? HTML_SERVER_IDLE_MS,
     );
     running.idleTimer.unref?.();
   }
@@ -232,23 +284,27 @@ export class HtmlFileServers {
       response.end();
     };
     if (!this.servers.has(running)) return refuse(404);
+    // Only the server's own name: not 127.0.0.1, localhost or another host.
     if (request.headers.host !== `${running.hostname}:${String(running.port)}`)
       return refuse(404);
+    // Read-only: GET and HEAD are the server's only endpoints.
     const method = request.method;
     if (method !== 'GET' && method !== 'HEAD') return refuse(405);
     const relative = servedRelativePath(request.url ?? '', running.token);
     if (relative === null) return refuse(404);
     if (servedType(relative) === undefined) return refuse(404);
     this.touch(running);
+    const open = this.deps.openFile ?? openRegularFileForRead;
     let opened: Awaited<ReturnType<typeof openRegularFileForRead>>;
     try {
-      opened = await openRegularFileForRead(join(running.folder, relative), {
+      opened = await open(join(running.folder, relative), {
         paths: [running.folder],
       });
     } catch {
       return refuse(404);
     }
     try {
+      // The rules again, on the file the path resolved to inside the folder.
       const type = servedType(
         opened.absolutePath.slice(running.folder.length + 1),
       );

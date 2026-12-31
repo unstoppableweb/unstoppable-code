@@ -6,7 +6,6 @@ import {
   CORE_AGENT_DEFINITIONS_CALLER_GRANTS,
   CORE_AGENT_DEFINITIONS_OPERATIONS,
   createCoreAgentDefinitionsModule,
-  type AgentDefinitionsAccess,
   type CoreAgentDefinitionsModuleResult,
 } from '@canopy/core-runtime/node/agent/definitions';
 
@@ -15,19 +14,21 @@ export {
   CORE_AGENT_DEFINITIONS_OPERATIONS,
 };
 
+/**
+ * The daemon's `core.agentDefinitions.*` module and its single
+ * `AgentDefinitionsStore` instance over `<dataRoot>/agent-models.json`.
+ * Sharing this store instance with `core.agentSharing.*` guarantees a single
+ * serialized writer for `agent-models.json` across the entire daemon.
+ */
 export function createDaemonAgentDefinitions(options: {
   readonly dataRoot: string;
   readonly os: PlatformOperatingSystem;
   readonly brandId: string;
-  readonly access?: () => AgentDefinitionsAccess | undefined;
-  readonly onChange?: () => void;
 }): CoreAgentDefinitionsModuleResult {
   return createCoreAgentDefinitionsModule({
     dataRoot: options.dataRoot,
     os: options.os,
     brandInternalName: options.brandId,
-    ...(options.access ? { access: options.access } : {}),
-    ...(options.onChange ? { onChange: options.onChange } : {}),
   });
 }
 

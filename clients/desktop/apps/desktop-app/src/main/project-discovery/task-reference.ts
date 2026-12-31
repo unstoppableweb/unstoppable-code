@@ -7,6 +7,15 @@ import { isDiscoverableWorktree } from './chats-list';
 import { requireAuthorizedProject } from './owner-policy';
 import { readProjectWorktrees } from './sources';
 
+/**
+ * The task ID a reference to a code project's worktree names: its ID, name
+ * or UUID, matched against the project's discoverable worktrees. An exact ID
+ * returns at once; anything else is resolved only once the caller is
+ * authorized for the project. Cowork Work Entry IDs, unauthorized projects,
+ * misses and failed reads come back unchanged, so the boundary that runs next
+ * keeps its own refusal and error mapping, and nothing about the project is
+ * disclosed.
+ */
 export async function canonicalProjectTaskId(
   projectId: string,
   taskId: string,
@@ -29,15 +38,22 @@ export async function canonicalProjectTaskId(
     );
     return resolved.kind === 'match' ? worktreeIdOf(resolved.row) : taskId;
   } catch {
+    // Best effort: the boundary repeats these reads and reports their failure.
     return taskId;
   }
 }
 
+/** A worktree-valued field and the field naming its project. */
 export type WorktreeFieldPair = readonly [
   worktreeKey: string,
   projectKey: string,
 ];
 
+/**
+ * `value` with each listed worktree field canonicalized against its project
+ * field. Pairs whose fields are not both strings are skipped; the input
+ * object is returned when nothing changes.
+ */
 export async function canonicalWorktreeFields<T extends object>(
   value: T,
   pairs: readonly WorktreeFieldPair[],

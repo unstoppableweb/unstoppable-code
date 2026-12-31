@@ -17,6 +17,9 @@ import {
 } from '@canopy/ui-shared/components/settings/SettingsCard';
 import type { SettingsFailure } from '../errors';
 
+// The Delegation section's card, apart from the page so its loading skeleton
+// can draw it without loading the page.
+
 const ROW_LABEL_CLASS = 'text-s font-medium fg-primary';
 const ROW_DESCRIPTION_CLASS = 'text-s text-pretty fg-secondary';
 
@@ -35,6 +38,7 @@ const DEPTH_OPTIONS: readonly SettingsSelectOption[] = Array.from(
 
 export type DelegationField = 'maxDepth' | 'maxConcurrent';
 
+/** The Helper agents card: the two limits and their pickers. */
 export function DelegationCard({
   value,
   onChange,
@@ -44,6 +48,7 @@ export function DelegationCard({
   readonly value: AccountDelegationSettings;
   readonly onChange: (field: DelegationField, value: number) => void;
   readonly error: SettingsFailure | null;
+  /** The field whose save is running; both pickers wait for it. */
   readonly saving: DelegationField | null;
 }): JSX.Element {
   const concurrencyLabelId = useId();
@@ -51,6 +56,8 @@ export function DelegationCard({
   return (
     <SettingsCard
       title="Helper agents"
+      // Plain words for delegation: what a helper is, why there are limits,
+      // and when a change takes effect.
       subtitle="In a cloud chat, the agent can split a big task and hand parts to helper agents that work alongside it. These limits keep that in check. Changes apply the next time a helper starts. Chats that run on your computer have their own setting in the desktop app."
       testId="account-delegation-cloud-chats"
     >

@@ -41,6 +41,8 @@ const RECEIVING: AgentSentReceivingContext = {
 
 const OPENER: AgentSentSenderOpener = { canOpen: () => true, open: noop };
 
+// Seeded Bots for the `bot` sender kind (BOTS-10): a theme-colored icon, a
+// custom-colored emoji, the default Bot, and one ID the directory lacks.
 const RELEASE_BOT_ID = 'bot_01jbz3q8m2k4n6p8r0s2t4v6w8';
 const DOCS_BOT_ID = 'bot_01jbz3q8m2k4n6p8r0s2t4v6w9';
 const UNKNOWN_BOT_ID = 'bot_01jbz3q8m2k4n6p8r0s2t4v6wa';
@@ -152,6 +154,7 @@ const LIMIT_STATES: readonly {
   },
 ];
 
+/** The title row of a message another agent sent, and the lifetime notice. */
 export function AgentSentSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

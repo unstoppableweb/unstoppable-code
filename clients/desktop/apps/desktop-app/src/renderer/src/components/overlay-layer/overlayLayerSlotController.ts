@@ -13,7 +13,6 @@ import {
   subscribeBrowserOverlayTopology,
 } from '@/lib/browserNativeOverlay';
 import { BROWSER_VIEW_BOUNDS_INVALIDATED_EVENT } from '@/lib/browserViewBounds';
-import { publishComposerClearance } from '@/lib/composerClearance';
 import {
   isOverlayLayerAvailable,
   openOverlayLayer,
@@ -25,8 +24,13 @@ import {
 } from './overlayLayerBounds';
 
 const SWIPE_TRANSITION_MS = 450;
+// How long after an activation in the layer, while the layer keeps native
+// focus, a main-document focus move still counts as that activation's
+// handoff. Covers a dialog that waits on a lazy chunk or an account read
+// before it opens and focuses itself.
 const MAIN_FOCUS_HANDOFF_MS = 10_000;
 const MODAL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]';
+// A card playing its exit carries this until it unmounts.
 const LEAVING_SELECTOR = '[data-ending-style]';
 const OVERLAY_SHADOW_ATTRIBUTES = [
   'data-expanded',
@@ -45,6 +49,11 @@ interface OverlayRect {
   readonly height: number;
 }
 
+/**
+ * Owns the DOM-adoption and native-view lifecycle for one React portal. The
+ * content stays in the opener document until it has measured non-empty for a
+ * frame, then its one stable container is adopted into the transparent layer.
+ */
 export class OverlayLayerSlotController {
   private readonly mainWindow: Window & typeof globalThis;
   private readonly mainDocument: Document;
@@ -168,6 +177,9 @@ export class OverlayLayerSlotController {
     this.contentHeight = height;
 
     if (height <= 0) {
+      // The stack stops reserving room for a card as soon as it starts to
+      // leave. Moving the card to the main document then would cancel its
+      // exit and put it under the browser, so wait until it has unmounted.
       if (this.layer && this.hasAttributeInContent(LEAVING_SELECTOR)) {
         return;
       }
@@ -205,6 +217,7 @@ export class OverlayLayerSlotController {
       return;
     }
 
+    // Only while the slot holds something, so it keeps hearing every change.
     this.topologyUnsubscribe = subscribeBrowserOverlayTopology(
       this.onTopologyChange,
       { everyChange: () => true },
@@ -299,6 +312,10 @@ export class OverlayLayerSlotController {
       ? openOverlayLayer(this.slot)
       : null;
     if (!layer) {
+      // The content stays here over a native page: say so, so a page that
+      // expected it lifted (the docked Bot page) counts it as covering.
+      // Set once: the attribute is observed, and a same-value write would
+      // queue a record that schedules this evaluation again every frame.
       if (
         this.placeholder.getAttribute(OVERLAY_LAYER_UNLIFTABLE_ATTRIBUTE) !==
         'true'
@@ -315,21 +332,26 @@ export class OverlayLayerSlotController {
     this.beginLayering(layer);
   }
 
+  /**
+   * Whether the corner sits over a native page: a Browser page or the docked
+   * Orchestrator page. Left in this document over the docked page, a toast
+   * would cover it, so the dock would swap the live page for a still frame
+   * until the toast left, and the chat would take no input. A toast's first
+   * frame is still in this document, as over a Browser page; the dock leaves
+   * the corner out while a layer can lift it (`liftsOverNativePages`), so
+   * that frame never hides the page or takes its composer's focus.
+   */
   private intersectsNativePage(): boolean {
-    const pages = this.mainDocument.querySelectorAll<HTMLElement>(
-      NATIVE_PAGE_AREA_SELECTOR,
-    );
-    if (pages.length === 0) return false;
-
-    if (this.slot === 'notifications' && this.placement.startsWith('bottom')) {
-      publishComposerClearance(this.mainDocument);
-    }
     const placeholderRect = this.placeholder.getBoundingClientRect();
     if (placeholderRect.width <= 0 || placeholderRect.height <= 0) {
       return false;
     }
 
-    return Array.from(pages).some((pageArea) =>
+    return Array.from(
+      this.mainDocument.querySelectorAll<HTMLElement>(
+        NATIVE_PAGE_AREA_SELECTOR,
+      ),
+    ).some((pageArea) =>
       hasPositiveIntersection(
         placeholderRect,
         pageArea.getBoundingClientRect(),
@@ -347,6 +369,8 @@ export class OverlayLayerSlotController {
     const rect = this.placeholder.getBoundingClientRect();
     const bounds = this.calculateBounds(rect);
 
+    // Publish bounds before adopting the content so the transparent view is
+    // already raised and correctly clipped when the first child pixels move.
     this.setPlaceholderHeight(this.contentHeight);
     this.setPlaceholderMarker('false');
     this.applyPosition(rect, bounds);
@@ -362,6 +386,9 @@ export class OverlayLayerSlotController {
       return;
     }
 
+    // For bottom-anchored corners, changing this spacer height moves its top
+    // edge. Publish the new height before measuring so the native bounds cover
+    // the same layout that the moved stack will paint in this frame.
     this.setPlaceholderHeight(this.contentHeight);
     const rect = this.placeholder.getBoundingClientRect();
     const bounds = this.calculateBounds(rect);
@@ -370,6 +397,7 @@ export class OverlayLayerSlotController {
     this.scheduleBoundsUpdate(layer, bounds, this.calculateFollow());
   }
 
+  /** How the bounds just measured move with the window, for main. */
   private calculateFollow(): OverlayLayerFollow {
     return {
       viewport: {
@@ -466,6 +494,7 @@ export class OverlayLayerSlotController {
       if (this.contentHeight > 0) {
         this.scheduleEvaluation();
       } else if (!this.hasAttributeInContent(LEAVING_SELECTOR)) {
+        // The last leaving card has finished its exit and unmounted.
         this.onContentEmpty();
       }
     });
@@ -473,6 +502,7 @@ export class OverlayLayerSlotController {
     this.mutationObserver.observe(this.content, {
       attributes: true,
       attributeFilter: OVERLAY_SHADOW_ATTRIBUTES,
+      // Child removals report a leaving card unmounting.
       childList: true,
       subtree: true,
     });
@@ -567,10 +597,18 @@ export class OverlayLayerSlotController {
           ) {
             void layer.focus('main');
           }
-        } catch {}
+        } catch {
+          // A closed child window can become unreadable between focusout and
+          // this deferred check. Layer loss owns the fallback in that case.
+        }
       }, 0);
     };
 
+    // A control in the layer can open UI in the main document, such as a
+    // banner's dialog. Its focus trap moves the main document's focus, but no
+    // focus event fires there while the layer view has native focus, so
+    // keystrokes would keep going to the layer. Watch for that move after
+    // each activation and give the main view native focus.
     const onLayerClick = (): void => {
       this.watchMainFocusHandoff(layer);
     };
@@ -602,6 +640,8 @@ export class OverlayLayerSlotController {
     const deadline = this.mainWindow.performance.now() + MAIN_FOCUS_HANDOFF_MS;
     const check = (): void => {
       this.mainFocusHandoffFrame = null;
+      // Stop once the user has moved native focus out of the layer. A closed
+      // child window is unreadable; layer loss owns that case.
       if (
         this.layer !== layer ||
         layer.isLost() ||
@@ -633,6 +673,13 @@ export class OverlayLayerSlotController {
     this.mainFocusHandoffFrame = this.mainWindow.requestAnimationFrame(check);
   }
 
+  /**
+   * A dialog in the main document restores focus to the element focused there
+   * before it opened, which is not the layer control that opened it. When the
+   * dialog leaves the document, give the layer native focus again and focus
+   * that control, unless it is gone, the main window lost focus, or another
+   * dialog now holds focus.
+   */
   private returnFocusWhenDialogCloses(
     layer: OverlayLayer,
     dialog: Element,
@@ -713,6 +760,8 @@ export class OverlayLayerSlotController {
     this.cancelPendingShrink();
     this.cancelEvaluationFrame();
 
+    // Adopt back first; then restore ordinary-flow geometry before React can
+    // render another descendant into its stable opener-realm portal target.
     this.placeholder.appendChild(this.content);
     this.clearLayeredContentStyles();
     this.setPlaceholderMarker('true');
@@ -764,6 +813,9 @@ export class OverlayLayerSlotController {
         return;
       }
 
+      // A topology trigger can request re-layering in the same frame as this
+      // deferred hide. Decide at the frame boundary before hiding so a slot
+      // that is still needed can reuse its open layer without an IPC flash.
       if (
         this.contentHeight > 0 &&
         this.mainNonEmptyFramePassed &&

@@ -63,6 +63,16 @@ import {
 } from '../lib/daemon-mcp-curated-route';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/**
+ * Electron main's local Collection store on the daemon (CAN-9911 T02). The
+ * daemon is the store's one writer on macOS, Linux and Windows: every read,
+ * repair, save, delete, author link change and rollback is a call over main's
+ * proven peer. Main never writes or reads `<data>/collections` itself; its
+ * former direct readers read through here since CAN-10233. An
+ * unreachable or latched daemon, another data root spelling, or a daemon that
+ * does not offer an operation throws before anything is sent, with no
+ * in-process call; a write already sent is never replayed.
+ */
 export const DAEMON_COLLECTION_STORE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -74,6 +84,7 @@ const OP_DELETE = 'core.catalog.collection.delete' as const;
 
 const owner = new AbortController();
 
+/** The daemon's refusals keep the classes and words main's callers check. */
 function storeError(error: unknown): unknown {
   if (!(error instanceof CanopyOperationError)) return error;
   const { code } = error.payload;
@@ -86,10 +97,20 @@ function storeError(error: unknown): unknown {
     : error;
 }
 
+// A listing reads every row through here; the daemon admits a bounded number
+// of requests per connection, so main keeps at most this many in flight.
 const MAX_IN_FLIGHT = 32;
 let inFlight = 0;
 const waiting: Array<() => void> = [];
 
+/**
+ * One store call over main's proven peer. It throws before anything is sent
+ * when the daemon is not selected or latched, cannot be reached, serves
+ * another data root spelling or does not offer the operation; a call already
+ * sent is never replayed, and its answer is always awaited. `beforeSend` runs
+ * the caller's last checks once the session is ready, immediately before the
+ * call is sent.
+ */
 async function store<T>(
   operation: string,
   write: boolean,
@@ -145,6 +166,8 @@ async function store<T>(
           ? markUnreachable(error, 'connection_lost')
           : error;
       if (daemonUnreachableReason(wrapped) !== null)
+        // Sent, then the connection dropped: the outcome is unknown and the
+        // call is never replayed.
         throw new CanopyOperationError({
           kind: 'unavailable',
           message:
@@ -159,6 +182,8 @@ async function store<T>(
       throw wrapped;
     }
   } catch (error) {
+    // A write that reached the daemon may have changed the index before it
+    // failed; subscribers re-read. Reads and unsent calls never signal.
     if (write && sent) noteInventory(true);
     throw storeError(error);
   } finally {
@@ -167,6 +192,21 @@ async function store<T>(
   }
 }
 
+// CAN-9911 T02: the core daemon is the one writer of `<data>/collections`.
+// Every read, repair, legacy conversion, save, delete, author link change and
+// rollback below is a call to it (the daemon client above); this
+// module never reads or writes the store's files. It keeps what needs main:
+// the resource context and account snapshots, hosted share reads under main's
+// cloud credential, install receipts, shared item subscriptions and the
+// inventory signal. A write sends the revision its decisions were made on,
+// and the daemon refuses it under its own queue when the store moved since.
+// An unreachable daemon refuses every call before it is sent: there is no
+// in-process writer to fall back to.
+//
+// This queue orders main's own multi-step calls (read, authorize, write), as
+// the store lock always did; it holds no file. Network/import work should
+// capture a revision and finalize through a guarded save rather than
+// retaining it across installation.
 let collectionStoreTail: Promise<unknown> = Promise.resolve();
 const mutationContext = new AsyncLocalStorage<{
   snapshot?: string;
@@ -213,17 +253,28 @@ async function withCollectionStoreLock<T>(
   return result;
 }
 
+/** Tell subscribers when the daemon wrote the index (which the portal projects). */
 function noteInventory(inventoryChanged: boolean): void {
   if (!inventoryChanged) return;
+  // Subscribers must queue their own reads/repairs, not inherit this lease.
   mutationContext.exit(() => notifyDesktopInventoryChanged(['collections']));
 }
 
 export interface CollectionSaveGuard {
+  /** Required for a guarded replacement; a missing row is never recreated. */
   expectedRevision: string | undefined;
+  /** Revalidate the originating Portal session/project immediately before writes. */
   assertCurrent?: () => Promise<void>;
+  /** Check the complete stored response before any persistence effects. */
   validatePrepared?: (collection: CollectionConfig) => void;
+  /**
+   * Runs once the write is ready, just before it is sent to the daemon
+   * (CAN-4170 PR 4d); a rejection sends nothing.
+   */
   beforeRename?: () => Promise<void>;
+  /** Throws to stop before each hosted read and the write (CAN-4170 PR 4d). */
   checkpoint?: () => void;
+  /** Aborts each hosted read, also before it is sent (CAN-4170 PR 4d). */
   signal?: AbortSignal;
 }
 
@@ -242,6 +293,10 @@ function unexpectedAnswer(): Error {
   return new Error('Unexpected store answer.');
 }
 
+/**
+ * A per-row read that failed because the store is unreachable is an outage,
+ * not a missing or unauthorized row: the listing fails instead.
+ */
 function throwOutage(error: unknown): void {
   if (error instanceof CanopyOperationError) throw error;
 }
@@ -271,6 +326,7 @@ async function readCollectionConfigUnfiltered(
       return null;
     case 'failed':
       if (result.errno !== null)
+        // An I/O error, with its code for `isErrnoException` callers.
         throw Object.assign(new Error(result.message), { code: result.errno });
       if (result.errorName === 'SyntaxError')
         throw new SyntaxError(result.message);
@@ -289,10 +345,12 @@ async function readCollectionIndexUnfiltered(
   return result.index;
 }
 
+/** The index for listing; refused while the daemon's rebuild is incomplete. */
 async function readListedCollectionIndex(): Promise<CollectionIndexFile> {
   return withCollectionStoreLock(() => readCollectionIndexUnfiltered('listed'));
 }
 
+/** Config reads stay parallel; only missing-file legacy recovery queues. */
 async function readCollectionConfigWithRecovery(
   id: string,
 ): Promise<CollectionConfigFile | null> {
@@ -302,6 +360,9 @@ async function readCollectionConfigWithRecovery(
   );
 }
 
+/** Inventory for the background policy resolver, including legacy migration.
+ * The caller must authorize both the collection origin and its members before use.
+ */
 export async function readCollectionConfigForBackgroundAuthorization(
   id: string,
 ): Promise<CollectionConfigFile | null> {
@@ -313,6 +374,14 @@ export type BackgroundCollectionRead =
   | { status: 'missing' }
   | { status: 'unreadable' };
 
+/**
+ * One Collection for main's former direct readers (CAN-10233): MCP
+ * inventory, the pipeline plugin resolver, recommended plugins and
+ * installed-item status. An id the store can't name is missing, never sent;
+ * a config the daemon can't read is unreadable. A store outage throws,
+ * presented as the background service's outage (as the MCP server route's).
+ * The caller must authorize both the collection origin and its members.
+ */
 export async function readCollectionForBackgroundInventory(
   id: string,
 ): Promise<BackgroundCollectionRead> {
@@ -336,6 +405,11 @@ export async function readCollectionForBackgroundInventory(
   }
 }
 
+/**
+ * Read one Collection for an explicit installed-item status scope. Unlike the
+ * foreground reader, this never derives authorization from the selected
+ * sidebar context.
+ */
 export async function readCollectionConfigForContext(
   id: string,
   context: WorkspaceContext | null,
@@ -382,7 +456,9 @@ async function authorizeCollectionSource(
   verifyHash = false,
   context?: WorkspaceContext,
   validateCurrent?: () => Promise<void>,
+  /** Throws to stop before the hosted read (CAN-4170 PR 4d). */
   checkpoint?: () => void,
+  /** Aborts the hosted read, also before it is sent (CAN-4170 PR 4d). */
   signal?: AbortSignal,
 ): Promise<void> {
   if (source.fromPublicShare) {
@@ -455,6 +531,10 @@ function unregisterCollectionInstall(
   });
 }
 
+/**
+ * Every Collection installed from a share, across all contexts, for the
+ * one-time install subscription backfill. Reads provenance only.
+ */
 export async function listCollectionSharedSourcesForBackfill(): Promise<
   Array<{ id: string; sharedSource: CollectionSharedSource }>
 > {
@@ -464,9 +544,11 @@ export async function listCollectionSharedSourcesForBackfill(): Promise<
   const installs: Array<{ id: string; sharedSource: CollectionSharedSource }> =
     [];
   for (const entry of index.collections) {
+    // One unreadable Collection must not hide the others.
     const sharedSource = await readCollectionConfigWithRecovery(entry.id).then(
       (file) => file?.collection.sharedSource,
       (error: unknown) => {
+        // A store outage fails the backfill, which then runs again.
         throwOutage(error);
         return undefined;
       },
@@ -478,7 +560,9 @@ export async function listCollectionSharedSourcesForBackfill(): Promise<
 
 export async function readCollectionConfig(
   id: string,
+  /** Throws to stop before each hosted read (CAN-4170 PR 4d). */
   checkpoint?: () => void,
+  /** Aborts each hosted read, also before it is sent (CAN-4170 PR 4d). */
   signal?: AbortSignal,
 ): Promise<CollectionConfigFile | null> {
   if (!resourceContextEnabled()) return readCollectionConfigWithRecovery(id);
@@ -499,6 +583,7 @@ export async function readCollectionConfig(
       file.collection.sharedSource,
       undefined,
       undefined,
+      // Checked again just before the receipt it refreshes is written.
       checkpoint
         ? (): Promise<void> => {
             checkpoint();
@@ -513,6 +598,7 @@ export async function readCollectionConfig(
   return file;
 }
 
+/** Complete local snapshot for editing, duplication and removal; no network fetch. */
 export async function readLocalCollectionSnapshot(
   id: string,
   context?: WorkspaceContext,
@@ -529,6 +615,9 @@ export async function readLocalCollectionSnapshot(
   const binding = await classifyInstalledResourceBinding('collections', id);
   if (binding === 'installed' || !file?.collection.sharedSource)
     await assertLocalCollectionManagementContext(id, context);
+  // A source without a receipt cannot silently become local ownership when
+  // context enforcement is active. Foreground management repairs its receipt;
+  // explicit inventory reads authorize without mutating the selected context.
   if (
     resourceContextEnabled() &&
     binding === 'local' &&
@@ -578,6 +667,7 @@ function isUnreadableConfig(error: unknown): boolean {
   );
 }
 
+/** Read one Collection through the context-independent Personal sync view. */
 export async function readPersonalCollectionConfig(
   id: string,
 ): Promise<CollectionConfigFile | null> {
@@ -601,6 +691,7 @@ export async function readPersonalCollectionConfig(
   return file;
 }
 
+/** Read the Collection index through the Personal sync view. */
 export async function readPersonalCollectionIndex(): Promise<CollectionIndexFile> {
   const index = await readListedCollectionIndex();
   const allowed = await Promise.all(
@@ -614,6 +705,7 @@ export async function readPersonalCollectionIndex(): Promise<CollectionIndexFile
   };
 }
 
+/** Collection inventory for a caller-selected status scope. */
 export async function readCollectionIndexForContext(
   context?: WorkspaceContext | null,
 ): Promise<CollectionIndexFile> {
@@ -644,6 +736,8 @@ async function saveCollectionConfigUnlocked(
   guard?: CollectionSaveGuard,
   context?: WorkspaceContext,
 ): Promise<CollectionConfig> {
+  // Complete desktop snapshots also carry their read revision. Legacy callers
+  // that omit it retain their compatibility API; new editors must echo it.
   const mutationGuard: CollectionSaveGuard | undefined =
     guard ??
     (input.id && input.revision
@@ -675,6 +769,10 @@ async function saveCollectionConfigUnlocked(
   }
   const remote = input.remote ?? existing?.collection.remote;
   const sharedSource = input.sharedSource ?? existing?.collection.sharedSource;
+  // CAN-5239: set once, on the copy's first save. A re-save keeps a stored
+  // valid date; an unknown one (missing, null, not a date) stays absent, so no
+  // value the core contract rejects is written. A caller's date never wins;
+  // the daemon applies the same rule to what it stores.
   const storedCreatedAt = existing?.collection.createdAt;
   const createdAt = existing
     ? typeof storedCreatedAt === 'string' &&
@@ -771,6 +869,8 @@ async function saveCollectionConfigUnlocked(
       await assertResourceAccountSnapshot(accountSnapshot);
   }
 
+  // The daemon writes only while the stored config is still the one every
+  // decision above was made on, and restores both files if a write fails.
   const expectedRevision = existing?.collection.revision;
   const result = await store(
     OP_SAVE,
@@ -784,6 +884,10 @@ async function saveCollectionConfigUnlocked(
             ? { kind: 'absent' }
             : { kind: 'revision', revision: expectedRevision },
       }),
+    // The guard's last checks, once the daemon session is ready. Not again
+    // after the write: an update's guard rereads this Collection and would
+    // reject its own new revision. A cancellation after this is not sent to
+    // the daemon; the caller gets the daemon's answer.
     async () => {
       mutationGuard?.checkpoint?.();
       mutationGuard?.signal?.throwIfAborted();
@@ -795,6 +899,7 @@ async function saveCollectionConfigUnlocked(
   if (result.kind !== 'write') throw unexpectedAnswer();
   noteInventory(result.inventoryChanged);
 
+  // Only an install or update names its source; a local edit carries it over.
   if (input.sharedSource) {
     recordSharedItemInstall({
       kind: 'collection',
@@ -820,6 +925,8 @@ async function deleteCollectionConfigUnlocked(
   if (resourceContextEnabled()) await readLocalCollectionSnapshot(id, context);
   if (resourceContextEnabled() && context !== undefined)
     await readLocalCollectionSnapshot(id, context);
+  // The daemon reads the install source before the file goes (an unreadable
+  // file never blocks the delete) and refuses when the index is unreadable.
   const result = await store(
     OP_DELETE,
     true,
@@ -832,6 +939,7 @@ async function deleteCollectionConfigUnlocked(
             ? { kind: 'any' }
             : { kind: 'revision', revision: expectedRevision },
       }),
+    // The last checks, once the daemon session is ready.
     async () => {
       await assertMutationContext();
       await validateCurrent?.();
@@ -852,17 +960,20 @@ export function saveCollectionConfig(
   );
 }
 
+/** Save through an explicit admitted workspace scope, independent of the sidebar. */
 export function saveCollectionConfigForContext(
   input: Partial<CollectionConfig> & { name: string },
   context: WorkspaceContext,
+  onPrepared?: (collection: CollectionConfig) => void,
   guard?: CollectionSaveGuard,
 ): Promise<CollectionConfig> {
   return withCollectionStoreLock(
-    () => saveCollectionConfigUnlocked(input, undefined, guard, context),
+    () => saveCollectionConfigUnlocked(input, onPrepared, guard, context),
     context,
   );
 }
 
+/** Persist the author-side cloud link beside a local Collection. */
 export function writeCollectionRemoteMetadata(
   id: string,
   remote: ShareRemoteMetadata,
@@ -877,6 +988,7 @@ export function writeCollectionRemoteMetadata(
           id,
           remote: { ...remote },
         }),
+      // The context again once the daemon session is ready.
       assertMutationContext,
     );
     if (result.kind !== 'remoteSet') throw unexpectedAnswer();
@@ -885,6 +997,7 @@ export function writeCollectionRemoteMetadata(
   });
 }
 
+/** Clear every local Collection linked to the deleted cloud share. */
 export function clearCollectionRemoteMetadataByRemoteId(
   remoteId: string,
 ): Promise<number> {
@@ -907,6 +1020,8 @@ export function deleteCollectionConfig(
   guard?: Pick<CollectionSaveGuard, 'expectedRevision'>,
   validateCurrent?: () => Promise<void>,
 ): Promise<void> {
+  // A guarded delete is checked under the daemon's queue: a missing row is
+  // not_found, another revision (or none expected) a conflict.
   return withCollectionStoreLock(() =>
     deleteCollectionConfigUnlocked(
       id,
@@ -917,6 +1032,7 @@ export function deleteCollectionConfig(
   );
 }
 
+/** Delete through an explicit admitted workspace scope, independent of the sidebar. */
 export function deleteCollectionConfigForContext(
   id: string,
   context: WorkspaceContext,
@@ -934,6 +1050,12 @@ export type CollectionStoredBytesState =
   | { status: 'corrupt'; storedBytesHash: string }
   | { status: 'unreadable' };
 
+/**
+ * The local management read of a config's bytes. With resource context
+ * enforcement on it answers `unreadable` before reading anything: the hash
+ * delete is refused there, and a failed source authorization must not answer
+ * a digest.
+ */
 export async function readCollectionStoredBytesState(
   id: string,
 ): Promise<CollectionStoredBytesState> {
@@ -945,6 +1067,12 @@ export async function readCollectionStoredBytesState(
   return result.state;
 }
 
+/**
+ * Deletes a config that cannot be read, only while its bytes still have
+ * `storedBytesHash`. With resource context enforcement on, every delete reads
+ * the local snapshot first, which these bytes fail, so this one is `refused`
+ * as the others are.
+ */
 export function deleteCorruptCollectionConfig(
   id: string,
   storedBytesHash: string,
@@ -952,6 +1080,7 @@ export function deleteCorruptCollectionConfig(
   'deleted' | 'missing' | 'readable' | 'unreadable' | 'changed' | 'refused'
 > {
   return withCollectionStoreLock(async () => {
+    // Before any read, so a refused caller learns nothing about the bytes.
     if (resourceContextEnabled()) return 'refused';
     const result = await store(OP_DELETE, true, (session) =>
       session.instruction(OP_DELETE, { kind: 'corrupt', id, storedBytesHash }),
@@ -964,6 +1093,11 @@ export function deleteCorruptCollectionConfig(
   });
 }
 
+/**
+ * The install source a delete sent to the daemon unregisters once it deleted
+ * the Collection (CAN-9911 S-E1). Only bookkeeping: since the S-E2 cutover the
+ * daemon checks the resource context, and main checks nothing before the send.
+ */
 export async function readCollectionSharedSource(
   id: string,
 ): Promise<CollectionSharedSource | null> {
@@ -971,6 +1105,10 @@ export async function readCollectionSharedSource(
   return file?.collection.sharedSource ?? null;
 }
 
+/**
+ * After a delete the daemon was sent (CAN-9911 S-E1): subscribers re-read,
+ * and a deleted install's shared item subscription is dropped.
+ */
 export function noteCollectionEntryDeleteInDaemon(
   id: string,
   deletedSource: CollectionSharedSource | null | undefined,
@@ -979,15 +1117,19 @@ export function noteCollectionEntryDeleteInDaemon(
   unregisterCollectionInstall(id, deletedSource);
 }
 
+/** After an upsert the daemon was sent (CAN-9911 S-E2): subscribers re-read. */
 export function noteCollectionEntryWriteInDaemon(): void {
   noteInventory(true);
 }
 
+/** Only a main-owned aborted install may remove its exact local write. No cloud grant is needed. */
 export function rollbackNewCollectionInstall(
   expected: CollectionConfig,
   initial?: CollectionConfig,
 ): Promise<void> {
   return withCollectionStoreLock(async () => {
+    // Each write mints a new revision, so the stored revision names the
+    // write that made it (the stored key order can differ from `expected`).
     const ownRevisions = [
       expected.revision,
       initial?.id === expected.id ? initial.revision : undefined,
@@ -1014,6 +1156,10 @@ export function rollbackNewCollectionInstall(
         undefined,
       );
     }
+    // The collection is already indexed, so an edit can land during the
+    // awaits above. The daemon removes the file only while it is still this
+    // install's own write; a foreground read restores the receipt alias of a
+    // collection that is kept.
     const result = await store(OP_DELETE, true, (session) =>
       session.instruction(OP_DELETE, {
         kind: 'rollback',

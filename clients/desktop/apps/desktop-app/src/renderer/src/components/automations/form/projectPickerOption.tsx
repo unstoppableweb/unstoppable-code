@@ -3,6 +3,7 @@ import type { SearchableSelectOption } from '@/components/shared/SearchableSelec
 import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
 import type { useProjectsStore } from '@/stores/projectsStore';
 
+/** A project as a project picker lists it, with its icon and repo count. */
 export function projectPickerOption(
   project: ReturnType<typeof useProjectsStore.getState>['projects'][number],
 ): SearchableSelectOption {
@@ -17,6 +18,7 @@ export function projectPickerOption(
   return {
     id: project.id,
     label: displayName,
+    // A project's title is user-authored.
     maskInReplay: true,
     subtitle,
     badge: (

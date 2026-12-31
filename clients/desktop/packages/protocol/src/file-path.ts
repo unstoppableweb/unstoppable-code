@@ -1,3 +1,4 @@
+/** Lexical identity only; opening always goes through the host's scoped reader. */
 export function turnFilePath(value: unknown): string | undefined {
   if (
     typeof value !== 'string' ||

@@ -1,11 +1,5 @@
 import { DeferredPluginsControl } from '@canopy/ui-shared';
-import {
-  Checkbox,
-  DialogModal,
-  ErrorBanner,
-  Notice,
-  Stack,
-} from '@canopy/ui-shared/components';
+import { DialogModal, ErrorBanner, Notice } from '@canopy/ui-shared/components';
 import {
   type JSX,
   type RefObject,
@@ -23,7 +17,6 @@ import {
   type PluginSelectorInheritedDefaults,
   type PluginSelectorProviderScope,
 } from '../shared/PluginSelector';
-import { TURN_OFF_FOR_CHAT_LABEL } from '../shared/missingPicks';
 import { RecommendedPluginsSettingsPanel } from '../worktree/RecommendedPluginsSettingsPanel';
 import { mergeChatPluginSelections } from '@/lib/chatPluginSelections';
 import {
@@ -46,35 +39,63 @@ import {
   RecommendedConnectorsCueRow,
 } from '@canopy/ui-app/capability';
 import { useNavigationStore } from '@/stores/navigationStore';
-import {
-  REMOVE_FROM_NEW_CHATS_DESCRIPTION,
-  REMOVE_FROM_NEW_CHATS_LABEL,
-  useNewWorkflowChatPicks,
-} from './useNewWorkflowChatPicks';
 
 interface ChatPluginsModalProps {
   initial: ChatTabPluginSelections;
   restoreFocusRef?: RefObject<HTMLElement | null>;
+  /**
+   * `projectDefaults` is set when a recommendation applied in the modal
+   * replaced the project defaults the chat inherits; split the saved set
+   * against it instead of `inheritedDefaults.project`.
+   */
   onSave: (
     selections: ChatTabPluginSelections,
     deferredToolsAllowed: boolean,
     projectDefaults?: ChatTabPluginSelections,
   ) => void | Promise<void>;
   onClose: () => void;
+  /** Workspace context for the canopy.json recommendation panel. When all of
+   * projectId, worktreeId are present (and projectId is not the standalone
+   * sentinel), the modal includes the "Recommended from canopy.json" panel
+   * keyed to the current branch's worktree. */
   projectId?: string;
   worktreeId?: string;
   repoId?: string;
+  /**
+   * Effective provider type for the chat tab. Used by the picker to gate
+   * provider-incompatible plugins (e.g. Codex-only plugins are disabled in a
+   * Claude-scoped picker). `undefined` is treated as `'mixed'`.
+   */
   effectiveProviderType?: AgentProviderType;
+  /**
+   * Skills forced on for this surface that the user cannot remove. Forwarded to
+   * the {@link PluginSelector} so matching rows render checked + disabled. Used
+   * by the embedded pipeline-editor chat drawer for its required skill.
+   */
   lockedSkillRefs?: { sourceId: string; skillName: string }[];
+  /** Plugin selections inherited from the selected Agent model. */
   lockedSelections?: ChatTabPluginSelections;
+  /**
+   * Default layers this chat inherits. Matching rows get a "Project default"
+   * or "Global default" badge and stay toggleable.
+   */
   inheritedDefaults?: PluginSelectorInheritedDefaults;
+  /** Show the per-chat deferred-tools permission on supported chat surfaces. */
+  /**
+   * Recommendations the chat's effective selections don't turn on, from its
+   * composer (CAN-8460 phase 05a): the picker opens with a row naming them.
+   */
   recommendedOff?: number;
   showDeferredToolsToggle?: boolean;
+  /** Missing values remain allowed for backward compatibility. */
   deferredToolsAllowed?: boolean;
+  /** Document of a popped-out composer; defaults to the main window. */
   ownerDocument?: Document;
+  /**
+   * The workspace's organization layer (CAN-6237): its skills are listed,
+   * and a save keeps the owner of every organization item it holds.
+   */
   organization?: OrganizationLayerView;
-  offerNewChatRemoval?: boolean;
-  notFoundRemoveLabel?: string;
 }
 
 function mapEffectiveProviderToScope(
@@ -111,6 +132,11 @@ function selectionsFingerprint(selections: ChatTabPluginSelections): string {
   });
 }
 
+/**
+ * The picker rebuilds selections from its checkboxes, which carry no MCP
+ * sign-in routes. Keep the routes the chat already accepted, including those
+ * of unchecked plugins: a route stays until it is changed in MCP settings.
+ */
 function withAcceptedAuthRoutes(
   saved: ChatTabPluginSelections,
   initial: ChatTabPluginSelections,
@@ -144,10 +170,7 @@ export function ChatPluginsModal({
   deferredToolsAllowed = true,
   ownerDocument,
   organization,
-  offerNewChatRemoval = false,
-  notFoundRemoveLabel = TURN_OFF_FOR_CHAT_LABEL,
 }: ChatPluginsModalProps): JSX.Element {
-  const newChats = useNewWorkflowChatPicks(offerNewChatRemoval);
   const pickerInitial = lockedSelections
     ? mergeChatPluginSelections(
         normalizePluginSelections(initial),
@@ -171,6 +194,9 @@ export function ChatPluginsModal({
   const providerScope = mapEffectiveProviderToScope(effectiveProviderType);
   const initialKey = `${providerScope}\u0000${selectionsFingerprint(pickerInitial)}`;
   const previousInitialKeyRef = useRef(initialKey);
+  // What the draft started from, and whether a save ran since: a host that
+  // refuses it shows the chat anew, and the person's edits move onto it
+  // (CAN-9977). A save that lands closes the modal.
   const baselineRef = useRef(pickerInitial);
   const rebaseOnChangeRef = useRef(false);
   const [changedNotice, setChangedNotice] = useState(false);
@@ -200,6 +226,8 @@ export function ChatPluginsModal({
       setSelections(pickerInitial);
       return;
     }
+    // What the person checked and unchecked since the draft started, applied
+    // to the selection as it now is.
     const draft = sanitizedSelections ?? selections;
     setSelections(
       unionPluginSelections(
@@ -227,6 +255,8 @@ export function ChatPluginsModal({
     setSaveError(null);
     setChangedNotice(false);
     rebaseOnChangeRef.current = true;
+    // The picker keys rows by identity, so owners come back from
+    // what it showed and the organization layer (CAN-6235).
     const saved = withSelectionOwnersRestored(
       withAcceptedAuthRoutes(sanitizedSelections ?? selections, initial),
       {
@@ -234,14 +264,15 @@ export function ChatPluginsModal({
         ...(organization ? { organization } : {}),
       },
     );
-    void Promise.resolve(newChats.saveBefore(saved))
-      .then(() =>
-        appliedProjectDefaults
-          ? onSave(saved, allowDeferredTools, appliedProjectDefaults)
-          : onSave(saved, allowDeferredTools),
-      )
+    void Promise.resolve(
+      appliedProjectDefaults
+        ? onSave(saved, allowDeferredTools, appliedProjectDefaults)
+        : onSave(saved, allowDeferredTools),
+    )
       .catch((error: unknown) => {
         if (error instanceof PluginsPickerDefaultsChangedError) {
+          // The host froze the stored defaults again: the modal shows them,
+          // not the ones a recommendation applied here.
           setAppliedProjectDefaults(null);
           setChangedNotice(true);
           return;
@@ -254,6 +285,10 @@ export function ChatPluginsModal({
 
   const showRecommended = Boolean(projectId && worktreeId);
 
+  // DialogModal portals into `ownerDocument` (a popped-out composer's
+  // window), so a transformed host, such as the Home composer shell, cannot
+  // trap the overlay in its stacking context under later page content. It
+  // listens for Escape there too, and stays open while a save runs.
   return (
     <DialogModal
       onClose={onClose}
@@ -297,6 +332,8 @@ export function ChatPluginsModal({
           />
         </div>
       )}
+      {/* The card records; `PluginSelector`'s table blocks its capability
+          rows. */}
       {showRecommended && projectId && (
         <div className="max-h-[40vh] shrink-0 overflow-y-auto px-6 pt-3">
           <RecommendedPluginsSettingsPanel
@@ -312,6 +349,9 @@ export function ChatPluginsModal({
                 );
                 return;
               }
+              // The chat inherits project defaults, so a new default shows
+              // as inherited and checked instead of joining the chat's own
+              // selection. Defaults the chat turned off stay off.
               const previousDefaults =
                 appliedProjectDefaults ?? inheritedDefaults.project;
               const added = previousDefaults
@@ -326,6 +366,8 @@ export function ChatPluginsModal({
         </div>
       )}
 
+      {/* min-h-0 + flex keep PluginSelector height-constrained so its
+        internal table scrolls instead of overflowing the 80vh dialog */}
       <div
         data-testid="plugin-picker-region"
         className={`flex min-h-0 flex-1 flex-col${saving ? ' pointer-events-none opacity-60' : ''}`}
@@ -339,30 +381,8 @@ export function ChatPluginsModal({
           lockedSelections={lockedSelections}
           inheritedDefaults={pickerInheritedDefaults}
           {...(organization ? { organizationItems: organization.items } : {})}
-          notFoundRemoveLabel={notFoundRemoveLabel}
-          onMissingPicks={newChats.noteMissing}
         />
       </div>
-
-      {newChats.offered(sanitizedSelections ?? selections) && (
-        <div className="flex shrink-0 items-start gap-2 px-6 py-3">
-          <Checkbox
-            checked={newChats.alsoRemove}
-            disabled={saving}
-            onChange={(event) => newChats.setAlsoRemove(event.target.checked)}
-            className="mt-0.5"
-            aria-label={REMOVE_FROM_NEW_CHATS_LABEL}
-          />
-          <Stack gap="tight" className="min-w-0 flex-1">
-            <span className="text-m fg-primary">
-              {REMOVE_FROM_NEW_CHATS_LABEL}
-            </span>
-            <span className="text-xs fg-secondary">
-              {REMOVE_FROM_NEW_CHATS_DESCRIPTION}
-            </span>
-          </Stack>
-        </div>
-      )}
 
       {saveError && (
         <div className="shrink-0 px-6 pb-3">

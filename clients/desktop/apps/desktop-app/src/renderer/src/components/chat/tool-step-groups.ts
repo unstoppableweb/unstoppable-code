@@ -1,3 +1,7 @@
+/**
+ * Transcript segmentation for the graduated chat presentation: shared step
+ * roles split work from replies, and each run describes its completed work.
+ */
 import {
   canGroupStepMessage,
   describeCleanRun,
@@ -28,23 +32,38 @@ import { rendersNothing } from './work-card-stack';
 type ToolUseBlock = Extract<DisplayBlock, { type: 'tool_use' }>;
 type ThinkingBlock = Extract<DisplayBlock, { type: 'thinking' }>;
 export type ToolStepBlock = ToolUseBlock | ThinkingBlock;
+/**
+ * Tool calls the chat keeps on their own row by state the block does not
+ * carry: a Bot proposal that waits for an answer (CAN-8163,
+ * `bot-proposal-rows.ts`). Absent, roles are the block's alone.
+ */
 export type KeepsOwnRow = (block: ToolUseBlock) => boolean;
 
+/** Tools that render as something other than a plain tool row. */
 const STANDALONE_TOOL_NAMES: ReadonlySet<string> = new Set([
   'ExitPlanMode',
   'EnterPlanMode',
   'Skill',
 ]);
 
+/**
+ * A message split at a reply keeps its id for search and block origins.
+ * Each piece gets its own render key.
+ */
 export interface StepPiece {
+  /** The transcript message the row's blocks belong to. */
   source: DisplayMessage;
+  /** Unique among a turn's rows, and stable while the message grows. */
   key: string;
+  /** False when later blocks of `source` show in another row. */
   endsSource: boolean;
+  /** Offset into the original message for stable block keys. */
   blockOffset: number;
 }
 
 const stepPieces = new WeakMap<DisplayMessage, StepPiece>();
 
+/** The row's source; a message that was not split is its own. */
 export function stepPieceOf(message: DisplayMessage): StepPiece {
   return (
     stepPieces.get(message) ?? {
@@ -56,6 +75,7 @@ export function stepPieceOf(message: DisplayMessage): StepPiece {
   );
 }
 
+/** Thinking counts as a step once it has text; an empty shell does not. */
 function isThinkingStep(block: DisplayBlock): block is ThinkingBlock {
   return block.type === 'thinking' && block.text.trim().length > 0;
 }
@@ -73,6 +93,18 @@ function stepsOf(messages: readonly DisplayMessage[]): DisplayBlock[] {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Clean chat look: every step between two replies is one line
+// ---------------------------------------------------------------------------
+
+/**
+ * What a block is to the clean chat look (see `groupCleanSteps`). A step is
+ * work: a tool call (failed ones too), a thought, a helper agent, a question
+ * still waiting for its answer. A break is something the person reads or
+ * acts on: a reply, an answered question, a plan, a visual, an app notice, a
+ * sign-in recovery, a tool call `keepsOwnRow` keeps (an open Bot proposal,
+ * a Bot's Decided row).
+ */
 export function cleanBlockRole(
   block: DisplayBlock,
   keepsOwnRow?: KeepsOwnRow,
@@ -105,11 +137,15 @@ export function cleanBlockRole(
       ) {
         return 'break';
       }
+      // A sign-in recovery card (structured, or read from an older MCP
+      // error's text) stays in view on its own row.
       if (
         readToolAuthRecoveryFailures(block.toolName, block.result).length > 0
       ) {
         return 'break';
       }
+      // A Bot proposal card that waits for an answer stays in view too, and
+      // so does a Bot's Decided row.
       if (keepsOwnRow?.(block) === true) return 'break';
       if (isAskUserQuestionToolName(block.toolName)) {
         return isAnsweredQuestion(block) ? 'break' : 'step';
@@ -121,6 +157,7 @@ export function cleanBlockRole(
   }
 }
 
+/** An AskUserQuestion call with answers to show (its answer card). */
 function isAnsweredQuestion(block: ToolUseBlock): boolean {
   if (!block.result || block.result.isError) return false;
   return (
@@ -147,16 +184,26 @@ const cleanSplitMessages = new WeakMap<
   { keepsOwnRow: KeepsOwnRow | undefined; pieces: DisplayMessage[] }
 >();
 
+/**
+ * Splits a message with replies between its steps (a Claude event's content
+ * array, an OpenCode patch stream) at block boundaries, so its steps can
+ * join the runs around them. Pieces keep the message's id through
+ * `stepPieceOf`.
+ */
 function splitAtBreaks(
   message: DisplayMessage,
   keepsOwnRow?: KeepsOwnRow,
 ): DisplayMessage[] {
   if (message.role !== 'assistant') return [message];
+  // A new rule (a proposal card read its record) can move a break.
   const cached = cleanSplitMessages.get(message);
   if (cached !== undefined && cached.keepsOwnRow === keepsOwnRow)
     return cached.pieces;
   const isBreak = (block: DisplayBlock): boolean =>
     cleanBlockRole(block, keepsOwnRow) === 'break';
+  // A block that renders nothing (blank text, an empty thought) stays in the
+  // piece before it, so it never splits one row in two: two work cards with
+  // only blank text between them stack as they do outside a turn (CAN-9092).
   const starts: number[] = [];
   let pieceIsBreak = false;
   message.blocks.forEach((block, index) => {
@@ -190,11 +237,17 @@ export type CleanStepSegment =
   | { kind: 'message'; message: DisplayMessage }
   | {
       kind: 'steps';
+      /** Stable while the run grows: the render key of its first row. */
       key: string;
       messages: readonly DisplayMessage[];
+      /** Keep helpers in order so their approvals compete with later calls. */
       steps: DisplayBlock[];
     };
 
+/**
+ * The clean chat look's turn: replies and other breaks as they are, and
+ * every run of steps between them as one segment, however short.
+ */
 export function segmentCleanSteps(
   messages: readonly DisplayMessage[],
   keepsOwnRow?: KeepsOwnRow,
@@ -215,6 +268,14 @@ export function segmentCleanSteps(
   );
 }
 
+/**
+ * What a clean run did, counted: "Ran 4 commands, read 2 files", and how
+ * many of its steps failed, were blocked or were interrupted. A recognized
+ * approval denial is blocked, not failed, read the same way the tool card
+ * reads it. Interruption metadata outranks the error flag, and a call
+ * without a result is interrupted only with `evidence` that its turn settled
+ * with every result loaded, the same rule the turn's outcome counts use.
+ */
 export function describeCleanSteps(
   segment: Extract<CleanStepSegment, { kind: 'steps' }>,
   scope?: ToolDisplayScope,
@@ -251,6 +312,7 @@ export function describeCleanSteps(
       ) {
         steps.push({
           kind: 'agent',
+          // Codex helpers fail through their status, not a result.
           ...(block.type === 'codex_agent'
             ? { failed: codexAgentState(block).error }
             : toolStepOutcome(
@@ -270,6 +332,10 @@ export function describeCleanSteps(
   return { ...summary, firstKind: kind };
 }
 
+/**
+ * Whether a tool call failed, was blocked before it ran, or was interrupted,
+ * at most one of them.
+ */
 function toolStepOutcome(
   result: ToolUseBlock['result'],
   evidence?: TurnOutcomeEvidence,
@@ -315,6 +381,7 @@ function stepKindOfBlock(
       });
 }
 
+/** Each counted step of a finished turn and the kind it reads as. */
 export const TURN_COUNT_KINDS: Record<
   Exclude<keyof TurnSummaryCounts, 'messages'>,
   StepKind
@@ -324,6 +391,8 @@ export const TURN_COUNT_KINDS: Record<
   read: 'read',
   readLines: 'read',
   writeEdit: 'edit',
+  // The plan comment tools (RespondToComment and friends), not a written
+  // plan: the run line counts them as tools too.
   plan: 'other',
   fileEdit: 'edit',
   fileAdd: 'edit',
@@ -331,6 +400,7 @@ export const TURN_COUNT_KINDS: Record<
   search: 'search',
   grep: 'search',
   web: 'web',
+  // Helper agents and workflows read as agents, as the run line counts them.
   agent: 'agent',
   workflow: 'agent',
   tasks: 'tasks',
@@ -351,6 +421,7 @@ export const TURN_COUNT_KINDS: Record<
   other: 'other',
 };
 
+/** The summary chips' order; a test keeps it covering every counted key. */
 export const TURN_COUNT_ORDER: readonly Exclude<
   keyof TurnSummaryCounts,
   'messages'
@@ -387,6 +458,10 @@ export const TURN_COUNT_ORDER: readonly Exclude<
   'other',
 ];
 
+/**
+ * A finished turn's steps by kind, in the order its summary chips list them,
+ * for the clean chat look's plain-words row. Messages are not steps.
+ */
 export function turnStepCounts(
   counts: TurnSummaryCounts,
 ): [StepKind, number][] {

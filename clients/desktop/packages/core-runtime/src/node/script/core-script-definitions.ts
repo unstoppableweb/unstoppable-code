@@ -22,10 +22,20 @@ import {
 
 export type { CoreScriptLocalChange } from './definitions';
 
+/**
+ * The host reads script sources with the precedence in `./definitions` and
+ * applies changes through the existing W5 settings command; core never writes
+ * a script source itself.
+ */
 export interface CoreScriptDefinitionsHost {
   resolve(target: CoreScriptTarget): Promise<ResolvedScriptMap>;
   readLocal(target: CoreScriptTarget): Promise<ScriptSourceMap | undefined>;
+  /**
+   * The revision a change to the target's own settings checks, when the host
+   * keeps one.
+   */
   localRevision(target: CoreScriptTarget): Promise<number | undefined>;
+  /** One script's resolution and every layer that defines it, in one read. */
   inspect(
     target: CoreScriptTarget,
     name: string,
@@ -37,6 +47,7 @@ export interface CoreScriptDefinitionsHost {
     expectedRevision?: number;
     caller: CanopyCallerDescriptor;
   }): Promise<void>;
+  /** The script code for a host refusal; untyped errors are `internal`. */
   errorCode(error: unknown): CoreScriptErrorCode | undefined;
 }
 
@@ -102,6 +113,9 @@ const ERRORS: Record<
   },
 };
 
+// The original error stays the runtime cause so in-process projections can
+// rethrow it with its exact message. Unclassified failures stay untyped and
+// the dispatcher reports them as `internal`.
 function typedError(error: unknown, host: CoreScriptDefinitionsHost): unknown {
   if (!(error instanceof Error) || !error.message) return error;
   const code = host.errorCode(error);
@@ -118,10 +132,16 @@ function typedError(error: unknown, host: CoreScriptDefinitionsHost): unknown {
 
 function idempotencyKey(context: CanopyHandlerContext): string {
   const key = context.metadata.idempotencyKey;
+  // The dispatcher refuses a keyed instruction without a key first.
   if (!key) throw new Error('An idempotency key is required.');
   return key;
 }
 
+/**
+ * `core.script.definition.*` over a host's script sources. Reads report what
+ * a run would select without starting one; `upsert` and `delete` change only
+ * the target's own settings, through the host's W5 settings command.
+ */
 export function createCoreScriptDefinitionHandlers(
   host: CoreScriptDefinitionsHost,
 ): CoreScriptDefinitionHandlers {
@@ -145,6 +165,7 @@ export function createCoreScriptDefinitionHandlers(
               ),
             };
           }
+          // Read first: a write in between makes it stale, never too new.
           const revision = await host.localRevision(target);
           const local = await host.readLocal(target);
           return {

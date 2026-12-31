@@ -53,8 +53,18 @@ import {
   type PreferencesApprovalsStore,
 } from './preferences-approvals-store';
 
+/** The longest command pattern the approval rules protocol carries. */
 const LISTED_COMMAND_PATTERN_MAX = 16384;
 
+/**
+ * The stored rules a `core.approval.rules.list` answer carries. A command
+ * pattern an older writer saved past the protocol's bound (Electron main once
+ * wrote any length on Windows) is listed cut to the bound and marked with a
+ * trailing ellipsis, so the row stays visible and removable by its id while
+ * enforcement keeps reading the full pattern from the file. Only a rule that
+ * still cannot be carried is left out, rather than failing every rule
+ * (CAN-9909).
+ */
 export function portableRulesForList(
   rules: readonly Parameters<typeof toPortableApprovalRule>[0][],
 ): CoreApprovalStoredRule[] {
@@ -84,11 +94,13 @@ export function portableRulesForList(
   return listed;
 }
 
+/** Grants required by a leased peer calling approval rules and mode operations. */
 export const CORE_APPROVAL_RULES_CALLER_GRANTS = [
   CORE_APPROVAL_GRANTS.read,
   CORE_APPROVAL_GRANTS.write,
 ] as const;
 
+/** All five approval-rules protocol operation names. */
 export const CORE_APPROVAL_RULES_OPERATIONS: readonly string[] = [
   'core.approval.rules.list',
   'core.approval.defaultMode.resolve',
@@ -97,6 +109,7 @@ export const CORE_APPROVAL_RULES_OPERATIONS: readonly string[] = [
   'core.approval.mode.set',
 ];
 
+/** The keyed write instructions in the approval-rules family. */
 export const CORE_APPROVAL_RULES_MUTATION_OPERATIONS: readonly string[] = [
   'core.approval.rule.add',
   'core.approval.rule.remove',
@@ -111,10 +124,19 @@ export interface CoreApprovalRulesHost {
   readonly isCoworkWorkspace: (
     workspaceId: string,
   ) => Promise<boolean> | boolean;
+  /**
+   * Optional fallback resolver for sentinel chat targets when the caller did
+   * not supply `resolvedProjectId` (e.g., cowork migration map for standalone
+   * chats).
+   */
   readonly resolveSentinelProjectId?: (
     projectId: string,
     worktreeId: string | undefined,
   ) => Promise<string | undefined> | string | undefined;
+  /**
+   * Optional host hook called when `core.approval.mode.set` records a mode
+   * transition (for daemon-hosted agent sessions).
+   */
   readonly onModeSet?: (input: {
     readonly projectId: string;
     readonly worktreeId: string;
@@ -352,6 +374,10 @@ export function createCoreApprovalRulesHandlers(
       if (!existing.storageOutcomeUnknown) {
         return existing.promise;
       }
+      // Prior attempt settled with StorageOutcomeUnknownError: keep the key
+      // bound to this fingerprint (rejecting mismatches above) while allowing
+      // a same-key, same-payload retry to re-run the naturally idempotent
+      // mutation and confirm durability once storage recovers.
     }
     const state = { storageOutcomeUnknown: false };
     const promise = Promise.resolve()
@@ -364,6 +390,7 @@ export function createCoreApprovalRulesHandlers(
         }
         throw error;
       });
+    // Prevent unhandled rejections if a replay fails while no second waiter attaches.
     promise.catch(() => undefined);
     if (!store.has(replayKey) && store.size >= MAX_REPLAY_ENTRIES) {
       const oldestKey = store.keys().next().value;
@@ -419,6 +446,8 @@ export function createCoreApprovalRulesHandlers(
         }
         let resolvedProjectId: string | undefined;
         if (!SENTINEL_CHAT_PROJECT_IDS.has(params.projectId)) {
+          // Non-sentinel targets always resolve to themselves; never let a
+          // caller redirect a real workspace to another workspace's policy.
           resolvedProjectId = params.projectId;
         } else if (
           params.resolvedProjectId !== undefined &&
@@ -442,6 +471,7 @@ export function createCoreApprovalRulesHandlers(
         }
 
         if (!resolvedProjectId) {
+          // Unresolvable sentinel target fails closed to 'ask'.
           return {
             mode: UNRESOLVABLE_TARGET_APPROVAL_MODE,
             resolvedProjectId: null,
@@ -638,6 +668,10 @@ export function createCoreApprovalRulesHandlers(
   };
 }
 
+/**
+ * RuntimeModule serving the 5 `core.approval.*` rule/mode operations over a
+ * `CoreApprovalRulesHost`. Closes all `canopy.json` manifest watchers on stop.
+ */
 export function createCoreApprovalRulesModule(
   host: CoreApprovalRulesHost,
 ): RuntimeModule {

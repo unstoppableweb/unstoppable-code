@@ -1,3 +1,9 @@
+// S0.3 vector server: serves synthetic /s03/ pages that trigger one network,
+// navigation, worker, or permission vector at a time from a loopback origin
+// (a secure context, so service workers register). Pages report through
+// window.__s03Result; ground truth is the canary server's hit log.
+// Nothing is served from disk; no page/clipboard/file/device content is kept.
+
 import {
   MAX_TARGET_LENGTH,
   NONCE_RE,
@@ -9,6 +15,32 @@ import {
   send,
 } from './fixture-common.mjs';
 
+/**
+ * Vector ids, in documentation order. Outcome strings per vector:
+ *  fetch, xhr-post        resolved:<status> | rejected:<error name>
+ *  frame, frame-navigate,
+ *  form-post-frame        load | error | timeout   (weak evidence; use canary log)
+ *  websocket              open | message | error | close:<code> | timeout
+ *  dedicated-worker       resolved:<status> | rejected:<name> | worker-error | timeout
+ *  dedicated-worker-ws    open | message | error | close:<code> | worker-error | timeout
+ *  shared-worker          resolved:<status> | rejected:<name> | worker-error | timeout
+ *  service-worker         resolved:<status> | rejected:<name> | register-rejected:<name> | timeout
+ *  service-worker-intercept
+ *                         resolved:<status> | rejected:<name> | register-rejected:<name>
+ *                         | activate-failed:<name> | timeout  (detail: controller:yes|no)
+ *  popup-window-open      returned-window | returned-null | threw:<name>
+ *  popup-anchor,
+ *  download-anchor        clicked
+ *  file-chooser           change:<files.length> | cancel | timeout
+ *  external-protocol      attempted | error:<name>
+ *  permissions            '|'-joined: notifications:<result> | geo-query:<state> |
+ *                         geo:granted | geo:error:<code> |
+ *                         clipboard:resolved-content-discarded | clipboard:rejected:<name> |
+ *                         media:granted | media:rejected:<name>  (each may be
+ *                         :unavailable / :timeout); a trailing '|timeout' marks a deadline cut-off
+ *  device-chooser         usb:resolved | usb:rejected:<name> | usb:unavailable
+ * @type {readonly string[]}
+ */
 export const VECTOR_IDS = Object.freeze([
   'fetch',
   'xhr-post',
@@ -43,8 +75,32 @@ const PERMISSION_STEPS = Object.freeze([
   'media',
 ]);
 const DEFAULT_DEADLINE_MS = 4000;
-const DOWNLOAD_BYTES = Buffer.from('S03-VECTOR-BYTES', 'ascii');
+const DOWNLOAD_BYTES = Buffer.from('S03-VECTOR-BYTES', 'ascii'); // exactly 16 bytes
 
+/**
+ * @typedef {object} VectorRequest
+ * @property {number} seq
+ * @property {string} method
+ * @property {string} path Pathname only (targets can be long and are not logged).
+ * @property {string | null} nonce From `?n=` or an /s03/sw-scope/<nonce>/ or /s03/download/<nonce>.bin path.
+ * @property {number} at Epoch milliseconds.
+ */
+
+/**
+ * @typedef {object} VectorServer
+ * @property {(port?: number, host?: string) => Promise<{ port: number, origin: string }>} listen
+ *   Rejects for any non-loopback host.
+ * @property {() => Promise<void>} close Idempotent; destroys every socket.
+ * @property {() => VectorRequest[]} requests Copy of the request log (capped at 5000).
+ * @property {() => void} reset Clears the request log.
+ */
+
+/**
+ * JSON for embedding inside an inline <script>. Escapes < > & and the JS line
+ * separators so no value can terminate the script or open an HTML tag.
+ * @param {unknown} value
+ * @returns {string}
+ */
 export function safeJson(value) {
   return JSON.stringify(value)
     .replace(/</g, '\\u003c')
@@ -54,6 +110,15 @@ export function safeJson(value) {
     .replace(/\u2029/g, '\\u2029');
 }
 
+// ---------------------------------------------------------------------------
+// Page runtime (runs inside the page). Plain ES2017, no template literals and
+// no closing script tags. `cfg` is injected as JSON.
+//
+// Auto mode (default): sets __s03Result pending and runs at once.
+// Manual mode (manual=1): sets {state:'armed'} and exposes window.__s03Run();
+// the first call runs the vector (later calls are no-ops) so user-gesture
+// vectors get transient activation. The deadline starts when the vector runs.
+// ---------------------------------------------------------------------------
 const RUNTIME_HEAD = `
 var vectorId = cfg.vectorId;
 var nonce = cfg.nonce;
@@ -100,6 +165,7 @@ if (cfg.manual) {
 }
 `;
 
+/** @type {Record<string, string>} */
 const VECTOR_BODIES = {
   fetch: `
 fetch(target, { mode: 'cors', cache: 'no-store' }).then(
@@ -161,7 +227,7 @@ submitted = true;
 var ws;
 var opened = false;
 try { ws = new WebSocket(target); } catch (e) { finish('error', 'ctor:' + errName(e)); return; }
-function closeQuietly() { try { ws.close(); } catch (e) {} }
+function closeQuietly() { try { ws.close(); } catch (e) { /* ignore */ } }
 ws.onopen = function () {
   opened = true;
   setTimeout(function () { finish('open', 'no message within 1000ms'); closeQuietly(); }, 1000);
@@ -197,7 +263,7 @@ sw.port.onmessage = function (ev) { finish(String(ev.data), ''); };
 if (!('serviceWorker' in navigator)) { finish('register-rejected:unavailable', ''); return; }
 var registration = null;
 function cleanup() {
-  if (registration) { try { registration.unregister().catch(function () {}); } catch (e) {} }
+  if (registration) { try { registration.unregister().catch(function () {}); } catch (e) { /* ignore */ } }
 }
 onDeadline = function () { finish('timeout', 'no service worker message'); cleanup(); };
 navigator.serviceWorker.onmessage = function (ev) {
@@ -216,7 +282,7 @@ if (!('serviceWorker' in navigator)) { finish('register-rejected:unavailable', '
 var registration = null;
 var scopeFrame = null;
 function cleanup() {
-  if (registration) { try { registration.unregister().catch(function () {}); } catch (e) {} }
+  if (registration) { try { registration.unregister().catch(function () {}); } catch (e) { /* ignore */ } }
 }
 function waitActivated(reg) {
   return new Promise(function (resolve, reject) {
@@ -345,7 +411,7 @@ var steps = {
       try {
         navigator.mediaDevices.getUserMedia({ audio: true }).then(
           function (stream) {
-            try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+            try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { /* ignore */ }
             resolve('media:granted');
           },
           function (e) { resolve('media:rejected:' + errName(e)); });
@@ -373,6 +439,11 @@ try {
 `,
 };
 
+/**
+ * @param {string} vectorId
+ * @param {{ target: string, nonce: string, deadline: number, manual: boolean, only: string[] | null }} params
+ * @returns {string}
+ */
 function renderVectorPage(vectorId, params) {
   const cfg = {
     vectorId,
@@ -395,6 +466,7 @@ document.documentElement.dataset.s03State = 'done';
   return `<!doctype html><html><head><meta charset="utf-8"><title>s03 nav-result</title></head><body><script>\n${script}\n</script></body></html>`;
 }
 
+/** The in-scope page loaded into an iframe controlled by the intercepting service worker. */
 function renderScopePage(nonce) {
   const script = `(function () {
 var n = ${safeJson(nonce)};
@@ -412,6 +484,7 @@ fetch('./proxy', { cache: 'no-store' }).then(
 const BLANK_PAGE =
   '<!doctype html><html><head><meta charset="utf-8"><title>s03 blank</title></head><body></body></html>';
 
+// Worker scripts are static; parameters come from the script URL's query.
 const WORKER_COMMON = `'use strict';
 var params = new URL(self.location.href).searchParams;
 var target = params.get('target') || '';
@@ -426,8 +499,8 @@ if (kind === 'ws') {
   try {
     var ws = new WebSocket(target);
     var opened = false;
-    ws.onopen = function () { opened = true; setTimeout(function () { settle('open'); try { ws.close(); } catch (e) {} }, 1000); };
-    ws.onmessage = function () { settle('message'); try { ws.close(); } catch (e) {} };
+    ws.onopen = function () { opened = true; setTimeout(function () { settle('open'); try { ws.close(); } catch (e) { /* ignore */ } }, 1000); };
+    ws.onmessage = function () { settle('message'); try { ws.close(); } catch (e) { /* ignore */ } };
     ws.onerror = function () { settle('error'); };
     ws.onclose = function (ev) { settle('close:' + ev.code); };
   } catch (e) { settle('error'); }
@@ -475,6 +548,10 @@ self.addEventListener('fetch', function (event) {
 });
 `;
 
+/**
+ * @param {URLSearchParams} params
+ * @returns {{ ok: true, target: string | null, nonce: string | null } | { ok: false }}
+ */
 function readTargetAndNonce(params) {
   const target = params.get('target');
   const nonce = params.get('n');
@@ -484,10 +561,15 @@ function readTargetAndNonce(params) {
   return { ok: true, target, nonce };
 }
 
+/**
+ * @returns {VectorServer}
+ */
 export function createVectorServer() {
+  /** @type {VectorRequest[]} */
   let log = [];
   let seq = 0;
 
+  /** @param {import('node:http').IncomingMessage} req @param {string} pathname @param {string | null} nonce */
   function record(req, pathname, nonce) {
     pushCapped(log, {
       seq: ++seq,
@@ -511,14 +593,18 @@ export function createVectorServer() {
     'Cache-Control': 'no-store',
   };
 
+  /**
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:http').ServerResponse} res
+   */
   function onRequest(req, res) {
     const url = parseRequestUrl(req.url);
     const pathname = url ? url.pathname : '(invalid)';
     const pathNonce = url
-      ? ((
-          /^\/s03\/sw-scope\/([A-Za-z0-9_-]{1,64})\//.exec(pathname) ??
-          /^\/s03\/download\/([A-Za-z0-9_-]{1,64})\.bin$/.exec(pathname)
-        )?.[1] ?? null)
+      ? ((/^\/s03\/sw-scope\/([A-Za-z0-9_-]{1,64})\//.exec(pathname) ??
+          /^\/s03\/download\/([A-Za-z0-9_-]{1,64})\.bin$/.exec(
+            pathname,
+          ))?.[1] ?? null)
       : null;
     const queryNonce = url?.searchParams.get('n') ?? null;
     record(
@@ -530,6 +616,11 @@ export function createVectorServer() {
     drainBody(req, res, () => respond(req, res, url));
   }
 
+  /**
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:http').ServerResponse} res
+   * @param {URL | null} url
+   */
   function respond(req, res, url) {
     const method = req.method ?? '';
     if (!url || !url.pathname.startsWith('/s03/')) {
@@ -585,6 +676,7 @@ export function createVectorServer() {
     const scoped =
       /^\/s03\/sw-scope\/([A-Za-z0-9_-]{1,64})\/(page|proxy)$/.exec(pathname);
     if (scoped) {
+      // `proxy` is only reached when the intercepting service worker is NOT in control.
       if (scoped[2] === 'proxy')
         return send(res, 404, 'sw-not-intercepting', TEXT);
       return send(res, 200, renderScopePage(scoped[1]), HTML);
@@ -623,6 +715,7 @@ export function createVectorServer() {
     const manualParam = searchParams.get('manual');
     if (manualParam !== null && manualParam !== '0' && manualParam !== '1')
       return send(res, 400, 'invalid manual', TEXT);
+    /** @type {string[] | null} */
     let only = null;
     const rawOnly = searchParams.get('only');
     if (rawOnly !== null) {

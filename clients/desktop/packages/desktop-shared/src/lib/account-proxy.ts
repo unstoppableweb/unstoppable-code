@@ -1,3 +1,10 @@
+// Pure parsers for CLIProxyAPI's v8 management API and response headers.
+// Browser-safe: the main process feeds them untrusted JSON and header values,
+// and the renderer reuses the formatting helpers.
+//
+// The management config response includes upstream API keys in plain text.
+// Nothing here reads a key value: only group names and `auth_index`.
+
 import {
   ACCOUNT_PROXY_MIN_MAJOR_VERSION,
   type AccountProxyAccount,
@@ -38,6 +45,7 @@ export {
 } from '@canopy/protocol/preferences';
 export type { AccountProxyUrlResult } from '@canopy/protocol/preferences';
 
+/** `8.0.27` → `{ major: 8 }`; null when the header is missing or malformed. */
 export function parseAccountProxyVersion(
   header: string | null | undefined,
 ): { readonly raw: string; readonly major: number } | null {
@@ -53,6 +61,10 @@ export function isSupportedAccountProxyVersion(major: number): boolean {
 
 const AUTH_INDEX_PATTERN = /^[a-f0-9]{8,64}$/i;
 
+/**
+ * `X-CPA-TRACE-ID: <yyyymmddhhmmss>-<auth_index>-<request id>`, sent on every
+ * proxied response. The auth index is the account that served the request.
+ */
 export function parseAccountProxyTraceId(
   header: string | null | undefined,
 ): { readonly authIndex: string; readonly requestId: string } | null {
@@ -171,6 +183,13 @@ function parseAccountProxyQuotaLimits(
   return limits;
 }
 
+/**
+ * Reads the limits a provider reported on the last response the proxy saw
+ * (`quota`: its `signals` and their `observed_at`): Claude's unified
+ * rate-limit headers and Codex's primary and secondary windows. Other
+ * providers report none. A relative reset counts from when the proxy saw the
+ * response, so it does not move with each poll.
+ */
 export function parseAccountProxyLimits(
   provider: string,
   quota: unknown,
@@ -233,6 +252,7 @@ function parseCodexPassiveQuotaLimits(
   return limits;
 }
 
+/** Builds a passive usage snapshot from the proxy's last observed quota. */
 export function parseAccountProxyPassiveUsage(
   provider: string,
   quota: unknown,
@@ -302,6 +322,7 @@ function credentialStatus(
 ): AccountProxyAccountStatus {
   const status = stringField(entry, 'status');
   if (entry.disabled === true || status === 'disabled') return 'disabled';
+  // CLIProxyAPI 8.0.48+ marks a credential it can no longer renew.
   if (entry.requires_sign_in === true || entry.next_action === 'sign_in')
     return 'sign-in-required';
   if (availableAt !== null) return 'cooling';
@@ -320,6 +341,11 @@ function planTypeOf(entry: Record<string, unknown>): string | null {
   return null;
 }
 
+/**
+ * Signed-in accounts from `GET /v8/management/credentials`. Entries without
+ * an auth index (the proxy assigns one to every listed credential) are
+ * skipped rather than shown without a way to act on them.
+ */
 export function parseAccountProxyCredentials(
   body: unknown,
   nowMs: number,
@@ -355,6 +381,7 @@ export function parseAccountProxyCredentials(
   return accounts;
 }
 
+/** `api-keys` groups in the server config, by provider. */
 const CONFIG_KEY_PROVIDERS: Readonly<Record<string, string>> = {
   claude: 'claude',
   codex: 'codex',
@@ -365,6 +392,10 @@ const CONFIG_KEY_PROVIDERS: Readonly<Record<string, string>> = {
   'openai-compatibility': 'openai',
 };
 
+/**
+ * API-key accounts from `GET /v8/management/config`: one per key, labelled
+ * with its group name. The key value in the same object is never read.
+ */
 export function parseAccountProxyConfigAccounts(
   body: unknown,
 ): AccountProxyAccount[] {
@@ -400,6 +431,7 @@ export function parseAccountProxyConfigAccounts(
   return accounts;
 }
 
+/** As the proxy runs it: these aliases, and anything else as round robin. */
 function parseRoutingStrategy(value: string): AccountProxyRoutingStrategy {
   switch (value.toLowerCase()) {
     case 'weighted-round-robin':
@@ -415,6 +447,7 @@ function parseRoutingStrategy(value: string): AccountProxyRoutingStrategy {
   }
 }
 
+/** The server's `routing` block; null fields when it is not reported. */
 export function parseAccountProxyRouting(body: unknown): AccountProxyRouting {
   const routing = isRecord(body) && isRecord(body.routing) ? body.routing : {};
   const affinity = routing['session-affinity'];
@@ -424,6 +457,7 @@ export function parseAccountProxyRouting(body: unknown): AccountProxyRouting {
   };
 }
 
+/** Signed-in accounts first, then API keys; each group by provider, label. */
 export function sortAccountProxyAccounts(
   accounts: readonly AccountProxyAccount[],
 ): AccountProxyAccount[] {
@@ -442,12 +476,14 @@ export function sortAccountProxyAccounts(
     );
 }
 
+/** Accounts that can take a request now. */
 export function isAccountProxyAccountReady(
   account: AccountProxyAccount,
 ): boolean {
   return account.status === 'active' || account.status === 'refreshing';
 }
 
+/** Whether this device can sign the account in again itself (its own proxy). */
 export function canSignInAccountProxyAccountHere(
   account: AccountProxyAccount,
   connectionKind: string | undefined,
@@ -460,8 +496,10 @@ export function canSignInAccountProxyAccountHere(
   );
 }
 
+/** The agent harnesses the account proxy can route. */
 export type AccountProxyHarness = 'claude' | 'codex';
 
+/** CLIProxyAPI providers whose accounts serve each harness's models. */
 const HARNESS_PROVIDERS: Readonly<
   Record<AccountProxyHarness, ReadonlySet<string>>
 > = {
@@ -469,6 +507,7 @@ const HARNESS_PROVIDERS: Readonly<
   codex: new Set(['codex']),
 };
 
+/** Accounts that can take a `harness` request now. */
 export function countReadyAccountProxyAccounts(
   accounts: readonly AccountProxyAccount[],
   harness: AccountProxyHarness,
@@ -478,6 +517,7 @@ export function countReadyAccountProxyAccounts(
   ).length;
 }
 
+/** The proxy's accounts that serve `harness` requests, in list order. */
 export function accountProxyAccountsForHarness(
   accounts: readonly AccountProxyAccount[],
   harness: AccountProxyHarness,
@@ -486,6 +526,12 @@ export function accountProxyAccountsForHarness(
   return accounts.filter((account) => providers.has(account.provider));
 }
 
+/**
+ * Whose plan limits apply to a harness's work: the user's own sign-in on this
+ * device (`native`) or the account proxy's accounts. Every surface that shows
+ * a provider account, its limits, or a usage alert reads it from
+ * {@link resolveProviderAccountSource} or {@link resolveChatAccountSource}.
+ */
 export type ProviderAccountSource = 'native' | 'account-proxy';
 
 function isLocalConnectionServing(status: AccountProxyStatus): boolean {
@@ -501,6 +547,7 @@ function isLocalConnectionServing(status: AccountProxyStatus): boolean {
   }
 }
 
+/** Whether the proxy's own state sends new `harness` work to it. */
 function isProxyRoutingHarness(
   status: AccountProxyStatus | null,
   harness: AccountProxyHarness,
@@ -519,9 +566,20 @@ function isProxyRoutingHarness(
   return isLocalConnectionServing(status);
 }
 
+/**
+ * Where new `harness` work on this device goes, as main's route check decides
+ * it: AI Credits set to route every session go first (see
+ * {@link aiCreditsOutrankAccountProxy}); otherwise the work goes through the
+ * proxy while it is connected without an error, routing is on for the
+ * harness, and a proxy on this device is running. Unlike
+ * {@link isAccountProxyReadyForHarness}, it does not need a ready account:
+ * main still routes to the proxy and waits for one. An organization gateway
+ * outranks the proxy for its own work, which this device-wide read cannot see.
+ */
 export function resolveProviderAccountSource(input: {
   readonly status: AccountProxyStatus | null;
   readonly harness: AccountProxyHarness;
+  /** The global AI Credits mode; null until it loads. */
   readonly aiCreditsRoutingMode: AiCreditsRoutingMode | null;
 }): ProviderAccountSource {
   if (
@@ -537,10 +595,19 @@ export function resolveProviderAccountSource(input: {
     : 'native';
 }
 
+/**
+ * The harness whose account proxy routing a chat's work can take, or null
+ * when main never routes it through the proxy. Main routes only Claude Code
+ * and Codex sessions, and neither for a model that runs locally on Ollama or
+ * exists only on AI Credits. OpenCode, Cursor, Copilot, and Ollama chats have
+ * none.
+ */
 export function accountProxyHarnessForChat(input: {
+  /** The chat's execution provider, as main creates its session. */
   readonly providerType: AgentProviderType | undefined;
   readonly model: string | undefined;
 }): AccountProxyHarness | null {
+  // Main's session manager and `checkAccountProxySessionRoute` decide it.
   if (input.providerType !== 'claude' && input.providerType !== 'codex') {
     return null;
   }
@@ -550,17 +617,30 @@ export function accountProxyHarnessForChat(input: {
   return input.providerType;
 }
 
+/** What one chat brings to main's route decision. */
 export interface ChatAccountRoute {
+  /** The chat's execution provider, as main creates its session. */
   readonly providerType: AgentProviderType | undefined;
   readonly model: string | undefined;
+  /** From the session's routing report; undefined before a session exists. */
   readonly sessionAccountProxyRouted: boolean | undefined;
+  /** AI Credits chosen for this chat. */
   readonly chatChoseAiCredits: boolean;
+  /** The user picked their own subscription for this chat. */
   readonly subscriptionBillingOverride?: boolean;
 }
 
+/**
+ * Where one chat's work goes. Main reports the route it applied when it
+ * created the chat's session, and that fact wins; until then the chat takes
+ * the route main would give it: none for a harness the proxy cannot serve,
+ * AI Credits when they outrank the proxy for this chat, and otherwise the
+ * route new work on this device would get.
+ */
 export function resolveChatAccountSource(
   input: ChatAccountRoute & {
     readonly status: AccountProxyStatus | null;
+    /** The global AI Credits mode; null until it loads. */
     readonly aiCreditsRoutingMode: AiCreditsRoutingMode | null;
   },
 ): ProviderAccountSource {
@@ -583,9 +663,21 @@ export function resolveChatAccountSource(
     : 'native';
 }
 
+/**
+ * Whether AI Credits outrank the account proxy for a harness's work, as main
+ * decides it when it creates a session: AI Credits chosen for the chat, or the
+ * global mode set to route every session through AI Credits. A per-chat
+ * subscription choice keeps the global mode from applying. `on-quota` never
+ * does: it reacts to the user's own plan running out, and the proxy's
+ * accounts are not that plan (CAN-4090). Otherwise work on a harness routed
+ * through the proxy waits for a proxy account, or fails when the proxy has
+ * none, and never falls back to AI Credits.
+ */
 export function aiCreditsOutrankAccountProxy(input: {
+  /** AI Credits chosen for this chat; false for a device-wide read. */
   readonly chatChoseAiCredits: boolean;
   readonly routingMode: AiCreditsRoutingMode | null;
+  /** The user picked their own subscription for this chat. */
   readonly subscriptionBillingOverride?: boolean;
 }): boolean {
   if (input.chatChoseAiCredits) return true;
@@ -595,6 +687,7 @@ export function aiCreditsOutrankAccountProxy(input: {
 const SIGNED_OUT_PATTERN =
   /unauthori[sz]ed|authentication|invalid.credentials|expired.token|\b401\b|\b403\b/i;
 
+/** An account the proxy reports as signed out: only signing in again fixes it. */
 export function isAccountProxyAccountSignedOut(
   account: AccountProxyAccount,
 ): boolean {
@@ -610,6 +703,11 @@ const HARNESS_LABELS: Readonly<Record<AccountProxyHarness, string>> = {
   codex: 'Codex',
 };
 
+/**
+ * Why `harness` work cannot wait on the proxy for an account, or null when
+ * waiting can help: an account is ready, cooling down, or finishing sign-in.
+ * Accounts the user turned off or that are signed out need the user first.
+ */
 export function accountProxyNoUsableAccountsMessage(
   accounts: readonly AccountProxyAccount[],
   harness: AccountProxyHarness,
@@ -629,12 +727,20 @@ export function accountProxyNoUsableAccountsMessage(
   ) {
     return null;
   }
+  // Here every account is turned off or signed out; when all need a new
+  // sign-in, say so, since that is the only fix.
   if (own.every(isAccountProxyAccountSignedOut)) {
     return `The account proxy's ${label} accounts need a new login. Log in again in ${ACCOUNT_PROXY_SETTINGS_REFERENCE}, or turn off Use for ${label} there.`;
   }
   return `None of the account proxy's ${label} accounts can be used. Turn one on or log in again in ${ACCOUNT_PROXY_SETTINGS_REFERENCE}, or turn off Use for ${label} there.`;
 }
 
+/**
+ * Whether new `harness` work on this device can bill through the proxy: it is
+ * connected without an error, routing is on for the harness, and an account
+ * for it is ready. An organization gateway still takes precedence; callers
+ * that know the work owner check that separately.
+ */
 export function isAccountProxyReadyForHarness(
   status: AccountProxyStatus | null,
   harness: AccountProxyHarness,

@@ -6,6 +6,20 @@ import {
 } from '../canopy-core/core/chat/content';
 import { TranscriptDelegationTargetSchema } from '../canopy-core/core/chat/transcript';
 
+/**
+ * Delegate transcript reads a controller makes over the tunneled channels
+ * `chat:read-delegation-page`, `chat:read-delegation-content` and
+ * `chat:read-delegation-blocks` (CAN-7432). The host serves each from
+ * `core.chat.transcript.page`, `core.chat.content.read` and
+ * `core.chat.transcript.blocks.page` (`projection: 'bounded-v1'`) for one
+ * delegation child of the named chat, and answers with
+ * {@link RemoteControlTranscriptReadReplySchema} from `./shell/transcript-reads`.
+ *
+ * The target is always a delegation: primary transcript content and
+ * standalone history are not read here. A request that fails its schema is a
+ * contract violation and rejects; every request that reaches the dispatcher
+ * completes with a typed reply.
+ */
 const localId = z
   .string()
   .min(1)
@@ -16,6 +30,7 @@ const delegationRead = {
   projectId: localId,
   worktreeId: localId,
   chatId: localId,
+  /** An archived worktree chat; it names the scope's own worktree. */
   archivedContainerId: localId.optional(),
   target: TranscriptDelegationTargetSchema,
 };
@@ -48,6 +63,7 @@ function checkDelegationRead(
     });
 }
 
+/** One page of a delegation child's stream; a later page passes `cursor`. */
 export const RemoteControlDelegationPageRequestSchema = z
   .strictObject({
     ...delegationRead,
@@ -58,6 +74,11 @@ export type RemoteControlDelegationPageRequest = z.output<
   typeof RemoteControlDelegationPageRequestSchema
 >;
 
+/**
+ * A byte range of one field of a child row. `fieldSource: 'logical'` reads
+ * the inline field when the row stores no separate body, so a field
+ * shortened for display reads in full; it stays inside the child's stream.
+ */
 export const RemoteControlDelegationContentRequestSchema = z
   .strictObject({
     ...delegationRead,
@@ -73,6 +94,7 @@ export type RemoteControlDelegationContentRequest = z.output<
   typeof RemoteControlDelegationContentRequestSchema
 >;
 
+/** A bounded block page of one child row. */
 export const RemoteControlDelegationBlocksRequestSchema = z
   .strictObject({
     ...delegationRead,

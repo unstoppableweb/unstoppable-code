@@ -31,6 +31,7 @@ export interface BranchGroupingResult<T extends BranchGroupingNode> {
 const normalized = (value: string | null | undefined): string | null =>
   value?.trim() || null;
 
+/** Browser-safe canonical branch-group algorithm shared by desktop and web UI. */
 export function computeBranchGroups<T extends BranchGroupingNode>(
   nodes: readonly T[],
   defaultBranches: ReadonlySet<string>,
@@ -55,6 +56,9 @@ export function computeBranchGroups<T extends BranchGroupingNode>(
         ? node.retainedParentId
         : null;
     const base = normalized(node.baseBranch);
+    // Nodes arrive in sidebar sort order. If branch names collide, preserve
+    // the desktop `find` semantics by choosing the first other node in that
+    // order, while the branch index keeps all parent lookups linear overall.
     const matched = base
       ? idsByBranch.get(base)?.find((candidateId) => candidateId !== node.id)
       : undefined;
@@ -123,6 +127,9 @@ export function computeBranchGroups<T extends BranchGroupingNode>(
     }
   };
 
+  // New worktrees lead the manual order, so a chain created in sequence
+  // arrives grandchild-first. A stable sort by depth keeps every parent above
+  // its descendants while rows at the same depth keep their input order.
   childrenByRoot.forEach((children) => {
     children.sort(
       (left, right) => ancestry(left.id).depth - ancestry(right.id).depth,

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+/** Bounded hosted/local deterministic E2E gate. Never production acceptance. */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -67,8 +68,12 @@ const SETTINGS = Object.freeze({
   CANOPY_BRAND: 'canopy',
   CANOPY_RELEASE_FLAVOR: 'stable',
   CANOPY_RENDERER_SOURCEMAPS: 'false',
+  // Current builds no longer read Datadog configuration; the pinned historical
+  // baseline still does, so these keep its Datadog RUM and hidden maps off.
   CANOPY_DATADOG_ENABLED: 'false',
   CANOPY_DATADOG_SOURCEMAPS: 'false',
+  // Current builds never obfuscate; these keep the pinned historical baseline,
+  // which still reads them, building a comparable unobfuscated renderer.
   CANOPY_RENDERER_OBFUSCATION: 'false',
   CANOPY_RENDERER_OBFUSCATE_VENDOR: 'false',
   CANOPY_OLLAMA_ENABLED: 'true',
@@ -603,6 +608,8 @@ export function validateRun(raw, attempt, identity) {
   assert.equal(raw.scenarios?.length, 1);
   assertHeadlessStudyMetadata(raw.environment);
   const scenario = raw.scenarios[0];
+  // Primaries and diagnostic replays retain the same canonical availability,
+  // workload and responsiveness gates; replay values never replace the primary.
   const validateScenario = (scenario) => {
     assertHeadlessWindowEvidence(scenario.windowEvidence);
     assert.equal(scenario.name, 'browser-panels');
@@ -819,6 +826,7 @@ const REVIEWED_STUDY_OVERLAYS = Object.freeze({
   }),
   'apps/desktop-app/tests/performance/comparison.mjs':
     'a27d241c8e1f32bc04cde6d2a0a699e0b6e9d1e9b641d5f7bce3215444ac4493',
+  // The work-counter metric layer extends the metric builder after the study.
   'apps/desktop-app/tests/performance/results.mjs':
     '3db81289f98f79850d8b483eec1986efe3fb6d850592ef4c17385dc822cc6ab3',
   'apps/desktop-app/tests/performance/diagnostic-replay.mjs':
@@ -858,6 +866,8 @@ const REVIEWED_STUDY_OVERLAYS = Object.freeze({
   }),
   'apps/desktop-app/tests/electron/mock-server/start.mjs':
     'b8bf252001dea13c8ec6a8527cc83f463c861998434c3bf88a430171c12cbbf2',
+  // Copilot device-flow fixtures extend the shared mock server. The closed
+  // study's original bytes remain the baseline for both stages.
   'apps/desktop-app/tests/electron/mock-server/control-plane.mjs':
     Object.freeze({
       original:
@@ -885,6 +895,8 @@ const REVIEWED_STUDY_OVERLAYS = Object.freeze({
     }),
   'apps/desktop-app/tests/electron/mock-server/routes/llm.mjs':
     'c754a74d2376a9c8f17cf3bb6eec41bfd2061762ff54777e895543a9219cdbdc',
+  // Turn-state phase 29 adds opt-in lifecycle controls; the study installed the
+  // original bytes in both stages.
   'apps/desktop-app/tests/electron/mock-server/routes/responsesWs.mjs':
     Object.freeze({
       original:
@@ -902,6 +914,10 @@ const REVIEWED_STUDY_OVERLAYS = Object.freeze({
   ),
   'apps/desktop-app/tests/electron/seeders/index.mjs':
     '5a6c6afa74f46a3450ff05484a8675b278a8c762eb2182937bf9274b6437c1f7',
+  // REG-3033 lets the curated plugin seeder take plugin definitions. The
+  // study's original seeder bytes are proven against `original`, and the
+  // candidate seeder is proven against `installed` before either root takes
+  // it, as every other reviewed current helper is.
   'apps/desktop-app/tests/electron/seeders/seedCuratedPlugins.mjs':
     Object.freeze({
       original:
@@ -909,6 +925,8 @@ const REVIEWED_STUDY_OVERLAYS = Object.freeze({
       installed:
         '1c8ebb49c8d3bb95ca0fee31ae43b42a3220b8b9b97557059555338ce5a84aa1',
     }),
+  // Pipeline toast coverage seeds the pause checkpoint carried by injected
+  // events. Keep the closed study's seeder bytes as the original identity.
   'apps/desktop-app/tests/electron/seeders/seedPipelineExecution.mjs':
     Object.freeze({
       original:
@@ -916,35 +934,80 @@ const REVIEWED_STUDY_OVERLAYS = Object.freeze({
       installed:
         '31748ae7e78be9b3429f93ab319288f97ac55391155c12ce53d6f3fdba3f696e',
     }),
+  // Demo seeding later stopped inheriting repository Git env vars, which let a
+  // run from a Git hook configure the caller's repository. Both stages install
+  // the current helper.
   'demo-apps/lib/git.mjs':
     'dd68843f3563b4032413368eeadc369dcc0c9ca81010105cfabf85185ccd3721',
 });
+// Keep the study's installed identities above and pin reviewed current
+// compositions when shared harness fixtures change after the closed study.
 const REVIEWED_CURRENT_STUDY_OVERLAYS = Object.freeze({
+  // C3 adds the opt-in many-worktree file-index corpus and its lab capture;
+  // B7 adds the opt-in scope-residency scenario; the merge with develop adds
+  // its opt-in sidebar reorder and Code Review registry scenarios; the
+  // opt-in delegation-restart-cycles scenario follows; the next merge adds
+  // develop's W5 store arms and 120 Hz frame report, and the one after it
+  // CAN-5651's startup-settle catalog cache seed from the shared helper, and
+  // the opt-in Feed overview scenario composes with them.
   'apps/desktop-app/tests/performance/scenarios.mjs':
     '11d6038fd819fb5aa5f96e454a121cb569ed543cce5d4e30c7e855ba0a99411b',
+  // Passive launch evidence and partial profiler status change diagnostics only.
   'apps/desktop-app/tests/performance/diagnostics.mjs':
     'cb3890f46baee9cf34e560f9576f20a2c9befa92b6178df5ef859b14c91ce890',
+  // CAN-3606 adds bounded Linear issue attachment responses to the shared
+  // fixture; transcript reference previews add team-key catalog and
+  // exact-issue routes.
+  // CAN-4529 shares the control plane's cached JSON body reader so routes on
+  // /graphql can inspect a request and decline it.
   'apps/desktop-app/tests/electron/mock-server/routes/linear.mjs':
     '246ce4fcefec010d2e733b0cbc9447626cd365c7a512b5b681aa2a2ceb164b63',
+  // Turn-state phase 29 adds opt-in lifecycle controls (barriers, attempts,
+  // error modes, request observations); existing scenarios are unchanged.
   'apps/desktop-app/tests/electron/mock-server/control-plane.mjs':
     'e81dc69afa01861ef9c256b013374cd6db720334aafab4b1e0a3ee1e37af5bfa',
   'apps/desktop-app/tests/electron/mock-server/routes/responsesWs.mjs':
     'a9edd302584f93e9799fbfca09d5c7bd9b7b76d8dffd58e68f9c4dafc145a71a',
+  // CAN-3707 adds merge queue responses to the reviewed GitHub mock; CAN-3781
+  // adds pull request watcher responses; CAN-3838 adds the merge queue timeline.
+  // PR #4824 composes those responses with merge queue PR status fixtures;
+  // CAN-3979 adds transcript reference preview responses; CAN-4529 adds
+  // pull request search responses; CAN-4938 adds opt-in Copilot refresh
+  // rotation controls; PR #7217 answers the shared status query by number.
   'apps/desktop-app/tests/electron/mock-server/routes/github.mjs':
     '2e9cb83c87fceca7123465572cc7f02476998e36079a2063317afee8b95e7f49',
+  // Project template checklist coverage (CAN-3032) seeds built-in marketplace
+  // plugins in the plugins cache, and the additionalPlugins docs describe
+  // `details` and `facets` rows for member previews.
   'apps/desktop-app/tests/electron/seeders/seedPluginsCache.mjs':
     '8a4926e6d2c0f7dce21c5b1b3a8d3cd8604c80e6584eddaf20e19ac66e6b43c0',
+  // Start-page recipient coverage adds optional fixture metadata; the reload
+  // check keeps the seeded Launch command alive until revocation stops it.
+  // CAN-4187 can seed a web page into the publisher's preferred layout.
+  // CAN-4908 distinguishes revision-two note bytes for copy consistency coverage.
+  // A comment now names `.claude/skills` as the committed symlink example.
+  // CAN-4785 seeds one mock-served remote image and one unreachable one.
   'apps/desktop-app/tests/electron/seeders/seedSharedContainerRecipientReplicas.mjs':
     'd66c3d0396bd0f199c6724b013db8405626d34fa6ae972795648db75d9681d93',
+  // Project template checklist coverage (CAN-3032) adds template stamping,
+  // starter prompts, default plugin selections, and index merging to the
+  // cowork seeder without changing the study's original bytes.
   'apps/desktop-app/tests/electron/seeders/seedCoworkWorkspace.mjs':
     '70ecdc752d747535445d6ad545197b36a9e1029c89c45917a6cfb9dc2791993f',
+  // CAN-4052 adds the recipient's recoverable share removal and restore routes.
+  // CAN-4266 serves empty signed-in listings for accounts without seeded shares.
+  // CAN-4655 serves revision capability packages and their downloads.
   'apps/desktop-app/tests/electron/mock-server/routes/shared-containers.mjs':
     'cdfdaa6b38cb3f21cde94622acd1215339905cd3f6111fe1693f4091b05e5494',
+  // The shared server now catches rejected and throwing route handlers.
   'apps/desktop-app/tests/electron/mock-server/start.mjs':
     '5fd5993e8e6b15da85d95dbfcf089265a42926645d2f3ddbaf0bdee5734e31d6',
+  // Reject symlinked Git directories and inherited numbered config overrides.
   'demo-apps/lib/git.mjs':
     '6bfbd61985893654924b066533f526acd28ead8dcdbbf2e1547746039c45ddde',
 });
+// The frozen study used the original attribution helper. Both stages now
+// install the reviewed diagnostic resolver, with product bytes unchanged.
 const REVIEWED_CURRENT_DIAGNOSTIC_OVERLAYS = Object.freeze({
   'apps/desktop-app/tests/performance/scenario-failure-diagnostics.mjs':
     Object.freeze({
@@ -962,6 +1025,10 @@ const REVIEWED_CURRENT_DIAGNOSTIC_OVERLAYS = Object.freeze({
 const REVIEWED_LIFECYCLE_HELPER = `${TEST_ROOT}electron/browser-profile-test-lifecycle.mjs`;
 const REVIEWED_LIFECYCLE_HELPER_SHA256 =
   'b2191a0b2253628f906ff6b8d83b018ea4e00de6d36c365812a1682b8fa8a6f4';
+// CAN-3662 seeds Early access through durable Labs choices.
+// Cost's fixture adds these helpers to the shared harness closure. They were
+// absent from the frozen study; admit only the reviewed current bytes.
+// PR #5422 seeds cache tokens for the cost token label assertions.
 const REVIEWED_COST_HARNESS_HELPERS = Object.freeze({
   'apps/desktop-app/tests/electron/seeders/seedCostInsights.mjs':
     'ccaa70de629282d3d650439438d8e7b2d9bb6036be7a620dd016dc682c53fbd9',
@@ -974,40 +1041,65 @@ const REVIEWED_COST_HARNESS_HELPERS = Object.freeze({
   'apps/desktop-app/tests/performance/cost-index-fixture.mjs':
     'e64956dc86938be3a581ecb521857a311381b46fe30d8ecb1d1ea1e35a0c788d',
 });
+// CAN-4386 adds the hosted settings mock and its shared fixture helpers;
+// CAN-4421 extends them for the consolidated Settings rail; CAN-3383 adds the
+// organization data-sharing viewer route; CAN-4532 extends the fixtures for
+// the organization Projects page; CAN-4553 adds organization membership
+// routes and an incoming-invitation fixture; CAN-4558 matches production's
+// organization lists and memory team header, fills settings route gaps and
+// serves the memory fact detail read; PR #6025 adds the account Labs route;
+// CAN-4693 (PR #6134) serves the strict authenticated auth-link mint; PR
+// #6467 reports the organization's GitHub connection in its bootstrap; PR
+// #6634 serves the Appearance page's account data; PR #7366 seeds two billing
+// charges for the Account billing table flow.
 const REVIEWED_HOSTED_SETTINGS_HELPERS = Object.freeze({
   'apps/desktop-app/tests/electron/seeders/hostedSettingsCloud.mjs':
     '7727df3daf3f476fa3a8d1659dd4e853c703c0a92e7cc49347a6bf48199d3288',
   'apps/desktop-app/tests/electron/mock-server/routes/hosted-settings-fixtures.mjs':
     '76aa450ea4dd54fd07f20913ea18cd5f9ea5d4d882ae9e1e9cd97e8887f1a0a0',
+  // CAN-5110: scoped outgoing invitation pages/revocation and seeded creators.
   'apps/desktop-app/tests/electron/mock-server/routes/hosted-settings.mjs':
     '7202c24c96df662d648cb67142c5a4af72afb7c3c2b379550330bcee85942427',
 });
+// CAN-5188 adds the memory sync mock route, absent from the frozen study
+// baseline; the study's scenarios never call it.
 const REVIEWED_MEMORY_SYNC_HELPERS = Object.freeze({
   'apps/desktop-app/tests/electron/mock-server/routes/memory-sync.mjs':
     '76acab5b21ecbc468f79ae273e1f79c3d21b75f16321631dd5a2d7173276a859',
 });
+// Sidebar reorder adds two helpers absent from the frozen study baseline.
 const REVIEWED_SIDEBAR_REORDER_HELPERS = Object.freeze({
   'apps/desktop-app/tests/performance/sidebar-reorder-scenario.mjs':
     '155e987d7ffc48c782261daddcd72c872676c52f2dccbaec62d002ae9e9f4927',
   'apps/desktop-app/tests/electron/sidebarReorderFixture.mjs':
     'd301684eddfe4d9f10d8bc8f87ca6037fe511557b3077e4584d602f70f6cba67',
 });
+// CAN-5022 extracts the existing catalog from the cloud route. Pin the helper
+// bytes separately while preserving the closed study's original route source.
+// CAN-5651 reads the served catalog version from source through a shared
+// helper that the startup-settle cache seed also uses.
 const REVIEWED_GATEWAY_CATALOG_HELPERS = Object.freeze({
   'apps/desktop-app/tests/electron/mock-server/routes/ai-gateway-catalog.mjs':
     '3694fbd3a00c10d6d651c1b59c34a538cada399d13bf9a080a519353bb5f6379',
   'apps/desktop-app/tests/electron/ai-gateway-catalog-versions.mjs':
     '562ad4760f7dbd3c0b94094f96fba573344fbf27861b20f9a60eaed84d82a020',
 });
+// CAN-4495 adds the opt-in Code Review registry workload, absent from the
+// frozen study baseline.
 const REVIEWED_CODE_REVIEW_REGISTRY_HELPERS = Object.freeze({
   'apps/desktop-app/tests/performance/code-review-registry-scenario.mjs':
     '43278aae640f28f4fd8b8dadc452444fb8427307138ab98650224e4820972255',
 });
+// CAN-5532 adds the opt-in W5 store arm workloads, absent from the frozen
+// study baseline.
 const REVIEWED_W5_STORE_HELPERS = Object.freeze({
   'apps/desktop-app/tests/performance/w5-store-arms.mjs':
     '7b93d96005b2f16ae556d51819b4e15027aabee43967d3bb0360257787c693bd',
   'apps/desktop-app/tests/performance/w5-store-scenario.mjs':
     '1e4cc446b6f7528b6c797109f0984b702ef0f818b3ffe874949ac582bd07e1bb',
 });
+// CAN-8686 adds the Workflow runs locator helper that canopyApp.mjs and
+// scenarios.mjs import, absent from the frozen study baseline.
 const REVIEWED_WORKFLOW_RUNS_HELPERS = Object.freeze({
   'apps/desktop-app/tests/electron/workflowRunsSection.mjs':
     '1dd9ad114a717390bf4812db8467b3e8d1cdd466eb38dfbb9294d237f9bed3df',
@@ -1018,6 +1110,7 @@ const REVIEWED_ADDED_HARNESS_HELPERS = Object.freeze([
   ...Object.keys(REVIEWED_SIDEBAR_REORDER_HELPERS),
   ...Object.keys(REVIEWED_CODE_REVIEW_REGISTRY_HELPERS),
   ...Object.keys(REVIEWED_W5_STORE_HELPERS),
+  // CAN-3753: matched local smoke policy; closed studies retain strict gating.
   'apps/desktop-app/tests/performance/host-measurement.mjs',
   'apps/desktop-app/tests/performance/smoke-acceptance.mjs',
   'apps/desktop-app/tests/performance/scenario-failure-diagnostics.mjs',
@@ -1029,6 +1122,7 @@ const REVIEWED_ADDED_HARNESS_HELPERS = Object.freeze([
   ...Object.keys(REVIEWED_MEMORY_SYNC_HELPERS),
   ...Object.keys(REVIEWED_COST_HARNESS_HELPERS),
   'apps/desktop-app/tests/electron/cowork-summary-fixture.mjs',
+  // B7 adds the deterministic scope-residency fixture.
   'apps/desktop-app/tests/performance/scope-residency-fixture.mjs',
   'apps/desktop-app/tests/electron/fixtures/curatedPipelinesCloud.mjs',
   'apps/desktop-app/tests/electron/mock-server/request-guard.mjs',
@@ -1040,10 +1134,15 @@ const REVIEWED_ADDED_HARNESS_HELPERS = Object.freeze([
   'apps/desktop-app/tests/electron/seeders/seedOrgContextScoping.mjs',
   'apps/desktop-app/tests/electron/seeders/seedPinnedItemsFixture.mjs',
   'apps/desktop-app/tests/electron/seeders/seedPipelineShareUnresolvedInvocations.mjs',
+  // #5948: canonical turn lifecycle receipts for injected E2E turns.
   'apps/desktop-app/tests/electron/seeders/publishTurnLifecycle.mjs',
+  // Foreground-first A0: the 80k-row lab transcript fixture and its driver.
   'apps/desktop-app/tests/electron/lab-transcript-fixture.mjs',
   'apps/desktop-app/tests/electron/lab-transcript-driver.mjs',
+  // Foreground-first C2: the many-chat residency fixture.
   'apps/desktop-app/tests/electron/many-chat-fixture.mjs',
+  // The delegation-restart-cycles scenario reuses the Electron flows'
+  // transcript rewrite observer and background drawer helper.
   'apps/desktop-app/tests/electron/backgroundDrawer.mjs',
   'apps/desktop-app/tests/electron/delegationStorageWorkload.mjs',
   'apps/desktop-app/tests/electron/stress-transcript-driver.mjs',
@@ -1212,6 +1311,7 @@ export function matchedHarnessSource(file, before, after) {
       ].includes(file),
       `Unreviewed harness delta: ${file}`,
     );
+  // Preserve previously reviewed original Windows/callback helpers; unused by this macOS study.
   return before;
 }
 export function assertAllowedHarnessOverlay(file) {
@@ -1302,6 +1402,8 @@ export async function harnessFiles(root) {
 }
 
 export async function assertMatchedBuildInputs(roots) {
+  // Keep the closed study's input inventory: later cache helpers do not exist
+  // at its pinned baseline. Required historical inputs must still match exactly.
   for (const file of [
     'scripts/build-e2e.mjs',
     'scripts/lib/e2e-build-cache.mjs',
@@ -1376,6 +1478,7 @@ async function manifest(root, relative = '', checkRoot = root) {
   }
   return result;
 }
+/** Only the observed node-pty 1.1.0 node-gyp bookkeeping fields may vary by checkout. */
 function normalizeNodePtyBookkeeping(file, source, root) {
   if (file === 'node_modules/node-pty/build/config.gypi') {
     const line = `    "local_prefix": ${JSON.stringify(root)},`;
@@ -1391,6 +1494,7 @@ function normalizeNodePtyBookkeeping(file, source, root) {
     .split('\n')
     .map((line) => {
       if (!line.startsWith('cmd_regen_makefile = ')) return line;
+      // Do not replace arbitrary paths, other variables, includes, recipes or file content.
       const locations = [
         [
           `; ${root}/node_modules/node-gyp/gyp/gyp_main.py `,
@@ -1414,6 +1518,7 @@ function normalizeNodePtyBookkeeping(file, source, root) {
         ],
       ];
       for (const [from, to] of locations) {
+        // The final include may be followed by another token or end-of-line only.
         const index = line.indexOf(from);
         if (
           index >= 0 &&
@@ -1427,6 +1532,7 @@ function normalizeNodePtyBookkeeping(file, source, root) {
     })
     .join('\n');
 }
+/** pnpm checkouts carry pnpm-lock.yaml; older (npm) checkouts package-lock.json. */
 export async function stagePackageManager(root) {
   try {
     await lstat(path.join(root, 'pnpm-lock.yaml'));
@@ -1444,6 +1550,7 @@ export async function stagePackageManager(root) {
     };
   }
 }
+// pnpm's own install bookkeeping (timestamps, absolute paths), not dependencies.
 const PNPM_BOOKKEEPING = new Set([
   'node_modules/.modules.yaml',
   'node_modules/.pnpm-workspace-state-v1.json',
@@ -1455,6 +1562,7 @@ export async function dependencyManifest(root) {
     JSON.parse(await readFile(path.join(root, file), 'utf8'));
   const packageJson = await readJson('package.json');
   const pnpm = (await stagePackageManager(root)).lockfile === 'pnpm-lock.yaml';
+  // A pnpm lockfile has no install-path map; workspace links are checked below.
   const lock = pnpm ? null : await readJson('package-lock.json');
   const workspaces = pnpm
     ? (await readFile(path.join(root, 'pnpm-workspace.yaml'), 'utf8'))
@@ -1549,6 +1657,7 @@ export async function dependencyManifest(root) {
       );
       await walk(location);
     } catch (error) {
+      // Only absence of the root is permitted; a broken descendant link is a failure.
       if (error.code !== 'ENOENT' || location === 'node_modules') throw error;
       await assert.rejects(lstat(path.join(root, location)), {
         code: 'ENOENT',
@@ -1769,6 +1878,8 @@ export async function withLocalE2ELease(
   operation,
   { env = process.env, signal, acquire = applyDevScriptSafetyWithWait } = {},
 ) {
+  // It measures performance, so it takes the performance lane, which keeps
+  // every other guarded run off the host while it runs.
   const safety = await acquire({ suite: 'performance', env, signal });
   const owner = { memory: safety.memory, lease: safety.lease?.metadata };
   try {
@@ -2044,6 +2155,10 @@ export function observeMockCommandOutput(
     child.stderr.on('data', receive);
   };
 }
+/** An existing original member anchors a still-owned PGID, even if its leader
+ * exited. Reparenting is expected after runner failure; PID, PGID, start time
+ * and command must still match. A reused group with no live anchor is foreign.
+ */
 export function verifiedMockCleanupGroups(observation, snapshot) {
   const rows = processRows(snapshot);
   return observation.groups.flatMap((group) => {
@@ -2075,6 +2190,8 @@ export function verifiedMockCleanupGroups(observation, snapshot) {
 export async function completeMockCommandCleanup(record, deadline) {
   if (!record.mockStartup) return;
   const startedAt = Date.now();
+  // Preserve the prior ten-second local cleanup cap, including fresh identity
+  // snapshots and post-KILL disappearance/reaping. Reserve half for escalation.
   const cleanupDeadline = Math.min(startedAt + 10_000, deadline);
   const termDeadline = startedAt + Math.max(0, cleanupDeadline - startedAt) / 2;
   const cleanup = { maximumMs: 10_000, actions: [] };
@@ -2190,7 +2307,7 @@ export async function prepareE2EPaths(
     workspace,
     'Output must be a new workspace child',
   );
-  await mkdir(output);
+  await mkdir(output); // No reuse, even for an unsuccessful previous population.
   return { roots, output, workspace };
 }
 
@@ -2802,6 +2919,7 @@ async function executeStudy(
       `${JSON.stringify(batch.nativeBaselineUiOverlay, null, 2)}\n`,
     );
     await save();
+    // Resolve the executed harness closure, including spawned support entrypoints.
     const files = await harnessFiles(roots.candidate);
     const overlay = [];
     for (const file of [...files].sort()) {

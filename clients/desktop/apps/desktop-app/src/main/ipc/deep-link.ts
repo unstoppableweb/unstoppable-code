@@ -35,6 +35,13 @@ import {
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/**
+ * Whether this build's landing resolves each share kind the protocol names
+ * (CAN-9636). Exhaustive, so a new kind needs a decision here; `false` asks
+ * the reader to update instead of calling the share unavailable (for a UUID
+ * id; a `shared-container` token stays not found). `bot` and
+ * `shared-container` open their own landings and never resolve here.
+ */
 const SHARE_KIND_RESOLVES: Readonly<
   Record<DesktopShareDeepLinkEntity, boolean>
 > = {
@@ -49,10 +56,12 @@ const SHARE_KIND_RESOLVES: Readonly<
   'shared-container': false,
 };
 
+// A Map, not an object lookup: `constructor` or `toString` is not a kind.
 const SHARE_KIND_RESOLVES_BY_NAME: ReadonlyMap<string, boolean> = new Map(
   Object.entries(SHARE_KIND_RESOLVES),
 );
 
+/** `true`/`false` for a kind the protocol names, `undefined` otherwise. */
 function shareKindResolves(entity: unknown): boolean | undefined {
   return typeof entity === 'string'
     ? SHARE_KIND_RESOLVES_BY_NAME.get(entity)
@@ -64,6 +73,13 @@ type ResolvePins = Omit<
   '_meta' | 'entity' | 'externalId' | 'audience' | 'automationSource'
 >;
 
+/**
+ * The install pins the renderer forwards from the parsed deep link. IPC
+ * payloads are untrusted: a pipeline, Blueprint or automation pin is sent on
+ * only when well-formed (a malformed one degrades to an unpinned resolve), and
+ * a Collection pin that cannot match any snapshot is `null` (the landing
+ * answers `share-changed`, as when it was compared in main).
+ */
 function parsePins(entity: string, request: object): ResolvePins | null {
   const read = (key: string): unknown => Reflect.get(request, key);
   if (entity === 'collection') {
@@ -103,6 +119,15 @@ function parsePins(entity: string, request: object): ResolvePins | null {
   return pins;
 }
 
+/**
+ * The reader's own organization that owns a scoped Agent share refused for
+ * the active context (CAN-10112), or `null`. The share is read again only for
+ * its owner, which is matched against the reader's on-device organization
+ * list; the name comes from that list. Any other owner, a failed read, or the
+ * owning organization already being active yields `null`, so a share of an
+ * organization the reader doesn't belong to stays `not-found`. The daemon
+ * answers this itself for every other kind.
+ */
 async function organizationSwitchFor(
   externalId: string,
 ): Promise<{ id: string; name: string } | null> {
@@ -117,6 +142,7 @@ async function organizationSwitchFor(
     if (typeof owner !== 'object') return null;
     const service = getWorkspaceContextService();
     const { context, organizations } = service.getState();
+    // The personal organization opens only in Personal, never by switching.
     if (
       owner.organizationId === service.personalOrganizationId() ||
       (context.kind === 'organization' &&
@@ -134,10 +160,16 @@ async function organizationSwitchFor(
   }
 }
 
+/** The cloud status each daemon-classified Agent sharing refusal stands for. */
 const AGENT_SHARING_REFUSAL_STATUS: Readonly<
   Record<AgentSharingRefusal, 401 | 403 | 404>
 > = { 'not-found': 404, forbidden: 403, unauthenticated: 401 };
 
+/**
+ * The scoped Agent arm, already served by core-daemon
+ * (`core.agentSharing.get`): a team or organization Agent link, or a public
+ * Agent link the public read did not find while Agent resource contexts are on.
+ */
 async function resolveScopedAgentShare(
   externalId: string,
   scoped: boolean,
@@ -148,6 +180,8 @@ async function resolveScopedAgentShare(
       snapshot: await getScopedAgentShareSnapshot(externalId),
     };
   } catch (error) {
+    // Lanes raise their policy denials as plain `<Noun> unavailable (…)`
+    // errors, which are unavailable shares like the typed denial.
     if (isResourceContextRefusal(error)) {
       const organization =
         resourceContextRefusalReason(error) === 'context-mismatch' && scoped
@@ -162,6 +196,8 @@ async function resolveScopedAgentShare(
       error.code === 'missing-api-key'
     )
       return { ok: false, reason: 'sign-in-required' };
+    // One mapping for a cloud answer, whether main read it or the daemon
+    // classified it (scoped model presets, CAN-10125).
     const status =
       error instanceof CanopyCloudClientError && error.code === 'http-error'
         ? error.status
@@ -175,9 +211,27 @@ async function resolveScopedAgentShare(
   }
 }
 
+/**
+ * Resolves a deep-linked share to its pinned snapshot for the landing modal
+ * (CAN-2361). The renderer holds the parsed deep-link payload, so this
+ * re-validates the id shape and the reviewed install pins, then asks
+ * core-daemon (`core.share.resolve`, CAN-9913 L7), which reads the share and
+ * collapses failures to a typed result: `not-found` for unavailable shares
+ * (including uniform 404 and policy denial), `sign-in-required` for missing or
+ * expired credentials, `not-a-member` for account access refusals (403),
+ * `client-upgrade-required` for a package share this build cannot install
+ * (426), `share-changed` when the share was republished after the recipient
+ * reviewed it, `context-mismatch` for a scoped share owned by one of the
+ * reader's own organizations while another context is active (CAN-10112), and
+ * `cloud-unreachable` for everything else, including an unavailable daemon:
+ * main never reads the share itself. `unsupported-kind` is answered here for
+ * a well-formed link to a kind this build cannot open.
+ */
 export async function resolveShareSnapshot(
   request: unknown,
 ): Promise<DeepLinkResolveShareResponse> {
+  // IPC payloads are untrusted: narrow structurally instead of trusting the
+  // renderer-declared type.
   if (typeof request !== 'object' || request === null) {
     return { ok: false, reason: 'not-found' };
   }
@@ -189,6 +243,7 @@ export async function resolveShareSnapshot(
     entity === 'automation' && automationSource === 'curated';
   const resolves = shareKindResolves(entity);
   if (resolves === false) {
+    // A fixed reason: nothing from the request reaches the reader.
     return typeof externalId === 'string' &&
       UUID_PATTERN.test(externalId) &&
       automationSource === undefined
@@ -225,9 +280,11 @@ export async function resolveShareSnapshot(
     agentResourceContextEnabled()
   )
     return resolveScopedAgentShare(externalId, false);
+  // The snapshot is the cloud's pinned share, forwarded as the landing reads it.
   return result as DeepLinkResolveShareResponse;
 }
 
+/** Structural narrowing for the renderer-reported funnel legs. */
 export function parseHandoffEventRequest(request: unknown): {
   entity:
     | 'skill'
@@ -258,6 +315,7 @@ export function parseHandoffEventRequest(request: unknown): {
       entity !== 'pipeline' &&
       entity !== 'plugin' &&
       entity !== 'agent' &&
+      // CAN-9527: the install modal's Add, counted by the share's beacon.
       entity !== 'bot' &&
       entity !== 'workspace' &&
       entity !== 'collection' &&
@@ -288,6 +346,7 @@ export function registerDeepLinkHandlers(): void {
     (_event, request): void => {
       const parsed = parseHandoffEventRequest(request);
       if (!parsed) return;
+      // Fire-and-forget by contract; the reporter itself never throws.
       void reportShareHandoffEvent(parsed);
     },
   );

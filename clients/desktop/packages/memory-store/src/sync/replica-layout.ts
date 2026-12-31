@@ -9,6 +9,13 @@ import {
   type MemoryScopeRef,
 } from '@canopy/protocol/memory-sync';
 
+/*
+ * Where an account's replicas live under `<data>/memory-replicas/`
+ * (docs/planning/2026-10-27-cloud-memory-sync/README.md §16.1). The root is
+ * passed in, so the engine never reads an app path itself.
+ */
+
+/** A scope ref as a stable key: `user` or `project:<projectId>`. */
 export function memoryScopeKey(scope: MemoryScopeRef): string {
   return scope.kind === 'user' ? 'user' : `project:${scope.projectId}`;
 }
@@ -25,10 +32,12 @@ export function memoryReplicaScopeDir(
   accountId: string,
   scope: MemoryScopeRef,
 ): string {
+  // The protocol's segments start with the root's own name.
   const [, ...segments] = memoryReplicaPathSegments(accountId, scope);
   return join(replicasRoot, ...segments);
 }
 
+/** `<account>/projects`, where the account's project scope replicas live. */
 export function memoryReplicaProjectsDir(
   replicasRoot: string,
   accountId: string,
@@ -54,6 +63,7 @@ export type MemorySyncPrivateFolder =
   | 'conflicts'
   | 'displaced';
 
+/** `<scope>/.sync/<folder>`, ignored by every memory reader. */
 export function memorySyncPrivateDir(
   scopeDir: string,
   folder: MemorySyncPrivateFolder,

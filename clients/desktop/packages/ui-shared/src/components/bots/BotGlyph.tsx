@@ -13,9 +13,6 @@ import {
   REPLAY_BLOCK_CLASS,
   REPLAY_MASK_CLASS,
 } from '../../lib/replay-privacy';
-import { AgentStateGlyph } from '../AgentStateGlyph';
-import { BotShapeMark } from './BotShapeMark';
-import { readBotShape, sidebarBotGlyph } from './bot-shapes';
 import { BOT_ICON_OPTIONS } from './bot-icons';
 import { useBotColorTheme } from './useBotColorTheme';
 
@@ -23,9 +20,12 @@ export type BotGlyphSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl';
 export interface BotGlyphProps {
   readonly value: BotGlyphValue;
   readonly size?: BotGlyphSize;
+  /** Omit beside a visible Bot name; decorative by default. */
   readonly label?: string;
-  readonly sidebarBotId?: string;
-  readonly working?: boolean;
+  /**
+   * `false` draws an emoji on its own, without the muted tile behind it, as
+   * a sidebar row does. The default and icon glyphs keep their tiles.
+   */
   readonly emojiTile?: boolean;
 }
 const SIDE = {
@@ -33,6 +33,7 @@ const SIDE = {
   sm: 'h-5 w-5',
   md: 'h-8 w-8',
   lg: 'h-12 w-12',
+  // A shared Bot's landing card (CAN-10052).
   xl: 'h-16 w-16',
 } as const;
 const CORNER = {
@@ -42,11 +43,13 @@ const CORNER = {
   lg: 'rounded-xl',
   xl: 'rounded-2xl',
 } as const;
+// The DESIGN.md scale takes precedence over the mock's off-scale 11/13/26px.
 const ICON: Readonly<Record<BotGlyphSize, IconSize>> = {
   xs: 'xs',
   sm: 'xs',
   md: 'lg',
   lg: '2xl',
+  // The icon scale stops at 24px.
   xl: '2xl',
 };
 const EMOJI = {
@@ -57,16 +60,20 @@ const EMOJI = {
   xl: 'text-3xl',
 } as const;
 
+/**
+ * User identity exception: an emoji is content, never a control/status icon.
+ * The emoji field is user text, so session replay masks it, as it masks the
+ * Bot name; manifest icons are fixed artwork and stay visible. An image
+ * avatar (CAN-9943) is user content too: replay blocks it, and it draws in
+ * a circle. Its bytes were checked when the glyph was read; an image whose
+ * body still fails to decode falls back to the default mark.
+ */
 export function BotGlyph({
-  value: stored,
-  sidebarBotId,
-  working = false,
+  value,
   size = 'sm',
   label,
   emojiTile = true,
 }: BotGlyphProps): JSX.Element {
-  const value = sidebarBotId ? sidebarBotGlyph(sidebarBotId, stored) : stored;
-  const choice = readBotShape(value);
   const ref = useRef<HTMLSpanElement>(null);
   const theme = useBotColorTheme(ref);
   const [brokenSource, setBrokenSource] = useState<string | null>(null);
@@ -82,11 +89,9 @@ export function BotGlyph({
         ? null
         : AppAdvisorIcon;
   const tile =
-    choice || (value.kind === 'emoji' && !emojiTile) || image
-      ? ''
-      : 'bg-muted ';
+    (value.kind === 'emoji' && !emojiTile) || image ? '' : 'bg-muted ';
   const shape = image ? 'overflow-hidden rounded-full' : CORNER[size];
-  const avatar = (
+  return (
     <span
       ref={ref}
       role={label ? 'img' : undefined}
@@ -95,16 +100,11 @@ export function BotGlyph({
       className={`inline-flex shrink-0 select-none items-center justify-center ${tile}fg-secondary leading-none ${SIDE[size]} ${shape}`}
       style={
         colors && value.kind === 'icon'
-          ? {
-              color: colors.ink,
-              backgroundColor: choice ? undefined : colors.tile,
-            }
+          ? { color: colors.ink, backgroundColor: colors.tile }
           : undefined
       }
     >
-      {choice ? (
-        <BotShapeMark {...choice} working={working} />
-      ) : Glyph ? (
+      {Glyph ? (
         <Glyph size={ICON[size]} aria-hidden="true" />
       ) : image ? (
         <img
@@ -119,20 +119,6 @@ export function BotGlyph({
           {value.emoji}
         </span>
       ) : null}
-    </span>
-  );
-  if (!sidebarBotId) return avatar;
-  return (
-    <span className="relative inline-flex">
-      {avatar}
-      {working && !choice && (
-        <span
-          className="absolute -left-1 bottom-0 inline-flex rounded-full bg-sidebar"
-          aria-hidden="true"
-        >
-          <AgentStateGlyph state="working" sizePx={12} tooltip={false} />
-        </span>
-      )}
     </span>
   );
 }

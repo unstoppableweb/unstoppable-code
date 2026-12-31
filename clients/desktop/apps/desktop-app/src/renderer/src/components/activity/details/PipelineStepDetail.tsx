@@ -81,12 +81,32 @@ interface PipelineStepDetailProps {
   attempt: number;
   iteration: number;
   source: SelectedStepSource;
+  /** Opens a terminal-mode step's worker; defaults to the Workers page. */
   onViewWorker?: (workerId: string) => void;
+  /**
+   * Read-only archived source. Logs are read once through the archive
+   * transport, never `window.pipelines.readStepLog`, and live-only controls
+   * (the worker jump) are hidden.
+   */
   archivedSource?: ArchivedPipelineSource;
+  /**
+   * Whether this live step may hold a log interest (the detail's visibility
+   * gate). Defaults to true; ignored for archived steps.
+   */
   logsEnabled?: boolean;
+  /**
+   * Personal or organization owner of the run, for the billing line
+   * (CAN-7256). Absent when the host has no execution state.
+   */
   ownerKind?: PipelineStepBillingOwnerKind;
 }
 
+/**
+ * Remembers whether a step's transcript source has produced a renderable
+ * message, probing only while the answer is still unknown. Once a message
+ * exists the answer cannot change for that source, so a running transcript
+ * is not re-parsed on every output frame just to pick the default view.
+ */
 function useRichTranscriptDetected(
   sourceKey: string,
   lines: string[],
@@ -116,6 +136,13 @@ function useRichTranscriptDetected(
   return detected;
 }
 
+/**
+ * Self-contained per-step detail for the GitHub-Actions-style job view. Holds
+ * a log interest for its step while mounted (the persisted log joined with
+ * live output), and renders the same detail sections (Timing / Configuration
+ * / Shell command / Inputs / Outputs) the modal shows today, followed by the
+ * log output (raw ANSI or a Rich / Raw transcript toggle for agent steps).
+ */
 export function PipelineStepDetail({
   executionId,
   jobId,
@@ -130,6 +157,8 @@ export function PipelineStepDetail({
   ownerKind,
 }: PipelineStepDetailProps): JSX.Element {
   const archived = archivedSource !== undefined;
+  // A panel keeps the user's raw/rich choice across remounts; until they
+  // choose, a detected transcript switches to rich automatically.
   const logViewSessionKey = stepSessionKey({
     executionId,
     jobId,
@@ -158,6 +187,8 @@ export function PipelineStepDetail({
     }));
   };
 
+  // Log output search — ANSI (plain) and DOM (rich transcript) executors,
+  // restored to match the pre-rework details modal behavior.
   const ansiSearch = useAnsiSearch();
   const richContentRef = useRef<HTMLDivElement>(null);
   const richSearchExecutor = useMemo<SearchExecutor>(
@@ -174,10 +205,16 @@ export function PipelineStepDetail({
     [stepResult],
   );
   const isStepRunning = stepResult?.status === 'running';
+  // CAN-10162 R5: a step a Bot's mode stopped waits on the person.
   const stepBlock =
     stepResult?.status === 'failure'
       ? parseBotModeStepBlock(stepResult.bot_mode_block)
       : undefined;
+  // Only a settled step is terminal for its log. Pending, paused, and
+  // not-yet-started steps are not, so a direct move to a settled state (which
+  // coalesced or batched events can deliver without an observed `running`)
+  // still produces the terminal edge that triggers the final authoritative
+  // read. A step first observed settled is read exactly once.
   const isStepSettled = isTerminalStepStatus(stepResult?.status);
   const identity = useMemo(
     () => ({
@@ -198,6 +235,10 @@ export function PipelineStepDetail({
     ],
   );
 
+  // One interest serves the plain log and, for every current writer, the rich
+  // transcript too (the transcript is the same file). A distinct transcript
+  // file is read separately, and only once the step has settled: while it
+  // runs the live plain log is its source.
   const liveLogPlain = useStepLogInterest({
     identity,
     logFilePath: logSources.plainLogFile,
@@ -214,6 +255,8 @@ export function PipelineStepDetail({
     enabled: !archived && logsEnabled && richIsSeparateSource && !isStepRunning,
     acceptsLiveOutput: false,
   });
+  // An archived step is immutable: each file is read once through the
+  // archive transport.
   const archivedIdentity = {
     executionId,
     jobId,
@@ -251,6 +294,8 @@ export function PipelineStepDetail({
       : liveSeparateRichLog.status === 'loading'
     : loadingPlain;
 
+  // The transcript is parsed once, by `TranscriptViewer`, and only while the
+  // rich view is shown. Choosing the default view needs only a bounded probe.
   const richSourceKey = [
     logSources.richLogFile ?? '',
     richIsSeparateSource && !isStepRunning ? 'settled' : 'live',
@@ -283,9 +328,13 @@ export function PipelineStepDetail({
   const loadingOutput =
     logViewMode === 'rich' ? !isStepRunning && loadingRich : loadingPlain;
 
+  // The rich transcript searches the rendered DOM; plain logs search the ANSI
+  // text. Route the FindBar to whichever view is active.
   const useRichSearch = logViewMode === 'rich' && richTranscriptAvailable;
   const activeSearch = useRichSearch ? richSearch : ansiSearch;
 
+  // Auto-switch to rich when a transcript becomes available unless the user
+  // manually toggled the log view for this step.
   useEffect(() => {
     if (!userToggledLogViewRef.current && richTranscriptDetected) {
       setLogViewModeState('rich');
@@ -328,6 +377,7 @@ export function PipelineStepDetail({
     Object.keys(stepDef.with ?? {}).length > 0 ||
     Object.keys(stepDef.env ?? {}).length > 0;
   const hasOutputs =
+    // The route keys render as the billing line, not as outputs.
     Object.keys(stepResult?.outputs ?? {}).some(
       (key) => !STEP_BILLING_ROUTE_OUTPUT_KEYS.has(key),
     ) ||
@@ -338,6 +388,10 @@ export function PipelineStepDetail({
   const shellCommandContent = stepDef.run ? (
     <ShellCommandContent step={stepDef} stepResult={stepResult} />
   ) : null;
+  // Inputs carry prompts and resolved env values, and outputs carry agent
+  // results, dynamic env, and error output, so each section body is blocked
+  // while its heading stays recorded. The wrapper keeps the section's
+  // parent gap rhythm between its tables.
   const inputsContent = showStepConfig ? (
     <div className={`${POSTHOG_REPLAY_BLOCK_CLASS} flex flex-col gap-2`}>
       <KeyValueTable
@@ -410,6 +464,7 @@ export function PipelineStepDetail({
             intent="destructive"
             title="Step failed"
           >
+            {/* Step error text is command output: blocked from session replay. */}
             <span
               className={`${POSTHOG_REPLAY_BLOCK_CLASS} whitespace-pre-wrap break-words font-mono`}
             >

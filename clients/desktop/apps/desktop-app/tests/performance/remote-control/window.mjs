@@ -1,3 +1,11 @@
+/**
+ * The controlling computer's window in the Remote Control workload
+ * (CAN-7754). It receives every push and invoke result the controller
+ * structured-clones to it, the way the remote window's renderer does, and
+ * records when each one arrived: a push against the host's send time, a
+ * keystroke echo against the controller's write, and a transcript page
+ * against the start of its invoke. All three threads share one clock.
+ */
 import { performance } from 'node:perf_hooks';
 import { parentPort } from 'node:worker_threads';
 
@@ -38,6 +46,8 @@ function receive(message) {
   }
   const stamp = sentAt(message.args);
   if (stamp === null) return;
+  // All threads share one clock, so a negative latency is a harness error;
+  // throwing fails the sample.
   if (arrivedAtMs < stamp.atMs) {
     throw new Error(`A ${stamp.kind} arrived before its recorded send time.`);
   }

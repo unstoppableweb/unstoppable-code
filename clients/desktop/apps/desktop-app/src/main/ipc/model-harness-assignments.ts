@@ -1,4 +1,4 @@
-import type { IpcMainInvokeEvent } from 'electron';
+import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import {
   IPC_CHANNELS,
   type ModelHarnessAssignmentSnapshot,
@@ -33,6 +33,7 @@ export class ModelHarnessAssignmentIpcError extends Error {
   }
 }
 
+/** Backend-owned policy/persistence adapter consumed by the IPC transport. */
 export interface ModelHarnessAssignmentController {
   load(): Promise<ModelHarnessAssignmentSnapshot>;
   set(
@@ -87,6 +88,11 @@ function readModelId(value: unknown): string {
       'modelId must be a non-empty string',
     );
   }
+  // Model registry keys legitimately include provider slashes, Ollama colons,
+  // agent underscores, and tier brackets, so the generic `[a-z0-9-]` IPC id
+  // validator is not the right domain contract. Validate the model-id grammar
+  // directly and reject path syntax instead of weakening the boundary based
+  // on whether an attacker-controlled value happens to exist in a catalog.
   if (
     !isSyntacticallyValidModelId(value.modelId) ||
     value.modelId.includes('..') ||
@@ -141,6 +147,10 @@ async function withStableAssignmentError<T>(
               : 'INVALID_REQUEST';
       throw new ModelHarnessAssignmentIpcError(code, error.message);
     }
+    // The daemon writes the overrides file (CAN-9905) and runs the policy
+    // (CAN-5092): its refusals (a file it cannot read or set aside, a newer
+    // version, a write that kept losing to another writer, a catalog it
+    // lost) and an unreachable daemon keep their words.
     if (
       (error instanceof CanopyOperationError &&
         (error.payload.code?.startsWith('core.model.harnessOverrides.') ||
@@ -196,4 +206,11 @@ export function registerModelHarnessAssignmentHandlers(): void {
       return snapshot;
     },
   );
+}
+
+/** Test-only cleanup matching Electron's one-handler-per-channel contract. */
+export function removeModelHarnessAssignmentHandlers(): void {
+  ipcMain.removeHandler(IPC_CHANNELS.harnessAssignmentsLoad);
+  ipcMain.removeHandler(IPC_CHANNELS.harnessAssignmentsSet);
+  ipcMain.removeHandler(IPC_CHANNELS.harnessAssignmentsReset);
 }

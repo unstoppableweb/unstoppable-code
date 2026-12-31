@@ -27,6 +27,7 @@ export type W5BackupBootstrapProtection = Parameters<
   CanopyDaemonBeforeSpawn['run']
 >[1];
 
+// An uncertain worker exit must not let GC release permanent exclusion.
 const unconfirmedBootstrapPresence = new Set<W5RootPresence>();
 let bootstrapRetired = false;
 let bootstrapFlight: Promise<unknown> | undefined;
@@ -38,6 +39,7 @@ function requireBootstrapActive(): void {
     throw new Error('The W5 bootstrap worker has not exited.');
 }
 
+/** One-way fence; a handoff must await the capture's confirmed worker exit. */
 export async function retireW5BackupBootstrap(): Promise<void> {
   bootstrapRetired = true;
   await bootstrapFlight;
@@ -45,6 +47,7 @@ export async function retireW5BackupBootstrap(): Promise<void> {
     throw new Error('The W5 bootstrap worker has not exited.');
 }
 
+/** Startup-claim holder only, before ordinary W5 I/O. Not offline migration. */
 export async function withW5BackupBootstrap<T>(
   context: W5BackupContext,
   protectionInput: W5BackupBootstrapProtection,
@@ -96,6 +99,8 @@ async function runW5BackupBootstrap<T>(
   const self = await platform.supervision.inspectProcess({ pid: process.pid });
   if (self.state !== 'running')
     throw new Error('W5 bootstrap identity unavailable.');
+  // The desktop may already hold shared presence; cold bootstrap must coexist
+  // with that host while independently fencing offline maintenance.
   const presence = await acquireW5RootPresence(
     dataRoot,
     'host',
@@ -193,11 +198,13 @@ async function runW5BackupBootstrap<T>(
       },
     );
   } finally {
+    // The capability retires before exclusion releases; uncertain exit retains both claims.
     revoke?.();
     await stopBootstrap();
   }
 }
 
+/** A separate recovery-only host, never the ordinary desktop host. */
 export function createW5BackupBootstrapContext(
   dataRoot: string,
 ): W5BackupContext {

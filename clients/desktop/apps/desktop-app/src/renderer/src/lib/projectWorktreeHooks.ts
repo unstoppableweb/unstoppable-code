@@ -14,6 +14,10 @@ export function createAppliedProjectWorktreeHooksKey(
   return `${projectId}/${worktreeId}`;
 }
 
+/**
+ * Merge base effective hooks + local overrides + source hooks.
+ * Mirrors applySingleRepoWorktreeSourceScripts.
+ */
 export function applySingleRepoWorktreeSourceHooks(
   baseEffectiveHooks: HookOverrides | undefined,
   localOverrides: HookOverrides | undefined,
@@ -24,10 +28,12 @@ export function applySingleRepoWorktreeSourceHooks(
     ...(baseEffectiveHooks ?? {}),
   };
 
+  // Remove all triggers that were in the previously loaded source
   for (const triggerName of Object.keys(loadedSourceHooks)) {
     delete nextHooks[triggerName];
   }
 
+  // Apply the current source hooks
   for (const [triggerName, editableActions] of Object.entries(sourceHooks)) {
     if (!Array.isArray(editableActions)) {
       continue;
@@ -41,6 +47,7 @@ export function applySingleRepoWorktreeSourceHooks(
     }
   }
 
+  // Apply local overrides on top
   const normalizedLocalOverrides = normalizeHookInputMap(localOverrides);
   if (normalizedLocalOverrides) {
     for (const [triggerName, value] of Object.entries(
@@ -53,6 +60,9 @@ export function applySingleRepoWorktreeSourceHooks(
   return normalizeHookInputMap(nextHooks);
 }
 
+/**
+ * Get effective hooks for a single-repo worktree (from store cache or project default).
+ */
 export function getSingleRepoWorktreeEffectiveHooks(
   project: SingleRepoSidebarItem,
   worktreeId: string,

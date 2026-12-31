@@ -102,6 +102,7 @@ export interface WorktreeRecoveryContext extends WorktreeRecoveryRequest {
   worktreeId: string;
 }
 
+/** Preserve structured failure evidence before any best-effort secondary read. */
 export function recoveryFromRefusal(
   request: WorktreeRecoveryContext,
   error?: unknown,
@@ -154,6 +155,7 @@ export function recoveryFromRefusal(
   return description;
 }
 
+/** A journal written before UUID IDs names the worktree by its old ID. */
 function namesRequestedWorktree(
   record: Pick<DestructiveRecoveryRecord, 'workspaceId' | 'worktreeId'>,
   request: Pick<WorktreeRecoveryContext, 'workspaceId' | 'worktreeId'>,
@@ -306,6 +308,10 @@ async function snapshotFacts(
   }
 }
 
+/**
+ * Independent of discard eligibility and row presence. A failed inspection keeps
+ * the original reason and unknown facts, never permission to remove anything.
+ */
 export function describeWorktreeRecovery(
   request: WorktreeRecoveryContext,
   discard: WorktreeDiscardDescription | undefined,
@@ -328,6 +334,7 @@ async function discardAction(
 ): Promise<WorktreeRecoveryDescription['actions']['discard']> {
   if (discard?.refusal?.reason === 'evidence-unreadable')
     return { eligible: false, reason: 'unavailable' };
+  // A journal written before UUID IDs names the worktree by its old ID.
   const worktreeId = worktreeIdForSavedReference(
     request.workspaceId,
     request.worktreeId,
@@ -356,6 +363,15 @@ async function discardAction(
   }
 }
 
+/**
+ * CAN-7014 / CAN-7284: whether an operation's readable copies may be moved
+ * aside. One copy keeps CAN-7014's single rename; several copies, including
+ * conflicting and mixed archive/delete copies, go through one per-operation
+ * record. Every copy must be this worktree's, in its own slot or history name.
+ * Journal facts only, so a running agent or another gate never withdraws it.
+ * A project deletion's child stays for the parent's resume, as does a record
+ * bound to unfinished Keep/Release. Execution re-checks it under the journal lock.
+ */
 export async function setAsideAction(
   request: Pick<WorktreeRecoveryContext, 'workspaceId' | 'worktreeId'>,
   operation: ArchiveJournalOperation,
@@ -366,6 +382,8 @@ export async function setAsideAction(
     eligible: false,
     reason: 'not-admitted',
   };
+  // A journal written before UUID IDs names the worktree, and its slot, by
+  // the old ID; execution keys on the record's ID, so admission does too.
   const savedId = operation.record.worktreeId;
   if (
     savedId === undefined ||
@@ -419,6 +437,7 @@ export async function setAsideAction(
   }
 }
 
+/** One quarantine read per description or list, as receipts are shared. */
 function onceSetAsideReader(
   read: UnfinishedSetAsideReader,
 ): UnfinishedSetAsideReader {
@@ -444,6 +463,7 @@ async function describeWorktreeRecoveryFromInspection(
 ): Promise<WorktreeRecoveryDescription> {
   const description = recoveryFromRefusal(request, error);
   if (description.destination.kind === 'journal-review') return description;
+  // Discard admission is independent of lifecycle evidence and row presence.
   description.actions.discard = await discardAction(
     request,
     discard,
@@ -488,6 +508,8 @@ async function describeWorktreeRecoveryFromInspection(
                 namesRequestedWorktree(record, request),
               ),
           );
+    // Journals under both the old ID and the UUID: execution refuses this
+    // too, so the row names no single operation (list each to set one aside).
     if (
       operationId === undefined &&
       new Set(
@@ -521,11 +543,13 @@ async function describeWorktreeRecoveryFromInspection(
       diagnosis.check = 'operation-evidence-conflict';
       return description;
     }
+    // Before every shape and removal gate below, so no early return withdraws it.
     description.actions.setAside = await setAsideAction(
       request,
       operation,
       scan.operations,
     );
+    // CAN-7284: an interrupted Set aside owns the operation until it finishes.
     if (
       (await readUnfinishedSetAside()).some(
         (folder) => folder.record.operationId === record.operationId,
@@ -560,6 +584,7 @@ async function describeWorktreeRecoveryFromInspection(
           : 'other-incarnation';
       return description;
     }
+    // q-26 2a: an ownerless `active` journal is a crash; it reads as recovery-required.
     if (
       record.operation !== 'worktree-archive' ||
       (record.state === 'active' && !isDestructiveRecoveryOwnerless(record))
@@ -587,6 +612,7 @@ async function describeWorktreeRecoveryFromInspection(
           diagnosis.check = refused;
           return description;
         }
+        // Retained manifests keep the existing Finish diagnosis below.
         description.check = 'completed-turn-diff-cleanup';
         diagnosis.verdict = 'cleanup-debt';
         diagnosis.check = 'completed-turn-diff-cleanup';
@@ -611,6 +637,7 @@ async function describeWorktreeRecoveryFromInspection(
           (deletion.state === 'completed' && !deletion.cleanupRequired)
         )
           continue;
+        // A different incarnation is not pending here; execution admission is checked below.
         if (
           entry.consistent &&
           deletion.directoryIdentity &&
@@ -643,6 +670,7 @@ async function describeWorktreeRecoveryFromInspection(
       diagnosis.check = 'other-incarnation';
       return description;
     }
+    // A listed unverifiable row keeps Discard; only an unlisted one may reach Release.
     const unverifiable = hasUnverifiableProjectIdentity(record);
     if (
       unverifiable
@@ -653,6 +681,7 @@ async function describeWorktreeRecoveryFromInspection(
       return description;
     }
 
+    // Owned paths must still identify this incarnation before claiming its files.
     const checkout = getWorkspaceWorktreeDir(workspaceId, worktreeId);
     const checkoutIdentity = await readDirectoryStatIdentity(checkout).catch(
       () => undefined,
@@ -682,6 +711,7 @@ async function describeWorktreeRecoveryFromInspection(
         verification: 'verified',
       };
 
+    // A pre-UUID archive staged under the journal's old ID; resolve it as execution does.
     const containerId = await archivedContainerIdOfWorktree(
       workspaceId,
       worktreeId,
@@ -700,6 +730,7 @@ async function describeWorktreeRecoveryFromInspection(
         return null;
       throw error;
     });
+    // An unverifiable committed archive stays refused: its manifest's files are unproven.
     if (unverifiable && manifest) {
       diagnosis.check = 'identity-unverified';
       return description;
@@ -713,6 +744,7 @@ async function describeWorktreeRecoveryFromInspection(
         ? manifest
         : null;
     const blockingInspection = await readBlockingInspection();
+    // Finish retains its admission policy; Keep/Release use W5's current pending-deletion classification.
     if (
       matchingManifest
         ? recordedDeletionPending
@@ -729,6 +761,7 @@ async function describeWorktreeRecoveryFromInspection(
         verification: 'unverified',
       };
       description.code = 'external.worktree_recovery_cleanup';
+      // A manifest is not verification of its files, snapshots or chats.
       if (matchingManifest.version === 3)
         description.retained.stagedCopy = await stagedCopyFact(
           workspaceId,
@@ -744,7 +777,9 @@ async function describeWorktreeRecoveryFromInspection(
             presence: 'present',
             verification: 'unverified',
           };
-      } catch {}
+      } catch {
+        // A missing projection does not establish that canonical chats are gone.
+      }
     }
 
     const staged = await readArchivedContainerRecoveryJournal(
@@ -801,6 +836,7 @@ async function describeWorktreeRecoveryFromInspection(
     const targetCopies = blocking.filter(
       (entry) => entry.operationId === record.operationId,
     );
+    // The reread can observe a newer copy that the validated snapshot lacked.
     if (
       targetCopies.length !== operation.copies ||
       targetCopies.some((entry) => !isDeepStrictEqual(entry, record))
@@ -873,6 +909,7 @@ async function describeWorktreeRecoveryFromInspection(
         diagnosis.check = 'identity-unverified';
         return description;
       }
+      // A failed/pending rename is not proof of pre-quarantine, even if its paths vanished.
       const preQuarantine = new Set([
         'teardown-script',
         'live-state-teardown',
@@ -911,6 +948,7 @@ async function describeWorktreeRecoveryFromInspection(
         (!row && checkoutIdentity === null)
       ) {
         try {
+          // Resolution normalizes every receipt, not just this operation's.
           await assertReceiptsNormalizable();
           try {
             await admitArchiveResolutionOffer(
@@ -945,10 +983,12 @@ async function describeWorktreeRecoveryFromInspection(
       };
       return description;
     }
+    // Execution still uses the current slot. Historical diagnosis must not authorize overwriting it.
     if (operation.slot !== 'same-operation') {
       diagnosis.check = 'slot-not-current';
       return description;
     }
+    // Desktop/Portal Delete also retains an unlocked archive. Intent is not the lifecycle operation.
     if (
       row &&
       (await canAdmitInterruptedArchive(record, {
@@ -976,6 +1016,7 @@ async function describeWorktreeRecoveryFromInspection(
       }
     } else
       description.actions.retry = { eligible: false, reason: 'not-admitted' };
+    // The service takes this route only after standalone/child redo is excluded.
     if (
       matchingManifest &&
       !canResumeInterruptedArchive(record) &&
@@ -1003,8 +1044,10 @@ async function describeWorktreeRecoveryFromInspection(
     }
     const unreadable = recoveryFromRefusal(request, inspectionError);
     if (unreadable.destination.kind === 'journal-review') return unreadable;
+    // Set aside rests on journal facts alone; only a journal read failure withdraws it.
     if (unreadable.code === 'external.worktree_recovery_unreadable')
       description.actions.setAside = { eligible: false, reason: 'unavailable' };
+    // Retain facts already observed, but withdraw actions on an incomplete read.
     description.actions.retry = { eligible: false, reason: 'unavailable' };
     description.actions.finishArchive = {
       eligible: false,
@@ -1018,6 +1061,11 @@ async function describeWorktreeRecoveryFromInspection(
   return description;
 }
 
+/**
+ * CAN-6948: A running archive looks active on disk but needs no review.
+ * Its owner joins before the first save and leaves after the last, so sample
+ * both sides of each recovery read, whether local or through the daemon.
+ */
 export async function readWithInFlightOperationIds<T>(
   read: () => Promise<T>,
 ): Promise<{ result: T; running: ReadonlySet<string> }> {
@@ -1027,8 +1075,10 @@ export async function readWithInFlightOperationIds<T>(
   return { result, running };
 }
 
+/** Live operation enumeration is independent of the cold W5 ownership gate and canonical rows. */
 export async function listWorktreeRecovery(
   request: WorktreeRecoveryListParams,
+  // Presentation supplies sidebar admission; Finish needs only the diagnosis reads.
   describeDiscard?: (
     workspaceId: string,
     worktreeId: string,
@@ -1037,6 +1087,7 @@ export async function listWorktreeRecovery(
       includeRecoveryDiagnosis: false;
     },
   ) => Promise<WorktreeDiscardDescription>,
+  // Set aside opts in to exact contents for its selected operation.
   resolutionInspection: 'metadata' | 'contents' = 'metadata',
 ): Promise<WorktreeRecoveryListResult> {
   recordMetadataWork('recovery.list');
@@ -1047,10 +1098,12 @@ export async function listWorktreeRecovery(
   let discardRows:
     | ReturnType<typeof readWorkspaceWorktreesDetailed>
     | undefined;
+  // Share success and refusal only within this list, never across calls.
   let receiptPreflight: Promise<void> | undefined;
   let receipts: Promise<ArchiveRecoveryReceipt[]> | undefined;
   let blockingInspection: Promise<DestructiveRecoveryRecord[]> | undefined;
   const readBlockingInspection = (): Promise<DestructiveRecoveryRecord[]> => {
+    // Offers share evidence only for this refresh; writers still rescan under fences.
     blockingInspection ??= readBlockingDestructiveRecoveries(
       request.workspaceId,
       undefined,
@@ -1072,8 +1125,10 @@ export async function listWorktreeRecovery(
     return receiptPreflight;
   };
   for (const operation of scan.operations) {
+    // A caller that names the operation still gets its description.
     if (!request.operationId && running.has(operation.record.operationId))
       continue;
+    // A completed/delete representative must not hide a conflicting archive copy.
     const record = operation.records.find(
       (entry) =>
         entry.workspaceId === request.workspaceId &&
@@ -1127,6 +1182,8 @@ export async function listWorktreeRecovery(
             )
           : undefined;
       if (!listed) continue;
+      // Discard looks the worktree up by its ID, which an older journal's
+      // saved reference may not be.
       const discard = await describeDiscard(request.workspaceId, listed.uuid, {
         includeRecoveryDiagnosis: false,
         recovery: {

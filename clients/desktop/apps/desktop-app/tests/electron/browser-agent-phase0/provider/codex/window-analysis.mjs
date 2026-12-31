@@ -1,3 +1,5 @@
+// Analysis of one captured window (one thread/turn): request summaries,
+// phase labels, tool surface, and per-request global-AGENTS content. Pure.
 import { classifyRecords } from './phase-classifier.mjs';
 import {
   growthSeries,
@@ -6,6 +8,12 @@ import {
   withEffectiveBytes,
 } from './request-breakdown.mjs';
 
+/**
+ * @param {object} snapshot capture snapshot
+ * @param {{ completionSeq?: number|null, singlePhase?: string, agentsTokens?: string[], contentTokens?: Record<string,string> }} options
+ *   `contentTokens`: named tokens to locate per request (for example the
+ *   original and replacement global AGENTS canaries).
+ */
 export function analyzeWindow(
   snapshot,
   {
@@ -60,6 +68,7 @@ export function analyzeWindow(
   return { phases, summaries, growth: growthSeries(summaries), nonGeneration };
 }
 
+/** Compare the advertised tool names with the expected set. */
 export function compareToolSurface(actualNames, expectedNames) {
   const actual = new Set(actualNames);
   const expected = new Set(expectedNames);
@@ -73,6 +82,10 @@ export function compareToolSurface(actualNames, expectedNames) {
   };
 }
 
+/**
+ * Per-request global AGENTS table: which request carried which content and its
+ * byte size (05 §1.12 counting).
+ */
 export function globalAgentsTable(summaries) {
   return summaries.map((summary, index) => ({
     request: index,
@@ -84,6 +97,7 @@ export function globalAgentsTable(summaries) {
   }));
 }
 
+/** Byte shares for the harness-overhead report of the first request. */
 export function harnessOverhead(summary) {
   if (!summary?.parsed) return null;
   const c = summary.classBytes;

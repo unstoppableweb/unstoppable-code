@@ -25,6 +25,14 @@ import { getDaemonOwnerSession } from '../canopy-runtime/electron-daemon-owner';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/**
+ * Electron main's AI Gateway model catalog on core-daemon (CAN-9909). The
+ * daemon owns the refresh (TTL timer, backoff, Retry) and is the desktop's
+ * one writer of the catalog cache, on macOS, Linux and Windows, over main's
+ * proven peer. Main follows `core.model.gatewayCatalog.events` and applies
+ * each catalog; nothing fetches or writes in process. An unreachable or
+ * latched daemon throws {@link GatewayCatalogDaemonUnavailableError}.
+ */
 export const DAEMON_MODEL_GATEWAY_CATALOG_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -46,6 +54,7 @@ export function selectDaemonModelGatewayCatalog(): boolean {
   );
 }
 
+/** The daemon could not take the call. */
 export class GatewayCatalogDaemonUnavailableError extends Error {
   constructor() {
     super("The app's background service is unavailable.");
@@ -68,10 +77,19 @@ const GET = 'core.model.gatewayCatalog.get' as const;
 const RETRY = 'core.model.gatewayCatalog.retry' as const;
 const EVENTS = 'core.model.gatewayCatalog.events' as const;
 
+/** How long a catalog call waits on an owner adoption it started. */
 const ADOPTION_BOUND_MS = 5_000;
 let adoption: Promise<boolean> | undefined;
 const onLateAdoption = new Set<() => void>();
 
+/**
+ * A daemon this app did not spawn (a CLI-started one that another lease,
+ * such as workspace records, keeps alive) offers the catalog only to its
+ * launching desktop's proven peer. Adopts its owner credential, as
+ * createElectronDaemonRouteSessions does, so the next handshake proves the
+ * peer (CAN-9905). True when adopted within the bound; an adoption that
+ * lands later ends the back-off and wakes the followers.
+ */
 function adoptSurvivingDaemon(): Promise<boolean> {
   adoption ??= new Promise<boolean>((resolve) => {
     let late = false;
@@ -110,6 +128,8 @@ async function acquireSession(
   operation: string,
   adopted = false,
 ): Promise<GatewayCatalogDaemonClient> {
+  // The model picker's catalog reads through the same service as harness
+  // overrides; no consumer of its own (the consumer list is Val-owned).
   getElectronDaemonHealth().setConsumerEnabled('model_harness_overrides', true);
   let context: { authorityId: string; canonicalDataRoot: string };
   try {
@@ -134,6 +154,7 @@ async function acquireSession(
       caller,
       owner.signal,
       {
+        // After an adoption, a fresh handshake carries the peer proof.
         reprobe: adopted,
         acceptClient: ({ manifest }) => {
           notOffered = !(
@@ -148,14 +169,23 @@ async function acquireSession(
     return acquired.client;
   } catch (error) {
     if (!notOffered) throw error;
+    // Refused before any lease: adopt once, then reprobe.
     if (!adopted && (await adoptSurvivingDaemon()))
       return acquireSession(operation, true);
+    // Even acquiring and immediately releasing a lease would reset the
+    // CLI daemon's idle grace. Cool down all callers, including explicit
+    // Retry, for longer than that grace.
     probeAfter = performance.now() + 60_000;
     noteUnavailable(operation, 'operation not advertised');
     throw error;
   }
 }
 
+/**
+ * `userRetry`: the picker's Retry is an explicit user action, so it is tried
+ * even while the health latch spares passive reads a respawn, as app quit's
+ * Ollama stop is. Platform selection still applies.
+ */
 async function connect(
   operation: string,
   userRetry = false,
@@ -184,6 +214,7 @@ async function connect(
   }
 }
 
+/** The daemon's catalog state; throws when the daemon can't be reached. */
 export async function getGatewayCatalogOnDaemon(
   expectedSource: CoreModelGatewayCatalogSource | null,
 ): Promise<CoreModelGatewayCatalogState> {
@@ -191,6 +222,7 @@ export async function getGatewayCatalogOnDaemon(
   return session.query(GET, { expectedSource });
 }
 
+/** The picker's Retry: fetches now on the daemon while nothing has loaded. */
 export async function retryGatewayCatalogOnDaemon(
   expectedSource: CoreModelGatewayCatalogSource | null,
 ): Promise<CoreModelGatewayCatalogRetryResult> {
@@ -201,6 +233,12 @@ export async function retryGatewayCatalogOnDaemon(
 const REATTACH_MIN_MS = 500;
 const REATTACH_MAX_MS = 30_000;
 
+/**
+ * Follows `core.model.gatewayCatalog.events` while main runs. Each
+ * (re)attach calls `onAttached` so the caller reads the state again; a
+ * dropped stream or a failed attach reattaches with backoff and calls
+ * `onUnavailable`. Never falls back to anything in process.
+ */
 export function followGatewayCatalogOnDaemon(
   handlers: {
     readonly onItem: (item: CoreModelGatewayCatalogState) => void;

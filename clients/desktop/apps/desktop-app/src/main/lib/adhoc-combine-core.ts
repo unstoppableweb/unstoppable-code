@@ -1,13 +1,27 @@
 import type { W5CommitOptions } from './w5-commit-scope';
+/**
+ * Shared engine for adhoc multi-repo combine flows: repo identity
+ * resolution, candidate resolution, destination-workspace resolution/reuse,
+ * compatibility symlinks, pipeline-execution migration, and the
+ * move/remove/rollback primitives.
+ *
+ * Consumers are the orchestration modules `adhoc-multi-repo-workspaces.ts`
+ * (combine a worktree with other workspaces) and
+ * `adhoc-existing-worktree-join.ts` (join an existing worktree). The export
+ * surface is intentionally broad so both orchestrators can compose the same
+ * primitives — do not fold exports back to private without checking both.
+ */
 import {
   lstat,
   mkdir,
   readlink,
+  readdir,
   realpath,
+  rm,
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { basename, dirname, relative, resolve } from 'node:path';
+import { dirname, relative, resolve } from 'node:path';
 import {
   WORKSPACE_ROOT_REPO_ID,
   type AdhocMultiRepoCombineResponse,
@@ -40,34 +54,13 @@ import type {
 } from '@canopy/execution-engine/node/pipelines/executor/types';
 import { getDefaultWorkspaceClaudeMd } from '@canopy/desktop-shared/constants/workspace-templates';
 import { collectReservedWorktreeNames } from '@canopy/desktop-shared/node/lib/worktree-name-reservations';
-import { classifyError } from '@canopy/protocol/app-errors';
-import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 import {
+  createWorktree,
+  getCurrentBranch,
   getRemoteUrl,
   getWorktreeTopLevel,
-  isMissingPath,
   moveWorktree,
 } from './git';
-import {
-  CombineRefusedError,
-  DESTINATION_KEPT,
-  NOTHING_CHANGED,
-  type CombineAction,
-} from './combine-refusal';
-import {
-  putBackSetAside,
-  type CombineSetAside,
-  type MovedCheckout,
-  type OwnedFolder,
-  type SetAsideFolder,
-} from './combine-set-aside';
-import {
-  assertNothingToLose,
-  isPlainRoot,
-  readFolderNames,
-  removeConsumedFolder,
-} from './consumed-folder-guard';
-import { logMainProcessWarn } from './main-process-logging';
 import { ensureAgentsMdSymlink } from './instruction-files';
 import { scaffoldWorkspaceInstructions } from '@canopy/core-runtime/node/workspace/workspace-instructions';
 import { normalizeRemoteUrl, remoteUrlsMatch } from './repo-url-matcher';
@@ -78,6 +71,7 @@ import {
   getWorkspaceWorktreesRootDir,
 } from './paths';
 import { pathExists } from './fs-utils';
+import { safeRemoveWorktree } from './safe-remove-worktree';
 import { listTrackedShellScriptsForWorktree } from './script-runner';
 import { cleanupCompositionDestination } from './workspace-composition-records';
 export {
@@ -85,11 +79,9 @@ export {
   mapTrackedRepoBaseBranches,
 } from './workspace-composition-records';
 import { slugify, uniqueId } from './string-utils';
-import { isErrnoException } from './type-guards';
 import {
   readWorkspaceConfig,
   readWorkspaceWorktrees,
-  readWorkspaceWorktreesDetailed,
 } from './workspace-persistence';
 import {
   createTemporaryMultiRepoWorkspace,
@@ -125,10 +117,15 @@ export interface TemporaryWorkspaceReuseHints {
   commit?: W5CommitOptions;
 }
 
+// Compile-time exhaustiveness guard: fails to compile when WorktreeData gains a field, forcing buildDestinationWorktree to handle it.
 const WORKTREE_FIELD_EXHAUSTIVENESS: Record<keyof WorktreeData, true> = {
+  // Destination replicas are minted by its list writer, never copied from sources.
   replica: true,
+  // A destination never inherits a source creation operation or its checkout paths.
   creation: true,
+  // A combined destination is a new task a person made, never a source's Bot task.
   createdBy: true,
+  // A destination is a new row; its list writer derives its own identity.
   uuid: true,
   displayName: true,
   storageKey: true,
@@ -647,6 +644,7 @@ export async function mapCandidatesToDestinationRepos(
 
 export async function allocateAdhocDestinationWorktreeName(
   destinationWorkspaceId: string,
+  /** The source worktree's generated name, used as the destination preference. */
   preferredName: string,
   additionalReservedNames: ReadonlySet<string> = new Set<string>(),
 ): Promise<string> {
@@ -739,6 +737,8 @@ export async function assertNoActiveWorktreeWork(
   if (getActiveChatIds(workspaceId, worktreeId).length > 0) {
     throw new Error(messages.activeChats);
   }
+  // Scripts (including automatic setup) keep writing to the checkout's
+  // original absolute path after it moves.
   if (
     listTrackedShellScriptsForWorktree({ projectId: workspaceId, worktreeId })
       .length > 0
@@ -864,6 +864,7 @@ export async function restorePipelineSnapshots(
   }
 }
 
+/** A worktree row and the workspace whose `worktrees.json` holds it. */
 export interface PersistedWorktreeRow {
   workspaceId: string;
   worktree: { uuid: string; storageKey?: string; createdAt: string };
@@ -881,17 +882,28 @@ export function worktreeLedgerReference(
   };
 }
 
+/** A worktree's line of work moving to another row, for the Ledger. */
 export interface LedgerWorktreeMove {
   from: PersistedWorktreeRow;
   to: PersistedWorktreeRow;
 }
 
+/** Why a combine did not commit: its Ledger mapping could not be saved. */
 export const LEDGER_COMBINE_NOT_SAVED_MESSAGE =
   "Couldn't combine the projects. Try again.";
 
+/** Why a join did not commit: its Ledger mapping could not be saved. */
 export const LEDGER_JOIN_NOT_SAVED_MESSAGE =
   "Couldn't join the worktree. Try again.";
 
+/**
+ * Durably records, before a combine commits, that the worktree's scope
+ * belongs to the destination row, whose ID may be suffixed: nothing else
+ * would let startup find it after an exit. Waits a bounded time, and only
+ * when the Ledger database exists. False when a Ledger exists but the
+ * mapping could not be saved: the combine must then not commit, so it fails
+ * and can be retried, rather than leave the mapping only in memory.
+ */
 export async function recordLedgerIntentOfWorktreeMove(
   move: LedgerWorktreeMove,
 ): Promise<boolean> {
@@ -907,6 +919,7 @@ export async function recordLedgerIntentOfWorktreeMove(
   }
 }
 
+/** Forgets the recorded move of a combine that did not commit. */
 export function discardLedgerIntentOfWorktreeMove(
   move: LedgerWorktreeMove,
 ): void {
@@ -915,16 +928,28 @@ export function discardLedgerIntentOfWorktreeMove(
       worktreeLedgerIncarnation(move.from.workspaceId, move.from.worktree),
       worktreeLedgerIncarnation(move.to.workspaceId, move.to.worktree),
     );
-  } catch {}
+  } catch {
+    // The startup pass drops an intent whose move never committed.
+  }
 }
 
+/**
+ * Tells the Ledger that a worktree's line of work now persists as another
+ * row, often in another workspace, so its scope follows and keeps its
+ * ledger. Call only once the combine has committed and nothing can roll it
+ * back. The participant returns at once, so the combine never waits on Ledger
+ * storage, and it never throws.
+ */
 export function notifyLedgerOfWorktreeMove(move: LedgerWorktreeMove): void {
   try {
     notifyLedgerContainerMoved(
       worktreeLedgerIncarnation(move.from.workspaceId, move.from.worktree),
       worktreeLedgerIncarnation(move.to.workspaceId, move.to.worktree),
     );
-  } catch {}
+  } catch {
+    // The participant never throws. A defect in it must not fail a committed
+    // move; startup reconciliation settles the scope.
+  }
 }
 
 export async function findExistingAdhocDestination(
@@ -1047,6 +1072,9 @@ export async function getEmptyTemporaryWorkspaceId(
   if (worktrees.length > 0) {
     return undefined;
   }
+  // A retained archived container keeps the workspace row alive (its Archived
+  // subgroup is the only sidebar path to those chats) — mirror the guard in
+  // retryDeferredTemporaryWorkspaceDeletion.
   const { countArchivedContainers } = await import('./archived-containers');
   if ((await countArchivedContainers(workspaceId).catch(() => 0)) > 0) {
     return undefined;
@@ -1120,6 +1148,10 @@ export function buildFilePathRewrites(
   );
 }
 
+/**
+ * Shared tail of the two update-source-workspace flows: reload the updated
+ * workspace and build the base combine response describing it.
+ */
 export async function buildUpdatedSourceWorkspaceResponse(params: {
   sourceWorkspaceId: string;
   sourceWorktreeId: string;
@@ -1172,110 +1204,71 @@ export async function buildUpdatedSourceWorkspaceResponse(params: {
   };
 }
 
-async function consumedRoot(
-  action: CombineAction,
-  workspace: MultiRepoSidebarItem,
-  worktreeId: string,
-): Promise<OwnedFolder> {
-  const path = getWorkspaceWorktreeDir(workspace.id, worktreeId);
-  const source = workspace.sourceRepoPath;
-  return {
-    action,
-    path,
-    ...(source && !(await isPlainRoot(source, path))
-      ? { repoPath: source }
-      : {}),
-    isRoot: true,
-    workspaceId: workspace.id,
-    workspaceName: workspace.name,
-  };
-}
-
-interface CombinedProject {
-  name: string;
-  candidates: readonly RepoCandidate[];
-}
-
-function sameRepositoryRefusal(
-  action: CombineAction,
-  projects: readonly CombinedProject[],
-  pair: readonly [RepoCandidate, RepoCandidate],
-): CombineRefusedError {
-  const [first, second] = pair.map((candidate) => {
-    const project = projects.find(({ candidates }) =>
-      candidates.includes(candidate),
-    );
-    return `"${candidate.name}" in the project "${project?.name ?? ''}" (at "${candidate.oldWorktreePath ?? candidate.repoPath}")`;
-  });
-  return new CombineRefusedError(
-    'same-repository',
-    `Couldn't ${action} because ${first} and ${second} are checkouts of the same repository, and a combined worktree can have only one. ${NOTHING_CHANGED} Decide which one to keep. Move the other one's folder out of its worktree and remove it from its project, then try again.`,
-    NOTHING_CHANGED,
-  );
-}
-
-export async function assertWorktreeRootCanBeConsumed(params: {
-  action: CombineAction;
-  workspace: SidebarItem;
-  worktreeId: string;
-  candidates: RepoCandidate[];
-  leaving: RepoCandidate[];
-  projects: readonly CombinedProject[];
-}): Promise<void> {
-  const { action, workspace, candidates } = params;
-  const staying = candidates.find(
-    (candidate) => !params.leaving.includes(candidate),
-  );
-  if (staying) {
-    const chosen = params.leaving.find((candidate) =>
-      identitiesMatch(candidate.identity, staying.identity),
-    );
-    throw sameRepositoryRefusal(action, params.projects, [
-      chosen ?? staying,
-      staying,
-    ]);
-  }
-  if (workspace.type !== 'multi-repo') return;
-  await assertNothingToLose(
-    {
-      ...(await consumedRoot(action, workspace, params.worktreeId)),
-      leaving: params.leaving.flatMap(({ oldWorktreePath }) =>
-        oldWorktreePath ? [oldWorktreePath] : [],
-      ),
-    },
-    NOTHING_CHANGED,
-  );
-}
-
-export type { MovedCheckout } from './combine-set-aside';
-
-export async function moveCheckoutToFreePath(
-  action: CombineAction,
-  move: MovedCheckout,
-  moved: MovedCheckout[],
-  setAside: CombineSetAside,
+async function cleanupLocalOnlySourceRoot(
+  sourceRootPath: string,
 ): Promise<void> {
-  await mkdir(dirname(move.newPath), { recursive: true });
-  if (!(await isMissingPath(move.newPath)))
-    throw new CombineRefusedError(
-      'destination-taken',
-      `Couldn't ${action} because something is already at "${move.newPath}". ${DESTINATION_KEPT} Try again.`,
-      DESTINATION_KEPT,
+  const entries = await readdir(sourceRootPath, { withFileTypes: true }).catch(
+    () => [],
+  );
+  for (const entry of entries) {
+    if (entry.name === 'CLAUDE.md' || entry.name === 'AGENTS.md') {
+      continue;
+    }
+    if (entry.name === 'repos') {
+      const repoEntries = await readdir(`${sourceRootPath}/repos`).catch(
+        () => [],
+      );
+      if (repoEntries.length === 0) {
+        continue;
+      }
+    }
+    throw new Error(
+      `Cannot remove source worktree root because it contains unexpected content: ${sourceRootPath}`,
     );
-  await setAside.recordMove(move);
-  await moveWorktree(move.repoPath, move.oldPath, move.newPath);
-  moved.push(move);
+  }
+  await rm(sourceRootPath, { recursive: true, force: true });
 }
 
+export type ConsumedRootRestore =
+  | {
+      kind: 'source-backed';
+      repoPath: string;
+      path: string;
+      branchName: string;
+    }
+  | { kind: 'local-only'; path: string };
+
+/**
+ * Consume a worktree's on-disk root after its repo checkouts have been moved
+ * out (or removed), replacing it with a compatibility symlink.
+ *
+ * - Single-repo workspace: the checkout dir itself is symlinked to the
+ *   destination repo dir of its (single) mapping. No restore entry — the
+ *   move rollback covers it.
+ * - Multi-repo workspace: the (now repo-empty) root is removed
+ *   (source-backed roots via safeRemoveWorktree, local-only roots via
+ *   cleanupLocalOnlySourceRoot) and symlinked to the destination root.
+ *   `onRootConsumed` fires with the restore record immediately after the root
+ *   removal succeeds and before the symlink attempt, so the caller's rollback
+ *   can restore the root even if symlinking fails.
+ *
+ * Returns `null` only on the single-repo path when no mapping has an
+ * `oldWorktreePath` (i.e., the source workspace had no checkout to symlink).
+ *
+ * `fallbackBranchName` is used when the root's current branch cannot be read;
+ * callers typically pass the destination worktree id as a safe fallback.
+ *
+ * `onRootConsumed` must not throw — it fires after the root is removed, and a
+ * throw there would lose the restore record.
+ */
 export async function consumeWorktreeRootWithSymlink(params: {
-  action: CombineAction;
   workspace: SidebarItem;
   workspaceId: string;
   worktreeId: string;
   repoMappings: AdhocMultiRepoRepoMapping[];
   destinationRoot: string;
-  setAside: CombineSetAside;
-  onRootConsumed: (taken: SetAsideFolder) => void;
+  fallbackBranchName: string;
+  onRootConsumed: (restore: ConsumedRootRestore) => void;
 }): Promise<WorktreeCompatibilitySymlink | null> {
   if (params.workspace.type === 'single-repo') {
     const mapping = params.repoMappings.find(
@@ -1301,42 +1294,44 @@ export async function consumeWorktreeRootWithSymlink(params: {
     );
   }
 
-  const root = await consumedRoot(
-    params.action,
-    params.workspace,
+  const rootPath = getWorkspaceWorktreeDir(
+    params.workspaceId,
     params.worktreeId,
   );
-  const taken = await params.setAside.take(root);
-  if (taken) params.onRootConsumed(taken);
-  return replacePathWithCompatibilitySymlink(
-    root.path,
-    params.destinationRoot,
-    {
-      sourceWorkspaceId: params.workspaceId,
-      sourceWorktreeId: params.worktreeId,
-    },
-  );
+  if (params.workspace.sourceRepoPath) {
+    const rootBranchName =
+      (await getCurrentBranch(rootPath).catch(() => null)) ??
+      params.fallbackBranchName;
+    await safeRemoveWorktree(
+      params.workspace.sourceRepoPath,
+      rootPath,
+      'adhoc-multi-repo source root cleanup',
+    );
+    params.onRootConsumed({
+      kind: 'source-backed',
+      repoPath: params.workspace.sourceRepoPath,
+      path: rootPath,
+      branchName: rootBranchName,
+    });
+  } else {
+    await cleanupLocalOnlySourceRoot(rootPath);
+    params.onRootConsumed({ kind: 'local-only', path: rootPath });
+  }
+  return replacePathWithCompatibilitySymlink(rootPath, params.destinationRoot, {
+    sourceWorkspaceId: params.workspaceId,
+    sourceWorktreeId: params.worktreeId,
+  });
 }
 
-interface DestinationClaim {
-  made: boolean;
-}
-
+/**
+ * Scaffold a combine destination worktree root: `repos/` directory, default
+ * workspace `CLAUDE.md`, and the `AGENTS.md` compatibility symlink.
+ */
 export async function scaffoldDestinationRoot(
   destinationRoot: string,
   workspaceName: string,
-  claim: DestinationClaim,
 ): Promise<void> {
-  await mkdir(dirname(destinationRoot), { recursive: true });
-  await mkdir(destinationRoot).catch((error: unknown) => {
-    if (isErrnoException(error) && error.code === 'EEXIST')
-      throw new Error(
-        `Couldn't combine because the folder "${basename(destinationRoot)}" already exists in the combined project. Nothing was moved or removed. Try again.`,
-      );
-    throw error;
-  });
-  claim.made = true;
-  await mkdir(`${destinationRoot}/repos`);
+  await mkdir(`${destinationRoot}/repos`, { recursive: true });
   await scaffoldWorkspaceInstructions(
     {
       content: getDefaultWorkspaceClaudeMd(workspaceName),
@@ -1350,21 +1345,47 @@ export async function scaffoldDestinationRoot(
   );
 }
 
+/**
+ * Rollback helper: re-create a consumed worktree root (source-backed roots as
+ * a git worktree, local-only roots as a plain directory). No-op when no root
+ * was consumed or it still exists; failures are pushed into `rollbackErrors`.
+ */
 export async function restoreConsumedRoot(
-  taken: SetAsideFolder | undefined,
+  restore: ConsumedRootRestore | undefined,
   rollbackErrors: unknown[],
 ): Promise<void> {
-  if (taken) await putBackSetAside(taken, rollbackErrors);
+  if (!restore || (await pathExists(restore.path))) {
+    return;
+  }
+  if (restore.kind === 'source-backed') {
+    await createWorktree(
+      restore.repoPath,
+      restore.path,
+      restore.branchName,
+    ).catch((rollbackError) => rollbackErrors.push(rollbackError));
+  } else {
+    await mkdir(restore.path, { recursive: true }).catch((rollbackError) =>
+      rollbackErrors.push(rollbackError),
+    );
+  }
 }
 
+/**
+ * Rollback helper: move successfully-moved checkouts back from the
+ * destination to their original paths, in reverse order. Each reversal only
+ * runs when the destination copy exists; an occupied original path and other
+ * failures are pushed into `rollbackErrors`.
+ */
 export async function reverseMovedCheckouts(
-  moved: MovedCheckout[],
+  moved: Array<{ repoPath: string; oldPath: string; newPath: string }>,
   rollbackErrors: unknown[],
 ): Promise<void> {
   for (const entry of [...moved].reverse()) {
     if (!(await pathExists(entry.newPath))) {
       continue;
     }
+    // Something (e.g. a still-running script) recreated the original path.
+    // Reporting it keeps the destination, which holds the only checkout copy.
     if (await pathExists(entry.oldPath)) {
       rollbackErrors.push(
         new Error(
@@ -1382,102 +1403,42 @@ export async function reverseMovedCheckouts(
   }
 }
 
-export function logCleanupKept(error: unknown): void {
-  logMainProcessWarn('[combine] A failed combine left something in place', {
-    reason: error instanceof Error ? error.message : String(error),
-  });
-}
-
+/**
+ * Rollback helper: best-effort removal of the failed combine destination.
+ * A newly created temporary workspace is dropped from the sidebar and its
+ * workspace dir removed; otherwise only the destination worktree root is
+ * removed. Callers must only invoke this when rollback fully succeeded —
+ * destroying the destination after a partial rollback can delete the only
+ * remaining copy of a checkout.
+ */
 export async function cleanupFailedDestination(params: {
   createdTemporaryWorkspace: boolean;
   destinationWorkspaceId: string;
-  destinationWorkspaceName: string;
-  destinationWorktreeId: string;
   destinationRoot: string;
-  claim: DestinationClaim;
   onCleanupError?: (error: unknown) => void;
 }): Promise<void> {
-  if (!params.createdTemporaryWorkspace && !params.claim.made) return;
-  const report = (error: unknown): void => {
-    logCleanupKept(error);
-    params.onCleanupError?.(error);
-  };
-  const others = await readOtherRows(params, report);
-  if (!others) return;
-  const name = basename(params.destinationRoot);
-  if (params.claim.made) {
-    if (others.some((row) => worktreeNameOf(row) === name))
-      report(new Error('Kept the combine folder: another worktree uses it'));
-    else
-      await removeConsumedFolder({
-        action: 'combine',
-        path: params.destinationRoot,
-        isRoot: true,
+  const report = params.onCleanupError ?? ((): void => undefined);
+  if (params.createdTemporaryWorkspace) {
+    await cleanupCompositionDestination(
+      {
+        source: 'workspace_combine',
         workspaceId: params.destinationWorkspaceId,
-        workspaceName: params.destinationWorkspaceName,
-      }).catch(report);
-  }
-  if (!params.createdTemporaryWorkspace) return;
-  const folders = await readFolderNames(dirname(params.destinationRoot)).catch(
-    (error: unknown) => {
-      report(error);
-      return undefined;
-    },
-  );
-  if (!folders) return;
-  if (folders.length > 0) {
-    report(new Error('Kept the new project: it has a worktree folder'));
-    return;
-  }
-  const latest = await readOtherRows(params, report);
-  if (!latest) return;
-  if (latest.length > 0) {
-    report(new Error('Kept the new project: it lists another worktree'));
-    return;
-  }
-  await cleanupCompositionDestination(
-    {
-      source: 'workspace_combine',
-      workspaceId: params.destinationWorkspaceId,
-    },
-    report,
-  );
-}
-
-async function readOtherRows(
-  params: {
-    createdTemporaryWorkspace: boolean;
-    destinationWorkspaceId: string;
-    destinationWorktreeId: string;
-  },
-  report: (error: unknown) => void,
-): Promise<WorktreeData[] | undefined> {
-  const list = await readWorkspaceWorktreesDetailed(
-    params.destinationWorkspaceId,
-    { persistRemovalCleanup: false },
-  ).catch((error: unknown) => {
-    report(error);
-    return undefined;
-  });
-  if (!list) return undefined;
-  if (
-    list.authority === 'unreadable' ||
-    list.authority === 'partial' ||
-    (list.authority === 'absent' && params.createdTemporaryWorkspace)
-  ) {
-    report(
-      list.unserved ??
-        new Error(
-          `Kept the combine destination: its worktree list is ${list.authority}`,
-        ),
+      },
+      report,
     );
-    return undefined;
+  } else {
+    await rm(params.destinationRoot, { recursive: true, force: true }).catch(
+      report,
+    );
   }
-  return list.worktrees.filter(
-    (row) => row.uuid !== params.destinationWorktreeId,
-  );
 }
 
+/**
+ * Build the error thrown when a combine failed AND its rollback left
+ * checkouts unrestored. When `preservedDestinationRoot` is set, the message
+ * tells the user the destination was intentionally left in place so their
+ * checkouts can be recovered from it.
+ */
 export function buildRollbackFailureError(
   originalError: unknown,
   rollbackErrors: unknown[],
@@ -1495,18 +1456,10 @@ export function buildRollbackFailureError(
         : String(rollbackError),
     )
     .join('; ');
-  logMainProcessWarn('[combine] A rollback could not put everything back', {
-    reason: rollbackDetails,
-  });
   const preservedSuffix = preservedDestinationRoot
     ? ` Destination was left in place at ${preservedDestinationRoot} to preserve checkouts.`
     : '';
-  const message = `${prefix}: ${original.message}. Rollback errors: ${rollbackDetails}${preservedSuffix}`;
-  return original instanceof CombineRefusedError &&
-    original.reason === 'removal-stopped'
-    ? classifyError(
-        new CombineRefusedError(original.reason, message),
-        'app.unexpected',
-      )
-    : new Error(message);
+  return new Error(
+    `${prefix}: ${original.message}. Rollback errors: ${rollbackDetails}${preservedSuffix}`,
+  );
 }

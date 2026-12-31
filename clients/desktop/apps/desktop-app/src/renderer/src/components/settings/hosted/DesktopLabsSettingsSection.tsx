@@ -10,13 +10,7 @@ import {
 } from '@canopy/ui-app/settings/labs';
 import { EARLY_ACCESS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import {
-  LABS_EXPERIMENTS,
-  PROMPT_STASH_EXPERIMENT_ID,
-} from '@canopy/desktop-shared/lib/labs-experiments';
-import { formatAcceleratorForDisplay } from '@canopy/protocol/shortcuts';
-import { rendererShortcutPlatform } from '@/lib/globalFocusShortcut';
-import { usePromptStashShortcut } from '@/lib/promptStashShortcut';
+import { LABS_EXPERIMENTS } from '@canopy/desktop-shared/lib/labs-experiments';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import {
   ensureLabsExperimentsSubscription,
@@ -36,31 +30,34 @@ function handleToggle(experimentId: string, enabled: boolean): void {
   void setLabsExperimentChoice(experimentId, enabled);
 }
 
-function descriptionOf(
-  entry: { readonly id: string; readonly description: string },
-  stashChord: string | null,
-): string {
-  if (entry.id !== PROMPT_STASH_EXPERIMENT_ID || stashChord === null)
-    return entry.description;
-  const keys = formatAcceleratorForDisplay(
-    stashChord,
-    rendererShortcutPlatform(),
-  );
-  return `Park a chat's draft with ${keys} and bring it back later, several per chat.`;
-}
-
 interface DesktopLabsSettingsSectionProps {
+  /**
+   * Desktop's own experiment rows, after the listed ones in the Experiments
+   * box: the sidebar style (a Labs choice with its own row), the account
+   * proxy and faster window opening (device preferences).
+   */
   readonly trailingRows?: ReactNode;
 }
 
+/**
+ * Desktop's host for the shared Labs section, backed by main's Labs snapshot. Main decides which
+ * experiments are listed and on; the switch shows a pending save's requested
+ * value until main confirms it. Until a ready snapshot arrives, feature rows
+ * are disabled. The legacy master preference is retained only for migration.
+ *
+ * Experiments that do not require Early access are independent and go
+ * in the Experiments section. One whose page a feature flag still refuses is left
+ * out: switching it on would show nothing. The sidebar style has its own
+ * row among `trailingRows`, so the list skips it.
+ */
 export function DesktopLabsSettingsSection({
   trailingRows,
 }: DesktopLabsSettingsSectionProps): JSX.Element {
   const snapshot = useLabsExperimentsStore((state) => state.snapshot);
   const pending = useLabsExperimentsStore((state) => state.pending);
   const errors = useLabsExperimentsStore((state) => state.errors);
+  // Re-evaluates the page flag gates on every flag snapshot.
   const featureFlags = useFeatureFlagsStore((state) => state.snapshot);
-  const stashChord = usePromptStashShortcut();
 
   useEffect(() => {
     ensureLabsExperimentsSubscription();
@@ -76,12 +73,15 @@ export function DesktopLabsSettingsSection({
           entry.id !== EARLY_ACCESS_EXPERIMENT_ID &&
           entry.id !== 'sidebar' &&
           entry.pages.length === 0 &&
+          // Before main's snapshot arrives the mode is unknown, so leave out
+          // a row the configured-but-unavailable default hides (Bots); it
+          // must not flash in a build with LaunchDarkly.
           flag?.launchDarklyEnabledUnavailableValue !== 'hidden'
         );
       }).map((entry) => ({
         id: entry.id,
         name: entry.name,
-        description: descriptionOf(entry, stashChord),
+        description: entry.description,
         checked: false,
         disabled: true,
         group: 'pages',
@@ -100,7 +100,7 @@ export function DesktopLabsSettingsSection({
       return {
         id: entry.id,
         name: entry.name,
-        description: descriptionOf(entry, stashChord),
+        description: entry.description,
         checked: blocked
           ? false
           : hasPendingChoice
@@ -115,7 +115,7 @@ export function DesktopLabsSettingsSection({
       };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `featureFlags` is the invalidation key for the flag gates
-  }, [snapshot, pending, featureFlags, stashChord]);
+  }, [snapshot, pending, featureFlags]);
 
   const error =
     Object.entries(errors).find(([id]) => id !== 'sidebar')?.[1] ?? null;

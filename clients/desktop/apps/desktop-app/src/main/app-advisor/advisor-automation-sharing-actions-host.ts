@@ -6,6 +6,12 @@ import {
 import { mainPipelineReadPort } from './pipeline-read-port';
 import { loadCanopyCloudAccount } from '../lib/canopy-cloud-account-store';
 
+/**
+ * The owners behind App Advisor's automation sharing actions (CAN-6003 part
+ * B): the window's automation handlers, the signed-in account's
+ * capabilities, the workflow reads over Electron main's owners, and the
+ * window's organization context and memberships.
+ */
 export function mainAdvisorAutomationSharingHost(): AdvisorAutomationSharingHost {
   return {
     selectedOrganizationId,

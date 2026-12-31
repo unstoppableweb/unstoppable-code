@@ -34,6 +34,7 @@ interface InventoryAuthority {
     generation: number,
     action: () => Promise<T>,
   ): Promise<T>;
+  /** Validated native directory only. A missing unused store remains lazy. */
   directory(profileId: string, generation: number): Promise<string>;
   cookies(
     profileId: string,
@@ -84,6 +85,7 @@ function isCookieDomain(
   );
 }
 
+/** User-detail service. Ordinary profile listings do not call this class. */
 export class BrowserProfileInventoryService {
   private readonly admissions = new Map<string, Promise<BrowserDataJob>>();
   private readonly active = new Map<string, ActiveInventoryState>();
@@ -154,9 +156,12 @@ export class BrowserProfileInventoryService {
         'invalid_request',
         'Invalid inventory page.',
       );
+    // Flush before taking the repository writer, since observation publication uses it too.
     const sites = await this.observations.read(profileId, generation);
     return this.authority.withGeneration(profileId, generation, async () => {
       const stored = await this.record(profileId, generation);
+      // A process can stop after writing the measurement but before its receipt.
+      // Only a completed job publishes it; cancellation never exposes a partial commit.
       const measured =
         stored &&
         (await this.jobs.completed(stored.jobId, profileId, generation))
@@ -258,6 +263,7 @@ export class BrowserProfileInventoryService {
         directory,
         (totals) => {
           if (state.cancelled) return;
+          // Coalesce progress while a metadata write is outstanding.
           latestProgress = totals;
           if (!progressWrite)
             progressWrite = (async (): Promise<void> => {
@@ -333,6 +339,8 @@ export class BrowserProfileInventoryService {
                 : 'Browser data could not be measured. Retry measurement.',
           });
         } catch (publicationError) {
+          // Cancellation can commit while worker exit is publishing its outcome.
+          // Preserve the terminal receipt instead of failing cancellation itself.
           if (
             !['cancelled', 'complete'].includes(
               (await this.jobs.get(jobId, { kind: 'user' })).status,

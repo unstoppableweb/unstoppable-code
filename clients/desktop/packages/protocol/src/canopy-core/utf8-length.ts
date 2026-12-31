@@ -1,3 +1,9 @@
+/**
+ * UTF-8 bytes of `text`, counting an unpaired surrogate as U+FFFD (three
+ * bytes), as `TextEncoder` and Node's spawn encode it. Counted directly
+ * because the renderer's jsdom tests import this module and lack
+ * `TextEncoder`.
+ */
 export function utf8ByteLength(text: string): number {
   let bytes = 0;
   for (let index = 0; index < text.length; index += 1) {

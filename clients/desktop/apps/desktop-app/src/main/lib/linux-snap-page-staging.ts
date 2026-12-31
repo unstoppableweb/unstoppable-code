@@ -161,6 +161,7 @@ async function scanPage(
         continue;
       const current = await lstat(childPath(directory, entry.name));
       if (current.isDirectory()) {
+        // Retained copies must not enter the source scan before their sweep.
         if (posix.join(directory.path, entry.name) === stagingRootPath)
           continue;
         checkLimit('depth', depth + 1, limits, result.counts);
@@ -205,6 +206,8 @@ interface Directory {
   readonly name: string;
 }
 
+// Linux procfs resolves the held directory descriptor, not its replaceable
+// pathname. Only the descriptor link is followed; every child open is no-follow.
 function childPath(directory: Directory, name: string): string {
   if (!name || name === '.' || name === '..' || name.includes('/'))
     throw new Error('Invalid snap staging child name.');
@@ -223,6 +226,9 @@ async function verifyDirectory(directory: Directory): Promise<void> {
   if (!sameDirectory(directory.info, current))
     throw new Error('Snap page staging directory changed.');
 }
+// Linux O_PATH, which Node does not export. A path handle needs only search
+// permission on the directory; listing reopens it through procfs, which checks
+// read permission there. It can't fchmod, so created directories open for read.
 const O_PATH = 0o10000000;
 
 async function openDirectory(
@@ -437,11 +443,13 @@ async function removeDirectory(
       }
     } else if (info.isFile()) {
       await verifyDirectory(directory);
+      // unlink removes only this directory entry, even if its leaf was swapped.
       await unlink(path);
     } else throw new Error('Unexpected snap page cleanup entry.');
   }
   await verifyDirectory(directory);
   if (!directory.parent) throw new Error('Cannot remove snap staging root.');
+  // Unlike recursive rm, rmdir never traverses a replaced leaf.
   await rmdir(childPath(directory.parent, directory.name));
   await verifyDirectory(directory.parent);
 }
@@ -687,6 +695,7 @@ export async function stageSnapBrowserPage(
     const sourceHandles: Directory[] = [];
     try {
       const source = await openSnapPageSource(binding, sourceHandles);
+      // Scanning does not write, including when an oversized page is refused.
       const scan = await scanPage(
         source,
         posix.basename(page),

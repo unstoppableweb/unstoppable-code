@@ -32,6 +32,7 @@ interface AgentInventory {
   agents: ReadonlyArray<{ id: string }>;
 }
 
+/** The local automation a receipt names, if any. */
 export function automationIdentity(
   receipt: CapabilityTileReceipt,
 ): string | undefined {
@@ -46,6 +47,7 @@ export function automationIdentity(
   return undefined;
 }
 
+/** The local agent a receipt names, if any. Shared agents stay snapshots. */
 export function localAgentIdentity(
   receipt: CapabilityTileReceipt,
 ): string | undefined {
@@ -61,6 +63,10 @@ export function localAgentIdentity(
   return undefined;
 }
 
+/**
+ * Only a settled, error-free inventory can prove a removal. A cold, loading or
+ * failed store, or a context switch that cleared it, keeps the snapshot.
+ */
 export function automationAvailability(
   activityId: string | undefined,
   inventory: AutomationInventory,
@@ -88,6 +94,7 @@ export function agentAvailability(
       : 'unknown';
 }
 
+/** Current availability, read once; used to recheck on activation. */
 export function readAgentArtifactAvailability(
   receipt: CapabilityTileReceipt,
 ): Availability {
@@ -108,6 +115,7 @@ export function readAgentArtifactAvailability(
   );
 }
 
+// Reuse indexes between tiles and renders; store snapshots replace these arrays.
 const identityIndexes = new WeakMap<
   readonly { id: string }[],
   ReadonlySet<string>
@@ -145,6 +153,12 @@ function matchingRun(
   return index.get(JSON.stringify([activityId, runId]));
 }
 
+/**
+ * Conservative live state for one desktop tile, read from the stores the app
+ * already keeps. It never fetches: a store nobody hydrated reports `unknown`
+ * and the tile keeps its persisted snapshot. Missing runs in the bounded
+ * recent-run history are not deletions.
+ */
 export function useAgentArtifactLiveState(
   receipt: CapabilityTileReceipt,
 ): CapabilityTileLiveState {

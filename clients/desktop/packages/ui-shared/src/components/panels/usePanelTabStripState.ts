@@ -2,24 +2,44 @@
 
 import { useEffect, useState, type RefObject } from 'react';
 
+/** Marker an app-supplied tab glyph sets while its tab is unread. */
 export const PANEL_TAB_UNREAD_ATTRIBUTE = 'data-unread';
 
+/** How long an unread tab must stay out of (or in) view before ⌄ follows. */
 export const UNREAD_DOT_DELAY_MS = 400;
 
+/** Fill tabs' resting width when they all fit (panels.css). */
 const DEFAULT_TAB_WIDTH_PX = 224;
+/** Fill strip gap between tabs and its padding on each end (panels.css). */
 const TAB_GAP_PX = 4;
 const STRIP_PADDING_PX = 4;
 
 export interface PanelTabStripState {
+  /**
+   * The tabs no longer all fit at their resting width: they are squeezed or
+   * the strip scrolls. The ⌄ list shows only then.
+   */
   readonly crowded: boolean;
+  /**
+   * An unread tab has stayed (partly) scrolled out of view for
+   * {@link UNREAD_DOT_DELAY_MS}; it clears once every unread tab has been in
+   * view for as long, so scrolling past one never flicks the ⌄ dot.
+   */
   readonly unreadOutOfView: boolean;
 }
 
+/**
+ * Measures a fill tab strip for the ⌄ list. `crowded` compares the tabs'
+ * resting widths with the room the strip has, counting the ⌄ itself as room
+ * while it shows, so showing it can never make the tabs fit again (no
+ * flicker at the threshold). `listRoot` is the ⌄ root, beside the strip.
+ */
 export function usePanelTabStripState(
   stripRef: RefObject<HTMLElement | null>,
   pinnedStripRef: RefObject<HTMLElement | null>,
   listRootRef: RefObject<HTMLElement | null>,
   enabled: boolean,
+  /** Re-measures when the pinned strip mounts or unmounts. */
   hasPinnedStrip: boolean,
 ): PanelTabStripState {
   const [crowded, setCrowded] = useState(false);
@@ -48,6 +68,8 @@ export function usePanelTabStripState(
         Math.max(0, tabs.length - 1) * TAB_GAP_PX +
         STRIP_PADDING_PX * 2;
       const listWidth = listRootRef.current?.offsetWidth ?? 0;
+      // Pinned tiles keep their square and scroll inside their own capped
+      // strip; once that strip overflows, ⌄ is how to reach them.
       const pinned = pinnedStripRef.current;
       const pinnedOverflows =
         pinned !== null && pinned.scrollWidth - pinned.clientWidth > 1;

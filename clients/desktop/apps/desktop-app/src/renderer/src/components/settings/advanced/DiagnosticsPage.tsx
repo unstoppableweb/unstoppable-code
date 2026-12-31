@@ -15,12 +15,21 @@ import { McpProxyStatusRow } from './McpProxyRows';
 
 interface DiagnosticsPageProps {
   readonly memoryDiagnosticsEnabled: boolean;
+  /** The memory diagnostics switch's save has not committed yet. */
   readonly memoryDiagnosticsSaving: boolean;
   readonly onMemoryDiagnosticsChange: (enabled: boolean) => void;
+  /** Back to the Advanced tab. */
   readonly onBack: () => void;
+  /** Shown last, under the sections: the tab's save error. */
   readonly children?: ReactNode;
 }
 
+/**
+ * Settings › Advanced › Diagnostics: what to look at when something is
+ * wrong. Memory reports, which Git and which tool versions the app runs,
+ * whether the MCP proxy is up, and the Code Graph queue. It opens from the
+ * Diagnostics row, the one page inside the Advanced tab.
+ */
 export function DiagnosticsPage({
   memoryDiagnosticsEnabled,
   memoryDiagnosticsSaving,

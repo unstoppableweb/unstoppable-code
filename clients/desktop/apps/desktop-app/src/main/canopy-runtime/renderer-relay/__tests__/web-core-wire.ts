@@ -1,3 +1,13 @@
+/**
+ * The web core wire as the desktop E2E harness's fake web cores check it
+ * (CAN-6342): the operations the desktop may send, each request as the wire
+ * admits it, the web core's UUID rule, and the cloud run operations it
+ * reports. The fixtures import them from here, beside the relay definitions,
+ * because the harness loads protocol source only through modules under `src`:
+ * a fixture that imported protocol source directly would load it as ESM while
+ * this module loads it as CommonJS, and the lane that runs both would collect
+ * no tests (CAN-6351).
+ */
 import {
   WORKER_ARTIFACT_INSTRUCTION_DEFINITIONS,
   composeCanopyOperationEnvelopes,
@@ -19,11 +29,13 @@ type Definition =
   | CanopyInstructionDefinition
   | CanopyStreamDefinition;
 
+/** What the renderer may call on the web core, and what main itself calls. */
 export const WEB_CORE_DEFINITIONS: Readonly<Record<string, Definition>> = {
   ...WEB_CORE_RELAY_DEFINITIONS.queries,
   ...WEB_CORE_RELAY_DEFINITIONS.instructions,
   ...WEB_CORE_RELAY_DEFINITIONS.streams,
   ...WEB_CORE_HOST_DEFINITIONS.instructions,
+  // A workspace file upload, on main's own connection (CAN-7008).
   'worker.artifact.upload.open':
     WORKER_ARTIFACT_INSTRUCTION_DEFINITIONS['worker.artifact.upload.open'],
   'worker.artifact.upload.write':
@@ -34,6 +46,12 @@ export const WEB_CORE_DEFINITIONS: Readonly<Record<string, Definition>> = {
 
 const requests = new Map<string, ZodType>();
 
+/**
+ * An operation's request as the wire admits it: the definition's params,
+ * with `_meta` (required when keyed) and `_execution` only where the
+ * operation accepts host execution. Undefined for an operation the desktop
+ * never sends.
+ */
 export function webCoreRequestSchema(method: string): ZodType | undefined {
   const definition = WEB_CORE_DEFINITIONS[method];
   if (definition === undefined) return undefined;

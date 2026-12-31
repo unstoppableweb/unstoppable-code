@@ -1,3 +1,6 @@
+// CAN-3233: synthetic Git policy only. Never changes the host's Git config,
+// keys, agent, or credential store; hashes host Git config only to prove it
+// stays unchanged. Shared by Jest and Electron goldens.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
@@ -30,6 +33,7 @@ function shellQuote(value) {
   return `'${value.replaceAll('\\', '/').replaceAll("'", "'\\''")}'`;
 }
 
+/** Bounded child with full descendant cleanup when a hook/helper hangs. */
 function runFixtureCommand(
   command,
   args,
@@ -77,7 +81,13 @@ function runFixtureCommand(
   });
 }
 
+/**
+ * Caller owns root and removes it after all app/child processes exit.
+ * env is an override map for launchCanopy; runGit/runControl use the same map.
+ */
 export function createGitFailureFixture(root, scenario) {
+  // Hash only, never print or return host Git config contents (which may
+  // embed credentials). The digest also detects writes through a symlink.
   const hostPaths = [
     ...new Set([
       path.join(os.homedir(), '.gitconfig'),
@@ -145,6 +155,7 @@ export function createGitFailureFixture(root, scenario) {
     GNUPGHOME: gnupg,
     GIT_TERMINAL_PROMPT: '0',
     GIT_TRACE: tracePath,
+    // undefined removes inherited repository overrides from Electron's env.
     GIT_DIR: undefined,
     GIT_COMMON_DIR: undefined,
     GIT_WORK_TREE: undefined,
@@ -159,6 +170,9 @@ export function createGitFailureFixture(root, scenario) {
         : undefined,
     SSH_AGENT_PID: '',
   };
+  // Identity comes from Git config, not launchCanopy's default identity env.
+  // Empty identity variables suppress Git's config fallback, so use the same
+  // explicit fixture identity except in the genuinely missing-identity case.
   if (scenario !== 'missing-identity') {
     env.GIT_AUTHOR_NAME = env.GIT_COMMITTER_NAME = 'Canopy Fixture';
     env.GIT_AUTHOR_EMAIL = env.GIT_COMMITTER_EMAIL = 'fixture@example.invalid';
@@ -200,6 +214,8 @@ export function createGitFailureFixture(root, scenario) {
     const hook = scenario.startsWith('pre-commit-')
       ? 'pre-commit'
       : 'commit-msg';
+    // Shell builtins record entry before any slow Node startup; the control
+    // timeout measures a genuinely held hook, not helper-launch contention.
     const marker = JSON.stringify({ kind: scenario, args: [] });
     writeFileSync(
       path.join(hooksPath, hook),
@@ -219,6 +235,8 @@ export function createGitFailureFixture(root, scenario) {
     );
   }
   if (scenario.startsWith('ssh-agent-')) {
+    // Public-only synthetic key forces ssh-keygen signing to ask the agent.
+    // The private half is removed before either app launch or user commit.
     const keyPath = path.join(root, 'synthetic-signing-identity');
     const generated = spawnSync(
       process.platform === 'win32' ? 'ssh-keygen' : '/usr/bin/ssh-keygen',
@@ -272,6 +290,7 @@ export function createGitFailureFixture(root, scenario) {
     mkdirSync(repo, { recursive: true });
     const initialized = await runGit(['init', '-q', repo]);
     assert.equal(initialized.status, 0, initialized.stderr);
+    // No per-command hook/signing bypass: this is an ordinary user commit.
     const result = await runGit(
       ['commit', '--allow-empty', '-m', 'user commit'],
       {
@@ -281,6 +300,8 @@ export function createGitFailureFixture(root, scenario) {
     );
     if (scenario === 'credential-helper-prompt') {
       assert.equal(result.status, 0, result.stderr);
+      // A real Git HTTP request must receive an authentication challenge before
+      // consulting the isolated helper. No external service or credential store.
       const server = createServer((request, response) => {
         appendFileSync(
           invocationPath,
@@ -302,6 +323,8 @@ export function createGitFailureFixture(root, scenario) {
       try {
         const address = server.address();
         assert.ok(address && typeof address === 'object');
+        // Disable inherited proxies for this loopback-only remote, without
+        // changing the user's Git configuration or commit policy.
         const credentials = await runGit(
           [
             '-c',
@@ -373,6 +396,7 @@ export function createGitFailureFixture(root, scenario) {
       assert.deepEqual(snapshotHostPolicy(), originalHostPolicy);
       assert.ok(!existsSync(path.join(gnupg, 'private-keys-v1.d')));
     },
+    // Snapshot after startup to ignore unrelated app Git tool detection.
     readTrace: () => readFileSync(tracePath, 'utf8'),
   };
 }

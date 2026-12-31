@@ -6,6 +6,10 @@ export interface SourceChangeBindingsDecision {
   repositoryRemovals: string[];
 }
 
+/**
+ * Removed repositories become local; manifest repositories take its name and
+ * URL; a manifest repository without a binding is added only with a path.
+ */
 export function syncSourceChangeRepoBindings(
   repos: WorkspaceRepoData[],
   decision: SourceChangeBindingsDecision,

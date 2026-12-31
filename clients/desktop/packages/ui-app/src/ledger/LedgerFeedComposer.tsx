@@ -37,9 +37,15 @@ import {
 } from './LedgerDraftFields';
 import { ledgerSaveProblemText } from './ledger-write-copy';
 
+/**
+ * One of this device's tasks a new entry can go to. A global (workflow) scope
+ * is never one: only agents add to it.
+ */
 export interface LedgerFeedScopeOption {
   readonly scope: LedgerTaskViewScope;
+  /** The worktree or task, as this device names it. */
   readonly label: string;
+  /** Its project, shown beneath: one project's tasks may read alike. */
   readonly project: string;
 }
 
@@ -51,6 +57,7 @@ const IDLE_OWNERS: LedgerViewOwnersState = {
 
 const NO_TASK_REASON = 'Choose a task first.';
 
+/** Part of a scope's view, when there is one; null while there is none. */
 function useViewSlice<Slice>(
   view: LedgerViewStore | null,
   select: (state: LedgerViewState) => Slice,
@@ -73,12 +80,20 @@ function selectOwners(state: LedgerViewState): LedgerViewOwnersState {
   return state.owners;
 }
 
+/** The draft state of the task the Feed's new entry went to, if any. */
 function useLedgerViewComposer(
   view: LedgerViewStore | null,
 ): LedgerViewComposerState | null {
   return useViewSlice(view, selectComposer);
 }
 
+/**
+ * The Feed's new entry draft, wherever it is held, and whether its form is
+ * open (see `ledgerFeedDraft`). When the draft leaves its task's view while
+ * the form is open, the form closes. If that view saved it, the Feed shows
+ * new activity without opening or focusing the entry; if it was dropped or
+ * replaced, the Feed goes back to its list.
+ */
 export function useLedgerFeedDraft(
   store: LedgerFeedStore,
   composer: LedgerFeedComposerState,
@@ -107,6 +122,7 @@ export interface LedgerFeedComposerProps {
   readonly store: LedgerFeedStore;
   readonly client: LedgerClient;
   readonly scopeStore: LedgerViewStoreFor;
+  /** Whether a scope's own view holds a draft, read without creating it. */
   readonly scopeHasDraft: (scope: LedgerViewScope) => boolean;
   readonly addableScopes: readonly LedgerFeedScopeOption[];
   readonly files?: LedgerFilePicker;
@@ -120,13 +136,16 @@ interface FeedTargetFieldsProps {
   readonly addableScopes: readonly LedgerFeedScopeOption[];
   readonly composer: LedgerFeedComposerState;
   readonly draft: LedgerViewDraft;
+  /** The chosen task's view; null until a task is chosen. */
   readonly view: LedgerViewStore | null;
   readonly owners: LedgerViewOwnersState;
   readonly saving: boolean;
+  /** Whether the draft can move to another project or task now. */
   readonly movable: boolean;
   readonly onChange: (patch: Partial<LedgerViewDraft>) => void;
 }
 
+/** Where the Feed's new entry goes: its project, task and owner, in order. */
 function FeedTargetFields({
   store,
   client,
@@ -170,11 +189,14 @@ function FeedTargetFields({
         : {}),
     };
   });
+  // A send the Ledger may have recorded keeps the draft in its task.
   const moveBlocked =
     !movable && !saving
       ? { disabledReason: 'Save or cancel this draft before moving it.' }
       : {};
   return (
+    // Each picker is a button named by its heading through `labelId`
+    // (aria-labelledby), so the headings are plain text, not <label>s.
     <div data-testid="ledger-feed-target" className="flex flex-col gap-3">
       <div className="flex min-w-0 flex-col gap-1">
         <span id={`${id}-project-label`} className="text-xs fg-secondary">
@@ -248,6 +270,12 @@ function FeedTargetFields({
   );
 }
 
+/**
+ * The Feed's new entry. Where it goes comes first: a project, one of its
+ * tasks, then the owner, as an automation chooses its chat. Any of them
+ * changes while the person writes, and what they wrote stays; a task's own
+ * draft keeps that task. The entry saves through the chosen task's view.
+ */
 export function LedgerFeedComposer({
   store,
   client,
@@ -317,6 +345,7 @@ export function LedgerFeedComposer({
         }}
         onDiscard={() => {
           if (saving) return;
+          // Closed first, so the Feed reads the dropped draft as discarded.
           store.getState().closeEntry();
           view?.getState().discardDraft();
         }}

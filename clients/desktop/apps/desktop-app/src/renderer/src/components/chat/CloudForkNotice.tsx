@@ -8,6 +8,7 @@ import {
   type CloudForkTarget,
 } from '@/stores/chat/web-core/cloud-forks';
 
+/** A refused or unconfirmed cloud fork, under the turn it started from (CAN-7007). */
 export function CloudForkNotice({
   target,
 }: {

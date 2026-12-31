@@ -23,6 +23,10 @@ function slug(value: string, maximum: number): string {
   return normalized || 'memory';
 }
 
+// The digest covers the source revision (path + original-content hash), so a
+// changed source always stages under a fresh name: a ledger write that fails
+// after staging can leave an orphan, but never an old entry aliasing new
+// bytes.
 export function stagedFilenameForSource(
   sourcePath: string,
   originalName: string,
@@ -44,6 +48,14 @@ export function prepareStagedMemoryContent(content: string): string {
   return redactMemoryContent(normalizedContent);
 }
 
+/**
+ * Atomically publishes already-prepared imported memory content verbatim without
+ * overwriting unrelated bytes. Callers own normalization and redaction via
+ * prepareStagedMemoryContent. With `createOnly`, any existing file at the
+ * target path rejects with `EEXIST`; otherwise identical bytes already on disk
+ * (for example after a failed ledger write) succeed idempotently while
+ * different bytes still reject with `EEXIST`.
+ */
 export async function stageImportedMemory(options: {
   scopeDir: string;
   sourcePath: string;

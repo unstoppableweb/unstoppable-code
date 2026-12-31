@@ -1,10 +1,21 @@
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 
+/**
+ * Compliance boundary for repeat-task skill suggestions (CAN-385). Every
+ * recorded turn belongs to exactly one partition, and a scan, a match or a
+ * helper call never combines partitions:
+ *
+ * - `personal`
+ * - `org:<organizationId>`
+ * - `<owner>/private:<workspaceId>` for a private-memory workspace, where
+ *   `<owner>` is one of the two keys above.
+ */
 export type SkillSuggestionPartitionKey = string;
 
 export interface SkillSuggestionPartition {
   key: SkillSuggestionPartitionKey;
   owner: WorkOwner;
+  /** Set for a private-memory workspace; such partitions never expose text. */
   privateWorkspaceId: string | null;
 }
 
@@ -49,6 +60,7 @@ export function isPrivatePartition(key: SkillSuggestionPartitionKey): boolean {
   return key.includes(PRIVATE_SEPARATOR);
 }
 
+/** Whether `key` belongs to a private partition of `workspaceId`. */
 export function isPrivatePartitionOfWorkspace(
   key: SkillSuggestionPartitionKey,
   workspaceId: string,

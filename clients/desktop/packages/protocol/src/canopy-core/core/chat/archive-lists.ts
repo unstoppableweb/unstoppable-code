@@ -45,41 +45,20 @@ export const ChatHistoryListParamsSchema = z.strictObject({
   projectId: id,
   worktreeId: id,
 });
-function foldBundleIds(selections: unknown): unknown {
-  if (
-    typeof selections !== 'object' ||
-    selections === null ||
-    !('bundleIds' in selections)
-  )
-    return selections;
-  const { bundleIds, ...kept } = selections;
-  const collectionIds = 'collectionIds' in kept ? kept.collectionIds : [];
-  const ids = [collectionIds, bundleIds].flatMap((value): unknown[] =>
-    Array.isArray(value) ? value : [],
-  );
-  return { ...kept, collectionIds: [...new Set(ids.filter(Boolean))] };
-}
-
 export const ChatHistoryMetaSchema = z.object({
   id,
-  title: z.string().optional().catch(undefined),
-  customTitle: z.string().optional().catch(undefined),
+  title: z.string().optional(),
+  customTitle: z.string().optional(),
   description: z.string(),
   createdAt: z.string(),
-  messageCount: z.number().int().nonnegative().optional().catch(undefined),
-  lastMessageAt: z.string().optional().catch(undefined),
-  pluginSelections: z
-    .preprocess(
-      foldBundleIds,
-      CoreWorkspacePluginSelectionsSchema.extend({
-        bundleIds: z.array(z.string()).optional(),
-      }),
-    )
-    .optional()
-    .catch(undefined),
-  providerType: provider.optional().catch(undefined),
+  messageCount: z.number().int().nonnegative().optional(),
+  lastMessageAt: z.string().optional(),
+  pluginSelections: CoreWorkspacePluginSelectionsSchema.extend({
+    bundleIds: z.array(z.string()).optional(),
+  }).optional(),
+  providerType: provider.optional(),
   archived: z.boolean().optional(),
-  archivedAt: z.string().optional().catch(undefined),
+  archivedAt: z.string().optional(),
   sharedRun: z
     .strictObject({
       externalId: id,

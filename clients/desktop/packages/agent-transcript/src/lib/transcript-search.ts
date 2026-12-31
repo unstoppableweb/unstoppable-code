@@ -2,8 +2,13 @@ import type { PersistedChatMessage } from '../types';
 import { sanitizePersistedChatMessageStream } from './message-sanitization';
 import { isUserTurnBoundary } from './turn-boundary';
 
+/**
+ * Find in chat over a whole transcript, as one desktop chat and one cloud
+ * chat both count it (CAN-6175 R12): `core.chat.transcript.search`'s result.
+ */
 export interface TranscriptSearchResult {
   matches: {
+    /** Tool results are rendered inside their originating call message. */
     renderMessageId?: string;
     messageId: string;
     turnId: string;
@@ -17,6 +22,7 @@ const ROLES: ReadonlySet<unknown> = new Set(['user', 'assistant', 'system']);
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** The persisted message shape both cores serve; anything else is dropped. */
 export function isPersistedChatMessage(
   value: unknown,
 ): value is PersistedChatMessage {
@@ -36,6 +42,11 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * Literal, case-insensitive counting with the same RegExp `i` canonicalization
+ * the renderer's DOM highlighter uses, so main's counts and the highlighted
+ * ranges agree for characters whose `toLowerCase()` differs (İ, K, ſ).
+ */
 function countOccurrences(text: string, pattern: RegExp): number {
   let count = 0;
   pattern.lastIndex = 0;
@@ -43,6 +54,7 @@ function countOccurrences(text: string, pattern: RegExp): number {
   return count;
 }
 
+/** Scan canonical rows without hydrating the renderer or retaining message bodies. */
 export async function searchTranscriptMessages(
   messages: AsyncIterable<PersistedChatMessage>,
   query: string,
@@ -95,6 +107,7 @@ export async function searchTranscriptMessages(
         result.totalCount += count;
       }
     }
+    // Yield now and then, so a long transcript never blocks its host.
     if (++rows % 32 === 0)
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
   }

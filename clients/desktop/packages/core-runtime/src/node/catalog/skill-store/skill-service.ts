@@ -93,9 +93,10 @@ import {
   skillMutationPending,
 } from './skill-mutations';
 import { CloudCopyConsentStore } from './cloud-copy-consents';
-import { SKILL_REPLACEMENT_JOURNAL } from '../skill-source-directory';
-import { listedFilesOf } from '../skill-store-reads';
-import { hasPendingSkillReplacement } from './skill-replacement-state';
+import {
+  SKILL_REPLACEMENT_JOURNAL,
+  hasPendingSkillReplacement,
+} from './skill-replacement-state';
 import { damagedCopyPath } from '../../damaged-copies';
 import { isStorageOutcomeUnknownError } from '../../../storage';
 import { isErrnoException, isRecord } from '../../type-guards';
@@ -112,7 +113,6 @@ import {
   readSettledLockStatusSync,
   skillLockMigrationSettled,
   lockEntriesOf,
-  hasDamagedLockEntry,
   type SkillLockRead,
   assertLockWritable,
   addLockEntry,
@@ -148,6 +148,11 @@ import {
 type SkillUpdateProgressReporter = (progress: SkillUpdateProgress) => void;
 
 const SKILL_SHARE_LINKS_FILE = '.share-links.json';
+/**
+ * Remotes a share delete removed while a swap's intent couldn't be read, so
+ * no recovery restores their links. Emptied by a recovery that settles every
+ * swap; until then it grows by one remote per such delete.
+ */
 const DELETED_SHARE_REMOTES_FILE = '.deleted-share-remotes.json';
 
 function getSkillShareLinksPath(): string {
@@ -156,12 +161,21 @@ function getSkillShareLinksPath(): string {
 
 interface SkillShareLinksRead {
   links: Record<string, ShareRemoteMetadata>;
+  /**
+   * The bytes read when the file exists but can't be parsed, so its links are
+   * unknown; they are what a write first copies aside.
+   */
   damagedBytes?: Buffer;
 }
 
 const getDeletedShareRemotesPath = (): string =>
   path.join(getSkillsRootDir(), DELETED_SHARE_REMOTES_FILE);
 
+/**
+ * The listed remotes; an empty set when there is no list, and null when it
+ * can't be read or parsed (not a regular file, a link, or not a list of ids).
+ * Opened without following a link or blocking on a special file.
+ */
 async function readDeletedRemotes(): Promise<Set<string> | null> {
   const file = await fsp
     .open(
@@ -189,6 +203,11 @@ async function readDeletedRemotes(): Promise<Set<string> | null> {
   }
 }
 
+/**
+ * Lists a deleted remote, durably and owner-only, under the skill lock. A
+ * list that can't be read is left as found: recovery already restores no
+ * link while it stands.
+ */
 async function recordDeletedRemote(
   remoteId: string,
   abort?: SkillUpdateAbort,
@@ -203,6 +222,7 @@ async function recordDeletedRemote(
   );
 }
 
+/** A missing store has no links; a file that can't be read at all throws. */
 function readSkillShareLinksFile(): SkillShareLinksRead {
   let bytes: Buffer;
   try {
@@ -212,6 +232,7 @@ function readSkillShareLinksFile(): SkillShareLinksRead {
     throw error;
   }
   const damaged = { links: {}, damagedBytes: bytes };
+  // Decoding would turn a bad byte into U+FFFD and a rewrite would lose it.
   if (!isUtf8(bytes)) return damaged;
   try {
     const parsed: unknown = JSON.parse(bytes.toString('utf8'));
@@ -234,10 +255,16 @@ function readSkillShareLinksFile(): SkillShareLinksRead {
   }
 }
 
+/** A damaged store reads as no links, so listing shows no share state. */
 function readSkillShareLinks(): Record<string, ShareRemoteMetadata> {
   return readSkillShareLinksFile().links;
 }
 
+/**
+ * Durable and atomic. The bytes of a damaged store, as read when it was judged
+ * damaged, are first copied aside durably under an unused name; a lost link
+ * to a private copy is found again by an identical republish.
+ */
 function writeSkillShareLinks(
   links: Record<string, ShareRemoteMetadata>,
   damagedBytes?: Buffer,
@@ -277,12 +304,15 @@ async function skillFolderExists(localId: string): Promise<boolean> {
   const slash = localId.lastIndexOf('/');
   if (slash < 0) return false;
   const sourceId = localId.slice(0, slash);
+  // A built-in skill lives in the app bundle and is never renamed or removed.
   if (isBuiltinSourceId(sourceId)) return true;
   const skillDir = validateSkillPath(sourceId, localId.slice(slash + 1));
   if (skillDir === null) return false;
   return fsp.stat(skillDir).then(
     () => true,
     (error: unknown) => {
+      // Only a missing folder is absent; any other error fails the write, so
+      // its caller can try again.
       if (
         hasFileSystemErrorCode(error, 'ENOENT') ||
         hasFileSystemErrorCode(error, 'ENOTDIR')
@@ -293,6 +323,11 @@ async function skillFolderExists(localId: string): Promise<boolean> {
   );
 }
 
+/**
+ * Whether a write that followed a rename must not land: a skill now at a
+ * name it left may be the one the caller read, and the new name's link to
+ * another cloud copy, or a newer one to this copy, came from its own share.
+ */
 async function followedLinkWriteRefused(
   path: string[],
   remote: ShareRemoteMetadata,
@@ -307,6 +342,7 @@ async function followedLinkWriteRefused(
   );
 }
 
+/** A link of another account or cloud copy, or a newer one, isn't replaced. */
 function replacesOtherLink(
   current: string,
   remote: ShareRemoteMetadata,
@@ -320,6 +356,14 @@ function replacesOtherLink(
   );
 }
 
+/**
+ * Under the skill lock, so a rename moves a link no writer touches meanwhile.
+ * `since` is the generation captured before the caller first read the skill
+ * by name; the link follows the renames logged after it. A skill uninstalled
+ * since, or a name the log can't vouch for, gets no new link. With
+ * `replaceOnly`, it only refreshes the same copy's link, so a link cleared
+ * or replaced meanwhile stands.
+ */
 export function writeSkillRemoteMetadata(
   localId: string,
   remote: ShareRemoteMetadata,
@@ -338,17 +382,24 @@ export function writeSkillRemoteMetadata(
     ) {
       writeSkillRemoteMetadataUnlocked(current, remote, options.beforeCommit);
     } else if (!replacesOtherLink(current, remote)) {
+      // The cloud has this copy's newer hash, and its link stayed at that
+      // name (kept by an uninstall, or moved by a rename): it gets the hash,
+      // so the next update isn't refused. No link is ever created here.
       writeSkillRemoteMetadataUnlocked(current, remote, options.beforeCommit);
     } else {
       options.signal?.throwIfAborted();
       logMainProcessWarn(
         "[skills] A share link wasn't saved: its skill was renamed, replaced or removed while it was shared",
       );
+      // CAN-9911: a new link that cannot land is refused, so the share flow
+      // never reports a link (or writes consent) for the wrong skill. A
+      // refresh of an existing link keeps standing aside silently.
       if (options.replaceOnly !== true) throw new SkillLinkNotSavedError();
     }
   });
 }
 
+/** A share link write that could not land on the skill its caller read. */
 export class SkillLinkNotSavedError extends Error {
   constructor() {
     super(
@@ -364,9 +415,14 @@ export function clearSkillRemoteMetadataByRemoteId(
 ): Promise<number> {
   return runSkillMutation(async () => {
     abort?.signal?.throwIfAborted();
+    // An interrupted rename may hold this share's link only in its intent.
+    // Take it out first, or list the remote (an intent can't be read, or
+    // moved this link), so no recovery, this one or one after an exit here,
+    // restores the link.
     if (!(await forgetRemoteInIntents(remoteId, abort)))
       await recordDeletedRemote(remoteId, abort);
     await listRemoteForUninstalls(remoteId, abort);
+    // Then settle the rename, so the delete sees where its link is now.
     await recoverInterruptedCustomSaves(abort);
     abort?.signal?.throwIfAborted();
     const links = readSkillShareLinks();
@@ -380,16 +436,25 @@ export function clearSkillRemoteMetadataByRemoteId(
       abort?.beforeCommit?.();
       writeSkillShareLinks(links);
     }
+    // Only now: until the stored links are gone, an uninstall record still
+    // holds the link, so finishing it drops a stored one by value.
     await forgetRemoteInUninstalls(remoteId, abort);
     return count;
   });
 }
 
+/** A rename's link move: the link, and what the new name held before. */
 interface SkillLinkMove {
   remote: ShareRemoteMetadata;
   previousDestination: ShareRemoteMetadata | null;
 }
 
+/**
+ * What a rename's commit finds as planned, or refuses: both names' links and
+ * the old name's receipt binding, compared by value, absent ones included.
+ * App writers wait for the skill lock the save holds (CAN-8020), so only an
+ * outside edit changes them.
+ */
 interface SkillRenamePlan {
   links: Record<string, ShareRemoteMetadata | null>;
   origin: string;
@@ -406,6 +471,10 @@ function moveSkillRemoteMetadata(
   writeSkillShareLinks(links);
 }
 
+/**
+ * Safe to repeat: a link no longer at the new name is left alone. With
+ * `restoreSource` false the link only leaves the new name.
+ */
 function undoSkillRemoteMove(
   sourceLocalId: string,
   destinationLocalId: string,
@@ -417,11 +486,15 @@ function undoSkillRemoteMove(
 ): void {
   const { links, damagedBytes } = readSkillShareLinksFile();
   const current = links[destinationLocalId];
+  // A link cleared meanwhile stays cleared. Where a share delete cleared it,
+  // the new name's earlier link still goes back.
   if (
     current?.remoteId !== remote.remoteId &&
     !(current === undefined && deleted(remote.remoteId))
   )
     return;
+  // A share update written to the source meanwhile is newer: keep it. One
+  // the new name got since (keep-in-step's hash) goes back with the link.
   if (restoreSource && current && !deleted(current.remoteId))
     links[sourceLocalId] ??= current;
   if (
@@ -437,6 +510,9 @@ function undoSkillRemoteMove(
   writeSkillShareLinks(links, damagedBytes);
 }
 
+/**
+ * Check that a value is a safe, single-level directory name with no traversal.
+ */
 function isSafeSegment(value: string): boolean {
   return (
     !!value &&
@@ -449,8 +525,13 @@ function isSafeSegment(value: string): boolean {
   );
 }
 
+/**
+ * Validate that a resolved skill path stays inside the skills root directory.
+ * Returns the resolved path or null if traversal is detected.
+ */
 function validateSkillPath(sourceId: string, skillName: string): string | null {
   if (!isSafeSegment(sourceId) || !isSafeSegment(skillName)) return null;
+  // A save's or uninstall's staging folder is never a skill's name.
   if (skillName.toLowerCase().startsWith('.canopy-skill-')) return null;
   const root = path.resolve(getSkillsRootDir());
   const skillDir = path.resolve(getSkillDir(sourceId, skillName));
@@ -458,7 +539,10 @@ function validateSkillPath(sourceId: string, skillName: string): string | null {
   return skillDir;
 }
 
+/** Narrow an unknown thrown value to a Node errno with the given code. */
 function hasFileSystemErrorCode(error: unknown, code: string): boolean {
+  // Realm-safe on purpose: a native filesystem error raised under a test
+  // runner is not an `instanceof Error` of the caller's realm.
   return (
     typeof error === 'object' &&
     error !== null &&
@@ -467,6 +551,11 @@ function hasFileSystemErrorCode(error: unknown, code: string): boolean {
   );
 }
 
+/**
+ * Validate every existing path component below a canonical trusted root before
+ * mutating it. Missing suffixes are safe to create after their nearest
+ * existing ancestor has passed containment and symlink checks.
+ */
 async function isSafeMutationPath(
   trustedRoot: string,
   targetPath: string,
@@ -505,6 +594,11 @@ async function isSafeMutationPath(
   return true;
 }
 
+/**
+ * Resolve the on-disk directory a skill's files live in for read-only access.
+ * Built-in skills resolve into the bundled resources tree; everything else
+ * resolves through {@link validateSkillPath}.
+ */
 function resolveSkillDirForRead(
   sourceId: string,
   skillName: string,
@@ -523,6 +617,11 @@ type ResolvedSkillDir =
   | { status: 'invalid' }
   | { status: 'missing' };
 
+/**
+ * Canonically anchor a skill directory to its trusted storage root. Every
+ * path component below that root must be a real directory entry rather than
+ * a symlink, preventing source- or skill-level links from escaping storage.
+ */
 async function resolveCanonicalSkillDirForRead(
   sourceId: string,
   skillName: string,
@@ -573,6 +672,13 @@ async function resolveCanonicalSkillDirForRead(
   }
 }
 
+/**
+ * Resolve a skill-relative file path. Deliberately more
+ * permissive than the authoring-side validation (installed GitHub skills may
+ * contain names custom authoring rejects) but still traversal-safe. Only
+ * local reads accept literal POSIX backslashes; mutation callers retain the
+ * restricted policy, and portable bundle validation remains separate.
+ */
 function resolveSkillFilePath(
   skillDir: string,
   filePath: string,
@@ -604,6 +710,92 @@ function resolveSkillFilePath(
   return resolved;
 }
 
+/**
+ * Recursively collect file paths (POSIX-relative to `dir`). Dot-entries are
+ * skipped so `.git` and editor metadata never surface in the UI.
+ */
+async function collectSkillFiles(dir: string, base = ''): Promise<string[]> {
+  const out: string[] = [];
+  const entries = await fsp.readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const rel = base ? `${base}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      out.push(...(await collectSkillFiles(path.join(dir, entry.name), rel)));
+    } else if (entry.isFile()) {
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+/**
+ * Collect a bounded file preview without blocking Electron's main event loop.
+ * The visit budget also bounds deeply nested trees that contain few files.
+ */
+async function collectSkillFilesBounded(
+  dir: string,
+  maxFiles: number,
+  maxEntries: number,
+): Promise<{ files: string[]; truncated: boolean }> {
+  const files: string[] = [];
+  const pending: Array<{ absolute: string; relative: string }> = [
+    { absolute: dir, relative: '' },
+  ];
+  let entriesVisited = 0;
+
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!current) break;
+    const directory = await fsp.opendir(current.absolute);
+    try {
+      while (true) {
+        const entry = await directory.read();
+        if (!entry) break;
+        if (entriesVisited >= maxEntries) {
+          return {
+            files: files.sort((a, b) => a.localeCompare(b)),
+            truncated: true,
+          };
+        }
+        entriesVisited += 1;
+        if (entry.name.startsWith('.')) continue;
+
+        const relative = current.relative
+          ? `${current.relative}/${entry.name}`
+          : entry.name;
+        if (entry.isDirectory()) {
+          pending.push({
+            absolute: path.join(current.absolute, entry.name),
+            relative,
+          });
+        } else if (entry.isFile() && relative !== 'SKILL.md') {
+          files.push(relative);
+          if (files.length >= maxFiles) {
+            const hasUnvisitedEntry = (await directory.read()) !== null;
+            return {
+              files: files.sort((a, b) => a.localeCompare(b)),
+              truncated: hasUnvisitedEntry || pending.length > 0,
+            };
+          }
+        }
+      }
+    } finally {
+      await directory.close();
+    }
+  }
+
+  return {
+    files: files.sort((a, b) => a.localeCompare(b)),
+    truncated: false,
+  };
+}
+
+/**
+ * Remove every supporting entry that is not part of the editor's desired
+ * file set. Unlike the UI preview walker, exact-sync cleanup includes hidden
+ * entries and removes symlinks without following them.
+ */
 async function removeObsoleteSkillEntries(
   dir: string,
   keep: ReadonlySet<string>,
@@ -650,6 +842,10 @@ type ResolvedSkillFile =
   | { status: 'invalid' }
   | { status: 'missing' };
 
+/**
+ * Resolve a file through the canonical skill root and reject every symlinked
+ * path segment before opening it.
+ */
 async function resolveSkillFileForRead(
   skillDir: string,
   filePath: string,
@@ -753,6 +949,7 @@ function writeSourceMetadata(sourceId: string, metadata: SourceMetadata): void {
   const dir = getSourceDir(sourceId);
   fs.mkdirSync(dir, { recursive: true });
   const filePath = getSourceMetadataPath(sourceId);
+  // Atomic, so an exit never leaves a torn file; it has no durable reader.
   writeFileAtomicallySync(filePath, JSON.stringify(metadata, null, 2), {
     encoding: 'utf8',
   });
@@ -835,6 +1032,7 @@ function loadCustomSkills(): InstalledSkillInfo[] {
       entry.name.startsWith(CUSTOM_STAGE_PREFIX) ||
       entry.name.startsWith(CUSTOM_TRASH_PREFIX)
     ) {
+      // CAN-9911: only the store's owner recovers; a reader lists as found.
       if (ownsSkillStoreMaintenance()) queueCustomSaveRecovery();
       continue;
     }
@@ -851,6 +1049,9 @@ function loadCustomSkills(): InstalledSkillInfo[] {
     try {
       stat = fs.statSync(skillMdPath);
     } catch (error) {
+      // Windows atomic-save race: a refresh can stat SKILL.md while it is
+      // delete-pending (EPERM), held (EBUSY) or mid-swap (ENOENT). Skip the
+      // row; the next refresh lists it.
       if (
         hasFileSystemErrorCode(error, 'ENOENT') ||
         hasFileSystemErrorCode(error, 'EPERM') ||
@@ -867,6 +1068,9 @@ function loadCustomSkills(): InstalledSkillInfo[] {
       sourceId: CUSTOM_SOURCE_ID,
       description,
       source: `${BRAND.displayName} (custom)`,
+      // CAN-5239: empty means unknown. How the detail header labels an
+      // unknown date (its "Installed" fallback) belongs to the later
+      // ordering and UI change.
       installedAt: '',
       updatedAt,
       updateAvailable: false,
@@ -885,6 +1089,8 @@ export function loadSkills(): IPCResult<InstalledSkillInfo[]> {
     } catch (error) {
       rootNames = hasFileSystemErrorCode(error, 'ENOENT') ? [] : null;
     }
+    // A root that can't be listed still lists every skill; recovery retries
+    // it, and the write gates stay closed meanwhile.
     if (
       ownsSkillStoreMaintenance() &&
       (rootNames === null || rootNames.some(isUninstallIntentName))
@@ -916,6 +1122,7 @@ export function loadSkills(): IPCResult<InstalledSkillInfo[]> {
       });
     }
 
+    // Merge built-in skills from bundled resources
     skills.push(
       ...loadBuiltinSkills().map((skill) => ({
         ...skill,
@@ -925,6 +1132,7 @@ export function loadSkills(): IPCResult<InstalledSkillInfo[]> {
       })),
     );
 
+    // Merge user-authored custom skills
     skills.push(
       ...loadCustomSkills().map((skill) => ({
         ...skill,
@@ -966,17 +1174,21 @@ export async function fetchAvailable(
 
     const { skills, hasMarketplace } = discoveryResult;
 
+    // Fetch risk for the discovered skills
     const skillNames = skills.map((s) => s.name);
     const riskData =
       skillNames.length > 0
         ? await fetchRiskAssessment(normalizedSource, skillNames)
         : {};
 
+    // Filter out already installed skills from this source; never treat an
+    // unreadable, uncommitted, or refused lock as empty and re-offer skills.
     const lockRead = await readCommittedLockStatus();
     const lockErr = unreadableLockError(lockRead);
     if (lockErr) return { success: false, error: lockErr };
     const lock = lockEntriesOf(lockRead);
     const sourceId = deriveSourceId('github', normalizedSource);
+    // An entry whose folder is gone is offered again, so a reinstall repairs it.
     const installedForSource = new Set(
       Object.entries(lock.skills)
         .filter(([, entry]) => entry.sourceId === sourceId)
@@ -1011,6 +1223,7 @@ export async function installSkills(
   return { ...result, data: undefined };
 }
 
+/** What happened to one requested skill name (CAN-9774). */
 export interface SkillInstallOutcome {
   readonly name: string;
   readonly outcome:
@@ -1021,6 +1234,14 @@ export interface SkillInstallOutcome {
     | 'ambiguous';
 }
 
+/**
+ * Installs skills from one GitHub source and reports each requested name.
+ * Rule N1: a name resolves to exactly one discovery entry or is reported.
+ * Rule K1/K2: with `keepExisting`, a skill whose folder is already taken is
+ * `kept` and gets no lock entry (`occupied` when the folder there has none).
+ * The first error stops the batch, as before;
+ * a failure still carries the outcomes of the names finished before it.
+ */
 export async function installSkillsReporting(
   source: string,
   skillNames: readonly string[],
@@ -1075,6 +1296,7 @@ async function installSkillsReportingUnlocked(
       signal,
     );
 
+    // Discover skills to get their sourcePaths
     const { skills } = await discoverSkillsFromGitHub(
       owner,
       repo,
@@ -1087,12 +1309,16 @@ async function installSkillsReportingUnlocked(
     const sourceId = deriveSourceId('github', normalizedSource);
     const sourceDir = getSourceDir(sourceId);
 
+    // Refuse, or finish a v1 migration, before inspecting or writing metadata.
     signal?.throwIfAborted();
     const lockRead = await readCommittedLockStatus();
     signal?.throwIfAborted();
     if (lockRead.status === 'refused') throw lockRead.error;
     assertLockWritable();
 
+    // Rule K1: keep-existing leaves a source's own metadata as it is (including
+    // metadata a v1 migration just created). Re-check abort and commit fence
+    // synchronously after this await so expiry never writes source.json (CAN-9911 S6).
     const keepMetadata =
       options.keepExisting === true &&
       (await fsp.access(getSourceMetadataPath(sourceId)).then(
@@ -1102,6 +1328,7 @@ async function installSkillsReportingUnlocked(
     signal?.throwIfAborted();
     fence();
 
+    // Ensure source directory exists and write source.json
     fs.mkdirSync(sourceDir, { recursive: true });
     if (!keepMetadata)
       writeSourceMetadata(sourceId, {
@@ -1121,6 +1348,8 @@ async function installSkillsReportingUnlocked(
         continue;
       }
 
+      // Fetch tree SHA for version tracking. Rule K2: before the publish,
+      // so no I/O await sits between the publish and its lock entry.
       const hash = await fetchSkillFolderHash(
         owner,
         repo,
@@ -1146,6 +1375,8 @@ async function installSkillsReportingUnlocked(
         },
       );
       if (published === 'kept') {
+        // A folder the catalog doesn't list (no lock entry) isn't a skill
+        // the person has: it is in the way, not kept.
         const listed =
           readLockFile().skills[getLockKey(sourceId, sanitized)] !== undefined;
         outcomes.push({
@@ -1155,6 +1386,7 @@ async function installSkillsReportingUnlocked(
         continue;
       }
 
+      // Recorded right after its own publish, before the next download.
       addLockEntry(sourceId, sanitized, {
         sourceId,
         source: normalizedSource,
@@ -1197,6 +1429,7 @@ async function installSkillsReportingUnlocked(
   }
 }
 
+/** Production uninstall boundary shares the mutation lock with updates and edits. */
 export async function removeSkillForContext(
   sourceId: string,
   skillName: string,
@@ -1206,6 +1439,7 @@ export async function removeSkillForContext(
   return runSkillMutation(async () => {
     try {
       const localId = `${sourceId}/${skillName}`;
+      // A record that can't be read could name this skill.
       const pending = await recoverInterruptedUninstalls();
       if (pending.has(UNREAD_UNINSTALL) || pending.has(localId.toLowerCase()))
         return { success: false, error: PENDING_UNINSTALL_ERROR };
@@ -1244,13 +1478,20 @@ async function removeSkillUnlocked(
     if (!skillDir) {
       return { success: false, error: 'Invalid skill path.' };
     }
+    // A refused lock fails the removal before the folder is deleted.
     if (!isCustomSourceId(sourceId)) assertLockWritable();
     const localId = `${sourceId}/${skillName}`;
     const lockEntry = (): SkillLockEntry | null =>
       isCustomSourceId(sourceId)
         ? null
         : (readLockFile().skills[getLockKey(sourceId, skillName)] ?? null);
+    // Read before any await: an install that takes no skill lock and writes
+    // its own entry meanwhile is never recorded as this uninstall's.
     const lock = lockEntry();
+    // A peer host classifies the source (its lock entry is the provenance)
+    // before the checks below, which cover the wait, so nothing new awaits
+    // between them and the rename. A custom source is never an installed one,
+    // so under a peer it is answered here (main's own port is unbound).
     const peer = skillStorePeer();
     const installed = !peer
       ? undefined
@@ -1263,26 +1504,23 @@ async function removeSkillUnlocked(
               : undefined,
           );
     const identity = await entryIdentity(skillDir);
-    if (
-      !isCustomSourceId(sourceId) &&
-      hasDamagedLockEntry(readLockFileStatus(), sourceId, skillName) &&
-      !(await isSafeMutationPath(getSkillsRootDir(), skillDir))
-    )
-      return {
-        success: false,
-        error: 'Skill directory is unsafe to modify.',
-      };
+    // The caller's check runs last: nothing from here to the rename awaits.
     await validateCurrent?.();
+    // An install that takes no skill lock may have replaced the folder or
+    // written its entry meanwhile; it keeps both.
     if (
       entryIdentitySync(skillDir) !== identity ||
       !sameJson(lockEntry(), lock)
     )
       return { success: false, error: SKILL_CHANGED_ERROR };
+    // The link goes first: a store that can't be read or written refuses the
+    // removal before the folder is deleted.
     const shareLinks = readSkillShareLinksFile().links;
     const link = shareLinks[localId];
     const clearsLink =
       link !== undefined &&
       !keepsInstalledCloudCopyLink(sourceId, localId, link, installed);
+    // Written before anything changes, so a restart finishes or undoes it.
     const id = randomUUID();
     const intent: UninstallIntent = {
       version: 1,
@@ -1295,7 +1533,7 @@ async function removeSkillUnlocked(
     };
     writeFileAtomicallySync(uninstallIntentPath(id), JSON.stringify(intent), {
       encoding: 'utf8',
-      mode: 0o600,
+      mode: 0o600, // Receipt data: owner-only.
       durable: true,
     });
     if (clearsLink) {
@@ -1303,6 +1541,7 @@ async function removeSkillUnlocked(
       writeSkillShareLinks(shareLinks);
     }
     if (intent.identity !== null) {
+      // One rename is the commit point: the name never shows a part delete.
       try {
         fs.renameSync(skillDir, uninstallTrashPath(sourceId, id));
       } catch (error) {
@@ -1310,6 +1549,8 @@ async function removeSkillUnlocked(
         await fsp.rm(uninstallIntentPath(id), { force: true });
         throw error;
       }
+      // A share that read this skill before gets no link, even if the flush
+      // fails and a copy lands at the name before the record is finished.
       logSkillLinkMove(localId, null);
       await syncDirectory(getSourceDir(sourceId));
     }
@@ -1321,24 +1562,31 @@ async function removeSkillUnlocked(
   }
 }
 
+/** In the pending set for a record that couldn't be read; never a local id. */
 const UNREAD_UNINSTALL = '';
 const PENDING_UNINSTALL_ERROR =
   'Skill unavailable (local-conflict). An interrupted uninstall of this skill is still being finished. Try again.';
 const SKILL_CHANGED_ERROR =
   'Skill unavailable (local-conflict). The skill changed while it was being uninstalled. Try again.';
+/** An uninstall in progress, in the skills root, which nothing lists. */
 const UNINSTALL_INTENT_PREFIX = '.canopy-uninstall-';
+/** Only a record an uninstall writes; another file with the prefix gates nothing. */
 const isUninstallIntentName = (name: string): boolean =>
   name.endsWith('.json') &&
   isGenerated(name.slice(0, -'.json'.length), UNINSTALL_INTENT_PREFIX);
+/** A removed skill folder, beside its old name, until it is deleted. */
 const UNINSTALL_TRASH_PREFIX = '.canopy-skill-uninstall-';
 
 interface UninstallIntent {
   version: 1;
   sourceId: string;
   skillName: string;
+  /** What held the name when the uninstall began; null when nothing did. */
   identity: string | null;
+  /** The link the uninstall cleared, put back if it is undone. */
   link: ShareRemoteMetadata | null;
   binding: SkillRemovalBinding | null;
+  /** The lock entry it removes; another install's entry is left alone. */
   lock: SkillLockEntry | null;
 }
 
@@ -1348,6 +1596,11 @@ const uninstallIntentPath = (id: string): string =>
 const uninstallTrashPath = (sourceId: string, id: string): string =>
   path.join(getSourceDir(sourceId), `${UNINSTALL_TRASH_PREFIX}${id}`);
 
+/**
+ * What sits at a path, without following a link, so a symlinked skill is told
+ * apart from its target; null when nothing does. Birth time as in
+ * folderIdentity.
+ */
 const identityOf = (stats: fs.BigIntStats | null | undefined): string | null =>
   stats ? `${stats.dev}:${stats.ino}:${stats.birthtimeNs}` : null;
 
@@ -1357,6 +1610,7 @@ async function entryIdentity(target: string): Promise<string | null> {
   );
 }
 
+/** The same, read with no await between it and the caller's next step. */
 const entryIdentitySync = (target: string): string | null =>
   identityOf(fs.lstatSync(target, { bigint: true, throwIfNoEntry: false }));
 
@@ -1380,9 +1634,15 @@ function isUninstallIntent(value: unknown): value is UninstallIntent {
   );
 }
 
+/** Compared as the record stores them: a JSON round trip. */
 const sameJson = (a: unknown, b: unknown): boolean =>
   JSON.stringify(a) === JSON.stringify(b);
 
+/**
+ * An exit before the uninstall cleared its link: clear it while it is still
+ * the recorded one, whatever is at the name now. A share delete clears a
+ * stored link before it takes it out of the record.
+ */
 function dropRecordedLink(intent: UninstallIntent): void {
   const localId = `${intent.sourceId}/${intent.skillName}`;
   const links = readSkillShareLinksFile().links;
@@ -1392,16 +1652,23 @@ function dropRecordedLink(intent: UninstallIntent): void {
   }
 }
 
+/** The steps after the folder left its name; each is a no-op when repeated. */
 async function finishUninstall(
   id: string,
   intent: UninstallIntent,
 ): Promise<void> {
   const { sourceId, skillName } = intent;
+  // A share that read this skill before gets no link; a repeat is harmless.
   logSkillLinkMove(`${sourceId}/${skillName}`, null);
   dropRecordedLink(intent);
+  // A lock that can't be read keeps the record, and the next run retries.
   const lockRead = readLockFileStatus();
   if (intent.lock && lockRead.status !== 'ok' && lockRead.status !== 'missing')
     throw new Error('The skills lock could not be read.');
+  // Checked with no await before the writes: an install that takes no skill
+  // lock and holds the name now keeps its entry and update status, even one
+  // whose entry matches the recorded one. The compare uses that same read;
+  // removeLockEntry's own write-path read is CAN-9931.
   if (entryIdentitySync(getSkillDir(sourceId, skillName)) === null) {
     if (
       !isCustomSourceId(sourceId) &&
@@ -1418,6 +1685,8 @@ async function finishUninstall(
     recursive: true,
     force: true,
   });
+  // Clean up empty source directory (only source.json remaining). Sync, as
+  // before: nothing can write into it between the check and the delete.
   const sourceDir = getSourceDir(sourceId);
   let remaining: string[] | null;
   try {
@@ -1430,6 +1699,11 @@ async function finishUninstall(
   await fsp.rm(uninstallIntentPath(id), { force: true });
 }
 
+/**
+ * The subscription ledger names every share this copy came from, and its
+ * receipt is marked removed under the account that installed it. A ledger or
+ * receipt that can't be written throws, so the record stays for the next run.
+ */
 async function forgetUninstalledCopy(intent: UninstallIntent): Promise<void> {
   const localId = `${intent.sourceId}/${intent.skillName}`;
   if (isCustomSourceId(intent.sourceId))
@@ -1437,6 +1711,16 @@ async function forgetUninstalledCopy(intent: UninstallIntent): Promise<void> {
   if (intent.binding) await recordSkillRemoval(intent.binding, localId);
 }
 
+/**
+ * Finishes or undoes every uninstall an exit interrupted, under the mutation
+ * lock. The same thing still at the name: undone, and its link put back
+ * unless the link store has one or its share was deleted. Nothing there: the
+ * removal is finished. Something else there: that install owns the name, its
+ * lock entry and update status; this copy's ledger entry and receipt still go,
+ * then its trash and record. A record that
+ * can't be parsed is kept aside for support and gates nothing. Returns the
+ * lowercased local ids whose uninstall couldn't be finished.
+ */
 async function recoverInterruptedUninstalls(
   abort?: SkillUpdateAbort,
 ): Promise<Set<string>> {
@@ -1479,6 +1763,9 @@ async function recoverInterruptedUninstalls(
         !(await undoUninstall(id, intent, commit))
       ) {
         commit();
+        // Another install took the name: this copy's link, ledger entry and
+        // receipt still go, and its lock entry and update status stay with
+        // that install.
         dropRecordedLink(intent);
         await forgetUninstalledCopy(intent);
         await fsp.rm(uninstallTrashPath(intent.sourceId, id), {
@@ -1489,6 +1776,7 @@ async function recoverInterruptedUninstalls(
       }
     } catch (error) {
       if (aborted) throw error;
+      // A record not yet read could name any skill; the next run retries.
       pending.add(
         intent
           ? `${intent.sourceId}/${intent.skillName}`.toLowerCase()
@@ -1502,6 +1790,7 @@ async function recoverInterruptedUninstalls(
   return pending;
 }
 
+/** Null when the record can't be parsed; a read error throws, to retry later. */
 async function readUninstallIntent(
   file: string,
 ): Promise<UninstallIntent | null> {
@@ -1516,6 +1805,7 @@ async function readUninstallIntent(
   }
 }
 
+/** False, with nothing changed, when another folder took the name meanwhile. */
 async function undoUninstall(
   id: string,
   intent: UninstallIntent,
@@ -1524,6 +1814,8 @@ async function undoUninstall(
   const localId = `${intent.sourceId}/${intent.skillName}`;
   const current = readSkillShareLinks()[localId];
   const deleted = await readDeletedRemotes();
+  // An install that takes no skill lock may have replaced the folder during
+  // that read; nothing below awaits before its writes.
   if (
     entryIdentitySync(getSkillDir(intent.sourceId, intent.skillName)) !==
     intent.identity
@@ -1531,9 +1823,11 @@ async function undoUninstall(
     return false;
   beforeCommit?.();
   if (intent.link && current === undefined) {
+    // A deleted share, or a list that can't be read, gets no link back.
     if (deleted !== null && !deleted.has(intent.link.remoteId))
       writeSkillRemoteMetadataUnlocked(localId, intent.link);
   } else if (current && deleted?.has(current.remoteId)) {
+    // A share delete that couldn't clear this link left it behind.
     const links = readSkillShareLinksFile().links;
     delete links[localId];
     writeSkillShareLinks(links);
@@ -1542,6 +1836,12 @@ async function undoUninstall(
   return true;
 }
 
+/**
+ * Lists a deleted share's remote when an interrupted uninstall names its
+ * link, or can't be read, before any link is cleared: undoing it then puts no
+ * link back, whichever step an exit stops at. One that can't be parsed is
+ * never undone.
+ */
 async function listRemoteForUninstalls(
   remoteId: string,
   abort?: SkillUpdateAbort,
@@ -1561,6 +1861,11 @@ async function listRemoteForUninstalls(
   }
 }
 
+/**
+ * Takes a deleted share's link out of every interrupted uninstall, after its
+ * remote is listed and the stored links are cleared, so undoing one never
+ * puts it back.
+ */
 async function forgetRemoteInUninstalls(
   remoteId: string,
   abort?: SkillUpdateAbort,
@@ -1574,6 +1879,7 @@ async function forgetRemoteInUninstalls(
     abort?.signal?.throwIfAborted();
     if (intent?.link?.remoteId === remoteId) {
       abort?.beforeCommit?.();
+      // A rewrite that fails still restores no link: the remote is listed.
       await writeFileAtomically(
         file,
         JSON.stringify({ ...intent, link: null }),
@@ -1587,6 +1893,7 @@ async function forgetRemoteInUninstalls(
   }
 }
 
+/** Owner's queued maintenance pass: v1 migration, save and uninstall recovery. */
 export function recoverSkillStore(): Promise<void> {
   if (!ownsSkillStoreMaintenance()) return Promise.resolve();
   return runSkillMutation(async () => {
@@ -1600,6 +1907,7 @@ export function recoverSkillStore(): Promise<void> {
 
 let uninstallRecoveryQueued = false;
 
+/** Listing never waits for recovery; the next refresh shows its result. */
 function queueUninstallRecovery(): void {
   if (uninstallRecoveryQueued) return;
   uninstallRecoveryQueued = true;
@@ -1612,6 +1920,10 @@ function queueUninstallRecovery(): void {
   );
 }
 
+/**
+ * For installers that don't hold the skill lock, so recovery can't run: any
+ * uninstall record refuses, and the next locked step finishes it.
+ */
 export async function assertNoUninstallRecord(): Promise<void> {
   const names = await fsp
     .readdir(getSkillsRootDir())
@@ -1620,6 +1932,11 @@ export async function assertNoUninstallRecord(): Promise<void> {
     throw new Error(PENDING_UNINSTALL_ERROR);
 }
 
+/**
+ * For an installer that writes custom skills under names it picks: refuses
+ * while an uninstall it might collide with can't be finished. Under the
+ * mutation lock.
+ */
 export async function assertNoPendingUninstall(
   abort?: SkillUpdateAbort,
 ): Promise<void> {
@@ -1627,6 +1944,13 @@ export async function assertNoPendingUninstall(
     throw new Error(PENDING_UNINSTALL_ERROR);
 }
 
+/**
+ * Whether uninstalling keeps a skill's link to its cloud copy (CAN-6943):
+ * only for a skill installed from GitHub, a URL or a local folder whose cloud
+ * copy's consent names that same copy. The copy stays in the account, and a
+ * reinstall finds it again instead of starting a second one. Every other
+ * link, a custom skill's included, goes with the skill as before.
+ */
 function keepsInstalledCloudCopyLink(
   sourceId: string,
   localId: string,
@@ -1645,6 +1969,11 @@ function keepsInstalledCloudCopyLink(
 
 const MAX_CUSTOM_SKILL_FILES = 100;
 
+/**
+ * Validate a custom skill's supporting-file set. Returns the normalized
+ * files or an error string. Runs before any disk mutation so an invalid
+ * payload never leaves a half-written skill directory.
+ */
 function normalizeCustomSkillFiles(
   files: SkillEditableFile[],
 ):
@@ -1733,28 +2062,22 @@ async function buildCustomSkillStage(
       dereference: false,
       errorOnExist: true,
       force: false,
-      verbatimSymlinks: true,
+    });
+    await fsp.rm(path.join(stagingDir, 'SKILL.md'), {
+      recursive: true,
+      force: true,
     });
   } else {
     await fsp.mkdir(stagingDir);
   }
 
-  const listed =
-    normalizedFiles && (await listedFilesOf(stagingDir, stagingDir));
-  if (listed?.truncated)
-    throw new Error('This skill has files that are not listed.');
-  const names = await fsp.readdir(stagingDir);
-  const mainName = names.includes('SKILL.md')
-    ? 'SKILL.md'
-    : (names.find((name) => name.toLowerCase() === 'skill.md') ?? 'SKILL.md');
-  const mainFile = path.join(stagingDir, mainName);
-  await fsp.rm(mainFile, { force: true });
-  await fsp.writeFile(mainFile, skillContent, 'utf-8');
+  await fsp.writeFile(path.join(stagingDir, 'SKILL.md'), skillContent, 'utf-8');
 
-  if (!normalizedFiles || !listed) return;
+  if (!normalizedFiles) return;
 
+  const existingFiles = await collectSkillFiles(stagingDir);
   const existingPaths = new Set(
-    listed.files.map((relativePath) => relativePath.toLowerCase()),
+    existingFiles.map((relativePath) => relativePath.toLowerCase()),
   );
   for (const { rel } of normalizedFiles) {
     if (existingPaths.has(rel.toLowerCase())) {
@@ -1763,6 +2086,8 @@ async function buildCustomSkillStage(
   }
 
   for (const { rel, content } of normalizedFiles) {
+    // A null content means "keep the existing file as-is" (binary or
+    // oversized files the editor cannot round-trip).
     if (content === null) continue;
     const absolute = resolveSkillFilePath(stagingDir, rel);
     if (!absolute) {
@@ -1798,13 +2123,18 @@ async function buildCustomSkillStage(
 }
 
 const CUSTOM_STAGE_PREFIX = '.canopy-skill-stage-';
+/** Holds the old copy a save moved aside until the save commits. */
 const CUSTOM_SWAP_PREFIX = '.canopy-skill-swap-';
+/** A finished swap renamed here is only ever deleted. */
 const CUSTOM_TRASH_PREFIX = '.canopy-skill-trash-';
+/** An old copy recovery could not put back; kept for a person. */
 const CUSTOM_KEPT_PREFIX = '.canopy-skill-kept-';
+/** Written into the swap once the new copy is in place and flushed. */
 const SWAP_COMMITTED = '.committed';
 
 let customSaveRecoveryQueued = false;
 
+/** Renamed out of the recovery namespace first, so a part delete is never read. */
 async function discardSwap(swapDir: string): Promise<void> {
   const trash = path.join(
     path.dirname(swapDir),
@@ -1816,8 +2146,13 @@ async function discardSwap(swapDir: string): Promise<void> {
 
 const swapId = (name: string): string => name.slice(CUSTOM_SWAP_PREFIX.length);
 
+/**
+ * Written into a swap once recovery has claimed its old name: the claim's
+ * dev and inode, so a restart resumes only the folder it created.
+ */
 const SWAP_CLAIMED = '.claimed';
 
+/** Treats only a missing path as `fallback`; any other error retries later. */
 const ifMissing =
   <T>(fallback: T) =>
   (error: unknown): T => {
@@ -1829,6 +2164,12 @@ const ifMissing =
     throw error;
   };
 
+/**
+ * Recovery's path check, as strict as isSafeMutationPath (which reads any
+ * error resolving the root as unsafe): false only for a real refusal (a
+ * link, a non-folder or an escape); any other error throws, so the swap and
+ * its pending copy stay, and saves wait for the next clean run.
+ */
 async function isSafeRecoveryPath(target: string): Promise<boolean> {
   const root = path.resolve(getSkillsRootDir());
   const resolved = path.resolve(target);
@@ -1848,6 +2189,15 @@ async function isSafeRecoveryPath(target: string): Promise<boolean> {
   return true;
 }
 
+/**
+ * A real folder's identity; a symlink or anything else has none. The birth
+ * time tells a folder made later apart, as Linux reuses a freed inode at
+ * once. A file system that reports none (0) compares by device and inode:
+ * failing closed there would refuse every rename and restore.
+ * shortcut: a folder made on the freed inode within the same coarse clock
+ * tick (up to ~10 ms on Linux) still matches; add an in-folder marker if a
+ * real writer can race that close.
+ */
 async function folderIdentity(target: string): Promise<string | null> {
   const stats = await fsp
     .lstat(target, { bigint: true })
@@ -1857,6 +2207,10 @@ async function folderIdentity(target: string): Promise<string | null> {
     : null;
 }
 
+/**
+ * Whether a `.claimed` record names this folder. A record an earlier build
+ * wrote holds only dev:ino and matches by those, for the one upgrade window.
+ */
 function claimMatches(recorded: string, current: string | null): boolean {
   return (
     recorded === current ||
@@ -1865,12 +2219,17 @@ function claimMatches(recorded: string, current: string | null): boolean {
   );
 }
 
+/**
+ * Written durably into a rename's swap before the old copy moves aside: the
+ * link and receipt the rename moves, so recovery can put them right.
+ */
 const SWAP_ORIGIN = '.origin';
 
 interface SkillOriginIntent {
   version: 1;
   from: string;
   to: string;
+  /** The new copy's folder identity, which its stage keeps through the move. */
   stage: string;
   link: SkillLinkMove | null;
   receipt: SkillOriginPlan | null;
@@ -1895,11 +2254,13 @@ function isSkillOriginIntent(value: unknown): value is SkillOriginIntent {
   );
 }
 
+/** None for an edit or an earlier build's swap; a damaged one throws. */
 async function readOriginIntent(
   swapDir: string,
 ): Promise<SkillOriginIntent | null> {
   const file = path.join(swapDir, SWAP_ORIGIN);
   const stats = await fsp.lstat(file).catch(ifMissing(null));
+  // A folder is an earlier build's old copy of a skill named `.origin`.
   if (stats === null || stats.isDirectory()) return null;
   if (!stats.isFile()) throw new Error('Unreadable custom skill save intent');
   const intent: unknown = JSON.parse(await fsp.readFile(file, 'utf8'));
@@ -1931,6 +2292,12 @@ function createRecoveryCommit(abort?: SkillUpdateAbort): {
 
 type RecoveryCommit = ReturnType<typeof createRecoveryCommit>;
 
+/**
+ * Takes a deleted share's remote out of every pending intent, so no recovery
+ * can put its link back. False when the remote must be listed instead: a
+ * swap or its intent can't be read, or an intent moved its link, whose plan
+ * still puts the new name's earlier link back.
+ */
 async function forgetRemoteInIntents(
   remoteId: string,
   abort?: SkillUpdateAbort,
@@ -1948,6 +2315,7 @@ async function forgetRemoteInIntents(
     guard.check();
     const swapDir = path.join(sourceDir, name);
     try {
+      // Recovery never reconciles a swap it skips, nor a committed one.
       if (!(await isSafeRecoveryPath(swapDir))) continue;
       guard.check();
       const committed = await fsp
@@ -1973,9 +2341,15 @@ async function forgetRemoteInIntents(
   return forgotten;
 }
 
+/**
+ * Puts a rename's link and receipt right for where its new copy is. The
+ * rollback and recovery share it, and it is safe to repeat. Only the folder
+ * the save staged is the new copy: another writer's at the name is not.
+ */
 async function reconcileOrigin(
   intent: SkillOriginIntent,
   swapDir: string,
+  // The old name holds another writer's folder: the link never goes back there.
   keptAside = false,
   guard?: RecoveryCommit,
 ): Promise<void> {
@@ -1983,6 +2357,9 @@ async function reconcileOrigin(
   const to = path.join(sourceDir, intent.to);
   if ((await folderIdentity(to)) === intent.stage) {
     guard?.check();
+    // An exit left the new copy live beside the old: never an organization
+    // copy without its receipt. Its own live alias isn't recorded again, so
+    // an older hash never goes back over a later update's.
     const binding =
       intent.receipt && (await skillOriginBinding(intent.receipt));
     guard?.check();
@@ -1994,6 +2371,8 @@ async function reconcileOrigin(
       return;
     }
     guard?.commit();
+    // Another origin holds the name, so the first commit would have refused:
+    // this save's own copy goes aside for a person, and the rename is undone.
     await fsp.rename(
       to,
       path.join(sourceDir, `${CUSTOM_KEPT_PREFIX}${randomUUID()}`),
@@ -2001,6 +2380,8 @@ async function reconcileOrigin(
     await syncDirectory(sourceDir);
   }
   guard?.check();
+  // The link goes back only to the folder the restore put at the old name:
+  // another skill may hold that name since.
   const claim = keptAside
     ? null
     : await fsp
@@ -2012,7 +2393,11 @@ async function reconcileOrigin(
       claim,
       await folderIdentity(path.join(sourceDir, intent.from)),
     );
+  // Only an empty name proves the alias is this rename's alone: an install
+  // that took the name since may have bound it, and dropping that binding
+  // would read its copy as personal.
   const empty = await fsp.lstat(to).then(() => false, ifMissing(true));
+  // A list that can't be read restores no link at all: it fails closed.
   const deleted = await readDeletedRemotes();
   guard?.check();
   try {
@@ -2021,7 +2406,12 @@ async function reconcileOrigin(
       await undoSkillInstallOriginCopy(intent.receipt);
     }
   } finally {
+    // The link is undone even when the receipt undo fails.
     if (!guard?.isAborted() && intent.link) {
+      // Another writer's folder never gets the name's earlier link:
+      // keep-in-step would upload it to that cloud copy (CAN-8028). Checked
+      // again last, with no await before the write: an install that takes no
+      // skill lock may have filled the name during the awaits (CAN-7921).
       const stillEmpty =
         empty && (await fsp.lstat(to).then(() => false, ifMissing(true)));
       undoSkillRemoteMove(
@@ -2037,6 +2427,11 @@ async function reconcileOrigin(
   }
 }
 
+/**
+ * A kept-aside swap's old name holds another writer's folder, or none: the
+ * link the rename left there goes, or keep-in-step would upload that folder
+ * to this cloud copy.
+ */
 function dropKeptAsideLink(
   intent: SkillOriginIntent,
   beforeCommit?: () => void,
@@ -2053,10 +2448,24 @@ function dropKeptAsideLink(
   );
 }
 
+/**
+ * Puts a swap's old copy back under its name. The name is claimed with a
+ * plain mkdir, as a package install reserves one, and the claim's identity
+ * is recorded in the swap; the copy's entries then move into the claim, so
+ * nothing is ever renamed onto an existing folder (which Windows refuses). A
+ * restart resumes only the folder it recorded, and a recorded claim that
+ * has vanished reads as taken. Returns false when the name is taken, a path
+ * or (unless trusted) an entry is a symlink, or another writer already put an
+ * entry in the claim (the rest stays in the swap); any other failure throws,
+ * keeping the swap and its record for the next run.
+ */
 async function restoreIntoClaim(
   swapDir: string,
   moved: string,
   to: string,
+  // Only for the folder this save just took out: moving a link entry moves
+  // the link, not its target.
+  trustEntryLinks = false,
   guard?: RecoveryCommit,
 ): Promise<boolean> {
   const from = path.join(swapDir, moved);
@@ -2064,14 +2473,26 @@ async function restoreIntoClaim(
   if (!(await isSafeRecoveryPath(from)) || !(await isSafeRecoveryPath(to)))
     return false;
   guard?.check();
+  // SKILL.md moves last: listing, the editor and a package install's reuse
+  // check see the folder only once it is whole.
+  // In any case: macOS and Windows volumes resolve `skill.md` as SKILL.md.
   const isMain = (entry: string): number =>
     Number(entry.toLowerCase() === 'skill.md');
   const entries = (await fsp.readdir(from)).sort(
     (x, y) => isMain(x) - isMain(y),
   );
+  guard?.check();
+  if (!trustEntryLinks)
+    for (const entry of entries) {
+      guard?.check();
+      if ((await fsp.lstat(path.join(from, entry))).isSymbolicLink())
+        return false;
+    }
   const recorded = await fsp.readFile(record, 'utf8').catch(ifMissing(null));
   guard?.check();
   if (recorded !== null) {
+    // A resume only into the folder recorded: a vanished claim, or another
+    // folder at the name, keeps the copy aside.
     if (!claimMatches(recorded, await folderIdentity(to))) return false;
   } else {
     guard?.commit();
@@ -2085,9 +2506,13 @@ async function restoreIntoClaim(
     try {
       claim = await folderIdentity(to);
       if (claim === null) return false;
+      // The old folder's mode, which mkdir's default would widen.
       await fsp.chmod(to, (await fsp.lstat(from)).mode & 0o7777);
       await writeFileAtomically(record, claim, { durable: true });
     } catch (error) {
+      // With no record naming it, a retry would read the claim as taken:
+      // undo the empty folder this run made. A non-recursive rmdir refuses
+      // one another writer has filled.
       const recordedNow = await fsp
         .readFile(record, 'utf8')
         .catch(ifMissing(null));
@@ -2102,10 +2527,13 @@ async function restoreIntoClaim(
   for (const entry of entries) {
     guard?.check();
     const dest = path.join(to, entry);
+    // An installer that takes no skill lock may have written here.
     if (await fsp.lstat(dest).then(() => true, ifMissing(false))) return false;
     guard?.commit();
     await fsp.rename(path.join(from, entry), dest);
   }
+  // The moves are durable before the swap can go; a failed flush keeps the
+  // swap and its record, so the next run resumes.
   await syncDirectory(to);
   await syncDirectory(path.dirname(swapDir));
   guard?.commit();
@@ -2115,9 +2543,20 @@ async function restoreIntoClaim(
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** Only names a save generates: a user folder sharing a prefix is left alone. */
 const isGenerated = (name: string, prefix: string): boolean =>
   name.startsWith(prefix) && UUID_PATTERN.test(name.slice(prefix.length));
 
+/**
+ * Finishes or undoes a custom save an exit interrupted. Runs under the
+ * mutation lock, so no save is in flight. It never deletes a live skill
+ * folder: leftover staging and trash go, a committed swap drops the old copy
+ * it held, and an uncommitted one puts the old copy back only under a valid
+ * name that is still free; otherwise the swap is kept aside for a person. An
+ * earlier layout's `.canopy-skill-backup-*` is kept too. Returns the old
+ * copies' names whose swap a failure left unresolved, and whether a swap
+ * couldn't even be listed, so its name is unknown.
+ */
 async function recoverInterruptedCustomSaves(
   abort?: SkillUpdateAbort,
 ): Promise<{
@@ -2128,6 +2567,8 @@ async function recoverInterruptedCustomSaves(
   const unresolved = new Set<string>();
   let unidentified = false;
   const guard = createRecoveryCommit(abort);
+  // Only a missing folder is empty: any other listing error could hide a
+  // swap, so every save waits for the next successful listing.
   const names = await fsp.readdir(sourceDir).catch((error: unknown) => {
     if (!hasFileSystemErrorCode(error, 'ENOENT')) unidentified = true;
     return [];
@@ -2144,6 +2585,8 @@ async function recoverInterruptedCustomSaves(
         isGenerated(name, CUSTOM_STAGE_PREFIX) ||
         isGenerated(name, CUSTOM_TRASH_PREFIX);
       if (!leftover && !isGenerated(name, CUSTOM_SWAP_PREFIX)) continue;
+      // The check a save applies, over every component: nothing is touched
+      // through a link or outside the skills folder.
       if (!(await isSafeRecoveryPath(entryPath))) {
         logMainProcessWarn(
           '[skills] Custom skill save recovery skipped an unsafe folder',
@@ -2158,19 +2601,25 @@ async function recoverInterruptedCustomSaves(
       const inside = await fsp.readdir(entryPath, { withFileTypes: true });
       guard.check();
       listed = true;
+      // Any child but the markers, a legacy `.helper` included; a file, such
+      // as an interrupted atomic write's temp, never is the old copy.
       const copies = inside
         .filter((item) => !item.isFile() && item.name !== SWAP_COMMITTED)
         .map((item) => item.name);
       const [moved] = copies;
       const committed = inside.some((item) => item.name === SWAP_COMMITTED);
       if (moved && !committed) pending = copies;
+      // Read before anything moves: one that can't be read keeps the swap.
       if (!committed)
         origin = await readOriginIntent(entryPath).catch((error: unknown) => {
+          // Its names are unknown, so every save waits.
           unidentified = true;
           throw error;
         });
       guard.check();
       if (moved && !committed) {
+        // The rule a package install applies, not a new custom name's: an
+        // installed skill may be named `Build_Helper`.
         const restored =
           copies.length === 1 &&
           isSafeCapabilityPackagePath(moved) &&
@@ -2178,9 +2627,12 @@ async function recoverInterruptedCustomSaves(
             entryPath,
             moved,
             path.join(sourceDir, moved),
+            false,
             guard,
           ));
         if (!restored) {
+          // Settled first: a failure keeps the swap for the next run, but
+          // never a link the exit left at the old name.
           if (origin) {
             try {
               await reconcileOrigin(origin, entryPath, true, guard);
@@ -2204,6 +2656,7 @@ async function recoverInterruptedCustomSaves(
       await discardSwap(entryPath);
     } catch (error) {
       if (guard.isAborted()) throw error;
+      // Lowercased: macOS and Windows volumes resolve a case variant as it.
       for (const copy of [...pending, origin?.from, origin?.to])
         if (copy) unresolved.add(copy.toLowerCase());
       if (isGenerated(name, CUSTOM_SWAP_PREFIX) && !listed) unidentified = true;
@@ -2212,6 +2665,8 @@ async function recoverInterruptedCustomSaves(
       );
     }
   }
+  // Every swap and uninstall settled: no recovery is left to restore a
+  // listed link. A root that can't be read keeps the list.
   const rootNames = await fsp
     .readdir(getSkillsRootDir())
     .catch(ifMissing<string[]>([]))
@@ -2230,6 +2685,7 @@ async function recoverInterruptedCustomSaves(
   return { unresolved, unidentified };
 }
 
+/** Listing never waits for recovery; the next refresh shows its result. */
 function queueCustomSaveRecovery(): void {
   if (customSaveRecoveryQueued) return;
   customSaveRecoveryQueued = true;
@@ -2240,6 +2696,13 @@ function queueCustomSaveRecovery(): void {
   });
 }
 
+/**
+ * Swaps a built stage in. The stage is flushed, the old copy waits in a swap
+ * folder, the new copy moves in and the folder is flushed, the share link
+ * moves, and only then is the swap marked committed. A failure before the
+ * marker is written undoes every step; once it is written the save stands,
+ * since the new copy is already flushed in place.
+ */
 function writeOriginIntent(
   swapDir: string,
   origin: SkillOriginIntent,
@@ -2247,6 +2710,7 @@ function writeOriginIntent(
   return writeFileAtomically(
     path.join(swapDir, SWAP_ORIGIN),
     JSON.stringify(origin),
+    // Receipt data: owner-only, as the receipt store writes it.
     { durable: true, mode: 0o600 },
   );
 }
@@ -2259,6 +2723,8 @@ async function commitCustomSkillStage(
   origin?: SkillOriginIntent,
   planned?: SkillRenamePlan,
 ): Promise<void> {
+  // The old copy keeps its name inside the swap, beside the markers; in any
+  // case, as macOS and Windows volumes resolve a variant as the marker.
   const reserved = (dir: string | null): dir is string =>
     dir !== null &&
     [SWAP_COMMITTED, SWAP_CLAIMED, SWAP_ORIGIN].includes(
@@ -2285,6 +2751,7 @@ async function commitCustomSkillStage(
     if (sourceSkillDir && asideDir) {
       await fsp.mkdir(swapDir);
       await syncDirectory(sourceDir);
+      // Before the rename moves anything: every exit from here leaves it.
       if (origin) {
         await writeOriginIntent(swapDir, origin);
         originWritten = true;
@@ -2298,6 +2765,8 @@ async function commitCustomSkillStage(
     if (origin) {
       const from = `${CUSTOM_SOURCE_ID}/${origin.from}`;
       const to = `${CUSTOM_SOURCE_ID}/${origin.to}`;
+      // Refused before anything is undone: the rollback leaves an outside
+      // edit as found. The links are read last, with no await before the move.
       if (planned && (await skillOriginSnapshot(from)) !== planned.origin)
         throw new Error(
           "Couldn't rename the skill because its install record changed. Try again.",
@@ -2319,34 +2788,50 @@ async function commitCustomSkillStage(
     }
     if (originalMoved) await fsp.mkdir(path.join(swapDir, SWAP_COMMITTED));
   } catch (error) {
+    // The link never moved: recovery mustn't undo it, which would take an
+    // outside link with its remote id off the new name. If this write fails,
+    // recovery undoes as before.
     if (originWritten && !originMoved && origin?.link)
       await writeOriginIntent(swapDir, { ...origin, link: null }).catch(
         () => {},
       );
     try {
+      // This save's own copy goes, a new skill's included, so a retry isn't
+      // refused as a duplicate. It leaves the live path in one rename, so an
+      // exit never leaves part of it there.
       const failedCopy = path.join(
         sourceDir,
         `${CUSTOM_TRASH_PREFIX}${randomUUID()}`,
       );
       if (stagedMoved) await fsp.rename(targetDir, failedCopy);
+      // A failed flush, or a taken name, keeps the receipt: never an org
+      // copy without one.
       if (originalMoved && sourceSkillDir) {
+        // Through a claim, as recovery restores (it flushes the claim and
+        // this folder): an installer that takes no skill lock may have
+        // reserved the freed name, and a plain rename would replace it.
+        // A taken name leaves the uncommitted swap for recovery.
         if (
           !(await restoreIntoClaim(
             swapDir,
             path.basename(sourceSkillDir),
             sourceSkillDir,
+            true,
           ))
         )
           throw new Error(
             "Couldn't restore the original skill because another skill took its name. It's kept in a .canopy-skill-kept folder in your custom skills folder.",
           );
       } else await syncDirectory(sourceDir);
+      // Recovery deletes a trash folder left behind.
       if (stagedMoved)
         await fsp
           .rm(failedCopy, { recursive: true, force: true })
           .catch(() => {});
+      // Only now: an organization copy is never left without its receipt.
       if (origin && originMoved) await reconcileOrigin(origin, swapDir);
     } catch (rollbackError) {
+      // The uncommitted swap stays for recovery to put the original back.
       const originalMessage =
         error instanceof Error ? error.message : String(error);
       const rollbackMessage =
@@ -2362,6 +2847,8 @@ async function commitCustomSkillStage(
   }
 
   if (!originalMoved) return;
+  // Committed: a flush or cleanup failure from here on is only logged, and
+  // recovery finishes a swap left behind.
   try {
     await syncDirectory(swapDir);
     await discardSwap(swapDir);
@@ -2381,6 +2868,9 @@ export async function saveCustomSkill(
   options: SaveCustomSkillOptions = {},
 ): Promise<IPCResultWithAppError<{ name: string }>> {
   return runSkillMutation(async () => {
+    // A skill still partly in a swap is refused: an editor that loaded it
+    // earlier may hold files only the swap has. A swap that can't be listed
+    // could hold any skill, so every save waits for it.
     const { unresolved, unidentified } = await recoverInterruptedCustomSaves();
     if (
       unidentified ||
@@ -2423,6 +2913,7 @@ async function saveCustomSkillUnlocked(
       return { success: false, error: 'Skill description is required.' };
     }
 
+    // Validate the supporting-file set before any disk mutation.
     let normalizedFiles: Array<{
       rel: string;
       content: string | null;
@@ -2549,8 +3040,11 @@ async function saveCustomSkillUnlocked(
     let origin: SkillOriginIntent | undefined;
     let planned: SkillRenamePlan | undefined;
     if (isRename) {
+      // Planned before the swap: the receipt's context check may read the
+      // cloud, and nothing has moved yet.
       const from = `${CUSTOM_SOURCE_ID}/${originalName}`;
       const to = `${CUSTOM_SOURCE_ID}/${skillName}`;
+      // Read before the plan: a change after it is one the commit refuses.
       const binding = await skillOriginSnapshot(from);
       const peer = skillStorePeer();
       const receipt = (
@@ -2589,6 +3083,7 @@ async function saveCustomSkillUnlocked(
       planned,
     );
     stagingDir = null;
+    // Committed: a share that read the old name now links the new one.
     if (isRename)
       logSkillLinkMove(
         `${CUSTOM_SOURCE_ID}/${originalName}`,
@@ -2610,7 +3105,9 @@ async function saveCustomSkillUnlocked(
     if (stagingDir) {
       try {
         await fsp.rm(stagingDir, { recursive: true, force: true });
-      } catch {}
+      } catch {
+        // Best-effort cleanup only.
+      }
     }
   }
 }
@@ -2655,6 +3152,8 @@ function resolveAvailableCustomSkillName(
     if (!fs.existsSync(candidateDir)) {
       return { skillName: candidate, existingMatch: false };
     }
+    // A folder without SKILL.md, such as a claim a restore is filling, is
+    // taken, never written into.
     const existing = safeReadText(path.join(candidateDir, 'SKILL.md'));
     const candidateId = `${CUSTOM_SOURCE_ID}/${candidate}`;
     if (
@@ -2681,6 +3180,7 @@ function parseCustomSkillId(skillId: string): string | null {
   return skillName;
 }
 
+/** `readRawSkill`'s identity rule: custom, built-in or a local-folder install (CAN-9911). */
 export function parseRawSkillIdentity(
   skillId: string,
 ): { sourceId: string; skillName: string } | null {
@@ -2711,20 +3211,35 @@ export async function readRawSkill(skillId: string): Promise<string> {
   return readSkillFileOf(identity, skillId);
 }
 
+/** The lock sources an installed skill's cloud copy may come from (CAN-6943). */
 const INSTALLED_CLOUD_COPY_SOURCE_TYPES: readonly string[] = [
   'github',
   'url',
   'local',
 ];
 
+/**
+ * The SKILL.md of a skill installed from GitHub, a URL or a local folder, for
+ * its cloud copy (CAN-6943): only a lock entry of that source, read through
+ * the same guarded path as `readRawSkill`. `readRawSkill` itself keeps
+ * reading local-folder installs only, so its other callers are unchanged.
+ */
 export async function readInstalledSkillForCloudCopy(
   skillId: string,
 ): Promise<string> {
   return readSkillFileOf(installedCloudCopyIdentity(skillId), skillId);
 }
 
+/** Entries a folder fingerprint walks before it refuses: twice the package cap. */
 const INSTALLED_FINGERPRINT_MAX_ENTRIES = 2 * 1024;
 
+/**
+ * A fingerprint of an installed skill's whole folder (CAN-6943): every
+ * path, each file's SHA-256 and each link's target, without following links.
+ * Its cloud copy's consent records it, so a change to any supporting file,
+ * not only SKILL.md, shows the copy as out of date. Same identity and folder
+ * checks as `readInstalledSkillForCloudCopy`.
+ */
 export async function fingerprintInstalledSkillForCloudCopy(
   skillId: string,
 ): Promise<string> {
@@ -2823,10 +3338,12 @@ async function readSkillFileOf(
   return fsp.readFile(skillMdPath, 'utf-8');
 }
 
+/** Main import boundary: authorize source bytes and persist scoped provenance. */
 export async function writeRawSkillForContext(
   input: WriteRawSkillRequest,
   abort?: SkillUpdateAbort,
 ): Promise<WriteRawSkillResult> {
+  // A peer host is asked once, before anything else is read.
   const peer = skillStorePeer();
   const peerEnabled = peer
     ? await peer.skillResourceContextEnabled()
@@ -2846,10 +3363,13 @@ export async function writeRawSkillForContext(
       );
     validateReplacement(input.replaceInstalled);
   }
+  // A share write picks its own name, so any interrupted uninstall that can't
+  // be finished holds it back: it could otherwise take that uninstall's name.
   if (!enabled()) {
     await assertNoUninstallRecord();
     return writeRawSkill(input, abort?.beforeCommit);
   }
+  // Capture before waiting for another mutation or doing any network reads.
   const snapshot = await skillContextSnapshot();
   return runSkillMutation(async () => {
     abort?.signal?.throwIfAborted();
@@ -2858,6 +3378,7 @@ export async function writeRawSkillForContext(
     await assertNoPendingUninstall(abort);
     abort?.signal?.throwIfAborted();
     if (input.sourceRemoteId) {
+      // A collection member rides on the collection's subscription.
       return writeSharedSkillForContext(input.sourceRemoteId, {
         subscribe: input.inCollection !== true,
         replacement: input.replaceInstalled,
@@ -2866,6 +3387,9 @@ export async function writeRawSkillForContext(
       });
     }
     if (input.publicShare !== undefined) {
+      // The origin arrives over IPC; its shape is checked before any field is
+      // used, so a malformed payload reads as an invalid id rather than a
+      // TypeError or a misleading "changed" rejection.
       if (!isPublicShareSkillOrigin(input.publicShare))
         throw new Error('Invalid share id.');
       return writePublicShareSkillForContext(input.publicShare, abort);
@@ -2934,6 +3458,7 @@ function assertReviewedSource(
     );
 }
 
+/** Refuse links at every level, including SKILL.md, immediately before a rename. */
 function replacementFile(skillName: string): string {
   const target = validateSkillPath(CUSTOM_SOURCE_ID, skillName);
   if (!target)
@@ -2997,6 +3522,9 @@ async function replaceSharedSkill(
       'Your installed skill changed. Refresh and review your edits again.',
     );
 
+  // An interrupted attempt is never replayed from stored source bytes or grants.
+  // A fresh explicit review reauthorizes the same alias and reconciles its receipt.
+  // Ordinary Install remains blocked by the receipt, even after an interruption.
   if (fs.existsSync(journal)) {
     const stat = await fsp.lstat(journal);
     if (!stat.isFile() || stat.isSymbolicLink())
@@ -3032,6 +3560,8 @@ async function replaceSharedSkill(
         'The interrupted update belongs to another source. Restore the installed copy and try again.',
       );
   }
+  // A crash before journal publication can leave only the reserved stage file.
+  // It carries no authority and can be discarded before a freshly reviewed write.
   abort?.beforeCommit?.();
   await fsp.rm(stage, { force: true });
 
@@ -3056,6 +3586,8 @@ async function replaceSharedSkill(
         'The installed copy changed owners. Refresh and review it again.',
       );
     await assertStoredSkillContext(skillId);
+    // Reauthorization can itself await a source read. Compare the reviewed
+    // revision after that read, not only before it.
     const fresh = await readSharedSkill(detail.id);
     if (fresh.id !== detail.id)
       throw skillWriteError(
@@ -3074,7 +3606,11 @@ async function replaceSharedSkill(
         'replacement-unsupported',
         'Skill updates are unavailable. Review the skill again.',
       );
+    // The peer's answer awaited: check the context again after it.
     if (peer) await assertSkillContextSnapshot(snapshot);
+    // No await between this comparison and rename: managed writers hold the
+    // mutation lock. An external editor can still race the filesystem operation;
+    // atomic rename is not a filesystem compare-and-swap primitive.
     replacementFile(skillName);
     if (hashRawSkill(fs.readFileSync(file)) !== oldHash)
       throw skillWriteError(
@@ -3092,6 +3628,8 @@ async function replaceSharedSkill(
     );
     await assertSkillContextSnapshot(snapshot);
   } catch (error) {
+    // Restore bytes only if they are still ours. Receipt compensation uses the
+    // existing snapshot-conditional rollback, never a blind previous-row write.
     try {
       if (renamed) {
         replacementFile(skillName);
@@ -3127,6 +3665,8 @@ async function replaceSharedSkill(
     await fsp.rm(stage, { force: true });
   }
   const result: WriteRawSkillResult = { skillId, skillName };
+  // A durable replacement is successful even if later subscription bookkeeping
+  // fails. Retrying with a fresh review of these bytes is safe and repairs it.
   let subscriptionComplete = true;
   if (subscribe) {
     try {
@@ -3149,11 +3689,13 @@ async function replaceSharedSkill(
   return result;
 }
 
+/** As main's report, a peer's never changes the caller's result. */
 function peerFailureReport(
   peer: SkillStorePeerPorts,
   error: unknown,
   source: SkillInstallFailureSource,
 ): Promise<{ appError?: AppError }> {
+  // Started inside the chain, so a synchronous throw is caught as well.
   return Promise.resolve()
     .then(() => peer.reportInstallFailure(error, source))
     .catch(() => ({}));
@@ -3164,6 +3706,7 @@ const isOutcomeUnknownRefusal = (error: unknown): boolean =>
   'reason' in error &&
   error.reason === 'outcomeUnknown';
 
+/** Main records synchronously; only a peer host's record is awaited. */
 function recordSubscription(
   input: SkillSharedItemInstallRecord,
 ): Promise<void> | undefined {
@@ -3202,6 +3745,7 @@ async function stageReplacementBytes(
   }
 }
 
+/** The first readable receipted alias, in local-id order, already matching the source. */
 async function currentReceiptedCopy(
   ids: ReadonlySet<string>,
   rawSkill: string,
@@ -3217,6 +3761,7 @@ async function currentReceiptedCopy(
     } catch {
       continue;
     }
+    // An interrupted replacement still needs a fresh review to reconcile.
     if (await hasPendingSkillReplacement(skillName)) continue;
     if (hashRawSkill(await fsp.readFile(file)) === desired)
       return { skillName, existingMatch: true };
@@ -3251,6 +3796,9 @@ async function writeSharedSkillForContext(
       options.subscribe,
       options.abort,
     );
+  // An identical receipted copy is this install, so re-importing it (from a
+  // collection or App Advisor) stays idempotent. Any other receipted copy needs
+  // the reviewed replacement and never allocates another name.
   const reused =
     reusableIds.size > 0
       ? await currentReceiptedCopy(reusableIds, rawSkill)
@@ -3288,6 +3836,8 @@ async function writeSharedSkillForContext(
         });
       return withSubscriptionWarning(written, recorded);
     }
+    // Another import claimed the name while this one awaited its checks; the
+    // receipt named that destination, so release it and check the next one.
     await rollback?.();
     assertNameClaimAttempts(attempt);
   }
@@ -3300,6 +3850,22 @@ function assertNameClaimAttempts(attempt: number): void {
     throw new Error('Could not claim a skill name. Try again.');
 }
 
+/**
+ * Write the resolved name, or report that another import claimed it first.
+ *
+ * The context checks between resolving a name and writing it await, so a
+ * concurrent import can take the name in the meantime. The atomic claim is
+ * an exclusive create of `SKILL.md`, the file the name resolver keys on: it
+ * fails with `EEXIST` only when a skill really landed there, rather than
+ * silently re-resolving to a suffixed name the caller never context-checked.
+ * A directory without a `SKILL.md` is still free, as it always was. An
+ * identical existing copy needs no write at all.
+ */
+/**
+ * Creates a raw-written skill's folder, never reusing one: an existing
+ * folder may be a claim a restore is filling. Null on EEXIST, so the caller
+ * resolves the next suffix.
+ */
 function createRawSkillFolder(skillName: string): string | null {
   const targetDir = validateSkillPath(CUSTOM_SOURCE_ID, skillName);
   if (!targetDir) throw new Error('Invalid skill name.');
@@ -3341,28 +3907,47 @@ function claimRawSkillWrite(
     }
   }
   if (failure) {
+    // Neither a failed open, write nor close may leave a claimed skill
+    // behind, especially after the owned-source receipt is rolled back. The
+    // folder is this write's own, so it goes too, and a retry keeps the name.
     fs.rmSync(targetDir, { recursive: true, force: true });
     throw failure.error;
   }
   return { skillId, skillName: resolved.skillName };
 }
 
+/** Canonical share UUID, as the share deep-link handler requires. */
 const PUBLIC_SHARE_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/**
+ * A Marketplace or share-link skill is a public share. It has no owning team
+ * or organization, so there is no shared source to receipt; main verifies the
+ * origin itself by re-reading the share and writes the published bytes as
+ * personal content, the same way the packaged-files installer treats a public
+ * share. Caller bytes are never written on this path.
+ */
 async function writePublicShareSkillForContext(
   origin: PublicShareSkillOrigin,
   abort?: SkillUpdateAbort,
 ): Promise<WriteRawSkillResult> {
+  // Renderer-supplied; the id reaches a request path, so it is checked here
+  // the same way the share deep-link handler checks its external id. Catalog
+  // and link ids are already lowercase; any other spelling is normalized.
   const externalId = origin.externalId.toLowerCase();
   if (!PUBLIC_SHARE_ID_PATTERN.test(externalId))
     throw new Error('Invalid share id.');
+  // Taken before the network read so a context switch during the read is
+  // caught by the check before the write.
   const collectionId = origin.collection?.externalId.toLowerCase();
   if (collectionId !== undefined && !PUBLIC_SHARE_ID_PATTERN.test(collectionId))
     throw new Error('Invalid share id.');
   const snapshot = await skillContextSnapshot();
   let published: { name: string; rawSkill: string };
   if (origin.collection && collectionId !== undefined) {
+    // A Public collection pins its custom skills inside its own snapshot; they
+    // have no standalone share. Re-read that snapshot and take the bytes the
+    // recipient reviewed from it.
     const peer = skillStorePeer();
     const collection: PublicCollectionMembers = peer
       ? await peer.getPublicCollectionShareSnapshot(collectionId, externalId)
@@ -3381,6 +3966,8 @@ async function writePublicShareSkillForContext(
     const share: PublicSkillSource = peer
       ? await peer.getPublicSkillShareSnapshot(externalId)
       : await getPublicSkillShareSnapshot(externalId);
+    // A link that resolved through the authenticated team or organization
+    // fallback is owned content and must come back through the receipt path.
     if (share.scopedShare === true || share.sourceRemoteId !== undefined)
       throw new Error(
         'This skill belongs to a team or organization. Open it from there to install it.',
@@ -3391,6 +3978,11 @@ async function writePublicShareSkillForContext(
       );
     published = share;
   }
+  // No receipt binds a public install, so an identical local copy is reused as
+  // it is without enforcement, except one that an install receipt binds to a
+  // team or organization: that copy belongs to its context (the renderer
+  // cannot even see it from another), so it counts as a collision and the
+  // install takes a suffix like any differing bytes would.
   const MAX_RECEIPTED_REUSE_SKIPS = 32;
   const receipted = new Set<string>();
   for (let attempt = 1; ; attempt += 1) {
@@ -3425,6 +4017,7 @@ async function writePublicShareSkillForContext(
     abort?.beforeCommit?.();
     const written = claimRawSkillWrite(resolved, published.rawSkill);
     if (written) {
+      // A collection's pinned skill rides on the collection's subscription.
       const recorded =
         !origin.collection &&
         recordSubscription({
@@ -3464,6 +4057,11 @@ export function writeRawSkill(
   }
 }
 
+/**
+ * A caller's abort for a skill update or check (CAN-9910 D2e): checked
+ * between network steps and before the swap. `beforeCommit` runs once the
+ * swap is certain; past it the update finishes.
+ */
 export interface SkillUpdateAbort {
   readonly signal?: AbortSignal;
   readonly beforeCommit?: () => void;
@@ -3525,6 +4123,7 @@ async function updateSkillUnlocked(
     );
     signal?.throwIfAborted();
 
+    // Re-discover skills to find this specific one
     const { skills } = await discoverSkillsFromGitHub(
       owner,
       repo,
@@ -3543,9 +4142,11 @@ async function updateSkillUnlocked(
 
     const sourceDir = getSourceDir(sourceId);
 
+    // installSkill stages the download and swaps it in, so a failure keeps the old copy.
     if (!validateSkillPath(sourceId, skillName)) {
       return { success: false, error: 'Invalid skill path.' };
     }
+    // A refused lock fails the update before any file is swapped.
     assertLockWritable();
 
     await installSkill(
@@ -3565,6 +4166,8 @@ async function updateSkillUnlocked(
       },
     );
 
+    // Update lock entry. Past the swap, so the hash read takes no signal: a
+    // committed update finishes.
     const hash = await fetchSkillFolderHash(
       owner,
       repo,
@@ -3582,6 +4185,7 @@ async function updateSkillUnlocked(
 
     return { success: true, data: undefined };
   } catch (error) {
+    // Nothing was swapped in: not an install failure.
     if (signal?.aborted && !committed)
       return { success: false, error: UPDATE_CANCELLED };
     const message = error instanceof Error ? error.message : String(error);
@@ -3603,45 +4207,13 @@ function unreadableLockError(read: SkillLockRead): string | null {
     : null;
 }
 
-export type SkillInstallState =
-  | 'installed'
-  | 'absent'
-  | 'damaged-entry'
-  | 'newer-lock'
-  | 'unreadable';
-
-export async function readSkillInstallState(
-  sourceId: string,
-  skillName: string,
-): Promise<SkillInstallState> {
-  if (isCustomSourceId(sourceId) || isBuiltinSourceId(sourceId)) {
-    const listed = loadSkills();
-    if (!listed.success || !listed.data) return 'unreadable';
-    return listed.data.some(
-      (skill) => skill.sourceId === sourceId && skill.name === skillName,
-    )
-      ? 'installed'
-      : 'absent';
-  }
-  const read = await readCommittedLockStatus();
-  if (read.status === 'refused')
-    return read.error.code === 'newer' ? 'newer-lock' : 'unreadable';
-  if (read.status === 'damaged') return 'unreadable';
-  if (hasDamagedLockEntry(read, sourceId, skillName)) return 'damaged-entry';
-  if (!(getLockKey(sourceId, skillName) in lockEntriesOf(read).skills))
-    return 'absent';
-  const folder = await fsp
-    .stat(getSkillDir(sourceId, skillName))
-    .catch(ifMissing(null));
-  return folder === null ? 'absent' : 'installed';
-}
-
 export async function checkUpdates(
   progress?: SkillUpdateProgressReporter,
   abort: SkillUpdateAbort = {},
 ): Promise<IPCResult<Record<string, boolean>>> {
   const { signal } = abort;
   try {
+    // Before the lock read, which can migrate a legacy lock (CAN-9910 D2e).
     signal?.throwIfAborted();
     progress?.({
       operation: 'check-updates',
@@ -3660,6 +4232,7 @@ export async function checkUpdates(
       const { skillName } = parseLockKey(key);
       result[key] = await checkForUpdate(skillName, entry, signal);
     }
+    // An aborted check records no status (CAN-9910 D2e).
     signal?.throwIfAborted();
 
     await skillLockMigrationSettled();
@@ -3713,6 +4286,7 @@ export function readSkillContent(
   skillName: string,
 ): IPCResult<SkillContentResponse> {
   try {
+    // Handle built-in skills: read from bundled resources
     if (isBuiltinSourceId(sourceId)) {
       const builtinMdPath = path.join(
         getBundledSkillDir(skillName),
@@ -3750,6 +4324,8 @@ export function readSkillContent(
   }
 }
 
+const MAX_SKILL_FILES_LISTED = 500;
+const MAX_SKILL_ENTRIES_VISITED = 2_000;
 const MAX_SKILL_FILE_READ_BYTES = 512 * 1024;
 
 export async function listSkillFiles(
@@ -3770,7 +4346,11 @@ export async function listSkillFiles(
     }
     const skillDir = resolvedSkillDir.path;
 
-    const supportingFiles = await listedFilesOf(skillDir, skillDir);
+    const supportingFiles = await collectSkillFilesBounded(
+      skillDir,
+      MAX_SKILL_FILES_LISTED,
+      MAX_SKILL_ENTRIES_VISITED,
+    );
     let hasSkillFile = false;
     try {
       const mainFileStats = await fsp.lstat(path.join(skillDir, 'SKILL.md'));

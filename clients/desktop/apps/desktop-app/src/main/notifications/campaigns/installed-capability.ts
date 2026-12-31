@@ -1,6 +1,7 @@
 import { loadMarketplacesCacheOnly } from '../../plugins/plugin-service';
 import { readCommittedLockStatus } from '../../skills/lock-file';
 
+/** Read canonical installed state; uncertainty must never qualify a campaign. */
 export async function hasInstalledCapability(): Promise<boolean> {
   const lock = await readCommittedLockStatus();
   const lockUncertain = lock.status === 'damaged' || lock.status === 'refused';
@@ -15,6 +16,7 @@ export async function hasInstalledCapability(): Promise<boolean> {
         entry.globalInstallStatus?.codex?.installed === true,
     ),
   );
+  // A known positive wins; an uncertain lock never reads as no skills.
   if (!plugin && lockUncertain)
     throw new Error('Installed skills could not be read.');
   return plugin;

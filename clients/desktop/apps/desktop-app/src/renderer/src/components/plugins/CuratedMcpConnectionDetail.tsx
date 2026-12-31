@@ -98,14 +98,9 @@ import {
 } from '@/lib/desktopMcpSignIn';
 import { useSettledSetUpHarnesses } from '@/hooks/useSetUpHarnesses';
 import { toAppError, type AppError } from '@canopy/protocol/app-errors';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useCustomizeDiscoveryEnabled } from '@canopy/ui-app/customize-discovery';
 import { pointRefsAt } from '@/lib/mcpServerRefs';
-import {
-  loadMcpServerUnlessGone,
-  presentMcpRewriteFailure,
-  sendMcpRetire,
-} from '@/lib/mcpRewriteFailure';
+import { presentMcpRewriteFailure } from '@/lib/mcpRewriteFailure';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import {
   matchesStockCuratedServer,
@@ -132,45 +127,109 @@ type CuratedMcpConnectionDetailProps = McpConnectionSource & {
   mcpServers: readonly McpServerIndexEntry[];
   mcpAuthDefault: McpHttpAuthHandler | null;
   autoConnect?: boolean;
+  /**
+   * Whether the account connection list was read, as the MCP index reports
+   * it. Together with the shared-account flag this decides where Add puts
+   * the server (REG-3033); unknown reads as unavailable.
+   */
   accountConnectionsAvailable?: boolean;
+  /**
+   * The page's sign-in, which owns Connect and Reconnect for an account-backed
+   * card without a device server. A folded plugin stays with this card, whose
+   * connect also installs it.
+   */
   accountSignIn?: AccountMcpDetailSignIn;
+  /** The curated plugin folded into this integration card, when one is. */
   foldedPlugin?: UnifiedEntryFoldedPlugin;
+  /**
+   * Counts the host's requests to install the folded plugin, for a binding
+   * the host owns (a provider connector route taken from Add). Each increment
+   * installs once; `0` requests nothing.
+   */
   installFoldedPluginRequest?: number;
+  /**
+   * The account connection already backing this card. The card then reads
+   * the connection's own state, reconnects through the account, and opens
+   * the connection's details instead of a device editor. For a desktop-only
+   * entry (REG-3035) it backs nothing: the card stays on its device server
+   * and offers only this connection's Disconnect.
+   */
   accountConnection?: AccountMcpConnection;
+  /**
+   * The account connection for this key while a device server backs the
+   * card. Connecting the device server to the account switches to it
+   * instead of signing in again.
+   */
   accountConnectionBehindDevice?: AccountMcpConnection;
+  /**
+   * The provider connections folded into this card (REG-3033), rendered as
+   * their own section. The app connection and tools precede them only when
+   * the catalog provides an app connection path.
+   */
   providerConnections?: ReactNode;
+  /** The installed item's Status, under the server's name. */
   statusContent?: ReactNode;
   otherVersions?: ReactNode;
+  /**
+   * The person's accounts of this connector (CAN-6226), under its header,
+   * given the facts about the account the card shows to draw inside its row.
+   */
   renderAccounts?: (accountDetails: ReactNode) => ReactNode;
+  /**
+   * Where the first account goes once signed in (CAN-8552): offered beside
+   * Connect while the person has no account, recorded as Connect starts it.
+   */
   signInPlacement?: {
     readonly offer: McpSignInPlacementOffer;
+    /** Returns the attempt the sign-in carries, if it records one. */
     readonly begin: (configId: string) => string | null;
   } | null;
+  /**
+   * Host-owned primary, such as the shared Try it / Install CTA (CAN-4359).
+   * When present it replaces the internal Add/Connect primary; the move to
+   * the account joins the secondary actions so nothing is lost.
+   */
   renderPrimaryAction?: (input: CuratedMcpPrimaryActionInput) => ReactNode;
   onServersChanged: () => Promise<void>;
   onEditorOpenChange?: (open: boolean) => void;
+  /** Keeps the host's target picker on the instance that owns sign-in. */
   onBusyChange?: (busy: boolean) => void;
+  /** Leaves the detail after a confirmed deletion of its device server. */
   onDeleted?: () => void;
+  /** New Customize: the tile's logo and publisher for the page header. */
   identity?: { logo: ReactNode; publisher: ReactNode; worksWith?: ReactNode };
 };
 
 export interface CuratedMcpPrimaryActionInput {
+  /** Connected (or auth-free) counts as installed; sign-in in flight is pending. */
   installation: 'pending' | 'installed' | 'not-installed';
+  /** The detail's own Add/Connect/Reconnect flow. */
   onInstall: () => void;
   installLabel: 'Install' | 'Add' | 'Connect' | 'Reconnect';
   installBusy: boolean;
   installDisabled?: boolean;
+  /** The detail's own connect action, styled as a secondary. */
   secondaryInstallAction: ReactNode;
+  /** The installed server reference, when one exists. */
   mcpServerRef: { serverId: string; configId: string } | null;
 }
 
+/** Account setup the catalog entry needs before it can connect. */
 interface AccountSetupRequest {
   entry: CuratedMcpServerEntry;
   configId: string;
   clientSetup?: AccountMcpClientSetup;
   endpointUrl?: string;
+  /** The device server the connection replaces once it connects. */
   replaces?: DeviceReplacement;
+  /** The "All projects" choice the sign-in carries (CAN-8552). */
   placementAttemptId?: string;
+  /**
+   * The account signed in when the dialog opened. Credentials typed into the
+   * dialog are bound to it: a sign-in change closes the dialog, and the start
+   * carries it as `expectedAccountId`, so a secret entered under one account
+   * is never submitted under another (the same rule as the MCP tab).
+   */
   accountId: string;
 }
 
@@ -178,6 +237,7 @@ const SIGN_IN_TO_CONNECT = 'Log in to connect account servers.';
 
 const NO_OTHER_ACCOUNTS: readonly string[] = [];
 
+/** Each project saves at the revision it was read at (CAN-8553). */
 const REPLACE_DEVICE_FAILED =
   "Connected to your account, but couldn't remove the copy on this desktop. Try again.";
 
@@ -211,6 +271,7 @@ function connectionCopyState(input: {
     : 'device-not-connected';
 }
 
+/** How a device server goes to the account (see `deviceAccountRoute`). */
 type DeviceAccountRoute =
   | {
       readonly kind: 'reuse';
@@ -224,16 +285,9 @@ type DeviceAccountRoute =
       readonly replaces: DeviceReplacement;
     };
 
+/** The device server to replace, as it was when the move started. */
 interface DeviceReplacement extends CuratedMcpReplacedDeviceServer {
   readonly fingerprint: string;
-}
-
-type ReplacingConnection = Pick<AccountMcpConnection, 'serverKey' | 'configId'>;
-
-interface PendingRetire {
-  readonly replaced: DeviceReplacement;
-  readonly connection: ReplacingConnection;
-  readonly accountId: string | null | undefined;
 }
 
 function deviceServerOf(
@@ -255,6 +309,8 @@ export function CuratedMcpConnectionDetail(
   props: CuratedMcpConnectionDetailProps,
 ): JSX.Element {
   if (props.entry && curatedMcpProviderOnly(props.entry)) {
+    // Provider-only entries have no app-owned connection. Do not mount the
+    // device/account lifecycle, even when an old device server still exists.
     return (
       <ProviderOnlyConnectionDetail
         entry={props.entry}
@@ -270,6 +326,11 @@ export function CuratedMcpConnectionDetail(
   return <AppMcpConnectionDetail {...props} />;
 }
 
+/**
+ * A provider-only card (Gmail, Calendar, Drive): only its provider route,
+ * plus the plugin folded into it, which still installs on its own or as the
+ * provider route starts (REG-3033).
+ */
 function ProviderOnlyConnectionDetail({
   entry,
   statusContent,
@@ -298,6 +359,8 @@ function ProviderOnlyConnectionDetail({
         onInstall={installFoldedPlugin}
       />
     ) : undefined;
+  // Provider routes connect in their own section below, so the primary has
+  // no install step of its own: Try it carries the catalog identity.
   const primary = renderPrimaryAction?.({
     installation: 'installed',
     onInstall: (): void => {},
@@ -324,6 +387,8 @@ function ProviderOnlyConnectionDetail({
                 foldedPlugin={foldedPlugin}
                 pluginInstall={pluginInstall}
               />
+              {/* No connector folded in (no provider could be read), so no
+                  provider route renders: say how this service connects. */}
               {providerConnections ?? <McpProviderOnlyGuidance entry={entry} />}
             </>
           ),
@@ -409,6 +474,11 @@ function AppMcpConnectionDetail({
   renderAccounts,
   signInPlacement = null,
 }: CuratedMcpConnectionDetailProps): JSX.Element {
+  // The cloud account never connects a desktop-only server (REG-3035), so an
+  // account connection made before it was marked never backs this card: no
+  // status, cloud reconnect, or account details come from it, and Add creates
+  // the device server. While it still holds a credential, the card offers its
+  // Disconnect and nothing else.
   const desktopOnly = entry !== undefined && curatedMcpDesktopOnly(entry);
   const accountConnection = desktopOnly ? undefined : givenAccountConnection;
   const cloudLeftover =
@@ -428,6 +498,7 @@ function AppMcpConnectionDetail({
       installedServerId ??
       (entry ? accountMcpConfigurationKey(entry.key) : undefined));
   const pageOwnedSignIn = foldedPlugin ? undefined : accountSignIn;
+  // The page never starts a flow on a connection this card is signing in.
   const reportDetailPending = accountSignIn?.reportDetailPending;
   const detailPending = accountActions.pending;
   const detailSetupKey = accountSetup ? accountFlowKey : undefined;
@@ -458,6 +529,7 @@ function AppMcpConnectionDetail({
   const mounted = useRef(true);
   const onManagementBusyChange = useCallback(
     (busy: boolean): void => {
+      // Parent cleanup releases the page's slot before child cleanup runs.
       if (!mounted.current) return;
       setManagementBusy(busy);
       reportDetailPending?.(
@@ -493,24 +565,19 @@ function AppMcpConnectionDetail({
   const [error, setError] = useState('');
   const [refreshError, setRefreshError] = useState('');
   const [guidance, setGuidance] = useState<string>();
+  // Add's partial harness install: fixed copy, with the caught reason, which
+  // can quote paths, shown only under replay's block.
   const [harnessInstallFailure, setHarnessInstallFailure] = useState<{
     readonly reason: string;
   }>();
   const [moveNotice, setMoveNotice] = useState<string>();
   const [moveFailure, setMoveFailure] = useState<AppError>();
-  const [pendingRetire, setPendingRetire] = useState<PendingRetire>();
-  const [retryingRetire, setRetryingRetire] = useState(false);
   const statusGeneration = useRef(0);
   const { account } = useCanopyCloudAccountState();
   const catalogSessionKey = entry
     ? JSON.stringify(['catalog', entry.key])
     : undefined;
   const accountId = account ? (account.account?.id ?? null) : undefined;
-  const accountIdRef = useRef(accountId);
-  accountIdRef.current = accountId;
-  const [firstAccountId, setFirstAccountId] = useState(accountId);
-  if (firstAccountId === undefined && accountId !== undefined)
-    setFirstAccountId(accountId);
   const savedInstallController = useRef<AbortController | undefined>(undefined);
   const abortSavedInstall = useCallback((): void => {
     const controller = savedInstallController.current;
@@ -552,6 +619,7 @@ function AppMcpConnectionDetail({
       configId: activeConfig.id,
     };
   const savedKey = savedTarget && mcpSignInTargetKey(savedTarget);
+  // Listen for edits even during the first definition read, before we know the enabled config.
   const deviceKey = target
     ? mcpSignInTargetKey(target)
     : deviceId
@@ -671,13 +739,17 @@ function AppMcpConnectionDetail({
   const serverRef = useRef(server);
   serverRef.current = server;
   const inFlight = useRef(false);
+  // One Add for every harness (CAN-6815): New Customize only.
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
+  // Waits for harness discovery before installing; see the hook.
   const settledHarnesses = useSettledSetUpHarnesses(discoveryEnabled);
   const installForSetUpHarnesses = useCallback(
     async (
       { target, harnessInstallReceipt }: DesktopMcpSaveReceipt,
       uiSignal: AbortSignal | undefined,
     ): Promise<void> => {
+      // An empty list still asks: main adds the harnesses it can confirm,
+      // so a probe still pending here does not leave one out.
       if (
         !discoveryEnabled ||
         harnessInstallReceipt === undefined ||
@@ -694,6 +766,9 @@ function AppMcpConnectionDetail({
         });
         if (uiSignal && !uiSignal.aborted) await onServersChanged();
       } catch (cause) {
+        // The server is saved and every set-up harness still loads it; only
+        // the per-harness record is missing, so Add carries on and the
+        // Installation by harness table reads the set-up harnesses.
         const reason = toAppError(cause)?.detail.message.trim() ?? '';
         if (uiSignal && !uiSignal.aborted && mounted.current)
           setHarnessInstallFailure({ reason });
@@ -711,6 +786,7 @@ function AppMcpConnectionDetail({
 
   const refresh = useCallback(
     async (probe = true, connect = false): Promise<void> => {
+      // A connect or management action may finish after the page selected another target.
       if (!mounted.current || currentScope.current !== readScope) return;
       const run = ++statusGeneration.current;
       const current = (): boolean =>
@@ -758,6 +834,10 @@ function AppMcpConnectionDetail({
     },
     [accountConnection, deviceId, readScope],
   );
+  // One subscription: the bridge fires this for every account operation, so
+  // the open setup dialog only closes when the signed-in account really
+  // differs from the one its credentials were captured under; an unreadable
+  // account closes it too.
   const closeSetupIfAccountChanged = useCallback((): void => {
     const open = accountSetupRef.current;
     if (!open) return;
@@ -806,6 +886,8 @@ function AppMcpConnectionDetail({
       (handler === 'canopy' && !pairedWindow
         ? loginOutcome === 'usable'
         : auth?.authStatus === 'connected');
+  // The choice beside Connect, while it shows (Rule P, CAN-8552): the picker
+  // renders from it, and only Connect beside it begins an attempt.
   const shownPlacement = mcpSignInPlacementBesideConnect(signInPlacement, {
     connected: connected === true,
     accountConnection: accountConnection !== undefined,
@@ -884,6 +966,10 @@ function AppMcpConnectionDetail({
     return (): void => clearTimeout(timer);
   }, [auth?.expiresAt, refresh]);
 
+  /**
+   * Opens the account setup dialog under the account signed in right now,
+   * so the credentials it collects are bound to that account.
+   */
   const openAccountSetup = useCallback(
     async (request: Omit<AccountSetupRequest, 'accountId'>): Promise<void> => {
       setupCapturePending.current = true;
@@ -908,60 +994,56 @@ function AppMcpConnectionDetail({
     [],
   );
 
-  const retireDeviceServer = useCallback(
-    async (request: PendingRetire, unconfirmed: boolean): Promise<void> => {
-      const { replaced, connection } = request;
+  /**
+   * Hands a device server over to the account connection that now holds its
+   * sign-in: saved defaults and chats follow the connection, then the device
+   * server and its own sign-in go (REG-3052).
+   */
+  const replaceDeviceServer = useCallback(
+    async (
+      replaced: DeviceReplacement,
+      connection: Pick<AccountMcpConnection, 'serverKey' | 'configId'>,
+    ): Promise<void> => {
+      const unchanged = async (): Promise<boolean | undefined> => {
+        try {
+          const reloaded = (
+            await window.mcpServers.loadServer(replaced.serverId)
+          ).server;
+          if (stableStringify(reloaded) === replaced.fingerprint) return true;
+          if (mounted.current)
+            setMoveNotice(deviceSetupChangedMessage(reloaded.definition.name));
+          await onServersChanged();
+          return false;
+        } catch {
+          if (mounted.current) setError(REPLACE_DEVICE_FAILED);
+          return undefined;
+        }
+      };
+      if ((await unchanged()) !== true) return;
+      // Main checks the fingerprint, moves the references and removes the
+      // device server as one step, so a save that lands meanwhile wins.
       replacedServerIds.current.add(replaced.serverId);
       statusGeneration.current += 1;
-      const reply = await sendMcpRetire(
-        () =>
-          pointRefsAt(
-            [{ serverId: replaced.serverId, configId: replaced.configId }],
-            { serverId: connection.serverKey, configId: connection.configId },
-            { serverId: replaced.serverId, fingerprint: replaced.fingerprint },
-          ),
-        unconfirmed,
-      );
-      const reloaded =
-        reply.kind !== 'answered'
-          ? undefined
-          : reply.retired === 'removed'
-            ? 'gone'
-            : await loadMcpServerUnlessGone(replaced.serverId);
-      const untouched =
-        typeof reloaded === 'object' &&
-        stableStringify(reloaded) === replaced.fingerprint;
-      const pending =
-        reply.kind === 'unconfirmed' ||
-        (reply.kind === 'answered' &&
-          (reloaded === undefined || (reply.resent && untouched)));
-      if (mounted.current && reply.kind !== 'failed')
-        setPendingRetire(pending ? request : undefined);
-      if (reply.kind === 'failed') {
+      let retired: 'removed' | 'changed' | undefined;
+      try {
+        ({ retired } = await pointRefsAt(
+          [{ serverId: replaced.serverId, configId: replaced.configId }],
+          { serverId: connection.serverKey, configId: connection.configId },
+          { serverId: replaced.serverId, fingerprint: replaced.fingerprint },
+        ));
+      } catch (cause) {
         replacedServerIds.current.delete(replaced.serverId);
         if (!mounted.current) return;
-        await presentMcpRewriteFailure(reply.cause, {
+        await presentMcpRewriteFailure(cause, {
           showTyped: setMoveFailure,
           showUntyped: (): void => setError(REPLACE_DEVICE_FAILED),
           reload: onServersChanged,
         });
         return;
       }
-      if (reloaded === undefined || pending) {
+      if (retired !== 'removed') {
         replacedServerIds.current.delete(replaced.serverId);
-        try {
-          await onServersChanged();
-        } catch (reloadFailure) {
-          reportClientAppError(reloadFailure);
-        }
-        return;
-      }
-      if (reloaded !== 'gone') {
-        replacedServerIds.current.delete(replaced.serverId);
-        if (untouched) return;
-        if (mounted.current)
-          setMoveNotice(deviceSetupChangedMessage(reloaded.definition.name));
-        await onServersChanged();
+        await unchanged();
         return;
       }
       if (mounted.current) {
@@ -972,34 +1054,21 @@ function AppMcpConnectionDetail({
     },
     [onServersChanged],
   );
-  const replaceDeviceServer = useCallback(
-    async (
-      replaced: DeviceReplacement,
-      connection: ReplacingConnection,
-    ): Promise<void> => {
-      const startedUnder = accountIdRef.current;
-      const reloaded = await loadMcpServerUnlessGone(replaced.serverId);
-      const accountId = accountIdRef.current;
-      if (startedUnder !== undefined && accountId !== startedUnder) return;
-      if (typeof reloaded !== 'object') {
-        if (mounted.current) setError(REPLACE_DEVICE_FAILED);
-        return;
-      }
-      if (stableStringify(reloaded) !== replaced.fingerprint) {
-        if (mounted.current)
-          setMoveNotice(deviceSetupChangedMessage(reloaded.definition.name));
-        await onServersChanged();
-        return;
-      }
-      await retireDeviceServer({ replaced, connection, accountId }, false);
-    },
-    [onServersChanged, retireDeviceServer],
-  );
+  /**
+   * The account half of the shared Add rule: the catalog's setup dialog when
+   * the entry needs fields or an endpoint choice, otherwise a start by server
+   * key. The connection is the plugin's binding, so the folded plugin installs
+   * as soon as the connection exists (`onStarted`), while the browser sign-in
+   * is still settling; the installer reports its own failures and never
+   * throws, so it cannot make `onStarted` drop the new connection.
+   */
   const connectAccount = useCallback(
     async (
       catalogEntry: CuratedMcpServerEntry,
       configId: string,
       replaces: DeviceReplacement | undefined,
+      // Begun only by the Connect beside the shown choice (Rule P, CAN-8552);
+      // its setup dialogs carry it on.
       placementAttemptId: string | null,
     ): Promise<void> => {
       const placement =
@@ -1044,6 +1113,11 @@ function AppMcpConnectionDetail({
       replaceDeviceServer,
     ],
   );
+  /**
+   * Where a device server signs in next, under the shared Add rule: null
+   * when the account doesn't take it, else the account connection reused or
+   * the account sign-in, replacing the device server once connected.
+   */
   const deviceAccountRoute = useCallback(
     (current: McpServerDataView): DeviceAccountRoute | null => {
       if (!entry) return null;
@@ -1072,6 +1146,7 @@ function AppMcpConnectionDetail({
       entry,
     ],
   );
+  /** Takes a device server to the account along its route. */
   const signInThroughAccount = useCallback(
     async (
       route: DeviceAccountRoute,
@@ -1101,6 +1176,8 @@ function AppMcpConnectionDetail({
         setGuidance('Finish the current login first.');
         return;
       }
+      // Whatever the page answers, it owns this path: a wait or a refusal must
+      // not fall through to this card's own actions.
       if (!current && accountConnection && pageOwnedSignIn) {
         if (accountConnection.status === 'CONNECTED') return;
         const started = pageOwnedSignIn.start(accountConnection);
@@ -1108,7 +1185,11 @@ function AppMcpConnectionDetail({
         else if (started.kind === 'unsupported') setError(started.message);
         return;
       }
+      // Reserve before yielding to a catalog or identity read. The page's
+      // listener must see this even before React commits pending state.
       if (accountFlowKey) reportDetailPending?.(new Set([accountFlowKey]));
+      // An account connection backs this card: Connect reconnects it through
+      // the account rather than creating anything.
       if (!current && entry && accountConnection) {
         if (accountConnection.status !== 'CONNECTED')
           await connectAccount(
@@ -1125,6 +1206,7 @@ function AppMcpConnectionDetail({
       }
       const route = current ? deviceAccountRoute(current) : null;
       if (route) {
+        // A device copy that isn't connected signs in beside the choice.
         await signInThroughAccount(
           route,
           route.kind === 'sign-in'
@@ -1138,6 +1220,7 @@ function AppMcpConnectionDetail({
           throw new Error(
             'Unable to load this server. Reopen its details to retry.',
           );
+        // One Add rule for the Plugins page and the MCP tab (REG-3033).
         const target = curatedMcpAddTarget(entry, {
           accountConnectionsEnabled,
           accountConnectionsAvailable,
@@ -1159,6 +1242,7 @@ function AppMcpConnectionDetail({
           form,
         );
         if (curatedRequiresProviderAuth(entry) || setupError) {
+          // New Customize names the configuration button Edit.
           setGuidance(
             discoveryEnabled
               ? 'Choose Edit to complete this service’s connection setup.'
@@ -1309,6 +1393,7 @@ function AppMcpConnectionDetail({
     setSaving(true);
     clearErrors();
     try {
+      // The choice isn't shown beside this move, so it places nothing.
       const route = deviceAccountRoute(current);
       if (route) await signInThroughAccount(route, null);
     } catch (cause) {
@@ -1329,41 +1414,6 @@ function AppMcpConnectionDetail({
     deviceAccountRoute,
     reportDetailPending,
     signInThroughAccount,
-  ]);
-  const retireAccountId =
-    pendingRetire?.accountId === undefined
-      ? firstAccountId
-      : pendingRetire.accountId;
-  const shownRetire = retireAccountId === accountId ? pendingRetire : undefined;
-  const retryRetire = useCallback(async (): Promise<void> => {
-    const request = shownRetire;
-    if (inFlight.current || !request) return;
-    inFlight.current = true;
-    if (accountFlowKey) reportDetailPending?.(new Set([accountFlowKey]));
-    setSaving(true);
-    setRetryingRetire(true);
-    clearErrors();
-    try {
-      await retireDeviceServer(request, true);
-    } catch (cause) {
-      reportClientAppError(cause);
-      if (mounted.current)
-        setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      inFlight.current = false;
-      if (mounted.current) {
-        if (!accountSetupRef.current && !setupCapturePending.current)
-          reportDetailPending?.(new Set());
-        setSaving(false);
-        setRetryingRetire(false);
-      }
-    }
-  }, [
-    accountFlowKey,
-    clearErrors,
-    reportDetailPending,
-    retireDeviceServer,
-    shownRetire,
   ]);
   const deviceTarget =
     entry && server && !accountConnection
@@ -1443,6 +1493,8 @@ function AppMcpConnectionDetail({
     ? accountActions.pending.has(accountFlowKey) ||
       accountSignIn?.isPending(accountFlowKey) === true
     : false;
+  // The card disables every row while busy, and its account row is what cancels
+  // a sign-in the page owns, so that sign-in alone must not block the card.
   const pageSignInCancellable =
     accountConnection?.status === 'PENDING' &&
     pageOwnedSignIn?.isConnectingConnection(accountConnection) === true &&
@@ -1524,6 +1576,7 @@ function AppMcpConnectionDetail({
           },
     [accountConnectionId, otherAccountConfigIds, selectionRef],
   );
+  // "All projects" only for a signed-in account connection (CAN-8553).
   const projectsScope = useDesktopMcpAccountProjectsScope(
     projectsTarget,
     projectInputs,
@@ -1536,6 +1589,8 @@ function AppMcpConnectionDetail({
       projectInputs.some((input) =>
         hasMcpServerRef(input.defaults, selectionRef),
       ));
+  // Beside the provider route, the route heading already says this server
+  // works with every supported harness, so the card keeps only what it adds.
   const skillsNote =
     foldedPlugin && !installed
       ? mcpFoldedPluginSkillsNote(foldedPlugin.name)
@@ -1594,6 +1649,7 @@ function AppMcpConnectionDetail({
             ? 'installed'
             : 'not-installed',
         onInstall: (): void => void connect(),
+        // New Customize: Add, the tile's word, until it is added.
         installLabel: !installed
           ? discoveryEnabled
             ? 'Add'
@@ -1623,6 +1679,9 @@ function AppMcpConnectionDetail({
   });
   return (
     <>
+      {/* Page actions join the detail's action bar at the top right:
+          [Advanced configuration, Edit under New Customize]
+          [Install skills only] [Share] [Add]. */}
       <DetailPageActions
         secondary={
           <>
@@ -1723,7 +1782,10 @@ function AppMcpConnectionDetail({
           statusContent={statusContent}
           otherVersions={otherVersions}
           renderAccounts={renderAccounts}
+          // Where the server is installed describes the server, not the
+          // account, so it stays on the page under an accounts list.
           availability={
+            // New Customize's Works with table already says it.
             identity?.worksWith === undefined ? (
               <PluginHarnessStatus installed={installed} />
             ) : undefined
@@ -1804,6 +1866,7 @@ function AppMcpConnectionDetail({
                       projects={projectsScope.projects}
                       scope={projectsScope.scope}
                       scopeLabel={projectsScope.scopeLabel}
+                      // Adding replaces the other accounts: wait for them.
                       loading={
                         otherAccountConfigIds === null || projectsScope.loading
                       }
@@ -1831,12 +1894,7 @@ function AppMcpConnectionDetail({
                 <ErrorBanner
                   className=""
                   errorSource="mcp-browse-detail-move"
-                  error={shownRetire ? REPLACE_DEVICE_FAILED : moveFailure}
-                  blockMessageFromReplay={false}
-                  onRetry={
-                    shownRetire ? (): void => void retryRetire() : undefined
-                  }
-                  retrying={retryingRetire}
+                  error={moveFailure}
                   testId="mcp-browse-detail-move-failure"
                 />
                 {cloudLeftover && (
@@ -1881,6 +1939,7 @@ function AppMcpConnectionDetail({
                   </Notice>
                 )}
                 {showAccountActionError && discoveryEnabled ? (
+                  // New Customize: the failure on the Connection row.
                   <DetailFactError
                     error={accountActionError}
                     testId="app-mcp-connection-detail-account-action-error"
@@ -1965,8 +2024,12 @@ function AppMcpConnectionDetail({
                 ...options,
                 ...(accountFlowKey ? { pendingKey: accountFlowKey } : {}),
                 ...placement,
+                // Bound to the account the dialog opened under; a change in
+                // between is refused before any secret leaves the renderer.
                 expectedAccountId: accountId,
                 onStarted: () => installFoldedPlugin(),
+                // Setup reopens for the user's own app, or the secret it
+                // lacked, on the endpoint this attempt chose.
                 onOAuthClientRequired: (clientSetup): void =>
                   void openAccountSetup({
                     entry: catalogEntry,
@@ -1985,6 +2048,8 @@ function AppMcpConnectionDetail({
                     }
                   : {}),
               });
+              // The list behind this page shows the record too, so refresh it even
+              // after the page closes.
               await onServersChanged();
             })();
           }}
@@ -1999,6 +2064,7 @@ function AppMcpConnectionDetail({
   );
 }
 
+/** A definition's names and flags for the Configuration section; no values. */
 function mcpConfigurationSummary(
   definition: McpServerDataView['definition'],
 ): McpServerConfigurationSummary {

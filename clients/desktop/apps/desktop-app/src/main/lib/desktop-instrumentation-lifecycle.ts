@@ -28,6 +28,11 @@ export function getInstrumentationAccountEmail(
   return isGuestAccount(account) ? undefined : account?.account?.email;
 }
 
+/**
+ * The main PostHog client follows the effective usage-data policy (see
+ * `installPostHogMainLifecycle`): it starts once the policy settles on the
+ * selected context and while Usage analytics or Error reports is on.
+ */
 export function startDesktopInstrumentation({
   isRunningUnderArm64Translation,
   broadcastEmailDomain,

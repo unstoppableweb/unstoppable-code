@@ -1,4 +1,5 @@
 import { isUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
+// Pure helpers for reading text/file-reference content out of chat messages.
 import type {
   FileReference,
   McpAskUserEvent,
@@ -80,6 +81,7 @@ export function getFileReferences(
   return references.length > 0 ? references : undefined;
 }
 
+/** Returns true when a non-question tool call has not received its result. */
 export function hasUnresolvedToolUse(messages: ChatMessage[]): boolean {
   const toolResultIds = new Set<string>();
   for (const message of messages) {
@@ -106,6 +108,12 @@ export function hasUnresolvedToolUse(messages: ChatMessage[]): boolean {
   return false;
 }
 
+/**
+ * Returns whether the latest user turn contains an unresolved non-question
+ * tool call. Older turns cannot represent currently running work, so keeping
+ * this scan turn-local avoids repeatedly walking long transcripts while the
+ * provider streams updates.
+ */
 export function hasUnresolvedToolUseInCurrentTurn(
   messages: ChatMessage[],
 ): boolean {

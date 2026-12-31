@@ -5,7 +5,6 @@ import { useEffect, useMemo, type JSX } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useGitHubStore, worktreeKey } from '@/stores/githubStore';
 import { LoadingSpinner } from '../shared/loading/spinners/LoadingSpinner';
-import { PageTitlebar } from '../shared/PageTitlebar';
 import { Notice } from '@canopy/ui-shared/components';
 import { SplitPlanReviewPanel } from '../activity/SplitPlanReviewPanel';
 import { SplitProgressChecklist } from '../activity/SplitProgressChecklist';
@@ -37,9 +36,11 @@ function StepRail({ active }: { active: WorkflowStep }): JSX.Element {
     <Surface
       as="ol"
       variant="section"
+      boundary="bottom"
+      padding="dialog-footer-medium"
       gap="item"
       direction="row"
-      className="flex-wrap items-center"
+      className="shrink-0 items-center"
     >
       {STEP_ORDER.map((step, index) => {
         const isActive = step === active;
@@ -75,6 +76,26 @@ function StepRail({ active }: { active: WorkflowStep }): JSX.Element {
   );
 }
 
+/**
+ * Full-panel Split PR workflow shown while the selected worktree is under
+ * lockdown OR has an open renderer-side workflow session
+ * (`splitLockedWorktrees` OR `splitWorkflowSessions` has the key — the
+ * WorktreeManager swap keys on the same union). It replaces the normal worktree
+ * central panel and drives its step from store state:
+ *
+ *  - plan: `planningSplitPr` in flight, or a plan-time refusal landed while
+ *    locked (surface the refusal, then auto-exit so the lock releases and the
+ *    normal UX + PullRequestSection refusal notice takes over).
+ *  - review: a proposed `splitPrPlans[key]` exists and execution hasn't
+ *    started — renders the embedded `SplitPlanReviewPanel`.
+ *  - execute: `splittingPr` in flight — renders the shared per-child checklist.
+ *  - finalize: a completed `splitPrResults[key]` landed — a real finished page
+ *    (success headline + shared `SplitResultSummary` + explicit Done button).
+ *    The presentation session OUTLIVES the lock (which releases on the
+ *    completed settle), so this page stays mounted until the user clicks Done,
+ *    which closes the session and drops back to normal worktree UX (where the
+ *    PR panel's result view remains available).
+ */
 export function SplitWorkflowView({
   projectId,
   worktreeId,
@@ -124,6 +145,12 @@ export function SplitWorkflowView({
   const completed =
     splitResult !== undefined && splitResult.status === 'completed';
 
+  // A plan-time refusal that lands while locked must not strand the worktree
+  // in the workflow view: release the lock so the user drops back to the
+  // normal UX, where PullRequestSection's own refusal notice (keyed off the
+  // still-present `splitPrRefusals[key]`) is what they land on. `exitSplitPr`
+  // only releases the lock and cancels any in-flight execute — it does NOT
+  // clear `splitPrRefusals`, so the refusal survives the exit.
   const refusalWhileLocked = !isPlanningSplit && splitRefusal !== undefined;
   useEffect(() => {
     if (refusalWhileLocked) {
@@ -131,6 +158,13 @@ export function SplitWorkflowView({
     }
   }, [refusalWhileLocked, exitSplitWorkflow, projectId, worktreeId]);
 
+  // Precedence: splitting > completed > planning > plan-present > plan. A
+  // Regenerate re-plan sets `isPlanningSplit` while the previous
+  // `splitPrPlans[key]` is still populated (planSplitPr preserves the stale
+  // plan until the new one lands), so planning must win over an existing
+  // plan or the user would see a stale, editable Review step mid-replan.
+  // Planning cannot co-occur with splitting/completed, so those still take
+  // priority.
   const activeStep: WorkflowStep = isSplitting
     ? 'execute'
     : completed
@@ -143,6 +177,9 @@ export function SplitWorkflowView({
 
   function handleApprove(edited: SplitPlan): void {
     if (splitPlan === undefined) return;
+    // Commit the approved (possibly edited) plan to the store BEFORE executing
+    // so the store — not component-local state — is the single source of truth
+    // for Retry / Edit-plan even if this view unmounts before the run settles.
     commitApprovedSplitPlan(projectId, worktreeId, edited);
     void approveSplitWorkflow(
       projectId,
@@ -160,17 +197,23 @@ export function SplitWorkflowView({
       data-testid="split-workflow-view"
       className="flex min-h-0 flex-1 flex-col"
     >
-      <PageTitlebar height="content" divider>
-        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-s font-medium fg-primary">Split PR</span>
-            <span className="text-xs fg-secondary">
-              This worktree is locked while the split runs.
-            </span>
-          </div>
-          <StepRail active={activeStep} />
-        </div>
-      </PageTitlebar>
+      <Surface
+        variant="section"
+        boundary="bottom"
+        extent="window-toolbar"
+        padding="window-toolbar"
+        dragRegion
+        direction="row"
+        gap="inline"
+        className="shrink-0 items-center"
+      >
+        <span className="text-s font-semibold fg-primary">Split PR</span>
+        <span className="text-xs fg-secondary">
+          This worktree is locked while the split runs.
+        </span>
+      </Surface>
+
+      <StepRail active={activeStep} />
 
       {activeStep === 'plan' && (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-5 py-6 text-center">
@@ -192,6 +235,12 @@ export function SplitWorkflowView({
                 <LoadingSpinner />
                 <span>Analyzing PR diff…</span>
               </div>
+              {/* Planning itself is not abortable (planPrSplit has no abort
+                  signal), but the user can leave the locked workflow: exit
+                  releases the lock immediately, dropping them back to normal
+                  UX. Any plan that later resolves ok is dropped by the store
+                  (see startSplitWorkflow's splitLockedWorktrees guard) since
+                  the lock is no longer held. */}
               <Button
                 size="compact"
                 onClick={() => void exitSplitWorkflow(projectId, worktreeId)}

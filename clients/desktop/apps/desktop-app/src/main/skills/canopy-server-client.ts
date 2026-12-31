@@ -58,6 +58,11 @@ import { parseFrontmatter } from '../lib/frontmatter';
 
 const API_PREFIX = `/api/v1/${BRAND.web.apiNamespace}`;
 
+/**
+ * Refuses to send SKILL.md bytes other than the ones the caller checked: the
+ * resource-context path reads the file again, and an edit in between must not
+ * upload (CAN-6176).
+ */
 function assertCheckedSource(
   rawSkill: string,
   expectedSourceSha256: string | undefined,
@@ -73,12 +78,22 @@ function assertCheckedSource(
     );
 }
 
+/**
+ * Declares which package fields this build can read, so a server holding a
+ * newer share projects it down instead of returning a shape this client would
+ * misread.
+ */
 const PACKAGE_HEADERS: Record<string, string> = {
   [PIPELINE_PACKAGE_VERSION_HEADER]: String(PIPELINE_PACKAGE_CLIENT_VERSION),
 };
 
 const SKILLS_CAPABILITY = 'skills-crud-v1';
 
+/**
+ * Fail closed when the configured Cloud account cannot host shared skills, so
+ * a share attempt reports the missing capability instead of a raw 404. The IPC
+ * handlers assert the same capability before every shared-skill call.
+ */
 export async function assertSharedSkillsSupported(
   credentials?: CanopyCloudCredentialContext,
 ): Promise<void> {
@@ -148,6 +163,7 @@ async function readSharedSkill(
 export async function getSharedSkill(
   skillId: string,
   credentialContext?: CanopyCloudCredentialContext,
+  /** Aborts the read, also before it is sent (CAN-4170 PR 4d). */
   signal?: AbortSignal,
 ): Promise<SharedSkillDetail> {
   const snapshot = skillResourceContextEnabled()
@@ -164,14 +180,20 @@ export async function getSharedSkill(
 export async function getSharedSkillForContext(
   skillId: string,
   context: WorkspaceContext,
+  credentialContext?: CanopyCloudCredentialContext,
 ): Promise<SharedSkillDetail> {
   const snapshot = await resourceAccountSnapshot();
-  const detail = await readSharedSkill(skillId);
+  const detail = await readSharedSkill(skillId, credentialContext);
   await assertSkillContext({ owner: detail.owner }, undefined, context);
   await assertResourceAccountSnapshot(snapshot);
   return detail;
 }
 
+/**
+ * How a share is authorized. Only a cloud copy of an installed-source skill
+ * (CAN-6943), from main's own publish, sets `allowInstalledSource`; it never
+ * comes from a renderer request.
+ */
 export interface SkillShareSourceOptions {
   readonly allowInstalledSource?: boolean;
 }
@@ -192,17 +214,20 @@ async function authorizedSkillSource(
       !installed)
   )
     throw new Error('A source-qualified local skill is required.');
+  // Break the cycle: stored-origin authorization reuses this cloud client.
   const { assertStoredSkillContext, assertSkillShareOrigin } =
     await import('./skill-install-context');
   const { readRawSkill, readInstalledSkillForCloudCopy } =
     await import('./skill-service');
   await assertStoredSkillContext(sourceSkillId);
   await assertSkillShareOrigin(sourceSkillId, owner);
+  // Read the authorized local file; caller-supplied bytes cannot select content.
   return installed
     ? readInstalledSkillForCloudCopy(sourceSkillId)
     : readRawSkill(sourceSkillId);
 }
 
+/** The name the server gives a skill: frontmatter `name`, else the first heading. */
 function sharedSkillDisplayName(rawSkill: string): string {
   const name = parseFrontmatter<Record<string, unknown>>(rawSkill)?.['name'];
   if (typeof name === 'string' && name.trim()) return name.trim();
@@ -213,6 +238,13 @@ function sharedSkillDisplayName(rawSkill: string): string {
   return 'Untitled skill';
 }
 
+/**
+ * Refuses to upload SKILL.md text that looks like it holds a secret (CAN-7226).
+ * It runs on the exact text that would be sent, before the POST or PUT is
+ * built, so the request that would carry it is never sent; reads before it
+ * carry no skill text. The message names the skill, file and rule, never the
+ * match.
+ */
 function assertSkillHoldsNoSecret(rawSkill: string): void {
   const finding = scanSharedSkillForSecrets({
     skillName: sharedSkillDisplayName(rawSkill),
@@ -225,6 +257,7 @@ function assertSkillHoldsNoSecret(rawSkill: string): void {
     );
 }
 
+/** An installed-source skill's copy is private only (CAN-6943). */
 function assertInstalledSourceScope(
   shareScope: string | undefined,
   options: SkillShareSourceOptions,
@@ -235,6 +268,11 @@ function assertInstalledSourceScope(
     throw new Error('A copy of an installed skill stays private.');
 }
 
+/**
+ * Everything a share's create checks before its POST (CAN-10540): the scope,
+ * the selected context, the authorized SKILL.md bytes, the checked hash and
+ * the secret scan. Answers the body to send; it sends nothing.
+ */
 export async function prepareSharedSkillCreate(
   request: CreateSharedSkillRequest,
   options: SkillShareSourceOptions = {},
@@ -268,6 +306,8 @@ export async function prepareSharedSkillCreate(
   }
   assertCheckedSource(rawSkill, request.expectedSourceSha256);
   assertSkillHoldsNoSecret(rawSkill);
+  // The package ref rides beside the content, never inside it: the server
+  // hashes `rawSkill` verbatim and the hash has to round-trip.
   return sharedSkillCreateBody({ ...request, rawSkill });
 }
 
@@ -285,6 +325,12 @@ export async function createSharedSkill(
   });
 }
 
+/**
+ * Everything a share's update checks before its PUT (CAN-10540): under
+ * resource contexts it reads the share for its stored hash and owner and
+ * checks the transition, then the authorized bytes, the checked hash and the
+ * secret scan. Answers the body to send; it sends nothing.
+ */
 export async function prepareSharedSkillUpdate(
   request: UpdateSharedSkillRequest,
   credentialContext?: CanopyCloudCredentialContext,
@@ -296,6 +342,7 @@ export async function prepareSharedSkillUpdate(
   let storedContentHash = request.expectedContentHash;
   let currentOwner: SharedSkillDetail['owner'] | undefined;
   if (skillResourceContextEnabled()) {
+    // The caller's account, so a switch mid-update can't read another's copy.
     const current = await getSharedSkill(request.skillId, credentialContext);
     storedContentHash = current.contentHash;
     currentOwner = current.owner;
@@ -322,6 +369,11 @@ export async function prepareSharedSkillUpdate(
     );
   }
   assertCheckedSource(rawSkill, request.expectedSourceSha256);
+  // As on the server, new text, or the same text reaching a team or
+  // organization that doesn't own it now, is a share. Making it private or
+  // resending it unchanged isn't, so a skill stored before this check can
+  // still be taken down (CAN-7226). An unknown stored hash or owner counts as
+  // new.
   const keepsOwner =
     (request.shareScope === 'team' &&
       currentOwner?.type === 'team' &&
@@ -342,6 +394,7 @@ export async function prepareSharedSkillUpdate(
 export async function updateSharedSkill(
   request: UpdateSharedSkillRequest,
   credentialContext?: CanopyCloudCredentialContext,
+  /** Runs just before the PUT, after any reads; throwing sends nothing. */
   beforeWrite?: () => void,
   options: SkillShareSourceOptions = {},
 ): Promise<SharedSkillDetail> {
@@ -364,13 +417,13 @@ export async function updateSharedSkill(
 
 export async function deleteSharedSkill(
   request: DeleteSharedSkillRequest,
-  assertCanRemove?: () => void,
+  credentialContext?: CanopyCloudCredentialContext,
 ): Promise<void> {
-  if (skillResourceContextEnabled()) await getSharedSkill(request.skillId);
-  assertCanRemove?.();
+  if (skillResourceContextEnabled())
+    await getSharedSkill(request.skillId, credentialContext);
   await requestCanopyCloudNoContent(
     `${API_PREFIX}/skills/${encodeURIComponent(request.skillId)}`,
-    { method: 'DELETE' },
+    { method: 'DELETE', ...(credentialContext ? { credentialContext } : {}) },
   );
 }
 

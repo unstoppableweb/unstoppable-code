@@ -19,11 +19,25 @@ import { Surface } from '@canopy/ui-shared/components';
 interface ProfileOverviewSectionProps {
   orgId: string;
   userId: string;
+  /**
+   * Whether the viewer clears the org's `usageStatsMinRole`. When false the
+   * gated headline-stats block is hidden entirely; the activity feed below
+   * stays visible to every member.
+   */
   viewerCanViewStats: boolean;
   memberName: string;
+  /** The subject, used to resolve the actor avatar on every feed card. */
   subject: OrganizationMember;
 }
 
+/**
+ * Overview tab — the profile landing surface. Leads with the subject's headline
+ * usage rollups (gated on the org's usage-stats threshold) and then gives the
+ * activity feed the prime real estate, since a person's recent work is the more
+ * interesting thing to land on. The dedicated Runs tab carries the deeper
+ * most-expensive-runs breakdown. When the viewer can't see stats the headline
+ * block is simply omitted (no leakage) and the feed becomes the whole tab.
+ */
 export function ProfileOverviewSection({
   orgId,
   userId,

@@ -15,18 +15,29 @@ import {
   WorkerGitRecordedRepositoryScopeSchema,
 } from './git-branch-writes';
 
+/** The most paired turn start trees one turn ref may end (CAN-9223). */
 export const WORKER_GIT_TURN_REF_MAX_PAIR_START_TREES = 1_000;
 
+/** Maximum number of repo-relative paths per checkout path restore/remove call. */
 export const WORKER_GIT_CHECKOUT_MAX_PATHS = 512;
 
+/** Maximum unified diff patch length accepted by `worker.git.patch.apply` (4 MiB UTF-16 ceiling). */
 export const WORKER_GIT_PATCH_MAX_CHARS = 4 * 1024 * 1024;
 
+/** Maximum length of a single repo-relative path accepted by checkout writes. */
 export const WORKER_GIT_MAX_RELATIVE_PATH_LENGTH = 4_096;
 
+/** Maximum length of a revision or ref name accepted by checkout writes. */
 export const WORKER_GIT_MAX_REF_LENGTH = 256;
 
+/** Maximum length of a remote URL accepted by `worker.git.remote.attach`. */
 export const WORKER_GIT_MAX_REMOTE_URL_LENGTH = 2_048;
 
+/**
+ * Validates a repository-relative path: non-empty, no NUL, no absolute prefix,
+ * no Windows drive prefix, no `..` traversal segment, and never `.git` itself
+ * or a path inside `.git/`.
+ */
 export function isSafeWorkerGitRelativePath(value: string): boolean {
   if (
     value.length === 0 ||
@@ -47,6 +58,10 @@ export function isSafeWorkerGitRelativePath(value: string): boolean {
   return true;
 }
 
+/**
+ * Validates a Git ref or revision name: non-empty, bounded, no NUL, no leading
+ * `-` (option injection), no control characters or whitespace.
+ */
 export function isSafeWorkerGitRevision(value: string): boolean {
   if (
     value.length === 0 ||
@@ -61,6 +76,10 @@ export function isSafeWorkerGitRevision(value: string): boolean {
   return true;
 }
 
+/**
+ * Validates a remote URL for `worker.git.remote.attach`: non-empty, bounded,
+ * no NUL, no leading `-`, no control characters or whitespace.
+ */
 export function isSafeWorkerGitRemoteUrl(value: string): boolean {
   if (
     value.length === 0 ||
@@ -140,18 +159,32 @@ export type WorkerGitCheckoutWriteEmptyResult = z.output<
   typeof WorkerGitCheckoutWriteEmptyResultSchema
 >;
 
+/**
+ * `worker.git.checkout.file.revert` revision 2 (CAN-9912): the request may
+ * name the paired Remote Control device it was sent for.
+ */
 export const WORKER_GIT_CHECKOUT_FILE_REVERT_SCHEMA_REVISION = 2;
 
+/** The bridge client instance Electron main mints for a paired controller. */
 export const WORKER_GIT_REMOTE_BRIDGE_CLIENT_INSTANCE =
   /^remote-bridge:[1-9][0-9]{0,9}$/u;
 
+/**
+ * The paired controller a routed file revert was sent for (CAN-9912). Main
+ * fills it from the IPC sender it resolved to that device's bridge, never
+ * from renderer input. The daemon admits it only from a session holding
+ * `WORKER_GIT_GRANTS.bridgeOrigin`, so the paired write keeps its sender.
+ * It names a caller and carries no grants.
+ */
 export const WorkerGitRemoteDeviceOriginSchema = z.strictObject({
   kind: z.literal('remoteDevice'),
+  /** The paired controller device: printable ASCII, as pairing mints it. */
   deviceId: z
     .string()
     .min(1)
     .max(256)
     .regex(/^[\x21-\x7e]+$/u),
+  /** The bridge's client instance, `remote-bridge:<id>`. */
   clientInstanceId: z
     .string()
     .max(64)
@@ -166,6 +199,7 @@ export const WorkerGitCheckoutFileRevertParamsSchema = z.strictObject({
   filePath: WorkerGitRelativePathSchema,
   status: WorkerGitCheckoutFileStatusSchema,
   previousPath: WorkerGitRelativePathSchema.optional(),
+  /** Revision 2: the paired controller this revert was sent for. */
   origin: WorkerGitRemoteDeviceOriginSchema.optional(),
 });
 export type WorkerGitCheckoutFileRevertParams = z.output<
@@ -184,6 +218,7 @@ export type WorkerGitCheckoutSnapshotRestoreParams = z.output<
 export const WorkerGitCheckoutTurnRefPersistParamsSchema = z.strictObject({
   scope: WorkerGitCheckoutScopeSchema,
   treeSha: WorkerGitObjectIdSchema,
+  /** Start trees of the captured turns this tree ends: a pair ref each (CAN-8806). */
   pairStartTrees: z
     .array(WorkerGitObjectIdSchema)
     .max(WORKER_GIT_TURN_REF_MAX_PAIR_START_TREES)
@@ -292,6 +327,10 @@ export type WorkerGitActionCancelResult = z.output<
   typeof WorkerGitActionCancelResultSchema
 >;
 
+/**
+ * Remaining portable Git write and cancellation operations served on the core
+ * daemon over recorded workspace/worktree scopes (CAN-9912).
+ */
 export const WORKER_GIT_CHECKOUT_WRITE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.git.checkout.file.revert': defineCanopyInstruction({

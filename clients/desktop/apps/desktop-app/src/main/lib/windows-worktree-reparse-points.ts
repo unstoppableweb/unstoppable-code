@@ -14,6 +14,9 @@ export async function removeWindowsWorktreeReparsePoints(
 ): Promise<void> {
   if (process.platform !== 'win32') return;
 
+  // Electron's patched `fs` would walk into `*.asar` files as folders: it
+  // fails on a file that is not a valid archive, and tries to remove links
+  // inside a read-only one. Scan with calls that see them as plain files.
   const fs = fsWithoutAsar();
 
   let entries;
@@ -35,6 +38,8 @@ export async function removeWindowsWorktreeReparsePoints(
     }
 
     if (entryStat.isSymbolicLink()) {
+      // Git for Windows follows directory junctions during worktree removal.
+      // Remove the link entry first so external targets stay intact.
       await fs.rm(entryPath, { recursive: true, force: true });
     } else if (entryStat.isDirectory()) {
       await removeWindowsWorktreeReparsePoints(entryPath);

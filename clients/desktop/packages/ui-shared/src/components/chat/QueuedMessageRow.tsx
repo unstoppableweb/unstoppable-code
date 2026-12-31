@@ -58,6 +58,12 @@ import {
   QUEUED_MESSAGE_RETRY_BLOCKED_TOOLTIPS,
 } from './QueuedMessageBubble';
 
+/**
+ * Whether queued messages draw as the compact list above the composer (the
+ * compact presentation variant) instead of a bubble each at the end of the
+ * transcript. Off is the default and unconfigured component consumers.
+ * Hosts choose it once at their root.
+ */
 const CompactQueueContext = createContext(false);
 
 export function CompactQueueProvider({
@@ -74,77 +80,168 @@ export function CompactQueueProvider({
   );
 }
 
+/** Whether the surrounding presentation uses compact queue rows. */
 export function useCompactQueue(): boolean {
   return useContext(CompactQueueContext);
 }
 
+/**
+ * The compact queue's surface: a card that sits behind the composer and
+ * tucks under its top edge, like a tab.
+ *
+ * - It takes `bg-secondary`, the surface step between the page and the
+ *   composer box (`bg-tertiary`), so the composer reads as the raised surface
+ *   on top of it, with the shared hairline edge.
+ * - It is inset from the composer by the composer's own 20px corner radius on
+ *   each side (the host inset), so its sides rise from the composer's straight top
+ *   edge, clear of the composer's corner curve, and its top corners take the
+ *   same 20px (`rounded-t-2xl`).
+ * - Every corner button sits 12px from the edges: `pt-2` plus a row's 4px
+ *   around its 28px buttons at the top, the rows' 12px side inset, and at the
+ *   bottom `pb-6`, which is the same 8px plus the 16px that tucks under the
+ *   composer (`-mb-4`). Hosts render the card through `ComposerTray`, which
+ *   lands it directly on the composer box, below every notice above it.
+ */
 export const QUEUED_MESSAGE_TRAY_CLASS =
   'bg-secondary ring-[length:var(--border-hairline)] ring-line-secondary rounded-t-2xl pt-2 pb-6 -mb-4';
 
+/** How far the card runs under the composer's top edge, in px. */
+export const QUEUED_MESSAGE_TRAY_TUCK_PX = 16;
+
+/** Drawn stroke for the row's 14px icons, as on the app's other cards. */
 const ROW_ICON_STROKE_PX = 1.5;
 
+/** The drag handle's dots draw finer, so the grip stays quiet beside text. */
 const DRAG_HANDLE_STROKE_PX = 1;
 
+/**
+ * How a sortable host lets a row be reordered: the props it spreads on the
+ * row's leading drag handle, which drags with the pointer and, focused, with
+ * Space and the arrow keys.
+ */
 export interface QueuedMessageReorderProps {
   readonly handleProps: ElementAttributes<HTMLElement>;
+  /** This row is being dragged. */
   readonly dragging?: boolean;
+  /** Why this row can't move now; its handle stays, disabled, saying so. */
   readonly unavailableReason?: string;
+  /** Moves this row one slot earlier; omitted when already first or busy. */
   readonly onMoveUp?: () => void;
+  /** Moves this row one slot later; omitted when already last or busy. */
   readonly onMoveDown?: () => void;
+  /** Include Move up / Move down items in the row's More actions menu. */
   readonly menuActions?: boolean;
 }
 
+/**
+ * One file sent with a queued message. Images and videos show as a plain
+ * 24px square thumbnail: an image's picture, a video's first frame (an empty
+ * tile until, or where, the host has one). Any other file shows its icon and
+ * name.
+ */
 export interface QueuedMessageAttachment {
+  /** Stable React key (e.g. the attachment's path). */
   readonly key: string;
   readonly kind: 'image' | 'video' | 'file';
+  /** The file name, shown for a file and as every thumbnail's name. */
   readonly name: string;
+  /** An image's URL; `null` or absent while it loads or when it cannot show. */
   readonly src?: string | null;
+  /** A file's type icon; the app's file glyph when absent. */
   readonly icon?: ReactNode;
 }
 
+/**
+ * Why a row's actions wait: the message is still on its way into the queue,
+ * so there is no queued entry yet to send, edit or delete. It usually lasts
+ * a moment; a new task's first message waits like this while its worktree
+ * is prepared.
+ */
 export const QUEUED_MESSAGE_SENDING_TOOLTIP =
   'Available once this message is queued';
+/** Another queued message is open in the editor; the queue holds still. */
 export const QUEUED_MESSAGE_EDITING_TOOLTIP =
   'Available after you finish editing';
+/** The agent is between steps (handing over a message, recovering). */
 export const QUEUED_MESSAGE_BUSY_TOOLTIP =
   'Available when the current step finishes';
 
+/** How many attachments a row shows before it counts the rest. */
 const VISIBLE_ATTACHMENTS = 3;
 
 export interface QueuedMessageRowProps extends Omit<
   HTMLAttributes<HTMLDivElement>,
   'children'
 > {
+  /** The queued text. Whitespace collapses to one line, which truncates. */
   readonly text: string;
+  /** A fired watcher's label, leading the row. */
   readonly watcherFired?: ChatWatcherFiredInfo;
+  /**
+   * A leading label the host supplies instead (an agent sender). It is a
+   * title, so it is never replay-blocked: it masks its own text.
+   */
   readonly label?: ReactNode;
+  /** Why the message is waiting, after the text in the tertiary ink. */
   readonly status?: ReactNode;
+  /** The files sent with the message, shown before its text. */
   readonly attachments?: readonly QueuedMessageAttachment[];
+  /** Present only while the list can be reordered. */
   readonly reorder?: QueuedMessageReorderProps;
+  /** Opens the editor from the menu's Edit message or a double-click. */
   readonly onEdit?: MessageEditHandler;
+  /** The host cannot hold the row while editing, so double-click stays off. */
   readonly editLockAdvisory?: boolean;
   readonly onSteer?: () => void;
+  /**
+   * Why Steer can't run now, on a chat that can steer: it shows disabled
+   * with this reason. Omit (with no `onSteer`) where the chat can't steer.
+   */
   readonly steerUnavailableReason?: string;
+  /** Steering is supported but this message changes agent capabilities. */
   readonly steerBlockedByCapabilityChange?: boolean;
+  /** See `QueuedMessageActionsProps.settingsHeld`. */
   readonly settingsHeld?: readonly SettingsHeldChange[];
   readonly onInterrupt?: () => void;
+  /**
+   * The host holds this row until something outside the queue changes (for
+   * example the account has no AI credits). Send now renders disabled with
+   * the reason's explanation, even without `onInterrupt`, and Steer is
+   * withheld.
+   */
   readonly sendBlockedReason?: QueuedMessageRetryBlockedReason;
+  /** Preserve the host's force action when the row is idle or held. */
   readonly forceKind?: QueuedMessageForceKind;
+  /** Draws Interrupt as an icon button with this glyph (14px), label in its tooltip. */
   readonly interruptIcon?: typeof DragHandleIcon;
+  /** Why Send now can't run now: it shows disabled with this reason. */
   readonly interruptUnavailableReason?: string;
   readonly onDelete?: () => void;
+  /** The message is being handed to the agent; it can no longer change. */
   readonly sending?: boolean;
+  /**
+   * `tray` (default): the compact queue card's row. `drawer`: a row in the
+   * composer drawer, nested in its 4px inset: 16px corners, the list-row
+   * hover fill, the drag handle's circle 4px from the start (11px inset) and
+   * the last button 4px from the end; lifted while dragged, on the muted fill.
+   */
   readonly surface?: 'tray' | 'drawer';
 }
 
+/**
+ * In the drawer, Steer and the menu show on hover, focus or touch, flush
+ * like every drawer row's ghost controls: their padding is their space.
+ */
 const ROW_ACTIONS_CLASS = {
   tray: '',
   drawer: DRAWER_ITEM_ACTIONS_CLASS,
 } as const;
 
+/** A 24px square with a compact 4px corner for queued media. */
 const THUMBNAIL_CLASS =
   'relative flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-sm';
 
+/** The files before the row's text: thumbnails, then file names. */
 export function QueuedMessageAttachments({
   attachments,
 }: {
@@ -217,6 +314,7 @@ export function QueuedMessageAttachments({
   );
 }
 
+/** A watcher message's readable label: its lines after the generated banner. */
 function watcherLabel(text: string): string {
   const lines = text.split('\n');
   const bannered =
@@ -227,6 +325,7 @@ function watcherLabel(text: string): string {
     .trim();
 }
 
+/** The row's ••• menu: the less common actions, after the ChatGPT queue. */
 function QueuedMessageMoreMenu({
   items,
   unavailableReason,
@@ -236,12 +335,19 @@ function QueuedMessageMoreMenu({
     readonly label: string;
     readonly icon: typeof DragHandleIcon;
     readonly onSelect: () => void;
+    /**
+     * Run after the menu has closed and handed focus back to •••, so an
+     * editor the pick opens keeps the focus it takes. Other picks act at once.
+     */
     readonly afterClose?: boolean;
+    /** Starts a new menu section with a divider above it when not first. */
     readonly sectionStart?: boolean;
+    /** A removal row: last, below a divider, in the destructive ink. */
     readonly destructive?: boolean;
     readonly disabled?: boolean;
     readonly reason?: string;
   }[];
+  /** Why every item waits, shown above them; the menu itself still opens. */
   readonly unavailableReason?: string;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
@@ -262,6 +368,8 @@ function QueuedMessageMoreMenu({
           data-testid="queued-message-more"
           onClick={(): void => setOpen((value) => !value)}
         >
+          {/* The sidebar's More glyph (RailIconButton's 16, its own stroke),
+              so every ••• in the app reads the same. */}
           <MoreHorizontalIcon size={16} aria-hidden="true" />
         </Button>
       </Tooltip>
@@ -322,6 +430,16 @@ function QueuedMessageMoreMenu({
   );
 }
 
+/**
+ * One queued message in the compact list, after the ChatGPT and Codex queue:
+ * a quiet drag handle while the list can be reordered, the text on one
+ * truncated line after any attachments in the primary ink, then Steer and
+ * Send now as quiet text buttons in the secondary grey (no icon, no fill;
+ * hover lifts them to the primary ink with the quiet hover), and a •••
+ * menu with the less common actions (Edit message, then Delete below a
+ * divider). All are the shared capsule ghost buttons, always visible; a row
+ * that cannot steer shows Send now alone.
+ */
 export const QueuedMessageRow = forwardRef<
   HTMLDivElement,
   QueuedMessageRowProps
@@ -353,11 +471,19 @@ export const QueuedMessageRow = forwardRef<
   ref,
 ): JSX.Element {
   const interruptReasonId = useId();
+  // A fired watcher waiting here reads as the wake row it becomes
+  // (chat-blocks.md, Watchers): its glyph and “Will wake: …”, with no Edit or
+  // Copy, since its text is generated. A sender's label keeps the old row.
   const watcherWake =
     watcherFired !== undefined && label === undefined
       ? watcherFired
       : undefined;
   const editHandler = watcherWake ? undefined : onEdit;
+  // A single watcher's own label tells rows of one kind apart (two scheduled
+  // wakeups, two runs of one workflow): its message without the generated
+  // “<app> watcher fired.” first line, when it has one. A one-line update (a
+  // workflow's outcome) is its own label. A batch names its watchers in its
+  // details.
   const watcherDetail =
     watcherWake && !watcherWake.combinedWatchers?.length
       ? watcherLabel(text)
@@ -365,7 +491,13 @@ export const QueuedMessageRow = forwardRef<
   const gesture = useDoubleClickToEdit(
     editLockAdvisory || sending ? undefined : editHandler,
   );
+  // A delegate's steering request or a fired watcher that reached the queue
+  // as its own text shows its readable part after its label.
   const hostMessage = hostMessagePresentation(text, undefined, 'inline');
+  // The label tells rows of one kind apart (a workflow's outcome, a pull
+  // request's event), so it gets the room first: the summary takes only
+  // what the whole label leaves, down to a few words, and the label then
+  // truncates at its end in reading order. Its full text opens in a tooltip.
   const preview = watcherWake ? (
     <span className="flex min-w-0">
       <span className="min-w-24 max-w-max shrink grow basis-0 truncate">
@@ -412,9 +544,7 @@ export const QueuedMessageRow = forwardRef<
       ? 'Try again'
       : forceKind === 'run-now'
         ? 'Run now'
-        : forceKind === 'start-now'
-          ? 'Start now'
-          : 'Interrupt';
+        : 'Interrupt';
   const showReorderMenu =
     reorder !== undefined &&
     (reorder.menuActions === true ||
@@ -498,6 +628,9 @@ export const QueuedMessageRow = forwardRef<
         ]
       : []),
   ];
+  // Steer and Send now keep their place whenever the row offers them; one
+  // that can't run now is disabled and says why. Until the message is
+  // queued, both wait for that.
   const steerReason = steerBlockedByCapabilityChange
     ? undefined
     : (steerUnavailableReason ??
@@ -509,6 +642,7 @@ export const QueuedMessageRow = forwardRef<
     !sendBlock && (onSteer || steerReason || steerBlockedByCapabilityChange) ? (
       <Button
         variant="ghost"
+        // In the drawer, the compact size of every drawer row action.
         size={surface === 'drawer' ? 'compact' : 'sm'}
         aria-description={
           steerBlockedByCapabilityChange
@@ -516,6 +650,7 @@ export const QueuedMessageRow = forwardRef<
             : steerReason
         }
         data-testid="queued-message-steer"
+        // aria-disabled keeps the reason reachable by keyboard and tap.
         aria-disabled={
           steerBlockedByCapabilityChange ||
           steerReason !== undefined ||
@@ -534,6 +669,9 @@ export const QueuedMessageRow = forwardRef<
         {...(InterruptIcon
           ? { iconOnly: true, 'aria-label': forceLabel }
           : { iconOnly: false })}
+        // The reason can name a computer (a held remote row, CAN-7947), and
+        // replay records attributes verbatim: it is read from a blocked
+        // element instead.
         aria-describedby={interruptReason ? interruptReasonId : undefined}
         data-testid={`queued-message-${forceKind}`}
         aria-disabled={interruptReason !== undefined || undefined}
@@ -550,10 +688,12 @@ export const QueuedMessageRow = forwardRef<
         )}
       </Button>
     ) : null;
+  // Only actions that would act now: a disabled Steer or Send now does nothing.
   const steerActs =
     steerButton !== null &&
     !steerBlockedByCapabilityChange &&
     steerReason === undefined;
+  // The drawer offers Interrupt in its More actions menu instead.
   const interruptActs =
     !sendBlock &&
     forceKind === 'interrupt' &&
@@ -580,6 +720,10 @@ export const QueuedMessageRow = forwardRef<
       className={className}
     >
       {reorder ? (
+        // The drag handle: the row's leading slot, the shared quiet icon
+        // button (round, so its hover nests in any corner) with a grab cursor. Its 28px circle reaches 7px past the 14px
+        // glyph on each side; the negative margin keeps the text in place.
+        // A row that can't move now keeps its handle, disabled, with why.
         <Tooltip
           label={reorder.unavailableReason ?? 'Drag to reorder'}
           suppressed={reorder.dragging === true}
@@ -617,11 +761,15 @@ export const QueuedMessageRow = forwardRef<
         <QueuedMessageAttachments attachments={attachments} />
       ) : null}
       {watcherWake?.combinedWatchers?.length ? (
+        // A batch of watchers keeps its details: each one's kind and report
+        // open from the summary on hover or focus.
         <CombinedWatchersTooltip
           combinedWatchers={watcherWake.combinedWatchers}
         >
           <span
             data-testid="queued-message-preview"
+            // Focusable so the details open from the keyboard too; it opens a
+            // tooltip, not an action, so it is not a button.
             tabIndex={0}
             data-no-double-click-edit
             className={`${REPLAY_BLOCK_CLASS} min-w-0 flex-1 cursor-help truncate rounded-sm fg-primary focus-ring`}
@@ -630,6 +778,8 @@ export const QueuedMessageRow = forwardRef<
           </span>
         </CombinedWatchersTooltip>
       ) : watcherDetail ? (
+        // A long label can still truncate in a narrow drawer: the whole of
+        // it opens from the row on hover or focus.
         <Tooltip
           label={<span className={REPLAY_BLOCK_CLASS}>{watcherDetail}</span>}
           allowShrink
@@ -654,6 +804,8 @@ export const QueuedMessageRow = forwardRef<
         </span>
       )}
       {status ? (
+        // A flex slot centers a rich status (an inline reason's tooltip
+        // trigger) on the row's axis. Plain text truncates in its own span.
         <span
           data-testid="queued-message-status"
           className="flex min-w-0 max-w-1/2 shrink items-center fg-tertiary"
@@ -685,6 +837,7 @@ export const QueuedMessageRow = forwardRef<
         ) : null}
         {surface === 'drawer' ? null : sendBlock ? (
           <Tooltip label={sendBlock.title} description={sendBlock.description}>
+            {/* `aria-disabled` keeps the explanation reachable by keyboard. */}
             <Button
               variant="ghost"
               size="sm"

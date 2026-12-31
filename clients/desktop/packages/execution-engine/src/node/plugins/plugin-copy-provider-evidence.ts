@@ -20,6 +20,7 @@ const PLUGIN_COPY_EVIDENCE_FILE_MAX_BYTES = 16 * 1024 * 1024;
 export type PluginCopyEvidenceStamps = Map<string, string>;
 
 const ABSENT_STAMP = 'absent';
+// Never produced by a stat, so a file read twice differently or unreadably never matches.
 const UNMATCHABLE_STAMP = 'unmatchable';
 
 function isMissingEvidence(error: unknown): boolean {
@@ -63,10 +64,12 @@ export async function stampPluginCopyEvidencePath(
   );
 }
 
+/** Read only bounded regular files without blocking the mutation queue on FIFOs. */
 async function readBoundedEvidenceFile(
   file: string,
   stamps: PluginCopyEvidenceStamps | undefined,
 ): Promise<Buffer> {
+  // On Windows a handle stat can differ from the path stat used for rechecks.
   if (stamps) await stampPluginCopyEvidencePath(file, stamps);
   const handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
@@ -89,6 +92,8 @@ export function isPluginCopyInstallMetadata(value: unknown): boolean {
   return isPluginCopyEvidenceRecord(value) && typeof value.source === 'string';
 }
 
+/** A row whose copy cannot be located protects nothing, so it cannot prove absence.
+ * Windows drive-relative paths count as absolute but name no copy the sweep can place. */
 function isLocatablePath(value: unknown): boolean {
   return (
     typeof value === 'string' && pluginCopyPathIdentity(value) !== undefined
@@ -145,7 +150,7 @@ function isEmptyManifest(value: unknown): boolean {
   return isPluginCopyManifest(value) && value.plugins.length === 0;
 }
 
-export interface PluginCopyEvidenceReader {
+interface PluginCopyEvidenceReader {
   readPluginCopyJson<T>(
     this: void,
     file: string,
@@ -177,6 +182,7 @@ export interface PluginCopyEvidenceReader {
   ): Promise<boolean>;
 }
 
+/** Main observes all reads. A daemon sweep collects evidence only for this pass. */
 export function createPluginCopyEvidenceReader(
   observe: (value: unknown) => void,
   taintPluginCopyEvidence: () => void,
@@ -200,6 +206,7 @@ export function createPluginCopyEvidenceReader(
       const bytes = await readBoundedEvidenceFile(file, stamps);
       let text: string;
       try {
+        // Keep BOMs for JSON.parse, matching legacy fs UTF-8 reads.
         text = new TextDecoder('utf-8', {
           fatal: true,
           ignoreBOM: true,
@@ -232,6 +239,7 @@ export function createPluginCopyEvidenceReader(
         isPluginCopyEvidenceRecord(value) &&
         (basename(file) === 'installed_plugins.json'
           ? isPluginCopyEvidenceRecord(value.plugins) &&
+            // Singleton records match claude-enabled-plugins' readers.
             Object.values(value.plugins).every((rows) =>
               (Array.isArray(rows) ? rows : [rows]).every(
                 (row) =>
@@ -249,6 +257,8 @@ export function createPluginCopyEvidenceReader(
     );
   }
 
+  // Recheck the registry and every named manifest, including new registrations.
+  // A missing registered manifest leaves the evidence incomplete.
   async function readClaudeMarketplaceRegistryEvidence(
     file: string,
     stamps?: PluginCopyEvidenceStamps,
@@ -290,6 +300,8 @@ export function createPluginCopyEvidenceReader(
     return { state: 'present', value: documents };
   }
 
+  // Codex can report unreadable manifests as empty. Verify empty listings
+  // and every curated entry against disk. Installed-only replies lack this detail.
   async function judgesCodexListingComplete(
     response: unknown,
     request: 'plugin/list' | 'plugin/installed',
@@ -300,6 +312,7 @@ export function createPluginCopyEvidenceReader(
     if (request === 'plugin/installed') return true;
     for (const marketplace of response.marketplaces) {
       if (marketplace.plugins.length > 0) continue;
+      // An empty remote-only marketplace has no manifest to confirm it.
       if (marketplace.path === null) return false;
       const manifest = await readPluginCopyJson(
         marketplace.path,

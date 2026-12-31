@@ -16,15 +16,42 @@ import {
   inherentOperationErrorSchema,
 } from '../shared';
 
+/*
+ * The pull request split map (`workspace_split_maps`, CAN-9912 L6):
+ * `<data>/workspaces/{}/split-maps/{}.json`, one per worktree. core-daemon is
+ * the sole reader and writer on macOS, Linux and Windows (`splitMap.read`,
+ * `splitMap.write`, `splitMap.delete`, plus `splitWorkflow.discard`). The
+ * durable split workflow `core.pullRequest.split.get` (keyed by `splitId`) is
+ * a different, still proposed operation; these operations manage the per-
+ * worktree split map file on disk.
+ *
+ * The map carries pull request numbers, URLs, branch names and file paths
+ * inside the repository. It carries no host paths, remote credentials or
+ * tokens.
+ */
+
+/** Only the launching desktop's proven peer holds these grants. */
 export const CORE_PULL_REQUEST_SPLIT_MAP_GRANTS = {
   read: 'core.pullRequest.splitMap.read',
   write: 'core.pullRequest.splitMap.write',
 } as const;
 
+/** Largest serialized split map file accepted by main's writer and core-daemon. */
 export const CORE_PULL_REQUEST_SPLIT_MAP_FILE_MAX_BYTES = 8 * 1024 * 1024;
 
+/**
+ * Contract version 2 for `core.pullRequest.splitMap.read`: widens
+ * `buildTestCommand` from 4,096 to 262,144 characters (`LONG_TEXT`), fails
+ * incompatible version 1 checkpoints with `failed_precondition`
+ * (`core.pullRequest.splitMap.incompatibleCheckpoint`) instead of answering
+ * null, and propagates unexpected filesystem read failures instead of
+ * answering null. Advertised both as `version: 2` on the definition/manifest
+ * and in `capabilities.schemaRevisions` at `core.runtime.initialize` so
+ * desktop routes refuse older attached daemons without fallback.
+ */
 export const CORE_PULL_REQUEST_SPLIT_MAP_OPERATION_VERSION = 2;
 
+/** Handshake/manifest revision map advertised by the split-map daemon module. */
 export const CORE_PULL_REQUEST_SPLIT_MAP_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
 > = {
@@ -32,6 +59,7 @@ export const CORE_PULL_REQUEST_SPLIT_MAP_SCHEMA_REVISIONS: Readonly<
     CORE_PULL_REQUEST_SPLIT_MAP_OPERATION_VERSION,
 };
 
+/** Operation-specific error codes for `core.pullRequest.splitMap.*`. */
 export const CORE_PULL_REQUEST_SPLIT_MAP_ERROR_CODES = {
   incompatibleCheckpoint: 'core.pullRequest.splitMap.incompatibleCheckpoint',
   unavailable: 'core.pullRequest.splitMap.unavailable',
@@ -118,6 +146,14 @@ export type CorePullRequestSplitMapReadParams = z.output<
   typeof CorePullRequestSplitMapReadParamsSchema
 >;
 
+/**
+ * `map` is null when the worktree has no split map, or its file is missing,
+ * not a regular file, unparseable JSON, or not a version 1 legacy map file.
+ * An existing version 1 checkpoint that violates the closed schema or exceeds
+ * the file size bound fails with `failed_precondition`
+ * (`core.pullRequest.splitMap.incompatibleCheckpoint`) rather than reading as
+ * null.
+ */
 export const CorePullRequestSplitMapReadResultSchema = z.strictObject({
   map: CorePullRequestSplitMapSchema.nullable(),
 });
@@ -158,6 +194,7 @@ export type CorePullRequestSplitMapDeleteResult = z.output<
   typeof CorePullRequestSplitMapDeleteResultSchema
 >;
 
+/** Operation error schema: incompatible checkpoints fail distinctly. */
 const SPLIT_MAP_ERROR_SCHEMA = CanopyErrorPayloadSchema.extend({
   code: z
     .enum([CORE_PULL_REQUEST_SPLIT_MAP_ERROR_CODES.incompatibleCheckpoint])

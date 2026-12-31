@@ -7,10 +7,37 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { isEgressGuardedBuild } from '@/lib/local-only-build';
 import { useObservabilityStore } from '@/stores/observabilityStore';
 
+/**
+ * Keeps the plan usage behind the composer's usage ring current without the
+ * popover: a provider's usage is re-read shortly after a chat turn on it
+ * finishes, when the window regains focus, and every few minutes while the
+ * window is focused. Only providers a mounted ring shows are watched.
+ *
+ * A turn's end comes from the ring's own composer (its chat stops running),
+ * and from audit entries when this window receives them: main delivers
+ * entries only to a window with an audit or usage page open
+ * (`useObservabilityEntriesInterest`), so the composer is the signal every
+ * window has.
+ *
+ * Every read goes through the same `refreshUsage` call the popover makes, so
+ * main still shares one provider request across every chat and window (its
+ * Claude gate answers from a read under 30 seconds old). This window adds
+ * its own floor on top: at most one request per provider per
+ * {@link AUTO_REFRESH_MIN_INTERVAL_MS}, shared with the popover's
+ * refresh-on-open.
+ */
+
+/** The fewest milliseconds between two reads of one provider from this window. */
 export const AUTO_REFRESH_MIN_INTERVAL_MS = 30_000;
+/** While the window is focused and visible, a read this often. */
 const AUTO_REFRESH_TICK_MS = 5 * 60_000;
+/**
+ * How long after a turn finishes before reading, so turns that end close
+ * together (a queue, several chats) share one read.
+ */
 const TURN_END_DELAY_MS = 4_000;
 
+/** The chat turns whose end can move a plan's limits. */
 const CHAT_EVENT_TYPES: ReadonlySet<AgentAuditEntry['eventType']> = new Set([
   'worktree_chat',
   'standalone_chat',
@@ -24,6 +51,10 @@ const turnTimers = new Map<AgentProviderType, number>();
 const pendingTurns = new Map<AgentProviderType, number>();
 let stopListening: (() => void) | null = null;
 
+/**
+ * Asks main for a provider's current usage unless this window asked within
+ * {@link AUTO_REFRESH_MIN_INTERVAL_MS}. Returns whether it asked.
+ */
 export function requestProviderUsageRefresh(
   provider: AgentProviderType,
 ): boolean {
@@ -33,10 +64,14 @@ export function requestProviderUsageRefresh(
     return false;
   }
   lastRequestedAt.set(provider, now);
+  // The popover shows a failed read through the provider's error state;
+  // the failure is still recorded.
   void useObservabilityStore
     .getState()
     .refreshProviderUsageDetails(provider)
     .then((usage): void => {
+      // Main measures freshness from successful completion, not request start.
+      // Using receipt time also covers reads joined through the store.
       lastCompletedAt.set(provider, Date.now());
       const turnEndedAt = pendingTurns.get(provider);
       if (turnEndedAt === undefined) return;
@@ -56,6 +91,8 @@ export function requestProviderUsageRefresh(
         if (timer !== undefined) window.clearTimeout(timer);
         turnTimers.delete(provider);
       } else if (watched.has(provider)) {
+        // A cached pre-turn result (including another window's in-flight
+        // read) has not satisfied this turn. Keep its refresh pending.
         scheduleAfterTurn(provider, turnEndedAt);
       }
     })
@@ -87,6 +124,9 @@ function scheduleAfterTurn(
   pendingTurns.set(provider, turnEndedAt);
   const pending = turnTimers.get(provider);
   if (pending !== undefined) window.clearTimeout(pending);
+  // A turn's end is a real change: a read the floor would refuse waits for
+  // it instead of being dropped (a focus read just before would otherwise
+  // hide the turn until the next tick).
   const last = lastRefreshAt(provider);
   const floorLeft =
     last === undefined ? 0 : last + AUTO_REFRESH_MIN_INTERVAL_MS - Date.now();
@@ -106,6 +146,7 @@ function scheduleAfterTurn(
 }
 
 function startListening(): () => void {
+  // Turns that finish from now on: entries already finished are history.
   const finished = new Set(
     useObservabilityStore
       .getState()
@@ -151,10 +192,19 @@ function startListening(): () => void {
   };
 }
 
+/**
+ * Watches `provider`'s plan usage while the calling ring is mounted (see the
+ * module comment); `undefined` watches nothing. `turnActive` is the ring's
+ * own chat running a turn: when it stops, the provider is read shortly after.
+ */
 export function useProviderUsageAutoRefresh(
   provider: AgentProviderType | undefined,
   turnActive = false,
 ): void {
+  // A local-only or self-host build (docs/local-only-build.md) reads usage
+  // only when the person opens a surface that shows it
+  // (useUsageRefreshOnOpen), never on a timer, on focus or after a turn:
+  // main's matching policy id is `usage.anthropic-poll` (on-demand in both).
   const watchedProvider = isEgressGuardedBuild() ? undefined : provider;
   const wasActive = useRef(turnActive);
   useEffect(() => {
@@ -184,4 +234,10 @@ export function useProviderUsageAutoRefresh(
       }
     };
   }, [watchedProvider]);
+}
+
+/** Forgets every provider's last request (tests start from a clean slate). */
+export function resetUsageAutoRefresh(): void {
+  lastRequestedAt.clear();
+  lastCompletedAt.clear();
 }

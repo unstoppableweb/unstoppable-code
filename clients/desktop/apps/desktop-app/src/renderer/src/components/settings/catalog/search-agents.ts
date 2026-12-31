@@ -1,7 +1,15 @@
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import type { DesktopSettingsSearchEntry } from './types';
 
+/**
+ * Search entries for the providers, models, permissions, personalization,
+ * memory tabs. `scrollTo` names the row's control (or the row, for a card or a
+ * list) on the tab. Rows that show only in some states (a provider not
+ * released yet, flagged Claude modes, Learn from chats, the proxy before
+ * Labs turns it on) open the tab at its top when their control is not there.
+ */
 export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
+  // Providers
   {
     id: 'agents-provider-claude',
     label: 'Claude',
@@ -163,6 +171,7 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     scrollTo: 'settings-account-proxy-section',
     shown: (facts) => facts.providers.accountProxy,
   },
+  // Models
   {
     id: 'agents-default-model',
     label: 'Default model',
@@ -239,6 +248,7 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     keywords: 'Per-task models workflow monitor model pipeline advisor',
     scrollTo: 'settings-models-workflow-monitor-select',
   },
+  // Permissions
   {
     id: 'permissions-default-mode',
     label: 'Default permission mode',
@@ -276,6 +286,7 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     keywords: 'add rule allow deny project approvals',
     scrollTo: 'approval-project-rules-table',
   },
+  // Personalization
   {
     id: 'agents-instructions-chats',
     label: 'Chats',
@@ -316,6 +327,7 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     label: 'Learn from chats',
     tabId: 'memory',
     keywords: 'Memory learning idle transcripts',
+    // Shown while local memory is on: land on that switch.
     scrollTo: 'local-memory-enabled-toggle',
     shown: (facts) => facts.learnFromChats,
   },
@@ -332,6 +344,7 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     label: 'Memories for every project',
     tabId: 'memory',
     keywords: 'Memory sync user scope',
+    // Shown while sync is on: land on that switch.
     scrollTo: 'memory-sync-enabled-toggle',
     shown: (facts) => facts.memorySync,
   },
@@ -340,6 +353,7 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     label: 'Consolidate in the cloud',
     tabId: 'memory',
     keywords: 'Memory sync server consolidation',
+    // Shown while sync is on: land on that switch.
     scrollTo: 'memory-sync-enabled-toggle',
     shown: (facts) => facts.memorySync,
   },

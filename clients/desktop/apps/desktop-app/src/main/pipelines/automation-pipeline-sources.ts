@@ -19,6 +19,18 @@ import { listPipelinePackageInstalls } from './pipeline-package-install-store';
 import * as localPipelineService from './pipeline-service';
 import { discoverProjectPipelines } from './project-pipeline-discovery';
 
+/**
+ * Host-side inputs for an automation share's packaged pipelines: which
+ * pipelines a prompt or dependency list may name, the asset directories the
+ * packaged ones declare, and the asset blockers the analyzer leaves to the
+ * host. Electron-main compatibility path for `core.initiatedWork` packaging.
+ */
+
+/**
+ * Every user pipeline, plus the project pipelines of `repoPath` when the
+ * share has a worktree. A pipeline with its own installed capability package
+ * is listed with `hasInstalledPackage`, so naming it blocks the share.
+ */
 export async function buildAutomationPipelineInventory(input: {
   repoPath?: string;
 }): Promise<AutomationPipelineInventoryEntry[]> {
@@ -51,6 +63,8 @@ export async function buildAutomationPipelineInventory(input: {
     try {
       projectPipelines = await discoverProjectPipelines(input.repoPath);
     } catch (error) {
+      // Project pipelines are optional here: a requested one that can't be
+      // listed is reported by the analysis as a missing dependency.
       logMainProcessWarn(
         '[pipeline-packages] could not list project pipelines for an automation share',
         error,
@@ -76,12 +90,18 @@ export async function buildAutomationPipelineInventory(input: {
   return inventory;
 }
 
+/** A pipeline an automation share packages, as parsed for its assets. */
 export interface PackagedAutomationPipeline {
   key: string;
   name: string;
   pipeline: Pipeline;
 }
 
+/**
+ * The asset directories a packaged pipeline declares, with `~` expanded
+ * against `homedir`. A malformed declaration is a blocker rather than a
+ * silently dropped asset.
+ */
 export function packagedPipelineFileAssets(
   packaged: PackagedAutomationPipeline,
   homedir: string,
@@ -122,6 +142,7 @@ export function packagedPipelineFileAssets(
   };
 }
 
+/** Assets are kept to Team and Organization shares in v1. */
 export function publicAudienceAssetsBlockers(
   audience: 'private' | 'team' | 'organization' | 'public' | undefined,
   packaged: readonly PackagedAutomationPipeline[],
@@ -140,6 +161,7 @@ export function publicAudienceAssetsBlockers(
     }));
 }
 
+/** The directory children of a stored or project pipeline resolve from. */
 export function pipelineFileDir(
   filePath: string | undefined,
 ): string | undefined {

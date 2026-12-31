@@ -1,5 +1,6 @@
 'use client';
 
+import { SidebarModeToggleFrame } from '@canopy/ui-shared/components';
 import type { JSX } from 'react';
 import type { CanopyCapabilities } from '@canopy/app-core';
 import { useSidebarActivityModeStore } from '@canopy/app-state';
@@ -21,6 +22,12 @@ export interface SidebarActivityModeToggleProps {
   readonly className?: string;
 }
 
+/**
+ * The bell that turns Activity on and off. Renders nothing unless the
+ * capability and a host are both present. Each host places exactly one:
+ * beside the context switcher when present, otherwise in the desktop
+ * titlebar or Portal sidebar header.
+ */
 export function SidebarActivityModeToggle({
   host,
   capabilities,
@@ -31,8 +38,9 @@ export function SidebarActivityModeToggle({
   const toggle = useSidebarActivityModeStore((state) => state.toggle);
   if (host === undefined || capabilities.sidebarActivityMode !== true)
     return null;
+  // The pressed surface sits on a wrapper: the button owns its own ink.
   return (
-    <span className={`inline-flex ${className ?? ''}`}>
+    <SidebarModeToggleFrame active={active} className={className}>
       <TitlebarIconButton
         icon={BellIcon}
         aria-label="Activity"
@@ -40,9 +48,12 @@ export function SidebarActivityModeToggle({
         foreground={foreground}
         data-testid="sidebar-activity-toggle"
         onClick={(): void =>
-          toggle(prepareSidebarActivityLoader(host), host.sessionKey)
+          toggle(
+            prepareSidebarActivityLoader(host, capabilities),
+            host.sessionKey,
+          )
         }
       />
-    </span>
+    </SidebarModeToggleFrame>
   );
 }

@@ -22,6 +22,11 @@ export interface AutomationRunsSectionProps {
   readonly automations: AutomationsPageBodyApi;
 }
 
+/**
+ * An automation's Runs section (CAN-4072): the Workflows Runs feed narrowed to
+ * this automation's runs, as a pipeline's Runs section is. Its search and
+ * filters are its own, so the Runs tab keeps what it had.
+ */
 export function AutomationRunsSection({
   activity,
   automations,
@@ -36,6 +41,8 @@ export function AutomationRunsSection({
   const rows = useMemo(
     () =>
       runsForAutomation(feed.rows, activity.id).map((row) =>
+        // The Library is the page behind this shell, so Open in Library
+        // would only reset its filters.
         row.actions.includes('open-library')
           ? {
               ...row,
@@ -53,7 +60,11 @@ export function AutomationRunsSection({
   );
   const rowActions = useWorkflowRunRowActions(feed);
 
+  // The hot window is shared by every automation, so a busy one can push
+  // this one's runs out of it. Read its own history once on open.
   const { hasMore, loadMore } = feed;
+  // Keep this in render state: a ref updated by this effect would make the
+  // focus effect see a started request alongside the old idle feed flags.
   const [historyRequested, setHistoryRequested] = useState(false);
   useEffect(() => {
     if (historyRequested || !hasMore) return;
@@ -61,6 +72,7 @@ export function AutomationRunsSection({
     loadMore();
   }, [hasMore, historyRequested, loadMore]);
 
+  // A chat's run tile asks for one run; it is selected once listed.
   const focusRunId = useRequestedAutomationRun(
     (activityId) => activityId === activity.id,
   )?.runId;
@@ -95,6 +107,7 @@ export function AutomationRunsSection({
       {rowActions.actionFeedback}
       <WorkflowRunsList
         rows={rows}
+        // Until its history is read, an empty list says nothing yet.
         loading={feed.loading || feed.loadingMore}
         query={query}
         onQueryChange={setQuery}
@@ -110,6 +123,7 @@ export function AutomationRunsSection({
         highlightKey={highlightedKey}
         emptyState={
           <p className="text-s fg-tertiary" data-testid="workflow-edit-no-runs">
+            {/* Older pages may still hold this automation's runs. */}
             {hasMore ? 'No recent runs' : 'No runs yet'}
           </p>
         }

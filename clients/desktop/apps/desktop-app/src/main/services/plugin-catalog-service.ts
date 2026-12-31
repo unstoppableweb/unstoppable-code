@@ -12,6 +12,8 @@ import {
   McpConfigStateError,
 } from '../mcp/config-repository-format';
 import {
+  REMOTE_CONTROL_MCP_TOOL_NAME_MAX_LENGTH,
+  REMOTE_CONTROL_MCP_TOOL_NAMES_MAX,
   projectRemoteControlMcpStatus,
   type RemoteControlMcpServerStatus,
 } from '@canopy/protocol/remote-control/shell';
@@ -25,20 +27,30 @@ import {
 } from '@canopy/protocol/sharing';
 import { resourceAccountSnapshot } from '../lib/resource-context';
 import { notifyDesktopInventoryChanged } from './desktop-inventory-sync-signals';
+import { SkillServiceResultError } from '../canopy-runtime/core-skill-catalog-host';
 import {
+  annotateSharedSkillInstalls,
   filterPersonalStoredSkills,
   filterStoredSkillContexts,
 } from '../skills/skill-install-context';
-import { resultByteLength } from '../remote-projection/result-budget';
+import {
+  resultByteLength,
+  truncateBodyToBytes,
+} from '../remote-projection/result-budget';
 import type {
+  RemoteControlCatalogMarkdownContent,
   RemoteControlCollectionsListResult,
   RemoteControlMarketplacePluginMcpServer,
   RemoteControlMarketplacePluginSkill,
   RemoteControlMarketplacePluginRow,
   RemoteControlMarketplaceProviderStatusRow,
   RemoteControlMarketplaceRow,
+  RemoteControlMcpGetServerResult,
   RemoteControlMcpListServersResult,
   RemoteControlMcpServerRow,
+  RemoteControlMcpServerConfigDetail,
+  RemoteControlMcpCuratedMetadata,
+  RemoteControlMcpServerDetail,
   RemoteControlPluginCatalog,
   RemoteControlPluginCatalogCollection,
   RemoteControlPluginCatalogMcpServer,
@@ -47,7 +59,11 @@ import type {
   RemoteControlPluginsListMarketplacesResult,
   RemoteControlSkillsListResult,
 } from '@canopy/desktop-shared/types';
-import { REMOTE_CONTROL_CATALOG_RESULT_MAX_BYTES } from '@canopy/desktop-shared/types';
+import {
+  DEFAULT_MCP_HTTP_AUTH_HANDLER,
+  REMOTE_CONTROL_CATALOG_CONTENT_MAX_BYTES,
+  REMOTE_CONTROL_CATALOG_RESULT_MAX_BYTES,
+} from '@canopy/desktop-shared/types';
 import type {
   MarketplaceInfo,
   MarketplaceProviderStatus,
@@ -64,7 +80,14 @@ import { parseGitHubRepo } from '@canopy/desktop-shared/lib/github-repo';
 import { assertSafeExternalPluginCloneUrl } from '../plugins/external-plugin-url';
 import type {
   AccountMcpConnection,
+  McpHttpAuthHandler,
+  McpServerConfigView,
+  McpServerCuratedMetadata,
+  McpServerDefinitionView,
+  McpServerFileView,
   McpServerStatusEntry,
+  McpServerToolsCacheEntry,
+  McpServersIndexFile,
 } from '@canopy/execution-engine/types/mcp-servers';
 import { isCustomAccountMcpServerKey } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
@@ -76,7 +99,24 @@ import {
 import { loadSkills } from '../skills/skill-service';
 import { normalizeInstalledAt } from '@canopy/protocol/installed-items';
 import { loadMarketplaces } from '../plugins/plugin-service';
-import { readMcpServerIndexStrict } from '../lib/daemon-mcp-server-route';
+import {
+  readMcpServerIndexFromDaemon,
+  readMcpServerIndexStrict,
+  readMcpServerToolsFromDaemon,
+  readMcpServerViewFromDaemon,
+  type McpServerCallOptions,
+} from '../lib/daemon-mcp-server-route';
+import {
+  lookupMcpAccountIndexEntry,
+  mcpAccountRoutingFields,
+  type McpAccountIndexLookup,
+} from '../mcp/account-routing';
+import { readPreferencesFile } from '../lib/preferences-store';
+import { getMcpHttpAuthDefault } from '@canopy/execution-engine/lib/mcp-http-auth';
+import {
+  isStoredSecretValue,
+  type SecretValueInput,
+} from '@canopy/execution-engine/types/stored-secrets';
 import {
   offeredPluginHarnesses,
   pluginInfoHarnessRows,
@@ -85,6 +125,22 @@ import {
 import { pluginNeedsInstall } from '@canopy/ui-shared/lib/plugin-install-status';
 import { getAntigravityModelEntries } from '@canopy/execution-engine/model-catalog';
 
+/**
+ * Reads the desktop's CACHED local plugin inventory and reduces it to the
+ * browser-safe {@link RemoteControlPluginCatalog} the portal plugins selector renders
+ * (CAN-1219). Mirrors `listEditorSlashCommands`: it only reads already-persisted
+ * inventory (`readCollectionIndex` / `loadSkills` / cached `loadMarketplaces` /
+ * the daemon's MCP index) and never triggers a marketplace network refresh, so it is
+ * cheap enough to answer a `portal.chat.list_plugin_catalog` request on demand.
+ *
+ * Skills and plugins are best-effort: a failure in one of those readers
+ * yields an empty list for it, so a partial inventory still lets the browser
+ * render the sections that did load. A Collection index that can't be read
+ * rejects the whole catalog instead, so the picker shows its load error
+ * rather than a list that silently lacks collections (CAN-7473). So does a
+ * device MCP index the daemon can't read (CAN-10371): it fails, never lists
+ * empty.
+ */
 export async function buildPluginCatalog(): Promise<RemoteControlPluginCatalog> {
   const [collections, plugins, mcpServers] = await Promise.all([
     listCatalogCollections(),
@@ -99,6 +155,11 @@ export async function buildPluginCatalog(): Promise<RemoteControlPluginCatalog> 
   };
 }
 
+/**
+ * The settings picker tolerates unavailable skills, plugins and hosted
+ * accounts. The daemon reads the device index and suppresses hosted rows
+ * for every device server, including those with no enabled configs.
+ */
 export async function readAdvisorInventoryFacts(): Promise<{
   skills: RemoteControlPluginCatalogSkill[];
   plugins: RemoteControlPluginCatalogPlugin[];
@@ -112,11 +173,18 @@ export async function readAdvisorInventoryFacts(): Promise<{
   return { skills, plugins, accountMcpServers };
 }
 
+/** The core read of the catalog: collections are null when they can't be read. */
 export type CachedPluginCatalog = Omit<
   RemoteControlPluginCatalog,
   'collections'
 > & { collections: RemoteControlPluginCatalogCollection[] | null };
 
+/**
+ * The picker catalog for core reads (CAN-4123): the same lists as
+ * buildPluginCatalog, with plugins read from the cache only. Never refreshes
+ * providers and never seeds curated defaults. A Collection index that can't
+ * be read gives null collections, never an empty list (CAN-4170).
+ */
 export async function buildCachedPluginCatalog(): Promise<CachedPluginCatalog> {
   const [collections, plugins, mcpServers] = await Promise.all([
     listCatalogCollections().catch(() => null),
@@ -149,6 +217,7 @@ async function readCatalogSkills(): Promise<RemoteControlPluginCatalogSkill[]> {
   return readCatalogSkillsStrict().catch(() => []);
 }
 
+/** The installed skills, or a throw when they can't be read (CAN-9911 T05). */
 async function readCatalogSkillsStrict(): Promise<
   RemoteControlPluginCatalogSkill[]
 > {
@@ -187,6 +256,11 @@ async function readCatalogPlugins(): Promise<
           name: plugin.name,
           description: plugin.description ?? '',
           marketplaceName: marketplace.name,
+          // Mirror the desktop chat Plugins-modal selectability rule
+          // (`pluginSelectorScope.ts` → `getUnsupportedReason`), which gates on
+          // provider support only. `codexCompatDisabled` gates real
+          // invocability elsewhere but is intentionally NOT applied here so the
+          // portal picker stays visually consistent with the desktop picker.
           claudeSupported: plugin.providerSupport.claude === 'native',
           codexSupported: plugin.providerSupport.codex !== 'none',
         });
@@ -204,6 +278,7 @@ async function readCachedCatalogPlugins(): Promise<
   return readCachedCatalogPluginsStrict().catch(() => []);
 }
 
+/** The cached plugin rows, or a throw when the cache can't be read (CAN-9911 T05). */
 async function readCachedCatalogPluginsStrict(): Promise<
   RemoteControlPluginCatalogPlugin[]
 > {
@@ -224,6 +299,11 @@ async function readCachedCatalogPluginsStrict(): Promise<
         name: plugin.name,
         description: plugin.description ?? '',
         marketplaceName: marketplace.name,
+        // Mirror the desktop chat Plugins-modal selectability rule
+        // (`pluginSelectorScope.ts` → `getUnsupportedReason`), which gates on
+        // provider support only. `codexCompatDisabled` gates real
+        // invocability elsewhere but is intentionally NOT applied here so the
+        // portal picker stays visually consistent with the desktop picker.
         claudeSupported: plugin.providerSupport.claude === 'native',
         codexSupported: plugin.providerSupport.codex !== 'none',
       });
@@ -232,17 +312,31 @@ async function readCachedCatalogPluginsStrict(): Promise<
   return rows;
 }
 
-const CATALOG_STRICT_ACCOUNT_WAIT_MS = 10_000;
+/**
+ * How long the strict account read waits for the cloud: under core-daemon's
+ * 15 s main-facts deadline, so a slow list refuses the read in main first.
+ */
+export const CATALOG_STRICT_ACCOUNT_WAIT_MS = 10_000;
 
+/** Cloud refusals that mean "this person has no account connections here". */
 const NO_ACCOUNT_CONNECTIONS: ReadonlySet<string> = new Set([
   'cloud-not-configured',
   'missing-api-key',
   'unsupported-capability',
 ]);
 
-async function readAccountMcpConnectionsStrict(): Promise<
-  AccountMcpConnection[]
-> {
+/**
+ * The account's MCP connections, strictly (CAN-9911 T05): none when hosted
+ * features are off, the person is signed out or the cloud has no account
+ * connections; any other error, or no answer within `waitMs`, throws, so a
+ * fail-closed read never stands in device rows for a list it couldn't read.
+ * A credential store that can't be read is such an error, not a sign-out:
+ * the list keeps its storage error, so only a stored-but-absent key reads as
+ * `missing-api-key`.
+ */
+async function readAccountMcpConnectionsStrict(
+  waitMs: number,
+): Promise<AccountMcpConnection[]> {
   const { accountMcpConnectionsAvailable } =
     await import('../mcp/account-catalog');
   if (!accountMcpConnectionsAvailable()) return [];
@@ -257,7 +351,7 @@ async function readAccountMcpConnectionsStrict(): Promise<
         timer = setTimeout(
           () =>
             reject(new Error('The account MCP connections did not answer.')),
-          CATALOG_STRICT_ACCOUNT_WAIT_MS,
+          waitMs,
         );
         timer.unref?.();
       }),
@@ -274,7 +368,17 @@ async function readAccountMcpConnectionsStrict(): Promise<
   }
 }
 
-export async function readCatalogMainSnapshotRows(): Promise<{
+/**
+ * What core-daemon's catalog snapshot reads from Electron main (CAN-9911 T05,
+ * interim): the installed skills, the cached plugin rows with the bundled
+ * plugin overlay, and one row per hosted account the device lists no server
+ * for. Every list is read strictly: one that can't be read, account
+ * connections included, throws, and the daemon's read is refused. The
+ * picker's lenient account read (device rows stand) is unchanged elsewhere.
+ */
+export async function readCatalogMainSnapshotRows(
+  options: { accountWaitMs?: number } = {},
+): Promise<{
   skills: RemoteControlPluginCatalogSkill[];
   plugins: RemoteControlPluginCatalogPlugin[];
   accountMcpServers: RemoteControlPluginCatalogMcpServer[];
@@ -283,7 +387,9 @@ export async function readCatalogMainSnapshotRows(): Promise<{
     readCatalogSkillsStrict(),
     readCachedCatalogPluginsStrict(),
     readCatalogDeviceMcpServers(),
-    readAccountMcpConnectionsStrict(),
+    readAccountMcpConnectionsStrict(
+      options.accountWaitMs ?? CATALOG_STRICT_ACCOUNT_WAIT_MS,
+    ),
   ]);
   return {
     skills,
@@ -296,6 +402,19 @@ export async function readCatalogMainSnapshotRows(): Promise<{
   };
 }
 
+// ---------------------------------------------------------------------------
+// Portal Plugins-section browse builders (design:
+// docs/planning/2026-08-27-portal-plugins-section/design.md, PR 3).
+//
+// Read-only projections over the SAME cached inventory the picker catalog
+// above reads. Every function here must stay refresh-free: no CLI execution,
+// no marketplace network refresh, no MCP health checks or OAuth flows. The
+// marketplace readers therefore go through `loadMarketplacesCacheOnly()`
+// (never `loadMarketplaces()`, whose cache-miss path falls through to a full
+// provider refresh).
+// ---------------------------------------------------------------------------
+
+/** Error with a stable portal failure code for `failServiceError` routing. */
 function codedError(
   code:
     | 'not_found'
@@ -309,10 +428,25 @@ function codedError(
   return Object.assign(new Error(message), { code });
 }
 
+function truncateBody(body: string): { body: string; truncated: boolean } {
+  return truncateBodyToBytes(body, REMOTE_CONTROL_CATALOG_CONTENT_MAX_BYTES);
+}
+
 function withinResultBudget(result: unknown): boolean {
   return resultByteLength(result) <= REMOTE_CONTROL_CATALOG_RESULT_MAX_BYTES;
 }
 
+/**
+ * UNIVERSAL byte-budget enforcement point for every portal catalog command
+ * result. Measures the FINAL SERIALIZED form (`JSON.stringify` UTF-8 bytes —
+ * so JSON escaping expansion of control characters is accounted for) against
+ * {@link REMOTE_CONTROL_CATALOG_RESULT_MAX_BYTES} and, while over budget, applies the
+ * command-specific degradation ladder in order (each step returns a smaller
+ * result; steps loop internally where iterative shrinking is needed). If the
+ * ladder is exhausted and even the minimal envelope exceeds the budget, this
+ * THROWS so the adapter fails the command with `execution_failed` instead of
+ * emitting an undeliverable >1 MiB portal event.
+ */
 function enforceRemoteControlResultBudget<TResult>(
   result: TResult,
   ladder: Array<(current: TResult) => TResult>,
@@ -331,6 +465,37 @@ function enforceRemoteControlResultBudget<TResult>(
   return current;
 }
 
+/**
+ * Degradation-ladder step: iteratively HALVE a markdown body (by its UTF-8
+ * byte length, cutting on code-point boundaries) until the SERIALIZED result
+ * fits the budget or the body is empty. Halving by serialized measurement is
+ * what makes control-character-heavy bodies safe: a body at the per-body byte
+ * cap can still serialize to several times its raw size through JSON escaping.
+ */
+function halveBodyToBudget<TResult>(
+  result: TResult,
+  getBody: (current: TResult) => string,
+  withBody: (current: TResult, body: string) => TResult,
+): TResult {
+  let current = result;
+  let targetBytes = Buffer.byteLength(getBody(result), 'utf8');
+  while (!withinResultBudget(current) && targetBytes > 0) {
+    targetBytes = Math.floor(targetBytes / 2);
+    current = withBody(
+      result,
+      truncateBodyToBytes(getBody(result), targetBytes).body,
+    );
+  }
+  return current;
+}
+
+/**
+ * Degradation-ladder step: binary-search the longest prefix of `items` whose
+ * built result fits the budget (down to and including the empty list, whose
+ * minimal envelope is then re-checked — and thrown on — by
+ * {@link enforceRemoteControlResultBudget}). Deterministic: the same inventory
+ * always yields the same prefix.
+ */
 function cutListToFit<TItem, TResult>(
   items: TItem[],
   build: (items: TItem[], truncated: boolean) => TResult,
@@ -348,6 +513,10 @@ function cutListToFit<TItem, TResult>(
   return build(items.slice(0, low), true);
 }
 
+/**
+ * Final size guard for list-shaped results: route the complete result through
+ * {@link enforceRemoteControlResultBudget} with a single prefix-cut ladder step.
+ */
 function fitListToResultBudget<TItem, TResult>(
   items: TItem[],
   build: (items: TItem[], truncated: boolean) => TResult,
@@ -370,21 +539,25 @@ function toProviderStatusRow(
   };
 }
 
+/** The shared resolver, naming plugin targets as the share dialogs do. */
 function createMarketplaceShareResolver(
   marketplaces: readonly MarketplaceInfo[],
 ): MarketplaceShareResolver {
   return createSharedMarketplaceShareResolver(marketplaces, pluginDisplayName);
 }
 
+/** The harnesses this desktop offers, as its plugin page lists them. */
 function offeredHarnesses(): PluginHarnessId[] {
   return offeredPluginHarnesses({
     cursor: true,
     copilot: true,
     opencode: true,
+    // Labs: offered only where Google models were discovered.
     antigravity: getAntigravityModelEntries().length > 0,
   });
 }
 
+/** Whether the marketplace row is installed, as the Plugins page shows it. */
 export function isPluginInstalled(plugin: PluginInfo): boolean {
   return (
     plugin.parked === true ||
@@ -398,11 +571,20 @@ function toPluginRow(
   plugin: PluginInfo,
   marketplace?: MarketplaceInfo,
   shareResolver?: MarketplaceShareResolver,
+  /** Send the harness rows Customize's tiles read. */
   withHarnessRows = false,
+  /**
+   * The record keys of every plugin in the list being sent: the companion
+   * links that name one of them go with the harness rows.
+   */
   listedPluginKeys?: ReadonlySet<string>,
 ): RemoteControlMarketplacePluginRow {
   const installed = isPluginInstalled(plugin);
   const logoUrl = sanitizeRemoteControlArtworkUrl(plugin.logoUrl);
+  // The one serializer of saved companion links (CAN-9832): record keys
+  // only, the list the desktop's own Works with reads (`companionLinkKeys`),
+  // and only keys naming a plugin this list sends, so a removed
+  // marketplace's id never leaves the device through a link.
   const companionKeys =
     withHarnessRows && listedPluginKeys !== undefined
       ? companionLinkKeys(plugin.harnessInstalls?.companions).filter((key) =>
@@ -413,13 +595,21 @@ function toPluginRow(
     harnessCompatibility: parseHarnessCompatibility(
       plugin.harnessCompatibility,
     ),
+    // Customize's tile chips and Works with table read these one way.
+    // A listing not fetched yet isn't installed for any harness.
     ...(withHarnessRows
       ? {
           ...(plugin.parked === true ? { parked: true } : {}),
+          // Each row's fixed install state only. A note or failure detail
+          // can carry a harness's raw diagnostic (local paths, the account
+          // name), and this projection leaves the device for the Portal and
+          // inventory sync; CAN-9832 adds a fixed failure label.
           harnessRows: pluginInfoHarnessRows(
             plugin,
             offeredHarnesses(),
             true,
+            // Cached listing content isn't an install: only an install
+            // status or a recorded install makes a harness Installed.
             false,
             pluginNeedsInstall(plugin),
             parseHarnessCompatibility(plugin.harnessCompatibility),
@@ -449,11 +639,23 @@ function toPluginRow(
     ...(plugin.recommended !== undefined
       ? { recommended: plugin.recommended }
       : {}),
+    // The desktop decides shareability (CAN-2829) so the browser shows the
+    // same Share affordances the desktop Marketplace shows.
     ...shareFields(plugin, marketplace, shareResolver),
+    // CAN-3653: provenance the browser needs to join a plugin to the MCP
+    // server it bundles and to name the plugin's publisher.
     ...provenanceFields(plugin, installed, marketplace),
   };
 }
 
+/**
+ * Credential-free provenance for a plugin row: the sanitized http(s) package
+ * source URL (never a `file:` host path), the bundled MCP servers, and the
+ * bundled skills. Command servers cross without `command`, `args`, or env; an
+ * http server whose URL does not sanitize is dropped. Skills cross as name and
+ * description only, never their `path`, and only for an installed plugin: the
+ * browser lists them under the installed plugin alone (CAN-4844).
+ */
 function provenanceFields(
   plugin: PluginInfo,
   installed: boolean,
@@ -493,6 +695,7 @@ function provenanceFields(
   };
 }
 
+/** State and target are resolved together; legacy flags retain compatibility. */
 function shareFields(
   plugin: PluginInfo,
   marketplace: MarketplaceInfo | undefined,
@@ -528,6 +731,7 @@ function toMarketplaceRow(
     id: marketplace.id,
     name: marketplace.name,
     sourceType: marketplace.sourceType,
+    // Sanitized: source URLs can embed credentials in userinfo/query.
     sourceUrl: sanitizeRemoteControlSourceRef(marketplace.sourceUrl),
     pluginCount: marketplace.pluginCount,
     validProviders: marketplace.validProviders,
@@ -580,6 +784,11 @@ async function readCachedMarketplaces(): Promise<{
   };
 }
 
+/**
+ * The marketplaces with each plugin's one-Add record served on it (outside
+ * changes and stand-ins flagged, CAN-6817), so the harness rows sent to the
+ * Portal read the record as the desktop's own rows do.
+ */
 async function withServedHarnessInstalls(
   marketplaces: MarketplaceInfo[],
 ): Promise<MarketplaceInfo[]> {
@@ -598,11 +807,14 @@ async function withServedHarnessInstalls(
   return withPluginHarnessInstalls({ marketplaces }, served).marketplaces;
 }
 
+/** Build the `portal.plugins.list_marketplaces` result (cache-only). */
 export async function listRemoteControlMarketplaces(): Promise<RemoteControlPluginsListMarketplacesResult> {
   const cached = await readCachedMarketplaces();
   const { lastRefreshed } = cached;
   const marketplaces = await withServedHarnessInstalls(cached.marketplaces);
   const resolver = createMarketplaceShareResolver(marketplaces);
+  // The harness rows carry each harness's install state, which Portal
+  // reconciliation reads to retire an uninstall receipt (CAN-9812).
   const listedPluginKeys = new Set(
     marketplaces.flatMap((marketplace) =>
       marketplace.plugins.map((plugin) =>
@@ -625,14 +837,19 @@ export async function listRemoteControlMarketplaces(): Promise<RemoteControlPlug
     lastRefreshed,
     ...(truncated ? { truncated: true } : {}),
   });
-  const withoutRows = rows.map((row): RemoteControlMarketplaceRow => ({
-    ...row,
-    plugins: row.plugins.map((plugin) => ({
-      ...plugin,
-      harnessRows: undefined,
-      companionKeys: undefined,
-    })),
-  }));
+  // The harness rows and companion links are the first thing to go, before
+  // any marketplace, and they go together: a list that keeps some plugins'
+  // links but drops others' would mark copies the desktop doesn't.
+  const withoutRows = rows.map(
+    (row): RemoteControlMarketplaceRow => ({
+      ...row,
+      plugins: row.plugins.map((plugin) => ({
+        ...plugin,
+        harnessRows: undefined,
+        companionKeys: undefined,
+      })),
+    }),
+  );
   return enforceRemoteControlResultBudget(build(rows, false), [
     (): RemoteControlPluginsListMarketplacesResult => build(withoutRows, false),
     (): RemoteControlPluginsListMarketplacesResult =>
@@ -679,6 +896,58 @@ async function findCachedPlugin(
   };
 }
 
+/**
+ * Final size guard for markdown content results, measured on the SERIALIZED
+ * form (JSON escaping can expand a byte-capped body several-fold): halve the
+ * body until the envelope fits, then drop pathological frontmatter (and
+ * re-shrink in case both were oversized).
+ */
+function fitMarkdownContentToBudget(
+  content: RemoteControlCatalogMarkdownContent,
+): RemoteControlCatalogMarkdownContent {
+  return enforceRemoteControlResultBudget(content, [
+    (current): RemoteControlCatalogMarkdownContent => {
+      const seeded: RemoteControlCatalogMarkdownContent = {
+        ...current,
+        truncated: true,
+      };
+      return halveBodyToBudget(
+        seeded,
+        (result): string => result.body,
+        (result, body): RemoteControlCatalogMarkdownContent => ({
+          ...result,
+          body,
+        }),
+      );
+    },
+    (current): RemoteControlCatalogMarkdownContent => ({
+      frontmatter: {},
+      body: current.body,
+      truncated: true,
+    }),
+    (current): RemoteControlCatalogMarkdownContent =>
+      halveBodyToBudget(
+        current,
+        (result): string => result.body,
+        (result, body): RemoteControlCatalogMarkdownContent => ({
+          ...result,
+          body,
+        }),
+      ),
+  ]);
+}
+
+/**
+ * Build the `portal.skills.list` result from the installed-skill inventory.
+ * A `loadSkills` failure FAILS the command (it must not collapse to an empty
+ * list): the web client renders a genuinely empty result as "no skills", so
+ * only a successful read may report one.
+ */
+/**
+ * Whether the desktop can share this installed skill. Mirrors the Skills tab's
+ * own rule exactly (built-ins are shared as snapshot copies under the sharer's
+ * account); plugin-owned and external skills stay out of the flow.
+ */
 function canShareRemoteControlSkill(skill: {
   sourceId: string;
   builtIn?: boolean;
@@ -692,6 +961,7 @@ function canShareRemoteControlSkill(skill: {
 
 async function buildRemoteControlSkillsList(
   filter: typeof filterStoredSkillContexts,
+  includeInstallOrigin = false,
 ): Promise<RemoteControlSkillsListResult> {
   const { loadSkills: loadInstalledSkills } =
     await import('../skills/skill-service');
@@ -700,6 +970,10 @@ async function buildRemoteControlSkillsList(
   if (!result.success || !result.data) {
     throw new Error(result.error || 'Failed to load installed skills.');
   }
+  // Paired-device display may read receipt names. Personal catalog sync uses
+  // this builder too and must never annotate or publish those local snapshots.
+  if (includeInstallOrigin)
+    result.data = await annotateSharedSkillInstalls(result.data);
   const identityCounts = new Map<string, number>();
   for (const skill of result.data) {
     const key = JSON.stringify([skill.sourceId, skill.name]);
@@ -736,6 +1010,9 @@ async function buildRemoteControlSkillsList(
         updateAvailable: skill.updateAvailable,
         ...(skill.builtIn !== undefined ? { builtIn: skill.builtIn } : {}),
         ...(skill.custom !== undefined ? { custom: skill.custom } : {}),
+        ...(includeInstallOrigin && skill.installedFromShare
+          ? { installedFromShare: skill.installedFromShare }
+          : {}),
       };
     }),
     (rows, truncated) => ({
@@ -745,14 +1022,67 @@ async function buildRemoteControlSkillsList(
   );
 }
 
+export async function listRemoteControlSkills(): Promise<RemoteControlSkillsListResult> {
+  return buildRemoteControlSkillsList(filterStoredSkillContexts, true);
+}
+
 export async function listPersonalRemoteControlSkills(): Promise<RemoteControlSkillsListResult> {
   return buildRemoteControlSkillsList(filterPersonalStoredSkills);
 }
 
-async function readRemoteControlMcpStatuses(): Promise<McpServerStatusEntry[]> {
+/**
+ * Build the `portal.skills.read` result. `sourceId`/`skillName` are plain
+ * identifiers (no path separators); `readSkillContent` re-validates the skill
+ * directory against the trusted skills root.
+ */
+export async function readRemoteControlSkill(
+  sourceId: string,
+  skillName: string,
+): Promise<RemoteControlCatalogMarkdownContent> {
+  requirePlainId(sourceId, 'skill source id');
+  requirePlainId(skillName, 'skill name');
+  if (/[\\/]/.test(sourceId) || /[\\/]/.test(skillName)) {
+    throw codedError(
+      'invalid_payload',
+      'Skill identifiers must not contain path separators.',
+    );
+  }
+  let content: {
+    frontmatter: Record<string, unknown>;
+    body: string;
+    truncated: boolean;
+  };
   try {
-    const { listMcpServerStatuses } = await import('../mcp/server-status-list');
-    return await listMcpServerStatuses();
+    const { readSkillContentThroughCore } =
+      await import('../canopy-runtime/skill-catalog-dispatch');
+    content = await readSkillContentThroughCore(sourceId, skillName);
+  } catch (error) {
+    if (error instanceof SkillServiceResultError)
+      throw codedError('not_found', error.message);
+    throw error;
+  }
+  const { body, truncated } = truncateBody(content.body);
+  return fitMarkdownContentToBudget({
+    frontmatter: content.frontmatter,
+    body,
+    truncated: truncated || content.truncated,
+  });
+}
+
+/**
+ * Cache-derived service read once per response, of every row or of one
+ * server's; failures leave health unavailable.
+ */
+async function readRemoteControlMcpStatuses(scope: {
+  readonly index?: McpServersIndexFile;
+  readonly serverId?: string;
+}): Promise<McpServerStatusEntry[]> {
+  try {
+    const { listMcpServerStatuses } = await import('../mcp/connection-status');
+    return await listMcpServerStatuses({
+      ...(scope.index !== undefined ? { index: scope.index } : {}),
+      ...(scope.serverId !== undefined ? { serverId: scope.serverId } : {}),
+    });
   } catch {
     return [];
   }
@@ -775,6 +1105,8 @@ function selectRemoteControlMcpStatus(
     projected?.handler === 'account' &&
     projected.lastCheckedAt === undefined
   ) {
+    // The account inventory has one cached entry per connection/configuration.
+    // Combine only configurations belonging to this exact selected identity.
     projected.configs = matches.flatMap(
       (candidate) => projectRemoteControlMcpStatus(candidate)?.configs ?? [],
     );
@@ -790,11 +1122,29 @@ function selectRemoteControlMcpStatus(
   return projected;
 }
 
+/**
+ * The date an index row stores for its copy (CAN-5239). Rows written before
+ * the index carried it, and invalid values, stay unknown: the field is absent.
+ */
 function storedCreatedAt(value: unknown): { createdAt?: string } {
   const createdAt = normalizeInstalledAt(value);
   return createdAt ? { createdAt } : {};
 }
 
+/**
+ * Build `portal.mcp.list_servers` from the persisted device index and the
+ * existing account inventory cache, plus the existing advertised provider read.
+ * Optional provider discovery gets only a short wait; it never starts OAuth.
+ *
+ * Like {@link listRemoteControlSkills}, a read or parse failure FAILS the command
+ * (it must not collapse to an empty list): the web client renders a genuinely
+ * empty result as "no servers", so only a successful read may report one. A
+ * missing index file (ENOENT) means no device servers; account-only rows can
+ * still be present. The index is read through the daemon (CAN-10371): an
+ * outage or an unusable index fails the command; an index that parses but
+ * can't be classified lists the rows that classify on their own, and rows
+ * whose server file is gone are not listed.
+ */
 export async function listRemoteControlMcpServers(): Promise<RemoteControlMcpListServersResult> {
   const index = await readMcpServerIndexStrict();
   const servers: RemoteControlMcpServerRow[] = [];
@@ -824,6 +1174,7 @@ export async function listRemoteControlMcpServers(): Promise<RemoteControlMcpLis
       ...(typeof server.accountConnectionId === 'string'
         ? { accountConnectionId: server.accountConnectionId }
         : {}),
+      // Sanitized like every portal URL; omitted when unparseable.
       ...(logoUrl !== undefined ? { logoUrl } : {}),
       ...(typeof server.curatedKey === 'string'
         ? { curatedKey: server.curatedKey }
@@ -837,6 +1188,10 @@ export async function listRemoteControlMcpServers(): Promise<RemoteControlMcpLis
       ...storedCreatedAt(server.createdAt),
     });
   }
+  // Account-only rows have no device index entry. Carry their cached auth
+  // status too, so the Portal's separately synthesized account inventory can
+  // match by canonical server/config identity. One bounded metadata read,
+  // shared with the existing account cache; never an MCP endpoint probe.
   const { loadAccountMcpRefConnections } =
     await import('../mcp/account-catalog');
   const connections = await loadAccountMcpRefConnections({
@@ -868,14 +1223,21 @@ export async function listRemoteControlMcpServers(): Promise<RemoteControlMcpLis
         enabled: config.enabled,
       })),
       accountConnectionId: connection.id,
+      // Only portable status and configuration identity cross the boundary;
+      // account route IDs, tool policy and future service fields stay private.
       status: detail.status,
       ...(connection.kind === 'CURATED'
         ? { curatedKey: connection.serverKey }
         : {}),
     });
   }
+  // Reuse the desktop's provider read without holding cached inventory behind
+  // its CLI health checks. Only completed link facts cross the boundary;
+  // CLI diagnostics, install URLs and host paths stay local.
   const providerConnectors = await readRemoteControlProviderConnectors();
-  const statuses = servers.length ? await readRemoteControlMcpStatuses() : [];
+  const statuses = servers.length
+    ? await readRemoteControlMcpStatuses({ index })
+    : [];
   const shareResolver = servers.some(
     (server) => server.curatedKey !== undefined,
   )
@@ -918,6 +1280,7 @@ interface RemoteControlProviderContext {
 
 let remoteControlProviderContext: RemoteControlProviderContext | undefined;
 
+/** Use existing observed auth boundaries; never probe or read credentials. */
 async function remoteControlProviderScope(): Promise<string> {
   const account = await resourceAccountSnapshot();
   const { peekProviderAccountIdentity } =
@@ -930,6 +1293,7 @@ async function remoteControlProviderScope(): Promise<string> {
   ]);
 }
 
+/** Preserve boundary-visible distinctions, ignoring irrelevant list ordering. */
 function remoteControlProviderProjection(
   facts: RemoteControlProviderFacts,
 ): string {
@@ -991,6 +1355,8 @@ async function readRemoteControlProviderConnectors(): Promise<RemoteControlProvi
                   })),
                 })),
               ),
+            // A rejected discovery clears held facts, rather than retaining
+            // a stale connected state. This is still an optional-read failure.
             () => {
               currentContext.facts = [];
               return settleRemoteControlProviderDiscovery(
@@ -1023,6 +1389,7 @@ async function readRemoteControlProviderConnectors(): Promise<RemoteControlProvi
       ? facts
       : [];
   } catch {
+    // An unavailable context cannot authorize retained optional facts.
     if (remoteControlProviderContext === context)
       remoteControlProviderContext = undefined;
     return [];
@@ -1031,6 +1398,7 @@ async function readRemoteControlProviderConnectors(): Promise<RemoteControlProvi
   }
 }
 
+/** Failed inventory reads cannot establish standalone MCP status for a curated entry. */
 async function cachedMarketplaceShareResolver(): Promise<MarketplaceShareResolver> {
   const cached = await readCachedMarketplaces().catch(() => ({
     marketplaces: [],
@@ -1052,11 +1420,20 @@ async function cachedMarketplaceShareResolver(): Promise<MarketplaceShareResolve
   };
 }
 
+/** Device server ids and curated catalog keys. */
 const SAFE_MCP_SERVER_ID_RE = /^[A-Za-z0-9_-]+$/;
+/** Account custom server keys, minted by the cloud as `custom:<uuid>`. */
 const CUSTOM_ACCOUNT_MCP_SERVER_ID_RE =
   /^custom:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+/** Bounds the account connection read so a slow cloud fails the command. */
 const REMOTE_CONTROL_ACCOUNT_MCP_LOOKUP_WAIT_MS = 5_000;
 
+/**
+ * Whether `serverId` has a shape `portal.mcp.*` commands accept: a plain
+ * slug (device server id or curated key) or an account custom key
+ * `custom:<uuid>`. Anything else, including path-shaped values, is refused
+ * before any file or cloud read.
+ */
 export function isRemoteControlMcpServerId(serverId: string): boolean {
   return (
     SAFE_MCP_SERVER_ID_RE.test(serverId) ||
@@ -1072,6 +1449,10 @@ function requireRemoteControlMcpServerId(serverId: string): string {
   return serverId;
 }
 
+/**
+ * The account connections serving `serverId`, default configuration first.
+ * Empty when account connections are off, unreadable, or none match.
+ */
 async function findRemoteControlAccountMcpConnections(
   serverId: string,
 ): Promise<AccountMcpConnection[]> {
@@ -1093,20 +1474,36 @@ async function findRemoteControlAccountMcpConnections(
     );
 }
 
+/** `https://<host>` for a bare upstream hostname; anything else is dropped. */
+function accountMcpUpstreamUrl(host: string | undefined): string | undefined {
+  if (typeof host !== 'string' || host.length === 0) return undefined;
+  try {
+    const parsed = new URL(`https://${host}`);
+    return parsed.host === host.toLowerCase()
+      ? sanitizeRemoteControlUrl(parsed.toString())
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * REDACTED `portal.mcp.get_server` projection of account connections. The
+ * cloud holds every credential, so only names, the upstream host, and a
+ * per-configuration signed-in flag cross the boundary.
+ */
 function toRemoteControlAccountMcpServer(
   connections: readonly AccountMcpConnection[],
-):
-  | Pick<
-      RemoteControlMcpServerRow,
-      'id' | 'name' | 'description' | 'status' | 'configs'
-    >
-  | undefined {
+): RemoteControlMcpServerDetail | undefined {
   const [primary] = connections;
   if (!primary) return undefined;
+  const url = accountMcpUpstreamUrl(primary.upstreamHost);
   return {
     id: primary.serverKey,
     name: primary.displayName,
     description: '',
+    type: 'http',
+    scope: 'account',
     status: {
       connectionStatus: connections.some(
         (connection) => connection.status === 'REAUTH_REQUIRED',
@@ -1127,14 +1524,36 @@ function toRemoteControlAccountMcpServer(
               : 'not_connected',
       })),
     },
+    // The cloud reports no timestamps for a connection; none are invented.
+    ...(url !== undefined ? { url } : {}),
     configs: connections.map((connection) => ({
       id: connection.configId,
       name: connection.configId === 'default' ? 'Default' : connection.configId,
+      description: '',
       enabled: true,
+      envVarNames: [],
+      extraArgCount: 0,
+      // Presence only; header names and values stay in the cloud.
+      extraHeaderNames: [],
+      ...(typeof connection.hasExtraHeaders === 'boolean'
+        ? { hasExtraHeaders: connection.hasExtraHeaders }
+        : {}),
+      hasAuthToken:
+        connection.status === 'CONNECTED' && connection.authMode !== 'NONE',
+      createdAt: '',
+      updatedAt: '',
     })),
   };
 }
 
+/**
+ * Sanitize a URL for portal exposure: keep scheme + host + port + path only.
+ * Userinfo, query string, and fragment are stripped — all three positions can
+ * embed credentials (`https://user:token@host/…?token=…#…`). Unparseable
+ * input returns undefined so the field is omitted entirely rather than
+ * forwarded raw.
+ */
+/** Artwork revisions may live in the query. Credentials and fragments do not. */
 function sanitizeRemoteControlArtworkUrl(
   raw: string | undefined,
 ): string | undefined {
@@ -1157,6 +1576,8 @@ function sanitizeRemoteControlUrl(raw: string | undefined): string | undefined {
   }
   try {
     const parsed = new URL(raw);
+    // `origin` excludes userinfo. Non-special schemes report origin 'null';
+    // rebuild from protocol + host (also userinfo-free) for those.
     const base =
       parsed.origin !== 'null'
         ? parsed.origin
@@ -1167,6 +1588,43 @@ function sanitizeRemoteControlUrl(raw: string | undefined): string | undefined {
   }
 }
 
+/**
+ * Explicit field-by-field projection of stored curated MCP metadata for the
+ * portal — never forwards the stored object wholesale, and every URL field is
+ * individually sanitized (omitted when unparseable).
+ */
+function toRemoteControlCuratedMetadata(
+  curated: McpServerCuratedMetadata,
+): RemoteControlMcpCuratedMetadata {
+  const logoUrl = sanitizeRemoteControlUrl(curated.logoUrl);
+  const docsUrl = sanitizeRemoteControlUrl(curated.docsUrl);
+  const supportUrl = sanitizeRemoteControlUrl(curated.supportUrl);
+  const privacyPolicyUrl = sanitizeRemoteControlUrl(curated.privacyPolicyUrl);
+  const authorUrl = sanitizeRemoteControlUrl(curated.authorUrl);
+  return {
+    key: curated.key,
+    ...(logoUrl !== undefined ? { logoUrl } : {}),
+    ...(docsUrl !== undefined ? { docsUrl } : {}),
+    ...(supportUrl !== undefined ? { supportUrl } : {}),
+    ...(privacyPolicyUrl !== undefined ? { privacyPolicyUrl } : {}),
+    ...(curated.authorName !== undefined
+      ? { authorName: curated.authorName }
+      : {}),
+    ...(authorUrl !== undefined ? { authorUrl } : {}),
+    ...(curated.requiresProviderAuth !== undefined
+      ? { requiresProviderAuth: curated.requiresProviderAuth }
+      : {}),
+  };
+}
+
+/**
+ * Sanitize a marketplace/source REFERENCE for portal exposure. Anything with
+ * a scheme separator is a URL and goes through {@link sanitizeRemoteControlUrl}
+ * (collapsing to '' when unparseable rather than leaking the raw value);
+ * opaque refs (`owner/repo`, `builtin:app`, `curated:cloud`) pass through
+ * unchanged. SSH-style refs with userinfo (`git@host:path`) are reduced to
+ * the part after the userinfo.
+ */
 function sanitizeRemoteControlSourceRef(raw: string): string {
   if (raw.includes('://')) {
     return sanitizeRemoteControlUrl(raw) ?? '';
@@ -1178,6 +1636,292 @@ function sanitizeRemoteControlSourceRef(raw: string): string {
   return raw;
 }
 
+/**
+ * Build the REDACTED `portal.mcp.get_server` result. Secrets never leave the
+ * desktop: the bearer token collapses to a presence flag, env var and header
+ * VALUES are stripped (names only), CLI argument vectors collapse to counts
+ * (they routinely carry tokens/passwords), the OAuth client id/secret reduce
+ * to presence flags, and every URL is sanitized via {@link sanitizeRemoteControlUrl}.
+ * Never triggers health checks or OAuth.
+ */
+/**
+ * The tool names the desktop's tools cache holds for a device server's
+ * active configuration, as the MCP page reads them: the enabled config (else
+ * the first), only while the cache matches its current source. Never runs a
+ * live discovery. Capped for the Portal's result budget.
+ */
+async function cachedRemoteControlMcpToolNames(
+  definition: McpServerDefinitionView,
+  configs: readonly McpServerConfigView[],
+  handler: McpHttpAuthHandler | undefined,
+  lookup: McpAccountIndexLookup,
+): Promise<string[] | undefined | 'unavailable'> {
+  const config = configs.find((entry) => entry.enabled) ?? configs[0];
+  if (!config) return undefined;
+  try {
+    const oauth = await import('../mcp/oauth-token-store');
+    const oauthRevision = await oauth.getMcpOAuthTokenRevision(
+      definition.id,
+      config.id,
+    );
+    const entry =
+      handler === 'account'
+        ? await readAccountHandlerToolsCacheEntry(
+            definition.id,
+            config.id,
+            oauthRevision,
+            lookup,
+          )
+        : await readMcpServerToolsFromDaemon(
+            definition.id,
+            config.id,
+            oauthRevision,
+          );
+    if (!entry) return undefined;
+    return [...new Set(entry.tools)]
+      .filter(
+        (name) =>
+          typeof name === 'string' &&
+          name.length > 0 &&
+          name.length <= REMOTE_CONTROL_MCP_TOOL_NAME_MAX_LENGTH,
+      )
+      .slice(0, REMOTE_CONTROL_MCP_TOOL_NAMES_MAX);
+  } catch {
+    // A read that fails (the cache, the source fingerprint, its OAuth
+    // revision) is a failure the page says. A malformed cache file reads as
+    // an empty cache, as it does for the desktop's own Tools table.
+    return 'unavailable';
+  }
+}
+
+/**
+ * An account-handled server's cached tools, matched against a fingerprint
+ * of its plaintext definition. That needs the raw server file, which stays
+ * in main as GET_TOOLS reads it (CAN-10371 debt, until the fingerprint moves
+ * with the account route).
+ */
+async function readAccountHandlerToolsCacheEntry(
+  serverId: string,
+  configId: string,
+  oauthRevision: string,
+  lookup: McpAccountIndexLookup,
+): Promise<McpServerToolsCacheEntry | null> {
+  const [{ readServer }, { getMcpToolsCacheEntry, mcpToolsSourceFingerprint }] =
+    await Promise.all([
+      import('../ipc/mcp-servers'),
+      import('../mcp/tool-discovery'),
+    ]);
+  const file = await readServer(serverId);
+  const config = file.server.configs.find((entry) => entry.id === configId);
+  if (!config) return null;
+  return getMcpToolsCacheEntry(
+    serverId,
+    configId,
+    await mcpToolsSourceFingerprint(
+      file.server.definition,
+      config,
+      oauthRevision,
+      { lookup },
+    ),
+    { strict: true },
+  );
+}
+
+/** Whether a secret field holds a value: a stored-secret ref or non-empty text. */
+function hasSecretValue(value: SecretValueInput | undefined): boolean {
+  return (
+    isStoredSecretValue(value) ||
+    (typeof value === 'string' && value.length > 0)
+  );
+}
+
+export async function getRemoteControlMcpServer(
+  serverId: string,
+): Promise<RemoteControlMcpGetServerResult> {
+  requireRemoteControlMcpServerId(serverId);
+  // A device file wins, matching plugin resolution. Account custom keys never
+  // name a device file, so they never reach the daemon. Read through the
+  // daemon (CAN-10371): a missing or malformed file falls through to the
+  // account rows, and an outage fails the command.
+  let file: McpServerFileView | undefined;
+  if (!isCustomAccountMcpServerKey(serverId)) {
+    const read = await readMcpServerViewFromDaemon(serverId);
+    if (read.kind === 'found') file = read.file;
+  }
+  if (!file) {
+    const account = toRemoteControlAccountMcpServer(
+      await findRemoteControlAccountMcpConnections(serverId),
+    );
+    if (!account) {
+      throw codedError('not_found', `MCP server "${serverId}" not found.`);
+    }
+    const sharing = (
+      account.curated
+        ? await cachedMarketplaceShareResolver()
+        : createMarketplaceShareResolver([])
+    ).mcp(account.curated?.key);
+    const cachedStatus = selectRemoteControlMcpStatus(
+      await readRemoteControlMcpStatuses({ serverId }),
+      serverId,
+      account.configs.map((config) => config.id),
+      true,
+    );
+    if (cachedStatus) account.status = cachedStatus;
+    return fitListToResultBudget(account.configs, (rows, truncated) => ({
+      server: { ...account, configs: rows, sharing },
+      ...(truncated ? { truncated: true } : {}),
+    }));
+  }
+  const { definition, configs } = file.server;
+
+  const redactedConfigs: RemoteControlMcpServerConfigDetail[] = configs.map(
+    (config) => ({
+      id: config.id,
+      name: config.name,
+      description: config.description,
+      enabled: config.enabled,
+      envVarNames: Object.keys(config.envVars ?? {}),
+      // COUNT only: raw args are arbitrary user config and can carry secrets.
+      extraArgCount: Array.isArray(config.extraArgs)
+        ? config.extraArgs.length
+        : 0,
+      extraHeaderNames: Object.keys(config.extraHeaders ?? {}),
+      hasAuthToken: hasSecretValue(config.authToken),
+      createdAt: config.createdAt,
+      updatedAt: config.updatedAt,
+    }),
+  );
+
+  const sanitizedUrl = sanitizeRemoteControlUrl(definition.url);
+  const sanitizedAuthorizationUrl = sanitizeRemoteControlUrl(
+    definition.oauth?.authorizationUrl,
+  );
+  const sanitizedTokenUrl = sanitizeRemoteControlUrl(
+    definition.oauth?.tokenUrl,
+  );
+
+  const sharing = (
+    definition.curated
+      ? await cachedMarketplaceShareResolver()
+      : createMarketplaceShareResolver([])
+  ).mcp(definition.curated?.key);
+  // One index read serves the handler, the statuses and the tool names. An
+  // unusable index reads as no routing fields, as the file read did; an
+  // outage fails the command.
+  const read = await readMcpServerIndexFromDaemon();
+  const { index } = read;
+  const lookup = lookupMcpAccountIndexEntry(read, serverId);
+  const indexEntry = mcpAccountRoutingFields(lookup, serverId);
+  const effectiveHandler =
+    definition.type === 'http'
+      ? getMcpHttpAuthDefault(
+          definition,
+          indexEntry,
+          (await readPreferencesFile()).mcpHttpAuthDefaultHandler ??
+            DEFAULT_MCP_HTTP_AUTH_HANDLER,
+        )
+      : undefined;
+  const status = selectRemoteControlMcpStatus(
+    await readRemoteControlMcpStatuses({ serverId, index }),
+    serverId,
+    configs.map((config) => config.id),
+    effectiveHandler === 'account',
+  );
+  const toolNames = await cachedRemoteControlMcpToolNames(
+    definition,
+    configs,
+    effectiveHandler,
+    lookup,
+  );
+  const toolsFact: Pick<
+    RemoteControlMcpServerDetail,
+    'toolNames' | 'toolsUnavailable'
+  > =
+    toolNames === 'unavailable'
+      ? { toolsUnavailable: true }
+      : toolNames
+        ? { toolNames }
+        : {};
+  const server: RemoteControlMcpServerDetail = {
+    ...toolsFact,
+    ...(/^[a-f0-9-]+$/.test(serverId) &&
+    definition.id === serverId &&
+    effectiveHandler !== 'provider'
+      ? {
+          managementTarget: {
+            serverId,
+            testConfigIds: configs
+              .filter((config) => /^[a-f0-9-]+$/.test(config.id))
+              .map((config) => config.id),
+          },
+        }
+      : {}),
+    status,
+    sharing,
+    id: definition.id,
+    name: definition.name,
+    description: definition.description,
+    type: definition.type,
+    createdAt: definition.createdAt,
+    updatedAt: definition.updatedAt,
+    configs: redactedConfigs,
+    ...(definition.command !== undefined
+      ? { command: definition.command }
+      : {}),
+    // COUNT only: raw args are arbitrary user config and can carry secrets.
+    ...(definition.args !== undefined
+      ? { argCount: definition.args.length }
+      : {}),
+    ...(sanitizedUrl !== undefined ? { url: sanitizedUrl } : {}),
+    ...(definition.headers !== undefined
+      ? { headerNames: Object.keys(definition.headers) }
+      : {}),
+    ...(definition.oauth !== undefined
+      ? {
+          oauth: {
+            hasClientId:
+              typeof definition.oauth.clientId === 'string' &&
+              definition.oauth.clientId.length > 0,
+            hasClientSecret: hasSecretValue(definition.oauth.clientSecret),
+            ...(sanitizedAuthorizationUrl !== undefined
+              ? { authorizationUrl: sanitizedAuthorizationUrl }
+              : {}),
+            ...(sanitizedTokenUrl !== undefined
+              ? { tokenUrl: sanitizedTokenUrl }
+              : {}),
+            ...(definition.oauth.scopes !== undefined
+              ? { scopes: definition.oauth.scopes }
+              : {}),
+            ...(definition.oauth.audience !== undefined
+              ? { audience: definition.oauth.audience }
+              : {}),
+          },
+        }
+      : {}),
+    ...(definition.curated !== undefined
+      ? { curated: toRemoteControlCuratedMetadata(definition.curated) }
+      : {}),
+    ...(definition.httpAuthHandler !== undefined
+      ? { httpAuthHandler: definition.httpAuthHandler }
+      : {}),
+  };
+
+  return fitListToResultBudget(server.configs, (rows, truncated) => ({
+    server: { ...server, configs: rows },
+    ...(truncated ? { truncated: true } : {}),
+  }));
+}
+
+/**
+ * Build the `portal.collections.list` result from the Collection index.
+ *
+ * Like {@link listRemoteControlSkills}, a `readCollectionIndex` failure (e.g. a
+ * malformed index file) FAILS the command instead of collapsing to an empty
+ * list: the web client renders a genuinely empty result as "no collections",
+ * so only a successful read may report one. A missing index file is a
+ * genuinely empty inventory (`readCollectionIndex` resolves it to an empty
+ * index via the legacy-migration path), not a failure.
+ */
 export async function listRemoteControlCollections(): Promise<RemoteControlCollectionsListResult> {
   const index = await readCollectionIndex();
   return buildRemoteControlCollectionsList(
@@ -1231,6 +1975,18 @@ async function buildRemoteControlCollectionsList(
   );
 }
 
+/**
+ * Which Collections the desktop can actually share, decided by the SAME
+ * conversion the share command runs. Sharing rejects a Collection that
+ * references a skill that is missing or not shareable, or
+ * names a plugin whose marketplace is missing or not a shareable source — so
+ * advertising Share on any of those offers an action guaranteed to fail
+ * (review on #3180).
+ *
+ * Collections containing MCP servers cannot be shared. Configs are read here
+ * for portable refs, while the skill inventory and marketplace cache are
+ * loaded once and reused.
+ */
 async function resolveCollectionSharingState(
   entries: readonly { id: string; mcpServerCount: number }[],
   readConfig: typeof readCollectionConfig,
@@ -1276,7 +2032,10 @@ async function resolveCollectionSharingState(
         continue;
       }
       shareable.add(entry.id);
-    } catch {}
+    } catch {
+      // Not convertible: leave it unshareable rather than offering a Share
+      // that cannot succeed.
+    }
   }
   return { shareable, existing };
 }
@@ -1284,10 +2043,17 @@ async function resolveCollectionSharingState(
 async function readCatalogMcpServers(): Promise<
   RemoteControlPluginCatalogMcpServer[]
 > {
+  // A desktop whose connectors are all hosted accounts may have no device
+  // index; its hosted accounts still list (CAN-6227).
   const device = await readCatalogDeviceMcpServers();
   return await withCatalogAccountMcpServers(device.rows, device.serverIds);
 }
 
+/**
+ * The device's enabled MCP configs, and every server it lists. Read through
+ * the daemon and strict (CAN-10371): an outage or an unusable index fails,
+ * never lists empty, where it used to read as no device servers.
+ */
 async function readCatalogDeviceMcpServers(): Promise<{
   rows: RemoteControlPluginCatalogMcpServer[];
   serverIds: string[];
@@ -1316,11 +2082,19 @@ async function readCatalogDeviceMcpServers(): Promise<{
   return { rows, serverIds };
 }
 
+/**
+ * The device rows plus one row per hosted account of each curated connector
+ * the device does not list itself (see mergeCatalogAccountMcpServers). Read
+ * from the cached account connection list; when it can't be read, the device
+ * rows stand.
+ */
 async function withCatalogAccountMcpServers(
   deviceRows: RemoteControlPluginCatalogMcpServer[],
   deviceServerIds: readonly string[],
 ): Promise<RemoteControlPluginCatalogMcpServer[]> {
   try {
+    // A picker waits briefly for the cloud, never for a slow one: past the
+    // wait, the device rows stand and the next read lists the accounts.
     const { loadAccountMcpRefConnections, ACCOUNT_MCP_REF_LOADER_WAIT } =
       await import('../mcp/account-catalog');
     const connections = await loadAccountMcpRefConnections(
@@ -1334,6 +2108,22 @@ async function withCatalogAccountMcpServers(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Portal Plugins-section MUTATION commands (design:
+// docs/planning/2026-08-27-portal-plugins-section/design.md, phase B).
+//
+// Unlike everything above, these entry points DO mutate local state — but
+// only through the SAME `plugin-service` / `saveMcpServer` functions the
+// renderer IPC handlers call, wrapped in the shared `refreshAfterSuccess`
+// helper so the invocable inventory refreshes identically. Results are
+// projected through the same reduced row builders as the read commands, so
+// nothing machine-local or credential-bearing crosses the portal boundary.
+// Service `IPCResult` failures become thrown `execution_failed` errors the
+// adapter maps onto `portal.command.failed`.
+// ---------------------------------------------------------------------------
+
+// Return type inferred: naming it would need a (lint-forbidden) `import()`
+// type annotation, and the lazy-import pattern matches the read builders.
 // eslint-disable-next-line @typescript-eslint/explicit-function-return-type
 async function pluginMutationDeps() {
   const [service, handlers] = await Promise.all([
@@ -1343,6 +2133,8 @@ async function pluginMutationDeps() {
   return { service, handlers };
 }
 
+// Portal work runs off the command loop. The daemon orders the entire
+// scan, clone and publication against every other plugin mutation.
 import { runSerializedPluginMutation } from '../plugins/plugin-mutation-queue';
 export { runSerializedPluginMutation };
 
@@ -1356,6 +2148,11 @@ function unwrapIpcResult<T>(result: IPCResult<T>, fallbackMessage: string): T {
   return result.data;
 }
 
+/**
+ * Project a fresh {@link MarketplaceInfo} into the reduced mutation result,
+ * prefix-cutting the row's plugin list if the result would blow the portal
+ * event budget.
+ */
 function marketplaceMutationResult(
   marketplace: MarketplaceInfo,
 ): RemoteControlMarketplaceMutationResult {
@@ -1366,11 +2163,37 @@ function marketplaceMutationResult(
   }));
 }
 
+/**
+ * In-flight collapsing for IDENTICAL portal plugin installs.
+ *
+ * The install commands are NOT idempotent — each run performs a real install —
+ * and they run detached from the serial command loop, so a browser that
+ * re-submits (a reload, a second tab, an impatient retry after the long-RPC
+ * wait timed out) can land two identical commands in this process. The
+ * serialization chain would then run the same install twice, back to back.
+ *
+ * Identical requests are therefore COLLAPSED onto one in-flight promise: the
+ * work runs once and every caller resolves with the same result, so a
+ * duplicate is invisible to the browser instead of surfacing as an error.
+ * That is deliberately preferred over rejecting the second submission — a
+ * desktop failure code does not survive the trip to the browser (the server's
+ * event ingestion keeps only the message), so a rejection would reach the user
+ * as an unexplained failure while a collapse simply answers correctly.
+ *
+ * The key includes the providers for built-in installs: installing to Claude
+ * and installing to Codex are different operations and must not collapse onto
+ * each other. Providers are sorted so argument order never defeats the match.
+ *
+ * Pure in-flight (deleted on settle, never a result cache), so a later install
+ * of the same plugin always does real work. The identity-guarded delete keeps
+ * an earlier attempt's settlement from evicting a newer entry.
+ */
 const inFlightRemoteControlInstalls = new Map<
   string,
   Promise<RemoteControlPluginInstallOutcome>
 >();
 
+/** A Portal install's row and which requested providers it installed (CAN-5859). */
 export interface RemoteControlPluginInstallOutcome {
   result: RemoteControlPluginMutationResult;
   installedProviders: PluginProvider[];
@@ -1408,6 +2231,7 @@ function dedupeRemoteControlInstall(
   return request;
 }
 
+/** Build the `portal.plugins.install_builtin` result. */
 export async function installRemoteControlBuiltInPlugin(
   marketplaceId: string,
   pluginName: string,
@@ -1422,6 +2246,11 @@ export async function installRemoteControlBuiltInPlugin(
   ).result;
 }
 
+/** {@link installRemoteControlBuiltInPlugin}, also naming the providers that installed and failed. */
+/**
+ * A plugin installed from the Portal is the user's own: no item that brought
+ * it along as a native copy removes it any more (Sergii's QA).
+ */
 async function releaseInstalledPluginCompanionLinks(
   marketplaceId: string,
   pluginName: string,
@@ -1442,6 +2271,8 @@ export async function installRemoteControlBuiltInPluginWithOutcomes(
 ): Promise<RemoteControlPluginInstallOutcome> {
   requirePlainId(marketplaceId, 'marketplace id');
   requirePlainId(pluginName, 'plugin name');
+  // Dedupe OUTSIDE the serialization chain: a duplicate must not consume a
+  // queue slot behind the install it is a duplicate of.
   return dedupeRemoteControlInstall(
     remoteControlInstallDedupeKey(
       'builtin',
@@ -1466,6 +2297,8 @@ export async function installRemoteControlBuiltInPluginWithOutcomes(
           'The plugin could not be installed.',
         );
         await releaseInstalledPluginCompanionLinks(marketplaceId, pluginName);
+        // One collapsed install is one real install, so this fires once for
+        // the group rather than once per duplicate submission.
         handlers.reportCuratedPluginInstallBestEffort(
           marketplaceId,
           pluginName,
@@ -1481,6 +2314,27 @@ export async function installRemoteControlBuiltInPluginWithOutcomes(
   );
 }
 
+/** CAN-9911 I3: the Portal row of a plugin core-daemon installed, from this cache. */
+export async function remoteControlPluginRow(
+  marketplaceId: string,
+  pluginName: string,
+): Promise<RemoteControlPluginMutationResult> {
+  const { plugin } = await findCachedPlugin(marketplaceId, pluginName);
+  return { plugin: toPluginRow(plugin) };
+}
+
+/**
+ * Build the `portal.plugins.install_external` result. The browser only names
+ * the plugin; the clone URL is resolved from the desktop's OWN cached entry.
+ *
+ * That resolution is NOT sufficient on its own: a portal session can first
+ * `portal.marketplace.add` an attacker-controlled repo whose manifest names an
+ * arbitrary plugin `source.url`, so the "desktop-cached" URL is still
+ * attacker-influenced. It is therefore re-validated with
+ * {@link assertSafeExternalPluginCloneUrl} — https only, no credentials, no
+ * ssh/file/SCP, no loopback/private/link-local/internal hosts — IMMEDIATELY
+ * before it reaches `git clone` (SSRF / local-file boundary).
+ */
 export async function installRemoteControlExternalPlugin(
   marketplaceId: string,
   pluginName: string,
@@ -1501,14 +2355,25 @@ export async function installRemoteControlExternalPlugin(
             `Plugin "${pluginName}" has no external source to install from.`,
           );
         }
+        // SSRF / local-file gate: resolve-then-validate the manifest-supplied URL
+        // right before the clone. Kept inside the serialized mutation so the cache
+        // read that produced `sourceUrl` cannot be mutated out from under the
+        // subsequent install by a concurrent add/remove.
         await assertSafeExternalPluginCloneUrl(sourceUrl);
         const { service, handlers } = await pluginMutationDeps();
         const result = await handlers.refreshAfterSuccess(
           'portal.plugins.install_external',
           () =>
+            // `disableRedirects`: the manifest URL passed the address allowlist,
+            // but git would otherwise follow a 3xx into a private host — refuse
+            // all redirects for this clone. `skipRefresh`: suppress installPlugin's
+            // own DETACHED refreshMarketplaces so it cannot run (under
+            // withMarketplaceRefreshLock) after this queue slot releases and race
+            // the next queued install; we drive the refresh below instead.
             service.installPlugin(marketplaceId, plugin.name, sourceUrl, {
               disableRedirects: true,
               skipRefresh: true,
+              // The person's own Install or Update (CAN-10046).
               movesToListing: true,
             }),
         );
@@ -1516,6 +2381,10 @@ export async function installRemoteControlExternalPlugin(
           result,
           'The plugin could not be installed.',
         );
+        // Run the post-install marketplace refresh INSIDE the serialized slot so
+        // the queue does not release until it settles — otherwise the next queued
+        // external install would overlap this refresh's locked cache read/write.
+        // Failure of the refresh alone must not fail an install that succeeded.
         await service.refreshMarketplaces().catch(() => undefined);
         await releaseInstalledPluginCompanionLinks(marketplaceId, plugin.name);
         return {
@@ -1528,6 +2397,11 @@ export async function installRemoteControlExternalPlugin(
   return result;
 }
 
+/**
+ * Build the `portal.marketplace.add` result. The browser-supplied `repo` is
+ * re-validated with the SAME GitHub parser the desktop's add-marketplace UI
+ * uses; the canonical `owner/repo` form is what reaches the provider CLIs.
+ */
 export async function addRemoteControlMarketplace(
   repo: string,
 ): Promise<RemoteControlMarketplaceMutationResult> {
@@ -1538,6 +2412,11 @@ export async function addRemoteControlMarketplace(
       'Marketplace source must be an owner/repo reference or a GitHub repository URL.',
     );
   }
+  // No SSRF gate needed here: add only clones the GitHub marketplace REPO
+  // itself (the parsed `owner/repo`, normalized to https://github.com/... by
+  // the provider CLIs). It never clones a manifest-referenced plugin
+  // `source.url`; those are fetched only on install_external, which is where
+  // the clone-URL allowlist lives.
   return runSerializedPluginMutation(async () => {
     const { service, handlers } = await pluginMutationDeps();
     const result = await handlers.refreshAfterSuccess(
@@ -1549,24 +2428,44 @@ export async function addRemoteControlMarketplace(
   });
 }
 
+/**
+ * Flip the `enabled` flag on one config of a standalone MCP server.
+ *
+ * Resolves once the write commits, with no follow-up read (CAN-10371): the
+ * caller's bookkeeping follows the committed write, so a background-service
+ * outage after the save can't make it look failed.
+ *
+ * Deliberately NARROW: the browser names ids and a boolean only. The desktop
+ * re-reads its own stored `McpServerData` inside the queued
+ * `setInstalledMcpConfigEnabled`, which saves through the renderer's
+ * validation/save path (including the trailing portal MCP projection
+ * refresh), because the browser's copy of the server is redacted and must
+ * never round-trip back. `options` carries the IPC caller kind to the
+ * background service's route.
+ */
 export async function setRemoteControlMcpConfigEnabled(
   serverId: string,
   configId: string,
   enabled: boolean,
   validateCurrent?: () => Promise<void>,
+  options?: McpServerCallOptions,
 ): Promise<void> {
   requireRemoteControlMcpServerId(serverId);
   requirePlainId(configId, 'MCP config id');
+  // Account connections live in the cloud; there is no device config to flip.
   const accountManaged = (): Error =>
     codedError(
       'invalid_payload',
       'Account MCP servers are managed in your account.',
     );
   if (isCustomAccountMcpServerKey(serverId)) throw accountManaged();
+  // Same fallback as `getRemoteControlMcpServer`: a curated key with no device
+  // file is served from the account, so it is refused the same way.
   const missingServer = async (): Promise<Error> =>
     (await findRemoteControlAccountMcpConnections(serverId)).length > 0
       ? accountManaged()
       : codedError('not_found', `MCP server "${serverId}" not found.`);
+  // Device ids only; the queued setter decides a no-op from current state.
   if (!/^[a-f0-9-]+$/.test(serverId)) throw await missingServer();
   const { setInstalledMcpConfigEnabled } = await import('../ipc/mcp-servers');
   try {
@@ -1575,6 +2474,7 @@ export async function setRemoteControlMcpConfigEnabled(
       configId,
       enabled,
       validateCurrent,
+      options,
     );
   } catch (error) {
     if (error instanceof McpConfigNotFoundError) {

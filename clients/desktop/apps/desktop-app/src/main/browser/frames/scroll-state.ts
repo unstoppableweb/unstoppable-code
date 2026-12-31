@@ -32,6 +32,13 @@ export interface ViewportTelemetry {
   scroll: NonNullable<BrowserInputSnapshotResponse['scroll']>;
 }
 
+/**
+ * Offsets counted from the top-left of the scroll range. A right-to-left or
+ * reversed container starts at its far edge: Chromium reports 0 there and
+ * negative offsets from it, so a chat log in `column-reverse` is at -400
+ * when it is 400 px above its bottom. The sign decides; the styles only
+ * settle which edge 0 is.
+ */
 const SCROLL_OFFSETS = `(el, style, maxX, maxY) => {
   const mode = style.writingMode || 'horizontal-tb';
   const flex = style.display === 'flex' || style.display === 'inline-flex';
@@ -66,8 +73,18 @@ const SCROLL_READ = `function() {
     point: right > left && bottom > top ? { x: (left + right)/2, y: (top + bottom)/2 } : undefined };
 }`;
 
+/**
+ * One step up the flat tree, which is the tree Chromium scrolls and routes
+ * a wheel through: a slotted node's parent is its slot. A slot in a closed
+ * root is not visible to script.
+ */
 const FLAT_PARENT = `const root = n.getRootNode(); n = n.assignedSlot || n.parentElement || (root && root.host);`;
 
+/**
+ * The first match of `text` inside a text node, as a Range, or null. `text`
+ * is already normalized (whitespace collapsed, lower case); the loop maps
+ * it back to offsets in the node's own text.
+ */
 const TEXT_MATCH_RANGE = `(node, text) => {
   const data = node.data;
   const raw = [];
@@ -88,6 +105,15 @@ const TEXT_MATCH_RANGE = `(node, text) => {
   return range;
 }`;
 
+/**
+ * Where the matched words are inside their text node: their rectangle from
+ * the corner of the node's bounds, as on screen. That is the `rect` that
+ * `DOM.scrollIntoViewIfNeeded` takes, which Chromium then brings into view
+ * through every scroller, slot, transform and frame around the node.
+ * Chromium adds the rect to the node's layout box, in layout units (device
+ * pixels times page zoom), so the CSS-pixel measure is scaled by
+ * `devicePixelRatio`; unscaled, it lands short at a ratio of 2.
+ */
 const TEXT_MATCH_RECT = `function(text) {
   const range = (${TEXT_MATCH_RANGE})(this, text);
   if (!range) return null;
@@ -99,6 +125,22 @@ const TEXT_MATCH_RECT = `function(text) {
     width: (words.right - words.left) * z, height: (words.bottom - words.top) * z };
 }`;
 
+/**
+ * For a recorded replay, which has only page script: centres the first
+ * match of `text` inside a text node in every box around it that hides it,
+ * in its own document. The live action asks Chromium instead (see
+ * TEXT_MATCH_RECT) and calls this with `look` set, only to check the result.
+ *
+ * The walk follows the flat tree from the text node, whose parent there is
+ * its slot. Distances are measured on screen, and `scrollBy` counts a box's
+ * own pixels, so each is divided by the box's scale (`transform: scale(2)`
+ * shows one scrolled pixel as two). Script cannot follow a slot in a
+ * closed root, and a rotated or skewed box has no such scale.
+ *
+ * Returns null when the words are not in the node, and otherwise whether
+ * they are in view: their middle inside the viewport and inside every box
+ * that clips its content.
+ */
 export const CENTER_TEXT_MATCH = `(node, text, look) => {
   const range = (${TEXT_MATCH_RANGE})(node, text);
   if (!range) return null;
@@ -113,6 +155,7 @@ export const CENTER_TEXT_MATCH = `(node, text, look) => {
       ? (size.right - size.left) / box.offsetWidth : 1;
     const sy = size && box.offsetHeight > 0 && size.bottom > size.top
       ? (size.bottom - size.top) / box.offsetHeight : 1;
+    // A second look corrects a rounded scale; a box that did not move is done.
     for (let pass = 0; pass < 3; pass += 1) {
       const frame = box === page ? port : box.getBoundingClientRect();
       const match = range.getBoundingClientRect();
@@ -139,6 +182,12 @@ export const CENTER_TEXT_MATCH = `(node, text, look) => {
   return true;
 }`;
 
+/**
+ * The wheel's owner, from the element under the point. Returns null when
+ * it is not this element, and otherwise the ancestors that could host a
+ * closed shadow root, which the caller has to rule out: content slotted
+ * into one may sit inside a scroller this walk cannot see.
+ */
 const WHEEL_OWNER = `function(hit, axis) {
   const doc = this.ownerDocument, win = doc.defaultView;
   const page = doc.scrollingElement || doc.documentElement;
@@ -155,6 +204,7 @@ const WHEEL_OWNER = `function(hit, axis) {
     if (n.assignedSlot) { n = n.assignedSlot; continue; }
     const parent = n.parentElement;
     if (!parent) { const root = n.getRootNode(); n = root && root.host; continue; }
+    // In an open root's host but in no slot: not laid out, so not a real hit.
     if (parent.shadowRoot) return null;
     if (parent.localName.indexOf('-') > 0 || hosts.test(parent.localName)) unseen.push(parent);
     n = parent;
@@ -222,6 +272,7 @@ export async function readScrollState(
     )
   )
     throw new Error('The scroll position could not be read.');
+  // Narrow each decoded scalar without trusting a CDP object shape.
   const finite = (v: unknown): number =>
     typeof v === 'number' && Number.isFinite(v) ? v : 0;
   const point =
@@ -270,6 +321,7 @@ export async function writeScrollBy(
     throw new Error('The scroll target is no longer available.');
 }
 
+/** The text node a text search matched, in its frame's host world. */
 async function matchedTextNode(
   deps: ActionTargetDeps,
   target: ResolvedActionTarget,
@@ -298,6 +350,12 @@ export interface TextMatchRect {
   height: number;
 }
 
+/**
+ * The rectangle of the words a text search matched, from the corner of
+ * their text node's bounds: the `rect` for `DOM.scrollIntoViewIfNeeded` on
+ * that node. Undefined when the node cannot be reached or no longer holds
+ * the words; the node itself is then all there is to scroll to.
+ */
 export async function textMatchRect(
   deps: ActionTargetDeps,
   target: ResolvedActionTarget,
@@ -330,6 +388,11 @@ export async function textMatchRect(
     : { x, y, width, height };
 }
 
+/**
+ * Whether the words a text search matched are in view in their document
+ * now. A read: nothing is scrolled. Undefined when that is not known: the
+ * node could not be reached, or no longer holds the words.
+ */
 export async function textMatchShown(
   deps: ActionTargetDeps,
   target: ResolvedActionTarget,
@@ -352,6 +415,13 @@ export async function textMatchShown(
   return typeof shown === 'boolean' ? shown : undefined;
 }
 
+/**
+ * Ancestors nearest-first in the flat tree, through slots and root hosts, in
+ * one document. A scroller around a slot in a closed root is not seen.
+ * For a text match the walk starts at the text node, whose parent in the
+ * flat tree is its slot: the element that holds the text is then one of
+ * the ancestors, after any scroller around that slot.
+ */
 export async function scrollAncestors(
   deps: ActionTargetDeps,
   target: ResolvedActionTarget,
@@ -421,6 +491,7 @@ export async function scrollAncestors(
       ),
     );
     if (backendNodeId !== undefined) {
+      // Register before resolution: a late or rejected resolve can still retain objects.
       if (parent.sessionId !== target.identity.sessionId)
         registerSessionGroup?.(parent.sessionId);
       const objectId = await resolveNodeObject(
@@ -456,6 +527,7 @@ export async function scrollAncestors(
   return ancestors;
 }
 
+/** Verify the actual deepest hit's wheel-scrollable chain in the host world. */
 export async function wheelOwnerMatches(
   deps: ActionTargetDeps,
   target: ResolvedActionTarget,

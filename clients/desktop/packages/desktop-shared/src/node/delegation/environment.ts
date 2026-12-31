@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { CLAUDE_NONESSENTIAL_TRAFFIC_OPT_OUT_ENV } from '@canopy/execution-engine/node/local-only-build';
 
+/** Preserve only the verified runtime's private paths and process basics. */
 export function buildDelegationCursorEnvironment(
   managed: NodeJS.ProcessEnv,
 ): Record<string, string> {
@@ -47,9 +48,12 @@ export interface DelegationClaudeCredentials {
   readonly baseUrl?: string;
   readonly customHeaders?: string;
   readonly disableExperimentalBetas?: boolean;
+  /** Gateway routes reject inline tool definitions (CAN-4647). */
   readonly disableInlineTools?: boolean;
 }
 
+/** The only Windows profile values a delegated Claude process receives, all
+ * host-resolved: process basics that Windows tools and runtimes expect. */
 export const DELEGATION_WINDOWS_PROFILE_KEYS = [
   'APPDATA',
   'LOCALAPPDATA',
@@ -70,6 +74,11 @@ export interface DelegationCommandEnvironmentOptions {
   platform?: NodeJS.Platform;
 }
 
+/**
+ * The process basics a delegated command receives: home, temporary
+ * directories, locale, the captured command PATH and, on Windows, the host
+ * profile values. No provider credentials or other host variables.
+ */
 export function buildDelegationCommandEnvironment(
   options: DelegationCommandEnvironmentOptions,
 ): Record<string, string> {
@@ -101,6 +110,7 @@ export function buildDelegationCommandEnvironment(
       const value = options.windowsProfile?.[key];
       // eslint-disable-next-line no-control-regex -- rejecting control characters is the point
       if (!value || /[\u0000-\u001f\u007f]/.test(value)) continue;
+      // Directory values must be absolute; names are passed through as-is.
       if (
         (key === 'APPDATA' ||
           key === 'LOCALAPPDATA' ||
@@ -114,11 +124,16 @@ export function buildDelegationCommandEnvironment(
   return environment;
 }
 
+/** Explicit host-resolved inputs only. Never merge SDK or process environments. */
 export function buildDelegationClaudeEnvironment(
   options: DelegationCommandEnvironmentOptions & {
+    /** Where the CLI writes `run_in_background` task output
+     * (`CLAUDE_CODE_TMPDIR`); a directory the child may read. */
     backgroundTaskDirectory?: string;
+    /** The host's `CLAUDE_CONFIG_DIR`, so user settings match a parent chat. */
     claudeConfigDirectory?: string;
     credentials: DelegationClaudeCredentials;
+    /** Windows: Git Bash for Claude's Bash tool (`CLAUDE_CODE_GIT_BASH_PATH`). */
     gitBashPath?: string;
   },
 ): Record<string, string> {

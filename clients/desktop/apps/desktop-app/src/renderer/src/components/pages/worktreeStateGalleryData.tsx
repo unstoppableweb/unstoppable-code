@@ -19,14 +19,25 @@ import {
   PlanMapIcon,
 } from '@canopy/ui-shared/icons';
 
+/**
+ * Catalog data for the dev/E2E-only Worktree States gallery page
+ * (`WorktreeStateGalleryPage.tsx`). Kept in its own module so the page file
+ * only exports components (react-refresh) and so tests can iterate the
+ * catalog without rendering.
+ */
+
+/** Per-state row props: everything except the identity fields the page owns. */
 type GalleryRowProps = Omit<
   WorktreeRowProps,
   'branchLabel' | 'branchName' | 'dataTestId'
 >;
 
 export interface WorktreeGalleryState {
+  /** Stable id used in testids and as the row's sub-label. */
   id: string;
+  /** Human state name, rendered as the row's branch label. */
   label: string;
+  /** One-line explanation rendered beside the row. */
   description: string;
   props: GalleryRowProps;
 }
@@ -37,6 +48,7 @@ export interface WorktreeGallerySection {
   states: WorktreeGalleryState[];
 }
 
+/** Slug used in section testids (`gallery-section-<slug>`). */
 export function sectionSlug(title: string): string {
   return title
     .toLowerCase()
@@ -607,6 +619,7 @@ export const WORKTREE_STATE_GALLERY_SECTIONS: WorktreeGallerySection[] = [
 ];
 
 export interface LegendEntry {
+  /** fg-* token class; the swatch dot uses `bg-current` inside it. */
   toneClassName: string;
   title: string;
   description: string;
@@ -657,10 +670,16 @@ export const LEGEND_ENTRIES: LegendEntry[] = [
   },
 ];
 
+// ---------------------------------------------------------------------------
+// Leading-icon priority list (design proposal tool)
+// ---------------------------------------------------------------------------
+
+/** Sentinel entry separating promoted subjects from subtitle-only ones. */
 export const NOT_PROMOTED_DIVIDER_ID = 'not-promoted-divider';
 
 export interface LeadingPriorityItem {
   label: string;
+  /** One-line reminder of what the subject is / how it renders today. */
   description: string;
   icon: JSX.Element;
 }
@@ -796,6 +815,10 @@ export const LEADING_PRIORITY_ITEMS: Record<string, LeadingPriorityItem> = {
   },
 };
 
+/**
+ * Default list = the finalized chain implemented in `WorktreeRow`: every
+ * subject is promotable, so nothing sits below the divider by default.
+ */
 export const DEFAULT_LEADING_PRIORITY_ENTRIES: readonly string[] = [
   'pipeline-paused',
   'pipeline-result',
@@ -814,6 +837,12 @@ export const DEFAULT_LEADING_PRIORITY_ENTRIES: readonly string[] = [
   NOT_PROMOTED_DIVIDER_ID,
 ];
 
+/**
+ * Reconcile a stored (localStorage) priority order against the known entry
+ * set: keep known ids in stored order, drop unknown ids, ensure the divider
+ * exists, and append missing ids on the side of the divider they occupy in
+ * the default list. Any unparsable payload falls back to the default.
+ */
 export function parseStoredLeadingPriority(raw: string | null): string[] {
   const fallback = [...DEFAULT_LEADING_PRIORITY_ENTRIES];
   if (raw === null || raw === '') return fallback;
@@ -851,8 +880,13 @@ export function parseStoredLeadingPriority(raw: string | null): string[] {
   return [...above, NOT_PROMOTED_DIVIDER_ID, ...below];
 }
 
+/** localStorage key for the (dev-only) proposal order. */
 export const LEADING_PRIORITY_STORAGE_KEY = 'canopy.dev.leadingIconPriority';
 
+/**
+ * Sample unread tail shown by the real `ChatPreviewPopover` when hovering a
+ * blue unread dot on the demo page (the live sidebar shows the actual chats).
+ */
 export const DEMO_UNREAD_PREVIEW_ROWS: ChatPreviewRow[] = [
   {
     chatId: 'demo-chat-1',

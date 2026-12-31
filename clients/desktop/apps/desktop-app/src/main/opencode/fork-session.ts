@@ -233,6 +233,7 @@ async function transfer(
       sessionId: forked.sessionId,
       ...(executionContext ? { executionContext } : {}),
     };
+    // Check the lease before deliberate disposal aborts its signal.
     runtime.signal.throwIfAborted();
     assertOpenCodeConnectionGeneration(runtime.generation);
     result = completedFork;
@@ -264,6 +265,8 @@ async function transfer(
     }
   }
   if ('error' in result) {
+    // Canonical chat publication has not begun. Retire only the verified
+    // native fork, using a fresh bounded cleanup signal after leases close.
     if (completedFork && forkRuntime) {
       try {
         await discardOpenCodeSessionFork({
@@ -286,6 +289,7 @@ async function transfer(
   return result;
 }
 
+/** Only for the caller's newly reserved chat, before canonical publication begins. */
 export async function discardUnpublishedOpenCodeFork(options: {
   projectId: string;
   worktreeId: string;

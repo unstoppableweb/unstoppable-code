@@ -1,5 +1,9 @@
 import type { CodeGraphReadFailure } from '../types/code-graph-tools';
 
+// The read hosts' closed failures and the errors that carry them. Kept apart
+// from the read scheduler so callers that only classify a failure load
+// nothing else.
+
 const READ_FAILURE_CODES: readonly CodeGraphReadFailure[] = [
   'queue-timeout',
   'execution-timeout',
@@ -14,6 +18,7 @@ export function isReadFailure(value: unknown): value is CodeGraphReadFailure {
   return READ_FAILURE_CODES.some((code) => value === code);
 }
 
+/** Raw worker/provider/database details never become host copy. */
 export class CodeGraphReadFailureError extends Error {
   public constructor(public readonly readFailure: CodeGraphReadFailure) {
     super('The retained Code Graph could not be read. Try again.');

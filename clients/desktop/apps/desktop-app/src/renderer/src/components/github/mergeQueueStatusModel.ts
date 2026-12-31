@@ -11,23 +11,28 @@ import type {
 } from '@canopy/ui-shared';
 import { remainingEstimateSeconds } from '@canopy/ui-shared/lib';
 
+/** An open pull request in its base branch's merge queue. */
 export interface QueuedPullRequest {
   readonly repoId: string;
   readonly repoName: string;
   readonly status: PrStatusData;
 }
 
+/** One branch's merge queue, as the popover last read it. */
 export type MergeQueueListState =
   | { readonly status: 'loading' }
   | {
       readonly status: 'ready';
+      /** Null when GitHub reports no merge queue for the branch. */
       readonly view: GitHubMergeQueueView | null;
     }
   | {
       readonly status: 'error';
+      /** The last good read, kept on screen when a refresh fails. */
       readonly view: GitHubMergeQueueView | null;
     };
 
+/** What the popover asks GitHub for one queued pull request. */
 export interface MergeQueueTarget {
   readonly key: string;
   readonly repository: string;
@@ -37,6 +42,7 @@ export interface MergeQueueTarget {
 const PULL_REQUEST_URL =
   /^https:\/\/github\.com\/([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9._-]+)\/pull\/\d+(?:[/?#].*)?$/;
 
+/** `owner/name` from a GitHub pull request URL; null for anything else. */
 export function githubRepositoryFromPrUrl(url: string): string | null {
   const match = PULL_REQUEST_URL.exec(url);
   return match ? `${match[1]}/${match[2]}` : null;
@@ -68,6 +74,12 @@ interface CurrentStanding {
   readonly remainingSeconds: number | null;
 }
 
+/**
+ * The pull request's queue standing from whichever read is newer: the PR
+ * status poll or a queue list read, which outlives the popover that made it.
+ * A status without a read time (persisted before it existed) yields to the
+ * list.
+ */
 export function currentStanding(
   pr: QueuedPullRequest,
   list: MergeQueueListState | undefined,
@@ -83,6 +95,7 @@ export function currentStanding(
       now,
     ),
   };
+  // A list read, however recent, never puts back a PR the poll saw leave.
   if (queue?.inQueue === false) return fromStatus;
   const view = list && list.status !== 'loading' ? list.view : null;
   const entry = currentEntry(view, pr.status.prNumber);
@@ -114,6 +127,11 @@ export function mergeQueueLabelInputs(
   });
 }
 
+/**
+ * Whether the label shows an estimate that counts down, from the poll or a
+ * kept list read. Which read wins does not depend on `now`, so neither does
+ * this.
+ */
 export function labelCountsDown(
   inputs: readonly MergeQueueLabelInput[],
 ): boolean {
@@ -174,6 +192,7 @@ export function mergeQueuePopoverSections(
   });
 }
 
+/** The newest queue read among the lists, for the popover's "Updated". */
 export function newestListRead(
   lists: Readonly<Record<string, MergeQueueListState>>,
   keys: readonly string[],

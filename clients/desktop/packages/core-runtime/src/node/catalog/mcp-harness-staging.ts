@@ -8,6 +8,17 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { McpHarnessInstallState } from '@canopy/protocol/mcp-servers';
 
+// ---------------------------------------------------------------------------
+// One Add for every harness, staged on the core (CAN-9911 T14). Two steps:
+// `stage` reads the server file, stages each core harness through its session
+// adapter and returns the states with a lease bound to the file it read;
+// Electron main then re-checks its account fence; `commit` consumes the lease
+// and writes the record. A lease is single-use, expires, and is refused when
+// the server file changed since the stage. The core holds no account identity:
+// main keeps that check, between the two steps.
+// ---------------------------------------------------------------------------
+
+/** The harnesses the core stages; Copilot stays with main. */
 export type CoreStagedMcpHarness = 'claude' | 'codex' | 'cursor' | 'opencode';
 
 const CORE_STAGED: readonly string[] = [
@@ -25,17 +36,36 @@ export type McpHarnessStates = Partial<
   >
 >;
 
+/** What the core reads and stages; the daemon implements it over its data root. */
 export interface McpHarnessStagingPort {
+  /**
+   * Reads the server file, stages each harness for one configuration and
+   * answers the states with the digest of the bytes it staged. Throws a
+   * TypeError when the server or configuration is gone.
+   */
   stage(input: {
     readonly serverId: string;
     readonly configId: string;
     readonly harnesses: readonly CoreStagedMcpHarness[];
     readonly facts: McpHarnessStagingFacts | undefined;
   }): Promise<{ digest: string; states: McpHarnessStates }>;
+  /** The digest of the server file as it is now; `undefined` when it is absent. */
   digest(serverId: string): Promise<string | undefined>;
+  /**
+   * Runs `work` holding the configuration writers' cross-process fence: the
+   * lock every MCP server save and delete takes on `mcp-servers/index.json`,
+   * in main and in the daemon. A commit holds it from its digest check
+   * through record publication, so no save lands in between.
+   *
+   * Lock order: this fence, then the record file's write lock. No holder of
+   * the record lock takes this fence, and no configuration writer takes the
+   * record lock while it holds this fence, so the two never wait on each
+   * other. `work` must not take this fence again (it is not reentrant).
+   */
   withConfigurationFence<T>(work: () => Promise<T>): Promise<T>;
 }
 
+/** A lease that is unknown, spent, expired, or whose server file changed. */
 export class McpHarnessStageLeaseRefusedError extends Error {
   constructor(
     message = 'This change expired. Reopen this connection and try again.',
@@ -62,24 +92,39 @@ interface LeaseEntry {
   readonly commit: McpHarnessStagedCommit;
 }
 
+/** Most leases held at once; the oldest is dropped past it. */
 export const MCP_HARNESS_STAGE_LEASE_LIMIT = 32;
 
+/** A lease already spent by `take`, carrying the deadline it was issued with. */
 export interface McpHarnessClaimedStageLease extends Omit<
   LeaseEntry,
   'expiresAt'
 > {
+  /** Throws when the lease's lifetime ran out since it was taken. */
   assertLive(): void;
   settled(): void;
 }
 
 export interface McpHarnessStageLeases {
   issue(entry: Omit<LeaseEntry, 'expiresAt'>): string;
+  /**
+   * Spends the lease at once, synchronously, whatever happens next; throws
+   * when it cannot be used.
+   */
   take(lease: string): McpHarnessClaimedStageLease;
+  /** A reconnect can overtake the original commit, even before take(). */
   whenSettled(lease: string): Promise<void>;
 }
 
-export function createMcpHarnessStageLeases(): McpHarnessStageLeases {
+export function createMcpHarnessStageLeases(options?: {
+  readonly now?: () => number;
+  readonly ttlMs?: number;
+}): McpHarnessStageLeases {
+  const now = options?.now ?? ((): number => Date.now());
+  const ttl = options?.ttlMs ?? MCP_HARNESS_STAGE_LEASE_TTL_MS;
   const leases = new Map<string, LeaseEntry>();
+  // An issued lease may still arrive on the old connection. A claimed
+  // lease may still be publishing, even past its admission deadline.
   const publishing = new Set<string>();
   const waiting = new Map<
     string,
@@ -96,7 +141,7 @@ export function createMcpHarnessStageLeases(): McpHarnessStageLeases {
   };
   return {
     issue(entry) {
-      const at = Date.now();
+      const at = now();
       sweep(at);
       while (leases.size >= MCP_HARNESS_STAGE_LEASE_LIMIT) {
         const oldest = leases.keys().next().value;
@@ -104,10 +149,7 @@ export function createMcpHarnessStageLeases(): McpHarnessStageLeases {
         retire(oldest);
       }
       const lease = randomBytes(32).toString('hex');
-      leases.set(lease, {
-        ...entry,
-        expiresAt: at + MCP_HARNESS_STAGE_LEASE_TTL_MS,
-      });
+      leases.set(lease, { ...entry, expiresAt: at + ttl });
       return lease;
     },
     take(lease) {
@@ -116,10 +158,9 @@ export function createMcpHarnessStageLeases(): McpHarnessStageLeases {
       leases.delete(lease);
       const { expiresAt, ...claimed } = entry;
       const assertLive = (): void => {
-        if (expiresAt <= Date.now())
-          throw new McpHarnessStageLeaseRefusedError();
+        if (expiresAt <= now()) throw new McpHarnessStageLeaseRefusedError();
       };
-      if (expiresAt <= Date.now()) {
+      if (expiresAt <= now()) {
         retire(lease);
         throw new McpHarnessStageLeaseRefusedError();
       }
@@ -131,6 +172,9 @@ export function createMcpHarnessStageLeases(): McpHarnessStageLeases {
       if (current) return current.done;
       const issued = leases.get(lease);
       if (!issued && !publishing.has(lease)) return;
+      // Only a lost reply needs a waiter. If the original request never
+      // arrives, stop waiting when the unclaimed lease expires. Once taken,
+      // only the writer's finally can release the wait, even past expiry.
       let finish = (): void => undefined;
       const done = new Promise<void>((resolve) => {
         const timer = issued
@@ -138,7 +182,7 @@ export function createMcpHarnessStageLeases(): McpHarnessStageLeases {
               () => {
                 if (leases.has(lease)) retire(lease);
               },
-              Math.max(0, issued.expiresAt - Date.now()),
+              Math.max(0, issued.expiresAt - now()),
             ).unref()
           : undefined;
         finish = (): void => {
@@ -156,6 +200,7 @@ function isCoreStaged(harness: string): harness is CoreStagedMcpHarness {
   return CORE_STAGED.includes(harness);
 }
 
+/** Checks one stage request; a TypeError is the caller's mistake. */
 function plan(params: Omit<CatalogMcpHarnessStageParams, '_meta'>): {
   core: CoreStagedMcpHarness[];
 } {
@@ -186,6 +231,7 @@ function plan(params: Omit<CatalogMcpHarnessStageParams, '_meta'>): {
   return { core };
 }
 
+/** Stages one request on the core and issues its lease. */
 export async function stageMcpHarnesses(
   port: McpHarnessStagingPort,
   leases: McpHarnessStageLeases,
@@ -198,6 +244,7 @@ export async function stageMcpHarnesses(
     harnesses: core,
     facts: params.facts,
   });
+  // Target order, as the record has always been written.
   const states: McpHarnessStates = {};
   for (const harness of params.targets) {
     const state = isCoreStaged(harness)
@@ -244,6 +291,16 @@ export async function stageMcpHarnesses(
   return { lease, states };
 }
 
+/**
+ * Spends one lease: synchronously, before the commit waits for anything, so
+ * an answered commit never leaves it usable (a fence that fails to open still
+ * spends it). Refused at once when it is unknown, spent or expired. `admit`
+ * runs once the commit holds the configuration fence: it refuses the lease if
+ * its lifetime ran out while the commit waited, or if the server file is not
+ * the one staged, and answers what to commit and the same digest check, which
+ * the commit runs again under the record writer's lock, so a server file
+ * changed while the commit waited is never published.
+ */
 export function claimMcpHarnessStageLease(
   port: McpHarnessStagingPort,
   leases: McpHarnessStageLeases,

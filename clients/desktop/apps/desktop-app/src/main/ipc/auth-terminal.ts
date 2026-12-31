@@ -56,6 +56,7 @@ async function refreshProviderAfterAuthTerminalExit(
     if (succeeded) {
       const connection = await import('../opencode/connection');
       await connection.revokeOpenCodeRuntimes();
+      // Discovery must not delay the exit event after the auth cutover.
       void connection
         .refreshOpenCodeAccounts(undefined, 'in_app')
         .catch(() => undefined);
@@ -94,7 +95,14 @@ async function refreshProviderAfterAuthTerminalExit(
   }
 }
 
+/**
+ * The longest a sign-in another computer started may wait for its code. Its
+ * controller may be gone without a stop ever arriving. A backstop one minute
+ * after a sign-in's own 600-second deadline (Antigravity's, in both modes),
+ * so a sign-in that times out by itself reports its timeout, not a stop.
+ */
 const REMOTE_SIGN_IN_DEADLINE_MS = 660_000;
+// Allow the 30-minute managed install and its verification before waiting for input.
 const REMOTE_ANTIGRAVITY_SETUP_DEADLINE_MS = 35 * 60_000;
 
 function validDimension(value: number): boolean {
@@ -105,11 +113,17 @@ function validDimension(value: number): boolean {
   );
 }
 
+export { SIGN_IN_ALREADY_RUNNING_MESSAGE };
+
 export function registerAuthTerminalHandlers(
   getWindow: () => BrowserWindow | null,
 ): void {
   const openCodeSessions = new Map<string, () => Promise<void>>();
+  // Each remote sign-in's deadline and bridge hook, removed when it exits.
   const remoteSessions = new Map<string, () => void>();
+  // The bridge window that started each remote sign-in. Only it hears the
+  // sign-in's output and exit, and only it may type into, resize or stop
+  // it; another controller that learns the session id cannot.
   const remoteOwners = new Map<string, WebContents>();
   const bindRemoteSignIn = (
     sender: WebContents,
@@ -131,15 +145,29 @@ export function registerAuthTerminalHandlers(
     remoteSessions.set(sessionId, release);
     sender.once('destroyed', stop);
   };
+  /**
+   * A bridge that went away while its sign-in was starting never fires
+   * `destroyed` again, so the started sign-in is stopped here instead.
+   */
   const stopIfBridgeGone = (sender: WebContents, sessionId: string): void => {
     if (!sender.isDestroyed()) return;
     remoteSessions.get(sessionId)?.();
     stopSignInTerminal(sessionId);
   };
+  // Starts that passed their ownership check and whose sign-in doesn't
+  // exist yet (OpenCode verifies first), with the window that made each.
   const starting = new Map<
     symbol,
     { sender: WebContents; provider: unknown }
   >();
+  /**
+   * Whether a bridge would end someone else's sign-in by starting one: the
+   * computer runs one sign-in at a time, and a start replaces the running
+   * one. This computer's window may still replace any, and a bridge its
+   * own; a sign-in with no bridge owner is this computer's, so someone
+   * else's. Another window's start still on its way counts as running,
+   * unless that window has gone away.
+   */
   const wouldPreemptAnotherOwner = (sender: WebContents): boolean => {
     const active = getActiveSignInTerminalSessionId();
     if (active !== null && remoteOwners.get(active) !== sender) return true;
@@ -147,6 +175,12 @@ export function registerAuthTerminalHandlers(
       (other) => other.sender !== sender && !other.sender.isDestroyed(),
     );
   };
+  /**
+   * Refuses a bridge's start that would replace someone else's sign-in, and
+   * a bridge's second start while its first is still on its way: each
+   * OpenCode start verifies the executable, so one controller can't pile
+   * those up.
+   */
   const assertMayStart = (sender: WebContents, token: symbol): void => {
     if (resolveRemoteBridgeSender(sender) === null) return;
     if (sender.isDestroyed())
@@ -157,6 +191,8 @@ export function registerAuthTerminalHandlers(
     if (ownPending || wouldPreemptAnotherOwner(sender))
       throw new Error(SIGN_IN_ALREADY_RUNNING_MESSAGE);
   };
+  // OpenCode setup revokes every OpenCode runtime, the one under a sign-in
+  // included, so it asks first whose sign-in that would end.
   setOpenCodeSignInOwnerCheck((sender) => {
     const active = getActiveSignInTerminalSessionId();
     if (
@@ -180,6 +216,13 @@ export function registerAuthTerminalHandlers(
     if (owner ? owner !== sender : resolveRemoteBridgeSender(sender) !== null)
       throw new Error('This sign-in belongs to another window.');
   };
+  /**
+   * Where a sign-in's events go: a remote sign-in's to its bridge window,
+   * which forwards them to its controller only; a local one's to this
+   * computer's window. Main's copy for that window is never mirrored to
+   * controllers (`remote-control/host/main-window-pushes.ts`). An exit is
+   * the session's last event, so its owner is forgotten once it is aimed.
+   */
   const windowFor = (
     channel: string,
     sessionId: string,
@@ -198,6 +241,8 @@ export function registerAuthTerminalHandlers(
     if (channel === IPC_CHANNELS.authTerminalExit && 'provider' in payload) {
       if (payload.provider === 'opencode') {
         const release = openCodeSessions.get(payload.sessionId);
+        // Release this lease before successful-auth revocation, which waits
+        // for all registered runtimes (including this login) to finish.
         void (async (): Promise<void> => {
           await release?.();
           await refreshProviderAfterAuthTerminalExit(
@@ -223,6 +268,9 @@ export function registerAuthTerminalHandlers(
         ).catch(() => undefined);
         return;
       }
+      // Hold the renderer exit event until provider state has crossed the auth
+      // boundary. AuthLoginModal immediately refreshes Usage and may open the
+      // interrupted-session prompt when this event arrives.
       void refreshProviderAfterAuthTerminalExit(
         payload.provider,
         payload.exitCode,
@@ -239,7 +287,10 @@ export function registerAuthTerminalHandlers(
     IPC_CHANNELS.authTerminalStart,
     async (event, request): Promise<AuthTerminalStartResponse> => {
       const provider: unknown = request.provider;
+      // A remote bridge window carries another computer's calls. Its sign-in
+      // is bound to it as soon as the session exists, before any event.
       const remote = resolveRemoteBridgeSender(event.sender) !== null;
+      // Set from a callback, so held in an object the catch below reads.
       const bound: { sessionId?: string } = {};
       const startToken = Symbol('auth-terminal start');
       const remoteStart = remote
@@ -278,6 +329,10 @@ export function registerAuthTerminalHandlers(
             `Invalid auth-terminal provider: ${String(provider)}`,
           );
         }
+        // Checked here, and again after OpenCode's verification wait, with
+        // this start held against other bridges until its sign-in exists.
+        // A controller's OpenCode setup is about to revoke every OpenCode
+        // runtime; a sign-in started now would be ended by it.
         if (provider === 'opencode' && openCodeSetupHeldByAnother(event.sender))
           throw new Error(OPENCODE_SETUP_RUNNING_MESSAGE);
         assertMayStart(event.sender, startToken);
@@ -294,6 +349,7 @@ export function registerAuthTerminalHandlers(
               ),
             60_000,
           );
+          // A bridge that goes away stops its verification too.
           const abandon = (): void =>
             controller.abort(
               new DOMException(
@@ -315,6 +371,7 @@ export function registerAuthTerminalHandlers(
                   requireEnabled: false,
                 });
               } finally {
+                // Verification is bounded; interactive sign-in has no deadline.
                 clearTimeout(timeout);
                 event.sender.removeListener('destroyed', abandon);
               }
@@ -359,6 +416,7 @@ export function registerAuthTerminalHandlers(
             throw error;
           }
         }
+        // Nothing has waited since the check above, so it still holds.
         const startNow = (): Promise<string> =>
           startSignInTerminal({
             owner: event.sender,
@@ -376,15 +434,22 @@ export function registerAuthTerminalHandlers(
                 startNow,
               )
             : await startNow();
+        // The sign-in waits on the other computer, which may go away without
+        // a stop arriving (its bridge closes when the session drops); one that
+        // went away while this started is stopped now. A session that already
+        // exited is a no-op to stop.
         if (remote) stopIfBridgeGone(event.sender, sessionId);
         return { sessionId };
       } catch (error) {
+        // A sign-in that failed to start emits no exit, so nothing else
+        // would forget its owner or its deadline.
         if (bound.sessionId !== undefined) {
           remoteSessions.get(bound.sessionId)?.();
           remoteOwners.delete(bound.sessionId);
         }
         throw error;
       } finally {
+        // Started or not, the running sign-in (if any) now speaks for it.
         starting.delete(startToken);
       }
     },
@@ -436,6 +501,11 @@ export function registerAuthTerminalHandlers(
     async (event, request): Promise<void> => {
       assertSessionWriter(event.sender, request.sessionId);
       revokeSignInTerminalInput(request.sessionId);
+      // CAN-9909 auth-terminal flip: core-daemon owns the sign-in attempt
+      // (the session id is its run id) and stops it, asking main to end the
+      // terminal it staged. When the daemon holds no such attempt or cannot
+      // be reached, main still ends its own terminal: stopping only ends the
+      // window in which the provider writes its credentials.
       try {
         const route = await import('../sign-in-runs/daemon-sign-in-route');
         await route.cancelSignInOnDaemon(request.sessionId);

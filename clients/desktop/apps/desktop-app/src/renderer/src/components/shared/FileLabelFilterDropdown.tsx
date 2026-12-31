@@ -25,12 +25,21 @@ interface FileLabelFilterDropdownProps {
   options: FileLabelFilterOption[];
   hiddenLabelIds: string[];
   onChange: (hiddenLabelIds: string[]) => void;
+  /** Optional controlled open state so hosts can open the menu externally. */
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  /** Prefixes every data-testid so co-mounted instances stay addressable. */
   testIdPrefix?: string;
+  /** Match the canonical Activity-card header action shell. */
   activityCardTrigger?: boolean;
 }
 
+/**
+ * Multi-select file-label filter for the Changed Files card and the Review
+ * Changes file tree: checkbox menu options that stay open on select,
+ * hidden-ids selection state, and an active indicator dot — the same pattern
+ * the Projects header menu uses for project visibility.
+ */
 export function FileLabelFilterDropdown({
   options,
   hiddenLabelIds,
@@ -60,6 +69,7 @@ export function FileLabelFilterDropdown({
 
   const handleOpenSettings = useCallback((): void => {
     setOpen(false);
+    // Expand first so the Files tab reads the request on its initial render.
     requestLabelsSectionExpand();
     openSettings('files');
   }, [openSettings, requestLabelsSectionExpand, setOpen]);
@@ -99,6 +109,7 @@ export function FileLabelFilterDropdown({
           title={title}
           data-testid={`${testIdPrefix}-trigger`}
           data-active={isActive ? 'true' : 'false'}
+          hoverSurface
         />
       )}
       {isActive && (

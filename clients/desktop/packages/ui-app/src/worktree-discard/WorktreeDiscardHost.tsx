@@ -18,6 +18,8 @@ export type { WorktreeDiscarded } from './types';
 
 type LoadedPanel = typeof PanelModule;
 
+// The confirmation UI loads with the first refused removal, not with every
+// route. A manual `import()`, as for the journal review.
 let loadedPanel: LoadedPanel | null = null;
 let pendingLoad: Promise<LoadedPanel> | null = null;
 const listeners = new Set<() => void>();
@@ -41,6 +43,7 @@ function loadPanel(): Promise<LoadedPanel> {
       return module;
     },
     (error: unknown) => {
+      // Let the next refusal retry a failed chunk load.
       pendingLoad = null;
       throw error;
     },
@@ -48,6 +51,16 @@ function loadPanel(): Promise<LoadedPanel> {
   return pendingLoad;
 }
 
+/**
+ * CAN-5336: the one confirmation for discarding a worktree whose ordinary
+ * removal can't finish, opened by `offerWorktreeDiscard` from a refused
+ * single-row removal. Mounted once per host with that host's client; desktop
+ * and Portal differ only in transport and in what they do afterwards.
+ *
+ * `notify` shows the refusal's own message when there is nothing to discard
+ * (no capability, a refused description, or a failed load). `onDiscarded`
+ * runs the host's list and panel cleanup.
+ */
 export function WorktreeDiscardHost({
   client,
   computerScopeKey = null,
@@ -79,6 +92,8 @@ export function WorktreeDiscardHost({
     () => activateWorktreeDiscardComputer(client, computerScopeKey),
     [client, computerScopeKey],
   );
+  // Cancel a lazy opening during the switch's commit, before its promise can
+  // select the old computer again through the still-reused client.
   useLayoutEffect(() => {
     if (token === answered.current) {
       const pending = pendingOffer.current;

@@ -12,6 +12,11 @@ import type {
 import { writeSecretsFile } from './write-secrets-file';
 import { agentSessionRuntime } from '@canopy/core-runtime/node/agent/session';
 
+/**
+ * The RunWithSecrets and WriteSecretsFile members of a chat's injected-tool
+ * runtime, bound to that chat. Hosts add them beside `requestSecrets`, for
+ * the same root local chats only.
+ */
 export function agentSecretUseTools(host: AgentSecretToolHost): {
   runWithSecrets: (
     input: RunWithSecretsInput,

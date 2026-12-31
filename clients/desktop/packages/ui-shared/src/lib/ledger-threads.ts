@@ -1,15 +1,31 @@
+/*
+ * Threads for a Ledger list: each entry with the corrections that correct it,
+ * the way a post gathers its replies. Pure, so the scope panel and the Feed
+ * group the same way.
+ */
+
+/** What grouping reads from an entry. */
 export interface LedgerThreadMember {
   readonly entryId: string;
+  /** The entry this one corrects, when it is a correction. */
   readonly supersedesEntryId?: string;
   readonly createdAt: string;
 }
 
+/** One entry and the loaded corrections that correct it, at any depth. */
 export interface LedgerThread<Entry extends LedgerThreadMember> {
+  /** The entry the thread is about; for an orphan, the correction itself. */
   readonly root: Entry;
+  /**
+   * Corrections of the root and of each other, oldest first. Each keeps its
+   * own `supersedesEntryId`, so a reply to a reply reads as one.
+   */
   readonly corrections: readonly Entry[];
+  /** The root is a correction whose target is not loaded. */
   readonly orphan: boolean;
 }
 
+/** The entry a member corrects, ignoring a reference to itself. */
 function targetOf(entry: LedgerThreadMember): string | undefined {
   const target = entry.supersedesEntryId;
   return target === undefined || target === entry.entryId ? undefined : target;
@@ -19,6 +35,27 @@ function createdTime(entry: LedgerThreadMember): number {
   return Date.parse(entry.createdAt);
 }
 
+/**
+ * Groups loaded entries into threads, in display order. A correction whose
+ * target is loaded joins the target's thread, and chains flatten: a
+ * correction of a correction joins the original's thread. Naturally, a
+ * thread sits where its first member sits in `entries` (lists are newest
+ * first, so that is its most recent member), and appending a next page never
+ * moves a thread already placed.
+ *
+ * `previousOrder`, the root IDs a list last showed, keeps those threads in
+ * that order while the list's entries change in place, so a new correction
+ * never moves its thread. A thread the list did not show goes right after
+ * the nearest shown thread that naturally comes before it, or first when
+ * none does: a new entry, being the newest, goes to the top. A thread counts
+ * as shown when any member's ID is in the order, so an orphan keeps its
+ * place once its target loads and roots its thread.
+ *
+ * A correction whose target is not loaded is an orphan thread of its own.
+ * Entry IDs are unique: a repeated ID keeps its first occurrence. A
+ * self-reference is ignored, and a cycle roots at its member that comes
+ * first.
+ */
 export function groupLedgerThreads<Entry extends LedgerThreadMember>(
   entries: readonly Entry[],
   previousOrder?: readonly string[],
@@ -92,6 +129,7 @@ export function groupLedgerThreads<Entry extends LedgerThreadMember>(
         ) {
           return leftTime - rightTime;
         }
+        // Lists are newest first: later in the list is older.
         return right - left;
       })
       .flatMap((index) => {
@@ -143,6 +181,8 @@ export function groupLedgerThreads<Entry extends LedgerThreadMember>(
   if (previouslyPlaced.length === 0) return naturalThreads;
   previouslyPlaced.sort((left, right) => left.anchorIndex - right.anchorIndex);
 
+  // A thread the list did not show follows the nearest shown thread before
+  // it in natural order; with none before it, it leads the list.
   const leading: LedgerThread<Entry>[] = [];
   const following = new Map<number, LedgerThread<Entry>[]>();
   let lastPlacedIndex: number | undefined;

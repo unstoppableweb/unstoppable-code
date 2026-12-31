@@ -1,13 +1,56 @@
 import type { ProfileRoleId } from '@canopy/protocol/plugin-catalog';
 import {
   DEFAULT_PLUGIN_RECOMMENDATION_ROLE,
+  PROFILE_ROLE_LABELS,
   ROLE_PLUGIN_RECOMMENDATIONS,
+  type ProfileRoleOption,
 } from '@canopy/protocol/plugin-catalog';
 
+/**
+ * The profile roles offered as categories above the Getting started tool
+ * tiles, few enough to share one row. Picking categories reorders the tool
+ * suggestions, so these are the roles with the most distinct shortlists.
+ */
+export const ONBOARDING_CATEGORY_ROLES: readonly ProfileRoleId[] = [
+  'software-engineer',
+  'product-manager',
+  'designer',
+  'founder',
+  'marketing',
+];
+
+/**
+ * The category row's options: the leading roles, then any role the profile
+ * already holds that is not among them, so a saved answer stays visible and
+ * can be turned off.
+ */
+export function onboardingCategoryOptions(
+  selected: readonly ProfileRoleId[],
+): ProfileRoleOption[] {
+  const extra = selected.filter(
+    (role) => !ONBOARDING_CATEGORY_ROLES.includes(role),
+  );
+  return [...ONBOARDING_CATEGORY_ROLES, ...new Set(extra)].map((id) => ({
+    id,
+    label: PROFILE_ROLE_LABELS[id],
+  }));
+}
+
+// The shortlists live in protocol so Marketplace Suggested and this
+// checklist resolve the same role picks. Universal connectors always lead the
+// checklist; the map only orders the following tail.
+
+/**
+ * Append each selected role's shortlist in selection order. A shared plugin is
+ * emitted only once, so choosing another role expands the existing list
+ * without repeating tools the user already saw.
+ */
 export function orderedRolePluginNames(
   selectedRoles: readonly ProfileRoleId[] | null,
   excludedNames: ReadonlySet<string>,
 ): string[] {
+  // A skipped or not-yet-saved role should still receive the strongest
+  // default technical recommendations instead of an unexplained empty tail.
   const effectiveRoles = selectedRoles?.length
     ? selectedRoles
     : [DEFAULT_PLUGIN_RECOMMENDATION_ROLE];
@@ -23,22 +66,43 @@ export function orderedRolePluginNames(
   return names;
 }
 
+/** Figma's generic code-implementation example is wrong for design/PM roles. */
 export const ROLE_PLUGIN_PROMPT_OVERRIDES: Readonly<Record<string, string>> = {
   figma:
     'Summarize the latest changes in my Figma designs and flag what needs review',
 };
 
+/** One hardcoded universally-useful suggestion, ahead of catalog picks. */
 export interface UniversalPluginSuggestionDef {
+  /** Suggestion id — the queue entry persists as `plugin:universal:<id>`. */
   id: string;
   displayName: string;
   description: string;
+  /** The exact try-step prompt. */
   promptText: string;
+  /**
+   * Lowercased curated plugin names that belong to this suggestion; Add
+   * enables every catalog match.
+   */
   pluginNames: readonly string[];
+  /**
+   * The subset of {@link pluginNames} that actually backs the try-step
+   * prompt. The row only advances to its try step when one of THESE is
+   * enabled — enabling Drive alone must not advance a row whose prompt
+   * asks for Gmail and Calendar. Defaults to `pluginNames` when omitted.
+   */
   promptPluginNames?: readonly string[];
+  /** Name used for the logo join (curated MCP catalog key). */
   logoName: string;
+  /** Discovery search prefill for the can't-enable fallback. */
   searchQuery: string;
 }
 
+/**
+ * The universally-useful head of the plugin tail. A row appears only when
+ * its plugin is locally available in the curated marketplace, and always
+ * before role-targeted picks.
+ */
 export const UNIVERSAL_PLUGIN_SUGGESTIONS: readonly UniversalPluginSuggestionDef[] =
   [
     {
@@ -99,10 +163,16 @@ export const UNIVERSAL_PLUGIN_SUGGESTIONS: readonly UniversalPluginSuggestionDef
     },
   ];
 
+/**
+ * Tools connected where they are first needed instead of from a Getting
+ * started tile: GitHub is offered when a push or pull request needs it
+ * (CAN-4006). Their connected-tool examples still appear.
+ */
 const CONNECTED_WHEN_NEEDED_TOOL_KEYS: ReadonlySet<string> = new Set([
   'github',
 ]);
 
+/** The tools step's connection tiles: every recommendation but GitHub. */
 export function checklistConnectionTiles<T extends { key: string }>(
   tools: readonly T[],
 ): T[] {

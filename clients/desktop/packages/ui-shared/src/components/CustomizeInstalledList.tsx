@@ -8,6 +8,7 @@ import { Button } from '../primitives/Button';
 export interface CustomizeInstalledListProps<Entry extends { id: string }> {
   readonly sectionId: string;
   readonly entries: readonly Entry[];
+  /** Collapsed preview size; omitted shows every entry. */
   readonly previewLimit?: number;
   readonly onShowAll?: () => void;
   readonly renderRow: (entry: Entry) => ReactNode;
@@ -28,6 +29,7 @@ function moveFocus(event: KeyboardEvent<HTMLUListElement>): void {
   next.focus();
 }
 
+/** Rows of one headed section, with an optional Show all preview. */
 export function CustomizeInstalledList<Entry extends { id: string }>({
   sectionId,
   entries,
@@ -65,5 +67,6 @@ export function CustomizeInstalledList<Entry extends { id: string }>({
       )}
     </div>
   );
+  // Columns follow this section's actual width (see the grid class).
   return <div className="@container">{rows}</div>;
 }

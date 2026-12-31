@@ -1,4 +1,11 @@
 #!/usr/bin/env node
+// Native eligibility probe for the restricted Codex delegation boundary.
+// Run: node --import tsx apps/desktop-app/tests/electron/verify-delegation-codex-runtime.mjs [output.json]
+// Uses the shared runtime, canonical user home, temporary capability roots and
+// loopback scripted inference. No paid model call or real credential read.
+// A selected-skill peer stays alive while a restricted thread attempts its exact
+// skill reference; a later peer turn must still succeed. This is not evidence
+// for all file-policy, environment, lifecycle, or durable delivery requirements.
 import { createServer } from 'node:http';
 import {
   mkdtemp,
@@ -149,7 +156,9 @@ const server = createServer((request, response) => {
   request.on('end', () => {
     try {
       inspect(JSON.parse(Buffer.concat(chunks).toString()));
-    } catch {}
+    } catch {
+      // Non-JSON requests are left to the mock server's normal response path.
+    }
   });
   void handleLlmRequest(
     request,

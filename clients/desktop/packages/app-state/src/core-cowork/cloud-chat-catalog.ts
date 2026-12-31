@@ -1,6 +1,6 @@
 import { createStore, type StoreApi } from 'zustand/vanilla';
 import {
-  CORE_CHAT_INSTRUCTION_DEFINITIONS,
+  CORE_INSTRUCTION_DEFINITIONS,
   CatalogSelectionGetResultSchema,
   CatalogSnapshotGetResultSchema,
   CoreChatLifecycleResultSchema,
@@ -41,6 +41,7 @@ import {
   isUnknownWriteError,
 } from './unknown-outcome';
 
+/** The cloud chat a catalog reads and writes for (web core ids, unprefixed). */
 export interface CloudChatCatalogScope {
   readonly workspaceId: string;
   readonly worktreeId: string;
@@ -53,26 +54,61 @@ export interface CloudChatCatalogState {
   status: CloudChatCatalogStatus;
   models: ModelCatalog;
   plugins: RemoteControlPluginCatalog | null;
+  /**
+   * MCP servers the web core won't run now (signed out, not connected, off),
+   * which the picker leaves out; a surface showing a chat's servers with
+   * their state lists them from here (CAN-6608).
+   */
   unavailableMcpServers: readonly RemoteControlPluginCatalogMcpServer[];
+  /**
+   * The snapshot's entries as read, for a surface that matches this
+   * computer's items to the cloud's (CAN-6176).
+   */
   entries: readonly CatalogEntry[];
+  /**
+   * The snapshot marks the plugins this desktop uploaded (CAN-6725), so one
+   * without the mark was never copied from it. False on the web, and against
+   * a web core that predates the mark.
+   */
   thisDesktopUploads: boolean;
   selections: RemoteControlChatTabPluginSelections;
+  /** The selection revision of the last read (`core.catalog.selection.get`). */
   selectionRevision: number | null;
+  /**
+   * The stamp of the project defaults the last read's selection used, which
+   * a save names (CAN-9977); null when the web core sends none.
+   */
   selectionDefaultsRevision: string | null;
+  /** A write met a newer selection; the store re-read it. */
   selectionConflict: boolean;
   currentModel: string | undefined;
 }
 
 export interface CloudChatCatalog {
   readonly store: StoreApi<CloudChatCatalogState>;
+  /** Reads the snapshot and the chat's selection. */
   refresh(): Promise<void>;
+  /** `core.chat.update` action `chat.set_model` on the web core. */
   setModel(modelId: string): Promise<void>;
+  /**
+   * `core.chat.update` action `chat.patch_tab_settings` with the selection.
+   * The web core serves chat selections there, not through
+   * `core.catalog.selection.update`, and takes no expected revision; a
+   * `core.chat.revisionConflict` re-reads and flags the conflict. With
+   * `basedOnDefaultsRevision`, a save refused because the project's defaults
+   * changed re-reads and rejects with {@link CatalogDefaultsChangedError}
+   * (CAN-9977).
+   */
   setSelections(
     next: RemoteControlChatTabPluginSelections,
     basedOnDefaultsRevision?: string,
   ): Promise<void>;
 }
 
+/**
+ * A selection save the web core refused because the project's defaults
+ * changed since the picker read them (CAN-9977). The selection was read again.
+ */
 export class CatalogDefaultsChangedError extends Error {
   constructor() {
     super(
@@ -82,6 +118,7 @@ export class CatalogDefaultsChangedError extends Error {
   }
 }
 
+/** What a model or selection change that may have landed says (CAN-7196). */
 export const CATALOG_CHANGE_UNKNOWN =
   "Couldn't confirm that change. Showing the current setting.";
 
@@ -94,6 +131,7 @@ const SET_MODEL_PROVIDERS = [
   'opencode',
 ] as const;
 
+/** A skill's Source when the web core sends no label for it. */
 const SKILL_SOURCE_LABELS: Readonly<Record<CatalogEntry['source'], string>> = {
   bundled: 'Built-in',
   user: 'Custom skills',
@@ -109,6 +147,11 @@ const emptySelections = (): RemoteControlChatTabPluginSelections => ({
   mcpServerRefs: [],
 });
 
+/**
+ * A model entry as the hosted catalog row it lists, for a web core that sent
+ * no `cloudModels`: Core's provider is the row's vendor. The entries carry no
+ * family, Legacy flag or default, so those stay absent.
+ */
 function projectableModelOf(
   entry: CatalogEntry,
 ): ProjectableCloudModelOption | null {
@@ -134,6 +177,15 @@ function projectableModelOf(
   };
 }
 
+/**
+ * The models a cloud chat's composer offers, projected exactly as the web's
+ * picker projects them (`toModelCatalog`), so they group by vendor and family
+ * and carry the AI Credits source, the Legacy flag and the owner's default
+ * (CAN-6753). The rows come from the hosted catalog the web core answers at
+ * revision 2, or from the entries when it sent none. A model the account's
+ * library keeps locked is left out: nothing a chat runs or defaults to may be
+ * one. The picker lists those through {@link cloudChatPickerModels}.
+ */
 export function cloudChatModels(
   entries: readonly CatalogEntry[],
   cloudModels?: CatalogCloudModels,
@@ -162,6 +214,14 @@ function hostedModelCatalog(cloudModels: CatalogCloudModels): ModelCatalog {
   );
 }
 
+/**
+ * The rows a cloud chat's picker lists when the owner's library keeps some
+ * models locked, as the web's picker lists them (CAN-6937): every model in
+ * catalog order, the locked ones marked `libraryEligibility: 'locked'`, with
+ * the access that says how to unlock them. Null when the catalog names no
+ * access, one that unlocks nothing, or no locked model: the picker then
+ * lists {@link cloudChatModels} alone, as before.
+ */
 export function cloudChatPickerModels(cloudModels?: CatalogCloudModels): {
   readonly access: Exclude<ModelLibraryAccess, 'unlocked'>;
   readonly models: ModelCatalog;
@@ -178,7 +238,9 @@ export function cloudChatPickerModels(cloudModels?: CatalogCloudModels): {
 interface MappedCatalog {
   readonly models: ModelCatalog;
   readonly plugins: RemoteControlPluginCatalog;
+  /** MCP servers with a ref that the web core won't run now. */
   readonly unavailableMcpServers: readonly RemoteControlPluginCatalogMcpServer[];
+  /** Selection refs by entry id, from the entries' own `selectionRef`. */
   readonly refs: ReadonlyMap<
     string,
     Partial<RemoteControlChatTabPluginSelections>
@@ -186,6 +248,19 @@ interface MappedCatalog {
   readonly withoutRef: number;
 }
 
+/**
+ * The snapshot as the shared pickers read it. Only entries the web core will
+ * run are offered: a locked model or an unavailable capability is left out of
+ * the lists (the cloud composer has no unlock or sign-in flow), while its ref
+ * is kept so saving a selection does not drop it. Entries without a ref are
+ * left out entirely. The models come from {@link cloudChatModels}, from the
+ * revision 2 `cloudModels` when the snapshot carries them.
+ *
+ * Source reads the web core's label for each entry, never a raw id. A curated
+ * skill is a member of a curated plugin the catalog also lists, so it is
+ * offered through that plugin, as the web's picker does, and listed on its
+ * own only while `selectedEntryIds` names it (CAN-6397).
+ */
 function mapCloudChatCatalog(
   entries: readonly CatalogEntry[],
   selectedEntryIds: readonly string[] = [],
@@ -242,6 +317,8 @@ function mapCloudChatCatalog(
           pluginName: ref.pluginName,
           name: entry.name,
           description: entry.description,
+          // The marketplace's name; its id is `marketplace:<uuid>` or
+          // `cloud-curated`, which no one should read.
           marketplaceName: entry.sourceLabel ?? 'Marketplace',
           claudeSupported: support?.claude ?? true,
           codexSupported: support?.codex ?? true,
@@ -255,6 +332,7 @@ function mapCloudChatCatalog(
           break;
         }
         refs.set(mcpServerEntryId(ref), { mcpServerRefs: [ref] });
+        // A server that needs signing in may carry no state of its own.
         const connectionState =
           content.connectionState ??
           (entry.availability === 'auth_required'
@@ -299,6 +377,7 @@ function mapCloudChatCatalog(
   };
 }
 
+/** The selection the ids name, through the refs the snapshot carried. */
 function selectionsOf(
   ids: readonly string[],
   refs: MappedCatalog['refs'],
@@ -327,6 +406,7 @@ const isRevisionConflict = (error: unknown): boolean =>
   error instanceof CoreCoworkRequestError &&
   error.payload.code === 'core.chat.revisionConflict';
 
+/** The web core's refusal of a save made against older defaults. */
 const isDefaultsChanged = (error: unknown): boolean =>
   isRevisionConflict(error) &&
   error instanceof CoreCoworkRequestError &&
@@ -335,6 +415,14 @@ const isDefaultsChanged = (error: unknown): boolean =>
   'cloudCode' in error.payload.details &&
   error.payload.details.cloudCode === 'workspace_defaults_changed';
 
+/**
+ * A project's catalog snapshot read (`core.catalog.snapshot.get`), at the
+ * compatibility revision first. Older web cores reject that optional
+ * revision at parameter validation, so only that refusal retries this read
+ * at the existing model-catalog revision. Transient and permission failures
+ * keep their own error and never downgrade it. `latch` remembers a web core
+ * that refused, so the reads after it skip the rejected request.
+ */
 async function readCatalogSnapshotReply(
   invoker: CoreCoworkInvoker,
   workspaceId: string,
@@ -356,22 +444,37 @@ async function readCatalogSnapshotReply(
     revision: CORE_CATALOG_SNAPSHOT_GET_COMPATIBILITY_REVISION,
   });
   if (reply.ok || reply.error.kind !== 'invalid_argument') return reply;
+  // Latch only when the older revision succeeds, which shows the revision
+  // was what the web core refused.
   const fallback = await atSchemaRevision();
   if (fallback.ok) latch.compatibilityRefused = true;
   return fallback;
 }
 
+/** A default model a cloud project's settings offer. */
 export interface CloudProjectModelOption {
   readonly id: string;
   readonly label: string;
+  /** Listed but not choosable: the account's library keeps it locked. */
   readonly disabled: boolean;
 }
 
+/** What a cloud project's settings choose its defaults from. */
 export interface CloudProjectCatalog {
   readonly plugins: RemoteControlPluginCatalog;
+  /** Null when the web core answered no hosted model catalog. */
   readonly models: readonly CloudProjectModelOption[] | null;
 }
 
+/**
+ * What a cloud project's defaults are chosen from (CAN-7053), from one read
+ * of its catalog snapshot. The plugins are mapped as a chat's picker maps
+ * them, so the project's settings offer what its chats offer; a curated
+ * skill the defaults already name stays on offer, as a chat's selected one
+ * does. The models are the hosted catalog's rows in its order, as the web's
+ * settings dialog lists them: a model the library keeps locked is listed
+ * but can't be chosen.
+ */
 export async function readCloudProjectCatalog(
   invoker: CoreCoworkInvoker,
   workspaceId: string,
@@ -399,10 +502,12 @@ export async function readCloudProjectCatalog(
   };
 }
 
+/** The catalog of one cloud chat over the web core (CAN-5972). */
 export function createCloudChatCatalog(
   invoker: CoreCoworkInvoker,
   scope: CloudChatCatalogScope,
   options: {
+    /** Development diagnostics only; never user copy. */
     readonly logDev?: (message: string) => void;
   } = {},
 ): CloudChatCatalog {
@@ -421,11 +526,17 @@ export function createCloudChatCatalog(
   }));
   let refs: MappedCatalog['refs'] = new Map();
   let reads = 0;
+  // Model writes run one at a time, in the order chosen. Only the latest
+  // choice may roll the display back, and only to the last saved model.
   let savedModel: string | undefined;
   let modelChoice = 0;
   let modelWrites: Promise<void> = Promise.resolve();
   let pendingModels = 0;
+  // Moves when a model write starts or settles, so a read that overlapped one
+  // never projects its model.
   let modelEpoch = 0;
+  // Capability writes run one at a time; a write a newer choice superseded
+  // while it waited is never sent, so the newest choice is the last applied.
   let selectionChoice = 0;
   let selectionWrites: Promise<void> = Promise.resolve();
 
@@ -444,6 +555,8 @@ export function createCloudChatCatalog(
     };
   };
 
+  // Set once a web core refuses the compatibility revision, so later
+  // refreshes of this catalog skip the rejected request.
   const revisionLatch = { compatibilityRefused: false };
   const readSnapshot = (): Promise<CanopyCoreRelayLikeReply> =>
     readCatalogSnapshotReply(invoker, scope.workspaceId, revisionLatch);
@@ -473,6 +586,7 @@ export function createCloudChatCatalog(
       ).tabs.items.find((item) => item.chatId === scope.chatId);
       const model = tab?.settings?.model ?? tab?.modelId ?? undefined;
       if (read !== reads) return;
+      // A choice made or still saving since the read began wins over it.
       const readModel =
         epochAtRead === modelEpoch && pendingModels === 0 ? model : undefined;
       if (readModel !== undefined) savedModel = readModel;
@@ -513,6 +627,8 @@ export function createCloudChatCatalog(
       const option = store
         .getState()
         .models.find((model) => model.id === modelId);
+      // The web core derives the provider from the model; the wire still
+      // requires one, so send the row's own provider or harness.
       const providerType =
         SET_MODEL_PROVIDERS.find(
           (provider) =>
@@ -544,6 +660,9 @@ export function createCloudChatCatalog(
         await write;
         savedModel = modelId;
       } catch (error) {
+        // Its answer never came, so it may have landed: the chat is read
+        // again below, never rolled back to a model it may no longer have
+        // (CAN-7196).
         unknown = isUnknownWriteError(error);
         if (!unknown) {
           if (choice === modelChoice)
@@ -557,6 +676,7 @@ export function createCloudChatCatalog(
       if (!unknown) return;
       if (choice === modelChoice)
         await refresh().catch(() => {
+          // Unread: the last saved model is the one known to stand.
           if (choice === modelChoice)
             store.setState({ currentModel: savedModel });
         });
@@ -580,7 +700,9 @@ export function createCloudChatCatalog(
       const choice = ++selectionChoice;
       const write = selectionWrites.then(async () => {
         if (choice !== selectionChoice) return;
-        CORE_CHAT_INSTRUCTION_DEFINITIONS['core.chat.update'].result.parse(
+        // Update's own result: a save's capability state may exceed the
+        // lifecycle catchall's 32 KiB JSON bound (CAN-6092).
+        CORE_INSTRUCTION_DEFINITIONS['core.chat.update'].result.parse(
           unwrap(
             await invoker.request('core.chat.update', {
               ...envelope(),
@@ -600,6 +722,8 @@ export function createCloudChatCatalog(
       try {
         await write;
       } catch (error) {
+        // Its answer never came, so it may have landed: the selection is
+        // read again and shown as it stands (CAN-7196).
         if (isUnknownWriteError(error)) {
           if (choice === selectionChoice)
             await refresh().catch(() => undefined);
@@ -607,6 +731,8 @@ export function createCloudChatCatalog(
         }
         if (!isRevisionConflict(error)) throw error;
         if (choice === selectionChoice) await refresh(true);
+        // The picker stays open and moves the person's edits onto the
+        // selection just read, instead of closing on a save that never landed.
         if (isDefaultsChanged(error)) throw new CatalogDefaultsChangedError();
         return;
       }

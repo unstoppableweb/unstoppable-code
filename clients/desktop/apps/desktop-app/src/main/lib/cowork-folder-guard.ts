@@ -3,9 +3,11 @@ import { mkdir } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import type { CoworkFolderStatus } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   assertExternalCoworkRoot,
+  checkExternalCoworkRoot,
   filesystemErrorCode,
   prepareExternalCoworkDirectory,
 } from '@canopy/core-runtime/node/workspace/cowork-folder';
@@ -45,43 +47,25 @@ function requireCoworkRoot(workspaceId: string): string | null {
   return root;
 }
 
+/** Core send policy over the host's authoritative, currently registered roots. */
+export async function checkCoworkExternalFolder(
+  projectId: string,
+): Promise<CoworkFolderStatus> {
+  validateId(projectId, 'projectId');
+  const workspaceId = resolveCoworkWorkspaceId(projectId);
+  const root = requireCoworkRoot(workspaceId);
+  return root === null
+    ? { kind: 'managed' }
+    : checkExternalCoworkRoot(workspaceId, root);
+}
+
 export async function assertCoworkWorkspaceRootPresent(
   projectId: string,
-  assertRoot = assertExternalCoworkRoot,
 ): Promise<void> {
   validateId(projectId, 'projectId');
   const workspaceId = resolveCoworkWorkspaceId(projectId);
   const root = requireCoworkRoot(workspaceId);
-  if (root !== null) await assertRoot(workspaceId, root);
-}
-
-export async function loadCoworkWorkspaceRoot(
-  workspaceId: string,
-): Promise<'known' | 'not_cowork' | 'unreadable'> {
-  useWorkspaceRegistryRoot(getWorkspacesRootDir());
-  const known = (): 'known' | 'not_cowork' | undefined => {
-    const type = getWorkspaceType(workspaceId);
-    if (type !== null && type !== 'cowork') return 'not_cowork';
-    return getCoworkRootDecision(workspaceId) === undefined
-      ? undefined
-      : 'known';
-  };
-  const before = known();
-  if (before) return before;
-  const { readAllSidebarItemsSnapshot } = await import('./sidebar-items');
-  const index = await readAllSidebarItemsSnapshot({
-    persistRemovalCleanup: false,
-  }).then(
-    ({ indexAuthority }) => indexAuthority,
-    () => 'unreadable' as const,
-  );
-  return (
-    known() ??
-    (getWorkspaceType(workspaceId) === null &&
-    (index === 'ok' || index === 'absent')
-      ? 'not_cowork'
-      : 'unreadable')
-  );
+  if (root !== null) await assertExternalCoworkRoot(workspaceId, root);
 }
 
 function containedPath(root: string, destination: string): string | null {
@@ -106,6 +90,10 @@ function assertDecidedManagedHome(destination: string): void {
     throw coworkSettingsUnavailable();
 }
 
+/**
+ * Path-only legacy writers still share this guard. Resolve safety at write time,
+ * including callers that copied a destination before the folder disappeared.
+ */
 export async function ensureWorkspaceWriteDirectory(
   directory: string,
   mode?: number,
@@ -133,6 +121,7 @@ export async function ensureWorkspaceWriteDirectory(
   await mkdir(destination, { recursive: true, mode });
 }
 
+/** Reclassify only when a fresh check proves the external root disappeared. */
 export async function withCoworkWrite<T>(
   projectId: string,
   write: () => Promise<T>,
@@ -175,14 +164,14 @@ export async function withWorkspaceDirectoryWrite<T>(
   }
 }
 
+/** Both permanent legacy keying and canonical Work Entry keying. */
 export async function assertCoworkChatRootPresent(
   projectId: string,
   worktreeId: string,
-  assertRoot = assertExternalCoworkRoot,
 ): Promise<void> {
   useWorkspaceRegistryRoot(getWorkspacesRootDir());
   if (projectId === STANDALONE_CHAT_PROJECT_ID) {
-    await assertCoworkWorkspaceRootPresent(worktreeId, assertRoot);
+    await assertCoworkWorkspaceRootPresent(worktreeId);
     return;
   }
   if (isBotProjectId(projectId)) return;
@@ -204,5 +193,5 @@ export async function assertCoworkChatRootPresent(
       throw coworkSettingsUnavailable();
   }
   if (getWorkspaceType(projectId) === 'cowork')
-    await assertCoworkWorkspaceRootPresent(projectId, assertRoot);
+    await assertCoworkWorkspaceRootPresent(projectId);
 }

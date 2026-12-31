@@ -109,11 +109,23 @@ export interface WorkspaceApprovalsStore {
     workspaceId: string,
     ruleId: string,
   ) => Promise<ApprovalsFile>;
+  /**
+   * Marks a workspace's approvals file as having an unconfirmed save outcome
+   * (e.g. a daemon save whose durability or transport settlement was unknown),
+   * retaining every known deny rule until a later confirmed save clears it.
+   */
   readonly recordUnconfirmedWorkspaceSave: (
     workspaceId: string,
     retainedDenies: readonly ApprovalRule[],
   ) => void;
+  /** Clears any unconfirmed-save latch after a subsequent save is confirmed. */
   readonly clearUnconfirmedWorkspaceSave: (workspaceId: string) => void;
+  /**
+   * Serializes an external workspace approvals mutation (e.g. a daemon IPC
+   * write) behind the same per-workspace mutation queue and in-flight read
+   * barrier as local writes, so `readWorkspaceApprovalsResult` blocks until
+   * the mutation settles and latches any unconfirmed-save state.
+   */
   readonly runWithWorkspaceWriteBarrier: <T>(
     workspaceId: string,
     task: (helpers: {
@@ -185,6 +197,11 @@ export function unionDenies(
   return Array.from(denies.values());
 }
 
+/**
+ * Node filesystem I/O for durable atomic approval writes inside `dataRoot`.
+ * Refuses paths escaping `dataRoot` and throws `StorageOutcomeUnknownError` if
+ * the parent directory flush fails after the rename installed the file.
+ */
 export function createNodeApprovalsFileIo(options: {
   readonly dataRoot: string;
   readonly syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>;
@@ -318,7 +335,9 @@ export function createNodeApprovalsFileIo(options: {
           try {
             await assertLinkFreeUnderRoot(parent);
             await rm(temporaryPath, { force: true });
-          } catch {}
+          } catch {
+            // Ignore cleanup failure or a parent replaced by a symlink.
+          }
         }
         throw error;
       }
@@ -343,6 +362,11 @@ export function createNodeApprovalsFileIo(options: {
   };
 }
 
+/**
+ * Durable per-workspace `approvals.json` store preserving serialization,
+ * fail-closed unreadable handling, file-write narrowing markers, and
+ * unconfirmed deny retention across failed directory flushes (CAN-4469).
+ */
 export function createWorkspaceApprovalsStore(
   options: WorkspaceApprovalsStoreOptions,
 ): WorkspaceApprovalsStore {
@@ -641,6 +665,11 @@ export function createWorkspaceApprovalsStore(
   };
 }
 
+/**
+ * The preferences fields that approval readers re-read as approval authority.
+ * Not here: App Advisor project agent access (applied in memory only after a
+ * confirmed save) and capability opt-ins such as managed delegation.
+ */
 export interface PreferencesApprovalAuthority {
   globalApprovalRules: readonly ApprovalRule[];
   approvalDefaults: ApprovalDefaults;
@@ -652,6 +681,16 @@ export interface ChatApprovalStateKey {
   readonly chatId: string;
 }
 
+/**
+ * Whether saving `next` over `previous` may revoke a file-write grant: it
+ * drops a file-write allow or adds a file-write deny. An unknown `previous`
+ * may.
+ */
+/**
+ * Raised when an add names an existing rule id with different contents. Adds
+ * never replace a stored rule, so an add cannot silently drop an allow (or
+ * any other authority) that was granted under the same id.
+ */
 export class ApprovalRuleIdConflictError extends Error {
   constructor(readonly ruleId: string) {
     super(
@@ -674,6 +713,12 @@ function stableRuleJson(value: unknown): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableRuleJson(v)}`).join(',')}}`;
 }
 
+/**
+ * The rules after adding `rule`: appended when its id is new, unchanged when
+ * an identical rule is already stored (so a same-key retry rewrites the same
+ * content and confirms durability), and refused when the id holds a different
+ * rule.
+ */
 export function addApprovalRuleOnce(
   existing: readonly ApprovalRule[],
   rule: ApprovalRule,
@@ -756,6 +801,12 @@ function chatApprovalStateKey(chat: ChatApprovalStateKey): string {
   return `${chat.projectId}\u0000${chat.worktreeId}\u0000${chat.chatId}`;
 }
 
+/**
+ * Isolated approval-rule revision tracker for one authority instance (daemon or
+ * Electron main). Tracks workspace rule tiers, global preferences authority,
+ * in-flight saves, file-write narrowing markers, and one monotonic authority
+ * revision (ADR 22a rule 2, CAN-4129).
+ */
 export function createApprovalRuleRevisions(): ApprovalRuleRevisions {
   const workspaceRuleRevisions = new Map<string, number>();
   const workspaceRuleSavesInFlight = new Map<string, number>();
@@ -785,7 +836,9 @@ export function createApprovalRuleRevisions(): ApprovalRuleRevisions {
       for (const listener of Array.from(approvalAuthorityListeners)) {
         try {
           listener(revision);
-        } catch {}
+        } catch {
+          // One listener must not stop the others; the broker reports its own errors.
+        }
       }
     });
   }
@@ -884,6 +937,10 @@ export function createApprovalRuleRevisions(): ApprovalRuleRevisions {
     markPreferencesAuthorityUnconfirmed(
       confirmed: PreferencesApprovalAuthority,
     ): void {
+      // Several uncertain saves can overlap before any settles. Keep the most
+      // restrictive view of all of them: an allow survives only if every
+      // snapshot still holds it, every deny is kept, and defaults take the
+      // least permissive mode, so a later uncertain revocation is never lost.
       const previous = confirmedPreferencesAuthority;
       confirmedPreferencesAuthority =
         previous === null
@@ -1029,24 +1086,22 @@ export function createApprovalRuleRevisions(): ApprovalRuleRevisions {
   };
 }
 
+/**
+ * The repo-committed `canopy.json` `approvals` block, resolved for a given
+ * workspace and normalized into the shape the approval subsystem consumes.
+ * `rules` is always an array (empty when there is no manifest, no `approvals`
+ * block, or the manifest fails to parse); `defaultMode` is only present when
+ * the manifest defines one and is never `'full-access'`.
+ */
 export interface WorkspaceApprovalsManifest {
-  status: 'missing' | 'ok' | 'unreadable';
   defaultMode?: ApprovalMode;
   rules: ApprovalRule[];
-  rulesSkipped?: boolean;
-  repoRoot?: ApprovalRepoRoot;
-}
-
-export interface ApprovalRepoRoot {
-  readonly path: string;
-  readonly configured: string;
-  readonly confirmed: boolean;
 }
 
 export interface WorkspaceApprovalsManifestHost {
   readonly resolveRepoRoot: (
     workspaceId: string,
-  ) => Promise<string | ApprovalRepoRoot | undefined>;
+  ) => Promise<string | undefined>;
   readonly canopyJson: Pick<CanopyJsonSourcePort, 'candidates' | 'read'>;
   readonly revisions: ApprovalRuleRevisions;
 }
@@ -1058,18 +1113,14 @@ export interface WorkspaceApprovalsManifestReader {
   readonly stopWatchers: () => void;
 }
 
-function emptyManifest(
-  status: WorkspaceApprovalsManifest['status'],
-): WorkspaceApprovalsManifest {
-  return {
-    status,
-    ...(status === 'unreadable'
-      ? { defaultMode: FAIL_CLOSED_APPROVAL_MODE }
-      : {}),
-    rules: [],
-  };
+function emptyManifest(): WorkspaceApprovalsManifest {
+  return { rules: [] };
 }
 
+/**
+ * Defense-in-depth de-escalation: repo-committed `canopy.json` may never set
+ * `'full-access'`, even if a custom canopyJson port bypassed parse-time checks.
+ */
 function safeManifestDefaultMode(mode: unknown): ApprovalMode | undefined {
   if (!isApprovalMode(mode) || mode === 'full-access') {
     return undefined;
@@ -1113,7 +1164,9 @@ export function createWorkspaceApprovalsManifestReader(
         }
       });
       manifestWatchers.set(workspaceId, { repoRoot, watcher });
-    } catch {}
+    } catch {
+      // The next read retries a root that cannot be watched yet.
+    }
   }
 
   function observeManifest(
@@ -1123,7 +1176,6 @@ export function createWorkspaceApprovalsManifestReader(
     const observed = JSON.stringify([
       manifest.defaultMode ?? null,
       manifest.rules,
-      manifest.status === 'unreadable',
     ]);
     const previous = observedManifests.get(workspaceId);
     observedManifests.set(workspaceId, observed);
@@ -1146,29 +1198,15 @@ export function createWorkspaceApprovalsManifestReader(
       workspaceId: string,
     ): Promise<WorkspaceApprovalsManifest> {
       try {
-        const resolved = await host.resolveRepoRoot(workspaceId);
-        if (!resolved) {
-          return observeManifest(workspaceId, emptyManifest('missing'));
+        const repoRoot = await host.resolveRepoRoot(workspaceId);
+        if (!repoRoot) {
+          return observeManifest(workspaceId, emptyManifest());
         }
-        const repoRoot =
-          typeof resolved === 'string' ? resolved : resolved.path;
-        const lookup =
-          typeof resolved === 'string' ? {} : { repoRoot: resolved };
         watchManifestRoot(workspaceId, repoRoot);
 
         const verdict = await host.canopyJson.read(repoRoot);
         if (verdict.kind !== 'valid' || !verdict.file.approvals) {
-          const withoutRules = observeManifest(
-            workspaceId,
-            emptyManifest(
-              verdict.kind === 'valid'
-                ? 'ok'
-                : verdict.kind === 'missing'
-                  ? 'missing'
-                  : 'unreadable',
-            ),
-          );
-          return { ...withoutRules, ...lookup };
+          return observeManifest(workspaceId, emptyManifest());
         }
 
         const defaultMode = safeManifestDefaultMode(
@@ -1177,37 +1215,47 @@ export function createWorkspaceApprovalsManifestReader(
         const rules = normalizeApprovalRules(
           verdict.file.approvals.rules ?? [],
         );
-        const manifest = observeManifest(workspaceId, {
-          status: 'ok',
+        return observeManifest(workspaceId, {
           ...(defaultMode !== undefined ? { defaultMode } : {}),
           rules,
         });
-        return {
-          ...manifest,
-          ...lookup,
-          ...(verdict.approvalRulesSkipped && { rulesSkipped: true }),
-        };
       } catch {
-        return observeManifest(workspaceId, emptyManifest('unreadable'));
+        return observeManifest(workspaceId, emptyManifest());
       }
     },
   };
 }
 
+/**
+ * The three chat contexts that carry independent approval-mode defaults.
+ * See `ApprovalDefaults` (`worktree` | `cowork` | `appAdvisor`).
+ */
 export type ApprovalSurface = 'worktree' | 'cowork' | 'app-advisor';
 
 export interface ResolveApprovalModeInput {
+  /** Per-tab explicit mode override, set directly by the user for one chat tab. */
   tabMode?: ApprovalMode;
+  /** Hook/automation-provided mode override for the current turn. */
   hookMode?: ApprovalMode;
+  /** Workspace-local `approvals.json` default mode. */
   workspaceDefault?: ApprovalMode;
+  /**
+   * Repo-committed `canopy.json` `approvals.defaultMode`, already de-escalated
+   * at parse time (`'full-access'` never reaches this field).
+   */
   canopyJsonDefault?: ApprovalMode;
   surface: ApprovalSurface;
   defaults: ApprovalDefaults;
 }
 
+/** Product default for a fresh profile when a surface key is missing. */
 export const PRODUCT_DEFAULT_APPROVAL_MODE: ApprovalMode =
   DEFAULT_APPROVAL_DEFAULTS.worktree;
 
+/**
+ * Fail-closed fallback for an approval decision made on evidence we do not
+ * actually have (unresolvable target or degraded preferences read).
+ */
 export const UNRESOLVABLE_TARGET_APPROVAL_MODE: ApprovalMode =
   FAIL_CLOSED_APPROVAL_MODE;
 
@@ -1218,6 +1266,10 @@ export const DEGRADED_READ_APPROVAL_DEFAULTS: Readonly<ApprovalDefaults> =
     appAdvisor: UNRESOLVABLE_TARGET_APPROVAL_MODE,
   });
 
+/**
+ * Chat project ids that are sentinels rather than real workspace ids. Their
+ * owning workspace must be resolved before reading approval state.
+ */
 export const SENTINEL_CHAT_PROJECT_IDS: ReadonlySet<string> = new Set([
   CODE_REVIEW_CHAT_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
@@ -1266,6 +1318,7 @@ export function leastPermissiveDefaults(
   };
 }
 
+/** Unifies all surfaces to the least permissive configured surface mode. */
 export function unifyApprovalDefaults(
   defaults: ApprovalDefaults,
 ): ApprovalDefaults {
@@ -1292,6 +1345,11 @@ export function defaultsKeyForSurface(
   return 'worktree';
 }
 
+/**
+ * Resolves the effective approval mode for a chat turn. An explicit local tab
+ * choice is authoritative. Repository-owned canopy.json and hook modes can
+ * only make the workspace/surface default less permissive.
+ */
 export function resolveApprovalMode(
   input: ResolveApprovalModeInput,
 ): ApprovalMode {
@@ -1312,6 +1370,7 @@ export function resolveApprovalMode(
   return repositoryClampedDefault;
 }
 
+/** Classifies an owning project/workspace id into an `ApprovalSurface`. */
 export function classifyApprovalSurface(
   projectId: string,
   isCoworkWorkspace: (workspaceId: string) => boolean,
@@ -1325,8 +1384,20 @@ export function classifyApprovalSurface(
   return 'worktree';
 }
 
+/**
+ * Trusted host adapter for approval rule paths (CAN-3166).
+ *
+ * The approval rules operations carry portable rule targets: a `file-write` or
+ * `browser-upload` path crosses the protocol boundary only as a
+ * worktree-relative path or as an opaque host reference. This module, which
+ * runs only on the host (Electron main and the core daemon on the same
+ * machine), projects the paths persisted in approvals.json, canopy.json and
+ * preferences.json to and from that portable form.
+ */
+
 type HostApprovalRuleTarget = ApprovalRule['target'];
 
+/** Raised when a portable target cannot be projected to a host path. */
 export class InvalidPortableApprovalTargetError extends Error {
   constructor(message: string) {
     super(message);
@@ -1384,6 +1455,7 @@ function hostPath(target: {
   return undefined;
 }
 
+/** Projects a persisted rule target to its portable form. */
 export function toPortableApprovalTarget(
   target: HostApprovalRuleTarget,
 ): CoreApprovalStoredRuleTarget {
@@ -1407,6 +1479,7 @@ export function toPortableApprovalTarget(
   }
 }
 
+/** Projects a portable rule target back to the host path it stands for. */
 export function fromPortableApprovalTarget(
   target: CoreApprovalStoredRuleTarget,
 ): HostApprovalRuleTarget {
@@ -1435,6 +1508,7 @@ export function fromPortableApprovalTarget(
   }
 }
 
+/** Projects a persisted rule to its portable form. */
 export function toPortableApprovalRule(
   rule: ApprovalRule,
 ): CoreApprovalStoredRule {
@@ -1447,6 +1521,7 @@ export function toPortableApprovalRule(
   };
 }
 
+/** Projects a portable rule back to the persisted host form. */
 export function fromPortableApprovalRule(
   rule: CoreApprovalStoredRule,
 ): ApprovalRule {

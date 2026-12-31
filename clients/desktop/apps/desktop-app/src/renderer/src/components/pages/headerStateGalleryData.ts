@@ -5,14 +5,28 @@ import type {
 import type { SidebarItem } from '@canopy/desktop-shared/types';
 import type { BranchSyncAction } from '@/lib/githubBranchActions';
 
+/**
+ * Fixtures for the Header States gallery page
+ * ({@link ../pages/HeaderStateGalleryPage}).
+ *
+ * Kept apart from the page so the state matrix reads as data: adding a state
+ * means adding one entry here, not editing render code. Mirrors how
+ * `worktreeStateGalleryData` backs the Worktree States page.
+ */
+
 export const HEADER_STATE_GALLERY_PROJECT_ID = 'header-states-gallery';
 
+/** Every store slice one header instance needs, all keyed by worktree. */
 export interface HeaderGalleryState {
+  /** Stable worktree id; also the store key suffix. */
   id: string;
+  /** Row caption in the gallery. */
   title: string;
+  /** Why this state exists / what to look at. */
   note: string;
   branchName: string;
   baseBranch?: string;
+  /** Archived-chat count driving the archive control's corner badge. */
   archivedChats?: number;
   projects?: {
     uncommittedChanges?: boolean;
@@ -60,6 +74,10 @@ function singleRepo(status: PrStatusData | null): WorktreePrStatus {
   };
 }
 
+/**
+ * The state matrix. Ordered roughly as a branch's life runs: clean → local
+ * work → pushed → PR open → CI outcomes → merge, then the edge cases.
+ */
 export const HEADER_GALLERY_STATES: readonly HeaderGalleryState[] = [
   {
     id: 'clean',
@@ -137,6 +155,8 @@ export const HEADER_GALLERY_STATES: readonly HeaderGalleryState[] = [
     title: 'PR open, conflicting',
     note: 'Conflict state exposes the resolve action.',
     branchName: 'demo/pr-conflicts',
+    // Clean worktree on purpose: the header only offers Resolve conflicts
+    // when there is nothing to commit first (`worktreeCleanForMerge`).
     prStatus: singleRepo(pr({ hasConflicts: true, checkStatus: 'passing' })),
   },
   {
@@ -217,6 +237,7 @@ export const HEADER_GALLERY_STATES: readonly HeaderGalleryState[] = [
   },
 ];
 
+/** One synthetic workspace holding a worktree per state. */
 export function buildDemoProject(
   states: readonly HeaderGalleryState[],
 ): SidebarItem {
@@ -234,6 +255,8 @@ export function buildDemoProject(
       branchName: state.branchName,
       createdAt: '2026-08-19T12:00:00.000Z',
     })),
+    // A launch script is what makes the real Launch control render
+    // (`hasRunScripts` → `getScriptCommand(effectiveScripts, 'launch')`).
     worktreeEffective: Object.fromEntries(
       states.map((state) => [
         state.id,

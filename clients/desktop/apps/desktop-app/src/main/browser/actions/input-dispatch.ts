@@ -30,6 +30,7 @@ export interface InputAttribution {
 
 interface CommonDispatchOptions {
   send: BrowserCdpSend;
+  /** Unfenced sender for best-effort releases after the action signal aborts. */
   cleanupSend?: BrowserCdpSend;
   sessionId?: string;
   lane: ActionLaneContext;
@@ -41,6 +42,8 @@ export interface ClickDispatchOptions extends CommonDispatchOptions {
   button?: BrowserMouseButton;
   clickCount?: number;
   modifiers?: BrowserKeyModifier[];
+  moveDelayMs?: number;
+  pressDelayMs?: number;
   getPendingDialog?: () =>
     | BrowserJavaScriptDialog
     | undefined
@@ -54,6 +57,7 @@ export interface PressDispatchOptions extends CommonDispatchOptions {
 
 export interface TargetedPressDispatchOptions extends PressDispatchOptions {
   objectId: string;
+  /** Retained legacy keydown wrapper, including its atomic dialog response. */
   syntheticFallback?: () => Promise<void>;
 }
 
@@ -61,6 +65,7 @@ export interface FocusDispatchOptions extends CommonDispatchOptions {
   objectId: string;
   backendNodeId: number;
   timeoutMs?: number;
+  /** A frame target's document mapping and outer hit test, for the click. */
   frameMapping?: ActionabilityOptions['frameMapping'];
   outerHitTest?: ActionabilityOptions['outerHitTest'];
   getPendingDialog?: () =>
@@ -95,6 +100,11 @@ export type FocusDispatchResult =
 
 const FOCUS_CLICK_ACTIONABILITY_TIMEOUT_MS = 250;
 
+/**
+ * Whether the element has focus in its document, through the shadow roots
+ * it is in (closed ones too): each root's active element up to the
+ * document's (review R2 finding 4). The document's alone is the host.
+ */
 const FOCUSED_FUNCTION =
   'function() { const owner = this.ownerDocument; for (let node = this; node; ) { const root = node.getRootNode(); if (!root || root.activeElement !== node) return false; if (root === owner) return true; node = root.host; } return false; }';
 
@@ -191,7 +201,7 @@ export async function dispatchClick(
 ): Promise<ClickDispatchResult> {
   options.lane.beginDispatch();
   await sendMouse(options, 'mouseMoved');
-  await delay(50);
+  await delay(options.moveDelayMs ?? 50);
   let held = false;
   let heldClickCount = 1;
   options.lane.registerCleanup(async () => {
@@ -206,6 +216,7 @@ export async function dispatchClick(
   for (let index = 1; index <= clickCount; index += 1) {
     heldClickCount = index;
     try {
+      // A press refused before it was sent (the sender throws) is not held.
       const pressed = sendMouse(options, 'mousePressed', false, index);
       held = true;
       await timed(pressed, 3_000);
@@ -214,7 +225,7 @@ export async function dispatchClick(
       if (dialog) return { completed: false, inputMode: 'trusted', dialog };
       throwInputFailure(error);
     }
-    await delay(80);
+    await delay(options.pressDelayMs ?? 80);
     try {
       await timed(sendMouse(options, 'mouseReleased', false, index), 5_000);
       held = false;
@@ -276,7 +287,9 @@ export async function dispatchPress(
           { ...event, type: 'keyUp', text: undefined, commands: undefined },
           true,
         );
-      } catch {}
+      } catch {
+        // Continue releasing the remaining held modifiers.
+      }
     }
   });
   try {
@@ -287,6 +300,7 @@ export async function dispatchPress(
         continue;
       }
       options.lane.beginDispatch();
+      // A key refused before it was sent (the sender throws) is not held.
       const sent = sendKey(options, event);
       held.set(event.code, event);
       await sent;
@@ -423,6 +437,7 @@ export async function dispatchTargetedPress(
   | { inputMode: 'trusted'; completed: false; dialog: BrowserJavaScriptDialog }
   | { inputMode: 'synthetic'; warning: string }
 > {
+  // Focus is itself a state change and must be the first dispatch boundary.
   options.lane.beginDispatch();
   let focused = false;
   try {
@@ -449,6 +464,7 @@ export async function dispatchTargetedPress(
   } catch {
     focused = false;
   }
+  // A cancelled action must not fall back to a synthetic keydown.
   options.lane.signal.throwIfAborted();
   if (focused) return dispatchPress(options);
   if (options.syntheticFallback) {

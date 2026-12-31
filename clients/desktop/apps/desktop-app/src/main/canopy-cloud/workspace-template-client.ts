@@ -4,6 +4,7 @@ import type {
   SharedWorkspaceTemplateDocument,
   WorkspaceTemplateShareAudience,
   ListWorkspaceTemplateSharesResponse,
+  ListWorkspaceTemplateSharesRequest,
 } from '@canopy/protocol';
 import type { ChatProjectTemplateShareInfo } from '@canopy/desktop-shared/types';
 import {
@@ -68,8 +69,10 @@ export async function republishWorkspaceTemplateShare(
   return republishTemplateShareInDaemon(externalId, document, packageInput);
 }
 
-export async function listWorkspaceTemplateShares(): Promise<ListWorkspaceTemplateSharesResponse> {
-  return listSharedTemplatesInDaemon();
+export async function listWorkspaceTemplateShares(
+  request: ListWorkspaceTemplateSharesRequest = {},
+): Promise<ListWorkspaceTemplateSharesResponse> {
+  return listSharedTemplatesInDaemon(request);
 }
 
 export async function revokeWorkspaceTemplateShare(

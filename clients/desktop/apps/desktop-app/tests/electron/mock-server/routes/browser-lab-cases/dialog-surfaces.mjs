@@ -1,3 +1,5 @@
+// Browser Lab interaction case `dialog-surfaces` (CAN-1570).
+
 const ENTRY_PATH = '/browser-lab/dialog-surfaces';
 const FRAME_PATH = `${ENTRY_PATH}/frame`;
 

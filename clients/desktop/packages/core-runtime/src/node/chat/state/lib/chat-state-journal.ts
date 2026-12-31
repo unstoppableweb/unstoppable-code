@@ -1,7 +1,7 @@
+import { mkdir, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { ChatJournalRecord } from '@canopy/agent-transcript/chat-state/types';
 import { writeJsonValuesCooperatively } from '../../storage/cooperative-json';
-import { confinedFsFor } from '../../storage/confined-fs';
 import { fsyncDirectory as storageFsyncDirectory } from '../../storage/directory-sync';
 
 export interface ChatJournalDiagnostic {
@@ -56,8 +56,7 @@ export async function writeSyncedJsonTemp(
   value: unknown,
   options: { shouldAbort?: () => boolean } = {},
 ): Promise<string> {
-  const files = confinedFsFor(dirname(targetPath));
-  await files.mkdir(dirname(targetPath), { recursive: true });
+  await mkdir(dirname(targetPath), { recursive: true });
   const tempPath = join(
     dirname(targetPath),
     `.${basename(targetPath)}.${process.pid}.${Date.now()}-${Math.random()
@@ -68,15 +67,15 @@ export async function writeSyncedJsonTemp(
     await writeJsonValuesCooperatively(tempPath, [value], {
       pretty: true,
       shouldAbort: options.shouldAbort,
-      files,
     });
     return tempPath;
   } catch (error) {
-    await files.rm(tempPath, { force: true }).catch(() => undefined);
+    await rm(tempPath, { force: true }).catch(() => undefined);
     throw error;
   }
 }
 
+/** Flush a directory through the host-installed chat storage directory sync. */
 export async function fsyncDirectory(directoryPath: string): Promise<void> {
   await storageFsyncDirectory(directoryPath);
 }

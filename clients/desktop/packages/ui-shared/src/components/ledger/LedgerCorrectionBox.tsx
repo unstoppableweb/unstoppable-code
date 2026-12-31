@@ -13,17 +13,23 @@ import type { LedgerDensity } from './ledger-entry-slots';
 
 export interface LedgerCorrectionBoxProps {
   readonly density: LedgerDensity;
+  /** The person writing, the one on this device; their avatar is the person glyph. */
   readonly personName: string;
   readonly value: string;
   readonly onChange: (value: string) => void;
+  /** Saves the correction; called only while it can be saved. */
   readonly onSubmit: () => void;
   readonly onDiscard: () => void;
+  /** Opens the full form in place of the box (the feature layer swaps it in). Omitted: no More options. */
   readonly onMoreOptions?: () => void;
   readonly saving: boolean;
+  /** Why the last save did not apply. */
   readonly problem: string | null;
+  /** Why no correction can be written now, such as another open draft. */
   readonly disabledReason?: string | null;
 }
 
+/** A small correction composer, attached to the entry it corrects. */
 export function LedgerCorrectionBox({
   personName,
   value,
@@ -39,6 +45,10 @@ export function LedgerCorrectionBox({
   const problemId = useId();
   const countId = useId();
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  // Only a correction just started is empty. A box that mounts again with
+  // text, such as a long list's row scrolled back into view, leaves focus
+  // where the person is typing.
+  // Never on touch: focusing would open the on-screen keyboard unasked.
   const coarsePointer = useMediaQuery('(pointer: coarse)');
   const startedEmpty = useRef(value.trim().length === 0 && !coarsePointer);
   useEffect(() => {
@@ -63,6 +73,7 @@ export function LedgerCorrectionBox({
 
   return (
     <div data-testid="ledger-correction-box" className="flex gap-2">
+      {/* The person writing is the one on this device. */}
       <LedgerActorAvatar kind="user" name={personName} size="small" localUser />
       <div className="flex min-w-0 flex-1 flex-col gap-1.5">
         <Tooltip
@@ -86,6 +97,8 @@ export function LedgerCorrectionBox({
                   .join(' ') || undefined
               }
               ref={inputRef}
+              // Read-only while saving, not disabled: disabling the focused
+              // field would drop keyboard focus to the page.
               disabled={blocked}
               readOnly={saving}
               data-testid="ledger-correction-input"
@@ -93,6 +106,7 @@ export function LedgerCorrectionBox({
             />
           </span>
         </Tooltip>
+        {/* The error sits first under the field, before its help text. */}
         {problem !== null && (
           <FieldError
             id={problemId}
@@ -107,6 +121,9 @@ export function LedgerCorrectionBox({
             {reason}
           </p>
         )}
+        {/* Always shown, as in the entry form, so nothing moves when the
+            text passes the limit. Not a live region: the field's
+            description reads it on focus. */}
         <p
           id={countId}
           className={`text-2xs tabular-nums ${overLimit ? 'fg-destructive' : 'fg-tertiary'}`}

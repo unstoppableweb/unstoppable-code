@@ -43,6 +43,8 @@ import { settingsPageSkeleton } from './loading-skeletons';
 import { HOSTED_SETTINGS_PAGES } from './registry';
 import { useStalePage } from './use-stale-page';
 
+/** Renders the registry entry for the page's kind; the switch keeps the
+ * component and its data correlated without widening either. */
 function RenderHostedPage({
   route,
   page,
@@ -204,8 +206,16 @@ function RenderHostedPage({
 
 export interface HostedSettingsPageContentProps {
   readonly route: SettingsRoute;
+  /** Records a page chunk that failed to load or threw while rendering. */
   readonly errorBoundaryHost: AppErrorBoundaryHost;
+  /** Recovery actions the host offers around a failed page. */
   readonly recovery?: Omit<HostedSettingsErrorStateProps, 'code' | 'onRetry'>;
+  /**
+   * Wraps what this renders, given the route it shows: the current route, or
+   * the previous one while that page is held. A host that keys its own frame
+   * by page (desktop's replay classification) keys it by this route, so a
+   * held page keeps its frame and its state.
+   */
   readonly renderFrame?: (
     route: SettingsRoute,
     content: ReactNode,
@@ -215,6 +225,7 @@ export interface HostedSettingsPageContentProps {
 const renderBare = (_route: SettingsRoute, content: ReactNode): ReactNode =>
   content;
 
+/** The organization tab a route loads under the organization header. */
 function organizationTabRoute(
   route: SettingsRoute,
 ): OrganizationSettingsRoute | null {
@@ -224,13 +235,29 @@ function organizationTabRoute(
     : null;
 }
 
+/**
+ * The route whose loading skeleton was last on screen, and when it left
+ * (`null` while it still shows). Module state because hosts draw the route
+ * skeleton on their own (desktop, while its account loads) as well as from
+ * {@link HostedSettingsPageContent}, and the page that replaces it must know.
+ * One slot is enough: only one settings page is on screen at a time, and a
+ * stale or shared record matches only the same route, where the worst case is
+ * that page's section skeletons showing without their delay.
+ */
 let shownRouteSkeleton: {
   readonly routeKey: string;
   readonly hiddenAt: number | null;
 } | null = null;
 
+/**
+ * How long after a route skeleton leaves its page still counts as taking
+ * over. The page mounts a render or two after its skeleton goes; the rest is
+ * margin for a slow frame. Unrelated to `LOADING_PLACEHOLDER_DELAY_MS`, which
+ * the handoff skips.
+ */
 const HANDOFF_WINDOW_MS = 1_000;
 
+/** Records the route skeleton once it is visible, and when it leaves. */
 function useRecordRouteSkeletonShown(
   routeKey: string,
   immediate: boolean,
@@ -247,22 +274,42 @@ function useRecordRouteSkeletonShown(
   }, [routeKey, shown]);
 }
 
+/** Whether `routeKey`'s skeleton is on screen or left it just now. */
 function routeSkeletonWasShown(routeKey: string): boolean {
   if (shownRouteSkeleton?.routeKey !== routeKey) return false;
   const { hiddenAt } = shownRouteSkeleton;
   return hiddenAt === null || Date.now() - hiddenAt < HANDOFF_WINDOW_MS;
 }
 
+/** Drill-downs whose loaded page draws the wide column. */
 const WIDE_DRILL_DOWN_KINDS: ReadonlySet<SettingsPageDataKind> = new Set([
   'organization.member',
   'organization.transcripts.session',
 ]);
 
+/**
+ * A route that is not ready yet: its page's loading skeleton where the
+ * page's body will be.
+ *
+ * - Account routes render inside the account frame, which already draws the
+ *   page header, so only the body stands in. The skeleton keeps its own
+ *   height there, so this computer's sections after it stay in place.
+ * - Organization tabs keep the organization header and their page header in
+ *   place ({@link OrganizationSettingsPlaceholder}).
+ * - The Organizations list keeps its page header above the skeleton,
+ *   without its "New organization" action.
+ * - Other routes (drill-downs with their own back-link header) show the
+ *   skeleton in the settings column.
+ */
 export function HostedSettingsRouteLoading({
   route,
   immediate = false,
 }: {
   readonly route: SettingsRoute;
+  /**
+   * Show the skeleton at once: the previous page already held the screen
+   * for the loading delay.
+   */
   readonly immediate?: boolean;
 }): JSX.Element {
   const kind = settingsPageDataKindForRoute(route);
@@ -297,6 +344,18 @@ export function HostedSettingsRouteLoading({
   );
 }
 
+/**
+ * The body of one hosted settings route from the shared store, without the
+ * account frame: loads its page data, shows the host state while it loads or
+ * fails, then renders the route's shared page from its own lazy chunk inside
+ * an error boundary. Hosts that draw the account frame themselves (so it
+ * stays mounted across loading, ready and error) render this inside it.
+ *
+ * Moving to another route of the same scope keeps the previous page in
+ * place, inert, until the next one is ready or the loading delay passes
+ * ({@link useStalePage}). Organization tabs load under the organization
+ * header ({@link OrganizationSettingsPlaceholder}), failures included.
+ */
 export function HostedSettingsPageContent({
   route,
   errorBoundaryHost,
@@ -309,6 +368,8 @@ export function HostedSettingsPageContent({
   const reload = useRetry(() =>
     store.getState().loadPage(route, { force: true }),
   );
+  // Try again keeps the failure on screen, its capsule spinning, until the
+  // reload settles, instead of blanking to the page skeleton.
   const routeKey = settingsRouteKey(route);
   const [lastFailure, setLastFailure] = useState<{
     readonly routeKey: string;
@@ -316,6 +377,8 @@ export function HostedSettingsPageContent({
   } | null>(null);
   if (view.status === 'error' && lastFailure?.error !== view.error)
     setLastFailure({ routeKey, error: view.error });
+  // The content stays mounted across organization tabs: a retry belongs to
+  // the route it was started on, and only that route's failure spins.
   const [retryRouteKey, setRetryRouteKey] = useState<string | null>(null);
   const retryingHere = reload.retrying && retryRouteKey === routeKey;
   const retryHere = (): void => {
@@ -325,6 +388,9 @@ export function HostedSettingsPageContent({
   const retry = (): void => {
     void store.getState().loadPage(route, { force: true });
   };
+  // Decided once per page that comes on screen: whether its route skeleton
+  // was visible just before, so the page's own section skeletons take over
+  // without a blank pause.
   const pageKey = view.status === 'page' && !view.held ? routeKey : null;
   const [handoff, setHandoff] = useState<{
     readonly routeKey: string | null;
@@ -383,6 +449,8 @@ export function HostedSettingsPageContent({
         <>
           {renderFrame(
             view.route,
+            // Always this wrapper, held or not, so a page that becomes held
+            // keeps its instance. `contents` adds no box to the layout.
             <div className="contents" inert={view.held}>
               <AppErrorBoundary
                 host={errorBoundaryHost}
@@ -415,9 +483,15 @@ export function HostedSettingsPageContent({
 }
 
 export interface HostedSettingsPageProps extends HostedSettingsPageContentProps {
+  /** Host content rendered after an account page, in every page state.
+   * Organization routes have no account frame and never render it. */
   readonly accountFrameAfter?: ReactNode;
 }
 
+/**
+ * Renders one hosted settings route: {@link HostedSettingsPageContent}, inside
+ * the account frame for account routes.
+ */
 export function HostedSettingsPage({
   route,
   errorBoundaryHost,

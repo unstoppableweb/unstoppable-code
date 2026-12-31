@@ -16,6 +16,11 @@ import type {
 } from '@canopy/protocol/delegation';
 import type { DelegationReceiptAck } from './receipt-reply';
 
+/**
+ * Project B2's fitted acknowledgement to the public broker reply. Receipt-only
+ * apply diagnostic counts are intentionally omitted, never fabricated into
+ * full apply details. No optional execution field is invented.
+ */
 export function delegationReceiptAckToResult(
   ack: DelegationReceiptAck,
 ): AgentDelegationResult<AgentDelegationSnapshot> {
@@ -85,6 +90,7 @@ export function delegationReceiptAckToResult(
   };
 }
 
+/** C3 adoption validates logical identity, never an answer body. */
 function matchesIntent(
   input: V3SettlementContractInput,
   result: DelegationTranscriptResultEntry,
@@ -100,6 +106,10 @@ function matchesIntent(
   );
 }
 
+/**
+ * One terminal consistency boundary. An existing intent is supplied unchanged
+ * by the broker, including on retry. Registry uncertainty is never absence.
+ */
 export const settleV3Generation: V3SettlementContractHelper = async (
   input,
   dependencies,
@@ -191,9 +201,14 @@ export const settleV3Generation: V3SettlementContractHelper = async (
     await dependencies.notify(locator);
     try {
       await dependencies.markNotified(locator);
-    } catch {}
+    } catch {
+      // The locator is durable. A missed marker only re-notifies the host's
+      // idempotent generation-keyed upsert after restart.
+    }
     return { kind, result, locator };
   } catch {
+    // Dependencies own durable writes; do not roll back an intent after any
+    // effect, or reinterpret the terminal outcome as an interruption.
     return { kind: 'retry', stage };
   }
 };

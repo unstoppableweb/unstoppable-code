@@ -8,6 +8,11 @@ const UNAVAILABLE = 'Power execution state is unavailable on this host.';
 const REFUSED = 'Windows refused the power execution state.';
 const NOT_CLEARED = 'Windows did not clear the power execution state.';
 
+/**
+ * `SetThreadExecutionState` through the owned-child addon. Assertions share
+ * one thread state: it is set for the first and cleared after the last.
+ * Windows drops it when the host's main thread ends.
+ */
 export function createWindowsPowerServices(
   load: () => (systemRequired: boolean) => boolean,
 ): PlatformPowerServices {
@@ -45,6 +50,7 @@ export function createWindowsPowerServices(
           ended,
           release: (): Promise<void> => {
             if (released) return Promise.resolve();
+            // The last holder clears the state; a refusal keeps it held.
             if (holders === 1 && !set(false)) throw new Error(NOT_CLEARED);
             holders -= 1;
             released = true;

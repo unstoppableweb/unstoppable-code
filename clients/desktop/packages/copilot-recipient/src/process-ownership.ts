@@ -1,9 +1,20 @@
 import { execFile } from 'node:child_process';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 
+// x64 PowerShell under Windows-on-ARM emulation took up to 4.6 s to query CIM.
 const WINDOWS_PROCESS_INSPECTION_TIMEOUT_MS = 5000;
+// Longer than the awaited cleanup deadline on purpose: a kill that outlives its
+// cleanup step can still finish in the background.
 const WINDOWS_PROCESS_KILL_TIMEOUT_MS = 3000;
 
+/**
+ * Node defers only EACCES, EAGAIN, EMFILE, ENFILE and ENOENT to an execFile
+ * callback and throws any other spawn errno (EBADF, for one) synchronously.
+ * Report a throw through the same callback, synchronously inside the caller's
+ * Promise executor, so every caller keeps its own failure handling. Callers
+ * replace the error with their own message, so any other throw is reported the
+ * same way.
+ */
 function startCommand<T>(
   start: () => T,
   callback: (error: Error, output: string) => void,
@@ -19,8 +30,10 @@ function startCommand<T>(
   }
 }
 
+/** Keep the OS error behind a friendly message for diagnostics. */
 function failure(message: string, cause: Error): Error {
   const error = new Error(message);
+  // Non-enumerable like a native cause, so serialized errors omit the command.
   Object.defineProperty(error, 'cause', {
     value: cause,
     configurable: true,
@@ -35,11 +48,13 @@ const errno = (value: unknown): string | undefined => {
     return 'syscall' in value && typeof value.syscall === 'string'
       ? `${value.syscall} ${value.code}`
       : value.code;
+  // A timed-out or killed command reports its signal instead of an errno.
   return 'signal' in value && typeof value.signal === 'string'
     ? value.signal
     : undefined;
 };
 
+/** The OS error behind a Copilot process failure, such as `spawn EBADF`. */
 export function describeCopilotProcessFailure(
   error: unknown,
 ): string | undefined {
@@ -51,6 +66,7 @@ export function describeCopilotProcessFailure(
   );
 }
 
+/** A failed OS kill or disconnected SDK must not leave its owner waiting forever. */
 export async function withCopilotCleanupDeadline<T>(
   operation: Promise<T>,
 ): Promise<T> {
@@ -158,6 +174,7 @@ function processes(): Promise<ProcessIdentity[]> {
             timeout: 2000,
             maxBuffer: 4 * 1024 * 1024,
             encoding: 'utf8',
+            // Receipts must compare across launches with different locale/TZ.
             env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
           },
           settle,
@@ -167,6 +184,7 @@ function processes(): Promise<ProcessIdentity[]> {
   });
 }
 
+/** Capture while the owned CLI still exists, before shutdown can orphan a PTY group. */
 export async function snapshotCopilotDescendants(
   pid: number,
   includeRoot = false,
@@ -184,6 +202,8 @@ export async function snapshotCopilotDescendants(
   for (let index = 0; index < queue.length; index++) {
     for (const child of children.get(queue[index]) ?? []) {
       if (seen.has(child.pid)) continue;
+      // Windows preserves dead parents' PIDs on orphans. Reject a stale
+      // link before trusting this process or walking any of its descendants.
       const parentStarted = parentStarts.get(queue[index]);
       if (
         hostOperatingSystem() === 'win32' &&
@@ -199,11 +219,14 @@ export async function snapshotCopilotDescendants(
   return found;
 }
 
+/** Never signal a reused PID: require the observed creation time to still match. */
 export async function terminateCopilotDescendants(
   owned: readonly ProcessIdentity[],
 ): Promise<void> {
   if (!owned.length) return;
   if (hostOperatingSystem() === 'win32') {
+    // One bounded query, retaining Process handles from identity verification
+    // through Kill. Never taskkill an old PID after its parent has exited.
     const identities = [...owned].reverse().map((row) => {
       if (
         !Number.isSafeInteger(row.pid) ||
@@ -213,6 +236,12 @@ export async function terminateCopilotDescendants(
         throw new Error('Copilot process ownership is invalid.');
       return `@{Id=${row.pid};Started='${row.started}'}`;
     });
+    // With -Command, Windows PowerShell exits 1 whenever its last statement
+    // failed, and a silenced Get-Process on a PID that taskkill already reaped
+    // counts. Only a terminating error may report the kill as failed. A process
+    // whose handle or start time cannot be read is skipped deliberately: it is
+    // either a reused PID or an owned descendant this user could not kill
+    // anyway. A kill that races the process's own exit counts as success.
     const script = `$ErrorActionPreference = 'Stop'; foreach ($identity in @(${identities.join(',')})) { $p = Get-Process -Id $identity.Id -ErrorAction SilentlyContinue; if ($p) { try { try { $null = $p.Handle; $started = $p.StartTime.ToUniversalTime().ToString('yyyyMMddHHmmssffffff', [Globalization.CultureInfo]::InvariantCulture) } catch { $started = $null }; if ($started -eq $identity.Started -and !$p.HasExited) { try { $p.Kill() } catch { if (!$p.WaitForExit(500)) { throw } } } } finally { $p.Dispose() } } }; exit 0\n`;
     await new Promise<void>((resolve, reject) => {
       const settle = (error: Error | null): void =>
@@ -239,6 +268,8 @@ export async function terminateCopilotDescendants(
     const actual = current.get(ownedProcess.pid);
     if (!actual || actual.started !== ownedProcess.started) continue;
     try {
+      // A separate group led by our descendant is owned too; an inherited
+      // group may include the parent host, so only signal that child itself.
       process.kill(
         actual.group === actual.pid ? -actual.pid : actual.pid,
         'SIGKILL',
@@ -255,6 +286,7 @@ export async function terminateCopilotDescendants(
   }
 }
 
+/** Re-read identities after a kill; mismatches are gone, not ours to signal. */
 export async function remainingCopilotProcesses(
   owned: readonly ProcessIdentity[],
 ): Promise<readonly ProcessIdentity[]> {

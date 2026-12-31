@@ -1,6 +1,6 @@
 'use client';
 
-import { useId, useState, type JSX, type ReactNode } from 'react';
+import { useState, type JSX, type ReactNode } from 'react';
 import type { DeviceKind, DevicePlatform } from '@canopy/protocol/device-relay';
 import {
   Button,
@@ -18,7 +18,6 @@ import {
   Smartphone,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { formatDate } from '@canopy/ui-shared/lib';
-import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   ADD_COMPUTER_ROW_LABEL,
   HOSTED_CONTROLLER_LIMITS,
@@ -29,6 +28,7 @@ import {
   type RemoteControlHostConnection,
 } from './remote-control-display';
 
+/** A computer this device has paired with and can control. */
 export interface RemoteControlHostRow {
   readonly deviceId: string;
   readonly name: string;
@@ -38,48 +38,77 @@ export interface RemoteControlHostRow {
   readonly error: string | null;
 }
 
+/** A live session a hosted agents root opened through a delegation. */
 export interface RemoteControlHostedSessionRow {
   readonly deviceId: string;
+  /** ISO timestamp. */
   readonly expiresAt: string;
 }
 
+/** A device paired to control this computer. */
 export interface RemoteControlControllerRow {
   readonly deviceId: string;
   readonly name: string;
+  /** The relay-authenticated controller kind the pairing is held to. */
   readonly kind: DeviceKind;
+  /** ISO timestamp. */
   readonly pairedAt: string;
+  /** Whether it is controlling this computer right now. */
   readonly connected: boolean;
+  /**
+   * Live delegated sessions of a hosted agents root. They count as the
+   * root's own live state: the row shows Connected while any is open.
+   */
   readonly hostedSessions: readonly RemoteControlHostedSessionRow[];
 }
 
+/** Which pairing a removal ends. */
 export interface RemoteControlDeviceTarget {
   readonly deviceId: string;
   readonly role: 'host' | 'controller';
 }
 
+/** A failed row action, for the host's own error presentation. */
 export interface RemoteControlActionFailure {
   readonly cause: unknown;
+  /** Our sentence for the action, used when the cause has none of its own. */
   readonly fallback: string;
 }
 
+/** A failure as the removal confirmation shows it. */
 export interface RemoteControlFailureText {
   readonly message: string;
+  /** The raw reason, copied on request and never rendered. */
   readonly details?: string;
+  /** The host already recorded the failure, so the dialog links to it. */
   readonly recorded?: true;
 }
 
+/**
+ * The devices that can control this computer, for a host that accepts
+ * incoming control. A host that never does (a browser) leaves it out, and
+ * the section is not drawn.
+ */
 export interface RemoteControlIncomingDevices {
   readonly controllers: readonly RemoteControlControllerRow[];
+  /** Opens pairing so another device can control this computer. */
   readonly pairDevice: () => void;
 }
 
+/**
+ * What the device lists need from their host. Every action resolves once the
+ * host has applied the new state; the lists re-render from the new rows.
+ */
 export interface RemoteControlDevicesPorts {
   readonly openHost: (deviceId: string) => Promise<void>;
   readonly removeDevice: (target: RemoteControlDeviceTarget) => Promise<void>;
+  /** Opens the flow that pairs this device with a computer to control. */
   readonly connectComputer: () => void;
+  /** Clears (null) or reports a failed row action on the host's page. */
   readonly reportActionFailure: (
     failure: RemoteControlActionFailure | null,
   ) => void;
+  /** The confirmation's inline error for a failed removal; null shows none. */
   readonly describeRemovalFailure: (
     cause: unknown,
     fallback: string,
@@ -88,9 +117,12 @@ export interface RemoteControlDevicesPorts {
 
 export interface RemoteControlDevicesProps {
   readonly hosts: readonly RemoteControlHostRow[];
+  /** Absent where this device can't be controlled; the section is hidden. */
   readonly incoming?: RemoteControlIncomingDevices;
   readonly ports: RemoteControlDevicesPorts;
+  /** Prefix for the lists' test ids (`<prefix>-hosts`, `-controllers`, ...). */
   readonly testIdPrefix: string;
+  /** The host's own rows (its switches), in the leading "Access" section. */
   readonly children?: ReactNode;
 }
 
@@ -101,11 +133,17 @@ type PendingRemoval =
       readonly device: RemoteControlControllerRow;
     };
 
+/**
+ * The confirmation button repeats the title's verb and names the device's
+ * kind (docs/ux-writing/confirmations.md); a computer you control is always
+ * a computer.
+ */
 function removeConfirmLabel(removal: PendingRemoval): string {
   if (removal.role === 'host') return 'Remove computer';
   return `Remove ${deviceKindLabel(removal.device.kind).toLowerCase()}`;
 }
 
+/** Each kind of device's mark, at the one size of a row's mark column. */
 function deviceKindMark(kind: DeviceKind): JSX.Element {
   switch (kind) {
     case 'desktop':
@@ -126,18 +164,14 @@ function hostDescription(host: RemoteControlHostRow): string {
     : status.label;
 }
 
-function removalMessage(removal: PendingRemoval): JSX.Element {
-  const name = <span className={REPLAY_MASK_CLASS}>{removal.device.name}</span>;
-  return removal.role === 'host' ? (
-    <>You won't be able to open {name} from here until you pair it again.</>
-  ) : (
-    <>
-      {name} won't be able to control this computer, and control ends now if
-      it's connected. It needs your approval to pair again.
-    </>
-  );
-}
-
+/**
+ * Remote Control in three sections, each a box of its own: "Access" with the
+ * host's own rows (its switches), "Devices that can control this computer"
+ * with the paired devices and a Pair a device row under them, then
+ * "Computers you can control" with those computers and an Add a computer
+ * row. Each device is a row with its mark, its state in words, and Remove;
+ * removing either kind of pairing asks first. An empty list is its add row.
+ */
 export function RemoteControlDevices({
   hosts,
   incoming,
@@ -145,7 +179,6 @@ export function RemoteControlDevices({
   testIdPrefix,
   children,
 }: RemoteControlDevicesProps): JSX.Element {
-  const nameIdPrefix = useId();
   const [busyDevice, setBusyDevice] = useState<string | null>(null);
   const [pendingRemoval, setPendingRemoval] = useState<PendingRemoval | null>(
     null,
@@ -215,7 +248,6 @@ export function RemoteControlDevices({
             {incoming.controllers.map((controller) => {
               const kind = deviceKindLabel(controller.kind);
               const live = isRemoteControllerLive(controller);
-              const nameId = `${nameIdPrefix}-controller-${controller.deviceId}`;
               return (
                 <SettingsListItemRow
                   key={controller.deviceId}
@@ -223,11 +255,7 @@ export function RemoteControlDevices({
                   label={
                     <SettingsMarkLabel
                       mark={deviceKindMark(controller.kind)}
-                      title={
-                        <span id={nameId} className={REPLAY_MASK_CLASS}>
-                          {controller.name}
-                        </span>
-                      }
+                      title={controller.name}
                       subtitle={
                         <>
                           <span className="block">
@@ -253,7 +281,7 @@ export function RemoteControlDevices({
                   onRemove={() =>
                     askToRemove({ role: 'controller', device: controller })
                   }
-                  removeLabelledBy={nameId}
+                  removeLabel={`Remove ${controller.name}`}
                   removeDisabled={busyDevice === controller.deviceId}
                   removeTestId={`${testIdPrefix}-controller-remove-${controller.deviceId}`}
                 />
@@ -279,14 +307,7 @@ export function RemoteControlDevices({
               label={
                 <SettingsMarkLabel
                   mark={deviceKindMark('desktop')}
-                  title={
-                    <span
-                      id={`${nameIdPrefix}-host-${host.deviceId}`}
-                      className={REPLAY_MASK_CLASS}
-                    >
-                      {host.name}
-                    </span>
-                  }
+                  title={host.name}
                   subtitle={hostDescription(host)}
                 />
               }
@@ -302,7 +323,7 @@ export function RemoteControlDevices({
                 </Button>
               }
               onRemove={() => askToRemove({ role: 'host', device: host })}
-              removeLabelledBy={`${nameIdPrefix}-host-${host.deviceId}`}
+              removeLabel={`Remove ${host.name}`}
               removeDisabled={busyDevice === host.deviceId}
               removeTestId={`${testIdPrefix}-host-remove-${host.deviceId}`}
             />
@@ -317,16 +338,12 @@ export function RemoteControlDevices({
 
       {pendingRemoval ? (
         <ConfirmDialog
-          title={
-            <>
-              Remove{' '}
-              <span className={REPLAY_MASK_CLASS}>
-                {pendingRemoval.device.name}
-              </span>
-              ?
-            </>
+          title={`Remove ${pendingRemoval.device.name}?`}
+          message={
+            pendingRemoval.role === 'host'
+              ? `You won't be able to open ${pendingRemoval.device.name} from here until you pair it again.`
+              : `${pendingRemoval.device.name} won't be able to control this computer, and control ends now if it's connected. It needs your approval to pair again.`
           }
-          message={removalMessage(pendingRemoval)}
           confirmLabel={removeConfirmLabel(pendingRemoval)}
           busyLabel="Removing…"
           busy={removing}

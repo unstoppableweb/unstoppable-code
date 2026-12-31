@@ -42,6 +42,11 @@ function validSetRequest(value: unknown): SpaceNotificationSetRequest {
   return { ...validScope(request), override, expectedRevision };
 }
 
+/**
+ * Per-space notification choices (CAN-3615). Core-daemon owns the policy
+ * replica (CAN-9905); main mirrors it, and windows receive whole read-only
+ * snapshots and request refreshes or saves.
+ */
 export function registerSpaceNotificationHandlers(): void {
   const service = getSpaceNotificationMirror();
   service.subscribe((snapshot) => {

@@ -1,45 +1,20 @@
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
-import { findExecutableOnPath } from '@canopy/core-platform/windows-shells';
-import { mkdir, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute } from 'node:path';
+import { mkdir } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 
 const DEFAULT_RTK_TIMEOUT_MS = 2_000;
 
+/**
+ * Provider-neutral RTK rewrite runner shared by the Claude PreToolUse hooks
+ * and the Cursor preToolUse hook. RTK is best-effort: every failure path
+ * (missing binary, non-zero exit, empty output, timeout, abort) resolves to
+ * `undefined` so the caller runs the original command unchanged.
+ */
 export interface RtkRewriteOptions {
   rtkBinaryPath: string;
-  cwd?: string;
   env?: Record<string, string | undefined>;
-  commandEnv?: Readonly<NodeJS.ProcessEnv>;
   timeoutMs?: number;
-}
-
-function rtkOnPath(env: Readonly<NodeJS.ProcessEnv>): string | null {
-  const os = hostOperatingSystem();
-  const read = (name: string): string | undefined =>
-    os === 'win32'
-      ? Object.entries(env).find(([key]) => key.toUpperCase() === name)?.[1]
-      : env[name];
-  const pathExt = read('PATHEXT');
-  return findExecutableOnPath('rtk', {
-    os,
-    pathEnv: read('PATH') ?? '',
-    ...(pathExt !== undefined && { pathExt }),
-  });
-}
-
-async function canRunRewrittenCommand(
-  options: RtkRewriteOptions,
-): Promise<boolean> {
-  if (!options.commandEnv) return true;
-  const executable = rtkOnPath(options.commandEnv);
-  if (!executable) return false;
-  if (isAbsolute(options.rtkBinaryPath))
-    return executable === (await realpath(options.rtkBinaryPath));
-  return (
-    (options.rtkBinaryPath === 'rtk' || options.rtkBinaryPath === 'rtk.exe') &&
-    executable === rtkOnPath(options.env ?? process.env)
-  );
 }
 
 function buildSpawnEnv(
@@ -84,6 +59,7 @@ function terminateChild(child: ReturnType<typeof spawn>): void {
   try {
     child.kill('SIGTERM');
   } catch {
+    // Ignore kill failures; RTK is best-effort only.
     return;
   }
 
@@ -94,7 +70,9 @@ function terminateChild(child: ReturnType<typeof spawn>): void {
 
     try {
       child.kill('SIGKILL');
-    } catch {}
+    } catch {
+      // Ignore kill failures; RTK is best-effort only.
+    }
   }, 250);
 
   forceKillTimer.unref();
@@ -103,17 +81,22 @@ function terminateChild(child: ReturnType<typeof spawn>): void {
   });
 }
 
+/**
+ * Run `<rtk> rewrite <command>` and return the rewritten command line, or
+ * `undefined` when RTK declines or fails. Exit 3 means RTK would normally
+ * prompt before using the rewrite; the app keeps hooks prompt-free, so the
+ * rewrite is accepted directly.
+ */
 export async function runRtkRewrite(
   command: string,
   options: RtkRewriteOptions,
   signal: AbortSignal,
 ): Promise<string | undefined> {
-  if (signal.aborted || /\bsudo\b/.test(command)) {
+  if (signal.aborted) {
     return undefined;
   }
 
   try {
-    if (!(await canRunRewrittenCommand(options))) return undefined;
     await ensureRtkManagedDirs(options.env);
   } catch {
     return undefined;
@@ -124,14 +107,12 @@ export async function runRtkRewrite(
   }
 
   const spawnEnv = buildSpawnEnv(options.env);
-  const cwd = isAbsolute(options.rtkBinaryPath) ? options.cwd : undefined;
 
-  const rewriting = new Promise<string | undefined>((resolve) => {
+  return await new Promise<string | undefined>((resolve) => {
     let settled = false;
     const stdoutChunks: Uint8Array[] = [];
     const timeoutMs = options.timeoutMs ?? DEFAULT_RTK_TIMEOUT_MS;
     const child = spawn(options.rtkBinaryPath, ['rewrite', command], {
-      ...(cwd === undefined ? {} : { cwd }),
       ...(spawnEnv ? { env: spawnEnv } : {}),
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: hostOperatingSystem() === 'win32',
@@ -184,5 +165,4 @@ export async function runRtkRewrite(
       finish(undefined);
     });
   });
-  return await rewriting.catch(() => undefined);
 }

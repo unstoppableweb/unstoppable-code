@@ -45,10 +45,13 @@ const CreateResultSchema = z.union([
 const NONE: readonly LiveShareComment[] = [];
 const NO_LINES: readonly LiveSharePresenceLineEntry[] = [];
 
+/** Arrival and departure lines a chat keeps while it's open. */
 const MAX_PRESENCE_LINES = 50;
 
+/** How long the owner's chat waits to read its comments again after a change. */
 const OWNER_REREAD_DELAY_MS = 500;
 
+/** Why an owner's room message didn't go, as the composer says it. */
 function postRefusal(reason: string): RoomPostRefusal {
   return {
     ok: false,
@@ -63,6 +66,7 @@ function postRefusal(reason: string): RoomPostRefusal {
   };
 }
 
+/** Who is where, for the room (CAN-10563). */
 function roomPeople(
   people: readonly LiveShareOwnerPerson[],
   chatId: string,
@@ -83,15 +87,29 @@ function roomPeople(
     });
 }
 
+/**
+ * What viewers wrote in one of the owner's chats (CAN-10119), read from the
+ * host's comment store again whenever main says the chat's comments changed.
+ * Only while this window may share (the owner's `canopy-live-share` on and
+ * this computer shown); otherwise nothing is read.
+ *
+ * Room mode (CAN-10563): it also reads who is in which chat, adds the chat's
+ * arrival and departure lines (shown while the chat is open, never saved),
+ * and gives the composer the room: who is here, the room messages an
+ * `@agent` send may attach, and how to post the owner's own room message.
+ */
 export function useOwnerLiveShareComments(
   scope: { readonly projectId: string; readonly worktreeId: string } | null,
   chatId: string | undefined,
   messages: ChatMessage[],
+  /** The chat has older pages than `messages` holds. */
   olderNotLoaded = false,
 ): {
   readonly messages: ChatMessage[];
   readonly actions: LiveShareCommentActions | null;
+  /** The share's people, for its bubbles' names and avatars (CAN-10562). */
   readonly people: readonly LiveSharePerson[];
+  /** Room mode for this chat's composer; null while nobody is on the share. */
   readonly room: LiveShareRoomComposerValue | null;
 } {
   const available = useLiveShareOwnerAvailable();
@@ -131,6 +149,7 @@ export function useOwnerLiveShareComments(
         });
     };
     read();
+    // A burst of viewer messages reads the chat's comments once.
     let pending: ReturnType<typeof setTimeout> | null = null;
     const unsubscribe = window.api.liveShare.onEvent((event) => {
       if (
@@ -151,6 +170,8 @@ export function useOwnerLiveShareComments(
     };
   }, [chat]);
 
+  // Who is on the share and where: read while this window may share, since
+  // room mode follows who is in the chat (CAN-10563).
   const ownerPeople = useOwnerLiveSharePeople(
     projectId,
     entryId,
@@ -178,6 +199,8 @@ export function useOwnerLiveShareComments(
     [chat, ownerPeople, tabs],
   );
 
+  // Arrival and departure lines: who is in this chat, compared with the last
+  // read. The first read of a chat sets the baseline and draws no line.
   const [lines, setLines] =
     useState<readonly LiveSharePresenceLineEntry[]>(NO_LINES);
   const lastHere = useRef<{
@@ -217,6 +240,8 @@ export function useOwnerLiveShareComments(
     );
   }, [chat, people]);
 
+  // Bubbles name the people who wrote in this chat; the owner's own room
+  // messages name the owner from what they were recorded under.
   const bubblePeople = ownerPeople;
 
   const actions = useMemo((): LiveShareCommentActions | null => {
@@ -243,6 +268,8 @@ export function useOwnerLiveShareComments(
             });
           });
       },
+      // A forgotten `@agent` (CAN-10563): a turn with the message's text, as
+      // the owner's own send. Nothing else is attached.
       sendToAgent: (block): void => {
         void useChatStore
           .getState()
@@ -266,6 +293,7 @@ export function useOwnerLiveShareComments(
     };
   }, [chat, comments]);
 
+  // The room messages since the agent's last reply (CAN-10563).
   const lastAgentReplyAt = useMemo(() => {
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       const message = messages[index];

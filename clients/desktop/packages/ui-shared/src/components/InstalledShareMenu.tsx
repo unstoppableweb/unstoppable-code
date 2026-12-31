@@ -11,6 +11,18 @@ import { Button } from '../primitives/Button';
 import { MENU_GAP, Menu } from '../primitives/Menu';
 import { UninstallConfirmDialog } from './UninstallConfirmDialog';
 
+/**
+ * The ⋯ menu beside an installed shared resource (CAN-3710): Manage and
+ * Uninstall, shared by the desktop install review and the web `/share/*`
+ * landers. Uninstall asks in the shared `UninstallConfirmDialog` with a
+ * button named for the outcome, never an inline `Yes` / `No`.
+ *
+ * Pure display: the host owns what Manage opens and what Uninstall removes.
+ * The menu is the shared floating action menu, so Escape closes only the open
+ * menu and a dialog around it keeps its own Escape. Uninstall sits in its own
+ * last group, as removal rows do in every action menu.
+ */
+
 export interface InstalledShareMenuTestIds {
   readonly kebab: string;
   readonly menu: string;
@@ -30,13 +42,25 @@ const DEFAULT_TEST_IDS: InstalledShareMenuTestIds = {
 };
 
 export interface InstalledShareMenuProps {
+  /** The uninstall question (default `Uninstall this item?`). */
   readonly uninstallTitle?: string;
   readonly onManage: () => void;
+  /**
+   * Removes the installed copy. Resolves whether it was removed; `false` (or a
+   * rejection) keeps the confirm open with `uninstallErrorMessage`.
+   * Omit to offer Manage only.
+   */
   readonly onUninstall?: () => Promise<boolean>;
+  /** Disables the kebab and both items while the host is writing. */
   readonly busy?: boolean;
   readonly manageLabel?: string;
   readonly uninstallErrorMessage?: string;
+  /**
+   * The host already recorded why `onUninstall` failed, so the confirm shows
+   * its message and records nothing.
+   */
   readonly uninstallErrorRecorded?: boolean;
+  /** `above` rises from a footer row; `below` drops from a top row. */
   readonly placement?: 'above' | 'below';
   readonly testIds?: Partial<InstalledShareMenuTestIds>;
 }
@@ -120,6 +144,7 @@ export function InstalledShareMenu({
             items={items}
             onSelect={(item): void => {
               setOpen(false);
+              // Hand focus back to the kebab, as a Menu pick does.
               kebabRef.current?.focus({ preventScroll: true });
               item.onSelect?.();
             }}

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 
+/** What a plugin chip and its hover card show beyond the plugin's name. */
 export interface PluginMentionDetails {
   readonly logoUrl?: string;
   readonly description?: string;
@@ -8,6 +9,7 @@ export interface PluginMentionDetails {
 type DetailsByPlugin = ReadonlyMap<string, PluginMentionDetails>;
 
 let catalog: Promise<DetailsByPlugin> | null = null;
+/** Marketplace operations that write the cache the chips read. */
 const CATALOG_WRITES: ReadonlySet<string> = new Set([
   'load',
   'refresh',
@@ -17,6 +19,10 @@ let revision = 0;
 const listeners = new Set<() => void>();
 let unsubscribeProgress: (() => void) | null = null;
 
+/**
+ * Forget the read once a marketplace load, refresh or update completes, so
+ * chips pick up new and edited plugins.
+ */
 function watchCatalog(listener: () => void): () => void {
   listeners.add(listener);
   if (
@@ -40,6 +46,7 @@ function watchCatalog(listener: () => void): () => void {
   return (): void => {
     listeners.delete(listener);
     if (listeners.size > 0) return;
+    // Unwatched, the read could miss a change: the next chip reads again.
     catalog = null;
     unsubscribeProgress?.();
     unsubscribeProgress = null;
@@ -50,6 +57,10 @@ function pluginKey(marketplaceId: string, pluginName: string): string {
   return `${marketplaceId}/${pluginName.toLowerCase()}`;
 }
 
+/**
+ * One cache-only marketplace read shared by every plugin chip, never a
+ * provider refresh. A failed read is retried by the next chip that mounts.
+ */
 function loadCatalog(): Promise<DetailsByPlugin> {
   catalog ??= window.plugins
     .loadMarketplacesCacheOnly()
@@ -81,6 +92,7 @@ function loadCatalog(): Promise<DetailsByPlugin> {
   return catalog;
 }
 
+/** The plugin's logo and description from the cached marketplaces, once read. */
 export function usePluginMentionDetails(
   marketplaceId: string,
   pluginName: string,
@@ -100,4 +112,13 @@ export function usePluginMentionDetails(
     };
   }, [marketplaceId, pluginName, catalogRevision]);
   return details;
+}
+
+/** Test seam: forget the shared read. */
+export function resetPluginMentionDetailsForTests(): void {
+  catalog = null;
+  revision = 0;
+  unsubscribeProgress?.();
+  unsubscribeProgress = null;
+  listeners.clear();
 }

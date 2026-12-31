@@ -6,6 +6,7 @@ interface ChatScopeResidencyInspection {
 }
 
 declare global {
+  // Installed only in E2E builds for performance-scenario inspection.
   var __CANOPY_E2E_CHAT_SCOPE_RESIDENCY__:
     | ChatScopeResidencyInspection
     | undefined;

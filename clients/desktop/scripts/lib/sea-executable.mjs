@@ -1,3 +1,4 @@
+// Node single-executable (SEA) steps shared by the CLI and core daemon builds.
 import { execFileSync } from 'node:child_process';
 import { cpSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -39,16 +40,23 @@ function getPostjectCliPath() {
   return join(dirname(packageJsonPath), cliRelativePath);
 }
 
+/**
+ * SEA options that refuse SIGUSR1 inspector activation and every runtime
+ * Node-option source (NODE_OPTIONS and `--node-options`).
+ */
 export const CLOSED_SEA_RUNTIME = Object.freeze({
   execArgv: Object.freeze(['--disable-sigusr1']),
   execArgvExtension: 'none',
 });
 
+// The building Node becomes the packaged daemon runtime. Keep closed-SEA
+// support and require a supported line patched for CVE-2026-111497.
 const CLOSED_SEA_NODE_FLOORS = new Map([
   [24, [22, 1]],
   [26, [12, 1]],
 ]);
 
+/** Throws unless `version` is a supported, patched closed-SEA runtime. */
 export function assertClosedSeaNode(version) {
   const parts = /^v(\d+)\.(\d+)\.(\d+)$/.exec(version)?.slice(1).map(Number);
   const floor = parts && CLOSED_SEA_NODE_FLOORS.get(parts[0]);
@@ -62,6 +70,7 @@ export function assertClosedSeaNode(version) {
     );
 }
 
+/** Writes the SEA config for `main` and generates its blob. */
 export function generateSeaBlob({
   main,
   blobPath,
@@ -99,6 +108,10 @@ export function generateSeaBlob({
   });
 }
 
+/**
+ * Copies `baseNodePath` to `outputPath` and injects the blob. Strips the
+ * Windows Authenticode signature first; on a macOS host, re-signs ad hoc.
+ */
 export function buildSeaBinary({
   baseNodePath,
   outputPath,

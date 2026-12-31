@@ -26,6 +26,10 @@ import { Button } from '@canopy/ui-shared/components';
 interface MemoryUsedDialogProps {
   memory: AppliedOrgMemoryTurn;
   onClose: () => void;
+  /**
+   * Where focus goes on close when the control that opened the dialog is
+   * gone, as a turn's live header is once the turn finishes.
+   */
   restoreFocusRef?: RefObject<HTMLElement | null>;
 }
 
@@ -253,6 +257,14 @@ function FactFeedbackControls({
   );
 }
 
+/**
+ * Display name of the organization a turn's memories were searched in
+ * (CAN-3457), or `null` when the turn predates the recorded org or the org is
+ * not among the account's memberships. The workspace-context mirror answers
+ * synchronously when it lists the org; it lists none while shared org
+ * projects are off, so the cloud account's memberships are read once as the
+ * fallback.
+ */
 function useOrganizationName(
   organizationExternalId: string | undefined,
 ): string | null {
@@ -276,7 +288,9 @@ function useOrganizationName(
           );
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        // Keep the generic "Organization" label when the account is unreadable.
+      });
     return (): void => {
       cancelled = true;
     };
@@ -284,6 +298,12 @@ function useOrganizationName(
   return contextName ?? (needsAccount ? accountName : null);
 }
 
+/**
+ * The searched organization's ID as the viewer's membership spells it, when
+ * the viewer is its OWNER or ADMIN, who can open its Memory page; `null` for
+ * everyone else, who gets a 404 there. Read from the workspace-context
+ * memberships, whose IDs are the ones the settings routes take.
+ */
 function useManagedMemoryOrganizationId(
   organizationExternalId: string | undefined,
 ): string | null {
@@ -317,6 +337,7 @@ function MemoryUsedDialogImpl({
   return (
     <DialogModal
       onClose={onClose}
+      // Focus moves into the dialog and comes back on close.
       trapFocus
       restoreFocusRef={restoreFocusRef}
       title="Memories used"
@@ -371,6 +392,8 @@ function MemoryUsedDialogImpl({
                 />
               ) : null}
             </div>
+            {/* Feedback goes to the org that was searched. Turns persisted
+                before that org was recorded stay read-only (CAN-3457). */}
             {organizationExternalId && searchId && fact.factId ? (
               <FactFeedbackControls
                 organizationExternalId={organizationExternalId}
@@ -385,6 +408,7 @@ function MemoryUsedDialogImpl({
   );
 }
 
+/** Opens the fact on the organization's Memory page. */
 function ViewInOrganizationMemoryButton({
   organizationId,
   factId,

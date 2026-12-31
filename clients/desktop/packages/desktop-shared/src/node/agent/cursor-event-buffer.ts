@@ -79,6 +79,12 @@ function mergeText(
   };
 }
 
+/**
+ * Coalesce only adjacent text appends while the preceding commit is in flight.
+ * Every producer promise stays pending through delivery: ACP's existing byte
+ * credits therefore bound the queued wire input, including a slow disk. Tool,
+ * notice, message and turn boundaries remain ordered individual events.
+ */
 export class CursorEventBuffer {
   private readonly pending: PendingEvent[] = [];
   private timer?: ReturnType<typeof setTimeout>;
@@ -141,6 +147,8 @@ export class CursorEventBuffer {
       await pumping;
     } finally {
       this.pumping = undefined;
+      // A producer resumed by the last commit can enqueue after the pump's
+      // empty check but before this continuation clears the in-flight marker.
       if (this.pending.length && !this.failure) await this.flush();
     }
   }

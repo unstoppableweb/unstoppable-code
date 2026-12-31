@@ -12,16 +12,24 @@ export interface ClaudeWorkerWorkspaceProfile {
 
 export interface ResolveClaudeWorkerConfigDirInput {
   readonly platform: ClaudeLaunchPlatform;
+  /** Explicit runner/caller override (highest precedence). */
   readonly explicitConfigDir?: string;
+  /** Per-workspace profile (`CLAUDE_CONFIG_DIR` and/or `HOME` override). */
   readonly workspaceProfile?: ClaudeWorkerWorkspaceProfile;
+  /** Daemon env snapshot (`CLAUDE_CONFIG_DIR`, `HOME`, win32 `USERPROFILE`). */
   readonly daemonEnv?: Readonly<Record<string, string | undefined>>;
+  /** Host fallback home directory (used only for `effectiveConfigDir`). */
   readonly defaultHomeDir?: string;
 }
 
 export interface ResolvedClaudeWorkerConfigDir {
+  /** Validated absolute path to pass into `ClaudeWorkerLaunchPorts.claudeConfigDir`. */
   readonly claudeConfigDir?: string;
+  /** Effective Claude config folder shared by auth, launch, and transcript reads. */
   readonly effectiveConfigDir?: string;
+  /** `<effectiveConfigDir>/projects` for transcript root admission. */
   readonly transcriptProjectsRoot?: string;
+  /** Validated `HOME` override (from workspace profile or daemon env). */
   readonly homeDirOverride?: string;
 }
 
@@ -108,6 +116,20 @@ const samePath = (
 ): boolean =>
   platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 
+/**
+ * Resolves one consistent Claude config folder for auth admission, worker
+ * launch (`CLAUDE_CONFIG_DIR`), and transcript root pinning.
+ *
+ * Precedence:
+ * 1. `explicitConfigDir` (blank refused)
+ * 2. `workspaceProfile.claudeConfigDir` (blank refused)
+ * 3. `workspaceProfile.homeDir` -> `<home>/.claude` (blank refused)
+ * 4. `daemonEnv.CLAUDE_CONFIG_DIR` (blank treated as unset)
+ * 5. `daemonEnv.HOME` (or `USERPROFILE` on win32) -> `<home>/.claude`
+ *    (always pinned when relocated, `defaultHomeDir` is omitted, or Windows
+ *    `USERPROFILE` disagrees with `HOME` since launch env drops `HOME` on win32)
+ * 6. `defaultHomeDir` -> `effectiveConfigDir` only (`claudeConfigDir` omitted)
+ */
 export function resolveClaudeWorkerConfigDir(
   input: ResolveClaudeWorkerConfigDirInput,
 ): ResolvedClaudeWorkerConfigDir {
@@ -143,6 +165,8 @@ export function resolveClaudeWorkerConfigDir(
     input.daemonEnv,
     'CLAUDE_CONFIG_DIR',
   );
+  // Eagerly validate both HOME and USERPROFILE on win32 so launch-time
+  // case-conflict refusals agree with config-dir resolution.
   const daemonHomeVar = readDaemonEnvKey(platform, input.daemonEnv, 'HOME');
   const daemonUserProfile =
     platform === 'win32'

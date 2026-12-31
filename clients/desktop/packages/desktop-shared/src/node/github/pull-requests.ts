@@ -16,11 +16,13 @@ export interface GitHubPullRequestFetchResult {
   queueHistory: PrMergeQueueHistory;
 }
 
+/** One normalized read; `queueTimeline` is null when the timeline is unusable. */
 export interface GitHubPullRequestRead {
   snapshot: GitHubPullRequestSnapshot;
   queueTimeline: GitHubQueueTimelinePage | null;
 }
 
+/** Filtered timeline indices `[filteredCount - events.length, filteredCount)`. */
 export interface GitHubQueueTimelinePage {
   filteredCount: number;
   startCursor: string | null;
@@ -68,6 +70,7 @@ const WATCHED_PULL_REQUEST_QUERY = `
   }
 `;
 
+/** Older merge queue timeline pages; no lifecycle fields. */
 const PULL_REQUEST_QUEUE_HISTORY_QUERY = `
   query ($owner: String!, $name: String!, $number: Int!, $before: String!) {
     repository(owner: $owner, name: $name) {
@@ -96,6 +99,7 @@ function malformed(): GitHubBrokerError {
   );
 }
 
+/** Retriable GitHub-side inconsistency; never a terminal observation. */
 function incomplete(message: string): GitHubBrokerError {
   return new GitHubBrokerError('server_error', message, { retriable: true });
 }
@@ -132,6 +136,7 @@ function boundedTitle(value: unknown): string | undefined {
     : undefined;
 }
 
+/** GitHub's own PR URL; the repository segment may differ after a rename. */
 function pullRequestUrl(value: unknown, number: number): string | null {
   if (typeof value !== 'string' || value.length > MAX_PULL_REQUEST_URL_LENGTH) {
     return null;
@@ -161,6 +166,7 @@ function graphQlErrorTypes(body: Record<string, unknown>): string[] | null {
 
 const QUEUE_EVENTS_ERROR_PATH = ['repository', 'pullRequest', 'queueEvents'];
 
+/** Every GraphQL error is confined to the merge queue timeline field. */
 export function hasOnlyQueueEventsErrors(
   body: Record<string, unknown>,
 ): boolean {
@@ -205,6 +211,13 @@ function queueTimelineEvent(node: unknown): PrMergeQueueTimelineEvent | null {
   return { type: 'removed', id, createdAt, reason };
 }
 
+/**
+ * Parse one `queueEvents` connection read with `last: pageSize`. Returns null
+ * for any partial or inconsistent page: indices derive from `filteredCount`,
+ * so a short page would misplace every event. `expectedFilteredCount` pins a
+ * `before:` page, whose `filteredCount` counts only the items before its
+ * cursor.
+ */
 export function parseQueueTimelinePage(
   connection: unknown,
   pageSize: number,
@@ -252,6 +265,23 @@ export function parseQueueTimelinePage(
   return { filteredCount, startCursor: cursor, events };
 }
 
+/** Map one watcher read to its snapshot; see {@link normalizeGitHubPullRequestRead}. */
+export function normalizeGitHubPullRequestResponse(
+  body: unknown,
+  pullRequestNumber: number,
+  observedAt = new Date().toISOString(),
+): GitHubPullRequestSnapshot {
+  return normalizeGitHubPullRequestRead(body, pullRequestNumber, observedAt)
+    .snapshot;
+}
+
+/**
+ * Map one GraphQL response body to a bounded snapshot and its newest merge
+ * queue timeline page. A missing pull request is permanent; GraphQL `errors`
+ * otherwise (including partial data) and inconsistent terminal fields are
+ * retriable, so neither can ever report a merge or close. Errors confined to
+ * the timeline, or a partial timeline, only drop the timeline.
+ */
 export function normalizeGitHubPullRequestRead(
   body: unknown,
   pullRequestNumber: number,
@@ -308,6 +338,8 @@ export function normalizeGitHubPullRequestRead(
   ) {
     throw malformed();
   }
+  // Both flags are non-null in the schema, and the entry is null or an object;
+  // a missing one is a partial read, never "not merged" or "not queued".
   if (
     typeof pullRequest.merged !== 'boolean' ||
     typeof pullRequest.isInMergeQueue !== 'boolean' ||
@@ -318,6 +350,8 @@ export function normalizeGitHubPullRequestRead(
   ) {
     throw incomplete('GitHub omitted pull request merge or queue fields.');
   }
+  // GraphQL reports MERGED exactly when `merged` is true; a mismatch is an
+  // inconsistent read, never a merge.
   if ((rawState === 'MERGED') !== pullRequest.merged) {
     throw incomplete('GitHub reported conflicting pull request merge fields.');
   }
@@ -390,6 +424,11 @@ export function normalizeGitHubPullRequestRead(
   };
 }
 
+/**
+ * Map one older timeline page read `before` the cursor at filtered index
+ * `firstIndex`. Errors confined to the timeline, or a partial page, return
+ * null; other GraphQL errors are retriable like the main read.
+ */
 export function normalizeGitHubQueueHistoryPage(
   body: unknown,
   firstIndex: number,
@@ -433,9 +472,11 @@ interface PullRequestReadOptions {
   priority: 'interactive' | 'watcher';
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Spend-summary label for the broker. */
   caller?: string;
 }
 
+/** One raw GraphQL read through the broker as a safe read. */
 async function executePullRequestGraphQl<T>(
   options: PullRequestReadOptions,
   query: string,
@@ -444,6 +485,8 @@ async function executePullRequestGraphQl<T>(
 ): Promise<T> {
   const result = await getGitHubBroker().execute<T>(
     async (octokit): Promise<GitHubRawResponse<T>> => {
+      // GraphQL `errors` arrive with HTTP 200, so read the raw body instead
+      // of `octokit.graphql`, which would hide them behind a generic error.
       const route: string = 'POST /graphql';
       const response = await octokit.request(route, { query, variables });
       const body: unknown = response.data;
@@ -479,6 +522,7 @@ const UNAVAILABLE_QUEUE_HISTORY: PrMergeQueueHistory = {
   status: 'unavailable',
 };
 
+/** An older page ends no later than the newer one starts and shares no id. */
 function continuesTimeline(
   older: PrMergeQueueTimelineEvent[],
   newer: PrMergeQueueTimelineEvent[],
@@ -496,10 +540,20 @@ function continuesTimeline(
   return older.every((event) => !newerIds.has(event.id));
 }
 
+/**
+ * Read one pull request's lifecycle, merge-queue state, and merge queue
+ * timeline through the broker. With `queueHistoryFrom`, older timeline pages
+ * are read until that filtered index is covered, at most
+ * {@link MAX_QUEUE_HISTORY_PAGES} extra reads; a history that still starts
+ * later is returned as is, and the caller treats the uncovered range as a gap.
+ * A failed history page fails the whole read; an unusable one only makes the
+ * history `unavailable`.
+ */
 export async function fetchGitHubPullRequest(
   options: PullRequestReadOptions & {
     repository: string;
     number: number;
+    /** Filtered timeline index the caller still needs; omit for the newest page. */
     queueHistoryFrom?: number;
   },
 ): Promise<GitHubPullRequestFetchResult> {
@@ -533,7 +587,6 @@ export async function fetchGitHubPullRequest(
   for (
     let page = 0;
     page < MAX_QUEUE_HISTORY_PAGES &&
-    snapshot.state === 'open' &&
     typeof from === 'number' &&
     Number.isSafeInteger(from) &&
     from >= 0 &&

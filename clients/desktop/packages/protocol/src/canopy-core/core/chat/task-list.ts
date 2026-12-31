@@ -23,17 +23,9 @@ export const CoreChatTaskStateSchema = z.enum([
   'archived',
 ]);
 
-export const CORE_CHAT_TASK_LIST_MAX_WORKTREE_IDS = 100;
-
+/** A cloud project's tasks; a task is a root chat (a git worktree's, CAN-6106), the `worktreeId` chat scopes take. */
 export const CoreChatTaskListParamsSchema = z.strictObject({
-  scope: z.strictObject({
-    workspaceId: id,
-    worktreeIds: z
-      .array(id)
-      .min(1)
-      .max(CORE_CHAT_TASK_LIST_MAX_WORKTREE_IDS)
-      .optional(),
-  }),
+  scope: z.strictObject({ workspaceId: id }),
   pageSize: z.number().int().min(1).max(500).default(100).optional(),
   cursor: z.string().min(1).max(2048).optional(),
 });
@@ -44,6 +36,7 @@ export const CoreChatTaskSchema = z.object({
   title: z.string(),
   state: CoreChatTaskStateSchema,
   updatedAt: z.iso.datetime({ offset: true }),
+  /** The task's revision, as `core.chat.snapshot.get` and `core.chat.events` report it. */
   revision,
 });
 export type CoreChatTask = z.output<typeof CoreChatTaskSchema>;
@@ -51,8 +44,6 @@ export type CoreChatTask = z.output<typeof CoreChatTaskSchema>;
 export const CoreChatTaskListResultSchema = z.object({
   items: z.array(CoreChatTaskSchema),
   nextCursor: z.string().min(1).max(2048).nullable(),
-  recheckWorktreeIds: z.array(id).optional(),
-  visibleWorktreeIds: z.array(id).optional(),
 });
 
 export const CoreChatTaskListErrorSchema = CanopyErrorPayloadSchema.extend({
@@ -70,6 +61,10 @@ export const CoreChatTaskEventsOpenResultSchema = z.strictObject({
   acceptedCursor: CanopyStreamCursorSchema.nullable(),
 });
 
+/**
+ * An invalidation signal: something in the task changed, so re-read it with
+ * `core.chat.task.list`. `resync` asks for a full re-read of the scope.
+ */
 export const CoreChatTaskEventsItemSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('task'),
@@ -92,6 +87,10 @@ export const CoreChatTaskEventsEndSchema = CanopyStreamEndSchema.extend({
   error: CoreChatTaskEventsErrorSchema.nullable(),
 });
 
+// Served by the web core only (CAN-4185): cloud tasks are cloud chats. Kept
+// out of CORE_QUERY_DEFINITIONS and CORE_STREAM_DEFINITIONS because the
+// desktop dispatcher requires a handler for every definition it is given, and
+// desktop chats list through its own chat state.
 export const CORE_CHAT_TASK_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {

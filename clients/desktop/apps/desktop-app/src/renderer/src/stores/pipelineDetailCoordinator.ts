@@ -25,12 +25,35 @@ import {
   type StepLogView,
 } from './pipelineStepLogStore';
 
+/**
+ * Pipeline detail coordinator: the one demand owner for visible pipeline
+ * detail consumers (the execution detail modal and its inline children today,
+ * the pipeline execution panel in phase 03).
+ *
+ * - `acquirePipelineExecutionDetail` / `usePipelineExecutionDetailLease`:
+ *   ref-counted detail leases keyed by owner plus execution. Interest is
+ *   registered before the first snapshot read; the read is single-flight and
+ *   stale-guarded in `pipelineRunsStore`. Releasing the last lease evicts the
+ *   full snapshot even while a lightweight row remains listed or interested.
+ * - `usePipelineExecutionSummaryInterest`: lightweight row state for chat run
+ *   cards. Never retains full detail or reads logs by itself.
+ * - `useStepLogInterest`: one physical step log's output, read and joined by
+ *   `pipelineStepLogStore`.
+ *
+ * `enabled` is the visibility gate: phase 03 drives it from panel visibility,
+ * so a hidden consumer holds no lease, no log interest, and no buffer.
+ */
+
 export type { PipelineDetailOwner } from '../lib/pipelineDetailLeases';
 
 function hasCompleteDetail(state: ExecutionState | undefined): boolean {
   return Boolean(state?.job_definitions && state.job_groups);
 }
 
+/**
+ * Loads a snapshot for a leased execution unless the cache already holds a
+ * complete one (which execution events keep current while it is leased).
+ */
 export function ensurePipelineExecutionDetail(
   executionId: string,
 ): Promise<ExecutionState | null> {
@@ -42,7 +65,27 @@ export function ensurePipelineExecutionDetail(
   return store.loadExecutionDetails(executionId);
 }
 
+/**
+ * Imperative lease for non-React callers. The returned release is
+ * idempotent; the last release evicts the execution's unretained detail.
+ */
+export function acquirePipelineExecutionDetail(
+  owner: PipelineDetailOwner | null | undefined,
+  executionId: string,
+): () => void {
+  // Register interest first so events observed during the read are applied
+  // to this execution and supersede a late snapshot.
+  const lease = acquirePipelineDetailLease(owner, executionId);
+  void ensurePipelineExecutionDetail(executionId);
+  return (): void => {
+    if (releasePipelineDetailLease(lease)) {
+      usePipelineRunsStore.getState().releaseExecutionDetail(executionId);
+    }
+  };
+}
+
 export interface PipelineExecutionDetailLeaseResult {
+  /** The snapshot read failed and no state is cached. */
   loadFailed: boolean;
 }
 
@@ -55,6 +98,11 @@ function parseOwnerKey(ownerKey: string): PipelineDetailOwner | null {
   };
 }
 
+/**
+ * Holds a detail lease for `executionId` while `enabled`, loading its
+ * snapshot, and reloading it if the cached state disappears while leased.
+ * Consumers select the state itself from `pipelineRunsStore.statesById`.
+ */
 export function usePipelineExecutionDetailLease(
   owner: PipelineDetailOwner | null | undefined,
   executionId: string | null,
@@ -69,6 +117,8 @@ export function usePipelineExecutionDetailLease(
     null,
   );
 
+  // The lease effect is declared before the load effect, so demand is
+  // registered before the first read in the same commit.
   useEffect(() => {
     if (!active || executionId === null) return undefined;
     const lease = acquirePipelineDetailLease(
@@ -107,6 +157,11 @@ export function usePipelineExecutionDetailLease(
   };
 }
 
+/**
+ * Keeps the listed executions' row state across list scope changes and live
+ * under execution events, without detail or log demand. Releasing the final
+ * interest lets the store prune rows that are no longer listed or leased.
+ */
 export function usePipelineExecutionSummaryInterest(
   executionIds: readonly string[],
 ): void {
@@ -125,6 +180,7 @@ export function usePipelineExecutionSummaryInterest(
 export interface UseStepLogInterestOptions {
   identity: StepLogIdentity;
   logFilePath?: string;
+  /** Whether the step has settled; a change triggers one re-read. */
   terminal: boolean;
   enabled: boolean;
   acceptsLiveOutput?: boolean;
@@ -137,6 +193,10 @@ const IDLE_STEP_LOG_VIEW: StepLogView = Object.freeze({
 
 function noopUnsubscribe(): void {}
 
+/**
+ * Registers interest in one step log while mounted and `enabled`, and
+ * subscribes to that log only.
+ */
 export function useStepLogInterest({
   identity,
   logFilePath,
@@ -155,6 +215,10 @@ export function useStepLogInterest({
   requestRef.current = request;
   const interestRef = useRef<StepLogInterest | null>(null);
 
+  // A layout effect, so buffering starts within the commit that mounts the
+  // log. Output arrives over IPC, which can run between a commit and its
+  // passive effects; the bridge drops output nothing has registered for,
+  // and a snapshot read issued afterwards may predate that chunk's append.
   useLayoutEffect(() => {
     if (key === null) return undefined;
     const interest = acquireStepLogInterest(requestRef.current);

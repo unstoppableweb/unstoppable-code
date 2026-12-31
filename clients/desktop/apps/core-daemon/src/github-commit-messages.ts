@@ -32,6 +32,7 @@ import { CORE_PULL_REQUEST_COMMIT_MESSAGES_GRANTS } from '@canopy/protocol/canop
 import { SINGLE_REPO_USAGE_REPO_ID } from '@canopy/protocol/github-pr-state';
 import { isOllamaModel } from './preference-model-facts';
 
+/** Only the launching desktop's proven peer gets it (`connectionCaller`). */
 export const CORE_PULL_REQUEST_COMMIT_MESSAGES_CALLER_GRANTS = [
   CORE_PULL_REQUEST_COMMIT_MESSAGES_GRANTS.generate,
 ] as const;
@@ -85,6 +86,7 @@ function isMissingHeadExit1(error: unknown): boolean {
   return false;
 }
 
+/** Parses `git config --local --null --get-regexp ^branch\..*\.(remote|merge)$` for one branch. */
 export function parseBranchUpstreamConfig(
   configOutput: string,
   branchName: string,
@@ -108,6 +110,7 @@ export function parseBranchUpstreamConfig(
   return { remote, merge };
 }
 
+/** Parses `git ls-files --others --exclude-standard -z` without trimming filenames. */
 export function parseNulUntrackedFiles(output: string): string[] {
   return output
     .split('\0')
@@ -134,7 +137,9 @@ async function resolveWorktreeCheckoutDir(
         folderName = worktreeCheckoutNameOfRow(row);
       }
     }
-  } catch {}
+  } catch {
+    // Fall back to the default storage key when the worktree list is absent.
+  }
   return join(workspacesRoot, workspaceId, worktreesDir, folderName);
 }
 
@@ -176,6 +181,7 @@ async function readUntrackedFileSnippet(
       const buffer = Buffer.alloc(bytesToRead);
       const { bytesRead } = await handle.read(buffer, 0, bytesToRead, 0);
       const slice = buffer.subarray(0, bytesRead);
+      // Skip binary files containing NUL bytes in the leading probe window.
       const probeLength = Math.min(bytesRead, UNTRACKED_PREFIX_PROBE_BYTES);
       if (slice.subarray(0, probeLength).includes(0)) {
         return `\n--- /dev/null\n+++ b/${relativePath}\n[binary file]\n`;
@@ -290,6 +296,11 @@ async function hasCurrentBranchRemoteTracking(
   }
 }
 
+/**
+ * `core.pullRequest.commitMessages.generate` daemon host (CAN-9912 L6):
+ * inspects worktree Git checkouts via the daemon Git runners and runs
+ * commit-message helper generation through the daemon's structured helper host.
+ */
 export function createDaemonGitHubCommitMessagesModule(
   options: DaemonGitHubCommitMessagesOptions,
 ): RuntimeModule {
@@ -326,6 +337,7 @@ export function createDaemonGitHubCommitMessagesModule(
         multiRepo = false;
       }
 
+      // Resolve canonical worktree entries BEFORE applying any requested repoIds filter.
       let canonicalEntries: CommitMessageRepoEntry[];
       if (multiRepo) {
         const listed = await options
@@ -453,6 +465,7 @@ export function createDaemonGitHubCommitMessagesModule(
         if (!isMissingHeadExit1(error)) {
           throw error;
         }
+        // Only treat exit 1 as unborn when HEAD is a valid symbolic branch ref.
         const unbornBranch = await readSymbolicHeadBranch(
           options,
           repoPath,

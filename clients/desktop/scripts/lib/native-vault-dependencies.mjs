@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
+/** PE32+ normal and RVA-based delay imports, bounded to backed section bytes. */
 export function nativeVaultPeImports(bytes) {
   const fail = () => {
     throw new Error('Invalid native vault PE dependency table.');
@@ -131,6 +132,7 @@ export function assertNativeVaultDependencies(
       'libc.so.6',
       'libpthread.so.0',
     ]);
+    // AArch64 glibc exports the stack protector's __stack_chk_guard from ld.so.
     if (target === 'linux-arm64') allowed.add('ld-linux-aarch64.so.1');
     if (
       !libraries.includes('libsecret-1.so.0') ||

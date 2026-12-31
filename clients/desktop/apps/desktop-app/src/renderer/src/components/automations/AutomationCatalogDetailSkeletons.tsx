@@ -10,6 +10,14 @@ import {
 } from '@canopy/ui-shared/components';
 import { McpServerLogo } from '../shared/McpServerLogo';
 
+/**
+ * Loading states for the automation catalog details, built from the same
+ * heading and settings rows as the loaded details, with plain samples inside
+ * `Skeleton`, so the bars sit where the details will. The loaded previews
+ * fetch share state of their own, so they do not render from a sample. Wrap
+ * each in `DelayedLoadingPlaceholder` so a fast read never flashes it.
+ */
+
 const SAMPLE_NAME = 'Daily review';
 const SAMPLE_DESCRIPTION = 'Reviews open pull requests each weekday.';
 
@@ -20,6 +28,7 @@ const SAMPLE_SHARED_FACTS = [
   ['Shared by', 'Sam Lee'],
 ] as const;
 
+/** A team-shared automation: its preview card of name and details. */
 export function SharedAutomationDetailSkeleton(): JSX.Element {
   return (
     <Skeleton
@@ -51,9 +60,11 @@ export function SharedAutomationDetailSkeleton(): JSX.Element {
   );
 }
 
+/** A curated catalog automation: its header, summary, and schedule. */
 export function CuratedAutomationDetailSkeleton({
   name,
 }: {
+  /** The entry name, known before its detail arrives. */
   readonly name: string;
 }): JSX.Element {
   return (

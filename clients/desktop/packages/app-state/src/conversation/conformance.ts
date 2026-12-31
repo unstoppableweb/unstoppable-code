@@ -5,17 +5,27 @@ import {
   type ConversationHostBridgeTarget,
 } from './client-bridge';
 
+/**
+ * Host conformance for the shared conversation bridge: every host that binds
+ * a cloud conversation must drive the same CanopyClient-shaped chat events
+ * for the same conversation. Each host runs this suite with its own fixture.
+ */
 export interface ConversationConformanceTestApi {
   describe(name: string, body: () => void): void;
   it(name: string, body: () => Promise<void>): void;
 }
 
+/** One host's binding, scripted through one conversation. */
 export interface ConversationConformanceHost {
   readonly source: ConversationPresentationSource;
+  /** A user prompt opens a running turn. */
   startTurn(prompt: string): void;
+  /** The running turn's assistant reply so far. */
   reply(text: string): void;
+  /** The running turn asks the user an AskUserQuestion request card. */
   askUser(question: string): void;
   endTurn(outcome: 'complete' | 'failed'): void;
+  /** The account behind the binding is revoked. */
   revoke(): void;
 }
 
@@ -65,6 +75,7 @@ function lastMessageWithRole(
 interface Bound {
   readonly host: ConversationConformanceHost;
   readonly sink: RecordedSink;
+  /** Re-applies the source's current presentation. */
   readonly reapply: () => void;
 }
 

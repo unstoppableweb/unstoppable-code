@@ -7,6 +7,7 @@ import type { FilesystemRoot, FilesystemRootCatalog } from './root-catalog';
 
 type PathDependencies = Pick<typeof path, 'resolve' | 'sep'>;
 
+/** Missing optional roots are tied to their existing ancestor's native identity. */
 export async function readNativeRootIdentity(
   absolutePath: string,
 ): Promise<string> {
@@ -43,6 +44,7 @@ function normalizeAbsolutePath(path: string, paths: PathDependencies): string {
   return paths.resolve(path);
 }
 
+/** An opaque cache token, not a filesystem containment or authorization check. */
 export async function createCatalogRevision(
   catalog: FilesystemRootCatalog,
   dependencies: {
@@ -76,10 +78,12 @@ export async function createCatalogRevision(
   const byId = await Promise.all(
     Array.from(catalog.byId)
       .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-      .map(async ([id, root]): Promise<[string, unknown]> => [
-        id,
-        await describeRoot(root),
-      ]),
+      .map(
+        async ([id, root]): Promise<[string, unknown]> => [
+          id,
+          await describeRoot(root),
+        ],
+      ),
   );
   return createHash('sha256')
     .update(JSON.stringify({ version: 1, scopeKey, roots, byId }))

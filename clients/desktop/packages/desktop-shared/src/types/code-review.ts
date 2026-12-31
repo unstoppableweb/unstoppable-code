@@ -3,6 +3,7 @@ import {
   type CodeReviewFile,
   type CodeReviewSaveCommentsRequest,
   type CodeReviewStateMutationFailure,
+  type ReviewCommentAnchor,
   type ReviewDiffIdentity,
 } from '@canopy/core-runtime/review';
 import type { FileDiffContext } from '@canopy/agent-transcript/chat-state/code-review';
@@ -30,7 +31,6 @@ export type {
   ReviewDiffIdentity,
 } from '@canopy/core-runtime/review';
 export {
-  describeReviewCommentContext,
   emptyCodeReviewFile,
   isReviewAnnotation,
   isReviewAnnotationSet,
@@ -40,6 +40,7 @@ export {
 
 type Assert<T extends true> = T;
 type Equals<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+/** Stops compiling if the review diff source union drifts from this one. */
 export type ReviewDiffSourceMatchesFileDiffContext = Assert<
   Equals<ReviewDiffIdentity['source'], FileDiffContext['source']>
 >;
@@ -47,6 +48,21 @@ export type ReviewDiffSourceMatchesFileDiffContext = Assert<
 export function isFileDiffContext(value: unknown): value is FileDiffContext {
   return isFileDiffContextShape(value);
 }
+
+/** Shared by submitted prompts and agent tool output. Never treat diff lines as disk lines. */
+export function describeReviewCommentContext(
+  anchor: ReviewCommentAnchor,
+): string {
+  if (anchor.source === 'diagram')
+    return `Change diagram: ${anchor.diagramKind ?? 'diagram'}; node ${anchor.nodeId ?? 'general'}; snapshot ${anchor.diagramFingerprint ?? 'unknown'}`;
+  if (anchor.view !== 'diff') return 'File view';
+  const diff = anchor.diff;
+  return `Diff view; source ${diff?.source ?? 'unknown'}; snapshot ${diff?.snapshotId ?? 'unknown'}; side ${anchor.side ?? 'unspecified'}${anchor.repoId ? `; repository ${anchor.repoId}` : ''}${diff?.previousPath ? `; previous path ${diff.previousPath}` : ''}${diff?.startTree ? `; trees ${diff.startTree} → ${diff.endTree}` : ''}`;
+}
+
+// ---------------------------------------------------------------------------
+// IPC wire/request types
+// ---------------------------------------------------------------------------
 
 export interface CodeReviewScopeRequest {
   projectId: string;
@@ -58,7 +74,13 @@ export type CodeReviewGetRequest = CodeReviewScopeRequest;
 export interface CodeReviewGetResponse {
   review: CodeReviewFile;
   fingerprint: string;
+  /** Display may be degraded; mutations recheck admission under the file lock. */
   mutationFailure?: CodeReviewStateMutationFailure;
+  /**
+   * Stored comment threads the reader couldn't use, so they aren't in
+   * `review` (CAN-6667). Writes keep them on disk as they were. Absent when
+   * there are none.
+   */
   skippedCommentThreads?: number;
 }
 
@@ -75,6 +97,7 @@ export interface CodeReviewUpdatedEvent {
   worktreeId: string;
   fingerprint: string;
   review: CodeReviewFile;
+  /** As on `CodeReviewGetResponse`. */
   skippedCommentThreads?: number;
 }
 

@@ -1,10 +1,4 @@
-import {
-  Children,
-  Fragment,
-  useCallback,
-  useMemo,
-  type ReactNode,
-} from 'react';
+import { Children, Fragment, useMemo, type ReactNode } from 'react';
 import { invalidateReferencePreviews } from '@canopy/app-state';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 import { scanReferenceOccurrences } from '@canopy/desktop-shared/lib/create-from-reference';
@@ -15,163 +9,170 @@ import {
   type GitHubReferenceOccurrence,
 } from '@canopy/desktop-shared/lib/github-reference-occurrences';
 import {
-  findIssueLink,
-  referenceEnrichmentModeOf,
+  isLinearIssuePreviewRequest,
+  linearTeamKeyOf,
   type GitHubPreviewTarget,
-  type IssueReferenceResolution,
   type ReferenceEnrichmentMode,
 } from '@canopy/protocol/reference-previews';
 import {
-  AmbiguousIssueReference,
-  connectedIssueTrackers,
   GitHubReferencePreview,
-  IssueReferencePreview,
-  resolveIssueKeys,
+  LinearReferencePreview,
   useGitHubOriginRepository,
   useGitHubPreviewConnected,
-  useIssueReferenceRegistry,
-  type IssueReferenceTracker,
+  useLinearTeamCatalog,
 } from '@canopy/ui-app';
 import {
   GITHUB_CONNECTION_CHANGED_EVENT,
-  ISSUE_TRACKER_SITES_CHANGED_EVENT,
   LINEAR_CONNECTION_CHANGED_EVENT,
 } from '@/lib/integrationConnectionEvents';
 import { mayChangeCanopyCloudIdentity } from '@/lib/canopyCloudAccountChange';
 import type { ChatMarkdownFileTarget } from './chat-markdown-file-target';
 import { useChatEnrichmentModes } from '@/lib/chat-enrichment-modes';
 
+// Desktop-only transcript wiring by design for this slice: the card, trigger
+// and cache are shared (ui-shared, ui-app, app-state), but the scanner lives
+// in @canopy/desktop-shared, which ui-app may not import, and no web host has
+// an authenticated provider adapter yet. Move this decoration into the shared
+// transcript when a web host advertises `referencePreviews`; the gap is
+// recorded in docs/parity/registry.yaml (transcript-reference-previews).
+
+// Uppercase as written: lowercase prose such as "utf-8" is not decorated.
+const BARE_IDENTIFIER_RE = /^[A-Z][A-Z0-9]*-\d+$/;
+
 let invalidationWired = false;
 
+/**
+ * Clears cached previews, here and in every other window, when a provider
+ * credential or the Canopy account changes: a Linear or GitHub change clears
+ * only that provider, an account identity change clears both. Called at
+ * renderer startup.
+ */
 export function ensureReferencePreviewInvalidation(): void {
   if (invalidationWired) return;
   invalidationWired = true;
   window.addEventListener(LINEAR_CONNECTION_CHANGED_EVENT, () =>
     invalidateReferencePreviews(undefined, 'linear'),
   );
-  window.addEventListener(ISSUE_TRACKER_SITES_CHANGED_EVENT, () =>
-    invalidateReferencePreviews(undefined, 'jira'),
-  );
   window.addEventListener(GITHUB_CONNECTION_CHANGED_EVENT, () =>
     invalidateReferencePreviews(undefined, 'github'),
   );
+  // Same-account refreshes keep previews; identity or legacy notifications clear.
   window.addEventListener(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, (event) => {
     if (mayChangeCanopyCloudIdentity(event)) invalidateReferencePreviews();
   });
 }
 
-export interface IssueCandidates {
-  readonly keys: ReadonlySet<string>;
+/** What a settled block could decorate before the team catalog is known. */
+export interface LinearCandidates {
+  /** Team keys of bare identifiers in the block. */
+  readonly prefixes: ReadonlySet<string>;
+  /** The block contains a Linear issue URL. */
   readonly urls: boolean;
 }
 
-export interface IssueDecoration {
-  readonly modeOf: (providerId: string) => ReferenceEnrichmentMode;
-  readonly trackers: readonly IssueReferenceTracker[];
-  readonly resolutions: ReadonlyMap<
-    string,
-    NonNullable<IssueReferenceResolution>
-  > | null;
-  readonly linkTrackers: readonly IssueReferenceTracker[];
+/** What a block may decorate now. */
+export interface LinearDecoration {
+  readonly mode: ReferenceEnrichmentMode;
+  /** Accessible team keys from a complete, fresh catalog; `null` keeps bare IDs plain. */
+  readonly teamKeys: ReadonlySet<string> | null;
+  /** Issue URL anchors get the icon, title and card. */
+  readonly urls: boolean;
 }
 
-type IssueOccurrence = ReturnType<
-  typeof scanReferenceOccurrences
->['occurrences'][number];
-
-function bareKey(
+function bareRequest(
   text: string,
-  occurrence: IssueOccurrence,
-  trackers: readonly IssueReferenceTracker[],
+  occurrence: ReturnType<
+    typeof scanReferenceOccurrences
+  >['occurrences'][number],
 ): string | null {
   if (
+    occurrence.reference.kind !== 'linear' ||
     occurrence.originalUrl !== undefined ||
-    occurrence.reference.kind !== 'issue-key'
+    !BARE_IDENTIFIER_RE.test(text.slice(occurrence.start, occurrence.end)) ||
+    !isLinearIssuePreviewRequest({
+      identifier: occurrence.reference.identifier,
+    })
   ) {
     return null;
   }
-  const raw = text.slice(occurrence.start, occurrence.end);
-  return trackers.some((tracker) => tracker.isIssueIdentifier(raw))
-    ? occurrence.reference.identifier
-    : null;
+  return occurrence.reference.identifier;
 }
 
-export function scanIssueCandidates(
-  text: string,
-  trackers: readonly IssueReferenceTracker[],
-): IssueCandidates | null {
-  const { occurrences, complete } = scanReferenceOccurrences(text, trackers);
+/**
+ * Pure scan of a whole settled block. `null` when it has no Linear candidate
+ * or exceeds the scan budget, so ordinary prose never touches preview state.
+ */
+export function scanLinearCandidates(text: string): LinearCandidates | null {
+  const { occurrences, complete } = scanReferenceOccurrences(text);
   if (!complete) return null;
-  const keys = new Set<string>();
+  const prefixes = new Set<string>();
   let urls = false;
   for (const occurrence of occurrences) {
-    const key = bareKey(text, occurrence, trackers);
-    if (key) keys.add(key);
-    if (occurrence.reference.kind === 'issue-link') urls = true;
+    if (occurrence.reference.kind !== 'linear') continue;
+    if (occurrence.originalUrl !== undefined) {
+      urls = true;
+      continue;
+    }
+    const identifier = bareRequest(text, occurrence);
+    if (identifier) prefixes.add(linearTeamKeyOf(identifier));
   }
-  return keys.size > 0 || urls ? { keys, urls } : null;
+  return prefixes.size > 0 || urls ? { prefixes, urls } : null;
 }
 
-function ambiguousMode(
-  providerIds: readonly string[],
-  modeOf: (providerId: string) => ReferenceEnrichmentMode,
-): ReferenceEnrichmentMode {
-  return providerIds.every((providerId) => modeOf(providerId) === 'replace')
-    ? 'replace'
-    : 'hover';
-}
-
-export function useIssueDecoration(
-  candidates: IssueCandidates | null,
-  projectId: string | null,
-): IssueDecoration | null {
-  const modes = useChatEnrichmentModes();
-  const registry = useIssueReferenceRegistry();
-  const modeOf = useCallback(
-    (providerId: string): ReferenceEnrichmentMode =>
-      referenceEnrichmentModeOf(modes, providerId),
-    [modes],
+/**
+ * Bare identifiers decorate only when their team key is in the connection's
+ * complete, fresh catalog; URLs only while the host holds a Linear credential.
+ */
+export function useLinearDecoration(
+  candidates: LinearCandidates | null,
+): LinearDecoration | null {
+  const mode = useChatEnrichmentModes().linear;
+  const catalog = useLinearTeamCatalog(mode !== 'off' && candidates !== null);
+  const keys = catalog?.keys ?? null;
+  const bare =
+    keys !== null &&
+    candidates !== null &&
+    Array.from(candidates.prefixes).some((prefix) => keys.has(prefix));
+  const urls = candidates?.urls === true && catalog?.connected === true;
+  return useMemo(
+    () => (bare || urls ? { teamKeys: bare ? keys : null, urls, mode } : null),
+    [bare, keys, urls, mode],
   );
-  const scanned = candidates !== null;
-  const isEnabled = useCallback(
-    (providerId: string): boolean => scanned && modeOf(providerId) !== 'off',
-    [modeOf, scanned],
-  );
-  const catalogs = registry.useCatalogs(isEnabled, projectId);
-  const choice = registry.useChoice(projectId);
-  return useMemo((): IssueDecoration | null => {
-    if (candidates === null) return null;
-    const resolved = resolveIssueKeys(
-      candidates.keys,
-      registry.trackers,
-      catalogs,
-      choice,
-    );
-    const resolutions =
-      resolved !== null && resolved.size > 0 ? resolved : null;
-    const linkTrackers = candidates.urls
-      ? connectedIssueTrackers(registry.trackers, catalogs)
-      : [];
-    return resolutions !== null || linkTrackers.length > 0
-      ? { modeOf, trackers: registry.trackers, resolutions, linkTrackers }
-      : null;
-  }, [candidates, catalogs, choice, modeOf, registry.trackers]);
 }
 
+/**
+ * What a settled block could decorate before GitHub state is known: explicit
+ * URLs or `owner/repo#N` references, and bare `#N` numbers.
+ */
 export interface GitHubCandidates {
   readonly qualified: boolean;
+  /**
+   * Bare numbers the whole block's Markdown cues as PRs or issues. Inline
+   * text nodes are decorated one at a time, so they accept a bare `#N` by
+   * number from this set rather than re-reading a cue a sibling node holds.
+   */
   readonly bareNumbers: ReadonlySet<number>;
 }
 
+/** What a block may decorate now. */
 export interface GitHubDecoration {
   readonly mode: ReferenceEnrichmentMode;
+  /**
+   * The transcript's own single GitHub repository: bare numbers resolve in
+   * it and its items keep short labels. `null` keeps bare numbers plain.
+   */
   readonly originRepository: {
     readonly owner: string;
     readonly repository: string;
   } | null;
+  /** Bare numbers the block cues; see {@link GitHubCandidates}. */
   readonly bareNumbers: ReadonlySet<number>;
 }
 
+/**
+ * Pure scan of a whole settled block. `null` when it has no GitHub candidate
+ * or exceeds the scan budget, so ordinary prose never touches preview state.
+ */
 export function scanGitHubCandidates(text: string): GitHubCandidates | null {
   const { occurrences, complete } = scanGitHubReferenceOccurrences(text);
   if (!complete || occurrences.length === 0) return null;
@@ -185,6 +186,12 @@ export function scanGitHubCandidates(text: string): GitHubCandidates | null {
   };
 }
 
+/**
+ * GitHub references decorate only while the host holds a GitHub credential
+ * and the transcript's origin is resolved, so a label never changes form
+ * after it appears. Bare numbers additionally need a single origin
+ * repository; cowork and multi-repository origins keep them plain.
+ */
 export function useGitHubDecoration(
   candidates: GitHubCandidates | null,
   target: ChatMarkdownFileTarget | null,
@@ -255,50 +262,37 @@ function gitHubPiece(
   }
 }
 
+/**
+ * Splits one prose text node; `decorateText` handles the text between.
+ * Linear and GitHub references interleave in text order and never overlap.
+ */
 export function decorateReferences(
   text: string,
   keyPrefix: string,
   decorateText: (text: string) => ReactNode,
-  issues: IssueDecoration | null,
+  teamKeys: ReadonlySet<string> | null,
   github: GitHubDecoration | null,
+  linearMode: ReferenceEnrichmentMode = 'replace',
 ): ReactNode[] {
   const pieces: ReactNode[] = [];
   const references: { start: number; end: number; node: ReactNode }[] = [];
-  const resolutions = issues?.resolutions ?? null;
-  if (issues && resolutions) {
-    const { occurrences, complete } = scanReferenceOccurrences(
-      text,
-      issues.trackers,
-    );
+  if (teamKeys) {
+    const { occurrences, complete } = scanReferenceOccurrences(text);
     for (const occurrence of complete ? occurrences : []) {
-      const key = bareKey(text, occurrence, issues.trackers);
-      const resolution = key === null ? undefined : resolutions.get(key);
-      if (key === null || resolution === undefined) continue;
-      const raw = text.slice(occurrence.start, occurrence.end);
-      const reactKey = `${keyPrefix}-issue-${occurrence.start}`;
+      const identifier = bareRequest(text, occurrence);
+      if (!identifier || !teamKeys.has(linearTeamKeyOf(identifier))) continue;
       references.push({
         start: occurrence.start,
         end: occurrence.end,
-        node:
-          resolution.kind === 'provider' ? (
-            <IssueReferencePreview
-              key={reactKey}
-              providerId={resolution.providerId}
-              identifier={key}
-              mode={issues.modeOf(resolution.providerId)}
-            >
-              {raw}
-            </IssueReferencePreview>
-          ) : (
-            <AmbiguousIssueReference
-              key={reactKey}
-              providerIds={resolution.providerIds}
-              identifier={key}
-              mode={ambiguousMode(resolution.providerIds, issues.modeOf)}
-            >
-              {raw}
-            </AmbiguousIssueReference>
-          ),
+        node: (
+          <LinearReferencePreview
+            key={`${keyPrefix}-linear-${occurrence.start}`}
+            identifier={identifier}
+            mode={linearMode}
+          >
+            {text.slice(occurrence.start, occurrence.end)}
+          </LinearReferencePreview>
+        ),
       });
     }
   }
@@ -352,18 +346,36 @@ export function decorateReferences(
   return pieces;
 }
 
-export function issueReferenceFromHref(
+/** The Linear issue an anchor's href names exactly, if any. */
+export function linearReferenceFromHref(
   href: string,
-  trackers: readonly IssueReferenceTracker[],
-): {
-  readonly providerId: string;
-  readonly identifier: string;
-  readonly site: string;
-} | null {
-  return findIssueLink(href, trackers);
+): { identifier: string; workspaceSlug?: string } | null {
+  const { occurrences } = scanReferenceOccurrences(href);
+  const [occurrence] = occurrences;
+  if (
+    occurrences.length !== 1 ||
+    occurrence.start !== 0 ||
+    occurrence.end !== href.length ||
+    occurrence.reference.kind !== 'linear'
+  ) {
+    return null;
+  }
+  const request = occurrence.linearWorkspaceSlug
+    ? {
+        identifier: occurrence.reference.identifier,
+        workspaceSlug: occurrence.linearWorkspaceSlug,
+      }
+    : { identifier: occurrence.reference.identifier };
+  // Only decorate what the host's request validator accepts; anything else
+  // stays an ordinary link instead of a card that can never load.
+  return isLinearIssuePreviewRequest(request) ? request : null;
 }
 
-export function isGeneratedIssueLabel(
+/**
+ * A raw URL or bare-ID label can become `ID: title`; an author-written label
+ * is meaningful and keeps its text.
+ */
+export function isGeneratedLinearLabel(
   children: ReactNode,
   href: string,
   identifier: string,
@@ -374,6 +386,10 @@ export function isGeneratedIssueLabel(
   return label === href || label.toUpperCase() === identifier;
 }
 
+/**
+ * A raw URL or ID label can become `ID: title`; an author-written label is
+ * meaningful and keeps its text.
+ */
 export function isGeneratedGitHubLinkLabel(
   children: ReactNode,
   href: string,

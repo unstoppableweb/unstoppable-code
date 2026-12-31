@@ -17,7 +17,7 @@ import {
 } from '@/lib/workflows/library-projection';
 import { openPipelineRuns } from '@/lib/workflows/open-pipeline-runs';
 import { useAutomationsStore } from '@/stores/automationsStore';
-import { raiseActionFailure } from '@/stores/actionFailureStore';
+import { useGitHubStore } from '@/stores/githubStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useDispatchPipelineModal } from '../activity/useDispatchPipelineModal';
@@ -38,9 +38,11 @@ export interface CustomizeWorkflowActionsInput {
 
 export interface CustomizeWorkflowActionsResult {
   readonly workflowActions: CustomizeWorkflowActions;
+  /** Undefined until the run feed first loads, so no row claims `Not run yet` early. */
   readonly pipelineLastRuns:
     | ReadonlyMap<string, WorkflowLastRun | null>
     | undefined;
+  /** The Run modal; the page renders it. */
   readonly dispatchPipelineModal: JSX.Element | null;
 }
 
@@ -50,6 +52,11 @@ function parseTime(value: string | undefined): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
+/**
+ * The desktop's Customize Workflows row actions (CAN-4845), over the same
+ * stores and commands as the Workflows page: the automations store, the Run
+ * modal, the pipeline list and the Workflows editor and Runs feed.
+ */
 export function useCustomizeWorkflowActions({
   pipelines,
   activities,
@@ -69,6 +76,8 @@ export function useCustomizeWorkflowActions({
     | ReadonlyMap<string, WorkflowLastRun | null>
     | undefined => {
     if (!executionsLoaded) return undefined;
+    // Executions carry the pipeline id but not its source, so a local and a
+    // shared pipeline with the same id share a last run.
     const latest = latestExecutions(executions);
     const runs = new Map<string, WorkflowLastRun | null>();
     for (const pipeline of pipelines) {
@@ -99,6 +108,7 @@ export function useCustomizeWorkflowActions({
       capabilities,
       onRun: (entry): void => {
         if (entry.ref.type !== 'pipeline') return;
+        // The modal owns the run from here: target, inputs and its toast.
         openWorkflowsRunModal({
           initialPipelineId: entry.ref.pipelineId,
           ...(selectedWorktree
@@ -123,6 +133,7 @@ export function useCustomizeWorkflowActions({
       onRunNow: async (entry): Promise<void> => {
         const activity = activityOf(entry);
         if (!activity) return;
+        // A changed shared pipeline is reviewed in the editor before it runs.
         if (activity.sharedPipelineReview) {
           useNavigationStore
             .getState()
@@ -178,6 +189,9 @@ export function useCustomizeWorkflowActions({
           return response.ok ? null : (response.error ?? failure);
         }
         if (ref.type !== 'pipeline') return failure;
+        // The confirmation shows and records the failure, so the pipeline
+        // list's load error, which the page would raise, holds it only once
+        // the confirmation is gone.
         const handled = confirmationShown
           ? { callerShowsFailure: confirmationShown }
           : {};
@@ -192,10 +206,7 @@ export function useCustomizeWorkflowActions({
         return null;
       },
       onActionError: (message): void => {
-        raiseActionFailure('page:customize', {
-          source: 'customize-workflow-action',
-          message,
-        });
+        useGitHubStore.getState().addToast(message, 'error');
       },
     };
   }, [

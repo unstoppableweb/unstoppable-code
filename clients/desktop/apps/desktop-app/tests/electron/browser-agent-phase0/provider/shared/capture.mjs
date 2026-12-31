@@ -1,3 +1,5 @@
+// Thin wrappers over the wave-1 capture listener: start it on loopback,
+// summarize every channel, and turn canary searches into ledger statuses.
 import { writeFile } from 'node:fs/promises';
 import { createCaptureServer } from '../../../mock-server/capture-server.mjs';
 import {
@@ -11,6 +13,11 @@ export {
   clearScenario,
 } from '../../../mock-server/control-plane.mjs';
 
+/**
+ * Start a dedicated capture listener on 127.0.0.1 with an ephemeral port.
+ *
+ * @param {Partial<import('../../../mock-server/outbound-capture.mjs').CaptureLimits>} [limits]
+ */
 export async function startCapture(limits = {}) {
   const { server, capture, close } = createCaptureServer(limits);
   await new Promise((resolve, reject) => {
@@ -28,6 +35,7 @@ export async function startCapture(limits = {}) {
   };
 }
 
+/** Channel-level summary of a snapshot: nothing is dropped from the counts. */
 export function summarizeSnapshot(snapshot) {
   const bySurface = {};
   for (const record of snapshot.records) {
@@ -58,6 +66,17 @@ export function summarizeSnapshot(snapshot) {
   };
 }
 
+/**
+ * Evaluate one canary against a snapshot.
+ *
+ * - expected `absent`: `pass` only when assertSnapshotCanaryAbsent proves it
+ *   (no hit, nothing dropped, no evidence gap); `fail` on any hit; `blocked`
+ *   when a gap prevents the proof.
+ * - expected `accepted`: `pass` when present in at least one complete full
+ *   prompt; hits are always listed.
+ *
+ * @returns {{ status: string, hits: object[], detail: string }}
+ */
 export function evaluateCanary(snapshot, token, expected, filter) {
   const hits = findSnapshotCanary(snapshot, token).filter((hit) =>
     filter
@@ -101,10 +120,12 @@ export function evaluateCanary(snapshot, token, expected, filter) {
   }
 }
 
+/** Write a full snapshot (retained raw bytes included) as JSON evidence. */
 export async function writeSnapshot(file, snapshot) {
   await writeFile(file, `${JSON.stringify(snapshot, null, 2)}\n`);
 }
 
+/** Decode a record's retained bytes to text (for size breakdowns). */
 export function recordText(record) {
   return Buffer.from(record.rawBase64, 'base64').toString('utf8');
 }

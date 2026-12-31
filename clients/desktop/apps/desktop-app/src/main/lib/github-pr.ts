@@ -1,14 +1,11 @@
-import { sameGitHubRepository } from '@canopy/core-runtime/node/github/pull-request-ids';
 import {
-  listBranchPullRequests,
-  readRelatedPullRequests,
-  withRelatedPullRequests,
-} from '@canopy/core-runtime/node/github/pr-related';
-import {
+  sameGitHubRepository,
   type GitHubRepositoryRef,
   type GitHubMergePolicy,
   type GitHubPullRequestRef,
-} from '@canopy/core-runtime/node/github/request-handle';
+} from '@canopy/core-runtime/node/github';
+import { mapWithConcurrency } from './concurrency';
+import { basename } from 'node:path';
 import type { RestEndpointMethodTypes } from '@octokit/rest';
 import type { ArchivedPullRequestMetadata } from '@canopy/desktop-shared/types';
 import type {
@@ -28,9 +25,11 @@ import type {
   PrMergeQueueSnapshot,
   PrMergeQueueStatus,
   PrStatusData,
+  RepoPrStatus,
   RepoPrTrackingData,
   ReviewStatus,
   ReviewerInfo,
+  WorktreePrStatus,
 } from '@canopy/desktop-shared/types/github';
 import { toPrMergeQueuePhase } from '@canopy/desktop-shared/types/github';
 import {
@@ -44,7 +43,7 @@ import {
   QUEUE_EVENTS_FIELDS,
   QUEUE_EVENTS_PAGE_SIZE,
 } from './github-broker/pull-requests';
-import { getRemoteUrl } from './git';
+import { getCurrentBranch, getRemoteUrl } from './git';
 import { getGitHubBroker } from './github-broker';
 import type { GitHubBrokerCredentialLease } from './github-broker/credential-port';
 import { isGitHubRateLimitError } from './github-pr-sweep';
@@ -67,7 +66,11 @@ import {
   readGitHubPullRequestMergePolicy as readMergePolicyWithClient,
   type MergePrForRepoResult,
 } from '@canopy/desktop-shared/node/github/pull-request-merge';
+import { resolveWorktreeCwd } from './resolve-worktree';
 import { isRecord } from './type-guards';
+import { listWorkspaceWorktreeRepoEntries } from './worktree-repo-entries';
+import { isMultiRepoWorkspace } from './workspace-registry';
+import { guardBotEntry } from '../bots/bot-entry-guard';
 
 export {
   classifyPrMergeError,
@@ -164,6 +167,10 @@ function isReviewCommentPageResponse(
   return hasArrayData(value);
 }
 
+/**
+ * A safe read revalidated with the broker's ETag cache under `resourceKey`.
+ * A `304` costs no rate-limit quota and resolves with the cached response.
+ */
 function conditionalRead<T>(
   resourceKey: string,
   isCachedData: (value: unknown) => value is T,
@@ -225,6 +232,7 @@ function toMergeQueueStatus(
   const entry = isRecord(pullRequest.mergeQueueEntry)
     ? pullRequest.mergeQueueEntry
     : null;
+  // Any entry state counts as queued; GitHub removes unmergeable entries.
   const inQueue =
     entry !== null
       ? true
@@ -240,14 +248,18 @@ function toMergeQueueStatus(
           position: typeof entry?.position === 'number' ? entry.position : null,
         }
       : {}),
+    // Membership without an entry still means queued; the phase is just unknown.
     ...(inQueue && entry !== null
       ? { phase: toPrMergeQueuePhase(entry.state) }
       : {}),
     ...(inQueue ? mergeQueueEstimate(entry) : {}),
+    // Every queued read is stamped, estimate or not, so the bar can tell it
+    // from an older queue list read.
     ...(inQueue ? { observedAt } : {}),
   };
 }
 
+/** GitHub's estimate; empty when GitHub gave none. */
 function mergeQueueEstimate(
   entry: Record<string, unknown> | null,
 ): Pick<PrMergeQueueStatus, 'estimatedSecondsToMerge'> {
@@ -257,6 +269,7 @@ function mergeQueueEstimate(
   return estimatedSecondsToMerge === null ? {} : { estimatedSecondsToMerge };
 }
 
+/** Queue evidence for hooks; undefined unless membership was fully read. */
 function toMergeQueueSnapshot(
   pullRequest: Record<string, unknown>,
   queueEventsFailed: boolean,
@@ -288,10 +301,16 @@ function toMergeQueueSnapshot(
   };
 }
 
+/** A first-page read whose only GraphQL errors were on the queue timeline. */
 class QueueEventsErrorRead {
   constructor(readonly data: unknown) {}
 }
 
+/**
+ * `octokit.graphql` rejects on any GraphQL error. Errors confined to the
+ * queue timeline must not cost the thread count or membership, so salvage
+ * the partial data before the broker classifies the rejection.
+ */
 function salvageQueueEventsError(error: unknown): QueueEventsErrorRead | null {
   return isRecord(error) &&
     Array.isArray(error.errors) &&
@@ -311,9 +330,18 @@ export interface OpenPrGraphQlState {
   unresolvedReviewThreadCount: number | undefined;
   mergeQueue: PrMergeQueueStatus | undefined;
   mergeQueueSnapshot: PrMergeQueueSnapshot | undefined;
+  /** The read failed or returned an unusable answer; retry it next sweep. */
   incomplete?: true;
 }
 
+/**
+ * Count open (unresolved) review threads on a PR via GraphQL, and read the
+ * merge queue state from the first page. The REST API only exposes a flat
+ * comment count and has no resolved/unresolved notion, so the merge button's
+ * warning treatment relies on this. Each value is `undefined` when it cannot
+ * be fetched (token scope, GraphQL error) so callers can treat it as unknown
+ * rather than zero or "no queue".
+ */
 async function fetchOpenPrGraphQlState(
   client: GitHubClient,
   remote: { owner: string; repo: string },
@@ -332,6 +360,7 @@ async function fetchOpenPrGraphQlState(
     let cursor: string | null = null;
     let unresolved = 0;
     let hasMorePages = false;
+    // Defensive page cap; PRs almost never have more than a few hundred threads.
     for (let page = 0; page < 10; page += 1) {
       const withQueueEvents = page === 0;
       const response: unknown = await client.enqueue(
@@ -419,6 +448,40 @@ export function parseGitHubRemote(
   return null;
 }
 
+export async function hasGitHubPullRequestHistoryForBranch(
+  repoPath: string,
+  branchName: string,
+): Promise<boolean> {
+  const remoteUrl = await getRemoteUrl(repoPath);
+  if (!remoteUrl) {
+    return false;
+  }
+
+  const remote = parseGitHubRemote(remoteUrl);
+  if (!remote) {
+    return false;
+  }
+
+  try {
+    const client = getGitHubClient();
+    const pulls = await client.enqueue(
+      (octokit) =>
+        octokit.pulls.list({
+          owner: remote.owner,
+          repo: remote.repo,
+          head: `${remote.owner}:${branchName}`,
+          state: 'all',
+          per_page: 1,
+        }),
+      'normal',
+      { operation: 'read', idempotency: 'safe' },
+    );
+    return pulls.data.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function archivedPullRequestState(
   pullRequest: GitHubPullRequestListItem,
 ): ArchivedPullRequestMetadata['state'] {
@@ -429,6 +492,11 @@ function archivedPullRequestState(
   throw new Error('GitHub returned an invalid pull request state.');
 }
 
+/**
+ * Fetch the narrow, renderer-safe pull-request projection captured with an
+ * archived worktree. Open pull requests win over branch history, and both
+ * list requests share one caller-controlled deadline.
+ */
 export async function fetchArchivedPullRequestMetadata(
   repoPath: string,
   branchName: string,
@@ -532,6 +600,12 @@ function mapCheckRunStatus(
   return 'pending';
 }
 
+/**
+ * The GitHub state behind {@link mapCheckRunStatus}, kept apart where the
+ * four-value status merges them. The raw status wins while the run has not
+ * completed. Unrecognized input yields undefined so the optional field is
+ * omitted rather than guessed.
+ */
 function mapCheckRunExecutionState(
   status: string,
   conclusion: string | null,
@@ -744,6 +818,10 @@ function mapLabel(label: {
   };
 }
 
+/**
+ * Maps GitHub PR labels to the lightweight {@link PrLabel} shape rendered by the
+ * activity panel. Labels without a usable name are dropped.
+ */
 function mapPrLabels(
   labels:
     | ReadonlyArray<{
@@ -802,6 +880,11 @@ interface GitHubReviewListItem {
   user?: { login?: string } | null;
 }
 
+/**
+ * Fetch every review event used to derive the lightweight PR review status.
+ * GitHub returns reviews oldest-first, so an approval can fall beyond the first
+ * 100 events on active PRs with many comment-only reviews.
+ */
 async function fetchAllPullRequestReviews(
   client: GitHubClient,
   remote: { owner: string; repo: string },
@@ -812,6 +895,10 @@ async function fetchAllPullRequestReviews(
   });
 }
 
+/**
+ * Each page revalidates under its own key, so a `304` page reuses its cached
+ * items and a short page ends the list without reading further.
+ */
 async function fetchReviewPage(
   client: GitHubClient,
   remote: { owner: string; repo: string },
@@ -866,6 +953,11 @@ function sortByNumericId<T extends { id: number }>(items: T[]): T[] {
   return [...items].sort((left, right) => left.id - right.id);
 }
 
+/**
+ * Caps the persisted PR body. The worktree-row tooltip only shows the first
+ * ~100 characters, so a modest cap keeps `lastKnownPrStatus` small while
+ * leaving room for whitespace collapsing on the renderer.
+ */
 const PR_BODY_MAX_LENGTH = 240;
 
 function truncatePrBody(body: string): string {
@@ -999,6 +1091,10 @@ function buildMergeConflictSnapshot(pr: {
   };
 }
 
+/**
+ * Runs every request of one logical read in the same broker lane, under the
+ * caller's spend-summary label.
+ */
 function withRequestPriority(
   client: GitHubClient,
   priority: 'high' | 'normal',
@@ -1016,17 +1112,24 @@ function withRequestPriority(
 }
 
 interface PrTrackingReadOptions {
-  includeActivity?: boolean;
   includeCommentCollections?: boolean;
   onCommentFetchSkipped?: (
     message: string,
     rateLimit?: Omit<GitHubRateLimitEvent, 'message'>,
   ) => void;
+  /**
+   * `high` for a read the user is waiting on, such as a Merge click. The
+   * broker runs one request at a time, so a default-priority read queues
+   * behind every poll and sweep already waiting.
+   */
   priority?: 'high' | 'normal';
+  /** Pin all reads to the credential lease sampled by the tracking owner. */
   credential?: GitHubBrokerCredentialLease;
+  /** Spend-summary label for the broker. */
   caller?: string;
 }
 
+/** The GitHub.com repository behind a checkout's remote, if any. */
 export async function resolveGitHubRemoteForRepo(
   repoPath: string,
 ): Promise<{ owner: string; repo: string } | null> {
@@ -1073,10 +1176,7 @@ export async function fetchRepoPrTrackingDataForRemote(
     options?.caller,
     options?.credential,
   );
-  const listPulls = (
-    state: 'open' | 'all',
-    limit: number,
-  ): Promise<PullRequestListResponse> =>
+  const listPulls = (state: 'open' | 'all'): Promise<PullRequestListResponse> =>
     client.enqueue(
       (octokit, conditionalHeaders) =>
         octokit.pulls.list({
@@ -1084,21 +1184,18 @@ export async function fetchRepoPrTrackingDataForRemote(
           repo: remote.repo,
           head: `${remote.owner}:${branchName}`,
           state,
-          per_page: limit,
+          per_page: 1,
           headers: conditionalHeaders,
         }),
       'normal',
       conditionalRead(
-        `pulls.list:${repoResourceKey(remote)}:${state}:${limit}:${branchName}`,
+        `pulls.list:${repoResourceKey(remote)}:${state}:${branchName}`,
         isPullRequestListResponse,
       ),
     );
-  const pulls = await listBranchPullRequests(
-    async (state, limit) => (await listPulls(state, limit)).data,
-    options?.includeActivity === true,
-  );
-  const { current: pr } = pulls;
-  if (!pr) {
+  const openPulls = await listPulls('open');
+  const pulls = openPulls.data.length > 0 ? openPulls : await listPulls('all');
+  if (pulls.data.length === 0) {
     return {
       status: null,
       snapshot: null,
@@ -1107,6 +1204,7 @@ export async function fetchRepoPrTrackingDataForRemote(
     };
   }
 
+  const pr: GitHubPullRequestListItem = pulls.data[0];
   const read = await readTrackedPullRequest(
     client,
     remote,
@@ -1114,21 +1212,19 @@ export async function fetchRepoPrTrackingDataForRemote(
     pr,
     options,
   );
-  return withRelatedPullRequests(
-    read.trackingData,
-    await readRelatedPullRequests(pulls, {
-      stateOf: getPrState,
-      readSize: async (number) =>
-        (await readPullDetails(client, remote, number)).data,
-    }),
-  );
+  return read.trackingData;
 }
 
+/**
+ * `complete` is false when a part of the read failed and the result fell back
+ * to partial data, so a sweep reads the pull request again next time.
+ */
 export interface TrackedPullRequestRead {
   trackingData: RepoPrTrackingData;
   complete: boolean;
 }
 
+/** Merge queue and review-thread state from a previous read of the same PR. */
 export function reusablePrGraphQlState(
   previous: RepoPrTrackingData,
 ): OpenPrGraphQlState {
@@ -1139,6 +1235,11 @@ export function reusablePrGraphQlState(
   };
 }
 
+/**
+ * Read a pull request a sweep already found, skipping the branch lookup.
+ * `reuseGraphQlState` skips the review-thread and merge queue query when the
+ * sweep's fingerprint shows neither moved.
+ */
 export async function fetchTrackedPullRequestData(args: {
   remote: { owner: string; repo: string };
   branchName: string;
@@ -1185,27 +1286,6 @@ export async function fetchTrackedPullRequestData(args: {
   );
 }
 
-function readPullDetails(
-  client: GitHubClient,
-  remote: GitHubRepositoryRef,
-  number: number,
-): Promise<PullRequestDetailResponse> {
-  return client.enqueue(
-    (octokit, conditionalHeaders) =>
-      octokit.pulls.get({
-        owner: remote.owner,
-        repo: remote.repo,
-        pull_number: number,
-        headers: conditionalHeaders,
-      }),
-    'normal',
-    conditionalRead(
-      `pulls.get:${repoResourceKey(remote)}#${number}`,
-      isPullRequestDetailResponse,
-    ),
-  );
-}
-
 async function readTrackedPullRequest(
   client: GitHubClient,
   remote: { owner: string; repo: string },
@@ -1216,7 +1296,20 @@ async function readTrackedPullRequest(
 ): Promise<TrackedPullRequestRead> {
   const [prDetailsResult, checkRunsResult, reviewStatusResult] =
     await Promise.allSettled([
-      readPullDetails(client, remote, pr.number),
+      client.enqueue(
+        (octokit, conditionalHeaders) =>
+          octokit.pulls.get({
+            owner: remote.owner,
+            repo: remote.repo,
+            pull_number: pr.number,
+            headers: conditionalHeaders,
+          }),
+        'normal',
+        conditionalRead(
+          `pulls.get:${repoResourceKey(remote)}#${pr.number}`,
+          isPullRequestDetailResponse,
+        ),
+      ),
       client.enqueue(
         (octokit, conditionalHeaders) =>
           octokit.checks.listForRef({
@@ -1235,6 +1328,8 @@ async function readTrackedPullRequest(
       fetchAllPullRequestReviews(client, remote, pr.number),
     ]);
 
+  // A refused part would degrade the status and drop the snapshot, and the
+  // next good read would then report the pull request as newly created.
   for (const result of [prDetailsResult, checkRunsResult, reviewStatusResult]) {
     if (result.status === 'rejected' && isGitHubRateLimitError(result.reason)) {
       throw result.reason;
@@ -1302,6 +1397,8 @@ async function readTrackedPullRequest(
   }
 
   const shouldFetchComments = options?.includeCommentCollections === true;
+  // A 304 replays the cached response's headers, so read GitHub's latest
+  // count from the broker rather than from the details response.
   const quota = getGitHubBroker().currentQuota(undefined, options?.credential);
   const canFetchComments =
     shouldFetchComments &&
@@ -1421,55 +1518,61 @@ async function readTrackedPullRequest(
         .filter((actor): actor is GitHubActorSnapshot => actor !== null),
     },
     issueComments: sortByNumericId(
-      issueComments.items.map((comment): GitHubIssueCommentSnapshot => ({
-        id: comment.id,
-        nodeId: comment.node_id ?? null,
-        htmlUrl: comment.html_url ?? null,
-        apiUrl: comment.url ?? null,
-        author: mapActor(comment.user),
-        authorAssociation: comment.author_association ?? null,
-        body: comment.body ?? '',
-        createdAt: comment.created_at,
-        updatedAt: comment.updated_at,
-      })),
+      issueComments.items.map(
+        (comment): GitHubIssueCommentSnapshot => ({
+          id: comment.id,
+          nodeId: comment.node_id ?? null,
+          htmlUrl: comment.html_url ?? null,
+          apiUrl: comment.url ?? null,
+          author: mapActor(comment.user),
+          authorAssociation: comment.author_association ?? null,
+          body: comment.body ?? '',
+          createdAt: comment.created_at,
+          updatedAt: comment.updated_at,
+        }),
+      ),
     ),
     reviews: sortByNumericId(
-      pagedReviews.items.map((review): GitHubReviewSnapshot => ({
-        id: review.id,
-        nodeId: review.node_id ?? null,
-        htmlUrl: review.html_url ?? null,
-        apiUrl: null,
-        author: mapActor(review.user),
-        state: review.state,
-        body: review.body ?? '',
-        commitId: review.commit_id ?? null,
-        submittedAt: review.submitted_at ?? null,
-      })),
+      pagedReviews.items.map(
+        (review): GitHubReviewSnapshot => ({
+          id: review.id,
+          nodeId: review.node_id ?? null,
+          htmlUrl: review.html_url ?? null,
+          apiUrl: null,
+          author: mapActor(review.user),
+          state: review.state,
+          body: review.body ?? '',
+          commitId: review.commit_id ?? null,
+          submittedAt: review.submitted_at ?? null,
+        }),
+      ),
     ),
     reviewComments: sortByNumericId(
-      reviewComments.items.map((comment): GitHubReviewCommentSnapshot => ({
-        id: comment.id,
-        nodeId: comment.node_id ?? null,
-        htmlUrl: comment.html_url ?? null,
-        apiUrl: comment.url ?? null,
-        pullRequestReviewId: comment.pull_request_review_id ?? null,
-        inReplyToId: comment.in_reply_to_id ?? null,
-        author: mapActor(comment.user),
-        authorAssociation: comment.author_association ?? null,
-        body: comment.body ?? '',
-        path: comment.path,
-        commitId: comment.commit_id ?? null,
-        originalCommitId: comment.original_commit_id ?? null,
-        diffHunk: comment.diff_hunk ?? null,
-        line: comment.line ?? null,
-        originalLine: comment.original_line ?? null,
-        startLine: comment.start_line ?? null,
-        originalStartLine: comment.original_start_line ?? null,
-        side: comment.side ?? null,
-        startSide: comment.start_side ?? null,
-        createdAt: comment.created_at,
-        updatedAt: comment.updated_at,
-      })),
+      reviewComments.items.map(
+        (comment): GitHubReviewCommentSnapshot => ({
+          id: comment.id,
+          nodeId: comment.node_id ?? null,
+          htmlUrl: comment.html_url ?? null,
+          apiUrl: comment.url ?? null,
+          pullRequestReviewId: comment.pull_request_review_id ?? null,
+          inReplyToId: comment.in_reply_to_id ?? null,
+          author: mapActor(comment.user),
+          authorAssociation: comment.author_association ?? null,
+          body: comment.body ?? '',
+          path: comment.path,
+          commitId: comment.commit_id ?? null,
+          originalCommitId: comment.original_commit_id ?? null,
+          diffHunk: comment.diff_hunk ?? null,
+          line: comment.line ?? null,
+          originalLine: comment.original_line ?? null,
+          startLine: comment.start_line ?? null,
+          originalStartLine: comment.original_start_line ?? null,
+          side: comment.side ?? null,
+          startSide: comment.start_side ?? null,
+          createdAt: comment.created_at,
+          updatedAt: comment.updated_at,
+        }),
+      ),
     ),
     checks: {
       headSha: prDetails.data.head?.sha ?? pr.head.sha,
@@ -1478,6 +1581,9 @@ async function readTrackedPullRequest(
     mergeConflicts: buildMergeConflictSnapshot(prDetails.data),
   };
 
+  // Fetched last so it never shifts the ordered REST/comment requests above.
+  // Closed/merged PRs skip the GraphQL call. Drafts read it for queue hooks
+  // only (a draft conversion dequeues); their status output stays unchanged.
   let graphQlComplete = true;
   if (status.state === 'open' || status.state === 'draft') {
     const graphQlState =
@@ -1524,6 +1630,70 @@ export async function fetchPrStatusForRepo(
   return trackingData.status;
 }
 
+export async function fetchPrStatusForWorktree(
+  projectId: string,
+  worktreeId: string,
+): Promise<WorktreePrStatus | null> {
+  await guardBotEntry(projectId);
+  const cwd = resolveWorktreeCwd(projectId, worktreeId);
+
+  if (isMultiRepoWorkspace(projectId)) {
+    const repoEntries = await listWorkspaceWorktreeRepoEntries(
+      projectId,
+      cwd,
+    ).catch(() => []);
+    if (repoEntries.length === 0) {
+      return null;
+    }
+
+    const repos: RepoPrStatus[] = await mapWithConcurrency(
+      repoEntries,
+      4,
+      async (entry) => {
+        const branch = await getCurrentBranch(entry.repoPath).catch(() => '');
+        const trackingData = branch
+          ? await fetchRepoPrTrackingData(entry.repoPath, branch, {
+              priority: 'high',
+            }).catch(() => null)
+          : null;
+        return {
+          repoId: entry.repoId,
+          repoName: entry.repoName,
+          status: trackingData?.status ?? null,
+          prLookupAvailable:
+            trackingData != null && trackingData.remote !== null,
+        };
+      },
+    );
+
+    return {
+      repos,
+      lastCheckedAt: new Date().toISOString(),
+    };
+  }
+
+  const branch = await getCurrentBranch(cwd).catch(() => '');
+  if (!branch) {
+    return null;
+  }
+
+  const trackingData = await fetchRepoPrTrackingData(cwd, branch, {
+    priority: 'high',
+  }).catch(() => null);
+
+  return {
+    repos: [
+      {
+        repoId: basename(cwd),
+        repoName: basename(cwd),
+        status: trackingData?.status ?? null,
+        prLookupAvailable: trackingData != null && trackingData.remote !== null,
+      },
+    ],
+    lastCheckedAt: new Date().toISOString(),
+  };
+}
+
 async function resolvePullRequestWriteRepository(
   repoPath: string,
   verifiedRepository?: GitHubRepositoryRef,
@@ -1564,12 +1734,23 @@ export async function updatePrBaseBranchForRepo(
   return { prUrl: url };
 }
 
+/** A minimal reference to a PR discovered by base-branch lookup. */
 export interface DependentPrRef {
   prNumber: number;
   prUrl: string;
   headBranch: string;
 }
 
+/**
+ * List open PRs in this repo whose base branch is `baseBranch`. Used by the
+ * split-PR finalize step to find PRs that were stacked on the original PR's
+ * head branch: when a split retargets that branch to the new integration
+ * branch (or closes the original PR entirely), any sibling PR still based on
+ * it needs to be retargeted too, which matters for a nested/mid-stack split.
+ *
+ * Pagination is intentionally skipped (`per_page: 100`, no follow-up pages):
+ * more than 100 open PRs based on a single branch is not a real case.
+ */
 export async function listOpenPrsBasedOnBranchForRepo(
   repoPath: string,
   baseBranch: string,
@@ -1630,6 +1811,10 @@ async function postPrCommentForRemote(
   }
 }
 
+/**
+ * Post an issue comment on a PR via the GitHub API and invalidate the cached
+ * pull request projection.
+ */
 export async function postPrCommentForRepo(
   repoPath: string,
   prNumber: number,
@@ -1643,6 +1828,12 @@ export async function postPrCommentForRepo(
   await postPrCommentForRemote(remote, prNumber, comment);
 }
 
+/**
+ * Direct GitHub API fallback to close a PR. When `comment` is provided, posts
+ * it as an issue comment before closing so the reason for closing is recorded
+ * on the PR timeline. Production IPC callers route closes through
+ * `dispatchedPullRequestClose` -> `core.pullRequest.close` on `core-daemon`.
+ */
 export async function closePrForRepo(
   repoPath: string,
   prNumber: number,
@@ -1661,6 +1852,9 @@ export async function closePrForRepo(
   await closeGitHubPullRequest({ ...remote, number: prNumber });
 }
 
+/**
+ * Replace a PR's body via the GitHub API.
+ */
 export async function updatePrBodyForRepo(
   repoPath: string,
   prNumber: number,
@@ -1693,6 +1887,7 @@ export async function updatePrBodyForRepo(
   invalidateGitHubPullRequest({ ...remote, number: prNumber });
 }
 
+/** Electron main's merge policy read, over its GitHub client. */
 export function readGitHubPullRequestMergePolicy(
   ref: GitHubPullRequestRef,
 ): Promise<GitHubMergePolicy> {
@@ -1701,6 +1896,7 @@ export function readGitHubPullRequestMergePolicy(
 
 type MergePrForRepoOptions = Parameters<typeof mergeWithClient>[3];
 
+/** Electron main's direct merge, over its GitHub client. */
 export function mergePrForRemote(
   remote: { owner: string; repo: string },
   prNumber: number,
@@ -1716,6 +1912,16 @@ export function mergePrForRemote(
   );
 }
 
+/**
+ * Merge an open PR via the GitHub API using the repo's preferred merge method.
+ * After the merge, re-fetches the PR and confirms GitHub reports it merged so
+ * callers only update Canopy tracking on a verified merge.
+ *
+ * When the PR's base branch requires a merge queue, adds the PR to the queue
+ * instead (GitHub's direct-merge API rejects such PRs) and returns
+ * `outcome: 'enqueued'`. A PR that is already queued is returned as enqueued
+ * without another mutation.
+ */
 export async function mergePrForRepo(
   repoPath: string,
   prNumber: number,
@@ -1763,6 +1969,8 @@ export async function createPrForRepo(
       throw error;
     }
 
+    // Refuse drift before reconciliation reads, and keep those reads bound
+    // across awaits just as the attempted create was.
     const reconciliationRemote =
       verifiedRepository === undefined
         ? undefined

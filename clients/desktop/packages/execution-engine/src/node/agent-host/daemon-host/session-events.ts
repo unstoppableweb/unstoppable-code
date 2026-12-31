@@ -1,7 +1,4 @@
-import { readClaudeQuotaResetsAt } from '@canopy/agent-transcript/remote-control/provider-usage-limit';
 import { classifyAgentFailure } from '@canopy/execution-engine/agent-failures';
-import { isRetryableCodexTransportFailureEvent } from '../../../agent-failures/codex-transport-failure';
-import { classifyCodexTransportError } from '../../codex-runtime/transport-errors';
 import { isRecord } from '@canopy/core-runtime/node/type-guards';
 import {
   createSessionEventProducer,
@@ -35,26 +32,27 @@ interface TurnSessionEvents {
   ): void;
   attention(reason: Effect<'attention'>['reason']): boolean;
   observe(payload: unknown): void;
-  broken(error: unknown): void;
   finish(reason: WorkerAgentTurnOutcome): void;
 }
 
+/** A run-local projection. No previous session, provider string or caller-
+ * supplied address can select the writer target. */
 export function createTurnSessionEvents(
   scope: SessionEventScope,
   turnId: string,
   post: (value: SessionEventPost) => void,
-  provider: 'claude' | 'codex' = 'claude',
 ): TurnSessionEvents {
-  const codex = provider === 'codex';
-  const produce = createSessionEventProducer(scope, turnId, post);
-  const send = (event: Parameters<typeof produce>[0]): boolean =>
-    codex && event.kind !== 'transientRetry' ? false : produce(event);
+  const send = createSessionEventProducer(scope, turnId, post);
+  // The host never retains transcript payloads for owner delivery. Progress
+  // is a latch, including an assistant frame too large for the effects stream.
   let progress = false,
     limited = false,
     settled = false,
     ended = false;
+  // The classifier reads a preceding assistant error when the terminal frame
+  // has no definitive signal. Keep only the latest one's closed error code and
+  // status, never its message, so a reduced turn classifies like a raw one.
   let evidence: Record<string, unknown> | undefined;
-  let rejectedResetAtMs: number | undefined;
   const attention = (reason: Effect<'attention'>['reason']): boolean =>
     send({ kind: 'attention', scope, reason });
   const diagnostic = (
@@ -87,41 +85,10 @@ export function createTurnSessionEvents(
       attempt: 1,
       retryAfterMs: null,
     });
-  const observeCodex = (payload: Record<string, unknown>): void => {
-    if (!progress && isCodexActivity(payload))
-      progress = retry('activity', 'blocked');
-    if (payload.type === 'error') evidence = payload;
-    const failed = payload.type === 'turn.failed';
-    if (!failed && payload.type !== 'turn.completed') return;
-    settled = true;
-    if (!failed) {
-      const status = isRecord(payload.turn) ? payload.turn.status : undefined;
-      retry(status === 'interrupted' ? 'interrupted' : 'completed', 'blocked');
-      return;
-    }
-    const wrapped = (event: unknown): object => ({ type: 'codex', event });
-    const terminal = wrapped(payload);
-    const failure = classifyAgentFailure({
-      provider,
-      accountScope: 'native',
-      events: evidence ? [wrapped(evidence), terminal] : [terminal],
-      error: terminal,
-    });
-    if (failure)
-      retry(
-        failure.kind,
-        failure.kind === 'provider_temporarily_unavailable'
-          ? 'retryable'
-          : 'blocked',
-      );
-    else retry('unknown', 'terminal_error');
-  };
   const observe = (payload: unknown): void => {
     if (ended || settled || !isRecord(payload)) return;
-    if (codex) return observeCodex(payload);
     if (!progress && isRetryAgentActivityEvent(payload))
       progress = retry('activity', 'blocked');
-    rejectedResetAtMs = readClaudeQuotaResetsAt(payload) ?? rejectedResetAtMs;
     const frameError = assistantFailureEvidence(payload);
     if (frameError) evidence = frameError;
     const outcome = terminalOutcome(payload);
@@ -137,6 +104,9 @@ export function createTurnSessionEvents(
       events: evidence ? [evidence, payload] : [payload],
       error: payload,
     });
+    if (failure?.kind === 'provider_usage_limit') {
+      usageLimited(failure.resets_at ? Date.parse(failure.resets_at) : null);
+    }
     if (failure?.kind === 'provider_temporarily_unavailable')
       retry(failure.kind, 'retryable');
     else if (failure) retry(failure.kind, 'blocked');
@@ -144,14 +114,6 @@ export function createTurnSessionEvents(
       retry('unknown', 'terminal_error');
       attention('error');
     }
-    if (failure?.kind === 'provider_usage_limit')
-      usageLimited(
-        rejectedResetAtMs !== undefined
-          ? Math.trunc(rejectedResetAtMs)
-          : failure.resets_at
-            ? Date.parse(failure.resets_at)
-            : null,
-      );
   };
   return {
     diagnostic,
@@ -174,19 +136,6 @@ export function createTurnSessionEvents(
     usageLimited,
     attention,
     observe,
-    broken(error: unknown): void {
-      const detail = codex ? classifyCodexTransportError(error) : null;
-      const failed = { type: 'result', subtype: 'codex_error', is_error: true };
-      if (
-        ended ||
-        settled ||
-        !detail ||
-        !isRetryableCodexTransportFailureEvent({ ...failed, ...detail })
-      )
-        return;
-      settled = true;
-      retry('provider_temporarily_unavailable', 'retryable');
-    },
     finish(reason: WorkerAgentTurnOutcome): void {
       if (ended) return;
       ended = true;
@@ -200,6 +149,8 @@ export function createTurnSessionEvents(
   };
 }
 
+// Only Claude transcript events reach this projection. The desktop audit
+// helper is outside the execution host's package boundary.
 function terminalOutcome(
   event: Record<string, unknown>,
 ): 'success' | 'failure' | 'interrupted' | 'cancelled' | undefined {
@@ -255,25 +206,4 @@ function isRetryAgentActivityEvent(
     });
   }
   return false;
-}
-
-const CODEX_ACTIVITY = new Set([
-  'agent_message',
-  'command_execution',
-  'file_change',
-  'mcp_tool_call',
-  'dynamic_tool_call',
-  'collab_agent_tool_call',
-  'web_search',
-  'image_view',
-]);
-
-function isCodexActivity({ type, item }: Record<string, unknown>): boolean {
-  return (
-    (type === 'item.started' ||
-      type === 'item.updated' ||
-      type === 'item.completed') &&
-    isRecord(item) &&
-    CODEX_ACTIVITY.has(String(item.type))
-  );
 }

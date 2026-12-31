@@ -5,7 +5,6 @@ import {
   isReadFailure,
 } from './read-failure';
 import { parseGraphDiagnostics } from '../diagnostics';
-import { codeGraphReadHostCap } from './budgets';
 import {
   codeGraphSummaryProjectionV1Schema,
   type ReadCodeGraphSummaryProjectionResult,
@@ -17,9 +16,24 @@ import type {
   CodeGraphWorkerReadResponse,
 } from './read-protocol';
 
+/*
+ * The code-graph read scheduler: a bounded pool of long-lived read hosts with
+ * per-class admission (interactive, comparison, maintenance), queue limits
+ * and deadlines, aged turns, warm same-key reuse with LRU eviction, key and
+ * workspace fences, awaitable cancellation and a draining shutdown. It is
+ * host-neutral: the host that composes it launches read hosts and records
+ * telemetry through `CodeGraphReadSchedulerHost`.
+ */
+
 export type CodeGraphQueryKind =
   | 'context'
+  /**
+   * Scheduler-internal staleness read. Kept separate from `context` so the
+   * `GetCodeGraphContext` tool's counts and latency percentiles are not
+   * dominated by background polling.
+   */
   | 'fingerprint-metadata'
+  /** Shadow maintenance checking a published base before trusting it. */
   | 'base-validation'
   | 'query'
   | 'search'
@@ -31,6 +45,7 @@ export type CodeGraphQueryKind =
   | 'ui-summary'
   | 'snapshot-export'
   | 'snapshot-import'
+  /** Custom-language validation that loads each grammar (CAN-6010). */
   | 'languages-validate';
 
 export type CodeGraphQueryOutcome =
@@ -61,32 +76,63 @@ interface ReadRecord {
   worker: ReadWorker | null;
   queueWatchdog: NodeJS.Timeout | null;
   watchdog: NodeJS.Timeout | null;
+  /** Detaches the caller's abort listener once the record settles. */
   detachAbort: (() => void) | null;
   settled: boolean;
   resolve: (response: CodeGraphWorkerReadResponse) => void;
   reject: (error: CodeGraphWorkerReadError) => void;
 }
 
+/**
+ * One long-lived read worker process. It serves one key (a worktree, or a
+ * base variant) and answers one request at a time. Between requests it may
+ * keep one read-only connection to a completed worktree graph, revalidated
+ * before every request (`CodeGraphReadConnectionCache` in `read-worker.ts`).
+ */
 interface ReadWorker {
   key: string;
   child: CodeGraphReadHostProcess;
+  /** The request in flight, or null while idle. */
   current: ReadRecord | null;
   idleTimer: NodeJS.Timeout | null;
+  /** Monotonic recency for LRU eviction (wall clocks tie within a tick). */
   lastUsed: number;
+  /**
+   * Whether it has served a tool read (`keepsWorkerWarm`). Only such a worker
+   * idles after a request that keeps no warm state.
+   */
   servedToolRead: boolean;
+  /** Resolves once the process has exited. */
   exited: Promise<void>;
   hasExited: boolean;
+  /**
+   * Resolves once a kill has reached the process (or it exited). Electron's
+   * `kill()` returns false and does nothing before the process has launched
+   * (no pid yet), so a worker retired that early is killed again on 'spawn'.
+   */
   killLanded: Promise<void>;
   hasKillLanded: boolean;
   markKillLanded: () => void;
 }
 
-const NON_INTERACTIVE_ACTIVE_LIMIT = 1;
+/**
+ * At most this many read worker processes run at once, busy, idle or still
+ * exiting (as before pooling).
+ */
+const CONCURRENCY_CAP = 4;
+/** Per-task-kind active slots; the worker cap remains shared across classes. */
+const ACTIVE_LIMITS: Record<ReadAdmissionClass, number> = {
+  interactive: 3,
+  comparison: 1,
+  maintenance: 1,
+};
+/** Independent bounds on each class's waiting queue. */
 const QUEUE_LIMITS: Record<ReadAdmissionClass, number> = {
   interactive: 32,
   comparison: 8,
   maintenance: 32,
 };
+/** Deadlines apply only while waiting and are cleared when execution starts. */
 const QUEUE_TIMEOUTS_MS: Record<ReadAdmissionClass, number> = {
   interactive: 5_000,
   comparison: 30_000,
@@ -96,8 +142,13 @@ const AGING_THRESHOLDS_MS: Partial<Record<ReadAdmissionClass, number>> = {
   comparison: 15_000,
   maintenance: 5_000,
 };
+/** An idle read worker exits after this long without a request. */
 export const CODE_GRAPH_READ_WORKER_IDLE_TIMEOUT_MS = 3 * 60_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
+/**
+ * Change impact and snapshot transfer walk the whole graph; language
+ * validation loads every custom grammar.
+ */
 const LONG_TASK_TIMEOUT_MS = 5 * 60_000;
 
 function isLongTask(task: CodeGraphWorkerReadTask): boolean {
@@ -108,7 +159,13 @@ function isLongTask(task: CodeGraphWorkerReadTask): boolean {
     task.kind === 'languages-validate'
   );
 }
+/** How long to await a killed worker's exit once the kill has landed. */
 const EXIT_WAIT_FALLBACK_MS = 2_000;
+/**
+ * How long to await a worker retired before it launched: its kill lands on
+ * 'spawn'. A launch normally takes milliseconds; this bounds a launch that
+ * neither spawns nor reports an exit.
+ */
 const LAUNCH_WAIT_FALLBACK_MS = 10_000;
 
 function timeoutFor(record: ReadRecord): number {
@@ -138,6 +195,15 @@ function queueTimeoutFor(record: ReadRecord): number {
   return QUEUE_TIMEOUTS_MS[record.admissionClass];
 }
 
+/**
+ * Whether a request is worth keeping its worker warm for: an agent tool read
+ * (`calls`, `detect-changed`, `change-impact`), which reuses the worker's kept
+ * connection. Every other request gains at most a fork from a warm process:
+ * base validation and the UI summary never use it, and the scheduler's staleness
+ * metadata recurs only once the graph has changed. Summaries and staleness
+ * checks also arrive in bursts, one per worktree as builds finish or at
+ * startup, which would otherwise fill the pool with readers nothing asks again.
+ */
 function keepsWorkerWarm(task: CodeGraphWorkerReadTask): boolean {
   return (
     task.kind === 'calls' ||
@@ -146,6 +212,16 @@ function keepsWorkerWarm(task: CodeGraphWorkerReadTask): boolean {
   );
 }
 
+/**
+ * Change-impact can build a before-graph, which loads the grammar runtime and
+ * leaves a large heap behind, as a snapshot transfer does with the whole graph.
+ * Their worker exits after answering instead of idling, so idle readers stay
+ * small; the task runs for seconds, so a fresh process costs it little.
+ *
+ * A worker that has served no tool read exits too, so a build burst over many
+ * worktrees does not fill the pool with idle readers nothing will ask again.
+ * One warmed by a tool read keeps idling.
+ */
 function retiresAfter(record: ReadRecord, worker: ReadWorker): boolean {
   const { task } = record.request;
   return isLongTask(task) || (!keepsWorkerWarm(task) && !worker.servedToolRead);
@@ -172,6 +248,7 @@ function isDatabaseClassification(value: unknown): boolean {
   );
 }
 
+/** Metadata replies are closed DTOs; structural result values keep their existing contract. */
 function hasExactKeys(
   value: Record<string, unknown>,
   expected: readonly string[],
@@ -206,6 +283,9 @@ function sameClosedShape(value: unknown, parsed: unknown): boolean {
 }
 
 const MAX_METADATA_RESPONSE_BYTES = 1_048_576;
+// A ready summary carries independently bounded projection and diagnostics
+// components, plus the fixed state/field-name wrapper. Keep the component
+// validators below: the larger envelope must not enlarge either component.
 const MAX_SUMMARY_RESPONSE_BYTES = 2 * MAX_METADATA_RESPONSE_BYTES + 64;
 
 function boundedJson(
@@ -419,6 +499,7 @@ function isWorkerResponse(
       hasExactKeys(result, ['kind', 'value']) &&
       isLanguagesValidation(result.value)
     );
+  // Structural payload decoders are intentionally unchanged. Only correlate the task/result kind.
   return true;
 }
 
@@ -493,8 +574,11 @@ function outcomeForError(
   return 'error';
 }
 
+/** A launched read host, as the scheduler drives it. */
 export interface CodeGraphReadHostProcess {
+  /** Throws once the host can no longer receive messages. */
   postMessage(message: unknown): void;
+  /** False when nothing could be stopped yet: the host has not launched. */
   kill(): boolean;
   on(event: 'spawn', listener: () => void): this;
   on(event: 'message', listener: (message: unknown) => void): this;
@@ -508,19 +592,21 @@ export interface CodeGraphReadTelemetry {
   executionDurationMs: number;
 }
 
+/** One settled read's telemetry, with its failure when it failed. */
 export type CodeGraphReadObservation = CodeGraphReadTelemetry & {
   readFailure?: CodeGraphReadFailure;
 };
 
 export interface CodeGraphReadSchedulerHost {
+  /** Launches one read host with its entry and memory budget; throws when it can't. */
   launchReadHost(): CodeGraphReadHostProcess;
-  readonly readHostCap?: number;
   recordReadDiagnostic(
     input: CodeGraphReadTelemetry & {
       key: string;
       readFailure?: CodeGraphReadFailure;
     },
   ): void;
+  /** Flushes buffered telemetry once the pool has drained at shutdown. */
   flushTelemetry(): void;
 }
 
@@ -529,16 +615,43 @@ export interface CodeGraphWorkerReadInput {
   diagnosticOwner?: { projectId: string; worktreeId: string };
   kind: CodeGraphQueryKind;
   request: CodeGraphWorkerReadRequest;
+  /**
+   * Cancels this read alone: a queued read leaves the queue, and a running
+   * one retires its host, as a key cancel does.
+   */
   signal?: AbortSignal;
+  /**
+   * Receives this read's telemetry too, once it settles, so a worker can
+   * report it to the requester that records it (CAN-5691).
+   */
   observe?: (observation: CodeGraphReadObservation) => void;
 }
 
+/** One scheduler per host process; see the module comment. */
 export interface CodeGraphReadScheduler {
+  /** Admits one read; every terminal path settles the promise. */
   run(input: CodeGraphWorkerReadInput): Promise<CodeGraphWorkerReadResponse>;
+  /**
+   * Refuses new reads for `key` until the returned release runs, so nothing can
+   * start a reader for a worktree while its data is being removed. Fences nest;
+   * each release is idempotent.
+   */
   fence(key: string): () => void;
+  /**
+   * Refuses new reads for every key of a project (`${workspaceId}/…`: its
+   * worktrees and base variants) until the returned release runs.
+   */
   fenceWorkspace(workspaceId: string): () => void;
+  /**
+   * Cancels every queued and running read for `key` and kills every host
+   * serving it, busy or idle, then waits until each of those processes, and any
+   * already shutting down for the key (idle timeout, eviction, watchdog), has
+   * exited.
+   */
   cancel(key: string): Promise<void>;
+  /** `cancel` for every key of a project (its worktrees and base variants). */
   cancelWorkspace(workspaceId: string): Promise<void>;
+  /** Refuses new reads, cancels every record and awaits every host's exit. */
   shutdown(): Promise<void>;
   resetForTests(): void;
 }
@@ -546,16 +659,32 @@ export interface CodeGraphReadScheduler {
 export function createCodeGraphReadScheduler(
   host: CodeGraphReadSchedulerHost,
 ): CodeGraphReadScheduler {
-  const hostCap = host.readHostCap ?? codeGraphReadHostCap();
   const queue: ReadRecord[] = [];
   const active = new Set<ReadRecord>();
+  /** Live workers that can take a request (busy or idle); counts toward the cap. */
   const workers = new Set<ReadWorker>();
+  /** Killed workers whose process has not exited yet. */
   const retiring = new Set<ReadWorker>();
+  /**
+   * Retiring workers that still count toward the cap. A killed process keeps its
+   * slot until it exits, or until the exit wait gives up on it, so a replacement
+   * never runs beside it.
+   */
   const heldSlots = new Set<ReadWorker>();
+  /**
+   * Prevent finalization in a cancellation batch from pumping another queued
+   * request before every matching record has been removed.
+   */
   let queuePumpSuppressionDepth = 0;
   let isPumpingQueue = false;
+  /** After an aged noninteractive turn, the next dispatch uses normal priority. */
   let preferNormalAfterAgedTurn = false;
+  /** Keys whose reads are refused (a worktree being removed), with a hold count. */
   const fencedKeys = new Map<string, number>();
+  /**
+   * Projects whose reads are refused (the project is being deleted), with a hold
+   * count. Covers every key under `${workspaceId}/`.
+   */
   const fencedWorkspaces = new Map<string, number>();
   let useCounter = 0;
   let shuttingDown = false;
@@ -585,7 +714,9 @@ export function createCodeGraphReadScheduler(
         ...timings,
         ...(readFailure === undefined ? {} : { readFailure }),
       });
-    } catch {}
+    } catch {
+      // Local diagnostic storage must not prevent settlement or queue cleanup.
+    }
     try {
       record.observe?.({
         kind: record.kind,
@@ -593,7 +724,9 @@ export function createCodeGraphReadScheduler(
         ...timings,
         ...(readFailure === undefined ? {} : { readFailure }),
       });
-    } catch {}
+    } catch {
+      // Neither may a caller's observer.
+    }
   }
 
   function clearIdleTimer(worker: ReadWorker): void {
@@ -603,14 +736,22 @@ export function createCodeGraphReadScheduler(
     }
   }
 
+  /** Kills a retiring worker's process unless a kill has already landed. */
   function killWorkerProcess(worker: ReadWorker): void {
     if (worker.hasExited || worker.hasKillLanded) return;
     try {
+      // False before launch: 'spawn' kills it again (see `spawnWorker`).
       if (!worker.child.kill()) return;
-    } catch {}
+    } catch {
+      // A worker that already exited needs no further cleanup.
+    }
     worker.markKillLanded();
   }
 
+  /**
+   * Takes a worker out of service and kills it. Until its process exits it stays
+   * in `retiring`, where worktree cleanup and app shutdown still await it.
+   */
   function retireWorker(worker: ReadWorker): void {
     clearIdleTimer(worker);
     worker.current = null;
@@ -686,6 +827,7 @@ export function createCodeGraphReadScheduler(
     record.resolve(response);
   }
 
+  /** Settles a record with an error and discards the worker it was running on. */
   function rejectRecord(
     record: ReadRecord,
     error: CodeGraphWorkerReadError,
@@ -702,11 +844,14 @@ export function createCodeGraphReadScheduler(
 
   function handleWorkerMessage(worker: ReadWorker, message: unknown): void {
     if (!workers.has(worker)) {
+      // A retired worker's answer is ignored; one retired before it launched
+      // is still alive, so make sure the kill lands.
       killWorkerProcess(worker);
       return;
     }
     const record = worker.current;
     if (record === null) {
+      // Nothing was asked: a worker that speaks out of turn is not trusted.
       retireWorker(worker);
       pumpQueue();
       return;
@@ -751,6 +896,7 @@ export function createCodeGraphReadScheduler(
       );
       return;
     }
+    // A crashed idle worker frees a slot for a queued request.
     if (wasLive) pumpQueue();
   }
 
@@ -785,6 +931,9 @@ export function createCodeGraphReadScheduler(
     };
     workers.add(worker);
     child.on('spawn', () => {
+      // Retired before it launched (canceled, timed out, post failed): the
+      // earlier kill did nothing, and the process would otherwise serve its
+      // queued request and idle with no owner until app quit.
       if (retiring.has(worker)) killWorkerProcess(worker);
     });
     child.on('message', (message: unknown) => {
@@ -838,6 +987,7 @@ export function createCodeGraphReadScheduler(
     let best: ReadWorker | undefined;
     for (const worker of Array.from(workers)) {
       if (worker.key !== key || worker.current !== null) continue;
+      // The most recently used idle worker is the warmest.
       if (best === undefined || worker.lastUsed > best.lastUsed) best = worker;
     }
     return best;
@@ -854,10 +1004,15 @@ export function createCodeGraphReadScheduler(
     return oldest;
   }
 
+  /**
+   * A warm worker for `key`, or a newly forked worker while a shared slot is
+   * free. Returns null when allocation would require eviction; the queue pump
+   * makes that decision only after scanning every request for a runnable key.
+   */
   function acquireAvailableWorker(key: string): ReadWorker | Error | null {
     const idle = idleWorkerFor(key);
     if (idle !== undefined) return idle;
-    if (slotsInUse() < hostCap) return spawnWorker(key);
+    if (slotsInUse() < CONCURRENCY_CAP) return spawnWorker(key);
     return null;
   }
 
@@ -872,15 +1027,16 @@ export function createCodeGraphReadScheduler(
   function hasActiveCapacity(record: ReadRecord): boolean {
     return (
       activeCountFor(record.admissionClass) <
-      (record.admissionClass === 'interactive'
-        ? hostCap - NON_INTERACTIVE_ACTIVE_LIMIT
-        : NON_INTERACTIVE_ACTIVE_LIMIT)
+      ACTIVE_LIMITS[record.admissionClass]
     );
   }
 
+  /** Eligibility here intentionally never evicts an idle worker. */
   function canStartWithoutEviction(record: ReadRecord): boolean {
     if (!hasActiveCapacity(record)) return false;
-    return idleWorkerFor(record.key) !== undefined || slotsInUse() < hostCap;
+    return (
+      idleWorkerFor(record.key) !== undefined || slotsInUse() < CONCURRENCY_CAP
+    );
   }
 
   function oldestRecord(records: ReadRecord[]): ReadRecord | undefined {
@@ -903,6 +1059,11 @@ export function createCodeGraphReadScheduler(
     isAgedTurn: boolean;
   }
 
+  /**
+   * Choose among already-eligible requests. An aged noninteractive request gets
+   * one dispatch turn; the next dispatch uses the normal interactive-first
+   * preference even if another noninteractive request is also aged.
+   */
   function selectQueuedRecord(
     candidates: ReadRecord[],
     now: number,
@@ -925,6 +1086,12 @@ export function createCodeGraphReadScheduler(
     return { record: normal, isAgedTurn: false };
   }
 
+  /**
+   * Starts the highest-priority eligible queued request. First scan for requests
+   * that can use a warm same-key worker or a free global slot without evicting;
+   * only when none can run does one selected cold request evict the LRU idle
+   * worker. Busy, idle and retiring workers all continue to hold the shared cap.
+   */
   function pumpQueue(): void {
     if (shuttingDown || queuePumpSuppressionDepth > 0 || isPumpingQueue) {
       return;
@@ -946,6 +1113,8 @@ export function createCodeGraphReadScheduler(
         if (fencedRecords.length > 0) continue;
 
         const now = Date.now();
+        // A completion may pump before an overdue queue timer's callback runs.
+        // A deadline is an admission bound, not a race against timer ordering.
         const expired = queue.filter(
           (record) => now - record.queuedAt >= queueTimeoutFor(record),
         );
@@ -983,6 +1152,9 @@ export function createCodeGraphReadScheduler(
           continue;
         }
 
+        // Do not sacrifice a warm same-key worker to a blocked cold head. At
+        // most one LRU eviction is initiated, and an already-held retiring slot
+        // prevents another eviction until it is released.
         const leastRecentlyUsedIdle =
           heldSlots.size === 0 ? leastRecentlyUsedIdleWorker() : undefined;
         if (leastRecentlyUsedIdle !== undefined) {
@@ -1102,6 +1274,10 @@ export function createCodeGraphReadScheduler(
     });
   }
 
+  /**
+   * Resolves once the worker has exited. The exit fallback counts from the
+   * moment the kill landed, not from a kill refused before launch.
+   */
   function waitForWorkerExit(worker: ReadWorker): Promise<void> {
     if (worker.hasExited) return Promise.resolve();
     return new Promise((resolve) => {
@@ -1131,6 +1307,7 @@ export function createCodeGraphReadScheduler(
       const launchWait = arm(LAUNCH_WAIT_FALLBACK_MS);
       void worker.killLanded.then(() => {
         if (finished) return;
+        // From here only the exit wait applies, even for a late launch.
         clearTimer(launchWait);
         arm(EXIT_WAIT_FALLBACK_MS);
       });
@@ -1150,18 +1327,40 @@ export function createCodeGraphReadScheduler(
     };
   }
 
+  /**
+   * Refuses new reads for `key` until the returned release runs, so nothing can
+   * start a reader for a worktree while its data is being removed. Fences nest;
+   * each release is idempotent.
+   */
   function fenceCodeGraphReads(key: string): () => void {
     return holdFence(fencedKeys, key);
   }
 
+  /**
+   * Refuses new reads for every key of a project (`${workspaceId}/…`: its
+   * worktrees and base variants) until the returned release runs. Project
+   * deletion holds it while it removes the project's directory.
+   */
   function fenceCodeGraphReadsForWorkspace(workspaceId: string): () => void {
     return holdFence(fencedWorkspaces, workspaceId);
   }
 
+  /**
+   * Cancels every queued and running read for `key` and kills every worker
+   * serving it, busy or idle, then waits until each of those processes, and any
+   * already shutting down for the key (idle timeout, eviction, watchdog), has
+   * exited. Worktree cleanup relies on this before it closes and removes graph
+   * data.
+   */
   function cancelCodeGraphReads(key: string): Promise<void> {
     return cancelMatchingReads((candidate) => candidate === key);
   }
 
+  /**
+   * `cancelCodeGraphReads` for every key of a project (its worktrees and base
+   * variants). Project deletion awaits it before removing the project directory,
+   * which holds every worktree's graph.
+   */
   function cancelCodeGraphReadsForWorkspace(
     workspaceId: string,
   ): Promise<void> {

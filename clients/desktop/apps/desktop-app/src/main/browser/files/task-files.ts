@@ -105,6 +105,14 @@ export interface BrowserTaskFilesDeps {
     scope: BrowserTaskFilesScope,
     event: BrowserFilesSessionEvent,
   ): void;
+  now?(): number;
+  platform?: NodeJS.Platform;
+  taskDir?(scope: BrowserTaskFilesScope): string;
+  /** Fault injection before the normal atomic writer, never a replacement writer. */
+  beforeCatalogWrite?(
+    scope: BrowserTaskFilesScope,
+    snapshot: string,
+  ): void | Promise<void>;
 }
 interface StoredDownload extends BrowserDownloadTransfer {
   runtimeGeneration: number;
@@ -112,7 +120,9 @@ interface StoredDownload extends BrowserDownloadTransfer {
 }
 interface TaskState {
   scope: BrowserTaskFilesScope;
+  /** Copies of finished downloads, beside the downloads so no download rule sees them. */
   copies: Map<string, StoredCopy>;
+  /** Agent uploads, whose staged copies live under `uploads/<id>/`. */
   uploads: Map<string, StoredUpload>;
   root: string;
   rootReal: string;
@@ -121,7 +131,16 @@ interface TaskState {
   folderIdentity: { dev: number; ino: number };
   downloadsIdentity: { dev: number; ino: number };
   records: Map<string, StoredDownload>;
+  /**
+   * Downloads of this session whose partial file may still be on disk. Once
+   * it is removed, or moved to its final name, nothing touches that path again.
+   */
   partials: Set<string>;
+  /**
+   * The identity of each partial file as the store last saw it, so its own
+   * cleanup removes only that file. Chromium may replace its file while it
+   * downloads, so this follows progress rather than the first sighting.
+   */
   partialIdentities: Map<string, { dev: number; ino: number }>;
   names: Set<string>;
   tail: Promise<void>;
@@ -207,6 +226,7 @@ const copySchema = z.object({
     .optional(),
   startedAt: z.number().finite(),
   endedAt: z.number().finite().optional(),
+  /** Host-only: the copy's temp file while it runs, so recovery can remove it. */
   tempPath: z.string().optional(),
 });
 type StoredCopy = z.infer<typeof copySchema>;
@@ -232,6 +252,7 @@ function uploadErrorCode(
   );
 }
 const UPLOAD_FAILED = "The upload couldn't be staged.";
+/** A staged file's name: one path component the page can see. */
 const uploadNameSchema = z
   .string()
   .min(1)
@@ -278,6 +299,7 @@ const uploadSchema = z.object({
   endedAt: z.number().finite().optional(),
 });
 type StoredUpload = z.infer<typeof uploadSchema>;
+/** An upload's origins and files for a session event: names, sizes, and hashes, never paths. */
 function uploadEvent(record: StoredUpload): {
   origin: string;
   topOrigin: string;
@@ -375,17 +397,20 @@ function safeDirectory(path: string): void {
   try {
     mkdirSync(path, { mode: 0o700 });
   } catch (error) {
-    if (!(
-      error &&
-      typeof error === 'object' &&
-      'code' in error &&
-      error.code === 'EEXIST'
-    ))
+    if (
+      !(
+        error &&
+        typeof error === 'object' &&
+        'code' in error &&
+        error.code === 'EEXIST'
+      )
+    )
       throw error;
   }
   if (!lstatSync(path).isDirectory() || lstatSync(path).isSymbolicLink())
     throw new Error('Unsafe download directory');
 }
+/** Staged copies and their folders are read-only; removal makes the folders writable first. */
 async function removeStagedFolder(folder: string): Promise<void> {
   for (const entry of exists(folder) ? readdirSync(folder) : [])
     await chmod(join(folder, entry), 0o700).catch(() => undefined);
@@ -407,11 +432,17 @@ function exists(path: string): boolean {
     throw error;
   }
 }
+/** Error codes of a filesystem that cannot make a hard link. */
 const NO_HARD_LINKS = new Set(['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM']);
 interface FileIdentity {
   dev: number;
   ino: number;
 }
+/**
+ * Moves a file to a name that is free, never over another file, and returns
+ * the placed file's identity, or undefined when the name is taken. `rename`
+ * replaces whatever has the name; a hard link fails if anything does.
+ */
 async function placeWithoutReplacing(
   from: string,
   to: string,
@@ -431,6 +462,11 @@ async function placeWithoutReplacing(
   unlinkSync(from);
   return identity;
 }
+/**
+ * Without hard links: copies into a file created exclusively, so nothing that
+ * appears at the name meanwhile is replaced, then removes the source. The
+ * copy is asynchronous: a large download must not hold up the main thread.
+ */
 async function copyExclusively(
   from: string,
   to: string,
@@ -466,7 +502,8 @@ async function copyExclusively(
       for (;;) {
         const { bytesRead } = await source.read(buffer, 0, buffer.length, null);
         if (bytesRead === 0) break;
-        for (let written = 0; written < bytesRead;) {
+        // A write may take less than it is given; the rest is written next.
+        for (let written = 0; written < bytesRead; ) {
           const { bytesWritten } = await target.write(
             buffer,
             written,
@@ -492,6 +529,7 @@ async function copyExclusively(
   unlinkSync(from);
   return identity;
 }
+/** Removes `path` only while it is still the file with this identity. */
 function removeIfSame(
   path: string,
   identity: { dev: number; ino: number },
@@ -506,19 +544,23 @@ function removeIfSame(
   if (stat.dev === identity.dev && stat.ino === identity.ino && stat.isFile())
     unlinkSync(path);
 }
+/** Removes a copy's temp file that a quit or crash left, if it still is one. */
 function removeCopyTemp(copy: StoredCopy): void {
   const path = copy.tempPath;
   if (!path || !isCopyTempName(basename(path))) return;
   try {
     const stat = lstatSync(path);
     if (stat.isFile() && !stat.isSymbolicLink()) unlinkSync(path);
-  } catch {}
+  } catch {
+    /* Already gone. */
+  }
 }
+/** How often the blocked-downloads notice is announced for one browser. */
 const BLOCKED_NOTICE_INTERVAL_MS = 1000;
 
+/** Main-owned task catalog. All durable mutations share the task's single queue. */
 export class BrowserTaskFiles {
   private readonly tasks = new Map<string, TaskState>();
-  private readonly fullNames = new WeakMap<StoredDownload, string>();
   private readonly fenced = new Set<string>();
   private readonly closing = new Set<string>();
   private readonly attributions = new Map<string, string>();
@@ -536,11 +578,13 @@ export class BrowserTaskFiles {
     string,
     { controller: AbortController; done: Promise<void> }
   >();
+  /** Uploads being attached to a page: past cancelling. */
   private readonly attaching = new Set<string>();
+  /** Uploads whose end is being applied, so only one end applies. */
   private readonly ending = new Set<string>();
   constructor(private readonly deps: BrowserTaskFilesDeps) {}
   private now(): number {
-    return Date.now();
+    return this.deps.now?.() ?? Date.now();
   }
   private task(scope: BrowserTaskFilesScope, bounded = true): TaskState {
     const existing = this.tasks.get(key(scope));
@@ -549,15 +593,22 @@ export class BrowserTaskFiles {
       return existing;
     }
     const state = this.openTask(scope);
+    // Admission may precede bind. Load the committed catalog before any writer can replace it.
     this.loadCatalog(state, bounded);
     this.tasks.set(key(scope), state);
     return state;
   }
+  /** Creates the task's folders and checks they are inside its data folder. */
   private openTask(scope: BrowserTaskFilesScope): TaskState {
-    const root = resolve(getWorktreeDataDir(scope.projectId, scope.worktreeId));
+    const root = resolve(
+      this.deps.taskDir?.(scope) ??
+        getWorktreeDataDir(scope.projectId, scope.worktreeId),
+    );
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const rootReal = realpathSync(root);
-    const folder = getBrowserTaskFilesDir(scope.projectId, scope.worktreeId);
+    const folder = this.deps.taskDir
+      ? join(root, 'browser-files')
+      : getBrowserTaskFilesDir(scope.projectId, scope.worktreeId);
     safeDirectory(folder);
     const downloads = join(folder, 'downloads');
     safeDirectory(downloads);
@@ -584,6 +635,7 @@ export class BrowserTaskFiles {
       bound: false,
     };
   }
+  /** Only an absent catalog permits starting empty; damaged evidence refuses bind/admission. */
   private loadCatalog(state: TaskState, bounded: boolean): void {
     const catalog = join(state.folder, 'files.json');
     try {
@@ -634,6 +686,11 @@ export class BrowserTaskFiles {
       if (!absent(error)) throw error;
     }
   }
+  /**
+   * Picks a free name for a download and reserves it with its partial file's
+   * name. A name is taken when it or its partial name is reserved or on disk,
+   * so no download is ever staged at another one's final name.
+   */
   private reserveName(state: TaskState, suggestedName: string): string {
     const fileName = uniqueDownloadName(
       suggestedName,
@@ -647,6 +704,7 @@ export class BrowserTaskFiles {
     state.names.add(`${fileName}.download`.toLocaleLowerCase());
     return fileName;
   }
+  /** Records the identity of a download's partial file as progress arrives. */
   private notePartial(state: TaskState, record: StoredDownload): void {
     if (!state.partials.has(record.id)) return;
     try {
@@ -659,8 +717,11 @@ export class BrowserTaskFiles {
           dev: stat.dev,
           ino: stat.ino,
         });
-    } catch {}
+    } catch {
+      /* Not written yet, or the parent changed: nothing to record. */
+    }
   }
+  /** Removes the download's own partial file once, never a file that replaced it. */
   private removeOwnPartial(state: TaskState, record: StoredDownload): void {
     if (!state.partials.has(record.id)) return;
     const path = join(state.downloads, `${record.fileName}.download`);
@@ -670,11 +731,14 @@ export class BrowserTaskFiles {
     state.partials.delete(record.id);
     state.partialIdentities.delete(record.id);
   }
+  /** Removes a download's own partial file, at most once. A changed parent is never cleaned through. */
   private removePartial(state: TaskState, record: StoredDownload): void {
     try {
       this.check(state);
       this.removeOwnPartial(state, record);
-    } catch {}
+    } catch {
+      /* Left for the next drain, while the parent is checked again. */
+    }
   }
   private check(state: TaskState): void {
     if (realpathSync(state.root) !== state.rootReal)
@@ -718,6 +782,7 @@ export class BrowserTaskFiles {
           this.finish(state, record, 'failed', mapped);
           failed.push(record.id);
         }
+        // Their native downloads are still running into a removed file.
         for (const id of failed)
           for (const listener of Array.from(this.failureListeners))
             listener(id);
@@ -733,6 +798,7 @@ export class BrowserTaskFiles {
     state.tail = operation;
     return operation;
   }
+  /** `pending` is written in place of its record, which changes only once the write succeeds. */
   private async write(
     state: TaskState,
     pending?: StoredDownload | StoredCopy | StoredUpload,
@@ -740,21 +806,28 @@ export class BrowserTaskFiles {
     const snapshot = JSON.stringify({
       version: 1,
       records: [
-        ...Array.from(state.records.values(), (record): StoredDownload =>
-          pending?.kind === 'download' && record.id === pending.id
-            ? pending
-            : record,
+        ...Array.from(
+          state.records.values(),
+          (record): StoredDownload =>
+            pending?.kind === 'download' && record.id === pending.id
+              ? pending
+              : record,
         ),
-        ...Array.from(state.copies.values(), (copy): StoredCopy =>
-          pending?.kind === 'copy' && copy.id === pending.id ? pending : copy,
+        ...Array.from(
+          state.copies.values(),
+          (copy): StoredCopy =>
+            pending?.kind === 'copy' && copy.id === pending.id ? pending : copy,
         ),
-        ...Array.from(state.uploads.values(), (upload): StoredUpload =>
-          pending?.kind === 'upload' && upload.id === pending.id
-            ? pending
-            : upload,
+        ...Array.from(
+          state.uploads.values(),
+          (upload): StoredUpload =>
+            pending?.kind === 'upload' && upload.id === pending.id
+              ? pending
+              : upload,
         ),
       ],
     });
+    await this.deps.beforeCatalogWrite?.(state.scope, snapshot);
     this.check(state);
     const path = join(state.folder, `.files-${randomUUID()}.tmp`);
     try {
@@ -774,7 +847,7 @@ export class BrowserTaskFiles {
       }
       this.check(state);
       renameSync(path, join(state.folder, 'files.json'));
-      if (hostOperatingSystem() !== 'win32') {
+      if ((this.deps.platform ?? hostOperatingSystem()) !== 'win32') {
         const directory = await open(
           state.folder,
           constants.O_RDONLY | constants.O_NOFOLLOW,
@@ -782,14 +855,16 @@ export class BrowserTaskFiles {
         try {
           await directory.sync();
         } catch (error) {
-          if (!(
-            error &&
-            typeof error === 'object' &&
-            'code' in error &&
-            ['EINVAL', 'ENOTSUP', 'EBADF', 'EISDIR', 'EPERM'].includes(
-              String(error.code),
+          if (
+            !(
+              error &&
+              typeof error === 'object' &&
+              'code' in error &&
+              ['EINVAL', 'ENOTSUP', 'EBADF', 'EISDIR', 'EPERM'].includes(
+                String(error.code),
+              )
             )
-          ))
+          )
             throw error;
         } finally {
           await directory.close();
@@ -800,7 +875,9 @@ export class BrowserTaskFiles {
       try {
         this.check(state);
         removeFile(path);
-      } catch {}
+      } catch {
+        /* A detached directory is not a cleanup destination. */
+      }
     }
   }
   private scheduleWrite(state: TaskState): void {
@@ -824,6 +901,7 @@ export class BrowserTaskFiles {
       this.check(state);
       const recovered: StoredDownload[] = [];
       for (const record of Array.from(state.records.values())) {
+        // Never recover a newly admitted live item when bind races admission.
         if (this.emittedAt.has(record.id)) continue;
         if (
           record.status === 'in_progress' ||
@@ -834,6 +912,9 @@ export class BrowserTaskFiles {
           recovered.push(record);
         }
       }
+      // Only the partial files of the downloads recovered now are removed: a
+      // download that ended earlier already removed its own. Anything else in
+      // the folder, a renamed download or a file the user put there, stays.
       const finished = new Set(
         Array.from(state.records.values())
           .filter((record): boolean => record.status === 'complete')
@@ -848,6 +929,7 @@ export class BrowserTaskFiles {
       for (const name of readdirSync(state.folder))
         if (name.startsWith('.files-') && name.endsWith('.tmp'))
           removeFile(join(state.folder, name));
+      // A copy cannot resume: one a quit or crash interrupted has failed.
       for (const copy of Array.from(state.copies.values())) {
         if (copy.status !== 'in_progress' || this.running.has(copy.id))
           continue;
@@ -857,6 +939,7 @@ export class BrowserTaskFiles {
           message: 'The copy was interrupted.',
         });
       }
+      // No page survives a restart, so no staged upload is still needed.
       for (const upload of Array.from(state.uploads.values())) {
         if (this.running.has(upload.id) || uploadEnded(upload)) continue;
         upload.status = 'failed';
@@ -876,11 +959,11 @@ export class BrowserTaskFiles {
     runtime: BrowserRuntimeKey;
     downloadId: string;
     suggestedName: string;
-    fullName?: string;
     url: string;
     mimeType?: string;
     totalBytes: number | null;
     source: BrowserDownloadSource;
+    /** The agent action that asked for it, when no action window is open. */
     actionId?: string;
   }):
     | { ok: true; stagingPath: string; record: BrowserDownloadTransfer }
@@ -950,7 +1033,6 @@ export class BrowserTaskFiles {
         taskIncarnationId: input.runtime.taskIncarnationId,
       };
       state.records.set(record.id, record);
-      this.fullNames.set(record, input.fullName ?? input.suggestedName);
       state.partials.add(record.id);
       window.push(time);
       this.publish(record, true);
@@ -979,6 +1061,8 @@ export class BrowserTaskFiles {
     const found = this.find(id);
     if (!found || final(found.record) || this.closing.has(id)) return;
     const { state, record } = found;
+    // Only progress names the file Chromium is writing. The report that comes
+    // with a download's end never claims whatever file has the name then.
     if (patch.status === 'in_progress') this.notePartial(state, record);
     if (
       patch.receivedBytes !== undefined &&
@@ -1041,17 +1125,23 @@ export class BrowserTaskFiles {
       if (final(record)) return;
       const staging = join(state.downloads, `${record.fileName}.download`);
       let path = join(state.downloads, record.fileName);
+      // The finished file is the staging file's inode under another name.
       let placed: { dev: number; ino: number } | undefined;
       try {
         this.check(state);
         const stat = lstatSync(staging);
         if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1)
           throw new Error('Unsafe partial download');
+        // A file that replaced the partial one is not the download Chromium
+        // finished: its size is not the bytes Chromium reports it received.
         if (record.receivedBytes > 0 && stat.size !== record.receivedBytes)
           throw new Error('Partial download replaced');
+        // Nor is a file other than the one the last progress report named.
         const last = state.partialIdentities.get(record.id);
         if (last && (last.dev !== stat.dev || last.ino !== stat.ino))
           throw new Error('Partial download replaced');
+        // Something may have taken the name since admission: a file the user
+        // put there, or a symlink. The download then takes the next free name.
         let fileName = record.fileName;
         const own = { dev: stat.dev, ino: stat.ino };
         let moved = await placeWithoutReplacing(staging, path, own);
@@ -1067,6 +1157,7 @@ export class BrowserTaskFiles {
         record.fileName = fileName;
         await this.mark(state, path, placed);
         this.check(state);
+        // Nothing reads the download as complete until that is on disk.
         const endedAt = this.now();
         await this.write(state, {
           ...record,
@@ -1080,7 +1171,9 @@ export class BrowserTaskFiles {
           try {
             this.check(state);
             removeIfSame(path, placed);
-          } catch {}
+          } catch {
+            /* A swapped parent is never used for cleanup. */
+          }
         else this.removePartial(state, record);
         this.finish(state, record, 'failed', errorFor(error));
         await this.write(state);
@@ -1129,8 +1222,9 @@ export class BrowserTaskFiles {
     )
       throw new Error('Completed download changed');
   }
+  /** The host's download marking: quarantine on macOS, Mark-of-the-Web on Windows. */
   private async applyMarking(path: string): Promise<void> {
-    const platform = hostOperatingSystem();
+    const platform = this.deps.platform ?? hostOperatingSystem();
     if (platform === 'darwin') {
       await new Promise<void>((resolvePromise, reject): void => {
         execFile(
@@ -1273,6 +1367,11 @@ export class BrowserTaskFiles {
       state?.records.get(id) ?? state?.copies.get(id) ?? state?.uploads.get(id);
     return record ? transferDto(record) : undefined;
   }
+  /**
+   * Copies a finished download of this browser to a prepared destination. The
+   * copy runs as its own transfer, with progress and cancel; it never counts
+   * toward the download guard.
+   */
   startCopy(
     scope: BrowserTaskFilesScope,
     input: {
@@ -1377,6 +1476,8 @@ export class BrowserTaskFiles {
       error?: BrowserTransferError;
     };
     try {
+      // The temp file's path is in the catalog before the file exists, so a
+      // crash cannot leave a temp file that recovery does not know about.
       await this.enqueue(state, (): Promise<void> => this.write(state));
       if (state.error)
         throw new CopyError('copy_failed', COPY_MESSAGES.copy_failed);
@@ -1391,6 +1492,7 @@ export class BrowserTaskFiles {
           copy.copiedBytes = copied;
           this.publish(copy);
         },
+        // A copy leaves the task's folder, so it keeps the download's marking.
         mark: (path): Promise<void> => this.applyMarking(path),
       });
       copy.copiedBytes = bytes;
@@ -1417,6 +1519,9 @@ export class BrowserTaskFiles {
         code: copyErrorCode(outcome.error.code),
         message: outcome.error.message,
       };
+    // Readers see the copy as running until its end is on disk. The shared
+    // record changes inside the queued write, so no later write can undo it,
+    // and `enqueue` absorbs a failed write, so success is noted there too.
     const settle = (): void => {
       Object.assign(copy, finished);
       delete copy.tempPath;
@@ -1429,6 +1534,8 @@ export class BrowserTaskFiles {
     });
     if (!recorded) settle();
     if (!recorded && copy.status === 'complete') {
+      // The file is saved, but its record is not: the next start reads the
+      // copy as interrupted and fails it, so report that now.
       copy.status = 'failed';
       copy.error = {
         code: 'copy_failed',
@@ -1438,6 +1545,7 @@ export class BrowserTaskFiles {
     this.running.delete(copy.id);
     this.publish(copy, true);
   }
+  /** A finished download's own file in the task folder, or undefined when it is not safe to read. */
   private downloadFile(
     state: TaskState,
     download: StoredDownload,
@@ -1459,13 +1567,7 @@ export class BrowserTaskFiles {
       return undefined;
     }
   }
-  fullDownloadName(
-    scope: BrowserTaskFilesScope,
-    downloadId: string,
-  ): string | undefined {
-    const record = this.tasks.get(key(scope))?.records.get(downloadId);
-    return record && this.fullNames.get(record);
-  }
+  /** A finished download of this browser, as a file to upload. */
   downloadUploadSource(
     scope: BrowserTaskFilesScope,
     browserId: string,
@@ -1493,14 +1595,13 @@ export class BrowserTaskFiles {
           message: 'Only a finished download can be uploaded.',
         },
       };
-    const fullName = this.fullNames.get(download);
     return {
       ok: true,
       source: {
         kind: 'download',
-        ...(fullName !== undefined && { fullName }),
         name: download.fileName,
         displayPath: `${download.fileName} (downloaded)`,
+        // Staging refuses a link anywhere in the path, so it opens the real one.
         path: file.real,
         identity: { dev: file.stat.dev, ino: file.stat.ino },
         sizeBytes: file.stat.size,
@@ -1510,6 +1611,7 @@ export class BrowserTaskFiles {
   private uploadFolder(state: TaskState, id: string): string {
     return join(state.folder, 'uploads', id);
   }
+  /** Removes an upload's staged copies, once nothing needs them. */
   private async removeStagedUpload(
     state: TaskState,
     id: string,
@@ -1517,13 +1619,21 @@ export class BrowserTaskFiles {
     try {
       this.check(state);
       await removeStagedFolder(this.uploadFolder(state, id));
-    } catch {}
+    } catch {
+      /* Left for the task's next start, which removes every staged copy. */
+    }
   }
+  /** Removes every staged upload folder but those still staging. */
   private async removeStagedUploads(state: TaskState): Promise<void> {
     const uploads = join(state.folder, 'uploads');
     for (const id of exists(uploads) ? readdirSync(uploads) : [])
       if (!this.running.has(id)) await this.removeStagedUpload(state, id);
   }
+  /**
+   * Stages files for an upload as private, read-only copies whose bytes are
+   * hashed. The upload waits for approval once staging ends; nothing is
+   * attached here.
+   */
   startUpload(
     scope: BrowserTaskFilesScope,
     input: {
@@ -1595,6 +1705,7 @@ export class BrowserTaskFiles {
     const { signal } = controller;
     const finished: StoredUpload = { ...upload, files: [...upload.files] };
     try {
+      // The upload is in the catalog before its folder exists, so recovery knows it.
       await this.enqueue(state, (): Promise<void> => this.write(state));
       if (state.error) throw new UploadError('upload_failed', UPLOAD_FAILED);
       this.check(state);
@@ -1653,6 +1764,7 @@ export class BrowserTaskFiles {
                     : UPLOAD_FAILED,
               };
     }
+    // Readers see the upload staging until its end is on disk.
     let recorded = false;
     await this.enqueue(state, async (): Promise<void> => {
       await this.write(state, finished);
@@ -1667,6 +1779,8 @@ export class BrowserTaskFiles {
         upload.error = { code: 'upload_failed', message: UPLOAD_FAILED };
       }
     }
+    // A cancel that arrived while that end was being recorded still wins.
+    // Nothing has read it yet: readers wait until staging stops running.
     if (upload.status === 'awaiting_approval' && signal.aborted) {
       upload.status = 'cancelled';
       upload.endedAt = this.now();
@@ -1677,6 +1791,7 @@ export class BrowserTaskFiles {
     this.running.delete(upload.id);
     this.publish(upload, true);
   }
+  /** The staged copies' paths, in file order, while the upload has them. */
   stagedUploadPaths(
     scope: BrowserTaskFilesScope,
     id: string,
@@ -1689,6 +1804,7 @@ export class BrowserTaskFiles {
       join(folder, String(index), file.name),
     );
   }
+  /** Whether every staged copy still holds the bytes that were hashed. */
   async stagedUploadMatches(
     scope: BrowserTaskFilesScope,
     id: string,
@@ -1718,6 +1834,10 @@ export class BrowserTaskFiles {
     }
     return true;
   }
+  /**
+   * Ends an upload that waits for approval. One that already ended stays as
+   * it ended. Every end but `attached` removes the staged copies.
+   */
   async endUpload(
     scope: BrowserTaskFilesScope,
     id: string,
@@ -1751,6 +1871,8 @@ export class BrowserTaskFiles {
         : {}),
     };
     try {
+      // Nothing reads the upload as ended before its copies are gone. An
+      // attach has happened whether or not its record is saved.
       if (finished.status !== 'attached')
         await this.removeStagedUpload(state, id);
       Object.assign(upload, finished);
@@ -1773,6 +1895,10 @@ export class BrowserTaskFiles {
       );
     return uploadDto(upload);
   }
+  /**
+   * Claims an upload that waits for approval for attaching, so it can no
+   * longer be cancelled. False when it is not waiting.
+   */
   beginAttach(scope: BrowserTaskFilesScope, id: string): boolean {
     const upload = this.tasks.get(key(scope))?.uploads.get(id);
     if (
@@ -1790,6 +1916,7 @@ export class BrowserTaskFiles {
     });
     return true;
   }
+  /** Cancels an upload while it stages or waits for approval. False once it ended. */
   cancelUpload(scope: BrowserTaskFilesScope, id: string): boolean {
     const upload = this.tasks.get(key(scope))?.uploads.get(id);
     if (!upload) return false;
@@ -1807,6 +1934,7 @@ export class BrowserTaskFiles {
     void this.endUpload(scope, id, { status: 'cancelled' });
     return true;
   }
+  /** Removes the staged copies of a browser that closed: its pages can no longer read them. */
   async releaseUploads(
     scope: BrowserTaskFilesScope,
     browserId: string,
@@ -1826,6 +1954,7 @@ export class BrowserTaskFiles {
       await this.removeStagedUpload(state, upload.id);
     }
   }
+  /** Ends a copy that is not running, as recovery does. */
   private settleCopy(
     copy: StoredCopy,
     status: 'cancelled' | 'failed',
@@ -1838,12 +1967,17 @@ export class BrowserTaskFiles {
       copy.error = { code: copyErrorCode(error.code), message: error.message };
     this.publish(copy, true);
   }
+  /** Stops a running copy of this task. False when it is not running. */
   cancelCopy(scope: BrowserTaskFilesScope, id: string): boolean {
     const running = this.running.get(id);
     if (!running || !this.tasks.get(key(scope))?.copies.has(id)) return false;
     running.controller.abort();
     return true;
   }
+  /**
+   * Resolves with the transfer once it has ended, or undefined if there is
+   * none or on abort. With `staged`, an upload resolves once staging ends.
+   */
   waitForTransfer(
     scope: BrowserTaskFilesScope,
     id: string,
@@ -1927,6 +2061,7 @@ export class BrowserTaskFiles {
       check();
     });
   }
+  /** Called with each download the store fails while its native download may still run. */
   onDownloadFailed(listener: (id: string) => void): () => void {
     this.failureListeners.add(listener);
     return (): void => {
@@ -1939,6 +2074,11 @@ export class BrowserTaskFiles {
     clearTimeout(this.blockedNotices.get(browserId)?.timer);
     this.blockedNotices.delete(browserId);
   }
+  /**
+   * Announces a block at most once a second for each browser, and once more
+   * after a burst, so a dismissed notice comes back with the next block and
+   * a hostile loop cannot flood the window.
+   */
   private announceBlocked(browserId: string): void {
     const emit = (): void => {
       this.blockedNotices.set(browserId, { at: this.now() });
@@ -2003,6 +2143,7 @@ export class BrowserTaskFiles {
       )
         break;
     }
+    // Only partials a failed cleanup left behind; each is removed once.
     for (const state of Array.from(this.tasks.values()))
       for (const record of Array.from(state.records.values()))
         if (final(record) && record.status !== 'complete')
@@ -2010,6 +2151,8 @@ export class BrowserTaskFiles {
   }
   async removeTask(scope: BrowserTaskFilesScope): Promise<void> {
     this.fence(scope);
+    // Copies write outside the task folder, and staging writes into it: stop
+    // them before it goes.
     const copies = [
       ...Array.from(this.tasks.get(key(scope))?.copies.keys() ?? []),
       ...Array.from(this.tasks.get(key(scope))?.uploads.keys() ?? []),
@@ -2021,7 +2164,9 @@ export class BrowserTaskFiles {
     await this.drain();
     let state = this.tasks.get(key(scope));
     if (!state) {
-      const root = getWorktreeDataDir(scope.projectId, scope.worktreeId);
+      const root =
+        this.deps.taskDir?.(scope) ??
+        getWorktreeDataDir(scope.projectId, scope.worktreeId);
       try {
         lstatSync(join(root, 'browser-files'));
       } catch (error) {
@@ -2032,6 +2177,7 @@ export class BrowserTaskFiles {
       try {
         this.loadCatalog(state, false);
       } catch {
+        // Invalid catalogs cannot authorize external cleanup or a directory rebind.
         state.records.clear();
         state.copies.clear();
         state.uploads.clear();
@@ -2040,6 +2186,7 @@ export class BrowserTaskFiles {
     }
     if (state) {
       this.check(state);
+      // Copies a quit or crash interrupted left temp files outside this folder.
       for (const copy of Array.from(state.copies.values()))
         if (copy.status === 'in_progress' && !this.running.has(copy.id))
           removeCopyTemp(copy);

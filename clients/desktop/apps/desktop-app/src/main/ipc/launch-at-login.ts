@@ -6,6 +6,13 @@ import {
 import { getLaunchAtLoginService } from '../lifecycle/launch-at-login';
 import { registerIpcHandler } from './register';
 
+/**
+ * IPC surface for launch at sign-in (CAN-3449). There is no preference to
+ * save: `set-enabled` writes to the OS and answers with its read-back, and
+ * the service pushes that read-back to every window on
+ * `launch-at-login:status-changed`.
+ */
+
 export function handleGetLaunchAtLoginStatus(): Promise<LaunchAtLoginStatus> {
   return getLaunchAtLoginService().getStatus();
 }

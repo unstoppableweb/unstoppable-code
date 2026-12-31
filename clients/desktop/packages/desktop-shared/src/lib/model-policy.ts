@@ -26,8 +26,15 @@ export interface ModelPolicyIndex {
   union: ReadonlySet<string>;
 }
 
+/**
+ * The id a model is governed (and routed) by: the Cursor policy identity,
+ * then its alias, then an Agent's base model, then its gateway id. `undefined`
+ * for Ollama and for an Agent that inherits the default.
+ */
 export function normalizeGovernedModelId(modelId: string): string | undefined {
   const aliased = resolveModelAlias(getCursorModelPolicyIdentity(modelId));
+  // An Agent that inherits the default has no model until a chat pins it;
+  // the pinned route is judged then.
   if (isInheritingAgentModel(aliased)) return undefined;
   const unwrapped = isAgentModel(aliased)
     ? resolveRuntimeModel(aliased)
@@ -42,6 +49,11 @@ export function normalizeGovernedModelId(modelId: string): string | undefined {
   );
 }
 
+/**
+ * Resolve all active organization model policies into an opaque set consumed
+ * by {@link isModelBlocked}. The encoding preserves per-organization reviewed
+ * snapshots so one organization's approval cannot override another's denial.
+ */
 export function resolveModelPolicy(
   account: Pick<CanopyCloudAccountPublicState, 'enforcedSettings'> | null,
 ): ReadonlySet<string> {
@@ -70,6 +82,7 @@ export function resolveModelPolicy(
   return resolved;
 }
 
+/** Resolve model policy independently for each organization and as a union. */
 export function resolveModelPolicyIndex(
   account: Pick<CanopyCloudAccountPublicState, 'enforcedSettings'> | null,
 ): ModelPolicyIndex {
@@ -92,6 +105,7 @@ export function resolveModelPolicyIndex(
   return { byOrganization, union: resolveModelPolicy(account) };
 }
 
+/** Return the stable policy set that applies to one work owner. */
 export function modelPolicyForOwner(
   index: ModelPolicyIndex,
   owner?: WorkOwner,
@@ -104,6 +118,23 @@ export function modelPolicyForOwner(
     : EMPTY_MODEL_POLICY;
 }
 
+/**
+ * A model the organization serves from its OWN gateway is outside model
+ * policy, the same way a local Ollama id is.
+ *
+ * Not a convenience: without it the two features brick each other. An org that
+ * enforces both a model policy and a gateway has no way to review its gateway
+ * models, because `/api/account/model-catalog` (which populates the policy
+ * card) lists Canopy's hosted catalog plus native-only ids and nothing any org
+ * authored. The rows therefore stay permanently unreviewed, and "unreviewed
+ * under an active policy" means blocked — so the renderer strips those models
+ * and their routes, and an enforcing org is left with nothing dispatchable.
+ *
+ * Publishing a model to the org's own gateway is the admin's review: it is the
+ * same admin, on the same settings page, and removing the row is how they
+ * withdraw it. Nothing is being substituted or silently permitted here.
+ *
+ */
 function isOutsideModelPolicyForKey(
   modelId: string,
   policy: ReadonlySet<string>,
@@ -118,6 +149,7 @@ function isOutsideModelPolicyForKey(
   );
 }
 
+/** True when any enforcing organization denies or has not reviewed the model. */
 export function isModelBlocked(
   modelId: string | undefined,
   policy: ReadonlySet<string>,
@@ -129,6 +161,11 @@ export function isModelBlocked(
   if (!governedId) {
     return false;
   }
+  // Walk the Set without copying it. This runs per row in the model picker and
+  // per entry in the catalog store, and `policy` can hold an entire reviewed
+  // snapshot, so an Array.from() copy here was a per-call allocation on a
+  // renderer hot path. `forEach` (rather than for..of) keeps this compiling
+  // without downlevelIteration at the workspace's compile target.
   let blocked = false;
   let hasKeyedPolicy = false;
   policy.forEach((entry) => {
@@ -145,9 +182,17 @@ export function isModelBlocked(
       blocked = true;
     }
   });
+  // Keep supporting raw policy sets from legacy/small direct callers that do
+  // not carry keyed organization metadata.
   return blocked || (!hasKeyedPolicy && policy.has(governedId));
 }
 
+/**
+ * Policy predicate for lane selection, where a gateway-only id cannot be
+ * judged until the route catalog can translate its display id to the governed
+ * gateway id. The established boolean predicate remains unchanged for its
+ * renderer hot path and enforcement callers.
+ */
 export function isModelBlockedTriState(
   modelId: string | undefined,
   policy: ReadonlySet<string>,
@@ -177,6 +222,15 @@ export function isModelBlockedTriState(
     governedId === modelId &&
     getGatewayModelEntry(modelId) === undefined &&
     getConfiguredGatewayId(modelId) === undefined &&
+    // A model the registries already place on a NATIVE harness can never be
+    // re-governed by a gateway route: hydrating the route catalog cannot change
+    // its governed id, so there is nothing to wait for. Without this the guard
+    // matched every canonical native id with no alias (e.g.
+    // `claude-haiku-4-5-20251001`), and an unreviewed native model answered
+    // UNKNOWN for as long as the gateway catalog stayed cold — which
+    // `resolveDefaultModelLane` treats as ALLOWED, so an enforcing-org member
+    // could be seeded onto an org-blocked native model while main
+    // (`isModelBlockedByStoredPolicy`, a plain boolean) said the opposite.
     !isNativelySourcedModel(modelId);
   if (!gatewayRoutesHydrated && unresolvedCatalogId) {
     return undefined;
@@ -184,6 +238,14 @@ export function isModelBlockedTriState(
   return true;
 }
 
+/**
+ * Whether the model registries place this id on a non-gateway harness, so a
+ * cold route catalog cannot change its governed id. Copilot, OpenCode and
+ * Antigravity ids are recognized by their own id format and no gateway route
+ * is keyed on them. Cursor is left out: `getCursorModelPolicyIdentity` maps a
+ * Cursor id onto a hosted gateway entry once the catalog hydrates, so its
+ * governed id can still change.
+ */
 function isNativelySourcedModel(modelId: string): boolean {
   const source = getModelSource(modelId);
   return (

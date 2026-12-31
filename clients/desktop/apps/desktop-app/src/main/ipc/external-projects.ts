@@ -21,6 +21,13 @@ import { isRecord } from '../lib/type-guards';
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
 
+/**
+ * IPC surface for the bulk Claude/Codex project import (CAN-2439). Discovery
+ * stays local. Each selected item runs through the daemon import instruction.
+ * The renderer sees only candidate summaries, progress and per-item results. See
+ * docs/external-project-import.md.
+ */
+
 function normalizeDiscoverRequest(
   request: unknown,
 ): ExternalProjectDiscoverRequest {
@@ -98,6 +105,7 @@ export function registerExternalProjectHandlers(): void {
 
   registerIpcHandler<[], ExternalProjectProviderPresence>(
     IPC_CHANNELS.externalProjectsProviderPresence,
+    // core-daemon answers (CAN-9912 L6); main reads no provider store.
     () => readExternalProviderPresenceInDaemon(),
   );
 

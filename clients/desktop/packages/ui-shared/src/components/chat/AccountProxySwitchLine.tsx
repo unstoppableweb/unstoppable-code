@@ -4,13 +4,18 @@ import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 export interface AccountProxySwitchLineProps {
+  /** The account that now serves the chat. */
   account: string;
+  /** The account that served it before, when known. */
   previousAccount?: string;
+  /** The previous account was at a usage limit when the chat moved. */
   previousAtLimit?: boolean;
   dataTestId?: string;
 }
 
 function Account({ name }: { readonly name: string }): JSX.Element {
+  // Labels are often emails; the title sits on the blocked element, which
+  // session replay records no attributes for.
   return (
     <span className={REPLAY_BLOCK_CLASS} title={name}>
       {name}
@@ -18,6 +23,11 @@ function Account({ name }: { readonly name: string }): JSX.Element {
   );
 }
 
+/**
+ * A quiet transcript line where the account proxy moved the chat to another
+ * of its accounts (CAN-4021). Pure display: every host renders the same
+ * persisted `account_proxy_switch` block with it.
+ */
 function AccountProxySwitchLineComponent({
   account,
   previousAccount,
@@ -57,6 +67,10 @@ function AccountProxySwitchLineComponent({
 
 export const AccountProxySwitchLine = memo(AccountProxySwitchLineComponent);
 
+/**
+ * The line for a Portal `account_switch` part, read from its untyped data.
+ * Renders nothing without the account it moved to.
+ */
 export function AccountProxySwitchPart({
   data,
 }: {

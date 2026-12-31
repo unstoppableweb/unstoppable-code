@@ -1,15 +1,44 @@
-import {
-  AhoCorasickAutomaton,
-  NONE,
-  type PatternOccurrenceSink,
-} from './aho-corasick';
-import { HeldText } from './held-text';
+import { extendMatchToFurthestOverlap } from '../value-redaction';
 import { AGENT_SECRET_REDACTION_MIN_LENGTH, isAgentSecretName } from './names';
 
+/*
+ * Output redaction for agent secret requests. RunWithSecrets and
+ * WriteSecretsFile results, and the storage backstops for chats that hold
+ * secrets, pass through this before anything reaches the model, a
+ * transcript or a log. Agentic Core implements the same rules for cloud
+ * chats, so the rules here are a cross-repository contract:
+ *
+ * - every held value of at least 4 characters is active;
+ * - each value is matched raw and as its base64 (standard and URL-safe,
+ *   with and without padding), percent-encoded, lower- and upper-case hex
+ *   and JSON-escaped forms, the encodings taken over its UTF-8 bytes;
+ * - each match becomes `[secret:NAME]`;
+ * - where matches overlap, the leftmost wins, the longest of those starting
+ *   there names it, and every overlapping occurrence is covered by the same
+ *   replacement, so no part of a value is left behind;
+ * - a stream keeps a carry of (longest form - 1) characters between chunks,
+ *   so a value split across chunks is still caught, and flushes at the end.
+ *
+ * Encoded forms are matched where they start at the encoding's own
+ * boundary: a value base64-encoded inside a longer string at an offset that
+ * is not a multiple of three bytes produces different characters and is
+ * not caught. That is the documented limit of value-based redaction.
+ *
+ * This is distinct from the pipeline executor's `SecretValueRedactor`
+ * (`execution-engine`), which masks pipeline secrets with `***` and also
+ * handles process byte streams and JSON records. Both share the overlap
+ * merge in `extendMatchToFurthestOverlap`.
+ */
+
+/** The text that replaces a matched secret value. */
 export function agentSecretRedactionPlaceholder(name: string): string {
   return `[secret:${name}]`;
 }
 
+/**
+ * Every form of `value` the redactor matches, longest first. Empty when the
+ * value is too short to redact.
+ */
 export function agentSecretValueForms(value: string): string[] {
   if (value.length < AGENT_SECRET_REDACTION_MIN_LENGTH) return [];
   const forms = new Set<string>([value]);
@@ -38,6 +67,7 @@ export function agentSecretValueForms(value: string): string[] {
   return Array.from(forms).sort(compareForms);
 }
 
+/** The secrets a redactor matches: secret name to value. */
 export type AgentSecretValues = Readonly<Record<string, string>>;
 
 interface SecretForm {
@@ -45,292 +75,166 @@ interface SecretForm {
   name: string;
 }
 
-interface MatchSpan {
-  start: number;
-  end: number;
-  form: number;
-  formEnd: number;
-}
-
-interface AnchorGroup {
-  text: string;
-  exactForm: number;
-  longerForms: readonly number[];
-}
-
-interface GroupAutomaton {
-  automaton: AhoCorasickAutomaton;
-  anchorLength: number;
-  afterAnchor: number;
-  forms: readonly number[];
-  texts: readonly string[];
-}
-
-interface GroupTracker {
-  group: number;
-  compiled: GroupAutomaton;
-  state: number;
-}
-
-interface FormCandidate {
-  start: number;
-  form: number;
-  text: string;
-}
-
-interface CompiledSecretValues {
-  forms: readonly SecretForm[];
-  carry: number;
-  automaton: AhoCorasickAutomaton | null;
-  anchors: readonly AnchorGroup[];
-  groupAutomata: Map<number, GroupAutomaton | null>;
-  builtUnits: number;
-}
-
 interface PendingMatch {
   start: number;
   end: number;
   name: string;
+  /** True for a match that began in text already released. */
   open: boolean;
 }
 
+/**
+ * Streaming redactor for agent secret values. Feed output through
+ * {@link push} as it arrives and call {@link flush} at the end of the
+ * stream; {@link redactions} counts the replacements made so far.
+ *
+ * Memory stays bounded by the carry plus one chunk: once a match is known
+ * to start, the confirmed part of it is dropped and only the fact that a
+ * match is open is kept, since it becomes one placeholder whatever its
+ * length.
+ */
+/** The most raw text of one open match a redactor keeps for `takeHeld`. */
 const OPEN_RAW_LIMIT = 64 * 1024;
 
-const ANCHOR_LENGTH = 32;
-
-const GROUP_AUTOMATON_BUDGET = 1024 * 1024;
-
-const compiledValues = new WeakMap<SecretValueMatcher, CompiledSecretValues>();
-
-export class SecretValueMatcher {
-  readonly formCount: number;
-
-  constructor(secrets: AgentSecretValues) {
-    const compiled = compileSecretValues(secrets);
-    compiledValues.set(this, compiled);
-    this.formCount = compiled.forms.length;
-  }
-}
-
-function compileSecretValues(secrets: AgentSecretValues): CompiledSecretValues {
-  const byForm = new Map<string, string>();
-  for (const name of Object.keys(secrets).sort()) {
-    if (!isAgentSecretName(name)) {
-      throw new TypeError('Secret names must match the secret name pattern.');
-    }
-    for (const form of agentSecretValueForms(secrets[name] ?? '')) {
-      if (!byForm.has(form)) byForm.set(form, name);
-    }
-  }
-  const forms = Array.from(byForm, ([form, name]) => ({ form, name })).sort(
-    (left, right) => compareForms(left.form, right.form),
-  );
-  const anchors = new Map<
-    string,
-    { text: string; exactForm: number; longerForms: number[] }
-  >();
-  forms.forEach(({ form }, index) => {
-    const text = form.slice(0, ANCHOR_LENGTH);
-    let group = anchors.get(text);
-    if (group === undefined) {
-      group = { text, exactForm: NONE, longerForms: [] };
-      anchors.set(text, group);
-    }
-    if (form.length === text.length) group.exactForm = index;
-    else group.longerForms.push(index);
-  });
-  return {
-    forms,
-    carry: Math.max(0, (forms[0]?.form.length ?? 0) - 1),
-    automaton:
-      anchors.size === 0
-        ? null
-        : new AhoCorasickAutomaton(Array.from(anchors.keys())),
-    anchors: Array.from(anchors.values()),
-    groupAutomata: new Map(),
-    builtUnits: 0,
-  };
-}
-
-function groupAutomaton(
-  compiled: CompiledSecretValues,
-  index: number,
-  group: AnchorGroup,
-): GroupAutomaton | null {
-  const cached = compiled.groupAutomata.get(index);
-  if (cached !== undefined) return cached;
-  const forms = group.longerForms;
-  const texts = forms.map((form) => compiled.forms[form]?.form ?? '');
-  let units = 0;
-  for (const text of texts) units += text.length;
-  if (compiled.builtUnits + units > GROUP_AUTOMATON_BUDGET) {
-    compiled.groupAutomata.set(index, null);
-    return null;
-  }
-  compiled.builtUnits += units;
-  const automaton = new AhoCorasickAutomaton(texts);
-  const built: GroupAutomaton = {
-    automaton,
-    anchorLength: group.text.length,
-    afterAnchor: automaton.walk(group.text),
-    forms,
-    texts,
-  };
-  compiled.groupAutomata.set(index, built);
-  return built;
-}
-
 export class SecretValueRedactor {
-  private readonly values: CompiledSecretValues;
-  private state = AhoCorasickAutomaton.START;
-  private held = new HeldText();
-  private spans: MatchSpan[] = [];
-  private trackers: GroupTracker[] = [];
-  private readonly trackedGroups = new Set<number>();
-  private candidates: FormCandidate[] = [];
-  private trackedTo = 0;
-  private following: GroupAutomaton | null = null;
-  private chunk = '';
-  private chunkStart = 0;
+  private readonly forms: readonly SecretForm[];
+  private readonly carry: number;
+  private buffer = '';
+  /** The name of a match that began in text already released. */
   private openName: string | null = null;
+  /** Where that open match's confirmed span ends in `buffer`. */
   private openEnd = 0;
+  /**
+   * The raw text of the open match before `buffer`: neither released nor
+   * held, owed as its placeholder. Kept up to OPEN_RAW_LIMIT characters, for
+   * {@link takeHeld}; past that (a long self-overlapping run) only the fact
+   * that it overflowed is kept.
+   */
   private openRaw = '';
   private openRawOverflowed = false;
   private count = 0;
 
-  constructor(source: AgentSecretValues | SecretValueMatcher) {
-    const matcher =
-      source instanceof SecretValueMatcher
-        ? source
-        : new SecretValueMatcher(source);
-    const values = compiledValues.get(matcher);
-    if (values === undefined) {
-      throw new TypeError('A secret value matcher must be built by its class.');
+  /**
+   * @param secrets secret name to value. Names must be valid secret names;
+   *   values shorter than 4 characters are not matched.
+   */
+  constructor(secrets: AgentSecretValues) {
+    const byForm = new Map<string, string>();
+    // Sorted names, so two secrets sharing a value always resolve alike.
+    for (const name of Object.keys(secrets).sort()) {
+      if (!isAgentSecretName(name)) {
+        throw new TypeError('Secret names must match the secret name pattern.');
+      }
+      for (const form of agentSecretValueForms(secrets[name] ?? '')) {
+        if (!byForm.has(form)) byForm.set(form, name);
+      }
     }
-    this.values = values;
+    this.forms = Array.from(byForm, ([form, name]) => ({ form, name })).sort(
+      (left, right) => compareForms(left.form, right.form),
+    );
+    this.carry = Math.max(0, (this.forms[0]?.form.length ?? 0) - 1);
   }
 
+  /** Replacements made so far. */
   get redactions(): number {
     return this.count;
   }
 
+  /**
+   * True when an open match outgrew OPEN_RAW_LIMIT: {@link takeHeld} can
+   * then give back only its placeholder, not the text a new value might
+   * overlap, so a caller handing off to another redactor must withhold what
+   * follows instead.
+   */
   get heldOverflowed(): boolean {
     return this.openName !== null && this.openRawOverflowed;
   }
 
+  /** Redacts `chunk`, returning what is safe to release now. */
   push(chunk: string): string {
-    if (this.values.automaton === null) return chunk;
-    this.scan(chunk, this.values.automaton);
+    if (this.forms.length === 0) return chunk;
+    this.buffer += chunk;
     return this.drain(false);
   }
 
-  occurrences(text: string): Array<[number, number]> {
-    if (this.values.automaton === null) return [];
-    this.takeHeld();
-    const from = this.held.end;
-    this.scan(text, this.values.automaton);
-    const found = this.spans.map(({ start, end }): [number, number] => [
-      start - from,
-      end - from,
-    ]);
-    this.takeHeld();
-    return found;
-  }
-
-  private scan(chunk: string, automaton: AhoCorasickAutomaton): void {
-    this.chunk = chunk;
-    this.chunkStart = this.held.end;
-    this.held.append(chunk);
-    this.state = automaton.scan(
-      chunk,
-      this.state,
-      this.chunkStart,
-      this.foundAnchor,
-    );
-    this.advanceTrackers(this.held.end);
-    this.chunk = '';
-  }
-
+  /** Releases everything held back, redacted. The redactor can be reused. */
   flush(): string {
-    if (this.values.automaton === null) return '';
+    if (this.forms.length === 0) return '';
     return this.drain(true);
   }
 
+  /**
+   * Takes back everything pushed but not yet released, as it was pushed and
+   * unredacted (an open match's whole text included), and resets, so
+   * another redactor can carry on from it when the values change
+   * mid-stream.
+   */
   takeHeld(): string {
+    // An open match too long to keep can't be matched again: it goes as its
+    // placeholder alone, rather than in part (see heldOverflowed).
     const text = this.openRawOverflowed
       ? agentSecretRedactionPlaceholder(this.openName ?? 'SECRET')
-      : this.openRaw + this.held.slice(this.held.start, this.held.end);
-    this.held.clear();
-    this.spans = [];
-    this.trackers = [];
-    this.trackedGroups.clear();
-    this.candidates = [];
-    this.state = AhoCorasickAutomaton.START;
+      : this.openRaw + this.buffer;
+    this.buffer = '';
     this.openRaw = '';
     this.openRawOverflowed = false;
     this.openName = null;
     return text;
   }
 
+  /** Redacts a whole text in one call, continuing the redaction count. */
   redact(text: string): string {
     return this.push(text) + this.flush();
   }
 
   private drain(final: boolean): string {
-    const held = this.held;
-    const spans = this.spans;
-    const safeEnd = final
-      ? held.end
-      : Math.max(held.start, held.end - this.values.carry);
+    const text = this.buffer;
+    // An occurrence that has not fully arrived can only start at or after
+    // `safeEnd`: one starting earlier would already end inside `text`.
+    const safeEnd = final ? text.length : Math.max(0, text.length - this.carry);
+    const values = this.forms.map(({ form }) => form);
+    const nextIndexAtOrAfter = createNextIndexLookup(text);
     let output = '';
-    let cursor = held.start;
-    let next = 0;
+    let cursor = 0;
     let pending: PendingMatch | null = null;
     if (this.openName !== null) {
-      const merged = mergeOverlaps(spans, 0, this.openEnd);
-      next = merged.next;
-      pending = {
-        start: held.start,
-        end: merged.end,
-        name: this.openName,
-        open: true,
-      };
+      const span = extendMatchToFurthestOverlap(
+        values,
+        { start: 0, end: this.openEnd },
+        nextIndexAtOrAfter,
+      );
+      pending = { ...span, name: this.openName, open: true };
       this.openName = null;
     }
     for (;;) {
-      if (pending === null) {
-        const seed = spans[next];
-        if (seed === undefined) break;
-        const merged = mergeOverlaps(spans, next, seed.end);
-        next = merged.next;
-        pending = {
-          start: seed.start,
-          end: merged.end,
-          name: this.values.forms[seed.form]?.name ?? '',
-          open: false,
-        };
-      }
+      pending ??= this.nextMatch(cursor, nextIndexAtOrAfter, values);
+      if (pending === null) break;
       if (!final && pending.end > safeEnd) {
         if (!pending.open && pending.start >= safeEnd) {
+          // A longer form starting here, or an earlier occurrence starting
+          // in the carry, may not have fully arrived: decide it later.
           break;
         }
-        output += held.slice(cursor, pending.start);
+        // The match starts in released text, so every form starting there
+        // has arrived and its name is final; only its end can still grow.
+        // Keep the unconfirmed window and remember that a match is open.
+        output += text.slice(cursor, pending.start);
         const keepFrom = Math.max(pending.start, safeEnd);
         const openRaw =
           (pending.open ? this.openRaw : '') +
-          held.slice(pending.start, keepFrom);
+          text.slice(pending.start, keepFrom);
         if (!pending.open) this.openRawOverflowed = false;
         if (openRaw.length > OPEN_RAW_LIMIT) {
           this.openRawOverflowed = true;
           this.openRaw = '';
         } else if (!this.openRawOverflowed) this.openRaw = openRaw;
-        this.release(keepFrom);
+        this.buffer = text.slice(keepFrom);
         this.openName = pending.name;
-        this.openEnd = pending.end;
+        this.openEnd = pending.end - keepFrom;
         return output;
       }
       output +=
-        held.slice(cursor, pending.start) +
+        text.slice(cursor, pending.start) +
         agentSecretRedactionPlaceholder(pending.name);
       if (pending.open) {
         this.openRaw = '';
@@ -341,167 +245,41 @@ export class SecretValueRedactor {
       pending = null;
     }
     const releaseEnd = final
-      ? held.end
-      : Math.max(cursor, retreatFromSurrogateSplit(held, safeEnd));
-    output += held.slice(cursor, releaseEnd);
-    this.release(releaseEnd);
+      ? text.length
+      : Math.max(cursor, retreatFromSurrogateSplit(text, safeEnd));
+    output += text.slice(cursor, releaseEnd);
+    this.buffer = text.slice(releaseEnd);
     return output;
   }
 
-  private readonly foundAnchor = (anchor: number, end: number): void => {
-    this.advanceTrackers(end);
-    const group = this.values.anchors[anchor];
-    if (group === undefined) return;
-    const start = end - group.text.length;
-    if (start < this.held.start) return;
-    if (group.exactForm !== NONE) {
-      this.addOccurrence(start, end, group.exactForm);
-    }
-    if (group.longerForms.length === 0 || this.trackedGroups.has(anchor)) {
-      return;
-    }
-    const compiled = groupAutomaton(this.values, anchor, group);
-    if (compiled === null) {
-      for (const form of group.longerForms) {
-        const text = this.values.forms[form]?.form ?? '';
-        this.candidates.push({ start, form, text });
+  /** The leftmost match at or after `from`, longest first, fully merged. */
+  private nextMatch(
+    from: number,
+    nextIndexAtOrAfter: (value: string, from: number) => number,
+    values: readonly string[],
+  ): PendingMatch | null {
+    let seed: PendingMatch | null = null;
+    for (const { form, name } of this.forms) {
+      const start = nextIndexAtOrAfter(form, from);
+      if (start === -1) continue;
+      // Forms are longest first, so a tie keeps the longest.
+      if (seed === null || start < seed.start) {
+        seed = { start, end: start + form.length, name, open: false };
       }
-      return;
     }
-    this.trackedGroups.add(anchor);
-    this.trackers.push({
-      group: anchor,
-      compiled,
-      state: compiled.afterAnchor,
-    });
-  };
-
-  private advanceTrackers(to: number): void {
-    const trackers = this.trackers;
-    let at = this.trackedTo;
-    this.trackedTo = to;
-    const only = trackers.length === 1 ? trackers[0] : undefined;
-    if (only !== undefined && this.candidates.length === 0) {
-      if (!this.follow(only, at, to)) {
-        trackers.length = 0;
-        this.trackedGroups.delete(only.group);
-      }
-      return;
-    }
-    for (
-      ;
-      at < to && (trackers.length > 0 || this.candidates.length > 0);
-      at += 1
-    ) {
-      let kept = 0;
-      for (const tracker of trackers) {
-        if (this.follow(tracker, at, at + 1)) {
-          trackers[kept] = tracker;
-          kept += 1;
-        } else {
-          this.trackedGroups.delete(tracker.group);
-        }
-      }
-      if (kept < trackers.length) trackers.length = kept;
-      if (this.candidates.length > 0) this.compareCandidates(at);
-    }
-  }
-
-  private compareCandidates(at: number): void {
-    const candidates = this.candidates;
-    const code = this.chunk.charCodeAt(at - this.chunkStart);
-    let kept = 0;
-    for (const candidate of candidates) {
-      const { start, text } = candidate;
-      if (text.charCodeAt(at - start) !== code) continue;
-      if (at + 1 - start === text.length) {
-        if (start >= this.held.start) {
-          this.addOccurrence(start, at + 1, candidate.form);
-        }
-        continue;
-      }
-      candidates[kept] = candidate;
-      kept += 1;
-    }
-    if (kept < candidates.length) candidates.length = kept;
-  }
-
-  private follow(tracker: GroupTracker, from: number, to: number): boolean {
-    const { automaton, anchorLength } = tracker.compiled;
-    this.following = tracker.compiled;
-    const state = automaton.follow(
-      this.chunk,
-      from - this.chunkStart,
-      to - this.chunkStart,
-      tracker.state,
-      this.chunkStart,
-      anchorLength,
-      this.foundLonger,
+    if (seed === null) return null;
+    const span = extendMatchToFurthestOverlap(
+      values,
+      { start: seed.start, end: seed.end },
+      nextIndexAtOrAfter,
     );
-    this.following = null;
-    if (state === NONE) return false;
-    tracker.state = state;
-    return true;
-  }
-
-  private readonly foundLonger: PatternOccurrenceSink = (pattern, end) => {
-    const group = this.following;
-    if (group === null) return;
-    const start = end - (group.texts[pattern]?.length ?? 0);
-    if (start >= this.held.start) {
-      this.addOccurrence(start, end, group.forms[pattern] ?? 0);
-    }
-  };
-
-  private addOccurrence(start: number, end: number, form: number): void {
-    const spans = this.spans;
-    const merged: MatchSpan = { start, end, form, formEnd: end };
-    for (
-      let last = spans[spans.length - 1];
-      last !== undefined && last.end > start;
-      last = spans[spans.length - 1]
-    ) {
-      spans.pop();
-      if (last.end > merged.end) merged.end = last.end;
-      if (
-        last.start < merged.start ||
-        (last.start === merged.start && last.formEnd > merged.formEnd)
-      ) {
-        merged.start = last.start;
-        merged.form = last.form;
-        merged.formEnd = last.formEnd;
-      }
-    }
-    spans.push(merged);
-  }
-
-  private release(position: number): void {
-    this.held.release(position);
-    const spans = this.spans;
-    let released = 0;
-    while ((spans[released]?.start ?? position) < position) released += 1;
-    if (released > 0) spans.splice(0, released);
+    return { ...span, name: seed.name, open: false };
   }
 }
 
-function mergeOverlaps(
-  spans: readonly MatchSpan[],
-  from: number,
-  end: number,
-): { end: number; next: number } {
-  let reach = end;
-  let index = from;
-  for (
-    let span = spans[index];
-    span !== undefined && span.start < reach;
-    span = spans[index]
-  ) {
-    if (span.end > reach) reach = span.end;
-    index += 1;
-  }
-  return { end: reach, next: index };
-}
-
+/**
+ * Redacts every held secret value in `text` in one call.
+ */
 export function redactAgentSecretValues(
   text: string,
   secrets: AgentSecretValues,
@@ -516,15 +294,38 @@ function compareForms(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function retreatFromSurrogateSplit(held: HeldText, index: number): number {
-  if (index <= held.start || index >= held.end) return index;
-  const before = held.charCodeAt(index - 1);
-  const at = held.charCodeAt(index);
+/**
+ * A cached "next occurrence of `value` at or after `from`" lookup over
+ * `text`, the shape `extendMatchToFurthestOverlap` expects. A cached answer
+ * is reused only for a query at or after the one that produced it.
+ */
+function createNextIndexLookup(
+  text: string,
+): (value: string, from: number) => number {
+  const cache = new Map<string, { index: number; searchedFrom: number }>();
+  return (value, from) => {
+    const cached = cache.get(value);
+    if (cached && from >= cached.searchedFrom) {
+      if (cached.index === -1) return -1;
+      if (cached.index >= from) return cached.index;
+    }
+    const index = text.indexOf(value, from);
+    cache.set(value, { index, searchedFrom: from });
+    return index;
+  };
+}
+
+/** Moves a cut back by one unit rather than split a surrogate pair. */
+function retreatFromSurrogateSplit(text: string, index: number): number {
+  if (index <= 0 || index >= text.length) return index;
+  const before = text.charCodeAt(index - 1);
+  const at = text.charCodeAt(index);
   const highBefore = before >= 0xd800 && before <= 0xdbff;
   const lowAt = at >= 0xdc00 && at <= 0xdfff;
   return highBefore && lowAt ? index - 1 : index;
 }
 
+/** `encodeURIComponent`, or null for text with a lone surrogate. */
 function percentEncode(value: string): string | null {
   try {
     return encodeURIComponent(value);

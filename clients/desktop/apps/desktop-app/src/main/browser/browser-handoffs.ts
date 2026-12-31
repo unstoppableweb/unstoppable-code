@@ -16,6 +16,7 @@ interface PendingHandoff {
   publish: (event: HandoffEvent) => void;
 }
 
+/** Process-local core authority. No disk writer, timers, or renderer-owned lifecycle. */
 export interface BrowserHandoffAdmission {
   targetRevision: number;
   originRevision: number;
@@ -109,6 +110,8 @@ export class BrowserHandoffStore {
       this.pending.delete(key);
       released.push(entry);
     }
+    // Finish internal cleanup before invoking any window publisher. One failed
+    // notification must not leave another target pinned or skip its event.
     const failures: unknown[] = [];
     for (const entry of released) {
       try {
@@ -142,33 +145,12 @@ export class BrowserHandoffStore {
       .map((entry) => entry.handoff.handoffId);
   }
 
-  originChatIds(projectId: string, worktreeId: string): string[] {
-    return Array.from(
-      new Set(
-        Array.from(this.pending.values()).flatMap(({ handoff: { origin } }) =>
-          origin.projectId === projectId && origin.worktreeId === worktreeId
-            ? [origin.chatTabId]
-            : [],
-        ),
-      ),
-    );
-  }
-
   releaseOrigin(origin: ShowFilesChatOrigin): void {
+    // Chat ids are unique within a scope, including compatibility imports.
+    // Removing one origin must not fence the same id in another scope.
     const key = presentationChatKey(origin);
     this.chatRevisions.set(key, (this.chatRevisions.get(key) ?? 0) + 1);
     this.releaseHandoffs(this.captureOrigin(origin));
-  }
-
-  releaseAnswered(origin: ShowFilesChatOrigin, answeredAt: number): void {
-    const own = new Set(this.captureOrigin(origin));
-    this.releaseHandoffs(
-      Array.from(this.pending.values()).flatMap(({ handoff }) =>
-        own.has(handoff.handoffId) && handoff.requestedAt < answeredAt
-          ? [handoff.handoffId]
-          : [],
-      ),
-    );
   }
 
   releaseBrowser(browserId: string): void {

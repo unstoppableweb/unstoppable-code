@@ -1,9 +1,3 @@
-import { setDesktopWorkEntryPinned } from '@/lib/openCoworkWorkEntryFromSidebar';
-import {
-  GROUP_CHANGE_FAILURE_MESSAGE,
-  GROUP_CHANGE_FAILURE_TITLE,
-  sidebarFailureMeta,
-} from '@/lib/sidebar-failure-toast';
 import { OrchestratorNavFrame } from '@canopy/ui-app/orchestrator/OrchestratorNavFrame';
 import { useDesktopAutoDeleteAttention } from '@/components/worktree/useDesktopAutoDeleteAttention';
 import { DesktopAutoDeleteAttention } from '@/components/worktree/DesktopAutoDeleteAttention';
@@ -13,6 +7,28 @@ import {
   SidebarAutoDeleteNotice,
 } from '@canopy/ui-app';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
+/**
+ * Collapsible App Advisor-only navigation rail for the popout workspace.
+ *
+ * Contents (expanded): a drag-region header row that reserves height under
+ * the persistent {@link AppAdvisorTitlebarCorner} overlay (which owns the
+ * toggle/settings/new-entry controls at constant window coordinates — this
+ * nav renders no control buttons of its own), then a scrollable Work Entry
+ * list (shared `WorkEntryRow` rows with select / pin / rename / archive /
+ * delete through the same dialogs as the Chats section; pinned entries
+ * lead), and the read-only legacy "Archived" subgroup sourced
+ * from `loadLegacyArchivedChats('app-advisor')` (`global` pre-entry
+ * archives).
+ *
+ * Collapsed: the nav animates to ZERO width and unmounts its contents; the
+ * corner overlay stays put, and {@link AppAdvisorTopBar}'s corner spacer
+ * provides the background beneath it — the main window's collapsed-sidebar
+ * pattern. The main column is a sibling and never unmounts. The collapsed
+ * state persists via `PreferencesData.appAdvisorNavCollapsed`; after the
+ * width transition the nav dispatches
+ * `dispatchBrowserViewBoundsInvalidated()` so hosted browser content
+ * (native WebContentsViews) is resized to the new grid bounds.
+ */
 import {
   memo,
   useCallback,
@@ -131,7 +147,9 @@ const NAV_ROW_TEST_ID_PREFIX = 'app-advisor-nav-entry';
 interface AppAdvisorNavEntryRowProps {
   readonly entry: CoworkWorkEntryMeta;
   readonly selected: boolean;
+  /** An agent question in the entry waits for an answer. */
   readonly hasPendingQuestion: boolean;
+  /** Live background tasks in the entry's chats. */
   readonly backgroundTasks: number;
   readonly removing: boolean;
   readonly groupMenu: readonly WorktreeMenuItem[];
@@ -140,9 +158,15 @@ interface AppAdvisorNavEntryRowProps {
   readonly onSetPinned: (entryId: string, pinned: boolean) => void;
   readonly onRename: (entryId: string) => void;
   readonly onRemove: (entryId: string, mode: WorkEntryRemovalMode) => void;
+  /** The nav's bulk selection (CAN-3975). */
   readonly selectionBinding?: WorkEntryMultiSelectBinding;
 }
 
+/**
+ * The nav's Archive or Delete confirm for one entry: the main sidebar's
+ * blocked reason and re-check before removal, so a busy entry is refused
+ * here too (CAN-9781). Mounted per confirm, keyed by the entry.
+ */
 function AppAdvisorNavRemovalConfirm({
   projectId,
   entryId,
@@ -173,6 +197,8 @@ function AppAdvisorNavRemovalConfirm({
     initialMode: mode,
   });
   const { confirmingRemoval } = removal;
+  // The entry leaves the list before its removal settles; keep its last name
+  // on the busy dialog.
   const [shownTitle, setShownTitle] = useState(entryTitle);
   if (entryTitle !== '' && entryTitle !== shownTitle) setShownTitle(entryTitle);
   useEffect(() => {
@@ -198,6 +224,11 @@ function AppAdvisorNavRemovalConfirm({
   );
 }
 
+/**
+ * One App Advisor entry: the shared Work Entry row the Chats section uses,
+ * with its menu (Pin, the group organizer, Rename, Archive, Delete). Rename
+ * and the removal confirm are the nav's dialogs, outside the list.
+ */
 function AppAdvisorNavEntryRow({
   entry,
   selected,
@@ -233,6 +264,8 @@ function AppAdvisorNavEntryRow({
           ),
     [selectionBinding, botProjectId, selectionKey, removing],
   );
+  // The group list's drag wrapper owns the pointer sensor; the row only
+  // carries the sortable attributes, as the Chats rows do.
   const sortable = useContext(WorktreeSortableStateContext);
   const drag = useMemo(
     () =>
@@ -242,12 +275,14 @@ function AppAdvisorNavEntryRow({
     [sortable],
   );
   const pinned = entry.pinned === true;
+  // The removal rule, as on the main sidebar's rows (CAN-9781).
   const removalDisabledReason = useWorkEntryRemovalDisabledReason(
     botProjectId,
     entry.id,
   );
   const renderMenuItems = useCallback(
     (menu: WorkEntryRowMenuContext): ReactNode => {
+      // Rendered only while the menu is open.
       const selectionMenu = selectionBinding?.menuItemsFor(selectionKey, {
         bulkPin: `${rowTestId}-bulk-pin`,
         bulkArchive: `${rowTestId}-bulk-archive`,
@@ -343,6 +378,7 @@ function AppAdvisorNavEntryRow({
 }
 
 export interface AppAdvisorNavProps {
+  /** Persisted collapsed state. */
   collapsed: boolean;
 }
 
@@ -357,20 +393,25 @@ export const AppAdvisorNav = memo(function AppAdvisorNav(
 });
 
 function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
+  // The nav lists the shown Bot's entries (BOTS-09).
   const botProjectId = useActiveBotProjectId();
   const attention = useDesktopAutoDeleteAttention();
   const workEntries = useStandaloneChatStore((s) => s.workEntries);
+  // Advisor chats key as `(app-advisor, <workEntryId>)`, so a waiting
+  // question's worktreeId is its entry. Joined to keep the selection stable.
   const questionEntryIdList = useChatSidebarStore((s) =>
     Object.values(s.pendingQuestions)
       .filter(
         (question) =>
           question.answeredAt === undefined &&
+          // The shown Bot only: this nav lists its own questions.
           question.projectId === botProjectId,
       )
       .map((question) => question.worktreeId)
       .sort()
       .join('\n'),
   );
+  // Its own questions wait in their chat's turn instead (CAN-9517).
   const botQuestionEntryIdList = useChatStore((s) =>
     workEntries
       .filter((entry) =>
@@ -398,6 +439,11 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
   const selectWorkEntry = useStandaloneChatStore((s) => s.selectWorkEntry);
   const renameWorkEntry = useStandaloneChatStore((s) => s.renameWorkEntry);
   const deleteWorkEntry = useStandaloneChatStore((s) => s.deleteWorkEntry);
+  const setWorkEntryPinned = useStandaloneChatStore(
+    (s) => s.setWorkEntryPinned,
+  );
+  // Pinned entries lead, as on the main sidebar; the rest keep the registry
+  // order this list has always shown.
   const orderedWorkEntries = useMemo(
     () => orderWorkEntryRows(workEntries, 'manual'),
     [workEntries],
@@ -412,9 +458,13 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
     (s) => s.legacyArchivedByProject[botProjectId] ?? EMPTY_LEGACY_ARCHIVED,
   );
 
+  // Retained ("Archived" / "Deleted") work-entry containers, counted into
+  // the "Archived and deleted" nav link alongside the legacy archived chats.
   const archivedEntries = useArchivedContainersStore(
     (s) => s.byWorkspace[botProjectId] ?? EMPTY_ARCHIVED_CONTAINERS,
   );
+  // Removals still being captured count immediately so the link reacts the
+  // moment the entry leaves the list, not when main finishes cleanup.
   const pendingArchivedEntries = useArchivedContainersStore(
     (s) =>
       s.pendingByWorkspace[botProjectId] ?? EMPTY_PENDING_ARCHIVED_CONTAINERS,
@@ -422,12 +472,16 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
   const archivedContainersLoaded = useArchivedContainersStore(
     (s) => s.loadedWorkspaces[botProjectId] === true,
   );
+  // The archived container currently open in the viewer for this workspace
+  // (primitive selector so unrelated viewer changes don't re-render the nav).
   const openContainerId = useArchivedContainersStore((s) =>
+    // The shown Bot only: this nav is scoped to its workspace.
     s.viewer !== null && s.viewer.workspaceId === botProjectId
       ? s.viewer.containerId
       : null,
   );
   const archivedOverviewOpen = useArchivedContainersStore(
+    // The shown Bot only: this nav is scoped to its workspace.
     (s) => s.overview?.workspaceId === botProjectId,
   );
 
@@ -466,15 +520,16 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
     [orderedWorkEntries, groups, activeWorkEntryId],
   );
   const reportGroupError = (error: unknown): false => {
-    useGitHubStore.getState().addToast(
-      GROUP_CHANGE_FAILURE_MESSAGE,
-      'error',
-      undefined,
-      sidebarFailureMeta({
-        title: GROUP_CHANGE_FAILURE_TITLE,
-        caught: error,
-      }),
-    );
+    useGitHubStore
+      .getState()
+      .addToast(
+        error instanceof Error
+          ? error.message
+          : 'Group changes could not be saved. Try again.',
+        'error',
+        undefined,
+        { caught: error },
+      );
     return false;
   };
   const groupStore = useSidebarItemGroupsStore.getState();
@@ -527,6 +582,10 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
     readonly mode: WorkEntryRemovalMode;
   } | null>(null);
 
+  // Effective deletion-retention window drives the Delete tooltip copy. App
+  // Advisor retention lives in its workspace settings file (no store holds
+  // it), so load it best-effort once; the surface default (7 days) applies
+  // while loading or when the bridge is unavailable.
   const [effectiveRetentionDays, setEffectiveRetentionDays] = useState<number>(
     () => resolveArchiveRetentionDays('app-advisor', undefined),
   );
@@ -568,24 +627,33 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
           );
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        // Best-effort: keep the surface default.
+      });
     return (): void => {
       cancelled = true;
     };
   }, []);
 
+  // Lazily load the legacy (`global`) archived subgroup once expanded.
   useEffect(() => {
     if (!collapsed && !legacyArchivedLoaded) {
-      void loadLegacyArchivedChats(botProjectId).catch(() => {});
+      void loadLegacyArchivedChats(botProjectId).catch(() => {
+        // Legacy archive loads are best-effort; the subgroup stays hidden.
+      });
     }
   }, [collapsed, legacyArchivedLoaded, loadLegacyArchivedChats, botProjectId]);
 
+  // Lazily load archived containers once expanded (best-effort; errors are
+  // swallowed in the store and the subgroup shows its empty state).
   useEffect(() => {
     if (!collapsed && !archivedContainersLoaded) {
       void useArchivedContainersStore.getState().loadForWorkspace(botProjectId);
     }
   }, [collapsed, archivedContainersLoaded, botProjectId]);
 
+  // Browser bounds contract: native WebContentsViews do not track CSS width
+  // transitions, so invalidate once the nav's width transition settles.
   const navRef = useRef<HTMLElement | null>(null);
   const handleTransitionEnd = useCallback(
     (event: React.TransitionEvent<HTMLElement>): void => {
@@ -598,6 +666,8 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
 
   const handleSelectEntry = useCallback(
     (entryId: string): void => {
+      // Explicit navigation to a live entry dismisses the page-like archived
+      // viewer (programmatic activations must not).
       dismissPageLikeViewers();
       void selectWorkEntry(entryId);
     },
@@ -606,7 +676,9 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
 
   const handleRenameEntry = useCallback(
     (entryId: string, title: string | null): void => {
-      void renameWorkEntry(entryId, title).catch(() => {});
+      void renameWorkEntry(entryId, title).catch(() => {
+        // Rename failures should not break the nav.
+      });
     },
     [renameWorkEntry],
   );
@@ -620,7 +692,9 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
       return deleteWorkEntry(entryId, undefined, {
         lockAfterArchive: options.mode === 'archive',
       })
-        .catch(() => {})
+        .catch(() => {
+          // Delete failures should not break the nav.
+        })
         .finally(() => {
           setRemovingEntryIds((current) => {
             const next = new Set(current);
@@ -639,19 +713,26 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
   );
   const deleteTitle = deleteRetentionTooltip(effectiveRetentionDays);
 
+  // Bulk selection (CAN-3975): the nav keeps its own selection over its
+  // entries, with the rail's gestures, menu, confirm, and runner.
   const selectionRows = useSidebarSelectionRows();
   const [batchState, setBatchState] =
     useState<SidebarBatchRemovalUiState | null>(null);
+  // Its own key, so this nav closing never clears the main rail's dialog.
   useCurrentUiStateReporter(
     'appAdvisor.batchRemovalDialog',
     batchState === null ? null : { ...batchState },
   );
   const workEntryBulk = useSidebarWorkEntryBulk({
     enabled: true,
+    // The single-row confirm's store call, with the target's own project so
+    // a batch does not follow the active project while it runs.
     remove: (workspaceId, entryId, { mode }) =>
       deleteWorkEntry(entryId, workspaceId, {
         lockAfterArchive: mode === 'archive',
       }),
+    // Read live, so an entry removed elsewhere mid-batch is skipped, and a
+    // busy one is refused by the same rule as the single row (CAN-9781).
     getFacts: (workspaceId, entryId) => {
       if (
         !getSidebarProjectEntries(
@@ -673,6 +754,8 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
     retentionDaysFor: () => effectiveRetentionDays,
     dialogTestId: 'app-advisor-batch-removal-dialog',
     onStateChange: setBatchState,
+    // Pin from the selection menu: the single row's store call and toast.
+    // App Advisor rows offer no Mark done or notification choices.
     getEntryState: (workspaceId, entryId) => {
       const entry = getSidebarProjectEntries(
         useStandaloneChatStore.getState(),
@@ -682,7 +765,19 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
         ? undefined
         : { pinned: entry.pinned === true };
     },
-    setPinned: setDesktopWorkEntryPinned,
+    setPinned: (workspaceId, entryId, pinned) =>
+      setWorkEntryPinned(entryId, pinned, workspaceId).catch(
+        (error: unknown) => {
+          useGitHubStore
+            .getState()
+            .addToast(
+              pinned ? 'Failed to pin' : 'Failed to unpin',
+              'error',
+              undefined,
+              { caught: error },
+            );
+        },
+      ),
   });
   const bulk = useSidebarBulk({
     ...selectionRows,
@@ -725,9 +820,20 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
 
   const handleSetEntryPinned = useCallback(
     (entryId: string, pinned: boolean): void => {
-      void setDesktopWorkEntryPinned(botProjectId, entryId, pinned);
+      void setWorkEntryPinned(entryId, pinned, botProjectId).catch(
+        (error: unknown) => {
+          useGitHubStore
+            .getState()
+            .addToast(
+              pinned ? 'Failed to pin' : 'Failed to unpin',
+              'error',
+              undefined,
+              { caught: error },
+            );
+        },
+      );
     },
-    [botProjectId],
+    [setWorkEntryPinned, botProjectId],
   );
 
   const handleOpenArchivedOverview = useCallback((): void => {
@@ -742,7 +848,10 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
       collapsed={collapsed}
       onTransitionEnd={handleTransitionEnd}
     >
+      {/* Entry list + legacy archives — unmounted while collapsed (the nav
+          is zero-width; the corner overlay stays put above the top bar). */}
       {!collapsed && (
+        // Unmounted while collapsed, so a collapsed nav reports no rows.
         <SidebarSelectionRowsReporter
           listId={botProjectId}
           rows={navSelectionRows}
@@ -771,6 +880,7 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
                   rowGap="hairline"
                   itemGap="hairline"
                   canDragRow={(): boolean => true}
+                  // A drag of a selected entry carries the whole selection.
                   selectionCount={selectionBinding.selection.count}
                   isItemSelected={
                     selectionBinding.selection.active
@@ -868,6 +978,8 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
           )}
         </div>
       )}
+      {/* The bulk removal's progress and outcome, below the scrolling list so
+          it stays on screen; the queue keeps running while the nav collapses. */}
       {!collapsed && bulk.notice !== null && (
         <div
           className="flex shrink-0 flex-col px-1.5 pb-1.5 pt-2"
@@ -879,6 +991,8 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
       {!collapsed && (
         <DesktopAutoDeleteAttention attention={attention} announce={false} />
       )}
+      {/* Outside the collapsed-unmount block: results stay viewable while the
+          nav collapses. */}
       {bulk.dialog}
       {renamingEntry !== undefined && (
         <RenameDialog
@@ -890,6 +1004,8 @@ function AppAdvisorNavContent({ collapsed }: AppAdvisorNavProps): JSX.Element {
             const trimmed = value.trim();
             setRenamingEntryId(null);
             if (trimmed === renamingEntry.title) return;
+            // An emptied title clears the rename override (falls back to
+            // the chat-derived title).
             handleRenameEntry(
               renamingEntry.id,
               trimmed.length > 0 ? trimmed : null,

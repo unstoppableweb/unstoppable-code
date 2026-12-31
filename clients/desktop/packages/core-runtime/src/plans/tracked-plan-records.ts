@@ -17,6 +17,13 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { StoredPlan } from './stored-plan';
 
+/*
+ * The tracked plan record as desktop and the daemon read it: the stored plan
+ * shapes, the reader guard, the diagram normalization and the portable record.
+ * Dependency free, so the renderer, Electron main and the daemon all use the
+ * same filter.
+ */
+
 export type TrackedPlanSource =
   | 'copilot'
   | 'antigravity'
@@ -34,6 +41,7 @@ export type TrackedPlanReviewStatus = 'pending' | 'approved' | 'dismissed';
 export type PlanEditSource = 'agent' | 'pipeline';
 
 export interface TrackedPlanRevisionData {
+  /** Canonical proposal event identity, retained to reconcile projection retries. */
   proposalRequestId?: string;
   revisionNumber: number;
   content: string;
@@ -44,18 +52,32 @@ export interface TrackedPlanRevisionData {
   dismissedAt?: string;
 }
 
+/**
+ * Sync lifecycle of a tracked plan's cloud copy. Local-only metadata; not part
+ * of any shared-plan DTO.
+ */
 export type TrackedPlanShareSyncStatus =
   | 'pending'
   | 'syncing'
   | 'synced'
   | 'error';
 
+/**
+ * Link/sync metadata persisted on a local tracked plan so the local copy can
+ * link to and keep its Canopy Cloud server copy revised. Stored locally only
+ * (never sent as part of a shared-plan DTO).
+ */
 export interface TrackedPlanShareState {
+  /** Canopy Cloud server id the plan was shared to. */
   serverId: string;
+  /** Server-generated external id of the shared-plan copy. */
   remoteId: string;
   shareScope: 'private' | 'team' | 'organization';
+  /** Canopy Cloud account id that created/owns this hosted share. */
   ownerAccountId?: string;
+  /** Team target id for team-owned shares, retained for 404 recreate recovery. */
   teamId?: string;
+  /** Organization target id for organization-owned shares, retained for 404 recreate recovery. */
   organizationId?: string;
   syncStatus: TrackedPlanShareSyncStatus;
   lastSyncedAt?: string;
@@ -70,6 +92,7 @@ export interface TrackedPlanData {
   projectId: string;
   worktreeId: string;
   source: TrackedPlanSource;
+  /** Canonical chat identity for recovering implicit Cursor proposal projection. */
   proposalChatId?: string;
   title: string;
   content: string;
@@ -82,21 +105,46 @@ export interface TrackedPlanData {
   revisions: TrackedPlanRevisionData[];
   linkedExecutionIds: string[];
   hidden?: boolean;
+  /** Generated, derived diagram artifacts keyed by source revision. */
   diagrams?: PlanDiagramArtifacts;
+  /** Persistent comment threads on the plan document. */
   commentThreads?: PlanCommentThread[];
+  /** Which actor produced the latest content. */
   lastEditSource?: PlanEditSource;
+  /**
+   * Repo-relative path of the originating file for `imported`/`detected`
+   * plans. Absent for agent/pipeline plans. For `detected` plans this is half
+   * of the dedup key (`sourceRepoId` + `sourceFilePath`).
+   */
   sourceFilePath?: string;
+  /**
+   * Repo id the source file lives in (`WORKSPACE_ROOT_REPO_ID` for the
+   * workspace-root repo). Absent for agent/pipeline plans.
+   */
   sourceRepoId?: string;
+  /**
+   * Cloud share link/sync metadata. Absent until the plan is shared.
+   * Backward-compatible optional data: plan JSON files written before this
+   * field existed (and `TrackedPlansFile.version` 1) must still load.
+   */
   share?: TrackedPlanShareState;
 }
 
 export interface PlanComment {
   id: string;
   author: PlanCommentAuthorKind;
+  /** Present when `author === 'remote'`: the teammate's server identity. */
   remoteAuthor?: PlanCommentRemoteAuthor;
   body: string;
   createdAt: string;
+  /** User draft not yet submitted to the chat agent. Renderer-only. */
   staged?: boolean;
+  /**
+   * Renderer-only (CAN-393): set once a `'remote'` (teammate) comment has been
+   * handed to the chat agent, so it is counted/submitted exactly once — the
+   * remote-author analogue of clearing `staged` on the owner's own drafts.
+   * Never sent on the wire.
+   */
   submittedToChat?: boolean;
 }
 
@@ -130,6 +178,8 @@ export function isPlanCommentThreadArray(
     );
   });
 }
+
+// --- Tracked plan reader guard (moved from main's plan-persistence) ---------
 
 function isTrackedPlanReviewStatus(
   value: unknown,
@@ -258,23 +308,16 @@ export function isTrackedPlanData(value: unknown): value is TrackedPlanData {
   );
 }
 
-const PLAN_SOURCES_OUTSIDE_CHATS: ReadonlySet<string> = new Set([
-  'imported',
-  'detected',
-  'pipeline',
-]);
-
-export function wasPlanCreatedOutsideChats(
-  plan: Pick<TrackedPlanData, 'revisions'>,
-): boolean {
-  const source = plan.revisions[0]?.source;
-  return source !== undefined && PLAN_SOURCES_OUTSIDE_CHATS.has(source);
-}
-
+/** A stored plan desktop can type; any other plan is left out of reads. */
 export function toTrackedPlan(plan: StoredPlan | null): TrackedPlanData | null {
   return plan && isTrackedPlanData(plan) ? withReadableDiagrams(plan) : null;
 }
 
+/**
+ * A diagram's `generatedAt` and `error` as their readers show them: the store
+ * never checks either, so a value that isn't a string is left out rather than
+ * handed to a view as something else (CAN-4167).
+ */
 function withReadableDiagrams(plan: TrackedPlanData): TrackedPlanData {
   const diagrams = plan.diagrams;
   if (!diagrams) return plan;
@@ -308,6 +351,11 @@ export function readablePlans(plans: readonly StoredPlan[]): TrackedPlanData[] {
   });
 }
 
+/**
+ * A stored plan as the portable record. A plan that an early import build
+ * saved with a host path as its source file keeps everything but that path,
+ * which no portable record carries. Null when the plan still doesn't fit.
+ */
 export function toPlanRecord(plan: TrackedPlanData): PlanRecord | null {
   const parsed = PlanRecordSchema.safeParse(plan);
   if (parsed.success) return parsed.data;
@@ -342,6 +390,8 @@ export function reevaluateCommentAnchors(
     return threads;
   }
   return threads.map((thread) => {
+    // Unanchored (general) comments have no plan passage to match against, so
+    // they can never go outdated.
     if (thread.anchor.unanchored) {
       return thread.anchorState === 'matched'
         ? thread
@@ -357,6 +407,12 @@ export function reevaluateCommentAnchors(
   });
 }
 
+/**
+ * A plan whose content just changed, with the derived fields the plan engine
+ * does not own brought up to date: its diagrams go stale and its comment
+ * anchors are matched against the new content. The plans file's writer runs
+ * it as the engine's content hook.
+ */
 export function withContentDerivedFields(plan: StoredPlan): StoredPlan {
   return {
     ...plan,
@@ -373,6 +429,8 @@ export function withContentDerivedFields(plan: StoredPlan): StoredPlan {
       : {}),
   };
 }
+
+// --- Comment thread merges (moved from main's plan-persistence, CAN-9910) ---
 
 function isDurableComment(comment: PlanComment): boolean {
   return comment.author === 'agent' || comment.staged !== true;
@@ -406,6 +464,9 @@ function mergeCommentThread(
 
   return {
     ...incoming,
+    // Anchor matching is owned by plan persistence when content changes. A
+    // renderer save may carry an older anchorState snapshot, so preserve the
+    // latest persisted anchor fields for existing threads.
     anchor: existing.anchor,
     anchorState: existing.anchorState,
     status:
@@ -442,6 +503,15 @@ function mergeCommentThreads(
   return merged;
 }
 
+// ---------------------------------------------------------------------------
+// Remote (server) comment-thread merge (CAN-393).
+//
+// Distinct from `mergeCommentThreads` (which reconciles renderer saves): a
+// server pull must NEVER drop locally-staged drafts (which are not "durable"),
+// and the server is authoritative for thread resolution status while the local
+// side stays authoritative for anchor matching against plan content.
+// ---------------------------------------------------------------------------
+
 function toLocalComment(comment: WirePlanComment): PlanComment {
   const local: PlanComment = {
     id: comment.id,
@@ -472,6 +542,8 @@ function mergeRemoteThreadComments(
 ): PlanComment[] {
   const existingIds = new Set(existing.map((comment) => comment.id));
   const serverOnly = incoming.filter((comment) => !existingIds.has(comment.id));
+  // Keep every existing local comment (including staged drafts) and append the
+  // server-only ones (e.g. teammate replies), ordered by creation time.
   return [...existing, ...serverOnly].sort((left, right) => {
     const created = left.createdAt.localeCompare(right.createdAt);
     return created !== 0 ? created : left.id.localeCompare(right.id);
@@ -484,6 +556,8 @@ function mergeRemoteThread(
 ): PlanCommentThread {
   return {
     ...existing,
+    // Server is canonical for resolution status; local owns anchor matching, so
+    // the local anchor + anchorState are preserved verbatim.
     status: incoming.status,
     comments: mergeRemoteThreadComments(existing.comments, incoming.comments),
   };
@@ -508,6 +582,7 @@ function mergeRemoteCommentThreads(
 }
 
 const PlanCommentThreadSchema = PlanCommentThreadsSchema.element;
+/** Optional fields a bad Cloud value of is dropped, not the whole thread. */
 const OPTIONAL_ANCHOR_FIELDS: ReadonlySet<string> = new Set([
   'renderedText',
   'lineStart',
@@ -524,6 +599,7 @@ const OPTIONAL_COMMENT_FIELDS: ReadonlySet<string> = new Set([
   'submittedToChat',
 ]);
 
+/** One thread, its invalid optional fields dropped; null if still invalid. */
 function salvageCommentThread(value: unknown): PlanCommentThread | null {
   const first = PlanCommentThreadSchema.safeParse(value);
   if (first.success) return first.data;
@@ -558,10 +634,18 @@ function salvageCommentThread(value: unknown): PlanCommentThread | null {
   return second.success ? second.data : null;
 }
 
+/**
+ * A shared plan's Cloud threads (a read's or a share push's answer), each
+ * checked on its own (CAN-9910): a value the schema refuses in an optional
+ * field (e.g. `lineStart: -1`) is dropped, a thread still invalid is skipped,
+ * and a repeated id keeps its first thread. The remote merge only adds, so a
+ * skipped thread leaves the local one as it is. Null unless an array.
+ */
 function salvageCommentThreads(value: unknown): PlanCommentThread[] | null {
   if (!Array.isArray(value)) return null;
   const threads: PlanCommentThread[] = [];
   const ids = new Set<string>();
+  // The schema's own bound on threads.
   for (const entry of value.slice(0, MAX_PLAN_COMMENT_THREADS)) {
     const thread = salvageCommentThread(entry);
     if (!thread || ids.has(thread.id)) continue;
@@ -571,6 +655,14 @@ function salvageCommentThreads(value: unknown): PlanCommentThread[] | null {
   return threads;
 }
 
+/**
+ * A save's threads with the invalid optional fields of each dropped
+ * (CAN-9910): a thread stored before the daemon checked threads (e.g. a Cloud
+ * anchor with `lineStart: -1`) comes back in every renderer save, and must not
+ * fail the save of a new draft. Every thread is kept: one still invalid is
+ * sent as it is (and refused), never dropped, since a save drops what it
+ * doesn't carry.
+ */
 function normalizeCommentThreads(
   threads: readonly PlanCommentThread[],
 ): PlanCommentThread[] {

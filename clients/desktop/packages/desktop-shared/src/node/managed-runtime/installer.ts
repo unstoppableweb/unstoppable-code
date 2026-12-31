@@ -17,6 +17,11 @@ export interface ManagedRuntimeArtifact {
   executableSha256: string;
 }
 
+/**
+ * Where a runtime is downloaded from. npm tarballs are fetched with redirects
+ * refused. A GitHub release download always redirects to GitHub's release
+ * storage, so those hops are followed by hand and each one is checked.
+ */
 export type ManagedRuntimeSource = 'npm' | 'github-release';
 export type ManagedRuntimeArchiveFormat = 'tgz' | 'zip';
 
@@ -28,6 +33,8 @@ const MAX_DOWNLOAD_REDIRECTS = 3;
 const MAX_EXECUTABLE_BYTES = 600 * 1024 * 1024;
 const MAX_ZIP_ENTRIES = 64;
 
+// Apply the same portable segment rules before either install or verify uses
+// these components. Windows also treats trailing dots and device names specially.
 function isSafeRuntimePathSegment(value: string): boolean {
   return (
     /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(value) &&
@@ -48,10 +55,17 @@ export class ManagedRuntimeInstaller {
       executableName: string;
       label: string;
       archivePath?: string;
+      /** Defaults to `npm`. */
       source?: ManagedRuntimeSource;
+      /** Defaults to `tgz`. */
       archiveFormat?: ManagedRuntimeArchiveFormat;
       fetchArchive?: typeof fetch;
       allowLoopback?: boolean;
+      /**
+       * Whether this build may download a missing runtime: the host's
+       * `runtime.npm-download` disposition (desktop main's local-only policy,
+       * or the daemon's egress policy).
+       */
       allowDownload: () => boolean;
     },
   ) {
@@ -132,6 +146,8 @@ export class ManagedRuntimeInstaller {
         signal.throwIfAborted();
       }
     }
+    // A local-only build never downloads a runtime, so reconnecting can't
+    // repair a missing one; say so instead of pointing at Settings.
     if (!this.options.allowDownload()) {
       throw new Error(
         `${this.options.label} runtime isn't installed, and this build doesn't download it.`,
@@ -213,12 +229,14 @@ export class ManagedRuntimeInstaller {
         await rename(this.directory, backup);
         movedPrevious = true;
       } catch (error) {
-        if (!(
-          typeof error === 'object' &&
-          error !== null &&
-          'code' in error &&
-          error.code === 'ENOENT'
-        ))
+        if (
+          !(
+            typeof error === 'object' &&
+            error !== null &&
+            'code' in error &&
+            error.code === 'ENOENT'
+          )
+        )
           throw error;
       }
       try {
@@ -245,6 +263,10 @@ export class ManagedRuntimeInstaller {
     return this.options.archivePath ?? `package/${this.options.executableName}`;
   }
 
+  /**
+   * Whether `url` may be fetched. `start` is the pinned address; `redirect`
+   * is a hop a GitHub release download was sent to.
+   */
   private isTrustedDownload(url: URL, hop: 'start' | 'redirect'): boolean {
     if (url.username || url.password) return false;
     if (
@@ -301,6 +323,8 @@ export class ManagedRuntimeInstaller {
       input: createReadStream(archive, { signal }),
       strict: true,
       async onEntry(entry): Promise<void> {
+        // Extract exactly one regular file to a host-selected destination;
+        // archive paths, links, metadata files and npm scripts never execute.
         if (entry.path !== archiveName) return;
         if (
           extracted ||
@@ -333,6 +357,11 @@ export class ManagedRuntimeInstaller {
       throw new Error(`${label} archive did not contain its executable.`);
   }
 
+  /**
+   * The zip counterpart of the tar path: read the whole central directory,
+   * then extract the one regular file named `archiveEntryName`. Nothing else
+   * in the archive is written.
+   */
   private async extractZipExecutable(
     archive: string,
     native: string,
@@ -382,6 +411,7 @@ export class ManagedRuntimeInstaller {
         !entry ||
         entry.fileName.endsWith('/') ||
         entry.uncompressedSize > MAX_EXECUTABLE_BYTES ||
+        // A Unix-made entry must be a regular file; links are refused.
         (entry.versionMadeBy >> 8 === 3 &&
           ((entry.externalFileAttributes >>> 16) & 0o170000) !== 0 &&
           ((entry.externalFileAttributes >>> 16) & 0o170000) !== 0o100000)

@@ -1,8 +1,4 @@
-import {
-  isIssueTrackerConnection,
-  type CanopyJsonValue,
-  type IssueTrackerConnection,
-} from '@canopy/protocol/canopy-core';
+import type { CanopyJsonValue } from '@canopy/protocol/canopy-core';
 import { PROJECT_COLORS } from '@canopy/protocol/project-colors';
 import {
   isProjectStartPage,
@@ -31,34 +27,60 @@ import type {
   W5WorkspaceManifestEditor,
 } from './ports';
 
+/** The caller of a metadata update, recorded in workspace CRUD telemetry. */
 export type WorkspaceMetadataSource =
   | 'desktop_canopy_client'
   | 'desktop_set_start_page'
   | 'portal'
   | 'projects_save';
 
+/**
+ * A start page change. `set` stores a local override (`null` explicitly
+ * disables the project's start page); `inherit` removes the local override so
+ * the project falls back to its source configuration.
+ */
 export type WorkspaceStartPageChange =
   | { kind: 'set'; startPage: ProjectStartPage | null }
   | { kind: 'inherit' };
 
+/**
+ * The typed fields of `core.workspace.update` (CAN-3799). Each present field
+ * replaces one persisted field; an absent field is unchanged.
+ */
 export interface WorkspaceMetadataPatch<Section extends string = string> {
+  /** At most 256 characters, trimmed, for a code project. */
   name?: string;
+  /** One of the project palette colors for a code project. */
   color?: string;
+  /** Pin within the top-level Projects section; persisted only when true. */
   pinned?: boolean;
+  /** Sidebar group collapse; a view preference, recorded without telemetry. */
   collapsed?: boolean;
+  /** Ordering mode for this workspace's child rows. */
   itemSortMode?: W5SidebarSortMode;
+  /** Empty clears the order. Never persisted for Cowork workspaces. */
   activitySectionOrder?: readonly Section[];
   alwaysShow?: boolean;
+  /** Refused for Cowork workspaces, whose start page is a Cowork setting. */
   startPage?: WorkspaceStartPageChange;
-  issueTracker?: IssueTrackerConnection | null;
 }
 
+/**
+ * A validated patch. An unrecognized start page kind changes no field but
+ * still counts as a manifest edit; it keeps nothing of the caller's object, so
+ * a keyed retry's fingerprint ignores it.
+ */
 export interface CanonicalWorkspaceMetadataPatch<
   Section extends string = string,
 > extends Omit<WorkspaceMetadataPatch<Section>, 'startPage'> {
   startPage?: WorkspaceStartPageChange | { kind: 'unrecognized' };
 }
 
+/**
+ * Where each typed field persists (CAN-3799 field ownership): the index entry
+ * or the workspace manifest. An update writes only the files its fields live
+ * in, so it never rewrites another workspace or a worktree list (F12).
+ */
 const INDEX_FIELDS = [
   'name',
   'color',
@@ -70,7 +92,6 @@ const MANIFEST_FIELDS = [
   'itemSortMode',
   'alwaysShow',
   'startPage',
-  'issueTracker',
 ] as const satisfies ReadonlyArray<keyof WorkspaceMetadataPatch>;
 
 export interface WorkspaceMetadataUpdateRequest<
@@ -79,23 +100,41 @@ export interface WorkspaceMetadataUpdateRequest<
   workspaceId: string;
   patch: WorkspaceMetadataPatch<Section>;
   source: WorkspaceMetadataSource;
+  /** Revision of this workspace (index entry plus manifest). */
   expectedRevision?: number;
+  /**
+   * A Cowork save's precondition (CAN-10226): the index row and the manifest
+   * must both be Cowork, or the update is `not-found` before any write.
+   */
   requireKind?: 'cowork';
 }
 
 export interface WorkspaceMetadataUpdateOutcome {
   workspaceId: string;
+  /** Whether the workspace's index entry was rewritten. */
   indexWritten: boolean;
+  /** Whether the workspace's `workspace.json` was rewritten. */
   manifestWritten: boolean;
+  /**
+   * Version 2 only: the workspace as the decision left it, from a host's
+   * `decidedWorkspace`; a decoded receipt carries it as stored. Version 1
+   * outcomes have none.
+   */
   workspace?: unknown;
 }
 
 export interface WorkspaceMoveRequest {
+  /**
+   * The workspaces the caller shows, in any order. Only their slots move;
+   * every other entry, including ones added since the caller read, keeps its
+   * place.
+   */
   visibleWorkspaceIds: readonly string[];
   activeWorkspaceId: string;
   overWorkspaceId: string;
 }
 
+/** The compatibility save replaces only the slots of the named workspaces. */
 export type WorkspaceReorderRequest = W5BoundaryOptions &
   (
     | WorkspaceMoveRequest
@@ -106,6 +145,7 @@ export type WorkspaceReorderRequest = W5BoundaryOptions &
   );
 
 export interface WorkspaceReorderOutcome {
+  /** The readable workspace ids in their new order. */
   workspaceIds: string[];
 }
 
@@ -116,6 +156,7 @@ export type WorkspaceMetadataRefusal =
   | 'index-unavailable'
   | 'configuration-unavailable';
 
+/** The update or reorder was refused before anything was written. */
 export class WorkspaceMetadataRefusedError extends Error {
   constructor(
     readonly reason: WorkspaceMetadataRefusal,
@@ -126,10 +167,12 @@ export class WorkspaceMetadataRefusedError extends Error {
   }
 }
 
+/** The fixed receipt caller sources. */
 export type WorkspaceMetadataCommandSource =
   | 'workspace-metadata'
   | 'workspace-reorder';
 
+/** A staged update, for the host's post-commit effects. */
 export interface StagedWorkspaceMetadataUpdate<Section extends string> {
   workspaceId: string;
   source: WorkspaceMetadataSource;
@@ -143,14 +186,25 @@ export interface WorkspaceMetadataCommandHost<
   manifest: W5WorkspaceManifestEditor;
   storage: W5WorkspaceCommandStorage;
   isActivitySectionId: (value: string) => value is Section;
+  /** Orders a writing update among the host's other workspace mutations. */
   serializeUpdate: <T>(work: () => Promise<T>) => Promise<T>;
   updateOutcome: W5OutcomeParser<WorkspaceMetadataUpdateOutcome>;
   reorderOutcome: W5OutcomeParser<WorkspaceReorderOutcome>;
+  /** Inside the decision's scope, after a writing update staged its files. */
   afterUpdateStaged: (
     update: StagedWorkspaceMetadataUpdate<Section>,
   ) => Promise<void>;
+  /** After an update's decision, outside its scope. */
   afterUpdate: (outcome: WorkspaceMetadataUpdateOutcome) => Promise<void>;
+  /** Inside the decision's scope, after a drag move staged the index. */
   afterMoveStaged: () => Promise<void>;
+  /**
+   * Inside the decision's scope, after staging and before the outcome is
+   * saved: the workspace as this decision leaves it, saved as the outcome's
+   * `workspace` (version 2), so a replay answers what the first response
+   * did. A refusal it throws comes before the decision. Absent, outcomes
+   * keep version 1.
+   */
   decidedWorkspace?: (workspaceId: string) => Promise<CanopyJsonValue>;
 }
 
@@ -166,6 +220,7 @@ const INDEX_UNAVAILABLE_MESSAGE =
 const REORDER_INDEX_UNAVAILABLE_MESSAGE =
   "Couldn't reorder projects because the project list couldn't be read. Try again.";
 
+/** An unreadable index's refusal, naming its capture class when known. */
 function indexUnavailable(
   snapshot: WorkspaceIndexSnapshot,
   fallback = INDEX_UNAVAILABLE_MESSAGE,
@@ -208,6 +263,7 @@ function canonicalStartPage(
   return { kind: 'set', startPage: change.startPage };
 }
 
+/** The manifest fields a patch replaces; `inherit` removes the start page. */
 function manifestChange(
   patch: CanonicalWorkspaceMetadataPatch,
 ): W5WorkspaceManifestChange {
@@ -218,13 +274,16 @@ function manifestChange(
   const startPage = patch.startPage;
   if (startPage?.kind === 'set') change.startPage = startPage.startPage;
   if (startPage?.kind === 'inherit') change.startPage = undefined;
-  if (patch.issueTracker !== undefined)
-    change.issueTracker = patch.issueTracker ?? undefined;
   return change;
 }
 
+/** A code project's name bound (#13245); a Cowork name is unbounded. */
 const CODE_PROJECT_NAME_MAX_LENGTH = 256;
 
+/**
+ * A code project's name and color rules. A Cowork project keeps any name and
+ * color string its settings save always stored, `""` included (CAN-10226).
+ */
 function admitCodeProjectPresentation(
   patch: CanonicalWorkspaceMetadataPatch,
 ): void {
@@ -244,6 +303,21 @@ function admitCodeProjectPresentation(
   }
 }
 
+/**
+ * `core.workspace.update` and `core.workspace.reorder` (CAN-3807) over the
+ * host's index repository and manifest editor.
+ *
+ * An update writes only the persisted fields the patch names: the index entry
+ * keeps its unknown fields and every other entry stays as it is; the manifest
+ * is edited in its write queue from a fresh read. Admission (validation, the
+ * workspace's index entry, Cowork restrictions, an existing manifest) runs
+ * before anything is written, and a manifest field is written before an index
+ * field, so an unreadable manifest also leaves the index untouched. A move is
+ * applied to the latest index inside its write queue: only the visible slots
+ * change, and every entry is renumbered to its position. The files, an
+ * optional revision and a keyed change's receipt and outcome commit as one
+ * decision (CAN-4393).
+ */
 export function createWorkspaceMetadataCommands<Section extends string>(
   host: WorkspaceMetadataCommandHost<Section>,
 ): WorkspaceMetadataCommands<Section> {
@@ -266,6 +340,11 @@ export function createWorkspaceMetadataCommands<Section extends string>(
     );
   }
 
+  /**
+   * Validates a caller-supplied patch (IPC and Portal payloads are untyped at
+   * runtime) and returns its canonical form: only the typed fields, with the
+   * name trimmed. A keyed retry is fingerprinted on this form.
+   */
   function validatePatch(patch: WorkspaceMetadataPatch<Section>): Patch {
     const name = patch.name?.trim();
     if (name !== undefined && name.length === 0) {
@@ -296,14 +375,6 @@ export function createWorkspaceMetadataCommands<Section extends string>(
       throw invalid('Invalid Always show setting.');
     }
     const startPage = canonicalStartPage(patch.startPage);
-    const { issueTracker } = patch;
-    if (
-      issueTracker !== undefined &&
-      issueTracker !== null &&
-      !isIssueTrackerConnection(issueTracker)
-    ) {
-      throw invalid('Invalid issue tracker.');
-    }
     return {
       name,
       color,
@@ -313,7 +384,6 @@ export function createWorkspaceMetadataCommands<Section extends string>(
       activitySectionOrder: patch.activitySectionOrder,
       alwaysShow,
       startPage,
-      issueTracker,
     };
   }
 
@@ -323,6 +393,7 @@ export function createWorkspaceMetadataCommands<Section extends string>(
     if (patch.color !== undefined) next.color = patch.color;
     if (patch.collapsed !== undefined) next.collapsed = patch.collapsed;
     if (patch.pinned === true) next.pinned = true;
+    // An unpinned workspace carries no `pinned` key, as every desktop write.
     if (patch.pinned === false) delete next.pinned;
     if (patch.activitySectionOrder !== undefined && entry.type !== 'cowork') {
       next.activitySectionOrder =
@@ -333,6 +404,7 @@ export function createWorkspaceMetadataCommands<Section extends string>(
     return next;
   }
 
+  /** Admits and writes one validated update. */
   async function writeWorkspaceMetadata(
     request: {
       workspaceId: string;
@@ -342,6 +414,7 @@ export function createWorkspaceMetadataCommands<Section extends string>(
       requireKind: 'cowork' | undefined;
     },
     options: W5CommitOptions,
+    /** Records the outcome in the decision; called inside the commit scope. */
     save: (
       outcome: WorkspaceMetadataUpdateOutcome,
     ) => WorkspaceMetadataUpdateOutcome,
@@ -379,11 +452,15 @@ export function createWorkspaceMetadataCommands<Section extends string>(
       });
     }
 
+    // Both namespaces before the manifest write, so a refused index leaves the
+    // manifest unchanged.
     const storage = [
       ...(writesIndex ? [host.storage.index] : []),
       ...(writesManifest ? [host.storage.manifest] : []),
     ];
     async function stageWorkspaceMetadata(): Promise<WorkspaceMetadataUpdateOutcome> {
+      // A keyed attempt refuses a stale revision before its decision, so the
+      // key is released for a retry.
       await host.checkExpectedRevision(resource, expectedRevision);
       const indexRepository = host.index();
       const snapshot = await indexRepository.read();
@@ -402,20 +479,17 @@ export function createWorkspaceMetadataCommands<Section extends string>(
       }
       if (entry.type !== 'cowork') admitCodeProjectPresentation(patch);
 
+      // A required kind reads the manifest's type even when no manifest field
+      // changes; such an edit writes nothing.
       if (writesManifest || requireKind !== undefined) {
+        // A missing manifest would be read as the default configuration, of
+        // another workspace type; never create one from a metadata edit.
         if ((await host.manifest.readAuthority(workspaceId)) === 'absent')
           throw configurationUnavailable();
         const edit = await host.manifest.edit(workspaceId, (view, read) => {
           if (read.authority === 'absent') throw configurationUnavailable();
           if (requireKind !== undefined && view.type !== requireKind)
             throw notFound(workspaceId);
-          if (
-            patch.issueTracker !== undefined &&
-            view.owner?.type === 'organization'
-          )
-            throw invalid(
-              "An organization's project uses the issue tracker its organization chose.",
-            );
           return writesManifest
             ? { result: undefined, change: manifestChange(patch) }
             : { result: undefined };
@@ -426,11 +500,13 @@ export function createWorkspaceMetadataCommands<Section extends string>(
 
       if (writesIndex) {
         await indexRepository.update((latest) => {
+          // Unreadable since the read above: no entries prove no deletion.
           if (latest.authority === 'unreadable') throw indexUnavailable(latest);
           const current = latest.entries;
           const target = current.find(
             (candidate) => candidate.id === workspaceId,
           );
+          // Deleted since the read above.
           if (!target) throw notFound(workspaceId);
           return {
             result: undefined,
@@ -467,6 +543,7 @@ export function createWorkspaceMetadataCommands<Section extends string>(
     return run(
       {
         operation: 'core.workspace.update',
+        // Fixed: `request.source` is fingerprinted and drives telemetry only.
         source: 'workspace-metadata',
         idempotencyKey,
         parameters: () => ({
@@ -496,6 +573,7 @@ export function createWorkspaceMetadataCommands<Section extends string>(
     );
   }
 
+  /** The compatibility save: the named workspaces take each other's slots. */
   function reorderNamedSlots(
     workspaceOrder: readonly string[],
   ): Promise<WorkspaceReorderOutcome> {
@@ -521,6 +599,7 @@ export function createWorkspaceMetadataCommands<Section extends string>(
     });
   }
 
+  /** A drag move of one visible workspace onto another's slot. */
   async function moveVisibleSlot(
     request: WorkspaceMoveRequest,
   ): Promise<WorkspaceReorderOutcome> {

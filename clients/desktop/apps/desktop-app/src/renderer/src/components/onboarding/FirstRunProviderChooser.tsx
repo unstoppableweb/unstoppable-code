@@ -42,6 +42,11 @@ const SIGN_IN_PROVIDER_NAMES: Readonly<Record<DesktopSignInProvider, string>> =
     codex: 'Codex',
   };
 
+/**
+ * A Claude or Codex row as first run reads it: not having the provider is a
+ * normal choice, so a signed-out row is a grey line saying what connecting
+ * gets, never an error.
+ */
 function signInPresentation(
   source: DesktopSignInProvider,
   signIn: DesktopProviderSignIn,
@@ -53,6 +58,10 @@ function signInPresentation(
   } else if (status.authenticated) {
     description = signedInProviderLine(status, signIn.detail);
   } else {
+    // Main reports a plain sign-out with a generic "is not authenticated"
+    // error, so only a failed check shows the provider's own message. A
+    // failed check never shows the description: it is not evidence that the
+    // user has no subscription.
     description = (
       <span className="fg-secondary">
         {status.probeFailed === true
@@ -84,14 +93,33 @@ const OLLAMA_PRESENTATION: ProviderChoicePresentation = {
 export interface FirstRunProviderChooserProps {
   readonly title?: ReactNode;
   readonly intro?: ReactNode;
+  /**
+   * Offer a local Ollama row (Set up opens Settings › Ollama). `'ready'`
+   * when Ollama already has a model this app can select.
+   */
   readonly ollama?: 'ready' | 'not-connected';
+  /** Sources set up in Settings, under the rows. */
   readonly moreProviders?: ReactNode;
+  /** A quiet way elsewhere, under the rows. */
   readonly link?: ReactNode;
+  /** Move focus to the list when it mounts (it replaced a focused composer). */
   readonly focusOnMount?: boolean;
+  /** The billing setup gate surface this list stands in for, for analytics. */
   readonly gateSurface?: BillingSetupGateSurface;
   readonly dataTestId?: string;
 }
 
+/**
+ * "Let's get started"'s provider rows on the shared billing setup panel:
+ * Claude, Codex, the AI gateway, then the account row. The billing setup
+ * gate renders the same rows, adding Ollama and the providers set up in
+ * Settings. Claude and Codex sign in through their command-line tools
+ * (`useDesktopProviderSignIn`). The gateway is a row whether or not it is set
+ * up: before setup it offers Connect and the common gateways' marks, after it
+ * shows its name, model count and Change. The configured gateway and the
+ * account row (its sign-in and purchase hand-off) are still the desktop's own
+ * through `renderRow`.
+ */
 export function FirstRunProviderChooser({
   title,
   intro,
@@ -149,6 +177,8 @@ export function FirstRunProviderChooser({
             },
           ]
         : []),
+      // The billing setup gate's local Ollama row: Set up opens Settings ›
+      // Ollama until a selectable model is installed.
       ...(ollama !== undefined
         ? [
             {
@@ -163,6 +193,7 @@ export function FirstRunProviderChooser({
           ]
         : []),
       {
+        // The account row reads its own balance; the chooser only places it.
         source: 'credits',
         balance: 'unknown',
         runsTargetModel: false,
@@ -221,6 +252,8 @@ export function FirstRunProviderChooser({
                   data-testid={`auth-panel-${row.source}-connect`}
                   size="compact"
                 >
+                  {/* Connect while the read runs too, like the account row
+                      beside it. */}
                   {status?.authenticated === true
                     ? 'Change account'
                     : 'Connect'}
@@ -262,6 +295,8 @@ export function FirstRunProviderChooser({
             case 'claude':
             case 'codex': {
               const { status, refreshKey, signInModal } = signIns[row.source];
+              // What carries over from the provider's own setup is detail
+              // under the row, so the row keeps one subtitle line.
               return (
                 <>
                   <ProviderCarryoverNote
@@ -274,6 +309,8 @@ export function FirstRunProviderChooser({
               );
             }
             case 'gateway':
+              // Before setup the gateway row names the common gateways by
+              // their marks; picking one opens setup at its key step.
               return summary === null ? (
                 <GatewayPresetMarks
                   onPick={(presetId) => {
@@ -290,6 +327,8 @@ export function FirstRunProviderChooser({
               return null;
           }
         }}
+        // The configured gateway and the account row are the desktop's own;
+        // see the PR's renderRow list.
         renderRow={(row) => {
           switch (row.source) {
             case 'gateway':

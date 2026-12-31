@@ -18,6 +18,7 @@ interface Snapshot {
   offset: number;
   expiresAt: number;
   revision: string;
+  /** The first page's leading ids: later pages keep this order. */
   leadingIds: readonly string[];
 }
 interface PageOptions {
@@ -26,6 +27,12 @@ interface PageOptions {
   pageSize: number;
   order: 'asc' | 'desc';
   freezeMatches?: boolean;
+  /**
+   * Ids listed first, in this order, before the sorted rest (a Bot's pinned
+   * projects, BOTS-05 P3). Read on the first page only: a continuation keeps
+   * the first page's order, so a change to them mid-listing neither repeats
+   * nor skips a row.
+   */
   leadingIds?: readonly string[];
 }
 
@@ -35,6 +42,7 @@ function signature(items: SnapshotItem[], total: number): string {
     .digest('hex');
 }
 
+/** Metadata-only snapshots. Runtime fields are never stored in a cursor. */
 export class DiscoveryCursorStore {
   private readonly handles = new Map<string, Snapshot>();
   constructor(private readonly now: () => number = Date.now) {}

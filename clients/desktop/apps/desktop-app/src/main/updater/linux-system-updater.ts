@@ -28,6 +28,7 @@ const DESKTOP_SESSION_VARIABLES = [
 ];
 
 function desktopSessionEnvironment(): NodeJS.ProcessEnv {
+  // Only pass the desktop session variables, not the app's runtime environment.
   const env: NodeJS.ProcessEnv = { PATH: '/usr/sbin:/usr/bin:/sbin:/bin' };
   for (const name of DESKTOP_SESSION_VARIABLES) {
     const value = process.env[name];
@@ -50,6 +51,8 @@ export async function availableSystemUpdater(confirmedPacman?: {
     if (hostPlatformOperatingSystem() !== 'linux') return null;
     const { apt, pacman } = linuxUpdateCopy(BRAND, getCanopyReleaseFlavor());
     if (!apt && !pacman) return null;
+    // A confirmed install may still report Pamac during a database gap.
+    // The launch path does not pass confirmation: it rechecks eligibility.
     const kind = confirmedPacman
       ? 'pacman'
       : (await detectLinuxInstallSource()).kind;
@@ -69,6 +72,7 @@ export async function availableSystemUpdater(confirmedPacman?: {
   }
 }
 
+/** "Opened" means the process started, not that its GTK window connected. */
 export async function openLinuxSystemUpdater(): Promise<{ opened: boolean }> {
   const updater = await availableSystemUpdater();
   if (updater === null) return { opened: false };

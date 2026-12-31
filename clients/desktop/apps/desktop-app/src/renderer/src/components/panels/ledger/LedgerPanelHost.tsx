@@ -27,6 +27,7 @@ import { useLedgerRootChats } from '@/lib/ledger/use-ledger-root-chats';
 import { useLedgerScopeNames } from '@/lib/ledger/use-ledger-scope-names';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 
+/** Reports an open Feed panel to App Advisor (see `ledgerPanelUiState`). */
 function LedgerPanelUiStateReporter({
   store,
   workStore,
@@ -39,16 +40,19 @@ function LedgerPanelUiStateReporter({
   worktreeId: string;
 }): null {
   const work = workStore(
-    useShallow((state): LedgerPanelWorkUiState => ({
-      statusFilter: state.statusFilter,
-      openIds: state.openIds,
-      rowCount: state.work.rows.length,
-      closePending: state.closeIntent !== null,
-    })),
+    useShallow(
+      (state): LedgerPanelWorkUiState => ({
+        statusFilter: state.statusFilter,
+        openIds: state.openIds,
+        rowCount: state.work.rows.length,
+        closePending: state.closeIntent !== null,
+      }),
+    ),
   );
   const value = store(
-    useShallow((state): AppAdvisorJson =>
-      ledgerPanelUiState(state, projectId, worktreeId, work),
+    useShallow(
+      (state): AppAdvisorJson =>
+        ledgerPanelUiState(state, projectId, worktreeId, work),
     ),
   );
   useCurrentUiStateReporter(`ledger.panel.${projectId}/${worktreeId}`, value);
@@ -60,6 +64,12 @@ export interface LedgerPanelHostProps {
   worktreeId: string;
 }
 
+/**
+ * The desktop Feed panel (panel kind `ledger`) for one work scope: the shared
+ * Needs you, Operations and Activity sections over the IPC clients, the
+ * desktop navigator and live chat state. With `canopy-ledger-enabled` off it
+ * reads nothing and says so; a layout that kept the panel still opens.
+ */
 export function LedgerPanelHost({
   projectId,
   worktreeId,

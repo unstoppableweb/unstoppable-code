@@ -12,8 +12,27 @@ import { isSyntacticallyValidModelId } from '@canopy/protocol/models';
 import { CanopyOperationError } from '../../runtime/errors';
 import { damagedCopiesOf, pruneDamagedCopies } from '../damaged-copies';
 
+// ---------------------------------------------------------------------------
+// The one writer of `<data>/model-harness-overrides.json` (CAN-9905), served
+// by the core daemon through `core.model.harnessAssignments.{set,reset}`.
+//
+// The store keeps the file format the desktop store has always written
+// (`{ version: 1, overrides }`, keys sorted, two-space JSON, owner-only
+// permissions) and checks entries only for shape: a model id mapped to a
+// known harness. The assignment policy, which needs the live model catalog,
+// stays with the caller.
+//
+// Every replace is a compare-and-swap on the SHA-256 of the file's bytes,
+// read again under this process's write queue right before the write. So a
+// write from another process (the desktop CLI keeps its own direct writer)
+// is never overwritten unseen: the caller gets `conflict`, reads again and
+// recomputes. A damaged file is set aside (`.corrupt-<stamp>.bak`, newest
+// copies kept) only by a replace that saw it; `get` never writes.
+// ---------------------------------------------------------------------------
+
 export const MODEL_HARNESS_OVERRIDES_FILE_NAME = 'model-harness-overrides.json';
 
+/** The errno codes a refusal may report; any other code is `UNKNOWN`. */
 const REPORTED_ERROR_CODES = new Set([
   'EACCES',
   'EPERM',
@@ -40,6 +59,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function errorCode(error: unknown): string | undefined {
+  // Not `instanceof Error`: fs errors can come from another realm.
   const code = isRecord(error) ? error.code : undefined;
   return typeof code === 'string' ? code : undefined;
 }
@@ -51,6 +71,7 @@ function reportedErrorCode(error: unknown): string {
     : 'UNKNOWN';
 }
 
+/** The file could not be read or a damaged file could not be set aside. */
 export class ModelHarnessOverridesFileUnreadableError extends Error {
   constructor(
     readonly code: string,
@@ -67,6 +88,7 @@ export class ModelHarnessOverridesFileUnreadableError extends Error {
   }
 }
 
+/** The file is from a newer app version; it is never written over. */
 export class ModelHarnessOverridesFileNewerError extends Error {
   constructor(readonly version: number) {
     super(
@@ -76,6 +98,7 @@ export class ModelHarnessOverridesFileNewerError extends Error {
   }
 }
 
+/** The file changed since the caller read it. */
 export class ModelHarnessOverridesFileConflictError extends Error {
   constructor() {
     super(
@@ -89,6 +112,7 @@ function isHarness(value: unknown): value is CoreModelHarness {
   return CoreModelHarnessSchema.safeParse(value).success;
 }
 
+/** The document bytes, as the desktop store has always written them. */
 export function serializeModelHarnessOverrides(
   overrides: Readonly<Record<string, CoreModelHarness>>,
 ): string {
@@ -121,6 +145,7 @@ type FileState =
   | { kind: 'damaged'; hash: string }
   | { kind: 'newer'; version: number };
 
+/** Reads the file without writing anything. */
 export async function readModelHarnessOverridesFile(
   filePath: string,
 ): Promise<FileState> {
@@ -168,10 +193,12 @@ export async function readModelHarnessOverridesFile(
   return { kind: 'ok', hash, overrides, cleanup };
 }
 
+/** The host platform's folder flush (`@canopy/core-platform/directory-flush`). */
 export interface ModelHarnessOverridesDiskPlatform {
   flushDirectory(directory: string): Promise<unknown>;
 }
 
+/** Windows refuses a rename while another process briefly holds the file. */
 const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const RENAME_ATTEMPTS = 5;
 
@@ -219,6 +246,7 @@ export function createModelHarnessOverrideFileStore(options: {
     return result;
   };
 
+  /** Sets a damaged file aside, keeping the newest damaged copies. */
   const setAside = async (): Promise<void> => {
     try {
       const stamp = now().toISOString().replace(/[:.]/g, '-');
@@ -234,6 +262,7 @@ export function createModelHarnessOverrideFileStore(options: {
     }
   };
 
+  /** A synced temporary file renamed over the file, then the folder flushed. */
   const writeAtomically = async (text: string): Promise<void> => {
     const directory = dirname(filePath);
     try {
@@ -265,6 +294,8 @@ export function createModelHarnessOverrideFileStore(options: {
   };
 
   return {
+    // Reads wait behind this process's pending writes, so a read never sees
+    // the file from before a replace the caller already gave up on.
     get: () =>
       serialized(async (): Promise<CoreModelHarnessOverridesGetResult> => {
         const state = await readModelHarnessOverridesFile(filePath);
@@ -277,6 +308,7 @@ export function createModelHarnessOverrideFileStore(options: {
               cleanup: false,
             };
           case 'damaged':
+            // Reads as no overrides; the next replace sets the file aside.
             return {
               state: 'ok',
               hash: state.hash,
@@ -310,6 +342,7 @@ export function createModelHarnessOverrideFileStore(options: {
   };
 }
 
+/** The overrides store's refusals as the operation errors both modules use. */
 export function asOperationError(error: unknown): unknown {
   if (error instanceof ModelHarnessOverridesFileConflictError)
     return new CanopyOperationError({

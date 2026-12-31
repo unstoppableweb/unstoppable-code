@@ -1,23 +1,22 @@
+/** Captured, checkpointed child ownership. This never publishes parent rows. */
 import { createHash } from 'node:crypto';
+import { copyFile, mkdir, open, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import type {
   TranscriptStreamRegistration,
-  TranscriptStreamDescriptor,
   TranscriptTarget,
 } from '@canopy/protocol/canopy-core';
 import {
   type ChatTranscriptLog,
   TranscriptStreamStore,
 } from '../chat-transcript-log';
-import type { DelegationRun } from '../chat-delegation-log';
 import type { CreatedArtifacts } from '../chat-transcript-artifacts';
 import {
   delegationStreamKey,
   delegationTranscriptPaths,
 } from '../transcript-stream-paths';
 import { isErrnoException } from '../../../type-guards';
-import { copyFile, mkdir, open, readFile } from '../confined-fs';
 import { fsyncDirectory } from '../directory-sync';
 import {
   encodeStreamCatalog,
@@ -63,10 +62,10 @@ export class StreamClosureCopyRefusalError extends Error {
   }
 }
 
+/** Includes cards stored in block pages; an unknown card is not a registration. */
 export async function keptStreamTargets(
   log: ChatTranscriptLog,
   parent: StreamCopyParent,
-  legacyRuns?: Map<string, DelegationRun>,
 ): Promise<ChildTarget[]> {
   const targets = new Map<string, ChildTarget>();
   for await (const row of parent.rows()) {
@@ -74,27 +73,23 @@ export async function keptStreamTargets(
       ? await log.artifacts.expandBlocks(parent.sourceChatId, row)
       : row;
     for (const block of logical.blocks)
-      if (block.type === 'delegated_agent_call') {
-        const { delegationId, runGeneration } = block;
-        if (block.transcriptStore === 'chat-log-v1')
-          legacyRuns?.set(JSON.stringify([delegationId, runGeneration]), {
-            delegationId,
-            runGeneration,
-          });
-        if (block.transcriptStore === 'chat-stream-v2') {
-          const target: ChildTarget = {
-            kind: 'delegation',
-            chatId: parent.sourceChatId,
-            delegationId,
-            runGeneration,
-          };
-          targets.set(delegationStreamKey(target), target);
-        }
+      if (
+        block.type === 'delegated_agent_call' &&
+        block.transcriptStore === 'chat-stream-v2'
+      ) {
+        const target: ChildTarget = {
+          kind: 'delegation',
+          chatId: parent.sourceChatId,
+          delegationId: block.delegationId,
+          runGeneration: block.runGeneration,
+        };
+        targets.set(delegationStreamKey(target), target);
       }
   }
   return Array.from(targets.values());
 }
 
+/** Read-only selection: unrelated parents and already-dangling cards are ignored. */
 export async function selectStreamClosure(
   root: string,
   log: ChatTranscriptLog,
@@ -136,14 +131,11 @@ async function optionalSnapshot(path: string): Promise<Buffer | undefined> {
   }
 }
 
+/** copyChats hashes captured stream coordinates, never scope-local replay authority. */
 export async function capturedStreamIdentity(
   root: string,
   log: ChatTranscriptLog,
   parents: readonly StreamCopyParent[],
-  onStream?: (
-    targetChatId: string,
-    descriptor: TranscriptStreamDescriptor,
-  ) => void,
 ): Promise<unknown[]> {
   const catalog = await loadStreamCatalog(root);
   const identities: unknown[] = [];
@@ -165,7 +157,6 @@ export async function capturedStreamIdentity(
       const snapshot = await optionalSnapshot(
         paths.file(entry.streamKey, 'active.json'),
       );
-      onStream?.(parent.targetChatId, descriptor);
       identities.push([
         parent.targetChatId,
         entry.target,
@@ -180,6 +171,7 @@ export async function capturedStreamIdentity(
   return identities;
 }
 
+/** File bytes are unchanged; only metadata passes through the existing codecs. */
 async function copyStreamFile(
   source: string,
   destination: string,
@@ -195,6 +187,12 @@ async function copyStreamFile(
   await publishStagedStreamMetadata(staged, destination);
 }
 
+/**
+ * Pin -> validate -> every artifact -> files -> registry -> catalog -> release.
+ * The returned synchronous check must be chained into the row WAL's beforePublish.
+ * Failure deliberately leaves stream orphans for recovered-index pruning, never
+ * attempts cleanup against a possibly published row transaction.
+ */
 export async function copyStreamClosure(options: {
   sourceRoot: string;
   destinationRoot: string;
@@ -236,6 +234,9 @@ export async function copyStreamClosure(options: {
         );
       leases.set(parent.sourceChatId, lease);
     }
+    // A sealed stream authenticates its scope id, so a copy never leaves its
+    // scope or crosses between sealed and plaintext storage. Within one, a
+    // sealed log and open snapshot are resealed for their new stream.
     const sourceSealing = streamMetadataSealing(sourceRoot);
     const destinationSealing = streamMetadataSealing(destinationRoot);
     const sealed = sourceSealing.sealed || destinationSealing.sealed;
@@ -265,6 +266,7 @@ export async function copyStreamClosure(options: {
           undefined,
           { readOnly: true, childMode: true, sealing: sourceSealing },
         );
+        // Validate the open snapshot as well as the committed log before staging.
         await child.activeMessages(entry.streamKey);
         streams.push({ selection, entry, descriptor, child });
       }
@@ -289,6 +291,7 @@ export async function copyStreamClosure(options: {
         else await source.artifacts.verify(parent.sourceChatId, reference);
       }
     };
+    // First prove known closure, then copy it; no metadata before every artifact.
     for (const copy of [false, true]) {
       for (const { parent } of selected)
         for await (const row of parent.rows()) {
@@ -305,6 +308,7 @@ export async function copyStreamClosure(options: {
           await visit(parent, row, copy);
         for (const row of await child.activeMessages(entry.streamKey))
           await visit(parent, row, copy);
+        // Both canonical card reference fields are enumerated by the shared helper.
         for (const reference of streamDescriptorAnswerReferences(descriptor)) {
           if (copy)
             await source.artifacts.copyToChat(
@@ -423,6 +427,8 @@ export async function copyStreamClosure(options: {
         registrySha256: createHash('sha256').update(bytes).digest('hex'),
       };
     }
+    // Persist every new owner/stream directory entry before the catalog can
+    // name it. A crash at catalog publication must leave a complete orphan.
     await fsyncDirectory(join(destinationRoot, 'delegations'));
     await fsyncDirectory(destinationRoot);
     check();

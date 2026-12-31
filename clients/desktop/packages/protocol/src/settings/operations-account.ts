@@ -226,16 +226,44 @@ import {
   type AccountAppearanceForAccount,
 } from '../chat-detail/index';
 
+/**
+ * Hosted settings table entries for the personal (account) scope. Each entry
+ * mirrors one call the web account pages make today: same method, path, JSON
+ * body and response DTO. Paths include the `/api` prefix the web client adds
+ * through `fetchBackendUrl`.
+ *
+ * Deliberately absent (financial; web-only behind `inlineCheckout`): setup
+ * intents, payment-method confirm and removal, credit top-up and charging,
+ * automatic top-up mutation, subscription cancel/resume, and plan-change
+ * quotes. Automatic top-up SETTINGS are read through `account.billing.credits`
+ * (`CreditsSummary.autoTopUp`).
+ *
+ * `transport: 'auth'` entries are Better Auth endpoints under `/api/auth/*`
+ * with the exact JSON body the web `authClient` sends. Spike A (see the
+ * planning `spikes.md`) ran these from an isolated Electron session against a
+ * live web app: Better Auth accepts header-only `Origin` provenance for a
+ * minted bridge session and refuses the same request without it. The unused
+ * fallback is thin `/api/v1/settings/security/*` routes with
+ * `transport: 'backend'`.
+ */
+
+/** Backend paths are the web `fetchBackendUrl` paths plus this prefix. */
 const API = '/api';
 
+/** Better Auth's mount point (`authClient` default `basePath`). */
 const AUTH_API = '/api/auth';
 
+/**
+ * One path segment from validated input; always URL-encoded on use. `.` and
+ * `..` survive encoding and would navigate the path, so they are refused.
+ */
 const segmentIdSchema = z
   .string()
   .min(1)
   .max(256)
   .refine((value) => value !== '.' && value !== '..');
 
+/** Relative in-app path: one leading `/`, never `//`, no backslash. */
 const relativeAppPathSchema = z
   .string()
   .min(1)
@@ -249,12 +277,18 @@ const pageQuerySchema = z.strictObject({
 
 const optionalPasswordSchema = z.string().min(1).max(PASSWORD_MAX_LENGTH);
 
+/** `{ password }` only when supplied, matching the web panel's bodies. */
 function withOptionalPassword(password: string | undefined): {
   password?: string;
 } {
   return password === undefined ? {} : { password };
 }
 
+/**
+ * The quarantine object path the avatar upload-url route returns as
+ * `filePath`. `SettingsSignedUpload` names it `objectKey`; accept either so a
+ * host may normalize the signed response without changing the commit body.
+ */
 function avatarCommitFilePath(signed: SettingsSignedUpload): string {
   const filePath: unknown = signed.filePath;
   if (typeof filePath === 'string') return filePath;
@@ -357,12 +391,14 @@ const artifactPublishableItemSchema = z.looseObject({
   published: z.boolean(),
 });
 
+/** The Personal AI gateway list (CAN-10011). */
 export const PERSONAL_AI_GATEWAYS_PATH = '/api/v1/settings/ai-gateways';
 
 function personalAiGatewayPath(gatewayId: string, suffix = ''): string {
   return `${PERSONAL_AI_GATEWAYS_PATH}/${settingsPathSegment(gatewayId)}${suffix}`;
 }
 
+/** Compatibility route for a person's own provider keys. */
 export const MODEL_PROVIDERS_SETTINGS_PATH = '/api/v1/settings/model-providers';
 
 export const ACCOUNT_SETTINGS_OPERATIONS = {
@@ -391,6 +427,8 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: input,
     }),
   }),
+  // The Personal gateway list (CAN-10011). The single-gateway operations
+  // above keep reading and writing the default gateway, the list's first.
   'account.settings.ai-gateways.list': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
@@ -468,6 +506,9 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: input,
     }),
   }),
+  // A person's own Anthropic and OpenAI keys for cloud chats. The same
+  // service as `core.integration.providerKey.*` on the web core; the route
+  // answers not available while the provider-keys flag is off.
   'account.settings.model-providers.read': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
@@ -497,6 +538,9 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       }),
     }),
   }),
+  /* ------------------------------------------------------------------------ */
+  /* Delegation tab: cloud delegation limits (CAN-7571)                       */
+  /* ------------------------------------------------------------------------ */
 
   'account.settings.delegation.read': defineSettingsRead({
     transport: 'backend',
@@ -518,6 +562,9 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: input,
     }),
   }),
+  /* ------------------------------------------------------------------------ */
+  /* Account tab: identity and avatar                                         */
+  /* ------------------------------------------------------------------------ */
 
   'account.details.update': defineSettingsWrite({
     transport: 'backend',
@@ -561,6 +608,10 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: { image: null },
     }),
   }),
+
+  /* ------------------------------------------------------------------------ */
+  /* Public profile tab                                                       */
+  /* ------------------------------------------------------------------------ */
 
   'account.profile.read': defineSettingsRead({
     transport: 'backend',
@@ -754,6 +805,10 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     }),
   }),
 
+  /* ------------------------------------------------------------------------ */
+  /* Notifications tab                                                        */
+  /* ------------------------------------------------------------------------ */
+
   'account.notifications.digestPreferences.read': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
@@ -819,6 +874,10 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     }),
   }),
 
+  /* ------------------------------------------------------------------------ */
+  /* Labs tab                                                                 */
+  /* ------------------------------------------------------------------------ */
+
   'account.labs.read': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
@@ -835,6 +894,10 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: input,
     }),
   }),
+
+  /* ------------------------------------------------------------------------ */
+  /* Appearance tab                                                           */
+  /* ------------------------------------------------------------------------ */
 
   'account.appearance.read': defineSettingsRead({
     transport: 'backend',
@@ -854,6 +917,8 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: input,
     }),
   }),
+  // "When a turn is running" (CAN-7352), on its own route so chat detail's
+  // strict contract stays as it is.
   'account.appearance.sendWhileRunning.read': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
@@ -874,6 +939,10 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: input,
     }),
   }),
+
+  /* ------------------------------------------------------------------------ */
+  /* Digests tab                                                              */
+  /* ------------------------------------------------------------------------ */
 
   'account.digests.list': defineSettingsRead({
     transport: 'backend',
@@ -947,6 +1016,11 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     }),
   }),
 
+  /* ------------------------------------------------------------------------ */
+  /* Integrations tab: GitHub for cloud work                                  */
+  /* ------------------------------------------------------------------------ */
+
+  /** Code review approval policy (shared with the other scope). */
   ...accountReviewApprovalOperations(),
   'account.github.connection.read': defineSettingsRead({
     transport: 'backend',
@@ -993,12 +1067,17 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     }),
   }),
 
+  /* ------------------------------------------------------------------------ */
+  /* Integrations tab: Slack account links (CAN-7606)                         */
+  /* ------------------------------------------------------------------------ */
+
   'account.slack.link.read': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
     result: settingsDtoSchema<AccountSlackLinks>(accountSlackLinksSchema),
     request: () => ({ method: 'GET', path: ACCOUNT_SLACK_LINKS_PATH }),
   }),
+  /** Disconnect: unlinks and revokes the Slack connection together. */
   'account.slack.link.remove': defineSettingsWrite({
     transport: 'backend',
     input: accountSlackLinkInputSchema,
@@ -1008,6 +1087,10 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       path: accountSlackLinkPath(input.linkId),
     }),
   }),
+  /**
+   * Pause or Resume (CAN-9004): the link's "Slack" connection, so a paused
+   * link's mentions stop at the resolver and the link keeps its computer.
+   */
   'account.slack.link.pause': defineSettingsWrite({
     transport: 'backend',
     input: accountSlackLinkPauseInputSchema,
@@ -1018,6 +1101,10 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: { paused: input.paused },
     }),
   }),
+  /**
+   * Change computer: the link's mentions run on another of the person's
+   * computers paired for agents. No new Slack sign-in.
+   */
   'account.slack.link.move': defineSettingsWrite({
     transport: 'backend',
     input: accountSlackLinkMoveInputSchema,
@@ -1030,6 +1117,11 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: { remoteId: input.remoteId },
     }),
   }),
+  /**
+   * Connect Slack to another of the person's computers from a desktop: a
+   * single-use connect intent for that computer, which the desktop opens the
+   * signed-in hand-off page with.
+   */
   'account.slack.link.intent': defineSettingsWrite({
     transport: 'backend',
     input: accountSlackLinkIntentInputSchema,
@@ -1043,12 +1135,20 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     }),
   }),
 
+  /* ------------------------------------------------------------------------ */
+  /* Integrations tab: Discord account link (CAN-9007)                        */
+  /* ------------------------------------------------------------------------ */
+
   'account.discord.link.read': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
     result: settingsDtoSchema<AccountDiscordLinks>(accountDiscordLinksSchema),
     request: () => ({ method: 'GET', path: ACCOUNT_DISCORD_LINKS_PATH }),
   }),
+  /**
+   * Connect: Discord's authorize URL (identity only) for one computer. The
+   * callback links the Discord user only for the account that started it.
+   */
   'account.discord.link.start': defineSettingsWrite({
     transport: 'backend',
     input: accountDiscordLinkStartInputSchema,
@@ -1061,6 +1161,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: { remoteId: input.remoteId },
     }),
   }),
+  /** Disconnect: unlinks and revokes the Discord connection together. */
   'account.discord.link.remove': defineSettingsWrite({
     transport: 'backend',
     input: accountDiscordLinkInputSchema,
@@ -1070,6 +1171,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       path: accountDiscordLinkPath(input.linkId),
     }),
   }),
+  /** Pause or Resume: the link's "Discord" connection. */
   'account.discord.link.pause': defineSettingsWrite({
     transport: 'backend',
     input: accountDiscordLinkPauseInputSchema,
@@ -1080,6 +1182,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: { paused: input.paused },
     }),
   }),
+  /** Change computer, with no new Discord sign-in. */
   'account.discord.link.move': defineSettingsWrite({
     transport: 'backend',
     input: accountDiscordLinkMoveInputSchema,
@@ -1093,12 +1196,20 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     }),
   }),
 
+  /* ------------------------------------------------------------------------ */
+  /* Bot triggers: Linear account link (CAN-10227)                            */
+  /* ------------------------------------------------------------------------ */
+
   'account.linear.link.read': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
     result: settingsDtoSchema<AccountLinearLinks>(accountLinearLinksSchema),
     request: () => ({ method: 'GET', path: ACCOUNT_LINEAR_LINKS_PATH }),
   }),
+  /**
+   * Connect: Linear's authorize URL (`read`, identity only) for one computer.
+   * The callback links the Linear user only for the account that started it.
+   */
   'account.linear.link.start': defineSettingsWrite({
     transport: 'backend',
     input: accountLinearLinkStartInputSchema,
@@ -1111,6 +1222,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: { remoteId: input.remoteId },
     }),
   }),
+  /** Disconnect: unlinks and revokes the Linear connection together. */
   'account.linear.link.remove': defineSettingsWrite({
     transport: 'backend',
     input: accountLinearLinkInputSchema,
@@ -1120,12 +1232,20 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       path: accountLinearLinkPath(input.linkId),
     }),
   }),
+  /**
+   * Bot trigger labels in the linked workspaces, read with the Unstoppable
+   * app (CAN-10221): names only, for Change label.
+   */
   'account.linear.labels.read': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
     result: settingsDtoSchema<AccountLinearLabels>(accountLinearLabelsSchema),
     request: () => ({ method: 'GET', path: ACCOUNT_LINEAR_LABELS_PATH }),
   }),
+  /**
+   * A Bot's default `bot:<handle>` label, created by the Unstoppable app in
+   * each linked workspace that lacks it (CAN-10221).
+   */
   'account.linear.labels.ensure': defineSettingsWrite({
     transport: 'backend',
     input: accountLinearLabelEnsureInputSchema,
@@ -1139,12 +1259,20 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     }),
   }),
 
+  /* ------------------------------------------------------------------------ */
+  /* Connections: Telegram account link (CAN-9005)                            */
+  /* ------------------------------------------------------------------------ */
+
   'account.telegram.link.read': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
     result: settingsDtoSchema<AccountTelegramLinks>(accountTelegramLinksSchema),
     request: () => ({ method: 'GET', path: ACCOUNT_TELEGRAM_LINKS_PATH }),
   }),
+  /**
+   * Connect Telegram: a one-time, ten-minute `t.me` deep link for one of the
+   * person's computers paired for agents. Tapping Start in Telegram links.
+   */
   'account.telegram.link.start': defineSettingsWrite({
     transport: 'backend',
     input: accountTelegramLinkStartInputSchema,
@@ -1157,6 +1285,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: { remoteId: input.remoteId },
     }),
   }),
+  /** Disconnect: unlinks and revokes the Telegram connection together. */
   'account.telegram.link.remove': defineSettingsWrite({
     transport: 'backend',
     input: accountTelegramLinkInputSchema,
@@ -1166,6 +1295,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       path: accountTelegramLinkPath(input.linkId),
     }),
   }),
+  /** Pause or Resume: the link's own "Telegram" connection. */
   'account.telegram.link.pause': defineSettingsWrite({
     transport: 'backend',
     input: accountTelegramLinkPauseInputSchema,
@@ -1176,6 +1306,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: { paused: input.paused },
     }),
   }),
+  /** Change computer: no new Telegram handshake. */
   'account.telegram.link.move': defineSettingsWrite({
     transport: 'backend',
     input: accountTelegramLinkMoveInputSchema,
@@ -1189,12 +1320,17 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     }),
   }),
 
+  /* ------------------------------------------------------------------------ */
+  /* Integrations tab: personal webhook tokens (CAN-9006)                     */
+  /* ------------------------------------------------------------------------ */
+
   'account.webhook.tokens.read': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
     result: settingsDtoSchema<AccountWebhookTokens>(accountWebhookTokensSchema),
     request: () => ({ method: 'GET', path: ACCOUNT_WEBHOOK_TOKENS_PATH }),
   }),
+  /** Create: the result carries the token's value once. */
   'account.webhook.tokens.create': defineSettingsWrite({
     transport: 'backend',
     input: accountWebhookTokenCreateInputSchema,
@@ -1207,6 +1343,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: { name: input.name, remoteId: input.remoteId },
     }),
   }),
+  /** Revoke: the token stops working at once. */
   'account.webhook.tokens.revoke': defineSettingsWrite({
     transport: 'backend',
     input: accountWebhookTokenRevokeInputSchema,
@@ -1217,6 +1354,11 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     }),
   }),
 
+  /* ------------------------------------------------------------------------ */
+  /* Webhooks: workflow webhooks (bindings, setup and their tokens)           */
+  /* ------------------------------------------------------------------------ */
+
+  /** Bindings, newest first; `workflowKey` narrows to one workflow's. */
   'account.webhook.workflows.read': defineSettingsRead({
     transport: 'backend',
     input: accountWorkflowWebhooksReadInputSchema,
@@ -1231,6 +1373,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
           : `${ACCOUNT_WORKFLOW_WEBHOOKS_PATH}?workflowKey=${encodeURIComponent(input.workflowKey)}`,
     }),
   }),
+  /** One computer's eligible workflows and destinations, read live. */
   'account.webhook.workflows.catalog.read': defineSettingsRead({
     transport: 'backend',
     input: accountWorkflowWebhookCatalogInputSchema,
@@ -1242,6 +1385,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       path: `${ACCOUNT_WORKFLOW_WEBHOOKS_CATALOG_PATH}?remoteId=${encodeURIComponent(input.remoteId)}`,
     }),
   }),
+  /** Enable a binding, or approve a new revision of one. Keyed and retryable. */
   'account.webhook.workflows.publish': defineSettingsWrite({
     transport: 'backend',
     input: accountWorkflowWebhookPublishInputSchema,
@@ -1254,6 +1398,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: input,
     }),
   }),
+  /** Disable: new and pending requests never start. */
   'account.webhook.workflows.disable': defineSettingsWrite({
     transport: 'backend',
     input: accountWorkflowWebhookBindingInputSchema,
@@ -1263,6 +1408,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       path: accountWorkflowWebhookDisablePath(input.bindingId),
     }),
   }),
+  /** A workflow token for one binding; its value is returned once. */
   'account.webhook.workflows.tokens.create': defineSettingsWrite({
     transport: 'backend',
     input: accountWorkflowWebhookTokenCreateInputSchema,
@@ -1276,6 +1422,11 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     }),
   }),
 
+  /* ------------------------------------------------------------------------ */
+  /* A Bot's webhook URL (CAN-10218), from its Triggers tab                   */
+  /* ------------------------------------------------------------------------ */
+
+  /** Create or Regenerate: earlier URLs of the Bot stop working at once. */
   'account.webhook.bots.rotate': defineSettingsWrite({
     transport: 'backend',
     input: accountBotWebhookRotateInputSchema,
@@ -1299,6 +1450,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       path: `${ACCOUNT_BOT_WEBHOOKS_PATH}?webhookId=${encodeURIComponent(input.webhookId)}`,
     }),
   }),
+  /** Remove: every URL of the Bot stops working at once. */
   'account.webhook.bots.revoke': defineSettingsWrite({
     transport: 'backend',
     input: accountBotWebhookRevokeInputSchema,
@@ -1308,6 +1460,10 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       path: `${ACCOUNT_BOT_WEBHOOKS_PATH}?botId=${encodeURIComponent(input.botId)}`,
     }),
   }),
+
+  /* ------------------------------------------------------------------------ */
+  /* Security tab: API keys                                                   */
+  /* ------------------------------------------------------------------------ */
 
   'account.apiKeys.list': defineSettingsRead({
     transport: 'backend',
@@ -1342,6 +1498,10 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     }),
   }),
 
+  /* ------------------------------------------------------------------------ */
+  /* Security tab: sign-in methods, password, two-factor                      */
+  /* ------------------------------------------------------------------------ */
+
   'account.security.authSources': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,
@@ -1353,6 +1513,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       path: `${API}${ACCOUNT_API_ROUTES.authSources}`,
     }),
   }),
+  /** Canopy's own unlink route (last-method guard), not Better Auth's. */
   'account.security.unlinkAuthSource': defineSettingsWrite({
     transport: 'backend',
     input: z.strictObject({
@@ -1366,6 +1527,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: { accountId: input.accountId },
     }),
   }),
+  /** First password for an account without the credential provider. */
   'account.security.setPassword': defineSettingsWrite({
     transport: 'backend',
     input: z.strictObject({
@@ -1378,6 +1540,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: { newPassword: input.newPassword },
     }),
   }),
+  /** `authClient.changePassword({ currentPassword, newPassword })`. */
   'account.security.changePassword': defineSettingsWrite({
     transport: 'auth',
     input: z.strictObject({
@@ -1402,6 +1565,11 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       },
     }),
   }),
+  /**
+   * `authClient.linkSocial(...)`. The callbacks are relative in-app paths;
+   * the provider redirect needs a browser that holds the web session, so a
+   * host that cannot follow it in place opens the returned `url` externally.
+   */
   'account.security.linkSocial': defineSettingsWrite({
     transport: 'auth',
     input: z.strictObject({
@@ -1426,6 +1594,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       },
     }),
   }),
+  /** `authClient.twoFactor.enable({ password?, issuer })`. */
   'account.security.twoFactor.enable': defineSettingsWrite({
     transport: 'auth',
     input: z.strictObject({
@@ -1447,8 +1616,16 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       },
     }),
   }),
+  /**
+   * First TOTP verification through Canopy's session route (NOT Better
+   * Auth's `verifyTotp`), so the rotated session cookie and the two-factor
+   * completion cookie are both set.
+   */
   'account.security.twoFactor.verify': defineSettingsWrite({
     transport: 'backend',
+    // The route answers a wrong or empty code with 401. It sends the same 401
+    // for a missing session, so a session that really ended reads as a wrong
+    // code here; the next read's 401 expires it as usual.
     rejectedCredentialOn401: true,
     input: z.strictObject({ code: z.string().min(1).max(64) }),
     result: okResponseSchema,
@@ -1458,6 +1635,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: { code: input.code.trim(), purpose: 'setup' },
     }),
   }),
+  /** Clears the completion cookie after disabling two-factor. */
   'account.security.twoFactor.clearSession': defineSettingsWrite({
     transport: 'backend',
     input: settingsEmptyInputSchema,
@@ -1467,6 +1645,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       path: `${API}${ACCOUNT_API_ROUTES.twoFactorSession}`,
     }),
   }),
+  /** `authClient.twoFactor.disable({ password? })`. */
   'account.security.twoFactor.disable': defineSettingsWrite({
     transport: 'auth',
     input: z.strictObject({ password: optionalPasswordSchema.optional() }),
@@ -1479,6 +1658,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: withOptionalPassword(input.password),
     }),
   }),
+  /** `authClient.twoFactor.generateBackupCodes({ password? })`. */
   'account.security.twoFactor.backupCodes': defineSettingsWrite({
     transport: 'auth',
     input: z.strictObject({ password: optionalPasswordSchema.optional() }),
@@ -1494,6 +1674,10 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       body: withOptionalPassword(input.password),
     }),
   }),
+
+  /* ------------------------------------------------------------------------ */
+  /* Billing tab: non-payment reads and the daily free-credit preference      */
+  /* ------------------------------------------------------------------------ */
 
   'account.billing.summary': defineSettingsRead({
     transport: 'backend',
@@ -1522,6 +1706,7 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
       path: `${API}${billingInvoicesPath(input)}`,
     }),
   }),
+  /** Includes the automatic top-up SETTINGS. */
   'account.billing.credits': defineSettingsRead({
     transport: 'backend',
     input: settingsEmptyInputSchema,

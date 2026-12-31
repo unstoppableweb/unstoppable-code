@@ -9,8 +9,6 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { registerClaudeDenyRulesSuite } from '@canopy/execution-engine/node/rtk/__tests__/claude-deny-rules-suite';
-import { registerClaudeTerminalDenyRulesSuite } from '@canopy/execution-engine/node/rtk/__tests__/claude-terminal-deny-rules-suite';
 import type { ApprovalCheck, ApprovalRule } from '../../../types';
 import { evaluateApproval } from '../../../lib/approval-engine';
 import { selectedCapabilityRoot } from '../../opencode/cli-capabilities';
@@ -18,6 +16,10 @@ import {
   createHeadlessApprovalSession,
   type HeadlessApprovalSession,
 } from '../headless-session';
+
+// CAN-7981: unattended OpenCode and Antigravity steps treat every path under
+// the data root as protected, at any depth, except the working folders Canopy
+// hands the agent. Headless turns a protected prompt into a refusal.
 
 const REFUSED =
   'The saved approval policy does not allow this unattended action.';
@@ -31,6 +33,7 @@ const rule = (id: string, target: ApprovalRule['target']): ApprovalRule => ({
   origin: 'settings',
 });
 
+// A blanket file-write allow and a blanket command allow.
 const BLANKET_RULES = [
   rule('write-anything', { kind: 'file-write', path: '/**' }),
   rule('run-anything', { kind: 'command', pattern: '*' }),
@@ -48,6 +51,7 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
   let profile = '';
 
   beforeEach(async () => {
+    // Not canonical on macOS (/var -> /private/var): the session must resolve.
     dataDir = await mkdtemp(join(tmpdir(), 'headless-data-root-'));
     outsideDir = await mkdtemp(join(tmpdir(), 'headless-outside-'));
     process.env.CANOPY_DATA_DIR = dataDir;
@@ -149,6 +153,7 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
       join(dataDir, 'antigravity', 'approval-hook.sh'),
       join(dataDir, 'antigravity', 'config', 'hooks.json'),
       join(dataDir, 'storage-records', 'preferences', 'owner-flip.json'),
+      // The OpenCode profile's private config and hook plugins stay protected.
       join(profile, 'opencode.json'),
       join(profile, 'selected-hook-plugins', 'hooks.json'),
     ]) {
@@ -165,6 +170,7 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
         read('Read', join(dataDir, 'workspaces', 'ws-other', 'approvals.json')),
       ),
     ).resolves.toEqual(refused);
+    // The folder holds an exempt worktree, but also the workspace's policy.
     await expect(
       decide(approval, read('Grep', join(dataDir, 'workspaces', 'ws-other'))),
     ).resolves.toEqual(refused);
@@ -192,6 +198,7 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
       decide(approval, write(join(outsideDir, 'notes.txt'))),
     ).resolves.toEqual(allowed);
 
+    // The OpenCode host exempts the skills it staged for this step only.
     const skill = join(
       selectedCapabilityRoot(profile),
       'skills',
@@ -235,6 +242,7 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
     ).resolves.toEqual(refused);
     await rm(link);
     await symlink(moved, link);
+    // The blanket rule allows a write there, outside the session's data root.
     await expect(
       decide(approval, write(join(moved, 'notes.txt'))),
     ).resolves.toEqual(allowed);
@@ -251,6 +259,7 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
       join(dataDir, 'workspaces', 'ws-own', 'approvals.json'),
     );
     const approval = session();
+    // The worktree is exempt: the blanket allow rule allows a write there.
     await expect(
       decide(approval, write(join(worktree, 'src', 'index.ts'))),
     ).resolves.toEqual(allowed);
@@ -269,8 +278,10 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
       join(dataDir, 'workspaces', 'ws-own', 'approvals.json'),
     );
     const approval = session();
+    // The worktree is exempt: the blanket allow rule allows a write beside it.
     await expect(decide(approval, write(beside))).resolves.toEqual(allowed);
     await expect(decide(approval, write(policy))).resolves.toEqual(refused);
+    // The folder holding it is protected too.
     await expect(
       decide(approval, {
         kind: 'command',
@@ -291,6 +302,7 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
     ).resolves.toEqual(allowed);
     await rename(ws, `${ws}-renamed`);
     try {
+      // A readable workspace again at the old path, with no CLAUDE.md link.
       await mkdir(join(worktree, 'src'), { recursive: true });
       await writeFile(
         join(ws, 'workspace.json'),
@@ -332,6 +344,3 @@ describe('headless approvals protect the whole data root (CAN-7981)', () => {
     );
   });
 });
-
-registerClaudeDenyRulesSuite();
-registerClaudeTerminalDenyRulesSuite();

@@ -13,7 +13,6 @@ export {
   useSettingsDownloadFile,
   useSettingsProviderApiKeys,
   useSettingsHost,
-  useSettingsIssueTrackerOffers,
   useSettingsNavigation,
   useSettingsPathname,
   useSettingsMultipleAiGateways,

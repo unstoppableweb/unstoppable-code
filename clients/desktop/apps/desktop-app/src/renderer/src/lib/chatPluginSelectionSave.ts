@@ -4,37 +4,19 @@ import type {
   ChatUpdatePluginsResponse,
 } from '@canopy/desktop-shared/types';
 import { pairedComputerUnavailable } from '@/stores/chat/paired-computer/translate';
-import { chatBackendFor } from '@/stores/chat/backend';
-import { useChatStore } from '@/stores/chatStore';
 
-function knownChatPlugins({
-  projectId,
-  worktreeId,
-  chatId,
-}: ChatUpdatePluginsRequest): NonNullable<
-  ChatUpdatePluginsRequest['basedOnChatPlugins']
-> {
-  const tab = useChatStore
-    .getState()
-    .worktreeChats[`${projectId}/${worktreeId}`]?.tabs.find(
-      ({ id }) => id === chatId,
-    );
-  return tab
-    ? {
-        pluginSelections: tab.pluginSelections,
-        disabledGlobalPluginSelections: tab.disabledGlobalPluginSelections,
-        deferredToolsAllowed: tab.deferredToolsAllowed,
-      }
-    : {};
-}
-
+/**
+ * Saves a chat's plugin selections through this computer's main, the one
+ * way the renderer's plugin edits reach `chat:update-plugins` (CAN-8345).
+ *
+ * A paired computer's chat is refused here, before any IPC. Its plugin
+ * editing stays closed until it can pick from that computer's own catalog
+ * (CAN-8379), and this computer's main refuses its ids too.
+ */
 export function saveChatPluginSelections(
   req: ChatUpdatePluginsRequest,
 ): Promise<ChatUpdatePluginsResponse> {
   if ([req.projectId, req.worktreeId, req.chatId].some(isPairedComputerId))
     return Promise.reject(pairedComputerUnavailable('Plugin selections'));
-  return chatBackendFor(req).chat.updatePlugins({
-    basedOnChatPlugins: knownChatPlugins(req),
-    ...req,
-  });
+  return window.api.chat.updatePlugins(req);
 }

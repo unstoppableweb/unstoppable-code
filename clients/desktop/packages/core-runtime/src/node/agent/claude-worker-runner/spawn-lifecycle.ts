@@ -1,11 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { WORKER_TERMINAL_LOST_SIGNAL } from '@canopy/protocol/canopy-core';
+/** Proves no live PTY exists (pre-spawn failure or confirmed cleanup). */
 export class ClaudeWorkerSpawnConfirmedNoTerminalError extends Error {
   public constructor(message: string) {
     super(message);
     this.name = 'ClaudeWorkerSpawnConfirmedNoTerminalError';
   }
 }
+/** Rejects re-entrant dispose()/cancel() while a teardown hook is in flight. */
 export class ClaudeWorkerDisposeReentryError extends Error {
   public constructor(msg = 'Cannot re-enter dispose() during teardown.') {
     super(msg);
@@ -54,6 +56,7 @@ export type ClaudeWorkerStartResult =
       readonly dispose: DR;
     };
 const activeHook = new AsyncLocalStorage<DisposeP>();
+/** Coordinates Claude worker PTY spawn, cancel, release, and runtime-dir cleanup (CAN-9909). */
 export class ClaudeWorkerSpawnLifecycle {
   private readonly abort = new AbortController();
   private phase: 'idle' | 'spawning' | 'running' | 'ended' = 'idle';
@@ -161,7 +164,9 @@ export class ClaudeWorkerSpawnLifecycle {
       this.spawnOutcomeUnconfirmed = true;
     try {
       void Promise.resolve(this.ports.onExit?.(exit)).catch(() => {});
-    } catch {}
+    } catch {
+      /* isolate observer errors */
+    }
   }
   private isAborted(sig?: AbortSignal): boolean {
     try {

@@ -5,12 +5,26 @@ import {
   type ReviewApprovalReason,
 } from '@canopy/protocol/canopy-core/core';
 
+// ---------------------------------------------------------------------------
+// Where a packaged code review landed on GitHub: posted (and maybe approved)
+// as the GitHub App, or posted with the person's own GitHub account. This is
+// the only reason-to-copy map in TypeScript. The code review presets' report
+// line repeats these strings by hand (`publish_review_report`); keep the two
+// in step.
+// ---------------------------------------------------------------------------
+
 export interface GitHubReviewOutcomeProps {
   readonly publisher: 'app' | 'local';
   readonly approvalReason?: string;
   readonly minScore?: number;
   readonly reviewUrl?: string;
+  /**
+   * "Link GitHub" beside a `requester_not_connected` badge (CAN-7162). The
+   * host passes it only while the viewer, who ran the review, still needs to
+   * link GitHub; without it the badge shows no action.
+   */
   readonly onLinkGitHub?: () => void;
+  /** A link started from the action is running. */
   readonly linkBusy?: boolean;
 }
 
@@ -31,6 +45,7 @@ const REASON_COPY: Readonly<
   requester_not_connected: 'Not approved · GitHub not linked',
 };
 
+/** The full reason, for the badge's title. */
 const REASON_TITLE: Readonly<Record<ReviewApprovalReason, string>> = {
   approved:
     'The review passed the code review policy and approved the pull request.',
@@ -53,8 +68,10 @@ const REASON_TITLE: Readonly<Record<ReviewApprovalReason, string>> = {
     "The person who ran this review hasn't linked GitHub, so the app couldn't confirm their access to this repository.",
 };
 
+/** A reason this build doesn't know (a newer server). */
 const UNKNOWN_REASON_TITLE = 'The app posted the review to GitHub.';
 
+/** Posted through `gh` with the person's own account. */
 const LOCAL_COPY = 'Posted with your GitHub account';
 const LOCAL_TITLE =
   "The review posted with your GitHub account because the app couldn't post it.";
@@ -88,6 +105,8 @@ export function GitHubReviewOutcome({
   let approved = false;
   let notConnected = false;
   if (publisher === 'app') {
+    // An unknown reason (a newer server) reads as a plain post, with a title
+    // that claims nothing about the policy.
     const known =
       approvalReason !== undefined && isApprovalReason(approvalReason);
     const reason: ReviewApprovalReason = known ? approvalReason : 'policy_off';
@@ -97,6 +116,8 @@ export function GitHubReviewOutcome({
     notConnected = known && reason === 'requester_not_connected';
   }
   return (
+    // `text-xs` sizes the "Link GitHub" link action like the `TextLink`
+    // (`size="xs"`) "View review", which sets it for itself.
     <span
       className="inline-flex flex-wrap items-center gap-2 text-xs"
       data-testid="github-review-outcome"
@@ -136,8 +157,13 @@ export function GitHubReviewOutcome({
   );
 }
 
+/** The job outputs a code review preset's posting job writes. */
 type JobOutputs = Readonly<Record<string, string>> | undefined;
 
+/**
+ * The outcome of the last job whose outputs name a review publisher, or
+ * `null` when no job posted a review. Pass jobs in run order.
+ */
 export function githubReviewOutcomeFromJobOutputs(
   jobs: Iterable<JobOutputs>,
 ): GitHubReviewOutcomeProps | null {

@@ -6,6 +6,26 @@ export interface TranscriptCapture {
   serialize(): string;
 }
 
+/**
+ * `secretValues` is redacted into each record BEFORE `JSON.stringify`, not
+ * after: a multi-line configured secret (e.g. a PEM key) an agent echoes
+ * verbatim into a record's text survives JSON serialization only as an
+ * escaped `\n` two-character sequence, which can never exact-match the
+ * still-multi-line raw secret value a later string-based redaction pass
+ * (`redactValues` over the already-serialized text) searches for — the
+ * escaped-but-still-complete secret would otherwise reach both the live
+ * stdout stream (redacted only at the parent process's byte-stream level,
+ * which has the exact same escaping blind spot) and the durable transcript
+ * file. `redactStructuredValue` walks the record's actual string/number
+ * leaves and object keys directly (no JSON round-trip), so it matches the
+ * secret's real, unescaped characters before escaping ever happens, and
+ * cannot corrupt the record's structure the way a second substring pass over
+ * already-serialized JSON text can (see `redactStructuredValue`'s own
+ * docstring). This only affects the LOGGED/PERSISTED copy of a record — it
+ * is a redaction of a value already captured for the transcript, never of
+ * the live `prompt` string a caller separately passes to the provider SDK,
+ * so the model still receives its own real, unredacted context.
+ */
 export function createTranscriptCapture(
   secretValues: readonly string[] = [],
 ): TranscriptCapture {

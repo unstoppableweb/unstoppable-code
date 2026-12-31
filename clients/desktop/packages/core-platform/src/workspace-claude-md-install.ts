@@ -7,12 +7,25 @@ import {
 import { hostOperatingSystem } from './host-platform';
 import { installItemFile } from './item-file-install';
 
+/** Why a CLAUDE.md that is no regular file is refused. */
 function notRegularFile(): UnsupportedInstructionLayoutError {
   return new UnsupportedInstructionLayoutError(
     'CLAUDE.md must be a regular file.',
   );
 }
 
+/**
+ * Replaces an existing workspace CLAUDE.md (CAN-4735). It is opened
+ * write-only first, as the in-place write did, and not checked with
+ * `fs.access`, which ignores Windows ACLs; an edit the user may not make is
+ * refused with that write's error before anything is written. On Windows
+ * the file is written in place through that handle, as develop did, so it
+ * keeps its ACL and a hard-linked AGENTS.md sees the new text, but only
+ * when the path still names the opened file and isn't a symbolic link;
+ * otherwise, and off Windows, a synced sibling is renamed over it and its
+ * folder flushed, with the write check repeated just before the rename. A
+ * missing file is installed as a new one.
+ */
 export async function replaceWorkspaceClaudeMd(
   filePath: string,
   content: string,
@@ -31,6 +44,9 @@ export async function replaceWorkspaceClaudeMd(
       await handle.close();
     }
   }
+  // Before every rename attempt the file is checked again: it must still be
+  // writable and the file the install copied mode and owner from. A change
+  // after the last check isn't detectable on POSIX.
   await installItemFile(
     filePath,
     content,
@@ -51,6 +67,7 @@ export async function replaceWorkspaceClaudeMd(
   );
 }
 
+/** The same file with the same mode and owner, or both missing. */
 function isSameFile(a: Stats | null, b: Stats | null): boolean {
   if (a === null || b === null) return a === b;
   return (
@@ -62,6 +79,11 @@ function isSameFile(a: Stats | null, b: Stats | null): boolean {
   );
 }
 
+/**
+ * Opens CLAUDE.md write-only without blocking on non-regular files (such as a
+ * FIFO with no reader), and validates that the opened descriptor is a regular
+ * file before returning it; returns null when it is missing.
+ */
 async function openForWriteOrMissing(
   filePath: string,
 ): Promise<FileHandle | null> {
@@ -90,6 +112,11 @@ async function openForWriteOrMissing(
   return handle;
 }
 
+/**
+ * Whether the path is the opened file itself, not a symbolic link and not
+ * another file put there since the open (CAN-4735). A link swapped in after
+ * the check is never written through: writes go to the opened file.
+ */
 async function isFileAtPath(
   handle: FileHandle,
   filePath: string,
@@ -106,11 +133,16 @@ async function isFileAtPath(
   );
 }
 
+/** Saves a workspace CLAUDE.md over the old one; non-regular entries are refused. */
 export async function installWorkspaceClaudeMd(
   filePath: string,
   content: string,
   platform: ReturnType<typeof hostOperatingSystem> = hostOperatingSystem(),
 ): Promise<void> {
+  // A rename can't replace a folder, and non-regular entries (FIFOs, sockets,
+  // device nodes) are refused as a repository's are refused. Symbolic links
+  // proceed to openForWriteOrMissing, which opens nonblocking and checks the
+  // opened descriptor is a regular file.
   const existing = await lstat(filePath).catch(() => null);
   if (existing !== null && !existing.isFile() && !existing.isSymbolicLink())
     throw notRegularFile();

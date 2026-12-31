@@ -86,7 +86,9 @@ export type ChatStateApi = Pick<
   | 'setInterest'
 >;
 
+/** Build the revisioned chat bridge against an injectable IPC renderer seam. */
 export function createChatStateApi(ipc: ChatStateIpc): ChatStateApi {
+  // One `chat:state-changed` IPC listener per page, however many subscribers.
   const subscribeToStateChanges = createListenerFanout<ChatStateChangedEvent>(
     (dispatch) => {
       const handler = (_event: unknown, payload: ChatStateChangedEvent): void =>

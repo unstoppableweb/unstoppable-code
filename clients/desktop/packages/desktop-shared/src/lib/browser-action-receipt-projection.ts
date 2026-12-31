@@ -98,6 +98,7 @@ function projectErrorCode(
   }
 }
 
+/** Project only evidence that the specialist's browser receipt can express. */
 export function projectBrowserActionOutcome(
   receipt: BrowserActionReceipt,
 ): BrowserActionOutcomeProjection {

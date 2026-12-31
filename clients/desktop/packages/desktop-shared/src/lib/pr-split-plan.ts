@@ -17,6 +17,11 @@ export type {
 
 const MAX_DEPTH_BEFORE_WARNING = 7;
 
+// ---------------------------------------------------------------------------
+// Cycle error
+// ---------------------------------------------------------------------------
+
+/** Thrown by `topologicalChildOrder` when the child dependency graph has a cycle. */
 export class SplitPlanCycleError extends Error {
   readonly cycleChildIndices: number[];
 
@@ -29,6 +34,12 @@ export class SplitPlanCycleError extends Error {
   }
 }
 
+/**
+ * Thrown by `topologicalChildOrder` when a child's `dependsOn` entry names an
+ * index that is not present among `plan.children` (as opposed to a true cycle
+ * among indices that DO exist — see `SplitPlanCycleError`). Distinct type/name
+ * so callers and messages do not mislabel a dangling reference as a cycle.
+ */
 export class SplitPlanDanglingDependencyError extends Error {
   readonly childIndex: number;
   readonly missingDependsOnIndex: number;
@@ -43,10 +54,15 @@ export class SplitPlanDanglingDependencyError extends Error {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------
+
 function fileKey(file: string, hunkIndex: number): string {
   return `${file}#${hunkIndex}`;
 }
 
+/** Direct-parent adjacency: index -> its declared dependsOn indices (as-is, not deduped/validated). */
 function buildDependsOnMap(plan: SplitPlan): Map<number, number[]> {
   const map = new Map<number, number[]>();
   for (const child of plan.children) {
@@ -55,6 +71,7 @@ function buildDependsOnMap(plan: SplitPlan): Map<number, number[]> {
   return map;
 }
 
+/** All ancestors (transitive) of `index`, safe against cycles via a visited guard. */
 function ancestorsOf(
   index: number,
   dependsOnMap: Map<number, number[]>,
@@ -76,6 +93,7 @@ function ancestorsOf(
   return ancestors;
 }
 
+/** True when `a` is an ancestor of `b` or `b` is an ancestor of `a` (linear chain). */
 function isAncestorRelated(
   a: number,
   b: number,
@@ -94,6 +112,10 @@ function filesTouchedByChild(child: SplitPlanChild): Set<string> {
   return files;
 }
 
+// ---------------------------------------------------------------------------
+// validateSplitPlan
+// ---------------------------------------------------------------------------
+
 export function validateSplitPlan(
   plan: SplitPlan,
   snapshot: PrDiffSnapshot,
@@ -104,6 +126,10 @@ export function validateSplitPlan(
     filesByPath.set(file.path, file);
   }
 
+  // Run child-index integrity FIRST: duplicate or non-positive/non-integer
+  // indices poison every downstream map keyed by `child.index` (dependsOn
+  // resolution, partition ownership, branch derivation), so surface them
+  // before those checks build garbage from bad keys.
   checkChildIndexIntegrity(plan, issues);
   checkUnknownFilesAndHunks(plan, filesByPath, issues);
   checkHunkAssignmentCompleteness(plan, snapshot, issues);
@@ -119,6 +145,15 @@ export function validateSplitPlan(
   return { valid, issues };
 }
 
+/**
+ * Reject duplicate child indices and non-positive / non-integer indices under
+ * a single `duplicate-child-index` code (the message distinguishes which).
+ * Child indices are the primary key for the whole plan: `dependsOn` targets
+ * them, hunk-partition ownership is reported by them, and branch names are
+ * derived from them. A duplicate or a `0`/`-1`/`1.5` index would silently
+ * collide or corrupt every downstream `Map` keyed by index, so this must run
+ * before any of those checks.
+ */
 function checkChildIndexIntegrity(
   plan: SplitPlan,
   issues: SplitPlanIssue[],
@@ -195,6 +230,8 @@ function checkHunkAssignmentCompleteness(
   snapshot: PrDiffSnapshot,
   issues: SplitPlanIssue[],
 ): void {
+  // owners[fileKey] = list of child indices claiming that hunk (or the
+  // whole-file sentinel key for zero-hunk files).
   const owners = new Map<string, number[]>();
 
   function addOwner(key: string, childIndex: number): void {
@@ -210,7 +247,7 @@ function checkHunkAssignmentCompleteness(
     for (const change of child.changes) {
       const file = snapshot.files.find((f) => f.path === change.file);
       if (!file) {
-        continue;
+        continue; // unknown-file already reported separately
       }
       if (change.hunks === 'all') {
         if (file.hunks.length === 0) {
@@ -362,6 +399,7 @@ function checkDependsOnForwardRefsAndCycles(
   }
 }
 
+/** Standard 3-color DFS cycle detection; returns the cycle path if one exists. */
 function findCycle(dependsOnMap: Map<number, number[]>): number[] | null {
   const WHITE = 0;
   const GRAY = 1;
@@ -460,6 +498,7 @@ function checkRenameSplit(
     return;
   }
 
+  // Find which child owns each renamed file's post-image path.
   const ownerOfFile = new Map<string, number>();
   for (const child of plan.children) {
     for (const change of child.changes) {
@@ -469,6 +508,7 @@ function checkRenameSplit(
     }
   }
 
+  // Find which child(ren) list the rename pair together.
   function childrenListingRenamePair(from: string, to: string): number[] {
     const owners: number[] = [];
     for (const child of plan.children) {
@@ -550,6 +590,8 @@ function computeDepth(
   }
   let maxParentDepth = 0;
   for (const dep of deps) {
+    // Guard against cycles (already reported separately): do not recurse
+    // through a node currently being computed.
     maxParentDepth = Math.max(
       maxParentDepth,
       computeDepth(dep, dependsOnMap, memo),
@@ -606,6 +648,10 @@ function checkDepthAndFragments(
   }
 }
 
+// ---------------------------------------------------------------------------
+// computeChildLineStats
+// ---------------------------------------------------------------------------
+
 export interface ChildLineStats {
   index: number;
   additions: number;
@@ -646,6 +692,10 @@ export function computeChildLineStats(
   });
 }
 
+// ---------------------------------------------------------------------------
+// topologicalChildOrder
+// ---------------------------------------------------------------------------
+
 export function topologicalChildOrder(plan: SplitPlan): number[] {
   const dependsOnMap = buildDependsOnMap(plan);
   const cycle = findCycle(dependsOnMap);
@@ -658,6 +708,12 @@ export function topologicalChildOrder(plan: SplitPlan): number[] {
     .sort((a, b) => a - b);
   const knownIndices = new Set(indices);
 
+  // Dangling-reference check: a `dependsOn` entry naming an index that is not
+  // present among `plan.children` at all is a distinct failure mode from a
+  // true cycle (which only involves indices that DO exist). Report it as such
+  // — with the specific child/missing-index pair — instead of letting it fall
+  // through to the generic "no ready node" stall below, which would otherwise
+  // be misreported as a cycle even though no cycle exists.
   for (const child of plan.children) {
     for (const dep of dependsOnMap.get(child.index) ?? []) {
       if (!knownIndices.has(dep)) {
@@ -688,6 +744,8 @@ export function topologicalChildOrder(plan: SplitPlan): number[] {
       }
     }
     if (picked === null) {
+      // Unreachable: the cycle check and dangling-reference check above cover
+      // every way this loop could otherwise fail to find a ready node.
       throw new SplitPlanCycleError(
         indices.filter((index) => !done.has(index)),
       );
@@ -698,6 +756,10 @@ export function topologicalChildOrder(plan: SplitPlan): number[] {
 
   return order;
 }
+
+// ---------------------------------------------------------------------------
+// deriveSplitBranchNames
+// ---------------------------------------------------------------------------
 
 export interface SplitBranchNames {
   integrationBranch: string;
@@ -731,11 +793,8 @@ function padChildIndex(index: number): string {
 export function deriveSplitBranchNames(
   headBranch: string,
   plan: SplitPlan,
-  attempt = 1,
 ): SplitBranchNames {
-  const prefix =
-    attempt <= 1 ? `${headBranch}-split` : `${headBranch}-split-${attempt}`;
-  const integrationBranch = `${prefix}/integration`;
+  const integrationBranch = `${headBranch}-split/integration`;
   const childBranches: Record<number, string> = {};
   const usedSlugs = new Set<string>();
 
@@ -750,11 +809,15 @@ export function deriveSplitBranchNames(
     }
     usedSlugs.add(candidateSlug);
     childBranches[child.index] =
-      `${prefix}/${padChildIndex(child.index)}-${candidateSlug}`;
+      `${headBranch}-split/${padChildIndex(child.index)}-${candidateSlug}`;
   }
 
   return { integrationBranch, childBranches };
 }
+
+// ---------------------------------------------------------------------------
+// isSplitPlan — structural type guard over unknown
+// ---------------------------------------------------------------------------
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

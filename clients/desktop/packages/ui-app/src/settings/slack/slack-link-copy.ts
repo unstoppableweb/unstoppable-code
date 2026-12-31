@@ -5,6 +5,11 @@ import type {
   SlackLinkStartRefusal,
 } from './slack-settings-host';
 
+// Copy for Slack's rows in Settings → Connections → Messaging apps
+// (CAN-7606, CAN-9004). Every message about a
+// failure is fixed local copy keyed by a typed reason, never response text.
+
+/** The Slack app's handle, as people type it in Slack (CAN-7607 owns it). */
 export const SLACK_MENTION = '@unstoppable';
 
 export const SLACK_CARD_TITLE = 'Slack';
@@ -12,49 +17,87 @@ export const SLACK_CARD_TITLE = 'Slack';
 export const SLACK_UNAVAILABLE_TEXT =
   "Slack isn't available for this account yet.";
 
+/**
+ * Under {@link SLACK_UNAVAILABLE_TEXT} when a Slack link (the bot's setup
+ * message) led here: what to do instead, beside Start a task.
+ */
 export const SLACK_NOT_OFFERED_NEXT_STEP_TEXT =
   'You can still give your agents work by starting a task here.';
 
+/** Slack's Available row with no link yet: what connecting does. */
 export function slackConnectRowText(thisComputer: boolean): string {
   return `Mention ${SLACK_MENTION} to start work on ${thisComputer ? 'this computer' : 'your computer'}`;
 }
 
+/** Slack's Available row once a workspace is linked. */
 export const SLACK_ANOTHER_WORKSPACE_TITLE = 'Another Slack workspace';
 export const SLACK_ANOTHER_WORKSPACE_TEXT =
   "Add a workspace you're a member of";
 
+/** The Connect dialog's title. */
 export const SLACK_CONNECT_DIALOG_TITLE = 'Connect Slack';
 
+/** A linked workspace's row title. */
 export function slackLinkTitle(workspace: string): string {
   return `${workspace} · ${SLACK_CARD_TITLE}`;
 }
 
+/** The button that opens the Add to Slack page. */
 export const SLACK_ADD_TO_SLACK_LABEL = 'Add to Slack';
 
+/** {@link slackConsentText} for the computer the page runs on. */
 export const SLACK_CONSENT_THIS_COMPUTER = 'this computer';
+/** {@link slackConsentText} while no computer is picked yet. */
 export const SLACK_CONSENT_UNPICKED = 'the computer you choose';
 
+/**
+ * The consent line beside Connect Slack. `where` is a computer's name,
+ * {@link SLACK_CONSENT_THIS_COMPUTER} or {@link SLACK_CONSENT_UNPICKED}.
+ * Since CAN-9801 teammates' replies in a thread your agent joined reach it
+ * too, read-only, so the line promises only that their posts never start
+ * work.
+ */
 export function slackConsentText(where: string): string {
   return `When you mention ${SLACK_MENTION} in Slack, your agents on ${where} can start work. Only your own posts can start work.`;
 }
 
+/**
+ * Under the consent line beside Connect Slack (CAN-7689): for a workspace
+ * that doesn't have the app yet, before any connect attempt fails.
+ */
 export function slackNewWorkspaceText(appName: string): string {
   return `Is your workspace new to ${appName}?`;
 }
 
+/** The link after {@link slackNewWorkspaceText}; it opens `/slack`. */
 export const SLACK_ADD_FIRST_LINK_LABEL = 'Add it to Slack first.';
 
+/**
+ * Read to assistive technology when a new link lands. Sighted people see the
+ * new row in the Connected list instead.
+ */
 export const SLACK_CONNECTED_ANNOUNCEMENT = 'Slack is connected.';
 
+/**
+ * A linked row's title when Slack hasn't reported the workspace's name
+ * (CAN-8455). Never the workspace's ID: people don't know it.
+ */
 export const SLACK_UNNAMED_WORKSPACE_LABEL = 'Slack workspace';
 
+/** The Disconnect dialog's "Your mentions in …" for an unnamed workspace. */
 export const SLACK_UNNAMED_WORKSPACE_PHRASE = 'this Slack workspace';
 
+/** Where an active link's mentions go, under its workspace name. */
 export function slackActiveLinkText(computerName: string | null): string {
   const where = computerName === null ? 'this computer' : computerName;
   return `Starts work on ${where}`;
 }
 
+/**
+ * An active link whose computer is offline, so mentions can't reach it. With
+ * no other computer to change to, it names the way there: on another
+ * computer, the app offers Use this computer.
+ */
 export function slackOfflineLinkText(
   computerName: string,
   appName: string,
@@ -66,12 +109,19 @@ export function slackOfflineLinkText(
   return `${computerName} is offline, so your mentions can't start work. Open ${appName} on it, ${fix}.`;
 }
 
+/**
+ * An unpaired link's attention text where another computer can take it:
+ * the row then offers Change computer in place of Connect again.
+ */
 export const SLACK_UNPAIRED_CHANGE_TEXT =
   'Its computer is no longer paired for agents. Change computer to keep using Slack.';
 
+/** Opens the picker that moves a link to another computer. */
 export const SLACK_CHANGE_COMPUTER_LABEL = 'Change computer';
+/** Desktop: moves a link whose computer is offline to this one. */
 export const SLACK_USE_THIS_COMPUTER_LABEL = 'Use this computer';
 
+/** Change computer didn't move the link. */
 export function slackMoveRefusalText(
   reason: 'computer_not_paired' | 'failed',
 ): string {
@@ -80,6 +130,11 @@ export function slackMoveRefusalText(
     : "Couldn't change computer. Try again.";
 }
 
+/**
+ * Change computer moved a link to another of the person's computers. That
+ * computer answers mentions only while it listens for Slack, which only it
+ * can turn on: its own row then offers Turn on.
+ */
 export function slackMovedElsewhereText(
   computerName: string,
   appName: string,
@@ -107,6 +162,12 @@ export function slackAttentionText(
   }
 }
 
+/**
+ * A row's one line when it already offers the button that fixes it (the
+ * design review, 2026-12-03: one line of state, the button says what to
+ * do): the first sentence of {@link slackAttentionText} or of the offline
+ * text, without the instructions the button stands for.
+ */
 export function slackShortStateText(
   state:
     | { readonly kind: 'offline'; readonly computerName: string }
@@ -134,6 +195,10 @@ export function slackShortStateText(
   }
 }
 
+/**
+ * `?slack=` outcomes the link callback returns with, and the two a desktop
+ * hand-off (`/slack/connect?intent=…`) returns with when it can't start.
+ */
 export const SLACK_CALLBACK_OUTCOMES = [
   'linked',
   'cancelled',
@@ -153,6 +218,8 @@ export function isSlackCallbackOutcome(
   return SLACK_CALLBACK_OUTCOMES.some((outcome) => outcome === value);
 }
 
+/** A `?slack=` outcome that shows a notice. A new link shows none: the
+ * header's dot and the new row say it. */
 export type SlackCallbackNoticeOutcome = Exclude<
   SlackCallbackOutcome,
   'linked'
@@ -174,6 +241,8 @@ export function slackCallbackOutcomeText(
     case 'unavailable':
       return SLACK_UNAVAILABLE_TEXT;
     case 'forwarded_workspace':
+      // Only the team's own workspace (CAN-7905) can reach this: production
+      // forwards its events to staging and refuses to link it here.
       return 'This Slack workspace connects to staging. Connect Slack from staging instead.';
     case 'computer_not_paired':
     case 'too_many_attempts':
@@ -181,6 +250,7 @@ export function slackCallbackOutcomeText(
   }
 }
 
+/** Start refusals that show a message; `intent_invalid` never does. */
 export function slackStartRefusalText(
   reason: Exclude<SlackLinkStartRefusal, 'intent_invalid'>,
 ): string {
@@ -196,6 +266,10 @@ export function slackStartRefusalText(
   }
 }
 
+/**
+ * Desktop Connect Slack refusals, after "Connecting didn't finish.": the
+ * shared setup's, and Slack's own step's.
+ */
 export function slackConnectRefusalText(
   reason: SlackConnectThisComputerRefusal,
   appName: string,
@@ -213,15 +287,28 @@ export function slackConnectRefusalText(
 }
 
 export const SLACK_CONNECT_UNFINISHED_TITLE = "Connecting didn't finish.";
+/**
+ * Slack's row while a connect waits on the browser: Connect has opened
+ * Slack's sign-in there, and the section reads again until the new link
+ * lands. It is the row's one line of state, not a notice.
+ */
 export const SLACK_CONTINUE_IN_BROWSER_TEXT =
   'Finish logging in with Slack in your browser.';
 
+/** An agent's Slack tab: its computer's link starts work. */
 export const SLACK_AGENT_CONNECTED_TEXT = 'Connected';
+/** An agent's Slack tab: the Slack links couldn't be read. */
 export const SLACK_AGENT_LOAD_FAILED_TEXT =
   "Couldn't load your Slack connection";
 
+/** An agent's Slack tab: no Slack link starts work on its computer. */
 export const SLACK_AGENT_NOT_CONNECTED_TEXT = 'Not connected';
 
+/**
+ * An agent's Slack tab: the agent's computer, another than this one, has a
+ * link but doesn't listen for Slack. This computer says
+ * `messagingNotListeningHereText('slack')` instead.
+ */
 export function slackAgentNotListeningText(computerName: string): string {
   return `${computerName} isn't listening for Slack messages`;
 }

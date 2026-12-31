@@ -1,3 +1,11 @@
+// S0.3 per-tab enforcement probe: Electron main entry. Planning-only.
+//
+// Launched only by scripts/probes/browser-agent-phase0/browser-probe.mjs with
+// S03_PROBE_CONFIG. Every window is hidden; every profile lives under the
+// runner's disposable work directory; every listener is a probe-owned loopback
+// listener; Chromium's own DNS is disabled so nothing can egress. The user's
+// profiles, browser, clipboard, and files are never read.
+
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { app, session } from 'electron';
@@ -21,6 +29,7 @@ const startedAt = Date.now();
 const deadlineAt = startedAt + config.deadlineMs;
 const runId = config.runId;
 
+// ── Isolation before ready ──
 app.setName('canopy-s03-probe');
 for (const name of ['userData', 'sessionData', 'logs', 'crashDumps']) {
   app.setPath(name, path.join(config.workDir, name));
@@ -89,6 +98,8 @@ async function finish(outcome) {
     report.summary.reasons.push(`probe outcome ${outcome}`);
   }
   report.finishedAt = new Date().toISOString();
+  // Release owned resources with their own bound; the report is written even
+  // if teardown hangs, and the runner kills the process tree at its deadline.
   await withTimeout(teardown(), 10000, 'teardown').catch((error) => {
     report.errors.push(`teardown: ${String(error?.message ?? error)}`);
   });
@@ -205,6 +216,7 @@ async function runBinding(kind, partition, env) {
   owned.bindings.splice(owned.bindings.indexOf(binding), 1);
 }
 
+/** How often each resourceType arrived with or without a webContentsId. */
 function attributionSummary(events) {
   const summary = {};
   for (const event of events) {
@@ -221,6 +233,8 @@ function attributionSummary(events) {
 async function main() {
   await app.whenReady();
   if (process.platform === 'darwin') app.dock?.hide();
+  // The default session is never used; point it at a closed port so any
+  // stray request fails instead of egressing.
   await session.defaultSession.setProxy({
     proxyRules: 'http://127.0.0.1:9',
     proxyBypassRules: '<-loopback>',
@@ -247,6 +261,9 @@ async function main() {
   await runBinding('shared', `persist:s03-shared-${runId}`, env);
   await runBinding('task', `s03-task-${runId}`, env);
 
+  // Browser Lab A3 functional checks: a dedicated createBrowserLabServer
+  // listener, attack origins on separate disposable listeners, no shared mock
+  // control plane, in a fresh task profile whose only exception is the lab.
   if (Date.now() + 60000 < deadlineAt) {
     const labOrigin = await listenLab(
       createBrowserLabServer({

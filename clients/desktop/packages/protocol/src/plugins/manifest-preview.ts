@@ -3,24 +3,53 @@ import {
   type HarnessCompatibility,
 } from './harness-compatibility';
 
+/**
+ * A plugin's light preview before it is added (Customize, spec 3b): what its
+ * repository's file listing and native manifests say, read without cloning.
+ * It fills Works with and Contents until Add brings the real files.
+ */
 export interface PluginManifestPreview {
+  /** Per harness, from the same rules as a scanned plugin; partial is fine. */
   readonly compatibility?: HarnessCompatibility;
+  /**
+   * Part of the repository went unread (a truncated listing, a file cap or
+   * the deadline), so members may be missing: the names are not the whole
+   * plugin, and none named does not mean it has none.
+   */
   readonly partial?: true;
+  /** Skill, command and agent names, from their conventional folders. */
   readonly skills: readonly string[];
   readonly commands: readonly string[];
   readonly agents: readonly string[];
+  /** App names, listed from their folders; absent from an older desktop. */
   readonly apps?: readonly string[];
+  /** A root `.app.json` app config is listed; its apps arrive with Add. */
   readonly rootApp?: boolean;
+  /** Mod and LSP server names from the configs read; absent from an older desktop. */
   readonly mods?: readonly string[];
   readonly lspServers?: readonly string[];
+  /** Hooks or MCP servers are listed; their details arrive with Add. */
   readonly hooks: boolean;
   readonly mcpServers: boolean;
+  /** The MCP server names read from the native manifests and config files. */
   readonly mcpServerNames: readonly string[];
+  /**
+   * Each named MCP server's URL or command line, as its config states it,
+   * for display only. A server whose values are too long is left out.
+   */
   readonly mcpServerEndpoints?: readonly PluginManifestPreviewMcpServer[];
+  /** The repository's README, read on page load; capped in size. */
   readonly readme?: { readonly body: string; readonly truncated?: boolean };
+  /**
+   * One-line descriptions from each skill, command and agent file's front
+   * matter, keyed `skill:<name>`, `command:<name>`, or `agent:<name>` using
+   * the exact member name.
+   * Only the first few files are read, so a large plugin lists some.
+   */
   readonly descriptions?: Readonly<Record<string, string>>;
 }
 
+/** An MCP server's endpoint before Add: a URL, or a command and its args. */
 export type PluginManifestPreviewMcpServer =
   | { readonly name: string; readonly type: 'http'; readonly url: string }
   | {
@@ -30,9 +59,12 @@ export type PluginManifestPreviewMcpServer =
       readonly args?: readonly string[];
     };
 
+/** Why a preview couldn't be read; the page keeps what it already knows. */
 export type PluginManifestPreviewFailure =
+  /** Not a repository the preview can read (only GitHub today). */
   | 'unsupported_source'
   | 'not_found'
+  /** The host asked us to wait; tried again later. */
   | 'rate_limited'
   | 'unavailable';
 
@@ -47,14 +79,17 @@ const FAILURES: ReadonlySet<string> = new Set<PluginManifestPreviewFailure>([
   'unavailable',
 ]);
 
+/** Names are capped so a large repository can't flood a page. */
 export const PLUGIN_MANIFEST_PREVIEW_MAX_NAMES = 200;
 export const PLUGIN_MANIFEST_PREVIEW_NAME_MAX_LENGTH = 128;
 export const PLUGIN_MANIFEST_PREVIEW_README_MAX_LENGTH = 64 * 1024;
 export const PLUGIN_MANIFEST_PREVIEW_DESCRIPTION_MAX_LENGTH = 400;
+/** A server's URL or command, and each of at most 32 args. */
 export const PLUGIN_MANIFEST_PREVIEW_ENDPOINT_MAX_LENGTH = 2048;
 export const PLUGIN_MANIFEST_PREVIEW_MAX_ARGS = 32;
 export const PLUGIN_MANIFEST_PREVIEW_ARG_MAX_LENGTH = 512;
 
+// Shown as one line of text: no control characters or Unicode line breaks.
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
@@ -75,6 +110,10 @@ function displayText(value: unknown, maxLength: number): value is string {
   );
 }
 
+/**
+ * One MCP server's endpoint, bounded for display; `null` when it has no
+ * plain URL or command, or a value is too long or holds control characters.
+ */
 export function parsePluginManifestPreviewMcpServer(
   value: unknown,
 ): PluginManifestPreviewMcpServer | null {
@@ -102,6 +141,7 @@ export function parsePluginManifestPreviewMcpServer(
     return null;
   const args: string[] = [];
   for (const arg of value.args) {
+    // An empty arg is kept: it is part of the command line.
     if (
       typeof arg !== 'string' ||
       arg.length > PLUGIN_MANIFEST_PREVIEW_ARG_MAX_LENGTH ||
@@ -113,6 +153,11 @@ export function parsePluginManifestPreviewMcpServer(
   return { name, type: 'command', command, ...(args.length ? { args } : {}) };
 }
 
+/**
+ * Whether a member or server name shows in Contents: one line, not blank,
+ * within the name length. The producer applies the same rule, so the page
+ * and the wire parser see the same names.
+ */
 export function isPluginManifestPreviewName(value: unknown): value is string {
   return displayText(value, PLUGIN_MANIFEST_PREVIEW_NAME_MAX_LENGTH);
 }
@@ -127,6 +172,7 @@ function names(value: unknown): string[] | null {
   return out;
 }
 
+/** Reads a preview result from the wire; `null` when malformed. */
 export function parsePluginManifestPreviewResult(
   value: unknown,
 ): PluginManifestPreviewResult | null {
@@ -138,6 +184,7 @@ export function parsePluginManifestPreviewResult(
   const skills = names(preview.skills);
   const commands = names(preview.commands);
   const agents = names(preview.agents);
+  // Absent from an older desktop's answer: none named.
   const apps = preview.apps === undefined ? [] : names(preview.apps);
   const mods = preview.mods === undefined ? [] : names(preview.mods);
   const lspServers =
@@ -177,6 +224,7 @@ export function parsePluginManifestPreviewResult(
         text.length <= PLUGIN_MANIFEST_PREVIEW_DESCRIPTION_MAX_LENGTH
       )
         descriptions[key] = text;
+  // A malformed or oversized server is left out; the rest still show.
   const mcpServerEndpoints = Array.isArray(preview.mcpServerEndpoints)
     ? preview.mcpServerEndpoints
         .slice(0, PLUGIN_MANIFEST_PREVIEW_MAX_NAMES)

@@ -8,6 +8,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Display-only translation of the pinned CLI's ACP input shapes. */
 export function cursorToolDisplay(tool: {
   name: string;
   input: unknown;
@@ -26,6 +27,7 @@ export function cursorToolDisplay(tool: {
   if (kind === 'execute' && typeof input.command === 'string')
     return { name: 'Bash', input };
   if (kind === 'search' && typeof input.pattern === 'string') {
+    // Grep can omit its path, so distinguish it from Glob by the CLI's title.
     if (/^Find(?: |$)/.test(name)) return { name: 'Glob', input };
     if (/^grep(?: |$)/.test(name)) return { name: 'Grep', input };
   }
@@ -36,6 +38,8 @@ export function cursorToolDisplay(tool: {
   if (kind === 'fetch' && typeof input.url === 'string')
     return { name: 'WebFetch', input };
 
+  // Titles alone are ambiguous (e.g. "Create Plan: ..."). Only unwrap MCP
+  // arguments when the structured identity agrees with the shared parser.
   if (
     typeof input.providerIdentifier === 'string' &&
     typeof input.toolName === 'string'
@@ -54,6 +58,7 @@ export function cursorToolDisplay(tool: {
   return { name, input };
 }
 
+/** The pinned CLI sends ACP "completed" even when its native tool failed. */
 export function cursorToolOutputIsError(output: unknown): boolean {
   return (
     isRecord(output) &&

@@ -6,6 +6,7 @@ import type {
 export type RelayAuthorityRoute =
   | {
       readonly authority: 'local' | CanopyCoreRelayAuthority;
+      /** The request without its `authority`, as the authority's relay parses it. */
       readonly request: unknown;
     }
   | { readonly invalid: true };
@@ -13,6 +14,7 @@ export type RelayAuthorityRoute =
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** Picks the relay a renderer request names; an unknown authority is never the local one. */
 export function splitRelayAuthority(input: unknown): RelayAuthorityRoute {
   if (!isRecord(input) || !('authority' in input))
     return { authority: 'local', request: input };
@@ -42,11 +44,13 @@ interface RelayAuthorityTarget<Event> {
   invoke(event: Event, input: unknown): Promise<CanopyCoreRelayReply>;
 }
 
+/** The relay each authority reaches; without `webCore` the web core is unavailable. */
 export interface RelayAuthorityTargets<Event> {
   readonly local: RelayAuthorityTarget<Event>;
   readonly webCore?: RelayAuthorityTarget<Event>;
 }
 
+/** One renderer request to exactly one relay, never a fallback to another. */
 export function routeRendererRelayRequest<Event>(
   targets: RelayAuthorityTargets<Event>,
   event: Event,

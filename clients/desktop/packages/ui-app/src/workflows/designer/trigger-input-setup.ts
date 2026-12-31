@@ -1,3 +1,13 @@
+/**
+ * A trigger's inputs (CAN-7836 phase 07, Asks for) as rows: the
+ * `on.<entry>.inputs` map, one row per input in its order. Rows are a view
+ * of the stored map only when they write it back as it is, whatever its
+ * key order; anything else (a property rows don't edit, `required: false`,
+ * a default of another type) is left for YAML. The rules mirror
+ * `normalizePipelineInputs` in `@canopy/pipeline-interop`. Pure: no host,
+ * no React.
+ */
+
 import { isJsonInputValue } from './run-workflow-setup';
 
 export type TriggerInputType =
@@ -18,13 +28,17 @@ export const TRIGGER_INPUT_TYPES: readonly {
   { value: 'json', label: 'JSON' },
 ];
 
+/** One input an entry asks for, as its row edits it. */
 export interface TriggerInputRow {
   readonly name: string;
   readonly type: TriggerInputType;
+  /** Whether `type` is written, as it is for every type but a text one read without it. */
   readonly typed: boolean;
   readonly description: string;
   readonly required: boolean;
+  /** The default as typed: `true`/`false`, a number, a choice, or JSON. */
   readonly defaultText: string;
+  /** A choice input's choices, one per line. */
   readonly optionsText: string;
   readonly minText: string;
   readonly maxText: string;
@@ -42,6 +56,7 @@ export const EMPTY_TRIGGER_INPUT_ROW: TriggerInputRow = {
   maxText: '',
 };
 
+/** `validatePipelineIdentifier`'s rule for an input name. */
 const NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 const DEF_PROPERTIES: ReadonlySet<string> = new Set([
@@ -82,8 +97,14 @@ export const TRIGGER_INPUT_REFUSALS = {
     `Two choices for “${name}” are the same model. Each model can be listed once.`,
 } as const;
 
+/**
+ * How the workflow reads a `model` input's choices and default
+ * (`normalizePipeline`): an alias as the model it names, `null` for an
+ * alias it doesn't know. The host supplies it.
+ */
 export type ModelChoiceResolver = (choice: string) => string | null;
 
+/** The input whose choices and default are read as models. */
 const MODEL_INPUT = 'model';
 
 type InputDefJson = Record<string, unknown>;
@@ -149,6 +170,7 @@ function defOf(row: TriggerInputRow): InputDefJson {
   return def;
 }
 
+/** The inputs rows write, or `undefined` for none (the entry asks nothing). */
 export function writeTriggerInputRows(
   rows: readonly TriggerInputRow[],
 ): Record<string, InputDefJson> | undefined {
@@ -199,6 +221,7 @@ function rowOf(name: string, def: unknown): TriggerInputRow | null {
     typeof fallback === 'boolean'
   )
     defaultText = String(fallback);
+  // Any other default is one rows can't show, and the round trip holds it.
   else if (fallback !== undefined) return null;
   return {
     name,
@@ -213,6 +236,10 @@ function rowOf(name: string, def: unknown): TriggerInputRow | null {
   };
 }
 
+/**
+ * The rows a stored inputs map shows, or null when rows can't write it back
+ * as it is. Unset is no rows.
+ */
 export function readTriggerInputRows(
   inputs: Readonly<Record<string, unknown>> | undefined,
 ): readonly TriggerInputRow[] | null {
@@ -227,6 +254,12 @@ export function readTriggerInputRows(
   return sortedJson(written) === sortedJson(inputs) ? rows : null;
 }
 
+/**
+ * Which of a choice row's choices its default is, as the workflow reads
+ * them: a `model` input's default and choices through `resolveModel`, so a
+ * default naming the model a choice's alias names is that choice. -1 when
+ * it's none.
+ */
 export function defaultChoiceIndex(
   row: TriggerInputRow,
   resolveModel?: ModelChoiceResolver,
@@ -242,6 +275,11 @@ export function defaultChoiceIndex(
     : choices.findIndex((choice) => resolveModel(choice) === model);
 }
 
+/**
+ * Why each row can't be written yet, or null. With `resolveModel`, a
+ * `model` input's choices and default are checked as the workflow reads
+ * them: aliases resolved, so two aliases of one model are a duplicate.
+ */
 export function triggerInputRowProblems(
   rows: readonly TriggerInputRow[],
   resolveModel?: ModelChoiceResolver,
@@ -307,6 +345,8 @@ export function triggerInputRowProblems(
         return TRIGGER_INPUT_REFUSALS.defaultBounds(row.name);
     }
     if (row.type === 'json' && row.defaultText !== '') {
+      // A value `normalizePipelineInputs` takes (`isPipelineInputValue`):
+      // `1e999` parses, as Infinity, but isn't one.
       const parsed = parseJson(row.defaultText);
       if (parsed === null || !isJsonInputValue(parsed.value))
         return TRIGGER_INPUT_REFUSALS.defaultJson(row.name);
@@ -315,6 +355,10 @@ export function triggerInputRowProblems(
   });
 }
 
+/**
+ * Whether rows, as typed, write `inputs` as they are: then they're shown as
+ * typed (`1.`, a choice's trailing line) rather than read back from it.
+ */
 export function triggerInputRowsWrite(
   rows: readonly TriggerInputRow[],
   inputs: Readonly<Record<string, unknown>> | undefined,
@@ -324,12 +368,14 @@ export function triggerInputRowsWrite(
   );
 }
 
+/** The stored list a draft was typed over, as a key that changes with it. */
 export function triggerInputsKey(
   inputs: Readonly<Record<string, unknown>> | undefined,
 ): string {
   return sortedJson(inputs ?? {});
 }
 
+/** Rows that can't be written yet, and the list they were typed over. */
 export interface TriggerInputRowsDraft {
   readonly rows: readonly TriggerInputRow[];
   readonly base: string;

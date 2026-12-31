@@ -18,13 +18,7 @@ import type {
   BrowserProfileSwitchResult,
   BrowserSessionSnapshot,
 } from '@canopy/execution-engine/types/browser';
-import type { BrowserProfileSelection } from '@canopy/protocol/browser-profiles';
 import { isErrnoException } from '../lib/type-guards';
-
-export type BrowserProfileSwitchInput = Omit<
-  BrowserProfileSwitchRequest,
-  'selection'
-> & { selection: BrowserProfileSelection | { kind: 'bot' } };
 
 export interface BrowserSwitchRecord {
   schemaVersion: 1;
@@ -43,8 +37,9 @@ export interface BrowserSwitchRecord {
   result?: BrowserProfileSwitchResult;
 }
 
+/** Fixed field order makes JSON/tool retries independent of object insertion order. */
 export function browserProfileSwitchDigest(
-  request: BrowserProfileSwitchInput,
+  request: BrowserProfileSwitchRequest,
 ): string {
   return createHash('sha256')
     .update(
@@ -53,9 +48,9 @@ export function browserProfileSwitchDigest(
         browserId: request.browserId,
         expectedRuntimeGeneration: request.expectedRuntimeGeneration,
         selection:
-          request.selection.kind === 'named'
-            ? { kind: 'named', profileId: request.selection.profileId }
-            : { kind: request.selection.kind },
+          request.selection.kind === 'task'
+            ? { kind: 'task' }
+            : { kind: 'named', profileId: request.selection.profileId },
         mode: request.mode,
       }),
     )
@@ -166,6 +161,7 @@ function validate(value: unknown): BrowserSwitchRecord {
   return value;
 }
 
+/** Small process-crash journal; the tab binding is repaired from this decision before reuse. */
 export class BrowserSwitchJournal {
   constructor(readonly root: string) {}
   private file(id: string): string {
@@ -177,7 +173,7 @@ export class BrowserSwitchJournal {
     return join(this.root, `${id}.json`);
   }
   async find(
-    request: BrowserProfileSwitchInput,
+    request: BrowserProfileSwitchRequest,
   ): Promise<BrowserSwitchRecord | undefined> {
     const raw = await readProfileJson(this.file(request.operationId));
     if (raw === undefined) return undefined;
@@ -205,7 +201,7 @@ export class BrowserSwitchJournal {
     return record;
   }
   async begin(
-    request: BrowserProfileSwitchInput,
+    request: BrowserProfileSwitchRequest,
     source: BrowserSessionSnapshot,
     target: BrowserSessionSnapshot,
   ): Promise<BrowserSwitchRecord> {
@@ -319,6 +315,7 @@ export async function performBrowserProfileSwitch<T>(
     await journal.update(record, 'complete', result);
     return result;
   } catch (error) {
+    // A committed target remains the target even if loading or final receipt fails.
     if (committed || record.stage === 'target_committed') throw error;
     if (closed) {
       const browser = await adapter.reloadSource();

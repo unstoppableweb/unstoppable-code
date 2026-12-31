@@ -1,4 +1,3 @@
-import { BOT_CONVERSATIONS_COPY } from '@canopy/ui-app/bots';
 import { pluginDisplayAuthor, pluginDisplayName } from '@canopy/ui-shared';
 import { chatTabLabel } from '@canopy/protocol';
 import { describeAgentBaseModel } from '@canopy/protocol/agents';
@@ -9,7 +8,6 @@ import {
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   getModelDisplayName,
   type ChatSearchCatalogEntry,
-  type CoworkWorkEntryMeta,
   type ScheduledActivity,
   type AppAdvisorWatcherSummary,
   type SidebarItem,
@@ -18,7 +16,6 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   APP_ADVISOR_BOT_ID,
-  BOT_PRIMARY_SCOPE_ID,
   botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
@@ -38,11 +35,18 @@ import { useChatStore, navigateToWorktreeChat } from '@/stores/chatStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { openArchivedContainerSurface } from '@/lib/archivedContainerNavigation';
 import { openTrackedPlan } from '@/lib/plans/open-tracked-plan';
-import { chatTabLabelFor } from '@/lib/panels/tab-display';
 import { navigateToLiveChat } from '@/lib/navigation/live-chat-navigation';
 import { workspaceColor } from '@canopy/ui-app';
 import type { PaletteItem, PaletteProjectBadge } from './paletteItems';
 import type { CommandExecutionResult, PaletteCommand } from './paletteCommands';
+
+/**
+ * Tier-0/tier-1 palette providers: pure builders that turn already-fetched
+ * renderer store/hook snapshots into {@link PaletteItem}s. Builders never read
+ * stores themselves (so they stay unit-testable); each item's `execute` closure
+ * reads the latest store state at click time via `getState()`, matching the
+ * existing command-palette pattern.
+ */
 
 const CLOSE: CommandExecutionResult = { closePalette: true };
 
@@ -59,15 +63,21 @@ function firstLine(text: string, max = 80): string {
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 }
 
+// --- Worktree / workspace label resolution -------------------------------
+
 export interface WorktreeLabelIndex {
+  /** `${projectId}/${worktreeId}` → resolved display names. */
   byKey: Map<
     string,
     { workspaceName: string; branchLabel: string; archived?: boolean }
   >;
+  /** `projectId` → workspace name (covers cowork / advisor rows without a worktree). */
   byProject: Map<string, string>;
+  /** `projectId` → the project's sidebar badge. */
   badges: Map<string, PaletteProjectBadge>;
 }
 
+/** A project's badge as the sidebar draws it. */
 export function projectBadge(project: SidebarItem): PaletteProjectBadge {
   const temporary = project.type === 'multi-repo' && project.temporary === true;
   return {
@@ -87,6 +97,7 @@ export function projectBadge(project: SidebarItem): PaletteProjectBadge {
   };
 }
 
+/** Build the `${projectId}/${worktreeId}` → display-name index the chat rows join against. */
 export function buildWorktreeLabelIndex(
   projects: readonly SidebarItem[],
   catalogEntries: readonly ChatSearchCatalogEntry[] = [],
@@ -136,6 +147,9 @@ function resolveChatSubtitle(
   return index.byProject.get(projectId) ?? fallback ?? undefined;
 }
 
+// --- Worktrees -----------------------------------------------------------
+
+/** Worktree rows from `projectsStore.projects` (excludes cowork + hidden worktrees). */
 export function buildWorktreeItems(
   projects: readonly SidebarItem[],
   summaries: Readonly<Record<string, WorktreeSummaryData>> = {},
@@ -167,11 +181,13 @@ export function buildWorktreeItems(
         ...(worktree.branchName && worktree.branchName !== label
           ? { context: worktree.branchName }
           : {}),
+        // Generated summaries draw on chat and diff content.
         subtitleReplayBlocked: Boolean(summaryDescription),
         titleReplayMasked: true,
         subtitleReplayMasked: true,
         keywords: [
           project.name,
+          // The worktree's name, shown under its title in the sidebar.
           worktreeId,
           worktree.branchName,
           worktree.label ?? '',
@@ -193,6 +209,11 @@ export function buildWorktreeItems(
   return items;
 }
 
+/**
+ * Retained state of a catalog entry owned by an archived container: a `null`
+ * retention deadline means the container is locked ("Archived", kept until
+ * deleted); a deadline means it is "Deleted" and the sweep will remove it.
+ */
 function catalogArchiveState(
   entry: ChatSearchCatalogEntry,
 ): 'archived' | 'deleted' | undefined {
@@ -202,6 +223,7 @@ function catalogArchiveState(
     : 'deleted';
 }
 
+/** Archived worktree / Work Entry rows from the tier-1 catalog. */
 export function buildArchivedContainerItems(
   catalogEntries: readonly ChatSearchCatalogEntry[],
   index: WorktreeLabelIndex,
@@ -245,6 +267,8 @@ export function buildArchivedContainerItems(
   });
 }
 
+// --- Chats (tier 0 live + tier 1 catalog) --------------------------------
+
 function chatDedupeKey(
   projectId: string,
   worktreeId: string,
@@ -260,29 +284,10 @@ function isModalOnlyChatProject(projectId: string): boolean {
   );
 }
 
-function openBotChat(projectId: string, chatId: string): void {
-  const botId = botIdForProjectId(projectId);
-  if (botId === null) return;
-  if (botId === APP_ADVISOR_BOT_ID) {
-    useNavigationStore.getState().openAppAdvisor({ chatId });
-    return;
-  }
-  useAppAdvisorStore.getState().openBot(botId, { docked: false, chatId });
-}
-
 function buildLiveChatItem(
   projectId: string,
   worktreeId: string,
-  tab: Pick<
-    ChatTab,
-    | 'id'
-    | 'title'
-    | 'customTitle'
-    | 'description'
-    | 'createdAt'
-    | 'lastEventAt'
-    | 'providerType'
-  >,
+  tab: ChatTab,
   index: WorktreeLabelIndex,
 ): PaletteItem {
   const chatId = tab.id;
@@ -317,10 +322,6 @@ function buildLiveChatItem(
     providerType: tab.providerType,
     archived: false,
     execute: async (): Promise<CommandExecutionResult> => {
-      if (isBotProjectId(projectId)) {
-        openBotChat(projectId, chatId);
-        return CLOSE;
-      }
       await navigateToWorktreeChat({
         projectId,
         worktreeId,
@@ -332,6 +333,16 @@ function buildLiveChatItem(
   };
 }
 
+/**
+ * Route a catalog/query chat entry to the right surface based on its `source`
+ * and owning project: App Advisor window, the cowork standalone-chat surface,
+ * or a worktree live/archive tab.
+ */
+/**
+ * Open the plan's Plan panel in its owning worktree. The opener brings that
+ * worktree on screen first (closing page-like viewers and waiting for its
+ * chats to load) and reports a plan or worktree that is gone as a toast.
+ */
 function navigateToTrackedPlan(
   projectId: string,
   worktreeId: string,
@@ -348,16 +359,38 @@ export async function navigateToChatCatalogEntry(
     return;
   }
   if (entry.source === 'archived-container') {
+    // Chats retained inside an archived worktree/work-entry container. The
+    // catalog's worktreeId slot carries the container id (the archive analog
+    // of work entries occupying that slot). Must be checked BEFORE the
+    // App-Advisor live-tab branch below — archived chats are not live tabs.
+    // Routing per surface (code main page / cowork chat page / App Advisor
+    // popout) lives in the shared helper so Cmd+K, the viewer, and the App
+    // Advisor dispatcher behave identically.
     openArchivedContainerSurface(entry.projectId, entry.worktreeId, {
       chatId: entry.chatId,
     });
     return;
   }
   if (isBotProjectId(entry.projectId)) {
-    openBotChat(entry.projectId, entry.chatId);
+    const botId = botIdForProjectId(entry.projectId);
+    if (botId !== null && botId !== APP_ADVISOR_BOT_ID) {
+      // A custom Bot's chat opens that Bot on that chat in the Bot
+      // renderer, where it stays placed (BOTS-09, CAN-8614).
+      useAppAdvisorStore
+        .getState()
+        .openBot(botId, { docked: false, chatId: entry.chatId });
+      return;
+    }
+    // App Advisor chats are live tabs in its own BrowserWindow; opening the
+    // window with the target `chatId` selects that exact chat's tab (the
+    // App-Advisor analog of the worktree `switchTab`).
+    useNavigationStore.getState().openAppAdvisor({ chatId: entry.chatId });
     return;
   }
   if (entry.source === 'cowork-archive') {
+    // This action switches to the owning cowork workspace before selecting the
+    // legacy archive, so cross-workspace search results cannot resolve against
+    // whichever workspace happened to be active.
     await useStandaloneChatStore
       .getState()
       .openArchivedChatFromSidebar(entry.projectId, entry.chatId);
@@ -376,6 +409,7 @@ export async function navigateToChatCatalogEntry(
   });
 }
 
+/** Catalog sources that are chats (everything except tracked-plan docs). */
 type ChatDocSource = Exclude<ChatSearchCatalogEntry['source'], 'plan'>;
 
 function asChatDocSource(
@@ -423,115 +457,17 @@ function buildCatalogChatItem(
   };
 }
 
-export interface BotHistory {
-  readonly projectId: string;
-  readonly entries: readonly CoworkWorkEntryMeta[];
-}
-
-function addBotHistory(
-  byKey: Map<string, PaletteItem>,
-  history: BotHistory,
-  worktreeChats: Record<string, WorktreeChatState>,
-  index: WorktreeLabelIndex,
-): void {
-  const { projectId, entries } = history;
-  const botId = botIdForProjectId(projectId);
-  if (botId === null) return;
-  const scopes = new Map(entries.map((entry) => [entry.id, entry]));
-  const unread = new Set<string>();
-  for (const entry of entries) {
-    for (const ref of entry.unreadChats ?? []) {
-      const key = chatDedupeKey(projectId, entry.id, ref.chatId);
-      unread.add(key);
-      if (byKey.has(key)) continue;
-      byKey.set(
-        key,
-        buildLiveChatItem(
-          projectId,
-          entry.id,
-          {
-            id: ref.chatId,
-            title: ref.title?.trim() || entry.title,
-            createdAt: entry.lastMessageAt ?? entry.createdAt,
-            providerType: ref.providerType,
-          },
-          index,
-        ),
-      );
-    }
-  }
-  for (const [scope, state] of Object.entries(worktreeChats)) {
-    if (!scope.startsWith(projectId + '/')) continue;
-    const worktreeId = scope.slice(projectId.length + 1);
-    if (worktreeId !== BOT_PRIMARY_SCOPE_ID && !scopes.has(worktreeId))
-      continue;
-    for (const tab of state.tabs) {
-      if (tab.kind === 'file') continue;
-      const key = chatDedupeKey(projectId, worktreeId, tab.id);
-      if (tab.unread) unread.add(key);
-      if (tab.unread === false) unread.delete(key);
-      const item = buildLiveChatItem(projectId, worktreeId, tab, index);
-      const title =
-        worktreeId === BOT_PRIMARY_SCOPE_ID
-          ? chatTabLabelFor({ [scope]: state }, tab)
-          : item.title;
-      byKey.set(key, {
-        ...item,
-        title,
-        keywords: [...(item.keywords ?? []), tab.title, item.title],
-        timestamp:
-          tab.lastEventAt ?? byKey.get(key)?.timestamp ?? item.timestamp,
-      });
-    }
-  }
-  const represented = new Set<string>();
-  for (const [key, item] of byKey) {
-    if (item.navigation.type !== 'chat' || item.navigation.source !== 'live')
-      continue;
-    const { worktreeId } = item.navigation;
-    represented.add(worktreeId);
-    const entry = scopes.get(worktreeId);
-    if (!entry && !unread.has(key)) continue;
-    byKey.set(key, {
-      ...item,
-      ...(entry
-        ? {
-            title: entry.chatCount <= 1 ? entry.title : item.title,
-            subtitle: entry.chatCount > 1 ? entry.title : item.subtitle,
-            keywords: [...(item.keywords ?? []), entry.title, item.title],
-          }
-        : {}),
-      ...(unread.has(key)
-        ? { statusBadge: BOT_CONVERSATIONS_COPY.unread }
-        : {}),
-    });
-  }
-  for (const entry of entries) {
-    if (entry.id === BOT_PRIMARY_SCOPE_ID || represented.has(entry.id))
-      continue;
-    const id = `entry:${projectId}/${entry.id}`;
-    byKey.set(id, {
-      id,
-      kind: 'chat',
-      navigation: { type: 'bot-entry', projectId, worktreeId: entry.id },
-      title: entry.title,
-      titleReplayMasked: true,
-      timestamp: Date.parse(entry.lastMessageAt ?? entry.createdAt),
-      execute: () => {
-        useAppAdvisorStore
-          .getState()
-          .openDocked({ botId, workEntryId: entry.id });
-        return CLOSE;
-      },
-    });
-  }
-}
-
+/**
+ * Merge tier-0 live worktree chats with the tier-1 catalog, deduped by
+ * `(projectId, worktreeId, chatId)` and preferring live store data. Cowork /
+ * plan-explore / code-review synthetic worktree keys are excluded from tier 0
+ * (they are not navigable via `navigateToWorktreeChat`); cowork chats arrive
+ * additively through the catalog instead.
+ */
 export function buildChatItems(
   worktreeChats: Record<string, WorktreeChatState>,
   catalogEntries: readonly ChatSearchCatalogEntry[],
   index: WorktreeLabelIndex,
-  history?: BotHistory,
 ): PaletteItem[] {
   const byKey = new Map<string, PaletteItem>();
 
@@ -545,6 +481,7 @@ export function buildChatItems(
     if (
       isCoworkChatTarget(projectId) ||
       isModalOnlyChatProject(projectId) ||
+      // Default Bot only: `global` is the Orchestrator's legacy chat slot.
       (projectId === APP_ADVISOR_PROJECT_ID &&
         worktreeId === APP_ADVISOR_WORKTREE_ID)
     ) {
@@ -568,19 +505,46 @@ export function buildChatItems(
     if (documentKind !== 'chat') continue;
     const source = asChatDocSource(entry.source);
     if (source === null) {
-      continue;
+      continue; // tracked-plan docs surface through buildPlanItems
     }
     const key = chatDedupeKey(entry.projectId, entry.worktreeId, entry.chatId);
     if (byKey.has(key)) {
-      continue;
+      continue; // prefer live store data
     }
     byKey.set(key, buildCatalogChatItem(entry, source, index));
   }
 
-  if (history) addBotHistory(byKey, history, worktreeChats, index);
   return Array.from(byKey.values());
 }
 
+/**
+ * Item ids already present as chat/plan/archive title rows, so tier-2 content
+ * results can drop duplicates. Chat ids are `chat:<key>`, plan ids
+ * `plan:<key>`, and archive ids `archive:<key>`.
+ */
+export function collectContentDedupeIds(
+  items: readonly PaletteItem[],
+): Set<string> {
+  const ids = new Set<string>();
+  for (const item of items) {
+    if (
+      item.kind === 'chat' ||
+      item.kind === 'plan' ||
+      item.kind === 'archive'
+    ) {
+      ids.add(item.id);
+    }
+  }
+  return ids;
+}
+
+// --- Tracked plans (tier 1 catalog) ---------------------------------------
+
+/**
+ * Tracked-plan title rows from the chat-search catalog.
+ * Plans exist only for real workspace worktrees, so the label index always
+ * applies; the review status renders as the row pill.
+ */
 export function buildPlanItems(
   catalogEntries: readonly ChatSearchCatalogEntry[],
   index: WorktreeLabelIndex,
@@ -626,6 +590,8 @@ export function buildPlanItems(
   return items;
 }
 
+// --- Pipelines -----------------------------------------------------------
+
 export function buildPipelineItems(
   pipelines: readonly PipelineInfo[],
 ): PaletteItem[] {
@@ -650,6 +616,8 @@ export function buildPipelineItems(
     },
   }));
 }
+
+// --- Automations ---------------------------------------------------------
 
 function describeSchedule(activity: ScheduledActivity): string {
   if (activity.schedule.kind === 'cron') {
@@ -679,6 +647,8 @@ export function buildAutomationItems(
   }));
 }
 
+// --- Watchers ------------------------------------------------------------
+
 export function buildWatcherItems(
   watchers: readonly AppAdvisorWatcherSummary[],
 ): PaletteItem[] {
@@ -696,11 +666,17 @@ export function buildWatcherItems(
     timestamp: Date.parse(watcher.firedAt ?? watcher.createdAt) || undefined,
     statusBadge: watcher.status === 'delivery_failed' ? 'FAILED' : undefined,
     execute: (): CommandExecutionResult => {
+      // List-level fallback: the Workflows → Watchers surface has no
+      // focus-a-specific-watcher-by-id deep link, so we land the user on the
+      // watchers list rather than a single row. Upgrade to target-level once
+      // that surface exposes a per-watcher focus hook.
       useNavigationStore.getState().navigate('watchers');
       return CLOSE;
     },
   }));
 }
+
+// --- Agents --------------------------------------------------------------
 
 export function buildAgentItems(
   agents: readonly AgentModelDefinition[],
@@ -725,6 +701,8 @@ export function buildAgentItems(
   }));
 }
 
+// --- Plugins -------------------------------------------------------------
+
 export function buildPluginItems(
   plugins: readonly PluginInfo[],
 ): PaletteItem[] {
@@ -740,6 +718,10 @@ export function buildPluginItems(
     subtitle: plugin.description || undefined,
     keywords: [
       plugin.category ?? '',
+      // The author the Plugins page credits, so a vendor search finds the
+      // same listings in both places, plus the feed's own author: keywords
+      // are matched, never shown, so crediting the vendor need not cost a
+      // search for the publisher.
       pluginDisplayAuthor(plugin.marketplaceId, plugin) ?? '',
       plugin.author ?? '',
       plugin.marketplaceId,
@@ -756,6 +738,8 @@ export function buildPluginItems(
   }));
 }
 
+// --- Skills --------------------------------------------------------------
+
 export function buildSkillItems(
   skills: readonly InstalledSkillInfo[],
 ): PaletteItem[] {
@@ -771,12 +755,17 @@ export function buildSkillItems(
       keywords: [skill.source, skill.custom ? 'custom' : ''],
       timestamp: Date.parse(skill.updatedAt) || undefined,
       execute: (): CommandExecutionResult => {
+        // Store-backed deep link: the pending payload survives the lazy
+        // PluginsPage/SkillsTab mounts (a window CustomEvent fired here would
+        // be dropped whenever those listeners are not attached yet).
         useNavigationStore.getState().openSkillViewer({ sourceId, skillName });
         return CLOSE;
       },
     };
   });
 }
+
+// --- Settings ------------------------------------------------------------
 
 export interface SettingsSectionEntry {
   key: SettingsSection;
@@ -800,11 +789,17 @@ export function buildSettingItems(
   }));
 }
 
+/** An account or organization page inside Settings. */
 export interface AccountOrganizationPageEntry {
   route: SettingsRoute;
   label: string;
 }
 
+/**
+ * The hosted account pages and the Organizations list, opened inside Settings
+ * (or on the web where hosted settings are not openable). Ids carry the web
+ * path under their own prefix, so they never collide with a local section.
+ */
 export function buildAccountOrganizationPageItems(
   entries: readonly AccountOrganizationPageEntry[],
 ): PaletteItem[] {
@@ -825,6 +820,9 @@ export function buildAccountOrganizationPageItems(
   });
 }
 
+// --- Commands ------------------------------------------------------------
+
+/** Wrap the existing palette command catalog as palette items (commands sort last). */
 export function buildCommandItems(
   commands: readonly PaletteCommand[],
 ): PaletteItem[] {
@@ -842,6 +840,13 @@ export function buildCommandItems(
   }));
 }
 
+// --- Tier-2 content results ---------------------------------------------
+
+/**
+ * Build the deferred "In content" rows from tier-2 FTS results, dropping any
+ * whose document already appears as a title match (`existingTitleRowIds`). The
+ * snippet becomes the subtitle and carries FTS highlight ranges.
+ */
 export function buildChatContentItems(
   results: readonly (ChatSearchCatalogEntry & {
     snippet: string;

@@ -45,19 +45,36 @@ import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posth
 export interface ArchivedChatTranscriptModalProps {
   projectId: string;
   worktreeId: string;
+  /** The archived chat being viewed (drives the header + action eligibility). */
   summary: ArchivedChatSummary;
+  /** Restore the archived chat into the live tabs. */
   onRestore: () => void;
   restoreDisabled?: boolean;
   restoreError?: ReactNode;
+  /** Summarize the archived chat into a fresh tab draft. */
   onSummarize?: () => void;
+  /** True while this chat's Restore request is in flight. */
   restoring: boolean;
+  /** True while this chat's Summarize request is in flight. */
   summarizing: boolean;
+  /** Close the viewer (the parent decides whether to return to the list modal). */
   onClose: () => void;
+  /**
+   * Skip the open animation when the viewer mounts on top of an already-visible
+   * backdrop (i.e. it was opened from the archive list modal), avoiding a flash.
+   */
   noEnterAnimation?: boolean;
 }
 
 const transcriptLoadRetryDelaysMs = [0, 150, 400, 900];
 
+/**
+ * Read-only transcript viewer for a single archived chat. Loads the full tab
+ * snapshot via `readArchive`, renders its transcript with the same
+ * {@link ChatMessageList} used by live chats (all interactive handlers omitted,
+ * branch actions hidden), and offers the same Restore / Summarize actions plus
+ * a Cmd+F search box that mirrors the in-chat search behaviour.
+ */
 export function ArchivedChatTranscriptModal({
   projectId,
   worktreeId,
@@ -105,6 +122,8 @@ export function ArchivedChatTranscriptModal({
   const transcriptContainerRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
+  // Load the recent archived transcript page on open. `readArchive` is
+  // non-destructive, so viewing never removes the archive entry.
   useEffect(() => {
     let cancelled = false;
     tabRef.current = null;
@@ -165,10 +184,13 @@ export function ArchivedChatTranscriptModal({
       pageRequest.current += 1;
     };
   }, [projectId, worktreeId, summary.chatId]);
+  // Memoized so the transcript rows (memoized on their `onLoadHistory` prop)
+  // keep a stable callback across unrelated modal re-renders.
   const loadPage = useCallback(
     async (older: boolean, turnId?: string): Promise<void> => {
       const initial = tabRef.current;
       if (!initial) return;
+      // A turn outside the loaded window walks the global history cursor.
       const knownTurn = turnId
         ? initial.transcriptWindow?.turns?.find((turn) => turn.id === turnId)
         : undefined;
@@ -234,6 +256,10 @@ export function ArchivedChatTranscriptModal({
     searchPageSource,
   );
 
+  // The search bar is always present; Cmd+F just focuses it. Registered in the
+  // capture phase with `stopPropagation` so the underlying ChatPanel's
+  // document-level Cmd+F handler does not also fire while this modal is open
+  // (mirrors the modal-search convention noted in ChatPanel).
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent): void => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
@@ -252,6 +278,8 @@ export function ArchivedChatTranscriptModal({
   const turnLabel = `${summary.turnCount} ${
     summary.turnCount === 1 ? 'turn' : 'turns'
   }`;
+  // Same precedence as the list rows: the generated title wins and the raw
+  // `title` is dropped, so the header matches the row the user just clicked.
   const label = getArchivedChatDisplayLabel(summary);
 
   return (
@@ -261,6 +289,10 @@ export function ArchivedChatTranscriptModal({
       noEnterAnimation={noEnterAnimation}
       maxWidth="3xl"
       maxHeight="85vh"
+      // ChatMessageList fills its parent via `position: absolute` and
+      // contributes no intrinsic height, so the dialog card needs a *definite*
+      // height (not just max-height) for the flex-1 transcript area to size.
+      // Without this the body collapses to 0 and only the header renders.
       height="85vh"
       dataTestId="archived-chat-transcript-modal"
       title={

@@ -10,7 +10,6 @@ import {
 } from 'react';
 import { useShallow } from 'zustand/shallow';
 import { useChatStore } from '@/stores/chatStore';
-import { isEmptyFileTab } from '@/stores/chat/tab-utils';
 import { useFileTabUiStore } from '@/stores/fileTabUiStore';
 import {
   getWorktreeCacheKey,
@@ -47,6 +46,7 @@ interface FileSearchPaletteProps {
 
 const RESULT_PAGE_SIZE = 50;
 
+/** Plain files the loading skeleton lays out as result rows. */
 const SAMPLE_RESULTS = [
   { filename: 'index.ts', path: 'src/index.ts', repo: 'storefront' },
   {
@@ -77,6 +77,10 @@ function FileSearchOptionContent({
   );
 }
 
+/**
+ * The result list while the file index loads: the same picker option rows, from
+ * sample files, measured inside `Skeleton`.
+ */
 function FileSearchResultsSkeleton(): JSX.Element {
   return (
     <DelayedLoadingPlaceholder slowNote="Still loading files…">
@@ -147,6 +151,8 @@ export function FileSearchPalette({
     );
   }, [entry, error, fetchFileIndex, isLoading, selectedWorktree]);
 
+  // Rank once per query/index. Scrolling reveals another page from this
+  // cached result set without rescanning files or repeating the sort.
   const allResults = useMemo(() => {
     const repos = entry?.data.repos ?? [];
     return searchFiles(deferredQuery, repos, Infinity, 'path-coverage');
@@ -239,13 +245,18 @@ export function FileSearchPalette({
       absolutePath: result.absolutePath,
       filename: result.filename,
     };
+    // Quick-open from an ACTIVE empty file tab fills that tab (the empty
+    // state advertises this shortcut) instead of opening a second tab.
     const chat = useChatStore.getState();
     const sel = chat.selectedWorktree;
     const wc = sel
       ? chat.worktreeChats[`${sel.projectId}/${sel.worktreeId}`]
       : undefined;
     const activeTab = wc?.tabs.find((tab) => tab.id === wc.activeTabId);
-    if (activeTab && isEmptyFileTab(activeTab)) {
+    if (
+      activeTab?.kind === 'file' &&
+      (activeTab.filePath === undefined || activeTab.filePath === '')
+    ) {
       const assigned = chat.assignFileTab(activeTab.id, file);
       if (assigned === activeTab.id) {
         useFileTabUiStore.getState().setFileTreeVisible(activeTab.id, false);
@@ -344,6 +355,7 @@ export function FileSearchPalette({
 
   return (
     <DialogModal
+      // Opened from the keyboard many times a day: no open or close motion.
       motion="none"
       onClose={onClose}
       title="File search"
@@ -355,6 +367,8 @@ export function FileSearchPalette({
       scrollableBody={false}
       dataTestId="file-search-palette"
     >
+      {/* The palette's own keys: Escape closes from anywhere inside, even a
+          focused result row, which the dialog's Escape leaves to the list. */}
       <div className="flex min-h-0 flex-1 flex-col" onKeyDown={handleKeyDown}>
         <Surface variant="section" boundary="bottom">
           <SearchField

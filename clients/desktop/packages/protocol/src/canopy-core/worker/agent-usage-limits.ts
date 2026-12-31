@@ -21,13 +21,16 @@ import { CanopyRequestMetadataSchema } from '../common';
 import { WORKER_AGENT_GRANTS } from './agent-helpers';
 
 const id = z.string().min(1).max(512);
+/** One desktop app run; a new run never reads a previous run's snapshot. */
 const publisherId = z.string().uuid();
 const revision = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 
+/** Held only by the launching desktop's proven peer to publish passive snapshots. */
 export const WORKER_AGENT_USAGE_LIMITS_PUBLISH_GRANT =
   'worker.agent.usageLimits.publish' as const;
 
 export const WORKER_AGENT_USAGE_LIMITS_CODES = {
+  /** A publish older than, or differing at, the held revision. */
   revisionConflict: 'worker.agent.usageLimitsRevisionConflict',
 } as const;
 
@@ -46,10 +49,12 @@ export type WorkerAgentUsageLimitsGetResult = z.output<
 >;
 export const WorkerAgentUsageLimitsGetErrorSchema =
   CanopyErrorPayloadSchema.extend({
+    // This query has no operation-specific error codes; callers branch on kind.
     code: z.never().optional(),
     retry: CanopyQueryRetryDirectiveSchema,
   });
 
+/** Bounded wire bounds for the published snapshot's nested lists. */
 export const USAGE_LIMITS_MAX_BUCKETS_PER_ACCOUNT = 64;
 export const USAGE_LIMITS_MAX_WINDOWS_PER_BUCKET = 16;
 export const USAGE_LIMITS_MAX_SOURCES = 32;
@@ -85,6 +90,7 @@ export const WorkerAgentUsageLimitsSnapshotStateSchema = z.discriminatedUnion(
     }),
     z.strictObject({
       kind: z.literal('absent'),
+      /** Why main has no passive snapshot to publish for this revision. */
       reason: z.enum(['invalidated', 'unavailable']),
     }),
   ],
@@ -141,6 +147,7 @@ export const WORKER_AGENT_USAGE_LIMITS_INSTRUCTION_DEFINITIONS =
       placement: 'worker-only',
       version: 1,
       requiredGrants: [WORKER_AGENT_USAGE_LIMITS_PUBLISH_GRANT],
+      // Republishing a held revision with the same state is accepted again.
       idempotency: 'inherent',
       params: WorkerAgentUsageLimitsSnapshotPublishParamsSchema,
       result: WorkerAgentUsageLimitsSnapshotPublishResultSchema,

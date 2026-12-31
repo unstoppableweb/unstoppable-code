@@ -10,12 +10,30 @@ import {
 import { mainSharedImportPort } from './shared-import-port';
 import type { SharedImportPort } from '@canopy/desktop-shared/lib/shared-import/port';
 
+/**
+ * The owners behind App Advisor's collection sharing actions (CAN-6003 part
+ * B): the window's collection handlers, the shared collection payload and
+ * import over Electron main's skill and plugin owners, the window's
+ * organization context and memberships, and this chat's AskUserQuestion.
+ */
 export function mainAdvisorCollectionSharingHost(options: {
+  /**
+   * Whether the calling turn is another computer's (`isRemoteTurn`). Read
+   * after each confirmation, since another computer's answer makes the turn
+   * its own (CAN-8335).
+   */
   resolveRemote: () => Promise<boolean>;
   requestUserAnswers: RequestPersonAnswers;
+  /** The import port for a principal; `mainSharedImportPort` by default. */
+  importPort?: (options: { remote: boolean }) => SharedImportPort;
 }): AdvisorCollectionSharingHost {
+  // A turn a controlling computer drives imported in that computer's window
+  // before, as a remote principal; its plugin installs stay one. Remote until
+  // a confirmation's answer reads the turn as this computer's, so a port
+  // built before then fails closed.
   let remote = true;
-  const port = (): SharedImportPort => mainSharedImportPort({ remote });
+  const importPort = options.importPort ?? mainSharedImportPort;
+  const port = (): SharedImportPort => importPort({ remote });
   return {
     selectedOrganizationId,
     memberOrganizationIds,

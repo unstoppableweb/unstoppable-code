@@ -40,6 +40,8 @@ const state = z.strictObject({
   readyForInput: z.boolean().optional(),
 });
 
+// Only lifecycle facts cross this boundary. In particular a hook never
+// forwards its payload, a transcript path or the integration server token.
 const event = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('open'), sdkSessionId: id, at: time }),
   z.strictObject({ kind: z.literal('spawn'), terminalId: id, at: time }),
@@ -60,6 +62,7 @@ const event = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('exit') }),
 ]);
 
+/** Why a window asked for a terminal to be torn down; mirrors the desktop IPC. */
 export const CORE_CLAUDE_TERMINAL_CLEANUP_REASONS = [
   'switch-to-native-send',
   'provider-switch',
@@ -72,8 +75,18 @@ export const CORE_CLAUDE_TERMINAL_CLEANUP_REASONS = [
   'manual',
 ] as const;
 
-export const CORE_CLAUDE_TERMINAL_INTERRUPT_SETTLES_REVISION = 2;
-
+/*
+ * Cleanup and interrupt are admissions. The daemon checks a request against
+ * the live session record and its owner and answers what the desktop peer,
+ * which still hosts the PTY, may do. An admission is spent once: a repeat
+ * for the same session or turn is dropped, never replayed.
+ *
+ * - release: tear down the named session.
+ * - removeArtifacts: no session is live; remove the chat's runtime folder.
+ * - none: nothing is live and the reason keeps the folder.
+ * - dropped: another generation or turn is live, or the request was
+ *   admitted already.
+ */
 const cleanupDecision = z.enum([
   'release',
   'removeArtifacts',
@@ -130,25 +143,10 @@ export const CORE_CLAUDE_TERMINAL_INSTRUCTION_DEFINITIONS =
       }),
       result: z.strictObject({ state }),
     }),
-    'core.agent.claudeTerminal.syncTranscript': defineCanopyInstruction({
-      ...base,
-      params: scope.extend({
-        sessionKey: z.uuid(),
-        sequence: z.number().int().positive(),
-        requestId: z.uuid(),
-        recovery: state
-          .omit({ sessionKey: true })
-          .extend({
-            turnState: z.enum(['starting', 'idle', 'running']),
-          })
-          .optional(),
-        _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
-      }),
-      result: z.strictObject({ state }),
-    }),
     'core.agent.claudeTerminal.cleanup': defineCanopyInstruction({
       ...base,
       params: scope.extend({
+        // The generation the desktop peer hosts, or null when it hosts none.
         sessionKey: z.uuid().nullable(),
         reason: z.enum(CORE_CLAUDE_TERMINAL_CLEANUP_REASONS),
         _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
@@ -158,9 +156,9 @@ export const CORE_CLAUDE_TERMINAL_INSTRUCTION_DEFINITIONS =
     'core.agent.claudeTerminal.interrupt': defineCanopyInstruction({
       ...base,
       params: scope.extend({
+        // The running turn the desktop peer hosts.
         sessionKey: z.uuid(),
         startedAt: time,
-        planImplementationUserMessageId: id.optional(),
         _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
       }),
       result: z.strictObject({ decision: interruptDecision }),

@@ -18,11 +18,37 @@ import { resolveCanopyCloudCredentialContext } from '../canopy-cloud/client';
 import { connectWebCore } from '../canopy-cloud/web-core-connection';
 import { desktopWebCoreBindingOptions } from '../ipc/cloud-chats';
 
+// ---------------------------------------------------------------------------
+// Shared connections in desktop chats (CAN-6243, CAN-6246, CAN-6247).
+//
+// A chat in an organization project asks the web core for a claim
+// (`core.integration.sharedConnection.session.issue`) and sends it with every
+// call to the project's shared connections. The web core decides whether the
+// person may use them and pins the chat to the project; the hosted proxy
+// re-checks every call. This copy is only what to bind: it never widens
+// access, because a stale or tampered list cannot pass the proxy.
+//
+// Claims are kept per signed-in key and chat for a few minutes, so every turn
+// of a chat does not open a web core connection. A claim is bound to the key
+// that asked for it, so another key (a new sign-in, another account) never
+// reuses it. A removed person or connection is refused by the proxy at once;
+// a connection added to the project is picked up by asking again (`fresh`).
+// ---------------------------------------------------------------------------
+
+/**
+ * `unavailable`: the web core does not offer shared connections (an older
+ * web); `refused`: the person may not use them here, with the web core's
+ * reason to show.
+ */
 export type SharedConnectionSessionRead =
   | { readonly kind: 'ok'; readonly value: SharedConnectionSessionIssueResult }
   | { readonly kind: 'unavailable' }
   | { readonly kind: 'refused'; readonly message: string };
 
+/**
+ * A scheduled run's claim (CAN-6252): no one attends it, so it may call
+ * read-only tools and these writes (tool names by connection id) only.
+ */
 export interface ScheduledClaimRequest {
   readonly writes?: Readonly<Record<string, readonly string[]>>;
 }
@@ -60,6 +86,7 @@ type Client = CanopyClient<
 export function createWebCoreSharedConnectionCalls(): SharedConnectionCalls {
   return {
     async issue(projectId, chatId, scheduled) {
+      // Not behind the cloud chats flag: the web core gates the call itself.
       const binding = {
         ...desktopWebCoreBindingOptions(),
         isEnabled: (): boolean => true,
@@ -108,6 +135,8 @@ export function createWebCoreSharedConnectionCalls(): SharedConnectionCalls {
           REFUSALS.has(error.payload.kind)
         )
           return { kind: 'refused', message: error.payload.message };
+        // A web from before scheduled claims refuses their fields; to it,
+        // scheduled runs have no shared connections.
         if (
           scheduled !== undefined &&
           error instanceof CanopyClientError &&
@@ -120,15 +149,23 @@ export function createWebCoreSharedConnectionCalls(): SharedConnectionCalls {
   };
 }
 
+/** How long a chat's claim and connection list are reused. */
 const REUSE_MS = 5 * 60_000;
+/** Ask again well before a claim expires. */
 const EXPIRY_MARGIN_MS = 60 * 60_000;
 
 export interface SharedConnectionSessions {
+  /**
+   * The chat's claim and the project's connections in force. `fresh` asks
+   * the web core again instead of reusing a kept claim, for a connection the
+   * project's setup names that the kept list does not hold yet.
+   */
   forChat(
     projectId: string,
     chatId: string,
     options?: {
       readonly fresh?: boolean;
+      /** A scheduled run's claim, with its allowed writes (CAN-6252). */
       readonly scheduled?: ScheduledClaimRequest;
     },
   ): Promise<SharedConnectionSessionRead>;
@@ -136,6 +173,7 @@ export interface SharedConnectionSessions {
 
 export function createSharedConnectionSessions(deps: {
   calls: SharedConnectionCalls;
+  /** Who is signed in: a claim is kept only for the key that asked for it. */
   owner: () => Promise<string>;
   now?: () => number;
 }): SharedConnectionSessions {
@@ -148,6 +186,8 @@ export function createSharedConnectionSessions(deps: {
   return {
     async forChat(projectId, chatId, options) {
       const scheduled = options?.scheduled;
+      // An attended and a scheduled claim, or two write lists, never share
+      // a kept claim.
       const run =
         scheduled === undefined
           ? 'attended'
@@ -163,6 +203,8 @@ export function createSharedConnectionSessions(deps: {
       const pending = deps.calls
         .issue(projectId, chatId, scheduled)
         .then((read) => {
+          // Only an issued claim is kept: a refusal is asked again next time,
+          // so a person added to the project gets the connections at once.
           if (read.kind === 'ok') {
             const expires = Date.parse(read.value.expiresAt);
             const until = Math.min(
@@ -182,6 +224,7 @@ export function createSharedConnectionSessions(deps: {
 
 let production: SharedConnectionSessions | null = null;
 
+/** The app's shared connection sessions, over the web core. */
 export function sharedConnectionSessions(): SharedConnectionSessions {
   production ??= createSharedConnectionSessions({
     calls: createWebCoreSharedConnectionCalls(),

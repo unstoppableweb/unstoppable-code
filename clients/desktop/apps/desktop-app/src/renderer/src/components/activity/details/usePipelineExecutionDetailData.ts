@@ -13,8 +13,15 @@ import {
 } from '@/stores/pipelineDetailCoordinator';
 import type { ArchivedPipelineSource } from './pipelineDetailTypes';
 
+/** Stable empty list for archived-mode selectors (never allocate in a selector). */
 const EMPTY_CHILD_SUMMARIES: ExecutionSummary[] = [];
 
+/**
+ * Resolves the owner a detail's lease is held under. An explicit owner
+ * (including `null` for ownerless runs) wins; `undefined` captures the
+ * worktree selected when the detail mounted, which is what the legacy modal
+ * did. A later selection change never moves the captured owner.
+ */
 export function useResolvedPipelineDetailOwner(
   owner: PipelineDetailOwner | null | undefined,
 ): PipelineDetailOwner | null {
@@ -32,6 +39,7 @@ export interface PipelineExecutionDetailData {
   archived: boolean;
   summary?: ExecutionSummary;
   state?: ExecutionState;
+  /** The snapshot read failed and no state is available. */
   loadFailed: boolean;
   childSummaries: ExecutionSummary[];
   rootSummary?: ExecutionSummary;
@@ -39,6 +47,12 @@ export interface PipelineExecutionDetailData {
   advisorSnapshot?: PipelineAdvisorSnapshot;
 }
 
+/**
+ * Reads the execution shown by a detail body. Live executions are held by a
+ * phase 02 detail lease while `enabled`; archived executions are read once
+ * through the archive transport and held locally, so the live pipeline store
+ * never learns about them.
+ */
 export function usePipelineExecutionDetailData({
   rootExecutionId,
   activeExecutionId,
@@ -71,6 +85,9 @@ export function usePipelineExecutionDetailData({
   const liveState = usePipelineRunsStore((s) =>
     archived ? undefined : s.statesById[activeExecutionId],
   );
+  // Keep the root leased while this view is open so switching to or from a
+  // child cannot drop its last lease mid-commit; the child lease registers
+  // before its snapshot read and evicts its detail on release.
   const { loadFailed: rootLoadFailed } = usePipelineExecutionDetailLease(
     owner,
     rootExecutionId,
@@ -109,6 +126,8 @@ export function usePipelineExecutionDetailData({
       : undefined,
   );
 
+  // Archived summaries resolve breadcrumbs, child drill-in, and rerun lineage
+  // labels without touching the live pipeline store.
   useEffect(() => {
     if (archivedSource === undefined) return undefined;
     let cancelled = false;
@@ -120,7 +139,9 @@ export function usePipelineExecutionDetailData({
       .then((response) => {
         if (!cancelled) setArchivedSummaries(response.executions);
       })
-      .catch(() => {});
+      .catch(() => {
+        // Summaries are presentation sugar; state loads independently below.
+      });
     return (): void => {
       cancelled = true;
     };

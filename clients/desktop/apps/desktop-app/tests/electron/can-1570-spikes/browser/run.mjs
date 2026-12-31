@@ -1,4 +1,25 @@
 #!/usr/bin/env node
+// CAN-1570 technical spikes probe runner body (planning-only evidence).
+//
+// Run through the documented entry wrapper
+// scripts/probes/can-1570-spikes/spike-probe.mjs, which spawns this
+// file by path. Options: [--prepare-only] [--measure-cost-on-lab-heavy]
+// [--out-dir=.playwright/can-1570-spikes] [--deadline-ms=900000]
+// [--case-timeout-ms=12000] [--settle-ms=400]
+//
+// Step 1 prepares the pinned Electron binary through the central
+// scripts/lib/electron-binary.mjs helper. That is the only step that may use
+// the network (a toolchain download), and it finishes before any probe
+// listener exists. Step 2 launches the probe app (./app) with hidden windows,
+// a disposable work directory, a minimal environment, and Chromium external DNS
+// disabled (loopback names excepted), then enforces a whole-probe deadline by killing the process
+// group. The raw JSON report is written under .playwright/ (not committed).
+//
+// RELOCATION: this file imports electron/package.json and the probe app
+// imports electron, so the whole browser/ tree must live under
+// apps/desktop-app (check:electron-boundary). When it moves to
+// apps/desktop-app/tests/electron/can-1570-spikes/browser/, update the
+// electron-binary import below; repoRoot is found by walking up.
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -29,6 +50,7 @@ const repoRoot = findRepoRoot(here);
 const appDir = path.join(here, 'app');
 const require = createRequire(import.meta.url);
 
+/** The nearest ancestor that owns scripts/lib/electron-binary.mjs. */
 function findRepoRoot(start) {
   for (let dir = start; ; dir = path.dirname(dir)) {
     if (existsSync(path.join(dir, 'scripts', 'lib', 'electron-binary.mjs'))) {
@@ -51,6 +73,7 @@ async function main() {
   const runId = `${new Date().toISOString().replaceAll(/[:.]/g, '-')}-${randomBytes(3).toString('hex')}`;
   const command = ['node', PROBE_ENTRY, ...process.argv.slice(2)].join(' ');
 
+  // ── Step 1: toolchain (separate from probe egress) ──
   const version = electronVersion();
   if (version !== PINNED_ELECTRON) {
     throw new Error(
@@ -72,6 +95,7 @@ async function main() {
   );
   if (options.prepareOnly) return 0;
 
+  // ── Step 2: the probe itself ──
   const outDir = path.join(repoRoot, options.outDir);
   mkdirSync(outDir, { recursive: true });
   const workDir = mkdtempSync(path.join(tmpdir(), 'can1570-probe-'));
@@ -80,6 +104,9 @@ async function main() {
   mkdirSync(home);
   mkdirSync(tmp);
   const rawReportPath = path.join(workDir, 'app-report.json');
+  // The S2 cost run measures the Browser Lab `heavy` case. Its paired
+  // 127.0.0.1 and localhost listeners make the cross-site frames
+  // out-of-process, and they live in this process, not in the probe app.
   const lab = options.labHeavy ? await listenPairedBrowserLabServers() : null;
   const externalPageUrl = lab
     ? `${lab.primary.origin}/browser-lab/heavy`
@@ -129,7 +156,9 @@ async function main() {
       if (process.platform === 'win32')
         spawn('taskkill', ['/pid', String(child.pid), '/t', '/f']);
       else process.kill(-child.pid, 'SIGKILL');
-    } catch {}
+    } catch {
+      // already gone
+    }
   };
   const hardDeadline = setTimeout(
     killTree,
@@ -146,10 +175,13 @@ async function main() {
   });
   clearTimeout(hardDeadline);
   if (lab) await lab.close();
+  // Kill any orphaned helpers left in the probe's process group.
   if (process.platform !== 'win32') {
     try {
       process.kill(-child.pid, 'SIGKILL');
-    } catch {}
+    } catch {
+      // group already empty
+    }
   }
 
   let report;

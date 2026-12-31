@@ -18,22 +18,34 @@ import {
   ManagedDelegationQueryErrorSchema,
 } from './operations';
 
+/*
+ * Managed delegation viewer reads and change feeds (CAN-3166, CAN-9909):
+ * the desktop delegation viewer's reads of stored and live delegations,
+ * served by core-daemon for the launching desktop peer. They share the
+ * `core.managedDelegation` grants and error codes with the operations in
+ * `./operations`; `core.delegation.*` stays reserved for cross-host
+ * RuntimeDelegation records.
+ */
+
 const id = z.string().min(1).max(512);
 const nonNegativeInt = z.number().int().nonnegative();
 const positiveInt = z.number().int().min(1);
 const revisionHash = z.string().regex(/^[a-f0-9]{40,64}$/);
 
+/** Worktree scope params shared by delegation scope queries and controls. */
 export const DelegationScopeParamsSchema = z.strictObject({
   projectId: id,
   worktreeId: id,
 });
 
+/** Root chat target params shared by delegation chat queries and controls. */
 export const DelegationChatParamsSchema = z.strictObject({
   projectId: id,
   worktreeId: id,
   chatId: id,
 });
 
+/** Isolated worktree read params pinned to the delegate's starting revision. */
 export const DelegationRevisionParamsSchema = z.strictObject({
   projectId: id,
   worktreeId: id,

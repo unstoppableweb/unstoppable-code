@@ -41,6 +41,18 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
 import { getDaemonOwnerSession } from './electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/*
+ * Delegated command output spools on core-daemon, their single writer
+ * (CAN-9909). A delegated Codex run streams each command's output into a
+ * spool and reads it back once when the command completes. Electron main
+ * keeps the DelegationCommandSpools interface the run uses, but every spool
+ * lives in the daemon: main draws one generation UUID per run owner and
+ * names each spool by its command key, never a path, and never writes the
+ * spool directory. Fails closed, typed: every refusal is a
+ * CanopyOperationError, never a file fallback, so the run's storage error
+ * surfaces instead.
+ */
+
 const ACQUIRE = 'core.agent.commandSpool.acquire';
 const APPEND = 'core.agent.commandSpool.append';
 const READ = 'core.agent.commandSpool.read';
@@ -55,6 +67,7 @@ const OPERATIONS = {
 } as const;
 type Operation = (typeof OPERATIONS)[keyof typeof OPERATIONS];
 
+/** One validated call, its params typed by its operation. */
 export type CommandSpoolCall =
   | {
       operation: typeof OPERATIONS.acquire;
@@ -77,9 +90,12 @@ export type CommandSpoolCall =
       params: CoreAgentCommandSpoolCloseParams;
     };
 
+// A delegated run's transcript shows these as its storage error, as they
+// are: what failed, why, then what to do (docs/ux-writing/errors.md).
 const NOT_STAGED = "Couldn't stage the delegated command's output.";
 const UNAVAILABLE_CODE = 'core.agent.commandSpool.unavailable';
 
+/** The owner the Codex host port hands a delegated run. */
 type DelegationCommandSpools = CodexDelegationCommandSpoolsContract;
 type CommandSpool = Awaited<ReturnType<DelegationCommandSpools['acquire']>>;
 
@@ -102,12 +118,15 @@ function unavailable(
   );
 }
 
+/** Every desktop platform routes; Windows main is its daemon's proven peer. */
 export const DAEMON_COMMAND_SPOOL_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
+/** A cold daemon start fits inside it; a stalled one never holds a run. */
 export const DAEMON_COMMAND_SPOOL_CALL_TIMEOUT_MS = 60_000;
 
+/** The daemon calls of one generation, each validated before it is sent. */
 export interface CommandSpoolCalls {
   acquire(generation: string, key: string): Promise<void>;
   append(generation: string, key: string, text: string): Promise<void>;
@@ -121,9 +140,11 @@ export interface CommandSpoolCalls {
 }
 
 export interface DaemonCommandSpoolRouteOptions {
+  readonly platform?: PlatformOperatingSystem | null;
   readonly reachable: () => boolean;
   readonly daemonDataRoot: () => Promise<string>;
   readonly sameDataRoot: (daemonRoot: string) => Promise<boolean>;
+  /** Sends one validated call on main's route session. */
   readonly send: (call: CommandSpoolCall) => Promise<unknown>;
 }
 
@@ -164,7 +185,10 @@ function withinCallBound<T>(
 export function createDaemonCommandSpoolRoute(
   options: DaemonCommandSpoolRouteOptions,
 ): CommandSpoolCalls {
-  const platform = hostPlatform();
+  const platform =
+    options.platform === undefined ? hostPlatform() : options.platform;
+  // A generation's data root is checked once, before its first send; the
+  // route session checks it again with every send.
   const checkedRoots = new Set<string>();
 
   async function checkDataRoot(generation: string): Promise<void> {
@@ -180,6 +204,7 @@ export function createDaemonCommandSpoolRoute(
             error,
           );
     });
+    // Only a restart fixes another data root: never repeat the call.
     if (!sameRoot)
       throw unavailable(
         `${NOT_STAGED} Quit and reopen the app so the background service uses this data folder.`,
@@ -204,6 +229,7 @@ export function createDaemonCommandSpoolRoute(
       });
     if (!options.reachable())
       throw unavailable(`${NOT_STAGED} The background service isn't running.`);
+    // Bounded and typed before any send: a UUID, a command key and text only.
     const parsed = paramsSchema.safeParse(params);
     if (!parsed.success)
       throw new CanopyOperationError(
@@ -215,11 +241,14 @@ export function createDaemonCommandSpoolRoute(
         parsed.error,
       );
     await checkDataRoot(parsed.data.generation);
+    // An append is not idempotent: once sent, an unread reply may still have
+    // staged its text, so it is never repeated.
     const afterSend =
       operation === OPERATIONS.append ? 'never' : 'same_request';
     const answer = await options
       .send(toCall(parsed.data))
       .catch((error: unknown) => {
+        // The client's own check of the reply is not a daemon refusal.
         if (
           error instanceof CanopyOperationError &&
           error.message !== `${operation} returned an invalid result.`
@@ -290,14 +319,33 @@ export function createDaemonCommandSpoolRoute(
   };
 }
 
+/** How a spool owner stages appends before it sends them. */
+export interface CommandSpoolCoalescing {
+  /**
+   * Staged code units that send an append at once; at most the protocol's
+   * append limit, which is also the default.
+   */
+  readonly flushCodeUnits?: number;
+  /** An idle spool sends what it staged after this many milliseconds. */
+  readonly flushDelayMs?: number;
+}
+
+/**
+ * Codex streams a command's output in many small deltas, and each send is a
+ * round trip on main's shared daemon lane inside the run's serial event
+ * lane. A spool stages deltas in main and sends them as one append, so a
+ * chatty command costs one send per 512 Ki code units, not one per delta.
+ */
 export const DAEMON_COMMAND_SPOOL_FLUSH_CODE_UNITS =
   CORE_AGENT_COMMAND_SPOOL_MAX_CHUNK;
+/** Bounds how long staged output waits in main while its command is quiet. */
 export const DAEMON_COMMAND_SPOOL_FLUSH_DELAY_MS = 250;
 
 interface ClientSpool {
   readonly key: string;
   readonly spool: CommandSpool;
   disposed: boolean;
+  /** The first failure, latched: the spool then refuses everything with it. */
   failure?: { readonly error: Error };
   pending: string[];
   pendingCodeUnits: number;
@@ -306,10 +354,31 @@ interface ClientSpool {
   discardPromise?: Promise<void>;
 }
 
+/**
+ * One delegated run generation's spools, kept in the daemon. Same contract as
+ * core-runtime's in-process owner: construction sends nothing, a live key
+ * answers its spool, a failed spool stays closed, `read` reads once, and
+ * `close` is idempotent. Appends are staged and sent coalesced (see
+ * DAEMON_COMMAND_SPOOL_FLUSH_CODE_UNITS); every send goes one at a time in
+ * order on one lane, and a read first sends what is staged, so the read
+ * returns every append in order. A failed send latches the spool, and the
+ * next append or read rejects with that failure. Discard and close drop
+ * staged text unsent: the daemon removes the spool either way.
+ */
 export function createDaemonBackedCommandSpools(
   calls: CommandSpoolCalls,
+  generation: string = randomUUID(),
+  coalescing: CommandSpoolCoalescing = {},
 ): DelegationCommandSpools {
-  const generation = randomUUID();
+  const flushCodeUnits = Math.min(
+    Math.max(
+      1,
+      coalescing.flushCodeUnits ?? DAEMON_COMMAND_SPOOL_FLUSH_CODE_UNITS,
+    ),
+    CORE_AGENT_COMMAND_SPOOL_MAX_CHUNK,
+  );
+  const flushDelayMs =
+    coalescing.flushDelayMs ?? DAEMON_COMMAND_SPOOL_FLUSH_DELAY_MS;
   const live = new Map<string, ClientSpool>();
   let tail: Promise<void> = Promise.resolve();
   let closePromise: Promise<void> | undefined;
@@ -341,6 +410,7 @@ export function createDaemonBackedCommandSpools(
     state.pendingCodeUnits = 0;
   }
 
+  /** Sends what the spool staged, on the lane; latches a failure. */
   function flush(state: ClientSpool): Promise<void> {
     if (state.timer !== undefined) clearTimeout(state.timer);
     state.timer = undefined;
@@ -350,6 +420,7 @@ export function createDaemonBackedCommandSpools(
     state.pendingCodeUnits = 0;
     return enqueue(async (): Promise<void> => {
       if (state.failure) throw state.failure.error;
+      // Discarded or closed while staged: the daemon removes it anyway.
       if (state.disposed) return;
       try {
         for (
@@ -377,6 +448,7 @@ export function createDaemonBackedCommandSpools(
       pages.push(page.text);
       offset += page.text.length;
       if (offset >= page.length) return pages.join('');
+      // A short page that ends before the spool does would never finish.
       if (page.text.length === 0)
         throw new Error("The command's output ended early");
     }
@@ -402,14 +474,13 @@ export function createDaemonBackedCommandSpools(
               if (text.length === 0) return Promise.resolve();
               state.pending.push(text);
               state.pendingCodeUnits += text.length;
-              if (
-                state.pendingCodeUnits >= DAEMON_COMMAND_SPOOL_FLUSH_CODE_UNITS
-              )
-                return flush(state);
+              // A full batch goes now, and the append waits for it.
+              if (state.pendingCodeUnits >= flushCodeUnits) return flush(state);
               state.timer ??= setTimeout(() => {
                 state.timer = undefined;
+                // A failure is latched for the next append or read.
                 flush(state).catch(() => undefined);
-              }, DAEMON_COMMAND_SPOOL_FLUSH_DELAY_MS);
+              }, flushDelayMs);
               state.timer.unref?.();
               return Promise.resolve();
             },
@@ -457,7 +528,9 @@ export function createDaemonBackedCommandSpools(
           state.readPromise = undefined;
         }
         live.clear();
+        // Sends already on the lane finish first; staged text is dropped.
         closePromise = tail.then(async (): Promise<void> => {
+          // A generation that never staged anything has nothing to close.
           if (sent) await calls.close(generation);
         });
       }
@@ -466,6 +539,13 @@ export function createDaemonBackedCommandSpools(
   };
 }
 
+/**
+ * The calls on main's shared-lane route session: after a verified owner
+ * adoption it replaces a handshake opened before the takeover once, and the
+ * daemon refuses a call past its deadline. While another route's call is in
+ * flight on that socket, a call waits for it to go idle within its own
+ * deadline and retries.
+ */
 export function commandSpoolSender(
   host: Omit<
     ElectronDaemonRouteSessionOptions<ElectronDaemonClient>,
@@ -512,6 +592,8 @@ export function commandSpoolSender(
           },
         );
       } catch (error) {
+        // Only a busy refusal (refused before any send) waits; idle() answers
+        // false for anything else and once the deadline passes.
         const busy =
           error instanceof CanopyOperationError ? error.runtimeCause : null;
         if (
@@ -527,6 +609,7 @@ export function commandSpoolSender(
 
 let route: CommandSpoolCalls | undefined;
 
+/** The production calls, shared by every run's spool owner. */
 function getDaemonCommandSpoolCalls(): CommandSpoolCalls {
   route ??= createDaemonCommandSpoolRoute({
     reachable: () => !getElectronDaemonHealth().isLatched(),
@@ -538,6 +621,7 @@ function getDaemonCommandSpoolCalls(): CommandSpoolCalls {
       connections: getElectronDaemonConnections,
       filesContext: getElectronDaemonFilesContext,
       sameDataRoot: (root) => isSameDataRoot(root, getDataDir()),
+      // A spool call has no in-process fallback to note.
       health: {
         isLatched: () => getElectronDaemonHealth().isLatched(),
         enableConsumer: () => undefined,
@@ -551,6 +635,7 @@ function getDaemonCommandSpoolCalls(): CommandSpoolCalls {
   return route;
 }
 
+/** One delegated run generation's spool owner, kept by core-daemon. */
 export function createDaemonCommandSpools(): DelegationCommandSpools {
   return createDaemonBackedCommandSpools(getDaemonCommandSpoolCalls());
 }

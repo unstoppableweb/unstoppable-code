@@ -8,11 +8,19 @@ import {
   CanopyKeyedRetryDirectiveSchema,
 } from '../errors';
 
+/*
+ * `worker.agent.helper.run` (CAN-4122): one helper model call (branch name,
+ * commit message, summary, review, diagram, automation text, local memory,
+ * pipeline advisor turn) on a worker, as the child dispatch of a
+ * `core.helper.run` operation. Params carry ids only; the request itself is
+ * staged by the owning core's host until CAN-4115 makes it portable.
+ */
 export const WORKER_AGENT_GRANTS = {
   execute: 'worker.agent.execute',
   auth: 'worker.agent.auth',
   read: 'worker.agent.read',
   usageRead: 'worker.agent.usage.read',
+  /** Settling the agent worker's host requests; the owner alone holds it. */
   host: 'worker.agent.host',
 } as const;
 
@@ -42,19 +50,6 @@ export const WORKER_AGENT_HELPER_KINDS = [
   'worktree_summary',
 ] as const;
 export type WorkerAgentHelperKind = (typeof WORKER_AGENT_HELPER_KINDS)[number];
-
-export type BotHelperKind =
-  | 'bot_avatar_generation'
-  | 'bot_share_fix'
-  | 'bot_job_suggestion';
-
-export function isBotHelperKind(kind: string): kind is BotHelperKind {
-  return (
-    kind === 'bot_avatar_generation' ||
-    kind === 'bot_share_fix' ||
-    kind === 'bot_job_suggestion'
-  );
-}
 
 export const WORKER_AGENT_HELPER_ERROR_CODES = [
   'worker.agent.helperLaunchUnavailable',
@@ -149,6 +144,14 @@ export const WORKER_AGENT_HELPER_INSTRUCTION_DEFINITIONS =
     'worker.agent.helper.run': defineCanopyInstruction({
       plane: 'worker',
       domain: 'agent',
+      // 2 (CAN-9804): the `slack_agent_routing` kind, which a version 1
+      // reader rejects. 3 (CAN-9803): the `slack_relevance` kind, which a
+      // version 2 reader rejects. 4 (CAN-9946): the `bot_avatar_generation`
+      // kind, which a version 3 reader rejects. 5 (CAN-10030): the
+      // `bot_share_fix` kind, which a version 4 reader rejects. 6
+      // (CAN-10503): the `gmail_trigger_poll` kind, which a version 5 reader
+      // rejects. 7 (CAN-10625): the `bot_job_suggestion` kind, which a
+      // version 6 reader rejects.
       version: 7,
       placement: 'target-selectable',
       idempotency: 'keyed',

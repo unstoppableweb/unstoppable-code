@@ -15,9 +15,17 @@ export interface FileReadOnlyCodeProps {
   readonly scrollBinding?: FileContentScrollBinding;
   readonly reveal?: FileLineReveal;
   readonly revealReady?: boolean;
+  /**
+   * Stable host file identity when this component is reused across files.
+   * Hosts may instead key the component by file. Content edits never replay.
+   */
   readonly fileIdentity?: string;
 }
 
+/**
+ * Center a line target in its own scroller. Only `scrollTop` of `container`
+ * changes, so the surrounding chat or page never moves.
+ */
 function centerLineTarget(container: HTMLElement, target: HTMLElement): void {
   const containerTop =
     container.getBoundingClientRect().top + container.clientTop;
@@ -58,6 +66,8 @@ export function FileReadOnlyCode({
     [bindScroller],
   );
 
+  // One scroll per request: mounting (content ready, or entering raw mode)
+  // and each new file/line/revision. Content edits and reloads do not replay it.
   const revealKey =
     line === undefined ? null : `${line}:${lineEnd ?? ''}:${revision ?? ''}`;
   useEffect(() => {
@@ -97,6 +107,8 @@ export function FileReadOnlyCode({
         <>
           {highlight.segments.before}
           <FileLineRangeHighlight
+            // A terminal newline creates an empty final source line, but
+            // creates no final CSS line box. Reserve that row without text.
             style={{
               minHeight: `${highlight.range.lineEnd - highlight.range.line + 1}lh`,
             }}
@@ -104,6 +116,8 @@ export function FileReadOnlyCode({
             data-line-start={highlight.range.line}
             data-line-end={highlight.range.lineEnd}
           >
+            {/* A zero-width, line-tall target keeps blank and empty final
+                lines measurable without adding text to the file. */}
             <span
               ref={targetRef}
               aria-hidden

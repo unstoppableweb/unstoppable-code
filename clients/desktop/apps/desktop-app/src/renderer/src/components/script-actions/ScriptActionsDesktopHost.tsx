@@ -8,6 +8,10 @@ import {
 import { useDesktopScriptActionsReviewProps } from './desktopScriptActions';
 import { showScriptActionsFoundToast } from './scriptActionsFoundToast';
 
+/**
+ * The window's script review dialog and post-add notices. Startup, watcher,
+ * manual and review-open rescans never emit `found`, so they never toast.
+ */
 export function ScriptActionsDesktopHost(): JSX.Element {
   const [review, setReview] = useState<ScriptActionsReviewOpenRequest | null>(
     null,

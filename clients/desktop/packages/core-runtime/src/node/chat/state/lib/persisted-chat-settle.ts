@@ -8,7 +8,6 @@ import {
   persistedInterruptedTurnRange,
   persistedTurnEndsInAnswer,
   isSyntheticSettlementMessage,
-  selectInterruptedSettlementTime,
   supersedeToolInterruptions,
   type SettlementAnswerTracker,
 } from '@canopy/agent-transcript/settlement';
@@ -31,22 +30,18 @@ import {
 import { withTurnEnd } from './chat-turn-ends';
 import { withInterruptedTurn } from './chat-turn-succession';
 
-export { persistedInterruptedSettlementTime, selectInterruptedSettlementTime };
-
+/** Whether persisted reducer state still records a live turn, irrespective of
+ * the legacy runtime status. Host reconciliation owns the liveness decision.
+ */
 export function hasOpenPersistedChatTurn(value: unknown): boolean {
   return hydrateChatTurnState(value)?.current !== undefined;
 }
 
-export function endPersistedChatTurnForRestart(
-  turn: ChatRuntimeState['turn'],
-  endedAt: number,
-): ChatRuntimeState['turn'] {
-  const state = hydrateChatTurnState(turn);
-  return state?.current === undefined
-    ? turn
-    : serializeChatTurnState(settleChatTurnForRestart(state, endedAt).state);
-}
-
+/**
+ * Close every open `turn_timer` block. Used when a transcript leaves live
+ * streaming ownership (archive of an interrupted chat, fork of a streaming
+ * source) so the copy never renders a running timer.
+ */
 export function closeOpenPersistedTurnTimers(
   messages: PersistedChatMessage[],
   completedAt: number,
@@ -114,6 +109,7 @@ function settleToolResultGroupKey(message: PersistedChatMessage): string {
   ].join('|');
 }
 
+/** Background child results can arrive after another root prompt. */
 function collectChildToolResultIds(
   messages: readonly PersistedChatMessage[],
 ): Set<string> {
@@ -131,6 +127,11 @@ function collectChildToolResultIds(
   return ids;
 }
 
+/**
+ * Append error `tool_result` blocks for every `tool_use` that never received
+ * one, grouped so nested/codex results keep their parent identity. `output`
+ * names the reason the tool never completed (e.g. `Cancelled`).
+ */
 export function closeOpenPersistedToolUses(
   messages: PersistedChatMessage[],
   completedAt: number,
@@ -141,6 +142,7 @@ export function closeOpenPersistedToolUses(
       ? 'fork'
       : 'stopped',
 ): PersistedChatMessage[] {
+  // Resolve tools within each owning turn, including later result messages.
   messages = supersedeToolInterruptions(messages);
   const childResultIds = collectChildToolResultIds(messages);
   const boundaries = messages.flatMap((message, index) =>
@@ -274,6 +276,11 @@ function closeOpenPersistedToolUsesInTurn(
   return result;
 }
 
+/**
+ * Settle a transcript snapshot cloned out of a still-streaming source: close
+ * open timers and mark unfinished tool uses as interrupted, so the copy is an
+ * idle, independently editable record while the original turn continues.
+ */
 export function settlePersistedForkMessages(
   messages: PersistedChatMessage[],
   completedAt: number,
@@ -285,22 +292,38 @@ export function settlePersistedForkMessages(
   );
 }
 
+/**
+ * What restart cleanup knows about an orphaned turn beyond its transcript.
+ * Callers read these before cleanup clears them; a fact a caller cannot
+ * establish must be reported as present, never assumed absent.
+ */
 export interface PersistedTurnSettlementFacts {
+  /**
+   * Whether the turn's last root row is a saved answer, for callers whose
+   * `messages` are body-free evidence. Derived from `messages` when omitted.
+   */
   endsInAnswer?: boolean;
+  /** A synchronous question the provider still awaited. */
   pendingQuestion: boolean;
+  /** A Claude terminal still running or starting the turn. */
   terminalActive: boolean;
+  /**
+   * Whether a quit recorded this turn as still running. Asked only when every
+   * other fact says the turn completed; a record keeps it interrupted, since
+   * the app saw the turn live when it quit.
+   */
   hasShutdownRecord: (userMessageId: string) => Promise<boolean>;
-  stopped?: boolean;
-  stoppedAt?: number;
 }
 
-export type PersistedTurnSettlementOutcome =
-  | 'completed'
-  | 'cancelled'
-  | 'interrupted';
+export type PersistedTurnSettlementOutcome = 'completed' | 'interrupted';
 
 export interface PersistedTurnSettlement {
+  /**
+   * How the turn settled. `completed` only when its answer was saved and
+   * nothing was left open (CAN-7612); otherwise `interrupted`.
+   */
   outcome: PersistedTurnSettlementOutcome;
+  /** The settled turn's prompt, when the runtime named one. */
   userMessageId?: string;
   mutations: ChatCoreMutation[];
 }
@@ -310,6 +333,16 @@ const ANSWER_SETTLEMENT_STATUSES: readonly ChatRuntimeState['status'][] = [
   'completing',
 ];
 
+/**
+ * Atomically settle a transcript and its runtime when live host ownership is
+ * lost. Only changed or appended messages are upserted so restart recovery
+ * does not rewrite an otherwise unchanged transcript.
+ *
+ * A turn whose answer was saved, with no tool, question, pause or terminal
+ * left open and no quit record of it still running, settles as completed
+ * (CAN-7612): its timer closes at its last activity and nothing offers to
+ * resume it. Any other turn settles as interrupted, awaiting a resume.
+ */
 export async function buildPersistedTurnSettlement(
   chatId: string,
   messages: PersistedChatMessage[],
@@ -346,13 +379,11 @@ export async function buildPersistedTurnSettlement(
     activeTurn?.userMessageId,
   );
   const interrupted = messages.slice(range.start, range.end);
-  completedAt =
-    facts.stoppedAt ??
-    persistedInterruptedSettlementTime(
-      messages,
-      completedAt,
-      settlementRuntime,
-    );
+  completedAt = persistedInterruptedSettlementTime(
+    messages,
+    completedAt,
+    settlementRuntime,
+  );
   const reconciledInterrupted = supersedeToolInterruptions(messages).slice(
     range.start,
     range.end,
@@ -361,31 +392,30 @@ export async function buildPersistedTurnSettlement(
     reconciledInterrupted,
     completedAt,
   );
-  const userMessageId = activeTurn?.userMessageId;
-  const stopped = facts.stopped === true;
-  const reason = stopped ? 'stopped' : 'app_restart';
   const settledMessages = closeOpenPersistedToolUsesInTurn(
     timedMessages,
     completedAt,
-    TOOL_SETTLEMENT_OUTPUT[reason],
-    reason,
+    TOOL_SETTLEMENT_OUTPUT.app_restart,
+    'app_restart',
     collectChildToolResultIds(messages),
   );
+  const userMessageId = activeTurn?.userMessageId;
   const openPause = [currentTurn, reducerTurn?.lastEnded].some((turn) =>
     turn?.pauses.some((pause) => pause.endedAtMs === undefined),
   );
-  const outcome: PersistedTurnSettlementOutcome = stopped
-    ? 'cancelled'
-    : userMessageId !== undefined &&
-        messages[range.start]?.id === userMessageId &&
-        ANSWER_SETTLEMENT_STATUSES.includes(runtime.status) &&
-        !facts.pendingQuestion &&
-        !facts.terminalActive &&
-        !openPause &&
-        (facts.endsInAnswer ??
-          persistedTurnEndsInAnswer(messages, userMessageId)) &&
-        settledMessages.length === timedMessages.length &&
-        !(await facts.hasShutdownRecord(userMessageId))
+  // Closing any tool, root or child, means work was cut off, whatever the
+  // root text suggested. An open timer alone is expected.
+  const outcome: PersistedTurnSettlementOutcome =
+    userMessageId !== undefined &&
+    messages[range.start]?.id === userMessageId &&
+    ANSWER_SETTLEMENT_STATUSES.includes(runtime.status) &&
+    !facts.pendingQuestion &&
+    !facts.terminalActive &&
+    !openPause &&
+    (facts.endsInAnswer ??
+      persistedTurnEndsInAnswer(messages, userMessageId)) &&
+    settledMessages.length === timedMessages.length &&
+    !(await facts.hasShutdownRecord(userMessageId))
       ? 'completed'
       : 'interrupted';
   const mutations: ChatCoreMutation[] = settledMessages.flatMap(
@@ -407,9 +437,10 @@ export async function buildPersistedTurnSettlement(
   const turn = reducerTurn ?? initialChatTurnState();
   delete settledRuntime.activeTurn;
   delete settledRuntime.deferredToolsReload;
-  delete settledRuntime.steeringCapabilities;
-  if (outcome !== 'interrupted') {
-    if (tab && userMessageId !== undefined)
+  if (outcome === 'completed' && userMessageId !== undefined) {
+    // Record the end a clean completion records, so every surface that reads
+    // turn ends, Remote Control included, reports it completed.
+    if (tab)
       mutations.push({
         type: 'tab.metadata_patched',
         tabId: tab.id,
@@ -417,7 +448,7 @@ export async function buildPersistedTurnSettlement(
           turnEnds: withTurnEnd(
             tab.turnEnds,
             userMessageId,
-            outcome,
+            'completed',
             completedAt,
             tab.trackedPlanImplementation?.userMessageId,
           ),
@@ -431,18 +462,14 @@ export async function buildPersistedTurnSettlement(
       runtime: {
         ...settledRuntime,
         turn: serializeChatTurnState(
-          settleChatTurnForRestart(turn, completedAt, outcome).state,
+          settleChatTurnForRestart(turn, completedAt, 'completed').state,
         ),
-        status: outcome,
+        status: 'completed',
         queuedMessageIds,
         lastActivityAt: completedAt,
       },
     });
-    return {
-      outcome,
-      ...(userMessageId !== undefined && { userMessageId }),
-      mutations,
-    };
+    return { outcome, userMessageId, mutations };
   }
   if (tab && activeTurn) {
     mutations.push({
@@ -481,48 +508,7 @@ export async function buildPersistedTurnSettlement(
   };
 }
 
-export function closeEndedTurnRows(
-  chatId: string,
-  messages: PersistedChatMessage[],
-  userMessageId: string,
-  endedAt: number,
-  outcome: 'completed' | 'failed' | 'cancelled' | 'interrupted',
-): ChatCoreMutation[] {
-  const reason = outcome === 'cancelled' ? 'stopped' : 'unknown';
-  const range = persistedInterruptedTurnRange(messages, userMessageId);
-  const turn = messages.slice(range.start, range.end);
-  const timers = turn.flatMap((message) =>
-    message.blocks.filter((block) => block.type === 'turn_timer'),
-  );
-  if (
-    timers.length === 0
-      ? outcome === 'completed'
-      : timers.every(({ completedAt }) => completedAt !== null)
-  )
-    return [];
-  const closed = closeOpenPersistedToolUsesInTurn(
-    closeOpenPersistedTurnTimers(turn, endedAt),
-    endedAt,
-    TOOL_SETTLEMENT_OUTPUT[reason],
-    reason,
-    collectChildToolResultIds(messages),
-  );
-  return closed.flatMap((message, index) =>
-    message === turn[index]
-      ? []
-      : [
-          {
-            type: 'message.upserted' as const,
-            chatId,
-            message,
-            ...(index >= turn.length
-              ? { afterMessageId: closed[index - 1].id }
-              : {}),
-          },
-        ],
-  );
-}
-
+/** Archive/restore settlement uses original activity rather than the archive action time. */
 export function settlePersistedInterruptedMessages(
   messages: PersistedChatMessage[],
   detectedAt: number,
@@ -567,6 +553,9 @@ export function settlePersistedInterruptedMessages(
   return changed ? result : messages;
 }
 
+/** Retain turn anchors, timer state, tool identities and one activity stamp per
+ * turn. Never retain transcript text or tool bodies during legacy migration;
+ * `answer` sees each original row and keeps only body-free flags. */
 export async function collectPersistedSettlementEvidence(
   messages: AsyncIterable<PersistedChatMessage>,
   detectedAt: number,
@@ -575,6 +564,7 @@ export async function collectPersistedSettlementEvidence(
   const evidence: PersistedChatMessage[] = [];
   let activity: PersistedChatMessage | undefined;
   for await (const message of messages) {
+    // Classify the original row before its text is dropped (CAN-7612).
     answer?.observe(message);
     if (isRootUserTurnBoundary(message)) activity = undefined;
     const blocks: PersistedChatBlock[] = message.blocks.flatMap(
@@ -616,6 +606,8 @@ export async function collectPersistedSettlementEvidence(
   return evidence;
 }
 
+/** Two-pass migration: emit original bodies once, settling each owning turn
+ * before emitting the next user boundary. */
 export async function* settlePersistedInterruptedStream(
   messages: () => AsyncIterable<PersistedChatMessage>,
   detectedAt: number,

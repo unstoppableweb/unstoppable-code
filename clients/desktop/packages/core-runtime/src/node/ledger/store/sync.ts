@@ -31,15 +31,24 @@ import {
   type LedgerSyncRepairReason,
 } from './types';
 
+/*
+ * The store's sync bookkeeping. It records what the mirror acknowledged and
+ * confirmed, and reports each revision's state from that alone. Whether a
+ * scope may sync at all is the host's decision, not kept here.
+ */
+
 const SEQUENCE_TEXT = /^(0|[1-9][0-9]{0,15})$/;
 
+/** A scope's sync bookkeeping as stored. */
 export interface LedgerStoredScopeSync {
+  /** Highest scope sequence the mirror acknowledged. */
   readonly acknowledged: number;
   readonly mirrorAudience: LedgerScopeAudience | null;
   readonly audienceConfirmedAt: string | null;
   readonly repairReason: LedgerSyncRepairReason | null;
 }
 
+/** A scope with no stored row: nothing acknowledged, confirmed or broken. */
 export const LEDGER_UNSYNCED_SCOPE: LedgerStoredScopeSync = {
   acknowledged: 0,
   mirrorAudience: null,
@@ -113,6 +122,13 @@ function parseStoredKind(value: string): LedgerOutboxEventRecord['kind'] {
   return parsed.data;
 }
 
+/**
+ * Where the revision committed at `sequence` stands, from what the store
+ * knows. A scope first used signed out never uploads. Otherwise a revision is
+ * mirrored once the mirror acknowledged its sequence; until then it waits,
+ * or needs repair when the scope stopped syncing. The host narrows `pending`
+ * by its own policy.
+ */
 export function ledgerSyncStateAt(
   accountId: string | null,
   sequence: number,
@@ -135,6 +151,7 @@ export interface LedgerOutboxRead {
   readonly ledgerId: string;
   readonly afterSequence: number;
   readonly limit: number;
+  /** Null for no byte budget. */
   readonly maxPayloadBytes: number | null;
 }
 
@@ -170,6 +187,10 @@ export function parseReadOutboxInput(
   };
 }
 
+/**
+ * The leading events whose payloads fit the byte budget. The first event
+ * always travels, so one large event cannot stall the scope.
+ */
 export function takeOutboxBatch(
   events: readonly LedgerOutboxEventRecord[],
   maxPayloadBytes: number | null,

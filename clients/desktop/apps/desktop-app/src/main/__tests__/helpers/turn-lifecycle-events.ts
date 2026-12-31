@@ -6,6 +6,7 @@ import type {
 import type { ChatStateService } from '../../services/chat-state-service';
 import { ChatTurnStateHandoff } from '../../services/chat-turn-state-handoff';
 
+/** The chat a provider adapter reports lifecycle events for. */
 export interface TurnLifecycleChat {
   projectId: string;
   worktreeId: string;
@@ -17,6 +18,7 @@ export interface TurnLifecycleFields {
   sequence: number;
   turnId: string;
   atMs: number;
+  /** The prompts the turn binds; an autonomous wake binds none. */
   userMessageIds?: string[];
   origin?: TurnOrigin;
 }
@@ -43,6 +45,7 @@ function binding(
   };
 }
 
+/** A turn's canonical start, as its provider adapter reports it. */
 export function turnStarted(
   chat: TurnLifecycleChat,
   fields: TurnLifecycleFields,
@@ -56,6 +59,7 @@ export function turnStarted(
   };
 }
 
+/** A turn's canonical end, as its provider adapter reports it. */
 export function turnEnded(
   chat: TurnLifecycleChat,
   fields: TurnLifecycleFields & {
@@ -73,6 +77,7 @@ export function turnEnded(
   };
 }
 
+/** Commit every turn state the service's handoff has observed. */
 export async function flushTurnState(service: ChatStateService): Promise<void> {
   const handoff: unknown = Reflect.get(service, 'turnHandoff');
   if (!(handoff instanceof ChatTurnStateHandoff))
@@ -80,6 +85,7 @@ export async function flushTurnState(service: ChatStateService): Promise<void> {
   await handoff.flushAll();
 }
 
+/** Observe a lifecycle event and commit the turn state it produces. */
 export async function observeTurn(
   service: ChatStateService,
   event: TurnStarted | TurnEnded,

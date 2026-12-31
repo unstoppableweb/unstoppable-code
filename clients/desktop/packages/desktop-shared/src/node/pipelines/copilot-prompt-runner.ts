@@ -64,17 +64,22 @@ import type {
 } from '@canopy/execution-engine/node/pipelines/executor/types';
 
 export interface CopilotPromptHost {
+  /** The host's admitted recipient; it holds the identity for every read. */
   open(signal: AbortSignal): Promise<CopilotRecipientHandle>;
+  /** Recheck the host's live rollout, account and owner authority at each tool. */
   authorize(): void | Promise<void>;
+  /** Desktop-owned projection and proxy lifetime; never ambient SDK discovery. */
   prepareCapabilities?(
     profile: string,
     signal: AbortSignal,
   ): Promise<CopilotPipelineCapabilities>;
 }
 export interface CopilotPipelineCapabilities {
+  /** Stable host projection, excluding credentials and temporary transport addresses. */
   capabilitySnapshot: CopilotCapabilitySnapshot;
   skillDirectories?: CopilotSessionPolicy['skillDirectories'];
   mcpServers?: CopilotSessionPolicy['mcpServers'];
+  /** Selected MCP calls must also pass the host's shared approval policy. */
   authorizeMcpTool?(call: {
     server: string;
     tool: string;
@@ -135,6 +140,7 @@ function readBinding(value: unknown, sessionId: string, cwd: string): Binding {
   };
 }
 
+/** Shared desktop/CLI runner. The supplied host owns rollout and account authority. */
 export async function runCopilotPipelinePrompt(
   request: CopilotPromptRunnerRequest,
   host: CopilotPromptHost,
@@ -173,6 +179,8 @@ export async function runCopilotPipelinePrompt(
   };
   try {
     signal.throwIfAborted();
+    // The desktop host drops these from the step's environment before every
+    // Copilot launch; say so, as Cursor and OpenCode steps do.
     const withheld = stepStartupInjectionNames(request.environment);
     if (withheld.length > 0)
       emit({
@@ -182,6 +190,8 @@ export async function runCopilotPipelinePrompt(
     const model = getRawCopilotModelId(request.model);
     if (!model) throw new Error('Choose a GitHub Copilot model for this step.');
     const cwd = resolve(request.cwd);
+    // This invocation owns the snapshot, including every structured-output retry.
+    // It is discarded on settlement; a cold resume is a new owner.
     const repositoryPolicy = await bounded(
       resolveHostRepositoryPolicy(request.repositoryPolicyScope, cwd, {
         signal,
@@ -276,6 +286,7 @@ export async function runCopilotPipelinePrompt(
     for (let attempt = 0; attempt < attempts; attempt++) {
       signal.throwIfAborted();
       const opening = host.open(signal);
+      // Withdrawal can win during verification. A late runtime is still closed.
       void opening
         .then(async (value) => {
           if (signal.aborted) await value.close();

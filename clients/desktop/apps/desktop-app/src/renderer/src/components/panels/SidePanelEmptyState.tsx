@@ -21,19 +21,27 @@ import {
   createBrowserPanel,
   createTerminalPanel,
 } from '@/lib/panels/panel-creation-actions';
-import { useDesktopBotWorkEnabled } from '@/lib/bots/bot-work-enabled';
-import { openBotWorkPanelInGroup } from '@/lib/panels/open-bot-work-panel';
 import { usePanelLayoutStore } from '@/stores/panelLayoutStore';
 
 export interface PanelSurfacePickerProps {
   readonly worktreeKey: string;
+  /** The group the chosen surface opens in. */
   readonly groupId: string;
   readonly addTab: PanelEmptyGroupActions['addTab'];
+  /** Runs after a surface opened (a new tab closes itself here). */
   readonly onOpened?: () => void;
+  /** Kinds this surface cannot host (read-only scopes, popouts). */
   readonly excludeKinds?: readonly PanelKind[];
   readonly testId?: string;
 }
 
+/**
+ * Early access: everything that can be opened in a group, one row each, in
+ * the `+` menu's order: File, the one-of-a-kind surfaces, Memory, Terminal,
+ * Plans, Usage, and Automations. Rows with variants (Terminal, Usage,
+ * Automations) open the default one. Shown by an empty Side Panel and by a
+ * new tab.
+ */
 export function PanelSurfacePicker({
   worktreeKey,
   groupId,
@@ -42,8 +50,9 @@ export function PanelSurfacePicker({
   excludeKinds,
   testId = 'side-panel-empty-state',
 }: PanelSurfacePickerProps): JSX.Element {
+  // Re-read the catalog when the layout changes: a surface already open
+  // elsewhere in the worktree drops out of the list.
   usePanelLayoutStore((state) => state.layouts[worktreeKey]);
-  const botWorkEnabled = useDesktopBotWorkEnabled();
   const terminalUpdate = usePairedTerminalUpdateLabel(worktreeKey);
   const [busy, setBusy] = useState<PanelKind | null>(null);
 
@@ -64,9 +73,10 @@ export function PanelSurfacePicker({
     onOpened?.();
   };
 
+  // A task on another computer hides some kinds (CAN-7769), including the
+  // built-in File and Terminal rows below.
   const hidden = (kind: PanelKind): boolean =>
     excludeKinds?.includes(kind) === true ||
-    (kind === 'bot-work' && !botWorkEnabled) ||
     pairedTaskHidesPanelKind(worktreeKey, kind);
   const catalog = listAddablePanels(worktreeKey).filter(
     (entry) => !hidden(entry.kind),
@@ -86,18 +96,13 @@ export function PanelSurfacePicker({
       entry.kind === 'browser'
         ? (): void =>
             create('browser', () => createBrowserPanel(worktreeKey, groupId))
-        : entry.kind === 'bot-work'
-          ? (): void =>
-              create('bot-work', () =>
-                openBotWorkPanelInGroup(worktreeKey, groupId),
-              )
-          : (): void =>
-              open(
-                entry.kind,
-                entry.instance !== undefined
-                  ? { instance: entry.instance, title: label }
-                  : undefined,
-              ),
+        : (): void =>
+            open(
+              entry.kind,
+              entry.instance !== undefined
+                ? { instance: entry.instance, title: label }
+                : undefined,
+            ),
   });
   const section = (sectionId: string): AddablePanelEntry | undefined =>
     catalog.find(
@@ -180,6 +185,7 @@ export interface SidePanelEmptyStateProps {
   readonly excludeKinds?: readonly PanelKind[];
 }
 
+/** Early access: an empty Side Panel shows the surface picker. */
 export function SidePanelEmptyState({
   worktreeKey,
   groupId,

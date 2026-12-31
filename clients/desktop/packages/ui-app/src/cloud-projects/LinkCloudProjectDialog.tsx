@@ -8,6 +8,13 @@ import {
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
+/**
+ * Links a local project to its cloud project (CAN-5190), so the user's other
+ * computers know it as the same project. Presentational: the host finds the
+ * candidates, runs the link and owns the busy state and the error. A
+ * multi-repository or remote-less project binds only through this choice.
+ */
+
 const TITLE = 'Link to cloud project';
 const NEW_PROJECT_LABEL = 'New cloud project';
 const CANCEL_LABEL = 'Cancel';
@@ -60,6 +67,7 @@ export type LinkCloudProjectTarget =
 export interface LinkCloudProjectDialogProps {
   readonly projectName: string;
   readonly state: LinkCloudProjectState;
+  /** True while the link is in flight. */
   readonly busy?: boolean;
   readonly error?: LinkCloudProjectErrorCode | null;
   readonly onLink: (target: LinkCloudProjectTarget) => void;
@@ -67,6 +75,10 @@ export interface LinkCloudProjectDialogProps {
   readonly dataTestId?: string;
 }
 
+/**
+ * Why the dialog cannot offer a link right now. `projectName` is rendered as
+ * given, so the dialog passes it already masked for session replay.
+ */
 export function linkCloudProjectUnavailableMessage(
   reason: LinkCloudProjectUnavailableReason,
   projectName: ReactNode,
@@ -87,6 +99,7 @@ export function linkCloudProjectUnavailableMessage(
   }
 }
 
+/** The inline sentence for a link that did not happen. */
 export function linkCloudProjectErrorMessage(
   code: LinkCloudProjectErrorCode,
   projectName: string,
@@ -132,6 +145,7 @@ export function LinkCloudProjectDialog({
       ? (state.suggestedProjectId ?? NEW_TARGET)
       : NEW_TARGET;
   const [selected, setSelected] = useState(suggested);
+  // A fresh list starts from its suggestion.
   useEffect(() => {
     setSelected(suggested);
   }, [suggested]);
@@ -225,6 +239,7 @@ export function LinkCloudProjectDialog({
               <span className={REPLAY_MASK_CLASS}>{projectName}</span> belongs
               to, so your other computers know it as the same project.
             </p>
+            {/* The list scrolls inside this height; ChoiceList owns its edge. */}
             <div className="flex max-h-72 min-h-0 flex-col">
               <ChoiceList
                 aria-label="Cloud project"
@@ -265,6 +280,7 @@ export function LinkCloudProjectDialog({
           <ErrorBanner
             errorSource="link-cloud-project-error"
             className=""
+            // The sentence names the user-authored project.
             blockMessageFromReplay
             testId="link-cloud-project-error"
             error={linkCloudProjectErrorMessage(error, projectName)}

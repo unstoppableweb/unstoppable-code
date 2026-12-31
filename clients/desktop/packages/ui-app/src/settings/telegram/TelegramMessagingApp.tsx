@@ -7,7 +7,6 @@ import {
   DialogModal,
   ErrorBanner,
 } from '@canopy/ui-shared/components';
-import { withMaskedNames } from '@canopy/ui-shared/lib/masked-names';
 import type {
   TelegramAccountLink,
   TelegramLinkComputer,
@@ -83,6 +82,28 @@ import {
   type TelegramLinksController,
 } from './use-telegram-links';
 
+// ---------------------------------------------------------------------------
+// Telegram's rows in Settings → Connections → Messaging apps (CAN-9005), the
+// same on desktop and web (the CAN-9002 mockups):
+// - Available: "Telegram", "Message the … bot to start work on this
+//   computer", with Connect. Connect is a two-step dialog: choose the
+//   computer and Open Telegram, then "Finish in Telegram" while the person
+//   taps Start there; the dialog closes when the link lands.
+// - Connected: "@name · Telegram" with one line of state and at most one
+//   fix button: the computer its messages start work on; paused with
+//   Resume; this desktop not listening with Turn on; the computer offline,
+//   or no longer set up for agents, with Change computer; or Telegram
+//   unavailable. The More menu holds Pause, Change computer and Disconnect.
+// One Telegram account reaches one computer, and an account holds one
+// Telegram link, so a connected Telegram has no Connect row. Where Telegram
+// is unavailable for the account and nothing is linked, it has no rows.
+// On a desktop, this computer is always a choice, set up for agents or not:
+// choosing it runs the setup every channel shares (listening for Telegram,
+// Allow incoming, and a prompt-free pairing for agents) and waits for it
+// before the deep link is made, as Connect Slack does. Disconnecting this
+// desktop's link turns listening off again.
+// ---------------------------------------------------------------------------
+
 function isThisComputer(
   computer: TelegramLinkComputer,
   deviceId: string | null,
@@ -99,6 +120,7 @@ function accountLabel(link: TelegramAccountLink, unnamed: string): string {
   return link.accountName.trim() || unnamed;
 }
 
+/** The person's computers as a picker lists them: here first, then online. */
 function listedComputerOptions(
   computers: readonly TelegramLinkComputer[],
   deviceId: string | null,
@@ -128,6 +150,10 @@ function listedComputerOptions(
     .map((entry) => entry.option);
 }
 
+/**
+ * The picker's options: on a desktop, this computer first even before it is
+ * set up for agents, unless `exceptHere` (it already holds the link).
+ */
 function computerOptions(
   computers: readonly TelegramLinkComputer[],
   thisComputer: MessagingThisComputerState,
@@ -146,6 +172,7 @@ function computerOptions(
   return withThisComputerOption(options, thisComputer, listed);
 }
 
+/** Whether a picker value is a listed computer that is this desktop. */
 function isHereValue(
   value: string,
   computers: readonly TelegramLinkComputer[],
@@ -157,6 +184,7 @@ function isHereValue(
   );
 }
 
+/** Turns listening on when the computer picked is this desktop. */
 function listenIfHere(
   remoteId: string,
   computers: readonly TelegramLinkComputer[],
@@ -196,7 +224,6 @@ function LinkRow({
 }): JSX.Element {
   const { controller, computers, thisComputer, changeListening, available } =
     context;
-  const privacy = useSettingsPrivacy();
   const [turningOn, setTurningOn] = useState(false);
   const busy = controller.busyLinkId === link.linkId;
   const moving = controller.movingLinkId === link.linkId;
@@ -232,11 +259,7 @@ function LinkRow({
     state = messagingChannelUnavailableText('telegram');
   else if (link.status === 'needs_attention') {
     attention = true;
-    state = withMaskedNames(
-      telegramAttentionText(link.attentionReason, link.computer.name),
-      [link.computer.name],
-      privacy.maskClassName,
-    );
+    state = telegramAttentionText(link.attentionReason, link.computer.name);
     if (!unpaired)
       fix = (
         <Button
@@ -336,6 +359,7 @@ function LinkRow({
   );
 }
 
+/** B1: choose the computer, then finish in Telegram. */
 function ConnectDialog({
   controller,
   computers,
@@ -367,6 +391,10 @@ function ConnectDialog({
     controller.clearStartError();
     onClose();
   };
+  /**
+   * This computer is set up for agents first, and the deep link made only
+   * once it is ready; any other computer is used as it is.
+   */
   const connect = async (value: string): Promise<void> => {
     const wanted = attempts.begin();
     setSetupError(null);
@@ -378,6 +406,7 @@ function ConnectDialog({
       isHereValue(value, computers, thisComputer.deviceId),
       thisComputer,
     ).finally(() => setPreparing(false));
+    // Closed while this computer was being set up: make no link.
     if (!wanted()) return;
     if (!target.ok) {
       setSetupError(target.reason);
@@ -390,6 +419,7 @@ function ConnectDialog({
       return;
     }
     navigation.openExternal(url);
+    // The setup already turned listening on; otherwise turn it on here.
     if (!target.setUp)
       void listenIfHere(
         target.remoteId,
@@ -513,6 +543,8 @@ function DisconnectDialog({
         void controller.remove(link.linkId).then((removed) => {
           if (!removed) return;
           onClose();
+          // This desktop's only Telegram link is gone: stop listening, the
+          // reverse of what connecting turned on.
           if (
             thisComputer.setListening !== undefined &&
             thisComputer.listening('telegram') === true &&
@@ -581,6 +613,7 @@ function ChangeComputerDialog({
           isHereValue(value, computers, thisComputer.deviceId),
           thisComputer,
         ).finally(() => setPreparing(false));
+        // Closed while this computer was being set up: move nothing.
         if (!wanted()) return false;
         if (!target.ok) {
           setSetupError(target.reason);
@@ -619,11 +652,18 @@ function ChangeComputerDialog({
 }
 
 export interface TelegramMessagingAppProps {
+  /** The signed-in session user; a change drops pending work and reloads. */
   readonly userId: string;
+  /** Whether the page offers Telegram; without it Telegram has no rows. */
   readonly offered: boolean;
+  /** Renders the section with Telegram's contribution. */
   readonly children: (telegram: MessagingChannelContribution) => ReactNode;
 }
 
+/**
+ * Telegram's part of Messaging apps. Not offered (its flag is off, or this
+ * deployment has no bot), it contributes nothing and reads nothing.
+ */
 export function TelegramMessagingApp({
   userId,
   offered,
@@ -661,6 +701,7 @@ function OfferedTelegramMessagingApp({
     );
   };
 
+  // The link landed while the dialog waited on Telegram: close it.
   const { connectedCount } = controller;
   useEffect(() => {
     if (connectedCount > 0) setConnectOpen(false);
@@ -669,6 +710,7 @@ function OfferedTelegramMessagingApp({
   const data = controller.data;
   const computers = data?.computers ?? [];
   const links = data?.links ?? [];
+  // Only a host that runs on a computer can change its listening.
   const onThisComputer = thisComputer.setListening !== undefined;
 
   const notices =
@@ -750,6 +792,8 @@ function OfferedTelegramMessagingApp({
                     brand.displayName,
                     onThisComputer,
                   )}
+                  // The links weren't read, so the row can't say whether
+                  // any is connected.
                   dot={null}
                   testIdPrefix="telegram-link-ready"
                 >
@@ -769,6 +813,7 @@ function OfferedTelegramMessagingApp({
     );
   }
 
+  // Unavailable for the account with nothing linked: hidden, not grayed out.
   if (!data.available && links.length === 0)
     return <>{children({ entries: [], overlays, loading: false })}</>;
 
@@ -791,6 +836,7 @@ function OfferedTelegramMessagingApp({
       </LinkRow>
     ),
   }));
+  // Web with no computer set up for agents: the section says how to get one.
   const noComputer = !onThisComputer && computers.length === 0;
   if (links.length === 0)
     entries.push({

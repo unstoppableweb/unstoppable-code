@@ -19,6 +19,22 @@ import {
   type CoreConfigPersistedEnvironmentFile,
 } from '@canopy/protocol/canopy-core';
 
+// ---------------------------------------------------------------------------
+// The sole writer of `<secure>/environments.json` (CAN-9905), served by
+// core-daemon through `core.config.environment.save`.
+//
+// Electron `safeStorage` keys never leave Electron main: main prepares the
+// version-2 payload (`encryptedVariables` base64 ciphertext when OS encryption
+// is available, or `plaintextVariables` under Electron's native-unavailable
+// exception) and passes the SHA-256 generation of `<secure>/environments.json`
+// it read (`null` when absent). This store serializes every write, checks the
+// generation before writing, installs `<secure>/environments.json` atomically
+// (0700 dir, 0600 temp file, fsync, rename with Windows retry, directory
+// flush), and optionally removes `<data>/environments.json` after a legacy
+// migration commits. Error messages never carry values, ciphertext, paths, or
+// generation hashes.
+// ---------------------------------------------------------------------------
+
 export const ENVIRONMENT_CONFIG_FILE_NAME = 'environments.json';
 
 const ENVIRONMENT_CONFIG_DIR_MODE = 0o700;
@@ -67,6 +83,12 @@ export function hashEnvironmentConfigBytes(bytes: Buffer | string): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+/**
+ * Canonical SHA-256 hex identity of a secure storage directory, normalized
+ * without exposing the host path on the wire. Walks up to the nearest existing
+ * ancestor for `realpath` so symlinked parents (e.g. `/var` -> `/private/var`
+ * on macOS) match identically even before `<secure>` has been created.
+ */
 export async function hashCanonicalSecureStorageDir(
   directoryPath: string,
   options?: { readonly os?: PlatformOperatingSystem },
@@ -96,6 +118,7 @@ export async function hashCanonicalSecureStorageDir(
   return createHash('sha256').update(normalized, 'utf8').digest('hex');
 }
 
+/** `<secure>/environments.json` changed since the caller read it. */
 export class EnvironmentConfigStoreConflictError extends Error {
   constructor() {
     super(
@@ -105,6 +128,7 @@ export class EnvironmentConfigStoreConflictError extends Error {
   }
 }
 
+/** The serialized file exceeds the maximum byte bound. */
 export class EnvironmentConfigStoreTooLargeError extends Error {
   constructor(
     message = 'The environment configuration exceeds the size limit.',
@@ -114,6 +138,7 @@ export class EnvironmentConfigStoreTooLargeError extends Error {
   }
 }
 
+/** The persisted environment payload fails encoding validation. */
 export class EnvironmentConfigStoreInvalidArgumentError extends Error {
   constructor(message: string) {
     super(message);
@@ -121,6 +146,7 @@ export class EnvironmentConfigStoreInvalidArgumentError extends Error {
   }
 }
 
+/** `<secure>/environments.json` could not be read, written, or flushed safely. */
 export class EnvironmentConfigStoreUnavailableError extends Error {
   constructor(
     readonly code: string,
@@ -137,6 +163,7 @@ export class EnvironmentConfigStoreUnavailableError extends Error {
   }
 }
 
+/** The save was cancelled before `<secure>/environments.json` was installed. */
 export class EnvironmentConfigStoreCancelledError extends Error {
   constructor() {
     super(
@@ -146,6 +173,7 @@ export class EnvironmentConfigStoreCancelledError extends Error {
   }
 }
 
+/** The save passed its deadline before `<secure>/environments.json` was installed. */
 export class EnvironmentConfigStoreDeadlineExceededError extends Error {
   constructor() {
     super(
@@ -155,6 +183,7 @@ export class EnvironmentConfigStoreDeadlineExceededError extends Error {
   }
 }
 
+/** Caller cancellation or deadline forwarded from the daemon handler context. */
 export interface EnvironmentConfigSaveCallEnd {
   readonly signal?: AbortSignal;
   readonly deadlineAt?: string;
@@ -175,17 +204,23 @@ function assertNotEnded(
   }
 }
 
+/** The host platform's folder flush (`@canopy/core-platform/directory-flush`). */
 export interface EnvironmentConfigStorePlatform {
   flushDirectory(directory: string): Promise<unknown>;
+  /** Host OS supplied through PlatformServices so store code stays platform-neutral. */
   readonly os?: PlatformOperatingSystem;
+  /** Test seam for deterministic Windows sharing-violation rename retries. */
   renameFile?: (from: string, to: string) => Promise<void>;
+  /** Test seam for retry backoff delay in milliseconds (default 20). */
   retryDelayMs?: number;
 }
 
 async function chmodIfSupported(path: string, mode: number): Promise<void> {
   try {
     await chmod(path, mode);
-  } catch {}
+  } catch {
+    // chmod may be unsupported or partially mapped on some packaged targets.
+  }
 }
 
 async function renameWithRetry(
@@ -394,7 +429,9 @@ export function createEnvironmentConfigFileStore(options: {
       if (stats.isFile()) {
         await unlink(legacyDataFilePath);
       }
-    } catch {}
+    } catch {
+      // Best-effort cleanup after `<secure>/environments.json` is durable.
+    }
   };
 
   return {

@@ -103,7 +103,7 @@ function unavailableBody(state: ShareUnavailableState): JSX.Element {
       : [];
   return (
     <div className="flex flex-col text-center gap-2">
-      <p className="text-m font-medium fg-primary">
+      <p className="text-m font-semibold fg-primary">
         {state.reason === 'no-activity'
           ? 'This session can no longer be shared'
           : state.reason === 'blocked-by-org-billing'
@@ -147,8 +147,11 @@ interface ShareRunModalProps {
   onShared?: (result: ShareRunSuccess) => void | Promise<void>;
   checkEligibility?: () => Promise<ShareRunEligibilityResponse>;
   existingShare?: SharedRunMetadata;
+  /** Stops sharing the session (Stop sharing in ⚙). */
   onUnshare?: () => Promise<void>;
+  /** The Share button the panel anchors to. */
   anchorRef?: RefObject<HTMLElement | null>;
+  /** Session actions in ⚙, e.g. Comments. */
   menuItems?: readonly SharePanelMenuItem[];
 }
 
@@ -169,6 +172,12 @@ function runShareAccess(share: SharedRunMetadata | undefined): ShareAccess {
   });
 }
 
+/**
+ * The session share, as the General access panel (CAN-8226): picking a team or organization
+ * shares (or moves) the redacted session at once. A session whose activity
+ * aged out, or that an organization's policy or billing blocks, shows why in
+ * place of General access.
+ */
 export function ShareRunModal({
   runTitle,
   ownerDocument,
@@ -190,6 +199,8 @@ export function ShareRunModal({
   );
   const externalId = share?.externalId;
 
+  // Another surface stopped or moved the share while the panel was open:
+  // follow it, unless this panel is the one changing it.
   const applyingRef = useRef(false);
   const liveShare =
     existingShare?.shareScope === 'private' ? undefined : existingShare;
@@ -218,6 +229,7 @@ export function ShareRunModal({
         if (cancelled || result.shareable) return;
         setUnavailable(unavailableFromRefusal(result));
       })
+      // The share itself reports the truth; record why the check failed.
       .catch((error: unknown) => {
         reportClientAppError(error);
       });
@@ -230,11 +242,7 @@ export function ShareRunModal({
     async (
       next: ShareAccessChoice,
     ): Promise<{ readonly link: string | null }> => {
-      if (
-        next.kind === 'public' ||
-        next.kind === 'private' ||
-        next.kind === 'invited'
-      )
+      if (next.kind === 'public')
         throw new Error('Choose a team or organization for this session.');
       const result = await onShare({
         shareScope: next.kind,
@@ -265,6 +273,7 @@ export function ShareRunModal({
               organizationName: next.target.name,
             }),
       };
+      // The cloud share landed: show it even if saving it locally fails.
       setShare({
         ...shared,
         ...(next.kind === 'team' && next.target.organizationId !== undefined

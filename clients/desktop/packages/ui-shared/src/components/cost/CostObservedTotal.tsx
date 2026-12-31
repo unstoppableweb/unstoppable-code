@@ -2,8 +2,11 @@ import type { JSX } from 'react';
 import { formatCostDay } from './cost-format';
 
 export interface CostObservedTotalProps {
+  /** The formatted total (`$21.66`, `Not priced`). */
   readonly amountLabel: string;
+  /** ISO day where the data starts, only when the entry or chat is older than it: `observed since Oct 1`. */
   readonly coverageStart?: string;
+  /** `header` (text-m font-medium, the Cost panel) or `inline` (text-s font-medium, subagent and run sections). Default header. */
   readonly size?: 'header' | 'inline';
   readonly testId?: string;
 }

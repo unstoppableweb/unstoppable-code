@@ -20,7 +20,6 @@ import {
   type ImportPlanPickerGroup,
   type ImportPlanPickerItem,
   type ImportPlanSuggestion,
-  type ImportPlanFailure,
 } from '@canopy/ui-app/plans';
 import {
   getWorktreeCacheKey,
@@ -29,8 +28,7 @@ import {
 } from '@/stores/fileListStore';
 import { useActivityStore } from '@/stores/activityStore';
 import { useChatStore } from '@/stores/chatStore';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { extractIpcErrorMessage } from '@/lib/errors';
+import { useGitHubStore } from '@/stores/githubStore';
 import { searchFiles } from '@/lib/fuzzySearch';
 import { openTrackedPlan } from '@/lib/plans/open-tracked-plan';
 import { importDetectedPlan } from '@/lib/plans/import-detected-plan';
@@ -44,6 +42,9 @@ import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 
 const RESULT_LIMIT = 50;
 
+// Stable empty references so the Zustand selectors do not return a fresh
+// array each render (which loops useSyncExternalStore — "Maximum update
+// depth exceeded") when the worktree has no detections or plans.
 const EMPTY_DETECTED_PLANS: DetectedPlanEntry[] = [];
 const EMPTY_TRACKED_PLANS: TrackedPlanData[] = [];
 
@@ -52,6 +53,7 @@ interface ImportPlanModalProps {
   worktreeId: string;
   onClose: () => void;
   onImported: (plan: TrackedPlanData) => void;
+  /** Open an already-tracked plan instead of importing it again. */
   onOpenTracked?: (planId: string) => void;
   originChatId?: string;
 }
@@ -67,7 +69,7 @@ export function ImportPlanModal({
   const client = useCanopyClient();
   const [query, setQuery] = useState('');
   const [importing, setImporting] = useState(false);
-  const [failure, setFailure] = useState<ImportPlanFailure | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
   const [selectedGroup, setSelectedGroup] =
     useState<ImportPlanPickerGroup | null>(null);
   const importingRef = useRef(false);
@@ -83,6 +85,7 @@ export function ImportPlanModal({
   const updateDetectedPlan = useActivityStore(
     (state) => state.updateDetectedPlan,
   );
+  const addToast = useGitHubStore((state) => state.addToast);
 
   const worktreeKey = `${projectId}/${worktreeId}`;
   const detectedEntries = useActivityStore(
@@ -116,11 +119,16 @@ export function ImportPlanModal({
     void loadDetectedPlans(projectId, worktreeId);
   }, [loadDetectedPlans, projectId, worktreeId]);
 
+  // The duplicate guard needs every tracked plan, which only loads once the
+  // Plans section has shown this worktree.
   useEffect(() => {
     if (trackedPlansLoaded) return;
     void loadTrackedPlans(projectId, worktreeId).catch((): void => undefined);
   }, [loadTrackedPlans, projectId, trackedPlansLoaded, worktreeId]);
 
+  // The file root that is the worktree itself: `WORKSPACE_ROOT_REPO_ID` in a
+  // multi-repo worktree, the workspace id in a single-repo one. Main stores
+  // imports and detections of either as the workspace root.
   const worktreeRootFileRootId = useMemo(() => {
     const repos = entry?.data.repos ?? [];
     return (
@@ -139,6 +147,8 @@ export function ImportPlanModal({
     [detectedEntries, trackedPlans, worktreeRootFileRootId],
   );
 
+  // Searching the whole index is the expensive part, so it does not rerun
+  // when only the tracked plans or detections change.
   const searchResults = useMemo(() => {
     const repos = (entry?.data.repos ?? [])
       .filter(
@@ -196,6 +206,7 @@ export function ImportPlanModal({
             e.sourceFilePath.toLowerCase().includes(needle)),
       )
       .map((e, index) => ({ e, index }))
+      // The chat that opened the picker lists its own files first.
       .sort((a, b) => {
         const aOrigin = a.e.detectedInChatId === originChatId ? 0 : 1;
         const bOrigin = b.e.detectedInChatId === originChatId ? 0 : 1;
@@ -221,11 +232,12 @@ export function ImportPlanModal({
       if (importingRef.current) return;
       importingRef.current = true;
       setImporting(true);
-      setFailure(null);
+      setImportError(null);
       try {
         await task();
       } catch (err: unknown) {
-        setFailure({ action: 'import', details: extractIpcErrorMessage(err) });
+        // Shown in the dialog: a toast would vanish while the dialog stays.
+        setImportError(err instanceof Error ? err.message : String(err));
       } finally {
         importingRef.current = false;
         setImporting(false);
@@ -242,14 +254,16 @@ export function ImportPlanModal({
       }
       const plan = useActivityStore
         .getState()
-        .trackedPlans[worktreeKey]?.find(
-          (candidate) => candidate.id === planId,
-        );
+        .trackedPlans[
+          worktreeKey
+        ]?.find((candidate) => candidate.id === planId);
       if (plan) onImported(plan);
     },
     [onImported, onOpenTracked, worktreeKey],
   );
 
+  // Rows offer import until the tracked inventory loads, so recheck it before
+  // importing: a file that already is a plan opens that plan instead.
   const findTrackedPlanId = useCallback(
     async (repoId: string, filePath: string): Promise<string | undefined> => {
       if (
@@ -295,6 +309,8 @@ export function ImportPlanModal({
           onImported(plan);
           onClose();
         }
+        // A null result from Browse means the native dialog was cancelled;
+        // keep the modal open so the user can pick again.
       }),
     [
       findTrackedPlanId,
@@ -321,6 +337,8 @@ export function ImportPlanModal({
           handleOpenTracked(trackedPlanId);
           return;
         }
+        // Only the chat that found the file hears about its import; the
+        // picker also lists other chats' suggestions.
         const plan = await importDetectedPlan({
           projectId,
           worktreeId,
@@ -356,19 +374,17 @@ export function ImportPlanModal({
 
   const handleDismiss = useCallback(
     (suggestion: ImportPlanSuggestion): void => {
-      setFailure(null);
       void updateDetectedPlan(projectId, worktreeId, suggestion.id, {
         status: 'dismissed',
-      }).catch((error: unknown) => {
-        reportClientAppError(error, { source: 'import-plan-hide' });
-        setFailure({
-          action: 'hide',
-          details: extractIpcErrorMessage(error),
-          recorded: true,
+      }).catch((err: unknown) => {
+        addToast("Couldn't hide the plan. Try again.", 'error', undefined, {
+          projectId,
+          worktreeId,
+          caught: err,
         });
       });
     },
-    [projectId, updateDetectedPlan, worktreeId],
+    [addToast, projectId, updateDetectedPlan, worktreeId],
   );
 
   const loadPreview = useCallback(
@@ -383,6 +399,7 @@ export function ImportPlanModal({
               relativePath: item.suggestion.sourceFilePath,
             }
           : { repoId: item.file.repoId, relativePath: item.file.relativePath };
+      // `file.read` is size-bounded by main, so a large file reads truncated.
       const preview = await client.query('file.read', {
         projectId,
         worktreeId,
@@ -417,7 +434,7 @@ export function ImportPlanModal({
       loading={isLoading && !entry}
       filesError={error ?? null}
       importing={importing}
-      failure={failure}
+      importError={importError}
       onImport={handleImport}
       onOpenTracked={handleOpenTracked}
       onDismissSuggestion={handleDismiss}
@@ -440,6 +457,9 @@ export function ImportPlanModalHost(): JSX.Element {
   }
   const { projectId, worktreeId, originChatId } = importModalRequest;
 
+  // Import runs from the plan's worktree (its plan list or a chat's detection
+  // notice), so the plan opens there, beside the chat that asked for it when
+  // there is one. An already-tracked file opens its existing plan the same way.
   const openPlan = (planId: string): void => {
     void openTrackedPlan(
       { projectId, worktreeId, planId },
@@ -450,6 +470,7 @@ export function ImportPlanModalHost(): JSX.Element {
     closeImportModal();
   };
 
+  // The picker is a DialogModal, which portals itself.
   return (
     <ImportPlanModal
       projectId={projectId}

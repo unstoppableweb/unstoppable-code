@@ -26,8 +26,22 @@ import {
   type CapabilityPackageProblem,
 } from './capability-package-blockers';
 
+/**
+ * Publisher-facing problem card for a self-contained share: one card, one
+ * row per issue (not per occurrence), severity ordered. A single problem is
+ * the card's headline; several get a count headline with the rows under it.
+ * The card offers at most one button, Fix it with AI, which covers every
+ * problem. A token that only looked like a command is marked from a link
+ * inside its own sentence; when several are, a footer link marks them all.
+ *
+ * Display + intent only. Dismissing re-runs the main-process analysis, and
+ * the hosting dialog rechecks on its own; this component never decides that
+ * the share is allowed.
+ */
+
 const VISIBLE_LIMIT = 8;
 
+/** Lines a section up with the header copy: the 12px inset, 16px glyph, 8px gap. */
 const COPY_INSET_CLASS = 'pl-9 pr-3';
 
 const RESOLVED_TITLE = 'All problems resolved.';
@@ -63,6 +77,9 @@ function referenceAriaLabel(
     : `Share without the child pipeline ${dismissal.token}`;
 }
 
+// One click for the common case of a prompt that mentions many slash-like
+// words. Counts every dismissible row, including rows behind Show all. When
+// the store's limit leaves room for only some, the label says how many.
 function dismissAllLabel(marking: number, total: number): string {
   return marking === total
     ? `Mark all ${String(total)} as not commands`
@@ -82,9 +99,16 @@ function dismissedInvocationSlug(
 
 interface CapabilityPackageProblemsProps {
   blockers: readonly PipelinePackageAnalysisBlocker[];
+  /**
+   * Tokens the publisher has already marked as not commands, echoed by main.
+   * Optional: a host whose capabilities are explicit refs (an automation)
+   * can produce no ambiguous-token blocker, so it omits these and the
+   * dismissal affordance does not render.
+   */
   dismissedInvocations?: readonly PipelinePackageInvocationDismissal[];
   onDismiss?: (dismissal: PipelinePackageInvocationDismissal) => void;
   onRestore?: (dismissal: PipelinePackageInvocationDismissal) => void;
+  /** Pipeline references the publisher left out, echoed by main. */
   dismissedReferences?: readonly PipelinePackageReferenceDismissal[];
   onDismissReference?: (dismissal: PipelinePackageReferenceDismissal) => void;
   onRestoreReference?: (dismissal: PipelinePackageReferenceDismissal) => void;
@@ -93,10 +117,17 @@ interface CapabilityPackageProblemsProps {
     stepId: string;
   }) => string | null;
   disabled: boolean;
+  /**
+   * Opens a repair chat for these problems. Absent when the host cannot
+   * repair this item, and then no Fix it with AI button renders.
+   */
   onFixWithAI?: () => void;
+  /** A repair chat is being opened; conflicting actions wait. */
   fixWithAIDisabled?: boolean;
   fixWithAIPending?: boolean;
+  /** The last attempt to open a repair chat failed. */
   fixWithAIFailed?: boolean;
+  /** Hosting dialog's test-id prefix; rows get `${prefix}-dependency-problems-*`. */
   testIdPrefix: string;
 }
 
@@ -139,6 +170,8 @@ export function CapabilityPackageProblems({
   const hidden = problems.length - visible.length;
   const [onlyProblem] = problems;
   const single = problems.length === 1 ? onlyProblem : undefined;
+  // Each call is a functional update in the host, so dismissing them in one
+  // handler batches into a single re-analysis.
   const dismissibleInvocations =
     onDismiss === undefined
       ? []
@@ -147,6 +180,8 @@ export function CapabilityPackageProblems({
             ? [problem.dismissal]
             : [],
         );
+  // Main rejects a scope holding more than the limit, which would leave the
+  // dialog failing on every recheck, so queue only what still fits.
   const dismissRoom = Math.max(
     0,
     PIPELINE_PACKAGE_MAX_INVOCATION_DISMISSALS - dismissedInvocations.length,
@@ -405,11 +440,17 @@ function problemAttributes(
 interface ProblemDetailProps {
   problem: CapabilityPackageProblem;
   disabled: boolean;
+  /** Absent when the host cannot produce an ambiguous-token blocker. */
   onDismiss?: (dismissal: PipelinePackageInvocationDismissal) => void;
   onDismissReference?: (dismissal: PipelinePackageReferenceDismissal) => void;
   testIdPrefix: string;
 }
 
+/**
+ * The problem's one-sentence fix. On a dismissible problem the words "mark
+ * it as not a command" are the dismiss control, so the escape hatch reads as
+ * part of the advice instead of competing with Fix it with AI.
+ */
 function dismissAction(
   problem: CapabilityPackageProblem,
   onDismiss: ProblemDetailProps['onDismiss'],
@@ -485,6 +526,7 @@ interface ProblemExtrasProps {
   className: string;
 }
 
+/** Where the problem is used, and the analyzer's own words, on request. */
 function ProblemExtras({
   problem,
   bindingLabelFor,
@@ -523,6 +565,7 @@ function ProblemExtras({
 interface ProblemRowProps {
   problem: CapabilityPackageProblem;
   disabled: boolean;
+  /** Absent when the host cannot produce an ambiguous-token blocker. */
   onDismiss?: (dismissal: PipelinePackageInvocationDismissal) => void;
   onDismissReference?: (dismissal: PipelinePackageReferenceDismissal) => void;
   bindingLabelFor: (binding: {

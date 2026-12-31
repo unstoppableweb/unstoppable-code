@@ -5,6 +5,8 @@ export const MODEL_LIBRARY_UNLOCK_SOURCES = [
   'picker',
   'banner',
   'proxy_error',
+  // compat: the retired `/pricing` page's source. No current surface sends it,
+  // but open links and stored payment metadata can still carry it.
   'pricing',
   'desktop',
   'billing',
@@ -109,6 +111,7 @@ export function parseBillingTopUpIntent(
   }
   return intent;
 }
+/** Append intent to the existing owner-specific path, retaining unrelated queries. */
 export function buildBillingTopUpIntentPath(
   billingPath: string,
   intent: BillingTopUpIntent,

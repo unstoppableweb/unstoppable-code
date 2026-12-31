@@ -21,24 +21,71 @@ import {
 import { CLOUD_RUN_REPOSITORY_MODEL_INPUTS } from './cloud-preflight';
 import { STATIC_MODEL_REFERENCE_ALIASES } from './static-model-reference-aliases';
 
+/*
+ * A cloud run's model registry snapshot (CAN-6747): the `modelCatalog` its
+ * portable start carries, which the pipeline host resolves the run's model
+ * steps against (CAN-5095). Without it the host refuses every run with a
+ * model step.
+ *
+ * It is what desktop's `buildModelRegistrySnapshot` sends for the same
+ * models, built from the run owner's cloud catalog with its model policy
+ * applied, as cloud model preflight and the run's model routes read it:
+ *
+ * - A catalog model a desktop model pins (`CLOUD_NATIVE_MODEL_GATEWAY_IDS`,
+ *   on the harness its package section names) is listed as that desktop
+ *   model, with a gateway route to the catalog id, and desktop's aliases of
+ *   it. Its catalog id is an alias of it too: a replacement the user
+ *   confirmed names the catalog id, and runs as the desktop model it is.
+ * - Any other catalog model is an AI Gateway model under its catalog id, as
+ *   cloud preflight and routes name it. When it is one a desktop model pins
+ *   on another harness, that desktop model and desktop's aliases of it are
+ *   aliases of it: preflight and routes map them to the catalog id.
+ * - Each model's harness is the catalog's, never overridden: the run's
+ *   routes are issued only on it.
+ * - A model the owner's policy blocks is left out, as desktop leaves out
+ *   what an enforcing organization's policy filters.
+ *
+ * The snapshot stays within `WORKER_PIPELINE_MODEL_CATALOG_MAX_BYTES`, and
+ * each of its values within `CLOUD_RUN_MODEL_REGISTRY_VALUE_MAX_BYTES`: the
+ * step runner gives every action subprocess the values as environment
+ * variables, and Linux refuses to start a process with one longer than
+ * 128 KiB. A catalog too large for either keeps the models the run's
+ * definition names (and the defaults its steps run) first, then the rest in
+ * catalog order while they fit.
+ */
+
+/**
+ * The most one snapshot value may hold, in UTF-8 bytes: under Linux's
+ * 128 KiB limit for one environment entry (`MAX_ARG_STRLEN`), with room for
+ * its branded name.
+ */
 export const CLOUD_RUN_MODEL_REGISTRY_VALUE_MAX_BYTES = 120 * 1024;
 
+/** A launch's model registry snapshot. */
 export type CloudRunModelRegistry = NonNullable<
   WorkerPipelineHostLaunch['modelCatalog']
 >;
 
+/** What the cloud catalog knows of a model besides its id and harness. */
 export interface CloudModelDetails {
+  /** Its context window in tokens. */
   readonly contextWindow?: number;
+  /** The thinking levels it takes; unknown levels are dropped. */
   readonly thinkingLevels?: readonly string[];
+  /** Its AI Gateway family key. */
   readonly family?: string;
 }
 
+/** One catalog model and the desktop models it is. */
 interface Listed {
   readonly option: CloudModelOption;
+  /** The desktop models it is, on the catalog's harness. */
   readonly natives: readonly string[];
+  /** The desktop models that pin it on another harness: aliases of it. */
   readonly aliased: readonly string[];
 }
 
+/** Every string in a parsed definition, its model names among them. */
 function stringsOf(value: unknown, into: Set<string>, depth = 0): void {
   if (depth > 64) return;
   if (typeof value === 'string') into.add(value);
@@ -48,6 +95,7 @@ function stringsOf(value: unknown, into: Set<string>, depth = 0): void {
     for (const entry of Object.values(value)) stringsOf(entry, into, depth + 1);
 }
 
+/** The catalog ids `definition` may run: what it names and the step defaults. */
 function namedModelIds(definition: unknown): Set<string> {
   const strings = new Set<string>([
     CLOUD_DEFAULT_STEP_MODEL,
@@ -70,6 +118,7 @@ function namedModelIds(definition: unknown): Set<string> {
   return ids;
 }
 
+/** A catalog model and the desktop models that pin it. */
 function listedOf(option: CloudModelOption): Listed {
   const pinning = Object.keys(CLOUD_NATIVE_MODEL_GATEWAY_IDS).filter(
     (modelId) => CLOUD_NATIVE_MODEL_GATEWAY_IDS[modelId] === option.modelId,
@@ -117,6 +166,7 @@ function sourceOf(
   return harness === 'claude' ? 'claude-managed' : 'codex-managed';
 }
 
+/** The snapshot listing `listed`, as `buildModelRegistrySnapshot` serializes it. */
 function snapshotOf(
   listed: readonly Listed[],
   details: ReadonlyMap<string, CloudModelDetails>,
@@ -128,12 +178,15 @@ function snapshotOf(
   const assignments: object[] = [];
   const thinkingLevels: Record<string, AiGatewayThinkingLevel[]> = {};
   const modelAliases: Record<string, string> = {};
+  /** Desktop models pinning a listed catalog model on another harness. */
   const aliasedTo = new Map<string, string>();
   for (const { option, natives, aliased } of listed) {
     const { modelId: gatewayId, harness } = option;
     const detail = details.get(gatewayId);
     const levels = thinkingLevelsOf(detail);
     const contextWindow = detail?.contextWindow;
+    // Every field the host fills in, as desktop sends them and the host
+    // exports them again: the size checks measure what subprocesses get.
     const route = (modelId: string, gatewayOnly: boolean): object => ({
       modelId,
       gatewayId,
@@ -179,11 +232,17 @@ function snapshotOf(
       );
       if (levels.length > 0) thinkingLevels[modelId] = levels;
     }
+    // A confirmed replacement names the catalog id: it runs as its desktop model.
     const [first] = natives;
     if (first !== undefined && !natives.includes(gatewayId))
       modelAliases[gatewayId] = first;
+    // A desktop model on another harness runs as the catalog model, as
+    // preflight and the run's routes map it.
     for (const modelId of aliased) aliasedTo.set(modelId, first ?? gatewayId);
   }
+  // Desktop's aliases of the models listed, as desktop keeps them. An alias
+  // resolves in one step, so an alias of a desktop model that is itself an
+  // alias names that alias's target.
   const native = new Set([...claudeModels, ...codexModels]);
   for (const [modelId, target] of aliasedTo)
     if (!native.has(modelId)) modelAliases[modelId] = target;
@@ -221,6 +280,12 @@ function snapshotOf(
   };
 }
 
+/**
+ * The model registry snapshot a cloud run's start carries: the owner's
+ * cloud catalog less what its policy blocks, within the launch limit.
+ * `definition` is the run's pinned definition; when the catalog is too
+ * large, the models it names are kept first.
+ */
 export function cloudRunModelRegistry(
   models: CloudModelContext,
   details: ReadonlyMap<string, CloudModelDetails> = new Map(),
@@ -249,6 +314,7 @@ export function cloudRunModelRegistry(
     ...allowed.filter(({ option }) => named.has(option.modelId)),
     ...allowed.filter(({ option }) => !named.has(option.modelId)),
   ];
+  // The longest prefix that fits; an empty registry always does.
   let low = 0;
   let high = ordered.length - 1;
   while (low < high) {

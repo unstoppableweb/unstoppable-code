@@ -3,6 +3,8 @@ import * as shared from '@canopy/desktop-shared/lib/shared-import/shared-skill-i
 import type { AfterPort } from '@canopy/desktop-shared/lib/shared-import/port';
 import { rendererSharedImportPort } from './sharedImportPort';
 
+// The import lives in desktop-shared so Electron main imports the same way
+// (CAN-6003); the window binds its own preload APIs.
 export {
   CUSTOM_SKILL_SOURCE_ID,
   SKILL_FILES_NOT_INSTALLED_LABEL,

@@ -1,8 +1,14 @@
+// Bundled thread-worker entry for Cursor runtime verification. Registered in
+// scripts/lib/utility-worker-entries.mjs and built by electron.vite.config.ts.
+// Paths are data, never code: the worker only hashes what the parent names.
 import { createHash } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
 import { access, lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parentPort, workerData } from 'node:worker_threads';
+
+// This entry is bundled standalone and its TypeScript source runs directly
+// under tsx in tests, so it stays import-free: limits arrive in the request.
 
 interface HashWorkerRequest {
   path: string;
@@ -85,6 +91,8 @@ async function fingerprint(): Promise<string> {
 
 void (request.kind === 'directory' ? fingerprint() : hashFile(request.path))
   .then((digest) => parentPort?.postMessage(digest))
+  // Exit without a result; the parent reports a fixed message rather than a raw
+  // filesystem error that may carry absolute paths.
   .catch(() => {
     process.exit(1);
   });

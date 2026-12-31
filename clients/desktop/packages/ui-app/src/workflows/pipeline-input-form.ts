@@ -1,3 +1,10 @@
+/**
+ * Declared pipeline input helpers (CAN-3019): which inputs a run form shows,
+ * their starting values, their validation and the payload a run sends.
+ * Shared by the Portal's New Task `task_ready` mode, its Plans card's
+ * `plan_ready` dialog and the web Workflows page's cloud Run dialog
+ * (CAN-6341), so every form validates declared inputs the same way.
+ */
 import type { RemoteControlPipelineInputDefinition } from '@canopy/protocol/remote-control/shell';
 
 export function visibleInputDefinitions(

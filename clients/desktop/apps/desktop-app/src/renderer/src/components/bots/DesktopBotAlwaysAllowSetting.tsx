@@ -2,10 +2,19 @@ import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { BotAlwaysAllowSetting } from '@canopy/ui-app/bots';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 
+/**
+ * Always allow Bot changes (CAN-9953), read from main and changed there. A
+ * proposal card or another window can change it too, so it is read again
+ * when this window gets focus. The switch shows only what main read back,
+ * and a save beats a read that overlaps it: an earlier read is dropped, and
+ * none starts until the save is answered. Settings hides its pages without
+ * unmounting them, so a save answered meanwhile shows on the way back.
+ */
 export function DesktopBotAlwaysAllowSetting(): JSX.Element {
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState<'load' | 'save' | null>(null);
+  // A read that a later read, a save or hiding overtook says nothing new.
   const latestRead = useRef(0);
   const savePending = useRef(false);
   const readAfterSave = useRef(false);
@@ -59,11 +68,13 @@ export function DesktopBotAlwaysAllowSetting(): JSX.Element {
     } catch (error) {
       reportClientAppError(error);
       setFailed('save');
+      // The change may have been saved: show what main has.
       readAfterSave.current = true;
     }
     savePending.current = false;
     const readNow = readAfterSave.current && shown.current;
     readAfterSave.current = false;
+    // That read ends the saving state, so the old value takes no click.
     if (readNow) void read();
     else setSaving(false);
   };

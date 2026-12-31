@@ -3,6 +3,29 @@ import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { isReservedLoopbackPort } from '../../../lib/loopback-listeners';
 
+/**
+ * Real HTTP and WebSocket servers in a child Node process, standing in for a
+ * developer's dev server: its listeners belong to another process, as a dev
+ * server started in a Canopy terminal does, so web preview's listener-owner
+ * check sees a process that is not Canopy's.
+ *
+ * Routes on `port` (127.0.0.1):
+ * - `/stream`: a chunked body sent in three parts 300 ms apart.
+ * - `/asset`: `ASSET_BYTES` random bytes; `assetSha256` is their digest.
+ * - `/five-mib`: the asset's first `FIVE_MIB_BYTES`, just over the 4 MiB
+ *   byte budgets the limit tests set.
+ * - `/redirect`: 302 to `http://localhost:<port>/next`.
+ * - `/next`: a page that sets two cookies.
+ * - `/ws`: a WebSocket that echoes every message. A socket that sends
+ *   `HMR_SUBSCRIBE` also gets `HMR_UPDATE` whenever `/hmr-update` is
+ *   posted, as a dev server pushes a hot update.
+ * - `/hmr-update` (POST): pushes `HMR_UPDATE` to those sockets; answers
+ *   with how many got it.
+ * - `/echo`: answers the request's method and body, as `<method> <body>`.
+ * `v6Port` serves `v6 only` on `::1` alone, or is null without IPv6
+ * loopback.
+ */
+
 export const ASSET_BYTES = 20 * 1024 * 1024;
 export const FIVE_MIB_BYTES = 5 * 1024 * 1024;
 export const STREAM_PARTS = ['part one\n', 'part two\n', 'part three\n'];
@@ -115,8 +138,19 @@ server.listen(0, '127.0.0.1', () => {
 process.on('disconnect', () => process.exit(0));
 `;
 
+/**
+ * Starts the servers and waits until they listen. `args` land on the
+ * child's command line, as a proxy's config path does on its own.
+ *
+ * Neither port is one the deny registry already names. The kernel picks
+ * them from its ephemeral range, which on Linux (32768-60999) holds the
+ * fixed MCP proxy port, 37645. A dev server given that number would be
+ * refused as Canopy's own (`reserved-port`) before any dial, on IPv4 or
+ * IPv6 alike, as the registry keys ports by number alone.
+ */
 export async function startDevServers(
   args: readonly string[] = [],
+  /** The folder the servers run in, as a worktree's script runs in it. */
   options: { readonly cwd?: string } = {},
 ): Promise<DevServers> {
   const drawn: string[] = [];

@@ -1,8 +1,24 @@
+/**
+ * Pure prompt/schema builders for the plan diagram generators.
+ *
+ * This module must stay dependency-free (no Node/Electron imports) so it can be
+ * shared between the main process (generation) and any other surface. The JSON
+ * schemas mirror {@link ParsedPlanGraph} and {@link LogicDiffDiagram} for
+ * structured-output generation.
+ */
+
 const JSON_ONLY_INSTRUCTION =
   'You output ONLY JSON conforming to the schema. Do not include markdown fences, commentary, status updates, or tool-use narration.';
 
 export function buildPlanDiagramUserPrompt(planText: string): string {
   return ['# Plan', '', planText].join('\n');
+}
+
+export function buildSequenceDiagramPrompt(planText: string): string {
+  return [
+    buildSequenceDiagramSystemPrompt(),
+    buildPlanDiagramUserPrompt(planText),
+  ].join('\n\n');
 }
 
 export function buildSequenceDiagramSystemPrompt(): string {
@@ -80,6 +96,13 @@ export const PARSED_PLAN_GRAPH_JSON_SCHEMA = {
   },
   required: ['schemaVersion', 'nodes', 'edges'],
 } as const;
+
+export function buildLogicDiffPrompt(planText: string): string {
+  return [
+    buildLogicDiffSystemPrompt(),
+    buildPlanDiagramUserPrompt(planText),
+  ].join('\n\n');
+}
 
 export function buildLogicDiffSystemPrompt(): string {
   return [
@@ -195,6 +218,13 @@ export const LOGIC_DIFF_DIAGRAM_JSON_SCHEMA = {
   },
   required: ['schemaVersion', 'current', 'planned', 'changes'],
 } as const;
+
+export function buildDataModelDiffPrompt(planText: string): string {
+  return [
+    buildDataModelDiffSystemPrompt(),
+    buildPlanDiagramUserPrompt(planText),
+  ].join('\n\n');
+}
 
 export function buildDataModelDiffSystemPrompt(): string {
   return [

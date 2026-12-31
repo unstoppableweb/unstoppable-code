@@ -11,6 +11,7 @@ import {
   DEFAULT_KEEP_LOCAL_BRANCH,
 } from './KeepLocalBranchToggle';
 
+/** The row a worktree removal confirmation names. */
 export interface WorktreeRemovalDialogIdentity {
   readonly workspaceName: string;
   readonly worktreeName: string;
@@ -19,26 +20,52 @@ export interface WorktreeRemovalDialogIdentity {
 }
 
 export interface WorktreeRemovalDialogProps {
+  /**
+   * The action, a verb and noun (`Delete worktree`). The title repeats it as
+   * a question naming the worktree: `Delete worktree “owl”?`.
+   */
   readonly confirmLabel: string;
+  /** Delete takes the destructive role; Archive keeps everything. */
   readonly destructive: boolean;
   readonly confirmActionLabel?: string;
   readonly focusCancel?: boolean;
   readonly warning?: ReactNode;
   readonly identity: WorktreeRemovalDialogIdentity;
+  /**
+   * Local work the removal takes with it. `insertions`/`deletions` are shown
+   * when the diff has line changes; an empty object still names the work.
+   */
   readonly localChanges?: {
     readonly insertions?: number;
     readonly deletions?: number;
   };
+  /** One-line retention outcome, such as how long the archive is kept. */
   readonly retentionSummary: string;
+  /** The full retention explanation, shown from the info button. */
   readonly retentionDetail: string;
+  /**
+   * Who suggested the branch handling, such as an App Advisor request. Shown
+   * under the switch; the user still decides.
+   */
   readonly branchChoiceHint?: string | null;
+  /**
+   * The branch handling an App Advisor request asked for. It presets the
+   * switch; without one, the local branch is kept.
+   */
   readonly requestedDeleteBranch?: boolean;
+  /** Removal cannot run right now; the action is disabled. */
   readonly disabled: boolean;
+  /** Suffix for the automation ids on a pinned row copy. */
   readonly testIdSuffix?: string;
   readonly onCancel: () => void;
   readonly onConfirm: (deleteBranch: boolean) => void;
 }
 
+/**
+ * Worktree removal confirmation in the shared confirmation shape: the
+ * question naming the worktree, what goes with it, one switch for the local
+ * Git branch, then Cancel and the action.
+ */
 export function WorktreeRemovalDialog({
   confirmLabel,
   destructive,
@@ -61,6 +88,9 @@ export function WorktreeRemovalDialog({
       ? DEFAULT_KEEP_LOCAL_BRANCH
       : !requestedDeleteBranch,
   );
+  // A replacement request (another worktree, the other mode, or a different
+  // requested branch handling) presets the switch again instead of keeping
+  // the choice made for the previous request.
   const requestKey = `${identity.worktreeId}|${String(destructive)}|${String(requestedDeleteBranch)}`;
   const [presetFor, setPresetFor] = useState(requestKey);
   if (presetFor !== requestKey) {
@@ -76,8 +106,12 @@ export function WorktreeRemovalDialog({
     localChanges !== undefined &&
     (localChanges.insertions ?? 0) + (localChanges.deletions ?? 0) > 0;
   return (
+    // The dialog portals to <body>, but React still bubbles its clicks to the
+    // row that opened it; stop them here so a backdrop click cannot also
+    // select or open that row.
     <div className="contents" onClick={(event) => event.stopPropagation()}>
       <ConfirmDialog
+        // User-authored names are masked in session replay.
         title={
           <>
             {confirmLabel} “
@@ -106,8 +140,8 @@ export function WorktreeRemovalDialog({
                 go with it.{' '}
               </>
             )}
-            {retentionSummary}
-            <span className="inline-flex pl-1 align-middle">
+            <span className="inline-flex max-w-full items-center gap-1 align-middle">
+              <span className="min-w-0">{retentionSummary}</span>
               <HoverCard
                 content={
                   <span className="block text-xs leading-snug fg-primary">
@@ -117,7 +151,7 @@ export function WorktreeRemovalDialog({
                 surfaceClassName="w-72"
                 showOnPress
                 dataTestId={automationId('worktree-removal-retention-detail')}
-                triggerWrapperClassName="inline-flex h-5 items-center align-middle"
+                triggerWrapperClassName="inline-flex h-5 shrink-0 items-center align-middle"
               >
                 <Button
                   variant="ghost"
@@ -142,6 +176,8 @@ export function WorktreeRemovalDialog({
         onCancel={onCancel}
         dataTestId={automationId('worktree-removal-dialog')}
         cancelTestId={automationId('worktree-removal-cancel')}
+        // The action names what it will do with the branch, so automation that
+        // asks for one outcome finds the button only while the switch says so.
         confirmTestId={automationId(
           keepBranch
             ? 'worktree-removal-preserve-branch'

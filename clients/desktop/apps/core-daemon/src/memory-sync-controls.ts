@@ -31,6 +31,11 @@ function latest(left: string | null, right: string | null): string | null {
   return left > right ? left : right;
 }
 
+/**
+ * The error the latest pass recorded, if any. A pass pulls first and then
+ * commits and pushes, so an error recorded before the last pull is from an
+ * earlier pass and no longer current; the state file keeps it regardless.
+ */
 function currentProblem(state: MemorySyncStateFile | null): string | null {
   const error = state?.lastError ?? null;
   if (error === null) return null;
@@ -81,6 +86,7 @@ async function userScope(
   };
 }
 
+/** The ten memory sync controls, bound to one daemon's engine. */
 export interface MemoryControls {
   getMemorySyncState(): Promise<MemorySyncState>;
   updateMemorySyncSettings(
@@ -168,6 +174,12 @@ export function memoryControls({
     };
   }
 
+  /**
+   * Every workspace bound to a cloud project of the signed-in account, with
+   * its project memory as {@link workspaceProjectMemory} answers it. Empty
+   * while sync is off or signed out. Synchronous and free of I/O: the
+   * bindings are the ones the last pass or binding event read.
+   */
   function listWorkspaceProjectMemory(): WorkspaceProjectMemory[] {
     const current = syncingEngine();
     if (current === null) return [];
@@ -179,6 +191,12 @@ export function memoryControls({
       });
   }
 
+  /**
+   * The project scope a workspace is bound to, its binding read again, or
+   * null when no single workspace of the signed-in account maps to one. The
+   * caller addresses a project scope by its workspace, so the project a
+   * control acts on is always the one the workspace names now.
+   */
   async function freshWorkspaceProjectScope(
     workspaceId: string,
   ): Promise<MemoryScopeRef | null> {
@@ -193,6 +211,13 @@ export function memoryControls({
     );
   }
 
+  /**
+   * Sets "keep memory on this device" (`device_only`) or sync for the cloud
+   * project a workspace is bound to, for the signed-in account on every
+   * device. Reads the workspace's binding fresh first, and refuses while sync
+   * is off, the workspace is bound to no project of the account, its private
+   * memory decides, or its binding no longer syncs.
+   */
   async function setWorkspaceProjectMemoryMode(
     workspaceId: string,
     mode: 'sync' | 'device_only',
@@ -223,6 +248,13 @@ export function memoryControls({
       : { ok: true, memory };
   }
 
+  /**
+   * The bound projects' memory, as the switch and the project's own merge
+   * review show it (design §22), or none while sync is off for the account:
+   * a per-project choice means nothing then, and the panel offers no switch.
+   * `needsFirstEnable` comes from the engine's scope status, so building this
+   * state reads no files.
+   */
   function projectMemory(
     engine: MemorySyncEngine,
   ): MemorySyncState['projects'] {
@@ -307,6 +339,12 @@ export function memoryControls({
     return withState(await engine.updateSettings(patch));
   }
 
+  /**
+   * The scope a control acts on: the user scope, or the cloud project the
+   * workspace is bound to, resolved from its binding read again (design §22).
+   * `not_bound` refuses a workspace that maps to no project scope now, so a
+   * project unbound or relinked during a review never sends its memory.
+   */
   async function controlScope(
     workspaceId: string | undefined,
   ): Promise<MemoryScopeRef | { ok: false; code: string }> {
@@ -348,6 +386,12 @@ export function memoryControls({
       : state;
   }
 
+  /**
+   * Sets a bound project's "keep memories on this computer" switch for the
+   * account, on every computer. The host reads the workspace's binding again
+   * and refuses while the project is not bound, its Private memory decides,
+   * or its binding no longer syncs.
+   */
   async function setMemorySyncProjectMemory(
     workspaceId: string,
     keepOnThisComputer: boolean,

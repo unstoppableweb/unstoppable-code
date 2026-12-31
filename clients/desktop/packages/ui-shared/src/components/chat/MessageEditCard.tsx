@@ -13,6 +13,8 @@ import { ChatComposerShell } from '../ChatComposerShell';
 import { Stack } from '../../primitives/Stack';
 import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
+// The desktop composer's editable text (ui-rich composer density), on a
+// plain textarea: no native ring or resize grip, growing with its content.
 const MESSAGE_EDIT_TEXT_CLASS =
   'block min-h-8 max-h-50 w-full resize-none overflow-y-auto whitespace-pre-wrap break-words bg-transparent text-s pointer-coarse:text-m leading-5 fg-primary outline-none';
 
@@ -24,13 +26,25 @@ export interface MessageEditCardProps {
   readonly ariaLabel: string;
   readonly inputTestId: string;
   readonly readOnly?: boolean;
+  /** Optional label above the text, such as "Unsaved edit". */
   readonly label?: ReactNode;
+  /** Status or notes between the text and the actions. */
   readonly children?: ReactNode;
+  /**
+   * Own the gap before and between margin-free children with the text's
+   * tight gap. Omitted, children follow the text with their own spacing.
+   */
   readonly childrenGap?: 'tight';
+  /** Trailing buttons, in the composer's send position. */
   readonly actions: ReactNode;
   readonly dataTestId?: string;
 }
 
+/**
+ * Inline editor for a queued or pending message: the composer box with its
+ * text and trailing Cancel/Save capsules, as desktop's editing composer draws
+ * it. Hosts own the draft, keyboard handling and edit locks.
+ */
 export function MessageEditCard({
   value,
   onChange,
@@ -91,6 +105,7 @@ export interface MessageEditCancelSaveProps {
   readonly saveDisabled?: boolean;
 }
 
+/** The editing composer's Cancel and Save capsules. */
 export function MessageEditCancelSave({
   onCancel,
   onSave,

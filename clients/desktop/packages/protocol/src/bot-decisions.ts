@@ -1,3 +1,10 @@
+/*
+ * CAN-10156 (Bot modes S8): a Bot's decision record and its Override marker,
+ * the pure part Electron main and the daemon chat host share (CAN-9199
+ * L2-2). The shape is described in desktop-shared's lib/bot-decisions.ts.
+ */
+
+/** The closed class of every action a Bot can take (CAN-10154 S3a). */
 export const BOT_ACTION_CLASS_IDS = Object.freeze([
   'read',
   'local-change',
@@ -13,9 +20,13 @@ export const BOT_DECISION_WHAT_MAX_LENGTH = 120;
 export const BOT_DECISION_REASON_MAX_LENGTH = 240;
 
 export interface BotDecision {
+  /** What the Bot did, one line. */
   readonly what: string;
+  /** Why, one line. */
   readonly reason: string;
+  /** The S3a class of the action it took. */
   readonly actionClass: BotActionClass;
+  /** Whether the Bot can undo it with its normal actions. */
   readonly undoable: boolean;
 }
 
@@ -26,6 +37,10 @@ const DECISION_KEYS: ReadonlySet<string> = new Set([
   'undoable',
 ]);
 
+/**
+ * Control characters, line and paragraph separators, and bidi overrides and
+ * isolates: a decision is one plain line.
+ */
 function isOneLineCodePoint(codePoint: number): boolean {
   return !(
     codePoint <= 0x1f ||
@@ -39,6 +54,8 @@ function isOneLineCodePoint(codePoint: number): boolean {
 
 function isOneLine(text: string): boolean {
   for (const character of text) {
+    // The follow-up quotes `what`, so a quote could end the quotation and
+    // turn the Bot's words into the person's instruction.
     if (character === '"' || character === '`') return false;
     const codePoint = character.codePointAt(0);
     if (codePoint === undefined || !isOneLineCodePoint(codePoint)) return false;
@@ -60,6 +77,7 @@ function isBotActionClass(value: unknown): value is BotActionClass {
   );
 }
 
+/** The closed decision record, or `null` for anything else. */
 export function parseBotDecision(value: unknown): BotDecision | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     return null;
@@ -80,6 +98,7 @@ export function parseBotDecision(value: unknown): BotDecision | null {
   };
 }
 
+/** The decision a persisted tool_use input string holds, or `null`. */
 export function parseBotDecisionToolInput(input: string): BotDecision | null {
   try {
     return parseBotDecision(JSON.parse(input));
@@ -90,6 +109,7 @@ export function parseBotDecisionToolInput(input: string): BotDecision | null {
 
 export type BotDecisionOverrideKind = 'undo' | 'dont-repeat';
 
+/** The marker an Override's system text block carries. */
 export interface BotDecisionOverrideMarker {
   readonly toolUseId: string;
   readonly kind: BotDecisionOverrideKind;
@@ -101,6 +121,7 @@ export function botDecisionOverrideKind(
   return decision.undoable ? 'undo' : 'dont-repeat';
 }
 
+/** The marker's shape, checked when it is read back. */
 export function readBotDecisionOverrideMarker(
   value: unknown,
 ): BotDecisionOverrideMarker | null {
@@ -112,10 +133,12 @@ export function readBotDecisionOverrideMarker(
   return { toolUseId: record.toolUseId, kind: record.kind };
 }
 
+/** The Override's id in the transcript: one per decision. */
 export function botDecisionOverrideMessageId(toolUseId: string): string {
   return `bot-decision-override:${toolUseId}`;
 }
 
+/** What the row says once overridden; also the marker's system text. */
 export function botDecisionOverrideLabel(
   kind: BotDecisionOverrideKind,
 ): string {
@@ -124,12 +147,18 @@ export function botDecisionOverrideLabel(
     : "Won't do this again in this chat";
 }
 
+/** The override IPC's answer. */
 export type BotDecisionOverrideResult =
   | { readonly status: 'recorded'; readonly kind: BotDecisionOverrideKind }
   | { readonly status: 'already'; readonly kind: BotDecisionOverrideKind }
   | { readonly status: 'not-found' }
   | { readonly status: 'unavailable' };
 
+/**
+ * RecordDecision under any brand (Claude `mcp__<brand>_app_advisor__…`, Codex
+ * `<brand>_app_advisor_record_decision`), as getCanonicalAppAdvisorToolKey
+ * resolves it; `<brand>` is a brand namespace slug, so the daemon needs none.
+ */
 export function isRecordDecisionToolName(toolName: string): boolean {
   return (
     /^mcp__[a-z0-9][a-z0-9-]*_app_advisor__RecordDecision$/.test(toolName) ||
@@ -137,6 +166,7 @@ export function isRecordDecisionToolName(toolName: string): boolean {
   );
 }
 
+/** The transcript shape the Override scan reads. */
 export interface BotDecisionScanMessage {
   readonly role: string;
   readonly blocks: readonly {
@@ -150,6 +180,7 @@ export interface BotDecisionScanMessage {
   }[];
 }
 
+/** What a chat's history says about one RecordDecision call. */
 export function readBotDecisionOverrideState(
   messages: readonly BotDecisionScanMessage[],
   toolUseId: string,
@@ -200,6 +231,7 @@ export function readBotDecisionOverrideState(
   };
 }
 
+/** The Override's system message. */
 export interface BotDecisionOverrideMessage {
   readonly id: string;
   readonly role: 'system';
@@ -214,6 +246,12 @@ export interface BotDecisionOverrideMessage {
   ];
 }
 
+/**
+ * One Override's commit against a chat's full history: the answer, and the
+ * message to append or `null` to write nothing. Electron main and the daemon
+ * chat host run it inside their one chat-state transaction, so a repeat
+ * finds the first Override and answers `already`.
+ */
 export function planBotDecisionOverride(
   messages: readonly BotDecisionScanMessage[],
   toolUseId: string,

@@ -9,8 +9,13 @@ import {
   splitTopLevel,
 } from './stylesheet-items';
 
+/**
+ * The SDK compresses some recording fields before `before_send` sees them
+ * (`cv: '2024-10'`): JSON, UTF-8, gzip, then one character per byte.
+ */
 const COMPRESSION_VERSION = '2024-10';
 const MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
+/** UTF-16 code units, the unit the credential check's cost grows with. */
 const MAX_STYLESHEET_LENGTH = 4 * 1024 * 1024;
 
 const FULL_SNAPSHOT = 2;
@@ -22,8 +27,16 @@ const ADOPTED_STYLE_SHEET = 15;
 const ELEMENT_NODE = 2;
 const TEXT_NODE = 3;
 
+/** Stands in for a masked style rule, so the sheet keeps its rule indices. */
 const PLACEHOLDER_RULE = ':not(*){}';
 const DROP = Symbol('drop');
+
+const counts = { eventsDropped: 0, payloadsEmptied: 0, rulesMasked: 0 };
+
+/** Counts only, for debugging; never any stylesheet text. */
+export function readReplayStylesheetMaskCounts(): Readonly<typeof counts> {
+  return { ...counts };
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -31,6 +44,11 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const trips = (text: string): boolean =>
   findSharedTextCredentialRule(text) !== null;
 
+/**
+ * Replace each style rule the check flags with {@link PLACEHOLDER_RULE},
+ * recursing into block at-rules. Null when a flagged item can't be masked on
+ * its own (an at-rule such as `@font-face`, or `@keyframes` content).
+ */
 function maskFlaggedRules(css: string): string | null {
   const items = splitTopLevel(css);
   if (items === null) return null;
@@ -42,6 +60,7 @@ function maskFlaggedRules(css: string): string | null {
     }
     if (isBlank(item)) continue;
     if (isStyleRule(item)) {
+      counts.rulesMasked += 1;
       kept += PLACEHOLDER_RULE;
       continue;
     }
@@ -58,13 +77,21 @@ function maskFlaggedRules(css: string): string | null {
   return kept;
 }
 
+/**
+ * Stylesheet text with each style rule the shared credential check flags
+ * replaced by {@link PLACEHOLDER_RULE}. Text that can't be split into rules,
+ * is too long to scan, flags an at-rule, or still trips the check once those
+ * rules are masked (a token across two rules or in a comment) becomes empty.
+ */
 function maskStylesheet(css: string): string {
   if (css.length > MAX_STYLESHEET_LENGTH) {
+    counts.payloadsEmptied += 1;
     return '';
   }
   if (!trips(css)) return css;
   const kept = maskFlaggedRules(css);
   if (kept === null || trips(kept)) {
+    counts.payloadsEmptied += 1;
     return '';
   }
   return kept;
@@ -103,6 +130,7 @@ function maskCssTextAttribute(
   return masked === cssText ? attributes : { ...attributes, _cssText: masked };
 }
 
+/** The same array when nothing changed, so untouched payloads stay as they were. */
 function mapChanged(
   values: readonly unknown[],
   map: (value: unknown) => unknown,
@@ -118,6 +146,11 @@ function mapChanged(
   return changed ?? values;
 }
 
+/**
+ * One CSSOM rule: a flagged style rule becomes {@link PLACEHOLDER_RULE} so
+ * later index-based edits still line up; any other flagged rule drops the
+ * whole event.
+ */
 const maskRuleEntry = (entry: unknown): unknown => {
   if (!isRecord(entry) || typeof entry.rule !== 'string') return entry;
   if (entry.rule.length > MAX_STYLESHEET_LENGTH) return DROP;
@@ -125,6 +158,7 @@ const maskRuleEntry = (entry: unknown): unknown => {
   if (!isStyleRule(entry.rule) || splitTopLevel(entry.rule)?.length !== 1) {
     return DROP;
   }
+  counts.rulesMasked += 1;
   return { ...entry, rule: PLACEHOLDER_RULE };
 };
 
@@ -150,6 +184,7 @@ const maskAdoptedStyle = (entry: unknown): unknown => {
 const tooLongOrTrips = (text: string): boolean =>
   text.length > MAX_STYLESHEET_LENGTH || trips(text);
 
+/** Whether a declaration edit's property, or property and value, is flagged. */
 function declarationTrips(data: Record<string, unknown>): boolean {
   const { set, remove } = data;
   if (isRecord(set)) {
@@ -166,16 +201,19 @@ function declarationTrips(data: Record<string, unknown>): boolean {
   );
 }
 
+/** Parse a compressed field, or undefined when it isn't in the known format. */
 function decodeField(value: unknown): unknown {
   if (typeof value !== 'string') return undefined;
   const bytes = strToU8(value, true);
   const length = bytes.length;
   if (length < 18) return undefined;
+  // fflate reads the gzip trailer's ISIZE this way when it sizes its output.
   const isize =
     (bytes[length - 4] | (bytes[length - 3] << 8) | (bytes[length - 2] << 16)) +
     2 * (bytes[length - 1] << 23);
   if (isize < 0 || isize > MAX_DECOMPRESSED_BYTES) return undefined;
   try {
+    // One spare byte: fflate truncates silently into a buffer that is too small.
     const output = gunzipSync(bytes, new Uint8Array(isize + 1));
     if (output.length !== isize) return undefined;
     const parsed: unknown = JSON.parse(strFromU8(output));
@@ -185,9 +223,14 @@ function decodeField(value: unknown): unknown {
   }
 }
 
+/** The SDK's encoding for a compressed recording field. */
 export const encodeReplayField = (value: unknown): string =>
   strFromU8(gzipSync(strToU8(JSON.stringify(value))), true);
 
+/**
+ * Mask one array field of an event: decoded and re-encoded only when masking
+ * changed it, so a field without a hit keeps its original string.
+ */
 function maskArrayField(
   value: unknown,
   compressed: boolean,
@@ -269,12 +312,21 @@ function maskEvent(event: unknown): unknown {
   return compressed ? DROP : event;
 }
 
+/**
+ * Run every stylesheet payload in a `$snapshot` batch through the shared
+ * credential check: `<style>` text, `_cssText`, CSSOM rule edits,
+ * declarations and adopted sheets, in plain and compressed events. A
+ * flagged style rule is replaced by an inert placeholder, the rest of its
+ * sheet kept; a flagged declaration edit drops its event. An event in an
+ * unknown format is dropped; a batch that isn't an event array returns null.
+ */
 export function maskReplaySnapshotData(data: unknown): unknown[] | null {
   if (!Array.isArray(data)) return null;
   const events: unknown[] = [];
   for (const event of data) {
     const masked = maskEvent(event);
-    if (masked !== DROP) events.push(masked);
+    if (masked === DROP) counts.eventsDropped += 1;
+    else events.push(masked);
   }
   return events;
 }

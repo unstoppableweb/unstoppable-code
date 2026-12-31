@@ -1,19 +1,24 @@
 import {
   createCoreWorkspaceMetadataHandlers,
   type CoreWorkspaceMetadataHandlers,
+  type CoreWorkspaceMetadataHost,
 } from '@canopy/core-runtime/node/workspace/metadata-commands';
-import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
-import type { DesktopWorkspaceMetadataHost } from '../lib/workspace-metadata-host';
 
-let loadingHost: Promise<DesktopWorkspaceMetadataHost> | undefined;
-function loadHost(): Promise<DesktopWorkspaceMetadataHost> {
+// Loaded on the first metadata command, because the host modules import back
+// into the runtime.
+let loadingHost: Promise<CoreWorkspaceMetadataHost> | undefined;
+function loadHost(): Promise<CoreWorkspaceMetadataHost> {
   loadingHost ??= import('../lib/workspace-metadata-host').then(
     (module) => module.desktopWorkspaceMetadataHost,
   );
   return loadingHost;
 }
 
-const desktopWorkspaceMetadataHost: DesktopWorkspaceMetadataHost = {
+const desktopWorkspaceMetadataHost: CoreWorkspaceMetadataHost = {
+  update: async (input, call) => (await loadHost()).update(input, call),
+  reorder: async (input, call) => (await loadHost()).reorder(input, call),
+  updateScripts: async (input, call) =>
+    (await loadHost()).updateScripts(input, call),
   updatePlanDetection: async (input, call) =>
     (await loadHost()).updatePlanDetection(input, call),
   updatePrivateMemory: async (input, call) =>
@@ -24,40 +29,12 @@ const desktopWorkspaceMetadataHost: DesktopWorkspaceMetadataHost = {
     (await loadHost()).removeRepository(input, call),
 };
 
-export function unservedWorkspaceCommand(): never {
-  throw new CanopyOperationError({
-    kind: 'capability_unavailable',
-    message: 'This command is unavailable on this host.',
-    retry: { kind: 'never' },
-  });
-}
-
-export type DesktopWorkspaceMetadataHandlers = Omit<
-  CoreWorkspaceMetadataHandlers,
-  | 'core.workspace.update'
-  | 'core.workspace.reorder'
-  | 'core.workspace.scripts.update'
->;
-
+/**
+ * `core.workspace.*` metadata commands (W7a) over the desktop's W5 command
+ * cores, reached only through the dispatcher's `core.workspace.write` check.
+ */
 export function createCoreWorkspaceMetadataAdapter(
-  host: DesktopWorkspaceMetadataHost = desktopWorkspaceMetadataHost,
-): { instructions: DesktopWorkspaceMetadataHandlers } {
-  const handlers = createCoreWorkspaceMetadataHandlers({
-    ...host,
-    update: unservedWorkspaceCommand,
-    reorder: unservedWorkspaceCommand,
-    updateScripts: unservedWorkspaceCommand,
-  });
-  return {
-    instructions: {
-      'core.workspace.planDetection.update':
-        handlers['core.workspace.planDetection.update'],
-      'core.workspace.privateMemory.update':
-        handlers['core.workspace.privateMemory.update'],
-      'core.workspace.repository.add':
-        handlers['core.workspace.repository.add'],
-      'core.workspace.repository.remove':
-        handlers['core.workspace.repository.remove'],
-    },
-  };
+  host: CoreWorkspaceMetadataHost = desktopWorkspaceMetadataHost,
+): { instructions: CoreWorkspaceMetadataHandlers } {
+  return { instructions: createCoreWorkspaceMetadataHandlers(host) };
 }

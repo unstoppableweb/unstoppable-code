@@ -38,6 +38,9 @@ function slugify(input: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
+// Net-new alias id generator (mirrors PluginCollectionsEditor's
+// `generateCollectionId`; the plugin-collection helper is module-local there
+// and not exported, so it is duplicated here rather than shared).
 function generateAliasId(name: string, existingIds: string[]): string {
   const base = slugify(name) || 'model-alias';
   let candidate = base;
@@ -75,6 +78,7 @@ function getAgentDefaults(
   return { agent_id: '' };
 }
 
+/** Strip empty optional inline fields so saved YAML stays clean. */
 function normalizeInlineDefaults(
   defaults: PipelineInlineModelAliasDefaults,
 ): PipelineInlineModelAliasDefaults {
@@ -185,30 +189,34 @@ function ModelAliasItem({
   const summary = buildAliasSummary(alias);
 
   return (
-    <Surface variant="subtle" corner="12">
-      <div className="flex items-center">
+    <Surface variant="subtle" corner="8">
+      {/* The remove action sits beside the toggle, not inside it. */}
+      <div className="flex items-start">
         <ControlButton
           type="button"
           onClick={() => setExpanded((v) => !v)}
           aria-expanded={expanded}
-          presentation="disclosure-box"
+          presentation="workflow-setting-toggle"
         >
-          <AppCatalogChevronRightMediumIcon
-            size="sm"
-            className={`shrink-0 fg-secondary transition-transform ${
-              expanded ? 'rotate-90' : ''
-            }`}
-            aria-hidden="true"
-          />
+          <span className="flex h-5 shrink-0 items-center">
+            <AppCatalogChevronRightMediumIcon
+              size="sm"
+              className={`shrink-0 fg-secondary transition-transform ${
+                expanded ? 'rotate-90' : ''
+              }`}
+              aria-hidden="true"
+            />
+          </span>
           <div className="min-w-0 flex-1">
-            <div className="truncate">{alias.name || alias.id}</div>
-            <div className="truncate text-xs font-normal fg-secondary">
-              {summary}
+            <div className="truncate text-s font-medium fg-primary">
+              {alias.name || alias.id}
             </div>
+            <div className="truncate text-xs fg-secondary">{summary}</div>
           </div>
         </ControlButton>
+        {/* The padding centers the 28px action on the title line. */}
         {!readonly && (
-          <span className="flex shrink-0 pr-1.5">
+          <span className="flex shrink-0 p-1.5">
             <Tooltip label="Remove model alias">
               <Button
                 variant="ghost"

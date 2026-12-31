@@ -8,9 +8,29 @@ import {
 import { logMainProcessWarn } from '../../lib/main-process-logging';
 import type { ReachBackAllowList } from './allow-list';
 
+/**
+ * The reach-back service (CAN-6176 PR 7a, D22, D25): while this computer is
+ * signed in, the `canopy-desktop-cloud-chats` flag is on and at least one
+ * server is allowed, main holds its own web core connection and lease with
+ * `core.integration.mcpHostRequests` open, serves each request and answers
+ * it with `core.integration.mcpHostRequest.respond`. Otherwise it holds
+ * nothing, so the cloud sees the desktop offline and answers at once.
+ *
+ * A request runs until its deadline, or until the web core withdraws it.
+ * A dropped stream reconnects with backoff; the web core withdraws what the
+ * dropped one delivered, never resends it.
+ */
+
+/** One open stream on main's own web core connection and lease. */
 export interface ReachBackSession {
   readonly items: AsyncIterable<McpHostRequestsItem>;
   respond(answer: McpHostRequestRespondParams): Promise<void>;
+  /**
+   * Reports whether this desktop can serve each server now, over this
+   * connection (CAN-6659); absent when the web core doesn't take reports, so
+   * the stream was opened without `servingReports`. `not_owned`: some
+   * server isn't one of this desktop's, and nothing was written.
+   */
   readonly report?: (
     servers: readonly McpHostServingServer[],
   ) => Promise<'reported' | 'not_owned'>;
@@ -19,27 +39,36 @@ export interface ReachBackSession {
 
 export interface ReachBackServiceDeps {
   readonly isEnabled: () => boolean;
+  /** Called when the flag may have changed. */
   readonly onEnabledChange: (listener: () => void) => () => void;
   readonly currentAccountId: () => string | null;
   readonly onAccountChange: (listener: () => void) => () => void;
   readonly allowList: ReachBackAllowList;
+  /** Opens the connection, lease and stream for the signed-in account. */
   readonly open: (signal: AbortSignal) => Promise<ReachBackSession>;
   readonly serve: (
     accountId: string,
     request: McpHostRequest,
     signal: AbortSignal,
   ) => Promise<McpHostRequestRespondParams>;
+  /** Drops the account's routes when it stops serving. */
   readonly closeRoutes: (accountId: string) => void;
+  /** Whether this desktop can serve each of the account's allowed servers. */
   readonly servingOf?: (accountId: string) => Promise<McpHostServingServer[]>;
+  /** Called when a server's serving state may have changed. */
   readonly onServingChange?: (listener: () => void) => () => void;
+  readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  readonly now?: () => number;
 }
 
 const RECONNECT_START_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
+/** Reports again this often, so a lapsed failure is offered again. */
 const REPORT_REFRESH_MS = 60_000;
+/** The most servers one report names (`McpHostStatusReportParamsSchema`). */
 const REPORT_BATCH = 256;
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
+function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(done, ms);
     function done(): void {
@@ -54,9 +83,15 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 export function createReachBackService(deps: ReachBackServiceDeps): {
   start(): void;
   stop(): Promise<void>;
+  /** Settles once the current state is applied; for tests. */
+  settled(): Promise<void>;
 } {
+  const sleep = deps.sleep ?? defaultSleep;
+  const now = deps.now ?? Date.now;
   let running = false;
+  /** Ends the current serving run: an account, flag or allow list change. */
   let run: AbortController | null = null;
+  /** The account the current run serves, or null while it holds nothing. */
   let serving: string | null = null;
   let loop: Promise<void> = Promise.resolve();
   const unsubscribe: (() => void)[] = [];
@@ -68,6 +103,13 @@ export function createReachBackService(deps: ReachBackServiceDeps): {
     return (await deps.allowList.list(accountId)).length > 0 ? accountId : null;
   };
 
+  /**
+   * Reports this desktop's serving state over `session` (CAN-6659): once the
+   * stream is open, whenever it may have changed, and every minute, one
+   * report at a time. A report that names a server this desktop no longer
+   * owns (removed in the cloud) is sent again server by server, so the rest
+   * still land. Returns a stop that waits for the report in flight.
+   */
   const startReporting = (
     accountId: string,
     session: ReachBackSession,
@@ -116,6 +158,7 @@ export function createReachBackService(deps: ReachBackServiceDeps): {
     };
   };
 
+  /** Serves one stream until it ends or `signal` aborts. */
   const serveStream = async (
     accountId: string,
     session: ReachBackSession,
@@ -135,7 +178,7 @@ export function createReachBackService(deps: ReachBackServiceDeps): {
         inFlight.set(item.requestId, request);
         const deadline = setTimeout(
           () => request.abort(),
-          Math.max(0, Date.parse(item.deadlineAt) - Date.now()),
+          Math.max(0, Date.parse(item.deadlineAt) - now()),
         );
         const stop = AbortSignal.any([request.signal, signal]);
         answers.push(
@@ -178,6 +221,7 @@ export function createReachBackService(deps: ReachBackServiceDeps): {
           try {
             session = await deps.open(current.signal);
             backoff = RECONNECT_START_MS;
+            // Closing ends the stream's items, which the loop below awaits.
             const opened = session;
             current.signal.addEventListener(
               'abort',
@@ -204,6 +248,11 @@ export function createReachBackService(deps: ReachBackServiceDeps): {
     });
   };
 
+  /**
+   * An allow list or flag change restarts the run only when it starts or
+   * stops serving: a reconnect would lose the requests in flight. A server
+   * turned off is refused by the next request's own allow list check.
+   */
   const reconsider = (): void => {
     void shouldServe().then((next) => {
       if (next !== serving) apply();
@@ -215,8 +264,12 @@ export function createReachBackService(deps: ReachBackServiceDeps): {
       if (running) return;
       running = true;
       unsubscribe.push(
+        // A refresh of the same account (its teams, billing or profile)
+        // keeps the stream: only a change of account restarts it.
         deps.onAccountChange(reconsider),
         deps.allowList.onChange(reconsider),
+        // The flag reads false until it loads after a sign-in, and turning it
+        // off must stop a stream already open.
         deps.onEnabledChange(reconsider),
       );
       apply();
@@ -227,5 +280,6 @@ export function createReachBackService(deps: ReachBackServiceDeps): {
       run?.abort();
       await loop;
     },
+    settled: () => loop,
   };
 }

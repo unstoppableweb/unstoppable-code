@@ -21,6 +21,12 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 
+/*
+ * Electron main's `core.automation.run.list` on the daemon (CAN-9910 S8).
+ * Serves `automations:list-runs` from core-daemon over the shared JSONL run
+ * archive while AutomationsService continues appending in Electron main.
+ */
+
 export const DAEMON_AUTOMATION_RUN_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -92,6 +98,7 @@ export async function listAutomationRunsInDaemon(
   } catch (error) {
     const reason = daemonUnreachableReason(error);
     if (reason !== null) {
+      // A lost connection is already tracked by the lease's restart attempt.
       if (reason !== 'connection_lost') {
         getElectronDaemonHealth().observe({ kind: 'unreachable', reason });
       }
@@ -106,6 +113,8 @@ export async function listAutomationRunsInDaemon(
         error instanceof CanopyOperationError) &&
       error.payload.kind === 'permission_denied'
     ) {
+      // An attached desktop may lack the spawning desktop's proven-peer grants.
+      // Keep the refusal closed and expose an unavailable host capability.
       throw new CanopyOperationError(
         {
           kind: 'capability_unavailable',

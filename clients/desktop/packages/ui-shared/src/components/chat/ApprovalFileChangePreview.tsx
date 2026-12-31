@@ -14,7 +14,9 @@ import {
 
 export interface ApprovalFileChangePreviewProps {
   change: ApprovalFileChangeInput;
+  /** `compact` applies the card limits; `expanded` shows every supplied line. */
   mode: 'compact' | 'expanded';
+  /** Opens the expanded view. Only offered in compact mode when rows were hidden. */
   onExpand?: () => void;
 }
 
@@ -25,6 +27,7 @@ const SIGN: Record<'context' | 'deleted' | 'added' | 'content', string> = {
   content: ' ',
 };
 
+/** Read before each row so the change is clear without color. */
 const SCREEN_READER_PREFIX: Record<
   'context' | 'deleted' | 'added' | 'content',
   string
@@ -108,6 +111,7 @@ function ChangeRow({ row }: { row: ApprovalFileChangeRow }): JSX.Element {
 
 type ExpandedSourceRow = Exclude<ApprovalFileChangeRow, { kind: 'omitted' }>;
 
+/** Compact ranges keep annotation text bounded even for thousands of blanks. */
 function lineRanges(
   rows: readonly ExpandedSourceRow[],
   matches: (row: ExpandedSourceRow) => boolean,
@@ -132,6 +136,7 @@ function lineRanges(
   return ranges.join(', ');
 }
 
+/** Expanded content keeps source text separate from block-level annotations. */
 function ExpandedChangeRows({
   rows,
 }: {
@@ -142,6 +147,7 @@ function ExpandedChangeRows({
     rows: ExpandedSourceRow[];
   }[] = [];
   for (const row of rows) {
+    // Expanded row construction has no display limits or omission rows.
     if (row.kind === 'omitted') continue;
     const last = blocks[blocks.length - 1];
     if (last?.kind === row.kind) last.rows.push(row);
@@ -196,6 +202,12 @@ function ExpandedChangeRows({
   );
 }
 
+/**
+ * The text an Edit or Write approval proposes (CAN-5165). Compact mode is the
+ * card's bounded preview; expanded mode removes the display limits but cannot
+ * restore text capped before delivery, so that warning persists. All supplied
+ * text renders as escaped text, and the root blocks session replay.
+ */
 export function ApprovalFileChangePreview({
   change,
   mode,
@@ -264,6 +276,7 @@ export function ApprovalFileChangePreview({
         </div>
       )}
       {canExpand && (
+        // The link action takes the size of the copy around it.
         <div className="text-2xs">
           <Button
             variant="link"

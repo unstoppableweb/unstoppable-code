@@ -1,8 +1,4 @@
 import {
-  failureDetails,
-  raiseActionFailure,
-} from '@/stores/actionFailureStore';
-import {
   automationRowDeleteOptions,
   pipelineShareLinkItemId,
   scheduledUserPipeline,
@@ -34,26 +30,20 @@ import {
   WorkflowsLibraryProjectScopeLine,
   WorkflowsLibraryTable,
   WorkflowsLibraryTableSkeleton,
-  WorkflowsLibrarySelectionToolbar,
   WorkflowsLibraryToolbar,
-  useWorkflowsLibrarySelection,
   type WorkflowLibraryAction,
   type WorkflowLibraryProjectScope,
   type WorkflowLibraryRow,
 } from '@canopy/ui-app/workflows';
-import {
-  AutoplayIcon,
-  CirclePauseIcon,
-} from '@canopy/ui-shared/icons/AppIcons';
 import {
   ConfirmDialog,
   DelayedLoadingPlaceholder,
   ErrorBanner,
   ErrorState,
   Notice,
+  TRY_AGAIN_LABEL,
+  TRYING_AGAIN_LABEL,
   useRetry,
-  type ActionMenuItem,
-  type SelectionToolbarInlineAction,
 } from '@canopy/ui-shared/components';
 import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
 import { copyTextToClipboard } from '@/lib/clipboard';
@@ -67,6 +57,7 @@ import { postShareToast } from '@/lib/share-toast';
 import { openPipelineRuns } from '@/lib/workflows/open-pipeline-runs';
 import { automationLibraryKey } from '@/lib/workflows/run-feed';
 import { useAutomationsStore } from '@/stores/automationsStore';
+import { useGitHubStore } from '@/stores/githubStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useWorkflowsViewStore } from '@/stores/workflowsViewStore';
 import { automationRunHoldsActivity } from '@canopy/desktop-shared/lib/automation-run-phase';
@@ -80,51 +71,22 @@ import type {
 } from './useWorkflowLibraryRows';
 import { revealedPipelineRowKey } from './revealedPipelineRowKey';
 import { useOtherWorktreeProjectPipelineCount } from './useOtherWorktreeProjectPipelines';
-import {
-  cloudScheduleUnselectableReason,
-  enqueueBulkEnable,
-  liveLibrary,
-  OPEN_LIBRARY,
-  registerLiveLibrary,
-  switchTarget,
-  type BulkEnableFailure,
-  type LiveLibraryBulk,
-  type RowSwitch,
-} from './bulk-enable';
 
-type LibraryBulkAction = 'bulk-turn-on' | 'bulk-turn-off';
-
-function hasOwnSwitch(row: WorkflowLibraryRow): boolean {
-  return row.enabled !== undefined && row.actions.includes('toggle');
-}
-
-function retryInLibrary(
-  title: string,
-  run: (library: LiveLibraryBulk) => Promise<void>,
-): () => Promise<void> {
-  const retry = (): Promise<void> => {
-    const library = liveLibrary();
-    if (library !== undefined) return run(library);
-    raiseRowFailure(title, { hint: OPEN_LIBRARY }, retry);
-    return Promise.resolve();
-  };
-  return retry;
-}
-
-function workflowCount(count: number): string {
-  return count === 1 ? '1 workflow' : `${String(count)} workflows`;
-}
-
+/** Below this Library container width Next run folds under the trigger. */
 const COMPACT_WIDTH_PX = 880;
 
+/** Animation frames a reveal waits for its row to be drawn. */
 const REVEAL_FRAME_ATTEMPTS = 10;
 
 export interface WorkflowsLibraryTabProps {
   readonly data: WorkflowLibraryData;
   readonly pipelines: PipelinesPageListApi;
   readonly automations: AutomationsPageBodyApi;
+  /** Epoch milliseconds the rows were projected at. */
   readonly now: number;
+  /** Opens the dispatch dialog on one pipeline; omitted when it cannot run. */
   readonly onRunPipeline?: (pipelineId: string) => void;
+  /** The New workflow control, for the filtered empty state. */
   readonly newWorkflow?: ReactNode;
 }
 
@@ -133,6 +95,7 @@ interface PendingDelete {
   readonly target: WorkflowLibraryTarget;
 }
 
+/** What failed to load: the whole Library, or part of it. */
 interface LibraryLoadFailure {
   readonly scope: 'place' | 'part';
   readonly message: string;
@@ -144,48 +107,42 @@ const LIBRARY_SHARED_LOAD_FAILED =
 const LIBRARY_PART_LOAD_FAILED =
   "Couldn't load some workflows. The rest are listed.";
 
-function raiseRowFailure(
+/**
+ * A row action that failed is raised as a toast with Try again, which runs
+ * the same action again. The headline names what failed; the reason follows.
+ */
+function raiseActionFailure(
   title: string,
-  reason: {
-    readonly hint?: string | undefined;
-    readonly caught?: unknown;
-    readonly details?: string | undefined;
-  },
+  error: unknown,
   retry: () => Promise<void>,
 ): void {
-  raiseActionFailure('page:workflows', {
-    source: 'workflows-library-action',
-    message:
-      reason.hint === undefined ? `${title}.` : `${title}. ${reason.hint}`,
-    ...(reason.caught === undefined
-      ? { caught: new Error(reason.hint ?? 'Workflow action failed') }
-      : failureDetails(reason.caught)),
-    ...(reason.details === undefined ? {} : { details: reason.details }),
-    retry,
-  });
+  const reason = error instanceof Error ? error.message : String(error);
+  useGitHubStore
+    .getState()
+    .addToast(
+      reason.trim() === '' ? 'Something went wrong.' : reason,
+      'error',
+      undefined,
+      {
+        title,
+        caught: error,
+        action: {
+          label: TRY_AGAIN_LABEL,
+          busyLabel: TRYING_AGAIN_LABEL,
+          onClick: retry,
+        },
+        // Feedback to the click, with the app in front: always in the app, and
+        // never a native banner.
+        forceInApp: true,
+        suppressOsNotification: true,
+      },
+    );
 }
 
-function switchFailureReason(
-  failed: readonly BulkEnableFailure[],
-): Parameters<typeof raiseRowFailure>[1] {
-  const hinted = failed.find((failure) => failure.hint !== undefined);
-  const raw = failed.filter((failure) => failure.error !== undefined);
-  return {
-    hint:
-      hinted === undefined || failed.length === 1
-        ? hinted?.hint
-        : `${hinted.name}: ${hinted.hint ?? ''}`,
-    ...(raw[0] === undefined
-      ? {}
-      : {
-          caught: new Error(raw[0].error),
-          details: raw
-            .map((failure) => `${failure.name}: ${failure.error ?? ''}`)
-            .join('\n'),
-        }),
-  };
-}
-
+/**
+ * Runs a row action with its row marked busy. A failure becomes a toast whose
+ * Try again runs the same action again, the same way.
+ */
 async function runRowAction(
   setBusyKeys: Dispatch<SetStateAction<ReadonlySet<string>>>,
   key: string,
@@ -196,7 +153,7 @@ async function runRowAction(
   try {
     await action();
   } catch (error) {
-    raiseRowFailure(failureTitle, { caught: error }, () =>
+    raiseActionFailure(failureTitle, error, () =>
       runRowAction(setBusyKeys, key, failureTitle, action),
     );
   } finally {
@@ -208,12 +165,22 @@ async function runRowAction(
   }
 }
 
+/**
+ * Turns an automation call's own result into a throw, so a failure becomes
+ * the action's toast. The store also keeps the error for its inline notices;
+ * the toast reports it here, so it is cleared.
+ */
 function throwIfAutomationFailed(result: AutomationMutationResponse): void {
   if (result.ok) return;
   useAutomationsStore.getState().clearMutationError();
   throw new Error(result.error);
 }
 
+/**
+ * Workflows → Library (CAN-3981): every automation and every pipeline in one
+ * table, joined by the Trigger column. Row actions call the stores and
+ * handlers the old Automations and Pipelines lists used.
+ */
 export function WorkflowsLibraryTab({
   data,
   pipelines,
@@ -224,6 +191,7 @@ export function WorkflowsLibraryTab({
 }: WorkflowsLibraryTabProps): JSX.Element {
   const capabilities = useCapabilities();
   const { personalOrganizationId } = useResourceContext();
+  // A Bot filter that cannot show is not applied (BOTS-15).
   const filters = useShownLibraryFilters(
     useWorkflowsViewStore((state) => state.libraryFilters),
   );
@@ -246,6 +214,8 @@ export function WorkflowsLibraryTab({
   );
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  // The delete confirmation lives here, so it shows a failure only while this
+  // tab is mounted.
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -270,6 +240,10 @@ export function WorkflowsLibraryTab({
 
   const { rows, targets } = data;
 
+  // One container per scope: every local list failing with nothing to show
+  // is the whole place failing; any other failure is part of it, in one
+  // notice above what did load. Try again keeps the failure on screen, its
+  // capsule spinning, until the reload settles.
   const reloadFailed = useCallback(async (): Promise<void> => {
     await Promise.all([
       automations.error !== null ? automations.reload() : undefined,
@@ -297,6 +271,8 @@ export function WorkflowsLibraryTab({
     useState<LibraryLoadFailure | null>(null);
   const shownFailure =
     loadFailure ?? (loadRetry.retrying ? retriedFailure : null);
+  // Until the rows and where they run have loaded the list is a skeleton,
+  // so no row starts in one group and then moves to another.
   const firstLoad = shownFailure?.scope !== 'place' && data.loading;
   const retryLoad = (): void => {
     setRetriedFailure(shownFailure);
@@ -339,6 +315,9 @@ export function WorkflowsLibraryTab({
     [capabilities],
   );
 
+  // A pipeline install from a share (CAN-3710) lands here too. The request
+  // is consumed into local state at once, so it can never fire on a later
+  // visit, and the list is refreshed so the new pipeline is in it.
   const pendingPipelineReveal = useNavigationStore(
     (state) => state.pendingPipelineReveal,
   );
@@ -364,6 +343,8 @@ export function WorkflowsLibraryTab({
     [revealedPipelineId, rows, targets],
   );
 
+  // A finished install points at its row: filters that would hide it are
+  // cleared, and the table opens its group far enough to list it.
   const revealedKey =
     automations.revealedActivityId !== null
       ? automationLibraryKey(automations.revealedActivityId)
@@ -380,6 +361,9 @@ export function WorkflowsLibraryTab({
     clearFilters();
   }, [clearFilters, revealedKey, rows]);
 
+  // Once it is listed, the revealed row is scrolled to and focused, as the
+  // Automations list did. Its group may open a frame later, so the row is
+  // looked for over a few frames.
   const focusedRevealRef = useRef<string | null>(null);
   const revealedListed =
     revealedKey !== null && sorted.some((row) => row.key === revealedKey);
@@ -420,6 +404,7 @@ export function WorkflowsLibraryTab({
     [],
   );
 
+  /** A share not added yet: its Marketplace entry holds Add and the detail. */
   const openShareInMarketplace = useCallback((name: string): void => {
     useNavigationStore.getState().openPluginsNavigation({
       kind: 'marketplace-browse',
@@ -441,6 +426,8 @@ export function WorkflowsLibraryTab({
           pipelines.edit(target.pipeline);
           return;
         case 'shared-automation':
+          // Read-only in the edit shell, with Duplicate (CAN-4072). Add
+          // still opens Marketplace.
           useNavigationStore.getState().openWorkflowEdit({
             kind: 'shared-automation',
             remoteId: target.share.id,
@@ -461,217 +448,6 @@ export function WorkflowsLibraryTab({
       openPipelineRuns(row.name);
     },
     [automations],
-  );
-
-  const runsInCloud = useCallback(
-    (row: WorkflowLibraryRow): boolean => {
-      const target = targets.get(row.key);
-      return (
-        target?.kind === 'automation' &&
-        target.activity.cloudSchedule !== undefined
-      );
-    },
-    [targets],
-  );
-  const isBulkSelectable = useCallback(
-    (row: WorkflowLibraryRow): boolean =>
-      hasOwnSwitch(row) && !runsInCloud(row),
-    [runsInCloud],
-  );
-  const bulkUnselectableReason = useCallback(
-    (row: WorkflowLibraryRow): string | undefined => {
-      if (!hasOwnSwitch(row)) return undefined;
-      const target = targets.get(row.key);
-      return target?.kind === 'automation' &&
-        target.activity.cloudSchedule !== undefined
-        ? cloudScheduleUnselectableReason(target.activity.cloudSchedule)
-        : undefined;
-    },
-    [targets],
-  );
-  const rowsByKey = useMemo(
-    () => new Map(rows.map((row) => [row.key, row])),
-    [rows],
-  );
-  const selection = useWorkflowsLibrarySelection({
-    rows,
-    isSelectable: isBulkSelectable,
-    hostUnselectableReason: bulkUnselectableReason,
-  });
-  const markRowBusy = useCallback((key: string, busy: boolean): void => {
-    setBusyKeys((current) => {
-      const next = new Set(current);
-      if (busy) next.add(key);
-      else next.delete(key);
-      return next;
-    });
-  }, []);
-  const switchOf = useCallback(
-    (key: string): RowSwitch | undefined => {
-      const row = rowsByKey.get(key);
-      const target = targets.get(key);
-      if (row === undefined || target === undefined) return undefined;
-      const base = {
-        row,
-        ownSwitch: hasOwnSwitch(row),
-        bulkSelectable: isBulkSelectable(row),
-      };
-      if (target.kind === 'automation')
-        return {
-          ...base,
-          write: async (enabled) => {
-            const result = await automations.setEnabled(
-              target.activity,
-              enabled,
-            );
-            if (result.ok) return { ok: true };
-            useAutomationsStore.getState().clearMutationError();
-            return { ok: false, error: result.error };
-          },
-        };
-      if (target.kind === 'pipeline')
-        return {
-          ...base,
-          write: (enabled) =>
-            pipelines.setPipelineEnabled(target.pipeline.id, enabled, {
-              reportsFailure: true,
-            }),
-        };
-      return undefined;
-    },
-    [automations, isBulkSelectable, pipelines, rowsByKey, targets],
-  );
-  const switchOfRef = useRef(switchOf);
-  switchOfRef.current = switchOf;
-  const { enterWith: enterSelectionWith, replace: replaceSelection } =
-    selection;
-  const reselectRef = useRef<(keys: readonly string[]) => void>(
-    () => undefined,
-  );
-  reselectRef.current = (keys: readonly string[]): void => {
-    const [first] = keys;
-    if (first === undefined) return;
-    enterSelectionWith(first);
-    replaceSelection(keys);
-  };
-  const { replace: keepSelected } = selection;
-  const selectedKeysRef = useRef<readonly string[]>([]);
-  selectedKeysRef.current = selection.selectedRows.map((row) => row.key);
-  const [bulkPending, setBulkPending] = useState(0);
-  const setSelectedEnabledRef = useRef<
-    (selected: readonly WorkflowLibraryRow[], enabled: boolean) => Promise<void>
-  >(() => Promise.resolve());
-  const setSelectedEnabled = useCallback(
-    async (
-      selected: readonly WorkflowLibraryRow[],
-      enabled: boolean,
-    ): Promise<void> => {
-      setBulkPending((count) => count + 1);
-      try {
-        const outcome = await enqueueBulkEnable(
-          selected.map((row) => switchTarget(row, true)),
-          enabled,
-          markRowBusy,
-        );
-        if (mounted.current) {
-          const changed = new Set(outcome.succeeded);
-          keepSelected(
-            selectedKeysRef.current.filter((key) => !changed.has(key)),
-          );
-        }
-        const [first] = outcome.failed;
-        if (first === undefined) return;
-        const failedRows = selected.filter((row) =>
-          outcome.failed.some((failure) => failure.key === row.key),
-        );
-        const failedName =
-          outcome.failed.length === 1
-            ? first.name
-            : workflowCount(outcome.failed.length);
-        const title = enabled
-          ? `Couldn't turn on ${failedName}`
-          : `Couldn't turn off ${failedName}`;
-        raiseRowFailure(
-          title,
-          switchFailureReason(outcome.failed),
-          retryInLibrary(title, (library) => {
-            library.reselect(failedRows.map((row) => row.key));
-            return library.setSelectedEnabled(failedRows, enabled);
-          }),
-        );
-      } finally {
-        if (mounted.current) setBulkPending((count) => count - 1);
-      }
-    },
-    [keepSelected, markRowBusy],
-  );
-  setSelectedEnabledRef.current = setSelectedEnabled;
-  const setRowEnabledRef = useRef<
-    (row: WorkflowLibraryRow, enabled: boolean) => Promise<void>
-  >(() => Promise.resolve());
-  const setRowEnabled = useCallback(
-    async (row: WorkflowLibraryRow, enabled: boolean): Promise<void> => {
-      const outcome = await enqueueBulkEnable(
-        [switchTarget(row, false)],
-        enabled,
-        markRowBusy,
-      );
-      const [failure] = outcome.failed;
-      if (failure === undefined) return;
-      const title = enabled
-        ? `Couldn't turn on ${failure.name}`
-        : `Couldn't turn off ${failure.name}`;
-      raiseRowFailure(
-        title,
-        switchFailureReason([failure]),
-        retryInLibrary(title, (library) => library.setRowEnabled(row, enabled)),
-      );
-    },
-    [markRowBusy],
-  );
-  setRowEnabledRef.current = setRowEnabled;
-  useEffect(() => {
-    const live: LiveLibraryBulk = {
-      setSelectedEnabled: (rows, enabled) =>
-        setSelectedEnabledRef.current(rows, enabled),
-      setRowEnabled: (row, enabled) => setRowEnabledRef.current(row, enabled),
-      switchOf: (key) => switchOfRef.current(key),
-      reselect: (keys) => reselectRef.current(keys),
-    };
-    return registerLiveLibrary(live);
-  }, []);
-  const bulkBusy = bulkPending > 0;
-  const selectedRows = selection.selectedRows;
-  const selectedCount = selectedRows.length;
-  const bulkItems = useMemo(
-    (): ActionMenuItem<LibraryBulkAction>[] => [
-      {
-        key: 'bulk-turn-off',
-        label: `Turn off ${workflowCount(selectedCount)}`,
-        icon: <CirclePauseIcon />,
-        disabled: bulkBusy || selectedCount === 0,
-        onSelect: (): void => {
-          void setSelectedEnabled(selectedRows, false);
-        },
-      },
-      {
-        key: 'bulk-turn-on',
-        label: `Turn on ${workflowCount(selectedCount)}`,
-        icon: <AutoplayIcon />,
-        disabled: bulkBusy || selectedCount === 0,
-        onSelect: (): void => {
-          void setSelectedEnabled(selectedRows, true);
-        },
-      },
-    ],
-    [bulkBusy, selectedCount, selectedRows, setSelectedEnabled],
-  );
-  const bulkInline = useMemo(
-    (): SelectionToolbarInlineAction<LibraryBulkAction>[] =>
-      selectedCount > 0 && selectedRows.every((row) => row.enabled === false)
-        ? [{ key: 'bulk-turn-on', icon: AutoplayIcon }]
-        : [{ key: 'bulk-turn-off', icon: CirclePauseIcon }],
-    [selectedCount, selectedRows],
   );
 
   const handleAction = useCallback(
@@ -704,8 +480,31 @@ export function WorkflowsLibraryTab({
           viewRuns(row, target);
           return;
         case 'toggle':
-          if (target.kind === 'automation' || target.kind === 'pipeline')
-            void setRowEnabled(row, row.enabled === false);
+          if (target.kind === 'automation') {
+            void withBusy(
+              row.key,
+              row.enabled === false
+                ? `Couldn't turn on ${row.name}`
+                : `Couldn't turn off ${row.name}`,
+              async () => {
+                throwIfAutomationFailed(
+                  await automations.toggleEnabled(target.activity),
+                );
+              },
+            );
+          } else if (target.kind === 'pipeline') {
+            void withBusy(
+              row.key,
+              row.enabled === false
+                ? `Couldn't turn on ${row.name}`
+                : `Couldn't turn off ${row.name}`,
+              () =>
+                pipelines.setPipelineEnabled(
+                  target.pipeline.id,
+                  row.enabled === false,
+                ),
+            );
+          }
           return;
         case 'run':
           if (target.kind === 'automation') {
@@ -778,13 +577,14 @@ export function WorkflowsLibraryTab({
       openShareInMarketplace,
       personalOrganizationId,
       pipelines,
-      setRowEnabled,
       targets,
       viewRuns,
       withBusy,
     ],
   );
 
+  // Every schedule with a run in progress: main refuses to delete one, so a
+  // workflow's Delete is refused before any of its schedules goes.
   const runningActivityIds = useMemo(
     () =>
       new Set([
@@ -797,6 +597,7 @@ export function WorkflowsLibraryTab({
       ]),
     [automations.recentRuns, automations.runningActivityId],
   );
+  // Main deletes a workflow page's row, the whole workflow, in one write.
   const removeAutomationRow = useCallback(
     (activity: ScheduledActivity): Promise<void> =>
       automations.remove(activity, automationRowDeleteOptions(activity)),
@@ -811,6 +612,8 @@ export function WorkflowsLibraryTab({
         )
       : undefined;
   const deleteScheduleCount = deletePlan?.ok ? deletePlan.schedules.length : 1;
+  // CAN-6035: workflow pages whose run-pipeline step calls this row's
+  // pipeline fail once it's gone, so the confirmation says how many.
   const deleteCallers =
     pendingDelete?.target.kind === 'automation'
       ? workflowCallerCount(
@@ -831,6 +634,9 @@ export function WorkflowsLibraryTab({
         if (target.kind === 'automation') {
           await removeAutomationRow(target.activity);
         } else if (target.kind === 'pipeline') {
+          // The confirmation shows and records a failure, so the list's load
+          // error, which this tab would raise again, holds it only once the
+          // confirmation is gone.
           await pipelines.remove(target.pipeline, {
             callerShowsFailure: (): boolean => mounted.current,
           });
@@ -846,7 +652,10 @@ export function WorkflowsLibraryTab({
 
   const deletingRunning =
     pendingDelete?.target.kind === 'automation' &&
+    // A workflow the run already started goes on after the delete.
     runningActivityIds.has(pendingDelete.target.activity.id);
+  // Project pipelines are the selected worktree's copies (CAN-965): name it,
+  // and count the ones only the project's other worktrees hold.
   const projectPlace = data.projectPlace;
   const listedProjectPipelineIds = useMemo(
     () =>
@@ -855,6 +664,8 @@ export function WorkflowsLibraryTab({
         .map((pipeline) => pipeline.id),
     [pipelines.pipelines],
   );
+  // "This worktree has none" only after a load that succeeded: a failed
+  // discovery also leaves the list empty.
   const projectListSettled =
     !pipelines.loading &&
     !pipelines.projectContextPending &&
@@ -870,6 +681,8 @@ export function WorkflowsLibraryTab({
         !projectListSettled || listedProjectPipelineIds.length > 0,
     };
   }, [listedProjectPipelineIds, projectListSettled, projectPlace]);
+  // Each new list (Refresh included) is a new array, so the other worktrees
+  // are read again; nothing is compared until the list loaded cleanly.
   const otherWorktreePipelines = useOtherWorktreeProjectPipelineCount(
     projectPlace,
     projectListSettled ? listedProjectPipelineIds : null,
@@ -920,10 +733,10 @@ export function WorkflowsLibraryTab({
         triggers={triggers}
         projects={projectOptions}
         sharedCountUnknown={data.sharedLoadFailed}
+        // Main reads who made each user workflow (CAN-7409).
         madeByFilter
         total={rows.length}
         matched={sorted.length}
-        selection={selection}
       />
       {projectScope ? (
         <WorkflowsLibraryProjectScopeLine scope={projectScope} />
@@ -941,13 +754,11 @@ export function WorkflowsLibraryTab({
           <WorkflowsLibraryTableSkeleton compact={compact} />
         </DelayedLoadingPlaceholder>
       ) : sorted.length === 0 ? (
-        <div data-workflows-library-selection-keeper="" className="contents">
-          <WorkflowsLibraryEmptyState
-            filters={filters}
-            onClearFilters={clearFilters}
-            newWorkflow={newWorkflow}
-          />
-        </div>
+        <WorkflowsLibraryEmptyState
+          filters={filters}
+          onClearFilters={clearFilters}
+          newWorkflow={newWorkflow}
+        />
       ) : (
         <WorkflowsLibraryTable
           rows={visibleRows}
@@ -960,16 +771,8 @@ export function WorkflowsLibraryTab({
           collapsedGroups={collapsedGroups}
           onCollapsedGroupsChange={setCollapsedGroups}
           showAll={filters.query.trim() !== ''}
-          selection={selection}
         />
       )}
-      {!firstLoad && (sorted.length > 0 || selection.active) ? (
-        <WorkflowsLibrarySelectionToolbar<LibraryBulkAction>
-          selection={selection}
-          items={bulkItems}
-          inline={bulkInline}
-        />
-      ) : null}
       {!firstLoad && projectPlace.kind === 'worktree' ? (
         <WorkflowsLibraryOtherWorktreesHint
           count={otherWorktreePipelines.count}

@@ -26,6 +26,16 @@ import { WorkspaceRepositoryRefusedError } from '../w5/workspace-metadata/reposi
 import { ScriptHookSettingsRefusedError } from '../w5/workspace-metadata/settings';
 import { w5PathFreeMessage } from '../w5/workspace-metadata/wire-errors';
 
+/*
+ * The A7 mapping (W7a, CAN-5523) of the seven `core.workspace.*` metadata
+ * commands' failures: each W5 refusal keeps its message and gets its page's
+ * kind, `data.code` and retry. A code the operation's enum lacks is left out
+ * and `details.reason` names the refusal, so a later additive code applies
+ * without a mapping change. Kept apart from the files that call the
+ * one-decision runner (RX2): its only `core.*` literals are operation names.
+ */
+
+/** A refusal that addressing raised before any key was reserved (RR5). */
 export type CoreWorkspaceAddressRefusal =
   | 'not-found'
   | 'duplicate-workspace'
@@ -33,6 +43,7 @@ export type CoreWorkspaceAddressRefusal =
   | 'index-unavailable'
   | 'organization-owned';
 
+/** Refused before any key was reserved; nothing was read for the change. */
 export class CoreWorkspaceAddressRefusedError extends Error {
   constructor(
     readonly reason: CoreWorkspaceAddressRefusal,
@@ -58,6 +69,7 @@ const INVALID_STATE: WireShape = {
 };
 const INVALID: WireShape = { kind: 'invalid_argument', retry: 'never' };
 
+/** Each command refusal's shape, by its `reason`. */
 const REFUSALS: Readonly<Record<string, WireShape>> = {
   'invalid-patch': INVALID,
   'invalid-request': INVALID,
@@ -84,12 +96,14 @@ const REFUSALS: Readonly<Record<string, WireShape>> = {
   'organization-owned': { kind: 'capability_unavailable', retry: 'never' },
 };
 
+/** #6's own enum names a missing member repository. */
 const REPOSITORY_NOT_FOUND: WireShape = {
   kind: 'not_found',
   retry: 'never',
   code: 'core.workspace.repositoryNotFound',
 };
 
+/** Fixed text where a refusal's own message names a host path. */
 const FIXED_MESSAGES: Readonly<Record<string, string>> = {
   'not-a-repository': 'The selected folder is not a Git repository.',
 };
@@ -170,6 +184,7 @@ interface Classified {
   readonly details?: Record<string, CanopyJsonValue>;
 }
 
+/** A command or addressing refusal, by its `reason`. */
 function classifyRefusal(
   error: Error,
   operation: string,
@@ -187,6 +202,7 @@ function classifyRefusal(
   };
 }
 
+/** A commit-log refusal or failure; its details name ids, never paths. */
 function classifyCommit(error: Error): Classified | undefined {
   if (error instanceof W5RevisionConflictError)
     return {
@@ -218,6 +234,7 @@ function classifyCommit(error: Error): Classified | undefined {
   return { shape, message: error.message, details };
 }
 
+/** A host that could not take the call; nothing was decided. */
 function classifyHost(error: Error): Classified | undefined {
   if (error instanceof IdentifierValidationError)
     return { shape: INVALID, message: error.message };
@@ -244,6 +261,7 @@ function classifyHost(error: Error): Classified | undefined {
   return undefined;
 }
 
+/** The A7 row of a failure; undefined leaves it untyped (`internal`). */
 function classify(error: Error, operation: string): Classified | undefined {
   return (
     classifyRefusal(error, operation) ??
@@ -252,6 +270,7 @@ function classify(error: Error, operation: string): Classified | undefined {
   );
 }
 
+/** Path-free, within the payload's bounds. */
 function wireMessage(message: string): string {
   const text = w5PathFreeMessage(message).slice(0, 4_096);
   return text.length > 0 ? text : GENERIC_MESSAGE;
@@ -267,6 +286,12 @@ function pathFreeDetails(
   return kept.length > 0 ? Object.fromEntries(kept) : undefined;
 }
 
+/**
+ * Projects a metadata command's failure onto `operation`'s wire. The original
+ * error stays the runtime cause, so an in-process projection rethrows it
+ * with its exact message; an unclassified failure is returned as it is and
+ * the dispatcher answers `internal`, with no text of its own.
+ */
 export function toCoreWorkspaceMetadataWireError(
   definition: Pick<CanopyInstructionDefinition, 'error'>,
   operation: string,

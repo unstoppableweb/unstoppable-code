@@ -1,3 +1,21 @@
+/**
+ * `core.feedback.*` on core-daemon (CAN-4171 / CAN-9905): turn ratings with
+ * the single-writer outbox (`turn_feedback_outbox`) and organization memory
+ * feedback, over the CAN-6997 Cloud account authority and request port.
+ *
+ * Security invariants:
+ * - Peer-only grants (`FEEDBACK_GRANTS.read`, `FEEDBACK_GRANTS.write`): only
+ *   the launching desktop's proven peer receives them (never ordinary peers or
+ *   renderer windows).
+ * - Local-only builds refuse `core.feedback.turn.*` with `failed_precondition`
+ *   before any Cloud call or outbox write, and answer `{ recorded: false }` for
+ *   `core.feedback.submit`.
+ * - Organization memory feedback enforces the same capability, allowlisted
+ *   organization list, per-organization billing-lapse, and credential-generation
+ *   gates as Electron main's memory client before sending, returning
+ *   `{ recorded: false }` on any denial so membership is never revealed.
+ */
+
 import { randomUUID } from 'node:crypto';
 import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -50,10 +68,12 @@ import {
   type DaemonTurnFeedbackOutbox,
 } from './turn-feedback-outbox';
 
+/** Only the launching desktop's proven peer (Electron main) receives these. */
 export const DAEMON_FEEDBACK_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [FEEDBACK_GRANTS.read, FEEDBACK_GRANTS.write];
 
+/** Matches `RENDERER_RELAY_LIMITS.maxReplyBytes` so list replies fit over the relay. */
 export const DAEMON_FEEDBACK_LIST_REPLY_BYTES = 1024 * 1024;
 
 const TURN_FEEDBACK_TIMEOUT_MS = 10_000;
@@ -72,17 +92,24 @@ export type DaemonFeedbackOrgProjectLinksReader = (params: {
 
 export interface DaemonFeedbackModuleOptions {
   readonly dataRoot: string;
+  /** Host operating system for Windows rename retries (`PlatformServices.os`). */
   readonly platform: string | null;
+  /** Daemon build version, sent as `appVersion` on turn ratings. */
   readonly buildVersion: string;
+  /** True when the daemon's egress profile turns Cloud off. */
   readonly localOnly: boolean | (() => boolean);
   readonly cloud: DaemonCloudEndpoint | null;
   readonly cloudAccount?: Pick<
     DaemonCloudAccountServices,
     'authority' | 'requests'
   >;
+  /** Daemon workspace navigation context, used to attribute linked personal single-repo workspaces. */
   readonly workspaceContext?: Pick<DaemonWorkspaceContextStore, 'get'>;
+  /** Daemon org-project links reader, paired with `workspaceContext` for linked personal workspaces. */
   readonly listOrgProjectLinks?: DaemonFeedbackOrgProjectLinksReader;
+  /** Compiled storage ownership rows by default; writes refuse unless daemon owns `turn_feedback_outbox`. */
   readonly ownership?: readonly StorageOwnershipRow[];
+  /** Optional override for work-owner resolution (defaults to persisted W5 workspace owner). */
   readonly resolveWorkOwner?: DaemonFeedbackWorkOwnerResolver;
   readonly listReplyBytes?: number;
   readonly now?: () => number;
@@ -91,7 +118,12 @@ export interface DaemonFeedbackModuleOptions {
 
 export interface DaemonFeedbackModule {
   readonly module: RuntimeModule;
+  /** Uploads queued ratings the signed-in account may send. Single-flight. */
   flush(): Promise<void>;
+  /**
+   * Triggers a non-blocking flush (e.g. on account change or confirmation).
+   * If a flush is already in flight, queues one follow-up pass once it settles.
+   */
   triggerFlush(): void;
   readonly outbox: DaemonTurnFeedbackOutbox;
 }
@@ -138,6 +170,8 @@ function isRetryableFeedbackError(error: unknown): boolean {
     if (status === undefined || status === 401 || status === 429) return true;
     return status < 400 || status >= 500;
   }
+  // `refused`: signed-out, offline, expired/401-evicted, stale, unavailable, etc.
+  // keep the rating queued; only caller-bug refusals drop.
   return (
     error.reason !== 'invalid_request' &&
     error.reason !== 'path' &&
@@ -157,6 +191,11 @@ function isEnoent(error: unknown): boolean {
   return isRecord(error) && error['code'] === 'ENOENT';
 }
 
+/**
+ * Translates a legacy Cowork chat-project id via `<dataRoot>/cowork-migration-map.json`.
+ * Returns `legacyId` when no map file exists or it has no entry, and `undefined`
+ * (fail closed) if the file is a symlink or unreadable/corrupt.
+ */
 async function resolveLegacyCoworkWorkspaceId(
   dataRoot: string,
   legacyId: string,
@@ -182,6 +221,15 @@ async function resolveLegacyCoworkWorkspaceId(
   }
 }
 
+/**
+ * Resolves the work owner (`personal` or `org:<uuid>`) of a rated turn from
+ * persisted W5 workspace manifests, the Cowork legacy migration map, and the
+ * daemon's workspace context + org-project links authority. Returns `undefined`
+ * whenever owner authority is absent, unreadable, malformed, or ambiguous
+ * (including potentially linked personal single-repo workspaces whose org-link
+ * status cannot be proven unlinked), so a rating never guesses or clears
+ * existing organization attribution on re-rate.
+ */
 function createW5FeedbackWorkOwnerResolver(deps: {
   readonly dataRoot: string;
   readonly workspaceContext?: Pick<DaemonWorkspaceContextStore, 'get'>;
@@ -222,6 +270,8 @@ function createW5FeedbackWorkOwnerResolver(deps: {
       if (!worktreeId) {
         return serializeWorkspaceContext({ kind: 'personal' });
       }
+      // Workflow assistant scopes (`wf-*`) carry their own pinned owner; omit
+      // rather than guess while non-workflow pipeline editor targets are Personal.
       return worktreeId.startsWith('wf-')
         ? undefined
         : serializeWorkspaceContext({ kind: 'personal' });
@@ -260,6 +310,7 @@ function createW5FeedbackWorkOwnerResolver(deps: {
       if (workspaceType !== 'single-repo') {
         return undefined;
       }
+      // Personal single-repo workspaces can be linked to an organization.
       if (deps.workspaceContext) {
         const snapshot = await deps.workspaceContext.get();
         if (snapshot.accountEpoch > 0) {
@@ -267,6 +318,10 @@ function createW5FeedbackWorkOwnerResolver(deps: {
             return serializeWorkspaceContext({ kind: 'personal' });
           }
           if (!deps.listOrgProjectLinks) return undefined;
+          // Inspect links across every organization the account belongs to so
+          // navigating between organizations (or back to Personal) never sends
+          // an explicit `personal` claim that would clear a captured
+          // organization's attribution on re-rate.
           const linkedOrgIds: string[] = [];
           for (const org of snapshot.organizations) {
             const links = await deps.listOrgProjectLinks({
@@ -294,9 +349,14 @@ function createW5FeedbackWorkOwnerResolver(deps: {
               organizationId: linkedOrgIds[0],
             });
           }
+          // Linked to another organization than the active context, or linked
+          // to multiple organizations: omit so the server preserves any
+          // existing organization attribution without guessing.
           return undefined;
         }
       }
+      // Context not synced yet (or standalone daemon): only claim `personal`
+      // when custody confirms the signed-in account has no organizations.
       return (await accountConfirmedNoOrganizations())
         ? serializeWorkspaceContext({ kind: 'personal' })
         : undefined;
@@ -426,6 +486,9 @@ export function createDaemonFeedbackModule(
       ) {
         return { recorded: false };
       }
+      // Verify custody did not switch accounts or expire while the request was
+      // in flight so a duplicate-submission reply never discloses the prior
+      // account's saved comment to a replacement account.
       const after = await cloudAccount.authority.read();
       if (
         after.kind !== 'ok' ||
@@ -526,6 +589,8 @@ export function createDaemonFeedbackModule(
       if (result.kind === 'response') {
         if (result.status >= 200 && result.status < 300) {
           if (init.method === 'GET') {
+            // Re-check custody after GET so delayed rows from a prior account
+            // never surface after an account switch or sign-out.
             const after = await cloudAccount.authority.read();
             if (
               after.kind !== 'ok' ||
@@ -635,6 +700,7 @@ export function createDaemonFeedbackModule(
           disposed = false;
           drainClosed = false;
           shutdownController = new AbortController();
+          // Non-blocking startup flush for ratings queued before restart.
           void flush().catch(() => undefined);
         },
         stop: {

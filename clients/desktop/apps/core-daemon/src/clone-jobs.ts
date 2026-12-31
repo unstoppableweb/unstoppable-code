@@ -10,6 +10,10 @@ export interface DaemonCloneJobsOptions {
   readonly registryOptions?: DaemonCloneJobRegistryOptions;
 }
 
+/**
+ * Composes `core.cloneJob.{list,background,cancel,dismiss,report,events}` for
+ * core-daemon (CAN-9912).
+ */
 export function createDaemonCloneJobsModule(
   options: DaemonCloneJobsOptions = {},
 ): RuntimeModule {

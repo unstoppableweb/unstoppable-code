@@ -9,6 +9,16 @@ import { ORGANIZATION_SETTINGS_OPERATIONS } from '@canopy/protocol/settings/oper
 import type { OrganizationConnectionsCalls } from '../shared-connections/organization-connections-calls';
 import type { SettingsOrchestratedOperation } from './account-organization-settings';
 
+// ---------------------------------------------------------------------------
+// The organization Settings Connectors page on desktop (CAN-6245).
+//
+// Its settings table entries name web compatibility routes; desktop main
+// answers them through `core.integration.sharedConnection.*` on the web core
+// instead, as the signed-in account. A refusal becomes the settings error
+// the web route would have answered, so the shared page handles both hosts
+// alike.
+// ---------------------------------------------------------------------------
+
 const READ = 'organization.settings.connections';
 const TOOLS = 'organization.settings.connections.tools';
 const USAGE = 'organization.settings.connectionUsage';
@@ -31,6 +41,10 @@ function payloadOf(error: unknown): CanopyErrorPayload | null {
   return null;
 }
 
+/**
+ * The settings error for a failed call. A write whose refusal does not prove
+ * it never applied is `uncertain`, never retried.
+ */
 export function organizationConnectionsSettingsError(
   error: unknown,
   write: boolean,
@@ -66,6 +80,11 @@ function isWrite(name: SettingsOperationName): name is keyof typeof WRITES {
   return Object.prototype.hasOwnProperty.call(WRITES, name);
 }
 
+/**
+ * The web core call that answers a Connectors table entry, or null for any
+ * other entry. `getCalls` is lazy so the web core client loads only when the
+ * page is opened.
+ */
 export function organizationConnectionsOrchestration(
   name: SettingsOperationName,
   validatedInput: unknown,

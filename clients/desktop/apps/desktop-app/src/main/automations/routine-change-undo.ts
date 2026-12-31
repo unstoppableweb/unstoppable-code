@@ -1,3 +1,13 @@
+/**
+ * CAN-9953: the person takes back a routine change a Bot made without a card.
+ * What the change replaced is kept in the proposal store's undo file; the
+ * routine itself is compared and written here, in Electron main, which owns
+ * routines.
+ *
+ * Lock order: nothing here waits on the automation queue while it holds the
+ * store's, or the other way round. A proposal holds the store while it waits
+ * on the automation queue (CAN-9960), so the reverse would hang both.
+ */
 import { createHash, randomUUID } from 'node:crypto';
 import {
   allowedBotRoutineAction,
@@ -46,6 +56,7 @@ import {
 
 export type { RoutineChangeApplied };
 
+/** The Bot that made a card-free change, and the chat that shows its line. */
 export interface RoutineChangeMaker {
   chatId: string;
   botId: BotRoutineUndoEntry['botId'];
@@ -64,6 +75,11 @@ function configurationOf(
   );
 }
 
+/**
+ * A digest of what the card and the stale check compare. The author counts by
+ * its chat only: every agent write restamps its time, and undoing the newer
+ * of two changes must give back the routine the older one left.
+ */
 function definitionSha256(
   activity: ScheduledActivity,
   { details, binding }: ScheduleApprovalConfiguration,
@@ -78,6 +94,7 @@ function definitionSha256(
     .digest('hex');
 }
 
+/** The action as an agent's update without one would save it back. */
 function savedBackAction({
   details,
   binding,
@@ -97,6 +114,7 @@ function undoOf(
   const digest = definitionSha256(activity, after);
   if (before === null)
     return {
+      // One saved turned off has nothing to turn off.
       undo: after.details.enabled
         ? { kind: 'create', definitionSha256: digest }
         : null,
@@ -110,6 +128,8 @@ function undoOf(
   const saved = savedBackAction(judged);
   const old = {
     ...judged.details,
+    // A setting that no longer counted is nothing the change replaced, whether
+    // the change left it in the workflow or dropped it.
     action: same(judged.details.action, details.action)
       ? details.action
       : saved,
@@ -150,6 +170,14 @@ async function proposalStore(): Promise<BotProposalStore> {
   return getFallbackBotProposalStore();
 }
 
+/**
+ * Keeps what a card-free change replaced. Called only when Always
+ * allow skipped the card: any other change keeps nothing and shows no line.
+ * `before`
+ * is the configuration the Always allow rule judged, which the write proved
+ * unchanged in its queue; null for a new routine. The change stays, without a
+ * button, if the file can't be written.
+ */
 export async function recordRoutineChange(
   by: RoutineChangeMaker,
   before: ScheduleApprovalConfiguration | null | undefined,
@@ -160,6 +188,7 @@ export async function recordRoutineChange(
   const { activity } = response;
   const undoId = `routine_undo_${randomUUID()}`;
   try {
+    // Read before anything is waited for, so it is what the change left.
     const { undo, changed } = undoOf(before, activity);
     if (before !== null && changed.length === 0) return undefined;
     const applied: RoutineChangeApplied = {
@@ -188,7 +217,7 @@ export async function recordRoutineChange(
             },
           ]),
         )
-        .catch(() => undefined);
+        .catch(() => undefined); // The store logs it.
     return applied;
   } catch {
     logMainProcessWarn('Could not keep what a routine change replaced', {
@@ -198,12 +227,18 @@ export async function recordRoutineChange(
   }
 }
 
+/** A one-time time that has passed: turned on, the routine would run at once. */
 function wouldRunAtOnce(schedule: AutomationTrigger, now: Date): boolean {
   return (
     schedule.kind === 'one_time' && Date.parse(schedule.runAt) <= now.getTime()
   );
 }
 
+/**
+ * Whether the line may turn a paused routine back on. Any routine of the Bot
+ * may be paused without a card, so one with more than a plain prompt, or with
+ * no organization on record, is opened instead.
+ */
 function canResumeRoutine(
   activity: ScheduledActivity,
   { details, binding }: ScheduleApprovalConfiguration,
@@ -230,6 +265,7 @@ const isTrigger = (value: unknown): value is AutomationTrigger =>
 const isAction = (value: unknown): value is AutomationAction =>
   validateAutomationActionForWrite(value) === null;
 
+/** What undoing writes; null when what was kept is no plain routine's. */
 function restoringUpdate(
   entry: BotRoutineUndoEntry,
   undo: BotRoutineUndo,
@@ -253,6 +289,12 @@ function restoringUpdate(
 
 type Verdict = 'write' | 'done' | 'undo_changed' | 'undo_gone';
 
+/**
+ * Whether undo may write over the routine as it is now. `done` when every
+ * field the change altered holds its old value already. Synchronous: it also
+ * runs inside the automation queue, where the ownership read would wait for
+ * itself.
+ */
 function judgeRoutineUndo(
   entry: BotRoutineUndoEntry,
   undo: BotRoutineUndo,
@@ -274,6 +316,8 @@ function judgeRoutineUndo(
     return canResumeRoutine(activity, current, entry.botId, now)
       ? 'write'
       : 'undo_gone';
+  // Turned back on with no organization on record, it would join the one
+  // selected now.
   if (update.enabled === true && activity.executionContext === undefined)
     return 'undo_gone';
   return (update.enabled ?? details.enabled) &&
@@ -282,6 +326,7 @@ function judgeRoutineUndo(
     : 'write';
 }
 
+/** Restores the routine, or says why not; nothing is written then. */
 async function restoreRoutine(
   entry: BotRoutineUndoEntry,
   undo: BotRoutineUndo,
@@ -298,11 +343,13 @@ async function restoreRoutine(
   if (update === null) return 'undo_gone';
   const judged = judgeRoutineUndo(entry, undo, stored, new Date());
   if (judged !== 'write') return judged;
+  // Judged again in the queue, over the routine the write would replace.
   const authorize = (fresh: ScheduledActivity): Promise<boolean> =>
     Promise.resolve(
       !signal?.aborted &&
         judgeRoutineUndo(entry, undo, fresh, new Date()) === 'write',
     );
+  // The routine's own organization, never the one selected now.
   const callerContext =
     stored.executionContext === undefined
       ? undefined
@@ -317,11 +364,15 @@ async function restoreRoutine(
           { authorize, ...(callerContext ? { callerContext } : {}) },
           service,
         )
-      : await service.update(update, authorize, callerContext, {
+      : // On or off alone, as `automation.disable` writes it: the author, the
+        // workflow and its saved settings stay.
+        await service.update(update, authorize, callerContext, {
           provenance: DESKTOP_SCHEDULE_AUTHOR,
         });
   if (response.ok) return 'done';
   if (signal?.aborted) return 'try_again';
+  // Refused, so nothing was written: by `authorize`, or by a check of the
+  // save's own. What the routine is now says which, not the error's text.
   const latest = await service.findActivityForBackgroundAuthorization(
     entry.routineId,
   );
@@ -335,6 +386,10 @@ async function restoreRoutine(
     : 'try_again';
 }
 
+/**
+ * CAN-9910: checks in main (which owns routines) whether a paused routine
+ * may be resumed from a card-free undo line (`owner.bots.routineUndo.canResume`).
+ */
 export async function canResumeRoutineForDaemon(
   botId: BotRoutineUndoEntry['botId'],
   routineId: string,
@@ -354,11 +409,12 @@ export async function canResumeRoutineForDaemon(
     : 'open';
 }
 
+/**
+ * CAN-9910: restores a routine in main for `owner.bots.routineUndo.restore`.
+ */
 export async function restoreRoutineForDaemon(
   entry: Omit<BotRoutineUndoEntry, 'undo'> & { readonly undo: BotRoutineUndo },
   signal?: AbortSignal,
 ): Promise<Exclude<Verdict, 'write'> | 'try_again'> {
-  return getAutomationsService().whileEditingSchedule(entry.routineId, () =>
-    restoreRoutine(entry, entry.undo, signal),
-  );
+  return restoreRoutine(entry, entry.undo, signal);
 }

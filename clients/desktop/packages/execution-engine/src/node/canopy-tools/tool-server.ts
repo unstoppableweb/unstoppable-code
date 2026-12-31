@@ -1,5 +1,19 @@
+/**
+ * The daemon-resident Canopy tool server (CAN-9911 A8 8b-2): an MCP
+ * Streamable HTTP endpoint on loopback that serves one route per agent
+ * session. A route advertises, from the generated tool definitions, only the
+ * families its host serves, and runs every call through the Canopy tool
+ * executor over that route's runtime; anything else fails closed. Each route
+ * has its own path and bearer token, and the server answers only requests
+ * addressed to its loopback host with no browser origin.
+ *
+ * A route registered with Claude hook callbacks (CAN-9909 B1: an unattended
+ * Claude worker's) also serves `/hooks/claude` beside its MCP endpoint, under
+ * the same token: the worker's hook script posts each hook event there and
+ * the route's host answers with Claude's hook-output JSON. A route with a
+ * structured result schema also lists ReportStructuredResult.
+ */
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   ClaudeHookCallbackBodySchema,
   type ClaudeHookCallbackBody,
@@ -13,7 +27,6 @@ import {
 } from 'node:http';
 import {
   CANOPY_INJECTED_TOOL_REGISTRY,
-  isManagedDelegationAppToolKey,
   type CanopyInjectedToolKey,
 } from '../../lib/canopy-injected-tools';
 import {
@@ -22,52 +35,25 @@ import {
   reportStructuredResultReply,
   type ReportStructuredResultOutcome,
 } from '../../lib/canopy-injected-tool-surfaces';
-import {
-  ADD_LEDGER_ENTRY_DESCRIPTION,
-  SEARCH_LEDGER_ENTRIES_DESCRIPTION,
-  UPDATE_LEDGER_ENTRY_DESCRIPTION,
-  addLedgerEntryJsonSchema,
-  searchLedgerEntriesJsonSchema,
-  updateLedgerEntryJsonSchema,
-} from '../ledger-tools/definitions';
 import { canopyToolUnavailable, executeCanopyToolCall } from './execute';
 import type {
   CanopyToolExecutorContext,
   CanopyToolExecutorRuntime,
-  CanopyToolHostFamilies,
   CanopyToolTextResult,
 } from './executor-ports';
 import toolDefinitions from './generated/tool-definitions.json';
-import { CANOPY_SECRET_TOOLS } from './secret-tools';
 
+/** The executor key a route advertises and serves a family by. */
 export type CanopyToolKey = CanopyInjectedToolKey;
-
-export function isCodexTurnToolKey(key: CanopyToolKey): boolean {
-  return key !== 'delegate_task' && !isManagedDelegationAppToolKey(key);
-}
 
 const LOOPBACK_HOST = '127.0.0.1';
 const MCP_PROTOCOL_VERSION = '2025-06-18';
 const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024;
-const KEEPALIVE_MS = 15_000;
 
-export interface AdvertisedTool {
+interface AdvertisedTool {
   name: string;
   description: string;
   inputSchema: unknown;
-}
-
-export interface CanopyToolListing extends Readonly<AdvertisedTool> {
-  readonly key: CanopyToolKey;
-}
-
-export interface CanopyToolHostTools {
-  list(): readonly Readonly<AdvertisedTool>[];
-  call(
-    name: string,
-    rawArgs: unknown,
-    context: CanopyToolExecutorContext,
-  ): Promise<CanopyToolTextResult> | undefined;
 }
 
 function isCanopyInjectedToolKey(key: string): key is CanopyInjectedToolKey {
@@ -77,213 +63,94 @@ function isCanopyInjectedToolKey(key: string): key is CanopyInjectedToolKey {
   );
 }
 
-const LEDGER_TOOLS: readonly {
-  readonly key: CanopyInjectedToolKey;
-  readonly description: string;
-  readonly inputSchema: unknown;
-}[] = [
-  {
-    key: 'add_ledger_entry',
-    description: ADD_LEDGER_ENTRY_DESCRIPTION,
-    inputSchema: addLedgerEntryJsonSchema,
-  },
-  {
-    key: 'search_ledger_entries',
-    description: SEARCH_LEDGER_ENTRIES_DESCRIPTION,
-    inputSchema: searchLedgerEntriesJsonSchema,
-  },
-  {
-    key: 'update_ledger_entry',
-    description: UPDATE_LEDGER_ENTRY_DESCRIPTION,
-    inputSchema: updateLedgerEntryJsonSchema,
-  },
-];
-
+/** The generated definitions by tool name, with their executor key. */
 const DEFINITIONS_BY_NAME = new Map<
   string,
-  {
-    key: CanopyInjectedToolKey;
-    tool: AdvertisedTool;
-    coworkTool?: AdvertisedTool;
-  }
+  { key: CanopyInjectedToolKey; tool: AdvertisedTool }
 >();
 for (const tool of toolDefinitions.tools) {
   if (!isCanopyInjectedToolKey(tool.key)) continue;
-  const { name, description } = tool;
-  DEFINITIONS_BY_NAME.set(name, {
+  DEFINITIONS_BY_NAME.set(tool.name, {
     key: tool.key,
-    tool: { name, description, inputSchema: tool.inputSchema },
-    ...('coworkInputSchema' in tool && {
-      coworkTool: { name, description, inputSchema: tool.coworkInputSchema },
-    }),
-  });
-}
-for (const { key, description, inputSchema } of [
-  ...LEDGER_TOOLS,
-  ...CANOPY_SECRET_TOOLS,
-]) {
-  const name = CANOPY_INJECTED_TOOL_REGISTRY[key].displayName;
-  DEFINITIONS_BY_NAME.set(name, {
-    key,
-    tool: { name, description, inputSchema },
+    tool: {
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+    },
   });
 }
 
-export function canopyToolDefinition(name: string): AdvertisedTool {
-  const definition = DEFINITIONS_BY_NAME.get(name);
-  if (!definition) throw new Error(`No tool is named ${name}.`);
-  return definition.tool;
-}
-
-const LONG_CALL_NAMES: ReadonlySet<string> = new Set(
-  CANOPY_SECRET_TOOLS.map(
-    ({ key }) => CANOPY_INJECTED_TOOL_REGISTRY[key].displayName,
-  ),
-);
-
-function failedToolResult(name: string, error: unknown): CanopyToolTextResult {
-  return {
-    isError: true,
-    text:
-      error instanceof CanopyOperationError
-        ? `${name} failed: ${error.payload.message}`
-        : `${name} failed. Continue without it, or try again.`,
-  };
-}
-
+/**
+ * The person-facing requests a route can make. The daemon has no channel to
+ * the renderer yet, so no host binds it and AskUserQuestion and ShowFiles
+ * fail closed; a host that has one binds it and both are served.
+ */
 export type CanopyToolUiPort = Pick<
   CanopyToolExecutorRuntime,
   'requestUserAnswers' | 'showFiles'
 >;
 
+/**
+ * Answers one Claude hook event: Claude's hook-output JSON, or `undefined`
+ * for no body. The signal fires when the hook script goes away, the route
+ * closes or the server stops. A throw answers 500, which the hook script
+ * treats as a denial for PreToolUse and ignores otherwise.
+ */
 export type CanopyToolClaudeHookHandler = (
   body: ClaudeHookCallbackBody,
   signal: AbortSignal,
 ) => Promise<ClaudeHookReply | undefined>;
 
+/** A worker route's ReportStructuredResult tool. */
 export interface CanopyToolStructuredResult {
+  /** The JSON Schema the tool advertises as its input schema. */
   inputSchema: Record<string, unknown>;
+  /** Records the reported arguments, or says why they do not match. */
   report(payload: unknown): ReportStructuredResultOutcome;
 }
 
-export interface CanopyToolServerCall {
-  readonly key: CanopyToolKey;
-  readonly name: string;
-  readonly args: unknown;
-  readonly callId: string;
-  readonly signal: AbortSignal;
-}
-
-export type CanopyToolCallRunner = (
-  call: CanopyToolServerCall,
-  run: () => Promise<CanopyToolTextResult>,
-) => Promise<CanopyToolTextResult>;
-
-export type CanopyToolOwnCallRunner = (
-  call: Omit<CanopyToolServerCall, 'key'>,
-  run: () => Promise<CanopyToolTextResult>,
-) => Promise<CanopyToolTextResult>;
-
-export type CanopyToolCallLimit = (call: {
-  readonly name: string;
-  readonly args: unknown;
-  readonly toolUseId?: string;
-  readonly signal?: AbortSignal;
-}) => Promise<string | null>;
-
-export const CANOPY_TOOL_LIMIT_UNREAD =
-  "The limits of this turn couldn't be checked, so nothing was done.";
-
-export interface CanopyToolServerRouteTool {
-  readonly name: string;
-  readonly description: string;
-  readonly inputSchema: unknown;
-  run(
-    args: unknown,
-    context: CanopyToolExecutorContext,
-  ): Promise<CanopyToolTextResult>;
-}
-
-export const CANOPY_TOOL_RESULT_UNVERIFIED =
-  'The tool result could not be verified. Please try again.';
-
-export interface CanopyToolRouteAccess {
-  readonly token: string;
-  offers(key: CanopyToolKey): boolean;
-  authorize(
-    key: CanopyToolKey,
-    args: Record<string, unknown>,
-    call: { readonly requestId: string; readonly signal: AbortSignal },
-  ): Promise<boolean>;
-  authorizeOwn?(
-    name: string,
-    args: Record<string, unknown>,
-    call: { readonly toolUseId: string; readonly signal: AbortSignal },
-  ): Promise<boolean>;
-  declare?(tool: AdvertisedTool): AdvertisedTool;
-  approved?(call: {
-    readonly key: CanopyToolKey;
-    readonly args: Record<string, unknown>;
-    readonly toolUseId: string;
-  }): void;
-  answering?(call: {
-    readonly requestId: string;
-    readonly toolUseId: string;
-    readonly result: unknown;
-  }): void;
-  answered?(call: {
-    readonly key: CanopyToolKey;
-    readonly toolUseId: string;
-  }): void;
-}
-
 export interface CanopyToolServerRouteOptions {
+  /** The MCP server name the route reports at `initialize`. */
   serverName: string;
-  routeTools?: () => readonly CanopyToolServerRouteTool[];
+  /** The executor runtime the route's resident families run over. */
   runtime: CanopyToolExecutorRuntime;
+  /** The executor keys the route advertises and serves; every other call fails closed. */
   served: ReadonlySet<CanopyToolKey>;
-  hostFamilies?: CanopyToolHostFamilies;
-  inCowork?: boolean;
-  ready?: Promise<void>;
-  admitCall?: () => void;
-  runCall?: CanopyToolCallRunner;
-  runOwnCall?: CanopyToolOwnCallRunner;
-  limitCall?: CanopyToolCallLimit;
-  access?: CanopyToolRouteAccess;
+  /** Aborts the route's in-flight calls when it fires, as a turn's end does. */
   signal?: AbortSignal;
+  /** Claude hook callbacks; without them the route's hook path is refused. */
   claudeHooks?: CanopyToolClaudeHookHandler;
+  /** Lists and serves ReportStructuredResult; absent, the tool is unknown. */
   structuredResult?: CanopyToolStructuredResult;
-  hostTools?: CanopyToolHostTools;
-}
-
-export interface CanopyToolLocalCalls {
-  list(): Promise<readonly CanopyToolListing[]>;
-  call(
-    key: CanopyToolKey,
-    rawArgs: unknown,
-    context: CanopyToolExecutorContext,
-  ): Promise<CanopyToolTextResult>;
 }
 
 export interface CanopyToolServerRegistration {
   readonly routeId: string;
+  /** The route's MCP endpoint on loopback. */
   readonly url: string;
+  /** The `Authorization` header value the route's client must send. */
   readonly authorization: string;
+  /** The route's Claude hook endpoint, when it was registered with `claudeHooks`. */
   readonly hookUrl?: string;
-  readonly local: CanopyToolLocalCalls;
+  /** Unregisters the route; later requests to it are refused. */
   close(): void;
 }
 
 export interface CanopyToolServer {
+  /** Binds the loopback listener; a second call shares the first. */
   start(): Promise<void>;
+  /** Unregisters every route, aborts in-flight calls and closes the listener. */
   stop(): Promise<void>;
+  /** Whether the server is listening, so routes can register. */
   listening(): boolean;
+  /** Registers a session route. Refused until the server listens. */
   register(options: CanopyToolServerRouteOptions): CanopyToolServerRegistration;
 }
 
 interface RegisteredRoute extends CanopyToolServerRouteOptions {
   routeId: string;
   token: Buffer;
+  /** Fires when the route closes or the server stops. */
   revoked: AbortController;
 }
 
@@ -301,6 +168,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * The provider call identity, when the Claude CLI sends one within the
+ * protocol's 512-character id bound; a longer one pairs nothing (S2b-ii).
+ */
 function toolUseIdFrom(meta: unknown): string | undefined {
   const toolUseId = isRecord(meta) ? meta['claudecode/toolUseId'] : undefined;
   return typeof toolUseId === 'string' &&
@@ -321,20 +192,6 @@ function toMcpToolResult(result: CanopyToolTextResult): JsonRpcResponse {
     ],
     ...(result.isError ? { isError: true } : {}),
   };
-}
-
-const servesTool = (
-  route: CanopyToolServerRouteOptions,
-  key: CanopyToolKey,
-): boolean => route.served.has(key) && (route.access?.offers(key) ?? true);
-
-function servedTools(route: CanopyToolServerRouteOptions): CanopyToolListing[] {
-  return [...DEFINITIONS_BY_NAME.values()]
-    .filter(({ key }) => servesTool(route, key))
-    .map(({ key, tool, coworkTool }) => {
-      const shown = route.inCowork ? (coworkTool ?? tool) : tool;
-      return { key, ...(route.access?.declare?.(shown) ?? shown) };
-    });
 }
 
 function bearerMatches(header: string | undefined, token: Buffer): boolean {
@@ -360,6 +217,8 @@ function readBody(
     const collect = (chunk: Buffer): void => {
       size += chunk.length;
       if (size > maxBytes) {
+        // Stop collecting and drain the rest, so the 413 still reaches the
+        // client before the connection closes.
         request.off('data', collect);
         request.resume();
         resolve(null);
@@ -387,59 +246,6 @@ function send(
     .end(JSON.stringify(body));
 }
 
-function isLongCall(payload: unknown): boolean {
-  return (
-    isRecord(payload) &&
-    'id' in payload &&
-    payload.method === 'tools/call' &&
-    isRecord(payload.params) &&
-    typeof payload.params.name === 'string' &&
-    LONG_CALL_NAMES.has(payload.params.name)
-  );
-}
-
-function progressTokenOf(payload: unknown): string | number | undefined {
-  const params = isRecord(payload) ? payload.params : undefined;
-  const meta = isRecord(params) ? params._meta : undefined;
-  const token = isRecord(meta) ? meta.progressToken : undefined;
-  return typeof token === 'string' || typeof token === 'number'
-    ? token
-    : undefined;
-}
-
-async function streamReply(
-  response: ServerResponse,
-  payload: unknown,
-  run: () => Promise<JsonRpcResponse | null>,
-): Promise<void> {
-  response.writeHead(200, {
-    'content-type': 'text/event-stream',
-    'cache-control': 'no-cache, no-transform',
-  });
-  response.flushHeaders();
-  const progressToken = progressTokenOf(payload);
-  let progress = 0;
-  const keepAlive = setInterval(() => {
-    response.write(': keepalive\n\n');
-    if (progressToken === undefined) return;
-    progress += 1;
-    response.write(
-      `data: ${JSON.stringify({
-        jsonrpc: '2.0',
-        method: 'notifications/progress',
-        params: { progressToken, progress },
-      })}\n\n`,
-    );
-  }, KEEPALIVE_MS);
-  try {
-    const reply = await run();
-    if (reply !== null) response.write(`data: ${JSON.stringify(reply)}\n\n`);
-  } finally {
-    clearInterval(keepAlive);
-    response.end();
-  }
-}
-
 export function createCanopyToolServer(
   options: { maxBodyBytes?: number } = {},
 ): CanopyToolServer {
@@ -450,177 +256,16 @@ export function createCanopyToolServer(
   let starting: Promise<void> | undefined;
   let port: number | undefined;
 
-  const ownToolsOf = (
-    route: RegisteredRoute,
-  ): readonly CanopyToolServerRouteTool[] =>
-    (route.access && !route.access.authorizeOwn) ||
-    (route.runCall && !route.runOwnCall)
-      ? []
-      : (route.routeTools?.() ?? []);
-
-  const hostToolsOf = (
-    route: RegisteredRoute,
-  ): CanopyToolHostTools | undefined =>
-    route.access || route.runCall ? undefined : route.hostTools;
-
-  async function callAllowed(
-    route: RegisteredRoute,
-    key: CanopyInjectedToolKey,
-    args: unknown,
-    requestId: string,
-    signal: AbortSignal,
-  ): Promise<boolean> {
-    if (!route.access) return true;
-    try {
-      return (
-        (await route.access.authorize(key, isRecord(args) ? args : {}, {
-          requestId,
-          signal,
-        })) && !signal.aborted
-      );
-    } catch {
-      return false;
-    }
-  }
-
-  async function withinLimit(
-    { limitCall }: RegisteredRoute,
-    name: string,
-    args: unknown,
-    { toolUseId, signal }: CanopyToolExecutorContext,
-    run: () => Promise<CanopyToolTextResult>,
-  ): Promise<CanopyToolTextResult> {
-    if (!limitCall) return run();
-    const refusal = await limitCall({ name, args, toolUseId, signal }).catch(
-      () => CANOPY_TOOL_LIMIT_UNREAD,
-    );
-    if (signal?.aborted) return canopyToolUnavailable();
-    return refusal === null ? run() : { isError: true, text: refusal };
-  }
-
-  function tellAnswering(
-    { access }: RegisteredRoute,
-    requestId: string,
-    toolUseId: string,
-    result: CanopyToolTextResult,
-  ): CanopyToolTextResult {
-    try {
-      access?.answering?.({
-        requestId,
-        toolUseId,
-        result: toMcpToolResult(result),
-      });
-      return result;
-    } catch {
-      return { isError: true, text: CANOPY_TOOL_RESULT_UNVERIFIED };
-    }
-  }
-
-  async function callOwnTool(
-    route: RegisteredRoute,
-    tool: CanopyToolServerRouteTool,
-    args: unknown,
-    context: CanopyToolExecutorContext & { readonly signal: AbortSignal },
-  ): Promise<CanopyToolTextResult> {
-    const { access, runOwnCall } = route;
-    if (!access && !runOwnCall)
-      return withinLimit(route, tool.name, args, context, () =>
-        tool.run(args, context),
-      );
-    const { signal, toolUseId = randomUUID() } = context;
-    const allowed =
-      !access ||
-      (await access
-        .authorizeOwn?.(tool.name, isRecord(args) ? args : {}, {
-          toolUseId,
-          signal,
-        })
-        .catch(() => false));
-    if (allowed !== true || signal.aborted)
-      return { isError: true, text: `${tool.name} was denied.` };
-    const run = (): Promise<CanopyToolTextResult> =>
-      withinLimit(route, tool.name, args, { toolUseId, signal }, () =>
-        tool.run(args, { ...context, toolUseId, invocationId: toolUseId }),
-      );
-    const result = await (runOwnCall
-      ? runOwnCall({ name: tool.name, args, callId: toolUseId, signal }, run)
-      : run());
-    return tellAnswering(route, toolUseId, toolUseId, result);
-  }
-
-  async function callServedTool(
-    route: RegisteredRoute,
-    { key, name }: { readonly key: CanopyToolKey; readonly name: string },
-    rawArgs: unknown,
-    context: CanopyToolExecutorContext & { readonly signal: AbortSignal },
-    onSent?: (run: () => void) => void,
-  ): Promise<CanopyToolTextResult> {
-    if (!servesTool(route, key)) return canopyToolUnavailable();
-    const requestId = randomUUID();
-    if (!(await callAllowed(route, key, rawArgs, requestId, context.signal)))
-      return {
-        isError: true,
-        text: `${name} was not approved, so it did not run.`,
-      };
-    let given = context;
-    if (route.access?.approved) {
-      const toolUseId = context.toolUseId ?? randomUUID();
-      given = {
-        ...context,
-        toolUseId,
-        invocationId: context.invocationId ?? `claude:${toolUseId}`,
-      };
-      route.access.approved({
-        key,
-        args: isRecord(rawArgs) ? rawArgs : {},
-        toolUseId,
-      });
-      onSent?.(() => route.access?.answered?.({ key, toolUseId }));
-    }
-    const execute = (
-      callContext: CanopyToolExecutorContext,
-    ): Promise<CanopyToolTextResult> =>
-      withinLimit(route, name, rawArgs, callContext, () =>
-        executeCanopyToolCall(
-          key,
-          rawArgs,
-          {
-            runtime: route.runtime,
-            ...(route.hostFamilies && { hostFamilies: route.hostFamilies }),
-          },
-          callContext,
-        ),
-      );
-    const { runCall } = route;
-    const run = (): Promise<CanopyToolTextResult> => {
-      if (!runCall) return execute(given);
-      const callId = given.toolUseId ?? `app-tool-${randomUUID()}`;
-      return runCall(
-        { key, name, args: rawArgs, callId, signal: given.signal },
-        () => execute({ invocationId: callId, ...given, toolUseId: callId }),
-      );
-    };
-    const result = await run().catch((error: unknown) =>
-      failedToolResult(name, error),
-    );
-    return given.toolUseId === undefined
-      ? result
-      : tellAnswering(route, requestId, given.toolUseId, result);
-  }
-
   async function handleRpc(
     route: RegisteredRoute,
     payload: unknown,
     signal: AbortSignal,
-    onSent: (run: () => void) => void,
   ): Promise<JsonRpcResponse | null> {
     if (!isRecord(payload))
       return jsonRpcError(null, -32600, 'Invalid request');
     if (!('id' in payload)) return null;
     const { id } = payload;
     const params = isRecord(payload.params) ? payload.params : {};
-    if (payload.method === 'tools/list' || payload.method === 'tools/call')
-      await route.ready;
     switch (payload.method) {
       case 'initialize':
         return {
@@ -640,21 +285,9 @@ export function createCanopyToolServer(
           id,
           result: {
             tools: [
-              ...servedTools(route).map(
-                ({ description, inputSchema, name }) => ({
-                  name,
-                  description,
-                  inputSchema,
-                }),
-              ),
-              ...ownToolsOf(route).map(
-                ({ name, description, inputSchema }) => ({
-                  name,
-                  description,
-                  inputSchema,
-                }),
-              ),
-              ...(hostToolsOf(route)?.list() ?? []),
+              ...[...DEFINITIONS_BY_NAME.values()]
+                .filter(({ key }) => route.served.has(key))
+                .map(({ tool }) => tool),
               ...(route.structuredResult
                 ? [
                     {
@@ -669,15 +302,6 @@ export function createCanopyToolServer(
         };
       case 'tools/call': {
         const name = typeof params.name === 'string' ? params.name : '';
-        try {
-          route.admitCall?.();
-        } catch (error) {
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toMcpToolResult(failedToolResult(name, error)),
-          };
-        }
         if (
           name === REPORT_STRUCTURED_RESULT_TOOL_NAME &&
           route.structuredResult
@@ -686,6 +310,7 @@ export function createCanopyToolServer(
           try {
             outcome = route.structuredResult.report(params.arguments ?? {});
           } catch {
+            // As Electron main's router answers a failed handler.
             return jsonRpcError(
               id,
               -32603,
@@ -698,50 +323,26 @@ export function createCanopyToolServer(
             result: toMcpToolResult(reportStructuredResultReply(outcome)),
           };
         }
+        const definition = DEFINITIONS_BY_NAME.get(name);
+        if (!definition)
+          return jsonRpcError(id, -32602, `Unknown tool: ${name}`);
+        // Claude's tool-use id pairs a question wait with its tool call.
         const toolUseId = toolUseIdFrom(params._meta);
-        const context = {
+        const context: CanopyToolExecutorContext = {
           signal,
           ...(toolUseId !== undefined && {
             toolUseId,
             invocationId: `claude:${toolUseId}`,
           }),
         };
-        const args = params.arguments ?? {};
-        const own = ownToolsOf(route).find((tool) => tool.name === name);
-        const host = hostToolsOf(route);
-        const ran = own
-          ? callOwnTool(route, own, args, context)
-          : host?.list().some((tool) => tool.name === name)
-            ? withinLimit(
-                route,
-                name,
-                args,
-                context,
-                async () =>
-                  (await host.call(name, args, context)) ??
-                  canopyToolUnavailable(),
-              )
-            : host?.call(name, args, context);
-        if (ran)
-          return {
-            jsonrpc: '2.0',
-            id,
-            result: toMcpToolResult(
-              await ran.catch((error: unknown) =>
-                failedToolResult(name, error),
-              ),
-            ),
-          };
-        const definition = DEFINITIONS_BY_NAME.get(name);
-        if (!definition)
-          return jsonRpcError(id, -32602, `Unknown tool: ${name}`);
-        const result = await callServedTool(
-          route,
-          { key: definition.key, name },
-          args,
-          context,
-          onSent,
-        );
+        const result = route.served.has(definition.key)
+          ? await executeCanopyToolCall(
+              definition.key,
+              params.arguments ?? {},
+              { runtime: route.runtime },
+              context,
+            )
+          : canopyToolUnavailable();
         return { jsonrpc: '2.0', id, result: toMcpToolResult(result) };
       }
       default:
@@ -751,34 +352,6 @@ export function createCanopyToolServer(
 
   function live(route: RegisteredRoute): boolean {
     return routes.get(route.routeId) === route;
-  }
-
-  function localCalls(route: RegisteredRoute): CanopyToolLocalCalls {
-    return {
-      list: async () => {
-        await route.ready;
-        return live(route) ? servedTools(route) : [];
-      },
-      call: async (key, rawArgs, context) => {
-        await route.ready;
-        const name = CANOPY_INJECTED_TOOL_REGISTRY[key].displayName;
-        const signal = AbortSignal.any([
-          route.revoked.signal,
-          ...(route.signal ? [route.signal] : []),
-          ...(context.signal ? [context.signal] : []),
-        ]);
-        try {
-          route.admitCall?.();
-        } catch (error) {
-          return failedToolResult(name, error);
-        }
-        if (signal.aborted || !live(route)) return canopyToolUnavailable();
-        return callServedTool(route, { key, name }, rawArgs, {
-          ...context,
-          signal,
-        });
-      },
-    };
   }
 
   async function handleClaudeHook(
@@ -803,9 +376,13 @@ export function createCanopyToolServer(
         signal,
       );
     } catch {
+      // No handler text reaches the hook script: it may name host paths. A
+      // handler that rejects on its route's revocation answers 410 too.
       send(response, signal.aborted || !live(route) ? 410 : 500);
       return;
     }
+    // A route closed, or a launch settled, while its handler ran answers
+    // nothing it decided: the hook script denies PreToolUse on a non-2xx.
     if (signal.aborted || !live(route)) {
       send(response, 410);
       return;
@@ -818,6 +395,7 @@ export function createCanopyToolServer(
     request: IncomingMessage,
     response: ServerResponse,
   ): Promise<void> {
+    // Loopback only: no browser origin, and the Host must name this listener.
     if (
       request.headers.origin !== undefined ||
       (request.headers.host !== `${LOOPBACK_HOST}:${port}` &&
@@ -831,6 +409,8 @@ export function createCanopyToolServer(
     );
     const route = match ? routes.get(match[1]) : undefined;
     const hook = match?.[2] === 'hooks/claude';
+    // An unknown route, a wrong token, or a hook post to a route with no hook
+    // handler all look the same to the caller.
     if (
       !route ||
       !bearerMatches(request.headers.authorization, route.token) ||
@@ -844,6 +424,7 @@ export function createCanopyToolServer(
       send(response, 405);
       return;
     }
+    // Aborts the call when its client goes away or the server stops.
     const aborted = new AbortController();
     inFlight.add(aborted);
     response.once('close', () => {
@@ -867,6 +448,8 @@ export function createCanopyToolServer(
       );
       return;
     }
+    // The route was authorized before its body arrived: a route closed, or a
+    // launch settled, meanwhile dispatches nothing.
     const signal = AbortSignal.any([
       aborted.signal,
       route.revoked.signal,
@@ -886,16 +469,9 @@ export function createCanopyToolServer(
       );
       return;
     }
-    const onSent = (run: () => void): void => {
-      response.once('finish', run);
-    };
-    if (isLongCall(payload)) {
-      await streamReply(response, payload, () =>
-        handleRpc(route, payload, signal, onSent),
-      );
-      return;
-    }
-    const reply = await handleRpc(route, payload, signal, onSent);
+    const reply = await handleRpc(route, payload, signal);
+    // A route closed, or a launch settled, while its call ran sends nothing
+    // back over the old connection.
     if (signal.aborted || !live(route)) {
       send(response, 410);
       return;
@@ -914,6 +490,7 @@ export function createCanopyToolServer(
           reject(new Error('The Canopy tool server has no TCP address.'));
           return;
         }
+        // A stop that came while binding has dropped this listener.
         if (server !== listener) {
           listener.close();
           resolve();
@@ -961,8 +538,7 @@ export function createCanopyToolServer(
       if (port === undefined)
         throw new Error('The Canopy tool server is not listening.');
       const routeId = randomUUID();
-      const token =
-        route.access?.token ?? randomBytes(32).toString('base64url');
+      const token = randomBytes(32).toString('base64url');
       const registered: RegisteredRoute = {
         ...route,
         routeId,
@@ -976,7 +552,6 @@ export function createCanopyToolServer(
         url: `${base}/mcp`,
         authorization: `Bearer ${token}`,
         ...(route.claudeHooks && { hookUrl: `${base}/hooks/claude` }),
-        local: localCalls(registered),
         close: () => {
           if (routes.get(routeId) === registered) routes.delete(routeId);
           registered.revoked.abort();

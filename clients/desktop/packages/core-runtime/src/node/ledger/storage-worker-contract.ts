@@ -8,18 +8,34 @@ import {
 import { isRecord } from '../type-guards';
 import type { LedgerStorageClient } from './ledger-store-client';
 
+/*
+ * The Ledger storage contract: repository calls and their outcomes, as the
+ * storage worker thread receives them and as core-daemon's store custody
+ * receives its own engine's calls (CAN-9905 LG-2a, LG-3b). Ledger policy
+ * stays in the core service.
+ */
+
+/** The `workerData` the host starts the storage worker with. */
 export interface LedgerStorageWorkerData {
   dbPath: string;
 }
 
+/** A Ledger error reason, or `INTERNAL` for a failure with no Ledger meaning. */
 export type LedgerStorageErrorReason = LedgerErrorReason | 'INTERNAL';
 
+/**
+ * A failure the worker reports. `details` must be plain JSON data: no
+ * `undefined` values, class instances or cycles. `message` never carries
+ * entry text or paths; `details` carries them only as the protocol
+ * `currentEntry` of a `REVISION_CONFLICT` or `TERMINAL_ENTRY` store error.
+ */
 export interface LedgerStorageError {
   reason: LedgerStorageErrorReason;
   message: string;
   details?: CanopyJsonValue;
 }
 
+/** Refuse oversized values before wire validation turns them into a lost call. */
 export function ledgerStoreSizeError(
   field: keyof typeof LEDGER_STORE_MAX_BYTES,
   value: unknown,
@@ -37,6 +53,7 @@ export function ledgerStoreSizeError(
   };
 }
 
+/** Host to worker. The host sends one request at a time, in FIFO order. */
 export interface LedgerStorageRequest {
   id: number;
   method: string;
@@ -55,14 +72,20 @@ export interface LedgerStorageFailureResponse {
   error: LedgerStorageError;
 }
 
+/** Worker to host: the outcome of the request with the same `id`. */
 export type LedgerStorageResponse =
   | LedgerStorageSuccessResponse
   | LedgerStorageFailureResponse;
 
+/**
+ * Worker to host, sent once after the worker tries to open the database and
+ * before any response.
+ */
 export type LedgerStorageStartupMessage =
   | { type: 'ready' }
   | { type: 'openFailed'; error: LedgerStorageError };
 
+// Deep enough for any Ledger error details; a cycle exceeds it and is rejected.
 const MAX_DETAILS_DEPTH = 32;
 
 function isRequestId(value: unknown): value is number {
@@ -84,6 +107,8 @@ function isJsonValue(value: unknown, depth: number): value is CanopyJsonValue {
       isJsonValue(item, depth + 1),
     );
   }
+  // A plain object from any realm: structured clone builds messages with the
+  // receiving context's Object.prototype, which need not be this module's.
   const prototype: unknown = Object.getPrototypeOf(value);
   if (prototype !== null && Object.getPrototypeOf(prototype) !== null) {
     return false;
@@ -150,10 +175,15 @@ export function isLedgerStorageStartupMessage(
   return value.type === 'openFailed' && isLedgerStorageError(value.error);
 }
 
+/** The `id` of a message, when it carries one a response can answer. */
 export function readLedgerStorageRequestId(value: unknown): number | undefined {
   return isRecord(value) && isRequestId(value.id) ? value.id : undefined;
 }
 
+/**
+ * How one storage method argument travels in `args`: `'input'` is a
+ * plain-object repository input (or container) and `'id'` a string ID.
+ */
 type LedgerStorageArgumentKind = 'input' | 'id';
 
 type LedgerStorageArgumentKindOf<Argument> = Argument extends string
@@ -166,6 +196,14 @@ type LedgerStorageArgumentKinds<Args extends readonly unknown[]> = {
   readonly [Index in keyof Args]: LedgerStorageArgumentKindOf<Args[Index]>;
 };
 
+/**
+ * The storage methods and the wire encoding of their arguments. Each method
+ * runs the `LedgerRepository` method of the same name; `getAuthorityId` reads
+ * `authorityId`. A request's `args` is always an array of the method's
+ * positional arguments, in order and of the kinds listed here, so
+ * `getScope(ledgerId)` travels as `[ledgerId]` and `getStorageCounts()` as
+ * `[]`. The type check keeps this table in step with `LedgerStoreClient`.
+ */
 const LEDGER_STORAGE_METHODS = {
   getAuthorityId: [],
   bindScope: ['input'],
@@ -206,11 +244,13 @@ const LEDGER_STORAGE_METHODS = {
     Parameters<LedgerStorageClient[Method]>
   >;
 } & {
+  // core-daemon's store call carries exactly these methods (CAN-9905 LG-2a).
   readonly [Method in LedgerStoreMethod]: readonly LedgerStorageArgumentKind[];
 };
 
 export type LedgerStorageMethod = keyof typeof LEDGER_STORAGE_METHODS;
 
+/** The positional arguments of each storage method, as `args` carries them. */
 export type LedgerStorageArguments = {
   readonly [Method in LedgerStorageMethod]: Parameters<
     LedgerStorageClient[Method]
@@ -227,12 +267,19 @@ export function isLedgerStorageMethod(
   return LEDGER_STORAGE_METHOD_NAMES.has(value);
 }
 
+/** A plain object from any realm, like the objects structured clone builds. */
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (!isRecord(value)) return false;
   const prototype: unknown = Object.getPrototypeOf(value);
   return prototype === null || Object.getPrototypeOf(prototype) === null;
 }
 
+/**
+ * True when `args` follows the encoding of `method`: an array with exactly one
+ * argument per parameter, each of the listed kind. The fields of an input are
+ * left to the repository, which validates every one of them and reports
+ * `INVALID_INPUT` naming the field, as it does for a direct call.
+ */
 export function isLedgerStorageArguments<Method extends LedgerStorageMethod>(
   method: Method,
   args: unknown,
@@ -275,6 +322,7 @@ function copyJsonObject(
     if (copy === undefined) return undefined;
     members.push([key, copy]);
   }
+  // Defines own members even for a key such as `__proto__`.
   return Object.fromEntries(members);
 }
 
@@ -299,6 +347,13 @@ function copyJsonValue(
   return isPlainObject(value) ? copyJsonObject(value, depth) : undefined;
 }
 
+/**
+ * A plain JSON copy of `value` for `LedgerStorageError.details`. Object
+ * members whose value is `undefined` are dropped, as `JSON.stringify` drops
+ * them. Returns `undefined` when anything else cannot travel as JSON data: a
+ * function, symbol, bigint, non-finite number, `undefined` array item, class
+ * instance, cycle, or nesting deeper than `isLedgerStorageError` accepts.
+ */
 export function toLedgerStorageJson(
   value: unknown,
 ): CanopyJsonValue | undefined {

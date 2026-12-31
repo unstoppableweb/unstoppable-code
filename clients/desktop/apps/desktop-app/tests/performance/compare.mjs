@@ -26,8 +26,7 @@ import {
 } from './comparison.mjs';
 import {
   MAX_REPEAT,
-  multiChatClaudeStepCount,
-  multiChatCodexQuickCommands,
+  DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION,
   assertDelegationEligibility,
   SCENARIO_SCOPED_CONFIG_KEYS,
   SCENARIO_SCOPED_OPTIONS,
@@ -35,12 +34,7 @@ import {
   parsePerformanceArgs,
 } from './profiles.mjs';
 import { bundleIdentityEvidenceFailure } from './baseline-admission.mjs';
-import {
-  INTERLEAVED_PAIR_CHILD_ENV,
-  aggregateSampleMetrics,
-  delegationSampleSucceeded,
-  isRepeatedResult,
-} from './results.mjs';
+import { aggregateSampleMetrics, isRepeatedResult } from './results.mjs';
 import {
   RUNNER_EXIT_TIMEOUT_MS,
   RUNNER_KILL_SIGNAL,
@@ -173,41 +167,6 @@ function diagnosticOutputPath(currentPath) {
   );
 }
 
-function streamingReplayArgs(config, scenarios) {
-  const args = [];
-  for (const [option, key] of Object.entries(SCENARIO_SCOPED_OPTIONS)) {
-    if (!option.startsWith('--multi-chat-streaming-')) continue;
-    const value = config?.[key];
-    if (!Number.isInteger(value) || value <= 0) continue;
-    if (!runnerOptionOwners(option).some((owner) => scenarios.includes(owner)))
-      continue;
-    if (
-      scenarios.includes('chat-switch-catch-up') &&
-      key !== 'multiChatStreamingMs'
-    )
-      continue;
-    if (
-      scenarios.includes('multi-chat-streaming-sequential') &&
-      key === 'multiChatStreamingToolIntervalMs'
-    )
-      continue;
-    args.push(option, String(value));
-  }
-  return args;
-}
-
-function profileCommand(profile, config, scenarios) {
-  return [
-    'pnpm run perf:desktop',
-    '--profile',
-    profile,
-    '--scenarios',
-    scenarios.join(','),
-    ...streamingReplayArgs(config, scenarios),
-    '--diagnose',
-  ].join(' ');
-}
-
 export function buildRegressionDiagnosticInvocation(
   currentPath,
   current,
@@ -231,7 +190,6 @@ export function buildRegressionDiagnosticInvocation(
     current.profile,
     '--scenarios',
     scenarioNames.join(','),
-    ...streamingReplayArgs(current.config, scenarioNames),
     '--diagnose',
     '--output',
     output,
@@ -252,6 +210,7 @@ export function buildRegressionDiagnosticInvocation(
       npmArgs.push(option, String(value));
     }
   }
+  // A connected run's replay keeps its Remote Control workload.
   const remoteControl = current.config?.remoteControl;
   if (remoteControl?.role) {
     npmArgs.push(
@@ -291,6 +250,7 @@ export function buildRegressionDiagnosticInvocation(
     npmArgs.push('--browser-panels-viewport', '1000x640');
   }
 
+  // pnpm 12 is a native executable; earlier releases are a JavaScript entry.
   return /\.[cm]?js$/i.test(pnpmExecPath)
     ? { command: process.execPath, args: [pnpmExecPath, ...npmArgs], output }
     : { command: pnpmExecPath, args: npmArgs, output };
@@ -324,6 +284,7 @@ export function canOfferRegressionDiagnostics(result) {
   return result.compatible && result.regressedScenarios.length > 0;
 }
 
+/** Work counters are reported beside, never inside, the timing verdict. */
 export function formatWorkComparisonLines(result, { limit = Infinity } = {}) {
   const comparisons = result.workComparisons ?? [];
   const unavailable = result.workUnavailable ?? [];
@@ -368,6 +329,7 @@ const INTERLEAVED_FORMAT4_OPTIONS = Object.freeze({
   '--candidate-format4': 'candidate',
 });
 
+/** Runner options that take no value. */
 const RUNNER_FLAGS = new Set([
   '--keep-data',
   '--headless',
@@ -382,6 +344,10 @@ const RUNNER_FLAGS = new Set([
   '--help',
 ]);
 
+/**
+ * Runner options the driver owns, or that make timings non-comparable or
+ * non-deterministic, or show a window.
+ */
 const DRIVER_REFUSED_RUNNER_OPTIONS = new Set([
   '--output',
   '--label',
@@ -406,6 +372,7 @@ function integerOption(option, value, minimum) {
   return parsed;
 }
 
+/** Driver options that take a value, and where each one goes in the plan. */
 const INTERLEAVED_VALUE_OPTIONS = Object.freeze({
   '--baseline-root': (plan, value) => {
     plan.baselineRoot = value;
@@ -441,6 +408,7 @@ const INTERLEAVED_VALUE_OPTIONS = Object.freeze({
   },
 });
 
+/** Passes one runner option, and its value if it takes one, to both sides. */
 function forwardRunnerOption(argv, index, plan) {
   const raw = argv[index];
   const option = raw.split('=')[0];
@@ -460,6 +428,7 @@ function forwardRunnerOption(argv, index, plan) {
   return nextIndex;
 }
 
+/** The scenarios that own a runner option, or null when every scenario does. */
 function runnerOptionOwners(option) {
   const key = SCENARIO_SCOPED_OPTIONS[option];
   return (
@@ -468,39 +437,11 @@ function runnerOptionOwners(option) {
   );
 }
 
-function sampleTimeoutMs(scenario, config) {
-  if (
-    scenario !== 'multi-chat-streaming' &&
-    scenario !== 'multi-chat-streaming-sequential' &&
-    scenario !== 'background-streaming'
-  )
-    return RUNNER_EXIT_TIMEOUT_MS;
-  const starts = config.multiChatStreamingChats * 60_000;
-  if (scenario === 'multi-chat-streaming-sequential') {
-    const claudeChats = Math.ceil(config.multiChatStreamingChats / 2);
-    const codexChats = Math.floor(config.multiChatStreamingChats / 2);
-    const codexChunks =
-      multiChatCodexQuickCommands(config) +
-      config.multiChatStreamingCommandOutputDeltas +
-      4;
-    const releases =
-      claudeChats * multiChatClaudeStepCount(config) + codexChats * codexChunks;
-    const allowancePerReleaseMs = 1_000;
-    return RUNNER_EXIT_TIMEOUT_MS + starts + releases * allowancePerReleaseMs;
-  }
-  const output =
-    (config.multiChatStreamingCommandOutputDeltas + 1) *
-    config.multiChatStreamingCommandOutputIntervalMs;
-  const script =
-    config.multiChatStreamingMs +
-    5 * config.multiChatStreamingToolIntervalMs +
-    output;
-  const timeout = RUNNER_EXIT_TIMEOUT_MS + starts + script;
-  if (!Number.isSafeInteger(timeout) || timeout > 2_147_483_647)
-    throw new Error('--multi-chat-streaming-ms exceeds the runner timer range');
-  return timeout;
-}
-
+/**
+ * Validates the plan before anything launches, exactly as the runner will: the
+ * driver's own repeat and warm-up counts, and the argument list of every
+ * scenario. A scenario-scoped option must be owned by a requested scenario.
+ */
 function validatePlan(plan) {
   if (plan.warmup > MAX_REPEAT)
     throw new Error(`--warmup cannot exceed ${MAX_REPEAT}`);
@@ -521,6 +462,9 @@ function validatePlan(plan) {
         `The ${option} option requires the ${owners.join(' or ')} scenario`,
       );
   }
+  // Children run `--repeat 1`; the driver's count is checked as the runner
+  // would check it, so a refusal comes before the first launch. Each side's
+  // store arm is checked too; arms never enter the workload configuration.
   const validate = (scenarios, side) =>
     parsePerformanceArgs(
       [
@@ -534,12 +478,6 @@ function validatePlan(plan) {
     plan.scenarios.map((scenario) => [scenario, validate([scenario])]),
   );
   plan.config = validate(plan.scenarios);
-  plan.sampleTimeouts = Object.fromEntries(
-    plan.scenarios.map((name) => [
-      name,
-      sampleTimeoutMs(name, plan.scenarioConfigs[name]),
-    ]),
-  );
   if (plan.w5StoreArms)
     for (const side of SIDES) validate(plan.scenarios, side);
 }
@@ -555,6 +493,7 @@ export function parseInterleavedArgs(argv) {
     releaseLike: false,
     order: 'abba',
     outputDir: '',
+    // `{ baseline, candidate }` W5 store arms of one build (CAN-5532).
     w5StoreArms: null,
     verdictOptions: {},
     format4Options: {},
@@ -621,13 +560,13 @@ export function parseInterleavedArgs(argv) {
   return plan;
 }
 
+/** Apply only this E2E chat-format switch and keep its safe provenance value. */
 export function interleavedSideEnvironment(
   plan,
   side,
   inheritedEnvironment = process.env,
 ) {
   const env = { ...inheritedEnvironment };
-  delete env[INTERLEAVED_PAIR_CHILD_ENV];
   if (Object.hasOwn(plan.format4Options, side)) {
     const value = plan.format4Options[side];
     if (value === 'unset') delete env[CHAT_FORMAT4_ENV];
@@ -639,6 +578,7 @@ export function interleavedSideEnvironment(
       throw new Error(
         `cowork-switch-parity requires canonical format 4 and cannot run with ${CHAT_FORMAT4_ENV}=${JSON.stringify(format4)}`,
       );
+    // A mixed plan keeps its shared environment for the other scenarios.
     if (plan.scenarios.every((scenario) => scenario === 'cowork-switch-parity'))
       env[CHAT_FORMAT4_ENV] = '1';
   }
@@ -648,18 +588,11 @@ export function interleavedSideEnvironment(
   };
 }
 
-export function interleavedChildEnvironment(
-  plan,
-  side,
-  scenario,
-  inheritedEnvironment,
-) {
-  const { env } = interleavedSideEnvironment(plan, side, inheritedEnvironment);
-  if (scenario === 'delegation-heavy-history' && plan.releaseLike)
-    env[INTERLEAVED_PAIR_CHILD_ENV] = '1';
-  return env;
-}
-
+/**
+ * The runner options shared by both sides for the given scenarios. A
+ * scenario-scoped option goes only to the scenarios that own it. With W5
+ * store arms, `side` adds that side's `--w5-store`.
+ */
 export function runnerArgsFor(plan, scenarios, side) {
   const arm = side && plan.w5StoreArms ? plan.w5StoreArms[side] : null;
   return [
@@ -681,12 +614,21 @@ export function runnerArgsFor(plan, scenarios, side) {
   ];
 }
 
+/**
+ * The checkout each side launches. W5 store arms compare one artifact, so
+ * both sides launch the candidate's build and the baseline root is unused.
+ */
 export function sideBuildRoots(plan, roots) {
   return plan.w5StoreArms
     ? { baseline: roots.candidate, candidate: roots.candidate }
     : roots;
 }
 
+/**
+ * The side order of each sample. `abba` alternates which side goes first
+ * (AB, BA, AB, …) so a steady drift in host load favors neither side;
+ * `alternate` always runs the baseline first.
+ */
 export function interleavedSchedule(repeat, order = 'abba') {
   return Array.from({ length: repeat }, (_, sample) => ({
     sample,
@@ -697,6 +639,7 @@ export function interleavedSchedule(repeat, order = 'abba') {
   }));
 }
 
+/** The bundle a side launches: `out/` release-like, else the E2E output. */
 export function measuredBundleEntry(root, releaseLike, env = process.env) {
   return path.join(
     root,
@@ -726,9 +669,9 @@ const MATCHED_ENVIRONMENT_FIELDS = Object.freeze([
   'totalMemoryMb',
   'viewport',
   'windowVisible',
-  'codexPluginsDisabled',
 ]);
 
+/** Throws when a sample artifact differs from the first in kind, build or workload. */
 function assertSameSampleSetup(first, artifact, config, scenarioConfig) {
   if (
     usesLocalSmokePolicy(artifact) &&
@@ -755,6 +698,8 @@ function assertSameSampleSetup(first, artifact, config, scenarioConfig) {
     throw new Error('Sample artifacts mix treatments');
   const expected = scenarioConfig ?? config;
   const actual = artifact.config ?? {};
+  // A scenario's own configuration must match exactly, scoped keys included;
+  // without one, an artifact may carry any subset of the plan's keys.
   const keys = scenarioConfig
     ? new Set([...Object.keys(actual), ...Object.keys(expected)])
     : Object.keys(actual);
@@ -763,6 +708,11 @@ function assertSameSampleSetup(first, artifact, config, scenarioConfig) {
       throw new Error(`Sample artifacts mix configuration: ${key}`);
 }
 
+/**
+ * Throws when a scenario's configuration differs between the two sides.
+ * Configurations legitimately differ from scenario to scenario by their
+ * scoped keys, so each scenario is compared with itself.
+ */
 export function assertMatchedScenarioConfigs(baselineRuns, candidateRuns) {
   const first = (runs, scenario) =>
     runs.find((run) => run.scenario === scenario)?.artifact.config ?? {};
@@ -813,6 +763,12 @@ function combineBundleIdentity(runs) {
   return failure ?? runs[0].artifact.source.bundleIdentity;
 }
 
+/**
+ * Folds one side's single-sample artifacts (one per sample and scenario) into
+ * a repeated-sample artifact with the shape `run.mjs --repeat` writes. Refuses
+ * artifacts that mix benchmark kinds, profiles, environments, measured builds
+ * or configurations.
+ */
 export function combineSampleArtifacts(
   runs,
   { count, config, scenarioConfigs, scenarios, label, interleaved },
@@ -894,21 +850,30 @@ function assertBuiltCheckouts(plan, roots) {
   }
 }
 
+/**
+ * Runs one sample launch and reads back the artifact it wrote to `output`.
+ * The path is cleared first: sample names repeat between runs, so a reused
+ * output directory would otherwise let an earlier run's file stand in for a
+ * launch that wrote nothing. A launch that exits without writing one stops
+ * the comparison; one that wrote an artifact is read whatever its exit code,
+ * so a failed sample still reaches the clean-sample check.
+ * A launch killed at its exit timeout after writing one is kept with a note.
+ */
 export function readLaunchArtifact(
   output,
   launch,
   description,
-  { scenario, timeoutMs } = {},
+  { scenario } = {},
 ) {
   rmSync(output, { force: true });
   const child = launch();
+  // The one timeout that keeps its sample: the result was written before the
+  // runner hung on exit. Any other error or signal still stops the run.
   const delegation = scenario === 'delegation-heavy-history';
   const keptAfterTimeout =
     !delegation && child.error?.code === 'ETIMEDOUT' && existsSync(output)
-      ? noteRunnerKilledAfterResult(output, child, timeoutMs)
+      ? noteRunnerKilledAfterResult(output, child)
       : null;
-  if (!delegation && child.error?.code === 'ETIMEDOUT' && !keptAfterTimeout)
-    throw new Error(`${description} timed out before it wrote a result.`);
   if (!delegation && child.error && !keptAfterTimeout)
     throw new Error(`Could not start a sample run: ${child.error.message}`);
   if (!delegation && child.signal && !keptAfterTimeout)
@@ -932,7 +897,13 @@ export function readLaunchArtifact(
       artifact.environment?.windowVisible !== false ||
       artifact.scenarios?.length !== 1 ||
       row?.name !== scenario ||
-      !delegationSampleSucceeded(row) ||
+      row.status !== 'ok' ||
+      row.error ||
+      row.responsiveness?.passed !== true ||
+      row.counters?.workloadVersion !==
+        DELEGATION_HEAVY_HISTORY_WORKLOAD_VERSION ||
+      row.cleanupConfirmed !== true ||
+      row.cleanupError ||
       !Number.isFinite(proof?.registeredAt) ||
       proof.registeredAt < 0 ||
       !Number.isFinite(proof.domContentLoadedAt) ||
@@ -960,9 +931,9 @@ export function readLaunchArtifact(
   return artifact;
 }
 
+/** One runner process: one launch of one scenario on one side. */
 function runSideOnce(plan, roots, { side, scenario, output, label, progress }) {
-  const timeoutMs = plan.sampleTimeouts[scenario];
-  const env = interleavedChildEnvironment(plan, side, scenario);
+  const sideEnvironment = interleavedSideEnvironment(plan, side);
   const loadAverage = os.loadavg().map((value) => roundMetric(value, 2));
   console.log(
     `[interleave] ${label} ${scenario} ${side} (${progress}, load average ${loadAverage.join(' ')})`,
@@ -986,25 +957,31 @@ function runSideOnce(plan, roots, { side, scenario, output, label, progress }) {
         ],
         {
           cwd: repoRoot,
-          env,
+          env: sideEnvironment.env,
           stdio: 'inherit',
           shell: false,
-          timeout: timeoutMs,
+          timeout: RUNNER_EXIT_TIMEOUT_MS,
           killSignal: RUNNER_KILL_SIGNAL,
         },
       ),
     `The ${side} ${label} run of ${scenario}`,
-    { scenario, timeoutMs },
+    { scenario },
   );
   return { loadAverage, artifact };
 }
 
+/**
+ * Unrecorded warm-up launches, then the recorded samples in schedule order.
+ * The warm-ups absorb one-time costs (cold file caches after a build), which
+ * would otherwise land on whichever side runs first.
+ */
 function collectInterleavedSamples(plan, roots, samplesDir, saveBaseline) {
   const total =
     (plan.warmup + plan.repeat) * plan.scenarios.length * SIDES.length;
   const startedAt = performance.now();
   let completed = 0;
   const launch = (options) => {
+    // Include the launch about to start, using wall time including setup and teardown.
     let eta = 'estimating time left';
     if (completed > 0) {
       const averageMs = (performance.now() - startedAt) / completed;
@@ -1133,7 +1110,6 @@ function runInterleavedComparison(plan) {
   writeJson(path.join(outputDir, 'comparison.json'), comparison);
   for (const line of formatRepeatedComparisonLines(comparison, {
     profile: plan.profile,
-    config: plan.config,
     matchedGate: process.env.RETAINED_WORKTREES_MATCHED_GATE === 'true',
   }))
     console.log(line);
@@ -1169,10 +1145,13 @@ function formatMetricLine(record) {
   return `  ${verdict} ${record.key} | p50 ${formatNumber(record.baseline.p50)} -> ${formatNumber(record.candidate.p50)} ${record.unit} (${formatPercent(record.delta?.p50Percent)}) | p75 ${formatNumber(record.baseline.p75)} -> ${formatNumber(record.candidate.p75)} (${formatPercent(record.delta?.p75Percent)}) | shift ${formatNumber(shift?.estimate)} ${interval} | adjusted p ${Number.isFinite(record.test?.adjustedPValue) ? record.test.adjustedPValue.toPrecision(2) : 'n/a'} | diagnostic p95 ${formatNumber(record.baseline.p95)} -> ${formatNumber(record.candidate.p95)}, max ${formatNumber(record.baseline.max)} -> ${formatNumber(record.candidate.max)}`;
 }
 
+/**
+ * Names the samples that failed or were unresponsive: they fail the comparison
+ * whatever its verdict under the strict policy. Local smoke retains the same
+ * observations but applies its separate acceptance policy. Sample numbers are
+ * 1-based, as in the driver's log.
+ */
 function formatNonOkSampleLines(result, matchedGate) {
-  const advisory = Object.values(result.nonOkSamples ?? {})
-    .flat()
-    .every((row) => row.advisory);
   const named = SIDES.flatMap((side) =>
     (result.nonOkSamples?.[side] ?? []).map(
       (entry) =>
@@ -1182,14 +1161,15 @@ function formatNonOkSampleLines(result, matchedGate) {
   return named.length === 0
     ? []
     : [
-        `${result.acceptance || matchedGate || advisory ? 'OBSERVED' : 'FAILED'}: ${named.length} sample(s) did not run cleanly`,
+        `${result.acceptance || matchedGate ? 'OBSERVED' : 'FAILED'}: ${named.length} sample(s) did not run cleanly`,
         ...named,
       ];
 }
 
+/** Console report of a repeated-sample comparison. */
 export function formatRepeatedComparisonLines(
   result,
-  { profile, config, matchedGate = false } = {},
+  { profile, matchedGate = false } = {},
 ) {
   if (!result.compatible)
     return [`Incompatible runs: ${result.incompatibilities.join(', ')}`];
@@ -1236,7 +1216,7 @@ export function formatRepeatedComparisonLines(
       scenario.name !== 'delegation-heavy-history'
     )
       lines.push(
-        `  Profile it: ${profileCommand(profile, config, [scenario.name])}`,
+        `  Profile it: npm run perf:desktop -- --profile ${profile} --scenarios ${scenario.name} --diagnose`,
       );
   }
   lines.push(...formatWorkComparisonLines(result, { limit: 10 }));
@@ -1274,6 +1254,8 @@ function runArtifactComparison(parsed) {
     usesLocalSmokePolicy(baseline) ||
     usesLocalSmokePolicy(current)
   ) {
+    // Repeated samples get the noise-aware verdict; the flat rule below stays
+    // the single-sample diagnostic path.
     const result = compareRepeatedPerformanceResults(
       baseline,
       current,
@@ -1281,7 +1263,6 @@ function runArtifactComparison(parsed) {
     );
     for (const line of formatRepeatedComparisonLines(result, {
       profile: current.profile,
-      config: current.config,
     }))
       console.log(line);
     for (const line of formatFrameAreaComparisonLines(
@@ -1323,7 +1304,7 @@ function runArtifactComparison(parsed) {
     runRegressionDiagnostics(currentPath, current, result.regressedScenarios);
   } else if (canOfferRegressionDiagnostics(result)) {
     console.log(
-      `Profile the regressed workload: ${profileCommand(current.profile, current.config, result.regressedScenarios)}`,
+      `Profile the regressed workload: npm run perf:desktop -- --profile ${current.profile} --scenarios ${result.regressedScenarios.join(',')} --diagnose`,
     );
   }
   if (!result.passed)

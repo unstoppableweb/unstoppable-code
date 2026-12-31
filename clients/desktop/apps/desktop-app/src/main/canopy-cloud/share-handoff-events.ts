@@ -7,6 +7,15 @@ import {
   requestCanopyCloudPublicJson,
 } from './client';
 
+/**
+ * Desktop legs of the CAN-2361 share-handoff funnel
+ * (APP_OPENED → INSTALLED → TRY_NOW), posted to the web beacon route.
+ * Fire-and-forget: never throws, never blocks a user action, and downgrades
+ * to the anonymous transport when no cloud credentials exist — signed-out
+ * opens still count (accepted product decision). Payloads are ids and enums
+ * only.
+ */
+
 export interface ShareHandoffEventInput {
   entity:
     | 'skill'
@@ -26,6 +35,10 @@ function beaconPath(): string {
   return `/api/v1/${BRAND.web.apiNamespace}/share-events/desktop-handoff`;
 }
 
+/**
+ * With `credentialContext`, the event is sent with that credential only:
+ * it is never resolved again nor downgraded to the anonymous transport.
+ */
 export async function reportShareHandoffEvent(
   input: ShareHandoffEventInput,
   credentialContext?: CanopyCloudCredentialContext,
@@ -69,6 +82,8 @@ export async function reportShareHandoffEvent(
         method: 'POST',
         body,
       });
-    } catch {}
+    } catch {
+      // Anonymous fallback is best-effort too.
+    }
   }
 }

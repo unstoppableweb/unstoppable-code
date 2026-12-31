@@ -25,14 +25,22 @@ export interface DesktopSplitResult {
 }
 
 export interface DesktopSplitPortDeps {
+  /** The split-agent runtime that forks or branches the calling chat. */
   startSplitAgent(
     kind: DesktopSplitKind,
     input: { followUpInstruction: string },
     scope: DesktopSplitScope,
+    /** The calling runtime's declaration (CAN-10162 C4), copied. */
     caller: { readonly chatTurn: boolean },
   ): Promise<DesktopSplitResult>;
 }
 
+/**
+ * StartForkedAgent / StartBranchedAgent over the split-agent runtime. A
+ * retried call returns the result it started with from the shared receipt
+ * store, keyed like every other agent write; forks do not count against the
+ * limits on desktop.
+ */
 export function createDesktopSplitPort(
   deps: DesktopSplitPortDeps & {
     receipts: AgentActionReceiptStore<CanopyInjectedToolRuntime>;
@@ -43,6 +51,8 @@ export function createDesktopSplitPort(
       const key: DesktopSplitKind =
         kind === 'branched' ? 'start_branched_agent' : 'start_forked_agent';
       const scope = call.host.worktreeActionRuntime;
+      // Forks stay in the source's own Work Entry, so directory-scoped Cowork
+      // chats may fork; branching needs a Code worktree.
       if (
         !scope ||
         (key === 'start_branched_agent' &&
@@ -79,6 +89,8 @@ export function createDesktopSplitPort(
               ok: true,
               parentDepth: 0,
               write: async (): Promise<AgentActionToolResult> => {
+                // Completed receipts still replay after cancellation; only a
+                // new dispatch observes the current turn's lifetime.
                 signal?.throwIfAborted();
                 return {
                   text: JSON.stringify(
@@ -98,8 +110,13 @@ export function createDesktopSplitPort(
   };
 }
 
+/** Loads the split-agent runtime on first use and runs it. */
 export const startDesktopSplitAgent: DesktopSplitPortDeps['startSplitAgent'] =
   async (kind, input, scope, caller) => {
+    // This local module pulls in worktree creation and provider runtime
+    // code; keep it lazy so the shared tool executor does not add that
+    // cost to normal Electron main startup. The E2E build verifies the
+    // packaged import path.
     const { startSplitAgent } =
       await import('../canopy-tools/start-split-agent-runtime');
     return startSplitAgent(kind, input, scope, caller);

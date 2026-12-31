@@ -28,17 +28,28 @@ import {
 } from './script-suggestions';
 
 export interface UseScriptTypeaheadOptions {
+  /**
+   * Host gate: a selected worktree in a writable composer. The client's
+   * `terminalPty` and `scriptActions` capabilities are checked here as well.
+   */
   readonly available: boolean;
+  /** The composer is in terminal mode (an enabled `!` draft). */
   readonly terminalMode: boolean;
   readonly projectId: string | null | undefined;
   readonly worktreeId: string | null | undefined;
+  /** The composer's selected repository; empty for the project's default. */
   readonly selectedRepoId: string | null | undefined;
+  /** The project has more than one repository (defaults to true). */
   readonly multiRepo?: boolean;
+  /** The serialized draft text. */
   readonly draftText: string;
+  /** The caret is collapsed on the draft's first line. */
   readonly caretOnFirstLine: boolean;
+  /** Replace the whole draft. A selection only fills the composer. */
   readonly replaceDraft: (text: string) => void;
 }
 
+/** The keyboard event fields the typeahead reads (React or DOM). */
 export interface ScriptTypeaheadKeyEvent {
   readonly key: string;
   readonly shiftKey: boolean;
@@ -50,32 +61,50 @@ export interface ScriptTypeaheadKeyEvent {
   preventDefault: () => void;
 }
 
+/** What a terminal-mode send should run. */
 export type ScriptSubmission =
   | { readonly kind: 'raw' }
   | ({ readonly kind: 'script' } & ScriptInvocationSubmission);
 
 export interface ScriptTypeaheadController {
+  /** Capable, available and targeted: the typeahead is wired in. */
   readonly enabled: boolean;
   readonly open: boolean;
   readonly suggestions: readonly ScriptSuggestion[];
+  /** Pending definitions; a review row is offered when above zero. */
   readonly reviewCount: number;
+  /** Highlighted row: a suggestion index, `suggestions.length` for review, -1 for none. */
   readonly activeIndex: number;
   readonly setActiveIndex: (index: number) => void;
   readonly setHoveredIndex: (index: number | null) => void;
+  /** Consumes navigation and selection keys while open; true when handled. */
   readonly handleKeyDown: (event: ScriptTypeaheadKeyEvent) => boolean;
   readonly select: (suggestion: ScriptSuggestion) => void;
   readonly openReview: () => void;
+  /** Close until the query changes. */
   readonly dismiss: () => void;
+  /** The picked script while the draft still carries it. */
   readonly invocation: ScriptInvocation | null;
+  /** `Runs in <repo>/<package>` when the picked script's target needs it. */
   readonly hint: string | null;
+  /**
+   * Resolve a send: a valid picked script (re-validated against a fresh
+   * snapshot) or the raw first-line command. Throws a
+   * `TerminalComposerBlockedError` when the picked script went stale; it
+   * never falls back to running it raw.
+   */
   readonly resolveSubmission: () => Promise<ScriptSubmission>;
+  /** Forget the picked script and any dismissal (after a send). */
   readonly reset: () => void;
 }
 
 interface Selection {
   readonly invocation: ScriptInvocation;
+  /** The draft the selection writes. */
   readonly expectedDraft: string;
+  /** The draft before the selection, while the host applies the new one. */
   readonly previousDraft: string;
+  /** The host's draft has matched `expectedDraft` at least once. */
   readonly observed: boolean;
 }
 
@@ -112,6 +141,11 @@ function hasModifier(event: ScriptTypeaheadKeyEvent): boolean {
   return event.shiftKey || event.metaKey || event.ctrlKey || event.altKey;
 }
 
+/**
+ * The `!` typeahead: suggests approved script actions while the caret is on
+ * a terminal-mode draft's first line, fills the composer on selection and
+ * keeps the picked script's invocation state beside the draft text.
+ */
 export function useScriptTypeahead({
   available,
   terminalMode,
@@ -134,6 +168,7 @@ export function useScriptTypeahead({
     projectId !== '' &&
     typeof worktreeId === 'string' &&
     worktreeId !== '';
+  // Load on the first `!` rather than with every composer.
   const [armed, setArmed] = useState(false);
   useEffect(() => {
     if (enabled && terminalMode && !armed) setArmed(true);
@@ -172,6 +207,8 @@ export function useScriptTypeahead({
   const query = terminalMode ? typeaheadQuery(draftText) : '';
   const [dismissedQuery, setDismissedQuery] = useState<string | null>(null);
   useEffect(() => {
+    // Editing starts a new query lifecycle, including returning to the text
+    // that was dismissed before the edit.
     setDismissedQuery(null);
   }, [query, terminalMode]);
 
@@ -192,6 +229,7 @@ export function useScriptTypeahead({
     dismissedQuery !== query &&
     rowCount > 0;
 
+  // The highlight belongs to one query; a new query starts on its first match.
   const [highlight, setHighlight] = useState<{
     readonly query: string;
     readonly index: number;

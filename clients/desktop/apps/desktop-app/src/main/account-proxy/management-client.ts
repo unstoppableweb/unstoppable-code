@@ -3,6 +3,14 @@ import {
   classifyFetchFailure,
   retryAtFromDelay,
 } from '@canopy/desktop-shared/node/lib/app-error-classification';
+// Minimal client for CLIProxyAPI's v8 management API. Every response carries
+// `X-CPA-VERSION`, which is how a non-proxy server and an outdated proxy are
+// told apart from a wrong key.
+//
+// The proxy blocks an address for 30 minutes after five wrong keys, and the
+// block also rejects the right key. Callers must therefore never retry a key
+// the server rejected; the service stops refreshing until the user enters a
+// new one.
 
 import {
   isSupportedAccountProxyVersion,
@@ -12,7 +20,7 @@ import type { AccountProxyErrorCode } from '@canopy/desktop-shared/types/account
 import {
   revealLocalAccountProxyKey,
   type LocalAccountProxyKey,
-} from '@canopy/core-runtime/node/account-proxy/local-launch-keys';
+} from './local-launch-keys';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -32,17 +40,27 @@ export interface AccountProxyManagementResponse {
   readonly body: unknown;
 }
 
+/**
+ * A server's management key, or the handle of the proxy on this device's
+ * current launch key.
+ */
 export type AccountProxyManagementKey = string | LocalAccountProxyKey;
 
 export interface AccountProxyManagementRequest {
   readonly baseUrl: string;
   readonly managementKey: AccountProxyManagementKey;
   readonly method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  /** Path under `/v8/management`, with its query string. */
   readonly path: string;
   readonly body?: unknown;
   readonly signal?: AbortSignal;
 }
 
+/**
+ * Reads at most {@link MAX_RESPONSE_BYTES}, counting bytes as they arrive, so
+ * a server that streams an endless body cannot fill the main process's
+ * memory. The read is cancelled as soon as it goes over.
+ */
 async function readBody(response: Response): Promise<string> {
   const declared = Number(response.headers.get('content-length'));
   if (Number.isFinite(declared) && declared > MAX_RESPONSE_BYTES) {
@@ -78,11 +96,15 @@ function parseJson(text: string): unknown {
 export async function requestAccountProxyManagement(
   request: AccountProxyManagementRequest,
 ): Promise<AccountProxyManagementResponse> {
+  // A cancelled caller sends nothing, so a key it no longer trusts is not
+  // offered to the server again.
   request.signal?.throwIfAborted();
   const managementKey =
     typeof request.managementKey === 'string'
       ? request.managementKey
       : revealLocalAccountProxyKey(request.managementKey);
+  // The launch this key belonged to has ended. A later proxy process would
+  // count it as a wrong key toward its block, so nothing is sent.
   if (managementKey === null) {
     throw new AccountProxyManagementError('unreachable');
   }
@@ -113,6 +135,8 @@ export async function requestAccountProxyManagement(
       new AccountProxyManagementError('unreachable'),
     );
   }
+  // Headers first: a server that is not a proxy, or one too old to speak
+  // this API, never gets its body read.
   const version = parseAccountProxyVersion(
     response.headers.get('x-cpa-version'),
   );
@@ -122,6 +146,8 @@ export async function requestAccountProxyManagement(
       ? new AccountProxyManagementError('too-old', version.raw)
       : new AccountProxyManagementError('not-proxy');
   }
+  // A rejection is classified from its status before the body is read, so a
+  // body that fails to arrive can never make it look retryable.
   if (response.status === 401) {
     await response.body?.cancel().catch(() => undefined);
     throw classifyError(

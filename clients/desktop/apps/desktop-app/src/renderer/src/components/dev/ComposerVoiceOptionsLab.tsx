@@ -19,10 +19,20 @@ import { ONE_LINE_COMPOSER_BOX_STYLE } from '@/components/chat/ComposerLayout';
 import { DictationComposerRow } from '@canopy/ui-shared/components';
 import { Surface } from '@canopy/ui-shared/components';
 
+/**
+ * Lab-only mock-ups of the composer while dictating, one per reference the
+ * design review collected. Levels are synthetic speech (bursts and pauses);
+ * nothing here touches the microphone.
+ */
+
+// One new bar every 120ms: with option A's 6px pitch the waveform drifts
+// left at about 50px a second, slow enough to read as speech, not noise.
 const SAMPLE_MS = 120;
 const HISTORY = 400;
+/** Below this a sample reads as silence and draws as a dot. */
 const SPEECH_FLOOR = 0.12;
 
+/** A fake speech envelope: words in bursts, with short and long pauses. */
 function useSpeechLevels(): number[] {
   const [levels, setLevels] = useState<number[]>(() =>
     Array.from({ length: HISTORY }, (): number => 0),
@@ -41,6 +51,8 @@ function useSpeechLevels(): number[] {
       const target = phase.talking
         ? 0.25 + Math.random() * 0.75
         : Math.random() * 0.06;
+      // Ease toward the new level, as a real meter's envelope does, so
+      // neighbouring bars rise and fall together instead of flickering.
       setLevels((previous) => {
         const last = previous[previous.length - 1] ?? 0;
         return [...previous.slice(1), last * 0.45 + target * 0.55];
@@ -51,6 +63,10 @@ function useSpeechLevels(): number[] {
   return levels;
 }
 
+/**
+ * A `readLevel` for the real recording row: synthetic speech in bursts and
+ * pauses, the same shape a microphone's peak reader returns.
+ */
 export function useFakeSpeechLevel(): () => number {
   const phaseRef = useRef({ talking: false, left: 8 });
   const [readLevel] = useState(() => (): number => {
@@ -79,6 +95,7 @@ function useElapsedSeconds(): number {
   return seconds;
 }
 
+/** How many bars of `pitch` px fit the element's width. */
 function useFittingCount(pitch: number): {
   ref: (node: HTMLDivElement | null) => void;
   count: number;
@@ -97,9 +114,15 @@ function useFittingCount(pitch: number): {
   return { ref: setNode, count };
 }
 
+/**
+ * Fills its slot edge to edge; the newest sample is on the right and history
+ * scrolls left. Silence draws as quiet dots, speech as rounded bars. Bars
+ * scale with `transform`, not their height, so the row never re-lays out.
+ */
 function Waveform({ density }: { density: 'regular' | 'fine' }): JSX.Element {
   const levels = useSpeechLevels();
   const regular = density === 'regular';
+  // Hairline bars: 1px wide, with a 3px (regular) or 2px (fine) pitch.
   const barWidth = 1;
   const gap = regular ? 2 : 1;
   const maxHeight = regular ? 20 : 16;
@@ -112,6 +135,7 @@ function Waveform({ density }: { density: 'regular' | 'fine' }): JSX.Element {
       className={`flex h-8 min-w-0 flex-1 items-center justify-end overflow-hidden ${
         regular ? 'gap-0.5' : 'gap-px'
       }`}
+      // Both ends fade out over 24px instead of cutting bars off.
       style={{
         maskImage:
           'linear-gradient(to right, transparent, black 24px, black calc(100% - 24px), transparent)',
@@ -119,10 +143,12 @@ function Waveform({ density }: { density: 'regular' | 'fine' }): JSX.Element {
     >
       {shown.map((level, index) => {
         const speaking = level >= SPEECH_FLOOR;
+        // Silence keeps a 2px dot so the line stays visible at 1px wide.
         const rest = 2 / maxHeight;
         const scale = speaking ? Math.max(rest, level) : rest;
         return (
           <svg
+            // Slots are positional: each shows whatever sample scrolled in.
             key={index}
             className={`shrink-0 transition-transform duration-100 motion-reduce:transition-none ${
               speaking ? 'fg-secondary' : 'fg-quaternary'
@@ -144,6 +170,7 @@ function Waveform({ density }: { density: 'regular' | 'fine' }): JSX.Element {
   );
 }
 
+/** Four bars that follow the voice: a compact "listening" signal. */
 function MiniMeter(): JSX.Element {
   const levels = useSpeechLevels().slice(-4);
   return (
@@ -165,6 +192,11 @@ function MiniMeter(): JSX.Element {
   );
 }
 
+/**
+ * The composer's 32px round controls, in the app's three recipes: the
+ * accent primary action (send), the subtle secondary (+), and the quiet
+ * ghost that only shows its surface on hover.
+ */
 function RoundButton({
   label,
   tone,
@@ -189,6 +221,7 @@ function RoundButton({
   );
 }
 
+/** The one-line capsule, every child centred on its 32px row. */
 function Capsule({ children }: { children: ReactNode }): JSX.Element {
   return (
     <div
@@ -234,6 +267,10 @@ function OptionA(): JSX.Element {
 const SAMPLE_TRANSCRIPT =
   'Hello. The upload test fails about one run in five, mostly on CI. Can you check the mock server timing and make the wait deterministic?';
 
+/**
+ * Words arrive the way dictation delivers them: a few at a time with short
+ * pauses, then the take starts over.
+ */
 function useStreamingTranscript(): string {
   const words = SAMPLE_TRANSCRIPT.split(' ');
   const [shown, setShown] = useState(0);
@@ -246,6 +283,12 @@ function useStreamingTranscript(): string {
   return words.slice(0, Math.min(shown, words.length)).join(' ');
 }
 
+/**
+ * A's controls in the full layout: the words land in the text area as they
+ * are recognised, and the recording row takes the toolbar's place under
+ * them. The text area holds two lines even while it is still short, so the
+ * box does not jump as the first words arrive.
+ */
 function OptionExpanded(): JSX.Element {
   const transcript = useStreamingTranscript();
   const readLevel = useFakeSpeechLevel();
@@ -256,6 +299,7 @@ function OptionExpanded(): JSX.Element {
       >
         {transcript || <span className="fg-tertiary">Start talking…</span>}
       </div>
+      {/* The composer's real recording row, with synthetic levels. */}
       <DictationComposerRow
         phase="listening"
         percent={null}
@@ -296,6 +340,7 @@ function OptionC(): JSX.Element {
         Listening…
       </span>
       <MiniMeter />
+      {/* Where the microphone was: the primary action is now to stop. */}
       <RoundButton label="Stop recording" tone="primary">
         <StopIcon size={16} />
       </RoundButton>

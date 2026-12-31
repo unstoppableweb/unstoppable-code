@@ -1,3 +1,8 @@
+// Turn-level thumbs up/down hosts (CAN-1521).
+//
+// Extracted out of `TurnGroupRenderer` so that file grows a handful of lines
+// rather than ~80. The control host owns the store read + rate dispatch; the
+// dialog host owns the thumbs-down detail step.
 import {
   useCallback,
   useState,
@@ -18,6 +23,11 @@ export interface TurnFeedbackTarget {
   chatId: string;
 }
 
+/**
+ * Reads only primitives out of the store (`rating`, `syncState`) so the
+ * `incremental-turn-groups` referential cache is not defeated by a fresh
+ * object identity on every store update.
+ */
 function useTurnFeedbackState(
   target: TurnFeedbackTarget,
   userMessageId: string,
@@ -43,6 +53,7 @@ export function TurnFeedbackControlHost({
 }: {
   target: TurnFeedbackTarget;
   userMessageId: string;
+  /** Called after a thumbs-down is recorded, to open the detail dialog. */
   onRequestDetail: () => void;
 }): JSX.Element {
   const { rating, syncState } = useTurnFeedbackState(target, userMessageId);
@@ -50,6 +61,8 @@ export function TurnFeedbackControlHost({
 
   const handleRate = useCallback(
     (next: TurnFeedbackRating | null): void => {
+      // The rating is recorded immediately and independently of the dialog,
+      // so skipping or dismissing the dialog can never undo it.
       void setTurnFeedback(userMessageId, next, target);
       if (next === 'down') {
         onRequestDetail();
@@ -92,6 +105,9 @@ export function TurnFeedbackDialogHost({
   const submitTurnFeedbackDetail = useChatStore(
     (s) => s.submitTurnFeedbackDetail,
   );
+  // The app-level bug-report modal has no global open mechanism (it is local
+  // state in `SidebarAccountMenu`), so the "send logs instead" link renders it
+  // here directly rather than introducing a cross-component event bus.
   const [appFeedbackOpen, setAppFeedbackOpen] = useState(false);
 
   if (appFeedbackOpen) {
@@ -112,6 +128,10 @@ export function TurnFeedbackDialogHost({
   );
 }
 
+/**
+ * Convenience wrapper pairing the control with its dialog, so the call site in
+ * `TurnGroupRenderer` is a single element.
+ */
 export function TurnFeedbackSlot({
   target,
   userMessageId,

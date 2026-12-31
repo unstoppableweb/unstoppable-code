@@ -36,8 +36,6 @@ const DEFAULT_OS_NOTIFICATIONS: OsNotificationPreferences = {
     pipeline: true,
     terminal: true,
     runComment: true,
-    botLogin: true,
-    botDecision: true,
     activation: true,
   },
   categorySounds: {
@@ -50,8 +48,6 @@ const DEFAULT_OS_NOTIFICATIONS: OsNotificationPreferences = {
     pipeline: 'Default',
     terminal: 'Default',
     runComment: 'Default',
-    botLogin: 'Default',
-    botDecision: 'Default',
     activation: 'Default',
   },
 };
@@ -68,8 +64,6 @@ const DEFAULT_IN_APP_NOTIFICATIONS: InAppNotificationPreferences = {
     pipeline: true,
     terminal: true,
     runComment: true,
-    botLogin: true,
-    botDecision: true,
     activation: true,
   },
 };
@@ -80,14 +74,14 @@ const DEFAULT_QUIET_HOURS: ActivationQuietHours = {
   endHour: 8,
 };
 
-export type NotificationKind =
-  | 'chats'
-  | 'git'
-  | 'runs'
-  | 'comments'
-  | 'botLogins'
-  | 'botDecisions';
+/**
+ * The kinds of events Settings lets a person choose, each a group of the
+ * stored notification categories. `activation` (journey nudges) is not a
+ * kind: the promotional section governs it.
+ */
+export type NotificationKind = 'chats' | 'git' | 'runs' | 'comments';
 
+/** Where a kind of event can notify, on this computer. */
 export type NotificationPlace = 'in-app' | 'os';
 
 export const NOTIFICATION_PLACES: readonly NotificationPlace[] = [
@@ -95,6 +89,11 @@ export const NOTIFICATION_PLACES: readonly NotificationPlace[] = [
   'os',
 ];
 
+/**
+ * A control whose save can fail on its own, named for the row that says so:
+ * a place's switch (the sound sits with "On this computer"), a kind's row,
+ * or one of the promotional section's settings.
+ */
 export type NotificationControl =
   | NotificationPlace
   | NotificationKind
@@ -102,6 +101,7 @@ export type NotificationControl =
   | 'quiet-hours'
   | 'close-to-tray';
 
+/** The stored categories each kind stands for. */
 export const NOTIFICATION_KIND_CATEGORIES: Readonly<
   Record<NotificationKind, readonly NotificationCategoryKey[]>
 > = {
@@ -109,10 +109,13 @@ export const NOTIFICATION_KIND_CATEGORIES: Readonly<
   git: ['gitCommit', 'gitPush', 'prCreate'],
   runs: ['script', 'hook', 'terminal', 'pipeline'],
   comments: ['runComment'],
-  botLogins: ['botLogin'],
-  botDecisions: ['botDecision'],
 };
 
+/**
+ * The places a kind notifies. A place counts as on when any of the kind's
+ * categories is on there, so a kind that was only partly on before the
+ * categories were grouped still shows as on.
+ */
 export function notificationKindPlaces(
   kind: NotificationKind,
   inApp: InAppNotificationPreferences,
@@ -125,6 +128,7 @@ export function notificationKindPlaces(
   });
 }
 
+/** `prefs` with `keys` set to `value`; the same object when none changes. */
 function withCategories<
   Prefs extends { readonly categories: NotificationCategoryMap },
 >(
@@ -138,20 +142,30 @@ function withCategories<
   return { ...prefs, categories };
 }
 
+/**
+ * Both notification preference objects, held together so a change to a kind
+ * (which can change both) lands in one update.
+ */
 interface NotificationSettingsState {
   readonly osPrefs: OsNotificationPreferences;
   readonly inAppPrefs: InAppNotificationPreferences;
 }
 
+/** A change to make; an object it leaves alone comes back as the same one. */
 type NotificationChange = (
   current: NotificationSettingsState,
 ) => NotificationSettingsState;
 
+/** A place a person turned on or off for a kind. */
 interface NotificationPlaceChange {
   readonly place: NotificationPlace;
   readonly enabled: boolean;
 }
 
+/**
+ * What a person changed in a kind's places: each place that is in only one
+ * of the selection their row showed and the selection they left it with.
+ */
 function notificationPlaceChanges(
   shown: readonly NotificationPlace[],
   chosen: readonly NotificationPlace[],
@@ -161,6 +175,12 @@ function notificationPlaceChanges(
   ).map((place) => ({ place, enabled: chosen.includes(place) }));
 }
 
+/**
+ * `current` with `changes` made to `kind`. A place without a change keeps its
+ * categories as they are. It can show as on with some of the kind's
+ * categories off (see {@link notificationKindPlaces}), and changing the other
+ * place must not turn those on.
+ */
 function withKindPlaceChanges(
   current: NotificationSettingsState,
   kind: NotificationKind,
@@ -184,6 +204,7 @@ function notificationSettingsOf(
   };
 }
 
+/** Whether two preference values hold the same data. */
 function sameData(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (typeof a !== 'object' || typeof b !== 'object') return false;
@@ -195,7 +216,12 @@ function sameData(a: unknown, b: unknown): boolean {
 }
 
 interface SavedNotificationChange {
+  /**
+   * What the host holds, by its own word: its answer to the save, or the
+   * read before it when nothing was saved or the answer holds no values.
+   */
   readonly stored: NotificationSettingsState;
+  /** The host holds the change. */
   readonly kept: boolean;
   readonly wroteOs: boolean;
   readonly wroteInApp: boolean;
@@ -203,6 +229,16 @@ interface SavedNotificationChange {
 
 let notificationSaves: Promise<unknown> = Promise.resolve();
 
+/**
+ * Applies `change` to the stored preferences, read again just before, and
+ * saves only the objects it changed. A save replaces a whole object, and a
+ * window's own copy can predate a save from another window, so writing that
+ * copy back would undo the other save. Changes run one at a time, so two
+ * quick ones never start from the same stored copy. The read and the save
+ * are still two calls: only a merge in main would also cover another
+ * window's save landing between them. Rejects when the read or the save
+ * does.
+ */
 function saveNotificationChange(
   change: NotificationChange,
   alsoSave: PreferencesSavePatch = {},
@@ -220,7 +256,10 @@ function saveNotificationChange(
     if (Object.keys(patch).length === 0) {
       return { stored: current, kept: true, wroteOs, wroteInApp };
     }
+    // One save for both places, so a kind never lands half-written.
     const answer = await window.api.savePreferences(patch);
+    // An answer marked unconfirmed holds stand-in defaults, never what is
+    // stored (`PreferencesSaveResult`).
     if (answer.__preferencesUnconfirmed === true) {
       return {
         stored: current,
@@ -230,13 +269,24 @@ function saveNotificationChange(
       };
     }
     const stored = notificationSettingsOf(answer);
+    // A host can answer a save and store none of it (a paired computer that
+    // drops what it does not know). Then the change would still change what
+    // it answered with.
     const kept = sameData(change(stored), stored);
     return { stored, kept, wroteOs, wroteInApp };
   });
+  // A failed save reaches its caller through `saved`; the next one still runs.
   notificationSaves = Promise.allSettled([saved]);
   return saved;
 }
 
+/**
+ * One setting main merges by key, saved whole from the value this window
+ * shows. A change shows at once. When its save fails and no later save of
+ * the setting has started, the setting shows the last value a load or a
+ * save confirmed. A later save was built on the value shown, so its own
+ * outcome decides.
+ */
 function useSavedSetting<Value>(
   initial: Value,
   patchOf: (value: Value) => PreferencesSavePatch,
@@ -244,6 +294,12 @@ function useSavedSetting<Value>(
   setSaveFailed: (control: NotificationControl, failed: boolean) => void,
 ): {
   readonly value: Value;
+  /**
+   * Call when a read of the preferences starts; give the answer the value it
+   * holds. The value is taken only when no save of the setting was under way
+   * at any time during the read: the answer may or may not hold such a save,
+   * whose own outcome decides what shows.
+   */
   readonly startRead: () => (stored: Value) => void;
   readonly save: (next: Value) => Promise<void>;
 } {
@@ -251,6 +307,7 @@ function useSavedSetting<Value>(
   const confirmed = useRef(initial);
   const savesStarted = useRef(0);
   const savesUnderWay = useRef(0);
+  // The value of the latest save while the row says it failed.
   const failedValue = useRef<{ readonly value: Value } | null>(null);
   const startRead = useCallback((): ((stored: Value) => void) => {
     const startedBefore = savesStarted.current;
@@ -259,6 +316,8 @@ function useSavedSetting<Value>(
       if (!quiet || savesStarted.current !== startedBefore) return;
       confirmed.current = stored;
       setValue(stored);
+      // A save can land with its answer lost. The host holds the value
+      // after all, so the row has nothing left to say.
       if (failedValue.current === null) return;
       if (!sameData(failedValue.current.value, stored)) return;
       failedValue.current = null;
@@ -296,16 +355,41 @@ const UNLOADED_NOTIFICATION_SETTINGS: NotificationSettingsState = {
 
 const NO_FAILED_SAVES: ReadonlySet<NotificationControl> = new Set();
 
+/**
+ * This computer's notification preferences and the handlers that save them.
+ * Shared by the local Notifications tab and the hosted Notifications page's
+ * device rows, which render the same rows from it. A handler's promise never
+ * rejects: a change that is not saved leaves the rows, and its control is in
+ * `failedSaves`.
+ */
 export interface NotificationSettingsController {
+  /** Preferences were read (or the read failed and defaults are shown). */
   loaded: boolean;
+  /**
+   * No read has worked and the latest failed: rows show defaults the user
+   * never chose, so the promotional, quiet-hours and close-to-tray controls
+   * are locked. A read that works on a later show of the page frees them. A
+   * read that fails after one worked changes nothing: the values that one
+   * gave stay, and stay usable.
+   */
   loadFailed: boolean;
   osPrefs: OsNotificationPreferences;
   inAppPrefs: InAppNotificationPreferences;
   closeToTray: boolean;
   quietHours: ActivationQuietHours;
   promoPrefs: PromotionalNotificationPreferences;
+  /**
+   * The promotional controls are hidden while the journey is dark: a live
+   * toggle for notifications that cannot fire is a silently-lying control.
+   */
   activationJourneyEnabled: boolean;
+  /** Close-to-tray applies only on Windows. */
   isWindows: boolean;
+  /**
+   * The controls whose latest change was not saved. Each shows the last
+   * value the host gave this window again; its row says so until a change
+   * of it is saved.
+   */
   failedSaves: ReadonlySet<NotificationControl>;
   persistQuietHours: (next: ActivationQuietHours) => Promise<void>;
   persistPromotional: (
@@ -317,20 +401,35 @@ export interface NotificationSettingsController {
     value: OsNotificationTopLevelSound,
   ) => Promise<void>;
   handleInAppEnabledToggle: (nextValue: boolean) => Promise<void>;
+  /**
+   * Saves the places a person chose for a kind, given the whole selection
+   * their row now has. Only a place they turned on or off is saved: every
+   * category of the kind turns on in a place they added and off in a place
+   * they removed. Any other place keeps its categories as stored, also when
+   * another window changed it after this row was drawn.
+   */
   handleKindPlacesChange: (
     kind: NotificationKind,
     places: readonly NotificationPlace[],
   ) => Promise<void>;
+  /**
+   * On turns every category of the kind on in every place; off turns them
+   * all off.
+   */
   handleKindToggle: (kind: NotificationKind, next: boolean) => Promise<void>;
 }
 
+/** Load this computer's notification preferences and expose their handlers. */
 export function useNotificationSettings(): NotificationSettingsController {
   const [prefs, setPrefs] = useState(UNLOADED_NOTIFICATION_SETTINGS);
   const { osPrefs, inAppPrefs } = prefs;
+  // The last values the host gave this window (a load, a save's answer), and
+  // the changes still being saved, in the order they were made.
   const confirmed = useRef(UNLOADED_NOTIFICATION_SETTINGS);
   const unsavedChanges = useRef<readonly NotificationChange[]>([]);
   const changesStarted = useRef(0);
   const [failedSaves, setFailedSaves] = useState(NO_FAILED_SAVES);
+  // The change of each kind or place row that says its save failed.
   const failedChanges = useRef(
     new Map<NotificationControl, NotificationChange>(),
   );
@@ -352,6 +451,8 @@ export function useNotificationSettings(): NotificationSettingsController {
     [],
   );
 
+  // Takes values the host gave this window. A save can land with its answer
+  // lost: a row whose failed change they hold after all stops saying so.
   const confirmStored = useCallback(
     (stored: NotificationSettingsState): void => {
       confirmed.current = stored;
@@ -397,8 +498,14 @@ export function useNotificationSettings(): NotificationSettingsController {
 
   const isWindows = window.platform === 'win32';
 
+  // Reads the preferences each time the page shows: a kept Settings page
+  // stops its effects while hidden and keeps its state.
   useEffect(() => {
+    // Off once the page hides, so a read that answers then applies nothing,
+    // and only the read of the current show is ever applied.
     let shown = true;
+    // Like the three settings below, the kinds and places take the answer
+    // only when no change of them was being saved during the read.
     const changesBefore = changesStarted.current;
     const quiet = unsavedChanges.current.length === 0;
     const confirmCloseToTray = startCloseToTrayRead();
@@ -426,6 +533,8 @@ export function useNotificationSettings(): NotificationSettingsController {
       .catch((cause: unknown) => {
         reportClientAppError(cause);
         if (!shown) return;
+        // The rows keep what they show: the defaults before any read, or
+        // the values an earlier read gave, which stay usable.
         setLoad((was) => (was === 'read' ? was : 'failed'));
       });
     return (): void => {
@@ -438,6 +547,9 @@ export function useNotificationSettings(): NotificationSettingsController {
     startPromoPrefsRead,
   ]);
 
+  // The rows show the confirmed values with every unsaved change on top. So
+  // a change that fails leaves the rows on its own, and one made after it,
+  // still waiting its turn to be saved, stays.
   function showUnsavedChanges(): void {
     setPrefs(
       unsavedChanges.current.reduce(
@@ -447,6 +559,12 @@ export function useNotificationSettings(): NotificationSettingsController {
     );
   }
 
+  /**
+   * Shows the change at once, then saves it over what is stored by then.
+   * Answers whether the host answered the save. A change that is not saved
+   * (the read or the save failed, or the host kept something else) leaves
+   * the rows, and `control` joins `failedSaves`.
+   */
   async function persistChange(
     control: NotificationControl,
     change: NotificationChange,
@@ -478,14 +596,25 @@ export function useNotificationSettings(): NotificationSettingsController {
     return true;
   }
 
+  // Send a partial patch and let main own the merge, matching every other
+  // handler here. Reading the whole object first and writing it back
+  // clobbers any preference saved between the read and the write -- easy to
+  // hit by clicking the quiet-hours selects quickly, or from another tab.
   async function persistQuietHours(next: ActivationQuietHours): Promise<void> {
+    // Same rule as `persistPromotional`: after a failed load these show
+    // defaults the user never chose (quiet hours default ON), so a write
+    // would persist a default as their choice.
     if (loadFailed) return;
     await saveQuietHours(next);
   }
 
+  // Toggling the master never rewrites the children: their stored values are
+  // the user's own choices, so switching the master back on restores them.
   async function persistPromotional(
     patch: Partial<PromotionalNotificationPreferences>,
   ): Promise<void> {
+    // A failed load shows defaults the user never chose; writing a patch over
+    // them could silently re-enable a category they had turned off.
     if (loadFailed) return;
     const next: PromotionalNotificationPreferences = {
       ...promoPrefs,
@@ -501,6 +630,8 @@ export function useNotificationSettings(): NotificationSettingsController {
 
   async function handleMasterToggle(nextEnabled: boolean): Promise<void> {
     cancelOsNotificationOfferOptIn();
+    // An explicit master-toggle choice answers the one-time notification
+    // offer. Main keeps the first stamp, so an existing answer is preserved.
     const answered = await persistChange(
       'os',
       (current) => ({
@@ -520,6 +651,11 @@ export function useNotificationSettings(): NotificationSettingsController {
       osPrefs: {
         ...current.osPrefs,
         defaultSound: value,
+        // One sound for every notification. A host on this release already
+        // keeps every kind on "Default"; a paired computer on an older one
+        // may still hold a sound per kind, which it plays ahead of this one
+        // and which this page has no control for. Choosing the sound sets
+        // them to follow it, so "None" is silent there too.
         categorySounds: DEFAULT_OS_NOTIFICATIONS.categorySounds,
       },
     }));
@@ -536,6 +672,8 @@ export function useNotificationSettings(): NotificationSettingsController {
     kind: NotificationKind,
     places: readonly NotificationPlace[],
   ): Promise<void> {
+    // Read against what this window showed, not what is stored by now: a
+    // place another window changed since is not something the person chose.
     const changes = notificationPlaceChanges(
       notificationKindPlaces(kind, inAppPrefs, osPrefs),
       places,

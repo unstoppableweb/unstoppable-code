@@ -15,16 +15,24 @@ import type {
 
 const PROJECTS_NOUN = WORKSPACE_LABEL_PLURAL.toLowerCase();
 
+/** The scope a new account may go to, while the host can read it. */
 export interface McpSignInPlacementScope {
+  /** `Personal` or the organization's name. */
   readonly scopeLabel: string;
+  /** The account all projects use now, when there is one. */
   readonly holderName: string | null;
 }
 
+/** The choice beside a sign-in, with the person's pick. */
 export interface McpSignInPlacementOffer extends McpSignInPlacementScope {
   readonly choice: Choice;
   readonly onChoice: (choice: Choice) => void;
 }
 
+/**
+ * "All projects in <scope>" or "Specific projects" for an account being
+ * signed in to (CAN-8552), beside Connect and in Add another account.
+ */
 export function McpSignInPlacementPicker({
   offer,
   disabled = false,
@@ -127,6 +135,7 @@ function outcomeText(
   }
 }
 
+/** What a sign-in's "All projects" choice came to, until dismissed. */
 export function McpSignInPlacementNotice({
   outcome,
   scopeLabel,

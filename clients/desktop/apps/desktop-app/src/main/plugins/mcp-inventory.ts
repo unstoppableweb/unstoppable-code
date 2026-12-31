@@ -16,11 +16,8 @@ import {
 } from '../mcp/account-routing';
 import {
   deviceIndexOnce,
-  readMcpServerViewFromDaemon,
   type McpDeviceIndex,
-  type McpServerViewRead,
 } from '../lib/daemon-mcp-server-route';
-import { hasSecretValue } from '@canopy/execution-engine/types/stored-secrets';
 import {
   CURATED_PLUGIN_MCP_AMBIGUOUS,
   CURATED_PLUGIN_MCP_LIST_UNAVAILABLE,
@@ -62,23 +59,21 @@ import type {
   DetectedMcpServerInfo,
   ListDetectedMcpServersResponse,
   McpServerAuthStatus,
-  McpServerConfigData,
   McpServerFile,
   McpServerRef,
 } from '@canopy/execution-engine/types/mcp-servers';
 import { normalizeMcpServerFile } from '@canopy/execution-engine/types/mcp-servers';
-import {
-  accountMcpAccountName,
-  readMcpServerVaultSlots,
-} from '@canopy/protocol/mcp-servers';
-import { mcpServerConfigHasAuthToken } from '@canopy/core-runtime/node/catalog/mcp-server-security';
+import { accountMcpAccountName } from '@canopy/protocol/mcp-servers';
 import type {
   MarketplaceInfo,
   PluginInfo,
 } from '@canopy/execution-engine/types/plugins';
 import { probeMcpHttpOAuthRequirement } from '../mcp/oauth-probe';
-import { standaloneMcpOAuthProbeCacheLookup } from '../mcp/oauth-probe-inputs';
-import { readMcpOAuthAuthStatusForDefinition } from '../mcp/oauth-facts-cache';
+import {
+  pluginMcpOAuthProbeInputs,
+  standaloneMcpOAuthProbeInputs,
+} from '../mcp/oauth-probe-inputs';
+import { getMcpOAuthAuthStatusForDefinition } from '../mcp/oauth-token-store';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { loadMarketplaces } from './plugin-service';
 import {
@@ -90,13 +85,13 @@ import {
   buildPluginHttpMcpServerForAuth,
   hasPluginManagedAuth,
   hasPluginOAuthLikeMetadata,
-  pluginMcpOAuthProbeInputs,
   type PluginMcpAuthIdentity,
-} from '@canopy/core-runtime/node/mcp-oauth/plugin-server';
+} from './plugin-mcp-auth';
 
 interface StandaloneInventoryRef extends McpServerRef {
   source: 'standalone' | 'collection' | 'bundle';
   collectionId?: string;
+  /** @deprecated Legacy Collection id alias. */
   bundleId?: string;
 }
 
@@ -108,12 +103,10 @@ async function probeMcpHttpOAuthRequirementForInventory(
   mcpUrl: string,
   headers: Record<string, string>,
   context: Record<string, string>,
-  cacheKey?: string,
 ): Promise<McpHttpOAuthProbeResult | null> {
   try {
     return await probeMcpHttpOAuthRequirement(mcpUrl, headers, undefined, {
       cacheOnly: true,
-      ...(cacheKey === undefined ? {} : { cacheKey }),
     });
   } catch (error) {
     // eslint-disable-next-line no-console
@@ -132,6 +125,12 @@ type InventoryCollectionReader = (
   collectionId: string,
 ) => Promise<CollectionConfigFile['collection'] | null>;
 
+/**
+ * Reads each Collection from the daemon, which owns <data>/collections and
+ * converts a legacy bundle itself (CAN-10233), at most once per reader: one
+ * refresh shares it between its routing probe and its inventory. A missing or
+ * unreadable config is null; a store outage throws.
+ */
 export function createInventoryCollectionReader(): InventoryCollectionReader {
   const reads = new Map<
     string,
@@ -140,8 +139,8 @@ export function createInventoryCollectionReader(): InventoryCollectionReader {
   return (collectionId) => {
     let read = reads.get(collectionId);
     if (read === undefined) {
-      read = readCollectionForBackgroundInventory(collectionId).then((result) =>
-        result.status === 'found' ? result.file.collection : null,
+      read = readCollectionForBackgroundInventory(collectionId).then(
+        (result) => (result.status === 'found' ? result.file.collection : null),
       );
       reads.set(collectionId, read);
     }
@@ -149,6 +148,7 @@ export function createInventoryCollectionReader(): InventoryCollectionReader {
   };
 }
 
+/** The selected Collections, in order, read concurrently. */
 async function readCollectionsForInventory(
   collectionIds: readonly string[],
   readCollection: InventoryCollectionReader,
@@ -191,6 +191,8 @@ async function buildAccountEntry(
     type: 'http',
     serverId: connection.serverKey,
     configId: connection.configId,
+    // The account's own name, so rows for several accounts of one server
+    // say which account each acts as.
     configName: accountMcpAccountName(connection),
     collectionId: ref.collectionId,
     bundleId: ref.bundleId,
@@ -199,7 +201,6 @@ async function buildAccountEntry(
     authHandler: 'account',
     httpAuthHandler: 'account',
     accountConnectionId: connection.id,
-    standaloneAccountFallback: true,
     ...(connection.kind === 'CURATED'
       ? { curatedKey: connection.serverKey }
       : {}),
@@ -212,33 +213,6 @@ async function buildAccountEntry(
   };
 }
 
-type McpServerViews = (serverId: string) => Promise<McpServerViewRead>;
-
-function serverViewsOnce(): McpServerViews {
-  const reads = new Map<string, Promise<McpServerViewRead>>();
-  return (serverId) => {
-    const cached = reads.get(serverId);
-    if (cached !== undefined) return cached;
-    const read = readMcpServerViewFromDaemon(serverId);
-    reads.set(serverId, read);
-    return read;
-  };
-}
-
-async function standaloneConfigHasAuthToken(
-  serverId: string,
-  config: Pick<McpServerConfigData, 'id' | 'authToken'>,
-  serverViews: McpServerViews,
-): Promise<boolean> {
-  if (config.authToken === undefined) return false;
-  if (config.authToken.length > 0) return true;
-  const read = await serverViews(serverId);
-  if (read.kind !== 'found') return false;
-  return hasSecretValue(
-    read.file.server.configs.find((entry) => entry.id === config.id)?.authToken,
-  );
-}
-
 async function buildStandaloneEntry(
   ref: StandaloneInventoryRef,
   selections: ChatTabPluginSelections,
@@ -246,7 +220,6 @@ async function buildStandaloneEntry(
   warnings: string[],
   accountConnections: () => Promise<AccountMcpConnection[] | null>,
   deviceIndex: McpDeviceIndex,
-  serverViews: McpServerViews,
 ): Promise<DetectedMcpServerInfo | null> {
   const accountOnly =
     legacyAccountMcpConnectionId(ref.serverId) !== undefined ||
@@ -377,10 +350,7 @@ async function buildStandaloneEntry(
     };
   }
 
-  if (
-    definition.type === 'http' &&
-    (await standaloneConfigHasAuthToken(definition.id, config, serverViews))
-  ) {
+  if (definition.type === 'http' && config.authToken) {
     return {
       ...withHandler,
       authStatus: 'connected',
@@ -388,20 +358,19 @@ async function buildStandaloneEntry(
     };
   }
 
-  const probeLookup = standaloneMcpOAuthProbeCacheLookup(definition, config);
-  const probe = probeLookup
+  const probeInputs = standaloneMcpOAuthProbeInputs(definition, config);
+  const probe = probeInputs
     ? await probeMcpHttpOAuthRequirementForInventory(
-        probeLookup.url,
-        {},
+        probeInputs.url,
+        probeInputs.headers,
         {
           source: ref.source,
           serverId: definition.id,
           configId: config.id,
         },
-        probeLookup.cacheKey,
       )
     : null;
-  const auth = await readMcpOAuthAuthStatusForDefinition(definition, config);
+  const auth = await getMcpOAuthAuthStatusForDefinition(definition, config);
   const requiresOAuth =
     definition.oauth ||
     probe?.requiresOAuth === true ||
@@ -429,15 +398,22 @@ async function buildStandaloneEntry(
   return {
     ...withHandler,
     authStatusLabel: probe?.requirement === 'none' ? 'No auth' : 'Not checked',
-    ...(probeLookup && config.enabled && probe?.requirement !== 'none'
+    ...(probeInputs && config.enabled && probe?.requirement !== 'none'
       ? { canConnect: true, connectLabel: 'Connect' as const }
       : {}),
   };
 }
 
+/** The label an unbound curated member shows until its connection exists. */
 export const CURATED_PLUGIN_MCP_CONNECT_LABEL =
   'Connect from the MCP Servers card';
 
+/**
+ * Project a curated plugin member by the connection the resolver binds it to
+ * (REG-3033): the connected account connection for its key, else the device
+ * server carrying that key, else an unbound row that points at the card. A
+ * desktop-only key (REG-3035) skips the account lookup, as the resolver does.
+ */
 async function buildCuratedPluginEntry(args: {
   base: DetectedMcpServerInfo;
   curatedKey: string;
@@ -449,7 +425,6 @@ async function buildCuratedPluginEntry(args: {
   accountConnections: () => Promise<AccountMcpConnection[] | null>;
   desktopOnlyKeys: () => Promise<ReadonlySet<string>>;
   deviceIndex: McpDeviceIndex;
-  serverViews: McpServerViews;
 }): Promise<DetectedMcpServerInfo> {
   const { base, curatedKey } = args;
   const unbound: DetectedMcpServerInfo = {
@@ -469,6 +444,9 @@ async function buildCuratedPluginEntry(args: {
     accountMcpConnectionsAvailable() &&
     !(await args.desktopOnlyKeys()).has(curatedKey)
   ) {
+    // The same rule as the resolver: the lookup must succeed before a device
+    // server is considered; an unreadable list or an ambiguous key stays
+    // unbound and points at the card.
     const connections = await args.accountConnections();
     if (connections === null) {
       args.warnings.push(
@@ -487,6 +465,8 @@ async function buildCuratedPluginEntry(args: {
     }
     if (lookup.kind === 'connection') {
       const { connection } = lookup;
+      // The same rule as the resolver: a connection that exists but is not
+      // usable fails closed and never falls through to a device server.
       const turnedOff = connection.enabled === false;
       const connected = connection.status === 'CONNECTED' && !turnedOff;
       return {
@@ -522,7 +502,6 @@ async function buildCuratedPluginEntry(args: {
       args.warnings,
       args.accountConnections,
       args.deviceIndex,
-      args.serverViews,
     );
     if (deviceEntry) {
       return {
@@ -542,6 +521,18 @@ async function buildCuratedPluginEntry(args: {
   return unbound;
 }
 
+/**
+ * Project a third-party plugin member at a catalog connector's endpoint
+ * (`connectorPluginMcpMember`) by the resolver's own choice
+ * (`connectorPluginMcpAccountChoice`). With no account of the connector
+ * picked it answers `undefined`, and the member shows its own sign-in. Bound
+ * to the pick it answers `null`: the picked account's own row is the one
+ * server the session loads, so the plugin adds no second row. When the pick
+ * can't be honored the row is unbound and names no account, leaving the
+ * pick's own row the one place to sign it in or turn it back on. No row names a `curatedKey`: the pick is
+ * the selection's own direct ref, which the Send as choice and a scheduled
+ * run's account check already read.
+ */
 async function buildConnectorPluginEntry(args: {
   base: DetectedMcpServerInfo;
   member: ConnectorPluginMcpMember;
@@ -566,6 +557,8 @@ async function buildConnectorPluginEntry(args: {
   if (choice.kind === 'bind') return null;
   const label = `${args.base.pluginName ?? ''}/${args.base.pluginServerName ?? args.base.serverName}`;
   args.warnings.push(`Account MCP server "${label}" skipped: ${choice.reason}`);
+  // One recovery row per account: the pick's own row signs it in or turns
+  // it back on, so the plugin's row names no account.
   return {
     ...args.base,
     authHandler: args.handler,
@@ -592,7 +585,6 @@ async function buildPluginEntry(
   desktopOnlyKeys: () => Promise<ReadonlySet<string>>,
   catalogServers: () => Promise<readonly CuratedMcpServerEntry[] | null>,
   deviceIndex: McpDeviceIndex,
-  serverViews: McpServerViews,
   provider?: 'claude' | 'codex',
 ): Promise<DetectedMcpServerInfo | null> {
   const url = readString(rawValue, 'url');
@@ -655,9 +647,10 @@ async function buildPluginEntry(
       accountConnections,
       desktopOnlyKeys,
       deviceIndex,
-      serverViews,
     });
   }
+  // The same rule as the resolver: a third-party member whose URL names a
+  // catalog connector shows as the account the selection picks for it.
   if (source !== 'override') {
     const member = connectorPluginMcpMember(
       marketplaceId,
@@ -766,7 +759,7 @@ async function buildPluginEntry(
     : null;
   const auth =
     authProbeServer && (!authManaged || oauthLike)
-      ? await readMcpOAuthAuthStatusForDefinition(
+      ? await getMcpOAuthAuthStatusForDefinition(
           authProbeServer.definition,
           authProbeServer.config,
         )
@@ -833,7 +826,6 @@ async function buildPluginEntries(
   desktopOnlyKeys: () => Promise<ReadonlySet<string>>,
   catalogServers: () => Promise<readonly CuratedMcpServerEntry[] | null>,
   deviceIndex: McpDeviceIndex,
-  serverViews: McpServerViews,
   provider?: 'claude' | 'codex',
   primaryPluginPath?: string | null,
 ): Promise<DetectedMcpServerInfo[]> {
@@ -864,7 +856,6 @@ async function buildPluginEntries(
           desktopOnlyKeys,
           catalogServers,
           deviceIndex,
-          serverViews,
           provider,
         ),
     ),
@@ -928,8 +919,7 @@ export async function overlayDetectedStandaloneOAuthState(
         !entry.serverId ||
         !entry.configId ||
         entry.httpAuthHandler === 'provider' ||
-        entry.httpAuthHandler === 'account' ||
-        entry.authStatus === 'connected'
+        entry.httpAuthHandler === 'account'
       ) {
         return entry;
       }
@@ -944,31 +934,21 @@ export async function overlayDetectedStandaloneOAuthState(
       const config = file.server.configs.find(
         (candidate) => candidate.id === entry.configId,
       );
-      const vaultSlots = readMcpServerVaultSlots(raw);
-      if (!config || mcpServerConfigHasAuthToken(config, vaultSlots))
-        return entry;
+      if (!config || config.authToken) return entry;
       const definition = file.server.definition;
-      const probeLookup = standaloneMcpOAuthProbeCacheLookup(
-        definition,
-        config,
-        vaultSlots,
-      );
-      const probe = probeLookup
+      const probeInputs = standaloneMcpOAuthProbeInputs(definition, config);
+      const probe = probeInputs
         ? await probeMcpHttpOAuthRequirementForInventory(
-            probeLookup.url,
-            {},
+            probeInputs.url,
+            probeInputs.headers,
             {
               source: entry.source,
               serverId: definition.id,
               configId: config.id,
             },
-            probeLookup.cacheKey,
           )
         : null;
-      const auth = await readMcpOAuthAuthStatusForDefinition(
-        definition,
-        config,
-      );
+      const auth = await getMcpOAuthAuthStatusForDefinition(definition, config);
       const requiresOAuth =
         Boolean(definition.oauth) ||
         probe?.requiresOAuth === true ||
@@ -1009,9 +989,9 @@ export async function overlayDetectedStandaloneOAuthState(
         authStatusLabel:
           probe?.requirement === 'none' ? 'No auth' : 'Not checked',
         canConnect: Boolean(
-          probeLookup && config.enabled && probe?.requirement !== 'none',
+          probeInputs && config.enabled && probe?.requirement !== 'none',
         ),
-        ...(probeLookup && config.enabled && probe?.requirement !== 'none'
+        ...(probeInputs && config.enabled && probe?.requirement !== 'none'
           ? { connectLabel: 'Connect' as const }
           : {}),
       };
@@ -1040,8 +1020,8 @@ export async function listDetectedMcpServersForSelections(
   const loadCatalogServers = (): Promise<
     readonly CuratedMcpServerEntry[] | null
   > => (catalogServers ??= readCachedCuratedMcpServerEntries());
+  // One device index read for the whole list (CAN-10371).
   const deviceIndex = deviceIndexOnce();
-  const serverViews = serverViewsOnce();
   const preferences = await readPreferencesFile();
   const defaultHandler = preferences.mcpHttpAuthDefaultHandler;
   const standaloneRefs = new Map<string, StandaloneInventoryRef>();
@@ -1051,6 +1031,9 @@ export async function listDetectedMcpServersForSelections(
   >();
 
   for (const ref of selections.mcpServerRefs ?? []) {
+    // A project's shared connection (CAN-6246) binds through its claim and
+    // the hosted proxy, never the person's own sign-ins, so it has no row
+    // here; the card lists it from the organization layer.
     if (ref.owner?.type === 'organization') continue;
     standaloneRefs.set(`${ref.serverId}:${ref.configId}`, {
       ...ref,
@@ -1101,24 +1084,25 @@ export async function listDetectedMcpServersForSelections(
       warnings,
       loadAccountConnections,
       deviceIndex,
-      serverViews,
     );
     if (entry) {
       servers.push(entry);
     }
   }
 
+  // Marketplace discovery can initialize provider runtimes when the cache is
+  // cold. Standalone-only inventories do not consume that catalog, so return
+  // before doing unrelated work that can delay the Activity panel indefinitely.
   if (pluginRefs.size === 0) {
     return { servers, warnings };
   }
 
   const cacheResult = await loadMarketplaces();
-  const marketplaceInventory = cacheResult.success
-    ? cacheResult.data
-    : undefined;
-  const marketplaces = marketplaceInventory?.marketplaces ?? [];
+  const marketplaces =
+    cacheResult.success && cacheResult.data
+      ? cacheResult.data.marketplaces
+      : [];
   const seenPluginServers = new Set<string>();
-  let unresolvedPlugin = false;
   for (const ref of Array.from(pluginRefs.values())) {
     const found = findMarketplacePlugin(
       marketplaces,
@@ -1142,10 +1126,7 @@ export async function listDetectedMcpServersForSelections(
         false,
         provider,
       );
-      if (!pluginPath) {
-        unresolvedPlugin = true;
-        continue;
-      }
+      if (!pluginPath) continue;
       const primaryPath = await resolvePluginAuthPrimaryPath(
         found.plugin,
         found.marketplace,
@@ -1163,7 +1144,6 @@ export async function listDetectedMcpServersForSelections(
         loadDesktopOnlyKeys,
         loadCatalogServers,
         deviceIndex,
-        serverViews,
         provider,
         primaryPath,
       )) {
@@ -1174,11 +1154,5 @@ export async function listDetectedMcpServersForSelections(
     }
   }
 
-  return {
-    servers,
-    warnings,
-    ...(!marketplaceInventory || unresolvedPlugin
-      ? { discoveryIncomplete: true }
-      : {}),
-  };
+  return { servers, warnings };
 }

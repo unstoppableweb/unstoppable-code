@@ -15,6 +15,7 @@ import { HeaderActionButton } from './HeaderActionButton';
 import { FindBar } from './FindBar';
 import { ErrorBanner } from '../primitives/StatusBlocks';
 
+/** Which focused surface the floating find bar searches. */
 export type FindSurfaceMode =
   | 'chat'
   | 'browser'
@@ -23,6 +24,7 @@ export type FindSurfaceMode =
   | 'diagram'
   | 'terminal';
 
+/** Exact input placeholder per mode (CAN-3048). */
 export const FIND_SURFACE_PLACEHOLDERS: Readonly<
   Record<FindSurfaceMode, string>
 > = {
@@ -43,6 +45,7 @@ const MODE_LABELS: Readonly<Record<FindSurfaceMode, string>> = {
   terminal: 'Search terminal',
 };
 
+/** Noun for one surface of a mode, for the numbered toggles' tooltips. */
 const SCOPE_LABELS: Readonly<Record<FindSurfaceMode, string>> = {
   chat: 'Chat',
   browser: 'Browser tab',
@@ -75,6 +78,7 @@ export interface FindInSurfaceBarError {
   onRetry?: () => void;
 }
 
+/** One searchable surface of a mode, for the mode's scope menu. */
 export interface FindScopeOption {
   key: string;
   title: string;
@@ -82,8 +86,17 @@ export interface FindScopeOption {
 
 export interface FindInSurfaceBarProps {
   mode: FindSurfaceMode;
+  /**
+   * Modes that currently have a searchable surface. The mode row hides when
+   * there is one mode with at most one surface.
+   */
   availableModes: readonly FindSurfaceMode[];
+  /**
+   * The surfaces of each mode. A mode with two or more (two browser panels)
+   * renders one numbered toggle per surface instead of a single icon.
+   */
   scopes?: Partial<Record<FindSurfaceMode, readonly FindScopeOption[]>>;
+  /** Key of the surface the bar is searching, for the scope menu's check. */
   activeScopeKey?: string;
   onModeChange: (mode: FindSurfaceMode, scopeKey?: string) => void;
   query: string;
@@ -95,10 +108,22 @@ export interface FindInSurfaceBarProps {
   onPrevious: () => void;
   onClose: () => void;
   inputRef: RefObject<HTMLInputElement | null>;
+  /** Bumped by the host to refocus the input on a repeated shortcut. */
   focusNonce: number;
+  /** Document body to render into; defaults to `document.body`. */
   portalContainer?: HTMLElement;
 }
 
+/**
+ * Floating, non-modal find surface for the focused chat, browser tab,
+ * previewed file, plan document, diagram, or terminal. It does not trap
+ * focus; Escape inside it closes it.
+ */
+/**
+ * One toggle per surface of a mode with several (two Browser panels): the
+ * mode's icon with its ordinal, so identical icons read as a numbered set,
+ * and a tooltip naming the target ("Browser tab 2: docs page").
+ */
 function ScopeToggle({
   mode,
   index,
@@ -113,6 +138,11 @@ function ScopeToggle({
   onPick: (scopeKey: string) => void;
 }): JSX.Element {
   const labelId = useId();
+  // Chat, plan, and terminal titles are user-authored (a plan diagram's
+  // title carries its plan's; a terminal can be renamed). Session replay
+  // masks text but records attributes, so such a toggle takes its name from
+  // a hidden, masked label instead of an `aria-label` (as its tooltip masks
+  // the title text).
   const masked =
     mode === 'chat' ||
     mode === 'plan' ||
@@ -184,6 +214,8 @@ export function FindInSurfaceBar({
     modes.length > 1 || modes.some((entry) => scopesFor(entry).length > 1);
   const placeholder = FIND_SURFACE_PLACEHOLDERS[mode];
 
+  // The shared window sheet: fixed, centred under the window's top edge,
+  // portaled, on the menu surface. It never takes focus from the field.
   return (
     <PaneSheet
       placement="window-top"
@@ -193,7 +225,10 @@ export function FindInSurfaceBar({
       aria-label={placeholder}
       data-testid="surface-find-bar"
       data-find-mode={mode}
+      // Browser mode searches the live page; never swap it for a still frame.
       data-canopy-browser-native-overlay="false"
+      // The input's FindBar already closes on Escape (and prevents the
+      // default); this catches Escape from the mode, step, and close buttons.
       onKeyDown={(event): void => {
         if (event.key === 'Escape' && !event.defaultPrevented) {
           event.preventDefault();

@@ -1,3 +1,4 @@
+// Hosted by core-runtime so the daemon broker accepts the same requests (CAN-6997).
 export {
   CLAUDE_BROKER_ALLOWED_PATHS,
   CLAUDE_BROKER_ALLOWED_QUERIES,

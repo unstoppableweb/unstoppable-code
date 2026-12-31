@@ -10,6 +10,7 @@ import { DelegationCard } from './cloud-chats-card';
 
 const noop = (): void => undefined;
 
+/** The Helper agents card with the default limits, measured into bars. */
 export function DelegationSettingsSkeleton(): JSX.Element {
   return (
     <Skeleton
@@ -30,7 +31,9 @@ export function DelegationSettingsSkeleton(): JSX.Element {
   );
 }
 
+/** `/account/delegation` while its route loads: the page's one card. */
 export function DelegationPageSkeleton(): JSX.Element {
+  // The page's own wrapper (`DelegationPage`).
   return (
     <div className="flex flex-col gap-6">
       <DelegationSettingsSkeleton />

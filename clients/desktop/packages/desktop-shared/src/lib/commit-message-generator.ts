@@ -36,16 +36,24 @@ export type StructuredHelperRunner = <T>(
 
 export interface GenerateCommitMessageOptions {
   waitForQuotaRecovery?: TransientAgentRetryOptions<unknown>['waitForQuotaRecovery'];
+  /**
+   * Decides whether a failed attempt gets its second try. Defaults to always
+   * retrying. A caller with other models to fall back to can decline, so a
+   * usage limit moves on instead of hitting the same exhausted lane twice.
+   */
   shouldRetryAfterError?: (error: unknown) => boolean;
   repoPath: string;
   branchName: string;
   diff: string;
   model: string;
   claudeEnvOverride?: Record<string, string>;
+  /** AI Credits nested Codex provider config (routed Codex helper path). */
   codexConfigOverride?: CodexConfig;
+  /** AI Credits gateway bearer-token env (routed Codex helper path). */
   thinkingLevel?: ThinkingLevel;
   modelConfig?: AgentModelConfig;
   workspaceId?: string;
+  /** Resolved opt-in local memory preference (CAN-1969). */
   localMemoryEnabled: boolean;
   instructions: string;
   instructionMode: PrInstructionMode;
@@ -64,6 +72,10 @@ export interface GeneratedCommitMessage {
   message: string;
   usage: HelperUsage;
   source: 'model' | 'fallback';
+  /**
+   * Last error caught across the generator's own attempts when it fell back.
+   * `undefined` when the model simply returned nothing usable.
+   */
   lastError?: unknown;
 }
 
@@ -173,6 +185,11 @@ export function resolveCommitMessageInstructions(
   return DEFAULT_COMMIT_MESSAGE_INSTRUCTIONS;
 }
 
+/**
+ * The commit-message model request, built once for every caller: the in-process
+ * Claude and Codex paths, and a workflow step whose turn runs on its host
+ * runner (CAN-6702).
+ */
 export function buildCommitMessageModelRequest(
   options: Pick<
     GenerateCommitMessageOptions,
@@ -199,6 +216,7 @@ export function buildCommitMessageModelRequest(
   return { systemPrompt, userMessage, schema: COMMIT_MESSAGE_SCHEMA };
 }
 
+/** The message from a structured model result, or null when it has none. */
 export function parseCommitMessageModelResult(value: unknown): string | null {
   return isCommitMessage(value) ? value.message : null;
 }
@@ -275,6 +293,7 @@ export async function generateCommitMessageWithUsage(
       ) {
         break;
       }
+      // Retry on next attempt
     }
   }
 

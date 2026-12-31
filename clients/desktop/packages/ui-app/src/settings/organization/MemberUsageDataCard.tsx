@@ -39,6 +39,7 @@ const MEMBER_USAGE_DATA_ERROR_SCOPE = 'settings.organization.member-usage-data';
 
 type MemberUsageDataPolicy = Record<MemberUsageDataPolicyField, boolean>;
 
+/** Absent fields (an older server) read as not prohibited. */
 function policyFromConfig(
   config: OrganizationConfigDetail,
 ): MemberUsageDataPolicy {
@@ -63,6 +64,13 @@ interface MemberUsageDataCardProps {
   detail: OrganizationDetail;
 }
 
+/**
+ * Owner/admin control that turns usage-data flows off for members' desktop
+ * app while they work in this organization (mobile is not affected). It only
+ * narrows: an allowed flow still follows each member's own choice. No plan
+ * gate, and independent of the data sharing policy. Each change confirms
+ * first, because it reaches every member.
+ */
 export function MemberUsageDataCard({
   detail,
 }: MemberUsageDataCardProps): JSX.Element | null {
@@ -83,6 +91,7 @@ function MemberUsageDataCardBody({
   const [error, setError] = useState<SettingsFailure | null>(null);
   const [pending, setPending] = useState<PendingChange | null>(null);
   const [saving, setSaving] = useState(false);
+  // Bumped by Retry to read the config again.
   const [loadAttempt, setLoadAttempt] = useState(0);
   const orgId = detail.id;
 
@@ -114,6 +123,8 @@ function MemberUsageDataCardBody({
     try {
       setSaving(true);
       setError(null);
+      // Optimistic: the switch moves as the dialog closes, and a failure
+      // rolls it back beside the error.
       setPolicy((current) =>
         current ? { ...current, [change.row.field]: change.prohibited } : null,
       );
@@ -171,6 +182,8 @@ function MemberUsageDataCardBody({
           />
           <div>
             {policy ? (
+              // The card's group is already the box, so the rows are split by
+              // hairlines with no box of their own.
               <SettingsRowsGroup
                 surface="plain"
                 dataTestId="member-usage-data-rows"

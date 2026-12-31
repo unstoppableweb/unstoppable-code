@@ -2,10 +2,20 @@ import { randomBytes } from 'node:crypto';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
 
+/*
+ * Continuation for the core workspace and worktree lists (CAN-5319). A
+ * listing's first page pins its complete projected result, together with the
+ * legacy capture and authority metadata it published, and every later page
+ * serves that pinned copy. Retention is runtime memory only, so restart,
+ * shutdown, expiry and eviction each end a listing; a refused cursor is never
+ * rebuilt from live data.
+ */
+
 export type CoreReadSnapshotOperation =
   | 'core.workspace.list'
   | 'core.worktree.list';
 
+/** What a continuation token is bound to, beyond the runtime that minted it. */
 export interface CoreReadSnapshotBinding {
   readonly operation: CoreReadSnapshotOperation;
   readonly scope: {
@@ -14,13 +24,17 @@ export interface CoreReadSnapshotBinding {
     readonly worktreeId?: string;
   };
   readonly pageSize: number;
+  /** Absent only for direct (non-dispatcher) adapter calls. */
   readonly caller?: CanopyCallerDescriptor;
 }
 
 export interface CoreReadSnapshotLimits {
+  /** Absolute, from the first page: a snapshot's age bounds its staleness. */
   readonly lifetimeMs: number;
   readonly maxSnapshots: number;
+  /** Keeps one caller's listings from evicting every other caller's. */
   readonly maxSnapshotsPerCaller: number;
+  /** Serialized size of every retained snapshot together. */
   readonly maxBytes: number;
 }
 
@@ -44,10 +58,12 @@ interface Snapshot<Pinned> {
   readonly pinnedAt: number;
   readonly expiresAt: number;
   readonly bytes: number;
+  /** The token naming each page after the first, by offset. */
   readonly tokens: Map<number, string>;
 }
 
 export interface CoreReadSnapshotPage<Pinned> {
+  /** A copy: the retained snapshot never reaches a caller. */
   readonly pinned: Pinned;
   readonly offset: number;
   readonly nextCursor: string | null;
@@ -60,6 +76,7 @@ function refuse(
   return new CanopyOperationError({ kind, message, retry: { kind: 'never' } });
 }
 
+// Grants are rechecked by the dispatcher on every page, so they stay out.
 function callerKey(caller: CanopyCallerDescriptor | undefined): string {
   return JSON.stringify(
     caller
@@ -84,16 +101,26 @@ function requestKey(binding: CoreReadSnapshotBinding): string {
 }
 
 export interface CoreReadSnapshotStore<Pinned> {
+  /**
+   * Pins a copy of `pinned` when its `total` items span more than one page
+   * and returns the cursor of the second page, or null for a single page.
+   */
   open(
     binding: CoreReadSnapshotBinding,
     pinned: Pinned,
     total: number,
   ): string | null;
+  /**
+   * The pinned page `cursor` names, after checking it against `binding`.
+   * Throws before the caller publishes anything; reads nothing live.
+   */
   resume(
     cursor: string,
     binding: CoreReadSnapshotBinding,
   ): CoreReadSnapshotPage<Pinned>;
+  /** What is retained now, after releasing expired listings. */
   retained(): { readonly snapshots: number; readonly bytes: number };
+  /** Runtime teardown: drops every snapshot and pins no more. */
   close(): void;
 }
 
@@ -110,6 +137,7 @@ export function createCoreReadSnapshotStore<Pinned>(
   let closed = false;
   let sweep: ReturnType<typeof setTimeout> | undefined;
 
+  /** Same offset, same token, so a replayed page names the same next page. */
   const token = (snapshot: Snapshot<Pinned>, offset: number): string => {
     const known = snapshot.tokens.get(offset);
     if (known) return known;
@@ -123,12 +151,14 @@ export function createCoreReadSnapshotStore<Pinned>(
     bytes -= snapshot.bytes;
     snapshot.tokens.forEach((minted) => pages.delete(minted));
   };
+  // A clock that moved backwards cannot date a snapshot, so it expires it.
   const purgeExpired = (): void => {
     const current = now();
     for (const snapshot of Array.from(snapshots))
       if (snapshot.expiresAt <= current || current < snapshot.pinnedAt)
         evict(snapshot);
   };
+  /** Releases memory at the earliest expiry, not only on the next call. */
   const scheduleSweep = (): void => {
     clearTimeout(sweep);
     sweep = undefined;
@@ -141,10 +171,12 @@ export function createCoreReadSnapshotStore<Pinned>(
         purgeExpired();
         scheduleSweep();
       },
+      // Node clamps longer delays to 1 ms; a later sweep just reschedules.
       Math.min(Math.max(0, earliest - now()), MAX_TIMER_DELAY_MS),
     );
     sweep.unref();
   };
+  /** Oldest first: the caller's own listings, then anyone's. */
   const evictFor = (incoming: Snapshot<Pinned>): void => {
     const own = Array.from(snapshots).filter(
       (snapshot) => snapshot.caller === incoming.caller,
@@ -210,6 +242,7 @@ export function createCoreReadSnapshotStore<Pinned>(
         throw refuse('invalid_argument', 'This list cursor is not valid.');
       purgeExpired();
       const page = pages.get(cursor);
+      // Another caller's cursor reads as unknown: it neither authorizes nor reveals.
       if (!page || page.snapshot.caller !== callerKey(binding.caller))
         throw refuse(
           'failed_precondition',

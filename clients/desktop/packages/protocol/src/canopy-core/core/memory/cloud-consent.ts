@@ -27,6 +27,7 @@ const BASE = {
   version: 1,
   placement: 'core-only',
 } as const;
+// Web-core only. Do not compose into desktop or daemon definitions.
 export const CORE_CLOUD_MEMORY_CONSENT_QUERIES = defineCanopyQueryRegistry(
   'core',
   {

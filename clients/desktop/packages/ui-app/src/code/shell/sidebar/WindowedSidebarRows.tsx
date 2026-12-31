@@ -21,10 +21,29 @@ import {
 import { useScrollMargin } from '../../use-scroll-margin';
 import { SidebarList, type SidebarListRowGap } from './SidebarList';
 
+/**
+ * A windowed list with more rows than this renders only the rows near the
+ * viewport (CAN-8060). Every rendered row costs the window style, layout and
+ * paint work on each frame whether or not it is on screen: a paired computer
+ * with 200 tasks stalled the window for 100 to 200 ms while a local chat
+ * streamed. A shorter one keeps every row in range, so a list that grows or
+ * shrinks past this never remounts its rows (CAN-8077).
+ */
 const WINDOWED_SIDEBAR_ROWS_MIN = 30;
 
+/**
+ * A row's height until it's measured: a worktree row's, as measured on
+ * desktop (50 px). The estimate never changes, so measuring a row never
+ * lays out the rows that aren't measured again; the list's height is
+ * approximate until they are, as in any virtualized list.
+ */
 const ESTIMATED_ROW_HEIGHT_PX = 50;
 const OVERSCAN_ROWS = 10;
+/**
+ * The overscan also stops this far either side of the viewport, so rows
+ * much taller than one (whole groups) don't mount ten deep, even in a list
+ * whose every row is a group.
+ */
 const OVERSCAN_PX = 320;
 const ROW_GAP_PX: Record<SidebarListRowGap, number> = {
   none: 0,
@@ -32,21 +51,42 @@ const ROW_GAP_PX: Record<SidebarListRowGap, number> = {
   thin: 2,
 };
 
+/** A row's place in the whole list, for assistive technology. */
 export interface SidebarRowListPosition {
   readonly setSize: number;
   readonly posInSet: number;
 }
 
 export interface SidebarRowsListProps {
+  /** One stable key per row, in order. */
   readonly rowKeys: readonly string[];
+  /** A windowed list passes each row's place in the whole list. */
   readonly renderRow: (
     index: number,
     position?: SidebarRowListPosition,
   ) => ReactNode;
+  /**
+   * Render only the rows near the viewport once there are more than 30. A
+   * host passes the same value for as long as the list is mounted.
+   */
   readonly windowed: boolean;
+  /**
+   * Rows a windowed list renders wherever it is scrolled: the selected row,
+   * and a row waiting to be revealed, which then scrolls itself into view.
+   */
   readonly keepRenderedKeys: readonly string[];
+  /**
+   * How many rows the list holds, when a row of it holds several (a whole
+   * group): the 30-row threshold counts these. Defaults to one a key.
+   */
   readonly rowCount?: number;
+  /**
+   * Render every row, as a short list does, while the host needs them all
+   * placed at their measured heights (a row being revealed). Nothing
+   * remounts either way, and the heights measured stay when it windows again.
+   */
   readonly renderAll?: boolean;
+  /** The list's role: `presentation` for rows that are not a list's items. */
   readonly role?: AriaRole;
   readonly rowGap: SidebarListRowGap;
   readonly className?: string;
@@ -66,6 +106,7 @@ function findScrollableAncestor(element: HTMLElement): HTMLElement | null {
   return null;
 }
 
+/** The list's own child holding `element`, and that child's row index. */
 function rowIndexOf(list: HTMLElement, element: EventTarget): number {
   let child = element instanceof Node ? element : null;
   while (child !== null && child.parentNode !== list) child = child.parentNode;
@@ -76,6 +117,10 @@ function rowIndexOf(list: HTMLElement, element: EventTarget): number {
     : Number(windowedIndex);
 }
 
+/**
+ * A sidebar list's rows: all of them, or, windowed, those near the viewport.
+ * The focused row stays rendered, as does a row whose own dialog has focus.
+ */
 export function SidebarRowsList({
   rowKeys,
   renderRow,
@@ -89,7 +134,10 @@ export function SidebarRowsList({
 }: SidebarRowsListProps): JSX.Element {
   const listRef = useRef<HTMLDivElement>(null);
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
+  // What had focus: a control removed from a row that stays fires no blur.
   const focusedElementRef = useRef<Element | null>(null);
+  // Focus in a row's own dialog (Set label), which portals out of the list
+  // but still reaches it as the row's React child: the row stays focused.
   const dialogFocusRef = useRef(false);
   const handleFocus = (event: FocusEvent<HTMLDivElement>): void => {
     dialogFocusRef.current =
@@ -105,11 +153,14 @@ export function SidebarRowsList({
     const { target, currentTarget: list } = event;
     if (target instanceof Node && !list.contains(target))
       dialogFocusRef.current = false;
+    // Decided once the change that blurred it is done.
     queueMicrotask(() => {
       if (!target.isConnected || dialogFocusRef.current) return;
       if (!list.contains(list.ownerDocument.activeElement)) setFocusedKey(null);
     });
   };
+  // A row that leaves the list, or a focused control removed from its row,
+  // takes the focus with it.
   useLayoutEffect(() => {
     if (focusedKey === null) return;
     if (
@@ -166,9 +217,20 @@ interface WindowedRowsProps {
   readonly className: string | undefined;
   readonly onFocus: (event: FocusEvent<HTMLDivElement>) => void;
   readonly onBlur: (event: FocusEvent<HTMLDivElement>) => void;
+  /**
+   * Focus went into a row's own portal (a menu or dialog) straight from
+   * outside the row: React still brings it through the row.
+   */
   readonly onPortalFocus: (key: string) => void;
 }
 
+/**
+ * Renders every row of a list of up to 30. A longer one renders the rows
+ * near the sidebar scroller's viewport, plus the first and last rows, the
+ * focused row and its neighbours, and `keepRenderedKeys`, so Tab and
+ * Shift+Tab walk every row and can enter the list from either end. Without a
+ * scrollable ancestor it renders every row.
+ */
 function WindowedRows({
   listRef,
   rowKeys,
@@ -184,6 +246,7 @@ function WindowedRows({
   onBlur,
   onPortalFocus,
 }: WindowedRowsProps): JSX.Element {
+  // `undefined` until the first layout pass has looked for the scroller.
   const [scrollElement, setScrollElement] = useState<
     HTMLElement | null | undefined
   >(undefined);
@@ -198,6 +261,7 @@ function WindowedRows({
     .map((key) => rowKeys.indexOf(key))
     .filter((index) => index >= 0)
     .join(',');
+  // The rows rendered wherever the list is scrolled: all of a short list's.
   const short = renderAll || rowCount <= WINDOWED_SIDEBAR_ROWS_MIN;
   const alwaysRendered = useMemo(() => {
     if (short) return new Set(Array.from({ length: count }, (_, i) => i));
@@ -211,6 +275,7 @@ function WindowedRows({
       indexes.add(Number(kept));
     return indexes;
   }, [short, count, focusedIndex, keptIndexes]);
+  // The rows the viewport shows, as the virtualizer last saw them.
   const visibleRef = useRef({ start: 0, end: -1 });
   const rangeExtractor = useCallback(
     (range: Range): number[] => {
@@ -227,6 +292,8 @@ function WindowedRows({
   );
   const virtualizer = useVirtualizer({
     count,
+    // Started only once the scroller is known, from where it is scrolled:
+    // a list that starts windowing must not move the sidebar.
     enabled: scrollElement instanceof HTMLElement,
     initialOffset: (): number => scrollElement?.scrollTop ?? 0,
     getScrollElement: (): HTMLElement | null => scrollElement ?? null,
@@ -239,16 +306,16 @@ function WindowedRows({
   });
   const viewportTop = virtualizer.scrollOffset ?? 0;
   const viewportBottom = viewportTop + (virtualizer.scrollRect?.height ?? 0);
-  const items = virtualizer
-    .getVirtualItems()
-    .filter(
-      (item) =>
-        alwaysRendered.has(item.index) ||
-        (item.index >= visibleRef.current.start - 1 &&
-          item.index <= visibleRef.current.end + 1) ||
-        (item.end >= viewportTop - OVERSCAN_PX &&
-          item.start <= viewportBottom + OVERSCAN_PX),
-    );
+  const items = virtualizer.getVirtualItems().filter(
+    (item) =>
+      alwaysRendered.has(item.index) ||
+      // The rows next to the visible ones, wherever the last render left
+      // the viewport: scrolling inside one tall row renders nothing new.
+      (item.index >= visibleRef.current.start - 1 &&
+        item.index <= visibleRef.current.end + 1) ||
+      (item.end >= viewportTop - OVERSCAN_PX &&
+        item.start <= viewportBottom + OVERSCAN_PX),
+  );
 
   if (scrollElement === null) {
     return (
@@ -272,6 +339,8 @@ function WindowedRows({
       role={role}
       className={className === undefined ? 'relative' : `${className} relative`}
       style={{
+        // Until the scroller is known, the rows' estimated height, so the
+        // sidebar's scroll position has room to stay where it is.
         height:
           scrollElement === undefined
             ? count * ESTIMATED_ROW_HEIGHT_PX +
@@ -295,6 +364,8 @@ function WindowedRows({
                 )
                   onPortalFocus(String(item.key));
               }}
+              // `top`, not a transform: the desktop rail finds the selected
+              // row by its offsetTop, which a transform would not move.
               className="absolute inset-x-0"
               style={{ top: item.start - scrollMargin }}
             >
@@ -308,31 +379,45 @@ function WindowedRows({
   );
 }
 
+/** One block of a grouped list: a group, or a run of ungrouped rows. */
 export interface SidebarGroupedRowsBlock {
   readonly key: string;
+  /** A group's header, a focus stop; a run of ungrouped rows has none. */
   readonly header: boolean;
+  /** One stable key per row unit (a row and its stacked rows), in order. */
   readonly unitKeys: readonly string[];
 }
 
 export interface SidebarGroupedRowsListProps {
   readonly blocks: readonly SidebarGroupedRowsBlock[];
+  /** A block's chrome (its header, drop zones), holding `content`. */
   readonly renderBlock: (blockIndex: number, content: ReactNode) => ReactNode;
   readonly renderUnit: (blockIndex: number, unitIndex: number) => ReactNode;
+  /**
+   * Blocks (by block key) and units (by unit key) a long list renders
+   * wherever it is scrolled. A unit's block always renders with it.
+   */
   readonly keepRenderedKeys: readonly string[];
+  /** Render every unit, as a short list does (see `SidebarRowsList`). */
   readonly renderAll?: boolean;
+  /** Space between blocks. */
   readonly rowGap: SidebarListRowGap;
+  /** Space between the units inside one block. */
   readonly itemGap: SidebarListRowGap;
   readonly className?: string;
 }
 
+/** A group header above its rows, until measured: `SidebarItemGroup`'s. */
 const ESTIMATED_GROUP_HEAD_PX = 33;
 const ESTIMATED_GROUP_TAIL_PX = 4;
 
 interface GroupedItem {
   readonly kind: 'head' | 'unit' | 'tail' | 'gap';
   readonly block: number;
+  /** The unit's place in its block; -1 for a head, tail or gap. */
   readonly unit: number;
   readonly key: string;
+  /** A row or a group's header, which Tab reaches. */
   readonly focusStop: boolean;
 }
 
@@ -347,13 +432,15 @@ function groupedItems(
       key: `head:${block.key}`,
       focusStop: block.header,
     },
-    ...block.unitKeys.map((key, unitIndex): GroupedItem => ({
-      kind: 'unit',
-      block: blockIndex,
-      unit: unitIndex,
-      key: `unit:${key}`,
-      focusStop: true,
-    })),
+    ...block.unitKeys.map(
+      (key, unitIndex): GroupedItem => ({
+        kind: 'unit',
+        block: blockIndex,
+        unit: unitIndex,
+        key: `unit:${key}`,
+        focusStop: true,
+      }),
+    ),
     {
       kind: 'tail',
       block: blockIndex,
@@ -361,6 +448,8 @@ function groupedItems(
       key: `tail:${block.key}`,
       focusStop: false,
     },
+    // The space before the next block, its own item: a block that gains or
+    // loses it keeps its measured tail, which no resize would measure again.
     ...(blockIndex < blocks.length - 1
       ? [
           {
@@ -375,6 +464,7 @@ function groupedItems(
   ]);
 }
 
+/** The flat item `element` belongs to: a unit, or else its block's head. */
 function groupedIndexOf(list: HTMLElement, element: EventTarget): number {
   if (!(element instanceof Element) || !list.contains(element)) return -1;
   const unit = element.closest<HTMLElement>('[data-index]');
@@ -386,12 +476,18 @@ function groupedIndexOf(list: HTMLElement, element: EventTarget): number {
     : -1;
 }
 
+/** Portal focus events an inner item has already taken (see `portalFocus`). */
 const claimedPortalFocus = new WeakSet<Event>();
 
+/** Each rendered block's rows, placed, by block key. */
 const BlockRowsContext = createContext<ReadonlyMap<string, ReactNode>>(
   new Map(),
 );
 
+/**
+ * Where a block's chrome holds its rows. The chrome is kept between the
+ * list's own renders; the rows reach it through context.
+ */
 function BlockRows({ blockKey }: { readonly blockKey: string }): ReactNode {
   return useContext(BlockRowsContext).get(blockKey) ?? null;
 }
@@ -412,6 +508,7 @@ interface GroupedScrollSnapshot {
 }
 
 class GroupedScrollAnchor extends Component<GroupedScrollAnchorProps> {
+  // Read the old geometry before React changes the rows to normal flow.
   override getSnapshotBeforeUpdate({
     scroller,
     items,
@@ -502,6 +599,16 @@ function GroupedScrollMargin({
   return null;
 }
 
+/**
+ * A grouped list windowed by its rows, not its blocks (CAN-8136): one
+ * virtualizer runs over every group's head, each of its row units and its
+ * tail, so an expanded group of 200 rows renders only the rows near the
+ * viewport. A block renders, header included, while any of its items does;
+ * its rows sit at their offsets inside its content, which keeps the height of
+ * every row. The 30-row threshold counts group headers as rows, so a list of
+ * many collapsed groups windows too. Short lists use ordinary flow. Both
+ * layouts keep the same keyed rows, including when `renderAll` changes.
+ */
 export function SidebarGroupedRowsList({
   blocks,
   renderBlock,
@@ -619,6 +726,7 @@ export function SidebarGroupedRowsList({
     if (last !== undefined) indexes.add(last);
     if (focusedIndex >= 0) {
       indexes.add(focusedIndex);
+      // Its focus-stop neighbours, so Tab and Shift+Tab leave it either way.
       const before = stops.filter((index) => index < focusedIndex).pop();
       const after = stops.find((index) => index > focusedIndex);
       if (before !== undefined) indexes.add(before);
@@ -657,6 +765,9 @@ export function SidebarGroupedRowsList({
     },
     [items, blocks, rowGapPx, itemGapPx],
   );
+  // A unit's size is kept per gap below it: a unit that stops being its
+  // block's last gains that gap as padding, and until it is measured again
+  // the estimate with the gap stands in, not its gapless size.
   const getItemKey = useCallback(
     (index: number): string => {
       const item = items[index];
@@ -680,6 +791,9 @@ export function SidebarGroupedRowsList({
     rangeExtractor,
   });
 
+  // A block's head (its header) and tail (what follows its rows, and the
+  // gap to the next block) are measured from the block itself, a frame
+  // after it lays out, as rows are.
   const measured = useRef({ virtualizer, items });
   measured.current = { virtualizer, items };
   const blockObserver = useMemo(() => {
@@ -720,6 +834,8 @@ export function SidebarGroupedRowsList({
     [blockObserver],
   );
   const observedBlocks = useRef(new Map<string, HTMLElement>());
+  // One ref callback per block, so a render that keeps a block mounted
+  // neither unobserves nor observes it again.
   const blockRefs = useRef(
     new Map<string, (element: HTMLDivElement | null) => void>(),
   );
@@ -786,6 +902,10 @@ export function SidebarGroupedRowsList({
     renderedUnits.set(item.block, units);
   }
 
+  // A row's element and a block's chrome are kept for as long as the host's
+  // render functions are the same ones, so a render that only moves the
+  // window (a scroll, a measurement) re-renders neither: React skips an
+  // element it has already rendered. A host render brings new functions.
   const elementCache = useRef({
     renderBlock,
     renderUnit,
@@ -818,6 +938,8 @@ export function SidebarGroupedRowsList({
     elementCache.current.blocks.set(key, node);
     return node;
   };
+  // Focus entering a row's portal (a menu or dialog) reaches the row first,
+  // then its block: the innermost item claims it, so the row stays focused.
   const portalFocus =
     (key: string) =>
     (event: FocusEvent<HTMLDivElement>): void => {
@@ -926,6 +1048,8 @@ export function SidebarGroupedRowsList({
                 ref={flow ? undefined : blockRef(key)}
                 data-head-index={headIndex}
                 onFocus={portalFocus(`head:${key}`)}
+                // `top`, not a transform: the desktop rail finds the selected
+                // row by its offsetTop, which a transform would not move.
                 className={flow ? 'relative' : 'absolute inset-x-0'}
                 style={flow ? undefined : { top }}
               >

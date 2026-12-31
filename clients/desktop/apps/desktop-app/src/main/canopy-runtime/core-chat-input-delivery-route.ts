@@ -1,6 +1,11 @@
 import { CoreChatCommandReceiptSchema } from '@canopy/protocol/canopy-core';
 import type { ChatCommandRoute } from './core-chat-command-adapter';
 
+/**
+ * `chat.input_delivery_action` as `core.chat.inputDelivery.action`
+ * (CAN-9077). Its own module so the chat command table can name it without
+ * loading the handler, which reads the table's capture.
+ */
 export const INPUT_DELIVERY_ACTION_ROUTE: ChatCommandRoute = {
   instruction: 'core.chat.inputDelivery.action',
   toParams: (command, request) => {

@@ -1,3 +1,7 @@
+/**
+ * Why the designer refused an edit, as the host reports it. It mirrors the
+ * projection's refusal so this package needn't import the pipeline types.
+ */
 export type WorkflowDesignerEditRefusal =
   | { readonly kind: 'not-editable' }
   | { readonly kind: 'invalid-id' }
@@ -27,7 +31,9 @@ export type WorkflowDesignerEditRefusal =
       readonly kind: 'entry-data-workflow';
       readonly reads: 'run' | 'approved-plan' | 'new-task';
     }
+  /** Settings would read the condition back as a choice of entries. */
   | { readonly kind: 'reads-as-entries' }
+  /** Settings would read the condition back as something else. */
   | { readonly kind: 'reads-differently' }
   | {
       readonly kind: 'entry-job';
@@ -84,6 +90,10 @@ const PATH_LABEL: Readonly<
   duplicate: 'Another path has this name.',
 };
 
+/**
+ * The sentence that explains a refused edit. It names what blocks the edit,
+ * and a step's name is authored, so hosts show it in a replay-blocked element.
+ */
 export function workflowDesignerRefusalMessage(
   action: WorkflowDesignerEditAction,
   refusal: WorkflowDesignerEditRefusal,
@@ -162,6 +172,10 @@ export function workflowDesignerRefusalMessage(
   }
 }
 
+/**
+ * Why the trigger card refused an entry change, as the host reports it. It
+ * mirrors the projection's refusal so this package needn't import it.
+ */
 export type WorkflowTriggerEditRefusal =
   | { readonly kind: 'no-entry' }
   | { readonly kind: 'scheduled' }
@@ -202,6 +216,10 @@ const ENTRY_NAMES: Readonly<
   'new-task': 'New task',
 };
 
+/**
+ * The sentence that explains a refused entry change. A step's or job's name
+ * is authored, so hosts show it in a replay-blocked element.
+ */
 export function workflowTriggerRefusalMessage(
   refusal: WorkflowTriggerEditRefusal,
 ): string {

@@ -4,6 +4,7 @@ import type { DaemonConfigReadService } from './config-reads';
 
 export { ACCOUNT_PROXY_DESKTOP_GRANT } from '@canopy/protocol/canopy-core';
 
+/** Bind to this graph's canonical authority, including the split-worker graph. */
 export function createDaemonAccountProxyDesktop(
   config: DaemonConfigReadService,
   root: string,

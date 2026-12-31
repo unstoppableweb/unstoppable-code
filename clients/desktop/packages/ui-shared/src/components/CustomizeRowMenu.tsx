@@ -14,6 +14,7 @@ export interface CustomizeRowMenuItem {
   readonly onSelect: () => void;
   readonly disabled?: boolean;
   readonly disabledReason?: string;
+  /** Destructive items render last, after a divider. */
   readonly destructive?: boolean;
 }
 
@@ -66,12 +67,20 @@ export function marketplaceShareMenuItems(
 
 export interface CustomizeRowMenuProps {
   readonly entryName: string;
+  /**
+   * The id of the element showing the entry's name, for a name session
+   * replay must not record (a person's account label, often an email). The
+   * trigger's accessible name then reads that element instead of carrying
+   * `entryName` in its own attribute.
+   */
   readonly entryNameId?: string;
+  /** Section-qualified, so repeated entries keep unique identifiers. */
   readonly idPrefix: string;
   readonly items: readonly CustomizeRowMenuItem[];
   readonly testId?: string;
 }
 
+/** A row's secondary actions. Renders nothing when no action exists. */
 export function CustomizeRowMenu({
   entryName,
   entryNameId,

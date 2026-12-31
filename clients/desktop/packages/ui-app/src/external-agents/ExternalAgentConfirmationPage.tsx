@@ -544,6 +544,8 @@ function ActionOutcome({
     typeof outcomeMessage === 'string'
       ? outcomeMessage
       : resultText || 'The action couldn’t be run.';
+  // Declined and expired requests also store an error result for the agent;
+  // only an action that ran (or could not run) is a failure here.
   const showFailure =
     action.status === 'failed' ||
     (action.status === 'executed' && action.outcome?.isError === true);

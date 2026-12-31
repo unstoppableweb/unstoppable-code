@@ -4,6 +4,7 @@ import {
   BROWSER_TYPING_BUDGET_MAX_MS,
 } from '@canopy/agent-actions/families/browser/typing-budget';
 
+/** Extra lane time for keystrokes; an over-limit fill never takes its typed path. */
 export function actionTypingBudgetMs(
   command: BrowserAutomationCommand,
 ): number {

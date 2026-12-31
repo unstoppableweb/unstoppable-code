@@ -7,6 +7,11 @@ type GroupTabs = Readonly<
   Record<string, { readonly tabs: readonly { readonly panelId: string }[] }>
 >;
 
+/**
+ * Whether `panelId` is the only tab of a group Minimal keeps a tab in: every
+ * group but the Side Panel and the bottom drawer (the panel layout store
+ * refuses to close that tab under a fixed topology), so it offers no close.
+ */
 export function isLastTabOfFixedGroup(
   groups: GroupTabs | undefined,
   panelId: string,

@@ -11,6 +11,7 @@ import ignore, { type Ignore } from 'ignore';
 import type { PlatformOperatingSystem } from '../../../platform/platform-services';
 import { readBounded, MAX_ENTRIES, safePath } from './safety';
 
+/** Git metadata is read by the worker port only. No Git process on session reads. */
 async function gitDir(root: string): Promise<string> {
   const marker = join(root, '.git');
   const stat = await lstat(marker);
@@ -42,6 +43,8 @@ async function optional(
 async function externalMetadata(path: string): Promise<string> {
   const stat = await lstat(path).catch(() => null);
   if (!stat) return '';
+  // User config commonly aliases a regular dotfile. Canonicalize the trusted
+  // metadata root rather than treating it as an instruction reference.
   const target = stat.isSymbolicLink()
     ? resolve(dirname(path), await readlink(path))
     : path;
@@ -78,6 +81,7 @@ export function parseGitIndex(data: Buffer): Set<string> {
     }
     const end = data.indexOf(0, offset);
     if (end < 0 || end - offset > 2048) throw new Error('unsupported-git');
+    // V4 prefix compression can split a UTF-8 character; join bytes first.
     const suffix = data.subarray(offset, end);
     previous =
       version === 4
@@ -87,6 +91,8 @@ export function parseGitIndex(data: Buffer): Set<string> {
     offset =
       version === 4 ? end + 1 : start + Math.ceil((end + 1 - start) / 8) * 8;
   }
+  // Split and sparse indexes require another index/tree. Fail closed instead
+  // of interpreting incomplete tracking metadata as an untracked checkout.
   const extensionEnd = data.length - 20;
   while (offset < extensionEnd) {
     if (offset + 8 > extensionEnd) throw new Error('unsupported-git');
@@ -102,6 +108,7 @@ export function parseGitIndex(data: Buffer): Set<string> {
   }
   return files;
 }
+/** Decode supported single-line Git values; continuations fail closed. */
 function parseGitConfigValue(value: string): string {
   let quoted = false;
   let escaped = false;
@@ -150,17 +157,25 @@ export interface Eligibility {
   directories: Map<string, Ignore>;
   reads: number;
 }
+/**
+ * The Git settings that change which rule files a session read may use, as
+ * lower-case `section.key`. A system config or `includeIf` target that sets
+ * one fails closed; add a key here when the reader starts to depend on it.
+ */
 export const GIT_ELIGIBILITY_KEYS: readonly string[] = Object.freeze([
   'core.excludesfile',
   'core.ignorecase',
   'extensions.objectformat',
   'extensions.worktreeconfig',
 ]);
+/** Git's own `include.path` nesting limit. */
 const MAX_INCLUDE_DEPTH = 10;
+/** Config files one eligibility read follows through includes. */
 const MAX_INCLUDED_FILES = 32;
 const SECTION_HEADER = /^\s*\[([^\]]+)\]/;
 const SETTING_KEY = /^\s*([A-Za-z][A-Za-z0-9-]*)(?=[ \t=#;]|$)/;
 
+/** A section header's `section` or `section.subsection` name. */
 function sectionName(header: string): string {
   const match = /^\s*([^\s"]+)\s*(?:"((?:[^"\\]|\\.)*)")?\s*$/.exec(header);
   if (!match?.[1]) return header.trim().toLowerCase();
@@ -179,10 +194,12 @@ function setsEligibilityKey(config: string): boolean {
   return false;
 }
 
+// Git's interpolate_path splits a tilde expression only at '/', even on Windows.
 function isHomeRelativePath(value: string): boolean {
   return value.startsWith('~/');
 }
 
+/** Where Git looks for an `include.path` value given in `file`. */
 export function resolveIncludeTargetPath(
   value: string,
   file: string,
@@ -196,6 +213,7 @@ export function resolveIncludeTargetPath(
   return pathApi.resolve(pathApi.dirname(file), value);
 }
 
+/** Where Git looks for a `core.excludesfile` value relative to `root` and `home`. */
 export function resolveExcludesFilePath(
   value: string,
   root: string,
@@ -213,6 +231,14 @@ export function resolveExcludesFilePath(
   return pathApi.resolve(root, value);
 }
 
+/**
+ * The config with its includes followed as Git does: an `[include]` file's
+ * settings take its place, relative paths resolve from the including file and
+ * missing files are skipped. An `[includeIf]` target is read but its condition
+ * is not evaluated: one that sets no eligibility key cannot change the result
+ * and is left out, and one that does fails closed. So does a cycle (Git's
+ * depth limit) or an include form this reader does not model.
+ */
 async function withIncludes(
   config: string,
   file: string,
@@ -235,6 +261,7 @@ async function withIncludes(
           : name.startsWith('includeif.')
             ? 'includeIf'
             : undefined;
+      // Git ignores `[include "x"]`; other spellings are not modelled here.
       if (!kind && /^includeif\b/.test(name))
         throw new Error('unsupported-git');
       output.push(header);
@@ -264,10 +291,15 @@ async function withIncludes(
       if (setsEligibilityKey(included)) throw new Error('unsupported-git');
       continue;
     }
+    // Lines after the include still belong to the including section.
     output.push(included, header);
   }
   return output.join('\n');
 }
+/**
+ * `os` is the host's operating system, resolved at the platform boundary by
+ * the caller (CAN-9912), which picks the system Git config locations.
+ */
 export async function eligibility(
   root: string,
   os: PlatformOperatingSystem,
@@ -281,6 +313,7 @@ export async function eligibility(
     )
   )
     throw new Error('unsupported-git');
+  // Git finds ~/.gitconfig and expands ~/ from $HOME.
   const home = process.env['HOME'] || homedir();
   const budget = { files: 0 };
   const noSystem = process.env['GIT_CONFIG_NOSYSTEM'] ?? '';
@@ -311,6 +344,9 @@ export async function eligibility(
                 ]
               : []),
           ];
+    // System eligibility settings are unsupported, also through includes;
+    // benign settings such as credential helpers must not disable optional
+    // project rules.
     for (const path of Array.from(new Set(systemPaths))) {
       const config = await withIncludes(
         await externalMetadata(path),
@@ -364,6 +400,7 @@ export async function eligibility(
   if (/objectformat\s*=\s*sha256/i.test(config))
     throw new Error('unsupported-git');
   let exclude = join(xdgHome, 'git/ignore');
+  // Only core.excludesfile has filesystem meaning here; includes are inlined.
   let sectionName = '';
   let worktreeConfig = false;
   let ignorecase = false;
@@ -371,6 +408,7 @@ export async function eligibility(
     const section = /^\s*\[([^\]]+)\]/.exec(rawLine);
     if (section) sectionName = section[1]?.trim().toLowerCase() ?? '';
     const line = section ? rawLine.slice(section[0].length) : rawLine;
+    // Worktree overrides are not part of this bounded metadata reader.
     if (
       sectionName === 'extensions' &&
       /^\s*worktreeconfig(?:[ \t=#;]|$)/i.test(line)
@@ -479,6 +517,10 @@ async function readIndex(git: string): Promise<Set<string>> {
     await handle.close();
   }
 }
+/**
+ * The checkout's index paths, read as session reads read them: no Git
+ * process, failing closed on split or sparse indexes (CAN-9912).
+ */
 export async function readTrackedPaths(root: string): Promise<string[]> {
   return Array.from(await readIndex(await gitDir(root)));
 }
@@ -493,6 +535,8 @@ export async function eligible(
   for (let n = 0; n < parts.length; n++) {
     const dir = parts.slice(0, n).join('/');
     if (n > 0) {
+      // Git never consults a child .gitignore inside an ignored directory.
+      // Root patterns may unignore that directory before traversal continues.
       let directoryIgnored = state.global.ignores(`${dir}/`);
       for (let parent = 0; parent < n; parent++) {
         const parentMatcher = state.directories.get(

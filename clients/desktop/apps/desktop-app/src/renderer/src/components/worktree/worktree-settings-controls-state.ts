@@ -84,6 +84,21 @@ interface UseWorkspaceSettingsDataResult {
   workspaceSettingsLoadError: string | null;
 }
 
+/**
+ * Shared loader for the source-controlled workspace settings payload used by
+ * `ProjectSettingsModal` and `WorkspaceSettingsModal`. Mirrors the
+ * cancellation pattern that was previously duplicated across both modals:
+ * - When `isOpen` is false, the effect short-circuits — no request is sent.
+ * - On every load start, `hasLoadedWorkspaceSettingsData` is reset to false
+ *   and `workspaceSettingsLoadError` is cleared. Health data is intentionally
+ *   left in place so re-fetches do not flash a stale-empty card.
+ * - On success, both the loaded flag and `healthData` are updated together.
+ * - On failure, `healthData` is cleared and the error falls back to
+ *   `fallbackErrorMessage` if the thrown value is not an `Error`.
+ *
+ * The returned `setHealthData` setter exists for callers that need to refresh
+ * the cached payload after a write (e.g. `Apply to worktree` in the modals).
+ */
 export function useWorkspaceSettingsData({
   isOpen,
   workspaceId,

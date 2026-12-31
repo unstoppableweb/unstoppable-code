@@ -14,6 +14,7 @@ const LOCALE = /^[A-Za-z0-9_.@-]{1,64}$/;
 const LOCALE_KEYS: readonly UserLocaleKey[] = ['LANG', 'LC_ALL', 'LC_CTYPE'];
 const WINDOWS_PINNED_PATHEXT = '.COM;.EXE;.BAT;.CMD';
 
+/** [SEC] Owned by the resolver/builder: no extra or configured value replaces them. */
 const PROTECTED = new Set([
   'PATH',
   'PATHEXT',
@@ -23,6 +24,7 @@ const PROTECTED = new Set([
   'USERPROFILE',
   'SYSTEMROOT',
 ]);
+/** [SEC] Loader, runtime and daemon-custody injection: never passed, from any source. */
 const DENIED_NAMES = new Set([
   'CANOPY_DATA_DIR',
   'CANOPY_SECURE_DATA_DIR',
@@ -42,10 +44,12 @@ const DENIED_PREFIXES = [
   'DYLD_',
   'BASH_FUNC_',
 ];
+/** [SEC] Secret-shaped names: never inherited and never a declared extra. */
 const SECRET_NAMES = new Set(['GH_TOKEN', 'GITHUB_TOKEN']);
 const SECRET_PREFIXES = ['ANTHROPIC_', 'OPENAI_'];
 const SECRET_SUFFIXES = ['_TOKEN', '_API_KEY', '_SECRET', '_PASSWORD'];
 
+/** Whether a name is loader/runtime/custody injection (case-insensitive). */
 export function isDeniedChildKey(name: string): boolean {
   const upper = name.toUpperCase();
   return (
@@ -68,14 +72,28 @@ const validName = (name: string): boolean =>
 
 export interface UserChildEnvironmentRequest {
   readonly os: PlatformOperatingSystem;
+  /** The daemon's own (already minimal) env. Read by name, never spread. */
   readonly daemonEnv: Env;
   readonly user: UserEnvironment;
   readonly username?: string;
+  /** Names this consumer declares; only these pass from `extras`. */
   readonly extraKeys?: readonly string[];
   readonly extras?: Readonly<Record<string, string>>;
+  /**
+   * The user's own configuration for this child (an MCP server's env, after
+   * sanitizeMcpServerEnvVars). It may carry the API keys the user gave that
+   * server, and may set PATH, which is normalized. It cannot set a protected
+   * or denied key.
+   */
   readonly configured?: Readonly<Record<string, string>>;
 }
 
+/**
+ * [SEC] A user-facing child's env, built from scratch: an allowlist from the
+ * daemon env, the resolved PATH/shell/locale, then extras and configured
+ * values under fixed rules. It never spreads `process.env`, so the daemon's
+ * handoff marker, storage overrides and NODE_OPTIONS never reach the child.
+ */
 export function userChildEnvironment(
   request: UserChildEnvironmentRequest,
 ): Record<string, string> {
@@ -99,6 +117,8 @@ export function userChildEnvironment(
     env['SystemRoot'] = root;
     env['WINDIR'] = root;
     env['SystemDrive'] = root.slice(0, 2);
+    // [SEC] Pinned: an env/registry ComSpec is a `cmd /c` hijack vector, and
+    // a user-extended PATHEXT would let bare names run .JS/.VBS/.PS1.
     env['ComSpec'] = path.win32.join(root, 'System32', 'cmd.exe');
     env['PATHEXT'] = WINDOWS_PINNED_PATHEXT;
     for (const key of [
@@ -143,6 +163,7 @@ export function userChildEnvironment(
       const value = user.locale[key];
       if (value !== undefined && LOCALE.test(value)) env[key] = value;
     }
+    // Terminal.app parity: macOS GUI sessions set no locale in rc files.
     if (os === 'darwin' && LOCALE_KEYS.every((key) => env[key] === undefined))
       env['LANG'] = 'en_US.UTF-8';
     const tz = daemonEnv['TZ'];
@@ -167,6 +188,7 @@ export function userChildEnvironment(
     assign(name, value);
   }
 
+  // Windows names are case-insensitive: never choose between conflicting values.
   const configured = new Map<string, [string, string] | null>();
   for (const [name, value] of Object.entries(request.configured ?? {})) {
     const key = upper(name);
@@ -180,6 +202,7 @@ export function userChildEnvironment(
     if (!validName(name)) continue;
     if (value.includes('\0') || value.length > MAX_VALUE_LENGTH) continue;
     if (upper(name) === 'PATH') {
+      // Today's behavior: a server that sets PATH gets it, but normalized.
       const entries = normalizeSearchPath(os, value);
       if (entries.length > 0) env['PATH'] = entries.join(pathDelimiter(os));
       continue;
@@ -189,6 +212,7 @@ export function userChildEnvironment(
   }
 
   if (win32) {
+    // libuv copies each required key the block lacks from the daemon.
     const present = new Set(Object.keys(env).map((key) => key.toUpperCase()));
     for (const key of LIBUV_REQUIRED_KEYS) if (!present.has(key)) env[key] = '';
   }

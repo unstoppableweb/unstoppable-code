@@ -12,6 +12,10 @@ export interface OfficeWorkerScope {
   postMessage(message: OfficeParseResponse): void;
 }
 
+/**
+ * The thrown value's class and system code only. The message never leaves the
+ * worker: parser errors can quote document content.
+ */
 function parseFailure(error: unknown): OfficeParseFailure {
   if (!(error instanceof Error)) return {};
   try {
@@ -22,6 +26,7 @@ function parseFailure(error: unknown): OfficeParseFailure {
       ...(typeof code === 'string' ? { code } : {}),
     };
   } catch {
+    // A throwing accessor still settles the parse.
     return {};
   }
 }

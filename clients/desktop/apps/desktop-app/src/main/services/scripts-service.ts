@@ -12,6 +12,8 @@ import type {
   ScriptRunRequest,
   ScriptRunResponse,
   ScriptStartedEvent,
+  ScriptSourceInfoRequest,
+  ScriptSourceInfoResponse,
   ScriptStopRequest,
 } from '@canopy/desktop-shared/types';
 import {
@@ -23,6 +25,12 @@ import {
 } from '@canopy/desktop-shared/scripts';
 import { worktreeScopedParentLocalId } from '@canopy/protocol/remote-control/shell';
 
+/**
+ * Coarse-grained lifecycle bucket the named script belongs to. Mirrors
+ * `RemoteControlScriptSummary.lifecycle` — one of `before | setup | after |
+ * teardown | null`. Ad-hoc / launch scripts return `null` because they do
+ * not participate in setup/teardown grouping.
+ */
 function classifyScriptLifecycle(
   scriptName: string,
 ): 'before' | 'setup' | 'after' | 'teardown' | null {
@@ -69,7 +77,11 @@ import { cancelWorkspaceTargetRuntimePreparation } from '../lib/workspace-target
 import { assertNotSplitLocked } from './split-lock-service';
 import { RemoteControlServiceError } from './remote-control-service-error';
 import { readSingleRepoProject } from '../lib/script-definition-host';
+import { readScriptSourceInfo } from '../lib/script-source-info';
+import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import {
+  CORE_SCRIPT_GRANTS,
   type CanopyCallerDescriptor,
   type WorkerScriptContext,
   type WorkerScriptExecution,
@@ -96,6 +108,15 @@ import {
   settleEach,
 } from '@canopy/desktop-shared/node/lib/detached-work';
 
+// Script actions read source info as the trusted main process.
+const SCRIPT_SOURCE_INFO_CALLER: CanopyCallerDescriptor = {
+  principalId: 'local-desktop-user',
+  clientInstanceId: 'electron-main-script-actions',
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  interfaceKind: 'desktop',
+  grants: [CORE_SCRIPT_GRANTS.read],
+};
+
 const NOOP_SUCCESS: ScriptRunResponse = {
   success: true,
   exitCode: 0,
@@ -110,6 +131,7 @@ interface ScriptExecution {
   worktreeId: string;
   script: ScriptDescriptor;
   invocation: ScriptInvocation;
+  /** The checkout the worker projects `context` onto, for host prechecks. */
   cwd: string;
   context: WorkerScriptContext;
   command: string;
@@ -118,20 +140,37 @@ interface ScriptExecution {
 }
 
 export interface RunScriptOptions {
+  portalCommandId?: string;
+  /**
+   * The script the caller checked before starting it. When the resolved
+   * script no longer matches (a different command, or now interactive), the
+   * run is refused instead of running a command the caller never saw.
+   */
   expectedScript?: {
     command: string;
     interactive: boolean;
     shell?: CommandShellDefinition;
   };
+  /**
+   * The run's execution id, when the caller derives it to make a retry find
+   * the same run (CAN-5830); otherwise a fresh one.
+   */
   runId?: string;
+  /**
+   * Admit the run under a ledger receipt keyed by `runId`, so a run the same
+   * id already started, for this script or another, starts nothing.
+   */
   keyed?: boolean;
   onExecutionStarted?: () => void;
   onRendererStarted?: (event: ScriptStartedEvent) => void;
   onRendererOutput?: (event: ScriptOutputEvent) => void;
   onRendererComplete?: (event: ScriptCompleteEvent) => void;
+  onChunk?: (chunk: { stream: 'stdout' | 'stderr'; text: string }) => void;
+  onRunUpdate?: (run: RemoteControlScriptRun) => void;
 }
 
 export interface StopScriptOptions {
+  portalCommandId?: string;
   onRendererComplete?: (event: ScriptCompleteEvent) => void;
 }
 
@@ -145,6 +184,14 @@ function validateWorktree(target: {
 
 function emitScriptRun(run: RemoteControlScriptRun): void {
   publishForeignScriptActivity(run);
+}
+
+function notifyScriptRunUpdate(
+  run: RemoteControlScriptRun,
+  options: RunScriptOptions,
+): void {
+  options.onRunUpdate?.(run);
+  emitScriptRun(run);
 }
 
 async function resolveScriptExecution(
@@ -306,6 +353,7 @@ export async function runScript(
     expected &&
     (!execution ||
       execution.command !== expected.command ||
+      // The same command text can behave differently under another shell.
       JSON.stringify(execution.shell ?? null) !==
         JSON.stringify(expected.shell ?? null) ||
       resolveEffectiveScriptInteractive({
@@ -330,6 +378,7 @@ export async function runScript(
   }
   let outputTail = '';
   const runId = options.runId ?? randomUUID();
+  // The worker writes the run log; this names the run it starts.
   const ref = {
     projectId: execution.projectId,
     worktreeId: execution.worktreeId,
@@ -345,17 +394,21 @@ export async function runScript(
       runId,
     ),
   );
-  emitScriptRun(
+  notifyScriptRunUpdate(
     buildRemoteControlScriptRun({
       execution,
       runId,
       status: 'running',
       outputTail,
     }),
+    options,
   );
   let executionError: unknown;
   let response: ScriptRunResponse;
   try {
+    // Archival makes teardown rows non-interactive while it waits, so a PTY
+    // launched for teardown would be impossible to reach. Other interactive
+    // scripts stay terminal-backed and intentionally have no hidden timeout.
     const interactive = resolveEffectiveScriptInteractive({
       scriptName: execution.script.scriptName,
       configuredInteractive: execution.script.interactive,
@@ -392,15 +445,19 @@ export async function runScript(
               `${outputTail}${outputTail && text ? '\n' : ''}${text}`,
               RUN_TAIL_MAX_BYTES,
             );
-            emitScriptRun(
+            options.onChunk?.({ stream: 'stdout', text });
+            notifyScriptRunUpdate(
               buildRemoteControlScriptRun({
                 execution,
                 runId: ref.runId,
                 status: 'running',
                 outputTail,
               }),
+              options,
             );
           },
+          // Execution starts once the process spawns; a launch failure
+          // resolves the run without signalling a start.
           onProcessStarted: (): void => {
             options.onExecutionStarted?.();
           },
@@ -418,7 +475,7 @@ export async function runScript(
       durationMs: 0,
     };
   }
-  emitScriptRun(
+  notifyScriptRunUpdate(
     buildRemoteControlScriptRun({
       execution,
       runId: ref.runId,
@@ -426,6 +483,7 @@ export async function runScript(
       outputTail,
       finishedAt: new Date().toISOString(),
     }),
+    options,
   );
   options.onRendererComplete?.(
     createScriptCompleteEvent(
@@ -445,6 +503,12 @@ export async function runScript(
   return response;
 }
 
+/**
+ * Stop every tracked running script for a worktree. Used by the Split PR start
+ * handler to terminate the worktree's running scripts before acquiring the
+ * lock. Best-effort: individual stop failures are swallowed so one stuck run
+ * does not block termination of the rest.
+ */
 export async function stopWorktreeScripts(
   request: {
     projectId: string;
@@ -463,6 +527,12 @@ export async function stopWorktreeScripts(
   }
   await settleAll(
     Array.from(keys, (scriptKey) =>
+      // Deliberately swallow per-script stop failures: this is a best-effort
+      // bulk teardown (e.g. before a split workflow acquires its lock), and one
+      // script failing to stop must not abort stopping the rest or reject the
+      // whole call. This module has no logger/observability seam, so the
+      // failure is intentionally dropped rather than surfaced. If a diagnostic
+      // sink is added to this file later, log the error here.
       stopScript(
         {
           projectId: request.projectId,
@@ -481,6 +551,15 @@ const SETUP_SCRIPT_ROLES: ReadonlySet<string> = new Set([
   'after-setup',
 ]);
 
+/**
+ * Cancel a worktree's automatic setup so its removal can start at once: setup
+ * steps that have not started never start, and running ones are ended, along
+ * with any other run of the same scripts.
+ * Stopping only the running script would let the sequence start its next
+ * step (a repo setup or after-setup) under the removal. Main owns this
+ * because the renderer tracks script runs only for the worktrees it has
+ * loaded.
+ */
 export async function cancelWorktreeSetup(
   request: { projectId: string; worktreeId: string },
   options: StopScriptOptions = {},
@@ -490,6 +569,8 @@ export async function cancelWorktreeSetup(
     request.projectId,
     request.worktreeId,
   );
+  // The setup scripts are found among every concrete run: the per-key list
+  // would hide a setup run behind a manual run of the same script.
   const setupScriptKeys = new Set(
     listTrackedShellScripts()
       .filter(
@@ -501,6 +582,15 @@ export async function cancelWorktreeSetup(
       )
       .map(({ scriptKey }) => scriptKey),
   );
+  // A manual run of a setup script is drained with it. The renderer shows a
+  // script's runs as one row, so once the setup run completes that row the
+  // removal can no longer see the manual run to stop it before teardown.
+  // Draining rather than stopping leaves no setup child behind its shell.
+  // The invocation and the setup role also find a daemon setup run an
+  // earlier Electron main sent, which its quit left running and only the run
+  // log holds, even when a later manual run of its key is the logged row
+  // (CAN-4737). Best effort, as in stopWorktreeScripts: the removal drains
+  // whatever is still running.
   const stopped = await drainTrackedShellScriptRunsForWorktree(
     request,
     ({ scriptKey, invocation, script }) =>
@@ -517,6 +607,14 @@ export async function cancelWorktreeSetup(
       await emitCancelledScriptRun(stop, run.tracking.runId);
     }),
   );
+}
+
+export async function cancelScript(
+  request: ScriptStopRequest,
+  options: StopScriptOptions = {},
+): Promise<{ ok: true }> {
+  await stopScript(request, options);
+  return { ok: true };
 }
 
 export async function stopScript(
@@ -558,6 +656,7 @@ export async function stopScript(
   return response;
 }
 
+/** Tell the renderer a stopped run completed; the worker closed its log. */
 function reportStoppedScript(
   request: ScriptStopRequest,
   stopped: StoppedTrackedShellScript,
@@ -578,6 +677,11 @@ function reportStoppedScript(
   }
 }
 
+/**
+ * Publish that the script's latest run was cancelled. With `runId`, only
+ * when that run is still the latest one: a newer run of the same script was
+ * not the one stopped.
+ */
 async function emitCancelledScriptRun(
   request: ScriptStopRequest,
   runId?: string,
@@ -601,12 +705,16 @@ function resolveScriptRunLogStatus(args: {
   completedAt?: string;
 } {
   const { execution } = args;
+  // A restart left an orphaned run's process running and could not prove it
+  // the run's own, so it shows as running until its Stop lands (CAN-6482).
   if (execution.status === 'orphaned')
     return {
       snapshotStatus: 'running',
       remoteControlRunStatus: 'running',
       completedAt: execution.completedAt ?? undefined,
     };
+  // A lost run (a restart interrupted it) shows as cancelled, as a stale
+  // running run always has; `worker.script.*` reports it as lost.
   const isStaleRunning =
     execution.status === 'lost' ||
     (execution.status === 'running' &&
@@ -626,6 +734,7 @@ function resolveScriptRunLogStatus(args: {
   };
 }
 
+/** `caller` is a window's own when it asked; main's reads act as core. */
 export async function readScriptRunTail(
   request: {
     projectId: string;
@@ -661,6 +770,8 @@ export async function readScriptRunTail(
       localId: meta.executionId,
       runId: meta.executionId,
       scriptId: meta.script.scriptKey,
+      // Transport plan §1.2: scriptKey is canonical; scriptId is a legacy
+      // alias that MUST equal scriptKey while the rollout is in flight.
       scriptKey: meta.script.scriptKey,
       scriptName: meta.script.scriptName,
       name: meta.script.label,
@@ -675,6 +786,20 @@ export async function readScriptRunTail(
   };
 }
 
+export async function readAndEmitScriptRunTail(request: {
+  projectId: string;
+  worktreeId: string;
+  scriptKey: string;
+  maxLines?: number;
+}): Promise<{ lines: string[]; run?: RemoteControlScriptRun }> {
+  const result = await readScriptRunTail(request);
+  if (result.run) {
+    emitScriptRun(result.run);
+  }
+  return result;
+}
+
+/** `caller` as for {@link readScriptRunTail}. */
 export async function loadWorktreeScriptRuns(
   request: {
     projectId: string;
@@ -747,6 +872,8 @@ function buildRemoteControlScriptRun(input: {
     localId: input.runId,
     runId: input.runId,
     scriptId: input.execution.script.scriptKey,
+    // Transport plan §1.2: scriptKey is canonical; scriptId is a legacy
+    // alias that MUST equal scriptKey while the rollout is in flight.
     scriptKey: input.execution.script.scriptKey,
     scriptName: input.execution.script.scriptName,
     name: input.execution.script.label,
@@ -770,10 +897,32 @@ function trimUtf8Tail(value: string, maxBytes: number): string {
   return bytes.subarray(start).toString('utf8');
 }
 
+/**
+ * Source info for the script actions host, through
+ * `core.script.definition.get` with the trusted main-process caller.
+ */
+export async function getScriptSourceInfo(
+  request: ScriptSourceInfoRequest,
+): Promise<ScriptSourceInfoResponse> {
+  return readScriptSourceInfo(
+    getActiveDesktopRuntime(),
+    SCRIPT_SOURCE_INFO_CALLER,
+    request,
+  );
+}
+
 type ScriptWorkspaceItem =
   | NonNullable<Awaited<ReturnType<typeof readSingleRepoWorkspace>>>
   | Awaited<ReturnType<typeof readMultiRepoWorkspace>>;
 
+/**
+ * The Code project's sidebar item, read from its own index entry, config and
+ * worktree list instead of projecting every indexed workspace (CAN-6944).
+ * Cowork projects have no scripts. Like the full projection, a project whose
+ * read fails or cannot be projected is absent, and among entries repeating an
+ * id the lowest `order` that projects wins. Other workspaces are not read, so
+ * their inline repairs wait for their own next read.
+ */
 export async function readScriptWorkspaceItem(
   workspaceId: string,
 ): Promise<ScriptWorkspaceItem | null> {
@@ -795,7 +944,9 @@ export async function readScriptWorkspaceItem(
           ? await readSingleRepoWorkspace(entry, collector)
           : await readMultiRepoWorkspace(entry, collector);
       if (item) return item;
-    } catch {}
+    } catch {
+      // The full projection drops a workspace whose read throws.
+    }
   }
   return null;
 }
@@ -825,6 +976,7 @@ export async function listScripts(input?: {
           workspaceLocalId,
           worktreeLocalId,
           scriptId: descriptor.scriptKey,
+          // Transport plan §1.2 canonical fields.
           scriptKey: descriptor.scriptKey,
           scriptName: descriptor.scriptName,
           name: descriptor.label,
@@ -854,6 +1006,7 @@ export async function listScripts(input?: {
         workspaceLocalId,
         worktreeLocalId,
         scriptId: descriptor.scriptKey,
+        // Transport plan §1.2 canonical fields.
         scriptKey: descriptor.scriptKey,
         scriptName: descriptor.scriptName,
         name: descriptor.label,
@@ -895,6 +1048,7 @@ export async function listScripts(input?: {
             workspaceLocalId,
             worktreeLocalId,
             scriptId: descriptor.scriptKey,
+            // Transport plan §1.2 canonical fields.
             scriptKey: descriptor.scriptKey,
             scriptName: descriptor.scriptName,
             name: descriptor.label,
@@ -912,7 +1066,9 @@ export async function listScripts(input?: {
   return [...rootRows, ...repoRows.flat()];
 }
 
+/** A configured worktree script and the request that runs it. */
 export interface WorktreeScriptEntry {
+  /** Resolved descriptor, including the command; callers decide what to expose. */
   descriptor: ScriptDescriptor;
   request: ScriptRunRequest;
 }
@@ -929,6 +1085,12 @@ function toScriptEntries(
   );
 }
 
+/**
+ * Enumerate the scripts configured for a Code project worktree, resolved with
+ * the same layers {@link runScript} uses, without running anything. Unlike
+ * {@link listScripts}, each descriptor keeps runner metadata such as
+ * `interactive`. Cowork and unknown projects have no scripts.
+ */
 export async function listWorktreeScriptEntries(target: {
   projectId: string;
   worktreeId: string;
@@ -1041,6 +1203,8 @@ export async function listScriptRuns(input?: {
         localId: meta.executionId,
         runId: meta.executionId,
         scriptId: script.scriptId,
+        // Transport plan §1.2 canonical fields, mirrored from the descriptor
+        // we already carry on the summary row.
         scriptKey: script.scriptKey,
         scriptName: script.scriptName,
         name: script.name,
@@ -1050,6 +1214,9 @@ export async function listScriptRuns(input?: {
         status: remoteControlRunStatus,
         startedAt: meta.startedAt,
         finishedAt: completedAt,
+        // Phase 7 cleanup: only the canonical `outputTail` is populated;
+        // the deprecated `logTail` alias was removed from RemoteControlScriptRun
+        // along with this dual-population.
         outputTail: lines.join('\n'),
       } satisfies RemoteControlScriptRun;
     }),

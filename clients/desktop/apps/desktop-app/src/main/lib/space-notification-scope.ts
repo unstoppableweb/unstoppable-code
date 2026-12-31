@@ -8,6 +8,14 @@ const ADVISORY_PROJECT_IDS: ReadonlySet<string> = new Set(
   ADVISORY_WORKSPACE_PROJECT_IDS,
 );
 
+/**
+ * The space a chat's notifications belong to (CAN-3615). Code-review chats
+ * run under a sentinel project id, with the review scope key in the worktree
+ * slot; they count toward the real worktree their registry records, as the
+ * renderer's chat scope does. App Advisor, the Pipeline Assistant and legacy
+ * plan chats belong to no space, and an unregistered sentinel has none
+ * either; all keep the default.
+ */
 export async function resolveSpaceNotificationScope(
   target: SpaceNotificationScope,
 ): Promise<SpaceNotificationScope | null> {

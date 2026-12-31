@@ -1,3 +1,25 @@
+/**
+ * One computer of the Remote Control workload (CAN-7754), run in its own
+ * worker thread so its event loop stands in for that computer's Electron
+ * main. The `host` is the controlled computer, the `controller` the one the
+ * person sits at.
+ *
+ * Both run the desktop app's own session layer: device keys, the encrypted
+ * handshake, AES-GCM per fragment, V8 serialize plus deflate in the message
+ * codec, resume retention and acks, and the RPC peer. The controller also
+ * parses each push with the same schema as `client/host-connection.ts` and
+ * structured-clones it to its window, as `webContents.send` does. The host
+ * parses each invoke with the schema `host/host-session.ts` uses.
+ *
+ * Not included: the host's capture of its own renderer pushes (bridge
+ * window, interest filters, push summary) and anything behind a tunnelled
+ * channel. Those change no transport cost, and the workload measures the
+ * transport.
+ *
+ * The `canopy-transport/*` imports are resolved by the runner's bundler
+ * against the checkout being measured (see `bundle.mjs`), so one harness can
+ * measure a baseline and a candidate checkout.
+ */
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { getHeapStatistics, serialize } from 'node:v8';
 import { parentPort, workerData } from 'node:worker_threads';
@@ -34,15 +56,25 @@ if (role !== 'host' && role !== 'controller') {
   throw new Error(`Unknown role ${String(role)}`);
 }
 
+/** Wall-clock milliseconds that agree across the threads of one process. */
 const now = () => performance.timeOrigin + performance.now();
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * The histogram records each interval of a timer that fires every
+ * `resolution` ms, so a loop that never blocks reads `resolution`. Delay is
+ * the interval minus that.
+ */
 const LOOP_DELAY_RESOLUTION_MS = 10;
 const loopDelay = monitorEventLoopDelay({
   resolution: LOOP_DELAY_RESOLUTION_MS,
 });
 loopDelay.enable();
 
+/**
+ * The relay: frames cross to the peer's thread over a MessagePort, in order,
+ * one copy per frame as the socket write makes. Presence never changes.
+ */
 class PortRelay {
   constructor(port, deviceId) {
     this.port = port;
@@ -97,10 +129,12 @@ const counters = {
   messagesOut: 0,
   messagesIn: 0,
   parseFailures: 0,
+  /** Sends the session refused (closed, or the relay refused the frame). */
   rejectedSends: 0,
 };
 
 function threadCpuMs() {
+  // Per-thread CPU time; absent on runtimes that predate it.
   if (typeof process.threadCpuUsage !== 'function') return null;
   const usage = process.threadCpuUsage();
   return (usage.user + usage.system) / 1000;
@@ -184,9 +218,14 @@ async function request(channel, args) {
   return result;
 }
 
+// ---------------------------------------------------------------- host side
+
+/** Payloads made before the measured window, so making them costs nothing there. */
 let terminalFrames = [];
 let pages = [];
+/** How far the last paced run finished behind its cadence. */
 let scheduleLagMs = 0;
+/** Mean V8-serialized size of a transcript page, before compression. */
 let transcriptPageSerializedBytes = null;
 
 function prepareHostPayloads() {
@@ -216,6 +255,7 @@ function prepareHostPayloads() {
   }
 }
 
+/** The keys `validateChatTranscriptPageRequest` (main's handler) accepts. */
 const TRANSCRIPT_REQUEST_KEYS = new Set([
   'projectId',
   'worktreeId',
@@ -228,6 +268,11 @@ const TRANSCRIPT_REQUEST_KEYS = new Set([
   'transcriptRevision',
 ]);
 
+/**
+ * Answers a transcript page request shaped as the renderer sends it: no
+ * cursor for the newest page, then the previous page's `before` and
+ * `transcriptRevision`. A request main's handler would refuse is refused.
+ */
 function transcriptPageFor(pageRequest) {
   if (
     pageRequest === null ||
@@ -264,6 +309,7 @@ function hostRequest(method, params) {
   const invoke = InvokeRequestParamsSchema.parse(params);
   if (invoke.channel === TERMINAL_WRITE) {
     const [write] = invoke.args;
+    // The shell echoes the keystroke back as terminal output.
     setImmediate(() => {
       push(TERMINAL_OUTPUT, [
         {
@@ -287,6 +333,12 @@ function hostRequest(method, params) {
   return Promise.reject(new Error(`Unexpected channel ${invoke.channel}`));
 }
 
+/** Sends at a steady rate for `durationMs`; returns how many pushes went out. */
+/**
+ * Sends every tick of the scenario's cadence, however late: a busy loop
+ * delivers the full traffic and reports how far it fell behind, instead
+ * of quietly sending less.
+ */
 async function runPaced({ durationMs, intervalMs, send }) {
   const startedAt = now();
   const ticks = Math.ceil(durationMs / intervalMs);
@@ -357,6 +409,13 @@ async function runHost(durationMs) {
   return 0;
 }
 
+// ---------------------------------------------------------- controller side
+
+/**
+ * The current run's probe loop: `stopAt` is set when the sample stops it,
+ * `wake` cuts its wait short and `done` settles once it has sent every
+ * probe that fell due up to `stopAt`.
+ */
 let probes = null;
 
 function controllerEvent(name, payload) {
@@ -374,12 +433,22 @@ function controllerEvent(name, payload) {
   });
 }
 
+/** Probes sent by the current run; every one must come back as an echo. */
 let probesSent = 0;
 
+/**
+ * Sends a keystroke probe every `ECHO_PROBE_INTERVAL_MS` on a fixed
+ * schedule. Each probe carries its scheduled time, so a probe that falls
+ * due while the controller's loop is blocked is sent late and its latency
+ * includes the stall, instead of quietly not being sent. Stopping sends
+ * every probe that fell due before the stop, even while the loop waits.
+ */
 async function runEchoProbes(run) {
   const startedAt = now();
   for (let seq = 0; ; seq += 1) {
     const dueAt = startedAt + seq * ECHO_PROBE_INTERVAL_MS;
+    // A timer can fire a fraction of a millisecond early, so wait until the
+    // probe is due; never send a probe before the time it carries.
     while (run.stopAt === undefined && now() < dueAt) {
       await new Promise((resolve) => {
         run.wake = resolve;
@@ -399,6 +468,7 @@ async function runEchoProbes(run) {
   }
 }
 
+/** Stops the probe loop once every probe due by now has been sent. */
 async function stopEchoProbes() {
   const run = probes;
   if (!run) return;
@@ -412,6 +482,7 @@ async function runTranscriptPages(pageCount) {
   for (let page = 0; page < pageCount; page += 1) {
     if (page > 0) await delay(scenario.pageIntervalMs);
     const startedAtMs = now();
+    // The newest page first, then older pages by the previous page's cursor.
     const result = await request(TRANSCRIPT_PAGE, [
       {
         projectId: 'perf-project',
@@ -426,6 +497,7 @@ async function runTranscriptPages(pageCount) {
             }),
       },
     ]);
+    // A page that is missing or short is not a delivered page.
     if (
       result?.view !== 'turns' ||
       !Array.isArray(result.turns) ||
@@ -442,6 +514,8 @@ async function runTranscriptPages(pageCount) {
   }
 }
 
+// ------------------------------------------------------------ coordination
+
 async function connect(peer) {
   if (role === 'host') {
     manager = new RemoteSessionManager({
@@ -454,6 +528,7 @@ async function connect(peer) {
         expiresAt: null,
       }),
       onIncomingSession: (session) => {
+        // Today's desktop controller and host both offer transport resume.
         session.setResumeNegotiated(true);
         rpc = new RpcPeer(session, {
           onRequest: hostRequest,
@@ -485,6 +560,7 @@ async function connect(peer) {
   parentPort.postMessage({ type: 'connected' });
 }
 
+/** One run of the scenario's traffic; `scale` shortens the warm-up run. */
 async function run(scale) {
   if (role === 'host') {
     const durationMs = (scenario.durationMs ?? 0) * scale;

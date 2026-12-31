@@ -27,6 +27,7 @@ export interface EffectiveWorkspaceConfig {
   unresolvedManifestRepoIds: string[];
   localConfig: WorkspaceSettingsDataResponse['localConfig'];
   alwaysShow?: boolean;
+  /** Organization ownership from the local config; manifests never set it. */
   owner?: WorkspaceConfigFile['owner'];
   temporary?: boolean;
   temporarySourceWorkspaceIds?: string[];
@@ -35,6 +36,7 @@ export interface EffectiveWorkspaceConfig {
 
 export async function readEffectiveWorkspaceConfig(
   workspaceId: string,
+  /** An already-read local config, so the caller's read is the one used. */
   preReadLocalConfig?: WorkspaceConfigFile,
 ): Promise<EffectiveWorkspaceConfig> {
   const localConfig =
@@ -109,6 +111,11 @@ export async function readEffectiveWorkspaceConfig(
   };
 }
 
+/**
+ * `workspace:read-settings-data`, answered by core-daemon (CAN-9912). Main
+ * only rewrites legacy `account:<id>` plugin refs in the reply, as its own
+ * config read does; nothing is read in process.
+ */
 export async function readWorkspaceSettingsData(
   workspaceId: string,
   worktreeId?: string,

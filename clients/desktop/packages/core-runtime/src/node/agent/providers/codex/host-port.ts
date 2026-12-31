@@ -1,5 +1,14 @@
 import type { PlanExitRequestEvent } from '@canopy/agent-transcript/chat-state/types';
 import type { DelegationParent } from '../../../chat/delegation/parent';
+/*
+ * What the Codex provider runtime asks of the host process (CAN-9909, Lane 3 PR 5).
+ *
+ * Electron main composes this port in `canopy-runtime/desktop-runtime.ts`
+ * (backed by `agent-host-adapters/desktop-codex-provider-host.ts`). A daemon
+ * agent host composes it from its own services and host-request adapters.
+ * Codex provider modules in `@canopy/desktop-shared/node/agent/providers/codex/*`
+ * never import `electron` or anything from `apps/desktop-app`.
+ */
 import type { PersistedChatMessage } from '@canopy/agent-transcript';
 import type { AssistantMode } from '@canopy/agent-transcript/chat-state/assistant-mode';
 import type { ModelHarness } from '@canopy/agent-transcript/chat-state/model-harnesses';
@@ -26,7 +35,6 @@ import type { GatewayModelEntry } from '@canopy/protocol/llm-gateway';
 import type {
   InvocableInventoryEntry,
   InvocableInventoryKind,
-  InvocableInventoryProvider,
 } from '@canopy/agent-transcript/chat-state/invocable-inventory';
 import type {
   TelemetryAttentionReason,
@@ -360,6 +368,7 @@ export interface CodexProviderHostModelGatewayAndRoutingPort {
     readonly speed: CodexSpeed;
     readonly route: CodexSpeedRouteFactsContract;
   }): Promise<CodexSpeedAdmissionContract>;
+  /** Synchronous account evidence at the app-server write boundary. */
   getCodexSpeedCatalogSnapshot(): CodexSpeedCatalogContract;
   readCodexSpeedCatalog(options?: {
     readonly route?: 'account-proxy';
@@ -516,11 +525,8 @@ export interface CodexProviderHostWorkspaceAndChatPort {
     readonly projectId: string;
     readonly chatId: string;
   }): boolean;
+  /** CAN-10156: the Bot chat session's tools with the Bot modes switch on. */
   botChatSessionHasDecisionTool?(target: {
-    readonly projectId: string;
-    readonly chatId: string;
-  }): boolean;
-  botChatSessionHasWorkTools?(target: {
     readonly projectId: string;
     readonly chatId: string;
   }): boolean;
@@ -724,6 +730,10 @@ export interface CodexResolvedPluginsContract {
   readonly mcpServers: Record<string, unknown>;
   readonly mcpServerBindings: Record<string, unknown>;
   readonly mcpCapabilityIdentities?: Record<string, unknown>;
+  readonly mcpAuthTargets?: Record<
+    string,
+    { serverId: string; configId: string }
+  >;
   readonly warnings: string[];
   readonly timings?: {
     selectionMs: number;
@@ -752,7 +762,7 @@ export interface CodexProviderHostPluginsPort {
     readonly selections: ChatTabPluginSelections;
     readonly preferences?: CodexHostExtension<'preferencesData'>;
   }>;
-  loadCachedInventory(providerType?: InvocableInventoryProvider): Promise<{
+  loadCachedInventory(): Promise<{
     readonly entries: readonly InvocableInventoryEntry[];
   } | null>;
   matchInvocationEntry<
@@ -797,6 +807,22 @@ export interface CodexProviderHostPluginsPort {
 export interface CodexCanopyToolDefinitionsCatalog {
   readonly descriptions: Record<string, string>;
   readonly schemas: Record<string, CodexJsonValue>;
+  parseRespondToComment(args: unknown):
+    | {
+        readonly success: true;
+        readonly data: {
+          readonly threadId: string;
+          readonly body: string;
+          readonly resolve?: boolean;
+        };
+      }
+    | { readonly success: false };
+  parseGetReviewComments(args: unknown):
+    | {
+        readonly success: true;
+        readonly data: { readonly threadId?: string };
+      }
+    | { readonly success: false };
   parseWatchCommand(args: unknown):
     | {
         readonly success: true;
@@ -939,7 +965,6 @@ export interface CodexProviderHostToolsPort {
     readonly includeLedger: boolean;
     readonly includeMemory: boolean;
     readonly includeDecision?: boolean;
-    readonly includeWork?: boolean;
     readonly includeUiState: boolean;
     readonly includeShowFiles?: boolean;
     readonly toolSchemaProfile?: AiGatewayToolSchemaProfile;
@@ -1221,12 +1246,21 @@ export interface CodexProviderHostDelegationPort {
     runtimeRoots?: readonly string[];
     toolchainReadRoots?: readonly string[];
     temporaryDirectory?: string;
-    missingPaths?: readonly string[];
   }): Record<string, CodexJsonValue | undefined>;
 }
 
+/**
+ * Full host port required by the Codex provider runtime in
+ * `@canopy/desktop-shared/node/agent/providers/codex/*`.
+ */
 export interface CodexProviderHostPort {
+  /** Whether the host app is packaged (replaces direct `electron` `app.isPackaged`). */
   readonly isPackaged: () => boolean;
+  /**
+   * Ensures host-specific CodexRuntimeService hooks (client info, resource monitor, diagnostics) are configured.
+   * Desktop hosts configure these at module-load time via a side-effect import in the host adapter; callers
+   * invoke this to signal they need hooks in place before execution begins.
+   */
   readonly ensureRuntimeHostHooksConfigured: () => void;
   readonly paths: CodexProviderHostPathsPort;
   readonly logging: CodexProviderHostLoggingPort;

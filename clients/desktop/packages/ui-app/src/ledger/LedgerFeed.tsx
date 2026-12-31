@@ -96,16 +96,22 @@ import {
 import type { LedgerFeedScopeOption } from './LedgerFeedComposer';
 import { Divider } from '@canopy/ui-shared/components';
 
+/** Typing settles this long before the search runs. */
 const SEARCH_DEBOUNCE_MS = 250;
+/** After a committed change, the Feed looks for new activity this much later. */
 export const LEDGER_FEED_CHANGE_DELAY_MS = 2_000;
+/** While on screen, the Feed looks for new activity this often. */
 export const LEDGER_FEED_POLL_MS = 60_000;
 
+/** The person, when the host does not name them. */
 const DEFAULT_PERSON_NAME = 'You';
 
+/** A host without a Ledger of its own names none of its scopes. */
 function describeNoScope(): null {
   return null;
 }
 
+/** A row's work when this device has no name for it. */
 const SCOPE_KIND_LABELS: { readonly [Kind in LedgerScopeKind]: string } = {
   code_worktree: 'Worktree',
   cowork_entry: 'Task',
@@ -113,6 +119,7 @@ const SCOPE_KIND_LABELS: { readonly [Kind in LedgerScopeKind]: string } = {
   global: LEDGER_GLOBAL_CONTEXT_LABEL,
 };
 
+/** A row's work as this device names it, else by its owner or kind. */
 function localRowContext(
   row: LedgerFeedRow,
   scope: LedgerViewScope,
@@ -126,6 +133,7 @@ function localRowContext(
   return SCOPE_KIND_LABELS[row.scopeKind];
 }
 
+/** A remote row's work: only a global row names it, by its owner. */
 function remoteRowContext(row: LedgerFeedRow): string | undefined {
   if (row.scopeKind !== 'global') return undefined;
   return row.global === undefined
@@ -133,27 +141,50 @@ function remoteRowContext(row: LedgerFeedRow): string | undefined {
     : ledgerGlobalContextLabel(row.global.owner, row.global.organizationName);
 }
 
+/**
+ * What only a host that holds a Ledger itself offers (`ledgerLocal`): its
+ * scopes' views and their changes, the composer, corrections, status and
+ * owner changes, navigation to sources and files. A host that only reads
+ * the mirror (`ledgerFeed` alone) passes none, and its Feed reads only.
+ */
 export interface LedgerFeedLocal {
+  /** This device's Ledger: its committed changes and its scopes' views. */
   readonly client: LedgerClient;
   readonly navigator: LedgerNavigator;
+  /** Finds files for an entry's references; without it none can be added. */
   readonly files?: LedgerFilePicker;
+  /** The view store of one of this device's scopes, created on first use. */
   readonly scopeStore: LedgerViewStoreFor;
+  /** Whether a scope's own view holds a draft, read without creating it. */
   readonly scopeHasDraft: (scope: LedgerViewScope) => boolean;
+  /** This device's name for a scope, such as its project and task. */
   readonly describeScope: (scope: LedgerViewScope) => string | null;
+  /** The projects and tasks a new entry can go to. */
   readonly addableScopes: readonly LedgerFeedScopeOption[];
 }
 
 export interface LedgerFeedProps {
+  /** The Feed's view state; it outlives the page, so returning restores it. */
   readonly store: LedgerFeedStore;
+  /** This device's Ledger, when the host holds one (`ledgerLocal`). */
   readonly local?: LedgerFeedLocal;
+  /** The audience tabs, in order; every one by default. */
   readonly audiences?: readonly LedgerFeedAudience[];
+  /** Whether the Feed is on screen; it looks for new activity only then. */
   readonly visible: boolean;
+  /** Opens sign-in, for the notice a signed-out Feed shows. */
   readonly onSignIn?: () => void;
+  /** The person's name, for the composer and correction avatars. */
   readonly personName?: string;
+  /** This device's names for a scope, used for Activity work paths. */
   readonly scopeNames?: LedgerScopeNamesFor;
+  /** Opens a scope named by an Activity work path. */
   readonly onOpenScope?: (scope: LedgerViewScope) => void;
+  /** An ancestor's scroller; when supplied, this Feed adds no scroll pane. */
   readonly scrollElement?: () => HTMLElement | null;
+  /** Adds the page's Activity heading and audience controls. */
   readonly heading?: boolean;
+  /** Registers an opener for this device's entries in a known scope. */
   readonly registerLocalEntryOpener?: (
     opener: LedgerFeedLocalEntryOpener | null,
   ) => void;
@@ -181,6 +212,11 @@ function attributionOf(
   }
 }
 
+/**
+ * Who can change a row of another device or a teammate, and where. `key`
+ * identifies the note for the slot cache; a teammate's name in `content` is
+ * blocked from session replay.
+ */
 function readOnlyNote(attribution: LedgerEntryRowAttribution | null): {
   readonly key: string;
   readonly content: ReactNode;
@@ -204,6 +240,7 @@ function readOnlyNote(attribution: LedgerEntryRowAttribution | null): {
   return { key: `device:${text}`, content: text };
 }
 
+/** What the Feed could not include, and how to get it back. */
 function FeedNotice({
   notice,
   onRetry,
@@ -247,6 +284,13 @@ function FeedNotice({
   return null;
 }
 
+/**
+ * The global Feed: one centered column of entry threads, with the composer
+ * at its top. This device's entries open in their scope's view, where they
+ * change; entries from elsewhere are read only. Entering the page shows
+ * fresh results. While it stays open, newer activity waits behind "Show new
+ * activity" so it never moves what the person is reading.
+ */
 export function LedgerFeed({
   store,
   local,
@@ -298,15 +342,22 @@ export function LedgerFeed({
         state.queryText.trim().length > 0,
     })),
   );
+  // Only the active target is observed here; the composer row subscribes to
+  // the rest of its draft state so editing never renders the thread list.
   const composerScope = store((state) => state.composer.scope);
   const [ownersScope, setOwnersScope] = useState<LedgerViewScope | null>(null);
   const [startedCorrectionScopes, setStartedCorrectionScopes] = useState<
     ReadonlyMap<string, LedgerViewScope>
   >(() => new Map());
+  // Bumped when the host replaced a watched scope's view, to watch the new one.
   const [scopeStoreEpoch, setScopeStoreEpoch] = useState(0);
   const [openError, setOpenError] = useState<LedgerOpenError | null>(null);
+  // Try again keeps the failed Feed on screen, its capsule spinning, until the
+  // read settles, instead of blanking to the loading line.
   const listRetry = useRetry(() => store.getState().load({ refresh: true }));
   const [retriedProblem, setRetriedProblem] = useState(list.problem);
+  // Only while the list is still loading: a newer read (a search, a filter)
+  // that settles first replaces the kept failure at once.
   const listRetrying = listRetry.retrying && list.status === 'loading';
   const shownProblem =
     list.status === 'problem' && list.problem !== null
@@ -325,10 +376,14 @@ export function LedgerFeed({
   );
   const now = useLedgerNow();
 
+  // Every page entry reads past the host's cache and shows the newest page.
+  // The retained store keeps the search, selection and drafts.
   useEffect(() => {
     void store.getState().load({ refresh: true });
   }, [store]);
 
+  // Account resets reload an idle store. Regaining document visibility only
+  // looks for new activity while the person remains on this page.
   const listIdle = list.status === 'idle';
   useEffect(() => {
     const state = store.getState();
@@ -336,7 +391,10 @@ export function LedgerFeed({
     else if (visible) void state.checkForNewActivity();
   }, [store, listIdle, visible]);
 
+  // A committed change on this device: look again shortly after. A written
+  // title also reaches a loaded row the look would miss, on any page.
   useEffect(() => {
+    // Without a Ledger of its own, nothing commits here: the poll looks.
     if (client === undefined) return undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const unsubscribe = client.subscribeChanges((event) => {
@@ -366,7 +424,9 @@ export function LedgerFeed({
         const entry =
           result.status === 'ok' ? ledgerReadItem(result.value) : null;
         if (entry !== null) store.getState().replaceEntry(entry);
-      } catch {}
+      } catch {
+        // The next look or reload shows the title instead.
+      }
     };
     return (): void => {
       unsubscribe();
@@ -374,6 +434,7 @@ export function LedgerFeed({
     };
   }, [client, store]);
 
+  // Other devices and teammates change nothing here: look now and then.
   useEffect(() => {
     if (!visible) return undefined;
     const interval = setInterval(() => {
@@ -396,12 +457,16 @@ export function LedgerFeed({
     [store],
   );
 
+  // Restores the list's scroll position from before the page unmounted.
   useLayoutEffect(() => {
     if (scrollElement !== undefined) return;
     const element = listScrollRef.current;
     if (element !== null) element.scrollTop = store.getState().scrollTop;
   }, [scrollElement, store]);
 
+  // A new first page (a search, filter or audience) starts at the top: the
+  // store resets the list's place, and the list follows. A look for newer
+  // activity leaves the place alone.
   useEffect(
     () =>
       store.subscribe((state, previous) => {
@@ -488,6 +553,7 @@ export function LedgerFeed({
   const selectedScopeRef = useRef(selectedScope);
   selectedScopeRef.current = selectedScope;
 
+  // Watch only scopes that can presently contribute state to a row or action.
   const rowScopesWithDraft = useMemo(() => {
     if (scopeHasDraft === undefined) return [];
     const scopes = new Map<string, LedgerViewScope>();
@@ -519,6 +585,7 @@ export function LedgerFeed({
   const watchedScopeKeyString = [...candidateScopesByKey.keys()]
     .sort()
     .join('\u001f');
+  // A new epoch looks the same scopes' views up again.
   const watchedLookup = `${String(scopeStoreEpoch)}\u001e${watchedScopeKeyString}`;
   const candidateScopesRef = useRef(candidateScopesByKey);
   candidateScopesRef.current = candidateScopesByKey;
@@ -554,6 +621,8 @@ export function LedgerFeed({
       new Map(scopeRows.map((state) => [ledgerScopeKey(state.scope), state])),
     [scopeRows],
   );
+  // A scope whose corrections all ended is no longer watched for them, so the
+  // host may let its idle view go; a later correction watches it afresh.
   useEffect(() => {
     setStartedCorrectionScopes((current) => {
       let next: Map<string, LedgerViewScope> | null = null;
@@ -567,6 +636,8 @@ export function LedgerFeed({
     });
   }, [scopeRowsByKey]);
 
+  // ledgerRestingRowsState currently makes an equivalent state on each call;
+  // retain one per scope here so the rows' inputs remain stable.
   const restingRowsCache = useRef(new Map<string, LedgerScopeRowsState>());
   const restingRowsFor = useCallback((scope: LedgerViewScope) => {
     const key = ledgerScopeKey(scope);
@@ -577,6 +648,8 @@ export function LedgerFeed({
     return resting;
   }, []);
 
+  // The cache is per component lifetime and is replaced if any host boundary
+  // changes, so a scope's actions never keep an old client or navigator.
   const scopeActionsCache = useMemo(
     () => ({
       boundary: { scopeStore, client, navigator, store },
@@ -587,6 +660,7 @@ export function LedgerFeed({
   const actionsByScope = scopeActionsCache.actionsByScope;
   const actionsForScope = useCallback(
     (scope: LedgerViewScope): LedgerScopeActions | null => {
+      // Only a host that holds the scope can change it.
       if (
         scopeStore === undefined ||
         client === undefined ||
@@ -662,6 +736,7 @@ export function LedgerFeed({
       }
       if (row.origin.kind === 'this_device') {
         const scope = row.origin.scope;
+        // A workflow scope has no project › task path; it keeps its owner.
         if (scopeNames !== undefined && isLedgerTaskViewScope(scope)) {
           return {
             workPath: ledgerScopeWorkPath(scope, scopeNames(scope) ?? null, {
@@ -919,6 +994,8 @@ export function LedgerFeed({
       }),
     [scopeRows, watchedStoresByScope],
   );
+  // A correction the person saves here joins its thread in place at once,
+  // never behind "Show new activity" like activity from elsewhere.
   const onCorrectionSaved = useCallback(
     (entryId: string): void => {
       store.getState().noteOwnEntry(entryId);
@@ -1023,6 +1100,8 @@ export function LedgerFeed({
         currentActions.open(entryId);
         return;
       }
+      // A remote entry with no row, such as a teammate correction's target,
+      // is read from where the open entry came from.
       const remoteOrigin =
         row === undefined
           ? (store.getState().remoteDetail.origin ?? undefined)
@@ -1117,6 +1196,7 @@ export function LedgerFeed({
       </>
     );
   } else if (entries.length === 0 && !list.settled) {
+    // Only before the first read: later searches keep the last result.
     listBody = (
       <>
         {composer}
@@ -1214,6 +1294,8 @@ export function LedgerFeed({
       {listBody}
     </div>
   );
+  // The list's column. With an ancestor's scroller it only holds the list,
+  // which scrolls with the page; otherwise it is the list's own scroller.
   const listPane =
     scrollElement === undefined ? (
       <div

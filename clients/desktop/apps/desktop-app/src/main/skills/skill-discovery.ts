@@ -37,6 +37,7 @@ interface SkillFrontmatter {
 }
 
 export async function getGitHubToken(): Promise<string | null> {
+  // Check environment first
   const envToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
   if (envToken) return envToken;
 
@@ -59,6 +60,10 @@ export async function getGitHubToken(): Promise<string | null> {
   }
 }
 
+/**
+ * Fetch the full tree listing for a GitHub repo at a specific branch.
+ * Tries the given branch, then falls back to `main` and `master`.
+ */
 export async function fetchGitHubTree(
   owner: string,
   repo: string,
@@ -79,6 +84,7 @@ export async function fetchGitHubTree(
   let lastError: Error | null = null;
 
   for (const b of branches) {
+    // Outside the catch, so an abort skips the fallback branch.
     signal?.throwIfAborted();
     try {
       const url = `https://api.github.com/repos/${owner}/${repo}/git/trees/${b}?recursive=1`;
@@ -93,6 +99,10 @@ export async function fetchGitHubTree(
   throw lastError || new Error(`Could not fetch tree for ${owner}/${repo}`);
 }
 
+/**
+ * Discover available skills from a GitHub repository by fetching its
+ * file tree and reading SKILL.md frontmatter.
+ */
 export async function discoverSkillsFromGitHub(
   owner: string,
   repo: string,
@@ -115,6 +125,7 @@ export async function discoverSkillsFromGitHub(
     signal,
   );
 
+  // Check if the repo uses marketplace format
   const hasMarketplace = tree.some((entry) => {
     if (entry.type !== 'blob') return false;
     return (
@@ -123,6 +134,7 @@ export async function discoverSkillsFromGitHub(
     );
   });
 
+  // Find all SKILL.md files in the tree
   const skillMdEntries = tree.filter((entry) => {
     if (entry.type !== 'blob') return false;
     const name = entry.path.split('/').pop();
@@ -134,10 +146,12 @@ export async function discoverSkillsFromGitHub(
   const rawHeaders: Record<string, string> = {};
   if (token) rawHeaders['Authorization'] = `Bearer ${token}`;
 
+  // Fetch and parse each SKILL.md
   const skills: AvailableSkill[] = [];
   const seenNames = new Set<string>();
 
   for (const entry of skillMdEntries) {
+    // Outside the per-entry catch, so an abort ends discovery (CAN-9910 D2e).
     signal?.throwIfAborted();
     try {
       const rawUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${resolvedBranch}/${entry.path}`;
@@ -146,6 +160,7 @@ export async function discoverSkillsFromGitHub(
 
       if (!frontmatter?.name || !frontmatter?.description) continue;
 
+      // Filter internal skills
       if (
         frontmatter.metadata &&
         frontmatter.metadata['internal'] === true &&
@@ -154,12 +169,14 @@ export async function discoverSkillsFromGitHub(
         continue;
       }
 
+      // Deduplicate by name
       const name = frontmatter.name;
       if (seenNames.has(name)) continue;
       seenNames.add(name);
 
+      // sourcePath is the directory containing SKILL.md
       const parts = entry.path.split('/');
-      parts.pop();
+      parts.pop(); // remove SKILL.md
       const sourcePath = parts.join('/') || '.';
 
       skills.push({
@@ -167,7 +184,9 @@ export async function discoverSkillsFromGitHub(
         description: frontmatter.description,
         sourcePath,
       });
-    } catch {}
+    } catch {
+      // Skip skills that fail to fetch/parse
+    }
   }
 
   return { skills, resolvedBranch, hasMarketplace };

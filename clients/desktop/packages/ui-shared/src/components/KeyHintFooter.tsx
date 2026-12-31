@@ -2,7 +2,9 @@ import type { JSX } from 'react';
 import { Kbd } from '../primitives/Kbd';
 
 export interface KeyHint {
+  /** The keys, as for `Kbd`. */
   readonly shortcut: string | readonly string[];
+  /** What the keys do, as a short verb (`move`, `open`, `close`). */
   readonly label: string;
 }
 
@@ -11,6 +13,10 @@ export interface KeyHintFooterProps {
   'data-testid'?: string;
 }
 
+/**
+ * The key legend along the bottom of a picker or palette: each hint is its
+ * caps followed by a one-word verb, left aligned above a hairline.
+ */
 export function KeyHintFooter({
   hints,
   'data-testid': testId = 'key-hint-footer',

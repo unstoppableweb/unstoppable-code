@@ -14,6 +14,7 @@ const target = {
   inWorktreeId: z.string().regex(/^[a-zA-Z0-9_-]{1,200}$/),
 };
 const id = z.string().min(1).max(4096);
+/** Human consent and execution are deliberately absent. */
 export const scriptPreferencesActionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('script_actions.list'), ...target }),
   z.strictObject({ type: z.literal('script_actions.open_review'), ...target }),

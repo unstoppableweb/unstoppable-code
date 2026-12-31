@@ -5,6 +5,7 @@ import { rollbackQuietly } from './database';
 import { LedgerStoreError } from './errors';
 import { rowText } from './rows';
 
+/** The schema version this build reads and writes. */
 export const LEDGER_SCHEMA_VERSION = 6;
 
 const SCHEMA_VERSION_KEY = 'schema_version';
@@ -13,6 +14,39 @@ const CREATED_AT_KEY = 'created_at';
 const AUTHORITY_ID_KEY = 'authority_id';
 const CURSOR_SECRET_BYTES = 32;
 
+/**
+ * Schema version 1.
+ *
+ * - `ledger_meta`: schema version, the per-database cursor secret and the
+ *   writer authority ID, a UUID minted with the database. It is a durable
+ *   logical writer identity, not a machine identity: it moves with the file.
+ * - `ledger_scopes`: one logical ledger per container incarnation. The
+ *   container tuple plus the container's creation time is the identity key,
+ *   so a reused container ID with a new creation time gets a new ledger. A
+ *   restore rebinds an archived ledger to the restored incarnation, and
+ *   `lifecycle_state` follows the container (see `lifecycle.ts`).
+ *   `sequence` is the scope sequence every event of the scope is numbered by.
+ * - `ledger_actors`: host-registered actors, unique by origin key per ledger.
+ * - `ledger_entries`: the current projection of each entry.
+ * - `ledger_entry_versions`: the projection of every revision and the scope
+ *   sequence it was committed at; snapshot search reads these. Projections
+ *   are immutable once an event may have left this device. A pending-title
+ *   Add may rewrite them locally before its first event is pushed.
+ * - `ledger_mutations`: immutable create/update history.
+ * - `ledger_command_receipts`: idempotency receipts keyed by ledger, caller
+ *   actor, operation and key, with the normalized request hash and the exact
+ *   response.
+ * - `ledger_outbox`: replication events in contiguous scope sequence. Written
+ *   here; drained by the sync phase.
+ * - `ledger_search`: FTS5 over title, content and highlights, keyed by the
+ *   entry's rowid. Entry text is immutable once an event may have left this
+ *   device, except that a pending-title Add can rewrite its local title before
+ *   the first push; each entry still has one row. The tokenizer folds case but
+ *   keeps diacritics, matching the literal search contract.
+ *
+ * Enumerated columns are validated in code rather than with CHECK
+ * constraints, so a later version can extend them without rebuilding tables.
+ */
 const SCHEMA_VERSION_1_STATEMENTS: readonly string[] = [
   `CREATE TABLE ledger_meta (
     key TEXT PRIMARY KEY NOT NULL,
@@ -146,10 +180,12 @@ const SCHEMA_VERSION_1_STATEMENTS: readonly string[] = [
 ];
 
 interface LedgerMigrationContext {
+  /** Creation time recorded for a new database. */
   readonly createdAt: string;
 }
 
 interface LedgerSchemaMigration {
+  /** Version the database has after this step commits. */
   readonly toVersion: number;
   readonly apply: (db: DatabaseSync, context: LedgerMigrationContext) => void;
 }
@@ -172,6 +208,14 @@ function createSchemaVersion1(
   insert.run(AUTHORITY_ID_KEY, randomUUID());
 }
 
+/**
+ * Schema version 2 indexes the actor references of `ledger_mutations`.
+ * Removing an actor or a scope, as a purge does, makes SQLite look up the
+ * mutations that reference it; without these indexes each lookup scans every
+ * scope's mutations. The step only adds indexes and rewrites no data, so it
+ * needs no copy of the database first. `IF NOT EXISTS` keeps it safe on a
+ * version 1 database whose build already created them.
+ */
 const SCHEMA_VERSION_2_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS ledger_mutations_by_effective_actor
     ON ledger_mutations (ledger_id, effective_actor_id)`,
@@ -185,6 +229,13 @@ function indexMutationActors(db: DatabaseSync): void {
   }
 }
 
+/**
+ * Schema version 3 adds each scope's sync bookkeeping, `ledger_scope_sync`:
+ * how far the mirror acknowledged the scope's events, the audience the mirror
+ * last confirmed and when, and why the scope stopped syncing, if it did. A
+ * scope with no row has synced nothing. The step only adds a table and
+ * rewrites no data, so it needs no copy of the database first.
+ */
 const SCHEMA_VERSION_3_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS ledger_scope_sync (
     ledger_id TEXT PRIMARY KEY NOT NULL REFERENCES ledger_scopes (ledger_id) ON DELETE CASCADE,
@@ -202,6 +253,12 @@ function addScopeSync(db: DatabaseSync): void {
   }
 }
 
+/**
+ * Schema version 4 tracks entries whose provisional title is still being
+ * generated locally. The marker is keyed by entry and follows its lifecycle
+ * through the entry's cascading foreign key; it is never part of the
+ * canonical entry projection or the mirror payload.
+ */
 const SCHEMA_VERSION_4_STATEMENTS: readonly string[] = [
   `CREATE TABLE ledger_pending_titles (
     entry_id TEXT PRIMARY KEY NOT NULL REFERENCES ledger_entries (entry_id) ON DELETE CASCADE,
@@ -219,6 +276,17 @@ function addPendingTitles(db: DatabaseSync): void {
   }
 }
 
+/**
+ * Schema version 5 adds `ledger_global_bindings`: the one global Ledger of
+ * each owner (`owner_key`: `personal` or `org:<lowercase uuid>`) for each
+ * account (`account_key`: `signed_out` or `account:<accountId>`). The scope
+ * itself is an ordinary `ledger_scopes` row whose container is
+ * `('global', 'global', owner_key)` at a minted creation time; the binding is
+ * the only way to find it again, so two accounts never share one. A scope has
+ * at most one binding, and a guest merge may leave a scope with none. The step
+ * only adds a table and rewrites no data, so it needs no copy of the database
+ * first.
+ */
 const SCHEMA_VERSION_5_STATEMENTS: readonly string[] = [
   `CREATE TABLE ledger_global_bindings (
     owner_key TEXT NOT NULL,
@@ -234,6 +302,12 @@ function addGlobalBindings(db: DatabaseSync): void {
   }
 }
 
+/**
+ * Schema version 6 adds local parent columns and temporal root membership.
+ * Membership is derived from the entry's first version and is not part of a
+ * projection or replication event. Historical parentless entries retain the
+ * first-version sequence as their initial root membership.
+ */
 const SCHEMA_VERSION_6_STATEMENTS: readonly string[] = [
   'ALTER TABLE ledger_entries ADD COLUMN parent_entry_id TEXT',
   'ALTER TABLE ledger_entry_versions ADD COLUMN parent_entry_id TEXT',
@@ -270,6 +344,13 @@ function addEntryParents(db: DatabaseSync): void {
   `);
 }
 
+/**
+ * Ordered migration steps. Each runs in its own `BEGIN IMMEDIATE` transaction
+ * that also records the new version, so a failure leaves the previous version
+ * intact. A step that rewrites existing data must first copy the database
+ * aside (for example with `VACUUM INTO`) so a failed upgrade is recoverable.
+ * A new database runs every step.
+ */
 const LEDGER_SCHEMA_MIGRATIONS: readonly LedgerSchemaMigration[] = [
   { toVersion: 1, apply: createSchemaVersion1 },
   { toVersion: 2, apply: indexMutationActors },
@@ -296,6 +377,11 @@ function readMetaValue(db: DatabaseSync, key: string): string | null {
   return row === undefined ? null : rowText(row, 'value');
 }
 
+/**
+ * The recorded schema version: 0 for a database without Ledger tables. A
+ * missing or malformed version on an existing Ledger database is a storage
+ * fault, never a reason to recreate the schema.
+ */
 export function readLedgerSchemaVersion(db: DatabaseSync): number {
   if (!tableExists(db, 'ledger_meta')) return 0;
   const value = readMetaValue(db, SCHEMA_VERSION_KEY);
@@ -328,9 +414,15 @@ function runMigration(
 
 export interface LedgerMigrationResult {
   readonly version: number;
+  /** True when the database is newer than this build and must stay read-only. */
   readonly newer: boolean;
 }
 
+/**
+ * Migration entry point. Brings the database up to `LEDGER_SCHEMA_VERSION`.
+ * A database from a newer build is left untouched and reported as `newer`;
+ * the caller then opens it read-only.
+ */
 export function migrateLedgerSchema(
   db: DatabaseSync,
   context: LedgerMigrationContext,
@@ -345,6 +437,7 @@ export function migrateLedgerSchema(
   return { version: LEDGER_SCHEMA_VERSION, newer: false };
 }
 
+/** The per-database HMAC key for cursors, or null when it is missing. */
 export function readLedgerCursorSecret(db: DatabaseSync): Buffer | null {
   const value = readMetaValue(db, CURSOR_SECRET_KEY);
   if (value === null) return null;
@@ -355,11 +448,13 @@ export function readLedgerCursorSecret(db: DatabaseSync): Buffer | null {
 const AUTHORITY_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/** The writer authority ID minted with the database, or null when invalid. */
 export function readLedgerAuthorityId(db: DatabaseSync): string | null {
   const value = readMetaValue(db, AUTHORITY_ID_KEY);
   return value !== null && AUTHORITY_ID_PATTERN.test(value) ? value : null;
 }
 
+/** An in-memory secret for a read-only database that lacks one. */
 export function createEphemeralLedgerCursorSecret(): Buffer {
   return randomBytes(CURSOR_SECRET_BYTES);
 }

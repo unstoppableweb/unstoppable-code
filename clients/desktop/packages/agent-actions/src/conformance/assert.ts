@@ -1,3 +1,5 @@
+/** Framework-neutral assertions; a failure throws, which any runner reports. */
+
 export class AgentConformanceFailure extends Error {
   constructor(message: string) {
     super(message);
@@ -9,6 +11,7 @@ export function isJsonRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Order-independent JSON text for deep comparison. */
 export function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (isJsonRecord(value)) {
@@ -39,6 +42,10 @@ export function checkEqual(
   );
 }
 
+/**
+ * Whether `actual` contains `expected`: objects match on the expected keys,
+ * arrays match element-wise with equal length, other values match exactly.
+ */
 export function matchesSubset(actual: unknown, expected: unknown): boolean {
   if (Array.isArray(expected)) {
     return (
@@ -69,6 +76,7 @@ export function checkSubset(
   );
 }
 
+/** The value at `path`, or undefined. */
 export function at(value: unknown, ...path: (string | number)[]): unknown {
   let current: unknown = value;
   for (const segment of path) {

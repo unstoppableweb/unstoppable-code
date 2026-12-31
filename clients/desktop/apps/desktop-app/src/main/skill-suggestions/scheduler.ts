@@ -1,17 +1,24 @@
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { TimeSlicer } from '@canopy/core-runtime/node/catalog/skill-suggestions/time-slicer';
 
+/**
+ * Idle-gated scheduling for repeat-task skill suggestions (CAN-385), after
+ * the local memory consolidation scheduler. A busy chat cancels in-flight
+ * work at its next yield; once every chat has been idle for the debounce,
+ * one pass runs the backfill (first time only) and then the due partition
+ * scans. Nothing runs at startup or while a turn streams.
+ */
 export const SKILL_SUGGESTION_IDLE_DEBOUNCE_MS = 5 * 60_000;
 
 export interface SchedulerRunContext {
   slicer: TimeSlicer;
+  /** Whether this run was cancelled by activity or the gate. */
   isCancelled: () => boolean;
-  cancel: () => void;
 }
 
 export interface SkillSuggestionSchedulerDeps {
   isScanEnabled: () => boolean;
-  chatsWork: () => Promise<boolean>;
+  hasBusySession: () => boolean;
   subscribeActivity: (listener: () => void) => () => void;
   runPass: (context: SchedulerRunContext) => Promise<void>;
   debounceMs?: number;
@@ -27,7 +34,6 @@ export class SkillSuggestionScheduler {
   private unsubscribe: (() => void) | null = null;
   private inFlight: { cancelled: boolean } | null = null;
   private started = false;
-  private checking = false;
 
   constructor(private readonly deps: SkillSuggestionSchedulerDeps) {}
 
@@ -45,8 +51,13 @@ export class SkillSuggestionScheduler {
     this.cancelInFlight();
   }
 
+  /** The gate closed: timers clear and in-flight work stops at its next yield. */
   cancelInFlight(): void {
     if (this.inFlight) this.inFlight.cancelled = true;
+  }
+
+  get isRunning(): boolean {
+    return this.inFlight !== null;
   }
 
   private clearDebounce(): void {
@@ -58,24 +69,15 @@ export class SkillSuggestionScheduler {
 
   handleActivity(): void {
     if (!this.started) return;
-    if (this.inFlight) {
-      void this.stopForChat(this.inFlight);
+    if (this.deps.hasBusySession()) {
+      this.clearDebounce();
+      this.cancelInFlight();
       return;
     }
-    this.clearDebounce();
     this.arm();
   }
 
-  private async stopForChat(scan: { cancelled: boolean }): Promise<void> {
-    if (this.checking || scan.cancelled) return;
-    this.checking = true;
-    try {
-      if (await this.deps.chatsWork()) scan.cancelled = true;
-    } finally {
-      this.checking = false;
-    }
-  }
-
+  /** Arms the busy-to-idle debounce unless a run is already pending. */
   arm(): void {
     if (!this.started || this.timer !== null || this.inFlight) return;
     if (!this.deps.isScanEnabled()) return;
@@ -90,7 +92,7 @@ export class SkillSuggestionScheduler {
 
   async runNow(): Promise<void> {
     if (!this.started || this.inFlight) return;
-    if (!this.deps.isScanEnabled()) return;
+    if (!this.deps.isScanEnabled() || this.deps.hasBusySession()) return;
     const token = { cancelled: false };
     this.inFlight = token;
     const isCancelled = (): boolean =>
@@ -99,16 +101,14 @@ export class SkillSuggestionScheduler {
       await this.deps.runPass({
         slicer: new TimeSlicer({ shouldStop: isCancelled }),
         isCancelled,
-        cancel: () => {
-          token.cancelled = true;
-        },
       });
     } catch (error) {
       logMainProcessWarn('[skill-suggestions] scan pass failed', error);
     } finally {
       if (this.inFlight === token) {
         this.inFlight = null;
-        if (token.cancelled) this.arm();
+        // An idle transition during a cancelled run could not arm; do it now.
+        if (token.cancelled && !this.deps.hasBusySession()) this.arm();
       }
     }
   }

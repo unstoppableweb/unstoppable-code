@@ -56,6 +56,14 @@ function parseProjectId(value: unknown): string {
   return parsed.data;
 }
 
+/**
+ * The request, or the selection it cannot set up: a repository list the
+ * schema refuses is the user's to correct, so it comes back as
+ * `invalid-selection` and the picker says so, rather than as a thrown error
+ * the renderer can only report as a client failure (CAN-5192 round 6). A
+ * malformed project id or destination is not a choice the picker offers, and
+ * still throws.
+ */
 function parseSetupRequest(
   value: unknown,
 ): { ok: true; request: CloudProjectSetupRequest } | { ok: false } {
@@ -83,6 +91,10 @@ function parseSetupRequest(
   };
 }
 
+/**
+ * Linking a local workspace to its cloud project identity (CAN-5190), and
+ * setting a cloud project up on this device (CAN-5192).
+ */
 export function registerCloudProjectsHandlers(): void {
   registerIpcHandler<[unknown], CloudProjectLinkOptions>(
     IPC_CHANNELS.cloudProjectsFindLink,

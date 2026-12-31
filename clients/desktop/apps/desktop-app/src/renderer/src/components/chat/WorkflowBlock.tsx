@@ -32,13 +32,23 @@ export function WorkflowBlock({
   runId?: string;
   transcriptDir?: string;
   result?: ToolResult;
+  /** The step's identity; a turn summary lands on its row by this id. */
   toolUseId?: string;
+  /** The chat the card is in; a paired chat's run is read by its ids. */
   chatId?: string;
+  /** The chat's Markdown, whose image and link checks a paired run's result gets. */
   markdownOptions?: ComponentProps<typeof WorkflowRunView>['markdownOptions'];
 }): JSX.Element {
   const fullOutputRef = useServedFullOutputRef(result?.fullOutputRef);
+  // The chat card has no Canopy process-status signal, so derive terminality
+  // from the run-state itself (passed false here; the hook still stops when the
+  // run JSON reports a terminal status).
+  // A paired chat's run is read on its computer by the chat's ids (CAN-8572),
+  // and so are its agents' transcripts where it serves them (CAN-9219).
   const target = useContext(ChatMarkdownFileTargetContext);
   const isPairedScope = target !== null && isPairedComputerId(target.projectId);
+  // Only where that computer serves the read; an older one, or one offline,
+  // keeps the placeholder rather than a card that never loads.
   const served =
     usePairedWorkflowRunReads(target?.projectId ?? '') === 'served';
   const pairedChat = useMemo(
@@ -55,9 +65,13 @@ export function WorkflowBlock({
     pairedChat,
   );
 
+  // A paired card without its chat's ids can't read its run, so it isn't
+  // shown as running.
   const launched =
     Boolean(runId) && (!isPairedScope || pairedChat !== undefined);
   const agentTranscriptDir = isPairedScope ? undefined : transcriptDir;
+  // A paired chat's agents are read on its computer by the chat's ids, where
+  // it serves them (CAN-9219); otherwise their links stay inert.
   const agentsServed =
     usePairedWorkflowAgentTranscriptReads(target?.projectId ?? '') === 'served';
   const readAgentTranscript = useMemo(() => {
@@ -91,6 +105,8 @@ export function WorkflowBlock({
         fullOutputRef &&
         result?.messageId &&
         result.toolUseId && (
+          // The run view above owns the visible output; the viewer only adds the
+          // full-output control, so it gets an empty preview.
           <div data-testid="chat-deferred-output-host">
             <DeferredToolOutput
               identity={{

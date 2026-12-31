@@ -1,14 +1,24 @@
+/**
+ * The schedule presets the trigger's Setup offers (CAN-7836 phase 07), as
+ * five-field cron text in the automation grammar (minute hour day-of-month
+ * month day-of-week; numeric tokens only). A preset is read from a cron
+ * only when writing it back gives the same text, so every preset round
+ * trips and anything else opens as Custom with its text unchanged. Pure;
+ * safe for web and desktop.
+ */
 export type CronPreset =
   | { readonly kind: 'hourly'; readonly minute: number }
   | { readonly kind: 'daily'; readonly hour: number; readonly minute: number }
   | {
       readonly kind: 'weekly';
+      /** 0 (Sunday) to 6, ascending, at least one. */
       readonly days: readonly number[];
       readonly hour: number;
       readonly minute: number;
     }
   | {
       readonly kind: 'monthly';
+      /** 1 to 31. */
       readonly day: number;
       readonly hour: number;
       readonly minute: number;
@@ -24,6 +34,7 @@ function inRange(value: number, min: number, max: number): boolean {
 }
 
 function dayField(days: readonly number[]): string {
+  // Weekdays as the range the default schedule is written with.
   if (
     days.length === WEEKDAYS.length &&
     WEEKDAYS.every((day, index) => days[index] === day)
@@ -32,6 +43,7 @@ function dayField(days: readonly number[]): string {
   return days.join(',');
 }
 
+/** The cron text a preset writes, or null when its values are out of range. */
 export function writeCronPreset(preset: CronPreset): string | null {
   switch (preset.kind) {
     case 'custom':
@@ -108,6 +120,10 @@ function candidate(expression: string): CronPreset | null {
   return day === null ? null : { kind: 'monthly', day, hour, minute };
 }
 
+/**
+ * The preset a cron is, read only when the preset writes the same text
+ * back; any other cron is Custom, kept as written.
+ */
 export function readCronPreset(expression: string): CronPreset {
   const read = candidate(expression);
   if (read !== null && writeCronPreset(read) === expression) return read;

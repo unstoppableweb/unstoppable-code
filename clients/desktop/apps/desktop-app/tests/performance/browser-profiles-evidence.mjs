@@ -1,3 +1,4 @@
+/** Fixed fresh browser-profile study evidence. No launch, retry, or product APIs. */
 import assert from 'node:assert/strict';
 import headlessBootstrap from './browser-profiles-production-headless-bootstrap.cjs';
 import { pathToFileURL } from 'node:url';
@@ -104,6 +105,7 @@ export function assertHeadlessWindowEvidence(evidence) {
     assertSameWindow(evidence.setup.before, state);
   }
 }
+/** One bounded setup, before monitoring. Never activates or hides a window. */
 export async function setupHeadlessStudyWindow(
   electronApp,
   page,
@@ -204,6 +206,7 @@ export async function setupHeadlessStudyWindow(
     process.off('SIGTERM', interrupt);
     evidence.completedAtMs = performance.now();
     evidence.durationMs = evidence.completedAtMs - evidence.startedAtMs;
+    // Disposal is cleanup only; no observation or mutation is scheduled after expiry.
     if (handle) void handle.dispose().catch(() => undefined);
   }
 }
@@ -394,6 +397,7 @@ export async function waitForInventoryAdmission({
   );
 }
 
+/** Release-only adapter evidence; E2E does not activate the production adapter. */
 export function assertProductionHeadlessAdapter(snapshot, expected) {
   assert.equal(
     snapshot?.schemaVersion,
@@ -645,6 +649,7 @@ export function assertProductionHeadlessEvidence(evidence, expected) {
       ).href;
     const observedUrl = new URL(state.nativeUrl);
     observedUrl.hash = '';
+    // The main window loads index.html; App Advisor loads its own page.
     assert(
       [
         rendererPage('index.html'),
@@ -655,6 +660,7 @@ export function assertProductionHeadlessEvidence(evidence, expected) {
   }
 }
 
+/** A process-disappearance observation alone cannot replace terminal event history. */
 export function assertProductionHeadlessTerminal(
   terminal,
   launch,

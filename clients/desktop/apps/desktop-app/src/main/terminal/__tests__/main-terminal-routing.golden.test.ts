@@ -1,63 +1,83 @@
-import { randomUUID } from 'node:crypto';
-import type { EventEmitter } from 'node:events';
+import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { bindTerminalClient } from '@canopy/app-state/terminal';
-import { CanopyClientError } from '@canopy/core-client';
-import { CanopyOutcomeUnknownError } from '@canopy/core-client/outcome';
-import {
-  CanopyOperationError,
-  createCanopyDispatcher,
-  type CanopyHandlerContext,
-} from '@canopy/core-runtime';
-import { projectClaudeTerminalState } from '@canopy/core-runtime/runtime/claude-terminal-state';
-import { DEFAULT_PREFERENCES } from '@canopy/core-runtime/node/preferences/domain';
-import {
-  createCoreTerminalSettingsHandlers,
-  type TerminalSettingsStore,
-} from '@canopy/core-runtime/node/terminal';
-import { setClientAppErrorResolver } from '@canopy/desktop-instrumentation/client';
-import type * as CorePlatform from '@canopy/core-platform';
-import type { ClaudeTerminalHookCallbackBody } from '@canopy/desktop-shared/lib/desktop-integration-transport';
-import { terminalPresentationPrompt } from '@canopy/desktop-shared/lib/terminal-presentation';
-import type { DomainPreferencesData } from '@canopy/desktop-shared/node/preferences/client-local-preferences';
-import {
-  IPC_CHANNELS,
-  type TerminalAttachResponse,
-  type TerminalOutputEvent,
+import { registerDaemonEnvironmentConfigRouteGolden } from '../../canopy-runtime/__tests__/daemon-environment-config-route-suite';
+import { registerDaemonScriptActionsRouteGolden } from '../../canopy-runtime/__tests__/daemon-script-actions-route-suite';
+import type { TerminalClient } from '@canopy/app-core';
+import type {
+  TerminalAttachResponse,
+  TerminalOutputEvent,
+  TerminalWindowApi,
+  TerminalWindowRouteResponse,
 } from '@canopy/desktop-shared/types';
-import { createAppError, type AppError } from '@canopy/protocol/app-errors';
+import { createWindowTerminalRouter } from '../../../renderer/src/client/window-terminal-router';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import {
   decodeIpcAppError,
   formatIpcLegacyError,
 } from '@canopy/protocol/app-errors/ipc-rejection';
-import {
-  CORE_TERMINAL_SETTINGS_INSTRUCTIONS,
-  CORE_TERMINAL_SETTINGS_QUERIES,
-  type CoreClaudeTerminalEvent,
-  type CoreClaudeTerminalState,
-  type CoreTerminalPreset,
-  type CoreTerminalSettings,
-  type CoreTerminalSettingsUpdateParams,
-} from '@canopy/protocol/canopy-core';
+import type * as DaemonTerminalRouteModule from '../daemon-terminal-route';
+import type * as TerminalServiceModule from '../../services/terminal-service';
+import type * as ElectronDaemonConnectionModule from '../../canopy-runtime/electron-daemon-connection';
+import type * as JsdomModule from 'jsdom';
+import type * as ReactModule from 'react';
+import type * as ReactDomClientModule from 'react-dom/client';
+import type * as TerminalTabModule from '../../../renderer/src/components/settings/TerminalTab';
+import type * as PreloadIpcAppErrorsModule from '../../../preload/ipc-app-errors';
+import type * as CoreRuntimeModule from '@canopy/core-runtime';
+import type * as AppErrorRejectionModule from '../../ipc/app-error-rejection';
 import {
   createPairedTerminalClient,
   routePairedTerminals,
 } from '../../../renderer/src/client/paired-terminal-client';
-import { createWindowTerminalRouter } from '../../../renderer/src/client/window-terminal-router';
+import { createAppError } from '@canopy/protocol/app-errors';
+import { setClientAppErrorResolver } from '@canopy/desktop-instrumentation/client';
+import { bindTerminalClient } from '@canopy/app-state/terminal';
 import { clearPairedComputers } from '../../../renderer/src/lib/paired-teardown';
-import { retirePairedActions } from '../../../renderer/src/stores/chat/paired-computer/account-generation';
+import {
+  startPairedTerminalClose,
+  usePairedTerminalCloseRefusals,
+} from '../../../renderer/src/stores/chat/paired-computer/terminal-close-refusals';
 import {
   clearPairedComputerConnectionState,
   publishPairedComputerConnectionState,
 } from '../../../renderer/src/stores/chat/paired-computer/connection-store';
 import {
-  startPairedTerminalClose,
-  usePairedTerminalCloseRefusals,
-} from '../../../renderer/src/stores/chat/paired-computer/terminal-close-refusals';
-import { registerDaemonEnvironmentConfigRouteGolden } from '../../canopy-runtime/__tests__/daemon-environment-config-route-suite';
-import { registerDaemonScriptActionsRouteGolden } from '../../canopy-runtime/__tests__/daemon-script-actions-route-suite';
+  createTerminalOutputDemand,
+  type TerminalOutputDemand,
+} from '../output-demand';
+import {
+  createTerminalWindowAdmission,
+  wireTerminalOutputDemand,
+  type TerminalWindowAdmission,
+  type TerminalWindowAdmissionPort,
+  type TerminalWindowContents,
+} from '../window-admission';
+import { randomUUID } from 'node:crypto';
+import { CanopyClientError } from '@canopy/core-client';
+import { CanopyOutcomeUnknownError } from '@canopy/core-client/outcome';
+import {
+  CanopyOperationError,
+  type CanopyHandlerContext,
+} from '@canopy/core-runtime';
+import { DEFAULT_PREFERENCES } from '@canopy/core-runtime/node/preferences/domain';
+import {
+  createCoreTerminalSettingsHandlers,
+  TerminalPresetIconMissingError,
+  TerminalSettingsOutcomeUnknownError,
+  TerminalSettingsUnavailableError,
+  type TerminalSettingsReplaceOutcome,
+  type TerminalSettingsStore,
+  type TerminalSettingsValue,
+} from '@canopy/core-runtime/node/terminal';
+import type { DomainPreferencesData } from '@canopy/desktop-shared/node/preferences/client-local-preferences';
+import type {
+  CoreTerminalPreset,
+  CoreTerminalSettings,
+} from '@canopy/protocol/canopy-core';
 import {
   captureTerminalPresetImages,
+  createCoreTerminalSettingsAdapter,
   createDesktopTerminalSettingsStore,
   terminalPresetImageArtifactId,
   withStagedTerminalPresetImages,
@@ -65,946 +85,1014 @@ import {
 } from '../../canopy-runtime/core-terminal-settings-adapter';
 import {
   createDaemonTerminalSettingsRoute,
-  daemonTerminalSettings,
+  DAEMON_TERMINAL_SETTINGS_PLATFORMS,
   type DaemonTerminalSettingsClient,
+  type DaemonTerminalSettingsRouteOptions,
 } from '../../canopy-runtime/daemon-terminal-settings-route';
-import * as daemonAccess from '../../canopy-runtime/electron-daemon-access';
-import * as daemonHealth from '../../canopy-runtime/electron-daemon-health';
-import type * as DaemonConnection from '../../canopy-runtime/electron-daemon-connection';
-import type * as ClaudeTerminalService from '../../integration/claude-terminal-session-service';
-import { toIpcRejection } from '../../ipc/app-error-rejection';
-import type * as HookRoute from '../daemon-claude-terminal-hook-route';
-import type * as DaemonTerminalRoute from '../daemon-terminal-route';
-import { registerDaemonClaudeTerminalLaunchRouteGolden } from './daemon-claude-terminal-launch-route-suite';
-import { setUpPreGrantRelay } from './fixtures/pre-grant-relay';
-import { forgetDoMock } from './forget-do-mock';
-import { registerTerminalPromptOriginDaemonSuite } from './terminal-prompt-origin-daemon-suite';
-import type { TerminalSession } from '@canopy/desktop-shared';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
 
-async function drain(): Promise<void> {
-  for (let turn = 0; turn < 30; turn += 1)
-    await new Promise((resolve) => setImmediate(resolve));
-}
-const caught = (run: Promise<unknown>): Promise<unknown> =>
-  run.then(
-    () => {
-      throw new Error('expected a refusal');
-    },
-    (error: unknown) => error,
-  );
-const refusal = (kind: string, code?: string): object => ({
-  payload: { kind, ...(code && { code }) },
-});
-
-function mockModules(mocks: Record<string, () => object>): () => void {
-  jest.resetModules();
-  for (const [path, factory] of Object.entries(mocks))
-    jest.doMock(path, factory);
-  return () => {
-    for (const path of Object.keys(mocks)) forgetDoMock(path);
-    jest.resetModules();
-  };
-}
-
-describe('a Claude Code terminal and the background service', () => {
-  const scope = { projectId: 'p', worktreeId: 'w', chatId: 'c' };
-  const PREFIX = 'core.agent.claudeTerminal.';
-  const sessionKey = randomUUID();
-  const turn = {
-    sdkSessionId: 'sdk',
-    terminalId: 'pty',
-    startedAt: 42,
-    turnState: 'running' as const,
-  };
-  const open = { ...scope, id: 'pty', kind: 'claude-code', sessionKey };
-  const prompt = {
-    kind: 'hook' as const,
-    name: 'UserPromptSubmit' as const,
-    at: 2,
-  };
-  type DaemonCall = [
-    name: string,
-    params: Record<string, unknown>,
-    options?: unknown,
-  ];
-  let daemon: jest.Mock<Promise<unknown>, DaemonCall>;
-  let connect: jest.Mock;
-  let revisions: Map<string, number>;
-  const kill = jest.fn();
-  const write = jest.fn();
-  const unregister = jest.fn();
-  let handlers: Map<string, (event: undefined, args: object) => unknown>;
-  let restore: () => void;
-
-  beforeEach(() => {
-    daemon = jest.fn<Promise<unknown>, DaemonCall>();
-    revisions = new Map([[`${PREFIX}interrupt`, 2]]);
-    connect = jest.fn().mockResolvedValue({
-      client: {
-        instruction: daemon,
-        query: daemon,
-        manifest: { schemaRevisions: revisions },
-      },
-    });
-    for (const mock of [kill, write, unregister]) mock.mockReset();
-    handlers = new Map();
-    restore = mockModules({
-      '../../canopy-runtime/electron-daemon-access': () => ({
-        getElectronDaemonFilesContext: (): Promise<{
-          authorityId: string;
-          canonicalDataRoot: string;
-        }> =>
-          Promise.resolve({
-            authorityId: 'desktop',
-            canonicalDataRoot: 'root',
-          }),
-        getElectronDaemonConnections: (): object => ({ get: connect }),
-      }),
-      '../../lib/paths': () => ({
-        ...jest.requireActual<object>('../../lib/paths'),
-        getDataDir: (): string => 'root',
-        isSameDataRoot: (): Promise<boolean> => Promise.resolve(true),
-      }),
-      '../../ipc/register': () => ({
-        registerIpcHandler: (
-          channel: string,
-          handler: () => unknown,
-        ): Map<string, (event: undefined, args: object) => unknown> =>
-          handlers.set(channel, handler),
-      }),
-      '../worker-terminal': () => ({
-        ...jest.requireActual<object>('../worker-terminal'),
-        workerTerminal: {
-          setEventSink: jest.fn(),
-          kill,
-          write,
-          get: (): object => open,
-          list: (): object[] => [open],
-        },
-      }),
-      '../../integration/desktop-integration-server': () => ({
-        getDesktopIntegrationServer: (): object => ({
-          unregisterCanopyWorktreeSessionRoute: unregister,
-          unregisterMcpProxyRoutesForSession: jest.fn(),
-        }),
-      }),
-    });
-  });
-  afterEach(() => restore());
-
-  const sent = (): string[] =>
-    daemon.mock.calls.map(([name]) => name.slice(PREFIX.length));
-  async function changed(): Promise<Error> {
-    const client = await import('@canopy/core-client');
-    return new client.CanopyClientError({
-      kind: 'failed_precondition',
-      code: `${PREFIX}stale`,
-      message: 'The terminal session has changed.',
-      retry: { kind: 'never' },
-    });
-  }
-
-  it('resends a hook whose reply was lost before anything asked after it, and nothing else twice', async () => {
-    const route =
-      await import('../../canopy-runtime/daemon-claude-terminal-route');
-    const record = { ...scope, authToken: 'private', runtimeDir: 'local' };
-    const state = { ...turn, sessionKey };
-    const hook = (sequence: number): Promise<unknown> =>
-      route.transitionClaudeTerminal(record, sessionKey, sequence, prompt);
-    const sync = (): Promise<unknown> =>
-      route.admitClaudeTerminalTranscriptSync(
-        record,
-        sessionKey,
-        3,
-        () => turn,
-      );
-
-    daemon.mockRejectedValueOnce(new Error('lost reply'));
-    daemon.mockResolvedValue({ state });
-    const lost = hook(2);
-    const read = route.readClaudeTerminalState(record);
-    await expect(lost).rejects.toThrow('lost reply');
-    await expect(read).resolves.toEqual(state);
-    expect(sent()).toEqual(['transition', 'transition', 'getState']);
-    expect(daemon.mock.calls[1]?.[1]).toEqual({
-      ...scope,
-      sessionKey,
-      sequence: 2,
-      event: prompt,
-    });
-
-    daemon.mockClear();
-    daemon.mockRejectedValueOnce(new Error('lost reply'));
-    daemon.mockRejectedValueOnce(await changed());
-    const again = hook(3);
-    const synced = sync();
-    await expect(again).rejects.toThrow('lost reply');
-    await expect(synced).resolves.toEqual(state);
-    expect(sent()).toEqual(['transition', 'transition', 'syncTranscript']);
-    expect(daemon.mock.calls[2]?.[1]).toMatchObject({
-      ...scope,
-      sessionKey,
-      sequence: 3,
-      recovery: turn,
-    });
-
-    daemon.mockClear();
-    daemon.mockRejectedValueOnce(await changed());
-    await expect(sync()).resolves.toBe(false);
-    daemon.mockRejectedValueOnce(new Error('offline'));
-    await expect(sync()).rejects.toThrow('offline');
-    daemon.mockRejectedValueOnce(new Error('offline'));
-    await expect(route.readClaudeTerminalState(record)).rejects.toThrow(
-      'offline',
-    );
-    await hook(4);
-    expect(sent()).toEqual([
-      'syncTranscript',
-      'syncTranscript',
-      'getState',
-      'transition',
-    ]);
-
-    daemon.mockRejectedValue(await changed());
-    for (const kind of ['cleanup', 'exit'] as const)
-      await expect(
-        route.transitionClaudeTerminal(record, sessionKey, 5, { kind }),
-      ).resolves.toBeUndefined();
-    await expect(hook(6)).rejects.toMatchObject(refusal('failed_precondition'));
-    expect(JSON.stringify(daemon.mock.calls)).not.toMatch(/private|local/);
-  });
-
-  it('releases a terminal here when the service cannot answer, but not when it refuses', async () => {
-    const route =
-      await import('../../canopy-runtime/daemon-claude-terminal-route');
-    const live = { sessionKey, startedAt: 42, running: true };
-    let hosted: typeof live | undefined = live;
-    const cleanup = (): Promise<unknown> =>
-      route.admitClaudeTerminalCleanup(scope, 'manual', () => hosted);
-
-    daemon.mockResolvedValueOnce({ decision: 'dropped' });
-    await expect(cleanup()).resolves.toBe('dropped');
-    expect(daemon).toHaveBeenLastCalledWith(
-      `${PREFIX}cleanup`,
-      { ...scope, sessionKey, reason: 'manual' },
-      expect.anything(),
-    );
-    const refused = await changed();
-    daemon.mockRejectedValueOnce(refused);
-    await expect(cleanup()).rejects.toBe(refused);
-
-    daemon.mockRejectedValue(new Error('offline'));
-    await expect(cleanup()).resolves.toBe('release');
-    hosted = undefined;
-    await expect(cleanup()).rejects.toThrow('offline');
-  });
-
-  it('asks the service to stop only the turn that runs, again after an outage only for a stop the terminal showed', async () => {
-    const route =
-      await import('../../canopy-runtime/daemon-claude-terminal-route');
-    const live = { sessionKey, startedAt: 42, running: true };
-    let hosted: typeof live | undefined = { ...live, running: false };
-    const asked = (): Promise<unknown> =>
-      route.admitClaudeTerminalInterrupt(scope, () => hosted);
-    const shown = (): Promise<unknown> =>
-      route.admitObservedClaudeTerminalInterrupt(scope, () => hosted);
-    await expect(asked()).resolves.toBe('dropped');
-    connect.mockImplementationOnce(() => {
-      hosted = undefined;
-      return Promise.resolve({ client: { instruction: daemon } });
-    });
-    hosted = live;
-    await expect(asked()).resolves.toBe('dropped');
-    expect(daemon).not.toHaveBeenCalled();
-
-    const plan = { planImplementationUserMessageId: 'plan-1' };
-    hosted = { ...live, ...plan };
-    daemon.mockRejectedValueOnce(new Error('offline'));
-    await expect(asked()).rejects.toThrow('offline');
-    expect(daemon).toHaveBeenCalledTimes(1);
-    daemon.mockRejectedValueOnce(new Error('offline'));
-    daemon.mockResolvedValueOnce({ decision: 'interrupt' });
-    await expect(shown()).resolves.toBe('interrupt');
-    expect(daemon).toHaveBeenCalledTimes(3);
-    expect(daemon).toHaveBeenLastCalledWith(
-      `${PREFIX}interrupt`,
-      { ...scope, sessionKey, startedAt: 42, ...plan },
-      expect.anything(),
-    );
-    const refused = await changed();
-    daemon.mockRejectedValueOnce(refused);
-    await expect(shown()).rejects.toBe(refused);
-
-    daemon.mockClear();
-    revisions.set(`${PREFIX}interrupt`, 1);
-    for (const ask of [asked, shown])
-      await expect(ask()).rejects.toMatchObject(
-        refusal('capability_unavailable'),
-      );
-    expect(daemon).not.toHaveBeenCalled();
-  });
-
-  async function host(): Promise<{
-    invoke: (channel: string, args?: object) => Promise<unknown>;
-    record: { sequence: number; state: Record<string, unknown> };
-    service: ClaudeTerminalService.ClaudeTerminalSessionService;
-    imported: jest.Mock;
-    audited: jest.Mock;
-    ended: jest.Mock;
-    shown: jest.Mock;
-  }> {
-    const { registerTerminalHandlers } = await import('../../ipc/terminal');
-    const { getClaudeTerminalSessionService } =
-      await import('../../integration/claude-terminal-session-service');
-    const service = getClaudeTerminalSessionService();
-    const imported = jest.fn().mockResolvedValue({
-      result: { ...scope, importedMessages: [], importedEventCount: 1 },
-    });
-    const audited = jest.fn();
-    const ended = jest.fn();
-    const shown = jest.fn();
-    const record = {
-      ...scope,
-      sequence: 7,
-      state: { ...turn, sessionKey },
-      planTurnLease: { end: ended },
-    };
-    Object.assign(service, {
-      records: new Map([['p\0w\0c', record]]),
-      recordsByTerminalId: new Map([['pty', record]]),
-      syncTranscriptForRecord: imported,
-      closeAuditTurn: audited,
-      closeTurnDiffCapture: () => Promise.resolve(),
-      settlePlanImplementation: () => Promise.resolve(),
-      recordDiagnostic: () => undefined,
-      removeRuntimeArtifacts: () => undefined,
-      scheduleTrailingTranscriptSync: () => undefined,
-    });
-    registerTerminalHandlers(() => null);
-    service.setEventSender(shown);
-    return {
-      invoke: async (channel, args = {}) => {
-        const handle = handlers.get(channel);
-        if (!handle) throw new Error(`Unregistered ${channel}`);
-        return await handle(undefined, { ...scope, ...args });
-      },
-      record,
-      service,
-      imported,
-      audited,
-      ended,
-      shown,
-    };
-  }
-
-  it('imports, interrupts and closes from the window only as the service decides', async () => {
-    const { invoke, record, service, imported, audited, ended } = await host();
-    const sync = (): Promise<unknown> =>
-      invoke(IPC_CHANNELS.claudeTerminalSyncTranscript);
-    const interrupt = (): Promise<unknown> =>
-      invoke(IPC_CHANNELS.claudeTerminalInterrupt);
-    const cleanup = (): Promise<unknown> =>
-      invoke(IPC_CHANNELS.claudeTerminalCleanup, { reason: 'manual' });
-    const nothing = { importedEventCount: 0 };
-
-    connect.mockImplementationOnce(() => {
-      record.state.turnState = 'exited';
-      record.sequence += 1;
-      return Promise.resolve({ client: { instruction: daemon } });
-    });
-    await expect(sync()).resolves.toMatchObject(nothing);
-    expect(daemon).not.toHaveBeenCalled();
-    record.state = { ...turn, sessionKey };
-    daemon.mockRejectedValueOnce(await changed());
-    await expect(sync()).resolves.toMatchObject(nothing);
-    daemon.mockRejectedValueOnce(new Error('offline'));
-    await expect(sync()).rejects.toThrow('offline');
-    daemon.mockImplementationOnce(() => {
-      record.state = { ...record.state, sessionKey: randomUUID() };
-      return Promise.resolve({ state: record.state });
-    });
-    await expect(sync()).resolves.toMatchObject(nothing);
-    expect(imported).not.toHaveBeenCalled();
-    record.state = { ...turn, sessionKey };
-    daemon.mockResolvedValueOnce({ state: record.state });
-    await expect(sync()).resolves.toMatchObject({ importedEventCount: 1 });
-    expect(daemon.mock.lastCall?.[1]).toMatchObject({
-      sessionKey,
-      sequence: 8,
-      recovery: turn,
-    });
-
-    daemon.mockResolvedValueOnce({ decision: 'dropped' });
-    await interrupt();
-    expect(ended).not.toHaveBeenCalled();
-    daemon.mockResolvedValueOnce({ decision: 'interrupt' });
-    daemon.mockResolvedValueOnce({
-      state: { ...turn, sessionKey, turnState: 'idle' },
-    });
-    await interrupt();
-    expect(audited).toHaveBeenCalledWith(
-      record,
-      'interrupted',
-      expect.any(String),
-    );
-    expect(ended).toHaveBeenCalledTimes(1);
-
-    daemon.mockResolvedValueOnce({ decision: 'dropped' });
-    await cleanup();
-    expect(kill).not.toHaveBeenCalled();
-    const reached = Promise.withResolvers<void>();
-    const settling = Promise.withResolvers<void>();
-    Object.assign(service, {
-      settleDaemonPlanImplementationCancelled: () => {
-        reached.resolve();
-        return settling.promise;
-      },
-    });
-    const origin =
-      await import('../../remote-control/host/terminal-input-origin');
-    origin.holdTerminalPromptRemote(scope);
-    daemon.mockClear();
-    daemon.mockResolvedValueOnce({ decision: 'release' });
-    for (const turnState of ['cleaning_up', 'exited'])
-      daemon.mockResolvedValueOnce({
-        state: { ...turn, sessionKey, turnState },
-      });
-    const late = async (): Promise<void> => {
-      await expect(sync()).resolves.toMatchObject(nothing);
-      await expect(
-        invoke(IPC_CHANNELS.terminalWrite, { terminalId: 'pty', data: 'late' }),
-      ).rejects.toMatchObject({ code: 'not_found' });
-      expect(write).not.toHaveBeenCalled();
-    };
-    const closing = cleanup();
-    await Promise.race([reached.promise, closing]);
-    await late();
-    expect(origin.isTerminalRemotePending(scope)).toBe(true);
-    settling.resolve();
-    await closing;
-    expect(kill).toHaveBeenCalledWith('pty', expect.anything());
-    expect(unregister).toHaveBeenCalledWith(sessionKey);
-    expect(origin.isTerminalRemotePending(scope)).toBe(false);
-    await late();
-    expect(
-      daemon.mock.calls
-        .slice(1)
-        .map(([name, { event, outcome }]) => [name, event ?? outcome]),
-    ).toMatchObject([
-      [`${PREFIX}transition`, { kind: 'cleanup' }],
-      [`${PREFIX}transition`, { kind: 'exit' }],
-      ['core.terminal.claude.launch.settle', { kind: 'exited' }],
-    ]);
-  });
-
-  it.each(['lost its reply', 'restarted'])(
-    'finishes a turn whose Stop arrived while the service %s',
-    async (failure) => {
-      const { invoke, record, service, imported, audited, ended, shown } =
-        await host();
-      const idle = { ...turn, sessionKey, turnState: 'idle' };
-      if (failure === 'restarted') daemon.mockRejectedValue(await changed());
-      else {
-        daemon.mockRejectedValueOnce(new Error('lost reply'));
-        daemon.mockResolvedValue({ state: idle });
-      }
-      await service.markHookState({
-        sessionKey,
-        hookEventName: 'Stop',
-        hookPayload: {},
-      });
-      expect(imported).toHaveBeenCalledTimes(1);
-      expect(audited).toHaveBeenCalledWith(record, 'success');
-      expect(ended).toHaveBeenCalledTimes(1);
-      if (failure === 'restarted') {
-        expect(record.state.turnState).toBe('running');
-        daemon.mockResolvedValue({ state: idle });
-        await invoke(IPC_CHANNELS.claudeTerminalSyncTranscript);
-        expect(daemon.mock.lastCall?.[1]).toMatchObject({
-          recovery: { turnState: 'idle', startedAt: 42 },
-        });
-      }
-      expect(record.state.turnState).toBe('idle');
-      expect(shown).toHaveBeenCalledWith(
-        IPC_CHANNELS.claudeTerminalStateChanged,
-        expect.objectContaining({ ...scope, turnState: 'idle' }),
-      );
-    },
-  );
-});
-
-describe('the turn of a Claude Code terminal', () => {
-  const chat = { projectId: 'p', worktreeId: 'w', chatId: 'c' };
-  const runtime = '../../canopy-runtime/';
-  interface Terminal {
-    projectId: string;
-    worktreeId: string;
-    chatId: string;
-    sequence: number;
-    state: CoreClaudeTerminalState;
-    turnCalls?: AbortController;
-    interruptSettling?: object;
-    planImplementationUserMessageId?: string;
-  }
-  type Stop = 'Escape' | 'interruptHint' | 'runningChanged';
-  let loaded: {
-    Service: typeof ClaudeTerminalService.DefaultClaudeTerminalSessionService;
-    forwarder: typeof HookRoute.createClaudeTerminalHookForwarder;
-    forgetTyping: () => void;
-  };
-  let unmock: () => void;
-  let signal: (event: object) => void;
-  let service: ClaudeTerminalService.DefaultClaudeTerminalSessionService;
-  let record: Terminal;
-  let history: { id: string; event: string }[];
-  let watched: string[];
-  let plans: unknown[];
-  const write = jest.fn();
-  const answer = jest.fn<Promise<string>, []>();
-  const save = jest.fn<
-    Promise<CoreClaudeTerminalState>,
-    [Terminal, string, number, CoreClaudeTerminalEvent]
-  >();
-  const imports = jest.fn<Promise<object>, unknown[]>();
-  const nothing = {
-    result: { importedMessages: [], importedEventCount: 0 },
-  };
-
-  beforeAll(async () => {
-    let open: string | undefined;
-    const ask = (
-      _chat: object,
-      hosted: () => unknown,
-    ): Promise<string> | string => (hosted() ? answer() : 'dropped');
-    unmock = mockModules({
-      [`${runtime}daemon-claude-terminal-route`]: () => ({
-        transitionClaudeTerminal: save,
-        admitClaudeTerminalInterrupt: ask,
-        admitObservedClaudeTerminalInterrupt: ask,
-      }),
-      [`${runtime}daemon-chat-turn-origin-route`]: () => ({
-        ...jest.requireActual<object>(
-          `${runtime}daemon-chat-turn-origin-route`,
-        ),
-        readRetainedTerminalPromptInput: (): Promise<undefined> =>
-          Promise.resolve(undefined),
-      }),
-      '../../observability/ingest': () => ({
-        getExecutionObservabilityIngest: (): object => ({
-          observeChatEvent: (): void => undefined,
-          recordInjectedPromptForOpenChatTurn: (): void => undefined,
-          startChatTurn: (turn: {
-            userMessageId: string;
-            submittedText: string;
-          }): void => {
-            open = turn.userMessageId;
-            history.push({ id: open, event: turn.submittedText });
-          },
-          completeChatTurn: (
-            _project: string,
-            _worktree: string,
-            _chat: string,
-            event: string,
-          ): number => history.push({ id: open ?? 'none', event }),
-        }),
-      }),
-      '../../lib/turn-diff-capture': () => ({
-        captureTurnStart: (): Promise<void> => Promise.resolve(),
-        captureTurnEndAndDiff: (): Promise<void> => Promise.resolve(),
-      }),
-      '../../lib/code-graph-availability-prompt': () => ({
-        buildCodeGraphAvailabilityPrompt: (): void => undefined,
-      }),
-      '../worker-terminal': () => ({
-        ...jest.requireActual<object>('../worker-terminal'),
-        workerTerminal: {
-          addEventListener: (listener: typeof signal): void => {
-            signal = listener;
-          },
-          write,
-        },
-      }),
-    });
-    loaded = {
-      Service: (
-        await import('../../integration/claude-terminal-session-service')
-      ).DefaultClaudeTerminalSessionService,
-      forwarder: (await import('../daemon-claude-terminal-hook-route'))
-        .createClaudeTerminalHookForwarder,
-      forgetTyping: (await import('../../remote-control/host/terminal-typing'))
-        .resetTerminalTypingForTests,
-    };
-  }, 120_000);
-  afterAll(() => unmock());
-
-  function hosted(
-    worktreeId: string,
-    chatId: string,
-    turnState: 'idle' | 'running' = 'idle',
-  ): Terminal {
+describe('main terminal routing (CAN-7051)', () => {
+  it('orders claude-terminal:get-state behind a lost hook reply and retries only the lifecycle fact (CAN-9909)', async () => {
+    const scope = { projectId: 'p', worktreeId: 'w', chatId: 'c' };
+    const sessionKey = randomUUID();
     const state = {
-      sessionKey: randomUUID(),
+      sessionKey,
+      turnState: 'running',
       sdkSessionId: 'sdk',
-      terminalId: `pty-${chatId}`,
-      startedAt: 1,
-      turnState,
+      startedAt: 2,
     };
-    return { projectId: 'p', worktreeId, chatId, sequence: 2, state };
-  }
-  function serve(records: Terminal[]): void {
-    const done = (): Promise<void> => Promise.resolve();
-    service = new loaded.Service();
-    Object.assign(service, {
-      records: new Map(
-        records.map((terminal) => [
-          ['p', terminal.worktreeId, terminal.chatId].join('\0'),
-          terminal,
-        ]),
-      ),
-      recordsByTerminalId: new Map([['pty-c', record]]),
-      admitBotTerminalPrompt: done,
-      observeTerminalPromptOrigin: done,
-      acceptWatcherInput: () => Promise.resolve(watched.push('accepted')),
-      observeWatcherTerminal: (_record: object, end: string) =>
-        Promise.resolve(watched.push(end)),
-      recordPlanImplementationPhase: (
-        _record: object,
-        id: string,
-        phase: string,
-      ) => Promise.resolve(plans.push([id, phase]) > 0),
-      syncTranscriptForRecord: imports,
-      beginPlanTurn: () => undefined,
-      recordDiagnostic: () => undefined,
-      scheduleTrailingTranscriptSync: () => undefined,
-    });
-  }
-  beforeEach(() => {
-    loaded.forgetTyping();
-    history = [];
-    watched = [];
-    plans = [];
-    write.mockReset();
-    answer.mockReset().mockResolvedValue('interrupt');
-    imports.mockReset().mockResolvedValue(nothing);
-    save
-      .mockReset()
-      .mockImplementation((terminal, _key, _sequence, event) =>
-        Promise.resolve(
-          projectClaudeTerminalState(terminal.state, event) ?? terminal.state,
-        ),
-      );
-    let now = 1_000;
-    jest.spyOn(Date, 'now').mockImplementation(() => ++now);
-    record = hosted('w', 'c');
-    serve([record]);
-  });
-  afterEach(() => jest.restoreAllMocks());
-
-  const hook = (prompt?: string): ClaudeTerminalHookCallbackBody =>
-    prompt === undefined
-      ? { hookEventName: 'Stop', hookPayload: {} }
-      : { hookEventName: 'UserPromptSubmit', hookPayload: { prompt } };
-  function send(prompt?: string, reachable = true): Promise<unknown> {
-    const instruction = jest.fn().mockResolvedValue({ output: null });
-    return loaded.forwarder(chat, record.state.sessionKey, {
-      ownsTerminal: () => true,
-      session: () =>
-        reachable
-          ? Promise.resolve({ instruction })
-          : Promise.reject(new Error('No connection.')),
-      takePromptOrigin: () => 'local',
-      promptNoted: () => {
-        const separate: unknown = Reflect.get(
-          service,
-          'separateNextPromptCalls',
-        );
-        if (typeof separate !== 'function') throw new Error('not separated');
-        Reflect.apply(separate, service, [record]);
-      },
-    })(hook(prompt));
-  }
-  const report = (prompt?: string): Promise<void> =>
-    service.markHookState({
-      sessionKey: record.state.sessionKey,
-      ...hook(prompt),
-    });
-  async function run(prompt?: string): Promise<void> {
-    await send(prompt);
-    await report(prompt);
-  }
-  function stop(how: Stop, repeated = false): Promise<void> {
-    if (how === 'Escape') return service.interrupt(chat);
-    const terminal = { ...chat, terminalId: 'pty-c' };
-    signal({
-      type: how,
-      payload:
-        how === 'interruptHint'
-          ? { ...terminal, repeated }
-          : { ...terminal, running: false, interruptedByUser: true },
-    });
-    return Promise.resolve();
-  }
-  async function settled(): Promise<void> {
-    await drain();
-    expect(record.interruptSettling).toBeUndefined();
-  }
-  const live = (worktreeId = 'w', projectId = 'p'): string[] =>
-    service.liveTurnChatIds(projectId, worktreeId);
-
-  it('counts as running although the service never recorded its prompt, and while the terminal starts', async () => {
-    record = hosted('w', 'c');
-    serve([record, hosted('w', 'idle'), hosted('w2', 'other', 'running')]);
-    const launches = ['w', 'w2'].map((worktreeId) => {
-      const { promise, resolve } = Promise.withResolvers<void>();
-      Object.assign(service, { launchInternal: () => promise });
-      const launch = service.launch(
-        { projectId: 'p', worktreeId, chatId: 'new', cols: 80, rows: 24 },
-        { initialPromptOrigin: 'main' },
-      );
-      return { launch, resolve };
-    });
-    expect([live(), live('w2'), live('w', 'other')]).toEqual([
-      ['new'],
-      ['other', 'new'],
-      [],
-    ]);
-    for (const { launch, resolve } of launches) {
-      resolve();
-      await launch;
-    }
-    expect(live()).toEqual([]);
-
-    await send('Go on', false);
-    expect(live()).toEqual(['c']);
-    await send(undefined, false);
-    expect(live()).toEqual([]);
-    save.mockRejectedValue(new Error('The terminal session has changed.'));
-    await report('Go on');
-    expect(record.state.turnState).toBe('idle');
-    expect(live()).toEqual(['c']);
-  });
-
-  it.each<[when: string, how: Stop]>([
-    ['while the stop settled', 'Escape'],
-    ['while the stop settled', 'interruptHint'],
-    ['before the service answered', 'Escape'],
-    ['before the service answered', 'interruptHint'],
-    ['as the service answered', 'Escape'],
-    ['just before the service answered', 'Escape'],
-    ['just before the service answered', 'interruptHint'],
-    ['just before the service restarted', 'Escape'],
-  ])(
-    'ends alone when it is stopped and the next prompt comes %s (%s)',
-    async (when, how) => {
-      await run('First');
-      const stopped = record.turnCalls;
-      const answered = Promise.withResolvers<string>();
-      const imported = Promise.withResolvers<object>();
-      answer.mockReturnValueOnce(answered.promise);
-      imports.mockReturnValueOnce(imported.promise);
-      const stopping = Promise.allSettled([stop(how)]);
-      if (when === 'while the stop settled') {
-        answered.resolve('interrupt');
-        await drain();
-        expect(imports).toHaveBeenCalledTimes(1);
-        expect(stopped?.signal.aborted).toBe(true);
-        expect(record.turnCalls).toBe(stopped);
-      }
-
-      await send('Next');
-      const calls = record.turnCalls;
-      const seen = !when.startsWith('just');
-      const recorded = Promise.withResolvers<void>();
-      if (when.startsWith('as')) {
-        const recordState = save.getMockImplementation();
-        save.mockImplementationOnce(async (...args) => {
-          await recorded.promise;
-          return recordState?.(...args) ?? record.state;
+    const instruction = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('lost reply'))
+      .mockResolvedValue({ state });
+    const query = jest.fn().mockResolvedValue({ state });
+    jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
+      getElectronDaemonFilesContext: jest.fn().mockResolvedValue({
+        authorityId: 'desktop',
+        canonicalDataRoot: 'root',
+      }),
+      getElectronDaemonConnections: jest.fn().mockReturnValue({
+        get: jest.fn().mockResolvedValue({ client: { instruction, query } }),
+      }),
+    }));
+    jest.doMock('../../lib/paths', () => ({
+      getDataDir: jest.fn().mockReturnValue('root'),
+      isSameDataRoot: jest.fn().mockResolvedValue(true),
+    }));
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { readClaudeTerminalState, transitionClaudeTerminal } =
+          await import('../../canopy-runtime/daemon-claude-terminal-route');
+        const record = { ...scope, authToken: 'private', runtimeDir: 'local' };
+        const event = {
+          kind: 'hook' as const,
+          name: 'UserPromptSubmit' as const,
+          at: 2,
+        };
+        const { createClaudeTerminalBridge } =
+          await import('../../../preload/claude-terminal-bridge');
+        const bridge = createClaudeTerminalBridge({
+          invoke: (channel, request) => {
+            expect(channel).toBe(IPC_CHANNELS.claudeTerminalGetState);
+            expect(request).toEqual(scope);
+            return readClaudeTerminalState(scope);
+          },
+          on: jest.fn(),
+          removeListener: jest.fn(),
         });
-      }
-      const reporting = seen ? report('Next') : undefined;
-      if (when.startsWith('as')) await drain();
-      else await reporting;
-      if (when.endsWith('restarted')) answered.reject(new Error('restarted'));
-      else answered.resolve('interrupt');
-      imported.resolve(nothing);
-      await drain();
-      recorded.resolve();
-      await reporting;
-      expect(await stopping).toMatchObject([
-        when.endsWith('restarted')
-          ? { reason: { message: 'restarted' } }
-          : { status: 'fulfilled' },
-      ]);
-      await settled();
-      if (!seen) {
-        expect(history).toHaveLength(2);
-        await report('Next');
-      }
+        const hook = transitionClaudeTerminal(record, sessionKey, 2, event);
+        const read = bridge.getState(
+          scope.projectId,
+          scope.worktreeId,
+          scope.chatId,
+        );
+        await expect(hook).rejects.toThrow('lost reply');
+        await expect(read).resolves.toEqual(state);
+        expect(instruction).toHaveBeenCalledTimes(2);
+        for (const attempt of [1, 2]) {
+          expect(instruction).toHaveBeenNthCalledWith(
+            attempt,
+            'core.agent.claudeTerminal.transition',
+            { ...scope, sessionKey, sequence: 2, event },
+            expect.anything(),
+          );
+        }
+        expect(query).toHaveBeenCalledWith(
+          'core.agent.claudeTerminal.getState',
+          scope,
+          expect.anything(),
+        );
+        expect(instruction.mock.invocationCallOrder[1]).toBeLessThan(
+          query.mock.invocationCallOrder[0],
+        );
+        const { CanopyClientError: ClientError } =
+          await import('@canopy/core-client');
+        instruction.mockRejectedValue(
+          new ClientError({
+            kind: 'failed_precondition',
+            code: 'core.agent.claudeTerminal.stale',
+            message: 'The terminal session has changed.',
+            retry: { kind: 'never' },
+          }),
+        );
+        await expect(
+          transitionClaudeTerminal(record, sessionKey, 3, { kind: 'cleanup' }),
+        ).resolves.toBeUndefined();
+        await expect(
+          transitionClaudeTerminal(record, sessionKey, 4, { kind: 'exit' }),
+        ).resolves.toBeUndefined();
+        await expect(
+          transitionClaudeTerminal(record, sessionKey, 5, event),
+        ).rejects.toBeInstanceOf(ClientError);
+        query.mockRejectedValueOnce(new Error('offline'));
+        await expect(readClaudeTerminalState(record)).rejects.toThrow(
+          'offline',
+        );
+      });
+    } finally {
+      jest.dontMock('../../canopy-runtime/electron-daemon-access');
+      jest.dontMock('../../lib/paths');
+    }
+  });
 
-      const [first, end, next] = history;
-      expect(history.map(({ event }) => event)).toEqual([
-        'First',
-        'interrupted',
-        'Next',
-      ]);
-      expect(end?.id).toBe(first?.id);
-      expect(next?.id).not.toBe(first?.id);
-      expect(service.runningTurnUserMessageId('p', 'w', 'c')).toBe(next?.id);
-      expect(watched.filter((event) => event === 'interrupted')).toHaveLength(
-        1,
+  it('admits claude-terminal:cleanup and :interrupt on the daemon in hook order, and fails teardown toward release only when the daemon does not answer (CAN-9909)', async () => {
+    const scope = { projectId: 'p', worktreeId: 'w', chatId: 'c' };
+    const sessionKey = randomUUID();
+    const instruction = jest.fn();
+    jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
+      getElectronDaemonFilesContext: jest.fn().mockResolvedValue({
+        authorityId: 'desktop',
+        canonicalDataRoot: 'root',
+      }),
+      getElectronDaemonConnections: jest.fn().mockReturnValue({
+        get: jest.fn().mockResolvedValue({
+          client: { instruction, query: jest.fn() },
+        }),
+      }),
+    }));
+    jest.doMock('../../lib/paths', () => ({
+      getDataDir: jest.fn().mockReturnValue('root'),
+      isSameDataRoot: jest.fn().mockResolvedValue(true),
+    }));
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const {
+          admitClaudeTerminalCleanup,
+          admitClaudeTerminalInterrupt,
+          transitionClaudeTerminal,
+        } = await import('../../canopy-runtime/daemon-claude-terminal-route');
+        const { CanopyClientError: ClientError } =
+          await import('@canopy/core-client');
+        const stale = new ClientError({
+          kind: 'failed_precondition',
+          code: 'core.agent.claudeTerminal.stale',
+          message: 'The terminal session has changed.',
+          retry: { kind: 'never' },
+        });
+        let hosted:
+          | { sessionKey: string; startedAt?: number; running: boolean }
+          | undefined = { sessionKey, startedAt: 2, running: true };
+        const event = {
+          kind: 'hook' as const,
+          name: 'UserPromptSubmit' as const,
+          at: 2,
+        };
+
+        // A lost hook reply is retried before the admission, which reports
+        // the generation hosted when it is sent.
+        instruction
+          .mockRejectedValueOnce(new Error('lost reply'))
+          .mockResolvedValueOnce({ state: { sessionKey } })
+          .mockResolvedValueOnce({ decision: 'release' });
+        const hook = transitionClaudeTerminal(scope, sessionKey, 2, event);
+        const cleanup = admitClaudeTerminalCleanup(
+          scope,
+          'chat-closed',
+          () => hosted,
+        );
+        await expect(hook).rejects.toThrow('lost reply');
+        await expect(cleanup).resolves.toBe('release');
+        expect(instruction).toHaveBeenCalledTimes(3);
+        for (const attempt of [1, 2])
+          expect(instruction).toHaveBeenNthCalledWith(
+            attempt,
+            'core.agent.claudeTerminal.transition',
+            { ...scope, sessionKey, sequence: 2, event },
+            expect.anything(),
+          );
+        expect(instruction).toHaveBeenLastCalledWith(
+          'core.agent.claudeTerminal.cleanup',
+          {
+            ...scope,
+            sessionKey,
+            reason: 'chat-closed',
+          },
+          expect.anything(),
+        );
+
+        // The daemon's answer stands, including a refusal it did answer.
+        instruction.mockReset();
+        instruction.mockResolvedValueOnce({ decision: 'dropped' });
+        await expect(
+          admitClaudeTerminalCleanup(scope, 'manual', () => hosted),
+        ).resolves.toBe('dropped');
+        instruction.mockRejectedValueOnce(stale);
+        await expect(
+          admitClaudeTerminalCleanup(scope, 'manual', () => hosted),
+        ).rejects.toBe(stale);
+
+        // A daemon that does not answer never keeps the hosted PTY alive,
+        // but with nothing hosted there is nothing it may release.
+        instruction.mockRejectedValue(new Error('offline'));
+        await expect(
+          admitClaudeTerminalCleanup(scope, 'manual', () => hosted),
+        ).resolves.toBe('release');
+        await expect(
+          admitClaudeTerminalCleanup(scope, 'app-shutdown', () => hosted),
+        ).resolves.toBe('release');
+        await expect(
+          admitClaudeTerminalCleanup(scope, 'chat-closed', () => undefined),
+        ).rejects.toThrow('offline');
+        await expect(
+          admitClaudeTerminalInterrupt(scope, () => hosted),
+        ).rejects.toThrow('offline');
+
+        // An interrupt names the running turn hosted when it is sent; a turn
+        // that already ended is dropped without asking.
+        instruction.mockReset();
+        instruction.mockResolvedValue({ decision: 'interrupt' });
+        await expect(
+          admitClaudeTerminalInterrupt(scope, () => hosted),
+        ).resolves.toBe('interrupt');
+        expect(instruction).toHaveBeenCalledWith(
+          'core.agent.claudeTerminal.interrupt',
+          { ...scope, sessionKey, startedAt: 2 },
+          expect.anything(),
+        );
+        hosted = { sessionKey, startedAt: 2, running: false };
+        await expect(
+          admitClaudeTerminalInterrupt(scope, () => hosted),
+        ).resolves.toBe('dropped');
+        expect(instruction).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      jest.dontMock('../../canopy-runtime/electron-daemon-access');
+      jest.dontMock('../../lib/paths');
+    }
+  });
+
+  it.each([
+    ['cleanup', 'release', 1],
+    ['cleanup', 'dropped', 0],
+    ['cleanup', 'none', 0],
+    ['interrupt', 'interrupt', 1],
+    ['interrupt', 'dropped', 0],
+  ])(
+    'the desktop PTY host performs %s only when the daemon answers it (%s) (CAN-9909)',
+    async (action, decision, performed) => {
+      const sessionKey = randomUUID();
+      const state = {
+        sessionKey,
+        turnState: 'running',
+        sdkSessionId: 'sdk',
+        startedAt: 1,
+      };
+      const reported: unknown[] = [];
+      const admit = jest.fn(
+        (_scope: unknown, ...rest: unknown[]): Promise<string> => {
+          const hosted = rest.find(
+            (arg): arg is () => unknown => typeof arg === 'function',
+          );
+          reported.push(hosted?.());
+          return Promise.resolve(decision);
+        },
       );
-      expect(watched.at(-1)).toBe('accepted');
-      expect(stopped?.signal.aborted).toBe(true);
-      if (how === 'Escape' && when !== 'while the stop settled')
-        expect(record.turnCalls).toBe(calls);
-      expect(record.turnCalls?.signal.aborted).toBe(false);
-      expect([record.state.turnState, live()]).toEqual(['running', ['c']]);
-      await run();
-      expect([record.state.turnState, live()]).toEqual(['idle', []]);
+      jest.doMock('../../canopy-runtime/daemon-claude-terminal-route', () => ({
+        transitionClaudeTerminal: jest.fn(),
+        admitClaudeTerminalCleanup: admit,
+        admitClaudeTerminalInterrupt: admit,
+      }));
+      try {
+        await jest.isolateModulesAsync(async () => {
+          const { DefaultClaudeTerminalSessionService } =
+            await import('../../integration/claude-terminal-session-service');
+          const service = new DefaultClaudeTerminalSessionService();
+          const record = {
+            projectId: 'p',
+            worktreeId: 'w',
+            chatId: 'c',
+            sequence: 2,
+            state,
+          };
+          const cleanupRecord = jest.fn().mockResolvedValue(undefined);
+          const settle = jest.fn().mockResolvedValue(undefined);
+          Object.assign(service, {
+            records: new Map([['p\0w\0c', record]]),
+            cleanupRecord,
+            settleUserInterruptedTurn: settle,
+          });
+          const request = { projectId: 'p', worktreeId: 'w', chatId: 'c' };
+          // The renderer and Remote Control reach the host over the
+          // unchanged typed channels.
+          const { createClaudeTerminalBridge } =
+            await import('../../../preload/claude-terminal-bridge');
+          const channels: string[] = [];
+          const bridge = createClaudeTerminalBridge({
+            invoke: async (channel, payload) => {
+              channels.push(channel);
+              if (channel === IPC_CHANNELS.claudeTerminalCleanup)
+                return service.cleanup({ ...request, reason: 'manual' });
+              if (channel === IPC_CHANNELS.claudeTerminalInterrupt)
+                return service.interrupt(request);
+              throw new Error(`unexpected ${channel} ${String(payload)}`);
+            },
+            on: jest.fn(),
+            removeListener: jest.fn(),
+          });
+          if (action === 'cleanup') {
+            await bridge.cleanup({ ...request, reason: 'manual' });
+            expect(channels).toEqual([IPC_CHANNELS.claudeTerminalCleanup]);
+            expect(admit).toHaveBeenCalledWith(
+              expect.objectContaining({ chatId: 'c' }),
+              'manual',
+              expect.any(Function),
+            );
+            expect(cleanupRecord).toHaveBeenCalledTimes(performed);
+            if (performed)
+              expect(cleanupRecord).toHaveBeenCalledWith(record, 'manual');
+          } else {
+            await bridge.interrupt(request);
+            expect(channels).toEqual([IPC_CHANNELS.claudeTerminalInterrupt]);
+            expect(admit).toHaveBeenCalledWith(
+              expect.objectContaining({ chatId: 'c' }),
+              expect.any(Function),
+            );
+            expect(settle).toHaveBeenCalledTimes(performed);
+          }
+          // Only lifecycle facts reach the daemon: never paths or bytes.
+          expect(reported).toEqual([
+            { sessionKey, startedAt: 1, running: true },
+          ]);
+        });
+      } finally {
+        jest.dontMock('../../canopy-runtime/daemon-claude-terminal-route');
+      }
     },
   );
 
-  it('ends once however often its stop is reported, and not when the service takes none', async () => {
-    await run('First');
-    answer.mockResolvedValueOnce('dropped');
-    await stop('interruptHint');
-    await settled();
-    expect(record.state.turnState).toBe('running');
-    expect(history).toHaveLength(1);
-    for (const how of ['interruptHint', 'runningChanged'] as const) {
-      history = [];
-      save.mockClear();
-      await run('Next');
-      await stop(how);
-      await Promise.all([stop('Escape'), stop('interruptHint')]);
-      await settled();
-      await stop(how);
-      await settled();
-      expect(record.state.turnState).toBe('idle');
-      expect(history.at(-1)?.event).toBe('interrupted');
-      expect(
-        history.filter(({ event }) => event === 'interrupted'),
-      ).toHaveLength(1);
-      expect(
-        save.mock.calls.filter(([, , , { kind }]) => kind === 'interrupt'),
-      ).toHaveLength(1);
-    }
-  });
+  it.each([
+    ['Stop', 'lost reply'],
+    ['Stop', 'daemon restart'],
+    ['interrupt', 'lost reply'],
+  ])(
+    'settles %s and imports its transcript after a %s (CAN-9909)',
+    async (action, failure) => {
+      const sessionKey = randomUUID();
+      const state = {
+        sessionKey,
+        turnState: 'running',
+        sdkSessionId: 'sdk',
+        startedAt: 1,
+      };
+      const transition = jest.fn();
+      if (failure === 'lost reply') {
+        transition
+          .mockRejectedValueOnce(new Error('lost reply'))
+          .mockResolvedValue({ ...state, turnState: 'idle' });
+      } else {
+        transition.mockRejectedValue(
+          new CanopyClientError({
+            kind: 'failed_precondition',
+            code: 'core.agent.claudeTerminal.stale',
+            message: 'The terminal session has changed.',
+            retry: { kind: 'never' },
+          }),
+        );
+      }
+      const admitInterrupt = jest.fn(
+        (
+          _scope: unknown,
+          hosted: () => { sessionKey: string; startedAt?: number } | undefined,
+        ) =>
+          Promise.resolve(
+            hosted()?.sessionKey === sessionKey ? 'interrupt' : 'dropped',
+          ),
+      );
+      jest.doMock('../../canopy-runtime/daemon-claude-terminal-route', () => ({
+        transitionClaudeTerminal: transition,
+        admitClaudeTerminalInterrupt: admitInterrupt,
+      }));
+      try {
+        await jest.isolateModulesAsync(async () => {
+          const { DefaultClaudeTerminalSessionService } =
+            await import('../../integration/claude-terminal-session-service');
+          const service = new DefaultClaudeTerminalSessionService();
+          const end = jest.fn();
+          const record = {
+            projectId: 'p',
+            worktreeId: 'w',
+            chatId: 'c',
+            sequence: 2,
+            state,
+            planTurnLease: { end },
+          };
+          const sync = jest.fn().mockResolvedValue({
+            result: { importedMessages: [], importedEventCount: 0 },
+          });
+          const emit = jest.fn();
+          const closeAudit = jest.fn();
+          const trailing = jest.fn();
+          const diagnostic = jest.fn();
+          const persist = jest.fn().mockResolvedValue(undefined);
+          Object.assign(service, {
+            records: new Map([['p\0w\0c', record]]),
+            closeTurnDiffCapture: jest.fn().mockResolvedValue(undefined),
+            syncTranscriptForRecord: sync,
+            persistTabState: persist,
+            recordDiagnostic: diagnostic,
+            closeAuditTurn: closeAudit,
+            scheduleTrailingTranscriptSync: trailing,
+          });
+          service.setEventSender(emit);
+          if (action === 'interrupt') {
+            await service.interrupt({
+              projectId: 'p',
+              worktreeId: 'w',
+              chatId: 'c',
+            });
+            expect(admitInterrupt).toHaveBeenCalledTimes(1);
+            expect(transition).toHaveBeenCalledWith(
+              record,
+              sessionKey,
+              3,
+              expect.objectContaining({ kind: 'interrupt', startedAt: 1 }),
+            );
+            expect(sync).toHaveBeenCalledTimes(1);
+            expect(closeAudit).toHaveBeenCalledWith(
+              record,
+              'interrupted',
+              'Claude Code turn interrupted by user.',
+            );
+            expect(end).toHaveBeenCalledTimes(1);
+            expect(record.state).toBe(state);
+            expect(emit).not.toHaveBeenCalled();
+            expect(persist).not.toHaveBeenCalled();
+            return;
+          }
+          await service.markHookState({
+            sessionKey,
+            hookEventName: 'Stop',
+            hookPayload: {},
+          });
+          expect(sync).toHaveBeenCalledTimes(1);
+          expect(sync).toHaveBeenCalledWith(
+            record,
+            expect.objectContaining({ sessionKey, hookEventName: 'Stop' }),
+          );
+          expect(transition).toHaveBeenCalledTimes(2);
+          expect(trailing).toHaveBeenCalledTimes(1);
+          expect(closeAudit).toHaveBeenCalledWith(record, 'success');
+          expect(end).toHaveBeenCalledTimes(1);
+          expect(diagnostic).toHaveBeenCalledWith(
+            record,
+            'terminal_turn_idle',
+            {
+              turnActive: false,
+              eventType: 'Stop',
+            },
+          );
+          if (failure === 'daemon restart') {
+            expect(emit).not.toHaveBeenCalled();
+            expect(record.state).toBe(state);
+          } else {
+            expect(emit).toHaveBeenCalledTimes(1);
+            expect(emit).toHaveBeenCalledWith(
+              IPC_CHANNELS.claudeTerminalStateChanged,
+              {
+                ...state,
+                turnState: 'idle',
+                projectId: 'p',
+                worktreeId: 'w',
+                chatId: 'c',
+              },
+            );
+            expect(record.state.turnState).toBe('idle');
+          }
+        });
+      } finally {
+        jest.dontMock('../../canopy-runtime/daemon-claude-terminal-route');
+      }
+    },
+  );
 
-  it('is not stopped by a repeated signal until the service has recorded its prompt', async () => {
-    const again = async (): Promise<string> => {
-      await stop('interruptHint', true);
-      await settled();
-      return record.state.turnState;
+  describe('the pre-grant relay', () => {
+    // A terminal:window-route grant in flight takes the terminal off main's relay.
+    type Call = { operation: string; params: Record<string, unknown> };
+
+    let calls: Call[];
+    let admitsWindows: boolean;
+    let grantGate: Promise<void> | undefined;
+
+    const contents = (): TerminalWindowContents & EventEmitter => {
+      const emitter = new EventEmitter() as TerminalWindowContents &
+        EventEmitter;
+      Object.assign(emitter, { isDestroyed: () => false });
+      return emitter;
     };
-    await run('First');
-    await send('Next');
-    expect(await again()).toBe('running');
-    save.mockRejectedValueOnce(new Error('offline'));
-    await report('Next');
-    expect(await again()).toBe('running');
-    expect(answer).not.toHaveBeenCalled();
-    await run('And this');
-    expect(await again()).toBe('idle');
-  });
 
-  it('loses its running tools at once when its message is stopped, before the service answers', async () => {
-    await run('First');
-    const { promise, resolve } = Promise.withResolvers<string>();
-    answer.mockReturnValueOnce(promise);
-    await service.interruptTurn({ ...chat, userMessageId: 'another' });
-    expect(write).not.toHaveBeenCalled();
-    const calls = record.turnCalls;
-    const userMessageId = history[0]?.id ?? '';
-    const stopping = service.interruptTurn({ ...chat, userMessageId });
-    expect(write.mock.calls).toEqual([['pty-c', '\u001b']]);
-    expect(calls?.signal.aborted).toBe(true);
-    expect(record.turnCalls).toBe(calls);
-    expect(record.state.turnState).toBe('running');
-    resolve('interrupt');
-    await stopping;
-    expect(record.state.turnState).toBe('idle');
-    expect(history.map(({ event }) => event)).toEqual(['First', 'interrupted']);
-  });
+    const daemonSession = (): unknown => {
+      const controller = new AbortController();
+      const client = {
+        manifest: {
+          has: (): boolean => admitsWindows,
+          schemaRevisions: new Map([['worker.terminal.create', 2]]),
+        },
+        identity: { runtimeId: 'runtime-1', daemonEpoch: 1 },
+        signal: controller.signal,
+        instruction: async (
+          operation: string,
+          params: Record<string, unknown>,
+        ): Promise<unknown> => {
+          calls.push({ operation, params });
+          if (operation === 'core.client.window.issue')
+            return {
+              ticketId: `ticket-${calls.length}`,
+              secret: 'secret',
+              expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            };
+          if (operation === 'core.client.window.grant') {
+            await (grantGate ?? Promise.resolve());
+            return { grantId: `grant-${calls.length}` };
+          }
+          return { revoked: true };
+        },
+      };
+      return {
+        client,
+        signal: controller.signal,
+        lease: {
+          register: (
+            _name: string,
+            listener: (lease: { leaseId: string }, connected: unknown) => void,
+          ) => listener({ leaseId: 'lease-1' }, client),
+        },
+      };
+    };
 
-  it('cancels its own plan when stopped, and never the plan of the next prompt', async () => {
-    for (const [stopped, next, how, expected] of [
-      ['plan-1', undefined, 'interruptHint', [['plan-1', 'cancelled']]],
-      [undefined, 'plan-2', 'Escape', []],
-    ] as const) {
-      plans = [];
-      await run('First');
-      Object.assign(record, { planImplementationUserMessageId: stopped });
-      const { promise, resolve } = Promise.withResolvers<string>();
-      answer.mockReturnValueOnce(promise);
-      const stopping = stop(how);
-      await run('Next');
-      if (next)
-        Object.assign(record, { planImplementationUserMessageId: next });
-      resolve('dropped');
-      await stopping;
-      await settled();
-      expect(record.state.turnState).toBe('running');
-      expect(plans).toEqual(expected);
-      expect(record.planImplementationUserMessageId).toBe(next);
-      delete record.planImplementationUserMessageId;
-      await run();
-      expect(plans).toEqual(expected);
-    }
-  });
-
-  it('keeps its own message when the hook of a prompt stopped before it comes late', async () => {
-    const late = terminalPresentationPrompt('One more thing', 'late');
-    await run('First');
-    await send(late);
-    await stop('Escape');
-    imports.mockClear();
-    Object.assign(service, {
-      recordPlanImplementationPhase: () => Promise.resolve(false),
-    });
-    await report(late);
-    await run(terminalPresentationPrompt('Do this instead', 'next'));
-    await run();
-    expect(imports.mock.calls).toMatchObject([
-      [
-        record,
-        { hookEventName: 'Stop', turnWindow: { userMessageId: 'next' } },
-      ],
-    ]);
-  });
-});
-
-describe('terminal output between main and the windows', () => {
-  let admitsWindows: boolean;
-  const { calls, contents, compose, holdGrant, granted, settled } =
-    setUpPreGrantRelay(() => admitsWindows);
-  type AttachArgs = { terminalId: string; takeover?: true };
-  type Main = ReturnType<typeof compose> & {
-    attach: (sender: object, args: AttachArgs) => TerminalAttachResponse;
-    asked: boolean[];
-  };
-  beforeEach(() => {
-    admitsWindows = true;
-  });
-
-  function openMain(honoursTakeover = true): Main {
-    const main = compose();
-    const asked: boolean[] = [];
-    return {
-      ...main,
-      asked,
-      attach: (sender, { terminalId, takeover }) => {
-        asked.push(takeover === true);
-        if (
-          !(honoursTakeover && takeover) &&
-          !main.admission.takesOver(sender, terminalId)
-        )
-          main.demand.noteReplayAsked(sender, terminalId);
-        const replay = new TextEncoder().encode('x'.repeat(asked.length));
-        return {
+    /** Main's admission and demand, wired the way daemon-terminal-route wires them. */
+    const compose = (): {
+      admission: TerminalWindowAdmission;
+      demand: TerminalOutputDemand;
+      changes: (string | undefined)[];
+      wants: (terminalId: string) => boolean;
+    } => {
+      const demand = createTerminalOutputDemand({
+        classicListening: () => false,
+      });
+      let id = 0;
+      const wiring = wireTerminalOutputDemand(() => admission, demand);
+      const admission = createTerminalWindowAdmission({
+        session: () => Promise.resolve(daemonSession()),
+        latched: () => false,
+        endpointOf: () => ({
+          kind: 'socket',
+          path: '/tmp/canopyd.sock',
+          auth: { secret: 's', dataRootHash: '0'.repeat(64) },
+        }),
+        terminal: (terminalId: string) => ({
+          scope: { kind: 'worktree', projectId: 'p', worktreeId: 'w' },
           session: {
             id: terminalId,
+            projectId: 'p',
+            worktreeId: 'w',
+            kind: 'shell',
+          },
+        }),
+        createId: () => `id-${++id}`,
+        log: () => undefined,
+        granting: wiring.granting,
+      } as unknown as TerminalWindowAdmissionPort);
+      const changes: (string | undefined)[] = [];
+      demand.onChange((terminalId) => changes.push(terminalId));
+      const wants = (terminalId: string): boolean =>
+        demand.wants(terminalId, wiring.readsDirectly);
+      return { admission, demand, changes, wants };
+    };
+
+    /** Holds the next window grant until the returned settle runs. */
+    const holdGrant = (): ((landed: boolean) => void) => {
+      let settle: (landed: boolean) => void = () => undefined;
+      grantGate = new Promise<void>((resolve, reject) => {
+        settle = (landed): void =>
+          landed ? resolve() : reject(new Error('grant refused'));
+      });
+      return settle;
+    };
+
+    const granted = (): boolean =>
+      calls.some(({ operation }) => operation === 'core.client.window.grant');
+
+    async function settled(done: () => boolean): Promise<void> {
+      for (let turn = 0; turn < 50 && !done(); turn += 1)
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    beforeEach(() => {
+      calls = [];
+      admitsWindows = true;
+      grantGate = undefined;
+    });
+
+    it('leaves window admission inert until a window asks, with main relaying what a window asked for', () => {
+      const { demand, wants } = compose();
+      const window = contents();
+      expect(wants('t-1')).toBe(false);
+      demand.noteReplayAsked(window, 't-1');
+      expect(wants('t-1')).toBe(true);
+      expect(calls).toEqual([]);
+    });
+
+    it('keeps main relaying to a sender that is not an admitted window', () => {
+      const { demand, wants } = compose();
+      const sender = {};
+      demand.noteReplayAsked(sender, 't-1');
+      expect(wants('t-1')).toBe(true);
+    });
+
+    it('keeps main relaying when the daemon admits no windows', async () => {
+      admitsWindows = false;
+      const { admission, demand, wants } = compose();
+      const window = contents();
+      await expect(admission.connect(window, 'main')).resolves.toBeNull();
+      demand.noteReplayAsked(window, 't-1');
+      await expect(admission.route(window, 'main', 't-1')).resolves.toBeNull();
+      expect(wants('t-1')).toBe(true);
+    });
+
+    it.each([
+      ['lands', true],
+      ['fails', false],
+    ])(
+      'stops main reading a terminal while its grant to a window is in flight; a grant that %s settles it',
+      async (_settles, lands) => {
+        const { admission, demand, changes, wants } = compose();
+        const window = contents();
+        await expect(admission.connect(window, 'main')).resolves.not.toBeNull();
+        demand.noteReplayAsked(window, 't-1');
+        expect(wants('t-1')).toBe(true);
+        const settle = holdGrant();
+        changes.length = 0;
+        const routed = admission.route(window, 'main', 't-1');
+        await settled(granted);
+        // The window will read it from the daemon: main stops for the gap.
+        expect(changes).toContain('t-1');
+        expect(wants('t-1')).toBe(false);
+        settle(lands);
+        if (lands)
+          await expect(routed).resolves.toMatchObject({ terminalId: 't-1' });
+        else await expect(routed).resolves.toBeNull();
+        // A failed grant hands it back to main's relay; its replay fills the gap.
+        expect(wants('t-1')).toBe(!lands);
+      },
+    );
+
+    it('gives a granted window its own output only once the grant lands', async () => {
+      const { admission } = compose();
+      const window = contents();
+      await admission.connect(window, 'main');
+      const settle = holdGrant();
+      const routed = admission.route(window, 'main', 't-1');
+      await settled(granted);
+      expect(admission.takesOver(window, 't-1')).toBe(true);
+      expect(admission.reads(window, 't-1')).toBe(false);
+      settle(true);
+      await routed;
+      expect(admission.reads(window, 't-1')).toBe(true);
+    });
+
+    it('keeps main relaying a terminal to a second window while the first takes it over', async () => {
+      const { admission, demand, wants } = compose();
+      const first = contents();
+      const second = contents();
+      await admission.connect(first, 'main');
+      demand.noteReplayAsked(first, 't-1');
+      demand.noteReplayAsked(second, 't-1');
+      const settle = holdGrant();
+      const routed = admission.route(first, 'main', 't-1');
+      await settled(granted);
+      expect(wants('t-1')).toBe(true);
+      settle(true);
+      await routed;
+      expect(wants('t-1')).toBe(true);
+    });
+
+    it('hands a terminal back to main when its grant is revoked', async () => {
+      const { admission, demand, wants } = compose();
+      const window = contents();
+      await admission.connect(window, 'main');
+      demand.noteReplayAsked(window, 't-1');
+      await admission.route(window, 'main', 't-1');
+      expect(wants('t-1')).toBe(false);
+      admission.revokeTerminal('t-1');
+      expect(admission.takesOver(window, 't-1')).toBe(false);
+      expect(wants('t-1')).toBe(true);
+    });
+
+    it("takes main's replay again after a grant that fails, so the gap reaches the window", async () => {
+      const session = {
+        id: 'term-1',
+        projectId: 'proj',
+        worktreeId: 'wt',
+        shell: '/bin/sh',
+        shellBasename: 'sh',
+        cwd: '/work',
+        createdAt: 0,
+      };
+      const bytes = (text: string): Uint8Array =>
+        new TextEncoder().encode(text);
+      const replayOf = (text: string): TerminalAttachResponse => ({
+        session,
+        replay: bytes(text),
+        seq: bytes(text).length,
+      });
+      // Main's replay before the grant, then after the gap the grant missed.
+      const replays = [replayOf('before|'), replayOf('before|gap|')];
+      const attach = jest.fn(() =>
+        Promise.resolve(replays.shift() ?? replayOf('')),
+      );
+      const relay = {
+        query: jest.fn(),
+        command: jest.fn((name: string) =>
+          name === 'terminal.attach' ? attach() : Promise.resolve(undefined),
+        ),
+        subscribe: jest.fn(() => (): void => undefined),
+      } as unknown as TerminalClient;
+      let answerGrant: (
+        granted: TerminalWindowRouteResponse | null,
+      ) => void = () => undefined;
+      const route = jest.fn(
+        () =>
+          new Promise<TerminalWindowRouteResponse | null>((resolve) => {
+            answerGrant = resolve;
+          }),
+      );
+      const terminalWindow = {
+        connect: jest.fn(() => Promise.resolve(true)),
+        route,
+        release: jest.fn(() => Promise.resolve()),
+        attach: jest.fn(),
+        write: jest.fn(),
+        resize: jest.fn(),
+        onClosed: jest.fn(() => (): void => undefined),
+        close: jest.fn(() => Promise.resolve()),
+      } as unknown as TerminalWindowApi;
+      const router = createWindowTerminalRouter({
+        relay,
+        window: terminalWindow,
+        setTimeout: () => undefined,
+      });
+      const shown: TerminalOutputEvent[] = [];
+      router.subscribe('terminal.output', (event) => shown.push(event), {
+        terminalId: 'term-1',
+      });
+
+      await expect(
+        router.command('terminal.attach', { terminalId: 'term-1' }),
+      ).resolves.toMatchObject({ seq: 7 });
+      await settled(() => route.mock.calls.length > 0);
+      answerGrant(null);
+      await settled(() => shown.length > 0);
+
+      expect(shown).toEqual([
+        {
+          projectId: 'proj',
+          worktreeId: 'wt',
+          terminalId: 'term-1',
+          data: bytes('before|gap|'),
+          seq: 11,
+        },
+      ]);
+    });
+
+    it('wires main’s terminal output demand only through wireTerminalOutputDemand', () => {
+      const source = readFileSync(
+        join(__dirname, '..', 'daemon-terminal-route.ts'),
+        'utf8',
+      );
+      expect(source.match(/wireTerminalOutputDemand\(/g)).toHaveLength(1);
+      expect(source).not.toMatch(/\.takesOver\(/);
+      expect(source).not.toMatch(/terminalOutputDemand\.changed\(/);
+      expect(source).toMatch(/granting: outputDemandWiring\.granting,/);
+      expect(source).toMatch(/outputDemandWiring\.readsDirectly\)/);
+    });
+  });
+
+  describe('reload (W4)', () => {
+    // A page that reloads or whose renderer goes ends its asks with its
+    // window instance, in the same step.
+    type Call = { operation: string };
+    let calls: Call[];
+
+    const daemonSession = (): unknown => {
+      const controller = new AbortController();
+      const client = {
+        manifest: {
+          has: (): boolean => true,
+          schemaRevisions: new Map([['worker.terminal.create', 2]]),
+        },
+        identity: { runtimeId: 'runtime-1', daemonEpoch: 1 },
+        signal: controller.signal,
+        instruction: (operation: string): Promise<unknown> => {
+          calls.push({ operation });
+          if (operation === 'core.client.window.issue')
+            return Promise.resolve({
+              ticketId: `ticket-${calls.length}`,
+              secret: 'secret',
+              expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            });
+          return Promise.resolve({ revoked: true });
+        },
+      };
+      return {
+        client,
+        signal: controller.signal,
+        lease: {
+          register: (
+            _name: string,
+            listener: (lease: { leaseId: string }, connected: unknown) => void,
+          ) => listener({ leaseId: 'lease-1' }, client),
+        },
+      };
+    };
+
+    const compose = (): {
+      admission: TerminalWindowAdmission;
+      demand: TerminalOutputDemand;
+      wants: (terminalId: string) => boolean;
+    } => {
+      const demand = createTerminalOutputDemand({
+        classicListening: () => false,
+      });
+      let id = 0;
+      const wiring = wireTerminalOutputDemand(() => admission, demand);
+      const admission = createTerminalWindowAdmission({
+        session: () => Promise.resolve(daemonSession()),
+        latched: () => false,
+        endpointOf: () => ({
+          kind: 'socket',
+          path: '/tmp/canopyd.sock',
+          auth: { secret: 's', dataRootHash: '0'.repeat(64) },
+        }),
+        terminal: (terminalId: string) => ({
+          scope: { kind: 'worktree', projectId: 'p', worktreeId: 'w' },
+          session: {
+            id: terminalId,
+            projectId: 'p',
+            worktreeId: 'w',
+            kind: 'shell',
+          },
+        }),
+        createId: () => `id-${++id}`,
+        log: () => undefined,
+        granting: wiring.granting,
+        windowReset: wiring.windowReset,
+      } as unknown as TerminalWindowAdmissionPort);
+      const wants = (terminalId: string): boolean =>
+        demand.wants(terminalId, wiring.readsDirectly);
+      return { admission, demand, wants };
+    };
+
+    const window = (): TerminalWindowContents & EventEmitter => {
+      const emitter = new EventEmitter() as TerminalWindowContents &
+        EventEmitter;
+      Object.assign(emitter, { isDestroyed: () => false });
+      return emitter;
+    };
+
+    beforeEach(() => {
+      calls = [];
+    });
+
+    it.each(['did-navigate', 'render-process-gone'])(
+      'ends a window’s own asks in the step its %s resets it, while another window keeps its relay',
+      async (event) => {
+        const { admission, demand, wants } = compose();
+        const reloading = window();
+        const other = window();
+        await expect(
+          admission.connect(reloading, 'main'),
+        ).resolves.not.toBeNull();
+        await expect(admission.connect(other, 'main')).resolves.not.toBeNull();
+        demand.noteReplayAsked(reloading, 't-shared');
+        demand.noteReplayAsked(reloading, 't-own');
+        demand.noteReplayAsked(other, 't-shared');
+        expect(wants('t-own')).toBe(true);
+
+        reloading.emit(event);
+
+        expect(
+          calls.filter(
+            ({ operation }) => operation === 'core.client.window.revoke',
+          ),
+        ).toHaveLength(1);
+        expect(wants('t-own')).toBe(false);
+        expect(wants('t-shared')).toBe(true);
+      },
+    );
+
+    it('wires the reset through wireTerminalOutputDemand in main', () => {
+      const source = readFileSync(
+        join(__dirname, '..', 'daemon-terminal-route.ts'),
+        'utf8',
+      );
+      expect(source).toMatch(/windowReset: outputDemandWiring\.windowReset,/);
+    });
+  });
+
+  describe('after hand-back (W2)', () => {
+    // ANCHOR: a view that mounts again on a window main admitted takes its
+    // terminal over on the window's own connection, and main reads nothing
+    // for it meanwhile. Main relays it only when the window can't take it.
+    const daemonSession = (): unknown => {
+      const controller = new AbortController();
+      const client = {
+        manifest: {
+          has: (): boolean => true,
+          schemaRevisions: new Map([['worker.terminal.create', 2]]),
+        },
+        identity: { runtimeId: 'runtime-1', daemonEpoch: 1 },
+        signal: controller.signal,
+        instruction: (operation: string): Promise<unknown> => {
+          if (operation === 'core.client.window.issue')
+            return Promise.resolve({
+              ticketId: 'ticket',
+              secret: 'secret',
+              expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            });
+          if (operation === 'core.client.window.grant')
+            return Promise.resolve({ grantId: 'grant' });
+          return Promise.resolve({ revoked: true });
+        },
+      };
+      return {
+        client,
+        signal: controller.signal,
+        lease: {
+          register: (
+            _name: string,
+            listener: (lease: { leaseId: string }, connected: unknown) => void,
+          ) => listener({ leaseId: 'lease-1' }, client),
+        },
+      };
+    };
+
+    async function settled(done: () => boolean): Promise<void> {
+      for (let turn = 0; turn < 50 && !done(); turn += 1)
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    type AttachArgs = { terminalId: string; takeover?: true };
+    type Main = {
+      admission: TerminalWindowAdmission;
+      demand: TerminalOutputDemand;
+      attach: (sender: object, args: AttachArgs) => TerminalAttachResponse;
+      asked: (terminalId: string) => boolean[];
+      wants: (terminalId: string) => boolean;
+    };
+    type OpenWindow = {
+      shown: TerminalOutputEvent[];
+      streams: jest.Mock;
+      mount: (terminalId: string) => Promise<() => void>;
+      holdConnect: () => () => void;
+      idle: () => void;
+      advance: (ms: number) => void;
+    };
+
+    /** Main's admission and demand, and its terminal.attach for a daemon terminal. */
+    const composeMain = (honoursTakeover = true): Main => {
+      const demand = createTerminalOutputDemand({
+        classicListening: () => false,
+      });
+      let id = 0;
+      const wiring = wireTerminalOutputDemand(() => admission, demand);
+      const admission: TerminalWindowAdmission = createTerminalWindowAdmission({
+        session: () => Promise.resolve(daemonSession()),
+        latched: () => false,
+        endpointOf: () => ({
+          kind: 'socket',
+          path: '/tmp/canopyd.sock',
+          auth: { secret: 's', dataRootHash: '0'.repeat(64) },
+        }),
+        terminal: (terminalId: string) => ({
+          scope: { kind: 'worktree', projectId: 'p', worktreeId: 'w' },
+          session: {
+            id: terminalId,
+            projectId: 'p',
+            worktreeId: 'w',
+            kind: 'shell',
+          },
+        }),
+        createId: () => `id-${++id}`,
+        log: () => undefined,
+        granting: wiring.granting,
+        windowReset: wiring.windowReset,
+      } as unknown as TerminalWindowAdmissionPort);
+      const attaches: { terminalId: string; takeover: boolean }[] = [];
+      /** As ipc/terminal.ts's replayDaemonTerminal notes the sender's ask. */
+      const attach = (
+        sender: object,
+        args: AttachArgs,
+      ): TerminalAttachResponse => {
+        const takeover = args.takeover === true;
+        attaches.push({ terminalId: args.terminalId, takeover });
+        if (
+          !(honoursTakeover && takeover) &&
+          !wiring.readsDirectly(sender, args.terminalId)
+        )
+          demand.noteReplayAsked(sender, args.terminalId);
+        return {
+          session: {
+            id: args.terminalId,
             projectId: 'p',
             worktreeId: 'w',
             shell: '/bin/sh',
@@ -1012,808 +1100,1766 @@ describe('terminal output between main and the windows', () => {
             cwd: '/work',
             createdAt: 0,
           },
-          replay,
-          seq: replay.length,
+          replay: new TextEncoder().encode('hello'),
+          seq: 5,
         };
-      },
+      };
+      const asked = (terminalId: string): boolean[] =>
+        attaches
+          .filter((entry) => entry.terminalId === terminalId)
+          .map((entry) => entry.takeover);
+      return {
+        admission,
+        demand,
+        attach,
+        asked,
+        wants: (terminalId: string): boolean =>
+          demand.wants(terminalId, wiring.readsDirectly),
+      };
     };
-  }
 
-  function openWindow(
-    main: Main,
-    connects = true,
-  ): {
-    window: EventEmitter;
-    shown: TerminalOutputEvent[];
-    streams: jest.Mock;
-    mount: (terminalId?: string) => Promise<() => void>;
-    idle: () => void;
-    advance: (ms: number) => void;
-  } {
-    const window = contents();
-    let clock = 0;
-    const timers: (() => void)[] = [];
-    const shown: TerminalOutputEvent[] = [];
-    const stream = {
-      next: (): Promise<unknown> => new Promise(() => undefined),
-      close: (): Promise<void> => Promise.resolve(),
-    };
-    const streams: jest.Mock = jest.fn(() =>
-      Promise.resolve({ ok: true, stream }),
-    );
-    const command: jest.Mock = jest.fn((name: string, args: AttachArgs) =>
-      Promise.resolve(
-        name === 'terminal.attach' ? main.attach(window, args) : undefined,
-      ),
-    );
-    const router = createWindowTerminalRouter({
-      relay: {
+    /** A window's real router over main, as its preload reaches main's IPC. */
+    const openWindow = (main: Main, connects = true): OpenWindow => {
+      const window = new EventEmitter() as TerminalWindowContents &
+        EventEmitter;
+      Object.assign(window, { isDestroyed: () => false });
+      let gate: Promise<void> | undefined;
+      let clock = 0;
+      const timers: (() => void)[] = [];
+      const relay = {
         query: jest.fn(),
-        command,
-        subscribe: () => (): void => undefined,
-      },
-      window: {
-        write: jest.fn(),
-        resize: jest.fn(),
-        onClosed: () => (): void => undefined,
-        connect: async ({ terminalId }: AttachArgs) =>
-          connects &&
-          (await main.admission.connect(window, 'main', terminalId)) !== null,
-        route: async ({ terminalId }: AttachArgs) => {
-          const route = await main.admission.route(window, 'main', terminalId);
-          main.demand.changed(terminalId);
-          return route;
+        command: jest.fn((name: string, args: AttachArgs) =>
+          Promise.resolve(
+            name === 'terminal.attach' ? main.attach(window, args) : undefined,
+          ),
+        ),
+        subscribe: jest.fn(() => (): void => undefined),
+      } as unknown as TerminalClient;
+      const stream = {
+        next: (): Promise<never> => new Promise(() => undefined),
+        close: (): Promise<void> => Promise.resolve(),
+      };
+      const streams = jest.fn(() => Promise.resolve({ ok: true, stream }));
+      const terminalWindow = {
+        connect: async ({ terminalId }: { terminalId: string }) => {
+          await (gate ?? Promise.resolve());
+          return (
+            connects &&
+            (await main.admission.connect(window, 'main', terminalId)) !== null
+          );
         },
-        release: ({ terminalId }: AttachArgs) => {
+        route: async ({ terminalId }: { terminalId: string }) => {
+          const granted = await main.admission.route(
+            window,
+            'main',
+            terminalId,
+          );
+          main.demand.changed(terminalId);
+          return granted;
+        },
+        release: ({ terminalId }: { terminalId: string }) => {
           main.admission.release(window, 'main', terminalId);
           main.demand.noteReleased(window, terminalId);
           return Promise.resolve();
         },
         attach: streams,
-        close: () => Promise.resolve(),
-      },
-      now: () => clock,
-      setTimeout: (callback) => {
-        timers.push(callback);
-      },
-    });
-    return {
-      window,
-      shown,
-      streams,
-      mount: async (terminalId = 't-1') => {
-        const unmount = router.subscribe(
-          'terminal.output',
-          (event) => shown.push(event),
-          { terminalId },
-        );
-        await router.command('terminal.attach', { terminalId });
-        await drain();
-        return unmount;
-      },
-      idle: () => {
-        for (const callback of timers.splice(0)) callback();
-      },
-      advance: (ms) => {
-        clock += ms;
-      },
+        write: jest.fn(),
+        resize: jest.fn(),
+        onClosed: jest.fn(() => (): void => undefined),
+        close: jest.fn(() => Promise.resolve()),
+      } as unknown as TerminalWindowApi;
+      const router = createWindowTerminalRouter({
+        relay,
+        window: terminalWindow,
+        now: () => clock,
+        setTimeout: (callback: () => void) => {
+          timers.push(callback);
+        },
+      });
+      const shown: TerminalOutputEvent[] = [];
+      return {
+        shown,
+        streams,
+        /** Mounts a view of the terminal and lets its attach settle. */
+        mount: async (terminalId: string): Promise<() => void> => {
+          const unmount = router.subscribe(
+            'terminal.output',
+            (event) => shown.push(event),
+            { terminalId },
+          );
+          await router.command('terminal.attach', { terminalId });
+          await settled(() => false);
+          return unmount;
+        },
+        /** Holds the window's next connects until the returned call. */
+        holdConnect: (): (() => void) => {
+          let open: () => void = () => undefined;
+          gate = new Promise<void>((resolve) => {
+            open = resolve;
+          });
+          return () => {
+            gate = undefined;
+            open();
+          };
+        },
+        /** Runs the timers due, such as the idle close. */
+        idle: (): void => {
+          for (const callback of timers.splice(0)) callback();
+        },
+        advance: (ms: number): void => {
+          clock += ms;
+        },
+      };
     };
-  }
 
-  it('stops main reading a terminal once every window that shows it reads it itself', async () => {
-    const main = openMain();
-    const relayed = openWindow(main, false);
-    const taking = openWindow(main);
-    expect(main.wants('t-1')).toBe(false);
-    const unmountRelayed = await relayed.mount();
-    const unmount = await taking.mount();
-    expect(taking.streams).toHaveBeenCalledTimes(1);
-    expect(main.wants('t-1')).toBe(true);
-    unmountRelayed();
-    await drain();
-    expect(main.wants('t-1')).toBe(false);
+    it('keeps main reading nothing while a view that mounts again takes its terminal over after the idle close', async () => {
+      const main = composeMain();
+      const window = openWindow(main);
+      const unmount = await window.mount('t-1');
+      expect(main.wants('t-1')).toBe(false);
+      unmount();
+      await settled(() => false);
+      expect(main.wants('t-1')).toBe(false);
+      window.idle();
 
-    unmount();
-    await drain();
-    taking.idle();
-    await taking.mount();
-    expect(taking.streams).toHaveBeenCalledTimes(2);
-    expect(main.wants('t-1')).toBe(false);
-  });
+      const open = window.holdConnect();
+      await window.mount('t-1');
+      // Reconnecting for its fresh grant: main still reads nothing for it.
+      expect(main.wants('t-1')).toBe(false);
+      open();
+      await settled(() => window.streams.mock.calls.length === 2);
+      expect(window.streams).toHaveBeenCalledTimes(2);
+      expect(main.wants('t-1')).toBe(false);
+      // Each view takes it over, then reads main's replay after its grant.
+      expect(main.asked('t-1')).toEqual([true, false, true, false]);
+    });
 
-  it('falls back to main, with what was missed, when a window cannot read a terminal itself', async () => {
-    const main = openMain();
-    const window = openWindow(main, false);
-    const unmount = await window.mount();
-    expect(main.wants('t-1')).toBe(true);
-    expect(window.shown).toMatchObject([{ terminalId: 't-1', seq: 2 }]);
-    unmount();
-    await drain();
-    window.advance(1_000);
-    await window.mount();
-    expect(main.asked).toEqual([true, false, false]);
-    expect(main.wants('t-1')).toBe(true);
+    it('falls back to main’s relay, with its replay, when the window can’t connect', async () => {
+      const main = composeMain();
+      const window = openWindow(main, false);
+      await window.mount('t-1');
+      expect(main.asked('t-1')).toEqual([true, false]);
+      expect(main.wants('t-1')).toBe(true);
+      expect(window.shown).toEqual([
+        expect.objectContaining({ terminalId: 't-1', seq: 5 }),
+      ]);
+    });
 
-    const refusing = openMain();
-    const refused = openWindow(refusing);
-    const settle = holdGrant();
-    await refused.mount();
-    expect(refused.shown).toEqual([]);
-    settle(false);
-    await drain();
-    expect(refused.shown).toMatchObject([{ terminalId: 't-1', seq: 2 }]);
-    expect(refusing.wants('t-1')).toBe(true);
+    it('asks main to relay a terminal still in its connect backoff', async () => {
+      const main = composeMain();
+      const window = openWindow(main, false);
+      const unmount = await window.mount('t-1');
+      unmount();
+      await settled(() => false);
+      window.advance(1_000);
+      await window.mount('t-1');
+      expect(main.asked('t-1')).toEqual([true, false, false]);
+      expect(main.wants('t-1')).toBe(true);
+    });
 
-    admitsWindows = false;
-    const older = openMain();
-    await openWindow(older).mount();
-    expect(older.wants('t-1')).toBe(true);
-  });
+    it('asks main to relay a 7th terminal while the window streams its cap', async () => {
+      const main = composeMain();
+      const window = openWindow(main);
+      for (let view = 1; view <= 6; view += 1) await window.mount(`t-${view}`);
+      expect(window.streams).toHaveBeenCalledTimes(6);
+      await window.mount('t-7');
+      expect(main.asked('t-7')).toEqual([false]);
+      expect(main.wants('t-7')).toBe(true);
+      expect(window.streams).toHaveBeenCalledTimes(6);
+    });
 
-  it('relays the 7th terminal of a window that already reads six', async () => {
-    const main = openMain();
-    const window = openWindow(main);
-    for (let view = 1; view <= 7; view += 1) await window.mount(`t-${view}`);
-    expect(window.streams).toHaveBeenCalledTimes(6);
-    expect(main.wants('t-7')).toBe(true);
-    expect(main.wants('t-6')).toBe(false);
-  });
+    it('keeps main relaying to a second window while the first takes the terminal over, until the second releases it', async () => {
+      const main = composeMain();
+      const relayed = openWindow(main, false);
+      const taking = openWindow(main);
+      const unmount = await relayed.mount('t-1');
+      await taking.mount('t-1');
+      expect(taking.streams).toHaveBeenCalledTimes(1);
+      expect(main.wants('t-1')).toBe(true);
+      unmount();
+      await settled(() => !main.wants('t-1'));
+      expect(main.wants('t-1')).toBe(false);
+    });
 
-  it('hands over when the grant lands, and back when it is revoked, with a main that knows no takeover', async () => {
-    const main = openMain(false);
-    const view = openWindow(main);
-    const settle = holdGrant();
-    await view.mount();
-    await settled(granted);
-    expect(main.changes).toContain('t-1');
-    expect(main.wants('t-1')).toBe(false);
-    expect(main.admission.reads(view.window, 't-1')).toBe(false);
-    settle(true);
-    await drain();
-    expect(main.admission.reads(view.window, 't-1')).toBe(true);
-    main.admission.revokeTerminal('t-1');
-    expect(main.wants('t-1')).toBe(true);
-  });
+    it('streams the terminal through a main that ignores takeover, relaying only until the grant, as before', async () => {
+      const main = composeMain(false);
+      const window = openWindow(main);
+      const open = window.holdConnect();
+      await window.mount('t-1');
+      expect(main.asked('t-1')).toEqual([true]);
+      expect(main.wants('t-1')).toBe(true);
+      open();
+      await settled(() => window.streams.mock.calls.length === 1);
+      expect(main.wants('t-1')).toBe(false);
+    });
 
-  it.each(['did-navigate', 'render-process-gone'])(
-    'forgets what a window showed on %s, while another keeps its relay',
-    async (event) => {
-      const main = openMain();
-      const reloading = contents();
-      for (const window of [reloading, contents()]) {
-        await main.admission.connect(window, 'main');
-        main.demand.noteReplayAsked(window, 't-shared');
-      }
-      main.demand.noteReplayAsked(reloading, 't-own');
-      reloading.emit(event);
-      expect(calls.map(({ operation }) => operation)).toContain(
-        'core.client.window.revoke',
+    it('relays to an attach without takeover, as before', () => {
+      const main = composeMain();
+      main.attach({}, { terminalId: 't-1' });
+      expect(main.wants('t-1')).toBe(true);
+    });
+
+    it('skips main’s relay ask only for the sender that takes the terminal over, after the attach handler’s refusals', () => {
+      const source = readFileSync(
+        join(__dirname, '..', '..', 'ipc', 'terminal.ts'),
+        'utf8',
       );
-      expect(main.wants('t-own')).toBe(false);
-      expect(main.wants('t-shared')).toBe(true);
-    },
-  );
+      expect(source.match(/request\.takeover/g)).toHaveLength(1);
+      expect(source).toMatch(
+        /if \(!takeover && sender && resolveRemoteBridgeSender\(sender\) === null\)\n\s+terminalOutputDemand\.noteReplayAsked\(sender, terminalId\);/,
+      );
+      const handler = source.slice(
+        source.indexOf('IPC_CHANNELS.terminalAttach,'),
+      );
+      const flag = handler.indexOf(
+        'request.terminalId,\n            request.takeover === true,\n          );',
+      );
+      expect(
+        handler.indexOf("validateId(request.terminalId, 'terminalId');"),
+      ).toBeGreaterThanOrEqual(0);
+      expect(
+        handler.indexOf("validateId(request.terminalId, 'terminalId');"),
+      ).toBeLessThan(flag);
+      expect(handler.indexOf('assertNotSplitLocked(')).toBeGreaterThanOrEqual(
+        0,
+      );
+      expect(handler.indexOf('assertNotSplitLocked(')).toBeLessThan(flag);
+    });
+  });
 });
 
-describe("a paired computer's terminal", () => {
+describe("a paired computer's terminal (CAN-7779, CAN-9478)", () => {
   const DEV = 'Mb8kQz3Vh2xN0pRt5LwY7a';
-  const LIMIT = 64 * 1024;
   const q = (id: string): string => `computer-${DEV}:${id}`;
-  const SCOPE = { projectId: q('proj'), worktreeId: q('wt') };
-  let paired: ReturnType<typeof createPairedTerminalClient>;
-  let uninstall: () => void;
-  let listed: string[];
-  let killed: unknown[];
-  let closes: () => Promise<unknown>;
-  let batches: { terminalId: unknown; data: string; key: unknown }[];
-  let replies: (() => Promise<unknown>)[];
-  let output: PromiseWithResolvers<unknown>;
-  const take = (): Promise<unknown> => Promise.resolve('written');
-  const refuse = (): Promise<never> =>
-    Promise.reject(new Error('not accepted'));
-  const loseReply = (): Promise<never> => Promise.reject(new Error('no reply'));
 
-  beforeEach(async () => {
+  it('kills a terminal closed here on its computer, even one this window never read', async () => {
     publishPairedComputerConnectionState(DEV, {
       status: 'connected',
       version: { protocolVersion: 31, appVersion: '1.0.0' },
       capabilities: ['terminal'],
     });
-    uninstall = setClientAppErrorResolver((value) =>
-      value instanceof Error && value.message === 'not accepted'
-        ? createAppError('input.not_accepted', {})
-        : undefined,
-    );
-    listed = ['t1', 't2'];
-    killed = [];
-    closes = take;
-    batches = [];
-    replies = [];
-    output = Promise.withResolvers<unknown>();
-    paired = createPairedTerminalClient({
+    const sent: { channel: string; request: unknown }[] = [];
+    const paired = createPairedTerminalClient({
       nextFrame: (run) => run(),
       invoke: (_deviceId, channel, request) => {
-        const { terminalId, data, idempotencyKey } = request;
-        if (channel === 'terminal:task-list')
-          return Promise.resolve(
-            listed.map((id) => ({
-              id,
-              projectId: 'proj',
-              worktreeId: 'wt',
-              shellBasename: 'zsh',
-              createdAt: 1,
-            })),
-          );
-        if (channel === 'terminal:task-kill') {
-          killed.push(request);
-          return closes();
-        }
-        if (channel === 'terminal:task-read-output' && terminalId === 't1')
-          return output.promise;
-        if (channel !== 'terminal:task-write' || typeof data !== 'string')
-          return new Promise(() => undefined);
-        batches.push({ terminalId, data, key: idempotencyKey });
-        return terminalId === 't1' ? (replies.shift() ?? take)() : take();
+        sent.push({ channel, request });
+        return Promise.resolve(
+          channel === 'terminal:task-list' ? [] : undefined,
+        );
       },
     });
-    await paired.query('terminal.list', SCOPE);
-  });
-  afterEach(() => {
-    uninstall();
-    paired.dispose();
-    clearPairedComputerConnectionState();
-  });
-
-  it('is closed on its own computer, even when this window never read it', async () => {
-    const local = jest.fn();
-    const close = (): Promise<void> =>
-      routePairedTerminals(
-        {
-          query: () => Promise.reject(new Error('local')),
-          command: local,
-          subscribe: () => (): void => undefined,
-        },
-        paired,
-      ).command('terminal.kill', { terminalId: q('t9'), scope: SCOPE });
-    await close();
-    expect(killed).toEqual([
-      { projectId: 'proj', worktreeId: 'wt', terminalId: 't9' },
-    ]);
-    closes = refuse;
-    listed.push('t9');
-    await expect(close()).rejects.toThrow('not accepted');
-    expect(local).not.toHaveBeenCalled();
-  });
-
-  it('stays open, and says so, while its computer refuses to close it', async () => {
-    closes = refuse;
-    const unbind = bindTerminalClient(paired);
-    const close = (): Promise<boolean> =>
-      startPairedTerminalClose(q('t1')).send(SCOPE);
-    const unpair = (id: string): void =>
-      clearPairedComputers({ deviceIds: new Set([id]) });
-    const refused = (): boolean =>
-      usePairedTerminalCloseRefusals.getState().refused.has(q('t1'));
+    const localCommand = jest.fn(() => Promise.resolve());
+    const local: TerminalClient = {
+      query: () => Promise.reject(new Error('local')),
+      command: localCommand as TerminalClient['command'],
+      subscribe: () => (): void => undefined,
+    };
     try {
-      const closing = close();
-      unpair('another-computer');
-      expect(await closing).toBe(false);
-      expect(refused()).toBe(true);
-      expect(await paired.query('terminal.list', SCOPE)).toMatchObject([
-        { id: q('t1') },
-        { id: q('t2') },
+      // Nothing listed or read yet: the close still reaches that computer.
+      await routePairedTerminals(local, paired).command('terminal.kill', {
+        terminalId: q('t1'),
+        scope: { projectId: q('proj'), worktreeId: q('wt') },
+      });
+      expect(
+        sent.filter((call) => call.channel === 'terminal:task-kill'),
+      ).toEqual([
+        {
+          channel: 'terminal:task-kill',
+          request: { projectId: 'proj', worktreeId: 'wt', terminalId: 't1' },
+        },
       ]);
-      unpair(DEV);
-      expect(refused()).toBe(false);
-      const late = close();
-      const waiting = startPairedTerminalClose(q('t1'));
-      unpair(DEV);
-      expect(await late).toBe(false);
-      expect(await waiting.send(SCOPE)).toBe(false);
-      expect(refused()).toBe(false);
-      expect(await close()).toBe(false);
-      expect(refused()).toBe(true);
-      listed = [];
-      expect(await close()).toBe(true);
-      expect(refused()).toBe(false);
+      expect(localCommand).not.toHaveBeenCalled();
     } finally {
-      unbind();
+      paired.dispose();
+      clearPairedComputerConnectionState();
     }
   });
 
-  it('shows what its shell printed, and that it ended, only in its own view', async () => {
-    const seen: string[] = [];
-    for (const id of ['t1', 't2'])
-      for (const name of ['terminal.output', 'terminal.exit'] as const)
-        paired.subscribe(name, () => seen.push(`${id} ${name}`), {
-          terminalId: q(id),
-        });
-    paired.setVisible(q('t1'), true);
-    output.resolve({
-      data: new Uint8Array([104]),
-      nextSeq: 1,
-      truncatedBefore: false,
-      exited: true,
-    });
-    await drain();
-    expect(seen).toEqual(['t1 terminal.output', 't1 terminal.exit']);
-  });
-
-  const write = (data: string, id = 't1'): Promise<string> =>
-    paired
-      .command('terminal.write', { terminalId: q(id), data })
-      .catch(
-        (error: unknown) =>
-          `rejected: ${error instanceof Error ? error.message : 'unknown'}`,
+  // The host also refuses a kill (`input.not_accepted`) on pairing grounds,
+  // before it closes the shell: only a list without it proves it gone.
+  describe('a refused close (CAN-9478)', () => {
+    const SCOPE = { projectId: q('proj'), worktreeId: q('wt') };
+    let listed: unknown[];
+    let paired: ReturnType<typeof createPairedTerminalClient>;
+    let uninstall: () => void;
+    const row = {
+      id: 't1',
+      projectId: 'proj',
+      worktreeId: 'wt',
+      shellBasename: 'zsh',
+      createdAt: 1,
+    };
+    beforeEach(() => {
+      publishPairedComputerConnectionState(DEV, {
+        status: 'connected',
+        version: { protocolVersion: 31, appVersion: '1.0.0' },
+        capabilities: ['terminal'],
+      });
+      listed = [row];
+      // Preload hands the renderer a plain Error; its code is resolved.
+      uninstall = setClientAppErrorResolver((value) =>
+        value instanceof Error && value.message === 'not accepted'
+          ? createAppError('input.not_accepted', {})
+          : undefined,
       );
-  const brief = (text: string): string =>
-    text.replace(/(.)\1+/g, (run, char: string) => `${char}×${run.length}`);
-  const sent = (): string[] => batches.map(({ data }) => brief(data));
-  const PASTE = ['a', 'b', 'c'].map((c) => c.repeat(LIMIT)).join('');
-  function holdFirst(): PromiseWithResolvers<unknown> {
-    const first = Promise.withResolvers<unknown>();
-    replies = [(): Promise<unknown> => first.promise];
-    return first;
-  }
-
-  it.each([
-    ['was refused', refuse, 'rejected: not accepted'],
-    ['may have arrived', loseReply, 'rejected: no reply'],
-  ])(
-    'stops a long paste at a part that %s, and takes what is typed next',
-    async (_part, second, outcome) => {
-      replies = [take, second];
-      expect(await write(PASTE)).toBe(outcome);
-      expect(await write('ls\r')).toBe('written');
-      expect(sent()).toEqual(['a×65536', 'b×65536', 'ls\r']);
-      expect(new Set(batches.map(({ key }) => key)).size).toBe(3);
-    },
-  );
-
-  it('rejects only what a failed part held, and sends what waits behind it', async () => {
-    const first = holdFirst();
-    replies.push(refuse);
-    const typed = Promise.all(
-      ['x', 'a'.repeat(40_960), 'b'.repeat(40_960), 'k'].map((d) => write(d)),
-    );
-    await drain();
-    first.resolve('written');
-    expect(await typed).toEqual([
-      'written',
-      'rejected: not accepted',
-      'rejected: not accepted',
-      'written',
-    ]);
-    expect(sent()).toEqual(['x', 'a×40960b×24576', 'k']);
-  });
-
-  it('gets a long paste whole and in order, without breaking a character', async () => {
-    const paste = `é${'😀'.repeat(20_000)}${'€'.repeat(30_000)}x`;
-    const first = holdFirst();
-    let done = false;
-    const typed = Promise.all([write(paste), write('ls\r')]).finally(() => {
-      done = true;
+      paired = createPairedTerminalClient({
+        nextFrame: (run) => run(),
+        invoke: (_deviceId, channel) =>
+          channel === 'terminal:task-list'
+            ? Promise.resolve(listed)
+            : channel === 'terminal:task-kill'
+              ? Promise.reject(new Error('not accepted'))
+              : new Promise(() => undefined),
+      });
     });
-    expect(await write('free', 't2')).toBe('written');
-    await drain();
-    expect(done).toBe(false);
-    first.resolve('written');
-    expect(await typed).toEqual(['written', 'written']);
-    const arrived = batches
-      .filter(({ terminalId }) => terminalId === 't1')
-      .map(({ data }) => Buffer.from(data, 'utf8'));
-    for (const part of arrived) expect(part.length).toBeLessThanOrEqual(LIMIT);
-    expect(Buffer.concat(arrived).toString() === `${paste}ls\r`).toBe(true);
-  });
+    afterEach(() => {
+      uninstall();
+      paired.dispose();
+      clearPairedComputerConnectionState();
+    });
+    const kill = (): Promise<void> =>
+      paired.command('terminal.kill', { terminalId: q('t1'), scope: SCOPE });
+    const closePairedTerminal = (
+      terminalId: string,
+      scope: typeof SCOPE,
+    ): Promise<boolean> => startPairedTerminalClose(terminalId).send(scope);
 
-  it('never cuts the mark that opens or closes a paste', async () => {
-    const OPENS = '\u001b[200~';
-    const CLOSES = '\u001b[201~';
-    const fits = LIMIT - OPENS.length - CLOSES.length;
-    for (let over = 0; over <= CLOSES.length; over += 1) {
-      batches.length = 0;
-      const text = `${OPENS}${'p'.repeat(fits + over)}`;
-      await write(`${text}${CLOSES}`);
-      expect(sent()).toEqual(
-        over ? [brief(text), brief(CLOSES)] : [brief(`${text}${CLOSES}`)],
+    it('keeps a listed terminal the host refused to close', async () => {
+      await paired.query('terminal.list', SCOPE);
+      await expect(kill()).rejects.toThrow('not accepted');
+      const ids = (await paired.query('terminal.list', SCOPE)).map(
+        (session) => session.id,
       );
-    }
-    for (let room = 1; room < OPENS.length; room += 1) {
-      batches.length = 0;
-      const first = holdFirst();
-      const typed = ['k', 'x'.repeat(LIMIT - room), `${OPENS}ls${CLOSES}`];
-      const written = Promise.all(typed.map((data) => write(data)));
-      await drain();
-      first.resolve('written');
-      await written;
-      expect(sent()).toEqual(typed.map(brief));
-    }
-  });
+      expect(ids).toEqual([q('t1')]);
+    });
 
-  it.each<[string, () => void, RegExp]>([
-    [
-      'it closes',
-      (): undefined =>
-        void paired.command('terminal.kill', { terminalId: q('t1') }),
-      /^written$/,
-    ],
-    [
-      'its shell ends',
-      (): void => {
-        paired.setVisible(q('t1'), true);
-        output.resolve({
-          data: new Uint8Array(),
-          nextSeq: 0,
-          truncatedBefore: false,
-          exited: true,
-        });
-      },
-      /^written$/,
-    ],
-    [
-      'its computer is unpaired',
-      (): void => clearPairedComputers({ deviceIds: new Set([DEV]) }),
-      /^written$/,
-    ],
-    ['its client is replaced', (): void => paired.dispose(), /^rejected: /],
-  ])('sends nothing that still waits once %s', async (_end, run, outcome) => {
-    const first = holdFirst();
-    const typed = Promise.all([write(PASTE), write('ls\r')]);
-    await drain();
-    run();
-    for (const result of await typed) expect(result).toMatch(outcome);
-    first.reject(new Error('not accepted'));
-    await drain();
-    expect(sent()).toEqual(['a×65536']);
-  });
+    it('keeps one this window never read when the host refused to close it', async () => {
+      await expect(kill()).rejects.toThrow('not accepted');
+    });
 
-  it('never gets what was typed before One Window was turned off', async () => {
-    const first = holdFirst();
-    const pasted = write(PASTE);
-    await drain();
-    retirePairedActions();
-    const typedAfter = write('ls\r');
-    first.resolve('written');
-    expect(await pasted).toMatch(/^rejected: /);
-    expect(await typedAfter).toBe('written');
-    expect(sent()).toEqual(['a×65536', 'ls\r']);
+    it('closes one the host no longer lists', async () => {
+      await paired.query('terminal.list', SCOPE);
+      listed = [];
+      await expect(kill()).resolves.toBeUndefined();
+    });
+
+    // A refused close is kept for its pane, which says why, until a close
+    // goes through or that computer's pairing is torn down.
+    it('keeps a refused close for its pane until a close goes through', async () => {
+      const refused = (): boolean =>
+        usePairedTerminalCloseRefusals.getState().refused.has(q('t1'));
+      const unbind = bindTerminalClient(paired);
+      try {
+        await paired.query('terminal.list', SCOPE);
+        expect(await closePairedTerminal(q('t1'), SCOPE)).toBe(false);
+        expect(refused()).toBe(true);
+        clearPairedComputers({ deviceIds: new Set([DEV]) });
+        expect(refused()).toBe(false);
+        expect(await closePairedTerminal(q('t1'), SCOPE)).toBe(false);
+        expect(refused()).toBe(true);
+        listed = [];
+        expect(await closePairedTerminal(q('t1'), SCOPE)).toBe(true);
+        expect(refused()).toBe(false);
+      } finally {
+        unbind();
+      }
+    });
+
+    // One that settles after that computer's teardown records nothing, so a
+    // later pairing never inherits it; another computer's teardown leaves it.
+    it('records nothing for a close refused after its pairing was torn down', async () => {
+      const refused = (): boolean =>
+        usePairedTerminalCloseRefusals.getState().refused.has(q('t1'));
+      const unbind = bindTerminalClient(paired);
+      try {
+        await paired.query('terminal.list', SCOPE);
+        const kept = closePairedTerminal(q('t1'), SCOPE);
+        clearPairedComputers({ deviceIds: new Set(['another-computer']) });
+        expect(await kept).toBe(false);
+        expect(refused()).toBe(true);
+        const closing = closePairedTerminal(q('t1'), SCOPE);
+        clearPairedComputers({ deviceIds: new Set([DEV]) });
+        expect(await closing).toBe(false);
+        expect(refused()).toBe(false);
+        // A close started before a wait, torn down before it's sent.
+        const waiting = startPairedTerminalClose(q('t1'));
+        clearPairedComputers({ deviceIds: new Set([DEV]) });
+        expect(await waiting.send(SCOPE)).toBe(false);
+        expect(refused()).toBe(false);
+      } finally {
+        unbind();
+      }
+    });
   });
 });
 
-describe('terminal settings', () => {
-  const LIGHT = 'data:image/png;base64,light';
-  const DARK = 'data:image/png;base64,dark';
-  const LIGHT_ID = terminalPresetImageArtifactId(LIGHT);
-  const DARK_ID = terminalPresetImageArtifactId(DARK);
-  const preset = (
-    fields: Partial<CoreTerminalPreset> = {},
-  ): CoreTerminalPreset => ({
-    presetId: 'p1',
-    name: 'Build',
-    profileId: 'default',
-    command: 'npm test',
-    enabled: true,
-    icon: null,
-    ...fields,
-  });
-  const pictured = (
-    lightArtifactId: string | null,
-    darkArtifactId: string | null = null,
-    name = 'Build',
-  ): CoreTerminalPreset =>
-    preset({ name, icon: { kind: 'image', lightArtifactId, darkArtifactId } });
-  const context = (
-    idempotencyKey?: string,
-    window = 1,
-    signal = new AbortController().signal,
-  ): CanopyHandlerContext => ({
+/*
+ * CAN-9905:
+ * - S1a: the TerminalSettingsStore contract and
+ *   createCoreTerminalSettingsHandlers — get, update (CAS), conflict,
+ *   image map assembly, caller-supplied presetImages merge, abort, and
+ *   idempotency. Covers the shared handler layer used by both the daemon
+ *   and the in-process host.
+ * - S1b: createDesktopTerminalSettingsStore — in-process read, ALS image
+ *   capture, update with preset images, conflict, and abort. The adapter
+ *   exposes the same revision/disabledProfileIds/presets contract as the
+ *   daemon path; presetImages travel via AsyncLocalStorage captures instead
+ *   of the result field.
+ */
+
+const LIGHT_URL = 'data:image/png;base64,light';
+const DARK_URL = 'data:image/png;base64,dark';
+const LIGHT_ID = terminalPresetImageArtifactId(LIGHT_URL);
+const DARK_ID = terminalPresetImageArtifactId(DARK_URL);
+
+function makeContext(idempotencyKey?: string): CanopyHandlerContext {
+  return {
     requestId: randomUUID(),
     caller: {
       principalId: 'local-desktop-user',
-      clientInstanceId: `electron-web-contents:${window}`,
+      clientInstanceId: 'settings-qualification',
       authorityId: 'local',
       interfaceKind: 'desktop',
       grants: ['core.config.read', 'core.config.write'],
     },
     metadata: idempotencyKey ? { idempotencyKey } : {},
-    signal,
-  });
-  const change = (
-    fields: Partial<CoreTerminalSettingsUpdateParams> = {},
-  ): CoreTerminalSettingsUpdateParams => ({
-    scope: {},
-    expectedRevision: 0,
+    signal: new AbortController().signal,
+  };
+}
+
+function makeStore(
+  initial?: Partial<CoreTerminalSettings>,
+): TerminalSettingsStore & {
+  writes: number;
+} {
+  let state: CoreTerminalSettings = {
+    revision: 0,
     disabledProfileIds: [],
     presets: [],
-    _meta: { idempotencyKey: randomUUID() },
-    ...fields,
-  });
-
-  function preferences(
-    overrides: Partial<DesktopTerminalSettingsPreferences> = {},
-  ): DesktopTerminalSettingsPreferences {
-    let stored: DomainPreferencesData = {
-      ...DEFAULT_PREFERENCES,
-      terminalSettingsRevision: 0,
-      disabledTerminalShellProfileIds: [],
-      terminalPresets: [],
-    };
-    return {
-      readAuthority: () =>
-        Promise.resolve({ preferences: stored, authority: 'ok' }),
-      update: (updater) => {
-        const previous = stored;
-        const patch = updater(previous);
-        if (patch)
-          stored = {
-            ...stored,
-            ...patch,
-            terminalSettingsRevision: stored.terminalSettingsRevision + 1,
-          };
-        return Promise.resolve({ previous, next: stored });
-      },
-      ...overrides,
-    };
-  }
-
-  function open(overrides?: Partial<DesktopTerminalSettingsPreferences>): {
-    get: (scope?: object) => Promise<CoreTerminalSettings>;
-    save: (
-      params: CoreTerminalSettingsUpdateParams,
-      window?: number,
+    ...initial,
+  };
+  let writes = 0;
+  return {
+    get writes() {
+      return writes;
+    },
+    read(): Promise<CoreTerminalSettings> {
+      return Promise.resolve({ ...state, presets: [...state.presets] });
+    },
+    replace(
+      expectedRevision: number,
+      next: TerminalSettingsValue,
       signal?: AbortSignal,
-    ) => Promise<CoreTerminalSettings>;
-  } {
-    const base = createDesktopTerminalSettingsStore(preferences(overrides));
-    const store: TerminalSettingsStore = {
-      read: async () => {
-        const { result, images } = await captureTerminalPresetImages(() =>
-          base.read(),
-        );
-        return { ...result, presetImages: Object.fromEntries(images) };
-      },
-      replace: async (...args) => {
-        const { result, images } = await captureTerminalPresetImages(() =>
-          base.replace(...args),
-        );
-        const presetImages = Object.fromEntries(images);
-        return { ...result, settings: { ...result.settings, presetImages } };
-      },
-    };
+      presetImages?: ReadonlyMap<string, string>,
+    ): Promise<TerminalSettingsReplaceOutcome> {
+      if (signal?.aborted) signal.throwIfAborted();
+      if (state.revision !== expectedRevision) {
+        return Promise.resolve({
+          outcome: 'conflict',
+          settings: { ...state, presets: [...state.presets] },
+        });
+      }
+      const images = new Map<string, string>(
+        Object.entries(state.presetImages ?? {}),
+      );
+      if (presetImages) {
+        for (const [id, url] of presetImages) images.set(id, url);
+      }
+      for (const preset of next.presets) {
+        if (preset.icon?.kind === 'image') {
+          const { lightArtifactId, darkArtifactId } = preset.icon;
+          for (const id of [lightArtifactId, darkArtifactId]) {
+            if (id !== null && !images.has(id))
+              throw new TerminalPresetIconMissingError(preset.presetId);
+          }
+        }
+      }
+      const newPresetImages: Record<string, string> = {};
+      for (const preset of next.presets) {
+        if (preset.icon?.kind === 'image') {
+          const { lightArtifactId, darkArtifactId } = preset.icon;
+          for (const id of [lightArtifactId, darkArtifactId]) {
+            if (id !== null) {
+              const url = images.get(id);
+              if (url) newPresetImages[id] = url;
+            }
+          }
+        }
+      }
+      writes += 1;
+      state = {
+        revision: state.revision + 1,
+        disabledProfileIds: [...next.disabledProfileIds],
+        presets: [...next.presets],
+        presetImages: newPresetImages,
+      };
+      return Promise.resolve({
+        outcome: 'replaced',
+        settings: { ...state, presets: [...state.presets] },
+      });
+    },
+  };
+}
+
+describe('createCoreTerminalSettingsHandlers (CAN-9905 S1a)', () => {
+  it('G1 get returns revision=0, empty lists and no presetImages on a fresh store', async () => {
+    const store = makeStore();
     const handlers = createCoreTerminalSettingsHandlers(store);
-    return {
-      get: async (scope = {}) =>
-        handlers.queries['core.terminal.settings.get']({ scope }, context()),
-      save: async (params, window, signal) =>
-        handlers.instructions['core.terminal.settings.update'](
-          params,
-          context(params._meta.idempotencyKey, window, signal),
-        ),
+    const result = await handlers.queries['core.terminal.settings.get'](
+      { scope: {} },
+      makeContext(),
+    );
+    expect(result.revision).toBe(0);
+    expect(result.disabledProfileIds).toEqual([]);
+    expect(result.presets).toEqual([]);
+  });
+
+  it('G2 get refuses a non-empty scope', async () => {
+    const handlers = createCoreTerminalSettingsHandlers(makeStore());
+    await expect(
+      handlers.queries['core.terminal.settings.get'](
+        { scope: { workspaceId: 'w' } },
+        makeContext(),
+      ),
+    ).rejects.toMatchObject({
+      payload: { kind: 'capability_unavailable' },
+    });
+  });
+
+  it('G3 get wraps TerminalSettingsUnavailableError as settingsUnavailable', async () => {
+    const store: TerminalSettingsStore = {
+      read: () => Promise.reject(new TerminalSettingsUnavailableError()),
+      replace: () => Promise.reject(new Error('not called')),
     };
+    await expect(
+      createCoreTerminalSettingsHandlers(store).queries[
+        'core.terminal.settings.get'
+      ]({ scope: {} }, makeContext()),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'core.terminal.settingsUnavailable',
+      },
+    });
+  });
+
+  it('U1 update replaces both lists and increments the revision on match', async () => {
+    const store = makeStore();
+    const handlers = createCoreTerminalSettingsHandlers(store);
+    const key = randomUUID();
+    const result = await handlers.instructions['core.terminal.settings.update'](
+      {
+        scope: {},
+        expectedRevision: 0,
+        disabledProfileIds: ['bash'],
+        presets: [
+          {
+            presetId: 'p1',
+            name: 'My preset',
+            profileId: 'default',
+            command: 'npm test',
+            enabled: true,
+            icon: null,
+          },
+        ],
+        _meta: { idempotencyKey: key },
+      },
+      makeContext(key),
+    );
+    expect(result.revision).toBe(1);
+    expect(result.disabledProfileIds).toEqual(['bash']);
+    expect(result.presets).toHaveLength(1);
+    expect(result.presets[0]?.name).toBe('My preset');
+    expect(store.writes).toBe(1);
+  });
+
+  it('U2 update returns settingsConflict on revision mismatch', async () => {
+    const handlers = createCoreTerminalSettingsHandlers(makeStore());
+    const key = randomUUID();
+    await expect(
+      handlers.instructions['core.terminal.settings.update'](
+        {
+          scope: {},
+          expectedRevision: 99,
+          disabledProfileIds: [],
+          presets: [],
+          _meta: { idempotencyKey: key },
+        },
+        makeContext(key),
+      ),
+    ).rejects.toMatchObject({
+      payload: { kind: 'conflict', code: 'core.terminal.settingsConflict' },
+    });
+  });
+
+  it('U3 update with an image preset merges caller-supplied presetImages', async () => {
+    const store = makeStore();
+    const handlers = createCoreTerminalSettingsHandlers(store);
+    const key = randomUUID();
+    const result = await handlers.instructions['core.terminal.settings.update'](
+      {
+        scope: {},
+        expectedRevision: 0,
+        disabledProfileIds: [],
+        presets: [
+          {
+            presetId: 'img',
+            name: 'Image preset',
+            profileId: 'default',
+            command: 'run',
+            enabled: true,
+            icon: {
+              kind: 'image',
+              lightArtifactId: LIGHT_ID,
+              darkArtifactId: DARK_ID,
+            },
+          },
+        ],
+        presetImages: { [LIGHT_ID]: LIGHT_URL, [DARK_ID]: DARK_URL },
+        _meta: { idempotencyKey: key },
+      },
+      makeContext(key),
+    );
+    expect(result.revision).toBe(1);
+    expect(result.presets[0]?.icon?.kind).toBe('image');
+    expect(result.presetImages).toMatchObject({
+      [LIGHT_ID]: LIGHT_URL,
+      [DARK_ID]: DARK_URL,
+    });
+  });
+
+  it('U4 a re-sent update with the same idempotency key returns the same result', async () => {
+    const store = makeStore();
+    const handlers = createCoreTerminalSettingsHandlers(store);
+    const key = randomUUID();
+    const params = {
+      scope: {},
+      expectedRevision: 0,
+      disabledProfileIds: [],
+      presets: [
+        {
+          presetId: 'p2',
+          name: 'Idempotent',
+          profileId: 'default' as const,
+          command: 'build',
+          enabled: true,
+          icon: null,
+        },
+      ],
+      _meta: { idempotencyKey: key },
+    };
+    const ctx = makeContext(key);
+    const first = await handlers.instructions['core.terminal.settings.update'](
+      params,
+      ctx,
+    );
+    const second = await handlers.instructions['core.terminal.settings.update'](
+      params,
+      ctx,
+    );
+    expect(second).toEqual(first);
+    expect(store.writes).toBe(1);
+  });
+
+  it('U4b replaying an image-bearing update resolves presetImages via store.read and rejects modified presetImages', async () => {
+    const store = makeStore();
+    const readSpy = jest.spyOn(store, 'read');
+    const handlers = createCoreTerminalSettingsHandlers(store);
+    const key = randomUUID();
+    const params = {
+      scope: {},
+      expectedRevision: 0,
+      disabledProfileIds: [],
+      presets: [
+        {
+          presetId: 'img-replay',
+          name: 'Image replay',
+          profileId: 'default' as const,
+          command: 'run',
+          enabled: true,
+          icon: {
+            kind: 'image' as const,
+            lightArtifactId: LIGHT_ID,
+            darkArtifactId: null,
+          },
+        },
+      ],
+      presetImages: { [LIGHT_ID]: LIGHT_URL },
+      _meta: { idempotencyKey: key },
+    };
+    const ctx = makeContext(key);
+    const first = await handlers.instructions['core.terminal.settings.update'](
+      params,
+      ctx,
+    );
+    expect(readSpy).not.toHaveBeenCalled();
+    const second = await handlers.instructions['core.terminal.settings.update'](
+      params,
+      ctx,
+    );
+    expect(second).toEqual(first);
+    expect(store.writes).toBe(1);
+    expect(readSpy).toHaveBeenCalledTimes(1);
+
+    await expect(
+      handlers.instructions['core.terminal.settings.update'](
+        {
+          ...params,
+          presetImages: { [LIGHT_ID]: LIGHT_URL, [DARK_ID]: DARK_URL },
+        },
+        ctx,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+  });
+
+  it('U4c concurrent callers sharing an idempotencyKey both receive fresh presetImages without extra store.read', async () => {
+    const baseStore = makeStore();
+    let releaseReplace!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseReplace = resolve;
+    });
+    const readSpy = jest.spyOn(baseStore, 'read');
+    const gatedStore: TerminalSettingsStore = {
+      read: () => baseStore.read(),
+      replace: async (expected, next, signal, presetImages) => {
+        await gate;
+        return baseStore.replace(expected, next, signal, presetImages);
+      },
+    };
+    const handlers = createCoreTerminalSettingsHandlers(gatedStore);
+    const key = randomUUID();
+    const params = {
+      scope: {},
+      expectedRevision: 0,
+      disabledProfileIds: [],
+      presets: [
+        {
+          presetId: 'concurrent-img',
+          name: 'Concurrent Img',
+          profileId: 'default' as const,
+          command: 'echo hi',
+          enabled: true,
+          icon: {
+            kind: 'image' as const,
+            lightArtifactId: LIGHT_ID,
+            darkArtifactId: null,
+          },
+        },
+      ],
+      presetImages: { [LIGHT_ID]: LIGHT_URL },
+      _meta: { idempotencyKey: key },
+    };
+    const p1 = handlers.instructions['core.terminal.settings.update'](
+      params,
+      makeContext(key),
+    );
+    const p2 = handlers.instructions['core.terminal.settings.update'](
+      params,
+      makeContext(key),
+    );
+    releaseReplace();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.presetImages).toEqual({ [LIGHT_ID]: LIGHT_URL });
+    expect(r2).toEqual(r1);
+    expect(baseStore.writes).toBe(1);
+    expect(readSpy).not.toHaveBeenCalled();
+  });
+
+  it('U4d distinct callers concurrently using the same idempotencyKey do not cross-contaminate inFlightImages', async () => {
+    let callCount = 0;
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    const customStore: TerminalSettingsStore = {
+      read: () =>
+        Promise.resolve({ revision: 0, disabledProfileIds: [], presets: [] }),
+      replace: async (_expected, next, _signal, presetImages) => {
+        const index = ++callCount;
+        await (index === 1 ? firstGate : secondGate);
+        const images = presetImages
+          ? Object.fromEntries(presetImages.entries())
+          : {};
+        return {
+          outcome: 'replaced',
+          settings: {
+            revision: index,
+            disabledProfileIds: [...next.disabledProfileIds],
+            presets: [...next.presets],
+            presetImages: images,
+          },
+        };
+      },
+    };
+    const handlers = createCoreTerminalSettingsHandlers(customStore);
+    const sharedKey = randomUUID();
+    const ctx1 = {
+      ...makeContext(sharedKey),
+      caller: {
+        ...makeContext(sharedKey).caller,
+        clientInstanceId: 'electron-web-contents:1',
+      },
+    };
+    const ctx2 = {
+      ...makeContext(sharedKey),
+      caller: {
+        ...makeContext(sharedKey).caller,
+        clientInstanceId: 'electron-web-contents:2',
+      },
+    };
+    const p1 = handlers.instructions['core.terminal.settings.update'](
+      {
+        scope: {},
+        expectedRevision: 0,
+        disabledProfileIds: [],
+        presets: [
+          {
+            presetId: 'p-light',
+            name: 'Light',
+            profileId: 'default',
+            command: 'echo light',
+            enabled: true,
+            icon: {
+              kind: 'image',
+              lightArtifactId: LIGHT_ID,
+              darkArtifactId: null,
+            },
+          },
+        ],
+        presetImages: { [LIGHT_ID]: LIGHT_URL },
+        _meta: { idempotencyKey: sharedKey },
+      },
+      ctx1,
+    );
+    const p2 = handlers.instructions['core.terminal.settings.update'](
+      {
+        scope: {},
+        expectedRevision: 0,
+        disabledProfileIds: [],
+        presets: [
+          {
+            presetId: 'p-dark',
+            name: 'Dark',
+            profileId: 'default',
+            command: 'echo dark',
+            enabled: true,
+            icon: {
+              kind: 'image',
+              lightArtifactId: null,
+              darkArtifactId: DARK_ID,
+            },
+          },
+        ],
+        presetImages: { [DARK_ID]: DARK_URL },
+        _meta: { idempotencyKey: sharedKey },
+      },
+      ctx2,
+    );
+    releaseSecond();
+    const r2 = await p2;
+    releaseFirst();
+    const r1 = await p1;
+    expect(r1.presetImages).toEqual({ [LIGHT_ID]: LIGHT_URL });
+    expect(r2.presetImages).toEqual({ [DARK_ID]: DARK_URL });
+  });
+
+  it('U5 update refuses a re-sent key with different params as conflict', async () => {
+    const handlers = createCoreTerminalSettingsHandlers(makeStore());
+    const key = randomUUID();
+    const ctx = makeContext(key);
+    await handlers.instructions['core.terminal.settings.update'](
+      {
+        scope: {},
+        expectedRevision: 0,
+        disabledProfileIds: [],
+        presets: [],
+        _meta: { idempotencyKey: key },
+      },
+      ctx,
+    );
+    await expect(
+      handlers.instructions['core.terminal.settings.update'](
+        {
+          scope: {},
+          expectedRevision: 0,
+          disabledProfileIds: ['zsh'],
+          presets: [],
+          _meta: { idempotencyKey: key },
+        },
+        ctx,
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+  });
+
+  it('U6 update refuses a preset with a blank name or command', async () => {
+    const handlers = createCoreTerminalSettingsHandlers(makeStore());
+    for (const [name, command] of [
+      ['', 'run'],
+      ['Name', ''],
+    ]) {
+      const key = randomUUID();
+      await expect(
+        handlers.instructions['core.terminal.settings.update'](
+          {
+            scope: {},
+            expectedRevision: 0,
+            disabledProfileIds: [],
+            presets: [
+              {
+                presetId: 'bad',
+                name,
+                profileId: 'default',
+                command,
+                enabled: true,
+                icon: null,
+              },
+            ],
+            _meta: { idempotencyKey: key },
+          },
+          makeContext(key),
+        ),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'invalid_argument',
+          code: 'core.terminal.settingsInvalid',
+        },
+      });
+    }
+  });
+
+  it('U7 update refuses duplicate presetIds', async () => {
+    const handlers = createCoreTerminalSettingsHandlers(makeStore());
+    const key = randomUUID();
+    await expect(
+      handlers.instructions['core.terminal.settings.update'](
+        {
+          scope: {},
+          expectedRevision: 0,
+          disabledProfileIds: [],
+          presets: [
+            {
+              presetId: 'dup',
+              name: 'A',
+              profileId: 'default',
+              command: 'a',
+              enabled: true,
+              icon: null,
+            },
+            {
+              presetId: 'dup',
+              name: 'B',
+              profileId: 'default',
+              command: 'b',
+              enabled: true,
+              icon: null,
+            },
+          ],
+          _meta: { idempotencyKey: key },
+        },
+        makeContext(key),
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'invalid_argument',
+        code: 'core.terminal.presetDuplicate',
+      },
+    });
+  });
+
+  it('U8 update with a missing image id raises presetIconMissing', async () => {
+    const handlers = createCoreTerminalSettingsHandlers(makeStore());
+    const key = randomUUID();
+    await expect(
+      handlers.instructions['core.terminal.settings.update'](
+        {
+          scope: {},
+          expectedRevision: 0,
+          disabledProfileIds: [],
+          presets: [
+            {
+              presetId: 'noimg',
+              name: 'Missing',
+              profileId: 'default',
+              command: 'run',
+              enabled: true,
+              icon: {
+                kind: 'image',
+                lightArtifactId: LIGHT_ID,
+                darkArtifactId: null,
+              },
+            },
+          ],
+          _meta: { idempotencyKey: key },
+        },
+        makeContext(key),
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'invalid_argument',
+        code: 'core.terminal.presetIconMissing',
+      },
+    });
+  });
+});
+
+function emptyPrefs(): DomainPreferencesData {
+  return {
+    ...DEFAULT_PREFERENCES,
+    terminalSettingsRevision: 0,
+    disabledTerminalShellProfileIds: [],
+    terminalPresets: [],
+  };
+}
+
+function makePrefs(
+  overrides: Partial<DomainPreferencesData> = {},
+): DomainPreferencesData {
+  return { ...emptyPrefs(), ...overrides };
+}
+
+function memoryPreferences(
+  initial: DomainPreferencesData = emptyPrefs(),
+): DesktopTerminalSettingsPreferences {
+  let stored = { ...initial };
+  return {
+    readAuthority: () =>
+      Promise.resolve({
+        preferences: { ...stored },
+        authority: 'ok' as const,
+      }),
+    update: (updater) => {
+      const previous = { ...stored };
+      const patch = updater({ ...stored });
+      if (patch !== null) {
+        const next = { ...stored, ...patch };
+        if (
+          'terminalPresets' in patch ||
+          'disabledTerminalShellProfileIds' in patch
+        ) {
+          next.terminalSettingsRevision =
+            (stored.terminalSettingsRevision ?? 0) + 1;
+        }
+        stored = next;
+      }
+      return Promise.resolve({ previous, next: { ...stored } });
+    },
+  };
+}
+
+describe('createDesktopTerminalSettingsStore (CAN-9905 S1b)', () => {
+  it('R1 read returns revision=0, empty lists on a fresh store', async () => {
+    const store = createDesktopTerminalSettingsStore(memoryPreferences());
+    const result = await store.read();
+    expect(result.revision).toBe(0);
+    expect(result.disabledProfileIds).toEqual([]);
+    expect(result.presets).toEqual([]);
+    expect(result).not.toHaveProperty('presetImages');
+  });
+
+  it('R2 read captures image IDs in an ALS context', async () => {
+    const prefs = makePrefs({
+      terminalPresets: [
+        {
+          id: 'img',
+          name: 'Image preset',
+          terminalProfileId: 'default',
+          command: 'run',
+          enabled: true,
+          icon: {
+            kind: 'image',
+            lightDataUrl: LIGHT_URL,
+            darkDataUrl: DARK_URL,
+          },
+        },
+      ],
+    });
+    const store = createDesktopTerminalSettingsStore(memoryPreferences(prefs));
+    const { result, images } = await captureTerminalPresetImages(() =>
+      store.read(),
+    );
+    expect(result.presets[0]?.icon?.kind).toBe('image');
+    expect(images.get(LIGHT_ID)).toBe(LIGHT_URL);
+    expect(images.get(DARK_ID)).toBe(DARK_URL);
+  });
+
+  it('W1 replace increments the revision and returns the updated settings', async () => {
+    const store = createDesktopTerminalSettingsStore(memoryPreferences());
+    const result = await store.replace(0, {
+      disabledProfileIds: ['bash'],
+      presets: [
+        {
+          presetId: 'p1',
+          name: 'Build',
+          profileId: 'default',
+          command: 'npm run build',
+          enabled: true,
+          icon: null,
+        },
+      ],
+    });
+    expect(result.outcome).toBe('replaced');
+    expect(result.settings.revision).toBe(1);
+    expect(result.settings.disabledProfileIds).toEqual(['bash']);
+    expect(result.settings.presets[0]?.name).toBe('Build');
+  });
+
+  it('W2 replace returns conflict on revision mismatch', async () => {
+    const store = createDesktopTerminalSettingsStore(memoryPreferences());
+    const result = await store.replace(99, {
+      disabledProfileIds: [],
+      presets: [],
+    });
+    expect(result.outcome).toBe('conflict');
+  });
+
+  it('W3 replace resolves a new image from withStagedTerminalPresetImages', async () => {
+    const store = createDesktopTerminalSettingsStore(memoryPreferences());
+    const result = await withStagedTerminalPresetImages(
+      [LIGHT_URL, DARK_URL],
+      () =>
+        store.replace(0, {
+          disabledProfileIds: [],
+          presets: [
+            {
+              presetId: 'img2',
+              name: 'Staged',
+              profileId: 'default',
+              command: 'stage',
+              enabled: true,
+              icon: {
+                kind: 'image',
+                lightArtifactId: LIGHT_ID,
+                darkArtifactId: DARK_ID,
+              },
+            },
+          ],
+        }),
+    );
+    expect(result.outcome).toBe('replaced');
+    expect(result.settings.revision).toBe(1);
+  });
+
+  it('W4 replace with an already-stored image does not need a staged context', async () => {
+    const prefs = makePrefs({
+      terminalPresets: [
+        {
+          id: 'stored',
+          name: 'Existing',
+          terminalProfileId: 'default',
+          command: 'existing',
+          enabled: true,
+          icon: { kind: 'image', lightDataUrl: LIGHT_URL },
+        },
+      ],
+    });
+    const store = createDesktopTerminalSettingsStore(memoryPreferences(prefs));
+    const result = await store.replace(0, {
+      disabledProfileIds: [],
+      presets: [
+        {
+          presetId: 'stored',
+          name: 'Kept',
+          profileId: 'default',
+          command: 'existing',
+          enabled: true,
+          icon: {
+            kind: 'image',
+            lightArtifactId: LIGHT_ID,
+            darkArtifactId: null,
+          },
+        },
+      ],
+    });
+    expect(result.outcome).toBe('replaced');
+  });
+
+  it('W5 aborted replace does not persist changes', async () => {
+    // The store still calls preferences.update() but the updater returns null
+    // when the signal is aborted, so no data is written.
+    let writtenPresets: unknown = 'not-set';
+    const prefs: DesktopTerminalSettingsPreferences = {
+      readAuthority: () =>
+        Promise.resolve({ preferences: emptyPrefs(), authority: 'ok' }),
+      update: (updater) => {
+        const base = emptyPrefs();
+        const patch = updater(base);
+        if (patch !== null && 'terminalPresets' in patch) {
+          writtenPresets = patch.terminalPresets;
+        }
+        return Promise.resolve({
+          previous: base,
+          next: { ...base, ...(patch ?? {}) },
+        });
+      },
+    };
+    const store = createDesktopTerminalSettingsStore(prefs);
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      store.replace(
+        0,
+        { disabledProfileIds: [], presets: [] },
+        controller.signal,
+      ),
+    ).rejects.toThrow();
+    expect(writtenPresets).toBe('not-set');
+  });
+
+  it('P1 terminalPresetImageArtifactId is stable and content-addressed', () => {
+    const id1 = terminalPresetImageArtifactId(LIGHT_URL);
+    const id2 = terminalPresetImageArtifactId(LIGHT_URL);
+    expect(id1).toBe(id2);
+    expect(id1).toMatch(/^terminal-preset-image:sha256:[0-9a-f]{64}$/);
+    expect(terminalPresetImageArtifactId(DARK_URL)).not.toBe(id1);
+  });
+
+  it('W6 maps CanopyOutcomeUnknownError from preferences.update to TerminalSettingsOutcomeUnknownError', async () => {
+    const prefs: DesktopTerminalSettingsPreferences = {
+      readAuthority: () =>
+        Promise.resolve({ preferences: emptyPrefs(), authority: 'ok' }),
+      update: () => Promise.reject(new CanopyOutcomeUnknownError()),
+    };
+    const store = createDesktopTerminalSettingsStore(prefs);
+    await expect(
+      store.replace(0, { disabledProfileIds: [], presets: [] }),
+    ).rejects.toBeInstanceOf(TerminalSettingsOutcomeUnknownError);
+  });
+
+  it('W7 replace accepts caller-supplied presetImages without ALS staging and rejects invalid entries', async () => {
+    const prefs = memoryPreferences();
+    const store = createDesktopTerminalSettingsStore(prefs);
+    const preset: CoreTerminalPreset = {
+      presetId: 'direct-img',
+      name: 'Direct Image',
+      profileId: 'default',
+      command: 'echo direct',
+      enabled: true,
+      icon: {
+        kind: 'image',
+        lightArtifactId: LIGHT_ID,
+        darkArtifactId: null,
+      },
+    };
+    const ok = await store.replace(
+      0,
+      { disabledProfileIds: [], presets: [preset] },
+      undefined,
+      new Map([[LIGHT_ID, LIGHT_URL]]),
+    );
+    expect(ok.outcome).toBe('replaced');
+    expect(ok.settings.revision).toBe(1);
+    const saved = await prefs.readAuthority();
+    expect(saved.preferences.terminalPresets[0]?.icon).toEqual({
+      kind: 'image',
+      lightDataUrl: LIGHT_URL,
+    });
+
+    await expect(
+      store.replace(
+        1,
+        { disabledProfileIds: [], presets: [preset] },
+        undefined,
+        new Map([[LIGHT_ID, 'javascript:alert(1)']]),
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'invalid_argument',
+        code: 'core.terminal.settingsInvalid',
+      },
+    });
+  });
+});
+
+describe('createDaemonTerminalSettingsRoute (CAN-9905)', () => {
+  const DAEMON_SETTINGS: CoreTerminalSettings = {
+    revision: 3,
+    disabledProfileIds: ['bash'],
+    presets: [],
+    presetImages: {},
+  };
+  const IN_PROCESS_SETTINGS: CoreTerminalSettings = {
+    revision: 1,
+    disabledProfileIds: [],
+    presets: [],
+  };
+
+  interface RouteHarness {
+    route: ReturnType<typeof createDaemonTerminalSettingsRoute>;
+    client: DaemonTerminalSettingsClient;
+    controller: AbortController;
+    session: jest.Mock<Promise<DaemonTerminalSettingsClient>, []>;
+    query: jest.Mock<
+      ReturnType<DaemonTerminalSettingsClient['query']>,
+      Parameters<DaemonTerminalSettingsClient['query']>
+    >;
+    instruction: jest.Mock<
+      ReturnType<DaemonTerminalSettingsClient['instruction']>,
+      Parameters<DaemonTerminalSettingsClient['instruction']>
+    >;
+    onFallback: jest.Mock;
   }
 
-  it('are saved once per change, with their icons, and never over a newer version', async () => {
-    const { get, save } = open();
-    await expect(get()).resolves.toMatchObject({ revision: 0, presets: [] });
-    const presetImages = { [LIGHT_ID]: LIGHT, [DARK_ID]: DARK };
-    const first = change({
-      disabledProfileIds: ['bash'],
-      presets: [pictured(LIGHT_ID, DARK_ID, ' Build ')],
-      presetImages,
-    });
-    const saved = {
-      revision: 1,
-      disabledProfileIds: ['bash'],
-      presets: [pictured(LIGHT_ID, DARK_ID)],
-      presetImages,
-    };
-    const twice = await Promise.all([save(first), save(first)]);
-    expect(twice).toEqual([saved, saved]);
-    expect(await save(first)).toEqual(saved);
-    expect(await get()).toEqual(saved);
-
-    for (const reused of [{ disabledProfileIds: [] }, { presetImages: {} }])
-      await expect(save({ ...first, ...reused })).rejects.toMatchObject(
-        refusal('conflict'),
-      );
-    await expect(save(first, 2)).rejects.toMatchObject(
-      refusal('conflict', 'core.terminal.settingsConflict'),
-    );
-    await expect(
-      save(change({ presets: [pictured(LIGHT_ID)], expectedRevision: 1 })),
-    ).resolves.toMatchObject({
-      revision: 2,
-      presetImages: { [LIGHT_ID]: LIGHT },
-    });
-    await expect(
-      withStagedTerminalPresetImages([DARK], () =>
-        save(change({ presets: [pictured(DARK_ID)], expectedRevision: 2 })),
-      ),
-    ).resolves.toMatchObject({ presetImages: { [DARK_ID]: DARK } });
-  });
-
-  it('answer each of two windows with its own icons when both save at once under one key', async () => {
-    const own = preferences();
-    const both = Promise.withResolvers<void>();
-    const { save } = open({
-      ...own,
-      update: async (updater) => {
-        const saved = await own.update(updater);
-        await both.promise;
-        return saved;
-      },
-    });
-    const _meta = { idempotencyKey: randomUUID() };
-    const saves = Promise.all(
-      [LIGHT, DARK].map((image, index) => {
-        const id = terminalPresetImageArtifactId(image);
-        return save(
-          change({
-            expectedRevision: index,
-            presets: [pictured(id)],
-            presetImages: { [id]: image },
-            _meta,
-          }),
-          index + 1,
-        );
-      }),
-    );
-    await drain();
-    both.resolve();
-    expect(await saves).toMatchObject([
-      { revision: 1, presetImages: { [LIGHT_ID]: LIGHT } },
-      { revision: 2, presetImages: { [DARK_ID]: DARK } },
-    ]);
-  });
-
-  it.each<[string, Partial<CoreTerminalSettingsUpdateParams>, string]>([
-    ['a blank name', { presets: [preset({ name: ' ' })] }, 'settingsInvalid'],
-    ['no command', { presets: [preset({ command: '' })] }, 'settingsInvalid'],
-    ['an id used twice', { presets: [preset(), preset()] }, 'presetDuplicate'],
-    [
-      'an icon this computer lacks',
-      { presets: [pictured(LIGHT_ID)] },
-      'presetIconMissing',
-    ],
-    ['an empty icon', { presets: [pictured(null)] }, 'presetIconMissing'],
-    [
-      'an icon that is not an image',
-      { presetImages: { [LIGHT_ID]: 'javascript:alert(1)' } },
-      'settingsInvalid',
-    ],
-    [
-      'an icon under another id',
-      { presetImages: { [LIGHT_ID]: DARK } },
-      'settingsInvalid',
-    ],
-  ])('refuse a preset with %s', async (_case, fields, code) => {
-    const { get, save } = open();
-    await expect(save(change(fields))).rejects.toMatchObject(
-      refusal('invalid_argument', `core.terminal.${code}`),
-    );
-    expect(await get()).toMatchObject({ revision: 0 });
-  });
-
-  it('say when they cannot be read or saved, and whether to try again', async () => {
-    const { get, save } = open();
-    await expect(get({ workspaceId: 'w' })).rejects.toMatchObject(
-      refusal('capability_unavailable'),
-    );
-    const retry = (kind: string): object => ({
-      payload: { kind: 'unavailable', retry: { kind } },
-    });
-    const stopped = AbortSignal.abort(new Error('stopped'));
-    await expect(save(change(), 1, stopped)).rejects.toMatchObject(
-      retry('same_idempotency_key'),
-    );
-    expect(await get()).toMatchObject({ revision: 0 });
-
-    const { preferences: stored } = await preferences().readAuthority();
-    await expect(
-      open({
-        readAuthority: () =>
-          Promise.resolve({ preferences: stored, authority: 'unreadable' }),
-      }).get(),
-    ).rejects.toMatchObject(
-      refusal('unavailable', 'core.terminal.settingsUnavailable'),
-    );
-    for (const [failure, kind] of [
-      [new CanopyOutcomeUnknownError(), 'same_idempotency_key'],
-      [
-        Object.assign(new Error(), { code: 'PREFERENCES_RECOVERY_REQUIRED' }),
-        'never',
-      ],
-    ] as const)
-      await expect(
-        open({ update: () => Promise.reject(failure) }).save(change()),
-      ).rejects.toMatchObject(retry(kind));
-  });
-
-  const SERVED = { revision: 3, disabledProfileIds: [], presets: [] };
-  const HERE = { revision: 1, disabledProfileIds: [], presets: [] };
-
-  it('go to the background service when it serves them, and are never saved twice', async () => {
-    const offered = new Set([
-      'core.terminal.settings.get',
-      'core.terminal.settings.update',
-    ]);
-    const lifetime = new AbortController();
-    const reply = jest.fn<
-      Promise<CoreTerminalSettings>,
+  function makeRouteHarness(
+    overrides: Partial<DaemonTerminalSettingsRouteOptions> & {
+      offeredOps?: ReadonlySet<string>;
+      queryImpl?: DaemonTerminalSettingsClient['query'];
+      instructionImpl?: DaemonTerminalSettingsClient['instruction'];
+    } = {},
+  ): RouteHarness {
+    const controller = new AbortController();
+    const offeredOps =
+      overrides.offeredOps ??
+      new Set(['core.terminal.settings.get', 'core.terminal.settings.update']);
+    const defaultReply = (): Promise<CoreTerminalSettings> =>
+      Promise.resolve(DAEMON_SETTINGS);
+    const query = jest.fn<
+      ReturnType<DaemonTerminalSettingsClient['query']>,
+      Parameters<DaemonTerminalSettingsClient['query']>
+    >(overrides.queryImpl ?? defaultReply);
+    const instruction = jest.fn<
+      ReturnType<DaemonTerminalSettingsClient['instruction']>,
       Parameters<DaemonTerminalSettingsClient['instruction']>
-    >(() => Promise.resolve(SERVED));
+    >(overrides.instructionImpl ?? defaultReply);
     const client: DaemonTerminalSettingsClient = {
-      query: () => Promise.resolve(SERVED),
-      instruction: reply,
-      manifest: { has: (_kind, name) => offered.has(name) },
-      signal: lifetime.signal,
+      query,
+      instruction,
+      manifest: {
+        has: (kind, name) => kind === 'operations' && offeredOps.has(name),
+      },
+      signal: controller.signal,
     };
     const session = jest.fn(() => Promise.resolve(client));
     const onFallback = jest.fn();
-    const here = jest.fn(() => Promise.resolve(HERE));
-    const params = change();
-    const routeOn = (
-      platform: 'linux' | null,
-    ): { get: () => Promise<unknown>; update: () => Promise<unknown> } => {
-      const route = createDaemonTerminalSettingsRoute({
-        platform,
-        session,
-        unreachableReason: () => null,
-        onFallback,
-      });
-      return {
-        get: async () => route.get({}, context(), here),
-        update: async () => route.update(params, context(), here),
-      };
-    };
-    const { get, update } = routeOn('linux');
-    await expect(get()).resolves.toBe(SERVED);
-    await expect(update()).resolves.toBe(SERVED);
-    expect(reply).toHaveBeenCalledWith(
-      'core.terminal.settings.update',
-      params,
-      expect.objectContaining({ metadata: params._meta }),
-    );
-
-    reply.mockImplementationOnce(() => {
-      lifetime.abort();
-      return Promise.reject(
-        new CanopyClientError({
-          kind: 'unavailable',
-          message: 'connection dropped',
-          retry: { kind: 'same_idempotency_key' },
-        }),
-      );
+    const route = createDaemonTerminalSettingsRoute({
+      platform: 'darwin',
+      reachable: () => true,
+      session,
+      unreachableReason: () => null,
+      onFallback,
+      ...overrides,
     });
-    await expect(update()).rejects.toBeInstanceOf(CanopyOperationError);
-    expect(onFallback).toHaveBeenCalledWith('connection_lost');
-    const failure = new Error('unexpected setup failure');
-    session.mockRejectedValueOnce(failure);
-    await expect(get()).rejects.toBe(failure);
-    expect(here).not.toHaveBeenCalled();
+    return {
+      route,
+      client,
+      controller,
+      session,
+      query,
+      instruction,
+      onFallback,
+    };
+  }
 
-    const unknownHost = routeOn(null);
-    await expect(unknownHost.get()).resolves.toBe(HERE);
-    offered.delete('core.terminal.settings.update');
-    for (const call of [get, update]) await expect(call()).resolves.toBe(HERE);
+  function makeRouteContext(
+    idempotencyKey?: string,
+    callerOverrides: Partial<CanopyHandlerContext['caller']> = {},
+  ): CanopyHandlerContext {
+    return {
+      requestId: randomUUID(),
+      caller: {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-web-contents:1',
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+        interfaceKind: 'desktop',
+        grants: ['core.config.read', 'core.config.write'],
+        ...callerOverrides,
+      },
+      metadata: idempotencyKey ? { idempotencyKey } : {},
+      signal: new AbortController().signal,
+    };
+  }
+
+  it('selects macOS, Linux, and Windows by default', () => {
+    expect(DAEMON_TERMINAL_SETTINGS_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
   });
 
-  it('stay here while preferences do, and otherwise refuse while the service is down', async () => {
-    const record = daemonHealth.createElectronDaemonHealth({
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'routes get and update to the daemon on %s, forwarding signal and full _meta',
+    async (platform) => {
+      const { route, query, instruction, onFallback } = makeRouteHarness({
+        platform,
+      });
+      const inProcessGet = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
+      const inProcessUpdate = jest.fn(() =>
+        Promise.resolve(IN_PROCESS_SETTINGS),
+      );
+      const getCtx = makeRouteContext();
+      const key = randomUUID();
+      const deadlineAt = '2026-12-31T00:00:00.000Z';
+      const updateCtx = makeRouteContext(key);
+
+      await expect(route.get({}, getCtx, inProcessGet)).resolves.toEqual(
+        DAEMON_SETTINGS,
+      );
+      expect(query).toHaveBeenCalledWith(
+        'core.terminal.settings.get',
+        {},
+        { signal: getCtx.signal },
+      );
+      expect(inProcessGet).not.toHaveBeenCalled();
+
+      const updateParams = {
+        scope: {},
+        expectedRevision: 3,
+        disabledProfileIds: ['zsh' as const],
+        presets: [],
+        _meta: { idempotencyKey: key, deadlineAt },
+      };
+      await expect(
+        route.update(updateParams, updateCtx, inProcessUpdate),
+      ).resolves.toEqual(DAEMON_SETTINGS);
+      expect(instruction).toHaveBeenCalledWith(
+        'core.terminal.settings.update',
+        updateParams,
+        {
+          signal: updateCtx.signal,
+          metadata: { idempotencyKey: key, deadlineAt },
+        },
+      );
+      expect(inProcessUpdate).not.toHaveBeenCalled();
+      expect(onFallback).not.toHaveBeenCalled();
+    },
+  );
+
+  // CAN-9913 L7 S5 (Ruling 15:41 Q3 + R1): every caller main admits takes
+  // the one daemon route; main forwards non-window callers on its own session.
+  const NON_WINDOW_CALLERS: readonly [
+    string,
+    Partial<CanopyHandlerContext['caller']>,
+  ][] = [
+    [
+      'main renderer relay',
+      {
+        principalId: 'local-desktop-renderer:main',
+        clientInstanceId: 'renderer-relay:main-1',
+      },
+    ],
+    [
+      'Remote Control bridge',
+      {
+        principalId: 'remote-device:controller-1',
+        clientInstanceId: 'remote-bridge:4',
+      },
+    ],
+    [
+      'agent action',
+      { clientInstanceId: 'agent-action:advisor', interfaceKind: 'mcp' },
+    ],
+    [
+      'foreign authority',
+      {
+        principalId: 'local-desktop-user',
+        clientInstanceId: 'electron-web-contents:1',
+        authorityId: 'foreign-authority',
+      },
+    ],
+    [
+      'wire agent',
+      {
+        principalId: 'agent:worker-1',
+        clientInstanceId: 'agent:worker-1',
+        interfaceKind: 'cli',
+      },
+    ],
+    ['main feature', { clientInstanceId: 'desktop-main:terminal-service' }],
+  ];
+
+  it.each(NON_WINDOW_CALLERS)(
+    'sends a %s read and save to the daemon, never in process',
+    async (_label, callerOverrides) => {
+      const { route, session, query, instruction, onFallback } =
+        makeRouteHarness({ platform: 'darwin' });
+      const local = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
+      const params = saveParams();
+      await expect(
+        route.get({}, makeRouteContext(undefined, callerOverrides), local),
+      ).resolves.toEqual(DAEMON_SETTINGS);
+      await expect(
+        route.update(
+          params,
+          makeRouteContext(params._meta.idempotencyKey, callerOverrides),
+          local,
+        ),
+      ).resolves.toEqual(DAEMON_SETTINGS);
+      expect(session).toHaveBeenCalledTimes(2);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(instruction).toHaveBeenCalledWith(
+        'core.terminal.settings.update',
+        params,
+        expect.objectContaining({ metadata: params._meta }),
+      );
+      expect(local).not.toHaveBeenCalled();
+      expect(onFallback).not.toHaveBeenCalled();
+    },
+  );
+
+  it('createCoreTerminalSettingsAdapter uses an injected store directly without daemon routing', async () => {
+    const store = makeStore({ revision: 7, disabledProfileIds: ['zsh'] });
+    const adapter = createCoreTerminalSettingsAdapter(store);
+    const result = await adapter.queries['core.terminal.settings.get'](
+      { scope: {} },
+      makeRouteContext(),
+    );
+    expect(result.revision).toBe(7);
+    expect(result.disabledProfileIds).toEqual(['zsh']);
+  });
+
+  it.each(['darwin', 'linux', 'win32'] as const)(
+    'attached, not spawned -> falls back pre-send for both update and get without latching health on %s',
+    async (platform) => {
+      // A desktop that attached to a daemon it did not spawn has no peer proof:
+      // the daemon grants core.config.read (advertising get) but not
+      // core.config.write (omitting update from the manifest). Both update and
+      // get stay in process so reads never diverge from PreferenceOutboxPort.
+      const { route, query, instruction, onFallback } = makeRouteHarness({
+        platform,
+        offeredOps: new Set(['core.terminal.settings.get']),
+      });
+      const inProcessGet = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
+      const inProcessUpdate = jest.fn(() =>
+        Promise.resolve(IN_PROCESS_SETTINGS),
+      );
+      const key = randomUUID();
+
+      await expect(
+        route.update(
+          {
+            scope: {},
+            expectedRevision: 0,
+            disabledProfileIds: [],
+            presets: [],
+            _meta: { idempotencyKey: key },
+          },
+          makeRouteContext(key),
+          inProcessUpdate,
+        ),
+      ).resolves.toEqual(IN_PROCESS_SETTINGS);
+      expect(instruction).not.toHaveBeenCalled();
+      expect(inProcessUpdate).toHaveBeenCalledTimes(1);
+      expect(onFallback).not.toHaveBeenCalled();
+
+      // get also stays in process whenever update is unoffered.
+      await expect(
+        route.get({}, makeRouteContext(), inProcessGet),
+      ).resolves.toEqual(IN_PROCESS_SETTINGS);
+      expect(query).not.toHaveBeenCalled();
+      expect(inProcessGet).toHaveBeenCalledTimes(1);
+      expect(onFallback).not.toHaveBeenCalled();
+    },
+  );
+
+  it('falls back pre-send for get when the attached daemon does not advertise get', async () => {
+    const { route, query, onFallback } = makeRouteHarness({
+      platform: 'win32',
+      offeredOps: new Set(),
+    });
+    const inProcessGet = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
+    await expect(
+      route.get({}, makeRouteContext(), inProcessGet),
+    ).resolves.toEqual(IN_PROCESS_SETTINGS);
+    expect(query).not.toHaveBeenCalled();
+    expect(inProcessGet).toHaveBeenCalledTimes(1);
+    expect(onFallback).not.toHaveBeenCalled();
+  });
+
+  function saveParams(): Parameters<
+    DaemonTerminalSettingsClient['instruction']
+  >[1] {
+    return {
+      scope: {},
+      expectedRevision: 3,
+      disabledProfileIds: [],
+      presets: [],
+      _meta: { idempotencyKey: randomUUID() },
+    };
+  }
+
+  describe.each(['darwin', 'linux', 'win32'] as const)('on %s', (platform) => {
+    const offline = new Error('private connection failure');
+    it.each([
+      'latched',
+      'host_unavailable',
+      'connect_timeout',
+      'connection_lost',
+    ] as const)(
+      'refuses window reads and saves during %s and recovers',
+      async (reason) => {
+        let latched = reason === 'latched';
+        const { route, session, query, instruction, onFallback } =
+          makeRouteHarness({
+            platform,
+            reachable: () => !latched,
+            unreachableReason: (error) =>
+              error === offline && reason !== 'latched' ? reason : null,
+          });
+        if (!latched)
+          session.mockRejectedValueOnce(offline).mockRejectedValueOnce(offline);
+        const local = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
+        const params = saveParams();
+        const get = (): ReturnType<typeof route.get> =>
+          route.get({}, makeRouteContext(), local);
+        const update = (): ReturnType<typeof route.update> =>
+          route.update(
+            params,
+            makeRouteContext(params._meta.idempotencyKey),
+            local,
+          );
+
+        const results = await Promise.allSettled([get(), update()]);
+        expect(results.map((result) => result.status)).toEqual([
+          'rejected',
+          'rejected',
+        ]);
+        for (const [index, result] of results.entries()) {
+          if (result.status !== 'rejected') continue;
+          const error: unknown = result.reason;
+          expect(error).toBeInstanceOf(CanopyOperationError);
+          expect(error).toMatchObject({
+            payload: {
+              kind: 'unavailable',
+              retry: {
+                kind: index === 0 ? 'same_request' : 'same_idempotency_key',
+              },
+            },
+            runtimeCause: undefined,
+          });
+          expect(error).not.toHaveProperty('payload.code');
+        }
+        expect(session).toHaveBeenCalledTimes(latched ? 0 : 2);
+        expect(onFallback.mock.calls).toEqual(
+          latched ? [] : [[reason], [reason]],
+        );
+        expect(query).not.toHaveBeenCalled();
+        expect(instruction).not.toHaveBeenCalled();
+        expect(local).not.toHaveBeenCalled();
+
+        latched = false;
+        await expect(get()).resolves.toEqual(DAEMON_SETTINGS);
+        await expect(update()).resolves.toEqual(DAEMON_SETTINGS);
+        expect(instruction).toHaveBeenCalledWith(
+          'core.terminal.settings.update',
+          params,
+          expect.objectContaining({ metadata: params._meta }),
+        );
+        expect(local).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('propagates unmarked acquisition failures without reporting an outage', async () => {
+    const { route, session, onFallback } = makeRouteHarness();
+    const failure = new Error('unexpected setup failure');
+    session.mockRejectedValue(failure);
+    const local = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
+    const params = saveParams();
+    await expect(route.get({}, makeRouteContext(), local)).rejects.toBe(
+      failure,
+    );
+    await expect(
+      route.update(
+        params,
+        makeRouteContext(params._meta.idempotencyKey),
+        local,
+      ),
+    ).rejects.toBe(failure);
+    expect(local).not.toHaveBeenCalled();
+    expect(onFallback).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unknown host in process for both operations, with no daemon contact', async () => {
+    const { route, session, onFallback } = makeRouteHarness({
+      platform: null,
+    });
+    const local = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
+    const params = saveParams();
+    await expect(route.get({}, makeRouteContext(), local)).resolves.toEqual(
+      IN_PROCESS_SETTINGS,
+    );
+    await expect(
+      route.update(
+        params,
+        makeRouteContext(params._meta.idempotencyKey),
+        local,
+      ),
+    ).resolves.toEqual(IN_PROCESS_SETTINGS);
+    expect(session).not.toHaveBeenCalled();
+    expect(onFallback).not.toHaveBeenCalled();
+    expect(local).toHaveBeenCalledTimes(2);
+  });
+
+  // CAN-9913 L7 S5: an outage refuses every caller typed, relay included.
+  it.each(NON_WINDOW_CALLERS)(
+    'refuses a %s read and save typed unavailable on an outage, with nothing in process',
+    async (_label, callerOverrides) => {
+      for (const latched of [true, false]) {
+        const { route, session, onFallback } = makeRouteHarness({
+          platform: 'linux',
+          reachable: () => !latched,
+          unreachableReason: () => 'host_unavailable',
+        });
+        session.mockRejectedValue(new Error('offline'));
+        const local = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
+        const params = saveParams();
+        await expect(
+          route.get({}, makeRouteContext(undefined, callerOverrides), local),
+        ).rejects.toMatchObject({
+          payload: { kind: 'unavailable', retry: { kind: 'same_request' } },
+        });
+        await expect(
+          route.update(
+            params,
+            makeRouteContext(params._meta.idempotencyKey, callerOverrides),
+            local,
+          ),
+        ).rejects.toMatchObject({
+          payload: {
+            kind: 'unavailable',
+            retry: { kind: 'same_idempotency_key' },
+          },
+        });
+        const attempts = latched ? 0 : 2;
+        expect(session).toHaveBeenCalledTimes(attempts);
+        expect(onFallback).toHaveBeenCalledTimes(attempts);
+        expect(local).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it('checks preference ownership and held changes before the latch, then transports eligible refusals through IPC', async () => {
+    const access = await import('../../canopy-runtime/electron-daemon-access');
+    const health = await import('../../canopy-runtime/electron-daemon-health');
+    const { daemonTerminalSettings } =
+      await import('../../canopy-runtime/daemon-terminal-settings-route');
+    const { createCanopyDispatcher } = await import('@canopy/core-runtime');
+    const {
+      CORE_TERMINAL_SETTINGS_QUERIES,
+      CORE_TERMINAL_SETTINGS_INSTRUCTIONS,
+    } = await import('@canopy/protocol/canopy-core');
+    const { toIpcRejection } = await import('../../ipc/app-error-rejection');
+    const record = health.createElectronDaemonHealth({
       warn: jest.fn(),
       info: jest.fn(),
     });
-    jest.spyOn(daemonHealth, 'getElectronDaemonHealth').mockReturnValue(record);
-    const handoff = jest.spyOn(daemonAccess, 'isElectronW5HandoffPending');
-    jest
-      .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
+    jest.spyOn(health, 'getElectronDaemonHealth').mockReturnValue(record);
+    const handoff = jest
+      .spyOn(access, 'isElectronW5HandoffPending')
+      .mockReturnValue(false);
+    const setup = jest
+      .spyOn(access, 'getElectronDaemonFilesContext')
       .mockRejectedValue(new Error('private setup failure'));
     const latch = jest.spyOn(record, 'isLatched').mockReturnValue(true);
-    const here = jest.fn(() => Promise.resolve(HERE));
-    const routed = daemonTerminalSettings(
+    const local = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
+    const handlers = daemonTerminalSettings(
       {
-        queries: { 'core.terminal.settings.get': here },
-        instructions: { 'core.terminal.settings.update': here },
+        queries: { 'core.terminal.settings.get': local },
+        instructions: { 'core.terminal.settings.update': local },
       },
       { platform: 'linux' },
     );
@@ -1824,16 +2870,16 @@ describe('terminal settings', () => {
         instructions: CORE_TERMINAL_SETTINGS_INSTRUCTIONS,
         streams: {},
       },
-      handlers: { ...routed, streams: {} },
+      handlers: { ...handlers, streams: {} },
     });
-    const get = (): Promise<unknown> =>
-      dispatcher.query('core.terminal.settings.get', {}, context());
-    const update = (): Promise<unknown> => {
-      const params = change();
+    const get = (): Promise<CoreTerminalSettings> =>
+      dispatcher.query('core.terminal.settings.get', {}, makeRouteContext());
+    const update = (): Promise<CoreTerminalSettings> => {
+      const params = saveParams();
       return dispatcher.instruction(
         'core.terminal.settings.update',
         params,
-        context(params._meta.idempotencyKey),
+        makeRouteContext(params._meta.idempotencyKey),
       );
     };
     try {
@@ -1841,50 +2887,745 @@ describe('terminal settings', () => {
         record.setConsumerEnabled('preferences', state !== 'disabled');
         handoff.mockReturnValue(state === 'handoff');
         record.noteSettingsHeld(state === 'held');
-        await expect(get()).resolves.toEqual(HERE);
-        await expect(update()).resolves.toEqual(HERE);
+        await expect(get()).resolves.toEqual(IN_PROCESS_SETTINGS);
+        await expect(update()).resolves.toEqual(IN_PROCESS_SETTINGS);
       }
+      expect(local).toHaveBeenCalledTimes(6);
+      expect(setup).not.toHaveBeenCalled();
+      expect(latch).not.toHaveBeenCalled();
+
       record.noteSettingsHeld(false);
-      here.mockClear();
       for (const latched of [true, false]) {
         latch.mockReturnValue(latched);
         for (const [call, channel, kind] of [
           [get, IPC_CHANNELS.terminalGetSettings, 'same_request'],
           [update, IPC_CHANNELS.terminalUpdateSettings, 'same_idempotency_key'],
         ] as const) {
-          const { name, message } = toIpcRejection(
-            channel,
-            await caught(call()),
+          const error = await call().catch((cause: unknown) => cause);
+          expect(error).toBeInstanceOf(CanopyOperationError);
+          const rejection = toIpcRejection(channel, error);
+          const decoded = decodeIpcAppError(
+            formatIpcLegacyError(
+              channel,
+              `${rejection.name}: ${rejection.message}`,
+            ),
           );
-          expect(
-            decodeIpcAppError(
-              formatIpcLegacyError(channel, `${name}: ${message}`),
-            )?.operationFailure,
-          ).toEqual({ status: 'unavailable', retry: { kind } });
+          expect(decoded?.operationFailure).toEqual({
+            status: 'unavailable',
+            retry: { kind },
+          });
         }
+        expect(setup).toHaveBeenCalledTimes(latched ? 0 : 2);
+        expect(local).toHaveBeenCalledTimes(6);
       }
-      expect(here).not.toHaveBeenCalled();
     } finally {
       jest.restoreAllMocks();
       record.stop();
     }
   });
+
+  it('does not fall back after send, maps CanopyClientError to CanopyOperationError, and notes connection_lost when aborted', async () => {
+    const clientError = new CanopyClientError({
+      kind: 'unavailable',
+      message: 'connection dropped',
+      retry: { kind: 'same_idempotency_key' },
+    });
+    const { route, controller, onFallback } = makeRouteHarness({
+      platform: 'win32',
+      instructionImpl: () => {
+        controller.abort();
+        return Promise.reject(clientError);
+      },
+    });
+    const inProcess = jest.fn(() => Promise.resolve(IN_PROCESS_SETTINGS));
+    const key = randomUUID();
+    await expect(
+      route.update(
+        {
+          scope: {},
+          expectedRevision: 0,
+          disabledProfileIds: [],
+          presets: [],
+          _meta: { idempotencyKey: key },
+        },
+        makeRouteContext(key),
+        inProcess,
+      ),
+    ).rejects.toThrow(CanopyOperationError);
+    expect(inProcess).not.toHaveBeenCalled();
+    expect(onFallback).toHaveBeenCalledWith('connection_lost');
+  });
 });
 
-describe('opening a terminal while the background service is failing', () => {
+// CAN-9913 PR 7.11f (Ruling 17:00 option b, Ruling 19:10 local-window split):
+// a local window's renderer terminal fails closed when the daemon is latched
+// or unreachable, instead of opening in process. Remote Control senders,
+// managed launches, relative directories and capacity keep their in-process
+// placement.
+describe('renderer terminals fail closed for local windows (CAN-9913 PR 7.11f)', () => {
+  const health = {
+    latched: false,
+    noteFallback: jest.fn(),
+    isLatched: (): boolean => health.latched,
+    setConsumerEnabled: jest.fn(),
+  };
+  const routes: string[] = [];
+
+  /** The production route module, on a fresh registry with a fake health record. */
+  async function loadRoute(): Promise<{
+    route: typeof DaemonTerminalRouteModule;
+    markUnreachable: (error: unknown, reason: 'connection_lost') => unknown;
+    toIpcRejection: (channel: string, thrown: unknown) => Error;
+  }> {
+    jest.resetModules();
+    jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+      getElectronDaemonHealth: (): typeof health => health,
+    }));
+    jest.doMock('../../canopy-runtime/daemon-route-telemetry', () => ({
+      recordDaemonRoute: (domain: string, outcome: string): void => {
+        routes.push(`${domain}:${outcome}`);
+      },
+    }));
+    const route = await import('../daemon-terminal-route');
+    const connection =
+      await import('../../canopy-runtime/electron-daemon-connection');
+    const rejection = await import('../../ipc/app-error-rejection');
+    return {
+      route,
+      markUnreachable: (error, reason) =>
+        connection.markUnreachable(error, reason),
+      toIpcRejection: (channel, thrown) =>
+        rejection.toIpcRejection(channel, thrown),
+    };
+  }
+
+  const localWindow = { localWindow: true } as const;
+  const shell = { projectId: 'p1', worktreeId: 'w1' } as const;
+
+  beforeEach(() => {
+    health.latched = false;
+    health.noteFallback.mockReset();
+    routes.length = 0;
+  });
+
+  afterEach(() => {
+    jest.dontMock('../../canopy-runtime/electron-daemon-health');
+    jest.dontMock('../../canopy-runtime/daemon-route-telemetry');
+    jest.resetModules();
+  });
+
+  function expectRefused(error: unknown, reason: string): void {
+    expect(error).toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'worker.terminal.daemonUnavailable',
+        retry: { kind: 'same_request' },
+        details: { reason, effects: 'none' },
+      },
+    });
+  }
+
+  it('refuses a local window terminal on a latched daemon instead of opening it in process', async () => {
+    const { route } = await loadRoute();
+    health.latched = true;
+    let refusal: unknown;
+    try {
+      await route.selectDaemonTerminalTarget(shell, localWindow);
+    } catch (error) {
+      refusal = error;
+    }
+    expectRefused(refusal, 'latched');
+    expect(routes).toEqual(['terminals:latched']);
+  });
+
+  it.each([
+    ['a Remote Control sender', shell, { localWindow: false }],
+    ['a caller without a route', shell, undefined],
+    ['a managed command', { ...shell, managedCommand: {} }, localWindow],
+    ['a relative directory', { ...shell, relativeCwd: 'pkg' }, localWindow],
+  ] as const)(
+    'keeps %s in process on a latched daemon',
+    async (_label, request, context) => {
+      const { route } = await loadRoute();
+      health.latched = true;
+      await expect(
+        route.selectDaemonTerminalTarget(request, context),
+      ).resolves.toBeNull();
+      expect(routes).not.toContain('terminals:latched');
+    },
+  );
+
+  it('keeps a managed Claude terminal in process on a latched daemon', async () => {
+    const { route } = await loadRoute();
+    health.latched = true;
+    await expect(
+      route.selectDaemonManagedTerminalTarget({
+        ...shell,
+        cwd: '/nowhere',
+        managedKind: 'claude-code',
+        fromRemoteBridge: false,
+      }),
+    ).resolves.toBeNull();
+    expect(routes).toEqual(['terminals:latched']);
+  });
+
+  it('keeps capacity in process, and the latch decision on every platform', async () => {
+    const { route } = await loadRoute();
+    const request = { projectId: 'p1', worktreeId: 'w1' };
+    for (const platform of ['darwin', 'linux', 'win32'] as const) {
+      expect(route.DAEMON_TERMINAL_PLATFORMS[platform]).toBe(true);
+      expect(
+        route.daemonTerminalRouteExclusion({
+          platform,
+          context: localWindow,
+          request,
+          daemonLatched: false,
+          daemonTerminals: route.DAEMON_TERMINAL_LIMIT,
+        }),
+      ).toBe('capacity');
+      expect(
+        route.daemonTerminalRouteExclusion({
+          platform,
+          context: localWindow,
+          request,
+          daemonLatched: true,
+          daemonTerminals: 0,
+        }),
+      ).toBe('latched');
+    }
+  });
+
+  it('refuses a local window terminal whose daemon call finds the daemon unreachable', async () => {
+    const { route, markUnreachable } = await loadRoute();
+    const lost = markUnreachable(new Error('ECONNREFUSED'), 'connection_lost');
+    let refusal: unknown;
+    try {
+      route.noteDaemonTerminalFallback(lost, localWindow);
+    } catch (error) {
+      refusal = error;
+    }
+    expectRefused(refusal, 'connection_lost');
+    expect(health.noteFallback).toHaveBeenCalledWith(
+      'terminals',
+      'connection_lost',
+    );
+  });
+
+  it.each([
+    ['a Remote Control sender', { localWindow: false }],
+    ['a managed launch (no route)', undefined],
+  ] as const)(
+    'still opens %s in process when the daemon is unreachable',
+    async (_label, context) => {
+      const { route, markUnreachable } = await loadRoute();
+      const lost = markUnreachable(
+        new Error('ECONNREFUSED'),
+        'connection_lost',
+      );
+      expect(route.noteDaemonTerminalFallback(lost, context)).toBe(true);
+    },
+  );
+
+  it('shows the renderer background_service_unavailable for a refused terminal:spawn and terminal:restore, never app.unexpected', async () => {
+    const { route, toIpcRejection } = await loadRoute();
+    // terminal:spawn places a window's shell with worker.terminal.create and
+    // terminal:restore with worker.terminal.restore; both refuse the same way.
+    for (const channel of [
+      IPC_CHANNELS.terminalSpawn,
+      IPC_CHANNELS.terminalRestore,
+    ]) {
+      const rejection = toIpcRejection(
+        channel,
+        route.daemonTerminalUnavailable('latched'),
+      );
+      const decoded = decodeIpcAppError(
+        formatIpcLegacyError(
+          channel,
+          `${rejection.name}: ${rejection.message}`,
+        ),
+      );
+      expect(decoded?.appError).toMatchObject({
+        code: 'external.background_service_unavailable',
+      });
+      expect(decoded?.operationFailure).toEqual({
+        status: 'unavailable',
+        code: 'worker.terminal.daemonUnavailable',
+        retry: { kind: 'same_request' },
+        effects: 'none',
+      });
+    }
+  });
+});
+
+// CAN-9913 PR 7.11f review round 1: the refusal is wired through the terminal
+// service itself (spawnTerminalForRenderer / restoreTerminalForRenderer), not
+// only the route helpers. The service runs with its production route module;
+// only the daemon's transport (create, recreate, restore negotiation), the
+// in-process engine and the worktree records are stubbed.
+describe('the terminal service refuses a local window terminal (CAN-9913 PR 7.11f)', () => {
+  const health = {
+    latched: false,
+    noteFallback: jest.fn(),
+    isLatched: (): boolean => health.latched,
+    setConsumerEnabled: jest.fn(),
+  };
+  const routes: string[] = [];
   const terminalId = '6f9619ff-8b86-4d11-b42d-00c04fc964ff';
-  const CLAUDE = '/opt/canopy/claude';
-  const localWindow = { localWindow: true };
-  const elsewhere = { localWindow: false };
-  const place = { projectId: 'p1', worktreeId: 'w1' };
-  const scope = { workspaceId: 'p1', worktreeId: 'w1' };
-  const size = { cols: 80, rows: 24 };
-  const target = { scope, cwdRootId: 'root-1', rootPath: process.cwd() };
+  const shell = {
+    projectId: 'p1',
+    worktreeId: 'w1',
+    cols: 80,
+    rows: 24,
+  } as const;
+  const localWindow = { localWindow: true } as const;
   const persisted = {
-    session: { id: terminalId, ...place, cwd: process.cwd(), kind: 'shell' },
+    session: {
+      id: terminalId,
+      projectId: 'p1',
+      worktreeId: 'w1',
+      cwd: process.cwd(),
+      kind: 'shell',
+    },
     signal: 'app-quit',
     revision: 1,
   };
+
+  interface Loaded {
+    service: typeof TerminalServiceModule;
+    route: typeof DaemonTerminalRouteModule;
+    /** What the service's route module answers, over the production one. */
+    routing: Record<string, unknown>;
+    /** A connection error main marked unreachable (connection_lost). */
+    lost: () => Error;
+    inProcess: { create: jest.Mock; restore: jest.Mock };
+    store: {
+      prepareDaemonRestore: jest.Mock;
+      prefetchPersistedEntry: jest.Mock;
+    };
+  }
+
+  async function loadService(): Promise<Loaded> {
+    jest.resetModules();
+    const inProcess = {
+      create: jest.fn(() => ({ id: 'in-process', kind: 'shell' })),
+      restore: jest.fn(() => ({ id: terminalId, kind: 'shell' })),
+    };
+    const store = {
+      getTerminalMetadata: jest.fn(() => persisted),
+      prepareDaemonRestore: jest.fn(() => Promise.resolve(true)),
+      prefetchPersistedEntry: jest.fn(() =>
+        Promise.resolve((): void => undefined),
+      ),
+      getPersistedTerminalEntry: jest.fn(() => undefined),
+    };
+    const routing: Record<string, unknown> = {};
+    jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+      getElectronDaemonHealth: (): typeof health => health,
+    }));
+    jest.doMock('../../canopy-runtime/daemon-route-telemetry', () => ({
+      recordDaemonRoute: (domain: string, outcome: string): void => {
+        routes.push(`${domain}:${outcome}`);
+      },
+    }));
+    jest.doMock('../../canopy-runtime/electron-daemon-runtime-client', () => ({
+      ...jest.requireActual<object>(
+        '../../canopy-runtime/electron-daemon-runtime-client',
+      ),
+      getDaemonDomainRoute: (): unknown => routing,
+    }));
+    jest.doMock('../worker-terminal', () => ({
+      ...jest.requireActual<object>('../worker-terminal'),
+      workerTerminal: {
+        prewarmShell: (): Promise<void> => Promise.resolve(),
+        create: inProcess.create,
+        restore: inProcess.restore,
+        get: (): undefined => undefined,
+        daemonTerminals: undefined,
+      },
+      desktopTerminalShells: {
+        profile: (): object => ({}),
+        persisted: (): object => ({}),
+      },
+      desktopTerminalEnvironmentFor: (): object => ({}),
+    }));
+    jest.doMock('../persistence', () => ({
+      terminalPersistenceStore: store,
+    }));
+    jest.doMock('../../lib/worktree-git-setup', () => ({
+      waitForWorktreeGitSetup: (): Promise<string> => Promise.resolve('ready'),
+    }));
+    jest.doMock('../../lib/resolve-worktree', () => ({
+      ...jest.requireActual<object>('../../lib/resolve-worktree'),
+      resolveWorktreeCwd: (): string => process.cwd(),
+    }));
+    jest.doMock('../../bots/bot-entry-guard', () => ({
+      guardBotEntry: (): Promise<void> => Promise.resolve(),
+      isCustomBotProject: (): boolean => false,
+    }));
+    jest.doMock('../../lib/workspace-target-exclusion', () => ({
+      withWorkspaceTargetRuntimeStartReservation: (
+        _projectId: string,
+        _worktreeId: string,
+        start: () => unknown,
+      ): unknown => start(),
+    }));
+    const route = await import('../daemon-terminal-route');
+    const connection =
+      await import('../../canopy-runtime/electron-daemon-connection');
+    Object.assign(routing, route);
+    const service = await import('../../services/terminal-service');
+    return {
+      service,
+      route,
+      routing,
+      lost: (): Error => {
+        const error = new Error('ECONNREFUSED');
+        connection.markUnreachable(error, 'connection_lost');
+        return error;
+      },
+      inProcess,
+      store,
+    };
+  }
+
+  /** A daemon placement whose every daemon call finds the daemon unreachable. */
+  function unreachableDaemon(loaded: Loaded): {
+    negotiateDaemonRestore: jest.Mock;
+  } {
+    const negotiateDaemonRestore = jest.fn(() =>
+      Promise.resolve({ signal: null, records: true }),
+    );
+    Object.assign(loaded.routing, {
+      selectDaemonTerminalTarget: (): Promise<unknown> =>
+        Promise.resolve({
+          scope: { workspaceId: 'p1', worktreeId: 'w1' },
+          cwdRootId: 'root-1',
+          rootPath: process.cwd(),
+        }),
+      getDaemonTerminals: () => ({
+        create: (): Promise<never> => Promise.reject(loaded.lost()),
+      }),
+      negotiateDaemonRestore,
+      recreateDaemonTerminal: (): Promise<never> =>
+        Promise.reject(loaded.lost()),
+    });
+    return { negotiateDaemonRestore };
+  }
+
+  function expectRefused(error: unknown, reason: string): void {
+    expect(error).toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'worker.terminal.daemonUnavailable',
+        retry: { kind: 'same_request' },
+        details: { reason, effects: 'none' },
+      },
+    });
+  }
+
+  async function refusal(run: () => Promise<unknown>): Promise<unknown> {
+    try {
+      await run();
+    } catch (error) {
+      return error;
+    }
+    throw new Error('expected the terminal to be refused');
+  }
+
+  beforeEach(() => {
+    health.latched = false;
+    health.noteFallback.mockReset();
+    routes.length = 0;
+  });
+
+  afterEach(() => {
+    for (const path of [
+      '../../canopy-runtime/electron-daemon-health',
+      '../../canopy-runtime/daemon-route-telemetry',
+      '../../canopy-runtime/electron-daemon-runtime-client',
+      '../worker-terminal',
+      '../persistence',
+      '../../lib/worktree-git-setup',
+      '../../lib/resolve-worktree',
+      '../../bots/bot-entry-guard',
+      '../../lib/workspace-target-exclusion',
+    ])
+      jest.dontMock(path);
+    jest.resetModules();
+  });
+
+  it('refuses a local window spawn on a latched daemon and opens nothing in process', async () => {
+    const loaded = await loadService();
+    health.latched = true;
+    expectRefused(
+      await refusal(() =>
+        loaded.service.spawnTerminalForRenderer({ ...shell }, localWindow),
+      ),
+      'latched',
+    );
+    expect(loaded.inProcess.create).not.toHaveBeenCalled();
+  });
+
+  it('refuses a local window spawn whose daemon create finds the daemon unreachable', async () => {
+    const loaded = await loadService();
+    unreachableDaemon(loaded);
+    expectRefused(
+      await refusal(() =>
+        loaded.service.spawnTerminalForRenderer({ ...shell }, localWindow),
+      ),
+      'connection_lost',
+    );
+    expect(loaded.inProcess.create).not.toHaveBeenCalled();
+    expect(health.noteFallback).toHaveBeenCalledWith(
+      'terminals',
+      'connection_lost',
+    );
+  });
+
+  it('refuses a local window restore on a latched daemon before negotiating or preparing it', async () => {
+    const loaded = await loadService();
+    const { negotiateDaemonRestore } = unreachableDaemon(loaded);
+    // The production latch check, not the stubbed placement.
+    loaded.routing.selectDaemonTerminalTarget =
+      loaded.route.selectDaemonTerminalTarget;
+    health.latched = true;
+    expectRefused(
+      await refusal(() =>
+        loaded.service.restoreTerminalForRenderer(
+          { terminalId, cols: 80, rows: 24 },
+          undefined,
+          localWindow,
+        ),
+      ),
+      'latched',
+    );
+    expect(negotiateDaemonRestore).not.toHaveBeenCalled();
+    expect(loaded.store.prepareDaemonRestore).not.toHaveBeenCalled();
+    expect(loaded.store.prefetchPersistedEntry).not.toHaveBeenCalled();
+    expect(loaded.inProcess.restore).not.toHaveBeenCalled();
+  });
+
+  it('refuses a local window restore whose daemon recreate finds the daemon unreachable', async () => {
+    const loaded = await loadService();
+    unreachableDaemon(loaded);
+    expectRefused(
+      await refusal(() =>
+        loaded.service.restoreTerminalForRenderer(
+          { terminalId, cols: 80, rows: 24 },
+          undefined,
+          localWindow,
+        ),
+      ),
+      'connection_lost',
+    );
+    expect(loaded.inProcess.restore).not.toHaveBeenCalled();
+  });
+
+  it('still opens a Remote Control sender in process on an unreachable daemon', async () => {
+    const loaded = await loadService();
+    unreachableDaemon(loaded);
+    await expect(
+      loaded.service.spawnTerminalForRenderer(
+        { ...shell },
+        { localWindow: false },
+      ),
+    ).resolves.toMatchObject({ id: 'in-process' });
+    expect(routes).toContain('terminals:caller');
+  });
+});
+
+// CAN-9913 PR 7.11f review round 1: main cannot set up its daemon host (the
+// outage its health records as unreachable host_unavailable). A local window's
+// shell is refused; a managed Claude terminal keeps its in-process fallback.
+describe('a daemon host setup failure refuses a local window terminal (CAN-9913 PR 7.11f)', () => {
+  const health = {
+    latched: false,
+    noteFallback: jest.fn(),
+    isLatched: (): boolean => health.latched,
+    setConsumerEnabled: jest.fn(),
+  };
+  const routes: string[] = [];
+
+  async function loadRoute(): Promise<typeof DaemonTerminalRouteModule> {
+    jest.resetModules();
+    jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+      getElectronDaemonHealth: (): typeof health => health,
+    }));
+    jest.doMock('../../canopy-runtime/daemon-route-telemetry', () => ({
+      recordDaemonRoute: (domain: string, outcome: string): void => {
+        routes.push(`${domain}:${outcome}`);
+      },
+    }));
+    jest.doMock('../../canopy-runtime/daemon-scope-resolver', () => ({
+      getDaemonScopeResolver: (): Promise<never> =>
+        Promise.reject(new Error('data root not prepared')),
+    }));
+    jest.doMock('../../lib/resolve-worktree', () => ({
+      ...jest.requireActual<object>('../../lib/resolve-worktree'),
+      resolveWorktreeTargetIds: (
+        projectId: string,
+        worktreeId: string,
+      ): { projectId: string; worktreeId: string } => ({
+        projectId,
+        worktreeId,
+      }),
+      resolveWorktreeCwd: (): string => process.cwd(),
+    }));
+    return import('../daemon-terminal-route');
+  }
+
+  beforeEach(() => {
+    health.latched = false;
+    health.noteFallback.mockReset();
+    routes.length = 0;
+  });
+
+  afterEach(() => {
+    for (const path of [
+      '../../canopy-runtime/electron-daemon-health',
+      '../../canopy-runtime/daemon-route-telemetry',
+      '../../canopy-runtime/daemon-scope-resolver',
+      '../../lib/resolve-worktree',
+    ])
+      jest.dontMock(path);
+    jest.resetModules();
+  });
+
+  it('refuses a local window shell as unavailable (host_unavailable)', async () => {
+    const route = await loadRoute();
+    await expect(
+      route.selectDaemonTerminalTarget(
+        { projectId: 'p1', worktreeId: 'w1' },
+        { localWindow: true },
+      ),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'worker.terminal.daemonUnavailable',
+        retry: { kind: 'same_request' },
+        details: { reason: 'host_unavailable', effects: 'none' },
+      },
+    });
+    expect(health.noteFallback).toHaveBeenCalledWith(
+      'terminals',
+      'host_unavailable',
+    );
+    expect(routes).toEqual(['terminals:unreachable']);
+  });
+
+  it('keeps a managed Claude terminal in process', async () => {
+    const route = await loadRoute();
+    await expect(
+      route.selectDaemonManagedTerminalTarget({
+        projectId: 'p1',
+        worktreeId: 'w1',
+        cwd: process.cwd(),
+        managedKind: 'claude-code',
+        fromRemoteBridge: false,
+      }),
+    ).resolves.toBeNull();
+    expect(health.noteFallback).not.toHaveBeenCalled();
+  });
+});
+
+// CAN-9913 PR 7.11f review round 1: the renderer keeps the typed refusal. The
+// rejection the renderer decodes for terminal:spawn / terminal:restore reaches
+// the terminal surface's banner as external.background_service_unavailable
+// (catalog copy, recorded under that code; desktop adds Restart app), never as
+// a plain "Couldn't start the terminal." string recorded as app.unexpected.
+describe('the terminal surface shows a refused terminal as the background service (CAN-9913 PR 7.11f)', () => {
+  async function rendererRejection(channel: string): Promise<unknown> {
+    jest.resetModules();
+    const route = await import('../daemon-terminal-route');
+    const { toIpcRejection } = await import('../../ipc/app-error-rejection');
+    const { restoreIpcRejection } =
+      await import('@canopy/protocol/app-errors/ipc-rejection');
+    const rejection = toIpcRejection(
+      channel,
+      route.daemonTerminalUnavailable('latched'),
+    );
+    // What Electron's invoke hands the preload, which restores the carrier.
+    const invoked = new Error(
+      formatIpcLegacyError(channel, `${rejection.name}: ${rejection.message}`),
+    );
+    try {
+      restoreIpcRejection(invoked);
+    } catch (restored) {
+      return restored;
+    }
+    throw new Error('expected a restored rejection');
+  }
+
+  afterEach(() => {
+    jest.resetModules();
+  });
+
+  it('keeps external.background_service_unavailable for a refused spawn, restart and lazy restore', async () => {
+    const { terminalFailureDisplay } =
+      await import('@canopy/ui-app/terminal-core');
+    for (const channel of [
+      IPC_CHANNELS.terminalSpawn,
+      IPC_CHANNELS.terminalRestore,
+    ]) {
+      const error = await rendererRejection(channel);
+      // Start / Restart: never the plain fallback string.
+      expect(
+        terminalFailureDisplay(error, "Couldn't start the terminal."),
+      ).toMatchObject({ code: 'external.background_service_unavailable' });
+      // A lazy restore: shown, not dropped behind the read-only bar.
+      expect(terminalFailureDisplay(error, null)).toMatchObject({
+        code: 'external.background_service_unavailable',
+      });
+    }
+    // Any other failure keeps the surface's own text, or stays unshown.
+    expect(
+      terminalFailureDisplay(new Error('boom'), "Couldn't start the terminal."),
+    ).toBe("Couldn't start the terminal.");
+    expect(terminalFailureDisplay(new Error('boom'), null)).toBeNull();
+  });
+
+  it('renders the background service copy in the banner, with Restart app on desktop', async () => {
+    // Decoded first: it resets the registry, and React must be one copy.
+    const rejected = await rendererRejection(IPC_CHANNELS.terminalSpawn);
+    const { createElement } = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { ErrorBanner } = await import('@canopy/ui-shared/components');
+    const { terminalFailureDisplay } =
+      await import('@canopy/ui-app/terminal-core');
+    const error = terminalFailureDisplay(
+      rejected,
+      "Couldn't start the terminal.",
+    );
+    const shared = renderToStaticMarkup(
+      createElement(ErrorBanner, {
+        error,
+        errorSource: 'terminal-panel-surface',
+        className: '',
+      }),
+    );
+    expect(shared).toContain('stuck in the background');
+    expect(shared).not.toContain('start the terminal');
+    const { DesktopErrorBanner } =
+      await import('../../../renderer/src/components/shared/DesktopErrorBanner');
+    const desktop = renderToStaticMarkup(
+      createElement(DesktopErrorBanner, {
+        error,
+        errorSource: 'terminal-panel-surface',
+        className: '',
+      }),
+    );
+    expect(desktop).toContain('data-testid="background-service-restart"');
+  });
+});
+
+// CAN-10135: a managed Claude terminal whose create main sent on a live
+// session, and whose session then lost its connection before the reply, never
+// also starts in process: a stalled daemon that resumes runs the buffered
+// create, which would leave two Claude CLIs on one chat. The service and its
+// production daemon transport run; only the daemon connection (a fake that
+// models the fence: one shared lifetime reason for every call on the session),
+// the in-process engine and the worktree records are stubbed.
+describe('a terminal start sent before the daemon connection was lost (CAN-10135)', () => {
   const health = {
     latched: false,
     noteFallback: jest.fn(),
@@ -1892,792 +3633,1115 @@ describe('opening a terminal while the background service is failing', () => {
     isLatched: (): boolean => health.latched,
     setConsumerEnabled: jest.fn(),
   };
-  let connect: () => Promise<object>;
-  let listRoots: (() => Promise<object[]>) | undefined;
-  let hosted: { count: () => number; has: () => boolean } | undefined;
-  let realTargets: boolean;
-  let supported: boolean;
-  const create = jest.fn();
-  const restore = jest.fn();
-  const prepareRestore = jest.fn();
-  let unmock: () => void;
+  const bundledClaude = '/opt/canopy/claude';
+  const request = {
+    projectId: 'p1',
+    worktreeId: 'w1',
+    cols: 80,
+    rows: 24,
+    cwd: process.cwd(),
+    managedCommand: {
+      executable: bundledClaude,
+      args: [],
+      title: 'Claude',
+      kind: 'claude-code' as const,
+      chatId: 'chat-1',
+      sessionKey: 'key-1',
+    },
+  };
+
+  /** The daemon after it resumed, on a new session (CAN-10139). */
+  interface ResumedSession {
+    /** Calls in the order the daemon read them. */
+    received: string[];
+    /** Resolves once the first create is ready to be refused. */
+    firstCreate: Promise<void>;
+    /** Refuses the create the daemon read `index`-th, as a reached daemon. */
+    refuseCreate: (index: number) => void;
+  }
+
+  /** How the resumed daemon serves the dispatch-tag seal (CAN-10140). */
+  interface ResumedDaemon {
+    /** Serves `worker.operation.receipt.seal` and `.get`. */
+    seals?: boolean;
+    /** A seal first reports an applied create `running`, then `get` settles it. */
+    running?: boolean;
+    /** The seal fails as a lost connection would. */
+    sealFails?: boolean;
+    /** The daemon restarted since the lost create was sent. */
+    restarted?: boolean;
+  }
+
+  /** A daemon session that stalls: calls wait until it is retired or resumes. */
+  function stallingDaemon(): {
+    client: object;
+    current: () => object;
+    received: string[];
+    applied: string[];
+    retire: (reason: Error) => void;
+    resume: () => void;
+    reconnect: (resumed?: ResumedDaemon) => ResumedSession;
+  } {
+    const lifetime = new AbortController();
+    const received: string[] = [];
+    /** The dispatch tag each received call carried, by position. */
+    const tags: Array<string | undefined> = [];
+    const applied: string[] = [];
+    /** Tags the resumed daemon sealed: their creates never run (CAN-10140). */
+    const sealed = new Set<string>();
+    const pending: Array<(reason: Error) => void> = [];
+    let retired: Error | undefined;
+    const client = {
+      signal: lifetime.signal,
+      identity: { daemonEpoch: 'epoch-1' },
+      manifest: {
+        has: (): boolean => false,
+        schemaRevisions: new Map<string, number>(),
+      },
+      // The fence refuses any call on a retired session before it is sent,
+      // with the session's one lifetime reason.
+      query: (): Promise<never> =>
+        Promise.reject(
+          retired ?? new Error('unexpected query on a live stall'),
+        ),
+      instruction: (
+        operation: string,
+        params?: { _meta?: { dispatchId?: string } },
+      ): Promise<never> => {
+        if (retired) return Promise.reject(retired);
+        received.push(operation);
+        tags.push(params?._meta?.dispatchId);
+        return new Promise<never>((_resolve, reject) => {
+          pending.push(reject);
+        });
+      },
+    };
+    let current: object = client;
+    return {
+      client,
+      current: () => current,
+      received,
+      applied,
+      // A new session on the resumed daemon: each create it applied from the
+      // lost session runs as an unmirrored managed terminal, `late-<n>`.
+      reconnect: (resumed: ResumedDaemon = {}): ResumedSession => {
+        const running = applied
+          .filter((operation) => operation === 'worker.terminal.create')
+          .map((_operation, index) => `late-${index + 1}`);
+        // The terminal each applied create started, by its tag.
+        const started = new Map<string, string>();
+        received.forEach((operation, index) => {
+          const tag = tags[index];
+          if (
+            operation === 'worker.terminal.create' &&
+            tag &&
+            applied[index] === operation
+          )
+            started.set(tag, `late-${started.size + 1}`);
+        });
+        const resumedReceived: string[] = [];
+        const firstCreate = Promise.withResolvers<void>();
+        const creates: Array<(reason: Error) => void> = [];
+        const receipt = (tag: string, first: boolean): object => {
+          const terminalId = started.get(tag);
+          if (terminalId === undefined) {
+            sealed.add(tag);
+            return { daemonEpoch: 'epoch-1', receipt: { state: 'absent' } };
+          }
+          return {
+            daemonEpoch: 'epoch-1',
+            receipt:
+              first && resumed.running
+                ? { state: 'running' }
+                : {
+                    state: 'settled',
+                    outcome: { status: 'completed', result: { terminalId } },
+                  },
+          };
+        };
+        current = {
+          signal: new AbortController().signal,
+          identity: client.identity,
+          manifest: {
+            has: (_kind: string, name: string): boolean =>
+              resumed.seals === true &&
+              name === 'worker.operation.receipt.seal',
+            schemaRevisions: new Map<string, number>(),
+          },
+          query: (
+            operation: string,
+            params: { dispatchId?: string },
+          ): Promise<object> => {
+            resumedReceived.push(operation);
+            if (operation === 'worker.operation.receipt.get')
+              return Promise.resolve(receipt(params.dispatchId ?? '', false));
+            return Promise.resolve({
+              items: running.map((terminalId) => ({
+                terminalId,
+                kind: 'managed',
+                scope: { workspaceId: 'p1', worktreeId: 'w1' },
+              })),
+              nextCursor: null,
+              revision: 1,
+            });
+          },
+          instruction: (
+            operation: string,
+            params: {
+              terminalId?: string;
+              dispatchId?: string;
+              expectedEpoch?: string;
+            },
+          ): Promise<object> => {
+            if (operation === 'worker.operation.receipt.seal') {
+              resumedReceived.push(`seal ${params.expectedEpoch ?? ''}`);
+              if (resumed.restarted)
+                return Promise.reject(
+                  new CanopyClientError({
+                    kind: 'failed_precondition',
+                    code: 'worker.operation.receipt.epochChanged',
+                    message: 'restarted',
+                    retry: { kind: 'never' },
+                  }),
+                );
+              if (resumed.sealFails)
+                return Promise.reject(
+                  new CanopyClientError({
+                    kind: 'unavailable',
+                    message: 'lost',
+                    retry: { kind: 'never' },
+                  }),
+                );
+              return Promise.resolve(receipt(params.dispatchId ?? '', true));
+            }
+            if (operation === 'worker.terminal.kill') {
+              resumedReceived.push(`kill ${params.terminalId ?? ''}`);
+              running.splice(running.indexOf(params.terminalId ?? ''), 1);
+              return Promise.resolve({});
+            }
+            resumedReceived.push(operation);
+            if (operation !== 'worker.terminal.create')
+              return Promise.reject(
+                new Error(`Unexpected instruction: ${operation}`),
+              );
+            return new Promise<never>((_resolve, reject) => {
+              creates.push(reject);
+              firstCreate.resolve();
+            });
+          },
+        };
+        return {
+          received: resumedReceived,
+          firstCreate: firstCreate.promise,
+          refuseCreate: (index): void => {
+            creates[index]?.(
+              new CanopyClientError({
+                kind: 'failed_precondition',
+                message: 'refused',
+                retry: { kind: 'never' },
+              }),
+            );
+          },
+        };
+      },
+      retire: (reason): void => {
+        retired = reason;
+        lifetime.abort(reason);
+        for (const reject of pending.splice(0)) reject(reason);
+      },
+      // The daemon resumes and runs what it had already read, except a
+      // create whose tag was sealed first, which the worker refuses.
+      resume: (): void => {
+        received.forEach((operation, index) => {
+          const tag = tags[index];
+          applied.push(
+            operation === 'worker.terminal.create' && tag && sealed.has(tag)
+              ? 'refused'
+              : operation,
+          );
+        });
+      },
+    };
+  }
+
+  async function load(
+    daemon: ReturnType<typeof stallingDaemon>,
+    placement: { managedTarget: boolean } = { managedTarget: true },
+  ): Promise<{
+    service: typeof TerminalServiceModule;
+    connection: typeof ElectronDaemonConnectionModule;
+    toIpcRejection: (channel: string, thrown: unknown) => Error;
+    inProcess: jest.Mock;
+  }> {
+    jest.resetModules();
+    const inProcess = jest.fn(() => ({
+      id: 'in-process',
+      kind: 'claude-code',
+    }));
+    const routing: Record<string, unknown> = {};
+    jest.doMock('../../canopy-runtime/electron-daemon-health', () => ({
+      getElectronDaemonHealth: (): typeof health => health,
+    }));
+    jest.doMock('../../canopy-runtime/daemon-route-telemetry', () => ({
+      recordDaemonRoute: (): void => undefined,
+    }));
+    jest.doMock('../../canopy-runtime/electron-daemon-runtime-client', () => ({
+      ...jest.requireActual<object>(
+        '../../canopy-runtime/electron-daemon-runtime-client',
+      ),
+      getDaemonDomainRoute: (): unknown => routing,
+    }));
+    jest.doMock('../../canopy-runtime/electron-daemon-access', () => ({
+      ...jest.requireActual<object>(
+        '../../canopy-runtime/electron-daemon-access',
+      ),
+      getElectronDaemonFilesContext: (): Promise<object> =>
+        Promise.resolve({ authorityId: 'authority-1' }),
+      getElectronDaemonConnections: (): object => ({
+        get: (): Promise<object> =>
+          Promise.resolve({
+            client: daemon.current(),
+            signal: new AbortController().signal,
+          }),
+      }),
+    }));
+    jest.doMock('../worker-terminal', () => ({
+      ...jest.requireActual<object>('../worker-terminal'),
+      workerTerminal: {
+        prewarmShell: (): Promise<void> => Promise.resolve(),
+        create: inProcess,
+        get: (): undefined => undefined,
+        daemonTerminals: undefined,
+        useDaemonTerminals: (): void => undefined,
+        emit: (): void => undefined,
+      },
+      desktopTerminalShells: {
+        profile: (): object => ({}),
+        persisted: (): object => ({}),
+      },
+      desktopTerminalEnvironmentFor: (): object => ({}),
+      desktopManagedTerminalEnvironmentFor: (): object => ({}),
+    }));
+    jest.doMock('../../lib/worktree-git-setup', () => ({
+      waitForWorktreeGitSetup: (): Promise<string> => Promise.resolve('ready'),
+    }));
+    jest.doMock('../../lib/resolve-worktree', () => ({
+      ...jest.requireActual<object>('../../lib/resolve-worktree'),
+      resolveWorktreeCwd: (): string => process.cwd(),
+    }));
+    jest.doMock('../../pipelines/config-paths', () => ({
+      ...jest.requireActual<object>('../../pipelines/config-paths'),
+      getBundledClaudeBinaryPath: (): string => bundledClaude,
+    }));
+    jest.doMock('../../bots/bot-entry-guard', () => ({
+      guardBotEntry: (): Promise<void> => Promise.resolve(),
+      isCustomBotProject: (): boolean => false,
+    }));
+    jest.doMock('../../lib/workspace-target-exclusion', () => ({
+      ...jest.requireActual<object>('../../lib/workspace-target-exclusion'),
+      withWorkspaceTargetRuntimeStartReservation: (
+        _projectId: string,
+        _worktreeId: string,
+        start: () => unknown,
+      ): unknown => start(),
+    }));
+    const route = await import('../daemon-terminal-route');
+    const target = {
+      scope: { workspaceId: 'p1', worktreeId: 'w1' },
+      cwdRootId: 'root-1',
+      rootPath: process.cwd(),
+    };
+    Object.assign(routing, route, {
+      selectDaemonTerminalTarget: (): Promise<object> =>
+        Promise.resolve(target),
+      selectDaemonManagedTerminalTarget: (): Promise<object | null> =>
+        Promise.resolve(placement.managedTarget ? target : null),
+      sweepOrphanedDaemonManagedTerminals: (): Promise<void> =>
+        Promise.resolve(),
+    });
+    const service = await import('../../services/terminal-service');
+    const connection =
+      await import('../../canopy-runtime/electron-daemon-connection');
+    const rejection = await import('../../ipc/app-error-rejection');
+    return {
+      service,
+      connection,
+      toIpcRejection: (channel, thrown) =>
+        rejection.toIpcRejection(channel, thrown),
+      inProcess,
+    };
+  }
+
+  async function sent(
+    daemon: ReturnType<typeof stallingDaemon>,
+  ): Promise<void> {
+    // Wait in real time, not a count of event-loop turns: a local window shell
+    // sends its create only after a real stat of its cwd, which settles on
+    // libuv's threadpool and can outlast any fixed number of turns on a loaded
+    // runner (CAN-10235).
+    const deadline = performance.now() + 2_000;
+    while (daemon.received.length === 0 && performance.now() < deadline)
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(daemon.received).toEqual(['worker.terminal.create']);
+  }
+
+  function expectUnknownOutcome(error: unknown): void {
+    expect(error).toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'worker.terminal.daemonOutcomeUnknown',
+        retry: { kind: 'never' },
+        details: { reason: 'connection_lost', effects: 'unknown' },
+      },
+    });
+  }
 
   beforeEach(() => {
     health.latched = false;
     health.noteFallback.mockReset();
-    hosted = undefined;
-    listRoots = undefined;
-    realTargets = false;
-    supported = true;
-    create.mockReset().mockReturnValue({ id: 'in-process' });
-    restore.mockReset().mockReturnValue({ id: terminalId });
-    prepareRestore.mockReset();
   });
-  afterEach(() => unmock());
 
-  function mockHost(routing: object): void {
-    const actual = (path: string, mocked: object) => (): object => ({
-      ...jest.requireActual<object>(path),
-      ...mocked,
-    });
-    const runtime = '../../canopy-runtime/';
-    const platform = jest.requireActual<typeof CorePlatform>(
-      '@canopy/core-platform',
-    );
-    unmock = mockModules({
-      '@canopy/core-platform': actual('@canopy/core-platform', {
-        hostPlatformOperatingSystem: () => {
-          if (!supported) throw new Error('Unsupported operating system');
-          return platform.hostPlatformOperatingSystem();
-        },
-      }),
-      [`${runtime}electron-daemon-health`]: () => ({
-        getElectronDaemonHealth: (): object => health,
-      }),
-      [`${runtime}daemon-route-telemetry`]: () => ({
-        recordDaemonRoute: (): undefined => undefined,
-      }),
-      [`${runtime}daemon-scope-resolver`]: () => ({
-        getDaemonScopeResolver: (): Promise<() => Promise<object>> =>
-          listRoots
-            ? Promise.resolve(() => Promise.resolve({}))
-            : Promise.reject(new Error('data root not prepared')),
-      }),
-      '@canopy/core-runtime/node': actual('@canopy/core-runtime/node', {
-        readFilesystemScope: async () => ({ roots: await listRoots?.() }),
-      }),
-      [`${runtime}electron-daemon-runtime-client`]: actual(
-        `${runtime}electron-daemon-runtime-client`,
-        { getDaemonDomainRoute: () => routing },
-      ),
-      [`${runtime}electron-daemon-access`]: actual(
-        `${runtime}electron-daemon-access`,
-        {
-          getElectronDaemonFilesContext: () =>
-            Promise.resolve({ authorityId: 'authority-1' }),
-          getElectronDaemonConnections: () => ({
-            get: (): Promise<object> => connect(),
-          }),
-        },
-      ),
-      '../worker-terminal': actual('../worker-terminal', {
-        workerTerminal: {
-          prewarmShell: () => Promise.resolve(),
-          create,
-          restore,
-          get: () => undefined,
-          daemonTerminals: hosted,
-          useDaemonTerminals: () => undefined,
-          emit: () => undefined,
-        },
-        desktopTerminalShells: { profile: () => ({}), persisted: () => ({}) },
-        desktopTerminalEnvironmentFor: () => ({}),
-        desktopManagedTerminalEnvironmentFor: () => ({}),
-      }),
-      '../persistence': () => ({
-        terminalPersistenceStore: {
-          getTerminalMetadata: (): {
-            session: {
-              cwd: string;
-              kind: string;
-              projectId: string;
-              worktreeId: string;
-              id: string;
-            };
-            signal: string;
-            revision: number;
-          } => persisted,
-          prepareDaemonRestore: prepareRestore,
-          prefetchPersistedEntry: (): Promise<() => undefined> =>
-            Promise.resolve(() => undefined),
-          getPersistedTerminalEntry: (): undefined => undefined,
-        },
-      }),
-      '../../lib/worktree-git-setup': () => ({
-        waitForWorktreeGitSetup: (): Promise<string> =>
-          Promise.resolve('ready'),
-      }),
-      '../../lib/resolve-worktree': actual('../../lib/resolve-worktree', {
-        resolveWorktreeCwd: () => process.cwd(),
-        resolveWorktreeTargetIds: () => place,
-      }),
-      '../../pipelines/config-paths': actual('../../pipelines/config-paths', {
-        getBundledClaudeBinaryPath: () => CLAUDE,
-      }),
-      '../../bots/bot-entry-guard': () => ({
-        guardBotEntry: (): Promise<void> => Promise.resolve(),
-        isCustomBotProject: (): boolean => false,
-      }),
-      '../../lib/workspace-target-exclusion': actual(
-        '../../lib/workspace-target-exclusion',
-        {
-          withWorkspaceTargetRuntimeStartReservation: (
-            _projectId: string,
-            _worktreeId: string,
-            start: () => unknown,
-          ) => start(),
-        },
-      ),
-    });
-  }
+  afterEach(() => {
+    for (const path of [
+      '../../canopy-runtime/electron-daemon-health',
+      '../../canopy-runtime/daemon-route-telemetry',
+      '../../canopy-runtime/electron-daemon-runtime-client',
+      '../../canopy-runtime/electron-daemon-access',
+      '../worker-terminal',
+      '../../lib/worktree-git-setup',
+      '../../lib/resolve-worktree',
+      '../../pipelines/config-paths',
+      '../../bots/bot-entry-guard',
+      '../../lib/workspace-target-exclusion',
+    ])
+      jest.dontMock(path);
+    jest.resetModules();
+  });
 
-  interface Loaded {
-    route: typeof DaemonTerminalRoute;
-    routing: Record<string, unknown>;
-    held: typeof DaemonConnection.electronDaemonRefusal;
-    lost: () => Error;
-    spawn: (from?: typeof localWindow) => Promise<TerminalSession>;
-    reopen: (from?: typeof localWindow) => Promise<TerminalSession>;
-    claude: (chatId?: string) => Promise<TerminalSession>;
-    display: (channel: string, error: unknown) => AppError | string;
-  }
-  async function load(): Promise<Loaded> {
-    const routing: Record<string, unknown> = {};
-    mockHost(routing);
-    ClientError = (await import('@canopy/core-client')).CanopyClientError;
-    const route = await import('../daemon-terminal-route');
-    const service = await import('../../services/terminal-service');
-    const { markUnreachable, electronDaemonRefusal } =
-      await import('../../canopy-runtime/electron-daemon-connection');
-    const rejections = await import('../../ipc/app-error-rejection');
-    const { terminalFailureDisplay } =
-      await import('@canopy/ui-app/terminal-core');
-    const { restoreIpcRejection } =
-      await import('@canopy/protocol/app-errors/ipc-rejection');
-    const placed =
-      <Args extends unknown[]>(select: (...args: Args) => Promise<unknown>) =>
-      (...args: Args): Promise<unknown> =>
-        realTargets || health.latched
-          ? select(...args)
-          : Promise.resolve(target);
-    Object.assign(routing, route, {
-      selectDaemonTerminalTarget: placed(route.selectDaemonTerminalTarget),
-      selectDaemonManagedTerminalTarget: placed(
-        route.selectDaemonManagedTerminalTarget,
-      ),
-      sweepOrphanedDaemonManagedTerminals: () => Promise.resolve(),
-    });
-    return {
-      route,
-      routing,
-      held: electronDaemonRefusal,
-      lost: (): Error | CanopyClientError =>
-        markUnreachable(new Error('lease not renewed'), 'connection_lost'),
-      spawn: (from = localWindow): Promise<TerminalSession> =>
-        service.spawnTerminalForRenderer({ ...place, ...size }, from),
-      reopen: (from = localWindow): Promise<TerminalSession> =>
-        service.restoreTerminalForRenderer(
-          { terminalId, ...size },
-          undefined,
-          from,
+  it.each([
+    [
+      'the stall retired its lease (connection_lost)',
+      (connection: typeof ElectronDaemonConnectionModule): Error =>
+        connection.markUnreachable(
+          new Error("The background service didn't renew this lease."),
+          'connection_lost',
         ),
-      claude: (chatId = 'chat-1'): Promise<TerminalSession> =>
-        service.spawnDaemonOwnedClaudeTerminal(
-          {
-            ...place,
-            ...size,
-            cwd: process.cwd(),
-            managedCommand: {
-              executable: CLAUDE,
-              args: [],
-              title: 'Claude',
-              kind: 'claude-code',
-              chatId,
-              sessionKey: 'key-1',
-            },
+    ],
+    [
+      'the stall retired it under a recovery hold',
+      (connection: typeof ElectronDaemonConnectionModule): Error =>
+        connection.electronDaemonRefusal(),
+    ],
+    [
+      'its socket closed',
+      (): Error =>
+        new CanopyClientError({
+          kind: 'unavailable',
+          message: 'connection dropped',
+          retry: { kind: 'same_idempotency_key' },
+        }),
+    ],
+  ] as const)(
+    'reports an unknown outcome and starts nothing in process when %s, so a resumed daemon leaves one Claude CLI',
+    async (_label, reasonOf) => {
+      const daemon = stallingDaemon();
+      const loaded = await load(daemon);
+      const spawning = loaded.service
+        .spawnPlacedManagedTerminal({ ...request })
+        .then(
+          () => {
+            throw new Error('expected the managed terminal to be refused');
           },
-          {},
-        ),
-      display: (channel: string, error: unknown) => {
-        const { name, message } = rejections.toIpcRejection(channel, error);
-        try {
-          return restoreIpcRejection(
-            new Error(formatIpcLegacyError(channel, `${name}: ${message}`)),
-          );
-        } catch (restored) {
-          return terminalFailureDisplay(restored, "Couldn't start it.");
-        }
-      },
-    };
-  }
-  const unavailable = (reason: string): object => ({
-    payload: {
-      kind: 'unavailable',
-      code: 'worker.terminal.daemonUnavailable',
-      retry: { kind: 'same_request' },
-      details: { reason, effects: 'none' },
-    },
-  });
-  const unknown = (reason = 'connection_lost'): object => ({
-    payload: {
-      kind: 'unavailable',
-      code: 'worker.terminal.daemonOutcomeUnknown',
-      retry: { kind: 'never' },
-      details: { reason, effects: 'unknown' },
-    },
-  });
-  const SERVICE_DOWN = { code: 'external.background_service_unavailable' };
-
-  it.each(['latched', 'connection_lost', 'host_unavailable'])(
-    'refuses a shell of this window and a Claude Code, and opens any other here (%s)',
-    async (reason) => {
-      realTargets = reason === 'host_unavailable';
-      const loaded = await load();
-      health.latched = reason === 'latched';
-      connect = (): Promise<object> => Promise.reject(loaded.lost());
-      for (const [open, channel] of [
-        [loaded.spawn, IPC_CHANNELS.terminalSpawn],
-        [loaded.reopen, IPC_CHANNELS.terminalRestore],
-      ] as const) {
-        const error = await caught(open());
-        expect(error).toMatchObject(unavailable(reason));
-        expect(loaded.display(channel, error)).toMatchObject(SERVICE_DOWN);
-      }
-      await expect(loaded.claude()).rejects.toThrow();
-      expect(prepareRestore).not.toHaveBeenCalled();
-      expect(create).not.toHaveBeenCalled();
-      expect(restore).not.toHaveBeenCalled();
-      if (reason !== 'latched')
-        expect(health.noteFallback).toHaveBeenCalledWith('terminals', reason);
-
-      await expect(loaded.spawn(elsewhere)).resolves.toBeDefined();
-      await expect(loaded.reopen(elsewhere)).resolves.toBeDefined();
-    },
-  );
-
-  it('opens here what the service does not take: one terminal too many, or a folder inside the task', async () => {
-    hosted = { count: (): number => 48, has: (): false => false };
-    const { route } = await load();
-    await expect(
-      route.selectDaemonTerminalTarget(place, localWindow),
-    ).resolves.toBeNull();
-    health.latched = true;
-    await expect(
-      route.selectDaemonTerminalTarget(
-        { ...place, relativeCwd: 'pkg' },
-        localWindow,
-      ),
-    ).resolves.toBeNull();
-  });
-
-  it('knows whether the service names the folder of a launch, even while an outage is recorded', async () => {
-    const cwd = process.cwd();
-    const parent = join(cwd, '..');
-    listRoots = (): Promise<object[]> =>
-      Promise.resolve([
-        { id: 'files', kind: 'attachments', absolutePath: parent },
-        { id: 'root', kind: 'standalone', absolutePath: cwd },
-      ]);
-    realTargets = true;
-    const { route } = await load();
-    const check = (folder: string): Promise<string> =>
-      route.checkDaemonLaunchFolder(place, folder);
-    expect(
-      await Promise.all([check(cwd), check(parent), check('/nowhere')]),
-    ).toEqual(['named', 'other', 'missing']);
-    health.latched = true;
-    const launch = {
-      ...place,
-      cwd,
-      managedKind: 'claude-code' as const,
-    };
-    await expect(
-      route.selectDaemonManagedTerminalTarget(launch),
-    ).resolves.toBeNull();
-    await expect(
-      route.selectDaemonManagedTerminalTarget({
-        ...launch,
-        reachedDaemon: true,
-      }),
-    ).resolves.toMatchObject({ cwdRootId: 'root' });
-    listRoots = (): Promise<never> => Promise.reject(new Error('damaged'));
-    await expect(check(cwd)).resolves.toBe('unreadable');
-  });
-
-  it('opens every shell here on a system the service does not support, and no Claude Code', async () => {
-    supported = false;
-    health.latched = true;
-    const { route, spawn, reopen, claude } = await load();
-    await expect(claude()).rejects.toMatchObject({ code: 'cannot_start' });
-    expect(create).not.toHaveBeenCalled();
-    await expect(spawn()).resolves.toEqual({ id: 'in-process' });
-    await expect(reopen()).resolves.toBeDefined();
-    expect(restore).toHaveBeenCalledTimes(1);
-    expect(route.createTerminalDaemonRoute()).toBeNull();
-  });
-
-  it('offers to restart the app when a shell could not start', async () => {
-    const { route, display } = await load();
-    const error = display(
-      IPC_CHANNELS.terminalSpawn,
-      route.daemonTerminalUnavailable('latched'),
-    );
-    const { createElement } = await import('react');
-    const { renderToStaticMarkup } = await import('react-dom/server');
-    const { DesktopErrorBanner } =
-      await import('../../../renderer/src/components/shared/DesktopErrorBanner');
-    const banner = renderToStaticMarkup(
-      createElement(DesktopErrorBanner, {
-        error,
-        errorSource: 'terminal-panel-surface',
-        className: '',
-      }),
-    );
-    expect(banner).toContain('stuck in the background');
-    expect(banner).toContain('data-testid="background-service-restart"');
-  });
-
-  it('reopens a shell once, in the last free place, however many ask', async () => {
-    hosted = { count: (): number => 46, has: (): false => false };
-    const loaded = await load();
-    const { reserveDaemonTerminalSlot } =
-      await import('../daemon-terminal-capacity');
-    const reply = Promise.withResolvers<object>();
-    const recreate = jest.fn(() => reply.promise);
-    Object.assign(loaded.routing, {
-      negotiateDaemonRestore: () =>
-        Promise.resolve({ signal: null, records: false }),
-      recreateDaemonTerminal: recreate,
-    });
-    const release = reserveDaemonTerminalSlot('reserved');
-    const both = Promise.all([loaded.reopen(), loaded.reopen()]);
-    await drain();
-    reply.resolve(persisted.session);
-    expect(await both).toEqual([persisted.session, persisted.session]);
-    release?.();
-    expect(recreate).toHaveBeenCalledTimes(1);
-    expect(restore).not.toHaveBeenCalled();
-  });
-
-  it.each(['before', 'after'])(
-    'reopens a shell here for a paired computer only if the connection broke %s it was sent',
-    async (moment) => {
-      const loaded = await load();
-      const failure = Promise.withResolvers<never>();
-      const { signal, ...lifetime } = lifetimeOf();
-      const client = {
-        signal,
-        manifest: { has: (): boolean => false },
-        instruction: (): Promise<never> => failure.promise,
-      };
-      connect = (): Promise<{
-        signal: AbortSignal;
-        client: {
-          signal: AbortSignal;
-          manifest: { has: () => boolean };
-          instruction: () => Promise<never>;
-        };
-      }> =>
-        moment === 'before'
-          ? failure.promise
-          : Promise.resolve({ signal, client });
-      const all = Promise.allSettled([
-        loaded.reopen(),
-        loaded.reopen(elsewhere),
-        loaded.reopen(elsewhere),
-      ]);
-      await drain();
-      const lost = loaded.lost();
-      lifetime.end(lost);
-      failure.reject(lost);
-      const [local, ...paired] = await all;
-      const sent = moment === 'after';
-      expect(local).toMatchObject({
-        reason: sent ? unknown() : unavailable('connection_lost'),
-      });
-      expect(restore).toHaveBeenCalledTimes(sent ? 0 : 1);
-      for (const result of paired)
-        expect(result).toMatchObject(
-          sent ? { reason: unknown() } : { value: { id: terminalId } },
+          (error: unknown) => error,
         );
+      await sent(daemon);
+      daemon.retire(reasonOf(loaded.connection));
+      const error = await spawning;
+      daemon.resume();
+      expectUnknownOutcome(error);
+      expect(loaded.inProcess).not.toHaveBeenCalled();
+      expect(daemon.applied.length + loaded.inProcess.mock.calls.length).toBe(
+        1,
+      );
+      expect(health.noteFallback).toHaveBeenCalledWith(
+        'terminals',
+        'connection_lost',
+      );
+      // The renderer shows the background service state, with its restart.
+      const rejection = loaded.toIpcRejection(
+        IPC_CHANNELS.terminalSpawn,
+        error,
+      );
+      const decoded = decodeIpcAppError(
+        formatIpcLegacyError(
+          IPC_CHANNELS.terminalSpawn,
+          `${rejection.name}: ${rejection.message}`,
+        ),
+      );
+      expect(decoded?.appError).toMatchObject({
+        code: 'external.background_service_unavailable',
+      });
+      expect(decoded?.operationFailure).toEqual({
+        status: 'unavailable',
+        code: 'worker.terminal.daemonOutcomeUnknown',
+        retry: { kind: 'never' },
+        effects: 'unknown',
+      });
     },
   );
 
-  function lifetimeOf(): { signal: AbortSignal; end: (why: Error) => void } {
-    const controller = new AbortController();
-    return {
-      signal: controller.signal,
-      end: (why) => controller.abort(why),
-    };
-  }
-  let ClientError = CanopyClientError;
-  const refused = (
-    kind: 'failed_precondition' | 'unavailable',
-    code?: `worker.${string}.${string}`,
-  ): CanopyClientError =>
-    new ClientError({
-      kind,
-      ...(code && { code }),
-      message: 'refused',
-      retry: { kind: 'never' },
-    });
-
-  function stall(): { sent: Promise<void>; lose: (reason: Error) => void } {
-    const { signal, end } = lifetimeOf();
-    const pending = Promise.withResolvers<never>();
-    const sent = Promise.withResolvers<void>();
-    const send = (): Promise<never> => {
-      sent.resolve();
-      return pending.promise;
-    };
-    const client = {
-      signal,
-      identity: { daemonEpoch: 'epoch-1' },
-      manifest: { has: (): boolean => false, schemaRevisions: new Map() },
-      query: send,
-      instruction: send,
-    };
-    connect = (): Promise<object> => Promise.resolve({ client, signal });
-    return {
-      sent: sent.promise,
-      lose: (reason) => {
-        end(reason);
-        pending.reject(reason);
-      },
-    };
-  }
-
-  interface Resumed {
-    seals?: boolean;
-    sealed?: () => Error;
-    lost?: 'absent' | 'running' | 'settled';
-    creates?: () => Promise<never>;
-  }
-  const refuseCreate = (): Promise<never> =>
-    Promise.reject(refused('failed_precondition'));
-
-  function resume({
-    seals = false,
-    sealed,
-    lost = 'absent',
-    creates = refuseCreate,
-  }: Resumed = {}): string[] {
-    const log: string[] = [];
-    let running = lost !== 'absent';
-    const receipt = (state: string): object => ({
-      daemonEpoch: 'epoch-1',
-      receipt: {
-        state,
-        outcome: { status: 'completed', result: { terminalId: 'late' } },
-      },
-    });
-    const answers: Record<string, () => object | Promise<never>> = {
-      seal: () => (sealed ? Promise.reject(sealed()) : receipt(lost)),
-      get: () => receipt('settled'),
-      list: () => ({
-        items: running ? [{ terminalId: 'late', kind: 'managed', scope }] : [],
-        nextCursor: null,
-        revision: 1,
-      }),
-      kill: () => {
-        running = false;
-        return {};
-      },
-      create: creates,
-    };
-    const call = async (operation: string): Promise<object> => {
-      const name = operation.split('.').at(-1) ?? '';
-      log.push(name);
-      return answers[name]?.() ?? {};
-    };
-    const { signal } = lifetimeOf();
-    const client = {
-      signal,
-      identity: { daemonEpoch: 'epoch-1' },
-      manifest: {
-        has: (_kind: string, name: string): boolean =>
-          seals && name === 'worker.operation.receipt.seal',
-        schemaRevisions: new Map(),
-      },
-      query: call,
-      instruction: call,
-    };
-    connect = (): Promise<object> => Promise.resolve({ client, signal });
-    return log;
-  }
-
-  async function loseStart(
-    start: () => Promise<unknown>,
-    reason: Error,
-  ): Promise<unknown> {
-    const { sent, lose } = stall();
-    const starting = caught(start());
-    await Promise.race([sent, starting]);
-    lose(reason);
-    return starting;
-  }
-
-  it('never starts a second Claude Code or shell when one was sent and the connection then broke', async () => {
-    const loaded = await load();
-    const reasons = [loaded.lost(), loaded.held(), refused('unavailable')];
-    for (const [index, reason] of reasons.entries()) {
-      const error = await loseStart(
-        () => loaded.claude(`lost-${index}`),
-        reason,
-      );
-      expect(error).toMatchObject(unknown());
-      expect(loaded.display(IPC_CHANNELS.terminalSpawn, error)).toMatchObject(
-        SERVICE_DOWN,
-      );
-    }
-    expect(await loseStart(() => loaded.spawn(), loaded.lost())).toMatchObject(
-      unknown(),
+  it('still starts a create refused before it was sent in process, on the same retired session', async () => {
+    const daemon = stallingDaemon();
+    const loaded = await load(daemon);
+    const first = loaded.service
+      .spawnPlacedManagedTerminal({ ...request })
+      .catch((error: unknown) => error);
+    await sent(daemon);
+    daemon.retire(
+      loaded.connection.markUnreachable(
+        new Error("The background service didn't renew this lease."),
+        'connection_lost',
+      ),
     );
-    const log = resume();
-    await caught(loaded.claude('other'));
-    expect(log).toEqual(['create']);
-    expect(create).not.toHaveBeenCalled();
+    expectUnknownOutcome(await first);
+    // Another chat's create reaches the fence after the retirement: it
+    // receives the same shared reason without sending, so its pre-send
+    // fallback stays. (The same chat's retry sweeps first: CAN-10139 below.)
+    await expect(
+      loaded.service.spawnPlacedManagedTerminal({
+        ...request,
+        managedCommand: { ...request.managedCommand, chatId: 'chat-2' },
+      }),
+    ).resolves.toMatchObject({ id: 'in-process' });
+    expect(daemon.received).toEqual(['worker.terminal.create']);
+    expect(loaded.inProcess).toHaveBeenCalledTimes(1);
   });
 
-  it.each<[string, Resumed, string[]]>([
-    [
-      'the service cannot withdraw it',
-      { lost: 'settled' },
-      ['list', 'kill', 'create'],
-    ],
-    ['it was never read', { seals: true }, ['seal', 'list', 'create']],
-    [
-      'it is still starting',
-      { seals: true, lost: 'running' },
-      ['seal', 'get', 'kill', 'list', 'create'],
-    ],
-    [
-      'the service restarted',
-      {
-        seals: true,
-        sealed: (): CanopyClientError =>
-          refused(
-            'failed_precondition',
-            'worker.operation.receipt.epochChanged',
-          ),
+  it('refuses a local window shell sent before the connection was lost as an unknown outcome, never effects none', async () => {
+    const daemon = stallingDaemon();
+    const loaded = await load(daemon);
+    const spawning = loaded.service
+      .spawnTerminalForRenderer(
+        { projectId: 'p1', worktreeId: 'w1', cols: 80, rows: 24 },
+        { localWindow: true },
+      )
+      .catch((error: unknown) => error);
+    await sent(daemon);
+    daemon.retire(
+      loaded.connection.markUnreachable(
+        new Error("The background service didn't renew this lease."),
+        'connection_lost',
+      ),
+    );
+    expectUnknownOutcome(await spawning);
+    expect(loaded.inProcess).not.toHaveBeenCalled();
+  });
+
+  // CAN-10139: a retry of the same chat in the same app session first kills
+  // what the lost create left in the daemon, so one Claude CLI remains.
+  async function loseFirstStart(
+    daemon: ReturnType<typeof stallingDaemon>,
+    loaded: Awaited<ReturnType<typeof load>>,
+  ): Promise<void> {
+    const first = loaded.service
+      .spawnPlacedManagedTerminal({ ...request })
+      .catch((error: unknown) => error);
+    await sent(daemon);
+    daemon.retire(
+      loaded.connection.markUnreachable(
+        new Error("The background service didn't renew this lease."),
+        'connection_lost',
+      ),
+    );
+    expectUnknownOutcome(await first);
+  }
+
+  async function settled(promise: Promise<unknown>): Promise<boolean> {
+    let done = false;
+    void promise.then(
+      () => (done = true),
+      () => (done = true),
+    );
+    for (let turn = 0; turn < 50; turn++)
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    return done;
+  }
+
+  function expectCleanupRefusal(error: unknown): void {
+    expect(error).toMatchObject({
+      payload: {
+        kind: 'unavailable',
+        code: 'worker.terminal.daemonOutcomeUnknown',
+        retry: { kind: 'never' },
+        details: { reason: 'cleanup_failed', effects: 'unknown' },
       },
-      ['seal', 'list', 'create'],
-    ],
-  ])(
-    'ends a Claude Code whose start was lost before the chat starts another: %s',
-    async (_case, daemon, steps) => {
-      const loaded = await load();
-      await loseStart(() => loaded.claude(), loaded.lost());
-      const log = resume(daemon);
-      await caught(loaded.claude());
-      expect(log).toEqual(steps);
-      await caught(loaded.claude());
-      expect(log.slice(steps.length)).toEqual(['create']);
-      expect(create).not.toHaveBeenCalled();
+    });
+  }
+
+  it('kills the Claude CLI a resumed daemon without the seal started from the lost create before the same chat retries (CAN-10139)', async () => {
+    const daemon = stallingDaemon();
+    const loaded = await load(daemon);
+    await loseFirstStart(daemon, loaded);
+    daemon.resume();
+    const resumed = daemon.reconnect();
+    const retry = loaded.service
+      .spawnPlacedManagedTerminal({ ...request })
+      .catch((error: unknown) => error);
+    await settled(retry);
+    expect(resumed.received).toEqual([
+      'worker.terminal.list',
+      'kill late-1',
+      'worker.terminal.create',
+    ]);
+    expect(loaded.inProcess).not.toHaveBeenCalled();
+    resumed.refuseCreate(0);
+    await retry;
+    // Cleared: the next start of the chat does not sweep again.
+    const next = loaded.service
+      .spawnPlacedManagedTerminal({ ...request })
+      .catch((error: unknown) => error);
+    await settled(next);
+    expect(resumed.received.slice(3)).toEqual(['worker.terminal.create']);
+    resumed.refuseCreate(1);
+    await next;
+  });
+
+  // CAN-10140: the cleanup first seals the lost create's dispatch tag, so
+  // the daemon refuses it even when it reads it only after the sweep's list.
+  it('seals the lost create before listing, so a create the daemon reads only after the list never starts (CAN-10140)', async () => {
+    const daemon = stallingDaemon();
+    const loaded = await load(daemon);
+    await loseFirstStart(daemon, loaded);
+    // The daemon has not read the lost create yet.
+    const resumed = daemon.reconnect({ seals: true });
+    const retry = loaded.service
+      .spawnPlacedManagedTerminal({ ...request })
+      .catch((error: unknown) => error);
+    await settled(retry);
+    expect(resumed.received).toEqual([
+      'seal epoch-1',
+      'worker.terminal.list',
+      'worker.terminal.create',
+    ]);
+    // Only now does it read the lost create, whose tag is sealed.
+    daemon.resume();
+    expect(daemon.applied).toEqual(['refused']);
+    expect(loaded.inProcess).not.toHaveBeenCalled();
+    resumed.refuseCreate(0);
+    await retry;
+  });
+
+  it('waits for a lost create the daemon is still running, then kills its terminal before the retry (CAN-10140)', async () => {
+    const daemon = stallingDaemon();
+    const loaded = await load(daemon);
+    await loseFirstStart(daemon, loaded);
+    daemon.resume();
+    const resumed = daemon.reconnect({ seals: true, running: true });
+    const retry = loaded.service
+      .spawnPlacedManagedTerminal({ ...request })
+      .catch((error: unknown) => error);
+    try {
+      // An early refusal or local fallback must also reach the order assertion.
+      await Promise.race([resumed.firstCreate, retry]);
+    } finally {
+      resumed.refuseCreate(0);
+      await retry;
+    }
+    expect(resumed.received).toEqual([
+      'seal epoch-1',
+      'worker.operation.receipt.get',
+      'kill late-1',
+      'worker.terminal.list',
+      'worker.terminal.create',
+    ]);
+    expect(loaded.inProcess).not.toHaveBeenCalled();
+  });
+
+  it('leaves a lost create to the sweep when the daemon restarted since it was sent (CAN-10140)', async () => {
+    const daemon = stallingDaemon();
+    const loaded = await load(daemon);
+    await loseFirstStart(daemon, loaded);
+    const resumed = daemon.reconnect({ seals: true, restarted: true });
+    const retry = loaded.service
+      .spawnPlacedManagedTerminal({ ...request })
+      .catch((error: unknown) => error);
+    await settled(retry);
+    expect(resumed.received).toEqual([
+      'seal epoch-1',
+      'worker.terminal.list',
+      'worker.terminal.create',
+    ]);
+    expect(loaded.inProcess).not.toHaveBeenCalled();
+    resumed.refuseCreate(0);
+    await retry;
+  });
+
+  it('refuses the retry when the seal fails, and seals again on the next retry (CAN-10140)', async () => {
+    const daemon = stallingDaemon();
+    const loaded = await load(daemon);
+    await loseFirstStart(daemon, loaded);
+    const failing = daemon.reconnect({ seals: true, sealFails: true });
+    expectCleanupRefusal(
+      await loaded.service
+        .spawnPlacedManagedTerminal({ ...request })
+        .catch((error: unknown) => error),
+    );
+    expect(failing.received).toEqual(['seal epoch-1']);
+    const resumed = daemon.reconnect({ seals: true });
+    const retry = loaded.service
+      .spawnPlacedManagedTerminal({ ...request })
+      .catch((error: unknown) => error);
+    await settled(retry);
+    expect(resumed.received).toEqual([
+      'seal epoch-1',
+      'worker.terminal.list',
+      'worker.terminal.create',
+    ]);
+    expect(loaded.inProcess).not.toHaveBeenCalled();
+    resumed.refuseCreate(0);
+    await retry;
+  });
+
+  it.each([
+    ['its target is the daemon', true],
+    ['it would open in process', false],
+  ] as const)(
+    'refuses the same chat retry, opening nothing, when the cleanup cannot reach the daemon and %s (CAN-10139)',
+    async (_label, managedTarget) => {
+      const daemon = stallingDaemon();
+      const placement = { managedTarget: true };
+      const loaded = await load(daemon, placement);
+      await loseFirstStart(daemon, loaded);
+      // The daemon is still retired; the retry's placement may decline it.
+      placement.managedTarget = managedTarget;
+      const retry = await loaded.service
+        .spawnPlacedManagedTerminal({ ...request })
+        .catch((error: unknown) => error);
+      expectCleanupRefusal(retry);
+      expect(loaded.inProcess).not.toHaveBeenCalled();
+      expect(daemon.received).toEqual(['worker.terminal.create']);
+      expect(health.noteFallback).toHaveBeenLastCalledWith(
+        'terminals',
+        'connection_lost',
+      );
     },
   );
 
-  it('refuses another Claude Code for the chat until the lost one is dealt with', async () => {
-    const loaded = await load();
-    await loseStart(() => loaded.claude(), loaded.lost());
-    const still = async (): Promise<void> =>
-      expect(await caught(loaded.claude())).toMatchObject(
-        unknown('cleanup_failed'),
-      );
-    await still();
-    health.latched = true;
-    await still();
-    health.latched = false;
-    expect(health.noteFallback).toHaveBeenLastCalledWith(
-      'terminals',
-      'connection_lost',
-    );
-    const failing = resume({
-      seals: true,
-      sealed: () => refused('unavailable'),
-    });
-    await still();
-    expect(failing).toEqual(['seal']);
-
-    const other = Promise.withResolvers<never>();
-    const sent = Promise.withResolvers<void>();
-    const starts = [other.promise];
-    const log = resume({
-      seals: true,
-      creates: () => {
-        sent.resolve();
-        return starts.shift() ?? refuseCreate();
-      },
-    });
-    const otherChat = caught(loaded.claude('chat-2'));
-    await Promise.race([sent.promise, otherChat]);
-    const retry = caught(loaded.claude());
-    await drain();
-    expect(log).toEqual(['create']);
-    other.reject(refused('failed_precondition'));
-    await otherChat;
+  it("lists only once another chat's create in flight has settled, so the cleanup never sees it unmirrored (CAN-10139)", async () => {
+    const daemon = stallingDaemon();
+    const loaded = await load(daemon);
+    await loseFirstStart(daemon, loaded);
+    const resumed = daemon.reconnect();
+    const other = loaded.service
+      .spawnPlacedManagedTerminal({
+        ...request,
+        managedCommand: { ...request.managedCommand, chatId: 'chat-2' },
+      })
+      .catch((error: unknown) => error);
+    await settled(other);
+    const retry = loaded.service
+      .spawnPlacedManagedTerminal({ ...request })
+      .catch((error: unknown) => error);
+    expect(await settled(retry)).toBe(false);
+    expect(resumed.received).toEqual(['worker.terminal.create']);
+    resumed.refuseCreate(0);
+    await other;
+    await settled(retry);
+    expect(resumed.received).toEqual([
+      'worker.terminal.create',
+      'worker.terminal.list',
+      'worker.terminal.create',
+    ]);
+    resumed.refuseCreate(1);
     await retry;
-    expect(log).toEqual(['create', 'seal', 'list', 'create']);
-    expect(create).not.toHaveBeenCalled();
+    expect(loaded.inProcess).not.toHaveBeenCalled();
   });
 });
 
-it('keeps an edit the service refused out of the next save in Terminal settings', async () => {
-  const none = (): null => null;
-  const unmock = mockModules({
-    '../../../renderer/src/components/settings/EnvironmentsTab': () => ({
-      useEnvironmentsSettings: (): { openEnvironment: null } => ({
-        openEnvironment: null,
-      }),
-      EnvironmentDetailDialog: none,
-      EnvironmentsDialogs: none,
-      EnvironmentsRows: none,
-      EnvironmentsSaveBar: none,
-      EnvironmentsStorageNotice: none,
-    }),
-  });
-  const { JSDOM } = await import('jsdom');
-  const { act, createElement } = await import('react');
-  const { createRoot } = await import('react-dom/client');
-  const { TerminalTab } =
-    await import('../../../renderer/src/components/settings/TerminalTab');
-  const preload = await import('../../../preload/ipc-app-errors');
-  const { canopyUnavailableError } = await import('@canopy/core-runtime');
-  const rejections = await import('../../ipc/app-error-rejection');
-  const { window } = new JSDOM('<main></main>', { url: 'https://localhost' });
-  const PRESET = {
-    id: 'dev',
+// CAN-9913 PR 7.11bb review fix: refused terminal settings saves must not
+// leave unconfirmed edits in TerminalTab's local state where a later unrelated
+// save would submit them after daemon recovery.
+describe('TerminalTab keeps refused settings edits out of later saves (CAN-9913 PR 7.11bb)', () => {
+  const PROFILES = [
+    {
+      id: 'zsh',
+      label: 'Zsh',
+      command: '/bin/zsh',
+      args: [],
+      isDefault: true,
+    },
+    {
+      id: 'bash',
+      label: 'Bash',
+      command: '/bin/bash',
+      args: [],
+      isDefault: false,
+    },
+  ];
+
+  const INITIAL_PRESET = {
+    id: 'preset-dev',
     name: 'Dev server',
     terminalProfileId: 'zsh',
     command: 'pnpm dev',
     enabled: true,
   };
-  interface Save {
+
+  interface UpdateSettingsRequest {
     expectedRevision: number;
     disabledTerminalShellProfileIds: string[];
-    terminalPresets: object[];
+    terminalPresets: Array<typeof INITIAL_PRESET>;
+    idempotencyKey: string;
   }
-  const saves: Save[] = [];
-  const accept = (save: Save): unknown => ({
-    ok: true,
-    settings: { ...save, revision: save.expectedRevision + 1 },
-  });
-  const unavailable = (): never => {
-    const channel = IPC_CHANNELS.terminalUpdateSettings;
-    const { name, message } = rejections.toIpcRejection(
-      channel,
-      canopyUnavailableError(undefined, { kind: 'same_idempotency_key' }),
-    );
-    return preload.restoreIpcAppError(
-      new Error(formatIpcLegacyError(channel, `${name}: ${message}`)),
-    );
+
+  let loaded: {
+    JSDOM: typeof JsdomModule.JSDOM;
+    act: typeof ReactModule.act;
+    createElement: typeof ReactModule.createElement;
+    createRoot: typeof ReactDomClientModule.createRoot;
+    TerminalTab: typeof TerminalTabModule.TerminalTab;
+    preload: typeof PreloadIpcAppErrorsModule;
+    canopyUnavailableError: typeof CoreRuntimeModule.canopyUnavailableError;
+    toIpcRejection: typeof AppErrorRejectionModule.toIpcRejection;
   };
-  const invalid = (): unknown => ({
-    ok: false,
-    error: { code: 'validation', message: 'Invalid shell configuration' },
+
+  beforeAll(async () => {
+    jest.resetModules();
+    jest.doMock(
+      '../../../renderer/src/components/settings/EnvironmentsTab',
+      () => ({
+        useEnvironmentsSettings: (): { openEnvironment: null } => ({
+          openEnvironment: null,
+        }),
+        EnvironmentDetailDialog: (): null => null,
+        EnvironmentsDialogs: (): null => null,
+        EnvironmentsRows: (): null => null,
+        EnvironmentsSaveBar: (): null => null,
+        EnvironmentsStorageNotice: (): null => null,
+      }),
+    );
+    const [
+      { JSDOM },
+      { act, createElement },
+      { createRoot },
+      { TerminalTab },
+      preload,
+      { canopyUnavailableError },
+      { toIpcRejection },
+    ] = await Promise.all([
+      import('jsdom'),
+      import('react'),
+      import('react-dom/client'),
+      import('../../../renderer/src/components/settings/TerminalTab'),
+      import('../../../preload/ipc-app-errors'),
+      import('@canopy/core-runtime'),
+      import('../../ipc/app-error-rejection'),
+    ]);
+    loaded = {
+      JSDOM,
+      act,
+      createElement,
+      createRoot,
+      TerminalTab,
+      preload,
+      canopyUnavailableError,
+      toIpcRejection,
+    };
+  }, 30_000);
+
+  afterAll(() => {
+    jest.dontMock('../../../renderer/src/components/settings/EnvironmentsTab');
+    jest.resetModules();
   });
-  const answers = [unavailable, unavailable, accept, invalid, accept];
-  Object.assign(window, {
-    appErrors: { resolveOperationFailure: preload.resolveIpcOperationFailure },
-    api: {
-      terminal: {
-        listProfiles: () =>
-          Promise.resolve(
-            ['zsh', 'bash'].map((id) => ({
-              id,
-              label: id,
-              command: `/bin/${id}`,
-              args: [],
-              isDefault: id === 'zsh',
-            })),
+
+  async function mountTerminalTab(
+    updateSettings: jest.Mock<Promise<unknown>, [UpdateSettingsRequest]>,
+  ): Promise<{
+    container: HTMLElement;
+    flush: () => Promise<void>;
+    click: (element: Element) => Promise<void>;
+    unmount: () => void;
+  }> {
+    const dom = new loaded.JSDOM(
+      '<!doctype html><html><body><main></main></body></html>',
+      { url: 'https://localhost' },
+    );
+    const globals = globalThis as Record<string, unknown>;
+    const keys = [
+      'window',
+      'document',
+      'navigator',
+      'HTMLElement',
+      'HTMLButtonElement',
+      'HTMLInputElement',
+      'Node',
+      'Element',
+      'Event',
+      'MouseEvent',
+      'MutationObserver',
+      'IS_REACT_ACT_ENVIRONMENT',
+    ] as const;
+    const saved = keys.map((key) => [key, globals[key]] as const);
+
+    Object.assign(dom.window, {
+      appErrors: {
+        resolveOperationFailure: loaded.preload.resolveIpcOperationFailure,
+      },
+      api: {
+        terminal: {
+          listProfiles: jest.fn(() => Promise.resolve(PROFILES)),
+          getSettings: jest.fn(() =>
+            Promise.resolve({
+              revision: 3,
+              disabledTerminalShellProfileIds: [],
+              terminalPresets: [{ ...INITIAL_PRESET }],
+            }),
           ),
-        getSettings: () =>
-          Promise.resolve({
-            revision: 3,
-            disabledTerminalShellProfileIds: [],
-            terminalPresets: [PRESET],
-          }),
-        updateSettings: async (save: Save) => {
-          saves.push(save);
-          return Promise.resolve(save).then(answers.shift());
+          updateSettings,
+        },
+        remoteControl: { getContext: () => ({ mode: 'local' }) },
+        backgroundService: {
+          onStatusChanged: () => (): void => undefined,
         },
       },
-      remoteControl: { getContext: () => ({ mode: 'local' }) },
-      backgroundService: { onStatusChanged: () => (): void => undefined },
-    },
-  });
-  const globals: Record<string, unknown> = {
-    window,
-    IS_REACT_ACT_ENVIRONMENT: true,
-  };
-  for (const name of [
-    'document',
-    'navigator',
-    'HTMLElement',
-    'HTMLButtonElement',
-    'HTMLInputElement',
-    'Node',
-    'Element',
-    'Event',
-    'MouseEvent',
-    'MutationObserver',
-  ])
-    globals[name] = Reflect.get(window, name);
-  const before = Object.keys(globals).map(
-    (name) =>
-      [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
-  );
-  for (const [name, value] of Object.entries(globals))
-    Object.defineProperty(globalThis, name, { value, configurable: true });
-  const main = window.document.querySelector('main');
-  if (!main) throw new Error('expected a container');
-  const root = createRoot(main);
-  const settle = (run: () => void): Promise<void> =>
-    act(async () => {
-      run();
-      for (let i = 0; i < 10; i += 1) await Promise.resolve();
     });
-  const found = (selector: string): Element => {
-    const element = main.querySelector(selector);
-    if (!element) throw new Error(`expected ${selector}`);
-    return element;
-  };
-  const click = (selector: string): Promise<void> =>
-    settle(() => {
-      found(selector).dispatchEvent(
-        new window.MouseEvent('click', { bubbles: true, cancelable: true }),
-      );
-    });
-  const PRESET_TOGGLE = '[data-testid="terminal-preset-toggle-dev"]';
-  const BASH = '[data-testid="terminal-shell-toggle-bash"]';
-  const checked = (selector: string): string | null =>
-    found(selector).getAttribute('aria-checked');
-  try {
-    await settle(() => root.render(createElement(TerminalTab)));
-    await click('button[aria-label="Remove Dev server"]');
-    expect(saves.at(-1)).toMatchObject({ terminalPresets: [] });
-    found('[data-testid="terminal-settings-presets"] [role="alert"]');
-    await click(PRESET_TOGGLE);
-    expect(checked(PRESET_TOGGLE)).toBe('true');
 
-    await click(BASH);
-    expect(saves.at(-1)).toMatchObject({
-      expectedRevision: 3,
-      disabledTerminalShellProfileIds: ['bash'],
-      terminalPresets: [PRESET],
-    });
-    expect(checked(BASH)).toBe('false');
-    await click(BASH);
-    expect(checked(BASH)).toBe('false');
+    globals.window = dom.window;
+    globals.document = dom.window.document;
+    globals.navigator = dom.window.navigator;
+    globals.HTMLElement = dom.window.HTMLElement;
+    globals.HTMLButtonElement = dom.window.HTMLButtonElement;
+    globals.HTMLInputElement = dom.window.HTMLInputElement;
+    globals.Node = dom.window.Node;
+    globals.Element = dom.window.Element;
+    globals.Event = dom.window.Event;
+    globals.MouseEvent = dom.window.MouseEvent;
+    globals.MutationObserver = dom.window.MutationObserver;
+    globals.IS_REACT_ACT_ENVIRONMENT = true;
 
-    await click(PRESET_TOGGLE);
-    expect(saves.at(-1)).toMatchObject({
-      expectedRevision: 4,
-      disabledTerminalShellProfileIds: ['bash'],
-      terminalPresets: [{ ...PRESET, enabled: false }],
-    });
-    expect(checked(PRESET_TOGGLE)).toBe('false');
-  } finally {
-    await settle(() => root.unmount());
-    for (const [name, descriptor] of before)
-      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-      else Reflect.deleteProperty(globalThis, name);
-    window.close();
-    unmock();
+    const cleanupGlobals = (): void => {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete globals[key];
+        else globals[key] = value;
+      }
+      dom.window.close();
+    };
+
+    try {
+      const container = dom.window.document.querySelector('main');
+      if (!container) throw new Error('expected test container');
+      const root = loaded.createRoot(container);
+
+      const flush = async (): Promise<void> => {
+        await loaded.act(async () => {
+          for (let i = 0; i < 10; i += 1) await Promise.resolve();
+        });
+      };
+
+      loaded.act(() => {
+        root.render(loaded.createElement(loaded.TerminalTab));
+      });
+      await flush();
+
+      return {
+        container,
+        flush,
+        click: async (element: Element): Promise<void> => {
+          loaded.act(() => {
+            element.dispatchEvent(
+              new dom.window.MouseEvent('click', {
+                bubbles: true,
+                cancelable: true,
+              }),
+            );
+          });
+          await flush();
+        },
+        unmount: (): void => {
+          try {
+            loaded.act(() => {
+              root.unmount();
+            });
+          } finally {
+            cleanupGlobals();
+          }
+        },
+      };
+    } catch (error) {
+      cleanupGlobals();
+      throw error;
+    }
   }
-}, 30_000);
+
+  function unavailableSaveRejection(): Error {
+    const rejection = loaded.toIpcRejection(
+      IPC_CHANNELS.terminalUpdateSettings,
+      loaded.canopyUnavailableError(undefined, {
+        kind: 'same_idempotency_key',
+      }),
+    );
+    try {
+      loaded.preload.restoreIpcAppError(
+        new Error(
+          formatIpcLegacyError(
+            IPC_CHANNELS.terminalUpdateSettings,
+            `${rejection.name}: ${rejection.message}`,
+          ),
+        ),
+      );
+    } catch (restored) {
+      if (restored instanceof Error) return restored;
+      throw new Error('expected restored Error');
+    }
+    throw new Error('expected restoreIpcAppError to throw');
+  }
+
+  it('does not leak a refused preset removal into a subsequent shell toggle save', async () => {
+    const refused = unavailableSaveRejection();
+    const updateSettings = jest.fn<Promise<unknown>, [UpdateSettingsRequest]>();
+    updateSettings
+      .mockRejectedValueOnce(refused)
+      .mockImplementationOnce((req) =>
+        Promise.resolve({
+          ok: true,
+          settings: {
+            revision: req.expectedRevision + 1,
+            disabledTerminalShellProfileIds:
+              req.disabledTerminalShellProfileIds,
+            terminalPresets: req.terminalPresets,
+          },
+        }),
+      );
+
+    const mounted = await mountTerminalTab(updateSettings);
+    try {
+      const removeButton = mounted.container.querySelector(
+        'button[aria-label="Remove Dev server"]',
+      );
+      if (!removeButton) throw new Error('expected preset remove button');
+      await mounted.click(removeButton);
+
+      expect(updateSettings).toHaveBeenCalledTimes(1);
+      expect(updateSettings.mock.calls[0]?.[0]).toMatchObject({
+        expectedRevision: 3,
+        disabledTerminalShellProfileIds: [],
+        terminalPresets: [],
+      });
+      // Preset stays visible and the refusal banner renders in the presets section.
+      expect(
+        mounted.container.querySelector(
+          '[data-testid="terminal-preset-preset-dev"]',
+        ),
+      ).not.toBeNull();
+      expect(
+        mounted.container.querySelector(
+          '[data-testid="terminal-settings-presets"] [role="alert"]',
+        ),
+      ).not.toBeNull();
+
+      // After recovery, toggling an unrelated shell must not carry the refused deletion.
+      const bashToggle = mounted.container.querySelector(
+        '[data-testid="terminal-shell-toggle-bash"]',
+      );
+      if (!bashToggle) throw new Error('expected bash shell toggle');
+      await mounted.click(bashToggle);
+
+      expect(updateSettings).toHaveBeenCalledTimes(2);
+      expect(updateSettings.mock.calls[1]?.[0]).toMatchObject({
+        expectedRevision: 3,
+        disabledTerminalShellProfileIds: ['bash'],
+        terminalPresets: [INITIAL_PRESET],
+      });
+      expect(
+        mounted.container.querySelector(
+          '[data-testid="terminal-preset-preset-dev"]',
+        ),
+      ).not.toBeNull();
+      expect(bashToggle.getAttribute('aria-checked')).toBe('false');
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it('does not leak a refused preset toggle or shell toggle into a subsequent unrelated save', async () => {
+    const refused = unavailableSaveRejection();
+    const updateSettings = jest.fn<Promise<unknown>, [UpdateSettingsRequest]>();
+    updateSettings
+      // 1. Refused preset toggle (daemon unavailable)
+      .mockRejectedValueOnce(refused)
+      // 2. Subsequent shell toggle succeeds -> must keep preset enabled: true
+      .mockImplementationOnce((req) =>
+        Promise.resolve({
+          ok: true,
+          settings: {
+            revision: req.expectedRevision + 1,
+            disabledTerminalShellProfileIds:
+              req.disabledTerminalShellProfileIds,
+            terminalPresets: req.terminalPresets,
+          },
+        }),
+      )
+      // 3. Refused shell toggle (non-conflict failure)
+      .mockResolvedValueOnce({
+        ok: false,
+        error: { code: 'validation', message: 'Invalid shell configuration' },
+      })
+      // 4. Subsequent preset toggle succeeds -> must keep bash disabled
+      .mockImplementationOnce((req) =>
+        Promise.resolve({
+          ok: true,
+          settings: {
+            revision: req.expectedRevision + 1,
+            disabledTerminalShellProfileIds:
+              req.disabledTerminalShellProfileIds,
+            terminalPresets: req.terminalPresets,
+          },
+        }),
+      );
+
+    const mounted = await mountTerminalTab(updateSettings);
+    try {
+      const presetToggle = mounted.container.querySelector(
+        '[data-testid="terminal-preset-toggle-preset-dev"]',
+      );
+      const bashToggle = mounted.container.querySelector(
+        '[data-testid="terminal-shell-toggle-bash"]',
+      );
+      if (!presetToggle || !bashToggle) {
+        throw new Error('expected preset and bash toggles');
+      }
+      expect(presetToggle.getAttribute('aria-checked')).toBe('true');
+      expect(bashToggle.getAttribute('aria-checked')).toBe('true');
+
+      await mounted.click(presetToggle);
+      expect(presetToggle.getAttribute('aria-checked')).toBe('true');
+
+      await mounted.click(bashToggle);
+      expect(updateSettings.mock.calls[1]?.[0]).toMatchObject({
+        expectedRevision: 3,
+        disabledTerminalShellProfileIds: ['bash'],
+        terminalPresets: [{ ...INITIAL_PRESET, enabled: true }],
+      });
+      expect(bashToggle.getAttribute('aria-checked')).toBe('false');
+
+      // Re-enabling bash fails with a non-conflict response -> stays disabled.
+      await mounted.click(bashToggle);
+      expect(bashToggle.getAttribute('aria-checked')).toBe('false');
+
+      // Unrelated preset toggle must not carry the refused shell re-enable.
+      await mounted.click(presetToggle);
+      expect(updateSettings.mock.calls[3]?.[0]).toMatchObject({
+        expectedRevision: 4,
+        disabledTerminalShellProfileIds: ['bash'],
+        terminalPresets: [{ ...INITIAL_PRESET, enabled: false }],
+      });
+      expect(presetToggle.getAttribute('aria-checked')).toBe('false');
+      expect(bashToggle.getAttribute('aria-checked')).toBe('false');
+    } finally {
+      mounted.unmount();
+    }
+  });
+});
 
 registerDaemonEnvironmentConfigRouteGolden();
 registerDaemonScriptActionsRouteGolden();
-registerDaemonClaudeTerminalLaunchRouteGolden();
-registerTerminalPromptOriginDaemonSuite();

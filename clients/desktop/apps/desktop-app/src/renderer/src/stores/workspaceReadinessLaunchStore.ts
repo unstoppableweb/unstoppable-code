@@ -32,7 +32,10 @@ function writeLaunches(records: LaunchedReadinessFixes): void {
       WORKSPACE_READINESS_LAUNCHES_STORAGE_KEY,
       serializeLaunchedReadinessFixes(records),
     );
-  } catch {}
+  } catch {
+    // Storage full or unavailable: the link still holds for this session, but
+    // cannot survive a restart.
+  }
 }
 
 type KeySet = Readonly<Record<string, true>>;
@@ -50,13 +53,25 @@ function withKey(source: KeySet, key: string, present: boolean): KeySet {
 }
 
 interface WorkspaceReadinessLaunchState {
+  /**
+   * Launched readiness fixes by scoped launch key, persisted in
+   * `localStorage` so Home, the Overview and workspace settings keep linking
+   * to the launched chat across remounts, reloads and restarts.
+   */
   readonly records: LaunchedReadinessFixes;
+  /** Launches whose first send has not settled; this session only. */
   readonly pendingSendKeys: KeySet;
+  /** Launches whose first send failed; this session only. */
   readonly failedSendKeys: KeySet;
   readonly recordLaunch: (record: LaunchedReadinessFix) => void;
+  /**
+   * Removes each given record only while the stored record is still that
+   * same launch, so stale evidence cannot delete a newer launch. Idempotent.
+   */
   readonly removeLaunches: (records: readonly LaunchedReadinessFix[]) => void;
   readonly setSendPending: (key: string, pending: boolean) => void;
   readonly setSendFailed: (key: string, failed: boolean) => void;
+  /** Re-reads persisted records, replacing the in-memory set. */
   readonly hydrate: () => void;
 }
 
@@ -115,6 +130,10 @@ export const useWorkspaceReadinessLaunchStore =
       set((state) => ({ records: readLaunches(state.records) })),
   }));
 
+/**
+ * Call when an audit of one target begins; pass the result to
+ * {@link pruneResolvedWorkspaceReadinessLaunches} when it succeeds.
+ */
 export function snapshotWorkspaceReadinessLaunches(
   workspaceId: string,
   baseWorktreeId: string | undefined,
@@ -128,6 +147,11 @@ export function snapshotWorkspaceReadinessLaunches(
   );
 }
 
+/**
+ * Clears snapshot records whose issue a successful, complete audit of the
+ * same target no longer reports. Callers must already have rejected stale
+ * or superseded audit responses.
+ */
 export function pruneResolvedWorkspaceReadinessLaunches(
   snapshot: readonly LaunchedReadinessFix[],
   reportedIssues: readonly WorkspaceReadinessIssue[],
@@ -140,6 +164,7 @@ export function pruneResolvedWorkspaceReadinessLaunches(
   }
 }
 
+/** The retained launch for one issue on one audit target, if any. */
 export function selectWorkspaceReadinessLaunch(
   state: Pick<WorkspaceReadinessLaunchState, 'records'>,
   workspaceId: string,

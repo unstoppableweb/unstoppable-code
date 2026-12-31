@@ -10,27 +10,47 @@ import {
   type PipelineReferenceToken,
 } from '../../lib/invocation-tokens';
 
+/**
+ * Pipelines an automation share carries, and how the automation's prompt and
+ * stored dependency list pick them. Pure: the host lists its pipelines, this
+ * decides which travel; the package analyzer runs the same decision inside
+ * its prompt scan, so both always agree.
+ */
+
+/** Reserved key of a `worktree_pipeline` action's own pipeline. */
 export const AUTOMATION_ACTION_PIPELINE_KEY = 'action';
 
 export type AutomationPipelineSource = 'user' | 'project';
 
+/** One pipeline an automation prompt or dependency list may name. */
 export interface AutomationPipelineInventoryEntry {
+  /** Portable key, from {@link automationPipelineKey}. */
   key: string;
+  /** The store's id: a UUID for user pipelines, path-derived for project ones. */
   pipelineId: string;
   name: string;
   source: AutomationPipelineSource;
+  /** Absolute path of the pipeline YAML. */
   path: string;
+  /** The pipeline has its own installed capability package. */
   hasInstalledPackage: boolean;
 }
 
+/** A structured dependency: the stored list, or a manual add. Always required. */
 export interface AutomationPipelineRequest {
   pipelineId: string;
   source: AutomationPipelineSource;
 }
 
 export interface ResolvedAutomationPipeline extends AutomationPipelineInventoryEntry {
+  /**
+   * Named by a structured request or by UUID in the prompt. A pipeline found
+   * only by an exact name match is optional: a suggestion the author opts in.
+   */
   required: boolean;
+  /** Packaged: required, or optional with its key in the selections. */
   selected: boolean;
+  /** Every UUID occurrence in the prompt, in order. Names are never spans. */
   promptSpans: PipelinePackagePromptSpan[];
 }
 
@@ -40,19 +60,27 @@ export type AutomationPipelineReferenceBlocker = Omit<
 >;
 
 export interface AutomationPipelineReferenceResolution {
+  /** Every pipeline resolved, selected or not, in key order. */
   pipelines: ResolvedAutomationPipeline[];
   blockers: PipelinePackageAnalysisBlocker[];
+  /** Pipeline-reference dismissals that matched an ambiguous reference. */
   dismissedReferences: PipelinePackageReferenceDismissal[];
 }
 
 export interface ResolveAutomationPipelineReferencesInput {
+  /**
+   * The canonical prompt (`canonicalizeSharedAutomationPrompt`), untrimmed:
+   * span offsets index into exactly this string.
+   */
   promptText?: string;
   inventory: readonly AutomationPipelineInventoryEntry[];
   requests?: readonly AutomationPipelineRequest[];
+  /** Keys of optional (name-matched) pipelines the author selected. */
   selections?: readonly string[];
   dismissedReferences?: readonly PipelinePackageReferenceDismissal[];
 }
 
+/** Where a prompt-found blocker happened, for the analyzer's occurrences. */
 export interface AutomationPipelineReferenceLocation {
   jobId: string;
   stepId: string;
@@ -69,6 +97,12 @@ export function fileAssetResourceId(
   return `file-asset-${pipelineKey}-${assetId}`;
 }
 
+/**
+ * The portable key a pipeline travels under: the author's id for a user
+ * pipeline, and `project-<slug>` for a project pipeline, where the slug is
+ * the file stem lower-cased with every run of other characters turned into
+ * one `-`. The prefix keeps a stem from colliding with the reserved `action`.
+ */
 export function automationPipelineKey(input: {
   source: AutomationPipelineSource;
   pipelineId: string;
@@ -89,6 +123,7 @@ function pipelineIdentity(entry: {
   source: AutomationPipelineSource;
   pipelineId: string;
 }): string {
+  // Local ids are lower-case UUIDs; a prompt may spell one in upper case.
   return `${entry.source}\0${entry.source === 'user' ? entry.pipelineId.toLowerCase() : entry.pipelineId}`;
 }
 
@@ -96,11 +131,18 @@ export type PipelineReferenceDecision =
   | {
       kind: 'resolved';
       target: AutomationPipelineInventoryEntry;
+      /** A UUID match is required; an exact name match is optional. */
       required: boolean;
     }
   | { kind: 'ambiguous'; candidates: AutomationPipelineInventoryEntry[] }
   | { kind: 'ignored'; dismissed: boolean };
 
+/**
+ * Classify one prompt token against the pipeline inventory, mirroring
+ * `classifyInvocation`. Prompts are free text, so a token that matches
+ * nothing is ignored, never a blocker. A token whose candidates include a
+ * requested pipeline is covered by the request and ignored here.
+ */
 export function classifyPipelineReference(
   token: PipelineReferenceToken,
   inventory: readonly AutomationPipelineInventoryEntry[],
@@ -149,6 +191,7 @@ interface MutableResolvedPipeline {
 }
 
 export interface AutomationPipelineReferenceCollector {
+  /** Scan one prompt; spans index into `text`. */
   addPromptText(
     text: string,
     location?: AutomationPipelineReferenceLocation,
@@ -160,6 +203,11 @@ export interface AutomationPipelineReferenceCollector {
   };
 }
 
+/**
+ * The accumulating form of {@link resolveAutomationPipelineReferences}, used
+ * by the analyzer's prompt loop. Requests are applied first, so they win over
+ * detection: a requested pipeline is required however the prompt names it.
+ */
 export function createAutomationPipelineReferenceCollector(
   input: Omit<ResolveAutomationPipelineReferencesInput, 'promptText'>,
 ): AutomationPipelineReferenceCollector {
@@ -298,6 +346,12 @@ export function createAutomationPipelineReferenceCollector(
   };
 }
 
+/**
+ * Decide which pipelines an automation share carries. Run it before building
+ * portable resources: read the YAML of every returned pipeline, package the
+ * `selected` ones, and pass the same input to the analyzer, which repeats
+ * this decision in its prompt scan and owns the reported blockers.
+ */
 export function resolveAutomationPipelineReferences(
   input: ResolveAutomationPipelineReferencesInput,
   location?: AutomationPipelineReferenceLocation,

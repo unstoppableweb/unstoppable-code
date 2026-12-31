@@ -14,6 +14,7 @@ import { FEED_ITEM_TYPES } from '@canopy/protocol';
 import type { OrganizationMember } from '@canopy/protocol/settings/organization';
 import { useSettingsPrivacy } from '../host';
 
+/** Friendly labels for the activity-type filter chips. */
 const FEED_TYPE_LABELS: Record<FeedItemType, string> = {
   pr_opened: 'PR opened',
   pr_merged: 'PR merged',
@@ -31,16 +32,24 @@ const FEED_TYPE_LABELS: Record<FeedItemType, string> = {
 export interface TeamFeedToolbarProps {
   readonly searchInput: string;
   readonly onSearchChange: (value: string) => void;
+  /** Members the member filter offers; empty hides the filter. */
   readonly members: readonly OrganizationMember[];
+  /** The filtered member's id, or `''` for everyone. */
   readonly selectedMember: string;
   readonly onMemberChange: (memberId: string) => void;
   readonly selectedTypes: ReadonlySet<FeedItemType>;
   readonly onToggleType: (type: FeedItemType) => void;
   readonly hasActiveFilters: boolean;
   readonly onClearFilters: () => void;
+  /** Drawn first: the section's page-header actions. */
   readonly children?: ReactNode;
 }
 
+/**
+ * The Timeline's toolbar: search, the member filter and the activity-type
+ * chips. Kept apart from `TeamFeedSection` so the route's loading body draws
+ * the same toolbar without loading the section.
+ */
 export function TeamFeedToolbar({
   searchInput,
   onSearchChange,

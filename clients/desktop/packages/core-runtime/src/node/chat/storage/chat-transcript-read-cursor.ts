@@ -8,6 +8,7 @@ export const CHAT_TRANSCRIPT_READ_CURSOR_MAX_LENGTH = 2048;
 
 export type ChatTranscriptReadCursorKind = 'stream' | 'blocks';
 
+/** The host identity which must remain fixed while a paged read continues. */
 export interface ChatTranscriptReadCursorContext {
   projectId: string;
   worktreeId: string;
@@ -109,6 +110,7 @@ function sameTranscriptTarget(
   );
 }
 
+/** Encode a bounded, versioned cursor with its complete storage identity. */
 export function encodeChatTranscriptReadCursor(
   context: ChatTranscriptReadCursorContext,
   values: ChatTranscriptReadCursorValues,
@@ -137,6 +139,8 @@ export function encodeChatTranscriptReadCursor(
   return encoded;
 }
 
+/** Decode and bind a cursor to its use site. Every malformed or stale cursor
+ * fails with the contract's operation-specific error. */
 export function decodeChatTranscriptReadCursor(
   token: string,
   kind: ChatTranscriptReadCursorKind,

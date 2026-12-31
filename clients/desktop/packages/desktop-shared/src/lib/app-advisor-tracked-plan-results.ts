@@ -7,6 +7,12 @@ import type {
 } from '../types';
 import type { PlanCommentThread } from '../types/plan-diagrams';
 
+/**
+ * App Advisor's tracked-plan read results, shared by the renderer dispatcher
+ * and Electron main (CAN-5998) so a moved read answers exactly as the
+ * renderer did. Callers load the plans; these functions shape the answer.
+ */
+
 export interface TrackedPlanResult {
   ok: boolean;
   result?: AppAdvisorJson;
@@ -27,6 +33,11 @@ export function trackedPlanNotFound(planId: string): TrackedPlanResult {
   };
 }
 
+/**
+ * App Advisor's answer for a task on another computer (CAN-7777): its plans
+ * are read-only here, from that computer, and its plan actions don't reach
+ * them yet (CAN-9270).
+ */
 export const PAIRED_TRACKED_PLAN_REFUSAL: AppAdvisorActionError = {
   code: 'surface_unavailable',
   message:

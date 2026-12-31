@@ -6,6 +6,16 @@ import {
 import { PipelineExecutionDetailModal } from './PipelineExecutionDetailModal';
 import type { PipelineExecutionDetailRevealTarget } from './details/pipelineDetailTypes';
 
+/**
+ * The single app-level host for pipeline runs without a usable workspace
+ * owner (see `stores/pipelineCompatDetailStore.ts`). Every owned run opens in
+ * its `pipeline-execution` panel instead; archived runs keep
+ * `ArchivedContainerView`'s own host.
+ *
+ * The detail's lease is ownerless (`detailOwner={null}`), and it owns its own
+ * action controller, so report and follow-up dialogs open over the modal
+ * rather than closing it.
+ */
 export function PipelineExecutionCompatHost(): JSX.Element | null {
   const request = usePipelineCompatDetailStore((state) => state.request);
   const revealTarget = useMemo<PipelineExecutionDetailRevealTarget | undefined>(

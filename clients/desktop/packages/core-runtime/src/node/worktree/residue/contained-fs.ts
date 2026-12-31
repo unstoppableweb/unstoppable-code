@@ -43,14 +43,34 @@ export interface ReadBudget {
   entryLimit: number;
   markerBytes: number;
 }
+/** Aggregate bytes one report may read from owner markers. */
 const MARKER_BYTE_BUDGET = 32 * 1024 * 1024;
 
+/*
+ * Windows (CAN-9905). Node cannot open a Windows directory handle, so every
+ * Windows listing, presence probe and marker read goes through the host's
+ * asynchronous handle-confined calls (the owned-child addon's
+ * `listConfinedDirectory` and `readConfinedFileAsync`, run on a libuv pool
+ * thread). They open the trusted data root, check its final path, then open
+ * every component below it relative to its parent's handle on the root's
+ * volume and refuse every reparse point; file reads also require a single-link
+ * file whose identity is unchanged across the read, so neither a swapped
+ * junction nor a hard link to an outside file can leak a name or a byte.
+ * No Windows path reaches `lstat`, `realpath`, `opendir` or `open` here, and
+ * there is no pathname fallback: a missing port refuses the whole report.
+ */
+
+/** The addon's own bound on one listing. */
 const WIN32_CONFINED_MAX_ENTRIES = 65_536;
+/** The NT path limit, in UTF-16 units, as the addon bounds a request. */
 const WIN32_CONFINED_PATH_MAX_CHARS = 32_767;
+/** The longest device prefix the addon adds: `\\?\UNC\` less `\\`. */
 const WIN32_CONFINED_PREFIX_CHARS = 6;
 const WIN32_CONFINED_MAX_NAME_CHARS = 255;
 // eslint-disable-next-line no-control-regex -- control characters are refused
 const WIN32_CONFINED_NAME_FORBIDDEN = /[\u0000-\u001f\\/:*?"<>|]/;
+// The base before any extension, less trailing spaces; ASCII case only, as the
+// addon folds it.
 const WIN32_CONFINED_RESERVED_NAME =
   /^(?:CON|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$) *(?:\.|$)/i;
 
@@ -76,6 +96,10 @@ export type ResidueConfinedRead =
   | W5ConfinedFileRead
   | { readonly state: 'unavailable' };
 
+/**
+ * The host's asynchronous handle-confined Windows calls; structurally the
+ * owned-child addon's `WindowsConfinedFs` (`@canopy/core-platform`).
+ */
 export interface ResidueConfinedFs {
   readonly available: boolean;
   listDirectory(
@@ -89,6 +113,7 @@ export interface ResidueConfinedFs {
     maxBytes: number,
   ): Promise<ResidueConfinedRead>;
 }
+/** Loads the host's calls on first use; null where they are unavailable. */
 export type ResidueConfinedFsSource = () => ResidueConfinedFs | null;
 
 export function checkBudget(budget: ReadBudget): void {
@@ -100,7 +125,12 @@ export interface DiskEntry {
   path: string;
   rawPath: Buffer;
   kind: 'directory' | 'file' | 'symlink' | 'other';
+  /** What a changed entry changes; compared between the two owner captures. */
   identity: string;
+  /**
+   * Last modification, when the host reports it. Windows confined listings do
+   * not, so a Windows entry is never old enough to classify as an orphan.
+   */
   mtimeMs: number | undefined;
 }
 export interface Listing {
@@ -138,6 +168,13 @@ function isValidWindowsPath(value: string): boolean {
   return win32.resolve(stripped) === stripped;
 }
 
+/**
+ * One component the Windows confined addon accepts (confined_read_win.c
+ * `cr_valid_name`): any Win32 name, Unicode and spaces included, of 1-255
+ * UTF-16 units, without a control character, `\`, `/`, `:` (streams),
+ * wildcard syntax, a trailing dot or space (so never `.` or `..`) or a
+ * reserved device name such as `CON` or `nul.txt`.
+ */
 function isConfinedWindowsName(part: string): boolean {
   return (
     part.length > 0 &&
@@ -149,6 +186,7 @@ function isConfinedWindowsName(part: string): boolean {
   );
 }
 
+/** Platform-aware canonical path equality: exact on POSIX, case-insensitive on Windows. */
 function sameResiduePath(
   a: string,
   b: string,
@@ -162,6 +200,10 @@ function sameResiduePath(
   );
 }
 
+/**
+ * Normalizes a persisted host path (which may use forward slashes on Windows)
+ * for comparison against a canonical residue path on the same platform.
+ */
 export function samePersistedResiduePath(
   persisted: string,
   canonical: string,
@@ -174,11 +216,13 @@ export function samePersistedResiduePath(
   return sameResiduePath(normalized, canonical, 'win32');
 }
 
+/** A Windows request: the data root and every relative component below it. */
 interface ConfinedTarget {
   readonly root: string;
   readonly components: readonly string[];
 }
 
+/** The refusal a non-success confined state maps to. */
 function confinedRefusal(
   state: Exclude<
     ResidueConfinedListing['state'] | ResidueConfinedRead['state'],
@@ -203,6 +247,7 @@ function confinedRefusal(
   }
 }
 
+/** Only read and incremental enumerate ports; no write-capable API is imported. */
 export class ContainedResidueFs {
   private rootIdentity: BigIntStats | undefined;
   readonly observations = new Map<string, string>();
@@ -226,11 +271,18 @@ export class ContainedResidueFs {
       : Buffer.concat([rawDir, Buffer.from(`/${child}`)]);
   }
 
+  /** The Windows port; its absence refuses rather than reading by path. */
   private port(): ResidueConfinedFs {
     if (!this.confined?.available) throw new ResidueReadError('unsafe');
     return this.confined;
   }
 
+  /**
+   * Splits `path` below the data root into that root and all relative
+   * components, validated against the addon's Win32 name and NT path-length
+   * bounds. Every component is walked from the data root through relative
+   * handle opens without splitting onto a deeper root.
+   */
   private confinedTarget(path: string): ConfinedTarget {
     if (!isValidWindowsPath(this.root) || !isValidWindowsPath(path))
       throw new ResidueReadError('unsafe');
@@ -262,6 +314,7 @@ export class ContainedResidueFs {
     if (this.platform === 'win32') {
       const target = this.confinedTarget(path);
       if (target.components.length === 0) throw new ResidueReadError('unsafe');
+      // A zero-byte read opens the name confined and reads nothing past it.
       const result = await this.port().readFile(
         target.root,
         target.components,
@@ -269,6 +322,7 @@ export class ContainedResidueFs {
       );
       if (result.state === 'present' || result.state === 'too-large')
         return true;
+      // A directory by that name is present, as POSIX lstat reports it.
       if (result.state === 'unreadable' && result.reason === 'not-file')
         return true;
       throw confinedRefusal(
@@ -290,9 +344,11 @@ export class ContainedResidueFs {
     );
   }
 
+  /** Refuses unless `path` is a directory reached without any link. */
   async anchor(path: string): Promise<void> {
     if (this.platform === 'win32') {
       const target = this.confinedTarget(path);
+      // A zero-entry listing walks the same confined handles as a full one.
       const result = await this.port().listDirectory(
         target.root,
         target.components,
@@ -382,8 +438,13 @@ export class ContainedResidueFs {
       acquired = true;
       try {
         const identity = await handle.stat({ bigint: true });
+        // Darwin cannot opendir /dev/fd. A swap restored during pathname listing
+        // can evade this before/after identity check: wrong names only, no content.
+        // Marker reads independently use whole-path no-follow opens.
         const listingPath =
           this.platform === 'linux' ? `/proc/self/fd/${handle.fd}` : path;
+        // opendir accepts string encodings, unlike readdir's buffer overload.
+        // latin1 maps each raw filename byte reversibly to one code unit.
         const dir = await opendir(listingPath, {
           encoding: 'latin1',
           bufferSize: 32,
@@ -469,6 +530,10 @@ export class ContainedResidueFs {
     }
   }
 
+  /**
+   * One confined listing of the directory's own handle: names come from the
+   * handle the addon walked to, never from a pathname re-resolved later.
+   */
   private async listWindows(
     path: string,
     budget: ReadBudget,
@@ -502,6 +567,8 @@ export class ContainedResidueFs {
         );
       budget.entries += result.entries.length;
       const entries: DiskEntry[] = [];
+      // NTFS is case-insensitive by default; two names one folding apart are
+      // aliases a case-sensitive directory can hold.
       const seen = new Set<string>();
       let aliases = false;
       for (const entry of result.entries) {
@@ -518,6 +585,7 @@ export class ContainedResidueFs {
           rawPath: Buffer.from(child, 'utf8'),
           identity: `${entry.kind}:${entry.size}`,
           mtimeMs: undefined,
+          // A reparse point (symlink, junction, mount point) is never followed.
           kind:
             entry.kind === 'reparse'
               ? 'symlink'
@@ -616,6 +684,7 @@ export class ContainedResidueFs {
           checkBudget(budget);
           const left = MARKER_BYTE_BUDGET - budget.markerBytes;
           if (left <= 0) throw new ResidueReadError('partial', 'marker-budget');
+          // One byte past either limit is enough to detect the overrun.
           const chunk = Buffer.alloc(
             Math.min(65536, maxBytes - total + 1, left + 1),
           );
@@ -655,6 +724,7 @@ export class ContainedResidueFs {
     }
   }
 
+  /** One confined asynchronous read, bounded by the marker and byte budgets. */
   private async readWindows(
     path: string,
     maxBytes: number,
@@ -679,6 +749,7 @@ export class ContainedResidueFs {
         if (length > left)
           throw new ResidueReadError('partial', 'marker-budget');
         budget.markerBytes += length;
+        // The content hash is the identity; a confined read has no other.
         this.observations.set(path, `win32:${length}`);
         return Buffer.from(
           result.bytes.buffer,

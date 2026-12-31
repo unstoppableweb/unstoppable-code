@@ -23,7 +23,17 @@ import type {
 
 export interface BotProposalCardProps {
   readonly model: BotProposalCardModel;
+  /**
+   * The person's answer. Omit where the host can't answer (a viewer of
+   * another computer's chat): the card then shows the proposal and its
+   * state as read-only text, without buttons.
+   */
   readonly onAnswer?: (answer: 'accept' | 'always_allow' | 'decline') => void;
+  /**
+   * The person's Undo on a change applied without asking (CAN-9953), or Open
+   * settings on a Bot created that way. Omit
+   * where the host can't undo; the line then shows no button.
+   */
   readonly onUndo?: () => void;
   readonly testId?: string;
 }
@@ -34,6 +44,7 @@ const MESSAGE_TONE: Record<BotProposalCardModel['intent'], string> = {
   positive: 'fg-success',
 };
 
+/** The small icon button that opens long text in full (CAN-8925). */
 function PreviewButton({
   preview,
   onOpen,
@@ -50,6 +61,7 @@ function PreviewButton({
         size="compact"
         iconOnly
         aria-label={preview.buttonLabel}
+        // Inside a one-line row, so the 28px target doesn't make it taller.
         className="-my-1.5"
         data-testid={testId}
         onClick={(): void => onOpen(preview)}
@@ -60,6 +72,7 @@ function PreviewButton({
   );
 }
 
+/** One plain line, truncated, with its preview button when text is cut. */
 function PreviewLine({
   value,
   preview,
@@ -83,6 +96,13 @@ function PreviewLine({
   );
 }
 
+/**
+ * A Bot proposal in the chat that made it (CAN-8133): what would be created
+ * or changed, in plain words, and the person's answer. Compact like the
+ * inline work cards (CAN-8925): long text is one plain line with a preview
+ * button, and a change applied without asking is one line. Pure display;
+ * the host reads the proposal and sends the answer.
+ */
 export function BotProposalCard({
   model,
   onAnswer,
@@ -94,6 +114,7 @@ export function BotProposalCard({
   const dialog =
     open === null ? null : (
       <DialogModal
+        // The title names the Bot, which is user-authored.
         title={<span className={REPLAY_MASK_CLASS}>{model.title}</span>}
         subtitle={open.buttonLabel}
         onClose={(): void => setOpen(null)}
@@ -153,7 +174,9 @@ export function BotProposalCard({
             <Button
               variant="link"
               className="flex-shrink-0"
+              // Beside the button, masked: the label can name the Bot.
               aria-labelledby={undoLabelId}
+              // Not `disabled`: keyboard focus stays on it while it works.
               aria-disabled={model.undo.busy}
               aria-busy={model.undo.busy}
               data-testid={`${testId}-undo`}
@@ -178,9 +201,11 @@ export function BotProposalCard({
   const { undo } = model;
   const actions =
     undo !== null && onUndo !== undefined ? (
+      // CAN-9969: a closed card takes back the part that was saved.
       <NoticeButton
         variant="secondary"
         aria-label={undo.accessibleLabel}
+        // As in the line above: keyboard focus stays on it while it works.
         aria-disabled={undo.busy}
         aria-busy={undo.busy}
         data-testid={`${testId}-undo`}
@@ -239,6 +264,7 @@ export function BotProposalCard({
               {model.rows.map((row, index) => (
                 <Fact key={row.label} label={row.label}>
                   {row.command === true ? (
+                    // CAN-9816: a command the person approves is shown whole.
                     <CodeBlock
                       variant="approval-preview"
                       size="xs"
@@ -261,6 +287,7 @@ export function BotProposalCard({
               ))}
             </FactList>
           ) : null}
+          {/* Always mounted, so a state change is announced. */}
           <p
             role="status"
             className={`text-xs empty:hidden ${MESSAGE_TONE[model.intent]}`}
@@ -269,6 +296,7 @@ export function BotProposalCard({
             {model.message}
           </p>
           {actions !== null && model.alwaysAllowHint !== null ? (
+            // Always visible: it is what Always allow consents to.
             <p
               className="text-xs fg-secondary"
               data-testid={`${testId}-always-allow-hint`}

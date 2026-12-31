@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { z } from 'zod';
-import type { McpServer } from '@agentclientprotocol/sdk/unstable';
+import type { McpServer } from '@agentclientprotocol/sdk';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { McpToolCallTranslation } from '@canopy/execution-engine/node/codex-runtime/mcp-tool-call-transform';
 import { prepareAntigravityCapabilities } from '@canopy/desktop-shared/node/antigravity/capabilities';
@@ -54,17 +54,34 @@ const definitionSchema = z.object({
   tools: z.unknown().optional(),
 });
 
+/** One selected MCP server, as the capability snapshot records it. */
 export interface AntigravitySelectedMcp {
   name: string;
   transport: 'http' | 'stdio';
+  /** Catalog identity keys, or a digest of the non-secret definition. */
   identity: string;
+  /**
+   * The ACP definition the native runtime received, for tool discovery. For
+   * stdio it is always this turn's broker launcher, never the raw command, so
+   * discovery runs inside the broker's process-tree ownership.
+   */
   server: McpServer;
+  /**
+   * Starts a read of the route's full upstream declarations. Call it before
+   * listing the route; the returned function gives the catalog that listing
+   * completed, or undefined while that is not known.
+   */
   listedTools?: () => () => readonly Tool[] | undefined;
 }
 
+/** The snapshot inputs this resolution owns (CAP-09). */
 export interface AntigravityExtensionSnapshot {
   selections: EffectiveCapabilitySelections;
   content: Omit<EffectiveCapabilityContent, 'files'>;
+  /**
+   * Hashes the delivered private copies. Called by the snapshot capture,
+   * beside the native turn, while this resolution still owns the root.
+   */
   files(signal: AbortSignal): Promise<Record<string, string>>;
   selectedMcp: AntigravitySelectedMcp[];
   omitted: EffectiveCapabilityOmission[];
@@ -80,6 +97,13 @@ export interface AntigravityExtensions {
   close(): Promise<void>;
 }
 
+/**
+ * Recorded on every snapshot. The snapshot covers host-selected capabilities
+ * only: the native runtime can still discover repository customizations
+ * (skills, hooks, MCP, plugins) outside host selection, which is the open
+ * CAP-02 isolation blocker. A reader must never treat this record as a
+ * selected-only guarantee.
+ */
 const UNLOADED_FACETS: readonly EffectiveCapabilityOmission[] = [
   {
     subject: 'native repository discovery',
@@ -109,6 +133,7 @@ function mcpIdentity(
 ): string {
   if (identities && identities.length > 0)
     return identities.map(mcpCapabilityIdentityKey).sort().join('\n');
+  // Never the URL (an ephemeral route) or environment values (credentials).
   return effectiveCapabilityDigest({
     type: definition.type ?? 'stdio',
     command: definition.command,
@@ -126,12 +151,14 @@ async function deliveredFiles(
     return await capabilityFiles([root], signal, 'Antigravity');
   } catch (error) {
     signal.throwIfAborted();
+    // No selection materializes no private root.
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT')
       return {};
     throw error;
   }
 }
 
+/** Owns one turn's selected connections. No upstream endpoint or credential reaches ACP. */
 export async function openAntigravityExtensions(input: {
   sessionKey: string;
   options: AgentSessionOptions;
@@ -140,8 +167,22 @@ export async function openAntigravityExtensions(input: {
   planMode: boolean;
   stopTurn: () => void;
   ownsSessionResources: () => boolean;
+  /**
+   * A ceiling read on every selected tool call, before and after approval.
+   * False denies the call before any remembered rule or Full Access applies.
+   */
   toolCallAllowed?: () => boolean;
+  /**
+   * Workflow steps whose preset can never call a selected MCP tool do not load
+   * the servers: nothing is handed to the native runtime, no stdio worker
+   * starts and nothing is listed. Defaults to loading them, as chats do.
+   */
   includeMcp?: boolean;
+  /**
+   * Whether a selected server Antigravity cannot load (SSE-only) is skipped
+   * with a notice, as chats do, or fails the open. An unattended step must not
+   * run without a server it selected.
+   */
   skipUnsupportedMcp?: boolean;
 }): Promise<AntigravityExtensions> {
   const { options } = input;
@@ -178,6 +219,7 @@ export async function openAntigravityExtensions(input: {
       !available()
     )
       return false;
+    // The wrapper accepts arbitrary arguments. Approve the underlying tool's input.
     const checked = await schemas.check(server, tool, args, callAbort);
     if (!checked.ok) return { refusal: checked.refusal };
     if (!available() || callSignal.aborted) return false;
@@ -201,6 +243,7 @@ export async function openAntigravityExtensions(input: {
       !permitted()
     )
       return false;
+    // A list refreshed during approval: check again under the current schema.
     const decided = await schemas.confirm(checked.entry, args, callAbort);
     if (!decided.ok) return { refusal: decided.refusal };
     if (
@@ -227,6 +270,8 @@ export async function openAntigravityExtensions(input: {
   };
   const registeredUrls = new Set<string>();
   const namesByUrl = new Map<string, string>();
+  // tool_search answers from the catalog without reaching the gate, so it
+  // reads live consent itself before returning any catalog metadata.
   const translate = async (
     server: string | undefined,
     tool: string,
@@ -236,6 +281,7 @@ export async function openAntigravityExtensions(input: {
   ): Promise<McpToolCallTranslation> => {
     const usable = (): boolean => !!server && available() && permitted();
     if (!usable()) throw new Error('The selected MCP route is unavailable.');
+    // Consent as read below; any later change moves the generation.
     const generation = getAntigravityConnectionGeneration();
     if (
       !(await host.connection.isAntigravityConnectionEnabled()) ||
@@ -250,6 +296,8 @@ export async function openAntigravityExtensions(input: {
       visibleTools,
       grant,
     );
+    // A local answer is released only while that consent and the session
+    // still hold, checked by the relay with no await before its write.
     return 'result' in translated
       ? {
           ...translated,
@@ -262,9 +310,11 @@ export async function openAntigravityExtensions(input: {
   };
   proxy.setSessionToolCallTransform(ownerId, async (call) => {
     const server = namesByUrl.get(call.proxyUrl);
+    // Before a search contacts the upstream: the same checks, no catalog.
     if (call.preflight) {
       if (!server || !available() || !permitted())
         throw new Error('The selected MCP route is unavailable.');
+      // Consent as read below; any later change moves the generation.
       const generation = getAntigravityConnectionGeneration();
       if (
         !(await host.connection.isAntigravityConnectionEnabled()) ||
@@ -272,6 +322,7 @@ export async function openAntigravityExtensions(input: {
         !permitted()
       )
         throw new Error('The selected MCP route is unavailable.');
+      // The proxy rechecks this with no await before each listing request.
       return {
         result: { content: [] },
         current: (): boolean =>
@@ -316,6 +367,8 @@ export async function openAntigravityExtensions(input: {
               purpose: 'antigravity-session',
               installExternalPlugins: true,
               enableHttpMcpProxy: true,
+              // A step that cannot call MCP resolves none: no MCP probe, route
+              // or warning, so its MCP evidence is the same on every run.
               skipMcpServers: input.includeMcp === false,
               sessionId: ownerId,
               preferences: context.preferences,
@@ -384,6 +437,7 @@ export async function openAntigravityExtensions(input: {
           'Antigravity received an invalid selected MCP definition.',
         );
       const definition = parsed.data;
+      // Defensive: the resolver already drops turned-off servers.
       if (definition.enabled === false) continue;
       if (
         definition.allowedTools !== undefined ||
@@ -397,6 +451,7 @@ export async function openAntigravityExtensions(input: {
           `Antigravity cannot apply the selected tool filters for ${name}.`,
         );
       if (definition.type === 'http') {
+        // Membership in this resolution's owner-held routes is the trust boundary.
         if (!definition.url || !registeredUrls.has(definition.url))
           throw new Error(
             `MCP server ${name} requires an approval-gated host route.`,
@@ -490,6 +545,8 @@ export async function openAntigravityExtensions(input: {
         definition.type === 'sse' &&
         input.skipUnsupportedMcp !== false
       ) {
+        // A deferred Load can select a plugin whose server is SSE-only; the
+        // turn continues without it rather than failing every later turn.
         notices.push(
           `MCP server ${name} was skipped because Antigravity does not support SSE servers.`,
         );
@@ -531,6 +588,11 @@ export async function openAntigravityExtensions(input: {
         content: {
           skills: prepared.skillIds,
           commands: prepared.commandIds,
+          // The private root is new each turn; identical content must keep
+          // one digest, so the root is normalized out of the instructions.
+          // The wrapper sentence follows from the selected servers, which the
+          // MCP evidence records; leaving it out keeps the digest of workflows
+          // saved before the wrappers, so they still resume when unchanged.
           fingerprint: effectiveCapabilityDigest({
             instructions: capabilityInstructionIdentity(prepared.instructions, [
               capabilityRoot,
@@ -544,6 +606,8 @@ export async function openAntigravityExtensions(input: {
         selectedMcp,
         omitted: [
           ...UNLOADED_FACETS,
+          // The private root is new each turn; a notice that names it must
+          // not change the digest, so the root is normalized out here too.
           ...finalNotices.map((reason) => ({
             subject: 'selection',
             reason: reason

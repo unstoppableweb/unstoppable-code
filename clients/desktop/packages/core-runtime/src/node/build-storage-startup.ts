@@ -2,6 +2,7 @@ export type { BrandBuildIdentity } from '@canopy/protocol/brand';
 import type { ProductBuild } from '@canopy/protocol/brand';
 import type { PlatformPermissionCause } from '../platform/platform-services';
 
+/** Facts supplied by B's validated journal reader, never inferred from a folder name. */
 export type InternalRootStartupState =
   | 'fresh'
   | 'required'
@@ -24,12 +25,17 @@ export class BuildStorageStartupRefused extends Error {
   constructor(
     readonly reason: BuildStorageRefusalReason,
     recovery: string,
+    /** The closed cause when a private-path check decided the refusal (CAN-7917). */
     readonly privacy?: PlatformPermissionCause,
   ) {
     super(recovery);
   }
 }
 
+/**
+ * The local stderr line after a refusal's message: the reason code and any
+ * closed private-path cause, never a path or SID. Empty without a cause.
+ */
 export const buildStorageRefusalDiagnostic = (
   error: BuildStorageStartupRefused,
 ): string =>
@@ -37,6 +43,7 @@ export const buildStorageRefusalDiagnostic = (
     ? ''
     : `Diagnostic: ${error.reason}, a folder or file is not private (${error.privacy}).\n`;
 
+/** Must run before creation, recovery, cohort registration or writer admission. */
 export function assertBuildStorageStartup(options: {
   readonly build: ProductBuild;
   readonly internalState: InternalRootStartupState;
@@ -45,6 +52,7 @@ export function assertBuildStorageStartup(options: {
   if (options.build !== 'internal') return;
   const state = options.internalState;
   if (state === 'fresh' || state === 'complete') return;
+  // Installed builds do not ship a source checkout or its migration script.
   if (!options.migrationCommand) {
     throw new BuildStorageStartupRefused(
       `internal-migration-${state}`,
@@ -56,6 +64,7 @@ export function assertBuildStorageStartup(options: {
     );
   }
   const freshStartCommand = `${options.migrationCommand.replace(/ --apply(?: --declare-internal)?$/, '')} --skip-migration`;
+  // Whole-tree migration cannot transfer stable's nested secure storage.
   if (state === 'stable-owned')
     throw new BuildStorageStartupRefused(
       'internal-migration-stable-owned',

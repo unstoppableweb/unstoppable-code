@@ -9,13 +9,16 @@ import type {
   UserEnvironmentStatus,
 } from './types';
 
+/** How long a probe waits for an in-flight capture before using the fallback. */
 export const MCP_PROBE_READY_MS = 5_000;
 
+/** How long the command lookup may walk the user's PATH. */
 export const MCP_PROBE_LOOKUP_MS = 5_000;
 
 const PINNED_PATHEXT = '.COM;.EXE;.BAT;.CMD';
 const LOOKUP_TIMED_OUT_HINT = 'Searching your PATH timed out.';
 
+/** The file checks the lookup makes; injected by tests. */
 export interface McpProbeFileSystem {
   stat(path: string): Promise<{ isFile(): boolean }>;
   access(path: string, mode: number): Promise<void>;
@@ -34,6 +37,7 @@ const REASON_PHRASES: Readonly<Record<UserEnvironmentReason, string>> = {
   registry_unreadable: "the registry couldn't be read",
 };
 
+/** [SEC] A fixed sentence per closed reason code; never raw error text. */
 export function userEnvironmentHint(
   status: UserEnvironmentStatus,
 ): string | undefined {
@@ -44,6 +48,14 @@ export function userEnvironmentHint(
   return `Your PATH couldn't be read (${REASON_PHRASES[status.reason]}), so the default PATH was used.`;
 }
 
+/**
+ * Whether `name` is an executable file on `path`: the same candidates as
+ * `findExecutableOnPath` (absolute directories only; on Windows each pinned
+ * PATHEXT extension when the name has none, and no execute bit), checked
+ * one at a time with asynchronous calls so a slow or hung mount never blocks
+ * the daemon's thread. `'timeout'` when the deadline passes first; the walk
+ * then stops, so a hung directory holds at most one pool thread.
+ */
 async function lookupOnPath(
   name: string,
   options: {
@@ -79,12 +91,15 @@ async function lookupOnPath(
         const candidate = paths.join(directory, name + extension);
         try {
           const isFile = (await fileSystem.stat(candidate)).isFile();
+          // The reply may already be the timeout: start no new check.
           if (expired) return false;
           if (!isFile) continue;
           if (os !== 'win32')
             await fileSystem.access(candidate, constants.X_OK);
           return true;
-        } catch {}
+        } catch {
+          // Missing, unreadable or not executable: try the next candidate.
+        }
       }
     }
     return false;
@@ -96,6 +111,7 @@ async function lookupOnPath(
   }
 }
 
+/** Structurally the core-runtime McpProbeUserEnvironment option. */
 export interface McpProbeUserEnvironmentPort {
   findCommand(
     command: string,
@@ -105,11 +121,19 @@ export interface McpProbeUserEnvironmentPort {
   ): Promise<Record<string, string>>;
 }
 
+/**
+ * The MCP probe's view of the user environment: an in-process lookup of the
+ * bare command on the resolved PATH (no `which`/`where` child, so no
+ * PATH-resolved lookup binary) with the pinned PATHEXT, and the server's
+ * spawn env from the allowlist. Test connection is the user's explicit
+ * recheck, so it asks for a (rate-limited) refresh.
+ */
 export function userEnvironmentMcpProbe(options: {
   readonly os: PlatformOperatingSystem;
   readonly daemonEnv: Readonly<Record<string, string | undefined>>;
   readonly environment: UserEnvironmentPort;
   readonly username?: string;
+  /** Tests only: the lookup's file checks and deadline. */
   readonly fileSystem?: McpProbeFileSystem;
   readonly lookupDeadlineMs?: number;
 }): McpProbeUserEnvironmentPort {

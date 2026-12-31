@@ -39,11 +39,17 @@ export type {
 
 export type WorktreeIncarnation = CoreWorktreeIncarnation<WorktreeData, 'uuid'>;
 
+/** The source row fields a composition join records and its undo restores. */
 export type CompositionSourceFields = Pick<
   WorktreeData,
   'trackedRepoBaseBranches' | 'compatibilitySymlinks' | 'adhocTransitionSource'
 >;
 
+/**
+ * The desktop's W5 lifecycle vocabulary, over its sidebar and worktree types.
+ * Desktop main fills the decision extension slots with the kinds of families
+ * still declared there (`DesktopW5RecordTypes`).
+ */
 export interface DesktopW5LifecycleTypes extends W5LifecycleTypes {
   readonly item: SidebarItem;
   readonly singleRepoItem: SingleRepoSidebarItem;
@@ -70,6 +76,7 @@ export interface DesktopW5LifecycleTypes extends W5LifecycleTypes {
   >;
 }
 
+/** The desktop's create orchestration vocabulary (CAN-4096 C1). */
 export interface DesktopWorkspaceCreateTypes extends DesktopW5LifecycleTypes {
   readonly repos: WorkspaceConfigFile['repos'];
 }

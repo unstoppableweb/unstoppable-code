@@ -28,6 +28,7 @@ export async function pauseScroll(
   });
 }
 
+/** A bounded point-in-time observation, not proof lazy content has finished. */
 export async function waitForScrollStability(
   read: () => Promise<ScrollState>,
   signal: AbortSignal,
@@ -94,8 +95,10 @@ export async function dispatchAmountScroll(options: {
   pixels?: number;
   pageSize: number;
   read: () => Promise<ScrollState>;
+  /** Resolve first, call beforeWrite just before mutation, and track the mutating CDP send. */
   script: (dx: number, dy: number, beforeWrite: () => void) => Promise<void>;
   isVisible: () => boolean;
+  /** Only returns a point when D9 and the wheel-owner check pass. */
   wheelPoint: () => Promise<{ x: number; y: number } | undefined>;
   recordingPoint?: (point: {
     x: number;
@@ -132,6 +135,7 @@ export async function dispatchAmountScroll(options: {
     const position = axis === 'x' ? before.x : before.y;
     const max = axis === 'x' ? before.maxX : before.maxY;
     if (sign > 0 ? position >= max - 1 : position <= 1) {
+      // The state confirms a no-op at the edge. Still a completed lane action.
       options.fence();
       options.lane.beginDispatch();
       break;
@@ -144,6 +148,7 @@ export async function dispatchAmountScroll(options: {
     const dy = axis === 'y' ? sign * distance : 0;
     let point: { x: number; y: number } | undefined;
     if (options.isVisible()) point = await options.wheelPoint();
+    // Presentation can change while the wheel routing reads run.
     const visible = options.isVisible();
     options.fence();
     options.lane.signal.throwIfAborted();

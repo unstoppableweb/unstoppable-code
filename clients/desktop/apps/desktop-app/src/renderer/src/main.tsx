@@ -1,4 +1,6 @@
 import { CreditsPurchaseProvider } from '@canopy/ui-app/credits';
+// The diagrams load xyflow on demand, but its stylesheet stays first among
+// the startup styles, where it always was, so the cascade is unchanged.
 import '@xyflow/react/dist/style.css';
 import { OrgProjectDeepLinkBridge } from '@/lib/openOrgProjectDeepLink';
 import { OrgProjectAddStoreBridge } from '@/lib/orgProjectCatalogAdd';
@@ -45,7 +47,6 @@ import {
   disposeTerminalActivitySubscriptions,
   initTerminalActivitySubscriptions,
 } from '@/stores/terminalActivityStore';
-import { DesktopIssueReferenceRegistryProvider } from '@/components/chat/DesktopIssueReferenceRegistryProvider';
 import { CanopyClientProvider } from '@canopy/app-state';
 import { HostMermaidExportProvider } from '@canopy/ui-app/mermaid-image-clipboard';
 import { postDiagramExportToast } from './lib/diagram-export-toast';
@@ -72,15 +73,33 @@ import { WorkspaceStartupGate } from './components/startup/WorkspaceStartupGate'
 import { followMainProcessAccountChanges } from '@/lib/canopyCloudAccountChange';
 import { purgeStoredPairedChatDrafts } from '@/lib/chatDraftStorage';
 
+/**
+ * The window a renderer page serves. Each window has its own HTML page and
+ * entry module (`index.html` -> `main-window-entry.tsx`, `app-advisor.html`
+ * -> `app-advisor-entry.tsx`), so neither window loads the other's app. The
+ * App Advisor page keeps the `?surface=app-advisor` query that other renderer
+ * and main-process code read.
+ */
 type RendererSurface = 'main' | 'app-advisor';
 
+/**
+ * Shared renderer startup for both windows. Entry modules call it once, after
+ * their imports have evaluated, which is when this work used to run as the
+ * single entry module's body.
+ */
 export function startRenderer(
   surface: RendererSurface,
   RootApp: ComponentType,
 ): void {
+  // Apply brand-driven title + favicon as early as possible so the OS window
+  // chrome and the loading flash show the correct brand before React mounts.
   applyBrandDocumentHead(brand);
   installBrandDefaultTheme();
+  // The main process has already zoomed this window to the interface scale;
+  // publish `--ui-zoom` and the one-device-pixel hairline before the first
+  // React paint so no frame renders with the static fallbacks.
   installUiZoomMetrics();
+  // Lets nested surfaces keep their corners concentric with the OS window.
   void installWindowCornerRadius();
   hydrateModelRegistries();
   installRendererRuntime();
@@ -91,12 +110,14 @@ export function startRenderer(
   }
 
   const isMainSurface = surface === 'main';
+  // The window's own chrome and material are this computer's.
   document.documentElement.dataset.platform = localPlatform();
   document.body.dataset.rendererSurface = surface;
   ensureReferencePreviewInvalidation();
 
   import.meta.hot?.dispose(disposeChatEnrichmentModes);
   import.meta.hot?.dispose(disposeMarkdownMathPreference);
+  // Instrumentation never gates the first mount.
   initializeInstrumentation(surface);
   void Promise.all([
     initializeChatEnrichmentModes(),
@@ -114,10 +135,13 @@ export function startRenderer(
       <RootErrorBoundary>
         <WorkspaceStartupGate>
           <CanopyClientProvider client={ipcCanopyClient}>
+            {/* Shared artifacts (CAN-8018): both windows. The Orchestrator
+            window mounts an artifact-only share dialog host. */}
             <DesktopSharedArtifactsHostProvider>
               <CreditsPurchaseProvider client={ipcCanopyClient}>
                 <HostMermaidExportProvider notify={postDiagramExportToast}>
                   <EarlyAccessUiProviders>
+                    {/* One-at-a-time suggestions and their master switch (CAN-4343). */}
                     <SuggestionsProvider>
                       <DesktopCostCurrencyProvider>
                         <DesktopTerminalRuntime />
@@ -125,15 +149,19 @@ export function startRenderer(
                         <OrgProjectAddStoreBridge />
                         <OnboardingTipsPreferencesBridge />
                         <SuggestionsPreferencesBridge />
+                        {/* The desktop file-session controller owns file tabs only in
+                      the main window; the standalone App Advisor renderer has
+                      none. */}
                         {isMainSurface && <DesktopFileSessionRuntime />}
+                        {/* Deletion and archive refusals open this review (CAN-5335). */}
                         <LifecycleJournalQuarantineHost
                           client={ipcCanopyClient}
                         />
+                        {/* A refused single-row removal offers a discard (CAN-5336). */}
                         <DesktopWorktreeDiscardHost />
+                        {/* A refused project deletion offers its discards (CAN-5337). */}
                         {isMainSurface && <DesktopProjectDeletionDiscardHost />}
-                        <DesktopIssueReferenceRegistryProvider>
-                          <RootApp />
-                        </DesktopIssueReferenceRegistryProvider>
+                        <RootApp />
                       </DesktopCostCurrencyProvider>
                     </SuggestionsProvider>
                   </EarlyAccessUiProviders>
@@ -148,6 +176,8 @@ export function startRenderer(
 }
 
 function hydrateModelRegistries(): void {
+  // Hydrate model registries from preload-injected data before
+  // any React component reads the model lists (synchronous fallback).
   const claudeEntries = (
     window as unknown as { claudeModelEntries?: ClaudeModelEntry[] }
   ).claudeModelEntries;
@@ -182,6 +212,8 @@ function hydrateModelRegistries(): void {
 }
 
 function installRendererRuntime(): void {
+  // Async: fetch the full registry snapshot and overwrite stale preload data,
+  // then subscribe to live updates so new models appear without a restart.
   void window.api
     .getModelRegistry()
     .then((snapshot) => {
@@ -194,17 +226,27 @@ function installRendererRuntime(): void {
     .subscribe({ isTabInOwnerScope: isChatTabInScopingContext });
   const uninstallRendererErrorLogging = installRendererErrorLogging();
   const uninstallSurfacedErrorRecording = installSurfacedErrorRecording();
+  // A panel view that throws during layout is contained by the engine; record
+  // it with a fixed source. Only its class and V8 frames leave, never the message.
   const uninstallPanelErrorSink = setPanelErrorSink((error) => {
     reportClientAppError(error, { source: 'panel-layout' });
   });
+  // Register the Claude Code terminal IPC subscriptions exactly once for the
+  // lifetime of the renderer. The disposer is wired into the HMR dispose hook
+  // so hot-reloaded modules don't double-subscribe (see store implementation).
   initClaudeTerminalSubscriptions();
   initTerminalActivitySubscriptions();
+  // Account changes made in the main process reach this window (CAN-8160).
   const stopFollowingAccountChanges = followMainProcessAccountChanges();
+  // Paired computers' drafts are never kept across a restart (CAN-8042);
+  // drop any stored before that rule, before a chat restores one.
   purgeStoredPairedChatDrafts();
+  // Cloud chats' agent tasks reach the activity tray (CAN-6175 R2b).
   installWebCoreAgentTasksPublisher();
   import.meta.hot?.dispose(() => {
     unsubscribeFromModelRegistry();
     uninstallRendererErrorLogging();
+    // Before instrumentation goes away, with the recorder's dedupe cache.
     uninstallSurfacedErrorRecording();
     uninstallPanelErrorSink();
     disposeClaudeTerminalSubscriptions();
@@ -225,6 +267,16 @@ function initializeInstrumentation(surface: RendererSurface): void {
       onSnapshotChanged: (listener) =>
         window.api.observability.onPostHogEmailDomainUpdate(listener),
     },
+    // Both windows share this startup, so branch on the entry's
+    // surface: the App Advisor window gets a fixed
+    // `app://app-advisor` source, the main window the live projection.
+    // Construction is synchronous and touches no store, so it cannot delay
+    // first paint. SDK initialization owns subscribing and disposing this
+    // source — with instrumentation disabled it is never subscribed, so no
+    // ongoing tracking is installed.
+    // Keep the route projection out of capture-disabled production bundles.
+    // Besides avoiding subscriptions, the build-time branch lets Rollup
+    // remove the projection's store graph entirely when PostHog is off.
     posthogRoutes: __CANOPY_POSTHOG_ENABLED__
       ? createPostHogRouteSource(surface)
       : undefined,

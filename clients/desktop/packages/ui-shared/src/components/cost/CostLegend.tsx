@@ -11,7 +11,9 @@ import { ValueRow, ValueRows } from '../settings/ValueRows';
 
 export interface CostLegendProps {
   readonly segments: readonly CostSegment[];
+  /** Adds each part's share of the total (sum of segments). */
   readonly showShare?: boolean;
+  /** `inline`: one wrapping line of parts, a chart legend (the panel and Activity summary). `list`: one value row per part, label left, amount and share right-aligned (the popover and breakdown; design call 1C). */
   readonly layout?: 'inline' | 'list';
   readonly testId?: string;
 }
@@ -23,6 +25,9 @@ export function CostLegend({
   testId,
 }: CostLegendProps): JSX.Element {
   const currency = useCostCurrency();
+  // A part with no dollars stays when it has unpriced records (an
+  // organization gateway): it reads `Not priced`, with no share, and stays
+  // out of the share total.
   const visibleSegments = segments.filter(
     (segment) => segment.value > 0 || isNotPricedSegment(segment),
   );
@@ -55,6 +60,7 @@ export function CostLegend({
     );
   }
 
+  // A chart legend: one wrapping line under the bar it explains.
   return (
     <FactList
       layout="inline"

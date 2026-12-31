@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 
+/** One login-shell lookup: stdout of a clean exit, otherwise undefined. */
 export type LoginShellProbe = (request: {
   readonly file: string;
   readonly args: readonly string[];
@@ -22,5 +23,7 @@ export const execFileLoginShellProbe: LoginShellProbe = (request) =>
       },
       (error, stdout) => resolve(error ? undefined : stdout),
     );
+    // The login shell can take seconds with heavy shell init; never let the
+    // pending refresh keep a short-lived CLI process alive.
     child.unref?.();
   });

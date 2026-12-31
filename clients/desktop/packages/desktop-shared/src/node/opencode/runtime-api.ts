@@ -1,10 +1,10 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { openCodeCapabilityDigest } from './capability-snapshot';
 
+/** Hash only the selected connection's public identity, never credential values. */
 export async function readOpenCodeConnectionDigest(
   read: (pathname: string) => Promise<unknown>,
   rawModelId: string,
-  projectVariableNames: readonly string[] = [],
 ): Promise<string> {
   const providerId = rawModelId.split('/')[0];
   const identifier = (value: unknown): value is string =>
@@ -15,6 +15,8 @@ export async function readOpenCodeConnectionDigest(
       (character) =>
         character.charCodeAt(0) >= 32 && character.charCodeAt(0) !== 127,
     );
+  // A failed metadata read cannot establish continuity. Keep its details out
+  // of user-visible errors; the native connection can contain account labels.
   const unavailable = (): Error =>
     new Error(
       "Couldn't verify the OpenCode connection, so this message wasn't sent. Try again.",
@@ -37,18 +39,9 @@ export async function readOpenCodeConnectionDigest(
   const active = value.connection;
   let connection: unknown;
   if (active === null) connection = null;
-  else if (record(active) && active.type === 'env' && identifier(active.name)) {
-    const { name } = active;
-    if (
-      projectVariableNames.some(
-        (each) => each.toUpperCase() === name.toUpperCase(),
-      )
-    )
-      throw new Error(
-        `The project variable ${name} would choose the account OpenCode uses, so this message wasn't sent. Rename the variable, or sign in to this provider in OpenCode.`,
-      );
-    connection = { type: 'env', name };
-  } else if (
+  else if (record(active) && active.type === 'env' && identifier(active.name))
+    connection = { type: 'env', name: active.name };
+  else if (
     record(active) &&
     active.type === 'credential' &&
     identifier(active.id) &&
@@ -65,6 +58,7 @@ export async function readOpenCodeConnectionDigest(
   });
 }
 
+/** Preserve only the HTTP status, never provider response bodies or credentials. */
 export class OpenCodeMetadataError extends Error {
   constructor(readonly status: number) {
     super('OpenCode local metadata is unavailable.');
@@ -72,6 +66,7 @@ export class OpenCodeMetadataError extends Error {
   }
 }
 
+/** Bounded reads from the owned runtime's authenticated loopback server. */
 export async function readOpenCodeRuntimeJson(
   base: string,
   pathname: string,
@@ -123,13 +118,16 @@ export async function readOpenCodeRuntimeJson(
 
 export interface OpenCodeUsage {
   input_tokens: number;
+  /** Includes reasoning for existing headless token consumers. */
   output_tokens: number;
   reasoning_tokens: number;
   cache_read_input_tokens: number;
   cache_creation_input_tokens: number;
+  /** Native price estimate for these calls, never a billed account charge. */
   estimated_cost_usd?: number;
 }
 
+/** V2 debounces MCP registration after session/new has already returned. */
 export async function readOpenCodeToolCatalog(
   read: () => Promise<unknown>,
   expected: readonly string[],
@@ -163,8 +161,11 @@ function record(value: unknown): value is Record<string, unknown> {
 function counter(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
+/** V2 ACP reports the sum of this prompt's model calls, excluding resumed history. */
 export function openCodePromptUsage(value: unknown): OpenCodeUsage | undefined {
   if (!record(value)) return undefined;
+  // V2 omits optional zero counters. A supplied invalid counter is unknown,
+  // not zero; never turn a partial or overflowing report into measured usage.
   const input = value.inputTokens;
   const output = value.outputTokens;
   const reasoning = value.thoughtTokens === undefined ? 0 : value.thoughtTokens;

@@ -8,6 +8,12 @@ import type { CloudProjectLinkOptions } from '@canopy/desktop-shared/types';
 import { useGitHubStore } from './githubStore';
 import { useProjectsStore } from './projectsStore';
 
+/**
+ * The Link to cloud project dialog (CAN-5190): its project, what main found
+ * for it, and the link in flight. Main decides everything; this store only
+ * carries the answers to the shared dialog.
+ */
+
 interface LinkCloudProjectModalStore {
   workspaceId: string | null;
   state: LinkCloudProjectState;
@@ -39,6 +45,7 @@ function dialogState(options: CloudProjectLinkOptions): LinkCloudProjectState {
   }
 }
 
+/** Whether the project menus offer the link: a Personal project. */
 export function canLinkCloudProject(workspaceId: string): boolean {
   const project = useProjectsStore
     .getState()
@@ -61,6 +68,7 @@ export async function openLinkCloudProjectModal(
   } catch {
     state = { kind: 'unavailable', reason: 'offline' };
   }
+  // A dialog closed or reopened for another project meanwhile keeps its own.
   if (useLinkCloudProjectModalStore.getState().workspaceId === workspaceId)
     useLinkCloudProjectModalStore.setState({ state });
 }
@@ -74,6 +82,7 @@ export function closeLinkCloudProjectModal(): void {
   });
 }
 
+/** Links the dialog's project; a refusal keeps the dialog open with its reason. */
 export async function linkCloudProject(
   target: LinkCloudProjectTarget,
 ): Promise<void> {

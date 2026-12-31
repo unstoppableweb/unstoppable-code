@@ -1,8 +1,17 @@
+// Byte breakdown of captured OpenAI Responses requests (HTTP bodies and
+// WebSocket `response.create` frames). Pure: reads capture records only.
+//
+// A record carries `json` only when the complete bytes parsed. For a
+// `previous_response_id` delta the input holds only new items; the effective
+// prompt is reconstructed approximately from the referenced record (the model
+// output items between them are not in the capture, so they are flagged).
+
 const enc = new TextEncoder();
 const bytesOf = (value) =>
   enc.encode(typeof value === 'string' ? value : (JSON.stringify(value) ?? ''))
     .length;
 
+/** Text of one input item (for classification only). */
 export function itemText(item) {
   if (typeof item === 'string') return item;
   if (!item || typeof item !== 'object') return '';
@@ -16,6 +25,11 @@ export function itemText(item) {
   return JSON.stringify(item);
 }
 
+/**
+ * Classify one input item.
+ * @param {unknown} item
+ * @param {{ agentsTokens?: string[] }} [options] canary tokens that mark the global AGENTS item
+ */
 export function classifyInputItem(item, options = {}) {
   const type = item?.type ?? (item?.role ? 'message' : 'unknown');
   if (
@@ -44,6 +58,7 @@ export function classifyInputItem(item, options = {}) {
   return 'other';
 }
 
+/** Tool names in a request's `tools`, flattening namespaces as `ns.name`. */
 export function toolSurface(json) {
   const names = [];
   const declarations = [
@@ -63,6 +78,7 @@ export function toolSurface(json) {
   return names;
 }
 
+/** True for a record that is a Responses generation request (not a prewarm). */
 export function isGenerationRecord(record) {
   return (
     record?.surface === 'openai-responses' &&
@@ -72,6 +88,12 @@ export function isGenerationRecord(record) {
   );
 }
 
+/**
+ * Summarize one generation record.
+ *
+ * @param {object} record capture record
+ * @param {{ agentsTokens?: string[] }} [options]
+ */
 export function summarizeResponsesRequest(record, options = {}) {
   const json = record?.json;
   const base = {
@@ -119,6 +141,7 @@ export function summarizeResponsesRequest(record, options = {}) {
     instructionsBytes,
     toolsBytes,
     toolCount: toolSurface(json).length,
+    // Supplemental count; these bytes remain in inputBytes, never added twice.
     inputToolSchemaBytes: items
       .filter((item) => item.type === 'additional_tools')
       .reduce((total, item) => total + item.bytes, 0),
@@ -132,6 +155,7 @@ export function summarizeResponsesRequest(record, options = {}) {
       items: global.length,
       bytes: global.reduce((sum, item) => sum + item.bytes, 0),
     },
+    // Everything not instructions/tools/input: wire framing, model settings, reasoning/text controls.
     otherFieldBytes: Math.max(
       0,
       base.totalBytes - instructionsBytes - toolsBytes - inputBytes,
@@ -139,6 +163,15 @@ export function summarizeResponsesRequest(record, options = {}) {
   };
 }
 
+/**
+ * Attach an effective (resolved) request size. Full requests are their own
+ * effective size. A delta resolves to the previous effective size plus its new
+ * input, flagged `approximate` (the referenced response's output items are not
+ * in the capture); an unresolved delta has `effectiveBytes: null`.
+ *
+ * @param {ReturnType<typeof summarizeResponsesRequest>[]} summaries in seq order
+ * @param {Map<number, number|null>} previousSeqBySeq seq -> record.previousSeq
+ */
 export function withEffectiveBytes(summaries, previousSeqBySeq = new Map()) {
   const bySeq = new Map();
   return summaries.map((summary) => {
@@ -166,6 +199,7 @@ export function withEffectiveBytes(summaries, previousSeqBySeq = new Map()) {
   });
 }
 
+/** Bytes added by each request relative to the previous one (growth series). */
 export function growthSeries(summaries) {
   return summaries.map((summary, index) => {
     const previous = index > 0 ? summaries[index - 1] : null;

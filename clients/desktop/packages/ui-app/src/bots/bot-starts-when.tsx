@@ -1,5 +1,12 @@
 'use client';
 
+/**
+ * How a Bot starts working, as its empty chat shows it (CAN-10615): always
+ * a message from you, plus its trigger events that are on, Answer Telegram
+ * messages and its cron schedules that are on. Built only from what the
+ * host read (the Bot's stored triggers and its schedules), never from what
+ * a setup chose.
+ */
 import type { JSX, ReactNode } from 'react';
 import {
   BOT_TRIGGER_EVENT_KINDS,
@@ -11,6 +18,7 @@ import { BOT_TRIGGERS_COPY } from './bots-copy';
 import { BOTS_ICON_BOX_CLASS } from './bots-table-rhythm';
 import { SOURCE_GLYPHS } from './triggers/BotTriggersPanel';
 
+/** The order sources show in, as in the New Bot setup's step 4. */
 export const BOT_STARTS_WHEN_COPY = {
   message: 'You message me',
   more: (count: number): string => `+${String(count)} more`,
@@ -23,27 +31,39 @@ const SHOWN_SOURCES: readonly BotTriggerSource[] = [
   'webhook',
 ];
 
+/** A trigger source, or Telegram, which the Bot answers. */
 export type BotStartSource = BotTriggerSource | 'telegram';
 
+/**
+ * How a new Bot should start, as the setup's step 4 chose it (CAN-10619).
+ * Only Turn on writes it; what shows afterwards comes from the reads.
+ */
 export interface BotStartChoice {
+  /** A cron expression while On a schedule is ticked; null otherwise. */
   readonly schedule: string | null;
   readonly scheduleOn: boolean;
   readonly triggersOn: boolean;
+  /** Ticked events by trigger source. */
   readonly triggers: Readonly<
     Partial<Record<BotTriggerSource, readonly string[]>>
   >;
+  /** Answer Telegram messages, chosen only while `triggersOn` (CAN-10623). */
   readonly answersTelegram?: boolean;
 }
 
+/** What starts a Bot, besides a message from you. */
 export interface BotStartsWhen {
+  /** Each set-up source's events that are on, in the shown order. */
   readonly triggers: readonly {
     readonly source: BotTriggerSource;
     readonly events: readonly string[];
   }[];
   readonly answersTelegram: boolean;
+  /** Each cron schedule that is on, in words where they fit. */
   readonly schedules: readonly string[];
 }
 
+/** A Bot's stored triggers, as desktop reads them or the Portal shows them. */
 type StoredTriggers = Readonly<
   Record<
     BotTriggerSource,
@@ -64,6 +84,10 @@ function scheduleWords(expression: string): string {
     : expression;
 }
 
+/**
+ * What the reads say starts the Bot. A read that is missing (not read yet,
+ * failed, or off there) adds nothing.
+ */
 export function botStartsWhen(read: {
   readonly triggers: StoredTriggers | null;
   readonly answersTelegram: boolean | null;
@@ -93,6 +117,7 @@ export function botStartsWhen(read: {
   };
 }
 
+/** A source's small brand logo: the Triggers tab's own, muted. */
 export function BotSourceLogo({
   source,
 }: {
@@ -115,6 +140,7 @@ function eventLabel(kind: string): string {
   return labels[kind] ?? kind;
 }
 
+/** How a template's trigger event reads as "when it runs" (Templates). */
 export const BOT_EVENT_RUNS_WHEN: Readonly<Record<string, string>> = {
   ci_failed: 'When CI fails',
   review_requested: 'When a review is requested',
@@ -126,6 +152,10 @@ export const BOT_EVENT_RUNS_WHEN: Readonly<Record<string, string>> = {
   new_mail: 'When an email arrives',
 };
 
+/**
+ * Every way the Bot starts, one per line, each with its own small icon or
+ * brand logo: "You message me", each schedule, each trigger event.
+ */
 export function BotStartsWhenList({
   startsWhen,
   messageIcon,
@@ -135,6 +165,7 @@ export function BotStartsWhenList({
   readonly startsWhen: BotStartsWhen;
   readonly messageIcon: ReactNode;
   readonly scheduleIcon: ReactNode;
+  /** Shows at most this many lines, then "+N more". */
   readonly max?: number;
 }): JSX.Element {
   const items: { key: string; icon: ReactNode; text: string }[] = [
@@ -152,6 +183,7 @@ export function BotStartsWhenList({
       items.push({
         key: `${source}-${kind}`,
         icon: <BotSourceLogo source={source} />,
+        // The Triggers tab's own name for the event.
         text: eventLabel(kind),
       });
   if (startsWhen.answersTelegram)
@@ -183,6 +215,10 @@ export function BotStartsWhenList({
   );
 }
 
+/**
+ * "You message me · [logo] GitHub: CI failed · [logo] Telegram messages ·
+ * Every weekday at 09:00".
+ */
 export function BotStartsWhenLine({
   startsWhen,
 }: {

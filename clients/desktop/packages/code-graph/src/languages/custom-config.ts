@@ -17,6 +17,28 @@ import {
 } from '../grammars/registry';
 import type { CodeGraphParserRuntime } from '../parser/runtime';
 
+// Custom language config (Phase 6 Task 8).
+//
+// A worktree may map extra file extensions to caller-supplied tree-sitter
+// grammars via `<worktree>/.canopy/code-graph/languages.json`. `.canopy` here
+// is the LITERAL directory name inside the worktree checkout (matching the
+// repo's other `.canopy/`-style conventions) -- it is deliberately NOT
+// brand-derived.
+//
+// Validation is warn-and-skip per entry with structured diagnostics; only the
+// config file itself being unreadable/malformed is a config-level error (the
+// one condition the CLI `validate-languages` command exits 1 for). Valid
+// entries join the engine's effective grammar list and the scanner's
+// extension corpus; extraction uses ONLY the generic tags path
+// (definitions/references -- `inlineQuerySuffix` is always '', no Canopy
+// supplemental queries for custom languages).
+//
+// Semi-trusted input honesty: a custom grammar wasm runs inside the exact
+// same web-tree-sitter WASM sandbox as the bundled grammars, and parsed
+// custom-language files go through the same per-file guards
+// (CODE_GRAPH_MAX_FILE_BYTES oversized skip) as built-in languages. The size
+// cap below bounds the wasm itself.
+
 export const CODE_GRAPH_CUSTOM_LANGUAGES_CONFIG_RELATIVE_PATH =
   '.canopy/code-graph/languages.json';
 
@@ -30,8 +52,20 @@ export const CODE_GRAPH_CUSTOM_LANGUAGES_MAX = 10;
 
 export const CODE_GRAPH_CUSTOM_LANGUAGE_ID_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 
+// Normalized-extension shape after lowercasing: leading dot, then at least
+// one alphanumeric, then any of [a-z0-9._-]. Multi-dot extensions like
+// `.foo.bar` are allowed (matching is endsWith, same as grammarForPath).
 const CUSTOM_EXTENSION_PATTERN = /^\.[a-z0-9][a-z0-9._-]*$/;
 
+// Extensions the non-code extractor corpus depends on
+// (extract/extractor-registry.ts): markdown plus the manifest/workflow
+// extractors' file shapes. The engine consults the effective GRAMMAR list
+// BEFORE `nonCodeExtractorForPath`, so a custom entry claiming any of these
+// would silently steal e.g. every `package.json` from the manifest extractor.
+// Deliberately hardcoded (the registry's matchers are opaque predicates, not
+// extension lists), but pinned against the registry by the drift-guard test
+// in __tests__/custom-config.test.ts — adding/renaming a non-code extractor
+// fails that test until this list is reconciled with the new corpus.
 export const CODE_GRAPH_PROTECTED_NON_CODE_EXTENSIONS: readonly string[] = [
   '.prisma',
   '.md',
@@ -41,6 +75,7 @@ export const CODE_GRAPH_PROTECTED_NON_CODE_EXTENSIONS: readonly string[] = [
   '.yaml',
 ];
 
+/** Absolute path of a worktree's custom language config file. */
 export function customLanguagesConfigPath(worktreeRootPath: string): string {
   return path.join(
     worktreeRootPath,
@@ -153,6 +188,12 @@ export async function readBoundedCodeGraphCustomLanguageFile(
   }
 }
 
+/**
+ * Hashes the exact custom-language inputs that can affect extracted facts.
+ * Invalid config entries contribute through the raw config bytes but their
+ * untrusted paths are never followed; only statically valid entries have
+ * referenced wasm/tag files read.
+ */
 async function captureCustomLanguageInputs(
   worktreeRootPath: string,
 ): Promise<CodeGraphCustomLanguageInputCapture> {
@@ -283,6 +324,8 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+// --- Config-level parsing ----------------------------------------------------
+
 export interface CodeGraphCustomConfigEntryCandidate {
   index: number;
   value: unknown;
@@ -292,6 +335,12 @@ export type CodeGraphCustomConfigParseResult =
   | { ok: true; rawEntries: CodeGraphCustomConfigEntryCandidate[] }
   | { ok: false; error: string };
 
+/**
+ * Parses the raw config text into per-entry candidates. Only problems with
+ * the config file ITSELF (invalid JSON, non-object root, wrong `version`,
+ * non-array `languages`) are config-level failures; every per-entry problem
+ * is handled downstream as a warn-and-skip diagnostic.
+ */
 export function parseCustomLanguagesConfig(
   rawText: string,
 ): CodeGraphCustomConfigParseResult {
@@ -313,6 +362,8 @@ export function parseCustomLanguagesConfig(
   if (!Array.isArray(parsed.languages)) {
     return { ok: false, error: '"languages" must be an array' };
   }
+  // Explicit unknown[] annotation: Array.isArray narrows to any[], which the
+  // no-unsafe-assignment rule (correctly) refuses to let flow onward.
   const languages: unknown[] = parsed.languages;
   return {
     ok: true,
@@ -320,10 +371,14 @@ export function parseCustomLanguagesConfig(
   };
 }
 
+// --- Per-entry static validation (pure -- no filesystem) ---------------------
+
 export interface CodeGraphValidatedCustomEntry {
   index: number;
   id: string;
+  /** Normalized (lowercased) extensions, each with a leading dot. */
   extensions: string[];
+  /** Config-dir-relative, traversal-safe as written in the config. */
   wasmFile: string;
   tagsFiles: string[];
 }
@@ -333,6 +388,10 @@ export interface CodeGraphCustomStaticValidationResult {
   diagnostics: CodeGraphCustomLanguageDiagnostic[];
 }
 
+// Mirrors snapshot/import.ts's `requireSafeRelativePath` hardening: reject
+// empty, absolute (leading `/` or Windows drive prefix), any backslash, and
+// any `..` segment -- these paths are joined under the config's own
+// directory and must never resolve outside it.
 function isSafeConfigRelativePath(value: string): boolean {
   return (
     value.length > 0 &&
@@ -343,6 +402,10 @@ function isSafeConfigRelativePath(value: string): boolean {
   );
 }
 
+// Two extensions shadow each other exactly when one is a string-suffix of the
+// other: extension matching is `path.endsWith(ext)` (see grammarForPath), so
+// e.g. a custom `.on` claims every `x.json`, and a custom `.notes.md` file
+// set is a subset of what the markdown extractor matches.
 function extensionsShadow(a: string, b: string): boolean {
   return a.endsWith(b) || b.endsWith(a);
 }
@@ -357,6 +420,14 @@ function findShadowedProtectedExtension(extension: string): string | undefined {
   );
 }
 
+/**
+ * Pure static validation for every config entry: shape, cap, id, extension
+ * normalization + shadow protection, and wasm/tags traversal safety. Returns
+ * the surviving entries in config order plus one diagnostic per skipped
+ * entry. Filesystem existence/size and wasm/query loading are separate,
+ * later stages (see {@link resolveCustomLanguages}) so these failure classes
+ * stay unit-testable without touching disk or the WASM runtime.
+ */
 export function validateCustomLanguageEntries(
   rawEntries: readonly CodeGraphCustomConfigEntryCandidate[],
 ): CodeGraphCustomStaticValidationResult {
@@ -387,6 +458,7 @@ export function validateCustomLanguageEntries(
       continue;
     }
 
+    // id
     const rawId = value.id;
     if (typeof rawId !== 'string') {
       skip(index, null, '"id" must be a string');
@@ -417,6 +489,7 @@ export function validateCustomLanguageEntries(
       continue;
     }
 
+    // extensions
     const rawExtensions = value.extensions;
     if (!Array.isArray(rawExtensions) || rawExtensions.length === 0) {
       skip(index, rawId, '"extensions" must be a non-empty array');
@@ -463,6 +536,7 @@ export function validateCustomLanguageEntries(
       continue;
     }
 
+    // wasmFile / tagsFiles (traversal-hardened, config-dir-relative)
     const rawWasmFile = value.wasmFile;
     if (typeof rawWasmFile !== 'string') {
       skip(index, rawId, '"wasmFile" must be a string');
@@ -515,6 +589,8 @@ export function validateCustomLanguageEntries(
   return { entries, diagnostics };
 }
 
+// --- Filesystem + wasm/query resolution --------------------------------------
+
 export type CodeGraphCustomLanguagesOutcome =
   | { kind: 'absent'; fingerprint: CodeGraphCustomLanguageFingerprint }
   | {
@@ -527,9 +603,27 @@ export type CodeGraphCustomLanguagesOutcome =
       kind: 'resolved';
       report: CodeGraphCustomLanguagesReport;
       fingerprint: CodeGraphCustomLanguageFingerprint;
+      /**
+       * One definition per successfully loaded entry, in config order, with
+       * `wasmFile`/`tagsFiles` resolved to ABSOLUTE paths (the contract
+       * {@link CodeGraphParserRuntime.getCustomGrammar} requires) and
+       * `inlineQuerySuffix` always '' (no Canopy supplemental queries for
+       * custom languages).
+       */
       grammars: CodeGraphGrammarDefinition[];
     };
 
+/**
+ * Reads and fully validates a worktree's custom language config, loading each
+ * surviving entry's grammar through `runtime.getCustomGrammar` (which caches
+ * by absolute paths plus asset bytes, so later extraction reuses the loaded
+ * instance while in-place asset changes cannot retain stale grammar state).
+ *
+ * The absent check doubles as the per-build zero-cost fastpath: when no
+ * config file exists this is a single failed bounded-read lookup and nothing
+ * else. Config and asset reads share the fingerprint path's no-follow and
+ * size limits so the parser never consumes bytes the fingerprint rejected.
+ */
 export async function resolveCustomLanguages(input: {
   configPath: string;
   runtime: CodeGraphParserRuntime;
@@ -564,6 +658,8 @@ export async function resolveCustomLanguages(input: {
     };
   }
 
+  // Reuse the path checked during capture so aliases produce identical grammar
+  // metadata and diagnostics without another filesystem read.
   const configDir = path.dirname(capture.canonicalConfigPath);
   const { entries, diagnostics } = validateCustomLanguageEntries(
     parsed.rawEntries,
@@ -661,6 +757,8 @@ export async function resolveCustomLanguages(input: {
   };
 }
 
+// --- Persisted-report round trip ----------------------------------------------
+
 function parseDiagnostic(
   value: unknown,
 ): CodeGraphCustomLanguageDiagnostic | null {
@@ -707,6 +805,12 @@ function parseLoadedLanguage(
   return { index, id, extensions: stringExtensions, abiVersion };
 }
 
+/**
+ * Narrows a persisted graph-metadata JSON string back into a
+ * {@link CodeGraphCustomLanguagesReport}. Returns null for anything that
+ * does not round-trip cleanly (corrupt/legacy metadata degrades to "no
+ * report" instead of throwing out of `getStatus`).
+ */
 export function parseCustomLanguagesReport(
   raw: string,
 ): CodeGraphCustomLanguagesReport | null {

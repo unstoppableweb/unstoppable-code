@@ -49,6 +49,15 @@ interface ActiveOwnerSink {
   readonly close: () => void;
 }
 
+/**
+ * Reverse host-request broker for `core.managedDelegation.hostRequests` and
+ * `core.managedDelegation.hostRequest.respond` (CAN-9909).
+ *
+ * Keeps at most one active `owning-core` subscription, enforces a strict
+ * pending cap and timeout per request, withdraws aborted/timed-out requests,
+ * and validates that every owner response variant matches the pending
+ * request's action before settling.
+ */
 export class DelegationControlHostBroker {
   private owner: ActiveOwnerSink | null = null;
   private readonly pending = new Map<string, PendingHostRequest>();
@@ -64,6 +73,11 @@ export class DelegationControlHostBroker {
     return !this.closed && this.owner !== null;
   }
 
+  /**
+   * Attaches the proven owner's host-request stream. A new owner stream
+   * replaces any prior one and replays pending requests so an owner reconnect
+   * never strands an in-flight control call.
+   */
   attachOwner(
     emit: (item: ManagedDelegationHostRequestItem) => void,
     close: () => void,
@@ -81,7 +95,9 @@ export class DelegationControlHostBroker {
     if (previous) {
       try {
         previous.close();
-      } catch {}
+      } catch {
+        /* Superseded owner sink is already torn down. */
+      }
     }
     for (const entry of this.pending.values()) {
       try {
@@ -90,7 +106,9 @@ export class DelegationControlHostBroker {
           requestId: entry.requestId,
           payload: entry.payload,
         });
-      } catch {}
+      } catch {
+        /* Sink failed during replay; pending requests remain timed out safely. */
+      }
     }
     return {
       subscriptionId,
@@ -102,6 +120,10 @@ export class DelegationControlHostBroker {
     };
   }
 
+  /**
+   * Raises one typed delegation control request to the proven owner and waits
+   * for its matching response.
+   */
   request<A extends ManagedDelegationHostRequestPayload['action']>(
     payload: Extract<
       ManagedDelegationHostRequestPayload,
@@ -110,6 +132,11 @@ export class DelegationControlHostBroker {
     options: {
       readonly signal?: AbortSignal;
       readonly timeoutMs?: number;
+      /**
+       * Stable id for a keyed control, so a same-key retry after an uncertain
+       * outcome reaches the owner as the same request and replays its result
+       * instead of executing again.
+       */
       readonly requestId?: string;
     } = {},
   ): Promise<
@@ -168,7 +195,9 @@ export class DelegationControlHostBroker {
         if (!active) return;
         try {
           active.emit({ kind: 'withdrawal', requestId });
-        } catch {}
+        } catch {
+          /* Best-effort withdrawal. */
+        }
       };
 
       const failPending = (reason: DelegationHostRequestErrorReason): void => {
@@ -199,6 +228,7 @@ export class DelegationControlHostBroker {
         requestId,
         payload,
         resolve: (response) => {
+          // Guarded in respond(): response.action === payload.action.
           if (!matchesAction(payload.action, response)) {
             reject(
               new DelegationHostRequestError(
@@ -232,6 +262,10 @@ export class DelegationControlHostBroker {
     });
   }
 
+  /**
+   * Settles a pending request when `requestId` matches and `response.action`
+   * agrees with the pending request's action.
+   */
   respond(
     requestId: string,
     response: ManagedDelegationHostResponsePayload,
@@ -253,7 +287,9 @@ export class DelegationControlHostBroker {
     if (sink) {
       try {
         sink.close();
-      } catch {}
+      } catch {
+        /* Closing during shutdown. */
+      }
     }
     for (const entry of Array.from(this.pending.values())) {
       this.pending.delete(entry.requestId);

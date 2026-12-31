@@ -38,25 +38,45 @@ import type { RuntimeModule } from '../../kernel/runtime-profile-graph';
 import { createCloudSignInMethodsReader } from './sign-in-methods';
 import type { RuntimeService } from '../../kernel/service-container';
 
+/**
+ * Daemon composition of the whole Cloud account (CAN-6997): custody on the
+ * vault's `cloud-account` family, the single-writer authority, account and
+ * policy refresh, AI Credits availability and the daemon model broker.
+ *
+ * The record is the daemon's own, provisioned from a client's sign-in and
+ * written only by this authority; no client's record is written here.
+ *
+ * Constructing this does no I/O. `start` arms the refresh timer even when
+ * custody is temporarily unreadable. An unprovisioned selected daemon may read
+ * its vault but makes no Cloud request. Unselected composition never starts
+ * it (see `activation.ts`).
+ */
+
+/** The app's periodic account re-probe interval (`org-enforced-settings.ts`). */
 export const CLOUD_ACCOUNT_REFRESH_INTERVAL_MS = 20 * 60_000;
 
 export interface DaemonCloudEndpoint {
+  /** Origin without a trailing slash; https, or http on localhost. */
   readonly baseUrl: string;
+  /** `/.well-known/{wellKnownNamespace}` lists the server's capabilities. */
   readonly wellKnownNamespace: string;
+  /** `/api/v1/{apiNamespace}` holds the account and organization routes. */
   readonly apiNamespace: string;
 }
 
 export interface DaemonCloudAccountServicesOptions {
   readonly repository: () => Promise<VaultRepository>;
+  /** Minted once by trusted daemon composition for `cloud-account` only. */
   readonly writer: () => Promise<VaultFamilyWriter>;
   readonly probeKeyIfDue?: () => Promise<void>;
+  /** Null when this build has no Cloud (local-only): nothing is requested. */
   readonly cloud: DaemonCloudEndpoint | null;
   readonly fetch?: typeof fetch;
   readonly refreshIntervalMs?: number;
   readonly requestTimeoutMs?: number;
   readonly events?: CloudAccountAuthorityEvents;
+  /** Redacted outcome only: never a credential, URL or response body. */
   readonly onRefresh?: (result: CloudAccountRefreshResult) => void;
-  readonly revokeIssuedKey?: (apiKey: string) => Promise<void>;
 }
 
 export interface DaemonCloudAccountServices {
@@ -66,9 +86,26 @@ export interface DaemonCloudAccountServices {
   readonly availability: CloudAiCreditsAvailabilityService;
   readonly mcpConnections: CloudAccountMcpConnectionReader;
   readonly broker: DaemonModelBroker;
+  /**
+   * The only path from a daemon handler to Cloud with this account (CAN-6997):
+   * fenced to the credential generation, a 401 evicts it, no credential is
+   * returned. Refuses after `dispose`.
+   */
   readonly requests: CloudAccountRequestPort;
+  /** `core.integration.cloudAccount.*` over this composition. */
   readonly module: RuntimeModule;
+  /**
+   * Arms periodic refresh, including recovery after transient vault failures.
+   * Returns whether custody was readable; a failed read still arms it. Idempotent.
+   */
   start(): Promise<boolean>;
+  /**
+   * Stops and drains refresh and releases broker routes, settling once both
+   * finish. The module's service drains refresh in shutdown phase 4 and shuts
+   * the broker down in phase 6, without waiting on that drain, after pipeline
+   * hosts stop and before the vault closes; hosts may call it again.
+   * Idempotent; never rejects.
+   */
   dispose(): Promise<void>;
 }
 
@@ -80,6 +117,8 @@ export function createDaemonCloudAccountServices(
   options: DaemonCloudAccountServicesOptions,
 ): DaemonCloudAccountServices {
   const fetcher = options.fetch ?? fetch;
+  // Copy trusted configuration: callers cannot retarget a live credential by
+  // mutating the options object. Bind the encrypted record across restarts too.
   const cloud = options.cloud ? Object.freeze({ ...options.cloud }) : null;
   const endpointAuthority = cloud ? cloudAccountEndpointAuthority(cloud) : null;
   const baseUrl = (): string => (cloud ? cloud.baseUrl : noCloud());
@@ -144,6 +183,8 @@ export function createDaemonCloudAccountServices(
       }
       return { status: response.status, body };
     };
+  // Availability records its own 401s; the MCP connection reader does not,
+  // so its fetch evicts a rejected generation (CAN-6997).
   const request = jsonRequest(fetcher);
   const availability = createCloudAiCreditsAvailability({
     authority,
@@ -156,9 +197,11 @@ export function createDaemonCloudAccountServices(
     enabled: cloud !== null,
   });
   const broker = createDaemonModelBroker({
+    // No app session-failure sink: the daemon has no chat session to mark.
     proxy: new CodexGatewayProxyService(),
     authority,
     cloudBaseUrl: baseUrl,
+    // The endpoint is fixed per build; a different build is a different daemon.
     endpointEpoch: () => endpointAuthority ?? '',
     refreshAccount: async (): Promise<void> => {
       await refresher.refresh();
@@ -176,6 +219,7 @@ export function createDaemonCloudAccountServices(
   const operations = createCloudAccountModule({
     endpointAuthority,
     baseUrl: cloud?.baseUrl ?? null,
+    // Credential-free: the raw fetch, never the account's request port.
     signInMethods: createCloudSignInMethodsReader(
       cloud?.baseUrl ?? null,
       fetcher,
@@ -184,11 +228,11 @@ export function createDaemonCloudAccountServices(
     authority,
     refresher,
     probe,
+    // Refresh starts once a client first provisions this daemon's record.
     onProvisioned: () => void start().catch(() => false),
-    ...(options.revokeIssuedKey && {
-      revokeIssuedKey: options.revokeIssuedKey,
-    }),
   });
+  // Phase 4 (stop-schedulers) drains refresh. Phase 6 releases broker routes
+  // once phase 5 stopped pipeline hosts, before the vault closes in phase 7.
   const lifecycle: RuntimeService = {
     name: 'daemon.cloudAccount.refresh',
     plane: 'core',
@@ -212,16 +256,20 @@ export function createDaemonCloudAccountServices(
     stop = undefined;
     return (refreshDrain ??= (async (): Promise<void> => {
       const armed = refresher.dispose();
+      // A start still reading custody must settle before the vault closes.
       await starting?.catch(() => false);
       await armed;
     })());
   }
+  /** Idempotent; never rejects: composition disposes without awaiting. */
   function shutdownBroker(): Promise<void> {
     return (brokerShutdown ??= broker.shutdown().catch(() => undefined));
   }
+  /** Idempotent: every shutdown path shares one drain and one broker shutdown. */
   function dispose(): Promise<void> {
     requestLifetime.abort();
     mcpConnections.clear();
+    // A custody read can hold the drain; it must not hold the broker's routes.
     return (disposal ??= Promise.all([drainRefresh(), shutdownBroker()]).then(
       () => undefined,
     ));

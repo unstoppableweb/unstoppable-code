@@ -1,3 +1,7 @@
+// Pause input requests and answers (`builtin/pause` and `runs.using: host`
+// input steps): the one validation the executor applies and every host that
+// takes answers checks against before it resumes a run (CAN-6214). Pure and
+// browser-safe, so the web core and the desktop renderer share it.
 import type { PauseInputType, PipelineScalar } from './document';
 
 export interface PauseInputField {

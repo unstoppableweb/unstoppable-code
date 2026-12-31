@@ -15,6 +15,14 @@ import {
 import { SharedArtifactHostedError } from './hosted-client';
 import type { SharedArtifactPublisher } from './publish';
 
+/**
+ * `shared_artifact.publish` in main: an agent publishes a source for the
+ * audience the person chose, with no dialog. The first publish of a source
+ * creates its artifact, public link included when asked, in one commit; a
+ * later one revises the content and moves the access in place, so the link
+ * never changes. Turning a link off comes before a narrower audience, as the
+ * share panel orders it (`applySharedArtifactAccess`).
+ */
 export interface AgentPublishDeps {
   readonly publisher: Pick<
     SharedArtifactPublisher,
@@ -30,15 +38,18 @@ export interface AgentPublishDeps {
     isPublic: boolean,
     idempotencyKey: string,
   ) => Promise<SharedArtifact>;
+  /** The signed-in account's share link origin, or null. */
   readonly origin: () => Promise<string | null>;
 }
 
 export interface AgentPublishInput {
   readonly source: SharedArtifactSource;
+  /** The file, folder or visual's own title, used when `title` is omitted. */
   readonly defaultTitle: string;
   readonly title?: string;
   readonly audience?: AgentSharedArtifactAudience;
   readonly public?: boolean;
+  /** At most 200 printable characters; each step derives its own key. */
   readonly idempotencyKey: string;
 }
 
@@ -54,6 +65,11 @@ const REFUSAL_BY_CODE: Readonly<Record<string, SharedArtifactPublishRefusal>> =
     [SHARED_ARTIFACT_ERROR_CODES.uploadNotReady]: 'uploadNotReady',
   };
 
+/**
+ * A publisher or hosted failure as a refusal. `audienceStep`: the call named
+ * a team or organization, so a server `not_found` or `permission_denied`
+ * means the account can't share there.
+ */
 export function agentPublishRefusalOf(
   error: unknown,
   audienceStep: boolean,
@@ -100,11 +116,9 @@ function hasAudience(
   }
 }
 
+/** Who can open it now, by the share panel's General access rule. */
 export function agentPublishedAccess(
-  artifact: Pick<
-    SharedArtifact,
-    'public' | 'publicSharingAllowed' | 'takedown' | 'shareScope' | 'owner'
-  >,
+  artifact: SharedArtifact,
 ): SharedArtifactPublishedAccess {
   if (
     artifact.public.enabled &&
@@ -191,10 +205,15 @@ export async function publishArtifactForAgent(
     existing.latestRevision.revisionNumber;
   let changed = contentPublished;
   let step: 'public-off' | 'audience' | 'public-on' = 'public-off';
+  // "Only me" means only me: narrowing to private turns an existing link off.
+  // `public: true` with a private audience deliberately keeps it on, as the
+  // share panel allows an owner-only artifact with a public link.
   const turnLinkOff =
     input.public === false ||
     (input.public === undefined && input.audience?.scope === 'private');
   try {
+    // The link goes off before the audience narrows, so it is never public
+    // under an owner the person didn't choose.
     if (turnLinkOff && current.public.enabled) {
       current = await deps.setPublic(
         current.id,
@@ -222,6 +241,9 @@ export async function publishArtifactForAgent(
       changed = true;
     }
   } catch (error) {
+    // Only the audience step's not_found or permission_denied is the
+    // audience's (a team or organization it can't reach, or a move to private
+    // only the creator may make); a public-link step's is not.
     return {
       status: 'refused',
       ...agentPublishRefusalOf(error, step === 'audience'),

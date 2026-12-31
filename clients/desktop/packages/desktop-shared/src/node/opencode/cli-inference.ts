@@ -23,6 +23,7 @@ export interface CliOpenCodeInference {
   failureError(fallback?: unknown): Error & { api_error_status?: number };
 }
 
+/** The shared broker retains the cloud key; the worker sees only a loopback lease. */
 export async function openCliOpenCodeInference(options: {
   model: string;
   account: CliOpenCodeAccount;
@@ -110,6 +111,7 @@ export async function openCliOpenCodeInference(options: {
       },
     });
     if (closed) {
+      // Registration may finish after abort closed the starting listener.
       broker.unregisterRoute(lease.routeId);
       await broker.shutdown();
       throw new Error('OpenCode inference setup stopped.');

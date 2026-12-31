@@ -17,12 +17,19 @@ import type { CopilotReceiptStorage } from './receipt-storage';
 import { loadRequiredNodeModule } from './node-module-loader';
 import { CopilotRecipientFailure } from './failure';
 
+/**
+ * The structural shape of a provider process host child (CAN-4118's
+ * ProviderProcess). Declared here because this package imports nothing from
+ * desktop-shared; Electron main passes the host's spawnProviderProcess.
+ */
 export interface CopilotProcess {
+  /** Undefined until the child has started. */
   readonly pid: number | undefined;
-  readonly spawned?: Promise<void>;
+  /** Null when the request ignored stdin. */
   readonly stdin: Writable | null;
   readonly stdout: Readable;
   readonly stderr: Readable;
+  /** The CLI itself exited; 'close' can follow much later. */
   once(
     event: 'exit',
     listener: (code: number | null, signal: NodeJS.Signals | null) => void,
@@ -32,6 +39,7 @@ export interface CopilotProcess {
     listener: (code: number | null, signal: NodeJS.Signals | null) => void,
   ): this;
   once(event: 'error', listener: (error: Error) => void): this;
+  /** TERM to the group, then KILL after the grace; idempotent; resolves after close. */
   stop(options?: { readonly graceMs?: number }): Promise<void>;
 }
 
@@ -58,13 +66,16 @@ export interface CopilotRuntimeOptions {
   receiptStorage?: CopilotReceiptStorage;
   env: NodeJS.ProcessEnv;
   signal: AbortSignal;
+  /** Starts the CLI; Electron main passes the provider process host's spawner (CAN-4118). */
   spawnProcess: CopilotProcessSpawner;
+  /** Attribution for the provider process host; ids go through copilotProcessOwnerId. */
   owner: CopilotProcessOwner;
 }
 
 export interface CopilotRecipientIdentity {
   readonly runtimeId: string;
   readonly pid: number;
+  /** Spawn identity on the host's monotonic clock, disambiguated by runtimeId. */
   readonly started: number;
 }
 
@@ -72,12 +83,14 @@ export interface OwnedCopilotRuntime {
   readonly identity: CopilotRecipientIdentity;
   isClosed(): boolean;
   client: CopilotClient;
+  /** Resolves when the native process has been reaped. */
   exited: Promise<void>;
   close(): Promise<void>;
 }
 
 export const MAX_CONSECUTIVE_OBSERVATION_FAILURES = 5;
 
+/** The provider process host refuses an empty owner id or one over 200 characters (CAN-4118). */
 export function copilotProcessOwnerId(id: string): string {
   if (id.length === 0) return 'copilot-unidentified';
   if (id.length > 200)
@@ -85,6 +98,12 @@ export function copilotProcessOwnerId(id: string): string {
   return id;
 }
 
+/**
+ * The host owns the detached process group; the official SDK owns JSON-RPC.
+ * Its stdio factory does not expose a spawn/kill boundary, so use its supported
+ * authenticated loopback connection to an explicitly owned native child.
+ * Nothing listens until requested, and no runtime survives owner shutdown.
+ */
 export async function startCopilotRuntime(
   options: CopilotRuntimeOptions,
 ): Promise<OwnedCopilotRuntime> {
@@ -113,6 +132,8 @@ export async function startCopilotRuntime(
       '--no-remote-export',
       '--disable-builtin-mcps',
       '--no-bash-env',
+      // The host supplies every identity per session; the runtime must not
+      // adopt a gh login or stored CLI credentials on its own.
       '--no-auto-login',
     ],
     cwd: options.workingDirectory,
@@ -121,6 +142,7 @@ export async function startCopilotRuntime(
       kind: options.owner.kind,
       id: copilotProcessOwnerId(options.owner.id),
     },
+    // The CLI reads no input; keep its stdin on the null device.
     stdin: 'ignore',
   });
   const started = performance.now();
@@ -139,6 +161,7 @@ export async function startCopilotRuntime(
     (notStarted ??= new Error(
       'Copilot could not start. Reconnect it in Settings.',
     ));
+  // A descendant can hold the CLI's pipes open long after the CLI exits.
   child.once('exit', () => {
     childExited = true;
   });
@@ -146,11 +169,13 @@ export async function startCopilotRuntime(
     childClosed = true;
     reap();
   });
+  // ProviderProcess emits error at most once, then close (CAN-4118).
   child.once('error', (error) => {
     childErrored = true;
     spawnEnoent = Reflect.get(error, 'code') === 'ENOENT';
     startupFailure?.(couldNotStart());
   });
+  // Setup output can contain credentials. Drain it; never forward it to logs.
   child.stderr.resume();
   let client: CopilotClient | undefined;
   let closing: Promise<void> | undefined;
@@ -172,15 +197,18 @@ export async function startCopilotRuntime(
   let receiptConfirmed = false;
   let failedObservations = 0;
   const childIsRunning = (): boolean => !childExited && !childClosed;
+  // Once the CLI has exited its pid may be reused; survivors are reaped by identity.
   const stopChild = (): Promise<void> =>
     childIsRunning() ? child.stop() : Promise.resolve();
-  const observeDescendants = (confirm = true): Promise<void> => {
+  const observeDescendants = (): Promise<void> => {
     if (observation) return observation;
     if (!child.pid || !childIsRunning()) return Promise.resolve();
     observation = snapshotCopilotDescendants(child.pid, !!receipt)
       .then(
         async (descendants) => {
           failedObservations = 0;
+          // The OS query is asynchronous; do not admit a replacement root
+          // whose PID was reused while enumeration was in flight.
           if (!childIsRunning()) return;
           for (const descendant of descendants) {
             const key = `${descendant.pid}:${descendant.started}`;
@@ -195,7 +223,7 @@ export async function startCopilotRuntime(
           }
           try {
             await receipt?.save(Array.from(observedDescendants.values()));
-            if (confirm && descendants.some((row) => row.pid === child.pid))
+            if (descendants.some((row) => row.pid === child.pid))
               receiptConfirmed = true;
           } catch (error) {
             ownershipLimitReached = true;
@@ -203,6 +231,7 @@ export async function startCopilotRuntime(
           }
         },
         (error: unknown) => {
+          // Count each probe once, however many callers share it.
           failedObservations++;
           throw error;
         },
@@ -212,6 +241,11 @@ export async function startCopilotRuntime(
       });
     return observation;
   };
+  // A busy host can push one OS process query past its deadline. Earlier
+  // observations stay owned, so only a hard limit or repeated failures mean
+  // ownership was lost. Probes never overlap, so descendants can go
+  // unrecorded until the runtime stops, for up to
+  // MAX_CONSECUTIVE_OBSERVATION_FAILURES × (probe timeout + tick).
   const ownershipLost = (): boolean =>
     ownershipLimitReached ||
     failedObservations >= MAX_CONSECUTIVE_OBSERVATION_FAILURES;
@@ -221,25 +255,25 @@ export async function startCopilotRuntime(
       options.signal.removeEventListener('abort', abort);
       if (observationTimer) clearInterval(observationTimer);
       let cleanupError = observationError;
-      const recordCleanupError = (error: unknown): void => {
-        cleanupError ??=
-          error instanceof Error
-            ? error
-            : new Error('Copilot process cleanup failed.');
-      };
       const cleanup = async (
         operation: () => Promise<unknown>,
       ): Promise<void> => {
         await withCopilotCleanupDeadline(
           Promise.resolve().then(operation),
-        ).catch(recordCleanupError);
+        ).catch((error: unknown) => {
+          cleanupError ??=
+            error instanceof Error
+              ? error
+              : new Error('Copilot process cleanup failed.');
+        });
       };
-      await withCopilotCleanupDeadline(observeDescendants()).catch(
-        (error: unknown) => {
-          if (ownershipLost()) {
-            recordCleanupError(error);
-            return;
-          }
+      // A transient final probe falls back to the descendants already
+      // observed; it shares the polling failure budget. A probe that outlives
+      // the cleanup deadline still fails cleanup; a warning it logs later is
+      // only diagnostic.
+      await cleanup(() =>
+        observeDescendants().catch((error: unknown) => {
+          if (ownershipLost()) throw error;
           const detail = describeCopilotProcessFailure(error);
           process.emitWarning(
             'Copilot process ownership could not be confirmed during cleanup; using the processes observed earlier.',
@@ -248,11 +282,16 @@ export async function startCopilotRuntime(
               ...(detail ? { detail } : {}),
             },
           );
-        },
+        }),
       );
+      const descendants = Array.from(observedDescendants.values());
       if (hostOperatingSystem() === 'win32') {
+        // taskkill needs the live parent to discover its tree. RPC shutdown
+        // first would orphan tool processes before Windows can enumerate them.
         await cleanup(stopChild);
       } else {
+        // URI clients do not own their server. Flush owned sessions before
+        // escalating, but an unresponsive RPC is not a reason to skip the kill.
         try {
           if (client && childIsRunning())
             await withCopilotCleanupDeadline(
@@ -265,18 +304,15 @@ export async function startCopilotRuntime(
           await withCopilotCleanupDeadline(exited).catch(() => undefined);
         }
       }
-      await cleanup(() =>
-        terminateCopilotDescendants(Array.from(observedDescendants.values())),
-      );
+      await cleanup(() => terminateCopilotDescendants(descendants));
       await cleanup(() => stopping ?? stopChild());
       if (client) await cleanup(() => client?.forceStop() ?? Promise.resolve());
       await cleanup(() => exited);
+      // A late observation may still be writing after the wrapper's deadline.
       if (!cleanupError && !observation && receipt)
-        await withCopilotCleanupDeadline(
-          receipt
-            .removeIfReaped(Array.from(observedDescendants.values()))
-            .catch(recordCleanupError),
-        ).catch(() => undefined);
+        await cleanup(() =>
+          receipt.removeIfReaped(Array.from(observedDescendants.values())),
+        );
       if (cleanupError) throw cleanupError;
     })();
     return closing;
@@ -337,16 +373,15 @@ export async function startCopilotRuntime(
       if (options.signal.aborted) onAbort();
       if (childErrored || childClosed) onExit();
     });
-    const firstObservation = child.spawned
-      ? child.spawned.then(() => observeDescendants(false))
-      : observeDescendants();
     const [port] = await Promise.all([
       portReady,
-      firstObservation.catch((error: unknown) => {
+      observeDescendants().catch((error: unknown) => {
         if (ownershipLost()) throw error;
       }),
     ]);
     options.signal.throwIfAborted();
+    // The desktop entry is V8 bytecode and has no dynamic-import callback.
+    // Load the SDK's official CJS export lazily through the packaged resolver.
     const sdk = loadRequiredNodeModule<typeof CopilotSdkModule>({
       moduleId: '@github/copilot-sdk',
       requireFrom: __filename,
@@ -401,12 +436,15 @@ export async function startCopilotRuntime(
         `Copilot CLI ${options.expectedVersion} is required. Reconnect Copilot in Settings.`,
         'version_mismatch',
       );
+    // A failed first probe is transient like any other; polling retries it.
     await observeDescendants().catch((error: unknown) => {
       if (ownershipLost()) throw error;
     });
     options.signal.throwIfAborted();
     if (receipt && !receiptConfirmed)
       throw new Error('Copilot process ownership could not be inspected.');
+    // Keep identities before a crash can orphan separate PTY/process groups.
+    // Only one bounded enumeration can be in flight per owned runtime.
     observationTimer = setInterval(() => {
       if (observation) return;
       void observeDescendants().catch((error: unknown) => {
@@ -430,6 +468,8 @@ export async function startCopilotRuntime(
     };
   } catch (error) {
     await close();
+    // A missing working directory is also ENOENT; only a missing executable
+    // has a closed cause. Other spawn errors stay unclassified.
     if (
       error === notStarted &&
       spawnEnoent &&

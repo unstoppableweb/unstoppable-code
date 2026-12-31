@@ -1,8 +1,11 @@
+// Keep a bounded set of recent worktrees’ browser views alive across switches.
+
 import { useBrowserStore } from '@/stores/browserStore';
 import { useChatStore } from '@/stores/chatStore';
 
 const MAX_WARM_WORKTREES = 3;
 
+/** Oldest-left first; keyed by the surface's `${projectId}/${worktreeId}`. */
 const warmWorktrees = new Map<
   string,
   { projectId: string; worktreeId: string }
@@ -19,6 +22,7 @@ function releaseWarmWorktree(key: string): void {
     .releaseWorktreeViews(entry.projectId, entry.worktreeId);
 }
 
+/** Keeps a just-left worktree's views alive, releasing the oldest beyond the limit. */
 export function keepBrowserWorktreeViewsWarm(
   key: string,
   projectId: string,
@@ -27,6 +31,8 @@ export function keepBrowserWorktreeViewsWarm(
   warmWorktrees.delete(key);
   warmWorktrees.set(key, { projectId, worktreeId });
   if (!evictionQueued) {
+    // React can unmount the old surface well before the incoming one mounts.
+    // Wait for navigation state to settle, then protect the selected worktree.
     evictionQueued = true;
     const generation = evictionGeneration;
     queueMicrotask(() => {
@@ -45,10 +51,12 @@ export function keepBrowserWorktreeViewsWarm(
   }
 }
 
+/** A surface for this worktree mounted again; its views are in use. */
 export function forgetWarmBrowserWorktree(key: string): void {
   warmWorktrees.delete(key);
 }
 
+/** Test-only: forget warm worktrees without releasing their views. */
 export function resetWarmBrowserWorktreesForTest(): void {
   warmWorktrees.clear();
   evictionGeneration += 1;

@@ -18,6 +18,12 @@ import {
   isPrivatePartitionOfWorkspace,
 } from './partition-key';
 
+/**
+ * Durable repeat-task skill suggestion state (CAN-385), written atomically.
+ * Core-daemon is its single writer (CAN-9911); Electron main's scanner
+ * changes it only through typed daemon instructions. Lost or corrupt state
+ * only means suggestions can recur.
+ */
 export const MAX_SUGGESTION_MEMBERS = 15;
 
 export interface SuggestionMember {
@@ -36,8 +42,11 @@ export interface StoredSkillSuggestion {
   proposedDescription: string;
   parameters: string[];
   chainSkills: string[];
+  /** Redacted examples; never kept for private partitions or once resolved. */
   exemplars: string[];
+  /** Up to {@link MAX_SUGGESTION_MEMBERS} member shapes for live matching. */
   members: SuggestionMember[];
+  /** Cluster members plus every distinct live match; never duplicated. */
   matchedTurnIds: string[];
   showCount: number;
   createdAt: number;
@@ -55,6 +64,7 @@ export interface SkillSuggestionsFile {
   version: 1;
   suggestions: StoredSkillSuggestion[];
   lastBannerShownAt: number | null;
+  /** Last scan per partition key, recorded for finished and failed scans. */
   lastScanAt: Record<string, number>;
   consecutiveBannerDismissals: number;
   bannerPausedUntil: number | null;
@@ -63,6 +73,8 @@ export interface SkillSuggestionsFile {
 
 export const OPEN_STATES: ReadonlySet<SkillSuggestionState> =
   new Set<SkillSuggestionState>(['confirmed', 'shown']);
+export const RESOLVED_STATES: ReadonlySet<SkillSuggestionState> =
+  new Set<SkillSuggestionState>(['accepted', 'dismissed', 'expired']);
 
 export function isOpenSuggestion(suggestion: StoredSkillSuggestion): boolean {
   return OPEN_STATES.has(suggestion.state);
@@ -204,6 +216,7 @@ export function parseSkillSuggestionsFile(
   return result;
 }
 
+/** Appends a turn id unless it is already counted. Returns whether it was new. */
 export function addMatchedTurn(
   suggestion: StoredSkillSuggestion,
   turnId: string,
@@ -215,6 +228,10 @@ export function addMatchedTurn(
   return true;
 }
 
+/**
+ * Terminal transition. Neither raw text nor prompt-derived member tokens are
+ * kept once a suggestion is resolved; only open suggestions match live turns.
+ */
 export function resolveStoredSuggestion(
   suggestion: StoredSkillSuggestion,
   state: 'accepted' | 'dismissed' | 'expired',
@@ -226,6 +243,12 @@ export function resolveStoredSuggestion(
   suggestion.members = [];
 }
 
+/**
+ * The preference was turned off: open suggestions are dropped and the
+ * backfill restarts on re-enable; resolved suggestions stay resolved so
+ * dismissed work is never proposed again. Returns whether anything changed,
+ * so an already-reset state is not rewritten.
+ */
 export function resetForPreferenceOff(state: SkillSuggestionsFile): boolean {
   const before = state.suggestions.length;
   state.suggestions = state.suggestions.filter(
@@ -247,6 +270,7 @@ export interface WorkspacePurgeResult {
   matchesRemoved: number;
 }
 
+/** Match ids carry workspace and chat but not day, so days are not checked. */
 function meetsStoredGroupRule(suggestion: StoredSkillSuggestion): boolean {
   const ids = suggestion.matchedTurnIds;
   if (suggestion.kind === 'chain') return ids.length >= MIN_CHAIN_CHATS;
@@ -256,6 +280,7 @@ function meetsStoredGroupRule(suggestion: StoredSkillSuggestion): boolean {
   );
 }
 
+/** A deleted workspace's private suggestions and turn ids are dropped. */
 export function purgeWorkspaceFromState(
   state: SkillSuggestionsFile,
   workspaceId: string,
@@ -265,6 +290,7 @@ export function purgeWorkspaceFromState(
   state.suggestions = state.suggestions.filter(
     (entry) => !isPrivatePartitionOfWorkspace(entry.partition, workspaceId),
   );
+  // Its private partitions' scan times go too (CAN-9911).
   for (const key of Object.keys(state.lastScanAt)) {
     if (isPrivatePartitionOfWorkspace(key, workspaceId))
       delete state.lastScanAt[key];
@@ -276,6 +302,8 @@ export function purgeWorkspaceFromState(
       (id) => matchIdProjectId(id) !== workspaceId,
     );
     matchesRemoved += suggestion.matchedTurnIds.length - kept.length;
+    // Examples and member tokens carry no workspace, so any that may have
+    // come from the deleted one are dropped.
     if (kept.length !== suggestion.matchedTurnIds.length) {
       suggestion.exemplars = [];
       suggestion.members = [];
@@ -283,6 +311,10 @@ export function purgeWorkspaceFromState(
     }
     suggestion.matchedTurnIds = kept;
   }
+  // Like a scan, an open suggestion this purge leaves below its group rule
+  // goes. One that still meets it can no longer match without its member
+  // tokens, so it expires and the next scan may propose it again. Resolved
+  // ones stay so dismissed work is never proposed again.
   state.suggestions = state.suggestions.filter(
     (entry) =>
       !touched.has(entry) ||
@@ -294,6 +326,7 @@ export function purgeWorkspaceFromState(
       resolveStoredSuggestion(entry, 'expired', now);
     }
   }
+  // A pending backfill skips chats whose workspace no longer exists.
   return {
     suggestionsRemoved: before - state.suggestions.length,
     matchesRemoved,
@@ -302,7 +335,9 @@ export function purgeWorkspaceFromState(
 
 export interface SkillSuggestionsRegistryOptions {
   readonly platform: PlatformOperatingSystem;
+  /** `<data>/skill-suggestions.json`. */
   path: string;
+  /** Content-free diagnostics: never a suggestion, prompt or partition. */
   warn?: (message: string) => void;
 }
 
@@ -343,6 +378,7 @@ export class SkillSuggestionsRegistry {
     return this.cache;
   }
 
+  /** A complete sibling file renamed into place: never seen half-written. */
   private async write(state: SkillSuggestionsFile): Promise<void> {
     const path = this.options.path;
     await mkdir(dirname(path), { recursive: true });
@@ -360,10 +396,15 @@ export class SkillSuggestionsRegistry {
     }
   }
 
+  /** A deep copy, so callers cannot mutate the cache outside `update`. */
   read(): Promise<SkillSuggestionsFile> {
     return this.serialize(async () => structuredClone(await this.load()));
   }
 
+  /**
+   * Serialized read-modify-write. The mutator edits a draft; returning
+   * `false` skips the write. The cache only changes once the write lands.
+   */
   update<T>(
     mutator: (draft: SkillSuggestionsFile) => T | false,
   ): Promise<T | false> {

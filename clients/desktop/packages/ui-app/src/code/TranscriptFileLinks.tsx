@@ -30,6 +30,15 @@ import {
 
 export type { FileLinkLineLocation };
 
+/**
+ * Host surface for agent-authored links to workspace files (CAN-3172).
+ *
+ * Transcript markdown comes from an agent, so a path-like target
+ * (`src/a.ts`, `/workspace/src/a.ts`, `file:///workspace/src/a.ts`) names a
+ * file in the agent's working directory, never a site route. When a host can
+ * resolve and show those files it supplies `openFileLink`; otherwise path-like
+ * links render as inert, readable text (CAN-2440).
+ */
 export interface TranscriptFileLinkInteraction {
   readonly turnFiles?: TranscriptTurnFilesInteraction;
   readonly previewScope?: {
@@ -37,6 +46,20 @@ export interface TranscriptFileLinkInteraction {
     worktreeId: string;
     chatId?: string;
   };
+  /**
+   * Open `href` in the host's file viewer. Resolves `false` when the target is
+   * not an existing file inside the workspace (outside the working directory,
+   * deleted, or not a file path at all). Rejections leave the link actionable
+   * so transient transport failures can be retried. A rejection marked with
+   * `withFileLinkFailure` says why beside the link: a missing file leaves it
+   * inert, a sleeping project keeps it actionable (CAN-6665). Omit to keep
+   * path-like links inert.
+   *
+   * A link with a line suffix (`src/a.ts:12-20`, `src/a.ts#L12`) arrives with
+   * the suffix stripped from `href` and parsed into `location` (CAN-4275);
+   * hosts resolve `href` unchanged and reveal `location` once the file is
+   * shown. Links without a location are called with `href` alone.
+   */
   readonly openFileLink?: (
     href: string,
     location?: FileLinkLineLocation,
@@ -50,6 +73,10 @@ export function useTranscriptFileLinkInteraction(): TranscriptFileLinkInteractio
   return useContext(TranscriptFileLinkInteractionContext);
 }
 
+/**
+ * Opt a transcript subtree into the agent-transcript link policy. Absent (or
+ * `null`) leaves agent prose on the default markdown options.
+ */
 export function TranscriptFileLinkInteractionProvider({
   value,
   children,
@@ -83,6 +110,7 @@ function TranscriptFileLinkAnchor(props: AnchorProps): JSX.Element {
     return <TranscriptMarkdownAnchor {...props} />;
   }
   if (state === 'unavailable') {
+    // Not an existing workspace file: fall back to the readable inert text.
     return (
       <span data-file-link-state="unavailable">
         <FileLinkStatus failure={failure}>
@@ -92,6 +120,9 @@ function TranscriptFileLinkAnchor(props: AnchorProps): JSX.Element {
     );
   }
 
+  // External links were classified above on the full href; the suffix is
+  // parsed only for local targets, and a stripped href that would navigate
+  // keeps the original, unlocated link.
   const parsed = parseFileLinkLineSuffix(href);
   const location =
     parsed.location !== null && !isNavigableTranscriptHref(parsed.href)
@@ -116,6 +147,7 @@ function TranscriptFileLinkAnchor(props: AnchorProps): JSX.Element {
       (error: unknown): void => {
         pending.current = false;
         const reason = fileLinkFailureOf(error);
+        // A missing file is final; anything else can be tried again.
         setFailure(reason);
         setState(reason?.kind === 'missing' ? 'unavailable' : 'idle');
       },
@@ -137,6 +169,11 @@ function TranscriptFileLinkAnchor(props: AnchorProps): JSX.Element {
   );
 }
 
+/**
+ * Agent-transcript markdown options with workspace-file links. `file://`
+ * targets survive URL sanitizing so the anchor can hand them to the host; it
+ * never renders them as navigable anchors.
+ */
 export const TRANSCRIPT_FILE_LINK_MARKDOWN_OPTIONS: MarkdownOptions = {
   ...TRANSCRIPT_MARKDOWN_OPTIONS,
   allowLocalFileLinks: true,
@@ -147,6 +184,10 @@ export const TRANSCRIPT_FILE_LINK_MARKDOWN_OPTIONS: MarkdownOptions = {
   },
 };
 
+/**
+ * The markdown options agent prose should use under the current provider, or
+ * `undefined` when no host opted in (default markdown options).
+ */
 export function useTranscriptProseOptions(): MarkdownOptions | undefined {
   return useContext(TranscriptFileLinkInteractionContext) === null
     ? undefined

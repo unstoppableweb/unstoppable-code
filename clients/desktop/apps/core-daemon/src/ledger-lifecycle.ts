@@ -17,6 +17,7 @@ import {
   notifyLedgerContainerArchived,
   notifyLedgerContainerMoved,
   notifyLedgerContainerPurged,
+  notifyLedgerContainerRemovedExternally,
   notifyLedgerContainerRestored,
   notifyLedgerWorkspaceDeleted,
   recordLedgerMoveIntent,
@@ -52,15 +53,33 @@ import {
   type LedgerSyncControlOrder,
   type LedgerSyncFacts,
 } from '@canopy/protocol/canopy-core';
-import type { DaemonLedgerDelegates } from './ledger-delegates';
 import type { DaemonLedgerHost } from './ledger-host';
-import type { DaemonLedgerLocalReads } from './ledger-local-reads';
 
+/*
+ * CAN-9905 LG-3b1/LG-3b2 (boss Rulings 16:18, 16:56 and 17:31 UK Dec 14): the
+ * Agent Ledger's lifecycle, session-end sweep and sync run on core-daemon,
+ * over the store it alone writes. Main's participants arrive as the
+ * `core.ledger.lifecycle.*`, `workspace.capture`, `intent.record`,
+ * `session.ended` and `sync.control` operations. Sync reaches the mirror
+ * through the daemon's own cloud custody (Ruling 12:00 R4).
+ *
+ * What only main holds, the daemon reads back over the Ledger host channel:
+ * - workspace, worktree, Work Entry and archive reads (Q3, TRANSITIONAL until
+ *   L6 moves those stores), with main's own strict readers;
+ * - a delegate's run generation and whether a chat is archived;
+ * - workspace ownership and the mirror's `ledger-global-v1` capability.
+ * Main's admission fences (a delegate's sweep, a pipeline execution) are held
+ * across the boundary by a two-phase lease (gap fix 2): main enters the fence
+ * and holds it until the daemon releases the lease or it expires.
+ */
+
+/** Main's answer to one read-back over the host channel. */
 export type LedgerHostAsk = (
   port: LedgerHostPort,
   args: unknown,
 ) => Promise<unknown>;
 
+/** A lease outcome as main's fence reports it. */
 export type LedgerLeaseOutcome = 'applied' | 'superseded' | 'unknown';
 
 type LeaseGrant =
@@ -71,6 +90,12 @@ type LeaseGrant =
     }
   | { readonly granted: false; readonly outcome: LedgerLeaseOutcome };
 
+/**
+ * Runs `apply` only while main holds the named admission fence (gap fix 2).
+ * The lease ends at `expiresAt`: `apply` is aborted then and the outcome is
+ * `unknown`, as is any failure to reach main. Main reports the fence's own
+ * outcome on release.
+ */
 export async function withLedgerHostLease(
   ask: LedgerHostAsk,
   admission: {
@@ -112,26 +137,39 @@ export async function withLedgerHostLease(
 
 export interface DaemonLedgerLifecycleOptions {
   readonly ask: LedgerHostAsk;
-  readonly delegates?: () => DaemonLedgerDelegates | undefined;
+  /** A content-free diagnostic: a step and a reason code. */
   readonly log: (kind: string, reason: string) => void;
+  /** The daemon's cloud custody; absent without a provisioned account. */
   readonly cloud?: () =>
     | {
         readonly authority: Pick<CloudAccountAuthority, 'read'>;
         readonly requests: CloudAccountRequestPort;
       }
     | undefined;
+  /** The mirror refused summaries: main reads enforced settings again. */
   readonly onSyncProhibited?: () => void;
-  readonly ownedChatTabs?: () =>
-    | LedgerHostPorts['readChatTabsFile']
-    | undefined;
-  readonly localReads?: DaemonLedgerLocalReads;
 }
 
 export interface DaemonLedgerLifecycle {
   readonly module: RuntimeModule;
+  /** Waits for queued lifecycle work, before the store closes. */
   close(): Promise<void>;
 }
 
+/**
+ * Admits main's sync on/off controls in main's own order (CAN-9905, Ruling
+ * 07:35 UK Dec 16). Only `enable` and `stop` set whether sync runs, so only
+ * they are ordered: the last admitted `(epoch, seq)` among them is kept, and
+ * a lower `seq` in the same epoch is refused before anything is applied, so a
+ * late On cannot undo a newer Off. Another epoch (main restarted) is never
+ * refused and becomes current; the same `seq` again is a retry and is
+ * admitted. `facts`, `request` and `rebindGuest`, and any control without
+ * `order`, are admitted whatever their place and leave the record alone, so a
+ * newer one of them never refuses an older On or Off. The check and the
+ * record run before the handler's first await: arrival order is admission
+ * order. Admission is not completion; a `stop` still running may finish
+ * after a newer control is applied.
+ */
 export function createLedgerSyncControlOrder(
   log: DaemonLedgerLifecycleOptions['log'],
 ): {
@@ -162,6 +200,7 @@ function mainOnly(): never {
   throw new LedgerHostPortsUnavailableError();
 }
 
+/** Main checks archive manifests; the daemon never reads one itself. */
 function mainOnlyManifestCheck(
   value: unknown,
 ): value is ArchivedContainerManifest {
@@ -169,27 +208,10 @@ function mainOnlyManifestCheck(
   return mainOnly();
 }
 
-async function readOwnedChatArchived(
-  readTabs: LedgerHostPorts['readChatTabsFile'],
-  target: { readonly projectId: string; readonly worktreeId: string },
-  chatId: string,
-): Promise<boolean> {
-  const { projectId, worktreeId } = target;
-  await readTabs(projectId, worktreeId);
-  const { resolveDaemonChatLegacyPaths } = await import('./chat-host-ports');
-  const { readCommittedChatIndexes } =
-    await import('@canopy/core-runtime/node/chat/storage/chat-storage-read');
-  const committed = await readCommittedChatIndexes(
-    resolveDaemonChatLegacyPaths(projectId, worktreeId),
-  );
-  return (
-    committed?.archive.archived.some(({ tab }) => tab.id === chatId) ?? false
-  );
-}
-
+/** The daemon's ports for the Ledger engine (`installLedgerHostPorts`). */
 function daemonLedgerHostPorts(
   host: DaemonLedgerHost,
-  { ask, log, ownedChatTabs, localReads }: DaemonLedgerLifecycleOptions,
+  { ask, log }: DaemonLedgerLifecycleOptions,
 ): LedgerHostPorts {
   return {
     callLedgerStore: (method, args) => host.callStore(method, args),
@@ -198,6 +220,7 @@ function daemonLedgerHostPorts(
       const mayExist = await host.databaseMayExist();
       return { isFile: (): boolean => mayExist };
     },
+    // The lifecycle reads container persistence back from main, below.
     getArchivedContainerDir: mainOnly,
     getArchivedContainerManifestPath: mainOnly,
     getWorkspaceWorkEntriesFilePath: mainOnly,
@@ -205,81 +228,63 @@ function daemonLedgerHostPorts(
     parseWorkEntriesFile: mainOnly,
     readWorkspaceIndex: mainOnly,
     readWorkspaceWorktreesUnlocked: mainOnly,
-    readChatTabsFile: (projectId, worktreeId) => {
-      const owned = ownedChatTabs?.();
-      if (owned) return owned(projectId, worktreeId);
-      return ask('chatTabs', { projectId, worktreeId }) as ReturnType<
+    readChatTabsFile: (projectId, worktreeId) =>
+      ask('chatTabs', { projectId, worktreeId }) as ReturnType<
         LedgerHostPorts['readChatTabsFile']
-      >;
-    },
+      >,
     getWorkspaceWorktreeCreatedAt: (workspaceId, worktreeId) =>
-      localReads
-        ? localReads.worktreeCreatedAt(workspaceId, worktreeId)
-        : (ask('worktreeCreatedAt', { workspaceId, worktreeId }) as Promise<
-            string | null
-          >),
+      ask('worktreeCreatedAt', { workspaceId, worktreeId }) as Promise<
+        string | null
+      >,
     readWorkEntriesFile: (workspaceId) =>
-      localReads
-        ? localReads.workEntries(workspaceId)
-        : (ask('workEntries', { workspaceId }) as ReturnType<
-            LedgerHostPorts['readWorkEntriesFile']
-          >),
+      ask('workEntries', { workspaceId }) as ReturnType<
+        LedgerHostPorts['readWorkEntriesFile']
+      >,
     recordAppDiagnostic: (record) => log(record.kind, record.reason),
+    // LG-3b2: sync runs here, so the purge drains in process (LD10).
     requestLedgerSync: () => requestLedgerSync(),
     drainLedgerScopeBeforePurge: (ledgerId) =>
       drainLedgerScopeBeforePurge(ledgerId),
-    lifecyclePersistence:
-      localReads?.lifecyclePersistence ??
-      ledgerLifecyclePersistenceReadBack((read) =>
-        ask('lifecyclePersistence', read),
-      ),
+    lifecyclePersistence: ledgerLifecyclePersistenceReadBack((read) =>
+      ask('lifecyclePersistence', read),
+    ),
   };
 }
 
+/**
+ * Composes the Ledger lifecycle and session-end sweep on the daemon and
+ * the module serving main's participants. Installs the engine's host ports.
+ */
 export function createDaemonLedgerLifecycle(
   host: DaemonLedgerHost,
   options: DaemonLedgerLifecycleOptions,
 ): DaemonLedgerLifecycle {
-  const { ask, delegates, log, ownedChatTabs } = options;
+  const { ask } = options;
+  // This daemon owns the Ledger of its process; in a test process that
+  // already holds ports (main's, or an earlier daemon's) it takes over, and
+  // the engine is rebuilt over its ports.
   const uninstall = installLedgerHostPorts(
     daemonLedgerHostPorts(host, options),
     { replace: true },
   );
   resetDesktopLedgerLifecycle();
-  registerLedgerDelegateGenerationSource((target, delegationId) => {
-    const owned = delegates?.();
-    return owned
-      ? owned.generation(target, delegationId)
-      : (ask('delegateGeneration', { target, delegationId }) as Promise<
-          number | null | 'gone'
-        >);
-  });
-  registerLedgerChatArchivedSource(async (target, chatId) => {
-    const readTabs = ownedChatTabs?.();
-    let archived: boolean | null = null;
-    try {
-      archived = readTabs
-        ? await readOwnedChatArchived(readTabs, target, chatId)
-        : ((await ask('chatArchived', { target, chatId })) as boolean | null);
-    } catch {}
-    if (archived === null)
-      log(
-        'ledger_lifecycle_failed',
-        'session_end_sweep: CHAT_ARCHIVED_UNREADABLE',
-      );
-    return archived;
-  });
+  registerLedgerDelegateGenerationSource(
+    (target, delegationId) =>
+      ask('delegateGeneration', { target, delegationId }) as Promise<
+        number | null | 'gone'
+      >,
+  );
+  registerLedgerChatArchivedSource(
+    (target, chatId) =>
+      ask('chatArchived', { target, chatId }) as Promise<boolean | null>,
+  );
   registerLedgerDelegateSweepAdmission(
-    (target, delegationId, runGeneration, apply) => {
-      const owned = delegates?.();
-      if (owned)
-        return owned.admission(target, delegationId, runGeneration, apply);
-      return withLedgerHostLease(
+    (target, delegationId, runGeneration, apply) =>
+      withLedgerHostLease(
         ask,
         { kind: 'delegateSweep', key: { target, delegationId, runGeneration } },
         apply,
-      );
-    },
+      ),
   );
   const facts = configureDaemonLedgerSync(options);
   const syncOrder = createLedgerSyncControlOrder(options.log);
@@ -333,6 +338,10 @@ export function createDaemonLedgerLifecycle(
               notifyLedgerContainerPurged(notice.incarnation);
               break;
             case 'removedExternally':
+              notifyLedgerContainerRemovedExternally(
+                notice.container,
+                notice.containerCreatedAt,
+              );
               break;
             case 'workspaceDeleted':
               notifyLedgerWorkspaceDeleted(notice.capture);
@@ -398,12 +407,17 @@ export function createDaemonLedgerLifecycle(
   };
 }
 
+/**
+ * Configures the daemon's Ledger sync (LG-3b2): the account from the
+ * daemon's custody, the facts only main holds (sent with `sync.control`),
+ * main's workspace ownership and capability reads. Returns the facts setter,
+ * which tells sync that its policy inputs may have changed.
+ */
 function configureDaemonLedgerSync({
   ask,
   cloud,
   log,
   onSyncProhibited,
-  localReads,
 }: DaemonLedgerLifecycleOptions): { set(next: LedgerSyncFacts): void } {
   let facts: LedgerSyncFacts | undefined;
   const listeners = new Set<() => void>();
@@ -445,11 +459,8 @@ function configureDaemonLedgerSync({
           : null,
       ),
     readWorkspaceOwner: (container) =>
-      (localReads
-        ? localReads.workspaceOwner(container)
-        : (ask('workspaceOwner', {
-            container,
-          }) as Promise<LedgerWorkspaceOwner>)
+      (
+        ask('workspaceOwner', { container }) as Promise<LedgerWorkspaceOwner>
       ).catch((): LedgerWorkspaceOwner => ({ kind: 'unknown' })),
     supportsGlobalScopes: ({ live }) =>
       ask('globalScopes', { live }).then(
@@ -465,6 +476,7 @@ function configureDaemonLedgerSync({
         off();
       };
     },
+    fastTiming: () => facts?.fastTiming === true,
   });
   setLedgerSyncProhibitionHandler(onSyncProhibited ?? ((): void => undefined));
   return {

@@ -18,12 +18,14 @@ export function isToleratedInternalRootW5Issue(issue: W5FileIssue): boolean {
   );
 }
 
+/** q-61: adopt legacy disk images, never restore a historical commit image. */
 export async function adoptInternalRootW5Metadata(
   host: Pick<W5CommitLogHost, 'root' | 'capture' | 'commit'>,
   diagnosis: W5Diagnosis,
   assertHeld: () => Promise<void>,
   syncFile: (path: string) => Promise<void> = flush,
 ): Promise<void> {
+  // Unresolved commits include their receipts; no reservation is safe to replay.
   if (
     diagnosis.logIssue ||
     diagnosis.commits.length ||
@@ -87,6 +89,7 @@ export async function adoptInternalRootW5Metadata(
     }
     const path = join(host.root, issue.path);
     const contents = bytes.toString('utf8');
+    // An identical-image W5 commit treats this as a dependency and skips fsync.
     await syncFile(path);
     await assertHeld();
     const result = await host.commit({

@@ -8,10 +8,7 @@ import type {
   CodeGraphLanguagesValidation,
   CodeGraphWorkspaceBaseSummary,
 } from '@canopy/code-graph/host/read-service';
-import {
-  isCodeGraphReadResult,
-  type CodeGraphWorkerReadResult,
-} from '@canopy/code-graph/host/read-protocol';
+import type { CodeGraphWorkerReadResult } from '@canopy/code-graph/host/read-protocol';
 import {
   WORKER_CODE_GRAPH_GRANTS,
   WORKER_CODE_GRAPH_QUERY_KINDS,
@@ -35,6 +32,16 @@ import {
   type CodeGraphReadRouteOperation,
 } from '@canopy/desktop-shared/node/work-counters';
 
+/*
+ * Electron main's one client of the worker's code-graph reads (CAN-4150).
+ * The agent tools (and through them the Orchestrator actions), the IPC
+ * worktree and workspace base summaries (CAN-5621) and the Claude orientation
+ * hooks read every graph through `worker.codeGraph.*` on the desktop
+ * dispatcher, never through a graph runtime of their own (see
+ * `check:code-graph-read-boundary`). Read refusals
+ * come back as the same `CodeGraphReadFailureError` the read hosts report.
+ */
+
 const CODE_GRAPH_READS_CALLER: CanopyCallerDescriptor = {
   principalId: 'desktop-code-graph-reads',
   clientInstanceId: 'desktop-main',
@@ -48,16 +55,31 @@ export type CodeGraphReadDispatcher = Pick<
   'query' | 'instruction'
 >;
 
+/** Wraps the read dispatcher for one call; agent tools pass their granted table (CAN-5825). */
 export type CodeGraphDispatchVia = (
   dispatcher: CodeGraphReadDispatcher,
 ) => CodeGraphReadDispatcher;
 
+let dispatcherForTests: CodeGraphReadDispatcher | null = null;
+
+/** Test seam: route reads through a dispatcher built over the real adapter. */
+export function setCodeGraphReadDispatcherForTests(
+  dispatcher: CodeGraphReadDispatcher | null,
+): void {
+  dispatcherForTests = dispatcher;
+}
+
 function dispatcher(via?: CodeGraphDispatchVia): CodeGraphReadDispatcher {
-  const active = getActiveDesktopRuntimeIfAccepting();
+  const active = dispatcherForTests ?? getActiveDesktopRuntimeIfAccepting();
+  // No runtime means the app is starting or quitting: the read is canceled.
   if (active === null) throw new CodeGraphReadFailureError('canceled');
   return via === undefined ? active : via(active);
 }
 
+/**
+ * A refused read keeps its read-host failure, whether the dispatcher or the
+ * daemon's connection (CAN-5089) refused it; other refusals pass through.
+ */
 export function codeGraphReadError(refused: unknown): unknown {
   const error =
     refused instanceof CanopyClientError
@@ -86,10 +108,34 @@ function isQueryKind(
   return WORKER_CODE_GRAPH_QUERY_KINDS.some((candidate) => candidate === kind);
 }
 
+const READ_RESULT_KINDS: ReadonlySet<string> = new Set([
+  'calls',
+  'readonly-summary',
+  'fingerprint-metadata',
+  'detect-changed',
+  'change-impact',
+]);
+
+/**
+ * The worker answered this value for the read of the same kind; its payload
+ * keeps the read host's structural contract, as the read scheduler's does.
+ */
+function isReadResult(value: unknown): value is CodeGraphWorkerReadResult {
+  if (typeof value !== 'object' || value === null) return false;
+  const kind: unknown = Reflect.get(value, 'kind');
+  const payload: unknown = Reflect.get(value, 'value');
+  return (
+    typeof kind === 'string' &&
+    READ_RESULT_KINDS.has(kind) &&
+    (kind !== 'calls' || Array.isArray(payload))
+  );
+}
+
+/** A `worker.codeGraph.query` answer as a read answer, from any host. */
 function codeGraphReadAnswerFromWire(
   answer: WorkerCodeGraphQueryResult,
 ): CodeGraphReadAnswer {
-  if (!isCodeGraphReadResult(answer.result))
+  if (!isReadResult(answer.result))
     throw new CodeGraphReadFailureError('invalid-response');
   return {
     presence: answer.presence,
@@ -98,6 +144,7 @@ function codeGraphReadAnswerFromWire(
   };
 }
 
+/** One worktree's `worker.codeGraph.query` on the read dispatcher. */
 function queryWorktreeCodeGraph(
   scope: CodeGraphReadScope,
   queryKind: CodeGraphQueryKind,
@@ -124,6 +171,10 @@ function queryWorktreeCodeGraph(
     );
 }
 
+/**
+ * Reads one worktree's graph through `worker.codeGraph.query`, on whatever
+ * route its caller opened: the renderer summary opens its own (CAN-5089).
+ */
 export async function readWorktreeCodeGraph(
   scope: CodeGraphReadScope,
   queryKind: CodeGraphQueryKind,
@@ -138,6 +189,10 @@ export async function readWorktreeCodeGraph(
   }
 }
 
+/**
+ * The worker answered a workspace base summary; each repository's summary
+ * keeps the read host's structural contract, as a worktree summary does.
+ */
 function isWorkspaceBaseSummary(
   value: unknown,
 ): value is CodeGraphWorkspaceBaseSummary {
@@ -156,6 +211,10 @@ function isWorkspaceBaseSummary(
   );
 }
 
+/**
+ * Reads the summary of each of a workspace's published base graphs through
+ * `worker.codeGraph.query` (CAN-5621).
+ */
 export async function readWorkspaceBaseCodeGraphSummaries(
   workspaceId: string,
 ): Promise<CodeGraphWorkspaceBaseSummary> {
@@ -181,6 +240,13 @@ export async function readWorkspaceBaseCodeGraphSummaries(
   return answer.result.value;
 }
 
+/**
+ * Runs one read Electron main starts on its own with the daemon route open
+ * where agent builds take it (CAN-5625), so it reads the daemon's graph host
+ * on the hosts `DAEMON_AGENT_CODE_GRAPH_READ_PLATFORMS` selects and in
+ * process otherwise (CAN-5093). Each read records where it ran, as the
+ * route's builds do, and in the `codeGraph.<operation>` route counters.
+ */
 async function onMainDaemonRoute<T>(
   scope: CodeGraphReadScope,
   operation: CodeGraphReadRouteOperation,
@@ -202,6 +268,10 @@ async function onMainDaemonRoute<T>(
   return value;
 }
 
+/**
+ * An agent graph read or the Claude orientation's build-stamp read (CAN-9905):
+ * the same query with the main daemon route open, as the status read takes.
+ */
 export async function readAgentWorktreeCodeGraph(
   scope: CodeGraphReadScope,
   queryKind: CodeGraphQueryKind,
@@ -218,6 +288,7 @@ export async function readAgentWorktreeCodeGraph(
   }
 }
 
+/** Whether the worktree has a graph, and whether a source build is pending. */
 export async function readWorktreeCodeGraphStatus(
   scope: CodeGraphReadScope,
   options: { via?: CodeGraphDispatchVia } = {},
@@ -240,6 +311,7 @@ export async function readWorktreeCodeGraphStatus(
   }
 }
 
+/** The worktree's custom-language configuration, validated by the worker. */
 export async function validateWorktreeCodeGraphLanguages(
   scope: CodeGraphReadScope,
 ): Promise<CodeGraphLanguagesValidation> {

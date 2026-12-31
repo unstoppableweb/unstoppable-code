@@ -27,17 +27,12 @@ import {
 } from '@canopy/desktop-shared/lib/project-discovery';
 import {
   botActionSchema,
-  botDecisionActionSchema,
   botsMonitorListActionSchema,
   botsMonitorStartActionSchema,
   botsMonitorStopActionSchema,
   botsProposeActionSchema,
 } from '@canopy/desktop-shared/lib/bot-discovery';
 import { CHAT_PLUGIN_LIST_MAX_LIMIT } from '@canopy/desktop-shared/lib/app-advisor-chat-reads';
-import {
-  issueTrackerProvider,
-  jiraLinkOnAnyHost,
-} from '@canopy/protocol/issue-trackers';
 import {
   projectsCreateTaskActionSchema,
   projectsCreateTaskChatActionSchema,
@@ -89,7 +84,6 @@ import {
   remoteControlActionSchema,
   type RemoteControlAction,
   REMOTE_CONTROL_ACTION_TYPES,
-  pipelineInputsSchema,
   settingsActionSchema,
   aiGatewayActionSchema,
   type AiGatewayAction,
@@ -118,7 +112,6 @@ import {
   createAdvisorBrowserActionSchemas,
 } from '@canopy/agent-actions/families/browser/schemas';
 import { z } from 'zod/v4';
-import { botWorkQuestionProperties } from '@canopy/agent-actions/tools/bot-work';
 import { extractCreateFromReferences } from '@canopy/desktop-shared/lib/create-from-reference';
 import { BRAND } from '@canopy/brand/current';
 import {
@@ -142,8 +135,10 @@ import {
   CLAUDE_MAX_TURNS_MIN,
   CLAUDE_MAX_TURNS_MAX,
 } from '@canopy/desktop-shared/constants/preferences';
-import { AGENT_WORKTREE_TITLE_MAX_LENGTH } from '@canopy/desktop-shared/lib/app-advisor-action-inputs';
-import { actionCatalog } from './action-catalog-lazy';
+import {
+  AGENT_WORKTREE_TITLE_MAX_LENGTH,
+  APP_ADVISOR_ACTION_CATALOG,
+} from '@canopy/desktop-shared/lib/app-advisor-actions';
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
 import {
   PLUGINS_MANAGEMENT_SECTIONS,
@@ -155,7 +150,7 @@ import { WORKFLOW_CREATED_BY_FILTERS } from '@canopy/protocol/pipelines';
 import type {
   AppAdvisorAction,
   AutomationCreateRequest,
-  AutomationUpdatePatch,
+  AutomationUpdateRequest,
 } from '@canopy/desktop-shared/types';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
 import { APP_ADVISOR_TOOL_REGISTRY } from '@canopy/desktop-shared/lib/app-advisor-tools';
@@ -173,7 +168,8 @@ import {
   detectChangedSymbolsSchema,
   compareChangeImpactSchema,
   getReviewContextSchema,
-  askUserQuestionJsonSchema as baseQuestionJsonSchema,
+  askUserQuestionJsonSchema,
+  askUserQuestionSchema,
   getScriptOutputJsonSchema,
   getScriptOutputSchema,
   setWorkEntryAutoDeleteJsonSchema,
@@ -192,6 +188,7 @@ import {
   watchGitHubItemsSchema as sharedWatchGitHubItemsSchema,
   buildGetGitHubPullRequestStatusDescription,
   getGitHubPullRequestStatusJsonSchema as sharedGetGitHubPullRequestStatusJsonSchema,
+  getGitHubPullRequestStatusSchema as sharedGetGitHubPullRequestStatusSchema,
 } from '../canopy-tools/definitions';
 import { SUPPORTED_HOOK_TRIGGERS } from '@canopy/desktop-shared/hooks';
 
@@ -206,6 +203,10 @@ const optionalBaseBranchSchema = z
   })
   .optional();
 
+/**
+ * CAN-10391: the name an agent gives the worktree it creates, applied as the
+ * worktree's sidebar label once it exists. One line, like a typed rename.
+ */
 const agentWorktreeTitleSchema = z
   .string()
   .trim()
@@ -358,6 +359,11 @@ export const WATCH_GITHUB_ITEMS_DESCRIPTION =
 export const GET_GITHUB_PULL_REQUEST_STATUS_DESCRIPTION =
   buildGetGitHubPullRequestStatusDescription('WatchGitHubItems');
 
+/**
+ * The shared Agent Ledger tool description, naming App Advisor's own
+ * SearchLedgerEntries instead of the Code and Cowork chat one. App Advisor
+ * advertises the Ledger tools with the shared input schemas.
+ */
 function appAdvisorLedgerToolDescription(description: string): string {
   return description
     .split(CANOPY_INJECTED_TOOL_REGISTRY.search_ledger_entries.codexToolName)
@@ -380,53 +386,78 @@ export type AppAdvisorDispatchAction =
   | TranscriptReadAction
   | ChatHistoryAction;
 
+const appAdvisorActionTypes = [
+  ...APP_ADVISOR_ACTION_CATALOG.map((entry) => entry.type),
+  ...TRANSCRIPT_READ_ACTION_TYPES,
+  ...CHAT_HISTORY_ACTION_TYPES,
+];
+const appAdvisorActionTypeSchema = z.enum(appAdvisorActionTypes);
+/** The shared artifact actions the Orchestrator offers; never republish. */
 const APP_ADVISOR_SHARED_ARTIFACT_ACTION_TYPES = [
   'shared_artifact.publish',
   'shared_artifact.list_audiences',
 ] as const;
-function visibleAppAdvisorActionTypes(): string[] {
-  return actionCatalog()
-    .APP_ADVISOR_ACTION_CATALOG.filter((entry) => !entry.hidden)
-    .map((entry) => entry.type);
-}
-
+const visibleAppAdvisorActionTypes = APP_ADVISOR_ACTION_CATALOG.filter(
+  (entry) => !entry.hidden,
+).map((entry) => entry.type);
 const providerActionTypeDescription =
   'Action type discovered with SearchActions, such as projects.list, projects.send_message, bots.send_message, or navigation.go_to_page. Use the discovered canonical address and required fields.';
 
-const searchQuery = z.string().optional();
-const searchCategory = z.string().optional();
-const searchLimit = z.number().int().min(1).max(50).optional();
 export const searchActionsSchema = z.object({
-  query: searchQuery,
-  category: searchCategory,
-  get actionType(): z.ZodType<string | undefined> {
-    return z
-      .union([
-        z.enum([
-          ...actionCatalog().APP_ADVISOR_ACTION_CATALOG.map(
-            (entry) => entry.type,
-          ),
-          ...TRANSCRIPT_READ_ACTION_TYPES,
-          ...CHAT_HISTORY_ACTION_TYPES,
-        ]),
-        z.enum(INSTALLED_ITEM_ACTION_TYPES),
-        z.enum(EXPERIMENT_ACTION_TYPES),
-        z.enum(INVENTORY_SYNC_ACTION_TYPES),
-        z.enum(REMOTE_CONTROL_ACTION_TYPES),
-        z.enum(SETTINGS_ACTION_TYPES),
-        z.enum(PIPELINES_ACTION_TYPES),
-        z.enum(APP_ADVISOR_SHARED_ARTIFACT_ACTION_TYPES),
-        z.enum(SLACK_THREAD_ACTION_TYPES),
-        z.enum(CONVERSATION_ACTION_TYPES),
-      ])
-      .optional();
-  },
-  limit: searchLimit,
+  query: z.string().optional(),
+  category: z.string().optional(),
+  // Accept every type the JSON schema advertises, including the shared-engine
+  // families App Advisor dispatches in main.
+  actionType: z
+    .union([
+      appAdvisorActionTypeSchema,
+      z.enum(INSTALLED_ITEM_ACTION_TYPES),
+      z.enum(EXPERIMENT_ACTION_TYPES),
+      z.enum(INVENTORY_SYNC_ACTION_TYPES),
+      z.enum(REMOTE_CONTROL_ACTION_TYPES),
+      z.enum(SETTINGS_ACTION_TYPES),
+      z.enum(PIPELINES_ACTION_TYPES),
+      z.enum(APP_ADVISOR_SHARED_ARTIFACT_ACTION_TYPES),
+      // CAN-7749: listed only in a Slack tab; the executor drops them elsewhere.
+      z.enum(SLACK_THREAD_ACTION_TYPES),
+      // CAN-9004: listed only in another messaging channel's tab with history.
+      z.enum(CONVERSATION_ACTION_TYPES),
+    ])
+    .optional(),
+  limit: z.number().int().min(1).max(50).optional(),
 });
+
+// Discovery is narrower than runtime acceptance of recorded compatibility inputs.
+export const searchActionsToolShape = {
+  ...searchActionsSchema.shape,
+  actionType: z
+    .union([
+      z.enum(visibleAppAdvisorActionTypes),
+      z.enum(TRANSCRIPT_READ_ACTION_TYPES),
+      z.enum(CHAT_HISTORY_ACTION_TYPES),
+      z.enum(INSTALLED_ITEM_ACTION_TYPES),
+      z.enum(EXPERIMENT_ACTION_TYPES),
+      z.enum(INVENTORY_SYNC_ACTION_TYPES),
+      z.enum(REMOTE_CONTROL_ACTION_TYPES),
+      z.enum(SETTINGS_ACTION_TYPES),
+      z.enum(APP_ADVISOR_SHARED_ARTIFACT_ACTION_TYPES),
+      z.enum(SLACK_THREAD_ACTION_TYPES),
+      z.enum(CONVERSATION_ACTION_TYPES),
+    ])
+    .optional(),
+};
 
 const navigationPageSchema = z.enum(NAVIGATION_PAGE_MAP);
 
+/**
+ * `workflows` is the Runs page (CAN-3981). Before that it was an alias for
+ * `automations`, and callers paired it with a legacy `tab`. The action
+ * transform keeps that pairing working by resolving it to `automations`,
+ * the only page the dispatcher accepts a `tab` on.
+ */
 const GO_TO_PAGE_LEGACY_TAB_ALIAS = 'workflows';
+// The retired Overview and Kanban pages open their nearest successors, so
+// stored prompts keep working; the advertised enum leaves them out.
 const goToPageSchema = z.preprocess(
   (value) =>
     value === 'overview' ? 'home' : value === 'kanban' ? 'main' : value,
@@ -458,7 +489,6 @@ const settingsSectionSchema = z.enum([
   'account-proxy',
   'git',
   'linear',
-  'jira',
   'applications',
   'mcp',
   'plugins',
@@ -474,6 +504,8 @@ const scriptOverridesSchema = z.record(z.string(), z.any());
 const hookOverridesSchema = z.record(z.string(), z.any());
 const pluginSelectionsSchema = z.object({
   collectionIds: z.array(z.string()),
+  // Accept legacy `bundleIds` for backwards-compatible inbound migration.
+  // Persisted output uses `collectionIds`; `bundleIds` is dropped on write.
   bundleIds: z.array(z.string()).optional(),
   skillRefs: z.array(
     z.object({
@@ -602,10 +634,6 @@ const panelAddTabActionSchema = z.discriminatedUnion('kind', [
       'cost',
     ]),
   }),
-  z.strictObject({
-    type: z.literal('panel.add_tab'),
-    kind: z.literal('bot-work'),
-  }),
   z.object({
     type: z.literal('panel.add_tab'),
     groupId: z.string().optional(),
@@ -690,6 +718,11 @@ const oneSidebarGroupAnchor = (value: {
   after?: string;
 }): boolean => !(value.before && value.after);
 
+/**
+ * The same bounds as the Add project dialog's `org-projects:find-repository-owner`
+ * IPC (`ipc/org-projects.ts`): the shared URL bound, and the path bound the IPC
+ * keeps private.
+ */
 const MAX_REPOSITORY_OWNER_PATH_LENGTH = 4096;
 
 const hasOneRepositoryOwnerKey = (value: {
@@ -709,7 +742,6 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
   botsMonitorListActionSchema,
   botsMonitorStartActionSchema,
   botsMonitorStopActionSchema,
-  ...botDecisionActionSchema.options,
   projectsSendMessageActionSchema,
   projectsCreateTaskActionSchema,
   projectsCreateTaskChatActionSchema,
@@ -871,6 +903,8 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
       'agents.update requires name, baseModel, instructions, or pluginSelections.',
     ),
   z.object({ type: z.literal('agents.delete'), id: z.string().min(1) }),
+  // CAN-6002: reachable from App Advisor for the first time; strict, so an
+  // unknown field is refused rather than dropped.
   z.strictObject({
     type: z.literal('preferences.get_global_plugin_selections'),
   }),
@@ -905,6 +939,7 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
     type: z.literal('collections.delete'),
     id: z.string().min(1),
   }),
+  // CAN-6003 part B: reachable for the first time, strictly (S6).
   z.strictObject({
     type: z.literal('collections.share'),
     id: z.string().min(1),
@@ -1084,6 +1119,9 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('settings.get_local_memory_model') }),
   z.object({
     type: z.literal('settings.set_local_memory_model'),
+    // Model availability and thinking support are checked against the live
+    // catalog by the renderer dispatcher, the same rules as the Memory model
+    // settings row.
     model: z.string().min(1),
     thinkingLevel: thinkingLevelSchema.optional(),
   }),
@@ -1139,6 +1177,7 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
     roleDetail: z.string().optional(),
   }),
   z.object({ type: z.literal('settings.open_memory_folder') }),
+  // The project whose memory joins the user's; never the selected one.
   z.object({
     type: z.literal('memory.import_external'),
     workspaceId: z.string().min(1).optional(),
@@ -1147,6 +1186,8 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
     type: z.literal('memory.consolidate_now'),
     workspaceId: z.string().min(1).optional(),
   }),
+  // The renderer validator requires workspaceId exactly when scope is
+  // workspace; the discriminated union allows one member per type.
   z.object({
     type: z.literal('memory.rebuild'),
     scope: z.enum(['user', 'workspace']),
@@ -1157,6 +1198,7 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
     scope: z.enum(['user', 'workspace']),
     workspaceId: z.string().min(1).optional(),
   }),
+  // The snapshot id format is checked in main by the restore IPC.
   z.object({
     type: z.literal('memory.restore_snapshot'),
     scope: z.enum(['user', 'workspace']),
@@ -1380,6 +1422,7 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
         (value): boolean => value.trim().length > 0,
         'workspaceId must not be blank.',
       ),
+    // Preserve spaces in local paths; filesystem validation remains main-owned.
     repoPath: z
       .string()
       .refine(
@@ -1486,36 +1529,20 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
       .refine((url) => {
         if (!/^https?:\/\//i.test(url)) return false;
         const parsed = extractCreateFromReferences(url);
-        return (
-          (parsed.complete && parsed.references.length === 1) ||
-          jiraLinkOnAnyHost(url) !== null
-        );
-      }, 'Use a supported GitHub or issue tracker link.'),
+        return parsed.complete && parsed.references.length === 1;
+      }, 'Use a supported GitHub or Linear link.'),
     prompt: z.string().optional(),
-    startFrom: z.array(z.string().trim().min(1)).max(10).optional(),
     title: agentWorktreeTitleSchema,
   }),
-  z
-    .object({
-      type: z.literal('worktree.create_from'),
-      workspaceId: z.string(),
-      source: z.enum(['branch', 'pr', 'issue', 'linear']),
-      provider: z
-        .string()
-        .refine(
-          (provider) => issueTrackerProvider(provider) !== null,
-          'Use a supported issue tracker id.',
-        )
-        .optional(),
-      reference: z.string(),
-      baseBranch: optionalBaseBranchSchema,
-      select: z.boolean().optional(),
-      title: agentWorktreeTitleSchema,
-    })
-    .refine(
-      (action) => action.provider === undefined || action.source === 'issue',
-      { message: 'Use provider only with source issue.', path: ['provider'] },
-    ),
+  z.object({
+    type: z.literal('worktree.create_from'),
+    workspaceId: z.string(),
+    source: z.enum(['branch', 'pr', 'linear']),
+    reference: z.string(),
+    baseBranch: optionalBaseBranchSchema,
+    select: z.boolean().optional(),
+    title: agentWorktreeTitleSchema,
+  }),
   z.object({
     type: z.literal('worktree.set_notification_level'),
     projectId: z.string(),
@@ -2565,7 +2592,7 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
     type: z.literal('pipeline.execution_chain'),
     executionId: z.string(),
     pipelineId: z.string(),
-    inputs: pipelineInputsSchema.optional(),
+    inputs: z.record(z.string(), z.string()).optional(),
     repoId: z.string().optional(),
   }),
   ...createAdvisorBrowserActionSchemas(browserScopeShape),
@@ -2754,7 +2781,7 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('automation.update'),
     id: z.string(),
-    patch: z.custom<AutomationUpdatePatch>(
+    patch: z.custom<Omit<AutomationUpdateRequest, 'id'>>(
       (value) => typeof value === 'object' && value !== null,
     ),
   }),
@@ -2768,6 +2795,8 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('automation.share'),
     id: z.string().min(1),
+    // A first share requires an explicit audience in the renderer after the
+    // activity is loaded. Re-shares may omit it to preserve current ownership.
     shareScope: z.enum(['team', 'organization']).optional(),
     teamId: z.string().optional(),
     organizationId: z
@@ -2781,6 +2810,8 @@ const nonPanelAppAdvisorActionSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('automation.list_shared'),
     query: z.string().optional(),
+    // Mirrors the server contract (1..MAX_LIMIT=100); out-of-range values
+    // would otherwise reach the service as guaranteed 400s.
     limit: z.number().int().min(1).max(100).optional(),
     cursor: z.string().optional(),
     createdBy: z.enum(['me', 'anyone']).optional(),
@@ -2849,6 +2880,8 @@ export const appAdvisorActionSchema = z
         return { ...target, groupId: action.groupId };
       throw new Error('Group assignment destination is missing.');
     }
+    // Runtime validation rejects conflicting anchors; project the resulting
+    // position into the portable mutually exclusive position contract.
     if (action.type === 'sidebar.item_groups.move_item')
       return {
         type: action.type,
@@ -2872,6 +2905,8 @@ export const appAdvisorActionSchema = z
             ? { after: action.after }
             : {}),
       };
+    // Runtime validation leaves exactly one key; project it alone into the
+    // portable request. The URL is forwarded verbatim, as the IPC does.
     if (action.type === 'workspace.find_repository_owner') {
       if (action.path !== undefined)
         return { type: action.type, path: action.path };
@@ -2893,6 +2928,9 @@ const appAdvisorDispatchPayloadSchema: z.ZodType<
   | AppAdvisorPipelineRunAction
   | PipelineHistoryAction
   | AppAdvisorSharedArtifactAction
+  // CAN-7749: main-only Orchestrator reads; never part of the renderer's
+  // AppAdvisorAction, so they can't reach a window. CAN-9004 adds the other
+  // messaging channels' conversation read on the same terms.
   | SlackThreadAction
   | ConversationAction
 > = z.union([
@@ -2916,6 +2954,14 @@ export const dispatchActionSchema = z.object({
   requestId: z.string().optional(),
   expectedUiRevision: z.number().int().nonnegative().optional(),
   action: appAdvisorDispatchPayloadSchema,
+});
+
+// Preserve every payload field for the authoritative runtime union in the executor.
+export const dispatchActionToolSchema = z.object({
+  expectedUiRevision: dispatchActionSchema.shape.expectedUiRevision,
+  action: z
+    .object({ type: z.string().describe(providerActionTypeDescription) })
+    .passthrough(),
 });
 
 export const getPipelineDebugContextSchema = z.object({
@@ -2962,6 +3008,7 @@ export const appAdvisorSetProjectWorkEntryAutoDeleteJsonSchema: JsonValue = {
   additionalProperties: false,
 };
 
+/** RunApprovedAction (CAN-10157): the approval the person answered. */
 export const RUN_APPROVED_ACTION_DESCRIPTION =
   "Run an action the person approved, once. Use it only when a refusal or a message says the person approved an action and gives its approvalId. It runs the stored call exactly as it was approved, after checking this Bot's mode again; you can't change what runs. Check the current state first if it may have changed since you asked.";
 
@@ -3002,6 +3049,13 @@ export const appAdvisorReadPipelineYamlSchema =
     { message: 'startLine must be less than or equal to endLine.' },
   );
 
+export type AppAdvisorGetScriptOutputArgs = z.infer<
+  typeof appAdvisorGetScriptOutputSchema
+>;
+export type AppAdvisorReadPipelineYamlArgs = z.infer<
+  typeof appAdvisorReadPipelineYamlSchema
+>;
+
 export const getCurrentUiStateJsonSchema: JsonValue = {
   type: 'object',
   properties: {},
@@ -3023,22 +3077,20 @@ export const searchActionsJsonSchema: JsonValue = {
     },
     actionType: {
       type: 'string',
-      get enum(): string[] {
-        return [
-          ...visibleAppAdvisorActionTypes(),
-          ...TRANSCRIPT_READ_ACTION_TYPES,
-          ...CHAT_HISTORY_ACTION_TYPES,
-          ...INSTALLED_ITEM_ACTION_TYPES,
-          ...EXPERIMENT_ACTION_TYPES,
-          ...INVENTORY_SYNC_ACTION_TYPES,
-          ...REMOTE_CONTROL_ACTION_TYPES,
-          ...SETTINGS_ACTION_TYPES,
-          ...PIPELINES_ACTION_TYPES,
-          ...APP_ADVISOR_SHARED_ARTIFACT_ACTION_TYPES,
-          ...SLACK_THREAD_ACTION_TYPES,
-          ...CONVERSATION_ACTION_TYPES,
-        ];
-      },
+      enum: [
+        ...visibleAppAdvisorActionTypes,
+        ...TRANSCRIPT_READ_ACTION_TYPES,
+        ...CHAT_HISTORY_ACTION_TYPES,
+        ...INSTALLED_ITEM_ACTION_TYPES,
+        ...EXPERIMENT_ACTION_TYPES,
+        ...INVENTORY_SYNC_ACTION_TYPES,
+        ...REMOTE_CONTROL_ACTION_TYPES,
+        ...SETTINGS_ACTION_TYPES,
+        ...PIPELINES_ACTION_TYPES,
+        ...APP_ADVISOR_SHARED_ARTIFACT_ACTION_TYPES,
+        ...SLACK_THREAD_ACTION_TYPES,
+        ...CONVERSATION_ACTION_TYPES,
+      ],
       description:
         'Optional exact action type to inspect, such as pipeline.debug_run.',
     },
@@ -3052,10 +3104,15 @@ export const searchActionsJsonSchema: JsonValue = {
   additionalProperties: false,
 };
 
+// The installed-item target applies to its own types only: transcript reads
+// and file-tree actions carry other target shapes.
 const {
   target: installedItemTargetJsonSchema,
   ...installedItemFieldJsonSchemas
 } = installedItemDispatchJsonSchema.properties;
+// Other App Advisor actions declare their own `scope` (memory, sidebar
+// groups), so the pipelines family's global-only `scope` applies to
+// pipeline.run alone instead of every action.
 const { scope: pipelineRunScopeJsonSchema, ...pipelinesDispatchProperties } =
   pipelinesDispatchJsonSchema.properties;
 
@@ -3090,6 +3147,8 @@ export const dispatchActionJsonSchema: JsonValue = {
           description: providerActionTypeDescription,
         },
       },
+      // Shared fields stay inside their discriminator conditionals so they do
+      // not constrain unrelated Advisor payloads that also use target/limit.
       allOf: [
         ...(transcriptReadDispatchJsonSchema.allOf ?? []),
         {
@@ -3103,6 +3162,8 @@ export const dispatchActionJsonSchema: JsonValue = {
         ...browserFrameJsonSchemaRules(),
         ...browserPointerViewportJsonSchemaRules('advisor'),
         ...browserTransferJsonSchemaRules(),
+        // Inside the conditional, so `source` and `audience` constrain only
+        // shared_artifact.publish and not other Advisor payloads.
         {
           if: {
             properties: { type: { const: 'shared_artifact.publish' } },
@@ -3178,6 +3239,22 @@ export const appAdvisorReadPipelineYamlJsonSchema: JsonValue = {
   required: ['pipelineId'],
   additionalProperties: false,
 };
+
+// ---------------------------------------------------------------------------
+// App Advisor watcher tool schemas (transport contracts only).
+//
+// The runtime-side wiring for `search_watchers` / `setup_watchers` lives in
+// the App Advisor watcher service (see the watchers backend plan). The
+// schemas below describe the model-facing inputs and exist alongside the
+// rest of the App Advisor tool contracts so the registry compiles and the
+// MCP / Codex tool definitions stay in lockstep.
+//
+// `setup_watchers` deliberately omits any `destinationChatId`,
+// `chatId` (outside of `target.chatId`), `sessionKey`, or `requestId`
+// surface: the destination is captured server-side by the App Advisor
+// runtime so a model cannot smuggle a foreign session/chat id through this
+// tool. Adding such a field here is a cannot-ship contract violation.
+// ---------------------------------------------------------------------------
 
 const watcherTriggerEnumSchema = z.enum([
   'worktree_chat_completion',
@@ -3332,6 +3409,8 @@ export const searchWatchersSchema = z
 
 export const watchGitHubItemsSchema = sharedWatchGitHubItemsSchema;
 export const watchGitHubItemsJsonSchema = sharedWatchGitHubItemsJsonSchema;
+export const getGitHubPullRequestStatusSchema =
+  sharedGetGitHubPullRequestStatusSchema;
 export const getGitHubPullRequestStatusJsonSchema =
   sharedGetGitHubPullRequestStatusJsonSchema;
 
@@ -3350,9 +3429,18 @@ export const legacySetupWatchersSchema = z.object({
 export const setupWatchersSchema = chatWatcherSetupSchema(
   legacySetupWatcherEntrySchema,
 );
+// SDK registration requires a raw object shape. Entries must reach the executor
+// unchanged: typed/stripping entry schemas here would defeat raw strictness.
+export const setupWatchersToolShape = {
+  watchers: z.array(z.unknown()).min(1),
+};
 
 const watcherSearchTriggerDescription =
   'Optional exact trigger filter: project_task_chat_completion, project_new_chat_started, bot_task_chat_completion, bot_new_chat_started, worktree_pipeline_completion, worktree_hook_triggered, automation_run, github_workflow_runs_changed, github_pull_requests_changed, scheduled_wakeup, or command_watch_resolved.';
+export const searchWatchersToolShape = {
+  ...searchWatchersSchema.shape,
+  trigger: z.string().describe(watcherSearchTriggerDescription).optional(),
+};
 
 export const searchWatchersJsonSchema: JsonValue = {
   type: 'object',
@@ -3652,10 +3740,4 @@ const legacySetupWatchersJsonSchema: JsonValue = {
 export const setupWatchersJsonSchema: JsonValue =
   extendChatWatcherSetupJsonSchema(legacySetupWatchersJsonSchema);
 
-export const askUserQuestionJsonSchema: JsonValue = {
-  ...baseQuestionJsonSchema,
-  properties: {
-    ...baseQuestionJsonSchema.properties,
-    ...botWorkQuestionProperties,
-  },
-};
+export { askUserQuestionJsonSchema, askUserQuestionSchema };

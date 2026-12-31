@@ -37,6 +37,7 @@ export function closeAutomationInstallContinuation(): void {
   });
 }
 
+/** The existing creation flow reports success; inventory additions alone do not. */
 export function recordAutomationCreatedProject(id: string): void {
   const { state } = useAutomationInstallContinuationStore.getState();
   if (state.status === 'creating' || state.status === 'loading')
@@ -56,6 +57,8 @@ export async function resumeAutomationInstall(
     await useProjectsStore
       .getState()
       .loadProjects({ silent: true, requireSuccess: true });
+    // The source can open before renderer context hydration finishes. Resolve
+    // the selected context through main rather than widening the resumed list.
     continuation.workspaceContext = (
       await window.api.workspaceContext.get()
     ).context;
@@ -122,6 +125,7 @@ export async function resumeAutomationInstall(
   }
 }
 
+/** Keep the draft at app level so creation may navigate without losing it. */
 export function requestAutomationProjectCreation(
   request: AutomationProjectCreationRequest,
 ): void {

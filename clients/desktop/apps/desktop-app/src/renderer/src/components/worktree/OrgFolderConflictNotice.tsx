@@ -2,6 +2,7 @@ import type { JSX } from 'react';
 import { Notice, NoticeButton } from '@canopy/ui-shared';
 import type { OrgFolderConflictResolution } from '@/lib/orgProjectFolderConflict';
 
+/** Every outcome the dialog shows; `null` while the check is running. */
 export type OrgFolderConflictShown = Exclude<
   OrgFolderConflictResolution,
   { status: 'superseded' }
@@ -9,6 +10,7 @@ export type OrgFolderConflictShown = Exclude<
 
 interface OrgFolderConflictNoticeProps {
   readonly resolution: OrgFolderConflictShown;
+  /** The organization a failed switch targeted; shown as a detail line. */
   readonly switchFailedOrganizationName: string | null;
   readonly busy: boolean;
   readonly onOpen: () => void;
@@ -34,6 +36,11 @@ function message(resolution: OrgFolderConflictShown): string {
   }
 }
 
+/**
+ * Personal → Existing folder picked a checkout an organization already owns
+ * (CAN-3648). Replaces the import's duplicate error with what the member can
+ * do next; names come only from current membership and a usable catalog row.
+ */
 export function OrgFolderConflictNotice({
   resolution,
   switchFailedOrganizationName,

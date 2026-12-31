@@ -22,16 +22,23 @@ export type {
   WorktreeChatBadgesSource,
 } from './worktree-record-decisions';
 
+/**
+ * An activity record, by caller. A watermark advances one row; the Auto
+ * Delete baseline advances every row of the workspace when Auto Delete is
+ * first enabled, so activity that predates tracking is not archived at once.
+ */
 export type WorktreeActivityRecordRequest =
   | {
       source: 'activity_watermark';
       workspaceId: string;
       worktreeId: string;
+      /** An ISO timestamp. */
       touchedAt: string;
     }
   | {
       source: 'auto_delete_baseline';
       workspaceId: string;
+      /** An ISO timestamp. */
       touchedAt: string;
     };
 
@@ -46,6 +53,7 @@ export type WorktreeObserverRecordRefusal =
   | 'work-entry-workspace'
   | 'invalid-timestamp';
 
+/** An observer record was refused before the worktree list was read. */
 export class WorktreeObserverRecordRefusedError extends Error {
   constructor(
     readonly reason: WorktreeObserverRecordRefusal,
@@ -56,6 +64,10 @@ export class WorktreeObserverRecordRefusedError extends Error {
   }
 }
 
+/**
+ * Cowork and app-managed projects keep activity and chats in Work Entries,
+ * not a worktree list, so no observer record may create one for them.
+ */
 function admitWorkspace(workspaceId: string): void {
   validateId(workspaceId, 'workspaceId');
   if (isWorkEntryWorkspace(workspaceId)) {
@@ -66,6 +78,7 @@ function admitWorkspace(workspaceId: string): void {
   }
 }
 
+/** The timestamp normalized to ISO. */
 function admitTimestamp(touchedAt: string): string {
   const time = Date.parse(touchedAt);
   if (!Number.isFinite(time)) {
@@ -77,6 +90,15 @@ function admitTimestamp(touchedAt: string): string {
   return new Date(time).toISOString();
 }
 
+/**
+ * `internal.worktree.activity.record` (CAN-3821): the typed in-process
+ * command behind every worktree activity watermark. It never moves
+ * `lastTouchedAt` backward, so a late or reordered touch is a no-op, and it
+ * never creates a list or row for an unknown worktree. One locked read and at
+ * most one write of the worktree list, the same as the observer did before;
+ * the per-target coalescing stays in `workspace-activity.ts`. It takes no
+ * client revision (D9) and makes no idempotency guarantee.
+ */
 export async function recordWorktreeActivity(
   request: WorktreeActivityRecordRequest,
 ): Promise<WorktreeActivityRecordOutcome> {
@@ -98,6 +120,13 @@ export async function recordWorktreeActivity(
   );
 }
 
+/**
+ * `internal.worktree.chatBadges.record` (CAN-3821): the typed in-process
+ * command that persists a worktree's chat badge summary. It never creates a
+ * list or row for an unknown worktree, and writes nothing when the stored
+ * summary already matches. It takes no client revision (D9) and makes no
+ * idempotency guarantee.
+ */
 export async function recordWorktreeChatBadges(
   request: WorktreeChatBadgesRecordRequest,
 ): Promise<WorktreeChatBadgesRecordOutcome> {
@@ -115,6 +144,13 @@ export interface WorktreeChatBadgesBackfillRequest {
   summaries: Array<{ worktreeId: string; summary: WorktreeChatBadgesSummary }>;
 }
 
+/**
+ * The launch backfill's batch of `internal.worktree.chatBadges.record`: each
+ * summary is merged as a `launch_backfill` record, all in one locked read and
+ * at most one write of the workspace's list, so a badge version bump costs
+ * one commit per workspace instead of one per worktree. Unknown worktree ids
+ * are skipped, never created.
+ */
 export async function recordWorktreeChatBadgesBackfill(
   request: WorktreeChatBadgesBackfillRequest,
 ): Promise<WorktreeChatBadgesBackfillOutcome> {

@@ -20,6 +20,7 @@ export interface CodexLoginCompletion {
   success: boolean;
 }
 
+/** Control plane only. This capability never exposes arbitrary runtime requests. */
 export class CodexAuthenticationSession {
   private connection: CodexAppServerConnection | null = null;
   private loginId: string | null = null;
@@ -45,6 +46,8 @@ export class CodexAuthenticationSession {
       throw new Error('Codex sign-in was cancelled.');
     const profile = resolveCodexSpawnProfile();
     const owner: CodexAppServerConnectionOwner = {
+      // Pin this control worker for the bounded login lifetime, including
+      // the browser wait after account/login/start has returned.
       hasActiveTurn: () => true,
       getActiveTurnInterruptTarget: () => null,
       cancelPendingTurnStart: () => {},
@@ -130,6 +133,7 @@ export class CodexAuthenticationSession {
     return this.startPromise;
   }
 
+  /** Cancel may race persistence. Always retire and read the actual account next. */
   async retireLogin(): Promise<void> {
     this.completionListener = undefined;
     this.loginController.abort();
@@ -166,6 +170,8 @@ export class CodexAuthenticationSession {
 
   async verifyAccount(): Promise<unknown> {
     await this.retireLogin();
+    // `start` requires readiness, so a failed cutover means no login began and
+    // the stored account is unchanged. Read it once the cutover has settled.
     await this.ready.catch(() => undefined);
     return this.createConnection().request(
       'account/read',

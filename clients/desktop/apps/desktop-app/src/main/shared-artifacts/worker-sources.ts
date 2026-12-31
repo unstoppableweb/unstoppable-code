@@ -23,6 +23,19 @@ import type {
   ResolvedSharedArtifactSource,
 } from './prepare';
 
+/**
+ * Shared artifact source reads through the daemon worker boundary (CAN-9907).
+ * A workspace file or site folder is resolved, confirmed, read, prepared and
+ * titled by `worker.sharedArtifact.source.*` on `core-daemon`, fail-closed,
+ * so its default title and its published bytes come from one confined read.
+ * A chat visual is chat state: its bytes are read through
+ * `core.chat.visual.read` (`chat-visuals.ts`), and its key needs no read.
+ *
+ * Failures come back as the typed failures preparation always answered
+ * (`tooLarge`, `unsupportedContent` with a site refusal's detail and page,
+ * `not_found`); anything unexpected or a daemon outage is `unavailable`.
+ */
+
 type WorkspaceSource = Extract<
   SharedArtifactSource,
   { type: 'workspaceFile' | 'workspaceFolder' }
@@ -55,6 +68,7 @@ const PASSED_KINDS: ReadonlySet<string> = new Set([
   'deadline_exceeded',
 ]);
 
+/** The worker's typed error as the failure preparation answered in main. */
 function toFailure(error: unknown): SharedArtifactHostedError {
   if (error instanceof SharedArtifactHostedError) return error;
   if (!(error instanceof CanopyOperationError))
@@ -78,6 +92,7 @@ function toFailure(error: unknown): SharedArtifactHostedError {
   return sharedArtifactFailure(kind);
 }
 
+/** The source index key and kind, without reading content. */
 export async function resolveSharedArtifactSource(
   source: SharedArtifactSource,
 ): Promise<ResolvedSharedArtifactSource> {
@@ -95,6 +110,11 @@ export async function resolveSharedArtifactSource(
   }
 }
 
+/**
+ * Confirms a workspace source can be published without reading its content:
+ * a regular file of a supported kind, or a folder with a regular top-level
+ * `index.html`. Throws a typed failure.
+ */
 export async function confirmSharedArtifactSource(
   source: WorkspaceSource,
 ): Promise<void> {
@@ -108,6 +128,7 @@ export async function confirmSharedArtifactSource(
   }
 }
 
+/** Reads `source` once and prepares it for upload. Throws a typed failure. */
 export async function prepareSharedArtifactSource(
   source: SharedArtifactSource,
 ): Promise<PreparedSharedArtifact> {
@@ -133,6 +154,10 @@ export async function prepareSharedArtifactSource(
   };
 }
 
+/**
+ * The `<title>` of the page a source shares (CAN-8219), read by the daemon
+ * worker that prepares it. Null for a chat visual (ShowVisual titled it).
+ */
 export async function readSharedArtifactPageTitle(
   source: SharedArtifactSource,
 ): Promise<string | null> {

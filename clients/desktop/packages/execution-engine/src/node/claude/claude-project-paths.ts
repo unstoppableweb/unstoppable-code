@@ -10,6 +10,7 @@ export function getClaudeCodeProjectsDir(
   configDir?: string,
   cwd = process.cwd(),
 ): string {
+  // Claude resolves even empty or whitespace config values against its cwd.
   return path.join(
     path.resolve(
       cwd,
@@ -19,6 +20,10 @@ export function getClaudeCodeProjectsDir(
     ),
     'projects',
   );
+}
+
+export function claudeProjectDirName(cwd: string): string {
+  return path.resolve(cwd).replace(/[^A-Za-z0-9_-]/g, '-');
 }
 
 export function normalizeClaudeProjectCwd(
@@ -32,6 +37,7 @@ export function currentClaudeProjectSlug(
   cwd: string,
   platform: NodeJS.Platform | null = hostOperatingSystem(),
 ): string {
+  // SDK 0.3.321 normalizes the canonical macOS cwd before sanitizing/hashing.
   return slugClaudeProjectCwd(normalizeClaudeProjectCwd(cwd, platform));
 }
 
@@ -44,6 +50,14 @@ function slugClaudeProjectCwd(cwd: string): string {
   return `${sanitized.slice(0, 200)}-${Math.abs(hash).toString(36)}`;
 }
 
+/**
+ * Candidate `<Claude config>/projects/<dir>` names for a cwd, most likely first.
+ *
+ * Claude Code ≥2.1.x slugs the resolved cwd on Linux and the real path elsewhere,
+ * and hashes long paths, after NFC normalization on macOS. Older
+ * untruncated and underscore-preserving forms remain fallback candidates
+ * for resolved and unresolved paths.
+ */
 export async function claudeProjectDirCandidates(
   cwd: string,
   platform: NodeJS.Platform | null = hostOperatingSystem(),
@@ -52,7 +66,9 @@ export async function claudeProjectDirCandidates(
   let real = resolved;
   try {
     real = await realpath(resolved);
-  } catch {}
+  } catch {
+    // Removed worktrees still need to fall back to the unresolved path.
+  }
   const normalizedReal = normalizeClaudeProjectCwd(real, platform);
   const normalizedResolved = normalizeClaudeProjectCwd(resolved, platform);
   const modernSlug = (value: string): string =>
@@ -71,6 +87,7 @@ export async function claudeProjectDirCandidates(
       modernSlug(normalizedResolved),
       legacySlug(normalizedReal),
       legacySlug(normalizedResolved),
+      // Retain pre-normalization shadows; recovery must not resurrect old chats.
       slugClaudeProjectCwd(real),
       slugClaudeProjectCwd(resolved),
       modernSlug(real),
@@ -96,9 +113,14 @@ export async function resolveClaudeCodeSessionTranscriptPath(
 
 export interface ClaudeCodeSessionTranscriptCandidates {
   paths: string[];
+  /** True when the bounded project scan could not inspect every candidate. */
   scanExhausted: boolean;
 }
 
+/**
+ * Return current-cwd slug matches, or bounded compatibility-scan matches
+ * only when none exist. A current copy is authoritative over retained originals.
+ */
 export async function findClaudeCodeSessionTranscriptCandidates(
   sdkSessionId: string,
   cwd: string,
@@ -112,7 +134,9 @@ export async function findClaudeCodeSessionTranscriptCandidates(
     try {
       await access(candidatePath);
       paths.add(candidatePath);
-    } catch {}
+    } catch {
+      // Continue through the remaining slug candidates and bounded scan.
+    }
   }
 
   if (paths.size > 0) return { paths: Array.from(paths), scanExhausted: false };
@@ -127,6 +151,7 @@ export async function findClaudeCodeSessionTranscriptCandidates(
     try {
       entries = await readdir(dir, { withFileTypes: true });
     } catch {
+      // A skipped directory could contain another matching transcript.
       scanExhausted = true;
       continue;
     }
@@ -159,7 +184,9 @@ export async function findClaudeCodeSessionTranscriptInProjectsDir(
     try {
       await access(canonicalPath);
       return canonicalPath;
-    } catch {}
+    } catch {
+      // Try the next slug candidate, then the bounded scan.
+    }
   }
 
   const stack = [projectsDir];

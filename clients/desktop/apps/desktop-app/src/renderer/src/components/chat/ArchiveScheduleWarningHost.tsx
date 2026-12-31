@@ -1,22 +1,15 @@
-import { useEffect, useState, type JSX } from 'react';
-import {
-  ArchiveScheduleConfirmDialog,
-  archiveMakeYoursProblemMessage,
-} from '@canopy/ui-shared/components';
+import { useEffect, type JSX } from 'react';
+import { ArchiveScheduleConfirmDialog } from '@canopy/ui-shared/components';
 import {
   dismissArchiveScheduleWarning,
-  makePendingArchiveYours,
   useArchiveScheduleWarning,
 } from '@/lib/archive-schedule-warning';
 import { openAffectedWorkflow } from '@/lib/open-affected-workflow';
 
 export function ArchiveScheduleWarningHost(): JSX.Element | null {
   const pending = useArchiveScheduleWarning((state) => state.pending);
-  const [makeYours, setMakeYours] = useState<{
-    readonly id: number;
-    readonly busy: boolean;
-    readonly error: string | null;
-  } | null>(null);
+  // A warning shown in a popped-out panel goes when that window closes, so
+  // the next queued one shows.
   const ownerWindow = pending?.ownerDocument?.defaultView ?? null;
   const pendingId = pending?.id;
   useEffect(() => {
@@ -26,6 +19,7 @@ export function ArchiveScheduleWarningHost(): JSX.Element | null {
         dismissArchiveScheduleWarning();
     };
     ownerWindow.addEventListener('pagehide', dismissIfShown);
+    // Not every pop-out teardown fires `pagehide`: notice it closing too.
     const closedCheck = window.setInterval(() => {
       if (ownerWindow.closed) dismissIfShown();
     }, 1000);
@@ -36,7 +30,6 @@ export function ArchiveScheduleWarningHost(): JSX.Element | null {
   }, [ownerWindow, pendingId]);
   if (!pending) return null;
   const dismiss = dismissArchiveScheduleWarning;
-  const current = makeYours?.id === pending.id ? makeYours : null;
   return (
     <ArchiveScheduleConfirmDialog
       key={pending.id}
@@ -51,26 +44,6 @@ export function ArchiveScheduleWarningHost(): JSX.Element | null {
         dismiss();
         pending.continueArchive();
       }}
-      onMakeYours={() => {
-        setMakeYours({ id: pending.id, busy: true, error: null });
-        void makePendingArchiveYours(pending).then((problem) =>
-          setMakeYours((current) =>
-            current?.id === pending.id
-              ? {
-                  id: pending.id,
-                  busy: false,
-                  error:
-                    problem === null
-                      ? null
-                      : archiveMakeYoursProblemMessage(problem),
-                }
-              : current,
-          ),
-        );
-      }}
-      madeYoursCount={pending.madeYours ?? 0}
-      makingYours={current?.busy === true}
-      makeYoursError={current?.error ?? null}
       onOpenWorkflow={(schedule) => {
         dismiss();
         openAffectedWorkflow(schedule);

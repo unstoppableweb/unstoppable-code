@@ -25,6 +25,7 @@ type WindowsContinuityChange = {
   readonly before: WindowsContinuityObservation;
   readonly after: WindowsContinuityObservation;
 };
+/** File queries the helper bounds because a foreign File object's lock can block them (CAN-10259). */
 type WindowsBlockedQueryStage =
   | 'file-type'
   | 'final-path'
@@ -36,6 +37,7 @@ const BLOCKED_QUERY_STAGES: readonly string[] = [
   'file-info',
   'object-name',
 ] satisfies readonly WindowsBlockedQueryStage[];
+/** Incomplete inspection remains a refusal, including corroborated PID reuse. */
 export class WindowsColdInspectionError extends Error {
   readonly code = 'inspection-incomplete';
   readonly reason: 'retry-exhausted' | 'handle-blocked' | 'pid-reuse';
@@ -82,6 +84,7 @@ export class WindowsColdInspectionError extends Error {
     this.image = image ?? '';
     if (typeof first === 'number') {
       const stage = args[2] ?? 'image-name';
+      // A blocked query carries its bound in elapsedMs and one attempt.
       this.reason = BLOCKED_QUERY_STAGES.includes(stage)
         ? 'handle-blocked'
         : 'retry-exhausted';
@@ -273,6 +276,7 @@ function coldTypedRefusal(
 }
 
 export const WINDOWS_PROCESS_FILE = 'canopy-process-identity.exe';
+/** Legacy identity requests plus inactive, bounded cold-observation modes. */
 type WindowsHelperRequest =
   | number
   | 'token-user'
@@ -285,6 +289,7 @@ type WindowsHelperRequest =
 const failure = (): Error =>
   new Error('Windows process observation unavailable');
 function coldFailure(cause: unknown, stderr = ''): Error {
+  // Only fixed native stage/number fields enter the message, never paths or payloads.
   const snapshot =
     /^cold snapshot incomplete stage=([A-Za-z0-9 (),:/_-]{1,160}) pid=(\d{1,10}) win32=(\d{1,10})\r?$/m.exec(
       stderr,
@@ -327,6 +332,7 @@ type Execute = (
   callback: (error: Error | null, stdout: string, stderr: string) => void,
 ) => ChildProcess;
 let outstanding = 0;
+/** A pre-launch refusal is a failed observation, never a safe closure. */
 const refused = (): Error => {
   const closure = observeWindowsClosure('identity');
   closure?.unsafe();
@@ -334,6 +340,10 @@ const refused = (): Error => {
   return failure();
 };
 
+/**
+ * Admission belongs to the OS child until close, not to its cancelled waiter.
+ * Every mode shares four-child admission; cold observations have larger bounds.
+ */
 export function runWindowsProcess(
   file: string,
   request: WindowsHelperRequest,
@@ -366,6 +376,7 @@ export function runWindowsProcess(
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
       if (error !== undefined) {
+        // AbortSignal reasons are caller-owned values; preserve exact identity.
         // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
         reject(error);
       } else resolve(text ?? '');
@@ -377,9 +388,14 @@ export function runWindowsProcess(
       stopping = true;
       try {
         child?.kill();
-      } catch {}
+      } catch {
+        /* Close still owns admission. */
+      }
     };
     const abort = (): void => stop(signal?.reason);
+    // CAN-10259: the helper refuses a blocked File query at its 24 s budget and
+    // then exits. If that exit lags past this deadline, a complete receipt
+    // already written is still the refusal, never a bare ETIMEDOUT.
     let streamed = '';
     const deadlineMs = cold
       ? 30_000
@@ -389,7 +405,8 @@ export function runWindowsProcess(
     const expire = (): void =>
       stop(
         cold
-          ? (coldTypedRefusal(
+          ? // Only complete lines: a diagnostic still being written follows the receipt.
+            (coldTypedRefusal(
               streamed.slice(0, streamed.lastIndexOf('\n') + 1),
             ) ??
               coldFailure(
@@ -399,6 +416,7 @@ export function runWindowsProcess(
               ))
           : failure(),
       );
+    // A terminate may wait up to 2 s for the exit after TerminateProcess.
     let timer = setTimeout(expire, deadlineMs);
     signal?.addEventListener('abort', abort, { once: true });
     const startChild = (): void => {
@@ -439,6 +457,8 @@ export function runWindowsProcess(
           stop(cold ? coldFailure(error) : failure()),
         );
         if (cold) {
+          // The helper's 24 s budget starts after spawn, so its 30 s deadline
+          // does too; helper validation stays bounded by the first timer.
           clearTimeout(timer);
           timer = setTimeout(expire, deadlineMs);
           child.stderr?.on('data', (chunk: string | Buffer) => {
@@ -477,6 +497,7 @@ export function runWindowsProcess(
         });
         if (signal?.aborted) abort();
       } catch (error) {
+        // execFile threw without returning a child; there can be no close event.
         closure?.unsafe();
         release();
         settle(
@@ -489,6 +510,7 @@ export function runWindowsProcess(
       }
     };
     if (prepare) {
+      // Bound validation tails too; no admission is freed while an open is pending.
       void Promise.resolve()
         .then(prepare)
         .then(
@@ -512,6 +534,10 @@ export function runWindowsProcess(
   });
 }
 
+/**
+ * Host-supplied absolute location only; no PATH, environment or CWD search.
+ * Every observer applies the same path and per-launch PE checks to one file.
+ */
 function trustedWindowsHelper(
   file: string,
   _ownedChildPath?: string,
@@ -559,6 +585,7 @@ function trustedWindowsHelper(
   };
 }
 
+/** Inactive migration foundation; uses the same host-selected PE helper and closure bounds. */
 export function windowsColdObservation(
   file: string,
   mode: 'cold-snapshot' | 'cold-process',
@@ -578,6 +605,10 @@ export function windowsProcessObserver(
   return (pid, signal) => helper(pid, signal);
 }
 
+/**
+ * Ends `pid` only while its creation time is `ticks` (CAN-9905): the helper
+ * opens the process once and compares and terminates on that one handle.
+ */
 export function windowsProcessTerminator(
   file: string,
   ownedChildPath?: string,
@@ -587,6 +618,12 @@ export function windowsProcessTerminator(
     helper({ mode: 'terminate', pid, ticks }, signal);
 }
 
+/**
+ * The helper's own primary token user, inherited from the host process's
+ * primary token (thread impersonation does not apply), as canonical SID text.
+ * Every failure other than the caller's abort reason is `principal_unavailable`
+ * and carries no SID, path or child output.
+ */
 export function windowsPrincipalObserver(
   file: string,
   ownedChildPath?: string,
@@ -595,6 +632,7 @@ export function windowsPrincipalObserver(
   return (signal) => windowsPrincipal(helper('token-user', signal), signal);
 }
 
+/** Maps one bounded `token-user` run to its SID or the fixed refusal. */
 export async function windowsPrincipal(
   receipt: Promise<string>,
   signal?: AbortSignal,
@@ -610,16 +648,23 @@ export async function windowsPrincipal(
   return sid;
 }
 
+/** `S-1-` + 15-digit authority + 15 × (`-` + 10-digit subauthority). */
 const WINDOWS_SID_MAX = 184;
 const WINDOWS_PRINCIPAL_RECEIPT_MAX =
   'canopy-principal-v1 '.length + WINDOWS_SID_MAX + 2;
 
+/**
+ * Pinned receipt `canopy-principal-v1 <sid>` + LF or CRLF, exactly once, with
+ * the canonical SID text the authority digest encodes (`isCanonicalWindowsSid`).
+ * Returns null for anything else; structure alone never makes a SID trusted.
+ */
 export function windowsPrincipalSid(text: string): string | null {
   if (text.length > WINDOWS_PRINCIPAL_RECEIPT_MAX) return null;
   const sid = /^canopy-principal-v1 (S-[-0-9]*)\r?\n$/.exec(text)?.[1];
   return sid !== undefined && isCanonicalWindowsSid(sid) ? sid : null;
 }
 
+/** FILETIME remains an integer until whole seconds are safely representable. */
 export function windowsStartIdentity(text: string, pid: number): string | null {
   const row = /^canopy-process-v1 ([1-9]\d{0,9}) ([1-9]\d{0,18})\r?\n$/.exec(
     text,
@@ -639,6 +684,10 @@ export function windowsStartIdentity(text: string, pid: number): string | null {
 
 const WINDOWS_IDENTITY = /^win32:v1:([1-9]\d{0,9}):(\d{14})(\d{6})$/;
 
+/**
+ * The creation FILETIME a `windowsStartIdentity` names, to the microsecond it
+ * keeps, as decimal ticks; null unless it is exactly that identity for `pid`.
+ */
 export function windowsStartTicks(
   startIdentity: string,
   pid: number,
@@ -653,12 +702,14 @@ export function windowsStartTicks(
     (BigInt(ms / 1000) + BigInt(11644473600)) * BigInt(10000000) +
     BigInt(micros) * BigInt(10)
   ).toString();
+  // Only a round trip proves the stamp was a real instant in range.
   return windowsStartIdentity(`canopy-process-v1 ${pid} ${ticks}\n`, pid) ===
     startIdentity
     ? ticks
     : null;
 }
 
+/** Pinned receipt `canopy-terminate-v1 <pid> <outcome>` + LF or CRLF, exactly once. */
 export function windowsTerminationReceipt(
   text: string,
   pid: number,
@@ -675,6 +726,11 @@ export function windowsTerminationReceipt(
       : (row[2] as 'terminated' | 'absent');
 }
 
+/**
+ * `terminateIdentifiedProcess` over the helper (CAN-9905). Anything but a
+ * well-formed receipt for this PID is unverifiable: a failed or timed-out
+ * helper never reads as absent.
+ */
 export function createWindowsTerminator(
   terminate: (
     pid: number,

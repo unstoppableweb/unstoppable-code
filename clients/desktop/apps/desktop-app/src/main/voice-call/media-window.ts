@@ -16,10 +16,15 @@ import {
 const MEDIA_PAGE = `data:text/html;charset=utf-8,${encodeURIComponent(
   '<!doctype html><meta charset="utf-8"><title>Voice call</title>',
 )}`;
+/** An in-memory session shared by call windows: nothing persists. */
 const MEDIA_PARTITION = 'voice-call-media';
 
 let sessionPrepared = false;
 
+/**
+ * The call windows' session refuses every permission, so no call window can
+ * open this computer's microphone, camera or anything else.
+ */
 function mediaSession(): Electron.Session {
   const media = session.fromPartition(MEDIA_PARTITION, { cache: false });
   if (!sessionPrepared) {
@@ -35,12 +40,14 @@ function mediaSession(): Electron.Session {
 
 export interface VoiceMediaWindow {
   send(command: VoiceMediaCommand): void;
+  /** Hands the window its recognition and synthesis ports, once. */
   attachPorts(asr: MessagePortMain, tts: MessagePortMain): void;
   onEvent(listener: (event: VoiceMediaEvent) => void): void;
   onGone(listener: () => void): void;
   close(): void;
 }
 
+/** A hidden window holding one call's peer connection. */
 export async function openVoiceMediaWindow(): Promise<VoiceMediaWindow> {
   const window = new BrowserWindow({
     show: false,
@@ -61,6 +68,7 @@ export async function openVoiceMediaWindow(): Promise<VoiceMediaWindow> {
   });
   const contents = window.webContents;
   const contentsId = contents.id;
+  // The page is an empty data: document; it never navigates or opens.
   contents.setWindowOpenHandler(() => ({ action: 'deny' }));
   contents.on('will-navigate', (event) => event.preventDefault());
 

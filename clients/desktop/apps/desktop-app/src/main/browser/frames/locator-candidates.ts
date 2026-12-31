@@ -18,11 +18,20 @@ const PAGE_PREFIX = 'page.';
 const TEST_ID_ATTRIBUTES = ['data-testid', 'data-test', 'data-cy'];
 const prefixes = new WeakMap<BrowserPageModel, Map<string, string | null>>();
 
+/**
+ * A page with only main-frame light DOM: the preload sees all of it, so its
+ * candidates are used exactly as the preload makes them (C6 parity).
+ */
 export function isSingleScopeModel(model: BrowserPageModel): boolean {
   const [main, ...others] = model.frames;
   return others.length === 0 && (main?.queryRootNodeIds.length ?? 1) <= 1;
 }
 
+/**
+ * Whether the locator parses with the shared grammar and evaluates to
+ * exactly this node. The `inspect` purpose also matches inside secret
+ * selects, so one match there is one match for every purpose.
+ */
 export function resolvesToNode(
   model: BrowserPageModel,
   locator: string,
@@ -30,9 +39,12 @@ export function resolvesToNode(
 ): boolean {
   const parsed = parseLocator(locator);
   if (parsed.kind === 'invalid') return false;
-  return locatorMatchesOnlyInModel(model, parsed, node.identity);
+  return locatorMatchesOnlyInModel(model, parsed, node.identity, {
+    purpose: 'inspect',
+  });
 }
 
+/** The chain of frames from the main frame's child down to `frame`. */
 function frameChain(
   model: BrowserPageModel,
   frame: PageModelFrame,
@@ -48,6 +60,10 @@ function frameChain(
   return current ? chain : undefined;
 }
 
+/**
+ * `iframe[data-testid="..."]` for an owner with a test id that needs no CSS
+ * escaping. Quotes are safe inside a `frameLocator('...')` argument.
+ */
 function ownerTestIdSelector(owner: PageModelNode): string | undefined {
   for (const name of TEST_ID_ATTRIBUTES) {
     const value = attributeForNode(owner, name)?.trim();
@@ -59,6 +75,11 @@ function ownerTestIdSelector(owner: PageModelNode): string | undefined {
   return undefined;
 }
 
+/**
+ * `page.frameLocator(...)...` reaching exactly the node's frame, choosing
+ * for each owner its structural selector, its test id, or its full path.
+ * `page` for the main frame; undefined when no supported form is unique.
+ */
 function framePrefix(
   model: BrowserPageModel,
   frameRef: string,
@@ -104,6 +125,10 @@ function framePrefix(
   return prefix;
 }
 
+/**
+ * Whether `<prefix>.locator('html')` resolves to exactly `frame`'s root
+ * element, i.e. the frame locators select that one frame and no other.
+ */
 function frameLocatorReaches(
   model: BrowserPageModel,
   prefix: string,
@@ -121,15 +146,28 @@ function frameLocatorReaches(
   return (
     root !== undefined &&
     parsed.kind !== 'invalid' &&
-    locatorMatchesOnlyInModel(model, parsed, root.identity)
+    locatorMatchesOnlyInModel(model, parsed, root.identity, {
+      purpose: 'inspect',
+    })
   );
 }
 
+/**
+ * The locator candidates the model hands out for a node. On a page with
+ * only main-frame light DOM these are the preload's. Otherwise CSS is
+ * evaluated in every document and shadow root of the frames in scope, and
+ * the grammar has no shadow-host step, so each candidate is scoped with
+ * `page.frameLocator(...)` for child frames and kept only if it parses and
+ * resolves to exactly this node. A node can end up with none; it keeps its
+ * ref. `first` stops at the first usable candidate.
+ */
 export function locatorCandidatesFor(
   model: BrowserPageModel,
   node: PageModelNode,
   options: { first?: boolean; candidates?: BrowserLocatorCandidate[] } = {},
 ): BrowserLocatorCandidate[] {
+  // A model is frozen once built: the model's own candidates are verified
+  // once per node, so paging over a cached model repeats no work.
   const memo =
     options.candidates === undefined
       ? options.first

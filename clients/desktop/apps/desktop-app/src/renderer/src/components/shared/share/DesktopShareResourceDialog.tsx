@@ -42,10 +42,27 @@ import {
   SHARED_PLUGINS_CHANGED_EVENT,
 } from '@/hooks/useSharedMarketplaceShares';
 
+/**
+ * The desktop binding of {@link ShareResourceDialog}, the share panel for
+ * every Customize resource. Every desktop share modal renders this rather
+ * than the panel directly, so the window-level pieces are bound once: the
+ * cloud account (with the guest kind) and its change event, organization
+ * and team membership, the team and organization loaders, clipboard, Open
+ * in the system browser, the connect gate, organization setup (inside
+ * Settings, or on the web through the authenticated portal bridge), Stop
+ * sharing through the Customize unshare, the shared-resource error copy,
+ * and package progress from main.
+ *
+ * Resource modals supply only the noun, offered audiences, capability,
+ * package port, `share()`, `existingShare` and their own notes and rows.
+ */
+
 const CLOUD_ACCOUNT_NAME = `${brandText.appName} Cloud`;
 
+/** Title of the sign-in gate a guest opens from the share dialog. */
 const DESKTOP_SHARE_GUEST_GATE_TITLE = 'Log in to share';
 
+/** Desktop account copy: names the brand's cloud account. */
 export function desktopShareCopy(noun: string): Partial<ShareResourceCopy> {
   return {
     emptyState: `No ${CLOUD_ACCOUNT_NAME} account configured.`,
@@ -69,6 +86,10 @@ function toDesktopShareAccount(
       : {}),
     ...(account.account ? { id: account.account.id } : {}),
     ...(isGuestAccount(account) ? { kind: 'guest' as const } : {}),
+    // Membership comes from the stored account, which the startup reprobe
+    // refreshes. A stale entry can briefly read as no organization; the org
+    // setup button's focus refresh re-probes it. A state that omits the field
+    // entirely leaves Team and Organization available.
     ...(account.organizations !== undefined
       ? { hasOrganization: account.organizations.length > 0 }
       : {}),
@@ -84,6 +105,7 @@ export async function loadDesktopShareAccount(): Promise<DesktopShareAccount | n
   return account ? toDesktopShareAccount(account) : null;
 }
 
+/** The Organizations list, which creates an organization or accepts an invitation. */
 const ORGANIZATION_SETUP_CLOUD_PAGE_PATH = '/organization';
 
 export function subscribeDesktopAccountChanged(
@@ -95,6 +117,9 @@ export function subscribeDesktopAccountChanged(
   };
 }
 
+// The dialog's ports take the query as a string; the shared desktop loaders
+// take `undefined` for an empty one. Module-level so the references stay
+// stable and the dialog's search hook does not reload on every render.
 export async function listDesktopShareTeams(
   query: string,
 ): Promise<readonly ShareTargetSummary[]> {
@@ -109,6 +134,7 @@ export async function listDesktopShareOrganizations(
   return organizations.map(toShareTarget);
 }
 
+/** Package progress from main, emitted for every packaged subject. */
 export function subscribeDesktopPackageProgress(
   listener: Parameters<
     NonNullable<CapabilityPackageSharePort['subscribeProgress']>
@@ -125,9 +151,13 @@ export interface DesktopShareCapabilityPackage {
     jobId: string;
     stepId: string;
   }) => string | null;
+  /** Offers Fix it with AI beside blocking problems; absent when unsupported. */
   readonly repair?: CapabilityPackageRepairBinding;
+  /** `host` moves an unblocked review into the host's `extraOptions`. */
   readonly placement?: 'inline' | 'host';
+  /** Offers an "Add pipeline" control in the review's Pipelines group. */
   readonly pipelineAdd?: CapabilityPackagePipelineAdd;
+  /** A public share needs the stricter public analysis first. */
   readonly audienceSensitive?: boolean;
 }
 
@@ -147,7 +177,14 @@ export type DesktopShareResourceDialogProps = Omit<
   | 'ErrorBanner'
 > & {
   readonly capabilityPackage?: DesktopShareCapabilityPackage;
+  /**
+   * The account share's own id when the author may delete it: the summary
+   * `id`, or a plugin's `externalId`. With `marketplace`, Stop sharing
+   * deletes the shared copy through the Customize unshare; the local
+   * resource stays as it is.
+   */
   readonly unshareId?: string | null;
+  /** After Stop sharing landed, before the panel closes. */
   readonly onStoppedSharing?: () => void;
 };
 
@@ -205,10 +242,17 @@ export function DesktopShareResourceDialog({
         toastMessage: `You're all set. You can now share this ${resourceNoun}.`,
         guestBenefits: true,
       },
+      // Connecting fires CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, which reloads
+      // the account (and its capabilities) in the dialog.
       () => {},
     );
   }, [requestConnect, resourceNoun]);
 
+  // Organization setup opened on the web finishes there. Once the page has
+  // been opened, every return to the window re-probes the account, so a new
+  // organization or team shows up even if the author came back before
+  // finishing setup. The listener lives until the dialog closes. Setup opened
+  // inside Settings closes the dialog instead, since Settings covers it.
   const stopSetupRefresh = useRef<(() => void) | null>(null);
   useEffect(() => (): void => stopSetupRefresh.current?.(), []);
   const refreshOnEveryReturn = useCallback((): void => {

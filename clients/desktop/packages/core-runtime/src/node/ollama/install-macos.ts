@@ -1,5 +1,6 @@
 import { access, mkdir, readdir, rm, rename } from 'node:fs/promises';
 import { constants } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { execFileBounded, quoteAppleScriptString } from './installation';
 
@@ -27,8 +28,14 @@ async function requireSingleAppPayload(extractDir: string): Promise<string> {
   return join(extractDir, apps[0].name);
 }
 
+/**
+ * Whether `codesign -dv --verbose=4` output names Ollama's Developer ID team.
+ * The team identifier is pinned because the certificate's display name is the
+ * publisher's legal entity, which is not "Ollama".
+ */
 export function isOllamaMacSignature(signatureText: string): boolean {
   const lines = signatureText.split(/\r?\n/);
+  // codesign lists the certificate chain leaf first.
   const signer = lines.find((line) => line.startsWith('Authority='));
   return (
     lines.includes(`TeamIdentifier=${OLLAMA_APPLE_TEAM_ID}`) &&
@@ -38,45 +45,29 @@ export function isOllamaMacSignature(signatureText: string): boolean {
   );
 }
 
-async function verifyCodesign(
-  appPath: string,
-  signal: AbortSignal,
-): Promise<void> {
+async function verifyCodesign(appPath: string): Promise<void> {
   await execFileBounded(
     'codesign',
     ['--verify', '--deep', '--strict', appPath],
-    { timeoutMs: 60_000, signal },
+    { timeoutMs: 60_000 },
   );
   await execFileBounded('spctl', ['--assess', '--type', 'execute', appPath], {
     timeoutMs: 60_000,
-    signal,
   });
   const result = await execFileBounded(
     'codesign',
     ['-dv', '--verbose=4', appPath],
-    { timeoutMs: 60_000, allowNonZeroExit: true, signal },
+    { timeoutMs: 60_000, allowNonZeroExit: true },
   );
   if (!isOllamaMacSignature(`${result.stdout}\n${result.stderr}`)) {
     throw new Error('The Ollama app is not signed by Ollama.');
   }
 }
 
-function swapPaths(swapId: string): {
-  stagedPath: string;
-  backupPath: string;
-} {
-  return {
-    stagedPath: `/Applications/.Ollama.app.installing-${swapId}`,
-    backupPath: `/Applications/.Ollama.app.backup-${swapId}`,
-  };
-}
-
-async function moveWithAdminAuthorization(
-  source: string,
-  swapId: string,
-  signal: AbortSignal,
-): Promise<void> {
-  const { stagedPath, backupPath } = swapPaths(swapId);
+async function moveWithAdminAuthorization(source: string): Promise<void> {
+  const suffix = randomUUID();
+  const stagedPath = `/Applications/.Ollama.app.installing-${suffix}`;
+  const backupPath = `/Applications/.Ollama.app.backup-${suffix}`;
   const script = [
     'do shell script ',
     quoteAppleScriptString(
@@ -112,7 +103,6 @@ async function moveWithAdminAuthorization(
   ].join('');
   await execFileBounded('osascript', ['-e', script], {
     timeoutMs: MACOS_INSTALL_TIMEOUT_MS,
-    signal,
   });
 }
 
@@ -125,31 +115,16 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
-export async function settleMacOllamaSwap(swapId: string): Promise<void> {
-  const { stagedPath, backupPath } = swapPaths(swapId);
-  if (
-    (await pathExists(backupPath)) &&
-    !(await pathExists(OLLAMA_APP_DESTINATION))
-  )
-    await rename(backupPath, OLLAMA_APP_DESTINATION);
-  await rm(backupPath, { force: true, recursive: true });
-  await rm(stagedPath, { force: true, recursive: true });
-}
-
-async function replaceWithoutAuthorization(
-  source: string,
-  swapId: string,
-  signal: AbortSignal,
-): Promise<void> {
-  const { stagedPath, backupPath } = swapPaths(swapId);
+async function replaceWithoutAuthorization(source: string): Promise<void> {
+  const suffix = randomUUID();
+  const stagedPath = `/Applications/.Ollama.app.installing-${suffix}`;
+  const backupPath = `/Applications/.Ollama.app.backup-${suffix}`;
   let movedExisting = false;
 
   try {
     await execFileBounded('ditto', [source, stagedPath], {
       timeoutMs: MACOS_INSTALL_TIMEOUT_MS,
-      signal,
     });
-    signal.throwIfAborted();
     if (await pathExists(OLLAMA_APP_DESTINATION)) {
       await rename(OLLAMA_APP_DESTINATION, backupPath);
       movedExisting = true;
@@ -174,24 +149,21 @@ function shellQuote(value: string): string {
 export async function installMacOllamaPackage(
   zipPath: string,
   extractDir: string,
-  swapId: string,
-  signal: AbortSignal,
-  onVerified: () => void,
+  onVerified?: () => void,
 ): Promise<string> {
   await mkdir(extractDir, { recursive: true });
   await execFileBounded('ditto', ['-x', '-k', zipPath, extractDir], {
     timeoutMs: MACOS_INSTALL_TIMEOUT_MS,
-    signal,
   });
 
   const appPath = await requireSingleAppPayload(extractDir);
-  await verifyCodesign(appPath, signal);
-  onVerified();
+  await verifyCodesign(appPath);
+  onVerified?.();
 
   if (await isWritable('/Applications')) {
-    await replaceWithoutAuthorization(appPath, swapId, signal);
+    await replaceWithoutAuthorization(appPath);
   } else {
-    await moveWithAdminAuthorization(appPath, swapId, signal);
+    await moveWithAdminAuthorization(appPath);
   }
 
   return join(OLLAMA_APP_DESTINATION, 'Contents', 'Resources', 'ollama');

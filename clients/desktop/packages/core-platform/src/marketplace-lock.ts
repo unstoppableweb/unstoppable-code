@@ -8,15 +8,31 @@ import {
   withOwnerLockFile,
 } from './owner-lock-file';
 
+/*
+ * CAN-9911 T06 (D3): the cross-process marketplace mutation lock. Every
+ * daemon marketplace mutation and every remaining Electron main marketplace
+ * mutation holds it, so provider effects (known_marketplaces.json, Codex
+ * registrations) never interleave between the two processes. The lock files
+ * are the ones Electron main's refresh lock has always used: one per
+ * canonical provider state root, under `<data>/locks/marketplace-refresh`.
+ *
+ * The lock does not order catalog publication: the T03 store's token fence
+ * does. A publisher refused as stale re-reads and rebuilds instead.
+ */
+
 export interface MarketplaceMutationLock {
+  /** Runs `operation` holding the lock; re-entrant within one held scope. */
   run<T>(operation: () => Promise<T>): Promise<T>;
 }
 
 export interface MarketplaceMutationLockOptions {
+  /** The data root whose `locks/marketplace-refresh` folder holds the lock files. */
   readonly dataRoot: string;
+  /** Canonical provider state roots; defaults to Claude's and Codex's from the environment. */
   readonly providerStateRoots?: () => Promise<readonly string[]>;
   readonly maxWaitMs?: number;
   readonly pollMs?: number;
+  /** Appended to each identity before hashing; Electron main's tests scope by PID. */
   readonly identityScope?: string;
 }
 
@@ -45,6 +61,7 @@ async function canonicalizeProviderRoot(root: string): Promise<string> {
   }
 }
 
+/** Claude's and Codex's state roots, canonical, deduplicated and sorted. */
 export async function defaultProviderStateRoots(
   env: NodeJS.ProcessEnv = process.env,
   home: string = homedir(),
@@ -63,6 +80,7 @@ export async function defaultProviderStateRoots(
   ).sort();
 }
 
+/** The lock file for one provider root; the name Electron main has always used. */
 export function marketplaceLockPath(
   lockRoot: string,
   providerRoot: string,
@@ -75,6 +93,7 @@ export function marketplaceLockPath(
   return path.join(lockRoot, `provider-${identityHash}.lock`);
 }
 
+/** The lock paths this async scope holds, while it holds them. */
 interface HeldScope {
   active: boolean;
   readonly paths: ReadonlySet<string>;
@@ -90,12 +109,16 @@ export function createMarketplaceMutationLock(
     ((): Promise<string[]> => defaultProviderStateRoots());
   return {
     run: async <T>(operation: () => Promise<T>): Promise<T> => {
+      // Acquired in sorted root order in every process, so two holders never
+      // wait on each other's second lock.
       const lockPaths = [...(await providerStateRoots())]
         .sort()
         .map((root) =>
           marketplaceLockPath(lockRoot, root, options.identityScope),
         );
       const scope = held.getStore();
+      // Re-entrant only while the enclosing hold is still live: detached work
+      // that outlives it must take the lock itself.
       if (scope?.active && lockPaths.every((lock) => scope.paths.has(lock)))
         return operation();
       await ensurePrivateLockDirectory(lockRoot);

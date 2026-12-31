@@ -4,8 +4,6 @@ import {
   type CloudProjectSetupPanelState,
   type CloudProjectSetupProgressLine,
 } from '@canopy/ui-app';
-import type { OtherComputersSource } from '@canopy/ui-shared/components';
-import { trackAddProjectMethodClick } from '../../lib/addProjectTelemetry';
 import type {
   CloudProjectSetupCatalog,
   CloudProjectSetupProgress,
@@ -14,10 +12,14 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useGitHubStore } from '@/stores/githubStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 
+/**
+ * The desktop host of the shared cloud project setup panel (CAN-5192), shown
+ * in the Add project dialog's Personal "From your other computers" option.
+ * Main owns the catalog, the repositories and the setup; this component only
+ * carries the user's choices to it and its progress back.
+ */
+
 interface AddCloudProjectSetupProps {
-  readonly enabled: boolean;
-  readonly cancel: () => void;
-  readonly children: (source: OtherComputersSource | undefined) => JSX.Element;
   readonly onClose: () => void;
   readonly onWorkspaceCreated: (workspaceId: string) => void;
 }
@@ -41,6 +43,11 @@ function listState(
     : { kind: 'unavailable', reason: catalog.reason };
 }
 
+/**
+ * The repositories the panel shows as kept, in its own order: the ones the
+ * user selected, plus the project root, which is always cloned and has no
+ * row to deselect.
+ */
 function repositoryIds(choosing: Choosing): string[] {
   const kept = new Set(choosing.selectedIds);
   return choosing.repositories
@@ -64,9 +71,6 @@ function progressLine(
 }
 
 export function AddCloudProjectSetup({
-  enabled,
-  cancel,
-  children,
   onClose,
   onWorkspaceCreated,
 }: AddCloudProjectSetupProps): JSX.Element {
@@ -74,7 +78,6 @@ export function AddCloudProjectSetup({
     kind: 'loading',
   });
   const [choosing, setChoosing] = useState<Choosing | null>(null);
-  const [opening, setOpening] = useState(false);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] =
     useState<CloudProjectSetupProgressLine | null>(null);
@@ -82,60 +85,41 @@ export function AddCloudProjectSetup({
     useState<Extract<CloudProjectSetupPanelState, { kind: 'choose' }>['error']>(
       null,
     );
-  const [opened, setOpened] = useState(false);
-  const onOpen = useCallback((): void => setOpened(true), []);
-  const generation = useRef(0);
-
-  const invalidateRequests = useCallback((): void => {
-    generation.current++;
-  }, []);
+  const mounted = useRef(true);
 
   const reload = useCallback(async (): Promise<void> => {
-    const request = ++generation.current;
     try {
       const catalog = await window.api.cloudProjects.setupCatalog();
-      if (generation.current === request) setList(listState(catalog));
+      if (mounted.current) setList(listState(catalog));
     } catch (cause) {
+      // The panel shows the failure in place; record it for diagnostics.
       reportClientAppError(cause, {
         surface: 'inline',
       });
-      if (generation.current === request)
-        setList({ kind: 'unavailable', reason: 'offline' });
+      if (mounted.current) setList({ kind: 'unavailable', reason: 'offline' });
     }
   }, []);
 
-  useEffect(() => {
-    if (!enabled || !opened) return;
+  useEffect((): (() => void) => {
+    mounted.current = true;
     void reload();
-    return invalidateRequests;
-  }, [enabled, opened, reload, invalidateRequests]);
+    return (): void => {
+      mounted.current = false;
+    };
+  }, [reload]);
 
-  useEffect(() => {
-    if (enabled) return;
-    setOpened(false);
-    setChoosing(null);
-    setOpening(false);
-    setBusy(false);
-    setList({ kind: 'loading' });
-  }, [enabled]);
-
-  const activeProjectId = choosing?.projectId;
-  useEffect(() => {
-    if (!activeProjectId) return;
-    return window.api.cloudProjects.onSetupProgress((event): void => {
-      if (event.projectId === activeProjectId) setProgress(progressLine(event));
-    });
-  }, [activeProjectId]);
-
-  if (!enabled) return children(undefined);
+  useEffect(
+    (): (() => void) =>
+      window.api.cloudProjects.onSetupProgress((event): void => {
+        if (event.projectId === choosing?.projectId)
+          setProgress(progressLine(event));
+      }),
+    [choosing?.projectId],
+  );
 
   const choose = async (projectId: string): Promise<void> => {
-    if (opening) return;
-    trackAddProjectMethodClick('cloud');
-    setOpening(true);
     setError(null);
     setProgress(null);
-    const request = ++generation.current;
     const options = await window.api.cloudProjects
       .setupOptions(projectId)
       .catch((cause: unknown): null => {
@@ -144,8 +128,7 @@ export function AddCloudProjectSetup({
         });
         return null;
       });
-    if (generation.current !== request) return;
-    setOpening(false);
+    if (!mounted.current) return;
     if (options === null || options.status !== 'ok') {
       setList({
         kind: 'unavailable',
@@ -196,13 +179,14 @@ export function AddCloudProjectSetup({
 
   const start = async (): Promise<void> => {
     if (choosing === null || choosing.destinationRoot === null || busy) return;
+    // The panel turns Set up off with nothing kept; main would refuse the
+    // empty selection anyway, so never send it.
     if (repositoryIds(choosing).length === 0) {
       setError('invalid-selection');
       return;
     }
     setBusy(true);
     setError(null);
-    const request = ++generation.current;
     const result = await window.api.cloudProjects
       .startSetup({
         projectId: choosing.projectId,
@@ -215,7 +199,7 @@ export function AddCloudProjectSetup({
         });
         return { ok: false, code: 'setup-failed' };
       });
-    if (generation.current !== request) return;
+    if (!mounted.current) return;
     setBusy(false);
     setProgress(null);
     if (!result.ok) {
@@ -246,30 +230,24 @@ export function AddCloudProjectSetup({
           error,
         };
 
-  return children({
-    busy,
-    onOpen,
-    reviewing: opening || choosing !== null,
-    body: (
-      <CloudProjectSetupPanel
-        onCancel={cancel}
-        state={opening ? { kind: 'loading' } : state}
-        onChoose={(projectId): void => {
-          void choose(projectId);
-        }}
-        onBack={(): void => {
-          setChoosing(null);
-          setError(null);
-          void reload();
-        }}
-        onToggleRepository={toggle}
-        onChangeDestination={(): void => {
-          void changeDestination();
-        }}
-        onStart={(): void => {
-          void start();
-        }}
-      />
-    ),
-  });
+  return (
+    <CloudProjectSetupPanel
+      state={state}
+      onChoose={(projectId): void => {
+        void choose(projectId);
+      }}
+      onBack={(): void => {
+        setChoosing(null);
+        setError(null);
+        void reload();
+      }}
+      onToggleRepository={toggle}
+      onChangeDestination={(): void => {
+        void changeDestination();
+      }}
+      onStart={(): void => {
+        void start();
+      }}
+    />
+  );
 }

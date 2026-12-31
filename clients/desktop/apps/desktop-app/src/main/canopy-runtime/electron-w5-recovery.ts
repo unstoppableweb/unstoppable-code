@@ -26,6 +26,7 @@ import {
   type W5MaintenanceResult,
 } from '@canopy/core-runtime/node/w5/maintenance-types';
 
+/** Native launch adapter only; no canonical writer, bootstrap host or fallback. */
 async function recoveryHost(dataRoot: string): Promise<W5RecoveryHostOptions> {
   const os = hostPlatformOperatingSystem();
   const { platform, ownedChildPath } = await getW5RecoveryPlatform();
@@ -43,6 +44,7 @@ async function recoveryHost(dataRoot: string): Promise<W5RecoveryHostOptions> {
   }
   const children = createOwnedChildServices({
     os,
+    // win32: the daemon host's selection, which maps the checkout's arch folder.
     nativePath:
       os === 'win32'
         ? (ownedChildPath ?? '')

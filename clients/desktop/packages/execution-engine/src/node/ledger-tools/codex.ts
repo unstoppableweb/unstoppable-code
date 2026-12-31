@@ -6,12 +6,24 @@ import type { CodexHostToolPolicy } from '../codex-runtime/thread-handle';
 import { buildLedgerCodexDynamicToolSpecs } from './definitions';
 import type { LedgerToolKey, LedgerToolsRuntime } from './runtime';
 
+/*
+ * A pipeline step's Feed tools as Codex dynamic tools, for every host that
+ * runs them: Electron main for desktop runs, and the pipeline runner for
+ * cloud runs (CAN-6422). The host supplies its approval of each call.
+ */
+
 const LEDGER_TOOL_KEYS: readonly LedgerToolKey[] = [
   'add_ledger_entry',
   'search_ledger_entries',
   'update_ledger_entry',
 ];
 
+/**
+ * The attempt's Ledger tools as Codex dynamic tools: the specs a new thread
+ * starts with and, per turn, the host policy that runs them. Only calls on
+ * the step's own thread reach the attempt's binding, and each passes the
+ * host's approval first, as a native chat's injected tools do.
+ */
 export function ledgerCodexToolPolicy(
   tools: LedgerToolsRuntime,
   approve: (
@@ -53,6 +65,8 @@ export function ledgerCodexToolPolicy(
         ) {
           return { success: false, contentItems: [] };
         }
+        // Codex repeats the thread, turn and call IDs for one call, so a
+        // Ledger key derived from them dedupes its retries.
         const result = await tools.execute(key, call.arguments, {
           invocationId: `codex:${call.threadId}:${call.turnId}:${call.callId}`,
           signal,

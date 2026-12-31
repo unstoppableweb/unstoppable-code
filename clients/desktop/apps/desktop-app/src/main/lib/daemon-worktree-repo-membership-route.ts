@@ -1,4 +1,7 @@
-import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import {
+  CanopyOperationError,
+  type PlatformOperatingSystem,
+} from '@canopy/core-runtime';
 import {
   CoreWorktreeRepoAddParamsSchema,
   CoreWorktreeRepoAddResultSchema,
@@ -21,6 +24,11 @@ import {
 } from './daemon-workspace-metadata-route';
 import { isWritableScope } from './read-only-scope';
 
+/**
+ * Multi-repo worktree repo membership mutations (`core.worktree.repo.add` and
+ * `core.worktree.repo.remove`) routed to `core-daemon` on macOS, Linux, and
+ * Windows (CAN-9912).
+ */
 export const DAEMON_WORKTREE_REPO_MEMBERSHIP_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -39,20 +47,35 @@ export interface DaemonWorktreeRepoMembershipClient {
 }
 
 export interface DaemonWorktreeRepoMembershipRouteOptions {
+  /** Test-only; production reads the host's platform. */
   readonly platform?: PlatformOperatingSystem | null;
+  /** False while the daemon is latched unreachable: no attach is tried. */
   readonly reachable?: () => boolean;
+  /** Main's own proven-peer session; throws an unreachable daemon as such. */
   readonly session: () => Promise<DaemonWorktreeRepoMembershipClient>;
+  /** Why an error means no daemon was reached, or null. */
   readonly unreachableReason: (
     error: unknown,
   ) => BackgroundServiceUnreachableReason | null;
   readonly onFallback?: (reason: BackgroundServiceUnreachableReason) => void;
+  /** Called with each routed mutation's settlement, so shutdown can wait. */
   readonly track?: (pending: Promise<unknown>) => void;
 }
 
 export interface DaemonWorktreeRepoMembershipRoute {
+  /**
+   * Returns the daemon result when the daemon handled the add, or `null` when
+   * this host/session does not advertise the operation. Pre-send daemon
+   * outages fail closed with `CanopyOperationError(unavailable)`.
+   */
   addRepo(
     params: CoreWorktreeRepoAddParams,
   ): Promise<CoreWorktreeRepoAddResult | null>;
+  /**
+   * Returns the daemon result when the daemon handled the remove, or `null`
+   * when this host/session does not advertise the operation. Pre-send daemon
+   * outages fail closed with `CanopyOperationError(unavailable)`.
+   */
   removeRepo(
     params: CoreWorktreeRepoRemoveParams,
   ): Promise<CoreWorktreeRepoRemoveResult | null>;
@@ -144,4 +167,11 @@ export function routeWorktreeRepoRemove(
   if (!canRoute(params.workspaceId, caller) || !activeRoute)
     return Promise.resolve(null);
   return activeRoute.removeRepo(params);
+}
+
+export function isWorktreeRepoMembershipUnavailable(error: unknown): boolean {
+  return (
+    error instanceof CanopyOperationError &&
+    error.payload.kind === 'unavailable'
+  );
 }

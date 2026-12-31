@@ -6,6 +6,7 @@ import {
 } from './resolution-dependency-capture';
 import type { ResolutionProjectionStore } from './resolution-projection';
 
+/** Only explicit relative extends targets already indexed as configs can bind. */
 export function resolveConfigExtendsEdges(input: {
   store: ResolutionProjectionStore;
   capture?: ResolutionDependencyCapture;

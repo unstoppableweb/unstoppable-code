@@ -20,12 +20,18 @@ import { getElectronDaemonHealth } from './electron-daemon-health';
 
 const owner = new AbortController();
 
+/**
+ * Main's own repository-rules session (CAN-9912): this app's proven peer,
+ * asking for the workspace read and write grants and the peer-only marker
+ * the daemon's module requires. No window and no credential crosses it.
+ */
 async function session(): Promise<DaemonWorkspaceRepoRulesClient> {
   getElectronDaemonHealth().setConsumerEnabled('workspace_metadata', true);
   let authorityId: string;
   try {
     ({ authorityId } = await getElectronDaemonFilesContext());
   } catch (error) {
+    // Without a trusted host no daemon can start.
     throw markUnreachable(error, 'host_unavailable');
   }
   const caller: CanopyCallerDescriptor = {
@@ -42,6 +48,11 @@ async function session(): Promise<DaemonWorkspaceRepoRulesClient> {
     .client;
 }
 
+/**
+ * Registers the production repository-rules route (CAN-9912): on macOS,
+ * Linux and Windows every `core.workspace.repoRules.*` call goes to the
+ * daemon that launched with this app. Registering makes no contact.
+ */
 export function registerDesktopDaemonWorkspaceRepoRulesRoute(
   track: (pending: Promise<unknown>) => void,
 ): () => void {
@@ -54,6 +65,8 @@ export function registerDesktopDaemonWorkspaceRepoRulesRoute(
   });
   return registerDaemonWorkspaceRepoRulesRoute({
     ...route,
+    // Window IPC bypasses the dispatcher drain. Finish an admitted save
+    // alongside the other workspace writes before closing the session.
     apply(params, window) {
       const pending = route.apply(params, window);
       track(pending);

@@ -1,6 +1,7 @@
 import type { GetAuthStatusResponse } from '@github/copilot-sdk';
 import type { CopilotAccount } from '../../types/copilot-connection';
 
+/** Never silently bill an ambient token, gh CLI account, or an unselected identity. */
 export function copilotAccountFromStatus(
   status: GetAuthStatusResponse,
 ): CopilotAccount | null {

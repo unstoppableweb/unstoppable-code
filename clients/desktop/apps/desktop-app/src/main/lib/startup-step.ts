@@ -1,5 +1,9 @@
 import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 
+/**
+ * The local console line of each startup migration run through
+ * `runStartupStep`. Only the key leaves the machine, as the app-error source.
+ */
 const STARTUP_MIGRATION_CONSOLE_MESSAGES = {
   'migration.approval_defaults': 'Failed to migrate approval defaults:',
   'migration.chat_summary_model':
@@ -31,6 +35,11 @@ const STARTUP_MIGRATION_CONSOLE_MESSAGES = {
 export type StartupMigrationStepName =
   keyof typeof STARTUP_MIGRATION_CONSOLE_MESSAGES;
 
+/**
+ * Fixed names for startup steps whose failure is reported. The name becomes the
+ * app-error source (`startup.<name>`), so it must stay a closed literal: never
+ * build one from a path, id, or error text.
+ */
 export type StartupStepName =
   | StartupMigrationStepName
   | 'migration.cowork_map_recovery'
@@ -48,6 +57,11 @@ export type StartupStepName =
 
 const reportedStartupSteps = new Set<StartupStepName>();
 
+/**
+ * Report a startup step failure once per session. Only the fixed source and
+ * stack frames leave the machine, never the message. Never throws; the caller
+ * keeps its own local log line.
+ */
 export function reportStartupStepFailure(
   name: StartupStepName,
   error: unknown,
@@ -56,9 +70,15 @@ export function reportStartupStepFailure(
   reportedStartupSteps.add(name);
   try {
     reportMainAppError(error, { source: `startup.${name}` });
-  } catch {}
+  } catch {
+    // Reporting must never change how startup continues.
+  }
 }
 
+/**
+ * Run a startup migration. A failure keeps its console line, is reported once,
+ * and startup continues.
+ */
 export async function runStartupStep(
   name: StartupMigrationStepName,
   fn: () => Promise<void>,

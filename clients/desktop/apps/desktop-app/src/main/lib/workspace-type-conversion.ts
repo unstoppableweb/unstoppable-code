@@ -30,6 +30,7 @@ import type {
   CanopyJsonFile,
   ClaudeMdConversionMode,
   MultiRepoSidebarItem,
+  SidebarItem,
   SingleRepoSidebarItem,
 } from '@canopy/desktop-shared/types';
 import { readCanopyJson, writeCanopyJson } from './canopy-json';
@@ -61,15 +62,21 @@ import {
 import { resolveWorkspaceReferenceRepoPath } from './workspace-reference-repo';
 import { w5LifecycleReceiptCaller, type W5WireCall } from './w5-wire-call';
 
-export type WorkspaceTypeConversionSource = 'workspace_settings';
+/** The caller of a project type conversion (CAN-3819). */
+export type WorkspaceTypeConversionSource =
+  /** `workspace:convert-type` from the project settings. */
+  'workspace_settings';
 
+/** `core.workspace.type.convert`. */
 export interface WorkspaceTypeConversionRequest extends W5BoundaryOptions {
   workspaceId: string;
+  /** `multi-repo` converts a single-repo project; `single-repo` the reverse. */
   targetType: 'multi-repo' | 'single-repo';
+  /** How a single-repo project's instructions file takes the multi-repo guidance. */
   claudeMdMode?: ClaudeMdConversionMode;
   source: WorkspaceTypeConversionSource;
+  /** A registered wire call's receipt scope and admission (W7b-4). */
   wireCall?: W5WireCall;
-  assertCanRemove?: () => void;
 }
 
 export {
@@ -86,6 +93,10 @@ const WORKTREES_UNAVAILABLE_REFUSAL =
 const CONFIGURATION_UNAVAILABLE_REFUSAL =
   "Couldn't read this project's settings, so it wasn't converted. Try again.";
 
+/**
+ * Refuses a project whose `workspace.json` cannot be read, before the index
+ * takes the new type, so the two are not left disagreeing (CAN-3563).
+ */
 async function assertConfigurationReadable(workspaceId: string): Promise<void> {
   const { authority } = await readWorkspaceConfigDetailed(workspaceId);
   if (authority === 'absent') throw notFound(workspaceId);
@@ -97,6 +108,10 @@ async function assertConfigurationReadable(workspaceId: string): Promise<void> {
   }
 }
 
+/**
+ * Refuses unless the project provably has no worktrees: the sidebar projects
+ * unreadable lists and in-memory removals as empty, so durable rows are read.
+ */
 async function assertNoWorktrees(
   workspaceId: string,
   projected: readonly unknown[],
@@ -147,12 +162,18 @@ async function ensureWorkspaceReposGitignore(repoPath: string): Promise<void> {
   await writeFile(gitignorePath, `${lines.join('\n')}\n`, 'utf8');
 }
 
+/**
+ * Turns the project's repository into a multi-repo source repository
+ * (`.gitignore`, `canopy.json` and the instructions file) and returns the
+ * converted project.
+ */
 async function toMultiRepo(
   project: SingleRepoSidebarItem,
   claudeMdMode: ClaudeMdConversionMode | undefined,
   attempt?: W5KeyedAttempt,
-  assertCanRemove?: () => void,
 ): Promise<MultiRepoSidebarItem> {
+  // An organization project is the organization's; converting it in place
+  // would leave its server record single-repo (CAN-3546).
   if (project.owner?.type === 'organization') {
     throw refuse('organization-owned', ORG_PROJECT_CONVERT_REFUSAL);
   }
@@ -164,7 +185,6 @@ async function toMultiRepo(
     claudeMdMode === 'unchanged'
       ? undefined
       : await resolveOptionalProjectInstructionFile(repoPath);
-  assertCanRemove?.();
   attempt?.beforeEffects();
   await ensureWorkspaceReposGitignore(repoPath);
   const manifest =
@@ -181,6 +201,7 @@ async function toMultiRepo(
   await regenerateProjectInstructions(
     {
       target: instructions,
+      // The request's mode is optional; without one, existing files stay.
       mode:
         claudeMdMode === 'replace' || claudeMdMode === 'update'
           ? claudeMdMode
@@ -212,10 +233,13 @@ async function toMultiRepo(
   };
 }
 
+/**
+ * Turns the project's source repository back into a plain repository (its
+ * `canopy.json` loses `repos`) and returns the converted project.
+ */
 async function toSingleRepo(
   workspace: MultiRepoSidebarItem,
   attempt?: W5KeyedAttempt,
-  assertCanRemove?: () => void,
 ): Promise<SingleRepoSidebarItem> {
   await assertNoWorktrees(workspace.id, workspace.worktrees);
   await assertConfigurationReadable(workspace.id);
@@ -240,7 +264,6 @@ async function toSingleRepo(
     version: 1,
   };
   delete nextManifest.repos;
-  assertCanRemove?.();
   attempt?.beforeEffects();
   await writeCanopyJson(referenceRepoPath, nextManifest);
 
@@ -261,8 +284,9 @@ async function toSingleRepo(
   };
 }
 
+/** Stages the index and manifest together, without repository-file effects. */
 async function recordConversion(
-  converted: SingleRepoSidebarItem | MultiRepoSidebarItem,
+  converted: SidebarItem,
   options: W5CommitOptions,
 ): Promise<void> {
   async function stageConversionRecords(): Promise<void> {
@@ -290,6 +314,23 @@ async function recordConversion(
   );
 }
 
+/**
+ * The typed in-process `core.workspace.type.convert` boundary (CAN-3819):
+ * converts an empty single-repo project to a multi-repo project whose source
+ * repository is the project's repository, or back, from the project settings
+ * (`workspace:convert-type`).
+ *
+ * It runs in the workspace mutation queue. Its admission (the project of the
+ * other type, no worktrees, not an organization project for a conversion to
+ * multi-repo, a source repository for a conversion to single-repo) runs
+ * before any file is written. The repository files are written first, then
+ * this workspace's index entry and manifest in one canonical decision, so
+ * another project's manifest or worktree list is never rewritten from a snapshot (F12). The
+ * converted manifest keeps the fields a sidebar save of the converted project
+ * keeps, as before. A keyed attempt reserves before file effects; failures after
+ * those effects retain recovery state. Canonical files, workspace revision and
+ * saved outcome decide together. The operation stays unregistered.
+ */
 export function convertWorkspaceType(
   request: WorkspaceTypeConversionRequest,
 ): Promise<void> {
@@ -303,7 +344,6 @@ export function convertWorkspaceType(
       delete parameters.expectedRevision;
       delete parameters.idempotencyKey;
       delete parameters.wireCall;
-      delete parameters.assertCanRemove;
       if (idempotencyKey === undefined)
         return convertAdmittedWorkspaceType(request, { operation });
       return runKeyedW5Operation(
@@ -345,7 +385,7 @@ async function convertAdmittedWorkspaceType(
     const { items } = await readAllSidebarItems({
       persistRemovalCleanup: false,
     });
-    let converted: SingleRepoSidebarItem | MultiRepoSidebarItem;
+    let converted: SidebarItem;
     if (targetType === 'multi-repo') {
       const project = items.find(
         (item): item is SingleRepoSidebarItem =>
@@ -353,12 +393,7 @@ async function convertAdmittedWorkspaceType(
       );
       if (!project) throw notFound(workspaceId);
       converted = await admitW5Composition(attempt, () =>
-        toMultiRepo(
-          project,
-          request.claudeMdMode,
-          attempt,
-          request.assertCanRemove,
-        ),
+        toMultiRepo(project, request.claudeMdMode, attempt),
       );
     } else {
       const workspace = items.find(
@@ -367,13 +402,14 @@ async function convertAdmittedWorkspaceType(
       );
       if (!workspace) throw notFound(workspaceId);
       converted = await admitW5Composition(attempt, () =>
-        toSingleRepo(workspace, attempt, request.assertCanRemove),
+        toSingleRepo(workspace, attempt),
       );
     }
     await recordConversion(converted, {
       ...options,
       expectedRevisions: w5ExpectedRevision(resource, request.expectedRevision),
     });
+    // Refresh path registries only after the canonical decision.
     await readAllSidebarItems({ persistRemovalCleanup: false });
   });
 }

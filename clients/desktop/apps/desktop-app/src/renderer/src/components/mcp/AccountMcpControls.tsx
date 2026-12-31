@@ -29,7 +29,13 @@ export type AccountMcpCredential =
 interface AccountMcpCredentialDialogProps {
   displayName: string;
   kind: AccountMcpCredentialKind;
+  /** Replaces the default explanation, e.g. when a first connect needs one. */
   intro?: string;
+  /**
+   * For `oauth-client`: what the cloud said the user's own app needs. The
+   * dialog then explains it with the redirect URI to register, and collects
+   * a secret when the account can store one.
+   */
   clientSetup?: AccountMcpClientSetup;
   onSubmit: (credential: AccountMcpCredential) => void;
   onClose: () => void;
@@ -55,6 +61,7 @@ const CREDENTIAL_COPY: Record<
   },
 };
 
+/** Collects the credential a custom connection needs before it connects. */
 export function AccountMcpCredentialDialog({
   displayName,
   kind,
@@ -181,6 +188,8 @@ export function AccountMcpDetails({
     <DialogModal
       title={connection.displayName}
       onClose={onClose}
+      // Share sits in the title bar's top right, where every Marketplace
+      // detail puts it.
       topRightActions={
         <DetailActionBar
           share={

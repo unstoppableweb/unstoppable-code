@@ -1,5 +1,15 @@
+/**
+ * Shared module mocks and fixtures for the Bot proposal goldens, split from
+ * bot-proposals-golden (CAN-9918). Each golden imports this module before
+ * any other module: its `jest.mock` calls register the mocks every golden
+ * relies on, and the state they read is exported here so cases can drive it.
+ */
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+// Load the automations service's import cycle from this side first, as the
+// single golden did: the `../../automations/service` mock below spreads the
+// real module, and a golden that reached that module first would re-enter
+// the mock while the real module is still loading.
 import '../../lib/worktree-service';
 
 export const gate = { enabled: true, access: true };
@@ -27,6 +37,8 @@ jest.mock('electron', () => ({
 jest.mock('../gate', (): object => ({
   isBotsExperimentEnabled: (): boolean => gate.enabled,
 }));
+// The caller's access as the shared Bot-effect admission sees it: checked at
+// capture and again whenever the admission is asserted.
 jest.mock('../bot-effect-admission', (): object => {
   const actual = jest.requireActual<typeof Admission>(
     '../bot-effect-admission',
@@ -52,9 +64,12 @@ jest.mock('../bot-effect-admission', (): object => {
         : Promise.reject(refusal()),
   };
 });
+// CAN-8696: the direct instructions changes, over in-memory instructions.
 export const direct: { changes: BotInstructionsChatChanges | null } = {
   changes: null,
 };
+// CAN-9909: the approvals route a test fills in; the factory keeps this one
+// object across jest.resetModules, so a handler loaded before a reset sees it.
 export const approvalsRoute: {
   list: ((params: unknown) => Promise<unknown>) | null;
   answer: ((params: unknown, chat: unknown) => Promise<unknown>) | null;
@@ -99,44 +114,15 @@ export function daemonBotsRouteMockFactory(): object {
 }
 jest.mock('../../lib/daemon-bots-route', () => daemonBotsRouteMockFactory());
 
-export interface BotNamedProfileFixture {
-  profileId: string;
-  displayName: string;
-  allowEnable: boolean;
-}
-export const botBrowserProfiles = {
-  profiles: new Map<string, BotNamedProfileFixture>(),
-  createdByOperation: new Map<string, string>(),
-  creates: [] as { operationId: string; displayName: string }[],
-  reset(): void {
-    this.profiles.clear();
-    this.createdByOperation.clear();
-    this.creates = [];
-  },
-};
-jest.mock('../../browser/bot-browser-profile-setting', (): object => ({
-  readBotBrowserProfileSetting: (): Promise<null> => Promise.resolve(null),
-  readNamedBrowserProfileForBot: (
-    profileId: string,
-  ): Promise<BotNamedProfileFixture | null> =>
-    Promise.resolve(botBrowserProfiles.profiles.get(profileId) ?? null),
-  createNamedBrowserProfileForBot: (
-    operationId: string,
-    displayName: string,
-  ): Promise<BotNamedProfileFixture> => {
-    botBrowserProfiles.creates.push({ operationId, displayName });
-    const profileId =
-      botBrowserProfiles.createdByOperation.get(operationId) ??
-      `profile-${botBrowserProfiles.createdByOperation.size + 1}`;
-    botBrowserProfiles.createdByOperation.set(operationId, profileId);
-    const profile = { profileId, displayName, allowEnable: true };
-    botBrowserProfiles.profiles.set(profileId, profile);
-    return Promise.resolve(profile);
-  },
-  browserProfileCreateRefusal: (): null => null,
-}));
-
+// CAN-9525: the Bot storage guard, failing on demand as when the Bot's
+// folder can't be read; otherwise the real one.
 export const storage: { guardError: Error | null } = { guardError: null };
+// CAN-9525 rule M: main's shared-copy wiring over an in-memory Bot (when
+// `mainShare.bot` is set; otherwise the real files), this computer's cached
+// plugin catalog (`mainShare.cache`, what the cache-only read answers; a
+// never-refreshed one by default), and the catalog loads it must never make.
+// `loadMarketplaces` is the load that can write `globalPluginSelections` and
+// broadcast the change.
 export const mainShare: {
   bot: BotRecord | null;
   selections: ChatTabPluginSelections | null;
@@ -145,6 +131,7 @@ export const mainShare: {
 export const catalogLoads = {
   shareable: jest.fn(),
   marketplaces: jest.fn(),
+  /** The cache-only read, which refreshes and writes nothing. */
   cached: jest.fn(),
 };
 export function botHomeMockFactory(): object {
@@ -179,6 +166,12 @@ export function botVisibilityMockFactory(): object {
   };
 }
 jest.mock('../visibility', () => botVisibilityMockFactory());
+/**
+ * CAN-10290: when set, main's Bot settings read answers from it. A golden
+ * that loads main in an isolated registry gets this file's settings mock
+ * there too (Jest reuses a mock it already made), so it can't `doMock` the
+ * read; it sets this instead and clears it when done.
+ */
 export const botSettingsRead: {
   read: typeof BotSettings.readBotSettings | null;
 } = { read: null };
@@ -205,6 +198,8 @@ export function botSettingsMockFactory(): object {
 jest.mock('../bot-settings', () => botSettingsMockFactory());
 jest.mock('../../plugins/shareable-plugin-resolution', (): object => ({
   ...jest.requireActual<object>('../../plugins/shareable-plugin-resolution'),
+  // What an older build resolved through: the person's own GitHub and
+  // built-in skills, which an organization's namesake would match.
   loadShareablePluginCatalog: (): Promise<object> => {
     catalogLoads.shareable();
     return Promise.resolve({
@@ -240,6 +235,17 @@ jest.mock('../../plugins/plugin-service', (): object => ({
     );
   },
 }));
+// CAN-9528: the schedules main's Share list reads (when
+// `shareSchedules.stored` is set; otherwise the real service), under the
+// caller context it names. `all` adds schedules only `allActivities()` sees
+// (another context's). The authorized workflow-target read is faked per
+// row, as `readShareWorkflow`: a row in `allowed` gets the target the real
+// derivation reads from its stored pipeline and inputs, and, when that
+// target is a Bot, the text of that same read (CAN-9550); any other row
+// gets neither, as when the owner or definition check refuses it.
+// `afterTargets` runs once the target reads are done, before the
+// projection: main reads `allActivities()` between the two.
+// `pipelineReads` names each user pipeline read through the service module.
 export const shareSchedules: {
   stored: ScheduledActivity[] | null;
   all: ScheduledActivity[];
@@ -296,6 +302,12 @@ function shareWorkflowOf(activity: ScheduledActivity): {
     ? { target, storedText: stored.data.rawContent }
     : { target };
 }
+/**
+ * CAN-10290 S2c: when set, main's automations service is this fake. As with
+ * {@link botSettingsRead}, a golden that loads main in an isolated registry
+ * gets the mock below there too, so it sets this instead of a `doMock` and
+ * clears it when done.
+ */
 export const automationsServiceFake: { service: object | null } = {
   service: null,
 };
@@ -363,14 +375,8 @@ import {
 } from '@canopy/protocol/canopy-core';
 import {
   botRegistryReceiptScope,
-  buildBotRegistryReceipt,
   LOCAL_DESKTOP_RECEIPT_PRINCIPAL,
-  type BotRegistryStore,
-  type BotVisibility,
 } from '@canopy/core-runtime/node/bots/registry-store';
-import { CanopyOperationError } from '@canopy/core-runtime';
-import { toCoreBotOperationError } from '@canopy/core-runtime/node/bots/bot-home';
-import type { DaemonBotsRouteLoader } from '../../canopy-runtime/core-bots-adapter';
 import type {
   AutomationAction,
   ScheduledActivity,
@@ -382,11 +388,7 @@ import { createBotRegistryStore } from '../store-runtime';
 import type { BotPinScopeSource } from '@canopy/core-runtime/node/bots/registry-store';
 import { createBotVisibility } from '../visibility';
 import { createBotArchiveService } from '../archive';
-import {
-  BotDeleteError,
-  createBotDeletionService,
-  type BotDeletionService,
-} from '../deletion';
+import { createBotDeletionService } from '../deletion';
 import {
   createBotProposalStore,
   type BotProposalStore,
@@ -417,6 +419,7 @@ import {
 import { resolvePipelineInputs } from '@canopy/execution-engine/node/pipelines/executor';
 import { getStoredPipelineBySource } from '../../pipelines/pipeline-service';
 
+/** A shared routine's chat action; most cases share chat routines only. */
 export function sharedChat(
   routine: SharedBotRoutine | undefined,
 ): SharedBotChatRoutineAction {
@@ -424,6 +427,10 @@ export function sharedChat(
   return routine.action;
 }
 
+/**
+ * CAN-9550: a workflow the shared-routine gate accepts. It starts a chat in
+ * the routine's `bot_id` Bot and sends it a message; `topic` has a default.
+ */
 export const DIGEST_WORKFLOW = [
   'name: Daily digest',
   'scope: global',
@@ -452,6 +459,7 @@ export const DIGEST_WORKFLOW = [
   '',
 ].join('\n');
 
+/** The shared form of a workflow routine running `rawPipeline`. */
 export function sharedWorkflowAction(
   rawPipeline: string,
   inputNames: string[] = ['topic'],
@@ -484,6 +492,15 @@ function enoent(): Error {
 
 const emptyModule = (): object => ({});
 
+/**
+ * Unmocks a path given to `jest.doMock`. Jest (jest-runtime 30) keeps a path's
+ * factory until the path is mocked again: `jest.dontMock()` and
+ * `jest.resetModules()` leave it. A factory made beside an isolated load
+ * closes over that scope, so it held the whole module graph the load
+ * returned, about 650 MB of main for each path, until the worker ran out of
+ * heap on CI. Swapping in a factory that holds nothing lets the graph go.
+ * The goldens share this directory, so a path resolves the same from here.
+ */
 export function forgetDoMock(path: string): void {
   jest.doMock(path, emptyModule);
   jest.dontMock(path);
@@ -491,33 +508,52 @@ export function forgetDoMock(path: string): void {
 
 type Runtime = ReturnType<typeof createDesktopRuntime>;
 
+/**
+ * Bots and proposals over in-memory files (or, with `dir`, a real proposals
+ * file), with the real registry behind the real desktop runtime.
+ */
 export interface Fixture {
   state: {
     enabled: boolean;
     archived: boolean | null;
     now: number;
     botWrites: number;
+    /** Projects the registry no longer finds, so a pin to one is refused. */
     goneProjects: Set<string>;
+    /** Projects whose lookup fails for now (CAN-9970). */
     uncheckedProjects: Set<string>;
+    /** CAN-9953: the proposing chat runs a routine's turn. */
     unattended: boolean;
   };
   hooks: {
     crashAfterBotWrite: boolean;
     afterWrite?: (operation: string, step: string) => Promise<void>;
+    /** Runs when a service first loads the in-memory proposals, inside its write queue. */
     onProposalsLoad?: () => Promise<void>;
+    /** Runs as the proposals file is written, with what is written. */
     onProposalsWrite?: (contents: string) => void;
+    /** Runs before each registry read the service makes (CAN-9969). */
     beforeQuery?: () => void;
+    /** CAN-9953: the undo file can't be written. */
     failUndoWrite?: boolean;
   };
+  /** The pinned projects memory and discovery may use. */
   pinnedProjectIds: (botId: string) => Promise<string[]>;
   service: BotProposalService;
   makeService: () => BotProposalService;
+  /**
+   * CAN-10626: a service as after an app restart: the proposals and the Bot
+   * registry read again from their files.
+   */
   restartedService: () => BotProposalService;
+  /** The proposals store `service` writes through (CAN-9952). */
   store: BotProposalStore;
+  /** A fresh store over the same file, as after a restart. */
   makeStore: () => BotProposalStore;
   runtime: Runtime;
   person: CanopyCallerDescriptor;
   list: () => Promise<BotRecord[]>;
+  /** A Bot already in the registry, with no scope unless one is given. */
   seedBot: (bot: {
     name: string;
     pins: readonly string[];
@@ -530,10 +566,14 @@ export interface Fixture {
     key: string,
   ) => Promise<void>;
   personDelete: (bot: BotRecord) => Promise<void>;
+  /** The person archives a Bot (BOTS-56); it has nothing running to stop. */
   personArchive: (bot: BotRecord) => Promise<void>;
+  /** The in-memory proposals file, or undefined before the first write. */
   proposalsText: () => string | undefined;
   setProposalsText: (text: string) => void;
+  /** CAN-9953: the in-memory Always allow file, or undefined before a write. */
   alwaysAllowText: () => string | undefined;
+  /** CAN-9953: the in-memory undo file, or undefined before a write. */
   undoText: () => string | undefined;
   setUndoText: (text: string) => void;
   proposalsFile: string;
@@ -541,6 +581,11 @@ export interface Fixture {
   routines: MemoryRoutines;
 }
 
+/**
+ * CAN-9816: routines in memory, with the routine store's write rule: the
+ * write re-reads the routine and writes only while it is as proposed.
+ */
+/** A routine, its owning Bot (null: a person's own) and its action. */
 type MemoryRoutine = Omit<BotWakeCheckRoutine, 'ownedByBot'> & {
   ownerBotId: string | null;
   action?: AutomationAction;
@@ -548,19 +593,26 @@ type MemoryRoutine = Omit<BotWakeCheckRoutine, 'ownedByBot'> & {
 
 interface MemoryRoutines {
   io: BotWakeCheckIo;
+  /** A routine and the Bot that owns it (null: a person's own). */
   set: (routine: MemoryRoutine) => void;
+  /** CAN-9953: the shared rule over these routines' actions, queued. */
   runsElevated: (botId: string) => Promise<boolean>;
+  /** CAN-9960: as main's, `save` runs in the routines' own queue. */
   whileNoElevated: NonNullable<
     BotProposalServiceDependencies['whileNoElevatedRoutine']
   >;
+  /** The two checks above, and a routine change given here, take turns. */
   queued: <T>(run: () => T | Promise<T>) => Promise<T>;
   get: (automationId: string) => MemoryRoutine | undefined;
   remove: (automationId: string) => void;
   writes: number;
+  /** Admissions the writes ran, in order (rule A). */
   admissions: number;
   hooks: {
     crashAfterWrite?: boolean;
+    /** The write dies in its queue before it admits or writes. */
     crashBeforeWrite?: boolean;
+    /** Runs in the queue just before admission (rule A′). */
     beforeAdmit?: () => void;
   };
 }
@@ -611,6 +663,7 @@ function memoryRoutines(): MemoryRoutines {
           memory.hooks.crashBeforeWrite = false;
           throw new Error('process died before the write');
         }
+        // The routine store's queue admits first, as production does.
         memory.admissions += 1;
         memory.hooks.beforeAdmit?.();
         await admit();
@@ -636,13 +689,19 @@ function memoryRoutines(): MemoryRoutines {
   return memory;
 }
 
+/**
+ * Bot instructions in memory with the settings editor's revision check: a
+ * save at a revision other than the last one is InstructionsChangedError.
+ */
 export interface MemoryInstructions {
   io: BotInstructionsIo;
   text: (botId: string) => string;
+  /** The person's own save in Bot settings. */
   personSave: (botId: string, content: string) => void;
   hooks: {
     beforeSave?: () => void;
     crashAfterSave?: boolean;
+    /** The save fails without writing, its outcome unknown to the caller. */
     crashBeforeSave?: boolean;
   };
   saves: number;
@@ -691,101 +750,17 @@ export function memoryInstructions(): MemoryInstructions {
   return memory;
 }
 
-export function daemonBotsOver(host: {
-  readonly store: Pick<BotRegistryStore, 'create' | 'update' | 'setPins'>;
-  readonly visibility: Pick<
-    BotVisibility,
-    'readVisibleBots' | 'readVisibleBot' | 'projectVisible'
-  >;
-  readonly deletion: Pick<BotDeletionService, 'delete'>;
-}): DaemonBotsRouteLoader {
-  const receipt = (
-    params: Parameters<typeof buildBotRegistryReceipt>[1],
-    idempotencyKey: string | undefined,
-  ): ReturnType<typeof buildBotRegistryReceipt> =>
-    buildBotRegistryReceipt(
-      {
-        caller: {
-          principalId: LOCAL_DESKTOP_RECEIPT_PRINCIPAL,
-          interfaceKind: 'desktop',
-        },
-        metadata: idempotencyKey === undefined ? {} : { idempotencyKey },
-      },
-      params,
-    );
-  const answer = async <Value>(run: () => Promise<Value>): Promise<Value> => {
-    try {
-      return await run();
-    } catch (error) {
-      if (!(error instanceof BotDeleteError))
-        throw toCoreBotOperationError(error);
-      throw new CanopyOperationError({
-        kind: 'failed_precondition',
-        message: error.message,
-        details: {
-          reason:
-            error.reason === 'changed_meanwhile'
-              ? 'revision_conflict'
-              : error.reason,
-        },
-        retry: { kind: 'never' },
-      });
-    }
-  };
-  return async () => ({
-    ...(await import('../../lib/daemon-bots-route')),
-    listBotsInDaemon: () =>
-      answer(async () => ({ bots: await host.visibility.readVisibleBots() })),
-    getBotInDaemon: ({ botId }) =>
-      answer(async () => ({
-        bot: await host.visibility.readVisibleBot(botId),
-      })),
-    createBotInDaemon: (params, idempotencyKey) =>
-      answer(async () => {
-        const { _meta: metadata, ...input } = params;
-        void metadata;
-        return {
-          bot: await host.visibility.projectVisible(
-            await host.store.create(input, receipt(params, idempotencyKey)),
-          ),
-        };
-      }),
-    updateBotInDaemon: (params, idempotencyKey) =>
-      answer(async () => ({
-        bot: await host.visibility.projectVisible(
-          await host.store.update(
-            params.botId,
-            params.expectedRevision,
-            params.patch,
-            receipt(params, idempotencyKey),
-          ),
-        ),
-      })),
-    setBotPinsInDaemon: (params, idempotencyKey) =>
-      answer(async () => ({
-        bot: await host.visibility.projectVisible(
-          await host.store.setPins(
-            params.botId,
-            params.expectedRevision,
-            params.projectIds,
-            receipt(params, idempotencyKey),
-          ),
-        ),
-      })),
-    deleteBotInDaemon: (params) =>
-      answer(async () => ({
-        bot: (await host.deletion.delete(params.botId, params.expectedRevision))
-          .bot,
-      })),
-  });
-}
-
 export function fixture(
   opts: {
     archived?: boolean | null;
     dir?: string;
+    /** CAN-10058: the built leaf's factory instead of the source's. */
+    createService?: typeof createBotProposalService;
+    /** CAN-10694: pinned projects' owners, as main's registry reads them. */
     pinScope?: BotPinScopeSource;
+    /** CAN-10694: the projects the proposing chat sees; default `PROJECT`. */
     proposerProjects?: readonly string[];
+    /** Saved projects besides `PROJECT` and `OTHER`. */
     savedProjects?: readonly string[];
   } = {},
 ): Fixture {
@@ -815,6 +790,7 @@ export function fixture(
             opts.savedProjects?.includes(id) === true) &&
             !state.goneProjects.has(id),
         );
+  // A restart opens the registry again over the same file.
   const openRegistry = (): ReturnType<typeof createBotRegistryStore> =>
     createBotRegistryStore({
       filePath: '/s/bots.json',
@@ -837,6 +813,7 @@ export function fixture(
       },
     });
   const registry = openRegistry();
+  /** CAN-10626: the Bot a registry kept under a proposal's setup key. */
   const botCreatedForSetUp =
     (store: Pick<typeof registry, 'createdUnder'>) =>
     (proposalId: string): ReturnType<typeof registry.createdUnder> =>
@@ -852,6 +829,9 @@ export function fixture(
     projectExists,
     ...(opts.pinScope === undefined ? {} : { pinScope: opts.pinScope }),
   });
+  // BOTS-27: `core.bots.delete` runs the Bot deletion owner over this
+  // registry. These Bots have no activity, Tasks or schedules to stop, so a
+  // delete archives the Bot, then tombstones it.
   const archive = createBotArchiveService({
     store: registry,
     isEnabled: () => state.enabled,
@@ -886,7 +866,13 @@ export function fixture(
     removeBotFiles: () => Promise.resolve(),
   });
   const runtime = createDesktopRuntime({
-    loadBotsRoute: daemonBotsOver({ store: registry, visibility, deletion }),
+    botsHost: {
+      store: registry,
+      visibility,
+      postCreate: [],
+      archive,
+      deletion,
+    },
   });
   const hooks: Fixture['hooks'] = { crashAfterBotWrite: false };
   const wrapped: Pick<Runtime, 'instruction' | 'query'> = {
@@ -896,6 +882,7 @@ export function fixture(
         hooks.crashAfterBotWrite = false;
         throw new Error('process died after the Bot write');
       }
+      // Keys read `bots.proposal:<proposalId>:<step>[:<parameters hash>]`.
       const step = (options?.metadata?.idempotencyKey ?? '').split(':')[2];
       await hooks.afterWrite?.(operation, step ?? '');
       return result;
@@ -954,7 +941,7 @@ export function fixture(
     store = makeStore(),
     setUpRegistry: Pick<typeof registry, 'createdUnder'> = registry,
   ): BotProposalService =>
-    createBotProposalService({
+    (opts.createService ?? createBotProposalService)({
       botCreatedForSetUp: botCreatedForSetUp(setUpRegistry),
       instructions: instructions.io,
       wakeChecks: routines.io,

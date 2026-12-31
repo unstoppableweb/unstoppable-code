@@ -1,3 +1,4 @@
+import { marketplaceRefreshState } from '../lib/daemon-marketplace-progress';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import {
   CatalogHostRefusedError,
@@ -6,6 +7,7 @@ import {
 } from '@canopy/core-runtime/node/catalog';
 import { pluginEntryId } from '@canopy/protocol/canopy-core';
 import { parseGitHubRepo } from '@canopy/desktop-shared/lib/github-repo';
+import type { IPCResult } from '@canopy/execution-engine/types/pipeline';
 import type {
   MarketplaceInfo,
   PluginInfo,
@@ -18,7 +20,9 @@ import type {
   InProcessFallback,
 } from '../lib/daemon-plugin-write-route';
 import type * as PluginCatalogService from '../services/plugin-catalog-service';
+import { offerCatalogRemoteControlResult } from './catalog-remote-control-results';
 
+/** What the mutation host calls; tests inject fakes. Defaults load lazily. */
 export interface DesktopCatalogMutationDeps {
   service: Pick<
     typeof PluginService,
@@ -26,6 +30,8 @@ export interface DesktopCatalogMutationDeps {
     | 'removeMarketplace'
     | 'codexPinnedRemoveRefusal'
     | 'scheduleSelectionRefsPruneForMarketplace'
+    | 'refreshMarketplaces'
+    | 'updateMarketplace'
   >;
   handlers: Pick<typeof PluginHandlers, 'refreshAfterSuccess'>;
   portal: Pick<
@@ -35,7 +41,12 @@ export interface DesktopCatalogMutationDeps {
     | 'installRemoteControlExternalPlugin'
   >;
   runSerialized: <T>(operation: () => Promise<T>) => Promise<T>;
-  route: Pick<DaemonPluginWriteRoute, 'addMarketplace'>;
+  /** The source ledger stays here. Its marketplace effects go to the daemon first. */
+  route: Pick<
+    DaemonPluginWriteRoute,
+    'addMarketplace' | 'refreshMarketplaces' | 'updateMarketplace'
+  >;
+  /** CAN-9911 S4: source.delete's removal goes to the daemon first. */
   removeRoute: Pick<DaemonPluginWriteRoute, 'removeMarketplace'>;
   refreshInventory: (reason: string) => void;
 }
@@ -59,6 +70,15 @@ const defaultDeps: DesktopCatalogMutationDeps = {
         module.scheduleSelectionRefsPruneForMarketplace(id, fanOutRequestId),
       );
     },
+    refreshMarketplaces: async (progress, options) =>
+      (await import('../plugins/plugin-service')).refreshMarketplaces(
+        progress,
+        options,
+      ),
+    updateMarketplace: async (marketplaceId) =>
+      (await import('../plugins/plugin-service')).updateMarketplace(
+        marketplaceId,
+      ),
   },
   handlers: {
     refreshAfterSuccess: async (reason, operation) =>
@@ -90,6 +110,14 @@ const defaultDeps: DesktopCatalogMutationDeps = {
       ).installRemoteControlExternalPlugin(marketplaceId, pluginName),
   },
   route: {
+    refreshMarketplaces: async (input, inProcess) =>
+      (
+        await import('../lib/daemon-plugin-write-route')
+      ).daemonPluginWriteRoute.refreshMarketplaces(input, inProcess),
+    updateMarketplace: async (input, inProcess) =>
+      (
+        await import('../lib/daemon-plugin-write-route')
+      ).daemonPluginWriteRoute.updateMarketplace(input, inProcess),
     addMarketplace: async (input, inProcess) =>
       (
         await import('../lib/daemon-plugin-write-route')
@@ -112,6 +140,29 @@ const defaultDeps: DesktopCatalogMutationDeps = {
     ).runSerializedPluginMutation(operation),
 };
 
+const runningRefreshes = new Map<string, string>();
+
+/** Source ids with a running refresh, by operation id (read by listSources). */
+export function runningCatalogRefresh(sourceId: string): string | null {
+  return (
+    runningRefreshes.get(sourceId) ?? marketplaceRefreshState().operationId
+  );
+}
+
+let refreshGeneration = 0;
+
+/** Whether a refresh runs, and a count that moves when one starts or ends (CAN-9057). */
+export function catalogRefreshState(): {
+  running: boolean;
+  generation: number;
+} {
+  const daemon = marketplaceRefreshState();
+  return {
+    running: runningRefreshes.size > 0 || daemon.running,
+    generation: refreshGeneration + daemon.generation,
+  };
+}
+
 const MARKETPLACE_NOT_FOUND = /^Marketplace ".*" not found\.$/;
 const UNINSTALL_PENDING =
   'Finish uninstalling this plugin before adding it again.';
@@ -120,6 +171,7 @@ function codedError(code: string, message: string): Error {
   return Object.assign(new Error(message), { code });
 }
 
+/** The route's lost reply: the add may have run; resend the same key. */
 function mayHaveCompleted(error: unknown): boolean {
   if (typeof error !== 'object' || error === null || !('payload' in error))
     return false;
@@ -129,7 +181,9 @@ function mayHaveCompleted(error: unknown): boolean {
   return payload?.retry?.kind === 'same_idempotency_key';
 }
 
+/** The refusal a window caller's catalog write gets for a pre-send daemon outage (CAN-9913). */
 export function catalogWriteOutageError(outage: string): CanopyOperationError {
+  // Another data folder doesn't clear on its own, so a retry can't help.
   const otherRoot = outage === 'data_root_mismatch';
   return new CanopyOperationError({
     kind: 'unavailable',
@@ -143,6 +197,7 @@ export function catalogWriteOutageError(outage: string): CanopyOperationError {
   });
 }
 
+/** A window caller's write refuses a pre-send daemon outage (CAN-9913). */
 function failClosedOn<T>(
   failClosed: boolean | undefined,
   run: () => Promise<T>,
@@ -162,6 +217,19 @@ function codeOf(error: unknown): string | undefined {
     : undefined;
 }
 
+interface RefreshSorting {
+  refreshed: string[];
+  failed: string[];
+}
+
+interface RefreshRow {
+  id: string;
+  validProviders?: unknown;
+}
+
+const hasValidProvider = ({ validProviders }: RefreshRow): boolean =>
+  Array.isArray(validProviders) && validProviders.length > 0;
+
 function installTarget(
   marketplace: MarketplaceInfo,
   plugin: PluginInfo,
@@ -174,11 +242,67 @@ function installTarget(
     : 'none';
 }
 
+/** The catalog host with the marketplace and install effects (CAN-4123 PR4) over the Portal mutation functions. */
 export function createDesktopCatalogMutationHost(
   base: CoreCatalogHost,
   overrides: Partial<DesktopCatalogMutationDeps> = {},
 ): CoreCatalogHost {
   const deps: DesktopCatalogMutationDeps = { ...defaultDeps, ...overrides };
+
+  const settle = <T>(
+    operation: () => Promise<IPCResult<T>>,
+  ): Promise<IPCResult<T>> =>
+    deps.runSerialized(() =>
+      deps.handlers.refreshAfterSuccess(
+        'core.catalog.source.refresh',
+        operation,
+      ),
+    );
+  // Each leg's key derives from the refresh operation. A lost reply resends
+  // it once; main runs a leg only after a decline that preceded any effect.
+  const routed = <T>(
+    send: (
+      inProcess: (fallback?: InProcessFallback) => Promise<IPCResult<T>>,
+    ) => Promise<{ result: IPCResult<T> }>,
+    inProcess: () => Promise<IPCResult<T>>,
+    failClosed?: boolean,
+  ): Promise<IPCResult<T>> =>
+    settle(async () => {
+      const first = failClosedOn(failClosed, inProcess);
+      const sent = await send(first).catch((error: unknown) => {
+        if (!mayHaveCompleted(error)) throw error;
+        return send(async (f) => {
+          if (f?.daemonDeclined) return inProcess();
+          throw error;
+        });
+      });
+      return sent.result;
+    });
+  const refresh = (
+    providerUpdates: 'always' | 'if-stale',
+    idempotencyKey: string,
+    failClosed?: boolean,
+  ): Promise<IPCResult<{ marketplaces: RefreshRow[] }>> =>
+    routed<{ marketplaces: RefreshRow[] }>(
+      (fallback) =>
+        deps.route.refreshMarketplaces(
+          { providerUpdates, idempotencyKey },
+          fallback,
+        ),
+      () => deps.service.refreshMarketplaces(undefined, { providerUpdates }),
+      failClosed,
+    );
+  const sort = (
+    ids: readonly string[],
+    result: IPCResult<{ marketplaces: RefreshRow[] }>,
+    into: RefreshSorting,
+  ): void => {
+    const rows = result.success ? (result.data?.marketplaces ?? []) : [];
+    for (const id of ids) {
+      const row = rows.find((marketplace) => marketplace.id === id);
+      (row && hasValidProvider(row) ? into.refreshed : into.failed).push(id);
+    }
+  };
 
   const findCachedPlugin = async (
     entryId: string,
@@ -191,6 +315,7 @@ export function createDesktopCatalogMutationHost(
         pluginName: '',
       });
       if (!entryId.startsWith(prefix)) continue;
+      // Today's Portal lookup: an exact name, else one case-insensitive match.
       const name = entryId.slice(prefix.length);
       const exact = marketplace.plugins.filter(
         (plugin) => plugin.name === name,
@@ -239,6 +364,11 @@ export function createDesktopCatalogMutationHost(
         throw new CatalogHostRefusedError('source-invalid');
       let sourceId: string;
       try {
+        // The upsert's key goes to the daemon's add; an unknown outcome is
+        // resent once under it, which joins or replays the daemon's add.
+        // Once the daemon may have run it, main runs it only after the
+        // daemon says it has no host for the add (`hostUnattached`); any
+        // other fallback keeps the receipt open for a same-key retry.
         const key = options?.idempotencyKey;
         const input = {
           repo: repository,
@@ -261,6 +391,8 @@ export function createDesktopCatalogMutationHost(
           fallback?: InProcessFallback,
         ): ReturnType<typeof inProcess> =>
           fallback?.daemonDeclined === true ? inProcess() : noFallback();
+        // The route throws on failed admission. Refusing a resend or a
+        // later reconciliation says nothing about the original add.
         const reconcileFailure = async (error: unknown): Promise<never> => {
           const { isWriteOutage } =
             await import('../plugins/plugin-write-outage');
@@ -289,6 +421,7 @@ export function createDesktopCatalogMutationHost(
           deps.refreshInventory('core.catalog.source.upsert');
           sourceId = served.marketplace.id;
         } else {
+          offerCatalogRemoteControlResult(outcome.result);
           sourceId = outcome.result.marketplace.id;
         }
       } catch (error) {
@@ -313,12 +446,16 @@ export function createDesktopCatalogMutationHost(
             (source) => source.sourceId === sourceId,
           ) ?? null;
         const verdict = guard(current);
+        // A cached marketplace source.list leaves out (D15) is still removed by
+        // id, with no revision to check.
         if (verdict === 'absent' && !(await isUnlistedCachedRow(sourceId)))
           throw new CatalogHostRefusedError('source-not-found');
         if (verdict === 'builtin')
           throw new CatalogHostRefusedError('source-builtin');
         if (verdict === 'conflict')
           throw new CatalogHostRefusedError('source-conflict');
+        // CAN-9911 S4: the daemon removes it; the pin check and the prune
+        // stay main's. A lost reply may have removed it: refresh, no fallback.
         const pinned = await deps.service.codexPinnedRemoveRefusal(sourceId, [
           ...providers,
         ]);
@@ -360,6 +497,7 @@ export function createDesktopCatalogMutationHost(
                 undefined,
               );
           }
+          // The wire result carries main's removal fields.
           removal = outcome.result as typeof removal;
         }
         if (!removal.success || !removal.data) {
@@ -377,6 +515,7 @@ export function createDesktopCatalogMutationHost(
         const errors = providers
           .map((provider) => {
             const { error, removed, alreadyAbsent } = outcomes[provider];
+            // Fail closed: a provider that did not confirm is a refusal.
             if (error || !(removed || alreadyAbsent))
               return `${provider}: ${error || 'The removal was not confirmed.'}`;
             return null;
@@ -390,15 +529,76 @@ export function createDesktopCatalogMutationHost(
         const alreadyAbsent = providers.every(
           (provider) => outcomes[provider].alreadyAbsent,
         );
+        offerCatalogRemoteControlResult({
+          removed: true,
+          ...(alreadyAbsent ? { alreadyAbsent: true } : {}),
+        });
         return {
           removedProviders: removal.data.removedProviders,
           alreadyAbsent,
         };
       }),
-    refreshSources: (plan) => base.refreshSources(plan),
+    refreshSources: async (plan) => {
+      const ids = [...plan.updateSourceIds, ...plan.scanOnlySourceIds];
+      refreshGeneration += 1;
+      for (const id of ids) runningRefreshes.set(id, plan.operationId);
+      const outcome: RefreshSorting = { refreshed: [], failed: [] };
+      try {
+        if (plan.all && plan.mode === 'update_then_scan') {
+          const key = `${plan.operationId}:always`;
+          const result = await refresh('always', key, plan.failClosed);
+          sort(ids, result, outcome);
+        } else {
+          for (const id of plan.updateSourceIds) {
+            const refreshed = await deps.runSerialized(async () => {
+              // A delete queued since the plan was made must not be undone by
+              // updating the source again.
+              const listed = (await base.listSources()).some(
+                (source) => source.sourceId === id,
+              );
+              if (!listed) return false;
+              const result = await routed<RefreshRow>(
+                (fallback) =>
+                  deps.route.updateMarketplace(
+                    { id, idempotencyKey: `${plan.operationId}:update:${id}` },
+                    fallback,
+                  ),
+                () => deps.service.updateMarketplace(id),
+                plan.failClosed,
+              );
+              return (
+                result.success &&
+                result.data !== undefined &&
+                hasValidProvider(result.data)
+              );
+            });
+            (refreshed ? outcome.refreshed : outcome.failed).push(id);
+          }
+          if (plan.scanOnlySourceIds.length > 0) {
+            const result = await refresh(
+              'if-stale',
+              `${plan.operationId}:if-stale`,
+              plan.failClosed,
+            );
+            sort(plan.scanOnlySourceIds, result, outcome);
+          }
+        }
+      } finally {
+        refreshGeneration += 1;
+        for (const id of ids)
+          if (runningRefreshes.get(id) === plan.operationId)
+            runningRefreshes.delete(id);
+      }
+      return outcome;
+    },
+    // A plugin already in the cache is found at once, so identical installs
+    // still reach the Portal install's in-flight collapse together; one that is
+    // missing is read again behind queued marketplace changes that may add it.
     findPlugin: async (entryId) =>
       (await findCachedPlugin(entryId)) ??
       deps.runSerialized(() => findCachedPlugin(entryId)),
+    // CAN-9911 S-E3a: a plugin without a package is published by
+    // core-daemon (withDaemonPluginPublish); main keeps the package upload.
     publishPluginPackage: async (target, pkg, options) => {
       const cache = await deps.service.loadMarketplacesCacheOnly();
       const marketplace = cache.success
@@ -408,6 +608,7 @@ export function createDesktopCatalogMutationHost(
         : undefined;
       if (marketplace === undefined)
         throw new CatalogHostRefusedError('plugin-not-found');
+      // A built-in or curated plugin is already in the cloud catalog.
       if (marketplace.builtIn === true || marketplace.curated === true)
         throw new CatalogHostRefusedError('publish-source-unsupported');
       return (
@@ -427,6 +628,10 @@ export function createDesktopCatalogMutationHost(
         undefined,
         options,
       ),
+    unpublishSkill: async (publicationId, expectedRemoteVersion) =>
+      (
+        await import('../skills/publish-skill-to-cloud')
+      ).unpublishSkillFromCloud(publicationId, expectedRemoteVersion),
     installPlugin: async (target, providers) => {
       let outcome: PluginCatalogService.RemoteControlPluginInstallOutcome;
       try {
@@ -460,6 +665,7 @@ export function createDesktopCatalogMutationHost(
           throw new CatalogHostRefusedError('plugin-uninstall-pending', error);
         throw new CatalogHostRefusedError('plugin-install-failed', error);
       }
+      offerCatalogRemoteControlResult(outcome.result);
       return {
         installed: outcome.installedProviders,
         failed: outcome.failedProviders,

@@ -1,5 +1,8 @@
+// Chat-event application to tabs: turn timers, tool-use closing, terminal
+// field cleanup, and App Advisor mirror tab transforms.
 import { applyBotSilentTurnStamp } from '@canopy/agent-transcript/lib/bot-silence';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import { appendSentAsMessageFallbackMarker } from '@canopy/desktop-shared/lib/ask-user-answers';
 import {
   applyClaudeTranscriptEvent,
   applyCodexTranscriptEvent,
@@ -16,6 +19,7 @@ import {
   shouldCloseToolUseMessage,
   type ChildToolLiveness,
 } from '@canopy/agent-transcript';
+import { isAskUserQuestionToolName } from '@/lib/canopy-tool-aliases';
 import {
   AI_CREDITS_ROUTING_STATUS_EVENT_TYPE,
   CANOPY_AUTH_FAILURE_EVENT_TYPE,
@@ -32,7 +36,7 @@ import {
 import { isUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
 import { isGatewayOnlyModel } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { normalizePersistedUsage } from '@canopy/desktop-shared/lib/chat-usage-normalization';
-import type { ChatBlock, ChatMessage, ChatTab } from './types';
+import type { ChatBlock, ChatMessage, ChatTab, PendingQuestion } from './types';
 import { isRecord } from './utils';
 import { nextMsgId } from './ids';
 import { hasUnresolvedToolUse } from './messages';
@@ -56,6 +60,7 @@ function getPersistedPromptMessages(
   );
 }
 
+/** Marks a Bot's silent reply from its root terminal event's stamp (BOTS-05). */
 function withBotSilentTurnStamp(
   tab: ChatTab,
   data: Record<string, unknown>,
@@ -82,12 +87,25 @@ function mergePersistedPromptMessages(
   return merged;
 }
 
+/**
+ * Narrow a raw chat event down to the structured auth-failure shape
+ * (`CANOPY_AUTH_FAILURE_EVENT_TYPE`, Task 7) before trusting its fields.
+ *
+ * The shape + invariant guard itself lives in `@canopy/protocol` so this
+ * renderer boundary, the `@canopy/agent-transcript` reducer, and the web
+ * Portal all deserialize the wire value through one implementation.
+ */
 export function isAuthFailureEventData(
   data: Record<string, unknown>,
 ): data is Record<string, unknown> & CanopyAuthFailureEventData {
   return isCanopyAuthFailureEventData(data);
 }
 
+/**
+ * Re-exported from `@canopy/agent-transcript` so the renderer store, the
+ * transcript reducer (which persists the field through main), and the Portal
+ * all share one attach implementation (CAN-1814).
+ */
 export {
   attachAuthFailureToBlocks,
   attachAuthFailureToMessages,
@@ -101,6 +119,8 @@ export function applyTabEvent(
   if (type === CANOPY_AUTH_FAILURE_EVENT_TYPE) {
     if (!isAuthFailureEventData(data)) return tab;
     const messages = attachAuthFailureToMessages(tab.messages, data);
+    // Identity matters here: `applyTabEvent` feeds memoized turn-group caches,
+    // so a `toolUseId` that matched nothing must not mint a fresh tab object.
     if (messages === tab.messages) return tab;
     return { ...tab, messages };
   }
@@ -156,6 +176,7 @@ export function applyTabEvent(
         now,
         createMessageId: nextMsgId,
         aiCreditsRouted,
+        // The live view only displays a preview; main stores the full output.
         codexToolResults: 'preview',
         childToolLiveness: { kind: 'unknown' },
       },
@@ -371,11 +392,13 @@ export function completeTurnTimer(
   messages: ChatMessage[],
   completedAt: number = Date.now(),
 ): ChatMessage[] {
+  // Find the last turn_timer message and set its completedAt
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     const timerBlock = msg.blocks.find(
       (b): b is ChatBlock & { type: 'turn_timer' } => b.type === 'turn_timer',
     );
+    // Main closes a canonical timer through its committed turn effects.
     if (timerBlock?.turnId !== undefined) return messages;
     if (
       timerBlock &&
@@ -397,6 +420,73 @@ export function completeTurnTimer(
   return messages;
 }
 
+export function appendStaleAskUserAnswerResult(
+  messages: ChatMessage[],
+  pending: PendingQuestion,
+  fallbackMessageText: string,
+): { messages: ChatMessage[]; appended: boolean } {
+  const toolResultIds = new Set<string>();
+  for (const message of messages) {
+    for (const block of message.blocks) {
+      if (block.type === 'tool_result') {
+        toolResultIds.add(block.toolUseId);
+      }
+    }
+  }
+
+  for (const message of messages) {
+    for (const block of message.blocks) {
+      if (block.type !== 'tool_use') {
+        continue;
+      }
+      if (!isAskUserQuestionToolName(block.toolName)) {
+        continue;
+      }
+      if (toolResultIds.has(block.toolUseId)) {
+        continue;
+      }
+      if (pending.toolUseId && block.toolUseId !== pending.toolUseId) {
+        continue;
+      }
+
+      return {
+        appended: true,
+        messages: [
+          ...messages,
+          {
+            id: nextMsgId(),
+            role: 'system',
+            timestamp: Date.now(),
+            ...(message.parentToolUseId
+              ? { parentToolUseId: message.parentToolUseId }
+              : {}),
+            ...(message.parentBlockId
+              ? { parentBlockId: message.parentBlockId }
+              : {}),
+            blocks: [
+              {
+                type: 'tool_result',
+                toolUseId: block.toolUseId,
+                toolName: block.toolName,
+                output: appendSentAsMessageFallbackMarker(fallbackMessageText),
+                isError: false,
+              },
+            ],
+          },
+        ],
+      };
+    }
+  }
+
+  return { messages, appended: false };
+}
+
+/**
+ * Add synthetic tool_result blocks for any tool_use that never received a
+ * result (e.g. because the session was cancelled mid-execution). Each carries
+ * typed interruption metadata, so it renders interrupted rather than as a
+ * success or a failure; the stored output text stays as before.
+ */
 export function closeOpenToolUseBlocks(
   messages: ChatMessage[],
   options: {
@@ -404,7 +494,12 @@ export function closeOpenToolUseBlocks(
     codexRootThreadId?: string;
     output?: string;
     isError?: boolean;
+    /** Why the calls ended; `unknown` when the caller cannot say. */
     interruption?: ToolInterruptionReason;
+    /**
+     * When the interruption happened. Defaults to now, for a stop or fork
+     * happening now; restore paths pass the historical settlement time.
+     */
     at?: number;
   },
 ): ChatMessage[] {
@@ -431,6 +526,7 @@ export function closeOpenToolUseBlocks(
     return changed ? result : messages;
   }
   const output = options.output ?? TOOL_SETTLEMENT_OUTPUT.stopped;
+  // Interrupted results count as failures for failure-oriented consumers.
   const isError = options.isError ?? true;
   const interruption = {
     reason: options.interruption ?? 'unknown',
@@ -447,6 +543,7 @@ export function closeOpenToolUseBlocks(
   const messagesToClose = messages.filter((message) =>
     shouldCloseToolUseMessage(message, closeContext),
   );
+  // Collect all tool_result IDs (including from subagent messages)
   const toolResultIds = new Set<string>();
   const resultKey = (message: ChatMessage, id: string): string =>
     JSON.stringify([
@@ -463,6 +560,7 @@ export function closeOpenToolUseBlocks(
     }
   }
 
+  // Find tool_use blocks without matching tool_result, grouped by parent block.
   const unmatchedByParent = new Map<
     string,
     {
@@ -475,6 +573,11 @@ export function closeOpenToolUseBlocks(
   >();
   for (const msg of messagesToClose) {
     for (const block of msg.blocks) {
+      // `codex_agent_call` blocks intentionally pass through unchanged —
+      // they are Codex-native display blocks whose lifecycle is driven by
+      // `agentsStates` updates, NOT by a paired tool_result. Synthesizing a
+      // `tool_result` for them would corrupt the persisted block, so this
+      // cancel-out path must skip them explicitly.
       if (block.type === 'codex_agent_call') {
         continue;
       }
@@ -515,6 +618,7 @@ export function closeOpenToolUseBlocks(
 
   if (unmatchedByParent.size === 0) return messages;
 
+  // Add synthetic tool_result messages
   const result = [...messages];
   unmatchedByParent.forEach((entry) => {
     const syntheticMsg: ChatMessage = {
@@ -601,8 +705,10 @@ export function settleForkSnapshotMessages(
   );
 }
 
+/** Close ALL open turn_timer blocks (used when restoring persisted state). */
 export function closeOpenTurnTimers(
   messages: ChatMessage[],
+  /** `at` settles at a historical time instead of now (restore paths). */
   options?: { closePaused?: boolean; at?: number },
 ): ChatMessage[] {
   let changed = false;
@@ -659,6 +765,7 @@ export function closeOpenTurnTimers(
           return options?.closePaused ? { ...b, completedAt: b.pausedAt } : b;
         }
         const at = options?.at ?? Date.now();
+        // Never complete before the timer started.
         return { ...b, completedAt: Math.max(at, b.startedAt ?? at) };
       }),
     };
@@ -666,6 +773,7 @@ export function closeOpenTurnTimers(
   return changed ? result : messages;
 }
 
+/** Restore is only a projection; each abandoned turn keeps its own history. */
 export function settleRestoredInterruptedMessages(
   messages: ChatMessage[],
   detectedAt: number,
@@ -696,6 +804,21 @@ export function settleRestoredInterruptedMessages(
   return changed ? result : messages;
 }
 
+// ---------------------------------------------------------------------------
+// Post-crash restore helpers
+//
+// When the renderer reloads after a crash, we want to avoid stamping an
+// in-flight tab as `Completed` before the matching main-process session has a
+// chance to settle. The helpers below encode a short grace window during
+// which we keep the tab in `streaming` as long as the main-process session
+// still shows recent nonterminal activity.
+// ---------------------------------------------------------------------------
+
+/**
+ * Returns true if any message has an open `turn_timer` block (one whose
+ * `completedAt` has not been filled in yet). Matches the same shape used by
+ * `closeOpenTurnTimers`.
+ */
 export function hasOpenTurnTimer(messages: ChatMessage[]): boolean {
   for (const msg of messages) {
     for (const block of msg.blocks) {

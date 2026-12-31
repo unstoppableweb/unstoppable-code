@@ -11,6 +11,7 @@ import {
 } from '../primitives/PickerParts';
 import { ProjectAvatarBadge } from './ProjectAvatarBadge';
 
+/** Reserved independently of real workspace ids on every picker host. */
 export const PROJECTLESS_CHAT_OPTION_KEY = 'workspace-dropdown:no-project';
 
 export interface ProjectlessChatOptionProps extends Omit<
@@ -21,6 +22,7 @@ export interface ProjectlessChatOptionProps extends Omit<
   readonly availability?: 'available' | 'pending' | 'unavailable';
 }
 
+/** Shared destination row; the host owns provisioning and context authority. */
 export function ProjectlessChatOption({
   label = 'Chat without a project',
   availability = 'available',

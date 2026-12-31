@@ -1,3 +1,23 @@
+/**
+ * Desktop main's `create-worktree` host step: creates the worktree through the
+ * canonical keyed creation boundary, runs desktop setup, assigns a named
+ * group, and keeps every output on failure, timeout and replay.
+ *
+ * Order: project resolution, owner check, project-type refusals, attempt
+ * journal, base-task check, then the effects. Authorization precedes every
+ * effect and every read of stored results.
+ *
+ * Finalization gate: normal completion and the executor's timeout finalizer
+ * share one `finalizeOnce`; the first wins and the other gets its result. A
+ * withdrawal (cancellation, or the timeout before its finalizer runs) closes
+ * admission: no setup launch or grouping after it, and nothing under the
+ * artifacts directory is written again unless the timeout finalizer
+ * finalizes. Setup deliberately outlives the wait and only writes the
+ * worktree's own script logs.
+ *
+ * Branch and group names are user text: never logged, and errors name only
+ * IDs.
+ */
 import { access, mkdir } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { BrowserWindow } from 'electron';
@@ -92,6 +112,7 @@ type SetupLaunch =
 
 interface CapturedLaunch {
   launch: SetupLaunch;
+  /** Settles the promise the service holds: resolve once launched, reject when not admitted. */
   settle(launched: boolean): void;
 }
 
@@ -107,6 +128,7 @@ interface ScriptEntry {
   ref: WorktreeSetupScriptRef;
   seq: number;
   result?: WorktreeSetupScriptResult;
+  /** Artifact file name once a copy was saved. */
   logFile?: string;
   copying?: Promise<void>;
 }
@@ -195,11 +217,16 @@ async function writeFileAtomic(filePath: string, text: string): Promise<void> {
 
 type GateState = 'open' | 'withdrawn' | 'finalized';
 
+/**
+ * One live `create-worktree` attempt, shared by concurrent calls with the
+ * same idempotency key. It withdraws only when every caller has withdrawn.
+ */
 class CreateWorktreeOperation {
   readonly fingerprint: string;
   readonly result: Promise<PipelineHostActionResult>;
   private gate: GateState = 'open';
   private finalizing: Promise<PipelineHostActionResult> | undefined;
+  /** True only while the winning finalization writes its artifacts. */
   private finalizationActive = false;
   private attached = 0;
   private readonly withdrawListeners = new Set<() => void>();
@@ -208,6 +235,7 @@ class CreateWorktreeOperation {
   private worktree: CreatedWorktree | undefined;
   private captured: CapturedLaunch | undefined;
   private replayed = false;
+  /** A stored journal was still at `creating`: setup and grouping never ran. */
   private recordedCreating = false;
   private setupAdmitted = false;
   private setupConfigured: boolean | undefined;
@@ -225,6 +253,7 @@ class CreateWorktreeOperation {
   ) {
     this.fingerprint = createWorktreeRequestFingerprint(inputs);
     this.result = this.run();
+    // Callers that withdrew no longer await it.
     this.result.catch(() => undefined);
   }
 
@@ -232,6 +261,7 @@ class CreateWorktreeOperation {
     this.attached += 1;
   }
 
+  /** A caller stopped waiting; the last one to withdraw closes admission. */
   detach(withdrawn: boolean): void {
     this.attached -= 1;
     if (withdrawn && this.attached === 0 && this.gate === 'open') {
@@ -240,10 +270,12 @@ class CreateWorktreeOperation {
     }
   }
 
+  /** Every caller withdrew: a new call acts again instead of sharing it. */
   get withdrawn(): boolean {
     return this.gate === 'withdrawn';
   }
 
+  /** The executor's timeout finalizer: snapshot what is known and return every output. */
   finalizeOnDeadline(): Promise<PipelineHostActionResult> {
     return this.finalizeOnce(() => this.deadlineResult());
   }
@@ -256,6 +288,7 @@ class CreateWorktreeOperation {
     if (!this.admitted) throw abortError();
   }
 
+  /** Waits for `work` unless the gate closes first. */
   private untilWithdrawn<T>(work: Promise<T>): Promise<T> {
     if (!this.admitted) {
       work.catch(() => undefined);
@@ -287,6 +320,7 @@ class CreateWorktreeOperation {
     }
   }
 
+  /** Journal writes happen only while admission is open (or while finalizing). */
   private async journal(
     update: (record: AttemptRecord) => void,
   ): Promise<void> {
@@ -313,12 +347,14 @@ class CreateWorktreeOperation {
         }
         return result;
       } finally {
+        // Nothing under the artifacts dir is written after this.
         this.finalizationActive = false;
       }
     })();
     return this.finalizing;
   }
 
+  /** Normal completion: finalizes only while admission is open. */
   private complete(
     build: () => Promise<PipelineHostActionResult>,
   ): Promise<PipelineHostActionResult> {
@@ -327,6 +363,7 @@ class CreateWorktreeOperation {
     return this.finalizeOnce(build);
   }
 
+  /** {@link complete} with a result that is already known. */
   private completeWith(
     result: PipelineHostActionResult,
   ): Promise<PipelineHostActionResult> {
@@ -337,6 +374,7 @@ class CreateWorktreeOperation {
     try {
       return await this.execute();
     } catch (error) {
+      // Another caller's deadline finalized the shared attempt: its result stands.
       if (this.finalizing) return await this.finalizing;
       await this.markUncertain(error);
       throw error;
@@ -345,6 +383,11 @@ class CreateWorktreeOperation {
     }
   }
 
+  /**
+   * An unexpected error after `setup_starting` leaves the launch unknowable,
+   * so a replay fails closed instead of guessing. Best effort: the original
+   * error is what the caller sees.
+   */
   private async markUncertain(error: unknown): Promise<void> {
     if (this.record?.phase !== 'setup_starting') return;
     if (error instanceof Error && error.name === 'AbortError') return;
@@ -400,10 +443,13 @@ class CreateWorktreeOperation {
       }
     }
 
+    // Withdrawn before admission: no effects and no journal.
     this.assertAdmitted();
     this.record ??= newAttemptRecord(inputs, this.caller);
     this.record.phase = 'creating';
     await writeAttemptRecord(this.artifactsDir, this.record);
+    // A cancel or the deadline can land during that write; creation takes no
+    // signal, so nothing else would stop it.
     this.assertAdmitted();
 
     const outcome = await this.create(project, workspaceKind);
@@ -413,6 +459,7 @@ class CreateWorktreeOperation {
     return this.afterCreation(outcome.outcome);
   }
 
+  /** Returns the replay's result, or `undefined` when creation should run (W5 decides). */
   private async replayStored(
     record: AttemptRecord,
   ): Promise<PipelineHostActionResult | undefined> {
@@ -425,6 +472,7 @@ class CreateWorktreeOperation {
       );
     }
     if (record.phase === 'finalized' && record.result) {
+      // Stored terminal results are returned unchanged; nothing is written.
       this.gate = 'finalized';
       this.finalizing = Promise.resolve(record.result);
       return record.result;
@@ -453,6 +501,7 @@ class CreateWorktreeOperation {
     const replaced = await this.replacedResult(worktree);
     if (replaced) return this.completeWith(replaced);
     if (record.phase === 'created') {
+      // The only resumable phase: setup was never admitted.
       const launch =
         this.inputs.setup === 'skip'
           ? undefined
@@ -476,6 +525,7 @@ class CreateWorktreeOperation {
           launch,
           settle: (launched): void => {
             this.captured = undefined;
+            // A rejection releases the service's post-setup refresh deferral.
             if (launched) resolve();
             else reject(new Error('Setup was not started for this step'));
           },
@@ -521,6 +571,7 @@ class CreateWorktreeOperation {
     error: unknown,
   ): PipelineHostActionResult | undefined {
     const outputs = projectOutputs(this.inputs.projectId);
+    // CAN-10101: the Bot's limit clears when one of its tasks finishes.
     if (
       error instanceof WorktreeCreationRefusedError &&
       (error.reason === 'bot-work-limit' ||
@@ -549,6 +600,8 @@ class CreateWorktreeOperation {
             `Task creation in project \`${this.inputs.projectId}\` can't continue right now; check the project and try again`,
             outputs,
           );
+        // Maintenance settled this step's create without a task and kept its
+        // files (CAN-7263); its key refuses for good.
         case 'create-abandoned':
           return failure(
             'authorization_conflict',
@@ -609,6 +662,9 @@ class CreateWorktreeOperation {
       workspaceKind: outcome.workspaceKind,
     };
     this.worktree = worktree;
+    // The row exists whether or not this step still waits for it. Runs
+    // started outside a desktop window (Portal, agents) have none to notify,
+    // and main's own write doesn't wake the file watcher, so broadcast.
     const update = { workspaceId };
     if (
       !sendToWindow(
@@ -626,6 +682,9 @@ class CreateWorktreeOperation {
     }
 
     if (this.replayed && !this.recordedCreating) {
+      // A saved creation with no journal: setup and grouping can't be
+      // verified, so neither runs again. The resumable `created` phase is
+      // never written; the record goes straight to `finalized`.
       captured?.settle(false);
       if (this.record) this.record.worktree = worktree;
       return this.completeWith(this.unverifiedReplayResult(worktree));
@@ -643,6 +702,8 @@ class CreateWorktreeOperation {
       record.worktree = worktree;
     });
     if (this.replayed) {
+      // The journal stopped at `creating`, which is written before both setup
+      // launch and grouping: resume exactly as from `created`.
       captured?.settle(false);
       const launch =
         this.inputs.setup === 'skip'
@@ -653,6 +714,11 @@ class CreateWorktreeOperation {
     return this.continueAfterCreation(captured?.launch, captured);
   }
 
+  /**
+   * A resumed replay acts on a recorded task ID. If that task was removed and
+   * its ID reused since, setup and grouping would land on the replacement, so
+   * the listed task must still carry the recorded creation time.
+   */
   private async replacedResult(
     worktree: CreatedWorktree,
   ): Promise<PipelineHostActionResult | undefined> {
@@ -756,6 +822,8 @@ class CreateWorktreeOperation {
       captured?.settle(false);
     }
 
+    // After setup launch so a slow group service can't delay setup, and
+    // before waiting so a withdrawn wait still leaves the row grouped.
     await this.assignGroup(worktree);
 
     if (setup === 'skip') {
@@ -837,9 +905,11 @@ class CreateWorktreeOperation {
         };
         entry.result = result;
         this.scripts.set(result.runId, entry);
+        // Copy promptly: the canonical log is overwritten by the next run.
         if (this.admitted) this.copyLog(entry);
       },
     };
+    // The step's signal is never passed: stopping the wait leaves setup running.
     const running: Promise<WorktreeSetupRunResult> =
       launch.kind === 'project'
         ? runProjectWorktreePostCreateSetup({
@@ -888,6 +958,7 @@ class CreateWorktreeOperation {
     return `${String(entry.seq).padStart(2, '0')}-${entry.ref.lifecycle}${repo}.log`;
   }
 
+  /** At most one copy per script; a copy failure keeps the verdict and leaves the path empty. */
   private copyLog(entry: ScriptEntry): void {
     const ref = entry.ref.logRef;
     if (!ref || entry.copying || entry.logFile !== undefined) return;
@@ -991,6 +1062,7 @@ class CreateWorktreeOperation {
     };
   }
 
+  /** Writes `setup-results.json` when any script started; returns its name. */
   private async writeSetupResults(
     worktree: CreatedWorktree,
     setupState: string,
@@ -1031,6 +1103,7 @@ class CreateWorktreeOperation {
     }
   }
 
+  /** `run` mode: setup resolved its scripts and keeps running. */
   private async startedResult(
     worktree: CreatedWorktree,
   ): Promise<PipelineHostActionResult> {
@@ -1062,6 +1135,7 @@ class CreateWorktreeOperation {
         this.outputs(worktree, 'failed'),
       );
     }
+    // The runner's results are authoritative; fold in any the observer missed.
     for (const script of done.result.scripts) {
       const entry = this.scripts.get(script.runId) ?? {
         ref: script,
@@ -1075,6 +1149,11 @@ class CreateWorktreeOperation {
     return this.aggregateResult(worktree, done.result.status === 'failed');
   }
 
+  /**
+   * The verdict from per-script results, in stable order. `runFailed` is the
+   * runner's own verdict: a lifecycle that stopped on an error fails even when
+   * every recorded script succeeded or none started.
+   */
   private async aggregateResult(
     worktree: CreatedWorktree,
     runFailed = false,
@@ -1143,6 +1222,11 @@ class CreateWorktreeOperation {
         );
   }
 
+  /**
+   * The deadline's verdict from what is durably known: before the creation
+   * outcome is known, `target_not_ready` with no setup state; after it,
+   * `setup_timed_out`. Copies the running scripts' partial logs.
+   */
   private async deadlineResult(): Promise<PipelineHostActionResult> {
     await this.settlePending();
     const worktree = this.worktree;
@@ -1155,6 +1239,8 @@ class CreateWorktreeOperation {
       );
     }
     for (const entry of Array.from(this.scripts.values())) {
+      // Finalizing: the gate is closed, so copy directly. This covers running
+      // scripts (partial logs) and any that completed after withdrawal.
       const ref = entry.ref.logRef;
       if (ref && !entry.copying && entry.logFile === undefined) {
         const name = this.logFileName(entry);
@@ -1188,6 +1274,11 @@ class CreateWorktreeOperation {
     );
   }
 
+  /**
+   * `setup_starting`/`setup_running` replay: never relaunch. Recorded runs
+   * whose canonical metadata still matches and completed are reused; anything
+   * else is an interrupted setup.
+   */
   private async reconcileRecordedSetup(
     record: AttemptRecord,
     worktree: CreatedWorktree,
@@ -1210,6 +1301,7 @@ class CreateWorktreeOperation {
       });
     const workspaceId = this.project?.workspaceId ?? this.inputs.projectId;
     if (this.inputs.setup === 'run' && record.phase === 'setup_running') {
+      // `run` returns once setup resolves; the launch itself is recorded.
       return this.completeWith({
         status: 'success',
         outputs: this.outputs(worktree, 'started'),
@@ -1229,6 +1321,7 @@ class CreateWorktreeOperation {
           tailLines: 0,
         })
       ).run?.execution;
+      // A run still running, or lost to a restart, did not settle setup.
       if (
         !meta ||
         meta.executionId !== script.runId ||
@@ -1271,6 +1364,10 @@ class CreateWorktreeOperation {
     }
     this.scriptSeq = record.scripts.length;
     return this.complete(async () => {
+      // A crash after `setupSettled` can lose the journaled copy names. A copy
+      // already on disk is complete (copies land by rename) and is never
+      // overwritten, so adopt it; otherwise the canonical log still matches
+      // this run, so copy it now.
       for (const entry of Array.from(this.scripts.values())) {
         if (!entry.ref.logRef || entry.logFile !== undefined) continue;
         const name = this.logFileName(entry);
@@ -1299,6 +1396,13 @@ function waitOrAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+/**
+ * CAN-10101: the custom Bot behind a step, from its run's trusted agent
+ * origin (the execution record, never the step inputs). Its worktree is that
+ * Bot's task: recorded, counted and admitted against the Bot's work limit.
+ * The Orchestrator records none, as its relayed creates (CAN-10087). Kept
+ * out of both fingerprints.
+ */
 function stepCreator(caller: PipelineHostActionCaller): {
   createdBy?: TaskCreator;
 } {
@@ -1313,6 +1417,7 @@ export async function runCreateWorktreeHostAction(
   signal: AbortSignal,
   controls: PipelineHostActionControls | undefined,
 ): Promise<PipelineHostActionResult> {
+  // Internal contract errors: no effects, not typed refusals.
   if (!controls) throw new Error('create-worktree needs execution controls');
   if (!caller.idempotencyKey) {
     throw new Error('create-worktree needs an idempotency key');
@@ -1320,6 +1425,8 @@ export async function runCreateWorktreeHostAction(
   if (signal.aborted) throw abortError();
   const key = caller.idempotencyKey;
   let operation = liveOperations.get(key);
+  // A finalized operation still answers with its result; a withdrawn one
+  // admits nothing more, so this call acts again.
   if (operation && operation.withdrawn) operation = undefined;
   if (
     operation &&
@@ -1346,6 +1453,7 @@ export async function runCreateWorktreeHostAction(
     operation = created;
   }
   const live = operation;
+  // Registered before the first await, so a deadline always reaches it.
   controls.registerTimeoutFinalizer(() => live.finalizeOnDeadline());
   live.attach();
   try {

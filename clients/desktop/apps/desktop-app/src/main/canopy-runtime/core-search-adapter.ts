@@ -32,6 +32,7 @@ export interface CoreSearchAdapter {
   readonly queries: CoreSearchQueryHandlers;
 }
 
+/** The chat search index operations `core.search.query` reads. */
 export interface CoreSearchIndex {
   getIndexRevision(): number;
   queryResponsive(
@@ -41,6 +42,7 @@ export interface CoreSearchIndex {
   ): Promise<ChatSearchResult[]>;
 }
 
+/** The index caps one query at this many results (`chat-search/query.ts`). */
 export const CORE_SEARCH_INDEX_RESULT_MAX = 100;
 
 const IDENTIFIER_MAX = 512;
@@ -72,6 +74,7 @@ function isIdentifier(value: string): boolean {
   return value.length > 0 && value.length <= IDENTIFIER_MAX;
 }
 
+/** An ISO timestamp the contract can carry, or null when the epoch ms cannot be one. */
 function isoTimestamp(epochMs: number): string | null {
   if (!Number.isFinite(epochMs)) return null;
   const date = new Date(epochMs);
@@ -80,6 +83,7 @@ function isoTimestamp(epochMs: number): string | null {
   return date.toISOString();
 }
 
+/** D18 mapping; null when the entry cannot be represented (identifier or date out of bounds). */
 export function projectSearchHit(
   result: ChatSearchResult,
   rank: number,
@@ -94,6 +98,8 @@ export function projectSearchHit(
       : docKind === 'archived-container'
         ? 'archive'
         : 'chat';
+  // Archived-container documents carry the container id as worktreeId; their
+  // chatId is the index's shared '__container__' placeholder.
   const refId = kind === 'archive' ? result.worktreeId : result.chatId;
   if (!isIdentifier(result.docId) || !isIdentifier(refId)) return null;
   const updatedAt = isoTimestamp(result.updatedAt);

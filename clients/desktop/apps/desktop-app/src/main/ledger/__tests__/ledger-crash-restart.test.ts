@@ -88,6 +88,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   jest.useRealTimers();
+  // Stops a fixture a failed test left paused; it exits within 60 s anyway.
   for (const child of children.splice(0)) child.kill('SIGKILL');
   await Promise.all(hosts.splice(0).map((host) => host.shutdown()));
   for (const context of contexts.splice(0)) context.dispose();
@@ -109,6 +110,7 @@ function createHost(
   return { host, client: createWorkerLedgerStoreClient(host) };
 }
 
+/** Runs `use` on a database no connection holds, locked as the store does. */
 function withRaw<Result>(
   dbPath: string,
   use: (raw: DatabaseSync) => Result,
@@ -122,6 +124,7 @@ function withRaw<Result>(
   }
 }
 
+/** Counts after `adds` more adds: one row more of each but scopes and actors. */
 function withAdds(
   { scopes, actors, ...perAdd }: LedgerStorageCounts,
   adds: number,
@@ -140,6 +143,7 @@ interface ChildRun {
   readonly signal: NodeJS.Signals | null;
 }
 
+/** Runs a fixture through tsx, killing it with SIGKILL once it pauses. */
 function runFixture(
   script: string,
   args: readonly string[],
@@ -168,7 +172,9 @@ function runFixture(
   });
 }
 
+/** The lines a crash writer printed before the parent killed it. */
 function killedWriterLines(run: ChildRun): z.infer<typeof WriterLineSchema>[] {
+  // Windows may report the forced termination as an exit code.
   if (process.platform !== 'win32') {
     expect(run).toMatchObject({ code: null, signal: 'SIGKILL' });
   }
@@ -218,6 +224,7 @@ describe('Ledger crash and restart', () => {
     const oldWorker = startedWorkers[0];
     if (!oldWorker) throw new Error('No storage worker started');
     const paused = oldWorker.pauseNextEntryInsert();
+    // Only the deliberately blocked request runs on the fake clock.
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
     try {
       const rejected = expect(client.addEntry(slowAdd)).rejects.toMatchObject({
@@ -234,15 +241,18 @@ describe('Ledger crash and restart', () => {
       ]);
       jest.advanceTimersByTime(REQUEST_TIMEOUT_MS);
       await rejected;
+      // The INSERT returned, but the transaction has not reached COMMIT.
       expect(oldWorker.termination).toEqual({ active: true, sqliteCall: 1 });
     } finally {
       jest.useRealTimers();
     }
 
     const after = await client.getStorageCounts();
+    // The host started the fresh worker only after the original exit event.
     await oldWorker.exited;
     expect(oldWorker.workersStartedAtExit).toBe(1);
     expect(startedWorkers).toHaveLength(2);
+    // The fresh worker holds the lock the terminated one released.
     await expect(probeOpen(dbPath)).resolves.toEqual({
       opened: false,
       reason: 'WRITER_UNAVAILABLE',
@@ -255,6 +265,7 @@ describe('Ledger crash and restart', () => {
     });
     expect(slowKeys).toEqual([]);
     expect(after).toEqual(before);
+    // The paused transaction rolled back whole; the same command can retry.
     const replay = await client.addEntry(slowAdd);
     expect(replay.entry.title).toBe(SLOW_TITLE);
     const afterRetry = withAdds(before, 1);
@@ -288,12 +299,14 @@ describe('Ledger crash and restart', () => {
     if (state?.type !== 'state') throw new Error(`No state: ${run.stderr}`);
     expect(acks.map((ack) => ack.method)).toEqual(WRITER_COMMANDS);
     expect(lines.at(-1)).toEqual({ type: 'paused' });
+    // The killed writer left its WAL; exclusive locking never made a -shm.
     expect(statSync(`${dbPath}-wal`).size).toBeGreaterThan(0);
     expect(existsSync(`${dbPath}-shm`)).toBe(false);
 
     const { host, client } = createHost(dbPath);
     const { ledgerId } = state;
     await expect(client.getAuthorityId()).resolves.toBe(state.authorityId);
+    // The add killed just before its COMMIT left nothing behind.
     await expect(client.getStorageCounts()).resolves.toEqual(state.counts);
     await expect(
       client.listReceiptKeys({
@@ -310,6 +323,7 @@ describe('Ledger crash and restart', () => {
         ack.receipt,
       );
     }
+    // Each entry's update came last, so its receipt holds the current entry.
     for (const { method, receipt } of acks) {
       if (method !== 'updateEntry') continue;
       await expect(
@@ -318,6 +332,7 @@ describe('Ledger crash and restart', () => {
     }
 
     await host.shutdown();
+    // A clean close checkpoints the recovered WAL into the database.
     expect(existsSync(`${dbPath}-wal`)).toBe(false);
   });
 
@@ -334,6 +349,7 @@ describe('Ledger crash and restart', () => {
       const receipt = context.repository.addEntry(input);
       const counts = context.repository.getStorageCounts();
       context.repository.close();
+      // A version 4 database has neither global bindings nor entry parents.
       withRaw(dbPath, (raw) =>
         raw.exec(`DROP TABLE ledger_global_bindings;
           DROP INDEX ledger_entries_by_parent;
@@ -357,6 +373,7 @@ describe('Ledger crash and restart', () => {
         ),
       ).toEqual({ version, tables: version === '5' ? 1 : 0 });
       const reopened = context.reopen();
+      // Reopening finishes the remaining migrations.
       expect(reopened.schema).toEqual({ version: 6, readOnly: false });
       expect(reopened.getStorageCounts()).toEqual(counts);
       expect(reopened.addEntry(input)).toEqual(receipt);
@@ -377,7 +394,6 @@ describe('Agent Ledger engine lift (CAN-9905)', () => {
       'lifecycle.ts',
       'sync-service.ts',
       'host-ports.ts',
-      'source-resolver.ts',
     ]) {
       expect(existsSync(join(ENGINE, file))).toBe(true);
     }
@@ -390,7 +406,6 @@ describe('Agent Ledger engine lift (CAN-9905)', () => {
       'guest-rebind-intents.ts',
       'service-errors.ts',
       'sync-policy.ts',
-      'source-resolver.ts',
     ]) {
       expect(existsSync(join(MAIN_LEDGER, file))).toBe(false);
     }
@@ -410,6 +425,7 @@ describe('Agent Ledger engine lift (CAN-9905)', () => {
       'scope-bindings',
       'service',
       'session-end-sweep-ports',
+      'source-resolver',
       'storage-host',
       'summary-publication',
       'summary-reconciliation',
@@ -426,14 +442,17 @@ describe('Agent Ledger quit order (CAN-9905)', () => {
     const index = readFileSync(join(__dirname, '..', '..', 'index.ts'), 'utf8');
     const start = index.indexOf('async function cleanupRuntimeResources(');
     expect(start).toBeGreaterThan(-1);
+    // The function body ends at its first closing brace in column 0.
     const end = index.indexOf('\n}\n', start);
     expect(end).toBeGreaterThan(start);
     const quit = index.slice(start, end);
     const unbind = quit.indexOf('bindLedgerToolsDispatcher(null)');
     expect(unbind).toBeGreaterThan(-1);
+    // One unbind only, so a leftover later call cannot hide behind this one.
     expect(quit.indexOf('bindLedgerToolsDispatcher(null)', unbind + 1)).toBe(
       -1,
     );
+    // The Ledger stages, then the stage that closes the daemon session.
     for (const stage of [
       'ledger-sync',
       'ledger-lifecycle',
@@ -458,24 +477,29 @@ describe("Agent Ledger sync after a core-daemon restart: main turns the daemon's
     '../../lib/canopy-cloud-account-store',
     '../../services/telemetry-sync-service',
   ];
+  /** One daemon process as main's connection sees it. */
   type FakeDaemon = {
     readonly controls: unknown[];
     readonly connection: AbortController;
   };
   let mockDaemon: FakeDaemon | null = null;
   let mockDeviceId = 'device-a';
+  /** Facts reads: each enable or facts send main attempts starts with one. */
   let factsReads = 0;
   let route: typeof RouteModule;
   let lifecycleRoute: typeof LifecycleRouteModule;
   let sync: typeof SyncHostModule;
+  /** How often main's Ledger host channel has attached. */
   let attaches = 0;
   let stopChannel: () => void = () => undefined;
 
+  /** A daemon starts with sync off; main's next calls reach it. */
   const startDaemon = (): FakeDaemon => {
     const daemon = { controls: [], connection: new AbortController() };
     mockDaemon = daemon;
     return daemon;
   };
+  /** The daemon exits: main's connection to it drops. */
   const crashDaemon = (): void => {
     mockDaemon?.connection.abort();
     mockDaemon = null;
@@ -490,11 +514,13 @@ describe("Agent Ledger sync after a core-daemon restart: main turns the daemon's
     for (let turn = 0; turn < 5; turn += 1)
       await new Promise((done) => setImmediate(done));
   };
+  /** Polls past the channel's re-attach delay (500 ms, then backoff). */
   const until = async (done: () => boolean): Promise<void> => {
     for (let waited = 0; waited < 5_000 && !done(); waited += 25)
       await new Promise((resume) => setTimeout(resume, 25));
     await settle();
   };
+  /** Main follows the daemon's Ledger channel, as its startup does. */
   const followChannel = (): void => {
     stopChannel = route.followLedgerDaemonChannel({
       respond: () => Promise.resolve(null),
@@ -609,6 +635,7 @@ describe("Agent Ledger sync after a core-daemon restart: main turns the daemon's
       enabled: true,
       facts: { deviceId: 'device-b' },
     });
+    // The first daemon heard nothing more.
     expect(enablesOn(first)).toHaveLength(1);
   });
 
@@ -618,6 +645,7 @@ describe("Agent Ledger sync after a core-daemon restart: main turns the daemon's
     sync.setLedgerSyncEnabled(true);
     await settle();
     expect(attaches).toBe(0);
+    // Main tried the enable once, and the route refused it: no daemon yet.
     expect(factsReads).toBe(1);
     expect(control).toHaveBeenCalledTimes(1);
     expect(control.mock.calls[0]?.[0]).toMatchObject({
@@ -665,4 +693,6 @@ describe("Agent Ledger sync after a core-daemon restart: main turns the daemon's
   });
 });
 
+// CAN-9905 LG-2a: main keeps the ledger façades; its store client and
+// journals go to the daemon, which alone opens the store.
 registerLedgerDaemonWriterSuite();

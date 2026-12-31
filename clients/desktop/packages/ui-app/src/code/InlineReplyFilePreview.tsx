@@ -23,6 +23,7 @@ export interface InlineReplyPreviewContent extends Pick<
   readonly truncated?: boolean;
 }
 
+/** Saved paths are literal: URL syntax in the basename must not hide its extension. */
 function tableDelimiter(path: string): ',' | '\t' | undefined {
   const fileName = path.split(/[\\/]/).pop() ?? path;
   const extension = fileExtension(fileName.replace(/[?#]/g, '_'));
@@ -31,6 +32,11 @@ function tableDelimiter(path: string): ',' | '\t' | undefined {
   return undefined;
 }
 
+/**
+ * Saved and presented tables get previews. Other files, such as the code and
+ * notes an agent writes while working, stay rows in the files card, and so do
+ * edit receipts.
+ */
 export function isInlineReplyOutput(
   file: Pick<TurnFileRecord, 'path' | 'change' | 'saved'>,
 ): boolean {
@@ -44,6 +50,9 @@ const MAX_INLINE_TEXT_LENGTH = 100_000;
 const MAX_INLINE_TABLE_CELLS = 2_000;
 const COLLAPSED_TABLE_ROWS = 20;
 
+// TODO(CAN-759): replace with a typed error code on the file read. A file
+// deleted after lookup, one that cannot be read as text, or a cloud saved copy
+// that has expired is an expected outcome: the preview just stays hidden.
 function isExpectedPreviewOutcome(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -140,6 +149,7 @@ export function InlineReplyFilePreview({
       if (signal.aborted) return;
       setResult({ scopeKey, preview: null });
       if (isExpectedPreviewOutcome(error)) return;
+      // The preview just stays hidden, so this records with no surface.
       recordSurfacedError({
         chokePoint: 'notice',
         identifier: 'inline-reply-file-preview',

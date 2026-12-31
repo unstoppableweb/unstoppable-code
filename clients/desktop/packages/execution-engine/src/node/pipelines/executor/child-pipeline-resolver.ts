@@ -18,21 +18,25 @@ export interface ResolvedChildPipeline {
   pipeline: Pipeline;
   pipelineId: string;
   bundled?: boolean;
+  /** Pinned by the parent's reviewed capability package; owned by the parent. */
   packaged?: boolean;
   pipelineFileDir?: string;
   preferenceLocator?: PipelinePreferenceLocator;
 }
 
+/** Host resolves ownership/provenance from the executing parent, never the child YAML. */
 export interface PipelineResourceParent {
   pipelineId?: string;
   projectId?: string;
   cwd?: string;
   pipelineFileDir?: string;
+  /** In-memory file source locator, independent of the execution target. */
   pipelineSource?: { cwd: string; filePath: string };
 }
 
 export type { ChildPipelineAuthorization } from '@canopy/execution-engine/types/pipeline';
 
+/** Bind the resolved definition to the exact parent lookup, never just a basename. */
 export function childPipelineAuthorization(
   args: ResolveChildPipelineArgs,
   child: ResolvedChildPipeline,
@@ -66,15 +70,6 @@ export interface ResolveChildPipelineArgs {
   repoPath?: string;
   getProjectPipelinesDirCandidates?: (repoPath: string) => string[];
   packageOverlay?: PipelinePackageCapabilityOverlay;
-  isCwdUnknown?: boolean;
-  getStoredPipelinePath?: typeof getStoredPipelinePathWithSource;
-  bundledPipelinesDir?: string;
-}
-
-export class ChildPipelineNotFoundError extends Error {
-  constructor(reference: string) {
-    super(`Unable to resolve child workflow "${reference}"`);
-  }
 }
 
 export async function loadPipelineFromPath(
@@ -84,7 +79,7 @@ export async function loadPipelineFromPath(
   return parsePipelineText(raw);
 }
 
-export async function tryLoadFromCandidates(
+async function tryLoadFromCandidates(
   rootDir: string,
   ref: string,
   escapeMessage: string,
@@ -183,9 +178,7 @@ async function resolveUncheckedChildPipeline(
       args.parent,
     );
     if (resource) return resource;
-    const stored = (
-      args.getStoredPipelinePath ?? getStoredPipelinePathWithSource
-    )(trimmedRef);
+    const stored = getStoredPipelinePathWithSource(trimmedRef);
     if (stored.success && stored.data) {
       return {
         pipeline: await loadPipelineFromPath(stored.data.filePath),
@@ -229,8 +222,6 @@ async function resolveUncheckedChildPipeline(
       }
     }
 
-    if (args.isCwdUnknown) throw new ChildPipelineNotFoundError(trimmedRef);
-
     const relativeToCwd = await tryLoadFromCandidates(
       args.cwd,
       trimmedRef,
@@ -239,8 +230,7 @@ async function resolveUncheckedChildPipeline(
     );
     if (relativeToCwd) return relativeToCwd;
 
-    const bundledPipelinesDir =
-      args.bundledPipelinesDir ?? getBundledPipelinesDir();
+    const bundledPipelinesDir = getBundledPipelinesDir();
     const relativeToBundled = await tryLoadFromCandidates(
       bundledPipelinesDir,
       trimmedRef,
@@ -249,7 +239,7 @@ async function resolveUncheckedChildPipeline(
     );
     if (relativeToBundled) return { ...relativeToBundled, bundled: true };
 
-    throw new ChildPipelineNotFoundError(trimmedRef);
+    throw new Error(`Unable to resolve child workflow "${trimmedRef}"`);
   }
 
   const trimmedYaml = args.pipelineYaml?.trim();

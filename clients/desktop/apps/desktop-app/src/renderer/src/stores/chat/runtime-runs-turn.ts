@@ -1,6 +1,4 @@
-import type { StoreApi } from 'zustand';
 import type { ChatRuntimeState } from '@canopy/desktop-shared/types';
-import type { ChatState } from './state';
 
 const ACTIVE_RUNTIME_STATUSES: ReadonlySet<ChatRuntimeState['status']> =
   new Set<ChatRuntimeState['status']>([
@@ -10,33 +8,13 @@ const ACTIVE_RUNTIME_STATUSES: ReadonlySet<ChatRuntimeState['status']> =
     'awaiting_input',
   ]);
 
+/**
+ * Whether one chat's canonical runtime holds a running turn. Kept free of
+ * imports so the web core backend can read the store's runtime without a
+ * cycle through the backend registry.
+ */
 export function runtimeRunsTurn(
-  runtime: Pick<ChatRuntimeState, 'status'> | undefined,
+  runtime: ChatRuntimeState | undefined,
 ): boolean {
   return runtime !== undefined && ACTIVE_RUNTIME_STATUSES.has(runtime.status);
-}
-
-export function whenMessageRuns(
-  store: Pick<StoreApi<ChatState>, 'getState' | 'subscribe'>,
-  chatId: string,
-  messageId: string,
-  onRuns: () => void,
-): () => void {
-  const runs = (state: ChatState): boolean => {
-    const runtime = state.runtimeByChatId[chatId];
-    return (
-      runtimeRunsTurn(runtime) &&
-      runtime?.activeTurn?.userMessageId === messageId
-    );
-  };
-  if (runs(store.getState())) {
-    onRuns();
-    return () => undefined;
-  }
-  const stop = store.subscribe((state) => {
-    if (!runs(state)) return;
-    stop();
-    onRuns();
-  });
-  return stop;
 }

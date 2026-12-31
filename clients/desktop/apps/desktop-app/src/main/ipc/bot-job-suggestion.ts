@@ -1,3 +1,16 @@
+/**
+ * The New Bot setup's typed job, described as a template would (CAN-10625):
+ * the route of this computer's own app windows. The model call is in
+ * `bots/job-suggestion.ts`, loaded on first use.
+ *
+ * - The sender must be the live main frame of one of this computer's app
+ *   windows; the channel is `blocked` for Remote Control.
+ * - One call per window: a new one aborts the window's previous one, and so
+ *   does closing the window. The whole call ends at a bound.
+ * - Replies carry a reason code or the checked suggestion, never text about
+ *   the job; logs carry the outcome only, never the job or the answer.
+ * - Nothing is written: the setup only prefills from the reply.
+ */
 import type { IpcMainInvokeEvent } from 'electron';
 import {
   BotJobSuggestionRequestSchema,
@@ -8,11 +21,14 @@ import type { JobSuggestionOutcome } from '../bots/job-suggestion';
 import { registerIpcHandler } from './register';
 import { runWindowHelper, type WindowHelperRun } from './window-helper-run';
 
+/** The whole call, ends at this bound. */
 export const BOT_JOB_SUGGESTION_TIMEOUT_MS = 30_000;
 
 export interface BotJobSuggestionDependencies {
+  /** True only for the live main frame of this computer's own app window. */
   readonly isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
   readonly isEnabled: () => boolean;
+  /** The model call; tests replace it. */
   readonly suggest?: (
     job: string,
     abortController: AbortController,
@@ -52,6 +68,7 @@ export function createBotJobSuggestionHandler(
       timeoutMs,
       'New Bot job suggestion failed',
       (controller) => suggest(parsed.data.job, controller),
+      { settleOnAbort: true },
     );
     if (typeof outcome === 'string') return { ok: false, reason: outcome };
     return typeof outcome.value === 'string'

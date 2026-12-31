@@ -3,12 +3,15 @@ import type {
   PipelineAssetInstallMode,
 } from './document';
 
+/** Asset ids are short, lower-case and safe as an env-var suffix. */
 export const PIPELINE_ASSET_ID_PATTERN = /^[a-z][a-z0-9_]{0,31}$/;
 
 export const PIPELINE_ASSET_INSTALL_MODES: readonly PipelineAssetInstallMode[] =
   ['seed', 'replace'];
 
+/** One problem with a pipeline's `assets` or `local_state` declaration. */
 export interface PipelineAssetIssue {
+  /** Editor-style path, for example `assets[1].id`. */
   path: string;
   message: string;
 }
@@ -21,6 +24,10 @@ function isInstallMode(value: unknown): value is PipelineAssetInstallMode {
   return PIPELINE_ASSET_INSTALL_MODES.some((mode) => mode === value);
 }
 
+/**
+ * Validate the raw `assets` and `local_state` values of a parsed pipeline.
+ * Returns every problem found; an empty list means both are well-formed.
+ */
 export function validatePipelineAssetDeclarations(pipeline: {
   assets?: unknown;
   local_state?: unknown;
@@ -115,6 +122,10 @@ export function validatePipelineAssetDeclarations(pipeline: {
   return issues;
 }
 
+/**
+ * Normalize `assets`, applying `required: true` and `install: 'seed'`.
+ * Throws with the first problem when the declaration is malformed.
+ */
 export function normalizePipelineAssets(
   assets: unknown,
 ): NormalizedPipelineAssetDeclaration[] | undefined {
@@ -133,6 +144,7 @@ export function normalizePipelineAssets(
   }));
 }
 
+/** Normalize `local_state`; throws when an entry is not a path. */
 export function normalizePipelineLocalState(
   localState: unknown,
 ): string[] | undefined {
@@ -147,8 +159,11 @@ export function normalizePipelineLocalState(
 }
 
 const EXPRESSION_PATTERN = /\$\{\{([\s\S]*?)\}\}/g;
+// `assets.<id>` as an expression root, not a property of another root such as
+// `steps.assets` or `env.assets`.
 const ASSET_REFERENCE_PATTERN = /(?<![\w.$])assets\.([A-Za-z0-9_-]+)/g;
 
+/** Asset ids read through `${{ assets.<id>... }}` anywhere in a value tree. */
 export function findPipelineAssetReferences(value: unknown): string[] {
   const ids = new Set<string>();
   const seen = new Set<object>();
@@ -177,6 +192,7 @@ export function findPipelineAssetReferences(value: unknown): string[] {
   return Array.from(ids);
 }
 
+/** Ids of the well-formed `assets` entries a pipeline declares. */
 export function declaredPipelineAssetIds(assets: unknown): Set<string> {
   const ids = new Set<string>();
   if (!Array.isArray(assets)) return ids;

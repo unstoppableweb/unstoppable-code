@@ -24,6 +24,7 @@ export {
   type CoreConfigNamespaceReadHost,
 } from './domain-preferences';
 
+/** Reads App Advisor workspace retention settings from `<dataRoot>/app-workspaces/app-advisor/settings.json`. */
 export async function readAppAdvisorConfigValue(
   dataRoot: string,
 ): Promise<ConfigAppAdvisorValue> {

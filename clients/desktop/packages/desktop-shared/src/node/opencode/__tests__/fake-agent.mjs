@@ -1,23 +1,18 @@
 import readline from 'node:readline';
-import {
-  callMcpTool,
-  listMcpTools,
-  loadOpenCodeV2FixturePlugin,
-} from '../../../../../../scripts/test-support/opencode-v2-plugin.mjs';
+import { loadOpenCodeV2FixturePlugin } from '../../../../../../scripts/test-support/opencode-v2-plugin.mjs';
 import { existsSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
+// Accelerate the generated plugin's deadlines for pending-approval coverage.
 if (process.env.OPENCODE_FIXTURE_FAST_TIMEOUTS) {
   const timeout = AbortSignal.timeout.bind(AbortSignal);
   AbortSignal.timeout = (milliseconds) =>
     timeout(Math.ceil(milliseconds / 1000));
 }
-if (process.env.OPENCODE_FIXTURE_OUTLIVES_INPUT)
-  setInterval(() => undefined, 60_000);
+// Mirror the pinned CLI's raw-text substitutions before parsing the runtime config.
 let configText = process.env.OPENCODE_CONFIG_CONTENT.replace(
   /\{env:([^}]+)\}/g,
   (_, name) => process.env[name] || '',
@@ -73,15 +68,12 @@ const error = (id, code = -32602, message = 'fixture error') =>
     }) + '\n',
   );
 const configuredModel = config.model ?? 'fixture/model';
-const initialModel =
-  process.env.OPENCODE_FIXTURE_INITIAL_MODEL ?? configuredModel;
-let selected = initialModel;
+let selected = configuredModel;
 let effort = 'medium';
 const effortMode = process.env.OPENCODE_FIXTURE_EFFORT;
 let sessionId = process.env.OPENCODE_FIXTURE_SESSION_ID || 'opencode-fixture';
 let loaded = false;
 let held;
-let mcpServers = [];
 const options = () => [
   ...(effortMode && effortMode !== 'absent'
     ? [
@@ -100,10 +92,7 @@ const options = () => [
     category: 'model',
     type: 'select',
     currentValue: selected,
-    options: [...new Set([configuredModel, initialModel])].map((value) => ({
-      value,
-      name: 'Fixture model',
-    })),
+    options: [{ value: configuredModel, name: 'Fixture model' }],
   },
 ];
 const update = (update) =>
@@ -150,8 +139,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     if (existsSync(path.join(params.cwd, '.opencode-fixture-fail-session')))
       error(id, -32603, 'fixture provider authentication failed');
     else {
-      mcpServers = params.mcpServers;
-      await plugin.registerMcpServers(mcpServers);
+      await plugin.registerMcpServers(params.mcpServers);
       reply(id, { sessionId, configOptions: options() });
     }
   } else if (method === 'session/load') {
@@ -160,8 +148,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       error(id, -32603);
     else {
       await loadPlugin();
-      mcpServers = params.mcpServers;
-      await plugin.registerMcpServers(mcpServers);
+      await plugin.registerMcpServers(params.mcpServers);
       sessionId = params.sessionId;
       update({
         sessionUpdate: 'agent_message_chunk',
@@ -202,29 +189,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       });
       continue;
     }
-    const scripted = /^UPDATES (.+)$/m.exec(text)?.[1];
-    if (scripted) {
-      const { updates, failure, hold, resumeFile } = JSON.parse(scripted);
-      for (const each of updates) {
-        update(each);
-        await sleep(60);
-        while (resumeFile && !existsSync(resumeFile)) await sleep(10);
-      }
-      if (hold) held = id;
-      else if (failure) error(id, -32603, failure);
-      else reply(id, { stopReason: 'end_turn' });
-      continue;
-    }
     let result = 'OpenCode fixture reply.';
     if (text.includes('FORK_SEED_PROBE')) result = text;
-    const planned = /^PLAN_ONLY (.+)$/m.exec(text)?.[1];
-    if (planned) result = `<proposed_plan>\n${planned}\n</proposed_plan>`;
-    const suggested = /^SUGGEST (.+)$/m.exec(text)?.[1];
-    if (suggested)
-      update({
-        sessionUpdate: 'prompt_suggestions_update',
-        suggestions: [{ prompt: [{ type: 'text', text: suggested }] }],
-      });
     if (text === 'USAGE') {
       update({
         sessionUpdate: 'usage_update',
@@ -237,8 +203,6 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       await writeFile(path.join(process.cwd(), 'prompt-called'), 'yes');
       result = JSON.stringify(params.prompt.slice(1));
     }
-    if (text.includes('SHOW_ATTACHMENTS'))
-      result = `Attached: ${JSON.stringify(params.prompt.slice(1))}`;
     if (text === 'IGNORED_UPDATES') {
       for (let i = 0; i < 80; i++)
         update({
@@ -258,7 +222,6 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       });
     }
 
-    if (text === 'SELECTED') result = JSON.stringify({ selected, effort });
     if (text === 'CONFIG_PROVIDER') result = JSON.stringify(config.provider);
     if (text === 'CONFIG_INFERENCE')
       result = JSON.stringify({
@@ -275,6 +238,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       );
       const shell = { env: {} };
       await beforeShell({ cwd: process.cwd() }, shell);
+      // Match pinned OpenCode's merge before a native shell subprocess.
       const { stdout } = await promisify(execFile)(
         process.execPath,
         [
@@ -358,122 +322,6 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         result = 'Resource allowed.';
       } catch {
         result = 'Resource denied.';
-      }
-    }
-    const shell = /RUN_SHELL (.*)/.exec(text);
-    if (shell) {
-      const args = { command: shell[1] };
-      try {
-        await beforeTool(
-          { sessionID: sessionId, callID: 'shell-1', tool: 'shell' },
-          { args },
-        );
-        result = `Shell runs: ${args.command}`;
-      } catch {
-        result = 'Shell denied.';
-      }
-    }
-    if (text.includes('LIST_TOOLS')) {
-      const listed = await listMcpTools(mcpServers);
-      result = `Tools: ${mcpServers
-        .map(({ name }) => {
-          const own = listed
-            .filter(({ server }) => server === name)
-            .map(({ tool }) => tool);
-          return `${name}: ${own.sort().join(', ')}`;
-        })
-        .join('; ')}.\n${text}`;
-    }
-    const asked =
-      loaded && process.env.OPENCODE_FIXTURE_RESUME_CALL
-        ? process.env.OPENCODE_FIXTURE_RESUME_CALL
-        : /CALL_TOOL (\{.*\})/.exec(text)?.[1];
-    if (asked) {
-      const { tool, args, unasked, suffix, thenHold, search } =
-        JSON.parse(asked);
-      const server = mcpServers.find(({ name }) =>
-        name.endsWith(suffix ?? '_app_advisor'),
-      );
-      if (search) {
-        const query = { queries: [{ text: search }] };
-        await beforeTool(
-          {
-            sessionID: sessionId,
-            callID: 'search-1',
-            tool: `${server.name}_SearchDeferredTools`,
-          },
-          { args: query },
-        );
-        const found = await callMcpTool(server, 'SearchDeferredTools', query);
-        update({
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: found },
-        });
-        const { matches } = JSON.parse(found).results[0];
-        args.items = matches
-          .filter(({ name }) => name === search)
-          .map(({ ref }) => ({ ref }));
-      }
-      const call = {
-        toolCallId: 'tool-1',
-        title: `${server.name}_${tool}`,
-        kind: 'other',
-        rawInput: args,
-      };
-      try {
-        if (!unasked) {
-          update({ sessionUpdate: 'tool_call', status: 'pending', ...call });
-          await beforeTool(
-            { sessionID: sessionId, callID: 'tool-1', tool: call.title },
-            { args },
-          );
-        }
-        const output = await callMcpTool(server, tool, args);
-        result = `Called: ${output}`;
-        if (!unasked)
-          update({
-            sessionUpdate: 'tool_call_update',
-            toolCallId: 'tool-1',
-            status: 'completed',
-            rawOutput: { output },
-          });
-      } catch (reason) {
-        result = `Tool denied: ${reason.message}`;
-        if (!unasked)
-          update({
-            sessionUpdate: 'tool_call_update',
-            toolCallId: 'tool-1',
-            status: 'failed',
-            rawOutput: 'denied',
-          });
-      }
-      if (thenHold && (!search || result.includes('success'))) {
-        held = id;
-        continue;
-      }
-    }
-    if (text.includes('ASK_PERSON')) {
-      const server = mcpServers.find(({ name }) => name.endsWith('_ui'));
-      const args = {
-        questions: [
-          {
-            question: /ASK_PERSON (.+)$/m.exec(text)?.[1] ?? 'Which colour?',
-            options: ['Red', 'Blue'],
-          },
-        ],
-      };
-      try {
-        await beforeTool(
-          {
-            sessionID: sessionId,
-            callID: 'ask-1',
-            tool: `${server.name}_AskUserQuestion`,
-          },
-          { args },
-        );
-        result = `Asked: ${await callMcpTool(server, 'AskUserQuestion', args)}`;
-      } catch (reason) {
-        result = `Question denied: ${reason.message}`;
       }
     }
     if (text.includes('WRITE')) {

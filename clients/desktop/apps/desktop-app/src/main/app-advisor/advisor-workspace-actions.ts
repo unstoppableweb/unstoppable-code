@@ -41,6 +41,15 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { validateId } from '../lib/validation';
 
+/*
+ * CAN-5998: App Advisor's project, organization project, sidebar group and
+ * tracked-plan reads, and its sidebar group writes, in Electron main. Each
+ * answers as the renderer dispatcher did, from main's own owners: the
+ * sidebar items, the project settings, start page, readiness and join-option
+ * readers, the selected workspace context and organization project catalog,
+ * the sidebar item group service and the tracked plans service.
+ */
+
 export const ADVISOR_WORKSPACE_ACTION_TYPES = [
   'workspace.list',
   'workspace.get_settings',
@@ -89,21 +98,27 @@ export function isAdvisorWorkspaceAction(action: {
   return ADVISOR_WORKSPACE_ACTION_TYPES.some((type) => type === action.type);
 }
 
+/** What a named folder is, read before a Personal Code project uses it. */
 export type CodeProjectFolderInspection =
   | { kind: 'missing' }
   | { kind: 'not-git' }
   | { kind: 'not-top-level' }
+  /** `folderPath` is the folder's real path, which the import uses. */
   | { kind: 'new'; folderPath: string }
   | { kind: 'tracked'; workspaceId: string; personal: boolean };
 
+/** The main owners these actions use; tests replace them. */
 export interface AdvisorWorkspaceActionHost {
   readItems(): Promise<SidebarItem[]>;
+  /** Tells every window to reload a project's worktree rows; never throws. */
   announceWorktrees(workspaceId: string): void;
+  /** The "group child branches with their base" preference. */
   readGroupChildBranchesWithBase(): Promise<boolean>;
   readSettingsData(
     workspaceId: string,
     worktreeId?: string,
   ): Promise<WorkspaceSettingsDataResponse>;
+  /** The project's CLAUDE.md through core.workspace.instructions.get. */
   readInstructions(workspaceId: string): Promise<string>;
   resolveStartPage(request: {
     projectId: string;
@@ -124,8 +139,14 @@ export interface AdvisorWorkspaceActionHost {
   listOrgProjects(
     context: WorkspaceContextState['context'],
   ): Promise<DesktopOrgProjectCatalogSnapshot>;
+  /**
+   * CAN-8697: a Personal Code project through the same core create and
+   * import the Add project dialog uses.
+   */
   codeProjects: {
+    /** Changes on sign-out or an account switch. */
     accountEpoch(): number;
+    /** Refuses when the calling custom Bot is no longer active. */
     assertCallerActive(): Promise<void>;
     inspectFolder(folderPath: string): Promise<CodeProjectFolderInspection>;
     createEmpty(name: string): Promise<SidebarItem>;
@@ -141,9 +162,11 @@ export interface AdvisorWorkspaceActionHost {
     planId: string;
   }): Promise<TrackedPlanData | null>;
   sidebarGroups: {
+    /** Groups in sidebar order, each with its `order`. */
     describe(
       scope: SidebarItemGroupScope,
     ): Promise<Array<SidebarItemGroup & { order: number }>>;
+    /** Groups in left-nav order. */
     list(scope: SidebarItemGroupScope): Promise<SidebarItemGroup[]>;
     listItems(request: {
       scope: SidebarItemGroupScope;
@@ -210,6 +233,7 @@ function jsonValue(value: unknown): AppAdvisorJson {
   return z.json().parse(JSON.parse(JSON.stringify(value ?? null)));
 }
 
+/** The renderer's required-string check: the schema admits empty strings. */
 function missingFields(
   action: AdvisorWorkspaceAction,
   fields: readonly string[],
@@ -235,6 +259,11 @@ const ID_FIELDS = [
   'planId',
 ] as const;
 
+/**
+ * The window's IPC handlers validate every id before an owner builds a path
+ * from it; an id an owner would join into a path is refused the same way.
+ */
+/** A paired task's plans are read-only here, from that computer (CAN-7777). */
 function pairedPlanRefusal(action: AdvisorWorkspaceAction): Outcome | null {
   return action.type.startsWith('tracked-plan.') &&
     'projectId' in action &&
@@ -246,6 +275,7 @@ function pairedPlanRefusal(action: AdvisorWorkspaceAction): Outcome | null {
 function invalidIds(action: AdvisorWorkspaceAction): Outcome | null {
   const record: Record<string, unknown> = { ...action };
   for (const field of ID_FIELDS) {
+    // An empty optional id means omitted, as in the renderer.
     if (record[field] === undefined || record[field] === '') continue;
     try {
       validateId(record[field], field);
@@ -328,6 +358,7 @@ function joinModes(
     : ['temporary'];
 }
 
+/** Each worktree's sidebar group, with branch stacks following their root. */
 async function worktreeGroupIds(
   host: AdvisorWorkspaceActionHost,
   projectId: string,
@@ -372,6 +403,8 @@ async function getSettings(
   action: Extract<AdvisorWorkspaceAction, { type: 'workspace.get_settings' }>,
   host: AdvisorWorkspaceActionHost,
 ): Promise<Outcome> {
+  // The project must be one the sidebar lists before anything, including
+  // its CLAUDE.md, is read.
   const workspace = findWorkspace(await host.readItems(), action.workspaceId);
   if ('error' in workspace) return failure(workspace.error);
   const [settingsData, claudeMd] = await Promise.all([
@@ -497,6 +530,7 @@ async function existingWorktreeJoinGroups(
         );
         membershipsByWorkspace.set(group.workspaceId, membership);
       }
+      // Group labels are a convenience; a failed read leaves them out.
       const memberships = await membership.catch(
         () => new Map<string, string>(),
       );
@@ -593,6 +627,7 @@ async function readReadiness(
 async function listOrgProjects(
   host: AdvisorWorkspaceActionHost,
 ): Promise<Outcome> {
+  // Main's workspace context is the selected organization the window shows.
   const { context } = await host.readWorkspaceContext();
   if (context.kind !== 'organization') return failure(ORG_CONTEXT_REQUIRED);
   const snapshot = await host.listOrgProjects(context);
@@ -633,6 +668,14 @@ const FOLDER_REFUSALS: Record<'missing' | 'not-git' | 'not-top-level', string> =
       "That folder is inside a git repository. Name the repository's top folder.",
   };
 
+/**
+ * CAN-8697: a Personal Code project without the Add project dialog, through
+ * the dialog's own core create and import. A new repository always takes a
+ * fresh folder; an existing folder is used only when named, in place. The
+ * caller, account and Personal context are checked again just before the
+ * write, so a late call after a sign-out, a context switch or a Bot's archive
+ * creates nothing.
+ */
 async function createCodeProject(
   action: Extract<
     AdvisorWorkspaceAction,
@@ -661,6 +704,7 @@ async function createCodeProject(
           message:
             'That folder is already a project in an organization. Switch to that organization to use it.',
         });
+      // A retried call, or a folder added earlier: never a second project.
       const existing = (await host.readItems()).find(
         (item) => item.id === inspection.workspaceId,
       );
@@ -681,6 +725,7 @@ async function createCodeProject(
       });
     folderPath = inspection.folderPath;
   }
+  // Admission again at the write.
   await codeProjects.assertCallerActive();
   if (
     codeProjects.accountEpoch() !== accountEpoch ||
@@ -715,7 +760,9 @@ async function createCodeProject(
       message:
         folderPath === undefined
           ? `Created the Personal project ${workspace.name}.`
-          : `Added the folder as the Personal project ${workspace.name}. It is used in place: nothing was copied or overwritten, and the app added its project file canopy.json if the folder had none.`,
+          : // CAN-8697: the shared import adds canopy.json, as the Add project
+            // dialog does; the Bot must not report the folder as unchanged.
+            `Added the folder as the Personal project ${workspace.name}. It is used in place: nothing was copied or overwritten, and the app added its project file canopy.json if the folder had none.`,
     },
   };
 }
@@ -725,6 +772,8 @@ async function sidebarGroupAction(
   host: AdvisorWorkspaceActionHost,
 ): Promise<Outcome> {
   const { scope } = action;
+  // A code project's rows carry branch-stack grouping, so a write there
+  // reloads the windows' worktrees; work entries announce their own.
   let codeProjectId: string | undefined;
   if (!scope.appAdvisor) {
     const workspace = findWorkspace(
@@ -830,6 +879,7 @@ async function sidebarGroupAction(
   try {
     described = await groups.describe(scope);
   } catch {
+    // The write landed; only the refreshed group list failed.
     return {
       ok: true,
       result: jsonValue({
@@ -904,6 +954,7 @@ const REQUIRED_FIELDS: Partial<
   ],
 };
 
+/** One of {@link ADVISOR_WORKSPACE_ACTION_TYPES}, in main. Never throws. */
 export async function dispatchAdvisorWorkspaceAction(
   action: AdvisorWorkspaceAction,
   host: AdvisorWorkspaceActionHost,

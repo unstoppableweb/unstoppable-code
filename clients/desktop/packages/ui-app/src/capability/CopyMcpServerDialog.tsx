@@ -3,11 +3,19 @@ import { ConfirmDialog } from '@canopy/ui-shared';
 import { ChoiceList, ChoiceField } from '@canopy/ui-shared/components';
 import { McpActionRefusedError } from './McpServerManagement';
 
+/** A secret of the server the person may copy; named, never its value. */
 export interface McpCopySecretSlot {
+  /** `definition/headers/<name>`, `config/<id>/extraHeaders/<name>` or `config/<id>/authToken`. */
   readonly slot: string;
   readonly label: string;
 }
 
+/**
+ * The secrets of one HTTP server configuration that may be copied to the
+ * cloud account (CAN-6176 D15): its headers, the configuration's extra
+ * headers and its bearer token. Never the OAuth client secret or a command
+ * server's environment, which stay on this computer.
+ */
 export function mcpServerCopySlots(
   server: {
     readonly definition: {
@@ -41,13 +49,23 @@ export function mcpServerCopySlots(
 
 export interface CopyMcpServerDialogProps {
   readonly serverName: string;
+  /** The host the copy connects to, which receives the secrets. */
   readonly host: string;
   readonly slots: readonly McpCopySecretSlot[];
+  /** OAuth servers sign in on the cloud; nothing of the desktop's sign-in is copied. */
   readonly signsInOnCloud: boolean;
+  /** Resolves when the copy is made; rejects with a message to show. */
   readonly onCopy: (secretSlots: string[]) => Promise<void>;
   readonly onClose: () => void;
 }
 
+/**
+ * Asks before copying a desktop MCP server to the cloud account (CAN-6176
+ * D30). Nothing secret is preselected: each secret is a separate unchecked
+ * box showing its name, never its value, and Add stays disabled until one is
+ * ticked; a server with no saved secret is added without any. The desktop
+ * server stays as it is (D19).
+ */
 export function CopyMcpServerDialog({
   serverName,
   host,
@@ -59,6 +77,7 @@ export function CopyMcpServerDialog({
   const [chosen, setChosen] = useState<ReadonlySet<string>>(new Set());
   const [copying, setCopying] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A refusal before the copy was attempted is shown, not recorded as a failure.
   const [refused, setRefused] = useState(false);
 
   const copy = async (): Promise<void> => {

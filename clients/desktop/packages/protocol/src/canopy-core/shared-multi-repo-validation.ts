@@ -13,6 +13,7 @@ export interface CreateSharedMultiRepoOrgProjectRequest {
   sourceProjects: readonly { projectId: string; expectedRevision: number }[];
 }
 
+/** NFC, trimmed; lengths use UTF-16 code units, as existing project names do. */
 export function normalizeOrgProjectName(name: string): string {
   return name.normalize('NFC').trim();
 }
@@ -23,6 +24,7 @@ export function orgProjectNameIdentity(name: string): string {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** Shared bounded parser; never accepts URLs or partial repository selections. */
 export function parseCreateSharedMultiRepoOrgProjectRequest(
   value: unknown,
 ): CreateSharedMultiRepoOrgProjectRequest | null {

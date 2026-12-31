@@ -3,6 +3,7 @@ import type { PreferencesData } from '@canopy/desktop-shared/types';
 import {
   applySuggestionsUpdate,
   parseSuggestionsUpdate,
+  type SuggestionsState,
 } from '@canopy/protocol/suggestions';
 import {
   readPreferencesFileDetailed,
@@ -14,10 +15,17 @@ import {
 } from './suggestions-gate';
 import { ownsHostUsageData } from './preference-host-authority';
 
+export async function readSuggestionsPreferences(): Promise<SuggestionsState> {
+  const { preferences, authority } = await readPreferencesFileDetailed();
+  if (authority === 'unreadable')
+    throw new Error('Preferences could not be read.');
+  return preferences.suggestions;
+}
 let hydration: Promise<void> | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
 let hydrationGeneration = 0;
 
+/** Startup runs in the background; failed reads retry without opening defaults. */
 export function initializeSuggestionsGate(): Promise<void> {
   if (hydration !== null) return hydration;
   if (retryTimer !== undefined) clearTimeout(retryTimer);
@@ -32,6 +40,8 @@ export function initializeSuggestionsGate(): Promise<void> {
         revision !== suggestionsGateRevision()
       )
         return;
+      // The read serves queued saves; the host authority drives the gate
+      // from acknowledged values instead (`applyHostAuthorityGates`).
       if (ownsHostUsageData()) return;
       if (authority === 'unreadable')
         throw new Error('Preferences could not be read.');
@@ -69,6 +79,7 @@ export async function updateSuggestionsPreferences(
 ): Promise<PreferencesData> {
   const update = parseSuggestionsUpdate(request);
   if (update === null) throw new Error('Invalid suggestions update.');
+  // The updater runs after an authoritative read in the existing writer queue.
   return updatePreferencesFile((latest) => ({
     suggestions: applySuggestionsUpdate(latest.suggestions, update, new Date()),
   }));

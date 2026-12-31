@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Bundled beside the pure reader for Node-in-container and CI compatibility checks.
 import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';

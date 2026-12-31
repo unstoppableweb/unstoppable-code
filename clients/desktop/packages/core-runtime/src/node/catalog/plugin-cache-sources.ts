@@ -1,3 +1,4 @@
+// Compatibility subpath; catalog host values share one implementation.
 export { createCoreCatalogSourceListQuery } from './handlers';
 export {
   isLegacyCodexChatPluginMarketplace,

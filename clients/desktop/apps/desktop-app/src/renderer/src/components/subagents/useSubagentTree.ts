@@ -36,6 +36,7 @@ import {
 } from './subagent-tree-store';
 import type { SubagentHostScope } from './subagent-scope';
 
+/** Shared, per-root query consumed by the Subagents and subagent-chat panels. */
 export interface SubagentTreeQuery {
   readonly tree: SubagentTree | null;
   readonly treeState: SubagentTreeLoadState;
@@ -47,7 +48,17 @@ export interface SubagentTreeQuery {
 
 export interface UseSubagentTreeOptions {
   readonly enabled: boolean;
+  /**
+   * Reload the root's transcript when it was evicted. Only views that show
+   * the root's tree pass it: the residency sweep keeps their root resident,
+   * so a background consumer reloading would only be evicted again.
+   */
   readonly reloadEvictedTranscript?: boolean;
+  /**
+   * A cloud root's delegates' live state may be read from the web core: its
+   * scope serves it (`delegationStop`, CAN-7245). Its cards keep their first
+   * state, so the tree reads the live one over them (CAN-7133).
+   */
   readonly liveReads?: boolean;
 }
 
@@ -59,6 +70,10 @@ interface RootChatProjection {
   readonly needsTranscriptReload: boolean;
   readonly transcriptStale: boolean;
   readonly title: string;
+  /**
+   * The root's turn is streaming or dispatching, as its chat view reads it:
+   * its agent may start a new run on a settled delegate meanwhile.
+   */
   readonly turnActive: boolean;
 }
 
@@ -80,6 +95,7 @@ function isTurnRunning(
   return activity === 'streaming' || activity === 'dispatching';
 }
 
+/** Reads one root chat without subscribing to unrelated worktree chat updates. */
 export function useSubagentTree(
   scope: SubagentHostScope | null,
   rootChatId: string | null,
@@ -94,6 +110,7 @@ export function useSubagentTree(
     projectId !== undefined && worktreeId !== undefined && rootChatId !== null
       ? `${projectId}/${worktreeId}\u0000${rootChatId}`
       : null;
+  // A failed reload waits for the view's retry instead of looping.
   const [failedReload, setFailedReload] = useState<{
     readonly key: string;
     readonly error: string;
@@ -117,6 +134,7 @@ export function useSubagentTree(
           : {}),
         hydrated,
         rootChatOpen,
+        // Evicted, or holding only rows that arrived since.
         needsTranscriptReload:
           rootChatOpen && tab !== undefined && tab.transcriptLoaded === false,
         transcriptStale: rootChatOpen && tab?.transcriptStale === true,
@@ -169,21 +187,26 @@ export function useSubagentTree(
     ) {
       return;
     }
+    // Only one load per root in flight; a later eviction reloads the next
+    // time the root needs it.
     const inFlight = inFlightTranscriptReloads.current;
     if (inFlight.has(reloadKey)) return;
     inFlight.add(reloadKey);
     const target = { projectId, worktreeId, chatId: rootChatId };
+    // The newest-page read skips a stale transcript; catch-up installs it.
     const read = projection.transcriptStale
       ? catchUpStaleChat(target, flushChatInterest)
       : loadChatTranscriptPage(target, false);
     void read
       .then(
         (): void => {
+          // A read can settle without installing a page; offer a retry
+          // rather than loading forever.
           const tab = useChatStore
             .getState()
-            .worktreeChats[`${projectId}/${worktreeId}`]?.tabs.find(
-              (candidate) => candidate.id === rootChatId,
-            );
+            .worktreeChats[
+              `${projectId}/${worktreeId}`
+            ]?.tabs.find((candidate) => candidate.id === rootChatId);
           if (tab?.transcriptLoaded === false) {
             setFailedReload({
               key: reloadKey,
@@ -211,6 +234,7 @@ export function useSubagentTree(
     worktreeId,
   ]);
 
+  // Where a paired root's computer serves its workflow runs (CAN-9433).
   const pairedWorkflowRuns =
     usePairedWorkflowRunReads(projectId ?? '') === 'served';
   useEffect(() => {
@@ -229,6 +253,8 @@ export function useSubagentTree(
     worktreeId,
   ]);
 
+  // A cloud root's cards keep their first state; the web core reads their
+  // delegates' current one while its scope serves it (CAN-7133).
   const liveReads = options.liveReads === true;
   const liveTarget = useMemo(
     () =>
@@ -259,6 +285,8 @@ export function useSubagentTree(
     updateSubagentTreeLiveSnapshots(scope, rootChatId, liveSnapshots);
   }, [enabled, liveSnapshots, rootChatId, scope]);
 
+  // Until an evicted root's rows are back, its tree is incomplete: report it
+  // loading so views keep their focus, or the failure so they can retry.
   const awaitingReload =
     enabled && reloadEvictedTranscript && projection.needsTranscriptReload;
   const reloadError =

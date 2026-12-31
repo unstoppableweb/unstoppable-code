@@ -40,6 +40,7 @@ function appendText(value: unknown, delta: string): string {
   return (typeof value === 'string' ? value : '') + delta;
 }
 
+/** App-server notifications that extend an item already started. */
 const CODEX_DELTA_METHODS: ReadonlySet<string> = new Set([
   'item/agentMessage/delta',
   'item/reasoning/summaryTextDelta',
@@ -69,14 +70,18 @@ interface ClaudeToolState {
   final: boolean;
 }
 
+/** Host-supplied projector from a Codex app-server thread item to the neutral JSONL shape. */
 export type CodexThreadItemProjector = (
   value: unknown,
 ) => Record<string, unknown> | null;
 
 export interface DelegationChildNormalizerOptions {
   readonly now?: () => number;
+  /** Spools for Codex command output; stream-backed runs only. */
   readonly spools?: DelegationCommandSpools;
+  /** Host-supplied Codex thread item projector; required for Codex events. */
   readonly projectCodexThreadItem?: CodexThreadItemProjector;
+  /** Latch required storage failures at their origin, before cleanup. */
   readonly onStorageFailure?: (error: unknown) => void;
   readonly onDiagnostic?: (diagnostic: {
     kind: 'closed-segment-events';
@@ -85,8 +90,10 @@ export interface DelegationChildNormalizerOptions {
   }) => void;
 }
 
+/** The end of one Codex turn, settled before the run continues. */
 export interface DelegationCodexTurnSettlement {
   readonly threadId: string;
+  /** Absent when the turn never reported an id; the thread's current turn is used. */
   readonly turnId?: string;
   readonly kind: 'completed' | 'interrupted' | 'failed';
 }
@@ -113,6 +120,22 @@ interface ItemCorrelation {
   readonly claudeBlockKeys: Set<string>;
 }
 
+/**
+ * Ownership/state table (all payloads are owned by this normalizer instance):
+ * - items: active -> final-in-flight -> removed on matching final acknowledgement.
+ * - builder: observed/published payload -> evicted final tombstone on that ack.
+ * - Claude blocks/tools and Codex native metadata: retained until matching ack.
+ * - Codex command output: seed until transfer, then spool only; the exact joined
+ *   output belongs to the final row until ack. No output is retained in native
+ *   command metadata, nor in a fulfilled shared finish promise.
+ * - correlations/native indexes: payload-free {row id, segment, final} tombstones
+ *   survive acknowledgement; reject duplicates/late events BEFORE native mutation.
+ * - patchMessages: retained until finish; O(message bytes) memory and O(message
+ *   blocks) work per patch is a deliberate phase-10a limitation.
+ * All remaining state is disposed with this run's normalizer. Codex runtime item
+ * retention until turn end is outside this ownership boundary.
+ */
+/** Converts native runner events into canonical child-row admissions. */
 export class DelegationChildNormalizer {
   private readonly builder: DelegationChildRowBuilder;
   private readonly items = new Map<string, DelegationLogicalItem>();
@@ -135,6 +158,7 @@ export class DelegationChildNormalizer {
   private readonly codexSegments = new Map<string, CodexSegment>();
   private readonly commandOutputs = new Map<string, CommandOutput>();
   private unidentifiedTurn = 0;
+  // A single awaited lane also serializes operations for every individual item.
   private codexLane: Promise<void> = Promise.resolve();
   private finishPromise?: Promise<readonly DelegationTranscriptChange[]>;
   private closePromise?: Promise<void>;
@@ -149,14 +173,17 @@ export class DelegationChildNormalizer {
     this.builder = new DelegationChildRowBuilder(agentBlockId);
   }
 
+  /** Consume one Claude SDK event. */
   claude(value: unknown): Promise<readonly DelegationTranscriptChange[]> {
     return Promise.resolve(this.finishPromise ? [] : this.claudeEvent(value));
   }
 
+  /** Consume one Codex app-server event. */
   codex(event: {
     method: string;
     params: Record<string, unknown>;
   }): Promise<readonly DelegationTranscriptChange[]> {
+    // Late provider events after the run closed this normalizer are inert.
     if (this.closePromise) return Promise.resolve([]);
     if (!this.options.projectCodexThreadItem)
       return Promise.reject(
@@ -167,10 +194,12 @@ export class DelegationChildNormalizer {
     return this.enqueue(() => this.codexEvent(event));
   }
 
+  /** Consume Cursor, Copilot, or OpenCode provider-neutral patch events. */
   patch(value: unknown): Promise<readonly DelegationTranscriptChange[]> {
     return Promise.resolve(this.finishPromise ? [] : this.patchEvent(value));
   }
 
+  /** Finalize every unfinished logical item before the runner settles. */
   finish(): Promise<readonly DelegationTranscriptChange[]> {
     if (this.finishPromise) return this.finishPromise;
     if (this.finished) return Promise.resolve([]);
@@ -183,6 +212,7 @@ export class DelegationChildNormalizer {
       return changes;
     });
     this.finishPromise = pending;
+    // Retain only while in flight, not the fulfilled promise's final bodies.
     void pending.then(
       () => {
         this.finishPromise = undefined;
@@ -194,6 +224,7 @@ export class DelegationChildNormalizer {
     return pending;
   }
 
+  /** Close one Codex turn's open items before the run continues. */
   settleTurn(
     settlement: DelegationCodexTurnSettlement,
   ): Promise<readonly DelegationTranscriptChange[]> {
@@ -201,6 +232,7 @@ export class DelegationChildNormalizer {
     return this.enqueue(() => this.settleCodexTurn(settlement));
   }
 
+  /** Drain operations, then close the owner even after an ingestion failure. */
   close(): Promise<void> {
     this.closePromise ??= this.codexLane.then(async () => {
       try {
@@ -244,6 +276,7 @@ export class DelegationChildNormalizer {
     }
   }
 
+  /** Record that these changes were durably admitted. */
   acknowledge(changes: readonly DelegationTranscriptChange[]): void {
     for (const { row } of changes) {
       if (!row.final) continue;
@@ -283,6 +316,11 @@ export class DelegationChildNormalizer {
     return value;
   }
 
+  /**
+   * One native item's identity in its segment. Its row id adds the card's
+   * block id, and the transcript registry admits ids up to its limit, so a
+   * longer identity (Copilot's nested message and tool ids) is hashed, stably.
+   */
   private scopedId(segment: string, nativeId: string): string {
     const id = `${segment}::${nativeId}`;
     return this.agentBlockId.length + 1 + id.length <=
@@ -295,6 +333,7 @@ export class DelegationChildNormalizer {
     const now = this.now();
     const all = now - this.lastTakeAll >= 250;
     const rows = this.builder.take(all ? 'all' : 'final');
+    // Empty lifecycle events must not consume the first observation's window.
     if (all && this.correlations.size > 0) this.lastTakeAll = now;
     return this.changesFromRows(rows);
   }
@@ -406,6 +445,10 @@ export class DelegationChildNormalizer {
               string(delta.thinking) ?? '',
             ),
           };
+        // A tool's input is not shown while it streams: a partial input can
+        // end mid-credential, where masking cannot recognise it. The completed
+        // `assistant` event carries the whole, masked input (CAN-9834), as in
+        // the main chat's reducer.
         if (delta.type !== 'input_json_delta') this.updateClaudeBlock(state);
       }
     }
@@ -509,6 +552,7 @@ export class DelegationChildNormalizer {
     return this.publish();
   }
 
+  /** The tool of an unfinished Claude call this run made. */
   private claudeToolName(toolId: string): string | undefined {
     const correlation = this.claudeToolIndex.get(toolId);
     const use = correlation
@@ -612,6 +656,7 @@ export class DelegationChildNormalizer {
     const incoming = record(params.item);
     const nativeItemId = string(incoming?.id) ?? string(params.itemId);
     if (segmentState?.closed) {
+      // Thread-level events (status, usage) legitimately follow a turn's end.
       if (nativeItemId) segmentState.drops += 1;
       return [];
     }
@@ -693,6 +738,7 @@ export class DelegationChildNormalizer {
           }
           output.seed = incoming.aggregatedOutput;
         }
+        // Native metadata must never retain the seed or accumulated deltas.
         const { aggregatedOutput: ignored, ...metadata } = incoming;
         void ignored;
         this.codexItems.set(itemKey, metadata);
@@ -750,6 +796,7 @@ export class DelegationChildNormalizer {
       text = await this.storage(() => spool.read());
       await this.storage(() => spool.discard());
     }
+    // The exact materialized output now belongs only to the final row.
     this.commandOutputs.delete(key);
     return text;
   }
@@ -861,12 +908,14 @@ export class DelegationChildNormalizer {
     return this.publish();
   }
 
+  /** Project an unfinished Codex item's buffered state as its interrupted end. */
   private interruptedCodexItem(
     id: string,
   ): Pick<DelegationLogicalItem, 'role' | 'blocks'> | undefined {
     const key = this.codexItemKeys.get(id);
     const native = key ? this.codexItems.get(key) : undefined;
     if (!native) return undefined;
+    // A command still running when the stream ended did not succeed.
     const projected = this.requireCodexProjector()(
       native.status === 'inProgress' ? { ...native, status: 'failed' } : native,
     );

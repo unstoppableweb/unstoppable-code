@@ -27,6 +27,7 @@ export async function runDesktopAntigravityPipelinePrompt(
     projectId: request.projectId ?? 'pipeline',
     worktreeId: request.executionId,
     chatId: sessionKey,
+    // A pipeline step: its step port decides it (CAN-10162 C4).
     chatTurn: false,
     provider: 'antigravity',
     workspaceRoot: request.cwd,
@@ -66,6 +67,11 @@ export async function runDesktopAntigravityPipelinePrompt(
         }),
       prepareCapabilities: async (input) => {
         const projectId = request.projectId ?? 'pipeline';
+        // Auth before inference: a selected dependency already known to be
+        // signed out refuses the step before Google is asked anything. The
+        // step runs only its own selections, never global defaults.
+        // The cached check covers MCP dependencies only, so a step that
+        // loads no MCP servers skips it.
         if (request.permissionPreset === 'dangerous_all')
           await assertTurnAuthDependencies({
             target: {
@@ -97,6 +103,8 @@ export async function runDesktopAntigravityPipelinePrompt(
           stopTurn: input.stopTurn,
           ownsSessionResources: input.ownsResources,
           toolCallAllowed: input.toolCallAllowed,
+          // Only a dangerous_all step can call a selected MCP tool; other
+          // presets keep their skills and commands and load no servers.
           includeMcp: request.permissionPreset === 'dangerous_all',
           skipUnsupportedMcp: false,
         });
@@ -121,6 +129,8 @@ export async function runDesktopAntigravityPipelinePrompt(
                 childInheritance: 'none',
               },
               signal,
+              // Slow starts and token refreshes get longer than a chat turn
+              // gives evidence; the step's deadline still bounds the wait.
               budgetMs: 30_000,
             }),
           close: () => extensions.close(),
@@ -130,6 +140,9 @@ export async function runDesktopAntigravityPipelinePrompt(
         approval.invalidatePending?.();
         approval.dispose();
       },
+      // main.log is bundled into feedback diagnostics unredacted, and the
+      // original can hold local paths or record contents, so only the closed
+      // code and an allowlisted errno are logged (CAN-7117).
       onLocalDiagnostic: ({ code, cause }) =>
         logMainProcessWarn(
           `[antigravity-pipeline] selected capabilities check failed: ${code} (${allowlistedErrnoOrOther(cause)})`,

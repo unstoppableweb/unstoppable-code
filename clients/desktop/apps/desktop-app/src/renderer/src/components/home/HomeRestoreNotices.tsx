@@ -31,6 +31,7 @@ function listOf(names: readonly string[]): string {
   return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1] ?? ''}`;
 }
 
+/** A cloud task's title as the sidebar lists it, or null when it isn't. */
 function useTaskTitle(destination: HomeCloudDestination): string | null {
   return useStore(cloudCoworkStore, (state) => {
     if (!isWebCoreScope(destination.projectId)) return null;
@@ -59,12 +60,14 @@ function CopyButton({ text }: { readonly text: string }): JSX.Element {
   );
 }
 
+/** One message an earlier run sent, as New task shows it (CAN-6798). */
 function OutboxCardNotice({
   card,
 }: {
   readonly card: HomeOutboxCard;
 }): JSX.Element | null {
   const { entry, state } = card;
+  // Closing the checking notice hides it until the check settles.
   const [checkingHidden, setCheckingHidden] = useState(false);
   if (state !== 'checking' && checkingHidden) setCheckingHidden(false);
   const title = useTaskTitle(entry.destination);
@@ -84,8 +87,10 @@ function OutboxCardNotice({
     title === null ? (
       'its task'
     ) : (
+      // A task's title is user-authored: replay masks it.
       <span className={POSTHOG_REPLAY_MASK_CLASS}>{title}</span>
     );
+  // The message itself is the person's own: replay never records it.
   const quoted = (
     <span
       className={`${POSTHOG_REPLAY_BLOCK_CLASS} line-clamp-2 block`}
@@ -99,6 +104,8 @@ function OutboxCardNotice({
 
   switch (state) {
     case 'sending':
+      // Read-only: the message has left New task, whose editor is free for a
+      // new draft.
       return (
         <Notice
           data-testid={testId}
@@ -199,6 +206,7 @@ function OutboxCardNotice({
         </Notice>
       );
     case 'missing': {
+      // Its files' bytes weren't kept: sent again, it would go without them.
       const filesLost = fileNames.length > 0;
       return (
         <Notice
@@ -236,6 +244,8 @@ function OutboxCardNotice({
             <>
               It was on its way to {taskName} when the app closed and hasn't
               arrived yet.{' '}
+              {/* Where the cloud can't stop the earlier send, it says so before
+                  the person sends it again (CAN-6856). */}
               {mayDuplicate
                 ? 'Sending it again could deliver it twice.'
                 : 'Sending it again stops the earlier one first, so it arrives once.'}
@@ -245,6 +255,7 @@ function OutboxCardNotice({
             <>
               {' '}
               Its files,{' '}
+              {/* File names are the person's own: replay masks them. */}
               <span className={POSTHOG_REPLAY_MASK_CLASS}>
                 {listOf(fileNames)}
               </span>
@@ -257,6 +268,12 @@ function OutboxCardNotice({
   }
 }
 
+/**
+ * What New task says about what a reload or quit left (CAN-6798): files a
+ * restored draft held, to attach again, and each message an earlier run
+ * sent.
+ */
+/** A draft an earlier run left for another project, kept apart (CAN-6798). */
 function KeptDraftNotice({
   draft,
 }: {
@@ -292,6 +309,7 @@ function KeptDraftNotice({
         </>
       }
     >
+      {/* The draft itself is the person's own: replay never records it. */}
       <span
         className={`${POSTHOG_REPLAY_BLOCK_CLASS} line-clamp-2 block`}
         data-testid="home-kept-draft-text"
@@ -328,7 +346,7 @@ export function HomeRestoreNotices(): JSX.Element | null {
           }
           dismissLabel="Dismiss"
         >
-          Attach{' '}
+          Attach {/* File names are the person's own: replay masks them. */}
           <span className={POSTHOG_REPLAY_MASK_CLASS}>
             {listOf(notice.fileNames)}
           </span>{' '}

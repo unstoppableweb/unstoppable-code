@@ -8,16 +8,16 @@ import {
 } from '../shared-messaging';
 import { CoreChatCommandReceiptSchema } from './commands-messaging';
 
-export * from './undelivered-inputs';
-
 const IdentifierSchema = z.string().min(1).max(512);
 
+/** A keyed instruction is retried never, under its key, or after a refresh. */
 const KeyedRetrySchema = z.discriminatedUnion('kind', [
   CanopyRetryDirectiveSchema.options[0],
   CanopyRetryDirectiveSchema.options[2],
   CanopyRetryDirectiveSchema.options[3],
 ]);
 
+/** The row actions a delivery row answers to, as the chat command names them. */
 export const CORE_CHAT_INPUT_DELIVERY_ACTIONS = [
   'dismiss',
   'cancel',
@@ -44,12 +44,17 @@ export const CoreChatInputDeliveryActionParamsSchema = z.strictObject({
     .string()
     .max(512 * 1024)
     .optional(),
+  /** A controller's edit session (CAN-8815), sent with its draft, Save and Close. */
   editToken: z.uuid().optional(),
   _meta: CanopyRequestMetadataSchema.extend({
     idempotencyKey: IdentifierSchema,
   }),
 });
 
+/**
+ * `core.chat.inputDelivery.action` (CAN-9077), served by the desktop
+ * dispatcher only: Electron main's delivery coordinator owns the rows.
+ */
 export const CORE_CHAT_INPUT_DELIVERY_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.chat.inputDelivery.action': defineCanopyInstruction({

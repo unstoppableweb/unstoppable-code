@@ -20,6 +20,7 @@ export interface WorkflowDesignerDrillInProps {
   readonly rail: ReactNode;
 }
 
+/** The bar alone handles Escape; the rail and details own their events. */
 export function WorkflowDesignerDrillIn({
   workflowName,
   onBack,
@@ -93,19 +94,21 @@ export function WorkflowDesignerDrillIn({
           data-testid="workflow-designer-drill-in-trail"
           className="flex min-w-0 flex-wrap items-center gap-1"
         >
-          {trail.map((row, index): JSX.Element => (
-            <span
-              key={row.id}
-              className="inline-flex min-w-0 items-center gap-1"
-            >
-              {index > 0 ? (
-                <ChevronRightIcon size="sm" aria-hidden="true" />
-              ) : null}
-              <span className={`break-words ${REPLAY_BLOCK_CLASS}`}>
-                {row.label}
+          {trail.map(
+            (row, index): JSX.Element => (
+              <span
+                key={row.id}
+                className="inline-flex min-w-0 items-center gap-1"
+              >
+                {index > 0 ? (
+                  <ChevronRightIcon size="sm" aria-hidden="true" />
+                ) : null}
+                <span className={`break-words ${REPLAY_BLOCK_CLASS}`}>
+                  {row.label}
+                </span>
               </span>
-            </span>
-          ))}
+            ),
+          )}
         </div>
       ) : null}
     </Surface>

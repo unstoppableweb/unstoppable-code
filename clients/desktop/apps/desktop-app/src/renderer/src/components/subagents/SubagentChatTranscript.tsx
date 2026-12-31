@@ -26,6 +26,7 @@ interface SubagentChatTranscriptProps {
   readonly receivingContext?: AgentSentReceivingContext;
 }
 
+/** Renders the host-built transcript with the shared subagent chat bubbles. */
 export const SubagentChatTranscript = memo(function SubagentChatTranscript({
   items,
   originChatTabId,
@@ -52,6 +53,10 @@ export const SubagentChatTranscript = memo(function SubagentChatTranscript({
     ),
     [originChatTabId, streaming],
   );
+  // The task and message bubbles render with the shared Markdown, so their
+  // images get the chat's own rule: never a network path, a paired
+  // computer's only over HTTPS or inline (CAN-9485), and no remote image,
+  // paired or not, in a local-only build.
   const target = useContext(ChatMarkdownFileTargetContext);
   const paired = target !== null && isPairedComputerId(target.projectId);
   const remoteImages = useRemoteImagesAllowed();

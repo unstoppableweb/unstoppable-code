@@ -38,6 +38,13 @@ import { Heading } from '../primitives/Heading';
 import { EmptyStateText } from '../primitives/StatusBlocks';
 import { Divider } from '../primitives/Surface';
 
+/**
+ * Sectioned discovery grid for the capability marketplace.
+ *
+ * Rows use CustomizeInstalledRow, including expanded category results.
+ * The section contract and
+ * its collapsing helpers live in `./pluginsDiscoverySections`.
+ */
 export type {
   PluginsDiscoverySection,
   PluginsDiscoverySectionId,
@@ -45,29 +52,75 @@ export type {
 
 export interface PluginsDiscoveryListProps {
   sections: PluginsDiscoverySection[];
+  /** Category groups nested beneath an existing Browse section heading. */
   nested?: boolean;
+  /** Customize supplies its bound row actions while retaining discovery grouping. */
   renderEntry?: (entry: UnifiedPluginEntry) => ReactNode;
+  /** Entry whose detail surface is currently open, if any. */
   selectedEntryId: string | null;
   onSelectEntry: (entry: UnifiedPluginEntry) => void;
+  /**
+   * Starts the entry's add flow without opening its detail surface first.
+   * Omitted by hosts that have no add flow of their own (the public web
+   * Marketplace, where installing happens on the share page), in which case
+   * `available` cards render no Add button rather than one that merely
+   * navigates.
+   */
   onAddEntry?: (entry: UnifiedPluginEntry) => void;
+  /**
+   * Share state per entry id, supplied by a host with sharing capability.
+   * An entry with a state shows Share: enabled, or disabled with its reason.
+   * An entry without one shows no Share. Omit the map (or `onShareEntry`)
+   * on hosts that cannot share.
+   */
   entryShareStates?: MarketplaceEntryShareStates;
+  /** Opens the share flow for an entry whose state is `shareable`. */
   onShareEntry?: (entry: UnifiedPluginEntry) => void;
+  /**
+   * Handles the card menu's "Connect" item, offered only for `needs-auth`
+   * entries. Omitted by hosts that have no auth flow to route into.
+   */
   onConnectEntry?: (entry: UnifiedPluginEntry) => void;
+  /**
+   * Opens another entry's detail by id, for the requirement chips a plugin
+   * that needs several integrations carries (REG-3033). Omitted by hosts
+   * without in-place navigation, in which case the chips are plain labels.
+   */
   onOpenEntryId?: (entryId: string) => void;
+  /** Rendered when every section is empty. */
   emptyMessage: string;
+  /** Host-specific logo adapter; defaults to the browser-safe shared renderer. */
   McpServerLogoComponent?: ComponentType<McpServerLogoProps>;
   hrefForEntry?: (entry: UnifiedPluginEntry) => string | undefined;
+  /**
+   * Installed status per entry (CAN-4255). Installed cards with a state show
+   * the status picker; rows without one show none. Memoize it: the grid
+   * re-renders on every keystroke.
+   */
   entryStatus?: PluginsEntryStatusBinding;
 }
 
 export interface PluginsEntryStatusBinding {
   readonly states: InstalledEntryStatusStates;
   readonly pendingKeys: ReadonlySet<string>;
+  /** Omit to show each status read-only. */
   readonly onSetStatus?: InstalledItemSetStatus;
   readonly onError?: (message: string) => void;
+  /** Omit to leave the Customize row menu without a removal item. */
   readonly onUninstall?: InstalledItemUninstall;
+  /** Called after a confirmed removal so the host can refresh its inventory. */
   readonly onUninstalled?: (entry: UnifiedPluginEntry) => void;
+  /**
+   * Identifies the machine and project removal acts on. A pending row
+   * confirmation closes when it changes, so it never confirms a target
+   * against another desktop. Omit when the scope cannot change.
+   */
   readonly removalScope?: string;
+  /**
+   * Dispatch authority for status outcomes and Retry. Hosts that can withdraw
+   * and regain authority should supply a fresh identity, not a reused key.
+   * Omit when the scope cannot change.
+   */
   readonly statusScope?: string | object;
 }
 
@@ -86,6 +139,11 @@ interface PluginsEntryCardProps {
   entryStatus?: PluginsEntryStatusBinding;
 }
 
+/**
+ * One discovery card. Memoized because the grid re-renders on every keystroke;
+ * with a stable `onSelect` identity only the cards whose own props changed
+ * re-render.
+ */
 const PluginsEntryCard = memo(function PluginsEntryCard({
   entry,
   selected,
@@ -174,6 +232,8 @@ const PluginsEntryCard = memo(function PluginsEntryCard({
   );
 });
 
+// A stable bound renderer keeps menus and callbacks intact while search changes
+// group membership, without rebuilding the surviving rows.
 const BoundEntry = memo(function BoundEntry({
   entry,
   renderEntry,
@@ -183,6 +243,10 @@ const BoundEntry = memo(function BoundEntry({
 }): ReactNode {
   return renderEntry(entry);
 });
+
+// ---------------------------------------------------------------------------
+// Section
+// ---------------------------------------------------------------------------
 
 interface PluginsDiscoverySectionViewProps {
   nested: boolean;
@@ -255,10 +319,14 @@ function PluginsDiscoverySectionView({
   return (
     <section
       data-testid={`plugins-section-${section.id}`}
+      // Cards this section currently contributes.
       data-row-count={entries.length}
       data-collapsed-count={collapsedCount}
       data-virtualized="false"
     >
+      {/* Heading + hairline, per the reference: the rule spans the column and
+          separates bands without boxing them, so the cards read as content on
+          the page rather than rows in a table. */}
       {section.title !== '' &&
         (nested ? (
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
@@ -331,6 +399,10 @@ function PluginsDiscoverySectionView({
     </section>
   );
 }
+
+// ---------------------------------------------------------------------------
+// List
+// ---------------------------------------------------------------------------
 
 export function PluginsDiscoveryList({
   nested = false,

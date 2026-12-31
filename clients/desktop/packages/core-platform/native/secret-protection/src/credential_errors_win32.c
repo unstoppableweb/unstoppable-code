@@ -1,3 +1,4 @@
+/* Test-only native outcome table, never loaded or staged by product. */
 #include "credential_context_win32.h"
 #include <string.h>
 #include <sddl.h>
@@ -20,6 +21,7 @@ int main(void) {
   size_t i;
   for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
     if (strcmp(credential_error(cases[i].error), cases[i].expected)) return 1;
+  /* Actual thread impersonation must refuse before any credential mutation. */
   if (!ImpersonateSelf(SecurityImpersonation)) return 2;
   if (strcmp(credential_context(L"S-1-5-18"), "unsupported_session")) {
     RevertToSelf(); return 3;

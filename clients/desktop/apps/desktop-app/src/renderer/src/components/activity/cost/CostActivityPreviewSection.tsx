@@ -12,6 +12,7 @@ export interface CostActivityPreviewSectionProps {
   readonly expandedCard?: boolean;
 }
 
+/** Lazy desktop mount for the shared cost Activity preview. */
 export function CostActivityPreviewSection({
   scope,
   store,

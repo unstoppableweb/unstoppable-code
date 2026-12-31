@@ -1,6 +1,7 @@
 import type { TrackedPlanData } from '@canopy/desktop-shared/types';
 import type { ExecutionSummary } from '@canopy/execution-engine/types/pipeline';
 
+/** Persisted links plus live plan references, scoped and deduplicated. */
 export function planLinkedExecutionIds(
   plan: Pick<
     TrackedPlanData,

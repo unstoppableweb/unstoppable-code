@@ -3,6 +3,7 @@ import { useCanopyClient } from '@canopy/app-state';
 import { Button, Surface } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
+/** Presence checks are metadata-only, but an import can add many projects. */
 const MAX_PRESENCE_CHECKS = 10;
 
 export interface ImportedWorkspace {
@@ -12,9 +13,15 @@ export interface ImportedWorkspace {
 
 interface ImportedCursorRulesOfferProps {
   readonly workspaces: readonly ImportedWorkspace[];
+  /** Opens the Cursor rules review for one just-imported workspace. */
   readonly onReview: (workspaceId: string) => void;
 }
 
+/**
+ * Import results offer to review Cursor rules (CAN-2053) for each
+ * just-imported project whose repository root hints at them. The hint never
+ * reads rule contents; every offer carries its explicit workspace id.
+ */
 export function ImportedCursorRulesOffer({
   workspaces,
   onReview,
@@ -41,6 +48,7 @@ export function ImportedCursorRulesOffer({
     return (): void => {
       active = false;
     };
+    // `key` stands in for the workspace list's identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, key]);
 

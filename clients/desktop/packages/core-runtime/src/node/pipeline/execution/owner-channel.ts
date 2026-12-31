@@ -1,29 +1,37 @@
 import {
   PipelineHostRequestBroker,
   createWorkerPipelineHostRequestHandlers,
-  type PipelineHostSubscription,
   type WorkerPipelineHostRequestHandlers,
 } from './host-requests';
 
-type OwnerAdmission = (
-  candidate: PipelineHostSubscription,
-  install: () => () => void,
-  obsolete: () => boolean,
-) => Promise<() => void>;
-
+/**
+ * The daemon's host request channel (CAN-5771): one broker that announces
+ * withdrawals, served to at most one owner subscription at a time.
+ */
 export interface PipelineOwnerChannel {
   readonly broker: PipelineHostRequestBroker;
   readonly handlers: WorkerPipelineHostRequestHandlers;
-  guardOwnerAdmission(guard: OwnerAdmission): () => void;
+  /** Whether an owner subscription is open now. */
   ownerSubscribed(): boolean;
+  /** Called on every change of `ownerSubscribed()`; returns its removal. */
   onOwnerChange(listener: (subscribed: boolean) => void): () => void;
+  /**
+   * Called synchronously whenever an owner subscription ends, including when
+   * another replaces it, before a later subscription receives the pending
+   * requests (CAN-6996); returns its removal. `replaced` is true when a new
+   * subscription takes over in the same turn, which `onOwnerChange` never
+   * reports since `ownerSubscribed()` stays true.
+   */
   onOwnerEpochEnd(listener: (replaced: boolean) => void): () => void;
+  /**
+   * The client instances the current owner declared it registers keyed
+   * writes for (CAN-7524), fixed when it subscribed; undefined when no
+   * owner is subscribed or it declared none.
+   */
   ownerWriterClients(): readonly string[] | undefined;
-  ownerProcessId(): number | undefined;
 }
 
 interface OwnerSubscription {
-  readonly processId?: number;
   readonly writerClients?: readonly string[];
   end(): void;
   unsubscribe(): void;
@@ -35,10 +43,8 @@ export function createPipelineOwnerChannel(): PipelineOwnerChannel {
   const epochListeners = new Set<(replaced: boolean) => void>();
   let current: OwnerSubscription | null = null;
   let announced = false;
-  let admission: OwnerAdmission | undefined;
-  let requested = 0;
-  let installed = 0;
 
+  /** Tells listeners when `ownerSubscribed()` changed since they last heard. */
   const sync = (): void => {
     const subscribed = current !== null;
     if (subscribed === announced) return;
@@ -46,7 +52,9 @@ export function createPipelineOwnerChannel(): PipelineOwnerChannel {
     for (const listener of Array.from(listeners)) {
       try {
         listener(subscribed);
-      } catch {}
+      } catch {
+        // A listener's failure never reaches the channel or the owner.
+      }
     }
   };
 
@@ -54,10 +62,13 @@ export function createPipelineOwnerChannel(): PipelineOwnerChannel {
     for (const listener of Array.from(epochListeners)) {
       try {
         listener(replaced);
-      } catch {}
+      } catch {
+        // A listener's failure never reaches the channel or the owner.
+      }
     }
   };
 
+  /** Ends `subscription`; when it is the current one, the owner is gone. */
   const release = (subscription: OwnerSubscription): void => {
     subscription.unsubscribe();
     if (current !== subscription) return;
@@ -74,68 +85,43 @@ export function createPipelineOwnerChannel(): PipelineOwnerChannel {
       streams: {
         'worker.pipeline.hostRequests': (
           params,
-          context,
+          _context,
           sink,
         ): Promise<() => void> => {
-          const guard = admission;
-          const ordinal = ++requested;
-          const obsolete = (): boolean =>
-            context.signal.aborted || ordinal < installed;
-          const install = (): (() => void) => {
-            if (guard) context.signal.throwIfAborted();
-            if (ordinal < installed) {
-              sink.end('completed');
-              return () => undefined;
-            }
-            installed = ordinal;
-            const replaced = current;
-            if (replaced) {
-              current = null;
-              replaced.end();
-              replaced.unsubscribe();
-              epochEnded(true);
-            }
-            let stop: (() => void) | null = null;
-            let stopped = false;
-            const subscription: OwnerSubscription = {
-              ...(params.processId !== undefined && {
-                processId: params.processId,
-              }),
-              ...(params.writerClients && {
-                writerClients: Object.freeze([...params.writerClients]),
-              }),
-              end: () => sink.end('completed'),
-              unsubscribe: () => {
-                stopped = true;
-                stop?.();
-              },
-            };
-            current = subscription;
-            stop = broker.subscribe(
-              (item) => {
-                if (sink.emit(item) === null) release(subscription);
-              },
-              params.serves ? { serves: params.serves } : {},
-            );
-            if (stopped) stop();
-            sync();
-            return () => release(subscription);
+          const replaced = current;
+          if (replaced) {
+            current = null;
+            replaced.end();
+            replaced.unsubscribe();
+            epochEnded(true);
+          }
+          let stop: (() => void) | null = null;
+          let stopped = false;
+          const subscription: OwnerSubscription = {
+            ...(params.writerClients && {
+              writerClients: Object.freeze([...params.writerClients]),
+            }),
+            end: () => sink.end('completed'),
+            unsubscribe: () => {
+              stopped = true;
+              stop?.();
+            },
           };
-          return guard
-            ? guard(params, install, obsolete)
-            : Promise.resolve(install());
+          current = subscription;
+          stop = broker.subscribe(
+            (item) => {
+              if (sink.emit(item) === null) release(subscription);
+            },
+            params.serves ? { serves: params.serves } : {},
+          );
+          if (stopped) stop();
+          sync();
+          return Promise.resolve(() => release(subscription));
         },
       },
     },
-    guardOwnerAdmission(guard) {
-      admission = guard;
-      return () => {
-        if (admission === guard) admission = undefined;
-      };
-    },
     ownerSubscribed: () => current !== null,
     ownerWriterClients: () => current?.writerClients,
-    ownerProcessId: () => current?.processId,
     onOwnerChange(listener) {
       listeners.add(listener);
       return () => {

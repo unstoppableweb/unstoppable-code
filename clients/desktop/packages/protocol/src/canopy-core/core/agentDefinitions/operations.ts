@@ -19,10 +19,6 @@ import {
   MAX_SHARED_AGENT_INSTRUCTIONS_BYTES,
 } from '../../../agents';
 import { SelectionRefOwnerSchema } from '../../../plugins/selection-ref-owner';
-import {
-  CORE_AGENT_SHARING_ERROR_CODES,
-  CoreAgentCheckedContextSchema,
-} from '../agentSharing/operations';
 
 export const CORE_AGENT_DEFINITIONS_GRANTS = {
   read: 'core.agentDefinitions.read',
@@ -391,62 +387,6 @@ export type CoreAgentDefinitionsGetResult = z.output<
   typeof CoreAgentDefinitionsGetResultSchema
 >;
 
-export const CoreAgentDefinitionsAccessListParamsSchema = z.strictObject({});
-export type CoreAgentDefinitionsAccessListParams = z.output<
-  typeof CoreAgentDefinitionsAccessListParamsSchema
->;
-
-export const CoreAgentDefinitionsAccessListResultSchema = z.strictObject({
-  checkedFor: CoreAgentCheckedContextSchema,
-  allowed: z
-    .array(
-      z.strictObject({
-        agent: CoreAgentDefinitionSchema,
-        remoteId: shortText.nullable(),
-      }),
-    )
-    .max(MAX_LIST_ITEMS),
-  denied: z
-    .array(
-      z.strictObject({
-        agentId: id,
-        remoteId: shortText.nullable(),
-        reason: shortText.nullable(),
-      }),
-    )
-    .max(MAX_LIST_ITEMS),
-  unchecked: z.array(id).max(MAX_LIST_ITEMS),
-});
-export type CoreAgentDefinitionsAccessListResult = z.output<
-  typeof CoreAgentDefinitionsAccessListResultSchema
->;
-
-export const CoreAgentDefinitionsAccessGetParamsSchema = z.strictObject({
-  id: shortText,
-  projectId: shortText.optional(),
-  recordMissingReceipt: z.boolean().optional(),
-});
-export type CoreAgentDefinitionsAccessGetParams = z.output<
-  typeof CoreAgentDefinitionsAccessGetParamsSchema
->;
-
-export const CoreAgentDefinitionsAccessGetResultSchema = z.strictObject({
-  checkedFor: CoreAgentCheckedContextSchema,
-  agent: CoreAgentDefinitionSchema.nullable(),
-});
-export type CoreAgentDefinitionsAccessGetResult = z.output<
-  typeof CoreAgentDefinitionsAccessGetResultSchema
->;
-
-export const CoreAgentDefinitionsAccessDenialSchema = z.strictObject({
-  access: z.literal('denied'),
-  remoteId: shortText.nullable(),
-  reason: shortText.nullable(),
-});
-export type CoreAgentDefinitionsAccessDenial = z.output<
-  typeof CoreAgentDefinitionsAccessDenialSchema
->;
-
 export const CoreAgentDefinitionsSaveParamsSchema = z.strictObject({
   id: shortText.optional(),
   name: z.string().max(1_024),
@@ -640,12 +580,6 @@ export const CoreAgentDefinitionsErrorSchema = inherentOperationErrorSchema(
   CORE_AGENT_DEFINITIONS_ERROR_CODES,
 );
 
-export const CoreAgentDefinitionsAccessErrorSchema =
-  inherentOperationErrorSchema([
-    ...CORE_AGENT_DEFINITIONS_ERROR_CODES,
-    ...CORE_AGENT_SHARING_ERROR_CODES,
-  ]);
-
 export const CoreAgentDefinitionsWriteErrorSchema =
   CanopyErrorPayloadSchema.extend({
     code: z.enum(CORE_AGENT_DEFINITIONS_ERROR_CODES).optional(),
@@ -713,22 +647,6 @@ export const CORE_AGENT_DEFINITIONS_QUERY_DEFINITIONS =
 
 export const CORE_AGENT_DEFINITIONS_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
-    'core.agentDefinitions.access.list': defineCanopyInstruction({
-      ...BASE,
-      idempotency: 'inherent',
-      requiredGrants: [CORE_AGENT_DEFINITIONS_GRANTS.read],
-      params: CoreAgentDefinitionsAccessListParamsSchema,
-      result: CoreAgentDefinitionsAccessListResultSchema,
-      error: CoreAgentDefinitionsAccessErrorSchema,
-    }),
-    'core.agentDefinitions.access.get': defineCanopyInstruction({
-      ...BASE,
-      idempotency: 'inherent',
-      requiredGrants: [CORE_AGENT_DEFINITIONS_GRANTS.read],
-      params: CoreAgentDefinitionsAccessGetParamsSchema,
-      result: CoreAgentDefinitionsAccessGetResultSchema,
-      error: CoreAgentDefinitionsAccessErrorSchema,
-    }),
     'core.agentDefinitions.save': defineCanopyInstruction({
       ...BASE,
       idempotency: 'none',
@@ -777,6 +695,7 @@ export const CORE_AGENT_DEFINITIONS_STREAM_DEFINITIONS =
     }),
   });
 
+/** The parts of a zod v4 schema {@link projectOntoSchema} traverses. */
 interface ProjectableSchema {
   readonly _zod: {
     readonly def: {
@@ -859,6 +778,11 @@ export type CoreAgentDefinitionsInstructionResult<
   (typeof CORE_AGENT_DEFINITIONS_INSTRUCTION_DEFINITIONS)[K]['result']
 >;
 
+/**
+ * Keeps only the keys a `core.agentDefinitions.*` params schema declares,
+ * recursively, so cloud/renderer payloads with extra fields stay compatible
+ * with strict protocol schemas while keeping all bounds enforced.
+ */
 export function projectCoreAgentDefinitionsParams<Params>(
   operation:
     | CoreAgentDefinitionsQueryName

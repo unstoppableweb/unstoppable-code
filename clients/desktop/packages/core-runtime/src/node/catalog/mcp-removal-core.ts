@@ -1,15 +1,10 @@
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import {
-  MCP_REMOVAL_GRANT,
-  mcpRemovalSavesHeldDetails,
-  type CanopyCallerDescriptor,
-} from '@canopy/protocol/canopy-core';
+import { MCP_REMOVAL_GRANT } from '@canopy/protocol/canopy-core';
 import type {
   ForceMcpRemovalRequest,
   ForceMcpRemovalResult,
   McpRemovalCandidatesResult,
-  McpRemovalSavesHeldCause,
   McpRemovalSourceIdentity,
 } from '@canopy/protocol/mcp-removal';
 import type { PreferencesData } from '@canopy/protocol/preferences';
@@ -32,7 +27,13 @@ const MAX_CANDIDATES = 256;
 const MAX_INSPECTIONS = 64;
 const INSPECTION_TTL_MS = 10 * 60 * 1000;
 
+/** The daemon's own preference document port, as its other modules use it. */
 export interface DaemonMcpRemovalPreferences {
+  /**
+   * The stored document with its authority; reads never ask the write latch.
+   * `unreadable` serves defaults or a last-good copy, which can't establish
+   * whether this server has a pending uninstall.
+   */
   read(): Promise<{
     readonly authority: 'ok' | 'absent' | 'unreadable';
     readonly preferences: Pick<
@@ -40,17 +41,20 @@ export interface DaemonMcpRemovalPreferences {
       'pendingInstalledItemUninstalls'
     >;
   }>;
+  /**
+   * Throws the document's typed refusal unless it admits a client's save.
+   * Once it admits one, it keeps admitting them.
+   */
   admitWrite(): void;
   update(updater: PreferencesUpdater<PreferencesData>): Promise<unknown>;
-  readonly saves?: DaemonMcpRemovalSaves;
 }
 
-export interface DaemonMcpRemovalSaves {
-  heldBy(): McpRemovalSavesHeldCause | undefined;
-  readStored(): ReturnType<DaemonMcpRemovalPreferences['read']>;
-  waitUntilOpen(signal?: AbortSignal): Promise<'settled' | 'stopping'>;
-}
-
+/**
+ * The document's authoritative read for `DaemonMcpRemovalPreferences.read`.
+ * A recovering read runs first, so a damaged primary that last-good can
+ * restore answers `ok` rather than refusing; while saves are held nothing is
+ * restored and it stays `unreadable`.
+ */
 export async function readMcpRemovalPreferencesAuthority(document: {
   readonly hostStore: { read(): Promise<unknown> };
   readTyped(): ReturnType<DaemonMcpRemovalPreferences['read']>;
@@ -63,19 +67,19 @@ type PendingUninstalls = NonNullable<
   PreferencesData['pendingInstalledItemUninstalls']
 >;
 
-function removalUnavailable(
-  message: string,
-  heldBy?: McpRemovalSavesHeldCause,
-): CanopyOperationError {
+function removalUnavailable(message: string): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
     code: 'core.catalog.mcpServer.removalUnavailable',
     message,
-    ...(heldBy && { details: mcpRemovalSavesHeldDetails(heldBy) }),
     retry: { kind: 'never' },
   });
 }
 
+/**
+ * The stored pending uninstalls, only from the document's own state: a
+ * fallback that drops a saved uninstall would skip its admission and pointer.
+ */
 async function authoritativePendingUninstalls(
   preferences: DaemonMcpRemovalPreferences,
 ): Promise<PendingUninstalls> {
@@ -83,11 +87,15 @@ async function authoritativePendingUninstalls(
   if (read === undefined || read.authority === 'unreadable')
     throw removalUnavailable(
       "The app's settings can't be read right now, so this server can't be removed safely. Nothing was removed.",
-      preferences.saves?.heldBy(),
     );
   return read.preferences.pendingInstalledItemUninstalls ?? [];
 }
 
+/**
+ * A finishing force resumes exactly one saved uninstall of this server,
+ * already bound to this recovery (the daemon half of main's finish check;
+ * main keeps the workspace-scope check and prunes the references).
+ */
 function assertFinishIntent(
   entries: PendingUninstalls,
   serverId: string,
@@ -109,6 +117,7 @@ function assertFinishIntent(
     );
 }
 
+/** Whether binding `recoveryId` would change this server's pending uninstall. */
 function pointerWriteNeeded(
   entries: PendingUninstalls,
   serverId: string,
@@ -129,14 +138,23 @@ function pointerWriteNeeded(
 }
 
 export interface DaemonMcpRemovalHostOptions {
+  /**
+   * The one locked repository the `core.catalog.mcpServer` module writes
+   * through (CAN-10225 requirement 1), with its removal evidence store.
+   */
   readonly repository: McpServerDiskRepository;
+  /** Reads pending MCP server uninstall IDs from the preferences file. */
   readonly readPendingUninstallServerIds?: () => Promise<{
     readonly serverIds: ReadonlySet<string>;
     readonly incomplete: boolean;
   }>;
+  /**
+   * The daemon's preference document, once composed. Without it, a forced
+   * removal of a server with a pending uninstall refuses before any effect.
+   */
   readonly preferences?: () => DaemonMcpRemovalPreferences | undefined;
+  /** Runs after custody: the definition is no longer live. Never throws. */
   readonly onCustody?: (serverId: string) => void;
-  readonly clearCredentials?: (serverId: string) => Promise<void>;
   readonly now?: () => number;
 }
 
@@ -163,6 +181,15 @@ function result(
   };
 }
 
+/**
+ * Discovery, inspection and forced removal of device MCP servers on
+ * core-daemon (CAN-9911 T15a, CAN-10223). Every disk step runs on the
+ * shared locked repository. The daemon keeps each inspection's pin for one
+ * forced removal by a caller holding the removal grant. Force takes custody
+ * and stops: the credential owner clears the server's sign-ins, then the
+ * confirm step records that and reconciles the index. Nothing here touches
+ * OAuth tokens (they stay with Electron main until CAN-10239).
+ */
 export function createDaemonMcpRemovalHost(
   options: DaemonMcpRemovalHostOptions,
 ): CoreMcpRemovalHost {
@@ -181,6 +208,7 @@ export function createDaemonMcpRemovalHost(
     inspected.set(token, entry);
   };
 
+  /** Single use: a token is consumed by its first force, whatever the outcome. */
   const redeem = (token: string, serverId: string): InspectedRemoval | null => {
     const entry = inspected.get(token);
     inspected.delete(token);
@@ -204,13 +232,22 @@ export function createDaemonMcpRemovalHost(
     }
   };
 
+  /**
+   * Binds a pending uninstall of this server to the receipt before custody,
+   * through the daemon's preference document (the non-finish rule of
+   * Electron main's former `recordRecovery`). Main checks the finish
+   * context before it sends a finishing force.
+   */
   const bindRecoveryPointer = async (
     serverId: string,
     recoveryId: string,
     source: McpRemovalSourceIdentity | null,
   ): Promise<void> => {
     const preferences = options.preferences?.();
+    // `assertPointerBindable` refused before preparation when this is unset.
     if (!preferences) return;
+    // A save asks the latch before its updater runs: a force that changes no
+    // pointer must not depend on preference saves being open.
     if (
       !pointerWriteNeeded(
         await authoritativePendingUninstalls(preferences),
@@ -219,6 +256,8 @@ export function createDaemonMcpRemovalHost(
       )
     )
       return;
+    // A client's request, so client admission, as the Cursor and OpenCode
+    // writers ask before saving through the same store.
     preferences.admitWrite();
     await preferences.update((current) => {
       const entries = current.pendingInstalledItemUninstalls ?? [];
@@ -255,6 +294,13 @@ export function createDaemonMcpRemovalHost(
     });
   };
 
+  /**
+   * Before anything is prepared: a finishing force must match its saved
+   * uninstall, and without the preference document, while it can't be read,
+   * or while it still holds saves, a pending uninstall's pointer can't be
+   * bound, so its forced removal refuses. A force that changes no pointer
+   * runs.
+   */
   const assertPointerBindable = async (
     request: ForceMcpRemovalRequest,
   ): Promise<void> => {
@@ -270,9 +316,9 @@ export function createDaemonMcpRemovalHost(
       } catch {
         throw removalUnavailable(
           "The app's background service isn't saving settings yet, so this server's uninstall can't be finished. Nothing was removed.",
-          preferences.saves?.heldBy() ?? 'starting',
         );
       }
+      // Admitted now, so the bind after preparation is admitted too.
       return;
     }
     const pending = await options
@@ -287,48 +333,6 @@ export function createDaemonMcpRemovalHost(
       throw removalUnavailable(
         "This server's uninstall can't be finished by the app's background service yet. Nothing was removed.",
       );
-  };
-
-  const waitForSaves = async (
-    request: ForceMcpRemovalRequest,
-    signal: AbortSignal | undefined,
-  ): Promise<void> => {
-    const { serverId, recoveryId, finishUninstall } = request;
-    const saves = options.preferences?.()?.saves;
-    if (!saves?.heldBy()) return;
-    const done = new AbortController();
-    const opened = saves.waitUntilOpen(
-      signal ? AbortSignal.any([signal, done.signal]) : done.signal,
-    );
-    const needsNoSave = saves.readStored().then(
-      ({ authority, preferences }) =>
-        authority !== 'unreadable' &&
-        (finishUninstall === true ||
-          !pointerWriteNeeded(
-            preferences.pendingInstalledItemUninstalls ?? [],
-            serverId,
-            recoveryId,
-          )),
-      () => false,
-    );
-    try {
-      const ended = await Promise.race([
-        opened,
-        needsNoSave.then((skip) => (skip ? ('settled' as const) : opened)),
-      ]);
-      if (signal?.aborted)
-        throw new CanopyOperationError({
-          kind: 'cancelled',
-          message: 'The removal was cancelled. Nothing was removed.',
-          retry: { kind: 'never' },
-        });
-      if (ended === 'stopping')
-        throw removalUnavailable(
-          "The app's background service is stopping. Nothing was removed.",
-        );
-    } finally {
-      done.abort();
-    }
   };
 
   return {
@@ -386,6 +390,8 @@ export function createDaemonMcpRemovalHost(
       if (!DEVICE_ID_RE.test(serverId))
         throw new Error('Invalid MCP device server ID.');
       const answer = await repository.inspectRemoval(serverId);
+      // Only a caller that may force keeps a pin; a read without the grant
+      // cannot evict pending inspections.
       if (
         answer.statePin !== undefined &&
         answer.scope === 'preserve-evidence' &&
@@ -399,12 +405,12 @@ export function createDaemonMcpRemovalHost(
       return answer;
     },
 
-    async force(request, _caller, signal) {
+    force(request) {
       const { serverId } = request;
-      await waitForSaves(request, signal);
       return repository.withServerMutation(serverId, async () => {
         let receipt: McpRemovalReceipt | undefined;
         let custodyAttempted = false;
+        // Redeemed before any refusal, so a refused force spends its token too.
         const entry =
           request.inspectedState === undefined
             ? undefined
@@ -428,6 +434,8 @@ export function createDaemonMcpRemovalHost(
           custodyAttempted = true;
           receipt = await repository.takeRemovalCustody(serverId, id);
         } catch (error) {
+          // Refused before anything was prepared: the typed refusal passes
+          // through the handler unchanged.
           if (
             error instanceof CanopyOperationError &&
             !receipt &&
@@ -461,8 +469,10 @@ export function createDaemonMcpRemovalHost(
         }
         try {
           options.onCustody?.(serverId);
-        } catch {}
-        await options.clearCredentials?.(serverId).catch(() => undefined);
+        } catch {
+          // Health is a cache; custody already committed.
+        }
+        // The credential owner clears sign-ins next, then confirms.
         return result(serverId, 'pending', receipt);
       });
     },
@@ -471,15 +481,12 @@ export function createDaemonMcpRemovalHost(
       return repository.withServerMutation(serverId, async () => {
         let receipt: McpRemovalReceipt;
         try {
-          if (options.clearCredentials) {
-            await repository.assertRemovalCustodyHeld(serverId, recoveryId);
-            await options.clearCredentials(serverId);
-          }
           receipt = await repository.confirmRemovalCredentials(
             serverId,
             recoveryId,
           );
         } catch {
+          // No stage is claimed: the receipt could not be confirmed.
           return {
             ...result(serverId, 'unknown', undefined, 'credentials_failed'),
             recoveryId,
@@ -500,94 +507,3 @@ export function createDaemonMcpRemovalHost(
     },
   };
 }
-
-export async function sweepMcpRemovalCredentialOrphans(
-  repository: Pick<McpServerDiskRepository, 'listRemovalReceipts'>,
-  host: Pick<CoreMcpRemovalHost, 'confirmCredentials'>,
-): Promise<boolean> {
-  const confirm = host.confirmCredentials?.bind(host);
-  if (!confirm) return false;
-  let receipts: McpRemovalReceipt[];
-  try {
-    receipts = await repository.listRemovalReceipts();
-  } catch {
-    return false;
-  }
-  let settled = true;
-  for (const receipt of receipts) {
-    if (!receipt.custody || receipt.credentials) continue;
-    try {
-      const confirmed = await confirm(
-        { serverId: receipt.serverId, recoveryId: receipt.recoveryId },
-        SWEEP_CALLER,
-      );
-      if (confirmed.code === 'credentials_failed') settled = false;
-    } catch {
-      settled = false;
-    }
-  }
-  return settled;
-}
-
-export interface DeferredMcpRemovalCredentialClear {
-  clear(serverId: string): Promise<void>;
-  replay(
-    repository: Pick<McpServerDiskRepository, 'listRemovalReceipts'>,
-    host: Pick<CoreMcpRemovalHost, 'confirmCredentials'>,
-  ): Promise<boolean>;
-}
-
-export function createDeferredMcpRemovalCredentialClear(options: {
-  readonly clear: (serverId: string) => Promise<void>;
-  readonly isUnavailable: (error: unknown) => boolean;
-  readonly warn: (serverId: string) => void;
-}): DeferredMcpRemovalCredentialClear {
-  const deferred = new Set<string>();
-  const warned = new Set<string>();
-  return {
-    async clear(serverId) {
-      try {
-        await options.clear(serverId);
-        deferred.delete(serverId);
-        warned.delete(serverId);
-      } catch (error) {
-        if (!options.isUnavailable(error)) throw error;
-        if (!warned.has(serverId)) options.warn(serverId);
-        warned.add(serverId);
-        deferred.add(serverId);
-      }
-    },
-    async replay(repository, host) {
-      const confirm = host.confirmCredentials?.bind(host);
-      if (!confirm || deferred.size === 0) return deferred.size === 0;
-      const pending = new Set(deferred);
-      let receipts: McpRemovalReceipt[];
-      try {
-        receipts = await repository.listRemovalReceipts();
-      } catch {
-        return false;
-      }
-      for (const serverId of pending) deferred.delete(serverId);
-      for (const receipt of receipts) {
-        if (!receipt.custody || !pending.has(receipt.serverId)) continue;
-        try {
-          const confirmed = await confirm(
-            { serverId: receipt.serverId, recoveryId: receipt.recoveryId },
-            SWEEP_CALLER,
-          );
-          if (confirmed.code !== 'credentials_failed')
-            pending.delete(receipt.serverId);
-        } catch {}
-      }
-      return deferred.size === 0;
-    },
-  };
-}
-
-const SWEEP_CALLER: CanopyCallerDescriptor = {
-  principalId: 'core',
-  clientInstanceId: 'mcp-removal-sweep',
-  authorityId: 'core',
-  interfaceKind: 'daemon',
-  grants: [],
-};

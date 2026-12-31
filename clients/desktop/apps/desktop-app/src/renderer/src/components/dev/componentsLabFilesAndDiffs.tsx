@@ -14,6 +14,10 @@ import {
 
 const noop = (): void => undefined;
 
+/**
+ * Line counts, the root-group tree row and the working-directory option.
+ * Pointer hover is real; point at a row to see it.
+ */
 export function FilesAndDiffsSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

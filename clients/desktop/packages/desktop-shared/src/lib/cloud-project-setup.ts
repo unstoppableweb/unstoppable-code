@@ -6,6 +6,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** A `cloud-projects:setup-progress` payload main sent (CAN-5192). */
 export function isCloudProjectSetupProgress(
   value: unknown,
 ): value is CloudProjectSetupProgress {

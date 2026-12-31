@@ -8,6 +8,10 @@ import {
 
 export const INGESTION_LAG_STALE_AFTER_MS = 10_000;
 
+/**
+ * Main-process ingestion samples are ephemeral, use main's clock, and are
+ * displayed for at most ten seconds so a lost clear cannot stick indefinitely.
+ */
 interface IngestionLagEntry extends ChatBannerTarget {
   lag: ChatIngestionLag;
 }

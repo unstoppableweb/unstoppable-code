@@ -20,6 +20,10 @@ const IDLE_PAGE: SettingsPageEntry = {
   revision: 0,
 };
 
+/**
+ * A route's first-screen data from the shared store, loading it on mount and
+ * whenever the route changes. Cached data stays visible during refetches.
+ */
 export function useSettingsPage(
   route: SettingsRoute | null,
 ): SettingsPageEntry {
@@ -31,11 +35,17 @@ export function useSettingsPage(
   useEffect(() => {
     if (route === null) return;
     void store.getState().loadPage(route);
+    // `key` is the canonical identity of `route`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [store, key]);
   return entry;
 }
 
+/**
+ * The bootstrap for an organization (or none), loading it on mount. Pass
+ * `enabled: false` to read without fetching (for example while Settings is
+ * closed).
+ */
 export function useSettingsBootstrap(
   organizationId: string | null,
   options: { enabled?: boolean } = {},

@@ -3,6 +3,13 @@
 import type { JSX, ReactNode } from 'react';
 import { Notice } from '../primitives/Notice';
 
+/**
+ * Bounded diff states, defined once so every diff surface (the shared
+ * DiffViewer and desktop's line diff view) says the same thing the same way
+ * (REG-3024). Copy is catalogued in docs/ux-writing.md.
+ */
+
+/** Why a diff answer is incomplete. */
 export type DiffBoundKind = 'oversized' | 'truncated';
 
 const DIFF_BOUND_COPY: Record<DiffBoundKind, string> = {
@@ -15,6 +22,10 @@ export interface DiffBoundNoticeProps {
   readonly className?: string;
 }
 
+/**
+ * The inline notice above a cut patch (`oversized`) or a cut file list
+ * (`truncated`): the shared `Notice`, neutral, static page content.
+ */
 export function DiffBoundNotice({
   kind,
   className = '',
@@ -35,6 +46,7 @@ export interface DiffBinaryStateProps {
   readonly className?: string;
 }
 
+/** The diff area of a binary file, which has no text diff. */
 export function DiffBinaryState({
   className = '',
 }: DiffBinaryStateProps): JSX.Element {
@@ -49,10 +61,15 @@ export function DiffBinaryState({
 }
 
 export interface DiffTurnUnavailableStateProps {
+  /** The way to the comparison that is available, such as the branch's. */
   readonly action?: ReactNode;
   readonly className?: string;
 }
 
+/**
+ * The diff area of a turn whose before and after trees were not saved. No
+ * other comparison stands in for it; `action` offers one explicitly.
+ */
 export function DiffTurnUnavailableState({
   action,
   className = '',

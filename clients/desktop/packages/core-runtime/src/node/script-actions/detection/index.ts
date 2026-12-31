@@ -60,6 +60,7 @@ function interpreter(
         first,
       );
     if (!match?.[1]) return null;
+    // Interpreter options affect execution and cannot be silently discarded.
     if (first.slice(match[0].length).trim()) return null;
     return match[1];
   }
@@ -78,8 +79,10 @@ function interpreter(
 }
 export async function detectRepositoryScripts(input: {
   root: string;
+  /** Runs the detected actions; may differ from the checkout's identity. */
   repoId: string;
   repoName: string;
+  /** Identifies the checkout in action ids, so they survive a runner change. */
   checkoutId: string;
   shell: ScriptTerminalShell;
   platform: 'posix' | 'win32';
@@ -135,6 +138,7 @@ export async function detectRepositoryScripts(input: {
               DETECTION_LIMITS.sourceEntries,
             )) {
               const command = renderScriptCommand(entry.words, input.shell);
+              // Review still shows unavailable entries; never guess quoting for another shell.
               const rendered = command ?? entry.words.join(' ');
               actions.push({
                 id: JSON.stringify([
@@ -194,6 +198,8 @@ export async function detectRepositoryScripts(input: {
         break;
       }
     }
+    // A root watch cannot observe creation of scripts/ inside an existing
+    // .github directory. Keep that parent in the bounded watch allocation.
     await reader.directory(`${prefix}.github`);
     for (const directory of shellDirectories) {
       const dir = `${prefix}${directory}`.replace(/\/$/, '');

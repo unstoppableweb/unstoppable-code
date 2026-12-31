@@ -6,6 +6,8 @@ import type {
 import type { TranscriptStreamDescriptor } from '@canopy/protocol/canopy-core';
 import type { ChatTranscriptArtifacts } from '../../storage/chat-transcript-artifacts';
 
+// shortcut: child documents index at most 16 MiB; later text is intentionally
+// deferred, independently of the aggregate query-worker routing threshold.
 export const CHILD_SEARCH_TEXT_BYTES = 16 * 1024 * 1024;
 export const CHILD_SEARCH_EXTRACTOR_VERSION = 1;
 export type ChildSearchCard = Extract<
@@ -19,6 +21,7 @@ export interface ChildSearchDocumentIdentity {
   fingerprint: string;
 }
 
+/** A UTF-8 budget includes every role prefix and separator. */
 export class ChildSearchText {
   private readonly parts: string[] = [];
   private bytes = 0;
@@ -66,6 +69,8 @@ async function appendField(
     output.append(range.text);
     if (range.nextOffset === undefined) return;
     offset = range.nextOffset;
+    // Fewer than four bytes may remain but the next encoded character may
+    // need four. Do not spin or resolve the rest of a capped field.
     if (output.remaining < 4) return;
   }
 }

@@ -12,6 +12,11 @@ export function isPathInside(parentPath: string, childPath: string): boolean {
   );
 }
 
+/**
+ * The realpath of `value`, or of its deepest existing ancestor joined with the
+ * rest of the resolved path when the end of it does not exist yet. Null when
+ * a component cannot be resolved for any other reason.
+ */
 function realpathOrAncestor(value: string): string | null {
   const resolved = path.resolve(value);
   const missing: string[] = [];
@@ -33,6 +38,12 @@ function realpathOrAncestor(value: string): string | null {
   }
 }
 
+/**
+ * `childPath` relative to `parentPath` when it is lexically inside the parent
+ * as named, or when its own realpath is inside the parent's realpath; null
+ * otherwise. Both sides are resolved, so a symlink under the parent that
+ * leaves it is refused.
+ */
 export function relativeInsideByNameOrRealpath(
   parentPath: string,
   childPath: string,

@@ -6,7 +6,6 @@ import type {
   StepOutputEvent,
 } from '@canopy/execution-engine/types/pipeline';
 import type { WorktreeSelection } from '@canopy/desktop-shared/types';
-import { trackProductEvent } from '@canopy/ui-app/product-events';
 import { useActivityStore } from '@/stores/activityStore';
 import { useChatStore } from '@/stores/chatStore';
 import { usePipelineRunsStore } from '@/stores/pipelineRunsStore';
@@ -15,7 +14,28 @@ import {
   routeStepOutputEvents,
 } from '@/stores/pipelineStepLogStore';
 
+/**
+ * The renderer's single pipeline IPC bridge.
+ *
+ * One instance per renderer JS context owns the execution, step-output,
+ * queue, and advisor listeners, and drives the selected worktree's (or Cowork
+ * Work Entry's) run list. Auxiliary panel windows are `window.open` children
+ * that share the main renderer's context, so they share this bridge; the
+ * separate App Advisor window renderer installs its own.
+ *
+ * Consumers (Activity sections, detail modals, chat cards, panels) only read
+ * the stores and register interest; none of them listens to pipeline IPC.
+ *
+ * Ordering: buffered step output is flushed before each execution event is
+ * applied, so a terminal state never renders ahead of its final output.
+ */
+
 export interface PipelineRunsBridgeOptions {
+  /**
+   * Project events into the global worktree status maps (sidebar, overview,
+   * busy reporter, seen/unseen bookkeeping). Only the main window owns that
+   * state and its side effects.
+   */
   trackGlobalStatus: boolean;
 }
 
@@ -26,6 +46,7 @@ interface InstalledBridge {
 
 let installedBridge: InstalledBridge | null = null;
 
+/** Late fallback when a hidden window throttles animation frames. */
 const STEP_OUTPUT_FLUSH_FALLBACK_MS = 250;
 
 function shouldRefreshTrackedPlans(event: ExecutionEvent): boolean {
@@ -41,37 +62,6 @@ function shouldRefreshTrackedPlans(event: ExecutionEvent): boolean {
     event.state.planId !== undefined ||
     event.state.plan_hash_after !== undefined
   );
-}
-
-const finishedRunsTracked = new Set<string>();
-
-function trackWorkflowRunFinished(event: ExecutionEvent): void {
-  if (event.type !== 'execution.completed' && event.type !== 'execution.failed')
-    return;
-  if (finishedRunsTracked.has(event.executionId)) return;
-  finishedRunsTracked.add(event.executionId);
-  const { state } = event;
-  const startedAt = Date.parse(state.started_at);
-  const completedAt =
-    state.completed_at === undefined
-      ? Number.NaN
-      : Date.parse(state.completed_at);
-  trackProductEvent('Workflow run finished', {
-    outcome: event.type === 'execution.completed' ? 'completed' : 'failed',
-    trigger: state.event_name ?? 'unknown',
-    job_count: Object.keys(state.job_groups).length,
-    scope: state.worktree_id === undefined ? 'global' : 'task',
-    ...(Number.isFinite(startedAt) && Number.isFinite(completedAt)
-      ? {
-          duration_seconds: Math.max(
-            0,
-            Math.round(
-              (completedAt - startedAt - (state.paused_ms ?? 0)) / 1000,
-            ),
-          ),
-        }
-      : {}),
-  });
 }
 
 function selectionKey(selection: WorktreeSelection | null): string | null {
@@ -104,6 +94,8 @@ function createBridge(options: PipelineRunsBridgeOptions): () => void {
   };
 
   const queueStepOutput = (event: StepOutputEvent): void => {
+    // Output nobody registered interest in is never buffered. An interest
+    // registered later recovers it from its snapshot read.
     if (!hasStepLogInterestForExecution(event.executionId)) return;
     pendingStepOutput.push(event);
     if (stepOutputFrame === null) {
@@ -117,6 +109,7 @@ function createBridge(options: PipelineRunsBridgeOptions): () => void {
     }
   };
 
+  // ---- Selected-scope list loading (Code worktree or Cowork Work Entry) ----
   let loadedSelectionKey: string | null | undefined;
   let selectionGeneration = 0;
   const syncSelection = (selection: WorktreeSelection | null): void => {
@@ -140,7 +133,9 @@ function createBridge(options: PipelineRunsBridgeOptions): () => void {
         await usePipelineRunsStore
           .getState()
           .loadExecutions({ cwd, projectId, worktreeId });
-      } catch {}
+      } catch {
+        // The list stays as it was; the next selection change retries.
+      }
     })();
   };
   syncSelection(useChatStore.getState().selectedWorktree);
@@ -152,10 +147,11 @@ function createBridge(options: PipelineRunsBridgeOptions): () => void {
 
   const unsubscribeExecution = window.pipelines.onExecutionEvent(
     (event: ExecutionEvent) => {
+      // Preserve the observable output-before-state ordering when a terminal
+      // event arrives before the next paint flushes the queued output.
       flushStepOutput();
       const store = usePipelineRunsStore.getState();
       if (options.trackGlobalStatus) {
-        trackWorkflowRunFinished(event);
         store.trackGlobalExecutionEvent(event);
       } else {
         store.handleExecutionEvent(event);
@@ -201,6 +197,10 @@ function createBridge(options: PipelineRunsBridgeOptions): () => void {
   };
 }
 
+/**
+ * Installs the renderer's pipeline bridge, or joins the installed one.
+ * Returns an idempotent release; the last release uninstalls it.
+ */
 export function installPipelineRunsBridge(
   options: PipelineRunsBridgeOptions,
 ): () => void {
@@ -221,6 +221,7 @@ export function installPipelineRunsBridge(
   };
 }
 
+/** Mount once per renderer, outside the panel grid. */
 export function usePipelineRunsBridge(
   options: PipelineRunsBridgeOptions,
 ): void {

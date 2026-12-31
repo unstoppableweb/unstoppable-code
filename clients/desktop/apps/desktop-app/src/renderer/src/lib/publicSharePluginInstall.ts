@@ -2,6 +2,8 @@ import * as shared from '@canopy/desktop-shared/lib/shared-import/public-share-p
 import type { AfterPort } from '@canopy/desktop-shared/lib/shared-import/port';
 import { rendererSharedImportPort } from './sharedImportPort';
 
+// The import lives in desktop-shared so Electron main imports the same way
+// (CAN-6003); the window binds its own preload APIs.
 export {
   type SharedPluginInstallOutcome,
   type SharedPluginInstallTarget,

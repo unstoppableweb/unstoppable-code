@@ -6,6 +6,10 @@ import { WORKFLOW_NO_PROJECT } from '@canopy/ui-app/workflows';
 import { pipelineAutomationWorkspaceId } from '@canopy/desktop-shared/lib/automation-pipeline-target';
 import { workflowScheduleDestination } from '@canopy/desktop-shared/lib/workflow-schedule-destination';
 
+/**
+ * The project an automation runs in; `undefined` for App Advisor and for a
+ * pipeline automation with no project, which fall in the No project bucket.
+ */
 export function automationProjectId(
   action: AutomationAction,
 ): string | undefined {
@@ -24,6 +28,10 @@ export function automationProjectId(
   }
 }
 
+/**
+ * The project a record runs in. A workflow schedule (CAN-5782) stores a
+ * global pipeline, so its project comes from where its run values point.
+ */
 export function activityProjectId(
   activity: Pick<
     ScheduledActivity,
@@ -37,6 +45,7 @@ export function activityProjectId(
   return automationProjectId(activity.action);
 }
 
+/** Whether an automation passes the Schedule tab's Project filter. */
 export function matchesScheduleProject(
   activity: Pick<
     ScheduledActivity,

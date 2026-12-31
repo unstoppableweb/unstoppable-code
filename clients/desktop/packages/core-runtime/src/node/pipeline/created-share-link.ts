@@ -4,6 +4,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
 
+/** Compensate a refused link only. A lost answer may already point at the share. */
 export async function saveCreatedPipelineLink(
   remote: PipelineDefinitionRemoteLink,
   save: (remote: PipelineDefinitionRemoteLink) => Promise<unknown>,

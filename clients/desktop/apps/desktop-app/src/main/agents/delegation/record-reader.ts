@@ -40,6 +40,8 @@ import type {
 } from '@canopy/desktop-shared/node/agent/delegation/record-reader-contract';
 import type { DelegationRecordReadPort } from '@canopy/core-runtime/node/chat/delegation/repository-transcript-port';
 
+export type { DelegationRecordReadPort } from '@canopy/core-runtime/node/chat/delegation/repository-transcript-port';
+
 export interface DelegationRecordReaderDependencies {
   readonly port: DelegationRecordReadPort;
   readonly scope: ChatScopeKey;
@@ -51,6 +53,7 @@ function unsupported<T>(): Promise<T> {
   );
 }
 
+/** Compatibility default: no metadata source keeps every call on A0 behavior. */
 export class UnsupportedDelegationRecordReader implements DelegationRecordReader {
   public resolveActivity(): Promise<number> {
     return unsupported();
@@ -587,6 +590,9 @@ class RepositoryDelegationRecordReader implements DelegationRecordReader {
         stream.cardState ?? null,
         stream.streamRevision,
       );
+      // Registry outcomes, settling and old-generation status keep their
+      // existing precedence over descriptor display. Only V2 state owns
+      // current status; V1 and null retain the live record's precedence.
       if (durableState && !result && !settling && current) status = card.status;
     }
     const task = taskForGeneration(card, entry.executionMode);
@@ -598,6 +604,9 @@ class RepositoryDelegationRecordReader implements DelegationRecordReader {
       ? currentSnapshot(input.record, base, status, result === null)
       : base;
     if (durableState) {
+      // Overlay raw storage first, then restore only the reader's existing
+      // live-only metadata. Never let a retained record overwrite a durable
+      // route, truncation, control result or post-settle workspace update.
       const live = currentBase;
       currentBase = { ...base };
       if (
@@ -624,6 +633,8 @@ class RepositoryDelegationRecordReader implements DelegationRecordReader {
         };
       }
       if (result) {
+        // Missing registry outcome fields clear descriptor fallbacks just as
+        // they cleared retained-record fields before V2 display existed.
         const { error, usage, stopReason, ...withoutOutcome } = currentBase;
         void error;
         void usage;
@@ -679,6 +690,7 @@ class RepositoryDelegationRecordReader implements DelegationRecordReader {
   }
 }
 
+/** A run kept in the record's own legacy history needs no registry read. */
 export function isLegacyPrefixGeneration(
   record: StoredDelegation,
   runGeneration: number,
@@ -729,6 +741,10 @@ function outcomeFromGeneration(
     : { kind: 'unsettled' };
 }
 
+/**
+ * The default stays A0-compatible; S2 opts in by supplying its narrow read
+ * port and trusted scope.
+ */
 export function createDelegationRecordReader(
   dependencies?: DelegationRecordReaderDependencies,
 ): DelegationRecordReader {

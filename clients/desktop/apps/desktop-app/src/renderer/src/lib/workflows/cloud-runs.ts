@@ -17,12 +17,31 @@ import {
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { createRelayCoreCoworkInvoker } from '@/cloud-chats/relay-invoker';
 
+/**
+ * This computer's view of the signed-in account's cloud workflow runs
+ * (CAN-6326): the shared cloud runs store over the renderer relay's web core
+ * authority. Shown only while the CAN-6085 axis says cloud runs are
+ * available (`usePipelineCloudRuns`); the web core serves them to the run's
+ * owner only.
+ */
+
 let invoker: CoreCoworkInvoker | null = null;
 let store: CloudPipelineRunsStore | null = null;
+/**
+ * Every cloud run session's control keys, so a control sent again from a
+ * row or the run's detail after a lost answer replays instead of acting
+ * twice. Emptied with the list when the account changes.
+ */
 export const cloudRunControlKeys: CloudRunControlKeys = new Map();
 
+/*
+ * The runs belong to whoever is signed in. When the account's identity
+ * changes, the list is emptied (reads started before it are dropped) and
+ * every open run closes, so nothing from the previous account stays shown.
+ */
 const accountListeners = new Set<() => void>();
 let accountWatched = false;
+// `undefined` until the first conclusive read.
 let accountIdentity: string | null | undefined;
 let accountReads = 0;
 
@@ -33,6 +52,7 @@ function readAccount(changed: boolean): void {
     .then((account) => {
       if (read !== accountReads || !isConclusiveAccountRead(account)) return;
       const next = canopyCloudAccountIdentity(account);
+      // A change before the first read finished is a change too.
       const differs =
         accountIdentity === undefined ? changed : next !== accountIdentity;
       accountIdentity = next;
@@ -53,6 +73,7 @@ function watchAccount(): void {
   readAccount(false);
 }
 
+/** Calls `listener` after the signed-in account changes; returns the unsubscribe. */
 export function onCloudRunsAccountChange(listener: () => void): () => void {
   watchAccount();
   accountListeners.add(listener);
@@ -61,12 +82,14 @@ export function onCloudRunsAccountChange(listener: () => void): () => void {
   };
 }
 
+/** The web core carrier, or null in a window without the relay. */
 export function cloudRunsInvoker(): CoreCoworkInvoker | null {
   if (invoker === null && typeof window !== 'undefined' && window.canopyCore)
     invoker = createRelayCoreCoworkInvoker(window.canopyCore);
   return invoker;
 }
 
+/** The one cloud runs list the Runs feed and the run detail share. */
 export function cloudPipelineRunsStore(): CloudPipelineRunsStore | null {
   const carrier = cloudRunsInvoker();
   if (store === null && carrier !== null) {
@@ -100,6 +123,10 @@ const unavailableStore = createCloudPipelineRunsStore({
   },
 });
 
+/**
+ * The cloud runs while `enabled`, kept current while the caller is mounted;
+ * none otherwise.
+ */
 export function useCloudPipelineRuns(enabled: boolean): {
   readonly state: CloudPipelineRunsState;
   readonly store: CloudPipelineRunsStore | null;
@@ -110,6 +137,10 @@ export function useCloudPipelineRuns(enabled: boolean): {
   return { state: shared === null ? EMPTY : state, store: shared };
 }
 
+/**
+ * A session for one control from a row, without following the run: the
+ * answer still updates the list.
+ */
 export function cloudRunControlSession(
   executionId: string,
 ): CloudPipelineRunSession | null {

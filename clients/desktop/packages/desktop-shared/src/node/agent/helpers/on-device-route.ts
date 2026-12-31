@@ -3,6 +3,13 @@ import {
   type HelperRouteLease,
 } from '@canopy/core-runtime/node/agent/helpers';
 
+/*
+ * Helper availability for on-device-only work (bot memory): the resolved
+ * route must be a local Ollama model reached on the loopback address, with
+ * no gateway, AI Credits or account-proxy routing, and Ollama must report it
+ * as a local model rather than a cloud one.
+ */
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

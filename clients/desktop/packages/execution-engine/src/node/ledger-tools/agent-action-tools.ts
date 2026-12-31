@@ -1,11 +1,8 @@
 import {
-  ReviewPublishPayloadSchema,
   WORKER_PIPELINE_OWNER_AGENT_ACTION_NOT_SENT_TEXT,
   WORKER_PIPELINE_OWNER_AGENT_ACTION_OUTCOME_UNKNOWN_TEXT,
   type WorkerPipelineOwnerAgentActionToolKey,
 } from '@canopy/protocol/canopy-core';
-import { redactStructuredValue } from '@canopy/protocol/value-redaction';
-import { isRecord } from '../lib/type-guards';
 import { CANOPY_INJECTED_TOOL_REGISTRY } from '../../lib/canopy-injected-tools';
 import type { JsonValue } from '../codex-runtime/generated/serde_json/JsonValue';
 import type { DynamicToolCallResponse } from '../codex-runtime/generated/v2/DynamicToolCallResponse';
@@ -13,17 +10,32 @@ import type { DynamicToolSpec } from '../codex-runtime/generated/v2/DynamicToolS
 import type { CodexHostToolPolicy } from '../codex-runtime/thread-handle';
 import type { LedgerToolsMcpExtraTools } from './mcp-route';
 
+/*
+ * A daemon-hosted pipeline step's agent action tools (CAN-7742): the
+ * SearchActions and DispatchAction definitions Electron main answered
+ * `owner.agentActions.open` with, served beside the step's Feed tools. Every
+ * call runs in Electron main over `owner.agentActions.call`; the daemon never
+ * publishes itself. Main restricts them to posting a code review as the
+ * GitHub App and runs each with the attempt's own scope.
+ */
+
+/** One forwarded call's answer, as a tool result. */
 export interface PipelineAgentActionResult {
   readonly text: string;
   readonly isError?: boolean;
 }
 
+/** An attempt's agent action tools as the owner answered them. */
 export interface PipelineAgentActionToolsHandle {
   readonly definitions: readonly {
     readonly key: WorkerPipelineOwnerAgentActionToolKey;
     readonly description: string;
     readonly inputSchema: JsonValue;
   }[];
+  /**
+   * Forwards one call to the owner. Settles with the owner's answer, or
+   * with the not-sent or outcome-unknown answer; never throws.
+   */
   call(
     key: WorkerPipelineOwnerAgentActionToolKey,
     args: unknown,
@@ -32,16 +44,23 @@ export interface PipelineAgentActionToolsHandle {
   ): Promise<PipelineAgentActionResult>;
 }
 
+/** A call that never reached the owner: nothing was posted. */
 export const AGENT_ACTION_NOT_SENT: PipelineAgentActionResult = {
   text: WORKER_PIPELINE_OWNER_AGENT_ACTION_NOT_SENT_TEXT,
   isError: true,
 };
 
+/** A call whose answer was lost after it was sent: it may have posted. */
 export const AGENT_ACTION_OUTCOME_UNKNOWN: PipelineAgentActionResult = {
   text: WORKER_PIPELINE_OWNER_AGENT_ACTION_OUTCOME_UNKNOWN_TEXT,
   isError: true,
 };
 
+/**
+ * How a forwarded call that was sent but never answered reads: a dispatch may
+ * have posted, so it must not be posted again another way; a search posts
+ * nothing, so it reads as unavailable.
+ */
 export function agentActionLostAnswer(
   key: WorkerPipelineOwnerAgentActionToolKey,
 ): PipelineAgentActionResult {
@@ -50,35 +69,7 @@ export function agentActionLostAnswer(
     : AGENT_ACTION_NOT_SENT;
 }
 
-const REVIEW_TEXT_FIELDS = new Set(
-  Object.keys(ReviewPublishPayloadSchema.shape),
-);
-
-export function maskAgentActionReviews(
-  handle: PipelineAgentActionToolsHandle,
-  secretValues: () => readonly string[],
-): PipelineAgentActionToolsHandle {
-  const masked = (args: unknown): unknown =>
-    isRecord(args) && isRecord(args.action)
-      ? {
-          ...args,
-          action: Object.fromEntries(
-            Object.entries(args.action).map(([field, value]) => [
-              field,
-              REVIEW_TEXT_FIELDS.has(field)
-                ? redactStructuredValue(value, secretValues())
-                : value,
-            ]),
-          ),
-        }
-      : args;
-  return {
-    definitions: handle.definitions,
-    call: (key, args, invocationId, signal) =>
-      handle.call(key, masked(args), invocationId, signal),
-  };
-}
-
+/** The two tools on a Claude subprocess's loopback Feed route. */
 export function agentActionMcpTools(
   handle: PipelineAgentActionToolsHandle,
 ): LedgerToolsMcpExtraTools {
@@ -101,6 +92,12 @@ export function agentActionMcpTools(
   };
 }
 
+/**
+ * The step's Feed tools merged with the two action tools, for a Codex step:
+ * Codex takes one policy per turn. Action calls pass the same thread and
+ * namespace checks as Feed calls; main applies the step's approval. Any
+ * other name goes to the Feed policy, which refuses it.
+ */
 export function mergeAgentActionCodexTools(
   ledger: {
     readonly specs: DynamicToolSpec[];

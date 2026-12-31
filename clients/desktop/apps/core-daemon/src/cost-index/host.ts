@@ -40,8 +40,19 @@ import {
 } from '@canopy/protocol/cost-view';
 import { costIndexLayout, type CostIndexLayout } from './layout';
 
+/*
+ * CAN-9905: the cost index's host in core-daemon. Every fact it needs is read
+ * from the data root, read-only: the audit day files, the worktree rows and
+ * work-entry registries (an entry's incarnation), the archived container
+ * manifests and chat files (a retained scope's), the committed chat indexes
+ * (or a v1 scope's legacy tab files) and the workflow execution states. What
+ * only Electron main holds, a chat's live runtime and proxy account labels,
+ * main adds to the views it routes; the index never stores either.
+ */
+
 export interface DaemonCostIndexHostOptions {
   readonly dataRoot: string;
+  /** Reads one execution state from an executions directory, null when missing. */
   readonly loadExecutionState: (
     executionId: string,
     executionsDir: string,
@@ -51,12 +62,16 @@ export interface DaemonCostIndexHostOptions {
 
 export interface DaemonCostIndexHost extends CostIndexHost {
   readonly layout: CostIndexLayout;
+  /** `<dataRoot>/{workspaces,app-workspaces}/<projectId>`, as main files it. */
   chatRoot(projectId: string): Promise<string>;
+  /** An archived container's folder under its project's chat root. */
   containerDir(projectId: string, containerId: string): Promise<string>;
+  /** Null only for a missing manifest. An unreadable owner cannot authorize deletion. */
   readManifest(
     projectId: string,
     containerId: string,
   ): Promise<ArchivedContainerManifest | null>;
+  /** Projects whose archived containers the index keeps cost for. */
   listProjectIds(): Promise<readonly string[]>;
 }
 
@@ -81,6 +96,7 @@ function stringField(value: object, key: string): string | undefined {
   return typeof field === 'string' ? field : undefined;
 }
 
+/** A persisted tab's identity; `running` is the persisted turn only. */
 function identityOf(
   tab: object,
   state: CostChatIdentity['state'],
@@ -111,10 +127,12 @@ async function readJsonFile(path: string): Promise<unknown> {
     return JSON.parse(await readFile(path, 'utf8'));
   } catch (error) {
     if (isMissing(error)) return null;
+    // A damaged file reads as empty; its owner repairs it.
     return null;
   }
 }
 
+/** `{ tabs: [...] }` and `{ archived: [{ tab }] }`, as v1 and archives store them. */
 async function readLegacyChatFiles(
   tabsPath: string,
   archivesPath: string,
@@ -141,6 +159,7 @@ async function readLegacyChatFiles(
   return identities;
 }
 
+/** An entry's `createdAt` in a work-entry registry, or undefined. */
 async function workEntryCreatedAt(
   chatRoot: string,
   worktreeId: string,
@@ -180,6 +199,7 @@ export function createDaemonCostIndexHost(
     }
   };
 
+  /** Electron main's isAppManagedChatWorkspace over the daemon's own reads. */
   const isAppManaged = async (projectId: string): Promise<boolean> => {
     if (
       isBotProjectId(projectId) ||
@@ -228,6 +248,7 @@ export function createDaemonCostIndexHost(
   };
 
   const listProjectIds = async (): Promise<readonly string[]> => {
+    // The default Bot only: the only Bot until the Bot registry lists the rest.
     const projectIds = [APP_ADVISOR_PROJECT_ID];
     try {
       for (const entry of await readdir(workspacesRoot, {
@@ -333,6 +354,7 @@ export function createDaemonCostIndexHost(
           : undefined,
       );
     } catch {
+      // Sealed, newer or damaged chat storage: no chat rows, never a write.
       return [];
     }
     if (committed === null)
@@ -404,6 +426,8 @@ export function createDaemonCostIndexHost(
     checkpointPath: () => layout.checkpointPath,
     resolveScope,
     listRetainedScopes,
+    // The daemon is the only writer of the retained folders, so the lock is
+    // its own: one retained scope's writes run one at a time.
     withRetainedLock: <T>(
       scope: CostScopeRef,
       action: () => Promise<T>,
@@ -415,6 +439,8 @@ export function createDaemonCostIndexHost(
     readPipelineRun,
     readPipelineRunStates,
     retentionDays,
+    // Electron main flushes its audit buffer before it calls a refresh or an
+    // archive; the daemon has no buffer of its own.
     flush: () => Promise.resolve(),
     ...(options.now === undefined ? {} : { now: options.now }),
   };

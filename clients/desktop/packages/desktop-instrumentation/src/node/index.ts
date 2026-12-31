@@ -1,3 +1,13 @@
+// Node instrumentation entry for headless hosts and backend modules, beside
+// `./electron/main` (CAN-4136). It exposes the pure-Node operation, error,
+// session, and crash-dump inspection surface without importing Electron or
+// PostHog. When the Electron main entry (`./electron/main`) is loaded in the
+// same process, it registers itself as the active delegate so backend modules
+// share Electron main's live PostHog and AppErrorHandler state seamlessly; in
+// plain Node 24 hosts, calls fall back to the headless Node instrumentation
+// implementation, which has no sink and so records nothing until a host wires
+// its own `createNodeInstrumentation` sink.
+// Portable telemetry policy, buffering and drain belong to CAN-4179.
 import type { PostHogSessionState } from '@canopy/execution-engine/types/observability';
 import {
   toAppError,
@@ -20,10 +30,7 @@ export {
   hasWin32ShortNameComponent,
   type CrashDumpClassification,
 } from './crash-dumps/foreign-dump-filter';
-export {
-  readMinidumpExecutablePath,
-  readMinidumpProcessType,
-} from './crash-dumps/minidump';
+export { readMinidumpExecutablePath } from './crash-dumps/minidump';
 export type { MainCrashCapturePolicy } from './crash-dumps/types';
 
 export type NodeInstrumentationRecord =
@@ -47,6 +54,7 @@ export type NodeInstrumentationRecord =
     };
 
 export interface NodeInstrumentationOptions {
+  /** Receives every redacted record. Without one, records are dropped. */
   sink?: (record: NodeInstrumentationRecord) => void;
 }
 
@@ -71,8 +79,14 @@ export interface NodeInstrumentation {
 }
 
 export interface DesktopPostHogCapturePolicy {
+  /** LaunchDarkly capture flag ∧ effective Usage analytics. */
   events: boolean;
+  /** LaunchDarkly capture flag ∧ effective Error reports. */
   errors: boolean;
+  /**
+   * Effective Usage analytics alone, for launch events such as
+   * `desktop:app_start` that the LaunchDarkly kill switch does not gate.
+   */
   launchEvents: boolean;
 }
 
@@ -132,7 +146,9 @@ export function createNodeInstrumentation(
     if (!sink) return;
     try {
       sink(build());
-    } catch {}
+    } catch {
+      // Instrumentation must never affect the host path.
+    }
   };
   return {
     startOperation: (name, operationOptions): void => {
@@ -179,6 +195,7 @@ const defaultNodeInstrumentation: NodeInstrumentation =
   createNodeInstrumentation();
 const headlessSessionStore = createPostHogSessionStore();
 let warnedHeadlessInElectronMain = false;
+/** Latest policy set before a delegate registered; replayed on registration. */
 let pendingCapturePolicy: DesktopPostHogCapturePolicy | undefined;
 
 const headlessAppErrorHandler: AppErrorHandler = {
@@ -195,12 +212,19 @@ const headlessAppErrorHandler: AppErrorHandler = {
     defaultNodeInstrumentation.captureError(value, {
       ...(Object.keys(context).length === 0 ? {} : { context }),
     });
+    // The headless instrumentation has no sink, so nothing recorded this error:
+    // leave `recordedBy` unset so a downstream handler can still capture it.
     return { error, disposition: 'none' };
   },
   flush(): void {},
   dispose(): void {},
 };
 
+/**
+ * `./electron/main` registers itself as a side effect of being evaluated, so a
+ * backend module that reports before that happens, or in an Electron main that
+ * never loads it, silently takes the sink-less headless path. Say so once.
+ */
 function warnIfHeadlessInElectronMain(
   dropped = 'used its headless fallback',
 ): void {
@@ -218,6 +242,11 @@ function warnIfHeadlessInElectronMain(
   );
 }
 
+/**
+ * Registers the host's live instrumentation implementation (for example
+ * `./electron/main` in Electron main) so backend modules importing this Node
+ * entry share the host's telemetry client and error handler.
+ */
 export function registerNodeInstrumentationDelegate(
   delegate: NodeInstrumentationDelegate | undefined,
 ): void {
@@ -225,6 +254,10 @@ export function registerNodeInstrumentationDelegate(
     activeDelegate = undefined;
     return;
   }
+  // Registration must never fail the importing module, so each carry-over
+  // step is guarded. A step that fails keeps its state for a later attempt;
+  // one that succeeds is cleared so a re-registration cannot replay it over
+  // newer live state.
   activeDelegate = delegate;
   const headless = headlessSessionStore.peek();
   if (headless) {
@@ -306,9 +339,11 @@ export function setDesktopPostHogCapturePolicy(
 ): void {
   if (activeDelegate) {
     activeDelegate.setDesktopPostHogCapturePolicy(policy);
+    // A live policy supersedes one kept for retry after a failed replay.
     pendingCapturePolicy = undefined;
     return;
   }
+  // Replayed when a delegate registers, so capture is not left off all session.
   pendingCapturePolicy = { ...policy };
 }
 
@@ -335,6 +370,7 @@ export function adoptDesktopPostHogSession(
 ): PostHogSessionState {
   if (activeDelegate) {
     const adopted = activeDelegate.adoptDesktopPostHogSession(proposal);
+    // The live session supersedes a headless one kept after a failed carry.
     headlessSessionStore.clear();
     return adopted;
   }

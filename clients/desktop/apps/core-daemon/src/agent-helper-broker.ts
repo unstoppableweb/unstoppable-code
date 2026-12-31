@@ -19,6 +19,9 @@ import type { BrokeredHelperParams } from '@canopy/protocol/canopy-core/worker/a
 type Funding = BrokeredHelperParams['funding'];
 type Opened = Extract<DaemonModelRouteOpen, { kind: 'opened' }>;
 
+// The trusted authority resolves the work owner, consent, policy, account,
+// credential generation and exact runtime model. Gateway custody can bind its
+// own openGatewayRoute and releaseHolder here without exporting key material.
 type HelperAdmission = { readonly sdkModel: string } & (
   | {
       readonly funding: 'ai-credits';
@@ -37,6 +40,12 @@ type HelperAdmission = { readonly sdkModel: string } & (
     }
 );
 
+/**
+ * Admission may serve a different runtime model (`sdkModel`) than the one
+ * requested. The structured helper host checks the stored organization model
+ * policy against the requested model; {@link openHelperBrokerRoute} checks it
+ * again against the served model whenever the two differ.
+ */
 export interface HelperCredentialAuthority {
   admit(
     request: HelperRouteRequest,
@@ -56,6 +65,8 @@ function childConfiguration(
   child: Opened['child'],
 ): Pick<HelperRouteLease, 'envOverride' | 'codexConfig'> {
   const { baseUrl, authToken, routeSecret: secret } = child;
+  // The upstream key and origin belong exclusively to the broker. Reject a
+  // miswired adapter before constructing a provider environment.
   if (
     !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/codex-gateway\/[a-f0-9]{48}$/.test(
       baseUrl,
@@ -78,6 +89,7 @@ function childConfiguration(
       },
     };
   }
+  // The report-only runtime applies this block at thread/start, never in argv.
   const provider = providers[admission.funding];
   return {
     codexConfig: {
@@ -108,6 +120,8 @@ export async function openHelperBrokerRoute(
   signal.throwIfAborted();
   if (!admission || admission.funding !== expected)
     throw new HelperWorkerUnavailableError();
+  // The provider runs the admitted model, so the policy must allow it too.
+  // Nothing is open yet, so a refusal here has nothing to release.
   if (
     admission.sdkModel !== request.model &&
     (await policy.isBlocked(
@@ -128,6 +142,8 @@ export async function openHelperBrokerRoute(
     );
   signal.throwIfAborted();
 
+  // An execution id is daemon-minted per opening, independent of the wire
+  // idempotency key. A late cancellation cannot release another run's route.
   const holderId = randomUUID();
   const credits = admission.funding === 'ai-credits';
   const harness = credits ? admission.binding.harness : admission.harness;

@@ -4,10 +4,6 @@ import type {
   AutomationManageOwnerRequest,
 } from '@canopy/core-runtime/node/automation/module';
 import {
-  liveNonDaemonPeers,
-  type ScheduleCustodyPeer,
-} from '@canopy/core-runtime/node/automation/occurrences';
-import {
   PipelineHostUnavailableError,
   type PipelineOwnerChannel,
 } from '@canopy/core-runtime/node/pipeline';
@@ -18,30 +14,37 @@ import {
 
 const AUTOMATION_OWNER_SCOPE = 'core:automation';
 const ACTION = 'owner.automation.manage';
-const REMOTE_CALLER_REVISION = 3;
+/**
+ * A list reads the owner's schedules and their workflow targets, and waits
+ * behind main's mutation queue only when its cache must reload.
+ */
 const LIST_DEADLINE_MS = 120_000;
+/**
+ * A write waits as long as the page always did: Run now answers once its run
+ * started, which can include preparing a worktree and an If command, and a
+ * move chains cloud calls. Past this the page sees a failure while main may
+ * still finish the change, so it must outlast those.
+ */
 const WRITE_DEADLINE_MS = 15 * 60_000;
 
+/**
+ * CAN-9910 (W611): Electron main, over the daemon's one owner channel,
+ * answers the Automations page requests the daemon admitted against its
+ * store (`owner.automation.manage`, scope `core:automation`). No owner, one
+ * that does not serve the action, or one that leaves or misses its deadline
+ * answers `null`: the daemon fails the call closed and nothing runs
+ * anywhere else. An owner failure throws.
+ */
 export function createAutomationManageHost(
   owner: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>,
   deadlines: { readonly listMs?: number; readonly writeMs?: number } = {},
-  schedulePeers?: () => Promise<readonly ScheduleCustodyPeer[] | null>,
 ): AutomationManageHost {
   return {
-    presence() {
-      if (!owner.ownerSubscribed()) return 'detached';
-      return owner.broker.servesOwner(ACTION, REMOTE_CALLER_REVISION)
-        ? 'attached'
-        : 'unserved';
-    },
-    async peerHeld() {
-      if (!schedulePeers) return true;
-      const peers = await schedulePeers().catch(() => null);
-      return liveNonDaemonPeers(peers).length > 0;
-    },
     async raise(request: AutomationManageOwnerRequest, signal: AbortSignal) {
       if (
         !owner.ownerSubscribed() ||
+        // An install or review approval (CAN-9910 W622) needs an owner
+        // serving manage revision 2; an older one never receives it.
         !owner.broker.servesOwner(
           ACTION,
           workerPipelineOwnerRequestRevision(request) ??
@@ -74,6 +77,7 @@ export function createAutomationManageHost(
           AbortSignal.any([signal, deadline]),
         );
       } catch (error) {
+        // The caller's own cancel stays a cancel.
         if (signal.aborted) throw error;
         if (
           error instanceof PipelineHostUnavailableError ||

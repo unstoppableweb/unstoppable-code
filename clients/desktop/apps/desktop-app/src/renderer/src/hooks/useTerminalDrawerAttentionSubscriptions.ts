@@ -11,6 +11,7 @@ export function useTerminalDrawerAttentionSubscriptions(): void {
     const output = window.api.terminal.onOutput((event) =>
       store.applyOutput(event),
     );
+    // A terminal this window reads on its own connection (CAN-8070).
     const progress = onTerminalOutputProgress((event) =>
       store.applyOutput(event),
     );

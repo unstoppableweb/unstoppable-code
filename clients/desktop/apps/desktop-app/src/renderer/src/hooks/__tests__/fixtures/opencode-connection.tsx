@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client';
 import { useOpenCodeChatAvailable } from '../../useOpenCodeChatAvailable';
 import { useFeatureFlagsStore } from '../../../stores/featureFlagsStore';
 
+// Keep the real availability subscriber mounted while the real preload/main
+// connection changes. The buttons are only a deterministic driver for that API.
 function Fixture(): React.JSX.Element {
   const available = useOpenCodeChatAvailable(true);
   const [result, setResult] = useState('idle');

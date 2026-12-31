@@ -29,6 +29,7 @@ interface FileCommentsDrawerProps {
   onSubmitStaged?: () => void;
   onRevealAnchor: (anchor: ReviewCommentAnchor) => void;
   canRevealAnchor?: (anchor: ReviewCommentAnchor) => boolean;
+  /** Diagram surfaces only support node-anchored comments. */
   allowGeneralComment?: boolean;
 }
 
@@ -122,7 +123,6 @@ export function FileCommentsDrawer({
           <ReviewThreadCard
             key={thread.id}
             compact
-            editScope={tabId}
             dataTestId={`file-comment-thread-${thread.id}`}
             thread={thread}
             readOnly={comments.isThreadReadOnly?.(thread.id)}
@@ -184,7 +184,6 @@ export function FileCommentsDrawer({
         )
       }
       stagedCount={comments.stagedCount}
-      editScope={tabId}
       onSubmitStaged={onSubmitStaged}
       emptyStateText="Select file text to start a comment."
       addNoteTestId="file-comments-add-note"

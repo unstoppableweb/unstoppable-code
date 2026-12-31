@@ -1,9 +1,5 @@
 import { useActivityStore } from '@/stores/activityStore';
-import {
-  chatFailurePlace,
-  raiseActionFailure,
-  worktreeFailurePlace,
-} from '@/stores/actionFailureStore';
+import { useGitHubStore } from '@/stores/githubStore';
 
 export interface PlanReviewScope {
   readonly projectId: string;
@@ -11,6 +7,7 @@ export interface PlanReviewScope {
   readonly chatId?: string;
 }
 
+/** Refresh-only recovery never repeats a review mutation or execution. */
 export async function reconcileTrackedPlans(
   scope: PlanReviewScope,
 ): Promise<boolean> {
@@ -20,22 +17,19 @@ export async function reconcileTrackedPlans(
       .loadTrackedPlans(scope.projectId, scope.worktreeId);
     return true;
   } catch (error) {
-    const { projectId, worktreeId, chatId } = scope;
-    raiseActionFailure(
-      chatId === undefined
-        ? worktreeFailurePlace(scope)
-        : chatFailurePlace({ projectId, worktreeId, chatId }),
-      {
-        source: 'plan-status-refresh',
-        message: "Couldn't refresh the plan's status.",
-        caught: error,
-        retry: () => reconcileTrackedPlans(scope),
+    useGitHubStore.getState().addToast(
+      "Couldn't refresh the plan's status. Select to retry.",
+      'error',
+      (): void => {
+        void reconcileTrackedPlans(scope);
       },
+      { ...scope, caught: error },
     );
     return false;
   }
 }
 
+/** Main already accepted the execution and wrote its implicit approval. */
 export async function reconcileExecutedPlan(
   scope: PlanReviewScope,
   planId: string,

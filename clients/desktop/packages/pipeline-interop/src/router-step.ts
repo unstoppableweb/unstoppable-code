@@ -1,3 +1,14 @@
+/**
+ * The `builtin/router` action's own rules for its `routes` input, shared by
+ * the action, the executor and the workflow designer (CAN-4224), so a split
+ * the designer draws is the one the router runs.
+ */
+
+/**
+ * The route labels a router chooses from. A JSON array of strings is taken
+ * as written; anything that isn't JSON is a comma-separated list, trimmed,
+ * without empty entries.
+ */
 export function parseRouterRoutes(raw: string | undefined): string[] {
   if (!raw || raw.trim().length === 0) {
     throw new Error('router requires routes');

@@ -52,19 +52,39 @@ interface PipelineListViewProps {
   loading: boolean;
   error: string | null;
   onRefresh: () => Promise<void>;
+  /** Opens the manual pipeline builder ("Build manually"). */
   onCreateNew: () => void;
+  /**
+   * Starts the AI pipeline interview in a new Cowork chat — the main
+   * "New pipeline" action (CAN-3487).
+   */
   onStartInterview: () => void;
+  /** True while the interview chat is being created. */
   interviewPending?: boolean;
   onEdit: (pipeline: PipelineInfo) => void;
   onDelete: (id: string) => Promise<void>;
   onDuplicate: (pipeline: PipelineInfo) => Promise<void>;
+  /** Raise a Share request for a row. Omitted when sharing is unavailable. */
   onShare?: (pipeline: PipelineInfo) => void;
+  /** Source-qualified `<source>:<id>` of the row whose Share is in flight. */
   sharePendingId?: string | null;
+  /**
+   * Failure text for a row action that has no row-level place to report —
+   * today, a Share whose definition could not be loaded.
+   */
   actionError?: string | null;
 
+  /** Pipeline ids the user has disabled (hidden from run pickers). */
   disabledPipelineIds: Set<string>;
-  onToggleEnabled: (id: string, enabled: boolean) => Promise<unknown>;
+  /** Enable or disable a pipeline. */
+  onToggleEnabled: (id: string, enabled: boolean) => Promise<void>;
 
+  /**
+   * Singleton shared-pipeline state from the configured Canopy Cloud account.
+   *
+   * The desktop app is bound to exactly one Canopy Cloud backend, so this
+   * view renders a single shared section (no tabs, no server names).
+   */
   sharedState: SharedCloudListState;
   onSharedActivate: () => void;
   onSharedRefresh: () => Promise<void>;
@@ -146,6 +166,8 @@ export function PipelineListView({
     },
     onOpenImported,
   });
+  // Templates keep the enable/disable preference the table rows used to own:
+  // a disabled template stays hidden from launch pickers until re-enabled.
   const [templateToggling, setTemplateToggling] = useState(false);
   const selectedTemplateId = curated.selectedKey
     ? curatedPipelineId(curated.selectedKey)
@@ -162,6 +184,8 @@ export function PipelineListView({
         },
       }
     : undefined;
+  // The hook drops `q` from catalog requests and loads every page while a
+  // search is set, so the search narrows those complete rows here.
   const templateRows = useMemo(
     () => filterCuratedPipelinesBySearch(curated.rows, templateQuery.q),
     [curated.rows, templateQuery.q],
@@ -186,6 +210,7 @@ export function PipelineListView({
     curated.onSelectKey(pendingCuratedPipelinePreviewKey);
   }, [cloudReady, curated, pendingCuratedPipelinePreviewKey]);
 
+  // Lazy-load the first page the first time the shared rows would be shown.
   useEffect(() => {
     if (!cloudReady || !showShared) return;
     if (sharedState.loaded || sharedState.loading) return;
@@ -206,6 +231,8 @@ export function PipelineListView({
     });
   }, [onSharedFilterChange, search, showShared, triggerFilter]);
 
+  // Combine local pipelines with already-loaded shared rows so search and
+  // filters apply uniformly across every source.
   const allPipelines = useMemo<PipelineCatalogEntry[]>(
     () => [
       ...pipelines.filter((pipeline) => pipeline.source !== 'curated'),
@@ -261,6 +288,8 @@ export function PipelineListView({
     sourceFilter !== 'all' ||
     triggerFilter !== 'all' ||
     scopeFilter !== 'all';
+  // The first page of shared rows is still in flight, so "no pipelines" would
+  // be premature.
   const sharedInitialLoading =
     cloudReady && sharedState.loading && sharedState.rows.length === 0;
 
@@ -321,6 +350,7 @@ export function PipelineListView({
 
         <WorkflowsTabPanel className="flex flex-col pt-4">
           <Stack gap="group">
+            {/* Toolbar: search + filters */}
             <div className="flex items-center gap-2 flex-wrap">
               <SearchField
                 value={search}
@@ -389,12 +419,14 @@ export function PipelineListView({
             <Stack gap="section">
               {((loading && filtered.length === 0) || error) && (
                 <div>
+                  {/* Loading */}
                   {loading && filtered.length === 0 && (
                     <div className="flex items-center justify-center py-16">
                       <p className="text-s fg-secondary">Loading workflows…</p>
                     </div>
                   )}
 
+                  {/* Error */}
                   <ErrorBanner
                     errorSource="pipeline-list"
                     error={error}
@@ -416,6 +448,7 @@ export function PipelineListView({
 
               {(!loading || filtered.length > 0) && (
                 <Stack gap="group">
+                  {/* Table */}
                   {filtered.length > 0 && (
                     <DataTableFrame
                       testId="pipelines-table"
@@ -434,6 +467,10 @@ export function PipelineListView({
                         <DataTableHeaderCell width="7rem">
                           Triggers
                         </DataTableHeaderCell>
+                        {/* Fits the widest row: 6 actions (toggle, share link,
+                      edit/view, share, duplicate, delete) on a shared row
+                      with delete rights =
+                      6*26px + 5*2px gap + 24px cell padding = 190px. */}
                         <DataTableHeaderCell width="13rem" align="right">
                           Actions
                         </DataTableHeaderCell>
@@ -444,9 +481,9 @@ export function PipelineListView({
                             key={`${p.source}:${p.id}`}
                             pipeline={p}
                             enabled={!disabledPipelineIds.has(p.id)}
-                            onToggleEnabled={async (enabled) => {
-                              await onToggleEnabled(p.id, enabled);
-                            }}
+                            onToggleEnabled={(enabled) =>
+                              onToggleEnabled(p.id, enabled)
+                            }
                             onEdit={onEdit}
                             onDelete={() => handleRowDelete(p)}
                             onDuplicate={onDuplicate}
@@ -470,6 +507,7 @@ export function PipelineListView({
                         {filtered.length === 1 ? 'workflow' : 'workflows'}
                       </span>
                     </div>
+                    {/* No results from active filters */}
                     {filtered.length === 0 &&
                       allPipelines.length > 0 &&
                       hasActiveFilters &&
@@ -481,6 +519,7 @@ export function PipelineListView({
 
                     {!showShared && emptyState}
                   </div>
+                  {/* Shared-cloud status + affordances */}
                   {showShared && (
                     <div data-testid="shared-pipelines-section">
                       <Stack gap="inline">
@@ -544,6 +583,9 @@ export function PipelineListView({
                       {emptyState}
                     </div>
                   )}
+
+                  {/* Empty state: no pipelines from any source (and the shared
+                first page isn't still loading). */}
                 </Stack>
               )}
             </Stack>
@@ -551,6 +593,8 @@ export function PipelineListView({
           <PipelineTemplatesSection
             catalog={{
               ...curated,
+              // The search box shows the text as typed; the hook requests and
+              // filters with the trimmed text.
               query: { ...curated.query, q: templateQuery.q },
               rows: templateRows,
               cloudDisplayName: `${brandText.appName} Cloud`,

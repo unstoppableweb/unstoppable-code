@@ -55,8 +55,15 @@ export interface InviteTeammateDialogProps {
   readonly chatId: string;
   readonly chatTitle: string;
   readonly organizations: readonly InviteTeammateOrganization[];
+  /** Navigation context supplies the initial organization, never authority. */
   readonly context?: WorkspaceContext;
+  /** Existing shares stay bound to the organization that owns the container. */
   readonly existingShareOrganizationId?: string;
+  /**
+   * Preferred organization when the chat has no existing share yet, e.g. the
+   * organization that owns the chat's project (CAN-3458). Ignored when it is
+   * not in `organizations`.
+   */
   readonly defaultOrganizationId?: string;
   readonly searchMembers: (
     organizationId: string,
@@ -100,6 +107,7 @@ type MemberGrantSummary = SharedContainerGrantSummary & {
   >;
 };
 
+/** Cloud-chat sharing is organization-only, so only member grants render. */
 function isMemberGrant(
   grant: SharedContainerGrantSummary,
 ): grant is MemberGrantSummary {
@@ -454,6 +462,7 @@ export function InviteTeammateDialog({
                     {memberLabel(grant.recipient)}
                   </span>
                   {grant.dismissedAt !== undefined ? (
+                    // Revoke-only record of a share the recipient removed.
                     <Badge
                       data-testid={`invite-teammate-removed-by-recipient-${grant.recipient.userId}`}
                     >

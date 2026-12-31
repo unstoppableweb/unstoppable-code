@@ -2,8 +2,6 @@ import {
   spawn as spawnChild,
   type ChildProcessByStdio,
 } from 'node:child_process';
-import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import type {
   SpawnOptions,
@@ -11,10 +9,9 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk';
 import {
   WORKER_AGENT_HELPER_CONNECTOR_READ_UNAVAILABLE_STATUSES,
-  type CanopyAgentCustodyMode,
   type WorkerAgentHelperConnectorReadUnavailableStatus,
 } from '@canopy/protocol/canopy-core';
-import { isThinkingLevel, type ThinkingLevel } from '@canopy/protocol/thinking';
+import { isThinkingLevel } from '@canopy/protocol/thinking';
 import {
   HelperQuotaError,
   getStructuredHelperQueryErrorUsage,
@@ -38,12 +35,32 @@ import {
   isolatedHelperClaudeModAdmission,
 } from '../../lib/isolated-helper-launch';
 import { acquireDaemonAgentHostCodexRuntime } from './codex-runtime';
-import { ownCodexSignIn } from './codex-turn-profile';
-import { serviceLoginSettings } from './plugin-free-session';
 import type { DaemonAgentHelperHarness } from './server';
 
+/*
+ * The agent host's structured helper runner (CAN-9909 B2): the daemon's
+ * helpers run here, in the agent host process, never in the core daemon,
+ * which reaches no provider SDK. It runs the Claude structured query
+ * (Claude and Ollama routes) and, from B2c, the report-only Codex query
+ * on this host's own Codex runtime (Codex routes).
+ *
+ * The posture is report-only and fail-closed for the daemon: no built-in
+ * tools, no MCP server beyond the (empty) set passed, and no user, project
+ * or local Claude settings, since the daemon has no Mod admission host to
+ * check the plugins and hooks those settings would load.
+ *
+ * The query, and the Claude SDK under it, load on the first helper run: a
+ * host that only reaps or runs turns never evaluates the SDK.
+ */
+
+/**
+ * Whether the helper child never receives a variable, wherever it comes from
+ * (the agent host's env or the route's override). Shared with Electron
+ * main's isolated helpers (isolated-helper-launch.ts).
+ */
 export const isDaemonHelperOmittedEnv = isIsolatedHelperOmittedEnv;
 
+/** How a helper's Claude CLI starts: `child_process.spawn`'s shape. */
 export type DaemonHelperClaudeSpawn = (
   command: string,
   args: readonly string[],
@@ -57,15 +74,38 @@ export type DaemonHelperClaudeSpawn = (
   },
 ) => ChildProcessByStdio<Writable, Readable, null>;
 
+/**
+ * How a host served inside the core daemon (CAN-9909 8a-H) starts a
+ * helper's Claude CLI. There the process env is the daemon's own, so the
+ * child env is rebuilt from the filtered agent env (see
+ * {@link daemonHelperClaudeChildEnv}).
+ */
 export interface DaemonHelperClaudeSpawning {
+  /** The filtered agent env: the only source of values the daemon also has. */
   readonly environment: Readonly<Record<string, string>>;
   readonly os: 'darwin' | 'linux' | 'win32';
+  /** Each CLI child, so the host's teardown can stop one still running. */
   readonly track: (
     child: ChildProcessByStdio<Writable, Readable, null>,
   ) => void;
+  /** Tests only; `child_process.spawn` by default. */
   readonly spawn?: DaemonHelperClaudeSpawn;
 }
 
+/**
+ * The Claude CLI's env for a helper run inside the core daemon (CAN-9909
+ * 8a-H): the one choke point between the daemon's own env and the child.
+ * The query builds `requested` from the process env, which in the daemon
+ * holds whatever the daemon was started with. The child gets the filtered
+ * agent env, as the agent host process had it, then the query's names: a
+ * name the daemon's env also
+ * has (`ambient`) is kept only from the filtered agent env, the route's
+ * `override`, or as PATH (the query's bundled-bin PATH); every other name
+ * the daemon has is dropped. Names the daemon does not have were added by
+ * the query or the SDK (its entry point, local-only opt-outs) and are kept.
+ * The omitted names never pass. On win32 names compare case-insensitively
+ * and the later of two spellings wins, as the query's own PATH does.
+ */
 export function daemonHelperClaudeChildEnv(input: {
   readonly requested: Readonly<Record<string, string | undefined>>;
   readonly environment: Readonly<Record<string, string>>;
@@ -82,6 +122,8 @@ export function daemonHelperClaudeChildEnv(input: {
     filtered.set(fold(name), [name, value]);
   const overridden = new Set(Object.keys(input.override ?? {}).map(fold));
   const ambient = new Set(input.ambient.map(fold));
+  // The filtered agent env is the base, as it was the agent host process's
+  // own env; the query's names are folded over it.
   const kept = new Map<string, readonly [string, string]>();
   for (const [key, entry] of filtered)
     if (!isDaemonHelperOmittedEnv(entry[0])) kept.set(key, entry);
@@ -125,9 +167,15 @@ function connectorReadUnavailableStatusOf(
   return undefined;
 }
 
+/**
+ * The Claude helper runner. A host served inside the core daemon passes
+ * `spawning`, so the CLI starts through {@link daemonHelperClaudeChildEnv}
+ * and is killed (SIGKILL) when the SDK's forwarded signal aborts; a separate
+ * agent host process, whose own env is already the filtered one, passes
+ * nothing.
+ */
 export function createClaudeHelperHarness(
   spawning?: DaemonHelperClaudeSpawning,
-  custody?: CanopyAgentCustodyMode,
 ): DaemonAgentHelperHarness {
   return {
     async run({ helper, signal, onEvent }) {
@@ -135,20 +183,23 @@ export function createClaudeHelperHarness(
       const abort = (): void => abortController.abort(signal.reason);
       if (signal.aborted) abort();
       else signal.addEventListener('abort', abort, { once: true });
+      // Every value the provider answers with, in the order the query tries
+      // them; the daemon applies the caller's predicate.
       const candidates: unknown[] = [];
       const connectorRead = helper.connectorRead;
-      const plainSettings = custody === 'desktop' && !helper.serviceLogin;
+      // Preserve CONNECTOR_READ_ENV even if the daemon's own ambient env
+      // happens to set those names.
+      const spawnOverride = connectorRead
+        ? CONNECTOR_READ_ENV
+        : helper.envOverride;
       try {
-        const routeEnv =
-          helper.envOverride ??
-          (!connectorRead && helper.provider === 'claude' && plainSettings
-            ? await userSettingsRouteEnv(spawning?.environment ?? process.env)
-            : undefined);
-        const spawnOverride = connectorRead ? CONNECTOR_READ_ENV : routeEnv;
         const { runClaudeStructuredHelperQuery } =
           await import('../../lib/claude-structured-helper-query');
         const { usage } = await runClaudeStructuredHelperQuery({
+          // The dispatching harness sends only Claude and Ollama helpers here.
           provider: helper.provider === 'ollama' ? 'ollama' : 'claude',
+          // Only a classified quota failure may request an owner wait. The
+          // transient retry helper attaches cumulative usage to this error.
           ...(!connectorRead &&
             helper.envOverride && {
               waitForQuotaRecovery: (): Promise<never> =>
@@ -167,12 +218,11 @@ export function createClaudeHelperHarness(
           ...(helper.workspaceId !== undefined && {
             workspaceId: helper.workspaceId,
           }),
-          ...(routeEnv && { claudeEnvOverride: { ...routeEnv } }),
+          ...(helper.envOverride && {
+            claudeEnvOverride: { ...helper.envOverride },
+          }),
           ...(helper.freshSession === true && { ephemeralSession: true }),
           omitEnv: isDaemonHelperOmittedEnv,
-          ...(!plainSettings && {
-            restrictSettings: serviceLoginSettings,
-          }),
           ...(spawning && {
             spawnClaudeCodeProcess: (options: SpawnOptions): SpawnedProcess =>
               spawnDaemonHelperClaude(spawning, options, spawnOverride),
@@ -209,20 +259,6 @@ export function createClaudeHelperHarness(
   };
 }
 
-async function userSettingsRouteEnv(
-  environment: Readonly<Record<string, string | undefined>>,
-): Promise<Record<string, string> | undefined> {
-  const configured = environment.CLAUDE_CONFIG_DIR;
-  const configDir =
-    configured && isAbsolute(configured)
-      ? configured
-      : join(environment.HOME ?? homedir(), '.claude');
-  const { readClaudeUserSettingsRouteEnv } =
-    await import('../../claude/claude-settings');
-  const env = await readClaudeUserSettingsRouteEnv(configDir);
-  return Object.keys(env).length > 0 ? env : undefined;
-}
-
 const spawnClaudeChild: DaemonHelperClaudeSpawn = (command, args, options) =>
   spawnChild(command, [...args], {
     ...options,
@@ -238,6 +274,7 @@ function spawnDaemonHelperClaude(
     requested: options.env,
     environment: spawning.environment,
     override,
+    // Names only: no value of the daemon's own env is read here.
     ambient: Object.keys(process.env),
     os: spawning.os,
   });
@@ -248,16 +285,28 @@ function spawnDaemonHelperClaude(
       ...(options.cwd !== undefined && { cwd: options.cwd }),
       env,
       ...(options.signal && { signal: options.signal }),
+      // The SDK aborts its signal only after its own graceful stop.
       killSignal: 'SIGKILL',
+      // A CLI's stderr can quote the route's request; nothing reads it.
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
     },
   );
+  // A child spawned with a signal emits `error` when it aborts. The SDK
+  // listens too; this one keeps an unheard abort from throwing in the daemon.
   child.on('error', () => undefined);
   spawning.track(child);
   return child;
 }
 
+/**
+ * The Codex runtime a host served inside the core daemon hands its Codex
+ * helpers (CAN-9909 8a-H): every app-server it starts for them runs on the
+ * restricted spawn profile, whose env is a fixed allowlist (locale, temp,
+ * home) and never the daemon's own env or managed secrets. It serves the
+ * config read and the ephemeral thread a report-only helper needs, and
+ * refuses everything else.
+ */
 export function restrictCodexHelperRuntime(
   runtime: CodexRuntimeService,
 ): CodexRuntimeService {
@@ -294,7 +343,6 @@ export function restrictCodexHelperRuntime(
     attachInteractiveClient: refused,
     registerStdioMcpRoute: refused,
     revokeStdioMcpRoutes: refused,
-    revokeStdioMcpRoute: refused,
     admin: () => admin,
     getBundledModelCatalog: refused,
     getAccountModelCatalog: refused,
@@ -303,13 +351,18 @@ export function restrictCodexHelperRuntime(
   };
 }
 
+/**
+ * The Codex helper runner (CAN-9909 B2c): one report-only ephemeral thread
+ * on this host's Codex runtime. The route's provider block goes into that
+ * thread's config only; a failed turn's error carries a fixed message and
+ * usage, and the host replies with neither, so no provider text or route
+ * credential reaches the daemon.
+ */
 export function createCodexHelperHarness(
   runtime: () => CodexRuntimeService = acquireDaemonAgentHostCodexRuntime,
-  thinkingLevels?: (model: string) => readonly ThinkingLevel[] | undefined,
 ): DaemonAgentHelperHarness {
   return {
     async run({ helper, signal }) {
-      const leased = helper.codexConfig?.model_provider !== undefined;
       const { value, usage } = await runCodexStructuredHelperQuery({
         runtime: runtime(),
         cwd: helper.cwd,
@@ -320,10 +373,8 @@ export function createCodexHelperHarness(
         localMemoryEnabled: helper.localMemoryEnabled,
         ...(isThinkingLevel(helper.thinkingLevel) && {
           thinkingLevel: helper.thinkingLevel,
-          supportedThinkingLevels: thinkingLevels?.(helper.model),
         }),
         ...(helper.codexConfig && { codexConfig: helper.codexConfig }),
-        ...(!leased && { signedInAccount: await ownCodexSignIn() }),
         ...(helper.codexSpeed && { speed: helper.codexSpeed }),
         ...(helper.retryMalformedOutput === true && {
           structuredOutputAttempts: CODEX_STRUCTURED_OUTPUT_RETRY_ATTEMPTS,
@@ -339,6 +390,7 @@ export function createCodexHelperHarness(
   };
 }
 
+/** The agent host's helper harness: one runner per helper provider. */
 export function createDaemonHelperHarness(
   runners: {
     readonly claude?: DaemonAgentHelperHarness;

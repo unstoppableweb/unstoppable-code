@@ -28,6 +28,7 @@ export interface CanopyEndpointRepairHost {
 
 export interface CanopyEndpointRepairOptions extends CanopyEndpointRepairHost {
   readonly signal?: AbortSignal;
+  /** Trusted test seams; production uses the running process and UTC clock. */
   readonly selfPid?: number;
   readonly now?: () => Date;
   readonly onCleanupFailure?: (message: string) => void;
@@ -35,6 +36,7 @@ export interface CanopyEndpointRepairOptions extends CanopyEndpointRepairHost {
 
 export interface CanopyEndpointRepairResult {
   readonly kind: 'repaired' | 'noop' | 'refused' | 'incomplete';
+  /** Fixed text and an optional generated folder name only. */
   readonly message: string;
 }
 
@@ -65,6 +67,11 @@ const stat = async (path: string): Promise<BigIntStats | null> => {
   }
 };
 
+/**
+ * The socket at the path is the one the descriptor published: same inode, and
+ * the same device unless the filesystem device ID changed (CAN-5957). A missing
+ * receipt cannot prove ownership, so it is never a match.
+ */
 function socketRecordedBy(
   descriptor: CanopyRuntimeDescriptor,
   socket: BigIntStats,
@@ -145,6 +152,7 @@ async function eligibleRepairToken(
 ): Promise<
   { readonly path: string; readonly identity: BigIntStats } | undefined
 > {
+  // Optional token: never traverse a symlink, move an external file or an alias.
   const tokenRelative = relative(directory, tokenPath);
   if (
     isAbsolute(tokenPath) &&
@@ -154,6 +162,7 @@ async function eligibleRepairToken(
     !isAbsolute(tokenRelative) &&
     tokenPath !== descriptorPath &&
     tokenPath !== socketPath &&
+    // The held claim is a repair input, never a token to preserve.
     tokenPath !== join(directory, 'startup-claim.json')
   ) {
     const identity = await stat(tokenPath);
@@ -265,6 +274,14 @@ async function moveRepairFile(
     refuse('Repair incomplete: connection file move was not confirmed.');
 }
 
+/**
+ * Trusted offline maintenance of daemon discovery files, under the startup claim.
+ * Refusal alone is not owner-death proof: a foreign full-backlog listener can
+ * look refused. Unverifiable process visibility always refuses. Fresh lstats
+ * narrow but cannot eliminate replacement races by arbitrary same-user writers;
+ * the claim serializes cooperating starters only. Socket-first preservation is
+ * not a transaction: partial failures retain backups and never roll back.
+ */
 export async function repairCanopyDaemonEndpoint(
   options: CanopyEndpointRepairOptions,
 ): Promise<CanopyEndpointRepairResult> {
@@ -280,6 +297,7 @@ export async function repairCanopyDaemonEndpoint(
     const directory = platform.paths.runtimeDirectory({ dataRoot });
     if (!isAbsolute(dataRoot) || directory !== join(dataRoot, 'runtime'))
       refuse('Repair refused: runtime directories are not canonical.');
+    // An unused installation needs no directories or claim files created.
     if (!(await stat(dataRoot)) || !(await stat(directory)))
       return { kind: 'noop', message: 'Nothing to repair.' };
     const directories = new Map<string, BigIntStats>();
@@ -342,6 +360,9 @@ export async function repairCanopyDaemonEndpoint(
         descriptorPath,
         address.path,
       );
+      // A refused probe is not owner-death proof (CAN-3935): a live successor
+      // with a full backlog also refuses. Only the socket the descriptor
+      // recorded may move, with nothing but a device-ID change allowed.
       if (!socketRecordedBy(descriptor, socket))
         refuse(
           'Repair refused: the endpoint does not belong to the earlier run.',
@@ -371,7 +392,7 @@ export async function repairCanopyDaemonEndpoint(
         .replace(/\.\d{3}Z$/, 'Z');
       backupName = `endpoint-repair-${stamp}`;
       const backup = join(directory, backupName);
-      await mkdir(backup, { mode: 0o700 });
+      await mkdir(backup, { mode: 0o700 }); // Exclusive: a timestamp collision refuses.
       const backupStat = await lstat(backup, { bigint: true });
       const context: RepairMutationContext = {
         signal,
@@ -452,7 +473,9 @@ export async function repairCanopyDaemonEndpoint(
       options.onCleanupFailure?.(
         'Endpoint repair startup claim release failed.',
       );
-    } catch {}
+    } catch {
+      /* Diagnostics never replace the primary outcome. */
+    }
     return {
       kind: 'incomplete',
       message: `${result.message} Startup claim release failed.`,

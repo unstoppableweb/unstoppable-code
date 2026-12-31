@@ -14,6 +14,10 @@ import {
   type OwnedChildLaunch,
 } from '../supervision/owned-child';
 
+// L1 native platform qualification: credentials identify the sender at sendmsg
+// time, never the socketpair creator, executable, package or migration role.
+// host.launch / loaded.launch retain ordinary execution; this qualifies the
+// sibling channel launch through that existing native custody boundary.
 const suite = process.platform === 'linux' ? describe : describe.skip;
 const root = path.resolve(__dirname, '../../../..');
 const moduleUrl = pathToFileURL(
@@ -94,6 +98,8 @@ int main(int argc, char **argv) {
     write(1,result,strlen(result));return 0;
   }
   if(argc==4 && (!strcmp(argv[1],"reverse-final") || !strcmp(argv[1],"reverse-final-holder"))) {
+    // A supervisor waits for the actual launcher's death before releasing the
+    // child's read barrier. No timing assumptions about death versus EOF.
     if(prctl(PR_SET_CHILD_SUBREAPER,1))return 60;
     int gate[2],ids[2];if(pipe2(gate,O_CLOEXEC)||pipe2(ids,O_CLOEXEC))return 61;
     pid_t launcher=fork();
@@ -449,6 +455,8 @@ static pid_t fork_once(void) {
     expect(linuxChannelPeer(channel)).toEqual({ state: 'refused' });
   });
 
+  // CAN-5865 Unit B: Linux stays on v1; this qualifies only the record layer
+  // over a real stream socket, with the echo child reflecting every byte.
   it('refuses its own v2 records reflected over the socket, and closes for good', async () => {
     const { channel } = await launch();
     const records = await openMigrationChannel(
@@ -564,6 +572,9 @@ static pid_t fork_once(void) {
     'refuses explicit %s impersonation or observes kernel denial',
     async (mode) => {
       const { channel } = await launch(mode);
+      // Forge only the parent PID or real UID/GID + 1, not the full expected
+      // tuple. This covers kernel denial or local mismatch refusal, not defense
+      // against a capable sender forging the expected credentials and pidfd.
       try {
         expect((await readSize(channel, 6)).toString()).toBe('denied');
       } catch (error) {
@@ -592,6 +603,7 @@ static pid_t fork_once(void) {
     async (mode) => {
       for (let i = 0; i < 32; i++) {
         const { child, channel } = await launch(mode);
+        // read() performs its first native empty poll before awaiting a retry.
         const pending = readSize(channel, 65536);
         await channel.write(Buffer.from('!'));
         expect(await pending).toEqual(Buffer.alloc(65536, 'z'));
@@ -618,12 +630,14 @@ static bool racing=false;
 static ssize_t race_receive(int fd,struct msghdr *m,int flags) {
   ssize_t n=recvmsg(fd,m,flags);
   if(n<0 && errno==EAGAIN){
+    // Release the fixture's final write only after observing the empty socket.
     if(send(fd,"!",1,MSG_NOSIGNAL)!=1)return -1;
     racing=true;errno=EAGAIN;
   }
   return n;
 }
 static int race_poll(struct pollfd *fds,nfds_t count,int timeout) {
+  // linux_live's pidfd check sees death after the final write, not before it.
   if(racing){racing=false;timeout=5000;}
   int n;do{n=poll(fds,count,timeout);}while(n<0 && errno==EINTR);return n;
 }
@@ -778,6 +792,8 @@ static int race_poll(struct pollfd *fds,nfds_t count,int timeout) {
   ])(
     'refuses injected %s receive evidence after a real kernel receive',
     async (fault) => {
+      // Fault-only builds exercise impossible-to-submit malformed kernel output;
+      // normal peer/delegation/SCM_RIGHTS tests above use the unmodified product.
       const wrapper = path.join(dir, `${fault}.c`);
       const out = path.join(dir, `${fault}.node`);
       writeFileSync(
@@ -790,6 +806,7 @@ static int race_poll(struct pollfd *fds,nfds_t count,int timeout) {
 #include <string.h>
 static ssize_t injected(int fd, struct msghdr *m, int flags) {
   ssize_t n=recvmsg(fd,m,flags);if(n<=0)return n;
+  // Let the real reaped-sender capability probe pass before injecting channel faults.
   static int probed=0;if(!probed){probed=1;return n;}
   struct cmsghdr *c=NULL,*pidfd=NULL;
   for(struct cmsghdr *at=CMSG_FIRSTHDR(m);at;at=CMSG_NXTHDR(m,at)){

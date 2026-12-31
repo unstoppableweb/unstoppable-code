@@ -77,11 +77,18 @@ interface MutableTreeRecord {
   readonly key: string;
   readonly scope: SubagentHostScope;
   readonly rootChatId: string;
+  /**
+   * A cloud scope (CAN-7133): its delegates don't run on this computer, so
+   * the tree comes only from the root chat's own cards, overlaid with their
+   * live snapshots, and main is never asked.
+   */
   readonly cloud: boolean;
   readonly paired: boolean;
+  /** A paired root's computer serves its workflow runs (CAN-9433). */
   pairedWorkflowRuns: boolean;
   readonly listeners: Set<() => void>;
   snapshot: SubagentTreeStoreSnapshot;
+  /** A cloud root's delegates as the web core last read them. */
   liveSnapshots: ReadonlyMap<string, AgentDelegationSnapshot>;
   consumers: number;
   hydrated: boolean;
@@ -92,6 +99,11 @@ interface MutableTreeRecord {
   workflowLocations: readonly WorkflowRunLocation[];
   workflowInputs: readonly WorkflowRunSubagentInput[];
   workflowCacheEntries: ReadonlyMap<string, WorkflowRunCacheEntry>;
+  /**
+   * Whether every known workflow run has been read once. Until then the tree
+   * reports loading, so a saved focus on a run is not mistaken for a removed
+   * node. It latches, so a run launched later does not flip the tree back.
+   */
   workflowReadsSettledOnce: boolean;
   workflowAcquisitions: Map<
     string,
@@ -305,6 +317,7 @@ function publishWhenTreeOrStateChanges(
   publish(record);
 }
 
+/** A background Claude agent's process status, and when it settled. */
 interface BackgroundAgentState {
   readonly status: BackgroundProcessStatus;
   readonly settledAt?: number;
@@ -357,6 +370,14 @@ function sameStatuses(
   return same;
 }
 
+/**
+ * A cloud root's messages with each delegate's latest own card at its live
+ * state: a cloud card keeps its first state (CAN-7133). Only the root's own
+ * cards are overlaid; a snapshot with no card there adds nothing. Earlier
+ * runs' cards keep their own run and state. A live run newer than any card
+ * is shown beside the latest card, as a run of its own; an older one is
+ * ignored.
+ */
 function withLiveCards(
   messages: readonly ChatMessage[],
   live: ReadonlyMap<string, AgentDelegationSnapshot>,
@@ -603,6 +624,7 @@ async function readTree(record: MutableTreeRecord): Promise<void> {
     return;
   }
   if (record.cloud || record.paired) {
+    // Main holds no cloud or paired-computer delegate: the root's own cards are the whole tree.
     record.latestEntries = [];
     record.managedEntryMap = EMPTY_MANAGED_ENTRIES;
     record.initialReadSettled = true;
@@ -644,6 +666,7 @@ async function readTree(record: MutableTreeRecord): Promise<void> {
   }
 }
 
+/** Adds one hook consumer and starts the shared read/activity subscriptions. */
 export function acquireSubagentTree(
   scope: SubagentHostScope,
   rootChatId: string,
@@ -679,6 +702,7 @@ export function acquireSubagentTree(
   };
 }
 
+/** Updates just the root tab's messages/title projection for one active query. */
 export function updateSubagentTreeRootChat(
   scope: SubagentHostScope,
   rootChatId: string,
@@ -688,6 +712,7 @@ export function updateSubagentTreeRootChat(
     readonly title: string;
     readonly messages: readonly ChatMessage[] | null;
     readonly agentUsage?: Readonly<Record<string, AgentUsage>>;
+    /** A paired root's computer serves its workflow runs (CAN-9433). */
     readonly pairedWorkflowRuns?: boolean;
   },
 ): void {
@@ -716,6 +741,7 @@ export function updateSubagentTreeRootChat(
       useActivityStore.getState().bgProcesses[worktreeKey] ?? [],
     );
     updateLoadedInputs(record);
+    // A cloud root has no workflow runs; a paired root's are read by ids.
     updateWorkflowLocations(
       record,
       nextMessages === null ||
@@ -737,6 +763,10 @@ export function updateSubagentTreeRootChat(
   }
 }
 
+/**
+ * Sets a cloud root's live delegate snapshots (CAN-7133). A local root's
+ * tree reads main, so it ignores them.
+ */
 export function updateSubagentTreeLiveSnapshots(
   scope: SubagentHostScope,
   rootChatId: string,
@@ -750,6 +780,8 @@ export function updateSubagentTreeLiveSnapshots(
   if (buildTree(record)) publish(record);
 }
 
+// A paired computer's trees, focus and unsent subagent drafts go with it on
+// sign-out, another account's sign-in or unpairing (CAN-9433).
 registerPairedTeardown('subagent trees and drafts', (drops): void => {
   records.forEach((record, key): void => {
     if (!drops(record.scope.projectId)) return;
@@ -804,6 +836,7 @@ function retrySubagentTreeRead(
   void readTree(record);
 }
 
+/** Test-only state cleanup; production records are retained as cheap snapshots. */
 export function resetSubagentTreeStoreForTests(): void {
   records.forEach((record: MutableTreeRecord): void => {
     if (record.activityTimer !== null) clearTimeout(record.activityTimer);

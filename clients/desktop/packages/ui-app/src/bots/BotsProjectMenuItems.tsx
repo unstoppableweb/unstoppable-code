@@ -13,9 +13,18 @@ export interface BotsProjectUnpinMenuItemsProps {
   readonly snapshot: BotsSnapshot;
   readonly projectId: string;
   readonly actions: BotsSidebarActions;
+  /**
+   * The host's menu pick: it closes its menu, then runs the row's
+   * `onSelect` unless the row is disabled.
+   */
   readonly onSelect: (item: ActionMenuItem<string>) => void;
 }
 
+/**
+ * The "Unpin <name> Bot" rows of a project's own menu (CAN-8938), one per
+ * Bot pinned to the project, rendered inside the host's project menu.
+ * Renders nothing when no Bot is pinned to it.
+ */
 export function BotsProjectUnpinMenuItems({
   snapshot,
   projectId,

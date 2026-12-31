@@ -18,6 +18,13 @@ function requiresExactToolUseId(toolName: string): boolean {
   );
 }
 
+/**
+ * Match the chat's question record for a transcript ask-user `tool_use` block
+ * and normalize it into one state. Async records render through their own
+ * text block, so they never match a synchronous tool call. A dismissal wins
+ * over a contradictory `answeredAt`, so a dismissed record never exposes an
+ * answer.
+ */
 export function findAskUserQuestionRecordState(
   pendingQuestions: readonly PendingQuestion[],
   toolName: string,
@@ -41,6 +48,8 @@ export function findAskUserQuestionRecordState(
   if (record.answeredAt !== undefined) {
     return {
       kind: 'answered',
+      // Persisted and projected answers are already redacted; `secret` keeps
+      // the answers block masking freeform text as defense in depth.
       answers: answersToDisplay(record.answers ?? [], record.questions),
     };
   }

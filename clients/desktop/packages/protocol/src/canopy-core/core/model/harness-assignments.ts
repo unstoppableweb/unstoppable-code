@@ -23,6 +23,26 @@ import {
   CoreModelHarnessSchema,
 } from './harness-overrides';
 
+// ---------------------------------------------------------------------------
+// Model harness assignments on the core (CAN-9905, model catalog CAN-5092).
+//
+// The core runs the assignment policy: which harness each model runs on, from
+// the saved overrides it writes (`core.model.harnessOverrides`) and the model
+// catalog. Until the core discovers models itself, Electron main publishes its
+// live catalog as host facts (`core.model.catalog.hostFacts.publish`); the
+// core answers `catalogPending` until the first publish after it starts.
+// Electron main follows the snapshots and keeps its in-process copy for its
+// readers, but no longer computes it while the core answers.
+//
+// The grant is the overrides grant: only Electron main's own session holds it.
+//
+// CAN-4706: the desktop CLI reads the saved overrides with
+// `core.model.harnessAssignments.overrides.get` under its own read-only grant
+// and builds its snapshot over its own catalog. It never publishes a catalog:
+// the core holds one host's facts, and they are Electron main's.
+// ---------------------------------------------------------------------------
+
+/** Read-only: every caller but a renderer window holds it, the desktop CLI included. */
 export const CORE_MODEL_HARNESS_ASSIGNMENTS_READ_GRANT =
   'core.model.harnessAssignments.read' as const;
 
@@ -32,6 +52,7 @@ const ModelIdSchema = z
   .string()
   .max(1_024)
   .refine(isSyntacticallyValidModelId, 'Expected a model id.');
+/** Catalog lists are copied as main holds them; the policy checks the ids. */
 const CatalogIdSchema = z.string().min(1).max(1_024);
 const CatalogIdsSchema = z.array(CatalogIdSchema).max(MAX_MODELS);
 const CatalogMapSchema = boundedRecord(
@@ -50,6 +71,7 @@ export const CoreModelHarnessSourceSchema = z.enum([
   'ollama',
 ]);
 
+/** The policy's catalog projection (execution-engine `ModelHarnessCatalog`). */
 export const CoreModelHarnessCatalogFactsSchema = z.strictObject({
   claudeModels: CatalogIdsSchema,
   codexModels: CatalogIdsSchema,
@@ -96,9 +118,17 @@ export type CoreModelHarnessAssignmentSnapshot = z.output<
   typeof CoreModelHarnessAssignmentSnapshotSchema
 >;
 
+/** Which host's catalog a snapshot was computed from, and its publish epoch. */
 const HostInstanceIdSchema = z.string().min(1).max(128);
 const EpochSchema = z.number().int().positive();
 
+/**
+ * `ready`: the snapshot over the latest host facts and the saved overrides
+ * (`overrides`, normalized over the catalog aliases). A file from a newer app
+ * version reads as no overrides, as Electron main always read it; only a
+ * change refuses it. `catalogPending`: no host has published facts since the
+ * core started.
+ */
 export const CoreModelHarnessAssignmentsStateSchema = z.discriminatedUnion(
   'state',
   [
@@ -123,8 +153,11 @@ const ReadyStateSchema = CoreModelHarnessAssignmentsStateSchema.options[0];
 
 export const CoreModelHarnessCatalogHostFactsPublishParamsSchema =
   z.strictObject({
+    /** One per Electron main process; a new one replaces any older facts. */
     hostInstanceId: HostInstanceIdSchema,
+    /** Raised by the host on each publish; an older epoch is ignored. */
     epoch: EpochSchema,
+    /** The host's newest revision, so revisions never go back after a restart. */
     revisionFloor: z.number().int().nonnegative(),
     catalog: CoreModelHarnessCatalogFactsSchema,
   });
@@ -138,6 +171,7 @@ export const CORE_MODEL_HARNESS_ASSIGNMENTS_ERROR_CODES = [
   'core.model.harnessAssignments.unknownModel',
   'core.model.harnessAssignments.notConfigurable',
   'core.model.harnessAssignments.invalidHarness',
+  // File outcomes keep the overrides store's codes and words.
   'core.model.harnessOverrides.conflict',
   'core.model.harnessOverrides.unsupportedVersion',
   'core.model.harnessOverrides.unreadable',
@@ -153,6 +187,11 @@ const readError = inherentOperationErrorSchema([
   'core.model.harnessOverrides.unreadable',
 ]);
 
+/**
+ * The saved overrides as stored, uncapped as the file has always been; a file
+ * from a newer app version reads as none. The caller normalizes them over its
+ * own catalog aliases.
+ */
 export const CoreModelHarnessSavedOverridesSchema = z.strictObject({
   overrides: z.record(ModelIdSchema, CoreModelHarnessSchema),
 });
@@ -162,6 +201,7 @@ export type CoreModelHarnessSavedOverrides = z.output<
 
 export const CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
+    // Reads the file and nothing else: no catalog, no policy, no write.
     'core.model.harnessAssignments.overrides.get': defineCanopyQuery({
       plane: 'core',
       domain: 'model',
@@ -184,6 +224,8 @@ const changeParams = {
 
 export const CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
+    // The policy and the overrides compare-and-swap run together under the
+    // core's queue; another writer's change is read again, three times.
     'core.model.harnessAssignments.set': defineCanopyInstruction({
       plane: 'core',
       domain: 'model',
@@ -209,6 +251,7 @@ export const CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS =
       result: ReadyStateSchema,
       error: changeError,
     }),
+    // Main's live catalog, until the core discovers models itself.
     'core.model.catalog.hostFacts.publish': defineCanopyInstruction({
       plane: 'core',
       domain: 'model',
@@ -230,6 +273,8 @@ export const CoreModelHarnessAssignmentsEventsParamsSchema = z.strictObject({
 
 export const CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS =
   defineCanopyStreamRegistry('core', {
+    // Live only: opens with the current state, then one item per new
+    // revision or publish. A reattach gets the current state again.
     'core.model.harnessAssignments.events': defineCanopyStream({
       plane: 'core',
       domain: 'model',
@@ -248,6 +293,7 @@ export const CORE_MODEL_HARNESS_ASSIGNMENTS_STREAM_DEFINITIONS =
     }),
   });
 
+/** Every operation the daemon serves for model harness assignments. */
 export const CORE_MODEL_HARNESS_ASSIGNMENTS_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_MODEL_HARNESS_ASSIGNMENTS_QUERY_DEFINITIONS),
   ...Object.keys(CORE_MODEL_HARNESS_ASSIGNMENTS_INSTRUCTION_DEFINITIONS),

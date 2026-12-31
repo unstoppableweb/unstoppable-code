@@ -24,19 +24,32 @@ import type { ToolApprovalCardHandle } from './ToolApprovalCard';
 
 export interface SecretInputApprovalCardProps {
   pending: ApprovalPromptRequest & { secretInput: SecretInputApprovalPrompt };
+  /** Deny goes through the ordinary decision. */
   onRespond: (
     requestId: string,
     decision: ApprovalPromptDecision,
   ) => Promise<void>;
+  /**
+   * Allow, with the secret, through the host's dedicated secret channel.
+   * Without it the card can only deny: a secret never travels as an
+   * ordinary decision.
+   */
   onRespondSecretInput?: (
     requestId: string,
     bindingId: string,
     secret: string,
   ) => Promise<void>;
   focusHandleRef?: Ref<ToolApprovalCardHandle>;
+  /** Renders the request read-only instead of the secret input and buttons. */
   readOnlyHint?: ReactNode;
 }
 
+/**
+ * An approval that needs a secret, such as an AI gateway API key. The field
+ * is masked and blocked from session replay, and the value lives only in
+ * this card: it is cleared as it is sent, and dropped with the card. Leaving
+ * it empty reuses the key already saved for the same endpoint.
+ */
 export const SecretInputApprovalCard = memo(function SecretInputApprovalCard({
   pending,
   onRespond,
@@ -97,6 +110,7 @@ export const SecretInputApprovalCard = memo(function SecretInputApprovalCard({
       aria-labelledby={titleId}
       aria-describedby={pending.description ? descriptionId : undefined}
       tabIndex={-1}
+      // A pending-input form: the neutral group box (docs/design/surfaces.md).
       className={surfaceClassName({
         variant: 'subtle',
         corner: '16',

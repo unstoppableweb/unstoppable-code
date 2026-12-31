@@ -58,6 +58,7 @@ export function jsonRpcError(
   };
 }
 
+// Error text can carry paths and workspace ids, so it goes to the log, never to the model.
 export function jsonRpcInternalError(
   id: unknown,
   error: unknown,

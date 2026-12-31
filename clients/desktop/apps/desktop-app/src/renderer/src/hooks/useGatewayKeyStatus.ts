@@ -6,14 +6,21 @@ import {
 } from '@/lib/integrationConnectionEvents';
 import { useCanopyCloudAccountState } from './useCanopyCloudAccountState';
 
+/**
+ * This computer's key for an organization's AI gateway at `baseUrl`, read
+ * again whenever a key changes. `loading` while there is no gateway to read.
+ */
 export function useGatewayKeyStatus(
   organizationId: string | null,
   baseUrl: string | null,
   revision = 0,
+  /** The gateway in the owner's list (CAN-10012); omitted means the default. */
   gatewayId?: string,
 ): AiGatewayDeviceKeyStatus {
   const [status, setStatus] = useState<AiGatewayDeviceKeyStatus>('loading');
   const [changes, setChanges] = useState(0);
+  // A routing change, such as "Use only my AI gateway", can clear this
+  // computer's opt-out without touching a key.
   const { account } = useCanopyCloudAccountState();
   useEffect(() => {
     if (organizationId === null) return undefined;
@@ -27,6 +34,8 @@ export function useGatewayKeyStatus(
         (changed, changedGateway) => {
           if (
             changed === organizationId &&
+            // Without an id this reads the default, whichever
+            // id a change names, so any change re-reads it.
             (gatewayId === undefined ||
               changedGateway === undefined ||
               changedGateway === gatewayId)

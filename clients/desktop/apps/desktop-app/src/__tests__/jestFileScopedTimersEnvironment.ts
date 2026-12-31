@@ -6,6 +6,22 @@ const noop = (): void => undefined;
 type Environment = InstanceType<typeof TestEnvironment>;
 type ModernTimers = NonNullable<Environment['fakeTimersModern']>;
 
+/*
+ * A file that relaunches main with `jest.resetModules()` loads a fresh module
+ * set each time, a few hundred megabytes for main's graph. Two Jest internals
+ * kept every earlier set until the file ended, so one golden outgrew a
+ * worker's 4 GB heap on CI (CAN-8098). The two helpers below let an earlier
+ * set be collected once nothing of the test's own holds it.
+ */
+
+/**
+ * Jest keeps every global a file replaces until the file ends, so each fake
+ * clock that `jest.useRealTimers()` or another `jest.useFakeTimers()`
+ * uninstalls stays reachable, and so do the callbacks still pending on it.
+ * Once uninstalled those timers can only fire through an advance still
+ * running on that clock, such as one whose callback switched clocks, so clear
+ * them first, or, while an advance runs, once every advance has settled.
+ */
 function clearFakeTimersBeforeUninstall(
   timers: Environment['fakeTimersModern'],
 ): void {
@@ -88,6 +104,13 @@ function clearFakeTimersBeforeUninstall(
   };
 }
 
+/**
+ * `jest.spyOn` records a restore for `jest.restoreAllMocks()`, and the spy's
+ * own `mockRestore()` leaves it recorded, holding the spied object, such as a
+ * module's exports, until the file ends. Every spy gets its mock and restore
+ * from the mocker's `_makeComponent`, so tie each mock's `mockRestore()` to
+ * forgetting exactly the restore it was made with.
+ */
 function forgetRestoredSpies(mocker: Environment['moduleMocker']): void {
   if (mocker === null) {
     throw new Error(
@@ -133,12 +156,17 @@ function forgetRestoredSpies(mocker: Environment['moduleMocker']): void {
   });
 }
 
+/** The part of a jest-circus describe block `releaseFinishedTests` reads. */
 interface DescribeBlock {
   readonly parent?: DescribeBlock;
   readonly children?: readonly unknown[];
   readonly hooks?: readonly unknown[];
 }
 
+/**
+ * The values Jest's global proxy keeps after a file replaced or deleted
+ * them on the global, to scrub at teardown.
+ */
 function leftoverGlobals(environment: Environment): unknown[] {
   const proxy: unknown = Reflect.get(environment, '_globalProxy');
   const leftovers: unknown =
@@ -150,96 +178,46 @@ function leftoverGlobals(environment: Environment): unknown[] {
       'jest-environment-node no longer keeps replaced globals in _globalProxy.leftovers; update jestFileScopedTimersEnvironment.',
     );
   }
+  // Jest reassigns the array only in its own teardown.
   return leftovers;
 }
 
-function recordFailureStacks(
-  errors: unknown,
-  failureStacks: Set<unknown>,
-  field: string,
-): void {
-  if (!Array.isArray(errors)) {
-    throw new Error(
-      `jest-circus no longer lists ${field} in an array; update jestFileScopedTimersEnvironment.`,
-    );
-  }
-  for (const error of errors) {
-    if (Array.isArray(error)) failureStacks.add(error[1]);
-  }
-}
-
-function recordTestFailureStacks(
-  block: DescribeBlock,
-  failureStacks: Set<unknown>,
-): void {
-  for (const child of block.children ?? []) {
-    if (typeof child !== 'object' || child === null) continue;
-    const type: unknown = Reflect.get(child, 'type');
-    if (type === 'test') {
-      recordFailureStacks(
-        Reflect.get(child, 'errors'),
-        failureStacks,
-        'test errors',
-      );
-      recordFailureStacks(
-        Reflect.get(child, 'retryReasons'),
-        failureStacks,
-        'test retry reasons',
-      );
-    } else if (type === 'describeBlock') {
-      recordTestFailureStacks(child, failureStacks);
-    }
-  }
-}
-
-function formatFinishedStack(
-  entry: object,
-  failureStacks: ReadonlySet<unknown>,
-): void {
-  if (!Reflect.has(entry, 'asyncError')) {
-    throw new Error(
-      'jest-circus no longer stores definition stacks in asyncError; update jestFileScopedTimersEnvironment.',
-    );
-  }
-  const error: unknown = Reflect.get(entry, 'asyncError');
-  if (
-    typeof error === 'object' &&
-    error !== null &&
-    !failureStacks.has(error)
-  ) {
-    Reflect.get(error, 'stack');
-  }
-}
-
-function releaseDescribeFunctions(
-  block: DescribeBlock,
-  failureStacks: ReadonlySet<unknown>,
-): void {
+/**
+ * Replaces the function of each test and hook in a finished describe block,
+ * nested blocks included, with a no-op, so Jest's record of them no longer
+ * holds what they closed over.
+ */
+function releaseDescribeFunctions(block: DescribeBlock): void {
   if (block.children === undefined || block.hooks === undefined) {
     throw new Error(
       'jest-circus describe blocks no longer list children and hooks; update jestFileScopedTimersEnvironment.',
     );
   }
   for (const hook of block.hooks) {
-    if (typeof hook === 'object' && hook !== null) {
-      formatFinishedStack(hook, failureStacks);
+    if (typeof hook === 'object' && hook !== null)
       Reflect.set(hook, 'fn', noop);
-    }
   }
   for (const child of block.children) {
     if (typeof child !== 'object' || child === null) continue;
     const type: unknown = Reflect.get(child, 'type');
-    if (type === 'test') {
-      formatFinishedStack(child, failureStacks);
-      Reflect.set(child, 'fn', noop);
-    } else if (type === 'describeBlock') {
-      releaseDescribeFunctions(child, failureStacks);
-    }
+    if (type === 'test') Reflect.set(child, 'fn', noop);
+    else if (type === 'describeBlock') releaseDescribeFunctions(child);
   }
 }
 
+/**
+ * Jest runs many test files in one worker process, and a file's teardown
+ * leaves the real timers it armed running. An unref'd debounce, such as the
+ * observability service's flush, then fires while a later file in the worker
+ * runs: it writes with the earlier file's data root, through the `node:fs`
+ * module every file in the worker shares, so a golden guarding its own data
+ * root sees a write it never made (CAN-7662). Cancel a file's pending timers
+ * when its environment tears down, and any it arms afterwards, as if each file
+ * ran in its own process.
+ */
 export default class FileScopedTimersEnvironment extends TestEnvironment {
   private readonly pending = new Set<NodeJS.Timeout>();
+  /** The real timers the running test armed, with `releaseFinishedTests`. */
   private readonly armedByTest: { current: Set<NodeJS.Timeout> | null } = {
     current: null,
   };
@@ -320,6 +298,8 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
       clearInterval: clearFileTimer,
     };
     Object.assign(this.global, fileTimers);
+    // Legacy fake timers saved the real APIs before this constructor replaced
+    // them, and useRealTimers() would put those back untracked.
     const legacyApis: unknown =
       this.fakeTimers === null
         ? undefined
@@ -332,7 +312,34 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
     Object.assign(legacyApis, fileTimers);
     clearFakeTimersBeforeUninstall(this.fakeTimersModern);
     forgetRestoredSpies(this.moduleMocker);
+    /*
+     * Opt-in, with the docblock `@jest-environment-options
+     * {"releaseFinishedTests": true}`, for a file that relaunches main with
+     * `jest.resetModules()` in test after test. Three things held each
+     * relaunched module set, a few hundred megabytes, after the test that
+     * made it ended, so one golden outgrew a worker's heap (CAN-9907):
+     * - a module singleton's real timer, such as a retry that re-arms for
+     *   half an hour: cancel the real timers a test armed, its hooks
+     *   included, once it ends, and the rest as each top-level describe ends;
+     * - every value a test replaced or deleted on the global, such as a
+     *   jsdom window with a mounted React tree, which Jest keeps until the
+     *   file ends: forget those once each test ends;
+     * - each finished test's and hook's function, which Jest keeps until the
+     *   file ends and which closes over its describe's module handles: drop
+     *   them once their describe ends, after its last retry.
+     * Two limits follow. A timer a test armed doesn't outlive it, not even
+     * into its describe's `afterAll`, and not when a module loaded in
+     * `beforeAll` armed it lazily and keeps its handle, so a guard such as
+     * `if (timer) return` in that module never arms it again; relaunch such
+     * a module in each test instead. A timer that work a test left running
+     * arms after the test ends is the next test's, or, armed before that test
+     * starts, lasts until its top-level describe ends. And tests can't run
+     * concurrently, since each timer belongs to the one test running.
+     * Only an opted-in file gets the handler: Jest awaits it on every event,
+     * which would shift other files' microtask order.
+     */
     const options = args[0].projectConfig.testEnvironmentOptions;
+    // The opt-in's earlier name would otherwise turn it off without a word.
     if (options['cancelRealTimersPerDescribe'] !== undefined) {
       throw new Error(
         'The cancelRealTimersPerDescribe environment option is now releaseFinishedTests.',
@@ -340,10 +347,10 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
     }
     if (options['releaseFinishedTests'] !== true) return;
     const leftovers = leftoverGlobals(this);
-    const releaseFinished = (
-      event: { name: string; describeBlock?: DescribeBlock },
-      state: { unhandledErrors?: unknown },
-    ): void => {
+    const releaseFinished = (event: {
+      name: string;
+      describeBlock?: DescribeBlock;
+    }): void => {
       if (event.name === 'test_start') {
         if (armedByTest.current !== null) {
           throw new Error(
@@ -353,6 +360,7 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
         armedByTest.current = new Set();
         return;
       }
+      // A skipped or todo test ends without test_done.
       if (event.name === 'test_skip' || event.name === 'test_todo') {
         armedByTest.current = null;
         return;
@@ -363,19 +371,16 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
           clearTimeout(timer);
         }
         armedByTest.current = null;
+        // Forgotten, not scrubbed as Jest's teardown would: a describe can
+        // still use a value after a test removes it from the global, such as
+        // a jsdom window its beforeAll made.
         leftovers.splice(0);
         return;
       }
       const block = event.describeBlock;
       if (event.name !== 'run_describe_finish' || block === undefined) return;
-      const failureStacks = new Set<unknown>();
-      recordFailureStacks(
-        state.unhandledErrors,
-        failureStacks,
-        'unhandled errors',
-      );
-      recordTestFailureStacks(block, failureStacks);
-      releaseDescribeFunctions(block, failureStacks);
+      releaseDescribeFunctions(block);
+      // Only Jest's root block has no parent.
       if (block.parent === undefined || block.parent.parent !== undefined)
         return;
       for (const timer of pending) clearTimeout(timer);

@@ -18,14 +18,36 @@ import {
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import { parseLaunchPluginCollections } from './plugin-collections';
 
+/*
+ * A same-target child's own plugin collections and model aliases on a cloud
+ * runner's pipeline host (CAN-6868 follow-up 3).
+ *
+ * The run's core resolved the parent's at launch, keyed by id. A child that
+ * declares its own asks the core again before it starts or resumes, with
+ * `owner.pipeline.childCapabilities`: the core resolves them for the run's
+ * person under the run's owner, installs what they need on this worker, and
+ * answers in the launch's shapes. They are kept for that child alone: its
+ * execution resolves its collections from them (the executor names the
+ * execution it resolves for), and its check classifies its steps with them,
+ * so a child never gets its parent's collection or alias of the same id,
+ * nor its parent a child's.
+ */
+
+/** A child's own collections and aliases, as its core resolved them. */
 export interface ChildCapabilities {
   readonly pluginCollections: Readonly<
     Record<string, ResolvedPipelinePluginCollectionSnapshot>
   >;
   readonly modelAliases: Readonly<Record<string, DaemonModelAliasResolution>>;
+  /**
+   * The child's definition with the cloud models its run's person chose
+   * when the run started (CAN-7044), which it runs instead; absent when no
+   * step's model changes.
+   */
   readonly pipeline?: Pipeline;
 }
 
+/** Whether a child workflow declares plugin collections or model aliases. */
 export function declaresOwnCapabilities(
   pipeline: Pick<Pipeline, 'model_aliases' | 'plugin_collections'>,
 ): boolean {
@@ -35,9 +57,11 @@ export function declaresOwnCapabilities(
   );
 }
 
+/** The message a child gets when its core can't resolve its own. */
 const UNRESOLVED =
   "The cloud couldn't resolve this child workflow's plugin collections and model aliases.";
 
+/** The definition the core answered, or null when it isn't one. */
 function answeredPipeline(document: string): Pipeline | null {
   try {
     const parsed: unknown = JSON.parse(document);
@@ -53,7 +77,13 @@ function answeredPipeline(document: string): Pipeline | null {
 }
 
 export interface ChildCapabilityStore {
+  /**
+   * Asks the run's core for the child's own collections and aliases and
+   * keeps them for it; throws the core's refusal, or a non-disclosing
+   * message, when they can't be resolved.
+   */
   resolve(request: ChildPipelineAdmissionRequest): Promise<ChildCapabilities>;
+  /** The child's, once resolved; undefined for any other execution. */
   of(executionId: string): ChildCapabilities | undefined;
 }
 
@@ -61,6 +91,7 @@ export function createChildCapabilityStore(run: {
   readonly client: PipelineOwnerClient;
   readonly executionId: string;
   readonly owner: WorkerPipelineHostRequest['owner'];
+  /** The run's own: a cancelled or checkpointed run withdraws the request. */
   readonly signal?: AbortSignal;
 }): ChildCapabilityStore {
   const byChild = new Map<string, ChildCapabilities>();
@@ -85,6 +116,7 @@ export function createChildCapabilityStore(run: {
         },
         {
           executionId: run.executionId,
+          // The step that starts the child: the run's, or one of its children's.
           childExecutionId:
             step.executionId === run.executionId ? null : step.executionId,
           jobId: step.jobId,
@@ -130,6 +162,11 @@ export function createChildCapabilityStore(run: {
   };
 }
 
+/**
+ * The executor's collection resolver for a run whose children may hold
+ * their own: an execution with its own resolves from them, any other from
+ * the launch's.
+ */
 export function childAwarePluginCollectionResolver(
   launch: Readonly<Record<string, ResolvedPipelinePluginCollectionSnapshot>>,
   children: Pick<ChildCapabilityStore, 'of'> | null,

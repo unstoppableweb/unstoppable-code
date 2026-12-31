@@ -37,6 +37,7 @@ static napi_status append_row(napi_env env, napi_value result, uint32_t index,
   napi_value row, start_time, state;
   char identity[32];
   struct timeval start = entry->kp_proc.p_starttime;
+  // Crash coordination only distinguishes stopped and exited processes.
   const char *state_code = entry->kp_proc.p_stat == SSTOP ? "T" :
                            entry->kp_proc.p_stat == SZOMB ? "Z" : "?";
   int written = snprintf(identity, sizeof(identity), "%" PRIdMAX ".%06d",

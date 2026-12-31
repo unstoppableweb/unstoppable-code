@@ -8,11 +8,17 @@ import {
 
 const POLL_INTERVAL_MS = 2_000;
 
+/** How a host reads one run, from `WorkflowRunReaderFactory`. */
 export interface WorkflowRunReader<T extends WorkflowRunCardState> {
   readonly read: () => Promise<T | null>;
+  /** Keep polling after a failed read, as a resuming session can recover. */
   readonly retryOnError: boolean;
 }
 
+/**
+ * Called when polling starts for a run; `null` when the host can't read it.
+ * Keep it stable while the run's identity holds: a new one restarts polling.
+ */
 export type WorkflowRunReaderFactory<T extends WorkflowRunCardState> =
   () => WorkflowRunReader<T> | null;
 
@@ -22,9 +28,15 @@ interface WorkflowRunPollState<T> {
   loading: boolean;
 }
 
+/**
+ * Load a workflow run-state through the host's reader and poll while it is
+ * non-terminal. Returns the latest run-state plus a first-load `loading` flag.
+ */
 export function useWorkflowRunPoll<T extends WorkflowRunCardState>(
+  /** The run's identity in its scope, or `null` when there's no run to read. */
   identity: string | null,
   createReader: WorkflowRunReaderFactory<T>,
+  /** Hint from the background process: stop polling once Canopy marks it done. */
   processStatusTerminal: boolean,
 ): { run: T | null; loading: boolean } {
   const [state, setState] = useState<WorkflowRunPollState<T>>({

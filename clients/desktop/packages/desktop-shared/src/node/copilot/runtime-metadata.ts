@@ -41,6 +41,7 @@ function isCopilotRuntimeConfig(value: unknown): value is CopilotRuntimeConfig {
 function config(): CopilotRuntimeConfig {
   if (typeof __CANOPY_COPILOT_CLI__ !== 'undefined')
     return __CANOPY_COPILOT_CLI__;
+  // Direct tsx/CLI development fallback; packaged builds inject only this entry.
   const manifest: unknown = JSON.parse(
     readFileSync(resolve(__dirname, '../../../../../package.json'), 'utf8'),
   );
@@ -53,6 +54,11 @@ function config(): CopilotRuntimeConfig {
 const metadata = config();
 export const COPILOT_RUNTIME_VERSION = metadata.version;
 
+/**
+ * The pinned artifact for a host, or undefined when none is pinned. Linux pins
+ * are GitHub's glibc builds; like every platform, the launch check is the
+ * pinned executable digest.
+ */
 export function getCopilotRuntimeArtifact(
   platform: string = process.platform,
   arch: string = process.arch,

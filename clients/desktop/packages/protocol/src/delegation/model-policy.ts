@@ -1,3 +1,14 @@
+/**
+ * Allowed models for managed delegation: a device-level policy that narrows
+ * which model and billing route a managed delegate may start on. It grants no
+ * access; it intersects every existing auth, organization and billing check.
+ *
+ * Identity: a model is its exact configured runtime model ID (an Agent is
+ * evaluated by its resolved base model). A route key is `<harness>:<billing>`,
+ * built only from non-secret catalog facts. Global billing groups address
+ * every route that bills the same way, including routes added later.
+ */
+
 export type ManagedDelegationBillingKind =
   | 'account'
   | 'api-key'
@@ -9,8 +20,14 @@ export type ManagedDelegationModelPolicyMode = 'all' | 'selected';
 export interface ManagedDelegationModelPolicy {
   readonly version: 1;
   readonly mode: ManagedDelegationModelPolicyMode;
+  /** All models: billing groups switched off. Anything else is allowed. */
   readonly disabledBillingGroups: readonly string[];
+  /** Selected models: active membership only. */
   readonly selectedModelIds: readonly string[];
+  /**
+   * Allowed route keys per model, kept for deselected models too so a
+   * reselection restores the earlier choice. Never grants access by itself.
+   */
   readonly modelRoutes: Readonly<Record<string, readonly string[]>>;
 }
 
@@ -21,6 +38,7 @@ export const MANAGED_DELEGATION_MODEL_POLICY_LIMITS = Object.freeze({
   idLength: 1024,
 });
 
+/** Policy that admits nothing; used when a saved policy cannot be read. */
 export const FAIL_CLOSED_MANAGED_DELEGATION_MODEL_POLICY: ManagedDelegationModelPolicy =
   Object.freeze({
     version: 1,
@@ -49,9 +67,15 @@ function boundedIds(value: unknown, limit: number): string[] | undefined {
   return ids;
 }
 
+/**
+ * `undefined` (no saved policy) is the legacy default: All models, every
+ * route allowed. A present but malformed policy fails closed, so the user sees
+ * "No models are allowed" and can repair it, instead of silently widening.
+ */
 export function normalizeManagedDelegationModelPolicy(
   value: unknown,
 ): ManagedDelegationModelPolicy | undefined {
+  // Only an absent policy is the legacy default; an explicit null is malformed.
   if (value === undefined) return undefined;
   if (!isRecord(value)) return FAIL_CLOSED_MANAGED_DELEGATION_MODEL_POLICY;
   const record = value;
@@ -89,6 +113,10 @@ export function normalizeManagedDelegationModelPolicy(
   };
 }
 
+/**
+ * True when the policy survives normalization, so a settings surface can
+ * refuse an edit instead of saving one that would read back fail-closed.
+ */
 export function managedDelegationModelPolicyFitsLimits(
   policy: ManagedDelegationModelPolicy,
 ): boolean {
@@ -98,6 +126,7 @@ export function managedDelegationModelPolicyFitsLimits(
   );
 }
 
+/** Maps a captured route's `billingAuthority` onto the policy's billing kinds. */
 export function managedDelegationBillingKind(
   billingAuthority: string,
 ): ManagedDelegationBillingKind {
@@ -111,6 +140,7 @@ export function managedDelegationBillingKind(
       return 'org-gateway';
     case 'user-credential':
       return 'api-key';
+    // native, account-proxy (the user's own accounts) and the E2E mock.
     default:
       return 'account';
   }
@@ -123,6 +153,11 @@ export function managedDelegationRouteKey(
   return `${harnessId}:${billing}`;
 }
 
+/**
+ * Hosted funding applies across harnesses, so one switch covers every
+ * current and future route funded that way. Provider-account and API-key
+ * routes are grouped per harness.
+ */
 export function managedDelegationBillingGroup(routeKey: string): string {
   const billing = routeKey.slice(routeKey.lastIndexOf(':') + 1);
   return billing === 'ai-credits' || billing === 'org-gateway'
@@ -161,6 +196,21 @@ export function evaluateManagedDelegationModelPolicy(
     : { allowed: false, reason: 'route_not_allowed' };
 }
 
+/** True when at least one of the given routes passes the policy. */
+export function managedDelegationModelHasAllowedRoute(
+  policy: ManagedDelegationModelPolicy | undefined,
+  modelId: string,
+  routeKeys: readonly string[],
+): boolean {
+  return routeKeys.some(
+    (key) => evaluateManagedDelegationModelPolicy(policy, modelId, key).allowed,
+  );
+}
+
+/**
+ * Route keys a newly selected model starts with: its known routes that the
+ * saved All models choices permit. Remembered choices win when present.
+ */
 export function initialManagedDelegationModelRoutes(
   policy: ManagedDelegationModelPolicy | undefined,
   modelId: string,
@@ -189,6 +239,7 @@ export function managedDelegationModelPolicyRefusal(
   return `${subject} for subagents. Change this in ${MANAGED_DELEGATION_MODEL_POLICY_SETTINGS_LOCATION}.`;
 }
 
+/** Settings catalog: one row per exact model, with its known routes. */
 export type ManagedDelegationRouteAvailability =
   | 'available'
   | 'unavailable'
@@ -205,10 +256,14 @@ export interface ManagedDelegationPolicyRoute {
 export interface ManagedDelegationPolicyModel {
   readonly modelId: string;
   readonly label: string;
+  /** Model author or vendor, when the catalog knows it. */
   readonly vendor?: string;
+  /** Model family for filtering, when the catalog declares one. */
   readonly family?: { readonly id: string; readonly label: string };
+  /** The provider (harness) the model runs on, for filtering. */
   readonly provider?: { readonly id: string; readonly label: string };
   readonly routes: readonly ManagedDelegationPolicyRoute[];
+  /** Set when the model itself cannot run, such as a disabled model. */
   readonly unavailableReason?: string;
 }
 

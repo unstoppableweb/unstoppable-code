@@ -11,18 +11,29 @@ import { BOT_MODE_NUDGE_COPY, botModeLabel } from './bot-mode-copy';
 
 export interface BotModeNudgeCardProps {
   readonly botName: string;
+  /** The class the streak is of. */
   readonly action: BotModeNudgeClass;
+  /** Approvals in the streak; every one counted was an Approve. */
   readonly count: number;
+  /** Switch was pressed: the Autopilot confirmation shows. */
   readonly confirming: boolean;
   readonly saving: boolean;
   readonly saveFailed: boolean;
   readonly onSwitch: () => void;
+  /** The confirmation's Cancel: back to the offer. */
   readonly onCancel: () => void;
+  /** The confirmation's button: saves Autopilot. */
   readonly onConfirm: () => void;
   readonly onNotNow: () => void;
+  /** Opens the Bot mode dialog over the chat. */
   readonly onSettings: () => void;
 }
 
+/**
+ * Bot modes S10 (CAN-10160): after a streak of approvals of one kind, offers
+ * to let the Bot do it on its own. Switch turns Autopilot on only through
+ * the same confirmation as the Bot mode dialog.
+ */
 export function BotModeNudgeCard({
   botName,
   action,
@@ -100,11 +111,17 @@ export function BotModeNudgeCard({
   );
 }
 
+/**
+ * "Mode changed to … by you." (CAN-10204): the row main records in a Bot's
+ * Primary chat when the person changes its mode, and what the S10 card
+ * leaves in a chat that is not the Primary. `null` is back to the default.
+ */
 export function BotModeChangedLine({
   mode,
   announce = false,
 }: {
   readonly mode: BotMode | null;
+  /** Announce it as it appears: the card's own line, not a stored row. */
   readonly announce?: boolean;
 }): JSX.Element {
   return (

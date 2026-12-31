@@ -34,6 +34,8 @@ import {
 
 const noop = (): void => undefined;
 
+// -------------------------------------------------------------- Usage
+
 const METER_VALUES: readonly number[] = [0, 0.4, 12, 45, 69, 70, 89, 90, 100];
 
 export function UsageMeterSection(): JSX.Element {
@@ -88,13 +90,18 @@ export function UsageActionsSection(): JSX.Element {
             />
           </MenuSurface>
         </SpecimenCell>
-        <SpecimenCell label="UsageActionRow, the popover's footer">
+        <SpecimenCell label="UsageActionRow">
+          <MenuSurface role="presentation" padding="readout" className="w-64">
+            <UsageActionRow label="See detailed breakdown" onClick={noop} />
+          </MenuSurface>
+        </SpecimenCell>
+        <SpecimenCell label="UsageActionRow, footer band">
           <MenuSurface
             role="presentation"
             padding="none"
             className="w-64 overflow-hidden"
           >
-            <UsageActionRow label="See detailed breakdown" onClick={noop} />
+            <UsageActionRow label="Manage usage" onClick={noop} band />
           </MenuSurface>
         </SpecimenCell>
         <SpecimenCell label="UsageTextAction">
@@ -198,6 +205,8 @@ export function UsageLimitSection(): JSX.Element {
     </SpecimenPanel>
   );
 }
+
+// ------------------------------------------------------ Wake + workflow
 
 const WAKE_REASONS: readonly WakeParkedReason[] = [
   'consecutive_limit',
@@ -326,6 +335,7 @@ const QUEUED_WATCHER = {
 } as const;
 const QUEUED_WATCHER_TEXT = 'Watcher fired.\nPR #8482 “Batch sidebar resizing”';
 
+/** A fired watcher's message waiting behind the running turn. */
 function QueuedWatcherSection(): JSX.Element {
   return (
     <SpecimenPanel title="QueuedWatcherRow">
@@ -446,6 +456,8 @@ export function WorkflowSection(): JSX.Element {
   );
 }
 
+// ---------------------------------------------- Uninstall + update marker
+
 type UninstallCase = 'ok' | 'message' | 'reject' | 'verb';
 
 export function UninstallSection(): JSX.Element {
@@ -493,6 +505,8 @@ export function UninstallSection(): JSX.Element {
     </SpecimenPanel>
   );
 }
+
+// -------------------------------------------------------------- Tooltips
 
 export function TooltipHandoffSection(): JSX.Element {
   const row = (

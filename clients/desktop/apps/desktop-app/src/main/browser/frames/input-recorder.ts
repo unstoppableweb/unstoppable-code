@@ -4,6 +4,7 @@ import { isCDPRecord, readCDPArray } from './cdp-decode';
 import type { NodeIdentity } from './frame-registry';
 import { remoteObjectId, remoteValue } from './host-cdp';
 
+/** Trusted input a frame target's document received while recording. */
 export type RecordedInput =
   | {
       type: 'pointerdown';
@@ -14,6 +15,12 @@ export type RecordedInput =
     }
   | { type: 'keydown'; key: string; at: number };
 
+/**
+ * The input the action dispatched, in the target document's coordinates,
+ * and when it sent it (`Date.now()` of the main process, the recorder's
+ * `at` is the renderer's: both read the same system clock, as the
+ * preload's attribution of main-frame input does).
+ */
 export type ExpectedInput = { at: number } & (
   | {
       type: 'pointerdown';
@@ -24,10 +31,17 @@ export type ExpectedInput = { at: number } & (
 );
 
 export interface InputRecorder {
+  /** Undefined when the recorder cannot be read (its document is gone). */
   read(): Promise<RecordedInput[] | undefined>;
+  /** Stops recording and releases it; idempotent. */
   dispose(): Promise<void>;
 }
 
+/**
+ * Host world, `this` is the frame's global: records trusted pointer and key
+ * input in the capture phase, as the preload does for the main frame, in a
+ * world page script cannot reach. Keeps the last 16.
+ */
 const RECORDER_FUNCTION = `function() {
   const log = [];
   const note = (event) => {
@@ -51,6 +65,7 @@ const RECORDER_FUNCTION = `function() {
 const READ_FUNCTION = 'function() { return this.read(); }';
 const STOP_FUNCTION = 'function() { this.stop(); }';
 
+/** Pixels a recorded point may differ from the dispatched one (rounding). */
 const POINT_TOLERANCE = 2;
 
 function decodeRecorded(value: unknown): RecordedInput | undefined {
@@ -73,10 +88,13 @@ function decodeRecorded(value: unknown): RecordedInput | undefined {
   return undefined;
 }
 
+/** Whether recorded input is the dispatched input. */
 export function inputMatches(
   recorded: RecordedInput,
   expected: ExpectedInput,
 ): boolean {
+  // Input recorded before the press was sent is someone else's (review R2
+  // finding 3), however well it matches.
   if (recorded.at < expected.at) return false;
   if (recorded.type === 'keydown')
     return expected.type === 'keydown' && recorded.key === expected.key;
@@ -88,6 +106,13 @@ export function inputMatches(
   );
 }
 
+/**
+ * Starts recording trusted input in the target's document, in its host
+ * world in its own session. Undefined when the frame is gone, shows
+ * another document than the target's (checked before the world is made,
+ * after, and after the recorder is installed, which it then removes), or
+ * the world cannot be made; the caller then cannot confirm delivery.
+ */
 export async function armInputRecorder(
   deps: ActionTargetDeps,
   identity: NodeIdentity,

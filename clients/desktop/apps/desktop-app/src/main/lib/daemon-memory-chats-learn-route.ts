@@ -1,4 +1,5 @@
 import { CanopyClientError } from '@canopy/core-client';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   CanopyOperationError,
   type CanopyHandlerContext,
@@ -21,8 +22,6 @@ import {
   isDaemonOwnerUnavailable,
   type ElectronDaemonOwnerClient,
 } from '../canopy-runtime/electron-daemon-owner';
-import { daemonWorktreeReadUnavailable } from '../canopy-runtime/electron-daemon-worktree-access';
-import { selectDaemonMemoryRoute } from './daemon-memory-session';
 import {
   resolveLocalMemoryScope,
   type ResolvedLocalMemoryScope,
@@ -41,7 +40,6 @@ import {
 } from '../memory/local/transcript-learning';
 import {
   ensureDaemonPipelineOwnerSettlement,
-  onDaemonPipelineOwnerClosed,
   setDaemonPipelineOwnerScopeHandler,
   type DaemonPipelineOwnerAnswer,
 } from '../pipelines/daemon-pipeline-owner';
@@ -53,17 +51,15 @@ const OWNER_SCOPE = 'core:memory';
 const DAEMON_OP = 'core.memory.chats.learn';
 const SKIPPED: MemoryChatsLearnResult = { status: 'skipped', notes: 0 };
 
+/**
+ * Which hosts route `core.memory.chats.learn` to `core-daemon` (CAN-9910 M2c).
+ * All desktop platforms including Windows are enabled; non-owner desktops
+ * (including Windows hosts without a daemon owner credential under
+ * CAN-5771 D19) fall back in process before send.
+ */
 export const DAEMON_MEMORY_CHATS_LEARN_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
-
-function replicaUnavailable(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'capability_unavailable',
-    message: 'Chat learning is not available for synced memory.',
-    retry: { kind: 'never' },
-  });
-}
 
 function toOpError(error: unknown): unknown {
   return error instanceof CanopyClientError
@@ -92,101 +88,12 @@ interface ActiveLearningRun {
 
 let activeLearningRun: ActiveLearningRun | null = null;
 
-interface DaemonLearningRun extends ActiveLearningRun {
-  readonly stopGuards: () => void;
-  openRequests: number;
-  lastRequestAt: number;
-}
-
-const DAEMON_RUN_IDLE_MS = 60_000;
-let daemonLearningRun: DaemonLearningRun | null = null;
-
-function endDaemonLearningRun(): void {
-  const run = daemonLearningRun;
-  daemonLearningRun = null;
-  run?.stopGuards();
-  run?.controller.abort();
-}
-
-function currentDaemonLearningRun(): DaemonLearningRun | null {
-  const run = daemonLearningRun;
-  if (
-    run?.openRequests === 0 &&
-    Date.now() - run.lastRequestAt > DAEMON_RUN_IDLE_MS
-  )
-    endDaemonLearningRun();
-  return daemonLearningRun;
-}
-
-async function startDaemonLearningRun(
-  workspaceId: string | undefined,
-): Promise<void> {
-  endDaemonLearningRun();
-  const before = readChatLearningHostState();
-  try {
-    await localMemoryRoutingSettled();
-    await confirmDeviceLocalRouting();
-  } catch {
-    return;
-  }
-  if (activeLearningRun || daemonLearningRun) return;
-  const { flagEnabled, chatsIdle, accountBound, accountId } =
-    readChatLearningHostState();
-  const scope: ActiveLearningRun['scope'] =
-    workspaceId === undefined
-      ? { scope: 'user' }
-      : { scope: 'workspace', workspaceId };
-  const initialScope = resolveLocalMemoryScope(scope);
-  const { location, signedInAccountId } = initialScope;
-  if (
-    !flagEnabled ||
-    !chatsIdle ||
-    !before.accountBound ||
-    !accountBound ||
-    accountId !== before.accountId ||
-    location !== 'device-local' ||
-    (signedInAccountId !== null && signedInAccountId !== accountId)
-  )
-    return;
-  const controller = new AbortController();
-  daemonLearningRun = {
-    accountId,
-    scope,
-    initialScope,
-    controller,
-    stopGuards: watchScopeLearningGuards(scope, initialScope, accountId, () =>
-      controller.abort(),
-    ),
-    openRequests: 0,
-    lastRequestAt: Date.now(),
-  };
-}
-
-async function serveMemoryOwnerRequest(
-  envelope: WorkerPipelineHostRequest,
-  signal: AbortSignal,
-): Promise<DaemonPipelineOwnerAnswer> {
-  const req = envelope.request;
-  if (req.action === 'owner.memory.chatsLearn.checkModel' && !activeLearningRun)
-    await startDaemonLearningRun(req.workspaceId);
-  const run = currentDaemonLearningRun();
-  if (run) run.openRequests += 1;
-  try {
-    return await handleMemoryOwnerRequest(envelope, signal);
-  } finally {
-    if (run) {
-      run.openRequests -= 1;
-      run.lastRequestAt = Date.now();
-    }
-  }
-}
-
 async function handleMemoryOwnerRequest(
   envelope: WorkerPipelineHostRequest,
   signal: AbortSignal,
 ): Promise<DaemonPipelineOwnerAnswer> {
   const req = envelope.request;
-  const run = activeLearningRun ?? daemonLearningRun;
+  const run = activeLearningRun;
   const runSignal = run?.controller.signal;
   const scopeOk = (): boolean => {
     if (!run || !runSignal || runSignal.aborted) return false;
@@ -203,18 +110,15 @@ async function handleMemoryOwnerRequest(
       ? state
       : null;
   };
-  const forRunScope = (workspaceId: string | undefined): boolean =>
-    workspaceId ===
-    (run?.scope.scope === 'workspace' ? run.scope.workspaceId : undefined);
   const boundSignal = (): AbortSignal =>
     runSignal ? AbortSignal.any([signal, runSignal]) : signal;
   switch (req.action) {
     case 'owner.memory.chatsLearn.hostState':
       return ownerOk({
         kind: 'memory.chatsLearn.hostState',
-        ...((run ? boundHostState() : readChatLearningHostState()) ?? {
+        ...(boundHostState() ?? {
           flagEnabled: false,
-          chatsIdle: readChatLearningHostState().chatsIdle,
+          chatsIdle: false,
           accountBound: false,
           accountId: null,
         }),
@@ -223,7 +127,6 @@ async function handleMemoryOwnerRequest(
       return ownerOk({
         kind: 'memory.chatsLearn.checkModel',
         admitted:
-          forRunScope(req.workspaceId) &&
           boundHostState() !== null &&
           (await checkChatLearningModelOnHost(req)) &&
           scopeOk(),
@@ -243,11 +146,7 @@ async function handleMemoryOwnerRequest(
     case 'owner.memory.chatsLearn.extractFacts':
       return ownerOk({
         kind: 'memory.chatsLearn.extractFacts',
-        ...(run &&
-        forRunScope(
-          req.scope.memory === 'workspace' ? req.scope.workspaceId : undefined,
-        ) &&
-        scopeOk()
+        ...(run && scopeOk()
           ? await extractChatLearningFactsOnHost(
               {
                 scope:
@@ -277,32 +176,24 @@ async function handleMemoryOwnerRequest(
 }
 
 let ownerHandlerInstalled = false;
-let stopOwnerClosedListener: (() => void) | null = null;
 
 if (typeof onElectronDaemonConnectionsDisposed === 'function') {
   onElectronDaemonConnectionsDisposed(() => {
     activeLearningRun?.controller.abort();
     activeLearningRun = null;
-    endDaemonLearningRun();
     if (!ownerHandlerInstalled) return;
     ownerHandlerInstalled = false;
-    stopOwnerClosedListener?.();
-    stopOwnerClosedListener = null;
     setDaemonPipelineOwnerScopeHandler(OWNER_SCOPE, null);
   });
-}
-
-export function serveChatLearningOwnerRequests(): void {
-  if (ownerHandlerInstalled) return;
-  setDaemonPipelineOwnerScopeHandler(OWNER_SCOPE, serveMemoryOwnerRequest);
-  stopOwnerClosedListener = onDaemonPipelineOwnerClosed(endDaemonLearningRun);
-  ownerHandlerInstalled = true;
 }
 
 async function acquireOwnerClient(): Promise<ElectronDaemonOwnerClient | null> {
   const health = getElectronDaemonHealth();
   health.setConsumerEnabled(CONSUMER, true);
-  serveChatLearningOwnerRequests();
+  if (!ownerHandlerInstalled) {
+    setDaemonPipelineOwnerScopeHandler(OWNER_SCOPE, handleMemoryOwnerRequest);
+    ownerHandlerInstalled = true;
+  }
   let client: ElectronDaemonOwnerClient;
   try {
     await ensureDaemonPipelineOwnerSettlement();
@@ -321,16 +212,40 @@ async function acquireOwnerClient(): Promise<ElectronDaemonOwnerClient | null> {
   return client.manifest.has('operations', DAEMON_OP) ? client : null;
 }
 
+/**
+ * Routes device-local `core.memory.chats.learn` to `core-daemon` over Electron
+ * main's proven owner session. Account replicas, non-owner desktops, and
+ * unreachable daemons fall back to `inProcess()` BEFORE send; once dispatched,
+ * a transport error never falls back so interval/budget/LLM execution never
+ * runs twice.
+ */
 export async function learnFromChatsInDaemon(
   params: MemoryChatsLearnParams,
   scope: Extract<LocalMemoryScopeRequest, { scope: 'user' | 'workspace' }>,
   context: CanopyHandlerContext,
+  inProcess: () => Promise<MemoryChatsLearnResult>,
   onCommitted?: (changedScope: LocalMemoryScopeRequest) => void,
 ): Promise<MemoryChatsLearnResult> {
   const health = getElectronDaemonHealth();
-  if (!selectDaemonMemoryRoute(DAEMON_MEMORY_CHATS_LEARN_PLATFORMS))
-    throw daemonWorktreeReadUnavailable();
+  // Only the platform and latch check is guarded: a failed in-process learn
+  // must reject, not run a second time.
+  let local: boolean;
+  try {
+    const supported =
+      DAEMON_MEMORY_CHATS_LEARN_PLATFORMS[hostPlatformOperatingSystem()] ===
+      true;
+    local = !supported || health.isLatched();
+  } catch {
+    local = true;
+  }
+  if (local) return inProcess();
   if (activeLearningRun) return SKIPPED;
+  // Where a signed-in account's scope lives is core-daemon's answer. Settle
+  // it, and re-read it once, before choosing the writer: during first enable
+  // the projection can still name the old device-local folder after the
+  // daemon registered the replica. Unknown routing skips this run; the
+  // daemon also checks live ownership under the scope lock before it
+  // publishes.
   try {
     await localMemoryRoutingSettled();
     await confirmDeviceLocalRouting();
@@ -339,14 +254,14 @@ export async function learnFromChatsInDaemon(
   }
   if (activeLearningRun) return SKIPPED;
   const initialScope = resolveLocalMemoryScope(scope);
-  if (initialScope.location === 'account-replica') throw replicaUnavailable();
+  if (initialScope.location === 'account-replica') return inProcess();
   const client = await acquireOwnerClient();
-  if (!client) throw daemonWorktreeReadUnavailable();
+  if (!client) return inProcess();
   if (activeLearningRun) return SKIPPED;
   if (!isScopeBindingCurrent(scope, initialScope)) {
-    if (resolveLocalMemoryScope(scope).location === 'account-replica')
-      throw replicaUnavailable();
-    return SKIPPED;
+    return resolveLocalMemoryScope(scope).location === 'account-replica'
+      ? inProcess()
+      : SKIPPED;
   }
   const ctxSignal = context.signal;
   const { flagEnabled, chatsIdle, accountBound, accountId } =
@@ -354,7 +269,6 @@ export async function learnFromChatsInDaemon(
   if (!flagEnabled || !chatsIdle || !accountBound || ctxSignal.aborted) {
     return SKIPPED;
   }
-  if (currentDaemonLearningRun()) return SKIPPED;
   const runController = new AbortController();
   const runSignal = runController.signal;
   const stopRunGuards = watchScopeLearningGuards(
@@ -371,6 +285,10 @@ export async function learnFromChatsInDaemon(
     controller: runController,
   };
   activeLearningRun = run;
+  // Do not pass runSignal into client.instruction: core-client only abandons
+  // the reply locally without cancelling daemon execution. Instead, keep the
+  // cancelled run pinned until the daemon RPC settles so every late owner
+  // callback fails closed and no overlapping run can clobber it.
   const rpc = client.instruction(DAEMON_OP, params);
   void rpc
     .catch(() => undefined)
@@ -412,7 +330,7 @@ export async function learnFromChatsInDaemon(
       payload.code === undefined &&
       payload.message === LEASE_REQUIRED
     ) {
-      throw daemonWorktreeReadUnavailable();
+      return await inProcess();
     }
     if (runSignal.aborted && !ctxSignal.aborted) return SKIPPED;
     if (client.signal.aborted && !ctxSignal.aborted) {

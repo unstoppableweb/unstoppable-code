@@ -21,6 +21,11 @@ import {
 const logPath = process.env.CANOPY_E2E_CODEX_LOG_PATH;
 const statePath = process.env.CANOPY_E2E_CODEX_STATE_PATH;
 const codexHome = process.env.CANOPY_E2E_CODEX_CANONICAL_HOME ?? process.cwd();
+// Writing `auth.json` needs an EXPLICITLY configured canonical home. `codexHome`
+// falls back to `process.cwd()`, which for a locally launched Electron run is the
+// repository root — that is exactly how a stray `auth.json` once reached a
+// commit. Specs that assert auth state set the variable; the rest must not get a
+// credentials-shaped file written into whatever directory they started in.
 const authJsonPath =
   process.env.CANOPY_E2E_CODEX_CANONICAL_HOME === undefined
     ? null
@@ -71,6 +76,10 @@ const reply =
     ? `Reply from Codex account ${accountAtStartup}`
     : 'Reply from the deterministic Codex app-server fixture');
 const mode = process.env.CANOPY_E2E_CODEX_MODE ?? 'normal';
+// The replay adapter imports the turn-state harness contract under scripts/,
+// which the public desktop export omits, so load it only for replay scenarios.
+// Keep this check in step with readCodexReplayScenarioOptions, which returns
+// {} when the variable is undefined.
 const codexScenarioOptions =
   process.env.CANOPY_LIFECYCLE_REPLAY_SCENARIO_OPTIONS === undefined
     ? {}
@@ -81,13 +90,26 @@ const liveBackgroundTerminalsByThread = new Map();
 const liveThreadStatusesById = new Map();
 let conversationThreadId;
 let closingResumeCount = 0;
+// `watcher-start-held` withholds the conversation's turn/start response and
+// turn/started notification until this separate release file exists. It does
+// not use CANOPY_E2E_CODEX_RELEASE_PATH, which gates existing fixture modes.
+// Summary helpers bypass this gate; the released turn completes on a steer.
+// `watcher-steer-late-refusal` keeps the root turn active long enough to test a
+// turn/steer refusal that arrives after the Codex client's request deadline.
+// Process-local loaded state, including after unsubscribe. A fresh process
+// may apply resume configuration; an already loaded thread keeps its provider.
 const loadedThreadIds = new Set();
 const crashPath = process.env.CANOPY_E2E_CODEX_CRASH_PATH;
 const failInject = process.env.CANOPY_E2E_CODEX_FAIL_INJECT === 'true';
+// Mimics the OpenAI Responses API rejecting provider-private reasoning
+// payloads that were produced by a different upstream provider. Enabled only
+// by specs that assert Codex history is sanitized across a route change.
 const strictReasoning =
   process.env.CANOPY_E2E_CODEX_STRICT_REASONING === 'true';
 const pluginFixturePath =
   process.env.CANOPY_E2E_CODEX_PLUGIN_FIXTURE_PATH?.trim();
+// `perf-script` mode (desktop performance harness): a turn whose input
+// carries a `[Canopy-C…]` marker replays `<dir>/<marker>.json`.
 const perfScriptDir = process.env.CANOPY_E2E_CODEX_PERF_SCRIPT_DIR?.trim();
 
 if (!statePath) {
@@ -120,6 +142,8 @@ if (mode === 'account-cutover' && crashPath) {
   }, 25);
 }
 
+// Real Codex keeps a thread's writer in the process that loaded it until that
+// process unloads the thread or exits; `thread/unsubscribe` does not release it.
 function isProcessAlive(pid) {
   try {
     process.kill(pid, 0);
@@ -144,6 +168,7 @@ function log(entry) {
   if (logPath) {
     appendFileSync(
       logPath,
+      // `pid` lets specs prove which pooled app-server served a request.
       `${JSON.stringify({ timestamp: Date.now(), pid: process.pid, ...entry })}\n`,
       'utf8',
     );
@@ -196,6 +221,8 @@ function updateLiveCodexListState(message) {
     (codexScenarioOptions.threadId === undefined ||
       codexScenarioOptions.threadId === threadId)
   ) {
+    // Keep replay skeleton processIds null by default. Only opt-in scenarios
+    // replace the synthetic in-progress process id.
     item.processId = codexScenarioOptions.syntheticProcessId;
   }
   if (
@@ -484,6 +511,7 @@ async function emitEventPressureTurn(threadId, turnId) {
       params: { threadId, turnId, item },
     });
   }
+  // Progress-only notifications: each changes nothing durable but activity.
   const planUpdates = Number(
     process.env.CANOPY_E2E_CODEX_PRESSURE_PLAN_UPDATES ?? '0',
   );
@@ -517,6 +545,13 @@ async function waitForFile(filePath) {
   }
 }
 
+/**
+ * Replays a performance-harness event script: chunks of app-server
+ * notifications, each released by its gate. A gate directory's `mode` file
+ * holds `auto` (wait the chunk's `delayMs`) or `manual` (wait for the
+ * harness to create `release-<index>`). After a chunk's notifications are
+ * written, `emitted-<index>` tells the harness; `done` follows the last one.
+ */
 function requestPerfScriptTool(threadId, turnId, toolCall, suffix) {
   return new Promise((resolve) => {
     const callId = `perf-${suffix}-${turnId}`;
@@ -561,6 +596,7 @@ async function emitPerfScriptTurn(threadId, turnId, script) {
     } else {
       await sleep(chunk.delayMs ?? 0);
     }
+    // A tool call is a request: wait for the client's answer, in order.
     for (const [call, toolCall] of (chunk.toolCalls ?? []).entries())
       await requestPerfScriptTool(
         threadId,
@@ -580,11 +616,7 @@ async function emitPerfScriptTurn(threadId, turnId, script) {
         params,
       });
     }
-    const timestamp =
-      index === 0 || index === script.chunks.length - 1
-        ? process.hrtime.bigint().toString()
-        : '';
-    writeFileSync(path.join(gateDir, `emitted-${index}`), timestamp, 'utf8');
+    writeFileSync(path.join(gateDir, `emitted-${index}`), '', 'utf8');
   }
   writeFileSync(path.join(gateDir, 'done'), `${turnId}\n`, 'utf8');
 }
@@ -629,15 +661,16 @@ function threadPayload(thread) {
     approvalPolicy: 'never',
     approvalsReviewer: 'user',
     sandbox: { type: 'dangerFullAccess' },
-    activePermissionProfile: thread.permissions
-      ? { id: thread.permissions, extends: null }
-      : null,
+    activePermissionProfile: null,
     reasoningEffort: 'high',
     multiAgentMode: 'explicitRequestOnly',
     initialTurnsPage: null,
   };
 }
 
+// The app-server reports a steered input inside the turn it joined, as a
+// userMessage item that echoes the client's id. Main treats that item as the
+// pickup that writes the steered message to the transcript.
 function emitSteeredInputPickup(params, turnId) {
   if (typeof params.clientUserMessageId !== 'string') return;
   recordSteeredInputPickup(params);
@@ -766,8 +799,15 @@ function emitCompletedTurnItems(threadId, turnId, text, tokenUsage) {
   });
 }
 
+// Staged streaming: emit one batch of agent messages, hold the turn open at a
+// filesystem barrier, then emit a second batch and complete. Lets UI specs
+// assert live pipeline transcript streaming while the turn is provably still
+// in progress.
 function emitStagedTurn(threadId, turnId) {
   const releasePath = process.env.CANOPY_E2E_CODEX_RELEASE_PATH;
+  // A resumed Codex thread can emit its previous turn's final usage snapshot
+  // after turn/start returns but before the new turn/started notification.
+  // Keep this deliberately large so accidental accounting is unmistakable.
   send({
     method: 'thread/tokenUsage/updated',
     params: {
@@ -820,6 +860,8 @@ function emitStagedTurn(threadId, turnId) {
     index += 1;
     if (index < 8) return;
     clearInterval(phaseOne);
+    // Live token usage while the turn is held open, so audit-trail specs can
+    // assert running-entry accuracy, not just transcript visibility.
     send({
       method: 'thread/tokenUsage/updated',
       params: {
@@ -851,6 +893,9 @@ function emitStagedTurn(threadId, turnId) {
         emitStageMessage(index);
       }
       emitCompletedTurn(threadId, turnId, reply, {
+        // Codex reports thread-cumulative totals. This second response adds
+        // 12 tokens to the 120-token snapshot emitted while the turn was
+        // parked, while `last` describes only this latest response.
         total: {
           totalTokens: 132,
           inputTokens: 88,
@@ -888,6 +933,11 @@ function emitFailedTurn(threadId, turnId, error) {
   });
 }
 
+// Real Codex reports a fatal turn error as a non-retrying `error`
+// notification and then still finishes the turn: core's `on_task_finished`
+// emits the error before TurnComplete, and the app-server sends
+// `turn/completed` with status `failed` carrying that error as the turn's
+// last error.
 function emitNonRetryingTurnError(threadId, turnId, error) {
   send({
     method: 'error',
@@ -902,6 +952,9 @@ function emitNonRetryingTurnError(threadId, turnId, error) {
   });
 }
 
+// A `reasoning` item is portable only when it carries no provider-private
+// payload: OpenAI accepts an empty `content` array and its own
+// `encrypted_content`, and rejects anything another provider wrote.
 function findForeignReasoningItem(items) {
   const list = Array.isArray(items) ? items : [];
   for (let index = 0; index < list.length; index += 1) {
@@ -1064,6 +1117,7 @@ function handleToolResponse(message) {
   return true;
 }
 
+// CAN-3069: hold both calls open until the test has observed their live rows.
 function emitRemoteToolCalls(threadId, turnId) {
   send({
     method: 'turn/started',
@@ -1198,7 +1252,6 @@ function allocateThread(state, params, items = []) {
   thread.selectedCapabilityRoots = params?.selectedCapabilityRoots ?? [];
   thread.dynamicTools = params?.dynamicTools ?? [];
   thread.config = params?.config ?? {};
-  thread.permissions = params?.permissions ?? null;
   if (isChatSummaryThreadStartParams(params)) thread.purpose = 'chat-summary';
   state.threads[threadId] = thread;
   loadedThreadIds.add(threadId);
@@ -1231,6 +1284,10 @@ function emitMcpStartup(thread) {
   }
 }
 
+// The chat-summary helper quotes the user's message, so a mode keyed on prompt
+// text would otherwise script the summary as if it were the conversation.
+// Summary turns are background metadata on their own ephemeral thread: answer
+// them plainly in every mode.
 function isChatSummaryTurn(thread, params) {
   return (
     thread.purpose === 'chat-summary' || isChatSummaryTurnInput(params.input)
@@ -1241,6 +1298,8 @@ function answerChatSummaryTurn(state, thread, message) {
   const input = message.params?.input;
   thread.purpose = 'chat-summary';
   thread.items.push(...(Array.isArray(input) ? input : []));
+  // A separate counter keeps conversation turn ids (`e2e-turn-N`) independent
+  // of whether the background summary started first.
   const summaryTurn = state.nextSummaryTurn ?? 1;
   state.nextSummaryTurn = summaryTurn + 1;
   const turnId = `e2e-summary-turn-${summaryTurn}`;
@@ -1288,10 +1347,14 @@ function handleRequest(message) {
           result: { userAgent: 'canopy-e2e', codexHome },
         };
         if (codexReplay) {
+          // Initialization belongs to a conversation only once a non-summary
+          // thread starts; summary-only app-server traffic is not replayed.
           pendingConversationInitialize = { message, response };
         }
         send(response);
       };
+      // Deferred, not dropped: the handshake completes once the spec removes
+      // the hold file, so a later connection can still start.
       const holdPath = process.env.CANOPY_E2E_CODEX_INITIALIZE_HOLD_PATH;
       if (!holdPath || !existsSync(holdPath)) {
         respond();
@@ -1371,6 +1434,9 @@ function handleRequest(message) {
         });
         return;
       }
+      // Mirrors a resume that races the app-server's own shutdown of the
+      // thread: rejected a fixed number of times (then `thread/closed`), or
+      // for as long as a hold file exists.
       const closingHoldPath = process.env.CANOPY_E2E_CODEX_CLOSING_HOLD_PATH;
       const closingResumes = Number(
         process.env.CANOPY_E2E_CODEX_CLOSING_RESUMES ?? '0',
@@ -1507,6 +1573,7 @@ function handleRequest(message) {
         const input = Array.isArray(params.input) ? params.input : [];
         thread.items.push(...input);
         saveState(state);
+        // Mirror a failed Responses request that already persisted its input.
         const rolloutPath = path.join(
           codexHome,
           'sessions',
@@ -1556,6 +1623,11 @@ function handleRequest(message) {
           type: 'task_started',
           turn_id: rejectedTurnId,
         });
+        // Real Codex persists the user input to the rollout before the model
+        // call, so a turn rejected by the Responses API still leaves its input
+        // in thread history. Retain it here too: returning before this push
+        // would hide prompt duplication on the rebuild path, where the client
+        // reconstructs from history and then re-sends the same message.
         thread.items.push(...(Array.isArray(params.input) ? params.input : []));
         saveState(state);
         send({
@@ -1591,6 +1663,11 @@ function handleRequest(message) {
         serializedInput.includes('Hold this chat for Codex sign-in.') ||
         thread.accountCutoverPipeline === true;
       if (accountCutoverPipelineTurn) thread.accountCutoverPipeline = true;
+      // A real gateway-backed Codex turn retains the upstream provider's
+      // reasoning response item in thread history. Seed that state only for
+      // the strict portability scenario so a later native resume reproduces
+      // the observed Responses API rejection instead of passing on an empty
+      // fake thread.
       if (
         strictReasoning &&
         typeof params.model === 'string' &&
@@ -1732,6 +1809,9 @@ function handleRequest(message) {
         });
       }
       if (mode === 'usage-limit-banner') {
+        // CAN-4564: the hosted account reports the reached window in epoch
+        // seconds, then the turn fails with OpenAI's full upsell text. The
+        // desktop must show only the banner, with the reset time.
         send({
           method: 'account/rateLimits/updated',
           params: {
@@ -1764,6 +1844,9 @@ function handleRequest(message) {
         (mode === 'proxy-quota' &&
           !existsSync(process.env.CANOPY_E2E_CODEX_RELEASE_PATH))
       ) {
+        // Native Codex quota errors arrive as a non-retrying error notification
+        // followed by turn/completed with status failed carrying the same
+        // error. Keep this distinct from an HTTP 429 mock.
         send({
           method: 'turn/started',
           params: {
@@ -1930,6 +2013,7 @@ function handleRequest(message) {
               },
             },
           });
+          // Tiger's root failure was followed by a child's final output.
           setTimeout(
             () =>
               send({
@@ -2126,6 +2210,8 @@ function handleRequest(message) {
             turn: { id: turnId, items: [], status: 'inProgress', error: null },
           },
         });
+        // Codex can forward a late same-root error for an earlier turn while
+        // the current provider turn continues normally.
         send({
           method: 'error',
           params: {
@@ -2216,6 +2302,9 @@ function handleRequest(message) {
         }
         send({ id: message.id, result: { turnId: activeTurnId } });
         watcherStartTurnIds.delete(params.threadId);
+        // The real provider correlates pickup with the admission attempt,
+        // not the canonical watcher message id. Emit it before the terminal
+        // so main can commit the steered input inside this same root turn.
         recordSteeredInputPickup(params);
         if (process.env.CANOPY_E2E_CODEX_DROP_STEER_PICKUP !== '1') {
           send({
@@ -2315,6 +2404,8 @@ function handleRequest(message) {
       return;
     }
     case 'config/read': {
+      // Servers the "user" configured globally, which every new thread
+      // would inherit unless the request disables them.
       const ambient = process.env.CANOPY_E2E_CODEX_AMBIENT_MCP_SERVERS;
       send({
         id: message.id,
@@ -2332,6 +2423,7 @@ function handleRequest(message) {
       send({ id: message.id, result: {} });
       return;
     case 'thread/unsubscribe':
+      // Matches codex-cli 0.159.0: the thread stays loaded, writer included.
       send({ id: message.id, result: { status: 'unsubscribed' } });
       return;
     case 'config/mcpServer/reload':
@@ -2503,6 +2595,8 @@ function handleRequest(message) {
       return;
     }
     case 'model/list': {
+      // Production builds read the account's models from the app-server;
+      // a release-like spec that routes delegates supplies them here.
       const listed = process.env.CANOPY_E2E_CODEX_MODEL_LIST;
       send({
         id: message.id,

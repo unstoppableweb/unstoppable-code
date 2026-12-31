@@ -1,3 +1,12 @@
+/**
+ * Identity of the plan workspace panels: the `plan` document panel and its
+ * optional split `plan-diagram` panel, both bound to `instance.planId`.
+ *
+ * Each kind/plan pair exists at most once across a worktree's layout family
+ * (its main layout and auxiliary windows). Whether a plan's diagram is split
+ * out is never persisted separately: it is derived from whether a
+ * `plan-diagram` panel for the plan exists in that family right now.
+ */
 import type { PanelKind } from '@canopy/protocol';
 import {
   PLAN_EXPLORE_CHAT_PROJECT_ID,
@@ -14,24 +23,31 @@ import {
 } from '@/stores/panelLayoutStore';
 import type { ContentPanelSeed } from './chat-panel-sync';
 
+/** The two plan-bound panel kinds. */
 export type PlanPanelKind = Extract<PanelKind, 'plan' | 'plan-diagram'>;
 
+/** The plan fields a panel's identity and title derive from. */
 export type PlanPanelSource = Pick<TrackedPlanData, 'id' | 'title'>;
 
+/** Title used when a plan has no usable title. */
 const FALLBACK_PLAN_TITLE = 'Plan';
 
+/** Whether `kind` is one of the plan-bound panel kinds. */
 export function isPlanPanelKind(kind: string): kind is PlanPanelKind {
   return kind === 'plan' || kind === 'plan-diagram';
 }
 
+/** Deterministic panel id of a plan's document panel. */
 export function planPanelIdFor(planId: string): string {
   return `panel-plan-${planId}`;
 }
 
+/** Deterministic panel id of a plan's split diagram panel. */
 export function planDiagramPanelIdFor(planId: string): string {
   return `panel-plan-diagram-${planId}`;
 }
 
+/** The layout store's instance key for a plan panel (`plan:<id>`, …). */
 export function planPanelInstanceKey(
   kind: PlanPanelKind,
   planId: string,
@@ -39,17 +55,20 @@ export function planPanelInstanceKey(
   return getPanelInstanceKey({ kind, instance: { planId } });
 }
 
+/** Tab title of a plan's document panel: the plan's own title. */
 export function planPanelTitle(plan: Pick<TrackedPlanData, 'title'>): string {
   const title = plan.title.trim();
   return title.length > 0 ? title : FALLBACK_PLAN_TITLE;
 }
 
+/** Tab title of a plan's split diagram panel. */
 export function planDiagramPanelTitle(
   plan: Pick<TrackedPlanData, 'title'>,
 ): string {
   return `${planPanelTitle(plan)} (Diagram)`;
 }
 
+/** The tab title a plan panel of `kind` should show. */
 export function planPanelTitleFor(
   kind: PlanPanelKind,
   plan: Pick<TrackedPlanData, 'title'>,
@@ -57,6 +76,7 @@ export function planPanelTitleFor(
   return kind === 'plan' ? planPanelTitle(plan) : planDiagramPanelTitle(plan);
 }
 
+/** Content-panel seed for a plan's document panel. */
 export function planDocumentSeed(plan: PlanPanelSource): ContentPanelSeed {
   return {
     kind: 'plan',
@@ -66,6 +86,7 @@ export function planDocumentSeed(plan: PlanPanelSource): ContentPanelSeed {
   };
 }
 
+/** Content-panel seed for a plan's split diagram panel. */
 export function planDiagramSeed(plan: PlanPanelSource): ContentPanelSeed {
   return {
     kind: 'plan-diagram',
@@ -75,6 +96,11 @@ export function planDiagramSeed(plan: PlanPanelSource): ContentPanelSeed {
   };
 }
 
+/**
+ * Whether a project can host plan panels. Plans belong to code worktrees;
+ * Cowork, Bots,
+ * and the legacy plan-explore chat scope have no tracked plans.
+ */
 export function isPlanPanelScope(projectId: string): boolean {
   return (
     !isBotProjectId(projectId) &&
@@ -83,6 +109,7 @@ export function isPlanPanelScope(projectId: string): boolean {
   );
 }
 
+/** One plan panel found in a layout family. */
 export interface PlanPanelBinding {
   readonly layoutKey: string;
   readonly groupId: string;
@@ -92,6 +119,7 @@ export interface PlanPanelBinding {
   readonly title: string | undefined;
 }
 
+/** Whether `layoutKey` is `worktreeKey`'s main layout or one of its windows. */
 function isFamilyLayoutKey(layoutKey: string, worktreeKey: string): boolean {
   return (
     layoutKey === worktreeKey ||
@@ -99,6 +127,7 @@ function isFamilyLayoutKey(layoutKey: string, worktreeKey: string): boolean {
   );
 }
 
+/** The plan panel a tab is, or `null` for any other tab. */
 function toPlanPanelBinding(
   layoutKey: string,
   groupId: string,
@@ -117,6 +146,7 @@ function toPlanPanelBinding(
   };
 }
 
+/** Every plan panel in one layout, in group order. */
 function collectLayoutPlanPanels(
   layoutKey: string,
   layout: WorktreePanelLayout,
@@ -129,6 +159,7 @@ function collectLayoutPlanPanels(
   );
 }
 
+/** Every plan panel across `worktreeKey`'s layout family. */
 export function collectPlanPanelBindings(
   layouts: Readonly<Record<string, WorktreePanelLayout>>,
   worktreeKey: string,
@@ -140,6 +171,7 @@ export function collectPlanPanelBindings(
   );
 }
 
+/** Whether a `kind` panel for `planId` exists in `worktreeKey`'s family. */
 export function familyHasPlanPanel(
   layouts: Readonly<Record<string, WorktreePanelLayout>>,
   worktreeKey: string,
@@ -151,6 +183,11 @@ export function familyHasPlanPanel(
   );
 }
 
+/**
+ * Whether a `kind` panel for `planId` is on screen in `worktreeKey`'s layout
+ * family (the main layout or a popped-out window): the active tab of a group
+ * that is not collapsed, in a layout where no other group is maximized.
+ */
 export function isPlanPanelOnScreen(
   layouts: Readonly<Record<string, WorktreePanelLayout>>,
   worktreeKey: string,
@@ -171,6 +208,7 @@ export function isPlanPanelOnScreen(
   });
 }
 
+/** {@link isPlanPanelOnScreen}, kept current as the layout changes. */
 export function useIsPlanPanelOnScreen(
   worktreeKey: string,
   kind: PlanPanelKind,
@@ -181,6 +219,10 @@ export function useIsPlanPanelOnScreen(
   );
 }
 
+/**
+ * Whether the plan's diagram is split into its own panel anywhere in the
+ * worktree's layout family (derived from the layout, never persisted).
+ */
 export function useIsPlanDiagramSplit(
   worktreeKey: string,
   planId: string,

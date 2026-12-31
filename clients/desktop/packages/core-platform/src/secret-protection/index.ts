@@ -49,7 +49,9 @@ function createWindowsServices(
       try {
         const value = loadPreparedNativeArtifact(options.preparedNative);
         if (isCredentialNative(value)) loaded = value;
-      } catch {}
+      } catch {
+        // No fallback and no native diagnostic disclosure.
+      }
       return loaded;
     },
     policy.namespace,
@@ -84,7 +86,9 @@ function createLinuxServices(
       try {
         const value = loadPreparedNativeArtifact(options.preparedNative);
         if (isSecretServiceNative(value)) loaded = value;
-      } catch {}
+      } catch {
+        // No fallback and no native diagnostic disclosure.
+      }
       return loaded;
     },
     policy.namespace,
@@ -93,6 +97,11 @@ function createLinuxServices(
   );
 }
 
+/**
+ * Inert until a trusted host composes it. On macOS the addon owns the interaction
+ * switch: only its serialized unlock-only phase may enable UI. Linux owns its
+ * unlock prompts; abort never dismisses them. Windows has no prompt.
+ */
 export function createSecretProtectionServices(
   options: SecretProtectionOptions,
   work: NativeProtectionWork = untrackedProtectionWork,
@@ -108,7 +117,9 @@ export function createSecretProtectionServices(
     try {
       const value = loadPreparedNativeArtifact(options.preparedNative);
       if (isKeychainNative(value)) loaded = value;
-    } catch {}
+    } catch {
+      // An unavailable native backend is never a reason to fall back.
+    }
     return loaded;
   };
   return createDarwinSecretProtection(

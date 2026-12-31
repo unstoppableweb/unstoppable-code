@@ -1,10 +1,14 @@
 'use client';
 
-import { Fragment, useRef, useState, type JSX, type ReactNode } from 'react';
-import {
-  botScheduleIsOn,
-  type BotScheduleRow,
-} from '@canopy/protocol/bots/bot-schedules';
+/**
+ * A Bot's Triggers tab (CAN-10653): "Triggers" with New trigger, then a row
+ * per trigger. "You message me" is always first and always on. Each other
+ * row has its icon or logo, a name, a muted line, a switch and Edit /
+ * Delete. Presentational: hosts pass what they read and the writes they
+ * already have.
+ */
+import { useRef, useState, type JSX, type ReactNode } from 'react';
+import type { BotScheduleRow } from '@canopy/protocol/bots/bot-schedules';
 import {
   BOT_TRIGGER_EVENT_KINDS,
   botTriggerEventChange,
@@ -24,7 +28,6 @@ import {
   Heading,
   Menu,
   MenuItem,
-  StatusLabel,
   ToggleSwitch,
   Tooltip,
 } from '@canopy/ui-shared/components';
@@ -52,6 +55,7 @@ import {
   BOTS_TABLE_MUTED_LINE_CLASS,
 } from '../bots-table-rhythm';
 
+/** What New trigger offers, and what a row's Edit opens. */
 export type BotTriggerKind =
   | 'schedule'
   | 'github'
@@ -91,19 +95,31 @@ export interface BotTriggerRow {
   readonly id: string;
   readonly kind: BotTriggerKind | null;
   readonly icon: ReactNode;
+  /**
+   * What the row shows. Either may hold the person's own words (a routine
+   * name, project names); then `masked` is set and both show only masked.
+   */
   readonly title: string;
-  readonly detail: ReactNode;
+  readonly detail: string;
   readonly masked?: boolean;
+  /**
+   * The row's name in labels and the Delete confirm, never the person's own
+   * words, so replay can't record them from an attribute or a dialog.
+   */
   readonly name: string;
+  /** Absent: no switch. */
   readonly on?: boolean;
+  /** Always on (messages): a dimmed switch that can't be turned off. */
   readonly alwaysOn?: boolean;
   readonly onToggle?: (on: boolean) => void;
   readonly busy?: boolean;
   readonly onEdit?: () => void;
   readonly onDelete?: () => void;
+  /** Delete asks first; its title is built from `name` only. */
   readonly confirmDelete?: { readonly title: string; readonly body: string };
 }
 
+/** A schedule's when, in words; `null` when only its name describes it. */
 function scheduleWords(row: BotScheduleRow): string | null {
   const described = describeSchedule(row.schedule);
   if (described.kind === 'cron') return described.words ?? described.expression;
@@ -130,8 +146,14 @@ const SOURCE_ORDER: readonly BotTriggerSource[] = [
   'webhook',
 ];
 
+/**
+ * The table's rows from what the host read. A schedule shows on or off; a
+ * trigger event shows while it is on, or once it showed here, so turning it
+ * off keeps its row until the tab closes.
+ */
 export function botTriggerRows(input: {
   readonly schedules: readonly BotScheduleRow[] | null;
+  /** The computer's time zone; named only when it isn't this one's. */
   readonly timeZone: string;
   readonly now: number;
   readonly scheduleActions?: {
@@ -142,12 +164,17 @@ export function botTriggerRows(input: {
   readonly pendingScheduleIds?: ReadonlySet<string>;
   readonly triggers: BotTriggersShown | null;
   readonly onTriggerChange?: (change: BotTriggerChange) => void;
+  /** Deletes one trigger event (the host plans it from saved state). */
   readonly onDeleteEvent?: (source: BotTriggerSource, kind: string) => void;
+  /** Rows shown before in this tab, kept while their event is off. */
   readonly shownIds?: ReadonlySet<string>;
+  /** Edits one trigger; only sources with options of their own. */
   readonly onEditEvent?: (source: BotTriggerSource, kind: string) => void;
+  /** Pinned project names, the context of GitHub events. */
   readonly repositories: readonly string[];
   readonly answersTelegram: boolean;
   readonly onTelegram?: (on: boolean) => void;
+  /** Telegram's Delete; turns it off when absent. */
   readonly onDeleteTelegram?: () => void;
 }): BotTriggerRow[] {
   const rows: BotTriggerRow[] = [
@@ -168,26 +195,20 @@ export function botTriggerRows(input: {
       : null;
   const actions = input.scheduleActions;
   for (const schedule of input.schedules ?? []) {
+    const on =
+      schedule.status.kind === 'on' ||
+      schedule.status.kind === 'waiting-for-usage-limit';
     const next =
       schedule.nextRunAt === undefined
         ? ''
         : formatNextRun(Date.parse(schedule.nextRunAt), input.now);
     const detail = [
       schedule.name,
-      schedule.status.kind === 'waiting-for-credits' ? (
-        <StatusLabel key="credits" tone="attention">
-          {BOT_SCHEDULES_COPY.waitingForCredits}
-        </StatusLabel>
-      ) : null,
       next === '' ? null : BOT_SCHEDULES_COPY.next(next),
       foreignZone,
     ]
-      .filter((part): part is NonNullable<typeof part> => part !== null)
-      .flatMap((part, index) =>
-        index === 0
-          ? [part]
-          : [<Fragment key={`sep-${String(index)}`}> · </Fragment>, part],
-      );
+      .filter((part): part is string => part !== null)
+      .join(' · ');
     const words = scheduleWords(schedule);
     rows.push({
       id: `schedule-${schedule.id}`,
@@ -197,7 +218,7 @@ export function botTriggerRows(input: {
       name: words ?? BOT_TRIGGERS_TABLE_COPY.schedule,
       detail,
       masked: true,
-      on: botScheduleIsOn(schedule.status),
+      on,
       busy: input.pendingScheduleIds?.has(schedule.id) === true,
       ...(actions === undefined
         ? {}
@@ -261,6 +282,7 @@ export function botTriggerRows(input: {
                 onDelete: (): void => remove(source, kind),
                 confirmDelete: deleteConfirm(title),
               }),
+          // GitHub's only option is the Bot's pinned projects (General).
           ...(edit === undefined || source === 'github'
             ? {}
             : { onEdit: (): void => edit(source, kind) }),
@@ -302,6 +324,7 @@ function kindIcon(kind: BotTriggerKind): JSX.Element {
   return <Icon size="sm" aria-hidden />;
 }
 
+/** A trigger kind's name, as New trigger lists it. */
 export function botTriggerKindName(kind: BotTriggerKind): string {
   if (kind === 'schedule') return BOT_TRIGGERS_TABLE_COPY.schedule;
   if (kind === 'telegram') return BOT_TRIGGERS_COPY.telegram.tab;
@@ -372,7 +395,9 @@ export function BotTriggersTable({
   testIdPrefix,
 }: {
   readonly rows: readonly BotTriggerRow[];
+  /** What New trigger offers; Schedule only while trigger sources are off. */
   readonly newKinds?: readonly BotTriggerKind[];
+  /** Absent, no New trigger (read-only). */
   readonly onNew?: (kind: BotTriggerKind) => void;
   readonly testIdPrefix: string;
 }): JSX.Element {
@@ -449,6 +474,8 @@ export function BotTriggersTable({
                     <span className={`mt-0.5 ${BOTS_ICON_BOX_CLASS}`}>
                       {row.icon}
                     </span>
+                    {/* The only place a row's text renders: masked whole
+                        when it may hold the person's own words. */}
                     <span
                       className={`flex min-w-0 flex-col ${row.masked === true ? REPLAY_MASK_CLASS : ''}`}
                     >

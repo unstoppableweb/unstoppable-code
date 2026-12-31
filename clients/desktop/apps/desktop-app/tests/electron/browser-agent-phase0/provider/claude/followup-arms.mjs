@@ -1,3 +1,6 @@
+// October 2 follow-up arm catalog and scripted tool loops. Pure data: nothing
+// here starts a provider. `followup.mjs` executes the arms; tests pin the
+// structure so neither memory control can silently become inert.
 import { CONTEXT_CHECKPOINT_TOKENS } from '../shared/followup-policy.mjs';
 import { validateToolArguments } from '../shared/tool-schemas.mjs';
 import {
@@ -14,6 +17,15 @@ import {
 } from './probe-env.mjs';
 import { browserToolName, controlSteps } from './scripts.mjs';
 
+/**
+ * Roles:
+ *  - `positive-control`: unrestricted launch with the memory flag removed; must show the fixtures live.
+ *  - `flag-only`: unrestricted launch with the production memory flag kept (the flag's effect alone).
+ *  - `options-only`: isolated launch with the memory flag removed (the SDK options' effect alone).
+ *  - `candidate`: an isolated production-shaped launch (memory flag kept).
+ *  - `auth-init` / `auth-loopback`: synthetic OAuth credential-shape arms.
+ *  - `context`: scripted usage plumbing; not calibration.
+ */
 export const FOLLOWUP_ARMS = Object.freeze([
   {
     id: 'U-mem',
@@ -151,6 +163,14 @@ export const ARM_BY_ID = Object.freeze(
   Object.fromEntries(FOLLOWUP_ARMS.map((arm) => [arm.id, arm])),
 );
 
+/** Arms that start a loopback model and drive a scripted conversation. */
+export const TOOL_LOOP_ARM_IDS = Object.freeze(
+  FOLLOWUP_ARMS.filter(
+    (arm) => arm.script === 'loop' || arm.script === 'context',
+  ).map((arm) => arm.id),
+);
+
+/** observe -> action (click) -> observe -> finish. Inputs are validated against the derived schema. */
 export const BROWSER_LOOP = Object.freeze([
   ['observe', {}],
   ['click', { target: { observationId: 'obs-probe-1', ref: 'e1' } }],
@@ -177,10 +197,15 @@ function loopSteps(usageFor = () => undefined) {
   return steps;
 }
 
+/** Plain scripted loop: no scripted usage beyond the mock defaults. */
 export function followupLoopSteps() {
   return loopSteps();
 }
 
+/**
+ * Scripted usage that rises across the 125,000-token checkpoint. This only
+ * exercises usage plumbing: the numbers are authored here, not measured.
+ */
 export function contextLoopSteps(checkpoint = CONTEXT_CHECKPOINT_TOKENS) {
   const inputTokens = [
     Math.floor(checkpoint * 0.4),
@@ -195,6 +220,7 @@ export function contextLoopSteps(checkpoint = CONTEXT_CHECKPOINT_TOKENS) {
   }));
 }
 
+/** SDK options for one arm. Throws if an OAuth arm would select bare/SIMPLE mode. */
 export function armOptions(arm, { gateway, denials, env = {} }) {
   let options;
   switch (arm.options) {
@@ -220,6 +246,7 @@ export function armOptions(arm, { gateway, denials, env = {} }) {
   return options;
 }
 
+/** `buildProviderEnvironment` parameters (minus the shared seams/layout) for one arm. */
 export function armEnvironmentParams(arm) {
   return {
     keepAutoMemoryDisable: arm.memoryFlag === 'kept',
@@ -229,6 +256,7 @@ export function armEnvironmentParams(arm) {
   };
 }
 
+/** `verifyProviderEnvironment` expectations for one arm. */
 export function armVerifyParams(arm) {
   const extraEnv = arm.extraEnv ?? {};
   return {
@@ -240,6 +268,7 @@ export function armVerifyParams(arm) {
   };
 }
 
+/** Scripted mock steps for one arm (`null`: no model conversation is registered). */
 export function armSteps(arm) {
   switch (arm.script) {
     case 'control':
@@ -255,6 +284,7 @@ export function armSteps(arm) {
   }
 }
 
+/** Scripted input-token numbers per step, for labeling plumbing evidence. */
 export function scriptedInputTokens(arm) {
   const steps = armSteps(arm) ?? [];
   return steps.map((step) => step.usage?.inputTokens ?? null);

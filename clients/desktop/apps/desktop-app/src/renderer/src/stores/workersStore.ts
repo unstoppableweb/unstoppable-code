@@ -1,5 +1,4 @@
 import { create } from 'zustand';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type {
   WorkerCardData,
   WorkerExitedEvent,
@@ -8,20 +7,28 @@ import type {
   WorkerUpdatedEvent,
 } from '@canopy/desktop-shared/types';
 
-const FIRST_RETRY_MS = 2_000;
-const MAX_RETRY_MS = 15_000;
+/**
+ * Renderer store for the Claude Workers page. It is a pure projection of the
+ * transport contract: hydrate once via `window.api.workers.list()`, then track
+ * the live set of worker cards by subscribing to the three lifecycle events
+ * (`workerStarted` → insert, `workerUpdated` → merge patch, `workerExited` →
+ * remove). Per-card actions (`cancel`/`retry`) forward to the matching IPC
+ * request channels. Modeled on `observabilityStore`'s singleton-`initialize`
+ * pattern so the subscriptions are wired exactly once for the app lifetime.
+ */
 
-type WorkerEvent =
-  | { readonly type: 'started'; readonly event: WorkerStartedEvent }
-  | { readonly type: 'updated'; readonly event: WorkerUpdatedEvent }
-  | { readonly type: 'exited'; readonly event: WorkerExitedEvent };
+let initializePromise: Promise<void> | null = null;
+let unsubscribeStarted: (() => void) | null = null;
+let unsubscribeUpdated: (() => void) | null = null;
+let unsubscribeExited: (() => void) | null = null;
 
-let subscribed = false;
-let listing: Promise<void> | null = null;
-let pendingEvents: WorkerEvent[] | null = null;
-let retryTimer: ReturnType<typeof setTimeout> | undefined;
-let retryDelayMs = FIRST_RETRY_MS;
-
+/**
+ * Worker statuses that are still "unsettled" — the only states in which the
+ * Cancel/Retry actions are offered. Settled workers (`success`/`failure`/
+ * `cancelled`/`interrupted`) have their cards removed on `workerExited`, so
+ * these never need a visible action. Exported so the grid card can drive action
+ * visibility off the same source of truth as the store.
+ */
 const UNSETTLED_STATUSES: ReadonlySet<WorkerStatus> = new Set<WorkerStatus>([
   'queued',
   'starting',
@@ -33,7 +40,8 @@ export function isWorkerUnsettled(status: WorkerStatus): boolean {
 }
 
 interface WorkersState {
-  unavailable: boolean;
+  initialized: boolean;
+  /** Active worker cards keyed by `workerId`, insertion-ordered. */
   workers: Map<string, WorkerCardData>;
   initialize: () => Promise<void>;
   cancel: (workerId: string) => Promise<void>;
@@ -71,6 +79,8 @@ function patchWorker(
 ): Map<string, WorkerCardData> {
   const existing = workers.get(workerId);
   if (!existing) {
+    // A patch can arrive before/without a `started` event only if the contract
+    // is violated; ignore rather than synthesize a half-populated card.
     return workers;
   }
   const next = new Map(workers);
@@ -90,87 +100,96 @@ function removeWorker(
   return next;
 }
 
-function applyWorkerEvent(
-  workers: Map<string, WorkerCardData>,
-  item: WorkerEvent,
-): Map<string, WorkerCardData> {
-  switch (item.type) {
-    case 'started':
-      return insertWorker(workers, item.event.worker);
-    case 'updated':
-      return patchWorker(workers, item.event.workerId, item.event.patch);
-    case 'exited':
-      return removeWorker(workers, item.event.workerId);
-  }
-}
-
-function receiveWorkerEvent(item: WorkerEvent): void {
-  if (pendingEvents !== null) {
-    pendingEvents.push(item);
-    return;
-  }
-  useWorkersStore.setState((state) => ({
-    workers: applyWorkerEvent(state.workers, item),
-  }));
-}
-
-function subscribeToWorkerEvents(): void {
-  if (subscribed) return;
-  subscribed = true;
-  window.api.workers.onStarted((event) => {
-    receiveWorkerEvent({ type: 'started', event });
-  });
-  window.api.workers.onUpdated((event) => {
-    receiveWorkerEvent({ type: 'updated', event });
-  });
-  window.api.workers.onExited((event) => {
-    receiveWorkerEvent({ type: 'exited', event });
-  });
-}
-
-function scheduleListRetry(): void {
-  retryTimer = setTimeout(() => {
-    retryTimer = undefined;
-    void listWorkers();
-  }, retryDelayMs);
-  retryDelayMs = Math.min(retryDelayMs * 2, MAX_RETRY_MS);
-}
-
-async function readWorkers(): Promise<void> {
-  clearTimeout(retryTimer);
-  retryTimer = undefined;
-  pendingEvents = [];
-  let listed: Map<string, WorkerCardData> | null = null;
-  try {
-    const cards = await window.api.workers.list();
-    listed = new Map(cards.map((card) => [card.workerId, card]));
-    retryDelayMs = FIRST_RETRY_MS;
-  } catch (error) {
-    if (retryDelayMs === FIRST_RETRY_MS) reportClientAppError(error);
-    scheduleListRetry();
-  }
-  const events = pendingEvents;
-  pendingEvents = null;
-  useWorkersStore.setState((state) => ({
-    unavailable: listed === null,
-    workers: events.reduce(applyWorkerEvent, listed ?? state.workers),
-  }));
-}
-
-function listWorkers(): Promise<void> {
-  listing ??= readWorkers().finally(() => {
-    listing = null;
-  });
-  return listing;
-}
-
-export const useWorkersStore = create<WorkersState>(() => ({
-  unavailable: false,
+export const useWorkersStore = create<WorkersState>((set, get) => ({
+  initialized: false,
   workers: new Map<string, WorkerCardData>(),
 
   initialize: async (): Promise<void> => {
-    subscribeToWorkerEvents();
-    await listWorkers();
+    if (get().initialized) {
+      return;
+    }
+    if (initializePromise) {
+      return initializePromise;
+    }
+
+    set({ initialized: true });
+    initializePromise = (async (): Promise<void> => {
+      // Subscribe BEFORE hydrating: a worker admitted or settled while the
+      // list request is in flight must not be lost. Events received during
+      // hydration are buffered and replayed over the snapshot in order.
+      type BufferedEvent =
+        | { readonly type: 'started'; readonly event: WorkerStartedEvent }
+        | { readonly type: 'updated'; readonly event: WorkerUpdatedEvent }
+        | { readonly type: 'exited'; readonly event: WorkerExitedEvent };
+      let buffer: BufferedEvent[] | null = [];
+      const apply = (item: BufferedEvent): void => {
+        if (buffer !== null) {
+          buffer.push(item);
+          return;
+        }
+        set((state) => ({
+          workers:
+            item.type === 'started'
+              ? insertWorker(state.workers, item.event.worker)
+              : item.type === 'updated'
+                ? patchWorker(
+                    state.workers,
+                    item.event.workerId,
+                    item.event.patch,
+                  )
+                : removeWorker(state.workers, item.event.workerId),
+        }));
+      };
+      try {
+        if (!unsubscribeStarted) {
+          unsubscribeStarted = window.api.workers.onStarted(
+            (event: WorkerStartedEvent) => {
+              apply({ type: 'started', event });
+            },
+          );
+        }
+        if (!unsubscribeUpdated) {
+          unsubscribeUpdated = window.api.workers.onUpdated(
+            (event: WorkerUpdatedEvent) => {
+              apply({ type: 'updated', event });
+            },
+          );
+        }
+        if (!unsubscribeExited) {
+          unsubscribeExited = window.api.workers.onExited(
+            (event: WorkerExitedEvent) => {
+              apply({ type: 'exited', event });
+            },
+          );
+        }
+
+        const cards = await window.api.workers.list();
+        const hydrated = new Map<string, WorkerCardData>();
+        for (const card of cards) {
+          hydrated.set(card.workerId, card);
+        }
+        set({ workers: hydrated });
+        const pending = buffer;
+        buffer = null;
+        for (const item of pending) {
+          apply(item);
+        }
+      } catch (error) {
+        buffer = null;
+        unsubscribeStarted?.();
+        unsubscribeUpdated?.();
+        unsubscribeExited?.();
+        unsubscribeStarted = null;
+        unsubscribeUpdated = null;
+        unsubscribeExited = null;
+        set({ initialized: false });
+        throw error;
+      } finally {
+        initializePromise = null;
+      }
+    })();
+
+    return initializePromise;
   },
 
   cancel: async (workerId: string): Promise<void> => {

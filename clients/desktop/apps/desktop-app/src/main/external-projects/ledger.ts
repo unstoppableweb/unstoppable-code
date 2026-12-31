@@ -3,6 +3,7 @@ import { CanopyClientError, toCanopyClientError } from '@canopy/core-client';
 import { isCanopyAnswer } from '@canopy/core-client/outcome';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import type { ExternalProjectProvider } from '@canopy/desktop-shared/types';
 import {
   CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_GRANTS,
   type CanopyCallerDescriptor,
@@ -25,7 +26,9 @@ import { isElectronDaemonPreForwardRefusal } from '../canopy-runtime/electron-da
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+export const EXTERNAL_PROJECT_IMPORTS_FILE_VERSION = 1;
 export type ExternalProjectImportedSession = Ses;
+export type ExternalProjectImportLedgerEntry = Entry;
 export type ExternalProjectImportLedger = Ledger;
 export type ExternalProjectSessionImport = SesIn;
 export const DAEMON_EXTERNAL_PROJECT_LEDGER_PLATFORMS: Readonly<
@@ -51,6 +54,7 @@ const refuse = (
     retry: { kind: 'never' },
   });
 
+/** A ledger write whose reply was lost or cut short: it may have been applied. */
 export function isExternalProjectLedgerOutcomeUnknown(e: unknown): boolean {
   return e instanceof CanopyClientError && e.payload.code === UNKNOWN;
 }
@@ -65,6 +69,14 @@ export function selectDaemonExternalProjectLedger(
   );
 }
 
+/**
+ * A write the session proxy stopped before forwarding, and an error reply
+ * core-daemon sent (the client's reply-origin marker), pass through. A daemon
+ * deadline or cancellation reply does not: the dispatcher sends it on its
+ * own, possibly while the store's replacement is under way, so the write may
+ * have been applied. Any other failure after dispatch, a typed transport
+ * close included, may have committed.
+ */
 function outcomeOf(e: unknown): unknown {
   if (isElectronDaemonPreForwardRefusal(e)) return e;
   if (isCanopyAnswer(e)) {
@@ -83,6 +95,12 @@ function outcomeOf(e: unknown): unknown {
   );
 }
 
+/**
+ * A failure while preparing the call (the daemon's files context, the data
+ * root check, the connection) can name local paths, and its message reaches
+ * import results a Remote Control controller sees. Typed refusals pass
+ * through; anything else becomes fixed text, with the cause kept in main.
+ */
 function preparationFailure(e: unknown): unknown {
   if (e instanceof CanopyClientError || isElectronDaemonPreForwardRefusal(e))
     return e;
@@ -110,6 +128,7 @@ async function onDaemon<T>(
     Date.now() + DAEMON_EXTERNAL_PROJECT_LEDGER_CALL_TIMEOUT_MS,
   ).toISOString();
   const timeout = new AbortController();
+  // A grace period lets the client's typed deadline_exceeded win the race.
   const timer = setTimeout(
     () => timeout.abort(),
     DAEMON_EXTERNAL_PROJECT_LEDGER_CALL_TIMEOUT_MS + 2_000,
@@ -177,6 +196,7 @@ async function onDaemon<T>(
   }
 }
 
+// A mutation between pages makes the cursor stale; restart from page one.
 const isStale = (e: unknown): boolean =>
   toCanopyClientError(e).payload.code ===
   'core.workspace.externalProjectLedger.staleCursor';
@@ -216,6 +236,15 @@ export function readExternalProjectImportLedger(): Promise<Ledger> {
   });
 }
 
+/**
+ * Ledger writes from this process run one commit at a time. The import's
+ * receipt dry run checks room but reserves none, so the import holds one
+ * commit from its dry run through its chat save to its receipt record
+ * ({@link withExternalProjectLedgerCommit}); any other write (another
+ * project's record, a scan mark, an invite acknowledgement) waits for it
+ * instead of taking the room the dry run found. This process is the ledger's
+ * only writer.
+ */
 let commitQueue: Promise<unknown> = Promise.resolve();
 const commitScope = new AsyncLocalStorage<symbol>();
 let heldCommit: symbol | null = null;
@@ -223,6 +252,7 @@ let heldCommit: symbol | null = null;
 export function withExternalProjectLedgerCommit<T>(
   run: () => Promise<T>,
 ): Promise<T> {
+  // A write inside the held commit is part of it.
   const current = commitScope.getStore();
   if (current !== undefined && current === heldCommit) return run();
   const token = Symbol('external-project-ledger-commit');
@@ -239,6 +269,7 @@ export function withExternalProjectLedgerCommit<T>(
   return next;
 }
 
+/** Selection reads only. All commits share the receipt dry-run hold. */
 export function runExternalProjectImportStep(
   action: CoreExternalProjectImportAction,
 ): Promise<CoreExternalProjectImportResult> {
@@ -266,6 +297,23 @@ const mutate = (action: Action): Promise<MutRes> =>
     ),
   );
 
+export const recordExternalProjectImport = (a: {
+  candidateId: string;
+  workspaceId: string;
+  rootPath?: string;
+  providers: ExternalProjectProvider[];
+  importedAt?: string;
+}): Promise<MutRes> =>
+  mutate({
+    kind: 'recordImport',
+    candidateId: a.candidateId,
+    workspaceId: a.workspaceId,
+    providers: a.providers,
+    ...(a.importedAt ? { importedAt: a.importedAt } : {}),
+  });
+export const removeExternalProjectImport = (
+  candidateId: string,
+): Promise<MutRes> => mutate({ kind: 'removeImport', candidateId });
 export const recordExternalProjectChatDestination = (a: {
   candidateId: string;
   worktreeId: string;
@@ -275,6 +323,7 @@ export const recordExternalProjectSessionImports = (a: {
   candidateId: string;
   sessions: ReadonlyArray<SesIn>;
   importedAt?: string;
+  /** Only checks the batch against the ledger's limits; writes nothing. */
   dryRun?: true;
 }): Promise<MutRes> =>
   mutate({
@@ -286,7 +335,23 @@ export const recordExternalProjectSessionImports = (a: {
   });
 export const markExternalProjectScan = (at?: string): Promise<MutRes> =>
   mutate({ kind: 'markScan', ...(at ? { at } : {}) });
-export const markExternalProjectInviteShown = (): Promise<MutRes> =>
-  mutate({ kind: 'acknowledgeInvite' });
+export const markExternalProjectInviteShown = (at?: string): Promise<MutRes> =>
+  mutate({ kind: 'acknowledgeInvite', ...(at ? { at } : {}) });
 
-export { findImportedSession } from '@canopy/core-runtime/node/external-projects/imported-session';
+export function findImportedSession(
+  sessions: Readonly<Record<string, Ses>>,
+  session: { id: string; storeId?: string; aliasIds?: readonly string[] },
+): Ses | undefined {
+  const ids = [session.storeId, session.id, ...(session.aliasIds ?? [])].filter(
+    (id): id is string => id !== undefined,
+  );
+  for (const id of ids)
+    if (Object.prototype.hasOwnProperty.call(sessions, id)) return sessions[id];
+  return Object.values(sessions).find((r) =>
+    r.aliasIds?.some((a) => ids.includes(a)),
+  );
+}
+
+export function resetExternalProjectImportLedgerForTests(): void {
+  // No-op: core-daemon owns the ledger state.
+}

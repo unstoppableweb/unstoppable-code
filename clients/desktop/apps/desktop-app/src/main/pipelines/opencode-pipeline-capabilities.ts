@@ -31,6 +31,7 @@ import {
   type PipelineLedgerOpenCodeTools,
 } from './pipeline-ledger';
 
+/** Owns the selected capability files and proxy routes for one pipeline step. */
 export async function prepareOpenCodePipelineCapabilities(
   request: OpenCodePromptRunnerRequest,
   profile: string,
@@ -49,6 +50,8 @@ export async function prepareOpenCodePipelineCapabilities(
   const dispose = async (): Promise<void> => {
     disposed = true;
     signal.removeEventListener('abort', onAbort);
+    // Resolution can finish after withdrawal and register another route. Always
+    // unregister again when that late result is disposed.
     proxy.unregisterRoutesForSession(sessionKey);
     ledger?.dispose();
     await mcpRoutes?.dispose();
@@ -77,6 +80,8 @@ export async function prepareOpenCodePipelineCapabilities(
             'OpenCode pipeline capability session is unavailable.',
           );
         }
+        // Bind strict resumes to the selected upstream declaration, never the
+        // random local proxy address or the per-turn session identifier.
         routeIdentities.set(
           proxy.getProxyUrl(routeId),
           openCodeCapabilityDigest({
@@ -113,6 +118,7 @@ export async function prepareOpenCodePipelineCapabilities(
         mcpHttpProxyService: resolverProxy,
         sessionId: sessionKey,
         packageOverlay: request.packageOverlay,
+        // A workflow prompt has no one to pick an account (CAN-6232).
         accountResolution: 'unattended',
       },
     );
@@ -146,6 +152,9 @@ export async function prepareOpenCodePipelineCapabilities(
         },
       ]),
     );
+    // The step's Ledger tools ride the app's own server on a per-run route;
+    // its identity is the app surface, not a selected capability. A route
+    // that cannot open costs the step its Feed tools, never the step.
     let ledgerWarning: string | undefined;
     if (request.ledgerAttemptKey !== undefined) {
       try {
@@ -157,6 +166,8 @@ export async function prepareOpenCodePipelineCapabilities(
         ledgerWarning = `Feed tools are unavailable for this step: ${error instanceof Error ? error.message : String(error)}`;
       }
       if (signal.aborted || disposed) {
+        // Withdrawal during the open: the route registered after `dispose`
+        // ran, so it is released here, before the withdrawal is reported.
         ledger?.dispose();
         ledger = undefined;
         signal.throwIfAborted();
@@ -164,6 +175,9 @@ export async function prepareOpenCodePipelineCapabilities(
       }
       const ledgerName = ledger?.server.name;
       if (ledger && mcpServers.some(({ name }) => name === ledgerName)) {
+        // `buildOpenCodeMcpServers` reserves the brand namespace; a selected
+        // server that still carries it must not inherit the Ledger branch's
+        // gate, so the Ledger route yields.
         ledgerWarning = `Feed tools are unavailable for this step: a selected MCP server is named "${ledgerName}".`;
         ledger.dispose();
         ledger = undefined;
@@ -268,6 +282,7 @@ export async function prepareOpenCodePipelineCapabilities(
           !disposed
             ? currentApproval().check(check, display)
             : Promise.resolve({ decision: 'deny' }),
+        // Pipelines never carry a Bot chat (CAN-10173).
         botModeToolRefusal: (): null => null,
       },
       capabilityRoots: [capabilityRoot, ...selectedHooks.capabilityRoots],
@@ -313,6 +328,8 @@ export async function prepareOpenCodePipelineCapabilities(
           input.toolName,
         );
         if (identity && identity.server === ledgerServer) {
+          // The Ledger route gates each call with the attempt's approval
+          // session when it arrives; here only the snapshot is checked.
           const matches =
             !disposed &&
             !signal.aborted &&

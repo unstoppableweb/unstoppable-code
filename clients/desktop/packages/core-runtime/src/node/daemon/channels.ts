@@ -17,12 +17,16 @@ export interface CanopyChannelContext {
 }
 
 export interface CanopyChannelKindOptions {
+  /** Grants needed, besides `core.client.manage`, to see and open this kind. */
   readonly requiredGrants?: readonly string[];
+  /** Takes each accepted channel. No consumer ships before W6. */
   accept(channel: CanopyByteChannel, context: CanopyChannelContext): void;
 }
 
 export interface CanopyChannelOptions {
+  /** Accepted kinds; none by default, so every open is refused. */
   readonly kinds?: Readonly<Record<string, CanopyChannelKindOptions>>;
+  /** Open channels per lease; default 8. */
   readonly maxChannelsPerLease?: number;
 }
 
@@ -30,7 +34,9 @@ export const CANOPY_DEFAULT_MAX_CHANNELS_PER_LEASE = 8;
 
 export interface CanopyChannelRegistry {
   readonly maxChannelsPerLease: number;
+  /** Lease and per-lease cap checks for an open on `connectionId`. */
   admit(connectionId: string, leaseId: string): CanopyErrorPayload | null;
+  /** Counts an accepted channel under its lease until the channel closes. */
   track(connectionId: string, channel: CanopyByteChannel): boolean;
   count(leaseId: string): number;
   close(): void;
@@ -72,6 +78,10 @@ const LEASE_ENDED: Readonly<Record<CanopyLeaseEnd, CanopyErrorPayload>> = {
   },
 };
 
+/**
+ * Binds bulk channels to the connection-bound lease that admitted them: a
+ * release, eviction or rebind elsewhere closes them.
+ */
 export function createCanopyChannelRegistry(
   leases: CanopyLeaseRegistry,
   options: { readonly maxChannelsPerLease: number },
@@ -79,6 +89,7 @@ export function createCanopyChannelRegistry(
   const { maxChannelsPerLease } = options;
   if (!Number.isSafeInteger(maxChannelsPerLease) || maxChannelsPerLease < 1)
     throw new RangeError('maxChannelsPerLease must be a positive integer.');
+  /** leaseId → channel → the connection it was opened on. */
   const byLease = new Map<string, Map<CanopyByteChannel, string>>();
   let closed = false;
 
@@ -104,6 +115,8 @@ export function createCanopyChannelRegistry(
   const offEnd = leases.onEnd((lease, end) =>
     closeWhere(lease.leaseId, LEASE_ENDED[end]),
   );
+  // `onEnd` has already closed an ended lease's channels; what remains here
+  // is a live lease rebound to another connection.
   const offChange = leases.onChange(() => {
     for (const leaseId of Array.from(byLease.keys())) {
       const holder = leases.holder(leaseId);

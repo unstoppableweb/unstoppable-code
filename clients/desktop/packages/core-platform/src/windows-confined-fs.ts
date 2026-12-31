@@ -14,13 +14,47 @@ import {
 } from './supervision/owned-child';
 import { isConfinedRequest, parseW5ConfinedRead } from './w5-confined-read';
 
+/*
+ * Asynchronous handle-confined directory listing and file reads on Windows
+ * (CAN-9905), through the owned-child addon's `listConfinedDirectory` and
+ * `readConfinedFileAsync`
+ * (packages/core-platform/native/owned-child/src/confined_read_win.c). Both
+ * open the trusted root, check that its handle names the root, then open each
+ * component relative to its parent's handle, refusing every reparse point,
+ * and run on a libuv pool thread, so the daemon's JS thread never blocks on
+ * the walk. A listing reads its directory through that handle, so a name
+ * swapped for a junction mid-listing cannot redirect it, and it is `listed`
+ * only while that name still binds to the handle it enumerated: the addon
+ * reports the handle's identity, taken before enumeration, and the identity
+ * the name binds to afterwards, and any difference (a directory swapped,
+ * removed or replaced mid-listing, such as the empty directory Node makes
+ * before turning it into a junction) is `unsafe-path`, or `root-changed` for
+ * the root itself. A listing without both identities is `io`. Every component is
+ * on the root's volume, and a read takes bytes only from a one-link file
+ * whose identity is unchanged across the read, so a hard link to a file
+ * outside the root is `unsafe-path`. A request the addon would refuse
+ * (`isConfinedRequest`) reads as `io` without calling it.
+ *
+ * Anything unexpected from the addon reads as `io`. No addon, or one without
+ * these calls, is `unavailable` on every call: the caller refuses, never
+ * falls back to a pathname walk.
+ */
+
+/** The most entries one listing may return (the addon's own bound). */
 export const CONFINED_LIST_MAX_ENTRIES = 65_536;
 
 export type ConfinedEntryKind = 'file' | 'directory' | 'reparse';
 
 export interface ConfinedDirectoryEntry {
+  /** One name as the directory holds it; never `.`, `..` or a path. */
   readonly name: string;
+  /** A reparse point (symlink, junction, mount point...) is never followed. */
   readonly kind: ConfinedEntryKind;
+  /**
+   * End of file for a file; 0 for a directory or reparse point. Taken from
+   * the directory entry, so a hard link reports its file's size even though
+   * reading it is refused: treat it as a hint, never as confined content.
+   */
   readonly size: number;
 }
 
@@ -28,6 +62,7 @@ export type ConfinedDirectoryListing =
   | {
       readonly state: 'listed';
       readonly entries: readonly ConfinedDirectoryEntry[];
+      /** More than `limit` entries exist; `entries` holds `limit` of them. */
       readonly truncated: boolean;
     }
   | {
@@ -44,12 +79,18 @@ export type ConfinedFileRead =
   | { readonly state: 'unavailable' };
 
 export interface WindowsConfinedFs extends ConfinedWindowReader {
+  /** False when no addon with both calls loaded; every call is `unavailable`. */
   readonly available: boolean;
+  /**
+   * Lists the directory `components` below `root` (the root itself when
+   * empty), at most `limit` entries, in the directory's own order.
+   */
   listDirectory(
     root: string,
     components: readonly string[],
     limit: number,
   ): Promise<ConfinedDirectoryListing>;
+  /** Reads the file `components` below `root`, at most `maxBytes`. */
   readFile(
     root: string,
     components: readonly string[],
@@ -98,6 +139,12 @@ function parseEntry(value: unknown): ConfinedDirectoryEntry | null {
 const isIdentity = (value: unknown): value is Buffer =>
   Buffer.isBuffer(value) && value.length > 0;
 
+/**
+ * The addon's listing as a typed one; anything unexpected reads as `io`. A
+ * listing whose handle no longer matches what its name binds to was taken
+ * while the directory was swapped: refused, never `listed` (`root` says the
+ * root itself was listed).
+ */
 function parseListing(
   value: unknown,
   limit: number,
@@ -148,6 +195,10 @@ function parseListing(
   }
 }
 
+/**
+ * Confined calls over the addon's, or `unavailable` ones for null. A rejected
+ * or malformed call reads as `io`; the request is passed as a fresh array.
+ */
 export function createWindowsConfinedFs(
   calls: ConfinedFsCalls | null,
 ): WindowsConfinedFs {
@@ -199,7 +250,9 @@ export function createWindowsConfinedFs(
             fileSize,
             revision: stamp.toString('hex'),
           };
-      } catch {}
+      } catch {
+        // Treat invalid responses and failed native calls identically.
+      }
       return { state: 'unreadable', reason: 'io' };
     },
     listDirectory: (root, components, limit) =>
@@ -224,8 +277,9 @@ export function createWindowsConfinedFs(
           valid
             ? calls
                 .read(root, [...components], maxBytes)
-                .then((value): ConfinedFileRead =>
-                  parseW5ConfinedRead(value, maxBytes),
+                .then(
+                  (value): ConfinedFileRead =>
+                    parseW5ConfinedRead(value, maxBytes),
                 )
             : READ_IO,
         )
@@ -245,6 +299,12 @@ function load(
   }
 }
 
+/**
+ * The host's Windows confined calls from the owned-child addon at
+ * `nativePath`, loaded once on first use. Unavailable off Windows, without a
+ * fully qualified path, or when the addon does not load or lacks either call;
+ * a failed load is not retried.
+ */
 export function windowsConfinedFs(
   os: PlatformOperatingSystem | null,
   nativePath: string | undefined,
@@ -259,6 +319,13 @@ const W5_READ_IO: W5ConfinedFileRead = Object.freeze({
   reason: 'io',
 });
 
+/**
+ * A W5-contract reader source over `confinedFs`'s asynchronous read, for a
+ * caller on the daemon's JS thread (the delegation worktree reads, CAN-9905):
+ * each read runs on a libuv pool thread rather than blocking the thread as
+ * the synchronous `readConfinedFile` would. Null while the calls are
+ * unavailable, so the caller refuses; an `unavailable` read is `io`.
+ */
 export function asyncW5ConfinedFileReader(
   confinedFs: () => WindowsConfinedFs,
 ): W5ConfinedFileReaderSource {
@@ -270,8 +337,9 @@ export function asyncW5ConfinedFileReader(
       read: (root, components, maxBytes): Promise<W5ConfinedFileRead> =>
         fs
           .readFile(root, components, maxBytes)
-          .then((read): W5ConfinedFileRead =>
-            read.state === 'unavailable' ? W5_READ_IO : read,
+          .then(
+            (read): W5ConfinedFileRead =>
+              read.state === 'unavailable' ? W5_READ_IO : read,
           ),
     });
   };

@@ -102,6 +102,8 @@ function normalizedTimestamp(value: string | undefined): string | undefined {
 function isScopeId(value: string | undefined): value is string {
   if (value === undefined) return false;
   const normalized = value.trim();
+  // Match the canonical path helper's ID grammar before asking the host to
+  // resolve a line; one malformed audit scope must not block an entire day.
   return /^[a-z0-9][a-z0-9-]*$/.test(normalized);
 }
 
@@ -113,6 +115,7 @@ function hasControlCharacters(value: string): boolean {
   return false;
 }
 
+/** The id shape the store keeps for subagents and delegations; IPC accepts the same. */
 export function safeOpaqueId(value: string | undefined): string | undefined {
   const normalized = value?.trim();
   if (
@@ -131,6 +134,14 @@ export function safeOpaqueId(value: string | undefined): string | undefined {
 
 const MAX_AUDIT_ENTRY_ID_LENGTH = 512;
 
+/**
+ * An audit entry's own id. The observability service writes ids such as
+ * `chat:<project>/<worktree>/<chat>:<startedAt>` and
+ * `pipeline:<run>/<job>/<step>/<attempt>[/i<iteration>][/r<recovery>]:<startedAt>`,
+ * so `/` is expected. The id is only ever a record key, never part of a file
+ * path; anything shaped like a path is still refused. Step, iteration and
+ * recovery are read from the entry's own fields, never parsed from the id.
+ */
 function safeAuditEntryId(value: string | undefined): string | undefined {
   const normalized = value?.trim();
   if (
@@ -162,6 +173,8 @@ function billingBasis(entry: AgentAuditEntry): CostBillingBasis {
     return explicit;
   }
 
+  // Keep this order in sync with the capture contract for older audit lines:
+  // organization gateway, AI Credits, local Ollama, native account, unknown.
   if (entry.modelGatewayRouted === true) return 'org_gateway';
   if (entry.aiCreditsRouted === true) return 'ai_credits';
   if (entry.provider === 'ollama') return 'local';
@@ -238,8 +251,16 @@ function safeLabel(label: string | undefined, fallback: string): string {
     : fallback;
 }
 
+/** The account-proxy accounts kept on a record; see the audit capture. */
 const MAX_RECORD_PROXY_ACCOUNTS = 16;
 
+/**
+ * The accounts that served an entry the proxy paid for. Any other basis
+ * keeps none: the entry fell back to another route after the proxy served
+ * part of it, and its cost is not the proxy's. Labels, often emails, are
+ * not kept; a view joins them from the account list when it is read, like
+ * chat names.
+ */
 function sanitizedAccountProxy(
   entry: AgentAuditEntry,
   basis: CostBillingBasis,
@@ -276,6 +297,7 @@ function sanitizedAccountProxy(
   };
 }
 
+/** The accounts a subagent or delegation of the record is shown with. */
 function proxyAccountRefs(
   accountProxy: CostTurnRecord['accountProxy'],
 ): readonly CostProxyAccountRef[] | undefined {
@@ -295,6 +317,11 @@ function safeModel(model: string | undefined): string | undefined {
   return normalized ? normalized.slice(0, 160) : undefined;
 }
 
+/**
+ * What a token of each kind costs relative to an input token. The ratios are
+ * the same across the model families whose subagents report no cost of their
+ * own, so they order usage by price without a price list.
+ */
 const TOKEN_PRICE_WEIGHT = {
   input: 1,
   output: 5,
@@ -302,6 +329,7 @@ const TOKEN_PRICE_WEIGHT = {
   cacheCreation: 1.25,
 } as const;
 
+/** Relative list price of a model family, for a turn that mixed families. */
 const MODEL_FAMILY_PRICE_TIERS: ReadonlyArray<readonly [string, number]> = [
   ['haiku', 1],
   ['sonnet', 3],
@@ -480,6 +508,8 @@ function withModelUsageIncludedShares(
       Math.max(0, turn.costUsd - mainUsd - alreadyAttributedUsd),
     ),
   );
+  // Per-model deltas are authoritative here, even if an older task item
+  // carried a reported share. Every included Claude task gets a new estimate.
   const tasksToAllocate = tasks;
   if (remainingMicros === 0) {
     return items.map((item) =>
@@ -593,6 +623,14 @@ function tokensLeftAfter(
 
 const MICRO_USD = 1e6;
 
+/**
+ * Give each included subagent that reported no cost of its own an estimated
+ * share of its turn's cost. A provider reports one cost for the turn and
+ * tokens per subagent, so the turn is split by price-weighted tokens between
+ * the turn's own work and those subagents; the shares never exceed the turn.
+ * A turn with no price, and a subagent whose cost comes on top of its turn,
+ * are left as they are.
+ */
 function withEstimatedIncludedShares(
   items: readonly CostAttributedItem[],
   turn: {
@@ -607,10 +645,12 @@ function withEstimatedIncludedShares(
 
   const reportedUsd = included.reduce((sum, item) => sum + (item.usd ?? 0), 0);
   const pool = Math.max(0, turn.costUsd - reportedUsd);
+  // The turn's own tokens are what its included subagents did not use.
   const ownTokens = included.reduce(
     (left, item) => tokensLeftAfter(left, item.tokens),
     turn.tokens,
   );
+  // Families are compared only when the turn's own model is a known one.
   const turnTier = modelPriceTier(turn.model);
   const weightOf = (
     tokens: CostTokenTotals,
@@ -627,6 +667,8 @@ function withEstimatedIncludedShares(
     unpriced.reduce((sum, item) => sum + (weights.get(item.id) ?? 0), 0);
   if (pool === 0 || totalWeight === 0) return items;
 
+  // Shares are whole micro-dollars drawn from the pool, so rounding can never
+  // make them add up to more than the turn.
   let remainingMicros = Math.floor(pool * MICRO_USD + 1e-6);
   return items.map((item) => {
     const weight = weights.get(item.id);
@@ -698,7 +740,11 @@ function subagentItems(
         ...(costUsd === undefined ? {} : { usd: costUsd }),
         costStatus,
         inclusion: subagent.inclusion,
+        // The turn's cost arrives when it ends; until then a subagent has no
+        // share to show, which is different from never being priced.
         ...(entry.status === 'running' ? { status: 'running' as const } : {}),
+        // A subagent in the turn's process sends its requests on the turn's
+        // route, so it was served by the turn's accounts.
         ...(proxyAccounts ? { proxyAccounts } : {}),
       };
     })
@@ -870,6 +916,11 @@ function sourceForEvent(
   }
 }
 
+/**
+ * Project one audit line into the content-free cost-index shape. Synthetic
+ * chat/runtime scopes are deliberately ignored; only navigable worktree and
+ * Work Entry identities (plus App Advisor Work Entries) are admitted.
+ */
 export function classifyAuditEntry(
   auditEntry: AgentAuditEntry,
 ): CostTurnRecord | null {

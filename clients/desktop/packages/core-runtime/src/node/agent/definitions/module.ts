@@ -4,16 +4,12 @@ import {
   CORE_AGENT_DEFINITIONS_QUERY_DEFINITIONS,
   CORE_AGENT_DEFINITIONS_STREAM_DEFINITIONS,
   type CanopyCallerDescriptor,
-  type CoreAgentDefinitionsAccessGetParams,
-  type CoreAgentDefinitionsAccessGetResult,
-  type CoreAgentDefinitionsAccessListResult,
   type CoreAgentDefinitionsEventsItem,
 } from '@canopy/protocol/canopy-core';
 import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '../../../kernel/runtime-profile-graph';
-import { CanopyOperationError } from '../../../runtime/errors';
 import {
   createAgentDefinitionsStore,
   createDefaultProbeRequirement,
@@ -27,23 +23,17 @@ import {
 } from './store';
 import type { PlatformOperatingSystem } from '../../../platform/platform-services';
 
+/** Every `core.agentDefinitions.*` operation served by the module. */
 export const CORE_AGENT_DEFINITIONS_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_AGENT_DEFINITIONS_QUERY_DEFINITIONS),
   ...Object.keys(CORE_AGENT_DEFINITIONS_INSTRUCTION_DEFINITIONS),
   ...Object.keys(CORE_AGENT_DEFINITIONS_STREAM_DEFINITIONS),
 ];
 
+/** Grants held by the launching desktop's proven peer to read and mutate local Agent definitions. */
 export const CORE_AGENT_DEFINITIONS_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [CORE_AGENT_DEFINITIONS_GRANTS.read, CORE_AGENT_DEFINITIONS_GRANTS.write];
-
-export interface AgentDefinitionsAccess {
-  list(signal?: AbortSignal): Promise<CoreAgentDefinitionsAccessListResult>;
-  get(
-    params: CoreAgentDefinitionsAccessGetParams,
-    signal?: AbortSignal,
-  ): Promise<CoreAgentDefinitionsAccessGetResult>;
-}
 
 export interface CoreAgentDefinitionsModuleOptions extends Omit<
   AgentDefinitionsStoreOptions,
@@ -52,7 +42,6 @@ export interface CoreAgentDefinitionsModuleOptions extends Omit<
   readonly probeRequirement?: RequirementProbe;
   readonly os?: PlatformOperatingSystem;
   readonly onChange?: (event: AgentDefinitionChangeEvent) => void;
-  readonly access?: () => AgentDefinitionsAccess | undefined;
 }
 
 export interface CoreAgentDefinitionsModuleResult {
@@ -70,7 +59,9 @@ export function createCoreAgentDefinitionsModule(
     for (const listener of Array.from(listeners)) {
       try {
         listener(item);
-      } catch {}
+      } catch {
+        // A failing stream listener must never block sibling subscribers.
+      }
     }
   };
 
@@ -86,17 +77,6 @@ export function createCoreAgentDefinitionsModule(
     (options.os !== undefined
       ? createDefaultProbeRequirement(options.os)
       : defaultProbeRequirement);
-
-  const access = (): AgentDefinitionsAccess => {
-    const checks = options.access?.();
-    if (checks) return checks;
-    throw new CanopyOperationError({
-      kind: 'unavailable',
-      code: 'core.agentDefinitions.unavailable',
-      message: 'Agent access cannot be checked on this host.',
-      retry: { kind: 'never' },
-    });
-  };
 
   const module = defineRuntimeModule({
     name: 'core.agentDefinitions',
@@ -127,10 +107,6 @@ export function createCoreAgentDefinitionsModule(
           evaluatePublicAgentImportReadiness(params, probe),
       },
       instructions: {
-        'core.agentDefinitions.access.list': async (_params, { signal }) =>
-          access().list(signal),
-        'core.agentDefinitions.access.get': async (params, { signal }) =>
-          access().get(params, signal),
         'core.agentDefinitions.save': async (params) => ({
           agent: await store.save(params),
         }),

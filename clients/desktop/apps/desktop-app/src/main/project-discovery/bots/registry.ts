@@ -1,4 +1,3 @@
-import { loggedCode } from '@canopy/core-runtime/node/bots/registry-store';
 import { ORCHESTRATOR_LABEL, orchestratorDisplayName } from '@canopy/protocol';
 import { botsSectionRows } from '@canopy/protocol/bots-section';
 import type { BotKind } from '@canopy/protocol/canopy-core';
@@ -44,6 +43,10 @@ const advisor: RegisteredBot = {
   },
 };
 
+/**
+ * Load saved Bots before a synchronous lookup needs the registry snapshot.
+ * A lookup never changes the disk; a writer load does the recovery.
+ */
 export async function ensureBotRegistryLoaded(): Promise<void> {
   try {
     await getBotRegistryStore().loadForRead();
@@ -51,9 +54,11 @@ export async function ensureBotRegistryLoaded(): Promise<void> {
     try {
       logMainProcessWarn(
         '[bots] Bot registry could not be loaded; continuing with the default Bot.',
-        loggedCode(error),
+        error,
       );
-    } catch {}
+    } catch {
+      // A logging failure must not turn a degraded read into a failed lookup.
+    }
   }
 }
 
@@ -64,6 +69,8 @@ function customBot(record: {
   deletedAt: string | null;
   archive?: { state: 'archiving' | 'archived' };
 }): RegisteredBot | null {
+  // BOTS-56: an archived Bot is no target. An archiving one still is, so the
+  // archive can delete its watcher rows; its turns are refused at dispatch.
   if (
     record.kind !== 'custom' ||
     record.deletedAt !== null ||
@@ -86,12 +93,14 @@ function customBot(record: {
   };
 }
 
+/** Public IDs only: the internal workspace ID is never a bot alias. */
 export function requireBot(botId: string): RegisteredBot {
   const bot = registeredBots().find((candidate) => candidate.botId === botId);
   if (!bot) throw new DiscoveryError('unknown_bot', 'Bot was not found.');
   return bot;
 }
 
+/** A custom Bot is ready only while its registry record names a Primary chat. */
 export function requireBotWorkspace(botId: string): RegisteredBot {
   const bot = requireBot(botId);
   if (bot.kind === 'custom' && readBotPrimary(botId) === null)
@@ -102,6 +111,7 @@ export function requireBotWorkspace(botId: string): RegisteredBot {
   return bot;
 }
 
+/** Load and repair a custom Bot's Primary before allowing workspace effects. */
 export async function requireBotWorkspaceReady(
   botId: string,
   admission: BotEffectAdmission,
@@ -109,6 +119,7 @@ export async function requireBotWorkspaceReady(
   await ensureBotRegistryLoaded();
   const bot = await admitBotEffect(admission, () => requireBot(botId));
   if (bot.kind === 'custom') {
+    // Break the registry -> provisioning -> chat-state dependency cycle.
     const { ensureBotPrimaryReady } =
       await import('../../bots/primary-provisioning');
     const targetAdmission = admission.withBot(bot.botId);
@@ -128,6 +139,8 @@ export function registeredBots(): readonly RegisteredBot[] {
     const bot = customBot(record);
     return bot ? [bot] : [];
   });
+  // CAN-10062: with Bots on, the Orchestrator lists under the person's name
+  // for it; it still answers to "Orchestrator" (botNamesFor).
   const stored = records.find((record) => record.botId === APP_ADVISOR_BOT_ID);
   return [
     { ...advisor, name: orchestratorDisplayName(stored?.name) },
@@ -135,6 +148,10 @@ export function registeredBots(): readonly RegisteredBot[] {
   ];
 }
 
+/**
+ * The Orchestrator's custom name as the registry last read it (CAN-10102),
+ * for a phone's hello: undefined with Bots off or without a custom name.
+ */
 export function orchestratorCustomName(): string | undefined {
   const name = registeredBots().find(
     (bot) => bot.botId === APP_ADVISOR_BOT_ID,
@@ -142,6 +159,12 @@ export function orchestratorCustomName(): string | undefined {
   return name === undefined || name === ORCHESTRATOR_LABEL ? undefined : name;
 }
 
+/**
+ * A Bot's image avatar as the registry last read it, for the cloud URL a
+ * phone loads it from (CAN-10020): undefined with Bots off, for an unknown,
+ * deleted or archived Bot, or any other glyph. The same Bots as
+ * {@link remoteChatBotIdentity} names.
+ */
 export function remoteBotImageGlyph(botId: BotId): BotImageGlyph | undefined {
   if (!isBotsExperimentEnabled()) return undefined;
   if (!registeredBots().some((candidate) => candidate.botId === botId))
@@ -152,6 +175,12 @@ export function remoteBotImageGlyph(botId: BotId): BotImageGlyph | undefined {
   return glyph?.kind === 'image' ? glyph : undefined;
 }
 
+/**
+ * The custom Bots a phone's `bots:list` lists: the Bots section's custom
+ * rows in its order (`botsSectionRows`, so none hidden from the sidebar and
+ * pinned ones first), none with Bots off, and none still archiving, which
+ * the phone can't show as such and whose sends are refused.
+ */
 export function remoteListedCustomBotIds(): BotId[] {
   if (!isBotsExperimentEnabled()) return [];
   return botsSectionRows(getBotRegistryStore().snapshot())
@@ -161,6 +190,13 @@ export function remoteListedCustomBotIds(): BotId[] {
     .map((bot) => bot.botId);
 }
 
+/**
+ * A chat's Bot as the registry last read it, for a phone's `chat:get-state`
+ * (display only): undefined with Bots off or for an unknown, deleted or
+ * archived Bot. An image avatar goes out as the default glyph, never its
+ * bytes (`RemoteChatBotIdentity`); its cloud URL is read separately
+ * ({@link remoteBotImageGlyph}).
+ */
 export function remoteChatBotIdentity(
   botId: BotId,
 ): RemoteChatBotIdentity | undefined {

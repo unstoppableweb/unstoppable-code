@@ -164,9 +164,27 @@ export interface PairedComputerChatBackendOptions {
     deviceId: string,
     approvals: readonly ApprovalRequestEvent[],
   ) => void;
+  /**
+   * Whether the store is loading this scope for the first time. Only a failed
+   * first load is kept for the reconnect retry; other reads, such as a turn
+   * confirmation, are not.
+   */
   readonly isScopeLoading?: (scope: ChatGetStateRequest) => boolean;
+  /**
+   * Whether the signed-in account is unconfirmed (CAN-8042). While it is,
+   * pushes from paired computers are held, and reads of their chats,
+   * queues and approvals install nothing.
+   */
   readonly isAccountUnconfirmed?: () => boolean;
+  /**
+   * Waits until an unconfirmed account settles; `false` when the bounded
+   * wait ran out still unconfirmed (CAN-8042).
+   */
   readonly waitForAccountSettled?: () => Promise<boolean>;
+  /**
+   * The most the held pushes may take, as serialized characters; the
+   * oldest go past it. Defaults to 32 MiB.
+   */
   readonly maxHeldPushChars?: number;
   readonly getRevisionedRuntime?: (target: {
     readonly projectId: string;
@@ -180,68 +198,144 @@ interface PairedTaskScope {
   readonly worktreeId: string;
 }
 
+/** A paired task's pull request status push, its ids qualified (CAN-7778). */
 export interface PairedPrStatusPush {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly status: WorktreePrStatus | null;
 }
 
+/**
+ * A paired task whose plans changed there, its ids qualified (CAN-7777): its
+ * bounded list is read again, rather than a pushed plan applied past it.
+ */
 export interface PairedPlansPush {
   readonly projectId: string;
   readonly worktreeId: string;
 }
 
+/** A paired task's summary push, its ids qualified (CAN-7777). */
 export type PairedSummaryPush =
   | ({ readonly kind: 'summary' } & WorktreeSummaryUpdatedEvent)
   | ({ readonly kind: 'generating' } & WorktreeSummaryGeneratingEvent);
 
+/** A paired chat by its qualified ids. */
 type PairedChatTarget = Parameters<typeof parsePairedDeviceTarget>[0];
 
 export interface PairedComputerChatBackendCore {
   readonly backend: ChatBackend;
   readonly setInterest: (declaration: ChatInterestDeclaration) => Promise<void>;
   readonly reacquireRemoteControlOffDevices: () => void;
+  /** The person reopens a session its host ended (CAN-8711). */
   readonly reopenEndedDevice: (deviceId: string) => void;
   readonly isDeviceEnded: (deviceId: string) => boolean;
+  /**
+   * Stops retrying an open scope whose snapshot read failed, once its view
+   * closed (CAN-7949).
+   */
   readonly forgetFailedOpenScope: (scope: ChatGetStateRequest) => void;
+  /**
+   * Forgets an unpaired computer's ended session, pending reopen and failed
+   * open scopes, so pairing it again starts clean (CAN-8757).
+   */
   readonly forgetDevice: (deviceId: string) => void;
+  /**
+   * A paired computer's plugin catalog for one of its projects (CAN-8379),
+   * read only where it announces `pluginCatalog`. Its ids are that
+   * computer's: they go back only to it, in its chat's plugin patch.
+   */
   readonly readPluginCatalog: (
     projectId: string,
   ) => Promise<RemoteControlPluginCatalog>;
+  /**
+   * A paired chat's plugin selections as that computer saved them
+   * (CAN-8379), in the hosted shape, for the picker's draft only: they never
+   * reach this window's chat tab, so nothing here resolves them.
+   */
   readonly readPluginSelections: (req: {
     readonly projectId: string;
     readonly worktreeId: string;
     readonly chatId: string;
   }) => Promise<RemoteControlChatTabPluginSelections>;
+  /**
+   * A paired task's live background tasks (CAN-7777), where that computer
+   * announces `activityReads`: validated, chat ids qualified. Its pushes,
+   * for a declared scope only, likewise.
+   */
   readonly readLiveBackgroundTasks: (
     scope: PairedTaskScope,
   ) => Promise<LiveBgTasksRead>;
   readonly onLiveTasksPush: (
     cb: (event: LiveBgTasksPush) => void,
   ) => () => void;
+  /**
+   * A paired task's summary (CAN-7777), where that computer announces
+   * `activityReads`: validated, or null when it has none yet. Its pushes,
+   * for a declared scope only, likewise.
+   */
   readonly readWorktreeSummary: (
     scope: PairedTaskScope,
   ) => Promise<WorktreeSummaryData | null>;
   readonly onSummaryPush: (cb: (push: PairedSummaryPush) => void) => () => void;
+  /**
+   * Asks a paired task's computer to regenerate its summary (CAN-8903),
+   * where it announces `summaryRefresh`; the result arrives as its summary
+   * push.
+   */
   readonly refreshWorktreeSummary: (scope: PairedTaskScope) => Promise<void>;
+  /**
+   * A paired chat's workflow run (CAN-8572), where that computer announces
+   * `workflowRuns`: named by ids only, validated, or null when it has none.
+   */
   readonly readChatWorkflowRun: (
     target: PairedChatTarget,
     runId: string,
   ) => Promise<WorkflowRunState | null>;
+  /**
+   * One of that run's agents' transcripts (CAN-9219), where that computer
+   * announces `workflowAgentTranscripts`: named by ids only, validated, or
+   * no lines.
+   */
   readonly readChatWorkflowAgentTranscript: (
     target: PairedChatTarget,
     runId: string,
     agentId: string,
   ) => Promise<ActivityReadWorkflowAgentTranscriptResponse>;
+  /**
+   * A background task's output (CAN-8752), where that computer announces
+   * `backgroundOutput`: named by the chat's and the task's ids only,
+   * validated, or not found.
+   */
   readonly readTaskOutput: (
     target: PairedChatTarget,
     taskId: string,
   ) => Promise<ActivityReadTaskOutputResponse>;
+  /**
+   * Its delegated agents' child transcripts (CAN-9185), where that computer
+   * announces `delegationPages`: the bounded reads web Remote Control makes,
+   * sent with that computer's own ids.
+   */
   readonly delegationPageReads: TranscriptReadClient;
+  /**
+   * One page of a paired tool result's full output (CAN-9186), where that
+   * computer announces `toolOutput`: named by ids and its reference only.
+   */
   readonly readToolOutput: PairedToolOutputSource['read'];
+  /** Stops a paired tool output read; a request already settled ignores it. */
   readonly cancelToolOutput: PairedToolOutputSource['cancel'];
+  /** A paired chat's saved image by ids, under `images` (CAN-9186). */
   readonly readImageBlock: PairedImageSource;
+  /**
+   * One byte range of a paired tool result's visual (CAN-9383), where that
+   * computer announces `chatVisuals`: named by ids and its reference only.
+   */
   readonly readVisual: PairedToolOutputSource['readVisual'];
+  /**
+   * Asks a paired task's computer to look up its pull request with its own
+   * GitHub credentials (CAN-7778), where it announces `pullRequestReads`;
+   * the status arrives as a push, for a declared scope only, validated. A
+   * known-PR refresh answers whether that computer knew one.
+   */
   readonly refreshPullRequest: (
     scope: PairedTaskScope,
     refresh: PairedPrRefresh,
@@ -249,18 +343,36 @@ export interface PairedComputerChatBackendCore {
   readonly onPrStatusPush: (
     cb: (push: PairedPrStatusPush) => void,
   ) => () => void;
+  /**
+   * A paired task's tracked plans (CAN-7777), where that computer announces
+   * `activityReads`: bounded and qualified, read only. Its pushes, for a
+   * declared scope only, likewise.
+   */
   readonly readTrackedPlans: (
     scope: PairedTaskScope,
   ) => Promise<TrackedPlanListWithSkippedResult>;
   readonly onPlansPush: (cb: (push: PairedPlansPush) => void) => () => void;
+  /**
+   * One `terminal` call on a paired task's computer (CAN-7779), where it
+   * announces `terminal`, with that computer's own ids: a reply that another
+   * account, a sign-out or an unpairing overtook is retired.
+   */
   readonly invokeTerminal: (
     deviceId: string,
     channel: string,
     request: Readonly<Record<string, unknown>>,
     fence?: PairedFenceToken,
   ) => Promise<unknown>;
+  /**
+   * Once the account is confirmed the same: replays the pushes held while
+   * it was unconfirmed, in order, and reads every computer's approvals.
+   */
   readonly releaseHeldUpdates: () => void;
   readonly closeAll: () => void;
+  /**
+   * The only way to send to, or stop, a paired computer's chat: each needs
+   * the fence token of the person's own Send or Stop (CAN-8042).
+   */
   readonly dispatch: {
     readonly sendMessage: (
       fence: PairedFenceToken,
@@ -270,46 +382,89 @@ export interface PairedComputerChatBackendCore {
       fence: PairedFenceToken,
       req: ChatBackendCancelRequest,
     ) => Promise<ChatBackendCancelResult>;
+    /**
+     * A chat's model, under the fence of the person's pick (CAN-8345).
+     * Resolves whether the paired computer took it.
+     */
     readonly changeModel: (
       fence: PairedFenceToken,
       req: PairedChatModelChange,
     ) => Promise<boolean>;
+    /** Auto on or off, under the fence of the person's pick (CAN-8345). */
     readonly setModelSelectionMode: (
       fence: PairedFenceToken,
       req: PairedChatModelSelectionMode,
     ) => Promise<ChatCommandResult>;
+    /**
+     * One thinking level or speed, under the fence of the person's pick
+     * (CAN-8142).
+     */
     readonly setMode: (
       fence: PairedFenceToken,
       req: PairedChatModeChange,
     ) => Promise<ChatCommandResult>;
+    /**
+     * A chat's plugin selections from that computer's catalog, under the
+     * fence of the person's Save (CAN-8379).
+     */
     readonly setPluginSelections: (
       fence: PairedFenceToken,
       req: PairedChatPluginSelectionsChange,
     ) => Promise<ChatCommandResult>;
+    /**
+     * A read or attention acknowledgement of a chat this window showed,
+     * under the fence of that view (CAN-7866).
+     */
     readonly acknowledgeReadState: (
       fence: PairedFenceToken,
       req: PairedReadStateRequest,
     ) => Promise<PairedReadStateOutcome>;
+    /** The person's Mark as unread, under the fence of the click (CAN-8515). */
     readonly markUnread: (
       fence: PairedFenceToken,
       req: PairedMarkUnreadRequest,
     ) => Promise<PairedReadStateResult>;
+    /**
+     * A tool approval's answer, under the fence of the person's press
+     * (CAN-8566). Resolves whether the paired computer settled it. The
+     * `approvals` members stay refused, so nothing answers without a press.
+     */
     readonly respondApproval: (
       fence: PairedFenceToken,
       req: PairedApprovalResponse,
     ) => Promise<boolean>;
+    /**
+     * A question's answer, under the fence of the person's press
+     * (CAN-8566). Resolves once the paired computer applied it; its refusal
+     * rejects with a {@link PairedQuestionAnswerRefusedError}. `command`
+     * still refuses every answer, so nothing answers without a press.
+     */
     readonly answerQuestion: (
       fence: PairedFenceToken,
       req: PairedQuestionAnswer,
     ) => Promise<void>;
+    /**
+     * A new chat with the id this window chose, under the fence of the
+     * person's New chat (CAN-8567). The paired computer gives it its own
+     * defaults.
+     */
     readonly createChat: (
       fence: PairedFenceToken,
       req: PairedChatCreate,
     ) => Promise<ChatCommandResult>;
+    /**
+     * A queued row's Cancel, Steer, move or Edit, or a delivery row's
+     * action, under the fence of the person's press (CAN-8532, CAN-8586).
+     * Rejects with that computer's reason when it refuses.
+     */
     readonly queueAction: (
       fence: PairedFenceToken,
       req: PairedQueueActionRequest,
     ) => Promise<void>;
+    /**
+     * Approves the chat's waiting plan exactly as that computer's own window
+     * would (CAN-8569), every step under the fence of the person's click.
+     */
     readonly resolvePlanExit: (
       fence: PairedFenceToken,
       req: PairedPlanApproval,
@@ -317,6 +472,7 @@ export interface PairedComputerChatBackendCore {
   };
 }
 
+/** The plan a paired chat's card approves, in this window's qualified ids. */
 export interface PairedPlanApproval {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -324,6 +480,11 @@ export interface PairedPlanApproval {
   readonly approval: ChatPlanReviewApproval;
 }
 
+/**
+ * A queued row's Cancel, Steer or move, by that computer's entry id, and
+ * its Edit: the hold and the save at the revision seen (CAN-8586). Or a
+ * delivery row's action, by its row id and the revision this window saw.
+ */
 export type PairedQueueAction =
   | { readonly kind: 'cancel'; readonly entryId: string }
   | { readonly kind: 'steer'; readonly entryId: string }
@@ -355,9 +516,11 @@ export type PairedQueueAction =
       readonly rowRevision: number;
       readonly action: ChatInputDeliveryAction;
       readonly text?: string;
+      /** The editor's session (CAN-8815), under `deliveryEditTokens`. */
       readonly editToken?: string;
     };
 
+/** A queued row's action, in this window's qualified chat ids. */
 export interface PairedQueueActionRequest {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -365,6 +528,7 @@ export interface PairedQueueActionRequest {
   readonly action: PairedQueueAction;
 }
 
+/** A paired question's answer, in this window's qualified ids. */
 export interface PairedQuestionAnswer {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -373,6 +537,7 @@ export interface PairedQuestionAnswer {
   readonly answers: readonly McpQuestionAnswer[];
 }
 
+/** A paired tool approval's answer, in this window's qualified ids. */
 export interface PairedApprovalResponse {
   readonly requestId: string;
   readonly projectId: string;
@@ -382,15 +547,18 @@ export interface PairedApprovalResponse {
   readonly policyRevision?: number;
 }
 
+/** A paired chat's model change, in this window's qualified ids. */
 export interface PairedChatModelChange {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
   readonly model: string;
   readonly executionHarness?: string;
+  /** The person confirmed moving the chat to another provider here. */
   readonly providerSwitchConfirmed: boolean;
 }
 
+/** A paired chat's Auto, in this window's qualified ids. */
 export interface PairedChatModelSelectionMode {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -398,14 +566,15 @@ export interface PairedChatModelSelectionMode {
   readonly mode: 'auto' | 'manual';
 }
 
+/** A paired chat's plugin selections, in this window's qualified ids. */
 export interface PairedChatPluginSelectionsChange {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
   readonly selections: RemoteControlChatTabPluginSelections;
-  readonly shown: RemoteControlChatTabPluginSelections;
 }
 
+/** A paired chat's thinking level or speed, in this window's qualified ids. */
 export interface PairedChatModeChange {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -413,32 +582,43 @@ export interface PairedChatModeChange {
   readonly setting: PairedChatModeSetting;
 }
 
+/** A new paired chat, in this window's qualified ids (CAN-8567). */
 export interface PairedChatCreate {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
 }
 
+/** A chat this window showed, and what it saw of it (CAN-7866). */
 export interface PairedReadStateRequest {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
   readonly type: PairedReadStateCommandType;
+  /** The chat's marker revision this window saw. */
   readonly attentionVersion: number;
+  /** The chat's committed transcript revision this window saw. */
   readonly transcriptRevision: number;
 }
 
+/** An outcome, and the revision the computer committed an applied one at. */
 export interface PairedReadStateResult {
   readonly outcome: PairedReadStateOutcome;
   readonly revision?: number;
 }
 
+/** A chat the person marked unread here (CAN-8515). */
 export interface PairedMarkUnreadRequest {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
 }
 
+/**
+ * `conflict`: the chat was raised or written since, so its marker stays.
+ * `dropped`: the account was being checked. `unavailable`: the computer
+ * doesn't serve read state, or the call never reached it.
+ */
 export type PairedReadStateOutcome =
   | 'applied'
   | 'conflict'
@@ -446,6 +626,7 @@ export type PairedReadStateOutcome =
   | 'dropped'
   | 'unavailable';
 
+/** An acknowledgement made while the account was unconfirmed (CAN-7866). */
 class PairedReadStateDroppedError extends Error {
   constructor() {
     super('The signed-in account is being checked.');
@@ -489,6 +670,8 @@ const ACTIVE_TURN_STATUSES: ReadonlySet<ChatRuntimeStatus> = new Set([
   'completing',
 ]);
 
+// The host serves a saved image of at most 5 MiB as a base64 data URL; 64
+// covers its `data:<type>;base64,` prefix (CAN-9785).
 const PAIRED_IMAGE_DATA_URL_LIMIT = 4 * Math.ceil((5 * 1024 * 1024) / 3) + 64;
 
 function isByteCount(value: unknown): value is number {
@@ -668,6 +851,10 @@ function hasAnyInterest(declaration: ChatInterestDeclaration | null): boolean {
   );
 }
 
+/**
+ * A paired computer refused a question's answer, saying why (CAN-8566): the
+ * question stays open there, for someone at that computer.
+ */
 export class PairedQuestionAnswerRefusedError extends Error {
   constructor(reason: string) {
     super(reason);
@@ -675,6 +862,7 @@ export class PairedQuestionAnswerRefusedError extends Error {
   }
 }
 
+/** A paired send stopped while it waited for the account check (CAN-8042). */
 export class PairedSendStoppedError extends Error {
   constructor() {
     super('Stopped before it was sent.');
@@ -682,6 +870,10 @@ export class PairedSendStoppedError extends Error {
   }
 }
 
+/**
+ * A paired send that waited for the account check to settle and timed out
+ * (CAN-8042): nothing was sent, and its text is dropped.
+ */
 export class PairedAccountCheckTimeoutError extends Error {
   constructor() {
     super("Not sent: couldn't confirm the account.");
@@ -706,10 +898,20 @@ function invokeDevice<T>(
   });
 }
 
+/**
+ * Paired-computer chat backend for the one-window desktop shell (CAN-7767).
+ *
+ * Talks exclusively through `window.api.pairedComputers` and the reviewed
+ * `ONE_WINDOW_CAPABILITY_CHANNELS` allowlist. Every outgoing address is
+ * stripped to the paired computer's local ID; every incoming payload is
+ * qualified with `computer-<deviceId>:`. Unsupported members refuse with
+ * `capability_unavailable`.
+ */
 export function createPairedComputerChatBackendCore(
   options: PairedComputerChatBackendOptions,
 ): PairedComputerChatBackendCore {
   const heldDevices = new Map<string, HeldDevice>();
+  /** Pushes that arrived while the account was unconfirmed, in order. */
   const heldUpdates: {
     deviceId: string;
     update: PairedComputerUpdate;
@@ -718,6 +920,11 @@ export function createPairedComputerChatBackendCore(
   let heldChars = 0;
   const maxHeldChars = options.maxHeldPushChars ?? 32 * 1024 * 1024;
   const MAX_HELD_UPDATES = 2000;
+  /**
+   * Scopes, by device and in the device's own ids, that lost a push past
+   * the bound; they are read again when the hold is released. Past
+   * MAX_DROPPED_SCOPES a device's entry becomes 'every-declared-scope'.
+   */
   const droppedHeldScopes = new Map<
     string,
     | Map<string, { projectId: string; worktreeId: string }>
@@ -726,6 +933,7 @@ export function createPairedComputerChatBackendCore(
   const MAX_DROPPED_SCOPES = 64;
   const accountUnconfirmed = (): boolean =>
     options.isAccountUnconfirmed?.() === true;
+  /** A read that answers while the account is unconfirmed installs nothing. */
   function requireConfirmedAccount<T>(value: T): T {
     if (accountUnconfirmed())
       throw new Error(
@@ -738,13 +946,23 @@ export function createPairedComputerChatBackendCore(
   const everHeldDevices = new Set<string>();
   const remoteControlOffDevices = new Set<string>();
   const endedDevices = new Set<string>();
+  // Reopened by the person: a hold that's refused leaves them ended, so the
+  // next Reconnect tries the whole reopen again (CAN-8711).
   const reopeningDevices = new Set<string>();
   const canonicalActiveTurnByChat = new Map<string, string>();
   const optimisticActiveTurnByChat = new Map<string, string>();
   const scopeRevisionByKey = new Map<string, number>();
+  // Open scopes whose snapshot read failed, by device: the store drops them
+  // from its declared scopes, so they are retried here when the computer
+  // reconnects or Remote Control returns, until a read succeeds or the view
+  // closes (CAN-7949).
   const failedOpenScopesByDevice = new Map<string, ChatGetStateRequest[]>();
+  // Bumped when a scope is forgotten, and for every scope on closeAll, so a
+  // first load that fails after its view closed is not kept.
   const failedScopeGenerations = new Map<string, number>();
   let closeEpoch = 0;
+  // Bumped when a device's session ends, so a first load that was in flight
+  // when it ended is not kept, even after a new hold clears endedDevices.
   const endedEpochByDevice = new Map<string, number>();
 
   const stateChangedListeners = new Set<
@@ -780,6 +998,7 @@ export function createPairedComputerChatBackendCore(
     qualifiedChatId: string,
     runtime: ChatRuntimeState | undefined,
   ): void {
+    // Once canonical runtime arrives for this chat, any optimistic send ID is superseded.
     if (runtime !== undefined) {
       optimisticActiveTurnByChat.delete(qualifiedChatId);
     }
@@ -801,6 +1020,7 @@ export function createPairedComputerChatBackendCore(
   function recordSnapshotRuntime(snapshot: ChatStateSnapshot): void {
     const key = `${snapshot.projectId}/${snapshot.worktreeId}`;
     const previousRevision = scopeRevisionByKey.get(key) ?? -1;
+    // Never let an older snapshot overwrite runtime state from a newer commit.
     if (snapshot.revision < previousRevision) return;
     scopeRevisionByKey.set(key, snapshot.revision);
     for (const tab of snapshot.tabsFile.tabs) {
@@ -865,6 +1085,7 @@ export function createPairedComputerChatBackendCore(
     else failedOpenScopesByDevice.delete(deviceId);
   }
 
+  /** Declared scopes, then failed open scopes, each once and qualified. */
   function recoveryScopesForDevice(device: HeldDevice): ChatGetStateRequest[] {
     const declared = new Set(device.declaredScopes.map(localScopeKey));
     return [
@@ -888,6 +1109,8 @@ export function createPairedComputerChatBackendCore(
     ) {
       return null;
     }
+    // Fence live approval events while the snapshot read is in flight so an
+    // older snapshot never hides a newer request or resurrects a settled one.
     const seq = ++device.approvalSyncSeq;
     const buffered: ApprovalDelta[] = [];
     device.activeApprovalSyncs.set(seq, buffered);
@@ -926,7 +1149,10 @@ export function createPairedComputerChatBackendCore(
         }
       }
       const approvals = Array.from(merged.values());
+      // Read again once the account is confirmed.
       if (accountUnconfirmed()) return null;
+      // Commit inside the open fence before releasing it so no cancellation
+      // arriving on a subsequent tick can be overwritten by this snapshot.
       options.onPendingApprovalsSnapshot?.(device.deviceId, approvals);
       return approvals;
     } finally {
@@ -998,6 +1224,7 @@ export function createPairedComputerChatBackendCore(
           device.reconnectQueued = false;
           runReconnectRecovery(device);
         } else {
+          // A failed scope forgotten during the recovery skipped this check.
           maybeReleaseIdleDevice(device);
         }
       }
@@ -1041,6 +1268,7 @@ export function createPairedComputerChatBackendCore(
       } else if (state.reason === 'ended') {
         endedDevices.add(deviceId);
         remoteControlOffDevices.delete(deviceId);
+        // An ended session is over: its failed open scopes go with it.
         failedOpenScopesByDevice.delete(deviceId);
         endedEpochByDevice.set(
           deviceId,
@@ -1058,7 +1286,11 @@ export function createPairedComputerChatBackendCore(
     const device = heldDevices.get(deviceId);
     if (!device || device.disposed) return;
 
+    // Held, not applied, while the signed-in account is unconfirmed: a
+    // confirmed same account replays them, another account drops them.
     if (update.type !== 'reconnected' && accountUnconfirmed()) {
+      // Only a push this window could apply is held: one naming a scope
+      // must name a declared one, as it must when applied.
       const payload: unknown = update.args[0];
       if (
         isRecord(payload) &&
@@ -1070,6 +1302,8 @@ export function createPairedComputerChatBackendCore(
       const chars = JSON.stringify(update.args).length;
       heldUpdates.push({ deviceId, update, chars });
       heldChars += chars;
+      // Past either bound the oldest go, and their scopes are read again on
+      // release, as are approvals.
       while (
         heldUpdates.length > MAX_HELD_UPDATES ||
         heldChars > maxHeldChars
@@ -1179,6 +1413,7 @@ export function createPairedComputerChatBackendCore(
           return;
         }
         case 'activity:live-bg-tasks-changed': {
+          // Only for a task in a scope this window declared, and validated.
           const state = pairedLiveChatState(payload);
           if (
             state === null ||
@@ -1205,6 +1440,7 @@ export function createPairedComputerChatBackendCore(
         }
         case 'worktree-summary:updated':
         case 'worktree-summary:generating': {
+          // Only for a task in a scope this window declared, and validated.
           if (
             !isRecord(payload) ||
             typeof payload.projectId !== 'string' ||
@@ -1238,6 +1474,8 @@ export function createPairedComputerChatBackendCore(
           return;
         }
         case 'github:pr-status-event': {
+          // Only for a task in a scope this window declared, and validated
+          // (CAN-7778).
           if (
             !isRecord(payload) ||
             typeof payload.projectId !== 'string' ||
@@ -1260,6 +1498,7 @@ export function createPairedComputerChatBackendCore(
           return;
         }
         case 'tracked-plans:updated': {
+          // Only for a task in a scope this window declared.
           if (
             !isRecord(payload) ||
             typeof payload.projectId !== 'string' ||
@@ -1300,6 +1539,7 @@ export function createPairedComputerChatBackendCore(
         }
       }
     } catch (error: unknown) {
+      // Drop spoofed or malformed payloads (e.g. already-qualified cross-device IDs).
       reportClientAppError(error);
     }
   }
@@ -1350,6 +1590,7 @@ export function createPairedComputerChatBackendCore(
       releaseDeviceHold(deviceId);
     }
 
+    // Subscribe BEFORE holding so no state change or push is missed.
     const unsubscribeStateChanged = api.onStateChanged(deviceId, (state) => {
       handleStateChanged(deviceId, state);
     });
@@ -1430,6 +1671,7 @@ export function createPairedComputerChatBackendCore(
     requiredCapability: string,
     action: (device: HeldDevice) => Promise<T>,
   ): Promise<T> {
+    // A session the host ended stays ended until the person reopens it.
     if (endedDevices.has(deviceId))
       throw pairedComputerUnavailable('Paired computer chats');
     const device = ensureHeld(deviceId);
@@ -1455,13 +1697,27 @@ export function createPairedComputerChatBackendCore(
     }
   }
 
+  /**
+   * The one way this backend changes anything on a paired computer: sends,
+   * commands and Stop. The fence is captured at the call and checked after
+   * the hold is in, right before the call goes out, so nothing started
+   * under one account or pairing reaches the computer after it changed.
+   */
+  /** A send that would start a turn, from its press until its call settles. */
   interface WaitingSend {
     stopped: boolean;
+    /** Its call has gone to the paired computer, so only a cancel stops it. */
     dispatched: boolean;
     readonly needsPersistentEffort: boolean;
   }
+  /** Sends held for the account check, by chat, until they go or drop. */
   const sendsWaitingByChat = new Map<string, WaitingSend>();
 
+  /**
+   * What a call does while the account is unconfirmed: a send waits for the
+   * check, a Stop goes, and an acknowledgement is dropped, since the next
+   * view sends it again (CAN-7866).
+   */
   type WhileUnconfirmed = 'wait' | 'send' | 'drop';
 
   function dispatchToDevice<T>(
@@ -1475,14 +1731,21 @@ export function createPairedComputerChatBackendCore(
     waiting?: WaitingSend,
   ): Promise<T> {
     return withHeldDevice(deviceId, requiredCapability, async (device) => {
+      // The fence of the person's own Send or Stop, never one read later.
       if (fence.deviceId !== deviceId || !fence.isCurrent())
         throw pairedComputerUnavailable('Paired computer chats');
       if (whileUnconfirmed === 'drop' && accountUnconfirmed())
         throw new PairedReadStateDroppedError();
+      // Nothing written goes out while the account is being confirmed: it
+      // waits for the check, then goes only if its token still holds. A
+      // switch, a sign-out or an unpair meanwhile drops it; a check that
+      // doesn't settle in time drops it too.
       if (whileUnconfirmed === 'wait' && accountUnconfirmed()) {
         const settled = (await options.waitForAccountSettled?.()) ?? false;
         if (!fence.isCurrent())
           throw pairedComputerUnavailable('Paired computer chats');
+        // Stop pressed while it waited: it never goes out, and its Stop's
+        // rollback runs even when the check also timed out.
         if (waiting?.stopped === true) throw new PairedSendStoppedError();
         if (!settled) throw new PairedAccountCheckTimeoutError();
       }
@@ -1564,6 +1827,11 @@ export function createPairedComputerChatBackendCore(
         envelope.command.userMessageId,
       );
     }
+    // A send that would start a turn, waiting for the account check, is
+    // stopped here, not on the paired computer, which hasn't seen it yet. A
+    // follow-up behind a running turn leaves Stop to that turn.
+    // The wire envelope is text-only, but the composer's request still
+    // knows its route when it asks this window to send.
     const waiting: WaitingSend = {
       stopped: false,
       dispatched: false,
@@ -1670,6 +1938,8 @@ export function createPairedComputerChatBackendCore(
     throw new Error('Question answer was not accepted');
   }
 
+  // The exact calls the one-window `queue` and `deliveryActions`
+  // capabilities allow (CAN-8532).
   async function queueActionWithFence(
     fence: PairedFenceToken,
     req: PairedQueueActionRequest,
@@ -1678,6 +1948,7 @@ export function createPairedComputerChatBackendCore(
       parsePairedDeviceTarget(req);
     const { action } = req;
     if (action.kind === 'cancel') {
+      // Resolves only once applied; a refusal rejects with its reason.
       await dispatchToDevice(
         fence,
         deviceId,
@@ -1808,7 +2079,6 @@ export function createPairedComputerChatBackendCore(
     const envelope = buildOneWindowPluginSelectionsPatchEnvelope({
       target,
       selections: req.selections,
-      shown: req.shown,
     });
     if (envelope === null)
       return Promise.reject(
@@ -1824,12 +2094,25 @@ export function createPairedComputerChatBackendCore(
     );
   }
 
+  /**
+   * The shared `resolvePlanExit` (the one web Remote Control runs), with its
+   * read, plan write and chat commands bound to that computer under one
+   * fence: an account change, a sign-out, an unpair or One Window turned
+   * off between steps sends nothing further. Nothing goes through this
+   * computer's own IPC.
+   */
   function resolvePlanExitWithFence(
     fence: PairedFenceToken,
     req: PairedPlanApproval,
   ): Promise<ChatResolvePlanExitResult> {
     const target = parsePairedDeviceTarget(req);
+    // An Antigravity plan's decision and write go only to a session whose
+    // host takes its plan write (CAN-8904): one reconnected to an older host
+    // would commit the decision and then refuse the write.
     let capability = 'planReview';
+    // A refusal keeps the host's curated advice, which preload records for
+    // the rejection, so a refused plan write reads as conflict, not as one
+    // that may have applied (CAN-8569 part 3b-1).
     const call = <T>(
       channel: string,
       args: unknown[],
@@ -1891,6 +2174,9 @@ export function createPairedComputerChatBackendCore(
         return { commandId, reply };
       },
     });
+    // Its plan write pushes no tracked-plans:updated there, so once it
+    // settles, applied or not, the task's plans are read again as that push
+    // would: the plans only, so no Summary read still out is retired.
     return recovery
       .resolvePlanExit({
         projectId: target.projectId,
@@ -1922,6 +2208,11 @@ export function createPairedComputerChatBackendCore(
     });
   }
 
+  /**
+   * One `activityReads` read of a task on its computer (CAN-7777): a reply
+   * that another account, a sign-out or an unpairing overtook is retired,
+   * even once the account is confirmed again, and a malformed one fails.
+   */
   function readTaskActivity<T>(
     scope: PairedTaskScope,
     channel: string,
@@ -1959,6 +2250,9 @@ export function createPairedComputerChatBackendCore(
     const readFence = pairedReadFence();
     const deviceFence = pairedDeviceReadFence(deviceId);
     return withHeldDevice(deviceId, 'terminal', async (device) => {
+      // A change goes out only while its fence holds, the account is
+      // confirmed and the computer is connected now: main never holds one
+      // through a reconnect, when another account could be confirmed.
       if (
         fence !== undefined &&
         (fence.deviceId !== deviceId ||
@@ -1971,6 +2265,9 @@ export function createPairedComputerChatBackendCore(
       if (pairedDeviceReadFence(deviceId) !== deviceFence)
         throw pairedComputerUnavailable('Paired computer terminal');
       if (pairedReadFence() !== readFence) {
+        // An account notice moved reads. A spawn keeps its shell once the
+        // check confirms the same account under its own fence, rather than
+        // leave it running there unseen (CAN-9439); anything else is dropped.
         const keep =
           channel === 'terminal:task-spawn' &&
           fence !== undefined &&
@@ -1998,6 +2295,9 @@ export function createPairedComputerChatBackendCore(
     refresh: PairedPrRefresh,
   ): Promise<boolean> {
     const task = parsePairedDeviceScope(scope);
+    // A refresh can make that computer poll and save, so it goes as a
+    // fenced dispatch: it waits out a pending account check and goes only if
+    // the pairing and account still hold.
     return dispatchToDevice(
       mintPairedFenceToken(task.deviceId),
       task.deviceId,
@@ -2023,6 +2323,9 @@ export function createPairedComputerChatBackendCore(
 
   function refreshWorktreeSummary(scope: PairedTaskScope): Promise<void> {
     const task = parsePairedDeviceScope(scope);
+    // A model run on that computer's credits, so it goes as a fenced
+    // dispatch, as its pull request refresh does: only while the pairing and
+    // account still hold.
     return dispatchToDevice(
       mintPairedFenceToken(task.deviceId),
       task.deviceId,
@@ -2036,6 +2339,7 @@ export function createPairedComputerChatBackendCore(
   function readWorktreeSummary(
     scope: PairedTaskScope,
   ): Promise<WorktreeSummaryData | null> {
+    // A task with no summary yet reads as null.
     return readTaskActivity(scope, 'worktree-summary:load', (_id, raw) => {
       const value = raw === null ? null : pairedWorktreeSummary(raw);
       return raw !== null && value === null ? null : { value };
@@ -2082,6 +2386,7 @@ export function createPairedComputerChatBackendCore(
     });
   }
 
+  /** Refused here, so the read resolves unavailable rather than failed. */
   function delegatePagesUnavailable(): Error & { readonly code: string } {
     return Object.assign(
       new Error("A paired computer delegate's transcript isn't available."),
@@ -2089,6 +2394,11 @@ export function createPairedComputerChatBackendCore(
     );
   }
 
+  /**
+   * A delegate page read's request with that computer's own ids: its scope,
+   * chat and the delegation it names. An id of another computer, or an
+   * archived container, is never sent.
+   */
   function pairedDelegationPageRequest(value: unknown): {
     readonly deviceId: string;
     readonly request: Record<string, unknown>;
@@ -2110,6 +2420,7 @@ export function createPairedComputerChatBackendCore(
       worktreeId: read.worktreeId,
       chatId: read.chatId,
     });
+    // A nested card names its delegate as that computer committed it.
     const delegate = pairedComputerAddress(target.delegationId);
     if (delegate !== null && delegate.deviceId !== chat.deviceId)
       throw delegatePagesUnavailable();
@@ -2148,6 +2459,8 @@ export function createPairedComputerChatBackendCore(
               try {
                 raw = await device.api.invoke(deviceId, channel, [request]);
               } catch (error) {
+                // Main refuses a read whose handshake ended without them,
+                // and that refusal's code doesn't cross IPC.
                 const { state } = device;
                 if (
                   state?.status === 'connected' &&
@@ -2167,6 +2480,7 @@ export function createPairedComputerChatBackendCore(
             },
           );
         } catch (error) {
+          // Not announced there, or the session ended: the card says so.
           if (isRecord(error) && error.code === 'capability_unavailable')
             throw delegatePagesUnavailable();
           throw error;
@@ -2265,6 +2579,8 @@ export function createPairedComputerChatBackendCore(
           ],
         );
       } catch (error) {
+        // A read this side stopped waiting for, such as on its deadline,
+        // stops there too rather than holding the chat's turn.
         cancelToolOutput(target, request.requestId);
         throw error;
       }
@@ -2273,6 +2589,7 @@ export function createPairedComputerChatBackendCore(
         pairedDeviceReadFence(chat.deviceId) !== deviceFence ||
         !isRecord(raw) ||
         typeof raw.text !== 'string' ||
+        // The host decodes at most the bytes asked for (CAN-9785).
         raw.text.length > request.limit ||
         !isByteCount(raw.byteLength) ||
         (raw.nextOffset !== undefined &&
@@ -2346,6 +2663,7 @@ export function createPairedComputerChatBackendCore(
         pairedDeviceReadFence(chat.deviceId) !== deviceFence
       )
         throw pairedComputerUnavailable('Paired computer image');
+      // The image block checks the data URL before it shows it.
       if (isRecord(raw) && raw.busy === true) return PAIRED_IMAGE_BUSY;
       return requireConfirmedAccount(
         isRecord(raw) &&
@@ -2367,6 +2685,7 @@ export function createPairedComputerChatBackendCore(
         { requestId },
       ]),
     ).catch((error: unknown) => {
+      // A cancel only stops a read early; the read settles either way.
       reportClientAppError(error, { source: 'chat_tool_output.paired_cancel' });
     });
   }
@@ -2400,6 +2719,8 @@ export function createPairedComputerChatBackendCore(
   ): Promise<ChatBackendCancelResult> {
     const target = parsePairedDeviceTarget(req);
     const waitingSend = sendsWaitingByChat.get(req.chatId);
+    // Only a send still waiting for the account check is stopped here; one
+    // already sent is cancelled on the paired computer like any turn.
     if (
       waitingSend !== undefined &&
       !waitingSend.dispatched &&
@@ -2487,6 +2808,8 @@ export function createPairedComputerChatBackendCore(
     deviceId: string,
     build: () => ChatCommandEnvelope,
   ): Promise<PairedReadStateResult> {
+    // Only a computer that announces read state hears it; another keeps its
+    // marker, as it did before this window could change it.
     if (!hasCapability(heldDevices.get(deviceId)?.state ?? null, 'readState'))
       return { outcome: 'unavailable' };
     const envelope = build();
@@ -2548,6 +2871,9 @@ export function createPairedComputerChatBackendCore(
           return snapshot;
         },
         (error: unknown): never => {
+          // A failed first load is recorded before the store drops the scope,
+          // so the idle release keeps the hold and the next reconnect retries
+          // it. A scope that closed while the read ran is not recorded.
           if (
             firstLoad &&
             options.isScopeLoading?.(req) === true &&
@@ -2565,6 +2891,8 @@ export function createPairedComputerChatBackendCore(
       const api = options.getApi();
       if (api === null) return;
       if (declaration.kind !== 'scopes') {
+        // Never send `{ kind: 'all' }` to a paired computer: only explicitly
+        // tracked scopes for that computer should be pushed over the tunnel.
         return;
       }
       const scopesByDevice = new Map<string, ChatGetStateRequest[]>();
@@ -2584,6 +2912,8 @@ export function createPairedComputerChatBackendCore(
           if (!hasAnyInterest(declaredInterestByDevice.get(deviceId) ?? null)) {
             everHeldDevices.delete(deviceId);
             remoteControlOffDevices.delete(deviceId);
+            // A failed load drops its scope but its chat is still open, so
+            // a session that ended stays ended (CAN-8757).
             if (!failedOpenScopesByDevice.has(deviceId))
               endedDevices.delete(deviceId);
           }
@@ -2695,6 +3025,8 @@ export function createPairedComputerChatBackendCore(
     command: (req: ChatCommandEnvelope): Promise<ChatCommandResult> =>
       Promise.resolve().then((): ChatCommandResult => {
         parsePairedDeviceScope(req);
+        // Tab activation and reorder are window-local choices: they never cross
+        // the tunnel or steal focus on the paired computer.
         if (
           req.command.type === 'chat.activate_tab' ||
           req.command.type === 'chat.reorder_tabs'
@@ -2706,17 +3038,21 @@ export function createPairedComputerChatBackendCore(
             outcome: 'applied',
           };
         }
+        // A send reaches a paired computer only through `dispatch`, with the
+        // fence of the Send press that made it.
         throw pairedComputerUnavailable(req.command.type);
       }),
 
     sendMessage: refuse('Sends without a Send press'),
     cancel: refuse('Stop without a Stop press'),
 
+    // Main owns no journal for paired computer scopes.
     flushScope: () => Promise.resolve(),
     onChatEvent: (cb) => addListener(chatEventListeners, cb),
     onChatQueueUpdated: (cb) => addListener(queueUpdatedListeners, cb),
     onTabDescriptionUpdated: noSubscription,
 
+    // Unsupported members: every one fails closed with `capability_unavailable`.
     archiveTab: refuse('Archiving chats'),
     cancelDeferredToolsReload: refuse('Deferred tool reloads'),
     cancelTranscriptSearch: refuse('Transcript search'),
@@ -2786,6 +3122,9 @@ export function createPairedComputerChatBackendCore(
           device.state.capabilities.includes('approvals'),
       );
       if (devices.length === 0) return [];
+      // Open a fence on every held device before reading so a cancellation
+      // arriving on one device while another device's read is still in flight
+      // is reconciled before returning the merged hydration snapshot.
       const fences = devices.map((device) => {
         const seq = ++device.approvalSyncSeq;
         const buffered: ApprovalDelta[] = [];
@@ -2803,6 +3142,8 @@ export function createPairedComputerChatBackendCore(
           const fence = fences[i];
           const outcome = settled[i];
           if (!fence || !outcome) continue;
+          // One computer's list, read to settle one card: a failed read is
+          // not an empty list (CAN-8566).
           if (outcome.status === 'rejected' && targetDeviceId !== null)
             throw outcome.reason;
           if (outcome.status === 'rejected') {
@@ -2948,8 +3289,14 @@ export function createPairedComputerChatBackendCore(
     await Promise.all(writes);
   }
 
+  /**
+   * Its scopes stayed live while ended, so nothing would read them again:
+   * it's held as a reconnect, and the reconnect recovery reads them.
+   */
   function reopenEndedDevice(deviceId: string): void {
     if (!endedDevices.delete(deviceId) || options.getApi() === null) return;
+    // Its hold may come now or from the read Reconnect starts next, for a
+    // scope it no longer tracks (CAN-8757): either way, a refusal ends it.
     reopeningDevices.add(deviceId);
     if (
       (declaredScopesByDevice.get(deviceId)?.length ?? 0) > 0 ||
@@ -2960,6 +3307,8 @@ export function createPairedComputerChatBackendCore(
 
   function reacquireRemoteControlOffDevices(): void {
     if (options.getApi() === null) return;
+    // A computer whose first hold failed never reported remote-control-off,
+    // so its failed open scopes bring it back too, unless its session ended.
     for (const deviceId of Array.from(failedOpenScopesByDevice.keys())) {
       if (!heldDevices.has(deviceId) && !endedDevices.has(deviceId))
         ensureHeld(deviceId);
@@ -2996,6 +3345,8 @@ export function createPairedComputerChatBackendCore(
     endedDevices.delete(deviceId);
     reopeningDevices.delete(deviceId);
     failedOpenScopesByDevice.delete(deviceId);
+    // Its held pushes, hold and per-chat state go too (CAN-8307). The fence
+    // counters (endedEpochByDevice, failedScopeGenerations) stay.
     releaseDeviceHold(deviceId);
     const kept = heldUpdates.filter((held) => held.deviceId !== deviceId);
     heldUpdates.splice(0, heldUpdates.length, ...kept);
@@ -3025,6 +3376,7 @@ export function createPairedComputerChatBackendCore(
     if (!isRecord(payload)) return;
     const { projectId, worktreeId } = payload;
     if (typeof projectId !== 'string' || typeof worktreeId !== 'string') return;
+    // Only a scope this window reads can need reading again.
     const device = heldDevices.get(deviceId);
     if (!device || !isScopeDeclaredOnDevice(device, projectId, worktreeId))
       return;

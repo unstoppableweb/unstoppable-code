@@ -18,6 +18,15 @@ const IDENTITY: DocumentMapping = {
   scaleY: 1,
 };
 
+/**
+ * How a target's document maps to its session's coordinates (one rule for
+ * every frame): the identity for a session's top document (the main frame,
+ * an out-of-process frame), and for a same-process child frame its owner's
+ * content box, read fresh by backend node id (CDP geometry of a shared
+ * session already includes every ancestor frame's offset and scale).
+ * Undefined when the frame is gone, its owner cannot be read, or the owner
+ * is rotated, skewed or mirrored.
+ */
 export async function documentMapping(
   deps: ActionTargetDeps,
   identity: NodeIdentity,
@@ -49,6 +58,7 @@ export async function documentMapping(
   };
 }
 
+/** `tag.class1.class2` of a node in a session, as covers are named. */
 async function coverName(
   deps: ActionTargetDeps,
   sessionId: string,
@@ -75,6 +85,15 @@ async function coverName(
   return [tag, ...classes].join('.').slice(0, 80);
 }
 
+/**
+ * The hit test in every document above the target's own (D9), at the
+ * point the input will use (session coordinates). Within the target's
+ * session the deepest hit must be in the target's document (same-process
+ * frames share the session; an overlay in a parent document is hit
+ * instead). Above an out-of-process boundary, the hit at the mapped point
+ * in each ancestor session must be that frame's owner. The in-document
+ * check stays the caller's.
+ */
 export async function outerHitTest(
   deps: ActionTargetDeps,
   identity: NodeIdentity,

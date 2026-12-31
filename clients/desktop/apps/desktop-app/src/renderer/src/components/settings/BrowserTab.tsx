@@ -7,6 +7,11 @@ import { SettingsPage, SettingsRow } from './SettingsLayout';
 import { useBrowserStore } from '@/stores/browserStore';
 import { brandText } from '@/lib/brand';
 
+/**
+ * Recovery guidance for an OS registration the app asked for but did not get.
+ * The OS is the authority here, so the toggle keeps the user's choice and this
+ * explains what is left for them to do.
+ */
 function registrationGuidance(
   status: DefaultBrowserRegistrationStatus,
 ): string | null {
@@ -61,6 +66,8 @@ export function BrowserTab(): JSX.Element {
     void loadBrowserPreferences();
   }, [loadBrowserPreferences]);
 
+  // The OS decides whether the registration actually took, so the verified
+  // status is read back from main rather than inferred from the preference.
   useEffect(() => {
     const api = window.api.browser;
     if (typeof api.getDefaultRegistrationStatus !== 'function') {
@@ -151,7 +158,7 @@ export function BrowserTab(): JSX.Element {
       <BrowserProfilesSettings>
         <SettingsRow
           label="Open links in the built-in browser"
-          description={`Links you click in ${brandText.appName} open here instead of in another browser. Pull requests always open in another browser. So do shared artifacts you open from a chat while you're signed in.`}
+          description={`Links you click in ${brandText.appName} open here instead of in another browser. Pull requests always open in another browser.`}
           htmlFor="settings-browser-open-app-links"
           control={
             <ToggleSwitch
@@ -179,6 +186,9 @@ export function BrowserTab(): JSX.Element {
             />
           }
         >
+          {/* Under its own switch, like the launch-at-login approval
+              notice: the OS answers after the toggle, and a notice above
+              the group would push the switch the user just used. */}
           {guidance !== null && (
             <Notice
               intent="attention"

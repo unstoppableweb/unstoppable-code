@@ -7,8 +7,6 @@ import {
   type CoreWorkEntryAutoDeleteArchiveOnMergeRecords,
 } from '@canopy/protocol/canopy-core';
 import {
-  armArchiveOnMergeInDaemon,
-  listArmedOnMergeInDaemon,
   readArchiveOnMergeInDaemon,
   recordMergeAndArmInDaemon,
   writeArchiveOnMergeInDaemon,
@@ -16,8 +14,16 @@ import {
 import { runGitStatusCoalesced } from '../git';
 import { isErrnoException } from '../type-guards';
 
+/** A full SHA-1 or SHA-256 commit ID, as GitHub reports a pull request head. */
 export const MERGED_HEAD_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
+/**
+ * Whether the checkout still sits at the merged pull request's head with no
+ * uncommitted or untracked changes. A Git read that fails is `unknown`, never
+ * a mismatch, so it decides nothing (CAN-10420). The checkout's own `.git`
+ * must exist, so Git never answers for an enclosing repository; a missing one
+ * is a mismatch.
+ */
 export async function mergedCheckoutState(
   checkoutPath: string,
   mergedHead: string,
@@ -47,11 +53,23 @@ export async function mergedCheckoutState(
   }
 }
 
+/** The merges "Archive on merge" has handled, and its cutoff. */
 export type ArchiveOnMergeRecords =
   CoreWorkEntryAutoDeleteArchiveOnMergeRecords;
 
+/**
+ * A record key: `workspace/worktree/createdAt` names one worktree
+ * incarnation, and the merged head is appended for one merge of it. IDs and
+ * ISO times hold no slash.
+ */
 export const mergeKey = (...parts: string[]): string => parts.join('/');
 
+/**
+ * The merges "Archive on merge" has handled, and `since`, read through
+ * core-daemon (its sole writer). `undefined` when there is no readable file:
+ * the next write starts it again with a later cutoff, which never arms an
+ * older merge.
+ */
 export async function readArchiveOnMerge(): Promise<
   ArchiveOnMergeRecords | undefined
 > {
@@ -65,12 +83,13 @@ export async function writeArchiveOnMerge(
   await writeArchiveOnMergeInDaemon(since, handled);
 }
 
+/**
+ * Records one handled merge and, with `arm`, arms its worktree in a single
+ * daemon mutation that is idempotent by `mergeKey`.
+ */
 export const recordMergeAndArm = recordMergeAndArmInDaemon;
 
-export const armMergeInDaemon = armArchiveOnMergeInDaemon;
-
-export const listArmedMerges = listArmedOnMergeInDaemon;
-
+/** Whether the daemon refused the record because the handled list is full. */
 export function isHandledMergeLimitError(error: unknown): boolean {
   const candidates =
     error instanceof CanopyOperationError

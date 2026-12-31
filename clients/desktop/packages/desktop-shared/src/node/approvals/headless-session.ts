@@ -1,5 +1,6 @@
 import { lstat, readFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { WORKTREE_CHECKOUT_ROOT_DIRS } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import { isRecord } from '@canopy/execution-engine/node/lib/type-guards';
 import { validateId } from '@canopy/execution-engine/node/lib/validation';
@@ -8,9 +9,9 @@ import type { ApprovalMode, ApprovalRule } from '../../types';
 import {
   evaluateApproval,
   normalizeApprovalRules,
-  projectRunFileRefusal,
 } from '../../lib/approval-engine';
-import { createDataRootApprovalProtection } from './data-root-protection';
+import { createApprovalCanonicalizer } from './canonicalize';
+import { resolveExistingAncestorPath } from './paths';
 import { getWorkspaceItem } from '../lib/workspace-cli-reads';
 import {
   getProjectConfigFileCandidates,
@@ -26,6 +27,8 @@ async function referencePolicyRoot(
   try {
     return await getRepoRootFromWorktree(configuredPath, { signal });
   } catch (error) {
+    // A non-Git workspace can own a manifest. An unreadable Git mapping cannot
+    // silently substitute a worktree's manifest for the reference policy.
     for (let current = resolve(configuredPath); ; current = dirname(current)) {
       signal.throwIfAborted();
       const marker = await lstat(join(current, '.git')).catch((failure) => {
@@ -38,6 +41,7 @@ async function referencePolicyRoot(
   }
 }
 
+/** A missing config is optional; an unreadable or dangling config is not. */
 async function readPolicyManifest(
   repoRoot: string,
 ): Promise<ReturnType<typeof parseCanopyJson> | null> {
@@ -79,6 +83,7 @@ function strictRules(value: unknown): ApprovalRule[] {
   return rules;
 }
 
+/** Read-only: a CLI never repairs preferences or becomes their writer. */
 export async function readHeadlessPreferences(): Promise<
   Record<string, unknown>
 > {
@@ -91,11 +96,47 @@ export async function readHeadlessPreferences(): Promise<
   return preferences;
 }
 
+/** The data-root trees Canopy hands agents as working folders. */
+function managedWorkingFolders(root: string): string[] {
+  return [
+    ...WORKTREE_CHECKOUT_ROOT_DIRS.map((checkouts) =>
+      join(root, 'workspaces', '*', checkouts, '*'),
+    ),
+    join(root, 'workspaces', '*', 'home'),
+    join(root, 'app-workspaces', '*', 'home'),
+    join(root, 'repos', '*'),
+  ];
+}
+
+function isAtOrBelow(path: string, folder: string): boolean {
+  const rest = relative(folder, path);
+  return (
+    rest === '' ||
+    (rest !== '..' && !rest.startsWith(`..${sep}`) && !isAbsolute(rest))
+  );
+}
+
+/**
+ * Within the data root, only a folder 3+ levels down may exempt itself: any
+ * shallower one can hold policy (a store, a workspace's `approvals.json`, the
+ * Antigravity gate config). `*` is refused because the engine reads it as a
+ * wildcard.
+ */
+function mayExemptSessionFolder(folder: string, root: string): boolean {
+  if (folder.includes('*') || isAtOrBelow(root, folder)) return false;
+  return (
+    !isAtOrBelow(folder, root) || relative(root, folder).split(sep).length >= 3
+  );
+}
+
 export interface HeadlessApprovalSession extends NativeToolApprovalPort {
+  /** Exempts a folder the host stages for the agent, such as its skills. */
   exemptWorkingFolder(path: string): void;
+  /** Headless runs never carry a Bot chat (CAN-10173): always null. */
   botModeToolRefusal(tool: string, input: unknown): null;
 }
 
+/** No prompt transport: every decision requiring a person is denied. */
 export function createHeadlessApprovalSession(options: {
   cwd: string;
   projectId?: string;
@@ -109,11 +150,64 @@ export function createHeadlessApprovalSession(options: {
     ? join(dataRoot, 'workspaces', options.projectId, 'approvals.json')
     : undefined;
   const stagedFolders: string[] = [];
-  const protection = createDataRootApprovalProtection({
-    dataRoot,
-    cwd: options.cwd,
-    ...(projectPath !== undefined && { projectPath }),
-  });
+  let canonicalDataRoot: Promise<string> | undefined;
+  function canonicalRoot(): Promise<string> {
+    canonicalDataRoot ??= resolveExistingAncestorPath(
+      dataRoot,
+      options.cwd,
+    ).then((root) => {
+      if (!root) throw new Error('Approval policy paths are unreadable.');
+      return root;
+    });
+    return canonicalDataRoot;
+  }
+  const { canonicalizeCheck, canonicalProtectedFileWritePaths } =
+    createApprovalCanonicalizer(
+      options.cwd,
+      async () => {
+        // Protect all app policy and recovery files at any depth, including
+        // other workspaces'; `protectedFileExemptPaths` carves out working
+        // trees.
+        const root = await canonicalRoot();
+        return [root, join(root, '**')];
+      },
+      undefined,
+      undefined,
+      undefined,
+      {
+        // The files this session reads its rules from, and the workspace's
+        // instructions, followed by their own paths on every check: the root
+        // above is resolved once (CAN-8920).
+        fileWrite: () => [
+          join(dataRoot, 'preferences.json'),
+          ...(projectPath === undefined
+            ? []
+            : [
+                projectPath,
+                join(dirname(projectPath), 'CLAUDE.md'),
+                join(dirname(projectPath), 'AGENTS.md'),
+              ]),
+        ],
+        writeOnly: () => [],
+      },
+    );
+  async function exemptFolders(
+    repoPath: string | undefined,
+  ): Promise<string[]> {
+    const root = await canonicalRoot();
+    const sessionFolders = await Promise.all(
+      [options.cwd, repoPath, ...stagedFolders]
+        .filter((path): path is string => path !== undefined)
+        .map((path) => resolveExistingAncestorPath(path, options.cwd)),
+    );
+    return [
+      ...managedWorkingFolders(root),
+      ...sessionFolders.filter(
+        (folder): folder is string =>
+          folder !== undefined && mayExemptSessionFolder(folder, root),
+      ),
+    ];
+  }
   async function projectPolicy(): Promise<{
     rules: ApprovalRule[];
     repoPath: string | undefined;
@@ -169,13 +263,10 @@ export function createHeadlessApprovalSession(options: {
           await Promise.all([
             readHeadlessPreferences(),
             projectPolicy(),
-            protection.canonicalizeCheck(check),
-            protection.protectedFileWritePaths(),
+            canonicalizeCheck(check),
+            canonicalProtectedFileWritePaths(),
           ]);
-        const protectedFileExemptPaths = await protection.exemptFolders([
-          project.repoPath,
-          ...stagedFolders,
-        ]);
+        const protectedFileExemptPaths = await exemptFolders(project.repoPath);
         options.signal.throwIfAborted();
         const rules = {
           session: options.sessionRules,
@@ -208,10 +299,6 @@ export function createHeadlessApprovalSession(options: {
           : {
               decision: 'deny',
               message:
-                projectRunFileRefusal(canonical.check, {
-                  ...canonical,
-                  mode: options.mode,
-                }) ??
                 'The saved approval policy does not allow this unattended action.',
             };
       } catch {

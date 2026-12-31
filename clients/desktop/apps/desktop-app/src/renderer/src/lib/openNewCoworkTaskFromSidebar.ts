@@ -1,4 +1,3 @@
-import { sidebarFailureMeta } from '@/lib/sidebar-failure-toast';
 import { isOrgDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
 import { dismissPageLikeViewers } from '@/lib/dismissPageLikeViewers';
 import { useGitHubStore } from '@/stores/githubStore';
@@ -6,6 +5,14 @@ import { useHomeComposerStore } from '@/stores/homeComposerStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 
+/**
+ * The sidebar "+" for a Cowork project, shared by the project row and the
+ * sole-project header so both behave the same. Same shape as a code project's
+ * "+" (`useSidebarWorkspaces.onCreateWorktree`): start the create and open the
+ * chat page, so the first action can be a pipeline run instead of a message.
+ * Main reuses an existing empty task, so repeated clicks never pile up blanks.
+ * A failed create is surfaced, the way the code path surfaces `worktreeError`.
+ */
 export function openNewCoworkTaskFromSidebar(
   projectId: string,
   options: { pending?: boolean; sidebarItemGroupId?: string } = {},
@@ -19,6 +26,10 @@ export function openNewCoworkTaskFromSidebar(
     useNavigationStore.getState().navigate('home');
     return;
   }
+  // The first-run "New chat" screen shows while there is one Cowork project
+  // and no message anywhere, and a new task has no message yet. That screen's
+  // own button dismisses it before starting a chat; the "+" does the same, or
+  // a pipeline-first user never reaches the new task's grid.
   store.dismissColdStart();
   const creating =
     options.sidebarItemGroupId === undefined
@@ -27,16 +38,11 @@ export function openNewCoworkTaskFromSidebar(
           sidebarItemGroupId: options.sidebarItemGroupId,
         });
   void creating.catch((error: unknown) => {
-    useGitHubStore.getState().addToast(
-      "The new task wasn't added.",
-      'error',
-      undefined,
-      sidebarFailureMeta({
-        title: "Couldn't create the task",
+    useGitHubStore
+      .getState()
+      .addToast("Couldn't create the task. Try again.", 'error', undefined, {
         caught: error,
-        retry: () => openNewCoworkTaskFromSidebar(projectId, options),
-      }),
-    );
+      });
   });
   useNavigationStore.getState().navigate('chat');
 }

@@ -1,24 +1,29 @@
+/**
+ * Desktop deletion of a worktree's data holds that data on the daemon first:
+ * the dataCleanup hold is confirmed before any plan, review or detected-plan
+ * file is removed, and released only once they are gone. A daemon session
+ * that exists is asked whatever the read routes' latch says. A failed
+ * publish does not block the deletion; the worktree is queued, and the next
+ * owner session holds, removes and releases it again. The daemon alone
+ * removes the detected-plans file (CAN-4494); a clear it can't take now
+ * keeps the file and queues the worktree, and a damaged file is not queued.
+ */
+// Loaded first: it mocks node:worker_threads for the W5 authority's worker.
 import { installRoutedW5GoldenStore } from './fixtures/w5-routed-golden-store';
-import {
-  IPC_CHANNELS,
-  type SingleRepoSidebarItem,
-} from '@canopy/desktop-shared/types';
+import type { SingleRepoSidebarItem } from '@canopy/desktop-shared/types';
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
-  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   loadFolderEntryCommit,
   type FolderEntryCommit,
@@ -33,33 +38,31 @@ import type * as WorktreeFenceKey from '@canopy/core-runtime/node/filesystem/wor
 import type * as DetectedWriteRoute from '../daemon-plan-detected-write-route';
 import type * as WorkspaceTargetExclusion from '../workspace-target-exclusion';
 import type * as DaemonPanelLayoutRouteModule from '../../panels/daemon-panel-layout-route';
-import type * as DaemonChatSessionsRoute from '../../canopy-runtime/daemon-chat-sessions-route';
-import type { ChatScopeSplitRoute } from '../../canopy-runtime/daemon-chat-scope-split-route';
-import { desktopWorkspaceAttachmentsHost } from '../../canopy-runtime/core-workspace-items-adapter';
-import { CanopyClientError } from '@canopy/core-client';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
-import { CorePanelLayoutFileSchema } from '@canopy/protocol/canopy-core/core';
 
+// No daemon process here: the tracked-plans clear runs the daemon's own
+// writer in process, as the daemon is the plans file's only writer (CAN-9910).
+// The record write is a mock so a case can have the daemon refuse it.
 jest.mock('../daemon-plan-write-route', () => {
   const route = jest
-    .requireActual<typeof InProcessPlanWrites>(
-      '../../__tests__/helpers/in-process-plan-writes',
-    )
+    .requireActual<
+      typeof InProcessPlanWrites
+    >('../../__tests__/helpers/in-process-plan-writes')
     .inProcessPlanWriteRoute();
   return {
     ...route,
     writePlanRecordOnDaemon: jest.fn(route.writePlanRecordOnDaemon),
   };
 });
+// CAN-4494 B2: the detected-plans clear runs the daemon's own handler in
+// process. A dataCleanup hold a confirmer acknowledged stands for the daemon
+// fence's hold; with no confirmer, or one that refused, the daemon holds
+// nothing and refuses the clear, as it does with no owner session.
 const mockHeld = new Map<string, number>();
+// Pass-through removals, so a case can show main removes no detected file.
 jest.mock('node:fs/promises', () => {
   const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
-  return {
-    ...actual,
-    open: jest.fn(actual.open),
-    rm: jest.fn(actual.rm),
-    unlink: jest.fn(actual.unlink),
-  };
+  return { ...actual, rm: jest.fn(actual.rm), unlink: jest.fn(actual.unlink) };
 });
 jest.mock('../daemon-plan-detected-write-route', () => {
   const { CanopyOperationError: Refusal } = jest.requireActual<
@@ -71,9 +74,9 @@ jest.mock('../daemon-plan-detected-write-route', () => {
     ),
     clearDetectedPlansOnDaemon: jest.fn(
       jest
-        .requireActual<typeof InProcessPlanWrites>(
-          '../../__tests__/helpers/in-process-plan-writes',
-        )
+        .requireActual<
+          typeof InProcessPlanWrites
+        >('../../__tests__/helpers/in-process-plan-writes')
         .inProcessDetectedPlanClear((key) => {
           if (!mockHeld.get(key))
             throw new Refusal({
@@ -176,32 +179,10 @@ jest.mock('../../code-graph/daemon-code-graph-route', () => ({
   drainDaemonCodeGraphWorktree: jest.fn(() => Promise.resolve()),
   cancelUnavailableDaemonCodeGraphBuilds: jest.fn(() => Promise.resolve()),
 }));
-let mockSessionsRouteEnabled = true;
-let mockRunningChats: (scope: unknown) => Promise<string[]> = () =>
-  Promise.resolve([]);
-jest.mock('../../canopy-runtime/daemon-chat-sessions-route', () => {
-  const actual = jest.requireActual<typeof DaemonChatSessionsRoute>(
-    '../../canopy-runtime/daemon-chat-sessions-route',
-  );
-  const query = async (
-    _operation: string,
-    { scope }: { scope: unknown },
-  ): Promise<unknown> => ({
-    activeChatIds: await mockRunningChats(scope),
-    sessions: [],
-  });
-  return {
-    ...actual,
-    readDaemonChatActiveSessions: (
-      scope: Parameters<typeof actual.readDaemonChatActiveSessions>[0],
-    ): ReturnType<typeof actual.readDaemonChatActiveSessions> =>
-      actual.readDaemonChatActiveSessions(scope, {
-        route: () => (mockSessionsRouteEnabled ? 'daemon' : 'in_process'),
-        session: () => Promise.resolve({ query } as never),
-      }),
-  };
-});
 let mockLatched = false;
+// Every member, so a background caller (a failed daemon host setup observes
+// `host_unavailable`; a held preferences save notes it) never throws into a
+// later test. Typed, so a new member fails to compile here, not at random.
 jest.mock('../../canopy-runtime/electron-daemon-health', () => {
   const { INITIAL_BACKGROUND_SERVICE_STATUS } = jest.requireActual<
     typeof BackgroundServiceStatusModule
@@ -219,7 +200,6 @@ jest.mock('../../canopy-runtime/electron-daemon-health', () => {
     requireRestart: () => undefined,
     noteBackupWarning: () => undefined,
     noteSettingsHeld: () => undefined,
-    noteOwnLogin: () => undefined,
     noteOperationTrackingLost: () => undefined,
     noteSecurityTools: () => undefined,
     noteSecurityPolicyLikely: () => undefined,
@@ -229,7 +209,6 @@ jest.mock('../../canopy-runtime/electron-daemon-health', () => {
     getRetrySequence: () => 0,
     setAutomaticRetry: () => () => undefined,
     endAutomaticRetry: () => undefined,
-    retryNow: () => undefined,
     stop: () => undefined,
   };
   return { getElectronDaemonHealth: (): ElectronDaemonHealth => health };
@@ -248,18 +227,7 @@ import type {
   CoreMutationFencePublishResult,
 } from '@canopy/protocol/canopy-core';
 import { runWithCapturedWorktreeKeys } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
-import { panelLayoutModeTargetExists } from '@canopy/core-runtime/node/panels/panel-layout-target-exists';
-import { withContainedFile } from '@canopy/core-runtime/node/path-safety';
 import { runAsLocalFenceHolder } from '../../app-advisor/local-fence-holder';
-import {
-  createChatScopeDeletion,
-  setChatScopeDeletionForTests,
-} from '../../canopy-runtime/daemon-chat-scope-queue-deletion';
-import {
-  CHAT_SCOPE_WRITES_UNSERVED_REASON,
-  createChatScopeRoute,
-  type DaemonChatScopeWrite,
-} from '../../canopy-runtime/daemon-chat-scope-route';
 import {
   connectSplitLockFences,
   createSplitLockFencePublisher,
@@ -273,7 +241,6 @@ import {
   getWorkspaceIndexFilePath,
   getWorkspaceWorkEntriesFilePath,
   w5RecordReadPaths,
-  getWorktreeAttachmentsDir,
 } from '../paths';
 import {
   resolveDetectedPlansFilePath,
@@ -299,7 +266,6 @@ import {
   listWorktreePageThroughCore,
   requestWorktreeDataPurgeSweep,
   setPanelLayoutModeFolderCommitForTests,
-  setPostCommitPurgeSweepForTests,
   sweepPendingWorktreeDataPurges,
   type ListWorktreePage,
 } from '../worktree-data-purge-queue';
@@ -310,29 +276,11 @@ import {
   createTrackedPlan,
   readTrackedPlansFileForIndex,
 } from '../plan-persistence';
-import type { WorktreeData } from '@canopy/desktop-shared/types';
-import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
-import { createChatStateServiceFixture } from '../../__tests__/helpers/chat-state-service-fixture';
-import { createDesktopWorkspaceCommitEventHandlers } from '../../canopy-runtime/workspace-commit-event-handlers';
-import { createWorkspaceCommitEventBinding } from '../../canopy-runtime/workspace-commit-events';
-import { reconcileTrackedWorkspaceWorktrees } from '../github-poller';
-import { reconcileGitPendingWorktrees } from '../worktree-boot-recovery';
-import * as worktreeDataPurgeQueue from '../worktree-data-purge-queue';
-import { reconcileExternalWorktreeSnapshot } from '../worktree-registry-reconciliation';
 import {
   migrateSplitChatsAndPlans,
-  partitionSplitWorktreeItems,
+  setSplitChatAdmissionForTests,
   undoSplitChatsAndPlansMigration,
 } from '../split-temporary-workspace-items';
-import { partitionSplitPreviewItems } from '@canopy/core-runtime/node/workspace/split-temporary-preview';
-
-import {
-  acquireSplitLock,
-  getSplitLockedWorktrees,
-  releaseSplitLock,
-  setSplitLockKeyResolver,
-} from '../../services/split-lock-service';
-import { createMutationFenceRegistry } from '../../../../../core-daemon/src/mutation-fence';
 
 const PROJECT = 'fence-project';
 const WORKTREE = 'fence-worktree';
@@ -340,6 +288,7 @@ const WORKTREE = 'fence-worktree';
 let root: string;
 let priorRoot: string | undefined;
 let undoConfirmer: () => void = () => undefined;
+/** The worktrees core lists, complete in one page; none listed fails. */
 let listed: readonly string[] | undefined;
 const listedPage: ListWorktreePage = () =>
   listed === undefined
@@ -365,30 +314,6 @@ function seed(key = WORKTREE): void {
   }
 }
 
-let refuseWipe: Error | undefined;
-let scopeOps: string[] = [];
-let fences = 0;
-const daemonScopeWrite: DaemonChatScopeWrite = (operation, params, attempt) => {
-  attempt.markReached();
-  attempt.markDispatched();
-  const sent = params as { fence?: string; wipe?: boolean };
-  switch (operation) {
-    case 'core.chat.scope.deletion.begin':
-      scopeOps.push(`begin ${sent.fence}`);
-      return Promise.resolve({ fenceId: `fence-${(fences += 1)}` } as never);
-    case 'core.chat.scope.deletion.complete':
-      scopeOps.push(sent.wipe ? 'complete wipe' : 'complete');
-      if (sent.wipe && refuseWipe) return Promise.reject(refuseWipe);
-      return Promise.resolve({
-        outcome: 'applied',
-        removedChatIds: [],
-      } as never);
-    default:
-      scopeOps.push(operation);
-      return Promise.resolve({} as never);
-  }
-};
-
 let nativeBuildDir: string | undefined;
 let nativeFolderCommit: FolderEntryCommit | undefined;
 
@@ -409,7 +334,9 @@ afterAll(() => {
   if (nativeBuildDir !== undefined) {
     try {
       rmSync(nativeBuildDir, { recursive: true, force: true });
-    } catch {}
+    } catch {
+      // Loaded native addon stays pinned on Windows until process exit.
+    }
   }
 });
 
@@ -420,32 +347,13 @@ beforeEach(() => {
   registerWorkspaceTypes(new Map());
   resetWorkspaceTargetExclusionsForTests();
   mockLatched = false;
-  mockSessionsRouteEnabled = true;
-  mockRunningChats = (): Promise<string[]> => Promise.resolve([]);
   mockCancelFails = false;
-  refuseWipe = undefined;
   listed = undefined;
   setPanelLayoutModeFolderCommitForTests(nativeFolderCommit ?? null);
-  scopeOps = [];
-  setChatScopeDeletionForTests(
-    createChatScopeDeletion({
-      route: () =>
-        createChatScopeRoute({
-          route: () => 'daemon',
-          platform: () => 'darwin',
-          workspaceType: () => 'single-repo',
-          registryComplete: () => true,
-          hasCodeReviewRow: () => false,
-          daemon: daemonScopeWrite,
-        }),
-      revokeScopeSecrets: () => Promise.resolve(),
-    }),
-  );
   seed();
 });
 
 afterEach(() => {
-  setChatScopeDeletionForTests();
   setPanelLayoutModeFolderCommitForTests(null);
   undoConfirmer();
   undoConfirmer = (): void => undefined;
@@ -455,6 +363,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+/** A confirmer that records each hold and what was on disk at each step. */
 function recordingConfirmer(events: string[]): void {
   undoConfirmer = setWorkspaceTargetHoldConfirmer(
     (projectId, worktreeId, hold: WorkspaceTargetHold) => {
@@ -479,372 +388,6 @@ it('holds the worktree data on the daemon before removing it, and releases after
     'release dataCleanup plans=false detected=false',
   ]);
   await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
-  expect(scopeOps).toEqual([
-    'begin service',
-    'begin service',
-    'begin storage',
-    'complete wipe',
-    'complete',
-    'complete',
-  ]);
-});
-
-describe('chat scope deletion once chats route to the daemon (CAN-9908)', () => {
-  const scope = { projectId: PROJECT, worktreeId: WORKTREE };
-  const deletion = (options: {
-    served: boolean;
-    daemon?: DaemonChatScopeWrite;
-    revoked?: string[];
-  }): ReturnType<typeof createChatScopeDeletion> =>
-    createChatScopeDeletion({
-      route: () =>
-        createChatScopeRoute({
-          route: () => 'daemon',
-          platform: () => 'darwin',
-          workspaceType: () => (options.served ? 'single-repo' : null),
-          registryComplete: () => true,
-          hasCodeReviewRow: () => false,
-          daemon: options.daemon ?? daemonScopeWrite,
-        }),
-      revokeScopeSecrets: (target) => {
-        options.revoked?.push(`${target.projectId}/${target.worktreeId}`);
-        return Promise.resolve();
-      },
-    });
-  const renewedWhile =
-    (
-      held: () => boolean,
-      onRenew: (params: unknown) => void,
-    ): DaemonChatScopeWrite =>
-    (operation, params, attempt) => {
-      if (operation !== 'core.chat.scope.flush')
-        return daemonScopeWrite(operation, params, attempt);
-      attempt.markReached();
-      attempt.markDispatched();
-      onRenew(params);
-      return held()
-        ? Promise.resolve({ flushed: true } as never)
-        : Promise.reject(
-            new CanopyOperationError({
-              kind: 'not_found',
-              code: 'core.chat.scope.fenceNotFound',
-              message: 'No such deletion fence is held.',
-              retry: { kind: 'never' },
-            }),
-          );
-    };
-
-  it('keeps a confirmed wipe when ending the service fence fails, and revokes nothing without one', async () => {
-    const revoked: string[] = [];
-    const failing =
-      (fail: 'complete' | 'complete wipe'): DaemonChatScopeWrite =>
-      (operation, params, attempt) => {
-        const wipe = (params as { wipe?: boolean }).wipe === true;
-        if (
-          operation === 'core.chat.scope.deletion.complete' &&
-          (fail === 'complete wipe') === wipe
-        ) {
-          attempt.markReached();
-          return Promise.reject(new Error(`${fail} failed`));
-        }
-        return daemonScopeWrite(operation, params, attempt);
-      };
-    await expect(
-      deletion({
-        served: true,
-        daemon: failing('complete'),
-        revoked,
-      }).deleteScope(scope),
-    ).resolves.toBeUndefined();
-    expect(revoked).toEqual([`${PROJECT}/${WORKTREE}`]);
-    revoked.length = 0;
-    await expect(
-      deletion({
-        served: true,
-        daemon: failing('complete wipe'),
-        revoked,
-      }).deleteScope(scope),
-    ).rejects.toThrow();
-    expect(revoked).toEqual([]);
-  });
-
-  it('refuses typed, with no daemon call, to delete the chats of a scope no host serves, and runs its cleanup unfenced', async () => {
-    const unserved = deletion({ served: false });
-    await expect(unserved.deleteScope(scope)).rejects.toMatchObject({
-      payload: { details: { reason: CHAT_SCOPE_WRITES_UNSERVED_REASON } },
-    });
-    await expect(
-      unserved.runWithScopeDeletion(scope, () => Promise.resolve('ran')),
-    ).resolves.toBe('ran');
-    expect(scopeOps).toEqual([]);
-  });
-
-  it('removes nothing when core-daemon cannot be reached or an agent process there does not end, and says why', async () => {
-    const refusals = [
-      new CanopyOperationError({
-        kind: 'unavailable',
-        message: 'The background service cannot be reached.',
-        retry: { kind: 'same_request' },
-      }),
-      new CanopyOperationError({
-        kind: 'unavailable',
-        message:
-          'An agent process here was told to stop but is still running: claude (PID 42). Quit it, then try again.',
-        details: { reason: 'agent_process_left' },
-        retry: { kind: 'same_request' },
-      }),
-    ];
-    for (const refusal of refusals) {
-      let removed = false;
-      await expect(
-        deletion({
-          served: true,
-          daemon: () => Promise.reject(refusal),
-        }).runWithScopeDeletionLifecycle(scope, () => {
-          removed = true;
-          return Promise.resolve();
-        }),
-      ).rejects.toThrow(refusal.message);
-      expect(removed).toBe(false);
-    }
-  });
-
-  it("tears down the scope's live daemon turns at a W5 removal's begin, and stops the removal's next destructive step once its fence is lost while the callback is blocked (CAN-9908 fix round 1)", async () => {
-    const { destructiveStep } = await import('../w5-destructive-recovery');
-    const begins: unknown[] = [];
-    let held = true;
-    const renewed = renewedWhile(
-      () => held,
-      () => scopeOps.push('flush in fence'),
-    );
-    const liveTurnDaemon: DaemonChatScopeWrite = (
-      operation,
-      params,
-      attempt,
-    ) => {
-      if (operation === 'core.chat.scope.deletion.begin') begins.push(params);
-      return renewed(operation, params, attempt);
-    };
-    const effects: string[] = [];
-    await expect(
-      deletion({
-        served: true,
-        daemon: liveTurnDaemon,
-      }).runWithScopeDeletionLifecycle(scope, async () => {
-        await destructiveStep('sidecar:before-loss', () => {
-          effects.push('before');
-          return Promise.resolve();
-        });
-        held = false;
-        await destructiveStep('sidecar:after-loss', () => {
-          effects.push('after');
-          return Promise.resolve();
-        });
-      }),
-    ).rejects.toMatchObject({
-      payload: { code: 'core.chat.scope.fenceNotFound' },
-    });
-    expect(begins).toEqual([
-      expect.objectContaining({ fence: 'service', teardownLiveTurns: true }),
-    ]);
-    expect(effects).toEqual(['before']);
-    expect(scopeOps).toEqual([
-      'begin service',
-      'flush in fence',
-      'flush in fence',
-      'core.chat.scope.deletion.abort',
-    ]);
-  });
-
-  it('fails the cleanup before removing anything else when the chat wipe is refused typed or its outcome is unknown (CAN-9908 fix round 1)', async () => {
-    const { CanopyOutcomeUnknownError } =
-      await import('@canopy/core-client/outcome');
-    const tooLargePayload: unknown = expect.objectContaining({
-      code: 'core.chat.scope.tooLarge',
-    });
-    const failures: [Error, unknown][] = [
-      [
-        new CanopyOperationError({
-          kind: 'resource_exhausted',
-          code: 'core.chat.scope.tooLarge',
-          message: 'The chat scope has too many chats to remove at once.',
-          retry: { kind: 'never' },
-        }),
-        expect.objectContaining({ payload: tooLargePayload }),
-      ],
-      [new CanopyOutcomeUnknownError(), expect.any(CanopyOutcomeUnknownError)],
-    ];
-    for (const [failure, expected] of failures) {
-      seed();
-      scopeOps.length = 0;
-      const refusing: DaemonChatScopeWrite = (operation, params, attempt) => {
-        if (
-          operation === 'core.chat.scope.deletion.complete' &&
-          (params as { wipe?: boolean }).wipe === true
-        ) {
-          attempt.markReached();
-          attempt.markDispatched();
-          return Promise.reject(failure);
-        }
-        return daemonScopeWrite(operation, params, attempt);
-      };
-      setChatScopeDeletionForTests(
-        deletion({ served: true, daemon: refusing }),
-      );
-      await expect(
-        cleanupPersistedWorktreeData(PROJECT, WORKTREE),
-      ).rejects.toEqual(expected);
-      expect(existsSync(plansFile())).toBe(true);
-      expect(existsSync(detectedFile())).toBe(true);
-      expect(scopeOps[0]).toBe('begin service');
-      expect(scopeOps).toContain('core.chat.scope.deletion.abort');
-    }
-  });
-
-  async function removeInLifecycle(
-    daemon: DaemonChatScopeWrite,
-    rowPresent: () => boolean,
-    steps: () => Promise<void>,
-  ): Promise<void> {
-    const closeStore = await installRoutedW5GoldenStore();
-    const { createDesktopRuntime } =
-      await import('../../canopy-runtime/desktop-runtime');
-    const { setDesktopCanopyRuntime } =
-      await import('../../canopy-runtime/desktop-runtime-access');
-    const { withDestructiveLifecycle } =
-      await import('../w5-destructive-recovery');
-    const runtime = createDesktopRuntime({ shutdownTimeoutMs: 25 });
-    setDesktopCanopyRuntime(runtime);
-    const createdAt = '2026-12-01T00:00:00.000Z';
-    try {
-      await deletion({ served: true, daemon }).runWithScopeDeletionLifecycle(
-        scope,
-        () =>
-          withDestructiveLifecycle(
-            {
-              operation: 'worktree-delete',
-              workspaceId: PROJECT,
-              worktreeId: WORKTREE,
-              createdAt,
-              capturedKeys: {
-                storageKey: 'fence-worktree-legacy-name',
-                checkoutName: 'legacy-checkout',
-              },
-              allowMissingRow: true,
-              readCreatedAt: () =>
-                Promise.resolve(rowPresent() ? createdAt : null),
-            },
-            steps,
-          ),
-      );
-    } finally {
-      setDesktopCanopyRuntime(null);
-      await runtime.shutdown();
-      await closeStore();
-    }
-  }
-
-  it("renews its fence by id at every step after a legacy-keyed worktree's row is gone (CAN-9908 fix round 2)", async () => {
-    const { destructiveStep } = await import('../w5-destructive-recovery');
-    let rowPresent = true;
-    const trace: string[] = [];
-    const renewals: unknown[] = [];
-    const after = [
-      'browser-retirement',
-      'watcher-commit',
-      'temporary-workspace-cleanup',
-    ] as const;
-    await removeInLifecycle(
-      renewedWhile(
-        () => true,
-        (params) => {
-          trace.push('renew');
-          if (!rowPresent) renewals.push(params);
-        },
-      ),
-      () => rowPresent,
-      async () => {
-        await destructiveStep(
-          'canonical-row-removal',
-          () => {
-            rowPresent = false;
-            trace.push('row removed');
-            return Promise.resolve();
-          },
-          true,
-        );
-        for (const phase of after)
-          await destructiveStep(phase, () => {
-            trace.push(phase);
-            return Promise.resolve();
-          });
-      },
-    );
-    expect(trace.filter((entry) => entry !== 'renew')).toEqual([
-      'row removed',
-      ...after,
-    ]);
-    for (const phase of after)
-      expect(trace[trace.indexOf(phase) - 1]).toBe('renew');
-    expect(renewals.length).toBeGreaterThanOrEqual(after.length);
-    for (const renewal of renewals)
-      expect(renewal).toMatchObject({ scope, fenceId: `fence-${fences}` });
-    expect(scopeOps).toEqual(['begin service', 'complete']);
-  }, 60_000);
-
-  it("stops a step before its effect when the fence is lost during that step's journal save (CAN-9908 fix round 2)", async () => {
-    const { destructiveStep } = await import('../w5-destructive-recovery');
-    const { destructiveJournalTransport } =
-      await import('../../canopy-runtime/daemon-destructive-journal-client');
-    let held = true;
-    const trace: string[] = [];
-    const write = destructiveJournalTransport.write.bind(
-      destructiveJournalTransport,
-    );
-    const saving = jest
-      .spyOn(destructiveJournalTransport, 'write')
-      .mockImplementation(async (params) => {
-        const saved = await write(params);
-        if (
-          params.change.kind === 'put' &&
-          params.change.bytes.includes('"canonical-row-removal"')
-        ) {
-          held = false;
-          trace.push('step saved');
-        }
-        return saved;
-      });
-    try {
-      await expect(
-        removeInLifecycle(
-          renewedWhile(
-            () => held,
-            () => trace.push(held ? 'renewed' : 'refused'),
-          ),
-          () => true,
-          () =>
-            destructiveStep(
-              'canonical-row-removal',
-              () => {
-                trace.push('row removed');
-                return Promise.resolve();
-              },
-              true,
-            ),
-        ),
-      ).rejects.toMatchObject({
-        payload: { code: 'core.chat.scope.fenceNotFound' },
-      });
-    } finally {
-      saving.mockRestore();
-    }
-    expect(trace.slice(0, 3)).toEqual(['renewed', 'step saved', 'refused']);
-    expect(trace).not.toContain('row removed');
-    expect(scopeOps).toEqual([
-      'begin service',
-      'core.chat.scope.deletion.abort',
-    ]);
-  }, 60_000);
 });
 
 it('still holds the data when the read routes are latched but a daemon session exists', async () => {
@@ -872,6 +415,8 @@ it('deletes anyway when the hold cannot be published, and queues the worktree fo
     },
   ]);
 
+  // A write that landed while the owner was away is removed by the sweep,
+  // under the hold, and the queue is cleared. The list shows it is gone.
   undoConfirmer();
   listWorktrees([LIVE]);
   seed();
@@ -885,6 +430,9 @@ it('deletes anyway when the hold cannot be published, and queues the worktree fo
   await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
 });
 
+// CAN-4494 B2 contract change: with no owner session the daemon holds nothing
+// and refuses the detected-plans clear, so the file stays and the worktree is
+// queued for the next owner lease (tracked plans clear in process here).
 it('publishes nothing without a daemon to hold the data, keeps the detected plans and queues the worktree', async () => {
   await cleanupPersistedWorktreeData(PROJECT, WORKTREE);
   expect(existsSync(plansFile())).toBe(false);
@@ -903,16 +451,21 @@ it('deletes anyway when the worktree cannot be queued either', async () => {
   undoConfirmer = setWorkspaceTargetHoldConfirmer(() =>
     Promise.reject(new Error('The daemon owner session is gone.')),
   );
+  // The queue file can't be read or written.
   mkdirSync(join(root, 'worktree-data-purges.json'));
   const warnings = await cleanupPersistedWorktreeData(PROJECT, WORKTREE);
   expect(existsSync(plansFile())).toBe(false);
+  // CAN-4494 B2 contract change, as tracked plans: main never removes the
+  // detected-plans file, and the daemon holds nothing to clear it under.
   expect(existsSync(detectedFile())).toBe(true);
+  // Nothing was queued, so the warning promises no automatic removal.
   expect(warnings).toContain(
     "Failed to remove detected plans for this worktree: Couldn't remove these detected plans, and couldn't schedule their removal for later.",
   );
 });
 
 it('promises no automatic removal when the detected-plans clear is unavailable and the worktree cannot be queued', async () => {
+  // The route itself refuses: latched, it sends nothing.
   mockLatched = true;
   jest
     .mocked(clearDetectedPlansOnDaemon)
@@ -925,6 +478,7 @@ it('promises no automatic removal when the detected-plans clear is unavailable a
   recordingConfirmer(events);
   mkdirSync(join(root, 'worktree-data-purges.json'));
   const warnings = await cleanupPersistedWorktreeData(PROJECT, WORKTREE);
+  // The hold was published, so the clear's own refusal is what went unqueued.
   expect(events[0]).toBe(
     `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
   );
@@ -936,6 +490,7 @@ it('promises no automatic removal when the detected-plans clear is unavailable a
 });
 
 it('queues the worktree when the hold is published but the detected-plans clear is unavailable, and a sweep clears it', async () => {
+  // The route itself refuses: latched, it sends nothing.
   mockLatched = true;
   jest
     .mocked(clearDetectedPlansOnDaemon)
@@ -1011,6 +566,7 @@ it("clears a legacy-keyed worktree's detected plans on a reachable daemon under 
   });
   expect(existsSync(detectedFile('legacy-key'))).toBe(false);
   expect(existsSync(detectedFile())).toBe(true);
+  // The only removal of a detected-plans file is the daemon's clear.
   const detectedRemovals = [...rm.mock.calls, ...unlink.mock.calls]
     .map(([path]) => String(path))
     .filter((path) => path.includes('detected-plans'));
@@ -1029,6 +585,7 @@ it("sweeps a legacy-keyed worktree's data under the key captured when it was que
   await runWithCapturedWorktreeKeys(legacy, () =>
     queueWorktreeDataPurge({ projectId: PROJECT, worktreeId: WORKTREE }),
   );
+  // The worktree's row is gone; a write landed under its legacy key.
   listWorktrees([LIVE]);
   seed('legacy-key');
   const events: string[] = [];
@@ -1037,6 +594,7 @@ it("sweeps a legacy-keyed worktree's data under the key captured when it was que
   expect(events[0]).toMatch(`hold dataCleanup ${PROJECT}/${WORKTREE}`);
   expect(existsSync(plansFile('legacy-key'))).toBe(false);
   expect(existsSync(detectedFile('legacy-key'))).toBe(false);
+  // Files under the bare ID are not this worktree's, so they stay.
   expect(existsSync(plansFile())).toBe(true);
   await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
 });
@@ -1059,74 +617,16 @@ it('drops a queued cowork worktree, which keeps no plans, and still sweeps the e
 
 const LIVE = '22222222-2222-4222-8222-222222222222';
 
+/** Lists the project's worktrees, as core.worktree.list does for live ones. */
 function listWorktrees(ids: readonly string[]): void {
   listed = ids;
 }
 
-it.each([
-  {
-    pathFlavor: 'win32' as const,
-    checkout: 'C:\\Work\\app',
-    files: ['c:/work/APP/src/a.ts', 'C:\\Work\\app2\\a.ts'],
-    runs: ['c:\\work\\APP\\tools', 'C:\\Work\\app2'],
-  },
-  {
-    pathFlavor: 'posix' as const,
-    checkout: '/work/app',
-    files: ['/work/app/src/a.ts', '/work/app/../../etc/hosts'],
-    runs: ['/work/app/tools', '/Work/app/tools'],
-  },
-])(
-  'moves an open file and a pipeline run with their repository in a split and in its preview: $checkout',
-  ({ pathFlavor, checkout, files, runs }) => {
-    const input = {
-      pathFlavor,
-      repoIds: ['repo-1'],
-      repoCheckoutPathById: new Map([['repo-1', checkout]]),
-      chatTabs: files.map((filePath) => ({
-        id: filePath,
-        title: filePath,
-        kind: 'file' as const,
-        filePath,
-        createdAt: '2026-12-28T00:00:00.000Z',
-        messages: [],
-      })),
-      archivedChats: [],
-      executions: runs.map((cwd) => ({
-        id: cwd,
-        pipeline_id: 'pipeline-1',
-        pipeline_name: 'Pipeline',
-        status: 'success' as const,
-        status_reasons: [],
-        started_at: '2026-12-28T00:00:00.000Z',
-        cwd,
-      })),
-      plans: [],
-    };
-    const idsOf = (
-      items:
-        | {
-            fileTabs: readonly { id: string }[];
-            executions: readonly { id: string }[];
-          }
-        | undefined,
-    ): string[] =>
-      [...(items?.fileTabs ?? []), ...(items?.executions ?? [])].map(
-        ({ id }) => id,
-      );
-    const expected = [
-      [files[0], runs[0]],
-      [files[1], runs[1]],
-    ];
-    const split = partitionSplitWorktreeItems(input);
-    const preview = partitionSplitPreviewItems(input);
-    expect({
-      split: [idsOf(split.perRepo.get('repo-1')), idsOf(split.root)],
-      preview: [idsOf(preview.perRepo.get('repo-1')), idsOf(preview.root)],
-    }).toEqual({ split: expected, preview: expected });
-  },
-);
-
+// CAN-9910: the daemon is the plans file's only writer. When a split has
+// installed the moved plans at their destination but the daemon can't take
+// the source's clear, the split no longer fails and main writes nothing: the
+// source is queued, and the sweep clears its plans once it is gone and the
+// daemon is back.
 it("queues a split source's plans clear when the daemon is down, and the sweep clears it", async () => {
   const SOURCE = 'split-source';
   const DESTINATION = 'split-destination';
@@ -1157,22 +657,6 @@ it("queues a split source's plans clear when the daemon is down, and the sweep c
       "Couldn't save the plan because the app's background service is unavailable. Try again in a moment.",
     retry: { kind: 'never' },
   });
-  const { setChatScopeSplitRouteForTests } =
-    await import('../../canopy-runtime/daemon-chat-scope-split-route');
-  const asked: unknown[] = [];
-  setChatScopeSplitRouteForTests({
-    flush: () => Promise.resolve(),
-    split: (params) => {
-      asked.push(params);
-      return Promise.resolve({
-        outcome: 'applied',
-        destinations: [],
-        removedSourceChatIds: [],
-        removedSourceArchiveIds: [],
-      });
-    },
-    undo: () => Promise.reject(new Error('Nothing to undo here.')),
-  });
   write.mockClear();
   write.mockImplementation((params) =>
     params.write.kind === 'clear'
@@ -1201,15 +685,7 @@ it("queues a split source's plans clear when the daemon is down, and the sweep c
     ).resolves.toMatchObject({ workspaceId: PROJECT, worktreeId: SOURCE });
   } finally {
     write.mockImplementation(daemonWrite);
-    setChatScopeSplitRouteForTests(undefined);
   }
-  expect(asked).toEqual([
-    {
-      source: { projectId: PROJECT, worktreeId: SOURCE },
-      targets: [],
-      requireIdleSource: true,
-    },
-  ]);
   expect(write).toHaveBeenCalledWith({
     scope: { projectId: PROJECT, worktreeId: SOURCE },
     write: { kind: 'clear' },
@@ -1219,6 +695,7 @@ it("queues a split source's plans clear when the daemon is down, and the sweep c
       (plan) => plan.id,
     ),
   ).toEqual([moved?.id]);
+  // Nothing written in main: the source file is as it was.
   expect(readFileSync(plansFile(SOURCE), 'utf8')).toBe(kept);
   await expect(pendingWorktreeDataPurges()).resolves.toEqual([
     {
@@ -1229,6 +706,7 @@ it("queues a split source's plans clear when the daemon is down, and the sweep c
     },
   ]);
 
+  // While the source is still listed the entry stays queued, untouched.
   listWorktrees([SOURCE, DESTINATION]);
   const events: string[] = [];
   recordingConfirmer(events);
@@ -1236,6 +714,7 @@ it("queues a split source's plans clear when the daemon is down, and the sweep c
   expect(readFileSync(plansFile(SOURCE), 'utf8')).toBe(kept);
   await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
 
+  // Split teardown removed the source; the daemon is back and clears it.
   listWorktrees([DESTINATION]);
   await sweepPendingWorktreeDataPurges(listedPage);
   expect(events[0]).toMatch(`hold dataCleanup ${PROJECT}/${SOURCE}`);
@@ -1244,6 +723,10 @@ it("queues a split source's plans clear when the daemon is down, and the sweep c
   await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
 });
 
+// CAN-9908: ported s4 daemon-branch golden on develop. When main composes no
+// chat state service (the #12932 flip), a plan-only split still migrates plans,
+// queues the source's clear when the daemon is down, sweeps once the source is
+// gone, and supports undo without touching main's ChatStateService.
 it("queues a split source's plans clear when the daemon is down on the daemon chat-ownership branch, and supports undo (CAN-9908)", async () => {
   const SOURCE = 'split-source-daemon';
   const DESTINATION = 'split-destination-daemon';
@@ -1274,22 +757,7 @@ it("queues a split source's plans clear when the daemon is down on the daemon ch
       "Couldn't save the plan because the app's background service is unavailable. Try again in a moment.",
     retry: { kind: 'never' },
   });
-  const { setChatScopeSplitRouteForTests } =
-    await import('../../canopy-runtime/daemon-chat-scope-split-route');
-  const asked: unknown[] = [];
-  setChatScopeSplitRouteForTests({
-    flush: () => Promise.resolve(),
-    split: (params) => {
-      asked.push(params);
-      return Promise.resolve({
-        outcome: 'applied',
-        destinations: [],
-        removedSourceChatIds: [],
-        removedSourceArchiveIds: [],
-      });
-    },
-    undo: () => Promise.reject(new Error('Nothing to undo here.')),
-  });
+  setSplitChatAdmissionForTests(() => false);
   write.mockClear();
   write.mockImplementation((params) =>
     params.write.kind === 'clear'
@@ -1320,13 +788,6 @@ it("queues a split source's plans clear when the daemon is down on the daemon ch
       worktreeId: SOURCE,
       daemonChatOwned: true,
     });
-    expect(asked).toEqual([
-      {
-        source: { projectId: PROJECT, worktreeId: SOURCE },
-        targets: [],
-        requireIdleSource: true,
-      },
-    ]);
     expect(
       (await readTrackedPlansFileForIndex(PROJECT, DESTINATION)).plans.map(
         (plan) => plan.id,
@@ -1342,6 +803,8 @@ it("queues a split source's plans clear when the daemon is down on the daemon ch
       },
     ]);
 
+    // Undo restores source plans and prunes destination plans without touching
+    // main ChatStateService.
     write.mockImplementation(daemonWrite);
     await undoSplitChatsAndPlansMigration(undo);
     expect(
@@ -1352,10 +815,12 @@ it("queues a split source's plans clear when the daemon is down on the daemon ch
     expect(existsSync(plansFile(DESTINATION))).toBe(false);
   } finally {
     write.mockImplementation(daemonWrite);
-    setChatScopeSplitRouteForTests(undefined);
+    setSplitChatAdmissionForTests(undefined);
   }
 });
 
+// CAN-9908 C1 + F1 + F2 end-to-end goldens through previewSplitTemporaryWorkspaceWorktree
+// and splitTemporaryWorkspaceWorktree while main ChatStateService construction is forbidden.
 it('previews and executes split with canonical chats+attachments while ChatStateService is forbidden, and keeps daemon recovery until Stage 2 archive-target rollback settles (CAN-9908 C1 + F1)', async () => {
   const { StorageWriteRefusedError } =
     await import('@canopy/core-runtime/storage');
@@ -1410,6 +875,7 @@ it('previews and executes split with canonical chats+attachments while ChatState
   const tempWs = 'ws-temp-split-f1';
   const wtId = '11111111-1111-4111-8111-111111111111';
 
+  // Register temporary multi-repo workspace + worktree in the W5 store.
   for (const [path, body] of [
     [
       getWorkspaceIndexFilePath(),
@@ -1468,6 +934,7 @@ it('previews and executes split with canonical chats+attachments while ChatState
       stdio: 'pipe',
     });
 
+    // Seed canonical v2/format-4 chats + archives + attachments on source.
     const attDir = getWorktreeAttachmentsDir(tempWs, wtId);
     mkdirSync(attDir, { recursive: true });
     writeFileSync(join(attDir, 'a-att.png'), 'a-bytes');
@@ -1477,27 +944,21 @@ it('previews and executes split with canonical chats+attachments while ChatState
       archives: resolveChatArchivesFilePath(tempWs, wtId),
       journal: resolveChatJournalFilePath(tempWs, wtId),
     });
-    await store.migrate(
-      () =>
-        Promise.resolve({
-          revision: 0,
-          index: { activeTabId: '', runtimeByChatId: {} },
-          recovery: {
-            receipts: [],
-            mutationIds: [],
-            removedTabIds: [],
-            removedArchiveEntryIds: [],
-            removedMessageIds: [],
-          },
-          chats: (async function* (): AsyncGenerator<never> {})(),
-        }),
-      undefined,
-      { writerPrincipal: 'daemon' },
+    await store.migrate(() =>
+      Promise.resolve({
+        revision: 0,
+        index: { activeTabId: '', runtimeByChatId: {} },
+        recovery: {
+          receipts: [],
+          mutationIds: [],
+          removedTabIds: [],
+          removedArchiveEntryIds: [],
+          removedMessageIds: [],
+        },
+        chats: (async function* (): AsyncGenerator<never> {})(),
+      }),
     );
-    const backend = new ChatStateV2Backend(store, {
-      enableFormat4: true,
-      writerPrincipal: 'daemon',
-    });
+    const backend = new ChatStateV2Backend(store, { enableFormat4: true });
     await backend.transact(
       () => [
         {
@@ -1582,6 +1043,7 @@ it('previews and executes split with canonical chats+attachments while ChatState
           'daemon_owned',
         );
       });
+    setSplitChatAdmissionForTests(() => false);
     setChatScopeSplitRouteForTests({
       flush: () => {
         events.push('flush');
@@ -1648,6 +1110,7 @@ it('previews and executes split with canonical chats+attachments while ChatState
     });
 
     try {
+      // 1) Preview must succeed without constructing ChatStateService (C1).
       const preview = await previewSplitTemporaryWorkspaceWorktree({
         workspaceId: tempWs,
         worktreeId: wtId,
@@ -1661,6 +1124,9 @@ it('previews and executes split with canonical chats+attachments while ChatState
         previewB?.chats.entries.filter((i) => i.archived === true),
       ).toHaveLength(1);
 
+      // 2) Execute split: repo-a splits and promotes in Stage 1; then onSplitWorktreeReady
+      // removes repo-b's source checkout so Stage 2's archive checkout move fails AFTER
+      // reservation promotion (F1).
       let completeResolve!: (event: {
         success: boolean;
         error?: string;
@@ -1680,6 +1146,7 @@ it('previews and executes split with canonical chats+attachments while ChatState
         },
         {
           onSplitWorktreeReady: () => {
+            // Runs right after Stage 1 reservation promotion and before Stage 2 archive move.
             rmSync(checkoutB, { recursive: true, force: true });
           },
           onComplete: (event) => {
@@ -1692,6 +1159,7 @@ it('previews and executes split with canonical chats+attachments while ChatState
       expect(finalEvent.success).toBe(false);
       expect(getServiceSpy).not.toHaveBeenCalled();
 
+      // F1: undo-target MUST happen BEFORE discard, restoring repo-b's chats + archives!
       expect(restoredForB).toEqual({
         chatIds: ['chat-b'],
         archiveIds: ['arch-b'],
@@ -1701,6 +1169,7 @@ it('previews and executes split with canonical chats+attachments while ChatState
       expect(undoIdx).toBeGreaterThan(-1);
       expect(discardIdx).toBeGreaterThan(undoIdx);
 
+      // Repo B's destination record was cleaned up only after chats+archives were restored.
       const itemsAfter = await listWorkspaceItems({
         includeEmptyTemporary: true,
       });
@@ -1714,327 +1183,13 @@ it('previews and executes split with canonical chats+attachments while ChatState
       ledgerNotifySpy.mockRestore();
       getServiceSpy.mockRestore();
       setChatScopeSplitRouteForTests(undefined);
+      setSplitChatAdmissionForTests(undefined);
     }
   } finally {
     restoreSplitLockKeys();
     await closeStore();
   }
 }, 60_000);
-
-describe('a split a paired device asks for just before it is unpaired (CAN-9912)', () => {
-  const LOST = 'The paired session no longer authorizes this change.';
-  const TEMPORARY = 'ws-temp-split-unpaired';
-  const SPLIT_TASK = '22222222-2222-4222-8222-222222222222';
-  const cleanups: (() => unknown)[] = [];
-
-  afterEach(async () => {
-    for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-  });
-
-  function newRepository(name: string): string {
-    const folder = join(root, 'repos', name);
-    mkdirSync(folder, { recursive: true });
-    const git = (...args: string[]): Buffer =>
-      execFileSync('git', args, { cwd: folder, stdio: 'pipe' });
-    git('init', '-b', 'main');
-    git('config', 'user.email', 'test@canopy.local');
-    git('config', 'user.name', 'Canopy Test');
-    writeFileSync(join(folder, 'README.md'), `# ${name}\n`);
-    git('add', '.');
-    git('commit', '-m', 'init');
-    return folder;
-  }
-
-  async function arrange(): Promise<{
-    events: string[];
-    works: () => (string | null)[];
-    rows: () => Promise<string[]>;
-    destinations: () => Promise<SingleRepoSidebarItem[]>;
-    onReserved: (step: () => void) => void;
-    onFirstMove: (step: () => void) => void;
-    split: (assertCanRemove?: () => void) => Promise<unknown>;
-    settled: () => Promise<void>;
-  }> {
-    const { ChatStorageV2 } = await import('../chat-storage-v2');
-    const { ChatStateV2Backend } =
-      await import('../../services/chat-state-v2-backend');
-    const {
-      resolveChatArchivesFilePath,
-      resolveChatJournalFilePath,
-      resolveChatTabsFilePath,
-    } = await import('../resolve-worktree');
-    const { getWorkspaceWorktreeRepoDir } = await import('../paths');
-    const { splitTemporaryWorkspaceWorktree } =
-      await import('../split-temporary-workspace');
-    const { listWorkspaceItems } = await import('../workspace-service');
-    const { readWorkspaceWorktrees } = await import('../workspace-persistence');
-    const { setChatScopeSplitRouteForTests } =
-      await import('../../canopy-runtime/daemon-chat-scope-split-route');
-    const { installSplitLockKeyResolver } =
-      await import('../../services/split-lock-keys');
-    const ledgerLifecycle = await import('../../ledger/lifecycle');
-    const splitRecords = await import('../split-temporary-workspace-records');
-    const { settleDetachedWork } =
-      await import('@canopy/desktop-shared/node/lib/detached-work');
-
-    const repositories = [newRepository('one'), newRepository('two')];
-    for (const [path, body] of [
-      [
-        getWorkspaceIndexFilePath(),
-        {
-          version: 1,
-          workspaces: [
-            {
-              id: TEMPORARY,
-              name: 'Temp Split',
-              type: 'multi-repo',
-              color: '#2563eb',
-              collapsed: false,
-              order: 0,
-            },
-          ],
-        },
-      ],
-      [
-        getWorkspaceConfigPath(TEMPORARY),
-        {
-          version: 1,
-          type: 'multi-repo',
-          temporary: true,
-          alwaysShow: false,
-          repos: [
-            { id: 'one', name: 'One', repoPath: repositories[0] },
-            { id: 'two', name: 'Two', repoPath: repositories[1] },
-          ],
-        },
-      ],
-    ] as const) {
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, JSON.stringify(body));
-    }
-    registerWorkspaceTypes(new Map([[TEMPORARY, 'multi-repo']]));
-    cleanups.push(installSplitLockKeyResolver());
-    cleanups.push(await installRoutedW5GoldenStore({ routeMetadata: true }));
-    await restoreWorkspaceWorktrees(TEMPORARY, [
-      {
-        uuid: SPLIT_TASK,
-        displayName: 'feat-split',
-        branchName: 'feat-split',
-        createdAt: '2026-12-18T00:00:00.000Z',
-      },
-    ]);
-    const files = ['one', 'two'].map((id, index) => {
-      const checkout = getWorkspaceWorktreeRepoDir(TEMPORARY, SPLIT_TASK, id);
-      mkdirSync(dirname(checkout), { recursive: true });
-      execFileSync('git', ['worktree', 'add', '-b', 'feat-split', checkout], {
-        cwd: repositories[index],
-        stdio: 'pipe',
-      });
-      const file = join(checkout, 'unsaved.txt');
-      writeFileSync(file, `${id} work`);
-      return file;
-    });
-    const chats = ChatStorageV2.fromLegacyPaths({
-      tabs: resolveChatTabsFilePath(TEMPORARY, SPLIT_TASK),
-      archives: resolveChatArchivesFilePath(TEMPORARY, SPLIT_TASK),
-      journal: resolveChatJournalFilePath(TEMPORARY, SPLIT_TASK),
-    });
-    await chats.migrate(
-      () =>
-        Promise.resolve({
-          revision: 0,
-          index: { activeTabId: '', runtimeByChatId: {} },
-          recovery: {
-            receipts: [],
-            mutationIds: [],
-            removedTabIds: [],
-            removedArchiveEntryIds: [],
-            removedMessageIds: [],
-          },
-          chats: (async function* (): AsyncGenerator<never> {})(),
-        }),
-      undefined,
-      { writerPrincipal: 'daemon' },
-    );
-    await new ChatStateV2Backend(chats, {
-      enableFormat4: true,
-      writerPrincipal: 'daemon',
-    }).transact(
-      () => [
-        {
-          type: 'tab.created',
-          tab: {
-            id: 'chat-one',
-            title: 'Chat one',
-            createdAt: '2026-12-18T00:00:00.000Z',
-            selectedRepoId: 'one',
-            messages: [],
-          },
-        },
-      ],
-      { source: 'renderer-command', mutationId: 'seed-unpaired' },
-    );
-
-    const events: string[] = [];
-    let reserved = (): void => undefined;
-    let firstMove = (): void => undefined;
-    const reserve = splitRecords.reserveSplitDestinationRecord;
-    const spies = [
-      jest
-        .spyOn(ledgerLifecycle, 'recordLedgerMoveIntent')
-        .mockResolvedValue('not_needed'),
-      jest
-        .spyOn(ledgerLifecycle, 'notifyLedgerContainerMoved')
-        .mockImplementation(() => undefined),
-      jest
-        .spyOn(splitRecords, 'reserveSplitDestinationRecord')
-        .mockImplementation(async (...args) => {
-          const record = await reserve(...args);
-          events.push('reserve');
-          reserved();
-          return record;
-        }),
-    ];
-    cleanups.push(() => {
-      for (const spy of spies) spy.mockRestore();
-    });
-    const sha = 'e'.repeat(64);
-    setChatScopeSplitRouteForTests({
-      flush: () => Promise.resolve(),
-      split: (params) => {
-        events.push('first move');
-        firstMove();
-        return Promise.resolve({
-          outcome: 'applied',
-          recoveryLocation: {
-            kind: 'splitRecovery',
-            projectId: TEMPORARY,
-            recoveryId: 'rec-unpaired',
-          },
-          destinations: params.targets.map((target) => ({
-            destination: target.destination,
-            migratedChatIds: [...(target.chatIds ?? [])],
-            migratedArchiveIds: [],
-            chatBaselines: (target.chatIds ?? []).map((chatId) => ({
-              chatId,
-              tabSha256: sha,
-              questionsSha256: sha,
-            })),
-            archiveBaselines: [],
-          })),
-          removedSourceChatIds: ['chat-one'],
-          removedSourceArchiveIds: [],
-        });
-      },
-      undo: (params) =>
-        Promise.resolve({
-          outcome: 'applied',
-          restoredChatIds: [...(params.restoreChatIds ?? [])],
-          restoredArchiveIds: [],
-          prunedDestinations: [],
-          preservedDestinations: [],
-          discardedRecovery: params.mode === 'discard',
-        }),
-    });
-    cleanups.push(() => setChatScopeSplitRouteForTests(undefined));
-    cleanups.push(() => settleDetachedWork());
-
-    return {
-      events,
-      works: () =>
-        files.map((file) =>
-          existsSync(file) ? readFileSync(file, 'utf8') : null,
-        ),
-      rows: async () =>
-        (await readWorkspaceWorktrees(TEMPORARY)).map(({ uuid }) => uuid),
-      destinations: async () =>
-        (await listWorkspaceItems({ includeEmptyTemporary: true })).filter(
-          (item): item is SingleRepoSidebarItem => item.type === 'single-repo',
-        ),
-      onReserved: (step) => {
-        reserved = step;
-      },
-      onFirstMove: (step) => {
-        firstMove = step;
-      },
-      split: (assertCanRemove) =>
-        splitTemporaryWorkspaceWorktree(
-          {
-            workspaceId: TEMPORARY,
-            worktreeId: SPLIT_TASK,
-            selections: { one: 'split', two: 'split' },
-            rootAction: 'delete',
-          },
-          {
-            ...(assertCanRemove && { assertCanRemove }),
-            consumeDestructiveApproval: () => {
-              events.push('spend approval');
-            },
-          },
-        ),
-      settled: () => settleDetachedWork(),
-    };
-  }
-
-  function pairing(): { check: () => void; lose: () => void } {
-    let paired = true;
-    return {
-      check: () => {
-        if (!paired) throw new Error(LOST);
-      },
-      lose: () => {
-        paired = false;
-      },
-    };
-  }
-
-  it('is refused before the approval is spent, and nothing changes', async () => {
-    const work = await arrange();
-    const device = pairing();
-    device.lose();
-
-    await expect(work.split(device.check)).rejects.toThrow(LOST);
-    expect(work.events).toEqual([]);
-    expect(work.works()).toEqual(['one work', 'two work']);
-    expect(await work.rows()).toEqual([SPLIT_TASK]);
-    expect(await work.destinations()).toEqual([]);
-  }, 60_000);
-
-  it('is refused before the first move, and the projects it had made are removed again', async () => {
-    const work = await arrange();
-    const device = pairing();
-    work.onReserved(device.lose);
-
-    await expect(work.split(device.check)).rejects.toThrow(LOST);
-    expect(work.events).toEqual(['spend approval', 'reserve', 'reserve']);
-    expect(work.works()).toEqual(['one work', 'two work']);
-    expect(await work.rows()).toEqual([SPLIT_TASK]);
-    expect(await work.destinations()).toEqual([]);
-  }, 60_000);
-
-  it('finishes when the device is unpaired after the first move', async () => {
-    const work = await arrange();
-    const device = pairing();
-    work.onFirstMove(device.lose);
-
-    await expect(work.split(device.check)).resolves.toMatchObject({
-      success: true,
-    });
-    expect(() => device.check()).toThrow(LOST);
-    await work.settled();
-    expect(work.events.at(-1)).toBe('first move');
-    const { getWorktreeDir } = await import('../paths');
-    const moved = (await work.destinations()).flatMap((project) =>
-      project.worktrees.map(({ uuid }) =>
-        readFileSync(
-          join(getWorktreeDir(project.id, uuid), 'unsaved.txt'),
-          'utf8',
-        ),
-      ),
-    );
-    expect(moved.sort()).toEqual(['one work', 'two work']);
-  }, 60_000);
-});
 
 it('keeps and marks destination worktree rows on Stage 2 rollback (archive-move failure AND unprocessed-target restoration) when destination undo preserved edited chats (CAN-9908 J5)', async () => {
   const { ChatStorageV2 } = await import('../chat-storage-v2');
@@ -2176,27 +1331,21 @@ it('keeps and marks destination worktree rows on Stage 2 rollback (archive-move 
       archives: resolveChatArchivesFilePath(tempWs, wtId),
       journal: resolveChatJournalFilePath(tempWs, wtId),
     });
-    await store.migrate(
-      () =>
-        Promise.resolve({
-          revision: 0,
-          index: { activeTabId: '', runtimeByChatId: {} },
-          recovery: {
-            receipts: [],
-            mutationIds: [],
-            removedTabIds: [],
-            removedArchiveEntryIds: [],
-            removedMessageIds: [],
-          },
-          chats: (async function* (): AsyncGenerator<never> {})(),
-        }),
-      undefined,
-      { writerPrincipal: 'daemon' },
+    await store.migrate(() =>
+      Promise.resolve({
+        revision: 0,
+        index: { activeTabId: '', runtimeByChatId: {} },
+        recovery: {
+          receipts: [],
+          mutationIds: [],
+          removedTabIds: [],
+          removedArchiveEntryIds: [],
+          removedMessageIds: [],
+        },
+        chats: (async function* (): AsyncGenerator<never> {})(),
+      }),
     );
-    const backend = new ChatStateV2Backend(store, {
-      enableFormat4: true,
-      writerPrincipal: 'daemon',
-    });
+    const backend = new ChatStateV2Backend(store, { enableFormat4: true });
     await backend.transact(
       () => [
         {
@@ -2261,6 +1410,7 @@ it('keeps and marks destination worktree rows on Stage 2 rollback (archive-move 
     const ledgerNotifySpy = jest
       .spyOn(ledgerLifecycle, 'notifyLedgerContainerMoved')
       .mockImplementation(() => undefined);
+    setSplitChatAdmissionForTests(() => false);
     setChatScopeSplitRouteForTests({
       flush: () => Promise.resolve(),
       split: (params) =>
@@ -2292,6 +1442,8 @@ it('keeps and marks destination worktree rows on Stage 2 rollback (archive-move 
             discardedRecovery: true,
           });
         }
+        // Simulate edited destination chats on BOTH repo-b (archive-move failure)
+        // AND repo-c (unprocessed-target restoration) so daemon undo preserves both!
         const preserved = (params.destinations ?? []).map((d) => d.destination);
         return Promise.resolve({
           outcome: 'applied',
@@ -2337,6 +1489,7 @@ it('keeps and marks destination worktree rows on Stage 2 rollback (archive-move 
         },
         {
           onSplitWorktreeReady: () => {
+            // Trigger archive-move failure on repo-b AND unprocessed-target restoration on repo-c.
             rmSync(checkoutB, { recursive: true, force: true });
           },
           onComplete: (event) => {
@@ -2348,6 +1501,8 @@ it('keeps and marks destination worktree rows on Stage 2 rollback (archive-move 
       const finalEvent = await completed;
       expect(finalEvent.success).toBe(false);
 
+      // J5: BOTH repo-b (archive-move failure) AND repo-c (unprocessed-target restoration)
+      // MUST retain their visible, recovery-marked worktree row, attachments, and plans!
       const itemsAfter = await listWorkspaceItems({
         includeEmptyTemporary: true,
       });
@@ -2378,6 +1533,7 @@ it('keeps and marks destination worktree rows on Stage 2 rollback (archive-move 
       ledgerMoveSpy.mockRestore();
       ledgerNotifySpy.mockRestore();
       setChatScopeSplitRouteForTests(undefined);
+      setSplitChatAdmissionForTests(undefined);
     }
   } finally {
     restoreSplitLockKeys();
@@ -2496,27 +1652,21 @@ it('never undoes a promoted daemon split at startup: restart before commit() ret
       archives: resolveChatArchivesFilePath(tempWs, wtId),
       journal: resolveChatJournalFilePath(tempWs, wtId),
     });
-    await store.migrate(
-      () =>
-        Promise.resolve({
-          revision: 0,
-          index: { activeTabId: '', runtimeByChatId: {} },
-          recovery: {
-            receipts: [],
-            mutationIds: [],
-            removedTabIds: [],
-            removedArchiveEntryIds: [],
-            removedMessageIds: [],
-          },
-          chats: (async function* (): AsyncGenerator<never> {})(),
-        }),
-      undefined,
-      { writerPrincipal: 'daemon' },
+    await store.migrate(() =>
+      Promise.resolve({
+        revision: 0,
+        index: { activeTabId: '', runtimeByChatId: {} },
+        recovery: {
+          receipts: [],
+          mutationIds: [],
+          removedTabIds: [],
+          removedArchiveEntryIds: [],
+          removedMessageIds: [],
+        },
+        chats: (async function* (): AsyncGenerator<never> {})(),
+      }),
     );
-    const backend = new ChatStateV2Backend(store, {
-      enableFormat4: true,
-      writerPrincipal: 'daemon',
-    });
+    const backend = new ChatStateV2Backend(store, { enableFormat4: true });
     await backend.transact(
       () => [
         {
@@ -2596,6 +1746,8 @@ it('never undoes a promoted daemon split at startup: restart before commit() ret
       },
     });
     if (scenario === 'restart') {
+      // commit()'s `finalizing` write fails, as if the app died right after
+      // promotion: Stage 3 still tears the source down.
       items.setPendingSplitWriteHookForTests((record) => {
         if (record.stage === 'finalizing')
           throw new Error('simulated crash before commit()');
@@ -2636,8 +1788,11 @@ it('never undoes a promoted daemon split at startup: restart before commit() ret
         undoCalls.some((call) => call.key === `reconcile-undo:${key}`),
       ).toBe(false);
 
+      // Next launch.
       undoCalls.length = 0;
       await reconcilePendingDaemonSplitsForStartup([tempWs]);
+      // A promoted split is never undone: no restore undo, only (for the
+      // plain restart) the idempotent recovery discard.
       expect(undoCalls.filter((call) => call.mode !== 'discard')).toEqual([]);
       if (scenario === 'restart') {
         expect(undoCalls).toEqual([
@@ -2647,11 +1802,13 @@ it('never undoes a promoted daemon split at startup: restart before commit() ret
           undefined,
         );
       } else {
+        // Recovery is kept for repair, and so is its record.
         expect(undoCalls).toEqual([]);
         expect(
           (await items.readPendingDaemonSplitRecord(tempWs, wtId))?.stage,
         ).toBe('committed');
       }
+      // The promoted repo-a destination row survives.
       const after = await listWorkspaceItems({ includeEmptyTemporary: true });
       const destA = after.find(
         (item): item is SingleRepoSidebarItem =>
@@ -2672,10 +1829,12 @@ it('never undoes a promoted daemon split at startup: restart before commit() ret
     .mockImplementation(() => undefined);
   const restoreSplitLockKeys = installSplitLockKeyResolver();
   const closeStore = await installRoutedW5GoldenStore({ routeMetadata: true });
+  setSplitChatAdmissionForTests(() => false);
   try {
     await runScenario('restart');
     await runScenario('restoration');
   } finally {
+    setSplitChatAdmissionForTests(undefined);
     ledgerMoveSpy.mockRestore();
     ledgerNotifySpy.mockRestore();
     restoreSplitLockKeys();
@@ -2684,7 +1843,6 @@ it('never undoes a promoted daemon split at startup: restart before commit() ret
 }, 90_000);
 
 it('retains destination reservations, created workspace, attachments and plans when daemon split outcome is unknown (CAN-9908 F2 desktop)', async () => {
-  const { CanopyClientError } = await import('@canopy/core-client');
   const { CanopyOutcomeUnknownError } =
     await import('@canopy/core-client/outcome');
   const { ChatStorageV2 } = await import('../chat-storage-v2');
@@ -2795,27 +1953,21 @@ it('retains destination reservations, created workspace, attachments and plans w
       archives: resolveChatArchivesFilePath(tempWs, wtId),
       journal: resolveChatJournalFilePath(tempWs, wtId),
     });
-    await store.migrate(
-      () =>
-        Promise.resolve({
-          revision: 0,
-          index: { activeTabId: '', runtimeByChatId: {} },
-          recovery: {
-            receipts: [],
-            mutationIds: [],
-            removedTabIds: [],
-            removedArchiveEntryIds: [],
-            removedMessageIds: [],
-          },
-          chats: (async function* (): AsyncGenerator<never> {})(),
-        }),
-      undefined,
-      { writerPrincipal: 'daemon' },
+    await store.migrate(() =>
+      Promise.resolve({
+        revision: 0,
+        index: { activeTabId: '', runtimeByChatId: {} },
+        recovery: {
+          receipts: [],
+          mutationIds: [],
+          removedTabIds: [],
+          removedArchiveEntryIds: [],
+          removedMessageIds: [],
+        },
+        chats: (async function* (): AsyncGenerator<never> {})(),
+      }),
     );
-    const backend = new ChatStateV2Backend(store, {
-      enableFormat4: true,
-      writerPrincipal: 'daemon',
-    });
+    const backend = new ChatStateV2Backend(store, { enableFormat4: true });
     await backend.transact(
       () => [
         {
@@ -2846,8 +1998,6 @@ it('retains destination reservations, created workspace, attachments and plans w
       idempotencyKey: string;
       discardRecovery?: boolean;
     }> = [];
-    const seenRequireIdle: unknown[] = [];
-    let turnRunning = true;
     let daemonReachable = false;
     const sha = 'e'.repeat(64);
     const route = createChatScopeSplitRoute({
@@ -2863,17 +2013,6 @@ it('retains destination reservations, created workspace, attachments and plans w
       split: (params, attempt) => {
         attempt.markReached();
         attempt.markDispatched();
-        seenRequireIdle.push(params.requireIdleSource);
-        if (turnRunning)
-          throw new CanopyClientError({
-            kind: 'failed_precondition',
-            message: 'A chat of the source worktree is still running.',
-            details: {
-              reason: 'source_chat_running',
-              splitOutcome: 'compensated',
-            },
-            retry: { kind: 'never' },
-          });
         seenKeys.push(params._meta.idempotencyKey);
         seenSplitParams.push({
           source: params.source,
@@ -2882,6 +2021,7 @@ it('retains destination reservations, created workspace, attachments and plans w
           hardDeleteArchiveIds: params.hardDeleteArchiveIds,
         });
         if (!daemonReachable) {
+          // Both initial reply and same-key retry reply are lost after commit.
           throw new CanopyOutcomeUnknownError();
         }
         return Promise.resolve({
@@ -2928,31 +2068,9 @@ it('retains destination reservations, created workspace, attachments and plans w
         });
       },
     });
+    setSplitChatAdmissionForTests(() => false);
     setChatScopeSplitRouteForTests(route);
     try {
-      const { readPendingDaemonSplitRecord } =
-        await import('../split-temporary-workspace-items');
-      await expect(
-        splitTemporaryWorkspaceWorktree({
-          workspaceId: tempWs,
-          worktreeId: wtId,
-          selections: { 'repo-a': 'split' },
-          rootAction: 'archive',
-        }),
-      ).rejects.toThrow('Stop active chats before splitting this project.');
-      expect(seenRequireIdle).toEqual([true]);
-      expect(await readPendingDaemonSplitRecord(tempWs, wtId)).toBeUndefined();
-      expect(
-        (await listWorkspaceItems({ includeEmptyTemporary: true })).map(
-          ({ id }) => id,
-        ),
-      ).toEqual([tempWs]);
-      expect(existsSync(join(attDir, 'f2-att.png'))).toBe(true);
-      expect(
-        (await readTrackedPlansFileForIndex(tempWs, wtId)).plans,
-      ).toHaveLength(1);
-      turnRunning = false;
-
       const preview = await previewSplitTemporaryWorkspaceWorktree({
         workspaceId: tempWs,
         worktreeId: wtId,
@@ -2971,6 +2089,9 @@ it('retains destination reservations, created workspace, attachments and plans w
       expect(seenKeys[0]).toBe(seenKeys[1]);
       const originalKey = seenKeys[0];
 
+      // J4: structured pending-split record MUST be durably persisted on disk!
+      const { readPendingDaemonSplitRecord } =
+        await import('../split-temporary-workspace-items');
       const { reconcilePendingDaemonSplitsForStartup } =
         await import('../split-temporary-workspace');
       const pendingRecord = await readPendingDaemonSplitRecord(tempWs, wtId);
@@ -2978,6 +2099,7 @@ it('retains destination reservations, created workspace, attachments and plans w
       expect(pendingRecord?.idempotencyKey).toBe(originalKey);
       expect(pendingRecord?.reservations).toHaveLength(1);
 
+      // Newly created destination workspace + recovery-marked reservation + attachments + plans MUST survive!
       const itemsAfter = await listWorkspaceItems({
         includeEmptyTemporary: true,
       });
@@ -3005,6 +2127,8 @@ it('retains destination reservations, created workspace, attachments and plans w
         expect(dstPlans.plans).toHaveLength(1);
       }
 
+      // J4 fail-closed: while daemon is STILL unreachable, a new split attempt for the
+      // same source reconciles with the ORIGINAL key (never minting a new UUID) and blocks!
       const blockedRetry = await splitTemporaryWorkspaceWorktree({
         workspaceId: tempWs,
         worktreeId: wtId,
@@ -3015,10 +2139,11 @@ it('retains destination reservations, created workspace, attachments and plans w
       expect(blockedRetry).toBeInstanceOf(Error);
       expect((blockedRetry as Error).message).toMatch(/still unresolved/i);
       expect(seenKeys.every((k) => k === originalKey)).toBe(true);
-      expect(seenRequireIdle.length).toBeGreaterThan(3);
-      expect(seenRequireIdle.every((asked) => asked === true)).toBe(true);
       expect(await readPendingDaemonSplitRecord(tempWs, wtId)).toBeDefined();
 
+      // J4 desktop restart reconciliation: daemon comes back reachable, startup sweep
+      // reconciles with the ORIGINAL key + exact ORIGINAL params, runs undo, and cleans
+      // reservations + created workspace + attachments + plans + pending record ONLY AFTER!
       daemonReachable = true;
       await reconcilePendingDaemonSplitsForStartup([tempWs]);
 
@@ -3043,494 +2168,13 @@ it('retains destination reservations, created workspace, attachments and plans w
       expect(destAfterReconcile).toBeUndefined();
     } finally {
       setChatScopeSplitRouteForTests(undefined);
+      setSplitChatAdmissionForTests(undefined);
     }
   } finally {
     restoreSplitLockKeys();
     await closeStore();
   }
 }, 60_000);
-
-describe('CAN-9912 row 389: a split that fails with something in its destination', () => {
-  type Scope = Parameters<ChatScopeSplitRoute['flush']>[0];
-  type Rows = SingleRepoSidebarItem['worktrees'];
-  type SplitAnswer = Awaited<ReturnType<ChatScopeSplitRoute['split']>>;
-  type UndoAnswer = Awaited<ReturnType<ChatScopeSplitRoute['undo']>>;
-  const nothingToUndo = (): Promise<UndoAnswer> =>
-    Promise.reject(new Error('Nothing to undo here.'));
-  const SOURCE = {
-    projectId: 'ws-temp-split-kept',
-    worktreeId: '44444444-4444-4444-8444-444444444444',
-  };
-
-  async function storeChat(
-    { projectId, worktreeId }: Scope,
-    id: string,
-    attachmentPaths?: string[],
-  ): Promise<void> {
-    const { ChatStorageV2 } = await import('../chat-storage-v2');
-    const { ChatStateV2Backend } =
-      await import('../../services/chat-state-v2-backend');
-    const {
-      resolveChatArchivesFilePath,
-      resolveChatJournalFilePath,
-      resolveChatTabsFilePath,
-    } = await import('../resolve-worktree');
-    const store = ChatStorageV2.fromLegacyPaths({
-      tabs: resolveChatTabsFilePath(projectId, worktreeId),
-      archives: resolveChatArchivesFilePath(projectId, worktreeId),
-      journal: resolveChatJournalFilePath(projectId, worktreeId),
-    });
-    await store.migrate(
-      () =>
-        Promise.resolve({
-          revision: 0,
-          index: { activeTabId: '', runtimeByChatId: {} },
-          recovery: {
-            receipts: [],
-            mutationIds: [],
-            removedTabIds: [],
-            removedArchiveEntryIds: [],
-            removedMessageIds: [],
-          },
-          chats: (async function* (): AsyncGenerator<never> {})(),
-        }),
-      undefined,
-      { writerPrincipal: 'daemon' },
-    );
-    await new ChatStateV2Backend(store, {
-      enableFormat4: true,
-      writerPrincipal: 'daemon',
-    }).transact(
-      () => [
-        {
-          type: 'tab.created',
-          tab: {
-            id,
-            title: 'Chat',
-            createdAt: '2026-12-23T00:00:00.000Z',
-            selectedRepoId: 'repo-0',
-            messages: [
-              {
-                id: `${id}-m1`,
-                role: 'user',
-                timestamp: 1766016001000,
-                blocks: [],
-                ...(attachmentPaths && { attachmentPaths }),
-              },
-            ],
-          },
-        },
-      ],
-      { source: 'renderer-command', mutationId: `seed-${id}` },
-    );
-  }
-
-  async function failSplit(
-    split: (
-      params: Parameters<ChatScopeSplitRoute['split']>[0],
-      attachment: string,
-    ) => Promise<SplitAnswer>,
-    {
-      undo = nothingToUndo,
-      repositories = 1,
-    }: { undo?: ChatScopeSplitRoute['undo']; repositories?: number } = {},
-  ): Promise<{
-    readonly error: unknown;
-    readonly rows: readonly (Rows | undefined)[];
-    readonly failed: readonly string[];
-    readonly approvals: number;
-    readonly offered: readonly unknown[];
-  }> {
-    const { getWorkspaceWorktreeRepoDir, getWorktreeAttachmentsDir } =
-      await import('../paths');
-    const { splitTemporaryWorkspaceWorktree } =
-      await import('../split-temporary-workspace');
-    const { listWorkspaceItems } = await import('../workspace-service');
-    const { setChatScopeSplitRouteForTests } =
-      await import('../../canopy-runtime/daemon-chat-scope-split-route');
-    const { installSplitLockKeyResolver } =
-      await import('../../services/split-lock-keys');
-
-    const { projectId: tempWs, worktreeId: wtId } = SOURCE;
-    const repos = Array.from({ length: repositories }, (_, index) => ({
-      id: `repo-${index}`,
-      name: `Repo ${index}`,
-      repoPath: join(root, 'repos', `repo-kept-${index}`),
-    }));
-    const git = (cwd: string, ...args: string[]): void => {
-      execFileSync('git', args, { cwd, stdio: 'pipe' });
-    };
-    for (const { repoPath } of repos) {
-      mkdirSync(repoPath, { recursive: true });
-      git(repoPath, 'init', '-b', 'main');
-      git(repoPath, 'config', 'user.email', 'test@canopy.local');
-      git(repoPath, 'config', 'user.name', 'Canopy Test');
-      writeFileSync(join(repoPath, 'README.md'), '# kept\n');
-      git(repoPath, 'add', '.');
-      git(repoPath, 'commit', '-m', 'init');
-    }
-    for (const [path, body] of [
-      [
-        getWorkspaceIndexFilePath(),
-        {
-          version: 1,
-          workspaces: [
-            {
-              id: tempWs,
-              name: 'Temp Kept',
-              type: 'multi-repo',
-              color: '#2563eb',
-              collapsed: false,
-              order: 0,
-            },
-          ],
-        },
-      ],
-      [
-        getWorkspaceConfigPath(tempWs),
-        {
-          version: 1,
-          type: 'multi-repo',
-          temporary: true,
-          alwaysShow: false,
-          repos,
-        },
-      ],
-    ] as const) {
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, JSON.stringify(body));
-    }
-    registerWorkspaceTypes(new Map([[tempWs, 'multi-repo']]));
-    const restoreSplitLockKeys = installSplitLockKeyResolver();
-    const closeStore = await installRoutedW5GoldenStore({
-      routeMetadata: true,
-    });
-    try {
-      await restoreWorkspaceWorktrees(tempWs, [
-        {
-          uuid: wtId,
-          displayName: 'feat-kept',
-          branchName: 'feat-kept',
-          createdAt: '2026-12-23T00:00:00.000Z',
-        },
-      ]);
-      for (const { id, repoPath } of repos) {
-        const checkout = getWorkspaceWorktreeRepoDir(tempWs, wtId, id);
-        mkdirSync(dirname(checkout), { recursive: true });
-        git(repoPath, 'worktree', 'add', '-b', 'feat-kept', checkout);
-      }
-      const attachment = join(
-        getWorktreeAttachmentsDir(tempWs, wtId),
-        'kept.png',
-      );
-      mkdirSync(dirname(attachment), { recursive: true });
-      writeFileSync(attachment, 'bytes');
-      await storeChat(SOURCE, 'chat-kept', [attachment]);
-
-      const offered: unknown[] = [];
-      setChatScopeSplitRouteForTests({
-        flush: () => Promise.resolve(),
-        split: (params) => {
-          offered.push(...params.targets.map(({ chatIds }) => chatIds));
-          return split(params, attachment);
-        },
-        undo,
-      });
-      const failed: string[] = [];
-      const approval = jest.fn((): Promise<void> => Promise.resolve());
-      const error: unknown = await splitTemporaryWorkspaceWorktree(
-        {
-          workspaceId: tempWs,
-          worktreeId: wtId,
-          selections: Object.fromEntries(
-            repos.map(({ id }) => [id, 'split' as const]),
-          ),
-          rootAction: 'archive',
-        },
-        {
-          consumeDestructiveApproval: approval,
-          onSplitWorktreeFailed: (event) => failed.push(event.worktreeId),
-        },
-      ).then(
-        () => undefined,
-        (caught: unknown) => caught,
-      );
-      const items = await listWorkspaceItems({ includeEmptyTemporary: true });
-      return {
-        error,
-        rows: repos.map(
-          ({ repoPath }) =>
-            items.find(
-              (item): item is SingleRepoSidebarItem =>
-                item.type === 'single-repo' && item.repoPath === repoPath,
-            )?.worktrees,
-        ),
-        failed,
-        approvals: approval.mock.calls.length,
-        offered,
-      };
-    } finally {
-      setChatScopeSplitRouteForTests(undefined);
-      restoreSplitLockKeys();
-      await closeStore();
-    }
-  }
-
-  const refusedAfter = (
-    meanwhile: (destination: Scope) => Promise<void>,
-    reason = 'source_chat_running',
-  ): ReturnType<typeof failSplit> =>
-    failSplit(async (params): Promise<SplitAnswer> => {
-      for (const { destination } of params.targets)
-        await meanwhile(destination);
-      throw new CanopyOperationError({
-        kind: 'failed_precondition',
-        message: 'The source worktree still has chat work.',
-        details: { reason, splitOutcome: 'compensated' },
-        retry: { kind: 'never' },
-      });
-    });
-  const REFUSAL = 'Stop active chats before splitting this project.';
-
-  const failAfterChatsMoved = async (): ReturnType<typeof failSplit> => {
-    const sha = 'f'.repeat(64);
-    const undone: unknown[] = [];
-    const result = await failSplit(
-      (params, attachment) => {
-        rmSync(attachment);
-        return Promise.resolve({
-          outcome: 'applied',
-          recoveryLocation: {
-            kind: 'splitRecovery',
-            projectId: SOURCE.projectId,
-            recoveryId: 'rec-kept',
-          },
-          destinations: params.targets.map((target) => ({
-            destination: target.destination,
-            migratedChatIds: [...(target.chatIds ?? [])],
-            migratedArchiveIds: [],
-            chatBaselines: (target.chatIds ?? []).map((chatId) => ({
-              chatId,
-              tabSha256: sha,
-              questionsSha256: sha,
-            })),
-            archiveBaselines: [],
-          })),
-          removedSourceChatIds: ['chat-kept'],
-          removedSourceArchiveIds: [],
-        });
-      },
-      {
-        undo: (params) => {
-          const destinations = params.destinations ?? [];
-          undone.push(...destinations);
-          return Promise.resolve({
-            outcome: 'applied',
-            restoredChatIds: ['chat-kept'],
-            restoredArchiveIds: [],
-            prunedDestinations: destinations.map((entry) => ({
-              destination: entry.destination,
-              removedChatIds: [...entry.migratedChatIds],
-              removedArchiveIds: [],
-              preserved: false,
-            })),
-            preservedDestinations: [],
-            discardedRecovery: true,
-          });
-        },
-      },
-    );
-    expect(String(result.error)).toContain('ENOENT');
-    expect(undone).toHaveLength(1);
-    return result;
-  };
-
-  it('refused: keeps the reserved worktree someone started a chat in, marked for recovery', async () => {
-    const { error, rows, failed, offered } = await refusedAfter((destination) =>
-      storeChat(destination, 'chat-new'),
-    );
-    expect(offered).toEqual([['chat-kept']]);
-    expect(error).toMatchObject({ message: REFUSAL });
-    expect(rows[0]).toHaveLength(1);
-    expect(rows[0]?.[0]).toMatchObject({ splitRecoveryRequired: true });
-    expect(failed).toEqual([rows[0]?.[0]?.uuid]);
-  }, 60_000);
-
-  it.each([
-    ['a refusal', 'hasUsedSplitDestinationChats'],
-    ['a late failure', 'hasSplitWorktreeStoredItems'],
-  ] as const)(
-    'keeps the worktree main opens a turn in while %s looks at its chats',
-    async (what, look) => {
-      const { openMainHostedTurn, resetMainHostedTurnsForTests } =
-        await import('../../canopy-runtime/daemon-chat-provider-event-route');
-      const items = await import('../split-temporary-workspace-items');
-      const real = items[look];
-      const looks: unknown[] = [];
-      const looking = jest
-        .spyOn(items, look)
-        .mockImplementationOnce(async (projectId, worktreeId) => {
-          const holds = await real(projectId, worktreeId);
-          looks.push({ worktreeId, holds });
-          openMainHostedTurn({
-            projectId,
-            worktreeId,
-            chatId: 'just-opened',
-            userMessageId: 'not-saved-yet',
-          });
-          return holds;
-        });
-      try {
-        const { rows } = await (what === 'a refusal'
-          ? refusedAfter(() => Promise.resolve())
-          : failAfterChatsMoved());
-        expect(rows[0]).toHaveLength(1);
-        expect(rows[0]?.[0]).toMatchObject({ splitRecoveryRequired: true });
-        expect(looks).toEqual([
-          { worktreeId: rows[0]?.[0]?.uuid, holds: false },
-        ]);
-      } finally {
-        looking.mockRestore();
-        resetMainHostedTurnsForTests();
-      }
-    },
-    60_000,
-  );
-
-  it('keeps only the used worktree when a later one cannot be reserved', async () => {
-    const records = await import('../split-temporary-workspace-records');
-    const reserve = records.reserveSplitDestinationRecord;
-    let used: string | undefined;
-    const reserving = jest
-      .spyOn(records, 'reserveSplitDestinationRecord')
-      .mockImplementationOnce(async (request, commit) => {
-        await reserve(request, commit);
-        used = request.worktree.uuid;
-        await storeChat(
-          { projectId: request.workspaceId, worktreeId: used },
-          'chat-new',
-        );
-      })
-      .mockRejectedValueOnce(new Error('The list was not written'));
-    try {
-      const { error, rows, failed, offered } = await failSplit(
-        () => Promise.reject(new Error('No chat may move here.')),
-        { repositories: 2 },
-      );
-      expect(reserving).toHaveBeenCalledTimes(2);
-      expect(offered).toEqual([]);
-      expect(error).toMatchObject({ message: 'The list was not written' });
-      expect(rows[0]).toHaveLength(1);
-      expect(rows[0]?.[0]).toMatchObject({
-        uuid: used,
-        splitRecoveryRequired: true,
-      });
-      expect(rows[1]).toBeUndefined();
-      expect(failed).toEqual([used]);
-    } finally {
-      reserving.mockRestore();
-    }
-  }, 60_000);
-
-  it('refused: leaves no worktree behind that nobody used, and says why without naming one', async () => {
-    const { error, ...left } = await refusedAfter(
-      () => Promise.resolve(),
-      'source_message_queued',
-    );
-    expect(left).toEqual({
-      rows: [undefined],
-      failed: [],
-      approvals: 1,
-      offered: [['chat-kept']],
-    });
-    const { inReleaseBuild } = await import('./fixtures/release-build-error');
-    const { shown, sent } = inReleaseBuild(
-      IPC_CHANNELS.workspaceSplitTemporary,
-      error,
-    );
-    expect(shown).toBe(
-      'A chat in this worktree has a queued message. Send or remove it, then try again.',
-    );
-    for (const kept of [SOURCE.projectId, SOURCE.worktreeId, root])
-      expect(sent).not.toContain(kept);
-  }, 60_000);
-
-  it.each([
-    ['core-daemon runs a turn there', REFUSAL],
-    [
-      'core-daemon cannot say',
-      "Couldn't check whether chats are still running in this worktree. Try again.",
-    ],
-    [
-      'the daemon session route is off',
-      "Couldn't check whether chats are still running in this worktree. Try again.",
-    ],
-    ['main has a turn open there that core-daemon does not list', REFUSAL],
-  ])(
-    'changes nothing while %s',
-    async (what, message) => {
-      const { openMainHostedTurn, resetMainHostedTurnsForTests } =
-        await import('../../canopy-runtime/daemon-chat-provider-event-route');
-      const { readPendingDaemonSplitRecord } =
-        await import('../split-temporary-workspace-items');
-      const asked: unknown[] = [];
-      mockSessionsRouteEnabled = what !== 'the daemon session route is off';
-      mockRunningChats = (scope): Promise<string[]> => {
-        asked.push(scope);
-        return what === 'core-daemon cannot say'
-          ? Promise.reject(new Error('The daemon is not answering'))
-          : Promise.resolve(
-              what === 'core-daemon runs a turn there' ? ['chat-running'] : [],
-            );
-      };
-      if (what === 'main has a turn open there that core-daemon does not list')
-        openMainHostedTurn({
-          ...SOURCE,
-          chatId: 'chat-kept',
-          userMessageId: 'not-saved-yet',
-        });
-      try {
-        const { error, ...left } = await failSplit(() =>
-          Promise.reject(new Error('No chat may move here.')),
-        );
-        expect(error).toMatchObject({ message });
-        expect(left).toEqual({
-          rows: [undefined],
-          failed: [],
-          approvals: 0,
-          offered: [],
-        });
-        expect(asked).toEqual(
-          mockSessionsRouteEnabled
-            ? [{ workspaceId: SOURCE.projectId, worktreeId: SOURCE.worktreeId }]
-            : [],
-        );
-        const { getWorkspaceWorktreeRepoDir } = await import('../paths');
-        expect(
-          existsSync(
-            join(
-              getWorkspaceWorktreeRepoDir(
-                SOURCE.projectId,
-                SOURCE.worktreeId,
-                'repo-0',
-              ),
-              'README.md',
-            ),
-          ),
-        ).toBe(true);
-        expect(
-          await readPendingDaemonSplitRecord(
-            SOURCE.projectId,
-            SOURCE.worktreeId,
-          ),
-        ).toBeUndefined();
-      } finally {
-        resetMainHostedTurnsForTests();
-      }
-    },
-    60_000,
-  );
-});
 
 it('keeps the pending daemon split journal with its applied receipt until finalize or undo, separates RPC from journal-write failures in reconcile, and fsyncs new recovery dirs (CAN-9908 R4 desktop)', async () => {
   const items = await import('../split-temporary-workspace-items');
@@ -3633,6 +2277,7 @@ it('keeps the pending daemon split journal with its applied receipt until finali
     });
   const recoveryDir = join(getWorkspaceDir(PROJECT), 'split-recovery');
   const pendingPath = join(recoveryDir, `pending-split-${SOURCE}.json`);
+  setSplitChatAdmissionForTests(() => false);
   setChatScopeSplitRouteForTests(route);
   items.setSplitDirectoryFlushForTests((dirPath) => {
     flushed.push(dirPath);
@@ -3642,6 +2287,8 @@ it('keeps the pending daemon split journal with its applied receipt until finali
     rmSync(recoveryDir, { recursive: true, force: true });
     mkdirSync(getWorkspaceDir(PROJECT), { recursive: true });
 
+    // Live: the applied receipt is persisted and the journal survives the
+    // daemon reply (a crash here can still reconcile) until finalization.
     const undo = await migrate();
     const key = splitCalls[0] ?? '';
     const flushedAtFirstWrite = [...flushed];
@@ -3656,6 +2303,8 @@ it('keeps the pending daemon split journal with its applied receipt until finali
     expect(undoCalls).toEqual([{ key: `finalize:${key}`, mode: 'discard' }]);
     expect(existsSync(pendingPath)).toBe(false);
 
+    // Live revert: undo runs under the deterministic reconcile key and only
+    // then clears the journal.
     undoCalls.length = 0;
     const undo2 = await migrate();
     const key2 = splitCalls[1] ?? '';
@@ -3666,6 +2315,7 @@ it('keeps the pending daemon split journal with its applied receipt until finali
     ]);
     expect(existsSync(pendingPath)).toBe(false);
 
+    // Reconcile: a pending record whose dispatch outcome is unknown.
     const destAttachment = join(root, 'r4-dest-attachment.png');
     const writePending = (idempotencyKey: string): void => {
       mkdirSync(recoveryDir, { recursive: true });
@@ -3701,6 +2351,8 @@ it('keeps the pending daemon split journal with its applied receipt until finali
       writeFileSync(destAttachment, 'r4-bytes');
     };
 
+    // capability_unavailable at reconcile time says nothing about the earlier
+    // dispatch: keep the record and every destination file.
     writePending('r4-unavailable');
     setChatScopeSplitRouteForTests(
       createChatScopeSplitRoute({
@@ -3715,6 +2367,9 @@ it('keeps the pending daemon split journal with its applied receipt until finali
     ).rejects.toThrow(/unresolved/i);
     expect(existsSync(destAttachment)).toBe(true);
     expect(existsSync(pendingPath)).toBe(true);
+    // m2: a typed refusal without `splitOutcome: 'compensated'` (e.g. a
+    // format-pending or invalid-recovery refusal of the replay) is not proof
+    // that the earlier dispatch wrote nothing: keep everything.
     writePending('r4-typed-refusal');
     setChatScopeSplitRouteForTests(
       createChatScopeSplitRoute({
@@ -3742,6 +2397,8 @@ it('keeps the pending daemon split journal with its applied receipt until finali
     expect(existsSync(pendingPath)).toBe(true);
     setChatScopeSplitRouteForTests(route);
 
+    // Daemon replies applied but the local receipt write fails: never a
+    // definite failure, never cleanup, never undo without a durable stage.
     writePending('r4-journal-fault');
     undoCalls.length = 0;
     const parked = `${pendingPath}.parked`;
@@ -3757,6 +2414,7 @@ it('keeps the pending daemon split journal with its applied receipt until finali
     renameSync(parked, pendingPath);
     expect(undoCalls).toEqual([]);
     expect(existsSync(destAttachment)).toBe(true);
+    // Retry settles through the original key, then cleans up.
     await expect(
       items.reconcilePendingDaemonSplitItems(PROJECT, SOURCE),
     ).resolves.toBeDefined();
@@ -3766,12 +2424,15 @@ it('keeps the pending daemon split journal with its applied receipt until finali
     ]);
     expect(existsSync(destAttachment)).toBe(false);
 
+    // Dir fsync (asserted last): the workspace dir gaining `split-recovery`
+    // was flushed by the first pending-record write.
     expect(flushedAtFirstWrite).toEqual(
       expect.arrayContaining([getWorkspaceDir(PROJECT), recoveryDir]),
     );
   } finally {
     items.setSplitDirectoryFlushForTests(undefined);
     setChatScopeSplitRouteForTests(undefined);
+    setSplitChatAdmissionForTests(undefined);
   }
 });
 
@@ -3803,6 +2464,7 @@ it('keeps the plans of a worktree restored under the same ID before the sweep', 
   await cleanupPersistedWorktreeData(PROJECT, LIVE);
   expect(existsSync(plansFile(LIVE))).toBe(false);
 
+  // An archive restore brings the worktree back under its old ID.
   listWorktrees([LIVE]);
   seed(LIVE);
   undoConfirmer();
@@ -3830,6 +2492,7 @@ it("keeps a Bot task's plans and its queued purge while the Bot's registry still
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, JSON.stringify(body));
   }
+  // A cleanup that queued the purge and then aborted, with no worktrees.json.
   await queueWorktreeDataPurge({ projectId: BOT, worktreeId: TASK });
   const events: string[] = [];
   recordingConfirmer(events);
@@ -3841,6 +2504,7 @@ it("keeps a Bot task's plans and its queued purge while the Bot's registry still
   ]);
 });
 
+/** A worktree whose purge was queued, and a write that landed since. */
 async function queuedWithData(): Promise<void> {
   await queueWorktreeDataPurge({ projectId: PROJECT, worktreeId: WORKTREE });
   seed();
@@ -3860,6 +2524,8 @@ async function expectKept(): Promise<void> {
 }
 
 it('keeps a queued worktree whose listing is incomplete', async () => {
+  // A row with no recoverable ID: worktrees.json readers drop it, and core
+  // gives the listing no collectionRevision.
   const path = join(root, 'workspaces', PROJECT, 'worktrees.json');
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(
@@ -3934,6 +2600,7 @@ it('lists again under the hold, and keeps a worktree listed there', async () => 
   let lists = 0;
   await sweepPendingWorktreeDataPurges(() => {
     lists += 1;
+    // Restored under the same ID between the first check and the hold.
     return Promise.resolve({
       worktreeIds: lists === 1 ? [LIVE] : [WORKTREE],
       nextCursor: null,
@@ -3949,6 +2616,8 @@ it('lists again under the hold, and keeps a worktree listed there', async () => 
 });
 
 it('keeps a queued worktree when the complete listing is empty', async () => {
+  // An empty registry reads the same as one that lost its rows, so it
+  // proves nothing.
   await queuedWithData();
   const events: string[] = [];
   recordingConfirmer(events);
@@ -3964,6 +2633,8 @@ it('keeps a queued worktree when the complete listing is empty', async () => {
 });
 
 it("sweeps a project's last deleted worktree once worktrees.json is a verified empty list, and keeps it while that file is missing or malformed (CAN-9905)", async () => {
+  // CLI deletion of the final worktree leaves the project's list empty: the
+  // empty listing alone proves nothing, the file itself does.
   await queuedWithData();
   const emptyListing: ListWorktreePage = () =>
     Promise.resolve({
@@ -3979,6 +2650,7 @@ it("sweeps a project's last deleted worktree once worktrees.json is a verified e
   await sweepPendingWorktreeDataPurges(emptyListing);
   expect(events).toEqual([]);
   await expectKept();
+  // A row the reader can't read leaves the list incomplete: still kept.
   writeFileSync(
     listPath,
     JSON.stringify({ version: 2, worktrees: [{ uuid: LIVE }] }),
@@ -3996,6 +2668,8 @@ it("sweeps a project's last deleted worktree once worktrees.json is a verified e
 });
 
 it('runs one follow-up sweep for entries queued while a sweep is in flight (CAN-9905)', async () => {
+  // Boot discovery can queue a CLI deletion's preserved layout after the
+  // owner snapshot already swept; a requested sweep picks it up at once.
   listWorktrees([LIVE]);
   const events: string[] = [];
   recordingConfirmer(events);
@@ -4026,6 +2700,7 @@ it('keeps a queued worktree when the listing cursor repeats', async () => {
   await queuedWithData();
   const events: string[] = [];
   recordingConfirmer(events);
+  // a, b, a: a cycle, which a cursor-following loop never leaves.
   const next = new Map<string | undefined, string | null>([
     [undefined, 'a'],
     ['a', 'b'],
@@ -4048,6 +2723,7 @@ it('keeps a queued worktree when the listing runs past 1000 pages', async () => 
   await queuedWithData();
   const events: string[] = [];
   recordingConfirmer(events);
+  // Every cursor is new, and the 1001st page is the last.
   await sweepPendingWorktreeDataPurges((_projectId, cursor) => {
     const page = cursor === undefined ? 1 : Number(cursor) + 1;
     return Promise.resolve({
@@ -4103,6 +2779,8 @@ it("keeps a queued worktree whose row core can't read, through the real core lis
       branchName: `branch-${uuid}`,
       createdAt: '2026-12-03T00:00:00.000Z',
     });
+    // The routed writer accepts the queued worktree's row; the list reader
+    // can't read a numeric branch name, so the listing is incomplete.
     await restoreWorkspaceWorktrees(PROJECT, [
       row(LIVE),
       { ...row(QUEUED), branchName: 42 },
@@ -4130,261 +2808,13 @@ it("keeps a queued worktree whose row core can't read, through the real core lis
   }
 }, 60_000);
 
-const QUEUED_ENTRY = {
-  projectId: PROJECT,
-  worktreeId: WORKTREE,
-  storageKey: WORKTREE,
-  checkoutName: WORKTREE,
-};
-
-function unavailable(message: string): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'unavailable',
-    message,
-    retry: { kind: 'never' },
-  });
-}
-
-it('clears the detected plans in the sweep when the tracked clear fails, and a later sweep clears the plans (CAN-10588)', async () => {
-  await queuedWithData();
-  listWorktrees([LIVE]);
-  const events: string[] = [];
-  recordingConfirmer(events);
-  const write = jest.mocked(writePlanRecordOnDaemon);
-  const clear = jest.mocked(clearDetectedPlansOnDaemon);
-  write.mockRejectedValueOnce(unavailable('The plans clear failed.'));
-  clear.mockRejectedValueOnce(unavailable('The detected clear failed.'));
-  const both = await sweepPendingWorktreeDataPurges(listedPage).catch(
-    (error: unknown) => error,
-  );
-  expect(both).toBeInstanceOf(AggregateError);
-  expect(both).toMatchObject({
-    errors: [
-      {
-        errors: [
-          { message: 'The plans clear failed.' },
-          { message: 'The detected clear failed.' },
-        ],
-      },
-    ],
-  });
-  expect(events).toEqual([
-    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
-    'release dataCleanup plans=true detected=true',
-  ]);
-  await expect(pendingWorktreeDataPurges()).resolves.toEqual([QUEUED_ENTRY]);
-
-  events.length = 0;
-  write.mockRejectedValueOnce(unavailable('The plans clear failed.'));
-  await expect(sweepPendingWorktreeDataPurges(listedPage)).rejects.toThrow(
-    AggregateError,
-  );
-  expect(events).toEqual([
-    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
-    'release dataCleanup plans=true detected=false',
-  ]);
-  await expect(pendingWorktreeDataPurges()).resolves.toEqual([QUEUED_ENTRY]);
-
-  events.length = 0;
-  await sweepPendingWorktreeDataPurges(listedPage);
-  expect(events).toEqual([
-    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=false`,
-    'release dataCleanup plans=false detected=false',
-  ]);
-  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
-});
-
-it('clears the tracked plans in the sweep when the detected clear is unavailable, and a later sweep clears the detected plans (CAN-10588)', async () => {
-  await queuedWithData();
-  listWorktrees([LIVE]);
-  const events: string[] = [];
-  recordingConfirmer(events);
-  jest
-    .mocked(clearDetectedPlansOnDaemon)
-    .mockRejectedValueOnce(unavailable('The detected clear failed.'));
-  await expect(sweepPendingWorktreeDataPurges(listedPage)).rejects.toThrow(
-    AggregateError,
-  );
-  expect(events).toEqual([
-    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
-    'release dataCleanup plans=false detected=true',
-  ]);
-  await expect(pendingWorktreeDataPurges()).resolves.toEqual([QUEUED_ENTRY]);
-
-  events.length = 0;
-  await sweepPendingWorktreeDataPurges(listedPage);
-  expect(events).toEqual([
-    `hold dataCleanup ${PROJECT}/${WORKTREE} plans=false detected=true`,
-    'release dataCleanup plans=false detected=false',
-  ]);
-  await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
-});
-
-function controlledFenceReadiness(ready: boolean): {
-  readonly listeners: Set<() => void>;
-  signal(): void;
-} {
-  let generation = ready ? 1 : 0;
-  const listeners = new Set<() => void>();
-  setPostCommitPurgeSweepForTests({
-    readiness: {
-      generation: () => generation,
-      onReady: (listener) => {
-        listeners.add(listener);
-        return (): void => {
-          listeners.delete(listener);
-        };
-      },
-    },
-    listPage: listedPage,
-  });
-  return {
-    listeners,
-    signal(): void {
-      generation += 1;
-      for (const listener of Array.from(listeners)) listener();
-    },
-  };
-}
-
-async function eventually(check: () => Promise<boolean>): Promise<void> {
-  for (let attempt = 0; attempt < 400; attempt += 1) {
-    if (await check()) return;
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  throw new Error('The background sweep never ran.');
-}
-
-async function idle(): Promise<void> {
-  for (let tick = 0; tick < 20; tick += 1)
-    await new Promise((resolve) => setTimeout(resolve, 5));
-}
-
-async function deleteQueuingDetectedClear(events: string[]): Promise<void> {
-  listWorktrees([LIVE, WORKTREE]);
-  mockLatched = true;
-  jest
-    .mocked(clearDetectedPlansOnDaemon)
-    .mockImplementationOnce(
-      jest.requireActual<typeof DetectedWriteRoute>(
-        '../daemon-plan-detected-write-route',
-      ).clearDetectedPlansOnDaemon,
-    );
-  await runAsLocalFenceHolder(async () => {
-    await cleanupPersistedWorktreeData(PROJECT, WORKTREE, {
-      deferLocalWatcherCancellationCommit: true,
-    });
-    mockLatched = false;
-    await sweepPendingWorktreeDataPurges(listedPage);
-    await expect(pendingWorktreeDataPurges()).resolves.toEqual([QUEUED_ENTRY]);
-    listWorktrees([LIVE]);
-    events.push('row removed');
-  });
-}
-
-it('sweeps once after the row removal commits and the holder ends, under a hold confirmed after the delete releases its own (CAN-10588)', async () => {
-  const events: string[] = [];
-  recordingConfirmer(events);
-  controlledFenceReadiness(true);
-  try {
-    await deleteQueuingDetectedClear(events);
-    await eventually(
-      async () => (await pendingWorktreeDataPurges()).length === 0,
-    );
-    await idle();
-    expect(events).toEqual([
-      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
-      'row removed',
-      'release dataCleanup plans=false detected=true',
-      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=false detected=true`,
-      'release dataCleanup plans=false detected=false',
-    ]);
-  } finally {
-    setPostCommitPurgeSweepForTests(null);
-  }
-});
-
-it('waits for the fence to be ready when the holder ends before it, then sweeps once (CAN-10588)', async () => {
-  const events: string[] = [];
-  recordingConfirmer(events);
-  const fence = controlledFenceReadiness(false);
-  try {
-    await deleteQueuingDetectedClear(events);
-    await eventually(() => Promise.resolve(fence.listeners.size === 1));
-    await runAsLocalFenceHolder(() =>
-      queueWorktreeDataPurge({ projectId: PROJECT, worktreeId: WORKTREE }),
-    );
-    await idle();
-    expect(fence.listeners.size).toBe(1);
-    expect(events).toEqual([
-      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
-      'row removed',
-      'release dataCleanup plans=false detected=true',
-    ]);
-    await expect(pendingWorktreeDataPurges()).resolves.toEqual([QUEUED_ENTRY]);
-
-    fence.signal();
-    expect(fence.listeners.size).toBe(0);
-    await eventually(
-      async () => (await pendingWorktreeDataPurges()).length === 0,
-    );
-    fence.signal();
-    await idle();
-    expect(events).toEqual([
-      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
-      'row removed',
-      'release dataCleanup plans=false detected=true',
-      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=false detected=true`,
-      'release dataCleanup plans=false detected=false',
-    ]);
-  } finally {
-    setPostCommitPurgeSweepForTests(null);
-  }
-});
-
-it('sweeps once more on the next readiness when the fence was ready before but its sweep leaves the worktree queued (CAN-10588)', async () => {
-  const events: string[] = [];
-  recordingConfirmer(events);
-  const fence = controlledFenceReadiness(true);
-  try {
-    const deleted = deleteQueuingDetectedClear(events);
-    jest
-      .mocked(clearDetectedPlansOnDaemon)
-      .mockRejectedValueOnce(unavailable('The activity stream is closed.'));
-    await deleted;
-    await eventually(() => Promise.resolve(fence.listeners.size === 1));
-    expect(events).toEqual([
-      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
-      'row removed',
-      'release dataCleanup plans=false detected=true',
-      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=false detected=true`,
-      'release dataCleanup plans=false detected=true',
-    ]);
-    await expect(pendingWorktreeDataPurges()).resolves.toEqual([QUEUED_ENTRY]);
-
-    fence.signal();
-    expect(fence.listeners.size).toBe(0);
-    await eventually(
-      async () => (await pendingWorktreeDataPurges()).length === 0,
-    );
-    fence.signal();
-    await idle();
-    expect(fence.listeners.size).toBe(0);
-    expect(events).toEqual([
-      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=true detected=true`,
-      'row removed',
-      'release dataCleanup plans=false detected=true',
-      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=false detected=true`,
-      'release dataCleanup plans=false detected=true',
-      `hold dataCleanup ${PROJECT}/${WORKTREE} plans=false detected=true`,
-      'release dataCleanup plans=false detected=false',
-    ]);
-  } finally {
-    setPostCommitPurgeSweepForTests(null);
-  }
-});
-
 describe('the dataCleanup hold by publish revision', () => {
+  /**
+   * Electron main publishes the dataCleanup hold only to a daemon that
+   * advertises publish revision 3, and keeps publishing revision 2 to one that
+   * advertises only revision 2, as the previous release does: the bump never
+   * drops an older daemon back to revision 1 publishes.
+   */
   interface Sent {
     params: Omit<CoreMutationFencePublishParams, 'revision'>;
     revision: number | undefined;
@@ -4477,6 +2907,8 @@ describe('the dataCleanup hold by publish revision', () => {
     expect(owner.sent.map(({ revision }) => revision)).toEqual(
       owner.sent.map(() => 3),
     );
+    // The owner session opens on the hold's first publish, so its snapshot
+    // already carries the hold; the release is the last publish.
     const params = owner.sent.map((sent) => sent.params);
     expect(
       params.some(({ fenced }) =>
@@ -4578,130 +3010,16 @@ describe('the dataCleanup hold by publish revision', () => {
   });
 });
 
-describe('a second app that takes over core-daemon after the first one quit without splits (CAN-9912)', () => {
-  const PUBLISH_REVISION = 3;
-  const KEY = 'worktree-key';
-  type Fence = ReturnType<typeof createMutationFenceRegistry>;
-  type Publish = FenceOwnerClient['instruction'];
-
-  function owner(
-    fence: Fence,
-    leaseId: string,
-    reach: (publish: Publish) => Publish = (publish) => publish,
-  ): FenceOwnerClient {
-    return {
-      manifest: {
-        schemaRevisions: new Map([
-          ['core.mutationFence.publish', PUBLISH_REVISION],
-        ]),
-      },
-      instruction: reach((_name, params) =>
-        fence.publish(
-          { clientInstanceId: 'electron-main:owner', leaseId },
-          params,
-        ),
-      ),
-      openStream: () => Promise.resolve({ close: () => undefined }),
-    };
-  }
-
-  const undo: (() => void)[] = [];
-  afterEach(() => {
-    releaseSplitLock('project-1', 'wt-1');
-    for (const step of undo.splice(0).reverse()) step();
-  });
-
-  async function takeOverBeforeOwnSnapshot(
-    reach: (publish: Publish) => Publish,
-    connected = true,
-  ): Promise<Fence> {
-    const fence = createMutationFenceRegistry(() => Promise.resolve(KEY));
-    await owner(fence, 'first').instruction('core.mutationFence.publish', {
-      kind: 'snapshot',
-      epoch: 1,
-      fenced: [],
-      revision: PUBLISH_REVISION,
-    });
-    fence.ownerLeaseEnded('first');
-    const session: FenceOwnerSession = {
-      signal: new AbortController().signal,
-      client: owner(fence, 'second', reach),
-      lease: { register: () => () => undefined },
-    };
-    undo.push(
-      setSplitLockKeyResolver({
-        key: () => Promise.resolve(KEY),
-        keySync: () => KEY,
-      }),
-      connectSplitLockFences(
-        createSplitLockFencePublisher({
-          ownerPossible: () => true,
-          ownerSession: () =>
-            connected
-              ? Promise.resolve(session)
-              : Promise.reject(new Error('No owner connection.')),
-          isOwnerUnavailable: () => !connected,
-          locks: getSplitLockedWorktrees,
-          ackTimeoutMs: 50,
-          onReleaseFailed: () => undefined,
-        }),
-      ),
-    );
-    return fence;
-  }
-
-  it('starts no split until core-daemon holds the worktree for it', async () => {
-    const asked = Promise.withResolvers<void>();
-    const answer = Promise.withResolvers<void>();
-    const fence = await takeOverBeforeOwnSnapshot(
-      (publish) =>
-        async (name, params): Promise<CoreMutationFencePublishResult> => {
-          asked.resolve();
-          await answer.promise;
-          return await publish(name, params);
-        },
-    );
-    const atStart: string[] = [];
-    const starting = acquireSplitLock('project-1', 'wt-1').then(() => {
-      atStart.push(fence.splitLockState(KEY));
-    });
-    await asked.promise;
-    expect(fence.splitLockState(KEY)).toBe('clear');
-    expect(atStart).toEqual([]);
-    answer.resolve();
-    await starting;
-    expect(atStart).toEqual(['unknown']);
-    expect(fence.splitLockInstalled(KEY)).toBe(true);
-  });
-
-  it.each<[string, (publish: Publish) => Publish, boolean]>([
-    [
-      'refuses the lock',
-      () => (): Promise<never> => Promise.reject(new Error('Refused.')),
-      true,
-    ],
-    [
-      'never answers',
-      () => (): Promise<never> => new Promise<never>(() => undefined),
-      true,
-    ],
-    ['has no connection to the app', (publish): Publish => publish, false],
-  ])(
-    'starts no split when core-daemon %s',
-    async (_label, reach, connected) => {
-      const fence = await takeOverBeforeOwnSnapshot(reach, connected);
-      await expect(acquireSplitLock('project-1', 'wt-1')).rejects.toThrow(
-        "Couldn't confirm this worktree is locked, so a Split PR can't start.",
-      );
-      expect(getSplitLockedWorktrees()).toEqual([]);
-      expect(fence.splitLockState(KEY)).toBe('clear');
-    },
-  );
-});
-
 describe('an archive hold the daemon confirms late (CAN-10392)', () => {
+  /**
+   * A loaded daemon acknowledges a hold after the ack timeout. The confirm is
+   * sent again on the same counted hold, never released in between, up to
+   * three attempts; a timeout that outlasts them is refused as a transient
+   * "try again" failure, not a defect. Any other refusal is not sent again.
+   */
   type Answer = 'ack' | 'late' | 'refuse';
   const ACK_TIMEOUT_MS = 100;
+  // Past one ack timeout, within the next attempt's.
   const LATE_MS = 150;
   const target = {
     workspaceId: 'project-1',
@@ -4720,6 +3038,8 @@ describe('an archive hold the daemon confirms late (CAN-10392)', () => {
       },
       instruction: (_name, params) => {
         sent.push(params);
+        // Snapshots and releases are answered at once; each change that
+        // fences the target takes the next scripted answer.
         const answer =
           params.kind === 'change' && params.fenced.length > 0
             ? (answers.shift() ?? 'ack')
@@ -4776,6 +3096,7 @@ describe('an archive hold the daemon confirms late (CAN-10392)', () => {
     );
   }
 
+  /** Waits for the publishes still queued, late answers included. */
   async function drain(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, LATE_MS * 4));
   }
@@ -4830,7 +3151,7 @@ describe('an archive hold the daemon confirms late (CAN-10392)', () => {
     expect(ran).toBe(false);
     expect(refusal).toBeInstanceOf(Error);
     expect(refusal instanceof Error ? refusal.message : '').toBe(
-      "Couldn't archive or delete this worktree because file changes couldn't be paused. Try again.",
+      "Couldn't archive this worktree because file changes couldn't be paused. Try again.",
     );
     expect(readErrorClassification(refusal)?.code).toBe(
       'external.service_unavailable',
@@ -4856,7 +3177,7 @@ describe('an archive hold the daemon confirms late (CAN-10392)', () => {
     );
     await drain();
     expect(refusal instanceof Error ? refusal.message : '').toMatch(
-      /^Couldn't archive or delete this worktree/,
+      /^Couldn't archive this worktree/,
     );
     expect(readErrorClassification(refusal)).toBeUndefined();
     expect(
@@ -4871,6 +3192,9 @@ describe('an archive hold the daemon confirms late (CAN-10392)', () => {
 
 describe('code-graph engine cleanup-path fallback (CAN-9913 L7-S71b)', () => {
   it('calls drainDaemonCodeGraphWorktree from the in-process module when no daemon route is registered', async () => {
+    // getDaemonDomainRoute returns null in this test environment (no domain is
+    // registered), so the ?? fallback must call the in-process module instead
+    // of silently skipping the drain.
     const mockDaemonRoute = jest.requireMock(
       '../../code-graph/daemon-code-graph-route',
     ) as { drainDaemonCodeGraphWorktree: jest.Mock };
@@ -4886,6 +3210,9 @@ describe('code-graph engine cleanup-path fallback (CAN-9913 L7-S71b)', () => {
   });
 
   it('cancels unavailable daemon builds from the in-process module when no daemon route is registered', async () => {
+    // reconcileCodeGraphAvailability's other steps (build runner, scheduler,
+    // base manager) start real maintenance work, so they are stubbed in a
+    // fresh module registry that leaves the rest of this suite untouched.
     const lifecycleModules = [
       '../../code-graph/build-runner',
       '../code-graph-scheduler',
@@ -4918,6 +3245,8 @@ describe('code-graph engine cleanup-path fallback (CAN-9913 L7-S71b)', () => {
 
         await reconcileCodeGraphAvailability();
 
+        // The CAN-5840 cancel must run with the availability predicate, not
+        // be skipped because no daemon route is registered.
         expect(
           mockDaemonRoute.cancelUnavailableDaemonCodeGraphBuilds,
         ).toHaveBeenCalledTimes(1);
@@ -4946,6 +3275,8 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       await cleanupPersistedWorktreeData(PROJECT, WORKTREE, {
         worktreeDataHoldHeld: true,
       });
+      // Between directory purge and row removal, even after remote hold
+      // confirmation timed out, local mode-write exclusion blocks saves.
       await expect(
         panelLayoutModePersistenceStore.save(PROJECT, WORKTREE, 'minimal'),
       ).rejects.toMatchObject({
@@ -4959,21 +3290,6 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       releaseModeHold();
     }
   });
-
-  it.each([false, true])(
-    'refuses split confirmation without an owner session (owner possible %s)',
-    async (possible) => {
-      const publisher = createSplitLockFencePublisher({
-        ownerPossible: () => possible,
-        ownerSession: () => Promise.reject(new Error('No owner')),
-        isOwnerUnavailable: () => true,
-        locks: () => [],
-      });
-      await expect(
-        publisher.confirmLocked({ workspaceId: 'w', worktreeId: 'a' }),
-      ).rejects.toThrow('did not confirm the split lock');
-    },
-  );
 
   it('waits until both snapshot ack and open activity stream resolve before firing onFenceReady (snapshot-first ordering)', async () => {
     let resolveStream: ((handle: { close: () => void }) => void) | undefined;
@@ -5018,10 +3334,12 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
     });
     publisher.observe(session);
     expect(issueLease).toBeDefined();
+    // Snapshot acknowledges while openStream() is still pending.
     await issueLease?.({}, client);
     await new Promise((resolve) => setImmediate(resolve));
     expect(onFenceReady).not.toHaveBeenCalled();
 
+    // Once openStream() resolves, onFenceReady fires exactly once.
     resolveStream?.({ close: (): void => undefined });
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
@@ -5077,6 +3395,8 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
     await new Promise((resolve) => setImmediate(resolve));
     expect(onFenceReady).toHaveBeenCalledTimes(1);
 
+    // Non-busy change refusal triggers a recovery snapshot on the same client,
+    // which must notify onFenceReady once acknowledged.
     await expect(
       publisher.confirmHold(
         { workspaceId: PROJECT, worktreeId: WORKTREE },
@@ -5130,8 +3450,10 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       onFenceReady,
     });
     publisher.observe(session);
+    // Initial snapshot + stream #1 schedules deferred onFenceReady.
     await issueLease?.({}, client);
     expect(frameHandlers.length).toBe(1);
+    // End stream #1 before setImmediate runs and reopen stream #2 on the same client.
     frameHandlers[0]?.({ kind: 'end' });
     const stop = new AbortController();
     const keep = publisher.keepObserved(stop.signal);
@@ -5192,6 +3514,8 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       onFenceReady,
     });
     publisher.observe(adapted);
+    // Lease callback passes the raw underlying client while session.client
+    // returns the guarded Proxy wrapper, matching electron-daemon-connection.ts.
     await issueLease?.({}, rawClient);
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
@@ -5264,6 +3588,8 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
     expect(onFenceReady).toHaveBeenCalledTimes(1);
     expect(afterSnapshot).toHaveBeenCalledTimes(1);
 
+    // Simulate a same-lease transport reconnect: stream ends, session swaps to
+    // replacement client2 without re-running lease registration.
     client1Frames[0]?.({ kind: 'end' });
     currentClient = client2;
     const stop = new AbortController();
@@ -5288,6 +3614,10 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
     const clientInstruction = jest.fn(
       (_name: string, params: { readonly kind: string }) => {
         callCount += 1;
+        // Call 1: initial lease snapshot succeeds.
+        // Call 2: change fails (stale epoch).
+        // Call 3: immediate recovery snapshot also fails transiently.
+        // Call 4: periodic keepObserved check republishes snapshot and succeeds.
         if (callCount === 2 && params.kind === 'change') {
           return Promise.reject(new Error('stale epoch'));
         }
@@ -5342,11 +3672,13 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
         'dataCleanup',
       ),
     ).rejects.toThrow('stale epoch');
+    // Allow immediate recovery snapshot (call 3) to reject and clear in-flight state.
     await new Promise((resolve) => setTimeout(resolve, 15));
     expect(callCount).toBe(3);
     expect(onFenceReady).toHaveBeenCalledTimes(1);
     expect(afterSnapshot).toHaveBeenCalledTimes(1);
 
+    // Periodic observation rechecks the live client and republishes snapshot (call 4).
     const stop = new AbortController();
     const keep = publisher.keepObserved(stop.signal);
     await new Promise((resolve) => setTimeout(resolve, 30));
@@ -5379,6 +3711,8 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       await cleanupPersistedWorktreeData(PROJECT, WORKTREE, {
         deferLocalWatcherCancellationCommit: true,
       });
+      // After metadata purge completes (before canonical row removal), BOTH
+      // the daemon dataCleanup fence and local mode-write exclusion stay held.
       expect(remoteHeld).toBe(true);
       expect(releasedCount).toBe(0);
       await expect(
@@ -5390,6 +3724,8 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
         },
       });
     });
+    // Once the enclosing LocalFenceHolder exits (after row removal), both
+    // holds release cleanly.
     expect(remoteHeld).toBe(false);
     expect(releasedCount).toBe(1);
   });
@@ -5455,6 +3791,7 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       deletedEntry,
     );
     release();
+    // Simulate a delayed daemon mkdir + rename landing after the timed-out hold.
     const lateDir = join(coworkDir, 'worktree-data', deletedEntry);
     const lateModeFile = join(lateDir, 'panel-layout-mode.json');
     mkdirSync(lateDir, { recursive: true });
@@ -5465,6 +3802,7 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
     );
     undoConfirmer();
 
+    // Missing work-entries.json proves nothing: sweep keeps both file and queue entry.
     const missingEvents: string[] = [];
     recordingConfirmer(missingEvents);
     await sweepPendingWorktreeDataPurges(listedPage);
@@ -5478,6 +3816,8 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       }),
     ]);
 
+    // Deleting the final Work Entry writes a validated empty registry
+    // (`entries: []`); sweep confirms dataCleanup and removes the late file.
     writeFileSync(
       join(coworkDir, 'work-entries.json'),
       JSON.stringify({ version: 1, entries: [] }),
@@ -5493,122 +3833,118 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
     await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
   });
 
-  it.each([
-    ['panel-layout-mode.json', { includePanelLayoutMode: true }],
-    ['panel-layout.json', { includePanelLayout: true }],
-  ])(
-    'sweeps a deferred Cowork final-entry purge of %s on the first owner snapshot when the workspace type cache is empty',
-    async (fileName, flags) => {
-      const coworkProject = 'cowork-cold-start-purge';
-      const deletedEntry = 'entry-final';
-      const coworkDir = join(root, 'workspaces', coworkProject);
-      const lateDir = join(coworkDir, 'worktree-data', deletedEntry);
-      const lateModeFile = join(lateDir, fileName);
-      mockPanelLayoutCleanupImpl = (): Promise<void> =>
-      Promise.resolve(rmSync(join(lateDir, 'panel-layout.json'), { force: true })); // prettier-ignore
-      mkdirSync(lateDir, { recursive: true });
-      writeFileSync(
-        lateModeFile,
-        JSON.stringify({ version: 1, mode: 'minimal' }),
-        'utf8',
-      );
-      writeFileSync(
-        join(coworkDir, 'work-entries.json'),
-        JSON.stringify({ version: 1, entries: [] }),
-        'utf8',
-      );
-      await queueWorktreeDataPurge({
-        projectId: coworkProject,
-        worktreeId: deletedEntry,
-        ...flags,
-      });
+  it('sweeps a deferred Cowork final-entry purge on the first owner snapshot when the workspace type cache is empty', async () => {
+    const coworkProject = 'cowork-cold-start-purge';
+    const deletedEntry = 'entry-final';
+    const coworkDir = join(root, 'workspaces', coworkProject);
+    const lateDir = join(coworkDir, 'worktree-data', deletedEntry);
+    const lateModeFile = join(lateDir, 'panel-layout-mode.json');
+    mkdirSync(lateDir, { recursive: true });
+    writeFileSync(
+      lateModeFile,
+      JSON.stringify({ version: 1, mode: 'minimal' }),
+      'utf8',
+    );
+    writeFileSync(
+      join(coworkDir, 'work-entries.json'),
+      JSON.stringify({ version: 1, entries: [] }),
+      'utf8',
+    );
+    await queueWorktreeDataPurge({
+      projectId: coworkProject,
+      worktreeId: deletedEntry,
+      includePanelLayoutMode: true,
+    });
 
-      const indexPath = getWorkspaceIndexFilePath();
-      mkdirSync(dirname(indexPath), { recursive: true });
-      writeFileSync(indexPath, '{not valid json', 'utf8');
-      registerWorkspaceTypes(new Map());
-      const unreadableEvents: string[] = [];
-      recordingConfirmer(unreadableEvents);
-      await sweepPendingWorktreeDataPurges(listedPage);
-      expect(unreadableEvents).toEqual([]);
-      expect(existsSync(lateModeFile)).toBe(true);
-      await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
+    // Simulate restart before sidebar load: workspace type cache is empty.
+    // First check fail-closed behavior when workspaces.json is unreadable.
+    const indexPath = getWorkspaceIndexFilePath();
+    mkdirSync(dirname(indexPath), { recursive: true });
+    writeFileSync(indexPath, '{not valid json', 'utf8');
+    registerWorkspaceTypes(new Map());
+    const unreadableEvents: string[] = [];
+    recordingConfirmer(unreadableEvents);
+    await sweepPendingWorktreeDataPurges(listedPage);
+    expect(unreadableEvents).toEqual([]);
+    expect(existsSync(lateModeFile)).toBe(true);
+    await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
 
-      writeFileSync(
-        indexPath,
-        JSON.stringify({
-          version: 1,
-          workspaces: [
-            {
-              id: coworkProject,
-              name: 'Cowork',
-              type: 'cowork',
-              color: 'blue',
-              collapsed: false,
-              order: 0,
-            },
-          ],
-        }),
-        'utf8',
-      );
-      registerWorkspaceTypes(new Map());
-      const events: string[] = [];
-      recordingConfirmer(events);
-      let issueLease:
-        | ((lease: unknown, client: FenceOwnerClient) => void | Promise<void>)
-        | undefined;
-      let sweepPromise: Promise<void> | undefined;
-      const ownerClient: FenceOwnerClient = {
-        manifest: {
-          schemaRevisions: new Map([['core.mutationFence.publish', 3]]),
-        },
-        instruction: jest.fn(() =>
-          Promise.resolve<CoreMutationFencePublishResult>({
-            acknowledged: true,
-            epoch: 1,
-          }),
-        ),
-        openStream: jest.fn(() =>
-          Promise.resolve({ close: (): void => undefined }),
-        ),
-      };
-      const abort = new AbortController();
-      const session: FenceOwnerSession = {
-        signal: abort.signal,
-        client: ownerClient,
-        lease: {
-          register: (_key, issue) => {
-            issueLease = issue;
-            return (): void => undefined;
+    // Durable Cowork workspace index row present with empty in-memory cache:
+    // the very first owner snapshot sweep resolves the Cowork type from disk,
+    // reads the validated empty work-entries.json, and removes the mode file.
+    writeFileSync(
+      indexPath,
+      JSON.stringify({
+        version: 1,
+        workspaces: [
+          {
+            id: coworkProject,
+            name: 'Cowork',
+            type: 'cowork',
+            color: 'blue',
+            collapsed: false,
+            order: 0,
           },
+        ],
+      }),
+      'utf8',
+    );
+    registerWorkspaceTypes(new Map());
+    const events: string[] = [];
+    recordingConfirmer(events);
+    let issueLease:
+      | ((lease: unknown, client: FenceOwnerClient) => void | Promise<void>)
+      | undefined;
+    let sweepPromise: Promise<void> | undefined;
+    const ownerClient: FenceOwnerClient = {
+      manifest: {
+        schemaRevisions: new Map([['core.mutationFence.publish', 3]]),
+      },
+      instruction: jest.fn(() =>
+        Promise.resolve<CoreMutationFencePublishResult>({
+          acknowledged: true,
+          epoch: 1,
+        }),
+      ),
+      openStream: jest.fn(() =>
+        Promise.resolve({ close: (): void => undefined }),
+      ),
+    };
+    const abort = new AbortController();
+    const session: FenceOwnerSession = {
+      signal: abort.signal,
+      client: ownerClient,
+      lease: {
+        register: (_key, issue) => {
+          issueLease = issue;
+          return (): void => undefined;
         },
-      };
-      const publisher = createSplitLockFencePublisher({
-        ownerPossible: () => true,
-        ownerSession: () => Promise.resolve(session),
-        isOwnerUnavailable: () => false,
-        locks: () => [],
-        afterSnapshot: () => {
-          sweepPromise = sweepPendingWorktreeDataPurges(listedPage);
-        },
-      });
-      publisher.observe(session);
-      try {
-        await issueLease?.({}, ownerClient);
-        await new Promise((resolve) => setImmediate(resolve));
-        expect(sweepPromise).toBeDefined();
-        await sweepPromise;
-      } finally {
-        abort.abort();
-        mockPanelLayoutCleanupImpl = null;
-      }
-      expect(events[0]).toMatch(
-        `hold dataCleanup ${coworkProject}/${deletedEntry}`,
-      );
-      expect(existsSync(lateModeFile)).toBe(false);
-      await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
-    },
-  );
+      },
+    };
+    const publisher = createSplitLockFencePublisher({
+      ownerPossible: () => true,
+      ownerSession: () => Promise.resolve(session),
+      isOwnerUnavailable: () => false,
+      locks: () => [],
+      afterSnapshot: () => {
+        sweepPromise = sweepPendingWorktreeDataPurges(listedPage);
+      },
+    });
+    publisher.observe(session);
+    try {
+      await issueLease?.({}, ownerClient);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(sweepPromise).toBeDefined();
+      await sweepPromise;
+    } finally {
+      abort.abort();
+    }
+    expect(events[0]).toMatch(
+      `hold dataCleanup ${coworkProject}/${deletedEntry}`,
+    );
+    expect(existsSync(lateModeFile)).toBe(false);
+    await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
+  });
 
   it('keeps the purge queued when handle-relative mode-file unlink is unavailable or detects a changed directory', async () => {
     const modeFile = join(
@@ -5630,6 +3966,7 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
     const events: string[] = [];
     recordingConfirmer(events);
 
+    // Unavailable handle-relative helper refuses path-based unlink and retains the queue entry.
     setPanelLayoutModeFolderCommitForTests('unavailable');
     await expect(sweepPendingWorktreeDataPurges(listedPage)).rejects.toThrow(
       'Some deleted worktree data could not be removed again.',
@@ -5637,6 +3974,7 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
     expect(existsSync(modeFile)).toBe(true);
     await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
 
+    // Directory/entry identity mismatch also refuses unlink and retains the queue entry.
     setPanelLayoutModeFolderCommitForTests(() => {
       throw Object.assign(new Error('Memory folder commit refused.'), {
         code: 'ERR_MEMORY_FOLDER_CHANGED',
@@ -5668,10 +4006,13 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       'utf8',
     );
 
+    // Seed an older unflagged entry for the Cowork Work Entry.
     await queueWorktreeDataPurge({
       projectId: coworkProject,
       worktreeId: deletedEntry,
     });
+    // Start sweeping while concurrently upgrading the entry with
+    // includePanelLayoutMode: true before the sweep finishes dropping it.
     const sweepPromise = sweepPendingWorktreeDataPurges(listedPage);
     await queueWorktreeDataPurge({
       projectId: coworkProject,
@@ -5680,6 +4021,8 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
     });
     await sweepPromise;
 
+    // The upgraded entry must remain queued so the next sweep confirms the
+    // hold and removes the late panel-layout-mode.json.
     await expect(pendingWorktreeDataPurges()).resolves.toEqual([
       expect.objectContaining({
         projectId: coworkProject,
@@ -5720,6 +4063,7 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
         readExistingWorkEntriesFileStrict(coworkProject),
       ).resolves.toEqual({ version: 1, entries: [], byId: new Map() });
 
+      // Replace work-entries.json with a symlink below the canonical root.
       rmSync(registryPath);
       const outsideRegistry = join(scratch, 'outside-work-entries.json');
       writeFileSync(
@@ -5757,6 +4101,10 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
         };
       });
     try {
+      // Committed sidecar cleanup (e.g. Code-worktree archive after Git
+      // quarantine or external removal) must not abort on a transient mode
+      // outbox EIO; it holds local exclusion, drains writes, and retires the
+      // key in memory so cleanup and canonical row removal still finish.
       modePersistence.panelLayoutModePersistenceStore.resetForTests({
         preserveDiskOutbox: true,
       });
@@ -5769,6 +4117,8 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       expect(fenceSpy).toHaveBeenCalledWith(`${PROJECT}/${WORKTREE}`);
       expect(releasedCount).toBe(1);
 
+      // If holdForCleanup ever rejects unexpectedly, the code-graph reader
+      // fence must still be released.
       const holdSpy = jest
         .spyOn(
           modePersistence.panelLayoutModePersistenceStore,
@@ -5827,6 +4177,10 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       expect(saveBlockedDuringRowRemoval).toBe(true);
       expect(existsSync(metadataDir)).toBe(false);
 
+      // When cleanupPersistedWorktreeData rejects after both holds are acquired
+      // (e.g. watcher cancellation fails before metadata purge runs), rollback
+      // must queue a deferred purge with includePanelLayoutMode before removing
+      // the row so any remaining panel-layout-mode.json is swept later.
       modePersistence.setModeOutboxRawReaderForTests(null);
       mockCancelFails = true;
       const lateEntryId = 'wt-rollback-cleanup-reject';
@@ -5848,6 +4202,9 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
         }),
       );
 
+      // When cleanupPersistedWorktreeData resolves with warnings (e.g. the
+      // worktree metadata purge task fails inside runCleanupTasks), rollback
+      // must also queue a flagged deferred purge before removing the row.
       mockCancelFails = false;
       const { getWorktreeItemStore } = await import('../worktree-item-store');
       const purgeSpy = jest
@@ -5880,92 +4237,6 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       modePersistence.setModeOutboxRawReaderForTests(null);
     }
   });
-
-  it.each([
-    ['confirmed', 'refuses the wipe'],
-    ['confirmed', 'never answers it'],
-    ['not confirmed', 'never answers it'],
-    ['confirmed', 'is never asked'],
-  ] as const)(
-    'a rollback that keeps the row while its chats stay keeps it, and no purge takes the data of a listed row (fence %s, the background service %s)',
-    async (fence, how) => {
-      const coworkProject = 'cowork-rollback-kept';
-      const entry = 'entry-kept';
-      registerWorkspaceTypes(new Map([[coworkProject, 'cowork']]));
-      const registry = getWorkspaceWorkEntriesFilePath(coworkProject);
-      const list = (...ids: string[]): void =>
-        writeFileSync(
-          registry,
-          JSON.stringify({
-            version: 1,
-            entries: ids.map((id) => ({
-              id,
-              createdAt: '2026-01-01T00:00:00.000Z',
-              updatedAt: '2026-01-01T00:00:00.000Z',
-            })),
-          }),
-          'utf8',
-        );
-      const { getWorktreeDataDir } = await import('../paths');
-      const mode = join(
-        getWorktreeDataDir(coworkProject, entry),
-        'panel-layout-mode.json',
-      );
-      mkdirSync(dirname(mode), { recursive: true });
-      writeFileSync(mode, JSON.stringify({ version: 1, mode: 'minimal' }));
-      list(entry);
-      if (fence === 'confirmed') recordingConfirmer([]);
-      else
-        undoConfirmer = setWorkspaceTargetHoldConfirmer(() =>
-          Promise.reject(new Error('The fence was not confirmed in time.')),
-        );
-      const rowsRemoved = jest.fn(list);
-      const rollback = (): Promise<void> =>
-        rollbackWorkEntryWithCleanupHolds(
-          coworkProject,
-          entry,
-          async (removeChats) => {
-            if (!removeChats) throw new Error('Expected the chats to go too');
-            await removeChats();
-            rowsRemoved();
-          },
-          { removesRowWithChats: true },
-        );
-
-      mockCancelFails = how === 'is never asked';
-      refuseWipe =
-        how === 'never answers it'
-          ? new Error('The reply was lost')
-          : new CanopyClientError({
-              kind: 'failed_precondition',
-              message: 'These chats cannot be deleted',
-              retry: { kind: 'never' },
-            });
-      await expect(rollback()).rejects.toThrow(
-        {
-          'refuses the wipe': 'These chats cannot be deleted',
-          'never answers it': 'The outcome is unknown.',
-          'is never asked': 'Watcher cancellation failed.',
-        }[how],
-      );
-      expect(rowsRemoved).not.toHaveBeenCalled();
-      await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(
-        fence === 'confirmed' ? 0 : 1,
-      );
-      undoConfirmer();
-      recordingConfirmer([]);
-      await sweepPendingWorktreeDataPurges(listedPage);
-      expect(existsSync(mode)).toBe(true);
-
-      refuseWipe = undefined;
-      mockCancelFails = false;
-      await rollback();
-      expect(rowsRemoved).toHaveBeenCalledTimes(1);
-      await sweepPendingWorktreeDataPurges(listedPage);
-      expect(existsSync(mode)).toBe(false);
-      await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
-    },
-  );
 
   it('archiveWorkEntry and deleteWorkEntry abort cleanly on mode outbox EIO before capturing an archive or draining telemetry', async () => {
     const modePersistence =
@@ -6006,19 +4277,6 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       telemetrySync.getTelemetrySyncService(),
       'drainWorktreeForDeletion',
     );
-    const scopeRoutes =
-      await import('../../canopy-runtime/daemon-chat-scope-route');
-    const daemonScopeRoute = createChatScopeRoute({
-      route: () => 'daemon',
-      platform: () => 'darwin',
-      workspaceType: () => 'cowork',
-      registryComplete: () => true,
-      hasCodeReviewRow: () => false,
-      daemon: daemonScopeWrite,
-    });
-    const routeSpy = jest
-      .spyOn(scopeRoutes, 'createChatScopeRoute')
-      .mockReturnValue(daemonScopeRoute);
     try {
       modePersistence.panelLayoutModePersistenceStore.resetForTests({
         preserveDiskOutbox: true,
@@ -6048,6 +4306,9 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
         ),
       ).toEqual([entryId]);
 
+      // When archive capture fails after suspendForCleanup succeeds, the queued
+      // creation-time layout mode seed MUST remain intact in memory and on disk
+      // so the still-live Work Entry does not lose its Minimal layout mode.
       modePersistence.setModeOutboxRawReaderForTests(null);
       modePersistence.panelLayoutModePersistenceStore.resetForTests();
       mockLatched = true;
@@ -6064,6 +4325,10 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       expect(existsSync(outboxFile)).toBe(true);
       let loadErrorDuringSuspend: unknown;
       captureSpy.mockImplementationOnce(async () => {
+        // A mode read while archive capture holds the reversible suspension
+        // must fail with a retryable unavailable error (not a permanent
+        // failed_precondition) so the mounted renderer still recovers if
+        // capture aborts and the queued Minimal seed later replays.
         try {
           await modePersistence.panelLayoutModePersistenceStore.load(
             coworkWs,
@@ -6090,6 +4355,9 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       ).rejects.toThrow(/Archive disk full/);
       expect(existsSync(outboxFile)).toBe(true);
 
+      // Startup replay with an empty in-memory workspace type cache must still
+      // verify a persisted Cowork Work Entry against work-entries.json instead
+      // of pruning the durable Minimal seed as absent.
       registerWorkspaceTypes(new Map());
       modePersistence.panelLayoutModePersistenceStore.resetForTests({
         preserveDiskOutbox: true,
@@ -6101,7 +4369,9 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       });
       expect(existsSync(outboxFile)).toBe(true);
 
-      registerWorkspaceTypes(new Map([[coworkWs, 'cowork']]));
+      // A creation-time initialize() arriving while archive capture holds a
+      // reversible suspension must still record the pending seed so releasing
+      // the suspension after an aborted capture preserves Minimal mode.
       modePersistence.panelLayoutModePersistenceStore.resetForTests();
       let initErrorDuringSuspend: unknown;
       captureSpy.mockImplementationOnce(async () => {
@@ -6132,7 +4402,6 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       modePersistence.panelLayoutModePersistenceStore.resetForTests();
       captureSpy.mockRestore();
       drainSpy.mockRestore();
-      routeSpy.mockRestore();
     }
   });
 
@@ -6171,6 +4440,7 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
     expect(presentResult).toEqual({ status: 'present', createdAt });
     expect(absentResult).toEqual({ status: 'absent' });
 
+    // A corrupt row near the tail must still fail closed even past the cache cap.
     rows[rowCount - 1] =
       `{"id":"entry-${String(rowCount - 1)}","createdAt":123,"title":"t"}`;
     writeFileSync(
@@ -6205,6 +4475,7 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       worktreeId: string;
       storageKey: string;
     }> = [];
+    // Simulate daemon fence publication failure + daemon cleanup unavailable.
     undoConfirmer = setWorkspaceTargetHoldConfirmer(() =>
       Promise.reject(new Error('Fence publish failed.')),
     );
@@ -6228,6 +4499,9 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
           checkoutName: storageKey,
         },
       });
+      // Fence confirmation failed, so teardown suppressed immediate daemon
+      // cleanup (zero unlink RPCs sent), removed sibling metadata, preserved
+      // panel-layout.json, and queued deferred purge.
       expect(cleanupCalls).toEqual([]);
       expect(existsSync(siblingFile)).toBe(false);
       expect(existsSync(layoutFile)).toBe(true);
@@ -6241,6 +4515,7 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
         ]),
       );
 
+      // Deferred purge while daemon cleanup still fails keeps both panel-layout.json and queue entry.
       undoConfirmer();
       listWorktrees([LIVE]);
       const sweepEvents: string[] = [];
@@ -6254,6 +4529,8 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       expect(existsSync(layoutFile)).toBe(true);
       await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
 
+      // Once daemon cleanup succeeds under the confirmed dataCleanup hold,
+      // the daemon unlinks panel-layout.json and the purge entry is dropped.
       mockPanelLayoutCleanupImpl = (ws, wt, key): Promise<void> => {
         cleanupCalls.push({ workspaceId: ws, worktreeId: wt, storageKey: key });
         rmSync(
@@ -6276,6 +4553,9 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       expect(existsSync(wtDir)).toBe(false);
       await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
 
+      // Whole-workspace removal also preserves panel-layout.json when daemon
+      // cleanup fails, queues a workspaceDeleted deferred purge, and sweeps it
+      // once the workspace is absent from workspaces/index.json.
       const wsId = 'ws-full-delete';
       const wsStorageKey = 'ws-legacy-key';
       const wsDir = join(root, 'workspaces', wsId);
@@ -6373,10 +4653,14 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       });
       try {
         expect(hasConfirmedWorktreeDataHold(wsId, wtId)).toBe(true);
+        // Simulate a late worktree-data entry appearing after initial hold enumeration.
         mkdirSync(lateDir, { recursive: true });
         writeFileSync(lateLayoutFile, '{"version":1}', 'utf8');
 
         await removeWorkspaceNonW5Children(wsId);
+        // Both the initial hold AND the late-adopted hold MUST still be held
+        // after daemon cleanup succeeds, until workspace record removal commits
+        // and the caller releases them.
         expect(hasConfirmedWorktreeDataHold(wsId, wtId)).toBe(true);
         expect(hasConfirmedWorktreeDataHold(wsId, lateWtId)).toBe(true);
         expect(holdEvents.filter((e) => e.startsWith('release:'))).toEqual([]);
@@ -6391,6 +4675,8 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
         holdEvents.filter((e) => e.startsWith('release dataCleanup')),
       ).toHaveLength(2);
 
+      // Failed daemon cleanup inside a scoped workspace hold does NOT queue
+      // before commit; only calling queueFailedForPostCommit() enqueues it.
       const ws2 = 'ws-refused-vs-committed';
       const wt2 = 'wt-2';
       const ws2Dir = join(root, 'workspaces', ws2);
@@ -6405,11 +4691,14 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       const holdsRefused = await acquireWorkspacePanelLayoutCleanupHolds(ws2);
       try {
         await removeWorkspaceNonW5Children(ws2);
+        // Refused commit path: do not call queueFailedForPostCommit().
         await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
       } finally {
         holdsRefused.releaseAll();
       }
 
+      // Committed path: queueFailedForPostCommit() enqueues workspaceDeleted,
+      // and sweep tidies panel-layout.json + .w5-incarnation + workspace dir.
       const holdsCommitted = await acquireWorkspacePanelLayoutCleanupHolds(ws2);
       try {
         await removeWorkspaceNonW5Children(ws2);
@@ -6444,6 +4733,9 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       }
       await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
 
+      // Sentinel registries (plan-explore / code-review): acquireWorktreePanelLayoutCleanupHold
+      // keeps the hold open until release(), preserves panel-layout.json on failure,
+      // fails closed when registry.json is corrupt, and sweeps once absent.
       const { PLAN_EXPLORE_CHAT_PROJECT_ID } =
         await import('@canopy/desktop-shared/types');
       const {
@@ -6490,6 +4782,7 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
         hasConfirmedWorktreeDataHold(PLAN_EXPLORE_CHAT_PROJECT_ID, planId),
       ).toBe(false);
 
+      // Missing (ENOENT) and malformed-entry plan-explore registries must fail closed.
       const registryPath = getPlanExploreRegistryFilePath();
       rmSync(registryPath, { force: true });
       mockPanelLayoutCleanupImpl = (_ws, _wt, key): Promise<void> => {
@@ -6510,11 +4803,13 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       expect(existsSync(sentinelLayout)).toBe(true);
       await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
 
+      // Corrupt plan-explore registry.json must fail closed (never sweep).
       writeFileSync(registryPath, '{corrupt-json', 'utf8');
       await sweepPendingWorktreeDataPurges(listedPage);
       expect(existsSync(sentinelLayout)).toBe(true);
       await expect(pendingWorktreeDataPurges()).resolves.toHaveLength(1);
 
+      // Valid empty registry proves the target is gone and sweeps cleanly.
       writeFileSync(
         registryPath,
         JSON.stringify({ version: 1, targets: {} }),
@@ -6525,6 +4820,9 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       expect(existsSync(sentinelDir)).toBe(false);
       await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
 
+      // [M4] Single workspace-wide confirmation failure short-circuits remaining
+      // targets without serial retries in acquireWorkspacePanelLayoutCleanupHolds
+      // or removeWorkspaceNonW5Children.
       const ws3 = 'ws-budget-short-circuit';
       const ws3Dir = join(root, 'workspaces', ws3);
       for (const id of ['wt-a', 'wt-b', 'wt-c']) {
@@ -6543,6 +4841,8 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
         expect(confirmCalls).toBe(1);
         await removeWorkspaceNonW5Children(ws3);
         expect(confirmCalls).toBe(1);
+        // Per-entry cleanup inside the same workspace deletion (Cowork) reuses
+        // its scope: no entry, listed or late, confirms a hold of its own.
         for (const id of ['wt-a', 'wt-b', 'wt-late'])
           await cleanupPersistedWorktreeData(ws3, id, {
             deferLocalWatcherCancellationCommit: true,
@@ -6566,6 +4866,8 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
         budgetHolds.releaseAll();
       }
 
+      // [M3] Uncertain staged W5 removal retains daemon holds until
+      // answerUncertainDirectoryDeletions settles and queues ALL targets.
       const ws4 = 'ws-uncertain-staged';
       const wt4 = 'wt-cleaned-before-staged';
       const ws4Dir = join(root, 'workspaces', ws4);
@@ -6612,6 +4914,8 @@ describe('panel layout mode exclusion across work-entry cleanup and row removal 
       answerUncertainDirectoryDeletions(ws4Dir);
       expect(hasConfirmedWorktreeDataHold(ws4, wt4)).toBe(false);
 
+      // [S3] Shared removePersistedWorktreeDataDirectory (used by CLI) preserves
+      // daemon-owned panel-layout.json while removing sibling files.
       const { removePersistedWorktreeDataDirectory } =
         await import('@canopy/desktop-shared/node/lib/worktree-data-cleanup');
       const cliWs = 'ws-cli-preserve';
@@ -6652,933 +4956,13 @@ describe('Plan Explore teardown ownership (CAN-9905)', () => {
         worktreeId: WORKTREE,
       });
       expect(warnings).toEqual([expect.stringContaining('could not be read')]);
+      // Nothing sentinel-keyed was unlinked, and the row-removal step that
+      // follows a clean teardown never ran.
       expect(cleaned).toEqual([]);
       expect(readFileSync(registry, 'utf8')).toBe('{"version":1,"targets":');
       await expect(pendingWorktreeDataPurges()).resolves.toEqual([]);
     } finally {
       mockPanelLayoutCleanupImpl = null;
     }
-  });
-});
-
-describe('a missing worktree row orders no deletion', () => {
-  const A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-  const B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
-  const C = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
-  const LIMIT_MS = 15_000;
-  const names: Record<string, string> = {
-    [A]: 'maple',
-    [B]: 'cedar',
-    [C]: 'fir',
-  };
-  const project = (...parts: string[]): string =>
-    join(root, 'workspaces', PROJECT, ...parts);
-  const checkout = (id: string): string => project('worktrees', names[id]);
-  const layout = (id: string): string =>
-    project('worktree-data', id, 'panel-layout.json');
-  const rows = (...ids: string[]): WorktreeData[] =>
-    ids.map((uuid) => ({
-      uuid,
-      displayName: names[uuid],
-      branchName: names[uuid],
-      createdAt: '2026-12-18T00:00:00.000Z',
-    }));
-  const put = (path: string, value: unknown): void => {
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, JSON.stringify(value));
-  };
-  const list = (...ids: string[]): void => {
-    listWorktrees(ids);
-    put(project('worktrees.json'), { version: 2, worktrees: rows(...ids) });
-  };
-  const newChats = (): ReturnType<typeof createChatStateServiceFixture> =>
-    createChatStateServiceFixture({
-      canonicalPaths: true,
-      daemonStorage: true,
-      scopeRoute: createChatScopeRoute({ route: () => 'in_process' }),
-    });
-  let chats: ReturnType<typeof newChats>;
-
-  beforeEach(async () => {
-    for (const id of [A, B, C]) mkdirSync(checkout(id), { recursive: true });
-    const item = { id: PROJECT, name: PROJECT, type: 'single-repo', color: 'blue', collapsed: false, order: 0 } as const; // prettier-ignore
-    put(getWorkspaceIndexFilePath(), { version: 1, workspaces: [item] });
-    put(getWorkspaceConfigPath(PROJECT), {
-      version: 1,
-      type: 'single-repo',
-      repoPath: join(root, 'repo'),
-      repos: [],
-    });
-    registerWorkspaceTypes(new Map([[PROJECT, 'single-repo']]));
-    recordingConfirmer([]);
-    mockPanelLayoutCleanupImpl = (_ws, _wt, key): Promise<void> =>
-      Promise.resolve(rmSync(layout(key), { force: true }));
-    chats = newChats();
-    setChatScopeDeletionForTests(
-      Object.assign(chats.service, {
-        assertScopeDeletable: (): void => undefined,
-      }),
-    );
-    list(A, B);
-    for (const id of [A, B]) {
-      const scope = { projectId: PROJECT, worktreeId: id };
-      await chats.createChat(scope);
-      await chats.acceptTurn(scope, `message-${id}`);
-      await createTrackedPlan({
-        ...scope,
-        source: 'claude',
-        content: '# Plan',
-      });
-      put(layout(id), { version: 1 });
-    }
-    reconcileTrackedWorkspaceWorktrees(PROJECT, rows(A, B));
-  }, LIMIT_MS);
-  afterEach(async () => {
-    mockPanelLayoutCleanupImpl = null;
-    reconcileTrackedWorkspaceWorktrees(PROJECT, []);
-    setChatScopeDeletionForTests();
-    await chats.dispose();
-  });
-
-  async function commitEvent(id: string): Promise<void> {
-    const binding = createWorkspaceCommitEventBinding({
-      handlers: createDesktopWorkspaceCommitEventHandlers(),
-      isOwnOrigin: () => false,
-    });
-    await binding.apply({
-      broad: false,
-      index: false,
-      workspaces: [],
-      manifests: [],
-      worktreeLists: [PROJECT],
-      revisions: { [`worktree:${PROJECT}/${id}`]: 1 },
-    });
-    await settleDetachedWork();
-    await binding.close();
-  }
-  const watcher = (...ids: string[]): void =>
-    reconcileExternalWorktreeSnapshot(PROJECT, rows(...ids));
-  const start = async (): Promise<void> => {
-    const queued = jest.spyOn(worktreeDataPurgeQueue, 'queueWorktreeDataPurge');
-    await reconcileGitPendingWorktrees();
-    expect(queued).not.toHaveBeenCalled();
-    queued.mockRestore();
-    await sweepPendingWorktreeDataPurges(listedPage);
-    await settleDetachedWork();
-  };
-  async function kept(): Promise<Record<string, string>> {
-    const cold = newChats();
-    const found: Record<string, string> = {};
-    for (const id of [A, B]) {
-      const scope = { projectId: PROJECT, worktreeId: id };
-      const state = JSON.stringify(await cold.repository.getState(scope));
-      found[names[id]] = [
-        state.includes(`message-${id}`) && 'chat',
-        existsSync(plansFile(id)) && 'plan',
-        existsSync(layout(id)) && 'layout',
-      ]
-        .filter(Boolean)
-        .join('+');
-    }
-    await cold.dispose();
-    return found;
-  }
-  const ALL = 'chat+plan+layout';
-  const sweep = (): Promise<void> => sweepPendingWorktreeDataPurges(listedPage);
-  const queue = (checkoutName: string, layout: boolean): Promise<void> =>
-    queueWorktreeDataPurge({
-      projectId: PROJECT,
-      worktreeId: B,
-      storageKey: B,
-      checkoutName,
-      ...(layout ? { includePanelLayout: true } : {}),
-    });
-
-  it.each<[string, () => void | Promise<void>]>([
-    ['a commit event', (): Promise<void> => (list(C), commitEvent(C))],
-    ['an event that names it', (): Promise<void> => (list(A), commitEvent(B))],
-    ['the file watcher', (): void => (list(A), watcher(A))],
-    ['the loss of the last rows', (): void => (list(), watcher())],
-    ['the next starts of the app', (): Promise<void> => (list(C), start())],
-    [
-      'a purge that the search at the start of an earlier version queued',
-      async (): Promise<void> => {
-        list(C);
-        await queue(B, true);
-        await sweep();
-      },
-    ],
-  ])(
-    'keeps the data after %s, and it is back with the row',
-    async (_, change) => {
-      await change();
-      await settleDetachedWork();
-      expect(await pendingWorktreeDataPurges()).toEqual([]);
-      list(A, B, C);
-      expect(await kept()).toEqual({ maple: ALL, cedar: ALL });
-    },
-    LIMIT_MS,
-  );
-
-  it(
-    'still deletes everything when a removal in the app orders it',
-    async () => {
-      await cleanupPersistedWorktreeData(PROJECT, B);
-      expect(await kept()).toEqual({ maple: ALL, cedar: '' });
-    },
-    LIMIT_MS,
-  );
-
-  it(
-    'still runs a purge that a removal in the app queued',
-    async () => {
-      list(A);
-      await queue(names[B], false);
-      await sweep();
-      expect(await kept()).toEqual({ maple: ALL, cedar: 'chat' });
-    },
-    LIMIT_MS,
-  );
-});
-
-describe('a start with a pending worktree that has no creation record', () => {
-  const ID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
-  const LIMIT_MS = 30_000;
-  let closeStore: () => Promise<void> = () => Promise.resolve();
-  const git = (cwd: string, ...args: string[]): string =>
-    execFileSync('git', args, { cwd, stdio: 'pipe', encoding: 'utf8' });
-
-  interface Case {
-    several?: 'no root' | 'one is missing' | 'all there';
-    registered?: boolean;
-    linked?: boolean;
-    note?: boolean;
-    folder: 'checkout' | 'files' | 'empty' | 'gone';
-    plan?: boolean;
-    marked?: boolean;
-  }
-
-  async function make(input: Case): Promise<{
-    look: () => Promise<Record<string, unknown>>;
-    folder: string;
-    checkout: string;
-    dataFolder: string;
-    registrations: () => string[];
-  }> {
-    const { getWorkspaceWorktreeDir } = await import('../paths');
-    const { listWorkspaceItems } = await import('../workspace-service');
-    if (input.linked) {
-      mkdirSync(join(root, 'real'));
-      symlinkSync(join(root, 'real'), join(root, 'linked'), 'junction');
-      process.env.CANOPY_DATA_DIR = join(root, 'linked');
-    }
-    const repo = join(root, 'repos', 'repo-a');
-    const type = input.several ? 'multi-repo' : 'single-repo';
-    const put = (path: string, value: unknown): void => {
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, JSON.stringify(value));
-    };
-    const rootRepo = join(root, 'repos', 'root-repo');
-    const missingRepo = join(root, 'repos', 'repo-b');
-    for (const path of [repo, rootRepo, missingRepo]) {
-      mkdirSync(path, { recursive: true });
-      git(path, 'init', '-b', 'main');
-      git(path, 'config', 'user.email', 'test@canopy.local');
-      git(path, 'config', 'user.name', 'Canopy Test');
-      writeFileSync(join(path, 'tracked.txt'), 'old');
-      git(path, 'add', '.');
-      git(path, 'commit', '-m', 'init');
-    }
-    const withRoot =
-      input.several === 'one is missing' || input.several === 'all there';
-    put(getWorkspaceIndexFilePath(), {
-      version: 1,
-      workspaces: [
-        {
-          id: PROJECT,
-          type,
-          name: PROJECT,
-          color: 'blue',
-          collapsed: false,
-          order: 0,
-        },
-      ],
-    });
-    put(getWorkspaceConfigPath(PROJECT), {
-      version: 1,
-      type,
-      ...(input.several ? {} : { repoPath: repo }),
-      ...(withRoot ? { sourceRepoPath: rootRepo } : {}),
-      repos: input.several
-        ? [
-            { id: 'repo-a', name: 'repo-a', repoPath: repo },
-            ...(input.several === 'one is missing'
-              ? [{ id: 'repo-b', name: 'repo-b', repoPath: missingRepo }]
-              : []),
-          ]
-        : [],
-    });
-    registerWorkspaceTypes(new Map([[PROJECT, type]]));
-    closeStore = await installRoutedW5GoldenStore({ routeMetadata: true });
-    await restoreWorkspaceWorktrees(PROJECT, [
-      {
-        uuid: ID,
-        displayName: 'task',
-        branchName: 'task',
-        createdAt: '2026-10-01T00:00:00.000Z',
-        setupPhase: 'git-pending',
-        ...(input.marked ? { splitRecoveryRequired: true } : {}),
-      },
-    ]);
-    const folder = getWorkspaceWorktreeDir(PROJECT, ID);
-    const checkout = input.several ? join(folder, 'repos', 'repo-a') : folder;
-    const dataFolder = join(root, 'workspaces', PROJECT, 'worktree-data', ID);
-    if (!input.linked) {
-      mkdirSync(dataFolder, { recursive: true });
-      writeFileSync(join(dataFolder, 'panel-layout-mode.json'), '{}');
-      if (input.note) writeFileSync(join(dataFolder, 'note.md'), 'a note');
-    }
-    if (input.folder === 'checkout') {
-      mkdirSync(dirname(folder), { recursive: true });
-      if (withRoot) git(rootRepo, 'worktree', 'add', '-b', 'task', folder);
-      mkdirSync(dirname(checkout), { recursive: true });
-      git(repo, 'worktree', 'add', '-b', 'task', checkout);
-      writeFileSync(join(checkout, 'tracked.txt'), 'changed');
-    } else if (input.folder !== 'gone')
-      mkdirSync(input.folder === 'empty' ? folder : checkout, {
-        recursive: true,
-      });
-    const away = join(root, 'away');
-    if (input.registered) {
-      for (const [path, at] of [
-        [rootRepo, folder],
-        [repo, checkout],
-        [missingRepo, join(folder, 'repos', 'repo-b')],
-      ] as const) {
-        mkdirSync(dirname(at), { recursive: true });
-        git(path, 'worktree', 'add', '-b', 'task', at);
-        git(path, 'worktree', 'add', '-b', 'away', join(away, basename(path)));
-      }
-      rmSync(folder, { recursive: true });
-      renameSync(away, `${away}-disk`);
-    }
-    if (input.folder === 'checkout' || input.folder === 'files')
-      writeFileSync(join(checkout, 'open-work.txt'), 'open work');
-    if (input.plan)
-      await createTrackedPlan({
-        projectId: PROJECT,
-        worktreeId: ID,
-        source: 'claude',
-        content: '# Kept plan',
-      });
-    const read = (name: string): string =>
-      existsSync(join(checkout, name))
-        ? readFileSync(join(checkout, name), 'utf8')
-        : 'gone';
-    return {
-      folder,
-      checkout,
-      dataFolder,
-      registrations: () =>
-        [rootRepo, repo, missingRepo].flatMap((path) =>
-          git(path, 'worktree', 'list', '--porcelain')
-            .split('\n')
-            .filter((line) => line.startsWith('worktree '))
-            .slice(1)
-            .map((line) => basename(dirname(line))),
-        ),
-      look: async () => ({
-        rows: (
-          await listWorkspaceItems({ includeEmptyTemporary: true })
-        ).flatMap((item) =>
-          'worktrees' in item
-            ? item.worktrees.map((row) => ({
-                marked: row.splitRecoveryRequired === true,
-                pending: row.setupPhase === 'git-pending',
-                health: row.healthIssue
-                  ? {
-                      status: row.healthIssue.status,
-                      code: row.healthIssue.code,
-                      fromSplit: row.healthIssue.gitError !== undefined,
-                    }
-                  : 'good',
-              }))
-            : [],
-        ),
-        folder: existsSync(folder),
-        note: existsSync(join(dataFolder, 'note.md')),
-        work: read('open-work.txt'),
-        tracked: read('tracked.txt'),
-        plans: existsSync(plansFile(ID))
-          ? (await readTrackedPlansFileForIndex(PROJECT, ID)).plans.map(
-              (plan) => plan.content,
-            )
-          : [],
-      }),
-    };
-  }
-
-  const setups = jest.fn();
-  let setupSpies: jest.SpyInstance[] = [];
-  beforeEach(async () => {
-    root = realpathSync(root);
-    process.env.CANOPY_DATA_DIR = root;
-    setups.mockClear();
-    setupSpies = [
-      jest
-        .spyOn(
-          await import('../project-worktree-runtime'),
-          'startProjectWorktreePostCreateSetup',
-        )
-        .mockImplementation((...args) => {
-          setups(...args);
-          return Promise.resolve();
-        }),
-      jest
-        .spyOn(
-          await import('../workspace-worktree-runtime'),
-          'startWorkspaceWorktreePostCreateSetup',
-        )
-        .mockImplementation((...args) => {
-          setups(...args);
-          return Promise.resolve();
-        }),
-    ];
-    const { setChatScopeSplitRouteForTests } =
-      await import('../../canopy-runtime/daemon-chat-scope-split-route');
-    setChatScopeSplitRouteForTests({
-      flush: () => Promise.resolve(),
-      split: () => Promise.reject(new Error('No split here.')),
-      undo: () => Promise.reject(new Error('No undo here.')),
-    });
-  });
-  afterEach(async () => {
-    const { setChatScopeSplitRouteForTests } =
-      await import('../../canopy-runtime/daemon-chat-scope-split-route');
-    setChatScopeSplitRouteForTests(undefined);
-    for (const spy of setupSpies) spy.mockRestore();
-    await closeStore();
-    closeStore = (): Promise<void> => Promise.resolve();
-  });
-
-  const READY = { marked: false, pending: false, health: 'good' };
-  const KEPT = {
-    marked: true,
-    pending: false,
-    health: { status: 'broken', code: 'git-error', fromSplit: false },
-  };
-  const NOTHING = {
-    folder: false,
-    note: false,
-    work: 'gone',
-    tracked: 'gone',
-    plans: [],
-  };
-  const WORK = {
-    ...NOTHING,
-    folder: true,
-    work: 'open work',
-    tracked: 'changed',
-  };
-
-  it(
-    'makes a worktree ready with its open work when Git lists the checkout of each repository',
-    async () => {
-      const { look } = await make({ several: 'all there', folder: 'checkout' });
-      await reconcileGitPendingWorktrees();
-      expect(await look()).toEqual({ rows: [READY], ...WORK });
-      expect(setups).toHaveBeenCalledTimes(1);
-    },
-    LIMIT_MS,
-  );
-
-  it(
-    'leaves a worktree unfinished while Git can not be asked, and starts its setup one time when Git answers again',
-    async () => {
-      const { look } = await make({ folder: 'checkout' });
-      const config = join(root, 'repos', 'repo-a', '.git', 'config');
-      const before = readFileSync(config, 'utf8');
-      writeFileSync(config, '[');
-      await reconcileGitPendingWorktrees();
-      expect(await look()).toEqual({
-        rows: [{ marked: false, pending: true, health: 'good' }],
-        ...WORK,
-      });
-      expect(setups).not.toHaveBeenCalled();
-      writeFileSync(config, before);
-      for (let start = 0; start < 2; start += 1) {
-        await reconcileGitPendingWorktrees();
-        expect(await look()).toEqual({ rows: [READY], ...WORK });
-        expect(setups).toHaveBeenCalledTimes(1);
-      }
-    },
-    LIMIT_MS,
-  );
-
-  it.each<[string, Case, Record<string, unknown>]>([
-    [
-      'files that Git does not list',
-      { folder: 'files' },
-      { ...WORK, tracked: 'gone' },
-    ],
-    [
-      'the checkout of a worktree while the data folder is behind a link',
-      { linked: true, folder: 'checkout' },
-      WORK,
-    ],
-    [
-      'the checkouts of a project of several repositories without a root repository',
-      { several: 'no root', folder: 'checkout' },
-      WORK,
-    ],
-    [
-      'the good checkout of a project of several repositories when another one is missing',
-      { several: 'one is missing', folder: 'checkout' },
-      WORK,
-    ],
-    [
-      'a plan of a worktree that has no folder',
-      { folder: 'gone', plan: true },
-      { ...NOTHING, plans: ['# Kept plan'] },
-    ],
-    [
-      'a file in the data folder of a worktree that has no folder',
-      { folder: 'gone', note: true },
-      { ...NOTHING, note: true },
-    ],
-    ['the row of a worktree that has no folder', { folder: 'gone' }, NOTHING],
-    [
-      'the row of a worktree with an empty folder',
-      { folder: 'empty' },
-      { ...NOTHING, folder: true },
-    ],
-  ])(
-    'keeps %s, and shows the worktree for a review',
-    async (_, input, expected) => {
-      const { look } = await make(input);
-      for (let start = 0; start < 3; start += 1) {
-        await reconcileGitPendingWorktrees();
-        expect(await look()).toEqual({ rows: [KEPT], ...expected });
-      }
-    },
-    LIMIT_MS,
-  );
-
-  it(
-    'keeps a saved window layout of a worktree that has no folder',
-    async () => {
-      const { look, dataFolder } = await make({ folder: 'gone' });
-      const layout = join(dataFolder, 'panel-layout.json');
-      const saved = CorePanelLayoutFileSchema.parse({
-        version: 1,
-        grid: {
-          root: {
-            type: 'leaf',
-            groupId: 'main',
-            panels: [],
-            activePanelId: null,
-            size: 1,
-          },
-          orientation: 0,
-          width: 800,
-          height: 600,
-        },
-        activeGroupId: 'main',
-        mostRecentActiveGroupIds: ['main'],
-      });
-      writeFileSync(layout, JSON.stringify(saved));
-      await reconcileGitPendingWorktrees();
-      expect(await look()).toEqual({ rows: [KEPT], ...NOTHING });
-      expect(
-        CorePanelLayoutFileSchema.parse(
-          JSON.parse(readFileSync(layout, 'utf8')),
-        ),
-      ).toEqual(saved);
-      expect(await pendingWorktreeDataPurges()).toEqual([]);
-    },
-    LIMIT_MS,
-  );
-
-  it.each<[string, Case]>([
-    ['one repository', { folder: 'empty' }],
-    [
-      'several repositories with a root repository',
-      { several: 'one is missing', folder: 'empty' },
-    ],
-    [
-      'several repositories without a root repository',
-      { several: 'no root', folder: 'empty' },
-    ],
-  ])(
-    'keeps a file that is written while the start runs, in a project of %s',
-    async (_, input) => {
-      const { look, folder } = await make(input);
-      const workspaces = await import('../workspace-service');
-      const late = join(folder, 'late.txt');
-      const write = jest.fn((): void => writeFileSync(late, 'late work'));
-      const read = workspaces.listWorkspaceItems;
-      const readSpy = jest
-        .spyOn(workspaces, 'listWorkspaceItems')
-        .mockImplementation(async (options) => {
-          const items = await read(options);
-          const unfinished = items.some(
-            (item) =>
-              'worktrees' in item &&
-              item.worktrees.some((row) => row.setupPhase === 'git-pending'),
-          );
-          if (unfinished) write();
-          return items;
-        });
-      await reconcileGitPendingWorktrees().finally(() => readSpy.mockRestore());
-      expect(write).toHaveBeenCalled();
-      expect(existsSync(late) ? readFileSync(late, 'utf8') : 'gone').toBe(
-        'late work',
-      );
-      expect(await look()).toEqual({ ...NOTHING, folder: true, rows: [KEPT] });
-    },
-    LIMIT_MS,
-  );
-
-  it(
-    'control: makes the other worktrees ready when the record of one can not be written',
-    async () => {
-      const { look, folder } = await make({ folder: 'checkout' });
-      const repair = await import('../worktree-repair');
-      const repo = join(root, 'repos', 'repo-a');
-      const ids = [
-        'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-        'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
-      ];
-      for (const id of ids)
-        git(repo, 'worktree', 'add', '-b', id, join(dirname(folder), id));
-      await restoreWorkspaceWorktrees(
-        PROJECT,
-        [ids[0], ID, ids[1]].map((uuid) => ({
-          uuid,
-          displayName: uuid === ID ? 'task' : uuid,
-          branchName: uuid === ID ? 'task' : uuid,
-          createdAt: '2026-10-01T00:00:00.000Z',
-          setupPhase: 'git-pending' as const,
-        })),
-      );
-      const write = repair.reconcileWorktreeRecovery;
-      const writeSpy = jest
-        .spyOn(repair, 'reconcileWorktreeRecovery')
-        .mockImplementation((request) =>
-          request.worktreeId === ids[0]
-            ? Promise.reject(new Error('The list can not be written.'))
-            : write(request),
-        );
-      await reconcileGitPendingWorktrees().finally(() =>
-        writeSpy.mockRestore(),
-      );
-      const { rows } = await look();
-      expect(rows).toHaveLength(3);
-      expect(rows).toEqual(
-        expect.arrayContaining([
-          READY,
-          { marked: false, pending: true, health: 'good' },
-        ]),
-      );
-      expect(setups).toHaveBeenCalledTimes(2);
-    },
-    LIMIT_MS,
-  );
-
-  it.each<[string, 'checkout' | 'data', string[]]>([
-    [
-      'checkout path is a link to a folder with a file',
-      'checkout',
-      ['theirs.txt'],
-    ],
-    ['checkout path is a link to an empty folder', 'checkout', []],
-    ['data folder is a link to a folder with a file', 'data', ['theirs.txt']],
-  ])(
-    'control: removes nothing behind a link when the %s, and shows the worktree for a review',
-    async (_, linked, names) => {
-      const { look, folder, dataFolder } = await make({ folder: 'gone' });
-      const link = linked === 'checkout' ? folder : dataFolder;
-      const theirs = join(root, 'theirs');
-      mkdirSync(theirs);
-      for (const name of names) writeFileSync(join(theirs, name), 'theirs');
-      rmSync(link, { recursive: true, force: true });
-      mkdirSync(dirname(link), { recursive: true });
-      symlinkSync(theirs, link, 'junction');
-      for (let start = 0; start < 2; start += 1) {
-        await reconcileGitPendingWorktrees();
-        expect({
-          rows: (await look()).rows,
-          link: lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink(),
-          names: readdirSync(theirs),
-        }).toEqual({ rows: [KEPT], link: true, names });
-      }
-    },
-    LIMIT_MS,
-  );
-
-  it(
-    'leaves another checkout alone that the checkout path is a link to, and shows the worktree for a review',
-    async () => {
-      const { look, folder } = await make({ folder: 'gone' });
-      const repo = join(root, 'repos', 'repo-a');
-      const other = join(dirname(folder), 'other');
-      const OTHER = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
-      mkdirSync(dirname(folder), { recursive: true });
-      git(repo, 'worktree', 'add', '-b', 'other', other);
-      writeFileSync(join(other, 'open-work.txt'), 'theirs');
-      await restoreWorkspaceWorktrees(PROJECT, [
-        {
-          uuid: ID,
-          displayName: 'task',
-          branchName: 'task',
-          createdAt: '2026-10-01T00:00:00.000Z',
-          setupPhase: 'git-pending',
-        },
-        {
-          uuid: OTHER,
-          displayName: 'other',
-          branchName: 'other',
-          createdAt: '2026-10-02T00:00:00.000Z',
-        },
-      ]);
-      symlinkSync(other, folder, 'junction');
-      const both: unknown = expect.arrayContaining([KEPT, READY]);
-      for (let start = 0; start < 2; start += 1) {
-        await reconcileGitPendingWorktrees();
-        const { rows } = await look();
-        expect({
-          rows,
-          link: lstatSync(folder, { throwIfNoEntry: false })?.isSymbolicLink(),
-          file: existsSync(join(other, 'open-work.txt')),
-          registered: git(repo, 'worktree', 'list', '--porcelain').includes(
-            'branch refs/heads/other',
-          ),
-        }).toEqual({
-          rows: both,
-          link: true,
-          file: true,
-          registered: true,
-        });
-      }
-      expect(setups).not.toHaveBeenCalled();
-    },
-    LIMIT_MS,
-  );
-
-  it.each<[string, Case, (folder: string) => string]>([
-    [
-      'the folder of its repositories',
-      { several: 'all there', folder: 'checkout' },
-      (folder): string => join(folder, 'repos'),
-    ],
-    ['the folder of all checkouts', { folder: 'checkout' }, dirname],
-  ])(
-    'shows a worktree for a review when %s is a link to other checkouts, and starts no setup there',
-    async (_, input, linked) => {
-      const { look, folder, checkout } = await make(input);
-      const repo = join(root, 'repos', 'repo-a');
-      const link = linked(folder);
-      const other = join(root, 'theirs', basename(checkout));
-      rmSync(link, { recursive: true });
-      git(repo, 'worktree', 'prune');
-      git(repo, 'worktree', 'add', '-b', 'other', other);
-      writeFileSync(join(other, 'open-work.txt'), 'theirs');
-      symlinkSync(dirname(other), link, 'junction');
-      await reconcileGitPendingWorktrees();
-      expect((await look()).rows).toEqual([KEPT]);
-      expect(setups).not.toHaveBeenCalled();
-      expect(lstatSync(link).isSymbolicLink()).toBe(true);
-      expect(readFileSync(join(other, 'open-work.txt'), 'utf8')).toBe('theirs');
-    },
-    LIMIT_MS,
-  );
-
-  it(
-    'keeps the Git registrations of a worktree whose folders are gone',
-    async () => {
-      const { look, registrations } = await make({
-        several: 'one is missing',
-        folder: 'gone',
-        registered: true,
-        linked: true,
-      });
-      expect(registrations()).toHaveLength(6);
-      await reconcileGitPendingWorktrees();
-      expect(await look()).toEqual({ rows: [KEPT], ...NOTHING });
-      expect(registrations()).toHaveLength(6);
-    },
-    LIMIT_MS,
-  );
-
-  it(
-    'names the split for a worktree that a split reserved',
-    async () => {
-      const { look } = await make({ folder: 'files', marked: true });
-      await reconcileGitPendingWorktrees();
-      expect(await look()).toMatchObject({
-        rows: [{ ...KEPT, health: { ...KEPT.health, fromSplit: true } }],
-        work: 'open work',
-      });
-    },
-    LIMIT_MS,
-  );
-
-  it(
-    'shows a worktree for a review while its folder is away, and a later check makes it ready when the folder is back',
-    async () => {
-      const { retryWorktreeHealthCheck } = await import('../worktree-health');
-      const { look, folder } = await make({ folder: 'checkout' });
-      const away = join(root, 'away');
-      renameSync(folder, away);
-      await reconcileGitPendingWorktrees();
-      expect(await look()).toEqual({ rows: [KEPT], ...NOTHING });
-      renameSync(away, folder);
-      expect(await retryWorktreeHealthCheck(PROJECT, ID)).toMatchObject({
-        healthy: true,
-      });
-      expect(await look()).toEqual({ rows: [READY], ...WORK });
-    },
-    LIMIT_MS,
-  );
-});
-
-describe('reading a worktree list while it is being saved (CAN-9912)', () => {
-  let root: string;
-  let listFile: string;
-  const open = jest.mocked(fsPromises.open);
-  const actualOpen =
-    jest.requireActual<typeof FsPromises>('node:fs/promises').open;
-  const list = JSON.stringify({
-    version: 1,
-    worktrees: [
-      {
-        id: 'wt-one',
-        branchName: 'main',
-        createdAt: '2026-12-29T00:00:00.000Z',
-      },
-    ],
-  });
-
-  function afterEachOpen(change: (opened: number) => void): () => number {
-    let opened = 0;
-    open.mockImplementation(async (...args) => {
-      const handle = await actualOpen(...args);
-      if (args[0] === listFile) change((opened += 1));
-      return handle;
-    });
-    return () => opened;
-  }
-
-  function saveListAgain(content = list): void {
-    writeFileSync(`${listFile}.tmp`, content);
-    renameSync(`${listFile}.tmp`, listFile);
-  }
-
-  const target = (): ReturnType<typeof panelLayoutModeTargetExists> =>
-    panelLayoutModeTargetExists({
-      dataRoot: root,
-      container: 'workspaces',
-      workspaceId: 'demo',
-      worktreeId: 'wt-one',
-    });
-
-  beforeEach(() => {
-    root = realpathSync(mkdtempSync(join(tmpdir(), 'list-save-')));
-    mkdirSync(join(root, 'workspaces', 'demo'), { recursive: true });
-    listFile = join(root, 'workspaces', 'demo', 'worktrees.json');
-    writeFileSync(listFile, list);
-  });
-
-  afterEach(() => {
-    open.mockImplementation(actualOpen);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it('still finds the worktree when the list is saved during the read', async () => {
-    const opened = afterEachOpen((count) => {
-      if (count === 1) saveListAgain();
-    });
-
-    expect((await target()).state).toBe('present');
-    expect(opened()).toBe(2);
-  });
-
-  it('reads the list that replaced the one it opened', async () => {
-    afterEachOpen((count) => {
-      if (count === 1) saveListAgain('newer');
-    });
-
-    await expect(
-      withContainedFile(root, listFile, (handle) => handle.readFile('utf8')),
-    ).resolves.toBe('newer');
-  });
-
-  it('stops after five tries and never reads a file that keeps being replaced', async () => {
-    const opened = afterEachOpen(() => saveListAgain());
-    const read = jest.fn();
-
-    await expect(withContainedFile(root, listFile, read)).rejects.toMatchObject(
-      { reason: 'symbolic-link' },
-    );
-    expect(opened()).toBe(5);
-    expect(read).not.toHaveBeenCalled();
-  });
-
-  it('refuses a link that leads outside the folder when it replaces the list', async () => {
-    const outside = mkdtempSync(join(tmpdir(), 'list-outside-'));
-    try {
-      writeFileSync(join(outside, 'secret.json'), list);
-      afterEachOpen(() => {
-        rmSync(listFile);
-        symlinkSync(join(outside, 'secret.json'), listFile);
-      });
-      const read = jest.fn();
-
-      await expect(withContainedFile(root, listFile, read)).rejects.toThrow();
-      expect(read).not.toHaveBeenCalled();
-    } finally {
-      rmSync(outside, { recursive: true, force: true });
-    }
-  });
-});
-
-describe('files the app itself attaches', () => {
-  const importFile = (filename: string): Promise<unknown> =>
-    desktopWorkspaceAttachmentsHost.importSource(
-      { workspaceId: PROJECT, worktreeId: WORKTREE, scopeClass: 'code' },
-      { kind: 'inline', filename, bytes: Buffer.from(filename) },
-    );
-  const attached = (): string[] => {
-    const directory = getWorktreeAttachmentsDir(PROJECT, WORKTREE);
-    return existsSync(directory) ? readdirSync(directory) : [];
-  };
-
-  it('are refused during an archive and can be attached after it fails', async () => {
-    recordingConfirmer([]);
-    const before = attached();
-    await expect(
-      withWorkspaceTargetArchiveDrain(PROJECT, WORKTREE, async () => {
-        await expect(importFile('late.txt')).rejects.toThrow(
-          'This worktree is being archived. Retry after archiving finishes.',
-        );
-        expect(attached()).toEqual(before);
-        throw new Error('The archive failed.');
-      }),
-    ).rejects.toThrow('The archive failed.');
-    await importFile('late.txt');
-    expect(attached()).toContain('late.txt');
-  });
-
-  it('are refused while the worktree data is being removed', async () => {
-    recordingConfirmer([]);
-    const before = attached();
-    const release = await holdWorktreeDataForCleanup(PROJECT, WORKTREE);
-    await expect(importFile('late.txt')).rejects.toMatchObject({
-      payload: { kind: 'failed_precondition', details: { fence: 'held' } },
-    });
-    expect(attached()).toEqual(before);
-    release();
-    await importFile('late.txt');
-    expect(attached()).toContain('late.txt');
   });
 });

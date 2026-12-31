@@ -14,12 +14,19 @@ import {
   type RuntimeModule,
 } from '../../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../../runtime/errors';
+// The check is an ENOENT test, as main's for either provider CLI.
 import { isMissingClaudeExecutableError as isMissingExecutableError } from './claude-status';
 import {
   createProviderAuthStateMachine,
   fingerprintProviderAuthStatus,
   type ProviderAuthStateMachine,
 } from './state';
+
+// ---------------------------------------------------------------------------
+// `core.providerAuth.*` (CAN-9909 A3): the core daemon is the one writer of the
+// native Claude and Codex auth state. Both Settings probes run here and
+// publish to the same revision stream as main's routine session, Usage and
+// login observations.
 
 const AUTH_STATUS_CACHE_TTL_MS = 30_000;
 const PROBE_FAILURE_TTL_MS = 3_000;
@@ -32,22 +39,17 @@ export interface CoreProviderAuthStatusPort {
 export type CoreProviderAuthClaudeStatusPort = CoreProviderAuthStatusPort;
 
 export interface CoreProviderAuthModuleOptions {
+  /** Names this daemon run; defaults to a random id. */
   readonly epoch?: string;
   readonly now?: () => number;
+  /**
+   * The state machine to serve, so the daemon's own turn-start facts read
+   * the same snapshot (CAN-9909 G0-1); `epoch` and `now` then don't apply.
+   */
   readonly machine?: ProviderAuthStateMachine;
+  /** Live Claude CLI prober and user-supplied credential check for `core.providerAuth.claude.status`. */
   readonly claudeStatus?: CoreProviderAuthClaudeStatusPort;
   readonly codexStatus?: CoreProviderAuthStatusPort;
-}
-
-export interface CoreProviderAuthModule extends RuntimeModule {
-  readStatus(
-    provider: CoreProviderAuthProvider,
-    signal?: AbortSignal,
-    options?: {
-      readonly checkUserSupplied?: boolean;
-    },
-  ): Promise<CoreProviderAuthStatus>;
-  cliMissing(provider: CoreProviderAuthProvider): boolean;
 }
 
 function toOperationError(error: unknown): CanopyOperationError {
@@ -69,7 +71,7 @@ function toOperationError(error: unknown): CanopyOperationError {
 
 export function createCoreProviderAuthModule(
   options: CoreProviderAuthModuleOptions = {},
-): CoreProviderAuthModule {
+): RuntimeModule {
   const now = options.now ?? Date.now;
   const machine =
     options.machine ??
@@ -79,7 +81,6 @@ export function createCoreProviderAuthModule(
     });
   const listeners = new Set<(item: CoreProviderAuthEventsItem) => void>();
   const probes = new Map<CoreProviderAuthProvider, Promise<StatusResult>>();
-  const missingClis = new Set<CoreProviderAuthProvider>();
 
   const publish = (result: CoreProviderAuthObserveResult): void => {
     if (result.transition.outcome === 'superseded') return;
@@ -90,7 +91,9 @@ export function createCoreProviderAuthModule(
     for (const listener of Array.from(listeners)) {
       try {
         listener(item);
-      } catch {}
+      } catch {
+        // A failing subscriber must never block its siblings.
+      }
     }
   };
 
@@ -104,27 +107,35 @@ export function createCoreProviderAuthModule(
     try {
       userSupplied = await port.hasUserSuppliedCredential(signal);
     } catch {
+      // Fail-closed: never misreport a user-supplied credential on error.
       userSupplied = false;
     }
     return userSupplied ? { ...status, userSuppliedCredential: true } : status;
   };
-
-  const cancelled = (): CanopyOperationError =>
-    new CanopyOperationError({
-      kind: 'cancelled',
-      message: 'Authentication check was cancelled.',
-      retry: { kind: 'never' },
-    });
 
   const awaitWithSignal = <T>(
     promise: Promise<T>,
     signal?: AbortSignal,
   ): Promise<T> => {
     if (!signal) return promise;
-    if (signal.aborted) return Promise.reject(cancelled());
+    if (signal.aborted) {
+      return Promise.reject(
+        new CanopyOperationError({
+          kind: 'cancelled',
+          message: 'Authentication check was cancelled.',
+          retry: { kind: 'never' },
+        }),
+      );
+    }
     return new Promise<T>((resolve, reject) => {
       const onAbort = (): void => {
-        reject(cancelled());
+        reject(
+          new CanopyOperationError({
+            kind: 'cancelled',
+            message: 'Authentication check was cancelled.',
+            retry: { kind: 'never' },
+          }),
+        );
       };
       signal.addEventListener('abort', onAbort, { once: true });
       void promise.then(
@@ -149,17 +160,15 @@ export function createCoreProviderAuthModule(
     let failed = false;
     try {
       status = await port.probe();
-      missingClis.delete(provider);
     } catch (error) {
+      // Neither provider diagnostics nor the failed account response belong
+      // on the wire, including in the shared revision stream.
       failed = true;
-      const missing = isMissingExecutableError(error);
-      if (missing) missingClis.add(provider);
-      else missingClis.delete(provider);
       status = {
         authenticated: false,
         accountLabel: null,
         detail: null,
-        error: missing
+        error: isMissingExecutableError(error)
           ? provider === 'codex'
             ? 'Codex CLI is not installed.'
             : 'Claude CLI is not installed.'
@@ -200,7 +209,6 @@ export function createCoreProviderAuthModule(
     provider: CoreProviderAuthProvider,
     forceRefresh: boolean | undefined,
     signal?: AbortSignal,
-    checkUserSupplied = true,
   ): Promise<StatusResult> => {
     const port =
       provider === 'claude' ? options.claudeStatus : options.codexStatus;
@@ -213,26 +221,20 @@ export function createCoreProviderAuthModule(
     }
     const current = machine.snapshot();
     const cache = current.providers[provider].cache;
+    // A custom provider that needs no OpenAI login is stably indeterminate.
     const ttl =
       cache?.status.probeFailed && cache.status.probeRetryable !== false
         ? PROBE_FAILURE_TTL_MS
         : AUTH_STATUS_CACHE_TTL_MS;
-    const flagged = (
-      status: CoreProviderAuthStatus,
-    ): Promise<CoreProviderAuthStatus> =>
-      checkUserSupplied
-        ? withUserSuppliedFlag(port, status, signal)
-        : Promise.resolve(status);
     if (!forceRefresh && cache && now() - cache.checkedAtMs <= ttl) {
       return {
-        status: await flagged(cache.status),
+        status: await withUserSuppliedFlag(port, cache.status, signal),
         snapshot: current,
         transition: null,
       };
     }
     let pending = probes.get(provider);
     if (!pending) {
-      if (signal?.aborted) throw cancelled();
       pending = probe(provider, port).finally(() => {
         probes.delete(provider);
       });
@@ -241,11 +243,11 @@ export function createCoreProviderAuthModule(
     const result = await awaitWithSignal(pending, signal);
     return {
       ...result,
-      status: await flagged(result.status),
+      status: await withUserSuppliedFlag(port, result.status, signal),
     };
   };
 
-  const module = defineRuntimeModule({
+  return defineRuntimeModule({
     name: 'core.providerAuth',
     plane: 'core',
     services: [
@@ -303,17 +305,4 @@ export function createCoreProviderAuthModule(
       },
     },
   });
-  return {
-    ...module,
-    cliMissing: (provider) => missingClis.has(provider),
-    readStatus: async (provider, signal, readOptions) =>
-      (
-        await readStatus(
-          provider,
-          false,
-          signal,
-          readOptions?.checkUserSupplied ?? true,
-        )
-      ).status,
-  };
 }

@@ -1,5 +1,25 @@
+// Frame-rate rendering of streamed chat state (P2 renderer item 7).
+//
+// `chat:state-changed` arrives once per main-process commit, often several
+// times per frame while a reply streams, and each one used to re-run every
+// chat-store selector and commit React. This view sits between the chat store
+// and React: the store applies every committed event on arrival, exactly as
+// before, so every non-React reader and writer (store actions, IPC handlers,
+// command continuations, timers, store subscribers) observes the same state in
+// the same order. Only React's subscriptions read the view, whose snapshot
+// advances
+// - immediately for every store update, as before, unless the update ran
+//   inside `deferNotifications`;
+// - for deferred updates, once per animation frame, or earlier when any
+//   non-deferred update lands, on `flush()` (user input, unsubscribe), or
+//   when the window is hidden.
+// The snapshot is always a state the store actually held, and it only moves
+// forward, so React may skip intermediate frames of streamed content but
+// never renders updates out of order or drops the latest one.
+
 import type { StoreApi } from 'zustand';
 
+/** Upper bound on how long a deferred update waits for an animation frame. */
 export const CHAT_RENDER_FRAME_FALLBACK_MS = 50;
 
 export interface FrameScheduler {
@@ -7,9 +27,11 @@ export interface FrameScheduler {
   cancelFrame(handle: number): void;
   setTimer(callback: () => void, delayMs: number): number;
   clearTimer(handle: number): void;
+  /** True while the window is hidden and may not run animation frames. */
   isHidden(): boolean;
 }
 
+/** The window's animation-frame scheduler. */
 export function windowFrameScheduler(): FrameScheduler {
   return {
     requestFrame: (callback): number =>
@@ -26,9 +48,14 @@ export interface FrameBatchedStoreView<S> extends Pick<
   StoreApi<S>,
   'getState' | 'getInitialState' | 'subscribe'
 > {
+  /**
+   * Run `apply` (which updates the store) and publish its updates to React
+   * subscribers on the next animation frame instead of immediately.
+   */
   deferNotifications(scheduler: FrameScheduler, apply: () => void): void;
-  notifyOnce(apply: () => void): void;
+  /** Publish any deferred update now. */
   flush(): void;
+  /** True while a deferred update waits for its frame. */
   hasPendingNotification(): boolean;
 }
 
@@ -42,8 +69,6 @@ export function createFrameBatchedStoreView<S>(
   let pending: FrameScheduler | null = null;
   let frame: number | null = null;
   let timer: number | null = null;
-  let applying = 0;
-  let changed = false;
 
   const cancelScheduled = (): void => {
     if (pending) {
@@ -57,7 +82,6 @@ export function createFrameBatchedStoreView<S>(
 
   const publish = (): void => {
     cancelScheduled();
-    changed = false;
     const previous = snapshot;
     snapshot = store.getState();
     if (Object.is(previous, snapshot)) return;
@@ -76,19 +100,8 @@ export function createFrameBatchedStoreView<S>(
       schedule(deferring);
       return;
     }
-    if (applying > 0) changed = true;
-    else publish();
+    publish();
   });
-
-  const notifyOnce = (apply: () => void): void => {
-    applying += 1;
-    try {
-      apply();
-    } finally {
-      applying -= 1;
-      if (applying === 0 && changed) publish();
-    }
-  };
 
   return {
     getState: (): S => snapshot,
@@ -103,15 +116,14 @@ export function createFrameBatchedStoreView<S>(
       const outer = deferring;
       deferring = scheduler;
       try {
-        notifyOnce(apply);
+        apply();
       } finally {
         deferring = outer;
       }
     },
-    notifyOnce,
     flush(): void {
-      if (pending || changed) publish();
+      if (pending) publish();
     },
-    hasPendingNotification: (): boolean => pending !== null || changed,
+    hasPendingNotification: (): boolean => pending !== null,
   };
 }

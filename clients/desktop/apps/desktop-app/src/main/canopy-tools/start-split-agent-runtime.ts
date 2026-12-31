@@ -5,7 +5,11 @@ import {
   type ClaudeForkToolResult,
   type PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  BOT_PRIMARY_SCOPE_ID,
+  botIdForProjectId,
+  isBotProjectId,
+} from '@canopy/protocol/chat-targets';
 import { drainCurrentSessionEvents } from '@canopy/desktop-shared/node/agent/session/session-event-router';
 import { resolvePersistedChatExecutionHarness } from '@canopy/desktop-shared/types';
 import {
@@ -14,8 +18,16 @@ import {
 } from '@canopy/desktop-shared/lib/pending-system-instructions';
 import { withChatAddressChangedInstruction } from '@canopy/desktop-shared/lib/chat-address-prompt';
 import { agentChatAddress } from '../lib/agent-chat-address';
-import { sendWorktreeChatMessage } from '../services/chat-service';
+import { getChatStateService } from '../services/chat-state-service';
+import {
+  buildExistingTabDispatchOptions,
+  sendWorktreeChatMessage,
+} from '../services/chat-service';
 import { clonePersistedWorktreeTab } from '../lib/worktree-open-tabs-fork';
+import {
+  readMcpServersBefore,
+  saveReturningChats,
+} from '../lib/inherited-plugin-defaults-normalization';
 import {
   resolveWorktreeCwd,
   resolveWorktreeTargetIds,
@@ -32,7 +44,7 @@ import {
 } from '../lib/worktree-service';
 import { startProjectWorktreePostCreateSetup } from '../lib/project-worktree-runtime';
 import { startWorkspaceWorktreePostCreateSetup } from '../lib/workspace-worktree-runtime';
-import { forkCodexThreadForNewChat } from '../canopy-runtime/daemon-codex-thread-fork-route';
+import { forkCodexThreadByIdViaOneShot } from '@canopy/core-runtime/node/agent/providers/codex';
 import {
   forkOpenCodeSessionByIdViaOneShot,
   discardUnpublishedOpenCodeFork,
@@ -42,6 +54,8 @@ import {
   interfaceToolAudience,
 } from '@canopy/desktop-shared/node/agent/interface-tool-binding';
 import { presentAppAdvisorAction } from '../app-advisor/presentation-tools';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
+import { activeAgentCoreOperations } from './active-agent-core-operations';
 import {
   AGENT_CHAT_INTERFACE_TEXTS,
   agentChatInterfacePresent,
@@ -51,25 +65,20 @@ import type { WorktreeActionRuntime } from './worktree-actions';
 import { isClaudeChainUuid } from '@canopy/desktop-shared/lib/claude-fork-resume-point';
 import { closeRejectedSplitAgentStartup } from '../services/split-agent-startup';
 import { readBotModeOriginsStamp } from '../bots/bot-mode-origins';
-import {
-  admitHostedSplit,
-  checkedStarter,
-  HOSTED_SPLIT_SEND_OPTIONS,
-  hostedSplitCleanup,
-  hostedSplitCommand,
-  hostedSplitFirstSend,
-  publishHostedSplit,
-  readHostedSplitSource,
-  SPLIT_TASK_INSTRUCTION_ID,
-  splitStarterForDaemon,
-} from './hosted-split-agent';
-import { sendSplitThroughDaemon } from './split-agent-daemon-send';
 
+/** What the source's split tool call returns to the forked chat itself. */
 const FORK_TOOL_RESULT =
   'This is the independent forked chat. The source chat continues separately.';
 const FORK_SIBLING_TOOL_RESULT =
   'Not run in this fork; the call belongs to the source chat.';
 
+/**
+ * Where a Claude fork of a chat taken inside its own split tool call resumes.
+ * The snapshot ends on the assistant entry that made the call, which the fork
+ * resumes at (the SDK anchors only on assistant entries) while answering every
+ * call still open there. Returns `undefined` when the snapshot has no open
+ * call, so the normal transcript-derived anchor applies.
+ */
 function claudeSplitForkAnchor(
   messages: readonly PersistedChatMessage[],
 ): { resumeAt: string; toolResults: ClaudeForkToolResult[] } | undefined {
@@ -110,12 +119,32 @@ function claudeSplitForkAnchor(
   };
 }
 
+/**
+ * CAN-5830: a branched agent's prompt counts as queued only when the core
+ * send applied it; a refused send fails the start, so its cleanup runs.
+ */
+export function assertBranchedPromptQueued(receipt: {
+  outcome: string;
+  reason?: string;
+}): void {
+  if (receipt.outcome === 'applied' || receipt.outcome === 'already_applied')
+    return;
+  throw new Error(
+    receipt.reason ?? 'Could not queue the branched agent prompt.',
+  );
+}
+
+/** Starts a separate user-visible chat; never waits for its agent turn. */
 export async function startSplitAgent(
   kind: 'start_forked_agent' | 'start_branched_agent',
   input: { followUpInstruction: string },
   runtime: WorktreeActionRuntime & {
     appAdvisorSurfaces?: AppAdvisorToolRuntimeSurfaces;
   },
+  /**
+   * The calling runtime's declaration (CAN-10162 C4): a fork carries a Bot
+   * mode stamp only from a declared chat turn or a Bot's chat.
+   */
   caller: { readonly chatTurn: boolean },
 ): Promise<{
   ok: true;
@@ -131,12 +160,16 @@ export async function startSplitAgent(
     chatId: sourceChatId,
   } = runtime;
   runtime.signal?.throwIfAborted();
-  const sourceChat = {
-    projectId,
-    worktreeId: sourceWorktreeId,
-    chatId: sourceChatId,
-  };
-  await admitHostedSplit(sourceChat, caller);
+  if (
+    sourceWorktreeId === BOT_PRIMARY_SCOPE_ID &&
+    botIdForProjectId(projectId)?.startsWith('bot_')
+  ) {
+    await getChatStateService().assertPrimaryTabsUnprotected(
+      { projectId, worktreeId: sourceWorktreeId },
+      [sourceChatId],
+      'fork',
+    );
+  }
   if (
     kind === 'start_branched_agent' &&
     runtime.executionScope === 'directory'
@@ -147,6 +180,7 @@ export async function startSplitAgent(
     throw new Error('Starting a branched agent requires a Code worktree chat.');
   }
   if (
+    // Default Bot only: this compatibility restriction is for the legacy global slot.
     projectId === APP_ADVISOR_PROJECT_ID &&
     sourceWorktreeId === APP_ADVISOR_WORKTREE_ID
   ) {
@@ -172,6 +206,8 @@ export async function startSplitAgent(
   if (kind === 'start_branched_agent' && config?.type === 'cowork') {
     throw new Error('Starting a branched agent requires a worktree chat.');
   }
+  // CAN-5830 D9: a branched agent starts only while a person can see it,
+  // before anything is created.
   if (
     kind === 'start_branched_agent' &&
     !agentChatInterfacePresent({
@@ -188,22 +224,42 @@ export async function startSplitAgent(
     })
   )
     throw new Error(AGENT_CHAT_INTERFACE_TEXTS.needsWindow);
+  const state = getChatStateService();
+  // Only a Bot root holds a Primary chat; other projects have none to protect.
+  if (isBotProjectId(projectId))
+    await state.assertPrimaryTabsUnprotected(
+      { projectId, worktreeId: sourceWorktreeId },
+      [sourceChatId],
+      'fork',
+    );
   await drainCurrentSessionEvents({
     projectId,
     worktreeId: sourceWorktreeId,
     chatId: sourceChatId,
   });
-  const {
-    tab: source,
-    options: sourceOptions,
-    route,
-  } = await readHostedSplitSource(sourceChat, caller);
+  // Before the source: the defaults it ran under (CAN-7661).
+  const before = await readMcpServersBefore(sourceTarget.projectId);
+  const tabs = await state.getCompatibilityTabs(
+    {
+      projectId,
+      worktreeId: sourceWorktreeId,
+    },
+    { chatIds: [sourceChatId] },
+  );
+  const source = tabs.tabs.find((tab) => tab.id === sourceChatId);
   runtime.signal?.throwIfAborted();
-  if (source.kind === 'file' || source.readOnly || !source.messages.length) {
+  if (
+    !source ||
+    source.kind === 'file' ||
+    source.readOnly ||
+    !source.messages.length
+  ) {
     throw new Error(
       'The source must be an existing editable chat with conversation history.',
     );
   }
+  // Copy before any asynchronous work. Streaming events continue to mutate only
+  // the source; lifecycle markers in the copy are settled by the normal fork helper.
   const sourceRoot = resolveWorktreeCwd(
     projectId,
     sourceWorktreeId,
@@ -223,7 +279,11 @@ export async function startSplitAgent(
     new Date().toISOString(),
   );
   if (!cloned) throw new Error('The source chat cannot be forked.');
+  // Metadata crosses the split boundary here; canonical persistence below
+  // streams the complete source transcript and its artifact closure.
   cloned.messages = [];
+  // These tools create native chats even when invoked from a managed terminal.
+  // A copied terminal interface must not wait for a user to mount a terminal.
   cloned.interfaceMode = 'canopy';
   const harness = resolvePersistedChatExecutionHarness(source);
   const isOpenCode =
@@ -235,6 +295,7 @@ export async function startSplitAgent(
   const transcriptFork =
     harness === 'cursor' || source.providerType === 'cursor';
   if (transcriptFork) {
+    // Retries need a provider-owned stable receipt before startup can open.
     throw new Error(
       kind === 'start_branched_agent'
         ? 'Branched agents are not available for Cursor chats.'
@@ -279,20 +340,24 @@ export async function startSplitAgent(
       return;
     }
     if (harness !== 'codex' || !source.sdkSessionId) return;
-    cloned.sdkSessionId = await forkCodexThreadForNewChat({
+    cloned.sdkSessionId = await forkCodexThreadByIdViaOneShot({
+      cwd: destinationRoot,
       projectId: destinationProjectId,
       worktreeId: destinationWorktreeId,
       chatId,
-      ...(source.selectedRepoId
-        ? { selectedRepoId: source.selectedRepoId }
-        : {}),
       sourceThreadId: source.sdkSessionId,
-      ...(source.modelConfig ? { modelConfig: source.modelConfig } : {}),
+      sourceProjectId: projectId,
+      sourceWorktreeId,
+      sourceChatId,
+      pluginSelections: source.pluginSelections,
+      modelConfig: source.modelConfig,
     });
   };
   try {
     runtime.signal?.throwIfAborted();
     if (kind === 'start_forked_agent') {
+      // Fork while the source context is current, before worktree setup. Failing
+      // here must not acknowledge a context-preserving start that never happened.
       await forkProviderContext(projectId, sourceWorktreeId, sourceRoot);
     }
     runtime.signal?.throwIfAborted();
@@ -364,6 +429,8 @@ export async function startSplitAgent(
             branchedProviderForkError ??= new Error(
               'The new worktree requires repair before starting a branched agent.',
             );
+            // A repair detour keeps the setup pending, so no settlement
+            // ends this wait.
             completeBranchedProviderFork();
           }
           runtime.interfacePort.publishWorktreeNeedsRepair(event);
@@ -403,12 +470,14 @@ export async function startSplitAgent(
       cloned.title = label.startsWith('Fork: ') ? label : `Fork: ${label}`;
       delete cloned.description;
     }
+    // Keep the visible prompt short. The ordinary one-shot instruction path
+    // supplies the handoff to either provider and consumes it on accepted send.
     cloned.pendingSystemInstructions = [
       ...(cloned.pendingSystemInstructions ?? []).filter(
-        (instruction) => instruction.id !== SPLIT_TASK_INSTRUCTION_ID,
+        (instruction) => instruction.id !== 'independent-agent-start',
       ),
       {
-        id: SPLIT_TASK_INSTRUCTION_ID,
+        id: 'independent-agent-start',
         text: sanitizeSystemInstructionText(
           [
             ...handoff,
@@ -423,27 +492,140 @@ export async function startSplitAgent(
       agentChatAddress(destinationProjectId, worktreeId, cloned.id),
       agentChatAddress(projectId, sourceWorktreeId, sourceChatId),
     );
+    // A Claude fork is taken inside the source's own split call; see
+    // `claudeSplitForkAnchor`. Branches keep the transcript-derived anchor.
     const splitAnchor =
       kind === 'start_forked_agent' &&
       harness === 'claude' &&
       source.sdkSessionId
         ? claudeSplitForkAnchor(source.messages)
         : undefined;
+    const sourceScope = { projectId, worktreeId: sourceWorktreeId };
     const destinationScope = { projectId: destinationProjectId, worktreeId };
+    const atMessageId = cloned.forkedFrom?.atMessageId;
     let turnAccepted = false;
     runtime.signal?.throwIfAborted();
     canonicalPublicationStarted = true;
+    // From this point a failed write may still have published the new tab.
+    // Roll back only this unique destination, through the canonical owner.
     try {
       runtime.signal?.throwIfAborted();
-      await publishHostedSplit(
-        sourceChat,
-        destinationScope,
-        cloned,
-        sourceOptions.interfaceMode,
-        { options: sourceOptions, route },
+      // The source was read before the worktree was made: a fill since then
+      // must not reach a choice the source made.
+      const persisted = await saveReturningChats(
+        sourceTarget.projectId,
+        before,
+        async (keep) => {
+          const copy = keep(cloned);
+          if (kind === 'start_branched_agent') {
+            await state.copyStorageChats(
+              sourceScope,
+              destinationScope,
+              {
+                version: 1,
+                tabs: [copy],
+                activeTabId: chatId,
+              },
+              { version: 1, archived: [] },
+              { [chatId]: sourceChatId },
+              undefined,
+              atMessageId ? { [chatId]: atMessageId } : undefined,
+              undefined,
+              undefined,
+              'fork',
+            );
+            return null;
+          }
+          return state.command({
+            schemaVersion: 1,
+            commandId: randomUUID(),
+            projectId,
+            worktreeId: sourceWorktreeId,
+            command: {
+              type: 'chat.fork_tab',
+              sourceTabId: sourceChatId,
+              targetTabId: chatId,
+              // The private native transfer above already supplied the context.
+              ...(isOpenCode ? { cloneMode: 'continuation' as const } : {}),
+              ...(atMessageId ? { atMessageId } : {}),
+              destinationTab: copy,
+            },
+          });
+        },
       );
+      if (persisted !== null) {
+        if (persisted.outcome !== 'applied') {
+          throw new Error(
+            persisted.reason ?? 'The source chat cannot be forked canonically.',
+          );
+        }
+        // Canonical fork construction clears independently forked session IDs until
+        // the native context transfer settles. This path already awaited that fork,
+        // so publish the resulting independent thread before dispatch.
+        if ((harness === 'codex' || isOpenCode) && cloned.sdkSessionId) {
+          await state.updateCompatibilityTab(
+            destinationScope,
+            chatId,
+            (tab) => ({ ...tab, sdkSessionId: cloned.sdkSessionId }),
+            undefined,
+            { metadataOnly: true },
+          );
+        }
+        // Canonical fork construction cannot anchor a Claude fork on the open
+        // split call and marks it fresh; the first send below resumes at that
+        // call instead, so restore the carried session and its fork marker. A
+        // CLI refusal still re-marks the fork fresh on its init event.
+        if (splitAnchor && source.sdkSessionId) {
+          const sourceSessionId = source.sdkSessionId;
+          await state.updateCompatibilityTab(
+            destinationScope,
+            chatId,
+            (tab) => {
+              const forkedFrom = tab.forkedFrom
+                ? { ...tab.forkedFrom, resumePointRequired: true }
+                : undefined;
+              if (forkedFrom) delete forkedFrom.modelContext;
+              return {
+                ...tab,
+                sdkSessionId: sourceSessionId,
+                claudeForkSessionOnNextSend: true,
+                ...(forkedFrom ? { forkedFrom } : {}),
+              };
+            },
+            undefined,
+            { metadataOnly: true },
+          );
+        }
+      }
       runtime.signal?.throwIfAborted();
-      if (kind === 'start_branched_agent')
+      if (kind === 'start_branched_agent') {
+        // Main's chat send holds the prompt while the new worktree's Git
+        // setup runs (CAN-5830); the reveal is a best-effort presentation.
+        const commandId = `agent-branched-send:${chatId}`;
+        const receipt = await activeAgentCoreOperations(
+          'chatActions',
+        ).instruction(
+          'core.chat.message.send',
+          {
+            scope: { workspaceId: destinationProjectId, worktreeId },
+            commandId,
+            chatId,
+            messageId: randomUUID(),
+            text: 'Continue',
+            _meta: { idempotencyKey: commandId },
+          },
+          {
+            caller: {
+              principalId: 'local-desktop-user',
+              clientInstanceId: `agent-action:${sourceChatId}`,
+              authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+              interfaceKind: 'mcp',
+              grants: ['core.chat.write'],
+            },
+            metadata: { idempotencyKey: commandId },
+          },
+        );
+        assertBranchedPromptQueued(receipt);
         await presentAppAdvisorAction({
           action: {
             type: 'worktree-chat.open_tab',
@@ -461,40 +643,26 @@ export async function startSplitAgent(
               interfaceToolAudience(sourceChatId),
             ) ?? [],
         }).catch(() => undefined);
-      const botModeOrigins = await readBotModeOriginsStamp({
-        projectId,
-        worktreeId: sourceWorktreeId,
-        chatId: sourceChatId,
-        chatTurn: caller.chatTurn,
-      });
-      runtime.signal?.throwIfAborted();
-      if (route === 'daemon')
-        await sendSplitThroughDaemon(
-          {
-            ...hostedSplitFirstSend(sourceOptions, cloned),
-            ...destinationScope,
-            chatId,
-            text: 'Continue',
-            botModeOrigins:
-              botModeOrigins ?? (await splitStarterForDaemon(sourceChat)),
-          },
-          {
-            signal: runtime.signal,
-            onTurnAccepted: () => {
-              turnAccepted = true;
-            },
-          },
-          hostedSplitCommand,
+      } else {
+        const dispatch = await buildExistingTabDispatchOptions(
+          destinationProjectId,
+          worktreeId,
+          chatId,
         );
-      else {
-        const unrecorded =
-          caller.chatTurn &&
-          botModeOrigins === undefined &&
-          (await checkedStarter(sourceChat)) === undefined;
+        // A fork of a Bot chat carries the Bots that started the forking
+        // turn, so it acts no higher than they may (CAN-10162 C3).
+        const botModeOrigins = await readBotModeOriginsStamp({
+          projectId,
+          worktreeId: sourceWorktreeId,
+          chatId: sourceChatId,
+          chatTurn: caller.chatTurn,
+        });
+        // The transcript-derived anchor refuses the open split call and would
+        // start the fork fresh; resume at the call and answer it instead.
         runtime.signal?.throwIfAborted();
         await sendWorktreeChatMessage(
           {
-            ...hostedSplitFirstSend(sourceOptions, cloned),
+            ...dispatch,
             ...(splitAnchor && source.sdkSessionId
               ? {
                   sdkSessionId: source.sdkSessionId,
@@ -508,12 +676,12 @@ export async function startSplitAgent(
             worktreeId,
             chatId,
             text: 'Continue',
+            // The fork carries on its source chat's work; its own completion
+            // is not something a person is waiting on.
             turnSource: 'agent',
             ...(botModeOrigins === undefined ? {} : { botModeOrigins }),
-            ...(unrecorded && { botModeOriginsUnrecorded: true as const }),
           },
           {
-            ...HOSTED_SPLIT_SEND_OPTIONS,
             getWindow: runtime.getWindow,
             admissionSignal: runtime.signal,
             onTurnAccepted: () => {
@@ -538,7 +706,7 @@ export async function startSplitAgent(
       return await closeRejectedSplitAgentStartup(
         { ...destinationScope, chatId },
         error,
-        hostedSplitCleanup,
+        state,
       );
     }
   } catch (error) {

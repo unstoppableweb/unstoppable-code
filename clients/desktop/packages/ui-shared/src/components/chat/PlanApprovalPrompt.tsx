@@ -28,6 +28,7 @@ import {
 import { ComposerPromptTextRow } from './ComposerPromptTextRow';
 import { PlanCopyAction, type PlanCopyState } from './PlanCopyAction';
 
+/** One answer row of the plan prompt. */
 export interface PlanApprovalOption {
   readonly label: string;
   readonly onSelect: () => void;
@@ -35,15 +36,23 @@ export interface PlanApprovalOption {
   readonly testId: string;
 }
 
+/**
+ * Comments on the waiting plan that the agent has not received. The host
+ * counts them and sends them; the prompt only warns and offers the action.
+ */
 export interface PlanApprovalUnsentComments {
   readonly count: number;
   readonly onSend: () => void;
+  /** A send is in flight; the action is disabled until it settles. */
   readonly sending?: boolean;
-  readonly reason?: string;
 }
 
 const ROW_GLYPH_CLASS = COMPOSER_PROMPT_ROW_GLYPH_CLASS;
 
+/**
+ * One numbered answer row of a composer prompt: the plan prompt's answers and
+ * the question prompt's options. The caller supplies the circle and label.
+ */
 export const ComposerPromptRowButton = forwardRef<
   HTMLButtonElement,
   Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'className' | 'type'>
@@ -58,6 +67,10 @@ export const ComposerPromptRowButton = forwardRef<
   );
 });
 
+/**
+ * The unsent comments row's circle: the numbers' circle in the warning ink,
+ * so the row reads as an answer that needs attention.
+ */
 const UNSENT_COMMENTS_GLYPH_CLASS =
   'flex size-8 shrink-0 items-center justify-center rounded-full bg-warning-subtle inset-ring-[length:var(--border-hairline)] inset-ring-line-attention fg-warning';
 
@@ -71,14 +84,45 @@ function unsentCommentsLabel({
     : `Address ${count} comments first`;
 }
 
+/** The composer box while the prompt shows; see {@link COMPOSER_PROMPT_BOX_CLASS}. */
 export const PLAN_APPROVAL_BOX_CLASS = COMPOSER_PROMPT_BOX_CLASS;
 
+/** The text row, led by its pen; see {@link COMPOSER_PROMPT_TEXT_ROW_WITH_GLYPH_CLASS}. */
 export const PLAN_APPROVAL_TEXT_ROW_CLASS =
   COMPOSER_PROMPT_TEXT_ROW_WITH_GLYPH_CLASS;
 
+/** The text row's editor container; see {@link COMPOSER_PROMPT_EDITOR_CONTAINER_CLASS}. */
 export const PLAN_APPROVAL_EDITOR_CONTAINER_CLASS =
   COMPOSER_PROMPT_EDITOR_CONTAINER_CLASS;
 
+/**
+ * The composer while the agent waits for its plan to be approved: it asks
+ * `Implement this plan?` and offers numbered answers above the text row,
+ * where typing tells the agent what to change instead. The host renders the
+ * text row (its editor, microphone and send) as `children`, inside
+ * {@link PLAN_APPROVAL_TEXT_ROW_CLASS}.
+ *
+ * Copy plan sits beside Open plan and only copies: it never answers, opens
+ * or closes the prompt (CAN-5354).
+ *
+ * An answer acts as soon as it is clicked. With focus on an answer, 1-9 pick
+ * one, the arrow keys move between them, and Escape (anywhere in the prompt)
+ * closes it; the plan keeps waiting. A host whose prompt does not close, such
+ * as the Feed's, omits `onClose` and with it the close button.
+ *
+ * With `unsentComments`, one more answer above the text row offers to send
+ * comments the agent has not received. Numbers approve and icons give
+ * feedback, so it leads with a message icon in the warning ink, beside the
+ * text row's pen. Implement stays available; the row warns, not gates.
+ *
+ * With `revisionNumber`, the prompt names the waiting revision of a tracked
+ * plan, `Implement Revision N?`; without a known whole number from 1 up it
+ * asks `Implement this plan?` (CAN-9481, replacing CAN-5431's revised title).
+ *
+ * With `readOnlyHint`, this viewer can't answer: the prompt says where to,
+ * as the question prompt does, the host offers no answers, and the text row
+ * is left out, since a note can't be sent from here either (CAN-8569).
+ */
 export function PlanApprovalPrompt({
   options,
   revisionNumber,
@@ -91,20 +135,36 @@ export function PlanApprovalPrompt({
   children,
 }: {
   readonly options: readonly PlanApprovalOption[];
+  /**
+   * The tracked plan's waiting revision. Omit it when unknown (Ledger,
+   * gallery and untracked proposals), never inferring it from an earlier
+   * proposal; the prompt then asks generically.
+   */
   readonly revisionNumber?: number;
+  /** Collapse only the controls, retaining the mounted draft editor. */
   readonly expanded?: boolean;
+  /** Opens the plan to read; absent until the plan is tracked. */
   readonly onOpenPlan?: () => void;
+  /**
+   * The waiting plan's Markdown for Copy plan, matched to this proposal by
+   * the host; absent, the prompt offers no Copy plan.
+   */
   readonly planCopy?: PlanCopyState;
+  /** Closes the prompt and keeps the plan waiting; absent when it can't close. */
   readonly onClose?: () => void;
+  /** Comments on this plan the agent has not received; absent when none. */
   readonly unsentComments?: PlanApprovalUnsentComments;
+  /** Why this viewer can't answer; shown in place of the answers and the text row. */
   readonly readOnlyHint?: string;
+  /** The text row. */
   readonly children: ReactNode;
 }): JSX.Element {
   const titleId = useId();
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const comments =
     unsentComments && unsentComments.count > 0 ? unsentComments : null;
-  const rowCount = options.length + (comments && !comments.reason ? 1 : 0);
+  // The arrow keys also reach the comments row, after the numbered answers.
+  const rowCount = options.length + (comments ? 1 : 0);
 
   const focusRow = (index: number): void => {
     rowRefs.current[index]?.focus();
@@ -141,6 +201,8 @@ export function PlanApprovalPrompt({
         <>
           <ComposerPromptHeader
             align="center"
+            // The composer's own controls in the primary ink: Copy and Open
+            // as labeled capsules led by an icon, named for the plan.
             actions={
               (planCopy || onOpenPlan) && (
                 <>
@@ -153,6 +215,7 @@ export function PlanApprovalPrompt({
                   )}
                   {onOpenPlan && (
                     <ComposerIconButton
+                      capsule
                       autoWidth
                       tone="strong"
                       aria-label="Open plan"
@@ -200,39 +263,28 @@ export function PlanApprovalPrompt({
               </ComposerPromptRowButton>
             ))}
             {comments && (
-              <div
-                className={comments.reason && 'grid grid-cols-2 items-center'}
+              <ComposerPromptRowButton
+                ref={(element): void => {
+                  rowRefs.current[options.length] = element;
+                }}
+                disabled={comments.sending === true}
+                data-testid="chat-plan-send-comments"
+                onClick={comments.onSend}
+                onKeyDown={(event): void =>
+                  handleRowKeyDown(event, options.length)
+                }
               >
-                <ComposerPromptRowButton
-                  ref={(element): void => {
-                    rowRefs.current[options.length] = element;
-                  }}
-                  disabled={comments.sending === true || !!comments.reason}
-                  data-testid="chat-plan-send-comments"
-                  onClick={comments.onSend}
-                  onKeyDown={(event): void =>
-                    handleRowKeyDown(event, options.length)
-                  }
-                >
-                  <span aria-hidden className={UNSENT_COMMENTS_GLYPH_CLASS}>
-                    <MessageIcon size={16} />
-                  </span>
-                  <span className="min-w-0 flex-1 truncate">
-                    {unsentCommentsLabel(comments)}
-                  </span>
-                </ComposerPromptRowButton>
-                {comments.reason && (
-                  <p
-                    role="status"
-                    className="px-2 text-right text-xs fg-secondary"
-                  >
-                    {comments.reason}
-                  </p>
-                )}
-              </div>
+                <span aria-hidden className={UNSENT_COMMENTS_GLYPH_CLASS}>
+                  <MessageIcon size={16} />
+                </span>
+                <span className="min-w-0 flex-1 truncate">
+                  {unsentCommentsLabel(comments)}
+                </span>
+              </ComposerPromptRowButton>
             )}
           </div>
           {readOnlyHint !== undefined && (
+            // Padded, not a margin, so the box owns its spacing.
             <div className="px-1">
               <Notice
                 errorSource="chat-plan-approval-notice"
@@ -245,6 +297,7 @@ export function PlanApprovalPrompt({
           )}
         </>
       )}
+      {/* The note is one more answer: a pen in the numbers' column. */}
       {readOnlyHint === undefined && (
         <ComposerPromptTextRow withPen={expanded} plain={!expanded}>
           {children}

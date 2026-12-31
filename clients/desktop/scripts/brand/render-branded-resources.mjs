@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// Renders shared resource templates and brand-specific skills into the brand cache.
+// Usage: node scripts/brand/render-branded-resources.mjs [--brand <id>]
 
 import {
   existsSync,
@@ -72,6 +74,16 @@ function replacePathTokens(value, brand) {
   return replaceTokens(value, brand);
 }
 
+// Token replacement must only ever touch text files. Reading a binary file
+// (e.g. the code-graph grammar/runtime `.wasm` blobs) as utf8 replaces every
+// invalid byte sequence with U+FFFD, so writing the decoded string back
+// corrupts the file even when no token matches — a branded
+// web-tree-sitter.wasm rendered this way inflated ~8% and failed
+// WebAssembly.instantiate with "unknown section code #0x1e @+28" in the dev
+// app (dev resource resolution prefers `.cache/brand/<id>/resources` over the
+// pristine workspace tree). A file is treated as text only when its bytes
+// survive a utf8 decode/encode round trip losslessly; everything else is
+// copied byte-for-byte with no token replacement.
 export function renderResourceFile(sourcePath, targetPath, brand) {
   const raw = readFileSync(sourcePath);
   const decoded = raw.toString('utf8');
@@ -97,6 +109,11 @@ function copyWithTokens(sourceDir, targetDir, brand) {
   }
 }
 
+/**
+ * Renders only the bundled pipeline definitions, with the brand's tokens,
+ * into `targetDir` from the current sources, so a daemon build never stages
+ * a stale brand cache (CAN-5092).
+ */
 export function renderBrandedPipelines(brand, targetDir, options = {}) {
   const sourceResources =
     options.sourceResources ??
@@ -105,6 +122,12 @@ export function renderBrandedPipelines(brand, targetDir, options = {}) {
   copyWithTokens(join(sourceResources, 'pipelines'), targetDir, brand);
 }
 
+/**
+ * Renders the bundled skills, with the brand's tokens, into `targetDir`: the
+ * shared templates, then the brand's own skills over them. The desktop's
+ * resources and the daemon's staged copy (CAN-4483) both render through here,
+ * so the two trees hold the same skills.
+ */
 export function renderBrandedSkills(brand, targetDir, options = {}) {
   const sourceSkillTemplates =
     options.sourceSkillTemplates ?? join(repoRoot, 'brand-templates', 'skills');
@@ -227,6 +250,9 @@ export function renderBrandedResources(brand, options = {}) {
   return targetResources;
 }
 
+// Dev processes and concurrent tests read the target while it is re-rendered.
+// Each rename atomically replaces one entry, so a reader sees either the old
+// or the new version of every file that both trees contain, never neither.
 function replaceTree(sourceDir, targetDir) {
   const existing = lstatSync(targetDir, { throwIfNoEntry: false });
   if (!existing?.isDirectory()) {
@@ -237,6 +263,7 @@ function replaceTree(sourceDir, targetDir) {
       renameSync(sourceDir, targetDir);
       return;
     } catch (error) {
+      // A concurrent render of the same brand created the directory first.
       if (error?.code !== 'ENOTEMPTY' && error?.code !== 'EEXIST') {
         throw error;
       }

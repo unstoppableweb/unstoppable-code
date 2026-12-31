@@ -95,20 +95,41 @@ export const CoreApprovalRequestSchema = z.strictObject({
 });
 export type CoreApprovalRequest = z.output<typeof CoreApprovalRequestSchema>;
 
+/**
+ * The minor schema revision of `core.approval.request.list` (protocol rule
+ * 5): each request's `presentation` and the result's `viewer` (CAN-6092).
+ */
 export const CORE_APPROVAL_REQUEST_LIST_SCHEMA_REVISION = 2;
 
+/**
+ * Revision 3 adds `presentation.deferredAt`: when Core deferred a pending
+ * request past its turn, so an answer resumes the chat (REG-3134).
+ */
 export const CORE_APPROVAL_REQUEST_LIST_DEFERRED_REVISION = 3;
 
+/**
+ * One negotiated revision across list (4), events (2) and respond (2)
+ * (CAN-9137): a reader at it may see a request with no deadline (`expiresAt`
+ * null), the grants the host offers, and a secret request's prompt. The
+ * operation definitions keep the earlier shape, so only a reader at this
+ * revision parses with the `CoreApprovalNegotiated*` schemas. A reader below
+ * it never sees a request with no deadline: a host lists and streams it
+ * through `listedRequestsForEarlierReader` and
+ * `requestEventForEarlierReader`, which skip it, and refuses an earlier
+ * answer to it with `refuseEarlierRespond`.
+ */
 export const CORE_APPROVAL_REQUEST_LIST_GRANT_OFFER_REVISION = 4;
 export const CORE_APPROVAL_REQUEST_EVENTS_GRANT_OFFER_REVISION = 2;
 export const CORE_APPROVAL_REQUEST_RESPOND_GRANT_OFFER_REVISION = 2;
 
+/** A request as a reader at the negotiated revision reads it: `expiresAt` is null when it waits with no deadline. */
 export const CoreApprovalNegotiatedRequestSchema =
   CoreApprovalRequestSchema.extend({ expiresAt: timestamp.nullable() });
 export type CoreApprovalNegotiatedRequest = z.output<
   typeof CoreApprovalNegotiatedRequestSchema
 >;
 
+/** A secret the person enters elsewhere: its names, labels and reason, never a value. */
 export const CoreApprovalSecretInputSchema = z.strictObject({
   kind: z.literal('secret-input'),
   secrets: z
@@ -123,6 +144,7 @@ export const CoreApprovalSecretInputSchema = z.strictObject({
   reason: z.string().max(4096).nullable(),
 });
 
+// Display text as the cloud's own approval card carries it.
 const text = z.string().max(8 * 1024 * 1024);
 const reason = { reason: text.optional() };
 const fileChange = z.discriminatedUnion('kind', [
@@ -141,6 +163,7 @@ const fileChange = z.discriminatedUnion('kind', [
 ]);
 const origins = { origin: text, topOrigin: text.optional() };
 
+/** What the person deciding sees of the tool call, as a desktop prompt shows it. */
 export const CoreApprovalRequestDetailsSchema: z.ZodType<ApprovalRequestDetails> =
   z.discriminatedUnion('kind', [
     z.object({
@@ -204,6 +227,12 @@ export const CoreApprovalRequestDetailsSchema: z.ZodType<ApprovalRequestDetails>
     }),
   ]);
 
+/**
+ * A glob relative to a root the host projects: never absolute, a drive or
+ * UNC path, home-relative, stepping out with `..`, or carrying a control
+ * character or line separator. It checks literal segments only: a glob
+ * expansion is checked by the host that projects the rule.
+ */
 const relativePattern = z
   .string()
   .min(1)
@@ -213,8 +242,13 @@ const relativePattern = z
     /^(?![\\/~])(?![A-Za-z]:)(?!(?:[\s\S]*[\\/])?\.\.(?:[\\/]|$))[^\u0000-\u001f\u007f\u2028\u2029]+$/,
   );
 
+/** Where a rule applies inside a root, as the host projects it. */
 const rootPattern = z.strictObject({ rootId: id, relativePattern });
 
+/**
+ * A rule's target as it crosses the protocol. Paths are relative to a root;
+ * the host projects its own rule patterns and never sends a host path.
+ */
 export const CoreApprovalRuleTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('command'),
@@ -244,21 +278,30 @@ export const CoreApprovalRuleTargetSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
+/**
+ * A rule the host offers with a pending request. An answer grants it by
+ * `grantId`; a caller never names a scope or target of its own.
+ */
 export const CoreApprovalGrantOfferSchema = z.strictObject({
   grantId: id,
   scope: z.enum(['session', 'project', 'global']),
   target: CoreApprovalRuleTargetSchema,
 });
 
+/** A listed request; `presentation` only for a revision 2 caller. */
 export const CoreApprovalListedRequestSchema = CoreApprovalRequestSchema.extend(
   {
     presentation: z
       .strictObject({
         toolCallId: id.nullable(),
         details: CoreApprovalRequestDetailsSchema,
+        /** Whether a denial's reason and stop reach the agent. */
         explainable: z.boolean(),
+        /** Revision 3: when Core deferred it past its turn, or null. */
         deferredAt: timestamp.nullable().optional(),
+        /** Revision 4: the rules the host lets this answer grant, picked by ID. */
         grantOffers: z.array(CoreApprovalGrantOfferSchema).max(16).optional(),
+        /** Revision 4: the secret this request asks for, when it asks for one. */
         secretInput: CoreApprovalSecretInputSchema.optional(),
       })
       .optional(),
@@ -268,6 +311,7 @@ export type CoreApprovalListedRequest = z.output<
   typeof CoreApprovalListedRequestSchema
 >;
 
+/** A listed request at list revision 4, which may have no deadline. */
 export const CoreApprovalNegotiatedListedRequestSchema =
   CoreApprovalListedRequestSchema.extend({ expiresAt: timestamp.nullable() });
 export type CoreApprovalNegotiatedListedRequest = z.output<
@@ -293,6 +337,7 @@ export const CoreApprovalRequestListParamsSchema = z.strictObject({
 export const CoreApprovalRequestListResultSchema = z.strictObject({
   requests: z.array(CoreApprovalListedRequestSchema),
   nextCursor: id.nullable(),
+  /** What the caller may answer in the chat; only for a revision 2 caller. */
   viewer: z
     .strictObject({
       canAnswerQuestions: z.boolean(),
@@ -315,6 +360,8 @@ export const CoreApprovalRequestRespondParamsSchema = z.union([
     ...respondFields,
     createRule: z.literal('suggested').nullable(),
   }),
+  // At the negotiated revision an answer may grant one offered rule by ID;
+  // null answers this call only.
   z.strictObject({
     ...respondFields,
     revision: z.literal(CORE_APPROVAL_REQUEST_RESPOND_GRANT_OFFER_REVISION),
@@ -362,6 +409,7 @@ export type CoreApprovalRequestEventsItem = z.output<
   typeof CoreApprovalRequestEventsItemSchema
 >;
 
+/** A stream item at events revision 2, whose request may have no deadline. */
 export const CoreApprovalNegotiatedRequestEventsItemSchema =
   z.discriminatedUnion('kind', [
     z.strictObject({
@@ -386,10 +434,16 @@ export type CoreApprovalNegotiatedRequestEventsItem = z.output<
   typeof CoreApprovalNegotiatedRequestEventsItemSchema
 >;
 
+/**
+ * What a list reader at revision 1 to 3 gets: no request without a deadline,
+ * and no revision 4 grant offers or secret prompt. Every other request passes
+ * as it is.
+ */
 export function listedRequestsForEarlierReader(
   requests: readonly CoreApprovalNegotiatedListedRequest[],
 ): CoreApprovalListedRequest[] {
   return requests.flatMap((request) => {
+    // Spread over the request so every property keeps its place.
     const { expiresAt, presentation } = request;
     if (expiresAt === null) return [];
     if (presentation === undefined) return [{ ...request, expiresAt }];
@@ -407,6 +461,10 @@ export function listedRequestsForEarlierReader(
   });
 }
 
+/**
+ * What an events reader without a revision gets: null for a request with no
+ * deadline, which it skips, and every other item as it is.
+ */
 export function requestEventForEarlierReader(
   item: CoreApprovalNegotiatedRequestEventsItem,
 ): CoreApprovalRequestEventsItem | null {
@@ -416,12 +474,17 @@ export function requestEventForEarlierReader(
   return { ...item, request: { ...item.request, expiresAt } };
 }
 
+/** A `core.approval.request.respond` error that asks the caller to read again. */
 export type CoreApprovalRespondRefusal = {
   kind: 'failed_precondition';
   message: string;
   retry: { kind: 'after_refresh'; resource: 'core.approval.request.list' };
 };
 
+/**
+ * The refusal of an answer below respond revision 2 to a pending request with
+ * no deadline, which that reader could not have listed; null otherwise.
+ */
 export function refuseEarlierRespond(
   request: CoreApprovalNegotiatedRequest,
   params: z.input<typeof CoreApprovalRequestRespondParamsSchema>,
@@ -435,12 +498,16 @@ export function refuseEarlierRespond(
   };
 }
 
+// The approval pages define no operation codes.
 const ErrorSchema = CanopyErrorPayloadSchema.omit({ code: true });
 
 const StreamError = ErrorSchema.extend({
   retry: CanopyQueryRetryDirectiveSchema,
 });
 
+// Served by the web core only (CAN-4162). Kept out of the composed registries
+// because the daemon dispatcher requires a handler for every definition it is
+// given and has none for approvals yet.
 export const CORE_APPROVAL_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {

@@ -32,8 +32,26 @@ import { isOrgTeamsLapsed } from '@canopy/protocol/canopy-server/org-billing-sta
 import { MEMORY_SEARCH_CAPABILITY } from '@canopy/protocol/memory';
 import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 
+/*
+ * CAN-9910: `core.memory.orgFeedback.get` on core-daemon. Cloud only: a
+ * read-only GET to Canopy Cloud's `/api/v1/<brandNamespace>/memory/feedback`
+ * over the daemon's own Cloud account custody (CAN-6997), pinned to the
+ * account main names (`expectedCloudAccountId`) and its credential generation.
+ * Enforces the organization memory capability, eligible organization list,
+ * and per-organization Teams billing gate both before and after the Cloud GET,
+ * with main's bounded GET retry on transient network/502/503/504 failures.
+ * A validated 401 (or a 401 echoing the bearer credential in its body or
+ * request ID) may persist credential rejection in `daemon_vault_store`
+ * through the existing `CloudAccountAuthority` writer (`requireValidated401`);
+ * nothing else is written to local storage.
+ */
+
 export const ORG_MEMORY_FEEDBACK_TIMEOUT_MS =
   ORG_MEMORY_FEEDBACK_CLOUD_ATTEMPT_TIMEOUT_MS;
+// Mirrors main's bounded Cloud read retry (canopy-cloud/client.ts &
+// chat-transfer-cloud.ts): two retries on unreachable/timeout/502/503/504,
+// honoring Retry-After up to 5 seconds. Shared with Electron main's route
+// deadline through the protocol package.
 const READ_RETRY_MS = ORG_MEMORY_FEEDBACK_CLOUD_RETRY_WAITS_MS;
 const MAX_RETRY_AFTER_MS = ORG_MEMORY_FEEDBACK_CLOUD_MAX_RETRY_AFTER_MS;
 const RETRYABLE = new WeakSet<CanopyOperationError>();
@@ -113,6 +131,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Mirrors main's `isOrgMemoryRequestAllowed` over the daemon's custody record:
+ * non-empty non-guest credential, `memorySearch` capability, explicit org
+ * membership in `memorySearchOrganizationExternalIds` (with legacy single-org
+ * fallback), and per-org Teams billing not lapsed.
+ */
 function isOrgMemoryAllowedForRecord(
   record: CloudAccountRecord,
   normalizedOrg: string,
@@ -136,8 +160,6 @@ function isOrgMemoryAllowedForRecord(
   }
   return !isOrgTeamsLapsed(record.orgBillingStates, normalizedOrg);
 }
-
-export { isOrgMemoryAllowedForRecord };
 
 function parseOrgMemoryFeedbackResponse(
   body: unknown,
@@ -225,6 +247,8 @@ export function createDaemonOrgMemoryFeedbackModule(
     });
     const path = `/api/v1/${cloud.apiNamespace}/memory/feedback?${query.toString()}`;
 
+    // Pin the credential generation read on the first attempt across all
+    // retries so a lookup never retries under a replacement credential.
     let pinnedGeneration: number | undefined;
 
     const attempt = async (): Promise<CoreMemoryOrgFeedbackGetResult> => {
@@ -287,6 +311,9 @@ export function createDaemonOrgMemoryFeedbackModule(
         );
       }
 
+      // Re-check custody after the HTTP reply: neither an account/generation
+      // change nor an in-flight org revocation or billing lapse may disclose
+      // another account's or revoked org's feedback.
       const after = await cloudAccount.authority.read();
       if (context.signal.aborted) throw cancelledFailure(context.signal.reason);
       if (after.kind === 'unavailable') {

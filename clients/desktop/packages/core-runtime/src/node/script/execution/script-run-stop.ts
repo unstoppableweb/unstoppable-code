@@ -6,6 +6,20 @@ import type {
   ScriptRunChildReapOptions,
 } from './script-run-log';
 
+/**
+ * How a user's Stop of an orphaned run ended (CAN-6482 part 2):
+ * `stopped` (it exited, or was ended), `still_running` (a PID-only Stop sent
+ * SIGTERM and it is still there; a confirmed Force stop may follow), `gone`
+ * (nothing was there), `not_same` (the recorded identity no longer matches:
+ * the PID now belongs to another process, so nothing was signalled),
+ * `unverifiable` (its identity could not be read, so nothing was signalled),
+ * `group_remains` (the recorded leader exited, and its group still has
+ * members; a confirmed group Force stop may follow, CAN-6601). A full record
+ * whose identity becomes unreadable after SIGTERM reads `still_running`,
+ * never `stopped`, and gets no SIGKILL; one whose PID another process holds
+ * while the recorded group has members reads `unverifiable`, since a PID is
+ * never reused while a group of that ID exists, so the group isn't the run's.
+ */
 export type ScriptRunChildStop =
   | 'stopped'
   | 'still_running'
@@ -14,6 +28,7 @@ export type ScriptRunChildStop =
   | 'unverifiable'
   | 'group_remains';
 
+/** `stop`: SIGTERM, as the record allows; `force`: SIGKILL to a PID-only record's PID. */
 export type ScriptRunChildStopMode = 'stop' | 'force';
 
 export interface ScriptRunChildStopOptions {
@@ -23,13 +38,20 @@ export interface ScriptRunChildStopOptions {
     PlatformSupervisionServices,
     'inspectProcess' | 'identifyProcess' | 'terminateIdentifiedProcess'
   >;
+  /**
+   * Default `process.kill`; a negative target is a process group, and signal
+   * 0 only asks whether it exists.
+   */
   readonly kill?: ScriptRunSignal;
   readonly sleep?: (ms: number) => Promise<void>;
+  /** Monotonic milliseconds that bound the grace; default `performance.now`. */
   readonly now?: () => number;
+  /** How long a SIGTERM has before the record's next step; default 5 s. */
   readonly graceMs?: number;
   readonly pollMs?: number;
 }
 
+/** Whether the record names a full start identity, so a group may be signalled. */
 export function isScriptRunChildIdentified(
   child: ScriptRunChild,
 ): child is ScriptRunChild & {
@@ -46,6 +68,12 @@ export function isScriptRunChildIdentified(
 
 const WINDOWS_START_IDENTITY = /^win32:v1:([1-9]\d{0,9}):\d{20}$/;
 
+/**
+ * Whether the record names a Windows start identity (CAN-9905): its PID and
+ * creation time, as the host's inspector reported them. A Windows process
+ * cannot exec and has no process group, so that is its whole identity; it
+ * is proven again, on the handle that would end it, before any Stop.
+ */
 export function isScriptRunChildWindowsIdentified(
   child: ScriptRunChild,
 ): child is ScriptRunChild & { startIdentity: string } {
@@ -61,6 +89,7 @@ export function isScriptRunChildWindowsIdentified(
   );
 }
 
+/** Identified on its platform's terms: a full POSIX record or a Windows start identity. */
 export function isScriptRunChildProven(child: ScriptRunChild): boolean {
   return (
     isScriptRunChildIdentified(child) ||
@@ -68,6 +97,15 @@ export function isScriptRunChildProven(child: ScriptRunChild): boolean {
   );
 }
 
+/**
+ * A Windows record's Stop (CAN-9905): ended only by the host's proven
+ * termination, never by its PID alone. Windows has no graceful stop for a
+ * hidden-console tree (taskkill /t needs /f there too), so `stop` and `force`
+ * both terminate. Only the recorded process is ended: Windows has no process
+ * group to prove, and a parent-PID walk could reach a reused PID's process.
+ * Its descendants are bounded by the spawning host's kill-on-close job
+ * (the daemon's refuses breakaway), which ended when that host did.
+ */
 async function stopWindowsScriptRunChild(
   child: ScriptRunChild & { startIdentity: string },
   supervision: Pick<PlatformSupervisionServices, 'terminateIdentifiedProcess'>,
@@ -92,6 +130,7 @@ async function stopWindowsScriptRunChild(
   }
 }
 
+/** `process.kill`'s shape: SIGTERM, SIGKILL, or 0 to ask whether a target exists. */
 export type ScriptRunSignal = (
   target: number,
   signal: 'SIGTERM' | 'SIGKILL' | 0,
@@ -101,6 +140,11 @@ const processKill: ScriptRunSignal = (target, signal): void => {
   process.kill(target, signal);
 };
 
+/**
+ * Whether the recorded process group still has a member: a leader can exit
+ * while processes in its group live on. Anything but ESRCH counts as a
+ * member (EPERM: one that this user cannot signal).
+ */
 export function scriptRunGroupRemains(
   processGroupId: number,
   kill: ScriptRunSignal = processKill,
@@ -119,6 +163,15 @@ function errorCode(error: unknown): unknown {
     : undefined;
 }
 
+/**
+ * Stops an orphaned run's recorded process on a user's request (coordinator
+ * decision, 12 Nov 2026). A full record is proven before every signal: its
+ * group gets SIGTERM, then SIGKILL after the grace only if the identity
+ * still matches right before it. A PID-only record is never treated as a
+ * group: `stop` sends SIGTERM to the PID alone and reports `still_running`
+ * after the grace; `force` sends SIGKILL to that PID. The caller has the
+ * user's confirmation for a PID-only record.
+ */
 export async function stopScriptRunChild(
   options: ScriptRunChildStopOptions,
 ): Promise<ScriptRunChildStop> {
@@ -131,6 +184,7 @@ export async function stopScriptRunChild(
   const now = options.now ?? ((): number => performance.now());
   const graceMs = options.graceMs ?? FORCE_KILL_DELAY_MS;
   const pollMs = options.pollMs ?? 100;
+  /** Polls `settled` until it answers or the grace, by the clock, ends. */
   const within = async <T>(
     settled: () => Promise<T | undefined>,
   ): Promise<T | undefined> => {
@@ -142,6 +196,7 @@ export async function stopScriptRunChild(
     }
     return undefined;
   };
+  /** False when the target no longer exists. */
   const signal = (target: number, sig: 'SIGTERM' | 'SIGKILL'): boolean => {
     try {
       kill(target, sig);
@@ -154,6 +209,11 @@ export async function stopScriptRunChild(
   if (isScriptRunChildIdentified(child)) {
     const identify = supervision.identifyProcess;
     if (!identify) return 'unverifiable';
+    /**
+     * `reused`: another start identity holds the PID, so the recorded process
+     * ended; `changed`: the same process, but its executable or group moved
+     * (it exec'd), so it still runs and is no longer the proven identity.
+     */
     const proof = async (): Promise<
       'match' | 'absent' | 'reused' | 'changed' | 'unverifiable'
     > => {
@@ -169,9 +229,19 @@ export async function stopScriptRunChild(
         : 'changed';
     };
     const group = child.processGroupId;
+    /**
+     * The recorded process ended (gone, or its PID reused). Its group may
+     * still have members, but with the leader gone they cannot be proven to
+     * be the run's, so they are never signalled: the run reads stopped only
+     * once the group is empty too.
+     */
     const ended = (): boolean => !scriptRunGroupRemains(group, kill);
     const first = await proof();
     if (first === 'absent') return ended() ? 'gone' : 'group_remains';
+    // Another start identity holds the PID: the recorded process ended, once
+    // its group is empty too. The same process running another program
+    // (changed) is still running: nothing is signalled, and it stays
+    // orphaned.
     if (first === 'reused') return ended() ? 'not_same' : 'unverifiable';
     if (first === 'changed') return 'unverifiable';
     if (first === 'unverifiable') return 'unverifiable';
@@ -183,6 +253,10 @@ export async function stopScriptRunChild(
         : undefined;
     });
     if (settled !== undefined) return settled;
+    // Proven again right before the SIGKILL. Anything but the proven
+    // identity gets none: a process that exec'd or cannot be read is
+    // reported still running, a group whose leader has gone as
+    // group_remains, and an empty group as stopped.
     const last = await proof();
     if (last === 'match') {
       signal(-group, 'SIGKILL');
@@ -206,16 +280,34 @@ export async function stopScriptRunChild(
   );
 }
 
+/**
+ * The environment entry each recorded script run's process starts with, its
+ * value the run's execution id (CAN-6601). Children inherit it, so a group
+ * member that carries it was started by that run; a reused group ID's members
+ * don't. Internal to the hosts that read it, never shown to the user.
+ */
 export const SCRIPT_RUN_MARKER_ENV = 'CANOPY_SCRIPT_RUN_ID';
 
+/** One live member of an orphaned run's process group, as the user sees it (CAN-6601). */
 export interface ScriptRunGroupMember {
   readonly pid: number;
   readonly startIdentity: string;
   readonly startedAtMs: number;
+  /** The executable's base name, for the user only. */
   readonly command: string;
+  /** Its environment carries this run's marker; unreadable or absent reads false. */
   readonly carriesRunId: boolean;
 }
 
+/**
+ * An orphaned run's group members (CAN-6601). `members`: the recorded leader
+ * is gone and the group was read, with `offerable` true only when every
+ * member carries the run's marker and started no earlier than the run did;
+ * `not_group`: the record names
+ * no group, or its leader still runs or its PID is another process's;
+ * `unverifiable`: the leader or a member can't be read; `unsupported`: the
+ * host has no process groups.
+ */
 export type ScriptRunGroupListing =
   | {
       readonly kind: 'members';
@@ -226,7 +318,9 @@ export type ScriptRunGroupListing =
 
 export interface ScriptRunGroupOptions {
   readonly child: ScriptRunChild;
+  /** When the run started, epoch milliseconds, from its record. */
   readonly runStartedAtMs: number;
+  /** The run's execution id, the value of its marker. */
   readonly runId: string;
   readonly supervision: Pick<
     PlatformSupervisionServices,
@@ -234,8 +328,14 @@ export interface ScriptRunGroupOptions {
   >;
 }
 
+/**
+ * Start times are read to the whole second (and a Linux boot time may round
+ * by one), so a member is the run's when it started no earlier than the
+ * second before the run's.
+ */
 const START_SLACK_MS = 1000;
 
+/** The orphaned run's live group members, read for the user's confirmation (CAN-6601). */
 export async function listScriptRunGroup(
   options: ScriptRunGroupOptions,
 ): Promise<ScriptRunGroupListing> {
@@ -246,6 +346,8 @@ export async function listScriptRunGroup(
   const leader = await identifyProcess({ pid: child.pid }).catch(
     (): { state: 'unverifiable' } => ({ state: 'unverifiable' }),
   );
+  // A live leader is stopped through its record; a PID another process holds
+  // names a group that formed after the run's ended.
   if (leader.state === 'running') return { kind: 'not_group' };
   if (leader.state !== 'absent') return { kind: 'unverifiable' };
   const group = await listProcessGroup({
@@ -255,13 +357,17 @@ export async function listScriptRunGroup(
   if (group.state !== 'listed') return { kind: 'unverifiable' };
   const earliest =
     Math.floor(options.runStartedAtMs / 1000) * 1000 - START_SLACK_MS;
-  const members = group.members.map((member): ScriptRunGroupMember => ({
-    pid: member.pid,
-    startIdentity: member.startIdentity,
-    startedAtMs: member.startedAtMs,
-    command: member.command,
-    carriesRunId: member.runMarker === 'match',
-  }));
+  const members = group.members.map(
+    (member): ScriptRunGroupMember => ({
+      pid: member.pid,
+      startIdentity: member.startIdentity,
+      startedAtMs: member.startedAtMs,
+      command: member.command,
+      carriesRunId: member.runMarker === 'match',
+    }),
+  );
+  // A reused group ID's members started after the run too: only the run's
+  // marker, inherited from its own process, ties a member to it.
   return {
     kind: 'members',
     members,
@@ -273,6 +379,7 @@ export async function listScriptRunGroup(
   };
 }
 
+/** What a group Force stop did to one listed member (CAN-6601). */
 export type ScriptRunGroupMemberStop =
   | 'stopped'
   | 'killed'
@@ -283,16 +390,19 @@ export type ScriptRunGroupMemberStop =
 export type ScriptRunGroupStop =
   | {
       readonly kind: 'done';
+      /** `stopped` once the group is empty; otherwise `still_running`. */
       readonly outcome: 'stopped' | 'still_running';
       readonly members: readonly {
         readonly pid: number;
         readonly outcome: ScriptRunGroupMemberStop;
       }[];
     }
+  /** The group isn't the one the user confirmed, or can't be offered: nothing was signalled. */
   | { readonly kind: 'refused' }
   | { readonly kind: 'not_group' | 'unverifiable' | 'unsupported' };
 
 export interface ScriptRunGroupStopOptions extends ScriptRunGroupOptions {
+  /** The members exactly as the user confirmed them. */
   readonly members: readonly {
     readonly pid: number;
     readonly startIdentity: string;
@@ -300,10 +410,21 @@ export interface ScriptRunGroupStopOptions extends ScriptRunGroupOptions {
   readonly kill?: ScriptRunSignal;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly now?: () => number;
+  /** How long SIGTERM has before the survivors' SIGKILL; default 3 s. */
   readonly graceMs?: number;
   readonly pollMs?: number;
 }
 
+/**
+ * A user's confirmed group Force stop of an orphaned run whose leader has
+ * exited (CAN-6601). It acts only when the group, read again now, can be
+ * offered and has no member the user didn't confirm. Each confirmed member
+ * gets SIGTERM to its own PID, never the group ID, only while it runs with
+ * its confirmed start identity in the recorded group; after the grace, each
+ * survivor is proven again and gets SIGKILL only if it still matches. A
+ * member that changed is skipped and reported. The run reads stopped only
+ * once the whole group is empty.
+ */
 export async function forceStopScriptRunGroup(
   options: ScriptRunGroupStopOptions,
 ): Promise<ScriptRunGroupStop> {
@@ -333,6 +454,7 @@ export async function forceStopScriptRunGroup(
   )
     return { kind: 'refused' };
   const group = child.processGroupId;
+  /** Whether the PID still runs as the confirmed member, in the recorded group. */
   const proof = async (
     pid: number,
     startIdentity: string,
@@ -362,6 +484,8 @@ export async function forceStopScriptRunGroup(
       signalled.push(member);
       continue;
     }
+    // A PID now held by another start identity names a process that ended;
+    // one that left the group, or can't be read, is not signalled.
     results.set(
       member.pid,
       seen === 'match' || seen === 'gone' ? 'gone' : 'not_same',
@@ -386,6 +510,7 @@ export async function forceStopScriptRunGroup(
       results.set(member.pid, 'stopped');
       continue;
     }
+    // Proven again right before the SIGKILL.
     const seen = await proof(member.pid, member.startIdentity);
     if (seen === 'match')
       results.set(
@@ -402,6 +527,8 @@ export async function forceStopScriptRunGroup(
             : 'still_running',
       );
   }
+  // A SIGKILL takes a moment to land: the group is read as empty within a
+  // short bounded wait, or the run stays orphaned.
   const settleUntil = now() + 1000;
   let empty = !scriptRunGroupRemains(group, kill);
   while (!empty && now() < settleUntil) {
@@ -418,6 +545,11 @@ export async function forceStopScriptRunGroup(
   };
 }
 
+/**
+ * A script process's identity as it starts (CAN-6482): its PID, process
+ * group, start identity and executable path, as both hosts record it
+ * (CAN-6485).
+ */
 export async function identifyScriptRunChild(
   pid: number,
   supervision: Pick<
@@ -425,6 +557,8 @@ export async function identifyScriptRunChild(
     'inspectProcess' | 'identifyProcess' | 'terminateIdentifiedProcess'
   >,
 ): Promise<ScriptRunChild | null> {
+  // Windows (CAN-9905): its start identity is the whole identity, and only a
+  // host that can end a process by it records one.
   if (supervision.terminateIdentifiedProcess) {
     const seen = await supervision
       .inspectProcess({ pid })
@@ -437,6 +571,8 @@ export async function identifyScriptRunChild(
     return isScriptRunChildWindowsIdentified(child) ? child : { pid };
   }
   let found = await supervision.identifyProcess?.({ pid });
+  // A child read between fork and exec still runs this executable; read
+  // it again once it runs its own, for at most a second.
   for (
     let attempt = 0;
     attempt < 10 &&
@@ -454,9 +590,16 @@ export async function identifyScriptRunChild(
       startIdentity: found.startIdentity,
       executablePath: found.executablePath,
     };
+  // An unreadable identity still records the PID: a restart then reports
+  // the run orphaned while it runs, and never reaps it.
   return found?.state === 'absent' ? null : { pid };
 }
 
+/**
+ * Ends a recorded child's process group only when its PID, group, start
+ * identity and executable path all match what the OS reports now
+ * (CAN-6482), as both hosts reap it (CAN-6485).
+ */
 export async function reapScriptRunChild(
   child: ScriptRunChild,
   options: ScriptRunChildReapOptions | undefined,
@@ -472,11 +615,15 @@ export async function reapScriptRunChild(
     return seen.state === 'absent' ? 'gone' : 'unproven';
   }
   const found = await supervision.identifyProcess({ pid: child.pid });
+  // A recorded leader that exited while its group lives on leaves the
+  // run orphaned: those processes may be the run's, and are not proven.
   if (found.state === 'absent')
     return child.processGroupId !== undefined &&
       scriptRunGroupRemains(child.processGroupId)
       ? 'unproven'
       : 'gone';
+  // Another start identity holds the PID: the recorded process ended,
+  // so the run is lost, with nothing signalled.
   if (
     found.state === 'running' &&
     child.startIdentity !== undefined &&
@@ -495,6 +642,7 @@ export async function reapScriptRunChild(
     found.executablePath !== child.executablePath
   )
     return 'unproven';
+  // A proven run another host started is left running (CAN-7517).
   if (options?.signal === false) return 'unproven';
   try {
     process.kill(-child.processGroupId, 'SIGKILL');
@@ -508,6 +656,10 @@ export async function reapScriptRunChild(
   return 'reaped';
 }
 
+/**
+ * A Windows record's reap (CAN-9905), proven as its Stop is: ended only by
+ * the host's proven termination; a run another host started is only read.
+ */
 async function reapWindowsScriptRunChild(
   child: ScriptRunChild & { startIdentity: string },
   options: ScriptRunChildReapOptions | undefined,

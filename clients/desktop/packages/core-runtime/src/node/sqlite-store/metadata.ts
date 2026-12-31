@@ -191,6 +191,7 @@ type StoreOwnership =
   | { readonly kind: 'owned' }
   | { readonly kind: 'newer_foundation'; readonly foundationVersion: number };
 
+/** Checks the ownership mark and foundation version, but not the schema. */
 export function classifyStoreOwnership(
   sql: MetadataReader,
   definition: Pick<SqliteStoreDefinition, 'id'>,

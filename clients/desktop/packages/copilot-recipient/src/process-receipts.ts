@@ -50,6 +50,7 @@ function parseIdentities(value: unknown): ProcessIdentity[] {
   });
 }
 
+/** A host-private receipt, separate from provider-owned session state. */
 export class CopilotProcessReceipt {
   private readonly path: string;
   private contents = '';
@@ -85,12 +86,18 @@ export class CopilotProcessReceipt {
   }
 }
 
+// Startup recovery only: a SIGKILLed process can still be exiting in the
+// snapshot taken right after the kill. Normal close and quit never wait here.
 const RECOVERY_EXIT_TIMEOUT_MS = 2000;
 const RECOVERY_EXIT_POLL_MS = 50;
 
 const identityKey = (row: ProcessIdentity): string =>
   `${row.pid} ${row.started}`;
 
+/**
+ * One probe per poll covers every receipt, so slow Windows queries cannot
+ * stack. A probe started before the deadline may finish after it.
+ */
 async function survivorsAfterRecovery(
   processes: readonly ProcessIdentity[],
 ): Promise<ReadonlySet<string>> {
@@ -105,6 +112,7 @@ async function survivorsAfterRecovery(
   return new Set(remaining.map(identityKey));
 }
 
+/** Run before admission on the next boot. Never infer ownership from a PID alone. */
 export async function reapCopilotProcessReceipts(
   directory: string,
   storage: CopilotReceiptStorage,
@@ -162,6 +170,7 @@ export async function reapCopilotProcessReceipts(
   }
   if (!failures.length) return;
   const error = new Error('Copilot process recovery did not finish.');
+  // The first failure; non-enumerable like a native cause.
   Object.defineProperty(error, 'cause', {
     value: failures[0],
     configurable: true,

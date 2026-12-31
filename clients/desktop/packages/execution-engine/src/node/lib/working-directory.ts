@@ -3,6 +3,7 @@ import { stat } from 'node:fs/promises';
 
 const readCheck = new AsyncLocalStorage<() => boolean>();
 
+/** Read work can be retired without preventing the lifecycle's own Git work. */
 export function withWorkingDirectoryReadCheck<T>(
   available: () => boolean,
   read: () => Promise<T>,
@@ -15,6 +16,7 @@ function assertReadAvailable(cwd: string): void {
     throw new Error(`Worktree folder ${cwd} is being archived or deleted`);
 }
 
+/** Re-probe on every launch; a restored folder is usable in the same process. */
 export async function assertWorkingDirectoryAvailable(
   cwd?: string,
 ): Promise<void> {
@@ -39,6 +41,7 @@ export async function assertWorkingDirectoryAvailable(
   assertReadAvailable(cwd);
 }
 
+/** ENOENT can name a missing cwd even when the executable is installed. */
 export async function workingDirectoryLaunchError(
   error: unknown,
   cwd?: string,

@@ -7,6 +7,14 @@ import type {
   PipelineDefinitionWriteRoute,
 } from '../canopy-runtime/pipeline-definition-dispatch';
 
+/*
+ * An install's definition writes (CAN-7524), for the install sites, which
+ * sit in an import cycle with the dispatch and so load it on first use.
+ * With no route each is the store's own call; where the daemon owns the
+ * definitions, the write is the routed import the install runs under and
+ * the removal the journal's effect-free removal at a revision.
+ */
+
 const dispatch = (): Promise<typeof Dispatch> =>
   import('../canopy-runtime/pipeline-definition-dispatch');
 
@@ -28,6 +36,12 @@ export async function removeInstalledDefinition(
   return (await dispatch()).removeInstalledPipelineDefinition(...args);
 }
 
+/**
+ * A remote import main runs for a daemon that owns the definitions
+ * (CAN-7524): main's own core reads the remote, prepares its package and
+ * validates it, and the install's one definition write goes to the daemon
+ * as this import, with what main read in `prepared`.
+ */
 export interface RoutedRemoteImport {
   readonly route: PipelineDefinitionWriteRoute;
   readonly params: PipelineDefinitionImportParams;
@@ -41,6 +55,7 @@ export interface RoutedRemoteImport {
 
 export const routedRemoteImports = new AsyncLocalStorage<RoutedRemoteImport>();
 
+/** What the remote of a routed import read, recorded as main reads it. */
 export function noteRoutedRemoteImportRead(
   read: Partial<
     Pick<

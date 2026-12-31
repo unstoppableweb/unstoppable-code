@@ -47,6 +47,8 @@ export function requireDesktopScope(scope: CanopyWorkspaceScope): {
       'Desktop filesystem operations require workspaceId and worktreeId.',
     );
   }
+  // Phase 0A has no enrolled target registry. Never reinterpret an explicit
+  // remote selection as permission to read the local checkout.
   if (
     scope.targetId !== undefined ||
     (scope.authorityId !== undefined &&
@@ -90,6 +92,7 @@ function isIdentifierValidationError(error: unknown): error is Error {
   return error instanceof IdentifierValidationError;
 }
 
+/** The direct reader's typed form of a Files service failure. */
 export function translateFilesServiceError(
   error: unknown,
 ): WorkerFilesystemAdapterError {

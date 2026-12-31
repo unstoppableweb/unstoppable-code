@@ -7,11 +7,17 @@ export interface WorktreeMetadataIdentity {
   ino: number;
 }
 
+// One guard per process (Electron main, or the daemon): its detached creates
+// and source-apply allocations share it. It does not coordinate independent
+// processes or filesystem tools.
+// Keep admission, publication and Git outside it; never nest a same-path claim.
 const metadataReservationLocks = new KeyedAsyncLock();
 
 export async function ensureWorktreeMetadataDirectory(
   metadataDir: string,
 ): Promise<void> {
+  // Preserve base recursive ensure-existing: exclusive claims would refuse working
+  // source applies. Revisit shared-ID ownership with CAN-4097.
   await metadataReservationLocks.run(metadataDir, async () => {
     await mkdir(metadataDir, { recursive: true });
   });
@@ -26,6 +32,7 @@ export async function claimWorktreeMetadataDirectory(
     try {
       await mkdir(metadataDir, { recursive: false });
     } catch (error) {
+      // EEXIST is a collision, not an uncertain allocation; keep its retry path.
       if (!isErrnoException(error) || error.code !== 'EEXIST') {
         const absent = await lstat(metadataDir).then(
           () => false,
@@ -35,12 +42,15 @@ export async function claimWorktreeMetadataDirectory(
         if (!absent) {
           try {
             onReserved?.();
-          } catch {}
+          } catch {
+            // Preserve the mkdir error even if marking uncertainty fails.
+          }
         }
       }
       throw error;
     }
     onReserved?.();
+    // Cleanup proof must not become admission for an otherwise usable id.
     return captureIdentity
       ? lstat(metadataDir).catch(() => undefined)
       : undefined;
@@ -64,6 +74,8 @@ export async function removeEmptyWorktreeMetadataDirectory(
       current.ino !== identity.ino
     )
       throw new Error('Worktree metadata reservation identity changed');
+    // Before publication the directory is empty. Never recursively remove
+    // material another actor may have placed here while admission ran.
     await rmdir(metadataDir).catch((error: unknown) => {
       if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
     });

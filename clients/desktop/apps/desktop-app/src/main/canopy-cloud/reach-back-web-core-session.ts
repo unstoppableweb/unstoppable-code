@@ -18,12 +18,17 @@ import {
 import type { ReachBackSession } from '../mcp/cloud-reach-back/service';
 import { acknowledgedItems } from '../mcp/cloud-reach-back/stream-credit';
 
+/**
+ * Whether the web core takes `core.integration.mcpHostStatus.report`, so
+ * this desktop may open its stream with `servingReports` (CAN-6659).
+ */
 export function takesServingReports(manifest: {
   has(kind: 'operations', name: string): boolean;
 }): boolean {
   return manifest.has('operations', 'core.integration.mcpHostStatus.report');
 }
 
+/** As the renderer relay renews its leases. */
 const LEASE_RENEWAL_MS = 30_000;
 
 const DEFINITIONS = {
@@ -35,6 +40,13 @@ const DEFINITIONS = {
   streams: CORE_INTEGRATION_MCP_HOST_STREAM_DEFINITIONS,
 };
 
+/**
+ * Opens main's own web core connection for reach-back (CAN-6176 PR 7a,
+ * D22): with the signed-in account's desktop key, a lease held for the
+ * connection's life, and `core.integration.mcpHostRequests` open. The lease
+ * and the open stream are what the cloud reads as this desktop being online.
+ * A dropped connection ends the session; the service opens another.
+ */
 export function createReachBackSessionOpener(
   binding: WebCoreBindingOptions,
   clientVersion: string,
@@ -71,6 +83,8 @@ export function createReachBackSessionOpener(
     };
     try {
       await lease.acquire();
+      // Held to its reports only where the web core takes them (CAN-6659);
+      // an older one keeps offering this desktop's servers while it's online.
       const reports = takesServingReports(client.manifest);
       const stream = await client.openStream(
         'core.integration.mcpHostRequests',

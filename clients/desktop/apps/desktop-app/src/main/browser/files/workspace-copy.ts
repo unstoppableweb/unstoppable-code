@@ -23,18 +23,36 @@ import type {
 import { sanitizeDownloadName } from './download-name';
 import { bindFolder, type CommitOutcome } from './folder-commit';
 
+/**
+ * Copies a finished download to a file outside the task's folder: into the
+ * workspace for `browser.save_download`, or where the user chose for Save a
+ * copy. Node has no handle-relative `openat` or `renameat`, so the copy is
+ * bound to the checked folder another way. The bytes go into a temp file with
+ * an unguessable name, created exclusively and without following links in
+ * that folder, and checked to be that folder's file before any byte is
+ * written. The commit runs in a helper process whose working folder is the
+ * checked folder (see `folder-commit.ts`), so it links or renames by bare
+ * names that resolve in that folder however its parents change.
+ */
+
 interface FileIdentity {
   dev: number;
   ino: number;
 }
 
 export interface CopyDestination {
+  /** Realpath of the deepest folder of the destination that exists. */
   base: string;
   baseIdentity: FileIdentity;
+  /** Folders to create under `base`, in order, once the copy is approved. */
   missing: string[];
+  /** The file's name, already checked. */
   name: string;
+  /** Realpath of the workspace root the file must stay inside. */
   containmentRoot?: string;
+  /** The absolute path the copy will have. */
   path: string;
+  /** Something already has the name. */
   exists: boolean;
 }
 
@@ -63,8 +81,10 @@ const NOT_MARKED = 'The copy could not be marked as downloaded.';
 const REPLACED = 'Another file took the name as the copy was saved.';
 const TEMP_SUFFIX = '.part';
 const TEMP_PREFIX = '.canopy-copy-';
+/** Error codes of a filesystem that cannot make a hard link. */
 const NO_HARD_LINKS = new Set(['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EPERM']);
 
+/** A temp file name that cannot be predicted and fits any name limit. */
 export function copyTempName(): string {
   return `${TEMP_PREFIX}${randomUUID()}${TEMP_SUFFIX}`;
 }
@@ -104,6 +124,7 @@ function insideOrSame(root: string, path: string): boolean {
 function same(a: FileIdentity, b: FileIdentity): boolean {
   return a.dev === b.dev && a.ino === b.ino;
 }
+/** A real folder at a path with no link anywhere in it. */
 function plainFolder(path: string): FileIdentity | undefined {
   const stat = lstatSync(path);
   if (!stat.isDirectory() || stat.isSymbolicLink()) return undefined;
@@ -111,6 +132,7 @@ function plainFolder(path: string): FileIdentity | undefined {
     ? { dev: stat.dev, ino: stat.ino }
     : undefined;
 }
+/** Whether anything has the name, refusing a folder or a special file there. */
 function occupied(path: string): boolean | 'refused' {
   try {
     const stat = lstatSync(path);
@@ -131,6 +153,11 @@ function legalName(name: string): boolean {
   );
 }
 
+/**
+ * Checks a workspace-relative path for `browser.save_download`. Every folder
+ * that exists must be a plain folder, not a link, and the file's name must be
+ * one macOS and Windows can both hold. Nothing is created yet.
+ */
 export function prepareWorkspaceDestination(
   root: string,
   relativePath: string,
@@ -195,6 +222,7 @@ export function prepareWorkspaceDestination(
   }
 }
 
+/** Checks a path the user chose in the save dialog. Its folder must exist. */
 export function prepareChosenDestination(
   absolutePath: string,
 ): Promise<PrepareResult> {
@@ -232,6 +260,7 @@ export function prepareChosenDestination(
   }
 }
 
+/** The folder still is the one checked, with no link in its path, inside the root. */
 function checkFolder(
   path: string,
   expected: FileIdentity,
@@ -246,6 +275,7 @@ function checkFolder(
     throw new CopyError('file_not_eligible', NOT_ELIGIBLE);
 }
 
+/** Creates the destination's missing folders one at a time, each a plain folder. */
 function createFolders(destination: CopyDestination): {
   folder: string;
   identity: FileIdentity;
@@ -272,13 +302,17 @@ function createFolders(destination: CopyDestination): {
   return { folder, identity };
 }
 
+/** Removes `path` only while it is still the file with this identity. */
 function removeIfSame(path: string, identity: FileIdentity): void {
   try {
     const stat = lstatSync(path);
     if (stat.isFile() && same(stat, identity)) unlinkSync(path);
-  } catch {}
+  } catch {
+    /* Already gone, or no longer ours. */
+  }
 }
 
+/** Throws unless the helper put the copy at its name. */
 function committed(outcome: CommitOutcome, overwrite: boolean): void {
   if (outcome.type === 'committed') return;
   if (outcome.type === 'refused') {
@@ -290,6 +324,8 @@ function committed(outcome: CommitOutcome, overwrite: boolean): void {
   }
   if (outcome.code === 'EEXIST')
     throw new CopyError('destination_exists', EXISTS);
+  // Without a link, only a path-based create could keep another file, and a
+  // folder swapped after the check could redirect it.
   if (!overwrite && NO_HARD_LINKS.has(outcome.code))
     throw new CopyError('file_not_eligible', NO_LINKS);
   throw Object.assign(new Error('The commit failed'), { code: outcome.code });
@@ -300,7 +336,8 @@ async function writeAll(
   buffer: Buffer,
   length: number,
 ): Promise<void> {
-  for (let written = 0; written < length;) {
+  // A write may take less than it is given; the rest is written next.
+  for (let written = 0; written < length; ) {
     const { bytesWritten } = await target.write(
       buffer,
       written,
@@ -311,6 +348,16 @@ async function writeAll(
   }
 }
 
+/**
+ * Copies `source`, which must still be the file with `sourceIdentity`, to the
+ * prepared destination. Without `overwrite` the copy never replaces anything
+ * that has the name, including a file that took it after the check. With it,
+ * a file or a link at the name is replaced as a directory entry, never
+ * written through. On a file system without hard links nothing is ever added
+ * by its path: without `overwrite` the copy is refused. The temp file is
+ * marked as downloaded before it takes the name, and removed on any failure
+ * or cancel.
+ */
 export async function copyIntoDestination(input: {
   source: string;
   sourceIdentity: FileIdentity;
@@ -319,6 +366,9 @@ export async function copyIntoDestination(input: {
   tempName: string;
   signal: AbortSignal;
   onProgress?: (copied: number) => void;
+  /** Called once the temp file exists, with its path. */
+  onTempCreated?: (path: string) => void;
+  /** Applies the host's download marking to the finished temp file. */
   mark?: (path: string) => Promise<void>;
 }): Promise<{ path: string; bytes: number }> {
   const { destination, signal } = input;
@@ -351,11 +401,15 @@ export async function copyIntoDestination(input: {
     try {
       const created = await target.stat();
       tempIdentity = { dev: created.dev, ino: created.ino };
+      // The open followed the folder's path. Before any byte is written, the
+      // open file must be the one at that name in the checked folder: a folder
+      // swapped for a link before the open would put it somewhere else.
       checkFolder(folder, identity, destination.containmentRoot);
       const opened = lstatSync(tempPath);
       if (!opened.isFile() || !same(opened, tempIdentity))
         throw new CopyError('file_not_eligible', NOT_ELIGIBLE);
       checkFolder(folder, identity, destination.containmentRoot);
+      input.onTempCreated?.(tempPath);
       const buffer = Buffer.alloc(1024 * 1024);
       for (;;) {
         signal.throwIfAborted();
@@ -378,11 +432,14 @@ export async function copyIntoDestination(input: {
         throw new CopyError('copy_failed', NOT_MARKED);
       });
     }
+    // The folder and the temp file must still be the ones written.
     checkFolder(folder, identity, destination.containmentRoot);
     const temp = lstatSync(tempPath);
     if (!temp.isFile() || !same(temp, tempIdentity))
       throw new CopyError('file_not_eligible', NOT_ELIGIBLE);
     signal.throwIfAborted();
+    // A link or rename by absolute paths looks up its two names one after the
+    // other, so the commit runs where both resolve in the checked folder.
     const bound = await bindFolder(folder);
     let outcome: CommitOutcome;
     try {

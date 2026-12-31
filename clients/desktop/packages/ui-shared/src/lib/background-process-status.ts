@@ -1,6 +1,11 @@
 import type { BadgeTone } from './badge';
 import { OPERATIONAL_STATUS_COLORS } from './operational-status-colors';
 
+/**
+ * Neutral mirror of the desktop `BackgroundProcessStatus` union so shared
+ * display code never imports `@canopy/desktop-shared`. Desktop's union must
+ * stay assignable to this one.
+ */
 export type BackgroundProcessDisplayStatus =
   | 'queued'
   | 'running'
@@ -8,6 +13,7 @@ export type BackgroundProcessDisplayStatus =
   | 'failed'
   | 'stopped';
 
+/** Badge classes for a background-process status chip. */
 export function getBackgroundProcessStatusClassName(
   status: BackgroundProcessDisplayStatus,
 ): string {
@@ -25,6 +31,7 @@ export function getBackgroundProcessStatusClassName(
   }
 }
 
+/** Badge tone for a background-process status. */
 export function backgroundProcessStatusBadgeTone(
   status: BackgroundProcessDisplayStatus,
 ): BadgeTone {
@@ -40,6 +47,7 @@ export function backgroundProcessStatusBadgeTone(
   }
 }
 
+/** Whether a background-process status is terminal ("stopped" group). */
 export function isTerminalBackgroundProcessStatus(
   status: BackgroundProcessDisplayStatus,
 ): boolean {

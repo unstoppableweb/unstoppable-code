@@ -1,3 +1,10 @@
+// Sort order for the Automations Triggered list table.
+//
+// The sort is a sticky, renderer-only presentation preference, so it lives in
+// `localStorage` next to the List/Calendar view toggles (see
+// `calendar/calendarPreferences.ts`) rather than in `preferences.json`. No
+// stored value means "unsorted", which keeps the order the store returns.
+
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import type { DataTableSortDirection as SortDirection } from '@canopy/ui-shared/components';
 
@@ -12,6 +19,7 @@ export interface TriggeredSortState {
   direction: SortDirection;
 }
 
+/** A table row: the activity plus the next run time its cell displays. */
 export interface TriggeredActivityRow {
   activity: ScheduledActivity;
   nextRun: Date | null;
@@ -32,6 +40,11 @@ const collator = new Intl.Collator(undefined, {
   numeric: true,
 });
 
+/**
+ * The persistent status a row shows. The transient "Running" badge is layered
+ * on top by the status dropdown and is deliberately not part of this label, so
+ * a row does not jump while it runs under a Status sort.
+ */
 export function triggeredActivityStatusLabel(
   activity: ScheduledActivity,
 ): string {
@@ -42,6 +55,7 @@ export function triggeredActivityStatusLabel(
   return 'Disabled';
 }
 
+/** Header click cycle: unsorted → ascending → descending → unsorted. */
 export function cycleTriggeredSort(
   current: TriggeredSortState | null,
   column: TriggeredSortColumn,
@@ -78,6 +92,7 @@ function sortKey(
 }
 
 function compareKeys(a: SortKey, b: SortKey, direction: SortDirection): number {
+  // Rows with nothing to show ("—") stay last whichever way the column runs.
   if (a === null && b === null) return 0;
   if (a === null) return 1;
   if (b === null) return -1;
@@ -88,6 +103,11 @@ function compareKeys(a: SortKey, b: SortKey, direction: SortDirection): number {
   return direction === 'asc' ? order : -order;
 }
 
+/**
+ * Returns `rows` itself when unsorted, otherwise a sorted copy. Ties keep
+ * their input order (`Array.prototype.sort` is stable), so the default order
+ * is the tiebreaker.
+ */
 export function sortTriggeredActivityRows(
   rows: TriggeredActivityRow[],
   sort: TriggeredSortState | null,
@@ -101,6 +121,7 @@ export function sortTriggeredActivityRows(
   );
 }
 
+/** Last-used sort; `null` (unsorted) when absent, corrupt, or unrecognized. */
 export function loadTriggeredSort(): TriggeredSortState | null {
   try {
     const raw = localStorage.getItem(TRIGGERED_SORT_KEY);
@@ -125,6 +146,7 @@ export function loadTriggeredSort(): TriggeredSortState | null {
     }
     return { column, direction };
   } catch {
+    // ignore corrupt / unavailable storage
     return null;
   }
 }
@@ -139,5 +161,7 @@ export function saveTriggeredSort(sort: TriggeredSortState | null): void {
       TRIGGERED_SORT_KEY,
       JSON.stringify({ column: sort.column, direction: sort.direction }),
     );
-  } catch {}
+  } catch {
+    // ignore quota errors
+  }
 }

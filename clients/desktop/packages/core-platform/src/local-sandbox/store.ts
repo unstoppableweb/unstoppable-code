@@ -118,6 +118,7 @@ export function readSandboxWorktree(
         'sandbox_worktree_required',
         'Choose a registered worktree to run this workflow with Local sandbox.',
       );
+    // The project's manifest names the directory holding its checkouts.
     const manifest = await readers.manifest().read(projectId);
     return {
       createdAt: worktree.createdAt,
@@ -251,6 +252,12 @@ export function createLocalSandboxStore(options: {
   sessionDataDir?: string | (() => string);
   userDataDir?: () => string;
   credentialLocations?: readonly string[];
+  /**
+   * Runs before every trusted write and throws to refuse it, so nothing is
+   * created or replaced. The daemon's compositions check its writes against
+   * `local_sandbox_state`'s ownership row here (CAN-8965); the store names no
+   * writer itself.
+   */
   admitWrite?: () => void;
 }): LocalSandboxStore {
   const homeDir = options.homeDir ?? homedir();

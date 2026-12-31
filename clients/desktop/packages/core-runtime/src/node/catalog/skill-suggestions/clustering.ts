@@ -6,9 +6,15 @@ import {
   MIN_SHARED_CONTENT_TOKENS,
   pairScore,
   sharedContentTokenCount,
+  skillsInToolShape,
 } from './normalize';
 import type { TimeSlicer } from './time-slicer';
 
+/**
+ * Deterministic grouping for one partition's fingerprints (CAN-385). Only
+ * groups that pass these rules ever reach the model; with no candidates the
+ * model is never called.
+ */
 export const CLUSTER_SCORE_THRESHOLD = 0.4;
 export const MIN_GROUP_MEMBERS = 3;
 export const MIN_GROUP_CHATS = 2;
@@ -17,21 +23,31 @@ export const MIN_CHAIN_CHATS = 3;
 export const MIN_CHAIN_DAYS = 2;
 export const MIN_CHAIN_LENGTH = 2;
 export const MAX_CHAIN_LENGTH = 5;
+/** Tokens in more than this share of rows are too common to index. */
 export const COMMON_TOKEN_SHARE = 0.2;
 const COMMON_TOKEN_FLOOR = 5;
+/**
+ * Each row always looks up its rarest tokens, even common ones, so a task
+ * repeated in more than a fifth of rows still finds its other members.
+ */
 const MIN_LOOKUP_TOKENS = 2;
 
 export interface PromptCandidate {
   kind: 'prompt';
+  /** Newest first. */
   members: TurnFingerprint[];
 }
 
 export interface ChainCandidate {
   kind: 'chain';
   skills: string[];
+  /** Newest first, one row per chat. */
   chats: ChatChainFingerprint[];
 }
 
+export type ClusterCandidate = PromptCandidate | ChainCandidate;
+
+/** A turn whose only action is invoking one skill is already a skill. */
 export function isSingleSkillTurn(row: TurnFingerprint): boolean {
   return (
     countContentTokens(row.tokens) === 0 &&
@@ -76,10 +92,17 @@ class UnionFind {
 }
 
 export interface PromptClusteringOptions {
+  /** Turn ids already counted by an open suggestion. */
   excludeTurnIds?: ReadonlySet<string>;
   slicer?: TimeSlicer;
 }
 
+/**
+ * Connected components of rows whose pair score is at least
+ * {@link CLUSTER_SCORE_THRESHOLD}. Pairs are only compared when they share a
+ * content token that is not too common (an inverted index), and the work runs
+ * in time slices. Returns `null` when the slicer stops the run.
+ */
 export async function findPromptCandidates(
   input: readonly TurnFingerprint[],
   options: PromptClusteringOptions = {},
@@ -115,10 +138,12 @@ export async function findPromptCandidates(
       .sort((a, b) => a.length - b.length);
     for (let t = 0; t < lookups.length; t += 1) {
       const list = lookups[t] ?? [];
+      // Sorted rarest first: past the guaranteed lookups, stop at common ones.
       if (t >= MIN_LOOKUP_TOKENS && list.length > maxDocumentFrequency) break;
       for (const j of list) {
         if (j <= i || compared.has(j)) continue;
         compared.add(j);
+        // Already in one component: scoring the pair changes nothing.
         if (unions.find(i) === unions.find(j)) continue;
         const other = rows[j];
         if (
@@ -177,6 +202,7 @@ function isContiguousSubsequence(
   return false;
 }
 
+/** Whether `chain` ends with `suffix` after collapsing repeats. */
 export function chainEndsWith(
   chain: readonly string[],
   suffix: readonly string[],
@@ -188,9 +214,15 @@ export function chainEndsWith(
 }
 
 export interface ChainClusteringOptions {
+  /** Skill sequences any suggestion (open or resolved) already proposes. */
   existingChains?: readonly (readonly string[])[];
 }
 
+/**
+ * Ordered skill subsequences of length 2 to 5, contiguous after collapsing
+ * consecutive repeats, that appear in at least three chats on at least two
+ * days. The longest qualifying chain wins and its sub-chains are dropped.
+ */
 export function findChainCandidates(
   chains: readonly ChatChainFingerprint[],
   options: ChainClusteringOptions = {},
@@ -246,4 +278,9 @@ export function findChainCandidates(
     kept.push({ kind: 'chain', skills: entry.skills, chats: entry.chats });
   }
   return kept.filter((entry) => !existing.has(JSON.stringify(entry.skills)));
+}
+
+/** Skill names a turn invoked, in order. */
+export function turnSkills(row: { tools: readonly string[] }): string[] {
+  return skillsInToolShape(row.tools);
 }

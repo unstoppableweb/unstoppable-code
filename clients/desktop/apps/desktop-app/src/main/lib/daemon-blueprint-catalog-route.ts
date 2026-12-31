@@ -52,6 +52,18 @@ import {
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/**
+ * Electron main's daemon route for the curated Cowork blueprint catalog
+ * (`core.catalog.blueprint.list` and `core.catalog.blueprint.refresh`, CAN-9199 S38).
+ *
+ * Core-daemon is the sole writer and reader of `<data>/blueprint-catalog-cache.json`.
+ * Electron main never reads or writes that file directly: an unselected host, a
+ * latched or unreachable daemon, another data root, a closed session, or a
+ * daemon that declines the operation returns the typed unavailable response
+ * (`{ blueprints: [], available: false }`) rather than falling back to a second
+ * local writer.
+ */
+
 export const DAEMON_BLUEPRINT_CATALOG_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -174,6 +186,7 @@ function sharedOutage(): CanopyOperationError {
   );
 }
 
+// Account shares fail closed. An outage must not look like a verified empty list.
 export async function listSharedTemplatesInDaemon(
   request: ListWorkspaceTemplateSharesRequest = {},
 ): Promise<ListWorkspaceTemplateSharesResponse> {
@@ -195,6 +208,9 @@ export async function listSharedTemplatesInDaemon(
     );
   if (!expectedCloudAccountId) throw signIn();
   const changed = new AbortController();
+  // The credential held when an attempt's admission began. A replacement
+  // saved since, even unprovisioned, means admission and any expiry answer
+  // may concern the old key: admit again before sending, or report an outage.
   let armed: { key: string | undefined } | undefined;
   let replaced = false;
   const arm = (): void => {
@@ -224,6 +240,8 @@ export async function listSharedTemplatesInDaemon(
         const accountRoute = getDaemonDomainRoute<CloudAccountDaemonRoute>(
           DAEMON_DOMAIN_IDS.cloudAccount,
         );
+        // Wait for this session's provisioning, including same-account key
+        // rotation. False: reconciled custody refused this sign-in (CAN-6997).
         const confirm = async (): Promise<boolean> => {
           const admitted = await accountRoute?.admissionIdentity(session);
           if (session.signal.aborted) throw sharedOutage();
@@ -231,6 +249,7 @@ export async function listSharedTemplatesInDaemon(
             checkAccount(admitted);
             return true;
           }
+          // Unsettled admission stays the retryable outage.
           if (!accountRoute?.admissionRefused(session)) throw sharedOutage();
           const entry = peekCanopyCloudAccount();
           if (
@@ -257,10 +276,15 @@ export async function listSharedTemplatesInDaemon(
               },
             },
           );
+        // Transient outages retry here, not in the daemon: every attempt is
+        // admitted again, and a sign-out or switch ends the wait at once.
         const waits = [400, 1500];
         for (let attempt = 0; ; attempt++) {
           arm();
           if (!(await confirm())) {
+            // Custody refused a session Electron has not seen expire: ask
+            // the daemon's custody alone, which never calls Cloud. Only its
+            // expiry or sign-out answer asks for sign-in.
             const expired = await list(true).then(
               () => false,
               (error: unknown) =>
@@ -352,11 +376,13 @@ export async function refreshBlueprintsInDaemon(): Promise<DesktopBlueprintCatal
   };
 }
 
+/** Startup prefetch through core-daemon; returns false when refresh did not succeed. */
 export async function prefetchBlueprintsInDaemon(): Promise<boolean> {
   const result = await listBlueprintsInDaemon();
   return result.available && result.staleFallback !== true;
 }
 
+/** Resolve cached or refreshed blueprints for curated Cowork seeding. */
 export async function resolveBlueprintsForSeedingInDaemon(): Promise<BlueprintSeedResolution> {
   const result = await listBlueprintsInDaemon({ allowStaleCache: true });
   return result.available

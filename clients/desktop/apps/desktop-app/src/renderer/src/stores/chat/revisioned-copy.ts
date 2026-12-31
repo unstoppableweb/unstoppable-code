@@ -1,66 +1,50 @@
-import type { IpcOperationFailure } from '@canopy/desktop-shared/ipc/app-error-rejection';
-import type { ChatCommand } from '@canopy/desktop-shared/types';
-import { CHAT_STEER_NOTICES } from '@canopy/protocol/remote-control/shell/input-delivery';
+// User-facing copy for the revisioned chat-state recovery states (frontend
+// plan, "Required UI Behavior"). Central so tests, the store, and the UI all
+// render the exact approved strings.
 
-import { resolveIpcOperationFailure } from '../../lib/ipc-operation-failure';
-
-export function chatCloseRecovery(error: unknown): string | undefined {
-  switch (resolveIpcOperationFailure(error)?.code) {
-    case 'core.chat.close.stillClosing':
-      return 'This chat is still closing. Try again in a moment.';
-    case 'core.chat.close.updateRequired':
-      return 'Update the other desktop app.';
-    case 'core.chat.close.cleanupPending':
-      return 'Reconnect the desktop app to finish secret cleanup. If cleanup still stalls, contact support.';
-    case 'core.chat.close.storageUnavailable':
-      return 'Check free space and write permissions for the data folder.';
-    case 'core.chat.close.storageDamaged':
-      return 'Secret cleanup data is damaged. Keep the files and contact support.';
-    default:
-      return undefined;
-  }
-}
-
+/** Toast shown while a delta gap forces a one-shot snapshot refresh. */
 export const CHAT_STATE_REFRESHING_TOAST = 'Chat state changed. Refreshing…';
 
+/** Inline error heading when the gap-recovery refresh fails. */
 export const CHAT_STATE_REFRESH_ERROR_HEADING = 'Couldn’t refresh this chat';
 
+/** Inline error helper below the heading. */
 export const CHAT_STATE_REFRESH_ERROR_HELPER =
   'Your last loaded transcript is still shown.';
 
+/** Heading when a task's chats never loaded, so there is no transcript to keep. */
 export const CHAT_STATE_LOAD_ERROR_HEADING = 'Couldn’t load this task’s chats';
 
+/** Inline error action label. */
 export const CHAT_STATE_REFRESH_RETRY_LABEL = 'Try again';
 
+/**
+ * Shown when a destructive command was rejected as stale (conflict). The
+ * notice leads with `CHAT_STATE_CONFLICT_TITLE` and this message follows it
+ * on the same line.
+ */
 export const CHAT_STATE_CONFLICT_TITLE = 'Chat changed elsewhere';
 export const CHAT_STATE_CONFLICT_NOTICE = 'Your view has been refreshed.';
 
+/**
+ * Message of every chat-change failure notice. Same title-then-message shape
+ * as the conflict notice; the title names what didn't happen.
+ */
 export const CHAT_STATE_COMMAND_FAILED_NOTICE = 'Try again.';
 
-export function chatCommandFailureMessage(
-  command: ChatCommand['type'],
-  failure?: IpcOperationFailure,
-): string {
-  const notice =
-    command === 'chat.steer_queued_message' &&
-    failure?.status === 'failed_precondition'
-      ? CHAT_STEER_NOTICES.find(({ code }) => code === failure.code)
-      : undefined;
-  return notice?.message ?? CHAT_STATE_COMMAND_FAILED_NOTICE;
-}
-
+/**
+ * Fallback title for a failure with no specific one: a snapshot's recovery
+ * error, or a record written before titles existed. A user-made change names
+ * itself with one of the titles below instead.
+ */
 export const CHAT_STATE_COMMAND_FAILED_TITLE = 'Change not saved';
 
+// Titles for the user-made chat changes a `failureNotice` names. Each says
+// what didn't happen, in sentence case, with no trailing period.
 export const CHAT_RENAME_FAILED_TITLE = 'Name not saved';
 export const CHAT_TAB_ORDER_FAILED_TITLE = 'Tab order not saved';
 export const CHAT_CLOSE_FAILED_TITLE = 'Chat not closed';
 export const CHAT_CREATE_FAILED_TITLE = 'Chat not created';
-export const UNSAVED_CHAT_IN_WINDOW_NOTICE =
-  'Your draft is still in this window.';
-export const UNSAVED_CHAT_KEPT_NOTICE =
-  'Your draft is kept on this computer. The chat is created when the background service is back.';
-export const UNSAVED_CHAT_NOT_KEPT_NOTICE =
-  "This computer couldn't keep a copy. Copy your text before you reload or quit.";
 export const CHAT_FORK_FAILED_TITLE = 'Chat not forked';
 export const CHAT_FILE_TAB_FAILED_TITLE = 'File tab not updated';
 export const CHAT_AUTO_ARCHIVE_FAILED_TITLE = 'Auto-archive not changed';
@@ -75,9 +59,16 @@ export const CHAT_QUESTION_DISMISS_FAILED_TITLE = 'Question not dismissed';
 export const CHAT_STEER_FAILED_TITLE = 'Message not steered';
 export const CHAT_PLAN_SEND_FAILED_TITLE = 'Plan not sent';
 export const CHAT_MESSAGE_SEND_FAILED_TITLE = 'Message not sent';
+/** A tracked plan whose proposal couldn't be recorded. */
 export const CHAT_PLAN_SAVE_FAILED_TITLE = 'Plan not saved';
+/** A paired chat's plan approval that changed nothing on that computer. */
 export const CHAT_PLAN_APPROVE_FAILED_TITLE = 'Plan not approved';
+/** A paired chat's plan approved there, whose work didn't start. */
 export const CHAT_PLAN_START_FAILED_TITLE = 'Work not started';
 
+/**
+ * Shown when a cloud change's answer never came, so it may have landed: the
+ * view was read again, and nothing says it failed (CAN-7196).
+ */
 export const CHAT_STATE_UNCONFIRMED_TITLE = "Couldn't confirm that change";
 export const CHAT_STATE_UNCONFIRMED_NOTICE = 'Your view has been refreshed.';

@@ -4,6 +4,7 @@ import {
   assertNotSplitLocked,
 } from '../services/split-lock-service';
 
+/** Shared read-only admission for recovery offers and Discard's live rechecks. */
 export function assertWorktreeDiscardAdmitted(
   workspaceId: string,
   worktreeId: string,
@@ -15,6 +16,7 @@ export function assertWorktreeDiscardAdmitted(
   );
 }
 
+/** Shared live-resource gate; each writer retains its execution-time recheck. */
 export function assertWorktreeRemovalAdmitted(
   workspaceId: string,
   worktreeId: string,

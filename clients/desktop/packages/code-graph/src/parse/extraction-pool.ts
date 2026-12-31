@@ -13,12 +13,19 @@ import {
   type FileExtractionResult,
 } from './file-extraction';
 
+/**
+ * Runs file extraction jobs. Results depend only on each job, so the engine
+ * may extract files in any order or thread and still store them in its own
+ * deterministic order.
+ */
 export interface CodeGraphFileExtractor {
   extract(job: FileExtractionJob): Promise<FileExtractionResult>;
+  /** How many jobs the engine should keep in flight. */
   readonly parallelism: number;
   close(): Promise<void>;
 }
 
+/** Extracts on the calling thread with the engine's own parser runtime. */
 export class InProcessFileExtractor implements CodeGraphFileExtractor {
   public readonly parallelism = 1;
 
@@ -33,15 +40,23 @@ export class InProcessFileExtractor implements CodeGraphFileExtractor {
   }
 }
 
+/** Where a host's parse workers load from, and how many it may start. */
 export interface CodeGraphParseWorkerOptions {
+  /**
+   * A script that calls {@link serveCodeGraphParseWorkerIfWorkerThread} when
+   * loaded on a worker thread: normally the host entry itself.
+   */
   scriptPath: string;
+  /** Defaults to {@link defaultCodeGraphParseWorkerCount}. */
   count?: number;
 }
 
 const PARSE_WORKER_MARKER = 'canopyCodeGraphParseWorker';
 
+/** Old-generation heap per parse worker, in MiB. */
 const CODE_GRAPH_PARSE_WORKER_HEAP_MB = 1024;
 
+/** Bounded so concurrent worktree builds cannot exhaust memory. */
 export function defaultCodeGraphParseWorkerCount(): number {
   return Math.max(1, Math.min(8, availableParallelism() - 1));
 }
@@ -90,11 +105,18 @@ function isParseResponse(value: unknown): value is ParseResponse {
   );
 }
 
+/**
+ * Serves extraction jobs when this thread was started by
+ * {@link WorkerThreadFileExtractor}; returns whether it did. Host entries
+ * call it first and skip their own startup when it returns true.
+ */
 export function serveCodeGraphParseWorkerIfWorkerThread(): boolean {
   if (isMainThread || parentPort === null || !isParseWorkerData(workerData))
     return false;
   const port = parentPort;
   const runtime = CodeGraphParserRuntime.create(workerData.resourcesDir);
+  // A worker that cannot load the parser runtime ends itself; the pool then
+  // hands its jobs to the in-process extractor instead of failing the build.
   void runtime.catch(() => process.exit(1));
   port.on('message', (request: unknown) => {
     if (!isParseRequest(request)) return;
@@ -117,6 +139,7 @@ export function serveCodeGraphParseWorkerIfWorkerThread(): boolean {
   return true;
 }
 
+/** Rebuilds a worker's error, keeping its errno for failure classification. */
 function workerExtractionError(message: string, code: unknown): Error {
   const error = new Error(message);
   const errno = errnoOf({ code });
@@ -135,6 +158,12 @@ interface PoolWorker {
   alive: boolean;
 }
 
+/**
+ * Extracts on a fixed set of worker threads, each with its own parser
+ * runtime. A worker that fails to start or dies hands its jobs to the
+ * in-process fallback, so a host where worker threads cannot load the script
+ * still builds the same graph, only serially.
+ */
 export class WorkerThreadFileExtractor implements CodeGraphFileExtractor {
   public readonly parallelism: number;
   private readonly workers: PoolWorker[] = [];
@@ -160,6 +189,8 @@ export class WorkerThreadFileExtractor implements CodeGraphFileExtractor {
       try {
         worker = new Worker(options.scriptPath, {
           workerData: data,
+          // Each worker's heap is bounded on its own; one that exceeds it
+          // dies and its jobs fall back to the budgeted host thread.
           resourceLimits: {
             maxOldGenerationSizeMb: CODE_GRAPH_PARSE_WORKER_HEAP_MB,
           },

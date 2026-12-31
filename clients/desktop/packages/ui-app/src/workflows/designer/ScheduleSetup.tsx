@@ -30,6 +30,12 @@ import {
 import { formatNextRun, formatOneTimeTrigger } from '../workflow-time';
 import { shownElement, touchField, useFieldRequests } from './async-answer';
 
+/**
+ * A schedule as Setup edits it: whether it repeats (a five-field cron) or
+ * runs one time (a local day and time), with both timings kept, as the
+ * automation form keeps them: switching between them changes only `kind`,
+ * so switching back finds the other timing as it was.
+ */
 export interface ScheduleSetupValue {
   readonly kind: 'cron' | 'one_time';
   readonly expression: string;
@@ -37,6 +43,7 @@ export interface ScheduleSetupValue {
   readonly time: string;
 }
 
+/** What a cron's preview shows once worked out. */
 export interface ScheduleSetupPreview {
   readonly runs: readonly number[] | null;
   readonly problem: string | null;
@@ -44,19 +51,43 @@ export interface ScheduleSetupPreview {
 
 export interface ScheduleSetupProps {
   readonly value: ScheduleSetupValue;
+  /** Writes the schedule; nothing is written when it reads the same. */
   readonly onChange: (next: ScheduleSetupValue) => void;
+  /** Offers switching between repeating and one time. */
   readonly allowKindChange?: boolean;
+  /**
+   * The host's time choices (`HH:MM`): every quarter hour, plus `keep`, with
+   * the times that have passed on `date` (today) not choosable.
+   */
   readonly timeOptions: (
     keep: string,
     date: string | null,
   ) => readonly SelectOption[];
+  /**
+   * A cron that reads, worked out once typing pauses: its next runs as the
+   * scheduler works them out (null when this Setup doesn't list them), and
+   * why it can't be saved though it reads (it never runs). The host's scan
+   * gives the renderer back as it goes and stops when `signal` aborts; it
+   * resolves, never rejects, and null means nothing to show.
+   */
   readonly preview: (
     expression: string,
     signal: AbortSignal,
   ) => Promise<ScheduleSetupPreview | null>;
+  /** Why a cron can't be read: checked as it's typed, so it must be cheap. */
   readonly cronProblem: (expression: string) => string | null;
+  /**
+   * Whether this Setup is on screen. A host that keeps it mounted while
+   * hidden (another section) passes false: it works nothing out then, and
+   * does once shown again. Defaults to true.
+   */
   readonly active?: boolean;
+  /** When a one-time schedule runs, as a timestamp, or null while unset. */
   readonly oneTimeAt: (date: string, time: string) => number | null;
+  /**
+   * Turns a description into a cron (the automation form's generator);
+   * absent where the host has none.
+   */
   readonly describe?: (
     description: string,
   ) => Promise<
@@ -65,6 +96,11 @@ export interface ScheduleSetupProps {
   >;
   readonly now?: () => number;
   readonly readonly?: boolean;
+  /**
+   * Which time zone a repeating schedule's times are in; the computer's by
+   * default. A one-time schedule's day and time are always read in this
+   * computer's zone, and say so.
+   */
   readonly cronTimeZoneNote?: string;
 }
 
@@ -78,10 +114,16 @@ const REPEAT_OPTIONS: readonly SelectOption[] = [
   { value: 'custom', label: 'Custom' },
 ];
 
+/**
+ * The field a schedule's generated cron is asked for under, shared with the
+ * automation form's own generator over the same form.
+ */
 const SCHEDULE_FIELD = 'automation-cron';
 
+/** How long typing pauses before the next runs are worked out. */
 const PREVIEW_DELAY_MS = 150;
 
+/** The longest wait `setTimeout` keeps (about 24 days). */
 const MAX_TIMER_MS = 2_147_483_647;
 
 const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
@@ -107,6 +149,7 @@ function timeOf(preset: CronPreset): { hour: number; minute: number } {
   }
 }
 
+/** A preset of `kind` that keeps what the current one has in common. */
 function presetOfKind(kind: CronPresetKind, current: CronPreset): CronPreset {
   const { hour, minute } = timeOf(current);
   switch (kind) {
@@ -154,6 +197,12 @@ const MONTH_DAYS: readonly SelectOption[] = Array.from(
   (_, index) => ({ value: String(index + 1), label: String(index + 1) }),
 );
 
+/**
+ * When a schedule runs (CAN-7836 phase 07): how often it repeats as a
+ * preset (Hourly, Daily, Weekly, Monthly) or a cron of its own, with the
+ * time zone it runs in and its next three runs, or one time in the future.
+ * A cron the presets can't show opens as Custom with its text unchanged.
+ */
 export function ScheduleSetup({
   value,
   onChange,
@@ -168,10 +217,17 @@ export function ScheduleSetup({
   readonly = false,
   cronTimeZoneNote = LOCAL_TIME_ZONE_NOTE,
 }: ScheduleSetupProps): JSX.Element {
+  // The cron editor, once open (Edit as cron expression, Custom, or typing
+  // in it), stays open until a preset is picked from Repeats, so a cron
+  // typed through a value a preset could show isn't swapped for that
+  // preset mid-typing. The cron text is the schedule; presets are a view.
   const [customChosen, setCustomChosen] = useState(false);
   const [description, setDescription] = useState('');
   const [describeError, setDescribeError] = useState<string | null>(null);
   const [describing, setDescribing] = useState(false);
+  // The schedule as it is now and the host's writer, for an answer that
+  // arrives later: one for a schedule changed since, or a Setup closed
+  // since, is dropped.
   const requests = useFieldRequests();
   const latest = useRef({ value, onChange, mounted: true });
   latest.current = { value, onChange, mounted: true };
@@ -182,10 +238,17 @@ export function ScheduleSetup({
     };
   }, []);
   const cronText = value.kind === 'cron' ? value.expression : null;
+  // Checked once per cron text, not on every keystroke elsewhere.
   const problem = useMemo(
     () => (cronText === null ? null : cronProblem(cronText)),
     [cronText, cronProblem],
   );
+  // The next runs, worked out after typing pauses and off the render: a
+  // sparse cron (February 29) takes the scheduler's calculation a while.
+  // A result belongs to the schedule it was worked out for: its cron, and
+  // the host's `preview` (which changes with where the schedule runs). It's
+  // shown and refreshed only while both are still the schedule's, and only
+  // while it repeats.
   const [preview, setPreview] = useState<{
     readonly expression: string;
     readonly source: ScheduleSetupProps['preview'];
@@ -193,6 +256,9 @@ export function ScheduleSetup({
     readonly problem: string | null;
     readonly topUp: boolean;
   } | null>(null);
+  // A result is kept with only the runs still to come: one that passed
+  // while the scan ran is dropped, and `topUp` says to work it out again
+  // from now, once (a host whose clock differs from `now` can't loop it).
   const apply = useCallback(
     (
       expression: string,
@@ -231,7 +297,11 @@ export function ScheduleSetup({
       controller.abort();
     };
   }, [active, cronText, problem, workOut, apply]);
+  // Worked out again from now once the first listed run has passed, so the
+  // list never shows a time that's gone.
   useEffect(() => {
+    // Stopped once the schedule isn't the one it was worked out for: one
+    // time, another cron, or another place it runs.
     if (
       !active ||
       preview === null ||
@@ -240,6 +310,9 @@ export function ScheduleSetup({
     )
       return undefined;
     const first = preview.runs?.[0];
+    // A run that passed during the scan: again from now, at once. Otherwise
+    // when the first run passes. Kept runs are all later than now, so a
+    // wait is never spent on one that's gone.
     const wait = preview.topUp
       ? 0
       : first === undefined
@@ -263,6 +336,8 @@ export function ScheduleSetup({
     };
   }, [active, preview, cronText, workOut, now, apply]);
   const write = (next: ScheduleSetupValue): void => {
+    // Any write, the same cron or not (a preset that gives the cron it
+    // has), is a choice made after a pending Describe: its answer is dropped.
     touchField(SCHEDULE_FIELD);
     const same =
       next.kind === value.kind &&
@@ -291,6 +366,7 @@ export function ScheduleSetup({
       width="content"
       dataTestId="schedule-setup-kind"
       onChange={(next): void => {
+        // Only the kind: the other timing stays as it was.
         if (next !== value.kind) write({ ...value, kind: next });
       }}
     />
@@ -360,11 +436,13 @@ export function ScheduleSetup({
     preview.source === workOut
       ? preview
       : null;
+  // Never a run that's gone, whatever the last scan found.
   const shownAt = now();
   const runs =
     current === null || current.runs === null
       ? null
       : current.runs.filter((run) => run > shownAt);
+  // A cron that reads but never runs says so once typing pauses.
   const shownProblem = problem ?? current?.problem ?? null;
   const time = timeOf(preset);
   const timeField =
@@ -401,6 +479,8 @@ export function ScheduleSetup({
             onValueChange={(next): void => {
               if (!isPresetKind(next) || next === preset.kind) return;
               setCustomChosen(next === 'custom');
+              // From the cron as it is: a preset it can be read as keeps
+              // its time, days and day; Custom keeps the text.
               writePreset(presetOfKind(next, read));
             }}
           />
@@ -436,6 +516,7 @@ export function ScheduleSetup({
                     key={label}
                     layout="row"
                     checked={checked}
+                    // A weekly schedule runs on at least one day.
                     disabled={readonly || (checked && preset.days.length === 1)}
                     label={label}
                     data-testid={`schedule-setup-day-${String(day)}`}
@@ -486,6 +567,7 @@ export function ScheduleSetup({
               disabled={readonly}
               data-testid="schedule-setup-cron"
               onChange={(event): void => {
+                // Typed in, it stays the cron editor.
                 setCustomChosen(true);
                 write({ ...value, expression: event.target.value });
               }}
@@ -525,6 +607,8 @@ export function ScheduleSetup({
                 disabled={describing || description.trim() === ''}
                 data-testid="schedule-setup-generate"
                 onClick={(event): void => {
+                  // Applies only to the cron it was asked for, while this
+                  // Setup is open and shown and no save has started since.
                   const request = requests.request(
                     SCHEDULE_FIELD,
                     () =>

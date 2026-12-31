@@ -30,23 +30,59 @@ import {
   type LiveSharePersonIdentity,
 } from './live-share-people';
 
+/*
+ * The row's own vertical spacing, against the spec's rhythm: a run's
+ * messages 4px apart, one person's last words to the next byline 12px. Each
+ * row is its own transcript item, and the transcript's virtual window puts
+ * 8px (`gap-2`) between items. So a row keeps 4px under its words (4 + 8 =
+ * 12 to the next person), and a continued row pulls up 8px (4 + 8 - 8 = 4).
+ * A mention's surface brings its own padding and keeps only the pull.
+ */
 const ROW_RHYTHM_FIRST = 'pb-1';
 const ROW_RHYTHM_CONTINUED = '-mt-2 pb-1';
 const ROW_RHYTHM_CONTINUED_SURFACE = '-mt-2';
 
+/**
+ * A room message in a shared chat (CAN-10119, D25; CAN-10561; CAN-10560): a
+ * row with the author's avatar, a byline (name, time) and plain text, read
+ * as a reply when it answers a message. Its actions float at the end of its
+ * first line. Viewers never see it called a comment. Host-neutral: the host
+ * supplies the actions it may offer (Attach to prompt and Delete for the
+ * owner, Send to agent on the owner's own, Delete for the author).
+ */
 export interface LiveShareMessageProps {
+  /** The email the message was recorded under (D8). */
   readonly authorName: string;
+  /**
+   * Who wrote it, looked up among the share's people (CAN-10562): their
+   * registered name and avatar. Without it, the recorded email.
+   */
   readonly author?: LiveSharePersonIdentity;
+  /** Unix ms. */
   readonly createdAt: number;
   readonly body: string;
+  /** The author no longer has access to the share (D8). */
   readonly authorRemoved?: boolean;
+  /** A short excerpt of the message it replies to, if any. */
   readonly replyTo?: string | null;
+  /** The owner's Attach to prompt: adds the quote chip, never sends. */
   readonly onAttach?: () => void;
   readonly onDelete?: () => void;
+  /**
+   * The owner's own room message, for a forgotten `@agent` (CAN-10563):
+   * starts a turn with its text.
+   */
   readonly onSendToAgent?: () => void;
+  /** The reader's own room message: "(you)" after the name. */
   readonly you?: boolean;
+  /**
+   * The next message in a run from the same person (CAN-10563): it stacks
+   * under the first one's name and avatar.
+   */
   readonly continued?: boolean;
+  /** It mentions the person reading (`@Priya`): highlighted for them. */
   readonly mentionsReader?: boolean;
+  /** The clock the time is read against; now by default. */
   readonly now?: number;
 }
 
@@ -69,6 +105,8 @@ export function LiveShareMessage({
     author ?? liveShareAuthorIdentity([], authorName, authorRemoved);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  // Absolute, like an agent turn's stamp: a relative time here never moved
+  // on from "0 seconds ago" (CAN-10561).
   const time = formatClockTimestamp(createdAt, now);
   const fullTime = completionStampTooltip(createdAt, undefined, now);
   const firstLine = (
@@ -105,7 +143,7 @@ export function LiveShareMessage({
   );
   const words = (
     <p
-      className={`whitespace-pre-wrap break-words text-pretty text-chat fg-primary ${REPLAY_BLOCK_CLASS}`}
+      className={`whitespace-pre-wrap break-words text-pretty text-s leading-relaxed fg-primary ${REPLAY_BLOCK_CLASS}`}
       data-testid="live-share-message-body"
     >
       {body}
@@ -122,6 +160,8 @@ export function LiveShareMessage({
   const actions = (onAttach !== undefined ||
     onDelete !== undefined ||
     onSendToAgent !== undefined) && (
+    // Floats at the end of the first line on hover or focus (always on
+    // touch), so no row is reserved under a message.
     <RowActionTray testId="live-share-message-actions" forceVisible={menuOpen}>
       {onSendToAgent !== undefined && (
         <Button
@@ -167,6 +207,10 @@ export function LiveShareMessage({
     </RowActionTray>
   );
   return (
+    // A row, not a bubble: a bubble means a prompt to the agent. The
+    // transcript row already insets it 12px, so the avatar sits on the 12
+    // line and the words on the 52 line. A mention of the reader takes the
+    // info surface, edge to edge: its own 12px replaces the row's.
     <div
       className={`group relative flex w-full min-w-0 gap-2 ${
         mentionsReader ? `-mx-3 ${BUBBLE_INFO_SURFACE_CLASS}` : ''
@@ -219,12 +263,17 @@ export function LiveShareMessage({
   );
 }
 
+/** The quote's label: "Quoted Priya's message" (D25). */
 export function liveShareQuoteLabel(authorName: string | null): string {
   return authorName === null
     ? 'Quoted a message'
     : `Quoted ${authorName}'s message`;
 }
 
+/**
+ * The chip an attached quote shows, in the owner's composer (removable;
+ * removing never sends) and on the sent message.
+ */
 export function LiveShareQuoteReference({
   authorName,
   onRemove,

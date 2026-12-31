@@ -185,7 +185,11 @@ function addedColumnDefaultKind(
   const notNull = column.notNull === 1 ? ' NOT NULL' : '';
   const namedLiteral =
     DEFAULT_NAME_TOKEN.test(source) && !CURRENT_TIME_DEFAULT.test(source);
+  // DEFAULT treats bare and quoted names as literals. table_xinfo strips the
+  // outer parentheses from expression defaults.
   const value = namedLiteral ? source : `(${source}\n)`;
+  // SQLite does not authorize functions in DEFAULT. An unreachable CHECK
+  // branch makes the authorizer inspect the expression without evaluating it.
   const check = namedLiteral
     ? ''
     : ` CHECK (CASE WHEN 1 THEN 1 ELSE ${value} END)`;

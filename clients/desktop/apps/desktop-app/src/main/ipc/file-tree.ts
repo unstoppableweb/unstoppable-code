@@ -1,8 +1,6 @@
 import { AppErrorErrnoSchema } from '@canopy/protocol/app-errors';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { safeErrorProperty } from '@canopy/desktop-shared/ipc/app-error-rejection';
-import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
-import type { FileWatchUnavailableReason } from '@canopy/desktop-shared/lib/file-watch-unavailable';
 import { IdentifierValidationError } from '../lib/identifier-validation-error';
 import type { IpcMainInvokeEvent } from 'electron';
 import { DESKTOP_FILE_IMAGE_SAVE_SUPPORT } from '@canopy/protocol/file-image-save';
@@ -31,13 +29,20 @@ import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime'
 import { toLegacyFileTreeMutationError } from '../canopy-runtime/worker-filesystem-mutation-adapter';
 import { legacyOperationError } from '../canopy-runtime/daemon-error-carrier';
 import { legacyFilesReadUnavailable } from '../canopy-runtime/daemon-files-route';
+import {
+  MAX_CHURN_REATTACHES,
+  STABLE_REATTACH_MS,
+} from '../canopy-runtime/daemon-watch-route';
+
 import { RemoteControlServiceError } from '../services/remote-control-service-error';
 import { registerIpcHandler } from './register';
-import { logMainProcessWarn } from '../lib/main-process-logging';
 import { sendToWebContents } from '../lib/web-contents-send';
 import { validateId } from '../lib/validation';
 import { isWritableScope } from '../lib/read-only-scope';
 import { remoteBridgeCommitGuard } from '../remote-control/host/bridge-window';
+
+/** Delay before reopening a daemon-routed root the route ended (CAN-3166). */
+export const FILE_TREE_REOPEN_DELAY_MS = 300;
 
 export type DesktopIpcCallerResolver = (
   event: IpcMainInvokeEvent,
@@ -50,6 +55,8 @@ export function rethrowLegacyFileTreeError(error: unknown): never {
     if (error.runtimeCause instanceof Error) {
       throw error.runtimeCause;
     }
+    // A daemon failure has no cause here; keep its allowlisted system code
+    // (CAN-7114) so the reported error has it. Never a message or path.
     const errno = AppErrorErrnoSchema.safeParse(
       safeErrorProperty(error.payload.details, 'errno'),
     );
@@ -61,6 +68,7 @@ export function rethrowLegacyFileTreeError(error: unknown): never {
   throw error;
 }
 
+/** file-index:get's legacy error: a root or search that changed while it ran. */
 export function rethrowLegacyFileIndexError(error: unknown): never {
   if (error instanceof CanopyOperationError) {
     const { code } = error.payload;
@@ -88,17 +96,21 @@ type FileTreeWatchHandle = Awaited<
   ReturnType<DesktopCanopyDispatcher['openFileTreeWatchForLegacyIpc']>
 >['handle'];
 
+/** One renderer's watch of one worktree, across one stream per watched root. */
 interface FileTreeWatchEntry {
-  readonly stop: AbortController;
+  closed: boolean;
   handles: Set<FileTreeWatchHandle>;
+  reopenTimers: Set<ReturnType<typeof setTimeout>>;
   timer: ReturnType<typeof setTimeout> | null;
   changeCount: number;
+  /** Cursors already counted; a nested root repeats its outer root's items. */
   counted: Set<string>;
-  readonly unavailable: Map<string, string>;
 }
 
 function closeFileTreeWatch(entry: FileTreeWatchEntry): void {
-  entry.stop.abort();
+  entry.closed = true;
+  for (const timer of entry.reopenTimers) clearTimeout(timer);
+  entry.reopenTimers.clear();
   for (const handle of Array.from(entry.handles)) handle.close();
   entry.handles.clear();
   if (entry.timer !== null) {
@@ -113,6 +125,11 @@ function isPathInside(parent: string, candidate: string): boolean {
   );
 }
 
+/**
+ * Roots to stream: every listed root not nested inside another (one recursive
+ * native watch covers them), plus the attachments root while it is hidden, so
+ * its first file still reaches the explorer.
+ */
 function fileTreeWatchRootIds(
   canonical: WorkerFilesystemRootsListResult,
   legacy: FileTreeRootsResponse,
@@ -149,35 +166,21 @@ function cursorKey(cursor: CanopyStreamCursor): string {
   return `${cursor.daemonEpoch}:${cursor.sequence}`;
 }
 
-function fileTreeWatchUnavailable(
-  entry: FileTreeWatchEntry,
-): FileWatchUnavailableReason | undefined {
-  const reasons = Array.from(entry.unavailable.values());
-  if (reasons.length === 0) return undefined;
-  if (reasons.every((reason) => reason === 'permission')) return 'permission';
-  return hostOperatingSystem() === 'linux' ? 'linux-limit' : 'limit';
-}
-
 function isNotFound(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError && error.payload.kind === 'not_found'
   );
 }
 
-function describeWatchError(error: unknown): string {
-  if (error instanceof CanopyOperationError)
-    return error.payload.code ?? error.payload.kind;
-  const kind = safeErrorProperty(error, 'kind');
-  return typeof kind === 'string' ? kind : 'unknown';
-}
-
+/** Counts each change once and sends one event per 120 ms window. */
 function countFileTreeChange(
   entry: FileTreeWatchEntry,
-  key: string,
+  cursor: CanopyStreamCursor,
   eventCount: number,
   onChange: (changeCount: number) => void,
 ): void {
-  if (entry.stop.signal.aborted || entry.counted.has(key)) return;
+  const key = cursorKey(cursor);
+  if (entry.closed || entry.counted.has(key)) return;
   entry.counted.add(key);
   entry.changeCount += eventCount;
   entry.timer ??= setTimeout(() => {
@@ -185,143 +188,175 @@ function countFileTreeChange(
     const changeCount = entry.changeCount;
     entry.changeCount = 0;
     entry.counted.clear();
-    if (!entry.stop.signal.aborted) onChange(changeCount);
+    if (!entry.closed) onChange(changeCount);
   }, FILE_TREE_CHANGE_DEBOUNCE_MS);
 }
 
-const RECOVERED_CHANGE = 'recovered';
-
-function mayReadRootsLater(error: unknown): boolean {
-  return (
-    legacyFilesReadUnavailable(error) !== undefined ||
-    (error instanceof CanopyOperationError &&
-      error.payload.kind === 'cancelled')
-  );
-}
-
-interface FileTreeWatchListener {
-  readonly onChange: (changeCount: number) => void;
-  readonly onWaiting: () => void;
-  readonly onRefused: (error: unknown) => void;
-}
-
+/**
+ * Opens one watch stream per watched root (routed through the daemon on
+ * selected hosts, or in process otherwise) and resolves once every stream is
+ * attached. A failure closes the whole entry's streams.
+ */
 async function openFileTreeWatchStreams(
   dispatcher: DesktopCanopyDispatcher,
   entry: FileTreeWatchEntry,
   request: FileTreeRootsRequest,
   caller: CanopyCallerDescriptor,
+  onChange: (changeCount: number) => void,
   sender: FileTreeWatchSender,
-  listener: FileTreeWatchListener,
 ): Promise<void> {
-  const { onChange, onWaiting, onRefused } = listener;
-  const stopped = entry.stop.signal;
   const scope = {
     workspaceId: request.projectId,
     worktreeId: request.worktreeId,
   };
-  const recovered = (): void =>
-    countFileTreeChange(entry, RECOVERED_CHANGE, 1, onChange);
-  const readRoots = async (): Promise<{
-    readonly watched: ReturnType<typeof fileTreeWatchRootIds>;
-    readonly waited: boolean;
-  }> => {
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        const roots = await dispatcher.queryFileTreeRootsForLegacyIpc(
-          { scope },
-          { caller },
-          { sender },
-        );
-        return {
-          watched: fileTreeWatchRootIds(
-            roots.canonicalResult,
-            roots.legacyResult,
-          ),
-          waited: attempt > 0,
-        };
-      } catch (error) {
-        if (stopped.aborted || !mayReadRootsLater(error)) throw error;
-        onWaiting();
-        await dispatcher.waitToReopenFileTreeWatch(stopped, attempt);
-      }
-    }
-  };
+  const route = { sender };
+  // Reopens of each root that ended after attaching, by time (CAN-3166).
+  const reopenedAt = new Map<string, number[]>();
+  function reopenRoot(
+    fileRootId: string,
+    mayBeAbsent: boolean,
+    delay: number,
+  ): void {
+    if (entry.closed) return;
+    const timer = setTimeout(() => {
+      entry.reopenTimers.delete(timer);
+      if (entry.closed) return;
+      void openRoot(fileRootId, mayBeAbsent).then(
+        () => {
+          if (!entry.closed) onChange(1);
+        },
+        () => reopenRoot(fileRootId, mayBeAbsent, STABLE_REATTACH_MS),
+      );
+    }, delay);
+    entry.reopenTimers.add(timer);
+    timer.unref?.();
+  }
+  /**
+   * Recover a daemon root without requiring another renderer watch-start:
+   * the mounted explorer holds one shared watch for its whole lifetime.
+   * Churn and terminal ends slow fresh attempts to once per 30 seconds;
+   * sibling roots stay attached. In-process roots keep their existing policy.
+   */
+  function rootEnded(
+    fileRootId: string,
+    mayBeAbsent: boolean,
+    error: { readonly retry: { readonly kind: string } } | null | undefined,
+  ): void {
+    if (entry.closed) return;
+    const now = Date.now();
+    const recent = (reopenedAt.get(fileRootId) ?? []).filter(
+      (at) => now - at < STABLE_REATTACH_MS,
+    );
+    recent.push(now);
+    reopenedAt.set(fileRootId, recent);
+    onChange(1);
+    reopenRoot(
+      fileRootId,
+      mayBeAbsent,
+      !error ||
+        error.retry.kind === 'never' ||
+        recent.length >= MAX_CHURN_REATTACHES
+        ? STABLE_REATTACH_MS
+        : FILE_TREE_REOPEN_DELAY_MS,
+    );
+  }
   async function openRoot(
     fileRootId: string,
     mayBeAbsent: boolean,
   ): Promise<void> {
-    const state: { ended: boolean; started: boolean } = {
+    const state: {
+      handle?: FileTreeWatchHandle;
+      ended: boolean;
+      attached: boolean;
+      isDaemonRouted?: () => boolean;
+      endError?: Parameters<typeof rootEnded>[2];
+    } = {
       ended: false,
-      started: false,
+      attached: false,
     };
-    const reported: { reason: string | null } = { reason: null };
-    const noteReported = (): void => {
-      if (reported.reason === null) entry.unavailable.delete(fileRootId);
-      else entry.unavailable.set(fileRootId, reported.reason);
-    };
-    const opened = await dispatcher.openFileTreeWatchForLegacyIpc(
-      { scope, fileRootId },
-      {
-        caller,
-        onFrame: (frame): void => {
-          if (frame.kind === 'item') {
-            const reason = frame.item.watchUnavailableReason;
-            if (reason !== undefined) {
-              reported.reason = reason;
-              noteReported();
+    let opened: Awaited<
+      ReturnType<DesktopCanopyDispatcher['openFileTreeWatchForLegacyIpc']>
+    >;
+    try {
+      opened = await dispatcher.openFileTreeWatchForLegacyIpc(
+        { scope, fileRootId },
+        {
+          caller,
+          onFrame: (frame): void => {
+            if (frame.kind === 'item')
+              countFileTreeChange(
+                entry,
+                frame.cursor,
+                frame.item.eventCount ?? 1,
+                onChange,
+              );
+            else {
+              if (state.ended) return;
+              state.ended = true;
+              state.endError = frame.error;
+              if (state.handle) entry.handles.delete(state.handle);
+              // An end before attaching is the attach failure below; one
+              // after it is a stream the route gave up on.
+              if (
+                state.attached &&
+                state.isDaemonRouted?.() === true &&
+                !entry.closed
+              )
+                rootEnded(fileRootId, mayBeAbsent, frame.error);
             }
-            countFileTreeChange(
-              entry,
-              cursorKey(frame.cursor),
-              frame.item.eventCount ?? 1,
-              onChange,
-            );
-            return;
-          }
-          state.ended = true;
-          if (
-            state.started &&
-            !stopped.aborted &&
-            !(mayBeAbsent && frame.error?.kind === 'not_found') &&
-            frame.error?.kind !== 'cancelled'
-          )
-            onRefused(frame.error);
+          },
         },
-      },
-      {
-        sender,
-        onReopening: () => {
-          reported.reason = null;
-        },
-        onRecovered: () => {
-          noteReported();
-          recovered();
-        },
-      },
-    );
-    if (stopped.aborted) {
+        route,
+      );
+    } catch (error) {
+      // Same tolerance as an attach failure: a refusal at open of a root
+      // that may be absent (the hidden attachments root) is not an error.
+      if (!entry.closed && mayBeAbsent && isNotFound(error)) return;
+      throw error;
+    }
+    state.handle = opened.handle;
+    state.isDaemonRouted = opened.isDaemonRouted;
+    if (entry.closed) {
       opened.handle.close();
       return;
     }
     if (!state.ended) entry.handles.add(opened.handle);
     try {
-      if ((await opened.started) === 'waiting') onWaiting();
-      state.started = true;
+      await opened.attached;
+      state.attached = true;
+      if (state.ended && state.isDaemonRouted?.() === true && !entry.closed)
+        rootEnded(fileRootId, mayBeAbsent, state.endError);
     } catch (error) {
       entry.handles.delete(opened.handle);
-      if (stopped.aborted || (mayBeAbsent && isNotFound(error))) return;
+      opened.handle.close();
+      if (entry.closed) return;
+      // A scope without an attachments directory has no attachments root.
+      if (mayBeAbsent && isNotFound(error)) {
+        return;
+      }
       throw error;
     }
   }
-  const { watched, waited } = await readRoots();
-  if (stopped.aborted) return;
+  // Where the watch itself is daemon-routed (CAN-3166), its roots come from
+  // the same Files route. Elsewhere (Windows today) the watch stays in
+  // process, so its roots are read directly, as before: that stream has no
+  // daemon registration (CAN-4730).
+  const roots = await dispatcher.queryFileTreeRootsForLegacyIpc(
+    { scope },
+    { caller },
+    dispatcher.isFileTreeWatchDaemonRouted?.() === true ? route : undefined,
+  );
+  if (entry.closed) return;
+  const watched = fileTreeWatchRootIds(
+    roots.canonicalResult,
+    roots.legacyResult,
+  );
   await Promise.all([
     ...watched.rootIds.map((fileRootId) => openRoot(fileRootId, false)),
     ...(watched.hiddenAttachmentsRootId === null
       ? []
       : [openRoot(watched.hiddenAttachmentsRootId, true)]),
   ]);
-  if (waited) recovered();
 }
 
 function resolveLegacyRootPaths(
@@ -519,6 +554,8 @@ export function registerFileTreeHandlers(
           return await dispatcher.createFileTreeEntryForLegacyIpc(
             request,
             { caller: { ...caller, grants: [WORKER_FILESYSTEM_GRANTS.write] } },
+            // CAN-9912: a paired controller's create goes to the daemon only
+            // while its session may still commit, or is refused.
             {
               sender: event.sender,
               mayCommit: remoteBridgeCommitGuard(event.sender),
@@ -562,16 +599,11 @@ export function registerFileTreeHandlers(
     const ownerId = sender.id;
     if (fileTreeTeardownSenders.has(ownerId)) return;
     fileTreeTeardownSenders.add(ownerId);
-    const stopAll = (): void => {
+    sender.once('destroyed', () => {
+      fileTreeTeardownSenders.delete(ownerId);
       const prefix = `${ownerId}:`;
       for (const key of Array.from(fileTreeWatches.keys()))
         if (key.startsWith(prefix)) stopWatch(key);
-    };
-    sender.on('did-navigate', stopAll);
-    sender.on('render-process-gone', stopAll);
-    sender.once('destroyed', () => {
-      fileTreeTeardownSenders.delete(ownerId);
-      stopAll();
     });
   };
 
@@ -584,62 +616,42 @@ export function registerFileTreeHandlers(
       const { sender } = event;
       const key = watchKey(sender.id, request);
       stopWatch(key);
+      // Registered synchronously, so a stop that arrives mid-start closes it.
       const entry: FileTreeWatchEntry = {
-        stop: new AbortController(),
+        closed: false,
         handles: new Set(),
+        reopenTimers: new Set(),
         timer: null,
         changeCount: 0,
         counted: new Set(),
-        unavailable: new Map(),
       };
       fileTreeWatches.set(key, entry);
       ensureSenderTeardown(sender);
-      const sendChange = (
-        changeCount: number,
-        watchUnavailable: FileWatchUnavailableReason | undefined,
-      ): void => {
-        if (sender.isDestroyed()) return;
-        const changeEvent: FileTreeChangeEvent = {
-          projectId: request.projectId,
-          worktreeId: request.worktreeId,
-          changeCount,
-          ...(watchUnavailable !== undefined && { watchUnavailable }),
-        };
-        sendToWebContents(sender, IPC_CHANNELS.fileTreeChanged, changeEvent);
-      };
-      const onChange = (changeCount: number): void =>
-        sendChange(changeCount, fileTreeWatchUnavailable(entry));
-      const drop = (): boolean => {
-        if (entry.stop.signal.aborted) return false;
+      try {
+        await openFileTreeWatchStreams(
+          dispatcher,
+          entry,
+          request,
+          caller,
+          (changeCount) => {
+            if (sender.isDestroyed()) return;
+            const changeEvent: FileTreeChangeEvent = {
+              ...request,
+              changeCount,
+            };
+            sendToWebContents(
+              sender,
+              IPC_CHANNELS.fileTreeChanged,
+              changeEvent,
+            );
+          },
+          sender,
+        );
+      } catch (error) {
         if (fileTreeWatches.get(key) === entry) fileTreeWatches.delete(key);
         closeFileTreeWatch(entry);
-        return true;
-      };
-      const onRefused = (error: unknown): void => {
-        if (!drop()) return;
-        logMainProcessWarn('File explorer watch was refused', {
-          error: describeWatchError(error),
-        });
-        sendChange(1, 'refused');
-      };
-      let accepted = false;
-      await new Promise<void>((resolveStart, rejectStart) => {
-        openFileTreeWatchStreams(dispatcher, entry, request, caller, sender, {
-          onChange,
-          onWaiting: () => {
-            accepted = true;
-            resolveStart();
-          },
-          onRefused,
-        }).then(resolveStart, (error: unknown) => {
-          if (accepted) onRefused(error);
-          else if (drop())
-            rejectStart(
-              error instanceof Error ? error : new Error(String(error)),
-            );
-          resolveStart();
-        });
-      }).catch(rethrowLegacyFileTreeError);
+        return rethrowLegacyFileTreeError(error);
+      }
     },
   );
 

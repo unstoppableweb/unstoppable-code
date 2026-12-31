@@ -10,6 +10,7 @@ export function markStoreConnectionUnavailable(db: DatabaseSync): void {
   unavailableConnections.add(db);
 }
 
+// An open refusal whose protected handle failed to close. Only the worker reads it.
 const ownershipUncertainRefusals = new WeakSet<object>();
 
 export function isOwnershipUncertain(error: unknown): boolean {

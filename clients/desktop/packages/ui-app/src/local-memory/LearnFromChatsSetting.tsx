@@ -13,6 +13,7 @@ export interface LearnFromChatsSettingProps {
   readonly save: (enabled: boolean) => Promise<void>;
 }
 
+/** A host supplies preference persistence; the control carries no desktop dependencies. */
 export function LearnFromChatsSetting({
   enabled,
   disabled = false,

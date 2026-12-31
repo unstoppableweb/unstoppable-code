@@ -14,6 +14,7 @@ import type {
   PersonalProjectOperation,
 } from '@canopy/protocol/organizations';
 
+/** Reconstruct typed errors after contextBridge has transported plain DTOs. */
 export function organizationOperationReply<T>(
   schema: { parse(value: unknown): T },
   value: unknown,
@@ -28,6 +29,7 @@ export function organizationOperationReply<T>(
   return schema.parse(value);
 }
 
+/** Eligibility comes from the account; main rechecks it at each mutation. */
 export function desktopPersonalOrganizationUpgradePort(
   accountId: string,
   canPromote: boolean,

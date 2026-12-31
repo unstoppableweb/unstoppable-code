@@ -1,5 +1,34 @@
 import { lazy, Suspense } from 'react';
 import { EmbeddedDiffFileTree } from '@/components/activity/EmbeddedDiffFileTree';
+/**
+ * Desktop panel content registry — Phase 2 of the VS Code-style panel system.
+ *
+ * This module is the concrete map from `PanelKind` (the closed wire union in
+ * `@canopy/protocol`) to rendered desktop content. Panel content is rendered
+ * exactly once per panel by `PanelContentRoot` (the no-remount portal-target
+ * handoff), which resolves it through {@link renderPanelContent} and portals
+ * it into a stable per-panel container that grid hosts ADOPT (see
+ * `PanelGroup`'s adoption mode); page-shell state (view mode, settings
+ * navigation) is threaded via `PanelHostContext`.
+ *
+ * Design rules:
+ * - Wrapper components stay THIN: they read the selected worktree from the
+ *   store hooks and delegate to the extracted surface components
+ *   (`WorktreeChatSurface`, `TerminalPanelSurface`, `FileViewerPanelHost`,
+ *   `ActivityPanel`, `BrowserPanelSurface`). Heavy logic stays in those
+ *   components.
+ * - The wrapped components are NOT modified by this layer. Where a surface
+ *   still assumes the fixed WorktreeManager stack, a `// PHASE3:` comment
+ *   states the exact remaining decomposition.
+ * - When no worktree is selected, every wrapper renders a neutral empty
+ *   state instead of mounting worktree-scoped content.
+ *
+ * react-refresh/only-export-components fires because this registry module
+ * deliberately exports non-component values (the definitions map and lookup/
+ * render functions) alongside private wrapper components — the registry IS
+ * the export surface, so fast-refresh granularity is intentionally traded
+ * away here (same posture as ToolDisplayInfo.tsx / AutomationsPage.tsx).
+ */
 /* eslint-disable react-refresh/only-export-components */
 import { RenderFaultProbe } from '@/lib/e2e-render-fault';
 import { earlyAccessTitle } from '@/lib/earlyAccessTitles';
@@ -47,7 +76,6 @@ import {
   SquarePlusIcon,
   TerminalIcon,
   ChangeDiagramIcon,
-  TaskIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { AgentIcon } from '@canopy/ui-shared/icons';
 import { useShallow } from 'zustand/react/shallow';
@@ -65,7 +93,6 @@ import {
   useWorktreeChatRenderState,
   type ChatRenderTarget,
 } from '@/stores/chatStore';
-import { isEmptyFileTab } from '@/stores/chat/tab-utils';
 import {
   resolveFileTreeVisible,
   useFileTabUiStore,
@@ -107,11 +134,6 @@ import {
   getActivitySectionsForSurface,
 } from '@/components/activity/activity-sections';
 import { panelSurfaceForWorktreeKey } from './panel-surface';
-import {
-  BOT_WORK_PANEL_ADD_LABEL,
-  BOT_WORK_PANEL_TITLE,
-  canAddBotWorkPanel,
-} from './bot-work-panel';
 import { PIPELINE_EXECUTION_PANEL_TITLE } from './pipeline-execution-panel-identity';
 import { requestFilePanelPlacementAsSibling } from './chat-panel-sync';
 import { ActivitySectionChromeContext } from '@/components/shared/panel-section';
@@ -152,11 +174,34 @@ import {
 import { NewTabPanel } from '@/components/panels/NewTabPanel';
 import { pairedTaskHidesPanelKind } from './paired-computer-support';
 
+/**
+ * Registry entry for one desktop panel kind: the shared engine contract
+ * instantiated with React content and the open `kind` string bound to the
+ * closed `PanelKind` union from `@canopy/protocol`.
+ */
 export interface DesktopPanelDefinition extends PanelDefinition<ReactNode> {
   readonly kind: PanelKind;
+  /**
+   * Whether this kind is a worktree SINGLETON: at most one such panel may be
+   * open across a worktree's layout family, and it carries no `instance`
+   * binding. Defined canonically by the protocol's
+   * `SINGLETON_PANEL_KINDS` set: activity-section/file-explorer/change-diagram,
+   * subagents/ledger/cost; terminal/chat/file-diff/activity-card/usage/browser,
+   * pipeline-execution, and session-breakdown are per-entity
+   * (instance-bound) kinds.
+   */
   readonly singleton: boolean;
 }
 
+// ---------------------------------------------------------------------------
+// Selection + shell helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * The currently selected worktree (excluding standalone-chat), or null.
+ * Shared implementation: `useWorktreeChatSelection` in
+ * `@/components/chat/useWorktreeChatSurfaceState` (also used by ChatPanel).
+ */
 function useSelectedWorktree(): WorktreeSelection | null {
   const panelWorktree = usePanelWorktreeSelection();
   return useChatStore(
@@ -171,6 +216,15 @@ function useSelectedWorktree(): WorktreeSelection | null {
 const PANEL_CONTENT_FRAME_CLASS =
   'flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden';
 
+/**
+ * Stable fill container around every panel's content. Gives each mounted
+ * panel a durable automation hook (`panel-content-<kind>`) and a
+ * flex-column that fills the grid leaf.
+ *
+ * It also carries the kind's session-replay classification
+ * (`PANEL_KIND_REPLAY_PRIVACY`). A panel never changes kind, so the frame
+ * mounts with the classification it keeps, which the recorder requires.
+ */
 function PanelContentFrame({
   kind,
   panelId,
@@ -196,6 +250,7 @@ function PanelContentFrame({
   );
 }
 
+/** Neutral empty state shown when a panel has no selected worktree. */
 function PanelEmptyState(): JSX.Element {
   return (
     <div
@@ -211,6 +266,7 @@ function PanelEmptyState(): JSX.Element {
   );
 }
 
+/** 'new-tab' — the `+` button's empty tab: what can be opened in its place. */
 function PanelNewTabContent(props: PanelContentProps): JSX.Element {
   const selectedWorktree = useSelectedWorktree();
   return selectedWorktree ? (
@@ -226,6 +282,17 @@ function PanelNewTabContent(props: PanelContentProps): JSX.Element {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Per-kind wrapper components (module-private; reachable only through the
+// registry definitions below)
+// ---------------------------------------------------------------------------
+
+/**
+ * Neutral empty state for an instance-bound panel whose bound chat/file tab
+ * no longer exists (deleted tab, stale persisted binding). The chat ⇄ panel
+ * sync bridge closes such panels on its next sweep; this renders only for
+ * the intervening frame(s).
+ */
 function PanelMissingBindingState({ label }: { label: string }): JSX.Element {
   return (
     <div
@@ -237,6 +304,8 @@ function PanelMissingBindingState({ label }: { label: string }): JSX.Element {
   );
 }
 
+/** Temporary state while an instance-bound chat panel is waiting for its
+ * owning worktree's persisted chat tabs to hydrate. */
 function PanelBindingLoadingState(): JSX.Element {
   return (
     <div
@@ -248,6 +317,19 @@ function PanelBindingLoadingState(): JSX.Element {
   );
 }
 
+/**
+ * 'chat' — renders ONE chat tab's surface, bound to `instance.chatTabId`:
+ * {@link WorktreeChatSurface} = (ClaudeCodeTerminalExperience | ChatContent)
+ * for that tab, with the interface-mode toggle. No PrStatusBar (lives in
+ * WorktreeTopBar above the grid), no ChatTabBar (panel tabs replace it), no
+ * FileViewerPanelHost (file tabs are their own 'file-diff' panels), no
+ * nested terminal surface (terminal sessions are their own panels).
+ *
+ * Sends route per-tab: the surface passes a `targetOverride` bound to the
+ * instance's chatTabId into the composer, so a visible-but-non-focused chat
+ * panel sends to its OWN tab. Missing binding / deleted tab → neutral empty
+ * state (the sync bridge closes the panel on its next sweep).
+ */
 const VisiblePanelChatContent = memo(function VisiblePanelChatContent(
   props: PanelContentProps,
 ): JSX.Element {
@@ -265,6 +347,8 @@ const VisiblePanelChatContent = memo(function VisiblePanelChatContent(
     chatTarget ? `${chatTarget.projectId}/${chatTarget.worktreeId}` : null,
     (worktreeChat) => worktreeChat !== undefined,
   );
+  // The bound chat alone: its selector runs only when that chat's tab
+  // changes, never for another chat's commit.
   const boundTabExists = useChatTabRenderState(
     chatTarget,
     ({ tab }) => tab !== undefined && tab.kind !== 'file',
@@ -292,6 +376,7 @@ const VisiblePanelChatContent = memo(function VisiblePanelChatContent(
 const PanelChatContent = memo(function PanelChatContent(
   props: PanelContentProps,
 ): JSX.Element {
+  // The Activity card sits inside the chat surface.
   return (
     <PanelContentFrame kind="chat" panelId={props.panelId}>
       <ActivityCardChatLayout
@@ -306,15 +391,21 @@ const PanelChatContent = memo(function PanelChatContent(
   );
 });
 
+/** The bound file tab's live view for a 'file-diff' panel. */
 interface BoundFileTabView {
   id: string;
   filePath: string;
-  fileUnavailable?: true;
   fileViewMode?: FileTabViewMode;
   selectedRepoId?: string;
   recheckAfterWorktreeSetup?: boolean;
 }
 
+/**
+ * Single-owner `files.activeTab` App Advisor slice reporter, mounted only by
+ * the file panel whose bound tab is the chat store's ACTIVE tab (within one
+ * React commit, an outgoing instance's unmount cleanup clears the slice
+ * before the incoming instance's mount effect writes it).
+ */
 function ActiveFileTabUiStateReporter({
   tab,
   fileTreeVisible,
@@ -335,6 +426,10 @@ function ActiveFileTabUiStateReporter({
   return null;
 }
 
+/**
+ * Toggle for a file panel's embedded workspace tree. Rendered in the
+ * viewer's header (trailing slot) and in the empty tab's own header.
+ */
 function FileTabTreeToggleButton({
   tabId,
   visible,
@@ -359,32 +454,11 @@ function FileTabTreeToggleButton({
   );
 }
 
-function UnavailableFileTabBody({
-  tabId,
-  treeVisible,
-}: {
-  tabId: string;
-  treeVisible: boolean;
-}): JSX.Element {
-  return (
-    <div className="flex h-full min-h-0 flex-col">
-      <Surface variant="section" boundary="bottom">
-        <div className="flex items-center justify-end gap-2 px-3 py-1.5 text-xs">
-          <FileTabTreeToggleButton tabId={tabId} visible={treeVisible} />
-        </div>
-      </Surface>
-      <div className="flex min-h-0 flex-1 items-center justify-center p-6">
-        <EmptyState
-          testId="file-tab-unavailable-state"
-          inset="none"
-          title="This file isn't available right now"
-          subtitle="Its folder may be disconnected or outside this workspace."
-        />
-      </div>
-    </div>
-  );
-}
-
+/**
+ * Body of an EMPTY file tab (no file assigned yet): a header carrying the
+ * tree toggle plus a centered prompt pointing at the embedded workspace
+ * tree and an Open file button carrying the quick-open shortcut.
+ */
 function EmptyFileTabBody({
   tabId,
   treeVisible,
@@ -399,6 +473,11 @@ function EmptyFileTabBody({
   const mainWorktree = useChatStore(
     useShallow((s) => getWorktreeChatSelection(s.selectedWorktree)),
   );
+  // File search opens in the main window over its selected worktree, so it
+  // is offered only from a panel in that window showing that same worktree.
+  // A popped-out panel, or one whose worktree the main window has left,
+  // keeps the file tree alone. The owner document follows the panel when it
+  // moves between windows without remounting.
   const ownerDocument = usePanelOwnerDocument();
   const inMainWindow =
     ownerDocument === undefined || ownerDocument === document;
@@ -409,6 +488,9 @@ function EmptyFileTabBody({
     panelWorktree.projectId === mainWorktree.projectId &&
     panelWorktree.worktreeId === mainWorktree.worktreeId;
   const openFileSearch = (): void => {
+    // File search fills the worktree's active empty file tab. A pointer
+    // press activates this panel's tab on its own; a keyboard press does
+    // not, so make this tab the active one first.
     if (panelWorktree !== null) {
       useChatStore.getState().switchTab(tabId, panelWorktree);
     }
@@ -437,6 +519,8 @@ function EmptyFileTabBody({
             ? 'Pick one in the file tree, or search by name.'
             : 'Pick one in the file tree.'}
         </p>
+        {/* The quick-open shortcut rides inside the button that does the
+            same thing, instead of a sentence telling you to press it. */}
         {canSearchFiles && (
           <Button
             className=""
@@ -453,6 +537,24 @@ function EmptyFileTabBody({
   );
 }
 
+/**
+ * 'file-diff' — renders ONE file, bound to `instance.fileTabId`/`filePath`:
+ * the real {@link FileViewerPanel} for that single file (raw/preview/diff
+ * modes follow the chatStore tab's live `fileViewMode`). The panel stays
+ * mounted while its tab is open, so a sandboxed HTML preview's iframe DOM —
+ * and thus its internal scroll position — survives tab switches without the
+ * multi-tab FileViewerPanelHost's preserved-mount bookkeeping.
+ *
+ * A bound tab with an EMPTY `filePath` is a deliberate empty file tab (the
+ * add-panel menu's "New File"): it renders a file-picker prompt with the
+ * embedded workspace tree expanded; picking a file assigns it into this
+ * same tab and collapses the tree. Non-empty tabs keep a toggleable
+ * embedded tree whose file clicks go through the normal open-or-activate
+ * funnel.
+ *
+ * Missing binding / deleted file tab → neutral empty state (the sync bridge
+ * closes the panel on its next sweep).
+ */
 const ChangeDiagramPanel = lazy(() =>
   import('@/components/code-review/ChangeDiagramPanel').then((module) => ({
     default: module.ChangeDiagramPanel,
@@ -481,6 +583,16 @@ function PanelChangeDiagramContent(props: PanelContentProps): JSX.Element {
   );
 }
 
+/**
+ * 'pipeline-execution' — one pipeline run, bound to `instance.executionId`,
+ * owned by the panel's layout owner (a Cowork Work Entry fills the worktree
+ * slot). Lazy so the run-detail bundle never loads until a run tab is first
+ * shown: a restored layout's background tab mounts nothing and reads no run
+ * data. The detail's data demand follows the full visibility gate: this tab
+ * visible, its host page visible (main page, or the aux window itself), and
+ * the owning window's document visible. A missing binding is a contract
+ * error and renders an inline notice.
+ */
 const PipelineExecutionPanel = lazy(() =>
   import('@/components/panels/pipeline/PipelineExecutionPanel').then(
     (module) => ({ default: module.PipelineExecutionPanel }),
@@ -540,6 +652,15 @@ const PanelPipelineExecutionContent = memo(
   },
 );
 
+/**
+ * 'plan' / 'plan-diagram' — ONE tracked plan, bound to `instance.planId`: the
+ * plan's document view, or its diagram split into its own panel. The hosts
+ * (and the Markdown / diagram modules behind them) load lazily so nothing new
+ * joins the empty-startup path. A plan panel always renders inside its owning
+ * worktree's scope (the panel worktree context), never the globally selected
+ * worktree. A missing binding is a contract error (the layout store refuses
+ * and prunes unbound plan entries) and renders a neutral missing state.
+ */
 const PlanPanelHost = lazy(() =>
   import('@/components/plan-explore/PlanPanelHost').then((module) => ({
     default: module.PlanPanelHost,
@@ -601,6 +722,12 @@ function PlanPanelBoundContent({
   );
 }
 
+/**
+ * 'chat-visuals' — every visual of one chat of the selected worktree, bound by
+ * `instance.chatId`. The chat publishes its visuals and the panel lists them,
+ * so it holds no transcript of its own. Lazy so the visual UI loads only when
+ * a visuals tab is first shown.
+ */
 const DesktopChatVisualsPanel = lazy(() =>
   import('@/components/panels/chat-visuals/DesktopChatVisualsPanel').then(
     (module) => ({ default: module.DesktopChatVisualsPanel }),
@@ -647,6 +774,14 @@ const PanelPlanDiagramContent = memo(function PanelPlanDiagramContent(
   return <PlanPanelBoundContent kind="plan-diagram" props={props} />;
 });
 
+/**
+ * 'subagents' / 'subagent-chat' — the subagent viewer. Both hosts (and the
+ * shared viewer UI behind them) load lazily, only once the tab is first
+ * shown, so a restored background tab mounts nothing and reads nothing. They
+ * render inside the panel owner's scope (a Cowork Work Entry or App Advisor
+ * fills the worktree slot) and receive the full visibility gate; a hidden
+ * host stays inert (no reads, no tree builds).
+ */
 const DesktopSubagentsPanelHost = lazy(() =>
   import('@/components/subagents/DesktopSubagentsPanelHost').then((module) => ({
     default: module.DesktopSubagentsPanelHost,
@@ -659,6 +794,7 @@ const DesktopSubagentChatPanelHost = lazy(() =>
   ),
 );
 
+/** The panel's full visibility gate, latched to "shown once" for lazy loads. */
 function useSubagentPanelVisibility(isVisible: boolean): {
   readonly visible: boolean;
   readonly shown: boolean;
@@ -807,10 +943,9 @@ const PanelFileDiffContent = memo(function PanelFileDiffContent(
       }
       return {
         id: tab.id,
+        // '' (or a legacy missing path) is the deliberate EMPTY file tab
+        // state, not a broken binding.
         filePath: tab.filePath ?? '',
-        ...(tab.filePath === undefined
-          ? { fileUnavailable: true as const }
-          : {}),
         ...(tab.fileViewMode ? { fileViewMode: tab.fileViewMode } : {}),
         ...(tab.selectedRepoId ? { selectedRepoId: tab.selectedRepoId } : {}),
         ...(tab.recheckAfterWorktreeSetup
@@ -826,9 +961,7 @@ const PanelFileDiffContent = memo(function PanelFileDiffContent(
     (worktreeChat) =>
       fileTabId !== undefined && worktreeChat?.activeTabId === fileTabId,
   );
-  const fileUnavailable = boundTab?.fileUnavailable === true;
-  const isEmpty =
-    boundTab !== null && boundTab.filePath === '' && !fileUnavailable;
+  const isEmpty = boundTab !== null && boundTab.filePath === '';
   const boundTabId = boundTab?.id;
   const treeVisible = useFileTabUiStore((s) =>
     boundTabId !== undefined
@@ -860,6 +993,10 @@ const PanelFileDiffContent = memo(function PanelFileDiffContent(
       : undefined,
   );
 
+  // Embedded-tree file clicks: an EMPTY tab consumes the file itself (and
+  // collapses its tree on the empty → non-empty transition); a file-bearing
+  // tab routes through the normal open-or-activate funnel. Read live state at
+  // click time — the panel-level `isEmpty` could be a render behind.
   const handleTreeOpenFile = useCallback(
     (file: { absolutePath: string; filename: string }): void => {
       if (!selectedWorktree || fileTabId === undefined) return;
@@ -868,7 +1005,10 @@ const PanelFileDiffContent = memo(function PanelFileDiffContent(
       const tab = chat.worktreeChats[key]?.tabs.find(
         (candidate) => candidate.id === fileTabId,
       );
-      if (isEmptyFileTab(tab)) {
+      const tabIsEmpty =
+        tab?.kind === 'file' &&
+        (tab.filePath === undefined || tab.filePath === '');
+      if (tabIsEmpty) {
         const assigned = chat.assignFileTab(fileTabId, file, selectedWorktree);
         if (assigned === fileTabId) {
           useFileTabUiStore.getState().setFileTreeVisible(fileTabId, false);
@@ -877,6 +1017,9 @@ const PanelFileDiffContent = memo(function PanelFileDiffContent(
       }
       const openedTabId = chat.openFileTab(file, selectedWorktree);
       if (openedTabId !== null) {
+        // A file opened from within a file tab lands as that tab's SIBLING
+        // (same group, right after it). Already-open files keep their panel
+        // — the hint is dropped and the existing tab just activates.
         requestFilePanelPlacementAsSibling(openedTabId, fileTabId);
       }
     },
@@ -896,12 +1039,7 @@ const PanelFileDiffContent = memo(function PanelFileDiffContent(
             )}
             <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
               <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-                {fileUnavailable ? (
-                  <UnavailableFileTabBody
-                    tabId={boundTab.id}
-                    treeVisible={treeVisible}
-                  />
-                ) : isEmpty ? (
+                {isEmpty ? (
                   <EmptyFileTabBody
                     tabId={boundTab.id}
                     treeVisible={treeVisible}
@@ -953,7 +1091,7 @@ const PanelFileDiffContent = memo(function PanelFileDiffContent(
                       searchShortcutActive={false}
                       isVisible={props.isVisible}
                       onOpenFile={handleTreeOpenFile}
-                      currentFilePath={boundTab.filePath || undefined}
+                      currentFilePath={isEmpty ? undefined : boundTab.filePath}
                       initialDirectoryPath={
                         isEmpty ? treeDirectoryPath : undefined
                       }
@@ -968,8 +1106,7 @@ const PanelFileDiffContent = memo(function PanelFileDiffContent(
                           .markFileTreeRevealed(boundTab.id, directoryPath)
                       }
                       revealCurrentFileInitially={
-                        boundTab.filePath !== '' &&
-                        treeRevealedPath !== boundTab.filePath
+                        !isEmpty && treeRevealedPath !== boundTab.filePath
                       }
                       onCurrentFileInitialReveal={(filePath): void =>
                         useFileTabUiStore
@@ -994,6 +1131,11 @@ const PanelFileDiffContent = memo(function PanelFileDiffContent(
   );
 });
 
+/**
+ * 'terminal' — renders one terminal session directly. The outer workspace
+ * panel tab is the terminal tab; there is no nested terminal tab/split bar.
+ * An unbound legacy/default panel renders the one-button empty state.
+ */
 const PanelTerminalContent = memo(function PanelTerminalContent(
   props: PanelContentProps,
 ): JSX.Element {
@@ -1015,6 +1157,13 @@ const PanelTerminalContent = memo(function PanelTerminalContent(
   );
 });
 
+/**
+ * 'activity-section' — renders the real {@link ActivityPanel} (which reads
+ * the selected worktree from the chat store itself): the whole sortable
+ * section stack. The sections own their auxiliary controllers themselves
+ * (dispatch-pipeline modal, diff-viewer/revert modals) and read the settings
+ * navigation callback from PanelHostContext, so this wrapper stays thin.
+ */
 const PanelActivityContent = memo(function PanelActivityContent(
   props: PanelContentProps,
 ): JSX.Element {
@@ -1030,6 +1179,24 @@ const PanelActivityContent = memo(function PanelActivityContent(
   );
 });
 
+/**
+ * 'browser' — renders ONE browser session's surface, bound to
+ * `instance.browserId`: {@link BrowserPanelSurface} = the BrowserBar plus one
+ * native WebContentsView-backed {@link BrowserPane} for exactly that session.
+ * Browser panels are repeatable (one per session id) and window-bound: the
+ * panes are native views attached to this OS window, so the kind is not
+ * poppable.
+ *
+ * A missing/blank `browserId` is a CONTRACT error (creation/restore paths
+ * refuse unbound Browser panels) and renders an inline error state — it must
+ * never fall back to the active browser.
+ *
+ * Browser bounds contract: the native view tracks the pane's DOM rect, so
+ * the grid host must invalidate browser view bounds on panel relayouts that
+ * MOVE the surface (see dispatchBrowserViewBoundsInvalidated usage in
+ * PanelGridSurface) — `isVisible` alone only covers show/hide, not geometry
+ * changes; pane RESIZES are covered by BrowserPane's own ResizeObserver.
+ */
 const PanelBrowserContent = memo(function PanelBrowserContent(
   props: PanelContentProps,
 ): JSX.Element {
@@ -1065,12 +1232,23 @@ const PanelBrowserContent = memo(function PanelBrowserContent(
   );
 });
 
+/**
+ * 'file-explorer' — worktree singleton standalone file tree (VS Code's
+ * Explorer view): the real {@link FilesTreeTab}, previously the FILES rail
+ * tab of the activity panel. Keyed by worktree so the tree remounts (and
+ * reloads roots) on selection change, matching the old rail-tab behavior.
+ */
 const PanelFileExplorerContent = memo(function PanelFileExplorerContent(
   props: PanelContentProps,
 ): JSX.Element {
   const selectedWorktree = useSelectedWorktree();
   const hostVisible = usePanelHostState().visible !== false;
   const shown = props.isVisible && hostVisible;
+  // A tree behind another tab mounts once the switch to its worktree has been
+  // drawn, like the hidden activity rail: built in the same commit, it was
+  // about a third of the components a worktree switch mounted (some 600 for a
+  // mid-size repository), none of them on screen. A tree on screen mounts at
+  // once, and a mounted tree stays mounted.
   const treeMounted = useHiddenRailContentMounted(
     shown,
     selectedWorktree
@@ -1096,6 +1274,17 @@ const PanelFileExplorerContent = memo(function PanelFileExplorerContent(
   );
 });
 
+/**
+ * 'activity-card' — ONE activity section rendered as its own panel, bound to
+ * `instance.sectionId` and resolved against {@link ACTIVITY_SECTIONS}. The
+ * section renders FRAMELESS — the `ActivitySectionChromeContext` provider
+ * re-skins the section's own `PanelSection` wrapper (the single choke point
+ * every activity section funnels through) so the card box and the
+ * expand/collapse UX are dropped while the header row (title, actions) and
+ * content stay intact — inside a padded scroll container so it breathes as a
+ * full panel. Unknown/missing section ids (stale persisted layouts) render a
+ * neutral empty state.
+ */
 const PanelActivityCardContent = memo(function PanelActivityCardContent(
   props: PanelContentProps,
 ): JSX.Element {
@@ -1104,6 +1293,8 @@ const PanelActivityCardContent = memo(function PanelActivityCardContent(
   const scopeCapabilities = useScopeCapabilities({
     projectId: selectedWorktree?.projectId ?? '',
   });
+  // A scope refuses sections it doesn't serve, so a restored or default
+  // layout cannot mount one with a cloud task's ids (CAN-6431).
   const section =
     sectionId !== undefined &&
     scopeServesActivitySection(scopeCapabilities, sectionId) &&
@@ -1144,9 +1335,19 @@ const PanelActivityCardContent = memo(function PanelActivityCardContent(
   );
 });
 
+/**
+ * 'usage' — the standalone Usage page's provider usage / rate-limit cards,
+ * re-flowed for the panel grid and scoped by `instance.variant`
+ * (`all` | `active-chat` | `codex` | `claude`). {@link UsagePanel} owns the
+ * responsive layout and (for `active-chat`) resolves the worktree's active
+ * chat provider. An unknown/missing variant (stale persisted layout) falls
+ * back to `all`. Provider usage is global, but the panel still follows the
+ * worktree-scoped empty-state convention when no worktree is selected.
+ */
 const PanelUsageContent = memo(function PanelUsageContent(
   props: PanelContentProps,
 ): JSX.Element {
+  // A task on another computer is the shown task too (CAN-8568).
   const localWorktree = useSelectedWorktree();
   const pairedChatSelection = useChatStore((s) => s.pairedChatSelection);
   const selectedWorktree = localWorktree ?? pairedChatSelection;
@@ -1171,12 +1372,24 @@ const PanelUsageContent = memo(function PanelUsageContent(
   );
 });
 
+/**
+ * Loaded on first use: the Workflows panel reads the Workflows run feed, which
+ * startup never needs.
+ */
 const AutomationsPanel = lazy(() =>
   import('@/components/panels/automations/AutomationsPanel').then((module) => ({
     default: module.AutomationsPanel,
   })),
 );
 
+/**
+ * 'automations' — the workspace Workflows panel: workflows and watchers
+ * (Runs / Schedule / Library tabs), scoped by `instance.variant`
+ * (`full` | `upcoming` | `overview` | `completed`). {@link AutomationsPanel}
+ * owns section rendering, the worktree-scope toggle, and the add/detail
+ * modals. An unknown/missing variant (stale persisted layout) falls back to
+ * `full`.
+ */
 const PanelAutomationsContent = memo(function PanelAutomationsContent(
   props: PanelContentProps,
 ): JSX.Element {
@@ -1214,18 +1427,16 @@ const CostPanelHost = lazy(() =>
   })),
 );
 
-const DesktopBotWorkTab = lazy(() =>
-  import('@/components/bots/DesktopBotWorkTab').then((module) => ({
-    default: module.DesktopBotWorkTab,
-  })),
-);
-
 const SessionBreakdownPanelHost = lazy(() =>
   import('@/components/panels/session-breakdown/SessionBreakdownPanelHost').then(
     (module) => ({ default: module.SessionBreakdownPanelHost }),
   ),
 );
 
+/**
+ * The Feed panel while its code loads: nothing for the shared delay, then
+ * entry rows in skeleton at the list's own inset, then a note if it is slow.
+ */
 function LedgerPanelLoading(): JSX.Element {
   return (
     <div
@@ -1239,6 +1450,13 @@ function LedgerPanelLoading(): JSX.Element {
   );
 }
 
+/**
+ * 'ledger' — the Agent Ledger of the panel's own work scope: a Code worktree,
+ * or a Cowork or App Advisor Work Entry, including in a detached window. It
+ * never follows the global selection. Lazy, so its code stays out of the
+ * startup bundle; {@link LedgerPanelHost} reads nothing while the Ledger is
+ * off.
+ */
 const PanelLedgerContent = memo(function PanelLedgerContent(
   props: PanelContentProps,
 ): JSX.Element {
@@ -1260,6 +1478,10 @@ const PanelLedgerContent = memo(function PanelLedgerContent(
   );
 });
 
+/**
+ * 'cost' — the shared Cost view of the panel's owning work scope. The host
+ * loads lazily so the cost client and view stay out of the startup bundle.
+ */
 const PanelCostContent = memo(function PanelCostContent(
   props: PanelContentProps,
 ): JSX.Element {
@@ -1285,27 +1507,11 @@ const PanelCostContent = memo(function PanelCostContent(
   );
 });
 
-const PanelBotWorkContent = memo(function PanelBotWorkContent(
-  props: PanelContentProps,
-): JSX.Element {
-  const selectedWorktree = useSelectedWorktree();
-  return (
-    <PanelContentFrame kind="bot-work" panelId={props.panelId}>
-      {selectedWorktree ? (
-        <Suspense
-          fallback={
-            <LoadingRegion layout="fill" slowNote="Still loading Work…" />
-          }
-        >
-          <DesktopBotWorkTab projectId={selectedWorktree.projectId} />
-        </Suspense>
-      ) : (
-        <PanelEmptyState />
-      )}
-    </PanelContentFrame>
-  );
-});
-
+/**
+ * 'session-breakdown' — one chat's shared cost, context and activity view.
+ * Its validated chat binding is read from the panel descriptor, not the
+ * globally selected chat.
+ */
 const PanelSessionBreakdownContent = memo(function PanelSessionBreakdownContent(
   props: PanelContentProps,
 ): JSX.Element {
@@ -1336,6 +1542,10 @@ const PanelSessionBreakdownContent = memo(function PanelSessionBreakdownContent(
   );
 });
 
+/**
+ * 'mod-pane' — one pane a Claude Mod opened in a chat, drawn by the shared
+ * pane view. The binding names the chat; the worktree is the panel's own.
+ */
 const PanelModPaneContent = memo(function PanelModPaneContent(
   props: PanelContentProps,
 ): JSX.Element {
@@ -1360,16 +1570,38 @@ const PanelModPaneContent = memo(function PanelModPaneContent(
   );
 });
 
+// ---------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------
+
+/**
+ * Display title for an `activity-card` section id (open-string tolerant:
+ * unknown ids from stale layouts fall back to the raw id). Resolved from
+ * {@link ACTIVITY_SECTIONS} — the single registration source shared with
+ * ActivityPanel's stacked rail — which replaced the old static title map.
+ */
 export function getActivitySectionTitle(sectionId: string): string {
   return getActivitySectionDefinition(sectionId)?.title ?? sectionId;
 }
 
+/**
+ * The internal icon an `activity-card` section renders with (open-string
+ * tolerant: unknown ids from stale layouts return `undefined`). Resolved from
+ * {@link ACTIVITY_SECTIONS} so the standalone panel's tab surfaces the same
+ * per-kind icon the section's own card header uses, instead of the generic
+ * `activity-card` glyph.
+ */
 export function getActivitySectionIcon(
   sectionId: string,
 ): JSX.Element | undefined {
   return getActivitySectionDefinition(sectionId)?.icon;
 }
 
+/**
+ * All desktop panel definitions, keyed by kind. `browser` is window-bound
+ * (native WebContentsView content) and therefore not poppable until Phase 8+
+ * reattachment; every other kind is React-rendered and may pop out.
+ */
 export const DESKTOP_PANEL_DEFINITIONS: Readonly<
   Record<PanelKind, DesktopPanelDefinition>
 > = {
@@ -1452,6 +1684,7 @@ export const DESKTOP_PANEL_DEFINITIONS: Readonly<
   },
   'activity-card': {
     kind: 'activity-card',
+    // Default title only; instance-bound tabs display the section title.
     title: 'Activity card',
     icon: <LineChart1Icon />,
     canPopOut: true,
@@ -1463,6 +1696,8 @@ export const DESKTOP_PANEL_DEFINITIONS: Readonly<
   },
   usage: {
     kind: 'usage',
+    // Default title only; instance-bound tabs display the variant label
+    // ("Usage" / "Usage (Codex)" / …).
     title: 'Usage',
     icon: <DataUsageIcon />,
     canPopOut: true,
@@ -1474,6 +1709,8 @@ export const DESKTOP_PANEL_DEFINITIONS: Readonly<
   },
   automations: {
     kind: 'automations',
+    // Default title only; instance-bound tabs display the variant label
+    // ("Workflows" / "Workflows (Schedule)" / …).
     title: 'Workflows',
     icon: <WorkflowsIcon size="xl" />,
     canPopOut: true,
@@ -1485,10 +1722,14 @@ export const DESKTOP_PANEL_DEFINITIONS: Readonly<
   },
   'pipeline-execution': {
     kind: 'pipeline-execution',
+    // Default title only; the panel binds one run via `instance.executionId`.
     title: PIPELINE_EXECUTION_PANEL_TITLE,
     icon: <PipelineIcon />,
+    // React-rendered, so it may move into an auxiliary window.
     canPopOut: true,
     isWindowBound: false,
+    // Repeatable per run; `singleton: false` also keeps it out of the add
+    // menu, which offers only singleton kinds plus explicit rows.
     singleton: SINGLETON_PANEL_KINDS.has('pipeline-execution'),
     render: (props: PanelContentProps): ReactNode => (
       <PanelPipelineExecutionContent {...props} />
@@ -1496,6 +1737,7 @@ export const DESKTOP_PANEL_DEFINITIONS: Readonly<
   },
   plan: {
     kind: 'plan',
+    // Default title only; instance-bound tabs display the plan's own title.
     title: 'Plan',
     icon: <PlansIcon />,
     canPopOut: true,
@@ -1507,6 +1749,7 @@ export const DESKTOP_PANEL_DEFINITIONS: Readonly<
   },
   'plan-diagram': {
     kind: 'plan-diagram',
+    // Default title only; instance-bound tabs display "<plan title> (Diagram)".
     title: 'Plan diagram',
     icon: <ChangeDiagramIcon size="sm" />,
     canPopOut: true,
@@ -1520,8 +1763,11 @@ export const DESKTOP_PANEL_DEFINITIONS: Readonly<
     kind: 'chat-visuals',
     title: CHAT_VISUALS_PANEL_TITLE,
     icon: <ChatVisualsIcon />,
+    // A visual renders only in the window that owns its chat, so the panel
+    // stays in the main window with it.
     canPopOut: false,
     isWindowBound: false,
+    // One per worktree, but opened from a visual and never from the add menu.
     singleton: SINGLETON_PANEL_KINDS.has('chat-visuals'),
     render: (props: PanelContentProps): ReactNode => (
       <PanelChatVisualsContent {...props} />
@@ -1571,17 +1817,6 @@ export const DESKTOP_PANEL_DEFINITIONS: Readonly<
       <PanelCostContent {...props} />
     ),
   },
-  'bot-work': {
-    kind: 'bot-work',
-    title: BOT_WORK_PANEL_TITLE,
-    icon: <TaskIcon />,
-    canPopOut: false,
-    isWindowBound: false,
-    singleton: SINGLETON_PANEL_KINDS.has('bot-work'),
-    render: (props: PanelContentProps): ReactNode => (
-      <PanelBotWorkContent {...props} />
-    ),
-  },
   'session-breakdown': {
     kind: 'session-breakdown',
     title: 'Session breakdown',
@@ -1608,6 +1843,7 @@ export const DESKTOP_PANEL_DEFINITIONS: Readonly<
     kind: 'new-tab',
     title: 'New tab',
     icon: <SquarePlusIcon />,
+    // Only a picker: nothing worth its own window.
     canPopOut: false,
     isWindowBound: false,
     singleton: SINGLETON_PANEL_KINDS.has('new-tab'),
@@ -1619,10 +1855,17 @@ export const DESKTOP_PANEL_DEFINITIONS: Readonly<
   },
 };
 
+/** Looks up the registered definition for a known panel kind. */
 export function getPanelDefinition(kind: PanelKind): DesktopPanelDefinition {
   return DESKTOP_PANEL_DEFINITIONS[kind];
 }
 
+/**
+ * The content-injection function the panel grid host consumes: resolves the
+ * open `kind` string against the closed union and renders the registered
+ * content. Unknown kinds (corrupt/forward-versioned persisted layouts) render
+ * a small inline error box instead of throwing.
+ */
 export function renderPanelContent(props: PanelContentProps): ReactNode {
   if (!isPanelKind(props.kind)) {
     return (
@@ -1649,16 +1892,30 @@ export function renderPanelContent(props: PanelContentProps): ReactNode {
   );
 }
 
+// ---------------------------------------------------------------------------
+// Add-menu catalog
+// ---------------------------------------------------------------------------
+
+/**
+ * Named add-menu group for entries that should render together under a labeled
+ * section (e.g. the four `usage` variants). Absent for the ungrouped primary
+ * entries and the divider-only activity-card section.
+ */
 export type AddablePanelGroup = 'usage' | 'automations' | 'session-breakdown';
 
+/** One offerable entry of the add-panel menu (kind + optional binding). */
 export interface AddablePanelEntry {
   readonly kind: PanelKind;
+  /** Per-instance entity binding for instance-bound kinds; absent for singletons. */
   readonly instance?: Readonly<Record<string, string>>;
+  /** Menu label (and the added tab's instance title for bound entries). */
   readonly label: string;
   readonly icon: ReactNode;
+  /** Labeled section this entry belongs to in the add menu, if any. */
   readonly group?: AddablePanelGroup;
 }
 
+/** Last path segment of a file path (menu label for file-diff entries). */
 function basenameOf(filePath: string): string {
   const normalized = filePath.replace(/[\\/]+$/, '');
   const separator = Math.max(
@@ -1668,6 +1925,32 @@ function basenameOf(filePath: string): string {
   return separator === -1 ? normalized : normalized.slice(separator + 1);
 }
 
+/**
+ * Everything that can be ADDED to `worktreeKey`'s layout right now:
+ *
+ * 1. singleton kinds (including Cost, and the Ledger while
+ *    `canopy-ledger-enabled` is on) not already open
+ *    anywhere in the worktree's layout family, plus exactly one `Browser` row
+ *    offered wherever the in-app browser is available (not in pop-outs or a
+ *    window that shows another computer) — Browser panels are repeatable
+ *    (selecting the row creates a fresh session first, then binds a panel to
+ *    it — see PanelAddTabMenu's transactional create-then-bind flow), and one
+ *    always-offered `Subagents` row that reveals the worktree singleton;
+ * 2. every chatStore chat/file tab of the worktree that is not yet open as a
+ *    per-entity panel (`chat` → `{ chatTabId }`, `file-diff` →
+ *    `{ fileTabId, filePath }`), plus a Session breakdown row for each chat
+ *    without one (`session-breakdown` → `{ chatId }`);
+ * 3. every Usage variant not yet open as a `usage` panel on either Code or
+ *    Cowork (provider usage is global, not Git/worktree-bound), and every
+ *    Automations variant not yet open as an `automations` panel;
+ * 4. every surface-compatible activity section id not yet open as an
+ *    `activity-card`
+ *    (`{ sectionId }`), except Cost, which step 1 lists as its panel.
+ *
+ * Openness is resolved through the layout store's family-wide instance-key
+ * index ({@link findPanelByInstanceKey} + {@link getPanelInstanceKey}), the
+ * same uniqueness unit `addTab` enforces.
+ */
 export function listAddablePanels(
   worktreeKey: string,
   ledgerEnabled = useFeatureFlagsStore
@@ -1676,8 +1959,15 @@ export function listAddablePanels(
 ): AddablePanelEntry[] {
   const entries: AddablePanelEntry[] = [];
 
+  // 1. Singleton kinds not open in the family, plus the always-present
+  // Browser row (repeatable kind; the menu creates a session on selection)
+  // and Subagents row (a singleton whose selection reveals it when open).
+  // Terminal profile rows are assembled by PanelAddTabMenu because creating a
+  // terminal is likewise a transactional create-then-bind operation.
   for (const kind of PANEL_KINDS) {
     const definition = DESKTOP_PANEL_DEFINITIONS[kind];
+    // A task on another computer offers none of the kinds it hides
+    // (CAN-7769), in every picker that lists these entries.
     if (pairedTaskHidesPanelKind(worktreeKey, kind)) continue;
     if (
       kind === 'change-diagram' &&
@@ -1685,16 +1975,8 @@ export function listAddablePanels(
     )
       continue;
     if (kind === 'ledger' && !ledgerEnabled) continue;
-    if (kind === 'bot-work') {
-      if (canAddBotWorkPanel(worktreeKey))
-        entries.push({
-          kind,
-          label: BOT_WORK_PANEL_ADD_LABEL,
-          icon: definition.icon,
-        });
-      continue;
-    }
     if (kind === 'browser') {
+      // Not in pop-outs, nor in a window that shows another computer.
       if (isAuxPanelLayoutKey(worktreeKey) || !isInAppBrowserAvailable()) {
         continue;
       }
@@ -1726,6 +2008,7 @@ export function listAddablePanels(
     }
   }
 
+  // 2. Chat / file tabs of the worktree without a bound panel.
   const chatTabs =
     useChatStore.getState().worktreeChats[worktreeKey]?.tabs ?? [];
   for (const tab of chatTabs) {
@@ -1739,6 +2022,7 @@ export function listAddablePanels(
         entries.push({
           kind: 'file-diff',
           instance,
+          // An empty file tab ('' path) keeps its stored title ("Open file").
           label: tab.filePath ? basenameOf(tab.filePath) : tab.title,
           icon: DESKTOP_PANEL_DEFINITIONS['file-diff'].icon,
         });
@@ -1761,6 +2045,7 @@ export function listAddablePanels(
       instance: breakdownInstance,
     });
     if (findPanelByInstanceKey(worktreeKey, breakdownKey) === null) {
+      // Listed by chat name under the menu's `Session breakdown` group.
       entries.push({
         kind: 'session-breakdown',
         instance: breakdownInstance,
@@ -1771,6 +2056,9 @@ export function listAddablePanels(
     }
   }
 
+  // 3. Usage view variants without an open panel. Each variant is a distinct
+  // instance of the single `usage` kind, keyed on `instance.variant`, so all
+  // variants can coexist while each variant stays deduped.
   for (const variant of USAGE_PANEL_VARIANTS) {
     const instance: Record<string, string> = { variant };
     const instanceKey = getPanelInstanceKey({ kind: 'usage', instance });
@@ -1785,6 +2073,9 @@ export function listAddablePanels(
     }
   }
 
+  // 3b. Automations view variants without an open panel. Same shape as the
+  // usage block: each variant is a distinct instance of the single
+  // `automations` kind, keyed on `instance.variant`.
   for (const variant of AUTOMATIONS_PANEL_VARIANTS) {
     const instance: Record<string, string> = { variant };
     const instanceKey = getPanelInstanceKey({ kind: 'automations', instance });
@@ -1799,12 +2090,20 @@ export function listAddablePanels(
     }
   }
 
+  // 4. Activity sections without an open card. Iterating the registration
+  // source means newly registered sections automatically become addable;
+  // per-surface filtering keeps git-bound sections out of the Cowork menu.
   const surface: ActivitySurface =
     panelSurfaceForWorktreeKey(worktreeKey) === 'cowork'
       ? 'cowork'
       : 'worktree';
   for (const section of getActivitySectionsForSurface(surface)) {
+    // Cost is the Cost panel, listed with the singletons above; a Cost card
+    // here would open a second "Cost" tab over the same data (CAN-6432). The
+    // Activity rail's Cost row opens that panel too.
     if (section.id === 'cost') continue;
+    // A cloud scope's cards for sections it doesn't serve would read this
+    // computer with its cloud ids (CAN-6431).
     if (!layoutScopeServesActivitySection(worktreeKey, section.id)) continue;
     const instance: Record<string, string> = { sectionId: section.id };
     const instanceKey = getPanelInstanceKey({
@@ -1816,6 +2115,8 @@ export function listAddablePanels(
         kind: 'activity-card',
         instance,
         label: section.title,
+        // The section's own icon (unique per kind), matching the panel tab and
+        // the section's card header — not the generic `activity-card` glyph.
         icon: section.icon,
       });
     }

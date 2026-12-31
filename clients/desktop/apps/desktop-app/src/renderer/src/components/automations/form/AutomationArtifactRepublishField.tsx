@@ -11,6 +11,12 @@ import {
   type FormState,
 } from './automationFormState';
 
+/**
+ * Why the option is shown disabled: undefined when the action can hold a
+ * binding, null when the action doesn't offer the option at all.
+ * Orchestrator automations and workflows not saved in this app show it
+ * disabled with their own reason.
+ */
 function artifactRepublishUnavailableReason(
   state: FormState,
 ): string | undefined | null {
@@ -22,6 +28,13 @@ function artifactRepublishUnavailableReason(
   return null;
 }
 
+/**
+ * The desktop mount of the shared "Keep an artifact updated" option
+ * (CAN-8019). It maps the form state to the shared field: the chosen
+ * artifact, the stored binding's title and refusal, and whether the binding
+ * belongs to another account. Main creates and revokes the grant when the
+ * automation saves; this only edits the choice.
+ */
 export function AutomationArtifactRepublishField({
   state,
   disabled,

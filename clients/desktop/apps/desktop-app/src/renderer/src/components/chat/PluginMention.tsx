@@ -16,10 +16,15 @@ interface PluginMentionProps {
   children: ReactNode;
 }
 
+/** The chip anchors the card: the tooltip's wrapper has no box. */
 function chipInsideTrigger(trigger: HTMLElement): Element | null {
   return trigger.firstElementChild;
 }
 
+/**
+ * The plugin's own logo in the glyph's box, or the puzzle while the
+ * marketplace is read and for a plugin without one.
+ */
 function pluginGlyph(logoUrl: string | undefined): InlineMentionIcon {
   if (!logoUrl) return PluginsIcon;
   return function PluginLogoGlyph({ className }): JSX.Element {
@@ -39,6 +44,12 @@ function pluginGlyph(logoUrl: string | undefined): InlineMentionIcon {
   };
 }
 
+/**
+ * Inline chip for a whole-plugin `@` mention inside a sent user message —
+ * the transcript counterpart of the composer's plugin pill. Display-only:
+ * unlike `FilePathMention` there is nothing to open; hovering shows the
+ * plugin's card.
+ */
 export const PluginMention = memo(function PluginMention({
   target,
   children,
@@ -54,6 +65,9 @@ export const PluginMention = memo(function PluginMention({
       content={
         <ReferenceHoverCard
           testId="plugin-mention-card"
+          // Recorded: the label is the plugin's catalog name, which the
+          // composer's plugin pill inserted, and the description is catalog
+          // text; neither is conversation content.
           replayBlock={false}
           icon={icon}
           lead={target.label}

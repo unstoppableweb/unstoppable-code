@@ -1,3 +1,13 @@
+/**
+ * Lightweight Electron-main accessor for `@canopy/core-runtime/node/bots`
+ * registry store (used by remaining B2/B3/B4 main-process callers and
+ * offline/`win32` fallback without importing daemon transport or pipeline
+ * execution modules).
+ *
+ * Visibility and home services live in `./visibility` and `./bot-home` and
+ * call `getBotRegistryStore()` from this module so tests mocking
+ * `getBotRegistryStore` continue to intercept them cleanly.
+ */
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   botArchiveLifecycle,
@@ -13,6 +23,10 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getBotsRegistryFilePath } from '../lib/paths';
 import { isBotsExperimentEnabled } from './gate';
 
+/**
+ * CAN-10694: main's pinned-project owners and memberships (S1's sources),
+ * loaded on first use, for the registry's pin writes and scoped pin reads.
+ */
 export const mainBotPinScope: BotPinScopeSource = {
   projectOwner: async (projectId) =>
     (await import('./bot-owner-scope')).botPinScopeSource.projectOwner(
@@ -22,12 +36,15 @@ export const mainBotPinScope: BotPinScopeSource = {
     (await import('./bot-owner-scope')).botPinScopeSource.memberships(),
 };
 
+/** Pins name saved local projects, never app-managed Bot workspaces. */
 export async function savedLocalProjectExists(
   projectId: string,
 ): Promise<boolean> {
   if (isBotProjectId(projectId)) return false;
   const { getWorkspaceIndexRepository } = await import('../lib/sidebar-items');
   const index = await getWorkspaceIndexRepository().read();
+  // A partial index still confirms the projects it names. It can't say that
+  // another one is gone.
   if (index.entries.some((entry) => entry.id === projectId)) return true;
   if (index.authority === 'unreadable' || index.authority === 'partial') {
     throw new Error('Saved project inventory could not be read.');
@@ -40,6 +57,7 @@ export {
   BotRegistryError,
   createBotRegistryStore,
   readBotRegistryLoadState,
+  type BotRegistryCommitListener,
   type BotRegistryStore,
 };
 
@@ -66,7 +84,9 @@ function createMainBotStoreContext(filePath: string): MainBotStoreContext {
     for (const listener of Array.from(commitListeners)) {
       try {
         listener(records);
-      } catch {}
+      } catch {
+        // A listener failure must not break registry commits.
+      }
     }
   });
   return { filePath, store };

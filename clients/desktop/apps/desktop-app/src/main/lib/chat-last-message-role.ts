@@ -5,6 +5,7 @@ import type {
 
 export type ChatLastMessageRole = 'user' | 'assistant';
 
+/** Chronological rows; tool/system rows never imply a conversational role. */
 export function lastConversationalRole(
   messages: readonly PersistedChatMessage[],
 ): ChatLastMessageRole | undefined {
@@ -15,6 +16,7 @@ export function lastConversationalRole(
   return undefined;
 }
 
+/** Transcript metadata is authoritative, even if a stale inline copy exists. */
 export function chatLastMessageRole(
   tab: Pick<PersistedChatTab, 'transcript' | 'messages'>,
 ): ChatLastMessageRole | undefined {

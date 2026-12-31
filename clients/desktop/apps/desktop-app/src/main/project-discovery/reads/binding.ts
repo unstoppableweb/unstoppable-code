@@ -1,5 +1,4 @@
 import type { ProjectReadAction } from '@canopy/desktop-shared/lib/project-reads';
-import { findProjectTask } from '@canopy/desktop-shared/lib/project-tasks';
 import { getWorkspaceContextService } from '../../lib/workspace-context-service';
 import {
   resolveAuthorizedChatRead,
@@ -8,37 +7,45 @@ import {
 import { DiscoveryError } from '../errors';
 import type { ProjectDiscoveryCaller } from '../index';
 import { getCallerOwner, requireAuthorizedProject } from '../owner-policy';
-import { withProjectWorktreeReadMemo } from '../sources';
-import { discoveryTaskReader } from '../task-reader';
+import {
+  readProjectEntries,
+  readProjectWorktree,
+  withProjectWorktreeReadMemo,
+} from '../sources';
 
 async function taskIdentity(context: AuthorizedChatRead): Promise<string> {
   const { projectId, taskId } = context.address;
-  const task = await findProjectTask(
-    { projectId, type: context.projectType },
-    taskId,
-    discoveryTaskReader,
-  );
-  if (!task) throw new DiscoveryError('not_found', 'Task was not found.');
-  if (task.runsIn === 'shared_folder')
+  if (context.projectType === 'cowork') {
+    const entry = (await readProjectEntries(projectId)).entries.find(
+      (candidate) => candidate.id === taskId,
+    );
+    if (!entry) throw new DiscoveryError('not_found', 'Task was not found.');
     return JSON.stringify({
-      id: task.id,
-      createdAt: task.createdAt,
-      title: task.record.title,
-      status: task.record.status,
-      pinned: task.record.pinned,
+      id: entry.id,
+      createdAt: entry.createdAt,
+      title: entry.title,
+      status: entry.status,
+      pinned: entry.pinned,
     });
+  }
+  const task = await readProjectWorktree(projectId, taskId);
+  if (!task) throw new DiscoveryError('not_found', 'Task was not found.');
   return JSON.stringify({
-    id: task.id,
+    id: task.uuid,
     createdAt: task.createdAt,
-    branchName: task.record.branchName,
-    label: task.record.label,
-    status: task.record.status,
-    hidden: task.record.hidden,
-    trackedBaseBranch: task.record.trackedBaseBranch,
-    trackedRepoBaseBranches: task.record.trackedRepoBaseBranches,
+    branchName: task.branchName,
+    label: task.label,
+    status: task.status,
+    hidden: task.hidden,
+    trackedBaseBranch: task.trackedBaseBranch,
+    trackedRepoBaseBranches: task.trackedRepoBaseBranches,
   });
 }
 
+/**
+ * Drain account transitions before and after all asynchronous authorization
+ * reads. Chat resolution and the task identity share one worktree list.
+ */
 export function resolveReadBinding(
   action: ProjectReadAction,
   caller: ProjectDiscoveryCaller,

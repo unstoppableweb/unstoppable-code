@@ -24,6 +24,13 @@ function stopPropagation(event: SyntheticEvent): void {
   event.stopPropagation();
 }
 
+/**
+ * Keeps a click on the dialog's scrim from reaching the sidebar row that
+ * rendered it. The dialog portals to the body, but React still bubbles its
+ * events through the row, where a click selects the worktree. The span is
+ * hidden and holds nothing in the DOM; the dialog's own nodes live in its
+ * portal.
+ */
 function RowEventBoundary({ children }: { children: ReactNode }): JSX.Element {
   return (
     <span hidden onClick={stopPropagation}>
@@ -47,6 +54,7 @@ export interface WorktreeInfoDialogProps {
   readonly onClose: () => void;
   readonly returnFocusRef?: RefObject<HTMLButtonElement | null>;
   readonly testIds?: WorktreeInfoDialogTestIds;
+  /** Early access: the label mode is titled "Rename", as its menu row reads. */
   readonly renameTitle?: boolean;
 }
 
@@ -76,6 +84,8 @@ export function WorktreeInfoDialog({
     if (result instanceof Promise) {
       setSaving(true);
       void result.then(onClose, () => {
+        // A rejected save keeps the dialog open with feedback instead of
+        // silently emitting an unhandled rejection.
         setSaving(false);
         setSaveError(true);
       });
@@ -179,10 +189,12 @@ export interface PipelinePickerDialogTestIds {
 
 export interface PipelinePickerDialogProps {
   readonly entries: readonly PipelinePickerEntry[];
+  /** A returned promise keeps the dialog busy; a rejection shows the error. */
   readonly onRun: (id: string) => void | Promise<void>;
   readonly onClose: () => void;
   readonly returnFocusRef?: RefObject<HTMLButtonElement | null>;
   readonly testIds?: PipelinePickerDialogTestIds;
+  /** Optional notice above the list, such as a synced list's paused state. */
   readonly notice?: ReactNode;
 }
 
@@ -252,6 +264,7 @@ export function PipelinePickerDialog({
                   label={entry.name}
                   checked={entry.id === selectedId}
                   disabled={entry.disabled === true || running}
+                  // Enter runs from a row; keep focus there while it works.
                   focusableWhenDisabled={running}
                   onChange={() => setSelectedId(entry.id)}
                   end={entry.statusLabel || undefined}

@@ -1,11 +1,9 @@
 import { registeredHostedSettingsClient } from '@/client/hosted-settings-client-registry';
-import type { OnBackgroundTurnNeedsPerson } from '@/lib/app-actions/request-presentation';
 import { recommendationAudience } from '@/lib/organizationRecommendations';
 import {
   resolveClientAppError,
   reportClientAppError,
 } from '@canopy/desktop-instrumentation/client';
-import type { IssueTrackerConnection } from '@canopy/protocol/canopy-core/core/integration/issue-tracker-provider-id';
 import { createWorktreeCreationActions } from './projectsStore.worktreeCreation';
 import {
   takeHeldWorkspaceRevision,
@@ -30,10 +28,7 @@ import {
   mergeWorkspaceDriftReads,
   type WorkspaceDriftRead,
 } from '@canopy/desktop-shared/lib/workspace-drift-reads';
-import {
-  sameJsonValue,
-  offerLifecycleJournalQuarantine,
-} from '@canopy/app-state';
+import { offerLifecycleJournalQuarantine } from '@canopy/app-state';
 import { purgeTerminalWorktree } from '@canopy/app-state/terminal';
 import { worktreeNameFromId } from '@canopy/protocol/worktree-branch-names';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
@@ -108,7 +103,6 @@ import { useChatStore } from './chatStore';
 import { useOllamaConnectionBannerStore } from './ollamaConnectionBannerStore';
 import { markStartPageSuppressed } from '@/lib/panels/start-page-suppression';
 import { makeWorktreePanelKey } from './panelLayoutStore';
-import { rebindPromptStashScope } from '@/lib/promptStashStorage';
 import { notifyWorktreeRemoved } from '@/lib/worktree-removal-listeners';
 import {
   awaitPendingRemovalHoldForE2e,
@@ -121,13 +115,7 @@ import {
 } from './changedFilesRefreshRuntime';
 import { useFileListStore } from './fileListStore';
 import { shareUnchangedProjects } from './projects-structural-sharing';
-import { failureDetails, raiseActivityFailure } from './actionFailureStore';
-import {
-  pinFailureCopy,
-  sidebarFailureMeta,
-} from '@/lib/sidebar-failure-toast';
 import { useGitHubStore } from './githubStore';
-import { clearFailureToast } from './toastStore';
 import { useHooksStore } from './hooksStore';
 import { usePipelineRunsStore } from './pipelineRunsStore';
 import {
@@ -142,7 +130,6 @@ import {
   collectRemoteCleanDiffStatTransitions,
   computeNextDiffStatsPollState,
   createDiffStatsKey,
-  createDiffStatsRequests,
   detectProjectMetadataChanges,
   DIFF_STATS_BACKGROUND_BATCH_LIMIT,
   DIFF_STATS_RECENT_ACTIVITY_WINDOW_MS,
@@ -153,7 +140,6 @@ import {
   pruneDiffStatsState,
   registerPrPolling,
   stabilizeDiffStatsState,
-  type DiffStatsRequest,
   type DiffStatsState,
   type RefreshableWorktreeRef,
 } from './projectsStore.diffStats';
@@ -222,9 +208,13 @@ export class TeardownFailedError extends Error {
   readonly repoName?: string;
   readonly output: string;
   readonly timedOut: boolean;
+  /** Per-action branch choice carried across retry/without-teardown handling. */
   deleteBranch?: boolean;
+  /** Confirmed branch identity carried across retry/without-teardown handling. */
   expectedBranchName?: string;
+  /** Archive retention choice carried across retry/without-teardown handling. */
   lockAfterArchive?: boolean;
+  /** Missing-worktree delete choice carried across retry/without-teardown handling. */
   deleteWithoutRetentionIfMissing?: boolean;
 
   constructor(fields: {
@@ -258,27 +248,58 @@ interface PendingWorkspaceRepair {
 }
 
 export interface ArchiveWorktreeOptions {
+  /** Explicit local branch choice from the unmerged-branch confirmation. */
   deleteBranch?: boolean;
+  /** Immutable branch identity displayed by the confirmation dialog. */
   expectedBranchName?: string;
+  /** Commit the retained archive with retention locking already enabled. */
   lockAfterArchive?: boolean;
+  /**
+   * Ask main to delete without retention only if it confirms the worktree is
+   * still missing. Main retains normally if the path has been recreated.
+   */
   deleteWithoutRetentionIfMissing?: boolean;
+  /**
+   * Called once the row has left the sidebar, after teardown and before
+   * main's removal. Renderer-only: never sent to main. A rejection after it
+   * still restores the row.
+   */
   onUiRemoved?: () => void;
 }
 
+/**
+ * State for the post-create / post-source-apply install prompt that asks
+ * the user whether to install missing skill/plugin refs declared in chat
+ * hook actions on the new worktree.
+ */
 export interface PendingHookChatPluginInstallPrompt {
   projectId: string;
   worktreeId: string;
+  /** Display label for the worktree branch / target (passed through to the dialog). */
   worktreeLabel: string;
   items: HookChatPluginDependencyItem[];
 }
 
+/**
+ * State for the post-create / scope-change recommendation prompt that asks
+ * the user whether to install/select source-controlled `canopy.json.plugins`
+ * recommendations. Mirrors `PendingHookChatPluginInstallPrompt` shape so the
+ * lifecycle (set / dismiss / apply) stays consistent across both prompts.
+ */
 export interface PendingRecommendedPluginPrompt {
   projectId: string;
   worktreeId: string;
+  /** When set, the recommendation comes from a child repo's `canopy.json`. */
   repoId?: string;
+  /** Human-readable label for the inspected scope (passed through to the dialog). */
   scopeLabel: string;
   items: RecommendedPluginItem[];
   requirements: InspectRecommendedPluginsResponse['requirements'];
+  /**
+   * Set in an organization project (CAN-6241): `items` are the ones its
+   * shared setup still leaves open, offered to an administrator to add for
+   * everyone or dismiss in that setup, not to apply on this computer.
+   */
   organization?: { readonly setupProjectId: string };
 }
 
@@ -425,6 +446,12 @@ function mergeDiffStatsStateForKeys(
   };
 }
 
+/**
+ * Why a worktree is being scrolled into view. `created` flows survive the
+ * asynchronous post-creation reflow (base-branch nesting is seeded synchronously
+ * and diff-stats land later), so the consumer re-asserts the scroll across a
+ * short settle window. `selected` flows act on a stable layout and scroll once.
+ */
 export type PendingWorktreeScrollReason = 'created' | 'selected';
 
 export interface PendingWorktreeScroll {
@@ -435,28 +462,43 @@ export interface PendingWorktreeScroll {
 
 interface WorktreeFailure extends InlineFailure {
   displayErrorCode?: AppErrorCode;
+  /** Main already recorded this failure; the notice shows it instead of recording again. */
   recordedError?: AppError;
 }
 
 export interface ProjectsState {
   projects: SidebarItem[];
+  /** Counts successful project loads, so on-demand reads can follow them. */
   projectsLoadCount: number;
+  /**
+   * The committed revisions the latest non-stale project load published,
+   * replaced whole by each load; null after a stale load or one without
+   * them. A workspace edit sends only a revision held here (CAN-3798).
+   */
   workspaceRevisions: WorkspaceReadRevisions | null;
   isLoading: boolean;
   hasHydratedProjects: boolean;
+  /** Whether the latest inventory read succeeded; includes silent refreshes. */
   projectInventoryStatus: 'unhydrated' | 'loading' | 'ready' | 'error';
+  /** Last successful server list, before optimistic archive suppression. */
   projectInventorySnapshot: {
     projects: readonly SidebarItem[];
     startedAt: number;
   } | null;
   projectLoadWarningKeys: Set<string>;
   failedWorkspaceIds: Set<string>;
+  /**
+   * Warnings from the latest applied inventory load, written in the same
+   * update as `failedWorkspaceIds`. They keep the name and failure code of a
+   * project that never reached `projects`, so Home can name it.
+   */
   projectLoadWarnings: readonly SidebarItemsLoadWarning[];
   appliedProjectWorktreeScripts: AppliedProjectWorktreeScripts;
   appliedProjectWorktreeHooks: AppliedProjectWorktreeHooks;
   diffStats: Record<string, DiffStats>;
   commitsAhead: Record<string, boolean>;
   baseBranches: Record<string, string | null>;
+  /** Repo default branch per worktree key, used for sidebar branch-grouping. */
   defaultBranches: Record<string, string | null>;
   uncommittedChanges: Record<string, boolean>;
   hasRemoteTracking: Record<string, boolean>;
@@ -470,13 +512,59 @@ export interface ProjectsState {
   workspaceDrift: Record<string, WorkspaceDriftSummary>;
   discoveryLoading: Set<string>;
   creatingWorktreeForProject: Set<string>;
+  /**
+   * Workspace ids currently hidden from the workspace/worktree list via the
+   * filter dropdown. Persisted through the `worktreeFilterHiddenWorkspaceIds`
+   * preference. Owned here (not per-component) so both the legacy
+   * `WorktreeManager` aside and the unified sidebar's "Code Workspaces"
+   * section stay in sync from a single source of truth.
+   */
   hiddenWorkspaceIds: string[];
+  /**
+   * Applies the persisted hidden-workspace filter on the projects-load path.
+   * Does not persist (the value already came from preferences).
+   */
   hydrateHiddenWorkspaceIds: (ids: string[]) => void;
+  /**
+   * Workspace ids that were added at runtime and should briefly pulse + scroll
+   * into view in the sidebar list. Owned here (not per-component) so the
+   * unified sidebar's "Code Workspaces" rows can render the highlight even
+   * though the detection used to live in `WorktreeManager`. The first hydrated
+   * snapshot is captured as a baseline without pulsing; each subsequent new id
+   * pulses for ~4s.
+   */
   recentlyAddedProjectIds: ReadonlySet<string>;
+  /**
+   * Diffs the current `projects` against the last observed id set and, for any
+   * newly added workspace, adds it to {@link recentlyAddedProjectIds} and
+   * schedules its removal after the pulse window. Idempotent and safe to call
+   * from a `projects`-watching effect. No-ops until projects have hydrated.
+   */
   detectRecentlyAddedProjects: () => void;
+  /** Clears all outstanding recently-added highlight timers (unmount cleanup). */
   clearRecentlyAddedProjectTimers: () => void;
+  /**
+   * Replaces the hidden-workspace filter and fire-and-forget persists it to
+   * the `worktreeFilterHiddenWorkspaceIds` preference.
+   */
   setHiddenWorkspaceIds: (ids: string[]) => void;
+  /**
+   * Workspace/worktree pair that should be scrolled into view in the sidebar
+   * list on its next render, plus why. `created` is set by
+   * `finalizeCreatedWorktree`
+   * for every creation flow (workspace +, worktree-list +, CreateTaskModal);
+   * `selected` is set by selection/navigation entry points. The list view
+   * consumes and clears this via `clearPendingScrollToWorktree` after
+   * scrolling.
+   */
   pendingScrollToWorktree: PendingWorktreeScroll | null;
+  /**
+   * Request that the sidebar worktree list scrolls the given workspace/worktree
+   * pair into view on its next render. Use for navigation entry points (toasts,
+   * in-app links, restored selections) where the target may be off-screen.
+   * The scroll uses `block/inline: 'nearest'` so already-visible items are
+   * not disturbed. Defaults to the `selected` reason (single, gentle scroll).
+   */
   requestScrollToWorktree: (
     projectId: string,
     worktreeId: string,
@@ -484,22 +572,53 @@ export interface ProjectsState {
   ) => void;
   clearPendingScrollToWorktree: () => void;
   tearingDownWorktrees: Set<string>;
+  /** Worktrees whose archive/delete lifecycle is currently in progress. */
   archivingWorktrees: Set<string>;
   pendingWorkspaceRepair: PendingWorkspaceRepair | null;
   workspaceRepairPending: boolean;
   pendingHookChatPluginInstallPrompt: PendingHookChatPluginInstallPrompt | null;
+  /**
+   * Inspect a worktree's hook chat plugin dependencies and, if any refs are
+   * missing locally, set `pendingHookChatPluginInstallPrompt` so the install
+   * dialog can show both installable and unavailable dependencies. No-op when
+   * the inspection returns no items.
+   */
   inspectHookChatPluginDependencies: (
     projectId: string,
     worktreeId: string,
     worktreeLabel?: string,
   ) => Promise<void>;
+  /** Dismiss the install prompt without installing anything. */
   dismissPendingHookChatPluginInstallPrompt: () => void;
   pendingRecommendedPluginPrompt: PendingRecommendedPluginPrompt | null;
+  /**
+   * Inspect `canopy.json.plugins` recommendations for the given scope.
+   * Drops the result when `promptItems` is empty, otherwise sets
+   * `pendingRecommendedPluginPrompt` so the dialog can render. The store
+   * tracks dismissed scope keys (via `Ask me later`) in a module-scoped set
+   * so repeated re-scopes within a session do not re-fire the dialog;
+   * callers can pass `force: true` to bypass that check (used by the
+   * settings panel's `Suggest again` action).
+   */
   inspectRecommendedPlugins: (
     projectId: string,
     worktreeId: string,
     options?: { repoId?: string; label?: string; force?: boolean },
   ) => Promise<void>;
+  /**
+   * Apply a user's selections from the prompt or settings panel.
+   * - `selectedKeys` are installed (if missing) and selected by default.
+   * - `optOutKeys` are persisted into `recommendedPluginOptOutKeys`.
+   * - `clearOptOutKeys` are removed from `recommendedPluginOptOutKeys`
+   *   without selecting them (powers `Suggest again`).
+   *
+   * On success, calls `loadProjects({ silent: true })` so renderer state
+   * picks up the new `defaultPluginSelections` / `recommendedPluginOptOutKeys`,
+   * then dismisses `pendingRecommendedPluginPrompt` when
+   * `dismissPromptOnSuccess` is true (set by the dialog flow; the settings
+   * panel passes false). Returns the per-item results so callers can render
+   * error states for rows whose install failed.
+   */
   applyRecommendedPlugins: (args: {
     projectId: string;
     worktreeId: string;
@@ -509,6 +628,12 @@ export interface ProjectsState {
     clearOptOutKeys?: string[];
     dismissPromptOnSuccess?: boolean;
   }) => Promise<ApplyRecommendedPluginsResponse>;
+  /**
+   * Dismiss the recommendation prompt. When `remember: true`, records the
+   * current scope key in the dismissed-set so the prompt does not re-fire
+   * for this scope until the renderer reloads. Without `remember`, the
+   * prompt is simply hidden but can re-fire on the next inspection.
+   */
   dismissPendingRecommendedPluginPrompt: (options?: {
     remember?: boolean;
   }) => void;
@@ -517,6 +642,8 @@ export interface ProjectsState {
   branchRenameRequest: { projectId: string; worktreeId: string } | null;
   requestBranchRename: (projectId: string, worktreeId: string) => void;
   clearBranchRenameRequest: () => void;
+  /** Required refreshes reject on failure; ordinary hydration preserves its retry behavior. */
+  /** CAN-6933: reads these worktrees' own scripts and hooks into the store. */
   ensureWorktreeEffective: (
     projectId: string,
     worktreeIds: readonly string[],
@@ -524,6 +651,10 @@ export interface ProjectsState {
   loadProjects: (options?: {
     silent?: boolean;
     requireSuccess?: boolean;
+    /**
+     * Receives the answer of the load that settled this call, which may be a
+     * later one; the store can change again before the caller resumes.
+     */
     onSettled?: (settledBy: ProjectsLoadResult) => void;
   }) => Promise<void>;
   branchInfoRequest: { projectId: string; worktreeId: string } | null;
@@ -543,13 +674,20 @@ export interface ProjectsState {
     destinationDir: string,
     options?: {
       privateMemory?: boolean;
+      /** Track the clone as a clone job the sidebar can take over. */
       jobId?: string;
     },
   ) => Promise<string | null>;
   initLocalRepo: (name: string) => Promise<string | null>;
+  /**
+   * Create (or resume, or link) the member's own Code project in an
+   * organization (CAN-3534). Reloads the sidebar once the project is on this
+   * computer; a refusal or failure changes nothing here.
+   */
   createOrgMemberCodeProject: (
     request: CreateOrgMemberCodeProjectRequest,
   ) => Promise<CreateOrgMemberCodeProjectResult>;
+  /** A member's multi-repo organization project from Add project (CAN-3546). */
   createOrgMemberMultiRepoProject: (
     request: CreateOrgMemberMultiRepoProjectRequest,
   ) => Promise<CreateOrgMemberMultiRepoProjectResult>;
@@ -561,6 +699,7 @@ export interface ProjectsState {
     | {
         id: string;
         setupPhase?: 'git-pending' | 'git-ready';
+        /** CAN-10290 S2b: main holds this Bot create's prompt. */
         botHold?: true;
       }
     | undefined
@@ -575,6 +714,10 @@ export interface ProjectsState {
     worktreeId: string,
     options?: ArchiveWorktreeOptions,
   ) => Promise<void>;
+  /**
+   * Drops a worktree that main already removed, and the temporary project
+   * the removal left empty when main reports one.
+   */
   reconcileArchivedWorktree: (
     projectId: string,
     worktreeId: string,
@@ -604,22 +747,54 @@ export interface ProjectsState {
     worktreeId: string,
   ) => string | null | undefined;
   refreshDiffStats: () => Promise<void>;
+  /**
+   * One adaptive scheduler tick: refreshes the foreground worktree every call
+   * and only the currently-due background worktrees (per-worktree backoff,
+   * bounded batch size). This is the periodic polling entry point; use
+   * `refreshDiffStats` for a forced full sweep after user actions that can
+   * affect many worktrees at once.
+   */
   refreshDiffStatsScheduled: () => Promise<void>;
+  /**
+   * Refresh diff stats for a single worktree only, skipping the network
+   * `git fetch`. Used by the immediate post-action refresh so it stays bounded
+   * to local git reads for the acted-on worktree instead of sweeping (and
+   * fetching) every worktree app-wide.
+   */
   refreshWorktreeDiffStats: (
     projectId: string,
     worktreeId: string,
   ) => Promise<void>;
+  /**
+   * Refresh one worktree and report whether fresh diff stats were applied.
+   * Use this for safety gates that must fail closed when status is unavailable.
+   */
   refreshWorktreeDiffStatsVerified: (
     projectId: string,
     worktreeId: string,
   ) => Promise<boolean>;
+  /**
+   * Refresh diff stats for a single worktree and allow the backend to fetch
+   * remotes first. Used when a remote parent branch may have advanced outside
+   * the local worktree, such as after a child PR is merged into it.
+   */
   refreshWorktreeDiffStatsFromRemote: (
     projectId: string,
     worktreeId: string,
   ) => Promise<void>;
+  /**
+   * Refresh diff stats for multiple worktrees in one remote-fetching batch.
+   * Used when several parent worktrees may have advanced together so their
+   * shared generation guard does not invalidate earlier responses.
+   */
   refreshWorktreesDiffStatsFromRemote: (
     worktrees: RefreshableWorktreeRef[],
   ) => Promise<void>;
+  /**
+   * Put a worktree at the front of the fast diff-stats queue for a quick,
+   * scoped, local-only refresh (used by file-save, agent-turn-with-changes,
+   * and new-uncommitted-files triggers).
+   */
   fastRefreshWorktreeDiffStats: (
     projectId: string,
     worktreeId: string,
@@ -634,6 +809,13 @@ export interface ProjectsState {
     string,
     WorkspaceReferenceRepoStatus | null
   >;
+  /**
+   * Per-worktree pending branch-naming entries. Keyed by `${projectId}/${worktreeId}`.
+   * Populated when a Create Task pipeline / chat / plan handler enqueues a task on a
+   * `git-pending` worktree (the worktree directory does not exist yet, so
+   * `scheduleTaskBranchNaming` cannot probe it). Drained from the
+   * `worktree:git-ready` handler.
+   */
   pendingTaskBranchNamings: Record<string, PendingTaskBranchNaming>;
   enqueuePendingTaskBranchNaming: (
     projectId: string,
@@ -642,6 +824,11 @@ export interface ProjectsState {
     options?: { chatId?: string; selectedRepoId?: string },
   ) => void;
   clearPendingTaskBranchNaming: (projectId: string, worktreeId: string) => void;
+  /**
+   * Subscribe to `worktree:git-ready` and `worktree:git-failed` IPC events.
+   * Wired once at boot before recovery resolves so events from the very first
+   * Phase B in a fresh session are not missed.
+   */
   subscribeToWorktreeGitLifecycleEvents: () => () => void;
   subscribeToWorkspaceReferenceRepoEvents: () => () => void;
   setWorktreeStatus: (
@@ -693,12 +880,27 @@ export interface ProjectsState {
     worktreeId: string,
     repoId: string,
   ) => Promise<void>;
+  /**
+   * Combine an existing worktree with another workspace's repo set into an
+   * adhoc multi-repo destination workspace. On success, reloads projects,
+   * selects the destination worktree, and returns the response so callers
+   * (typically `AddRepoToWorktreeModal` via `chatStore`) can migrate chat /
+   * file tabs without re-running identity matching. On error, sets
+   * `worktreeError` and returns `undefined`.
+   */
   combineWorktreeWithWorkspace: (
     request: AdhocMultiRepoCombineRequest,
   ) => Promise<AdhocMultiRepoCombineResponse | undefined>;
   combineWorktreeWithExistingWorktree: (
     request: AdhocExistingWorktreeCombineRequest,
   ) => Promise<AdhocExistingWorktreeCombineResponse | undefined>;
+  /**
+   * Split a temporary multi-repo workspace worktree back into per-repo
+   * single-repo worktrees. Mirrors `archiveWorktree`'s optimistic UI
+   * removal/rollback for the source worktree, then reloads projects so the
+   * destination workspaces and worktrees appear. Throws on failure so the
+   * hosting modal can surface the error inline.
+   */
   splitTemporaryWorkspaceWorktree: (
     projectId: string,
     worktreeId: string,
@@ -751,6 +953,11 @@ export interface ProjectsState {
     worktreeId: string,
     hidden: boolean,
   ) => Promise<void>;
+  /**
+   * Set or clear a worktree's custom display label. An empty/undefined label
+   * clears it so the branch display name is used again. Optimistic with
+   * rollback on error.
+   */
   setWorktreeLabel: (
     projectId: string,
     worktreeId: string,
@@ -761,27 +968,29 @@ export interface ProjectsState {
     worktreeId: string,
     override: 'group' | 'ungroup' | null,
   ) => Promise<void>;
+  /**
+   * Pin or unpin a worktree within its workspace's sidebar section (CAN-1074).
+   * Optimistic with rollback on error.
+   */
   setWorktreePinned: (
     projectId: string,
     worktreeId: string,
     pinned: boolean,
   ) => Promise<void>;
+  /**
+   * Pin or unpin a workspace within the top-level Projects section
+   * (CAN-1074). Optimistic with rollback on error.
+   */
   setWorkspacePinned: (workspaceId: string, pinned: boolean) => Promise<void>;
+  /**
+   * Choose how a workspace orders its child rows (worktrees or Work Entries):
+   * `'manual'` (drag-and-drop, default) or `'last-updated'`. Optimistic with
+   * rollback on error.
+   */
   setWorkspaceItemSortMode: (
     workspaceId: string,
     mode: SidebarSortMode,
   ) => Promise<void>;
-  setWorkspaceIssueTracker: (
-    workspaceId: string,
-    issueTracker: IssueTrackerConnection | null,
-  ) => Promise<void>;
-}
-
-export function isSameIssueTracker(
-  a: IssueTrackerConnection | null,
-  b: IssueTrackerConnection | null,
-): boolean {
-  return a?.providerId === b?.providerId && a?.site === b?.site;
 }
 
 const registeredForPrPolling = new Set<string>();
@@ -808,6 +1017,10 @@ interface E2eProjectsLoadBarrier {
 
 interface E2eProjectsTestApi {
   holdNextLoadAfterRead: () => void;
+  /**
+   * Resolves when the reload has applied. With `requireSuccess` a failed read
+   * rejects; without it (callers that do not await) it always resolves.
+   */
   loadProjects: (options?: { requireSuccess?: boolean }) => Promise<void>;
   waitForHeldLoad: () => Promise<void>;
   releaseHeldLoad: () => Promise<void>;
@@ -911,7 +1124,9 @@ function observeFirstProjectsLoadRenderer(
     if (isThenable(result)) {
       void Promise.resolve(result).catch(() => undefined);
     }
-  } catch {}
+  } catch {
+    /* E2E observation must never enter the product error path. */
+  }
 }
 
 function projectFirstProjectsLoadLists(
@@ -1096,11 +1311,26 @@ function resolveProjectsLoadsThrough(
   });
 }
 
+/** Duration a freshly added workspace stays in the recently-added pulse set. */
 const RECENTLY_ADDED_PULSE_MS = 4000;
+// Module-scoped tracking for the recently-added workspace pulse. Held here (not
+// in Zustand state) so timers survive individual `set` calls: adding a second
+// workspace must not strand the first workspace's pulse timer. Mirrors the
+// refs that previously lived in `WorktreeManager`.
 let recentlyAddedBaselineIds = new Set<string>();
 let recentlyAddedBaselineCaptured = false;
 const recentlyAddedHighlightTimers = new Map<string, number>();
 
+/**
+ * Module-scoped set of recommendation-prompt scope keys that the user has
+ * dismissed via `Ask me later`. Lives outside Zustand state so the dismissal
+ * survives modal opens within the renderer session but resets when the
+ * renderer reloads (intentional — fresh sessions get a fresh prompt).
+ *
+ * Scope keys:
+ *   `${projectId}:${worktreeId}` — workspace-root or single-repo inspection
+ *   `${projectId}:${worktreeId}:${repoId}` — child-repo scoped inspection
+ */
 const dismissedRecommendedPluginScopeKeys = new Set<string>();
 
 function buildRecommendedPluginScopeKey(
@@ -1245,9 +1475,15 @@ function filterArchiveSuppressedWorktrees(
   return changed ? filtered : items;
 }
 
+/** The saved projects the sidebar lists. */
 export function filterVisibleWorkspaceItems(
   items: SidebarItem[],
 ): SidebarItem[] {
+  // Archive & Retention: a temporary workspace whose last worktree was
+  // archived stays visible while it still owns archived containers, so the
+  // sidebar's Archived subgroup remains reachable. Main's
+  // `archived-containers:changed` push refetches sidebar items, dropping the
+  // row once its last container expires or is permanently deleted.
   return items.filter((item) => !isRetiredTemporaryWorkspace(item));
 }
 
@@ -1350,10 +1586,16 @@ const worktreeEffectiveReads = new Map<
   Promise<Record<string, WorktreeEffectiveOverrides>>
 >();
 
+/**
+ * CAN-6933: each worktree's own scripts and hooks, read on demand. Concurrent
+ * reads for the same worktrees share one request.
+ */
 function readWorktreeEffective(
   projectId: string,
   worktreeIds: readonly string[],
 ): Promise<Record<string, WorktreeEffectiveOverrides>> {
+  // A cloud task's checkout lives in its sandbox; main has none to read, and
+  // a cloud id must never reach it.
   const local = worktreeIds.filter((id) => !isWebCoreScope(id));
   if (isWebCoreScope(projectId) || local.length === 0)
     return Promise.resolve({});
@@ -1369,6 +1611,13 @@ function readWorktreeEffective(
   return read;
 }
 
+/**
+ * A window showing another computer can't use the local read: that computer
+ * resolves each worktree's own scripts into the tunneled projects:load it
+ * answered last, and resolves the command again when the script runs. A
+ * worktree without an entry there gets none, so Launch refuses it rather
+ * than using the project's.
+ */
 function tunneledWorktreeEffective(
   projectId: string,
   worktreeIds: readonly string[],
@@ -1387,6 +1636,7 @@ function tunneledWorktreeEffective(
   return Promise.resolve(Object.fromEntries(entries));
 }
 
+/** A failed read is recorded; callers treat it as unread, never as empty. */
 function recordWorktreeEffectiveFailure(error: unknown): null {
   reportClientAppError(error);
   return null;
@@ -1395,6 +1645,12 @@ function recordWorktreeEffectiveFailure(error: unknown): null {
 export const WORKTREE_SCRIPTS_UNREADABLE =
   "Couldn't read this worktree's scripts. Try again.";
 
+/**
+ * `item` with `worktreeId`'s entry read now, for running its scripts. A
+ * worktree with no entry of its own uses the project's scripts, as before.
+ * A failed read throws instead: running the project's scripts, or none, in
+ * place of the worktree's own would run the wrong teardown or skip it.
+ */
 async function withFreshWorktreeEffective<T extends SidebarItem>(
   item: T,
   worktreeId: string,
@@ -1418,6 +1674,10 @@ async function withFreshWorktreeEffective<T extends SidebarItem>(
   };
 }
 
+/**
+ * A local load carries no per-worktree entries; keep the ones already read
+ * for worktrees that are still listed.
+ */
 function carryWorktreeEffective(
   loaded: SidebarItem[],
   previous: SidebarItem[],
@@ -1483,20 +1743,6 @@ function updateWorktreeLastKnownPrStatus(
   worktreeId: string,
   status: WorktreePrStatus | null,
 ): SidebarItem[] {
-  const project = items.find((item) => item.id === projectId);
-  const stored =
-    project === undefined || project.type === 'cowork'
-      ? undefined
-      : project.worktrees.find((worktree) => worktree.uuid === worktreeId);
-  if (
-    stored?.lastKnownPrStatus !== undefined &&
-    sameJsonValue(
-      stored.lastKnownPrStatus?.repos ?? null,
-      status?.repos ?? null,
-    )
-  ) {
-    return items;
-  }
   return items.map((item) => {
     if (item.id !== projectId || item.type === 'cowork') {
       return item;
@@ -1956,24 +2202,60 @@ type CreatedWorktreeRegistration = {
   effectiveScripts?: ScriptOverrides;
   effectiveHooks?: HookOverrides;
   worktreeEffective?: WorktreeEffectiveOverrides;
+  /**
+   * Two-phase creation marker forwarded from the IPC response. When
+   * `'git-pending'`, the renderer renders a "setting up" pill on the row
+   * and queues subsequent chat/pipeline work until a `worktree:git-ready`
+   * event arrives. Defaults to `'git-ready'` for back-compat with the
+   * synchronous repair path and any callers that haven't been updated.
+   */
   setupPhase?: 'git-pending' | 'git-ready';
 };
 
 export interface CreateWorktreeOptions {
   sidebarItemGroupId?: string;
+  /**
+   * CAN-10087: the agent action relay this create runs for, so main can
+   * record a calling Bot from its own relay record.
+   */
   relayedAction?: RelayedActionReference;
+  /**
+   * CAN-10391: an agent's create. A refusal goes to this callback, for the
+   * agent's reply, instead of the window's worktree error card, and the
+   * create neither clears nor replaces a card the person has open.
+   */
   failureToCaller?: (failure: InlineFailure) => void;
+  /**
+   * A client-claimed worktree id (a UUID). Main keeps it when no worktree
+   * holds it; the created id is authoritative.
+   */
   worktreeId?: string;
+  /**
+   * A client-claimed worktree name. Main honors it as the checkout's display
+   * name when free and generator-shaped for its mode, and otherwise names the
+   * worktree.
+   */
   worktreeName?: string;
   baseWorktreeId?: string;
   baseBranch?: string;
   select?: boolean;
+  /**
+   * CAN-9531: an agent's create. The row joins its project's list and nothing
+   * else in the person's view moves: the worktree is not selected, the
+   * sidebar does not scroll to it and a collapsed project stays collapsed.
+   */
   background?: boolean;
-  onNeedsPerson?: OnBackgroundTurnNeedsPerson;
   existingBranch?: string;
   branchName?: string;
   suggestedBranch?: string;
+  /** Skip automatic start-page opening because creation already has a prompt. */
   suppressStartPage?: boolean;
+  /**
+   * Fires synchronously after the new row has entered renderer state and the
+   * default selection, when enabled, has been applied, but before persistence
+   * and post-create refreshes finish. UI entry points use this milestone to
+   * reveal the usable worktree without waiting on the remainder of setup.
+   */
   onRegistered?: (worktree: WorktreeData) => void;
 }
 
@@ -2024,6 +2306,8 @@ export async function finalizeCreatedWorktree(
       bufferedReadyEvent?.branchName ??
       existingWorktree?.branchName ??
       created.branchName,
+    // Preserve the backend reservation timestamp so deferred Phase B freshness
+    // checks still match after the renderer saves the pending row.
     createdAt:
       created.createdAt ??
       existingWorktree?.createdAt ??
@@ -2061,7 +2345,8 @@ export async function finalizeCreatedWorktree(
       ? project.worktrees.map((candidate) =>
           candidate.uuid === worktree.uuid ? worktree : candidate,
         )
-      : [worktree, ...project.worktrees];
+      : // Mirrors main: a new worktree leads the persisted manual order.
+        [worktree, ...project.worktrees];
 
     if (worktreeEffective) {
       return {
@@ -2082,6 +2367,10 @@ export async function finalizeCreatedWorktree(
     };
   });
 
+  // Seed the resolved base branch immediately so a "Branch from" worktree shows
+  // its base branch and nests under its parent right away, without waiting for
+  // the first diff-stats refresh (which only lands after git setup completes).
+  // The branch name itself stays the default "New Task" label until renamed.
   const seededBaseBranch = worktree.trackedBaseBranch;
   set({
     projects: updatedProjects,
@@ -2123,14 +2412,32 @@ export async function finalizeCreatedWorktree(
   }
   await get().saveProjects(updatedProjects);
   if (worktree.setupPhase !== 'git-pending') {
-    await get().refreshWorktreeDiffStatsFromRemote(projectId, worktree.uuid);
+    await get().refreshDiffStats();
+    // Workspace drift measures how far a worktree's checkout has diverged
+    // from its source. A `git-pending` reservation has no checkout yet (its
+    // directory does not exist), so drift for it is meaningless — and because
+    // this fans an IPC + git computation out across EVERY existing worktree
+    // in the workspace, awaiting it here is exactly the multi-second "frozen
+    // on Home" stall the new-worktree Home send hit on real repos (Task H1;
+    // test fixtures with 0–1 worktrees barely felt it, which is why earlier
+    // rounds could not reproduce it). Deferred to the git-ready event, which
+    // fires the same refresh once the checkout actually exists — mirroring
+    // the diff-stats gate above and below.
+    await get().refreshWorkspaceDrift(updatedProjects);
   }
   if (worktree.setupPhase !== 'git-pending') {
+    // After a fresh worktree is registered, check whether any chat hook
+    // actions reference shareable plugins/skills that aren't installed
+    // locally yet. The inspector returns nothing actionable when there are
+    // no chat hooks at all, so this is cheap when unused.
     void get().inspectHookChatPluginDependencies(
       projectId,
       worktree.uuid,
       worktree.branchName,
     );
+    // Same for source-controlled `canopy.json.plugins` recommendations.
+    // The inspector returns nothing actionable when no recommendations are
+    // declared, so this is also cheap when unused.
     void get().inspectRecommendedPlugins(projectId, worktree.uuid);
   }
   const trailingFailedEvent = bufferedWorktreeGitFailedEvents.get(lifecycleKey);
@@ -2226,9 +2533,11 @@ function applyWorktreeGitReadyEvent(
   set: (state: Partial<ProjectsState>) => void,
 ): boolean {
   const { projectId, worktreeId, branchName } = event;
-  const heldKey = heldRepairKey(projectId, worktreeId);
-  if (heldWorkspaceRepairs.has(heldKey)) releaseHeldWorkspaceRepair(heldKey);
   if (!hasWorktreeRow(get().projects, projectId, worktreeId)) {
+    // The main-process lifecycle event is authoritative even when a concurrent
+    // project refresh has temporarily omitted the just-reserved row. Release
+    // setup-gated work immediately; the buffered event and silent reload below
+    // will reconcile the sidebar row independently.
     void usePipelineRunsStore
       .getState()
       .flushPendingForWorktree(projectId, worktreeId);
@@ -2261,7 +2570,14 @@ function applyWorktreeGitReadyEvent(
     }),
   });
   useChatStore.getState().refreshWorktreeTabDiscoveries(projectId, worktreeId);
+  // Phase B just fetched/resolved the source ref before creating the checkout.
+  // Reuse that fresh local state instead of starting another network fetch at
+  // the exact Git-ready/setup-script boundary.
   void get().refreshWorktreeDiffStats(projectId, worktreeId);
+  // Drift was deferred from the pending-creation finalize (see
+  // finalizeCreatedWorktree) because the checkout did not exist yet — refresh
+  // it now that git setup has landed (fire-and-forget, mirrors diff stats).
+  void get().refreshWorkspaceDrift();
   void get().inspectHookChatPluginDependencies(
     projectId,
     worktreeId,
@@ -2271,6 +2587,7 @@ function applyWorktreeGitReadyEvent(
 
   drainPendingTaskBranchNaming(projectId, worktreeId, get);
 
+  // Setup succeeded: runs that failed with an earlier setup can be retried.
   usePipelineRunsStore
     .getState()
     .releaseSetupFailedForWorktree(projectId, worktreeId);
@@ -2387,6 +2704,7 @@ function applyWorkspaceWorktreeUpdatedEvent(
   return applied;
 }
 
+/** Applies an event's projects, keeping unchanged objects (and no-op events) as they were. */
 function setSharedProjects(
   next: SidebarItem[],
   get: () => ProjectsState,
@@ -2397,6 +2715,11 @@ function setSharedProjects(
   if (projects !== previous) set({ projects });
 }
 
+/**
+ * The notice for a failed worktree setup. The source name follows the event's
+ * own project and child source, not the selected project, so a late or
+ * buffered event still names the source that failed.
+ */
 function worktreeGitFailedNotice(
   event: WorktreeGitFailedEvent,
   projects: SidebarItem[],
@@ -2412,12 +2735,17 @@ function worktreeGitFailedNotice(
     event.storageFailure === 'overloaded'
       ? createAppError('external.service_unavailable')
       : formatWorktreePrepareFailure({
+          // Only explicit overload evidence changes classification. Unreachable or
+          // damaged storage remains unexpected; raw event details are never classified.
           ...(event.failureReason === 'source-no-commits'
             ? { reason: event.failureReason }
             : {}),
           ...(sourceName ? { sourceName } : {}),
           hasDetails: details !== '',
         });
+  // Main recorded this failure; the notice links to that record. The event can
+  // arrive over the remote-control tunnel, so only a well-formed recorded error
+  // stops the notice from recording the failure itself.
   const recorded = AppErrorSchema.safeParse(event.recordedError);
   const recordedError =
     recorded.success && recorded.data.recordedBy !== undefined
@@ -2440,6 +2768,9 @@ function applyWorktreeGitFailedEvent(
 ): boolean {
   const { projectId, worktreeId } = event;
 
+  // Main ends a turn it held for this setup as failed, in the chat itself, so
+  // the chat state stays. Queued workflow runs stay too, as failed runs that
+  // keep what they were queued with, for Retry once the worktree is fixed.
   usePipelineRunsStore
     .getState()
     .failPendingForWorktree(
@@ -2473,148 +2804,27 @@ function applyWorktreeGitFailedEvent(
   return true;
 }
 
+/**
+ * Consumes a deferred-creation `worktree:needs-repair` event (Task I1). The
+ * deferred source-backed multi-repo Phase B created the workspace-root checkout
+ * but found blocking repair issues. Main keeps the reservation as a
+ * `git-pending`, recovery-required row (and the root checkout for the repair
+ * flow to reuse); a later projects reload can show that pending row again.
+ * Hide it here: drop the worktree row and selection, then open the
+ * existing repair modal via `pendingWorkspaceRepair` (whose
+ * `repairPendingWorkspaceWorktree` flow repairs the root checkout and creates
+ * the child repos).
+ *
+ * Pending setup state (chat tabs and queued pipeline runs) is deliberately
+ * KEPT: the repair flow reuses the same `worktreeId`, so a successful repair
+ * re-adds the row, re-selects it, and flushes the queued pipeline runs, while
+ * main releases any chat turn it held for the setup. Only a cancelled repair
+ * (`cancelPendingWorkspaceRepair`) tears the pending setup state down.
+ */
 function applyWorktreeNeedsRepairEvent(
   event: WorktreeNeedsRepairEvent,
   get: () => ProjectsState,
   set: (state: Partial<ProjectsState>) => void,
-): void {
-  const key = heldRepairKey(event.projectId, event.worktreeId);
-  releaseHeldWorkspaceRepair(key);
-  bufferedWorktreeGitReadyEvents.delete(
-    createWorktreeLifecycleKey(event.projectId, event.worktreeId),
-  );
-  if (
-    event.presentation === 'background' &&
-    !worktreeIsSelected(event.projectId, event.worktreeId)
-  ) {
-    heldWorkspaceRepairs.set(key, {
-      event,
-      rowSeen: heldRepairRowRemains(get().projects, event),
-    });
-    const project = get().projects.find(
-      (candidate) => candidate.id === event.projectId,
-    );
-    const worktreeName = heldRepairWorktreeName(project, event);
-    useGitHubStore
-      .getState()
-      .addToast(
-        worktreeName === undefined
-          ? 'Worktree needs repair before setup can finish. Select it to repair.'
-          : `Worktree “${worktreeName}” needs repair before setup can finish. Select it to repair.`,
-        'warning',
-        undefined,
-        {
-          workspaceName: project
-            ? getWorkspaceDisplayName(project)
-            : event.projectId,
-          key: heldRepairToastKey(key),
-          ...(worktreeName === undefined
-            ? {}
-            : { blockMessageFromReplay: true }),
-        },
-      );
-    return;
-  }
-  openWorkspaceRepair(event, get, set);
-}
-
-const heldWorkspaceRepairs = new Map<
-  string,
-  { event: WorktreeNeedsRepairEvent; rowSeen: boolean }
->();
-
-function heldRepairKey(projectId: string, worktreeId: string): string {
-  return `${projectId}/${worktreeId}`;
-}
-
-function heldRepairToastKey(key: string): string {
-  return `worktree-needs-repair/${key}`;
-}
-
-function releaseHeldWorkspaceRepair(key: string): void {
-  heldWorkspaceRepairs.delete(key);
-  clearFailureToast(heldRepairToastKey(key));
-}
-
-function worktreeIsSelected(projectId: string, worktreeId: string): boolean {
-  const selection = useChatStore.getState().selectedWorktree;
-  return (
-    selection?.projectId === projectId && selection.worktreeId === worktreeId
-  );
-}
-
-function heldRepairWorktreeName(
-  project: SidebarItem | undefined,
-  event: WorktreeNeedsRepairEvent,
-): string | undefined {
-  const row =
-    project && project.type !== 'cowork'
-      ? project.worktrees.find(
-          (candidate) => candidate.uuid === event.worktreeId,
-        )
-      : undefined;
-  const name =
-    row?.label?.trim() ||
-    (row ? worktreeNameOf(row).trim() : '') ||
-    row?.branchName.trim() ||
-    event.branchName.trim();
-  return name.length > 0 ? name : undefined;
-}
-
-function heldRepairRow(
-  projects: ProjectsState['projects'],
-  held: WorktreeNeedsRepairEvent,
-): WorktreeData | undefined {
-  for (const project of projects) {
-    if (project.id !== held.projectId || project.type === 'cowork') continue;
-    const row = project.worktrees.find(
-      (worktree) => worktree.uuid === held.worktreeId,
-    );
-    if (row) return row;
-  }
-  return undefined;
-}
-
-function heldRepairRowRemains(
-  projects: ProjectsState['projects'],
-  held: WorktreeNeedsRepairEvent,
-): boolean {
-  return heldRepairRow(projects, held) !== undefined;
-}
-
-function promoteHeldWorkspaceRepair(
-  get: () => ProjectsState,
-  set: (state: Partial<ProjectsState>) => void,
-): void {
-  const selection = useChatStore.getState().selectedWorktree;
-  if (!selection) return;
-  const key = heldRepairKey(selection.projectId, selection.worktreeId);
-  const held = heldWorkspaceRepairs.get(key);
-  if (!held || get().pendingWorkspaceRepair) return;
-  const row = heldRepairRow(get().projects, held.event);
-  if (!row && !held.rowSeen) return;
-  releaseHeldWorkspaceRepair(key);
-  if (row?.setupPhase === 'git-pending')
-    openWorkspaceRepair(held.event, get, set, false);
-}
-
-function reconcileHeldWorkspaceRepairs(
-  get: () => ProjectsState,
-  set: (state: Partial<ProjectsState>) => void,
-): void {
-  const { projects } = get();
-  for (const [key, held] of heldWorkspaceRepairs) {
-    if (heldRepairRowRemains(projects, held.event)) held.rowSeen = true;
-    else if (held.rowSeen) releaseHeldWorkspaceRepair(key);
-  }
-  promoteHeldWorkspaceRepair(get, set);
-}
-
-function openWorkspaceRepair(
-  event: WorktreeNeedsRepairEvent,
-  get: () => ProjectsState,
-  set: (state: Partial<ProjectsState>) => void,
-  announce = true,
 ): void {
   const { projectId, worktreeId, branchName, repairIssues } = event;
 
@@ -2627,6 +2837,8 @@ function openWorkspaceRepair(
       ? project.worktrees.find((candidate) => candidate.uuid === worktreeId)
       : undefined;
 
+  // The row is about to disappear; a selection pointing at it would strand
+  // the Code page on a nonexistent worktree behind the repair modal.
   const selection = useChatStore.getState().selectedWorktree;
   if (
     selection?.projectId === projectId &&
@@ -2659,15 +2871,14 @@ function openWorkspaceRepair(
     },
   });
 
-  if (announce)
-    useGitHubStore
-      .getState()
-      .addToast(
-        'Worktree needs repair before setup can finish.',
-        'warning',
-        undefined,
-        { workspaceName },
-      );
+  useGitHubStore
+    .getState()
+    .addToast(
+      'Worktree needs repair before setup can finish.',
+      'warning',
+      undefined,
+      { workspaceName },
+    );
 }
 
 async function runTeardown(
@@ -2912,6 +3123,11 @@ function getSettledWorkspaceLifecycleFailure(
 
 const pendingWorkspaceLifecycles = new Set<string>();
 
+/**
+ * One lifecycle run at a time per worktree: the worktree's scripts are read
+ * before any script records its run, so a second Run in that window is
+ * refused as already running.
+ */
 async function runWorkspaceLifecycle(
   options: Parameters<typeof runWorkspaceLifecycleScripts>[0],
 ): Promise<void> {
@@ -3053,13 +3269,23 @@ async function runWorkspaceLifecycleScripts(options: {
   }
 }
 
+/**
+ * Removal takes priority over a worktree's automatic setup, so main cancels
+ * the whole setup sequence before anything else runs. `stopRunningScripts`
+ * cannot do it: this store tracks runs only for worktrees whose runs are
+ * loaded (a row removed from the sidebar is often not the open one), and
+ * stopping just the running step lets setup start its next one. Best effort;
+ * the archive in main drains anything still running.
+ */
 async function cancelWorktreeSetup(
   projectId: string,
   worktreeId: string,
 ): Promise<void> {
   try {
     await window.api.cancelWorktreeSetup({ projectId, worktreeId });
-  } catch {}
+  } catch {
+    // The archive itself still fences and drains setup.
+  }
 }
 
 async function stopRunningScripts(
@@ -3140,6 +3366,10 @@ function refreshRestoredWorktreeActivity(
   });
 }
 
+/**
+ * Marks the row busy, then runs main's read-only source admission before any
+ * other removal effect (CAN-5333). A refusal unmarks the row and rejects.
+ */
 async function markArchivingAndAdmitSource(
   archiveKey: string,
   projectId: string,
@@ -3203,12 +3433,20 @@ async function beginArchiveUiRemoval(
   get: () => ProjectsState,
   set: (state: Partial<ProjectsState>) => void,
 ): Promise<ArchiveUiSnapshot> {
+  // Archive capture reads the persisted ChatTabsFile. Checkpoint main's
+  // canonical scope first so pending plan/relocation instructions survive
+  // archive and repeated restore cycles.
   await useChatStore.getState().flushWorktreeTabs(projectId, worktreeId);
   useChatStore.getState().suppressWorktreePersistence(projectId, worktreeId);
 
   const archiveKey = createDiffStatsKey(projectId, worktreeId);
   const driftKey = createWorkspaceDriftKey(projectId, worktreeId);
 
+  // Snapshot every per-worktree-keyed map before the optimistic clear so
+  // that, if archive IPC rejects, we can restore the full prior state. The
+  // backend archive call is the single source of truth for removing the
+  // persisted worktree record — the renderer must not call saveProjects
+  // before or after archive IPC.
   const previousProjects = get().projects;
   const previousDiffStats = get().diffStats;
   const previousCommitsAhead = get().commitsAhead;
@@ -3237,11 +3475,17 @@ async function beginArchiveUiRemoval(
       : undefined;
   markArchiveSuppressedWorktree(projectId, worktreeId, createdAt);
 
+  // Optimistically remove from UI immediately
   const updatedProjects = previousProjects.flatMap((p) => {
     if (p.id !== projectId || p.type === 'cowork') return p;
     const worktrees = flattenCurrentWorktreeGrouping(p, get()).filter(
       (wt) => wt.uuid !== worktreeId,
     );
+    // Deletion retention is always on: removing the last worktree of a
+    // temporary multi-repo workspace leaves a retained container behind, so
+    // the workspace row stays visible (showing its "Archived and deleted"
+    // link). Main's `removedTemporaryWorkspaceId` response remains
+    // authoritative for the actual removal (see `performArchive`).
     return {
       ...p,
       worktrees,
@@ -3336,6 +3580,11 @@ async function beginArchiveUiRemoval(
   };
 }
 
+/**
+ * The current projects with the archived worktree put back where it was.
+ * Only that row returns: removals that overlap it (a bulk batch moves on once
+ * a row is hidden) keep their own rows hidden or gone.
+ */
 function projectsWithRestoredWorktree(
   current: SidebarItem[],
   snapshot: ArchiveUiSnapshot,
@@ -3352,6 +3601,7 @@ function projectsWithRestoredWorktree(
   if (!restored) return current;
   const currentProject = current.find((project) => project.id === projectId);
   if (!currentProject) {
+    // The project left the sidebar meanwhile: put it back as it was.
     const next = [...current];
     next.splice(Math.min(previousIndex, next.length), 0, previous);
     return next;
@@ -3362,6 +3612,9 @@ function projectsWithRestoredWorktree(
   ) {
     return current;
   }
+  // After the nearest earlier row still listed; failing that, before the
+  // nearest later one (an overlapping removal may have hidden the earlier
+  // rows); failing both, last.
   const previousAt = previous.worktrees.findIndex(
     (worktree) => worktree.uuid === worktreeId,
   );
@@ -3388,6 +3641,7 @@ function projectsWithRestoredWorktree(
   );
 }
 
+/** `current` with `key` set back to its value in `previous`, if it had one. */
 function withRestoredKey<V>(
   current: Record<string, V>,
   previous: Record<string, V>,
@@ -3418,6 +3672,8 @@ function rollbackArchiveUiRemoval(
       createDiffStatsKey(snapshot.projectId, snapshot.worktreeId),
     );
   }
+  // Row-scoped: overlapping removals took their snapshots at other moments,
+  // so restoring a whole snapshot would revive or re-hide their rows.
   const key = createDiffStatsKey(snapshot.projectId, snapshot.worktreeId);
   const driftKey = createWorkspaceDriftKey(
     snapshot.projectId,
@@ -3509,6 +3765,7 @@ function cleanupArchivedWorktreeRendererState(
   worktreeId: string,
   get: () => ProjectsState,
 ): void {
+  // Settings deletion also archives directly, without the row's panel cleanup.
   notifyWorktreeRemoved(makeWorktreePanelKey(projectId, worktreeId));
   deselectIfSelectedWorktree(projectId, worktreeId);
   purgeTerminalWorktree(projectId, worktreeId);
@@ -3521,6 +3778,7 @@ function cleanupArchivedWorktreeRendererState(
   useHooksStore.getState().cleanupWorktree(projectId, worktreeId);
 }
 
+/** Recovery cleanup needs confirmed absence, not an optimistically hidden row. */
 export function cleanupUnlistedWorktreeRendererState(
   projectId: string,
   worktreeId: string,
@@ -3565,25 +3823,6 @@ function finalizeArchiveUiRemoval(
   );
 }
 
-export async function discardWorkspaceRepairReservation(
-  workspaceId: string,
-  worktreeId: string,
-  get: () => ProjectsState,
-  set: (state: Partial<ProjectsState>) => void,
-): Promise<void> {
-  const response = await window.api.archiveWorkspaceWorktree({
-    workspaceId,
-    worktreeId,
-  });
-  useChatStore.getState().cleanupWorktree(workspaceId, worktreeId);
-  useChatStore.getState().dropWorktreeQueuedState(workspaceId, worktreeId);
-  removeTemporaryWorkspaceFromUi(
-    response.removedTemporaryWorkspaceId,
-    get,
-    set,
-  );
-}
-
 export function removeTemporaryWorkspaceFromUi(
   workspaceId: string | undefined,
   get: () => ProjectsState,
@@ -3603,6 +3842,12 @@ export function removeTemporaryWorkspaceFromUi(
   });
 }
 
+/**
+ * Splits with a background phase still running, keyed
+ * `${workspaceId}/${worktreeId}`. The value carries the source worktree's
+ * createdAt captured at optimistic-removal time so a failed split can clear
+ * the matching archive-suppression tombstone and let the restored row render.
+ */
 interface PendingSplitCompletion {
   createdAt?: string;
   awaitingFastResponse: boolean;
@@ -3611,12 +3856,17 @@ interface PendingSplitCompletion {
 
 const pendingSplitCompletions = new Map<string, PendingSplitCompletion>();
 
+/** "A", "\"A\" and \"B\"", "\"A\", \"B\" and \"C\"" for toast copy. */
 function formatQuotedNameList(names: string[]): string {
   const quoted = names.map((name) => `"${name}"`);
   if (quoted.length === 1) return quoted[0];
   return `${quoted.slice(0, -1).join(', ')} and ${quoted[quoted.length - 1]}`;
 }
 
+/**
+ * Detailed success copy for the split-complete toast: spells out what
+ * happened to each repo instead of a bare "Project split".
+ */
 function buildSplitCompletionToastMessage(
   results: SplitTemporaryWorkspaceCompleteEvent['results'],
   rootDisposition?: SplitTemporaryWorkspaceCompleteEvent['rootDisposition'],
@@ -3657,6 +3907,17 @@ function buildSplitCompletionToastMessage(
   return `Project split: ${detail.charAt(0).toUpperCase()}${detail.slice(1)}`;
 }
 
+/**
+ * Optimistically add the reserved split destination rows (git-pending) to the
+ * in-memory projects state so the destination worktree is selectable the
+ * instant the fast phase returns — without waiting for the authoritative
+ * sidebar reload. Rows carry the same ids the backend reserved, so the
+ * background reload and the later `worktree:git-ready` events reconcile onto
+ * them. Returns true when the response's navigation target is selectable
+ * from the (now updated) state; false means the caller must await the full
+ * reload first (e.g. the destination workspace was just created and is not
+ * in the renderer state yet).
+ */
 function injectReservedSplitWorktrees(
   response: SplitTemporaryWorkspaceResponse,
   sourceWorktree: WorktreeData | undefined,
@@ -3719,6 +3980,12 @@ function injectReservedSplitWorktrees(
   return next.some((project) => project.id === target.workspaceId);
 }
 
+/**
+ * Terminal handler for a background split: on success, reload and drop the
+ * (now empty) temporary workspace from the UI; on failure, un-suppress the
+ * source worktree so the authoritative reload restores it, and surface the
+ * error as a toast — the modal that initiated the split is long closed.
+ */
 function handleSplitTemporaryWorkspaceComplete(
   event: SplitTemporaryWorkspaceCompleteEvent,
   get: () => ProjectsState,
@@ -3731,7 +3998,6 @@ function handleSplitTemporaryWorkspaceComplete(
     return;
   }
   pendingSplitCompletions.delete(key);
-  rebindPromptStashScope(event.workspaceId, event.worktreeId, null);
 
   for (const warning of event.warnings) {
     useGitHubStore.getState().addToast(warning, 'error', undefined, {
@@ -3836,6 +4102,7 @@ async function performArchive(
                   options.deleteWithoutRetentionIfMissing,
               }
             : {}),
+          // CAN-5336: a discardable refusal resolves with its description.
           typedRefusal: true,
         })
       : await window.api.archiveWorktree({
@@ -3863,6 +4130,7 @@ async function performArchive(
             : {}),
           typedRefusal: true,
         });
+  // Before warnings and finalization: the callers' catches roll the row back.
   throwIfArchiveRefused(archiveResponse, {
     ...(options?.expectedBranchName !== undefined
       ? { expectedBranchName: options.expectedBranchName }
@@ -3899,12 +4167,24 @@ async function performArchive(
       );
   }
 
+  // Only clean up dependent stores after confirmed successful archive.
+  // The backend archive IPC is now the single source of truth for
+  // removing the persisted worktree record, so the renderer must NOT
+  // call saveProjects after archive success. Keep the archive suppression
+  // tombstone so stale project reloads cannot redraw the deleted row.
   finalizeArchiveUiRemoval(snapshot, get);
   removeTemporaryWorkspaceFromUi(
     archiveResponse.removedTemporaryWorkspaceId,
     get,
     set,
   );
+  // The changed-event subscription is a best-effort cross-window update. The
+  // initiating renderer must not depend on that debounced broadcast to learn
+  // either archive source of truth: on a loaded CI runner the full projects
+  // refresh can be delayed while the live row has already disappeared, and a
+  // previously loaded archive-summary cache otherwise keeps rendering its
+  // stale empty list. Refresh both stores directly so either one can reveal
+  // the new Archived subgroup as soon as its authoritative read completes.
   await Promise.all([
     useArchivedContainersStore
       .getState()
@@ -3913,12 +4193,31 @@ async function performArchive(
   ]);
 }
 
-const diffStatsRequests = createDiffStatsRequests();
+/**
+ * Generation counter for refreshDiffStats. Incremented each time a call starts.
+ * When a call finishes, it checks whether a newer call has been initiated;
+ * if so, it discards its (now-stale) results instead of overwriting
+ * more-recent optimistic state (e.g. from setTrackedBaseBranch).
+ */
+let diffStatsGeneration = 0;
 
+/**
+ * Coalescing state for refreshDiffStats. When a refresh is already in flight,
+ * additional callers mark the queue so that a single trailing refresh runs
+ * after the current one. This prevents stacking overlapping diff-stat
+ * refreshes when focus, polling, and GitHub callbacks fire in quick succession.
+ */
 let diffStatsRefreshPromise: Promise<void> | null = null;
 let diffStatsRefreshQueued = false;
 let targetedDiffStatsRefreshTail: Promise<void> = Promise.resolve();
 
+/**
+ * Per-worktree adaptive polling state for the scheduled diff-stats refresh.
+ * The foreground (selected) worktree refreshes every tick; background
+ * worktrees back off while unchanged (interval doubles up to a ceiling) and
+ * snap back to the base cadence when their stats change or when a targeted
+ * refresh signals activity.
+ */
 const bufferedWorktreeGitReadyEvents = new Map<string, WorktreeGitReadyEvent>();
 const bufferedWorktreeGitFailedEvents = new Map<
   string,
@@ -3932,6 +4231,14 @@ function createWorktreeLifecycleKey(
   return `${projectId}/${worktreeId}`;
 }
 
+/**
+ * Debounce window for `workspaceWorktreesUpdated`. The PR Split engine can
+ * emit a burst of these events back-to-back (one per child worktree, plus
+ * grouping and retarget writes), and each one otherwise triggers a full
+ * projects reload (all workspaces, drift summaries, GitHub/watcher resync).
+ * Coalescing the burst into a single trailing reload keeps the reload cost
+ * bounded.
+ */
 const WORKSPACE_WORKTREES_RELOAD_DEBOUNCE_MS = 400;
 let workspaceWorktreesReloadTimeout: ReturnType<typeof setTimeout> | null =
   null;
@@ -3966,30 +4273,21 @@ export function getAuthoritativeProjectsLoadEpoch(): number {
   return authoritativeProjectsLoadEpoch;
 }
 
+/**
+ * Whether the latest authoritative projects load read `workspaceId`, which
+ * registers it in main. A projection-only (`stale`) load registers nothing
+ * and leaves this unchanged (CAN-8420).
+ */
 export function wasLoadedAuthoritatively(workspaceId: string): boolean {
   return authoritativelyLoadedWorkspaceIds.has(workspaceId);
 }
 
-function worktreeNameIn(
-  projects: readonly SidebarItem[],
-  projectId: string,
-  worktreeId: string,
-): string | undefined {
-  const project = projects.find((candidate) => candidate.id === projectId);
-  if (project === undefined || project.type === 'cowork') return undefined;
-  return project.worktrees.find((candidate) => candidate.uuid === worktreeId)
-    ?.displayName;
-}
-
-function worktreeSubject(
-  projects: readonly SidebarItem[],
-  projectId: string,
-  worktreeId: string,
-): string {
-  const name = worktreeNameIn(projects, projectId, worktreeId)?.trim();
-  return name ? `“${name}”` : 'The worktree';
-}
-
+/**
+ * Coalesces remote host outage recovery with `worktrees:file-changed` so a
+ * recovery triggers at most one project-inventory reload even when the
+ * recovery snapshot arrives after the worktree debounce has already fired,
+ * without overwriting or suppressing a pending event-driven reload.
+ */
 export function requestRemoteRecoveryProjectsReload(
   outageStartedLoadEpoch: number,
 ): void {
@@ -4057,6 +4355,8 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
     const { state: nextState, changed: diffStatsChanged } =
       stabilizeDiffStatsState(previousDiffStatsState, stateForStabilization);
 
+    // A worktree whose health check passes has working Git again: runs held
+    // after its setup failed can be retried (CAN-7513).
     for (const item of params.response) {
       if (item.mode !== 'diff_only' && !item.healthIssue)
         usePipelineRunsStore
@@ -4080,6 +4380,8 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         projects: updatedProjects,
         ...nextState,
       });
+      // Only persist when branch names changed. Backend owns persistence
+      // for health changes detected during stats.
       if (hasBranchChange) {
         await get().saveProjects(updatedProjects);
       }
@@ -4106,6 +4408,8 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       nextState.repoBranches,
     );
 
+    // Reload projects when any worktree's canopy.json content changes
+    // between poll cycles so effective scripts/hooks stay in sync.
     let canopyContentChanged = false;
     for (const item of params.response) {
       if (item.mode === 'diff_only') continue;
@@ -4114,6 +4418,8 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       const hadPrev = prevCanopyJsonHash.has(key);
       const prev = prevCanopyJsonHash.get(key);
       const curr = item.canopyJsonHash;
+      // Only trigger after the first poll to avoid a reload on initial
+      // hydration, even when the first observed hash is undefined.
       if (hadPrev && prev !== curr) {
         canopyContentChanged = true;
         clearDismissedRecommendedPluginScopesForWorktree(
@@ -4127,6 +4433,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       void get().loadProjects({ silent: true });
     }
 
+    // Register all worktrees for background PR polling so status is preloaded
     const githubState = useGitHubStore.getState();
     for (const { projectId, worktreeId } of cleanRemoteDiffTransitions) {
       void githubState.requestFastRefresh(projectId, worktreeId, false);
@@ -4138,7 +4445,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         void githubState.requestRefresh(projectId, worktreeId);
       },
     );
-    updatePersistedDiffStatsState(getCurrentDiffStatsState(get()));
+    updatePersistedDiffStatsState(nextState);
   };
 
   const getForegroundDiffStatsKey = (): string | null => {
@@ -4229,31 +4536,13 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
     }
   };
 
-  const applyOwnedDiffStatsResponse = async (params: {
-    request: DiffStatsRequest;
-    response: DiffStatsBatchResponseItem[];
-    pendingWorktreeKeys: Set<string>;
-    mergeKeys: Set<string> | undefined;
-    foregroundKey: string | null;
-  }): Promise<void> => {
-    const { request, mergeKeys, foregroundKey } = params;
-    const response = params.response.filter((item) =>
-      request.owns(createDiffStatsKey(item.projectId, item.worktreeId)),
-    );
-    const pendingWorktreeKeys = new Set(
-      Array.from(params.pendingWorktreeKeys).filter(request.owns),
-    );
-    if (mergeKeys?.size === 0 && pendingWorktreeKeys.size === 0) return;
-    applyPollStatesFromResponse(response, foregroundKey, false);
-    await applyDiffStatsResponse({ response, pendingWorktreeKeys, mergeKeys });
-  };
-
   const runRefreshDiffStatsOnce = async (): Promise<void> => {
+    const generation = ++diffStatsGeneration;
     const { refreshableWorktrees, pendingWorktreeKeys, totalCount } =
       collectRefreshableWorktrees(get().projects);
 
     if (totalCount === 0) {
-      diffStatsRequests.dropAll();
+      if (generation !== diffStatsGeneration) return;
       worktreeDiffStatsPollStates.clear();
       const currentDiffStatsState = getCurrentDiffStatsState(get());
       if (diffStatsStateHasEntries(currentDiffStatsState)) {
@@ -4264,14 +4553,12 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       return;
     }
 
-    const refreshedKeys = refreshableWorktrees.map((worktree) =>
-      createDiffStatsKey(worktree.projectId, worktree.worktreeId),
-    );
-    const request = diffStatsRequests.begin([
-      ...refreshedKeys,
-      ...pendingWorktreeKeys,
-    ]);
     try {
+      // Include broken worktrees in the batch so the backend can return
+      // partial data (e.g. healthy child repos of a multi-repo workspace
+      // whose other repos are broken/missing). `getWorktreeStats`
+      // short-circuits cheaply for single-repo broken and root-broken
+      // multi-repo cases.
       const response =
         refreshableWorktrees.length === 0
           ? []
@@ -4282,30 +4569,28 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
               })),
               source: 'renderer-global-poll',
             });
-      const mergeKeys = request.isLatest()
-        ? undefined
-        : new Set(refreshedKeys.filter(request.owns));
-      await applyOwnedDiffStatsResponse({
-        request,
-        response,
-        pendingWorktreeKeys,
-        mergeKeys,
-        foregroundKey: getForegroundDiffStatsKey(),
-      });
+      if (generation !== diffStatsGeneration) return;
+      applyPollStatesFromResponse(response, getForegroundDiffStatsKey(), false);
+      await applyDiffStatsResponse({ response, pendingWorktreeKeys });
     } catch (error) {
       // eslint-disable-next-line no-console
       console.error('Failed to refresh diff stats:', error);
-    } finally {
-      request.finish();
     }
   };
 
+  /**
+   * One scheduler tick of the adaptive refresh: foreground worktree plus the
+   * due subset of background worktrees (bounded batch, oldest due first).
+   * Results merge into existing state so worktrees outside the batch keep
+   * their last-known stats.
+   */
   const runScheduledDiffStatsTickOnce = async (): Promise<void> => {
+    const generation = ++diffStatsGeneration;
     const { refreshableWorktrees, pendingWorktreeKeys, totalCount } =
       collectRefreshableWorktrees(get().projects);
 
     if (totalCount === 0) {
-      diffStatsRequests.dropAll();
+      if (generation !== diffStatsGeneration) return;
       worktreeDiffStatsPollStates.clear();
       const currentDiffStatsState = getCurrentDiffStatsState(get());
       if (diffStatsStateHasEntries(currentDiffStatsState)) {
@@ -4349,13 +4634,6 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       return;
     }
 
-    const batchKeys = plan.batch.map((wt) =>
-      createDiffStatsKey(wt.projectId, wt.worktreeId),
-    );
-    const request = diffStatsRequests.begin([
-      ...batchKeys,
-      ...pendingWorktreeKeys,
-    ]);
     try {
       const response = await window.api.getDiffStatsBatch({
         worktrees: plan.batch.map((wt) => {
@@ -4375,18 +4653,19 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         }),
         source: 'renderer-global-poll',
       });
-      await applyOwnedDiffStatsResponse({
-        request,
+      if (generation !== diffStatsGeneration) return;
+      applyPollStatesFromResponse(response, foregroundKey, false);
+      const mergeKeys = new Set(
+        plan.batch.map((wt) => createDiffStatsKey(wt.projectId, wt.worktreeId)),
+      );
+      await applyDiffStatsResponse({
         response,
         pendingWorktreeKeys,
-        mergeKeys: new Set(batchKeys.filter(request.owns)),
-        foregroundKey,
+        mergeKeys,
       });
     } catch (error) {
       // eslint-disable-next-line no-console
       console.error('Failed to refresh scheduled diff stats:', error);
-    } finally {
-      request.finish();
     }
   };
 
@@ -4399,6 +4678,10 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
     worktrees: RefreshableWorktreeRef[],
     options?: { skipFetch?: boolean },
   ): Promise<boolean> => {
+    // Selection and other UI activity can request a targeted refresh as soon
+    // as the reservation row is visible. Do not health-check that reservation
+    // before Phase B has created its checkout: a missing path is expected
+    // while `git-pending`, not evidence of an unhealthy worktree.
     const refreshableWorktrees = worktrees.filter((candidate) => {
       const project = get().projects.find(
         (item) => item.id === candidate.projectId,
@@ -4424,14 +4707,17 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       markWorktreeDiffStatsActivityKey(key, activityAt);
     }
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const request = diffStatsRequests.begin(mergeKeys);
+      const generation = ++diffStatsGeneration;
       try {
         const response = await window.api.getDiffStatsBatch({
           worktrees: refreshableWorktrees,
           skipFetch: options?.skipFetch,
           source: 'renderer-targeted',
         });
-        if (!Array.from(mergeKeys).every(request.owns)) {
+        if (generation !== diffStatsGeneration) {
+          // A global poll started while this user-awaited refresh was in
+          // flight. Retry once so a harmless poll cannot turn branch-from
+          // into a silent no-op, while still discarding the older response.
           continue;
         }
         const responseByKey = new Map(
@@ -4452,6 +4738,8 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
             );
           },
         );
+        // A targeted refresh is an activity signal (commit, script completion,
+        // user action) — snap those worktrees back to the base poll cadence.
         applyPollStatesFromResponse(
           response,
           getForegroundDiffStatsKey(),
@@ -4467,8 +4755,6 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         // eslint-disable-next-line no-console
         console.error('Failed to refresh targeted diff stats:', error);
         return false;
-      } finally {
-        request.finish();
       }
     }
     return false;
@@ -4510,23 +4796,23 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
     creatingWorktreeForProject: new Set<string>(),
     hiddenWorkspaceIds: [],
     hydrateHiddenWorkspaceIds: (ids): void => {
-      set((state) =>
-        sameJsonValue(state.hiddenWorkspaceIds, ids)
-          ? state
-          : { hiddenWorkspaceIds: ids },
-      );
+      set({ hiddenWorkspaceIds: ids });
     },
     setHiddenWorkspaceIds: (ids): void => {
       set({ hiddenWorkspaceIds: ids });
       void window.api
         .savePreferences({ worktreeFilterHiddenWorkspaceIds: ids })
-        .catch(() => {});
+        .catch(() => {
+          // Silently ignore save failures — local state still applies.
+        });
     },
     recentlyAddedProjectIds: new Set<string>(),
     detectRecentlyAddedProjects: (): void => {
       const state = get();
       const currentIds = new Set(state.projects.map((p) => p.id));
 
+      // Capture the first hydrated snapshot as the baseline without pulsing —
+      // otherwise every workspace would pulse on startup.
       if (!recentlyAddedBaselineCaptured) {
         if (state.hasHydratedProjects) {
           recentlyAddedBaselineCaptured = true;
@@ -4538,6 +4824,8 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       const newIds = Array.from(currentIds).filter(
         (id) => !recentlyAddedBaselineIds.has(id),
       );
+      // Union, never replace: a snapshot flap (reload racing a write) must not
+      // re-flag an id as new.
       for (const project of state.projects) {
         recentlyAddedBaselineIds.add(project.id);
       }
@@ -4585,6 +4873,10 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       worktreeId,
       reason = 'selected',
     ): void => {
+      // Creation flows seed a `created` scroll and then immediately call
+      // `selectWorktree` for the same worktree, which requests a `selected`
+      // scroll. Don't let that follow-up downgrade the hardened creation
+      // scroll (which re-asserts across the post-creation reflow window).
       const current = get().pendingScrollToWorktree;
       if (
         reason === 'selected' &&
@@ -4594,6 +4886,9 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       ) {
         return;
       }
+      // The same request again (a selection asks, then the page that shows it
+      // asks) changes nothing for its readers, which compare the ids; a new
+      // object only re-rendered the whole sidebar a second time.
       if (
         current?.projectId === projectId &&
         current.worktreeId === worktreeId &&
@@ -4706,26 +5001,6 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
           applyWorktreeNeedsRepairEvent(event, get, set);
         },
       );
-      const unsubHeldRepairSelection = useChatStore.subscribe(
-        (state, previous): void => {
-          if (
-            heldWorkspaceRepairs.size > 0 &&
-            state.selectedWorktree !== previous.selectedWorktree
-          )
-            promoteHeldWorkspaceRepair(get, set);
-        },
-      );
-      const unsubHeldRepairProjects = useProjectsStore.subscribe(
-        (state, previous): void => {
-          if (
-            heldWorkspaceRepairs.size > 0 &&
-            (state.projects !== previous.projects ||
-              (previous.pendingWorkspaceRepair !== null &&
-                state.pendingWorkspaceRepair === null))
-          )
-            reconcileHeldWorkspaceRepairs(get, set);
-        },
-      );
 
       const unsubBranchChanged = window.api.onWorktreeBranchChanged(
         (event: WorktreeBranchChangedEvent): void => {
@@ -4733,6 +5008,13 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         },
       );
 
+      // Main-initiated worktree writes have no IPC response for the renderer to
+      // fold in. Authoritative lists replace stale snapshots, single-row updates
+      // are merged immediately, and workspace-id-only events fall back to a reload
+      // so PR Split child rows, grouping, and retargeted branch labels appear
+      // live. A multi-child split emits a burst of these events in quick
+      // succession, so the reload itself is debounced/coalesced (see
+      // `scheduleWorkspaceWorktreesReload`) rather than firing once per event.
       const unsubWorkspaceWorktrees = window.api.onWorkspaceWorktreesUpdated(
         (event: WorkspaceWorktreesUpdatedEvent): void => {
           if (!event.workspaceId) {
@@ -4755,6 +5037,8 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         },
       );
 
+      // A conversion or move back (CAN-3415) rewrites a workspace's owner in
+      // main with no renderer request to answer, so re-read the projects.
       const unsubOwnership = window.api.orgProjects.onOwnershipChanged(
         (): void => {
           scheduleWorkspaceWorktreesReload(() => {
@@ -4773,8 +5057,6 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         unsubReady();
         unsubFailed();
         unsubNeedsRepair();
-        unsubHeldRepairSelection();
-        unsubHeldRepairProjects();
         unsubBranchChanged();
         unsubWorkspaceWorktrees();
         unsubWorktreesFileChanged();
@@ -4858,6 +5140,9 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       }
 
       if (!response) return;
+      // In an organization project the recommendations are the project's to
+      // decide (CAN-6241): only an administrator is asked, about what its
+      // shared setup leaves open. Environment setup stays per person.
       const audience = await recommendationAudience(
         registeredHostedSettingsClient(),
         get().projects.find((project) => project.id === projectId)?.owner,
@@ -4904,6 +5189,8 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         clearOptOutKeys,
       });
 
+      // Re-pull projects so renderer state reflects the persisted
+      // `defaultPluginSelections` and `recommendedPluginOptOutKeys` changes.
       await get().loadProjects({ silent: true });
 
       const acceptedAny = response.results.some(
@@ -4926,6 +5213,8 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         (result) => result.status !== 'error',
       );
       if (allSucceeded) {
+        // Clear the dismissed flag so future inspections (e.g., new
+        // recommendations added to canopy.json) can re-prompt.
         const scopeKey = buildRecommendedPluginScopeKey(
           projectId,
           worktreeId,
@@ -4984,6 +5273,9 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       );
       if (!read) return false;
       if (Object.keys(read).length === 0) return true;
+      // Every worktree open reads these again, and the answer is nearly always
+      // what the store already holds. Writing it back anyway replaced the
+      // project list and re-rendered the sidebar and the open chat for nothing.
       const known = get().projects.find((project) => project.id === projectId);
       const knownEffective =
         known && known.type !== 'cowork' ? known.worktreeEffective : undefined;
@@ -5064,6 +5356,9 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         });
 
         try {
+          // Keep tracking removals until this load finishes applying its
+          // response. IPC settling can precede optimistic archive removal
+          // even when the stale snapshot has not reached the store yet.
           activeArchiveSuppressedLoadFilters.add(archiveSuppressedFilterKeys);
           const file = await window.api.loadProjects();
           settlementStage = 'post-ipc';
@@ -5140,6 +5435,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
             }
           }
 
+          // Before the set: its subscribers may hydrate rows synchronously.
           if (file.stale !== true)
             authoritativelyLoadedWorkspaceIds = new Set(
               file.items.map((item) => item.id),
@@ -5189,6 +5485,9 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
               },
             );
           useGitHubStore.getState().hydratePersistedPrStatuses(normalized);
+          await get()
+            .refreshWorkspaceDrift(normalized)
+            .catch(() => undefined);
         } catch (error) {
           loadFailure =
             error instanceof Error
@@ -5221,6 +5520,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
           }
           // eslint-disable-next-line no-console
           console.error('Failed to load projects:', error);
+          // A failed IPC call is already reported by the main handler.
           if (settlementStage !== 'ipc')
             reportClientAppError(error, { source: 'projects.load_settlement' });
           const current = get();
@@ -5308,6 +5608,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
           item.type === 'cowork'
             ? []
             : item.worktrees.map(async (worktree) => {
+                // A failed read is unknown, never "no drift" (CAN-9910).
                 const summary = await window.api
                   .readWorkspaceDriftSummary({
                     workspaceId: item.id,
@@ -5329,6 +5630,9 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
     },
 
     browseForRepo: async () => {
+      // The add-workspace flow is cowork-capable: a non-git folder becomes
+      // an external cowork workspace further down `addLocalRepo`, so this
+      // must not reject non-git folders at browse time.
       return window.api.browseForRepo({ allowNonGit: true });
     },
 
@@ -5366,6 +5670,8 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       const result =
         await window.api.orgProjects.createMemberCodeProject(request);
       if (result.ok) {
+        // The project already exists. A stale sidebar is recoverable and must
+        // not turn a successful create into a reported failure.
         await get()
           .loadProjects({ silent: true })
           .catch((): undefined => undefined);
@@ -5376,6 +5682,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
     createOrgMemberMultiRepoProject: async (request) => {
       const result =
         await window.api.orgProjects.createMemberMultiRepoProject(request);
+      // The local project may exist even when its setup failed.
       if (result.ok || result.code === 'setup-failed')
         await get()
           .loadProjects({ silent: true })
@@ -5457,7 +5764,6 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       finalizeCreatedWorktree,
       drainPendingTaskBranchNaming,
       removeTemporaryWorkspaceFromUi,
-      discardWorkspaceRepairReservation,
       refreshDiffStatsForWorktrees,
     }),
 
@@ -5473,15 +5779,28 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       });
 
       try {
-        await discardWorkspaceRepairReservation(
-          pending.workspaceId,
-          pending.id,
-          get,
-          set,
-        );
+        const response = await window.api.archiveWorkspaceWorktree({
+          workspaceId: pending.workspaceId,
+          worktreeId: pending.id,
+        });
         set({
           pendingWorkspaceRepair: null,
         });
+        // Cancelling is the terminal outcome for a deferred-creation
+        // needs-repair rollback — the chat state (including any message
+        // queued before setup) was kept alive for the repair flow and must be
+        // torn down with the worktree now.
+        useChatStore
+          .getState()
+          .cleanupWorktree(pending.workspaceId, pending.id);
+        useChatStore
+          .getState()
+          .dropWorktreeQueuedState(pending.workspaceId, pending.id);
+        removeTemporaryWorkspaceFromUi(
+          response.removedTemporaryWorkspaceId,
+          get,
+          set,
+        );
       } catch (error) {
         const appError = toAppError(resolveClientAppError(error));
         if (appError)
@@ -5571,6 +5890,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       if (!item || item.type === 'cowork') return;
 
       const archiveOperation = (async (): Promise<void> => {
+        // Every route below, files-only and missing-checkout included.
         await markArchivingAndAdmitSource(
           archiveKey,
           projectId,
@@ -5585,6 +5905,9 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         );
         const isPendingGitSetup = targetWorktree?.setupPhase === 'git-pending';
 
+        // Announce the removal to the "Archived and deleted" surfaces right
+        // away: teardown, capture, and Git cleanup can take a while, and the
+        // row leaves the sidebar long before main commits the container.
         const archivedContainersStore = useArchivedContainersStore.getState();
         archivedContainersStore.registerPendingContainer({
           workspaceId: projectId,
@@ -5609,6 +5932,10 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         try {
           await cancelWorktreeSetup(projectId, worktreeId);
           if (isPendingGitSetup) {
+            // For git-pending worktrees, skip renderer script/hook teardown.
+            // No scripts/hooks could have been started against a worktree
+            // whose directory does not exist yet, and the backend handles
+            // cancellation of in-flight setup.
             archiveSnapshot = await beginArchiveUiRemoval(
               projectId,
               worktreeId,
@@ -5689,10 +6016,15 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         } catch (error) {
           if (archiveSnapshot) {
             rollbackArchiveUiRemoval(archiveSnapshot, get, set);
+            // A refusal for a changed branch recorded git's branch while the
+            // row was hidden, so its branch event was dropped and the restored
+            // row shows the old one. Reload so confirming again names it.
             if (options?.expectedBranchName)
               void get().loadProjects({ silent: true });
           }
           archivedContainersStore.clearPendingContainer(projectId, worktreeId);
+          // Every desktop worktree removal funnels here or through
+          // "Delete without teardown" below (CAN-5335).
           offerLifecycleJournalQuarantine(error);
           throw error;
         } finally {
@@ -5746,6 +6078,8 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
               : project,
           ),
         }));
+        // Main reports the project without checking Always show, so apply the
+        // sidebar's own retirement policy rather than removing it outright.
         const emptied = get().projects.find(
           (project) => project.id === options?.removedTemporaryWorkspaceId,
         );
@@ -5754,6 +6088,9 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       };
       removeDeletedWorktree();
       await get().loadProjects({ silent: true });
+      // The completion event is authoritative. A concurrent or cached project
+      // refresh can briefly return the pre-delete snapshot, so enforce the
+      // deletion again after the refresh rather than resurrecting the row.
       removeDeletedWorktree();
     },
 
@@ -5766,6 +6103,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       if (!item || item.type === 'cowork') return;
 
       const archiveOperation = (async (): Promise<void> => {
+        // "Delete without teardown" skips teardown, not source admission.
         await markArchivingAndAdmitSource(
           archiveKey,
           projectId,
@@ -5807,6 +6145,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         } catch (error) {
           if (archiveSnapshot) {
             rollbackArchiveUiRemoval(archiveSnapshot, get, set);
+            // As in archiveWorktree: pick up the branch a refusal recorded.
             if (options?.expectedBranchName)
               void get().loadProjects({ silent: true });
           }
@@ -5909,26 +6248,20 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         if (get().projects === updatedProjects) {
           set({ projects: previousProjects });
         }
-        useGitHubStore.getState().addToast(
-          `${worktreeSubject(previousProjects, projectId, activeWorktreeId)} is back in its old place.`,
-          'error',
-          undefined,
-          sidebarFailureMeta({
-            title: "Couldn't move the worktree",
+        useGitHubStore
+          .getState()
+          .addToast('Try reordering the items again', 'error', undefined, {
             caught: error,
-            retry: () =>
-              get().reorderWorktrees(
-                projectId,
-                activeWorktreeId,
-                overWorktreeId,
-              ),
             projectId,
             worktreeId: activeWorktreeId,
-          }),
-        );
+          });
+        // A rejected write may still have committed: read the order back.
         await get().loadProjects({ silent: true });
         return;
       }
+      // A load that may have read the file before this write would put the
+      // old order back: read once more to supersede it. Otherwise the
+      // acknowledged order stands; creation or archive arrives by its event.
       if (
         loadingBefore ||
         activeProjectsLoadPromise !== null ||
@@ -5972,6 +6305,9 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
     },
 
     refreshDiffStatsScheduled: () => {
+      // Periodic tick: never queue behind an in-flight refresh (the next tick
+      // covers it), but a full refresh requested while this tick runs still
+      // gets its trailing full pass via the shared queue flag.
       if (diffStatsRefreshPromise) {
         return diffStatsRefreshPromise;
       }
@@ -6037,6 +6373,8 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       });
       set({ projects: updatedProjects });
 
+      // Refresh in the background so the retry button reflects the health-check
+      // result immediately instead of waiting on potentially slow git stats.
       void get().refreshWorktreeDiffStatsFromRemote(projectId, worktreeId);
 
       return response;
@@ -6047,6 +6385,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       const updatesSidebarBranch = !repoId || repoId === WORKSPACE_ROOT_REPO_ID;
 
       if (repoId) {
+        // Multi-repo: update the specific repo branch in repoBranches
         const currentRepoBranches = get().repoBranches[key];
         if (currentRepoBranches) {
           set({
@@ -6080,6 +6419,10 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       presence,
     ): Promise<void> => {
       const key = createDiffStatsKey(projectId, worktreeId);
+      // Persist first. If the targeted write fails, renderer state remains on
+      // the last authoritative value, so automatic PR-base adoption still has
+      // a live drift to retry and manual changes never manufacture a phantom
+      // explicit choice. Main serializes this with its other worktree writes.
       await window.api.setTrackedBaseBranch({
         workspaceId: projectId,
         worktreeId,
@@ -6101,10 +6444,15 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
             }
           : get().baseBranchExistsInRemote;
 
+      // Optimistically patch baseBranches for single-repo
       const nextBaseBranches = !repoId
         ? { ...get().baseBranches, [key]: baseBranch }
         : get().baseBranches;
 
+      // Optimistically patch repoBranches for multi-repo. Presence metadata is
+      // optional because some callers (for example aligning with a PR's base)
+      // know the authoritative branch name before the next git-stat refresh
+      // has resolved its local/remote refs.
       let nextRepoBranches = get().repoBranches;
       if (repoId) {
         const current = nextRepoBranches[key];
@@ -6141,6 +6489,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
               const retargetedWorktree = { ...wt };
               delete retargetedWorktree.branchGroupingParentWorktreeId;
               if (repoId) {
+                // Multi-repo: set or delete the per-repo entry
                 const existing =
                   retargetedWorktree.trackedRepoBaseBranches ?? {};
                 if (baseBranch !== null) {
@@ -6162,6 +6511,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
                   };
                 }
               } else {
+                // Single-repo: set trackedBaseBranch directly
                 return {
                   ...retargetedWorktree,
                   trackedBaseBranch: baseBranch,
@@ -6175,18 +6525,28 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         baseBranchExistsInRemote: nextBaseBranchExistsInRemote,
         repoBranches: nextRepoBranches,
       });
+      // Explicit user intent is persisted through a targeted write rather
+      // than the wholesale `saveProjects()` snapshot. The main process now
+      // preserves `trackedBaseBranch` / `trackedRepoBaseBranches` across a
+      // wholesale renderer save (so a stale 30s diff-stats snapshot can no
+      // longer drop a main-process retarget), which also means a wholesale
+      // save can no longer *carry* this change — a clear included. The
+      // targeted channel writes through the same `updateWorkspaceWorktrees`
+      // funnel the main-process retargeter uses.
+      // Reconcile the changed worktree immediately. Both stats and a visible
+      // changed-files list depend on the persisted base branch, so start their
+      // reconciliation once the save has made that base authoritative.
       await get().refreshWorktreeDiffStatsFromRemote(projectId, worktreeId);
     },
 
     setWorktreeLastKnownPrStatus: (projectId, worktreeId, status): void => {
-      set((state) => {
-        const projects = updateWorktreeLastKnownPrStatus(
-          state.projects,
+      set({
+        projects: updateWorktreeLastKnownPrStatus(
+          get().projects,
           projectId,
           worktreeId,
           status,
-        );
-        return projects === state.projects ? state : { projects };
+        ),
       });
     },
 
@@ -6303,14 +6663,14 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         if (get().projects === nextProjects) {
           set({ projects: previousProjects });
         }
-        raiseActivityFailure(
-          { projectId, worktreeId },
-          {
-            source: 'activity-hooks-pause',
-            message: "Couldn't change which hooks are paused.",
-            ...failureDetails(error),
-          },
-        );
+        useGitHubStore
+          .getState()
+          .addToast('Failed to update paused hooks', 'error', undefined, {
+            caught: error,
+            category: 'Hook',
+            projectId,
+            worktreeId,
+          });
       }
     },
 
@@ -6352,6 +6712,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
           hidden,
         });
       } catch (error) {
+        // Only this row's flag: a selection's Hide runs several at once.
         set((state) => ({
           projects: state.projects.map((project) => {
             if (project.id !== projectId || project.type === 'cowork') {
@@ -6376,20 +6737,13 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
             return rolledBack ? { ...project, worktrees } : project;
           }),
         }));
-        useGitHubStore.getState().addToast(
-          `${worktreeSubject(previousProjects, projectId, worktreeId)} is still ${hidden ? 'showing' : 'hidden'}.`,
-          'error',
-          undefined,
-          sidebarFailureMeta({
-            title: hidden
-              ? "Couldn't hide the worktree"
-              : "Couldn't show the worktree",
+        useGitHubStore
+          .getState()
+          .addToast('Failed to update hidden state', 'error', undefined, {
             caught: error,
-            retry: () => get().setWorktreeHidden(projectId, worktreeId, hidden),
             projectId,
             worktreeId,
-          }),
-        );
+          });
       }
     },
 
@@ -6435,18 +6789,13 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         if (get().projects === nextProjects) {
           set({ projects: previousProjects });
         }
-        useGitHubStore.getState().addToast(
-          `${worktreeSubject(previousProjects, projectId, worktreeId)} keeps its old name.`,
-          'error',
-          undefined,
-          sidebarFailureMeta({
-            title: "Couldn't rename the worktree",
+        useGitHubStore
+          .getState()
+          .addToast('Failed to update label', 'error', undefined, {
             caught: error,
-            retry: () => get().setWorktreeLabel(projectId, worktreeId, label),
             projectId,
             worktreeId,
-          }),
-        );
+          });
       }
     },
 
@@ -6509,23 +6858,14 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
             return rolledBack ? { ...project, worktrees } : project;
           }),
         }));
-        const copy = pinFailureCopy(
-          'worktree',
-          pinned,
-          worktreeNameIn(previousProjects, projectId, worktreeId),
-        );
-        useGitHubStore.getState().addToast(
-          copy.message,
-          'error',
-          undefined,
-          sidebarFailureMeta({
-            title: copy.title,
-            caught: error,
-            retry: () => get().setWorktreePinned(projectId, worktreeId, pinned),
-            projectId,
-            worktreeId,
-          }),
-        );
+        useGitHubStore
+          .getState()
+          .addToast(
+            pinned ? 'Failed to pin' : 'Failed to unpin',
+            'error',
+            undefined,
+            { caught: error, projectId, worktreeId },
+          );
       }
     },
 
@@ -6580,21 +6920,14 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
             return next;
           }),
         }));
-        const copy = pinFailureCopy(
-          'project',
-          pinned,
-          previousProjects.find((project) => project.id === workspaceId)?.name,
-        );
-        useGitHubStore.getState().addToast(
-          copy.message,
-          'error',
-          undefined,
-          sidebarFailureMeta({
-            title: copy.title,
-            caught: error,
-            retry: () => get().setWorkspacePinned(workspaceId, pinned),
-          }),
-        );
+        useGitHubStore
+          .getState()
+          .addToast(
+            pinned ? 'Failed to pin' : 'Failed to unpin',
+            'error',
+            undefined,
+            { caught: error },
+          );
       }
     },
 
@@ -6644,53 +6977,11 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
             return next;
           }),
         }));
-        useGitHubStore.getState().addToast(
-          "Your change wasn't saved.",
-          'error',
-          undefined,
-          sidebarFailureMeta({
-            title: "Couldn't change the order",
+        useGitHubStore
+          .getState()
+          .addToast('Failed to change order', 'error', undefined, {
             caught: error,
-            retry: () => get().setWorkspaceItemSortMode(workspaceId, mode),
-          }),
-        );
-      }
-    },
-
-    setWorkspaceIssueTracker: async (
-      workspaceId,
-      issueTracker,
-    ): Promise<void> => {
-      const previous =
-        get().projects.find((project) => project.id === workspaceId)
-          ?.issueTracker ?? null;
-      if (isSameIssueTracker(previous, issueTracker)) return;
-      const show = (
-        shown: IssueTrackerConnection | null,
-        replacing: IssueTrackerConnection | null,
-      ): void =>
-        set((state) => ({
-          projects: state.projects.map((project) =>
-            project.id === workspaceId &&
-            isSameIssueTracker(project.issueTracker ?? null, replacing)
-              ? { ...project, issueTracker: shown ?? undefined }
-              : project,
-          ),
-        }));
-      show(issueTracker, previous);
-      try {
-        await withRevisionRefresh(
-          () =>
-            window.api.updateWorkspaceMetadata({
-              workspaceId,
-              issueTracker,
-              ...takeHeldWorkspaceRevision(get, set, workspaceId),
-            }),
-          () => get().loadProjects({ silent: true }),
-        );
-      } catch (error) {
-        show(previous, issueTracker);
-        throw error;
+          });
       }
     },
 
@@ -6748,41 +7039,25 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
               ? updatedProject.worktrees.map((worktree) => worktree.uuid)
               : undefined,
         });
+        // A background load may have read before this write and replaced the
+        // optimistic override while IPC was pending. Reconcile from main after
+        // acknowledgement, superseding older in-flight loads before returning.
         await get().loadProjects({ silent: true });
       } catch (error) {
         if (get().projects === nextProjects) {
           set({ projects: previousProjects });
         }
-        useGitHubStore.getState().addToast(
-          `${worktreeSubject(previousProjects, projectId, worktreeId)} is still in its old place.`,
-          'error',
-          undefined,
-          sidebarFailureMeta({
-            title: "Couldn't move the worktree",
+        useGitHubStore
+          .getState()
+          .addToast('Failed to update branch grouping', 'error', undefined, {
             caught: error,
-            retry: () =>
-              get().setWorktreeBranchGroupingOverride(
-                projectId,
-                worktreeId,
-                override,
-              ),
             projectId,
             worktreeId,
-          }),
-        );
+          });
       }
     },
 
     setWorktreeStatus: (projectId, worktreeId, status): void => {
-      const changes = get().projects.some(
-        (project) =>
-          project.id === projectId &&
-          project.type !== 'cowork' &&
-          project.worktrees.some(
-            (wt) => wt.uuid === worktreeId && wt.status !== status,
-          ),
-      );
-      if (!changes) return;
       set((state) => ({
         projects: state.projects.map((project) => {
           if (project.id !== projectId || project.type === 'cowork') {
@@ -6877,6 +7152,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
     subscribeToDiscoveryEvents: () => {
       return window.api.onWorktreeDiscoveryEvent(
         (event: WorktreeDiscoveryEvent) => {
+          // Per-tab discoveries (events with chatId) are handled by chatStore.
           if (event.chatId) {
             useChatStore.getState().handleTabDiscoveryEvent(event);
             return;
@@ -6885,12 +7161,14 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
           const key = createDiffStatsKey(event.projectId, event.worktreeId);
 
           if (event.discovery === null) {
+            // Loading state
             const next = new Set(get().discoveryLoading);
             next.add(key);
             set({ discoveryLoading: next });
             return;
           }
 
+          // Discovery complete — update the worktree and clear loading.
           const { discovery } = event;
           const nextLoading = new Set(get().discoveryLoading);
           nextLoading.delete(key);
@@ -6939,6 +7217,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
     },
 
     createWorkspace: async (name, privateMemory) => {
+      // Main creates and indexes the project in one commit (CAN-3799 D11).
       const result = await window.api.createWorkspace({
         name,
         ...(privateMemory ? { privateMemory: true } : {}),
@@ -7000,8 +7279,13 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
 
     addRepoToWorktree: async (workspaceId, worktreeId, repoId) => {
       await window.api.addRepoToWorktree({ workspaceId, worktreeId, repoId });
+      // Re-validate health immediately after changing repo membership so the
+      // sidebar does not wait for the next polling refresh.
       await get().retryWorktreeHealthCheck(workspaceId, worktreeId);
-      await get().refreshWorktreeDiffStatsFromRemote(workspaceId, worktreeId);
+      // Repo mismatch warnings are derived from repoBranches, which come from
+      // the diff stats payload. Wait for that snapshot to catch up so the
+      // add/remove dialog and row warning clear as soon as the action finishes.
+      await get().refreshDiffStats();
     },
 
     removeRepoFromWorktree: async (workspaceId, worktreeId, repoId) => {
@@ -7011,7 +7295,7 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         repoId,
       });
       await get().retryWorktreeHealthCheck(workspaceId, worktreeId);
-      await get().refreshWorktreeDiffStatsFromRemote(workspaceId, worktreeId);
+      await get().refreshDiffStats();
     },
 
     splitTemporaryWorkspaceWorktree: async (
@@ -7035,6 +7319,8 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       deselectIfSelectedWorktree(projectId, worktreeId);
       await stopRunningScripts(projectId, worktreeId);
       await stopRunningHooks(projectId, worktreeId);
+      // Flush any pending debounced chat persistence so the backend's chat
+      // partitioning sees the latest tab state (mirrors the combine flow).
       await useChatStore.getState().flushWorktreeTabs(projectId, worktreeId);
 
       const snapshot = await beginArchiveUiRemoval(
@@ -7050,6 +7336,11 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
       };
       pendingSplitCompletions.set(completionKey, pendingCompletion);
       try {
+        // Fast phase only: the backend validates, creates destination
+        // workspaces, migrates repo-owned chats/plans, and reserves the split
+        // worktrees as git-pending rows, then continues in the background.
+        // Warnings and the final outcome arrive on the split-complete event
+        // (`handleSplitTemporaryWorkspaceComplete`).
         const response = await window.api.splitTemporaryWorkspace({
           workspaceId: projectId,
           worktreeId,
@@ -7067,6 +7358,11 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
         }
 
         finalizeArchiveUiRemoval(snapshot, get);
+        // Optimistic landing: inject the reserved git-pending rows straight
+        // from the response so the caller can select the destination
+        // immediately, and reconcile with the authoritative sidebar reload in
+        // the background. Only when the navigation target's workspace is not
+        // in renderer state yet (freshly created) does the reload block.
         if (injectReservedSplitWorktrees(response, sourceWorktree, get, set)) {
           void get().loadProjects({ silent: true });
         } else {
@@ -7098,6 +7394,13 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
   };
 });
 
+// Keep the renderer workspace-id registry (`@/lib/cowork-registry`)
+// in sync with the projects store's `projects` state. `cowork.ts` reads
+// this registry instead of importing this store directly to avoid an
+// import cycle (this store imports `chatStore.ts`, which imports
+// `cowork.ts`). Re-registering on every `projects` state change (rather
+// than at each of the many `set({ projects: ... })` call sites) keeps this
+// a single, easy-to-audit wiring point.
 useProjectsStore.subscribe((state, previousState) => {
   if (state.projects === previousState.projects) {
     return;
@@ -7113,9 +7416,13 @@ useProjectsStore.subscribe((state, previousState) => {
       )
       .map((project) => project.id),
   });
+  // A worktree restored with its archived UUID returns under the same key:
+  // drop what the renderer cached for the archived incarnation.
   for (const returned of trackWorktreeIncarnations(state.projects)) {
     resetWorktreeIncarnationRendererState(returned);
   }
+  // Deleting a project through the discard path skips per-worktree cleanup, and
+  // nothing can send from its chats again to clear their Ollama failures.
   const retainedIds = new Set(state.projects.map((project) => project.id));
   for (const project of previousState.projects) {
     if (!retainedIds.has(project.id))

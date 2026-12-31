@@ -1,10 +1,18 @@
 import { create } from 'zustand';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 
+/**
+ * When the person last had each user workflow open on this device (BOTS-17
+ * D14), for the Library's "Changed by" note. A renderer-only record, like
+ * the other `canopy.*` keys: it is never synced, never sent to the cloud or
+ * a Remote Control peer, and no agent action reads or writes it.
+ */
 export const WORKFLOW_LAST_OPENED_STORAGE_KEY = 'canopy.workflows.lastOpenedAt';
 
+/** The most workflows kept; the ones opened longest ago go first. */
 export const WORKFLOW_LAST_OPENED_LIMIT = 500;
 
+/** Epoch milliseconds, by user workflow ID. */
 type LastOpened = Readonly<Record<string, number>>;
 
 function readLastOpened(): LastOpened {
@@ -19,6 +27,7 @@ function readLastOpened(): LastOpened {
     }
     return opened;
   } catch (error) {
+    // Storage unavailable or unreadable: no workflow has a baseline yet.
     reportClientAppError(error);
     return {};
   }
@@ -31,6 +40,7 @@ function writeLastOpened(opened: LastOpened): void {
       JSON.stringify(opened),
     );
   } catch (error) {
+    // Storage full or unavailable: the time still holds for this session.
     reportClientAppError(error);
   }
 }
@@ -47,6 +57,7 @@ function boundLastOpened(opened: Record<string, number>): LastOpened {
 
 interface WorkflowLastOpenedState {
   readonly openedAt: LastOpened;
+  /** Records that the person has the workflow open now. */
   readonly markOpened: (pipelineId: string) => void;
 }
 

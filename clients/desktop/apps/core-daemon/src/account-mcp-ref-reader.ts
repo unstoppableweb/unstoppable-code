@@ -2,6 +2,15 @@ import type { CanopyHandlerContext, RuntimeModule } from '@canopy/core-runtime';
 import { CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import type { AccountMcpConnection } from '@canopy/protocol/mcp-servers';
 
+/*
+ * CAN-10590: reads of the daemon's own `core.catalog.mcpAccount.list` (its
+ * 60 s per-account cache, the list main's `listAccountMcpConnectionsOnMain`
+ * reads) for daemon-internal consumers: catalog materialization, and the W5
+ * plugins and Cowork saves that resolve legacy `account:<connectionId>`
+ * refs. Every read names the account; the handler refuses any other.
+ */
+
+/** A full list row: one that carries its route and enabled tools. */
 export type DaemonAccountMcpListRow = AccountMcpConnection & {
   readonly routeId: string;
   readonly enabledTools: Exclude<
@@ -10,6 +19,10 @@ export type DaemonAccountMcpListRow = AccountMcpConnection & {
   >;
 };
 
+/**
+ * One full list read for `accountId` through the registered handler. Throws
+ * what the handler throws; a reply that isn't the full list is null.
+ */
 export async function readDaemonAccountMcpList(
   ops: RuntimeModule,
   authorityId: string,
@@ -17,6 +30,7 @@ export async function readDaemonAccountMcpList(
   options: {
     readonly signal: AbortSignal;
     readonly fresh?: boolean;
+    /** Names the consumer in the call's caller and request id. */
     readonly consumer: string;
   },
 ): Promise<DaemonAccountMcpListRow[] | null> {
@@ -50,8 +64,15 @@ export async function readDaemonAccountMcpList(
   );
 }
 
+/** As main's selection loaders wait (`ACCOUNT_MCP_REF_LOADER_WAIT`). */
 export const DAEMON_ACCOUNT_MCP_REF_WAIT_MS = 1_000;
 
+/**
+ * The account's list for resolving legacy refs, or null: no account named,
+ * any refusal or failure (another account, signed out, no cloud), a malformed
+ * reply, or no answer within `waitMs`. A late read still fills the cache for
+ * the next call. Never throws.
+ */
 export function createDaemonAccountMcpRefListReader(
   ops: RuntimeModule,
   authorityId: string,

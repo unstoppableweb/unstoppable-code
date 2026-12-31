@@ -15,6 +15,8 @@ class DesktopCursorWorkerRuntime implements CursorWorkerRuntime {
     host.workerContext.assertAgentWorkerContext(
       'CursorWorkerRuntime.providerFor',
     );
+    // Defer the ACP SDK and Cursor process/hook runtime until Cursor is used.
+    // The packaged Electron main smoke exercises this lazy resolution path.
     const { CursorProvider } = await host.session.loadCursorProviderClass();
     return new CursorProvider();
   }
@@ -26,6 +28,10 @@ export function getCursorWorkerRuntime(): CursorWorkerRuntime {
   return runtime;
 }
 
+/**
+ * The spawner and owner for a Cursor child started by the current worker run.
+ * Throws AgentOutsideWorkerError outside a turn or subagent run.
+ */
 export function cursorProcessForWorkerRun(
   entry: string,
 ): CursorProviderProcess {

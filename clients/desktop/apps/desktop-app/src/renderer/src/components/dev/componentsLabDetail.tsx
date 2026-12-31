@@ -68,6 +68,10 @@ const MENU_WITH_DISABLED: readonly DetailMoreMenuItem[] = [
   },
 ];
 
+/**
+ * A detail page's header and its ⋯ More menu. Open a menu to see its rows;
+ * hover and focus on the trigger are real pointer and keyboard states.
+ */
 export function DetailHeaderSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

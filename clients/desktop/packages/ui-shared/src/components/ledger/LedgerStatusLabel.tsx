@@ -7,6 +7,7 @@ import {
 } from '../../lib/ledger-display';
 import { OPERATIONAL_STATUS_COLORS } from '../../lib/operational-status-colors';
 
+/** The run-state inks the rest of the app uses, so each has a theme token. */
 const TONE_CLASS_NAMES: Readonly<Record<LedgerStatusTone, string>> = {
   quiet: 'fg-tertiary',
   active: OPERATIONAL_STATUS_COLORS.active.foreground,
@@ -21,6 +22,11 @@ export interface LedgerStatusLabelProps {
   'data-testid'?: string;
 }
 
+/**
+ * An entry's status as text ("In progress"), inked by its meaning, where it
+ * reads as a value: among an entry's details and in a form. Rows show
+ * `LedgerStatusPill` instead. The color is never the only signal.
+ */
 export function LedgerStatusLabel({
   status,
   'data-testid': testId,

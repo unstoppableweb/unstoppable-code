@@ -110,6 +110,7 @@ const LazyPipelineRunCostView = lazy(() =>
 );
 
 export interface PipelineExecutionDetailHeaderContext {
+  /** Display title of the execution currently shown (breadcrumb top). */
   title: string;
   activeExecutionId: string;
   state?: ExecutionState;
@@ -117,28 +118,90 @@ export interface PipelineExecutionDetailHeaderContext {
 }
 
 export interface PipelineExecutionDetailProps {
+  /** The bound root execution. Drilling into children changes the view only. */
   executionId: string;
+  /**
+   * Owner the phase 02 detail lease is held under. `undefined` captures the
+   * worktree selected at mount (legacy modal behavior); `null` is ownerless.
+   * Panel hosts pass their layout owner.
+   */
   owner?: PipelineDetailOwner | null;
+  /**
+   * Visibility gate: holds the detail lease and step log interests only
+   * while true. Defaults to true. A hidden panel passes false.
+   */
   detailEnabled?: boolean;
+  /** Initial breadcrumb stack and job selection (uncontrolled). */
   initialTarget?: PipelineExecutionDetailTarget;
+  /**
+   * Explicit target applied whenever its `nonce` changes, including on an
+   * already-mounted instance. Takes precedence over `initialTarget` at mount.
+   */
   revealTarget?: PipelineExecutionDetailRevealTarget;
+  /** Controlled breadcrumb stack; pair with `onViewStackChange`. */
   viewStack?: readonly BreadcrumbEntry[];
   onViewStackChange?: (viewStack: BreadcrumbEntry[]) => void;
+  /** Controlled job/variant selection (`null` is Summary). */
   selection?: PipelineDetailsSelection;
   onSelectionChange?: (selection: PipelineDetailsSelection) => void;
+  /** Controlled job status filter. */
   statusFilter?: JobStatus | 'all';
   onStatusFilterChange?: (statusFilter: JobStatus | 'all') => void;
+  /**
+   * Prefix for instance-scoped DOM ids (pause input fields). Defaults to a
+   * per-instance React id, so several open details never share an id.
+   */
   idScope?: string;
+  /**
+   * Read-only archived source. State, reports, and logs are read through the
+   * archive transport; live-only controls (actions, matrix retry/cancel,
+   * pause/resume, advisor, watchers, worker jumps) are hidden.
+   */
   archivedSource?: ArchivedPipelineSource;
+  /**
+   * Execution-action controller. Hosts that close on navigation (the modal)
+   * pass one that outlives them so its dialogs survive the close. Without
+   * it, the detail owns a controller and renders its dialogs itself.
+   */
   actions?: PipelineExecutionActions;
+  /** Opens a worker. Defaults to the Workers page. Never closes the view. */
   onOpenWorker?: (workerId: string) => void;
+  /** Opens the pipeline definition. Defaults to the editor. Never closes. */
   onOpenDefinition?: (link: PipelineEditDeepLink) => void;
+  /**
+   * Reports that an action took the user to another surface. Covering hosts
+   * may close here; panels ignore it.
+   */
   onNavigatedAway?: (destination: PipelineDetailDestination) => void;
+  /**
+   * Show the run's report in place. View Report then selects the active
+   * run's Summary (a drilled-in child keeps its own), scrolls the report
+   * region into view and focuses it, instead of opening the report dialog or
+   * reporting a navigation. The job list's collapsed state is left alone.
+   * Panels opt in; the compatibility modal keeps the dialog.
+   */
   viewReportInline?: boolean;
+  /**
+   * Current-UI slice key to report this detail under. Omit to report
+   * nothing (inline children, archived views).
+   */
   uiStateKey?: string;
+  /**
+   * Host metadata added to the reported current-UI slice (a panel's owner,
+   * panel id, and focus). Pass a referentially stable (memoized) object.
+   */
   uiStateMetadata?: Readonly<Record<string, AppAdvisorJson>>;
+  /** Rendered above the body with the active execution's title. */
   renderHeader?: (context: PipelineExecutionDetailHeaderContext) => ReactNode;
+  /**
+   * A panel's collapsible job list: a toolbar toggle plus a rail that
+   * collapses to a hover/focus preview. Omit for the static rail.
+   */
   navigation?: PipelineDetailNavigation;
+  /**
+   * Replaces the default message when the run's snapshot could not be read
+   * (a missing or removed run), so a host can offer recovery.
+   */
   renderLoadFailed?: () => ReactNode;
   className?: string;
 }
@@ -162,6 +225,11 @@ function selectionForTarget(
     : { jobId: target.jobId };
 }
 
+/**
+ * Controlled-or-uncontrolled state. A defined `value` is controlled and
+ * changes are reported through `onChange`; otherwise the state is local and
+ * `onChange` is still notified.
+ */
 function useControllableState<T>(
   value: T | undefined,
   onChange: ((next: T) => void) | undefined,
@@ -189,8 +257,10 @@ function useControllableState<T>(
 
 const EMPTY_STACK: readonly BreadcrumbEntry[] = [];
 
+/** How long an inline report reveal keeps the report pinned to the top. */
 const REPORT_PIN_SETTLE_MS = 1_000;
 
+/** Input that ends a report pin: the user has taken over the scroll. */
 const REPORT_PIN_CANCEL_EVENTS = [
   'wheel',
   'touchstart',
@@ -198,6 +268,18 @@ const REPORT_PIN_CANCEL_EVENTS = [
   'keydown',
 ] as const;
 
+/**
+ * Keeps an inline report revealed at the top of its scroll `body` while the
+ * content above it is still laying out. The reveal scrolls to the region's
+ * position at that moment, but the Summary above the report (the flow graph
+ * sizes itself from a measurement) can grow afterwards and push the report
+ * back down. For a short settle window, each change in the body's content
+ * height re-issues an instant scroll when the report has moved off the top.
+ * The pin ends early, never fighting the user, on wheel, touch, pointer or
+ * key input, and the returned cleanup ends it on unmount or a new request.
+ * Uses the region's own window so a pop-out works; does nothing where that
+ * window has no `ResizeObserver`.
+ */
 function keepReportPinned(
   region: HTMLElement,
   body: HTMLElement | null,
@@ -210,6 +292,8 @@ function keepReportPinned(
   ) {
     return (): void => undefined;
   }
+  // The body's direct child that holds the report: its height covers
+  // everything above and below the region.
   let content: HTMLElement = region;
   while (content.parentElement !== null && content.parentElement !== body) {
     content = content.parentElement;
@@ -248,8 +332,15 @@ function keepReportPinned(
   return end;
 }
 
+/** Trailing delay before a scroll offset is written to the session. */
 const SCROLL_RETAIN_DELAY_MS = 150;
 
+/**
+ * Keeps the body's scroll offset in the host session (best effort) and
+ * restores it when the body appears: on mount once the run is loaded, and
+ * again when a hidden panel is revealed (its layout effects re-run). Without
+ * a session it does nothing.
+ */
 function useRetainedBodyScroll(
   bodyRef: RefObject<HTMLDivElement | null>,
   ready: boolean,
@@ -277,6 +368,8 @@ function useRetainedBodyScroll(
     const top = session.read().scrollTop;
     const body = bodyRef.current;
     if (top !== undefined && body !== null) body.scrollTop = top;
+    // Hidden or unmounted: keep the last offset seen, never a value read
+    // from a body that is already hidden.
     return flush;
   }, [bodyRef, flush, ready, session]);
 
@@ -289,6 +382,15 @@ function useRetainedBodyScroll(
   }, [bodyRef, flush, session]);
 }
 
+/**
+ * The full pipeline execution detail: breadcrumbs and rerun lineage, the
+ * live action bar, the job navigation, and the Summary or job view with
+ * matrix variants, attempts, nested runs, logs, reports, pause input, and
+ * the advisor. It carries no window chrome, focus trapping, or document-wide
+ * key handling, so the modal, the archived viewer, and pipeline panels can
+ * all host it. Navigation callbacks only navigate; closing is the host's
+ * decision.
+ */
 export function PipelineExecutionDetail({
   executionId,
   owner,
@@ -378,6 +480,8 @@ export function PipelineExecutionDetail({
     [writeSession],
   );
 
+  // Apply an explicit target to this mounted instance whenever its nonce
+  // changes; the target present at mount is already the initial view.
   const revealRef = useRef(revealTarget);
   revealRef.current = revealTarget;
   const appliedRevealNonceRef = useRef(revealTarget?.nonce);
@@ -394,6 +498,7 @@ export function PipelineExecutionDetail({
     appliedRevealNonceRef.current = revealNonce;
     updateViewStack(() => target.viewStack ?? EMPTY_STACK);
     updateSelectedJob(() => selectionForTarget(target));
+    // The explicit target must be visible, whatever filter was active.
     updateStatusFilter(() => 'all');
     setExpandedChildSteps(new Set());
   }, [
@@ -436,6 +541,8 @@ export function PipelineExecutionDetail({
   });
   const handleAdvisorEvent = usePipelineRunsStore((s) => s.handleAdvisorEvent);
 
+  // Live watchers for the run shown. The bridge is ref-counted and only
+  // retained for live runs.
   const pipelineWatchers = usePipelineExecutionWatchers(
     archived
       ? null
@@ -477,6 +584,8 @@ export function PipelineExecutionDetail({
     [onNavigatedAway, onOpenDefinition],
   );
 
+  // Selecting a matrix variant keeps the logical job selected and narrows the
+  // detail view; `undefined` shows the group summary.
   const selectMatrixVariant = useCallback(
     (variantJobId: string | undefined): void => {
       updateSelectedJob((current) =>
@@ -493,6 +602,9 @@ export function PipelineExecutionDetail({
     },
     [updateSelectedJob],
   );
+  // View Report, shown in place: go to the active run's Summary, then (once
+  // its report region is mounted) bring the report into view. Each request
+  // bumps the nonce so a repeat click reveals the report again.
   const reportRegionRef = useRef<HTMLDivElement | null>(null);
   const [reportRevealRequest, setReportRevealRequest] = useState(0);
   const appliedReportRevealRef = useRef(0);
@@ -501,6 +613,8 @@ export function PipelineExecutionDetail({
     setReportRevealRequest((current) => current + 1);
   }, [updateSelectedJob]);
   const navController = navigation?.controller;
+  // A selection from the job list also closes its preview (the list stays
+  // collapsed) and moves focus out of it.
   const selectFromNav = useCallback(
     (target: PipelineDetailsSelection): void => {
       selectJob(target);
@@ -525,6 +639,8 @@ export function PipelineExecutionDetail({
           }
           const shownState =
             costExecutionId === activeExecutionId ? state : rootExecutionState;
+          // A plain job is listed as its own single group; only a matrix
+          // variant is selected under its group.
           const variantGroup = Object.entries(
             shownState?.job_groups ?? {},
           ).find(
@@ -574,6 +690,7 @@ export function PipelineExecutionDetail({
     () => Object.keys(state?.pipeline_snapshot.jobs ?? {}),
     [state],
   );
+  // The code review presets' posting job names where the review landed.
   const githubReview = useMemo(
     () =>
       state
@@ -583,7 +700,10 @@ export function PipelineExecutionDetail({
         : null,
     [jobOrder, state],
   );
+  // "Link GitHub" beside a not-linked badge, only while the viewer (who ran
+  // this local review) still needs to link for the run's owner and repository.
   const executionContext = state?.execution_context;
+  // Who the step billing line names (CAN-7256); unknown without a state.
   const ownerKind = state ? executionOwnerKind(executionContext) : undefined;
   const reviewApprovalInput = useMemo(
     () =>
@@ -602,6 +722,8 @@ export function PipelineExecutionDetail({
   const reviewNeedsLink =
     reviewApprovalReadiness !== null &&
     isReviewApprovalLinkState(reviewApprovalReadiness.state);
+  // Definition used: the snapshot the run started with, converted only while
+  // the entry is shown (the conversion dumps the canonical YAML).
   const definitionSelected = isPipelineDetailsDefinitionSelection(selectedJob);
   const pipelineSnapshot = state?.pipeline_snapshot;
   const definitionUsed = useMemo(
@@ -645,6 +767,7 @@ export function PipelineExecutionDetail({
 
   const navigateToBreadcrumb = useCallback(
     (index: number): void => {
+      // index -1 = root, 0 = first child, etc.
       updateViewStack((prev) =>
         index < 0 ? EMPTY_STACK : prev.slice(0, index + 1),
       );
@@ -653,6 +776,8 @@ export function PipelineExecutionDetail({
     [setExpandedChildSteps, updateViewStack],
   );
 
+  // Drill into a child pipeline: push it onto the breadcrumb stack so the
+  // detail re-focuses on the child run (its own Summary).
   const drillIntoChild = useCallback(
     (childExecutionId: string, label: string): void => {
       updateViewStack((prev) => [
@@ -708,6 +833,7 @@ export function PipelineExecutionDetail({
       : title;
 
   const handleBodyScroll = useRetainedBodyScroll(bodyRef, state !== undefined);
+  // CAN-10162 R5: a run that failed only on a Bot's mode.
   const runBotModeBlock =
     state === undefined ? undefined : executionBotModeBlock(state);
   const renderNav = (nav: JSX.Element): ReactNode =>
@@ -719,6 +845,11 @@ export function PipelineExecutionDetail({
       </PipelineCollapsibleNav>
     );
 
+  // Runs after the commit that selected Summary: the report region is
+  // mounted by then. A request that did not land on Summary (a host that
+  // declined the selection) or has no region is dropped, never deferred, so
+  // it cannot scroll later for an unrelated navigation. The cleanup ends the
+  // settle-window pin on unmount, a new request or a new selection.
   useEffect((): (() => void) | undefined => {
     if (reportRevealRequest === appliedReportRevealRef.current)
       return undefined;
@@ -733,6 +864,8 @@ export function PipelineExecutionDetail({
       block: 'start',
       behavior: reduceMotion ? 'auto' : 'smooth',
     });
+    // Keyboard users continue from the report; the scroll is already under
+    // way, so focusing must not jump it.
     region.focus({ preventScroll: true });
     return keepReportPinned(region, bodyRef.current);
   }, [reportRevealRequest, visibleSelection]);
@@ -748,6 +881,7 @@ export function PipelineExecutionDetail({
 
   return (
     <div
+      // Dialogs the detail's own controller opens use this document.
       ref={actionsProp === undefined ? ownActions.dialogAnchorRef : undefined}
       className={className ?? 'flex min-h-0 min-w-0 flex-1 flex-col'}
       data-testid="pipeline-execution-detail"
@@ -831,7 +965,11 @@ export function PipelineExecutionDetail({
             status={state.status}
             pausedAt={state.paused_at}
           />
-          <div className="relative isolate flex min-h-0 min-w-0 flex-1 flex-row overflow-hidden">
+          <div
+            // `relative isolate`: the job-list preview overlays the body
+            // within this row only, never the panel's tab bar or a sibling.
+            className="relative isolate flex min-h-0 min-w-0 flex-1 flex-row overflow-hidden"
+          >
             {renderNav(
               <PipelineDetailsNav
                 id={navigation === undefined ? undefined : navId}
@@ -852,6 +990,7 @@ export function PipelineExecutionDetail({
                 onSelect={selectFromNav}
                 onStatusFilter={(s): void => {
                   updateStatusFilter(() => s);
+                  // A matrix group survives a filter when one variant matches.
                   if (
                     selectedJobTarget !== null &&
                     s !== 'all' &&
@@ -870,6 +1009,8 @@ export function PipelineExecutionDetail({
             )}
             <div
               ref={setBodyElement}
+              // Focus target after a keyboard selection from the job-list
+              // preview; not a tab stop.
               tabIndex={navigation === undefined ? undefined : -1}
               onScroll={handleBodyScroll}
               className="min-w-0 flex-1 overflow-y-auto focus:outline-none"
@@ -880,6 +1021,8 @@ export function PipelineExecutionDetail({
                   <>
                     {pauseResumeContent}
                     {runBotModeBlock !== undefined && (
+                      // CAN-10162 R5: a run a Bot's mode stopped waits on the
+                      // person; its step keeps the gate's own text.
                       <DesktopBotModeBlockNotice
                         block={runBotModeBlock}
                         workflowName={state.pipeline_snapshot.name}
@@ -948,6 +1091,8 @@ export function PipelineExecutionDetail({
                       reportSlot={
                         <WorkflowReportRegion
                           ref={reportRegionRef}
+                          // Focus target for an inline View Report; not a
+                          // tab stop.
                           tabIndex={-1}
                           role="region"
                           aria-label="Report"
@@ -984,6 +1129,9 @@ export function PipelineExecutionDetail({
                   ) : null
                 ) : (
                   <>
+                    {/* Pause/resume stays reachable here so a paused run can
+                        be resumed while a job is selected. Run-level metadata,
+                        advisor, and error live on the Summary view only. */}
                     {pauseResumeContent}
                     <PipelineJobView
                       state={state}

@@ -10,6 +10,7 @@ import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import { KeyedOutcomes } from './keyed-outcomes';
 
+/** The two lists an update replaces. */
 export interface TerminalSettingsValue {
   readonly disabledProfileIds: readonly CoreTerminalProfileId[];
   readonly presets: readonly CoreTerminalPreset[];
@@ -19,8 +20,22 @@ export type TerminalSettingsReplaceOutcome =
   | { readonly outcome: 'replaced'; readonly settings: CoreTerminalSettings }
   | { readonly outcome: 'conflict'; readonly settings: CoreTerminalSettings };
 
+/** Where a host keeps its one terminal settings record. */
 export interface TerminalSettingsStore {
+  /** The committed settings. Throws `TerminalSettingsUnavailableError` when unreadable. */
   read(): Promise<CoreTerminalSettings>;
+  /**
+   * Replaces both lists when the committed revision equals
+   * `expectedRevision`, atomically with every other writer of the record.
+   * Throws `TerminalPresetIconMissingError` for an artifact it cannot
+   * resolve, `TerminalSettingsUnavailableError` when the record cannot be
+   * written, `TerminalSettingsOutcomeUnknownError` when the write's outcome
+   * is unknown. Nothing is written when it throws before the save.
+   *
+   * `presetImages` maps artifact ids to data URLs for new images the caller
+   * introduces; a store that stages images in-process (AsyncLocalStorage) may
+   * ignore it.
+   */
   replace(
     expectedRevision: number,
     next: TerminalSettingsValue,
@@ -212,6 +227,8 @@ export function createCoreTerminalSettingsHandlers(
                     },
                   });
                 }
+                // Keep image payloads out of KeyedOutcomes so repeated saves do
+                // not retain up to 256 snapshots in memory (CAN-9905).
                 const { presetImages: resultImages, ...rest } =
                   outcome.settings;
                 if (inFlight) inFlight.images = resultImages;
@@ -291,7 +308,9 @@ export function createCoreTerminalSettingsHandlers(
             }
             return { ...cached.settings, presetImages: resolved };
           }
-        } catch {}
+        } catch {
+          // Replay still returns the committed metadata; callers fall back to a read.
+        }
         return cached.settings;
       },
     },

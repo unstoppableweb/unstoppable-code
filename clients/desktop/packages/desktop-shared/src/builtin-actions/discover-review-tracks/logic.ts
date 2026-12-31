@@ -107,6 +107,7 @@ function readOptions(
   };
 }
 
+/** Strict by design: the general skill parser tolerates invalid YAML. */
 export function parseReviewTrack(
   content: string,
   file: string,

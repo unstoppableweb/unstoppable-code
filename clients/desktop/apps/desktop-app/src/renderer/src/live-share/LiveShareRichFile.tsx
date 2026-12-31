@@ -12,8 +12,17 @@ import {
 } from '@canopy/ui-shared/components';
 import { useDesktopRichDocumentRenderer } from '@/lib/file-viewer/desktop-rich-document';
 
+/*
+ * A shared PDF, Word, Excel or PowerPoint file, or a video, as the owner's
+ * computer serves it in ranges (CAN-10565, part 2). Main gives this view a
+ * URL for the file; a document is fetched whole from it, up to 25 MiB, and
+ * a video streams and seeks from it, up to 100 MiB. Rendered by the shared
+ * document view, with desktop's own renderers.
+ */
+
 type MediaState =
   | { readonly status: 'opening' }
+  /** `tooLarge`: a video past its limit, which the player can't say. */
   | {
       readonly status: 'open';
       readonly url: string;
@@ -32,15 +41,19 @@ export function LiveShareRichFile({
   readonly fileRootId: string;
   readonly relativePath: string;
   readonly kind: LiveShareRangeFileKind;
+  /** Bumped when the owner saves the file: a document reads it again. */
   readonly revision: number;
 }): JSX.Element {
   const [media, setMedia] = useState<MediaState>({ status: 'opening' });
   const renderRichDocument = useDesktopRichDocumentRenderer();
+  // A video keeps playing across saves; the stream fails on its own if the
+  // file changed under it.
   const reopenKey = kind === 'video' ? 0 : revision;
 
   useEffect(() => {
     let active = true;
     let opened: string | null = null;
+    // An open document stays on screen while its saved version opens.
     setMedia((current) =>
       current.status === 'open' ? current : { status: 'opening' },
     );
@@ -64,6 +77,8 @@ export function LiveShareRichFile({
           void close(grantId, url);
           return;
         }
+        // A video is probed first: one byte, so a file past its limit shows
+        // the too-large card rather than the player's own error.
         if (kind !== 'video') {
           setMedia({ status: 'open', url, tooLarge: false });
           return;

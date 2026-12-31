@@ -1,11 +1,48 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
+/**
+ * Moving the renderer's origin-keyed storage between `file://` and the
+ * renderer scheme (`app-renderer://bundle`).
+ *
+ * Chromium keys `localStorage` by origin, so the same renderer code sees a
+ * different, empty store after the origin changes. Before either window
+ * loads on a new origin, main copies the last-used origin's storage onto
+ * it through a trusted host adapter (see `origin-storage-bridge.ts`); page
+ * script cannot read another origin.
+ *
+ * Rules, all per installation (the record sits beside Chromium's own
+ * storage in Electron's `sessionData`):
+ *
+ * - The record names the origin whose storage is authoritative
+ *   (`lastUsedOrigin`, `file` when absent). It changes only after a copy
+ *   completed, read back identically and was flushed to disk.
+ * - A copy replaces the target origin with the source snapshot, so values
+ *   changed or deleted on the source carry over and a repeated or
+ *   interrupted copy converges. The source is never modified.
+ * - A merge (after a degraded launch, see {@link fallBackToFileOrigin})
+ *   writes only the keys that differ and never clears the target, so a merge
+ *   that stops partway leaves every other key as it was.
+ * - While `file://` holds a degraded launch's writes, no launch loads the
+ *   scheme until they are merged into it.
+ * - An empty source never clears the target: it more likely means storage
+ *   could not be read than that every key was deleted.
+ * - A copy in flight is recorded first (`pendingMigration`); a launch never
+ *   loads an origin whose copy did not complete.
+ * - A copy is bounded ({@link DEFAULT_MIGRATION_TIMEOUT_MS} in all): past
+ *   that the bridge is stopped and the copy counts as failed, so a stuck
+ *   copy cannot hold the first window.
+ * - `flushStorageData()` only requests the write; Electron offers no
+ *   completion signal. See the phase 17 risk entry in the performance
+ *   ledger for the crash window this leaves.
+ */
+
 export type RendererOrigin = 'file' | 'scheme';
 
 export type RendererOriginMigrationOutcome =
   | 'copied'
   | 'empty-source'
+  /** The scheme copy could not be read during a fallback; left in place. */
   | 'abandoned';
 
 export interface RendererOriginMigrationEntry {
@@ -23,8 +60,14 @@ export interface RendererOriginRecord {
     from: RendererOrigin;
     to: RendererOrigin;
     startedAt: string;
+    /**
+     * `file://`'s storage when a fallback continued on it after a failed
+     * copy back. The retry lays every key that launch changed over the
+     * scheme's copy instead of replacing what it wrote.
+     */
     mergeBase?: Array<[string, string]>;
   };
+  /** Oldest first, capped at {@link MAX_MIGRATION_HISTORY}. */
   migrations: RendererOriginMigrationEntry[];
   lastFallback?: { at: string; reason: string };
 }
@@ -36,9 +79,11 @@ export interface RendererOriginRecordStore {
 
 export interface OriginStorageSnapshot {
   localStorage: Array<[string, string]>;
+  /** Reported, never moved: the renderer keeps nothing in IndexedDB. */
   indexedDbNames: string[];
 }
 
+/** The keys to remove from an origin and the entries to set on it. */
 export interface OriginStorageChanges {
   set: Array<[string, string]>;
   remove: string[];
@@ -50,15 +95,26 @@ export interface OriginStorageBridge {
     origin: RendererOrigin,
     entries: ReadonlyArray<readonly [string, string]>,
   ): Promise<void>;
+  /**
+   * Removes and sets only the given keys; every other key stays. A write
+   * that throws puts back what it already changed.
+   */
   update(origin: RendererOrigin, changes: OriginStorageChanges): Promise<void>;
+  /** Ask Chromium to write buffered DOM storage to disk (not awaited by it). */
   flush(): Promise<void>;
+  /**
+   * Stop for good: close any open bridge page and refuse further work, so
+   * a copy that timed out cannot write afterwards.
+   */
   abort(): void;
 }
 
+/** The record's file name inside Electron's `sessionData` directory. */
 export const RENDERER_ORIGIN_RECORD_FILE = 'renderer-origin-state.json';
 
 const MAX_MIGRATION_HISTORY = 20;
 
+/** The most one copy (read, replace, read back) may take before it fails. */
 const DEFAULT_MIGRATION_TIMEOUT_MS = 10_000;
 
 function isOrigin(value: unknown): value is RendererOrigin {
@@ -78,6 +134,11 @@ function isStorageEntries(value: unknown): value is Array<[string, string]> {
   );
 }
 
+/**
+ * `theirs` with every key `ours` changed since `base` laid over it: a key
+ * `ours` set or changed takes its value, and a key `ours` deleted is
+ * deleted.
+ */
 function mergeOverBase(
   theirs: ReadonlyArray<readonly [string, string]>,
   ours: ReadonlyArray<readonly [string, string]>,
@@ -99,6 +160,7 @@ function mergeOverBase(
   return Array.from(merged);
 }
 
+/** The keys to set and remove that turn `current` into `next`. */
 function storageChanges(
   current: ReadonlyArray<readonly [string, string]>,
   next: ReadonlyArray<readonly [string, string]>,
@@ -138,6 +200,7 @@ function normalizeEntry(value: unknown): RendererOriginMigrationEntry | null {
   return { from, to, completedAt, outcome, keyCount };
 }
 
+/** A valid version 1 record, or null for anything else. */
 export function normalizeRendererOriginRecord(
   value: unknown,
 ): RendererOriginRecord | null {
@@ -179,6 +242,11 @@ export function normalizeRendererOriginRecord(
   return record;
 }
 
+/**
+ * The record as a JSON file. Reads treat a missing, unreadable or foreign
+ * file as absent; writes go through a temporary file and a rename so a
+ * crash never leaves a half-written record.
+ */
 export function createFileRendererOriginRecordStore(
   filePath: string,
 ): RendererOriginRecordStore {
@@ -207,6 +275,7 @@ function emptyRecord(): RendererOriginRecord {
   return { version: 1, lastUsedOrigin: 'file', migrations: [] };
 }
 
+/** The record without a copy in flight. */
 function withoutPending(record: RendererOriginRecord): RendererOriginRecord {
   return {
     version: 1,
@@ -237,6 +306,10 @@ function sameEntries(
   return right.every(([key, value]) => expected.get(key) === value);
 }
 
+/**
+ * `promise`, or a rejection once `timeoutMs` passes; `onTimeout` runs first
+ * so the work underneath can be stopped.
+ */
 function withDeadline<T>(
   promise: Promise<T>,
   timeoutMs: number,
@@ -260,6 +333,11 @@ function withDeadline<T>(
   });
 }
 
+/**
+ * Writes `merged` over an origin whose storage is `current`, changing only
+ * the keys that differ, and checks that it reads back. Returns how many keys
+ * it changed.
+ */
 async function writeMerged(
   bridge: OriginStorageBridge,
   origin: RendererOrigin,
@@ -277,6 +355,7 @@ async function writeMerged(
   return changed;
 }
 
+/** The merge base of a copy back that left a degraded launch's writes on file://. */
 function degradedFileWritesBase(
   record: RendererOriginRecord | null,
 ): Array<[string, string]> | undefined {
@@ -288,6 +367,11 @@ function degradedFileWritesBase(
     : undefined;
 }
 
+/**
+ * The source origin's storage could not be read, so nothing is known about
+ * it. Every other copy failure happens after the source was read, which
+ * means the source is intact and still authoritative.
+ */
 export class OriginStorageSourceReadError extends Error {
   readonly sourceError: unknown;
   constructor(sourceError: unknown) {
@@ -313,6 +397,10 @@ export interface MigrateOriginStorageResult {
   indexedDbNames: string[];
 }
 
+/**
+ * Copies `from`'s storage onto `to` and records completion. Rejects, with
+ * the record still naming `from` and the copy pending, on any failure.
+ */
 export async function migrateOriginStorage(
   options: MigrateOriginStorageOptions,
 ): Promise<MigrateOriginStorageResult> {
@@ -356,6 +444,8 @@ export async function migrateOriginStorage(
       }
       return 'copied';
     }
+    // A merging copy changes only the keys that differ, so one that stops
+    // partway leaves the degraded launch's writes in place.
     const current = (await bridge.read(to)).localStorage;
     await writeMerged(
       bridge,
@@ -371,6 +461,7 @@ export async function migrateOriginStorage(
       bridge.abort();
     });
   } catch (error) {
+    // A deadline that passed before the source was read is a failed read.
     if (!sourceRead && !(error instanceof OriginStorageSourceReadError)) {
       throw new OriginStorageSourceReadError(error);
     }
@@ -396,16 +487,28 @@ export async function migrateOriginStorage(
 
 export interface PrepareRendererLaunchOriginOptions {
   schemeEnabled: boolean;
+  /** The record read for this launch (null when absent). */
   record: RendererOriginRecord | null;
   store: RendererOriginRecordStore;
   createBridge: () => OriginStorageBridge;
+  /** Serves the scheme; called before anything loads or copies over it. */
   registerHandler: () => void;
   now: () => Date;
 }
 
 export interface RendererLaunchOriginDecision {
+  /** The origin both windows load from this launch. */
   origin: RendererOrigin;
+  /** Whether the scheme handler was registered (the origin may need it). */
+  needsHandler: boolean;
+  /** The scheme cannot be used this launch: the setting should turn off. */
   disableSetting: boolean;
+  /**
+   * The copy back to `file://` failed, so this launch stays on the scheme:
+   * the setting should turn back on to match, which also stops the next
+   * launch retrying until the user turns it off again. Not when `file://`
+   * holds a degraded launch's writes: then the launch runs on `file://`.
+   */
   reenableSetting: boolean;
   record: RendererOriginRecord | null;
   migration?: MigrateOriginStorageResult & {
@@ -415,6 +518,11 @@ export interface RendererLaunchOriginDecision {
   migrationError?: unknown;
 }
 
+/**
+ * Decides the origin for this launch and moves storage onto it when it
+ * changed since the last launch. With the setting off and no record (every
+ * install that never opted in) it returns at once, doing nothing.
+ */
 export async function prepareRendererLaunchOrigin(
   options: PrepareRendererLaunchOriginOptions,
 ): Promise<RendererLaunchOriginDecision> {
@@ -422,11 +530,14 @@ export async function prepareRendererLaunchOrigin(
   const target: RendererOrigin = options.schemeEnabled ? 'scheme' : 'file';
   const lastUsed: RendererOrigin = record?.lastUsedOrigin ?? 'file';
   const settled = {
+    needsHandler: false,
     disableSetting: false,
     reenableSetting: false,
   };
 
   if (target === 'file' && lastUsed === 'file') {
+    // A copy into the scheme that never finished is no longer wanted;
+    // file:// is still authoritative.
     return {
       ...settled,
       origin: 'file',
@@ -434,6 +545,7 @@ export async function prepareRendererLaunchOrigin(
     };
   }
 
+  // The scheme is the target or still holds the authoritative storage.
   try {
     options.registerHandler();
   } catch (error) {
@@ -446,6 +558,11 @@ export async function prepareRendererLaunchOrigin(
         migrationError: error,
       };
     }
+    // The scheme holds the data but cannot be served, so it cannot even be
+    // read. This launch must run on file://, so file:// becomes
+    // authoritative now: the scheme's copy is left untouched and recorded
+    // as abandoned, and no later launch copies it back over what the user
+    // writes on file:// from here on.
     return {
       ...settled,
       origin: 'file',
@@ -458,10 +575,13 @@ export async function prepareRendererLaunchOrigin(
   if (lastUsed === target) {
     const mergeBase = degradedFileWritesBase(record);
     if (record && mergeBase) {
+      // A degraded launch ran on file:// after a failed copy back, and the
+      // setting is back on: carry what it wrote there into the scheme.
       try {
         return {
           ...settled,
           origin: 'scheme',
+          needsHandler: true,
           record: await foldDegradedFileWrites({
             bridge: options.createBridge(),
             store,
@@ -471,18 +591,24 @@ export async function prepareRendererLaunchOrigin(
           }),
         };
       } catch (error) {
+        // The scheme must not load without those writes, so this launch runs
+        // on file:// again with the copy and its base still pending, and the
+        // setting turns off: the next launch completes the copy back.
         return {
           ...settled,
           origin: 'file',
+          needsHandler: true,
           disableSetting: true,
           record,
           migrationError: error,
         };
       }
     }
+    // A copy to the other origin that never finished is no longer wanted.
     return {
       ...settled,
       origin: target,
+      needsHandler: true,
       record: await withoutStalePending(record, store),
     };
   }
@@ -499,15 +625,22 @@ export async function prepareRendererLaunchOrigin(
     return {
       ...settled,
       origin: target,
+      needsHandler: true,
       record: migration.record,
       migration: { ...migration, from: lastUsed, to: target },
     };
   } catch (error) {
     const latest = (await store.read().catch(() => null)) ?? record;
     if (degradedFileWritesBase(latest)) {
+      // file:// holds a degraded launch's writes. Loading the scheme would
+      // hide them, and the next merge would lay them over newer writes
+      // there, so this launch runs on file:// again and the next one
+      // retries. A scheme that cannot even be read is abandoned instead, as
+      // a fallback does, so no launch keeps retrying it.
       return {
         ...settled,
         origin: 'file',
+        needsHandler: true,
         disableSetting: true,
         record:
           error instanceof OriginStorageSourceReadError
@@ -521,9 +654,14 @@ export async function prepareRendererLaunchOrigin(
         migrationError: error,
       };
     }
+    // Stay on the origin whose storage is still authoritative, and make the
+    // setting say so: off after a failed copy into the scheme, back on after
+    // a failed copy out of it. Either way the next launch does not retry
+    // until the user changes the setting.
     return {
       ...settled,
       origin: lastUsed,
+      needsHandler: true,
       disableSetting: target === 'scheme',
       reenableSetting: target === 'file',
       record: latest,
@@ -532,6 +670,12 @@ export async function prepareRendererLaunchOrigin(
   }
 }
 
+/**
+ * Lays every key `file://` changed since `mergeBase` over the scheme's
+ * storage and clears the pending copy. A degraded launch that ran on
+ * `file://` after a failed copy back wrote those keys. Only those keys are
+ * written, so a fold that stops partway leaves the scheme's other keys.
+ */
 async function foldDegradedFileWrites(options: {
   bridge: OriginStorageBridge;
   store: RendererOriginRecordStore;
@@ -569,6 +713,7 @@ async function foldDegradedFileWrites(options: {
   return next;
 }
 
+/** The record without a copy in flight, written back when it had one. */
 async function withoutStalePending(
   record: RendererOriginRecord | null,
   store: RendererOriginRecordStore,
@@ -579,6 +724,10 @@ async function withoutStalePending(
   return cleared;
 }
 
+/**
+ * Makes `file://` authoritative without copying the scheme's storage, which
+ * stays in place and is recorded as an abandoned copy.
+ */
 async function abandonSchemeStorage(
   record: RendererOriginRecord | null,
   store: RendererOriginRecordStore,
@@ -603,7 +752,11 @@ export interface FallBackToFileOriginOptions {
   record: RendererOriginRecord | null;
   store: RendererOriginRecordStore;
   bridge: OriginStorageBridge;
-  createBridge: () => OriginStorageBridge;
+  /**
+   * A fresh bridge for reading `file://` after a failed copy back: the copy's
+   * own bridge is stopped when its deadline passes.
+   */
+  createBridge?: () => OriginStorageBridge;
   reason: string;
   now: () => Date;
 }
@@ -611,8 +764,28 @@ export interface FallBackToFileOriginOptions {
 export interface FallBackToFileOriginResult {
   record: RendererOriginRecord;
   migrated: boolean;
+  /**
+   * The copy back failed after the scheme's storage was read: the scheme
+   * stays authoritative and the next launch retries the copy before it
+   * loads `file://`.
+   */
+  schemeRetained?: boolean;
+  error?: unknown;
 }
 
+/**
+ * The fail-safe after the scheme could not load: copy the scheme's storage
+ * back to `file://` when the scheme was authoritative, so this launch can
+ * continue there.
+ *
+ * - When the scheme cannot even be read, its storage is left in place and
+ *   recorded as abandoned, and `file://` becomes authoritative.
+ * - When the copy fails after the scheme was read, the scheme's storage is
+ *   intact, so it stays authoritative with the copy pending: this launch
+ *   continues on `file://`'s older state, recorded as the copy's merge base,
+ *   and the next launch completes the copy before it loads `file://`,
+ *   keeping every key this launch changed there.
+ */
 export async function fallBackToFileOrigin(
   options: FallBackToFileOriginOptions,
 ): Promise<FallBackToFileOriginResult> {
@@ -642,14 +815,17 @@ export async function fallBackToFileOrigin(
   } catch (error) {
     if (error instanceof OriginStorageSourceReadError) {
       const next = await abandonSchemeStorage(record, store, now, reason);
-      return { record: next, migrated: false };
+      return { record: next, migrated: false, error };
     }
+    // This launch continues on file://, so record what it starts from: the
+    // retry keeps every key it changes. Without a base, the retry replaces
+    // file:// as before.
     const previous = record.pendingMigration;
     const existingBase =
       previous?.from === 'scheme' && previous.to === 'file'
         ? previous.mergeBase
         : undefined;
-    const baseBridge = options.createBridge();
+    const baseBridge = options.createBridge?.() ?? options.bridge;
     const mergeBase =
       existingBase ??
       (await withDeadline(
@@ -674,6 +850,6 @@ export async function fallBackToFileOrigin(
       lastFallback,
     };
     await store.write(next).catch(() => undefined);
-    return { record: next, migrated: false };
+    return { record: next, migrated: false, schemeRetained: true, error };
   }
 }

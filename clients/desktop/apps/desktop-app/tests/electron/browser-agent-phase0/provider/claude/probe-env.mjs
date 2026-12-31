@@ -1,3 +1,6 @@
+// Provider environment for the Claude probe, built from scratch through the
+// production restricted-environment builder (packages/desktop-shared), then
+// checked against an explicit allowlist before any turn is sent.
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -13,6 +16,7 @@ import { NO_PROXY_VALUE } from './refusing-proxy.mjs';
 import * as environmentModule from '@canopy/desktop-shared/node/delegation/environment';
 import * as configPathsModule from '@canopy/execution-engine/pipelines/config-paths';
 
+/** Concrete Claude id from package.json claude-code.models (cursorModelId of the `sonnet` entry). */
 export const REQUESTED_MODEL = 'claude-sonnet-5-5';
 
 export const REQUIRED_TRAFFIC_FLAGS = Object.freeze([
@@ -22,6 +26,7 @@ export const REQUIRED_TRAFFIC_FLAGS = Object.freeze([
   'DISABLE_AUTOUPDATER',
 ]);
 
+/** Every name the provider process may receive (proxy names are validated separately). */
 export const ALLOWED_ENV_NAMES = Object.freeze(
   new Set([
     'HOME',
@@ -39,6 +44,10 @@ export const ALLOWED_ENV_NAMES = Object.freeze(
   ]),
 );
 
+/**
+ * Names only the follow-up arms may add on top of ALLOWED_ENV_NAMES. The
+ * first-run probe keeps its own list unchanged (it removes the memory flag).
+ */
 export const FOLLOWUP_EXTRA_ENV_NAMES = Object.freeze([
   'CLAUDE_CODE_DISABLE_AUTO_MEMORY',
   'CLAUDE_CODE_OAUTH_TOKEN',
@@ -47,6 +56,7 @@ export const FOLLOWUP_EXTRA_ENV_NAMES = Object.freeze([
   'ENABLE_CLAUDEAI_MCP_SERVERS',
 ]);
 
+/** Targeted controls (07 section 11 table) expressed as explicit environment values. */
 export const TARGETED_CONTROL_ENV = Object.freeze({
   CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
   CLAUDE_CODE_DISABLE_BUNDLED_SKILLS: '1',
@@ -54,8 +64,14 @@ export const TARGETED_CONTROL_ENV = Object.freeze({
   ENABLE_CLAUDEAI_MCP_SERVERS: 'false',
 });
 
+/** Variables that switch the CLI into the mode that skips OAuth/keychain credentials. */
 export const BARE_MODE_ENV_NAMES = Object.freeze(['CLAUDE_CODE_SIMPLE']);
 
+/**
+ * `api-key`: the first-run credential shape (placeholder key + loopback base URL).
+ * `oauth-init`: production-shaped synthetic OAuth: oauthToken ONLY, no base URL, no API key.
+ * `oauth-loopback`: synthetic OAuth + loopback base URL; a labelled NON-production transport delta.
+ */
 export const CREDENTIAL_MODES = Object.freeze([
   'api-key',
   'oauth-init',
@@ -73,7 +89,7 @@ const PROXY_NAMES = [
 
 export const PRODUCTION_BUILDER_SOURCE =
   'packages/desktop-shared/src/node/delegation/environment.ts buildDelegationClaudeEnvironment (Electron-free; ' +
-  'core-daemon launches delegated agents from apps/core-daemon/src/agent-delegated-children.ts, read as text only)';
+  'the production call site is the desktop main delegation route-runtime.ts, lines ~985-1010, read as text only)';
 
 function pick(namespace, name) {
   const direct = namespace?.[name];
@@ -82,6 +98,11 @@ function pick(namespace, name) {
   return typeof viaDefault === 'function' ? viaDefault : null;
 }
 
+/**
+ * The production environment builder and the centralized binary resolver,
+ * both from packages/desktop-shared (Electron-free). Static namespace imports;
+ * tsx exposes the TypeScript modules through `default` or as named exports.
+ */
 export async function loadProductionSeams() {
   const environment = environmentModule;
   const configPaths = configPathsModule;
@@ -100,6 +121,14 @@ export async function loadProductionSeams() {
   return { buildDelegationClaudeEnvironment, getBundledClaudeBinaryPath };
 }
 
+/**
+ * Provider environment for one variant.
+ *
+ * `CLAUDE_CODE_DISABLE_AUTO_MEMORY` is removed from the production builder's
+ * output on purpose: with it set, the memory fixture could never be live and
+ * the memory-absence result could not distinguish the SDK options from the
+ * env switch. The delta is recorded in the report.
+ */
 export function buildProviderEnvironment({
   seams,
   layout,
@@ -181,6 +210,7 @@ export function buildProviderEnvironment({
   };
 }
 
+/** checkProbeEnv `allow` predicates for one credential mode (placeholder values only). */
 export function allowForCredentialMode(credentialMode, { baseUrl } = {}) {
   const baseOk = (value) => value === baseUrl && isLoopbackUrl(value);
   if (credentialMode === 'oauth-init')
@@ -198,6 +228,10 @@ export function allowForCredentialMode(credentialMode, { baseUrl } = {}) {
   };
 }
 
+/**
+ * Canonical-state environment checks. Returns one entry per check; nothing is
+ * sent unless every entry is ok. Reports names, never credential values.
+ */
 export function verifyProviderEnvironment({
   env,
   envWithoutProxy,
@@ -351,6 +385,7 @@ export function verifyProviderEnvironment({
   return { ok: checks.every((check) => check.ok), checks };
 }
 
+/** Resolved binary must live under <repo>/.cache/bin and be named `claude`. */
 export function checkBinaryLocation(binaryPath, repoRoot = REPO_ROOT) {
   const resolved = path.resolve(binaryPath);
   const cacheBin = path.join(repoRoot, '.cache', 'bin');
@@ -359,6 +394,7 @@ export function checkBinaryLocation(binaryPath, repoRoot = REPO_ROOT) {
   return { ok, resolved, expectedUnder: cacheBin };
 }
 
+/** Extract the version from `claude --version` output (`2.1.284 (Claude Code)`). */
 export function parseClaudeVersion(output) {
   const match = /(\d+\.\d+\.\d+)/.exec(String(output));
   return match ? match[1] : null;
@@ -381,6 +417,7 @@ function defaultRunVersion(binary, env, cwd) {
   });
 }
 
+/** Pin verification: binary location + `--version` + installed SDK package version. */
 export async function verifyPins({
   binaryPath,
   env,
@@ -424,6 +461,7 @@ export async function verifyPins({
   };
 }
 
+/** Requested versus reported model; any difference is a silent fallback. */
 export function checkModelIdentity({
   requested,
   initModel,

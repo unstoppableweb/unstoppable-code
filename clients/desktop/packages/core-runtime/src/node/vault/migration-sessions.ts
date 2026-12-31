@@ -25,6 +25,16 @@ import {
   type MigrationSourcePort,
 } from './migration-ports';
 
+/*
+ * Single-use migration sessions (ADR 7; CAN-4504 F5 T1–T18). VA-6b composes
+ * this for qualification only; production migration remains disabled.
+ *
+ * issued -> pending -> completed | revoked | uncertain, or issued -> revoked.
+ * A session reaches at most one terminal state. Once release may have
+ * happened, failure is `uncertain` plus a fence on (slot key, generation),
+ * never `revoked` or a re-issue. Release context comes only from the record.
+ */
+
 export const MIGRATION_OPERATION = 'import';
 export const MIGRATION_PURPOSE = 'legacy-slot-import';
 
@@ -94,6 +104,7 @@ export type MigrationIssueResult =
   | { readonly issued: false; readonly reason: MigrationIssueRefusal };
 
 export interface MigrationPresentation {
+  /** The handle the frame arrived on, from the transport; never the payload. */
   readonly channel: object;
   readonly challenge: string;
   readonly operation: string;
@@ -105,7 +116,12 @@ export interface MigrationReleaseContext {
   readonly source: MigrationSourceIdentity;
   readonly generation: string;
   readonly operation: string;
+  /**
+   * One-shot latch: true at most once, while the session may still release.
+   * Call it synchronously at the release itself.
+   */
   mayRelease(): boolean;
+  /** Revalidate after an await; never grants a second release. */
   isCurrent(): boolean;
 }
 
@@ -116,6 +132,7 @@ export type MigrationSessionOutcome<T> =
 export type MigrationConsumeResult<T> =
   | {
       readonly accepted: true;
+      /** Resolves once the session is terminal; never rejects. */
       readonly outcome: Promise<MigrationSessionOutcome<T>>;
     }
   | { readonly accepted: false; readonly reason: MigrationPresentationRefusal };
@@ -126,6 +143,7 @@ export type MigrationDeclineReason =
   | 'unreadable'
   | 'outcome_unknown';
 
+/** What the record binds; the challenge stays private to the registry. */
 export interface MigrationSessionBinding {
   readonly sessionId: string;
   readonly channelId: string;
@@ -160,15 +178,20 @@ export interface MigrationSessionRegistryDeps {
 }
 
 export interface MigrationSessionRegistryOptions {
+  /** Supplied by the host; this package reads no platform. */
   readonly os: MigrationHostOs;
   readonly slots?: readonly MigrationSlotDefinition[];
+  /** How long an issued session may wait for its presentation. */
   readonly ttlMs?: number;
+  /** How long a pending session may wait to settle before `uncertain`. */
   readonly settleMs?: number;
+  /** Terminal records kept for `get`; live ones are bounded by slot count. */
   readonly maxRetainedSessions?: number;
 }
 
 export interface MigrationSessionRegistry {
   issue(channel: object, slot: string): MigrationIssueResult;
+  /** Non-consuming admission; cannot release, select or mint a receipt. */
   preflight(
     sessionId: string,
     presentation: MigrationPresentation,
@@ -183,12 +206,14 @@ export interface MigrationSessionRegistry {
         readonly accepted: false;
         readonly reason: MigrationPresentationRefusal;
       };
+  /** `initiate` runs synchronously inside `consume`; `isResult` checks its fulfilment. */
   consume<T>(
     sessionId: string,
     presentation: MigrationPresentation,
     initiate: (context: MigrationReleaseContext) => unknown,
     isResult: (value: unknown) => value is T,
   ): MigrationConsumeResult<T>;
+  /** Create-only import of `value`, zeroed once the import settles. */
   importSlot(
     sessionId: string,
     presentation: MigrationPresentation,
@@ -204,12 +229,16 @@ export interface MigrationSessionRegistry {
         readonly accepted: false;
         readonly reason: MigrationPresentationRefusal;
       };
+  /** Revokes an issued session; flags a pending one and blocks its release. */
   revoke(sessionId: string, reason: string): boolean;
+  /** As `revoke` for every live match; returns how many matched. */
   revokeWhere(
     match: (binding: MigrationSessionBinding) => boolean,
     reason: string,
   ): number;
+  /** R-6: revokes issued sessions and flags pending ones. */
   reportAmbiguity(reason: string): void;
+  /** Launcher exit: `revoked` before release, `uncertain` plus fence after. */
   endChannel(channel: object, reason: string): void;
   close(): void;
   get(sessionId: string): MigrationSessionSnapshot | null;
@@ -260,6 +289,7 @@ function slotCatalog(
   return byId;
 }
 
+/** Port reads fail closed: a throwing port reads as unavailable. */
 function read<T>(get: () => T): { readonly value: T } | null {
   try {
     return { value: get() };
@@ -302,6 +332,7 @@ function isLive(record: SessionRecord): boolean {
   return record.state === 'issued' || record.state === 'pending';
 }
 
+/** Helpers, not inline checks: narrowing would survive the port reads. */
 function notIssued(record: SessionRecord): MigrationPresentationRefusal | null {
   return record.state === 'issued' ? null : `not-issued:${record.state}`;
 }
@@ -330,9 +361,12 @@ export function createMigrationSessionRegistry(
   );
   const slots = slotCatalog(options.slots ?? MIGRATION_SLOTS_AT_PIN);
   const sessions = new Map<string, SessionRecord>();
+  /** Slots this process may have released, by source; survives pruning. */
   const claims = new Map<string, MigrationSourceIdentity>();
+  /** Backs the durable fence when its write fails. */
   const localFences = new Set<string>();
   let closed = false;
+  /** Bumped by issue, ambiguity, exit and close, for an in-flight issue. */
   let revision = 0;
 
   const fenceId = (key: string, generation: string): string =>
@@ -382,6 +416,7 @@ export function createMigrationSessionRegistry(
     notify?.({ state, reason });
   };
 
+  /** Expiry is checked on access, so a stale offer never holds its slot. */
   const expireIfDue = (record: SessionRecord): boolean => {
     if (record.state !== 'issued' || clock.now() < record.binding.expiresAt)
       return false;
@@ -389,6 +424,7 @@ export function createMigrationSessionRegistry(
     return true;
   };
 
+  /** Ends a session whose release may be in flight (exit, shutdown). */
   const abandon = (record: SessionRecord, reason: string): void => {
     if (record.state === 'issued') end(record, 'revoked', reason);
     else if (!record.released)
@@ -411,6 +447,11 @@ export function createMigrationSessionRegistry(
     return false;
   };
 
+  /**
+   * Issue, presentation and release each end with this read, then check only
+   * registry state: a re-entrant retire, exit, close or ambiguity from any port
+   * read, this one included, is seen before they commit.
+   */
   const channelFacts = (handle: object): MigrationChannelFacts | null =>
     read(() => admission.channel(handle))?.value ?? null;
 
@@ -446,6 +487,7 @@ export function createMigrationSessionRegistry(
         note(record, `release-blocked:${blocker}`);
         return false;
       }
+      // A port read above may have re-entered: ended, flagged or released.
       if (!releasable(record)) return false;
       record.released = true;
       claims.set(record.binding.slot, record.binding.source);
@@ -477,6 +519,7 @@ export function createMigrationSessionRegistry(
     if (progress === null) return 'source-unavailable';
     const durable =
       progress.value.state === 'not_started' ? null : progress.value.source;
+    // Either holder may disagree with the other; both must match `from`.
     for (const holder of [claims.get(slot), durable])
       if (holder && !sameMigrationSource(holder, from)) return 'second-source';
     for (const record of Array.from(sessions.values())) {
@@ -580,6 +623,7 @@ export function createMigrationSessionRegistry(
     return finalChannel === null ? null : `binding:channel:${finalChannel}`;
   };
 
+  /** Single use: any failed presentation revokes the issued session. */
   const admit = (
     sessionId: string,
     presentation: MigrationPresentation,
@@ -590,6 +634,7 @@ export function createMigrationSessionRegistry(
     if (before !== null) return before;
     if (expireIfDue(found)) return 'expired';
     const refusal = presentationRefusal(found, presentation);
+    // A port read above may have re-entered and ended the session.
     const after = notIssued(found);
     if (after !== null) return after;
     if (refusal === null) return found;
@@ -597,6 +642,7 @@ export function createMigrationSessionRegistry(
     return refusal;
   };
 
+  /** F5b r2 initiation: synchronous call, `then` read once, deadline armed first. */
   const initiate = <T>(
     session: SessionRecord,
     run: (context: MigrationReleaseContext) => unknown,
@@ -720,6 +766,8 @@ export function createMigrationSessionRegistry(
               generation: context.generation,
               value,
             };
+            // A null copy fails `isMigrationImportResult`, so the session is
+            // uncertain and fenced.
             return (async (): Promise<MigrationImportResult | null> => {
               try {
                 return readMigrationImportResult(
@@ -733,6 +781,8 @@ export function createMigrationSessionRegistry(
           isMigrationImportResult,
         );
       } finally {
+        // Initiation is synchronous, so the importer has the value by now or
+        // never will (refused, deadline unavailable, release blocked, throw).
         if (!handedOff) zero();
       }
     },
@@ -772,6 +822,8 @@ export function createMigrationSessionRegistry(
       return matched;
     },
     reportAmbiguity(reason): void {
+      // Pending sessions are flagged, not ended; an unreleased one also loses
+      // its release, since refusing ambiguity costs nothing before release.
       revision += 1;
       for (const found of Array.from(sessions.values()))
         revokeLive(found, reason);
@@ -805,6 +857,10 @@ export function createMigrationSessionRegistry(
   };
 }
 
+/**
+ * Subscribes to a thenable, reading `then` exactly once (Promises/A+
+ * 2.3.3.1) so a getter cannot change the classification between reads.
+ */
 function subscribe(
   returned: unknown,
   fulfilled: (value: unknown) => void,

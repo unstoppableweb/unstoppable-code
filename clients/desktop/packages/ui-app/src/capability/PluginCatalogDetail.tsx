@@ -61,11 +61,27 @@ export interface PluginCatalogDetailModel {
     RemoteControlPluginCatalogMemberSummary,
     'skills' | 'mcpServers' | 'commands' | 'agents'
   >;
+  /** New Customize: the tile's publisher line, in place of "By author". */
   publisher?: ReactNode;
+  /**
+   * New Customize: its contents by name, where a listing or an installed
+   * copy names them (`customizeCatalogContents`); the counts cover the rest.
+   */
   items?: readonly PluginContentsRow[];
+  /** New Customize: the README a light preview read before Add. */
   readme?: { body: string; truncated?: boolean };
 }
 
+/**
+ * Whether a plugin has not been added yet, the one answer the catalog summary,
+ * its preview and its checkout reader share. A curated or built-in plugin's
+ * content is on disk before anyone adds it, so the desktop projects it
+ * `installed`; its managed per-provider install status says whether a harness
+ * has it. Any other plugin, or one whose status is not reported, is not added
+ * exactly when its entry says `available`.
+ * New Customize's curated detail also recognizes the recorded harness installs
+ * that its All search reads.
+ */
 export function pluginNotAddedYet({
   state,
   plugin,
@@ -97,6 +113,11 @@ export function pluginNotAddedYet({
   return state === 'available';
 }
 
+/**
+ * Whether a plugin's page opens on this catalog summary. In New Customize
+ * every plugin not added yet does, so its light preview fills Works with and
+ * Contents before Add; otherwise only where the host prefers it.
+ */
 export function pluginOpensCatalogSummary({
   preferCatalogDetail,
   discovery,
@@ -111,25 +132,59 @@ export function pluginOpensCatalogSummary({
 
 export interface PluginCatalogDetailProps {
   entry: PluginCatalogDetailModel;
+  /** The same app from other catalogs, linked under the description. */
   alternatives?: readonly UnifiedEntryAlternative[];
   onOpenEntryId?: (entryId: string) => void;
   McpServerLogoComponent?: ComponentType<McpServerLogoProps>;
+  /** New Customize: the tile's logo, so page and tile wear the same mark. */
   logo?: ReactNode;
+  /**
+   * New Customize's shared layout, for a Customize plugin not added yet whose
+   * host supplies the tile's identity and Add. Other consumers (installed
+   * summaries, cloud catalog pages) keep the base layout.
+   */
   layout?: boolean;
+  /**
+   * New Customize: the Status row (a partial removal's notice, say), first
+   * among the facts.
+   */
   status?: ReactNode;
+  /** New Customize: the Works with table, as the tile's chips read it. */
   worksWith?: ReactNode;
+  /**
+   * New Customize: reads a Contents row's file (`PluginContentsRow.component`)
+   * from the marketplace checkout, as its `facet` (the version that lists
+   * it) says; without it those rows are plain text.
+   */
   readComponent?: PluginDetailReadComponent;
+  /**
+   * New Customize: where the light preview read stands. While it is out the
+   * Contents table loads, a failed read offers Try again, and an answered
+   * read with nothing in it says so; none of them claims the contents come
+   * only with Add.
+   */
   contentsRead?: CustomizeContentsRead;
+  /**
+   * Which copy of the plugin `readComponent` and the rows read: its
+   * marketplace, name and source. A member opened from one source closes
+   * when the source changes under the same page.
+   */
   sourceKey?: string;
 }
 
+/**
+ * The summary's primary action. Hosts place it last in the page's
+ * `DetailActionBar`, after Share, at the top right of the Back row.
+ */
 export function PluginCatalogAddButton({
   onAdd,
   busy = false,
   unavailableReason,
 }: {
   onAdd: () => void;
+  /** An Add in progress: "Adding…", disabled. */
   busy?: boolean;
+  /** Why it can't be added (the tile's reason); disabled with a tooltip. */
   unavailableReason?: string;
 }): JSX.Element {
   if (unavailableReason !== undefined)
@@ -158,17 +213,26 @@ export function PluginCatalogAddButton({
       onClick={onAdd}
       disabled={busy}
       dataTestId="plugin-catalog-detail-add"
+      // The detail closes on a document-level Escape; a focused Add must let
+      // that key through.
       stopKeyDownPropagation={false}
     />
   );
 }
 
+/**
+ * New Customize's catalog primary: the tile's own Add, built from its row
+ * action. A grouped row offers one Add per marketplace with an installable
+ * listing, as its tile does; otherwise it's the single Add, disabled with
+ * the tile's reason when nothing can be added.
+ */
 export function PluginCatalogAddAction({
   entry,
   onAdd,
   busy = false,
 }: {
   entry: UnifiedPluginEntry;
+  /** Adds the chosen listing (the row itself, or one provider's copy). */
   onAdd: (listing: UnifiedPluginEntry) => void;
   busy?: boolean;
 }): JSX.Element {
@@ -199,6 +263,10 @@ export function PluginCatalogAddAction({
   );
 }
 
+/**
+ * A grouped row's Add on a detail page: the primary Add, opening the tile's
+ * "Add from …" choices.
+ */
 function PluginCatalogAddChoices({
   name,
   choices,
@@ -249,6 +317,12 @@ function PluginCatalogAddChoices({
   );
 }
 
+/**
+ * What the named rows leave out: the kinds the listing counts that no copy
+ * names, which arrive with the plugin when it is added. While the read is out
+ * it may still name them; after a failed or partial read, Try again may too,
+ * so only the count is reported.
+ */
 function unnamedNote(
   entry: PluginCatalogDetailModel,
   read: CustomizeContentsRead['state'] | undefined,
@@ -258,6 +332,7 @@ function unnamedNote(
     (entry.items ?? []).filter((item) => item.type === type).length;
   const counted = (count: number, noun: string): string | null =>
     count > 0 ? `${count} ${noun}${count === 1 ? '' : 's'}` : null;
+  // Per kind: what the listing counts beyond the names it gave.
   const left = [
     counted(entry.components.skills - named('Skill'), 'skill'),
     counted(entry.components.mcpServers - named('MCP server'), 'MCP server'),
@@ -270,6 +345,7 @@ function unnamedNote(
     : `Also ${left.join(', ')}, named once it's added.`;
 }
 
+/** The kinds a listing counts, in the Contents table's order. */
 const CONTENT_KINDS: readonly {
   readonly key: keyof PluginCatalogDetailModel['components'];
   readonly label: string;
@@ -280,9 +356,11 @@ const CONTENT_KINDS: readonly {
   { key: 'mcpServers', label: 'MCP servers' },
 ];
 
+/** Said when the listing is all that is known and it counts nothing. */
 const LISTING_NAMES_NO_CONTENTS =
   "This plugin's listing doesn't name its contents.";
 
+/** The listing's count of each kind it names, one row per counted kind. */
 function ContentCountsTable({
   components,
   loading = false,
@@ -318,6 +396,7 @@ function ContentCountsTable({
   );
 }
 
+/** Pure marketplace plugin summary body; its actions are host chrome. */
 export function PluginCatalogDetail({
   entry,
   alternatives,
@@ -335,10 +414,14 @@ export function PluginCatalogDetail({
     readonly key: string;
     readonly name: string;
     readonly component: NonNullable<PluginContentsRow['component']>;
+    /** The source it was opened from; another source's reader can't read it. */
     readonly source: string;
   } | null>(null);
+  // A member opened from another source is closed, from this render on.
   const shown = viewing?.source === sourceKey ? viewing : null;
   const summary = useRef<HTMLDivElement>(null);
+  // The opened row's key and source, kept here: the list marks openers by
+  // place, and places move when the rows change while the file is open.
   const opener = useRef<{
     readonly source: string;
     readonly key: string;
@@ -357,6 +440,8 @@ export function PluginCatalogDetail({
     if (shown || opener.current === null) return;
     const opened = opener.current;
     opener.current = null;
+    // Another source's row with the same key is not the one that opened:
+    // focus falls back to the Contents tab or list.
     const { source, items } = current.current;
     focusPluginContentsOpener(
       summary.current,
@@ -386,6 +471,8 @@ export function PluginCatalogDetail({
     />
   );
   if (layout) {
+    // New Customize: the shared page; the category no longer shows in the
+    // header, and the shell's Add joins the title row.
     const otherVersions = alternatives?.filter(
       (alternative) => !alternative.marketplaceVariant,
     );
@@ -416,6 +503,8 @@ export function PluginCatalogDetail({
           : contentsRead.state === 'listing'
             ? LISTING_NAMES_NO_CONTENTS
             : undefined;
+    // A failed or partial read says so, with Try again, under whatever the
+    // listing and the read named; with nothing counted there is no table.
     const contentsUnavailable = contentsRead?.state === 'unavailable';
     const contentsIncomplete =
       contentsUnavailable || contentsRead?.state === 'partial';
@@ -447,6 +536,9 @@ export function PluginCatalogDetail({
             {unnamed && <p className="text-xs fg-tertiary">{unnamed}</p>}
           </>
         ) : (
+          /* Nothing named yet: the listing's counts, while the preview
+             reads, after it failed or when it named nothing. The table
+             shows the counts, so the count-only footnote is left out. */
           !(contentsIncomplete && !hasContents) && (
             <ContentCountsTable
               components={entry.components}
@@ -455,6 +547,8 @@ export function PluginCatalogDetail({
             />
           )
         )}
+        {/* With rows or counts already shown, the table has no skeleton, so
+            a read (the first or Try again) says it is running beside them. */}
         {hasContents && checkingNote}
         {incompleteNote && (
           <div
@@ -477,6 +571,7 @@ export function PluginCatalogDetail({
       </>
     );
     if (shown && readComponent) {
+      // A member's file, read from the checkout, in place of the summary.
       return (
         <div
           data-testid="plugin-catalog-detail"
@@ -546,6 +641,9 @@ export function PluginCatalogDetail({
           }}
           worksWith={worksWith}
           contents={
+            // A read that left contents unknown keeps its note and retry
+            // beside the README instead of showing the README alone; a read
+            // still running says so above it.
             readme && !hasContents && !incompleteNote ? (
               checkingNote ? (
                 <div className="flex min-w-0 flex-col gap-2">
@@ -572,6 +670,9 @@ export function PluginCatalogDetail({
   }
 
   return (
+    // Not a scroller of its own: the page root and the dialog body already
+    // scroll, and a nested scroll box here clipped the hairline ring and
+    // shadow of the header controls sitting flush against its top edge.
     <div
       className="flex min-h-0 flex-1 flex-col gap-4"
       data-testid="plugin-catalog-detail"
@@ -629,6 +730,9 @@ export function PluginCatalogDetail({
           <Heading level={4} variant="title">
             Included
           </Heading>
+          {/* Where this page has no preview read (the web's curated summary):
+          the kinds its listing counts, and no claim that contents come only
+          with Add when it counts none. */}
           <ContentCountsTable
             components={entry.components}
             emptyLabel={LISTING_NAMES_NO_CONTENTS}

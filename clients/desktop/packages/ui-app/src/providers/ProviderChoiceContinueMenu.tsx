@@ -13,14 +13,22 @@ import {
 import { ChevronDown } from '@canopy/ui-shared/icons/AppIcons';
 
 export interface ProviderChoiceContinueMenuProps {
+  /** "Continue with {provider}", the menu's first row. */
   readonly continueLabel: string;
   readonly onContinue: () => void;
+  /** Opens the provider list, the menu's second row. */
   readonly onChooseProvider: () => void;
   readonly variant: NoticeButtonVariant;
   readonly busy?: boolean;
   readonly testId?: string;
 }
 
+/**
+ * The recovery notice's Continue button when one other source is usable now.
+ * It opens a menu instead of acting at once: "Continue with {provider}"
+ * moves the chat there, and Choose provider opens the list, where sources
+ * that still need connecting, setting up or buying are listed too.
+ */
 export function ProviderChoiceContinueMenu({
   continueLabel,
   onContinue,
@@ -31,10 +39,14 @@ export function ProviderChoiceContinueMenu({
 }: ProviderChoiceContinueMenuProps): JSX.Element {
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLSpanElement | null>(null);
+  // The span anchors placement but can't take focus, so Escape, Tab and a
+  // row's pick return focus to the button itself.
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const menuId = useId();
   const select = (action: () => void) => (): void => {
     setOpen(false);
+    // Focus goes back to the trigger first, so the list a row opens
+    // returns focus there rather than to a row that is going away.
     buttonRef.current?.focus({ preventScroll: true });
     action();
   };
@@ -61,6 +73,7 @@ export function ProviderChoiceContinueMenu({
         onOpenChange={setOpen}
         anchorRef={anchorRef}
         returnFocusRef={buttonRef}
+        // The notice sits above the composer, so the menu opens upward.
         placement="top-right"
         gap={MENU_GAP}
         interaction="menu"

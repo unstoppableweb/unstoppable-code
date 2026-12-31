@@ -8,7 +8,6 @@ import {
   HoverCard,
   ScheduleLaneLegendSwatch,
   ScheduleLaneMark,
-  StatusLabel,
   Surface,
   type ScheduleLaneMarkTone,
 } from '@canopy/ui-shared/components';
@@ -25,13 +24,20 @@ import {
 } from './workflow-schedule-lanes';
 import { formatRunClock } from './workflow-time';
 
+/** One axis label and where it sits on the track. */
 export interface ScheduleLaneAxisLabel {
   readonly key: string;
   readonly label: string;
+  /** Share of the track, 0–1. */
   readonly at: number;
+  /** Today's label in a Week, drawn in the primary ink. */
   readonly current?: boolean;
 }
 
+/**
+ * The axis of a Day (a label every three hours) or a Week (one per day),
+ * in the viewer's locale.
+ */
 export function scheduleLaneAxis(
   view: 'day' | 'week',
   range: ScheduleLaneRange,
@@ -66,6 +72,7 @@ export function scheduleLaneAxis(
   });
 }
 
+/** The Workflow column: 260px to 400px, a quarter of the card between. */
 const NAME_COLUMN_STYLE: CSSProperties = {
   width: 'clamp(16.25rem, 25%, 25rem)',
 };
@@ -74,8 +81,13 @@ export interface WorkflowScheduleLanesProps {
   readonly lanes: readonly ScheduleLane[];
   readonly view: 'day' | 'week';
   readonly range: ScheduleLaneRange;
+  /** Epoch milliseconds. */
   readonly now: number;
   readonly locale?: string;
+  /**
+   * Fetches older runs, shown while a past fire has no run loaded. Omitted
+   * when there is nothing older to load.
+   */
   readonly onLoadEarlier?: () => void;
   readonly loadingEarlier?: boolean;
 }
@@ -91,6 +103,7 @@ const LEGEND: readonly {
   { tone: 'now', label: 'Now' },
 ];
 
+/** Legend entries for the rarer looks, shown only while a lane draws them. */
 const EXTRA_LEGEND: readonly {
   readonly tone: ScheduleLaneMarkTone;
   readonly label: string;
@@ -101,6 +114,12 @@ const EXTRA_LEGEND: readonly {
   { tone: 'paused', label: 'Off' },
 ];
 
+/**
+ * The Schedule tab's Day and Week view (Workflows UX overhaul): one lane per
+ * schedule with its fires as marks along a time track, grouped as the
+ * Library groups. It is a list, not a table. A lane's name opens the
+ * schedule and speaks its summary; marks are pointer targets.
+ */
 export function WorkflowScheduleLanes({
   lanes,
   view,
@@ -131,6 +150,7 @@ export function WorkflowScheduleLanes({
   return (
     <div className="flex flex-col gap-3" data-testid="workflows-schedule-lanes">
       <Surface variant="outline" corner="16" className="overflow-hidden">
+        {/* The card fill, as a table card has under its header band. */}
         <Surface variant="panel">
           <div className="@container/lanes relative">
             <Surface variant="well" boundary="bottom">
@@ -186,6 +206,7 @@ export function WorkflowScheduleLanes({
               ))}
             </ul>
             {showNow ? (
+              // One line down through every lane, over the tracks only.
               <div
                 className="pointer-events-none absolute inset-y-0 right-0 @4xl/lanes:right-44"
                 style={{ left: NAME_COLUMN_STYLE.width }}
@@ -230,6 +251,7 @@ export function WorkflowScheduleLanes({
   );
 }
 
+/** One schedule: its name and cadence, its track, its next run. */
 function ScheduleLaneRow({
   lane,
   view,
@@ -291,18 +313,13 @@ function ScheduleLaneRow({
         ))}
       </div>
       <div className="hidden w-44 shrink-0 items-center px-3 text-xs tabular-nums fg-secondary @4xl/lanes:flex">
-        {lane.nextRunLabel === undefined ? (
-          <span className="fg-quaternary">—</span>
-        ) : lane.nextRunTone === 'attention' ? (
-          <StatusLabel tone="attention">{lane.nextRunLabel}</StatusLabel>
-        ) : (
-          lane.nextRunLabel
-        )}
+        {lane.nextRunLabel ?? <span className="fg-quaternary">—</span>}
       </div>
     </div>
   );
 }
 
+/** A mark at its fire's share of the range; a band spans first to last. */
 function PlacedMark({
   mark,
   view,

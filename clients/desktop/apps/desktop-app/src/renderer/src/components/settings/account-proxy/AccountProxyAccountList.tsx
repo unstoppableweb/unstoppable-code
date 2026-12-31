@@ -82,6 +82,7 @@ function AccountLabel({
 }: {
   readonly account: AccountProxyAccount;
   readonly iconSize: IconSize;
+  /** Lets the row's menu button name the account by reference, not text. */
   readonly labelId: string;
 }): JSX.Element {
   return (
@@ -100,6 +101,9 @@ function AccountLabel({
   );
 }
 
+// Session replay records attribute values, and account labels are often
+// emails, so the menu is named generically and points at the label element
+// (which is blocked from replay) instead of copying its text.
 const ACCOUNT_MENU_LABEL = 'Account actions';
 
 function AccountMenu({
@@ -115,6 +119,8 @@ function AccountMenu({
 }): JSX.Element | null {
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
+  // API-key accounts live in the server's config file; the management API
+  // cannot turn them off or remove them, so there is nothing to offer.
   if (account.source !== 'sign-in') return null;
   return (
     <>
@@ -178,10 +184,20 @@ function AccountMenu({
 
 interface AccountProxyAccountListProps {
   readonly accounts: readonly AccountProxyAccount[];
+  /** `row` on the Multi-account proxy page; `sub` nested in Settings > Accounts. */
   readonly variant: 'row' | 'sub';
+  /**
+   * Hides the account menus, for while the server rejects the saved key:
+   * every request with that key counts toward the server's 30-minute block.
+   */
   readonly actionsDisabled?: boolean;
 }
 
+/**
+ * The accounts a proxy shares, each with its status and limits, and a menu
+ * to turn a signed-in account off or remove it from the server. Both change
+ * the server for every client, so Remove asks first.
+ */
 export function AccountProxyAccountList({
   accounts,
   variant,
@@ -236,6 +252,8 @@ export function AccountProxyAccountList({
     );
     const needsAttention =
       account.status === 'error' || account.status === 'sign-in-required';
+    // Claude and Codex accounts show their named limits under the row, so
+    // the description keeps only the plan or why the account can't serve.
     const showsUsage =
       account.provider === 'claude' || account.provider === 'codex';
     const description = accountProxyAccountDescription(account, {

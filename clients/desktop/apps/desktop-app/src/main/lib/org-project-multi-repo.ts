@@ -12,6 +12,10 @@ import type {
   MultiRepoSetupRepository,
 } from './org-project-setup-journal';
 
+/**
+ * The child path of a multi-repo root's repository at `index` (0-based). The
+ * prefix guarantees uniqueness across case/Unicode collisions and DOS names.
+ */
 export function multiRepoSetupRelativePath(
   index: number,
   name: string,
@@ -25,6 +29,7 @@ export function multiRepoSetupRelativePath(
   }`;
 }
 
+/** Prefix guarantees uniqueness across case/Unicode collisions and DOS names. */
 export function multiRepoSetupRepositories(
   repositories: readonly OrgProjectRepository[],
 ): MultiRepoSetupRepository[] {
@@ -47,6 +52,7 @@ function marker(journal: SetupJournalV2): object {
     })),
   };
 }
+/** Generated infrastructure only; never read source configuration or instructions. */
 export function multiRepoSetupManifest(
   repositories: readonly MultiRepoSetupRepository[],
 ): Parameters<typeof writeCanopyJson>[1] {
@@ -70,6 +76,7 @@ export async function writeMultiRepoSetupManifest(
     { flag: 'wx', mode: 0o600 },
   );
 }
+/** Ownership is independent of phase labels and clone checkpoint flags. */
 export async function ownsMultiRepoSetup(
   path: string,
   journal: SetupJournalV2,

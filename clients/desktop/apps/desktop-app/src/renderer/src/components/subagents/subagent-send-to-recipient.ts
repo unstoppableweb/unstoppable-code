@@ -20,10 +20,12 @@ export interface SendToSubagentRecipientRequest {
   readonly rootChatId: string;
   readonly tree: SubagentTree;
   readonly recipient: SubagentRecipient;
+  /** Includes the selected subagent's reference text when sent from the composer. */
   readonly text: string;
 }
 
 export interface SendToSubagentRecipientOptions {
+  /** Test seam for the managed-follow-up deduplication id. */
   readonly createOperationId?: () => string;
 }
 
@@ -32,6 +34,7 @@ const ROOT_SEND_FAILED_ERROR = "Couldn't send a message to the root chat.";
 const RECIPIENT_QUEUE_FAILED_ERROR =
   "Couldn't queue a message for this recipient.";
 
+/** Sends to a parent/root chat and reveals it only after the send is accepted. */
 export async function sendToSubagentRecipient(
   request: SendToSubagentRecipientRequest,
   options: SendToSubagentRecipientOptions = {},
@@ -42,7 +45,6 @@ export async function sendToSubagentRecipient(
     if (recipient.id !== rootChatId || tree.root.id !== rootChatId) {
       return { ok: false, error: RECIPIENT_UNAVAILABLE_ERROR };
     }
-    let uncertain = false;
     let preDispatchRejected = false;
     let dispatchRejected = false;
     try {
@@ -57,9 +59,6 @@ export async function sendToSubagentRecipient(
         undefined,
         {
           throwOnDispatchFailure: true,
-          onDispatchUncertain: () => {
-            uncertain = true;
-          },
           onPreDispatchRejected: (): void => {
             preDispatchRejected = true;
           },
@@ -69,7 +68,6 @@ export async function sendToSubagentRecipient(
         },
       );
     } catch (error: unknown) {
-      if (uncertain) return { ok: true };
       return {
         ok: false,
         error: extractIpcErrorMessage(error) || ROOT_SEND_FAILED_ERROR,
@@ -78,9 +76,13 @@ export async function sendToSubagentRecipient(
     if (preDispatchRejected || dispatchRejected) {
       return { ok: false, error: ROOT_SEND_FAILED_ERROR };
     }
+    // The message was accepted: report success even if the reveal fails, so
+    // the composer clears and a retry cannot send it a second time.
     try {
       revealWorktreeChatPanel(scope, rootChatId);
-    } catch {}
+    } catch {
+      // Navigation is best effort once the send is accepted.
+    }
     return { ok: true };
   }
 
@@ -127,6 +129,8 @@ export async function sendToSubagentRecipient(
     }
   }
 
+  // The message was sent or queued: navigation is best effort, so a failed
+  // open never makes the composer keep (and later resend) the text.
   try {
     await openSubagentChatPanel(scope, {
       rootChatId,
@@ -134,6 +138,8 @@ export async function sendToSubagentRecipient(
       subagentKind: parent.kind,
       title: parent.title,
     });
-  } catch {}
+  } catch {
+    // The parent's panel could not open; its queue still holds the message.
+  }
   return { ok: true };
 }

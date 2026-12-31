@@ -4,10 +4,19 @@
  *  for license information.
  *
  *  Ported to Canopy from VS Code OSS src/vs/base/browser/ui/grid/gridview.ts
- *  (commit c4632cac, 2026-06-30). Changed for Canopy: no `any` or non-null
- *  assertions; `.monaco-*` classes are `.canopy-*`; the `maximumWidth` typo is
- *  fixed; and `dispose()` also disposes the relays and the 2x2 corner sash,
- *  which upstream leaks.
+ *  (commit c4632cac, 2026-06-30), adapted to Canopy lint rules:
+ *  - No `any` casts and no non-null assertions: `isGridBranchNode` uses an
+ *    `in` check, deserialization uses a dedicated branch-node routine instead
+ *    of an `as BranchNode` cast, and the root node is attached through an
+ *    explicit helper instead of a definite-assignment assertion.
+ *  - `.monaco-grid-view` -> `.canopy-grid-view` and
+ *    `.monaco-grid-branch-node` -> `.canopy-grid-branch-node`.
+ *  - `tail`, `arrayEquals` and `isUndefined` are local helpers (the upstream
+ *    versions live in common modules the Canopy panels port does not carry).
+ *    `tail` throws on empty input instead of returning `undefined`.
+ *  - Fixes the upstream `maximumWidth` typo (see the getter below).
+ *  - `dispose()` additionally disposes the internal relays and the 2x2
+ *    corner-sash disposable, which upstream leaks.
  *--------------------------------------------------------------------------------------------*/
 
 import {
@@ -40,6 +49,9 @@ export { LayoutPriority, Sizing } from '../splitview';
 export type IGridViewStyles = ISplitViewStyles;
 
 const defaultStyles: IGridViewStyles = {
+  // Hairline between adjacent panel groups so split sections read as
+  // separate surfaces. The engine sets this as `--separator-border` on the
+  // split view root (see `panels.css`), so the token resolves per theme.
   separatorBorder: 'var(--line-base)',
 };
 
@@ -55,29 +67,102 @@ interface IRelativeBoundarySashes {
   readonly orthogonalEnd?: Sash;
 }
 
+/**
+ * The interface to implement for views within a {@link GridView}.
+ */
 export interface IView {
+  /**
+   * The DOM element for this view.
+   */
   readonly element: HTMLElement;
 
+  /**
+   * A minimum width for this view.
+   *
+   * @remarks If none, set it to `0`.
+   */
   readonly minimumWidth: number;
 
+  /**
+   * A maximum width for this view.
+   *
+   * @remarks If none, set it to `Number.POSITIVE_INFINITY`.
+   */
   readonly maximumWidth: number;
 
+  /**
+   * A minimum height for this view.
+   *
+   * @remarks If none, set it to `0`.
+   */
   readonly minimumHeight: number;
 
+  /**
+   * A maximum height for this view.
+   *
+   * @remarks If none, set it to `Number.POSITIVE_INFINITY`.
+   */
   readonly maximumHeight: number;
 
+  /**
+   * The priority of the view when the {@link GridView} layout algorithm
+   * runs. Views with higher priority will be resized first.
+   *
+   * @remarks Only used when `proportionalLayout` is false.
+   */
   readonly priority?: LayoutPriority;
 
+  /**
+   * If the {@link GridView} supports proportional layout,
+   * this property allows for finer control over the proportional layout algorithm, per view.
+   *
+   * @defaultValue `true`
+   */
   readonly proportionalLayout?: boolean;
 
+  /**
+   * Whether the view will snap whenever the user reaches its minimum size or
+   * attempts to grow it beyond the minimum size.
+   *
+   * @defaultValue `false`
+   */
   readonly snap?: boolean;
 
+  /**
+   * View instances are supposed to fire this event whenever any of the constraint
+   * properties have changed:
+   *
+   * - {@link IView.minimumWidth}
+   * - {@link IView.maximumWidth}
+   * - {@link IView.minimumHeight}
+   * - {@link IView.maximumHeight}
+   * - {@link IView.priority}
+   * - {@link IView.snap}
+   *
+   * The {@link GridView} will relayout whenever that happens. The event can
+   * optionally emit the view's preferred size for that relayout.
+   */
   readonly onDidChange: Event<IViewSize | undefined>;
 
+  /**
+   * This will be called by the {@link GridView} during layout. A view meant to
+   * pass along the layout information down to its descendants.
+   */
   layout(width: number, height: number, top: number, left: number): void;
 
+  /**
+   * This will be called by the {@link GridView} whenever this view is made
+   * visible or hidden.
+   *
+   * @param visible Whether the view becomes visible.
+   */
   setVisible?(visible: boolean): void;
 
+  /**
+   * This will be called by the {@link GridView} whenever this view is on
+   * an edge of the grid and the grid's
+   * {@link GridView.boundarySashes boundary sashes} change.
+   */
   setBoundarySashes?(sashes: IBoundarySashes): void;
 }
 
@@ -89,6 +174,13 @@ export interface IViewDeserializer<T extends ISerializableView> {
   fromJSON(json: unknown): T;
 }
 
+/**
+ * Serialized shape of a leaf node.
+ *
+ * @remarks This is the engine-level schema and deliberately carries no
+ * version field, faithful to upstream. Consumers persisting this shape must
+ * wrap it in the versioned envelope defined in `@canopy/protocol`.
+ */
 export interface ISerializedLeafNode {
   type: 'leaf';
   data: unknown;
@@ -108,6 +200,13 @@ export interface ISerializedBranchNode {
 
 export type ISerializedNode = ISerializedLeafNode | ISerializedBranchNode;
 
+/**
+ * Serialized shape of a whole {@link GridView}.
+ *
+ * @remarks This is the engine-level schema and deliberately carries no
+ * version field, faithful to upstream. Consumers persisting this shape must
+ * wrap it in the versioned envelope defined in `@canopy/protocol`.
+ */
 export interface ISerializedGridView {
   root: ISerializedNode;
   orientation: Orientation;
@@ -139,6 +238,7 @@ export interface GridBranchNode {
   readonly collapsedElement?: HTMLElement;
   readonly collapsedAtEnd?: boolean;
   readonly expandedSize?: number;
+  /** Child proportions before collapse temporarily redistributes their space. */
   readonly expandedSizes?: readonly number[];
   readonly children: GridNode[];
   readonly box: Box;
@@ -150,6 +250,12 @@ export function isGridBranchNode(node: GridNode): node is GridBranchNode {
   return 'children' in node;
 }
 
+/**
+ * Splits an array into its leading elements and its last element.
+ *
+ * Deviation from upstream: this lives in `common/arrays.ts` upstream and
+ * silently produces `undefined` for empty arrays; here it throws instead.
+ */
 export function tail<T>(arr: readonly T[]): [T[], T] {
   if (arr.length === 0) {
     throw new Error('Invalid tail call: array must not be empty');
@@ -181,9 +287,17 @@ class LayoutController {
 }
 
 export interface IGridViewOptions {
+  /**
+   * Styles overriding the {@link defaultStyles default ones}.
+   */
   readonly styles?: IGridViewStyles;
 
-  readonly proportionalLayout?: boolean;
+  /**
+   * Resize each view proportionally when resizing the {@link GridView}.
+   *
+   * @defaultValue `true`
+   */
+  readonly proportionalLayout?: boolean; // default true
 }
 
 interface ILayoutContext {
@@ -251,6 +365,7 @@ class BranchNode implements ISplitView<ILayoutContext>, IDisposable {
   expandedSizes: readonly number[] | undefined;
   collapsedChildren: boolean[] = [];
 
+  /** Incorporate a user resize delta without treating borrowed space as a preference. */
   updateExpandedSizes(before: readonly number[] | undefined): void {
     if (
       this.expandedSizes === undefined ||
@@ -284,6 +399,7 @@ class BranchNode implements ISplitView<ILayoutContext>, IDisposable {
   collapsedElement: HTMLElement | undefined;
   resizePriority: LayoutPriority | undefined;
 
+  /** Keep the child split and its views mounted, but suspend its constraints/layout. */
   setCompact(size: number | undefined): boolean {
     if (this.compactSize === size) return false;
     if (size !== undefined) {
@@ -538,10 +654,15 @@ class BranchNode implements ISplitView<ILayoutContext>, IDisposable {
     this._orthogonalSize = orthogonalSize;
     this._edgeSnapping = edgeSnapping;
 
+    // Opener-realm rule (doc 13): grid DOM is created via this module
+    // realm's global `document` — even when the tree is adopted into an
+    // auxiliary window's document — so `instanceof HTMLElement` checks keep
+    // resolving against this realm.
     this.element = document.createElement('div');
     this.element.classList.add('canopy-grid-branch-node');
 
     if (!childDescriptors) {
+      // Normal behavior, we have no children yet, just set up the splitview
       this.splitview = new SplitView(this.element, {
         orientation,
         styles,
@@ -555,6 +676,7 @@ class BranchNode implements ISplitView<ILayoutContext>, IDisposable {
         absoluteOrthogonalSize: orthogonalSize,
       });
     } else {
+      // Reconstruction behavior, we want to reconstruct a splitview
       const descriptor = {
         views: childDescriptors.map((childDescriptor) => {
           return {
@@ -641,6 +763,7 @@ class BranchNode implements ISplitView<ILayoutContext>, IDisposable {
       throw new Error('Invalid state');
     }
 
+    // branch nodes should flip the normal/orthogonal directions
     this._size = ctx.orthogonalSize;
     this._orthogonalSize = size;
     this._absoluteOffset = ctx.absoluteOffset + offset;
@@ -733,6 +856,11 @@ class BranchNode implements ISplitView<ILayoutContext>, IDisposable {
 
     this.splitview.swapViews(from, to);
 
+    // Upstream "swaps" the boundary sashes here with a destructuring
+    // assignment that reads and writes the same values in the same order — a
+    // literal no-op (the setters early-return on identical values). It is
+    // intentionally omitted in this port.
+
     let expandedSizes = this.expandedSizes;
     if (expandedSizes !== undefined) {
       const sizes = [...expandedSizes];
@@ -743,6 +871,7 @@ class BranchNode implements ISplitView<ILayoutContext>, IDisposable {
       this.collapsedChildren[to],
       this.collapsedChildren[from],
     ];
+    // swap children
     [this.children[from], this.children[to]] = [
       this.children[to],
       this.children[from],
@@ -798,6 +927,8 @@ class BranchNode implements ISplitView<ILayoutContext>, IDisposable {
     this.splitview.setViewVisible(index, visible);
     const areAllChildrenHidden = this.splitview.contentSize === 0;
 
+    // If all children are hidden then the parent should hide the entire splitview
+    // If the entire splitview is hidden then the parent should show the splitview when a child is shown
     if (
       (visible && wereAllChildrenHidden) ||
       (!visible && areAllChildrenHidden)
@@ -847,10 +978,10 @@ class BranchNode implements ISplitView<ILayoutContext>, IDisposable {
 
     const onDidChildrenSashReset = Event.any(
       ...this.children.map((c, i) =>
-        Event.map(c.onDidSashReset, (location): GridLocation => [
-          i,
-          ...location,
-        ]),
+        Event.map(
+          c.onDidSashReset,
+          (location): GridLocation => [i, ...location],
+        ),
       ),
     );
     this.childrenSashResetDisposable.dispose();
@@ -860,10 +991,10 @@ class BranchNode implements ISplitView<ILayoutContext>, IDisposable {
 
     const onDidChildrenSashChange = Event.any(
       ...this.children.map((c, i) =>
-        Event.map(c.onDidSashChange, (location): GridLocation => [
-          i,
-          ...location,
-        ]),
+        Event.map(
+          c.onDidSashChange,
+          (location): GridLocation => [i, ...location],
+        ),
       ),
     );
     this.childrenSashChangeDisposable.dispose();
@@ -984,6 +1115,10 @@ class BranchNode implements ISplitView<ILayoutContext>, IDisposable {
   }
 }
 
+/**
+ * Creates a latched event that avoids being fired when the view
+ * constraints do not change at all.
+ */
 function createLatchedOnDidChangeViewEvent(
   view: IView,
 ): Event<IViewSize | undefined> {
@@ -1239,6 +1374,8 @@ class LeafNode implements ISplitView<ILayoutContext>, IDisposable {
 
   dispose(): void {
     this._onDidSetLinkedNode.dispose();
+    // Deviation from upstream: also dispose the linked-node relays so their
+    // input subscriptions cannot outlive this node.
     this._onDidLinkedWidthNodeChange.dispose();
     this._onDidLinkedHeightNodeChange.dispose();
   }
@@ -1285,6 +1422,7 @@ function flipNode(node: Node, size: number, orthogonalSize: number): Node {
         node.size === 0 ? 0 : Math.round((size * childSize) / node.size);
       totalSize += newSize;
 
+      // The last view to add should adjust to rounding errors
       if (i === 0) {
         newSize += size - totalSize;
       }
@@ -1311,9 +1449,69 @@ function flipNode(node: Node, size: number, orthogonalSize: number): Node {
   }
 }
 
+/**
+ * The location of a {@link IView view} within a {@link GridView}.
+ *
+ * A GridView is a tree composition of multiple {@link SplitView} instances, orthogonal
+ * between one another. Here's an example:
+ *
+ * ```
+ *  +-----+---------------+
+ *  |  A  |      B        |
+ *  +-----+---------+-----+
+ *  |        C      |     |
+ *  +---------------+  D  |
+ *  |        E      |     |
+ *  +---------------+-----+
+ * ```
+ *
+ * The above grid's tree structure is:
+ *
+ * ```
+ *  Vertical SplitView
+ *  +-Horizontal SplitView
+ *  | +-A
+ *  | +-B
+ *  +- Horizontal SplitView
+ *    +-Vertical SplitView
+ *    | +-C
+ *    | +-E
+ *    +-D
+ * ```
+ *
+ * So, {@link IView views} within a {@link GridView} can be referenced by
+ * a sequence of indexes, each index referencing each SplitView. Here are
+ * each view's locations, from the example above:
+ *
+ * - `A`: `[0,0]`
+ * - `B`: `[0,1]`
+ * - `C`: `[1,0,0]`
+ * - `D`: `[1,1]`
+ * - `E`: `[1,0,1]`
+ */
 export type GridLocation = number[];
 
+/**
+ * The {@link GridView} is the UI component which implements a two dimensional
+ * flex-like layout algorithm for a collection of {@link IView} instances, which
+ * are mostly HTMLElement instances with size constraints. A {@link GridView} is a
+ * tree composition of multiple {@link SplitView} instances, orthogonal between
+ * one another. It will respect view's size contraints, just like the SplitView.
+ *
+ * It has a low-level index based API, allowing for fine grain performant operations.
+ * Look into the {@link Grid} widget for a higher-level API.
+ *
+ * Features:
+ * - flex-like layout algorithm
+ * - snap support
+ * - corner sash support
+ * - Alt key modifier behavior, macOS style
+ * - layout (de)serialization
+ */
 export class GridView implements IDisposable {
+  /**
+   * The DOM element for this view.
+   */
   readonly element: HTMLElement;
 
   private styles: IGridViewStyles;
@@ -1324,6 +1522,10 @@ export class GridView implements IDisposable {
   private readonly _onDidChange = new Relay<IViewSize | undefined>();
   private _boundarySashes: IBoundarySashes = {};
 
+  /**
+   * The layout controller makes sure layout only propagates
+   * to the views after the very first call to {@link GridView.layout}.
+   */
   private layoutController: LayoutController;
   private disposable2x2: IDisposable = Disposable.None;
 
@@ -1354,35 +1556,66 @@ export class GridView implements IDisposable {
     return root;
   }
 
+  /**
+   * Fires whenever the user double clicks a {@link Sash sash}.
+   */
   readonly onDidSashReset: Event<GridLocation> = this.onDidSashResetRelay.event;
 
+  /** Fires when the user completes a sash drag anywhere in the grid. */
   readonly onDidSashChange: Event<GridLocation> =
     this.onDidSashChangeRelay.event;
 
+  /**
+   * Fires whenever the user scrolls a {@link SplitView} within
+   * the grid.
+   */
   readonly onDidScroll: Event<void> = this._onDidScroll.event;
 
+  /**
+   * Fires whenever a view within the grid changes its size constraints.
+   */
   readonly onDidChange: Event<IViewSize | undefined> = this._onDidChange.event;
 
+  /**
+   * The width of the grid.
+   */
   get width(): number {
     return this.root.width;
   }
 
+  /**
+   * The height of the grid.
+   */
   get height(): number {
     return this.root.height;
   }
 
+  /**
+   * The minimum width of the grid.
+   */
   get minimumWidth(): number {
     return this.root.minimumWidth;
   }
 
+  /**
+   * The minimum height of the grid.
+   */
   get minimumHeight(): number {
     return this.root.minimumHeight;
   }
 
+  /**
+   * The maximum width of the grid.
+   */
   get maximumWidth(): number {
+    // Deviation from upstream: fixes a known upstream typo which returns
+    // `this.root.maximumHeight` here.
     return this.root.maximumWidth;
   }
 
+  /**
+   * The maximum height of the grid.
+   */
   get maximumHeight(): number {
     return this.root.maximumHeight;
   }
@@ -1395,6 +1628,10 @@ export class GridView implements IDisposable {
     return this._boundarySashes;
   }
 
+  /**
+   * The orientation of the grid. Matches the orientation of the root
+   * {@link SplitView} in the grid's tree model.
+   */
   set orientation(orientation: Orientation) {
     if (this._root.orientation === orientation) {
       return;
@@ -1413,11 +1650,19 @@ export class GridView implements IDisposable {
     this.propagateBoundarySashes();
   }
 
+  /**
+   * A collection of sashes perpendicular to each edge of the grid.
+   * Corner sashes will be created for each intersection.
+   */
   set boundarySashes(boundarySashes: IBoundarySashes) {
     this._boundarySashes = boundarySashes;
     this.propagateBoundarySashes();
   }
 
+  /**
+   * Re-propagates the current boundary sashes into the (possibly new) root.
+   * Upstream expresses this as `this.boundarySashes = this.boundarySashes`.
+   */
   private propagateBoundarySashes(): void {
     this.root.boundarySashes = fromAbsoluteBoundarySashes(
       this._boundarySashes,
@@ -1425,12 +1670,16 @@ export class GridView implements IDisposable {
     );
   }
 
+  /**
+   * Enable/disable edge snapping across all grid views.
+   */
   set edgeSnapping(edgeSnapping: boolean) {
     this.root.edgeSnapping = edgeSnapping;
   }
 
   private maximizedNode: LeafNode | undefined = undefined;
 
+  /** Last positive container dimensions used to scale restore metadata. */
   private lastPositiveLayoutWidth: number | undefined;
   private lastPositiveLayoutHeight: number | undefined;
 
@@ -1438,7 +1687,14 @@ export class GridView implements IDisposable {
   readonly onDidChangeViewMaximized: Event<boolean> =
     this._onDidChangeViewMaximized.event;
 
+  /**
+   * Create a new {@link GridView} instance.
+   *
+   * @remarks It's the caller's responsibility to append the
+   * {@link GridView.element} to the page's DOM.
+   */
   constructor(options: IGridViewOptions = {}) {
+    // Opener-realm rule (doc 13): see the BranchNode constructor note.
     this.element = document.createElement('div');
     this.element.classList.add('canopy-grid-view');
     this.styles = options.styles ?? defaultStyles;
@@ -1462,6 +1718,17 @@ export class GridView implements IDisposable {
     this.root.style(styles);
   }
 
+  /**
+   * Layout the {@link GridView}.
+   *
+   * Optionally provide a `top` and `left` positions, those will propagate
+   * as an origin for positions passed to {@link IView.layout}.
+   *
+   * @param width The width of the {@link GridView}.
+   * @param height The height of the {@link GridView}.
+   * @param top Optional, the top location of the {@link GridView}.
+   * @param left Optional, the left location of the {@link GridView}.
+   */
   layout(
     width: number,
     height: number,
@@ -1499,7 +1766,16 @@ export class GridView implements IDisposable {
     });
   }
 
+  /**
+   * Add a {@link IView view} to this {@link GridView}.
+   *
+   * @param view The view to add.
+   * @param size Either a fixed size, or a dynamic {@link Sizing} strategy.
+   * @param location The {@link GridLocation location} to insert the view on.
+   */
   addView(view: IView, size: number | Sizing, location: GridLocation): void {
+    // A split removes the view it splits before its new branch joins the
+    // document; the person may be typing in it.
     keepFocusWithin(this.element, (): void => {
       this.addViewInner(view, size, location);
     });
@@ -1584,12 +1860,21 @@ export class GridView implements IDisposable {
     this.trySet2x2();
   }
 
+  /**
+   * Remove a {@link IView view} from this {@link GridView}.
+   *
+   * @param location The {@link GridLocation location} of the {@link IView view}.
+   * @param sizing Whether to distribute other {@link IView view}'s sizes.
+   */
   removeView(
     location: GridLocation,
     sizing?: DistributeSizing | AutoSizing,
   ): IView {
-    return keepFocusWithin(this.element, (): IView =>
-      this.removeViewInner(location, sizing),
+    // Removing a view can promote its sibling to the root, moving the panel
+    // the person is typing in.
+    return keepFocusWithin(
+      this.element,
+      (): IView => this.removeViewInner(location, sizing),
     );
   }
 
@@ -1630,12 +1915,14 @@ export class GridView implements IDisposable {
     }
 
     if (pathToParent.length === 0) {
+      // parent is root
       const sibling = parent.children[0];
 
       if (sibling instanceof LeafNode) {
         return node.view;
       }
 
+      // we must promote sibling to be the new root
       parent.removeChild(0);
       parent.dispose();
       this.root = sibling;
@@ -1691,6 +1978,13 @@ export class GridView implements IDisposable {
     return node.view;
   }
 
+  /**
+   * Move a {@link IView view} within its parent.
+   *
+   * @param parentLocation The {@link GridLocation location} of the {@link IView view}'s parent.
+   * @param from The index of the {@link IView view} to move.
+   * @param to The index where the {@link IView view} should move to.
+   */
   moveView(parentLocation: GridLocation, from: number, to: number): void {
     keepFocusWithin(this.element, (): void => {
       this.moveViewInner(parentLocation, from, to);
@@ -1717,6 +2011,12 @@ export class GridView implements IDisposable {
     this.trySet2x2();
   }
 
+  /**
+   * Swap two {@link IView views} within the {@link GridView}.
+   *
+   * @param from The {@link GridLocation location} of one view.
+   * @param to The {@link GridLocation location} of another view.
+   */
   swapViews(from: GridLocation, to: GridLocation): void {
     keepFocusWithin(this.element, (): void => {
       this.swapViewsInner(from, to);
@@ -1774,6 +2074,10 @@ export class GridView implements IDisposable {
     return parents.some((parent) => parent.compactSize !== undefined);
   }
 
+  /**
+   * Derive compact branches from logical leaf state in one postorder traversal.
+   * Root always remains expanded. No branch addresses survive a topology edit.
+   */
   setCollapsedViews(
     collapsed: ReadonlySet<IView>,
     barSize: number,
@@ -1810,6 +2114,9 @@ export class GridView implements IDisposable {
         node.expandedSizes === undefined
       )
         node.expandedSizes = node.children.map((_, i) => node.getChildSize(i));
+      // Index recipients once per split. Following expanded regions take
+      // precedence over preceding ones, except that an immediate expanded
+      // neighbor wins over a more distant region across compact siblings.
       let previous: Node | undefined;
       for (const child of node.children) {
         if (previous !== undefined)
@@ -1850,11 +2157,14 @@ export class GridView implements IDisposable {
       return count;
     };
     visit(this.root);
+    // A neighbor can change without this branch changing mode. Its expand
+    // arrow must still point toward the region that can provide space now.
     for (const branch of compactBranches)
       branch.collapsedAtEnd = recipients.get(branch)?.atEnd ?? false;
     if (changes.length === 0) return;
     this.disposable2x2.dispose();
     this.disposable2x2 = Disposable.None;
+    // All branch overrides are installed before any constraint event reaches a parent.
     for (const { node, parent, index, size } of changes) {
       const recipient = recipients.get(node)?.node;
       const previousPriority = recipient?.resizePriority;
@@ -1875,6 +2185,12 @@ export class GridView implements IDisposable {
     this.root.restoreExpandedSizes();
   }
 
+  /**
+   * Resize a {@link IView view}.
+   *
+   * @param location The {@link GridLocation location} of the view.
+   * @param size The size the view should be. Optionally provide a single dimension.
+   */
   resizeView(
     location: GridLocation,
     size: Partial<IViewSize>,
@@ -1923,6 +2239,12 @@ export class GridView implements IDisposable {
     this.trySet2x2();
   }
 
+  /**
+   * Get the size of a {@link IView view}.
+   *
+   * @param location The {@link GridLocation location} of the view. Provide `undefined` to get
+   * the size of the grid itself.
+   */
   getViewSize(location?: GridLocation): IViewSize {
     if (!location) {
       return { width: this.root.width, height: this.root.height };
@@ -1932,6 +2254,12 @@ export class GridView implements IDisposable {
     return { width: node.width, height: node.height };
   }
 
+  /**
+   * Get the cached visible size of a {@link IView view}. This was the size
+   * of the view at the moment it last became hidden.
+   *
+   * @param location The {@link GridLocation location} of the view.
+   */
   getViewCachedVisibleSize(location: GridLocation): number | undefined {
     const [rest, index] = tail(location);
     const [, parent] = this.getNode(rest);
@@ -1943,6 +2271,12 @@ export class GridView implements IDisposable {
     return parent.getChildCachedVisibleSize(index);
   }
 
+  /**
+   * Maximize the size of a {@link IView view} by collapsing all other views
+   * to their minimum sizes.
+   *
+   * @param location The {@link GridLocation location} of the view.
+   */
   expandView(location: GridLocation): void {
     if (this.hasMaximizedView()) {
       this.exitMaximizedView();
@@ -1959,8 +2293,14 @@ export class GridView implements IDisposable {
     }
   }
 
+  /**
+   * Returns whether all other {@link IView views} are at their minimum size.
+   *
+   * @param location The {@link GridLocation location} of the view.
+   */
   isViewExpanded(location: GridLocation): boolean {
     if (this.hasMaximizedView()) {
+      // No view can be expanded when a view is maximized
       return false;
     }
 
@@ -2023,6 +2363,8 @@ export class GridView implements IDisposable {
     }
     this.maximizedNode = undefined;
 
+    // When hiding a view, it's previous size is cached.
+    // To restore the sizes of all views, they need to be made visible in reverse order.
     function showViewsInReverseOrder(parent: BranchNode): void {
       for (let index = parent.children.length - 1; index >= 0; index--) {
         const child = parent.children[index];
@@ -2043,6 +2385,11 @@ export class GridView implements IDisposable {
     return this.maximizedNode !== undefined;
   }
 
+  /**
+   * Returns whether the {@link IView view} is maximized.
+   *
+   * @param location The {@link GridLocation location} of the view.
+   */
   isViewMaximized(location: GridLocation): boolean {
     const [, node] = this.getNode(location);
     if (!(node instanceof LeafNode)) {
@@ -2051,6 +2398,15 @@ export class GridView implements IDisposable {
     return node === this.maximizedNode;
   }
 
+  /**
+   * Distribute the size among all {@link IView views} within the entire
+   * grid or within a single {@link SplitView}.
+   *
+   * @param location The {@link GridLocation location} of a view containing
+   * children views, which will have their sizes distributed within the parent
+   * view's size. Provide `undefined` to recursively distribute all views' sizes
+   * in the entire grid.
+   */
   distributeViewSizes(location?: GridLocation): void {
     if (this.hasMaximizedView()) {
       this.exitMaximizedView();
@@ -2071,6 +2427,11 @@ export class GridView implements IDisposable {
     this.trySet2x2();
   }
 
+  /**
+   * Returns whether a {@link IView view} is visible.
+   *
+   * @param location The {@link GridLocation location} of the view.
+   */
   isViewVisible(location: GridLocation): boolean {
     const [rest, index] = tail(location);
     const [, parent] = this.getNode(rest);
@@ -2082,6 +2443,11 @@ export class GridView implements IDisposable {
     return parent.isChildVisible(index);
   }
 
+  /**
+   * Set the visibility state of a {@link IView view}.
+   *
+   * @param location The {@link GridLocation location} of the view.
+   */
   setViewVisible(location: GridLocation, visible: boolean): void {
     if (this.hasMaximizedView()) {
       this.exitMaximizedView();
@@ -2098,14 +2464,31 @@ export class GridView implements IDisposable {
     parent.setChildVisible(index, visible);
   }
 
+  /**
+   * Returns a descriptor for the entire grid.
+   */
   getView(): GridBranchNode;
 
+  /**
+   * Returns a descriptor for a {@link GridLocation subtree} within the
+   * {@link GridView}.
+   *
+   * @param location The {@link GridLocation location} of the root of
+   * the {@link GridLocation subtree}.
+   */
   getView(location: GridLocation): GridNode;
   getView(location?: GridLocation): GridNode {
     const node = location ? this.getNode(location)[1] : this._root;
     return this._getViews(node, this.orientation);
   }
 
+  /**
+   * Construct a new {@link GridView} from a JSON object.
+   *
+   * @param json The JSON object.
+   * @param deserializer A deserializer which can revive each view.
+   * @returns A new {@link GridView} instance.
+   */
   static deserialize<T extends ISerializableView>(
     json: ISerializedGridView,
     deserializer: IViewDeserializer<T>,
@@ -2291,6 +2674,13 @@ export class GridView implements IDisposable {
     return this.getNode(rest, child, path);
   }
 
+  /**
+   * Attempt to lock the {@link Sash sashes} in this {@link GridView} so
+   * the grid behaves as a 2x2 matrix, with a corner sash in the middle.
+   *
+   * In case the grid isn't a 2x2 grid _and_ all sashes are not aligned,
+   * this method is a no-op.
+   */
   trySet2x2(): void {
     this.disposable2x2.dispose();
     this.disposable2x2 = Disposable.None;
@@ -2310,6 +2700,10 @@ export class GridView implements IDisposable {
     this.disposable2x2 = first.trySet2x2(second);
   }
 
+  /**
+   * Populate a map with views to DOM nodes.
+   * @remarks To be used internally only.
+   */
   getViewMap(map: Map<IView, HTMLElement>, node?: Node): void {
     if (!node) {
       node = this.root;
@@ -2323,6 +2717,8 @@ export class GridView implements IDisposable {
   }
 
   dispose(): void {
+    // Deviation from upstream: also dispose the 2x2 corner-sash links and
+    // the internal relays, which upstream leaks.
     this.disposable2x2.dispose();
     this.disposable2x2 = Disposable.None;
     this._onDidChangeViewMaximized.dispose();

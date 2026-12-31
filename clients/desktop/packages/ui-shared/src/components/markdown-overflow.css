@@ -1,3 +1,5 @@
+/* Keep intrinsic rich-content widths inside the reading column. Native scrollbars
+   inherit the host's theme and scrollbar visibility preference. */
 .canopy-markdown-scroll {
   display: block;
   min-width: 0;
@@ -38,6 +40,8 @@
   overscroll-behavior-x: contain;
 }
 
+/* KaTeX keeps indivisible notation in inline-block bases. Allow wrapping only
+   between those bases; a fraction/matrix wider than the column still scrolls. */
 .canopy-markdown-math[data-math-display='true'] > .katex-display {
   width: auto;
 }
@@ -54,6 +58,7 @@
   word-break: normal;
 }
 
+/* Do not turn dense tables into columns of single letters in narrow panels. */
 .canopy-markdown-table > table th,
 .canopy-markdown-table > table td {
   box-sizing: content-box;
@@ -65,6 +70,8 @@
   white-space: nowrap;
 }
 
+/* Numbered equations need their own line after wrapping; absolute positioning
+   can place the label on top of the first or last term. */
 .canopy-markdown-math[data-math-display='true']
   .katex-display
   > .katex

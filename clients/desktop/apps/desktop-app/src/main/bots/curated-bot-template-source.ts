@@ -9,6 +9,12 @@ import { assertCurrentCuratedCatalogCredentials } from '../canopy-cloud/curated-
 import { getCuratedBotTemplatesCatalogFilePath } from '../lib/paths';
 import { createCuratedBotTemplateResolver } from './curated-bot-template-catalog';
 
+/**
+ * CAN-10571: New Bot's template resolver. With the daemon's cloud account
+ * selected (every production build) core-daemon reads the catalog page, as
+ * it reads the curated workflow catalog; unselected E2E builds keep the
+ * hosted client.
+ */
 export const resolveCuratedBotTemplate = createCuratedBotTemplateResolver({
   context: () =>
     resolveCanopyCloudCredentialContext({ preserveAccountReadErrors: true }),

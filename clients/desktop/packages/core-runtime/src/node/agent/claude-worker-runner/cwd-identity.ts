@@ -13,6 +13,7 @@ export interface StatIdentitySnapshot {
   readonly nlink: bigint;
   readonly birthtimeNs: bigint;
   readonly size: bigint;
+  /** Linux: `statx` result mask; `STATX_BTIME` proves `birthtimeNs`. */
   readonly statxMask?: number;
   isDirectory(): boolean;
   isFile(): boolean;
@@ -25,6 +26,7 @@ export interface PinnedCwdIdentity {
   readonly ino: bigint;
   readonly birthtimeNs: bigint;
   readonly win32FileId?: string;
+  /** Linux: `birthtimeNs` came from `statx` with `STATX_BTIME`. */
   readonly birthtimeVerified?: boolean;
   readonly platform: CwdIdentityPlatform;
 }
@@ -52,6 +54,13 @@ export interface DirHandleLike {
   close(): Promise<void>;
 }
 
+/**
+ * Native Windows directory handle verified free of reparse points. The
+ * adapter must open it without `FILE_SHARE_DELETE` and hold its ancestor
+ * chain the same way until `close()`, so neither the directory nor any
+ * ancestor can be renamed or removed while it is held and `realPath` stays
+ * bound to it.
+ */
 export interface Win32VerifiedDirHandle {
   readonly realPath: string;
   readonly dev: bigint;
@@ -65,23 +74,46 @@ export interface CwdIdentityFs {
   readonly realpath: (target: string) => Promise<string>;
   readonly lstat: (target: string) => Promise<StatIdentitySnapshot>;
   readonly openDir?: (target: string, flags: number) => Promise<DirHandleLike>;
+  /** Required on `win32`: opens a handle-verified non-reparse directory. */
   readonly openWin32Dir?: (target: string) => Promise<Win32VerifiedDirHandle>;
 }
 
 export interface PinnedCwdOptions {
   readonly platform: CwdIdentityPlatform;
   readonly fs?: CwdIdentityFs;
+  /**
+   * The host OS, from the host's `PlatformServices.os`. Required by the
+   * default adapter (it serves only the host platform) and by a Linux walk
+   * (the Linux open flags differ by host). Without it both fail closed.
+   */
   readonly hostOs?: PlatformOperatingSystem;
 }
 
 export interface VerifiedCwdLease {
   readonly realPath: string;
   readonly identity: PinnedCwdIdentity;
+  /**
+   * Held open POSIX directory descriptor (`fchdir` / descriptor-bound spawn);
+   * search-only (`O_PATH` on Linux, `O_SEARCH` on macOS).
+   */
   readonly dirFd?: number;
+  /** Linux only: `/proc/self/fd/<dirFd>` bound directly to the verified inode. */
   readonly fdPath?: string;
+  /**
+   * Re-checks that the path still resolves to the pinned identity. On Windows
+   * the callback gets `realPath` while the verified handle is held open.
+   */
   readonly recheckPath: () => Promise<boolean>;
 }
 
+/**
+ * Linux `O_PATH` (same value on x64 and arm64): the walk and the target only
+ * need search permission, and an `O_PATH` descriptor still supports `fstat`,
+ * `fchdir` and `/proc/self/fd/<fd>` traversal. `O_DIRECTORY` / `O_NOFOLLOW`
+ * differ by Linux architecture, so they come from the host's constants when
+ * the injected host OS is Linux, and otherwise from the x86-64 ABI, for
+ * injected adapters on another host.
+ */
 const LINUX_O_PATH = 0o10000000;
 const LINUX_X64_O_DIRECTORY = 0o200000;
 const LINUX_X64_O_NOFOLLOW = 0o400000;
@@ -91,6 +123,12 @@ const linuxPathDirFlags = (hostOs: PlatformOperatingSystem): number =>
     ? (fsConstants.O_DIRECTORY ?? LINUX_X64_O_DIRECTORY) |
       (fsConstants.O_NOFOLLOW ?? LINUX_X64_O_NOFOLLOW)
     : LINUX_X64_O_DIRECTORY | LINUX_X64_O_NOFOLLOW);
+/**
+ * macOS `O_SEARCH` (`O_EXEC | O_DIRECTORY`; Node does not export it) with
+ * `O_NOFOLLOW_ANY` alone: XNU returns EINVAL when that is combined with
+ * `O_NOFOLLOW`. A search-only checkout opens like `cd` allows. Darwin's own
+ * values (identical on x86-64 and arm64), never the host's.
+ */
 const DARWIN_O_EXEC = 0x40000000;
 const DARWIN_O_DIRECTORY = 0x00100000;
 const DARWIN_O_NONBLOCK = 0x00000004;
@@ -100,6 +138,12 @@ const DARWIN_SEARCH_DIR_FLAGS =
   DARWIN_O_NONBLOCK |
   O_NOFOLLOW_ANY_DARWIN;
 
+/**
+ * Default adapter. On Linux, Node's stat does not report whether the birth
+ * time came from `statx`, so the default refuses Linux identities as
+ * unverifiable; callers inject a statx-capable `openDir` / `lstat`. It only
+ * serves the host platform: another target platform needs its own adapter.
+ */
 const DEFAULT_FS: CwdIdentityFs = {
   realpath: (p) => realpath(p),
   lstat: (p) => lstat(p, { bigint: true }),
@@ -131,6 +175,11 @@ const statxBirthtime = (s: StatIdentitySnapshot): boolean =>
   s.statxMask >>> 0 === s.statxMask &&
   (s.statxMask & LINUX_STATX_BTIME) !== 0;
 
+/**
+ * POSIX identities need a nonzero inode and a real birth time (on Linux,
+ * proven by `statx`): `(dev, ino)` alone matches a recycled inode, and the
+ * legacy-stat fallback reports `ctime`. Windows identities need the file ID.
+ */
 const verifiableIdentity = (id: PinnedCwdIdentity): boolean => {
   if (id.platform === 'win32')
     return typeof id.win32FileId === 'string' && id.win32FileId.length > 0;
@@ -155,6 +204,11 @@ export function samePinnedCwdIdentity(
   );
 }
 
+/**
+ * Opens `realPath` as a search-only directory without following links: macOS
+ * opens it with `O_SEARCH | O_NOFOLLOW_ANY`; Linux walks each component
+ * through `/proc/self/fd/<fd>/<seg>` as no-follow `O_PATH` directory handles.
+ */
 async function openPosixDirNoFollow(
   realPath: string,
   platform: 'darwin' | 'linux',
@@ -331,6 +385,14 @@ export async function resolvePinnedCwdIdentity(
   return lease.identity;
 }
 
+/**
+ * Admission pin that keeps the verified directory handle open until
+ * `release()`. While it is held the kernel cannot hand the inode to another
+ * directory (POSIX), and the no-`FILE_SHARE_DELETE` handle keeps the
+ * directory from being renamed or removed (Windows). Launch leases are
+ * checked against a held pin, so a recycled inode or a coarse birth time can
+ * never make a replacement directory match.
+ */
 export interface HeldPinnedCwd {
   readonly identity: PinnedCwdIdentity;
   isHeld(): boolean;
@@ -355,6 +417,10 @@ export async function holdPinnedCwd(
   };
 }
 
+/**
+ * Identity-only check. Without a held pin, a match across time relies on the
+ * birth time; use `withVerifiedPinnedCwd` with a held pin for launches.
+ */
 export async function verifyPinnedCwdIdentity(
   pinned: PinnedCwdIdentity,
   candidatePath: string,
@@ -372,6 +438,13 @@ export async function verifyPinnedCwdIdentity(
   }
 }
 
+/**
+ * Verifies `candidatePath` against a held admission pin and holds the newly
+ * verified directory handle open across `run`. On POSIX, `lease.dirFd` (and
+ * `lease.fdPath` on Linux) binds spawn directly to the verified directory
+ * object; on Windows, the native directory handle stays open across `run`.
+ * A released pin is refused.
+ */
 export async function withVerifiedPinnedCwd<T>(
   held: HeldPinnedCwd,
   candidatePath: string,

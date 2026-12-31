@@ -12,6 +12,10 @@ interface BrowserDownloadsButtonProps {
   browserId: string;
 }
 
+/**
+ * Opens the inspector's Files tab. While downloads are in flight it shows
+ * their combined progress as a ring, with their count as a badge.
+ */
 export function BrowserDownloadsButton({
   browserId,
 }: BrowserDownloadsButtonProps): JSX.Element {

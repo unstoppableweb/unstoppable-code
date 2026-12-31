@@ -18,23 +18,31 @@ import {
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
+/** Typing settles this long before a file search runs. */
 const FILE_SEARCH_DEBOUNCE_MS = 200;
 const FILE_SEARCH_LIMIT = 20;
 const OPERATION_OPTION_TEST_ID = 'feed-composer-operation-picker-option';
 
 export interface LedgerDraftFileSearchProps {
   readonly files: LedgerFilePicker;
+  /** The task whose files are found; a global scope has none. */
   readonly scope: LedgerTaskViewScope;
   readonly draft: LedgerViewDraft;
   readonly saving: boolean;
   readonly onChange: (patch: Partial<LedgerViewDraft>) => void;
 }
 
+/** The files a search found, and the scope it searched. */
 interface FoundFiles {
   readonly scopeKey: string;
   readonly files: readonly LedgerViewFileCandidate[];
 }
 
+/**
+ * Finds one of the scope's files and adds it to the draft's references. When
+ * the draft moves to another scope, the files found in the one it left never
+ * show, even for a moment: they can't be picked for the new one.
+ */
 export function LedgerDraftFileSearch({
   files,
   scope,
@@ -77,6 +85,7 @@ export function LedgerDraftFileSearch({
       query={query}
       onQueryChange={setQuery}
       results={current ? found.files : []}
+      // A query with no results of this scope yet is still being searched.
       searching={searching || (!current && query.trim().length > 0)}
       disabled={saving}
       onPick={(file) => {
@@ -101,15 +110,18 @@ export function LedgerDraftFileSearch({
 }
 
 export interface LedgerDraftOwnerPickerProps {
+  /** The field's visible label; the trigger takes `${labelId}-picker`. */
   readonly labelId: string;
   readonly draft: LedgerViewDraft;
   readonly owners: LedgerViewOwnersState;
   readonly saving: boolean;
+  /** Why no owner can be chosen yet; the picker waits. */
   readonly disabledReason?: string;
   readonly onOpen: () => void;
   readonly onChange: (patch: Partial<LedgerViewDraft>) => void;
 }
 
+/** The draft's owner: the person ("You") unless they choose another. */
 export function LedgerDraftOwnerPicker({
   labelId,
   draft,
@@ -155,6 +167,7 @@ export interface LedgerDraftOperationPickerProps {
   readonly onChange: (patch: Partial<LedgerViewDraft>) => void;
 }
 
+/** The open operation in this task that owns the new task. */
 export function LedgerDraftOperationPicker({
   client,
   scope,

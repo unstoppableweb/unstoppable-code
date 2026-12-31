@@ -10,8 +10,14 @@ import {
   SashState,
 } from '../../panels/sash';
 
+/**
+ * Orientation of the divider line itself:
+ * - `'vertical'`   — a vertical line that resizes content left/right.
+ * - `'horizontal'` — a horizontal line that resizes content up/down.
+ */
 export type SashOrientation = 'horizontal' | 'vertical';
 
+/** Pointer coordinates for a sash drag, mirroring the engine's sash event. */
 export interface SashDragEvent {
   readonly startX: number;
   readonly currentX: number;
@@ -22,13 +28,19 @@ export interface SashDragEvent {
 
 export interface SashProps {
   orientation: SashOrientation;
+  /** Fired once when a drag starts (pointer down on the sash). */
   onDragStart?: (event: SashDragEvent) => void;
+  /** Fired for every pointer move during a drag (live, not committed). */
   onChange?: (event: SashDragEvent) => void;
+  /** Fired once when a drag ends (pointer up). Commit sizes here. */
   onDragEnd?: () => void;
+  /** Fired when the user double-clicks the sash (reset affordance). */
   onReset?: () => void;
   disabled?: boolean;
+  /** Thickness of the sash hit area in pixels (falls back to the global sash size). */
   size?: number;
   className?: string;
+  /** Accessible label for the separator. @defaultValue `'Resize'` */
   ariaLabel?: string;
   ariaValueMin?: number;
   ariaValueMax?: number;
@@ -56,6 +68,13 @@ function toDragEvent(event: ISashEvent): SashDragEvent {
   };
 }
 
+/**
+ * Thin controlled React wrapper around the imperative panels Sash for
+ * consumers that need a lone divider without a SplitView. The engine owns
+ * the sash DOM, pointer handling, hover/active state, and drag cursor; this
+ * component adds the separator ARIA contract and keyboard arrow-key resize
+ * (emitted as a synthetic drag-start/change/drag-end sequence).
+ */
 export function Sash({
   orientation,
   onDragStart,
@@ -87,6 +106,8 @@ export function Sash({
     onReset,
   };
 
+  // Create/destroy the imperative sash. Recreated only when construction
+  // options (orientation, size) change; callbacks flow through latestRef.
   useLayoutEffect(() => {
     const host = hostRef.current;
 
@@ -146,6 +167,9 @@ export function Sash({
     sashElementRef.current =
       sashElement instanceof HTMLElement ? sashElement : null;
 
+    // Keyboard arrow-key resize: emitted as a synthetic drag sequence so
+    // consumers reuse the same live/commit callback discipline as pointer
+    // drags.
     const onKeyDown = (event: KeyboardEvent): void => {
       const latest = latestRef.current;
 
@@ -194,6 +218,9 @@ export function Sash({
       );
     }
 
+    // Construct the observer from the host element's own realm (window
+    // registry) so relayout tracks the window the sash actually lives in
+    // (doc 05 §7.8).
     const hostWindow = getWindow(host);
 
     if (typeof hostWindow.ResizeObserver !== 'undefined') {
@@ -211,6 +238,8 @@ export function Sash({
     };
   }, [orientation, size]);
 
+  // Enablement + ARIA contract, applied to the engine-owned sash element on
+  // every render (cheap attribute writes).
   useLayoutEffect(() => {
     const sash = sashRef.current;
     const element = sashElementRef.current;

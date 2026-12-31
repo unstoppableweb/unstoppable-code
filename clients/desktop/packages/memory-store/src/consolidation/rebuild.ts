@@ -6,8 +6,8 @@ import {
 } from '@canopy/memory-consolidation/chat-history-profile';
 import {
   inspectImportState,
-  isLiveImportEntry,
-  replaceImportState,
+  writeImportState,
+  writeImportStateRaw,
   type ImportState,
   type ImportStateInspection,
   type ImportStateStagedEntry,
@@ -20,7 +20,6 @@ import {
   LocalMemoryWriteAdmissionError,
   moveWithoutReplacing,
   readMemoryText,
-  undoNewMemoryFile,
 } from '../memory-files';
 import {
   ARCHIVE_DIRNAME,
@@ -33,6 +32,7 @@ import { listPendingInboxNotes, listPendingSources } from './pending-sources';
 import type { LocalMemoryWriteGuard } from '../snapshot-restore';
 import type { ConsolidationTaskResult } from './state';
 
+/** Upper bound on consolidation runs one rebuild performs. */
 export const MAX_REBUILD_CONSOLIDATION_RUNS = 100;
 
 const PRUNED_TOPIC_ARCHIVE_PREFIX = 'topic-';
@@ -80,10 +80,7 @@ export class RestageImportRefusedError extends Error {
 export type RestageImportCallback = (request: {
   readonly sourcePath: string;
   readonly previous: ImportStateStagedEntry;
-}) => Promise<{
-  readonly entry: ImportStateStagedEntry;
-  readonly stagedContent?: string;
-}>;
+}) => Promise<ImportStateStagedEntry>;
 
 export interface RestoredConsolidatedSources {
   inboxNotes: number;
@@ -311,8 +308,16 @@ export async function planConsolidatedSourceRestore(
 
 export interface StagedImportOriginals {
   stagedImports: string[];
-  writtenLedger: string;
   undo: () => Promise<boolean>;
+}
+
+async function unlinkIfPresent(filePath: string): Promise<void> {
+  try {
+    await assertMemoryScopeLockHeld();
+    await unlink(filePath);
+  } catch (error) {
+    if (!isNodeError(error, 'ENOENT')) throw error;
+  }
 }
 
 export class SourceRestoreError extends Error {
@@ -331,44 +336,27 @@ export class SourceRestoreError extends Error {
 
 export async function stageImportOriginalsAgain(
   scopeDir: string,
-  plan: ImportRestorePlan,
+  restages: readonly ImportRestage[],
   restageImport: RestageImportCallback,
 ): Promise<StagedImportOriginals> {
   const ledger = await inspectImportState(scopeDir);
-  if (ledger.kind !== 'present' || ledger.raw !== plan.originalLedger) {
+  if (ledger.kind !== 'present') {
     throw new Error('The import ledger changed before imports were staged.');
   }
   const stagedImports: string[] = [];
-  const removeStaged = new Map<string, () => Promise<void>>();
-  let writtenLedger: string | undefined;
+  let ledgerWritten = false;
   const undo = async (): Promise<boolean> => {
     const failures: unknown[] = [];
-    if (writtenLedger !== undefined) {
-      await replaceImportState(scopeDir, writtenLedger, ledger.raw).catch(
-        (error: unknown) => failures.push(error),
+    for (const stagedAs of stagedImports) {
+      await unlinkIfPresent(join(scopeDir, stagedAs)).catch((error: unknown) =>
+        failures.push(error),
       );
     }
-    try {
-      const current = await inspectImportState(scopeDir);
-      if (current.kind === 'invalid') {
-        throw new Error('Cannot check the current import ledger.');
-      }
-      if (current.kind === 'present' && current.raw !== ledger.raw) {
-        for (const entry of Object.values(current.state.sources)) {
-          if (
-            isLiveImportEntry(entry) &&
-            entry.consolidatedAt === undefined &&
-            removeStaged.delete(entry.stagedAs)
-          ) {
-            failures.push(new Error('A staged import is now in use.'));
-          }
-        }
-      }
-      for (const remove of removeStaged.values()) {
-        await remove().catch((error: unknown) => failures.push(error));
-      }
-    } catch (error) {
-      failures.push(error);
+    stagedImports.length = 0;
+    if (ledgerWritten) {
+      await writeImportStateRaw(scopeDir, ledger.raw).catch((error: unknown) =>
+        failures.push(error),
+      );
     }
     for (const failure of failures) {
       process.emitWarning(
@@ -383,31 +371,19 @@ export async function stageImportOriginalsAgain(
     sources: { ...ledger.state.sources },
   };
   try {
-    for (const { sourcePath } of plan.restages) {
+    for (const { sourcePath } of restages) {
       const current = state.sources[sourcePath];
       if (current === undefined || !('stagedAs' in current)) {
         throw new Error(
           'The import ledger changed before imports were staged.',
         );
       }
-      const { entry, stagedContent } = await restageImport({
-        sourcePath,
-        previous: current,
-      });
-      if (stagedContent !== undefined) {
-        removeStaged.set(
-          entry.stagedAs,
-          undoNewMemoryFile(
-            scopeDir,
-            join(scopeDir, entry.stagedAs),
-            stagedContent,
-          ),
-        );
-      }
+      const entry = await restageImport({ sourcePath, previous: current });
       stagedImports.push(entry.stagedAs);
       state.sources[sourcePath] = entry;
     }
-    writtenLedger = await replaceImportState(scopeDir, ledger.raw, state);
+    ledgerWritten = true;
+    await writeImportState(scopeDir, state);
   } catch (error) {
     throw new SourceRestoreError(
       error,
@@ -419,12 +395,11 @@ export async function stageImportOriginalsAgain(
         : undefined,
     );
   }
-  return { stagedImports, writtenLedger, undo };
+  return { stagedImports: [...stagedImports], undo };
 }
 
 export interface RestoredSourcesHandle extends RestoredConsolidatedSources {
   restoredImports: string[];
-  expectedLedger: string | null;
   duplicateInboxNotes: Set<string>;
   undo: () => Promise<boolean>;
 }
@@ -434,7 +409,7 @@ export async function restoreConsolidatedSources(
   plan: ImportRestorePlan,
 ): Promise<RestoredSourcesHandle> {
   const moves: SourceMove[] = [];
-  let writtenLedger: string | undefined;
+  let ledgerWritten = false;
   const undo = async (): Promise<boolean> => {
     const failures: unknown[] = [];
     for (const move of [...moves].reverse()) {
@@ -443,12 +418,10 @@ export async function restoreConsolidatedSources(
       );
     }
     moves.length = 0;
-    if (writtenLedger !== undefined && plan.originalLedger !== null) {
-      await replaceImportState(
-        scopeDir,
-        writtenLedger,
-        plan.originalLedger,
-      ).catch((error: unknown) => failures.push(error));
+    if (ledgerWritten && plan.originalLedger !== null) {
+      await writeImportStateRaw(scopeDir, plan.originalLedger).catch(
+        (error: unknown) => failures.push(error),
+      );
     }
     for (const failure of failures) {
       process.emitWarning(
@@ -472,17 +445,13 @@ export async function restoreConsolidatedSources(
       await moveWithoutReplacing(scopeDir, from, to);
       moves.push({ from, to });
     }
-    if (plan.ledger !== null && plan.originalLedger !== null) {
-      writtenLedger = await replaceImportState(
-        scopeDir,
-        plan.originalLedger,
-        plan.ledger,
-      );
+    if (plan.ledger !== null) {
+      ledgerWritten = true;
+      await writeImportState(scopeDir, plan.ledger);
     }
     return {
       inboxNotes,
       imports: plan.restores.length,
-      expectedLedger: writtenLedger ?? plan.originalLedger,
       restoredImports: plan.restores.map((restore) => restore.stagedAs),
       duplicateInboxNotes,
       undo,
@@ -505,7 +474,6 @@ export async function consolidatedSourcesFullyRestored(
   const plan = await planConsolidatedSourceRestore(scopeDir);
   return (
     plan.ok &&
-    plan.imports.originalLedger === restored.expectedLedger &&
     plan.imports.restores.length === 0 &&
     plan.imports.restages.length === 0 &&
     plan.imports.ledger === null
@@ -751,6 +719,7 @@ export async function drainConsolidation(
     try {
       result = await options.runOnce();
     } catch (error) {
+      // A refused write cannot become a failed run that onRun persists.
       if (error instanceof LocalMemoryWriteAdmissionError) throw error;
       result = {
         status: 'failed',

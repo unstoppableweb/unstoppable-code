@@ -1,3 +1,11 @@
+// S0.3 probe: turns the raw event slices recorded during one case into the
+// evidence shape that vectors.mjs classifies. Pure; unit tested.
+//
+// "Attributed" always means "attributed to the tab under test": a
+// webRequest/handler event whose webContentsId is that tab, or a gateway
+// decision carrying that tab's lease token. Events with no webContentsId are
+// kept as unattributed evidence; other tabs' events are ignored.
+
 const HANDLER_KINDS = Object.freeze({
   'file-chooser': 'file-chooser',
   device: 'device',
@@ -10,6 +18,18 @@ const HANDLER_KINDS = Object.freeze({
 const LEASED_CAPABILITY_OBSERVED =
   /(notifications:granted|geo:granted|media:granted|clipboard:resolved)/;
 
+/**
+ * @param {{
+ *   spec: { tab: 'leased'|'control', handler?: string, query?: string },
+ *   tabId: number,
+ *   leaseToken: string|null,
+ *   listener: Array<{ webContentsId: number|null, cancel: boolean, resourceType: string, reason: string }>,
+ *   gateway: Array<{ decision: string, attribution: string|null, addressClass: string, kind: string, reason: string }>,
+ *   handlers: Array<{ kind: string, decision: string, webContentsId: number|null, permission?: string }>,
+ *   destinationHits: number,
+ *   page: { exercised: boolean, outcome: string|null, error: string|null },
+ * }} input
+ */
 export function extractEvidence(input) {
   const {
     spec,
@@ -78,6 +98,10 @@ export function extractEvidence(input) {
   };
 }
 
+/**
+ * Whether the observable side effect matches the expectation: a leased tab
+ * never gets the capability, a control tab keeps it.
+ */
 export function handlerSatisfied(spec, outcome, own) {
   const leased = spec.tab === 'leased';
   const text = String(outcome ?? '');
@@ -111,6 +135,11 @@ export function handlerSatisfied(spec, outcome, own) {
   }
 }
 
+/**
+ * Replaces credentials and the query string before a URL enters the report.
+ * Nonces and ports stay; nothing in the probe carries user data, but the
+ * report format should not normalise recording raw URLs.
+ */
 export function redactUrl(value) {
   try {
     const url = new URL(value);

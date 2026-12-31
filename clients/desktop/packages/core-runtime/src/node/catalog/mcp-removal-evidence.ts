@@ -19,20 +19,29 @@ export type McpRemovalLeaf =
   | { kind: 'file'; identity: McpRemovalLeafIdentity }
   | { kind: 'unexpected' };
 
+/** Paths and all durability/permission decisions are supplied by the trusted host. */
 export interface McpRemovalEvidenceHost {
+  /** Exclusive, private operation directory, durably linked up to the data root. */
   createOperation(recoveryId: string): Promise<void>;
+  /** Refuse symlinked/non-private operation directories; never chmod the source. */
   assertPrivateOperation(recoveryId: string): Promise<void>;
   source(serverId: string): Promise<McpRemovalLeaf>;
   evidence(recoveryId: string): Promise<McpRemovalLeaf>;
+  /** Bounded UTF-8 read of the regular, non-symlinked receipt (at most 128 KiB). */
   readReceipt(recoveryId: string): Promise<string>;
+  /** Durable private write; exclusive for prepare, atomic replacement thereafter. */
   writeReceipt(receipt: McpRemovalReceipt, exclusive: boolean): Promise<void>;
+  /** Flush the receipt's folder without rewriting the receipt. */
   flushReceipt(recoveryId: string): Promise<void>;
+  /** Rename only. Never unlink, copy-and-delete or replace an evidence leaf. */
   moveToEvidence(serverId: string, recoveryId: string): Promise<void>;
+  /** Flush the private directory, and the source directory when a leaf moved. */
   flushCustody(
     serverId: string,
     recoveryId: string,
     sourceExisted: boolean,
   ): Promise<void>;
+  /** Bounded scan; fail rather than truncating if the bound is exceeded. */
   listOperations(limit: number): Promise<string[]>;
 }
 
@@ -46,6 +55,7 @@ export type McpRemovalEvidenceCode =
   | 'leaf_unreadable'
   | 'stage_order';
 
+/** Deliberately excludes paths, raw documents and underlying parser diagnostics. */
 export class McpRemovalEvidenceError extends Error {
   constructor(readonly code: McpRemovalEvidenceCode) {
     super(
@@ -94,6 +104,11 @@ export function mcpRemovalLeafIdentity(
   return leaf.kind === 'file' ? leaf.identity : null;
 }
 
+/**
+ * Bounded removal-only custody, not general config/index publication recovery.
+ * The repository must hold its server lease and a short disk-queue turn for
+ * each call. Token cleanup and reference rewriting happen between calls.
+ */
 export class McpConfigRemovalEvidence {
   constructor(private readonly host: McpRemovalEvidenceHost) {}
 
@@ -129,6 +144,7 @@ export class McpConfigRemovalEvidence {
       throw new McpRemovalEvidenceError('receipt_limit');
     const receipts: McpRemovalReceipt[] = [];
     for (const id of ids) {
+      // A damaged receipt cannot be treated as proof that no recovery exists.
       if (!UUID_RE.test(id))
         throw new McpRemovalEvidenceError('receipt_unusable');
       await this.host.assertPrivateOperation(id);
@@ -139,6 +155,8 @@ export class McpConfigRemovalEvidence {
           throw new McpRemovalEvidenceError('receipt_unusable');
         parsed = McpRemovalReceiptSchema.parse(JSON.parse(text));
       } catch (error) {
+        // A crash before the prepared receipt can leave an empty directory.
+        // It is not a recovery and is never deleted automatically.
         if (
           isAbsentError(error) &&
           (await this.host.evidence(id)).kind === 'absent'
@@ -156,6 +174,7 @@ export class McpConfigRemovalEvidence {
   async prepare(options: {
     serverId: string;
     source: McpRemovalLeafIdentity | null;
+    /** Null requires exact server-scoped cleanup by the OAuth owner. */
     configIds: string[] | null;
   }): Promise<McpRemovalReceipt> {
     const receipt = McpRemovalReceiptSchema.parse({
@@ -168,6 +187,8 @@ export class McpConfigRemovalEvidence {
       credentials: false,
       index: 'pending',
     });
+    // Schema-valid config IDs can still exceed the bounded receipt reader.
+    // Server-scoped OAuth cleanup does not require these optional identities.
     if (
       Buffer.byteLength(JSON.stringify(receipt), 'utf8') >
       MCP_REMOVAL_RECEIPT_MAX_BYTES
@@ -180,6 +201,8 @@ export class McpConfigRemovalEvidence {
       )
     )
       throw new McpRemovalEvidenceError('source_changed');
+    // The bounded scan refuses a larger store, which would block inspection
+    // and repair of every server, so refuse the new receipt instead.
     if (
       (await this.host.listOperations(MCP_REMOVAL_MAX_RECEIPTS)).length >=
       MCP_REMOVAL_MAX_RECEIPTS
@@ -211,6 +234,7 @@ export class McpConfigRemovalEvidence {
         !sameMcpRemovalLeaf(receipt.source, evidence)
       )
         throw new McpRemovalEvidenceError('evidence_conflict');
+      // Includes a same-ID replacement after the original rename. Never adopt it.
       if (source !== null) throw new McpRemovalEvidenceError('source_changed');
     } else if (receipt.source !== null) {
       if (receipt.custody || source === null)
@@ -223,6 +247,7 @@ export class McpConfigRemovalEvidence {
     return { receipt, evidence };
   }
 
+  /** Read-only incarnation fence before binding a pending uninstall pointer. */
   async validateCustody(
     serverId: string,
     id: string,
@@ -233,6 +258,8 @@ export class McpConfigRemovalEvidence {
   async takeCustody(serverId: string, id: string): Promise<McpRemovalReceipt> {
     const { receipt, evidence } = await this.readCustodyState(serverId, id);
     if (evidence === null && receipt.source !== null) {
+      // The private exclusive directory and the repository's lock exclude
+      // owned races. Another OS process inside private storage is not excluded.
       await this.host.moveToEvidence(serverId, id);
       if (
         !sameMcpRemovalLeaf(
@@ -244,6 +271,7 @@ export class McpConfigRemovalEvidence {
       if (mcpRemovalLeafIdentity(await this.host.source(serverId)) !== null)
         throw new McpRemovalEvidenceError('source_changed');
     }
+    // Also re-flush on prepared-receipt replay after a crash just after rename.
     await this.host.flushCustody(serverId, id, receipt.source !== null);
     if (receipt.custody) return receipt;
     const next = { ...receipt, custody: true };
@@ -251,6 +279,7 @@ export class McpConfigRemovalEvidence {
     return next;
   }
 
+  /** The source must remain absent before later cleanup/reconciliation. */
   async assertRemoved(
     serverId: string,
     id: string,
@@ -265,6 +294,10 @@ export class McpConfigRemovalEvidence {
     return receipt;
   }
 
+  /**
+   * Idempotent: a receipt that already records the stage is not rewritten,
+   * only re-flushed, since its rename may have landed before a failed flush.
+   */
   async confirmCredentials(
     serverId: string,
     id: string,

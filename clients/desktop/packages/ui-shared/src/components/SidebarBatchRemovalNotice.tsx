@@ -9,19 +9,26 @@ import {
   type SidebarBatchUnitLabel,
 } from './worktree-count-label';
 
+/** `remove` when the queued batches mix archive and delete. */
 export type SidebarBatchRemovalVerb = 'archive' | 'delete' | 'remove';
 
 export interface SidebarBatchRemovalNoticeProps {
   readonly verb: SidebarBatchRemovalVerb;
+  /** Names the queued rows; a queue that mixes kinds names them as items. */
   readonly unitLabel: SidebarBatchUnitLabel;
   readonly running: boolean;
+  /** Stop was pressed; the in-flight removal still finishes. */
   readonly stopRequested: boolean;
   readonly total: number;
+  /** Removed successfully. */
   readonly done: number;
   readonly failed: number;
   readonly skipped: number;
+  /** Still pending: queued while running, or dropped by Stop once idle. */
   readonly notStarted: number;
+  /** Rows already gone whose background cleanup still runs. */
   readonly cleanupRunning?: number;
+  /** Of `failed`, those whose background cleanup failed after the row left. */
   readonly lateFailed?: number;
   readonly onStop: () => void;
   readonly onShowDetails: () => void;
@@ -40,6 +47,12 @@ const PAST: Readonly<Record<SidebarBatchRemovalVerb, string>> = {
   remove: 'Removed',
 };
 
+/**
+ * Bulk removal of sidebar rows (CAN-3975) running in the background: progress with
+ * Stop while the queue drains, then what did not finish, with Details.
+ * Renders nothing when everything succeeded; the rows leaving is the outcome.
+ * Pure display; the rail feeds it the queue's counts.
+ */
 export function SidebarBatchRemovalNotice({
   verb,
   unitLabel,
@@ -127,13 +140,20 @@ const PRESENT: Readonly<Record<SidebarBatchRemovalVerb, string>> = {
 export interface SidebarBatchCleanupFailureNoticeProps {
   readonly verb: SidebarBatchRemovalVerb;
   readonly unitLabel: SidebarBatchUnitLabel;
+  /** Names of the batch's rows whose background cleanup failed. */
   readonly failedLabels: readonly string[];
+  /** The batch's rows whose background cleanup still runs. */
   readonly cleanupRunning: number;
   readonly onShowDetails: () => void;
   readonly onDismiss: () => void;
   readonly testId?: string;
 }
 
+/**
+ * A finished batch whose rows already left the rail, reporting cleanup that
+ * failed afterwards (the rows are back). Further failures from the same
+ * batch join it; it says so while more cleanup still runs.
+ */
 export function SidebarBatchCleanupFailureNotice({
   verb,
   unitLabel,

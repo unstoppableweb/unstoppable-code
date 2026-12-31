@@ -17,12 +17,18 @@ import type { SubscriptionPlanPricingRow } from '@canopy/protocol/telemetry';
 import { formatUsd } from '../statistics/format';
 import { formatProviderLabel } from '../statistics/run-display';
 
+/**
+ * The plan pricing card's row and loading state, light so the organization
+ * Settings route skeleton can draw them before the page's sections load.
+ */
+
 export const PLAN_PRICING_TITLE = 'AI provider plan pricing';
 export const PLAN_PRICING_SUBTITLE =
   'Monthly prices for your AI provider plans, used in Statistics estimates.';
 
 export interface PlanRowViewProps {
   readonly plan: SubscriptionPlanPricingRow;
+  /** The override being typed. */
   readonly draft: string;
   readonly canEdit: boolean;
   readonly saving: boolean;
@@ -31,6 +37,7 @@ export interface PlanRowViewProps {
   readonly onClear: () => void;
 }
 
+/** One plan: what it is, its prices, and its override field. */
 export function PlanRowView({
   plan,
   draft,
@@ -118,6 +125,7 @@ export function PlanRowView({
 
 const noop = (): void => undefined;
 
+/** Sample plans for the loading state: plain, of the loaded shape. */
 const SAMPLE_PLANS: readonly SubscriptionPlanPricingRow[] = [
   {
     planKey: 'sample-plan-1',
@@ -141,6 +149,7 @@ const SAMPLE_PLANS: readonly SubscriptionPlanPricingRow[] = [
   },
 ];
 
+/** The plans while they load: the real rows with sample plans. */
 export function PlanPricingSkeleton(): JSX.Element {
   return (
     <Skeleton
@@ -167,6 +176,7 @@ export function PlanPricingSkeleton(): JSX.Element {
   );
 }
 
+/** The whole card before the page loads. */
 export function PlanPricingCardSkeleton(): JSX.Element {
   return (
     <section className={SETTINGS_CARD_CLASS}>

@@ -14,6 +14,8 @@ import {
   CatalogCollectionStoreIdSchema,
 } from './collection-store';
 
+// Only the daemon supplies the verified snapshot. The desktop can acknowledge
+// a waiting request but cannot choose an alias, owner or revision in its reply.
 const correlation = { requestId: z.uuid(), revision: z.uuid() };
 const binding = z.strictObject({
   localId: CatalogCollectionStoreIdSchema,
@@ -49,6 +51,8 @@ const skillBinding = binding
   });
 export type SkillReceiptBinding = z.output<typeof skillBinding>;
 const item = z.strictObject({
+  // Only an acknowledged bind can advance to publication. A lost bind
+  // therefore leaves an invisible reservation that recovery discards.
   skill: z
     .discriminatedUnion('phase', [
       z.strictObject({ phase: z.literal('bind'), origin: skillBinding }),
@@ -58,6 +62,8 @@ const item = z.strictObject({
     .optional(),
   ...correlation,
   deadlineAtMs: z.int().positive(),
+  // A null binding closes the reservation. Main determines the outcome
+  // from the actual durable revision, never from a caller's success bit.
   binding: binding.nullable(),
 });
 export type CollectionReceiptRequest = z.output<typeof item>;

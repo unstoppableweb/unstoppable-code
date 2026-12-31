@@ -49,10 +49,24 @@ import {
 } from '../share/usePublicShareLanding';
 import { AgentDetailsSection } from './LocalAgentMarketplaceDetail';
 
+/**
+ * Marketplace details for the kinds a recipient reaches only through a share:
+ * an agent, a project template and a plugin reference. The page shell's
+ * header (CAN-4266) says what each is, who shared it and with whom, from the
+ * `*DetailHeader` builders in `sharedResourceDetailHeaders`; the body adds its facts and the one
+ * `Install` action, which opens the shared install review (CAN-3710) and
+ * lands on the result. An owner's Unshare lives in the header's ⋯ menu.
+ */
+
+/** Opens the install review for a shared resource listed in the app. */
 function openInstallReview(link: DeepLinkShareOpenEvent): void {
   useNavigationStore.getState().openShareInstall(link, 'in-app');
 }
 
+/**
+ * The revision a shared agent's page shows: the share's own read once it
+ * landed, the list's summary until then.
+ */
 function shownAgentRevision(
   agent: SharedAgentSummary,
   detail: SharedAgentDetail | null,
@@ -65,6 +79,7 @@ function shownAgentRevision(
     : { contentHash: agent.contentHash };
 }
 
+/** The detail's one action: `Install`, when there is something to install. */
 function InstallAction({
   link,
   name,
@@ -74,6 +89,7 @@ function InstallAction({
   link: DeepLinkShareOpenEvent | null;
   name: string;
   testId: string;
+  /** Opens the review; a shared agent's pins the revision shown. */
   open?: (link: DeepLinkShareOpenEvent) => void;
 }): JSX.Element | null {
   if (link === null) return null;
@@ -94,6 +110,11 @@ function InstallAction({
   );
 }
 
+/**
+ * A shared agent's full definition. The list's summary carries only a short
+ * instructions preview, so the page reads the share itself, keyed by id so a
+ * stale read never shows under another agent.
+ */
 function useSharedAgentRead(agentId: string): {
   readonly detail: SharedAgentDetail | null;
   readonly error: string | null;
@@ -138,6 +159,7 @@ function useSharedAgentRead(agentId: string): {
   };
 }
 
+/** What stands in for a shared agent's definition until it can be read. */
 function SharedAgentReadNotice({
   error,
   onRetry,
@@ -167,6 +189,10 @@ export interface SharedAgentMarketplaceDetailProps {
   agent: SharedAgentSummary;
 }
 
+/**
+ * A shared agent, laid out as an installed agent's page: Details, then
+ * Instructions and Plugins from the share's own definition.
+ */
 export function SharedAgentMarketplaceDetail({
   agent,
 }: SharedAgentMarketplaceDetailProps): JSX.Element {
@@ -190,10 +216,13 @@ export function SharedAgentMarketplaceDetail({
           detail?.agent.baseModel ?? agent.baseModel,
           getModelDisplayName,
         )}
+        // One record for every row: the revision Install pins (the share's own
+        // read once landed), since a republish can change both under one id.
         modelId={(detail ?? agent).modelId}
         updatedAt={(detail ?? agent).updatedAt}
       />
       {detail ? (
+        // Instructions are prompt content, not a label.
         <div className={POSTHOG_REPLAY_BLOCK_CLASS}>
           <AgentDefinitionSummary
             instructions={detail.agent.instructions}
@@ -207,6 +236,11 @@ export function SharedAgentMarketplaceDetail({
   );
 }
 
+/**
+ * New Customize's page for a team-shared agent: the tile's identity and Add,
+ * and the share's own definition (its plugins and skills, its instructions),
+ * read as the Portal reads it.
+ */
 export function SharedAgentLayoutDetail({
   agent,
   identity,
@@ -218,6 +252,7 @@ export function SharedAgentLayoutDetail({
     readonly logo: ReactNode;
     readonly publisher: ReactNode;
   };
+  /** Shared by you, for the owner. */
   settings?: ReactNode;
 }): JSX.Element {
   const { detail, error, retry } = useSharedAgentRead(agent.id);
@@ -226,6 +261,8 @@ export function SharedAgentLayoutDetail({
     externalId: agent.id,
     scope: agent.shareScope,
   });
+  // The tile's primary: Add (the install review), or Installed for the
+  // author's own linked copy.
   const installed = identity.entry.state === 'installed';
   const primary = customizeRowAction({
     entry: identity.entry,
@@ -251,6 +288,7 @@ export function SharedAgentLayoutDetail({
         <DetailActionBar
           primary={
             <CustomizeRowSplitButton
+              // The title names it; labels keep its name out of replay.
               entryName="this model preset"
               idPrefix={`shared-agent-detail-${agent.id}`}
               action={{
@@ -265,6 +303,7 @@ export function SharedAgentLayoutDetail({
         />
       }
       source={identity.entry.sourceLabel}
+      // The share's own definition once read; the list's summary until then.
       baseModel={describeAgentBaseModel(
         detail?.agent.baseModel ?? agent.baseModel,
       )}
@@ -286,6 +325,7 @@ export interface SharedBlueprintMarketplaceDetailProps {
   blueprint: WorkspaceTemplateShareSummary;
 }
 
+/** Member-authorized project-template detail and hash-pinned install flow. */
 export function SharedBlueprintMarketplaceDetail({
   blueprint,
 }: SharedBlueprintMarketplaceDetailProps): JSX.Element {
@@ -304,6 +344,10 @@ export interface SharedPluginMarketplaceDetailProps {
   plugin: SharedPluginSummary;
 }
 
+/**
+ * A shared plugin reference. Nothing is copied with it: the share names a
+ * plugin by its source, and Install installs that plugin from the local catalog.
+ */
 export function SharedPluginMarketplaceDetail({
   plugin,
 }: SharedPluginMarketplaceDetailProps): JSX.Element {

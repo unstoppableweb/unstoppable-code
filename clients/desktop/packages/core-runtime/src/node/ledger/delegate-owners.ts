@@ -1,30 +1,54 @@
 import type { LedgerContainer } from '@canopy/protocol/canopy-core';
-import { DELEGATION_STORAGE_RECORD_LIMIT } from '@canopy/protocol/delegation/discovery';
 
+/*
+ * The port through which managed delegation offers its retained delegates to
+ * the Ledger as owner candidates. Managed delegation registers its source
+ * when it first loads, so the Ledger never loads delegation, and this module
+ * imports nothing that could: the delegation bundle depends on it without
+ * pulling in the Ledger's own module graph.
+ */
+
+/**
+ * A retained managed delegate that can still accept a continuation under the
+ * current delegation policy, as the delegation host reports it. Its root chat
+ * must also be live for it to be selectable.
+ */
 export interface LedgerLiveDelegate {
+  /** The durable delegation ID: the delegate's actor in every ledger. */
   readonly delegationId: string;
+  /** The delegate's task description, its display name. */
   readonly description: string;
+  /** Its current run generation; eligibility tokens bind it. */
   readonly runGeneration: number;
+  /** The chat the delegation belongs to. */
   readonly rootChatId: string;
+  /** Orders owner candidates; null when unknown. */
   readonly createdAt: string | null;
 }
 
+/** Lists a container's retained delegates that can accept a continuation. */
 export type LedgerDelegateLivenessSource = (
   container: LedgerContainer,
 ) => Promise<readonly LedgerLiveDelegate[]>;
 
 let registeredSource: LedgerDelegateLivenessSource | undefined;
 
+/** Registers the delegation host's source; undefined removes it. */
 export function registerLedgerDelegateSource(
   source: LedgerDelegateLivenessSource | undefined,
 ): void {
   registeredSource = source;
 }
 
+/**
+ * The container's retained delegates from the registered delegation host;
+ * none until one registered, and none when it fails.
+ */
 export async function readLedgerContainerLiveDelegates(
   container: LedgerContainer,
 ): Promise<readonly LedgerLiveDelegate[]> {
   const source = registeredSource;
+  // A global (workflow) Ledger has no chats, so no delegates of them.
   if (source === undefined || container.kind === 'global') return [];
   try {
     return await source(container);
@@ -33,81 +57,17 @@ export async function readLedgerContainerLiveDelegates(
   }
 }
 
+/** Whose delegates a lineage read asks for: a root chat or a delegation. */
 export type LedgerDelegateLineageOwner =
   | { readonly kind: 'chat'; readonly chatId: string }
   | { readonly kind: 'managed_delegation'; readonly delegationId: string };
 
-export interface LedgerDelegateLink {
-  readonly delegationId: string;
-  readonly rootChatId: string;
-  readonly parentDelegationId?: string;
-}
-
-export function ledgerDelegateDescendants(
-  records: readonly LedgerDelegateLink[],
-  owner: LedgerDelegateLineageOwner,
-): readonly string[] {
-  if (records.length > DELEGATION_STORAGE_RECORD_LIMIT)
-    throw new Error('Retained delegation lineage exceeded its storage bound');
-
-  const rootChatId =
-    owner.kind === 'chat'
-      ? owner.chatId
-      : records.find((record) => record.delegationId === owner.delegationId)
-          ?.rootChatId;
-  if (rootChatId === undefined) return [];
-  const rootRecords = records.filter(
-    (record) => record.rootChatId === rootChatId,
-  );
-  const recordIds = new Set(rootRecords.map((record) => record.delegationId));
-  const children = new Map<string, string[]>();
-  const rootIds: string[] = [];
-  for (const record of rootRecords) {
-    if (record.parentDelegationId === undefined) {
-      rootIds.push(record.delegationId);
-      continue;
-    }
-    if (!recordIds.has(record.parentDelegationId))
-      throw new Error('Retained delegation lineage has a missing parent');
-    const siblings = children.get(record.parentDelegationId) ?? [];
-    siblings.push(record.delegationId);
-    children.set(record.parentDelegationId, siblings);
-  }
-
-  const allVisited = new Set<string>();
-  const queue = [...rootIds];
-  let offset = 0;
-  while (offset < queue.length) {
-    const delegationId = queue[offset];
-    offset += 1;
-    if (allVisited.has(delegationId))
-      throw new Error('Retained delegation lineage contains a cycle');
-    allVisited.add(delegationId);
-    for (const childId of children.get(delegationId) ?? []) queue.push(childId);
-  }
-  if (allVisited.size !== rootRecords.length)
-    throw new Error('Retained delegation lineage is not rooted');
-
-  if (owner.kind === 'chat') return queue;
-  if (!recordIds.has(owner.delegationId)) return [];
-  const descendants: string[] = [];
-  const visited = new Set<string>([owner.delegationId]);
-  const childQueue = [owner.delegationId];
-  offset = 0;
-  while (offset < childQueue.length) {
-    const delegationId = childQueue[offset];
-    offset += 1;
-    for (const childId of children.get(delegationId) ?? []) {
-      if (visited.has(childId))
-        throw new Error('Retained delegation lineage contains a cycle');
-      visited.add(childId);
-      descendants.push(childId);
-      childQueue.push(childId);
-    }
-  }
-  return descendants;
-}
-
+/**
+ * Lists the durable IDs of every retained delegation under an owner in a
+ * container, at any depth: a chat's whole tree, or a delegation's own
+ * delegates and theirs. Settled and stopped delegations count; their entries
+ * stay theirs until handed back.
+ */
 export type LedgerDelegateLineageSource = (
   container: LedgerContainer,
   owner: LedgerDelegateLineageOwner,
@@ -115,12 +75,17 @@ export type LedgerDelegateLineageSource = (
 
 let registeredLineageSource: LedgerDelegateLineageSource | undefined;
 
+/** Registers the delegation host's lineage source; undefined removes it. */
 export function registerLedgerDelegateLineageSource(
   source: LedgerDelegateLineageSource | undefined,
 ): void {
   registeredLineageSource = source;
 }
 
+/**
+ * The owner's delegations at any depth, or null when no source is registered
+ * or it fails: then a caller may change only its own entries.
+ */
 export async function readLedgerDelegateLineage(
   container: LedgerContainer,
   owner: LedgerDelegateLineageOwner,
@@ -134,6 +99,14 @@ export async function readLedgerDelegateLineage(
   }
 }
 
+/**
+ * Lists an owner's own new delegations: durable (admitted, possibly queued or
+ * still preparing) but not yet able to accept a continuation, so the retained
+ * delegate source leaves them out. The Ledger accepts these as owner
+ * candidates only for that owner, so a parent can hand its new delegate its
+ * tasks before the delegate starts, without widening eligibility for anyone
+ * else.
+ */
 export type LedgerNewDelegateSource = (
   container: LedgerContainer,
   owner: LedgerDelegateLineageOwner,
@@ -141,12 +114,14 @@ export type LedgerNewDelegateSource = (
 
 let registeredNewDelegateSource: LedgerNewDelegateSource | undefined;
 
+/** Registers the delegation host's new-delegate source; undefined removes it. */
 export function registerLedgerNewDelegateSource(
   source: LedgerNewDelegateSource | undefined,
 ): void {
   registeredNewDelegateSource = source;
 }
 
+/** The owner's new delegations; none when no source or it fails. */
 export async function readLedgerNewDelegates(
   container: LedgerContainer,
   owner: LedgerDelegateLineageOwner,

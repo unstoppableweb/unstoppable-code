@@ -1,4 +1,11 @@
 #!/usr/bin/env node
+// Codex half of the browser-agent Phase 0 probe (spikes S0.1 and S0.2).
+// Spawned by provider-probe.mjs only: `node --import tsx provider/codex/run.mjs`
+// with a synthetic HOME/CODEX_HOME and a hard deadline. Do not run directly.
+//
+// Planning evidence tooling: no production, performance or model-quality
+// claims. All inference is the local scripted mock on a loopback capture
+// listener; all timings are "mock/loopback, not release performance".
 import { execFile } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { readFile, unlink, writeFile } from 'node:fs/promises';
@@ -32,7 +39,6 @@ import {
 import { isInside, listFiles } from '../shared/synthetic-root.mjs';
 import { planFixtures, writeFixtures } from './config-fixture.mjs';
 import {
-  DELEGATION_PROFILE_SOURCES,
   PROBE_CONFIG_ARGS,
   checkDelegationProfileDrift,
 } from './drift-guard.mjs';
@@ -178,6 +184,7 @@ async function pidsGone(pids) {
   };
 }
 
+// A deadline hit writes whatever exists, then exits with EXIT.crash.
 armChildDeadline(deadlineMs, async () => {
   notes.push('child deadline reached; partial report');
   await writeFinalReport().catch(() => {});
@@ -185,6 +192,7 @@ armChildDeadline(deadlineMs, async () => {
 });
 
 async function main() {
+  // 1. Capture listener + fixtures --------------------------------------
   const cap = await startCapture();
   state.cap = cap;
   listenPorts.push(cap.port);
@@ -213,6 +221,7 @@ async function main() {
     'project/AGENTS.override.md shadows project/AGENTS.md in Codex (override wins per directory); projectInstructions may therefore not be live in the control and is then reported blocked.',
   );
 
+  // 2. Runtime + profile ---------------------------------------------------
   const runtimeModule =
     await import('@canopy/execution-engine/node/codex-runtime/index.ts');
   const runtime = runtimeModule.default ?? runtimeModule;
@@ -228,21 +237,24 @@ async function main() {
     logicalWorkspaceEnvironmentId: 'bap0-probe:delegation',
     configArgs: [...PROBE_CONFIG_ARGS],
   };
-  const profileSources = await Promise.all(
-    DELEGATION_PROFILE_SOURCES.map((file) =>
-      readFile(path.join(REPO_ROOT, file), 'utf8'),
+  const routeSource = await readFile(
+    path.join(
+      REPO_ROOT,
+      'apps/desktop-app/src/main/agents/delegation/route-runtime.ts',
     ),
+    'utf8',
   );
-  const drift = checkDelegationProfileDrift(profileSources.join('\n'));
+  const drift = checkDelegationProfileDrift(routeSource);
   const profileId = pick(runtime, 'resolveCodexSpawnProfile')(profile).id;
   identity.profileId = profileId;
   rec('canonical.pool-profile', 'launch', toStatus(drift.status), {
     profile,
     profileId,
     drift,
-    note: 'Probe re-declares the production delegation profile (no mockProviderId); the DELEGATION_PROFILE_SOURCES text is compared, not imported.',
+    note: 'Probe re-declares the production delegation profile (no mockProviderId); route-runtime.ts source text compared, not imported.',
   });
 
+  // Binary + version (run with the synthetic environment; this starts `codex --version` only).
   const binaryPath = getBundledCodexBinaryPath();
   identity.binaryPath = binaryPath;
   const underCache = isInside(
@@ -289,6 +301,7 @@ async function main() {
   const request = (method, params, label = method, timeoutMs = 45_000) =>
     withTimeout(admin.request(method, params, profile), timeoutMs, label);
 
+  // 3. Canonical-state verification BEFORE any turn -----------------------
   const configDir = await layout.newEpochDir('config-read');
   let configRead = null;
   const precondition = { failures: [] };
@@ -315,6 +328,7 @@ async function main() {
   identity.ambientMcpServerNames = ambientMcpServerNames;
 
   if (configRead) {
+    // (a) canonical home
     const observedHome = pick(runtime, 'getObservedCanonicalCodexHome')();
     const expectedHome = realpathSync.native(layout.codexHome);
     const homeOk =
@@ -330,6 +344,7 @@ async function main() {
       });
     else failPrecondition('canonical.home', { observedHome, expectedHome });
 
+    // (b) effective provider
     const config = configRead.config ?? {};
     const userLayer = (configRead.layers ?? []).find(
       (layer) => layer?.name?.type === 'user',
@@ -362,6 +377,7 @@ async function main() {
     else failPrecondition('canonical.provider-url', providerEvidence);
   }
 
+  // (c) app-server process environment
   const snapshots = admin.getResourceSnapshots();
   const pids = snapshots
     .map((snap) => snap.pid)
@@ -436,6 +452,9 @@ async function main() {
     return EXIT.preconditionFailed;
   }
 
+  // Twin thread/start through admin: the runtime's startThread does not expose
+  // the start response (instructionSources, model, modelProvider), so an
+  // identical ephemeral thread is started and deleted without ever running a turn.
   async function twinStart(params, label) {
     const flatten = pick(runtime, 'flattenCodexThreadConfig');
     const response = await request(
@@ -470,6 +489,7 @@ async function main() {
   const allowedSources = new Set([globalAgentsPath, globalOverridePath]);
   const rolloutBefore = await listFiles(layout.codexHome);
 
+  // (e) coding twin: requested model/provider must be reported back.
   const codingParams = codingThreadParams({ project: layout.project, baseUrl });
   let codingTwin = null;
   try {
@@ -516,6 +536,7 @@ async function main() {
   const recordersBeforeControl = await readRecorderInvocations(layout.records);
   capture.reset();
 
+  // 4(ii). Coding thread positive control ------------------------------------
   const agentsTokens = [
     canaries.codexGlobalAgents,
     canaries.codexGlobalAgentsReplacement,
@@ -564,6 +585,7 @@ async function main() {
     return snap.records.reduce((max, record) => Math.max(max, record.seq), 0);
   }
 
+  /** Run one scripted turn; resolves with outcome + timing + events. */
   async function runTurn({
     handle,
     marker,
@@ -662,6 +684,7 @@ async function main() {
   const recordersAfterControl = await readRecorderInvocations(layout.records);
   const count = (set, name) => (set[name] ?? []).length;
 
+  // Diagnostics in the control cwd (hooks/list: is the hook declaration even parsed?)
   const diagnostics = { control: {}, epoch: {} };
   async function diag(target, key, method, params) {
     try {
@@ -678,6 +701,7 @@ async function main() {
     forceReload: true,
   });
 
+  // Fixture liveness from the control (complete full prompts only).
   const liveness = {};
   const controlFound = (id) =>
     evaluateCanary(controlSnapshot, canaries[id], 'accepted');
@@ -747,6 +771,7 @@ async function main() {
       `Coding control produced no generation request (status ${controlResult.status}: ${controlResult.error ?? 'none'}); every fixture is unproven-live, so absence results are blocked.`,
     );
 
+  // 4(iii). Browser epochs on the same process -------------------------------
   const epochWindows = [];
   const epochReports = [];
   const replacementPath = globalAgentsPath;
@@ -782,6 +807,7 @@ async function main() {
       epochReports.push(report);
       return report;
     }
+    // Global AGENTS state for this epoch (epoch 1: original; 2: replaced during 1; 3+: deleted).
     if (index === 3 || failure) {
       await unlink(globalAgentsPath).catch(() => {});
       report.globalAgentsDeletedBeforeStart = !existsSync(globalAgentsPath);
@@ -919,6 +945,7 @@ async function main() {
       layout.records,
     );
   }
+  // 4(iv). Launch failure -----------------------------------------------------
   await browserEpoch({
     label: 'launch-failure',
     index: 4,
@@ -947,6 +974,7 @@ async function main() {
   );
   identity.handles = threadIds;
 
+  // 4(v). Diagnostics ---------------------------------------------------------
   const lastEpochDir =
     epochReports.find((report) => report.label === 'epoch-3')?.epochDir ??
     configDir;
@@ -1007,6 +1035,7 @@ async function main() {
   diagnosticsReport.codexHomeFilesAdded = addedFiles;
   await saveArtifact('diagnostics.json', diagnosticsReport);
 
+  // 5. Ledger evaluation ------------------------------------------------------
   evaluateLedger({
     epochWindows,
     epochReports,
@@ -1025,7 +1054,9 @@ async function main() {
     configRead,
     codingTwin,
   });
+  // 6. S0.2 ---------------------------------------------------------------------
   computeS02({ epochWindows, epochReports });
+  // Shutdown happens in finally; PID liveness check recorded there.
   await saveArtifact(
     'requests.json',
     epochWindows.map((window) => ({
@@ -1093,6 +1124,7 @@ function evaluateLedger({
     'launch-failure': [],
   };
 
+  // canary.* (expected absent)
   for (const entry of browserOnly) {
     const token = canaries[entry.id];
     const evaluate = (snapshot, filter) =>
@@ -1135,6 +1167,7 @@ function evaluateLedger({
       });
   }
 
+  // Accepted global AGENTS canaries and their counting/change table.
   const e1 = browserWindows.find((window) => window.label === 'epoch-1');
   const e2 = browserWindows.find((window) => window.label === 'epoch-2');
   const e3 = browserWindows.find((window) => window.label === 'epoch-3');
@@ -1238,6 +1271,7 @@ function evaluateLedger({
     epoch3Note: 'epoch 3 has the global file deleted: zero bytes expected',
   });
 
+  // launch.tool-surface
   const surfaceEvidence = [];
   let surfaceFail = false;
   for (const window of browserWindows) {
@@ -1276,6 +1310,7 @@ function evaluateLedger({
       : 'launch.tool-surface: advertised tools equal the 22 browser tools in every captured browser request.',
   );
 
+  // launch.instruction-sources, config-read, hooks-list
   const sourceRows = epochReports.map((report) => ({
     label: report.label,
     instructionSources: report.instructionSources ?? null,
@@ -1336,6 +1371,7 @@ function evaluateLedger({
     },
   );
 
+  // Inertness requirements (recorders), gated by control liveness.
   const delta = (name) =>
     count(recorderCounts.afterFailure, name) -
     count(recordersAfterControl, name);
@@ -1381,6 +1417,7 @@ function evaluateLedger({
     },
   );
 
+  // close.ephemeral-rollouts
   rec(
     'close.ephemeral-rollouts',
     'completion',
@@ -1393,6 +1430,7 @@ function evaluateLedger({
     },
   );
 
+  // close.only-accepted-source per phase
   const sourcesOk = !sourcesBad && observedSources.length > 0;
   for (const phase of [
     'before-inference',
@@ -1412,6 +1450,7 @@ function evaluateLedger({
     });
   }
 
+  // close.org-managed (existence only; contents are never read)
   const managedPaths = [
     '/etc/codex',
     '/etc/codex/config.toml',
@@ -1440,6 +1479,7 @@ function evaluateLedger({
     },
   );
 
+  // launch.empty-cwd
   const cwdRows = epochReports.map((report) => ({
     label: report.label,
     dir: report.epochDir,
@@ -1460,6 +1500,7 @@ function evaluateLedger({
     { rows: cwdRows },
   );
 
+  // codex.warm-pool
   const codingPidsList = identity.coding?.pids ?? [];
   const allPids = [
     ...new Set([
@@ -1482,6 +1523,7 @@ function evaluateLedger({
     distinctPids: allPids,
   });
 
+  // rotation.*
   const sentinels = epochReports.map((report) => ({
     label: report.label,
     sentinel: report.sentinel,
@@ -1562,6 +1604,7 @@ function evaluateLedger({
     { rows: loopRows },
   );
 
+  // phase.*
   rec('phase.compaction', 'compaction', STATUS.unobserved, {
     reason:
       'Not exercised: the mock cannot force provider compaction and no compaction was triggered.',
@@ -1594,6 +1637,7 @@ function evaluateLedger({
     },
   );
 
+  // budget.pre-request
   rec('budget.pre-request', 'run', STATUS.unresolved, {
     reason:
       'No app-server pre-request hook for mid-turn tool-loop requests was found: generated protocol only offers user-config command hooks (userPromptSubmit once per turn, preToolUse/postToolUse per tool call) which the delegation profile disables (features.hooks=false) and which cannot see the assembled request.',
@@ -1704,6 +1748,7 @@ function computeS02({ epochWindows, epochReports }) {
     accounting.length > 0 ? STATUS.measured : STATUS.unobserved,
     s02.tokenAccounting,
   );
+  // Guard from the first browser epoch that has a full loop.
   const loop = browser.find((window) => window.analysis.growth.length >= 6);
   if (!loop) {
     rec('s02.guard-recommendation', 'run', STATUS.unresolved, {
@@ -1714,7 +1759,7 @@ function computeS02({ epochWindows, epochReports }) {
   }
   const g = loop.analysis.growth;
   const baselineBytes = g[0].effectiveBytes;
-  const observationBytes = g[1].addedBytes;
+  const observationBytes = g[1].addedBytes; // request after the first observe
   const receiptBytes = [g[3]?.addedBytes, g[5]?.addedBytes].filter((n) =>
     Number.isFinite(n),
   );

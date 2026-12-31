@@ -1,8 +1,4 @@
-import { useState, type JSX, type ReactNode } from 'react';
-import {
-  InitializeGitField,
-  PrivateMemoryInlineToggle,
-} from '@canopy/ui-shared/components';
+import type { JSX, ReactNode } from 'react';
 import type { ComponentsLabEntry } from './componentsLabCatalog';
 import { ChoiceMatrix, FieldStates, FieldsDemo } from './FieldsLabPage';
 import {
@@ -14,6 +10,7 @@ import { FieldsStage } from './componentsLabStagesControls';
 const SRC = 'packages/ui-shared/src/components';
 const PRIMITIVES_SRC = 'packages/ui-shared/src/primitives';
 
+/** The column every specimen sheet stacks its panels in. */
 function Panels({ children }: { readonly children: ReactNode }): JSX.Element {
   return <div className="flex flex-col gap-6">{children}</div>;
 }
@@ -93,6 +90,12 @@ function ToolbarChipsSpecimen(): JSX.Element {
   );
 }
 
+/**
+ * The form controls, one sheet a field. They used to share one sheet built
+ * around a single state matrix twelve columns wide, which scrolled sideways;
+ * each sheet now lays its field's states out in the page column. The fields
+ * lab (`fields-lab.vite.mts`) keeps the full matrix.
+ */
 export const FORMS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   {
     id: 'text-input',
@@ -179,37 +182,6 @@ export const FORMS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: `${PRIMITIVES_SRC}/ToggleSwitch.tsx`,
     prs: [],
     View: ToggleSwitchSpecimen,
-  },
-  {
-    id: 'project-options',
-    name: 'Project options',
-    group: 'Unified',
-    note: 'New project settings use full-width rows with help beside each label and a switch on the right.',
-    source: `${SRC}/ProjectOptionToggle.tsx`,
-    components: [
-      'ProjectOptionToggle',
-      'PrivateMemoryInlineToggle',
-      'InitializeGitField',
-    ],
-    prs: [],
-    View: function ProjectOptionsSpecimen(): JSX.Element {
-      const [privateMemory, setPrivateMemory] = useState(false);
-      const [git, setGit] = useState(false);
-      return (
-        <div
-          className="w-full max-w-100"
-          role="group"
-          aria-label="Project options"
-        >
-          <InitializeGitField checked={git} onChange={setGit} />
-          <PrivateMemoryInlineToggle
-            layout="row"
-            checked={privateMemory}
-            onChange={setPrivateMemory}
-          />
-        </div>
-      );
-    },
   },
   {
     id: 'toolbar-chips',

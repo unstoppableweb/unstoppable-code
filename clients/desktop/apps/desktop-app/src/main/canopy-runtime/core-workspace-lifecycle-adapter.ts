@@ -6,6 +6,8 @@ import {
 import { daemonWorkspaceImportHandler } from '../lib/daemon-workspace-import-route';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 
+// Loaded on the first lifecycle command, because the host modules import back
+// into the runtime.
 let loadingHost: Promise<CoreWorkspaceLifecycleHost> | undefined;
 function loadHost(): Promise<CoreWorkspaceLifecycleHost> {
   loadingHost ??= import('../lib/workspace-lifecycle-host').then(
@@ -31,6 +33,11 @@ const desktopWorkspaceLifecycleHost: CoreWorkspaceLifecycleHost = {
     (await loadHost()).restoreArchive(input, call),
 };
 
+/**
+ * The lifecycle commands (the W7b-3 creates; W7b-2a archive, delete and
+ * restore) over the desktop's typed boundaries, reached only through the
+ * dispatcher's grant check and the Q8 caller check.
+ */
 export function createCoreWorkspaceLifecycleAdapter(
   host: CoreWorkspaceLifecycleHost = desktopWorkspaceLifecycleHost,
 ): { instructions: CoreWorkspaceLifecycleHandlers } {
@@ -38,6 +45,9 @@ export function createCoreWorkspaceLifecycleAdapter(
     authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
   });
   return {
+    // CAN-9912: non-projected core.workspace.import wire calls go to
+    // core-daemon, which refuses them with this same handler; IPC projections
+    // keep running their host callback in process.
     instructions: {
       ...instructions,
       'core.workspace.import': daemonWorkspaceImportHandler(

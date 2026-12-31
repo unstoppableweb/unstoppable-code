@@ -1,4 +1,3 @@
-import { isBotOwnerRefusalMessage } from '@canopy/protocol/canopy-core';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import { CanopyOperationError } from '../../runtime/errors';
 import type { OwnerHelperPorts } from './host-requests/helper-ports';
@@ -61,13 +60,7 @@ export function createTurnModelPolicyCheck(
       const blocked = await Promise.race([p, stop]);
       if (typeof blocked !== 'boolean') throw unavailable();
       return blocked ? 'blocked' : 'allowed';
-    } catch (error) {
-      if (error instanceof Error && isBotOwnerRefusalMessage(error.message))
-        throw new CanopyOperationError({
-          kind: 'failed_precondition',
-          message: error.message,
-          retry: { kind: 'never' },
-        });
+    } catch {
       throw unavailable();
     } finally {
       clearTimeout(timer);

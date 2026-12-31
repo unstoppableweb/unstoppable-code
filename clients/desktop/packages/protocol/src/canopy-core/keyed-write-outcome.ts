@@ -1,5 +1,21 @@
 import type { CanopyErrorPayload } from './errors';
 
+/**
+ * Whether a keyed write's error leaves its outcome unknown, so it may have
+ * landed (CAN-7196). Fail-closed: a lost reply (unavailable, never retried)
+ * is unknown, unless it carries the exact code of a surveyed refusal that a
+ * producer raises before admitting anything ({@link NOT_ADMITTED_MARKS}),
+ * and so is every answer that asks for the same key again,
+ * unless it carries a not-applied mark ({@link NOT_APPLIED_MARKS}) that a
+ * surveyed producer sets only before any write. A running rebuild's refusal
+ * before any post, by its exact code, is a refusal too. A producer nobody has
+ * surveyed reads unknown. An internal failure with no code, whatever its
+ * retry, is unknown too (CAN-7470): it is how a client reads a reply it
+ * couldn't use, and how a host reports a fault it didn't type, so the write
+ * may have landed. A definite internal refusal carries its code. Nothing is
+ * ever sent again on its own: the caller reads what stands.
+ * {@link KEYED_WRITE_OUTCOME_SHAPES} pins each shape.
+ */
 export function isUnknownKeyedWriteOutcome(
   payload: CanopyErrorPayload,
 ): boolean {
@@ -12,6 +28,10 @@ export function isUnknownKeyedWriteOutcome(
   );
 }
 
+/**
+ * A running rebuild's refusal at admission, before any Core post (REG-3119):
+ * definite, so never unknown. Only this exact code counts (CAN-7196).
+ */
 export function isRebuildAdmissionRefusal(
   payload: CanopyErrorPayload,
 ): boolean {
@@ -22,28 +42,47 @@ export function isRebuildAdmissionRefusal(
   );
 }
 
+/** A not-applied mark: an error code a surveyed producer sets only before any write. */
 export interface NotAppliedMark {
   readonly code: NonNullable<CanopyErrorPayload['code']>;
+  /** The producer that sets it. */
   readonly source: string;
 }
 
+/**
+ * The surveyed refusals that ask for the same key but never wrote anything:
+ * only these read as refusals (CAN-7196, SWAN 05:23 GMT 19 Nov). Any other
+ * same-key answer, a rate limit included, reads unknown until its producer
+ * carries a mark here.
+ */
 export const NOT_APPLIED_MARKS: readonly NotAppliedMark[] = [
   {
     code: 'core.chat.attachment.busy',
     source: 'apps/web/src/lib/web-core/chat-attachments.ts:67-75',
   },
+  // CAN-7522: the broker refused before raising anything, so no owner was
+  // asked and the daemon wrote nothing.
   {
     code: 'core.pipeline.ownerUnavailable',
     source:
       'packages/core-runtime/src/node/pipeline/daemon-definitions.ts:113-124, :186-187',
   },
+  // The ledger could not be used, so it recorded nothing.
   {
     code: 'core.operationLedger.unavailable',
     source: 'packages/core-runtime/src/node/operations/ledger-handlers.ts',
   },
 ];
 
+/**
+ * The surveyed refusals answered `unavailable` and never retried that a
+ * producer raises before it admits anything: only these, by their exact
+ * code, read as refusals. Every other `unavailable` answer that is never
+ * retried, a lost reply above all, stays unknown.
+ */
 export const NOT_ADMITTED_MARKS: readonly NotAppliedMark[] = [
+  // CAN-9199 S27a: the scope's storage did not resolve, so the daemon chat
+  // host admitted, fenced and counted nothing.
   {
     code: 'core.chat.scope.storageUnresolved',
     source:
@@ -66,6 +105,7 @@ function isNotApplied(payload: CanopyErrorPayload): boolean {
   return NOT_APPLIED_MARKS.some((mark) => payload.code === mark.code);
 }
 
+/** One error shape, whether the shared check reads it as unknown, and its producer. */
 export interface KeyedWriteOutcomeShape {
   readonly name: string;
   readonly payload: CanopyErrorPayload;
@@ -89,7 +129,13 @@ const shape = (
 
 const SAME_KEY = { kind: 'same_idempotency_key' } as const;
 
+/**
+ * Every error shape a keyed write's caller must read the same way, with the
+ * producer it comes from, for the goldens of each caller that classifies one
+ * (CAN-7196).
+ */
 export const KEYED_WRITE_OUTCOME_SHAPES: readonly KeyedWriteOutcomeShape[] = [
+  // An answer that never came.
   shape(
     'lost, never retried',
     true,
@@ -147,6 +193,7 @@ export const KEYED_WRITE_OUTCOME_SHAPES: readonly KeyedWriteOutcomeShape[] = [
     SAME_KEY,
     { details: { cloudCode: 'cloud-worktree-recovery-in-progress-later' } },
   ),
+  // Answered after a possible write, or by a producer nobody surveyed.
   shape(
     'a rate limit with no not-applied mark',
     true,
@@ -189,6 +236,7 @@ export const KEYED_WRITE_OUTCOME_SHAPES: readonly KeyedWriteOutcomeShape[] = [
     'cancelled',
     SAME_KEY,
   ),
+  // Refused before any write.
   shape(
     'a running rebuild, before any post',
     false,
@@ -262,6 +310,7 @@ export const KEYED_WRITE_OUTCOME_SHAPES: readonly KeyedWriteOutcomeShape[] = [
     SAME_KEY,
     { code: 'core.update.rateLimited' },
   ),
+  // Not a same-key answer: the core's own words.
   shape(
     "the core's own deadline",
     false,
@@ -296,6 +345,7 @@ export const KEYED_WRITE_OUTCOME_SHAPES: readonly KeyedWriteOutcomeShape[] = [
   shape('refused', false, 'never retries', 'failed_precondition', {
     kind: 'never',
   }),
+  // An internal failure: unknown unless its producer typed it (CAN-7470).
   shape(
     'an untyped internal, never retried',
     true,

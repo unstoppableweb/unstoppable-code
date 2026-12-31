@@ -1,6 +1,11 @@
 import type { ComponentsLabEntry } from './componentsLabCatalog';
 import { PrHoverCardsSpecimen } from './componentsLabPrHoverCards';
 
+/**
+ * Specimen sheet that closes the component-completeness gap for
+ * pr-hover-cards (list root-3): a provider and a hook, shown through the
+ * hover card that reads them.
+ */
 export const GAP_ROOT_3D_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   {
     id: 'pr-hover-cards',

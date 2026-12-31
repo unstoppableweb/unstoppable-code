@@ -21,8 +21,7 @@ import type { WorkflowsTabId } from '@canopy/ui-shared/lib';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { useExecutionFeedStore } from '@/lib/workflows/execution-feed';
 import { useChatStore } from '@/stores/chatStore';
-import { ActionFailureBanner } from '@/components/shared/ActionFailureBanner';
-import { raiseActionFailure } from '@/stores/actionFailureStore';
+import { useGitHubStore } from '@/stores/githubStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { captureWorkflowOwnerSelection } from '../pipeline/pipelineAssistantScope';
@@ -161,6 +160,11 @@ const TAB_NAMES: Readonly<
   'workflows-library': 'library',
 };
 
+/**
+ * The tips each tab can show, highest priority first (CAN-4904). The
+ * Workflows tip applies to the whole page, so on Schedule it shows first and
+ * the Schedule tip waits for a later visit.
+ */
 const TAB_TIPS: Readonly<Record<WorkflowsTabId, readonly OnboardingTipId[]>> = {
   workflows: ['workflows'],
   'workflows-schedule': ['workflows', 'workflows-schedule'],
@@ -173,12 +177,15 @@ const TIP_ACTIONS: Partial<Record<OnboardingTipId, () => void>> = {
 };
 
 function showError(message: string): void {
-  raiseActionFailure('page:workflows', {
-    source: 'workflows-open-run',
-    message,
-  });
+  useGitHubStore
+    .getState()
+    .addToast(message, 'error', undefined, { category: 'Automation' });
 }
 
+/**
+ * Opens what one automation run did: its chat, or the run it started. A run
+ * with nothing to open falls back to `onNothingToOpen`, when it handles it.
+ */
 async function openAutomationRun(
   run: ScheduledActivityRun,
   onNothingToOpen: (run: ScheduledActivityRun) => boolean,
@@ -194,14 +201,22 @@ async function openAutomationRun(
   if (!result.ok) showError(result.error);
 }
 
+/**
+ * The Workflows page body (CAN-3981): the heading, the Runs | Schedule |
+ * Library tabs and the tab shown. One element for all three, so switching
+ * tabs keeps the loaded lists and an open dialog.
+ */
 export function WorkflowsTabs({
   tab,
   pipelines,
   automations,
 }: WorkflowsTabsProps): JSX.Element {
+  // A scheduled run names the workflow it ran even when its schedule
+  // stored only the workflow's ID.
   const workflowNames = useMemo(
     () =>
       new Map(
+        // Local workflows last, so a local name wins over a shared one.
         [...pipelines.shared.rows, ...pipelines.pipelines].map(
           (pipeline) => [pipeline.id, pipeline.name] as const,
         ),
@@ -216,6 +231,7 @@ export function WorkflowsTabs({
     workflowNames,
   });
   const executions = useExecutionFeedStore((state) => state.executions);
+  // One clock for the tab shown, advancing each minute.
   const now = useNowTick().getTime();
   const library = useWorkflowLibraryRows(
     pipelines,
@@ -224,6 +240,10 @@ export function WorkflowsTabs({
     now,
   );
 
+  // The calendar keeps runs of a deleted automation, but not those of an
+  // automation the selected context hides. It reads every scheduled run the
+  // feed has loaded, older pages included, so Load earlier results recolors
+  // past fires.
   const scheduleRuns = useMemo(() => {
     const shown = new Set(
       automations.scopedActivities.map((activity) => activity.id),
@@ -240,6 +260,8 @@ export function WorkflowsTabs({
     feed.automationRuns,
   ]);
 
+  // A calendar run with nothing to open shows its automation's run history,
+  // as every calendar chip did before the run result became the target.
   const { activities: allActivities, beginView } = automations;
   const showRunHistory = useCallback(
     (run: ScheduledActivityRun): boolean => {
@@ -256,6 +278,7 @@ export function WorkflowsTabs({
   const selectedWorktree = useChatStore((state) => state.selectedWorktree);
   const { openWorkflowsRunModal, dispatchPipelineModal } =
     useDispatchPipelineModal();
+  // Run needs no selected task: a global pipeline runs with no project.
   const runPipeline = useCallback(
     (pipelineId?: string): void => {
       openWorkflowsRunModal({
@@ -273,6 +296,9 @@ export function WorkflowsTabs({
     [openWorkflowsRunModal, selectedWorktree],
   );
 
+  // The Personal/organization context changed: every Library group opens
+  // again, and no Project filter names a project the new context does not
+  // list.
   const { scope } = automations;
   const contextKey =
     scope.context === undefined
@@ -280,6 +306,8 @@ export function WorkflowsTabs({
       : scope.context.kind === 'personal'
         ? 'personal'
         : scope.context.organizationId;
+  // The view store remembers the context its filters were chosen in, so a
+  // switch made on another page is caught when Workflows next opens.
   useEffect(() => {
     useWorkflowsViewStore
       .getState()
@@ -289,12 +317,16 @@ export function WorkflowsTabs({
       );
   }, [contextKey, scope.projectsInContext]);
 
+  // Leaving the Library ends a reveal, as leaving the Automations tab did, so
+  // coming back does not clear the filters and move focus again.
   const { endReveal } = automations;
   useEffect(() => {
     if (tab !== 'workflows-library') endReveal();
   }, [endReveal, tab]);
 
+  // Runs keeps its scroll position across opening a run and coming Back.
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  // The tabs share this scroll container, so the others open at the top.
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
@@ -308,6 +340,9 @@ export function WorkflowsTabs({
       .setRunsScrollTop(scrollRef.current.scrollTop);
   }, [tab]);
 
+  // A tab count shows only once its lists have settled. While a refresh
+  // runs, the context's last settled number stays; with none, the tab keeps
+  // the count's space so nothing moves when it lands.
   const libraryCount = library.rows.length;
   const libraryReady = library.countReady;
   const runsCount = feed.activeCount;
@@ -370,11 +405,15 @@ export function WorkflowsTabs({
     void Promise.allSettled([
       pipelines.refresh(),
       pipelines.refreshSharedList(),
+      // A share list or run listing that failed is asked for again.
       refreshSharedAutomations(),
       useExecutionFeedStore.getState().load(),
     ]).then(() => setRefreshing(false));
   }, [pipelines, refreshSharedAutomations]);
 
+  // New workflow opens the creation view (CAN-4319): the assistant chat
+  // beside the editor, with no choice to make first. The pipeline editor
+  // belongs to the Library page id, so a draft started on Runs opens there.
   const newWorkflowButton = (
     <Button
       variant="primary"
@@ -385,6 +424,8 @@ export function WorkflowsTabs({
       New workflow
     </Button>
   );
+  // Schedule still offers what a schedule needs first: an automation, or a
+  // pipeline that an automation can run.
   const newScheduledWorkflow = (
     <NewWorkflowMenu
       onSchedule={automations.beginCreate}
@@ -394,6 +435,8 @@ export function WorkflowsTabs({
   const hasWorkflows = library.rows.length > 0;
   const actions =
     tab === 'workflows' ? (
+      // Starting a workflow does not depend on having one to run, so Runs
+      // offers it in every state.
       newWorkflowButton
     ) : tab === 'workflows-library' ? (
       <>
@@ -431,9 +474,6 @@ export function WorkflowsTabs({
           countsLoading={tabCountsLoading}
         />
         <WorkflowsTabPanel>
-          {tab !== 'workflows' && (
-            <ActionFailureBanner place="page:workflows" inset="content" />
-          )}
           <div className="has-[[data-testid=workflows-onboarding-tip]]:pt-4">
             <OnboardingTipSlot
               placement="inline"

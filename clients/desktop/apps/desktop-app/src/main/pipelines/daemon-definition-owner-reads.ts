@@ -18,6 +18,14 @@ import { filterStoredPipelineContexts } from './pipeline-install-context';
 import { readUserPipelineMetadataEntries } from './pipeline-local-metadata-store';
 import { pipelineResourceContextEnabled } from './resource-lanes';
 
+/*
+ * Electron main answers the daemon's definition reads (CAN-9910): the
+ * sources only it reads (its checkouts, and the curated catalog and shared
+ * workflows under its Cloud credential), and which stored definitions it
+ * shows in a scope, with each one's saved owner. The daemon runs the one
+ * definitions service; main keeps no copy of what it answers.
+ */
+
 type ReadAction = Extract<
   WorkerPipelineHostRequest['request'],
   { action: 'owner.definition.sources' | 'owner.definition.visibility' }
@@ -82,6 +90,7 @@ async function answerSources(
     ...(action.owner !== undefined && { owner: action.owner }),
   };
   try {
+    // What the source read presents reaches the call main has open.
     return await presentOwnerReads(async (): Promise<SourcesAnswer> => {
       if (action.definitionId === undefined)
         return {
@@ -118,6 +127,11 @@ async function answerSources(
   }
 }
 
+/**
+ * The stored rows main shows in the scope, as its listing did before the
+ * daemon served it: while saved owners can't be read under organization
+ * contexts, user rows are left out rather than shown unattributed.
+ */
 async function answerVisibility(
   action: Extract<ReadAction, { action: 'owner.definition.visibility' }>,
 ): Promise<{ definitionId: string; owner: string | null }[]> {
@@ -150,6 +164,7 @@ async function answerVisibility(
     }));
 }
 
+/** One of the daemon's definition reads, answered (CAN-9910). */
 export async function answerDaemonDefinitionOwnerRead(
   action: ReadAction,
   signal: AbortSignal,

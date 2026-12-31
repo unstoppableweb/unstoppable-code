@@ -192,6 +192,8 @@ export function registerApprovalsPersistenceWin32Suite(): void {
           code: 'EACCES',
           expected: 'Approval staging file identity changed before rename',
           tamper: async (s) => {
+            // Create the replacement while the original staged file still holds
+            // its inode so ext4 cannot immediately reuse the freed inode.
             const replacement = join(tempRoot, 'swapped-staged.json');
             await writeFile(replacement, EMPTY_DOC, 'utf8');
             await fsRename(replacement, s);

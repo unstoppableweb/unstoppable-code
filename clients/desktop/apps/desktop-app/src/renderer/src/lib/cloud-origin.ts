@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { marketplaceShareOrigin } from '@canopy/protocol/marketplace';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 
+/** One in-flight configuration read shared by every row in this renderer. */
 let pending: Promise<string | null> | null = null;
 let listening = false;
 export function resolveCloudOrigin(): Promise<string | null> {

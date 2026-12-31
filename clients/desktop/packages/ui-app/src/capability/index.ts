@@ -43,6 +43,8 @@ export {
 export * from './SkillEditWithAIButton';
 export * from './CollectionReadDetail';
 export * from './MarketplaceUnshareAction';
+export * from './SharedByYouSection';
+export * from './sharedByYouCopyLinkMenuItem';
 export * from './CuratedMcpDetail';
 export * from './McpServerReadDetail';
 export * from './McpServerManagement';

@@ -1,6 +1,7 @@
 import type { PublisherSkillSummary } from '@canopy/protocol';
 import { CanopyCloudClientError, requestCanopyCloudPublicJson } from './client';
 
+/** Public metadata only. Snapshot and package reads remain explicit actions. */
 export async function listPublisherSkills(): Promise<PublisherSkillSummary[]> {
   const value = await requestCanopyCloudPublicJson<unknown>(
     '/api/v1/marketplace/skills',

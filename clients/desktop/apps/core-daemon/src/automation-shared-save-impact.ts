@@ -26,6 +26,27 @@ import {
   resourceContextPolicy as policy,
 } from './resource-context-ports';
 
+/*
+ * CAN-9910 W623: `pipelines:shared-update-impact` on core-daemon. Before a
+ * publisher saves shared workflow `remoteId`, the editor asks which
+ * schedules the save would affect:
+ *  - `installed`: a schedule that runs the shared workflow at an install pin;
+ *  - `shared`: a schedule this device shared whose hosted copy runs it. A
+ *    share that can't be read can't prove it unaffected, so it counts.
+ * The schedules are the daemon's committed automations; each linked share
+ * is read under the daemon's cloud account. A schedule the selected
+ * workspace context can't see is named only once per kind, as
+ * `Another workflow`, so a save still asks first without naming it.
+ *
+ * Main ran the same context check and, for an installed share, also
+ * refreshed its install receipt. That refresh is not this read's job: the
+ * receipts are read here, never written, and main's list and install paths
+ * keep refreshing them. Whatever this check cannot decide (custody behind
+ * the synced account, an unreadable receipt, a share read that failed) hides
+ * the name, never shows it.
+ */
+
+/** The fields of a stored schedule the impact reads (automations.json). */
 export interface SaveImpactActivity {
   readonly id: string;
   readonly name: string;
@@ -38,11 +59,17 @@ export interface SaveImpactActivity {
   readonly publicInstallContext?: unknown;
 }
 
+/** A share's detail, as far as the impact reads it. */
 export interface SaveImpactShareDetail {
   readonly owner?: unknown;
   readonly automation: Record<string, unknown>;
 }
 
+/**
+ * The selected context's view: whether one schedule is visible in it. Built
+ * once per read; `settle` refuses the read if the selection or account moved
+ * while it was made (main's snapshot fence).
+ */
 export interface SaveImpactVisibility {
   visible(
     activity: SaveImpactActivity,
@@ -58,6 +85,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 const text = (value: unknown): string | undefined =>
   typeof value === 'string' && value.length > 0 ? value : undefined;
 
+/** One stored schedule, or null for a row the impact can't read. */
 export function readSaveImpactActivity(
   raw: unknown,
 ): SaveImpactActivity | null {
@@ -119,12 +147,15 @@ function shareRunsWorkflow(
   );
 }
 
+/** Share reads in flight at once for one impact read. */
 export const SHARE_READ_CONCURRENCY = 8;
 
+/** Runs at most `max` tasks at once, in the order they were asked for. */
 function createLimiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
   let active = 0;
   const waiting: (() => void)[] = [];
   return async <T>(task: () => Promise<T>): Promise<T> => {
+    // A finished task hands its slot straight to the next waiter.
     if (active >= max)
       await new Promise<void>((resolve) => waiting.push(resolve));
     else active += 1;
@@ -138,17 +169,25 @@ function createLimiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
   };
 }
 
+/**
+ * The impact rows, in schedule order: pinned installs first, then shared
+ * schedules (main listed the shared ones as their reads settled).
+ */
 export async function computeSharedSaveImpact(input: {
   readonly remoteId: string;
   readonly activities: readonly SaveImpactActivity[];
   readonly share: (remoteId: string) => Promise<SaveImpactShareDetail>;
+  /** Null: no workspace context policy applies, every schedule is visible. */
   readonly visibility: SaveImpactVisibility | null;
+  /** A cancelled read fails as cancelled, never as affected or hidden rows. */
   readonly signal?: AbortSignal;
 }): Promise<AutomationSharedSaveImpactResult> {
   const { remoteId, activities, visibility, signal } = input;
   const rethrowIfAborted = (error: unknown): void => {
     if (signal?.aborted) throw error;
   };
+  // One read per share for the impact and the context check, at most
+  // SHARE_READ_CONCURRENCY at a time.
   const reads = new Map<string, Promise<SaveImpactShareDetail>>();
   const limit = createLimiter(SHARE_READ_CONCURRENCY);
   const share = (id: string): Promise<SaveImpactShareDetail> => {
@@ -177,6 +216,7 @@ export async function computeSharedSaveImpact(input: {
         return shareRunsWorkflow(await share(activity.remoteId), remoteId);
       } catch (error) {
         rethrowIfAborted(error);
+        // A failed lookup cannot prove the shared automation is unaffected.
         return true;
       }
     }),
@@ -203,6 +243,7 @@ export async function computeSharedSaveImpact(input: {
   return { automations: rows };
 }
 
+/** The daemon's committed schedules; a missing file has none. */
 export async function readCommittedSaveImpactActivities(
   dataRoot: string,
 ): Promise<SaveImpactActivity[]> {
@@ -239,6 +280,7 @@ function unreadable(cause?: unknown): CanopyOperationError {
   );
 }
 
+/** Main's `publicInstallOwner` (automations/activity-owner.ts). */
 function publicInstallOwner(activity: SaveImpactActivity): unknown {
   if (activity.publicInstallContext === undefined)
     return { shareScope: 'private' };
@@ -258,6 +300,7 @@ export interface SaveImpactVisibilityPorts {
     'get' | 'organizationProjectsAvailable' | 'accountId'
   >;
   readonly account: () => Promise<ResourceContextAccount>;
+  /** The read-only install receipt lookup; throws on an unreadable file. */
   readonly findReceipt: (
     localId: string,
   ) => Promise<{ accountId: string; receipt: InstallReceipt } | undefined>;
@@ -272,6 +315,12 @@ function contextMoved(): CanopyOperationError {
   });
 }
 
+/**
+ * Main's foreground check of each schedule (`assertAutomationContext` with
+ * no caller context) over the daemon's workspace context, custody and the
+ * install receipts main writes. Null while the policy plane is off
+ * (no organization projects): every schedule is visible, as in main.
+ */
 export async function beginSaveImpactVisibility(
   ports: SaveImpactVisibilityPorts,
 ): Promise<SaveImpactVisibility | null> {
@@ -279,6 +328,8 @@ export async function beginSaveImpactVisibility(
   const before: CoreWorkspaceContextSnapshot = await ports.context.get();
   const unavailable = { status: 'unavailable', entry: null } as const;
   const account = await ports.account().catch(() => unavailable);
+  // Until the context and custody hold the account main synced, nothing is
+  // known to be visible: every name stays hidden.
   const decided =
     before.accountEpoch !== 0 &&
     account.status === 'ok' &&
@@ -298,8 +349,12 @@ export async function beginSaveImpactVisibility(
     async visible(activity, share): Promise<boolean> {
       if (!decided) return false;
       const sourceKind = activity.installedFrom?.sourceKind;
+      // Public and curated installs belong to the context they were
+      // installed in.
       if (sourceKind === 'public' || sourceKind === 'curated')
         return allows({ owner: publicInstallOwner(activity) });
+      // main's assertInstalledResourceContext: a receipt is provenance,
+      // never a grant, so its share is read again.
       const binding = await ports.findReceipt(activity.id);
       if (!binding) {
         if (!allows({ owner: { type: 'user', id: 'local', name: null } }))
@@ -310,6 +365,8 @@ export async function beginSaveImpactVisibility(
         if (!allows({ owner: detail.owner, provenance: binding.receipt }))
           return false;
       }
+      // Main also reads the share the schedule was installed from, whose
+      // owner must be in the selected context.
       const from = activity.installedFrom?.remoteId;
       if (!from) return true;
       return allows({ owner: (await share(from)).owner });
@@ -326,11 +383,13 @@ export async function beginSaveImpactVisibility(
   };
 }
 
+/** Without a workspace context nothing is known to be visible. */
 export const hiddenSaveImpactVisibility: SaveImpactVisibility = {
   visible: () => Promise.resolve(false),
   settle: () => Promise.resolve(),
 };
 
+/** The daemon's ports for {@link beginSaveImpactVisibility}. */
 export function daemonSaveImpactVisibilityPorts(options: {
   readonly context: SaveImpactVisibilityPorts['context'];
   readonly cloudAccount: DaemonCloudAccountServices;
@@ -345,6 +404,11 @@ export function daemonSaveImpactVisibilityPorts(options: {
   };
 }
 
+/**
+ * The daemon's `saveImpact` ports for `createDaemonAutomationSharedModule`:
+ * its committed schedules and, with a workspace context, the selected
+ * context's view (without one, nothing is known to be visible).
+ */
 export function daemonSaveImpactPorts(options: {
   readonly dataRoot: string;
   readonly cloudAccount: DaemonCloudAccountServices;

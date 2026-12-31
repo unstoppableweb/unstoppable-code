@@ -7,6 +7,7 @@ import {
   buildSandboxedHtmlSrcDoc,
 } from '@canopy/ui-shared/lib/sandboxed-html';
 
+/** Self-contained trusted bridge. Serialized into the opaque preview frame. */
 function installPreviewSearch(
   createExecutor: typeof createDomSearchExecutor,
   bridgeToken: string,
@@ -84,6 +85,7 @@ function installPreviewSearch(
       parent.postMessage({ type: 'preview-search-close', bridgeToken }, '*');
     }
   });
+  // Navigation-capable markup must not replace the searchable, isolated document.
   document.addEventListener('click', (event): void => {
     if (event.target instanceof Element && event.target.closest('a, area'))
       event.preventDefault();
@@ -94,6 +96,12 @@ function installPreviewSearch(
   parent.postMessage({ type: 'preview-search-ready', bridgeToken }, '*');
 }
 
+/**
+ * Only the fresh nonce-bearing application bridge may execute. File scripts,
+ * event handlers, CSP/refresh meta tags, nested frames and nonce attributes are
+ * removed before serialization. The iframe must retain its opaque origin
+ * (allow-scripts ONLY, never allow-same-origin).
+ */
 export function buildSearchableHtmlSrcDoc(
   content: string,
   bridgeToken = crypto.randomUUID(),
@@ -122,6 +130,8 @@ export function buildSearchableHtmlSrcDoc(
         element.removeAttribute(attribute.name);
     }
   });
+  // srcdoc inherits the web host's CSP, so its bridge must share that nonce.
+  // Desktop has no host nonce and retains the existing per-preview fallback.
   const nonce =
     document.querySelector<HTMLScriptElement>('script[nonce]')?.nonce ||
     crypto.randomUUID().replace(/-/g, '');

@@ -3,7 +3,6 @@ import {
   succeedClientOperation,
 } from '@canopy/desktop-instrumentation/client';
 import type { DesktopOperationName } from '@canopy/desktop-instrumentation';
-import { trackProductEvent } from '@canopy/ui-app/product-events';
 import {
   CUSTOMIZE_DUPLICATE_RESULTS_EVENT,
   CUSTOMIZE_INSTALL_END_EVENT,
@@ -14,6 +13,11 @@ import {
   type CustomizeTelemetryEvent,
 } from '@canopy/ui-app/capability';
 
+/**
+ * Desktop transport for the shared Customize analytics (CAN-6806): each event
+ * becomes one PostHog operation. The payload is already bounded by the shared
+ * builders; `DESKTOP_OPERATIONS` keeps only its approved keys.
+ */
 function operationOf(event: CustomizeTelemetryEvent): DesktopOperationName {
   switch (event.name) {
     case CUSTOMIZE_SEARCH_EVENT:
@@ -36,28 +40,11 @@ export function reportDesktopCustomizeEvent(
   const context = { ...event.properties };
   startClientOperation(name, { context });
   succeedClientOperation(name, { context });
-  trackPluginInstalled(event);
-}
-
-function trackPluginInstalled(event: CustomizeTelemetryEvent): void {
-  if (event.name !== CUSTOMIZE_INSTALL_END_EVENT) return;
-  const { properties } = event;
-  if (
-    properties.install_outcome !== 'success' &&
-    properties.install_outcome !== 'partial'
-  )
-    return;
-  trackProductEvent('Capability installed', {
-    capability_type: 'plugin',
-    install_source: properties.plugin_source,
-    install_kind: properties.install_kind,
-    install_outcome: properties.install_outcome,
-    target_harness_count: properties.target_harness_count,
-  });
 }
 
 let installed = false;
 
+/** Idempotent; called by the modules that render Customize. */
 export function installDesktopCustomizeTelemetry(): void {
   if (installed) return;
   installed = true;

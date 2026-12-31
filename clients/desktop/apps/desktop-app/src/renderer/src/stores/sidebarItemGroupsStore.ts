@@ -35,7 +35,6 @@ import {
   getWorkEntrySnapshotRevision,
   useStandaloneChatStore,
 } from './standaloneChatStore';
-import { ipcCanopyClient } from '@/client/ipc-canopy-client';
 
 export function sidebarItemGroupScopeKey(scope: SidebarItemGroupScope): string {
   return scope.appAdvisor
@@ -66,6 +65,8 @@ interface SidebarItemGroupsState {
   moveGroup: (request: SidebarItemGroupMoveRequest) => Promise<void>;
 }
 
+// Created on first write so importing this store has no load-time dependency
+// on @canopy/app-state.
 let scopeWrites: ReturnType<typeof createSidebarPlacementWriteQueue> | null =
   null;
 let writeContext = 0;
@@ -82,16 +83,28 @@ function saveInScope<T>(
   });
 }
 
+/*
+ * App Advisor's list (the Orchestrator nav) still holds its groups here, with
+ * the rows it moves into a group retained at their old slot until its work
+ * entries reload: its nav does not read a placement order yet. Every project
+ * scope, code and Cowork, goes through a placement store below instead.
+ */
 let advisorGeneration = 0;
 let advisorQueue: Promise<unknown> | undefined;
 const ADVISOR_KEY = 'app-advisor';
 const ADVISOR_SCOPE: SidebarItemGroupScope = { appAdvisor: true };
 
+/**
+ * Every move into a group, in order. A later move can be anchored on the
+ * slot an earlier one made, so the nav replays them all; once its order
+ * includes a row, its entries no longer move it.
+ */
 interface PlacementRequest {
   groupId: string;
   placement: SidebarItemGroupPendingPlacement;
 }
 let advisorPlacementRequests: PlacementRequest[] = [];
+/** Bounds a long session; dropped entries have long been overtaken. */
 const PLACEMENT_REQUEST_LIMIT = 100;
 
 function placementRequestsFor(
@@ -107,6 +120,7 @@ function confirmMembership(
   destinationGroupId: string | null,
   itemId: string,
 ): SidebarItemGroup[] {
+  // A missing destination must not remove membership from a known group.
   if (
     destinationGroupId !== null &&
     !groups.some((group) => group.id === destinationGroupId)
@@ -140,6 +154,7 @@ async function readAdvisorGroups(): Promise<void> {
   const generation = ++advisorGeneration;
   const groups = await window.api.sidebarItemGroups.list(ADVISOR_SCOPE);
   if (generation !== advisorGeneration) return;
+  // Drops requests for rows that are no longer members of their group.
   advisorPlacementRequests = advisorPlacementRequests.filter((request) =>
     groups
       .find((group) => group.id === request.groupId)
@@ -159,7 +174,7 @@ async function mutateAdvisor<T>(
     const store = useSidebarItemGroupsStore;
     if (store.getState().byScope[ADVISOR_KEY] === undefined)
       await readAdvisorGroups();
-    advisorGeneration += 1;
+    advisorGeneration += 1; // A read started before this intent cannot erase optimism.
     const before = store.getState().byScope[ADVISOR_KEY] ?? [];
     const copies = before.map((group) => ({
       ...group,
@@ -205,6 +220,7 @@ async function mutateAdvisor<T>(
         byScope: { ...state.byScope, [ADVISOR_KEY]: before },
         errors: { ...state.errors, [ADVISOR_KEY]: errorMessage(error) },
       }));
+      // An order-first write may be durable even when membership failed.
       await Promise.allSettled([
         readAdvisorGroups(),
         useStandaloneChatStore.getState().refreshWorkEntries(ADVISOR_KEY),
@@ -218,6 +234,7 @@ async function mutateAdvisor<T>(
           [ADVISOR_KEY]: confirmed(state.byScope[ADVISOR_KEY] ?? [], result),
         },
       }));
+    // The command committed; a failed refresh must not report a failed move.
     const refreshed = await Promise.allSettled([
       useStandaloneChatStore.getState().refreshWorkEntries(ADVISOR_KEY),
       readAdvisorGroups(),
@@ -256,6 +273,7 @@ function isCoworkScope(scope: SidebarItemGroupScope): boolean {
   );
 }
 
+/** Each scope's group edits, optimistic until the writer answers. */
 const groupEdits = {
   create:
     (
@@ -301,6 +319,7 @@ const groupEdits = {
         (candidate) => candidate.id === request.groupId,
       );
       if (group) {
+        // An empty group owns its editor until the host confirms removal.
         if (request.keepWhenEmpty === false && group.memberIds.length === 0)
           return groups;
         if (
@@ -324,6 +343,7 @@ const groupEdits = {
         if (request.keepWhenEmpty === true) group.keepWhenEmpty = true;
         else if (request.keepWhenEmpty === false) delete group.keepWhenEmpty;
       }
+      // Anchors are live rows too; dropping one would move an empty group.
       return normalizeSidebarItemGroups(groups, {
         liveItemIds: groups.flatMap((candidate) => [
           ...candidate.memberIds,
@@ -348,6 +368,8 @@ export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
     byScope: {},
     orderByScope: {},
     errors: {},
+    // Called only after the host's grouped creation acknowledgement, before
+    // publishing the new renderer row.
     confirmCreatedItem: (scope, destinationGroupId, itemId): void => {
       if (scope.appAdvisor) {
         set((state) => ({
@@ -362,6 +384,7 @@ export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
         }));
         return;
       }
+      // A created row arrives already ordered: only its membership is news.
       void placementFor(scope)
         .then((placement) =>
           placement?.changeGroups(
@@ -373,7 +396,10 @@ export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
     },
     hydrate: async (scope): Promise<void> => {
       if (scope.appAdvisor) {
-        for (let pending = advisorQueue; pending;) {
+        // Main broadcasts a change as soon as a local write commits, before
+        // the canonical row order reloads. Each advisor mutation ends with its
+        // own read, so wait for the queue and read afterwards.
+        for (let pending = advisorQueue; pending; ) {
           await pending.catch(() => undefined);
           pending = advisorQueue === pending ? undefined : advisorQueue;
         }
@@ -386,7 +412,7 @@ export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
       request.scope.appAdvisor
         ? mutateAdvisor(
             groupEdits.create(request),
-            () => ipcCanopyClient.command('sidebar.itemGroups.create', request),
+            () => window.api.sidebarItemGroups.create(request),
             groupEdits.created,
           )
         : withPlacement(request.scope, (placement) =>
@@ -394,7 +420,7 @@ export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
               groupEdits.create(request),
               () =>
                 saveInScope(request.scope, () =>
-                  ipcCanopyClient.command('sidebar.itemGroups.create', request),
+                  window.api.sidebarItemGroups.create(request),
                 ),
               groupEdits.created,
             ),
@@ -403,7 +429,7 @@ export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
       request.scope.appAdvisor
         ? mutateAdvisor(
             groupEdits.update(request),
-            () => ipcCanopyClient.command('sidebar.itemGroups.update', request),
+            () => window.api.sidebarItemGroups.update(request),
             groupEdits.updated(request),
           )
         : withPlacement(request.scope, (placement) =>
@@ -411,7 +437,7 @@ export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
               groupEdits.update(request),
               () =>
                 saveInScope(request.scope, () =>
-                  ipcCanopyClient.command('sidebar.itemGroups.update', request),
+                  window.api.sidebarItemGroups.update(request),
                 ),
               groupEdits.updated(request),
             ),
@@ -421,12 +447,12 @@ export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
         groups.filter((group) => group.id !== request.groupId);
       return request.scope.appAdvisor
         ? mutateAdvisor(optimistic, () =>
-            ipcCanopyClient.command('sidebar.itemGroups.ungroup', request),
+            window.api.sidebarItemGroups.ungroup(request),
           )
         : withPlacement(request.scope, (placement) =>
             placement.changeGroups(optimistic, () =>
               saveInScope(request.scope, () =>
-                ipcCanopyClient.command('sidebar.itemGroups.ungroup', request),
+                window.api.sidebarItemGroups.ungroup(request),
               ),
             ),
           );
@@ -436,6 +462,7 @@ export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
         return withPlacement(request.scope, (placement) =>
           placement.move(request, membershipOnly),
         );
+      // Main puts the row where the request says, or last without one.
       const placement: SidebarItemGroupPendingPlacement = {
         itemId: request.itemId,
         ...(request.before !== undefined
@@ -457,12 +484,14 @@ export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
               ...advisorPlacementRequests,
               { groupId: request.groupId, placement },
             ].slice(-PLACEMENT_REQUEST_LIMIT);
+            // The pending view replays the same sequence the nav will.
             target.pendingPlacements = placementRequestsFor(request.groupId);
           }
           return moved.filter(isSidebarItemGroupRetained);
         },
-        () => ipcCanopyClient.command('sidebar.itemGroups.moveItem', request),
+        () => window.api.sidebarItemGroups.moveItem(request),
       ).catch((error: unknown) => {
+        // A failed move must not leave a request main never applied.
         advisorPlacementRequests = advisorPlacementRequests.filter(
           (entry) => entry.placement !== placement,
         );
@@ -473,8 +502,7 @@ export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
       request.scope.appAdvisor
         ? mutateAdvisor(
             (groups) => groups,
-            () =>
-              ipcCanopyClient.command('sidebar.itemGroups.moveGroup', request),
+            () => window.api.sidebarItemGroups.moveGroup(request),
           )
         : withPlacement(request.scope, (placement) =>
             placement.moveGroup(request),
@@ -482,6 +510,11 @@ export const useSidebarItemGroupsStore = create<SidebarItemGroupsState>(
   }),
 );
 
+/**
+ * Overlays each project scope's placed groups and row order on the snapshot.
+ * The placement store already shows every pending move at its slot, so the
+ * snapshot's own order needs no retained anchors while it catches up.
+ */
 export function overlaySidebarItemGroups(
   snapshot: SessionViewModel,
   byScope: Readonly<Record<string, SidebarItemGroupView[]>>,
@@ -513,8 +546,10 @@ type PlacementEntries = Awaited<
 >['entries'];
 type CodeProject = Exclude<SidebarItem, { type: 'cowork' }>;
 
+/** One placement store per project scope, code or Cowork, in this context. */
 const placements = new Map<string, SidebarPlacementStore>();
 const placementsStarting = new Map<string, Promise<SidebarPlacementStore>>();
+/** The latest plain group read per scope, so an older one never lands last. */
 const groupReads = new Map<string, number>();
 
 function codeProjectFor(
@@ -529,6 +564,8 @@ function codePlacementSnapshot(
   project: CodeProject,
   groups: readonly SidebarItemGroup[],
 ): SidebarPlacementSnapshot {
+  // The writer's own branch stacks: a stack's rows move with its root, and
+  // only roots are placed (the writer treats the rest as ineligible).
   const stackUnits = sidebarGroupStackUnits(
     project.worktrees,
     useBranchGroupingPreferenceStore.getState().enabled,
@@ -545,20 +582,11 @@ function codePlacementSnapshot(
         )
         .map((worktree) => worktree.uuid),
     ),
-    pinnedItemIds: new Set(
-      project.worktrees
-        .filter(
-          (worktree) =>
-            Boolean(worktree.pinned) &&
-            !worktree.hidden &&
-            !stacked.has(worktree.uuid),
-        )
-        .map((worktree) => worktree.uuid),
-    ),
     stackUnits,
   };
 }
 
+/** `items` with the listed ones in `order`, each taking a listed one's slot. */
 function placeInOrder<T>(
   items: readonly T[],
   idOf: (item: T) => string,
@@ -588,6 +616,7 @@ function publishPlacement(key: string, state: SidebarPlacementState): void {
 }
 
 let stopWatchingProjects: (() => void) | undefined;
+/** Projects-store changes are unsolicited inventory for each code scope. */
 function watchCodeInventory(): void {
   stopWatchingProjects ??= useProjectsStore.subscribe((state, previous) => {
     if (state.projects === previous.projects) return;
@@ -624,12 +653,14 @@ function createCodePlacement(
     {
       save: (request) =>
         saveInScope(scope, () =>
-          ipcCanopyClient.command('sidebar.itemGroups.moveItem', request),
+          window.api.sidebarItemGroups.moveItem(request),
         ),
       saveGroupMove: (request) =>
         saveInScope(scope, () =>
-          ipcCanopyClient.command('sidebar.itemGroups.moveGroup', request),
+          window.api.sidebarItemGroups.moveGroup(request),
         ),
+      // Only after a failed or uncertain write: there is no one-project
+      // worktree read, so the projects reload once and the groups are read.
       read: async (): Promise<SidebarPlacementSnapshot> => {
         await useProjectsStore
           .getState()
@@ -642,11 +673,13 @@ function createCodePlacement(
         if (!current) throw new Error('The project is no longer listed');
         return codePlacementSnapshot(current, read);
       },
+      // IPC rejection alone does not prove that an order-first write did not commit.
       classifyFailure: () => 'uncertain',
     },
   );
   let applied: SidebarPlacementSnapshot | undefined;
   controller.subscribe((state) => {
+    // An acknowledged move is the projects' order now, for every reader.
     if (applied !== state.confirmed) {
       applied = state.confirmed;
       const order = state.confirmed.order;
@@ -666,6 +699,7 @@ function createCodePlacement(
         return changed ? { projects } : current;
       });
     }
+    // Inventory folded in by the write-back above publishes first; show the latest.
     publishPlacement(key, controller.getState());
   });
   watchCodeInventory();
@@ -693,9 +727,6 @@ function createCoworkPlacement(
     movableItemIds: new Set(
       entries.filter((entry) => !entry.pinned).map((entry) => entry.id),
     ),
-    pinnedItemIds: new Set(
-      entries.filter((entry) => Boolean(entry.pinned)).map((entry) => entry.id),
-    ),
   });
   const acceptedEntries = new WeakMap<
     SidebarPlacementSnapshot,
@@ -706,11 +737,11 @@ function createCoworkPlacement(
     {
       save: (request) =>
         saveInScope(scope, () =>
-          ipcCanopyClient.command('sidebar.itemGroups.moveItem', request),
+          window.api.sidebarItemGroups.moveItem(request),
         ),
       saveGroupMove: (request) =>
         saveInScope(scope, () =>
-          ipcCanopyClient.command('sidebar.itemGroups.moveGroup', request),
+          window.api.sidebarItemGroups.moveGroup(request),
         ),
       read: async (): Promise<SidebarPlacementSnapshot> => {
         const revision = getWorkEntrySnapshotRevision(projectId);
@@ -724,6 +755,7 @@ function createCoworkPlacement(
         acceptedEntries.set(next, response.entries);
         return next;
       },
+      // IPC rejection alone does not prove that an order-first write did not commit.
       classifyFailure: () => 'uncertain',
     },
   );
@@ -731,6 +763,7 @@ function createCoworkPlacement(
   controller.subscribe((state) => {
     if (applied !== state.confirmed) {
       applied = state.confirmed;
+      // A read's entries replace the list; an acknowledged move reorders it.
       const entries =
         acceptedEntries.get(state.confirmed) ??
         placeInOrder(
@@ -743,11 +776,13 @@ function createCoworkPlacement(
           .getState()
           .applyWorkEntriesSnapshot(projectId, [...entries]);
     }
+    // Inventory folded in by the write-back above publishes first; show the latest.
     publishPlacement(key, controller.getState());
   });
   return controller;
 }
 
+/** The scope's placement store, made on first use from its groups. */
 function placementFor(
   scope: SidebarItemGroupScope,
 ): Promise<SidebarPlacementStore | undefined> {
@@ -793,6 +828,11 @@ async function withPlacement<T>(
   return operation(placement);
 }
 
+/**
+ * A pushed change reads only the scope's groups. Rows come from their own
+ * owner (the projects store, or the scope's work entries), and a placement
+ * store keeps its pending moves over both.
+ */
 async function readScopeGroups(scope: SidebarItemGroupScope): Promise<void> {
   const key = sidebarItemGroupScopeKey(scope);
   const context = writeContext;
@@ -831,6 +871,7 @@ useWorkspaceContextStore.subscribe((state, previous) => {
   });
 });
 
+/** Unsolicited entry inventory can delete or add rows, but cannot acknowledge a move. */
 export function observeCoworkSidebarEntries(
   projectId: string,
   entries: PlacementEntries,
@@ -844,9 +885,6 @@ export function observeCoworkSidebarEntries(
     groups: controller.getState().confirmed.groups,
     movableItemIds: new Set(
       entries.filter((entry) => !entry.pinned).map((entry) => entry.id),
-    ),
-    pinnedItemIds: new Set(
-      entries.filter((entry) => Boolean(entry.pinned)).map((entry) => entry.id),
     ),
   });
 }

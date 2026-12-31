@@ -60,6 +60,7 @@ interface WorkspaceDetailsRecord {
   requestedBaseBranch: string | null;
   baseBranch: string | null;
   mergeBase: string | null;
+  /** Commit the reviewed diff was taken from; null for multi-repo workspaces. */
   head: string | null;
   includeUncommitted: boolean;
   hasUncommittedChanges: boolean;
@@ -159,6 +160,7 @@ async function runGit(
   return trim ? result.stdout.trim() : result.stdout;
 }
 
+/** Diff and untracked reads reject with a typed error; they never yield ''. */
 function runGitDiffRead(
   args: string[],
   cwd: string,
@@ -287,7 +289,9 @@ async function resolveWorkspaceRepoPrefixes(
       if (path.resolve(childRepoRoot) === path.resolve(repoPath)) {
         childPrefixes.push(`repos/${repoId}`);
       }
-    } catch {}
+    } catch {
+      // Missing or non-git child repos should not hide changes from healthy repos.
+    }
   }
 
   return ['', ...childPrefixes];
@@ -311,7 +315,9 @@ async function resolveBaseBranch(
     if (match?.[1]) {
       return match[1];
     }
-  } catch {}
+  } catch {
+    // Fall through to local detection.
+  }
 
   try {
     const output = await runGit(
@@ -322,7 +328,9 @@ async function resolveBaseBranch(
     if (output.startsWith(prefix)) {
       return output.slice(prefix.length);
     }
-  } catch {}
+  } catch {
+    // Fall through to common defaults.
+  }
 
   for (const candidate of ['main', 'master']) {
     try {
@@ -331,7 +339,9 @@ async function resolveBaseBranch(
         cwd,
       );
       return candidate;
-    } catch {}
+    } catch {
+      // Try the next candidate.
+    }
   }
 
   return null;
@@ -347,6 +357,7 @@ async function resolveMergeBase(
 
   for (const candidate of [`origin/${baseBranch}`, baseBranch]) {
     try {
+      // CAN-7169: the base can be the remote's HEAD name; never an option.
       const mergeBase = await runGit(
         ['merge-base', '--end-of-options', candidate, 'HEAD'],
         cwd,
@@ -354,7 +365,9 @@ async function resolveMergeBase(
       if (mergeBase) {
         return mergeBase;
       }
-    } catch {}
+    } catch {
+      // Try the next candidate.
+    }
   }
 
   return null;

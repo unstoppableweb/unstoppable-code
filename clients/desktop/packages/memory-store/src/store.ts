@@ -12,17 +12,10 @@ import {
   clipMemoryReadContent,
   MEMORY_SEARCH_MAX_ARCHIVED_HITS,
   MEMORY_SEARCH_MAX_HITS,
-  MEMORY_SEARCH_MAX_HITS_WITH_PARTIAL,
-  MEMORY_SEARCH_MIN_SHARE,
   memoryContentLines,
-  type MemorySearchFileHit,
   memorySearchHit,
-  memorySearchRankedHit,
-  memorySearchShare,
-  memorySearchText,
   type MemorySearchTerms,
   memorySearchTerms,
-  memorySearchWordWeights,
 } from '@canopy/memory-consolidation/search';
 import { redactMemoryContent } from '@canopy/memory-consolidation/redaction';
 import { normalizeMemoryText as normalizeText } from '@canopy/memory-consolidation/text';
@@ -65,6 +58,7 @@ export interface LocalMemoryNoteOrigin {
 export interface InboxNoteInput {
   text: string;
   source: MemoryNoteSource;
+  /** Where the note was saved; recorded only in a synced replica. */
   origin?: LocalMemoryNoteOrigin;
 }
 
@@ -93,6 +87,8 @@ function normalizeSource(source: MemoryNoteSource): MemoryNoteSource {
 export function prepareInboxNote(
   note: InboxNoteInput,
 ): PreparedInboxNote | null {
+  // Normalize BEFORE redacting so obfuscated secrets like `api\0_key=...`
+  // cannot slip past redaction regexes.
   const redactedText = redactMemoryContent(normalizeText(note.text)).slice(
     0,
     MAX_NOTE_TEXT_CHARS,
@@ -162,10 +158,27 @@ export interface MemoryStoreReplicaHooks {
 export interface SaveInboxNoteOptions {
   readonly replicaHooks?: () => MemoryStoreReplicaHooks | null;
   readonly replicaUnavailableError?: () => Error;
+  /** The account awaiting its first replica projection at startup. */
   readonly routingAccountId?: () => string | null;
+  /** Check ownership under the device-local lock before publishing a note. */
   readonly confirmDeviceLocal?: () => Promise<void>;
+  /**
+   * Resolves once the host knows where the signed-in account's synced scopes
+   * live, and rejects when it cannot learn that in time. Electron main waits
+   * here for core-daemon's replica routing, so a save never falls back to
+   * the device-local folder of a scope the account syncs.
+   */
   readonly routingSettled?: () => Promise<void>;
+  /**
+   * Whether that routing is being re-read now (a first enable, a binding
+   * change). Checked under the folder's lock; a save then lets the lock go,
+   * waits for {@link routingSettled} and resolves its folder again.
+   */
   readonly routingPending?: () => boolean;
+  /**
+   * Admits a user or project save at the scope lock and at each write it
+   * makes (outbox, inbox file), as `maySave` does for a Bot (CAN-9910).
+   */
   readonly writeAdmission?: () => boolean | Promise<boolean>;
 }
 
@@ -174,6 +187,11 @@ type MemoryStoreReplicaSaveOptionsProvider = () => SaveInboxNoteOptions | null;
 let defaultSaveInboxNoteOptionsProvider: MemoryStoreReplicaSaveOptionsProvider | null =
   null;
 
+/**
+ * Registers the default replica save options used when a caller does not pass
+ * explicit `options` (Electron main's M3 sync bridge). `core-daemon` leaves
+ * this unset so device-local writes run without replica hooks.
+ */
 export function setMemoryStoreReplicaSaveOptionsProvider(
   provider: MemoryStoreReplicaSaveOptionsProvider | null,
 ): void {
@@ -226,18 +244,7 @@ async function listMarkdownFiles(
   }
 }
 
-function storeSearchHit(
-  scope: MemoryStoreSearchHit['scope'],
-  hit: MemorySearchFileHit,
-): MemoryStoreSearchHit {
-  const found: MemoryStoreSearchHit = {
-    fileKey: hit.fileKey,
-    scope,
-    snippet: hit.snippet,
-  };
-  return hit.heading === undefined ? found : { ...found, heading: hit.heading };
-}
-
+/** A shared search hit for one file of a scope. */
 function searchHitForFile(options: {
   fileKey: string;
   scope: MemoryStoreSearchHit['scope'];
@@ -245,9 +252,20 @@ function searchHitForFile(options: {
   terms: MemorySearchTerms;
 }): MemoryStoreSearchHit | undefined {
   const hit = memorySearchHit(options);
-  return hit && storeSearchHit(options.scope, hit);
+  if (!hit) return undefined;
+  const found: MemoryStoreSearchHit = {
+    fileKey: hit.fileKey,
+    scope: options.scope,
+    snippet: hit.snippet,
+  };
+  return hit.heading === undefined ? found : { ...found, heading: hit.heading };
 }
 
+/**
+ * The scope's index within its line and byte limits, and whether those
+ * limits cut it, so recall can say more is saved even when the clipped text
+ * is small.
+ */
 export async function readMemoryIndex(scopeDir: string): Promise<BoundaryClip> {
   const content = await readNormalizedFile(
     scopeDir,
@@ -256,6 +274,7 @@ export async function readMemoryIndex(scopeDir: string): Promise<BoundaryClip> {
   return content ? fitMemoryIndex(content) : { text: '', truncated: false };
 }
 
+/** Whether `readMemoryFile` opens a file key, before containment checks. */
 export function isAllowedMemoryFileKey(fileKey: string): boolean {
   if (fileKey === 'MEMORY.md') return true;
   if (fileKey.includes('..') || fileKey.includes('\\')) return false;
@@ -280,6 +299,11 @@ function isInsideDirectory(directory: string, path: string): boolean {
   );
 }
 
+/**
+ * Read one exact file key returned by searchMemory. Both lexical and real paths
+ * must remain under the scope directory so direct calls cannot escape through
+ * traversal segments or symlinks.
+ */
 export async function readMemoryFile(
   scopeDir: string,
   fileKey: string,
@@ -288,6 +312,7 @@ export async function readMemoryFile(
   return content === undefined ? undefined : clipMemoryReadContent(content);
 }
 
+/** The full file for search; tool reads apply their own output budget. */
 async function readContainedMemoryFile(
   scopeDir: string,
   fileKey: string,
@@ -316,6 +341,11 @@ async function readContainedMemoryFile(
 
 const MAX_NOTE_NAME_ATTEMPTS = 100;
 
+/**
+ * Writes a new note create-only and whole, under the next free name. A
+ * `synced` note is queued first; when its replica stopped syncing meanwhile,
+ * queuing it rejects and nothing is written.
+ */
 async function writeNewInboxNote(
   scopeDir: string,
   filename: string,
@@ -329,6 +359,7 @@ async function writeNewInboxNote(
   for (let attempt = 1; attempt <= MAX_NOTE_NAME_ATTEMPTS; attempt += 1) {
     const name = attempt === 1 ? filename : `${stem}-${attempt}.md`;
     const fileKey = `inbox/${name}`;
+    // A synced note is queued under its final name before it is written.
     if (synced && (await isNameTaken(join(inboxDir, name)))) continue;
     if (synced) {
       const hooks = options?.replicaHooks?.() ?? null;
@@ -347,6 +378,7 @@ async function writeNewInboxNote(
       return fileKey;
     } catch (error) {
       if (synced) {
+        // Undoing the queued note is admitted even when the write was not.
         await runWithMemoryWriteAdmission(undefined, async () =>
           options?.replicaHooks?.()?.dropNoteChange(scopeDir, noteId),
         );
@@ -367,6 +399,7 @@ async function isNameTaken(path: string): Promise<boolean> {
   }
 }
 
+/** A synced note's device and origin, after the front matter it has. */
 function withReplicaNoteFields(
   content: string,
   fields: Readonly<Record<string, string>>,
@@ -391,6 +424,13 @@ function withReplicaNoteFields(
   return content.replace('\n---\n', `\n${lines.join('\n')}\n---\n`);
 }
 
+/**
+ * Saves a note into the scope's inbox under a new ID and returns its file
+ * key, or '' when it could not be written. A scope a newer build made
+ * read-only rejects with `LocalMemoryScopeReadOnlyError`, and a scope lock
+ * another process took over before the note was written with
+ * `LocalMemoryScopeLockLostError`.
+ */
 export function appendInboxNote(
   scopeDir: string,
   note: InboxNoteInput,
@@ -404,6 +444,7 @@ export function appendInboxNote(
   return saveInboxNote(() => target, note, undefined, options);
 }
 
+/** Where a save writes, and the signed-in account it was resolved for. */
 export interface InboxNoteTarget {
   dir: string;
   location: 'device-local' | 'account-replica';
@@ -418,6 +459,12 @@ function sameInboxTarget(from: InboxNoteTarget, to: InboxNoteTarget): boolean {
   );
 }
 
+/**
+ * Whether a save may follow its scope from `from` to `to`: only into the
+ * replica of the account it was saved for, from that account's device-local
+ * folder (its first registration) or from the copy a re-enable served
+ * meanwhile (that first enable finishing). It never crosses accounts.
+ */
 function followsScopeMove(from: InboxNoteTarget, to: InboxNoteTarget): boolean {
   return (
     (from.location === 'device-local' || from.location === 'account-replica') &&
@@ -427,9 +474,19 @@ function followsScopeMove(from: InboxNoteTarget, to: InboxNoteTarget): boolean {
   );
 }
 
+/** Folder moves a save follows before it gives up. */
 const MAX_SCOPE_MOVES = 2;
+/** Routing re-reads a save waits out before it gives up. */
 const MAX_ROUTING_WAITS = 2;
 
+/**
+ * {@link appendInboxNote} into the folder `resolveTarget()` names once that
+ * folder's write lock is held. A save is bound to the folder and signed-in
+ * account it started with: when the scope has moved meanwhile, it follows
+ * only into that same account's replica (see {@link followsScopeMove}). Any
+ * other move, such as a switch to another account, drops the note and
+ * resolves '', so a note never reaches another account's replica or outbox.
+ */
 export async function saveInboxNote(
   resolveTarget: () => InboxNoteTarget,
   note: InboxNoteInput,
@@ -442,6 +499,7 @@ export async function saveInboxNote(
     : '';
 }
 
+/** Already rendered by the trusted learning thread, with the same canonical save writer. */
 export async function savePreparedInboxNote(
   resolveTarget: () => InboxNoteTarget,
   note: PreparedInboxNote,
@@ -452,7 +510,10 @@ export async function savePreparedInboxNote(
     options ?? defaultSaveInboxNoteOptionsProvider?.() ?? undefined;
   const { noteId, content: redactedContent, filename } = note;
   let target = resolveTarget();
+  // Bot memory is always this device's own; only account scopes wait.
   if (effectiveOptions?.routingSettled && !isBotMemoryScopeDir(target.dir)) {
+    // At launch the desktop knows the account before the daemon knows its
+    // folders. Pin it before yielding, even for a shared device-local path.
     const start = {
       ...target,
       signedInAccountId:
@@ -497,6 +558,8 @@ export async function savePreparedInboxNote(
           )
             return { moved: current };
           await assertBotMemoryScopePathContained(dir);
+          // A Bot save is admitted before it creates anything in the Bot's
+          // folder, so a refused save leaves it as it was (BOTS-25 R7-D08).
           if (botScope && maySave && !(await maySave()))
             return { moved: null, fileKey: '' };
           await ensureOwnerOnlyMemoryDir(dir, join(dir, 'inbox'));
@@ -513,6 +576,9 @@ export async function savePreparedInboxNote(
             effectiveOptions,
           );
           if (fileKey) {
+            // Not awaited: the scope cache lock can be held by a long cold
+            // index build, which must never stall the memory write lock. The
+            // write-through is best-effort and reads reconcile from disk.
             void recordInboxNoteWritten(
               dir,
               fileKey.slice('inbox/'.length),
@@ -520,12 +586,15 @@ export async function savePreparedInboxNote(
           }
           return { moved: null, fileKey };
         },
+        // For a Bot, the lock checks admission before it prepares the
+        // scope's manifest as well.
         botScope ? maySave : effectiveOptions?.writeAdmission,
       );
       if (outcome === undefined) return '';
       if ('routing' in outcome) {
         if (routingWaits >= MAX_ROUTING_WAITS) return '';
         routingWaits += 1;
+        // Not a move yet: wait outside the lock, then resolve again.
         move -= 1;
         try {
           await effectiveOptions?.routingSettled?.();
@@ -579,8 +648,11 @@ export async function savePreparedInboxNote(
 
 const INBOX_MANIFEST_FILENAME = '.inbox-manifest.json';
 const INBOX_MANIFEST_VERSION = 2;
+/** Minimum gap between rewrites of one scope's persisted search index. */
 const SEARCH_INDEX_PERSIST_INTERVAL_MS = 5_000;
 const SEARCH_INDEX_FILENAME = '.search-index.json';
+// Bump when tokenization, normalization or archive-key rules change: the
+// persisted index is trusted per file by metadata, so old tokens would persist.
 const SEARCH_INDEX_VERSION = 2;
 const MAX_CACHED_INBOX_SCOPES = 32;
 const MAX_CACHED_SEARCH_SCOPES = 16;
@@ -638,18 +710,23 @@ interface CachedSearchFolder {
 
 interface CachedSearchIndex {
   nextDocId: number;
+  /** tokenId -> token string ('' once all docs referencing it are removed). */
   vocab: string[];
   freeTokenIds: number[];
   vocabIndex: Map<string, number>;
   postings: Map<number, Set<number>>;
+  /** Built lazily on first 2-char query token to save cold-start CPU and RAM. */
   bigrams: Map<string, Set<number>> | null;
   trigrams: Map<string, Set<number>>;
   docsById: Map<number, IndexedDoc>;
   folders: Map<SearchIndexFolder, CachedSearchFolder>;
   existedOnDisk: boolean;
   dirty: boolean;
+  /** When the index was last written, to throttle rewrites after edits. */
   persistedAt: number;
+  /** Resolved scope directory this index belongs to (set when cached). */
   scopeDir: string;
+  /** Captured at load time under the active AsyncLocalStorage dataDir. */
   isBotScope: boolean;
 }
 
@@ -657,6 +734,7 @@ const inboxManifestCache = new Map<string, CachedInboxManifest>();
 const searchIndexCache = new Map<string, CachedSearchIndex>();
 const persistChains = new Map<string, Promise<boolean>>();
 
+/** A bounded journal shared by the inbox manifest and search index readers. */
 interface DirectoryMonitor {
   watcher: FSWatcher | null;
   identity: string;
@@ -668,16 +746,21 @@ interface DirectoryMonitor {
 interface DirectoryObservation {
   monitor: DirectoryMonitor;
   revision: number;
+  /** When every file's metadata was last validated for this consumer. */
   fullValidatedAt: number;
 }
 
+/** Bound on staleness if a watcher exists but never delivers events. */
 const FULL_REVALIDATION_INTERVAL_MS = 60_000;
 
 const directoryMonitors = new Map<string, DirectoryMonitor>();
 const cacheOperations = new Map<string, Promise<unknown>>();
+// Large enough that eviction (a synchronous watcher close, which can stall
+// Electron main on macOS) is rare: about five folders per scope.
 const MAX_MONITORED_DIRECTORIES = 512;
 const MAX_DIRECTORY_CHANGES = 1_024;
 
+/** Serialize cache loads, reconciliation and write-through within each scope. */
 async function withScopeCacheLock<T>(
   scopeDir: string,
   action: () => Promise<T>,
@@ -727,7 +810,11 @@ function getDirectoryMonitor(directory: string): DirectoryMonitor {
       monitor.watcher = null;
     });
     monitor.watcher = watcher;
-  } catch {}
+  } catch {
+    // Unwatchable filesystems are correct via metadata validation on every read.
+  }
+  // A directory that cannot be watched (missing, or no inotify capacity) is
+  // not cached, so it never evicts a working watcher from the bounded LRU.
   if (monitor.watcher === null) return monitor;
   setLru(
     directoryMonitors,
@@ -753,6 +840,10 @@ function changedDirectoryFiles(
     monitor.rescanRevision > previous.revision ||
     Date.now() - previous.fullValidatedAt > FULL_REVALIDATION_INTERVAL_MS
   ) {
+    // A persisted cache cannot see edits made while this process was stopped.
+    // Validate all metadata once after restart or watcher eviction/failure,
+    // and periodically, since some filesystems (network, synced folders)
+    // create a watcher that never delivers events.
     listing.observation.fullValidatedAt = Date.now();
     return listing.filenames;
   }
@@ -814,11 +905,18 @@ function setLru<V>(
   }
 }
 
+/**
+ * Best-effort atomic persistence for derived scope caches (`.inbox-manifest.json`,
+ * `.search-index.json`), serialized per scope and filename so an older write
+ * cannot overwrite a newer state. Never fails a read.
+ */
 async function persistScopeCache(
   scopeDir: string,
   filename: string,
   serialize: () => string,
 ): Promise<boolean> {
+  // Derived caches skip the Bot write-admission path, so a Bot folder is never
+  // written by a read; its caches live in memory only.
   if (isBotMemoryScopeDir(scopeDir)) return true;
   const key = `${resolve(scopeDir)}\0${filename}`;
   const previous = persistChains.get(key) ?? Promise.resolve(true);
@@ -826,12 +924,15 @@ async function persistScopeCache(
     .catch(() => undefined)
     .then(async (): Promise<boolean> => {
       try {
+        // Never re-create a scope that was deleted since it was cached.
         await stat(scopeDir);
         const targetPath = join(scopeDir, filename);
         const payload = serialize();
         await writeMemoryFileAtomicallyUnlocked(scopeDir, targetPath, payload);
         return true;
       } catch {
+        // Derived cache writes are best-effort: read-only scopes or unavailable
+        // Bot folder commits still serve live results from in-memory state.
         return false;
       }
     });
@@ -976,6 +1077,7 @@ async function statRegularFileMetadata(
     if (isNodeError(error, 'ENOENT') || isNodeError(error, 'ENOTDIR')) {
       return 'missing';
     }
+    // Transient failure (EMFILE, EACCES, EIO): keep any existing entry.
     return 'error';
   }
 }
@@ -996,6 +1098,8 @@ async function listDirectoryMarkdownWithMeta(
   await assertMemoryAccessContained(scopeDir, directory);
   try {
     let monitor = getDirectoryMonitor(directory);
+    // The stat below yields to the event loop, so queued watch notifications
+    // run first; the periodic full revalidation bounds anything it misses.
     const dirStat = await stat(directory);
     const identity = `${dirStat.dev}:${dirStat.ino}:${dirStat.birthtimeMs}`;
     if (monitor.identity && monitor.identity !== identity) {
@@ -1024,6 +1128,7 @@ async function listDirectoryMarkdownWithMeta(
     if (isNodeError(error, 'ENOENT') || isNodeError(error, 'ENOTDIR')) {
       return null;
     }
+    // Transient failure (EMFILE, EACCES, EIO): callers keep their cache.
     return 'error';
   }
 }
@@ -1084,6 +1189,7 @@ async function reconcileInboxManifest(
   const refresh = new Set(changedDirectoryFiles(listing, manifest.observation));
   for (const filename of listing.filenames) {
     const entry = manifest.entries.get(filename);
+    // Placeholder metadata (from a transient stat error) is always retried.
     if (
       entry === undefined ||
       (entry.mtimeMs === 0 && entry.ctimeMs === 0 && entry.size === 0)
@@ -1109,6 +1215,8 @@ async function reconcileInboxManifest(
     for (const { filename, result } of stats) {
       const existing = manifest.entries.get(filename);
       if (result === 'error') {
+        // Keep the note listed (as the old stat fallback did); the periodic
+        // revalidation replaces these placeholder metadata.
         if (existing === undefined) {
           manifest.entries.set(filename, { mtimeMs: 0, ctimeMs: 0, size: 0 });
           manifest.sortedFilenames = null;
@@ -1143,6 +1251,8 @@ async function reconcileInboxManifest(
     }
   }
   manifest.observation = listing.observation;
+  // Re-validate every file on the next read instead of waiting for the
+  // periodic pass, so a file whose stat failed is retried promptly.
   if (hadTransientError) manifest.observation.fullValidatedAt = 0;
 
   manifest.sortedFilenames ??= sortInboxFilenames(manifest.entries);
@@ -1433,6 +1543,7 @@ function parseSearchIndex(raw: string): CachedSearchIndex | null {
       folderState.docsByFilename.set(filename, doc);
     }
   }
+  // Remove any unreferenced vocabulary entries left by a stale/hand-edited file.
   for (let tokenId = 0; tokenId < index.vocab.length; tokenId += 1) {
     const posting = index.postings.get(tokenId);
     if (posting !== undefined && posting.size > 0) continue;
@@ -1449,6 +1560,7 @@ function parseSearchIndex(raw: string): CachedSearchIndex | null {
 }
 
 function serializeSearchIndex(index: CachedSearchIndex): string {
+  // Compact vocabulary so tombstoned tokens from deleted notes never accumulate.
   const compactVocab: string[] = [];
   const remap = new Map<number, number>();
   for (let oldId = 0; oldId < index.vocab.length; oldId += 1) {
@@ -1508,6 +1620,7 @@ async function readRegularFileForIndexing(
   try {
     const info = await lstat(filePath);
     if (!info.isFile()) return null;
+    // Use the ordinary memory reader, including Bot ancestor/handle containment.
     const bytes = await readMemoryFileBytes(filePath, scopeDir);
     if (bytes === null) return null;
     return {
@@ -1521,6 +1634,7 @@ async function readRegularFileForIndexing(
     if (isNodeError(error, 'ENOENT') || isNodeError(error, 'ENOTDIR')) {
       return null;
     }
+    // Transient failure (EMFILE, EACCES, EIO): callers keep the cached doc.
     return 'error';
   }
 }
@@ -1543,6 +1657,8 @@ async function loadOrGetSearchIndex(
     index,
     MAX_CACHED_SEARCH_SCOPES,
     (evicted): void => {
+      // Do not lose throttled work when an index is evicted from the LRU.
+      // Never persist Bot indexes on eviction (independent of ambient dataDir).
       if (!evicted.dirty || evicted.scopeDir === '' || evicted.isBotScope)
         return;
       evicted.dirty = false;
@@ -1584,6 +1700,7 @@ async function reconcileSearchFolder(
 
   const listing = await listDirectoryMarkdownWithMeta(scopeDir, folderDir);
   if (listing === 'error') {
+    // Keep the cached folder; a transient failure must not wipe the index.
     return (index.folders.get(folder)?.docsByFilename.size ?? 0) > 0;
   }
   if (listing === null) {
@@ -1631,6 +1748,8 @@ async function reconcileSearchFolder(
   const refresh = new Set(
     changedDirectoryFiles(listing, folderState.observation),
   );
+  // Only a full pass may trust size and timestamps: a file the journal names
+  // may have been rewritten within the timestamp granularity at the same size.
   const trustMetadata =
     folderState.observation === undefined ||
     listing.observation.fullValidatedAt !==
@@ -1652,6 +1771,8 @@ async function reconcileSearchFolder(
         .slice(start, start + SEARCH_INDEX_READ_BATCH_SIZE)
         .map(async (filename) => {
           const existing = folderState.docsByFilename.get(filename);
+          // Validate metadata first (restart, periodic revalidation, journal
+          // overflow) and retain tokens for files that did not change.
           if (existing !== undefined && trustMetadata) {
             const meta = await statRegularFileMetadata(
               join(folderDir, filename),
@@ -1666,6 +1787,7 @@ async function reconcileSearchFolder(
             ) {
               return { filename, read: undefined };
             }
+            // Transient stat failure: keep the cached doc and retry next time.
             if (meta === 'error') {
               hadTransientError = true;
               return { filename, read: undefined };
@@ -1816,191 +1938,11 @@ function querySearchFolder(
   return filenames;
 }
 
-interface LiveSearchScope {
-  readonly scope: MemoryStoreSearchHit['scope'];
-  readonly dir: string;
-  readonly indexText: string;
-  readonly searchIndex: CachedSearchIndex;
-}
-
-interface LiveSearchFile {
-  readonly from: LiveSearchScope;
-  readonly fileKey: string;
-}
-
-interface RankedStoreHit {
-  readonly hit: MemoryStoreSearchHit;
-  readonly rank: number;
-}
-
-const LIVE_SEARCH_FOLDERS: readonly ('topics' | 'inbox')[] = [
-  'topics',
-  'inbox',
-];
-
-function liveDocsForWord(
-  index: CachedSearchIndex,
-  word: MemorySearchTerms['words'][number],
-): Set<string> {
-  const fileKeys = new Set<string>();
-  for (const tokenId of matchingTokenIdsForQueryToken(index, word.stem)) {
-    if (!word.pattern.test(index.vocab[tokenId] ?? '')) continue;
-    for (const docId of index.postings.get(tokenId) ?? []) {
-      const doc = index.docsById.get(docId);
-      if (doc?.folder === 'topics' || doc?.folder === 'inbox')
-        fileKeys.add(doc.fileKey);
-    }
-  }
-  return fileKeys;
-}
-
-const CLOSEST_SEARCH_MAX_HITS = 3;
-
-async function readLiveSearchFile({
-  from,
-  fileKey,
-}: LiveSearchFile): Promise<string> {
-  return fileKey === 'MEMORY.md'
-    ? from.indexText
-    : readNormalizedFile(from.dir, join(from.dir, fileKey));
-}
-
-async function closestLiveMemory(
-  scopes: readonly LiveSearchScope[],
-  matches: readonly (readonly ReadonlySet<string>[])[],
-  terms: MemorySearchTerms,
-): Promise<MemoryStoreSearchHit[]> {
-  const rarestFirst = terms.words
-    .map(({ word }, position) => ({
-      word,
-      files: scopes.flatMap((from, scopePosition) =>
-        Array.from(
-          matches[scopePosition]?.[position] ?? [],
-          (fileKey): LiveSearchFile => ({ from, fileKey }),
-        ),
-      ),
-    }))
-    .filter(
-      ({ files }) =>
-        files.length > 0 && files.length <= CLOSEST_SEARCH_MAX_HITS,
-    )
-    .sort((left, right) => left.files.length - right.files.length);
-  const hits = new Map<string, MemoryStoreSearchHit>();
-  for (const { word, files } of rarestFirst) {
-    const wordTerms = memorySearchTerms(word);
-    if (wordTerms === null) continue;
-    for (const file of files) {
-      const key = `${file.from.dir}\0${file.fileKey}`;
-      if (hits.size >= CLOSEST_SEARCH_MAX_HITS) break;
-      if (hits.has(key)) continue;
-      const ranked = memorySearchRankedHit({
-        fileKey: file.fileKey,
-        content: await readLiveSearchFile(file),
-        terms: wordTerms,
-        weights: wordTerms.words.map(() => 1),
-      });
-      if (ranked !== undefined)
-        hits.set(key, storeSearchHit(file.from.scope, ranked.hit));
-    }
-  }
-  return Array.from(hits.values());
-}
-
-async function searchLiveMemory(
-  scopes: readonly LiveSearchScope[],
-  terms: MemorySearchTerms,
-): Promise<MemoryStoreSearchHit[]> {
-  const matches = scopes.map(({ indexText, searchIndex }) => {
-    const text = indexText ? memorySearchText('MEMORY.md', indexText) : '';
-    return terms.words.map((word) => {
-      const fileKeys = liveDocsForWord(searchIndex, word);
-      if (text && word.pattern.test(text)) fileKeys.add('MEMORY.md');
-      return fileKeys;
-    });
-  });
-  const totalFiles = scopes.reduce(
-    (total, { indexText, searchIndex }) =>
-      total +
-      (indexText ? 1 : 0) +
-      LIVE_SEARCH_FOLDERS.reduce(
-        (count, folder) =>
-          count + (searchIndex.folders.get(folder)?.docsByFilename.size ?? 0),
-        0,
-      ),
-    0,
-  );
-  const weights = memorySearchWordWeights(
-    terms.words.map((_word, position) =>
-      matches.reduce((count, words) => count + (words[position]?.size ?? 0), 0),
-    ),
-    totalFiles,
-  );
-  const read = async (
-    file: LiveSearchFile,
-    minimumRank: number,
-  ): Promise<RankedStoreHit | undefined> => {
-    const { from, fileKey } = file;
-    const content = await readLiveSearchFile(file);
-    if (!content) return undefined;
-    const ranked = memorySearchRankedHit({ fileKey, content, terms, weights });
-    return ranked === undefined || ranked.rank < minimumRank
-      ? undefined
-      : { hit: storeSearchHit(from.scope, ranked.hit), rank: ranked.rank };
-  };
-
-  const found: RankedStoreHit[] = [];
-  const complete = new Set<string>();
-  const seenKey = (position: number, fileKey: string): string =>
-    `${position}\0${fileKey}`;
-  for (const [position, from] of scopes.entries()) {
-    const fileKeys = [
-      ...(from.indexText ? ['MEMORY.md'] : []),
-      ...LIVE_SEARCH_FOLDERS.flatMap((folder) =>
-        querySearchFolder(from.searchIndex, folder, terms).map(
-          (filename) => `${folder}/${filename}`,
-        ),
-      ),
-    ];
-    for (const fileKey of fileKeys) {
-      if (found.length >= MEMORY_SEARCH_MAX_HITS) break;
-      const hit = await read({ from, fileKey }, 2);
-      if (hit === undefined) continue;
-      found.push(hit);
-      complete.add(seenKey(position, fileKey));
-    }
-  }
-
-  if (found.length < MEMORY_SEARCH_MAX_HITS_WITH_PARTIAL) {
-    const partial = scopes.flatMap((from, position) => {
-      const words = matches[position] ?? [];
-      return Array.from(new Set(words.flatMap((keys) => Array.from(keys))))
-        .filter((fileKey) => !complete.has(seenKey(position, fileKey)))
-        .map((fileKey) => ({
-          from,
-          fileKey,
-          share: memorySearchShare(
-            words.map((keys) => keys.has(fileKey)),
-            weights,
-          ),
-        }))
-        .filter(({ share }) => share >= MEMORY_SEARCH_MIN_SHARE);
-    });
-    partial.sort(
-      (left, right) =>
-        right.share - left.share || left.fileKey.localeCompare(right.fileKey),
-    );
-    for (const file of partial) {
-      if (found.length >= MEMORY_SEARCH_MAX_HITS_WITH_PARTIAL) break;
-      const hit = await read(file, MEMORY_SEARCH_MIN_SHARE);
-      if (hit !== undefined) found.push(hit);
-    }
-  }
-  if (found.length === 0) return closestLiveMemory(scopes, matches, terms);
-  return found
-    .sort((left, right) => right.rank - left.rank)
-    .map(({ hit }) => hit);
-}
-
+/**
+ * Write-through update for the inbox manifest after a new inbox note is written.
+ * Best-effort: if the manifest is not loaded or stat fails, the next read's
+ * directory diff reconciles cleanly.
+ */
 async function recordInboxNoteWritten(
   scopeDir: string,
   filename: string,
@@ -2029,6 +1971,9 @@ async function recordInboxNoteWrittenUnlocked(
     ) {
       return;
     }
+    // The search index is deliberately not updated here: tokens from the
+    // content captured at save time could outlive a later edit that this
+    // metadata then hides. A new file is read by the next search reconcile.
     const hadEntry = manifest.entries.has(filename);
     manifest.entries.set(filename, fileMeta);
     manifest.dirMtimeMs = dirStat.mtimeMs;
@@ -2046,7 +1991,9 @@ async function recordInboxNoteWrittenUnlocked(
         );
       }
     }
-  } catch {}
+  } catch {
+    // Best-effort write-through; next read reconciles from disk.
+  }
 }
 
 export interface RecentInboxNote {
@@ -2054,6 +2001,10 @@ export interface RecentInboxNote {
   text: string;
 }
 
+/**
+ * The newest inbox note bodies, each fitted to `maxCharsPerNote` at line or
+ * sentence boundaries with a pointer to the full note when shortened.
+ */
 export async function readRecentInboxNotes(
   scopeDir: string,
   opts?: { maxNotes?: number; maxCharsPerNote?: number },
@@ -2063,6 +2014,7 @@ export async function readRecentInboxNotes(
   );
 }
 
+/** {@link readRecentInboxNotes} with each note's file key. */
 export async function readRecentInboxNoteEntries(
   scopeDir: string,
   opts?: { maxNotes?: number; maxCharsPerNote?: number },
@@ -2085,6 +2037,9 @@ async function readRecentInboxNoteEntriesUnlocked(
   );
   if (maxNotes === 0 || maxCharsPerNote === 0) return [];
   const inboxDir = join(scopeDir, 'inbox');
+  // Filename timestamps only have second precision, so lexical order can
+  // drop or misorder notes created within the same second; sort by mtime
+  // via the incremental inbox manifest.
   const sortedFilenames = await reconcileInboxManifest(scopeDir, inboxDir);
   const filenames = sortedFilenames.slice(0, maxNotes);
   const notes: RecentInboxNote[] = [];
@@ -2215,6 +2170,9 @@ async function persistDirtySearchIndexes(
 ): Promise<void> {
   for (const { scopeDir, index } of touched.values()) {
     if (!index.dirty) continue;
+    // Serializing the whole index is synchronous in the main process: after
+    // the first write, coalesce rapid edit-then-search bursts. It stays dirty
+    // and is written by a later search.
     if (Date.now() - index.persistedAt < SEARCH_INDEX_PERSIST_INTERVAL_MS) {
       continue;
     }
@@ -2227,6 +2185,7 @@ async function persistDirtySearchIndexes(
         SEARCH_INDEX_FILENAME,
         () => serializeSearchIndex(index),
       );
+      // Retry on a later search instead of staying unpersisted until an edit.
       if (!saved) index.dirty = true;
     }
   }
@@ -2248,37 +2207,15 @@ export async function searchMemory(
   return run(0);
 }
 
-export async function unmatchedMemorySearchWords(
-  scopeDirs: { scope: MemoryStoreSearchHit['scope']; dir: string }[],
-  query: string,
-): Promise<string[] | undefined> {
-  const words = memorySearchTerms(query)?.words ?? [];
-  if (words.length === 0) return undefined;
-  const missing = new Set(words);
-  for (const { dir } of scopeDirs) {
-    if (missing.size === 0) break;
-    await withScopeCacheLock(resolve(dir), async () => {
-      const indexText = (await readMemoryIndex(dir)).text;
-      const text = indexText ? memorySearchText('MEMORY.md', indexText) : '';
-      const index = await loadOrGetSearchIndex(dir);
-      for (const word of missing) {
-        if (
-          text.includes(word.stem) ||
-          matchingTokenIdsForQueryToken(index, word.stem).length > 0
-        )
-          missing.delete(word);
-      }
-    });
-  }
-  return words.flatMap((word) => (missing.has(word) ? [word.word] : []));
-}
-
 async function searchMemoryUnlocked(
   scopeDirs: { scope: MemoryStoreSearchHit['scope']; dir: string }[],
   query: string,
 ): Promise<MemoryStoreSearchHit[]> {
   const terms = memorySearchTerms(query);
   if (terms === null) return [];
+  // Queries without any >=2-char ASCII word token (for example single-character
+  // or non-ASCII queries) fall back to the full scan so substring semantics
+  // stay identical.
   if (terms.tokens.length === 0) {
     return searchMemoryFullScan(scopeDirs, terms);
   }
@@ -2291,29 +2228,67 @@ async function searchMemoryUnlocked(
 
   let threw = false;
   try {
-    const live: LiveSearchScope[] = [];
     for (const scopeDir of scopeDirs) {
       await assertBotMemoryScopePathContained(scopeDir.dir);
       const indexText = (await readMemoryIndex(scopeDir.dir)).text;
+      if (indexText) {
+        const hit = searchHitForFile({
+          fileKey: 'MEMORY.md',
+          scope: scopeDir.scope,
+          content: indexText,
+          terms,
+        });
+        if (hit) hits.push(hit);
+        if (hits.length >= MEMORY_SEARCH_MAX_HITS) return hits;
+      }
+
       const searchIndex = await loadOrGetSearchIndex(scopeDir.dir);
       touchedIndexes.set(resolve(scopeDir.dir), {
         scopeDir: scopeDir.dir,
         index: searchIndex,
       });
-      for (const folder of LIVE_SEARCH_FOLDERS) {
-        await reconcileSearchFolder(scopeDir.dir, searchIndex, folder);
-      }
-      live.push({ ...scopeDir, indexText, searchIndex });
-    }
-    hits.push(...(await searchLiveMemory(live, terms)));
-    if (hits.length >= MEMORY_SEARCH_MAX_HITS) return hits;
 
+      const liveFolders: readonly ('topics' | 'inbox')[] = ['topics', 'inbox'];
+      for (const folder of liveFolders) {
+        const hasDocs = await reconcileSearchFolder(
+          scopeDir.dir,
+          searchIndex,
+          folder,
+        );
+        if (!hasDocs) continue;
+        const candidateFilenames = querySearchFolder(
+          searchIndex,
+          folder,
+          terms,
+        );
+        for (const filename of candidateFilenames) {
+          const content = await readNormalizedFile(
+            scopeDir.dir,
+            join(scopeDir.dir, folder, filename),
+          );
+          if (!content) continue;
+          const hit = searchHitForFile({
+            fileKey: `${folder}/${filename}`,
+            scope: scopeDir.scope,
+            content,
+            terms,
+          });
+          if (hit) hits.push(hit);
+          if (hits.length >= MEMORY_SEARCH_MAX_HITS) return hits;
+        }
+      }
+    }
+
+    // Visit every live scope first: an archive in user memory must never
+    // displace a live workspace match. Archives share the total result budget.
     const archiveLimit = Math.min(
       MEMORY_SEARCH_MAX_ARCHIVED_HITS,
       MEMORY_SEARCH_MAX_HITS - hits.length,
     );
     let archivedCount = 0;
     for (const scopeDir of scopeDirs) {
+      // Resolve the trusted scope root once for this call, while still resolving
+      // and checking every file. Never retain this across searches or accounts.
       const canonicalScopePath = await realpath(scopeDir.dir).catch(
         () => undefined,
       );
@@ -2371,6 +2346,8 @@ async function searchMemoryUnlocked(
                 });
                 if (!hit) return undefined;
                 try {
+                  // Imports and legacy notes may have no created field. Archive
+                  // moves preserve mtime, so it is a stable fallback, not prune time.
                   const path = join(archiveDir, filename);
                   await assertMemoryAccessContained(scopeDir.dir, path);
                   const savedMs =
@@ -2407,6 +2384,10 @@ async function searchMemoryUnlocked(
 }
 
 export async function listTopics(scopeDir: string): Promise<string[]> {
+  // Only list names that are ALREADY in normalized form, so every listed
+  // name round-trips through readTopic to the same file (a stem like
+  // "release.md" from "release.md.md" normalizes to a different file and
+  // must not be listed).
   return (await listMarkdownFiles(scopeDir, join(scopeDir, 'topics')))
     .map((filename) => filename.slice(0, -3))
     .filter((name) => normalizeTopicName(name) === name);

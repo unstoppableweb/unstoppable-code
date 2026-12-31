@@ -21,7 +21,9 @@ export interface WorkflowAgentTranscriptResult {
   readonly error: string | null;
 }
 
+/** A paired chat's run's agents, read on its computer (CAN-9433). */
 export interface PairedWorkflowAgentTranscriptRead {
+  /** Names the run, as `transcriptDir` does for this computer's. */
   readonly key: string;
   readonly read: (
     agentId: string,
@@ -30,6 +32,7 @@ export interface PairedWorkflowAgentTranscriptRead {
 
 export interface UseWorkflowAgentTranscriptOptions {
   readonly transcriptDir: string | undefined;
+  /** Reads a paired chat's run's agents instead of `transcriptDir`'s. */
   readonly pairedRead?: PairedWorkflowAgentTranscriptRead;
   readonly agentId: string;
   readonly live: boolean;
@@ -50,6 +53,8 @@ function sameResponse(
   truncated: boolean,
   initialPrompt: string | undefined,
 ): boolean {
+  // Every line, not just the last: a later reply can mask a secret in an
+  // earlier line that is already shown.
   return (
     state.truncated === truncated &&
     state.initialPrompt === initialPrompt &&
@@ -59,6 +64,7 @@ function sameResponse(
   );
 }
 
+/** Reads a workflow agent transcript, polling only while its agent is live. */
 export function useWorkflowAgentTranscript({
   transcriptDir,
   pairedRead,
@@ -70,6 +76,8 @@ export function useWorkflowAgentTranscript({
   const identity =
     enabled && runKey && agentId.length > 0 ? `${runKey}\0${agentId}` : null;
   const [state, setState] = useState<WorkflowAgentTranscriptState>(EMPTY_STATE);
+  // A host may hand a new reader on every render. The read restarts only
+  // when its run or agent changes, and always calls the latest reader.
   const pairedReadRef = useRef(pairedRead);
   useEffect((): void => {
     pairedReadRef.current = pairedRead;

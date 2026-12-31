@@ -28,10 +28,19 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
+/**
+ * Electron main's Cursor connection route to core-daemon (CAN-9909, RC-10).
+ * The daemon is the single writer of `cursorEnabled` and setup admission on
+ * macOS, Linux and Windows, over main's proven peer. Nothing falls back to
+ * writing `cursorEnabled` in process: an unreachable or latched daemon throws
+ * {@link CursorDaemonUnavailableError} with nothing sent, and a call already
+ * sent is never replayed.
+ */
 export const DAEMON_CURSOR_CONNECTION_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
+/** Upper bound for any daemon Cursor connection RPC or session acquisition. */
 export const DAEMON_CURSOR_CALL_TIMEOUT_MS = 15_000;
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -51,6 +60,7 @@ export function selectDaemonCursorConnection(): boolean {
   );
 }
 
+/** The daemon could not take the call; nothing was sent. */
 export class CursorDaemonUnavailableError extends Error {
   constructor() {
     super(
@@ -60,6 +70,7 @@ export class CursorDaemonUnavailableError extends Error {
   }
 }
 
+/** The daemon connection dropped or timed out after the call was sent. */
 export class CursorDaemonUnconfirmedError extends Error {
   constructor() {
     super(
@@ -69,6 +80,11 @@ export class CursorDaemonUnconfirmedError extends Error {
   }
 }
 
+/**
+ * A refusal the daemon's Cursor connection raised, with its own copy, code
+ * and kind. An `unavailable` kind (writes held, service stopping) wrote
+ * nothing and may succeed later.
+ */
 export class CursorDaemonRefusal extends Error {
   constructor(
     message: string,
@@ -87,6 +103,7 @@ function noteUnavailable(operation: string, reason: string): void {
   });
 }
 
+/** Main's daemon session, seen through the Cursor connection definitions only. */
 type CursorDaemonClient = Pick<
   CanopyClient<
     typeof CORE_CURSOR_CONNECTION_QUERY_DEFINITIONS,
@@ -96,8 +113,15 @@ type CursorDaemonClient = Pick<
   'query' | 'instruction' | 'signal' | 'manifest'
 >;
 
+/**
+ * The one long-lived owner of main's Cursor daemon session. The connection
+ * manager reuses a session only for the same owner signal, so every Cursor
+ * call shares this one; a call's own deadline or cancel only bounds its own
+ * wait and RPC and never closes the session another call is using.
+ */
 const owner = new AbortController();
 
+/** Settles with `promise`, or rejects with the signal's reason once it aborts. */
 function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
     promise.catch(() => undefined);
@@ -129,6 +153,8 @@ async function acquireSession(
   signal: AbortSignal,
 ): Promise<CursorDaemonClient> {
   getElectronDaemonHealth().setConsumerEnabled('cursor_connection', true);
+  // Every wait before the send is bounded by the call's own signal, so a hung
+  // context lookup, root check or attach cannot outlive the call deadline.
   let context: { authorityId: string; canonicalDataRoot: string };
   try {
     context = await untilAborted(getElectronDaemonFilesContext(), signal);
@@ -166,6 +192,11 @@ async function acquireSession(
   return session;
 }
 
+/**
+ * `bypassLatch`: cancelling an already-admitted setup is still attempted even
+ * while the daemon health latch is set, so a transient health latch cannot
+ * swallow a cancel and leave the daemon's setup reservation stuck.
+ */
 async function connect(
   operation: string,
   signal: AbortSignal,
@@ -230,6 +261,8 @@ async function runOnDaemon<T>(
   try {
     return await call(session, callSignal);
   } catch (error) {
+    // Caller-initiated abort propagates unchanged rather than pretending the
+    // daemon dropped the connection.
     if (options.signal?.aborted && !timeoutSignal.aborted) {
       throw error;
     }
@@ -282,6 +315,10 @@ export function queryCursorConnectionOnDaemon<
 
 export function cancelCursorSetupOnDaemon(
   setupId: string,
+  options?: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  },
 ): Promise<Record<string, never>> {
   return runOnDaemon(
     'core.cursor.connection.cancel',
@@ -291,7 +328,10 @@ export function cancelCursorSetupOnDaemon(
         { setupId },
         { signal: callSignal },
       ),
-    { bypassLatch: true },
+    {
+      ...options,
+      bypassLatch: true,
+    },
   );
 }
 
@@ -303,12 +343,19 @@ export function instructCursorConnectionOnDaemon<
   options?: {
     signal?: AbortSignal;
     bypassLatch?: boolean;
+    timeoutMs?: number;
   },
 ): Promise<CoreCursorConnectionInstructionResult<K>> {
   return runOnDaemon(
     operation,
     (session, callSignal) =>
       session.instruction(operation, params, { signal: callSignal }),
-    options,
+    {
+      ...options,
+      bypassLatch:
+        options?.bypassLatch ??
+        (operation === 'core.cursor.connection.cancel' ||
+          operation === 'core.cursor.connection.accountChange.release'),
+    },
   );
 }

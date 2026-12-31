@@ -12,8 +12,16 @@ import {
   workEntryRegistryLockPort,
 } from './registry-lock';
 
+/*
+ * Workspace deletion's durable fence (CAN-9912 L6 W5). Deletion takes the
+ * registry lock to leave `.work-entries.retired` beside the registry, so a
+ * transaction in another process either commits before the marker or sees it
+ * and refuses. The marker names its writer, so it lapses with that process.
+ */
+
 const RETIRED_FILE_NAME = '.work-entries.retired';
 const RETRY_MS = 15;
+// Windows reports a delete-pending or briefly shared file as one of these.
 const TRANSIENT = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
 function errorCode(error: unknown): string | undefined {
@@ -46,10 +54,12 @@ function isProcessAlive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
+    // Access denied or an unknown result cannot prove the owner exited.
     return errorCode(error) !== 'ESRCH';
   }
 }
 
+/** The marker's text or null when absent; a marker that stays busy throws. */
 async function readMarker(path: string): Promise<string | null> {
   for (let attempt = 0; ; attempt += 1) {
     try {
@@ -69,10 +79,19 @@ export function workEntryRegistryRetiredPath(registryPath: string): string {
   return join(dirname(registryPath), RETIRED_FILE_NAME);
 }
 
+/**
+ * Whether a directory child is the retired marker, which a workspace purge
+ * must keep until the index removal commits.
+ */
 export function isWorkEntryRegistryRetiredEntry(child: string): boolean {
   return child.toLowerCase() === RETIRED_FILE_NAME;
 }
 
+/**
+ * Whether another live process retired the registry's workspace. This
+ * process's own marker answers false: its in-memory fence already refuses.
+ * An unparsable marker fails closed.
+ */
 export async function isWorkEntryRegistryRetired(
   registryPath: string,
 ): Promise<boolean> {
@@ -83,6 +102,10 @@ export async function isWorkEntryRegistryRetired(
   return pid !== process.pid && isProcessAlive(pid);
 }
 
+/**
+ * Writes the retired marker under the lock, after every transaction already
+ * holding it. A missing folder has no registry to fence: nothing is written.
+ */
 export function markWorkEntryRegistryRetired(
   registryPath: string,
   publish: RenameReplacingOptions,
@@ -99,6 +122,7 @@ export function markWorkEntryRegistryRetired(
         JSON.stringify({ pid: process.pid, createdAt: Date.now() }),
         { flag: 'wx', mode: 0o600 },
       );
+      // A Windows scanner or indexer may briefly hold either file.
       await renameReplacing(temp, target, publish);
     } finally {
       await rm(temp, { force: true }).catch(() => undefined);
@@ -106,15 +130,29 @@ export function markWorkEntryRegistryRetired(
   });
 }
 
+/**
+ * How the marker's removal retries; tests inject `remove` and `sleep`. The
+ * caller passes the host platform (platform boundary: no reads here).
+ */
 export type RetiredMarkerRemoveOptions = Pick<
   RenameReplacingOptions,
   'platform' | 'sleep'
 > & {
   readonly remove?: (path: string) => Promise<void>;
+  /** Aborted when teardown's drain bound expires: fences lock/unlink writes. */
   readonly signal?: AbortSignal;
+  /**
+   * When true, refuse silently resolving if the directory disappeared or a
+   * foreign/malformed retired fence remains in place.
+   */
   readonly strict?: boolean;
 };
 
+/**
+ * Removes this process's (or a dead process's) retired marker under the lock:
+ * a rolled-back deletion, or the folder stage after the index removal commits.
+ * A Windows sharing hold is retried as the publish's rename is.
+ */
 export function clearWorkEntryRegistryRetired(
   registryPath: string,
   options: RetiredMarkerRemoveOptions,
@@ -157,6 +195,11 @@ export function clearWorkEntryRegistryRetired(
   );
 }
 
+/**
+ * The registry lock port that also refuses, once the lock is held, a
+ * workspace another live process retired. Every write rechecks after
+ * `prepare`, so a retry after a refused first install cannot skip the fence.
+ */
 export function workEntryRegistryFencedLockPort(
   registryPath: (workspaceId: string) => string,
   missingFolder: 'install' | 'refuse',

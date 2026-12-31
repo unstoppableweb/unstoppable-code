@@ -10,6 +10,11 @@ interface UseCollectionListReturn {
   refresh: () => Promise<void>;
 }
 
+/**
+ * Local Collection index loader. Reads through `window.collections.loadIndex`
+ * so the renderer no longer depends on the legacy `BundlesAPI` file-envelope
+ * shape. Replaces the historical `useBundleList` hook.
+ */
 export function useCollectionList(): UseCollectionListReturn {
   const contextEnabled = useCanopyOrgProjectsEnabled();
   const contextGeneration = useWorkspaceContextStore((state) =>

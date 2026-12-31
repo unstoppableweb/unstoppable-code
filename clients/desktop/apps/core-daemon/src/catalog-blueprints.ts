@@ -56,6 +56,14 @@ function legacyPackageVersionRequired(
     : null;
 }
 
+/**
+ * CAN-9199 S38: core-daemon module for the curated Cowork blueprint catalog
+ * (`core.catalog.blueprint.list` and `core.catalog.blueprint.refresh`).
+ *
+ * The curated service is public and credential-free: fetches only public share endpoints
+ * without any `Authorization` header or account token, and serves or updates
+ * `<dataRoot>/blueprint-catalog-cache.json`.
+ */
 export function createDaemonCatalogBlueprints(
   options: DaemonCatalogBlueprintsOptions,
 ): RuntimeModule {
@@ -127,6 +135,7 @@ export function createDaemonCatalogBlueprints(
   });
 
   const handlers = createCoreCatalogBlueprintHandlers({
+    // Separate authenticated read. Never feed an account reply into the public service.
     ...(options.requests &&
       options.cloud && {
         shared: {

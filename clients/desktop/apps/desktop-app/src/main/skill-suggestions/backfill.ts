@@ -1,52 +1,36 @@
-import {
-  historyMessages,
-  historyScope,
-  historyReadFailure,
-  historyRecords,
-} from '../canopy-runtime/daemon-chat-history-reads';
-import type { Dirent } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
-import { isArchivedContainerExpired } from '@canopy/desktop-shared/lib/archive-retention';
-import { classifyChatScopeProject } from '@canopy/protocol/chat-targets';
-import {
-  isArchiveDeletionAside,
-  isValidId,
-} from '@canopy/core-runtime/node/identifiers';
 import { isUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
 import { isHumanAuthoredUserMessage } from '@canopy/agent-transcript/transcript-storage';
 import {
   COWORK_HOME_WORKTREE_ID,
+  type ArchivedChatsFile,
+  type ChatTabsFile,
   type PersistedChatMessage,
   type PersistedChatTab,
 } from '@canopy/desktop-shared/types';
 import {
+  getArchivedContainerChatStorage,
   readArchivedContainerManifest,
-  withArchivedWorkspaceOperationLock,
-  readArchivedContainerManifestIncludingExpired,
 } from '../lib/archived-containers';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import { isErrnoException } from '../lib/type-guards';
-import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
-  getArchivedContainerChatsPath,
-  getArchivedContainerChatArchivesPath,
-  getArchivedContainerDir,
   getArchivedContainersRootDir,
   getWorkspaceChatArchivesFilePath,
+  getWorkspaceChatHistoryRootDir,
   getWorkspaceChatTabsFilePath,
   getWorkspacesRootDir,
 } from '../lib/paths';
-import { ChatStorageV2 } from '../lib/chat-storage-v2';
-import { readWorkspaceOwnership } from '../lib/workspace-persistence';
-import { isOwnerAvailable, memberOrganizationsNow } from './owners';
+import {
+  getStandaloneHistoryStorage,
+  readArchiveMetaForIndex,
+} from '../lib/standalone-history';
 import { ChatStateV2Backend } from '../services/chat-state-v2-backend';
 import {
   FINGERPRINT_RETENTION_MS,
   type ChatChainFingerprint,
   type FingerprintRow,
   type FingerprintStore,
-  type RetainedChats,
 } from './fingerprint-store';
 import {
   appendToolShape,
@@ -59,22 +43,23 @@ import {
   type SkillSuggestionPartition,
 } from './partition';
 import { buildTurnFingerprint, extendChatChain } from './recording';
-import {
-  archivedNativeChats,
-  listChats,
-  liveTerminalChatIds,
-  readChatMessages,
-  type ChatScope,
-  type ListedChat,
-} from './chat-reads';
 import type { SkillSuggestionStatePort } from './daemon-client';
 import type { TimeSlicer } from '@canopy/core-runtime/node/catalog/skill-suggestions/time-slicer';
 import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 
+/**
+ * First-scan backfill for repeat-task skill suggestions (CAN-385): a bounded,
+ * read-only, resumable walk over recent live chat transcripts. Every row is
+ * pulled out in time slices so one large transcript never blocks main, and
+ * the run stops at its next yield when a chat becomes busy or the gate
+ * closes. Live transcripts are read through the chat state service's preview
+ * projection, the same read chat search uses.
+ */
 export const BACKFILL_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 export const BACKFILL_MAX_CHATS = 300;
 export const BACKFILL_MAX_TURNS_PER_CHAT = 200;
 
+/** Where an archived chat's transcript lives. */
 export type BackfillArchiveSource =
   | 'worktree-archive'
   | 'cowork-archive'
@@ -85,6 +70,7 @@ export interface BackfillChatRef {
   worktreeId: string;
   chatId: string;
   lastActivityAt: number;
+  /** Set for an archived chat; a live chat when omitted. */
   source?: BackfillArchiveSource;
 }
 
@@ -98,6 +84,7 @@ export interface ExtractedTurn {
 export interface ExtractedChat {
   turns: ExtractedTurn[];
   automation: boolean;
+  /** The walk stopped at the turn cap before the last row. */
   capped?: boolean;
 }
 
@@ -109,6 +96,7 @@ function isArchiveSource(value: unknown): value is BackfillArchiveSource {
   );
 }
 
+/** Cursor entry; live chats keep the original three-id shape. */
 function chatKey(ref: Omit<BackfillChatRef, 'lastActivityAt'>): string {
   const ids = [ref.projectId, ref.worktreeId, ref.chatId];
   return JSON.stringify(ref.source ? [...ids, ref.source] : ids);
@@ -138,10 +126,16 @@ function parseChatKey(
       if (isArchiveSource(source))
         return { projectId, worktreeId, chatId, source };
     }
-  } catch {}
+  } catch {
+    // Ignored: a malformed cursor entry is skipped.
+  }
   return null;
 }
 
+/**
+ * File tabs and managed terminal chats are skipped, matching the live
+ * recorder, which never records terminal turns.
+ */
 function isRecordableTab(tab: {
   kind?: string;
   interfaceMode?: string | null;
@@ -177,6 +171,12 @@ function skillFromInput(input: string): { skill?: unknown } | undefined {
   }
 }
 
+/**
+ * Splits a transcript into human-authored turns inside the window. Rows
+ * older than `cutoff` are skipped by timestamp without reading their blocks.
+ * A chat with an automation block is reported so the caller skips it.
+ * Returns `null` when the slicer stops the walk.
+ */
 export async function extractChatTurns(
   messages: AsyncIterable<PersistedChatMessage>,
   options: { cutoff: number; slicer: TimeSlicer; maxTurns?: number },
@@ -230,37 +230,36 @@ export async function extractChatTurns(
 
 export interface BackfillDeps {
   store: FingerprintStore;
+  /** Core-daemon's suggestion state: the cursor is written there (CAN-9911). */
   state: SkillSuggestionStatePort;
   slicer: TimeSlicer;
   now: () => number;
+  /** Re-checked before every write; a closed gate discards the result. */
   isAllowed: () => boolean;
-  listChats: (
-    now: number,
-    isAllowed: () => boolean,
-  ) => Promise<BackfillChatRef[] | null>;
+  listChats: (now: number) => Promise<BackfillChatRef[]>;
   readTranscript: <T>(
     ref: Omit<BackfillChatRef, 'lastActivityAt'>,
     consume: (messages: AsyncIterable<PersistedChatMessage>) => Promise<T>,
-    isAllowed: () => boolean,
   ) => Promise<T>;
   resolvePartition: (
     ref: Omit<BackfillChatRef, 'lastActivityAt'>,
   ) => Promise<SkillSuggestionPartition | null>;
-  readAgainLater?: (key: string, error: unknown) => boolean;
 }
 
 export type BackfillResult = 'done' | 'cancelled';
 
+/** Runs or resumes the backfill from its persisted cursor. */
 export async function runBackfill(deps: BackfillDeps): Promise<BackfillResult> {
   const now = deps.now();
+  // Every cursor write carries the gate epoch this run started under.
   const epoch = deps.state.epoch();
   const state = await deps.state.readScanState();
   if (state.backfill.done) return 'done';
   let snapshot = state.backfill.chatIdsSnapshot;
   let index = state.backfill.nextChatIndex;
   if (!snapshot) {
-    const chats = await deps.listChats(now, deps.isAllowed);
-    if (!chats || !deps.isAllowed() || deps.slicer.stopped) return 'cancelled';
+    const chats = await deps.listChats(now);
+    if (!deps.isAllowed() || deps.slicer.stopped) return 'cancelled';
     snapshot = chats.map((ref) => chatKey(ref));
     index = 0;
     if (!(await deps.state.backfillStart(epoch, snapshot))) return 'cancelled';
@@ -273,6 +272,8 @@ export async function runBackfill(deps: BackfillDeps): Promise<BackfillResult> {
     if (rows === null) return 'cancelled';
     if (!deps.isAllowed()) return 'cancelled';
     if (rows.length > 0) await deps.store.append(rows);
+    // A preference-off reset during the append must not be undone: the
+    // daemon refuses the advance once the gate moved.
     if (!deps.isAllowed()) return 'cancelled';
     const advanced = await deps.state.backfillAdvance(
       epoch,
@@ -290,36 +291,28 @@ async function backfillChat(
   cutoff: number,
   deps: BackfillDeps,
 ): Promise<FingerprintRow[] | null> {
-  if (!isScanProject(ref.projectId)) return [];
   const partition = await deps.resolvePartition(ref);
-  if (!deps.isAllowed()) return null;
-  if (
-    !partition ||
-    !isOwnerAvailable(partition.owner, memberOrganizationsNow())
-  )
-    return [];
+  if (!partition) return [];
   let extracted: ExtractedChat | null | undefined;
   try {
-    await deps.readTranscript(
-      ref,
-      async (messages) => {
-        extracted = await extractChatTurns(messages, {
-          cutoff,
-          slicer: deps.slicer,
-        });
-      },
-      deps.isAllowed,
-    );
+    await deps.readTranscript(ref, async (messages) => {
+      extracted = await extractChatTurns(messages, {
+        cutoff,
+        slicer: deps.slicer,
+      });
+    });
   } catch (error) {
+    // The chat state preview fails a read the consumer stopped early (at the
+    // turn cap, on an automation chat, or when the slicer stops); what was
+    // extracted from the captured rows before the stop still stands.
     const stoppedEarly =
       extracted === null ||
       extracted?.automation === true ||
       extracted?.capped === true;
     if (!stoppedEarly) {
-      if (deps.readAgainLater?.(chatKey(ref), error)) return null;
       logMainProcessWarn(
         '[skill-suggestions] backfill transcript read failed',
-        { chatId: ref.chatId, reason: failureCode(error) },
+        { chatId: ref.chatId, error },
       );
       return [];
     }
@@ -349,55 +342,56 @@ async function backfillChat(
   return rows;
 }
 
-async function namesIn(
-  path: string,
-  nameOf: (entry: Dirent) => string | null,
-): Promise<string[] | null> {
+/** The read-only chat state operations the backfill uses. */
+interface BackfillChatReader {
+  getCompatibilityTabs(scope: {
+    projectId: string;
+    worktreeId: string;
+  }): Promise<ChatTabsFile>;
+  getCompatibilityArchives(scope: {
+    projectId: string;
+    worktreeId: string;
+  }): Promise<ArchivedChatsFile>;
+  consumeTranscriptPreview<T>(
+    scope: { projectId: string; worktreeId: string },
+    chatId: string,
+    consume: (messages: AsyncIterable<PersistedChatMessage>) => Promise<T>,
+  ): Promise<T>;
+}
+
+// Deferred: the chat state service is heavy and only needed while a
+// backfill runs.
+async function loadChatStateService(): Promise<BackfillChatReader> {
+  const { getChatStateService } =
+    await import('../services/chat-state-service');
+  return getChatStateService();
+}
+
+async function safeReadDir(path: string): Promise<string[]> {
   try {
-    return (await readdir(path, { withFileTypes: true })).flatMap(
-      (entry) => nameOf(entry) ?? [],
-    );
-  } catch (error) {
-    return isErrnoException(error) && error.code === 'ENOENT' ? [] : null;
+    return (await readdir(path, { withFileTypes: true }))
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
+      .map((entry) => basename(entry.name, '.json'));
+  } catch {
+    return [];
   }
 }
 
-const directoryName = (entry: Dirent): string | null =>
-  entry.isDirectory() ? entry.name : null;
-const recordName = (entry: Dirent): string | null =>
-  entry.isFile() && entry.name.endsWith('.json')
-    ? basename(entry.name, '.json')
-    : null;
-
-async function chatScopesOf(
-  projectId: string,
-): Promise<{ scopes: ChatScope[]; complete: boolean }> {
-  const tabs = dirname(getWorkspaceChatTabsFilePath(projectId, 'placeholder'));
-  const found = await Promise.all(
-    [
-      tabs,
-      dirname(getWorkspaceChatArchivesFilePath(projectId, 'placeholder')),
-      join(dirname(tabs), 'chat-storage-manifests'),
-    ].map((path) => namesIn(path, recordName)),
-  );
-  const keys = new Set(
-    found
-      .flatMap((names) => names ?? [])
-      .filter((key) => !key.startsWith('plan-explore-chats-')),
-  );
-  return {
-    scopes: Array.from(keys, (key) => ({
-      projectId,
-      worktreeId: worktreeIdForStorageKey(projectId, key),
-    })),
-    complete: !found.includes(null),
-  };
+async function safeReadSubdirs(path: string): Promise<string[]> {
+  try {
+    return (await readdir(path, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
 }
 
 function parsedTime(value: string | undefined): number {
   return value === undefined ? Number.NaN : Date.parse(value);
 }
 
+/** Last message time, else the given fallback (archive time), else creation. */
 function tabActivity(tab: PersistedChatTab, fallback?: string): number {
   const last = tab.transcript?.lastMessageAt;
   if (typeof last === 'number' && Number.isFinite(last)) return last;
@@ -405,157 +399,106 @@ function tabActivity(tab: PersistedChatTab, fallback?: string): number {
   return Number.isFinite(fallbackAt) ? fallbackAt : parsedTime(tab.createdAt);
 }
 
-function failureCode(error: unknown): string {
-  if (error instanceof CanopyOperationError)
-    return error.payload.code ?? error.payload.kind;
-  if (isErrnoException(error) && error.code) return error.code;
-  return error instanceof Error ? error.name : 'unknown';
-}
-
-function isScanProject(projectId: string): boolean {
-  return (
-    isValidId(projectId) &&
-    classifyChatScopeProject(projectId) === 'workspace' &&
-    historyScope(projectId).workspaceId === projectId
-  );
-}
-
-async function canReadProject(projectId: string): Promise<boolean | null> {
-  if (!isScanProject(projectId)) return false;
-  const project = await readWorkspaceOwnership(projectId).catch(
-    (error: unknown) => {
-      logMainProcessWarn(
-        '[skill-suggestions] workspace ownership could not be read',
-        {
-          projectId,
-          reason: failureCode(error),
-        },
-      );
-      return null;
-    },
-  );
-  if (project?.authority === 'absent') return false;
-  if (project?.authority !== 'ok') return null;
-  return (
-    !project.owner || memberOrganizationsNow().has(project.owner.organizationId)
-  );
-}
-
-function archivedReader(
-  projectId: string,
-  containerId: string,
-): ChatStateV2Backend {
-  const directory = getArchivedContainerDir(projectId, containerId);
-  const store = new ChatStorageV2(directory, containerId, [
-    getArchivedContainerChatsPath(projectId, containerId),
-    getArchivedContainerChatArchivesPath(projectId, containerId),
-    join(directory, 'chat-journal.jsonl'),
-  ]);
-  return new ChatStateV2Backend(store, { readOnly: true });
-}
-
 export interface ChatEnumerationOptions {
-  isAllowed: () => boolean;
+  /** Only chats active since then; `null` lists every chat. */
   activeSince: number | null;
+  /**
+   * Archived worktrees archived before this hold no chat active after it,
+   * so their chat state is never read.
+   */
   containersArchivedSince: number;
 }
 
 export interface ChatEnumeration {
   refs: BackfillChatRef[];
-  unlistedProjectIds: ReadonlySet<string>;
+  /** False when a chat source could not be read. */
   complete: boolean;
 }
 
+/**
+ * User chats across live tabs, archived tabs of live worktrees, archived
+ * Cowork chats and chats in archived worktrees. A chat listed live is never
+ * listed again from an archive. App-managed chats (App Advisor, Pipeline
+ * Editor, review and explore chats) live outside the user workspaces root and
+ * are never listed.
+ */
 export async function enumerateUserChats(
   options: ChatEnumerationOptions,
 ): Promise<ChatEnumeration> {
+  const service = await loadChatStateService();
   const refs = new Map<string, BackfillChatRef>();
-  const unlistedProjectIds = new Set<string>();
-  const cancelled: ChatEnumeration = {
-    refs: [],
-    unlistedProjectIds,
-    complete: false,
-  };
-  const projectIds = await namesIn(getWorkspacesRootDir(), directoryName);
-  let complete = projectIds !== null;
-  const unlisted = (
-    what: string,
-    where: Partial<ChatScope> & { containerId?: string },
-    error: unknown,
-  ): void => {
-    complete = false;
-    logMainProcessWarn(`[skill-suggestions] ${what} could not be listed`, {
-      ...where,
-      reason: failureCode(error),
-    });
-  };
+  let complete = true;
   const add = (ref: BackfillChatRef): void => {
+    if (!Number.isFinite(ref.lastActivityAt)) return;
     if (
       options.activeSince !== null &&
-      !(ref.lastActivityAt >= options.activeSince)
+      ref.lastActivityAt < options.activeSince
     )
       return;
     const key = JSON.stringify([ref.projectId, ref.chatId]);
     if (!refs.has(key)) refs.set(key, ref);
   };
-  const addListed = (
-    scope: ChatScope,
-    chats: readonly ListedChat[],
-    source?: BackfillArchiveSource,
-  ): void => {
-    for (const chat of chats)
-      add({ ...scope, ...chat, ...(source && { source }) });
-  };
-  const { isAllowed } = options;
-  for (const projectId of projectIds ?? []) {
-    if (!isAllowed()) return cancelled;
-    const allowed = await canReadProject(projectId);
-    if (!allowed) {
-      if (options.activeSince === null) unlistedProjectIds.add(projectId);
-      else if (allowed === null) complete = false;
-      continue;
-    }
-    if (!isAllowed()) return cancelled;
-    const found = await chatScopesOf(projectId);
-    if (!found.complete) complete = false;
-    for (const scope of found.scopes) {
-      if (!isAllowed()) return cancelled;
+  for (const projectId of await safeReadSubdirs(getWorkspacesRootDir())) {
+    const tabsDir = dirname(
+      getWorkspaceChatTabsFilePath(projectId, 'placeholder'),
+    );
+    const manifestIds = (
+      await safeReadDir(join(dirname(tabsDir), 'chat-storage-manifests'))
+    ).filter((id) => !id.startsWith('plan-explore-chats-'));
+    const liveIds = new Set([...(await safeReadDir(tabsDir)), ...manifestIds]);
+    const archiveIds = new Set([
+      ...(await safeReadDir(
+        dirname(getWorkspaceChatArchivesFilePath(projectId, 'placeholder')),
+      )),
+      ...manifestIds,
+    ]);
+    // Live copies first, so an archive never shadows them.
+    for (const storageKey of Array.from(liveIds)) {
+      const worktreeId = worktreeIdForStorageKey(projectId, storageKey);
       try {
-        const { live, archivedChatIds } = await listChats(scope, isAllowed);
-        if (options.activeSince === null) {
-          addListed(scope, live);
-          addListed(
-            scope,
-            archivedChatIds.map((chatId) => ({ chatId, lastActivityAt: 0 })),
-          );
-          continue;
+        const tabs = await service.getCompatibilityTabs({
+          projectId,
+          worktreeId,
+        });
+        for (const tab of tabs.tabs) {
+          if (!isRecordableTab(tab)) continue;
+          add({
+            projectId,
+            worktreeId,
+            chatId: tab.id,
+            lastActivityAt: tabActivity(tab),
+          });
         }
-        if (live.length > 0) {
-          const terminal = await liveTerminalChatIds(scope, isAllowed);
-          addListed(
-            scope,
-            live.filter(({ chatId }) => !terminal.has(chatId)),
-          );
-        }
-        if (archivedChatIds.length > 0 && isAllowed())
-          addListed(
-            scope,
-            await archivedNativeChats(scope),
-            'worktree-archive',
-          );
-      } catch (error) {
-        unlisted('a chat folder', scope, error);
+      } catch {
+        complete = false;
       }
     }
-    let historyFailure: unknown;
-    try {
-      for await (const { chatId, metadata: meta, unreadable } of historyRecords(
-        projectId,
-        'metadata',
-        undefined,
-        isAllowed,
-      )) {
-        if (unreadable) historyFailure = historyReadFailure();
+    for (const storageKey of Array.from(archiveIds)) {
+      const worktreeId = worktreeIdForStorageKey(projectId, storageKey);
+      try {
+        const archives = await service.getCompatibilityArchives({
+          projectId,
+          worktreeId,
+        });
+        for (const entry of archives.archived) {
+          if (!isRecordableTab(entry.tab)) continue;
+          add({
+            projectId,
+            worktreeId,
+            chatId: entry.tab.id,
+            lastActivityAt: tabActivity(entry.tab, entry.archivedAt),
+            source: 'worktree-archive',
+          });
+        }
+      } catch {
+        complete = false;
+      }
+    }
+    for (const chatId of await safeReadSubdirs(
+      getWorkspaceChatHistoryRootDir(projectId),
+    )) {
+      try {
+        const meta = await readArchiveMetaForIndex(projectId, chatId);
         if (meta?.archived !== true) continue;
         const lastActivityAt = [
           meta.lastMessageAt,
@@ -571,46 +514,31 @@ export async function enumerateUserChats(
           lastActivityAt: lastActivityAt ?? Number.NaN,
           source: 'cowork-archive',
         });
+      } catch {
+        complete = false;
       }
-    } catch (error) {
-      historyFailure = error;
     }
-    if (historyFailure !== undefined)
-      unlisted('an old chat history', { projectId }, historyFailure);
-    if (!isAllowed()) return cancelled;
-    const containerIds = await withArchivedWorkspaceOperationLock(
-      projectId,
-      () =>
-        namesIn(getArchivedContainersRootDir(projectId), (entry) =>
-          isArchiveDeletionAside(entry.name) ? null : directoryName(entry),
-        ),
-    );
-    if (containerIds === null)
-      unlisted('the archived workspaces', { projectId }, undefined);
-    for (const containerId of containerIds ?? []) {
-      if (!isAllowed()) return cancelled;
+    for (const containerId of await safeReadSubdirs(
+      getArchivedContainersRootDir(projectId),
+    )) {
       let manifest;
       try {
-        manifest = await readArchivedContainerManifestIncludingExpired(
-          projectId,
-          containerId,
-        );
-      } catch (error) {
-        unlisted('an archived workspace', { projectId, containerId }, error);
+        manifest = await readArchivedContainerManifest(projectId, containerId);
+      } catch {
+        // Expired, invalid or removed: its chats are no longer readable.
         continue;
       }
       if (
         manifest.restoredTo ||
-        isArchivedContainerExpired(manifest, Date.now()) ||
         !(parsedTime(manifest.archivedAt) >= options.containersArchivedSince)
       )
         continue;
       try {
-        if (!isAllowed()) return cancelled;
-        const state = await archivedReader(
+        const store = await getArchivedContainerChatStorage(
           projectId,
           containerId,
-        ).committedState();
+        );
+        const state = await new ChatStateV2Backend(store).state();
         const entries: Array<{ tab: PersistedChatTab; archivedAt?: string }> = [
           ...state.tabsFile.tabs.map((tab) => ({ tab })),
           ...state.archivesFile.archived,
@@ -628,86 +556,75 @@ export async function enumerateUserChats(
             source: 'archived-container',
           });
         }
-      } catch (error) {
-        unlisted('an archived workspace', { projectId, containerId }, error);
+      } catch {
+        complete = false;
       }
     }
   }
-  return { refs: Array.from(refs.values()), unlistedProjectIds, complete };
+  return { refs: Array.from(refs.values()), complete };
 }
 
-const PARTIAL_LISTING_ATTEMPTS = 3;
-let partialListings = 0;
-
-export async function listRecentChats(
-  now: number,
-  isAllowed: () => boolean,
-): Promise<BackfillChatRef[] | null> {
+/** Chats active in the window, live and archived, newest first, capped. */
+export async function listRecentChats(now: number): Promise<BackfillChatRef[]> {
   const cutoff = now - BACKFILL_WINDOW_MS;
-  const { refs, complete } = await enumerateUserChats({
-    isAllowed,
+  const { refs } = await enumerateUserChats({
     activeSince: cutoff,
     containersArchivedSince: cutoff,
   });
-  if (complete) partialListings = 0;
-  else if ((partialListings += 1) < PARTIAL_LISTING_ATTEMPTS) return null;
   return refs
     .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
     .slice(0, BACKFILL_MAX_CHATS);
 }
 
-const readFailures = new Set<string>();
-
-function readAgainLater(key: string, error: unknown): boolean {
-  const lasting =
-    error instanceof CanopyOperationError &&
-    error.payload.kind !== 'unavailable' &&
-    error.payload.code !== 'core.chat.history.readFailed' &&
-    error.payload.code !== 'core.chat.transcript.page.invalidState';
-  if (lasting || readFailures.has(key)) return false;
-  readFailures.add(key);
-  return true;
-}
-
+/**
+ * Ids of chats that still exist and could own a retained fingerprint row, or
+ * `null` when a source could not be read, so a failed read never prunes.
+ */
 export async function listRetainedChatIds(
   now: number,
-  isAllowed: () => boolean,
-): Promise<RetainedChats | null> {
-  const { refs, unlistedProjectIds, complete } = await enumerateUserChats({
-    isAllowed,
+): Promise<ReadonlySet<string> | null> {
+  const { refs, complete } = await enumerateUserChats({
     activeSince: null,
     containersArchivedSince: now - FINGERPRINT_RETENTION_MS,
   });
-  if (!complete) return null;
-  return {
-    chatIds: new Set(refs.map((ref) => ref.chatId)),
-    unlistedProjectIds,
-  };
+  return complete ? new Set(refs.map((ref) => ref.chatId)) : null;
 }
 
+/**
+ * Reads a transcript where it lives: live chats and archived tabs of live
+ * worktrees through the chat state service preview, archived Cowork chats and
+ * archived worktrees through their own V2 stores, as chat search does.
+ */
 export async function readChatTranscript<T>(
   ref: Omit<BackfillChatRef, 'lastActivityAt'>,
   consume: (messages: AsyncIterable<PersistedChatMessage>) => Promise<T>,
-  isAllowed: () => boolean,
 ): Promise<T> {
-  if (!(await canReadProject(ref.projectId)) || !isAllowed())
-    throw historyReadFailure();
   if (ref.source === 'cowork-archive') {
-    return consume(historyMessages(ref.projectId, ref.chatId, isAllowed));
-  }
-  if (ref.source === 'archived-container') {
-    const manifest = await readArchivedContainerManifest(
-      ref.projectId,
-      ref.worktreeId,
-    );
-    if (manifest.restoredTo || !isAllowed()) throw historyReadFailure();
-    return archivedReader(ref.projectId, ref.worktreeId).consumeTranscript(
+    const store = await getStandaloneHistoryStorage(ref.projectId, ref.chatId);
+    if (!store) throw new Error('Archived chat is no longer available');
+    return new ChatStateV2Backend(store).consumeTranscript(
       ref.chatId,
       false,
       consume,
     );
   }
-  return consume(readChatMessages(ref, isAllowed));
+  if (ref.source === 'archived-container') {
+    const store = await getArchivedContainerChatStorage(
+      ref.projectId,
+      ref.worktreeId,
+    );
+    return new ChatStateV2Backend(store).consumeTranscript(
+      ref.chatId,
+      false,
+      consume,
+    );
+  }
+  const service = await loadChatStateService();
+  return service.consumeTranscriptPreview(
+    { projectId: ref.projectId, worktreeId: ref.worktreeId },
+    ref.chatId,
+    (messages) => consume(messages),
+  );
 }
 
 export const defaultBackfillSources = {
@@ -716,5 +633,4 @@ export const defaultBackfillSources = {
   resolvePartition: (
     ref: Omit<BackfillChatRef, 'lastActivityAt'>,
   ): Promise<SkillSuggestionPartition | null> => resolveTurnPartition(ref),
-  readAgainLater,
 };

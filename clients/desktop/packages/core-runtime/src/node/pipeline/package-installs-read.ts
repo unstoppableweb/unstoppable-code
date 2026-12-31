@@ -1,15 +1,22 @@
 import { isInstallLedger } from './package-installs/records';
 import { readFile, stat } from 'node:fs/promises';
 
+/** The app's package install ledger's name under the data root (CAN-7590). */
 export const PIPELINE_PACKAGE_INSTALLS_FILE_NAME =
   'pipeline-package-installs.json';
 
+/**
+ * Whether the app's package install ledger names a definition: `unknown`
+ * when the ledger can't be read, changes while it is read, is malformed, or
+ * is from a newer version.
+ */
 export type PipelinePackageInstallPresence = 'installed' | 'none' | 'unknown';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** The ledger file's identity, or null when there is none. */
 async function fileIdentity(file: string): Promise<string | null> {
   try {
     const stats = await stat(file, { bigint: true });
@@ -20,6 +27,10 @@ async function fileIdentity(file: string): Promise<string | null> {
   }
 }
 
+/**
+ * The pipeline a ledger row installs, null for another kind's row (a skill's
+ * or an automation's), or undefined for a row of no known shape.
+ */
 function installedPipeline(row: unknown): string | null | undefined {
   if (!isRecord(row)) return undefined;
   if (typeof row.localPipelineId === 'string') return row.localPipelineId;
@@ -31,6 +42,10 @@ function installedPipeline(row: unknown): string | null | undefined {
     : undefined;
 }
 
+/**
+ * Checks the daemon-owned ledger so a copy without an owner to pin
+ * packages cannot silently lose an installed source's dependencies.
+ */
 export async function readPipelinePackageInstallPresence(
   file: string,
   definitionId: string,
@@ -40,6 +55,7 @@ export async function readPipelinePackageInstallPresence(
     const before = await fileIdentity(file);
     if (before === null) return 'none';
     raw = await readFile(file, 'utf8');
+    // A ledger rewritten during the read is not trusted either way.
     if ((await fileIdentity(file)) !== before) return 'unknown';
   } catch {
     return 'unknown';
@@ -52,6 +68,7 @@ export async function readPipelinePackageInstallPresence(
   }
   if (!isInstallLedger(value)) return 'unknown';
   const installed = value.records.map(installedPipeline);
+  // A row of no known shape could install this source, so none is trusted.
   if (installed.includes(undefined)) return 'unknown';
   return installed.includes(definitionId) ? 'installed' : 'none';
 }

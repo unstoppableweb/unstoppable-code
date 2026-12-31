@@ -18,6 +18,7 @@ export * from './marketplace-source-add';
 
 export * from './shared-multi-repo-client';
 
+// Suggestions contracts; the operations are part of QueryMap/CommandMap.
 export type {
   SuggestionsQueryMap,
   SuggestionsCommandMap,
@@ -34,4 +35,3 @@ export * from './keyed-reads';
 export * from './recommended-connectors-client';
 export * from './orchestrator-settings';
 export * from './unsupported-operation';
-export * from './file-read-refused';

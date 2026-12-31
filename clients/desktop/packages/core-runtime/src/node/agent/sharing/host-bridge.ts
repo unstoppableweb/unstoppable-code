@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import type {
-  CoreAgentCheckedContext,
   CoreAgentShareOwner,
   CoreAgentSharingDetail,
   CoreAgentSharingHostRequestPayload,
@@ -30,19 +29,23 @@ import {
   CoreAgentSharingPackageCommitValueSchema,
   SHARED_AGENT_READER_VERSION_HEADER,
 } from '@canopy/protocol/canopy-core';
-import {
-  agentBaseModelRequirement,
-  type AgentShareScope,
-} from '@canopy/protocol/agents';
+import type { AgentShareScope } from '@canopy/protocol/agents';
 import { CanopyOperationError } from '../../../runtime/errors';
-import {
-  AgentSharingHostError,
-  HOST_SERVICE_NOT_OFFERED_MESSAGE,
-} from './share-errors';
+import { AgentSharingHostError } from './share-errors';
 
 export const DEFAULT_AGENT_SHARING_HOST_REQUEST_TIMEOUT_MS = 120_000;
+/**
+ * Package transfers (`package.commit` uploads, `package.install` downloads)
+ * may legitimately run as long as the desktop package uploader allows
+ * (`PACKAGE_DEADLINE_MAX_MS`, 10 minutes), plus a margin so the host's own
+ * deadline fires first and reports its specific error.
+ */
 export const AGENT_SHARING_PACKAGE_TRANSFER_TIMEOUT_MS = 10 * 60_000 + 30_000;
 
+/** Receipt authorization runs inside the canonical Agent mutation lock. A dead
+ * desktop must fail closed promptly instead of blocking every Agent writer for
+ * the general Cloud timeout. This local account/receipt step does no transfer.
+ */
 const RECORD_INSTALL_TIMEOUT_MS = 5_000;
 
 const PACKAGE_TRANSFER_ACTIONS: ReadonlySet<string> = new Set([
@@ -61,6 +64,7 @@ export interface AgentSharingResolveRefsResult {
   readonly selections: CoreAgentSharingPluginSelections;
   readonly matchedRefs: string[];
   readonly unmatchedRefs: string[];
+  /** Each matched plugin's reviewed commit, by ref key (CAN-10044). */
   readonly revisions?: Readonly<Record<string, string>>;
 }
 
@@ -109,6 +113,14 @@ export interface AgentSharingHostPort {
     owner: CoreAgentShareOwner,
     signal?: AbortSignal,
   ): Promise<void>;
+  assertStoredAgentContext(
+    input: {
+      readonly localId: string;
+      readonly remoteId?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<void>;
+  /** Rejects a base model this desktop cannot select (or another Agent). */
   assertBaseModel(baseModel: string, signal?: AbortSignal): Promise<void>;
   assertShareDestination(
     input: {
@@ -136,7 +148,6 @@ export interface AgentSharingHostPort {
     input: {
       readonly detail: CoreAgentSharingDetail;
       readonly localId: string;
-      readonly checkedFor?: CoreAgentCheckedContext;
     },
     signal?: AbortSignal,
     options?: { readonly lockHeld?: boolean },
@@ -147,6 +158,7 @@ export interface AgentSharingHostPort {
       readonly baseModel: string;
       readonly installMissing: boolean;
       readonly forImport?: boolean;
+      /** Ask for each matched plugin's reviewed commit (CAN-10044). */
       readonly pinRevisions?: boolean;
     },
     signal?: AbortSignal,
@@ -219,10 +231,15 @@ interface HostSubscriber {
   readonly id: string;
   readonly clientInstanceId: string;
   readonly emit: (item: CoreAgentSharingHostRequestsItem) => unknown;
+  /** Subscribed with `pinnedPluginRefs` (revision 2, CAN-10044). */
   readonly readsPluginPins: boolean;
-  readonly bindsCheckedInstalls: boolean;
 }
 
+/**
+ * CAN-10044 rule G1: `payload` as `subscriber` may read it. A host that did
+ * not say it reads plugin pins never receives one, is never asked for
+ * revisions and never asks the Cloud for pins, whatever the caller built.
+ */
 function payloadForSubscriber(
   payload: CoreAgentSharingHostRequestPayload,
   subscriber: HostSubscriber,
@@ -259,6 +276,7 @@ function payloadForSubscriber(
   return payload;
 }
 
+/** `ref` without its commit (CAN-10044). */
 export function unpinnedPluginRef(
   ref: CoreAgentSharingPinnedPluginRef,
 ): CoreAgentSharingPluginRef {
@@ -282,10 +300,7 @@ export interface AgentSharingHostBridge {
   subscribe(
     clientInstanceId: string,
     emit: (item: CoreAgentSharingHostRequestsItem) => unknown,
-    options?: {
-      readonly readsPluginPins?: boolean;
-      readonly bindsCheckedInstalls?: boolean;
-    },
+    options?: { readonly readsPluginPins?: boolean },
   ): () => void;
   respond(
     callerClientInstanceId: string,
@@ -328,14 +343,6 @@ export function createAgentSharingHostBridge(options?: {
     }
   }
 
-  function hostRequestCancelled(): CanopyOperationError {
-    return new CanopyOperationError({
-      kind: 'cancelled',
-      message: 'Agent sharing host request was cancelled.',
-      retry: { kind: 'never' },
-    });
-  }
-
   function raise(
     payload: CoreAgentSharingHostRequestPayload,
     signal?: AbortSignal,
@@ -349,19 +356,12 @@ export function createAgentSharingHostBridge(options?: {
         ),
       );
     }
-    if (signal?.aborted) return Promise.reject(hostRequestCancelled());
-    if (
-      payload.action === 'context.recordInstall' &&
-      payload.checkedFor !== undefined &&
-      !subscriber.bindsCheckedInstalls
-    ) {
+    if (signal?.aborted) {
       return Promise.reject(
         new CanopyOperationError({
-          kind: 'capability_unavailable',
-          code: 'core.agentSharing.hostServiceNotOffered',
-          message: HOST_SERVICE_NOT_OFFERED_MESSAGE,
+          kind: 'cancelled',
+          message: 'Agent sharing host request was cancelled.',
           retry: { kind: 'never' },
-          details: { effects: 'none' },
         }),
       );
     }
@@ -383,13 +383,22 @@ export function createAgentSharingHostBridge(options?: {
                 withdrawn: true,
                 reason,
               });
-            } catch {}
+            } catch {
+              // Ignore emit errors during withdrawal.
+            }
           }
           reject(error);
         };
 
         const onAbort = (): void => {
-          withdraw('cancelled', hostRequestCancelled());
+          withdraw(
+            'cancelled',
+            new CanopyOperationError({
+              kind: 'cancelled',
+              message: 'Agent sharing host request was cancelled.',
+              retry: { kind: 'never' },
+            }),
+          );
         };
 
         const timer = setTimeout(
@@ -565,16 +574,17 @@ export function createAgentSharingHostBridge(options?: {
     async assertContextOwner(owner, signal) {
       await callRaw({ action: 'context.assertOwner', owner }, signal);
     },
+    async assertStoredAgentContext(input, signal) {
+      await callRaw(
+        {
+          action: 'context.assertStoredAgent',
+          localId: input.localId,
+          ...(input.remoteId !== undefined ? { remoteId: input.remoteId } : {}),
+        },
+        signal,
+      );
+    },
     async assertBaseModel(baseModel, signal) {
-      if (signal?.aborted) throw hostRequestCancelled();
-      const requirement = agentBaseModelRequirement(baseModel);
-      if (requirement.kind === 'default') return;
-      if (requirement.kind === 'refused') {
-        throw new AgentSharingHostError({
-          kind: 'plain',
-          message: requirement.message,
-        });
-      }
       await callRaw({ action: 'context.assertBaseModel', baseModel }, signal);
     },
     async assertShareDestination(input, signal) {
@@ -623,9 +633,6 @@ export function createAgentSharingHostBridge(options?: {
           action: 'context.recordInstall',
           detail: input.detail,
           localId: input.localId,
-          ...(input.checkedFor !== undefined
-            ? { checkedFor: input.checkedFor }
-            : {}),
         },
         signal,
         options?.lockHeld ? RECORD_INSTALL_TIMEOUT_MS : undefined,
@@ -771,6 +778,8 @@ export function createAgentSharingHostBridge(options?: {
       resolvePort().assertContextSnapshot(snapshot, signal),
     assertContextOwner: (owner, signal) =>
       resolvePort().assertContextOwner(owner, signal),
+    assertStoredAgentContext: (input, signal) =>
+      resolvePort().assertStoredAgentContext(input, signal),
     assertBaseModel: (baseModel, signal) =>
       resolvePort().assertBaseModel(baseModel, signal),
     assertShareDestination: (input, signal) =>
@@ -808,7 +817,6 @@ export function createAgentSharingHostBridge(options?: {
         clientInstanceId,
         emit,
         readsPluginPins: options?.readsPluginPins === true,
-        bindsCheckedInstalls: options?.bindsCheckedInstalls === true,
       };
       activeSubscriber = subscriber;
       if (previous) {

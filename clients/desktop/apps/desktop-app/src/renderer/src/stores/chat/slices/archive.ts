@@ -1,4 +1,3 @@
-import { sameJsonValue } from '@canopy/app-state';
 import { resolveTabDefaults } from '../defaults';
 import { type ChatTab, type WorktreeChatState } from '../types';
 import { fromPersistedTab, relabelFileTabs } from '../persisted-tabs';
@@ -25,6 +24,7 @@ function reconcileWorkflowArchiveAction(
   worktreeId: string,
 ): void {
   if (isChatScopeCommandBlocked(state, projectId, worktreeId)) {
+    // Recovery may have missed the commit or read an older snapshot.
     state.recoverChatScopeAfterReconnect(projectId, worktreeId);
   }
 }
@@ -38,8 +38,12 @@ export const createArchiveSlice: StateCreator<
   archivedChats: {},
 
   loadArchivedChats: async (projectId, worktreeId): Promise<void> => {
+    // Workflow archives arrive with the revisioned snapshot and deltas.
     if (projectId === PIPELINE_EDITOR_PROJECT_ID) return;
 
+    // Best-effort: the archive transport may not be wired in every host (tests,
+    // or before the backend handlers ship). A missing method or a rejected call
+    // simply leaves the current list untouched, so the icon stays hidden.
     if (typeof chatBackendFor({ projectId }).chat.loadArchives !== 'function') {
       return;
     }
@@ -49,11 +53,9 @@ export const createArchiveSlice: StateCreator<
         projectId,
         worktreeId,
       });
-      set((state) =>
-        sameJsonValue(state.archivedChats[key], summaries)
-          ? state
-          : { archivedChats: { ...state.archivedChats, [key]: summaries } },
-      );
+      set((state) => ({
+        archivedChats: { ...state.archivedChats, [key]: summaries },
+      }));
     } catch (error: unknown) {
       // eslint-disable-next-line no-console
       console.warn('Failed to load archived chats', error);
@@ -96,6 +98,10 @@ export const createArchiveSlice: StateCreator<
       worktreeId,
       chatId,
     });
+    // Mirror the eager-hydration call site so the restored tab adopts the
+    // worktree's resolved model defaults. `fromPersistedTab` carries
+    // `sdkSessionId` through untouched, so the next send resumes the same
+    // provider session.
     const modelDefaults = await get().ensureModelDefaultsLoaded();
     const { thinkingLevel: defaultThinking, modelConfig: defaultModelConfig } =
       resolveTabDefaults(projectId, modelDefaults);
@@ -104,6 +110,8 @@ export const createArchiveSlice: StateCreator<
         modelConfig: defaultModelConfig,
         thinkingLevel: defaultThinking,
       }),
+      // A user-initiated restore stops auto-archiving: drop the marker so the
+      // chat no longer re-archives when its next turn finishes.
       autoArchive: undefined,
     };
 
@@ -121,6 +129,8 @@ export const createArchiveSlice: StateCreator<
       };
     });
 
+    // Refresh the summary list so the popover/modal and the archive icon's
+    // visibility update.
     await get().loadArchivedChats(projectId, worktreeId);
   },
 
@@ -130,6 +140,7 @@ export const createArchiveSlice: StateCreator<
     chatId,
   ): Promise<void> => {
     const key = `${projectId}/${worktreeId}`;
+    // Non-destructive read — the archive entry stays in place after Summarize.
     const { tab: archivedTab } = await chatBackendFor({
       projectId,
     }).chat.readArchive({
@@ -156,12 +167,16 @@ export const createArchiveSlice: StateCreator<
     }
     const trimmedSummary = response.summary.trim();
 
+    // Open a fresh empty tab in the target worktree; `appendNewTab` sets it
+    // active, so the new id is read straight back off `activeTabId`.
     get().createTab({ projectId, worktreeId });
     const newTabId = get().worktreeChats[key]?.activeTabId;
     if (!newTabId) {
       return;
     }
 
+    // Prefill the composer draft for the user to review/edit before sending,
+    // rather than auto-sending.
     get().saveTabDraft(newTabId, sessionHandoffDraft(trimmedSummary));
   },
 
@@ -241,6 +256,7 @@ export const createArchiveSlice: StateCreator<
     chatId,
   ): Promise<void> => {
     const key = `${projectId}/${worktreeId}`;
+    // Already live? Nothing to do (covers races where two events arrive).
     if (get().worktreeChats[key]?.tabs.some((t) => t.id === chatId)) {
       return;
     }
@@ -259,6 +275,8 @@ export const createArchiveSlice: StateCreator<
     const modelDefaults = await get().ensureModelDefaultsLoaded();
     const { thinkingLevel: defaultThinking, modelConfig: defaultModelConfig } =
       resolveTabDefaults(projectId, modelDefaults);
+    // Keep the `autoArchive` marker so the chat re-archives once the resumed
+    // turn finishes.
     const restoredTab = fromPersistedTab(persisted, {
       modelConfig: defaultModelConfig,
       thinkingLevel: defaultThinking,
@@ -270,6 +288,8 @@ export const createArchiveSlice: StateCreator<
         return state;
       }
       const baseTabs = wc?.tabs ?? [];
+      // Background un-archive: do NOT steal focus — keep the current active tab
+      // unless there was none.
       const updated: WorktreeChatState = {
         ...(wc ?? { lastActiveEditableChatId: restoredTab.id }),
         tabs: relabelFileTabs([...baseTabs, restoredTab]),

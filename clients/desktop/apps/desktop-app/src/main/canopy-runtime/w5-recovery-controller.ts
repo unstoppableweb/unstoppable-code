@@ -5,6 +5,7 @@ import type {
   W5RecoveryStatus,
 } from '@canopy/protocol/remote-control/shell';
 
+/** Eligibility is assessed from typed record evidence, never display entries. */
 export interface W5RecoverySnapshot {
   readonly entries: readonly W5RecoveryEntry[];
   readonly applicability:
@@ -12,6 +13,7 @@ export interface W5RecoverySnapshot {
     | 'retained-target'
     | 'none'
     | 'unavailable';
+  /** Only for evidence still shown, never a replayed cause of a current failure. */
   readonly reason?: W5RecoveryReason;
 }
 
@@ -19,6 +21,7 @@ export interface W5RecoveryControllerPorts {
   enabled(): boolean;
   live(): Promise<W5RecoverySnapshot>;
   peers(): Promise<readonly string[]>;
+  /** Read-only; may refuse before the fence what `request` would refuse after it. */
   preflight(): Promise<void>;
   quiesce(): Promise<void>;
   request(): Promise<void>;
@@ -35,6 +38,7 @@ const hidden = (): W5RecoveryStatus => ({
   entries: [],
 });
 
+/** The latch is one-way, including when durable intent fails: restart to resume. */
 export function createW5RecoveryController(
   ports: W5RecoveryControllerPorts,
 ): W5RecoveryController {
@@ -69,6 +73,7 @@ export function createW5RecoveryController(
               },
         );
       } catch {
+        // Only an explicitly retained target can survive an unavailable read.
         if (!fenced) update({ ...current, canRecover: false });
       }
       return current;
@@ -86,6 +91,8 @@ export function createW5RecoveryController(
     const flight = (async (): Promise<W5RecoveryStatus> => {
       try {
         if (!(await status()).canRecover) return current;
+        // A runtime root the request writer would refuse must not cost the
+        // session: quiesce is one-way until restart (CAN-10396).
         await ports.preflight();
         const peers = await ports.peers();
         if (peers.length) {
@@ -97,7 +104,9 @@ export function createW5RecoveryController(
           });
           return current;
         }
+        // A status read that settled during peer inspection may have cleared the target.
         if (!current.canRecover) return current;
+        // Set before awaiting: an in-flight status read cannot undo the latch.
         fenced = true;
         update({ ...current, state: 'restart-required', canRecover: false });
         await ports.quiesce();

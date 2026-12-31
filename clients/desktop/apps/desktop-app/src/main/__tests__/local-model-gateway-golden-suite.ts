@@ -1,3 +1,4 @@
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
@@ -6,16 +7,13 @@ import {
   LOCAL_MODEL_GATEWAY_READ,
 } from '@canopy/protocol/canopy-core';
 import type * as DaemonConnection from '../canopy-runtime/electron-daemon-connection';
+import * as localModelGatewayStore from '../lib/local-model-gateway-store';
 import { getLocalModelGatewayStorePath } from '../lib/paths';
 import { DESKTOP_IPC_CALLER } from './helpers/credential-validate-harness';
-import {
-  installInProcessGatewayCustody,
-  type InProcessGatewayCustody,
-} from './helpers/in-process-gateway-custody';
 import type { ModelGatewayHarness } from './helpers/model-gateway-credential-harness';
 
-let mockCustody: InProcessGatewayCustody | null = null;
-
+// Replace the socket only. Device IPC still exercises the peer route, daemon
+// handlers, wire schemas, and the same atomic record as the legacy writer.
 const mockDeviceRun = jest.fn(
   async (operation: string, send: (client: unknown) => Promise<unknown>) =>
     send({
@@ -29,7 +27,6 @@ const mockDeviceRun = jest.fn(
         const mod = createDaemonModelGatewayDeviceUseModule({
           dataRoot: dirname(getLocalModelGatewayStorePath()),
           secureDataRoot: dirname(getLocalModelGatewayStorePath()),
-          ...(mockCustody ? { custody: mockCustody.custody } : {}),
         });
         const definition =
           CORE_CONFIG_LOCAL_MODEL_GATEWAY_QUERY_DEFINITIONS[name];
@@ -66,20 +63,24 @@ jest.mock('../canopy-runtime/electron-daemon-connection', () => {
 
 const SECRET = 'gw_live_secret_0123456789';
 
-async function deviceGateway(): Promise<{
-  readonly baseUrl: string | null;
-  readonly displayName: string | null;
-  readonly revision: string;
-} | null> {
-  if (!mockCustody) throw new Error('No gateway custody is attached');
-  const device = await mockCustody.custody.readDevice();
-  if (device.kind !== 'ok') throw new Error('No device gateway record');
-  return device.gateway;
-}
-
 const event = {
   sender: { isDestroyed: (): boolean => false, send: (): void => undefined },
 } as unknown as IpcMainInvokeEvent;
+// The IPC wrapper's rejection: the text a renderer reads.
+function rejectionText(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  try {
+    const parsed: unknown = JSON.parse(message);
+    const legacy: unknown =
+      typeof parsed === 'object' && parsed !== null
+        ? Reflect.get(parsed, 'legacy')
+        : undefined;
+    return typeof legacy === 'string' ? legacy : message;
+  } catch {
+    return message;
+  }
+}
+
 export function registerLocalModelGatewayGoldenSuite(
   getHarness: () => ModelGatewayHarness,
 ): void {
@@ -88,24 +89,76 @@ export function registerLocalModelGatewayGoldenSuite(
     const handlers = new Map<string, (event: IpcMainInvokeEvent) => unknown>();
     beforeAll(() => {
       harness = getHarness();
+      // The parent golden registers the actual IPC wrappers once for both suites.
       for (const [channel, handler] of jest.mocked(ipcMain).handle.mock.calls) {
         handlers.set(channel, handler);
       }
     });
-    beforeEach(async () => {
-      mockCustody = await installInProcessGatewayCustody();
-      harness.useCustody(mockCustody);
+    afterAll(async () => {
+      await harness.useTarget('device');
+      await rm(getLocalModelGatewayStorePath(), { force: true });
+      localModelGatewayStore.resetLocalModelGatewayStoreForTests();
     });
-    afterEach(() => {
-      harness.useCustody(null);
-      mockCustody?.dispose();
-      mockCustody = null;
+
+    it('uses the saved revision, keeps the key private, and refuses an outage even with a warm main cache', async () => {
+      await harness.useTarget('device');
+      await harness.enableDeviceGatewaySettings();
+      const read = handlers.get(IPC_CHANNELS.localModelGatewayRead);
+      if (!read) throw new Error('Missing gateway read');
+      const gateway = await localModelGatewayStore.readLocalModelGateway();
+      if (!gateway?.baseUrl) throw new Error('Missing device endpoint');
+      await localModelGatewayStore.saveLocalModelGatewayCredential({
+        apiKey: SECRET,
+        baseUrlAtSave: gateway.baseUrl,
+      });
+      const snapshot = await read(event);
+      expect(mockDeviceRun).toHaveBeenLastCalledWith(
+        'core.config.localModelGateway.get',
+        expect.any(Function),
+      );
+      expect(snapshot).toEqual({
+        organizationId: gateway?.organizationId,
+        gateway,
+        gatewayKind: await localModelGatewayStore.readLocalModelGatewayKind(),
+      });
+      expect(JSON.stringify(snapshot)).not.toContain(SECRET);
+      mockDeviceRun.mockRejectedValueOnce(new Error(SECRET));
+      const rejected = await Promise.resolve(read(event)).then(
+        () => null,
+        rejectionText,
+      );
+      expect(rejected).toEqual(expect.any(String));
+      expect(rejected).not.toContain(SECRET);
+      const restore = await harness.breakDeviceStore();
+      try {
+        await expect(Promise.resolve(read(event))).rejects.toThrow();
+        const path = getLocalModelGatewayStorePath();
+        await rm(path, { recursive: true });
+        const empty = await read(event);
+        expect(empty).toEqual({
+          organizationId:
+            await localModelGatewayStore.getLocalModelGatewayOrganizationId(),
+          gateway: null,
+          gatewayKind: null,
+        });
+        // A damaged record must never look like an unconfigured device.
+        await writeFile(path, SECRET);
+        const failure = await Promise.resolve(read(event)).then(
+          () => null,
+          rejectionText,
+        );
+        expect(failure).toEqual(expect.any(String));
+        expect(failure).not.toContain(SECRET);
+        expect(await readFile(path, 'utf8')).toBe(SECRET);
+      } finally {
+        await restore();
+      }
     });
 
     it('discards a hosted conflict if the sign-in changes while the settings bridge is reading', async () => {
       await harness.useTarget('device');
       await harness.enableDeviceGatewaySettings();
-      const local = await deviceGateway();
+      const local = await localModelGatewayStore.readLocalModelGateway();
       const organizationId = await harness.useTarget('personal');
       const { getAccountOrganizationSettingsService } =
         await import('../services/account-organization-settings-host');
@@ -155,7 +208,7 @@ export function registerLocalModelGatewayGoldenSuite(
       await harness.enableDeviceGatewaySettings();
       const { readGatewayChoiceOnDaemon } =
         await import('../canopy-runtime/daemon-local-model-gateway-route');
-      const local = await deviceGateway();
+      const local = await localModelGatewayStore.readLocalModelGateway();
       if (!local?.baseUrl) throw new Error('Missing device gateway');
       const accountId = 'choice-account';
       const hosted = {
@@ -187,12 +240,10 @@ export function registerLocalModelGatewayGoldenSuite(
           accountRevision: 'r1',
         },
       });
-      expect(
-        await mockCustody?.custody.recordKeptAccountChoice({
-          accountId,
-          revision: local.revision,
-        }),
-      ).toEqual({ kind: 'ok' });
+      await localModelGatewayStore.recordLocalModelGatewayKeptAccountChoice(
+        accountId,
+        local.revision,
+      );
       expect(await readGatewayChoiceOnDaemon({ accountId, hosted })).toEqual(
         none,
       );

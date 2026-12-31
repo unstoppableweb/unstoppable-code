@@ -8,6 +8,7 @@ import {
   type DestructiveRecoveryRecord,
 } from '@canopy/protocol/remote-control/shell/lifecycle-journal';
 
+/** The validated reader shared by live recovery and cold root relocation. */
 export async function readDestructiveJournal(
   path: string,
 ): Promise<DestructiveRecoveryRecord> {
@@ -25,6 +26,7 @@ export interface DestructiveJournalInspection {
   }[];
 }
 
+/** Cold inspection only: never follows aliased journal entries or changes evidence. */
 export async function inspectDestructiveJournals(
   dataRoot: string,
 ): Promise<DestructiveJournalInspection> {
@@ -74,6 +76,7 @@ export async function inspectDestructiveJournals(
   return { records, issues };
 }
 
+/** The hashed slot a project (no worktree) or worktree journal uses. */
 export function lifecycleJournalSlotName(
   workspaceId: string,
   worktreeId?: string,
@@ -84,6 +87,7 @@ export function lifecycleJournalSlotName(
   return `${key}.json`;
 }
 
+/** Counts files needing attention, not operations; null means the directory is unreadable. */
 export function countDestructiveJournalsNeedingAttention(
   evidence: DestructiveJournalInspection,
 ): number | null {

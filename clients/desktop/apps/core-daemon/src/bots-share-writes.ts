@@ -4,10 +4,7 @@ import type {
   RuntimeService,
 } from '@canopy/core-runtime';
 import type { PipelineOwnerChannel } from '@canopy/core-runtime/node/pipeline';
-import {
-  createDaemonBotsShareImporter,
-  openDaemonBotUpdateReader,
-} from './bots-share-import';
+import { createDaemonBotsShareImporter } from './bots-share-import';
 import {
   createBotShareHandlers,
   type BotShareClient,
@@ -42,17 +39,43 @@ import {
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import type { DaemonBotsCoreBundle } from './bots';
 
+/*
+ * CAN-9910: Share, Publish update and Stop sharing of a custom Bot on
+ * core-daemon (`core.bots.share.*`). The daemon is the share record's one
+ * writer: its per-Bot share queue holds every share write, and the daemon's
+ * archive and delete wait in it. Cloud calls run under the daemon's own
+ * Cloud-account authority (CAN-6997): the credential never leaves the
+ * daemon, a validated 401 retires it, and a signed-out or unreadable account
+ * sends nothing.
+ */
+
 const BOTS_API = '/api/v1/bots';
+/** The cloud client's bound for a share call, as main's client has it. */
 const REQUEST_TIMEOUT_MS = 15_000;
+/**
+ * Rule R-B (CAN-9628): the Share dialog's read is a bounded dialog read,
+ * 4 s per attempt and 8 s in all, retries included, as main's client reads.
+ */
 const DIALOG_READ_ATTEMPT_TIMEOUT_MS = 4_000;
 const DIALOG_READ_DEADLINE_MS = 8_000;
+/** A read retries a gateway error or a lost connection, as main's does. */
 const READ_RETRY_DELAYS_MS = [400, 1_500] as const;
+/** A reply carries a Bot document (at most SHARED_BOT_MAX_BYTES) and its row. */
 const MAX_REPLY_BYTES = 16 * 1024 * 1024;
 const MAX_ERROR_BYTES = 16 * 1024;
+/**
+ * CAN-9947: every reply that carries a Bot document is served at this
+ * version; without it, the server serves an image as the default mark.
+ */
 const READER_HEADERS = {
   [SHARED_BOT_READER_VERSION_HEADER]: String(SHARED_BOT_READER_VERSION),
 };
 
+/**
+ * A cloud call that failed, as main's cloud client reports one: the HTTP
+ * status (none for a network failure or timeout), and the cloud's own
+ * words and code when its JSON body had them.
+ */
 export class DaemonBotShareCloudError
   extends Error
   implements BotShareCloudError
@@ -62,6 +85,7 @@ export class DaemonBotShareCloudError
     readonly status?: number,
     readonly isValidatedServerError = false,
     readonly serverCode?: string,
+    /** No answer came (a lost connection or a timeout): a read may retry. */
     readonly noAnswer = false,
   ) {
     super(message);
@@ -75,16 +99,35 @@ function isRetryableRead(error: unknown): boolean {
   return error.status === 502 || error.status === 503 || error.status === 504;
 }
 
+/**
+ * One operation's credential (CAN-9525 R2): the daemon's account record as
+ * it was read at the operation's start. Never sent to a client: it stays in
+ * the daemon and is only used for this module's own cloud calls.
+ */
 export interface DaemonBotShareCredential {
   readonly account: { readonly id: string };
   readonly apiKey: string;
   readonly credentialGeneration: number;
   readonly probe: ReturnType<CloudAccountAuthority['beginProbe']>;
+  /** Invalidation epoch captured when this credential was resolved. */
   readonly accountEpoch?: number;
+  /**
+   * When the operation began resolving this credential (epoch ms): the
+   * dialog read's deadline counts from here, the account read included.
+   */
   readonly startedAt?: number;
+  /**
+   * A guest credential: its Labs choices are the device's local ones, not
+   * the account's. Absent counts as a signed-in account.
+   */
   readonly guest?: boolean;
 }
 
+/**
+ * The Labs check `send()` makes for each request, for the credential it is
+ * about to send: Bots on, as the daemon's live Labs holds it for that
+ * credential's account.
+ */
 export interface DaemonBotShareLabsGate {
   isEnabled(credential: DaemonBotShareCredential): boolean;
   refresh(
@@ -93,6 +136,12 @@ export interface DaemonBotShareLabsGate {
   ): Promise<boolean>;
 }
 
+/**
+ * The authority's settled read, given up at `endsAt` (epoch ms): a queue
+ * held by another account operation can't hold a bounded read past its
+ * deadline, and a read that completes later admits nothing. Null when the
+ * deadline came first.
+ */
 async function readAccountBy(
   authority: Pick<CloudAccountAuthority, 'read'>,
   endsAt: number,
@@ -105,12 +154,12 @@ async function readAccountBy(
   });
   try {
     return await Promise.race([
-      authority
-        .read({ settleMutations: true })
-        .catch((): CloudAccountAuthorityRead => ({
+      authority.read({ settleMutations: true }).catch(
+        (): CloudAccountAuthorityRead => ({
           kind: 'unavailable',
           reason: 'unavailable',
-        })),
+        }),
+      ),
       deadline,
     ]);
   } finally {
@@ -118,6 +167,7 @@ async function readAccountBy(
   }
 }
 
+/** Waits for `work` until `endsAt` (epoch ms) at most; `work` runs on. */
 async function settledBy(
   work: Promise<unknown>,
   endsAt: number,
@@ -151,6 +201,7 @@ function isCredentialRefused(
   read: Extract<CloudAccountAuthorityRead, { kind: 'ok' }>,
 ): boolean {
   return (
+    // The authority's own decision, a refusal not yet durable included.
     read.credentialRefused === true ||
     read.sessionExpired ||
     read.provenance?.credential === 'rejected' ||
@@ -173,6 +224,7 @@ function isCredentialAdmitted(
 }
 
 function toTransportError(cause: unknown): DaemonBotShareCloudError {
+  // Never the cause's text: it can carry the request.
   return new DaemonBotShareCloudError(
     cause instanceof Error && cause.name === 'TimeoutError'
       ? 'The cloud didn’t answer in time.'
@@ -205,6 +257,7 @@ async function boundedText(
   return Buffer.concat(chunks).toString('utf8');
 }
 
+/** The cloud's own words and code from a JSON error body, if any. */
 function errorBody(text: string | null): {
   readonly message?: string;
   readonly code?: string;
@@ -251,6 +304,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * A shared Bot row as the state machine reads it: its id, revision and
+ * content hash. The rest is the cloud's, as main's client takes it.
+ */
 function isSharedBotDetail(value: unknown): value is SharedBotDetail {
   return (
     isRecord(value) &&
@@ -273,6 +330,7 @@ function isPublishedLink(
   );
 }
 
+/** The shared Bot API on the daemon's own cloud endpoint and authority. */
 export function createDaemonBotShareClient(
   cloudAccount: Pick<DaemonCloudAccountServices, 'authority'>,
   cloud: DaemonCloudEndpoint,
@@ -280,6 +338,15 @@ export function createDaemonBotShareClient(
   fetcher: typeof globalThis.fetch = globalThis.fetch,
   getAccountEpoch?: () => number,
 ): BotShareClient<DaemonBotShareCredential> {
+  /**
+   * Rule Z, at the send itself: settle and read the account first, then
+   * refresh the Labs gate last, keeping the account/custody invalidation watch
+   * armed continuously until `fetcher(...)` is synchronously invoked so no
+   * await sits between the final authority/Labs check and request initiation.
+   * A refusal here sent nothing, so it carries a 4xx status without the
+   * cloud's words: the state machine reads it as a definite refusal and puts
+   * its record back.
+   */
   async function send(
     path: string,
     credential: DaemonBotShareCredential,
@@ -288,6 +355,7 @@ export function createDaemonBotShareClient(
       readonly body?: unknown;
       readonly reader?: boolean;
       readonly attemptMs?: number;
+      /** The whole read's end (epoch ms), its admission included. */
       readonly endsAt?: number;
     } = {},
   ): Promise<unknown> {
@@ -319,19 +387,26 @@ export function createDaemonBotShareClient(
           'The cloud account changed. Try again.',
           401,
         );
+      // A bounded read's admission waits on the account queue only until
+      // its deadline: past it, no answer in time, and nothing is sent.
       const current: CloudAccountAuthorityRead | null =
         init.endsAt === undefined
-          ? await cloudAccount.authority
-              .read({ settleMutations: true })
-              .catch((): CloudAccountAuthorityRead => ({
+          ? await cloudAccount.authority.read({ settleMutations: true }).catch(
+              (): CloudAccountAuthorityRead => ({
                 kind: 'unavailable',
                 reason: 'unavailable',
-              }))
+              }),
+            )
           : await readAccountBy(cloudAccount.authority, init.endsAt);
       if (current === null) throw noAnswerInTime();
       const enabled = await labs
         .refresh(credential, init.endsAt)
         .catch((): boolean => false);
+      // The credential this operation read is still the current, live one:
+      // a key replaced since (even for the same account), an effective
+      // credential refusal (expired session, rejected or forbidden provenance),
+      // or an account/custody invalidation sends nothing. Checked before the
+      // Labs answer, so an account change never reads as Bots off.
       if (wasInvalidated() || !isCredentialAdmitted(current, credential))
         throw new DaemonBotShareCloudError(
           'The cloud account changed. Try again.',
@@ -353,6 +428,7 @@ export function createDaemonBotShareClient(
       const hasBody = init.body !== undefined;
       if (hasBody) headers.set('Content-Type', 'application/json');
       const body = hasBody ? JSON.stringify(init.body) : undefined;
+      // Synchronous final check with zero awaits before starting `fetcher(...)`.
       if (wasInvalidated())
         throw new DaemonBotShareCloudError(
           'The cloud account changed. Try again.',
@@ -360,6 +436,8 @@ export function createDaemonBotShareClient(
         );
       if (!labs.isEnabled(credential))
         throw new DaemonBotShareCloudError("Bots aren't available.", 403);
+      // The probe fence for this request's answer, taken as it is sent: a
+      // probe result that landed before the send can't make its 401 stale.
       requestProbe = cloudAccount.authority.beginProbe();
       try {
         responsePromise = Promise.resolve(
@@ -384,6 +462,11 @@ export function createDaemonBotShareClient(
     } catch (cause) {
       throw toTransportError(cause);
     }
+    // A 401: the cloud refused this credential. It is retired for the
+    // generation this call used, as the daemon's other cloud calls do; a
+    // later sign-in replaces it. The authority withdraws it at once; a
+    // bounded read waits for its durable write only until the read's
+    // deadline, and the write itself still lands after.
     const retire401 = async (): Promise<void> => {
       const retired = cloudAccount.authority
         .recordCredentialRejected(
@@ -395,6 +478,10 @@ export function createDaemonBotShareClient(
       if (init.endsAt === undefined) await retired;
       else await settledBy(retired, init.endsAt);
     };
+    // CAN-6997, as the Cloud account request port: a reply whose request id,
+    // status text or body (raw or decoded) echoes the credential is no answer
+    // and carries none of it out. An echoing 401 is still retired and stays a
+    // definite 401 refusal, with no cloud words.
     const echoed = (text: string | null | undefined): boolean =>
       echoes(text, credential.apiKey);
     const invalidReply = (): DaemonBotShareCloudError =>
@@ -434,6 +521,7 @@ export function createDaemonBotShareClient(
       return null;
     }
     const text = await boundedText(response, MAX_REPLY_BYTES).catch(() => {
+      // The reply was cut off or timed out: no answer, so a read may retry.
       throw new DaemonBotShareCloudError(
         'Couldn’t read the cloud’s reply.',
         undefined,
@@ -456,6 +544,10 @@ export function createDaemonBotShareClient(
     return reply;
   }
 
+  /**
+   * A read, retried on a gateway error or no answer (main's client rule);
+   * `endsAt` bounds every attempt, admission and wait together.
+   */
   async function read(
     path: string,
     credential: DaemonBotShareCredential,
@@ -486,6 +578,7 @@ export function createDaemonBotShareClient(
 
   const botPath = (sharedBotId: string): string =>
     `${BOTS_API}/${encodeURIComponent(sharedBotId)}`;
+  // Rule R4: every write tied to a reviewed version goes to the reviewed route.
   const reviewedPath = (path: string): string => `${path}/reviewed`;
   const detail = (value: unknown): SharedBotDetail => {
     if (!isSharedBotDetail(value))
@@ -500,6 +593,7 @@ export function createDaemonBotShareClient(
       detail(
         await read(botPath(sharedBotId), credential, {
           attemptMs: DIALOG_READ_ATTEMPT_TIMEOUT_MS,
+          // Counted from the operation's start: its account read is in it.
           endsAt:
             (credential.startedAt ?? Date.now()) + DIALOG_READ_DEADLINE_MS,
         }),
@@ -535,6 +629,8 @@ export function createDaemonBotShareClient(
         throw new DaemonBotShareCloudError('The cloud’s reply wasn’t valid.');
       return {
         publicShare: response.publicShare,
+        // Never the reviewed revision in its place: only a server that
+        // checked the reviewed version under its row lock answers one.
         revision: response.botUpdatedAt ?? null,
       };
     },
@@ -551,6 +647,7 @@ export function createDaemonBotShareClient(
   };
 }
 
+/** Never reached: with no Cloud, every operation reads as signed out. */
 const noCloud = (): Promise<never> =>
   Promise.reject(new DaemonBotShareCloudError('This build has no cloud.'));
 const NO_CLOUD_CLIENT: BotShareClient<DaemonBotShareCredential> = {
@@ -568,11 +665,18 @@ export interface DaemonBotsShareWritesOptions {
     DaemonBotsCoreBundle,
     'core' | 'gate' | 'provisionPrimary'
   >;
+  /**
+   * The daemon's own Labs service, read live before each Cloud request:
+   * the gate's file is main's mirror of it and can lag a Bots off. Bots
+   * counts as on only for the credential's own account, once that
+   * account's choices are known.
+   */
   readonly labs: Pick<
     LabsExperimentsService,
     'isExperimentEnabledForAccount' | 'retryChoiceLoadForAccount'
   >;
   readonly cloudAccount: Pick<DaemonCloudAccountServices, 'authority'>;
+  /** Null when this build has no Cloud (local-only): signed out, always. */
   readonly cloud: DaemonCloudEndpoint | null;
   readonly dataRoot?: string;
   readonly os?: PlatformOperatingSystem;
@@ -581,13 +685,17 @@ export interface DaemonBotsShareWritesOptions {
 }
 
 export interface DaemonBotsShareWrites {
-  readonly openUpdateReader: (
-    liveEnabled: () => boolean,
-  ) => ReturnType<typeof openDaemonBotUpdateReader>;
   readonly module: RuntimeModule;
+  /** The same per-Bot queue, for the daemon's archive and delete. */
   readonly handlers: BotShareHandlers<BotShareCall>;
 }
 
+/**
+ * Composes the share state machine on B1's settings store (the share
+ * record's one writer), its Labs gate and lifecycle probe, and the daemon's
+ * Cloud-account authority. Electron main builds the copy Share sends (it
+ * reads main's Automations) and passes it in each call.
+ */
 export function createDaemonBotsShareWrites(
   options: DaemonBotsShareWritesOptions,
 ): DaemonBotsShareWrites {
@@ -607,6 +715,12 @@ export function createDaemonBotsShareWrites(
       ? undefined
       : authority.onCustodyInvalidated?.(onAccountInvalidated);
   const getAccountEpoch = (): number => accountEpoch;
+  // Each request (a read's retries included) also needs the live Labs
+  // service on for the credential's own account with its choices known.
+  // Labs moves to a new account asynchronously, so right after a switch it
+  // can still hold the previous account; that, choices still loading, a
+  // failed load with nothing cached, or a service that can't be read counts
+  // as off and sends nothing.
   const liveOn = (credential: DaemonBotShareCredential): boolean => {
     try {
       return options.labs.isExperimentEnabledForAccount(
@@ -625,6 +739,7 @@ export function createDaemonBotsShareWrites(
         : options.labs.retryChoiceLoadForAccount(credential.account.id);
       if (retry)
         await settledBy(retry, endsAt ?? Date.now() + REQUEST_TIMEOUT_MS);
+      // Refresh the mirror after any wait, then check live Labs again at send.
       return (await gate.refresh()) && liveOn(credential);
     },
   };
@@ -632,12 +747,17 @@ export function createDaemonBotsShareWrites(
     BotShareCall,
     DaemonBotShareCredential
   >({
+    // Only main's proven owner connection holds the share grant, and main
+    // admits only its own app windows before it asks.
     isTrustedSender: () => true,
     isEnabled: gate.isEnabled,
     build: (_botId, include, call) =>
       Promise.resolve().then(() => builtForCall(call, include)),
     readSettings: (botId) => core.settings.read(botId),
     lifecycleProbe: () => core.home.customBotLifecycleProbe(),
+    // Rule Z: the record is every check's first read, so the Labs gate is
+    // read again here, and the write admission that follows sees a Bots
+    // off that main mirrored while the call waited or read the cloud.
     readShareForCleanup: async (botId) => {
       await gate.refresh();
       return core.settings.readShareForCleanup(botId);
@@ -646,11 +766,17 @@ export function createDaemonBotsShareWrites(
       core.settings.update(botId, patch, settingsOptions),
     recordShare: (botId, share, recordOptions) =>
       core.settings.recordShare(botId, share, recordOptions),
+    // Rule D: read once per operation. Signed out, an expired session, an
+    // effectively refused credential or no account id sends nothing; custody
+    // that can't be read fails the call.
     resolveCredential: async () => {
+      // No Cloud in this build: as main's signed-out read, nothing is sent.
       if (cloud === null) return null;
       const startedAt = Date.now();
       const startingEpoch = accountEpoch;
       const probe = authority.beginProbe();
+      // Bounded as the dialog read is (rule R-B): an account queue held past
+      // the deadline is an unavailable account, never a late credential.
       const read = await readAccountBy(
         authority,
         startedAt + DIALOG_READ_DEADLINE_MS,
@@ -721,8 +847,6 @@ export function createDaemonBotsShareWrites(
     },
   };
   return {
-    openUpdateReader: (liveEnabled) =>
-      openDaemonBotUpdateReader(options, getAccountEpoch, liveEnabled),
     module:
       cloud === null
         ? baseModule

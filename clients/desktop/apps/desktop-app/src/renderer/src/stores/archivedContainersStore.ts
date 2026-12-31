@@ -1,3 +1,16 @@
+/**
+ * Archived containers store — archived worktrees (code workspaces) and
+ * archived work entries (cowork / App Advisor) retained by the archive &
+ * retention feature.
+ *
+ * All reads and mutations go through the typed transport surface at
+ * `window.api.archivedContainers`; this store never touches archive files or
+ * re-implements main-process retention/restore rules. Summaries are cached
+ * per workspace in `byWorkspace`, and a single idempotent subscription to
+ * `archived-containers:changed` keeps the cache and the authoritative
+ * sidebar data fresh when the main process archives, restores, deletes, or
+ * expires a container in the background.
+ */
 import { create } from 'zustand';
 import {
   ARCHIVED_CONTAINER_CHANGES_MAX_EXPLORABLE_RECORDS,
@@ -10,14 +23,13 @@ import {
   type ArchivedContainersChangedEvent,
   type ChangedFileInfo,
 } from '@canopy/desktop-shared/types';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { isWebCoreScope } from '@/lib/chat-authority';
-import {
-  hasPromptStashForScope,
-  rebindPromptStashScope,
-  removePromptStashesForScope,
-} from '@/lib/promptStashStorage';
 
+/**
+ * Stable empty list for per-workspace selectors. Never allocate `[]` inside a
+ * Zustand/useShallow selector — a fresh array each snapshot loops
+ * `useSyncExternalStore` (React #185) and blank-pages the app.
+ */
 export const EMPTY_ARCHIVED_CONTAINERS: readonly ArchivedContainerSummary[] =
   Object.freeze<ArchivedContainerSummary[]>([]);
 
@@ -35,32 +47,59 @@ export interface OpenArchivedViewerOptions {
   planId?: string;
 }
 
+/**
+ * The workspace-scoped "Archived and deleted" overview page. Opening a
+ * container viewer always sets this too, so the viewer's Back lands on the
+ * list rather than on whatever live surface sat underneath.
+ */
 export interface ArchivedContainersOverviewState {
   workspaceId: string;
 }
 
+/**
+ * A removal that has been confirmed in the UI but whose retained container
+ * has not been committed by main yet. The live row disappears immediately;
+ * this placeholder keeps the "Archived and deleted" list and counters in
+ * step so the removal feels instant while capture, Git teardown, and
+ * cleanup run in the background. Cleared as soon as the container shows up
+ * in a workspace load (or when the removal fails).
+ */
 export interface PendingArchivedContainer {
   workspaceId: string;
   containerId: string;
   kind: ArchivedContainerKind;
+  /** Worktree label or work-entry title; falls back to the branch name. */
   name: string;
+  /** Worktree branch, so the placeholder can use the branch display name. */
   branchName?: string;
+  /** Where it will land: Deleted (retention window) or Archived (kept). */
   state: 'deleted' | 'archived';
   startedAt: number;
 }
 
+/** Stable empty pending list for selectors. */
 export const EMPTY_PENDING_ARCHIVED_CONTAINERS: readonly PendingArchivedContainer[] =
   Object.freeze<PendingArchivedContainer[]>([]);
 
+/** Pending placeholders older than this are dropped on the next load. */
 const PENDING_ARCHIVED_CONTAINER_MAX_AGE_MS = 15 * 60_000;
 
+/** Outcome of an Empty trash run (permanent deletion of every Deleted item). */
 export interface EmptyArchivedTrashResult {
   deletedIds: string[];
   failedIds: string[];
+  /** True when the run stopped between items because cancel was requested. */
   cancelled: boolean;
+  /** Deleted items still present because the run was cancelled first. */
   remainingIds: string[];
 }
 
+/**
+ * An in-flight Empty trash run. Deletion happens one container at a time;
+ * `cancelRequested` is honored BETWEEN items — the item currently being
+ * removed always finishes, so a cancel can never leave a half-deleted
+ * archive behind.
+ */
 export interface EmptyArchivedTrashRun {
   workspaceId: string;
   total: number;
@@ -69,7 +108,12 @@ export interface EmptyArchivedTrashRun {
 }
 
 export interface LoadArchivedContainersOptions {
+  /**
+   * If a request is already in flight, wait for it and then issue one more
+   * authoritative read instead of reusing its potentially stale result.
+   */
   trailing?: boolean;
+  /** Propagate listing failures to callers that require an authoritative read. */
   strict?: boolean;
 }
 
@@ -96,9 +140,19 @@ interface E2eArchivedContainersTestApi {
   disableChangedRefresh: () => void;
   getListReadCount: () => number;
   getTrailingLoadRequestCount: () => number;
+  /**
+   * Pause the next Empty trash run after its first item has been deleted,
+   * before it moves on to the next one — the exact point where cancel is
+   * honored — so automation can observe the running button and cancel it.
+   */
   holdNextEmptyTrashBetweenItems: () => void;
   waitForHeldEmptyTrash: () => Promise<void>;
   releaseHeldEmptyTrash: () => void;
+  /**
+   * Pause the next worktree / work-entry removal right after its pending
+   * placeholder is registered and before main is asked to capture it, so
+   * automation can observe the instant placeholder row and counters.
+   */
   holdNextPendingRemoval: () => void;
   waitForHeldPendingRemoval: () => Promise<void>;
   releaseHeldPendingRemoval: () => void;
@@ -115,6 +169,11 @@ interface E2ePendingRemovalBarrier {
 
 let e2ePendingRemovalBarrier: E2ePendingRemovalBarrier | null = null;
 
+/**
+ * Removal paths call this right after `registerPendingContainer`. It only
+ * waits when E2E automation armed `holdNextPendingRemoval`; otherwise it
+ * resolves immediately.
+ */
 export async function awaitPendingRemovalHoldForE2e(): Promise<void> {
   const barrier = e2ePendingRemovalBarrier;
   if (barrier === null || barrier.claimed) return;
@@ -130,29 +189,63 @@ declare global {
   }
 }
 
+/**
+ * Paged changed-file list for the mounted archived Changes explorer.
+ *
+ * The list is scoped to one archive identity and is reset whenever the
+ * explorer unmounts or the identity changes — it is a mounted-view working
+ * set, never a global cache. `requestId` invalidates in-flight responses so
+ * switching archives (or resetting) can never apply a stale page.
+ */
 export interface ArchivedChangesListState {
   workspaceId: string;
   containerId: string;
+  /** First-page lifecycle. `error` only ever describes a failed first page. */
   status: 'loading' | 'success' | 'error';
+  /** Files across all appended pages, in backend-authoritative order. */
   files: ChangedFileInfo[];
+  /** Real changed-file total from the list response (may exceed the cap). */
   totalCount: number;
   nextCursor: string | null;
+  /** True when totalCount exceeds the 50,000-record exploration cap. */
   truncated: boolean;
+  /** In-flight next-page guard; dedupes rapid scroll-triggered fetches. */
   loadingMore: boolean;
+  /**
+   * A next-page fetch failed. Loaded pages are kept; the explorer offers a
+   * retry that resumes from the same cursor instead of restarting the list.
+   */
   loadMoreError: boolean;
+  /** Monotonic token tying async completions to the state that issued them. */
   requestId: number;
 }
 
+/**
+ * How long a live pull-request refresh stays fresh. Re-selecting the same
+ * archive inside this window reuses the cached result instead of hitting
+ * GitHub again.
+ */
 export const ARCHIVED_PULL_REQUEST_STATUS_TTL_MS = 5 * 60_000;
 
+/** Cached archives to retain; the least recently fetched entry is evicted. */
 const MAX_TRACKED_PULL_REQUEST_STATUSES = 25;
 
+/**
+ * On-demand live pull-request state for one archive.
+ *
+ * The archive-time capture on the summary is immutable and always available;
+ * this is the strictly optional "what does GitHub say right now" overlay,
+ * fetched only when an archive is opened. A failed refresh is not an error the
+ * viewer surfaces — it simply keeps rendering the captured state.
+ */
 export interface ArchivedPullRequestStatusEntry {
   status: 'loading' | 'success' | 'error';
   repos: ArchivedContainerPullRequestRepoStatus[];
+  /** Epoch ms of the last successful refresh; 0 until one completes. */
   fetchedAt: number;
 }
 
+/** Cache key for {@link ArchivedContainersState.pullRequestStatusByContainer}. */
 export function archivedPullRequestStatusKey(
   workspaceId: string,
   containerId: string,
@@ -161,17 +254,46 @@ export function archivedPullRequestStatusKey(
 }
 
 interface ArchivedContainersState {
+  /** Archived-container summaries keyed by workspace/project id. */
   byWorkspace: Record<string, ArchivedContainerSummary[]>;
+  /** Workspaces whose summaries have been fetched at least once. */
   loadedWorkspaces: Record<string, boolean>;
+  /** Workspaces with an archive-summary request currently in flight. */
   loadingWorkspaces: Record<string, boolean>;
+  /** Open read-only viewer, or null when closed. */
   viewer: ArchivedContainerViewerState | null;
+  /**
+   * Open "Archived and deleted" overview page, or null. Stays set while a
+   * viewer is open on top of it so Back returns to the list.
+   */
   overview: ArchivedContainersOverviewState | null;
+  /**
+   * Changed-file list for the currently mounted archived Changes explorer,
+   * or null when no explorer is mounted.
+   */
   changesList: ArchivedChangesListState | null;
+  /**
+   * TTL-bounded live pull-request state keyed by
+   * {@link archivedPullRequestStatusKey}. Unlike `changesList` this survives
+   * viewer unmounts so re-opening an archive inside the TTL costs nothing.
+   */
   pullRequestStatusByContainer: Record<string, ArchivedPullRequestStatusEntry>;
+  /**
+   * Container pinned by an in-flight `restore()`. While set, the viewer-auto-
+   * close in `loadForWorkspace` skips this container so the "Restoring…"
+   * viewer stays up until the caller navigates to the restored destination
+   * and closes it — otherwise the summary refresh inside `restore()` (or the
+   * debounced changed-event flush) closes the viewer onto whatever is
+   * underneath (usually the Home surface) seconds before navigation lands.
+   */
   restoringContainer: { workspaceId: string; containerId: string } | null;
+  /** In-flight Empty trash run, or null. At most one runs at a time. */
   emptyTrashRun: EmptyArchivedTrashRun | null;
+  /** Workspace whose visible Empty trash confirmation is requested. */
   emptyTrashConfirmationWorkspaceId: string | null;
+  /** Latest correlated popout overview command outcome. */
   lastArchivedOverviewRequest: ArchivedOverviewRequestOutcome | null;
+  /** Removals awaiting their retained container, keyed by workspace id. */
   pendingByWorkspace: Record<string, PendingArchivedContainer[]>;
 
   loadForWorkspace: (
@@ -183,51 +305,115 @@ interface ArchivedContainersState {
     containerId: string,
     options?: OpenArchivedViewerOptions,
   ) => void;
+  /**
+   * Dismiss the page-like archive surfaces entirely (viewer AND overview).
+   * Called from every live-target navigation, so it is idempotent.
+   */
   closeViewer: () => void;
+  /** Open the workspace-scoped overview page (closing any open viewer). */
   openOverview: (workspaceId: string) => void;
+  /** Close the overview page (and any viewer stacked on it). */
   closeOverview: () => void;
+  /**
+   * The viewer's Back: close only the viewer and land on the overview list
+   * for the same workspace.
+   */
   closeViewerToOverview: () => void;
+  /**
+   * Permanently delete every "Deleted" (unlocked) container in the workspace,
+   * one at a time so a single failure never aborts the rest. "Archived"
+   * (locked) containers are never touched. Resolves when the run finishes or
+   * stops at a cancel checkpoint; progress is published on `emptyTrashRun`.
+   */
   emptyTrash: (workspaceId: string) => Promise<EmptyArchivedTrashResult>;
+  /** Open the user-controlled Empty trash confirmation for a workspace. */
   requestEmptyTrashConfirmation: (workspaceId: string) => void;
   recordArchivedOverviewRequest: (
     outcome: ArchivedOverviewRequestOutcome,
   ) => void;
+  /** Close the Empty trash confirmation without deleting anything. */
   dismissEmptyTrashConfirmation: () => void;
+  /**
+   * Ask the running Empty trash to stop before its next item. The item being
+   * deleted right now still completes; nothing is ever left half-removed.
+   */
   cancelEmptyTrash: () => void;
+  /**
+   * Announce a confirmed removal before main has committed its container.
+   * Also makes sure the workspace's summaries are loaded, so counters can
+   * be derived from store data plus this placeholder without double
+   * counting once the container lands.
+   */
   registerPendingContainer: (
     pending: Omit<PendingArchivedContainer, 'startedAt'>,
   ) => void;
+  /** Drop a placeholder (removal failed or was rolled back). */
   clearPendingContainer: (workspaceId: string, containerId: string) => void;
+  /**
+   * Start (or restart) the changed-file list for one archive identity.
+   * Resets any prior list state and fetches the first page.
+   */
   openChanges: (workspaceId: string, containerId: string) => void;
+  /**
+   * Fetch the next page for the current list. No-ops while a page is in
+   * flight, after a terminal cursor, past the 50,000-record exploration cap,
+   * or while a next-page failure is waiting on an explicit retry.
+   */
   loadMoreChanges: () => void;
+  /**
+   * Retry from the appropriate failed state: a failed first page restarts
+   * the list; a failed next page resumes from the same cursor without
+   * discarding successfully loaded pages.
+   */
   retryChanges: () => void;
+  /** Drop the changed-file list (explorer unmount / identity change). */
   resetChanges: () => void;
+  /**
+   * Typed per-file diff read for the mounted explorer. The caller owns
+   * caching (mounted-view only); this helper never stores responses.
+   */
   readChangeDiff: (
     workspaceId: string,
     containerId: string,
     repoId: string,
     filePath: string,
   ) => Promise<ArchivedContainerReadChangeDiffResponse>;
+  /**
+   * Refresh live pull-request state for one archive, on demand. No-ops while a
+   * refresh is in flight or while the cached result is still inside
+   * {@link ARCHIVED_PULL_REQUEST_STATUS_TTL_MS}, so repeatedly opening the same
+   * archive issues at most one GitHub round-trip per TTL window.
+   */
   ensurePullRequestStatus: (workspaceId: string, containerId: string) => void;
   selectTab: (tab: ArchivedContainerViewerTab) => void;
   selectChat: (chatId: string | undefined) => void;
   selectPlan: (planId: string | undefined) => void;
+  /**
+   * Restore the container. Surfacing warnings and navigating to the returned
+   * destination ids is the caller's responsibility; the store refreshes the
+   * workspace summaries plus authoritative sidebar data while keeping the
+   * viewer pinned open (`restoringContainer`) so the caller controls the
+   * single close-onto-destination transition.
+   */
   restore: (
     workspaceId: string,
     containerId: string,
   ) => Promise<ArchivedContainerRestoreResponse | null>;
+  /** Permanently delete the container. Returns false on failure. */
   deletePermanently: (
     workspaceId: string,
     containerId: string,
   ) => Promise<boolean>;
-  settleDeleted: (
-    workspaceId: string,
-    containerId: string,
-    options?: {
-      readonly removeStashes?: boolean;
-      readonly restoredToId?: string | null;
-    },
-  ) => Promise<void>;
+  /**
+   * After the container was removed some other way (CAN-5338: a retained
+   * archive discard): closes its viewer and reloads, as a deletion does.
+   */
+  settleDeleted: (workspaceId: string, containerId: string) => Promise<void>;
+  /**
+   * Lock (exempt from retention cleanup) or unlock the container. Unlocking
+   * restarts the retention window from the unlock time. Returns the updated
+   * summary, or null on failure.
+   */
   setLocked: (
     workspaceId: string,
     containerId: string,
@@ -235,70 +421,14 @@ interface ArchivedContainersState {
   ) => Promise<ArchivedContainerSummary | null>;
 }
 
-async function containerScopeIsLive(
-  workspaceId: string,
-  containerId: string,
-): Promise<boolean> {
-  const [{ useProjectsStore }, { useStandaloneChatStore }, { useChatStore }] =
-    await Promise.all([
-      import('./projectsStore'),
-      import('./standaloneChatStore'),
-      import('./chatStore'),
-    ]);
-  const project = useProjectsStore
-    .getState()
-    .projects.find((candidate) => candidate.id === workspaceId);
-  if (
-    project !== undefined &&
-    'worktrees' in project &&
-    project.worktrees.some((worktree) => worktree.uuid === containerId)
-  )
-    return true;
-  if (
-    useStandaloneChatStore
-      .getState()
-      .workEntries.some((entry) => entry.id === containerId)
-  )
-    return true;
-  return (
-    useChatStore.getState().worktreeChats[`${workspaceId}/${containerId}`] !==
-    undefined
-  );
-}
-
-async function readRestoreDestinations(
-  workspaceId: string,
-  containerId: string,
-): Promise<ReadonlyMap<string, string | undefined> | null> {
-  if (!hasPromptStashForScope(workspaceId, containerId)) return null;
-  try {
-    const summaries = await window.api.archivedContainers.list({
-      projectId: workspaceId,
-    });
-    return new Map(
-      summaries.map((summary) => [summary.id, summary.restoredTo?.id]),
-    );
-  } catch (error) {
-    reportClientAppError(error);
-    return null;
-  }
-}
-
-async function removeDeletedContainerStashes(
-  workspaceId: string,
-  containerId: string,
-  restoredToId: string | undefined,
-): Promise<void> {
-  if (
-    restoredToId !== undefined &&
-    restoredToId !== containerId &&
-    !rebindPromptStashScope(workspaceId, containerId, restoredToId)
-  )
-    return;
-  if (await containerScopeIsLive(workspaceId, containerId)) return;
-  removePromptStashesForScope(workspaceId, containerId);
-}
-
+/**
+ * Refresh authoritative workspace/sidebar data after an archive mutation so
+ * `archivedContainerCount`, temporary-workspace visibility, and cowork
+ * work-entry lists match the main process. Both sidebar sources are refreshed
+ * best-effort because the changed event only carries a workspace id, not a
+ * surface kind. Lazy imports avoid a module cycle (projectsStore is large and
+ * transitively imports sidebar components).
+ */
 async function refreshAuthoritativeSidebarData(
   changedWorkspaceIds: readonly string[] = [],
 ): Promise<void> {
@@ -312,6 +442,8 @@ async function refreshAuthoritativeSidebarData(
       import('./standaloneChatStore'),
       import('./pipelineRunsStore'),
     ]);
+    // Refresh global workflow statuses in the background so archive actions
+    // do not block on sequential Advisor snapshot reads across local history.
     void usePipelineRunsStore
       .getState()
       .refreshGlobalPipelineStatusesKeepingSeen();
@@ -339,9 +471,16 @@ async function refreshAuthoritativeSidebarData(
         ).catch(() => undefined),
       ),
     );
-  } catch {}
+  } catch {
+    // Sidebar refresh is best-effort; the next authoritative push wins.
+  }
 }
 
+/**
+ * Monotonic token for changed-file page fetches. Every fetch stamps the list
+ * state with its token; completions apply only while the stamp still matches,
+ * so resets/identity switches simply orphan in-flight responses.
+ */
 let changesRequestSeq = 0;
 
 function changedFileKey(file: ChangedFileInfo): string {
@@ -374,6 +513,9 @@ async function fetchChangesPage(
       if (current === null || current.requestId !== requestId) {
         return {};
       }
+      // Defensive de-duplication: a page must never repeat files that an
+      // earlier page already delivered (backend ordering is authoritative,
+      // so duplicates would only come from a cursor bug — drop them).
       const seen = new Set(current.files.map(changedFileKey));
       const appended = response.files.filter(
         (file) => !seen.has(changedFileKey(file)),
@@ -401,6 +543,8 @@ async function fetchChangesPage(
       if (current === null || current.requestId !== requestId) {
         return {};
       }
+      // A failed first page is a list-level error; a failed next page keeps
+      // the loaded pages and waits for an explicit retry.
       if (current.status === 'loading') {
         return {
           changesList: { ...current, status: 'error', loadingMore: false },
@@ -413,6 +557,11 @@ async function fetchChangesPage(
   }
 }
 
+/**
+ * Keep the pull-request cache bounded: drop the least recently fetched entries
+ * once the map would exceed {@link MAX_TRACKED_PULL_REQUEST_STATUSES}. The key
+ * about to be written is always retained.
+ */
 function evictStalePullRequestStatuses(
   entries: Record<string, ArchivedPullRequestStatusEntry>,
   keepKey: string,
@@ -456,6 +605,7 @@ interface E2eEmptyTrashBarrier {
 }
 let e2eEmptyTrashBarrier: E2eEmptyTrashBarrier | null = null;
 
+/** E2E-only pause between two Empty trash items (see the test API). */
 async function waitAtE2eEmptyTrashBarrier(): Promise<void> {
   if (!__CANOPY_E2E__) return;
   const barrier = e2eEmptyTrashBarrier;
@@ -610,6 +760,7 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
     },
 
     resetChanges: (): void => {
+      // Bump the token so orphaned in-flight completions can never re-apply.
       changesRequestSeq += 1;
       if (get().changesList !== null) {
         set({ changesList: null });
@@ -669,6 +820,8 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
           }));
         })
         .catch(() => {
+          // The captured archive-time state stays on screen; keep whatever a
+          // previous successful refresh produced rather than blanking it.
           set((state) => {
             const current = state.pullRequestStatusByContainer[key];
             return {
@@ -686,6 +839,8 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
     },
 
     loadForWorkspace: (workspaceId, options): Promise<void> => {
+      // A cloud project keeps no archive on this computer; its More page reads
+      // the web core instead (CAN-6511).
       if (isWebCoreScope(workspaceId)) return Promise.resolve();
       if (__CANOPY_E2E__ && options?.trailing === true) {
         e2eArchivedContainersTrailingLoadRequestCount += 1;
@@ -694,6 +849,8 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
       if (existingLoad !== undefined) {
         if (options?.trailing === true) {
           return existingLoad.settled.then(() => {
+            // The normal completion handler removes this entry first. Keep
+            // the guard for deterministic ordering in alternate runtimes.
             if (inFlightWorkspaceLoads.get(workspaceId) === existingLoad) {
               inFlightWorkspaceLoads.delete(workspaceId);
             }
@@ -758,6 +915,8 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
               pinnedByRestore ||
               viewer.workspaceId !== workspaceId ||
               summaries.some((summary) => summary.id === viewer.containerId);
+            // Placeholders whose container has landed (or that have gone
+            // stale) retire with this authoritative read.
             const now = Date.now();
             const pending = state.pendingByWorkspace[workspaceId];
             const remainingPending = pending?.filter(
@@ -789,6 +948,8 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
                 [workspaceId]: true,
               },
               pendingByWorkspace,
+              // Close the viewer when its container disappeared (restored
+              // elsewhere, expired, or permanently deleted).
               viewer: viewerStillPresent ? viewer : null,
             };
           });
@@ -830,6 +991,8 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
           selectedChatId: options?.chatId,
           selectedPlanId: options?.planId,
         },
+        // The overview always sits beneath a viewer so Back lands on the
+        // workspace's list, whichever entry point opened the container.
         overview: { workspaceId },
       });
       if (get().loadedWorkspaces[workspaceId] !== true) {
@@ -838,6 +1001,8 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
     },
 
     closeViewer: (): void => {
+      // Idempotent: called from every live-target navigation (selectWorktree),
+      // so a no-op close must not churn subscribers.
       if (
         get().viewer !== null ||
         get().overview !== null ||
@@ -861,6 +1026,8 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
         overview !== null &&
         overview.workspaceId === workspaceId
       ) {
+        // Already showing this list: re-clicking the sidebar link just
+        // refreshes rather than churning subscribers.
         void get().loadForWorkspace(workspaceId);
         return;
       }
@@ -912,6 +1079,7 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
       const failedIds: string[] = [];
       let cancelled = false;
       if (get().emptyTrashRun !== null) {
+        // One run at a time; a second click while running is the cancel.
         return {
           deletedIds,
           failedIds,
@@ -931,6 +1099,7 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
         for (let index = 0; index < deletedItems.length; index += 1) {
           const entry = deletedItems[index];
           if (index > 0) {
+            // Cancel checkpoint: only between items, never mid-delete.
             await waitAtE2eEmptyTrashBarrier();
             if (get().emptyTrashRun?.cancelRequested === true) {
               cancelled = true;
@@ -938,10 +1107,6 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
             }
           }
           try {
-            const destinations = await readRestoreDestinations(
-              workspaceId,
-              entry.id,
-            );
             const result = await window.api.archivedContainers.delete({
               projectId: workspaceId,
               containerId: entry.id,
@@ -949,12 +1114,6 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
             });
             if (result.deleted) {
               deletedIds.push(entry.id);
-              if (destinations !== null)
-                await removeDeletedContainerStashes(
-                  workspaceId,
-                  entry.id,
-                  destinations.get(entry.id),
-                );
             }
           } catch {
             failedIds.push(entry.id);
@@ -975,6 +1134,7 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
           viewer?.workspaceId === workspaceId &&
           deletedIds.includes(viewer.containerId)
         ) {
+          // The viewer's container is gone; land on the overview list.
           set({ viewer: null, restoringContainer: null });
           get().resetChanges();
         }
@@ -1039,6 +1199,9 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
           },
         };
       });
+      // Counters read store data plus placeholders; load the summaries now
+      // (they still lack the new container) so the sidebar's snapshot count
+      // stops being the source of truth before the container lands.
       if (get().loadedWorkspaces[pending.workspaceId] !== true) {
         void get().loadForWorkspace(pending.workspaceId);
       }
@@ -1101,20 +1264,15 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
       workspaceId,
       containerId,
     ): Promise<ArchivedContainerRestoreResponse | null> => {
+      // Pin the viewer for the whole restore + navigation window; the
+      // caller's closeViewer() (after selecting the restored destination)
+      // clears it, so the user sees one transition: viewer → destination.
       set({ restoringContainer: { workspaceId, containerId } });
       try {
         const result = await window.api.archivedContainers.restore({
           projectId: workspaceId,
           containerId,
         });
-        const restoredId = result.restoredWorktreeId ?? result.restoredEntryId;
-        const from = get().byWorkspace[workspaceId]?.find(
-          (entry) => entry.id === containerId,
-        );
-        const owner =
-          restoredId && (from?.version ?? 3) === 3 ? '' : restoredId;
-        if (owner !== undefined && restoredId !== containerId)
-          rebindPromptStashScope(workspaceId, containerId, owner);
         await get().loadForWorkspace(workspaceId);
         await refreshAuthoritativeSidebarData([workspaceId]);
         const stillPresent =
@@ -1122,6 +1280,8 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
             (entry) => entry.id === containerId,
           ) ?? false;
         if (stillPresent) {
+          // Partial restore: the viewer intentionally stays open, so release
+          // the pin — a later background expiry/delete must close it again.
           set({ restoringContainer: null });
         }
         return result;
@@ -1146,6 +1306,8 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
       } catch {
         return null;
       }
+      // Swap the returned summary in place; the broadcast-driven refresh will
+      // reconcile anything else in the background.
       set((state) => {
         const summaries = state.byWorkspace[workspaceId];
         if (summaries === undefined) return state;
@@ -1162,44 +1324,19 @@ export const useArchivedContainersStore = create<ArchivedContainersState>(
     },
 
     deletePermanently: async (workspaceId, containerId): Promise<boolean> => {
-      const destinations = await readRestoreDestinations(
-        workspaceId,
-        containerId,
-      );
-      let deleted: boolean;
       try {
-        const result = await window.api.archivedContainers.delete({
+        await window.api.archivedContainers.delete({
           projectId: workspaceId,
           containerId,
         });
-        deleted = result.deleted;
       } catch {
         return false;
       }
-      await get().settleDeleted(workspaceId, containerId, {
-        removeStashes: deleted && destinations !== null,
-        ...(destinations === null
-          ? {}
-          : { restoredToId: destinations.get(containerId) ?? null }),
-      });
+      await get().settleDeleted(workspaceId, containerId);
       return true;
     },
 
-    settleDeleted: async (
-      workspaceId,
-      containerId,
-      { removeStashes = true, restoredToId } = {},
-    ): Promise<void> => {
-      if (removeStashes)
-        await removeDeletedContainerStashes(
-          workspaceId,
-          containerId,
-          restoredToId !== undefined
-            ? (restoredToId ?? undefined)
-            : get().byWorkspace[workspaceId]?.find(
-                (entry) => entry.id === containerId,
-              )?.restoredTo?.id,
-        );
+    settleDeleted: async (workspaceId, containerId): Promise<void> => {
       const viewer = get().viewer;
       if (
         viewer?.workspaceId === workspaceId &&
@@ -1349,6 +1486,9 @@ if (__CANOPY_E2E__) {
 
 let unsubscribeChanged: (() => void) | null = null;
 
+// A retention sweep broadcasts one changed event per purged container;
+// coalesce the bursts so K expiries trigger one refresh round, not K full
+// sidebar reloads.
 const CHANGED_REFRESH_DEBOUNCE_MS = 250;
 const pendingChangedWorkspaceIds = new Set<string>();
 let changedRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1359,6 +1499,9 @@ function flushArchivedContainersChanged(): void {
   pendingChangedWorkspaceIds.clear();
   const state = useArchivedContainersStore.getState();
   for (const workspaceId of workspaceIds) {
+    // Only workspaces someone has looked at need a summary refresh; the
+    // authoritative sidebar refresh keeps counts/rows correct everywhere else
+    // (including background expiry of a never-expanded subgroup).
     if (
       state.loadedWorkspaces[workspaceId] === true ||
       state.viewer?.workspaceId === workspaceId
@@ -1381,10 +1524,15 @@ function handleArchivedContainersChanged(
   }
 }
 
+/**
+ * Idempotently subscribe to `archived-containers:changed` for the lifetime of
+ * the app so background expiry updates the UI without user interaction.
+ */
 export function ensureArchivedContainersSubscription(): void {
   if (unsubscribeChanged !== null) {
     return;
   }
+  // Isolated renderer/test hosts may expose a partial preload bridge.
   if (typeof window.api?.archivedContainers?.onChanged !== 'function') {
     return;
   }
@@ -1393,6 +1541,7 @@ export function ensureArchivedContainersSubscription(): void {
   );
 }
 
+/** Test-only: drop the changed-event subscription so hosts can re-subscribe. */
 export function resetArchivedContainersSubscriptionForTest(): void {
   unsubscribeChanged?.();
   unsubscribeChanged = null;

@@ -1,3 +1,4 @@
+/** Host-local evidence only; no serializable object is an authorization token. */
 export type PreparedTrustScope = 'native-preparation' | 'package-admission';
 declare const capabilityType: unique symbol;
 export interface HostLocalCapability<Scope extends PreparedTrustScope> {
@@ -13,6 +14,7 @@ export interface HostTrustGeneration<Scope extends PreparedTrustScope> {
   readonly invalidate: () => void;
 }
 
+/** A verifier owns its generation. Invalidation is permanent, not a refresh. */
 export function createHostTrustGeneration<Scope extends PreparedTrustScope>(
   scope: Scope,
 ): HostTrustGeneration<Scope> {
@@ -32,6 +34,7 @@ export function createHostTrustGeneration<Scope extends PreparedTrustScope>(
     if (!live) throw new Error('Trust generation retired.');
     const token = Object.freeze({ scope });
     members.add(token);
+    // Registry membership supplies the opaque type, not a caller-controlled field.
     if (!accepts(token)) throw new Error('Trust capability unavailable.');
     return token;
   }

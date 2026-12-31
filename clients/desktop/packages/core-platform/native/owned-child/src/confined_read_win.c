@@ -1,3 +1,48 @@
+// Handle-confined reads of W5 capture files (CAN-5202, Windows).
+//
+// The trusted root is opened by its resolved path without following a final
+// reparse point, and that handle's final path must be exactly the root, so an
+// ancestor swapped in after the caller resolved the root is refused as
+// `root-changed`, and a root that no longer opens as `root-unavailable`;
+// both are root-level, so the caller refuses the whole capture. Each
+// later component is opened with NtCreateFile relative to its parent's
+// handle, one name at a time, with FILE_OPEN_REPARSE_POINT: renaming or
+// replacing an ancestor cannot redirect the walk, and a symlink, junction,
+// mount point or any other reparse point is refused, never followed. Before
+// any byte is read, the file handle's final path must still be the intended
+// in-root path, as Linux checks its descriptor. One no longer under the
+// root's path at all means the root, an ancestor or a directory below it
+// moved mid-walk, and is `root-changed` too. Every handle shares read, write
+// and delete, except the file being read, which shares read and write only
+// (a writer's replace of it retries until the short read ends). Results
+// carry no paths or error text.
+//
+// Bytes are read only from a file whose handle reports exactly one link and
+// the root's volume: a hard link to a file outside the root has two or more
+// links, and is `unsafe-path` like any reparse point. The file to read is
+// opened without FILE_SHARE_DELETE, so while its handle is open no name of
+// it, in the root or outside, can be removed or renamed: one link counted on
+// that handle is the in-root name the walk opened, not an outside one left
+// after the in-root name was deleted. Every walked component must be on the
+// root's volume. The file's identity (volume serial, file index and, where
+// the file system reports it, the 128-bit FileIdInfo ID) is taken before the
+// read and must be unchanged afterwards with still one link; otherwise the
+// bytes are dropped.
+// Names are any Win32 file name, Unicode included, but never `.`, `..`, a
+// separator, stream (`:`) or wildcard syntax, a control character, a trailing
+// dot or space, or a reserved device name; the whole path is bounded by the
+// 32767-character NT limit rather than a component count.
+//
+// The same walk also serves the worktree residue report (CAN-9905) off the
+// JS thread: readConfinedFileAsync is readConfinedFile on a libuv pool
+// thread, and listConfinedDirectory enumerates a directory reached the same
+// way through its own handle (FileIdBothDirectoryInfo), so a name swapped for
+// a junction mid-listing cannot redirect it. The listed directory's handle
+// must name its intended in-root path before and after enumeration, keep its
+// identity across it, and still be what its name binds to afterwards (not
+// deleted, not a reparse point): a directory swapped mid-listing, such as the
+// empty one Node makes before turning it into a junction, is refused, never
+// listed. The listing carries both identities for the caller to compare.
 #ifndef _WIN32
 #error "core-owned-child (Windows) supports Windows only"
 #endif
@@ -58,6 +103,7 @@
 #define FILE_OPEN_REPARSE_POINT 0x00200000
 #endif
 
+// NTSTATUS values, named here: ntstatus.h conflicts with windows.h.
 #define CR_STATUS_STOPPED_ON_SYMLINK 0x8000002DUL
 #define CR_STATUS_INVALID_INFO_CLASS 0xC0000003UL
 #define CR_STATUS_INVALID_PARAMETER 0xC000000DUL
@@ -72,14 +118,21 @@
 #define CR_STATUS_SHARING_VIOLATION 0xC0000043UL
 #define CR_STATUS_REPARSE_POINT_ENCOUNTERED 0xC000050BUL
 
+// The NT path limit, in characters, bounds `\\?\` + root + components; a
+// component is at least one character and a separator.
 #define CR_MAX_PATH_CHARS 32767
 #define CR_MAX_COMPONENTS (CR_MAX_PATH_CHARS / 2)
 #define CR_MAX_NAME_CHARS 255
+// Leaves room for the `\\?\UNC\` prefix and some components within 32767.
 #define CR_MAX_ROOT_CHARS 30000
+// Above the capture's own 8 MiB bound; the caller passes what remains of it.
 #define CR_MAX_BYTES (64u * 1024u * 1024u)
 #define CR_SHARE_ALL (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+// The file being read: no name of it can be removed or renamed meanwhile.
 #define CR_SHARE_READ_FILE (FILE_SHARE_READ | FILE_SHARE_WRITE)
 
+// FileIdInfo (18) with FILE_ID_INFO's documented layout: SDK headers hide
+// both below a Windows 8 compile target (as windows-process does).
 #define CR_FILE_ID_INFO ((FILE_INFO_BY_HANDLE_CLASS)18)
 typedef struct {
   ULONGLONG volume;
@@ -102,13 +155,16 @@ typedef enum {
   CR_NOT_FILE,
   CR_IO,
   CR_TOO_LARGE,
+  // The root, not one file: the caller refuses the whole capture.
   CR_ROOT_UNAVAILABLE,
   CR_ROOT_CHANGED,
+  // A listing's last component is not a directory.
   CR_NOT_DIRECTORY
 } cr_state;
 
 typedef enum { CR_FILE, CR_DIRECTORY, CR_REPARSE, CR_OTHER, CR_UNKNOWN } cr_kind;
 
+// CR_RENAMED: still under the root's path; CR_ELSEWHERE: not under it.
 typedef enum { CR_NAMED, CR_RENAMED, CR_ELSEWHERE, CR_UNNAMED } cr_name;
 
 typedef struct {
@@ -116,6 +172,8 @@ typedef struct {
   size_t length;
 } cr_string;
 
+// Copies a JS string as UTF-16 without embedded NULs. Returns false with no
+// exception pending.
 static bool cr_copy_string(napi_env env, napi_value value, size_t maximum,
                            cr_string *out) {
   napi_valuetype type;
@@ -138,6 +196,9 @@ static bool cr_copy_string(napi_env env, napi_value value, size_t maximum,
   return true;
 }
 
+// A reserved DOS device name, as the base before any extension, less
+// trailing spaces: CON, PRN, AUX, NUL, COM0-9, LPT0-9 (and the superscript
+// digits Win32 also maps), CONIN$ and CONOUT$, in any case.
 static bool cr_reserved_name(const cr_string *name) {
   size_t base = 0;
   while (base < name->length && name->text[base] != L'.') base++;
@@ -161,6 +222,9 @@ static bool cr_reserved_name(const cr_string *name) {
          (base == 7 && wmemcmp(upper, L"CONOUT$", 7) == 0);
 }
 
+// One plain Win32 name, Unicode allowed: no control character, separator,
+// stream (`:`) or wildcard syntax, no trailing dot or space (which also
+// excludes `.` and `..`), and no reserved device name.
 static bool cr_valid_name(const cr_string *name) {
   wchar_t last = name->text[name->length - 1];
   if (last == L'.' || last == L' ') return false;
@@ -171,6 +235,9 @@ static bool cr_valid_name(const cr_string *name) {
   return !cr_reserved_name(name);
 }
 
+// A drive (`C:\...`) or UNC (`\\server\share...`) path as Node's realpath
+// returns it: backslashes only, no `\\?\` or `\\.\` device prefix. The root
+// handle's final-path check refuses any other spelling.
 static bool cr_valid_root(const cr_string *root) {
   const wchar_t *text = root->text;
   if (wcschr(text, L'/')) return false;
@@ -182,6 +249,8 @@ static bool cr_valid_root(const cr_string *root) {
          text[2] != L'?' && text[2] != L'.' && text[2] != L'\\';
 }
 
+// `\\?\` + root (`\\?\UNC\` for a UNC root), as GetFinalPathNameByHandleW
+// names it, then each component. `root_chars` receives the root's length.
 static wchar_t *cr_expected_path(const cr_string *root, const cr_string *names,
                                  size_t count, size_t *root_chars,
                                  size_t *total_chars) {
@@ -242,6 +311,9 @@ static cr_kind cr_inspect(HANDLE handle) {
   return GetFileType(handle) == FILE_TYPE_DISK ? CR_FILE : CR_OTHER;
 }
 
+// A handle's volume and file identity. `extended` holds FileIdInfo's 64-bit
+// volume serial and 128-bit file ID where the file system reports them (ReFS
+// IDs do not fit the 64-bit index).
 typedef struct {
   DWORD serial;
   DWORD links;
@@ -260,12 +332,15 @@ static bool cr_identify(HANDLE handle, cr_identity *out) {
   out->extended = GetFileInformationByHandleEx(handle, CR_FILE_ID_INFO,
                                                &out->id, sizeof out->id) != 0;
   if (out->extended) return true;
+  // Only a file system without FileIdInfo means "no extended ID"; any other
+  // failure is an I/O one, never a volume mismatch.
   DWORD error = GetLastError();
   return error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED ||
          error == ERROR_INVALID_FUNCTION || error == ERROR_INVALID_LEVEL ||
          error == ERROR_CALL_NOT_IMPLEMENTED;
 }
 
+// Both on one volume. One identity with FileIdInfo and one without is not.
 static bool cr_same_volume(const cr_identity *a, const cr_identity *b) {
   return a->serial == b->serial && a->extended == b->extended &&
          (!a->extended || a->id.volume == b->id.volume);
@@ -276,6 +351,8 @@ static bool cr_same_file(const cr_identity *a, const cr_identity *b) {
          (!a->extended || memcmp(a->id.id, b->id.id, sizeof a->id.id) == 0);
 }
 
+// The handle's normalized final path, or NULL. A path that grew between the
+// two calls is NULL too.
 static wchar_t *cr_final_path(HANDLE handle, size_t hint, size_t *length) {
   DWORD capacity = (DWORD)hint + 2;
   for (int attempt = 0; attempt < 2; attempt++) {
@@ -289,12 +366,15 @@ static wchar_t *cr_final_path(HANDLE handle, size_t hint, size_t *length) {
       return path;
     }
     free(path);
+    // Too small: `got` is the size needed, with its terminator.
     if (got == 0) return NULL;
     capacity = got;
   }
   return NULL;
 }
 
+// Whether the handle's normalized final path is exactly `expected`, and if
+// not, whether it is still under its first `root_chars`, the root's path.
 static cr_name cr_handle_named(HANDLE handle, const wchar_t *expected,
                                size_t length, size_t root_chars) {
   size_t got = 0;
@@ -312,6 +392,8 @@ static cr_name cr_handle_named(HANDLE handle, const wchar_t *expected,
   return result;
 }
 
+// Opens one name relative to `parent` with `access`, never following a
+// reparse point.
 static NTSTATUS cr_open_child_as(nt_create_file_fn create, HANDLE parent,
                                  const cr_string *name, ACCESS_MASK access,
                                  ULONG share, ULONG options, HANDLE *out) {
@@ -351,6 +433,9 @@ static cr_state cr_open_failure(NTSTATUS status) {
   }
 }
 
+// A file no longer under the root's path was reached while the root, or
+// something above it, was moved: root-level, even if the root is back by the
+// time it is checked again. A rename within the root is that file's own.
 static cr_state cr_name_failure(cr_name name) {
   switch (name) {
     case CR_RENAMED:
@@ -362,7 +447,11 @@ static cr_state cr_name_failure(cr_name name) {
   }
 }
 
+// Archive states must fit in full. Previews take a bounded head or tail
+// from this same verified handle. No extra probe can consume list budget.
 typedef enum { CR_FULL = 0, CR_HEAD = 1, CR_TAIL = 2 } cr_mode;
+// Only compared inside the daemon. Never used to reopen a file or sent
+// over the protocol. Job allocation zeroes all bytes including padding.
 typedef struct {
   cr_identity file;
   LARGE_INTEGER modified;
@@ -417,6 +506,8 @@ static cr_state cr_read_window(HANDLE file, uint32_t maximum, cr_window *window,
   return CR_PRESENT;
 }
 
+// Reads at most `maximum` bytes; one more means the file is too large, even
+// if it grew after its size was read.
 static cr_state cr_read_all(HANDLE file, uint32_t maximum, uint8_t **out,
                             size_t *out_size) {
   LARGE_INTEGER size;
@@ -460,12 +551,18 @@ static cr_state cr_read_all(HANDLE file, uint32_t maximum, uint8_t **out,
   return CR_PRESENT;
 }
 
+// A root handle that no longer names the root makes any per-file outcome
+// meaningless: the walk ran in a directory moved away or deleted.
 static cr_state cr_root_failure(cr_name name) {
   return name == CR_UNNAMED ? CR_ROOT_UNAVAILABLE : CR_ROOT_CHANGED;
 }
 
 #define CL_DIRECTORY_ACCESS (FILE_LIST_DIRECTORY | FILE_TRAVERSE)
 
+// Opens the root with `access` without following a final reparse point. It
+// must be a directory whose handle names exactly the root; its identity is
+// the volume every component must share. Every failure is root-level, never
+// one file's: the caller resolved the root just before.
 static cr_state cr_open_root_shared(const wchar_t *root, size_t root_chars,
                                     ACCESS_MASK access, DWORD share,
                                     HANDLE *out, cr_identity *identity) {
@@ -478,6 +575,7 @@ static cr_state cr_open_root_shared(const wchar_t *root, size_t root_chars,
   cr_state state = CR_PRESENT;
   cr_kind kind = cr_inspect(handle);
   if (kind != CR_DIRECTORY) {
+    // The resolved root is a real directory; anything else replaced it.
     state = kind == CR_UNKNOWN ? CR_ROOT_UNAVAILABLE : CR_ROOT_CHANGED;
   } else {
     cr_name name = cr_handle_named(handle, root, root_chars, root_chars);
@@ -501,6 +599,8 @@ static cr_state cr_open_root(const wchar_t *root, size_t root_chars,
                              identity);
 }
 
+// Checks one opened component: never a reparse point, on the root's volume,
+// a directory unless it is the file to read (`file` and `last`).
 static cr_state cr_check_component(HANDLE handle, const cr_identity *root,
                                    bool last, bool file) {
   cr_kind kind = cr_inspect(handle);
@@ -516,6 +616,13 @@ static cr_state cr_check_component(HANDLE handle, const cr_identity *root,
   return cr_same_volume(&identity, root) ? CR_PRESENT : CR_UNSAFE;
 }
 
+// Opens each of `names` relative to its parent's handle, from the root's,
+// never following a reparse point, checking each with cr_check_component.
+// The last is opened to read (`file`) or list. `*out` is the last handle
+// (the root's for no names) on CR_PRESENT, else INVALID_HANDLE_VALUE. With
+// `parent_out`, the last component's parent stays open there on CR_PRESENT
+// (the root's handle for one name, INVALID_HANDLE_VALUE for none); every
+// other handle the walk opened is closed.
 static cr_state cr_walk_keeping(nt_create_file_fn create, HANDLE root_handle,
                                 const cr_identity *root,
                                 const cr_string *names, size_t count,
@@ -559,25 +666,43 @@ static cr_state cr_walk(nt_create_file_fn create, HANDLE root_handle,
                          NULL);
 }
 
+// Reads the file behind `file` only while it has exactly one link and is on
+// the root's volume. A hard link names a file that may also live outside the
+// root, so it is `unsafe-path`; the bytes always come from this handle, never
+// a pathname. The link count is the protection: `file` was opened without
+// FILE_SHARE_DELETE, so no name can be removed while it is open, and its one
+// link is the in-root name the walk opened. Re-reading the identity after the
+// read adds that no link appeared meanwhile.
 static cr_state cr_read_verified(HANDLE file, const cr_identity *root,
                                  uint32_t maximum, uint8_t **data,
                                  size_t *size, cr_window *window) {
   cr_identity before, after;
   if (!cr_identify(file, &before)) return CR_IO;
+  // Exactly one: a volume that reports no link counts (0 for every file)
+  // fails closed rather than skipping the check.
   if (!cr_same_volume(&before, root) || before.links != 1) return CR_UNSAFE;
   if (window) window->revision.file = before;
   cr_state state = window ? cr_read_window(file, maximum, window, data, size)
                           : cr_read_all(file, maximum, data, size);
   if (state != CR_PRESENT) return state;
+  // No name can go while `file` is open, so a count other than one means a
+  // link was added mid-read.
   bool identified = cr_identify(file, &after);
   if (identified && cr_same_file(&before, &after) && after.links == 1)
     return CR_PRESENT;
   free(*data);
   *data = NULL;
   *size = 0;
+  // A handle that no longer answers is an I/O failure, not a refusal.
   return identified ? CR_UNSAFE : CR_IO;
 }
 
+// The root handle stays open for the walk, and any per-file outcome but
+// `present` is checked against it again, so a root moved mid-walk is not
+// misreported as a file's absence or unsafety. A file outside the root's path
+// is root-level without that check, which a root moved and back could pass.
+// The walk and read below an already opened and identified root handle, which
+// it always closes.
 static cr_state cr_read_opened(nt_create_file_fn create, HANDLE root_handle,
                                const cr_identity *root_identity_in,
                                const wchar_t *root, size_t root_chars,
@@ -592,6 +717,7 @@ static cr_state cr_read_opened(nt_create_file_fn create, HANDLE root_handle,
                            true, &current);
   if (state != CR_PRESENT) goto checked;
   name = cr_handle_named(current, expected, expected_chars, root_chars);
+  // The file's final path holds the root's, so `present` needs no root check.
   if (name == CR_NAMED) {
     state = cr_read_verified(current, &root_identity, maximum, data, size,
                              window);
@@ -666,8 +792,11 @@ static napi_value cr_result(napi_env env, cr_state state, const uint8_t *data,
 }
 
 
+// ---- Directory listing (CAN-9905) ----
 
+// The most entries one listing returns; the caller's bound is at most this.
 #define CL_MAX_ENTRIES 65536u
+// One enumeration call's buffer: hundreds of entries at the 255-char limit.
 #define CL_BUFFER_BYTES (64u * 1024u)
 
 typedef struct {
@@ -677,12 +806,18 @@ typedef struct {
   uint64_t size;
 } cl_entry;
 
+// A directory identity as the listing reports it: volume serial, extended
+// flag, file index, FileIdInfo volume and ID, packed with no padding. Only
+// compared for equality, inside the daemon; never used to reopen anything.
 #define CL_STAMP_BYTES (4u + 1u + 8u + 8u + 16u)
 
 typedef struct {
   cl_entry *entries;
   size_t count;
+  // More entries than the caller's bound exist; `entries` holds the first.
   bool truncated;
+  // The listed handle's identity, taken before enumeration, and the identity
+  // its name binds to after it; equal on CR_PRESENT.
   uint8_t identity[CL_STAMP_BYTES];
   uint8_t bound[CL_STAMP_BYTES];
 } cl_listing;
@@ -694,6 +829,7 @@ static void cl_listing_free(cl_listing *listing) {
   memset(listing, 0, sizeof *listing);
 }
 
+// Appends one entry, growing the array geometrically up to `limit`.
 static bool cl_append(cl_listing *listing, size_t *capacity, uint32_t limit,
                       const FILE_ID_BOTH_DIR_INFO *info, size_t length) {
   if (listing->count == *capacity) {
@@ -710,6 +846,7 @@ static bool cl_append(cl_listing *listing, size_t *capacity, uint32_t limit,
   cl_entry *entry = &listing->entries[listing->count++];
   entry->name = name;
   entry->length = length;
+  // A reparse point is reported as one, whatever it targets, and never sized.
   if (info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
     entry->kind = CR_REPARSE;
   else if (info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY)
@@ -722,6 +859,8 @@ static bool cl_append(cl_listing *listing, size_t *capacity, uint32_t limit,
   return true;
 }
 
+// Enumerates the directory behind `directory` from its start, at most `limit`
+// entries besides `.` and `..`; one more marks the listing truncated.
 static cr_state cl_enumerate(HANDLE directory, uint32_t limit,
                              cl_listing *listing) {
   uint8_t *buffer = malloc(CL_BUFFER_BYTES);
@@ -782,6 +921,10 @@ static void cl_pack(uint8_t *at, const void *value, size_t bytes,
   *offset += bytes;
 }
 
+// Packs a directory handle's identity, or fails when the handle is a reparse
+// point, is not a directory, is marked for deletion or does not answer: a
+// directory the racer is deleting (the empty one Node makes before turning it
+// into a junction, removed when that fails) is never listed.
 static cr_state cl_stamp(HANDLE handle, uint8_t out[CL_STAMP_BYTES]) {
   cr_kind kind = cr_inspect(handle);
   if (kind == CR_REPARSE) return CR_UNSAFE;
@@ -807,6 +950,12 @@ static cr_state cl_stamp(HANDLE handle, uint8_t out[CL_STAMP_BYTES]) {
   return CR_PRESENT;
 }
 
+// What the listed directory's name binds to now, packed as cl_stamp packs:
+// the root reopened by its path, or the last name reopened relative to its
+// parent's still-open handle, with no data access (so no share mode is
+// contested) and never following a reparse point. Any failure means the name
+// no longer binds to a live directory: CR_UNSAFE, CR_ROOT_CHANGED for the
+// root, or CR_IO when nothing answers.
 static cr_state cl_rebind(nt_create_file_fn create, const wchar_t *root,
                           size_t root_chars, HANDLE parent,
                           const cr_string *last, uint8_t out[CL_STAMP_BYTES]) {
@@ -826,6 +975,19 @@ static cr_state cl_rebind(nt_create_file_fn create, const wchar_t *root,
   return state;
 }
 
+// Lists the directory `count` components below the root, opened as cr_read
+// opens a file's ancestors (each on the root's volume). Its outcomes are
+// cr_read's, but a last component that is not a directory is
+// CR_NOT_DIRECTORY, and the listed handle's final path is checked both before
+// and after enumeration, so a directory moved out of the root mid-listing is
+// refused rather than listed. The listing is also `present` only while its
+// name still binds to the directory it enumerated: the handle's identity is
+// taken before enumeration and again after, and the name is then reopened
+// from its parent's held handle (the root by its path) and must be that same
+// directory, not deleted and not a reparse point. A directory swapped,
+// removed or made again mid-listing (as when a junction replaces it) is
+// CR_UNSAFE, or CR_ROOT_CHANGED for the root; it is never listed, even
+// empty. Both identities go back with the listing for the caller to compare.
 static cr_state cl_list(const wchar_t *root, size_t root_chars,
                         const wchar_t *expected, size_t expected_chars,
                         const cr_string *names, size_t count, uint32_t limit,
@@ -867,6 +1029,7 @@ static cr_state cl_list(const wchar_t *root, size_t root_chars,
     }
     cl_listing_free(listing);
   }
+  // The root itself is listed with no components: any move is root-level.
   if (current == root_handle) {
     state = cr_root_failure(name);
     goto done;
@@ -875,6 +1038,8 @@ static cr_state cl_list(const wchar_t *root, size_t root_chars,
   if (state == CR_ROOT_CHANGED) goto done;
   goto checked;
 swapped:
+  // The listed directory itself changed under its name; for the root that is
+  // root-level, as any move of it is. An unanswering handle stays io.
   if (count == 0) {
     if (state == CR_UNSAFE) state = CR_ROOT_CHANGED;
     if (state != CR_IO) goto done;
@@ -960,7 +1125,18 @@ static napi_value cl_result(napi_env env, cr_state state,
   }
 }
 
+// ---- Claude worker transcript reads (CAN-9909) ----
+//
+// The daemon's pinned transcript reader identifies an allowed root once
+// (transcriptRootIdentityAsync), then reads a transcript below it
+// (readTranscriptWindowAsync) only through a root handle whose identity still
+// matches that stamp. The root is opened as cr_read opens it (exact final
+// path, no reparse point), so a root renamed away and replaced by another
+// directory at the same path between the two calls is `root-changed`, never
+// read. The walk and read are cr_read's.
 
+// The root's identity stamp (as cl_stamp packs it), its volume and file
+// index, and its creation time (FILETIME units).
 static cr_state tr_identify(const wchar_t *root, size_t root_chars,
                             uint8_t stamp[CL_STAMP_BYTES],
                             cr_identity *identity, LARGE_INTEGER *created) {
@@ -978,6 +1154,7 @@ static cr_state tr_identify(const wchar_t *root, size_t root_chars,
       *created = basic.CreationTime;
   }
   CloseHandle(handle);
+  // A root that is no longer a plain live directory is root-level.
   return state == CR_UNSAFE ? CR_ROOT_CHANGED : state;
 }
 
@@ -1004,7 +1181,11 @@ static cr_state tr_read(const wchar_t *root, size_t root_chars,
                         size, window);
 }
 
+// ---- Requests ----
 
+// A validated (root, components, bound) request. `rooted` is the root as
+// GetFinalPathNameByHandleW names it and `expected` the last component's
+// path; either is NULL only when memory ran out, which reads as `io`.
 typedef struct {
   cr_string root;
   cr_string *names;
@@ -1028,6 +1209,11 @@ static void cr_request_free(cr_request *request) {
   memset(request, 0, sizeof *request);
 }
 
+// Validates `argv` as (root, components, bound): at least `min_count`
+// components, each a valid name, whose whole `\\?\` path fits the NT limit,
+// and a whole `bound` no greater than `max_bound`. Returns false,
+// with no exception pending, for an invalid request; `request` is then
+// still freed by cr_request_free.
 static bool cr_parse(napi_env env, size_t argc, napi_value *argv,
                      uint32_t min_count, uint32_t max_bound,
                      cr_request *request) {
@@ -1046,6 +1232,7 @@ static bool cr_parse(napi_env env, size_t argc, napi_value *argv,
     return false;
   request->names = calloc(length ? length : 1, sizeof *request->names);
   if (!request->names) return false;
+  // `\\?\UNC\` less the root's leading `\\` is the longest prefix.
   size_t chars = 6 + request->root.length;
   for (uint32_t at = 0; at < length; at++) {
     napi_value item;
@@ -1098,7 +1285,11 @@ napi_value confined_read_file(napi_env env, napi_callback_info info) {
   return result;
 }
 
+// ---- Asynchronous calls (CAN-9905) ----
 
+// One queued read or listing. The request is copied on the JS thread; the
+// work runs on a libuv pool thread with no napi call; the result is built
+// back on the JS thread, which also frees the job.
 typedef struct {
   napi_async_work work;
   napi_deferred deferred;
@@ -1108,6 +1299,7 @@ typedef struct {
   uint8_t *data;
   size_t size;
   cl_listing listing;
+  // CAN-9909: TR_NONE, or a transcript read / root identity call.
   int transcript;
   uint8_t stamp[CL_STAMP_BYTES];
   cr_identity root_identity;
@@ -1151,6 +1343,8 @@ static void cr_job_execute(napi_env env, void *data) {
   }
 }
 
+// Rejects with a fixed code, so a job that did not complete never leaves its
+// promise pending.
 static void cr_job_reject(napi_env env, napi_deferred deferred) {
   napi_value code = NULL;
   napi_value message = NULL;
@@ -1168,6 +1362,9 @@ static void cr_job_reject(napi_env env, napi_deferred deferred) {
     napi_reject_deferred(env, deferred, error);
 }
 
+// transcriptRootIdentityAsync's `present` result: the stamp the later read
+// must match, and the volume, file index and creation time the JS reader
+// compares as its pinned identity.
 static napi_value tr_identity_result(napi_env env, const cr_job *job) {
   const cr_identity *id = &job->root_identity;
   uint64_t volume_id = id->extended ? id->id.volume : (uint64_t)id->serial;
@@ -1264,6 +1461,7 @@ static napi_value cr_job_start(napi_env env, napi_callback_info info,
     if (napi_queue_async_work(env, job->work) == napi_ok) return promise;
     napi_delete_async_work(env, job->work);
   }
+  // The promise exists, so it is rejected rather than left pending.
   cr_job_reject(env, job->deferred);
   cr_job_free(job);
   return promise;
@@ -1281,6 +1479,8 @@ napi_value confined_list_directory(napi_env env, napi_callback_info info) {
   return cr_job_start(env, info, true, false);
 }
 
+// transcriptRootIdentityAsync(root, [], 0) and
+// readTranscriptWindowAsync(root, components, maxBytes, stamp) (CAN-9909).
 static napi_value tr_job_start(napi_env env, napi_callback_info info,
                                int kind) {
   size_t argc = 4;
@@ -1349,9 +1549,16 @@ napi_value read_transcript_window_async(napi_env env,
   return tr_job_start(env, info, TR_READ);
 }
 
+// ---- Handle-relative regular file unlink & rename (CAN-9905) ----
 
 #define CR_FOLDER_CHANGED "ERR_MEMORY_FOLDER_CHANGED"
 #define CR_FOLDER_COMMIT "ERR_MEMORY_FOLDER_COMMIT"
+// NT FileInformationClass values for NtSetInformationFile:
+// FileRenameInformation (10) and FileRenameInformationEx (65).
+// Renames MUST go through NtSetInformationFile with the verified parent
+// directory HANDLE as RootDirectory: kernel32's SetFileInformationByHandle
+// treats a relative FileName as a Win32 path against the process's current
+// working directory instead of resolving relative to RootDirectory.
 #define CR_NT_FILE_RENAME_INFORMATION 10u
 #define CR_NT_FILE_RENAME_INFORMATION_EX 65u
 #define CR_RENAME_REPLACE_IF_EXISTS 0x1u
@@ -1470,6 +1677,9 @@ static bool cr_rename_ex_unsupported_status(NTSTATUS status) {
          code == CR_STATUS_INVALID_INFO_CLASS;
 }
 
+// `replace` false (CAN-9912): a target the caller checked "absent" is never
+// replaced; a name created there after the check fails the rename
+// (STATUS_OBJECT_NAME_COLLISION, EEXIST) instead of being overwritten.
 static bool cr_rename_handle_to_parent(HANDLE file_handle,
                                        HANDLE to_parent_handle,
                                        const cr_string *leaf, bool replace) {
@@ -1519,6 +1729,8 @@ static bool cr_rename_handle_to_parent(HANDLE file_handle,
   return true;
 }
 
+// The token user alone, full control, protected from inheritance and
+// inherited by children (CAN-9912 private rollback staging). LocalFree it.
 static PSECURITY_DESCRIPTOR cr_private_directory_descriptor(void) {
   HANDLE token = NULL;
   union {
@@ -1543,6 +1755,9 @@ static PSECURITY_DESCRIPTOR cr_private_directory_descriptor(void) {
   return descriptor;
 }
 
+// "mkdir": creates `name` as a directory relative to the checked parent
+// handle with the private descriptor above; never opens an existing name
+// (FILE_CREATE: STATUS_OBJECT_NAME_COLLISION is EEXIST).
 static const char *cr_make_private_directory(nt_create_file_fn create,
                                              HANDLE parent,
                                              const cr_string *name) {
@@ -1577,6 +1792,10 @@ static const char *cr_make_private_directory(nt_create_file_fn create,
   return status >= 0 ? "EIO" : cr_nt_unlink_code(status);
 }
 
+// "rmdir": removes `name` relative to the checked parent handle only while
+// it is still a plain directory (never a junction or link: opened with
+// FILE_OPEN_REPARSE_POINT and refused unless CR_DIRECTORY) whose identity is
+// `entry_id`; a non-empty directory is refused, never emptied.
 static const char *cr_remove_private_directory(
     nt_create_file_fn create, const cr_identity *root_identity, HANDLE parent, const cr_string *name,
     const wchar_t *expected, size_t expected_chars, size_t root_chars,
@@ -1609,6 +1828,17 @@ static const char *cr_remove_private_directory(
   return code;
 }
 
+// folderEntryCommit("unlink", anchor, fromComponents, fromFolder, fromEntry)
+// folderEntryCommit("rename", anchor, fromComponents, fromFolder, fromEntry,
+//                   toComponents, toFolder, toEntry):
+// opens `anchor` and walks every parent component via NtCreateFile with
+// FILE_OPEN_REPARSE_POINT, verifies the parent handle's path and
+// `<volumeSerial>:<fileIndex>` identity, opens the source leaf relative to its
+// parent handle without FILE_SHARE_DELETE, verifies the leaf is a single-link
+// regular file matching `fromEntry` and its expected in-root path, and either
+// marks it for deletion (FileDispositionInfo) or atomically renames it into
+// the verified destination parent handle via NtSetInformationFile
+// (FileRenameInformationEx / FileRenameInformation).
 napi_value confined_folder_entry_commit(napi_env env, napi_callback_info info) {
   size_t argc = 8;
   napi_value argv[8];
@@ -1889,8 +2119,15 @@ done:
 }
 
 #define CR_FILE_DISPOSITION_INFO_EX ((FILE_INFO_BY_HANDLE_CLASS)21)
+// FILE_DISPOSITION_FLAG_DELETE | _POSIX_SEMANTICS | _IGNORE_READONLY_ATTRIBUTE
 #define CR_DISPOSITION_EX_FLAGS 0x13UL
 
+// folderEntryUnlink(root, components, folder, entry) (CAN-9912): the
+// "unlink" walk above, but the leaf may be any name except a plain
+// directory: a file with more than one link, a symlink, a junction or a
+// directory symlink (opened with FILE_OPEN_REPARSE_POINT, so the link itself
+// goes and never its target). A missing folder is a changed one; a missing
+// leaf is ENOENT.
 napi_value confined_folder_entry_unlink(napi_env env, napi_callback_info info) {
   size_t argc = 4;
   napi_value argv[4];
@@ -1956,6 +2193,8 @@ napi_value confined_folder_entry_unlink(napi_env env, napi_callback_info info) {
                       root_chars) != CR_NAMED ||
       cr_handle_named(root_handle, rooted, root_chars, root_chars) != CR_NAMED)
     goto done;
+  // POSIX semantics drop the name now and ignore read-only; a file system
+  // without them takes the read-only clear and plain disposition, as libuv.
   ULONG flags = CR_DISPOSITION_EX_FLAGS;
   if (!SetFileInformationByHandle(file_handle, CR_FILE_DISPOSITION_INFO_EX,
                                   &flags, sizeof flags)) {
@@ -1998,6 +2237,7 @@ done:
 }
 
 #define CR_WRITE_MAX_SEGMENTS 64
+// 32 MiB: the largest store a caller persists (script-actions, CAN-9910).
 #define CR_WRITE_MAX_BYTES (32u * 1024u * 1024u)
 
 static NTSTATUS cr_create_child_as(nt_create_file_fn create, HANDLE parent,
@@ -2158,6 +2398,8 @@ static bool cr_rename_write_temp_to_parent(HANDLE file_handle,
   wmemcpy(ex.name, leaf->text, leaf->length);
   IO_STATUS_BLOCK io;
   memset(&io, 0, sizeof io);
+  // Final publish boundary before NtSetInformationFile(FileRenameInformationEx):
+  // check cancel & deadline with no intervening filesystem checks.
   if (cr_write_cancelled(job)) {
     *out_code = "ERR_OPERATION_CANCELLED";
     return false;
@@ -2182,6 +2424,9 @@ static bool cr_rename_write_temp_to_parent(HANDLE file_handle,
   basic.length = (ULONG)leaf_bytes;
   wmemcpy(basic.name, leaf->text, leaf->length);
   memset(&io, 0, sizeof io);
+  // Recheck cancellation and deadline immediately before falling back to
+  // FileRenameInformation so an expired/cancelled request can never publish on
+  // retry.
   if (cr_write_cancelled(job)) {
     *out_code = "ERR_OPERATION_CANCELLED";
     return false;
@@ -2290,6 +2535,9 @@ static void cr_write_execute(napi_env env, void *data) {
     goto done;
   }
 
+  // Open root and every ancestor directory without FILE_SHARE_DELETE so NTFS
+  // pins the opened chain against concurrent renames or deletions until this
+  // write completes (closing the check-to-rename ancestor move gap).
   cr_identity root_identity;
   cr_state root_state = cr_open_root_shared(
       rooted, root_chars,
@@ -2438,6 +2686,9 @@ static void cr_write_execute(napi_env env, void *data) {
     goto done;
   }
 
+  // Final publish boundary: check cancellation and deadline immediately before
+  // NtSetInformationFile(FileRenameInformationEx) AND again before any
+  // FileRenameInformation fallback.
   if (!cr_rename_write_temp_to_parent(temp_handle, parent_handle,
                                       &job->filename, job, &code)) {
     goto done;
@@ -2525,6 +2776,11 @@ static void cr_write_complete(napi_env env, napi_status status, void *data) {
   cr_write_job_free(job);
 }
 
+// confinedWriteAtomic(anchor, expectedRootIdentity, directorySegments,
+//                     filename, tempName, content, deadlineEpochMs[, cancelFlag]):
+// executes the entire atomic file write lifecycle on a libuv worker thread so
+// blocking disk I/O and FlushFileBuffers never stall the daemon event loop,
+// checking cancellation and deadline immediately before rename.
 napi_value confined_write_atomic(napi_env env, napi_callback_info info) {
   size_t argc = 8;
   napi_value argv[8];
@@ -2589,6 +2845,8 @@ napi_value confined_write_atomic(napi_env env, napi_callback_info info) {
       void *array_data = NULL;
       napi_value backing = NULL;
       bool is_arraybuffer = true;
+      // Require SharedArrayBuffer-backed Uint8Array (non-detachable) so the
+      // libuv worker never dereferences a detached ArrayBuffer pointer.
       if (napi_get_typedarray_info(env, argv[7], &array_type, &array_len,
                                    &array_data, &backing, NULL) != napi_ok ||
           array_type != napi_uint8_array || array_len < 1 ||

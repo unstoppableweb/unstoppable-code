@@ -36,7 +36,6 @@ import {
 import {
   requireAppliedWorktreeInventory,
   sidebarGroupItemId,
-  sidebarGroupPinnedIds,
   sidebarGroupRegistryItems,
   type SidebarGroupWorkEntryRow,
 } from './registry-reconcile';
@@ -50,6 +49,16 @@ import {
 } from './sidecar-store';
 import type { W5WorktreeSidebarGroupHost } from './w5-worktree-reconcile';
 
+/*
+ * core-daemon's host for the six `core.sidebar.group` writes (CAN-9912
+ * B-3): a code project's group file and worktree order, decided by the same
+ * moved decisions as Electron main's service. The worktree list lock is
+ * held from the read to the list write, and the group file is written
+ * first, under its own lock, as main does (worktree-update.ts). Main sends
+ * local code-project writes. A Cowork, App Advisor or
+ * Bot scope is refused here as unavailable, and main keeps those in process.
+ */
+
 type Row = W5WorktreeListRow & {
   pinned?: boolean;
   hidden?: boolean;
@@ -60,6 +69,12 @@ export interface W5SidebarGroupLifecycleHostOptions<R extends Row> extends Pick<
   W5WorktreeSidebarGroupHost,
   'readGroupChildBranchesWithBase' | 'orderGroups'
 > {
+  /**
+   * Non-latching read-only grouping preference projection for
+   * `core.sidebar.group.list` (CAN-9905): returns the served value (primary,
+   * else last-good, else default) without writing or latching recovery, or
+   * `undefined` when unavailable.
+   */
   readGroupChildBranchesWithBaseForList?: (
     signal?: AbortSignal,
   ) => Promise<boolean | undefined>;
@@ -72,10 +87,12 @@ export interface W5SidebarGroupLifecycleHostOptions<R extends Row> extends Pick<
     | { authority: string }
   >;
   worktreeList: Pick<WorktreeListRepository<R>, 'read' | 'replace'>;
+  /** Read-only Work Entry rows, for Cowork and Default Bot listings (CAN-9905). */
   readWorkEntries?: (
     workspaceId: string,
     signal?: AbortSignal,
   ) => Promise<readonly SidebarGroupWorkEntryRow[]>;
+  /** The worktree list's lock path. */
   listPath(workspaceId: string): string;
   store: W5CommitLogFileStore;
   isWritableScope(workspaceId: string): boolean;
@@ -92,6 +109,7 @@ function refused(refusal: SidebarGroupRefusal, message: string): never {
   throw new SidebarGroupRefusedError(refusal, new Error(message));
 }
 
+/** The refusals raised before either file is installed, typed as main's adapter types them. */
 function typed(error: unknown): unknown {
   if (!(error instanceof Error) || error instanceof SidebarGroupRefusedError)
     return error;
@@ -176,6 +194,8 @@ export function createW5SidebarGroupLifecycleHost<R extends Row>(
         );
       }
       if (error instanceof SidebarItemGroupsFileTooLargeError) {
+        // Terminal refusal: main's list path enforces the same sidecar cap so
+        // oversized sidecars never bypass bounds onto synchronous main parsing.
         throw new CanopyOperationError(
           {
             kind: 'resource_exhausted',
@@ -205,7 +225,6 @@ export function createW5SidebarGroupLifecycleHost<R extends Row>(
     const groups = options.orderGroups({
       groups: views.groups,
       order: items.map(sidebarGroupItemId),
-      pinnedIds: sidebarGroupPinnedIds(items),
     });
     return CoreSidebarGroupListResultSchema.parse({ groups });
   }
@@ -330,6 +349,9 @@ export function createW5SidebarGroupLifecycleHost<R extends Row>(
       });
     }
     if (grouped === undefined) {
+      // Plain unavailable (without `core.sidebar.workspaceUnavailable`) lets
+      // Electron main fall back to its read-only preference projection when
+      // daemon preferences recovery cannot supply a value.
       throw new CanopyOperationError({
         kind: 'unavailable',
         message: 'Grouping preference is unavailable',
@@ -413,6 +435,7 @@ export function createW5SidebarGroupLifecycleHost<R extends Row>(
               order.some((id) => !rowIds.has(id))
             )
               throw new Error('Sidebar order contains an unknown item');
+            // No list change reaches storage if the group file can't be written.
             await commitMembership();
             const ungrouped = new Set(ungroupItemIds);
             await options.worktreeList.replace(

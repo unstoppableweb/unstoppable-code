@@ -23,6 +23,7 @@ import {
 import { SqliteResolutionDependencyWriter } from './resolution-dependency-store';
 import type { ResolutionProjectionStore } from './resolution-projection';
 
+/** Kept separate from engine's untouched default full-reset oracle branch. */
 export function runCapturedRepositoryResolution(input: {
   db: CodeGraphDatabase;
   store: ResolutionProjectionStore;
@@ -31,6 +32,7 @@ export function runCapturedRepositoryResolution(input: {
   sourceFileIds?: readonly string[];
   trustedPrior?: TrustedResolutionDependencyPrior;
   incompleteReasons?: readonly string[];
+  /** Existing timer may be supplied; it must not affect resolver selection. */
   measure?: (
     resolver: ResolutionCaptureResolver,
     operation: () => number,
@@ -54,6 +56,7 @@ export function runCapturedRepositoryResolution(input: {
       operation: () => number,
     ): void => {
       capture.beginResolver(resolver, input.sourceFileIds);
+      // Exceptions deliberately escape: never swap paths halfway through a build.
       if (input.measure === undefined) operation();
       else input.measure(resolver, operation);
       capture.finishResolver(resolver, input.sourceFileIds);
@@ -69,6 +72,8 @@ export function runCapturedRepositoryResolution(input: {
         sourceFileIds: input.sourceFileIds,
       }),
     );
+    // Preserve resolution_inputs validation, including unchanged sources' probes
+    // in a selective pass. Full passes replace it with their complete observation.
     const fresh = resolver.getInputFingerprints();
     let fingerprints: Record<string, string | null> = fresh;
     if (input.sourceFileIds !== undefined) {

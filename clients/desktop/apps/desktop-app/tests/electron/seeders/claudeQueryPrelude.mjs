@@ -28,3 +28,7 @@ export function armClaudeQueryPrelude(electronApp, scope) {
 export function readClaudeQueryPreludeState(electronApp, scope) {
   return useControl(electronApp, 'read', scope);
 }
+
+export function resetClaudeQueryPreludes(electronApp) {
+  return useControl(electronApp, 'reset');
+}

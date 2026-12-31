@@ -4,6 +4,7 @@ import type { JSX } from 'react';
 import { Button, Tooltip } from '@canopy/ui-shared/components';
 import { PencilIcon } from '@canopy/ui-shared/icons/AppIcons';
 
+/** The small muted pencil that changes a Bot's setup, named by its tooltip. */
 export function BotSetupEditButton({
   label,
   onClick,

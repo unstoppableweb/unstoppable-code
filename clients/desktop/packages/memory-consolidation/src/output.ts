@@ -81,6 +81,11 @@ export function isConsolidationOutput(
   return outputEnvelopeError(value) === null;
 }
 
+/**
+ * The result check for one model call, remembering the envelope error worth
+ * reporting when the call returns nothing: the first one seen, replaced by a
+ * later one only when that answer was at least an object.
+ */
 export function trackOutputEnvelope(): {
   isResult: (value: unknown) => value is GeneratedConsolidationOutput;
   error: () => string | undefined;
@@ -107,11 +112,27 @@ export interface ValidatedConsolidationOutput {
   diagnostics: string[];
 }
 
+/**
+ * The existing topics one helper answer may replace. An answer may always
+ * create a topic that does not exist yet, but replacing any other existing
+ * topic (one left out of its prompt by the input budget, one the compaction
+ * prompt marked read-only, or the generated chat history profile) would
+ * overwrite saved memory the helper never saw, so imported or inbox text
+ * steering it could corrupt unrelated topics for good.
+ */
 export interface TopicWritePolicy {
+  /** Identities of existing topics this answer may replace. */
   replaceable: ReadonlySet<string>;
+  /** Identities of every non-directory entry in `topics/`; others are new. */
   existing: ReadonlySet<string>;
 }
 
+/**
+ * The run's write set: the topics its prompt included, never the profile.
+ * What exists comes from the scope's inventory and never from the input, so
+ * a topic the input budget left out is existing without being replaceable.
+ * Every host builds its policy here, so no path can read one from the other.
+ */
 export function consolidationWritePolicy(
   input: ConsolidationInput,
   scope: ScopeTopicInventory,
@@ -126,6 +147,11 @@ export function consolidationWritePolicy(
   };
 }
 
+/**
+ * The compaction retry's write set: the run's own, narrowed to the topics
+ * the first answer returned, since the compaction prompt shows only those and
+ * marks every other existing topic read-only.
+ */
 export function compactionWritePolicy(
   runPolicy: TopicWritePolicy,
   output: ConsolidationOutput,
@@ -228,6 +254,8 @@ export function normalizeAndValidateOutput(
       );
       continue;
     }
+    // Generated from chat titles and replaced on every scan; dropped as
+    // keepChatHistoryProfile always has, without failing the answer.
     if (isChatHistoryProfileTopic(filename)) continue;
     const identity = topicIdentity(filename);
     if (policy.existing.has(identity) && !policy.replaceable.has(identity)) {

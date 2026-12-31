@@ -2,7 +2,6 @@ export {
   compactPipelineStatusReasonLabel,
   formatPipelineReasonResetTime,
   groupPipelineStatusReasons,
-  PIPELINE_RESUME_HELPER,
   pipelineStatusReasonCopy,
   selectProviderStatusReasonIds,
   type PipelineStatusReasonGroup,

@@ -81,6 +81,11 @@ function workerStatusBadgeTone(status: WorkerStatus): BadgeTone {
   }
 }
 
+/**
+ * Navigate to the "Inspect" target for a worker card. Mirrors the audit-trail
+ * link handling so workers and audit entries resolve `AgentAuditLinkTarget` the
+ * same way.
+ */
 async function openLinkTarget(linkTarget: AgentAuditLinkTarget): Promise<void> {
   if (linkTarget.kind === 'worktree-chat') {
     if (linkTarget.projectId && linkTarget.worktreeId) {
@@ -102,6 +107,7 @@ async function openLinkTarget(linkTarget: AgentAuditLinkTarget): Promise<void> {
     }
     await useStandaloneChatStore.getState().switchChatProject(projectId);
     if (linkTarget.chatId) {
+      // selectChat resolves which Work Entry owns the chat and selects it.
       await useStandaloneChatStore.getState().selectChat(linkTarget.chatId);
     }
     useNavigationStore.getState().navigate('chat');
@@ -120,6 +126,9 @@ async function openLinkTarget(linkTarget: AgentAuditLinkTarget): Promise<void> {
     linkTarget.kind === 'pipeline-execution' &&
     linkTarget.pipelineExecutionId
   ) {
+    // The worker's run (possibly a child run, which opens as its own panel)
+    // opens in its recorded owner's layout. The worker's own scope is not
+    // passed as a hint: Cowork workers record the legacy workspace-id shape.
     await openPipelineExecutionFromUi({
       executionId: linkTarget.pipelineExecutionId,
     });
@@ -146,6 +155,11 @@ interface WorkerCardProps {
   onCancel: (workerId: string) => void;
   onRetry: (workerId: string) => void;
   onExpand?: (workerId: string) => void;
+  /**
+   * Compact variant for queued workers: no terminal pane (the PTY does not
+   * exist until launch) and no Retry (the worker has not run yet). Only Inspect
+   * and Cancel are offered.
+   */
   compact?: boolean;
   terminalPlaceholder?: boolean;
   terminalClassName?: string;
@@ -185,7 +199,7 @@ function WorkerCard({
               <Stack gap="tight" className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <ClaudeLogo width={14} height={14} className="shrink-0" />
-                  <span className="truncate text-s font-medium fg-primary">
+                  <span className="truncate text-s font-semibold fg-primary">
                     {worker.label}
                   </span>
                   <Badge
@@ -257,6 +271,12 @@ function WorkerCard({
           <div />
         ) : (
           <WorkerTerminalSurface
+            // The host paints the terminal's own canvas color, so no strip of
+            // page surface shows beside a partially filled xterm row. There is
+            // no theme role for it: the terminal is this dark in both modes,
+            // and `bg-inverse` would turn the host white in dark mode.
+            // The block class keeps the worker's prompt and output out of
+            // session replay.
             layout={terminalClassName}
             style={{ backgroundColor: TERMINAL_BG_COLOR }}
             data-testid={testId(`worker-terminal-${worker.workerId}`)}
@@ -264,8 +284,15 @@ function WorkerCard({
             {terminalPlaceholder ? null : worker.terminalId ? (
               <TerminalPane
                 terminalId={worker.terminalId}
+                // Display-only viewer: never wire input (no `onData → writeTerminal`),
+                // so a worker that blocked on a prompt can never hang invisibly here.
                 live={false}
+                // The PTY is live, though — report the fitted size so the agent
+                // renders for the actual card width instead of the spawn size.
                 reportResize
+                // The worker PTY is created and managed by the main-process worker
+                // session service; the renderer only attaches to replay + stream its
+                // output, so there is nothing to restore on mount.
                 restoreOnMount={false}
                 readOnlyMessage={null}
                 addToChatSelectionHelper={false}
@@ -274,10 +301,13 @@ function WorkerCard({
                 onFocus={(): void => {}}
               />
             ) : worker.liveOutput === false ? (
+              // Daemon-run worker: its terminal is not attachable here.
               <div className="flex flex-1 items-center justify-center px-4 text-center text-xs fg-secondary">
                 Live output isn't available for this worker.
               </div>
             ) : (
+              // No PTY yet (a `starting` worker before its terminal spawns).
+              // Render a placeholder rather than attaching to an empty id.
               <div className="flex flex-1 items-center justify-center text-xs fg-secondary">
                 Starting…
               </div>
@@ -366,7 +396,6 @@ function WorkerModal({
 
 export function WorkersPage(): JSX.Element {
   const workers = useWorkersStore((s) => s.workers);
-  const unavailable = useWorkersStore((s) => s.unavailable);
   const cancel = useWorkersStore((s) => s.cancel);
   const retry = useWorkersStore((s) => s.retry);
   const initialize = useWorkersStore((s) => s.initialize);
@@ -402,6 +431,10 @@ export function WorkersPage(): JSX.Element {
     };
   }, []);
 
+  // Apply the transient highlight requested by a "View worker" deep link. If
+  // the target card is present we ring it briefly; if the worker has already
+  // exited (card removed), surface a short "Worker already completed" notice
+  // instead. Either way the pending field is consumed so it does not re-fire.
   useEffect(() => {
     if (!pendingWorkerHighlight) {
       return;
@@ -422,13 +455,12 @@ export function WorkersPage(): JSX.Element {
     }
 
     setHighlightedWorkerId(null);
-    if (unavailable) return;
     setAlreadyCompletedNotice(true);
     const timer = setTimeout(() => {
       setAlreadyCompletedNotice(false);
     }, ALREADY_COMPLETED_NOTICE_MS);
     return (): void => clearTimeout(timer);
-  }, [pendingWorkerHighlight, workers, unavailable, consumeWorkerHighlight]);
+  }, [pendingWorkerHighlight, workers, consumeWorkerHighlight]);
 
   const handleCancel = useCallback(
     (workerId: string): void => {
@@ -502,59 +534,40 @@ export function WorkersPage(): JSX.Element {
               </p>
             </Surface>
           )}
-          {unavailable && (
-            <Surface
-              variant="base"
-              corner="8"
-              className="self-start inline-block"
-            >
-              <p
-                className="inline-flex px-3 py-1.5 text-s fg-secondary"
-                role="status"
-                data-testid="workers-unavailable-notice"
-              >
-                {workerList.length === 0
-                  ? "Couldn't load workers because the background service isn't available. Trying again…"
-                  : "This list may be out of date because the background service isn't available. Trying again…"}
-              </p>
-            </Surface>
-          )}
         </Stack>
       </PageContent>
 
       <div className="min-h-0 flex-1 overflow-auto">
         <PageContent>
           {workerList.length === 0 ? (
-            unavailable ? null : (
-              <Surface
-                variant="dashed"
-                className="mx-auto max-w-lg"
-                data-testid="workers-empty-state"
-              >
-                <div className="flex flex-col gap-4 px-6 py-12 text-center">
-                  <StatusIllustration variant="workers" tone="neutral">
-                    <ClaudeLogo width={18} height={18} />
-                  </StatusIllustration>
-                  <Stack gap="tight">
-                    <Heading level={2} variant="title">
-                      No active workers
-                    </Heading>
-                    <p className="text-s fg-secondary">
-                      When {brandText.appName} runs background helpers or
-                      workflow steps in Terminal mode, each appears here as a
-                      read-only terminal you can watch, inspect, or cancel.
-                    </p>
-                  </Stack>
-                  <Button
-                    className="self-center"
-                    onClick={openClaudeSettings}
-                    data-testid="workers-empty-open-settings"
-                  >
-                    Open Claude settings
-                  </Button>
-                </div>
-              </Surface>
-            )
+            <Surface
+              variant="dashed"
+              className="mx-auto max-w-lg"
+              data-testid="workers-empty-state"
+            >
+              <div className="flex flex-col gap-4 px-6 py-12 text-center">
+                <StatusIllustration variant="workers" tone="neutral">
+                  <ClaudeLogo width={18} height={18} />
+                </StatusIllustration>
+                <Stack gap="tight">
+                  <Heading level={2} variant="title">
+                    No active workers
+                  </Heading>
+                  <p className="text-s fg-secondary">
+                    When {brandText.appName} runs background helpers or workflow
+                    steps in Terminal mode, each appears here as a read-only
+                    terminal you can watch, inspect, or cancel.
+                  </p>
+                </Stack>
+                <Button
+                  className="self-center"
+                  onClick={openClaudeSettings}
+                  data-testid="workers-empty-open-settings"
+                >
+                  Open Claude settings
+                </Button>
+              </div>
+            </Surface>
           ) : (
             <Stack gap="page">
               {queuedWorkers.length > 0 && (

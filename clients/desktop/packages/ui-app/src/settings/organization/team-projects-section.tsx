@@ -70,7 +70,6 @@ import {
   useSettingsBrand,
   useSettingsClient,
   useSettingsHost,
-  useSettingsIssueTrackerOffers,
   useSettingsNavigation,
   useSettingsPrivacy,
 } from '../host';
@@ -128,16 +127,20 @@ interface TeamProjectsSectionProps {
   detail: OrganizationDetail;
   onDetailChange: (detail: OrganizationDetail) => void;
   projectsEnabled: boolean;
+  /** The Add projects dialog; the page header opens it. */
   creating: boolean;
   onCreatingChange: (creating: boolean) => void;
+  /** The Repositories dialog; the page header opens it. */
   repositoriesOpen: boolean;
   onRepositoriesOpenChange: (open: boolean) => void;
+  /** Whether the header's Add projects applies: the list, not the checklist, leads. */
   onAddAvailableChange: (available: boolean) => void;
 }
 
 const STALE_MESSAGE =
   'This project changed in another tab. Reload and try again.';
 
+/** The stale notice followed by why the re-read failed, keeping its details. */
 function staleFailure(failure: SettingsFailure): SettingsFailure {
   return { ...failure, copy: `${STALE_MESSAGE} ${failure.copy}` };
 }
@@ -147,6 +150,10 @@ const VERIFICATION_LABELS: Record<OrgProjectRepositoryVerification, string> = {
   UNVERIFIED: 'Unverified',
 };
 
+/**
+ * User content for a text-only slot (a dialog title). Blocked from session
+ * replay in a span when the host has a block class; plain text otherwise.
+ */
 function privateText(text: string, blockClassName: string): ReactNode {
   return blockClassName === '' ? (
     text
@@ -162,7 +169,9 @@ type ProjectSection = 'definition' | 'grants';
 
 interface ManagedProjectOptions {
   growthDisabled: boolean;
+  /** Holds mutations while the host list is changing underneath them. */
   blocked?: boolean;
+  /** Mirrors a fresh definition into the host list. */
   onChanged: (fresh: OrgProjectDetail) => void;
 }
 
@@ -174,6 +183,7 @@ interface ManagedProject {
   stale: boolean;
   error: SettingsFailure | null;
   setError: (error: SettingsFailure | null) => void;
+  /** Applies a fresh definition to the host list and the open editor. */
   replace: (fresh: OrgProjectDetail) => void;
   open: (project: OrgProjectDetail, section: ProjectSection) => void;
   close: () => void;
@@ -188,10 +198,16 @@ interface ManagedProject {
   ) => void;
   requestDelete: (project: OrgProjectSummary) => void;
   cancelDelete: () => void;
+  /** After an archive, the shared connections offered to disconnect. */
   disconnectOffer: ArchiveDisconnectOffer | null;
   closeDisconnectOffer: () => void;
 }
 
+/**
+ * The editor, lifecycle and delete-confirmation state for one organization
+ * project at a time: every row's editor and ⋯ menu mutate, reload and
+ * recover from conflicts the same way.
+ */
 function useManagedProject(
   detail: OrganizationDetail,
   { growthDisabled, blocked = false, onChanged }: ManagedProjectOptions,
@@ -226,6 +242,10 @@ function useManagedProject(
     if (busy || blocked) return;
     setBusy(true);
     setError(null);
+    // Settled whether or not the page is on screen: a desktop Settings page
+    // keeps this state while it is hidden and shows it again, so a request
+    // that answers meanwhile must not leave the rows busy, the confirmation
+    // open, or the editor on the revision it replaced.
     try {
       const fresh = await operation(project);
       replaceProject(fresh);
@@ -314,6 +334,8 @@ function useManagedProject(
           current.id,
           { revision: current.revision, action },
         );
+        // An archive may leave shared connections no active project uses;
+        // the server lists them only for an owner or admin (CAN-6253).
         const offered = result.sharedConnectionsToDisconnect ?? [];
         if (action === 'archive' && offered.length > 0)
           setDisconnectOffer({
@@ -337,10 +359,12 @@ interface ManagedProjectDialogsProps {
   managed: ManagedProject;
   detail: OrganizationDetail;
   growthDisabled: boolean;
+  /** Organization projects are on: the editor lists the project's Agents. */
   agentsAndPipelinesEnabled: boolean;
   restoreFocusRef?: RefObject<HTMLElement | null>;
 }
 
+/** The project editor and delete confirmation driven by {@link useManagedProject}. */
 function ManagedProjectDialogs({
   managed,
   detail,
@@ -394,6 +418,10 @@ function ManagedProjectDialogs({
   );
 }
 
+/**
+ * The Projects page header's actions. The page shell owns the dialogs' open
+ * state; the section reports whether Add projects applies right now.
+ */
 export function teamProjectsRepositoriesAvailable(
   detail: OrganizationDetail,
   projectsEnabled: boolean,
@@ -462,14 +490,17 @@ export function TeamProjectsSection(
   );
 }
 
+/** One project on the page: what every viewer sees, plus an admin's definition. */
 interface ProjectRow {
   readonly summary: OrgProjectSummary;
+  /** The management definition; null for a row only the member scope lists. */
   readonly detail: OrgProjectDetail | null;
 }
 type ProjectRows = ReadonlyMap<string, ProjectRow>;
 
 const NO_ROWS: ProjectRows = new Map();
 const MEMBER_PAGE_SIZE = 50;
+/** One request per page of the management list; the server's upper bound. */
 const MANAGEMENT_PAGE_SIZE = ORG_PROJECT_LIMITS.catalogPageSize;
 
 function isCreatorPrivateProject(project: OrgProjectSummary): boolean {
@@ -480,6 +511,7 @@ function isCreatorPrivateProject(project: OrgProjectSummary): boolean {
   );
 }
 
+/** The viewer's own list preference, which only the member scope knows. */
 function withPreference<T extends OrgProjectSummary>(
   project: T,
   from: Pick<OrgProjectSummary, 'preference' | 'listed'>,
@@ -487,6 +519,7 @@ function withPreference<T extends OrgProjectSummary>(
   return { ...project, preference: from.preference, listed: from.listed };
 }
 
+/** Applies fresh definitions, keeping each row's list preference. */
 function withDetails(
   rows: ProjectRows,
   details: readonly OrgProjectDetail[],
@@ -506,6 +539,11 @@ function withDetails(
   return next;
 }
 
+/**
+ * Merges member-scope rows. An admin's management rows take the member row's
+ * preference; beyond those an admin sees only the private projects they
+ * created, which the management scope leaves out.
+ */
 function withMemberRows(
   rows: ProjectRows,
   members: readonly OrgProjectSummary[],
@@ -542,6 +580,7 @@ function withoutRow(rows: ProjectRows, projectId: string): ProjectRows {
   return next;
 }
 
+/** Active before archived, then by the name the row shows. */
 function sortedRows(rows: ProjectRows): ProjectRow[] {
   return [...rows.values()].sort((a, b): number => {
     const archived =
@@ -576,6 +615,7 @@ const PROJECT_FILTERS: readonly {
   },
 ];
 
+/** Who can use an org-visible project, from its grants. */
 function accessSummary(
   grants: readonly OrgProjectGrant[],
   organizationName: string,
@@ -619,6 +659,7 @@ function ProjectList({
   const [rows, setRows] = useState<ProjectRows>(NO_ROWS);
   const [memberCursor, setMemberCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // Whether a full list has loaded, so only a failed first load offers Retry.
   const [loaded, setLoaded] = useState(false);
   const [paging, setPaging] = useState(false);
   const [error, setError] = useState<SettingsFailure | null>(null);
@@ -638,11 +679,15 @@ function ProjectList({
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<RequestFailure | null>(null);
   const [refreshResult, setRefreshResult] = useState<string | null>(null);
+  // After "Refresh from GitHub" the Repositories dialog bypasses cached GitHub
+  // pages, so a repository the refresh just seeded shows its project.
   const [repositoriesFresh, setRepositoriesFresh] = useState(false);
   const alive = useRef(true);
   const listVersion = useRef(0);
   const preferenceInFlight = useRef(new Set<string>());
   const localControllers = useRef(new Map<string, AbortController>());
+  // Deleting a project removes the row that opened the dialog, so focus
+  // returns to the section, which survives the mutation.
   const containerRef = useRef<HTMLDivElement>(null);
   const growthDisabled = !projectsEnabled;
   const repositoriesAvailable = teamProjectsRepositoriesAvailable(
@@ -656,6 +701,7 @@ function ProjectList({
       setRows((current): ProjectRows => withDetails(current, [fresh])),
   });
 
+  /** Every management page, so the count and search cover all projects. */
   const loadManagement = useCallback(async (): Promise<OrgProjectDetail[]> => {
     const loaded: OrgProjectDetail[] = [];
     let cursor: string | undefined;
@@ -672,6 +718,10 @@ function ProjectList({
     return loaded;
   }, [client, detail.id]);
 
+  /**
+   * Both scopes in parallel, shown together: a failure in either shows one
+   * error rather than half a list.
+   */
   const loadAll = useCallback(async (): Promise<void> => {
     const version = ++listVersion.current;
     try {
@@ -720,6 +770,7 @@ function ProjectList({
     };
   }, [loadAll]);
 
+  /** Retry after the first load failed; the skeleton shows again meanwhile. */
   const retryLoad = (): void => {
     setError(null);
     setLoading(true);
@@ -743,14 +794,18 @@ function ProjectList({
         limit: MEMBER_PAGE_SIZE,
       });
       if (!alive.current || version !== listVersion.current) return;
-      setRows((current): ProjectRows =>
-        withMemberRows(current, page.data, managesProjects),
+      setRows(
+        (current): ProjectRows =>
+          withMemberRows(current, page.data, managesProjects),
       );
       setMemberCursor(page.nextCursor);
     } catch (err) {
       if (alive.current && version === listVersion.current)
         setError(errorCopy.loadFailure(err));
     } finally {
+      // Never guarded, here and below: `alive` is also false while a desktop
+      // Settings page is kept hidden, and a flag skipped then would still
+      // lock the list when the page is shown. Only results are guarded.
       setPaging(false);
     }
   };
@@ -768,6 +823,7 @@ function ProjectList({
       if (!alive.current) return;
       setRefreshResult(refreshSummary(result));
       setRepositoriesFresh(true);
+      // Start the list over so the projects the refresh added show up.
       await loadAll();
     } catch (err) {
       if (alive.current)
@@ -790,6 +846,7 @@ function ProjectList({
     setAccessLost(true);
   };
 
+  /** Resolves whether the preference saved. */
   const setPreference = async (
     project: OrgProjectSummary,
     preference: OrgProjectPreference,
@@ -803,12 +860,13 @@ function ProjectList({
     preferenceInFlight.current.add(project.id);
     setPreferencePending(new Set(preferenceInFlight.current));
     setError(null);
-    setRows((current): ProjectRows =>
-      withSummary(current, {
-        ...project,
-        preference,
-        listed: preference === 'ADDED',
-      }),
+    setRows(
+      (current): ProjectRows =>
+        withSummary(current, {
+          ...project,
+          preference,
+          listed: preference === 'ADDED',
+        }),
     );
     try {
       const fresh = await setOrganizationProjectPreference(
@@ -837,6 +895,7 @@ function ProjectList({
     }
   };
 
+  /** Opens the editor, loading the definition a member-scope row lacks. */
   const edit = async (
     row: ProjectRow,
     section: ProjectSection,
@@ -868,6 +927,11 @@ function ProjectList({
     }
   };
 
+  /**
+   * Set up or Open on this device through the host. A failure stays on the
+   * row until the next attempt; settings may close (and this page unmount)
+   * before the promise settles.
+   */
   const runLocal = async (
     project: OrgProjectSummary,
     kind: 'setUp' | 'open',
@@ -893,23 +957,32 @@ function ProjectList({
           );
           if (settled())
             setRows((current): ProjectRows => withDetails(current, [fresh]));
-        } catch {}
+        } catch {
+          // The row already shows the local state; the re-read is a bonus.
+        }
       }
     } catch (err) {
       if (!settled() || isAbortError(err)) return;
-      setLocalErrors((current): Record<string, string> => ({
-        ...current,
-        [project.id]: errorCopy.actionFailure(err, {
-          action:
-            kind === 'setUp' ? 'set up this project' : 'open this project',
-        }).copy,
-      }));
+      setLocalErrors(
+        (current): Record<string, string> => ({
+          ...current,
+          // A row line: our sentence only, like the row's other statuses.
+          [project.id]: errorCopy.actionFailure(err, {
+            action:
+              kind === 'setUp' ? 'set up this project' : 'open this project',
+          }).copy,
+        }),
+      );
     } finally {
       localControllers.current.delete(project.id);
       setLocalPending(new Set(localControllers.current.keys()));
     }
   };
 
+  /**
+   * The desktop sets up only listed projects, so list a hidden or unlisted
+   * one first, as the Portal's Add does.
+   */
   const openOnDesktop = async (project: OrgProjectSummary): Promise<void> => {
     if (project.listed === false && !(await setPreference(project, 'ADDED')))
       return;
@@ -1054,6 +1127,8 @@ function ProjectList({
         errorSource="project-list"
         error={(error ?? (managed.selected ? null : managed.error))?.copy}
         details={(error ?? (managed.selected ? null : managed.error))?.details}
+        // Only a failed first load offers Retry; "Load more" retries a later
+        // page, and actions are not retried.
         onRetry={!loaded && error !== null ? retryLoad : undefined}
       />
       {accessLost && (
@@ -1088,6 +1163,8 @@ function ProjectList({
             localStatuses={
               localSetup
                 ? allRows.flatMap((row): OrgProjectLocalStatus[] => {
+                    // Like the other steps, count only the organization's
+                    // projects, not someone's private ones.
                     if (row.summary.visibility === 'private') return [];
                     const status = localStatuses.get(row.summary.id);
                     return status ? [status] : [];
@@ -1107,6 +1184,8 @@ function ProjectList({
       )}
       {total > 0 && (
         <div className="flex flex-col gap-3">
+          {/* The checklist shows only while every row is private, so a
+              heading sets them apart from the organization's projects. */}
           {showChecklist && (
             <div data-testid="team-projects-private-heading">
               <Heading level={2} variant="title">
@@ -1117,6 +1196,7 @@ function ProjectList({
               </p>
             </div>
           )}
+          {/* Refresh from GitHub is a page action: the header holds it. */}
           <TeamPageHeaderActions>
             {repositoriesAvailable && (
               <Button
@@ -1197,6 +1277,8 @@ function ProjectList({
                     testIdPrefix="team-projects"
                     columns
                     hidePrivatePill={showChecklist}
+                    // Admins rename projects here, so the row shows the
+                    // project's name; owner/repo sits on the line below.
                     name={project.name}
                     replayBlock={blockClassName}
                     busy={preferencePending.has(project.id)}
@@ -1299,19 +1381,26 @@ function ProjectList({
   );
 }
 
+/** A filter segment's count, set apart from its label. */
 function FilterCount({ count }: { count: number }): JSX.Element {
   return <span className="pl-1.5 tabular-nums fg-tertiary">{count}</span>;
 }
 
 interface LocalProjectControlsProps {
   project: OrgProjectSummary;
+  /** Active and usable by the viewer: the row offers an action. */
   usable: boolean;
+  /** Set up has something to start here, by the Add project dialog's rule. */
   setUpAllowed: boolean;
+  /** False for projects that never run on a device, such as cloud ones. */
   runsOnDevice: boolean;
   localSetup: boolean;
   status: OrgProjectLocalStatus | undefined;
+  /** The last rejected Set up or Open for this row. */
   error: string | null;
+  /** This row's own Set up, Open or listing is running. */
   pending: boolean;
+  /** The list or this row is busy, so no action may start. */
   busy: boolean;
   productName: string;
   onSetUp: () => void;
@@ -1319,6 +1408,10 @@ interface LocalProjectControlsProps {
   onOpenOnDesktop: () => void;
 }
 
+/**
+ * Where the project stands on this device and the row's one action: Set up
+ * or Open with a local setup host, the desktop handoff without one.
+ */
 function LocalProjectControls({
   project,
   usable,
@@ -1350,6 +1443,7 @@ function LocalProjectControls({
   const failure =
     error ?? (status?.state === 'failed' ? (status.message ?? null) : null);
   const settingUp = status?.state === 'setting-up';
+  // A set-up project shows no label: its Open button already says so.
   const label =
     failure ?? (settingUp ? (status.message ?? 'Setting up…') : null);
   return (
@@ -1399,12 +1493,14 @@ interface ProjectActionsProps {
   project: Pick<OrgProjectSummary, 'id' | 'name' | 'state'>;
   busy: boolean;
   growthDisabled: boolean;
+  /** Edit, Access, Archive or Restore, and Delete, for a project's admins. */
   admin: {
     onEdit: () => void;
     onAccess: () => void;
     onLifecycle: (action: OrgProjectLifecycleAction) => void;
     onDelete: () => void;
   } | null;
+  /** Hide from or show in the viewer's own list. */
   personal: { hidden: boolean; onToggle: () => void } | null;
 }
 function ProjectActions({
@@ -1417,6 +1513,8 @@ function ProjectActions({
   const [open, setOpen] = useState(false);
   const anchorRef = useRef<HTMLButtonElement>(null);
   if (!admin && !personal) return null;
+  // Edit and Access, then the viewer's own list, then the lifecycle rows
+  // (Archive or Restore, and Delete) in their own last group.
   const items: ActionMenuItem[] = [];
   if (admin) {
     items.push(
@@ -1507,6 +1605,7 @@ function ProjectActions({
             items={items}
             onSelect={(item): void => {
               setOpen(false);
+              // Hand focus back to the trigger, as a Menu pick does.
               anchorRef.current?.focus({ preventScroll: true });
               item.onSelect?.();
             }}
@@ -1517,6 +1616,10 @@ function ProjectActions({
   );
 }
 
+/**
+ * Whether saving `grants` would share a private project with anyone other
+ * than its creator. The server refuses that without an explicit confirmation.
+ */
 function sharesPrivateProject(
   project: OrgProjectDetail,
   grants: OrgProjectGrant[],
@@ -1559,12 +1662,12 @@ function ProjectEditor({
 }: ProjectEditorProps): JSX.Element {
   const client = useSettingsClient();
   const host = useSettingsHost();
-  const issueTrackerOffers = useSettingsIssueTrackerOffers();
   const projectSetupLogger = useMemo(
     () => host.logger('settings.organization.project-setup'),
     [host],
   );
   const navigation = useSettingsNavigation();
+  // As the Connectors page opens an organization sign-in.
   const openSignIn = useCallback(
     (signInPath: string): void => {
       navigation.openExternal(new URL(signInPath, host.webOrigin()).toString());
@@ -1584,6 +1687,12 @@ function ProjectEditor({
     project.privateMemory === true,
   );
   const [grants, setGrants] = useState(project.grants);
+  // Each draft carries the concurrency token it was started from. A save of
+  // the OTHER draft (or any refresh of `project`) must not move this token:
+  // a definition typed against revision 7 is submitted with revision 7 even
+  // after a grants save surfaced revision 9, so the server can reject it
+  // instead of the stale draft silently overwriting the other edit. Tokens
+  // advance only when their own draft is saved or explicitly reloaded.
   const [metadataRevision, setMetadataRevision] = useState(project.revision);
   const [grantsAuthorizationVersion, setGrantsAuthorizationVersion] = useState(
     project.authorizationVersion,
@@ -1614,6 +1723,8 @@ function ProjectEditor({
         setGrantsAuthorizationVersion(saved.authorizationVersion);
         return saved;
       } catch (err) {
+        // The server saw a private project this editor did not: ask, and
+        // leave the project and the draft as they are.
         if (
           !confirmShare &&
           err instanceof TeamApiError &&
@@ -1678,6 +1789,8 @@ function ProjectEditor({
                     revision: metadataRevision,
                     name: name.trim(),
                     description,
+                    // Sent only when changed, so an untouched draft never
+                    // writes a value the admin did not choose.
                     ...(privateMemory !== (current.privateMemory === true)
                       ? { privateMemory }
                       : {}),
@@ -1791,6 +1904,9 @@ function ProjectEditor({
               Save access
             </Button>
           </section>
+          {/* The skills and plugins every member of the project gets
+              (CAN-6239), saved on their own: a change applies at once, apart
+              from the definition and access drafts above. */}
           <section
             className="flex flex-col gap-3 text-s"
             data-testid="team-projects-shared-setup"
@@ -1810,7 +1926,6 @@ function ProjectEditor({
               privacy={privacy}
               agentsAndPipelinesEnabled={agentsAndPipelinesEnabled}
               openSignIn={openSignIn}
-              issueTrackerOffers={issueTrackerOffers}
             />
           </section>
         </div>

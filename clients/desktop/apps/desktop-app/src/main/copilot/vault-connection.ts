@@ -1,3 +1,4 @@
+import { COPILOT_VAULT_IMPORT_PATHS } from '@canopy/protocol/copilot-handoff';
 import type { CopilotRecipientHandle } from '@canopy/desktop-shared/node/copilot/recipient-handle';
 import type {
   CopilotGrantResult,
@@ -28,7 +29,6 @@ import {
 } from './service-errors';
 import { CopilotSignInExpiredError } from './credential-broker';
 import { initCopilotModels } from '@canopy/desktop-shared/types';
-import { logMainProcessWarn } from '../lib/main-process-logging';
 import { notifyCopilotUsageChanged } from './usage-events';
 import {
   beginCopilotAvailabilityProbe,
@@ -49,6 +49,9 @@ type PendingEntry =
   | 'startup'
   | 'open';
 type PendingPath = 'resume' | 'remove' | 'cancel' | 'read' | 'unavailable';
+/** P7's authenticated import dimension composes with, never impersonates, P6 setup state. */
+export const COPILOT_VAULT_PENDING_IMPORT_PATHS = COPILOT_VAULT_IMPORT_PATHS;
+export const COPILOT_VAULT_IMPORT_CANCEL_PATHS = COPILOT_VAULT_IMPORT_PATHS;
 export const COPILOT_VAULT_PENDING_PATHS = {
   create: {
     connect: 'resume',
@@ -114,8 +117,8 @@ function pendingPath(
   return row[entry];
 }
 
+/** P9 binds this results-only control port to the authenticated daemon channel. */
 export interface CopilotVaultConnectionPort extends CopilotConsumerPort {
-  admitSetup(): Promise<void>;
   status(): Promise<CopilotGrantResult>;
   demand(): Promise<CopilotGrantResult>;
   recoverRuntimeReceipts(): Promise<void>;
@@ -148,22 +151,6 @@ export const COPILOT_VAULT_SETUP_CANCEL_PATHS = {
   delivered: 'cancel-owned',
   removed: 'settled',
 } satisfies Record<SetupOutcome['kind'], SetupCancelPath>;
-
-export async function admitFirstCopilotVaultSetup(options: {
-  port: CopilotVaultConnectionPort | undefined;
-  legacyCredential(): Promise<{ status: string }>;
-}): Promise<boolean> {
-  const { port } = options;
-  if (!port) return false;
-  try {
-    if ((await options.legacyCredential()).status !== 'absent') return false;
-    await port.admitSetup();
-    const state = await port.status();
-    return state.kind === 'blocked' && state.reason === 'absent';
-  } catch {
-    return false;
-  }
-}
 
 export function createCopilotVaultConnection(options: {
   port: CopilotVaultConnectionPort;
@@ -253,11 +240,8 @@ export function createCopilotVaultConnection(options: {
     if (
       state.kind === 'blocked' &&
       (state.reason === 'absent' || state.reason === 'expired')
-    ) {
-      if (state.reason === 'absent' && input.purpose === 'models')
-        await port.admitSetup();
+    )
       throw new CopilotSignInExpiredError();
-    }
     if (state.kind !== 'ready' || epoch !== generation)
       throw new CopilotVaultUnavailableError();
     if (!copilotVaultFieldsCovered(input, COPILOT_VAULT_OPEN_FIELDS))
@@ -294,8 +278,6 @@ export function createCopilotVaultConnection(options: {
       },
       signal: input.signal,
       current: () => !closed && !settingUp && epoch === generation,
-      reportTurnFailure: (failure) =>
-        logMainProcessWarn('[copilot] A message failed', failure),
     });
     handles.add(handle);
     return {
@@ -329,6 +311,7 @@ export function createCopilotVaultConnection(options: {
         throw new CopilotVaultUnavailableError();
       await port.cancel(state.operationId);
     } else if (path === 'cancel-owned' && state.setupOperationId) {
+      // A fenced result can follow an already-committed head with a delayed reply.
       const current = await port.status();
       if (
         current.kind === 'ready' &&
@@ -361,19 +344,15 @@ export function createCopilotVaultConnection(options: {
     )
       throw new CopilotVaultUnavailableError();
   }
-  async function admitAccountChange(signal: AbortSignal): Promise<void> {
-    admit();
-    signal.throwIfAborted();
-    if (settingUp) throw copilotSetupInProgressError();
-    await port.admitSetup();
-    signal.throwIfAborted();
-  }
   return {
     copilotConnectionStatus: () => status(),
     openManagedCopilotRuntime: open,
-    admitCopilotAccountChange: admitAccountChange,
-    async connectCopilot(signal, progress, changeAccount = false) {
-      if (changeAccount) await admitAccountChange(signal);
+    async connectCopilot(
+      signal,
+      progress,
+      changeAccount = false,
+      afterAccountRemoval,
+    ) {
       admit();
       signal.throwIfAborted();
       if (settingUp) throw copilotSetupInProgressError();
@@ -383,10 +362,13 @@ export function createCopilotVaultConnection(options: {
         if (changeAccount) {
           await disconnect('change-account');
           signal.throwIfAborted();
+          await afterAccountRemoval?.();
+          signal.throwIfAborted();
           admit();
         }
         await revoke();
         let state = await port.status();
+        // Unknown local outcomes reconcile the same operation before any new device flow.
         if (state.kind === 'pending') {
           pendingPath(state.operation, 'connect');
           const recoverable =
@@ -400,8 +382,6 @@ export function createCopilotVaultConnection(options: {
         if (state.kind !== 'ready') {
           if (state.kind !== 'blocked' || state.reason !== 'absent')
             throw new CopilotVaultUnavailableError();
-          await port.admitSetup();
-          signal.throwIfAborted();
           const preferences = await (
             options.preferences ?? readCopilotSelectionPreferences
           )();
@@ -424,6 +404,9 @@ export function createCopilotVaultConnection(options: {
           if (result.kind === 'probe-failed') {
             if (result.reason === 'policy')
               throw copilotPolicyBlockedError(new CopilotPolicyError());
+            // The probe's closed reason can't tell a missing seat from a probe
+            // that failed for another reason, so no-access stays a reported
+            // defect until the vault's probe classifier separates them.
             throw result.reason === 'network'
               ? copilotAccessCheckFailedError(undefined, true)
               : copilotAccessRefusedError(undefined, false);
@@ -525,6 +508,7 @@ export function createCopilotVaultConnection(options: {
     shutdownCopilotRuntimes: () => {
       if (shutdown) return shutdown;
       closed = true;
+      // Start the authority cap before any potentially hanging runtime teardown.
       const draining = port.quiesce();
       port.close();
       shutdown = Promise.allSettled([draining, revoke()]).then(() => undefined);

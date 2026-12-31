@@ -1,5 +1,7 @@
 import { extractIpcErrorMessage } from '@/lib/errors';
 
+// Translate known service errors at the renderer boundary so the service's
+// error strings remain compatible with existing callers.
 const LEGACY_MODEL_PRESET_MESSAGES: ReadonlyArray<
   readonly [RegExp, (match: RegExpExecArray) => string]
 > = [
@@ -31,6 +33,8 @@ const LEGACY_MODEL_PRESET_MESSAGES: ReadonlyArray<
     (match) =>
       `This model preset isn't an installed copy of this ${match[1] ?? ''}share.`,
   ],
+  // A workflow that runs on a shared model preset, as its share and install
+  // review check it. Older main processes still say "automation".
   [
     /^The shared Agent is unavailable or has changed\. Refresh it before sharing or installing this (?:automation|workflow)\.$/,
     () =>

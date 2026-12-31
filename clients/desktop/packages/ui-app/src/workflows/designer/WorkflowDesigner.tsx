@@ -45,6 +45,9 @@ import type { WorkflowDesignerEntry } from './WorkflowTriggerPanel';
 import type { WorkflowDesignerCardLines } from './step-card-lines';
 import type { DesignerFocusRequest } from './designer-outline';
 
+// The designer's own structural model. The host passes a pipeline projection
+// that matches it; the designer never reads a pipeline document itself.
+
 export interface WorkflowDesignerStepCard {
   readonly kind: 'step';
   readonly key: string;
@@ -56,6 +59,7 @@ export interface WorkflowDesignerStepCard {
   readonly script: boolean;
   readonly condition?: string;
   readonly jobCondition?: string;
+  /** The router of a split drawn as paths, which only split edits change. */
   readonly split?: true;
 }
 
@@ -82,17 +86,20 @@ export interface WorkflowDesignerParallel {
 
 export interface WorkflowDesignerPath {
   readonly key: string;
+  /** The route's label: authored text. */
   readonly label: string;
   readonly jobId: string;
   readonly nodes: readonly WorkflowDesignerNode[];
 }
 
+/** A split's paths side by side, after its router's card. */
 export interface WorkflowDesignerPaths {
   readonly kind: 'paths';
   readonly key: string;
   readonly jobId: string;
   readonly routerStepIndex: number;
   readonly paths: readonly WorkflowDesignerPath[];
+  /** The router has nothing to decide on yet. */
   readonly missingInput: boolean;
 }
 
@@ -103,10 +110,14 @@ export type WorkflowDesignerUnsupportedReason =
   | 'invalid'
   | 'size';
 
+/** A job in a group, with its steps (CAN-4224 phase 08). */
 export interface WorkflowDesignerGroupJob {
   readonly jobId: string;
+  /** Its steps edit as any card's do, and its settings from its name. */
   readonly editable: boolean;
+  /** Authored. */
   readonly name: string;
+  /** The names of the jobs it waits for: authored. */
   readonly after: readonly string[];
   readonly condition?: string;
   readonly cycle?: true;
@@ -124,21 +135,34 @@ export interface WorkflowDesignerUnsupported {
   readonly jobIds: readonly string[];
   readonly jobNames: readonly string[];
   readonly reason: WorkflowDesignerUnsupportedReason;
+  /**
+   * Its jobs in dependency layers, each with its steps, so nothing is hidden.
+   * Empty only for a workflow too large to project.
+   */
   readonly layers: readonly (readonly WorkflowDesignerGroupJob[])[];
 }
 
+/**
+ * An automation's one action (CAN-4224 phase 06): a card the host builds
+ * from its own record, with the host's selection, never a pipeline step.
+ */
 export interface WorkflowDesignerAction {
   readonly kind: 'action';
   readonly key: string;
   readonly action: WorkflowDesignerActionKind;
+  /** What it does, as a prompt's first line or a workflow's name: authored. */
   readonly title: string;
+  /** Where it does it, as a project's name: authored. */
   readonly detail?: string;
   readonly selected: boolean;
+  /** Opens its panel; absent when there is nothing to open. */
   readonly onSelect?: () => void;
+  /** What it points at, opened from a link under the card. */
   readonly link?: {
     readonly label: string;
     readonly onOpen: () => void;
   };
+  /** Why nothing can follow it: the "+" after it shows disabled, with this. */
   readonly addBlockedReason?: string;
 }
 
@@ -159,16 +183,27 @@ export type WorkflowDesignerSelection =
       readonly stepIndex: number;
     };
 
+/** The stack's first card: how the workflow starts (CAN-4224 phase 04). */
 export interface WorkflowDesignerTriggerCard {
+  /** "Run · Approved plan", or "Choose a trigger" for a new workflow. */
   readonly title: string;
+  /** Its schedules, as "2 schedules". */
   readonly detail?: string;
   readonly selected: boolean;
+  /** Opens its panel; absent when the workflow is read-only. */
   readonly onSelect?: () => void;
+  /** Closes the trigger's panel, from Escape in the stack. */
   readonly onDismiss: () => void;
+  /** Steps that run for one entry only, by card key. */
   readonly stepEntries: ReadonlyMap<string, WorkflowDesignerEntry>;
+  /**
+   * Steps whose condition combines an entry filter with an additional rule,
+   * or limits the step to two entries, by card key.
+   */
   readonly stepFilters?: ReadonlyMap<string, WorkflowDesignerStepFilter>;
 }
 
+/** A parsed step entry filter and any additional condition beside it. */
 export interface WorkflowDesignerStepFilter {
   readonly entries: readonly WorkflowDesignerEntry[];
   readonly rest?: string;
@@ -178,20 +213,40 @@ export interface WorkflowDesignerProps {
   readonly stack: { readonly nodes: readonly WorkflowDesignerNode[] };
   readonly selection: WorkflowDesignerSelection;
   readonly focusRequest?: DesignerFocusRequest | null;
+  /**
+   * Select a card to open its panel. Absent when the workflow is read-only:
+   * its cards are then shown disabled, with nothing to open.
+   */
   readonly onSelectStep?: (jobId: string, stepIndex: number) => void;
   readonly onSelectJob?: (jobId: string) => void;
   readonly onClearSelection: () => void;
+  /**
+   * Opens the YAML view, for shapes the stack shows read-only. Omitted for a
+   * read-only workflow, which has no YAML view to edit in.
+   */
   readonly onEditInYaml?: () => void;
+  /**
+   * Structural edits (CAN-4224 phase 02). Omitted when the workflow is
+   * read-only: the designer then offers no "+" buttons or card menus.
+   */
   readonly editing?: WorkflowDesignerEditing;
+  /** Why the host refused the last edit, shown above the stack. */
   readonly notice?: {
     readonly message: string;
     readonly onDismiss: () => void;
   };
+  /** The trigger card, shown first when the host provides one. */
   readonly trigger?: WorkflowDesignerTriggerCard;
+  /**
+   * Each step card's detail and warning lines (phase 08), by card key: the
+   * fields its Setup shows, and its draft validation issue. A read-only
+   * workflow's host passes no warnings.
+   */
   readonly cardLines?: ReadonlyMap<string, WorkflowDesignerCardLines>;
 }
 
 export interface WorkflowDesignerEditing {
+  /** Adds the chosen step to `jobId` at `index`. */
   readonly onInsertStep: (
     jobId: string,
     index: number,
@@ -199,13 +254,20 @@ export interface WorkflowDesignerEditing {
   ) => void;
   readonly onRemoveStep: (jobId: string, stepIndex: number) => void;
   readonly onMoveStep: (jobId: string, from: number, to: number) => void;
+  /** Adds the chosen step to a workflow that has none. */
   readonly onAddFirstStep: (choice: WorkflowStepChoice) => void;
+  /**
+   * Jobs that can end in paths. The "+" after such a job's last step also
+   * offers "Split into paths", which reaches `onInsertStep` as a `split`.
+   */
   readonly splittableJobs?: ReadonlySet<string>;
   readonly onAddPath: (jobId: string) => void;
   readonly onRemovePath: (jobId: string, pathJobId: string) => void;
+  /** Removes a split, keeping `keepPathJobId`'s steps when it names one. */
   readonly onRemoveSplit: (jobId: string, keepPathJobId?: string) => void;
 }
 
+// What sets a group's jobs apart from the stack around it.
 export const UNSUPPORTED_REASON: Readonly<
   Record<WorkflowDesignerUnsupportedReason, string>
 > = {
@@ -216,15 +278,19 @@ export const UNSUPPORTED_REASON: Readonly<
   size: 'Has too many jobs for the Designer to show.',
 };
 
+/** Groups that need fixing in YAML, rather than a different layout. */
 const BROKEN: ReadonlySet<WorkflowDesignerUnsupportedReason> = new Set([
   'invalid',
   'size',
 ]);
 
+/** Parallel groups wider than this start collapsed, listing their members. */
 const COLLAPSE_GROUP_AFTER = 3;
 
 const CARD_SELECTOR = '[data-workflow-card]';
+/** A card's More actions button, which can open its job's settings. */
 const CARD_MENU_SELECTOR = '[data-testid="workflow-designer-card-more"]';
+/** The trigger card's `data-workflow-card`, beside the numbered cards. */
 const TRIGGER_CARD = 'trigger';
 
 function cardKeyOf(selection: WorkflowDesignerSelection): string | null {
@@ -251,10 +317,12 @@ function containsKey(
               ),
             )
           : node.key === key ||
+            // A job's settings belong to the column that holds its cards.
             (node.kind === 'step' && `job:${node.jobId}` === key),
   );
 }
 
+/** Numbers every card in reading order, columns left to right. */
 export function numberCards(
   nodes: readonly WorkflowDesignerNode[],
   numbers: Map<string, number> = new Map(),
@@ -278,6 +346,10 @@ export function numberCards(
   return numbers;
 }
 
+/**
+ * Each group job's settings button by its selection key, as `job-N`: never
+ * the key itself, whose authored job ID session replay would record.
+ */
 export function numberGroupJobs(
   nodes: readonly WorkflowDesignerNode[],
   marks: Map<string, string> = new Map(),
@@ -295,6 +367,7 @@ export function numberGroupJobs(
   return marks;
 }
 
+/** How many step cards each job shows, so a card knows its job's length. */
 function countJobSteps(
   nodes: readonly WorkflowDesignerNode[],
   counts: Map<string, number> = new Map(),
@@ -316,6 +389,10 @@ function countJobSteps(
   return counts;
 }
 
+/**
+ * A named "+" that opens the step picker. `label` names its place by card
+ * number, never by an authored name, which replay would record.
+ */
 function InsertStepButton({
   label,
   onChoose,
@@ -370,11 +447,19 @@ export interface CardCondition {
   readonly text: string;
 }
 
+/** A job whose needs lead back to it; shared by Tree and List. */
 export const JOB_CYCLE_WARNING = 'Its needs lead back to it, so it never runs.';
+/** A matrix job in a read-only group; shared by Tree and List. */
 export const JOB_MATRIX_NOTE = 'Runs once for each matrix combination';
+/** A job whose steps the Designer can't read; shared by Tree and List. */
 export const JOB_UNREADABLE_NOTE =
   'Its steps can’t be read here. Fix them in YAML.';
 
+/**
+ * A step card's "Only if" conditions and "Only from" note, shared by Tree and
+ * List: its job's condition, then its own unless an entry filter stands in
+ * for it, keeping any rule beside that filter.
+ */
 export function stepCardNotes(
   node: WorkflowDesignerStepCard,
   stepEntries: ReadonlyMap<string, WorkflowDesignerEntry> | undefined,
@@ -408,13 +493,16 @@ export function ConditionLine({
   wrap = false,
 }: {
   readonly text: string;
+  /** Show it whole, wrapping, where nothing else opens to show the rest. */
   readonly wrap?: boolean;
 }): JSX.Element {
   return (
     <span
       className={`text-xs fg-tertiary ${wrap ? 'whitespace-pre-wrap break-words' : 'truncate'}`}
     >
-      Only if <code className={`font-mono ${REPLAY_BLOCK_CLASS}`}>{text}</code>
+      Only if{' '}
+      {/* Conditions can hold private values, so replay never records them. */}
+      <code className={`font-mono ${REPLAY_BLOCK_CLASS}`}>{text}</code>
     </span>
   );
 }
@@ -436,19 +524,26 @@ function StackCard({
   readonly task: string;
   readonly title: string;
   readonly detail?: string;
+  /** The step's draft validation issue, worded for the card. */
   readonly warning?: string;
+  /** A step's action ref shows in mono; an automation's place doesn't. */
   readonly detailFont?: 'mono' | 'sans';
+  /** Keyed by where each comes from: a job and its step can match. */
   readonly conditions: readonly CardCondition[];
+  /** Which entry alone runs the step, in place of its condition. */
   readonly entryNote?: string;
   readonly icon: ReactNode;
   readonly selected: boolean;
+  /** Absent on a read-only workflow: the card shows, disabled. */
   readonly onSelect?: () => void;
 }): JSX.Element {
   return (
     <ControlButton
-      presentation="capability-trigger"
-      appearance={{ layout: 'inline', selected }}
+      presentation="workflow-stack-card"
+      appearance={{ selected }}
       aria-current={selected ? 'true' : undefined}
+      // The card's number, never its key: keys hold authored job IDs, which
+      // session replay would record from an attribute.
       data-workflow-card={String(number)}
       data-testid="workflow-designer-card"
       disabled={onSelect === undefined}
@@ -461,12 +556,15 @@ function StackCard({
         <span className="truncate text-xs fg-tertiary">
           {number}. {task}
         </span>
+        {/* Authored names are private, as on the pipeline's Details view. */}
         <span
           className={`truncate text-s font-medium fg-primary ${REPLAY_BLOCK_CLASS}`}
         >
           {title}
         </span>
         {detail ? (
+          // An action ref can name a private path, and a place a project:
+          // never recorded.
           <span
             className={`truncate text-xs fg-secondary ${detailFont === 'mono' ? 'font-mono ' : ''}${REPLAY_BLOCK_CLASS}`}
           >
@@ -485,6 +583,7 @@ function StackCard({
             data-testid="workflow-designer-card-warning"
           >
             <WarningIcon size="sm" aria-hidden="true" className="shrink-0" />
+            {/* It can quote a step's ID or model: never recorded. */}
             <span className={`truncate ${REPLAY_BLOCK_CLASS}`}>{warning}</span>
           </span>
         ) : null}
@@ -493,6 +592,7 @@ function StackCard({
   );
 }
 
+/** The stack's first card: how the workflow starts. */
 function TriggerCard({
   trigger,
 }: {
@@ -500,9 +600,10 @@ function TriggerCard({
 }): JSX.Element {
   return (
     <ControlButton
-      presentation="capability-trigger"
-      appearance={{ layout: 'inline', selected: trigger.selected }}
+      presentation="workflow-stack-card"
+      appearance={{ selected: trigger.selected }}
       aria-current={trigger.selected ? 'true' : undefined}
+      // Reached by the arrow keys with the numbered cards.
       data-workflow-card={TRIGGER_CARD}
       data-testid="workflow-designer-trigger"
       disabled={trigger.onSelect === undefined}
@@ -526,6 +627,10 @@ function TriggerCard({
   );
 }
 
+/**
+ * A "+" that can't add here, with the host's reason beside it, so the stack
+ * says why it ends instead of hiding the place a step would go.
+ */
 function BlockedInsert({ reason }: { readonly reason: string }): JSX.Element {
   const reasonId = useId();
   return (
@@ -588,6 +693,10 @@ function ActionCard({
   );
 }
 
+/**
+ * One job of a group: its name, which opens its settings, what it waits for,
+ * and its steps, edited as any card's are.
+ */
 function GroupJobColumn({
   job,
   context,
@@ -597,6 +706,8 @@ function GroupJobColumn({
 }): JSX.Element {
   const onSelectJob = job.editable ? context.onSelectJob : undefined;
   const selected = context.selectedKey === `job:${job.jobId}`;
+  // A job whose steps the Designer can't read shows them with nothing to
+  // open, add, move or remove.
   const columnContext: RenderContext = job.editable
     ? { ...context, nested: true }
     : {
@@ -619,13 +730,14 @@ function GroupJobColumn({
       <span className="flex w-full flex-col gap-0.5 px-1 pb-1">
         {onSelectJob ? (
           <ControlButton
-            presentation="capability-trigger"
-            appearance={{ layout: 'inline', selected }}
+            presentation="workflow-stack-card"
+            appearance={{ selected }}
             aria-current={selected ? 'true' : undefined}
             data-workflow-card={context.jobMarks.get(`job:${job.jobId}`)}
             data-testid="workflow-designer-group-job-settings"
             onClick={() => onSelectJob(job.jobId)}
           >
+            {/* Job names are authored: never recorded. */}
             <span
               className={`truncate text-xs font-medium fg-secondary ${REPLAY_BLOCK_CLASS}`}
             >
@@ -640,6 +752,7 @@ function GroupJobColumn({
           </span>
         )}
         {job.after.length > 0 ? (
+          // Whole, wrapping: nothing else opens to show the rest.
           <span
             className={`break-words text-xs fg-tertiary ${REPLAY_BLOCK_CLASS}`}
           >
@@ -673,6 +786,7 @@ function UnsupportedGroup({
 }): JSX.Element {
   const count = node.jobNames.length;
   const shown = node.layers.length > 0;
+  // A job it can't read needs YAML too, whatever sets the group apart.
   const broken =
     BROKEN.has(node.reason) ||
     node.layers.some((layer) => layer.some((job) => !job.editable));
@@ -715,6 +829,8 @@ function UnsupportedGroup({
           </span>
         ) : null}
         {shown ? (
+          // A layer's jobs can run once the layers above them have. Wide
+          // layers wrap rather than scroll, so no job sits out of view.
           <div className="flex w-full flex-col items-center pt-2">
             {node.layers.map((layer, index) => (
               <div
@@ -750,8 +866,10 @@ function UnsupportedGroup({
 const NO_CARD_LINES: ReadonlyMap<string, WorkflowDesignerCardLines> = new Map();
 
 interface RenderContext {
+  /** Cards inside a column fill it; top-level cards keep the stack's width. */
   readonly nested: boolean;
   readonly numbers: ReadonlyMap<string, number>;
+  /** Each group job's settings button, for the arrow keys and focus return. */
   readonly jobMarks: ReadonlyMap<string, string>;
   readonly selectedKey: string | null;
   readonly onSelectStep?: (jobId: string, stepIndex: number) => void;
@@ -760,12 +878,15 @@ interface RenderContext {
   readonly onEditInYaml?: () => void;
   readonly editing?: WorkflowDesignerEditing;
   readonly jobSteps: ReadonlyMap<string, number>;
+  /** The whole stack, to find the split a router card chooses between. */
   readonly root: readonly WorkflowDesignerNode[];
   readonly stepEntries: ReadonlyMap<string, WorkflowDesignerEntry>;
   readonly stepFilters: ReadonlyMap<string, WorkflowDesignerStepFilter>;
+  /** Each step card's detail and warning lines, by card key. */
   readonly cardLines: ReadonlyMap<string, WorkflowDesignerCardLines>;
 }
 
+/** A split's warning when its router has nothing to decide on yet. */
 export const PATHS_MISSING_INPUT =
   'Choose what the split decides on in its step.';
 
@@ -775,6 +896,7 @@ const ENTRY_NOUN: Readonly<Record<WorkflowDesignerEntry, string>> = {
   'new-task': 'a new task',
 };
 
+/** "Only from …" for a step limited to some entries. */
 function formatEntryNote(
   entries: readonly WorkflowDesignerEntry[],
 ): string | undefined {
@@ -784,6 +906,7 @@ function formatEntryNote(
   return `Only from ${ENTRY_NOUN[first]} or ${ENTRY_NOUN[second]}`;
 }
 
+/** Where a "+" after `node` inserts, or null when it offers none. */
 function insertionAfter(
   node: WorkflowDesignerNode,
 ): { readonly jobId: string; readonly index: number } | null {
@@ -820,6 +943,7 @@ function Columns({
           data-testid="workflow-designer-column"
         >
           <span className="w-full truncate px-1 pb-1 text-xs font-medium fg-secondary">
+            {/* Job names are authored: never recorded. */}
             <span className={REPLAY_BLOCK_CLASS}>{column.label}</span>
           </span>
           <StackNodes
@@ -836,7 +960,7 @@ function Columns({
         {icon}
         {heading}
       </span>
-      <div className="max-w-full overflow-x-auto focus-rings-inset">
+      <div className="max-w-full overflow-x-auto">
         {columns.length > COLLAPSE_GROUP_AFTER ? (
           <Disclosure
             dataTestId="workflow-designer-group"
@@ -846,6 +970,9 @@ function Columns({
                 {columns.map((column) => column.label).join(', ')}
               </span>
             }
+            // A selected card's group stays open, so its card stays mounted
+            // and focus can return to it when the panel closes. Collapsing
+            // that group closes the panel too, leaving focus on the toggle.
             open={open || containsSelected}
             onOpenChange={(next) => {
               setOpen(next);
@@ -920,6 +1047,7 @@ function StackNodes({
   );
 }
 
+/** The step card at `jobId`'s `stepIndex`, wherever the stack draws it. */
 function findStepCard(
   nodes: readonly WorkflowDesignerNode[],
   key: string,
@@ -940,14 +1068,22 @@ function findStepCard(
   return null;
 }
 
+/** What a step card shows, for the details panel's header (CAN-7836). */
 export interface WorkflowDesignerStepHeader {
   readonly number: number;
   readonly task: string;
+  /** Authored: never recorded. */
   readonly title: string;
   readonly icon: ReactNode;
+  /** The card's own More menu, empty for a read-only workflow. */
   readonly menuItems: readonly DetailMoreMenuItem[];
 }
 
+/**
+ * The selected step card's number, task, title, icon and menu, exactly as
+ * the stack draws them, so the panel names the step the way its card does.
+ * Null when the stack doesn't draw that step.
+ */
 export function workflowDesignerStepHeader(
   stack: { readonly nodes: readonly WorkflowDesignerNode[] },
   jobId: string,
@@ -977,6 +1113,10 @@ export function workflowDesignerStepHeader(
   };
 }
 
+/**
+ * A step card's More menu: job settings from a job's first card, moving it
+ * within its job, and removing it (or its split). Null without editing.
+ */
 function stepMenuItems(
   node: WorkflowDesignerStepCard,
   context: Pick<RenderContext, 'editing' | 'onSelectJob' | 'jobSteps' | 'root'>,
@@ -985,6 +1125,7 @@ function stepMenuItems(
   if (!editing) return null;
   const count = context.jobSteps.get(node.jobId) ?? 0;
   const items: DetailMoreMenuItem[] = [];
+  // Every job's settings open from its first card, in any layout.
   const onSelectJob = context.onSelectJob;
   if (node.stepIndex === 0 && onSelectJob)
     items.push({
@@ -1047,6 +1188,8 @@ function StackNode({
       );
       const number = context.numbers.get(node.key) ?? 0;
       const lines = context.cardLines.get(node.key);
+      // A step with a Setup layout names its fields; one without keeps its
+      // action ref.
       const detail = lines?.detail;
       const card = (
         <StackCard
@@ -1122,6 +1265,7 @@ function StackNode({
   }
 }
 
+/** The split that a router card in `jobId` chooses between. */
 function splitOf(
   jobId: string,
   nodes: readonly WorkflowDesignerNode[],
@@ -1137,6 +1281,7 @@ function splitOf(
   return undefined;
 }
 
+/** What deleting `paths` removes, counted: "2 paths with 3 steps". */
 function deletedCount(paths: readonly WorkflowDesignerPath[]): string {
   const steps = paths.reduce(
     (total, path) =>
@@ -1149,6 +1294,11 @@ function deletedCount(paths: readonly WorkflowDesignerPath[]): string {
   return `${pathCount} with ${String(steps)} ${steps === 1 ? 'step' : 'steps'}`;
 }
 
+/**
+ * The router card's "Remove split" choices, in place of Remove step: delete
+ * every path, or keep one path's steps. Each says what it deletes, and names
+ * paths by number, as cards are, so the menu never carries an authored label.
+ */
 function removeSplitItems(
   jobId: string,
   context: Pick<RenderContext, 'editing' | 'root'>,
@@ -1165,18 +1315,24 @@ function removeSplitItems(
       destructive: true,
       onSelect: () => editing.onRemoveSplit(jobId),
     },
-    ...split.paths.map((path, index): DetailMoreMenuItem => ({
-      id: `remove-split-keep-${String(index)}`,
-      label: `Keep path ${String(index + 1)}, delete the split and ${deletedCount(
-        split.paths.filter((other) => other !== path),
-      )}`,
-      icon: <SplitIcon size="sm" aria-hidden="true" />,
-      testId: 'workflow-designer-remove-split-keep',
-      onSelect: () => editing.onRemoveSplit(jobId, path.jobId),
-    })),
+    ...split.paths.map(
+      (path, index): DetailMoreMenuItem => ({
+        id: `remove-split-keep-${String(index)}`,
+        label: `Keep path ${String(index + 1)}, delete the split and ${deletedCount(
+          split.paths.filter((other) => other !== path),
+        )}`,
+        icon: <SplitIcon size="sm" aria-hidden="true" />,
+        testId: 'workflow-designer-remove-split-keep',
+        onSelect: () => editing.onRemoveSplit(jobId, path.jobId),
+      }),
+    ),
   ];
 }
 
+/**
+ * A split's paths side by side: each with its label, its own steps and
+ * "+", and "Add path" after the last one. Nothing follows a split.
+ */
 function PathsGroup({
   node,
   context,
@@ -1204,7 +1360,7 @@ function PathsGroup({
           {PATHS_MISSING_INPUT}
         </span>
       ) : null}
-      <div className="flex max-w-full items-start gap-4 overflow-x-auto focus-rings-inset">
+      <div className="flex max-w-full items-start gap-4 overflow-x-auto">
         {node.paths.map((path, index) => (
           <div
             key={path.key}
@@ -1213,6 +1369,7 @@ function PathsGroup({
           >
             <span className="flex w-full items-center gap-1 px-1 pb-1">
               <span className="min-w-0 flex-1 truncate text-xs font-medium fg-secondary">
+                {/* Path labels are authored: never recorded. */}
                 <span className={REPLAY_BLOCK_CLASS}>{path.label}</span>
               </span>
               {editing && canRemove ? (
@@ -1260,6 +1417,7 @@ function PathsGroup({
   );
 }
 
+/** Why the host refused the last edit; shared by Tree and List. */
 export function WorkflowDesignerNotice({
   notice,
 }: {
@@ -1273,11 +1431,19 @@ export function WorkflowDesignerNotice({
       dismissTestId="workflow-designer-notice-dismiss"
       data-testid="workflow-designer-notice"
     >
+      {/* It can quote a step's authored name. */}
       <span className={REPLAY_BLOCK_CLASS}>{notice.message}</span>
     </Notice>
   );
 }
 
+/**
+ * The workflow designer's vertical stack (CAN-4224): numbered step cards,
+ * "Run at the same time" groups, and read-only groups for shapes it can't
+ * show, and a split's paths side by side. Selection opens the host's details
+ * panel. With `editing`, "+" buttons add steps, each card's More menu moves
+ * or removes it, and a split's paths can be added and removed.
+ */
 export function WorkflowDesigner({
   stack,
   selection,
@@ -1298,16 +1464,23 @@ export function WorkflowDesigner({
   const jobMarks = useMemo(() => numberGroupJobs(stack.nodes), [stack.nodes]);
   const jobSteps = useMemo(() => countJobSteps(stack.nodes), [stack.nodes]);
 
+  // When the panel closes from outside the stack, focus returns to the card
+  // it was editing.
   useEffect(() => {
     const previous = lastSelectedKey.current;
     lastSelectedKey.current = selectedKey;
     if (selectedKey !== null || previous === null) return;
+    // Only return focus a closing panel lost: when it is already on a card,
+    // or outside the stack such as the view switcher, leave it there. A
+    // card's menu button that opened Job settings isn't a card the arrow
+    // keys reach, so focus moves on from it.
     const active = document.activeElement;
     const onMenu =
       active !== null &&
       containerRef.current?.contains(active) === true &&
       active.matches(CARD_MENU_SELECTOR);
     if (active !== null && active !== document.body && !onMenu) return;
+    // A job's settings return to its name in a group, else its first card.
     const number =
       numbers.get(previous) ??
       (previous.startsWith('job:')
@@ -1324,6 +1497,7 @@ export function WorkflowDesigner({
               CARD_SELECTOR,
             ) ?? [],
           ).find((element) => element.dataset['workflowCard'] === mark);
+    // If the card is gone (its job was removed), keep focus in the stack.
     (card ?? containerRef.current)?.focus();
   }, [selectedKey, numbers, jobMarks]);
 
@@ -1334,6 +1508,8 @@ export function WorkflowDesigner({
     if (previousRequest.current === focusRequest) return;
     previousRequest.current = focusRequest;
     if (!focusRequest) return;
+    // Marks, not authored keys, identify cards in the DOM. Disabled cards
+    // cannot receive a return-focus request, just as in arrow navigation.
     const cards = Array.from(
       containerRef.current?.querySelectorAll<HTMLElement>(CARD_SELECTOR) ?? [],
     ).filter(
@@ -1352,6 +1528,8 @@ export function WorkflowDesigner({
     let target = cardFor(focusRequest.key);
     if (!target && focusRequest.jobId !== undefined) {
       const jobId = focusRequest.jobId;
+      // Only a group header precedes the step fallback. An empty job card
+      // is a valid origin, but is not a substitute for a removed step.
       const jobKey = `job:${jobId}`;
       target = jobMarks.has(jobKey) ? cardFor(jobKey) : undefined;
       if (!target) {
@@ -1371,6 +1549,7 @@ export function WorkflowDesigner({
     (target ?? containerRef.current)?.focus();
   }, [focusRequest, numbers, jobMarks]);
 
+  // The same for the trigger's panel, which the host opens and closes.
   const triggerSelected = trigger?.selected ?? false;
   const triggerWasSelected = useRef(triggerSelected);
   useEffect(() => {
@@ -1386,6 +1565,8 @@ export function WorkflowDesigner({
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLDivElement>): void => {
+      // A picker or menu portaled from a card handled this key already;
+      // React still bubbles it here through the portal.
       if (event.defaultPrevented) return;
       if (event.key === 'Escape' && trigger?.selected === true) {
         event.preventDefault();
@@ -1398,6 +1579,7 @@ export function WorkflowDesigner({
         return;
       }
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      // A card with nothing to open can't take focus, so it isn't a stop.
       const cards = Array.from(
         containerRef.current?.querySelectorAll<HTMLElement>(CARD_SELECTOR) ??
           [],
@@ -1446,6 +1628,8 @@ export function WorkflowDesigner({
     ...(editing ? { editing } : {}),
   };
 
+  // One container for an empty stack too, so the trigger card keeps its
+  // keyboard handling and focus return on a new workflow.
   return (
     <div
       ref={containerRef}

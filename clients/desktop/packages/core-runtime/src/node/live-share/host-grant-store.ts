@@ -17,11 +17,31 @@ import {
 import { LIVE_SHARE_HOST_MAX_VIEWERS } from '@canopy/protocol/live-share';
 import { CanopyOperationError } from '../../runtime/errors';
 
+/**
+ * The host's own list of the live shares it serves (CAN-10120, D3): the
+ * core-owned `live_share_host_grants` namespace, one JSON file under the
+ * data root, written only by this store and serialized in process.
+ *
+ * A viewer is admitted only when a share on this list names its grant.
+ * The first account the relay attests for a grant is pinned to it, so a
+ * grant that later arrives under another account is refused even if the
+ * relay would route it (defense in depth; the web binds a grant to one
+ * account). Removing a viewer drops its pin. A damaged or newer file fails
+ * closed: nothing is admitted and nothing is overwritten.
+ *
+ * Ending a share because its entry was archived or deleted (CAN-10455)
+ * removes it and records the web delete it is owed in the same serialized
+ * step, the owed delete first, in a file of its own so an earlier build
+ * still reads the grants file. The delete outlives a failed web call and a
+ * restart.
+ */
+
 export const LIVE_SHARE_HOST_GRANTS_FILE = join(
   'live-share',
   'host-grants.json',
 );
 
+/** Ended shares still owed a web delete (CAN-10455), beside the grants. */
 export const LIVE_SHARE_HOST_ENDED_SHARES_FILE = join(
   'live-share',
   'ended-shares.json',
@@ -34,11 +54,13 @@ export interface LiveShareHostGrantStoreIo {
   write(this: void, path: string, contents: string): Promise<void>;
 }
 
+/** Reads, and atomic 0600 writes, for the live-share host's JSON files. */
 export const liveShareFileIo: LiveShareHostGrantStoreIo = {
   read: async (path) => {
     try {
       return await readFile(path, 'utf8');
     } catch (error) {
+      // Structural: a Node error from another realm is no `Error` instance.
       if (
         typeof error === 'object' &&
         error !== null &&
@@ -95,10 +117,17 @@ export interface LiveShareHostGrantStore {
   list(): Promise<readonly LiveShareHostShare[]>;
   putShare(params: LiveShareHostSharePutParams): Promise<LiveShareHostShare>;
   removeShare(shareId: string): Promise<boolean>;
+  /**
+   * Ends the entry's share, or every share of the project when `entryId` is
+   * absent, whoever's they are, and records each as owed a web delete.
+   * Returns the shares ended.
+   */
   endShare(
     params: LiveShareHostShareEndParams,
   ): Promise<readonly LiveShareHostShare[]>;
+  /** Ended shares still owed a web delete, oldest first. */
   endedShares(): Promise<readonly LiveShareHostEndedShare[]>;
+  /** The web delete is done (or not needed): forget the ended share. */
   settleEndedShare(shareId: string): Promise<boolean>;
   putViewer(
     shareId: string,
@@ -106,7 +135,12 @@ export interface LiveShareHostGrantStore {
     label?: string,
   ): Promise<LiveShareHostShare>;
   removeViewer(shareId: string, viewerId: string): Promise<boolean>;
+  /** The scope a viewer may watch, or a `notAdmitted` refusal. */
   admit(viewer: LiveShareViewerIdentity): Promise<LiveShareHostScope>;
+  /**
+   * The grants on this entry's share now, with the email the owner entered
+   * for each (CAN-10119); empty when the entry isn't shared.
+   */
   viewers(
     projectId: string,
     entryId: string,
@@ -117,6 +151,7 @@ export function createLiveShareHostGrantStore(options: {
   readonly dataRoot: string;
   readonly now?: () => Date;
   readonly io?: LiveShareHostGrantStoreIo;
+  /** Bounded diagnostics: counts only, never ids. */
   readonly log?: (message: string, details?: unknown) => void;
 }): LiveShareHostGrantStore {
   const path = join(options.dataRoot, LIVE_SHARE_HOST_GRANTS_FILE);
@@ -124,6 +159,10 @@ export function createLiveShareHostGrantStore(options: {
   const io = options.io ?? liveShareFileIo;
   const now = options.now ?? ((): Date => new Date());
   let tail: Promise<unknown> = Promise.resolve();
+  /**
+   * The file as last read or written. This store is the file's only writer,
+   * so admission, which runs on every viewer read, needs no disk read.
+   */
   let cached: HostGrantsFile | null = null;
 
   const serialized = <T>(task: () => Promise<T>): Promise<T> => {
@@ -157,6 +196,7 @@ export function createLiveShareHostGrantStore(options: {
     try {
       await io.write(path, `${JSON.stringify(file, null, 2)}\n`);
     } catch {
+      // What is on disk is unknown now: read it again next time.
       cached = null;
       throw storeUnavailable();
     }
@@ -201,6 +241,12 @@ export function createLiveShareHostGrantStore(options: {
     endedCached = endedShares;
   };
 
+  /**
+   * Records the web deletes these ended shares owe, before the grants write
+   * (a failure after it leaves the share listed and owed, and the end is
+   * tried again). Revocation wins: an owed list that can't be read or
+   * written is left alone, logged, and the end goes ahead without it.
+   */
   const recordOwed = async (
     ended: readonly LiveShareHostShare[],
   ): Promise<void> => {
@@ -218,15 +264,17 @@ export function createLiveShareHostGrantStore(options: {
     const endedAt = now().toISOString();
     const owed = [
       ...previous.filter((entry) => !endedIds.has(entry.shareId)),
-      ...ended.map((share): LiveShareHostEndedShare => ({
-        shareId: share.shareId,
-        projectId: share.projectId,
-        entryId: share.entryId,
-        ...(share.ownerAccountId !== undefined && {
-          ownerAccountId: share.ownerAccountId,
+      ...ended.map(
+        (share): LiveShareHostEndedShare => ({
+          shareId: share.shareId,
+          projectId: share.projectId,
+          entryId: share.entryId,
+          ...(share.ownerAccountId !== undefined && {
+            ownerAccountId: share.ownerAccountId,
+          }),
+          endedAt,
         }),
-        endedAt,
-      })),
+      ),
     ];
     const evicted = owed.length - LIVE_SHARE_HOST_MAX_ENDED_SHARES;
     if (evicted > 0)
@@ -244,6 +292,12 @@ export function createLiveShareHostGrantStore(options: {
     }
   };
 
+  /**
+   * Writes that can take access away (a removal, or a share replacing
+   * another), queued or in progress. While any is, admission waits its turn
+   * instead of reading the cache, so a revoke holds from the moment it's
+   * asked for.
+   */
   let revoking = 0;
   const revocation = <T>(write: () => Promise<T>): Promise<T> => {
     revoking += 1;
@@ -298,6 +352,9 @@ export function createLiveShareHostGrantStore(options: {
               value: updated,
             };
           }
+          // A new share for the entry (the old one ended on the web): its
+          // grants and pins go with it, as do those of any share this one
+          // replaces under the same id.
           const dropped = new Set(
             file.shares
               .filter(
@@ -483,6 +540,9 @@ export function createLiveShareHostGrantStore(options: {
         );
       }),
     admit: (viewer) => {
+      // A viewer already pinned is decided from the state last written,
+      // without waiting behind writes: admission runs on every viewer read.
+      // Anything else (a first pin, a refusal) waits its turn.
       const known =
         cached === null || revoking > 0 ? null : pinnedScope(cached, viewer);
       if (known !== null) return Promise.resolve(known);
@@ -519,6 +579,7 @@ function shareScope(share: LiveShareHostShare): LiveShareHostScope {
   };
 }
 
+/** The scope of a grant already pinned to this account, or null. */
 function pinnedScope(
   file: HostGrantsFile,
   viewer: LiveShareViewerIdentity,

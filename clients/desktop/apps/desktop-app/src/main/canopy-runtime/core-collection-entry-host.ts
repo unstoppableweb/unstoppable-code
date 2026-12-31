@@ -57,8 +57,14 @@ import type {
 import { loadCanopyCloudAccount } from '../lib/canopy-cloud-account-store';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
+/** The collection store calls the host makes; tests inject fakes. */
 export interface DesktopCollectionEntryStore {
+  /**
+   * Null when the store has no such collection; throws when it can't read
+   * one, or once `signal` aborts before a hosted read or receipt refresh.
+   */
   read(id: string, signal?: AbortSignal): Promise<CollectionConfig | null>;
+  /** The store's local management read, as its own delete makes it. */
   readLocal(id: string): Promise<CollectionConfig | null>;
   save(
     input: Partial<CollectionConfig> & { name: string },
@@ -68,7 +74,9 @@ export interface DesktopCollectionEntryStore {
     id: string,
     guard: Pick<CollectionSaveGuard, 'expectedRevision'>,
   ): Promise<void>;
+  /** The store's own refusal of a save or delete, if `error` is one. */
   refusalOf(error: unknown): 'conflict' | 'not_found' | null;
+  /** Whether a config can be read, and its bytes hash when it can't. */
   storedBytesState(id: string): Promise<CollectionStoredBytesState>;
   deleteCorrupt(
     id: string,
@@ -76,18 +84,27 @@ export interface DesktopCollectionEntryStore {
   ): Promise<
     'deleted' | 'missing' | 'readable' | 'unreadable' | 'changed' | 'refused'
   >;
+  /** The subject analysis core-daemon runs (CAN-4170 PR 4a, CAN-9911). */
   analyze(
     input: SubjectPackageAnalysisInput,
   ): Promise<PipelinePackageAnalysisSummary>;
   cancelAnalysis(analysisId: string): Promise<void>;
+  /** Whether the package service still holds the analysis (CAN-4170 PR 4c). */
   analysisLive(analysisId: string): Promise<boolean>;
+  /** The signed-in account's id from the local account store; no network. */
   signedInAccountId(): Promise<string | null>;
+  /** The one cloud account a commit checks the capability with and uploads under. */
   commitAccount(): Promise<CanopyCloudCredentialContext>;
   commit(
     request: { analysisId: string; selectedOptionalResourceIds: string[] },
     account: CanopyCloudCredentialContext,
     stillInTime: () => void,
   ): Promise<{ package: PipelinePackageRef; uploadId: string }>;
+  /**
+   * A shared collection's hash, package and probed requirements (PR 4b-1):
+   * a scoped share as the import readiness channel reads it, a public one
+   * from its public snapshot through the same requirement probes.
+   */
   importReadiness(
     remoteId: string,
     fromPublicShare: boolean,
@@ -102,11 +119,13 @@ export interface DesktopCollectionEntryStore {
       }
     >;
   }>;
+  /** A shared collection's live content hash and package digest (PR 4d). */
   liveShare(
     remoteId: string,
     fromPublicShare: boolean,
     signal: AbortSignal,
   ): Promise<{ contentHash: string; digest: string | null }>;
+  /** The import channel's install, under core's guard (PR 4d). */
   install(
     request: InstallCollectionCapabilityPackageRequest,
     guard: CollectionInstallGuard,
@@ -115,10 +134,25 @@ export interface DesktopCollectionEntryStore {
 
 const COLLECTIONS_CAPABILITY = 'collections-crud-v1';
 
+/**
+ * A share is another account's input with no byte cap on its read, so the
+ * answer is bounded instead: by the renderer relay's reply cap
+ * (RENDERER_RELAY_LIMITS.maxReplyBytes), past which it is refused as too large.
+ */
 const READINESS_MAX_ANSWER_BYTES = 1024 * 1024;
 
+/**
+ * How long before the request's deadline a readiness read's daemon MCP reads
+ * stop (CAN-10589), so a stalled read leaves its rows unknown and the rest of
+ * the answer still arrives. 3 s: the probes and the reply after that are
+ * in-process.
+ */
 const READINESS_MCP_READ_MARGIN_MS = 3_000;
 
+/**
+ * Aborts with `signal` or {@link READINESS_MCP_READ_MARGIN_MS} before
+ * `deadlineAt`; without a deadline, with `signal` alone.
+ */
 function readinessMcpDeadline(
   signal: AbortSignal,
   deadlineAt: number | undefined,
@@ -145,6 +179,7 @@ function stillWanted(signal: AbortSignal): void {
   if (signal.aborted) throw new Error('The readiness read was cancelled.');
 }
 
+/** A share whose answer can't fit, refused before any probe runs. */
 class ReadinessTooLargeError extends Error {
   constructor() {
     super("The shared collection's requirements are too large to answer.");
@@ -153,10 +188,15 @@ class ReadinessTooLargeError extends Error {
 
 const ESCAPE_CHUNK = 64 * 1024;
 
+/**
+ * The UTF-8 bytes JSON.stringify writes for a string, without its quotes,
+ * counted a chunk at a time; it stops once past `budget`.
+ */
 function escapedBytes(text: string, budget: number): number {
   let bytes = 0;
-  for (let start = 0; start < text.length && bytes <= budget;) {
+  for (let start = 0; start < text.length && bytes <= budget; ) {
     let end = Math.min(start + ESCAPE_CHUNK, text.length);
+    // Keep a surrogate pair in one chunk.
     const last = text.charCodeAt(end - 1);
     const next = text.charCodeAt(end);
     if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff)
@@ -167,6 +207,11 @@ function escapedBytes(text: string, budget: number): number {
   return bytes;
 }
 
+/**
+ * Refuses a share before any probe when its answer must pass the cap. Each
+ * requirement is projected as `missing`, no longer than any status it can get,
+ * and the running total stops at the cap, so no oversize string is built.
+ */
 function answerable(
   remoteId: string,
   share: {
@@ -179,6 +224,7 @@ function answerable(
   },
 ): void {
   const pkg = share.package;
+  // Less the comma the first requirement doesn't take.
   let bytes =
     Buffer.byteLength(
       JSON.stringify({
@@ -192,12 +238,14 @@ function answerable(
       }),
     ) - 1;
   for (const requirement of pkg?.environmentRequirements ?? []) {
+    // A row that can't fit is refused without serializing it.
     let fields = bytes;
     for (const text of [
       requirement.id,
       requirement.displayName,
       requirement.setupHint,
     ]) {
+      // UTF-16 length is a lower bound on the escaped bytes.
       if (fields + text.length > READINESS_MAX_ANSWER_BYTES)
         throw new ReadinessTooLargeError();
       fields += escapedBytes(text, READINESS_MAX_ANSWER_BYTES - fields);
@@ -219,17 +267,28 @@ function answerable(
   }
 }
 
+/**
+ * The requirement probe for one readiness read: none once the read is
+ * cancelled. `evaluatePipelinePackageRequirements` runs it once per kind and
+ * name, at most 8 at a time, over one device MCP index read (CAN-10589).
+ */
 function cancellableProbe(
   probe: typeof probePipelinePackageRequirement,
   signal: AbortSignal,
 ): PipelinePackageRequirementProbe {
   return async (requirement, batch) => {
+    // PATH probes are synchronous; yield so a cancel can land between them.
     await setImmediate();
     stillWanted(signal);
     return probe(requirement, batch);
   };
 }
 
+/**
+ * CAN-4170 PR 4c: the answer to each way a commit's upload fails; a null
+ * answer is internal. A dependency review means the analysis's files changed;
+ * a missing one, that it expired or was dropped.
+ */
 const COMMIT_FAILURES: Record<
   ShareFailureKind | 'blocked' | 'missing',
   CollectionEntryCommitRefusal | null
@@ -246,17 +305,20 @@ const COMMIT_FAILURES: Record<
   unknown: null,
 };
 
+/** A failed capability check, before any share was read. */
 class ReadinessCapabilityError extends Error {
   constructor(readonly failure: unknown) {
     super('The collections capability check failed.');
   }
 }
 
+/** CAN-4170 PR 4b-1: the answer to a readiness read that failed; null is internal. */
 async function readinessFailure(
   error: unknown,
 ): Promise<CollectionImportReadinessRefusal | null> {
   if (error instanceof ReadinessTooLargeError) return 'answerTooLarge';
   if (error instanceof ReadinessCapabilityError) {
+    // No share was read, so a 404 here can't mean the share is missing.
     const refusal = await readinessFailure(error.failure);
     return refusal === 'remoteNotFound' ? 'remoteUnavailable' : refusal;
   }
@@ -269,6 +331,7 @@ async function readinessFailure(
     import('../canopy-cloud/config'),
     import('../lib/resource-context-error'),
   ]);
+  // No cloud configured, or a local-only build: the share can't be read.
   if (
     isResourceContextRefusal(error) ||
     error instanceof CanopyCloudConfigError
@@ -306,6 +369,7 @@ async function commitFailure(
   return shareFailureFromError(error, 'prepare', { writeSent: true }).kind;
 }
 
+/** CAN-4170 PR 4d: the answer to an install that failed; null is internal. */
 async function installFailure(
   error: unknown,
 ): Promise<CollectionEntryInstallRefusal | 'targetRevision' | null> {
@@ -318,6 +382,7 @@ async function installFailure(
     import('../skills/skill-package-install'),
     import('../canopy-cloud/client'),
   ]);
+  // The share moved between the live read and the package or blob download.
   if (
     error instanceof CanopyCloudClientError &&
     error.serverCode === 'pipeline_share_changed'
@@ -329,23 +394,31 @@ async function installFailure(
     if (error.reason === 'targetMissing') return 'entryNotFound';
     return 'targetRevision';
   }
+  // A manifest or blob the package cache couldn't verify.
   if (error instanceof PipelinePackageInvalidError) return 'packageInvalid';
   if (error instanceof EntryTooLargeError) return 'answerTooLarge';
   if (error instanceof MaterializationCheckTimeoutError) return 'checkTimedOut';
+  // shortcut: matched by message (the install wraps a failed rollback in a
+  // plain error); give it a code if the message changes.
   const message = error instanceof Error ? error.message : '';
   if (message.includes('; rollback was incomplete: '))
     return 'installRollbackIncomplete';
+  // shortcut: matched by the store's messages when re-authorizing a new
+  // collection finds the share changed; upgrade to a typed error when the
+  // store's owners add one.
   if (
     message === 'The shared collection changed. Open the link again.' ||
     message === 'The shared collection changed. Open it again.'
   )
     return 'remoteVersionConflict';
+  // shortcut: matched by message; give folderTakenError a code if it changes
   if (message.startsWith("Couldn't reserve the folder name "))
     return 'folderTaken';
   const remote = await readinessFailure(error);
   return remote === 'answerTooLarge' ? null : remote;
 }
 
+/** The install answer's parts, in the contract's shape. */
 function installParts(
   result: Pick<
     InstallCollectionCapabilityPackageResult,
@@ -374,6 +447,7 @@ function installParts(
 
 type RevisedCollection = CollectionConfig & { revision: string };
 
+/** A replace's prepared entry failed the caller's `fits`, before any write. */
 class EntryTooLargeError extends Error {}
 
 const isRevised = (
@@ -451,11 +525,15 @@ const defaultStore: DesktopCollectionEntryStore = {
     const mcpDeadline = readinessMcpDeadline(signal, deadlineAt);
     try {
       const service = await import('../pipelines/pipeline-package-service');
+      // The shared MCP status read evicts a token bound to an upstream other
+      // than the local server's, as every status read does; a share names only
+      // which local server is read.
       const probe = cancellableProbe(
         service.probePipelinePackageRequirement,
         signal,
       );
       if (!fromPublicShare) {
+        // The import readiness channel's own capability check and read.
         const [client, context, handlers, server] = await Promise.all([
           import('../canopy-cloud/client'),
           import('../lib/resource-context'),
@@ -467,6 +545,7 @@ const defaultStore: DesktopCollectionEntryStore = {
           ? await context.resourceContextSnapshot()
           : undefined;
         try {
+          // Explicit credentials, so live discovery saves nothing to the account.
           await client.assertCanopyCloudCapability(
             COLLECTIONS_CAPABILITY,
             await client.resolveCanopyCloudCredentialContext(),
@@ -487,6 +566,8 @@ const defaultStore: DesktopCollectionEntryStore = {
             probeRequirement: probe,
             mcpReadSignal: mcpDeadline.signal,
           });
+        // The probes awaited after the share read; the account or the
+        // selected context may have moved.
         await context.assertResourceAccountSnapshot(account);
         if (selection !== undefined)
           await context.assertResourceContextSnapshot(selection);
@@ -502,6 +583,7 @@ const defaultStore: DesktopCollectionEntryStore = {
           import('../lib/resource-context'),
         ],
       );
+      // The probes read the signed-in account's MCP connections.
       const account = await context.resourceAccountSnapshot();
       const selection = context.resourceContextEnabled()
         ? await context.resourceContextSnapshot()
@@ -561,6 +643,7 @@ const defaultStore: DesktopCollectionEntryStore = {
   },
 };
 
+/** The analyzer's summary as the contract answers it (CAN-4170 PR 4a). */
 function analysisOf(
   summary: PipelinePackageAnalysisSummary,
 ): CatalogCollectionAnalysis {
@@ -571,11 +654,13 @@ function analysisOf(
       code: blocker.code,
       subject: blocker.subject ?? null,
       message: blocker.message,
+      // Only a dismissal the dismissal store can save is offered back.
       ...(blocker.dismissal &&
       isDismissibleInvocationToken(blocker.dismissal.token)
         ? { dismissal: blocker.dismissal }
         : {}),
     })),
+    // A subject analysis answers its manifest; a built package, its summary.
     resources: summary.package
       ? summary.package.resources.map((resource) => ({
           resourceId: resource.id,
@@ -611,9 +696,11 @@ function analysisOf(
   };
 }
 
+/** `core.catalog.entry.*` over Electron main's collection store (CAN-4170 PR 3b). */
 export function createDesktopCollectionEntryHost(
   store: DesktopCollectionEntryStore = defaultStore,
 ): CoreCollectionEntryHost {
+  // The store always sets a revision; a config without one can't be compared.
   const readRevised = async (
     id: string,
     local: boolean,
@@ -630,6 +717,7 @@ export function createDesktopCollectionEntryHost(
     if (collection === null) return null;
     return isRevised(collection) ? collection : 'unreadable';
   };
+  // One whose projection the contract refuses can't be answered or replaced.
   const read = async (
     id: string,
     signal?: AbortSignal,
@@ -745,6 +833,9 @@ export function createDesktopCollectionEntryHost(
         }),
       );
     },
+    // Best effort: it runs only on failure paths, so a daemon refusal must not
+    // replace the cancellation or validation error the caller is about to
+    // return; the daemon expires an undropped analysis on its own.
     dropAnalysis: async (analysisId) => {
       try {
         await store.cancelAnalysis(analysisId);
@@ -759,13 +850,20 @@ export function createDesktopCollectionEntryHost(
       accountId,
       signal,
     }): Promise<CollectionEntryCommit> {
+      // Before any cloud call: an analysis the service dropped or expired, or
+      // one made with no account signed in (Nick's N2).
       if (accountId === null || !(await store.analysisLive(analysisId)))
         return { status: 'refused', refusal: 'analysisNotFound' };
+      // Nick's N2: another account signed in is refused from the local
+      // store, before its capability is read.
       if ((await store.signedInAccountId()) !== accountId)
         return { status: 'refused', refusal: 'analysisNotFound' };
+      // Cancelled meanwhile: no capability read.
       if (signal.aborted) throw new Error('The commit was cancelled.');
       try {
         const account = await store.commitAccount();
+        // An account switched since the local read, or during the capability
+        // read, is never uploaded under.
         if (
           account.account?.id !== accountId ||
           (await store.signedInAccountId()) !== accountId
@@ -781,6 +879,8 @@ export function createDesktopCollectionEntryHost(
         return { status: 'committed', ...committed };
       } catch (error) {
         if (signal.aborted) throw error;
+        // The account switched while its capability was read or the upload
+        // ran: the analysis isn't this account's, whatever the cloud said.
         if ((await store.signedInAccountId()) !== accountId)
           return { status: 'refused', refusal: 'analysisNotFound' };
         const refusal = COMMIT_FAILURES[await commitFailure(error)];
@@ -840,6 +940,8 @@ export function createDesktopCollectionEntryHost(
       };
       try {
         stillWanted();
+        // A share that moved since its readiness read is refused before its
+        // package is read.
         const live = await store.liveShare(
           request.remoteId,
           request.fromPublicShare,
@@ -895,6 +997,7 @@ export function createDesktopCollectionEntryHost(
                 throw new CollectionInstallConflictError('share');
               }
             },
+            // The readiness read's probes, over what the MCP match leaves.
             unmetOtherRequirements: async (requirements) => {
               const service =
                 await import('../pipelines/pipeline-package-service');
@@ -924,10 +1027,14 @@ export function createDesktopCollectionEntryHost(
         };
       } catch (error) {
         if (signal.aborted) {
+          // A cancel must not hide a rollback that left changes behind.
           if ((await installFailure(error)) === 'installRollbackIncomplete')
             return { status: 'refused', refusal: 'installRollbackIncomplete' };
           throw error;
         }
+        // A share edit can drop its package link and leave the share readable;
+        // the package or blob read then answers 404. A share that's gone stays
+        // remoteNotFound.
         const { CanopyCloudClientError } =
           await import('../canopy-cloud/client');
         if (error instanceof CanopyCloudClientError && error.status === 404) {
@@ -946,6 +1053,8 @@ export function createDesktopCollectionEntryHost(
               : await installFailure(error);
         if (refusal === null) throw error;
         if (refusal !== 'targetRevision') return { status: 'refused', refusal };
+        // The target moved between core's read and the install's. A cancel
+        // during the mapping above reads nothing more.
         if (signal.aborted) throw error;
         const latest = 'id' in target ? await read(target.id, signal) : null;
         if (latest === null)
@@ -991,6 +1100,7 @@ export function createDesktopCollectionEntryHost(
       if (state.status === 'unreadable') return { status: 'unreadable' };
       if (state.status === 'corrupt')
         return { status: 'corrupt', storedBytesHash: state.storedBytesHash };
+      // Repaired between the two reads: answer its revision once it reads.
       const repaired = await readRevised(id, true);
       if (repaired === null) return { status: 'missing' };
       return repaired === 'unreadable'

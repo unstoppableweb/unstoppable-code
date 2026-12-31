@@ -35,13 +35,23 @@ export interface MinimalLayoutPlan {
 }
 export interface MinimalAuxiliaryLayoutSource {
   readonly layout: SerializablePanelLayoutFile;
+  /** The popped-out group occupied a lower row in the Advanced layout. */
   readonly sourceWasBottom?: boolean;
 }
 export interface MinimalLayoutSidePanelOptions {
+  /**
+   * Leads the Side Panel with Activity and File explorer (the default). Early
+   * access passes `false`: nothing is added, so a new Side Panel starts empty
+   * and lists what can be opened there, and a closed Activity or File
+   * explorer stays closed. Tabs a user's layout already holds are never
+   * removed; only a fresh `initial` plan drops the app default's own
+   * Activity and File explorer.
+   */
   readonly seedSidePanels?: boolean;
 }
 
 export interface MinimalLayoutPlanOptions extends MinimalLayoutSidePanelOptions {
+  /** Fresh Minimal workspaces begin with both optional regions hidden. */
   readonly initial?: boolean;
 }
 
@@ -81,6 +91,8 @@ function destination(
 ): MinimalDestination {
   if (panel.kind === 'chat') return 'chat';
   if (panel.kind === 'terminal') return 'bottom';
+  // Subagents is an unbound navigation/list panel, so it stays in the Side
+  // Panel like File Explorer and Activity, even if it came from a bottom row.
   if (
     panel.kind === 'activity-section' ||
     panel.kind === 'file-explorer' ||
@@ -88,6 +100,9 @@ function destination(
   ) {
     return 'side';
   }
+  // Run and subagent-chat panels are content like files: they follow the file
+  // destination (Side Panel, or Bottom Drawer when already in the bottom row)
+  // and never land in the fixed Chat section.
   if (
     panel.kind === 'file-diff' ||
     panel.kind === 'pipeline-execution' ||
@@ -139,6 +154,7 @@ function mapLeaves(
       };
 }
 
+/** True when the grid already has Minimal's shape: Chat and Side Panel over Bottom Drawer. */
 export function isMinimalLayoutShape(
   layout: SerializablePanelLayoutFile,
 ): boolean {
@@ -157,6 +173,11 @@ export function isMinimalLayoutShape(
   );
 }
 
+/**
+ * Hides the Side Panel and Bottom Drawer of a Minimal layout and focuses
+ * Chat. The collapse carries no `auto` flag, so nothing reopens the regions
+ * on its own: they stay hidden until the user opens them from the header.
+ */
 export function hideOptionalMinimalRegions(
   layout: SerializablePanelLayoutFile,
 ): SerializablePanelLayoutFile {
@@ -184,6 +205,12 @@ function panelTitle(panel: ISerializedPanelEntry): string {
   return panel.title ?? panel.kind;
 }
 
+/**
+ * A fresh layout built from the app's default arrangement (never one the user
+ * made) carries Activity and File explorer under their default panel ids.
+ * Without seeding, a fresh Minimal Side Panel starts empty, so they go.
+ */
+/** Drops the stacked Activity panel: Activity is the card in the chat. */
 function dropActivityPanels(
   buckets: Record<MinimalDestination, ISerializedPanelEntry[]>,
 ): void {
@@ -194,6 +221,10 @@ function dropActivityPanels(
   }
 }
 
+/**
+ * The tabs a seeded Side Panel leads with. Activity is the card in the chat,
+ * so a saved Activity tab is dropped and none is added.
+ */
 function seededSidePanels(
   existing: readonly ISerializedPanelEntry[],
 ): ISerializedPanelEntry[] {
@@ -220,6 +251,12 @@ function dropDefaultSidePanels(
   }
 }
 
+/**
+ * Repairs a removed fixed group without reclassifying tabs the user explicitly
+ * added to another Minimal section. Conversion is kind-based; repair is
+ * group-based so a Side Panel terminal remains in Side Panel when Bottom
+ * Drawer is reasserted later.
+ */
 export function repairMinimalLayout(
   current: SerializablePanelLayoutFile,
   auxiliary: readonly (
@@ -367,6 +404,7 @@ export function repairMinimalLayout(
   };
 }
 
+/** Deterministically projects the complete main/aux layout family to Minimal. */
 export function planMinimalLayout(
   current: SerializablePanelLayoutFile,
   auxiliary: readonly (
@@ -476,6 +514,9 @@ export function planMinimalLayout(
       ? focusedPanelId
       : activeByDestination[target];
 
+  // Preserved leaf sizes are pixels in the serialized grid's coordinate space.
+  // Resetting the canvas to a fixed size makes restoreLayout scale them again
+  // on every Advanced → Minimal conversion.
   const width =
     Number.isFinite(current.grid.width) && current.grid.width > 0
       ? current.grid.width
@@ -511,7 +552,12 @@ export function planMinimalLayout(
     sideWidth,
     preferredActiveForDestination('side'),
     options.initial
-      ? { edge: 'right', expandedSize: sideWidth, auto: true }
+      ? // CAN-2836: the Minimal seed collapses the Side Panel the same way the
+        // advanced default collapses the activity rail, and marks it `auto` so
+        // it reopens itself once the worktree produces work. A mode conversion
+        // (`initial: false`) carries the preserved descriptor verbatim and
+        // therefore never invents the flag.
+        { edge: 'right', expandedSize: sideWidth, auto: true }
       : (preservedCollapsed(DEFAULT_EXTRAS_GROUP_ID) ??
           preservedCollapsed(DEFAULT_ACTIVITY_GROUP_ID)),
   );
@@ -585,6 +631,13 @@ export function planMinimalLayout(
     }
   }
   return { layout, impacts, closedPanels };
+}
+
+export function applyMinimalLayout(
+  worktreeKey: string,
+  plan: MinimalLayoutPlan,
+): boolean {
+  return usePanelLayoutStore.getState().restoreLayout(worktreeKey, plan.layout);
 }
 
 export function ensureMinimalDestination(

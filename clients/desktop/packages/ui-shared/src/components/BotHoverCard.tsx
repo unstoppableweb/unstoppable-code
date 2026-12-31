@@ -20,20 +20,35 @@ import {
   type WorktreeRowPrStatus,
 } from './pr-status-glyph';
 
+/** A task the Bot is driving (a monitored worktree or Work Entry). */
 export interface BotHoverCardTask {
   readonly id: string;
   readonly title: string;
+  /** Its pull request, when it has one. */
   readonly pr?: WorktreeRowPrStatus;
 }
 
+/** Facts for a Bot row's hover card; all read-only. */
 export interface BotHoverCardFacts {
+  /**
+   * A turn is running in one of the Bot's chats. `null` while the host can't
+   * tell (its read is pending or failed): the Status line is left out rather
+   * than guessing Idle (CAN-10656).
+   */
   readonly working: boolean | null;
+  /** The running chat's title, when known. */
   readonly workingTitle?: string;
+  /** When the running turn started, when known. */
   readonly workingSince?: number;
+  /** The Bot's last reply, when known. */
   readonly lastReplyAt?: number;
+  /** Chats with a reply not yet seen. */
   readonly unreadCount: number;
+  /** A question or approval waits on the person. */
   readonly needsYou: boolean;
+  /** `null` while the Bot's tasks can't be read. */
   readonly tasks: readonly BotHoverCardTask[] | null;
+  /** The soonest scheduled run, if any is ahead. */
   readonly nextRun?: { readonly name: string; readonly when: string };
   readonly scheduleCount: number;
   readonly watcherCount: number;
@@ -101,6 +116,11 @@ function TaskLine({ task }: { task: BotHoverCardTask }): JSX.Element {
   );
 }
 
+/**
+ * A Bot row's hover card (CAN-10633): the Bot's name, what it is doing now,
+ * and the work it drives. Read-only, like the worktree row's card; the row
+ * itself opens the Bot.
+ */
 export function BotHoverCardBody({
   name,
   glyph,
@@ -130,8 +150,11 @@ export function BotHoverCardBody({
       </>
     ) : facts.lastReplyAt !== undefined ? (
       `Idle · last reply ${age(facts.lastReplyAt)} ago`
-    ) : null;
-  const hasStatus = status !== null || facts.needsYou || facts.unreadCount > 0;
+    ) : (
+      'Idle'
+    );
+  const hasStatus =
+    facts.working !== null || facts.needsYou || facts.unreadCount > 0;
   const hasActivity =
     tasks === null ||
     shown.length > 0 ||
@@ -141,7 +164,6 @@ export function BotHoverCardBody({
     <div
       className="flex select-text flex-col gap-2.5 text-xs"
       data-testid="bot-hover-card"
-      data-bot-name-only={!hasStatus && !hasActivity ? '' : undefined}
     >
       <div className="flex min-w-0 items-center gap-2">
         <HoverCardIconSlot>{glyph}</HoverCardIconSlot>
@@ -152,7 +174,7 @@ export function BotHoverCardBody({
         </span>
       </div>
       {hasStatus && <Divider />}
-      {status !== null && (
+      {facts.working !== null && (
         <Line
           icon={
             facts.working ? (

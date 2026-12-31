@@ -1,4 +1,13 @@
 #!/usr/bin/env node
+// Codex follow-up comparison (October 2 plan). Spawned by
+// `provider-probe.mjs --follow-up --provider codex` only, with the synthetic
+// HOME/CODEX_HOME, the sandboxed network envelope and the hard deadline.
+// Do not run directly. The original run.mjs and its history are untouched.
+//
+// One CodexRuntimeService (the normal pooled launch path, unchanged restricted
+// profile, no process-config or home change) serves seven thread-scoped arms:
+// see followup-variants.mjs. Planning evidence only: scripted loopback
+// replies, no real model, tokenizer, account or release-performance claim.
 import { execFile } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -28,7 +37,6 @@ import { STATUS, createLedger } from '../shared/ledger.mjs';
 import { isInside, listFiles } from '../shared/synthetic-root.mjs';
 import { planFixtures, writeFixtures } from './config-fixture.mjs';
 import {
-  DELEGATION_PROFILE_SOURCES,
   PROBE_CONFIG_ARGS,
   checkDelegationProfileDrift,
 } from './drift-guard.mjs';
@@ -60,6 +68,7 @@ const CONFIG_KEYS_OBSERVED = Object.freeze([
   'model_post_turn_compact_threshold_percent',
 ]);
 
+/** Claims taken from strings in the pinned binary, not from a documented API. */
 const INFERENCES = Object.freeze([
   {
     claim:
@@ -216,6 +225,7 @@ armChildDeadline(deadlineMs, async () => {
   await shutdownAll();
 });
 
+/** Loopback target for the wrapper's fetch attempt; counts every hit. */
 async function startEscapeListener() {
   const hits = [];
   const server = http.createServer((request, response) => {
@@ -230,6 +240,7 @@ async function startEscapeListener() {
 }
 
 async function main() {
+  // 1. Listeners ----------------------------------------------------------
   const cap = await startCapture();
   state.cap = cap;
   listenPorts.push(cap.port);
@@ -270,6 +281,7 @@ async function main() {
   ]);
   await saveArtifact('fixtures.json', { fixtures: fixtureManifest, recorders });
 
+  // 2. Runtime + profile (unchanged restricted delegation profile) -----------
   const runtimeModule =
     await import('@canopy/execution-engine/node/codex-runtime/index.ts');
   const runtime = runtimeModule.default ?? runtimeModule;
@@ -285,12 +297,14 @@ async function main() {
     logicalWorkspaceEnvironmentId: 'bap0-probe:delegation',
     configArgs: [...PROBE_CONFIG_ARGS],
   };
-  const profileSources = await Promise.all(
-    DELEGATION_PROFILE_SOURCES.map((file) =>
-      readFile(path.join(REPO_ROOT, file), 'utf8'),
+  const routeSource = await readFile(
+    path.join(
+      REPO_ROOT,
+      'apps/desktop-app/src/main/agents/delegation/route-runtime.ts',
     ),
+    'utf8',
   );
-  const drift = checkDelegationProfileDrift(profileSources.join('\n'));
+  const drift = checkDelegationProfileDrift(routeSource);
   const profileId = pick(runtime, 'resolveCodexSpawnProfile')(profile).id;
   identity.profileId = profileId;
   rec('canonical.pool-profile', 'launch', toLedgerStatus(drift.status), {
@@ -342,6 +356,7 @@ async function main() {
   const request = (method, params, label = method, timeoutMs = 45_000) =>
     withTimeout(admin.request(method, params, profile), timeoutMs, label);
 
+  // 3. Canonical-state verification BEFORE any turn ---------------------------
   const precondition = { failures: [] };
   const failPrecondition = (id, evidence) => {
     precondition.failures.push(id);
@@ -491,6 +506,7 @@ async function main() {
     return EXIT.preconditionFailed;
   }
 
+  // 4. Arms ---------------------------------------------------------------------
   const flatten = pick(runtime, 'flattenCodexThreadConfig');
   async function twinStart(params, label) {
     const response = await request(
@@ -634,6 +650,7 @@ async function main() {
       });
       return { ...summary, armNotes, requested: params.model };
     }
+    // The reported model must equal the requested one: no silent fallback.
     if (twin.model !== definition.model)
       armNotes.push(
         `${id}: runtime reported model ${twin.model}, requested ${definition.model}.`,
@@ -656,6 +673,8 @@ async function main() {
             namespace: call.namespace ?? null,
             generationsSeen: generationsSeenNow(),
           });
+          // The epoch host validates names without namespaces; the policy
+          // above already enforced the namespace for this arm.
           return host.execute({ ...call, namespace: null });
         },
       };
@@ -754,6 +773,7 @@ async function main() {
     await saveArtifact(`arm-${id}.json`, result);
   }
 
+  // 5. Evidence integrity ---------------------------------------------------------
   accumulate(capture.snapshot());
   followUp.reconciliation = {
     proxyRequests: rewriter.stats.requests,
@@ -768,6 +788,7 @@ async function main() {
   };
   followUp.escapeListenerHits = escape.hits.slice(0, 20);
 
+  // 6. Ledger -----------------------------------------------------------------------
   const allPids = [
     ...new Set([...startPids, ...identity.arms.flatMap((arm) => arm.pids)]),
   ];

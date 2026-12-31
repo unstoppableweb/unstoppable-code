@@ -36,11 +36,17 @@ export interface MigrationModuleOptions {
   readonly storage: MigrationStorage;
   readonly brand: string;
   readonly build: string;
+  /** Every slot but Copilot's: orders builds for a copy resumed across them (CAN-9055 Q9). */
   readonly buildOrder?: MigrationBuildOrder;
   readonly source: MigrationSourceIdentity;
   readonly os: MigrationHostOs;
+  /** P4's account/head epoch; never taken from the launcher. */
   readonly epoch: () => number;
   readonly families: readonly MigrationFamilyPorts[];
+  /**
+   * The slots this module may serve. Production uses the compiled
+   * MIGRATION_ENABLED_SLOTS; only tests and qualification pass their own.
+   */
   readonly slots?: readonly MigrationSlotDefinition[];
   readonly clock?: CanopyDaemonClock;
 }
@@ -65,6 +71,7 @@ export interface ResumableMigrationModule extends Pick<
   MigrationSessionRegistry,
   'decline' | 'reportAmbiguity' | 'endChannel' | 'close' | 'get'
 > {
+  /** The one slot this module serves on this host, or null. */
   readonly slot: string | null;
   issue(channel: object, slot: string): Promise<MigrationIssueResult>;
   preflightImport(
@@ -87,6 +94,7 @@ export interface ResumableMigrationModule extends Pick<
   deleteLegacy(): Promise<MigrationRecoveryResult>;
 }
 
+/** Inert host composition. Use/deletion receipts have no launcher wire ingress. */
 export function createResumableMigrationModule(
   options: MigrationModuleOptions,
 ): ResumableMigrationModule {
@@ -103,6 +111,7 @@ export function createResumableMigrationModule(
     if (slot.copy && families.get(slot.id)?.deletion)
       throw new Error('A copy slot has no deletion port.');
   }
+  // One storage journals one slot. A catalog entry is not enablement.
   const servedSlots = enabled.filter(
     (slot) => slot.platforms.includes(options.os) && families.has(slot.id),
   );
@@ -142,7 +151,9 @@ export function createResumableMigrationModule(
       source: {
         currentGeneration: () => generation,
         isFenced: () => false,
-        fence: () => {},
+        fence: () => {
+          /* P1 prepare already durably fences every submitted import. */
+        },
         slotProgress: () => ({ state: 'not_started' }),
       },
       importer: {
@@ -156,6 +167,10 @@ export function createResumableMigrationModule(
     },
   );
 
+  /**
+   * A copy slot re-offers its current generation (a re-send answers from the
+   * record) and a new generation once the current attempt has settled.
+   */
   function copyEligible(
     attempt: MigrationAttempt,
     outcome: ReturnType<MigrationStorage['resolve']>,
@@ -170,6 +185,7 @@ export function createResumableMigrationModule(
       outcome.kind === 'not_committed'
     );
   }
+  /** A copy slot first settles a head import whose outcome is now definite. */
   function settledCurrent(): MigrationAttempt | null {
     const attempt = current();
     if (!copy || attempt?.disposition !== 'accepted') return attempt;
@@ -208,6 +224,12 @@ export function createResumableMigrationModule(
       throw new Error('Stale migration identity.');
     return attempt;
   }
+  /**
+   * A copy slot's attempt from another build (CAN-9055 Q9) is read only by an
+   * equal or newer build: an older one refuses before recovery can write.
+   * The import rules then apply as on one build: the same generation
+   * committed answers `exists`, an uncommitted one is superseded at prepare.
+   */
   function acrossBuilds(attempt: MigrationAttempt): boolean {
     if (!copy) return false;
     const theirs = attempt.identity.buildOrder;
@@ -274,6 +296,7 @@ export function createResumableMigrationModule(
       const resolved = storage.reconcile(attempt.id, attempt.epoch);
       if (resolved.kind === 'unresolved') return { kind: 'unresolved' };
       if (resolved.kind !== 'committed') return progress();
+      // Completed cleanup no longer depends on legacy-file existence.
       if (attempt.state === 'legacy_deleted') return progress();
       return snapshot.withGeneration(
         source,
@@ -398,6 +421,7 @@ export function createResumableMigrationModule(
           )
             throw new Error('Import source changed.');
           const existing = current();
+          // A head from another build is only ever superseded at import.
           if (existing && existing.identity.build !== options.build)
             throw new Error('Stale migration identity.');
           const attempt =
@@ -487,12 +511,15 @@ export function createResumableMigrationModule(
                 generation = observed.generation;
                 if (!release.mayRelease())
                   throw new Error('Migration release refused.');
+                // ADR 7: a committed or closed generation answers from the
+                // record and writes nothing; the value is zeroed below.
                 if (
                   copy &&
                   existing?.identity.generation === generation &&
                   existing.state !== 'not_started'
                 )
                   return { kind: 'exists' };
+                // A new copy generation supersedes the current attempt at prepare.
                 const reuse =
                   existing?.identity.generation === generation &&
                   existing.identity.build === options.build
@@ -580,6 +607,7 @@ export function createResumableMigrationModule(
       });
     },
     deleteLegacy(): Promise<MigrationRecoveryResult> {
+      // A copy slot's legacy source stays in use; it is never deleted (ADR 7).
       if (copy) return Promise.resolve({ kind: 'unavailable' });
       return exclusive(async () => {
         const attempt = current();
@@ -619,6 +647,7 @@ export function createResumableMigrationModule(
             if (latest.state === 'legacy_deleted') return progress();
             if (!latest.deletion || latest.deletion.id !== authorized.id)
               throw new Error('Migration deletion retired.');
+            // Another module may have submitted while this one waited for the queue.
             if (latest.deletion.phase === 'submitted') return null;
             if (
               observed.kind !== 'present' ||
@@ -637,6 +666,7 @@ export function createResumableMigrationModule(
           },
         );
         if (result !== null) return result;
+        // Reconciliation owns queue acquisition; never call it while holding the queue.
         live(attempt);
         return completed(await deletion.reconcile(request));
       });
@@ -661,6 +691,7 @@ export function createResumableMigrationModule(
   };
 }
 
+/** Version parts numerically, then the build number; negative when `a` is older. */
 function compareBuildOrder(
   a: MigrationBuildOrder,
   b: MigrationBuildOrder,

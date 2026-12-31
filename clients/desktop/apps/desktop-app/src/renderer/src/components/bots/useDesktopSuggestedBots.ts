@@ -1,3 +1,12 @@
+/**
+ * The organization's suggested Bots in the desktop Bots section (CAN-9818).
+ * Main decides which suggestions this member sees (rule V: not hidden, not
+ * added on this computer, Labs Bots on); this hook only shows the newest
+ * answer (rule N: the highest `sequence` wins) and hands Turn on and Hide to
+ * main, Hide as `core.catalog.suggestedBots.hide` on the renderer relay.
+ * Turn on opens the normal Add dialog (CAN-9527); nothing is written on
+ * this computer before the person confirms there.
+ */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { BotsSnapshot } from '@canopy/app-core';
@@ -6,12 +15,10 @@ import type {
   BotsSidebarSuggestions,
   SuggestedBotHideState,
 } from '@canopy/ui-app/bots';
-import {
-  type ShareInstallSuggestion,
-  useNavigationStore,
-} from '@/stores/navigationStore';
+import { useNavigationStore } from '@/stores/navigationStore';
 import { useSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
 
+/** Which Bot copies exist here, so an added or deleted copy reads again. */
 function copiesKey(snapshot: BotsSnapshot): string {
   return snapshot.status === 'ready'
     ? snapshot.bots
@@ -19,23 +26,6 @@ function copiesKey(snapshot: BotsSnapshot): string {
         .sort()
         .join(',')
     : '';
-}
-
-function openSuggestedBot(
-  botId: string,
-  suggestion?: ShareInstallSuggestion,
-): void {
-  useNavigationStore.getState().openShareInstall(
-    {
-      entity: 'bot',
-      externalId: botId,
-      intent: 'install',
-      audience: 'ORGANIZATION',
-    },
-    'in-app',
-    undefined,
-    suggestion,
-  );
 }
 
 export function useDesktopSuggestedBots(
@@ -46,6 +36,7 @@ export function useDesktopSuggestedBots(
   const [hideStates, setHideStates] = useState<
     ReadonlyMap<string, SuggestedBotHideState>
   >(() => new Map());
+  // Rule N: a view numbered below the newest one shown is older; drop it.
   const newest = useRef(0);
   const accept = useCallback((next: MemberSuggestedBotsView | null): void => {
     if (next === null || next.sequence < newest.current) return;
@@ -66,6 +57,7 @@ export function useDesktopSuggestedBots(
   useEffect(() => {
     const api = window.api.organizationSuggestedBots;
     if (!enabled || api === undefined) return;
+    // A failed read keeps the rows last shown.
     void api
       .list()
       .then(accept)
@@ -73,17 +65,28 @@ export function useDesktopSuggestedBots(
   }, [accept, enabled, organizationKey, copies]);
 
   const onTurnOn = useCallback((botId: string): void => {
-    openSuggestedBot(botId);
+    useNavigationStore.getState().openShareInstall(
+      {
+        entity: 'bot',
+        externalId: botId,
+        intent: 'install',
+        audience: 'ORGANIZATION',
+      },
+      'in-app',
+    );
   }, []);
 
   const accountId = view?.accountId ?? null;
   const organizationId = view?.organizationId ?? null;
-  const hide = useCallback(
-    (botId: string): Promise<boolean> => {
-      if (accountId === null || organizationId === null)
-        return Promise.resolve(false);
+  // Rule A: Hide names the account and organization this view was read for;
+  // main sends nothing unless they are still the ones selected.
+  const onHide = useCallback(
+    (botId: string): void => {
+      if (accountId === null || organizationId === null) return;
       setHideStates((states) => new Map(states).set(botId, 'pending'));
-      return Promise.resolve()
+      // Started inside the chain, so a throw before the request is sent
+      // marks the row failed instead of leaving it pending.
+      void Promise.resolve()
         .then(() =>
           window.canopyCore.invoke({
             kind: 'request',
@@ -98,6 +101,9 @@ export function useDesktopSuggestedBots(
           }),
         )
         .then((reply) => {
+          // Main reads the list again and sends it whatever the outcome. A
+          // Hide that committed takes the row away here too, in case that
+          // read failed; the next view read already leaves it out.
           if (reply.ok)
             setView((current) =>
               current === null || current.organizationId !== organizationId
@@ -113,26 +119,13 @@ export function useDesktopSuggestedBots(
             else next.set(botId, 'failed');
             return next;
           });
-          return reply.ok;
         })
         .catch((error: unknown) => {
           reportClientAppError(error);
           setHideStates((states) => new Map(states).set(botId, 'failed'));
-          return false;
         });
     },
     [accountId, organizationId],
-  );
-  const onHide = useCallback((botId: string): void => void hide(botId), [hide]);
-  const onPreview = useCallback(
-    (botId: string): void =>
-      openSuggestedBot(
-        botId,
-        accountId === null || organizationId === null
-          ? undefined
-          : { hide: () => hide(botId) },
-      ),
-    [accountId, hide, organizationId],
   );
   const hideStateFor = useCallback(
     (botId: string): SuggestedBotHideState | undefined => hideStates.get(botId),
@@ -141,6 +134,8 @@ export function useDesktopSuggestedBots(
 
   return useMemo(
     (): BotsSidebarSuggestions | undefined =>
+      // A view read for another organization (the read for the one
+      // selected now failed or is still on its way) shows nothing.
       !enabled ||
       view === null ||
       view.organizationId !== organizationKey ||
@@ -151,9 +146,8 @@ export function useDesktopSuggestedBots(
             bots: view.bots,
             hideStateFor,
             onTurnOn,
-            onPreview,
             onHide,
           },
-    [enabled, hideStateFor, onHide, onPreview, onTurnOn, organizationKey, view],
+    [enabled, hideStateFor, onHide, onTurnOn, organizationKey, view],
   );
 }

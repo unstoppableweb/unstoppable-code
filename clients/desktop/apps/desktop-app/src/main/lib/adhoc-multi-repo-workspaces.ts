@@ -36,6 +36,7 @@ import {
   type WorktreeData,
 } from '@canopy/desktop-shared/types';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
+import { newWorktreeId } from '@canopy/core-runtime/node/w5/worktree-identity';
 import {
   captureNewWorktreeKeys,
   captureWorktreeKeys,
@@ -43,26 +44,9 @@ import {
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type { ExecutionState } from '@canopy/execution-engine/node/pipelines/executor/types';
 import {
-  assertCombineChatSupport,
-  assertConsumedChatsIdle,
-  assertNoDaemonChatTurn,
-  assertNoTurnAsRowsGo,
-  combinedWorktreeId,
-  CombineUnfinishedError,
-  discardDestinationChats,
-  finishRecordedCombine,
-  moveChatsBeforeRemoval,
-  moveConsumedWorktreeChats,
-  moveMessagesSentSince,
-  settleFailedRemoval,
-  takeBackDestinationChats,
-  whileCombining,
-} from './adhoc-combine-chats';
-import {
   allocateAdhocDestinationWorktreeName,
   assertNoActiveWorktreeWork,
   assertSourceCheckoutsExist,
-  assertWorktreeRootCanBeConsumed,
   buildExistingDestinationMigrationPayload,
   buildFilePathRewrites,
   buildRepoIdRewrites,
@@ -78,10 +62,8 @@ import {
   findExistingAdhocDestination,
   findWorkspace,
   getEmptyTemporaryWorkspaceId,
-  logCleanupKept,
   mapCandidatesToDestinationRepos,
   migratePipelineExecutions,
-  moveCheckoutToFreePath,
   discardLedgerIntentOfWorktreeMove,
   LEDGER_COMBINE_NOT_SAVED_MESSAGE,
   normalizeRepoIdentityKeySet,
@@ -99,18 +81,19 @@ import {
   reverseMovedCheckouts,
   scaffoldDestinationRoot,
   worktreeLedgerReference,
+  type ConsumedRootRestore,
   type LedgerWorktreeMove,
-  type MovedCheckout,
   type RepoCandidate,
   type ResolvedDestination,
 } from './adhoc-combine-core';
 import {
   createWorktreeAvoidingCheckedOutBranch,
   getCurrentBranch,
+  moveWorktree,
+  removeWorktree,
 } from './git';
-import { CombineSetAside, type SetAsideFolder } from './combine-set-aside';
-import { removeConsumedFolder } from './consumed-folder-guard';
 import { getWorkspaceWorktreeDir, getWorkspaceWorktreeRepoDir } from './paths';
+import { pathExists } from './fs-utils';
 import { readAllSidebarItems } from './sidebar-items';
 import { slugify } from './string-utils';
 import { validateId } from './validation';
@@ -123,20 +106,14 @@ import { addRepoCheckoutToWorktree } from './workspace-repo-mutators';
 import { addWorkspaceRepository } from './workspace-repositories';
 import {
   recordJoinedWorktree,
-  keepJoinedWorktree,
   undoJoinedWorktree,
   type JoinedWorktreeUndo,
-  type RemovedCompositionRows,
   removeCompositionWorktree,
-  restoreCompositionWorktrees,
   undoCompositionRepositories,
   promoteCompositionWorkspace,
 } from './workspace-composition-records';
 import { initializeWorkspaceSourceRepo } from './workspace-source-control';
 import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
-
-const SOURCE_CHATS_ACTIVE_MESSAGE =
-  'Stop active chats before adding a repo to this worktree.';
 
 function getJoinWorkspaceIds(request: AdhocMultiRepoCombineRequest): string[] {
   const ids = [...(request.joinWorkspaceIds ?? [])];
@@ -262,7 +239,7 @@ export async function cleanupCompatibilitySymlinks(
 }
 
 async function handleUpdateSourceWorkspace(
-  request: WorkspaceCombineRequest,
+  request: AdhocMultiRepoCombineRequest,
   sourceWorkspace: MultiRepoSidebarItem,
   sourceWorktree: WorktreeData,
   sourceCandidates: RepoCandidate[],
@@ -285,7 +262,6 @@ async function handleUpdateSourceWorkspace(
   const addedRepositories: MultiRepoSidebarItem['repos'] = [];
   const createdCheckouts: Array<{ repoPath: string; checkoutPath: string }> =
     [];
-  request.assertCanRemove?.();
   try {
     for (const candidate of missingJoinCandidates) {
       const repo = await addWorkspaceRepository(
@@ -327,13 +303,9 @@ async function handleUpdateSourceWorkspace(
     });
   } catch (error) {
     for (const { repoPath, checkoutPath } of createdCheckouts.reverse()) {
-      await removeConsumedFolder({
-        action: 'combine',
-        path: checkoutPath,
-        repoPath,
-        isRoot: false,
-        keepIgnored: true,
-      }).catch(logCleanupKept);
+      await removeWorktree(repoPath, checkoutPath).catch(() =>
+        rm(checkoutPath, { recursive: true, force: true }),
+      );
     }
     await undoCompositionRepositories({
       source: 'workspace_combine',
@@ -345,13 +317,12 @@ async function handleUpdateSourceWorkspace(
 }
 
 async function handleTemporaryCombine(
-  request: WorkspaceCombineRequest,
+  request: AdhocMultiRepoCombineRequest,
   sourceWorkspace: SidebarItem,
   sourceWorktree: WorktreeData,
   finalCandidates: RepoCandidate[],
   sourceCandidates: RepoCandidate[],
   destination: ResolvedDestination,
-  beforeRemoval: () => Promise<void>,
   commit: W5CommitOptions,
   attempt?: W5KeyedAttempt,
 ): Promise<AdhocMultiRepoCombineResponse> {
@@ -359,10 +330,11 @@ async function handleTemporaryCombine(
     destination.workspace.id,
     worktreeNameOf(sourceWorktree),
   );
-  const destinationWorktreeId = await combinedWorktreeId(
-    destination.workspace,
-    sourceWorktree.uuid,
-  );
+  const destinationWorktreeId = destination.workspace.worktrees.some(
+    (worktree) => worktree.uuid === sourceWorktree.uuid,
+  )
+    ? newWorktreeId()
+    : sourceWorktree.uuid;
   const destinationKeys = captureNewWorktreeKeys(
     destination.workspace.id,
     destinationWorktreeId,
@@ -412,17 +384,15 @@ async function handleTemporaryCombine(
       filePathRewrites,
     };
   });
-  const moved: MovedCheckout[] = [];
-  const destinationClaim = { made: false };
+  const moved: Array<{ repoPath: string; oldPath: string; newPath: string }> =
+    [];
   const createdSymlinks: string[] = [];
   const createdMissingWorktrees: Array<{ repoPath: string; path: string }> = [];
-  let sourceRootRestore: SetAsideFolder | undefined;
+  let sourceRootRestore: ConsumedRootRestore | undefined;
   let pipelineSnapshots = new Map<string, ExecutionState>();
   let destinationUndo: JoinedWorktreeUndo | undefined;
-  let takeBackChats: (() => Promise<boolean>) | undefined;
-  let copiesMade = false;
-  let removedSourceRows: RemovedCompositionRows | undefined;
   const compatibilitySymlinks: WorktreeCompatibilitySymlink[] = [];
+  // The worktree continues as the destination row, keeping its creation time.
   const ledgerMove: LedgerWorktreeMove = {
     from: {
       workspaceId: request.sourceWorkspaceId,
@@ -439,20 +409,6 @@ async function handleTemporaryCombine(
   let ledgerMoveRecorded = false;
 
   attempt?.beforeEffects();
-  const setAside = new CombineSetAside({
-    destination: {
-      workspaceId: destination.workspace.id,
-      worktreeId: destinationWorktreeId,
-      root: destinationRoot,
-    },
-    consumed: [
-      {
-        workspaceId: request.sourceWorkspaceId,
-        worktreeId: sourceWorktree.uuid,
-        createdAt: sourceWorktree.createdAt,
-      },
-    ],
-  });
   try {
     const sandboxAdmission = await runWithCapturedWorktreeKeys(
       destinationKeys,
@@ -467,7 +423,6 @@ async function handleTemporaryCombine(
       await scaffoldDestinationRoot(
         destinationRoot,
         destination.workspace.name,
-        destinationClaim,
       );
 
       const branchSeed =
@@ -481,7 +436,6 @@ async function handleTemporaryCombine(
           branches.find((branch) => branch && branch !== 'HEAD'),
         )) ?? destinationName;
 
-      request.assertCanRemove?.();
       for (const mapping of repoMappings) {
         const candidate = finalCandidates.find(
           (entry) =>
@@ -491,22 +445,30 @@ async function handleTemporaryCombine(
               entry.repoPath === mapping.repoPath),
         );
         if (mapping.oldWorktreePath) {
-          await moveCheckoutToFreePath(
-            'combine',
-            {
-              repoPath: candidate?.repoPath ?? mapping.repoPath,
+          const sourceRepoPath = candidate?.repoPath ?? mapping.repoPath;
+          await mkdir(dirname(mapping.newWorktreePath), { recursive: true });
+          if (!(await pathExists(mapping.newWorktreePath))) {
+            await moveWorktree(
+              sourceRepoPath,
+              mapping.oldWorktreePath,
+              mapping.newWorktreePath,
+            );
+            moved.push({
+              repoPath: sourceRepoPath,
               oldPath: mapping.oldWorktreePath,
               newPath: mapping.newWorktreePath,
-            },
-            moved,
-            setAside,
-          );
+            });
+          }
           continue;
         }
         if (!candidate) {
           continue;
         }
         await mkdir(dirname(mapping.newWorktreePath), { recursive: true });
+        // The seed branch may already be checked out at another worktree of
+        // this repo — e.g. the destination worktree a previous split of this
+        // same combination left behind. Fall back to a fresh branch at the
+        // same commit instead of failing the whole combine.
         await createWorktreeAvoidingCheckedOutBranch(
           mapping.repoPath,
           mapping.newWorktreePath,
@@ -518,15 +480,13 @@ async function handleTemporaryCombine(
         });
       }
 
-      await beforeRemoval();
       const consumedRootLink = await consumeWorktreeRootWithSymlink({
-        action: 'combine',
         workspace: sourceWorkspace,
         workspaceId: request.sourceWorkspaceId,
         worktreeId: request.sourceWorktreeId,
         repoMappings,
         destinationRoot,
-        setAside,
+        fallbackBranchName: destinationName,
         onRootConsumed: (restore) => {
           sourceRootRestore = restore;
         },
@@ -545,6 +505,9 @@ async function handleTemporaryCombine(
       });
     });
 
+    // Durable before the commit: after an exit before the participant runs,
+    // startup finds the worktree even under a suffixed name. Without it, the
+    // combine does not commit.
     ledgerMoveRecorded = true;
     if (!(await recordLedgerIntentOfWorktreeMove(ledgerMove))) {
       throw new Error(LEDGER_COMBINE_NOT_SAVED_MESSAGE);
@@ -583,62 +546,24 @@ async function handleTemporaryCombine(
     const destinationWorktree = destinationRecord.worktree;
     destinationUndo = destinationRecord.undo;
 
-    const consumed = {
-      workspaceId: request.sourceWorkspaceId,
-      worktreeId: request.sourceWorktreeId,
-      filePathRewrites,
-      selectedRepoIdRewrites,
-      sourceRootRepoIdRewrite,
-    };
-    const combinedInto = {
-      workspaceId: destination.workspace.id,
-      worktreeId: destinationWorktreeId,
-    };
-    takeBackChats = (): Promise<boolean> =>
-      takeBackDestinationChats([consumed], combinedInto, copiesMade);
-    await moveConsumedWorktreeChats(
-      consumed,
-      combinedInto,
-      SOURCE_CHATS_ACTIVE_MESSAGE,
-    );
-    copiesMade = true;
-    await moveChatsBeforeRemoval(
-      [{ consumed, activeChats: SOURCE_CHATS_ACTIVE_MESSAGE }],
-      combinedInto,
-    );
-
-    removedSourceRows = { rows: [sourceWorktree], order: [] };
-    removedSourceRows = await commitW5BoundaryStep(
+    await commitW5BoundaryStep(
       commit,
       w5CompositionLocks({ lists: [request.sourceWorkspaceId] }),
-      async () => {
-        assertNoTurnAsRowsGo([
-          { consumed, activeChats: SOURCE_CHATS_ACTIVE_MESSAGE },
-        ]);
-        return removeCompositionWorktree({
+      () =>
+        removeCompositionWorktree({
           source: 'workspace_combine',
           workspaceId: request.sourceWorkspaceId,
           worktree: sourceWorktree,
-        });
-      },
-    ).catch(async (error: unknown) => {
-      await settleFailedRemoval(
-        [{ workspaceId: request.sourceWorkspaceId, worktree: sourceWorktree }],
-        error,
-      );
-      return { rows: [sourceWorktree], order: [] };
-    });
-    await moveMessagesSentSince(consumed, combinedInto);
-    await setAside.finish();
+        }),
+    );
     const removedTemporaryWorkspaceId = await getEmptyTemporaryWorkspaceId(
       request.sourceWorkspaceId,
-    ).catch(() => undefined);
-    const refreshedDestination = (
-      await listWorkspaceItems().catch((): SidebarItem[] => [])
-    ).find(
+    );
+    const refreshedDestination = (await listWorkspaceItems()).find(
       (item): item is MultiRepoSidebarItem =>
         item.type === 'multi-repo' && item.id === destination.workspace.id,
     );
+    // Committed: the worktree now lives in the destination workspace.
     notifyLedgerOfWorktreeMove(ledgerMove);
     return {
       sourceWorkspaceId: request.sourceWorkspaceId,
@@ -658,8 +583,6 @@ async function handleTemporaryCombine(
       removedTemporaryWorkspaceId,
     };
   } catch (error) {
-    if (error instanceof CombineUnfinishedError) throw error;
-    const chatsTakenBack = await takeBackChats?.();
     if (ledgerMoveRecorded) discardLedgerIntentOfWorktreeMove(ledgerMove);
     const bindingRefusal = attempt && error instanceof LocalSandboxStateError;
     const cleanupErrors: unknown[] = [];
@@ -667,17 +590,8 @@ async function handleTemporaryCombine(
       if (bindingRefusal) cleanupErrors.push(failure);
     };
     await restorePipelineSnapshots(pipelineSnapshots).catch(recordCleanupError);
-    let destinationKept = false;
     if (destinationUndo) {
-      destinationKept =
-        chatsTakenBack === true &&
-        destinationUndo.before === undefined &&
-        (await discardDestinationChats(destinationKeys)) === 'kept';
-      await (
-        destinationKept
-          ? keepJoinedWorktree(destinationUndo)
-          : undoJoinedWorktree(destinationUndo)
-      ).catch(recordCleanupError);
+      await undoJoinedWorktree(destinationUndo).catch(recordCleanupError);
     }
     const rollback = async (): Promise<unknown[]> => {
       for (const linkPath of createdSymlinks) {
@@ -686,16 +600,12 @@ async function handleTemporaryCombine(
       const rollbackErrors: unknown[] = [];
       await restoreConsumedRoot(sourceRootRestore, rollbackErrors);
       for (const created of createdMissingWorktrees.reverse()) {
-        await removeConsumedFolder({
-          action: 'combine',
-          path: created.path,
-          repoPath: created.repoPath,
-          isRoot: false,
-          keepIgnored: true,
-        }).catch((failure: unknown) => {
-          logCleanupKept(failure);
-          recordCleanupError(failure);
-        });
+        await removeWorktree(created.repoPath, created.path).catch(
+          (failure) => {
+            recordCleanupError(failure);
+            return rm(created.path, { recursive: true, force: true });
+          },
+        );
       }
       await reverseMovedCheckouts(moved, rollbackErrors);
       return rollbackErrors;
@@ -703,27 +613,13 @@ async function handleTemporaryCombine(
     const rollbackErrors = destinationUndo
       ? await rollback()
       : await runWithCapturedWorktreeKeys(destinationKeys, rollback);
-    if (removedSourceRows) {
-      await restoreCompositionWorktrees({
-        source: 'workspace_combine',
-        workspaceId: request.sourceWorkspaceId,
-        ...removedSourceRows,
-      }).catch((failure: unknown) => {
-        rollbackErrors.push(failure);
-      });
-    }
+    // Only destroy the destination when rollback fully restored the source
+    // side — after a partial rollback it may hold the only copy of a checkout.
     if (rollbackErrors.length === 0) {
-      await setAside.undone();
-      if (destinationKept)
-        recordCleanupError(new Error('The combined worktree stays listed'));
       await cleanupFailedDestination({
-        createdTemporaryWorkspace:
-          destination.createdTemporaryWorkspace && !destinationKept,
+        createdTemporaryWorkspace: destination.createdTemporaryWorkspace,
         destinationWorkspaceId: destination.workspace.id,
-        destinationWorkspaceName: destination.workspace.name,
-        destinationWorktreeId,
         destinationRoot,
-        claim: destinationClaim,
         onCleanupError: recordCleanupError,
       });
       if (bindingRefusal && cleanupErrors.length === 0)
@@ -736,13 +632,11 @@ async function handleTemporaryCombine(
       'Add repo failed and rollback did not fully restore source checkouts',
       destinationRoot,
     );
-  } finally {
-    setAside.close();
   }
 }
 
 async function combineWorktreeWithWorkspaceAdmitted(
-  request: WorkspaceCombineRequest,
+  request: AdhocMultiRepoCombineRequest,
   commit: W5CommitOptions,
   attempt?: W5KeyedAttempt,
 ): Promise<AdhocMultiRepoCombineResponse> {
@@ -777,13 +671,6 @@ async function combineWorktreeWithWorkspaceAdmitted(
     (existingDestination.workspace.id !== request.sourceWorkspaceId ||
       existingDestination.worktree.uuid !== request.sourceWorktreeId)
   ) {
-    await finishRecordedCombine(
-      {
-        workspaceId: existingDestination.workspace.id,
-        worktree: existingDestination.worktree,
-      },
-      commit,
-    );
     const migrationPayload =
       buildExistingDestinationMigrationPayload(existingDestination);
     return {
@@ -840,29 +727,13 @@ async function combineWorktreeWithWorkspaceAdmitted(
     request.sourceWorkspaceId,
     request.sourceWorktreeId,
     {
-      activeChats: SOURCE_CHATS_ACTIVE_MESSAGE,
+      activeChats: 'Stop active chats before adding a repo to this worktree.',
       runningScripts:
         'Wait for running scripts, such as setup, to finish before adding a repo to this worktree.',
       runningPipelines:
         'Wait for running workflow executions to finish before adding a repo to this worktree.',
     },
   );
-  await assertNoDaemonChatTurn(
-    request.sourceWorkspaceId,
-    request.sourceWorktreeId,
-    SOURCE_CHATS_ACTIVE_MESSAGE,
-  );
-  const requireIdle = async (): Promise<void> => {
-    if (request.mode === 'temporary')
-      await assertConsumedChatsIdle([
-        {
-          workspaceId: request.sourceWorkspaceId,
-          worktreeId: request.sourceWorktreeId,
-          activeChats: SOURCE_CHATS_ACTIVE_MESSAGE,
-        },
-      ]);
-  };
-  await requireIdle();
   const joinCandidates =
     await resolveJoinCandidatesForWorkspaces(joinWorkspaces);
   const sourceCandidates = await resolveSourceCandidates(
@@ -896,27 +767,12 @@ async function combineWorktreeWithWorkspaceAdmitted(
     ...sourceCandidates,
     ...joinCandidates,
   ]);
-  await assertWorktreeRootCanBeConsumed({
-    action: 'combine',
-    workspace: sourceWorkspace,
-    worktreeId: request.sourceWorktreeId,
-    candidates: sourceCandidates,
-    leaving: finalCandidates,
-    projects: [{ name: sourceWorkspace.name, candidates: sourceCandidates }],
-  });
-  await assertCombineChatSupport(
-    request.sourceWorkspaceId,
-    request.sourceWorktreeId,
-  );
   const destination = await resolveDestinationWorkspace(
     items,
     finalCandidates,
     {
       reuseOwner: sourceWorkspace.owner,
-      beforeEffects: () => {
-        request.assertCanRemove?.();
-        attempt?.beforeEffects();
-      },
+      beforeEffects: attempt?.beforeEffects,
       commit,
     },
   );
@@ -927,7 +783,6 @@ async function combineWorktreeWithWorkspaceAdmitted(
     finalCandidates,
     sourceCandidates,
     destination,
-    requireIdle,
     commit,
     attempt,
   );
@@ -991,7 +846,7 @@ async function promoteTemporaryWorkspaceAdmitted(
 }
 
 export type WorkspaceCombineRequest = AdhocMultiRepoCombineRequest &
-  W5CompositionOptions & { assertCanRemove?: () => void };
+  W5CompositionOptions;
 export function combineWorktreeWithWorkspace(
   request: WorkspaceCombineRequest & { idempotencyKey: string },
 ): Promise<W5CombineOutcome>;
@@ -1026,9 +881,7 @@ export function combineWorktreeWithWorkspace(
       commit.expectedRevisions = expectedRevisions;
       await checkW5CompositionRevisions(commit);
       return admitW5Composition(attempt, () =>
-        whileCombining(() =>
-          combineWorktreeWithWorkspaceAdmitted(request, commit, attempt),
-        ),
+        combineWorktreeWithWorkspaceAdmitted(request, commit, attempt),
       );
     },
   );
@@ -1036,6 +889,7 @@ export function combineWorktreeWithWorkspace(
 
 export type WorkspacePromoteRequest = PromoteTemporaryWorkspaceRequest &
   W5BoundaryOptions & {
+    /** A registered wire call's receipt scope and admission (W7b-4). */
     wireCall?: W5WireCall;
   };
 export function promoteTemporaryWorkspace(

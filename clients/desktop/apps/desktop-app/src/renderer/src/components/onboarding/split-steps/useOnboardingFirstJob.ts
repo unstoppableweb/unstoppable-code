@@ -17,22 +17,45 @@ import type { OnboardingProjects } from './useOnboardingProjects';
 const VIEW = 'canopy.onboarding_first_job_view';
 const SUBMIT = 'canopy.onboarding_first_job_submit';
 
+/**
+ * How long the step waits, once open, for the GitHub CLI and the project
+ * search to answer before it chooses its jobs with what it knows. The search
+ * usually answered long before; the bubbles' entrance hides the wait.
+ */
 const SIGNALS_WAIT_MS = 1500;
 
+/** The project question's choice that opens the folder chooser. */
 export const OTHER_PROJECT = 'other';
 
 export interface OnboardingFirstJob {
+  /** The jobs the step shows, or `null` until they are chosen. */
   readonly choice: FirstJobChoice | null;
   readonly picked: FirstJob | null;
   readonly pick: (id: string | null) => void;
+  /** The picked job's text answer (a topic, a few words, the request). */
   readonly answer: string;
   readonly setAnswer: (text: string) => void;
+  /** The tour's project: one the search found, or one chosen with Other…. */
   readonly projectId: string | null;
   readonly chooseProject: (id: string) => void;
+  /** Start can be pressed: the picked job's question is answered. */
   readonly ready: boolean;
+  /**
+   * What the app does once the dialog closes, from the step as it is: the
+   * picked job, or Skip with nothing picked. Sends the submit event.
+   */
   readonly submit: () => FirstJobHandoff;
 }
 
+/**
+ * The first-job step's state (CAN-10444). Its jobs are chosen once, when it
+ * first opens, from the GitHub CLI's sign-in and the first-run project
+ * search, so a late answer never swaps the bubbles under the person.
+ *
+ * @param enabled The bot steps show: the GitHub CLI is asked from then on,
+ *   so it has answered by the time the step opens.
+ * @param showing The step is on screen.
+ */
 export function useOnboardingFirstJob(
   enabled: boolean,
   showing: boolean,
@@ -51,6 +74,7 @@ export function useOnboardingFirstJob(
     repositoryCount: projects.repositoryCount,
     projectFound: projects.importable.length > 0,
   };
+  // Read by the choice below when it is made, from an effect or a timer.
   const latestSignals = useRef(signals);
   useLayoutEffect(() => {
     latestSignals.current = signals;
@@ -69,6 +93,7 @@ export function useOnboardingFirstJob(
     return (): void => window.clearTimeout(timer);
   }, [showing, choice, signalsKnown]);
 
+  // Each time the step opens with its jobs.
   const jobSet = choice?.set ?? null;
   useEffect(() => {
     if (!showing || jobSet === null) return;
@@ -83,6 +108,9 @@ export function useOnboardingFirstJob(
   }, [showing, jobSet]);
 
   const picked = choice?.jobs.find((job) => job.id === pickedId) ?? null;
+  // The project question starts on the most recent project found. A project
+  // the person chose stays chosen; if a later search drops it, nothing is
+  // chosen and Start waits, rather than the tour moving to another project.
   const projectId =
     chosenProject === null
       ? (projects.importable[0]?.id ?? null)
@@ -100,6 +128,7 @@ export function useOnboardingFirstJob(
   const ready =
     picked !== null &&
     firstJobAnswered(picked, answer) &&
+    // Not while a folder chosen with Other… is searched.
     !(picked.question.kind === 'project' && projects.choosing);
 
   return {

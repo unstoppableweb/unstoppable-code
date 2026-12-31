@@ -18,10 +18,6 @@ import { useActivityStore } from '@/stores/activityStore';
 import { useChatStore } from '@/stores/chatStore';
 import { openRunComments } from '@/stores/runCommentsStore';
 import { useGitHubStore } from '@/stores/githubStore';
-import {
-  chatFailurePlace,
-  raiseActionFailure,
-} from '@/stores/actionFailureStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import type { SharedRunMetadata } from '@canopy/desktop-shared/types';
@@ -34,6 +30,7 @@ const UNSHARE_LABEL = 'Unshare';
 const UNSHARING_LABEL = 'Unsharing…';
 const COMMENTS_LABEL = 'Comments';
 
+/** Menu/aria label carrying the unread-comment count when there is one. */
 function commentsLabel(unreadCount: number): string {
   return unreadCount > 0
     ? `${COMMENTS_LABEL} (${unreadCount > 9 ? '9+' : unreadCount})`
@@ -61,6 +58,7 @@ export interface ShareSessionControlProps {
   ) => void;
 }
 
+/** Unified team and organization redacted session-sharing control. */
 export function ShareSessionControl({
   projectId,
   worktreeId,
@@ -86,6 +84,9 @@ export function ShareSessionControl({
   const shareEntryVisible = useTeamOrgShareEntryVisible(isShared);
   const shareDisabled = busy || !hasMessages;
   const resolvedTestId = testId ?? BASE_TEST_ID;
+  // Comments left by reviewers since the user last opened the panel (CAN-397).
+  // Tracked in `SharedRunMetadata` by the main-process poller — the desktop
+  // never stores the comments themselves.
   const unreadComments = visibleSharedRun?.unreadCommentCount ?? 0;
 
   const openComments = useCallback((): void => {
@@ -104,43 +105,47 @@ export function ShareSessionControl({
     [chatId, onAfterSelect, onOpenShare, share, title, visibleSharedRun],
   );
 
-  const handleUnshare = useCallback(async (): Promise<void> => {
+  const handleUnshare = useCallback((): void => {
     setUnsharing(true);
-    let canonicalCleared = false;
-    try {
-      await useChatStore
-        .getState()
-        .setSharedRun(projectId, worktreeId, chatId, undefined);
-      canonicalCleared = true;
-      const result = await unshareRun(projectId, worktreeId, chatId);
-      if (isCoworkChatTarget(projectId)) {
-        void useStandaloneChatStore.getState().refreshWorkEntries();
+    void (async (): Promise<void> => {
+      let canonicalCleared = false;
+      try {
+        await useChatStore
+          .getState()
+          .setSharedRun(projectId, worktreeId, chatId, undefined);
+        canonicalCleared = true;
+        const result = await unshareRun(projectId, worktreeId, chatId);
+        if (isCoworkChatTarget(projectId)) {
+          void useStandaloneChatStore.getState().refreshWorkEntries();
+        }
+        addToast(
+          result.unshared ? 'Session unshared.' : 'Session already unshared.',
+          'success',
+          undefined,
+          { projectId, worktreeId },
+        );
+      } catch (error) {
+        if (canonicalCleared && sharedRun) {
+          try {
+            await useChatStore
+              .getState()
+              .setSharedRun(projectId, worktreeId, chatId, sharedRun);
+          } catch {
+            // Preserve the original cloud-revocation failure for the user.
+          }
+        }
+        addToast('Failed to unshare session.', 'error', undefined, {
+          caught: error,
+          projectId,
+          worktreeId,
+        });
+      } finally {
+        setUnsharing(false);
       }
-      addToast(
-        result.unshared ? 'Session unshared.' : 'Session already unshared.',
-        'success',
-        undefined,
-        { projectId, worktreeId },
-      );
-    } catch (error) {
-      if (canonicalCleared && sharedRun) {
-        try {
-          await useChatStore
-            .getState()
-            .setSharedRun(projectId, worktreeId, chatId, sharedRun);
-        } catch {}
-      }
-      raiseActionFailure(chatFailurePlace({ projectId, worktreeId, chatId }), {
-        source: 'chat-unshare',
-        message: "Couldn't stop sharing this chat.",
-        caught: error,
-        retry: handleUnshare,
-      });
-    } finally {
-      setUnsharing(false);
-    }
+    })();
   }, [addToast, chatId, projectId, sharedRun, unshareRun, worktreeId]);
 
+  // Comments lives in the panel's ⚙ menu (CAN-8226).
   const panelMenuItems: readonly SharePanelMenuItem[] = [
     {
       key: 'comments',
@@ -222,11 +227,12 @@ export function ShareSessionControl({
           </MenuItemIcon>
           <span>{commentsLabel(unreadComments)}</span>
         </MenuItem>
+        {/* Ending the share is its own last group. */}
         <MenuDivider />
         <MenuItem
           disabled={unsharing}
           onClick={(): void => {
-            void handleUnshare();
+            handleUnshare();
             onAfterSelect?.();
           }}
           data-testid={`${resolvedTestId}-unshare`}
@@ -242,6 +248,8 @@ export function ShareSessionControl({
     );
   }
 
+  // The label is always Share; the glyph shows who has access and the
+  // tooltip names them (CAN-8226).
   const state = shareAccessButtonState(
     scopedShareAccess({
       scope: visibleSharedRun?.shareScope ?? 'private',

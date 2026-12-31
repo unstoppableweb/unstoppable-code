@@ -25,17 +25,24 @@ import {
 const READY: ProviderConnection = { kind: 'ready' };
 const NOT_CONNECTED: ProviderConnection = { kind: 'not-connected' };
 
+/** A row before its group is derived from its action and outcome. */
 type UngroupedRow<TModel extends ProviderChoiceModel> = Omit<
   ProviderChoiceRow<TModel>,
   'group'
 >;
 
+/** The target's model, when the target names one. */
 function targetModel<TModel extends ProviderChoiceModel>(
   target: ProviderChoiceTarget<TModel>,
 ): TModel | undefined {
   return target.kind === 'set-up' ? undefined : target.model;
 }
 
+/**
+ * "Stays on the target's model", labelled with it when known. A matched
+ * `route` is always kept, even under the target's own id, so the host
+ * dispatches it on that source.
+ */
 function sameModel<TModel extends ProviderChoiceModel>(
   target: ProviderChoiceTarget<TModel>,
   route?: TModel,
@@ -48,6 +55,12 @@ function sameModel<TModel extends ProviderChoiceModel>(
   };
 }
 
+/**
+ * What choosing a source does to the chat's model, before its connection is
+ * considered. Unsupported and blocked sources are unavailable whatever the
+ * model; otherwise the source runs the target's model, offers its default
+ * (`continue-chat` only), or cannot help.
+ */
 function modelOutcome<TModel extends ProviderChoiceModel>(
   facts: AnyProviderSourceFacts<TModel>,
   target: ProviderChoiceTarget<TModel>,
@@ -62,20 +75,28 @@ function modelOutcome<TModel extends ProviderChoiceModel>(
       detail: facts.blockedReason,
     };
   }
+  // Set up has no model to fit: every supported source can be connected.
   if (facts.runsTargetModel || target.kind === 'set-up') {
     return sameModel(target);
   }
   if (target.kind === 'run-model') {
     return { kind: 'unavailable', reason: 'model-not-offered' };
   }
+  // The source's own route for the chat's model under another id: the chat
+  // stays on its model, and the host dispatches `route`.
   if (facts.equivalentModel !== undefined) {
     return sameModel(target, facts.equivalentModel);
   }
+  // Never a switch to an empty target: no default means nothing to offer.
   return facts.defaultModel !== undefined
     ? { kind: 'switch-model', target: facts.defaultModel }
     : { kind: 'unavailable', reason: 'no-runnable-model' };
 }
 
+/**
+ * The current row's outcome: it already bills the chat, so only a
+ * `run-model` pick for a model it does not offer changes anything.
+ */
 function currentOutcome<TModel extends ProviderChoiceModel>(
   facts: AnyProviderSourceFacts<TModel>,
   target: ProviderChoiceTarget<TModel>,
@@ -85,6 +106,11 @@ function currentOutcome<TModel extends ProviderChoiceModel>(
     : sameModel(target);
 }
 
+/**
+ * Sources set up in the host's settings rather than signed in to: the AI
+ * gateway and a local Ollama. Their not-connected action is Set up, and they
+ * list models only once set up.
+ */
 function isSetUpSource(source: ProviderSourceId): boolean {
   return source === 'gateway' || source === 'ollama';
 }
@@ -99,6 +125,9 @@ function accountRow<TModel extends ProviderChoiceModel>(
     ? 'set-up'
     : 'connect';
   if (isCurrent) {
+    // A signed-out current source offers Reconnect: reconnecting is how
+    // this chat keeps going on the same model. Otherwise it offers nothing;
+    // a header explains why it stopped.
     const outcome = currentOutcome(facts, target);
     const reconnect =
       connection.kind === 'not-connected' &&
@@ -113,6 +142,11 @@ function accountRow<TModel extends ProviderChoiceModel>(
     };
   }
   const outcome = modelOutcome(facts, target);
+  // A gateway (or an own API key, `modelsAfterConnect`) lists its models only
+  // once set up, so before that "no runnable model" still offers Set up or
+  // Connect, the step that would find one. Subscription rows know their
+  // default without signing in, so signing in would not find one: they keep
+  // "no runnable model".
   const notConnectedYet =
     (isSetUpSource(facts.source) || facts.modelsAfterConnect === true) &&
     connection.kind === 'not-connected' &&
@@ -189,6 +223,8 @@ function creditsRow<TModel extends ProviderChoiceModel>(
 ): UngroupedRow<TModel> {
   const spendable = facts.balance === 'spendable';
   const connection = spendable ? READY : NOT_CONNECTED;
+  // The purchase decision is resolveCreditsPrompt's, unchanged: guest,
+  // buyer, organization member and pending rules live there alone.
   const creditsPrompt = resolveCreditsPrompt({
     billingEnabled: facts.billingEnabled,
     viewer: facts.viewer,
@@ -216,6 +252,8 @@ function creditsRow<TModel extends ProviderChoiceModel>(
       creditsPrompt,
     };
   }
+  // The current source with an empty balance still offers its purchase:
+  // buying is how this chat keeps going on the same model.
   if (outcome.kind === 'unavailable') {
     return {
       source: 'credits',
@@ -244,6 +282,7 @@ function isUsableNow(row: UngroupedRow<ProviderChoiceModel>): boolean {
   );
 }
 
+/** Which group a row belongs to, by what it can do now; first match wins. */
 function rowGroup(row: UngroupedRow<ProviderChoiceModel>): ProviderChoiceGroup {
   if (row.connection.kind === 'checking') return 'unavailable';
   switch (row.action) {
@@ -261,6 +300,10 @@ function rowGroup(row: UngroupedRow<ProviderChoiceModel>): ProviderChoiceGroup {
   }
 }
 
+/**
+ * The current source still runs the target (a `run-model` pick of a model
+ * it offers): ready, though it offers no button and is never recommended.
+ */
 function isUsableCurrent(row: UngroupedRow<ProviderChoiceModel>): boolean {
   return (
     row.isCurrent &&
@@ -289,6 +332,13 @@ function compareRows(
   );
 }
 
+/**
+ * A `set-up` row: what the source needs before it can run chats, with no
+ * model to keep. A connected source offers nothing (the host renders its own
+ * Change control); one not connected offers Connect or Set up; credits keep
+ * their purchase while empty. Unsupported and blocked sources still read
+ * unavailable.
+ */
 function setUpRow<TModel extends ProviderChoiceModel>(
   facts: AnyProviderSourceFacts<TModel>,
   input: ProviderChoiceInput<TModel>,
@@ -316,6 +366,48 @@ function setUpRow<TModel extends ProviderChoiceModel>(
   };
 }
 
+/**
+ * The one decision every provider-choice surface makes: which sources a chat
+ * can move to, what each does to its model, which action each row offers,
+ * which row a list emphasizes, and the single button a recovery notice
+ * shows. Pure; each host supplies the facts it already reads and renders the
+ * rows in its own placement.
+ *
+ * - Outcome (`continue-chat`): a source that runs the chat's model, or has
+ *   its own route for it under another id (`equivalentModel`, dispatched as
+ *   `route`), stays on the model; otherwise it switches to its default, or
+ *   cannot help. Unsupported and blocked sources are unavailable first.
+ * - Groups: `ready` when it can be used now (or, for a `run-model` pick, is
+ *   the current source and runs the model); `needs-setup` for connect, set
+ *   up and the credits purchase steps (including a gateway not set up yet,
+ *   whose model is unknown); `unavailable` for a row still checking, one that
+ *   needs an admin, or one that offers nothing.
+ * - Rows: sorted by group, then same-model before switch-model before
+ *   unavailable, then {@link PROVIDER_SOURCE_ORDER} as a tie-break only.
+ *   No source is boosted; credits gets no boost and no penalty. Between two
+ *   rows with the same outcome, that fixed order alone decides which is
+ *   `recommended`.
+ * - Current: always returned as `current`. In `continue-chat` mode it stays
+ *   in `rows` only when it offers an action (Reconnect when signed out, the
+ *   credits purchase when empty), because the list's header explains it
+ *   otherwise. A `run-model` pick keeps it listed with action `none`.
+ * - Recommended: the first `ready` row with a `use` action, so a same-model
+ *   row wins over a switch; `null` when nothing is ready. It is set even when
+ *   several rows are ready, so the list still shows one primary button while
+ *   `primary` reads Switch provider.
+ * - Primary, `continue-chat` only: "Continue with X" when exactly one row
+ *   other than `current` can be used now; X is always `recommended`. Rows
+ *   that need connecting, setting up or buying never count, and a `checking`
+ *   row never counts, so the label can settle from Switch to Continue once
+ *   but not back after a click. Otherwise Switch provider, or Choose
+ *   provider when the chat has no current source. `run-model` entry points
+ *   always open the list (Choose provider).
+ * - `set-up` (first run, the web first-visit card): every source the host
+ *   supplies is listed in the host's order, connected ones included, so a
+ *   row never moves when it connects. Each row's `group` is still derived,
+ *   though a flat list ignores it. Nothing is recommended and the primary is
+ *   Choose provider.
+ */
 export function resolveProviderChoices<
   TModel extends ProviderChoiceModel = ProviderChoiceModel,
 >(input: ProviderChoiceInput<TModel>): ProviderChoices<TModel> {

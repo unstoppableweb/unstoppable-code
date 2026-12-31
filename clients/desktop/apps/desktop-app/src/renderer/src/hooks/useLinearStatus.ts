@@ -9,10 +9,21 @@ import {
   subscribeToConnectionChange,
 } from '@/lib/integrationConnectionEvents';
 
+/*
+ * CAN-10582: the renderer never holds the saved Linear key. It reads whether
+ * one is saved, and asks main for the saved key's verdict, which core-daemon
+ * computes over its mirror. Every surface shares one verdict. A connection
+ * change in this window drops it; a presence read showing a newer key
+ * revision (a key written from another window or a Remote Control client)
+ * drops it too, so the next reader checks again.
+ */
+
 let cache: LinearStatus | null = null;
 let pending: Promise<void> | null = null;
 let generation = 0;
 const listeners = new Set<() => void>();
+// Lives as long as the cache: a save that lands after the last reader
+// unmounts must still drop the verdict it outdated.
 let watchingConnectionChange = false;
 let knownRevision: number | null = null;
 
@@ -47,11 +58,13 @@ function checkSavedKey(): void {
   const started = generation;
   pending = window.api
     .validateLinearToken()
-    .catch((): LinearStatus => ({
-      authenticated: false,
-      displayName: null,
-      error: 'Failed to validate token.',
-    }))
+    .catch(
+      (): LinearStatus => ({
+        authenticated: false,
+        displayName: null,
+        error: 'Failed to validate token.',
+      }),
+    )
     .then((status) => {
       if (started !== generation) return;
       cache = status;
@@ -60,6 +73,10 @@ function checkSavedKey(): void {
     });
 }
 
+/**
+ * Reads whether a Linear key is saved. Every presence read goes through here,
+ * so a revision newer than the verdict's drops it.
+ */
 export async function readLinearCredentialPresence(): Promise<
   LinearCredentialPresence | CredentialReadFailure
 > {
@@ -69,11 +86,13 @@ export async function readLinearCredentialPresence(): Promise<
 }
 
 function noteRevision(revision: number): void {
+  // A read that started before a newer one answered says nothing new.
   if (knownRevision !== null && revision <= knownRevision) return;
   knownRevision = revision;
   if (cache !== null || pending !== null) invalidateLinearStatusCache();
 }
 
+/** Drops the saved key's verdict; mounted readers check again. */
 export function invalidateLinearStatusCache(): void {
   generation += 1;
   cache = null;
@@ -81,11 +100,17 @@ export function invalidateLinearStatusCache(): void {
   emit();
 }
 
+/**
+ * The saved Linear key's verdict, or null while it is checked or when no key
+ * is saved. `recheck` drops the verdict and checks again.
+ */
 export function useSavedLinearStatus(stored: boolean): {
   status: LinearStatus | null;
   recheck: () => void;
 } {
   const status = useSyncExternalStore(subscribe, readCache);
+  // An invalidation during a running check leaves `status` null both before
+  // and after, so the generation is what re-runs the check.
   const checkGeneration = useSyncExternalStore(subscribe, readGeneration);
   useEffect(() => {
     if (stored && status === null) checkSavedKey();
@@ -94,11 +119,31 @@ export function useSavedLinearStatus(stored: boolean): {
   return { status: stored ? status : null, recheck };
 }
 
+/**
+ * Whether Linear is usable right now — the one place any Linear-gated surface
+ * should ask, instead of re-implementing the "is a key saved, then check it"
+ * dance locally.
+ *
+ * Presence is re-read on `LINEAR_CONNECTION_CHANGED_EVENT` as well as at
+ * mount. Without that, long-lived surfaces (the Home branch picker and the
+ * composer `+` menu both sit inside page trees that stay mounted while the
+ * Settings overlay is open) keep serving their mount-time snapshot and go on
+ * telling the user to connect a key they already connected.
+ */
 export function useLinearAvailability(): {
   status: LinearStatus | null;
   available: boolean;
+  /**
+   * False until the presence read resolves. `status === null` alone cannot
+   * distinguish "still loading" from "no key saved" — with no key the status
+   * stays null forever — so status-chip surfaces (the CAN-788 checklist
+   * provider rows) need this to avoid presenting either a permanent
+   * "Checking" or a premature "Not connected".
+   */
   tokenLoaded: boolean;
+  /** A key is saved (it may still fail its check). */
   tokenPresent: boolean;
+  /** Failed secure-storage reads are unknown connection state. */
   tokenReadFailed: boolean;
 } {
   const [presence, setPresence] = useState<{
@@ -123,6 +168,10 @@ export function useLinearAvailability(): {
           }
         })
         .catch(() => {
+          // Leave Linear disabled. IPC can fail on decryption/safeStorage
+          // errors, and an unhandled rejection here would surface as a
+          // renderer error. The read still counts as resolved so consumers
+          // stop reporting a loading state.
           if (!cancelled && sequence === reloadSequence) {
             setPresence({ loaded: true, stored: false, failed: true });
           }

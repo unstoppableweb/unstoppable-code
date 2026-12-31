@@ -3,11 +3,18 @@ import {
   type SafetyDenyReason,
 } from '../../canopy-core/approval-safety';
 
+/**
+ * Chat parts for the desktop transcript's origin and change markers
+ * (CAN-9201): what started a chat (a hook, an automation, a rebase or pull
+ * request workflow), files rolled back, a Claude Code sync warning, and a
+ * command the safety rules refused. Each mirrors a desktop block that rides a
+ * `system` message. The owner's Remote Control wire carries them; publishing
+ * a chat leaves them out.
+ */
 export const REMOTE_CONTROL_CHAT_ORIGIN_MARKER_KINDS = [
   'hook_start',
   'automation_start',
   'terminal_sync_warning',
-  'session_restart',
   'revert',
   'rebase_resolution',
   'pull_request_workflow',
@@ -17,11 +24,11 @@ export const REMOTE_CONTROL_CHAT_ORIGIN_MARKER_KINDS = [
 export type RemoteControlChatOriginMarkerKind =
   (typeof REMOTE_CONTROL_CHAT_ORIGIN_MARKER_KINDS)[number];
 
+/** A marker part's data, with `kind` naming its part kind. */
 export type RemoteControlChatOriginMarker = { occurredAt: number } & (
   | { kind: 'hook_start'; hookName: string }
   | { kind: 'automation_start'; activityName?: string }
   | { kind: 'terminal_sync_warning'; message?: string }
-  | { kind: 'session_restart'; provider?: string }
   | { kind: 'revert'; fileCount: number }
   | {
       kind: 'rebase_resolution';
@@ -31,6 +38,7 @@ export type RemoteControlChatOriginMarker = { occurredAt: number } & (
     }
   | {
       kind: 'pull_request_workflow';
+      /** Desktop's workflow kind; a renderer shows unknown ones neutrally. */
       workflow: string;
       repoName?: string;
       branchName?: string;
@@ -51,6 +59,7 @@ const ORIGIN_MARKER_KINDS: ReadonlySet<string> = new Set(
   REMOTE_CONTROL_CHAT_ORIGIN_MARKER_KINDS,
 );
 
+/** A marker part's data, or undefined when it is malformed. */
 export function readRemoteControlChatOriginMarker(
   kind: string,
   data: unknown,
@@ -79,8 +88,6 @@ export function readRemoteControlChatOriginMarker(
       return { kind, occurredAt, ...optional('activityName') };
     case 'terminal_sync_warning':
       return { kind, occurredAt, ...optional('message') };
-    case 'session_restart':
-      return { kind, occurredAt, ...optional('provider') };
     case 'revert': {
       const fileCount = record.fileCount;
       return typeof fileCount === 'number' &&

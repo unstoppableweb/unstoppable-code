@@ -1,3 +1,15 @@
+// Antigravity launch scenario (CAN-6720): the cost of opening the shared
+// Antigravity runtime through ACP initialization with Google's signed CLI,
+// cold (a new file identity) and warm (its launch-check verdict cached), and
+// the launch check on its own. With `--baseline-root`, the baseline and the
+// candidate checkouts are sampled in ABBA order with identical host bytes and
+// judged with the suite's noise-aware verdicts.
+//
+// Google's signed CLI is not redistributable, so it is never fetched. Pass a
+// copy of the official release with `--executable`. The file is only read and
+// cloned: every launch runs a fresh clone, with a temporary home, data
+// directory and profile, so no shared installation, profile or credential is
+// used. Without a qualifying executable the scenario reports `unavailable`.
 import { build } from 'esbuild';
 import { execFileSync, fork, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -32,10 +44,19 @@ const INTEGRITY_MODULE =
 const SPAWN_MODULE =
   'packages/desktop-shared/src/node/provider-process/spawn.ts';
 const COMMAND_TIMEOUT_MS = 120_000;
+/** A host gets this long to close its runtime after SIGTERM, then SIGKILL. */
 const HOST_STOP_GRACE_MS = 5_000;
 const DEFAULTS = Object.freeze({ repeat: 10, warmups: 1, cachedSamples: 50 });
+/** Timing metrics a matched comparison judges; both arms report them. */
 const COMPARED_METRICS = Object.freeze(['openColdMs', 'openWarmMs']);
+/**
+ * Only the launch check names Google's signing team. Its absence from a
+ * bundle shows that an arm without the check module did not bring it in under
+ * another path. The arm with the module is proven by the import graph
+ * instead: its runtime must import the check.
+ */
 const LAUNCH_CHECK_MARKER = 'EQHXZ8M8AV';
+/** What a result from this scenario cannot qualify on its own. */
 const LIMITS = Object.freeze([
   'Measures the shared runtime open only, not desktop startup or a chat turn.',
   'Not a packaged app: the host is an esbuild bundle of source, not a release-signed, notarized build (CAN-6717).',
@@ -64,6 +85,7 @@ function git(root, args) {
   }
 }
 
+/** Bundles the host against `root`'s runtime; the host bytes never change. */
 export async function buildHost(root, outfile) {
   const integrity = existsSync(join(root, INTEGRITY_MODULE));
   const packageJson = JSON.parse(
@@ -87,6 +109,8 @@ export async function buildHost(root, outfile) {
     target: 'node24',
     absWorkingDir: root,
     logLevel: 'error',
+    // The globals the bundled runtime reads; a checkout that adds one must be
+    // given it here, or its bundle fails to build or run.
     define: {
       __CANOPY_ANTIGRAVITY_CLI__:
         JSON.stringify(packageJson['antigravity-cli']) ?? 'undefined',
@@ -100,6 +124,7 @@ export async function buildHost(root, outfile) {
       {
         name: 'antigravity-launch-runtime',
         setup(builder) {
+          // The host's placeholder becomes this checkout's runtime.
           builder.onResolve(
             { filter: /^\.\/antigravity-launch-runtime\.mjs$/ },
             (args) =>
@@ -146,6 +171,8 @@ export function startHost(bundle, env) {
   });
   let stderr = '';
   child.stderr.on('data', (chunk) => (stderr = (stderr + chunk).slice(-8192)));
+  // An IPC failure surfaces through the request it affects, never as an
+  // unhandled event.
   child.on('error', () => undefined);
   const gone = () => child.exitCode !== null || child.signalCode !== null;
   let next = 0;
@@ -178,6 +205,10 @@ export function startHost(bundle, env) {
         if (error) finish(error);
       });
     });
+  /**
+   * SIGTERM lets the host close its open runtime, which stops the CLI's
+   * group; a host still running after the grace is killed.
+   */
   const stop = async () => {
     if (gone()) return;
     const exited = new Promise((done) => child.once('exit', done));
@@ -198,8 +229,15 @@ export function startHost(bundle, env) {
   return { request, stop };
 }
 
+/** How each sample's copies of the CLI are made; recorded in the result. */
 const CLONE_METHOD = 'clonefile(2)';
 
+/**
+ * Calls clonefile(2) itself, which clones or fails (for example across
+ * volumes) and never falls back to a copy, as Node's COPYFILE_FICLONE and
+ * `cp -c` do. A success is therefore a verified clone: a new file identity
+ * that shares the release's blocks.
+ */
 const CLONEFILE = `
 import ctypes, os, sys
 libc = ctypes.CDLL(None, use_errno=True)
@@ -222,6 +260,11 @@ async function cloneExecutable(source, target) {
   return target;
 }
 
+/**
+ * Private directories for one host process; nothing shared is reachable.
+ * Their preparation, clones included, is timed before the host starts, so
+ * it is outside every measured open.
+ */
 async function sampleSandbox(executable) {
   const started = performance.now();
   const root = await realpath(
@@ -249,6 +292,11 @@ async function sampleSandbox(executable) {
   }
 }
 
+/**
+ * The same for every arm and sample, apart from the sample's own private
+ * directories. The update opt-out is set here because the candidate runtime
+ * sets it and the baseline does not; the CLI inherits it in both.
+ */
 function hostEnvironment(paths) {
   return {
     PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
@@ -260,7 +308,9 @@ function hostEnvironment(paths) {
   };
 }
 
+/** The file system of the volume holding `path`, from the mount table. */
 function volumeOf(path) {
+  // `df` resolves firmlinks to the volume that really holds the path.
   const df = spawnSync('/bin/df', ['-P', path], { encoding: 'utf8', env: {} });
   const row = df.stdout?.trim().split('\n')[1]?.split(/\s+/);
   if (df.status !== 0 || !row || row.length < 6) return null;
@@ -275,6 +325,7 @@ function volumeOf(path) {
   return { device, mountPoint, type: null };
 }
 
+/** The recorded environment, with each sample's private paths named. */
 const RECORDED_ENVIRONMENT = Object.freeze(
   hostEnvironment({
     root: '<sample>',
@@ -309,6 +360,7 @@ async function runSample(arm, executable, cachedSamples) {
   }));
 }
 
+/** The names of the file's extended attributes, or null when unreadable. */
 function extendedAttributes(file) {
   const read = spawnSync('/usr/bin/xattr', [file], {
     encoding: 'utf8',
@@ -318,6 +370,7 @@ function extendedAttributes(file) {
   return read.stdout.split('\n').filter(Boolean).sort();
 }
 
+/** The code signature `codesign` reports, or why it reports none. */
 function signatureIdentity(file) {
   const read = spawnSync('/usr/bin/codesign', ['-dvv', file], {
     encoding: 'utf8',
@@ -341,6 +394,10 @@ function signatureIdentity(file) {
   };
 }
 
+/**
+ * Records the executable's identity and qualifies it with a checkout's own
+ * launch check. `reason` explains why it cannot be measured, or is null.
+ */
 async function qualifyExecutable(executable, arms) {
   if (process.platform !== 'darwin')
     return {
@@ -360,6 +417,8 @@ async function qualifyExecutable(executable, arms) {
     sha256: await sha256(executable),
     bytes: info.size,
     signature: signatureIdentity(executable),
+    // A quarantined download keeps its attributes in every clone, and
+    // Gatekeeper may then assess each clone at its first run.
     extendedAttributes: extendedAttributes(executable),
     qualified: false,
     qualifiedBy: checker?.side ?? null,
@@ -385,6 +444,11 @@ async function qualifyExecutable(executable, arms) {
   return { reason: null, identity };
 }
 
+/**
+ * Load admission decides first: a contended host cannot support a verdict.
+ * Neither can an arm whose source is dirty or unknown, since its commit
+ * would not name what was measured.
+ */
 export function concludeLaunchRun(hostLoad, comparison, arms = {}) {
   if (hostLoad?.status !== 'valid')
     return {
@@ -409,6 +473,7 @@ function armMetadata(arm) {
   return {
     root: arm.root,
     commit: git(arm.root, ['rev-parse', 'HEAD']),
+    // Unknown when git cannot read the tree; never assumed clean.
     dirty: status === null ? null : status.length > 0,
     integrity: arm.integrity,
     launchCheckInBundle: arm.launchCheckInBundle,
@@ -424,6 +489,7 @@ function summarizeArm(samples) {
     openColdMs: summarize(pick('openColdMs')),
     openWarmMs: summarize(pick('openWarmMs')),
     closeMs: summarize(pick('closeMs')),
+    // Outside every open: the sandbox and its clones, before the host.
     prepareMs: summarize(pick('prepareMs')),
   };
   if (samples.some((sample) => sample.verifyColdMs !== undefined)) {
@@ -507,6 +573,8 @@ async function runAntigravityLaunch({
       }
     }
     if (executable && process.platform === 'darwin') {
+      // One clone before anything else uses it, so a missing python3 or a
+      // volume that cannot clone is reported as itself.
       const probe = join(work, 'clone-preflight', 'agy');
       try {
         await cloneExecutable(resolve(executable), probe);
@@ -545,10 +613,14 @@ async function runAntigravityLaunch({
         result.arms[side] = armMetadata(arms[side]);
       }
     } catch (error) {
+      // A checkout that does not build, or whose bundle disagrees with it
+      // about the launch check, is an error, not a refusal.
       result.status = 'failed';
       result.reason = `A host could not be built: ${String(error?.message ?? error).split('\n')[0]}`;
       return await finish(result, output);
     }
+    // This scenario measures the launch check, so the candidate must carry
+    // it; a baseline may have it or not, and the arms record which.
     if (!arms.candidate.integrity) {
       result.reason =
         'The candidate checkout lacks the Antigravity launch check this scenario measures.';
@@ -568,6 +640,8 @@ async function runAntigravityLaunch({
         for (const side of sides)
           await runSample(arms[side], absolute, cachedSamples);
 
+      // Admission covers the recorded schedule only, not builds, warmups or
+      // qualification.
       const measurement = startHostMeasurement();
       const schedule = baselineRoot
         ? interleavedSchedule(repeat)
@@ -595,12 +669,14 @@ async function runAntigravityLaunch({
           `Samples reported missing or different runtime versions: ${[...versions].join(', ')}.`,
         );
       result.executable.version = version;
+      // A tree that changed while it was measured does not name what ran.
       for (const side of sides) {
         const after = armMetadata(arms[side]);
         result.arms[side].dirtyAfter = after.dirty;
         result.arms[side].commitAfter = after.commit;
       }
     } catch (error) {
+      // The samples taken and the host load so far are kept with the reason.
       result.status = 'failed';
       result.reason = String(error?.message ?? error).split('\n')[0];
       return await finish(result, output);
@@ -632,6 +708,7 @@ async function runAntigravityLaunch({
     );
     return await finish(result, output);
   } catch (error) {
+    // Anything not refused or failed above still leaves a result.
     result.status = 'failed';
     result.reason = String(error?.message ?? error).split('\n')[0];
     return await finish(result, output);
@@ -708,6 +785,8 @@ if (process.argv[1] === driverPath) {
         2,
       ),
     );
+    // A failed run is an error; an unavailable one is a refusal with a
+    // reason, and a measured one exits 0 whatever its conclusion.
     if (result.status === 'failed') process.exitCode = 1;
   }
 }

@@ -16,20 +16,28 @@ import {
   withTimeout,
 } from './page-model-cdp';
 
+/** Bound for one password-history bridge call. */
 const HISTORY_TIMEOUT_MS = 2_000;
 
+/** Most inputs asked about per build; the rest stay unknown (D6). */
 export const MAX_TRACKER_QUERIES = 200;
 
 export interface HistoryCollection {
+  /**
+   * Password history of every input the model needs it for, by tree node.
+   * An input without an entry is unknown, and unknown counts as secret.
+   */
   history: Map<DomTreeNode, ControlHistory>;
   summary: BrowserPageModel['trackerHistory'];
 }
 
 interface ScopedInput {
   node: DomTreeNode;
+  /** `preload` is main-frame light DOM, which the preload tracks. */
   scope: TrackerScope | 'preload';
 }
 
+/** A frame's inputs, light DOM and shadow roots, not child documents. */
 function inputsOf(context: FrameContext, isRoot: boolean): ScopedInput[] {
   const inputs: ScopedInput[] = [];
   const pending: Array<{ node: DomTreeNode; inShadow: boolean }> = [
@@ -45,6 +53,7 @@ function inputsOf(context: FrameContext, isRoot: boolean): ScopedInput[] {
         scope: inShadow ? 'shadow' : isRoot ? 'preload' : 'light',
       });
     }
+    // Model order: a host's shadow tree comes before its light children.
     for (let index = node.children.length - 1; index >= 0; index -= 1) {
       pending.push({ node: node.children[index], inShadow });
     }
@@ -58,6 +67,7 @@ function inputsOf(context: FrameContext, isRoot: boolean): ScopedInput[] {
   return inputs;
 }
 
+/** Secret by its current type or autocomplete, in the tree or the snapshot. */
 function secretNow(context: FrameContext, node: DomTreeNode): boolean {
   const read = attributeReader(node.attributes);
   const info = context.capture.snapshot.nodes.get(node.backendNodeId);
@@ -91,6 +101,11 @@ function hasLabelAncestor(node: DomTreeNode): boolean {
   return false;
 }
 
+/**
+ * Whether an input's secrecy changes what can leak (D6): it has a live value
+ * (or the snapshot could not see it), a `value` attribute, or sits in a
+ * `<label>`, whose text the page may derive from it.
+ */
 function canLeak(context: FrameContext, node: DomTreeNode): boolean {
   const info = context.capture.snapshot.nodes.get(node.backendNodeId);
   if (info === undefined || info.inputValue === undefined) return true;
@@ -99,12 +114,18 @@ function canLeak(context: FrameContext, node: DomTreeNode): boolean {
   return hasLabelAncestor(node);
 }
 
+/** One holder's per-element answers, or undefined when it did not answer. */
 type HolderAnswers = Map<DomTreeNode, ControlHistory> | undefined;
 
 function isControlHistory(value: unknown): value is ControlHistory {
   return value === 'never' || value === 'was' || value === 'unknown';
 }
 
+/**
+ * The preload's history. For its own scope (main-frame light DOM) `false`
+ * is "never"; for inputs that moved into a shadow root (`remembered`) only
+ * `true` means anything.
+ */
 async function askPreload(
   deps: PageModelDeps,
   root: FrameContext,
@@ -149,6 +170,10 @@ async function askPreload(
   }
 }
 
+/**
+ * Asks one frame's tracker. An answer counts only if it is well formed and
+ * the frame still shows the captured document afterwards.
+ */
 async function askTracker(
   deps: PageModelDeps,
   context: FrameContext,
@@ -194,6 +219,7 @@ async function askTracker(
   }
 }
 
+/** Whether a tracker remembers any password; `unknown` on any failure. */
 async function askSummary(
   deps: PageModelDeps,
   context: FrameContext,
@@ -218,13 +244,16 @@ async function askSummary(
   }
 }
 
+/** An input's holders: the one for its current scope and the others. */
 interface Candidate {
   node: DomTreeNode;
   context: FrameContext;
   scope: TrackerScope | 'preload';
+  /** Within the per-build budget of inputs asked about trackers. */
   budgeted: boolean;
 }
 
+/** The holders outside a candidate's scope that can remember it. */
 function otherHolders(
   candidate: Candidate,
   isRoot: boolean,
@@ -234,6 +263,23 @@ function otherHolders(
   return [isRoot ? 'preload' : 'light'];
 }
 
+/**
+ * Password history for every input in the captured frames (decisions D2 to
+ * D6). History belongs to the element (D5): an input moved between light
+ * DOM and a shadow root, or between roots, is secret if any holder that can
+ * know it remembers it. Holders: the preload (main-frame light DOM), the
+ * isolated tracker (a child frame's light DOM) and the main-world tracker
+ * (shadow roots, any frame). Outside main-frame light DOM, "never" needs
+ * the current holder's "never" AND every other holder's vouch: an empty
+ * summary, or an available per-input answer that is not "was". Unknown
+ * summaries and failed asks fail closed. Main-frame light DOM preserves
+ * the legacy limit: its preload answer stands if the shadow holder is
+ * unavailable. A tracker outside the scope is asked only for summary "some";
+ * the preload is always asked about main-frame shadow inputs.
+ * An input secret by type or autocomplete needs none; one with nothing that
+ * could leak is never a password for output purposes and is not asked
+ * about (D6).
+ */
 export async function collectControlHistory(
   deps: PageModelDeps,
   contexts: FrameContext[],
@@ -251,6 +297,7 @@ export async function collectControlHistory(
     if (isRoot) rootContext = context;
     for (const { node, scope } of inputsOf(context, isRoot)) {
       if (scope === 'preload') {
+        // The preload answers for all of its scope, as in phase 04.
         preloadLight.push(node);
         if (!secretNow(context, node) && canLeak(context, node))
           candidates.push({ node, context, scope, budgeted: false });
@@ -268,6 +315,7 @@ export async function collectControlHistory(
     }
   }
 
+  // Which holders outside an input's scope remember anything, per frame.
   const memoryKey = (context: FrameContext, holder: TrackerScope): string =>
     `${holder}\u0000${context.registered.frameId}`;
   const memoryAsks = new Map<
@@ -332,6 +380,9 @@ export async function collectControlHistory(
     ]);
   const memory = new Map<string, TrackerMemory>(memories);
 
+  // Holders outside the scope that remember something are asked per input;
+  // main-frame light inputs take whatever budget the others left, and the
+  // rest are unknown, since a remembered password could be among them.
   const otherAsks = new Map<
     string,
     { context: FrameContext; holder: TrackerScope; inputs: DomTreeNode[] }

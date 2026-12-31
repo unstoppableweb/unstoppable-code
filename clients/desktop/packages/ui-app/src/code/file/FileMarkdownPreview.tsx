@@ -26,25 +26,47 @@ import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { FrontmatterBlock } from './FrontmatterBlock';
 import { parseFrontmatterAndBody } from './frontmatter';
 
+/** Absolute (navigable-as-is) URL schemes; everything else is host-relative. */
 function isExternalHref(href: string): boolean {
   return /^(https?:|mailto:|tel:)/i.test(href);
 }
 
+/** Local file reference only: no URL scheme, root path, or network path. */
 function isRelativeAssetSrc(src: string): boolean {
   return !/^[a-z][a-z\d+.-]*:/i.test(src) && !/^[\\/]/.test(src);
 }
 
+/**
+ * Read-only markdown preview built on the same shared markdown-to-jsx renderer
+ * as the chat transcript. Ported from the desktop `MarkdownPreview` but
+ * transport-neutral: relative link/image resolution is *injected* rather than
+ * reaching into `window.api`, so the browser-safe package stays host-agnostic.
+ *
+ * - External links (`http(s)`/`mailto`/`tel`) render as normal new-tab anchors.
+ * - Relative links call {@link onOpenRelativePath} when provided (desktop opens
+ *   a file tab); otherwise they render as inert text.
+ * - Relative image `src`s render only through {@link resolveAssetSrc}; remote
+ *   and unresolved sources stay inert so opening a preview cannot issue an
+ *   untrusted network request.
+ */
 export interface FileMarkdownPreviewProps {
   readonly content: string;
+  /** Opens an in-app target for a relative markdown link (e.g. a file tab). */
   readonly onOpenRelativePath?: (path: string) => void;
+  /** Rewrites a relative image `src` to a host-resolvable URL. */
   readonly resolveAssetSrc?: (
     src: string,
   ) => string | Promise<string | null> | null;
   readonly scrollBinding?: {
     readonly ref: (node: HTMLElement | null) => void;
     readonly onScroll: UIEventHandler<HTMLElement>;
+    /** Re-applies a persisted scroll position after embedded images load. */
     readonly onContentLoaded?: () => void;
   };
+  /**
+   * Where diagram pictures go. Omitted, they inherit the host's destination
+   * (a download).
+   */
   readonly diagramSaveDestination?: MermaidSaveDestination;
 }
 
@@ -94,11 +116,17 @@ function ResolvedMarkdownImage({
   );
 }
 
+/**
+ * Markdown options for file previews: link and image handling that keeps the
+ * preview host-neutral (see {@link FileMarkdownPreview}). Shared with the
+ * notebook preview so Markdown cells behave exactly like a Markdown file.
+ */
 const ATTACHMENT_SCHEME = 'attachment:';
 
 export function useFileMarkdownOptions(
   onOpenRelativePath: FileMarkdownPreviewProps['onOpenRelativePath'],
   resolveAssetSrc: FileMarkdownPreviewProps['resolveAssetSrc'],
+  /** Notebook cells: a validated `data:` URL for `attachment:<name>`. */
   resolveAttachmentSrc?: (name: string) => string | undefined,
 ): MarkdownOptions {
   return useMemo(() => {
@@ -125,6 +153,8 @@ export function useFileMarkdownOptions(
             </Button>
           );
         }
+        // No resolver on this host: render the link text inert rather than as a
+        // dead blue "link" the user would try to click.
         return (
           <span
             className="fg-secondary"
@@ -169,6 +199,8 @@ export function useFileMarkdownOptions(
       },
     } satisfies MarkdownOverrides);
     if (!resolveAttachmentSrc) return options;
+    // The shared sanitizer drops unknown schemes; let `attachment:` image
+    // sources reach the override above, which only resolves this cell's map.
     const sanitize = options.sanitizer;
     return {
       ...options,

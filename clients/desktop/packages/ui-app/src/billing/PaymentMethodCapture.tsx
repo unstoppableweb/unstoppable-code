@@ -19,6 +19,7 @@ const SETUP_ERROR = 'Unable to start card setup.';
 const SAVE_ERROR = 'Unable to save card.';
 const INCOMPLETE_ERROR = 'Card setup did not complete. Please try again.';
 
+/** The HTTP status a failed confirm call carries, when it has one. */
 function failureStatus(failure: unknown): number | null {
   if (
     typeof failure !== 'object' ||
@@ -33,19 +34,42 @@ function failureStatus(failure: unknown): number | null {
 type Status = 'loading' | 'ready' | 'error';
 
 export interface PaymentMethodModalProps {
+  /** Stripe publishable key — callers only mount this when Stripe is configured. */
   publishableKey: string;
+  /** Mint a SetupIntent for the account/org; returns its client secret. */
   createSetupIntent: () => Promise<{ clientSecret: string }>;
+  /**
+   * Confirm the succeeded SetupIntent server-side and return the saved card.
+   * Each surface binds its own account- vs org-scoped endpoint here.
+   */
   confirmPaymentMethod: (
     setupIntentId: string,
   ) => Promise<PaymentMethodSummary>;
   onClose: () => void;
   onSaved: (summary: PaymentMethodSummary) => void;
+  /** Modal heading. Defaults to "Add payment method". */
   title?: string;
+  /**
+   * Submit button label. Defaults to "Save card" (a pure card save). Immediate-
+   * charge subscribe flows pass e.g. "Pay $29.00" so the user sees they are
+   * being charged now, not just saving a card.
+   */
   submitLabel?: string;
+  /** Submit label while the confirm is in flight. Defaults to "Saving…". */
   submittingLabel?: string;
+  /** Test id for the modal shell; distinguishes the account vs org instance. */
   dataTestId?: string;
 }
 
+/**
+ * The single Stripe card-capture modal shared by the account billing section
+ * (CAN-1035) and the org Billing tab (CAN-1036). It owns the SetupIntent mint,
+ * the themed `<Elements>` + `<PaymentElement>`, and the confirm flow; the two
+ * surfaces differ only in which endpoints they hit, injected via
+ * {@link PaymentMethodModalProps.createSetupIntent} and
+ * {@link PaymentMethodModalProps.confirmPaymentMethod}. Keeping one component
+ * means the two "add a card" experiences cannot drift apart.
+ */
 export function PaymentMethodModal({
   onClose,
   title = 'Add payment method',
@@ -77,6 +101,12 @@ export interface PaymentMethodCaptureProps extends Pick<
   onCancel: () => void;
 }
 
+/**
+ * The card form on its own, without a dialog around it: the SetupIntent mint,
+ * the themed `<Elements>` + `<PaymentElement>`, and the confirm. The modal
+ * above is this in a dialog; the top-up checkout renders it in place of its
+ * amount step, so a missing card is fixed on the screen that found it.
+ */
 export function PaymentMethodCapture({
   publishableKey,
   createSetupIntent,
@@ -94,6 +124,9 @@ export function PaymentMethodCapture({
     () => getBrowserStripe(publishableKey),
     [publishableKey],
   );
+  // Theme the embedded PaymentElement to the current app theme. Computed once
+  // when the form opens (it is short-lived, so a live theme switch mid-add is
+  // not worth re-subscribing to).
   const appearance = useMemo(() => buildStripeAppearance(), []);
 
   useEffect(() => {
@@ -116,6 +149,8 @@ export function PaymentMethodCapture({
     return (): void => {
       cancelled = true;
     };
+    // createSetupIntent is a stable closure supplied by the caller; re-minting on
+    // an identity change would double-charge the SetupIntent flow.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -198,6 +233,9 @@ function PaymentForm({
       const summary = await confirmPaymentMethod(setupIntent.id);
       onSaved(summary);
     } catch (err) {
+      // An immediate charge the issuer refused (402) gets the decline copy;
+      // anything else the fixed fallback. The server's own text is never
+      // shown.
       setError(
         failureStatus(err) === 402 ? BILLING_CARD_DECLINED_ERROR : SAVE_ERROR,
       );
@@ -205,6 +243,11 @@ function PaymentForm({
     }
   };
 
+  // A banner left by an earlier failed submit describes a form state that no
+  // longer exists once Stripe reports the element complete, e.g. a Link card
+  // picked and SMS-verified after Pay was pressed too early (CAN-3714). Drop it
+  // then; keep it while the form is incomplete so an unfinished card or a
+  // failed Link verification still reads as blocked.
   const handleElementChange = (
     event: StripePaymentElementChangeEvent,
   ): void => {
@@ -213,6 +256,11 @@ function PaymentForm({
     }
   };
 
+  // The Stripe card form (with Link + save-info) can exceed the modal's 80vh
+  // cap, so the field region scrolls while the action row stays pinned as a
+  // footer. `min-h-0` on the form + scroll region lets them shrink below content
+  // height inside DialogModal's `overflow-hidden` flex column so the inner
+  // region — not the whole modal — is what scrolls.
   return (
     <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 pb-6 pt-4">

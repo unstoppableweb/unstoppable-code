@@ -41,12 +41,8 @@ import type { UnifiedPluginEntry } from '@canopy/ui-shared/lib/unified-plugin-en
 import { describeFiveFieldCron } from '@canopy/ui-shared/lib/cron-description';
 import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import { getAutomationTriggerLabel } from '@canopy/desktop-shared/lib/automations';
-import { scheduleWaitLabel } from '@canopy/desktop-shared/lib/automation-memory-hold';
-import { creditsHoldLabel } from '@canopy/desktop-shared/lib/automation-credits-hold';
-import type {
-  SharedAutomationDetail,
-  SharedAutomationInstallSource,
-} from '@canopy/protocol/automations';
+import { usageWaitLabel } from '@canopy/desktop-shared/lib/automation-usage-wait';
+import type { SharedAutomationDetail } from '@canopy/protocol/automations';
 import {
   toCuratedAutomationInstallSource,
   type CuratedAutomationDetail,
@@ -80,6 +76,15 @@ import {
   sharedResourceInstallLink,
 } from '@/lib/sharedResourceInstallLink';
 
+/**
+ * Marketplace detail surfaces for the three automation sources: a local
+ * automation, a team-shared one, and a curated catalog entry. Each is a read
+ * view plus one next step. Editing stays on the Workflows page. Adding opens
+ * the shared install review (CAN-3710). Updating, which may pick among
+ * several stale copies, and "Install another copy" still open the wizard
+ * here until the review can collect those inputs.
+ */
+
 function describeTrigger(activity: ScheduledActivity): string {
   const label = getAutomationTriggerLabel(activity.schedule);
   if (activity.schedule.kind === 'cron') {
@@ -110,11 +115,14 @@ function describeOrigin(activity: ScheduledActivity): string {
 
 interface AutomationCatalogDetailProps {
   activity: ScheduledActivity;
+  /** One line saying when the automation runs and what it does. */
   summary: string;
+  /** The source this copy was installed from has changed since. */
   updateAvailable: boolean;
   onOpenInAutomations: () => void;
 }
 
+/** Read-only Marketplace summary of a local automation. */
 export function AutomationCatalogDetail({
   activity,
   summary,
@@ -124,6 +132,7 @@ export function AutomationCatalogDetail({
   const update = useAutomationUpdateSource();
   const source = automationUpdateSourceOf(activity);
   const openUpdate = (): void => {
+    // A failure shows in the notice below.
     update.openUpdate(activity).catch(() => {});
   };
 
@@ -153,6 +162,8 @@ export function AutomationCatalogDetail({
             {describeOrigin(activity)}
           </p>
         </div>
+        {/* Page actions join the detail's action bar: Update is primary when
+            it applies, with Open beside it as a secondary. */}
         <DetailPageActions
           secondary={
             canUpdate ? (
@@ -214,6 +225,7 @@ export function AutomationCatalogDetail({
         </Notice>
       )}
 
+      {/* The entry description quotes the automation's prompt: blocked. */}
       <p
         className={`${POSTHOG_REPLAY_BLOCK_CLASS} text-s fg-secondary`}
         data-testid="automation-catalog-summary"
@@ -251,7 +263,9 @@ export function AutomationCatalogDetail({
   );
 }
 
+/** New Customize: the tile's identity, for a page on the shared layout. */
 export interface AutomationDetailIdentity {
+  /** The tile's entry, with New Customize's identity applied. */
   readonly entry: UnifiedPluginEntry;
   readonly logo: ReactNode;
   readonly publisher: ReactNode;
@@ -266,6 +280,7 @@ const NO_WORKFLOW_ACTIONS: CustomizeWorkflowAvailability = {
   delete: { available: false, reason: WORKFLOW_MANAGE_UNAVAILABLE_REASON },
 };
 
+/** A source's own schedule, which whoever adds it may change. */
 function suggestedSchedule(
   trigger: SharedAutomationDetail['automation']['trigger'],
 ): string {
@@ -285,6 +300,11 @@ function formatNextRun(at: string | undefined): string | undefined {
       });
 }
 
+/**
+ * An automation's On/Off, as its tile draws it: the tile's split control
+ * with the tile's availability, read from the live automation. A failed
+ * change goes to `onError`, which the page says beside the actions.
+ */
 function AutomationToggle({
   activity,
   tile,
@@ -328,6 +348,8 @@ function AutomationToggle({
   });
   return (
     <CustomizeRowSplitButton
+      // The page's title names it; its labels keep the automation's own
+      // name out of session replay.
       entryName="this workflow"
       idPrefix={`automation-detail-${activity.id}`}
       action={{
@@ -346,6 +368,7 @@ function toggleNotice(error: string | null): ReactNode {
   ) : undefined;
 }
 
+/** The local copy's row, for a source page whose automation is installed. */
 function installedCopyEntry(
   source: UnifiedPluginEntry,
   activity: ScheduledActivity,
@@ -359,6 +382,10 @@ function installedCopyEntry(
   };
 }
 
+/**
+ * New Customize's page for a local automation: the tile's On/Off as the
+ * primary, Open in Workflows beside it, Update in the Version row.
+ */
 export function LocalAutomationLayoutDetail({
   activity,
   identity,
@@ -379,13 +406,14 @@ export function LocalAutomationLayoutDetail({
   const entry = identity.entry;
   const openUpdate = (): void => {
     update.openUpdate(activity).catch((failure: unknown) => {
+      // The hook keeps the failure, which the Version row shows.
       toAppError(failure);
     });
   };
   const workflowSource = customizeWorkflowSource(entry);
+  // CAN-9815: the held occurrence's time is past; say why it waits.
   const nextRun =
-    creditsHoldLabel(activity) ??
-    scheduleWaitLabel(activity) ??
+    usageWaitLabel(activity) ??
     (activity.enabled ? formatNextRun(activity.nextRunAt) : undefined);
   return (
     <>
@@ -454,6 +482,7 @@ export function LocalAutomationLayoutDetail({
   );
 }
 
+/** "What it does" while a source automation loads, or when it can't. */
 function sourceContentsNotice(
   error: string | null,
   onRetry: () => void,
@@ -473,6 +502,11 @@ function sourceContentsNotice(
   );
 }
 
+/**
+ * New Customize's actions for a source automation, as its tile offers them:
+ * Add, or Open in Workflows for an installed copy, with Install another copy
+ * beside it. A changed source says Update on its Version row instead.
+ */
 function SourceLayoutActions({
   step,
   onInstall,
@@ -484,6 +518,7 @@ function SourceLayoutActions({
   onToggleError,
 }: SourceActionProps & {
   activities: readonly ScheduledActivity[];
+  /** The source's tile entry. */
   source: UnifiedPluginEntry;
   workflowActions: CustomizeWorkflowActions | undefined;
   onToggleError: (message: string | null) => void;
@@ -494,6 +529,8 @@ function SourceLayoutActions({
       : step.kind === 'update'
         ? step.staleActivities[0]?.id
         : undefined;
+  // The installed copy (the one Open in Workflows opens): its tile's On/Off
+  // is the primary.
   const copy = activities.find((activity) => activity.id === openId);
   if (openId === undefined || !copy) {
     return (
@@ -543,11 +580,10 @@ function SourceLayoutActions({
   );
 }
 
-interface MarketplaceInstallSelection {
-  detail: SharedAutomationInstallSource;
-  staleActivities: ScheduledActivity[];
-}
-
+/**
+ * What the detail offers next for a team-shared or curated automation:
+ * add it, update the installed copies, or open the copy that already exists.
+ */
 type SourceNextStep =
   | { kind: 'add' }
   | { kind: 'update'; staleActivities: ScheduledActivity[] }
@@ -576,6 +612,10 @@ function nextStepFor(
 interface SourceActionProps {
   step: SourceNextStep;
   onInstall: () => void;
+  /**
+   * Installs an independent new copy while one already exists (or the user
+   * shared this automation), the way the retired Shared tab's Install did.
+   */
   onInstallAnotherCopy: () => void;
   onOpenInAutomations: (activityId: string) => void;
 }
@@ -586,6 +626,7 @@ function SourceAction({
   onInstallAnotherCopy,
   onOpenInAutomations,
 }: SourceActionProps): JSX.Element {
+  // The detail's primary action, in its action bar at the top right.
   if (step.kind === 'open') {
     return (
       <DetailPageActions
@@ -629,13 +670,21 @@ function SourceAction({
 
 interface SharedAutomationMarketplaceDetailProps {
   automationId: string;
+  /** Every local automation, used to tell whether this share is installed. */
   activities: readonly ScheduledActivity[];
   onOpenInAutomations: (activityId: string) => void;
+  /**
+   * Reports the share's name once it loads, for a host that opened the
+   * detail by id before its inventory listed the share.
+   */
   onNameLoaded?: (name: string) => void;
+  /** New Customize: the shared layout, with the tile's identity. */
   layout?: AutomationDetailIdentity;
+  /** The Workflows rows' actions: an installed copy's On/Off. */
   workflowActions?: CustomizeWorkflowActions;
 }
 
+/** A team-shared automation: the share's preview plus Add, Update, or Open. */
 export function SharedAutomationMarketplaceDetail({
   automationId,
   activities,
@@ -649,8 +698,7 @@ export function SharedAutomationMarketplaceDetail({
   const [detail, setDetail] = useState<SharedAutomationDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
-  const [installSelection, setInstallSelection] =
-    useState<MarketplaceInstallSelection | null>(null);
+  const [installOpen, setInstallOpen] = useState(false);
   const [anotherCopyOpen, setAnotherCopyOpen] = useState(false);
   const onNameLoadedRef = useRef(onNameLoaded);
   useEffect(() => {
@@ -702,6 +750,8 @@ export function SharedAutomationMarketplaceDetail({
       )
     : { kind: 'add' };
 
+  // A team or organization share adds through the shared review; a private
+  // one resolves for nobody else, so it keeps the wizard here.
   const installLink = detail
     ? sharedResourceInstallLink({
         entity: 'automation',
@@ -710,45 +760,51 @@ export function SharedAutomationMarketplaceDetail({
       })
     : null;
   const handleInstall = (): void => {
-    if (!detail) return;
     if (step.kind === 'update' || installLink === null) {
-      setInstallSelection({
-        detail,
-        staleActivities: step.kind === 'update' ? step.staleActivities : [],
-      });
+      setInstallOpen(true);
       return;
     }
     useNavigationStore.getState().openShareInstall(installLink, 'in-app');
   };
 
-  const modals = (
+  const modals = detail ? (
     <>
-      {installSelection?.detail.id === automationId && (
-        <InstallSharedAutomationModal
-          onCreateProject={requestAutomationProjectCreation}
-          detail={installSelection.detail}
-          source="shared"
-          staleActivities={installSelection.staleActivities}
-          workspaces={workspaces}
-          onClose={(): void => setInstallSelection(null)}
-          onDone={(): void => {}}
-        />
-      )}
-      {detail && anotherCopyOpen && (
+      {installOpen && step.kind !== 'open' && (
         <InstallSharedAutomationModal
           onCreateProject={requestAutomationProjectCreation}
           detail={detail}
           source="shared"
+          staleActivities={step.kind === 'update' ? step.staleActivities : []}
+          workspaces={workspaces}
+          onClose={(): void => setInstallOpen(false)}
+          onDone={(): void => {
+            // The automations store refreshes through the service broadcast;
+            // the next step recomputes from the updated activities.
+          }}
+        />
+      )}
+      {anotherCopyOpen && (
+        <InstallSharedAutomationModal
+          onCreateProject={requestAutomationProjectCreation}
+          detail={detail}
+          source="shared"
+          // An independent new copy: never an update of an existing one.
           staleActivities={[]}
           workspaces={workspaces}
           onClose={(): void => setAnotherCopyOpen(false)}
-          onDone={(): void => {}}
+          onDone={(): void => {
+            // The automations store refreshes through the service broadcast.
+          }}
         />
       )}
     </>
-  );
+  ) : null;
 
   if (layout) {
+    // The page keeps its layout while the share loads or fails: the header
+    // from the tile, the state in What it does.
+    // A share opened by link before the inventory lists it takes its whole
+    // identity from the share once read, as the list would build it.
     const loaded =
       detail && isPendingSharedAutomationEntry(layout.entry)
         ? customizeDiscoveryIdentity(sharedAutomationEntry(detail))
@@ -811,6 +867,8 @@ export function SharedAutomationMarketplaceDetail({
               />
             ) : undefined
           }
+          // An installed copy found equal to its source; a copy you shared was
+          // never compared.
           verifiedCurrent={sharedByActivityId === null && step.kind === 'open'}
         />
         {modals}
@@ -861,6 +919,7 @@ export function SharedAutomationMarketplaceDetail({
 }
 
 interface CuratedAutomationMarketplaceDetailProps {
+  /** Entry name shown while the catalog detail is still loading. */
   name: string;
   detail: CuratedAutomationDetail | null;
   loading: boolean;
@@ -868,10 +927,13 @@ interface CuratedAutomationMarketplaceDetailProps {
   onRetry: () => void;
   activities: readonly ScheduledActivity[];
   onOpenInAutomations: (activityId: string) => void;
+  /** New Customize: the shared layout, with the tile's identity. */
   layout?: AutomationDetailIdentity;
+  /** The Workflows rows' actions: an installed copy's On/Off. */
   workflowActions?: CustomizeWorkflowActions;
 }
 
+/** A curated catalog automation: what it does, plus Add, Update, or Open. */
 export function CuratedAutomationMarketplaceDetail({
   name,
   detail,
@@ -885,8 +947,7 @@ export function CuratedAutomationMarketplaceDetail({
 }: CuratedAutomationMarketplaceDetailProps): JSX.Element {
   const workspaces = useInstallWorkspaces();
   const [toggleError, setToggleError] = useState<string | null>(null);
-  const [updateSelection, setUpdateSelection] =
-    useState<MarketplaceInstallSelection | null>(null);
+  const [updateOpen, setUpdateOpen] = useState(false);
   const [anotherCopyOpen, setAnotherCopyOpen] = useState(false);
 
   const step: SourceNextStep = detail
@@ -904,10 +965,7 @@ export function CuratedAutomationMarketplaceDetail({
   const install = (): void => {
     if (!detail) return;
     if (step.kind === 'update') {
-      setUpdateSelection({
-        detail: toCuratedAutomationInstallSource(detail),
-        staleActivities: step.staleActivities,
-      });
+      setUpdateOpen(true);
       return;
     }
     useNavigationStore
@@ -916,15 +974,18 @@ export function CuratedAutomationMarketplaceDetail({
   };
   const modals = detail ? (
     <>
-      {updateSelection?.detail.id === detail.key && (
+      {updateOpen && step.kind === 'update' && (
         <InstallSharedAutomationModal
           onCreateProject={requestAutomationProjectCreation}
-          detail={updateSelection.detail}
+          detail={toCuratedAutomationInstallSource(detail)}
           source="curated"
-          staleActivities={updateSelection.staleActivities}
+          staleActivities={step.staleActivities}
           workspaces={workspaces}
-          onClose={(): void => setUpdateSelection(null)}
-          onDone={(): void => {}}
+          onClose={(): void => setUpdateOpen(false)}
+          onDone={(): void => {
+            // The automations store refreshes through the service broadcast;
+            // the next step recomputes from the updated activities.
+          }}
         />
       )}
       {anotherCopyOpen && (
@@ -932,16 +993,21 @@ export function CuratedAutomationMarketplaceDetail({
           onCreateProject={requestAutomationProjectCreation}
           detail={toCuratedAutomationInstallSource(detail)}
           source="curated"
+          // An independent new copy: never an update of an existing one.
           staleActivities={[]}
           workspaces={workspaces}
           onClose={(): void => setAnotherCopyOpen(false)}
-          onDone={(): void => {}}
+          onDone={(): void => {
+            // The automations store refreshes through the service broadcast.
+          }}
         />
       )}
     </>
   ) : null;
 
   if (layout) {
+    // The page keeps its layout while the entry loads or fails: the header
+    // from the tile, the state in What it does.
     const ready = detail && !loading ? detail : null;
     return (
       <>
@@ -987,6 +1053,7 @@ export function CuratedAutomationMarketplaceDetail({
               />
             ) : undefined
           }
+          // An installed copy found equal to its source.
           verifiedCurrent={step.kind === 'open'}
         />
         {modals}

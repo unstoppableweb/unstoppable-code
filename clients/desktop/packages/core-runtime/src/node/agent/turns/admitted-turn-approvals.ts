@@ -1,5 +1,6 @@
 import type { WorkerAgentTurnScope } from '@canopy/protocol/canopy-core';
 
+/** The turn an admitted approval belongs to. */
 export interface AdmittedTurnApprovalKey {
   readonly turnRunId: string;
   readonly scope: WorkerAgentTurnScope;
@@ -20,9 +21,17 @@ const sameKey = (
   a.scope.worktreeId === b.scope.worktreeId &&
   a.scope.chatId === b.scope.chatId;
 
+/**
+ * The approvals core admitted for live chat turns, by admission id. A turn's
+ * launch carries only the id; the serving host reads the admitted approval
+ * here, never from the launch, because a host's rules can name host paths
+ * and core evaluates policy (ADR 22a rule 1). Memory only: a turn run is
+ * lost on restart, and its admission with it.
+ */
 export class AdmittedTurnApprovals<Admitted> {
   private readonly entries = new Map<string, Entry<Admitted>>();
 
+  /** Records an admission; false when the id is already in use. */
   add(
     admissionId: string,
     key: AdmittedTurnApprovalKey,
@@ -34,6 +43,7 @@ export class AdmittedTurnApprovals<Admitted> {
     return true;
   }
 
+  /** The admitted approval for this turn, or null when unknown or another turn's. */
   read(admissionId: string, key: AdmittedTurnApprovalKey): Admitted | null {
     const entry = this.entries.get(admissionId);
     return entry && sameKey(entry.key, key) ? entry.admitted : null;

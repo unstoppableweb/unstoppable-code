@@ -11,6 +11,11 @@ function isRunning(state: OllamaState): boolean {
   );
 }
 
+/**
+ * One local host owns target tracking and unavailable-only polling. Unknown
+ * targets stay until next send; a success on another port cannot clear them.
+ * Main's Ollama service supports loopback targets only.
+ */
 export function startOllamaUnavailableRecovery(
   api: Pick<
     Partial<CanopyApi>,
@@ -86,6 +91,7 @@ export function startOllamaUnavailableRecovery(
         );
   });
   const initialGeneration = statusGeneration;
+  // Subscribe before reading; an intervening event wins over the initial read.
   void Promise.resolve()
     .then(() => (isActive() ? api.getOllamaState?.() : undefined))
     .then((state) => {

@@ -1,14 +1,18 @@
 import { entryIdForSelection } from '@canopy/desktop-shared/lib/capability-entry-id';
 import { recordedListingName } from '@canopy/desktop-shared/lib/plugin-listing-name';
 import type { MarketplaceInfo } from '@canopy/execution-engine/types/plugins';
-import { unifiedEntryIdForRef } from '@canopy/ui-app/capability';
-import type { UnifiedPluginEntry } from '@canopy/ui-shared/lib/unified-plugin-entry';
 
+/** What an open detail page last showed. */
 export interface OpenEntryPosition {
   readonly rowId: string;
+  /** The listing that row was added from; its own id when none is recorded. */
   readonly listingId: string;
 }
 
+/**
+ * The listing each installed plugin was added from, by the plugin's entry id.
+ * Only a row whose recorded listing name differs is here.
+ */
 export function recordedListingIds(
   marketplaces: readonly MarketplaceInfo[],
 ): ReadonlyMap<string, string> {
@@ -28,36 +32,12 @@ export function recordedListingIds(
   return listings;
 }
 
-type EntryRow = Pick<UnifiedPluginEntry, 'id' | 'integration'>;
-
-function localServerEntryId(
-  serverId: string,
-  configId?: string,
-): string | null {
-  return unifiedEntryIdForRef({ type: 'local-mcp', serverId, configId });
-}
-
-function holdsServer(row: EntryRow, openedId: string): boolean {
-  return (
-    row.integration?.connections.some(
-      ({ binding, serverId, configId }) =>
-        binding !== 'provider' &&
-        (localServerEntryId(serverId) === openedId ||
-          localServerEntryId(serverId, configId) === openedId),
-    ) ?? false
-  );
-}
-
-function holdsDeviceServer(row: EntryRow, rowId: string): boolean {
-  return (
-    row.integration?.connections.some(
-      ({ binding, serverId }) =>
-        binding === 'device' && localServerEntryId(serverId) === rowId,
-    ) ?? false
-  );
-}
-
-export function followOpenEntry<Row extends EntryRow>(
+/**
+ * The row a detail page opened on `openedId` shows. Add can rename a plugin's
+ * row and Uninstall renames it back, so an open page follows its listing
+ * through the recorded link (CAN-9920), never a similar name.
+ */
+export function followOpenEntry<Row extends { readonly id: string }>(
   rows: readonly Row[],
   listings: ReadonlyMap<string, string>,
   openedId: string,
@@ -67,8 +47,7 @@ export function followOpenEntry<Row extends EntryRow>(
   if (last === null) {
     const row =
       rows.find((candidate) => candidate.id === openedId) ??
-      rows.find((candidate) => listingOf(candidate) === openedId) ??
-      rows.find((candidate) => holdsServer(candidate, openedId));
+      rows.find((candidate) => listingOf(candidate) === openedId);
     return row ? { row, listingId: listingOf(row) } : null;
   }
   const { rowId, listingId } = last;
@@ -77,10 +56,9 @@ export function followOpenEntry<Row extends EntryRow>(
     sameListing.find((candidate) => candidate.id === rowId) ??
     sameListing.find((candidate) => listings.has(candidate.id)) ??
     sameListing[0] ??
+    // A row uninstalled before that name was kept has no link until a refresh.
     rows.find(
       (candidate) => candidate.id === rowId && !listings.has(candidate.id),
     );
-  if (row) return { row, listingId };
-  const holder = rows.find((candidate) => holdsDeviceServer(candidate, rowId));
-  return holder ? { row: holder, listingId: listingOf(holder) } : null;
+  return row ? { row, listingId } : null;
 }

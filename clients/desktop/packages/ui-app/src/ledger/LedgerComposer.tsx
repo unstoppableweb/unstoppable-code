@@ -14,12 +14,21 @@ import { ledgerSaveProblemText } from './ledger-write-copy';
 
 export interface LedgerComposerProps {
   readonly store: LedgerViewStore;
+  /** Finds files to reference; without it, files cannot be added. */
   readonly files?: LedgerFilePicker;
+  /** Binds the form to this entry's correction instead of a new entry. */
   readonly correctionOf?: string;
+  /** Prevents a moved correction form from taking focus unexpectedly. */
   readonly autoFocusContent?: boolean;
+  /** Hears of a saved correction, with the entry it became. */
   readonly onSaved?: (entryId: string) => void;
 }
 
+/**
+ * The person's draft of a new entry or a correction, saved through the
+ * store. The draft survives leaving the panel; it closes once saved or
+ * canceled.
+ */
 export function LedgerComposer({
   store,
   files,
@@ -74,6 +83,7 @@ export function LedgerComposer({
       )}
       referencesFiles={isLedgerTaskViewScope(scope)}
       fileSearch={
+        // A global (workflow) scope has no files to reference.
         files === undefined || !isLedgerTaskViewScope(scope) ? undefined : (
           <LedgerDraftFileSearch
             files={files}

@@ -13,13 +13,50 @@ import {
 import { PREVIEW_WARM_UP_URL } from './preview-proxy';
 import { allowPreviewRequest } from './request-origin';
 
+/**
+ * One paired computer's preview partition (CAN-8742;
+ * docs/remote-control-protocol.md "Controller proxy"). Preview tabs load
+ * through it and never share it with a browser profile:
+ *
+ * - `fixed_servers` with `<-loopback>` sends every request to the preview
+ *   proxy, loopback included, so the proxy decides every destination. A
+ *   PAC script can't route loopback (spike result 3).
+ * - Kept in memory: nothing a paired computer's servers set, such as
+ *   cookies or cached pages, outlives the app here.
+ * - Right after `setProxy` a request the proxy answers itself fills the
+ *   partition's credential cache, since Chromium never answers a proxy
+ *   challenge for a WebSocket or a service worker script (spike result 4).
+ *   Later challenges are answered by `answerPreviewProxyLogin`.
+ * - The spellchecker's dictionary download is off, every permission is
+ *   refused, and `allowPreviewRequest` decides which requests leave a tab.
+ * - Every web contents on the partition limits WebRTC to proxied traffic
+ *   (`disable_non_proxied_udp`), so a page can't send UDP around the proxy.
+ *
+ * - Its certificate check trusts exactly the certificates it was made
+ *   trusting (CAN-8745; `previewCertificateVerdict`), fixed for its life:
+ *   Electron caches every verdict per partition, so a person's grant makes
+ *   the next generation instead.
+ *
+ * A closed partition refuses every request until it is prepared again, so
+ * nothing in it goes direct or reaches whatever later listens on the old
+ * proxy's port. A retired one, replaced by a later generation, refuses
+ * every request for good.
+ */
+
+/** What the partition needs from its proxy. */
 export interface PreviewProxyEndpoint {
   readonly proxyRules: string;
   readonly credentials: { username: string; password: string };
 }
 
+/** Open partitions by name, for the login and web contents hooks. */
 const open = new Map<string, PreviewPartition>();
+/**
+ * Challenges already answered. A tab's own `login` handler and the app's
+ * both see each challenge; only the first answers it.
+ */
 const answered = new WeakSet<(username?: string, password?: string) => void>();
+/** Sessions whose downloads are already refused. */
 const downloadsRefused = new WeakSet<Session>();
 let hooksInstalled = false;
 
@@ -29,6 +66,12 @@ function partitionOf(session: Session): PreviewPartition | null {
   return null;
 }
 
+/**
+ * Answers a proxy challenge from a preview partition with its credential.
+ * Returns false for any other challenge, which the caller handles as
+ * before. A web contents with its own `login` handler, such as an in-app
+ * browser tab, must call this first (CAN-8744).
+ */
 export function answerPreviewProxyLogin(
   contents: WebContents | null,
   authInfo: AuthInfo,
@@ -57,12 +100,15 @@ function installHooks(): void {
   });
 }
 
+/** Which generation a partition is, and the certificates it trusts. */
 export interface PreviewPartitionTrust {
   generation: number;
+  /** `certificateTrustKey`s; copied, so a later grant can't change it. */
   trusted: readonly string[];
 }
 
 export class PreviewPartition {
+  /** Replaced by a later generation: it refuses every request for good. */
   private retired = false;
 
   private constructor(
@@ -75,10 +121,19 @@ export class PreviewPartition {
     return this.endpoint.credentials;
   }
 
+  /**
+   * Points the partition at `endpoint`, the proxy for `deviceId`, and fills
+   * its credential cache. A partition opened before for the same computer
+   * forgets the old credential first.
+   */
   static async prepare(
     deviceId: string,
     endpoint: PreviewProxyEndpoint,
     trust: PreviewPartitionTrust,
+    /**
+     * A live-share followed browser's partition (CAN-10565): its own name,
+     * never a paired computer's, and its tabs may show public pages too.
+     */
     followed?: { readonly name: string },
   ): Promise<PreviewPartition> {
     installHooks();
@@ -95,10 +150,12 @@ export class PreviewPartition {
         decide(false),
       );
       session.setPermissionCheckHandler(() => false);
+      // Nothing a paired computer's servers send is saved on this computer.
       if (!downloadsRefused.has(session)) {
         downloadsRefused.add(session);
         session.on('will-download', (event) => event.preventDefault());
       }
+      // A retired generation refuses first, whatever its tabs ask.
       session.webRequest.onBeforeRequest((details, respond) => {
         respond({
           cancel:
@@ -112,6 +169,8 @@ export class PreviewPartition {
       await session.setProxy({
         mode: 'fixed_servers',
         proxyRules: endpoint.proxyRules,
+        // Removes Chromium's implicit loopback bypass, so loopback reaches
+        // the proxy too (spike result 1).
         proxyBypassRules: '<-loopback>',
       });
       await session.clearAuthCache();
@@ -124,6 +183,7 @@ export class PreviewPartition {
     return partition;
   }
 
+  /** Loads the proxy's own answer, so the partition holds its credential. */
   private warmUp(): Promise<void> {
     return new Promise((resolve, reject) => {
       const request = net.request({
@@ -153,11 +213,16 @@ export class PreviewPartition {
     });
   }
 
+  /**
+   * Retires the partition when a later generation replaces it: every request
+   * it is asked for is refused from now on, and its connections close.
+   */
   async retire(): Promise<void> {
     this.retired = true;
     await this.close();
   }
 
+  /** Drops the partition's connections and credential. */
   async close(): Promise<void> {
     if (open.get(this.name) === this) open.delete(this.name);
     this.session.webRequest.onBeforeRequest((_details, respond) => {

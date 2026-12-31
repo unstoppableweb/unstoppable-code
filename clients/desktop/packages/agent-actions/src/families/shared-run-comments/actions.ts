@@ -12,6 +12,8 @@ export const SHARED_RUN_COMMENT_ACTION_TYPES = [
   'shared_run.comment.update',
 ] as const;
 
+// The operations' own field schemas, without the chat they name: the target
+// is always the calling chat, from the trusted call scope.
 const create = PublicationCommentCreateParamsSchema.shape;
 const reply = PublicationCommentReplyParamsSchema.shape;
 const update = PublicationCommentUpdateParamsSchema.shape;

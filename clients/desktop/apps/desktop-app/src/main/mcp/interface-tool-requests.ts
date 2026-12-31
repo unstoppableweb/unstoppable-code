@@ -13,6 +13,12 @@ export type InterfaceShowFilesRequest = Parameters<
   typeof requestShowFilesThroughLease
 >[0];
 
+/**
+ * Presentation requests an agent tool makes of the chat's interface
+ * (CAN-4125). ShowFiles reaches the main window through its interface lease
+ * (CAN-4131); the other requests still drive the main window. ShowVisual is
+ * not presentation: it stages through `core.chat.visual.stage` (CAN-5996).
+ */
 export interface InterfaceToolRequests {
   requestUserAnswers(
     request: InterfaceAnswerRequest,
@@ -21,6 +27,10 @@ export interface InterfaceToolRequests {
     request: InterfaceShowFilesRequest,
     options?: { signal?: AbortSignal },
   ): ReturnType<typeof requestShowFilesThroughLease>;
+  /**
+   * The chat interface's port: worktree actions run with its runtime, and
+   * secret requests go through its broker (CAN-6995 S3-3).
+   */
   readonly interfacePort: AgentInterfacePort;
 }
 

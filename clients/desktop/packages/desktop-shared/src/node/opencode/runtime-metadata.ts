@@ -43,6 +43,7 @@ function isOpenCodeRuntimeConfig(
 function config(): OpenCodeRuntimeConfig {
   if (typeof __CANOPY_OPENCODE_CLI__ !== 'undefined')
     return __CANOPY_OPENCODE_CLI__;
+  // Direct tsx/CLI development fallback; packaged builds inject only this entry.
   const manifest: unknown = JSON.parse(
     readFileSync(resolve(__dirname, '../../../../../package.json'), 'utf8'),
   );
@@ -55,6 +56,11 @@ function config(): OpenCodeRuntimeConfig {
 const metadata = config();
 export const OPENCODE_RUNTIME_VERSION = metadata.version;
 
+/**
+ * The pinned artifact for a host, or undefined when none is pinned. x64 pins
+ * use OpenCode's baseline builds on every platform; Linux pins are its glibc
+ * builds, not the `-musl` packages.
+ */
 export function getOpenCodeRuntimeArtifact(
   platform: string = process.platform,
   arch: string = process.arch,

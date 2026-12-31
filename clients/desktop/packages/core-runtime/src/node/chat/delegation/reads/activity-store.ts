@@ -1,9 +1,13 @@
+/** Aggregated live and queued delegate counts for one root chat session. */
 export interface DelegationActivityEntry {
   readonly sessionKey: string;
+  /** Slot holders: starting or running. */
   readonly live: number;
+  /** Waiting for a slot. */
   readonly queued: number;
 }
 
+/** Chat-shaped projection of a delegation activity entry. */
 export interface DelegationChatActivity {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -16,6 +20,7 @@ export type DelegationActivityListener = (
   entry: DelegationActivityEntry,
 ) => void;
 
+/** The chat a delegation session key names, or null for another key shape. */
 export function parseDelegationSessionKey(
   sessionKey: string,
 ): { projectId: string; worktreeId: string; chatId: string } | null {
@@ -34,6 +39,10 @@ export function toDelegationChatActivity(
   return { ...chat, live: entry.live, queued: entry.queued };
 }
 
+/**
+ * In-memory live/queued delegation counts aggregated per root chat, with
+ * change subscriptions for `core.managedDelegation.activity.events`.
+ */
 export class DelegationActivityStore {
   private readonly counts = new Map<
     string,
@@ -57,7 +66,9 @@ export class DelegationActivityStore {
     for (const listener of Array.from(this.listeners)) {
       try {
         listener(entry);
-      } catch {}
+      } catch {
+        // A failing observer must not break activity updates.
+      }
     }
   }
 
@@ -94,6 +105,7 @@ export class DelegationActivityStore {
     }
   }
 
+  /** Every root chat with live or queued delegates, aggregated across owners. */
   public list(): DelegationActivityEntry[] {
     const sessionKeys = new Set<string>();
     for (const entry of Array.from(this.counts.values())) {

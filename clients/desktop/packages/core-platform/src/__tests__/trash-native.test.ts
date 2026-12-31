@@ -25,6 +25,15 @@ import { createNativeTrashServices } from '../trash';
 import { darwinTrashAttempt } from '../trash/darwin';
 import { createTrashServices, type TrashAttempt } from '../trash/trash';
 
+// Native Trash evidence (CAN-4726) on the host OS: each case moves a fresh
+// entry through the real backend, checks that the trashed item is the same
+// inode (moved, not copied) and that link targets stay intact, then removes
+// what it put in the trash. darwin uses osascript; linux needs gio (a host
+// without it checks the unavailable report instead), with HOME and
+// XDG_DATA_HOME pointed into the test directory; win32 needs the prebuilt
+// owned-child addon (CANOPY_OWNED_CHILD_ADDON, required when
+// CANOPY_OWNED_CHILD_ACCEPTANCE=1, else the `build:owned-child` output).
+
 const os = hostPlatformOperatingSystem();
 const ROOT = path.resolve(__dirname, '../../../..');
 const forOs = (target: typeof os): typeof describe =>
@@ -62,6 +71,7 @@ forOs('darwin')('darwin trashItemAtURL', () => {
   });
   afterAll(() => processes.shutdown());
 
+  /** The shared Trash over the real darwin backend, recording where each entry went. */
   function recordingTrash(): {
     readonly trash: ReturnType<typeof createTrashServices>;
     readonly locations: string[];
@@ -73,6 +83,7 @@ forOs('darwin')('darwin trashItemAtURL', () => {
         async (entry): Promise<TrashAttempt> => {
           const attempt = await darwinTrashAttempt(processes, entry);
           if (attempt.kind !== 'moved') return attempt;
+          // Cleanup needs the resulting URL, which macOS reports here.
           if (attempt.location === undefined)
             throw new Error('macOS named no trash location');
           locations.push(attempt.location);
@@ -82,6 +93,7 @@ forOs('darwin')('darwin trashItemAtURL', () => {
     return { trash, locations };
   }
 
+  // Only what this suite moved, and only inside a trash directory.
   const discard = async (locations: readonly string[]): Promise<void> => {
     for (const location of locations) {
       expect(location).toMatch(/\/\.Trash(?:es)?\//);
@@ -171,6 +183,7 @@ forOs('darwin')('darwin trashItemAtURL', () => {
     expect(await code(createNativeTrashServices(os).trashItem(missing))).toBe(
       'failed',
     );
+    // The backend's own refusal, past the up-front read.
     await expect(darwinTrashAttempt(processes, missing)).resolves.toEqual({
       kind: 'refused',
       code: 'failed',
@@ -186,6 +199,7 @@ forOs('darwin')('darwin trashItemAtURL', () => {
     const before = await inode(entry);
     await createNativeTrashServices(os).trashItem(entry);
     expect(existsSync(entry)).toBe(false);
+    // A unique name on the home volume lands under its own name.
     const location = path.join(homedir(), '.Trash', name);
     try {
       expect(await inode(location)).toBe(before);
@@ -204,6 +218,7 @@ forOs('linux')('linux gio trash', () => {
   };
   let data = '';
   beforeEach(async () => {
+    // HOME on the entry's device selects the home trash; XDG_DATA_HOME places it.
     data = path.join(root, 'data');
     await mkdir(data);
     process.env.HOME = root;
@@ -279,6 +294,10 @@ forOs('linux')('linux gio trash', () => {
   });
 });
 
+/**
+ * CANOPY_OWNED_CHILD_ADDON, or else outside acceptance the default
+ * `build:owned-child` output when it already carries `recycleItem`.
+ */
 function windowsAddon(): string | undefined {
   const configured = process.env.CANOPY_OWNED_CHILD_ADDON;
   if (configured) return path.resolve(ROOT, configured);
@@ -300,6 +319,7 @@ function windowsAddon(): string | undefined {
 }
 
 forOs('win32')('win32 IFileOperation recycle', () => {
+  // A skipped describe body still runs, so other hosts look for no addon.
   const addon = os === 'win32' ? windowsAddon() : undefined;
   const present = addon !== undefined && existsSync(addon);
   if (!present && process.env.CANOPY_OWNED_CHILD_ACCEPTANCE === '1')
@@ -308,16 +328,23 @@ forOs('win32')('win32 IFileOperation recycle', () => {
     evidence(`win32 addon: ${addon ?? 'none, so the addon cases skip'}`);
   });
   const recycleRoots: { readonly form: string; readonly long: string }[] = [];
+  // The record may hold the long or the 8.3 form of the temp directory.
   const recycle = (directory: string): void => {
     const long = `${realpathSync.native(directory).toLowerCase()}\\`;
     for (const form of [`${directory.toLowerCase()}\\`, long])
       recycleRoots.push({ form, long });
   };
+  /** `entry` as `recycledRecords` names it. */
   const recordName = (entry: string): string =>
     path
       .join(realpathSync.native(path.dirname(entry)), path.basename(entry))
       .toLowerCase();
 
+  /**
+   * The Recycle Bin records naming a path under this run's directories,
+   * lowercased with the long form of each root. `$I` v2: version, size,
+   * time, then a 4-byte character count and the UTF-16 path.
+   */
   interface RecycledRecord {
     readonly original: string;
     readonly record: string;
@@ -359,6 +386,7 @@ forOs('win32')('win32 IFileOperation recycle', () => {
     return found;
   };
 
+  // Removes what this suite recycled, and nothing else.
   afterAll(async () => {
     for (const { record, item } of await recycledRecords()) {
       await rm(item, { recursive: true, force: true });
@@ -388,6 +416,7 @@ forOs('win32')('win32 IFileOperation recycle', () => {
         await expect(lstat(entry)).rejects.toMatchObject({ code: 'ENOENT' });
       }
       expect(await readFile(path.join(target, 'kept'), 'utf8')).toBe('kept');
+      // In the Recycle Bin, not deleted.
       const records = await recycledRecords();
       expect(
         names.filter((name) => !records.some((r) => r.original === name)),
@@ -404,6 +433,7 @@ forOs('win32')('win32 IFileOperation recycle', () => {
     },
   );
 
+  // The shell may not parse a path past MAX_PATH; either way the report is true.
   (present ? it : it.skip)(
     'reports a long path truthfully: recycled and gone, or refused and in place',
     async () => {

@@ -1,13 +1,8 @@
 import type {
-  AgentDelegationError,
   DelegationCapabilityKind,
   DelegationCapabilitySkipReason,
 } from '@canopy/protocol/delegation';
 import { delegationCapabilityDisplayName } from '@canopy/desktop-shared/node/delegation/capability-grant';
-
-export type DelegationServiceCapabilityCode =
-  | 'service_unavailable'
-  | 'service_outdated';
 
 export type DelegationAgentCapabilityErrorCode =
   | 'missing_selection'
@@ -17,8 +12,7 @@ export type DelegationAgentCapabilityErrorCode =
   | 'unavailable_asset'
   | 'unsupported_skill_execution'
   | 'config_changed'
-  | 'invalid_projection'
-  | DelegationServiceCapabilityCode;
+  | 'invalid_projection';
 
 const MESSAGES: Record<DelegationAgentCapabilityErrorCode, string> = {
   missing_selection:
@@ -36,10 +30,6 @@ const MESSAGES: Record<DelegationAgentCapabilityErrorCode, string> = {
   config_changed:
     'A selected Agent capability changed. Start a new delegation with the current configuration.',
   invalid_projection: 'The selected Agent capability configuration is invalid.',
-  service_unavailable:
-    "The app's background service couldn't check a selected Agent capability. Try again in a moment.",
-  service_outdated:
-    'Restart the app to update its background service, then try again.',
 };
 
 const ITEM_REASONS: Record<DelegationAgentCapabilityErrorCode, string> = {
@@ -52,10 +42,6 @@ const ITEM_REASONS: Record<DelegationAgentCapabilityErrorCode, string> = {
   unsupported_skill_execution: 'it runs code outside managed approvals',
   config_changed: 'its configuration changed',
   invalid_projection: 'its configuration is invalid',
-  service_unavailable:
-    "the app's background service couldn't check it. Try again in a moment",
-  service_outdated:
-    "the app's background service needs an update. Restart the app, then try again",
 };
 
 const KIND_LABELS: Record<DelegationCapabilityKind, string> = {
@@ -76,8 +62,6 @@ const SKIP_REASONS: Record<
   unsupported_skill_execution: 'unsupported_skill_execution',
   config_changed: 'missing_selection',
   invalid_projection: 'unsupported_capability',
-  service_unavailable: 'missing_selection',
-  service_outdated: 'missing_selection',
 };
 
 export function delegationCapabilitySkipReason(
@@ -86,12 +70,7 @@ export function delegationCapabilitySkipReason(
   return SKIP_REASONS[code];
 }
 
-export function isDelegationServiceCapabilityCode(
-  code: DelegationAgentCapabilityErrorCode,
-): code is DelegationServiceCapabilityCode {
-  return code === 'service_unavailable' || code === 'service_outdated';
-}
-
+/** Fixed public copy; never include raw paths, credentials, or warnings. */
 export class DelegationAgentCapabilityError extends Error {
   readonly publicMessage: string;
   readonly item?: {
@@ -126,33 +105,4 @@ export function delegationAgentCapabilityError(
   value: unknown,
 ): DelegationAgentCapabilityError | undefined {
   return value instanceof DelegationAgentCapabilityError ? value : undefined;
-}
-
-export function delegationCapabilityErrorOrCause(
-  value: unknown,
-): DelegationAgentCapabilityError | undefined {
-  return (
-    delegationAgentCapabilityError(value) ??
-    delegationAgentCapabilityError(
-      typeof value === 'object' && value !== null && 'cause' in value
-        ? value.cause
-        : undefined,
-    )
-  );
-}
-
-export function delegationCapabilityFailure(
-  error: DelegationAgentCapabilityError,
-): AgentDelegationError {
-  return isDelegationServiceCapabilityCode(error.code)
-    ? {
-        code: 'route_unavailable',
-        message: error.publicMessage,
-        retryable: error.code === 'service_unavailable',
-      }
-    : {
-        code: 'capability_unavailable',
-        message: error.publicMessage,
-        retryable: false,
-      };
 }

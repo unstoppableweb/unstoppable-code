@@ -20,6 +20,10 @@ export const useImportSessionModalStore = create<ImportSessionModalStore>(
   }),
 );
 
+/**
+ * Open session import for an explicit workspace, or for the currently
+ * selected workspace when no id is supplied.
+ */
 export function openImportSessionModal(workspaceId?: string): boolean {
   const selectedWorkspaceId =
     workspaceId ?? useChatStore.getState().selectedWorktree?.projectId;

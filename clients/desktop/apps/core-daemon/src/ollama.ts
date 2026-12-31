@@ -8,11 +8,22 @@ import {
 } from '@canopy/core-runtime/node/ollama';
 import { ollamaModelPreferenceUsages } from '@canopy/core-runtime/node/ollama/model-entries';
 import type { PreferencesData } from '@canopy/protocol/preferences';
-import { createDaemonOllamaProcesses } from './ollama-processes';
+
+/*
+ * CAN-9909 P1: the daemon is the one writer of the managed `ollama serve`
+ * process, its port and `<data>/ollama-model-cache.json`, served as
+ * `core.ollama.*`. It reads and saves the three Ollama preferences through
+ * its own preferences document; while that document holds writes (an app
+ * from before the flip is still running) a save is refused and nothing is
+ * written. Electron main keeps the file dialog, the window broadcasts and the
+ * build's Ollama gate, and sends app quit. The daemon refuses a model delete
+ * saved settings use and announces `providerModelsChanged`, on which main
+ * ends its own Ollama sessions (CAN-9905).
+ */
 
 export const OLLAMA_MODEL_CACHE_FILE_NAME = 'ollama-model-cache.json';
-export const OLLAMA_RUNTIME_RECORD_FILE_NAME = 'ollama-runtime.json';
 
+/** The document reads and saves the Ollama module uses. */
 export interface DaemonOllamaPreferences {
   read(): Promise<PreferencesData>;
   update(
@@ -29,14 +40,19 @@ export interface DaemonOllamaOptions {
   readonly log: {
     warn(message: string, details?: Record<string, unknown>): void;
   };
+  /**
+   * How long a server the daemon started may run with no Electron main
+   * following `core.ollama.events` before the daemon stops it (owner loss).
+   */
   readonly ownerGraceMs?: number;
 }
 
 export interface DaemonOllama {
   installedModelIds(): string[] | undefined;
   readonly module: RuntimeModule;
+  /** Stops a managed server the daemon started; the daemon's stop runs it. */
   shutdown(): Promise<void>;
-  prepareForTurn: CoreOllamaModule['prepareForTurn'];
+  /** See `CoreOllamaModule.prepareForClaudeDiscovery`: never starts a server. */
   prepareForClaudeDiscovery(
     context: CanopyHandlerContext,
   ): Promise<{ readonly port: number }>;
@@ -75,6 +91,7 @@ export function createDaemonOllama(options: DaemonOllamaOptions): DaemonOllama {
           }),
         );
       } catch (error) {
+        // A held or failed save is the service's failure, with its copy.
         throw new Error(
           error instanceof Error && error.message.length > 0
             ? error.message
@@ -84,9 +101,6 @@ export function createDaemonOllama(options: DaemonOllamaOptions): DaemonOllama {
     },
     modelCacheFilePath: () =>
       join(options.dataRoot, OLLAMA_MODEL_CACHE_FILE_NAME),
-    runtimeRecordFilePath: () =>
-      join(options.dataRoot, OLLAMA_RUNTIME_RECORD_FILE_NAME),
-    processes: createDaemonOllamaProcesses(),
     logWarn: (message, details) => options.log.warn(message, details),
     ...(options.ownerGraceMs !== undefined
       ? { ownerGraceMs: options.ownerGraceMs }
@@ -96,7 +110,6 @@ export function createDaemonOllama(options: DaemonOllamaOptions): DaemonOllama {
     module: ollama.module,
     installedModelIds: () => ollama.installedModelIds(),
     shutdown: () => ollama.shutdown(),
-    prepareForTurn: (request) => ollama.prepareForTurn(request),
     prepareForClaudeDiscovery: (context) =>
       ollama.prepareForClaudeDiscovery(context),
   };

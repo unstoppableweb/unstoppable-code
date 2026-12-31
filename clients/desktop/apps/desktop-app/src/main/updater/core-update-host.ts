@@ -30,10 +30,8 @@ import {
   installUpdate,
   isRendererBusy,
   onUpdateStateChange,
-  reportWorkflowDirtyState,
   scheduleUpdate,
 } from '../updater';
-import { installDaemonChatTurnGate } from './daemon-chat-turn-gate';
 
 const ATTEMPT_FILE = 'update-attempt.json';
 const processStartedAt = Date.now();
@@ -59,9 +57,16 @@ function writeAttempt(attempt: DesktopUpdateAttempt | null): void {
       JSON.stringify({ ...attempt, at: new Date().toISOString() }),
       { mode: 0o600 },
     );
-  } catch {}
+  } catch {
+    // The record only explains a failed restart; an install never waits on it.
+  }
 }
 
+/**
+ * An install recorded by an earlier run that restarted on another version.
+ * One that reached its version is forgotten; one from this run is still
+ * pending.
+ */
 function readFailedAttempt(
   currentVersion: string,
 ): DesktopFailedUpdateAttempt | null {
@@ -83,12 +88,16 @@ function readFailedAttempt(
   return parsed;
 }
 
+/**
+ * The desktop package installer behind `core.update.*`: this process's
+ * electron-updater state machine, with its own feed, signature checks,
+ * deferred install and cleanup. Core reads and drives it only through this
+ * port.
+ */
 export function createDesktopCoreUpdateHost(): CoreUpdateHost {
-  installDaemonChatTurnGate({
-    restartWaits: () => getUpdateState().installPending === true,
-    onIdle: reportWorkflowDirtyState,
-  });
   const releaseFlavor = getCanopyReleaseFlavor();
+  // An earlier run's record cannot change while this one runs, so it is
+  // read once; this run's own records are still pending.
   let earlierAttempt: DesktopFailedUpdateAttempt | null | undefined;
   const display = (version: string): string =>
     releaseFlavor === 'internal'
@@ -101,6 +110,9 @@ export function createDesktopCoreUpdateHost(): CoreUpdateHost {
       const support = getUpdateInstallSupport();
       if (support.supported || support.reason !== 'linux_package_manager')
         return support;
+      // Linux updates through its package manager. A check that found a
+      // pacman install names its own command; otherwise the steps follow
+      // the brand and channel.
       const pacman = getUpdateState().info?.packageManagerUpdate;
       return {
         ...support,

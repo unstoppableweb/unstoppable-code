@@ -4,6 +4,8 @@ import {
 } from '@canopy/ui-shared/components';
 import type { OrgProjectSummary } from '@canopy/protocol/org-projects';
 
+// The catalog has no display color. Keep the same fallback across search,
+// reordering and confirmation. A saved local appearance takes precedence.
 function projectColor(id: string): string | undefined {
   let index = 0;
   for (const character of id) {
@@ -19,6 +21,7 @@ export type PendingProjectIdentity = Pick<OrgProjectSummary, 'id' | 'name'> &
 export function pendingProjectAppearance(
   project: PendingProjectIdentity,
 ): ProjectAvatarBadgeProps {
+  // A standalone pending clone has no catalog metadata.
   const kind =
     project.kind !== undefined && project.kind !== 'CODE'
       ? 'cowork'

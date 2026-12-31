@@ -1,41 +1,45 @@
-import { useCallback, useContext, useMemo } from 'react';
 import {
-  chatFailurePlace,
-  raiseActionFailure,
-} from '@/stores/actionFailureStore';
-import { useChatStore, type ChatMessage } from '@/stores/chatStore';
-import { ChatMarkdownFileTargetContext } from './chat-markdown-file-target';
+  useChatStore,
+  type ChatMessage,
+  type ChatTab,
+} from '@/stores/chatStore';
 
 export interface ResolvedChat {
   target: { projectId: string; worktreeId: string; chatId: string };
   messages: ChatMessage[];
 }
 
-export function useChatHere(chatId = ''): {
-  target: ResolvedChat['target'] | null;
-  press: () => ResolvedChat | null;
-} {
-  const { projectId, worktreeId } = useContext(
-    ChatMarkdownFileTargetContext,
-  ) ?? { projectId: '', worktreeId: '' };
-  const read = useCallback((): ResolvedChat | null => {
-    const tab = useChatStore
-      .getState()
-      .worktreeChats[`${projectId}/${worktreeId}`]?.tabs.find(
-        ({ id }) => id === chatId,
-      );
-    return tab
-      ? { target: { projectId, worktreeId, chatId }, messages: tab.messages }
-      : null;
-  }, [chatId, projectId, worktreeId]);
-  const press = useCallback((): ResolvedChat | null => {
-    const found = read();
-    if (!found)
-      raiseActionFailure(chatFailurePlace({ projectId, worktreeId, chatId }), {
-        source: 'chat-not-in-worktree',
-        message: "Couldn't find this chat here. Open the chat and try again.",
-      });
-    return found;
-  }, [chatId, projectId, read, worktreeId]);
-  return { target: useMemo(() => read()?.target ?? null, [read]), press };
+function selectMessages(tabs: ChatTab[], tabId: string): ChatMessage[] {
+  return tabs.find((tab) => tab.id === tabId)?.messages ?? [];
+}
+
+/**
+ * Recover the `(projectId, worktreeId, chatId)` triple from the tab id the
+ * block renderer already carries, rather than threading a chat target down
+ * through every intermediate chat component. Cowork work entries occupy the
+ * `worktreeId` slot in the same map, so this resolves both surfaces.
+ */
+export function resolveChat(tabId: string | undefined): ResolvedChat | null {
+  if (!tabId) {
+    return null;
+  }
+  const chats = useChatStore.getState().worktreeChats;
+  for (const [key, state] of Object.entries(chats)) {
+    if (!state.tabs.some((tab) => tab.id === tabId)) {
+      continue;
+    }
+    const separator = key.indexOf('/');
+    if (separator <= 0 || separator === key.length - 1) {
+      continue;
+    }
+    return {
+      target: {
+        projectId: key.slice(0, separator),
+        worktreeId: key.slice(separator + 1),
+        chatId: tabId,
+      },
+      messages: selectMessages(state.tabs, tabId),
+    };
+  }
+  return null;
 }

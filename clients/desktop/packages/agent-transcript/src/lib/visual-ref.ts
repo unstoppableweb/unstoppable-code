@@ -1,5 +1,6 @@
 import type {
   PersistedChatBlock,
+  PersistedChatMessage,
   PersistedToolOutputReference,
   PersistedVisualReference,
 } from '../types';
@@ -9,6 +10,7 @@ export const VISUAL_PREPARED_MAX_BYTES = 4 * 1024 * 1024;
 export const VISUAL_MIN_HEIGHT = 80;
 export const VISUAL_MAX_HEIGHT = 2000;
 export const VISUAL_TITLE_MAX_LENGTH = 120;
+/** Most measured `[width, height]` pairs a visual reference may carry. */
 export const VISUAL_HEIGHTS_MAX_ENTRIES = 32;
 
 const VISUAL_ID_LENGTH = 40;
@@ -19,6 +21,13 @@ export function isVisualId(value: string): boolean {
   return value.length === VISUAL_ID_LENGTH && VISUAL_ID_PATTERN.test(value);
 }
 
+/**
+ * Every complete visual id in `output`, in first-seen order without repeats.
+ *
+ * Nothing is required before a token: JSON-stringified tool output puts an
+ * escape letter there (`\\nvis_...`). A token directly followed by another hex
+ * digit is an over-long run, not an id.
+ */
 export function findVisualTokens(output: string): string[] {
   const tokens: string[] = [];
   const seen = new Set<string>();
@@ -41,6 +50,11 @@ export function findVisualTokens(output: string): string[] {
   return tokens;
 }
 
+/**
+ * Measured `[width, height]` hints a visual reference may carry: at most
+ * {@link VISUAL_HEIGHTS_MAX_ENTRIES} pairs of finite, positive numbers. Staging
+ * rejects anything else, so a caller checks before it stages.
+ */
 export function isValidVisualHeights(
   value: unknown,
 ): value is ReadonlyArray<readonly [number, number]> {
@@ -71,6 +85,7 @@ export type PersistedArtifactReference =
   | { family: 'tool-output'; reference: PersistedToolOutputReference }
   | { family: 'visual'; reference: PersistedVisualReference };
 
+/** Artifact references a block carries, tool output first. */
 export function artifactRefsOf(
   block: PersistedChatBlock,
 ): PersistedArtifactReference[] {
@@ -86,4 +101,10 @@ export function artifactRefsOf(
     references.push({ family: 'visual', reference: block.visualRef });
   }
   return references;
+}
+
+export function messageHasVisual(message: PersistedChatMessage): boolean {
+  return message.blocks.some(
+    (block) => block.type === 'tool_result' && block.visualRef !== undefined,
+  );
 }

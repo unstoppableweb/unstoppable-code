@@ -26,6 +26,7 @@ export type AgentMcpSelection =
       readonly configDigest: string;
     }
   | {
+      /** An account connection, selected by server key and config. */
       readonly source: 'account';
       readonly serverId: string;
       readonly configId: string;
@@ -45,6 +46,14 @@ interface PluginMcpIdentity {
   readonly configDigest: string;
 }
 
+/**
+ * A pinned HTTP auth handler for one MCP target in a delegated child. The
+ * parent pins every effective handler so the child resolves each server as
+ * the parent did; `source` records whether the user chose it (`override`) or
+ * it was the inherited default (`default`), so a curated plugin member pinned
+ * to a default can still bind to its connection (REG-3033). Absent on pins
+ * written before provenance existed, which read as overrides.
+ */
 export type AgentMcpHttpAuthPin = McpHttpAuthPreference & {
   readonly source?: 'override' | 'default';
 };
@@ -58,6 +67,7 @@ export interface AgentCapabilitySnapshot {
   readonly hookDeclarations: readonly { root: string; path: string }[];
 }
 
+/** The normalized empty capability snapshot used by legacy Agent artifacts. */
 export const EMPTY_AGENT_CAPABILITIES: AgentCapabilitySnapshot = Object.freeze({
   claudePluginRoots: Object.freeze([]),
   claudeSkillNames: Object.freeze([]),
@@ -75,11 +85,13 @@ export interface MaterializedAgentProjection {
   readonly systemPromptAppend: string;
   readonly pluginFiles: Readonly<Record<string, string>>;
   readonly toolNames: readonly AgentProjectionToolName[];
+  /** Absent only on verified version-one artifacts. */
   readonly capabilities?: AgentCapabilitySnapshot;
 }
 
 export type AgentProjectionInput = Omit<MaterializedAgentProjection, 'version'>;
 
+/** Host-private source identity of one capability item. */
 export type CapabilityItemRef =
   | {
       readonly kind: 'skill';
@@ -97,18 +109,25 @@ export type CapabilityItemRef =
       readonly configId: string;
     };
 
+/** One included item of a capability overlay. */
 export interface CapabilityOverlayItem {
+  /** Deferred-tools catalog ref, `deferred:v1:<base64url sha256>`. */
   readonly id: string;
+  /** Display name (no path). */
   readonly name: string;
   readonly source: DelegationCapabilitySource;
   readonly ref: CapabilityItemRef;
 }
 
+/** Which layer contributed each root and MCP selection. */
 export interface CapabilityOverlayProvenance {
+  /** Layer of each root in `claudePluginRoots` / `codexCapabilityRoots`. */
   readonly roots: Readonly<Record<string, DelegationCapabilitySource>>;
+  /** Layer of each `capabilities.mcpSelections` entry, index-aligned. */
   readonly mcpSelections: readonly DelegationCapabilitySource[];
 }
 
+/** Home members captured from a parent's effective private capability copy. */
 export interface RetainedHomeCapability {
   readonly pluginRef?: {
     readonly marketplaceId: string;
@@ -126,12 +145,15 @@ export interface RetainedHomeCapability {
     | 'cursor-plugin';
 }
 
+/** Version 3: content-addressed capabilities, independent of Agent identity. */
 export interface MaterializedCapabilityOverlay {
   readonly version: 3;
   readonly pluginFiles: Readonly<Record<string, string>>;
   readonly capabilities: AgentCapabilitySnapshot;
   readonly provenance: CapabilityOverlayProvenance;
+  /** Included items with source refs; empty on mapped legacy artifacts. */
   readonly items: readonly CapabilityOverlayItem[];
+  /** No live catalog ref: these bytes came from the direct parent's turn. */
   readonly homeEntries?: readonly RetainedHomeCapability[];
 }
 
@@ -182,6 +204,8 @@ function isCapabilitySource(
   );
 }
 
+/** A projection member name: POSIX-relative, never private, and on Windows
+ * never a name alias. Exported for its platform-specific tests. */
 export function validAgentProjectionMember(
   name: string,
   platform: NodeJS.Platform = process.platform,
@@ -349,6 +373,9 @@ function normalizeCapabilities(
       return invalidProjection();
     const target = preference.target;
     if (!isMcpHttpAuthHandler(preference.handler)) return invalidProjection();
+    // Artifacts written before pin provenance existed carry no `source`;
+    // every pin was then treated as the user's choice, so a missing value
+    // keeps that meaning rather than becoming a bindable default.
     const source: AgentMcpHttpAuthPin['source'] =
       preference.source === 'default' ? 'default' : 'override';
     if (target.kind === 'standalone') {
@@ -588,6 +615,8 @@ function normalizeCapabilityOverlay(
         });
       }
       const root = entry.root;
+      // A home root may not sweep a different layer's nested capability into
+      // the next generation's inherited snapshot.
       if (
         Array.from(roots).some(
           (other) =>
@@ -772,6 +801,7 @@ function capabilityOverlaySnapshot(
   });
 }
 
+/** Whether a proposed overlay contains no capability material or references. */
 export function isEmptyCapabilityOverlayInput(
   input: CapabilityOverlayInput,
 ): boolean {
@@ -785,6 +815,7 @@ export function isEmptyCapabilityOverlayInput(
   );
 }
 
+/** Maps retained Agent projections to the capability-only artifact shape. */
 export function capabilityOverlayFromAgentProjection(
   projection: MaterializedAgentProjection,
 ): MaterializedCapabilityOverlay | undefined {
@@ -827,6 +858,7 @@ function hasCode(error: unknown, code: string): boolean {
   return isRecord(error) && error.code === code;
 }
 
+/** Private, content-addressed blobs. Record owners retain references until deletion. */
 export class AgentArtifactStore {
   private readonly pending = new Map<string, Promise<void>>();
 
@@ -957,6 +989,8 @@ export class AgentArtifactStore {
     artifactId: string,
     manifestHash: string,
   ): Promise<string> {
+    // Resume reads artifacts in a fresh process, before any persist has
+    // verified the directory, so the read path checks it too.
     await assertPrivateDirectoryAcl(this.directory);
     const file = path.join(this.directory, `${artifactId}.json`);
     const before = await fs.lstat(file);
@@ -1032,6 +1066,7 @@ export class AgentArtifactStore {
           await directory.close();
         }
       } catch (error) {
+        // Windows does not support directory fsync; the file was synced above.
         if (
           process.platform !== 'win32' ||
           (!hasCode(error, 'EPERM') &&

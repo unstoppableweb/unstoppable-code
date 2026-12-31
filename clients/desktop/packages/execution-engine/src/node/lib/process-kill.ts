@@ -1,6 +1,15 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 
+/**
+ * Starts `taskkill` for a Windows process tree without waiting for it.
+ *
+ * Callers run on the Electron main thread, which must never wait on another
+ * process: a synchronous taskkill stops every window responding until the
+ * tree walk returns. Detached, so a kill issued while the app quits still
+ * finishes after it exits. `onFailure` runs at most once, when taskkill cannot
+ * start or exits unsuccessfully.
+ */
 export function startWindowsProcessTreeKill(
   pid: number,
   force: boolean,
@@ -16,7 +25,9 @@ export function startWindowsProcessTreeKill(
     failed = true;
     try {
       onFailure();
-    } catch {}
+    } catch {
+      // The fallback is best effort; the target may already be gone.
+    }
   };
   let taskkill: ChildProcess;
   try {
@@ -85,6 +96,12 @@ export async function killProcessGroupByPid(
   }
 }
 
+/**
+ * Signals the process group of a detached child that has already exited, to
+ * reach descendants left in it. Never the bare pid: once the child is reaped,
+ * that pid may belong to an unrelated process. Windows has no process groups
+ * and taskkill needs the live root, so nothing is sent there.
+ */
 export function signalExitedProcessGroup(
   pid: number,
   signal: NodeJS.Signals,
@@ -94,9 +111,18 @@ export function signalExitedProcessGroup(
   }
   try {
     process.kill(-pid, signal);
-  } catch {}
+  } catch {
+    // The group is gone.
+  }
 }
 
+/**
+ * Whether any process remains in the group of a detached child that has
+ * already exited: descendants that outlived it. False on Windows, which has
+ * no process groups. A zombie member that nobody has reaped still counts,
+ * and once the group empties its id can name a new group, so callers poll
+ * it only for a short, bounded window right after the child exits.
+ */
 export function hasExitedProcessGroupMembers(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0 || hostOperatingSystem() === 'win32') {
     return false;
@@ -105,6 +131,7 @@ export function hasExitedProcessGroupMembers(pid: number): boolean {
     process.kill(-pid, 0);
     return true;
   } catch (error) {
+    // EPERM still means a member exists; only ESRCH proves the group empty.
     return !(
       error instanceof Error &&
       'code' in error &&

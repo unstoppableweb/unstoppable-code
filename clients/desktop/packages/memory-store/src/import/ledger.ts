@@ -4,12 +4,10 @@ import { isMemoryUlid } from '@canopy/protocol/memory-sync';
 import { isRecord } from '@canopy/execution-engine/node/lib/type-guards';
 import {
   assertMemoryAccessContained,
-  assertMemoryPathContained,
   assertMemoryScopeLockHeld,
   isMemoryMarkdownFileName,
   assertMemoryWriteAdmitted,
   readMemoryFileBytes,
-  replaceMemoryFileIfUnchanged,
   writeMemoryFileAtomically,
 } from '../memory-files';
 import type { MemoryImportSourceTool } from '@canopy/memory-consolidation/input-budget';
@@ -25,11 +23,19 @@ export interface ImportStateStagedEntry {
   checkedAt?: string;
   stagedAs: string;
   repo?: string;
+  /** The project the source was imported from, when there was one. */
   workspaceId?: string;
   modified?: string;
   consolidatedAt?: string;
   sourceTool?: MemoryImportSourceTool;
+  /** The import's note ID; its content stays verbatim, without front matter. */
   noteId?: string;
+  /**
+   * When the note was deleted, tombstoned, superseded or withheld here. A
+   * retired entry no longer claims its staged path, so a later import may
+   * be staged there; it stays so that an unchanged source is not imported
+   * again.
+   */
   retiredAt?: string;
 }
 
@@ -73,6 +79,7 @@ function isImportStateStagedEntry(
   );
 }
 
+/** A staged import whose note is still live: it claims its staged path. */
 export function isLiveImportEntry(
   entry: ImportStateEntry,
 ): entry is ImportStateStagedEntry {
@@ -137,6 +144,12 @@ export type ImportStateInspection =
   | { kind: 'invalid'; raw: string }
   | { kind: 'present'; state: ImportState; raw: string };
 
+/**
+ * The ledger as stored, without the reader's recovery: an invalid ledger is
+ * reported, not quarantined or replaced with an empty one, so a caller about
+ * to do something destructive can refuse instead of acting on "no imports".
+ * Read failures other than a missing file reject.
+ */
 export async function inspectImportState(
   scopeDir: string,
 ): Promise<ImportStateInspection> {
@@ -158,30 +171,16 @@ export async function inspectImportState(
     : { kind: 'present', state, raw };
 }
 
-function serializeImportState(state: ImportState): string {
-  return `${JSON.stringify(state, null, 2)}\n`;
-}
-
-export async function replaceImportState(
+/** Writes ledger bytes captured by {@link inspectImportState} back verbatim. */
+export async function writeImportStateRaw(
   scopeDir: string,
-  expected: string,
-  next: ImportState | string,
-): Promise<string> {
-  const path = join(scopeDir, IMPORT_STATE_FILENAME);
-  const expectedBytes = Buffer.from(expected);
-  const raw = typeof next === 'string' ? next : serializeImportState(next);
-  const replaced = await replaceMemoryFileIfUnchanged(
+  raw: string,
+): Promise<void> {
+  await writeMemoryFileAtomically(
     scopeDir,
-    path,
+    join(scopeDir, IMPORT_STATE_FILENAME),
     raw,
-    async () => {
-      await assertMemoryPathContained(scopeDir, path);
-      const current = await readMemoryFileBytes(path, scopeDir);
-      return current?.equals(expectedBytes) === true;
-    },
   );
-  if (!replaced) throw new Error('The import ledger changed during the write.');
-  return raw;
 }
 
 export async function readImportState(scopeDir: string): Promise<ImportState> {
@@ -209,7 +208,7 @@ export async function writeImportState(
   await writeMemoryFileAtomically(
     scopeDir,
     join(scopeDir, IMPORT_STATE_FILENAME),
-    serializeImportState(state),
+    `${JSON.stringify(state, null, 2)}\n`,
   );
 }
 
@@ -236,6 +235,11 @@ export async function stampImportsConsolidated(
   }
 }
 
+/**
+ * Stamps the live entries of consumed import notes that are not stamped yet,
+ * by note ID: a replay of an archive cut short after its move completes the
+ * stamp, and a stamp never lands on another import staged under the path.
+ */
 export async function stampImportNotesConsolidated(
   scopeDir: string,
   noteIds: ReadonlySet<string>,
@@ -261,6 +265,7 @@ export async function stampImportNotesConsolidated(
   }
 }
 
+/** Retires the entries of import notes that were removed (see `retiredAt`). */
 export async function retireImportNotes(
   scopeDir: string,
   noteIds: ReadonlySet<string>,
@@ -285,10 +290,17 @@ export async function retireImportNotes(
   }
 }
 
+/**
+ * Whether a scope holds staged imports no consolidation has taken yet, so
+ * its consolidation is re-armed after an import (CAN-9905: the daemon's job
+ * and Electron main's settle of a confirmed import both ask it).
+ */
 export async function scopeHasPendingStagedImports(
   scopeDir: string,
 ): Promise<boolean> {
   try {
+    // Read-only: an invalid ledger is left for the writer to recover, never
+    // quarantined by this check (Electron main asks it too).
     const inspection = await inspectImportState(scopeDir);
     if (
       inspection.kind === 'present' &&
@@ -299,7 +311,10 @@ export async function scopeHasPendingStagedImports(
     ) {
       return true;
     }
-  } catch {}
+  } catch {
+    // Fall through to the staged-directory check. This is a best-effort re-arm
+    // after the import result has already been computed.
+  }
   try {
     const directory = join(scopeDir, 'imported');
     await assertMemoryAccessContained(scopeDir, directory);

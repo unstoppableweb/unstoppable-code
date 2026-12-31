@@ -9,16 +9,11 @@ import { ipcCanopyClient } from '@/client/ipc-canopy-client';
 import { postChatDraftText } from '@/lib/chatDraftInbox';
 import { readOrchestratorPrimaryChatId } from '@/lib/bots/orchestrator-primary';
 import type { FirstJobId, FirstJobSet } from '@/lib/onboarding/firstJobs';
-import {
-  resolveSendIdentity,
-  useWorkspaceContextStore,
-} from '@/stores/workspaceContextStore';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { BOT_FIRST_ONBOARDING_MARKER } from '../first-run-marker';
 import {
   finishOnboarding,
-  useOnboardingImportsStore,
   type OnboardingFinish,
   type OnboardingImportOutcome,
 } from './onboardingImports';
@@ -26,12 +21,17 @@ import {
 const SEND = 'canopy.onboarding_first_job_send';
 const FAIL = 'canopy.onboarding_first_job_fail';
 
+/** Why a first job wasn't sent: never its text. */
 type FirstJobFailure = 'import_failed' | 'send_failed';
 
+/** What the first-job step hands to the app once the dialog has closed. */
 export interface FirstJobHandoff {
+  /** The job picked, or `null` for Skip: nothing is sent or added. */
   readonly jobId: FirstJobId | null;
   readonly jobSet: FirstJobSet;
+  /** The message to send, with the project, topic or words filled in. */
   readonly message: string;
+  /** The tour's project to add first, or nothing to add. */
   readonly finish: OnboardingFinish;
 }
 
@@ -45,6 +45,7 @@ function recordFailure(
   succeedClientOperation(FAIL, { context });
 }
 
+/** Posts the draft for the Bot window; false when storage refused it. */
 function postDraft(chatId: string, message: string): boolean {
   try {
     postChatDraftText(chatId, message);
@@ -55,17 +56,23 @@ function postDraft(chatId: string, message: string): boolean {
   }
 }
 
-async function leaveUnsent(message: string, owner: number): Promise<void> {
+/**
+ * Leaves the job in the Orchestrator's composer, unsent, and opens it there:
+ * in its Primary chat, through the draft inbox the Bot window reads (as a
+ * migrated task's handoff is). Without a Primary to hold it, or when the
+ * window can't be opened, the text goes to Home's composer, which starts on
+ * the bot after this onboarding: the job always ends up somewhere visible.
+ */
+async function leaveUnsent(message: string): Promise<void> {
   try {
-    await openUnsent(message, owner);
+    await openUnsent(message);
   } catch (error: unknown) {
     reportClientAppError(error);
-    if (useWorkspaceContextStore.getState().accountEpoch !== owner) return;
     useNavigationStore.getState().requestHomeComposerText(message);
   }
 }
 
-async function openUnsent(message: string, owner: number): Promise<void> {
+async function openUnsent(message: string): Promise<void> {
   const chatId = await readOrchestratorPrimaryChatId({
     listBots: (): Promise<BotsSnapshot> =>
       ipcCanopyClient.bots?.list() ??
@@ -75,7 +82,6 @@ async function openUnsent(message: string, owner: number): Promise<void> {
         (tab) => tab.id,
       ),
   });
-  if (useWorkspaceContextStore.getState().accountEpoch !== owner) return;
   if (chatId === null || !postDraft(chatId, message)) {
     useNavigationStore.getState().requestHomeComposerText(message);
     return;
@@ -89,59 +95,32 @@ async function openUnsent(message: string, owner: number): Promise<void> {
   useAppAdvisorStore.getState().syncWindowState(state);
 }
 
-function keepFirstJob(
-  id: string,
-  owner: number,
-  open: () => Promise<boolean>,
-): void {
-  const store = useOnboardingImportsStore;
-  let active = true;
-  let busy = false;
-  const remove = (): void => {
-    active = false;
-    unsubscribe();
-    store.setState(({ rows }) => ({
-      rows: rows.filter((row) => row.id !== id),
-    }));
-  };
-  const unsubscribe = useWorkspaceContextStore.subscribe((state) => {
-    if (state.accountEpoch !== owner) remove();
-  });
-  const retry = async (): Promise<void> => {
-    if (!active || busy) return;
-    busy = true;
-    try {
-      if (await open()) remove();
-    } catch (error) {
-      reportClientAppError(error);
-    } finally {
-      busy = false;
-    }
-  };
-  store.setState(({ rows }) => ({
-    rows: [
-      ...rows,
-      {
-        id,
-        name: 'First job',
-        status: 'failed',
-        message: "Couldn't send your first job.",
-        onRetry: (): void => {
-          void retry();
-        },
-        onDismiss: remove,
-      },
-    ],
-  }));
-}
-
+/**
+ * The first-job step's handoff (CAN-10444), after the dialog has closed:
+ * 1. First run, and bot-first onboarding with it, is marked done, and the
+ *    tour's project is added through first run's own import ("Adding…" in
+ *    the sidebar).
+ * 2. The Orchestrator opens docked on a new chat beside its Primary with the
+ *    job sent as the person's first message, through the quick prompt on its
+ *    window request: for a tour, once its project is added; for any other
+ *    job at once, beside 1, so the person never waits on Home for setup the
+ *    job doesn't need (Personal's Chats can take seconds on a fresh profile).
+ * 3. If the project wasn't added, or the send was refused, the job waits in
+ *    the Orchestrator's composer unsent, and the sidebar row offers Try
+ *    again. A job sent at once doesn't depend on 1: a setup that fails under
+ *    it is reported, and the job still runs.
+ *
+ * Skip goes through 1 only, with nothing added. The handoff settles once 1
+ * has, on every path.
+ */
 export async function handOffFirstJob({
   jobId,
   jobSet,
   message,
   finish,
 }: FirstJobHandoff): Promise<void> {
-  const promptOwner = useWorkspaceContextStore.getState().accountEpoch;
+  // A setup that throws counts as a failed import: the job is left unsent
+  // rather than lost.
   const finishing = finishOnboarding(finish, {
     openImported: false,
     markers: [BOT_FIRST_ONBOARDING_MARKER],
@@ -153,48 +132,32 @@ export async function handOffFirstJob({
     await finishing;
     return;
   }
+  // A job with a project to add (only a tour picks one) waits for it to be
+  // added; any other opens at once.
   const outcome = finish.picked.length > 0 ? await finishing : 'none';
-  if (useWorkspaceContextStore.getState().accountEpoch !== promptOwner) return;
   if (outcome === 'failed') {
     recordFailure(jobId, jobSet, 'import_failed');
-    if (useWorkspaceContextStore.getState().accountEpoch === promptOwner)
-      await leaveUnsent(message, promptOwner);
+    await leaveUnsent(message);
     return;
   }
-  const quickPromptChatId = globalThis.crypto.randomUUID();
-  const quickPromptUserMessageId = globalThis.crypto.randomUUID();
-  const open = async (): Promise<boolean> => {
-    const stamp = await resolveSendIdentity(promptOwner);
-    if (
-      stamp === null ||
-      useWorkspaceContextStore.getState().accountEpoch !== promptOwner
-    )
-      return false;
+  try {
+    // Docked, as Home's send to the bot opens it: a page in this window.
     const state = await window.api.appAdvisor.openWindow({
       botId: APP_ADVISOR_BOT_ID,
       layout: 'docked',
       focus: true,
       focusComposer: true,
       quickPrompt: message,
-      ...(stamp !== undefined && { promptOwner: stamp }),
-      quickPromptChatId,
-      quickPromptUserMessageId,
+      quickPromptChatId: globalThis.crypto.randomUUID(),
+      quickPromptUserMessageId: globalThis.crypto.randomUUID(),
     });
-    if (useWorkspaceContextStore.getState().accountEpoch === promptOwner)
-      useAppAdvisorStore.getState().syncWindowState(state);
-    return true;
-  };
-  let opened = false;
-  try {
-    opened = await open();
+    useAppAdvisorStore.getState().syncWindowState(state);
   } catch (error: unknown) {
     reportClientAppError(error);
-  }
-  if (!opened) {
     recordFailure(jobId, jobSet, 'send_failed');
+    // Home's composer, the fallback, is ready once setup is done.
     await finishing;
-    if (useWorkspaceContextStore.getState().accountEpoch === promptOwner)
-      keepFirstJob(quickPromptUserMessageId, promptOwner, open);
+    await leaveUnsent(message);
     return;
   }
   const context = {

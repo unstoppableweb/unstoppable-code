@@ -1,7 +1,23 @@
+/**
+ * No scenario's frame-delay liveness budget may exceed this. A renderer that
+ * holds a frame for a second is hung whatever the scenario, so its samples
+ * stay unresponsive.
+ */
 export const SCENARIO_FRAME_DELAY_CEILING_MS = 1_000;
 
+/**
+ * No scenario's long-task liveness budget may exceed this. The bound is fixed
+ * and tighter than the frame-delay ceiling, so no scenario can turn the
+ * long-task check off: a renderer task above it is unresponsive in every
+ * scenario.
+ */
 export const SCENARIO_LONG_TASK_CEILING_MS = 250;
 
+/**
+ * The checks a scenario may relax, each with its hard ceiling. A scenario
+ * budget is the worst measured baseline sample plus 50% headroom, rounded up
+ * to the next 10 ms. These are liveness gates, not performance budgets.
+ */
 const SCENARIO_BUDGET_CEILINGS_MS = Object.freeze({
   rendererFrameDelayMaxMs: SCENARIO_FRAME_DELAY_CEILING_MS,
   rendererLongTaskMaxMs: SCENARIO_LONG_TASK_CEILING_MS,
@@ -12,10 +28,21 @@ const SCENARIO_BUDGET_LABELS = Object.freeze({
   rendererLongTaskMaxMs: 'long-task',
 });
 
+/** Liveness budgets of the scenarios that measured above the default. */
 export const SCENARIO_RESPONSIVENESS_THRESHOLDS = Object.freeze({
+  // Measured on the hosted macOS runner in two matched E2E-build pairs, 28
+  // samples (runs 43580874538 and 43582613105). Every sample's worst frame
+  // delay sat between 115.9 and 251.5 ms, with a median of 166.6 ms (ten
+  // 60 Hz frames), on unchanged and changed builds alike. The budget is the
+  // worst sample plus 50% headroom (377 ms), rounded up to the next 10 ms (380 ms).
   'cloud-cowork-first-open': Object.freeze({ rendererFrameDelayMaxMs: 380 }),
 });
 
+/**
+ * The liveness thresholds for one scenario's samples: the profile's defaults,
+ * with the scenario's own frame-delay and long-task budgets on E2E builds when
+ * it has them.
+ */
 export function scenarioResponsivenessThresholds(
   name,
   defaults,
@@ -86,6 +113,11 @@ export function assessResponsiveness(summary, thresholds, tasks = []) {
       summary.rendererFrameDelayMs?.max,
       thresholds.rendererFrameDelayMaxMs,
       'Worst animation-frame delay indicates a visible freeze',
+      // Renderer performance timestamps are exposed at 0.1 ms resolution.
+      // Subtracting the fractional 60 Hz frame interval can therefore turn a
+      // displayed 100.0 ms delay into 100.033 ms. Half a timestamp quantum
+      // prevents that arithmetic artifact from flipping the verdict while a
+      // measurable 100.1 ms delay still fails.
       0.05,
     ),
     violation(

@@ -1,7 +1,17 @@
 import type { SidebarNavLayout } from '@canopy/protocol/sidebar';
 
+/**
+ * Sentinel entry representing the "More" divider inside the editable entry
+ * list. Its position in the list determines `moreStartIndex`: everything above
+ * it renders in main nav, everything below it renders in the More menu.
+ */
 export const MORE_DIVIDER_ID = '__more__';
 
+/**
+ * Expand a persisted layout into the modal's flat editable entry list: the
+ * ordered nav keys with the `MORE_DIVIDER_ID` sentinel spliced in at
+ * `moreStartIndex`.
+ */
 export function toEntries(order: string[], moreStartIndex: number): string[] {
   const entries = [...order];
   entries.splice(moreStartIndex, 0, MORE_DIVIDER_ID);
@@ -33,6 +43,14 @@ function mergeHiddenIntoSection(
   return merged;
 }
 
+/**
+ * Rebuild a full `SidebarNavLayout` from the modal's edited entry list.
+ *
+ * The edited list may omit keys that were hidden from the editor (a
+ * `remote-control` entry, which desktop never lists). Those hidden keys keep
+ * their stored section, so saving while an item is hidden cannot move it across
+ * the More divider.
+ */
 export function buildLayoutFromEntries(
   editedEntries: string[],
   storedLayout: SidebarNavLayout,

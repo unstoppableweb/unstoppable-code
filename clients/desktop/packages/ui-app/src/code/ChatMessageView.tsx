@@ -64,7 +64,6 @@ import {
   type TurnTerminalStatus,
   TRANSCRIPT_PROSE_CLASS,
   TRANSCRIPT_PROSE_OPTIONS,
-  selectInlineCodeOnDoubleClick,
   useTranscriptBlockWindow,
 } from '@canopy/ui-shared/components';
 import {
@@ -82,6 +81,10 @@ import { ChatPartView } from './ChatPartView';
 import { useTranscriptProseOptions } from './TranscriptFileLinks';
 import { useChatMessageAuthor } from './ChatMessageAuthorContext';
 
+/**
+ * User bubbles keep the newlines the person typed (CAN-2811); agent prose
+ * stays on the default soft-break handling.
+ */
 const USER_MARKDOWN_OPTIONS: MarkdownOptions = withSoftLineBreaks(
   DEFAULT_MARKDOWN_OPTIONS,
 );
@@ -127,6 +130,7 @@ function readToolResultData(
 export function normalizeChatMessageParts(
   inputParts: readonly RemoteControlChatPart[],
 ): RemoteControlChatPart[] {
+  // A merge can keep a result part beside the call it was already folded into.
   const folded = foldedRemoteControlToolOccurrenceIds(inputParts);
   const parts = inputParts.filter((part) => {
     if (part.kind !== 'text' || !isRecord(part.data)) return true;
@@ -166,6 +170,8 @@ export function normalizeChatMessageParts(
       consumedResultIndexes.has(index) ||
       isFoldedRemoteControlToolResult(part, folded)
     ) {
+      // Folding consumes output, not the visual owned by the result row.
+      // Drop the locator here too: the call now owns its full-output opener.
       const visual = readRemoteControlChatPartVisual(part);
       if (!visual) return [];
       const toolUseId = readToolUseId(part);
@@ -215,19 +221,37 @@ export function normalizeChatMessageParts(
   });
 }
 
+/**
+ * Renders one neutral {@link RemoteControlChatMessage}: user messages as a
+ * {@link UserBubble}, assistant/system messages as left-aligned markdown prose
+ * with their {@link ChatPartView} tool/thinking/agent blocks above the text —
+ * mirroring the web portal `ChatMessageRenderer` (which the shared store's
+ * neutral types come from) and the desktop transcript order.
+ */
 export interface ChatMessageViewProps {
   readonly outputlessAutoResume?: boolean;
   readonly receivingContext?: AgentSentReceivingContext;
   readonly message: RemoteControlChatMessage;
+  /** Optional branded app icon threaded to tool/agent parts. */
   readonly appIcon?: ReactNode;
+  /** Always-visible control beside this message's completion stamp. */
   readonly turnTimerStampAccessory?: ReactNode;
+  /** The host column adds the gap between turns; see `TurnTimer`. */
   readonly turnTimerHostTurnGap?: boolean;
-  readonly turnTimerOutcomeInHeader?: boolean;
+  /** Turn actions after this message's elapsed label. */
   readonly turnTimerTrailing?: ReactNode;
+  /** The finished reply's text, for the timer row's Copy button. */
   readonly turnTimerCopyText?: string;
+  /** The finished reply's read aloud action, after Copy (CAN-8467). */
   readonly turnTimerReadAloud?: ReactNode;
+  /** The turn's plan, whose Copy plan replaces the reply's Copy (CAN-5354). */
   readonly turnTimerPlanCopy?: PlanCopyState;
+  /** Clean chat look: the running turn's live line, in the timer row's slot. */
   readonly turnTimerLiveLine?: ReactNode;
+  /**
+   * How the owning turn ended, resolved once by its turn group so the timer
+   * row agrees with the summary. A failed or cancelled row still wins.
+   */
   readonly turnTimerCompletionStatus?: TurnTerminalStatus;
 }
 
@@ -249,6 +273,8 @@ const Prose = memo(function Prose({
         : text,
     [text, stripAgentCitations],
   );
+  // Agent prose follows the host's transcript link policy when one is
+  // provided (CAN-3172); explicit options (user bubbles) always win.
   const transcriptOptions = useTranscriptProseOptions();
   return (
     <Markdown
@@ -341,6 +367,8 @@ function appendStreamingProse(
   }
   const text = base.text + appended;
   let newBlocks: string[] | undefined;
+  // Streaming frames append; a terminal replacement uses Prose over the whole answer.
+  // Scan only new characters, keeping blank lines inside fenced code in the tail.
   for (let i = base.text.length; i < text.length; i++) {
     if (text[i] !== '\n') continue;
     const line = text.slice(state.lineStart, i).replace(/\r$/, '');
@@ -396,6 +424,8 @@ const StreamingProse = memo(function StreamingProse({
   return (
     <>
       <SettledProse blocks={state.blocks} count={state.blocks.length} />
+      {/* Clean chat look: the tail streams in the paragraph it settles
+          into, with its margins, so finishing the reply moves nothing. */}
       {tail !== '' ? (
         <p className="whitespace-pre-wrap">{tail}</p>
       ) : (
@@ -405,6 +435,13 @@ const StreamingProse = memo(function StreamingProse({
   );
 });
 
+/**
+ * Smooth streaming (Labs): the whole answer goes through `Markdown`, which
+ * paces and fades it, in one element from the first delta to the finished
+ * answer, so the end of the stream never re-mounts it and cuts the last words
+ * short. While streaming it reuses the plain tail's citation scan, so a
+ * citation split across deltas stays hidden.
+ */
 const SmoothStreamingProse = memo(function SmoothStreamingProse({
   text,
   streaming,
@@ -431,6 +468,7 @@ const SmoothStreamingProse = memo(function SmoothStreamingProse({
 
 const EMPTY_PARTS: readonly RemoteControlChatPart[] = [];
 
+/** A stable empty list, so a message without attachments resolves nothing. */
 const NO_ATTACHMENTS: readonly RemoteControlChatMessageAttachment[] = [];
 
 function ChatMessageViewImpl({
@@ -440,7 +478,6 @@ function ChatMessageViewImpl({
   appIcon,
   turnTimerStampAccessory,
   turnTimerHostTurnGap,
-  turnTimerOutcomeInHeader,
   turnTimerTrailing,
   turnTimerCopyText,
   turnTimerReadAloud,
@@ -456,6 +493,8 @@ function ChatMessageViewImpl({
       : undefined,
     message.text ?? '',
   );
+  // Clean chat look: prose and step rows sit 8px apart, as on desktop, where
+  // they are separate transcript rows; step rows in a run stay together.
 
   const smoothStreaming = useSmoothStreaming();
   const parts = message.parts ?? EMPTY_PARTS;
@@ -463,6 +502,8 @@ function ChatMessageViewImpl({
     () => normalizeChatMessageParts(parts),
     [parts],
   );
+  // A message with a trusted sender shows its marker; an outside agent
+  // controls its text, so text-derived presentation never applies to it.
   const textPresentation = message.role === 'user' && !message.agentSent;
   const subagentReference = useMemo(
     () =>
@@ -471,6 +512,7 @@ function ChatMessageViewImpl({
         : { reference: null, body: message.text },
     [textPresentation, message.text],
   );
+  // Only the host's marker names a fired watcher; text alone never does.
   const watcherFired = useMemo(
     () =>
       message.role === 'user'
@@ -497,9 +539,11 @@ function ChatMessageViewImpl({
     message.role === 'user'
       ? (steeringRequest?.text ?? subagentReference.body)
       : '';
+  // The message menu (CAN-4277) copies a selection inside the row.
   const { targetProps: contextMenuTarget, menu: contextMenu } =
     useChatMessageContextMenu({
       messageId: message.messageId,
+      // Rows with no message text (tool-only, timers) get no Tab stop.
       focusable: (message.role === 'user' ? userBody : message.text) !== '',
     });
   const attachmentSplit = useChatMessageAttachmentSplit(
@@ -507,6 +551,8 @@ function ChatMessageViewImpl({
       ? (message.attachments ?? NO_ATTACHMENTS)
       : NO_ATTACHMENTS,
   );
+  // A custom Bot's `[SILENCE]` reply (BOTS-05) shows a quiet note, never the
+  // token, as on desktop. Only a Bot's history carries the mark (CAN-8412).
   if (message.role === 'assistant' && message.silent === true) {
     return <BotSilentTurnNote input={message.silentInput ?? 'background'} />;
   }
@@ -514,6 +560,8 @@ function ChatMessageViewImpl({
     const isSteering = hasSteeringChatPart(message.parts);
     const body = userBody;
     const watcher = message.agentSent ? undefined : watcherFired;
+    // Only trusted relay provenance marks a resume; `promptSource` alone
+    // never does, and the prompt's text is never consulted.
     const autoResume =
       readChatPromptSource(message) === 'human'
         ? undefined
@@ -521,7 +569,6 @@ function ChatMessageViewImpl({
     const markerOnly = autoResumeIsMarkerOnly(autoResume, outputlessAutoResume);
     const autoResumeMarker = autoResume ? (
       <AutoResumeMarker
-        messageId={message.messageId}
         autoResume={autoResume}
         outputless={outputlessAutoResume}
         providerName={autoResume.providerName}
@@ -550,6 +597,10 @@ function ChatMessageViewImpl({
     ) : author && !message.agentSent ? (
       <SharedChatAuthorHeader author={author} />
     ) : undefined;
+    // Plain messages keep an undefined header so memoized bubbles can skip.
+    // An agent-sent message has no text-derived presentation (see
+    // `textPresentation`); its run decides its title row
+    // (`AgentSentRunFrame`).
     const header = autoResume
       ? undefined
       : (existingHeader ??
@@ -634,12 +685,19 @@ function ChatMessageViewImpl({
         typeof part.data.completedAt === 'number',
     );
   const isStreaming = message.status === 'streaming';
+  // Agent cards span the message column, as desktop's do; other rows keep the
+  // column sized to their content.
   const hasAgentPart = normalizedParts.some((part) => part.kind === 'agent');
 
+  // A streaming assistant row with nothing to show yet is an empty placeholder;
+  // suppress it so the transcript does not flicker blank rows (desktop parity).
   if (isStreaming && !message.text && !hasParts) {
     return null;
   }
 
+  // A saved voice mode turn (CAN-8468) lays itself out, as desktop's
+  // single-block system rows do: the person's bubble spans the column and the
+  // reply's glyph lines up with the prose, so it skips the prose inset.
   if (
     !message.text &&
     hasParts &&
@@ -654,14 +712,18 @@ function ChatMessageViewImpl({
     );
   }
 
+  // A host marks the first part written after the text (CAN-9614), and the
+  // text renders there, in the order the agent wrote them.
   const textAt = normalizedParts.findIndex((part) => part.followsText === true);
   const split = message.text && textAt >= 0 ? textAt : normalizedParts.length;
   const partsGroup = (from: number, to: number): ReactNode =>
     to > from ? (
+      // Clean steps sit 4px apart and 12px from text, as on desktop.
       <div data-testid="chat-message-parts" className="flex flex-col gap-1">
         {normalizedParts.slice(from, to).map((part, j) => {
           const i = from + j;
           return (
+            // Stable occurrence keys survive same-message result folding.
             <Fragment
               key={`${part.kind}-${remoteControlToolPartOccurrence(part)?.id ?? i}`}
             >
@@ -676,7 +738,6 @@ function ChatMessageViewImpl({
                 appIcon={appIcon}
                 turnTimerStampAccessory={turnTimerStampAccessory}
                 turnTimerHostTurnGap={turnTimerHostTurnGap}
-                turnTimerOutcomeInHeader={turnTimerOutcomeInHeader}
                 turnTimerTrailing={turnTimerTrailing}
                 turnTimerLiveLine={turnTimerLiveLine}
                 {...(turnTimerCopyText !== undefined
@@ -703,13 +764,23 @@ function ChatMessageViewImpl({
   return (
     <>
       <div
+        // px-3 matches the user bubble's internal text inset
+        // (`BUBBLE_SURFACE_CLASS`), so flat assistant/system prose shares the
+        // bubble text's left and right edges — the desktop `ChatMessageItem`
+        // wraps its flat content the same way. Transcript cards step back
+        // out to the row's edges.
         className={`focus-ring flex min-w-0 max-w-full justify-start px-3 ${TRANSCRIPT_ROW_CARD_BLEED_CLASS}`}
         data-testid="chat-message"
         data-status={message.status}
         data-role={message.role}
+        // Diagram names read headings from this message only.
         {...MARKDOWN_ROOT_PROPS}
+        // The row has no existing message-level tab stop.
         {...contextMenuTarget}
       >
+        {/* A visual or notice takes the message width, as on desktop's
+            ChatMessageItem. Keep a space before the interpolation: Tailwind
+            does not extract a class that touches `${`. */}
         <div
           className={`min-w-0 max-w-full flex flex-col gap-1 text-s fg-primary has-[[data-testid=chat-visual-block]]:w-full has-[[data-chat-notice]]:w-full has-[[data-step-row]]:w-full has-[[data-transcript-card]]:w-full ${
             hasAgentPart ? 'w-full' : ''
@@ -717,6 +788,18 @@ function ChatMessageViewImpl({
         >
           {partsGroup(0, split)}
           {message.text &&
+            // A structured AI Credits proxy failure must never render as raw
+            // JSON — the marker is a wire signal, not user-visible copy. This is
+            // the LIVE Remote Control worktree chat (`RemoteControlSharedChatPanel` ->
+            // `ChatPanel` -> `ChatTranscript` -> here), which is exactly where
+            // Codex AI Credits turns land, so it needs the same guard the
+            // shared-run renderer has.
+            //
+            // Include standalone assistant wire bodies, matching the desktop's
+            // `isSystemMessage` gate: an assistant answer that merely QUOTES the
+            // marker (entirely plausible when the agent is explaining this
+            // subsystem) must not have its whole response replaced by an error
+            // notice.
             ((): JSX.Element => {
               if (
                 message.role === 'system' &&
@@ -737,6 +820,10 @@ function ChatMessageViewImpl({
                   : null;
               if (proxyError) {
                 return (
+                  // Portal-scoped id on purpose. `chat-canopy-proxy-error` is the
+                  // DESKTOP notice's id, and two Electron specs already select
+                  // it; reusing it here would become a Playwright strict-mode
+                  // collision the moment desktop renders this neutral transcript.
                   <CanopyProxyErrorSummary
                     error={proxyError}
                     messageId={message.messageId}
@@ -749,7 +836,6 @@ function ChatMessageViewImpl({
                   ref={blockWindow}
                   data-testid="chat-message-content"
                   className={`${REPLAY_BLOCK_CLASS} ${PROSE_CLASSES}`}
-                  onMouseDown={selectInlineCodeOnDoubleClick}
                 >
                   {smoothStreaming ? (
                     <SmoothStreamingProse
@@ -788,4 +874,5 @@ function ChatMessageViewImpl({
   );
 }
 
+/** Memoized so unchanged messages skip re-render during streaming (CLAUDE.md). */
 export const ChatMessageView = memo(ChatMessageViewImpl);

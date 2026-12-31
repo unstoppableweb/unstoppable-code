@@ -5,6 +5,7 @@ export type ScriptTerminalShell =
   | 'fish'
   | 'powershell'
   | 'cmd';
+/** Control characters (C0, DEL, C1) cannot be safely rendered for terminal input. */
 function hasUnsafeControlChar(word: string): boolean {
   for (let i = 0; i < word.length; i += 1) {
     const code = word.charCodeAt(i);
@@ -12,8 +13,14 @@ function hasUnsafeControlChar(word: string): boolean {
   }
   return false;
 }
+/**
+ * PowerShell treats Unicode typographic quotes as string delimiters alongside
+ * ASCII apostrophes/quotes. Reject them so repository-controlled names cannot
+ * break out of a single-quoted argument.
+ */
 const POWERSHELL_TYPOGRAPHIC_QUOTES = /[\u2018-\u201F\u2032\u2033]/;
 
+/** Render arguments for the actual terminal shell; cmd cannot safely represent arbitrary tokens. */
 export function renderScriptCommand(
   words: string[],
   shell: ScriptTerminalShell,

@@ -9,6 +9,7 @@ import type {
 
 export interface TranscriptReadHost {
   readonly source: TranscriptReadSource;
+  /** Return one keyed element for each entry, including notices/empty rows. */
   readonly renderRows: (
     entries: readonly DelegationChildRowEntry[],
     display?: DelegationChildRowDisplay,
@@ -18,5 +19,10 @@ export interface TranscriptReadHost {
   readonly renderBlock?: DelegationBlockRenderer;
 }
 
+/**
+ * Supplied by the owning chat, never selected navigation. Nested delegation
+ * cards retain that owner's source rather than changing it to the child chat.
+ * Null means this view has no transcript-read provenance/renderer.
+ */
 export const TranscriptReadHostContext =
   createContext<TranscriptReadHost | null>(null);

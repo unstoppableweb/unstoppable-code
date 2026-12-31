@@ -13,6 +13,7 @@ export interface ArchiveRecoverySettlementPorts {
   withdraw(receipt: ArchiveRecoveryReceipt): Promise<ArchiveRecoveryReceipt>;
 }
 
+/** Resource admission guards only effects still ahead, not already-committed acknowledgements. */
 export async function settleArchiveRecovery(
   receipt: ArchiveRecoveryReceipt,
   goal: 'resolve' | 'delete-hold' | 'committed-parent',
@@ -60,6 +61,7 @@ export async function settleArchiveRecovery(
     )
   ) {
     const evidence = await store.inspect(receipt);
+    // A rename without its acknowledgement is forward-only, even if the project vanished.
     if (evidence.reset !== 'performed') {
       try {
         await ports.admitResolution(receipt);
@@ -68,6 +70,7 @@ export async function settleArchiveRecovery(
           error instanceof ArchiveRecoveryRefusedError &&
           evidence.effectFree
         ) {
+          // Ref preservation is independent of the now-refused project/checkout admission.
           await ports.qualifyRefs(receipt);
           await store.cancel(receipt);
         }

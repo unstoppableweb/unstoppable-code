@@ -1,3 +1,4 @@
+/** Where an installed write lost its durability proof. */
 export type StorageOutcomeUnknownStage = 'directory_flush';
 
 export interface PortableStorageOutcomeUnknown {
@@ -6,9 +7,17 @@ export interface PortableStorageOutcomeUnknown {
   readonly namespaceId?: string;
 }
 
+/**
+ * D8: the new content is installed and visible, but the sync that makes it
+ * durable failed, so after a crash either the new or the previous content
+ * may remain. As with a failed V2 group-commit batch, the write is not
+ * acknowledged and the caller must not assume either outcome. Its portable
+ * form names no host path and never serializes `cause`.
+ */
 export class StorageOutcomeUnknownError extends Error {
   public readonly stage: StorageOutcomeUnknownStage;
   public readonly namespaceId: string | undefined;
+  // `declare`: only some programs' libs (via type-fest) give Error a `cause`.
   declare public readonly cause: unknown;
 
   public constructor(

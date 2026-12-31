@@ -1,5 +1,17 @@
 import { readHelperUsage, type HelperUsage } from './helper-usage';
 
+/*
+ * The usage a failed structured helper reported, kept on its error. This
+ * module loads no provider SDK, so a host that only classifies a helper's
+ * outcome (the core daemon's structured helper host) can read it.
+ */
+
+/**
+ * The cause of execution-engine's `TransientAgentRetryExhaustedError`, read
+ * by its name and field. Importing the class would pull the failure
+ * classifier, and through it the whole transcript package, into every host
+ * that only reads a helper's usage.
+ */
 function exhaustedRetryCause(
   error: unknown,
 ): { readonly originalError: unknown } | undefined {
@@ -20,6 +32,7 @@ export class StructuredHelperQueryError extends Error {
   }
 }
 
+/** A classified usage limit, never the underlying provider message. */
 export class HelperQuotaError extends StructuredHelperQueryError {
   constructor(usage: HelperUsage) {
     super('Helper quota reached.', usage);

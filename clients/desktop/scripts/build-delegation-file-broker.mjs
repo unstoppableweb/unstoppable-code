@@ -77,11 +77,13 @@ const metadata = JSON.parse(
   await fs.readFile(path.join(root, 'package.json'), 'utf8'),
 );
 const args = process.argv.slice(2);
-if (!(
-  args.length === 0 ||
-  (args.length === 1 && args[0] === '--host') ||
-  (args.length === 2 && args[0] === '--targets' && args[1]?.length > 0)
-))
+if (
+  !(
+    args.length === 0 ||
+    (args.length === 1 && args[0] === '--host') ||
+    (args.length === 2 && args[0] === '--targets' && args[1]?.length > 0)
+  )
+)
   throw new Error('Unexpected file broker build argument');
 const targets =
   args[0] === '--targets'
@@ -132,7 +134,9 @@ for (const target of targets) {
       (await fs.stat(binary)).size > 0 &&
       (target !== 'win32-arm64' ||
         isPeImageForArch(await fs.readFile(binary), 'arm64'));
-  } catch {}
+  } catch {
+    /* First build. */
+  }
   if (fresh) {
     process.stdout.write(`File broker is current: ${target}\n`);
     continue;
@@ -141,6 +145,8 @@ for (const target of targets) {
   try {
     if (process.platform === 'win32') {
       const arch = target.slice('win32-'.length);
+      // The release/developer build environment supplies the Windows SDK and
+      // MSVC developer environment. No runtime compiler is shipped or invoked.
       await run(
         'cl.exe',
         [

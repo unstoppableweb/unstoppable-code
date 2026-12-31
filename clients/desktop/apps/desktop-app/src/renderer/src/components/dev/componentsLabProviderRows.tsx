@@ -53,6 +53,7 @@ const DOT_STATES: readonly {
   { tone: 'signed-out', label: 'Not connected', caption: 'signed-out' },
 ];
 
+/** ProviderRowLabel and ProviderStatusDot: every tone, no status, long name. */
 export function ProviderRowLabelSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -116,6 +117,7 @@ const GOOGLE: MobileAppStoreLink = {
 
 const noop = (): void => undefined;
 
+/** RemoteControlMobileAppPromo: both stores, one store, callback, hidden. */
 export function RemoteControlPromoSpecimen(): JSX.Element {
   const brandDisplayName = useContext(LabBrandDisplayNameContext);
   return (
@@ -179,6 +181,7 @@ function RailFrame({
   readonly line: 'vertical' | 'horizontal';
   readonly active: boolean;
 }): JSX.Element {
+  // The 8px handle the indicator sits in; `group` drives its hover look.
   return (
     <Surface variant="panel">
       <div
@@ -192,6 +195,7 @@ function RailFrame({
   );
 }
 
+/** ResizeRailIndicator: rest, hover (live) and dragging, both directions. */
 export function ResizeRailSpecimen(): JSX.Element {
   return (
     <SpecimenPanel
@@ -239,6 +243,7 @@ const message = 'a code block that is wider than its column should scroll sidewa
 | Deploy | Waiting |
 `;
 
+/** ServerMarkdown: a full document, a narrow column and an empty one. */
 export function ServerMarkdownSpecimen(): JSX.Element {
   return (
     <SpecimenPanel title="Markdown rendered without a client boundary">
@@ -264,6 +269,7 @@ export function ServerMarkdownSpecimen(): JSX.Element {
 }
 
 const CODEX_DEFAULT = { id: 'gpt-6-sol', label: 'GPT-6 Sol' };
+/** The chat's model in every recovery scenario. */
 const CHAT_MODEL = { id: 'claude-opus-4-7', label: 'Opus 4.7' };
 const CONTINUE_CHAT = { kind: 'continue-chat', model: CHAT_MODEL } as const;
 const CREDITS_DEFAULT = { id: 'gpt-6-sol', label: 'GPT-6 Sol' };
@@ -285,9 +291,11 @@ function credits(
   };
 }
 
+/** Each scenario resolves its rows through the shared decision, as hosts do. */
 const SCENARIOS: readonly {
   readonly label: string;
   readonly input: ProviderChoiceInput;
+  /** A failed choice, shown on its row. */
   readonly rowError?: ProviderChoiceRowError;
 }[] = [
   {
@@ -539,6 +547,10 @@ function renderAction(
   );
 }
 
+/**
+ * The dialog's header for a scenario, as one caption: its title and the
+ * reason the subtitle gives. The lab's names are plain strings.
+ */
 function headerCaption(
   input: ProviderChoiceInput,
   choices: ProviderChoices,
@@ -560,8 +572,11 @@ function headerCaption(
   return reason !== undefined ? `${title}. ${reason}` : title;
 }
 
+/** The provider list's row states, as the Switch provider dialog shows them. */
 export function ProviderRowsSpecimen(): JSX.Element {
   const brandDisplayName = useContext(LabBrandDisplayNameContext);
+  // The desktop's presentation, rebuilt from shared pieces so the lab stays
+  // free of the composer's client graph.
   const presentation: ProviderChoicePresentations = {
     claude: {
       name: 'Claude',
@@ -588,6 +603,7 @@ export function ProviderRowsSpecimen(): JSX.Element {
           const creditsBalance = input.sources.find(
             (facts) => facts.source === 'credits',
           );
+          // An empty balance replaces the credits description, as hosts do.
           const scenarioPresentation: ProviderChoicePresentations = {
             ...presentation,
             credits: {

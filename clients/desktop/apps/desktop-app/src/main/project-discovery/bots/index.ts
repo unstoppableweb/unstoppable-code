@@ -32,7 +32,6 @@ import {
   validateCursor,
 } from '../paging';
 import { dispatchBotReadAction } from '../reads';
-import type { AnswerReaderChat } from './remote-answers';
 import {
   ensureBotRegistryLoaded,
   registeredBots,
@@ -122,6 +121,7 @@ function chatSortValue(
   return `${group}:${sortValue(row, sort)}`;
 }
 
+/** Pin all static metadata, including already-returned rows, not runtime samples. */
 function metadataBinding<T>(
   binding: string,
   rows: T[],
@@ -135,6 +135,10 @@ function metadataBinding<T>(
   );
 }
 
+/**
+ * Every name a Bot answers to (botNamesFor, CAN-10062). Orchestrator still
+ * answers to its former name for agents that learned it.
+ */
 function botNames(bot: RegisteredBot): readonly string[] {
   return bot.botId === APP_ADVISOR_BOT_ID
     ? [...botNamesFor(bot), ORCHESTRATOR_FORMER_LABEL]
@@ -146,6 +150,10 @@ function botNameMatches(bot: RegisteredBot, name: string): boolean {
   return botNames(bot).some((candidate) => botNameKey(candidate) === key);
 }
 
+/**
+ * Projects whose names a pin may show. A project index that can't be read
+ * hides every pin (scope falls back to global) instead of failing the list.
+ */
 async function readPinProjects(
   caller: ProjectDiscoveryCaller,
 ): Promise<Awaited<ReturnType<typeof listAuthorizedProjects>>> {
@@ -249,6 +257,7 @@ function visiblePins(
   );
 }
 
+/** The one row projection shared by bots.list and bots.get. */
 async function toBotRow(
   bot: RegisteredBot,
   experimentEnabled: boolean,
@@ -274,12 +283,18 @@ async function toBotRow(
                 : 'pinned',
           pins,
           showInSidebar: record.showInSidebar,
+          // The registry revision bots.propose update checks as expectedRevision.
           revision: record.revision,
         }
       : {}),
   };
 }
 
+/**
+ * The row the flag-off path builds. The Bots flag can turn off while a
+ * lookup is still pending, so the answer is settled against the flag again
+ * after the last await and drops every registry-only field when it is off.
+ */
 function withoutRegistryFields(row: BotRow): BotRow {
   return {
     botId: row.botId,
@@ -290,6 +305,7 @@ function withoutRegistryFields(row: BotRow): BotRow {
   };
 }
 
+/** One Bot through the same visibility filter bots.list uses. */
 async function getBot(
   botId: string,
   caller: ProjectDiscoveryCaller,
@@ -332,10 +348,10 @@ async function listBinding(
 export async function dispatchBotAction(
   action: BotAction,
   caller: ProjectDiscoveryCaller,
-  advisorChat?: AnswerReaderChat,
 ): Promise<Omit<AppAdvisorActionResponse, 'requestId'>> {
   let admission: BotEffectAdmission | undefined;
   try {
+    // A refusal always wins over cursor errors and unknown targets.
     const capture = await captureBotEffectAdmission({ caller });
     admission = capture;
     await ensureBotRegistryLoaded?.();
@@ -359,6 +375,7 @@ export async function dispatchBotAction(
         'unsupported_filter',
         'Filtering bots by project is not supported while user-defined bots are unavailable.',
       );
+    // CAN-10694: a Bot lists, and is found by, only the pins in its scope.
     const visibleRecords = botsExperimentEnabled
       ? await Promise.all(
           (await readVisibleBots()).map(async (record) => ({
@@ -397,12 +414,13 @@ export async function dispatchBotAction(
       input.type === 'bots.read_history'
     )
       return await admitBotEffect(admission, () =>
-        dispatchBotReadAction(input, caller, advisorChat),
+        dispatchBotReadAction(input, caller),
       );
     const binding = await listBinding(input, caller);
     validateCursor(input.cursor);
     let result: BotsListResult | BotsListTasksResult | BotsListTaskChatsResult;
     let botPage: BotsListResult | undefined;
+    /** The Primary a page showing a Primary row was built from (BOTS-20). */
     let pagePrimary: { botId: string; bound: BotPrimary | null } | undefined;
     if (input.type === 'bots.list') {
       const rows = await listBots(input, caller, visibleRecords);
@@ -472,6 +490,7 @@ export async function dispatchBotAction(
         'This bot context changed. Restart the request.',
       );
     return await admitBotEffect(admission, () => {
+      // Bots may turn off, or the Primary change, while the refresh awaits.
       if (pagePrimary !== undefined) {
         const { botId, bound } = pagePrimary;
         const current = readBotPrimary(botId);
@@ -495,6 +514,7 @@ export async function dispatchBotAction(
       };
     });
   } catch (error) {
+    // An asynchronous read may fail concurrently with a settings change.
     try {
       if (admission) await admitBotEffect(admission, () => undefined);
     } catch (gateError) {

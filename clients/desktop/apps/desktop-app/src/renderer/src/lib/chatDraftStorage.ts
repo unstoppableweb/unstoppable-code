@@ -5,12 +5,14 @@ import { richDraftHasContent } from '@canopy/ui-rich/editor/append-draft-text';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { namesPairedComputer } from './paired-storage';
 import { registerPairedTeardown } from './paired-teardown';
-import { clearTryItDraft, readTryItDraft } from './tryItDraftStorage';
+import { readTryItDraft } from './tryItDraftStorage';
 
 const PREFIX = 'canopy:chat-draft:v1:';
 const VERSION = 1;
 
+/** Serialized size limit for one draft, in UTF-16 code units. */
 export const CHAT_DRAFT_MAX_CHARS = 64 * 1024;
+/** Combined size limit for every stored draft, keys included. */
 export const CHAT_DRAFT_BUDGET_CHARS = 1024 * 1024;
 export const CHAT_DRAFT_WRITE_DELAY_MS = 500;
 
@@ -63,11 +65,16 @@ function sanitizeInlines(
       }
     }
   }
+  // Slate needs a text node around inline voids and in every block.
   return result.length === 0 || !Text.isText(result[result.length - 1])
     ? [...result, { text: '' }]
     : result;
 }
 
+/**
+ * Keeps only text and file references (paths and names), so a stored draft
+ * never carries file bytes, data URLs or editor-only properties.
+ */
 export function sanitizeChatDraft(
   content: readonly Descendant[],
 ): Descendant[] {
@@ -95,11 +102,12 @@ function removeKeyQuietly(key: string): void {
   try {
     localStorage.removeItem(key);
   } catch (error) {
+    // Storage unavailable: nothing to remove.
     reportClientAppError(error);
   }
 }
 
-export function isDraftContent(value: unknown): value is Descendant[] {
+function isDraftContent(value: unknown): value is Descendant[] {
   return (
     Array.isArray(value) &&
     value.every(
@@ -111,7 +119,9 @@ export function isDraftContent(value: unknown): value is Descendant[] {
   );
 }
 
+/** Interface-local composer state; never a canonical chat/transcript write. */
 export function readChatDraft(chatId: string): StoredChatDraft {
+  // A paired computer's draft is never stored, so none is ever restored.
   if (namesPairedComputer(chatId)) {
     removeKeyQuietly(storageKey(chatId));
     return NONE;
@@ -120,6 +130,7 @@ export function readChatDraft(chatId: string): StoredChatDraft {
   try {
     raw = localStorage.getItem(storageKey(chatId));
   } catch (error) {
+    // Unavailable storage reads as no draft.
     reportClientAppError(error);
     return NONE;
   }
@@ -145,6 +156,7 @@ export function readChatDraft(chatId: string): StoredChatDraft {
   }
 }
 
+/** A staged Try-it draft wins over the plain draft; there is one per chat. */
 export function readStoredTabDraft(chatId: string): StoredChatDraft {
   if (namesPairedComputer(chatId)) return readChatDraft(chatId);
   const tryIt = readTryItDraft(chatId);
@@ -154,6 +166,7 @@ export function readStoredTabDraft(chatId: string): StoredChatDraft {
 
 const SAVED_AT = /^\{"v":\d+,"savedAt":(\d+),/;
 
+/** Evicts the oldest other drafts until `needed` more characters fit. */
 function makeRoom(key: string, needed: number): void {
   const others: { key: string; size: number; savedAt: number }[] = [];
   let total = 0;
@@ -187,6 +200,11 @@ function storedChatDraftValue(sanitized: readonly Descendant[]): string {
   });
 }
 
+/**
+ * Whether `content` is within one stored draft's size limit (CAN-9556
+ * Rule A): a handoff an empty draft cannot hold is refused before a
+ * migration starts.
+ */
 export function chatDraftFits(content: readonly Descendant[]): boolean {
   return (
     storedChatDraftValue(sanitizeChatDraft(content)).length <=
@@ -196,11 +214,19 @@ export function chatDraftFits(content: readonly Descendant[]): boolean {
 
 let writeFailureRecorded = false;
 
+/**
+ * Stores `content` as the chat's draft, or removes it when empty. A draft
+ * that can't be stored (too large, storage full or unavailable) is removed
+ * so an older copy is never restored in its place; the caller keeps the
+ * in-memory draft.
+ */
 export function writeChatDraft(
   chatId: string,
   content: readonly Descendant[],
 ): ChatDraftWriteResult {
   const key = storageKey(chatId);
+  // A paired computer's draft stays in memory only (CAN-8042): a stored
+  // copy would outlive this window's account check across a restart.
   if (namesPairedComputer(chatId)) {
     removeKeyQuietly(key);
     return 'saved';
@@ -220,6 +246,8 @@ export function writeChatDraft(
     localStorage.setItem(key, value);
     return 'saved';
   } catch (error) {
+    // Storage full or unavailable: the draft stays in memory. Typing retries
+    // every pause, so only the first failure is recorded.
     if (!writeFailureRecorded) {
       writeFailureRecorded = true;
       reportClientAppError(error);
@@ -229,10 +257,16 @@ export function writeChatDraft(
   }
 }
 
+/**
+ * Stores `content` as the chat's draft whole, or changes nothing (CAN-9556
+ * Rule B): true once storage holds it. Unlike `writeChatDraft`, a draft that
+ * is empty, too long or refused by storage leaves the stored one as it was.
+ */
 export function commitChatDraft(
   chatId: string,
   content: readonly Descendant[],
 ): boolean {
+  // A paired computer's draft stays in memory only (CAN-8042).
   if (namesPairedComputer(chatId))
     return writeChatDraft(chatId, content) === 'saved';
   const sanitized = sanitizeChatDraft(content);
@@ -254,135 +288,37 @@ interface PendingWrite {
   readonly timer: ReturnType<typeof setTimeout>;
   readonly content: readonly Descendant[];
   readonly onFailed: (() => void) | undefined;
-  readonly onSaved: (() => void) | undefined;
 }
 
 const pendingWrites = new Map<string, PendingWrite>();
-
-const typedDrafts = new Map<string, readonly Descendant[]>();
-
-function chatDraftValue(content: readonly Descendant[] | undefined): string {
-  const sanitized = sanitizeChatDraft(content ?? []);
-  return richDraftHasContent(sanitized) ? JSON.stringify(sanitized) : '';
-}
-
-export const isSameChatDraft = (
-  one: readonly Descendant[] | undefined,
-  other: readonly Descendant[] | undefined,
-): boolean => chatDraftValue(one) === chatDraftValue(other);
-
-export function shownChatDraftValue(
-  chatId: string,
-  loaded: readonly Descendant[] | undefined,
-): string {
-  return chatDraftValue(
-    pendingWrites.get(chatId)?.content ?? typedDrafts.get(chatId) ?? loaded,
-  );
-}
-
-export function removeOwnChatDrafts(
-  chatId: string,
-  ...loaded: readonly (readonly Descendant[] | undefined)[]
-): void {
-  const own = [
-    '',
-    chatDraftValue(pendingWrites.get(chatId)?.content),
-    chatDraftValue(typedDrafts.get(chatId)),
-    ...loaded.map(chatDraftValue),
-  ];
-  cancelChatDraftWrite(chatId);
-  const stored = readChatDraft(chatId);
-  if (stored.kind === 'draft' && own.includes(chatDraftValue(stored.content)))
-    removeKeyQuietly(storageKey(chatId));
-  const tryIt = readTryItDraft(chatId);
-  if (tryIt && own.includes(chatDraftValue(tryIt.content)))
-    clearTryItDraft(chatId);
-}
-
-export function removeStoredChatDraft(
-  chatId: string,
-  content: readonly Descendant[],
-): void {
-  const stored = readChatDraft(chatId);
-  if (stored.kind === 'draft' && isSameChatDraft(stored.content, content))
-    removeKeyQuietly(storageKey(chatId));
-  const tryIt = readTryItDraft(chatId);
-  if (tryIt && isSameChatDraft(tryIt.content, content)) clearTryItDraft(chatId);
-}
-
-export type DraftRefusal = 'changed' | 'unsaved';
-
-export function preserveOrdinaryDraft(
-  chatId: string,
-  draft: readonly Descendant[],
-  loaded: readonly Descendant[] | undefined,
-): 'kept' | DraftRefusal {
-  const pending = pendingWrites.get(chatId);
-  if (pending) {
-    if (!isSameChatDraft(pending.content, draft)) return 'changed';
-    const stored = readStoredTabDraft(chatId);
-    if (
-      stored.kind === 'unreadable' ||
-      (stored.kind === 'draft' &&
-        !isSameChatDraft(stored.content, typedDrafts.get(chatId) ?? loaded) &&
-        !isSameChatDraft(stored.content, draft))
-    )
-      return 'changed';
-    if (!commitChatDraft(chatId, pending.content)) return 'unsaved';
-  }
-  cancelChatDraftWrite(chatId);
-  return 'kept';
-}
 
 function runPendingWrite(chatId: string): void {
   const pending = pendingWrites.get(chatId);
   if (!pending) return;
   clearTimeout(pending.timer);
   pendingWrites.delete(chatId);
-  typedDrafts.set(chatId, pending.content);
   if (writeChatDraft(chatId, pending.content) === 'failed')
     pending.onFailed?.();
-  else pending.onSaved?.();
 }
 
 export function cancelChatDraftWrite(chatId: string): void {
-  typedDrafts.delete(chatId);
   const pending = pendingWrites.get(chatId);
   if (!pending) return;
   clearTimeout(pending.timer);
   pendingWrites.delete(chatId);
 }
 
-export function cancelSameChatDraftWrite(
-  chatId: string,
-  content: readonly Descendant[],
-): void {
-  const pending = pendingWrites.get(chatId);
-  if (!pending || !isSameChatDraft(pending.content, content)) return;
-  clearTimeout(pending.timer);
-  pendingWrites.delete(chatId);
-}
-
-export function isWaitingChatDraft(
-  chatId: string,
-  draft: readonly Descendant[],
-): boolean {
-  const pending = pendingWrites.get(chatId);
-  return pending !== undefined && isSameChatDraft(pending.content, draft);
-}
-
+/** Writes the chat's draft after typing pauses; a later call replaces it. */
 export function scheduleChatDraftWrite(
   chatId: string,
   content: readonly Descendant[],
   onFailed?: () => void,
-  onSaved?: () => void,
 ): void {
-  clearTimeout(pendingWrites.get(chatId)?.timer);
+  cancelChatDraftWrite(chatId);
   pendingWrites.set(chatId, {
     timer: setTimeout(() => runPendingWrite(chatId), CHAT_DRAFT_WRITE_DELAY_MS),
     content,
     onFailed,
-    onSaved,
   });
 }
 
@@ -396,8 +332,9 @@ export function removeChatDraft(chatId: string): void {
   removeKeyQuietly(storageKey(chatId));
 }
 
+/** Removes every stored or pending draft whose chat id `matches`. */
 function removeChatDraftsWhere(matches: (chatId: string) => boolean): void {
-  for (const chatId of [...pendingWrites.keys(), ...typedDrafts.keys()])
+  for (const chatId of Array.from(pendingWrites.keys()))
     if (matches(chatId)) cancelChatDraftWrite(chatId);
   const keys: string[] = [];
   try {
@@ -407,22 +344,27 @@ function removeChatDraftsWhere(matches: (chatId: string) => boolean): void {
         keys.push(key);
     }
   } catch (error) {
+    // Storage unavailable: nothing stored to remove.
     reportClientAppError(error);
     return;
   }
   for (const key of keys) removeKeyQuietly(key);
 }
 
+// A paired computer's unsent drafts go with its access (CAN-8042), a chat
+// that unloaded earlier included.
 registerPairedTeardown('chat drafts', (drops) => {
   removeChatDraftsWhere(drops);
 });
 
+/** Drops every stored paired computer's draft; run at startup. */
 export function purgeStoredPairedChatDrafts(): void {
   removeChatDraftsWhere(namesPairedComputer);
 }
 
 let saveFailureReported = false;
 
+/** True the first time only: a failed save is reported once per session. */
 export function claimChatDraftSaveFailureReport(): boolean {
   if (saveFailureReported) return false;
   saveFailureReported = true;
@@ -431,6 +373,10 @@ export function claimChatDraftSaveFailureReport(): boolean {
 
 let quitFlushInstalled = false;
 
+/**
+ * Saves open composers and pending writes when the window unloads, so a
+ * quit inside the write delay keeps the last keystrokes.
+ */
 export function installChatDraftQuitFlush(saveOpenDrafts: () => void): void {
   if (quitFlushInstalled || typeof window === 'undefined') return;
   quitFlushInstalled = true;

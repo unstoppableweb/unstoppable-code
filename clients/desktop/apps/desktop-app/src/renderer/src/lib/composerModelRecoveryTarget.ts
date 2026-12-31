@@ -6,11 +6,14 @@ import type { ModelRecoveryTarget } from './modelRecoveryLease';
 
 type ChatTarget = { projectId: string; worktreeId: string; chatId: string };
 
+// A request can also change billing/harness or pin an inherited Agent. Record
+// its actual transition, not any unrelated edits present when it settles.
 const requestSettlements = new WeakMap<
   object,
   { before: string; after: string }
 >();
 
+/** Record only the selection transition owned by an accepted model request. */
 export function recordChatModelRecoverySettlement(
   request: object,
   before: ChatTab,
@@ -23,6 +26,8 @@ export function recordChatModelRecoverySettlement(
 }
 
 function chatSelection(tab: ChatTab): string {
+  // Only the default resolver's plain-model stamp is implicit. Agent routes
+  // still mean explicit overrides, even when they equal an Agent's default.
   const resolverOwned =
     !isAgentModel(tab.model ?? '') &&
     tab.modelExplicitlyChosen !== true &&
@@ -58,6 +63,8 @@ export function chatModelRecoveryTarget(
       if (!tab || tab.kind === 'file') return undefined;
       const selection = chatSelection(tab);
       const previousRequest = readState().pendingModelChanges[requestKey];
+      // Settling an older selection is not a new command. It can leave the
+      // selection unchanged (failure) or land its already-requested model.
       const settledSelection = previousRequest
         ? chatSelection({
             ...tab,

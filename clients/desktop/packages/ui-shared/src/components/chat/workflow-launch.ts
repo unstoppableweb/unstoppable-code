@@ -4,6 +4,11 @@ import {
   parseWorkflowReceipt,
 } from '@canopy/agent-transcript/lib/workflow-receipt';
 
+/**
+ * What a `Workflow` tool call shows of itself: the workflow's name from its
+ * script, and the run id and summary from its launch receipt once the call
+ * has one. The receipt's paths are never read.
+ */
 export function readWorkflowLaunch(
   input: string,
   resultText: string | undefined,
@@ -19,7 +24,9 @@ export function readWorkflowLaunch(
     )
       workflowName =
         extractWorkflowNameFromScript(parsed.script) ?? workflowName;
-  } catch {}
+  } catch {
+    // Input the wire cut short isn't JSON; the name stays generic.
+  }
   if (resultText === undefined || !isWorkflowLaunchReceipt(resultText))
     return { workflowName };
   const { runId, summary } = parseWorkflowReceipt(resultText);
@@ -30,18 +37,26 @@ export function readWorkflowLaunch(
   };
 }
 
+/** Fallback run name when the script has no readable `meta.name`. */
 export const WORKFLOW_RUN_FALLBACK_NAME = 'Workflow';
 
+/** One `Workflow` tool call and what its launch receipt reported. */
 export interface WorkflowLaunch {
   readonly toolUseId: string;
+  /** `meta.name` from the workflow script. */
   readonly name: string;
+  /** Message timestamp of the tool call. */
   readonly launchedAt: number;
   readonly summary?: string;
+  /** Run id (`wf_…`) from the receipt; absent until the receipt arrives. */
   readonly runId?: string;
+  /** Provider background task id from the receipt. */
   readonly taskId?: string;
+  /** Absolute run transcript directory from the receipt. */
   readonly transcriptDir?: string;
 }
 
+/** A `Workflow` tool call, whatever message shape it was read from. */
 export interface WorkflowLaunchCall {
   readonly toolUseId: string;
   readonly input: string;
@@ -67,6 +82,11 @@ function scriptName(input: string): string {
   }
 }
 
+/**
+ * `Workflow` calls in launch order, with what each one's launch receipt
+ * reported. `receipt` returns a call's launch receipt (its tool result
+ * output) once it has one; the caller reads both from its own messages.
+ */
 export function workflowLaunches(
   calls: readonly WorkflowLaunchCall[],
   receipt: (toolUseId: string) => string | undefined,

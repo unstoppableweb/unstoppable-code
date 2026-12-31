@@ -30,6 +30,7 @@ static ULONGLONG creation;
 static int terminating, terminated, terminate_ok;
 static DWORD exit_wait;
 static HANDLE fake_open(DWORD rights, BOOL inherit, DWORD pid) {
+  /* DWORD, not the headers' signed long: /W4 /WX rejects C4389 (signed/unsigned ==). */
   DWORD expected = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
   if (terminating) expected |= PROCESS_TERMINATE;
   assert(rights == expected);
@@ -41,6 +42,7 @@ static DWORD fake_error(void) { return open_error; }
 static DWORD fake_wait(HANDLE handle, DWORD timeout) {
   assert(handle == (HANDLE)(ULONG_PTR)42);
   if (timeout == 2000) {
+    /* Only the exit wait after a TerminateProcess waits at all. */
     assert(terminating && terminated == 1);
     return exit_wait;
   }
@@ -49,6 +51,7 @@ static DWORD fake_wait(HANDLE handle, DWORD timeout) {
 }
 static BOOL fake_terminate(HANDLE handle, UINT code) {
   assert(terminating && handle == (HANDLE)(ULONG_PTR)42 && code == 1);
+  /* Compared before termination, on the handle being terminated. */
   assert(queried == 1);
   ++terminated;
   return terminate_ok;
@@ -69,6 +72,7 @@ static BOOL fake_close(HANDLE handle) {
   ++closed; return close_ok;
 }
 static int token_opened, token_ok, info_ok;
+/* One spare subauthority: a count-16 SID still fits the padded union. */
 static BYTE sid_bytes[SECURITY_MAX_SID_SIZE + sizeof(DWORD)];
 static size_t sid_length;
 static LONG_PTR sid_shift, returned_delta;
@@ -147,6 +151,7 @@ static void reset(void) {
   creation = 134359142061234569ULL;
   sid_shift = returned_delta = 0; attributes = 0;
 }
+/* Binary SID: revision, count, big-endian 48-bit authority, LE subauthorities. */
 static void make_sid(BYTE revision, BYTE count, ULONGLONG authority,
                 const DWORD *parts, size_t stored) {
   size_t index;
@@ -163,6 +168,7 @@ static int principal(char *text) {
   memset(text, 'x', SID_TEXT_MAX + 1);
   result = observe_principal(text);
   assert(token_opened == 1 && closed == (token_ok ? 1 : 0));
+  /* Only the opened token closes; the current-process pseudo-handle never does. */
   assert(closed_handle == (token_ok ? (HANDLE)(ULONG_PTR)43 : NULL));
   return result;
 }
@@ -193,7 +199,7 @@ static int run(const char *argument) {
 int main(void) {
   native_handle_fixture();
   enumerated_pid = 4242; enumerated_bytes = sizeof(DWORD);
-  assert(!cold_pid_absent(4242));
+  assert(!cold_pid_absent(4242)); /* Also refuses a reused PID. */
   enumerated_pid = 1234;
   assert(cold_pid_absent(4242));
   assert(!cold_pid_absent(0) && !cold_pid_absent(4));
@@ -301,22 +307,27 @@ int main(void) {
     assert(principal(text) == 0 && strcmp(text, "S-1-5") == 0);
     make_sid(1, 1, 0, zero, 1);
     assert(principal(text) == 0 && strcmp(text, "S-1-0-0") == 0);
+    /* Large authorities stay decimal, never ConvertSidToStringSid's 0x form. */
     make_sid(1, 1, 4294967296ULL, zero, 1);
     assert(principal(text) == 0 && strcmp(text, "S-1-4294967296-0") == 0);
     make_sid(1, 15, 281474976710655ULL, max, 15);
     assert(principal(text) == 0 && strlen(text) == SID_TEXT_MAX);
     assert(strncmp(text, "S-1-281474976710655-4294967295-", 31) == 0);
+    /* Revision, count, truncation and placement failures still close once. */
     make_sid(2, 1, 5, zero, 1); assert(principal(text) == 1);
     make_sid(0, 1, 5, zero, 1); assert(principal(text) == 1);
+    /* A complete 16-subauthority SID fits the buffer; only the count bound refuses it. */
     make_sid(1, 16, 5, max, 16); assert(principal(text) == 1);
     make_sid(1, 5, 5, user, 4); assert(principal(text) == 1);
     make_sid(1, 1, 5, zero, 1); sid_length = 7; assert(principal(text) == 1);
     make_sid(1, 1, 5, zero, 1); sid_shift = -(LONG_PTR)sizeof(TOKEN_USER);
     assert(principal(text) == 1);
+    /* Without the placement guard, Attributes would parse as a valid S-1-0-257. */
     make_sid(1, 1, 5, zero, 1); sid_shift = -8; attributes = 0x0101;
     assert(principal(text) == 1);
     make_sid(1, 1, 5, zero, 1); sid_shift = 13; assert(principal(text) == 1);
     make_sid(1, 1, 5, zero, 1); sid_shift = -4096; assert(principal(text) == 1);
+    /* A reported size ending before the SID must not underflow its length. */
     make_sid(1, 1, 5, zero, 1); returned_delta = -(LONG_PTR)(sid_length + 1);
     assert(principal(text) == 1);
     make_sid(1, 1, 5, zero, 1); returned_delta = 1024; assert(principal(text) == 1);
@@ -325,6 +336,7 @@ int main(void) {
     make_sid(1, 1, 5, zero, 1); info_ok = 0; assert(principal(text) == 1);
     make_sid(1, 1, 5, zero, 1); close_ok = 0;
     assert(principal(text) == 1 && queried == 1);
+    /* Receipts, fixed dispatch and PID-mode compatibility. */
     write_ok = flush_ok = 1; writes = flushes = 0;
     assert(write_principal("S-1-5-18") == 0 && flushes == 1);
     assert(strcmp(receipt, "canopy-principal-v1 S-1-5-18\n") == 0);
@@ -342,6 +354,7 @@ int main(void) {
       assert(run(unsupported[bad]) == 1 && writes == 0);
       assert(token_opened == 0 && opened == 0);
     }
+    /* The receipt carries the observed time, not ticks read before the query. */
     reset(); writes = 0;
     assert(run("4242") == 0 && opened == 1 && token_opened == 0);
     assert(queried == 1 && closed == 1 && writes == 1);
@@ -359,6 +372,7 @@ int main(void) {
     reset(); assert(dispatch(1, NULL) == 1 && opened == 0 && token_opened == 0);
   }
   {
+    /* --terminate (CAN-9905): proven on the handle it terminates. */
     const char *bad_ticks[] = {"", "0", "9", "012", "1a", "-1",
                                "2650467744000000000", "26504677439999999990"};
     write_ok = flush_ok = 1;
@@ -366,8 +380,10 @@ int main(void) {
     assert(run_terminate("4242", "134359142061234560") == 0);
     assert(opened == 1 && queried == 1 && terminated == 1 && closed == 1);
     assert(strcmp(receipt, "canopy-terminate-v1 4242 terminated\n") == 0);
+    /* The recorded identity keeps microseconds: the last digit is not compared. */
     reset(); creation = 134359142061234569ULL;
     assert(run_terminate("4242", "134359142061234560") == 0 && terminated == 1);
+    /* Another creation time holds the PID: nothing is terminated. */
     reset();
     assert(run_terminate("4242", "134359142061234570") == 0 && terminated == 0);
     assert(strcmp(receipt, "canopy-terminate-v1 4242 not-same\n") == 0);
@@ -377,10 +393,12 @@ int main(void) {
     reset(); open_error = ERROR_INVALID_PARAMETER;
     assert(run_terminate("4242", "134359142061234560") == 0 && closed == 0);
     assert(strcmp(receipt, "canopy-terminate-v1 4242 absent\n") == 0);
+    /* An exited process whose handle is still open is absent, unsignalled. */
     reset(); waits[0] = WAIT_OBJECT_0;
     assert(run_terminate("4242", "134359142061234560") == 0);
     assert(terminated == 0 && queried == 0 && closed == 1);
     assert(strcmp(receipt, "canopy-terminate-v1 4242 absent\n") == 0);
+    /* Unopenable or unreadable: no receipt, nothing terminated. */
     reset(); open_error = ERROR_ACCESS_DENIED; writes = 0;
     assert(run_terminate("4242", "134359142061234560") == 1 && writes == 0);
     reset(); time_ok = 0; writes = 0;
@@ -402,6 +420,7 @@ int main(void) {
       assert(run_terminate(invalid[bad], "134359142061234560") == 1);
       assert(writes == 0 && opened == 0);
     }
+    /* The bare PID mode never opens for termination. */
     reset(); writes = 0;
     assert(run("--terminate") == 1 && writes == 0 && opened == 0);
   }

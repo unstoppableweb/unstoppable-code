@@ -9,12 +9,20 @@ import { SHARED_BOT_PREVIEW_COPY } from '../bots-copy';
 import { SharedBotWorkflowRoutineList } from './SharedBotWorkflowRoutineList';
 
 export interface SharedBotTurnOnRoutinesProps {
+  /** The shared Bot's routines, as the dialog shows them. */
   readonly routines: readonly SharedBotRoutine[];
   readonly checked: boolean;
   readonly onCheckedChange: (checked: boolean) => void;
   readonly disabled?: boolean;
 }
 
+/**
+ * CAN-9819: the Add dialog's "Turn on routines" consent, ticked by default:
+ * the shared Bot's routines by name and the checkbox. Nothing when the Bot
+ * has no routines. CAN-9550: a workflow routine is listed apart, with what it
+ * runs and when; the checkbox doesn't cover it. Presentational: the host sends the ids listed here, with
+ * the share's hash, as the consent, and main checks both at the write.
+ */
 export function SharedBotTurnOnRoutines({
   routines,
   checked,

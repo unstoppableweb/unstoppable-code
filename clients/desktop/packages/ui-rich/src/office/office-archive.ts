@@ -7,6 +7,10 @@ const MAX_ENTRY_EXPANDED_BYTES = 16 * 1024 * 1024;
 const MAX_TOTAL_EXPANDED_BYTES = 64 * 1024 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: true });
 
+/**
+ * A fatal UTF-8 decode failure is a damaged entry name (a damaged file), not a
+ * parser defect: rethrow it as the plain `Error` the other archive checks use.
+ */
 function decodeEntryName(bytes: Uint8Array): string {
   try {
     return decoder.decode(bytes);
@@ -81,6 +85,7 @@ const PACKAGE_ROOTS: Readonly<Record<OfficeArchiveKind, string>> = {
   pptx: 'ppt/presentation.xml',
 };
 
+/** Compressed bytes of one admitted entry, as consumed by expansion checks. */
 export interface OfficeArchiveData {
   readonly data: Uint8Array;
   readonly method: number;
@@ -244,6 +249,7 @@ export function assertOfficeArchive(
   for (const name of names) {
     if (name.toLowerCase().endsWith('/vbaproject.bin'))
       throw new Error('Macro-enabled Office files are unsupported.');
+    // SheetJS dispatches .bin parts to XLSB parsers, bypassing XML budgets.
     if (kind === 'xlsx' && name.toLowerCase().endsWith('.bin'))
       throw new Error('Binary workbook parts are unsupported for preview.');
   }

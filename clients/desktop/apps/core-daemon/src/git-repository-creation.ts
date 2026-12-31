@@ -46,6 +46,8 @@ export type RepositoryCreationFailure =
   | 'tlsFailed'
   | 'destinationExists';
 
+// Fixed user copy per class: Git's stderr can name the remote URL or its
+// credentials, so none of it reaches the message or details.
 export const REPOSITORY_CREATION_FAILURE_MESSAGES: Record<
   RepositoryCreationFailure,
   string
@@ -64,10 +66,17 @@ export const REPOSITORY_CREATION_FAILURE_MESSAGES: Record<
   other: 'Git could not create the repository.',
 };
 
+/**
+ * Why a clone or init exited non-zero. The shared write classes win; then
+ * Git's own English lines (not `remote:` free text) name the creation class.
+ * TLS is checked before network because Git prefixes both with
+ * `unable to access`.
+ */
 export function classifyRepositoryCreationFailure(
   stderr: string,
   stdout: string,
 ): RepositoryCreationFailure {
+  // Progress can end in a bare CR immediately before a remote diagnostic.
   const own = stderr
     .split(/[\r\n]/)
     .filter((line) => !/^remote:/i.test(line))
@@ -110,6 +119,8 @@ interface Command {
   progress?: (update: GitCloneProgressUpdate) => void;
 }
 
+// Only fixed Git commands below. Never include argv, URLs, paths or child
+// diagnostics in the operation error. Completion waits for the child's close.
 function run(command: Command, args: string[], probe = false): Promise<string> {
   const { host, executable, directory, signal, progress, env } = command;
   signal.throwIfAborted();
@@ -232,6 +243,8 @@ async function clone(
     head.startsWith('refs/heads/') &&
     !parseRemoteDefaultBranch(head.slice('refs/heads/'.length), 'clone-head')
   ) {
+    // CAN-7169: a workspace reservation is recovery evidence. Only repo:add-remote
+    // owns and may discard its original empty directory after a refusal.
     let removed = false;
     if (removeOnRefusal) {
       const now = await lstat(directory, { bigint: true }).catch(

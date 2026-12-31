@@ -44,7 +44,6 @@ import { AiGatewayRefreshDialog } from './AiGatewayRefreshDialog';
 import { EditGatewayModelDialog } from './EditGatewayModelDialog';
 import {
   CloudChatsKeySection,
-  type CloudChatsKeyState,
   useCloudChatsKeyState,
 } from './CloudChatsKeySection';
 import { AiGatewaySurfaceStatus } from './AiGatewaySurfaceStatus';
@@ -65,6 +64,12 @@ export interface AiGatewayEditorProps {
   readonly initial: AiGatewayEditorConfig | null;
 }
 
+/**
+ * Whether the editor's setup draws its own settings box. A page shows it in
+ * a box; a host that already gives it a surface (the desktop's AI gateway
+ * dialog) turns the box off, so the list sits on the dialog itself and never
+ * as a box inside a box (Daniil, 2026-11-30).
+ */
 const AiGatewayEditorFramedContext = createContext(true);
 
 export function AiGatewayEditorFrame({
@@ -81,17 +86,24 @@ export function AiGatewayEditorFrame({
   );
 }
 
+/** A gateway is configured once it has an endpoint and a model. */
 export function isAiGatewayConfigured(
   config: AiGatewayEditorConfig | null,
 ): config is AiGatewayEditorConfig & { baseUrl: string } {
   return config !== null && config.baseUrl !== null && config.models.length > 0;
 }
 
+/**
+ * One scope's AI gateway: the setup flow until it has an endpoint and a
+ * model, then its connection, models and switches. Personal and team pages
+ * render this with their own adapter; nothing here asks which host it is in.
+ */
 export function AiGatewayEditor({
   adapter,
   initial,
 }: AiGatewayEditorProps): JSX.Element {
   const [config, setConfig] = useState<AiGatewayEditorConfig | null>(initial);
+  // Removing the gateway takes its Remove button away, so focus lands here.
   const setupRef = useRef<HTMLElement | null>(null);
   const framed = useContext(AiGatewayEditorFramedContext);
   if (!isAiGatewayConfigured(config) && !framed) {
@@ -145,10 +157,14 @@ interface ConfiguredAiGatewayProps {
   readonly adapter: AiGatewayEditorAdapter;
   readonly config: AiGatewayEditorConfig & { baseUrl: string };
   readonly onConfigChange: (config: AiGatewayEditorConfig) => void;
+  /** The setup card shown once the gateway is removed. */
   readonly setupRef: RefObject<HTMLElement | null>;
+  /**
+   * `list` is one gateway's body in an owner's gateway list (CAN-10012):
+   * its name, URL, key and models, without the owner-level switches the
+   * list shows above it. Removal asks the list, which confirms it.
+   */
   readonly variant?: 'single' | 'list';
-  readonly listCloudKey?: CloudChatsKeyState | null;
-  readonly onKeySaved?: () => void;
   readonly onRequestRemove?: () => void;
 }
 
@@ -158,8 +174,6 @@ export function ConfiguredAiGateway({
   onConfigChange,
   setupRef,
   variant = 'single',
-  listCloudKey,
-  onKeySaved,
   onRequestRemove,
 }: ConfiguredAiGatewayProps): JSX.Element {
   const errorCopy = useSettingsErrorCopy(AI_GATEWAY_ERROR_SCOPE);
@@ -173,17 +187,17 @@ export function ConfiguredAiGateway({
   const [keyRevision, setKeyRevision] = useState(0);
   const [refreshOpen, setRefreshOpen] = useState(false);
   const [editing, setEditing] = useState<ModelGatewayModel | null>(null);
-  const [singleCloudKey, setCloudKey] = useCloudChatsKeyState(
-    variant === 'list' ? undefined : adapter.organizationId,
-    config.enabled,
-    config.gatewayId,
+  // Known even while the gateway is off, when the section below isn't shown.
+  const [cloudKey, setCloudKey] = useCloudChatsKeyState(
+    adapter.organizationId,
     config.baseUrl,
     keyRevision,
   );
-  const cloudKey = variant === 'list' ? (listCloudKey ?? null) : singleCloudKey;
   const cloudKeys = cloudKey === null ? null : cloudKey !== 'off';
   const [removeOpen, setRemoveOpen] = useState(false);
 
+  // Every patch is built from the server's last answer, and one runs at a
+  // time, so a second edit can't send a value the first already replaced.
   const latestRef = useRef(config);
   latestRef.current = config;
   const savingRef = useRef(false);
@@ -216,6 +230,8 @@ export function ConfiguredAiGateway({
     }
   };
 
+  // Blur and Enter both submit; the second of a pair is the same value and
+  // is dropped. A refused name puts the saved one back.
   const submitName = async (value: string): Promise<void> => {
     const next = value.trim();
     const previous = latestRef.current.displayName ?? '';
@@ -244,6 +260,9 @@ export function ConfiguredAiGateway({
               onCommit={(value) => void submitName(value)}
             />
           </div>
+          {/* A preset's mark and name already say which gateway it
+              is; a custom URL, or a preset away from its default URL,
+              needs the URL to tell. */}
           {preset && !isCustomPresetUrl(preset, config.baseUrl) ? null : (
             <p
               className={joinClassNames(
@@ -275,6 +294,8 @@ export function ConfiguredAiGateway({
           />
         </div>
       ) : cloudKeys !== false ? null : (
+        // Where cloud chats take a key, this pointer would send members
+        // to the desktop app for a key they can save here.
         <div className={SETTINGS_CARD_ROW_CLASS}>
           <p
             className="text-s fg-secondary"
@@ -314,10 +335,7 @@ export function ConfiguredAiGateway({
             if (ok) setRefreshOpen(false);
             return ok;
           }}
-          onKeySaved={() => {
-            setKeyRevision((revision) => revision + 1);
-            onKeySaved?.();
-          }}
+          onKeySaved={() => setKeyRevision((revision) => revision + 1)}
         />
       ) : null}
       {editing ? (
@@ -423,6 +441,7 @@ export function ConfiguredAiGateway({
             />
           ) : null}
         </div>
+        {/* The remove dialog shows its own failure. */}
         <ErrorBanner
           errorSource="configured-ai-gateway-remove-open"
           error={removeOpen ? undefined : error?.copy}
@@ -435,6 +454,7 @@ export function ConfiguredAiGateway({
         organizationId={adapter.organizationId}
         baseUrl={config.baseUrl}
         enabled={config.enabled}
+        // "Use only my AI gateway" applies everywhere, cloud chats included.
         cloudEnabled={
           config.useInCloudChats !== false || config.onlyThisGateway
         }
@@ -454,13 +474,9 @@ export function ConfiguredAiGateway({
 
       {config.enabled ? (
         <CloudChatsKeySection
-          personal={personal}
           organizationId={adapter.organizationId}
-          gatewayName={label}
-          {...(config.gatewayId ? { gatewayId: config.gatewayId } : {})}
           baseUrl={config.baseUrl}
           revision={keyRevision}
-          onInvalidate={() => setKeyRevision((revision) => revision + 1)}
           onStatusChange={setCloudKey}
         />
       ) : null}
@@ -499,6 +515,7 @@ export function ConfiguredAiGateway({
                 <span className="text-s font-medium fg-primary">
                   Use only my AI gateway
                 </span>
+                {/* Where keys stay on this computer, its own key row says so. */}
                 {KeyRow ? null : (
                   <p
                     className="text-xs text-pretty fg-secondary"
@@ -568,10 +585,13 @@ export function ConfiguredAiGateway({
           errorDetails={error?.details}
           restoreFocusRef={setupRef}
           onCancel={() => {
+            // A failed removal's error belongs to the dialog, not the card.
             setError(null);
             setRemoveOpen(false);
           }}
           onConfirm={() =>
+            // On success the editor drops back to setup and unmounts this
+            // dialog; on failure it stays open with the reason.
             void apply(CLEARED_GATEWAY_PATCH, 'remove your AI gateway')
           }
         />

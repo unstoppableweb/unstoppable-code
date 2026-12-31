@@ -19,6 +19,7 @@ import {
 import type { GitReadCommand } from '../git-read/commands';
 import { evidenceRecorder } from './git-read-evidence';
 
+// Real host commands, each on the only OS whose command set includes it.
 const linux = process.platform === 'linux';
 const darwin = process.platform === 'darwin';
 const linuxDescribe = linux ? describe : describe.skip;
@@ -28,6 +29,7 @@ const evidence = evidenceRecorder('host-probes');
 const AMBIENT_ONLY = 'CANOPY_GIT_READ_AMBIENT_ONLY';
 const LINUX_PATH_MARKER = '__CANOPY_LOGIN_PATH__';
 const LOGIN_MARKER = '/canopy-login-marker';
+// ld.so reports a preload it cannot open, so a leaked LD_PRELOAD is visible.
 const BOGUS_PRELOAD = '/nonexistent/canopy-git-read-preload.so';
 
 let dir = '';
@@ -42,6 +44,7 @@ function request(environment: Record<string, string>): GitReadRequest {
   };
 }
 
+/** Runs `command` with `AMBIENT_ONLY` set on this process only. */
 async function runWithAmbient(
   os: 'darwin' | 'linux',
   command: GitReadCommand,
@@ -57,6 +60,7 @@ async function runWithAmbient(
   }
 }
 
+/** A home whose login profiles prepend the marker and record what they saw. */
 function profileHome(files: readonly string[]): string {
   const home = mkdtempSync(join(dir, 'home-'));
   const profile = [
@@ -101,6 +105,7 @@ linuxDescribe('native Linux probes (requires process.platform linux)', () => {
       { kind: 'getent-passwd', uid },
       request(probeEnv()),
     );
+    // Control: the same environment, unfiltered, makes ld.so complain.
     const control = spawnSync('/usr/bin/getent', ['passwd', String(uid)], {
       env: probeEnv(),
       encoding: 'utf8',
@@ -136,6 +141,7 @@ linuxDescribe('native Linux probes (requires process.platform linux)', () => {
     '%s login-shell PATH probe matches the native shell with a sanitized environment',
     async (shell) => {
       const home = profileHome(['.profile']);
+      // The runner's probe environment after linuxProbeEnvironment, run directly.
       const nativeShell = (script: string): SpawnSyncReturns<string> =>
         spawnSync(shell, ['-lic', script], {
           cwd: dir,
@@ -148,6 +154,7 @@ linuxDescribe('native Linux probes (requires process.platform linux)', () => {
           encoding: 'utf8',
           timeout: 10_000,
         });
+      // System profiles may replace HOME before the shell reads .profile.
       const loginHome = nativeShell('exec /usr/bin/printf %s "$HOME"').stdout;
       rmSync(join(home, 'profile-ran'), { force: true });
       const control = nativeShell(

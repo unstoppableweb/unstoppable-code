@@ -1,3 +1,10 @@
+/*
+ * Antigravity provider runtime port (CAN-9909, Lane 3 PR 6).
+ *
+ * The implementation lives in `@canopy/desktop-shared/node/agent/providers/antigravity/*`.
+ * Only the composing host (`desktop-runtime.ts` on Electron main, or the daemon
+ * agent host) loads it at runtime and installs it here.
+ */
 import type { AgentSessionOptions } from '../../session/types';
 import { createPortSlot } from '../port-slot';
 import type {
@@ -110,6 +117,7 @@ export interface AntigravityRuntimePort {
     extensions: AntigravityExtensionSnapshot;
     grants: ProviderHostType<'effectiveCapabilityGrants'>;
     signal: AbortSignal;
+    /** Ends discovery early: what has not finished is recorded as unavailable. */
     stop?: AbortSignal;
     toolLists?: AntigravityToolListCache;
     budgetMs?: number;

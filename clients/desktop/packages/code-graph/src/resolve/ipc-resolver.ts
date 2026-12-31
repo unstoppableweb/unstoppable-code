@@ -5,6 +5,23 @@ import {
 } from './resolution-dependency-capture';
 import type { ResolutionProjectionStore } from './resolution-projection';
 
+// Post-processing pass for the `IPC_HANDLES` / `IPC_INVOKES` edges emitted by
+// extract/canopy-patterns.ts (see that module's
+// `extractHandlerAndInvokerEdges`): every such edge starts with a NULL target
+// and a synthetic `ipc:<key>` targetRef, since the channel declaration site
+// is not known at extraction time.
+//
+// Channel symbols are deterministic by construction
+// (extractChannelDeclarations): an `ipc_channel` symbol's `name` is always
+// the bare channel key -- regardless of WHICH `*_CHANNELS` registry constant
+// declared it (P6 generalization; the registry name lives in the symbol's
+// `extra.registry`, not in its name/kind) -- and its `kind` is always
+// `ipc_channel`. So binding reduces to a plain (kind, name) lookup scoped to
+// the SAME repo -- no cross-repo binding, mirroring every other resolver in
+// this package. A key declared by TWO different registries in one repo hits
+// the same more-than-one-candidate branch as a same-registry duplicate:
+// binding to either declaration would be a guess, so the edge honestly stays
+// unresolved with `candidates` evidence.
 const IPC_TARGET_REF_PREFIX = 'ipc:';
 
 export function resolveIpcEdges(input: {
@@ -37,6 +54,8 @@ export function resolveIpcEdges(input: {
         if (edge.targetSymbolId !== null) {
           input.store.getFileById(edge.sourceFileId);
           input.store.listSymbolsForFile(edge.sourceFileId);
+          // Parser-owned binding has no resolver lookup to recapture. Its source
+          // facts and every changed destination ID still seed affected closure.
           continue;
         }
         if (
@@ -56,9 +75,15 @@ export function resolveIpcEdges(input: {
           candidates,
         );
         if (candidates.length === 0) {
-          continue;
+          continue; // unknown/typo'd channel key -- stay honest, leave unresolved
         }
         if (candidates.length > 1) {
+          // Ambiguous: two (or more) files declare the same channel key in
+          // this repo. `updateEdgeResolution` always writes a resolution
+          // (target symbol + confidence + resolver id), which would be
+          // dishonest here since the edge is NOT actually resolved -- so this
+          // uses the narrower `updateEdgeEvidence` to record the candidate
+          // count without touching the resolution fields.
           input.store.updateEdgeEvidence(edge.id, {
             ...edge.evidence,
             candidates: candidates.length,
@@ -68,7 +93,7 @@ export function resolveIpcEdges(input: {
         const channel = candidates[0];
         const channelFile = input.store.getFileById(channel.fileId);
         if (channelFile === null) {
-          continue;
+          continue; // shouldn't happen -- the symbol's own file record must exist
         }
         input.store.updateEdgeResolution(edge.id, {
           targetSymbolId: channel.id,

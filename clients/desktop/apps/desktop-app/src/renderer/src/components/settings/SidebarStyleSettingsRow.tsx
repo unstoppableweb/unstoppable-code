@@ -11,12 +11,13 @@ const LABEL = 'Sidebar';
 
 type SidebarStyle = 'default' | 'advanced';
 
+/** Each style's name, and a sentence that says what its rows show. */
 const SIDEBAR_STYLE_COPY: Readonly<
   Record<SidebarStyle, { readonly label: string; readonly description: string }>
 > = {
   default: {
     label: 'Default',
-    description: 'Compact rows with chat titles and status.',
+    description: 'Compact rows with chat titles, status and activity ages.',
   },
   advanced: {
     label: 'Advanced',
@@ -26,6 +27,13 @@ const SIDEBAR_STYLE_COPY: Readonly<
 
 const SIDEBAR_STYLES: readonly SidebarStyle[] = ['default', 'advanced'];
 
+/**
+ * Settings › Appearance › Sidebar: the `sidebar` Labs experiment as one
+ * dropdown. Default is the experiment on (its compact rows) and Advanced is
+ * it off (the fuller rows). The account's Labs service stays its writer, so
+ * the choice follows the account. Hidden while main does not list the
+ * experiment.
+ */
 export function SidebarStyleSettingsRow(): JSX.Element | null {
   const snapshot = useLabsExperimentsStore((state) => state.snapshot);
   const pending = useLabsExperimentsStore((state) => state.pending);

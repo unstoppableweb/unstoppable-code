@@ -1,3 +1,9 @@
+/**
+ * Host-specific concrete types attached to the Codex provider ports by a host
+ * process (e.g. Electron main augments this with `CodexRuntimeService`,
+ * `CodexCapabilityStore`, `DynamicToolSpec`, etc.) while keeping
+ * `@canopy/core-runtime` free of provider SDK and execution-engine imports.
+ */
 export interface CodexProviderHostExtensionRegistry {
   readonly __codexHostExtensionBrand?: never;
 }
@@ -23,6 +29,7 @@ export {
   type CodexDelegationPreparationContract,
   type CodexDiscoveryOptionsContract,
   type CodexDiscoveryResultContract,
+  type CodexForkOptionsContract,
   type CodexHostExtension,
   type CodexHostParam,
   type CodexJsonValue,
@@ -134,6 +141,7 @@ export {
   discoverCodexWorktreeEnvironment,
   discoverSelectedCodexCapabilityRootSkills,
   ensureGatewayCompatibleCodexCatalog,
+  forkCodexThreadByIdViaOneShot,
   getCodexCommandOutputTruncationNotice,
   getCodexGatewayProxyService,
   getCodexWorkerRuntime,
@@ -161,11 +169,11 @@ export {
   resolveDesktopCodexMcpLauncher,
   setCodexProviderRuntimeTestResolver,
   shutdownCodexWorkerRuntime,
-  trackPendingCodexFork,
   waitForPendingCodexFork,
   type CodexProviderRuntimePort,
 } from './runtime-port';
 
+// Aliases preserving existing caller import names.
 export type {
   CodexDelegationPreparationContract as CodexDelegationPreparation,
   CodexSpeedAdmissionContract as CodexSpeedAdmission,

@@ -9,6 +9,13 @@ export function emptyPluginSelections(): ChatTabPluginSelections {
   };
 }
 
+/**
+ * Normalizes App Advisor plugin selections: legacy builtin skill source ids
+ * (`builtin`, `builtin/app`, `builtin/...`, `builtin:...`) collapse to the
+ * canonical `builtin:app`, and duplicate skill refs are removed. Shared by
+ * the App Advisor store, the scoped workspace surface, and the settings
+ * surfaces so persisted selections stay canonical everywhere.
+ */
 export function normalizeAppAdvisorPluginSelections(
   selections: ChatTabPluginSelections | undefined,
 ): ChatTabPluginSelections {

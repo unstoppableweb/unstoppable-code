@@ -23,12 +23,30 @@ import {
   type ModelHarnessOverrideFileStore,
 } from './overrides';
 
+// ---------------------------------------------------------------------------
+// The model harness assignment policy on the core (CAN-9905, catalog
+// CAN-5092), served as `core.model.harnessAssignments.*`.
+//
+// The core reads the saved overrides from the overrides store it writes and
+// projects them over the latest model catalog a host published
+// (`core.model.catalog.hostFacts.publish`). The policy itself is the pure
+// execution-engine policy, injected by the daemon (core-runtime cannot import
+// execution-engine). A change runs the policy and the overrides
+// compare-and-swap together under this module's queue; when another writer
+// (the desktop CLI) changed the file in between, it reads again, three times.
+// `core.model.harnessAssignments.overrides.get` answers the saved overrides
+// alone, for a caller that runs the policy over its own catalog (the desktop
+// CLI, CAN-4706); it never needs a published catalog.
+// ---------------------------------------------------------------------------
+
+/** The policy's refusal codes (execution-engine `ModelHarnessPolicyError`). */
 export type ModelHarnessPolicyRefusalCode =
   | 'INVALID_MODEL_ID'
   | 'UNKNOWN_MODEL'
   | 'NOT_CONFIGURABLE'
   | 'INVALID_HARNESS';
 
+/** Thrown by the policy port; its message is the policy's own. */
 export class ModelHarnessPolicyRefusal extends Error {
   constructor(
     readonly code: ModelHarnessPolicyRefusalCode,
@@ -41,6 +59,7 @@ export class ModelHarnessPolicyRefusal extends Error {
 
 type Overrides = Record<string, CoreModelHarness>;
 
+/** The pure assignment policy (execution-engine `model-harnesses`). */
 export interface ModelHarnessPolicyPort {
   normalize(
     overrides: Readonly<Overrides>,
@@ -51,6 +70,7 @@ export interface ModelHarnessPolicyPort {
     overrides: Readonly<Overrides>;
     revision: number;
   }): CoreModelHarnessAssignmentSnapshot;
+  /** Throws {@link ModelHarnessPolicyRefusal}. */
   applyMutation(input: {
     modelId: string;
     harness?: CoreModelHarness;
@@ -60,6 +80,7 @@ export interface ModelHarnessPolicyPort {
   }): { overrides: Overrides };
 }
 
+/** How many times one change reads again after another writer got in first. */
 const MAX_WRITE_ATTEMPTS = 3;
 
 const POLICY_REFUSALS: Readonly<
@@ -106,6 +127,7 @@ function catalogPending(): CanopyOperationError {
   });
 }
 
+/** `core.model.harnessAssignments.*` and `core.model.catalog.hostFacts.publish`. */
 export function createCoreModelHarnessAssignmentsModule(options: {
   readonly store: ModelHarnessOverrideFileStore;
   readonly policy: ModelHarnessPolicyPort;
@@ -131,6 +153,7 @@ export function createCoreModelHarnessAssignmentsModule(options: {
     });
   };
 
+  /** The saved overrides; a newer-version file reads as none. */
   const readOverrides = async (
     catalog: CoreModelHarnessCatalogFacts,
   ): Promise<Overrides> => {
@@ -140,6 +163,7 @@ export function createCoreModelHarnessAssignmentsModule(options: {
       : {};
   };
 
+  /** One snapshot; the revision rises whenever the assignments change. */
   const project = (
     published: NonNullable<typeof facts>,
     overrides: Overrides,
@@ -171,7 +195,9 @@ export function createCoreModelHarnessAssignmentsModule(options: {
       for (const listener of Array.from(listeners)) {
         try {
           listener(next);
-        } catch {}
+        } catch {
+          // A failing stream listener never blocks its siblings.
+        }
       }
     return next;
   };
@@ -226,6 +252,7 @@ export function createCoreModelHarnessAssignmentsModule(options: {
     },
     handlers: {
       queries: {
+        // A newer-version file reads as none, as the ready state reads it.
         'core.model.harnessAssignments.overrides.get': async () => {
           try {
             const saved = await store.get();
@@ -249,6 +276,7 @@ export function createCoreModelHarnessAssignmentsModule(options: {
           catalog,
         }) =>
           serialized(async () => {
+            // A new host replaces the facts; the same host only moves forward.
             if (
               !facts ||
               facts.hostInstanceId !== hostInstanceId ||
@@ -267,6 +295,8 @@ export function createCoreModelHarnessAssignmentsModule(options: {
             if (sink.emit(item) === null) listeners.delete(listener);
           };
           listeners.add(listener);
+          // Opens on the current state, so a reattach after a restart sees
+          // `catalogPending` and publishes again.
           listener(current ?? { state: 'catalogPending' });
           return Promise.resolve(() => {
             listeners.delete(listener);

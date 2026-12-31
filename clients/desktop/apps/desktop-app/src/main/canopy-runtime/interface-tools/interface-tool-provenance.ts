@@ -14,6 +14,14 @@ export interface InterfaceToolProvenanceHooks {
   onSettled(event: InterfaceToolSettledEvent): void;
 }
 
+/**
+ * CAN-5828: the registry hooks that record which lease answered each call
+ * on its turn's audit entry. The ingest loads deferred, so loading starts
+ * at once, and a delivery binds its call to the chat's open entry
+ * synchronously: a turn that starts later can never receive the binding.
+ * A call delivered before the ingest loaded stays unbound, so its
+ * settlement is dropped rather than credited to a later turn.
+ */
 export function createInterfaceToolProvenance(options: {
   load: () => Promise<InterfaceToolProvenanceIngest>;
   onError: (error: unknown, context: string) => void;

@@ -24,17 +24,38 @@ import {
   type LedgerToolsHost,
 } from './runtime';
 
+/*
+ * The Feed tools of one pipeline agent attempt whose owner is remote: a cloud
+ * run's web core (CAN-6422). The shared tools runtime runs here, beside the
+ * step, as it runs in Electron main for desktop runs, and every Ledger
+ * operation it dispatches becomes one `owner.ledger.operation` request for
+ * the attempt the owner opened. The owner acts as that attempt, validates
+ * each operation's params and enforces the Ledger's rules; the runner keeps
+ * no Ledger of its own.
+ *
+ * The gate that decides whether a step gets Feed tools is the owner's: it
+ * answered `owner.ledger.open` with an attempt. The runner checks no flag or
+ * setting of its own.
+ */
+
+/** What the owner answers one Ledger operation with. */
 export type RemoteLedgerOutcome =
   | { readonly kind: 'result'; readonly result: unknown }
   | { readonly kind: 'refused'; readonly error: LedgerErrorDetails };
 
+/**
+ * Sends one Ledger operation to the owner for the attempt. An abort withdraws
+ * the request but cannot prove an in-flight mutation was not already durable.
+ */
 export type RemoteLedgerOperate = (
   operation: WorkerPipelineOwnerLedgerOperation,
   params: unknown,
   signal: AbortSignal,
 ) => Promise<RemoteLedgerOutcome>;
 
+/** The owner's refusal, as the tools runtime renders a Ledger refusal. */
 function refusal(details: LedgerErrorDetails): CanopyOperationError {
+  // The runtime renders a refusal from its details alone.
   return new CanopyOperationError({
     kind: 'failed_precondition',
     message: 'The Feed refused the request.',
@@ -44,10 +65,15 @@ function refusal(details: LedgerErrorDetails): CanopyOperationError {
   });
 }
 
+/** What an operation the cloud does not serve answers. */
 function unserved(): CanopyOperationError {
   return refusal({ reason: 'WRITER_UNAVAILABLE' });
 }
 
+/**
+ * A dispatcher over the owner: the Ledger operations the agent tools use,
+ * each validated on the way out and back by the operation's own schemas.
+ */
 function remoteLedgerDispatcher(
   operate: RemoteLedgerOperate,
 ): LedgerToolsHost['dispatcher'] {
@@ -113,6 +139,7 @@ function remoteLedgerDispatcher(
   return () => dispatcher;
 }
 
+/** Bindings kept for this attempt only; the owner holds the real one. */
 function memoryRegistry(): LedgerToolsBindingRegistry {
   const bindings = new Map<string, LedgerCallerBindingRegistration>();
   let next = 0;
@@ -138,8 +165,13 @@ function callerFor(bindingId: string): CanopyCallerDescriptor {
   };
 }
 
+/** A fixed creation time: the owner binds the real scope. */
 const REMOTE_SCOPE_CREATED_AT = '1970-01-01T00:00:00.000Z';
 
+/**
+ * Opens the Feed tools of an attempt the remote owner opened, in the run
+ * owner's global (workflow) Ledger: every cloud run is global today.
+ */
 export function openRemoteLedgerTools(options: {
   readonly executionId: string;
   readonly harness: LedgerHarness;
@@ -151,6 +183,7 @@ export function openRemoteLedgerTools(options: {
     readonly mode: string;
   };
   readonly operate: RemoteLedgerOperate;
+  /** The owner's real binding remains authoritative for scope. */
   readonly globalScope?: boolean;
 }): LedgerChatToolsSession {
   const registry = memoryRegistry();

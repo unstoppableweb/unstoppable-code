@@ -2,8 +2,23 @@ import { installIntoChatSlot } from '../../install-slot';
 import type { AssertTrue, PortMembersAreExhaustive } from '../port-assertions';
 import { chatHostDiagnosticsPortState } from './port-state';
 
+/**
+ * The host's diagnostics sink and delegation liveness, as chat storage,
+ * transcript rewrite and delegation recovery code reach them.
+ */
 export interface ChatHostDiagnosticsPort {
+  /**
+   * Records a host warning. A host's implementation never throws: a
+   * diagnostic must not fail chat work. The module-level {@link warn} below
+   * still refuses when no port is installed, so the host must install its
+   * port before a consumer can warn.
+   */
   warn: (message: string, detail?: unknown) => void;
+  /**
+   * Whether any delegate of the chat whose session key is `sessionKey`
+   * (`${projectId}/${worktreeId}/${chatId}`) is running, starting or queued
+   * in this host; with no key, whether any delegate is.
+   */
   hasLiveDelegations: (sessionKey?: string) => boolean;
 }
 
@@ -19,6 +34,11 @@ export type ChatHostDiagnosticsPortMembersAreExhaustive = AssertTrue<
   >
 >;
 
+/**
+ * Chat code reaches the host's diagnostics only through the port its host
+ * installed. With none installed every call refuses, so a missing install
+ * fails loudly instead of dropping warnings or reporting no live delegates.
+ */
 export class ChatHostDiagnosticsPortUnavailableError extends Error {
   readonly code = 'chat_host_diagnostics_port_unavailable';
 
@@ -37,6 +57,7 @@ export class ChatHostDiagnosticsPortConflictError extends Error {
   }
 }
 
+/** Installs the host's port once, as `installIntoChatSlot` does; returns its uninstall handle. */
 export function installChatHostDiagnosticsPort(
   port: ChatHostDiagnosticsPort,
 ): () => void {
@@ -51,6 +72,11 @@ function installedChatHostDiagnosticsPort(): ChatHostDiagnosticsPort {
   return port;
 }
 
+/**
+ * Forwards to the installed port's `warn`, which never throws. With no port
+ * installed it throws {@link ChatHostDiagnosticsPortUnavailableError}, like
+ * every other member.
+ */
 export function warn(message: string, detail?: unknown): void {
   const port = installedChatHostDiagnosticsPort();
   if (detail === undefined) port.warn(message);

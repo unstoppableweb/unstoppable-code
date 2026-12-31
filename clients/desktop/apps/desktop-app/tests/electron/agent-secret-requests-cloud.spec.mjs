@@ -8,6 +8,20 @@ import { SEEDED_CLOUD_CHATS } from './fixtures/cloudChatsWorld.js';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 import { connectMockCloudAccount } from './seeders/connectMockCloudAccount.mjs';
 
+// ---------------------------------------------------------------------------
+// Agent secret requests in a cloud chat, with the desktop as the cloud
+// client (agent-secret-requests U5): a seeded cloud task whose agent waits
+// on RequestSecrets, served by the fake web core over the real POST + SSE
+// binding. The composer shows the shared secret form with the cloud footer;
+// a refused value (a JSON-RPC refusal with its kind's code) asks for the
+// values again; the person provides two canary values (one of 5
+// characters), which go only in core.chat.secretRequest.submit with a fresh
+// submission id, never in another web core request nor anywhere in the app
+// data directory. The Secrets chip lists the chat's secrets and revokes them
+// over the web core. While the flag is on, the window's web core requests
+// announce secret_requests, so a send lets Agentic Core offer the tools.
+// ---------------------------------------------------------------------------
+
 const CANARY = `canary-${process.pid}-a41c9e-cloud-value`;
 const SHORT_CANARY = 'cn7q2';
 const CANARY_FORMS = (value) => [
@@ -78,6 +92,8 @@ test('a cloud chat asks for secrets on desktop and no value leaves the submit', 
       await window.getByTestId('chat-secret-request-provide').click();
     };
 
+    // Refused once (invalid_argument, -32602): the values are cleared and
+    // asked for again, with the refused field named.
     await fill();
     await expect(
       window.getByTestId('chat-secret-request-notice'),
@@ -98,6 +114,9 @@ test('a cloud chat asks for secrets on desktop and no value leaves the submit', 
     expect(submits[0].submissionId).toMatch(UUID);
     expect(cloud.world.state.answers).toEqual([]);
 
+    // The Secrets chip lists the chat's secrets over the web core
+    // (core.chat.secret.list), names only, and Revoke takes one away there
+    // (core.chat.secret.revoke).
     const chip = window.getByTestId('chat-secrets-chip');
     await expect(chip).toContainText('2 secrets', { timeout: 30_000 });
     await chip.click();
@@ -116,6 +135,7 @@ test('a cloud chat asks for secrets on desktop and no value leaves the submit', 
     await window.keyboard.press('Escape');
     await expect(chip).toContainText('1 secret');
 
+    // A send from the window announces that it can answer secret requests.
     const composer = window
       .getByTestId('chat-panel')
       .getByRole('textbox')
@@ -132,6 +152,7 @@ test('a cloud chat asks for secrets on desktop and no value leaves the submit', 
     );
     expect(send?.capabilities).toBe('secret_requests');
 
+    // No form of a value in any request but the submit that carried it.
     const forms = [...CANARY_FORMS(CANARY), ...CANARY_FORMS(SHORT_CANARY)];
     const submitCalls = cloud.calls.filter(
       (call) => call.method === 'core.chat.secretRequest.submit',
@@ -146,6 +167,7 @@ test('a cloud chat asks for secrets on desktop and no value leaves the submit', 
     await cloud.close();
   }
   try {
+    // Nor anywhere the app kept on disk: logs, journals, transcripts, caches.
     const forms = [...CANARY_FORMS(CANARY), ...CANARY_FORMS(SHORT_CANARY)];
     for (const file of filesUnder(userDataDir)) {
       const content = readFileSync(file).toString('latin1');

@@ -1,51 +1,36 @@
+import { randomUUID } from 'node:crypto';
 import type { BrowserWindow } from 'electron';
-import { CORE_CHAT_RESUME_OTHER_ACCOUNT_MESSAGE } from '@canopy/protocol/canopy-core';
-import { isRootUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
 import {
   buildTrustedAutoResume,
   claimTrustedChatResume,
 } from './trusted-auto-resume';
-import {
-  deterministicResumeMessageId,
-  resumeSendIds,
-} from './resume-message-ids';
-import { daemonResumeChatBusy, ResumeChatBusyError } from './resume-chat-reads';
 import { getObservabilityService } from '../observability';
-import { asOwnUsageResume } from '../canopy-runtime/own-usage-resume';
-import { signedInModelAccount } from './signed-in-model-account';
 import {
   logMainProcessError,
   logMainProcessWarn,
 } from './main-process-logging';
+import { readChatTabsFile } from './chat-tabs-reader';
 import {
-  dispatchLocalWorktreeChatMessage,
-  readExistingTabDispatch,
+  buildExistingTabDispatchOptions,
+  sendWorktreeChatMessage,
 } from '../services/chat-service';
-import { ChatTurnBusyError } from '../services/chat-queue-service';
-import {
-  replayNotSentKind,
-  resumeToolsRefused,
-} from '../canopy-runtime/daemon-chat-send-launch';
-import {
-  isMainHostedPromptQueued,
-  isMainHostedPromptWithdrawn,
-} from '../canopy-runtime/daemon-chat-provider-event-route';
-import {
-  assertPageHoldsWholeMessage,
-  readMainHostedChatTail,
-} from '../services/main-hosted-host-chat';
-import { clampToLiveApprovalMode } from '../approvals/live-approval-modes';
-import { resolvePersistedApprovalMode } from './approval-mode-resolution';
 import { getAllActiveSessionInfos } from '@canopy/core-runtime/node/agent/session';
 import {
   takePendingAuthResumesForMcpServer,
   takePendingAuthResumesForGitHub,
   isAuthResumeClaimCurrent,
   finishAuthResumeClaim,
-  returnAuthResumeClaim,
   type PendingAuthResume,
 } from './auth-failure-turn-stop';
 
+/**
+ * Outcome of trying to re-drive one turn that an authentication failure
+ * stopped (CAN-1814 PR 6).
+ *
+ * `requires-explicit-retry` is a SUCCESSFUL, deliberate outcome, not an error:
+ * it means the interrupted work was not provably safe to repeat, so the user
+ * sends again themselves.
+ */
 export type AuthResumeStatus =
   | 'resumed'
   | 'requires-explicit-retry'
@@ -54,6 +39,11 @@ export type AuthResumeStatus =
 
 export interface ResumeChatAfterAuthRecoveryInput {
   pending: PendingAuthResume;
+  /**
+   * `auto` is Canopy deciding on the user's behalf and is gated on
+   * {@link PendingAuthResume.autoResumeSafe}; `user` is an explicit retry and
+   * is not.
+   */
   trigger: 'auto' | 'user';
   getWindow: () => BrowserWindow | null;
 }
@@ -68,6 +58,29 @@ function isChatBusy(pending: PendingAuthResume): boolean {
   );
 }
 
+/**
+ * Re-drive a stopped turn now that its blocked dependency is reconnected.
+ *
+ * The prompt comes from {@link computeUsageLimitResumePrompt}, the established
+ * precedent for resuming an interrupted chat (`transient-error-retry-service`
+ * and `ipc/usage-limited-chats` both use it): re-send the user's last message
+ * when the turn died before the agent did anything, otherwise nudge with
+ * `Continue`. Reusing it means a resumed auth failure and a resumed usage
+ * limit behave identically, rather than being two hand-rolled prompts that
+ * drift.
+ *
+ * Dispatched with `initiationSource: 'automation'` for the same reason the
+ * usage-limit resume is: Canopy, not the user, decided to send it.
+ */
+/**
+ * Record how a resume ended.
+ *
+ * Every outcome used to be invisible: the dispatch failure was swallowed by a
+ * bare `catch {}` and the caller `void`ed the returned statuses, so a resume
+ * that silently never happened was indistinguishable from one that was never
+ * attempted (CAN-1814 review). Worktree/chat-scoped, so it belongs in
+ * `diagnostics/session-events/`, not `app-events/`.
+ */
 function recordResumeOutcome(
   pending: PendingAuthResume,
   trigger: 'auto' | 'user',
@@ -93,120 +106,12 @@ function recordResumeOutcome(
         : {}),
     });
   } catch (diagnosticError: unknown) {
+    // Observability must never be the reason a recovery path fails.
     logMainProcessWarn(
       'Recording an auth-resume diagnostic failed',
       diagnosticError,
     );
   }
-}
-
-const resumeIdsOf = ({
-  target: { projectId, worktreeId, chatId },
-  recordedAt,
-}: PendingAuthResume): string[] =>
-  resumeSendIds(
-    deterministicResumeMessageId(
-      JSON.stringify([
-        'auth-recovery',
-        projectId,
-        worktreeId,
-        chatId,
-        recordedAt,
-      ]),
-    ),
-  );
-
-async function resumeMainHostedChat(
-  pending: PendingAuthResume,
-  stillWanted: () => AuthResumeStatus | undefined,
-): Promise<AuthResumeStatus> {
-  const { projectId, worktreeId, chatId } = pending.target;
-  const { tab, options } = await readExistingTabDispatch(
-    projectId,
-    worktreeId,
-    chatId,
-  );
-  const ids = resumeIdsOf(pending);
-  const tail = await readMainHostedChatTail(pending.target);
-  const own = tail.findIndex(({ id }) => ids.includes(id));
-  if (
-    own >= 0 &&
-    tail
-      .slice(own + 1)
-      .some(
-        (message) =>
-          !ids.includes(message.id) && isRootUserTurnBoundary(message),
-      )
-  )
-    throw new Error('A newer user turn superseded this interruption.');
-  const messages = own < 0 ? tail : tail.slice(0, own);
-  const prompt = buildTrustedAutoResume(
-    { messages: [...messages], providerType: tab.providerType },
-    'auth_recovery',
-    pending.recordedAt,
-  );
-  assertPageHoldsWholeMessage(messages, prompt);
-  const approvalMode = await resolvePersistedApprovalMode(
-    projectId,
-    worktreeId,
-    clampToLiveApprovalMode(projectId, worktreeId, chatId, tab.approvalMode),
-  );
-  let withoutTools = false;
-  for (const userMessageId of ids) {
-    if (isMainHostedPromptWithdrawn({ ...pending.target, userMessageId }))
-      continue;
-    try {
-      if (await daemonResumeChatBusy(pending.target, false)) return 'chat-busy';
-    } catch (error) {
-      if (error instanceof ResumeChatBusyError) return 'chat-busy';
-      throw error;
-    }
-    const changed = stillWanted();
-    if (changed) return changed;
-    const account = signedInModelAccount(tab.providerType);
-    if (
-      pending.modelAccount !== undefined &&
-      account !== undefined &&
-      account !== pending.modelAccount
-    )
-      throw new Error(CORE_CHAT_RESUME_OTHER_ACCOUNT_MESSAGE);
-    try {
-      await dispatchLocalWorktreeChatMessage(
-        asOwnUsageResume(
-          {
-            ...options,
-            ...(withoutTools && { deferredToolsAllowed: false }),
-            approvalMode,
-            projectId,
-            worktreeId,
-            chatId,
-            userMessageId,
-            text: prompt.text,
-            fileReferences: prompt.fileReferences,
-            attachmentPaths: prompt.attachmentPaths,
-            attachmentPromptContexts: prompt.attachmentPromptContexts,
-            inputMode: prompt.resendsUserMessage ? prompt.inputMode : undefined,
-            initiationSource: 'automation',
-            autoResume: prompt.autoResume,
-            resumesInterruptedTurn: true,
-          },
-          pending.modelAccount,
-        ),
-        undefined,
-        false,
-        undefined,
-        'usage-resume',
-      );
-      return 'resumed';
-    } catch (error) {
-      if (error instanceof ChatTurnBusyError) return 'chat-busy';
-      if (await isMainHostedPromptQueued({ ...pending.target, userMessageId }))
-        return 'resumed';
-      if (!withoutTools && resumeToolsRefused(error)) withoutTools = true;
-      else if (replayNotSentKind(error) !== 'never_ran') throw error;
-    }
-  }
-  throw new Error('This chat could not be resumed. Send a message in it.');
 }
 
 export async function resumeChatAfterAuthRecovery(
@@ -231,17 +136,66 @@ export async function resumeChatAfterAuthRecovery(
     return 'chat-busy';
   }
   const { projectId, worktreeId, chatId } = pending.target;
-  let resumed = false;
   try {
-    const status = await resumeMainHostedChat(pending, () => {
-      if (input.trigger === 'auto' && !isAuthResumeClaimCurrent(pending))
-        return 'requires-explicit-retry';
-      return isChatBusy(pending) ? 'chat-busy' : undefined;
+    const tabOptions = await buildExistingTabDispatchOptions(
+      projectId,
+      worktreeId,
+      chatId,
+    );
+    const tabsFile = await readChatTabsFile(projectId, worktreeId, {
+      chatIds: [chatId],
     });
-    resumed = status === 'resumed';
-    recordResumeOutcome(pending, input.trigger, status);
-    return status;
+    const tab = tabsFile.tabs.find((candidate) => candidate.id === chatId);
+    if (!tab) throw new Error('The chat no longer exists.');
+    if (input.trigger === 'auto' && !isAuthResumeClaimCurrent(pending)) {
+      recordResumeOutcome(pending, input.trigger, 'requires-explicit-retry');
+      return 'requires-explicit-retry';
+    }
+    if (isChatBusy(pending)) {
+      recordResumeOutcome(pending, input.trigger, 'chat-busy');
+      return 'chat-busy';
+    }
+    const resumePrompt = buildTrustedAutoResume(
+      tab,
+      'auth_recovery',
+      pending.recordedAt,
+    );
+    await sendWorktreeChatMessage(
+      {
+        projectId,
+        worktreeId,
+        chatId,
+        text: resumePrompt.text,
+        ...(resumePrompt.fileReferences?.length
+          ? { fileReferences: resumePrompt.fileReferences }
+          : {}),
+        ...(resumePrompt.attachmentPaths?.length
+          ? { attachmentPaths: resumePrompt.attachmentPaths }
+          : {}),
+        ...(resumePrompt.attachmentPromptContexts?.length
+          ? {
+              attachmentPromptContexts: resumePrompt.attachmentPromptContexts,
+            }
+          : {}),
+        userMessageId: randomUUID(),
+        initiationSource: 'automation',
+        autoResume: resumePrompt.autoResume,
+        resumesInterruptedTurn: true,
+        ...(resumePrompt.resendsUserMessage && resumePrompt.inputMode
+          ? { inputMode: resumePrompt.inputMode }
+          : {}),
+        ...tabOptions,
+      },
+      { getWindow: input.getWindow },
+    );
+    recordResumeOutcome(pending, input.trigger, 'resumed');
+    return 'resumed';
   } catch (error: unknown) {
+    // A failed resume must never take down the OAuth settle path that called
+    // it. The turn simply stays stopped and the user sends again — but it is
+    // no longer silent: an empty `catch {}` here made a resume that never
+    // happened look exactly like one that was never attempted (CAN-1814
+    // review).
     logMainProcessError(
       `Resuming chat ${projectId}/${worktreeId}/${chatId} after authentication recovery failed`,
       error,
@@ -249,7 +203,7 @@ export async function resumeChatAfterAuthRecovery(
     recordResumeOutcome(pending, input.trigger, 'dispatch-failed', error);
     return 'dispatch-failed';
   } finally {
-    release(resumed);
+    release();
   }
 }
 
@@ -259,6 +213,16 @@ export interface ResumeAfterMcpOAuthInput {
   getWindow: () => BrowserWindow | null;
 }
 
+/**
+ * Resume every turn that this MCP server config stopped, now that its OAuth
+ * login has settled successfully.
+ *
+ * Driven from the main-process OAuth settle listener rather than from the
+ * renderer card, so a resume still happens if the user navigates away while
+ * the browser leg is outstanding. Claiming is destructive
+ * ({@link takePendingAuthResumesForMcpServer}), so a repeated settle event
+ * cannot re-dispatch into a chat that already resumed.
+ */
 export async function resumeChatsAfterMcpOAuthSuccess(
   input: ResumeAfterMcpOAuthInput,
 ): Promise<AuthResumeStatus[]> {
@@ -269,6 +233,7 @@ export async function resumeChatsAfterMcpOAuthSuccess(
   return resumeClaimedAuthResumes(claimed, input.getWindow);
 }
 
+/** Called only after the main-process credential resolver returns a token. */
 export async function resumeChatsAfterGitHubLogin(input: {
   getWindow: () => BrowserWindow | null;
 }): Promise<AuthResumeStatus[]> {
@@ -282,17 +247,16 @@ async function resumeClaimedAuthResumes(
 ): Promise<AuthResumeStatus[]> {
   const statuses: AuthResumeStatus[] = [];
   for (const pending of claimed) {
-    let status: AuthResumeStatus | undefined;
     try {
-      status = await resumeChatAfterAuthRecovery({
-        pending,
-        trigger: 'auto',
-        getWindow,
-      });
-      statuses.push(status);
+      statuses.push(
+        await resumeChatAfterAuthRecovery({
+          pending,
+          trigger: 'auto',
+          getWindow,
+        }),
+      );
     } finally {
-      if (status === 'dispatch-failed') returnAuthResumeClaim(pending);
-      else finishAuthResumeClaim(pending);
+      finishAuthResumeClaim(pending);
     }
   }
   return statuses;

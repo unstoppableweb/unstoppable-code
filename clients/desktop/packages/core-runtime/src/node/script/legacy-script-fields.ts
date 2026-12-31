@@ -5,6 +5,12 @@ import {
   type ScriptOverrides,
 } from '@canopy/protocol/scripts';
 
+/**
+ * The script map a `workspace.json` record stores, read exactly as the
+ * desktop's settings reader does (apps/desktop-app main lib script-config.ts):
+ * the `scripts` map first, then the legacy single-script fields where the map
+ * leaves a lifecycle script unset. Kept in step with that reader by golden C.
+ */
 export interface LegacyScriptFields {
   scripts?: unknown;
   setupScript?: unknown;

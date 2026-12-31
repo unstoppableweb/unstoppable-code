@@ -51,10 +51,18 @@ const MAX_LIVE_CLIENTS = 128;
 const MAX_QUEUED_STREAMS = 32;
 
 export interface PlatformEndpointServiceOptions {
+  /** Host-selected live socket budget. The accept queue has its own bound. */
   readonly maxLiveClients?: number;
+  /** Trusted host authority: must prove this claim is currently held, not merely well-shaped. */
   readonly validateStartupClaim?: (claim: StartupClaim) => Promise<boolean>;
+  /**
+   * Native pipe creation with an owner-only descriptor. Node's default pipe
+   * DACL grants Everyone read, so Windows binds refuse without it.
+   */
   readonly namedPipeSecurity?: WindowsPipeSecurity;
+  /** The user a long data root's socket alias belongs to; the process's by default. */
   readonly getuid?: () => number | undefined;
+  /** Test seam: where per-user alias directories live; `/private/tmp` or `/tmp` by default. */
   readonly socketAliasRoot?: string;
 }
 
@@ -119,6 +127,7 @@ async function probe(address: SocketAddress): Promise<SocketProbe> {
   return { state: 'ambiguous', reason: result };
 }
 
+/** Bounds live and queued streams independently; close destroys every client. */
 function streamQueue<T>(
   address: T,
   maxLiveClients: number,
@@ -128,7 +137,6 @@ function streamQueue<T>(
   readonly listener: PlatformEndpointListener<T>;
   admit(socket: Socket, pipePeer?: () => PlatformPipePeer): void;
   open(): void;
-  acceptFailed(): void;
 } {
   const clients = new Map<Socket, Promise<void>>();
   const queued: PlatformByteStream[] = [];
@@ -136,9 +144,10 @@ function streamQueue<T>(
   let closing: Promise<void> | undefined;
   let consumed = false;
   let accepting = false;
-  let failed = false;
   function close(): Promise<void> {
     if (!closing) {
+      // net.Server.close() settles only once its clients are gone; a pipe
+      // instance holds the name until its socket has closed (D3).
       const closed = closeSource();
       const gone = Array.from(clients.values());
       clients.forEach((_closed, socket) => socket.destroy());
@@ -170,11 +179,6 @@ function streamQueue<T>(
     open: (): void => {
       accepting = true;
     },
-    acceptFailed: (): void => {
-      accepting = false;
-      failed = true;
-      wake?.();
-    },
     listener: {
       address,
       connections: async function* (): AsyncIterable<PlatformByteStream> {
@@ -183,7 +187,6 @@ function streamQueue<T>(
         while (!closing) {
           const next = queued.shift();
           if (next) yield next;
-          else if (failed) return;
           else
             await new Promise<void>((resolve) => {
               wake = resolve;
@@ -250,6 +253,7 @@ async function bind<R>(
   return { kind: 'bound', listener: queue.listener, receipt };
 }
 
+/** Host selection only; no ambient OS, environment, home directory, or discovery policy. */
 export function createPlatformEndpointServices(
   os: PlatformOperatingSystem,
   options: PlatformEndpointServiceOptions = {},
@@ -273,11 +277,8 @@ export function createPlatformEndpointServices(
       secure.current?.close();
       return Promise.resolve();
     });
-    const opened = openSecurePipe(
-      native,
-      target.path,
-      (socket, peer) => queue.admit(socket, peer),
-      () => queue.acceptFailed(),
+    const opened = openSecurePipe(native, target.path, (socket, peer) =>
+      queue.admit(socket, peer),
     );
     if (opened === 'in-use') return { kind: 'in-use' };
     secure.current = opened;
@@ -288,6 +289,7 @@ export function createPlatformEndpointServices(
     new Promise((resolve) => resolve(openPipe(target)));
   async function bindSocket(target: SocketAddress): Promise<SocketBindResult> {
     await reach(target);
+    // Node unlinks its bind path on close; keep that path separate from discovery.
     const temporary: SocketAddress = {
       kind: 'unix-socket',
       path: host.join(
@@ -311,6 +313,7 @@ export function createPlatformEndpointServices(
         },
         async (): Promise<void> => {
           if (!publishedIdentity) return;
+          // A removed alias is recreated; one that is no longer private keeps the socket.
           if (
             !(await reach(target).then(
               () => true,
@@ -336,6 +339,7 @@ export function createPlatformEndpointServices(
   }
   const getuid =
     options.getuid ?? ((): number | undefined => process.getuid?.());
+  /** Both the socket and its bind sibling must fit the platform's limit. */
   const fits = (directory: string, target: string): boolean =>
     Math.max(
       Buffer.byteLength(target),
@@ -349,6 +353,9 @@ export function createPlatformEndpointServices(
       throw new Error('Invalid endpoint name.');
     const directory = runtime({ dataRoot });
     if (os === 'win32') {
+      // Keyed by data root alone, like the POSIX socket inside it: one daemon per
+      // data root whatever the brand. A per-user name would stay predictable, so
+      // the owner-only pipe DACL and the handshake reject other users.
       const hash = createHash('sha256')
         .update(host.resolve(dataRoot))
         .digest('hex');
@@ -369,6 +376,7 @@ export function createPlatformEndpointServices(
     if (!fits(alias.link, aliased)) throw new Error('Socket path too long.');
     return { path: aliased, alias };
   }
+  /** Every use of an aliased address re-checks the alias first (CAN-5694). */
   async function reach(target: SocketAddress): Promise<void> {
     if (!target.alias) return;
     const uid = getuid();
@@ -376,6 +384,7 @@ export function createPlatformEndpointServices(
       throw new EndpointAliasError('Endpoint alias directory is not private.');
     await ensureSocketAlias(target.alias, uid);
   }
+  /** A long root without its runtime directory cannot hold a socket yet. */
   const unreachable = async (target: SocketAddress): Promise<boolean> =>
     target.alias !== undefined &&
     !(await socketAliasTargetPresent(target.alias));

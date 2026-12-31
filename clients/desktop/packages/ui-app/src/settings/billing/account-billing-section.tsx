@@ -55,19 +55,34 @@ import {
   PaymentMethodRowSkeleton,
 } from './account-billing-skeleton';
 
+/** The personal wallet: account billing never pays for an organization. */
 const PERSONAL_OWNER: SettingsPaymentOwner = { kind: 'personal' };
 const PERSONAL_BALANCE_OWNER: BalanceSurfaceOwner = { kind: 'personal' };
 
 type Status = 'loading' | 'ready' | 'error';
 
+/* -------------------------------------------------------------------------- */
+/* BillingSection container                                                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The personal Billing page, as rows: AI Credits (the balance and what was
+ * used, with Buy; Automatic top-up; and this device's choice for when a
+ * subscription runs out, where the host has one), Payment methods, and one
+ * History list. Every row opens the web where it has to (desktop) or acts in
+ * place through the web billing slots.
+ */
 export function BillingSection(): JSX.Element {
   const client = useSettingsClient();
   const slots = useBillingSettingsSlots();
   const viewerId = useSettingsWorkspaceContext().accountKey;
+  // The one-shot top-up or payment modal intent this page was opened with,
+  // read by the host's intent controller once the data it gates on is ready.
   const [intentTarget, setIntentTarget] =
     useState<BillingSettingsIntentTarget | null>(null);
   const [status, setStatus] = useState<Status>('loading');
   const [summary, setSummary] = useState<BillingSummary | null>(null);
+  // The first summary read finished (either way): the intent can be decided.
   const [summarySettled, setSummarySettled] = useState(false);
   const [error, setError] = useState<SettingsFailure | null>(null);
   const [reloadSignal, setReloadSignal] = useState(0);
@@ -93,12 +108,15 @@ export function BillingSection(): JSX.Element {
     }
   }, [reloadSummary, errorCopy]);
 
+  /** Retry a failed first load: back to the skeleton, then read again. */
   const retryLoad = useCallback((): void => {
     setStatus('loading');
     void refresh();
   }, [refresh]);
 
   useEffect(() => {
+    // Defer the initial load out of the synchronous effect body so the fetch's
+    // setState does not trigger a cascading render (mirrors SecurityPanel).
     const timeoutId = window.setTimeout(() => {
       void refresh();
     }, 0);
@@ -108,14 +126,20 @@ export function BillingSection(): JSX.Element {
   }, [refresh]);
 
   const handleCardSaved = useCallback((): void => {
+    // Refetch the summary so the payment method row reflects the new card. A
+    // failed refetch leaves the previous summary in place rather than erroring
+    // the whole page.
     void reloadSummary().catch(() => undefined);
   }, [reloadSummary]);
 
+  /** Browser return and a purchase: re-read wallet, card and history. */
   const refreshAuthoritative = useCallback((): void => {
     void reloadSummary().catch(() => undefined);
     setReloadSignal((current) => current + 1);
   }, [reloadSummary]);
 
+  // A payment-method intent opens the card modal. A retired subscription
+  // intent (sent by shipped builds) opens nothing.
   const openCardRequestId =
     intentTarget?.kind === 'payment-method' ? intentTarget.requestId : null;
 
@@ -138,6 +162,7 @@ export function BillingSection(): JSX.Element {
             onTarget={setIntentTarget}
           />
         ) : null}
+        {/* A failed handoff only: every row already opens the web. */}
         <PaymentAreaNotice testId="billing-payment-handoff" failuresOnly />
 
         <AiCreditsSection
@@ -161,13 +186,26 @@ export function BillingSection(): JSX.Element {
   );
 }
 
+/* -------------------------------------------------------------------------- */
+/* AI Credits                                                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The AI Credits section: the balance (with what was used this period),
+ * History and Buy, Automatic top-up, and where the host has it, this device's choice for
+ * a subscription's usage limit. Self-loads the personal balance and follows
+ * the live `credit.pool` signals.
+ */
 function AiCreditsSection({
   intentTarget,
   reloadSignal,
   onWalletChanged,
 }: {
+  /** The page's top-up or automatic top-up intent, once read. */
   intentTarget: BillingSettingsIntentTarget | null;
+  /** Bumped by browser return: reload silently. */
   reloadSignal: number;
+  /** A purchase landed: the page re-reads the card and history too. */
   onWalletChanged: () => void;
 }): JSX.Element {
   const client = useSettingsClient();
@@ -186,6 +224,9 @@ function AiCreditsSection({
         setSummary(await getCreditsBalance(client));
         setStatus('ready');
       } catch (err) {
+        // A `silent` refetch (realtime signal / post-purchase) that fails keeps
+        // the already-rendered summary in place rather than flipping the row
+        // to the error state.
         if (!options?.silent) {
           setStatus('error');
           setError(errorCopy.loadFailure(err));
@@ -204,16 +245,25 @@ function AiCreditsSection({
     };
   }, [load]);
 
+  // Browser return re-reads the authoritative wallet.
   useEffect(() => {
     if (reloadSignal === 0) return;
     void load({ silent: true });
   }, [load, reloadSignal]);
 
+  // The credit top-up grant lands asynchronously on the Stripe webhook, so a
+  // refetch right after "Buy credits" usually loses to it. The personal
+  // `credit.pool` stream signals when credits land; a signal (or a
+  // post-error reconnect) refetches the authoritative balance. A signal is
+  // also the only hint an open checkout gets that a processing payment
+  // settled: it is passed on as a counter, a reason to read again.
   const [checkoutRefreshSignal, setCheckoutRefreshSignal] = useState(0);
   const refreshFromSignal = useCallback((): void => {
     void load({ silent: true });
     setCheckoutRefreshSignal((current) => current + 1);
   }, [load]);
+  // Without inline billing UI (desktop), the host's settings client carries
+  // the same signals.
   const creditPoolSubscription =
     slots !== null ? (
       <slots.CreditPoolSubscription
@@ -260,7 +310,14 @@ function AiCreditsSection({
   return (
     <>
       {creditPoolSubscription}
-      <SettingsRowsSection title="Balance" dataTestId="billing-ai-credits">
+      <SettingsRowsSection
+        // The page is already named AI Credits, so the section names what it
+        // leads with, your balance, rather than repeating the page title.
+        title="Balance"
+        dataTestId="billing-ai-credits"
+      >
+        {/* The balance leads the section on the page itself, like the
+            Account page's header; the settings follow in their box. */}
         {status === 'loading' ? (
           <DelayedLoadingPlaceholder>
             <BalanceRowSkeleton />
@@ -319,6 +376,16 @@ function AiCreditsSection({
   );
 }
 
+/* -------------------------------------------------------------------------- */
+/* Payment methods                                                            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The Payment methods section: the saved card ("Visa ····4242", its expiry)
+ * or "No card on file", with Add card, the card's manage actions (web) or the
+ * handoff (desktop). Without card capture (no Stripe on this web), a saved
+ * card shows read-only.
+ */
 function PaymentMethodsSection({
   status,
   error,
@@ -363,6 +430,8 @@ function PaymentMethodsSection({
           ) : (
             <SettingsRowsRow
               label={
+                // The card's network leads the row; with no card on file
+                // the same column holds a blank card.
                 <SettingsMarkLabel
                   mark={<CardBrandIcon brand={paymentMethod?.brand ?? null} />}
                   markFit="wide"
@@ -377,6 +446,8 @@ function PaymentMethodsSection({
                   }
                   subtitle={
                     paymentMethod !== null ? (
+                      // The date is the card's, so session replay blocks it
+                      // as it does the card's label; the word stays.
                       <>
                         Expires{' '}
                         <span className={withPrivacyClass('', blockClassName)}>
@@ -400,6 +471,7 @@ function PaymentMethodsSection({
                   <PaymentAreaCta
                     action="payment-method"
                     hasCard={paymentMethod !== null}
+                    // The row names the card, so its action needs no noun.
                     label={paymentMethod !== null ? 'Manage' : undefined}
                     testId="billing-manage-payment-method"
                     inline={

@@ -11,7 +11,6 @@ import {
 import { toAppError } from '@canopy/protocol/app-errors';
 import { isProviderSignInLink } from '@canopy/desktop-shared/lib/provider-sign-in-links';
 import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
-import { copilotRefusalOf } from '@/hooks/useCopilotRefusal';
 import { brand } from '@/lib/brand';
 import {
   inlineFailure,
@@ -21,13 +20,18 @@ import { emitPreferencesUpdated } from '@/lib/preferences-events';
 import { openSignInLink } from '@/lib/remote-control/open-sign-in-link';
 import { AuthLoginModal } from './AuthLoginModal';
 
+/**
+ * The desktop's ports for the shared provider rows: its error banner and
+ * failure wording, the preference broadcast after a connection changes, and
+ * the terminal sign-in modal. Links open through the remote-aware opener, so
+ * a desktop controlling another computer opens them on its own browser; a
+ * Cursor link opens only on Cursor's sign-in host.
+ */
 function createDesktopHarnessSetupHost(): HarnessSetupHost {
   return {
     failure: (cause, fallback, mode) => {
       const appError = toAppError(resolveClientAppError(cause));
       if (!appError) return null;
-      const refusal = copilotRefusalOf(cause);
-      if (refusal) return { error: refusal.message, repair: refusal.repair };
       return mode === 'host-leads'
         ? inlineFailureWithMainSentence(appError, fallback)
         : inlineFailure(appError, fallback);
@@ -58,12 +62,15 @@ function createDesktopHarnessSetupHost(): HarnessSetupHost {
       <AuthLoginModal provider={provider} onClose={onClose} />
     ),
     appName: brand.displayName,
-    cliName: brand.cliName,
+    // Settings always describe the computer the window drives as this one.
     wording: THIS_COMPUTER_WORDING,
+    // The platform of the computer the window shows, which in a window that
+    // controls another computer is that computer's.
     computerPlatform: window.platform,
   };
 }
 
+/** Puts the desktop's ports above shared provider rows. */
 export function DesktopHarnessSetupHost({
   children,
 }: {

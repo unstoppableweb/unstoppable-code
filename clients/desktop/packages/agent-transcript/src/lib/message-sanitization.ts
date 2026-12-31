@@ -1,10 +1,10 @@
 import type { PersistedChatBlock, PersistedChatMessage } from '../types';
 import { isTranscriptBlocksReference } from '../transcript-storage';
 
+/** Block variants that visibly represent transcript structure without text. */
 const NON_EMPTY_NON_TEXT_BLOCKS = new Set<PersistedChatBlock['type']>([
   'compaction_info',
   'claude_terminal_sync_warning',
-  'session_restart_info',
   'account_proxy_switch',
   'claude_mods_skipped',
 ]);
@@ -85,6 +85,7 @@ export function sanitizePersistedChatMessages(
   );
 }
 
+/** Apply the same three-row adjacency window without retaining the transcript. */
 export async function* sanitizePersistedChatMessageStream(
   messages: AsyncIterable<PersistedChatMessage>,
   signal?: AbortSignal,

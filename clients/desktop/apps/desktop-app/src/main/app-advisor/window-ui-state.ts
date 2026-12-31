@@ -23,6 +23,12 @@ export function setLatestAppAdvisorWindowUiState(
   latestWindowUiState = state;
 }
 
+/**
+ * CAN-9868: a Bot page that reloads, or closes and is made again, has no
+ * selection until it reports again, so neither main nor the main window's
+ * mirror reads an entry as seen from the old page's report. Its other fields
+ * (the shown Bot, an unsent draft) stay until that report.
+ */
 export function clearLatestAppAdvisorWindowSelection(): AppAdvisorWindowUiState {
   latestWindowUiState = {
     ...latestWindowUiState,

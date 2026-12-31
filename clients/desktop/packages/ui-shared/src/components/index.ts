@@ -1,6 +1,10 @@
 export * from './ActivityDonut';
 export * from './OpenCodeAccountCard';
 export * from './AntigravityAccountCard';
+// Pure display components shared between the desktop renderer and the web
+// portal. Components in this barrel must be callback-driven and free of
+// window.api, Zustand stores, Next router/server actions, Prisma, Electron,
+// and Node-only imports.
 export * from '../primitives/StatusBlocks';
 export * from '../primitives/Stack';
 export * from '../primitives/Surface';
@@ -17,7 +21,6 @@ export * from './ShareAudienceLabel';
 export * from './ShareActionButton';
 export * from './DetailActionBar';
 export * from './EmailRecipientInput';
-export * from './EmailChipsInput';
 export * from './ErrorFallback';
 export * from './AnsiOutput';
 export * from './ansi-line-html';
@@ -86,12 +89,6 @@ export * from '../primitives/Progress';
 export * from './ChartParts';
 export * from './ActivityHeatmapCell';
 export * from './UsageIndicator';
-export {
-  formatUsageLeft,
-  formatUsagePercent,
-  usageRemainingPercent,
-  UsageMeter,
-} from './usage-indicator-meter';
 export * from './UsageAccountRouting';
 export * from './CodexContextWindowControl';
 export * from '../primitives/PageHeader';
@@ -191,7 +188,6 @@ export * from './BranchPickerOptions';
 
 export * from '../primitives/PickerSearch';
 export * from './ComposerSuggestionMenu';
-export * from './PromptStashMenu';
 export * from '../primitives/Popover';
 export * from './PullRequestPickerOption';
 export * from './FloatingChatWindow';
@@ -286,10 +282,12 @@ export * from './HighlightedSegments';
 export * from './Markdown';
 export * from './TranscriptFileLink';
 export { useTranscriptBlockWindow } from './use-transcript-block-window';
-export { selectInlineCodeOnDoubleClick } from './select-inline-code';
 export { MarkdownCodeBlock } from './MarkdownCodeBlock';
 export * from './SkillFilePreview';
 export * from './SkillFileExplorer';
+// CAN-1939 — shared mobile-app promotion. The base64 badge artwork lives in
+// `../assets/store-badges` and is deliberately NOT re-exported here, so hosts
+// that only need the components do not pull ~27KB of data URIs into the barrel.
 export * from './StoreBadgeLink';
 export * from './MobileAppPromo';
 export * from './MobileAppQrPromo';
@@ -300,7 +298,6 @@ export * from '../primitives/composer-notice-order';
 export * from '../primitives/composer-notice-slot';
 export * from './ModelSelectionNotice';
 export * from './UsageLimitNotice';
-export * from './MemoryHoldNotice';
 export * from './StuckAgentNotice';
 export * from './RemoteHostUpdateNotice';
 export * from './CatchingUpNotice';
@@ -326,6 +323,7 @@ export {
   type ToastSwipeGesture,
 } from './toast-swipe';
 export * from '../primitives/InlineMention';
+// Phase 2B — rail row visuals.
 export * from './WorkspaceSectionHeader';
 export * from './WorkspaceIconDisclosureSwap';
 export * from './HiddenItemsRow';
@@ -353,6 +351,7 @@ export * from './AgentStateGlyph';
 export * from './WakeTurnBoundary';
 export * from './WakeParkedNotice';
 export * from './SidebarMoreRow';
+export * from './SidebarRowAge';
 export * from '../primitives/CometSpinner';
 export * from './chat-look';
 export * from './ChatDetailControl';
@@ -380,22 +379,34 @@ export * from './guestModelGate';
 export * from './GuestModelGateContent';
 export * from './ThinkingLevelControl';
 export * from '../icons/ThinkingLevelIcon';
+// Phase 3 (part B) — diff viewer chrome.
 export * from './diff';
+// Phase 4 — chat block render primitives.
 export * from './chat';
+// Composer parity (CAN-1215) — shared presentational toolbar.
 export * from './ChatComposerToolbar';
+// Plan chip beside + (CAN-3792): desktop's dismissible tile, Portal's toggle.
 export * from './composer-plan-chip';
+// Workflow chip beside + while workflow mode is on (CAN-7261).
 export * from './composer-workflow-chip';
 export * from './FoldReveal';
 export * from './AudioWaveform';
 export * from './ChatComposerShell';
 export * from './ComposerTray';
 export * from './ComposerSendButton';
+// Terminal mode (`!` drafts): shell edge, mode label and run button.
 export * from './TerminalComposerMode';
 
+// Mobile composer compaction (CAN-1229) — overflow (⋯) menu for plan/fast/thinking.
 export * from './ChatComposerOverflowMenu';
+// Slash-command surface primitives shared by the rich-editor menu and host
+// menus that render slash rows themselves (e.g. the portal Commands popup).
 export * from './SlashCommandPrimitives';
 export * from './TabContextMenu';
 export * from './ChatMessageContextMenu';
+// Portal Plugins section groundwork — pure plugin-surface parts extracted from
+// the desktop plugins/skills/MCP views (see
+// docs/planning/2026-08-27-portal-plugins-section/design.md).
 export * from './ProgressDots';
 export * from './RunOutcomeStrip';
 export * from './ScheduleLaneMarks';
@@ -411,6 +422,8 @@ export * from './McpServerDetailSections';
 export * from './FrontmatterBlock';
 export * from './MarkdownFrontmatterContent';
 export * from './DescriptionMarkdown';
+// Portal Plugins section PR 5 — shared presentational core of the plugin
+// detail surface (desktop PluginDetailView + web detail route).
 export * from './PluginDetailContent';
 export * from './ProviderSupportIcons';
 export * from './UnifiedTable';
@@ -418,6 +431,8 @@ export * from './UnifiedChoiceList';
 export * from './unified-table-virtualization';
 export * from './external-agents';
 export * from './PluginMemberDetails';
+// Portal Plugins section phase B — portable marketplace install presentation
+// moved from the desktop renderer (which keeps a re-export shim).
 export * from './MarketplacePluginInstall';
 export * from './McpServerLogo';
 export * from './McpConnectionStatusBadge';
@@ -463,6 +478,7 @@ export * from './chat/WatcherFiredTitle';
 export * from './chat/BotSilentTurnNote';
 export * from './chat/BotSilentRunFold';
 export * from './chat/BotContextProjectChip';
+// "Sent by {client}" title row on user messages an external MCP agent sent.
 export * from './chat/AgentSentMarker';
 export * from './AddedPluginsList';
 export * from './PluginSelectionScopeHelp';
@@ -508,7 +524,9 @@ export * from './SelectionActionPill';
 export * from './GitHubRepositoryPicker';
 export * from './LinkTargetChip';
 export * from './ComposerHeroFrame';
-export * from './IssuePreviewCard';
+// GitHubReferencePreviewCard is subpath-only: this barrel is in the web chat's
+// first load, which never mounts GitHub previews (perf:web:bundle budget).
+export * from './LinearIssuePreviewCard';
 export * from './code-graph/CodeGraphSummaryView';
 export * from './WordBoundaryTruncatedText';
 export * from '../primitives/Skeleton';
@@ -638,7 +656,7 @@ export * from './WorktreeControlSurfaces';
 export * from './DesktopSettingsSurfaces';
 export * from './TerminalTabSurfaces';
 export { DiffFileStatusMarker } from './diff/DiffFileTree';
-export { FileTreeEditorRow } from './DiagramNodeSurface';
+export { FileTreeEditorRow, WorkflowNavJobRow } from './DiagramNodeSurface';
 export * from './WorkflowSurfaces';
 export * from './FileDiffSurfaces';
 
@@ -648,15 +666,3 @@ export * from './ProjectlessChatOption';
 export * from './AttachmentItemRow';
 export * from './MediaViewer';
 export * from './onboarding';
-
-export { PR_STATUS_LINES } from './pr-status-glyph';
-export { AlignmentFeedbackContext } from './AlignmentFeedbackContext';
-export {
-  WorkspaceChrome,
-  type WorkspaceLayouts,
-} from './panels/WorkspaceChrome';
-export { WorkspaceLayoutTools } from './panels/WorkspaceLayoutTools';
-export {
-  WorkspacePanelToggles,
-  type WorkspacePanelOptions,
-} from './WorkspacePanelToggles';

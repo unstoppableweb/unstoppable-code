@@ -18,6 +18,7 @@ import type {
 } from './advisor-records-actions';
 import { addLedgerEntryAsChat, searchLedgerEntriesAsChat } from '../ipc/ledger';
 
+/** `core.initiatedWork.watcher.delete`'s per-watcher outcomes, inside its report. */
 const DeleteReportSchema = z.object({
   results: z.array(
     z.object({
@@ -43,6 +44,7 @@ function deleteOutcome(
     : undefined;
 }
 
+/** The watcher service calls these actions make. */
 interface WatcherService {
   list(): Promise<AppAdvisorWatcherSummary[]>;
   deleteWatcher(
@@ -51,6 +53,7 @@ interface WatcherService {
   ): Promise<boolean>;
 }
 
+/** This chat's AskUserQuestion, with each answer's provenance. */
 export type RequestUserAnswers = (
   questions: Array<{
     question: string;
@@ -62,8 +65,14 @@ export type RequestUserAnswers = (
   Array<{ selectedOptions: string[]; answeredBy?: 'person' | 'agent' }>
 >;
 
+/**
+ * The main owners App Advisor's Feed, watcher and archive actions use
+ * (CAN-6007): the Ledger as the advisor chat, the watcher service, and the
+ * `core.archive.*` operations as the advisor chat with one grant per call.
+ */
 export function mainAdvisorRecordsActionHost(options: {
   destination: AppAdvisorWatcherDestination;
+  /** This tool call's key, shared by its retries. */
   callKey: string;
   requestUserAnswers: RequestUserAnswers;
 }): AdvisorRecordsActionHost {
@@ -115,6 +124,7 @@ export function mainAdvisorRecordsActionHost(options: {
       });
       if (result.isError)
         return { ok: false, reason: 'failed', message: result.text };
+      // The delete reports each watcher's outcome inside a successful reply.
       switch (deleteOutcome(result.text, watcherId)) {
         case 'deleted':
           return { ok: true };
@@ -122,8 +132,7 @@ export function mainAdvisorRecordsActionHost(options: {
           return {
             ok: false,
             reason: 'busy',
-            message:
-              'The watcher is firing or could not be checked right now. Try again shortly.',
+            message: 'The watcher is firing right now. Try again shortly.',
           };
         case 'not_found':
           return {
@@ -153,9 +162,12 @@ export function mainAdvisorRecordsActionHost(options: {
           },
         ]);
       } catch (error) {
+        // A dismissal declines; any failure to ask someone fails closed.
         return isAskUserDismissal(error) ? 'declined' : 'no_person';
       }
       const answer = answers[0];
+      // Only a person's answer confirms; an agent's or one of unknown origin
+      // never does.
       if (answer?.answeredBy !== 'person') return 'no_person';
       return answer.selectedOptions.includes(labels.confirm)
         ? 'confirmed'
@@ -167,6 +179,8 @@ export function mainAdvisorRecordsActionHost(options: {
         { workspaceId },
         { caller: caller(ARCHIVE_GRANTS.read) },
       ),
+    // CAN-9908: main's own read, so it takes the daemon route a window's
+    // read takes; the in-process read keeps the caller's grant checks.
     readArchivedChat: (workspaceId, archiveId, chatId, limit) =>
       readArchivedChatForMain({ workspaceId, archiveId, chatId, limit }, () =>
         getActiveDesktopRuntime().query(
@@ -195,6 +209,8 @@ export function mainAdvisorRecordsActionHost(options: {
         import('../canopy-runtime/workspace-lifecycle-dispatch'),
         import('../lib/archived-container-restore'),
       ]);
+      // The window's Restore: core.archive.container.restore over the same
+      // owner, as the advisor chat with only core.archive.write.
       return projectedWorkspaceLifecycleCommands({
         dispatcher: getActiveDesktopRuntime(),
         caller: caller(ARCHIVE_GRANTS.write),

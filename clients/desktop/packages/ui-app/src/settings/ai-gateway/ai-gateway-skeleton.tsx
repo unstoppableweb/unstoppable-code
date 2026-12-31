@@ -13,6 +13,18 @@ import {
 import { SettingsLink } from '../host/settings-host';
 import { organizationSettingsSubtabHref } from '../navigation/organization-nav-items';
 
+/**
+ * Loading states for the organization's AI gateway page, and its Policies
+ * row for the loaded card and its loading state alike. Light so the
+ * organization Settings route skeleton can draw them before the page's
+ * sections load.
+ */
+
+/**
+ * The AI gateway page while its configuration loads. A spinner, not a
+ * skeleton: the page is the setup flow or the configured editor, two
+ * different shapes, and nothing loaded before the configuration says which.
+ */
 export function OrganizationAiGatewayLoading(): JSX.Element {
   return <CenteredLoadingSpinner />;
 }
@@ -22,12 +34,19 @@ const AI_GATEWAY_REQUIREMENT_LABEL =
 
 interface AiGatewayRequirementSwitchProps {
   readonly checked: boolean;
+  /** Set while the policy has not been read yet. */
   readonly busy: boolean;
   readonly disabled: boolean;
   readonly onChange: (next: boolean) => void;
   readonly dataTestId?: string;
 }
 
+/**
+ * Policies' gateway row: whether members may use only the organization's
+ * gateway, with a link to the AI gateway page. The loaded card draws it at
+ * once with a busy switch while the policy loads, so the route skeleton
+ * draws the same.
+ */
 export function AiGatewayRequirementCard({
   organizationId,
   banner,
@@ -35,6 +54,7 @@ export function AiGatewayRequirementCard({
   toggle,
 }: {
   readonly organizationId: string;
+  /** An error banner above the row. */
   readonly banner?: ReactNode;
   readonly testId?: string;
   readonly toggle: AiGatewayRequirementSwitchProps;
@@ -68,6 +88,7 @@ export function AiGatewayRequirementCard({
 
 const noop = (): void => undefined;
 
+/** The Policies gateway row before the page loads: busy until it reads. */
 export function AiGatewayRequirementCardSkeleton({
   organizationId,
 }: {

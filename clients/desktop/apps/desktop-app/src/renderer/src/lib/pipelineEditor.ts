@@ -25,8 +25,14 @@ import {
 
 const IDENTIFIER_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 
+// Model alias ids are referenced by `with.model` and are more permissive than
+// job/step identifiers (leading digits and hyphens are allowed, mirroring the
+// plugin-collection id shape).
 const MODEL_ALIAS_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
+// Steps whose `with.model` selects a model at run time. Kept in sync with the
+// executor's `MODEL_AWARE_AGENT_ACTIONS`; the shared normalizer has no model
+// registry, so the "did you mean a deleted alias?" lint lives here instead.
 const MODEL_AWARE_STEP_USES = new Set([
   'builtin/agent-prompt',
   'builtin/agent-resume',
@@ -55,10 +61,18 @@ function isValidMaxIterationsValue(value: unknown): boolean {
   return isExpressionTemplate(trimmed);
 }
 
+/**
+ * Check whether a string is a valid pipeline identifier
+ * (job ID, step ID, etc.) per the executor's naming rule.
+ */
 export function isValidPipelineIdentifier(value: string): boolean {
   return IDENTIFIER_RE.test(value);
 }
 
+/**
+ * Generate a unique job ID like `job_1`, `job_2`, etc.
+ * that does not collide with any existing job IDs.
+ */
 export function createJobId(existingJobIds: string[]): string {
   let counter: number = 1;
   const existing: Set<string> = new Set(existingJobIds);
@@ -70,6 +84,10 @@ export function createJobId(existingJobIds: string[]): string {
   return candidate;
 }
 
+/**
+ * Generate a unique step ID like `step_1`, `step_2`, etc.
+ * that does not collide with any existing step IDs.
+ */
 export function createStepId(existingStepIds: string[]): string {
   let counter: number = 1;
   const existing: Set<string> = new Set(existingStepIds);
@@ -81,15 +99,22 @@ export function createStepId(existingStepIds: string[]): string {
   return candidate;
 }
 
+/**
+ * Return a new Pipeline with a job key renamed from `oldJobId` to `newJobId`.
+ * Preserves insertion order of jobs in the record, and updates all `needs`
+ * references across the entire pipeline.
+ */
 export function renameJobId(
   pipeline: Pipeline,
   oldJobId: string,
   newJobId: string,
 ): Pipeline {
+  // Guard: if newJobId already exists and isn't the key being renamed, bail out
   if (newJobId !== oldJobId && newJobId in pipeline.jobs) {
     return pipeline;
   }
 
+  // Rebuild the jobs record, preserving insertion order
   const newJobs: Record<string, Pipeline['jobs'][string]> = {};
 
   for (const key of Object.keys(pipeline.jobs)) {
@@ -98,6 +123,7 @@ export function renameJobId(
     newJobs[targetKey] = job;
   }
 
+  // Update all `needs` references in every job
   for (const key of Object.keys(newJobs)) {
     const job = newJobs[key];
     if (job.needs === undefined) continue;
@@ -107,6 +133,7 @@ export function renameJobId(
         newJobs[key] = { ...job, needs: newJobId };
       }
     } else if (Array.isArray(job.needs)) {
+      // Anything else is left for draft validation to report.
       const updated: string[] = job.needs.map((dep: string): string =>
         dep === oldJobId ? newJobId : dep,
       );
@@ -148,6 +175,12 @@ export function isPipelineSelectionValid(
   return selection.stepIndex >= 0 && selection.stepIndex < job.steps.length;
 }
 
+/**
+ * `assets` / `local_state` shape errors, plus `${{ assets.<id> }}` reads of
+ * ids the pipeline does not declare. A pipeline that declares no assets may
+ * still read its parent's (child runs inherit the root run's `assets`), so
+ * there an unknown id is a warning rather than an error.
+ */
 function getAssetValidation(pipeline: Pipeline): ValidationIssue[] {
   const issues: ValidationIssue[] = validatePipelineAssetDeclarations(
     pipeline,
@@ -173,9 +206,16 @@ function getAssetValidation(pipeline: Pipeline): ValidationIssue[] {
   return issues;
 }
 
+/**
+ * Return structured validation issues for a draft pipeline.
+ */
 export function getDraftValidation(pipeline: Pipeline): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
 
+  // Pipeline-level execution scope: defer to the shared normalizer so the
+  // editor surfaces the same "scope ... is not supported" / duplicate-scope
+  // errors the backend would raise at run time. A missing scope is valid
+  // (defaults to `directory`), so this only flags explicitly-invalid values.
   try {
     normalizePipelineScopes(pipeline.scope, 'Workflow');
   } catch (err: unknown) {
@@ -187,6 +227,10 @@ export function getDraftValidation(pipeline: Pipeline): ValidationIssue[] {
     });
   }
 
+  // Model aliases (pipeline-level). Alias id errors block save; an inline
+  // default with an empty base model / an Agent default with an empty agent id
+  // is invalid YAML. An OMITTED `defaults` is valid — it marks a required
+  // configuration slot for dispatch/automation, so it is never flagged here.
   const modelAliases = pipeline.model_aliases ?? [];
   const aliasIds: Set<string> = new Set();
   const seenAliasIds: Set<string> = new Set();
@@ -281,6 +325,7 @@ export function getDraftValidation(pipeline: Pipeline): ValidationIssue[] {
       });
     }
 
+    // Invalid job ID
     if (!isValidPipelineIdentifier(jobId)) {
       issues.push({
         type: 'error',
@@ -289,6 +334,7 @@ export function getDraftValidation(pipeline: Pipeline): ValidationIssue[] {
       });
     }
 
+    // Unknown job dependencies
     const needs: string[] = normalizeNeeds(job.needs);
     for (const dep of needs) {
       if (!jobIdSet.has(dep)) {
@@ -321,12 +367,14 @@ export function getDraftValidation(pipeline: Pipeline): ValidationIssue[] {
       });
     }
 
+    // Step-level validation
     const stepIdsInJob: Set<string> = new Set();
 
     for (let i = 0; i < job.steps.length; i++) {
       const step = job.steps[i];
       const stepPath: string = `${jobPath}.steps[${i}]`;
 
+      // Invalid step ID
       if (step.id !== undefined && !isValidPipelineIdentifier(step.id)) {
         issues.push({
           type: 'error',
@@ -335,6 +383,7 @@ export function getDraftValidation(pipeline: Pipeline): ValidationIssue[] {
         });
       }
 
+      // Duplicate step ID within the job
       if (step.id !== undefined) {
         if (stepIdsInJob.has(step.id)) {
           issues.push({
@@ -346,6 +395,7 @@ export function getDraftValidation(pipeline: Pipeline): ValidationIssue[] {
         stepIdsInJob.add(step.id);
       }
 
+      // Steps with both `run` and `uses`
       if (step.run !== undefined && step.uses !== undefined) {
         issues.push({
           type: 'error',
@@ -354,6 +404,7 @@ export function getDraftValidation(pipeline: Pipeline): ValidationIssue[] {
         });
       }
 
+      // Steps with neither `run` nor `uses`
       if (step.run === undefined && step.uses === undefined) {
         issues.push({
           type: 'warning',
@@ -385,6 +436,7 @@ export function getDraftValidation(pipeline: Pipeline): ValidationIssue[] {
         });
       }
 
+      // Absolute working_directory
       if (
         step.working_directory !== undefined &&
         step.working_directory.startsWith('/')
@@ -396,6 +448,10 @@ export function getDraftValidation(pipeline: Pipeline): ValidationIssue[] {
         });
       }
 
+      // Model-alias reference lint (warning): a model-aware step whose static
+      // `with.model` matches no defined alias id, no known base model, and is
+      // not an `agent_model_*` id likely references a deleted alias. Kept a
+      // warning because provider model strings are open-ended.
       if (step.uses !== undefined && MODEL_AWARE_STEP_USES.has(step.uses)) {
         const modelValue = step.with?.model;
         const trimmedModel =
@@ -418,6 +474,11 @@ export function getDraftValidation(pipeline: Pipeline): ValidationIssue[] {
         }
       }
 
+      // run-pipeline `target`: validate scope + worktree/directory shape via
+      // the shared normalizer. This rejects camelCase fields (e.g.
+      // `workspaceId`), unknown scopes, and missing required worktree fields
+      // with the same messages the backend uses. A missing `target` is valid
+      // (defaults to `inherit`), so this only flags malformed declarations.
       if (step.target !== undefined) {
         try {
           normalizePipelineRunTarget(
@@ -438,6 +499,7 @@ export function getDraftValidation(pipeline: Pipeline): ValidationIssue[] {
     }
   }
 
+  // Cyclic job graphs
   try {
     getJobOrder(pipeline);
   } catch (err: unknown) {
@@ -458,6 +520,10 @@ export interface SafeJobOrderResult {
   error?: string;
 }
 
+/**
+ * Try to compute the topological job order. If it fails (cycle or missing
+ * dependency), fall back to `Object.keys` order and include the error.
+ */
 export function getSafeJobOrder(pipeline: Pipeline): SafeJobOrderResult {
   if (!pipeline.jobs) return { order: [] };
   try {

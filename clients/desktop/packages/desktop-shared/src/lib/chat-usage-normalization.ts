@@ -8,6 +8,7 @@ import {
   type ChatTabUsage,
 } from '../types';
 
+/** A managed OpenCode choice uses its route capacity, independently of the model source. */
 function effectiveContextWindow(
   model: ChatModel,
   aiCreditsRouted: boolean,
@@ -47,6 +48,11 @@ export function normalizePersistedUsage(
   };
 }
 
+/**
+ * The window a new or re-modelled tab starts with. A Codex model has only its
+ * listed window, which stands in until Codex reports its effective one (95% of
+ * it); persisted usage is never normalized to it.
+ */
 function startingContextWindow(
   model: ChatModel,
   aiCreditsRouted: boolean,
@@ -62,6 +68,16 @@ function startingContextWindow(
   return configured ?? getListedModelContextWindow(model);
 }
 
+/**
+ * A fresh `ChatTabUsage` for a chat whose provider session has not produced a
+ * turn yet: every counter at zero, sized to the model's configured context
+ * window so the composer meter stays alive instead of going dead until the
+ * first result event (CAN-2799).
+ *
+ * `undefined` when the model is unknown or has no configured context window:
+ * a synthetic window of 0 would render as a broken meter, and the indicator
+ * already handles a missing usage.
+ */
 export function createSeededTabUsage(
   model: ChatModel | undefined,
   aiCreditsRouted = false,
@@ -94,6 +110,15 @@ export function createSeededTabUsage(
   };
 }
 
+/**
+ * The tab usage after an in-place model change. Token counts and cost are the
+ * chat's own running total and carry unchanged; only the context window (and
+ * the model the popover names) follow the new model, so the percentage is
+ * right in the interim before the next result event. A model with no
+ * configured window gets none (0) rather than the previous model's: the meter
+ * hides until the provider reports the real window. A tab with no usage yet
+ * is seeded like a fresh session.
+ */
 export function resolveTabUsageForModel(
   usage: ChatTabUsage | undefined,
   model: ChatModel,

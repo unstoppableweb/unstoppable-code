@@ -18,6 +18,7 @@ export function isShutdownSignal(signal: AbortSignal): boolean {
   return signal.aborted && signal.reason === APP_SHUTDOWN;
 }
 
+/** Read the drained subprocess log without loading an entire transcript into memory. */
 export async function readShutdownAgentMetadata(
   logFile: string,
   step: NormalizedStep,
@@ -73,6 +74,7 @@ export async function readShutdownAgentMetadata(
   };
 }
 
+/** Convert only shutdown-interrupted work, retaining completed work and existing blockers. */
 export function pauseInterruptedExecution(
   state: ExecutionState,
   interruptedJobIds: ReadonlySet<string>,
@@ -135,5 +137,7 @@ export function pauseInterruptedExecution(
   }
   state.status = 'paused';
   state.completed_at = undefined;
+  // A run interrupted by shutdown or a crash sits paused until the user
+  // resumes it — often across restarts. That wait is not run time.
   beginExecutionPause(state);
 }

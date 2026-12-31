@@ -2,6 +2,7 @@ import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
+/** Read from each root only, in this order; never from subdirectories. */
 export const ANTIGRAVITY_INSTRUCTION_FILES = [
   'AGENTS.md',
   'GEMINI.md',
@@ -9,7 +10,9 @@ export const ANTIGRAVITY_INSTRUCTION_FILES = [
 export const MAX_INSTRUCTION_FILE_BYTES = 64 * 1024;
 
 export interface AntigravityRepositoryInstructions {
+  /** The prompt block, or undefined when no root had a readable file. */
   block: string | undefined;
+  /** One line per skipped or truncated file, safe to show the user. */
   notices: string[];
 }
 
@@ -19,6 +22,7 @@ type InstructionRead =
   | { kind: 'read'; content: string; truncated: boolean };
 
 function errorCode(error: unknown): unknown {
+  // Not `instanceof Error`: fs errors may come from another realm.
   return typeof error === 'object' && error !== null && 'code' in error
     ? error.code
     : undefined;
@@ -52,6 +56,8 @@ async function readInstructionFile(
   const buffer = Buffer.alloc(Math.min(size, MAX_INSTRUCTION_FILE_BYTES));
   let filled = 0;
   try {
+    // O_NOFOLLOW where the platform has it: a file swapped for a symlink
+    // after the lstat is refused rather than followed.
     const handle = await open(
       path,
       constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
@@ -80,6 +86,7 @@ async function readInstructionFile(
       };
     return { kind: 'skipped', notice: `${label} could not be read.` };
   }
+  // Streaming decode holds back a multi-byte character cut by the cap.
   const content = new TextDecoder().decode(buffer.subarray(0, filled), {
     stream: true,
   });
@@ -90,6 +97,11 @@ async function readInstructionFile(
   };
 }
 
+/**
+ * Names the session's workspace roots, in the given order, the first being its
+ * working directory. The Canopy agent omits Google's default prompt sections,
+ * so this block is how the model learns where its files are.
+ */
 export function antigravityWorkspaceRootsBlock(
   roots: readonly string[],
 ): string {
@@ -99,6 +111,11 @@ export function antigravityWorkspaceRootsBlock(
   ].join('\n');
 }
 
+/**
+ * Reads AGENTS.md then GEMINI.md from each root, the first root being the
+ * session's working directory. Symlinks are refused and each file is capped,
+ * so nothing outside a root and nothing unbounded reaches the prompt.
+ */
 export async function readAntigravityRepositoryInstructions(
   roots: readonly string[],
   signal: AbortSignal,

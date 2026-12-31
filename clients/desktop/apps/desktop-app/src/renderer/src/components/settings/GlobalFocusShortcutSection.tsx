@@ -26,17 +26,11 @@ import {
   SettingsShortcutRow,
 } from '@canopy/ui-shared/components';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
-import { getLabsFeatureEnabled } from '@/stores/labsExperimentsStore';
-import { PROMPT_STASH_EXPERIMENT_ID } from '@canopy/desktop-shared/lib/labs-experiments';
 import {
   findInAppShortcutConflict,
   GLOBAL_FOCUS_SHORTCUT_SETTINGS_TARGET,
   rendererShortcutPlatform,
 } from '@/lib/globalFocusShortcut';
-import {
-  currentPromptStashShortcut,
-  isSameChord,
-} from '@/lib/promptStashShortcut';
 import {
   formatGlobalFocusShortcutForDisplay,
   useGlobalFocusShortcutStatus,
@@ -54,11 +48,14 @@ const LABEL = 'Open the app from anywhere';
 const DESCRIPTION = 'Works while you are in any other app.';
 
 interface RecorderState {
+  /** Canonical accelerator captured so far; null before the first press. */
   accelerator: string | null;
+  /** Why the captured chord cannot be saved; null when it can. */
   problem: string | null;
 }
 
 function modifierHint(platform: ShortcutPlatform): string {
+  // ⌥ alone is the macOS special-character layer, so it is not offered there.
   return platform === 'darwin' ? '⌘' : 'Ctrl or Alt';
 }
 
@@ -78,26 +75,17 @@ function problemFor(
   }
 }
 
-function promptStashConflict(
-  accelerator: string,
-  platform: ShortcutPlatform,
-): string | null {
-  const stash = getLabsFeatureEnabled(PROMPT_STASH_EXPERIMENT_ID)
-    ? currentPromptStashShortcut()
-    : null;
-  return stash !== null && isSameChord(accelerator, stash, platform)
-    ? 'Already used by Stash or restore draft'
-    : null;
-}
-
+/**
+ * Validation the recorder runs on every press: the shared OS rules plus the
+ * in-app conflict check, which only the renderer can do (the command table
+ * lives here).
+ */
 function validateRecorded(
   accelerator: string,
   platform: ShortcutPlatform,
 ): string | null {
   const validation = validateGlobalShortcut(accelerator, platform);
   if (!validation.ok) return problemFor(validation.reason, platform);
-  const stashConflict = promptStashConflict(validation.accelerator, platform);
-  if (stashConflict !== null) return stashConflict;
   const conflict = findInAppShortcutConflict(
     formatAcceleratorForDisplay(validation.accelerator, platform),
     platform,
@@ -106,6 +94,10 @@ function validateRecorded(
   return `Already used by ${conflict.title}`;
 }
 
+/**
+ * The row's subtitle: what the shortcut does while it works, and why it
+ * doesn't when the system refused the chord.
+ */
 function statusText(
   status: GlobalFocusShortcutStatus | null,
   chord: string,
@@ -127,6 +119,15 @@ function statusText(
   }
 }
 
+/**
+ * Keyboard shortcuts → System-wide → "Open the app from anywhere"
+ * (CAN-1963): one row. Click it and press the keys; recording a chord turns
+ * the shortcut on, and Turn off clears it. While it is off the row says
+ * "Not set" (the last chord stays saved for when it comes back). The main
+ * process owns registration; every change goes through
+ * `window.api.globalFocusShortcut.update`, which registers with the OS before
+ * saving and keeps the previous chord when the new one is refused.
+ */
 export function GlobalFocusShortcutSection(): JSX.Element {
   return (
     <SettingsSection title="System-wide">
@@ -170,6 +171,9 @@ function GlobalFocusShortcutRow(): JSX.Element {
       try {
         response = await useGlobalFocusShortcutStore.getState().update(request);
       } catch {
+        // Main restored the OS registration before rethrowing a failed
+        // preference write; the user still needs to hear that nothing was
+        // saved, not watch the row snap back in silence.
         setSaveError("Couldn't save the shortcut. Try again.");
         return false;
       }
@@ -191,6 +195,8 @@ function GlobalFocusShortcutRow(): JSX.Element {
     setSaveError(null);
   }, []);
 
+  // A chord that passes the checks is saved at once and turns the shortcut
+  // on; one the system refuses keeps the recorder open with the reason.
   const saveRecorded = useCallback(
     (accelerator: string): void => {
       void update({ accelerator, enabled: true }).then((ok) => {
@@ -204,6 +210,8 @@ function GlobalFocusShortcutRow(): JSX.Element {
     (event: ReactKeyboardEvent<HTMLInputElement>): void => {
       const bare =
         !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
+      // Tab and Shift+Tab are focus movement, never a chord: let them reach
+      // the buttons beside the recorder instead of trapping keyboard users.
       if (
         event.code === 'Tab' &&
         !event.metaKey &&
@@ -235,21 +243,13 @@ function GlobalFocusShortcutRow(): JSX.Element {
   }, [update]);
 
   const handleReset = useCallback((): void => {
-    const conflict = promptStashConflict(
-      GLOBAL_FOCUS_SHORTCUT_DEFAULT_ACCELERATOR,
-      platform,
-    );
-    if (conflict !== null) {
-      setSaveError(`Couldn't reset the shortcut. ${conflict}.`);
-      return;
-    }
     void update({
       accelerator: GLOBAL_FOCUS_SHORTCUT_DEFAULT_ACCELERATOR,
       enabled: true,
     }).then((ok) => {
       if (ok) setRecorder(null);
     });
-  }, [platform, update]);
+  }, [update]);
 
   const description = hydrated ? (
     <span data-testid="global-focus-shortcut-status" aria-live="polite">
@@ -259,6 +259,8 @@ function GlobalFocusShortcutRow(): JSX.Element {
     <SettingsDescriptionLoading />
   );
 
+  // Every save starts from the recorder, and a failed one keeps it open with
+  // its error, so the resting row has none to show.
   if (recorder === null) {
     return (
       <SettingsShortcutRow
@@ -300,6 +302,8 @@ function GlobalFocusShortcutRow(): JSX.Element {
         )
       }
     >
+      {/* The recorder takes the line under the label: the field that hears
+          the keys, the chord it heard, and the ways out. */}
       <div
         className="flex items-center gap-2"
         data-testid="global-focus-shortcut-recorder-panel"

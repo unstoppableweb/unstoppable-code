@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { KeyedOutcomes } from '@canopy/core-runtime/node/operations/keyed-outcomes';
 import {
   CORE_CHAT_VISUAL_STAGE_INSTRUCTION_DEFINITIONS,
@@ -7,36 +6,27 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import {
   CanopyOperationError,
-  canopyInvalidArgumentError,
   defineRuntimeModule,
   type RuntimeModule,
 } from '@canopy/core-runtime';
 import { PrimaryChatProtectedError } from '@canopy/core-runtime/node/chat/host/messaging/primary-chat-protected-error';
-import { markerRevisionOf } from '@canopy/core-runtime/node/chat/state/services/chat-markers';
+import {
+  markerRevisionOf,
+  raiseMarker,
+} from '@canopy/core-runtime/node/chat/state/services/chat-markers';
 import { projectChatFork } from '@canopy/core-runtime/node/chat/state/lib/chat-fork-projection';
 import {
-  CHAT_CHANGE_NOT_SAVED_REASON,
-  CHAT_CONTINUATION_STALE_REASON,
-  CHAT_COMMAND_KEY_REUSED_REASON,
-  CHAT_REPOSITORY_REJECTION_REASONS,
   CHAT_SET_MODEL_REJECTION_REASONS,
   ChatSetModelRejectedError,
   assertChatSetModelGuards,
   hasChatPersistentEffort,
   isTerminalBackedChatInterfaceMode,
-  projectChatContinuation,
-  pickChatProviderWithoutModel,
   reduceChatSetModelTab,
   type ChatSetModelNoticeInput,
   type ModelHarness,
 } from '@canopy/core-runtime/node/chat/state/lib/chat-set-model-reducer';
-import { sessionRestartInfoMessage } from '@canopy/core-runtime/node/chat/state/services/session-restart-info-message';
 import { ChatStateRevisionConflictError } from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
-import {
-  withChatArchiveEffects,
-  type ChatArchiveCommandAdapter,
-} from '@canopy/core-runtime/node/chat/archive-effects';
-import { REMOTE_PLAN_APPROVAL_REFUSAL } from '@canopy/core-runtime/node/chat/host/remote/settings-rules';
+import { withChatArchiveEffects } from '@canopy/core-runtime/node/chat/archive-effects';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 import { validateChatScopeIds } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
 import { isValidId, validateId } from '@canopy/core-runtime/node/identifiers';
@@ -44,18 +34,12 @@ import {
   evaluateStorageWrite,
   type StorageOwnershipRow,
 } from '@canopy/core-runtime/storage';
-import {
-  normalizeAgentModelConfig,
-  type AgentModelConfig,
-} from '@canopy/protocol/agent-model-config';
-import type { AgentProviderType } from '@canopy/protocol/agent-providers';
+import { normalizeAgentModelConfig } from '@canopy/protocol/agent-model-config';
 import { isApprovalMode } from '@canopy/protocol/approval-policy';
 import {
   CORE_INSTRUCTION_DEFINITIONS,
   CoreChatArchiveParamsSchema,
   CoreChatDeleteParamsSchema,
-  daemonChatCreateCredits,
-  daemonChatReplacement,
   type CanopyCallerDescriptor,
   type CanopyInstructionParams,
   type CanopyInstructionResult,
@@ -73,12 +57,8 @@ import {
 import {
   canonicalizeAgentModelConfig,
   codexSpeedFastMode,
-  isCodexSpeed,
-  withCodexSpeed,
 } from '@canopy/protocol/codex-speed';
 import { stableStringify } from '@canopy/protocol/plans';
-import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
-import { desktopSharedPluginSelectionsNormalizer } from './canopy-json-source';
 import {
   isChatThinkingLevel,
   isThinkingLevel,
@@ -86,105 +66,39 @@ import {
 import {
   archiveActionIds,
   archiveRevokesSecrets,
-  closedChatTargets,
-  closeOwnerUpdateRequired,
+  commitCloseTab,
+  commitCloseTabs,
   commitRestoreArchive,
   createDaemonChatArchiveEffects,
   DAEMON_CHAT_ARCHIVE_REASONS,
-  prepareChatClose,
-  REASON_CLOSE_BACKGROUND_WORK,
+  unservedArchiveFields,
   type ArchiveCommitContext,
   type DaemonChatArchivePorts,
 } from './chat-host-archive';
-import { endDaemonChatCodexBackgroundWork } from './chat-codex-background-work';
 import {
-  continuationPluginsUnnamed,
   CoworkAddressUnavailableError,
-  readHarnessSwitch,
+  projectChatAddress,
+  readCoworkWorkspaceId,
   unservedForkFields,
-  type HarnessSwitch,
 } from './chat-host-fork';
 import {
-  botCreateRefusal,
-  botEntryRefusal,
-  botFileTabRefusal,
-  continuationBusyReason,
-  newChatInheritsPluginDefaults,
-  primaryHandoffRefusal,
-  primaryTabCheck,
-  readOnlyArchiveReason,
-  retiredScopeReason,
-  scopeChatAddress,
-  scopeDiscardsUsedChats,
-  surfaceServesLifecycle,
-  withTerminalSyncWarning,
-} from './chat-host-lifecycle-scopes';
-import {
-  assertBotModeRowCaller,
-  botModeRowMutations,
-} from './chat-host-bot-mode-row';
-import {
-  assertLostBotTriggerCaller,
-  lostBotTriggerMutations,
-} from './chat-host-lost-bot-trigger';
-import {
-  decideRemoteSettings,
-  remotePlanLinkOf,
-  remotePlanStartOf,
-  PersistentEffortWaitsError,
-  withoutRemoteCaller,
-  type DaemonChatPlanInstructionPort,
-  type RemotePlanLink,
-} from './chat-host-lifecycle-remote';
-import {
-  approvesPlanRequest,
-  autoArchiveOwnerMutations,
-  changesPersistentBasis,
-  daemonChatTrackedPlans,
-  settingsAnswerStale,
-  withSavedPlanRevision,
-  type ApprovedPlan,
-} from './chat-host-lifecycle-settings';
-import {
-  appendInstructionMutations,
   DAEMON_CHAT_PATCH_GUARD_REASONS,
-  initialTitleMutations,
-  pluginSessionChanged,
-  REASON_INITIAL_TITLE_CLOSED,
-  REASON_PLUGIN_SESSION_CHANGED,
   invalidPatchReason,
   mainOwnedPatchReason,
   patchMutation,
   rejectPlanDeliveryMutations,
   unservedPatchFields,
-  type PatchTabSettingsAction,
 } from './chat-host-lifecycle-updates';
 import {
   assertDerivedChatStorageConfined,
   translateChatReadError,
 } from './chat-host-reads';
-import {
-  daemonToArchivedChatSummary,
-  guardDaemonChatBotStorage,
-} from './chat-host-ports';
+import { daemonToArchivedChatSummary } from './chat-host-ports';
 import {
   type DaemonChatCommandFingerprints,
   wrapChatModuleWithSharedCommandFingerprints,
 } from './chat-host-queue';
-import type { DaemonChatPlanApprovals } from './chat-plan-approvals';
-import {
-  closedPlanReviewOf,
-  implementationBlocked,
-  REASON_PLAN_TARGET_BUSY,
-  REASON_SAVED_PLAN_CHANGED,
-  reopenedPlanReview,
-  type ClosedPlanReview,
-} from './chat-plan-review';
-import {
-  DaemonRepositoryPortRefusalError,
-  getProviderForModel,
-} from './chat-repository-port';
-import { daemonModelPin } from './preference-model-facts';
+import { getProviderForModel } from './chat-repository-port';
 import {
   resolveConfinedChatFile,
   type DaemonChatFileRoots,
@@ -194,36 +108,68 @@ import {
   type DaemonChatLiveSessions,
 } from './chat-host-sessions';
 import type { DaemonChatModelChangeHooks } from './chat-host-model-change-hooks';
-import {
-  commitPairedCreate,
-  pairedContinuationCheck,
-  pairedFileTabCheck,
-  pairedRestoreCheck,
-  summarizedTextIsCurrent,
-  type DaemonPairedCreateHooks,
-} from './chat-host-paired-create';
-import {
-  assertPairedSettingsCaller,
-  pairedMarkChatId,
-  DAEMON_CHAT_PAIRED_SETTINGS_REASONS,
-  PairedSettingsRefusal,
-  pairedPublishCheck,
-  pairedSettingsGuardIdOf,
-  pairedSettingsPublishCheck,
-  type DaemonPairedSettingsCheck,
-} from './chat-host-paired-settings';
-import {
-  assertWorkflowScopeOpen,
-  runWorkflowScopeHostWork,
-  sealedStorageRefusal,
-  workflowScopeKind,
-} from './chat-host-workflow-scopes';
+import { normalizeChatTabPluginSelections } from '@canopy/core-runtime/node/preferences/domain';
 import {
   CORE_CHAT_DAEMON_SEED_FIELDS,
   CoreChatSourceBannerSeedSchema,
   isCoreChatDaemonSeedTranscript,
 } from '@canopy/protocol/canopy-core';
 
+/**
+ * The chat lifecycle writes (CAN-9199 S20) on the daemon chat host:
+ * `core.chat.create` and `core.chat.update`, over the host's
+ * `ChatStateV2Repository`, for the actions whose whole effect is a chat
+ * state commit.
+ *
+ * - Ownership: every call first asks the compiled rows whether the daemon
+ *   writes the chat storage namespaces. While the rows keep Electron main the
+ *   writer, every call refuses `capability_unavailable` with
+ *   `details.reason: 'ownership'` before any I/O.
+ * - Actions: only the served actions run. The rest refuse
+ *   `capability_unavailable` with `details.reason: 'action_unserved'`.
+ *   CAN-9199 S28 serves the settings patch's pure fields, the approval mode
+ *   commit and the terminal plan delivery refusal
+ *   (`chat-host-lifecycle-updates.ts`). Credits routing (the account's
+ *   billing) and the cloud create fields refuse `details.reason: 'unserved'`
+ *   and name the fields, as the desktop core refuses the web core's fields.
+ * - CAN-9199 B2-B: `chat.create_file_tab` (an empty tab, or a `fileRef`
+ *   confined to its root in the scope's file-root catalog,
+ *   `chat-host-file-roots.ts`), a create's plain seed (a title and an empty
+ *   transcript; a secret-bearing seed refuses, CAN-9055) and its plugin
+ *   selections, and `chat.set_model` and the live side of settings and
+ *   approval changes through `DaemonChatLiveSessions` (CAN-9909 8-C C/D).
+ *   Without that port a model change or a plugin selection change refuses
+ *   `execution_uncomposed` before any write.
+ * - Scopes: workflow assistant scopes refuse `permission_denied`; a create
+ *   in a Bot, plan-explore or code-review project refuses, as those surfaces
+ *   admit chats through Electron main. Every scope then passes the chat
+ *   reads' confinement (CAN-9199 S11b) before the repository runs.
+ * - Outcomes follow the desktop core: one command id has one outcome (the
+ *   repository's receipt), a stale expected revision answers `conflict`, a
+ *   missing chat answers `not_found`. A repository failure answers
+ *   `rejected` with a fixed reason, never a host message.
+ *
+ * `core.chat.fork` (CAN-9199 S21) commits an ordinary fork in the source's
+ * scope, as the desktop's `forkTabCommit`, in one transaction under the
+ * scope's lock: source and fork share a scope, so no second lock is taken.
+ * Fields whose effects live in Electron main refuse `details.reason:
+ * 'unserved'` (`chat-host-fork.ts`), and Bot, plan-explore and code-review
+ * projects refuse `surface_unserved`, as their Primary chat protection and
+ * handoff run in Electron main.
+ *
+ * `core.chat.archive` and `core.chat.delete` (CAN-9199 S23) commit as the
+ * desktop core's close, bulk close and restore for a non-workflow scope,
+ * under the same ownership, key, scope and outcome rules, then run
+ * core-runtime's `withChatArchiveEffects` over the daemon's bookkeeping
+ * ports (`chat-host-archive.ts`). Bot, plan-explore, code-review and
+ * shared-container viewer projects refuse `surface_unserved`; a seeded
+ * replacement and the web core's revision refuse `unserved`; a close that
+ * archives a chat refuses `secret_revocation_unavailable` unless the host
+ * composes secret revocation, which the daemon does not while agent secrets
+ * live in Electron main.
+ */
+
+/** The lifecycle instructions this module registers, sorted. */
 export const DAEMON_CHAT_LIFECYCLE_OPERATIONS = [
   'core.chat.create',
   'core.chat.fork',
@@ -233,39 +179,47 @@ export const DAEMON_CHAT_LIFECYCLE_OPERATIONS = [
 
 export const DAEMON_CHAT_LIFECYCLE_MODULE = 'core.daemon.chat-lifecycle';
 
+/**
+ * The grant the launching desktop's proven peer gets where the module is
+ * composed. Never a window, the owner, the CLI or another peer.
+ */
 export const DAEMON_CHAT_LIFECYCLE_PEER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = ['core.chat.write'];
 
-export const DAEMON_CHAT_BACKGROUND_CREATE_CLIENT =
-  'electron-main:agent-chat-creation';
-
+/**
+ * The `core.chat.update` actions this module commits. CAN-9199 S28 adds
+ * `chat.patch_tab_settings` (served fields only), `chat.set_approval_mode`
+ * and `chat.reject_plan_implementation_delivery`
+ * (`chat-host-lifecycle-updates.ts`).
+ */
 export const DAEMON_CHAT_UPDATE_SERVED_ACTIONS = [
   'chat.activate_tab',
-  'chat.commit_initial_title',
   'chat.dismiss_attention',
   'chat.mark_all_archives_read',
   'chat.mark_archive_read',
   'chat.mark_read',
   'chat.mark_unread',
   'chat.patch_tab_settings',
-  'chat.record_bot_mode_change',
-  'chat.record_lost_bot_trigger',
   'chat.reject_plan_implementation_delivery',
-  'chat.reopen_plan_review',
   'chat.reorder_tabs',
   'chat.set_approval_mode',
   'chat.set_model',
 ] as const;
 
+/**
+ * What each unserved lifecycle action needs that lives in Electron main.
+ * CAN-9199 B2-B serves the last two, `chat.set_model` (over the live session
+ * port) and `chat.create_file_tab` (over the file-root catalog).
+ */
 export const DAEMON_CHAT_UNSERVED_ACTION_REQUIRES: Readonly<
   Record<string, string>
 > = {};
 
+/** The settings fields a live session applies (CAN-9199 B2-B). */
 const LIVE_SETTINGS_FIELDS: ReadonlySet<string> = new Set([
   'codexFastModeEnabled',
   'deferredToolsAllowed',
-  'disabledGlobalPluginSelections',
   'interfaceMode',
   'modelConfig',
   'planMode',
@@ -274,55 +228,56 @@ const LIVE_SETTINGS_FIELDS: ReadonlySet<string> = new Set([
   'thinkingLevel',
 ]);
 
+/** Approval modes by authority, least first. */
 function approvalRank(mode: string): number {
   return ['ask', 'auto', 'full-access'].indexOf(mode);
 }
 
+/** The `core.chat.create` actions this module commits. */
 export const DAEMON_CHAT_CREATE_SERVED_ACTIONS = [
   'chat.create_file_tab',
   'chat.create_tab',
 ] as const;
 
+/**
+ * The plugin-defaults layering stamp a new chat on an inheriting surface
+ * carries (`INHERITED_PLUGIN_DEFAULTS_VERSION` in desktop-shared, which the
+ * daemon may not import). The S20 golden pins the two equal.
+ */
 export const DAEMON_CHAT_INHERITED_PLUGIN_DEFAULTS_VERSION = 1;
 
+/** The chat storage the lifecycle writes. */
 const CHAT_WRITE_NAMESPACES = [
   'chat_storage_v2',
   'chat_storage_manifests',
 ] as const;
 
+/**
+ * The reasons this module answers. A replayed receipt's reason crosses the
+ * wire only when it is one of these; a stored reason from another host
+ * (a raw exception message, perhaps with a host path) is replaced by its
+ * outcome's fixed reason.
+ */
 const REASON_CHAT_CHANGED = 'The chat changed since this command read it.';
-const REASON_NOT_SAVED = CHAT_CHANGE_NOT_SAVED_REASON;
-const REASON_KEY_REUSED = CHAT_COMMAND_KEY_REUSED_REASON;
+const REASON_NOT_SAVED = 'The chat change was not saved.';
+const REASON_KEY_REUSED =
+  'This idempotency key was used with other parameters.';
 const REASON_SCOPE_HAS_CHAT = 'The scope already has a chat';
 const REASON_TOMBSTONED = 'The tab id is tombstoned';
 const REASON_FORK_TOMBSTONED = 'The fork target id is tombstoned';
-export const REASON_FORK_HISTORY =
-  "This chat's earlier messages can't be carried into the new chat right now, so it wasn't created. Try again.";
-const REASON_CONTINUATION_TARGET_TAKEN =
-  'The continued chat id belongs to another chat';
-const REASON_FORK_SESSION =
-  'The session to fork is not the source chat’s session.';
-const REASON_REPOSITORY_UNKNOWN = CHAT_REPOSITORY_REJECTION_REASONS.unknown;
-const REASON_REPOSITORY_LOCKED = CHAT_REPOSITORY_REJECTION_REASONS.locked;
-const repositoryOf = (id: string | null | undefined): string | undefined =>
-  !id || id === WORKSPACE_ROOT_REPO_ID ? undefined : id;
 const PORTABLE_REASONS: ReadonlySet<string> = new Set([
   ...DAEMON_CHAT_ARCHIVE_REASONS,
   ...DAEMON_CHAT_PATCH_GUARD_REASONS,
-  REASON_PLUGIN_SESSION_CHANGED,
   ...Object.values(CHAT_SET_MODEL_REJECTION_REASONS),
-  ...DAEMON_CHAT_PAIRED_SETTINGS_REASONS,
   REASON_CHAT_CHANGED,
   REASON_NOT_SAVED,
   REASON_KEY_REUSED,
   REASON_SCOPE_HAS_CHAT,
   REASON_TOMBSTONED,
   REASON_FORK_TOMBSTONED,
-  REASON_FORK_SESSION,
-  REASON_REPOSITORY_UNKNOWN,
-  REASON_REPOSITORY_LOCKED,
 ]);
 
+/** A stored receipt's reason as this module may answer it. */
 function portableReason(
   outcome: string,
   reason: string | undefined,
@@ -333,9 +288,10 @@ function portableReason(
   return undefined;
 }
 
+/** Command keys bound to their params, oldest evicted (the desktop's bound). */
 const MAX_BOUND_COMMAND_KEYS = 4_096;
-const MAX_CLOSED_REVIEWS = 512;
 
+/** Bound on a title or model string, as the desktop's command validation. */
 const MAX_TEXT_LENGTH = 512 * 1024;
 
 type CreateParams = CanopyInstructionParams<'core.chat.create'>;
@@ -360,6 +316,7 @@ type ForkResult = CanopyInstructionResult<'core.chat.fork'>;
 type ArchiveParams = CanopyInstructionParams<'core.chat.archive'>;
 type DeleteParams = CanopyInstructionParams<'core.chat.delete'>;
 type ArchiveOrDeleteResult = CanopyInstructionResult<'core.chat.archive'>;
+/** The snapshot `withChatArchiveEffects` reads through its port. */
 type ArchiveStateSnapshot = Awaited<
   ReturnType<
     NonNullable<
@@ -376,33 +333,39 @@ type LifecycleParams =
 type ChatState = Awaited<ReturnType<ChatStateV2Repository['getState']>>;
 type PersistedTab = ChatState['tabsFile']['tabs'][number];
 type ChatMutation = Parameters<ChatStateV2Repository['transact']>[1][number];
-type TabMetadataPatch = Extract<
-  ChatMutation,
-  { type: 'tab.metadata_patched' }
->['patch'];
 type TransactOptions = Parameters<ChatStateV2Repository['transactWith']>[2];
 type ScopeKey = { readonly projectId: string; readonly worktreeId: string };
 
 export interface DaemonChatLifecycleModuleOptions {
+  /** The composed chat repository once the chat host starts. */
   readonly getRepository: () => ChatStateV2Repository | undefined;
+  /** Canonical daemon data root. */
   readonly dataRoot: string;
+  /** The compiled ownership rows the chat host was composed with. */
   readonly ownership: readonly StorageOwnershipRow[];
   readonly now?: () => number;
+  /** The archive host ports (CAN-9199 S23); none composes secret revocation. */
   readonly archive?: DaemonChatArchivePorts;
+  /** Logs an archive bookkeeping failure; never throws. */
   readonly onError?: (error: unknown, context: string) => void;
+  /**
+   * The chat host's command-key store shared with the queue module (CAN-9199
+   * S29a), so a command id reused across lifecycle and queue instructions
+   * conflicts instead of replaying another operation's receipt.
+   */
   readonly commandFingerprints?: DaemonChatCommandFingerprints;
+  /** Live provider sessions (CAN-9909 8-C C/D); none in this build. */
   readonly liveSessions?: DaemonChatLiveSessions;
+  /** Owner-channel model-change pre/post hooks (CAN-9908). */
   readonly modelChangeHooks?: DaemonChatModelChangeHooks;
-  readonly pairedCreateHooks?: DaemonPairedCreateHooks;
-  readonly pairedSettingsCheck?: DaemonPairedSettingsCheck;
-  readonly pairedSettingsDeadlineMs?: number;
+  /** The scopes' file-root catalog, for file references (CAN-9199 B2-B). */
   readonly fileRoots?: DaemonChatFileRoots;
-  readonly planInstruction?: DaemonChatPlanInstructionPort;
-  readonly planApprovals?: Pick<DaemonChatPlanApprovals, 'startable'>;
-  readonly chatScopeKind?: (
-    projectId: string,
-    worktreeId: string,
-  ) => 'cowork' | 'code_review' | null;
+  /**
+   * Wraps the module before it is served: the chat host passes the S27a
+   * scope admission (`wrapChatModuleWithScopeAdmission`) here, so the
+   * composed module still traces to this factory. It wraps outside the
+   * shared command keys, so a fenced scope's answer binds no command key.
+   */
   readonly admit?: (module: RuntimeModule) => RuntimeModule;
 }
 
@@ -427,6 +390,7 @@ function invalid(message: string): CanopyOperationError {
   });
 }
 
+/** The web core's create fields and revision; the daemon, like desktop, serves none. */
 function unservedCreateFields(params: CreateParams): string[] {
   const { action } = params;
   return [
@@ -435,6 +399,7 @@ function unservedCreateFields(params: CreateParams): string[] {
       ? [
           ...(
             [
+              'aiCreditsRouting',
               'sidebarItemGroupId',
               'modelSelectionMode',
               'cloudWorktreeId',
@@ -442,11 +407,6 @@ function unservedCreateFields(params: CreateParams): string[] {
           )
             .filter((field) => action[field] !== undefined)
             .map((field) => `action.${field}`),
-          ...(daemonChatCreateCredits(action) === false ||
-          (action.pairedCreateGuardId !== undefined &&
-            action.aiCreditsRouting !== undefined)
-            ? ['action.aiCreditsRouting']
-            : []),
           ...(action.modelConfig?.thinkingLevel === null
             ? ['action.modelConfig.thinkingLevel']
             : []),
@@ -456,8 +416,16 @@ function unservedCreateFields(params: CreateParams): string[] {
   ];
 }
 
+/** Whether a seed field names a secret (CAN-9055: secrets stay with Electron main). */
 const SECRET_FIELD = /secret/i;
 
+/**
+ * A create's seed fields the daemon does not serve. A plain seed carries only
+ * `CORE_CHAT_DAEMON_SEED_FIELDS` with an empty transcript, or with a PR
+ * status bar chat's one source banner message (CAN-9912 L6,
+ * `isCoreChatDaemonSeedTranscript`): any other seeded transcript or provider
+ * session is admitted only by Electron main.
+ */
 function unservedSeedFields(action: CreateTabAction): string[] {
   const seed = action.seedTab;
   if (seed === undefined) return [];
@@ -481,6 +449,7 @@ function unservedSeedFields(action: CreateTabAction): string[] {
     .map(([key]) => `action.seedTab.${key}`);
 }
 
+/** An unserved action's refusal details: the action and what it needs. */
 function unservedActionDetails(action: string): Record<string, string> {
   const requires = DAEMON_CHAT_UNSERVED_ACTION_REQUIRES[action];
   return { action, ...(requires !== undefined && { requires }) };
@@ -500,7 +469,19 @@ function readBounded(value: string | undefined, label: string): void {
     throw invalid(`${label} must be a bounded string.`);
 }
 
-export function assertScopeServed(scope: ScopeKey): void {
+/**
+ * Whether the daemon archives, restores or closes chats here: not where a
+ * new chat is refused, nor the reserved viewer scope.
+ */
+function surfaceAdmitsDaemonArchive(projectId: string): boolean {
+  return (
+    surfaceAdmitsDaemonCreate(projectId) &&
+    !isSharedContainerViewerScope(projectId)
+  );
+}
+
+/** Workflow assistant scopes are managed only where their owner check runs. */
+function assertScopeServed(scope: ScopeKey): void {
   const project = scope.projectId.toLowerCase();
   const worktree = scope.worktreeId.toLowerCase();
   if (
@@ -517,7 +498,12 @@ export function assertScopeServed(scope: ScopeKey): void {
     });
 }
 
-function surfaceStagesVisuals(projectId: string): boolean {
+/**
+ * Whether a new chat here inherits the global plugin defaults: not a Bot,
+ * plan-explore, code-review or pipeline editor chat. Those surfaces admit
+ * new chats through Electron main, so the daemon creates none there.
+ */
+function surfaceAdmitsDaemonCreate(projectId: string): boolean {
   const folded = projectId.toLowerCase();
   return (
     !isBotProjectId(projectId) &&
@@ -525,24 +511,17 @@ function surfaceStagesVisuals(projectId: string): boolean {
     folded !== PLAN_EXPLORE_CHAT_PROJECT_ID &&
     folded !== CODE_REVIEW_CHAT_PROJECT_ID &&
     folded !== PIPELINE_EDITOR_PROJECT_ID &&
+    // Reserved: no workspace may use the retired viewer's ID.
     !isSharedContainerViewerScope(projectId)
   );
 }
 
+/** The reserved former shared-container viewer project, in any letter case. */
 function isSharedContainerViewerScope(projectId: string): boolean {
   return projectId.toLowerCase() === SHARED_CONTAINER_VIEWER_PROJECT_ID;
 }
 
-function withoutReplacement<Action extends { readonly type: string }>(
-  action: Action,
-): Action {
-  return {
-    ...action,
-    replacementTab: undefined,
-    replacementTabId: undefined,
-  };
-}
-
+/** A chat someone can type in: not a file tab and not read-only. */
 function isEditableTab(tab: PersistedTab | undefined): boolean {
   return tab !== undefined && tab.kind !== 'file' && tab.readOnly !== true;
 }
@@ -556,25 +535,16 @@ function tabProvider(
   );
 }
 
-function withStoredModelSettings(
-  sent: AgentModelConfig,
-  tab: PersistedTab,
-  providerType: AgentProviderType,
-  harness: ModelHarness | undefined,
-): AgentModelConfig {
-  if ((harness ?? providerType) !== 'codex') return sent;
-  if (tabProvider(tab) !== providerType)
-    return isCodexSpeed(tab.retainedCodexSpeed)
-      ? withCodexSpeed(sent, tab.retainedCodexSpeed)
-      : sent;
-  const contextWindow = tab.modelConfig?.contextWindow;
-  return contextWindow === undefined ? sent : { ...sent, contextWindow };
-}
-
+/**
+ * The desktop's rule: only commands that discard, replace or reorder state
+ * check a stale revision; metadata patches commute with newer commits.
+ */
 function expectedRevisionOf(
   params: LifecycleParams,
 ): { expectedRevision: number } | Record<string, never> {
   const action = params.action;
+  // The desktop's `requiresExpectedRevision`: closes, archives and restores
+  // discard or replace state, as a reorder does.
   if (
     action.type !== 'chat.reorder_tabs' &&
     action.type !== 'chat.archive_tab' &&
@@ -587,6 +557,10 @@ function expectedRevisionOf(
   return expected === undefined ? {} : { expectedRevision: expected };
 }
 
+/**
+ * Refuses an acknowledgement that didn't see the chat as it is now
+ * (CAN-7866): its marker revision and its committed transcript revision.
+ */
 function assertAcknowledgementSawMarker(
   tab: PersistedTab,
   seen: { readonly marker?: number; readonly transcript?: number },
@@ -599,8 +573,13 @@ function assertAcknowledgementSawMarker(
     throw new ChatStateRevisionConflictError(seen.transcript, transcript);
 }
 
+/**
+ * The longest id a new chat may have, in UTF-8 bytes, as Electron main's
+ * `NEW_ID_MAX_LENGTH` (CAN-9256): a chat's id names its transcript files.
+ */
 export const DAEMON_CHAT_NEW_ID_MAX_BYTES = 128;
 
+/** Refuses a new chat id over the cap, as main's `assertNewChatIdsWithinCap`. */
 function assertNewChatIdWithinCap(field: string, value: string): void {
   const length = Buffer.byteLength(value, 'utf8');
   if (length > DAEMON_CHAT_NEW_ID_MAX_BYTES)
@@ -617,6 +596,7 @@ function assertNewChatIdWithinCap(field: string, value: string): void {
     });
 }
 
+/** A model change's effort level; one this host does not know is refused, never coerced. */
 function readSetModelThinkingLevel(
   value: string,
 ): NonNullable<PersistedTab['thinkingLevel']> {
@@ -625,7 +605,7 @@ function readSetModelThinkingLevel(
   return value;
 }
 
-function validateCreate(action: CreateTabAction, replacement = false): void {
+function validateCreate(action: CreateTabAction): void {
   assertNewChatIdWithinCap('tabId', action.tabId);
   readId(action.tabId, 'action.tabId');
   if (action.selectedRepoId !== undefined)
@@ -635,11 +615,10 @@ function validateCreate(action: CreateTabAction, replacement = false): void {
   readBounded(action.defaultStampModel, 'action.defaultStampModel');
   const config = action.modelConfig;
   if (config) {
-    const validThinking = replacement ? isChatThinkingLevel : isThinkingLevel;
     if (
       config.thinkingLevel !== undefined &&
       config.thinkingLevel !== null &&
-      !validThinking(config.thinkingLevel)
+      !isThinkingLevel(config.thinkingLevel)
     )
       throw invalid('action.modelConfig.thinkingLevel is unsupported.');
     if (
@@ -655,19 +634,14 @@ function validateCreate(action: CreateTabAction, replacement = false): void {
     throw invalid('action.approvalMode is unsupported.');
 }
 
-function createdTab(
-  projectId: string,
-  action: CreateTabAction,
-  createdAt: string,
-  replacement = false,
-): PersistedTab {
-  const normalized = replacement
-    ? normalizeAgentModelConfig(action.modelConfig, 'chat')
-    : normalizeAgentModelConfig(action.modelConfig);
+/** The new tab a served create commits, as the desktop core builds it. */
+function createdTab(action: CreateTabAction, createdAt: string): PersistedTab {
+  const normalized = normalizeAgentModelConfig(action.modelConfig);
   const modelConfig = normalized
     ? canonicalizeAgentModelConfig(normalized)
     : undefined;
   const seedTitle = (action.seedTab as { title?: unknown } | undefined)?.title;
+  // A served seed's transcript is empty or one source banner (CAN-9912 L6).
   const seed: unknown = action.seedTab;
   const banner = CoreChatSourceBannerSeedSchema.safeParse(
     typeof seed === 'object' && seed !== null && 'messages' in seed
@@ -696,9 +670,6 @@ function createdTab(
     ...(typeof action.deferredToolsAllowed === 'boolean' && {
       deferredToolsAllowed: action.deferredToolsAllowed,
     }),
-    ...(action.executionHarness && {
-      executionHarness: action.executionHarness,
-    }),
     ...(action.interfaceMode && { interfaceMode: action.interfaceMode }),
     ...(action.selectedRepoId && { selectedRepoId: action.selectedRepoId }),
     ...(action.approvalMode &&
@@ -706,14 +677,12 @@ function createdTab(
         approvalMode: action.approvalMode,
       }),
     ...(action.pluginSelections !== undefined && {
-      pluginSelections: desktopSharedPluginSelectionsNormalizer(
+      pluginSelections: normalizeChatTabPluginSelections(
         action.pluginSelections,
       ),
     }),
-    ...(newChatInheritsPluginDefaults(projectId) && {
-      inheritedPluginDefaultsVersion:
-        DAEMON_CHAT_INHERITED_PLUGIN_DEFAULTS_VERSION,
-    }),
+    inheritedPluginDefaultsVersion:
+      DAEMON_CHAT_INHERITED_PLUGIN_DEFAULTS_VERSION,
     ...(typeof action.subscriptionBillingOverride === 'boolean' && {
       subscriptionBillingOverride: action.subscriptionBillingOverride,
     }),
@@ -721,19 +690,10 @@ function createdTab(
   return tab;
 }
 
+/** The ids an update action names, checked before any I/O. */
 function validateUpdate(action: UpdateAction): void {
   switch (action.type) {
     case 'chat.activate_tab':
-      readId(action.tabId, 'action.tabId');
-      return;
-    case 'chat.commit_initial_title':
-      readId(action.tabId, 'action.tabId');
-      readBounded(action.description, 'action.description');
-      return;
-    case 'chat.record_bot_mode_change':
-      readId(action.tabId, 'action.tabId');
-      return;
-    case 'chat.record_lost_bot_trigger':
       readId(action.tabId, 'action.tabId');
       return;
     case 'chat.reorder_tabs':
@@ -753,9 +713,6 @@ function validateUpdate(action: UpdateAction): void {
       readId(action.tabId, 'action.tabId');
       if (action.patch.selectedRepoId)
         readId(action.patch.selectedRepoId, 'action.patch.selectedRepoId');
-      const guardId = pairedSettingsGuardIdOf(action);
-      if (guardId !== undefined)
-        readId(guardId, 'action.pairedSettingsGuardId');
       const reason = invalidPatchReason(action);
       if (reason !== undefined) throw invalid(reason);
       return;
@@ -775,11 +732,6 @@ function validateUpdate(action: UpdateAction): void {
       if (action.settings)
         readSetModelThinkingLevel(action.settings.thinkingLevel);
       return;
-    case 'chat.reopen_plan_review':
-      readId(action.tabId, 'action.tabId');
-      readId(action.requestId, 'action.requestId');
-      readId(action.planId, 'action.planId');
-      return;
     case 'chat.reject_plan_implementation_delivery':
       readId(action.chatId, 'action.chatId');
       readId(action.userMessageId, 'action.userMessageId');
@@ -789,21 +741,32 @@ function validateUpdate(action: UpdateAction): void {
   }
 }
 
+/**
+ * The daemon chat host's lifecycle write module (CAN-9199 S20). Composed by
+ * `composeDaemonChatHost` beside the reads; its handlers refuse until the
+ * host's start composes the repository.
+ */
 export function createDaemonChatLifecycleModule(
   options: DaemonChatLifecycleModuleOptions,
 ): RuntimeModule {
   const now = options.now ?? Date.now;
-  const isPrimaryTab = primaryTabCheck(options.dataRoot);
-  const readTrackedPlan = daemonChatTrackedPlans(options.dataRoot);
-  const closedReviews = new Map<string, ClosedPlanReview>();
-  const closedReviewKey = (scope: ScopeKey, chatId: string): string =>
-    JSON.stringify([scope.projectId, scope.worktreeId, chatId]);
+  /**
+   * Each chat command key (scope and command id) bound to the operation and
+   * params it first ran with, whichever caller sent it, as the desktop's
+   * `ChatCommandKeyFingerprints` (CAN-4110 D8). Held claims count, so a
+   * failed attempt never unbinds one that succeeded or still runs.
+   */
   const bindings = new Map<
     string,
     {
       fingerprint: string;
       holders: number;
+      /** The attempt still running under this key, which a retry joins. */
       inFlight?: Promise<LifecycleResult>;
+      /**
+       * The settled outcome, no-ops included: an empty commit stores no
+       * receipt, so a retry answers this rather than run on later state.
+       */
       settled?: LifecycleResult;
     }
   >();
@@ -830,13 +793,14 @@ export function createDaemonChatLifecycleModule(
     return repository;
   };
 
+  /** Scope id checks and S11b confinement, before any repository I/O. */
   const confine = async (scope: ScopeKey): Promise<void> => {
     try {
       validateChatScopeIds(scope.projectId, scope.worktreeId);
     } catch {
       throw invalid('Invalid chat scope identifier.');
     }
-    assertWorkflowScopeOpen(scope, 'managed');
+    assertScopeServed(scope);
     try {
       await assertDerivedChatStorageConfined(options.dataRoot, {
         workspaceId: scope.projectId,
@@ -861,15 +825,21 @@ export function createDaemonChatLifecycleModule(
     ...details,
   });
 
+  /**
+   * A repository failure as the desktop core answers it: a stale revision is
+   * `conflict`, a Primary chat refusal is `rejected` with its refusal. A
+   * scope or storage error is typed; anything else is `rejected` with a fixed
+   * reason, so no host path or message reaches the wire.
+   */
   const failure = async (
     repository: ChatStateV2Repository,
     scope: ScopeKey,
     params: LifecycleParams,
     error: unknown,
   ): Promise<LifecycleResult> => {
+    // The scope revision, as the desktop answers: an acknowledgement's
+    // conflict carries a marker or transcript counter, not the revision.
     const revision = await repository.getRevision(scope).catch(() => 0);
-    const sealed = sealedStorageRefusal(error);
-    if (sealed) throw sealed;
     if (error instanceof ChatStateRevisionConflictError)
       return result(params, revision, 'conflict', {
         reason: REASON_CHAT_CHANGED,
@@ -879,8 +849,6 @@ export function createDaemonChatLifecycleModule(
         reason: error.message,
         refusal: error.refusal,
       });
-    if (error instanceof PersistentEffortWaitsError)
-      return result(params, revision, 'rejected', { reason: error.message });
     try {
       translateChatReadError(error, 'list');
     } catch (typed) {
@@ -895,6 +863,14 @@ export function createDaemonChatLifecycleModule(
     });
   };
 
+  /**
+   * One command id has one outcome: the repository's receipt answers a
+   * replay, and a stale expected revision answers `conflict`, before the
+   * action runs. The receipt carries the request's binding (operation and
+   * canonical params), so after a restart a reused key under another
+   * operation, other params, or another module's receipt conflicts instead
+   * of replaying work this request never did.
+   */
   const run = async (
     params: LifecycleParams,
     fingerprint: string,
@@ -912,6 +888,12 @@ export function createDaemonChatLifecycleModule(
     const repository = requireRepository();
     try {
       const receipt = await repository.getReceipt(scope, params.commandId);
+      // A create a desktop host prepared carries a fingerprint this host
+      // cannot check, so its key conflicts here rather than replaying. A
+      // queue receipt (CAN-9199 S29a) belongs to another module, and a
+      // lifecycle receipt replays only under the request that wrote it. A
+      // message send's receipt (CAN-9199 S31a: it names the sent message, or
+      // is a portal send) belongs to the messaging module.
       if (
         receipt?.createRequestFingerprint !== undefined ||
         receipt?.queueRequestFingerprint !== undefined ||
@@ -934,6 +916,8 @@ export function createDaemonChatLifecycleModule(
             ...(receipt.entityId !== undefined && {
               entityId: receipt.entityId,
             }),
+            // An archive's replay keeps its fence (CAN-5848): the archive
+            // bookkeeping skips a chat whose archive is newer.
             ...(receipt.archivedAt !== undefined && {
               archivedAt: receipt.archivedAt,
             }),
@@ -965,6 +949,7 @@ export function createDaemonChatLifecycleModule(
     }
   };
 
+  /** The transaction's receipt names the chat the command changed. */
   const forEntity = (
     params: LifecycleParams,
     transact: TransactOptions,
@@ -979,6 +964,7 @@ export function createDaemonChatLifecycleModule(
     },
   });
 
+  /** Commits fixed mutations, as the desktop's `commit`. */
   const commitMutations = async (
     repository: ChatStateV2Repository,
     scope: ScopeKey,
@@ -994,34 +980,33 @@ export function createDaemonChatLifecycleModule(
     );
   };
 
+  /** Replaces one live tab with its patch, as the desktop's `patchWholeTab`. */
   const patchTab = async (
     repository: ChatStateV2Repository,
     scope: ScopeKey,
     params: LifecycleParams,
     transact: TransactOptions,
     tabId: string,
-    patch: (tab: PersistedTab) => TabMetadataPatch,
+    patch: (tab: PersistedTab) => PersistedTab,
   ): Promise<LifecycleResult> => {
     const committed = await repository.transactWith(
       scope,
       (current) => {
         const tab = current.tabsFile.tabs.find(({ id }) => id === tabId);
-        return tab && tab.kind !== 'file'
-          ? [{ type: 'tab.metadata_patched', tabId, patch: patch(tab) }]
-          : [];
+        return tab ? [{ type: 'tab.created', tab: patch(tab) }] : [];
       },
       { ...forEntity(params, transact, tabId), chatIds: [tabId] },
     );
-    const patched = committed.state.tabsFile.tabs.find(
-      ({ id }) => id === tabId,
-    );
-    if (!patched || patched.kind === 'file')
+    // Read and attention clears are desired-state patches: an absent chat
+    // already satisfies them.
+    if (!committed.state.tabsFile.tabs.some(({ id }) => id === tabId))
       return result(params, committed.revision, 'already_applied');
     return result(params, committed.revision, 'applied', { entityId: tabId });
   };
 
   const live = options.liveSessions;
 
+  /** A live session call before a commit; its failure is typed and host-free. */
   const liveSync = async (call: () => Promise<void>): Promise<void> => {
     try {
       await call();
@@ -1078,64 +1063,15 @@ export function createDaemonChatLifecycleModule(
       (tab.executionHarness ?? tabProvider(tab)) === 'claude'
     );
 
-  const chatStarted = (
-    tab: PersistedTab,
-    runtime: ChatState['runtimeByChatId'][string] | undefined,
-  ): boolean =>
-    hasContinuationSession(tab) ||
-    (tab.transcript?.messageCount ??
-      tab.transcript?.committedMessageCount ??
-      tab.messages.length) > 0 ||
-    runtime?.activeTurn !== undefined ||
-    (runtime?.queuedMessageIds.length ?? 0) > 0;
-
-  const preparePlanLink = async (
-    repository: ChatStateV2Repository,
-    scope: ScopeKey,
-    action: PatchTabSettingsAction,
-    approved: ApprovedPlan | undefined,
-  ): Promise<RemotePlanLink | undefined> => {
-    const planId = remotePlanLinkOf(action);
-    if (planId === undefined) return undefined;
-    const link: RemotePlanLink = {
-      planId,
-      proposed: await readTrackedPlan(scope, planId).then(
-        (plan) =>
-          plan?.revisions[0]?.proposalRequestId ===
-          action.expectedPendingPlanExitRequestId,
-        () => false,
-      ),
-    };
-    const before = await repository.getState(scope, {
-      chatIds: [action.tabId],
-    });
-    const tab = before.tabsFile.tabs.find(({ id }) => id === action.tabId);
-    if (
-      !tab ||
-      decideRemoteSettings(tab, action, link, approved).outcome !== 'allowed' ||
-      settingsAnswerStale(tab, before.runtimeByChatId[tab.id], action, approved)
-    )
-      return link;
-    if (!options.planInstruction)
-      throw unavailable(
-        'plan_instruction_uncomposed',
-        'Linking a plan from another computer is not available on this daemon.',
-      );
-    try {
-      return {
-        ...link,
-        instruction: await options.planInstruction(scope, planId),
-      };
-    } catch (error) {
-      options.onError?.(error, 'chat-lifecycle:plan-instruction');
-      throw new CanopyOperationError({
-        kind: 'unavailable',
-        message: "The plan's file could not be prepared, so it was not linked.",
-        retry: { kind: 'same_idempotency_key', delayMs: 1_000 },
-      });
-    }
-  };
-
+  /**
+   * `chat.set_model`: when owner model-change hooks are composed (production
+   * `core-daemon`), checks main's pairing/publication guards and live turn
+   * state via `owner.chat.modelChange.prepare`, commits atomically through
+   * the shared `reduceChatSetModelTab` reducer, and triggers main's live
+   * session/hook-queue effects via `owner.chat.modelChange.apply` exactly
+   * once on an `applied` commit. When hooks are absent (direct unit tests
+   * composing `liveSessions`), preserves the direct `live.syncModel` path.
+   */
   const setModel = async (
     repository: ChatStateV2Repository,
     scope: ScopeKey,
@@ -1164,6 +1100,9 @@ export function createDaemonChatLifecycleModule(
       return result(params, await repository.getRevision(scope), 'not_found');
 
     const modelChangeHooks = options.modelChangeHooks;
+    // Without a desktop owner serving the hooks (a headless daemon), a plain
+    // same-provider pick keeps the live-session path below. Anything only
+    // the hooks and the shared reducer honour fails closed in `prepare`.
     const needsHooks =
       action.settings !== undefined ||
       action.executionHarness !== undefined ||
@@ -1179,9 +1118,7 @@ export function createDaemonChatLifecycleModule(
       (needsHooks || modelChangeHooks.available() || !live?.syncModel)
     ) {
       const currentProvider = tabProvider(tab);
-      const prepareRequest: Parameters<
-        DaemonChatModelChangeHooks['prepare']
-      >[0] = {
+      const prepared = await modelChangeHooks.prepare({
         projectId: scope.projectId,
         worktreeId: scope.worktreeId,
         chatId: tab.id,
@@ -1204,8 +1141,7 @@ export function createDaemonChatLifecycleModule(
         ...(action.publishGuardId !== undefined
           ? { publishGuardId: action.publishGuardId }
           : {}),
-      };
-      const prepared = await modelChangeHooks.prepare(prepareRequest);
+      });
       if (!prepared.allowed) {
         return result(params, await repository.getRevision(scope), 'rejected', {
           reason:
@@ -1214,18 +1150,6 @@ export function createDaemonChatLifecycleModule(
               : REASON_NOT_SAVED,
         });
       }
-      const pairedRecheck =
-        action.publishGuardId === undefined || prepared.paired === false
-          ? undefined
-          : pairedPublishCheck(async () => {
-              const again = await modelChangeHooks.prepare(prepareRequest);
-              if (!again.allowed)
-                throw new CanopyOperationError({
-                  kind: 'permission_denied',
-                  message: 'The paired session no longer allows this change.',
-                  retry: { kind: 'never' },
-                });
-            }, options.pairedSettingsDeadlineMs);
       let outcome: LifecycleResult['outcome'] = 'applied';
       let committed: Awaited<ReturnType<ChatStateV2Repository['transactWith']>>;
       try {
@@ -1266,33 +1190,34 @@ export function createDaemonChatLifecycleModule(
                 : {}),
             };
             if (action.model === null) {
-              const from = assertChatSetModelGuards({
+              // A pick that clears the model skips the reducer, but never
+              // its remote guards.
+              assertChatSetModelGuards({
                 tab: currentTab,
                 command: { providerType: action.providerType },
                 guards,
                 runtime,
                 policy: { getProviderForModel, hasContinuationSession },
               });
-              const next = pickChatProviderWithoutModel(
-                currentTab,
-                from,
-                action.providerType,
-              );
+              const next: PersistedTab = {
+                ...currentTab,
+                providerType: action.providerType,
+                modelExplicitlyChosen: true,
+              };
+              delete next.model;
+              delete next.modelSelectionMode;
               return [{ type: 'tab.created', tab: next }];
             }
             const actionHarness = toModelHarness(action.executionHarness);
             const normalizedSettings = action.settings
               ? {
                   thinkingLevel: settingsThinkingLevel,
-                  modelConfig: withStoredModelSettings(
-                    normalizeAgentModelConfig(
+                  modelConfig: {
+                    ...(normalizeAgentModelConfig(
                       action.settings.modelConfig,
                       'chat',
-                    ) ?? {},
-                    currentTab,
-                    action.providerType,
-                    toModelHarness(prepared.targetHarness),
-                  ),
+                    ) ?? {}),
+                  },
                   codexFastModeEnabled: action.settings.codexFastModeEnabled,
                   interfaceMode: action.settings.interfaceMode,
                 }
@@ -1331,6 +1256,11 @@ export function createDaemonChatLifecycleModule(
                 supportsHarnessChoice: prepared.supportsHarnessChoice,
                 isNativeOpenCodeCurrent: prepared.isNativeOpenCodeCurrent,
                 isNativeOpenCodeNext: prepared.isNativeOpenCodeNext,
+                // Choosing persistent effort needs main's Codex account and
+                // route proof, which core-daemon cannot give: refuse it, as
+                // main does when chat messaging routes to core-daemon. A
+                // pick that only keeps the tab's saved persistent effort
+                // names no new effort, so it goes through.
                 verifyPersistent: () => {
                   if (hasChatPersistentEffort(action.settings))
                     throw new ChatSetModelRejectedError(
@@ -1341,20 +1271,9 @@ export function createDaemonChatLifecycleModule(
             });
             return [{ type: 'tab.created', tab: next }];
           },
-          {
-            ...forEntity(params, transact, tab.id),
-            chatIds: [tab.id],
-            ...(pairedRecheck && { preparePublish: pairedRecheck }),
-          },
+          { ...forEntity(params, transact, tab.id), chatIds: [tab.id] },
         );
       } catch (error) {
-        if (error instanceof PairedSettingsRefusal)
-          return result(
-            params,
-            await repository.getRevision(scope),
-            'rejected',
-            { reason: error.reason },
-          );
         if (error instanceof ChatSetModelRejectedError) {
           return result(
             params,
@@ -1389,16 +1308,9 @@ export function createDaemonChatLifecycleModule(
       throw daemonChatExecutionUncomposed(
         'Changing a chat model requires live chat sessions, which are not composed on this daemon.',
       );
-    const keepsCodexHarness =
-      !needsHooks &&
-      tab.executionHarness === 'codex' &&
-      action.providerType === 'codex' &&
-      (action.model === null ||
-        (daemonModelPin(action.model)?.harness ??
-          getProviderForModel(action.model)) === 'codex');
     if (
       tabProvider(tab) !== action.providerType ||
-      (tab.executionHarness !== undefined && !keepsCodexHarness)
+      tab.executionHarness !== undefined
     )
       throw unavailable(
         'provider_sessions',
@@ -1436,40 +1348,12 @@ export function createDaemonChatLifecycleModule(
     return result(params, committed.revision, outcome, { entityId: tab.id });
   };
 
-  const runHeld = (
-    params: UpdateParams,
-    fingerprint: string,
-    commit: Parameters<typeof run>[2],
-  ): Promise<LifecycleResult> => {
-    const chatId = pairedMarkChatId(params.action, params.worktreeId);
-    const guardId = pairedSettingsGuardIdOf(params.action);
-    if (chatId === undefined || guardId === undefined)
-      return run(params, fingerprint, commit);
-    return run(params, fingerprint, async (repository, scope, transact) => {
-      try {
-        return await commit(repository, scope, {
-          ...transact,
-          preparePublish: pairedSettingsPublishCheck(
-            options.pairedSettingsCheck,
-            { ...scope, chatId, guardId },
-            options.pairedSettingsDeadlineMs,
-          ),
-        });
-      } catch (error) {
-        if (!(error instanceof PairedSettingsRefusal)) throw error;
-        return result(params, await repository.getRevision(scope), 'rejected', {
-          reason: error.reason,
-        });
-      }
-    });
-  };
-
   const update = (
     params: UpdateParams,
     fingerprint: string,
   ): Promise<LifecycleResult> => {
     const action = params.action;
-    return runHeld(params, fingerprint, async (repository, scope, transact) => {
+    return run(params, fingerprint, async (repository, scope, transact) => {
       switch (action.type) {
         case 'chat.activate_tab': {
           let outcome: LifecycleResult['outcome'] = 'applied';
@@ -1514,85 +1398,6 @@ export function createDaemonChatLifecycleModule(
             entityId: action.tabId,
           });
         }
-        case 'chat.commit_initial_title': {
-          let outcome = 'applied' as LifecycleResult['outcome'];
-          const committed = await repository.transactWith(
-            scope,
-            (current) => {
-              const mutations = initialTitleMutations(current, action);
-              outcome =
-                mutations === 'not_found'
-                  ? 'not_found'
-                  : mutations === 'closed'
-                    ? 'rejected'
-                    : 'applied';
-              return typeof mutations === 'string' ? [] : mutations;
-            },
-            forEntity(params, transact, action.tabId),
-          );
-          if (!committed.applied && outcome === 'applied')
-            outcome = 'already_applied';
-          return result(params, committed.revision, outcome, {
-            entityId: action.tabId,
-            ...(outcome === 'rejected' && {
-              reason: REASON_INITIAL_TITLE_CLOSED,
-            }),
-          });
-        }
-        case 'chat.record_bot_mode_change': {
-          let outcome = 'applied' as LifecycleResult['outcome'];
-          const committed = await repository.transactWith(
-            scope,
-            (current) => {
-              const mutations = botModeRowMutations(
-                current,
-                scope,
-                action,
-                isPrimaryTab,
-                now(),
-              );
-              outcome = mutations === 'not_found' ? 'not_found' : 'applied';
-              return mutations === 'not_found' ? [] : mutations;
-            },
-            {
-              ...forEntity(params, transact, action.tabId),
-              chatIds: [action.tabId],
-              fullTranscript: true,
-            },
-          );
-          if (!committed.applied && outcome === 'applied')
-            outcome = 'already_applied';
-          return result(params, committed.revision, outcome, {
-            entityId: action.tabId,
-          });
-        }
-        case 'chat.record_lost_bot_trigger': {
-          let outcome = 'applied' as LifecycleResult['outcome'];
-          const committed = await repository.transactWith(
-            scope,
-            (current) => {
-              const mutations = lostBotTriggerMutations(
-                current,
-                scope,
-                action,
-                isPrimaryTab,
-                now(),
-              );
-              outcome = mutations === 'not_found' ? 'not_found' : 'applied';
-              return mutations === 'not_found' ? [] : mutations;
-            },
-            {
-              ...forEntity(params, transact, action.tabId),
-              chatIds: [action.tabId],
-              fullTranscript: true,
-            },
-          );
-          if (!committed.applied && outcome === 'applied')
-            outcome = 'already_applied';
-          return result(params, committed.revision, outcome, {
-            entityId: action.tabId,
-          });
-        }
         case 'chat.reorder_tabs':
           return commitMutations(repository, scope, params, transact, [
             { type: 'tab.order_changed', tabIds: action.tabIds },
@@ -1609,10 +1414,12 @@ export function createDaemonChatLifecycleModule(
                 marker: action.attentionVersion,
                 transcript: action.transcriptRevision,
               });
-              return { unread: false };
+              return { ...tab, unread: false, unreadMarkedManually: undefined };
             },
           );
         case 'chat.mark_unread': {
+          // An automatic mark replaces an earlier manual one; every mark
+          // raises the chat's marker, also on a chat already unread.
           const manual = action.manual === true;
           return patchTab(
             repository,
@@ -1620,11 +1427,13 @@ export function createDaemonChatLifecycleModule(
             params,
             transact,
             action.chatId,
-            () => ({
-              unread: true,
-              ...(manual && { unreadMarkedManually: true }),
-              attentionDismissedAt: null,
-            }),
+            (tab) =>
+              raiseMarker({
+                ...tab,
+                unread: true,
+                unreadMarkedManually: manual ? true : undefined,
+                attentionDismissedAt: undefined,
+              }),
           );
         }
         case 'chat.dismiss_attention':
@@ -1639,7 +1448,7 @@ export function createDaemonChatLifecycleModule(
                 marker: action.attentionVersion,
                 transcript: action.transcriptRevision,
               });
-              return { attentionDismissedAt: now() };
+              return { ...tab, attentionDismissedAt: now() };
             },
           );
         case 'chat.mark_archive_read':
@@ -1675,6 +1484,8 @@ export function createDaemonChatLifecycleModule(
             mutations,
           );
         }
+        // CAN-9199 S28: the desktop's `patchTabSettings` for the served
+        // fields; its main-owned metadata guards answer `rejected` first.
         case 'chat.patch_tab_settings': {
           const guarded = mainOwnedPatchReason(action);
           if (guarded !== undefined)
@@ -1684,251 +1495,29 @@ export function createDaemonChatLifecycleModule(
               'rejected',
               { reason: guarded },
             );
-          if (hasChatPersistentEffort(action.patch))
-            return result(
-              params,
-              await repository.getRevision(scope),
-              'rejected',
-              {
-                reason: CHAT_SET_MODEL_REJECTION_REASONS.persistentUnconfirmed,
-              },
-            );
-          const { selectedRepoId } = action.patch;
-          if (selectedRepoId) {
-            if (!options.fileRoots?.hasRepository)
-              throw unavailable(
-                'file_roots_uncomposed',
-                'The repositories of this chat are not available on this daemon.',
-              );
-            if (!(await options.fileRoots.hasRepository(scope, selectedRepoId)))
-              return result(
-                params,
-                await repository.getRevision(scope),
-                'rejected',
-                { reason: REASON_REPOSITORY_UNKNOWN },
-              );
-          }
-          const mayCommit =
-            action.fileRef && action.remoteCaller
-              ? pairedFileTabCheck(options.pairedCreateHooks, {
-                  ...scope,
-                  chatId: action.tabId,
-                  guardId: action.remoteCaller.fileGuardId,
-                })
-              : undefined;
-          const fileRefPath = action.fileRef
-            ? await resolveConfinedChatFile(
-                options.dataRoot,
-                options.fileRoots,
-                scope,
-                action.fileRef,
-              )
-            : undefined;
-          let approved: ApprovedPlan | undefined;
-          let remoteStart: ReturnType<typeof remotePlanStartOf>;
-          if (approvesPlanRequest(action)) {
-            const before = await repository.getState(scope, {
-              chatIds: [action.tabId],
-            });
-            const linked = before.tabsFile.tabs.find(
-              ({ id }) => id === action.tabId,
-            );
-            const planId = linked?.trackedPlanId;
-            approved = {
-              planId,
-              plan:
-                planId === undefined
-                  ? null
-                  : await readTrackedPlan(scope, planId),
-            };
-            remoteStart = linked && remotePlanStartOf(linked, action, approved);
-          }
-          const startsPlan =
-            options.planApprovals && approvesPlanRequest(action)
-              ? (action.expectedTrackedPlanRevision ?? remoteStart)
-              : undefined;
-          const startable =
-            startsPlan === undefined ||
-            (await options.planApprovals?.startable({
-              ...scope,
-              chatId: action.tabId,
-              ...startsPlan,
-            })) === true;
-          const settled = await withSavedPlanRevision(action, (planId) =>
-            readTrackedPlan(scope, planId),
-          );
-          const link = await preparePlanLink(
-            repository,
-            scope,
-            action,
-            approved,
-          );
-          const guardId = pairedSettingsGuardIdOf(action);
-          const pairedCheck =
-            guardId === undefined
-              ? undefined
-              : pairedSettingsPublishCheck(
-                  options.pairedSettingsCheck,
-                  { ...scope, chatId: action.tabId, guardId },
-                  options.pairedSettingsDeadlineMs,
-                );
           let outcome: LifecycleResult['outcome'] = 'applied';
-          let reason: string | undefined;
-          let closes: ClosedPlanReview | undefined;
-          const decide = (current: ChatState): ChatMutation[] => {
-            outcome = 'applied';
-            reason = undefined;
-            closes = undefined;
-            const tab = current.tabsFile.tabs.find(
-              ({ id }) => id === action.tabId,
-            );
-            if (!tab) {
-              outcome = 'not_found';
-              return [];
-            }
-            const runtime = current.runtimeByChatId[tab.id];
-            const remote = decideRemoteSettings(tab, settled, link, approved);
-            if (remote.outcome !== 'allowed') {
-              outcome = remote.outcome;
-              reason = remote.reason ?? REASON_CHAT_CHANGED;
-              return [];
-            }
-            if (
-              settingsAnswerStale(tab, runtime, action, approved) ||
-              (link !== undefined && link.instruction === undefined)
-            ) {
-              outcome = 'conflict';
-              reason = REASON_CHAT_CHANGED;
-              return [];
-            }
-            if (action.appendedSystemInstruction !== undefined) {
-              const appended = appendInstructionMutations(
-                tab,
-                action.appendedSystemInstruction,
+          const committed = await repository.transactWith(
+            scope,
+            (current) => {
+              outcome = 'applied';
+              const tab = current.tabsFile.tabs.find(
+                ({ id }) => id === action.tabId,
               );
-              if (typeof appended !== 'string') return appended;
-              outcome = 'rejected';
-              reason = appended;
-              return [];
-            }
-            const starting = remotePlanStartOf(tab, action, approved);
-            if (
-              starting &&
-              (starting.planId !== startsPlan?.planId ||
-                starting.revisionNumber !== startsPlan.revisionNumber)
-            ) {
-              outcome = options.planApprovals ? 'conflict' : 'rejected';
-              reason = options.planApprovals
-                ? REASON_CHAT_CHANGED
-                : REMOTE_PLAN_APPROVAL_REFUSAL;
-              return [];
-            }
-            if (startsPlan && !startable) {
-              outcome = 'rejected';
-              reason = REASON_SAVED_PLAN_CHANGED;
-              return [];
-            }
-            if (startsPlan && implementationBlocked(current, tab, startsPlan)) {
-              outcome = 'rejected';
-              reason = REASON_PLAN_TARGET_BUSY;
-              return [];
-            }
-            if (pluginSessionChanged(tab, action)) {
-              outcome = 'conflict';
-              reason = REASON_PLUGIN_SESSION_CHANGED;
-              return [];
-            }
-            if (
-              selectedRepoId !== undefined &&
-              repositoryOf(selectedRepoId) !==
-                repositoryOf(tab.selectedRepoId) &&
-              chatStarted(tab, current.runtimeByChatId[tab.id])
-            ) {
-              outcome = 'rejected';
-              reason = REASON_REPOSITORY_LOCKED;
-              return [];
-            }
-            if (
-              changesPersistentBasis(action.patch) &&
-              hasChatPersistentEffort(tab)
-            ) {
-              outcome = 'rejected';
-              reason = CHAT_SET_MODEL_REJECTION_REASONS.persistentUnconfirmed;
-              return [];
-            }
-            const restart = sessionRestartInfoMessage(
-              tab,
-              remote.action.patch,
-              () => ({ id: randomUUID(), timestamp: now() }),
-              getProviderForModel,
-            );
-            const settles = patchMutation(
-              tab,
-              remote.action,
-              remote,
-              fileRefPath,
-            );
-            if (settles.type === 'tab.metadata_patched')
-              closes = closedPlanReviewOf(tab, settles.patch);
-            return [
-              settles,
-              ...autoArchiveOwnerMutations(runtime, action),
-              ...(restart
-                ? [
-                    {
-                      type: 'message.upserted' as const,
-                      chatId: tab.id,
-                      message: restart,
-                    },
-                  ]
-                : []),
-            ];
-          };
-          let committed: Awaited<
-            ReturnType<ChatStateV2Repository['transactWith']>
-          >;
-          try {
-            committed = await repository.transactWith(
-              scope,
-              mayCommit
-                ? async (current): Promise<ChatMutation[]> => {
-                    await mayCommit();
-                    return decide(current);
-                  }
-                : decide,
-              {
-                ...forEntity(params, transact, action.tabId),
-                ...((mayCommit ?? pairedCheck) && {
-                  preparePublish: async (): Promise<void> => {
-                    await mayCommit?.();
-                    await pairedCheck?.();
-                  },
-                }),
-              },
-            );
-          } catch (error) {
-            if (error instanceof PairedSettingsRefusal)
-              return result(
-                params,
-                await repository.getRevision(scope),
-                'rejected',
-                { reason: error.reason },
-              );
-            throw error;
-          }
+              if (!tab) {
+                outcome = 'not_found';
+                return [];
+              }
+              return [patchMutation(tab, action)];
+            },
+            forEntity(params, transact, action.tabId),
+          );
           if (!committed.applied && outcome === 'applied')
             outcome = 'already_applied';
-          if (committed.applied && outcome === 'applied' && closes) {
-            const key = closedReviewKey(scope, action.tabId);
-            closedReviews.delete(key);
-            closedReviews.set(key, closes);
-            const [oldest] = closedReviews.keys();
-            if (closedReviews.size > MAX_CLOSED_REVIEWS && oldest !== undefined)
-              closedReviews.delete(oldest);
-          }
           const fields = Object.keys(action.patch).filter((key) =>
             LIVE_SETTINGS_FIELDS.has(key),
           );
+          // The commit stands; a live session that missed it takes the
+          // stored settings at its next turn.
           if (live?.syncSettings && outcome === 'applied' && fields.length > 0)
             await live
               .syncSettings({
@@ -1940,11 +1529,13 @@ export function createDaemonChatLifecycleModule(
               );
           return result(params, committed.revision, outcome, {
             entityId: action.tabId,
-            ...(reason !== undefined && { reason }),
           });
         }
         case 'chat.set_model':
           return setModel(repository, scope, params, transact, action);
+        // The desktop's `setApprovalMode`. With live sessions composed, a
+        // downgrade restricts the live session before the commit and an
+        // escalation reaches it only after the commit (fail closed).
         case 'chat.set_approval_mode': {
           const target = { ...scope, chatId: action.tabId };
           const sync = live?.setLiveApprovalMode;
@@ -1957,89 +1548,45 @@ export function createDaemonChatLifecycleModule(
           const downgrade =
             approvalRank(action.approvalMode) <
             approvalRank(previous ?? 'full-access');
-          let finishLowering: (() => void) | undefined;
-          try {
-            if (sync && downgrade) {
-              const changeSettled = new Promise<void>((resolve) => {
-                finishLowering = resolve;
-              });
-              await liveSync(() =>
-                sync({
-                  target,
-                  approvalMode: action.approvalMode,
-                  lowering: true,
-                  changeSettled,
-                }),
-              );
-            }
-            let outcome: LifecycleResult['outcome'] = 'applied';
-            let lowered = downgrade;
-            const committed = await repository.transactWith(
-              scope,
-              (current) => {
-                outcome = 'applied';
-                const tab = current.tabsFile.tabs.find(
-                  ({ id }) => id === action.tabId,
-                );
-                if (!tab) {
-                  outcome = 'not_found';
-                  return [];
-                }
-                lowered =
-                  downgrade ||
-                  approvalRank(action.approvalMode) <
-                    approvalRank(tab.approvalMode ?? 'full-access');
-                return [
-                  {
-                    type: 'tab.metadata_patched',
-                    tabId: action.tabId,
-                    patch: { approvalMode: action.approvalMode },
-                  },
-                ];
-              },
-              forEntity(params, transact, action.tabId),
+          if (sync && downgrade)
+            await liveSync(() =>
+              sync({ target, approvalMode: action.approvalMode }),
             );
-            if (!committed.applied && outcome === 'applied')
-              outcome = 'already_applied';
-            if (sync && outcome === 'applied')
-              await sync({
-                target,
-                approvalMode: action.approvalMode,
-                ...(lowered && { committed: true as const }),
-              }).catch((error: unknown) =>
-                options.onError?.(error, 'chat-lifecycle:live-approval-mode'),
-              );
-            return result(params, committed.revision, outcome, {
-              entityId: action.tabId,
-            });
-          } finally {
-            finishLowering?.();
-          }
-        }
-        case 'chat.reopen_plan_review': {
-          const key = closedReviewKey(scope, action.tabId);
           let outcome: LifecycleResult['outcome'] = 'applied';
           const committed = await repository.transactWith(
             scope,
             (current) => {
-              const tab = current.tabsFile.tabs.find(
-                ({ id }) => id === action.tabId,
-              );
-              const patch =
-                tab && reopenedPlanReview(tab, closedReviews.get(key), action);
-              outcome = patch ? 'applied' : tab ? 'conflict' : 'not_found';
-              return patch
-                ? [{ type: 'tab.metadata_patched', tabId: action.tabId, patch }]
-                : [];
+              outcome = 'applied';
+              if (
+                !current.tabsFile.tabs.some(({ id }) => id === action.tabId)
+              ) {
+                outcome = 'not_found';
+                return [];
+              }
+              return [
+                {
+                  type: 'tab.metadata_patched',
+                  tabId: action.tabId,
+                  patch: { approvalMode: action.approvalMode },
+                },
+              ];
             },
             forEntity(params, transact, action.tabId),
           );
-          if (committed.applied) closedReviews.delete(key);
-          else if (outcome === 'applied') outcome = 'already_applied';
+          if (!committed.applied && outcome === 'applied')
+            outcome = 'already_applied';
+          if (sync && !downgrade && outcome === 'applied')
+            await sync({ target, approvalMode: action.approvalMode }).catch(
+              (error: unknown) =>
+                options.onError?.(error, 'chat-lifecycle:live-approval-mode'),
+            );
           return result(params, committed.revision, outcome, {
             entityId: action.tabId,
           });
         }
+        // The desktop's `recordTerminalPlanImplementation(..., 'failed',
+        // { pendingOnly: true })`: a terminal-sourced commit keyed by the
+        // attempt, answered with the scope revision after it.
         case 'chat.reject_plan_implementation_delivery': {
           let matched = false;
           const at = now();
@@ -2072,54 +1619,14 @@ export function createDaemonChatLifecycleModule(
     });
   };
 
-  const createPaired = (
-    params: CreateParams,
-    action: CreateTabAction,
-    guardId: string,
-    fingerprint: string,
-  ): Promise<LifecycleResult> =>
-    run(params, fingerprint, async (repository, scope, transact) => {
-      const committed = await commitPairedCreate({
-        hooks: options.pairedCreateHooks,
-        repository,
-        target: { ...scope, chatId: action.tabId, guardId },
-        action,
-        transact: forEntity(params, transact, action.tabId),
-        buildTab: (prepared) => {
-          validateCreate(prepared);
-          return createdTab(
-            scope.projectId,
-            prepared,
-            new Date(now()).toISOString(),
-          );
-        },
-        scopeRefusal: () => botCreateRefusal(options.dataRoot, scope),
-      });
-      const { revision, outcome, reason, existingChatId } = committed;
-      if (existingChatId !== undefined)
-        return result(params, revision, outcome, {
-          entityId: existingChatId,
-          reason: REASON_SCOPE_HAS_CHAT,
-        });
-      if (outcome === 'rejected')
-        return result(params, revision, outcome, { reason });
-      return result(
-        params,
-        revision,
-        outcome,
-        outcome === 'not_found'
-          ? { reason: REASON_TOMBSTONED }
-          : { entityId: action.tabId },
-      );
-    });
-
   const create = (
     params: CreateParams,
     action: CreateTabAction,
     fingerprint: string,
-    keepsActiveTab: boolean,
   ): Promise<LifecycleResult> =>
     run(params, fingerprint, async (repository, scope, transact) => {
+      // The desktop's create drops a seed's file path; a seed's reference is
+      // still confined, so an escaping one never commits.
       if (action.seedFileRef)
         await resolveConfinedChatFile(
           options.dataRoot,
@@ -2127,19 +1634,12 @@ export function createDaemonChatLifecycleModule(
           scope,
           action.seedFileRef,
         );
-      const credits = daemonChatCreateCredits(action);
-      const tab: PersistedTab = {
-        ...createdTab(scope.projectId, action, new Date(now()).toISOString()),
-        ...(credits && { aiCreditsRouting: credits }),
-      };
+      const tab = createdTab(action, new Date(now()).toISOString());
       let existingChatId: string | undefined;
-      let refusal: string | undefined;
       const committed = await repository.transactWith(
         scope,
-        async (current, _revision, context) => {
+        (current, _revision, context) => {
           existingChatId = undefined;
-          refusal = await botCreateRefusal(options.dataRoot, scope);
-          if (refusal !== undefined) return [];
           if (current.tabsFile.tabs.some(({ id }) => id === tab.id)) return [];
           if (context.hasRemovedTab(tab.id)) return [];
           if (action.starter) {
@@ -2148,28 +1648,18 @@ export function createDaemonChatLifecycleModule(
             )?.id;
             if (existingChatId !== undefined) return [];
           }
-          const opensBehind =
-            action.activate === false &&
-            current.tabsFile.tabs.some(
-              ({ id }) => id === current.tabsFile.activeTabId,
-            );
           return [
             { type: 'tab.created', tab },
-            ...(opensBehind || (keepsActiveTab && current.tabsFile.activeTabId)
-              ? []
-              : [{ type: 'tab.active_changed' as const, activeTabId: tab.id }]),
+            { type: 'tab.active_changed', activeTabId: tab.id },
           ];
         },
         forEntity(params, transact, tab.id),
       );
-      if (refusal !== undefined)
-        return result(params, committed.revision, 'rejected', {
-          reason: refusal,
-        });
       const exists = committed.state.tabsFile.tabs.some(
         ({ id }) => id === tab.id,
       );
       if (!exists && existingChatId !== undefined)
+        // The starter is unnecessary: the scope already has a chat.
         return result(params, committed.revision, 'already_applied', {
           entityId: existingChatId,
           reason: REASON_SCOPE_HAS_CHAT,
@@ -2186,6 +1676,11 @@ export function createDaemonChatLifecycleModule(
       );
     });
 
+  /**
+   * `chat.create_file_tab`, as the desktop's `createPersistedFileTab`: an
+   * empty tab, or the host path of a `fileRef` confined to its root
+   * (`chat-host-file-roots.ts`), resolved after the scope's confinement.
+   */
   const createFileTab = (
     params: CreateParams,
     action: CreateFileTabAction,
@@ -2211,45 +1706,24 @@ export function createDaemonChatLifecycleModule(
         ...(action.pinned && { pinned: true }),
         messages: [],
       };
-      const { pairedCreateGuardId: guardId } = action;
-      const mayCommit =
-        guardId === undefined
-          ? undefined
-          : pairedFileTabCheck(options.pairedCreateHooks, {
-              ...scope,
-              chatId: tab.id,
-              guardId,
-            });
-      const mutations = (
-        current: ChatState,
-        removed: boolean,
-      ): ChatMutation[] =>
-        current.tabsFile.tabs.some(({ id }) => id === tab.id) || removed
-          ? []
-          : [
-              { type: 'tab.created', tab },
-              ...(action.activate === false
-                ? []
-                : [
-                    {
-                      type: 'tab.active_changed',
-                      activeTabId: tab.id,
-                    } as const,
-                  ]),
-            ];
       const committed = await repository.transactWith(
         scope,
-        mayCommit
-          ? async (current, _revision, context): Promise<ChatMutation[]> => {
-              await mayCommit();
-              return mutations(current, context.hasRemovedTab(tab.id));
-            }
-          : (current, _revision, context): ChatMutation[] =>
-              mutations(current, context.hasRemovedTab(tab.id)),
-        {
-          ...forEntity(params, transact, tab.id),
-          ...(mayCommit && { preparePublish: mayCommit }),
-        },
+        (current, _revision, context) =>
+          current.tabsFile.tabs.some(({ id }) => id === tab.id) ||
+          context.hasRemovedTab(tab.id)
+            ? []
+            : [
+                { type: 'tab.created', tab },
+                ...(action.activate === false
+                  ? []
+                  : [
+                      {
+                        type: 'tab.active_changed',
+                        activeTabId: tab.id,
+                      } as const,
+                    ]),
+              ],
+        forEntity(params, transact, tab.id),
       );
       if (!committed.state.tabsFile.tabs.some(({ id }) => id === tab.id))
         return result(params, committed.revision, 'not_found', {
@@ -2263,32 +1737,24 @@ export function createDaemonChatLifecycleModule(
       );
     });
 
+  /**
+   * `core.chat.fork`: the fork is built inside the transaction from the
+   * source as it reads it, so a concurrent source change can't make a stale
+   * fork. The target's tombstone, then its existence, then the source and
+   * anchor decide the outcome, in the desktop's order.
+   */
   const fork = (
     params: ForkParams,
     fingerprint: string,
-    continued?: HarnessSwitch,
   ): Promise<LifecycleResult> =>
     run(params, fingerprint, async (repository, scope, transact) => {
-      const {
-        sourceTabId,
-        targetTabId,
-        atMessageId,
-        activate,
-        sourceSdkSessionId,
-        answersOpenCalls,
-        syncWarning,
-        pairedContinuation,
-      } = params.action;
-      const assertPaired =
-        pairedContinuation &&
-        pairedContinuationCheck(options.pairedCreateHooks, {
-          ...scope,
-          chatId: targetTabId,
-          guardId: pairedContinuation.guardId,
-        });
-      let address: Awaited<ReturnType<typeof scopeChatAddress>>;
+      const { sourceTabId, targetTabId, atMessageId } = params.action;
+      let workspaceId: string;
       try {
-        address = await scopeChatAddress(options.dataRoot, scope);
+        workspaceId = await readCoworkWorkspaceId(
+          options.dataRoot,
+          scope.projectId,
+        );
       } catch (error) {
         if (error instanceof CoworkAddressUnavailableError)
           throw unavailable(
@@ -2300,136 +1766,43 @@ export function createDaemonChatLifecycleModule(
       const forkedAt = now();
       let tombstoned = false;
       let missing = false;
-      let refused: string | undefined;
-      let foreignSession = false;
       const committed = await repository.transactWith(
         scope,
-        async (current, _revision, context) => {
-          await assertPaired?.();
+        (current, _revision, context) => {
           tombstoned = context.hasRemovedTab(targetTabId);
           missing = false;
-          refused = undefined;
-          foreignSession = false;
           if (tombstoned) return [];
-          const existing = current.tabsFile.tabs.find(
-            ({ id }) => id === targetTabId,
-          );
-          if (existing) {
-            if (
-              continued &&
-              (existing.forkedFrom?.chatId !== sourceTabId ||
-                existing.forkedFrom.continuedFromProvider !==
-                  continued.seed.forkedFrom.continuedFromProvider ||
-                existing.providerType !== continued.seed.providerType)
-            )
-              refused = REASON_CONTINUATION_TARGET_TAKEN;
+          if (current.tabsFile.tabs.some(({ id }) => id === targetTabId))
             return [];
-          }
           const source = current.tabsFile.tabs.find(
             ({ id }) => id === sourceTabId,
           );
-          if (source && isPrimaryTab(scope, source)) {
-            if (!continued) throw new PrimaryChatProtectedError('fork');
-            refused = await primaryHandoffRefusal(
-              options.dataRoot,
+          const tab =
+            source &&
+            projectChatFork({
               scope,
               source,
-              current.runtimeByChatId[source.id],
-              continued,
-            );
-            if (refused !== undefined) return [];
-          } else if (continued && source) {
-            refused = continuationBusyReason(
-              current.runtimeByChatId[source.id],
-            );
-            if (refused !== undefined) return [];
-          }
-          if (
-            source &&
-            sourceSdkSessionId !== undefined &&
-            sourceSdkSessionId !== source.sdkSessionId &&
-            sourceSdkSessionId !== source.claudeTerminal?.sdkSessionId
-          ) {
-            foreignSession = true;
-            return [];
-          }
-          const shared = {
-            scope,
-            targetTabId,
-            now: forkedAt,
-            createId: randomUUID,
-            address,
-            providerForModel: getProviderForModel,
-          };
-          let forked: PersistedTab | undefined;
-          if (source && continued) {
-            const outcome = projectChatContinuation({
-              ...shared,
-              ...continued,
-              source,
-              normalizePluginSelections:
-                desktopSharedPluginSelectionsNormalizer,
-            });
-            if (outcome && 'refused' in outcome) {
-              if (outcome.unnamedPlugins)
-                throw continuationPluginsUnnamed(
-                  outcome.refused,
-                  outcome.unnamedPlugins,
-                );
-              refused = outcome.refused;
-              return [];
-            }
-            if (
-              outcome &&
-              pairedContinuation &&
-              !(await summarizedTextIsCurrent(
-                source.messages,
-                pairedContinuation.summarySha256,
-              ))
-            ) {
-              refused = CHAT_CONTINUATION_STALE_REASON;
-              return [];
-            }
-            forked = outcome?.tab;
-          } else if (source) {
-            forked = projectChatFork({
-              ...shared,
-              source:
-                sourceSdkSessionId === undefined
-                  ? source
-                  : { ...source, sdkSessionId: sourceSdkSessionId },
+              targetTabId,
               ...(atMessageId !== undefined && { atMessageId }),
+              now: forkedAt,
+              createId: randomUUID,
+              address: (chatId) =>
+                projectChatAddress(workspaceId, scope.worktreeId, chatId),
+              providerForModel: getProviderForModel,
             });
-            if (
-              answersOpenCalls &&
-              forked &&
-              forked.sdkSessionId === undefined &&
-              (sourceSdkSessionId ?? source.sdkSessionId) !== undefined
-            ) {
-              refused = REASON_FORK_HISTORY;
-              return [];
-            }
-          }
-          const tab =
-            forked && syncWarning
-              ? withTerminalSyncWarning(forked, syncWarning, now())
-              : forked;
           if (!source || !tab) {
             missing = true;
             return [];
           }
           return [
             { type: 'tab.created', tab, transcriptSourceChatId: source.id },
-            ...(activate === false
-              ? []
-              : [{ type: 'tab.active_changed' as const, activeTabId: tab.id }]),
+            { type: 'tab.active_changed', activeTabId: tab.id },
           ];
         },
         {
           ...forEntity(params, transact, targetTabId),
           chatIds: [sourceTabId],
           fullTranscript: true,
-          ...(assertPaired && { preparePublish: assertPaired }),
         },
       );
       if (tombstoned)
@@ -2438,15 +1811,6 @@ export function createDaemonChatLifecycleModule(
           reason: REASON_FORK_TOMBSTONED,
         });
       if (missing) return result(params, committed.revision, 'not_found');
-      if (refused !== undefined)
-        return result(params, committed.revision, 'rejected', {
-          reason: refused,
-        });
-      if (foreignSession)
-        return result(params, committed.revision, 'rejected', {
-          entityId: targetTabId,
-          reason: REASON_FORK_SESSION,
-        });
       const exists = committed.state.tabsFile.tabs.some(
         ({ id }) => id === targetTabId,
       );
@@ -2462,6 +1826,12 @@ export function createDaemonChatLifecycleModule(
       );
     });
 
+  /**
+   * Runs a command under its key's binding: other params under a bound key
+   * refuse `conflict`. A retry while the first attempt runs joins it, as the
+   * desktop's `commandsInFlight`, and answers its `applied` as
+   * `already_applied`. A throw or a `conflict` outcome releases the claim.
+   */
   const once = async (
     operation: string,
     params: LifecycleParams,
@@ -2475,18 +1845,13 @@ export function createDaemonChatLifecycleModule(
     const { _meta: _ignored, ...canonical } = params;
     void _ignored;
     const fingerprint = createHash('sha256')
-      .update(
-        stableStringify([
-          operation,
-          withoutRemoteCaller(operation, canonical),
-        ]) ?? 'null',
-      )
+      .update(stableStringify([operation, canonical]) ?? 'null')
       .digest('hex');
     let binding = bindings.get(key);
     if (binding && binding.fingerprint !== fingerprint)
       throw new CanopyOperationError({
         kind: 'conflict',
-        message: REASON_KEY_REUSED,
+        message: 'This idempotency key was used with other parameters.',
         retry: { kind: 'never' },
       });
     const replay = (outcome: LifecycleResult): LifecycleResult =>
@@ -2513,14 +1878,7 @@ export function createDaemonChatLifecycleModule(
     held.inFlight = attempt;
     try {
       const outcome = await attempt;
-      if (
-        outcome.outcome === 'conflict' ||
-        outcome.reason === REASON_CLOSE_BACKGROUND_WORK ||
-        (operation === 'core.chat.create' &&
-          outcome.outcome === 'rejected' &&
-          outcome.reason === REASON_NOT_SAVED)
-      )
-        release();
+      if (outcome.outcome === 'conflict') release();
       else held.settled = outcome;
       return outcome;
     } catch (error) {
@@ -2531,6 +1889,7 @@ export function createDaemonChatLifecycleModule(
     }
   };
 
+  /** Checks shared by both instructions, in order, before any I/O. */
   const admit = (params: LifecycleParams): void => {
     requireDaemonWriter();
     if (params._meta.idempotencyKey !== params.commandId)
@@ -2542,339 +1901,67 @@ export function createDaemonChatLifecycleModule(
       );
   };
 
+  /**
+   * `core.chat.archive` and `core.chat.delete` (CAN-9199 S23): the desktop
+   * core's close, bulk close and restore commits under this module's key,
+   * scope and outcome rules.
+   */
   const archivePorts = options.archive ?? {};
-  const ownRead = <T>(
-    { projectId, worktreeId }: ScopeKey,
-    read: (repository: ChatStateV2Repository, scope: ScopeKey) => Promise<T>,
-  ): Promise<T> => {
-    const repository = options.getRepository();
-    if (!repository)
-      return Promise.reject(new Error('The chat store is not open.'));
-    const scope = { projectId, worktreeId };
-    return runWorkflowScopeHostWork([scope], () => read(repository, scope));
-  };
-  archivePorts.bindChatOpen?.(
-    (target) =>
-      ownRead(target, async (repository, scope) => {
-        const state = await repository.getState(
-          scope,
-          { chatIds: [] },
-          { initializeIfMissing: false },
-        );
-        return state.tabsFile.tabs.some((tab) => tab.id === target.chatId);
-      }),
-    (target, { commandId, fingerprint }) =>
-      ownRead(target, async (repository, scope) => {
-        const receipt = await repository.getReceipt(scope, commandId);
-        if (!receipt) return undefined;
-        return (
-          receipt.outcome === 'applied' &&
-          receipt.lifecycleRequestFingerprint === fingerprint
-        );
-      }),
-    (target, id) =>
-      ownRead(target, (repository, scope) =>
-        repository.hasSecretClose(scope, id),
-      ),
-  );
   const closeBlockReason =
     archivePorts.chatCloseBlockReason ?? ((): null => null);
-
-  const assertNoPrimaryClosed = async (
-    repository: ChatStateV2Repository,
-    scope: ScopeKey,
-    action: Parameters<typeof closedChatTargets>[0],
-  ): Promise<void> => {
-    if (!isBotProjectId(scope.projectId)) return;
-    const { tabs } = (await repository.getState(scope)).tabsFile;
-    await guardDaemonChatBotStorage(scope.projectId, []).catch(
-      (error: unknown) => {
-        if (
-          !(error instanceof DaemonRepositoryPortRefusalError) ||
-          error.code !== 'bot_storage_unavailable'
-        )
-          throw error;
-      },
-    );
-    for (const { chatId, teardown } of closedChatTargets(action))
-      if (tabs.some((tab) => tab.id === chatId && isPrimaryTab(scope, tab)))
-        throw new PrimaryChatProtectedError(
-          teardown.archived ? 'archive' : 'close',
-        );
-  };
-
-  const revokeWorkflowSecrets = async (
-    { projectId, worktreeId }: ScopeKey,
-    chatIds: readonly string[],
-  ): Promise<void> => {
-    const revoke = archivePorts.revokeClosedChatSecrets;
-    if (!revoke) throw new Error('secret_revocation_unavailable');
-    const settled = await Promise.allSettled(
-      chatIds.map((chatId) => revoke({ projectId, worktreeId, chatId })),
-    );
-    if (settled.some(({ status }) => status === 'rejected'))
-      throw new Error("Could not delete a workflow assistant chat's secrets.");
-  };
-
-  const settleWorkflowCloseSecrets = async (
-    scope: ScopeKey,
-    outcome: 'applied' | 'already_applied',
-    chatIds: readonly string[],
-  ): Promise<void> => {
-    if (outcome === 'applied') {
-      await revokeWorkflowSecrets(scope, chatIds).catch((error: unknown) =>
-        options.onError?.(
-          error,
-          "[core.chat.archive] Couldn't delete a closed workflow assistant chat's secrets",
-        ),
-      );
-      return;
-    }
-    try {
-      await requireRepository().transactWith(
-        scope,
-        async ({ tabsFile }) => {
-          await revokeWorkflowSecrets(
-            scope,
-            chatIds.filter((id) => !tabsFile.tabs.some((tab) => tab.id === id)),
-          );
-          return [];
-        },
-        { source: 'renderer-command', requireDurableState: true },
-      );
-    } catch (error) {
-      options.onError?.(
-        error,
-        "[core.chat.archive] Couldn't delete a closed workflow assistant chat's secrets",
-      );
-      throw new CanopyOperationError({
-        kind: 'unavailable',
-        message: "The closed chat's secrets could not be deleted yet.",
-        retry: { kind: 'same_idempotency_key', delayMs: 1_000 },
-      });
-    }
-  };
-
-  const sentInBackground = new AsyncLocalStorage<boolean>();
   const archiveCommit = (
     params: ArchiveParams | DeleteParams,
     fingerprint: string,
-    replacement: Exclude<ReturnType<typeof daemonChatReplacement>, false>,
-    closes: ReturnType<typeof closedChatTargets>,
-    started: Map<string, Promise<void>>,
-    callerDeadline?: number,
   ): Promise<LifecycleResult> =>
     run(params, fingerprint, async (repository, scope, transact) => {
-      const action = params.action;
-      const workflowRestore =
-        action.type === 'chat.restore_archive' &&
-        workflowScopeKind(scope) !== null;
-      const autoArchive =
-        action.type === 'chat.archive_tab' && action.keepSession === true;
       const ctx: ArchiveCommitContext = {
-        keepsActiveTab: sentInBackground.getStore() === true,
         repository,
         scope,
         commandId: params.commandId,
         transact,
         now,
-        closeBlockReason: (projectId, worktreeId, chatId) =>
-          closeBlockReason(projectId, worktreeId, chatId) ??
-          (options.liveSessions?.keptWorkRefusesClose?.(
-            { projectId, worktreeId, chatId },
-            autoArchive,
-          ) === true
-            ? 'background'
-            : null),
-        unconfirmedUnderWay: (chatId) =>
-          options.liveSessions?.unconfirmedUnderWay?.({ ...scope, chatId }) ===
-          true,
-        launching: (attemptRef) =>
-          options.liveSessions?.launching?.(attemptRef) === true,
-        replacementTab: (tabId, createdAt) => ({
-          ...createdTab(
-            scope.projectId,
-            replacement ?? { type: 'chat.create_tab', tabId },
-            createdAt,
-            true,
-          ),
-          ...(replacement?.aiCreditsRouting && {
-            aiCreditsRouting: replacement.aiCreditsRouting,
-          }),
-        }),
-        ...(action.type === 'chat.restore_archive' &&
-          action.pairedRestoreGuardId !== undefined && {
-            assertPairedRestore: pairedRestoreCheck(options.pairedCreateHooks, {
-              ...scope,
-              chatId: action.archiveEntryId,
-              guardId: action.pairedRestoreGuardId,
-            }),
-          }),
-        ...(action.type !== 'chat.restore_archive' &&
-          action.pairedCloseGuardId !== undefined && {
-            assertPairedClose: pairedRestoreCheck(options.pairedCreateHooks, {
-              ...scope,
-              chatId: closedChatTargets(action)[0]?.chatId ?? '',
-              guardId: action.pairedCloseGuardId,
-            }),
-          }),
-        ...(workflowRestore && {
-          workflowRestore: {
-            startRevision: await repository.getRevision(scope),
-            revokeSecrets: (chatIds: readonly string[]): Promise<void> =>
-              revokeWorkflowSecrets(scope, chatIds),
-          },
-        }),
+        closeBlockReason,
+        replacementTab: (tabId, createdAt) =>
+          createdTab({ type: 'chat.create_tab', tabId }, createdAt),
       };
-      if (action.type === 'chat.restore_archive') {
-        const refusal = await botEntryRefusal(
-          options.dataRoot,
-          scope.projectId,
-        );
-        if (refusal !== undefined)
-          return result(
-            params,
-            await repository.getRevision(scope),
-            'rejected',
-            { reason: refusal },
-          );
-        const chatId = action.targetTabId ?? action.archiveEntryId;
-        const checkOwner = await archivePorts.prepareRestore?.(
-          { ...scope, chatId },
-          callerDeadline,
-        );
-        const restore = (): ReturnType<typeof commitRestoreArchive> =>
-          commitRestoreArchive(ctx, action, checkOwner);
-        const { revision, outcome, ...details } =
-          await (archivePorts.orderRestore
-            ? archivePorts.orderRestore(restore)
-            : restore());
-        return result(params, revision, outcome, details);
-      }
-      if (closes.length > 0 && archivePorts.ownerNeedsUpdate?.())
-        throw closeOwnerUpdateRequired('close');
-      if (closes.length > 0 && archivePorts.closeHooksAvailable?.() === false)
-        throw unavailable(
-          'close_hooks_unavailable',
-          "The daemon can't close this chat while the desktop app that holds its sessions and secrets isn't connected.",
-          { action: params.action.type },
-        );
-      await assertNoPrimaryClosed(repository, scope, action);
-      const targets = closes.map(({ chatId }) => ({ ...scope, chatId }));
-      const destroy = options.liveSessions?.destroySession;
-      const attempt = archivePorts.beginClose?.(
-        callerDeadline,
-        async (target) => {
-          try {
-            await destroy?.(target);
-          } finally {
-            endDaemonChatCodexBackgroundWork(target);
-          }
-        },
-        { commandId: params.commandId, fingerprint },
-      );
-      try {
-        const prepared = attempt
-          ? {
-              ...ctx,
-              closeBlockReason: (
-                ...chat: Parameters<ArchiveCommitContext['closeBlockReason']>
-              ): ReturnType<ArchiveCommitContext['closeBlockReason']> =>
-                attempt.chatCloseBlockReason(...chat) ??
-                ctx.closeBlockReason(...chat),
-              transact: {
-                ...transact,
-                secretClose: attempt.secretClose,
-                beforePublish: (): void => {
-                  if (closes.length && archivePorts.ownerNeedsUpdate?.())
-                    throw closeOwnerUpdateRequired('close');
-                  attempt.publishing(targets);
-                },
-                onApplied: (): void => {
-                  for (const { chatId, teardown } of closes)
-                    started.set(
-                      chatId,
-                      attempt.teardownClosedChat(
-                        { ...scope, chatId },
-                        teardown,
-                      ),
-                    );
-                },
-              },
-            }
-          : ctx;
-        const { revision, outcome, ...details } = await prepareChatClose(
-          prepared,
-          (retiredScopeReason(scope) ??
-            (await botCreateRefusal(options.dataRoot, scope))) === undefined
-            ? action
-            : withoutReplacement(action),
-          attempt?.prepareClose ?? archivePorts.prepareClose,
-        );
-        return result(params, revision, outcome, details);
-      } finally {
-        await attempt?.finish();
-      }
+      const action = params.action;
+      const committed =
+        action.type === 'chat.restore_archive'
+          ? await commitRestoreArchive(ctx, action)
+          : action.type === 'chat.close_tabs'
+            ? await commitCloseTabs(ctx, action)
+            : await commitCloseTab(ctx, action);
+      const { revision, outcome, ...details } = committed;
+      return result(params, revision, outcome, details);
     });
 
+  /** Checks before any I/O, then the command under its key's binding. */
   const archiveOrDelete = (
     operation: 'core.chat.archive' | 'core.chat.delete',
     params: ArchiveParams | DeleteParams,
-    deadlineAt?: string,
   ): Promise<LifecycleResult> => {
     admit(params);
-    const { action } = params;
-    const replacement =
-      action.type === 'chat.close_tab' || action.type === 'chat.close_tabs'
-        ? daemonChatReplacement(action)
-        : undefined;
-    if (
-      replacement === false ||
-      ('revision' in params && params.revision !== undefined)
-    )
+    const unserved = unservedArchiveFields(params);
+    if (unserved.length > 0)
       throw new CanopyOperationError({
         kind: 'capability_unavailable',
         message: 'Daemon chats do not serve these fields.',
-        details: {
-          unsupported: [
-            ...('revision' in params && params.revision !== undefined
-              ? ['revision']
-              : []),
-            ...(replacement === false ? ['action.replacementTab'] : []),
-          ],
-          reason: 'unserved',
-        },
+        details: { unsupported: unserved, reason: 'unserved' },
         retry: {
           kind: 'after_refresh',
           resource: 'core.runtime.manifest.get',
         },
       });
-    if (!surfaceServesLifecycle(params))
+    if (!surfaceAdmitsDaemonArchive(params.projectId))
       throw unavailable(
         'surface_unserved',
         'The daemon does not archive or close chats on this surface.',
       );
-    const readOnly = readOnlyArchiveReason(params);
-    if (readOnly !== undefined)
-      return Promise.resolve(
-        result(params, 0, 'rejected', { reason: readOnly }),
-      );
     for (const [id, label] of archiveActionIds(params.action))
       readId(id, label);
-    if (replacement) validateCreate(replacement, true);
-    const closes = closedChatTargets(action);
-    if ('replacementTabId' in action && action.replacementTabId !== undefined) {
-      assertNewChatIdWithinCap('replacementTabId', action.replacementTabId);
-      if (closes.some(({ chatId }) => chatId === action.replacementTabId))
-        throw invalid('A replacement must name a new chat.');
-    }
-    const workflow = workflowScopeKind(params) !== null;
+    // Never commit a close whose secret revocation can't run.
     if (
-      (workflow ||
-        archiveRevokesSecrets(
-          params.action,
-          scopeDiscardsUsedChats(params.projectId),
-        )) &&
+      archiveRevokesSecrets(params.action) &&
       !archivePorts.revokeClosedChatSecrets
     )
       throw unavailable(
@@ -2882,128 +1969,60 @@ export function createDaemonChatLifecycleModule(
         "The daemon can't delete an archived chat's secrets yet.",
         { action: params.action.type },
       );
-    const started = new Map<string, Promise<void>>();
-    const deadline = Math.min(
-      deadlineAt ? Date.parse(deadlineAt) : Infinity,
-      params._meta.deadlineAt ? Date.parse(params._meta.deadlineAt) : Infinity,
-    );
     return once(operation, params, (fingerprint) =>
-      archiveCommit(
-        params,
-        fingerprint,
-        replacement,
-        closes,
-        started,
-        Number.isFinite(deadline) ? deadline : undefined,
-      ),
-    ).then(async (committed) => {
-      const asked = new Set<string>();
-      const revoke = (): Promise<void> | undefined =>
-        closes.length
-          ? archivePorts.revokeCommitted?.(
-              { projectId: params.projectId, worktreeId: params.worktreeId },
-              params.commandId,
-              asked,
-            )
-          : undefined;
-      if (
-        workflow &&
-        closes.length > 0 &&
-        (committed.outcome === 'applied' ||
-          committed.outcome === 'already_applied')
-      ) {
-        if (archivePorts.revokeCommitted) await revoke();
-        else
-          await settleWorkflowCloseSecrets(
-            { projectId: params.projectId, worktreeId: params.worktreeId },
-            committed.outcome,
-            closes.map(({ chatId }) => chatId),
-          );
-      }
-      if (committed.outcome !== 'applied') {
-        if (started.size || committed.outcome === 'already_applied')
-          await revoke();
-        return committed;
-      }
-      const teardown = archivePorts.teardownClosedChat;
-      const destroy = options.liveSessions?.destroySession;
-      const closed = closes.map(({ chatId, teardown: how }) => ({
-        how,
-        target: {
-          projectId: params.projectId,
-          worktreeId: params.worktreeId,
-          chatId,
-        },
-      }));
-      for (const { how, target } of closed) {
-        if (archivePorts.beginClose) {
-          await started.get(target.chatId);
-          continue;
-        }
-        if (destroy && !how.keepSession)
-          await destroy(target).catch((error: unknown) => {
-            options.onError?.(
-              error,
-              '[core.chat.delete] Live session teardown failed',
-            );
-          });
-        if (teardown) await teardown(target, how);
-        if (!how.keepSession) endDaemonChatCodexBackgroundWork(target);
-      }
-      await revoke();
-      return committed;
-    });
+      archiveCommit(params, fingerprint),
+    );
   };
 
-  const archiveCommands = (deadlineAt?: string): ChatArchiveCommandAdapter => {
-    const archiveEffects = createDaemonChatArchiveEffects(
-      archivePorts,
-      (message, error) => options.onError?.(error, message),
-    );
-    return withChatArchiveEffects(
-      {
-        instructions: {
-          'core.chat.archive': (params: unknown) =>
-            archiveOrDelete(
-              'core.chat.archive',
-              CoreChatArchiveParamsSchema.parse(params),
-              deadlineAt,
+  const archiveEffects = createDaemonChatArchiveEffects(
+    archivePorts,
+    (message, error) => options.onError?.(error, message),
+  );
+  const archiveCommands = withChatArchiveEffects(
+    {
+      instructions: {
+        'core.chat.archive': (params: unknown) =>
+          archiveOrDelete(
+            'core.chat.archive',
+            CoreChatArchiveParamsSchema.parse(params),
+          ),
+        'core.chat.delete': (params: unknown) =>
+          archiveOrDelete(
+            'core.chat.delete',
+            CoreChatDeleteParamsSchema.parse(params),
+          ),
+      },
+    },
+    () => {
+      const repository = options.getRepository();
+      if (!repository) return null;
+      return {
+        getState: async (scope: ScopeKey): Promise<ArchiveStateSnapshot> => {
+          // The bookkeeping read passes the same confinement as the commit:
+          // a settled replay can reach here after the scope was evicted.
+          await confine(scope);
+          const state = await repository.getState(scope);
+          const at = now();
+          // The bookkeeping reads only the open tabs and the archive
+          // entries; the snapshot carries no queue projection.
+          return {
+            schemaVersion: 1,
+            projectId: scope.projectId,
+            worktreeId: scope.worktreeId,
+            revision: state.tabsFile.revision ?? 0,
+            tabsFile: state.tabsFile,
+            archives: state.archivesFile.archived.map((entry) =>
+              daemonToArchivedChatSummary(entry, at),
             ),
-          'core.chat.delete': (params: unknown) =>
-            archiveOrDelete(
-              'core.chat.delete',
-              CoreChatDeleteParamsSchema.parse(params),
-              deadlineAt,
-            ),
+            runtimeByChatId: state.runtimeByChatId,
+            queue: [],
+          };
         },
-      },
-      () => {
-        const repository = options.getRepository();
-        if (!repository) return null;
-        return {
-          getState: async (scope: ScopeKey): Promise<ArchiveStateSnapshot> => {
-            await confine(scope);
-            const state = await repository.getState(scope);
-            const at = now();
-            return {
-              schemaVersion: 1,
-              projectId: scope.projectId,
-              worktreeId: scope.worktreeId,
-              revision: state.tabsFile.revision ?? 0,
-              tabsFile: state.tabsFile,
-              archives: state.archivesFile.archived.map((entry) =>
-                daemonToArchivedChatSummary(entry, at),
-              ),
-              runtimeByChatId: state.runtimeByChatId,
-              queue: [],
-            };
-          },
-        };
-      },
-      archiveEffects.effects,
-      archiveEffects.host,
-    );
-  };
+      };
+    },
+    archiveEffects.effects,
+    archiveEffects.host,
+  );
 
   const visuals = new KeyedOutcomes<CoreChatVisualStageResult>({
     forget: (error): boolean =>
@@ -3014,7 +2033,7 @@ export function createDaemonChatLifecycleModule(
     reusedError: (): CanopyOperationError =>
       new CanopyOperationError({
         kind: 'conflict',
-        message: REASON_KEY_REUSED,
+        message: 'This idempotency key was used with other parameters.',
         retry: { kind: 'never' },
       }),
   });
@@ -3050,7 +2069,7 @@ export function createDaemonChatLifecycleModule(
           if (!isValidId(chatId)) throw invalid('Invalid chat identifier.');
           assertScopeServed(scope);
           if (
-            !surfaceStagesVisuals(projectId) ||
+            !surfaceAdmitsDaemonCreate(projectId) ||
             projectId.toLowerCase() === STANDALONE_CHAT_PROJECT_ID
           )
             throw unavailable(
@@ -3071,23 +2090,11 @@ export function createDaemonChatLifecycleModule(
             }
           });
         },
-        'core.chat.archive': (
-          params,
-          context,
-        ): Promise<ArchiveOrDeleteResult> =>
-          sentInBackground.run(
-            context.caller.clientInstanceId ===
-              DAEMON_CHAT_BACKGROUND_CREATE_CLIENT,
-            () =>
-              archiveCommands(context.metadata.deadlineAt).instructions[
-                'core.chat.archive'
-              ](params),
-          ),
-        'core.chat.delete': (params, context): Promise<ArchiveOrDeleteResult> =>
-          archiveCommands(context.metadata.deadlineAt).instructions[
-            'core.chat.delete'
-          ](params),
-        'core.chat.create': async (params, context): Promise<CreateResult> => {
+        'core.chat.archive': (params): Promise<ArchiveOrDeleteResult> =>
+          archiveCommands.instructions['core.chat.archive'](params),
+        'core.chat.delete': (params): Promise<ArchiveOrDeleteResult> =>
+          archiveCommands.instructions['core.chat.delete'](params),
+        'core.chat.create': async (params): Promise<CreateResult> => {
           admit(params);
           const unserved = unservedCreateFields(params);
           if (unserved.length > 0)
@@ -3101,44 +2108,22 @@ export function createDaemonChatLifecycleModule(
               },
             });
           const action = params.action;
-          if (!surfaceServesLifecycle(params))
+          if (!surfaceAdmitsDaemonCreate(params.projectId))
             throw unavailable(
               'surface_unserved',
               'The daemon does not create chats on this surface.',
             );
-          const retired = retiredScopeReason(params);
-          if (retired !== undefined)
-            return result(params, 0, 'rejected', { reason: retired });
           if (action.type === 'chat.create_file_tab') {
             assertNewChatIdWithinCap('tabId', action.tabId);
             readId(action.tabId, 'action.tabId');
             readBounded(action.title, 'action.title');
-            const refusal = await botFileTabRefusal(options.dataRoot, params);
-            if (refusal !== undefined)
-              return result(params, 0, 'rejected', { reason: refusal });
             return once('core.chat.create', params, (fingerprint) =>
               createFileTab(params, action, fingerprint),
             );
           }
           validateCreate(action);
-          const refusal = await botCreateRefusal(options.dataRoot, params);
-          if (refusal !== undefined)
-            return result(params, 0, 'rejected', { reason: refusal });
           return once('core.chat.create', params, (fingerprint) =>
-            action.pairedCreateGuardId === undefined
-              ? create(
-                  params,
-                  action,
-                  fingerprint,
-                  context.caller.clientInstanceId ===
-                    DAEMON_CHAT_BACKGROUND_CREATE_CLIENT,
-                )
-              : createPaired(
-                  params,
-                  action,
-                  action.pairedCreateGuardId,
-                  fingerprint,
-                ),
+            create(params, action, fingerprint),
           );
         },
         'core.chat.fork': async (params): Promise<ForkResult> => {
@@ -3154,7 +2139,7 @@ export function createDaemonChatLifecycleModule(
                 resource: 'core.runtime.manifest.get',
               },
             });
-          if (!surfaceServesLifecycle(params))
+          if (!surfaceAdmitsDaemonCreate(params.projectId))
             throw unavailable(
               'surface_unserved',
               'The daemon does not fork chats on this surface.',
@@ -3162,42 +2147,12 @@ export function createDaemonChatLifecycleModule(
           readId(params.action.sourceTabId, 'action.sourceTabId');
           readId(params.action.targetTabId, 'action.targetTabId');
           readBounded(params.action.atMessageId, 'action.atMessageId');
-          readBounded(
-            params.action.sourceSdkSessionId,
-            'action.sourceSdkSessionId',
-          );
-          readBounded(params.action.syncWarning, 'action.syncWarning');
-          const continued = readHarnessSwitch(params);
-          if (!continued && params.action.pairedContinuation)
-            throw canopyInvalidArgumentError(
-              'Only a continue on another harness has a pairing check.',
-            );
-          if (continued)
-            assertNewChatIdWithinCap('targetTabId', params.action.targetTabId);
-          const retired = retiredScopeReason(params);
-          if (retired !== undefined)
-            return result(params, 0, 'rejected', { reason: retired });
-          const refusal = await botCreateRefusal(options.dataRoot, params);
-          if (refusal !== undefined)
-            return result(params, 0, 'rejected', { reason: refusal });
           return once('core.chat.fork', params, (fingerprint) =>
-            fork(params, fingerprint, continued),
+            fork(params, fingerprint),
           );
         },
-        'core.chat.update': async (
-          params,
-          context,
-        ): Promise<LifecycleResult> => {
+        'core.chat.update': async (params): Promise<LifecycleResult> => {
           admit(params);
-          if (params.action.type === 'chat.record_bot_mode_change')
-            assertBotModeRowCaller(context.caller);
-          if (params.action.type === 'chat.record_lost_bot_trigger')
-            assertLostBotTriggerCaller(context.caller);
-          if (
-            params.action.type === 'chat.patch_tab_settings' ||
-            pairedSettingsGuardIdOf(params.action) !== undefined
-          )
-            assertPairedSettingsCaller(params.action, context.caller);
           if (params.revision !== undefined)
             throw new CanopyOperationError({
               kind: 'capability_unavailable',
@@ -3224,6 +2179,9 @@ export function createDaemonChatLifecycleModule(
               'The daemon does not change chats in this scope.',
               { action: params.action.type },
             );
+          // CAN-9908: with the owner model-change hooks composed, the
+          // shared reducer serves every `chat.set_model` field; without
+          // them only a plain model pick is served.
           const unservedModel =
             params.action.type === 'chat.set_model' &&
             options.modelChangeHooks === undefined
@@ -3257,13 +2215,7 @@ export function createDaemonChatLifecycleModule(
               },
             });
           if (params.action.type === 'chat.patch_tab_settings') {
-            const unserved = [
-              ...unservedPatchFields(params.action),
-              ...(pairedSettingsGuardIdOf(params.action) !== undefined &&
-              options.pairedSettingsCheck === undefined
-                ? ['action.pairedSettingsGuardId']
-                : []),
-            ];
+            const unserved = unservedPatchFields(params.action);
             if (unserved.length > 0)
               throw new CanopyOperationError({
                 kind: 'capability_unavailable',
@@ -3274,10 +2226,10 @@ export function createDaemonChatLifecycleModule(
                   resource: 'core.runtime.manifest.get',
                 },
               });
+            // A plugin change reaches the live session's tools (Codex thread,
+            // deferred tools), which only the live session port applies.
             if (
-              (params.action.patch.pluginSelections !== undefined ||
-                params.action.patch.disabledGlobalPluginSelections !==
-                  undefined) &&
+              params.action.patch.pluginSelections !== undefined &&
               !live?.syncSettings
             )
               throw daemonChatExecutionUncomposed(
@@ -3285,9 +2237,6 @@ export function createDaemonChatLifecycleModule(
               );
           }
           validateUpdate(params.action);
-          const readOnly = readOnlyArchiveReason(params);
-          if (readOnly !== undefined)
-            return result(params, 0, 'rejected', { reason: readOnly });
           return once('core.chat.update', params, (fingerprint) =>
             update(params, fingerprint),
           );

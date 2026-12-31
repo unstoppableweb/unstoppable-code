@@ -61,6 +61,8 @@ async function runGitBounded(
       args,
       {
         cwd,
+        // The enhanced Git environment main's runGit uses, plus the active
+        // request context for diagnostic attribution (CAN-4397).
         env: withGitRequestContextEnv(
           getEnhancedEnv({ includeCanopySecrets: false, environment: false }),
         ),
@@ -113,6 +115,14 @@ async function createBestEffortWorktree(
   return next;
 }
 
+/**
+ * The desktop sources for one worktree's health check (`inspectWorktreeHealth`
+ * in core-runtime): today's workspace records, repository listing,
+ * filesystem and bounded Git confirmation. Reads only; the worktree list is
+ * read without persisting its removal cleanup. A `signal` stops the
+ * repository listing and the Git confirmation before any later read or Git
+ * launch.
+ */
 export function desktopWorktreeHealthSources(
   projectId: string,
   worktreeId: string,
@@ -150,6 +160,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * A recorded path both readers agree on. The daemon reader drops a string
+ * path that is empty, relative or contains NUL (its `usablePath`) where main
+ * keeps it, so the two would judge the worktree differently.
+ */
 function recordedPath(value: unknown): boolean {
   return (
     typeof value !== 'string' ||
@@ -157,6 +172,7 @@ function recordedPath(value: unknown): boolean {
   );
 }
 
+/** A repository the daemon's recorded reader accepts (its `safeId` rule). */
 function recordedRepo(repo: unknown): boolean {
   return (
     isRecord(repo) &&
@@ -169,6 +185,15 @@ function recordedRepo(repo: unknown): boolean {
   );
 }
 
+/**
+ * Whether the daemon's recorded reader accepts this workspace's manifest as
+ * it stands on disk. Main normalizes values that reader refuses, and a
+ * refusal from a daemon that answered is final, so every manifest it would
+ * refuse keeps its health check in process. Each check mirrors one refusal in
+ * `readWorkspace` (core-runtime `recorded-worker-git-hosts.ts`), over the same
+ * raw read (`readWorkspaceManifest`).
+ */
+// shortcut: these guards mirror the daemon reader's checks in core-runtime recorded-worker-git-hosts.ts (usablePath :210-217, readWorkspace :310-378), so a new daemon refusal or dropped value must be mirrored here; export a shared predicate the next time that reader is touched.
 export async function workspaceManifestReadable(
   workspaceId: string,
 ): Promise<boolean> {
@@ -187,6 +212,7 @@ export async function workspaceManifestReadable(
       manifest.workspaceId === workspaceId) &&
     (manifest.targetId === undefined ||
       manifest.targetId === CANOPY_IN_PROCESS_WORKER_TARGET_ID) &&
+    // shortcut: main can't see the daemon's authority id before the host lookup, so any recorded one stays in process; compare it if desktop starts writing one.
     manifest.authorityId === undefined &&
     classifyPersistedWorkspaceOwner(manifest.owner).kind !== 'malformed' &&
     recordedPath(manifest.repoPath) &&
@@ -196,6 +222,12 @@ export async function workspaceManifestReadable(
   );
 }
 
+/**
+ * Pre-contact admission for a daemon diff read (CAN-4729): the daemon's own
+ * recorded resolver (recorded-worker-git-hosts.ts), over these records, names
+ * main's checkout `repoPath`. The manifest check adds main's stricter
+ * authority rule. A refusal or a throw lists in process.
+ */
 export async function diffScopeAdmitted(
   params: WorkerGitDiffGetParams,
   repoPath: string,
@@ -218,6 +250,7 @@ export async function diffScopeAdmitted(
   );
 }
 
+/** One implementation: the core-runtime check over the desktop sources. */
 export async function validateWorktreeHealth(
   projectId: string,
   worktreeId: string,
@@ -231,10 +264,13 @@ export async function validateWorktreeHealth(
   );
 }
 
+/** Opt-in stats phase: short decodes, enumeration outside bindings, included IDs lazy. */
 export function validateWorktreeHealthForStats(
   projectId: string,
   worktreeId: string,
 ): Promise<WorktreeHealthIssue | null> {
+  // Keeps the stats request's ID and tags the health check's own launches
+  // for diagnostic attribution (CAN-4397).
   return runWithGitRequestContext(
     {
       source: 'worktree-health',
@@ -274,11 +310,13 @@ async function validateWorktreeHealthForStatsInContext(
         };
       },
       listRepositoryEntries: async () => {
-        const config = await readConfig().catch((): WorkspaceConfigFile => ({
-          version: 1,
-          type: 'multi-repo',
-          repos: [],
-        }));
+        const config = await readConfig().catch(
+          (): WorkspaceConfigFile => ({
+            version: 1,
+            type: 'multi-repo',
+            repos: [],
+          }),
+        );
         return listWorkspaceWorktreeRepoEntriesFromConfig(worktreePath, config);
       },
       readWorktreeRow: async () =>
@@ -292,6 +330,11 @@ async function validateWorktreeHealthForStatsInContext(
   }
 }
 
+/**
+ * `internal.worktree.health.record` after a check, then the legacy
+ * `worktree:health-check` response, with a best-effort row when the worktree
+ * is not in its list.
+ */
 export async function completeWorktreeHealthCheck(
   projectId: string,
   worktreeId: string,

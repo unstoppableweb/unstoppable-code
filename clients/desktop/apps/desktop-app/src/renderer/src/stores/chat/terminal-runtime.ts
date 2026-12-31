@@ -1,14 +1,11 @@
+// Claude managed-terminal runtime state sync helpers.
 import type { ClaudeTerminalRuntimeState } from '@canopy/desktop-shared/types';
 import { parseChatAgentSentInfo } from '@canopy/protocol/remote-control/shell';
-import {
-  useClaudeTerminalStore,
-  type ClaudeTerminalClientState,
-} from '@/stores/claudeTerminalStore';
+import type { ClaudeTerminalClientState } from '@/stores/claudeTerminalStore';
 import type { ChatTab, QueuedChatMessage } from './types';
 import { nextMsgId } from './ids';
 import { newestUserTurnHasText } from './transcript-dedupe';
 import { resolveTabProviderType } from './tab-utils';
-import { runtimeRunsTurn } from './runtime-runs-turn';
 import { chatStoreApi } from './store-ref';
 
 export function mergeClaudeTerminalRuntimeState(
@@ -130,50 +127,14 @@ export function syncClaudeTerminalRuntimeStateToChatTab(
   });
 }
 
-export function endClaudeTerminalSend(
-  target: Pick<
-    ClaudeTerminalClientState,
-    'projectId' | 'worktreeId' | 'chatId'
-  >,
-  statusWithoutTurn: ChatTab['status'],
-): void {
-  const { projectId, worktreeId, chatId } = target;
-  const key = `${projectId}/${worktreeId}`;
-  const terminals = useClaudeTerminalStore.getState();
-  const chats = chatStoreApi().getState();
-  const turnRuns =
-    terminals.getStateForChat(projectId, worktreeId, chatId)?.turnState ===
-      'running' || runtimeRunsTurn(chats.runtimeByChatId[chatId]);
-  const wasStreaming =
-    chats.worktreeChats[key]?.tabs.find((tab) => tab.id === chatId)?.status ===
-    'streaming';
-  terminals.clearAutoSendPending(projectId, worktreeId, chatId);
-  if (!turnRuns && !wasStreaming) return;
-  const status = turnRuns ? 'streaming' : statusWithoutTurn;
-  chatStoreApi().setState((state) => {
-    const scope = state.worktreeChats[key];
-    if (!scope?.tabs.some((tab) => tab.id === chatId && tab.status !== status))
-      return state;
-    return {
-      worktreeChats: {
-        ...state.worktreeChats,
-        [key]: {
-          ...scope,
-          tabs: scope.tabs.map((tab) =>
-            tab.id === chatId ? { ...tab, status } : tab,
-          ),
-        },
-      },
-    };
-  });
-}
-
 export function appendConsumedClaudeTerminalInitialPrompt(
   tab: ChatTab,
   queuedMessage: QueuedChatMessage,
   submittedAt: number,
   messageIds?: { userMessageId: string; turnTimerMessageId: string },
 ): ChatTab {
+  // Main-accepted input is matched by its id, never by text, so an identical
+  // typed turn cannot absorb or lend agent attribution.
   const acceptedInputId = queuedMessage.dispatchOptions?.acceptedInputId
     ? (messageIds?.userMessageId ??
       queuedMessage.dispatchOptions.acceptedInputId)

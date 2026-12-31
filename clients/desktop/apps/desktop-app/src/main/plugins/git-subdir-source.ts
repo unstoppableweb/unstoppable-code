@@ -3,14 +3,21 @@ import * as path from 'path';
 import { assertCommitReachable, fetchRepoRevision } from '../lib/git';
 import { isPathInside } from '../lib/path-safety';
 
+/** A validated `{"source":"git-subdir"}` marketplace entry. */
 export interface GitSubdirSource {
   url: string;
+  /** `/`-joined segments; empty means the repository root. */
   path: string;
   ref?: string;
   sha?: string;
+  /**
+   * CAN-9546: a shared Bot's pinned `sha`, which must be reachable from this
+   * tip of the listing (its ref, its sha or `HEAD`), validated by the caller.
+   */
   reachableFrom?: string;
 }
 
+/** Refusal texts never echo the manifest's path, ref or sha. */
 export const GIT_SUBDIR_INVALID_MESSAGE =
   "This plugin's source location is not valid. Ask its marketplace publisher to fix it.";
 export const GIT_SUBDIR_FETCH_FAILED_MESSAGE =
@@ -20,8 +27,15 @@ export const REVIEWED_REVISION_UNAVAILABLE_MESSAGE =
 export const GIT_SUBDIR_FOLDER_MISSING_MESSAGE =
   "This plugin's folder was not found in its repository.";
 
+/** Carries fixed text only; any other failure is logged and replaced. */
 class GitSubdirRefusal extends Error {}
 
+/**
+ * Fetch `source` at its pinned revision into `stageDir`, then make its `path`
+ * subdirectory the plugin root at `cacheDir`, carrying the fetch's `.git` so
+ * the copy's HEAD stays the installed commit. Returns that commit. On failure
+ * nothing is left at `stageDir` or `cacheDir`.
+ */
 export async function materializeGitSubdir(
   source: GitSubdirSource,
   stageDir: string,
@@ -66,6 +80,7 @@ export async function materializeGitSubdir(
     } catch {
       throw new GitSubdirRefusal(GIT_SUBDIR_FOLDER_MISSING_MESSAGE);
     }
+    // Decided on the real path: a link may lead out of the clone or into .git.
     if (
       !isPathInside(stageReal, subdirReal) ||
       isPathInside(gitReal, subdirReal)
@@ -88,6 +103,7 @@ export async function materializeGitSubdir(
         .rm(cacheDir, { recursive: true, force: true })
         .catch(() => undefined);
     if (error instanceof GitSubdirRefusal) throw error;
+    // Raw fs errors name the manifest's path: log them, show fixed text.
     process.stderr.write(
       `[plugins] git-subdir install failed: ${error instanceof Error ? error.message : String(error)}\n`,
     );

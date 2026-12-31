@@ -7,7 +7,6 @@ import {
 } from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
-import { deferredToolsCatalogEntry } from '@canopy/core-runtime/node/agent/deferred-tools/catalog-logic';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   CORE_AGENT_DEFERRED_TOOLS_GRANTS,
@@ -18,6 +17,7 @@ import {
   type CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS,
   type CORE_AGENT_DEFERRED_TOOLS_RELOAD_INSTRUCTION_DEFINITIONS,
   type CanopyCallerDescriptor,
+  type CatalogEntry,
   type CoreAgentDeferredToolsHostError,
   type CoreAgentDeferredToolsHostRequestPayload,
   type CoreAgentDeferredToolsHostRequestRespondParams,
@@ -25,6 +25,7 @@ import {
   type CoreAgentDeferredToolsHostResponsePayload,
   type DeferredToolsCatalogSnapshotEntry,
   type DeferredToolsLoadParamsSchema,
+  type DeferredToolsProvider,
   type DeferredToolsReloadAck,
   type DeferredToolsReloadCancelParams,
   type DeferredToolsReloadStatusParams,
@@ -37,6 +38,15 @@ import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
 } from './electron-daemon-access';
+
+/*
+ * `core.agent.deferredTools.*` over core-daemon (CAN-9909).
+ *
+ * Routes `core.agent.deferredTools.search` and `.load` through core-daemon on
+ * darwin, linux, and win32 (see {@link DAEMON_DEFERRED_TOOLS_PLATFORMS}),
+ * servicing host-owned catalog snapshot reads and CAN-4127 reload admissions
+ * over the proven-peer `core.agent.deferredTools.hostRequests` reverse bridge.
+ */
 
 export const DAEMON_DEFERRED_TOOLS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
@@ -54,6 +64,7 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
+/** Whether deferred tools route to core-daemon on this host (CAN-9909). */
 export function selectDaemonDeferredTools(
   platform: PlatformOperatingSystem | null = hostPlatform(),
 ): boolean {
@@ -78,8 +89,14 @@ export type DeferredToolsDaemonClient = Pick<
   'query' | 'instruction' | 'openStream' | 'signal'
 >;
 
+export type DeferredToolsHostRequestHandler = (
+  payload: CoreAgentDeferredToolsHostRequestPayload,
+  signal: AbortSignal,
+) => Promise<CoreAgentDeferredToolsHostResponsePayload>;
+
 export interface DaemonDeferredToolsRouteOptions {
   readonly connect: () => Promise<DeferredToolsDaemonClient>;
+  readonly handleHostRequest?: DeferredToolsHostRequestHandler;
 }
 
 export interface DaemonDeferredToolsRoute {
@@ -115,18 +132,83 @@ const DEFERRED_TOOLS_CATALOG_CALLER: CanopyCallerDescriptor = {
   grants: [CORE_AGENT_DEFERRED_TOOLS_GRANTS.search],
 };
 
+function projectCatalogEntryForProvider(
+  entry: CatalogEntry,
+  provider: DeferredToolsProvider,
+): DeferredToolsCatalogSnapshotEntry | null {
+  const content = entry.content;
+  if (content.kind === 'skill') {
+    if (!content.selectionRef) return null;
+    return {
+      kind: 'skill',
+      name: entry.name,
+      description: entry.description,
+      ...(entry.sourceLabel !== undefined
+        ? { sourceLabel: entry.sourceLabel }
+        : {}),
+      availability: entry.availability,
+      selectionRef: content.selectionRef,
+    };
+  }
+  if (content.kind === 'plugin') {
+    const harness = content.harnesses?.[provider];
+    if (!content.selectionRef || !harness) return null;
+    return {
+      kind: 'plugin',
+      name: entry.name,
+      description: entry.description,
+      ...(entry.sourceLabel !== undefined
+        ? { sourceLabel: entry.sourceLabel }
+        : {}),
+      availability: entry.availability,
+      selectionRef: content.selectionRef,
+      harness: {
+        supported: harness.supported,
+        enabled: harness.enabled,
+        installed: harness.installed,
+        members: harness.members.map((member) => ({
+          kind: member.kind,
+          name: member.name,
+          description: member.description,
+        })),
+      },
+    };
+  }
+  if (content.kind === 'mcp_server') {
+    if (!content.selectionRef) return null;
+    return {
+      kind: 'mcp_server',
+      name: entry.name,
+      description: entry.description,
+      ...(entry.sourceLabel !== undefined
+        ? { sourceLabel: entry.sourceLabel }
+        : {}),
+      ...(content.configName !== undefined
+        ? { configName: content.configName }
+        : {}),
+      ...(content.transport !== undefined
+        ? { transport: content.transport }
+        : {}),
+      selectionRef: content.selectionRef,
+    };
+  }
+  return null;
+}
+
 async function handleDesktopDeferredToolsHostRequest(
   payload: CoreAgentDeferredToolsHostRequestPayload,
   signal: AbortSignal,
 ): Promise<CoreAgentDeferredToolsHostResponsePayload> {
   if (payload.action === 'catalog.read') {
-    const [{ resolveDeferredToolSelections }, { getActiveDesktopRuntime }] =
-      await Promise.all([
-        import('../deferred-tools/selections'),
-        import('./desktop-runtime'),
-      ]);
+    const [
+      { resolveEffectivePluginSelectionRefs },
+      { getActiveDesktopRuntime },
+    ] = await Promise.all([
+      import('../plugins/plugin-resolver'),
+      import('./desktop-runtime'),
+    ]);
     const selections = payload.pluginSelections;
-    const effective = await resolveDeferredToolSelections({
+    const effective = await resolveEffectivePluginSelectionRefs({
       collectionIds: selections?.collectionIds ?? [],
       skillRefs: selections?.skillRefs ?? [],
       pluginRefs: selections?.pluginRefs ?? [],
@@ -153,7 +235,7 @@ async function handleDesktopDeferredToolsHostRequest(
     );
     const projected: DeferredToolsCatalogSnapshotEntry[] = [];
     for (const entry of entries) {
-      const mapped = deferredToolsCatalogEntry(entry, payload.provider);
+      const mapped = projectCatalogEntryForProvider(entry, payload.provider);
       if (mapped) projected.push(mapped);
     }
     return {
@@ -183,6 +265,8 @@ async function handleDesktopDeferredToolsHostRequest(
   const { deferredToolsReloadCoordinator } =
     await import('../deferred-tools/reload-coordinator');
   if (payload.action === 'reload.begin' || payload.action === 'reload.finish') {
+    // Begin and finish are read-only compatibility: they report the reload
+    // the coordinator drives and never advance it.
     const ack = deferredToolsReloadCoordinator.status({
       scope: {
         projectId: payload.recipient.workspaceId,
@@ -209,10 +293,6 @@ async function handleDesktopDeferredToolsHostRequest(
     });
     return { action: 'reload.cancel', ack };
   }
-  const { assertDeferredToolsUsable } =
-    await import('../deferred-tools/selections');
-  await assertDeferredToolsUsable(payload.additions);
-  signal.throwIfAborted();
   const admission = await deferredToolsReloadCoordinator.request({
     scope: {
       projectId: payload.recipient.workspaceId,
@@ -259,6 +339,8 @@ function serializeHostError(error: unknown): CoreAgentDeferredToolsHostError {
 export function createDaemonDeferredToolsRoute(
   options: DaemonDeferredToolsRouteOptions,
 ): DaemonDeferredToolsRoute {
+  const handleHostRequest =
+    options.handleHostRequest ?? handleDesktopDeferredToolsHostRequest;
   let closed = false;
   let opening: Promise<DeferredToolsDaemonClient> | undefined;
   let activeBridge:
@@ -338,10 +420,7 @@ export function createDaemonDeferredToolsRoute(
         }
         const controller = new AbortController();
         inFlightRequests.set(item.requestId, controller);
-        void handleDesktopDeferredToolsHostRequest(
-          item.payload,
-          controller.signal,
-        )
+        void handleHostRequest(item.payload, controller.signal)
           .then(
             (
               value,
@@ -477,4 +556,9 @@ export function getDaemonDeferredToolsRoute(): DaemonDeferredToolsRoute {
       : connectUnsupportedPlatformDeferredToolsClient,
   });
   return defaultRoute;
+}
+
+export function closeDaemonDeferredToolsRoute(): void {
+  defaultRoute?.close();
+  defaultRoute = undefined;
 }

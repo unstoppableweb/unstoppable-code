@@ -110,6 +110,8 @@ function repoEntry(value: unknown): value is Record<string, unknown> & {
   );
 }
 
+/** Compute all edits before touching either file. Only the peer supplies local
+ * selections. Existing members can be addressed entirely by their portable ID. */
 function editManifest(
   file: Record<string, unknown>,
   config: WorkspaceConfigFile,
@@ -387,6 +389,8 @@ export async function applySourceChangesOnDaemon(
             'checkout-unavailable',
             'The checkout could not be resolved.',
           );
+        // A single project can repair its invalid primary config. Other read
+        // failures, including an unreadable secondary candidate, must surface.
         const existing = await reach.config
           .read(root)
           .catch((error: unknown) => {

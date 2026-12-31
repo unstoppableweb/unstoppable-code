@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,6 +24,7 @@ export interface RecordingSecureFiles extends PlatformSecureFileServices {
   readonly synced: string[];
 }
 
+/** Reports every path private unless `refuse` names it; never changes modes. */
 export function recordingSecureFiles(
   refuse: (request: PlatformPermissionRequest) => boolean = () => false,
 ): RecordingSecureFiles {
@@ -58,10 +60,16 @@ export interface StoreFolder {
     readonly openBusyTimeoutMs?: number;
     readonly folder?: string;
   }): Promise<VaultStoreOpenResult>;
+  /** Opens and fails the test unless the store opened. */
   opened(faults?: VaultStoreFaults): Promise<VaultStore>;
   remove(): void;
 }
 
+/**
+ * The time every fixture store commits at. A reader over such a store takes
+ * the same clock: tombstones are kept 30 days from their commit, so one read
+ * with the real clock sees them as expired from 2026-11-28 on.
+ */
 export const storeFixtureClock = (): Date =>
   new Date('2026-10-29T12:00:00.000Z');
 
@@ -123,4 +131,63 @@ export function putIntent(
     expectedRevision: null,
     receipt: new Uint8Array(32).fill(7),
   };
+}
+
+export function intentKeys(store: VaultStore): string[] {
+  return store.listIntents().map((intent) => intent.idempotencyKey);
+}
+
+const STORE_CHILD_SPAWN_TIMEOUT_MS = 60_000;
+
+/**
+ * The jest timeout for a test that runs `spawns` store children. A `tsx`
+ * child takes over a second to start under load, past jest's 5 s default.
+ */
+export function storeChildTestTimeout(spawns: number): number {
+  return spawns * STORE_CHILD_SPAWN_TIMEOUT_MS + 10_000;
+}
+
+/**
+ * Opens the store in `store-child.fixture.ts` and returns what it printed.
+ * `fileSizeBlocks` caps the child's files with `ulimit -f` (POSIX only).
+ */
+export function runStoreChild(
+  folder: string,
+  options: {
+    readonly mode?: 'commit-large';
+    readonly fileSizeBlocks?: number;
+  } = {},
+): unknown {
+  const [node, ...args] = [
+    process.execPath,
+    '--disable-warning=ExperimentalWarning',
+    '--import',
+    'tsx',
+    // Resolved here: the child loads this module as ESM, without __dirname.
+    join(__dirname, 'store-child.fixture.ts'),
+    folder,
+    ...(options.mode ? [options.mode] : []),
+  ];
+  const spawnOptions = {
+    encoding: 'utf8',
+    timeout: STORE_CHILD_SPAWN_TIMEOUT_MS,
+  } as const;
+  const result =
+    options.fileSizeBlocks === undefined
+      ? spawnSync(node, args, spawnOptions)
+      : spawnSync(
+          '/bin/sh',
+          [
+            '-c',
+            `ulimit -f ${String(options.fileSizeBlocks)} && exec "$0" "$@"`,
+            node,
+            ...args,
+          ],
+          spawnOptions,
+        );
+  if (result.status !== 0 || result.stderr !== '')
+    throw new Error(
+      `The store child failed (${String(result.status)}): ${result.stderr}`,
+    );
+  return JSON.parse(result.stdout);
 }

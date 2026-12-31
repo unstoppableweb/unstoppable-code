@@ -37,10 +37,17 @@ export type ProjectDiscoveryCaller =
     }
   | { kind: 'app_advisor'; chatId: string }
   | {
+      /**
+       * A pipeline or automation run, authorized by the run's owner. An
+       * agent-originated run also carries the recording agent's chat (D11),
+       * whose own access applies to bot targets.
+       */
       kind: 'pipeline';
       owner: ProjectOwnerContext;
       agentOrigin?: AgentSenderRuntimeSource;
     };
+
+export { isProjectDiscoveryActionType } from '@canopy/desktop-shared/lib/project-discovery';
 
 function sortValue(
   row: {
@@ -56,6 +63,7 @@ function sortValue(
   return (sort === 'created_at' ? row.createdAt : row.lastActivityAt) ?? '';
 }
 
+/** Explicit metadata allowlist: activity, health and runtime samples stay live. */
 function taskIncarnation(row: ProjectTaskRow): string {
   const details = row.details;
   return JSON.stringify({
@@ -97,6 +105,8 @@ async function bindingFor(
     action.type === 'projects.list'
       ? null
       : await requireAuthorizedProject(action.projectId, caller);
+  // Authorization itself awaits metadata reads. Drain changes queued during
+  // those reads before accepting an account-bound result or continuation.
   await service.whenIdle();
   if (accountEpoch !== service.accountEpoch())
     throw new DiscoveryError(
@@ -118,6 +128,11 @@ async function bindingFor(
 }
 
 export interface ProjectDiscoveryOptions {
+  /**
+   * The calling Bot's pinned project ids, in pin order (BOTS-05 P3):
+   * `projects.list` returns the matching ones first. A listing keeps the
+   * order of its first page when the pins change while it pages.
+   */
   pinnedProjectIds?: readonly string[];
 }
 
@@ -155,11 +170,13 @@ export async function dispatchProjectDiscoveryAction(
         false,
         options.pinnedProjectIds ?? [],
       );
+      // A few rows at a time: each code row reads its checkouts' origins.
       const items = await mapWithConcurrency(
         page.items,
         HYDRATE_CONCURRENCY,
         hydrateProjectRow,
       );
+      // Recheck the page's target owners after asynchronous metadata reads.
       const authorizedNow = await listProjectCandidates(input, caller);
       for (const candidate of page.items) {
         const current = authorizedNow.find(

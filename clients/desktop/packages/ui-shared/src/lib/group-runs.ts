@@ -1,9 +1,14 @@
 export interface GroupRun<T> {
   key: string;
+  /** Zero-based occurrence of this key, unique with `key` across runs. */
   occurrence: number;
   rows: T[];
 }
 
+/**
+ * Splits rows into contiguous same-group runs without reordering them, so a
+ * ranked list can show a heading per run instead of regrouping its rows.
+ */
 export function groupContiguousRuns<T>(
   rows: readonly T[],
   groupKey: (row: T) => string,

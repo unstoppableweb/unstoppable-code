@@ -1,11 +1,12 @@
 export * from '@canopy/desktop-shared/node/opencode/mcp-servers';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import type { McpServer } from '@agentclientprotocol/sdk/unstable';
+import type { McpServer } from '@agentclientprotocol/sdk';
 import { type OpenCodeMcpLaunch } from '@canopy/desktop-shared/node/opencode/mcp-servers';
 import { openCodeHostPort } from '@canopy/core-runtime/node/agent/providers/opencode';
 import type { ProviderStdioMcpBroker } from '@canopy/core-runtime/node/agent/providers/shared';
 
+/** ACP receives only broker rendezvous, never selected credentials or a CWD wrapper. */
 export async function openOpenCodeMcpRoutes(input: {
   servers: readonly OpenCodeMcpLaunch[];
   cwd: string;

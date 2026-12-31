@@ -3,6 +3,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { threadId } from 'node:worker_threads';
 
+/**
+ * Cross-process reader lease (CAN-7843). Each thread that observes plugin
+ * copy references publishes its whole process history to
+ * `<data>/plugin-copy-readers/<pid>-<thread>-<nonce>.json`, so a sweep in any
+ * process keeps what another live process may still hand to a session.
+ */
 export interface PluginCopyReaderEvidence {
   readonly full: boolean;
   readonly texts: readonly string[];
@@ -17,7 +23,9 @@ export type PluginCopyReaderLeases =
   | { readonly state: 'uncertain' };
 
 const leaseVersion = 1;
+// The nonce keeps a dead holder's removal from ever matching a reused PID's lease.
 const leaseName = /^([1-9]\d{0,9})-(\d{1,10})-[0-9a-f]{16}\.json$/;
+// Writer history is capped at a million characters; JSON escaping stays below this.
 const maxLeaseBytes = 16 * 1024 * 1024;
 const holder = `${process.pid}-${threadId}`;
 const leaseFile = `${holder}-${randomBytes(8).toString('hex')}.json`;
@@ -37,12 +45,14 @@ export function pluginCopyReaderLeaseDirectory(managedRoot: string): string {
 
 let evidence: (() => PluginCopyReaderEvidence) | undefined;
 let generation = 0;
+/** Lease directory -> generation last written there. */
 const published = new Map<string, number>();
 const pruned = new Set<string>();
 let flushing = false;
 let retry: ReturnType<typeof setTimeout> | undefined;
 let retryDelayMs = 1_000;
 
+/** Never blocks the caller's read: the grace period covers the write's latency. */
 export function publishPluginCopyReaderLease(
   managedRoot: string,
   current: () => PluginCopyReaderEvidence,
@@ -60,12 +70,16 @@ async function writeLease(
   body: string,
 ): Promise<'written' | 'gone' | 'failed'> {
   try {
+    // Never recreate a removed data directory: its copies went with it.
     await fs.promises.mkdir(directory);
   } catch (error) {
     if (errorCode(error) === 'ENOENT') return 'gone';
     if (errorCode(error) !== 'EEXIST') return 'failed';
   }
   try {
+    // In place, not renamed: a torn write never parses, so sweeps read it as
+    // uncertain and keep every copy, where a failed rename would leave an
+    // older, narrower lease standing.
     await fs.promises.writeFile(path.join(directory, leaseFile), body, {
       mode: 0o600,
     });
@@ -80,6 +94,7 @@ async function flushLeases(): Promise<void> {
   flushing = true;
   let failed = false;
   try {
+    // Rechecked after every await: a newer observation rewrites before this settles.
     for (;;) {
       const stale = Array.from(published).filter(
         ([, written]) => written !== generation,
@@ -116,6 +131,7 @@ async function flushLeases(): Promise<void> {
   retryDelayMs = Math.min(retryDelayMs * 2, 60_000);
 }
 
+/** Only ESRCH proves the holder gone; EPERM and anything else keep its lease. */
 function hasExited(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -125,6 +141,7 @@ function hasExited(pid: number): boolean {
   }
 }
 
+/** Removes the named lease once its holder has exited; the nonce spares a reused PID's. */
 async function releaseIfExited(
   directory: string,
   name: string,
@@ -137,6 +154,10 @@ async function releaseIfExited(
   return true;
 }
 
+/**
+ * Once per directory per process: sweeps skip lease reads while nothing is
+ * retired, so exited readers' leases would otherwise accumulate.
+ */
 async function pruneExitedLeases(directory: string): Promise<void> {
   const names = await fs.promises.readdir(directory).catch(() => []);
   for (const name of names) {
@@ -177,6 +198,10 @@ async function readLease(
   }
 }
 
+/**
+ * Every other live thread's history; this thread's own is in memory. Any
+ * lease, holder or entry that cannot be judged makes the answer uncertain.
+ */
 export async function readOtherPluginCopyReaderLeases(
   managedRoot: string,
 ): Promise<PluginCopyReaderLeases> {
@@ -192,6 +217,7 @@ export async function readOtherPluginCopyReaderLeases(
   const found: PluginCopyReaderEvidence[] = [];
   for (const name of names) {
     const owner = leaseName.exec(name);
+    // Any other .json may be a newer lease format; OS litter such as .DS_Store is not.
     if (!owner) {
       if (name.toLowerCase().endsWith('.json')) return { state: 'uncertain' };
       continue;

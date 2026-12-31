@@ -9,14 +9,17 @@ import {
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
 import {
+  CoreWorkspaceSourceRepoInitializeParamsSchema,
   CoreWorkspaceCompositionPromoteParamsSchema,
   CoreWorkspaceCompositionPromoteResultSchema,
   CoreWorkspaceSourceChangesApplyParamsSchema,
   CoreWorkspaceSourceChangesApplyResultSchema,
   type CoreWorkspaceSourceChangesApplyResult,
   type CoreWorkspaceCompositionPromoteResult,
+  CoreWorkspaceSourceRepoInitializeResultSchema,
   MUTATION_FENCE_RESERVED_WORKSPACE_IDS,
   type CanopyCallerDescriptor,
+  type CoreWorkspaceSourceRepoInitializeResult,
 } from '@canopy/protocol/canopy-core';
 import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/lib/background-service-status';
 import { isDaemonRoutableWindowCaller } from '../canopy-runtime/daemon-routable-caller';
@@ -29,6 +32,11 @@ import {
 } from './daemon-workspace-metadata-route';
 import { isWritableScope } from './read-only-scope';
 
+/**
+ * Multi-repo source repository initialization
+ * (`core.workspace.sourceRepo.initialize`) routed to `core-daemon` on macOS,
+ * Linux, and Windows (CAN-9912).
+ */
 export const DAEMON_WORKSPACE_SOURCE_REPO_INIT_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -37,6 +45,8 @@ export const DAEMON_WORKSPACE_SOURCE_REPO_INIT_PLATFORMS: Readonly<
   win32: true,
 };
 
+const SOURCE_REPO_INIT = 'core.workspace.sourceRepo.initialize';
+/** Offered only to the launching desktop's proven peer (`core.worktree.write`). */
 const PEER_ONLY_OPERATION = 'core.worktree.hooks.setPaused';
 
 export interface DaemonSourceRepoInitClient {
@@ -46,13 +56,18 @@ export interface DaemonSourceRepoInitClient {
 }
 
 export interface DaemonSourceRepoInitRouteOptions {
+  /** Test-only; production reads the host's platform. */
   readonly platform?: PlatformOperatingSystem | null;
+  /** False while the daemon is latched unreachable: no attach is tried. */
   readonly reachable?: () => boolean;
+  /** Main's own session; throws an unreachable daemon as such. */
   readonly session: () => Promise<DaemonSourceRepoInitClient>;
+  /** Why an error means no daemon was reached, or null. */
   readonly unreachableReason: (
     error: unknown,
   ) => BackgroundServiceUnreachableReason | null;
   readonly onFallback?: (reason: BackgroundServiceUnreachableReason) => void;
+  /** Called with each routed initialization's settlement, so shutdown can wait. */
   readonly track?: (pending: Promise<unknown>) => void;
 }
 
@@ -75,10 +90,20 @@ export interface DaemonSourceRepoInitRoute {
   apply(
     request: SourceChangeRequest,
   ): Promise<CoreWorkspaceSourceChangesApplyResult | null>;
+  /**
+   * Returns the daemon result when the daemon initialized source control, or
+   * `null` to keep it in process when unselected or unadvertised. Pre-send
+   * daemon outages fail closed with `unavailable`.
+   */
+  initializeSourceRepo(request: {
+    readonly workspaceId: string;
+    readonly repoName?: string;
+  }): Promise<CoreWorkspaceSourceRepoInitializeResult | null>;
 }
 
 const maybeInitialized = new WeakSet<object>();
 
+/** True for the route's own "may have been initialized" refusal. */
 export function mayHaveBeenInitialized(error: unknown): boolean {
   return (
     typeof error === 'object' && error !== null && maybeInitialized.has(error)
@@ -94,7 +119,9 @@ function mayHaveCompleted(
     message:
       operation === 'core.workspace.sourceChanges.apply'
         ? 'The source changes may have been saved. Check the project before trying again.'
-        : 'The project may have been promoted. Check it before trying again.',
+        : operation === 'core.workspace.composition.promote'
+          ? 'The project may have been promoted. Check it before trying again.'
+          : 'Source control initialization for this project may have completed. Check the project before trying again.',
     details: { idempotencyKey },
     retry: { kind: 'after_refresh', resource: 'workspaces' },
   });
@@ -137,6 +164,23 @@ export function createDaemonSourceRepoInitRoute(
     return pending;
   }
   return {
+    initializeSourceRepo(request) {
+      const key = randomUUID();
+      const params = CoreWorkspaceSourceRepoInitializeParamsSchema.safeParse({
+        ...request,
+        _meta: { idempotencyKey: key },
+      });
+      if (!params.success) return Promise.resolve(null);
+      return send(SOURCE_REPO_INIT, key, async (client) =>
+        CoreWorkspaceSourceRepoInitializeResultSchema.parse(
+          await client.instruction(
+            'core.workspace.sourceRepo.initialize',
+            params.data,
+            { signal: client.signal, metadata: { idempotencyKey: key } },
+          ),
+        ),
+      );
+    },
     promote(request) {
       const key = randomUUID();
       const params = CoreWorkspaceCompositionPromoteParamsSchema.parse({
@@ -205,6 +249,17 @@ export function registerDaemonSourceRepoInitRoute(
   return () => {
     if (activeRoute === route) activeRoute = null;
   };
+}
+
+export function routeWorkspaceSourceRepoInit(
+  request: { readonly workspaceId: string; readonly repoName?: string },
+  caller: CanopyCallerDescriptor | undefined,
+): Promise<CoreWorkspaceSourceRepoInitializeResult | null> {
+  return (
+    routableSourceWrites(request.workspaceId, caller)?.initializeSourceRepo(
+      request,
+    ) ?? Promise.resolve(null)
+  );
 }
 
 export function routableSourceWrites(

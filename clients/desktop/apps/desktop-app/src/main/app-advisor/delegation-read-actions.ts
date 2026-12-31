@@ -1,16 +1,33 @@
 import type {
+  AppAdvisorAction,
   AppAdvisorActionResponse,
   AppAdvisorJson,
 } from '@canopy/desktop-shared/types';
-import type * as DelegationService from '../agents/delegation/service';
-import {
-  readDelegationRootsInDaemon,
-  readDelegationTranscriptPageInDaemon,
-  readDelegationTreeInDaemon,
-} from '../canopy-runtime/daemon-delegation-route';
 import { validateId } from '../lib/validation';
-import type { DelegationReadAction } from './delegation-read-action';
 
+export type DelegationReadAction = Extract<
+  AppAdvisorAction,
+  {
+    type:
+      | 'delegation.tree'
+      | 'delegation.roots'
+      | 'delegation.transcript'
+      | 'delegation.worktree_summary'
+      | 'delegation.read_changes';
+  }
+>;
+export function isDelegationReadAction(
+  action: AppAdvisorAction,
+): action is DelegationReadAction {
+  return [
+    'delegation.tree',
+    'delegation.roots',
+    'delegation.transcript',
+    'delegation.worktree_summary',
+    'delegation.read_changes',
+  ].includes(action.type);
+}
+/** Convert known portable DTOs without bypassing the action JSON contract. */
 function json(value: unknown): AppAdvisorJson {
   if (value === null || typeof value === 'string' || typeof value === 'boolean')
     return value;
@@ -23,9 +40,6 @@ function json(value: unknown): AppAdvisorJson {
     return result;
   }
   throw new Error('Invalid delegation projection');
-}
-function mainReads(): Promise<typeof DelegationService> {
-  return import('../agents/delegation/service');
 }
 export async function dispatchDelegationReadAction(
   action: DelegationReadAction,
@@ -43,38 +57,31 @@ export async function dispatchDelegationReadAction(
     };
   }
   try {
+    const service = await import('../agents/delegation/service');
     switch (action.type) {
-      case 'delegation.tree': {
-        const target = {
-          projectId: action.projectId,
-          worktreeId: action.worktreeId,
-          chatId: action.chatId,
-        };
-        const tree = await readDelegationTreeInDaemon(target, async () => ({
-          ok: true,
-          entries: await (
-            await mainReads()
-          ).readManagedDelegationTreeForUser(target),
-        }));
-        if (!tree.ok) throw new Error(tree.error);
-        return { ok: true, result: json(tree.entries) };
-      }
-      case 'delegation.roots': {
-        const scope = {
-          projectId: action.projectId,
-          worktreeId: action.worktreeId,
-        };
+      case 'delegation.tree':
         return {
           ok: true,
           result: json(
-            await readDelegationRootsInDaemon(scope, async () =>
-              (await mainReads()).readManagedDelegationRootsForUser(scope),
-            ),
+            await service.readManagedDelegationTreeForUser({
+              projectId: action.projectId,
+              worktreeId: action.worktreeId,
+              chatId: action.chatId,
+            }),
           ),
         };
-      }
+      case 'delegation.roots':
+        return {
+          ok: true,
+          result: json(
+            await service.readManagedDelegationRootsForUser({
+              projectId: action.projectId,
+              worktreeId: action.worktreeId,
+            }),
+          ),
+        };
       case 'delegation.transcript': {
-        const request = {
+        const result = await service.readManagedDelegationTranscriptForUser({
           projectId: action.projectId,
           worktreeId: action.worktreeId,
           chatId: action.chatId,
@@ -86,12 +93,7 @@ export async function dispatchDelegationReadAction(
           ...(action.runGeneration === undefined
             ? {}
             : { runGeneration: action.runGeneration }),
-        };
-        const result = await readDelegationTranscriptPageInDaemon(
-          request,
-          async () =>
-            (await mainReads()).readManagedDelegationTranscriptForUser(request),
-        );
+        });
         return result.ok
           ? { ok: true, result: json(result) }
           : {
@@ -108,9 +110,7 @@ export async function dispatchDelegationReadAction(
               message: 'Invalid starting revision.',
             },
           };
-        const changes = await (
-          await mainReads()
-        )
+        const changes = await service
           .readManagedDelegationChangesForUser(
             { projectId: action.projectId, worktreeId: action.worktreeId },
             action.delegationId,
@@ -153,9 +153,7 @@ export async function dispatchDelegationReadAction(
         return {
           ok: true,
           result: json(
-            await (
-              await mainReads()
-            ).readManagedDelegationWorktreeSummaryForUser(
+            await service.readManagedDelegationWorktreeSummaryForUser(
               { projectId: action.projectId, worktreeId: action.worktreeId },
               action.delegationId,
               action.revision,

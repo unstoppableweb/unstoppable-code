@@ -18,7 +18,12 @@ const INVALID_REPO =
   'Invalid format. Use a GitHub URL or owner/repo (e.g. acme/plugins).';
 interface RegistrationLease {
   uncertain: boolean;
+  /**
+   * Main answered the write with an explicit failure, which saves nothing. If
+   * no source appears, the reservation is released with this error.
+   */
   rejected?: string;
+  /** Main recorded the rejection, so the banner showing it records nothing. */
   rejectedRecorded?: true;
 }
 
@@ -27,11 +32,19 @@ const reservations = new WeakMap<
   Map<string, RegistrationLease>
 >();
 
+/** Main's refusal of an add before anything was sent: nothing was written. */
 export interface MarketplaceAddSendRefusal {
   readonly error: string;
   readonly recorded?: true;
 }
 
+/**
+ * Main's refusal of a window's add while the background service is
+ * unavailable (CAN-9913), as the renderer receives it: the outage's code and
+ * a code-free unavailable failure that names no effects and no same-key
+ * retry. Only that refusal proves nothing was written; anything else, a
+ * miss included, stays a write that may have happened.
+ */
 export function preSendAddRefusal(
   appError: AppError | undefined,
   failure: IpcOperationFailure | undefined,
@@ -59,6 +72,7 @@ export interface IpcMarketplaceSourceAddOptions {
   readonly list: () => Promise<readonly MarketplaceInfo[]>;
   readonly upsert: (source: MarketplaceInfo) => void;
   readonly operations: MarketplaceSourceOperations;
+  /** The add's rejection as a pre-send refusal, or null when it may have written. */
   readonly readSendRefusal?: (
     error: unknown,
   ) => MarketplaceAddSendRefusal | null;
@@ -102,10 +116,14 @@ export function createIpcMarketplaceSourceAddSession(
       const found = matched(await options.list());
       if (found) {
         options.upsert(found);
+        // A lease becomes uncertain only after its write settles. Keep pending
+        // requests and never clear a newer reservation after an older read completes.
         if (key && lease?.uncertain && leases.get(key) === lease) {
           lease.uncertain = false;
           leases.delete(key);
         }
+        // Registration is direct on desktop. A lost response can be recovered
+        // as an authoritative destination; no cleanup ownership is inferred.
         publish({ phase: 'complete', result: { sourceId: found.id } });
       } else if (
         key &&
@@ -163,6 +181,7 @@ export function createIpcMarketplaceSourceAddSession(
       }
       const lease: RegistrationLease = { uncertain: false };
       leases.set(key, lease);
+      // Refresh and source mutations cannot overlap the registration request.
       const release = options.operations.acquire(null, 'update');
       if (!release) {
         leases.delete(key);
@@ -200,6 +219,8 @@ export function createIpcMarketplaceSourceAddSession(
           if (!result.success) {
             lease.rejected =
               result.error?.trim() || 'Could not add this marketplace.';
+            // Main recorded it; the banner records nothing but links it to
+            // this session.
             linkRecordedAppError(
               result.appError,
               'cloud-marketplace-add-error',
@@ -213,6 +234,8 @@ export function createIpcMarketplaceSourceAddSession(
         options.upsert(marketplace);
         publish({ phase: 'complete', result: { sourceId: source.id } });
       } catch (error) {
+        // A pre-send outage refusal wrote nothing: release the reservation
+        // so the source can be added again once the service is back.
         const refusal = writing
           ? (options.readSendRefusal?.(error) ?? null)
           : null;

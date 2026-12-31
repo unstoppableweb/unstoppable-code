@@ -30,6 +30,11 @@ function agentState(state: string): BackgroundWorkflowAgentProgress['state'] {
   }
 }
 
+/**
+ * An agent's phase in `run.phases`, as the run view assigns it: by title,
+ * else by index. The live journal numbers phases from 0, a finished run's
+ * persisted state from 1, so only the title is reliable.
+ */
 function agentPhase(
   run: WorkflowRunState,
   agent: WorkflowRunState['agents'][number],
@@ -43,15 +48,21 @@ function agentPhase(
     : null;
 }
 
+/**
+ * A workflow run's state as the background drawer shows it: the phase the
+ * running agents are in (else the last one reached) and one line per agent.
+ */
 export function workflowProgressFromRun(
   run: WorkflowRunState,
 ): BackgroundWorkflowProgress {
-  const agents = run.agents.map((agent): BackgroundWorkflowAgentProgress => ({
-    id: agent.agentId || String(agent.index),
-    label: agent.label,
-    state: agentState(agent.state),
-    activity: agent.lastToolSummary ?? null,
-  }));
+  const agents = run.agents.map(
+    (agent): BackgroundWorkflowAgentProgress => ({
+      id: agent.agentId || String(agent.index),
+      label: agent.label,
+      state: agentState(agent.state),
+      activity: agent.lastToolSummary ?? null,
+    }),
+  );
   const running = run.agents.filter(
     (agent, index) => agents[index]?.state === 'running',
   );
@@ -72,6 +83,11 @@ export function workflowProgressFromRun(
   };
 }
 
+/**
+ * Polls a workflow run's state through `readRun` (this computer's file read,
+ * or a paired chat's read on its computer, as the detail modal's
+ * `useWorkflowRun` reads it) until it ends or the caller unsubscribes.
+ */
 export function subscribeWorkflowRunProgress(
   readRun: () => Promise<WorkflowRunState | null>,
   onProgress: (progress: BackgroundWorkflowProgress) => void,
@@ -87,7 +103,9 @@ export function subscribeWorkflowRunProgress(
         onProgress(workflowProgressFromRun(run));
         done = TERMINAL_RUN_STATUSES.has(run.status.toLowerCase());
       }
-    } catch {}
+    } catch {
+      // A failed read keeps the last progress; the next tick tries again.
+    }
     if (!cancelled && !done) {
       timer = setTimeout(() => void tick(), POLL_INTERVAL_MS);
     }

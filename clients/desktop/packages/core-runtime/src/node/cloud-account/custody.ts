@@ -8,16 +8,20 @@ import type {
 } from '../../vault/contracts';
 import { readCloudAccountRecord, type CloudAccountRecord } from './record';
 
+/** The vault family holding the whole Cloud account (CAN-6997). */
 export const CLOUD_ACCOUNT_VAULT_FAMILY = 'cloud-account';
 
+/** Only the daemon owns this record; there is no client writer transfer. */
 export type CloudAccountCustodyState = 'active';
 
 export interface CloudAccountConnectReceipt {
   readonly credentialDigest: string;
+  /** The credential state observed before the command's first probe. */
   readonly credentialGeneration: number;
   readonly completed: boolean;
 }
 
+/** Verified facts, atomically bound to the held credential generation. */
 export interface CloudAccountProvenance {
   readonly credentialGeneration: number;
   readonly credential: 'unknown' | 'accepted' | 'rejected' | 'forbidden';
@@ -27,11 +31,22 @@ export interface CloudAccountProvenance {
 
 export interface CloudAccountCustodyDocument {
   readonly version: 1;
+  /** Trusted Cloud endpoint and namespace binding, never supplied by a client. */
   readonly endpointAuthority: string | null;
   readonly state: CloudAccountCustodyState;
+  /**
+   * Advances on credential or account identity changes and sign-out.
+   * Snapshot-only provisioning and refresh keep the generation. Brokered
+   * requests carry the generation they used, so a late rejection cannot expire a replacement credential.
+   */
   readonly credentialGeneration: number;
   readonly record: CloudAccountRecord | null;
+  /** Old documents may instead carry recorded snapshot validity. */
   readonly provenance?: CloudAccountProvenance;
+  /**
+   * Connect command fences/results, atomically committed with custody. Oldest
+   * write first; bounded to the 64 most recent.
+   */
   readonly connectReceipts?: Readonly<
     Record<string, CloudAccountConnectReceipt>
   >;
@@ -66,15 +81,21 @@ export type CloudAccountCustodyCommit =
       readonly document: CloudAccountCustodyDocument;
       readonly pin: CloudAccountCustodyPin;
     }
+  /** Another write won the compare-and-swap; nothing was written. */
   | { readonly kind: 'superseded' }
   | {
       readonly kind: 'unavailable';
       readonly reason: CloudAccountCustodyUnavailable;
     }
+  /** May have committed; the caller must re-read rather than retry blindly. */
   | { readonly kind: 'outcome_unknown' };
 
 export interface CloudAccountCustody {
   read(): Promise<CloudAccountCustodyRead>;
+  /**
+   * Compare-and-swap on the vault revision. `expected` null creates the only
+   * entry and fails as superseded when one exists.
+   */
   commit(input: {
     readonly expected: CloudAccountCustodyPin | null;
     readonly state: CloudAccountCustodyState;
@@ -86,6 +107,12 @@ export interface CloudAccountCustody {
     >;
     readonly signal?: AbortSignal;
   }): Promise<CloudAccountCustodyCommit>;
+  /**
+   * Replaces unreadable custody, corrupt entries included, with a fresh
+   * signed-out entry (the daemon's counterpart of the app's quarantine reset).
+   * Transient blocks such as a locked key are not reset, and a readable entry
+   * is unchanged.
+   */
   resetUnreadable(
     credentialGeneration: number,
     signal?: AbortSignal,
@@ -93,12 +120,20 @@ export interface CloudAccountCustody {
 }
 
 export interface CloudAccountCustodyOptions {
+  /** Null only for a Cloud-less/test composition. Unbound records cannot travel. */
   readonly endpointAuthority?: string | null;
   readonly repository: () => Promise<VaultRepository>;
+  /** Minted once by trusted daemon composition for this family only. */
   readonly writer: () => Promise<VaultFamilyWriter>;
+  /** Trusted throttled, prompt-free probe when a write finds no held key. */
   readonly probeKeyIfDue?: () => Promise<void>;
 }
 
+/**
+ * Labels are metadata the vault returns without decrypting, so the custody
+ * state stays knowable when the material is unreadable: an unreadable active
+ * entry is replaced, and the family is never left absent.
+ */
 const LABELS: Readonly<Record<CloudAccountCustodyState, string>> = {
   active: 'Cloud account',
 };
@@ -108,6 +143,7 @@ function stateOfLabel(label: string): CloudAccountCustodyState | null {
   return null;
 }
 
+/** Unreadable reasons a reset may replace; the others are transient. */
 const RESETTABLE: ReadonlySet<CloudAccountCustodyUnavailable> = new Set([
   'malformed',
   'ambiguous',
@@ -123,6 +159,10 @@ export type CloudAccountCustodyReset =
 
 const MAX_CONNECT_RECEIPTS = 64;
 
+/**
+ * Records a command's receipt as the most recent. Key order is recency: a
+ * 64-hex command id is never an integer-like key, so it keeps insertion order.
+ */
 export function withConnectReceipt(
   receipts: CloudAccountCustodyDocument['connectReceipts'],
   commandId: string,
@@ -134,6 +174,11 @@ export function withConnectReceipt(
   return Object.fromEntries([...others, [commandId, receipt]]);
 }
 
+/**
+ * Keeps the most recently written receipts, whatever their outcome, so later
+ * failed attempts cannot evict a newer completed one. Evicted commands are
+ * fresh explicit sign-ins requiring a live probe.
+ */
 function retainedConnectReceipts(
   receipts: CloudAccountCustodyDocument['connectReceipts'],
 ): Readonly<Record<string, CloudAccountConnectReceipt>> {
@@ -163,6 +208,8 @@ function encode(
       entry: document.record
         ? {
             ...document.record.entry,
+            // Daemon custody has no detachment-handoff consumer. Desktop owns
+            // its independent pending handoffs; retain only daemon membership.
             organizationAccessLossState: document.record
               .organizationAccessLossState
               ? { ...document.record.organizationAccessLossState, pending: [] }
@@ -295,12 +342,18 @@ function decode(material: Uint8Array): CloudAccountCustodyDocument | null {
     : null;
 }
 
-export { decode as decodeCloudAccountDocument };
-
+/**
+ * Whole-account custody over one entry of the daemon vault. It is a store, not
+ * a policy owner: identity, guest and probe fences live in the authority.
+ * Material copies are zeroed as soon as they are decoded or written.
+ */
 export function createCloudAccountCustody(
   options: CloudAccountCustodyOptions,
 ): CloudAccountCustody {
   const endpointAuthority = options.endpointAuthority ?? null;
+  // The vault mints a family writer once: share one request, retry a failure.
+  // Null when the vault could not mint one (typed by callers). A writer for
+  // another family is a composition bug and still throws.
   let writer: Promise<VaultFamilyWriter> | undefined;
   async function familyWriter(): Promise<VaultFamilyWriter | null> {
     writer ??= options.writer().catch((error: unknown) => {
@@ -317,6 +370,8 @@ export function createCloudAccountCustody(
       throw new Error('Wrong credential writer.');
     return minted;
   }
+  // A thrown vault (disposed, unopened, or refusing this family a writer) is
+  // a typed failure, never an exception to the authority's callers.
   const VAULT_THREW = Object.freeze({
     kind: 'unavailable',
     reason: 'unavailable',
@@ -341,6 +396,7 @@ export function createCloudAccountCustody(
     const repository = await options.repository();
     const held = await entries(repository);
     if (held.length === 0) return { kind: 'absent' };
+    // Two entries mean an interrupted create; never pick one by order.
     if (held.length > 1) return { kind: 'unavailable', reason: 'ambiguous' };
     const [metadata] = held;
     if (!metadata) return { kind: 'absent' };
@@ -387,6 +443,7 @@ export function createCloudAccountCustody(
     return write(input);
   }
 
+  /** One put: a create when `expected` is null, else a revision CAS. */
   async function write(input: CommitInput): Promise<CloudAccountCustodyCommit> {
     const familyWriterValue = await familyWriter();
     if (!familyWriterValue) return VAULT_THREW;
@@ -416,6 +473,7 @@ export function createCloudAccountCustody(
       try {
         return await put();
       } catch {
+        // Cancellation cannot roll back a put already initiated.
         return { kind: 'outcome_unknown' };
       }
     };
@@ -455,6 +513,7 @@ export function createCloudAccountCustody(
     }
   }
 
+  /** Deletes one prior entry; a delete needs no key and is never blocked. */
   async function remove(metadata: VaultEntryMetadata): Promise<boolean> {
     const familyWriterValue = await familyWriter();
     if (!familyWriterValue) return false;
@@ -487,8 +546,13 @@ export function createCloudAccountCustody(
     if (current.kind === 'absent') return { kind: 'absent' };
     if (current.kind === 'ok') return { kind: 'readable' };
     if (!RESETTABLE.has(current.reason)) return current;
+    // An entry this family never labelled cannot be classified safely.
     if (held.some((metadata) => stateOfLabel(metadata.label) === null))
       return { kind: 'unavailable', reason: 'ambiguous' };
+    // The vault refuses a put over a corrupt entry; its recovery is delete and
+    // create. Create first, so the family is never absent: an absent family
+    // would restart the credential generation. An interrupted reset reads
+    // ambiguous and can be repeated; no backup of the old entry is kept.
     const replaced = await write({
       expected: null,
       state: 'active',
@@ -497,6 +561,8 @@ export function createCloudAccountCustody(
       ...(signal ? { signal } : {}),
     });
     if (replaced.kind !== 'committed') return replaced;
+    // Not cancellable once the fresh entry exists: cleanup completes the reset.
+    // A failed cleanup has already changed custody, so its outcome is unknown.
     for (const metadata of held)
       if (!(await remove(metadata))) return { kind: 'outcome_unknown' };
     return replaced;

@@ -2,11 +2,23 @@
 
 import type { SettingsPageDataKind } from '@canopy/protocol/settings';
 import type { SettingsPageProps } from './page-props';
+// `React.lazy`'s signature, plus loading ahead of a visit. Imported as `lazy`
+// so every entry keeps the `lazy(() => import(…))` form the settings parity
+// check reads.
 import {
   preloadablePage as lazy,
   type PreloadablePage,
 } from './preloadable-page';
 
+/**
+ * One lazy chunk per hosted settings page, keyed by page-data kind. Hosts
+ * without server rendering (desktop) resolve a route's page through this
+ * table; web route files import the same page modules directly.
+ *
+ * Every module listed here is a narrow entry: importing it never pulls in
+ * payment editors, Stripe, or other pages. Each entry can also load its
+ * chunk ahead of a visit (`preloadSettingsPage`).
+ */
 type PageComponent<K extends SettingsPageDataKind> = PreloadablePage<
   SettingsPageProps<K>
 >;

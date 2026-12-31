@@ -1,3 +1,8 @@
+// Forked host for `operation-ledger-calls.mjs`: a core daemon in its own
+// process that holds the operation ledger, through the trusted row flip
+// CAN-5092 added, over an isolated root. Inputs arrive in
+// CANOPY_OPERATION_LEDGER_CALLS_HOST; it reports its endpoint over IPC and
+// stops when the parent asks or goes away.
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
@@ -14,6 +19,8 @@ if (!dataRoot || !ownerSecret)
     'CANOPY_OPERATION_LEDGER_CALLS_HOST needs dataRoot and ownerSecret.',
   );
 
+// A source run has no executable companion, so the W5 commit log's worker is
+// bundled beside the data root, as the daemon's own tests stage it.
 const workerEntry = join(dirname(dataRoot), 'w5', DAEMON_W5_WORKER_FILE);
 await build({
   bundle: true,
@@ -53,6 +60,8 @@ const daemon = await startCanopyDaemon({
       ...options,
       workerEntry: options.workerEntry ?? workerEntry,
     }),
+  // Workflows carry the owner's grants, as in production; no host starts
+  // until a workflow runs.
   pipelines: {},
 });
 

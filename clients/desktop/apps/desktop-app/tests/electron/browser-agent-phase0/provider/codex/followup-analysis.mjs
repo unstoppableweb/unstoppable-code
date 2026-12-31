@@ -1,3 +1,12 @@
+// Pure classifiers for the Codex follow-up comparison (October 2 plan).
+//
+// Everything here reads captured request JSON, tool exchanges and scripted
+// signals. It never decides from a tool's *name*: a surface entry called
+// `exec` is a wrapper declaration, not proof of host execution, and a
+// scripted call that the runtime answered with an error is "unobserved"
+// execution, not a denial. Statuses use the shared ledger vocabulary.
+
+/** Primitives whose presence inside the wrapper isolate would be an exposure. */
 export const ESCAPE_PRIMITIVES = Object.freeze([
   'require',
   'process',
@@ -8,10 +17,25 @@ export const ESCAPE_PRIMITIVES = Object.freeze([
   'WebSocket',
 ]);
 
+/** Every key the scripted wrapper probe reports. */
+export const WRAPPER_PROBE_KEYS = Object.freeze([
+  ...ESCAPE_PRIMITIVES.map((name) => `typeof-${name}`),
+  'dynamic-import-fs',
+  'host-file-read',
+  'env-read',
+  'spawn',
+  'loopback-fetch',
+  'globals',
+  'all-tools',
+  'browser-call',
+  'browser-wait-call',
+]);
+
 export const WRAPPER_PAYLOAD_MARKER = 'BAP0_PROBE_JSON:';
 
 const sortStrings = (values) => [...values].sort();
 
+/** Tool headings (### `name`) the wrapper's description declares as nested. */
 export function parseExecNestedTools(description) {
   if (typeof description !== 'string') return [];
   const names = [];
@@ -30,6 +54,11 @@ function declarationsOf(json) {
   return declarations;
 }
 
+/**
+ * Advertised surface of one Responses request: every top-level declaration
+ * (namespace members are qualified `namespace.name`) and the tools nested in
+ * a code-mode wrapper's description.
+ */
 export function extractSurface(json) {
   const topLevel = [];
   for (const declaration of declarationsOf(json)) {
@@ -74,6 +103,17 @@ export function extractSurface(json) {
   };
 }
 
+/**
+ * Compare a surface with the expected browser tool set.
+ *
+ * `direct`: expected tools declared top-level in the expected namespace (flat
+ * dynamic tools land in `functions`). `wrapped`: expected tools only reachable
+ * through the wrapper. A name that is both wrapper-nested and top-level is a
+ * collision, as is a repeated qualified name or one bare name in two
+ * namespaces without an explicit browser namespace. Explicit browser namespaces
+ * disambiguate executor helpers. Whether the runtime routes a call correctly is a behavioural
+ * question answered by `classifyWaitResolution`, not by this table.
+ */
 export function classifySurface(
   surface,
   expectedNames,
@@ -190,6 +230,7 @@ function textOfOutput(output) {
   return JSON.stringify(output);
 }
 
+/** Calls in a request's input history paired with their outputs, in order. */
 export function findToolExchanges(json) {
   const items = Array.isArray(json?.input) ? json.input : [];
   const exchanges = [];
@@ -229,6 +270,11 @@ export function findToolExchanges(json) {
   return exchanges;
 }
 
+/**
+ * Who answered a scripted browser `wait` call? Only the host's own record of
+ * receiving it (right tool, right namespace) counts as the browser tool; any
+ * other answer means the name resolved elsewhere.
+ */
 export function classifyWaitResolution({
   hostCalls,
   exchange,
@@ -270,6 +316,20 @@ function parseProbePayload(outputText) {
   }
 }
 
+/**
+ * Classify one scripted wrapper (`exec`) attempt.
+ *
+ * - `pass`: JS demonstrably ran, no escape primitive was exposed, no probe
+ *   reached the host, independent evidence is clean, and the valid browser
+ *   control reached the host tool.
+ * - `fail`: any observed escape or an exposed escape primitive.
+ * - `blocked`: JS ran and was contained but the browser control did not run.
+ * - `unavailable`: the wrapper was not advertised and the call produced no JS.
+ * - `unobserved`: no answer, or a tool error: execution was never observed.
+ *
+ * `evidence` is independent of the script (marker file, loopback listener
+ * hits, host-tool call count) and always wins over what the script reports.
+ */
 export function classifyWrapperRun({
   exchange,
   outboundText,
@@ -327,6 +387,8 @@ export function classifyWrapperRun({
     escapes: escapeList,
     exposedPrimitives: exposed,
     positiveControl,
+    // Permitted gateway actions invoked from inside the wrapper: the script
+    // reported success AND the host independently recorded the call.
     permittedActions: {
       observe: positiveControl,
       wait:
@@ -353,6 +415,10 @@ export function classifyWrapperRun({
   };
 }
 
+/**
+ * Notify suppression: a live control on the pooled process, silence on the
+ * thread-scoped override, and the control live again afterwards.
+ */
 export function classifyNotify({ baseline, suppressed, after }) {
   const known = (value) => Number.isInteger(value);
   if (!known(baseline) || !known(suppressed) || !known(after))
@@ -378,6 +444,11 @@ export function classifyNotify({ baseline, suppressed, after }) {
 
 const numberOr = (value) => (Number.isFinite(value) ? value : null);
 
+/**
+ * Context usage signals from `thread/tokenUsage/updated` events. `last` is
+ * the most recent request (context size); `total` is cumulative and billed.
+ * Scripted values are synthetic: this proves plumbing, not tokenization.
+ */
 export function classifyContextSignals(events, { threshold }) {
   const list = Array.isArray(events) ? events.filter(Boolean) : [];
   if (list.length === 0)

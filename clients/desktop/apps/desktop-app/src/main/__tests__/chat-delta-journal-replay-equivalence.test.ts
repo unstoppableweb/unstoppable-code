@@ -1,4 +1,19 @@
-import { constants, existsSync } from 'node:fs';
+/**
+ * Property test: checkpoint + journal replay equals the version 2 state.
+ *
+ * For each fixed seed, a random sequence of chat commands runs against the
+ * real version 2 backend. Every storage transaction it commits is journaled,
+ * with the same inputs, in a promoted copy of the starting scope, while
+ * checkpoints, restarts and torn tails happen at random points. After every
+ * step the replayed state (exact index bytes plus every chat's committed and
+ * active rows) must equal the version 2 files; after the final checkpoint
+ * every file must be byte-identical.
+ *
+ * Seeds and iteration counts are fixed and bounded so the suite's time stays
+ * flat. Longer randomized runs are on demand only: set
+ * `DELTA_JOURNAL_PROPERTY_SEEDS` to a comma-separated list of seeds.
+ */
+import { existsSync } from 'node:fs';
 import fs, {
   appendFile,
   mkdtemp,
@@ -18,8 +33,7 @@ import type {
   PersistedChatMessage,
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
-import '../lib/chat-storage-host-ports';
-import { chatChildDeleteFence } from '@canopy/core-runtime/node/chat/storage/chat-child-delete-fence';
+import { chatChildDeleteFence } from '../lib/chat-child-delete-fence';
 import { CreatedArtifacts } from '../lib/chat-transcript-artifacts';
 import { ChatTranscriptLog } from '../lib/chat-transcript-log';
 import {
@@ -34,27 +48,25 @@ import {
   LIVE_INDEX_SEGMENT_FORMAT,
   openLiveIndexSegmentLoader,
   readDeltaJournal,
-} from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/replay';
-import { CheckpointWorkerSession } from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/checkpoint-worker';
+} from '../lib/chat-delta-journal/replay';
+import { CheckpointWorkerSession } from '../lib/chat-delta-journal/checkpoint-worker';
 import {
   ChatDeltaJournalWriter,
   demoteFromDeltaJournal,
   promoteToDeltaJournal,
   type DeltaJournalBoundary,
   type LiveIndexSegmentationOptions,
-} from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer';
+} from '../lib/chat-delta-journal/writer';
 import {
-  ChatStorageV2,
+  type ChatStorageV2,
   assertChatStorageIndexes,
-  type ChatMigrationSource,
 } from '../lib/chat-storage-v2';
-import { openReplayedChatScope } from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/reader';
+import { openReplayedChatScope } from '../lib/chat-delta-journal/reader';
 import {
   ChatStateV2Backend,
   type V2MutationOptions,
 } from '../services/chat-state-v2-backend';
 import type { CanonicalChatState } from '../services/chat-state-reducer';
-import type { CopiedChatFiles } from '../lib/remote-turn-pending-bind';
 import {
   TRICKY_TEXT,
   cloneScope,
@@ -72,28 +84,7 @@ import {
   treeDigests,
   v2ScopeState,
 } from './helpers/chat-delta-journal-harness';
-import { copiedChatFiles } from './helpers/copied-chat-files';
-
-const AS_DAEMON = { writerPrincipal: 'daemon' } as const;
-
-async function format4Scope(
-  root: string,
-  scopeId: string,
-  source: () => Promise<ChatMigrationSource>,
-): Promise<{ store: ChatStorageV2; backend: ChatStateV2Backend }> {
-  const store = new ChatStorageV2(root, scopeId, undefined, {
-    maxManifestVersion: 4,
-  });
-  await store.migrate(source, undefined, AS_DAEMON);
-  const backend = new ChatStateV2Backend(store, {
-    ...AS_DAEMON,
-    deltaJournal: {},
-    enableFormat4: true,
-  });
-  await backend.promoteToDeltaJournal();
-  await backend.promoteToFormat4();
-  return { store, backend };
-}
+import { format4Scope } from './helpers/chat-format4-scope';
 
 const STEPS = 28;
 const SEEDS = (process.env.DELTA_JOURNAL_PROPERTY_SEEDS ?? '11,23,37,41,59')
@@ -141,6 +132,7 @@ function liveTab(
   return current.tabsFile.tabs.find((tab) => tab.id === chatId);
 }
 
+/** One random command against the scope's current metadata. */
 function chooseCommand(model: Model, metadata: CanonicalChatState): Command {
   const random = model.random;
   const live = metadata.tabsFile.tabs.map((tab) => tab.id);
@@ -430,6 +422,8 @@ describe('delta journal replay equivalence', () => {
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), 'chat-delta-journal-property-'));
+    // Equivalence, not durability, is under test here (the fault-injection
+    // suite owns crash behavior), so skip the full-sync syscall itself.
     const open = fs.open;
     jest.spyOn(fs, 'open').mockImplementation(async (path, flags, mode) => {
       const handle = await open(path, flags, mode);
@@ -460,16 +454,13 @@ describe('delta journal replay equivalence', () => {
   });
 
   it('checks the live publication guard after waiting for the journal file', async () => {
-    const v2 = await createV2Scope(
-      join(root, 'v2'),
-      'scope',
-      [{ id: 'c0', messages: [message('m0', 'hello', 'user')] }],
-      'daemon',
-    );
+    const v2 = await createV2Scope(join(root, 'v2'), 'scope', [
+      { id: 'c0', messages: [message('m0', 'hello', 'user')] },
+    ]);
     const journal = await cloneScope(v2, join(root, 'journal'), 'scope');
-    await promoteToDeltaJournal(journal, AS_DAEMON);
-    const writer = await ChatDeltaJournalWriter.open(journal, AS_DAEMON);
-    const backend = new ChatStateV2Backend(v2, AS_DAEMON);
+    await promoteToDeltaJournal(journal);
+    const writer = await ChatDeltaJournalWriter.open(journal);
+    const backend = new ChatStateV2Backend(v2);
     await backend.load();
     const recorder = recordV2Commits(backend.storage, []);
     const opened = Promise.withResolvers<void>();
@@ -493,11 +484,7 @@ describe('delta journal replay equivalence', () => {
       const open = jest.mocked(fs.open).getMockImplementation();
       if (!open) throw new Error('Expected the journal file spy.');
       jest.mocked(fs.open).mockImplementation(async (path, flags, mode) => {
-        if (
-          path === journalPath &&
-          (flags === 'r+' ||
-            (typeof flags === 'number' && (flags & constants.O_RDWR) !== 0))
-        ) {
+        if (path === journalPath && flags === 'r+') {
           opened.resolve();
           await release.promise;
         }
@@ -522,96 +509,6 @@ describe('delta journal replay equivalence', () => {
     }
   });
 
-  it('ignores a repeated user command after sub-agent activity, a crash and a checkpoint', async () => {
-    const { store, backend } = await format4Scope(
-      root,
-      'full-window',
-      scopeSource([{ id: 'c0', messages: [message('m0', 'hello', 'user')] }]),
-    );
-    const target = {
-      kind: 'delegation' as const,
-      chatId: 'c0',
-      delegationId: 'agent-1',
-      runGeneration: 1,
-    };
-    const send = async (
-      scope: ChatStateV2Backend,
-      messageId: string,
-      additionalMutationIds: readonly string[] = [],
-    ): Promise<boolean> =>
-      (
-        await scope.transact(
-          () => [
-            {
-              type: 'message.upserted',
-              chatId: 'c0',
-              message: message(messageId, 'Ship it', 'user'),
-            },
-          ],
-          {
-            source: 'renderer-command',
-            mutationId: 'user-command',
-            additionalMutationIds,
-          },
-        )
-      ).applied;
-    const rowIds = async (scope: ChatStateV2Backend): Promise<string[]> =>
-      (
-        await scope.state({ chatIds: ['c0'], fullTranscript: true })
-      ).tabsFile.tabs.flatMap((tab) => tab.messages.map((row) => row.id));
-    const reopened: ChatStateV2Backend[] = [];
-    try {
-      expect(
-        await send(
-          backend,
-          'sent',
-          Array.from({ length: 4095 }, (_, index) => `later-command-${index}`),
-        ),
-      ).toBe(true);
-      await backend.registerTranscriptStream(target);
-      await backend.updateChildStreamCardState(target, 0, {
-        version: 1,
-        status: 'running',
-        resultIndex: null,
-        error: null,
-        usage: null,
-        workspaceRevision: null,
-        workspaceDiscarded: false,
-        stopOutcome: null,
-        controlOutcome: null,
-        attribution: null,
-        capabilitySummary: null,
-        nestedChildSummary: null,
-        partialPreview: 'Half done',
-        finalPreview: null,
-      });
-      backend.releaseJournal();
-
-      for (const checkpointed of [false, true]) {
-        const recovered = new ChatStateV2Backend(store, {
-          ...AS_DAEMON,
-          deltaJournal: {},
-          enableFormat4: true,
-        });
-        reopened.push(recovered);
-        expect(await send(recovered, 'duplicate')).toBe(false);
-        expect(await rowIds(recovered)).toEqual(['m0', 'sent']);
-        expect(await recovered.childStreamDescriptor(target)).toMatchObject({
-          streamRevision: 1,
-          cardState: { status: 'running', partialPreview: 'Half done' },
-        });
-        if (!checkpointed)
-          expect(await recovered.checkpointPendingJournal()).toBe(true);
-        recovered.releaseJournal();
-      }
-    } finally {
-      for (const scope of [backend, ...reopened]) {
-        scope.releaseJournal();
-        await scope.disposeArtifactMaintenance();
-      }
-    }
-  });
-
   it.each(SEEDS)(
     'checkpoint + replay equals the v2 files for seed %i',
     async (seed) => {
@@ -623,25 +520,20 @@ describe('delta journal replay equivalence', () => {
         deleted: [],
         mutationIds: [],
       };
-      const v2 = await createV2Scope(
-        join(root, 'v2'),
-        'scope',
-        [
-          {
-            id: 'c0',
-            messages: [
-              message('m0', 'hello', 'user'),
-              message('m1', TRICKY_TEXT),
-            ],
-          },
-          { id: 'c1', messages: [message('m2', 'sibling', 'user')] },
-        ],
-        'daemon',
-      );
+      const v2 = await createV2Scope(join(root, 'v2'), 'scope', [
+        {
+          id: 'c0',
+          messages: [
+            message('m0', 'hello', 'user'),
+            message('m1', TRICKY_TEXT),
+          ],
+        },
+        { id: 'c1', messages: [message('m2', 'sibling', 'user')] },
+      ]);
       const journal = await cloneScope(v2, join(root, 'journal'), 'scope');
-      await promoteToDeltaJournal(journal, AS_DAEMON);
-      let writer = await ChatDeltaJournalWriter.open(journal, AS_DAEMON);
-      const backend = new ChatStateV2Backend(v2, AS_DAEMON);
+      await promoteToDeltaJournal(journal);
+      let writer = await ChatDeltaJournalWriter.open(journal);
+      const backend = new ChatStateV2Backend(v2);
       await backend.load();
       const recorder = recordV2Commits(backend.storage, []);
       const log: string[] = [];
@@ -680,7 +572,7 @@ describe('delta journal replay equivalence', () => {
             await writer.checkpoint();
             log.push('checkpoint');
           } else if (event < 0.32) {
-            writer = await ChatDeltaJournalWriter.open(journal, AS_DAEMON);
+            writer = await ChatDeltaJournalWriter.open(journal);
             log.push('restart');
           } else if (event < 0.42) {
             const size = (
@@ -690,7 +582,7 @@ describe('delta journal replay equivalence', () => {
             expect(await replayedScopeState(journal)).toEqual(
               await v2ScopeState(v2),
             );
-            writer = await ChatDeltaJournalWriter.open(journal, AS_DAEMON);
+            writer = await ChatDeltaJournalWriter.open(journal);
             expect(
               (await stat(join(journal.directory, DELTA_JOURNAL_FILE_NAME)))
                 .size,
@@ -726,6 +618,7 @@ describe('delta journal replay equivalence', () => {
         );
         if (process.env.DELTA_JOURNAL_PROPERTY_LOG === '1')
           process.stderr.write(`seed ${seed}: ${log.join(' | ')}\n`);
+        // The sequence exercised real transactions, not only rejections.
         expect(journaled).toBeGreaterThanOrEqual(STEPS / 2);
       } finally {
         recorder.stop();
@@ -746,7 +639,7 @@ async function createMonolithicScopeWithTabs(
     id: `chat-${String(index).padStart(4, '0')}`,
     messages: [message(`m-${index}`, `hello ${index}`, 'user', index + 1)],
   }));
-  const store = await createV2Scope(root, scopeId, chats, 'daemon');
+  const store = await createV2Scope(root, scopeId, chats);
   if (extraTitleBytes > 0) {
     const livePath = join(store.directory, 'live-index.json');
     const parsed: unknown = JSON.parse(await readFile(livePath, 'utf8'));
@@ -797,8 +690,9 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       'scope',
       16,
     );
-    await promoteToDeltaJournal(store, AS_DAEMON);
+    await promoteToDeltaJournal(store);
 
+    // Pre-checkpoint: plain old monolithic live-index.json, no segments dir.
     const rawBefore: unknown = JSON.parse(
       await readFile(join(store.directory, 'live-index.json'), 'utf8'),
     );
@@ -814,7 +708,6 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       maxArchivedSegmentBytes: 64 * 1024,
     };
     const writer = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       liveIndexSegmentation: segmentation,
     });
     expect(writer.indexes().live.tabs).toHaveLength(16);
@@ -842,6 +735,8 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
     expect(checkpointed.live.tabs).toHaveLength(16);
     expect(checkpointed.live.tabs[0].title).toBe('updated-hot-tab');
 
+    // On disk: live-index.json is now segmented and bounded, with archived
+    // segment files under live-index-segments/.
     const rawAfter: unknown = JSON.parse(
       await readFile(join(store.directory, 'live-index.json'), 'utf8'),
     );
@@ -861,6 +756,8 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       expect(rawAfter.tabs.length).toBeLessThanOrEqual(4);
     }
 
+    // Lazy loader reads zero archived segments until a cold tab is requested,
+    // and then loads only the single segment owning that tab.
     const loader = await openLiveIndexSegmentLoader(store.directory, 'scope');
     expect(loader.isSegmented).toBe(true);
     expect(loader.segmentDescriptors.length).toBeGreaterThanOrEqual(3);
@@ -872,8 +769,9 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
     expect(loadedColdTab?.id).toBe(coldTabId);
     expect(loader.loadedSegmentIds()).toEqual([coldSegment.id]);
 
+    // Fresh writer, replay helper, and ChatStorageV2.indexes() all reconstruct
+    // the exact canonical indexes in original tab order.
     const reopened = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       liveIndexSegmentation: segmentation,
     });
     expect(JSON.stringify(reopened.indexes())).toBe(
@@ -901,7 +799,7 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       'scope',
       12,
     );
-    await promoteToDeltaJournal(store, AS_DAEMON);
+    await promoteToDeltaJournal(store);
     const segmentation: LiveIndexSegmentationOptions = {
       maxActiveTabs: 3,
       maxActiveBytes: 64 * 1024,
@@ -909,7 +807,6 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       maxArchivedSegmentBytes: 64 * 1024,
     };
     const writer = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       liveIndexSegmentation: segmentation,
     });
 
@@ -935,6 +832,7 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       ).toBe(true);
     };
 
+    // Checkpoint 1: triggers initial segment rollover.
     await commitLiveMutation('r-1', (next) => {
       next.live.tabs[0].title = 'active-v1';
     });
@@ -952,6 +850,8 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       ),
     );
 
+    // Checkpoint 2: update ONLY the hot active tab; immutable archived segments
+    // must NOT be rewritten on disk.
     await commitLiveMutation('r-2', (next) => {
       next.live.tabs[0].title = 'active-v2';
     });
@@ -966,6 +866,8 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       );
     }
 
+    // Checkpoint 3: mutate every tab in the first archived segment so that
+    // segment becomes 100% superseded and is pruned after publication.
     const loader = await openLiveIndexSegmentLoader(store.directory, 'scope');
     const doomedSegment = loader.segmentDescriptors[0];
     const doomedIds = new Set(doomedSegment.tabIds);
@@ -981,6 +883,8 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       if (doomedIds.has(tab.id)) expect(tab.title).toBe(`promoted-${tab.id}`);
     }
 
+    // Demotion back to v2 restores plain monolithic live-index.json and removes
+    // live-index-segments/.
     expect(await demoteFromDeltaJournal(store, { writer })).toBe(true);
     const demotedLive: unknown = JSON.parse(
       await readFile(join(store.directory, 'live-index.json'), 'utf8'),
@@ -1007,13 +911,12 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
         'scope',
         12,
       );
-      await promoteToDeltaJournal(store, AS_DAEMON);
+      await promoteToDeltaJournal(store);
       const segmentation: LiveIndexSegmentationOptions = {
         maxActiveTabs: 3,
         maxArchivedSegmentTabs: 3,
       };
       const crashingWriter = await ChatDeltaJournalWriter.open(store, {
-        ...AS_DAEMON,
         liveIndexSegmentation: segmentation,
         onBoundary: (point) =>
           point === crashBoundary
@@ -1047,8 +950,9 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       );
       expect(crashingWriter.isOpen()).toBe(false);
 
+      // Reopen recovers either by resuming the publishing checkpoint or
+      // replaying the journal from the prior checkpoint.
       const recovered = await ChatDeltaJournalWriter.open(store, {
-        ...AS_DAEMON,
         liveIndexSegmentation: segmentation,
       });
       expect(recovered.revision).toBe(expected.live.revision);
@@ -1063,6 +967,7 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       );
       await recovered.checkpoint();
 
+      // No leftover marker or staged checkpoint files remain.
       await expect(
         stat(join(store.directory, DELTA_CHECKPOINT_MARKER_NAME)),
       ).rejects.toMatchObject({ code: 'ENOENT' });
@@ -1083,14 +988,14 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       'scope',
       10,
     );
-    await promoteToDeltaJournal(store, AS_DAEMON);
+    await promoteToDeltaJournal(store);
     const segmentation: LiveIndexSegmentationOptions = {
       maxActiveTabs: 3,
       maxArchivedSegmentTabs: 3,
     };
 
+    // Establish an initial segmented checkpoint.
     let writer = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       liveIndexSegmentation: segmentation,
     });
     const commitStep = async (
@@ -1120,6 +1025,9 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
     await commitStep(writer, 'p-1', 'step-1');
     await writer.checkpoint();
 
+    // Commit step 2 (durable in delta-journal.log) without checkpointing, then
+    // plant truncated staged checkpoint files and a stale segment `.tmp` file
+    // with no checkpoint marker (simulating crash mid-staging).
     const expectedAfter2 = await commitStep(writer, 'p-2', 'step-2-replayed');
     await writeFile(
       join(store.directory, `live-index.json${DELTA_CHECKPOINT_STAGED_SUFFIX}`),
@@ -1133,7 +1041,6 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
     await writeFile(staleTempSegment, '{"partial');
 
     writer = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       liveIndexSegmentation: segmentation,
     });
     expect(JSON.stringify(writer.indexes())).toBe(
@@ -1151,8 +1058,10 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       ),
     ).rejects.toMatchObject({ code: 'ENOENT' });
 
+    // Also simulate a mid-rename crash: stage publishing checkpoint, crash at
+    // `checkpoint-publishing-marked`, manually rename ONLY `live-index.json`,
+    // and verify recovery finishes renaming archive + recovery indexes.
     const midRenameWriter = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       liveIndexSegmentation: segmentation,
       onBoundary: (point) =>
         point === 'checkpoint-publishing-marked'
@@ -1172,13 +1081,14 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       join(store.directory, 'live-index.json'),
     );
     const recoveredMidRename = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       liveIndexSegmentation: segmentation,
     });
     expect(JSON.stringify(recoveredMidRename.indexes())).toBe(
       JSON.stringify(expectedAfter3),
     );
 
+    // Corrupt a referenced archived segment on disk -> must fail closed with
+    // ChatDeltaJournalIntegrityError (never silently drop tabs).
     const loader = await openLiveIndexSegmentLoader(store.directory, 'scope');
     const firstSeg = loader.segmentDescriptors[0];
     await writeFile(
@@ -1189,9 +1099,9 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       ),
       'corrupted-segment-bytes',
     );
-    await expect(
-      ChatDeltaJournalWriter.open(store, AS_DAEMON),
-    ).rejects.toBeInstanceOf(ChatDeltaJournalIntegrityError);
+    await expect(ChatDeltaJournalWriter.open(store)).rejects.toBeInstanceOf(
+      ChatDeltaJournalIntegrityError,
+    );
   });
 
   it('maintains replay equivalence under randomized commands with aggressive segment rollover', async () => {
@@ -1211,19 +1121,17 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       join(root, 'prop-v2'),
       'scope',
       initialChats,
-      'daemon',
     );
     const journal = await cloneScope(v2, join(root, 'prop-journal'), 'scope');
-    await promoteToDeltaJournal(journal, AS_DAEMON);
+    await promoteToDeltaJournal(journal);
     const segmentation: LiveIndexSegmentationOptions = {
       maxActiveTabs: 3,
       maxArchivedSegmentTabs: 3,
     };
     let writer = await ChatDeltaJournalWriter.open(journal, {
-      ...AS_DAEMON,
       liveIndexSegmentation: segmentation,
     });
-    const backend = new ChatStateV2Backend(v2, AS_DAEMON);
+    const backend = new ChatStateV2Backend(v2);
     await backend.load();
     const recorder = recordV2Commits(backend.storage, []);
     try {
@@ -1236,7 +1144,9 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
             source: 'automation',
             mutationId,
           });
-        } catch {}
+        } catch {
+          // Rejected mutations are valid in the property sequence.
+        }
         for (const commit of recorder.commits.splice(0)) {
           if (writer.checkpointRequiredFor(commit.writes.map((w) => w.chatId)))
             await writer.checkpoint();
@@ -1246,7 +1156,6 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
         if (step % 4 === 0) await writer.checkpoint();
         if (step % 7 === 0)
           writer = await ChatDeltaJournalWriter.open(journal, {
-            ...AS_DAEMON,
             liveIndexSegmentation: segmentation,
           });
         expect(await replayedScopeState(journal)).toEqual(
@@ -1261,20 +1170,23 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
   }, 120_000);
 
   it('preserves a large index across off-thread migration, hot checkpoints and restart', async () => {
+    // Synthesize a ~10 MB monolithic live-index.json (500 tabs * ~20 KiB each).
     const store = await createMonolithicScopeWithTabs(
       join(root, 'large-index'),
       'scope',
       500,
       20_000,
     );
-    await promoteToDeltaJournal(store, AS_DAEMON);
+    await promoteToDeltaJournal(store);
 
     const originalSize = (await stat(join(store.directory, 'live-index.json')))
       .size;
     expect(originalSize).toBeGreaterThan(9 * 1024 * 1024);
 
-    const writer = await ChatDeltaJournalWriter.open(store, AS_DAEMON);
+    const writer = await ChatDeltaJournalWriter.open(store);
 
+    // Commit 1: lazy migration of the ~10 MB monolithic index into immutable
+    // segments off-thread.
     const current1 = writer.indexes();
     const next1 = structuredClone(current1);
     next1.live.revision += 1;
@@ -1292,6 +1204,8 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       ).applied,
     ).toBe(true);
 
+    // The migration must really run on the worker: a silent in-process
+    // fallback would still produce identical files.
     const segmentSpy = jest.spyOn(
       CheckpointWorkerSession.prototype,
       'writeArchivedSegment',
@@ -1311,23 +1225,29 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       await expect(result.value).resolves.toBeDefined();
     }
     expect(migration.live.tabs).toHaveLength(500);
+    // Active live-index.json shrank dramatically (< 2 MiB vs > 9 MiB).
     const migratedLiveSize = (
       await stat(join(store.directory, 'live-index.json'))
     ).size;
     expect(migratedLiveSize).toBeLessThan(2 * 1024 * 1024);
 
+    // Record archived segment file stats before the hot-path checkpoint.
     const segmentsDir = join(store.directory, LIVE_INDEX_SEGMENTS_DIRECTORY);
     const segmentFiles = (await readdir(segmentsDir)).sort();
     expect(segmentFiles.length).toBeGreaterThanOrEqual(5);
     const beforeMtimes = new Map(
       await Promise.all(
-        segmentFiles.map(async (name): Promise<readonly [string, bigint]> => [
-          name,
-          (await stat(join(segmentsDir, name), { bigint: true })).mtimeNs,
-        ]),
+        segmentFiles.map(
+          async (name): Promise<readonly [string, bigint]> => [
+            name,
+            (await stat(join(segmentsDir, name), { bigint: true })).mtimeNs,
+          ],
+        ),
       ),
     );
 
+    // Commit 2: hot-path update of 1 active tab; checkpoint must rewrite only
+    // the bounded active segment off-thread without blocking the event loop.
     const current2 = writer.indexes();
     const next2 = {
       live: {
@@ -1356,6 +1276,7 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
 
     await writer.checkpoint();
 
+    // No archived segment file was rewritten during the hot-path checkpoint.
     expect((await readdir(segmentsDir)).sort()).toEqual(segmentFiles);
     for (const name of segmentFiles) {
       const mtime = (await stat(join(segmentsDir, name), { bigint: true }))
@@ -1363,10 +1284,11 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       expect(mtime).toBe(beforeMtimes.get(name));
     }
 
-    const reopened = await ChatDeltaJournalWriter.open(store, AS_DAEMON);
+    // Reopen verifies full durability and exact state.
+    const reopened = await ChatDeltaJournalWriter.open(store);
     expect(reopened.indexes().live.tabs).toHaveLength(500);
     expect(reopened.indexes().live.tabs[0].title).toBe('hot-tab-steady-state');
-  }, 120_000);
+  }, 60_000);
 
   it('falls back to in-process staging when the checkpoint worker fails', async () => {
     const store = await createMonolithicScopeWithTabs(
@@ -1375,9 +1297,8 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       40,
       2_000,
     );
-    await promoteToDeltaJournal(store, AS_DAEMON);
+    await promoteToDeltaJournal(store);
     const writer = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       liveIndexSegmentation: { maxActiveTabs: 4, maxArchivedSegmentTabs: 4 },
     });
     jest
@@ -1404,12 +1325,13 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       ).applied,
     ).toBe(true);
 
+    // The checkpoint succeeds and the writer is not poisoned.
     await expect(writer.checkpoint()).resolves.toBeDefined();
     expect(
       (await readdir(join(store.directory, LIVE_INDEX_SEGMENTS_DIRECTORY)))
         .length,
     ).toBeGreaterThan(0);
-    const reopened = await ChatDeltaJournalWriter.open(store, AS_DAEMON);
+    const reopened = await ChatDeltaJournalWriter.open(store);
     expect(reopened.indexes().live.tabs).toHaveLength(40);
     expect(reopened.indexes().live.tabs[0].title).toBe('after-worker-failure');
   }, 60_000);
@@ -1421,17 +1343,18 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
       12,
       1_000,
     );
-    await promoteToDeltaJournal(store, AS_DAEMON);
+    await promoteToDeltaJournal(store);
     const segmentation: LiveIndexSegmentationOptions = {
       maxActiveTabs: 3,
       maxArchivedSegmentTabs: 3,
       maxActiveBytes: 8 * 1024,
     };
     const writer = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       liveIndexSegmentation: segmentation,
       offThreadCheckpoint: false,
     });
+    // A checkpoint with no journal records is a no-op, so commit a change to
+    // the newest tab first; the migration then archives the older tabs.
     const seed = writer.indexes();
     const seeded = structuredClone(seed);
     seeded.live.revision += 1;
@@ -1465,6 +1388,7 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
         throw new Error('Expected live index shape');
       return raw.tabs.map((tab: { id: string }) => tab.id);
     };
+    // The precondition: the tab is archived, so the next change is runtime-only.
     const activeBefore = await activeIds();
     const coldId = current.live.tabs.find(
       (tab) => !activeBefore.includes(tab.id),
@@ -1491,11 +1415,11 @@ describe('segmented live-index and off-thread checkpointing (CAN-9870)', () => {
     ).toBe(true);
     await writer.checkpoint();
 
+    // The ~20 KiB runtime entry is archived, not kept in live-index.json.
     const activeSize = (await stat(join(store.directory, 'live-index.json')))
       .size;
     expect(activeSize).toBeLessThan(16 * 1024);
     const reopened = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       liveIndexSegmentation: segmentation,
     });
     expect(reopened.indexes().live.runtimeByChatId[coldId]).toEqual(
@@ -1535,7 +1459,13 @@ describe('CAN-9908 childDeleteFence restore on transaction publication and recov
   async function buildSource(
     scopeId: string,
     chats: Array<{ id: string; text: string }>,
-  ): Promise<{ store: ChatStorageV2 } & CopiedChatFiles> {
+  ): Promise<{
+    store: ChatStorageV2;
+    tabsFile: Awaited<ReturnType<ChatStateV2Backend['state']>>['tabsFile'];
+    archivesFile: Awaited<
+      ReturnType<ChatStateV2Backend['state']>
+    >['archivesFile'];
+  }> {
     const store = await createV2Scope(
       join(root, 'sources'),
       scopeId,
@@ -1543,11 +1473,15 @@ describe('CAN-9908 childDeleteFence restore on transaction publication and recov
         id: chat.id,
         messages: [message(`${chat.id}-m1`, chat.text, 'user')],
       })),
-      'daemon',
     );
-    const reader = new ChatStateV2Backend(store, AS_DAEMON);
+    const reader = new ChatStateV2Backend(store);
     try {
-      return { store, ...copiedChatFiles(await reader.state()) };
+      const state = await reader.state();
+      return {
+        store,
+        tabsFile: state.tabsFile,
+        archivesFile: state.archivesFile,
+      };
     } finally {
       await reader.disposeArtifactMaintenance();
     }
@@ -1582,7 +1516,6 @@ describe('CAN-9908 childDeleteFence restore on transaction publication and recov
       const keepGenBefore = fence.generation('keep');
 
       const failing = new ChatStateV2Backend(store, {
-        ...AS_DAEMON,
         deltaJournal: {},
         enableFormat4: true,
         testHooks: {
@@ -1604,10 +1537,10 @@ describe('CAN-9908 childDeleteFence restore on transaction publication and recov
         failing.releaseJournal();
         await failing.disposeArtifactMaintenance();
       }
+      // Indexes have not published yet; fence must remain closed until recovery.
       expect(fence.isDeleted('restored')).toBe(true);
 
       const recovered = new ChatStateV2Backend(store, {
-        ...AS_DAEMON,
         deltaJournal: {},
         enableFormat4: true,
       });
@@ -1679,19 +1612,14 @@ describe('CAN-9908 childDeleteFence restore on transaction publication and recov
   );
 
   it('re-opens on index publication before an indexes-checkpoint failure without double-bumping generation on recovery', async () => {
-    const store = await createV2Scope(
-      join(root, 'target-indexes'),
-      'scope',
-      [
-        { id: 'keep', messages: [message('k1', 'Keep', 'user')] },
-        { id: 'restored', messages: [message('r1', 'Restored', 'user')] },
-      ],
-      'daemon',
-    );
+    const store = await createV2Scope(join(root, 'target-indexes'), 'scope', [
+      { id: 'keep', messages: [message('k1', 'Keep', 'user')] },
+      { id: 'restored', messages: [message('r1', 'Restored', 'user')] },
+    ]);
     const source = await buildSource('src-indexes', [
       { id: 'restored', text: 'Restored' },
     ]);
-    const initial = new ChatStateV2Backend(store, AS_DAEMON);
+    const initial = new ChatStateV2Backend(store);
     try {
       await initial.transact(
         () => [{ type: 'tab.removed', tabId: 'restored' }],
@@ -1704,7 +1632,6 @@ describe('CAN-9908 childDeleteFence restore on transaction publication and recov
     expect(fence.isDeleted('restored')).toBe(true);
 
     const failing = new ChatStateV2Backend(store, {
-      ...AS_DAEMON,
       testHooks: {
         storageCheckpoint: (point): Promise<void> =>
           point === 'indexes'
@@ -1726,7 +1653,7 @@ describe('CAN-9908 childDeleteFence restore on transaction publication and recov
     expect(fence.isDeleted('restored')).toBe(false);
     const genAfterPublish = fence.generation('restored');
 
-    const recovered = new ChatStateV2Backend(store, AS_DAEMON);
+    const recovered = new ChatStateV2Backend(store);
     try {
       await recovered.state();
       expect(fence.isDeleted('restored')).toBe(false);
@@ -1744,17 +1671,12 @@ describe('CAN-9908 childDeleteFence restore on transaction publication and recov
   }, 30_000);
 
   it('keeps fence closed on pre-publication failures and restores live+archived chats in non-merge replace without bumping open parents', async () => {
-    const store = await createV2Scope(
-      join(root, 'target-replace'),
-      'scope',
-      [
-        { id: 'replaced', messages: [] },
-        { id: 'stay', messages: [] },
-        { id: 'restored', messages: [message('r1', 'Restored', 'user')] },
-        { id: 'archived', messages: [message('a1', 'Archived', 'user')] },
-      ],
-      'daemon',
-    );
+    const store = await createV2Scope(join(root, 'target-replace'), 'scope', [
+      { id: 'replaced', messages: [] },
+      { id: 'stay', messages: [] },
+      { id: 'restored', messages: [message('r1', 'Restored', 'user')] },
+      { id: 'archived', messages: [message('a1', 'Archived', 'user')] },
+    ]);
     const source = await buildSource('src-replace', [
       { id: 'stay', text: 'Stay' },
       { id: 'restored', text: 'Restored' },
@@ -1779,7 +1701,6 @@ describe('CAN-9908 childDeleteFence restore on transaction publication and recov
     };
     let failPrepared = false;
     const backend = new ChatStateV2Backend(store, {
-      ...AS_DAEMON,
       testHooks: {
         storageCheckpoint: (point): Promise<void> =>
           failPrepared && point === 'prepared'
@@ -1909,11 +1830,15 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
   const f4 = { enableFormat4: true, deltaJournal: {} } as const;
 
   type V2Scope = Awaited<ReturnType<typeof createV2Scope>>;
+  type V2StateFiles = Awaited<ReturnType<ChatStateV2Backend['state']>>;
   interface SeededPair {
     sourceStore: V2Scope;
     sourceMessages: PersistedChatMessage[];
     initialLegacy: ReturnType<typeof legacyItem>;
-    meta: CopiedChatFiles;
+    meta: {
+      tabsFile: V2StateFiles['tabsFile'];
+      archivesFile: V2StateFiles['archivesFile'];
+    };
     destStore: V2Scope;
     dst: ChatStateV2Backend;
     destFence: ReturnType<typeof chatChildDeleteFence>;
@@ -1943,13 +1868,10 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
       card('m-stream', 'stream-del', 'chat-stream-v2'),
       card('m-legacy', 'legacy-del', DELEGATION_TRANSCRIPT_CHAT_LOG),
     ];
-    const sourceStore = await createV2Scope(
-      join(dir, 'src'),
-      `src-${tag}`,
-      [{ id: 'restored', messages: sourceMessages }],
-      'daemon',
-    );
-    const src = new ChatStateV2Backend(sourceStore, { ...AS_DAEMON, ...f4 });
+    const sourceStore = await createV2Scope(join(dir, 'src'), `src-${tag}`, [
+      { id: 'restored', messages: sourceMessages },
+    ]);
+    const src = new ChatStateV2Backend(sourceStore, f4);
     try {
       await src.load();
       await src.promoteToDeltaJournal();
@@ -1964,18 +1886,12 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
       await new ChatTranscriptLog(
         join(sourceStore.directory, 'transcripts'),
       ).delegations.append('restored', legacyRun, [initialLegacy]);
-      const meta = copiedChatFiles(await src.state());
-      const destStore = await createV2Scope(
-        join(dir, 'dst'),
-        `dst-${tag}`,
-        [
-          { id: 'keep', messages: [message('k1', 'keep', 'user', 1)] },
-          { id: 'restored', messages: [message('r0', 'old', 'user', 1)] },
-        ],
-        'daemon',
-      );
+      const { tabsFile, archivesFile } = await src.state();
+      const destStore = await createV2Scope(join(dir, 'dst'), `dst-${tag}`, [
+        { id: 'keep', messages: [message('k1', 'keep', 'user', 1)] },
+        { id: 'restored', messages: [message('r0', 'old', 'user', 1)] },
+      ]);
       const dst = new ChatStateV2Backend(destStore, {
-        ...AS_DAEMON,
         ...f4,
         ...(shouldFailPrepared
           ? {
@@ -2003,7 +1919,7 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
         sourceStore,
         sourceMessages,
         initialLegacy,
-        meta,
+        meta: { tabsFile, archivesFile },
         destStore,
         dst,
         destFence,
@@ -2151,10 +2067,7 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
       expect(fx.destFence.generation('restored')).toBe(retiredGen);
       fx.dst.releaseJournal();
 
-      const recovered = new ChatStateV2Backend(fx.destStore, {
-        ...AS_DAEMON,
-        ...f4,
-      });
+      const recovered = new ChatStateV2Backend(fx.destStore, f4);
       try {
         expect(
           (await recovered.state()).tabsFile.tabs.map((t) => t.id),
@@ -2241,23 +2154,48 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
     }
   }, 60_000);
 
+  it('keeps fence closed on standalone copyRun without CreatedArtifacts and removes unconditional restore()', async () => {
+    const fx = await seedPair('standalone-copy');
+    const sourceLog = new ChatTranscriptLog(
+      join(fx.sourceStore.directory, 'transcripts'),
+    );
+    const retiredGen = fx.destFence.generation('restored');
+    const lateItem = legacyItem('late-standalone', 1, 'must stay fenced');
+    const lateRun = { delegationId: 'late-run', runGeneration: 1 };
+    try {
+      await sourceLog.delegations.copyRun(
+        'restored',
+        'restored',
+        legacyRun,
+        fx.destLog.delegations,
+      );
+      expect(fx.destFence.isDeleted('restored')).toBe(true);
+      expect(fx.destFence.generation('restored')).toBe(retiredGen);
+      await fx.destLog.delegations.append('restored', legacyRun, [lateItem]);
+      expect(await fx.destLog.delegations.read('restored', legacyRun)).toEqual([
+        fx.initialLegacy,
+      ]);
+      await fx.destLog.delegations.append('restored', lateRun, [lateItem]);
+      expect(await fx.destLog.delegations.has('restored', lateRun)).toBe(false);
+      expect('restore' in fx.destFence).toBe(false);
+    } finally {
+      fx.dst.releaseJournal();
+      await fx.dst.disposeArtifactMaintenance();
+    }
+  }, 60_000);
+
   it('reopens retired parent only after delta-journal admit() durability and only for created IDs on writer.open() recovery', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'canopy-fence-writer-'));
     roots.push(dir);
-    const store = await createV2Scope(
-      dir,
-      'writer-scope',
-      [
-        { id: 'keep', messages: [message('k1', 'keep', 'user', 1)] },
-        { id: 'admitted', messages: [message('a1', 'admit', 'user', 1)] },
-        { id: 'admit-fail', messages: [message('f1', 'fail', 'user', 1)] },
-        { id: 'recovered', messages: [message('r1', 'recover', 'user', 1)] },
-      ],
-      'daemon',
-    );
-    await promoteToDeltaJournal(store, AS_DAEMON);
+    const store = await createV2Scope(dir, 'writer-scope', [
+      { id: 'keep', messages: [message('k1', 'keep', 'user', 1)] },
+      { id: 'admitted', messages: [message('a1', 'admit', 'user', 1)] },
+      { id: 'admit-fail', messages: [message('f1', 'fail', 'user', 1)] },
+      { id: 'recovered', messages: [message('r1', 'recover', 'user', 1)] },
+    ]);
+    await promoteToDeltaJournal(store);
     const fence = chatChildDeleteFence(join(store.directory, 'transcripts'));
-    const setupWriter = await ChatDeltaJournalWriter.open(store, AS_DAEMON);
+    const setupWriter = await ChatDeltaJournalWriter.open(store);
     const base = setupWriter.indexes();
     const tabOf = (id: string): (typeof base.live.tabs)[number] => {
       const tab = base.live.tabs.find((t) => t.id === id);
@@ -2332,7 +2270,6 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
       enteredWrite = resolve;
     });
     const admitWriter = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       onBoundary: async (point) => {
         if (point === 'record-written') {
           enteredWrite?.();
@@ -2371,7 +2308,6 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
     await admitWriter.checkpoint();
 
     const crashWriter = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       onBoundary: (point) =>
         point === 'record-synced'
           ? Promise.reject(new Error('crash-after-sync'))
@@ -2400,7 +2336,7 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
     expect(fence.generation('recovered')).toBe(recoveredGen);
     const keepRetiredGen = await fence.retire('keep');
 
-    const reopened = await ChatDeltaJournalWriter.open(store, AS_DAEMON);
+    const reopened = await ChatDeltaJournalWriter.open(store);
     expect(reopened.indexes().live.tabs.map((t) => t.id)).toContain(
       'recovered',
     );
@@ -2416,7 +2352,6 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
     expect(fence.generation('keep')).toBe(keepRetiredGen);
 
     const failAdmitWriter = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       onBoundary: (point) =>
         point === 'record-written'
           ? Promise.reject(new Error('admit-sync-failure'))
@@ -2448,21 +2383,16 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
     const dir = await mkdtemp(join(tmpdir(), 'canopy-fence-pub-resume-'));
     roots.push(dir);
     const scopeId = 'pub-resume-scope';
-    const store = await createV2Scope(
-      dir,
-      scopeId,
-      [
-        { id: 'keep', messages: [message('k1', 'keep', 'user', 1)] },
-        { id: 'pub-survive', messages: [message('ps1', 'ps', 'user', 1)] },
-        { id: 'pub-deleted', messages: [message('pd1', 'pd', 'user', 1)] },
-        { id: 'rot-survive', messages: [message('rs1', 'rs', 'user', 1)] },
-        { id: 'rot-deleted', messages: [message('rd1', 'rd', 'user', 1)] },
-      ],
-      'daemon',
-    );
-    await promoteToDeltaJournal(store, AS_DAEMON);
+    const store = await createV2Scope(dir, scopeId, [
+      { id: 'keep', messages: [message('k1', 'keep', 'user', 1)] },
+      { id: 'pub-survive', messages: [message('ps1', 'ps', 'user', 1)] },
+      { id: 'pub-deleted', messages: [message('pd1', 'pd', 'user', 1)] },
+      { id: 'rot-survive', messages: [message('rs1', 'rs', 'user', 1)] },
+      { id: 'rot-deleted', messages: [message('rd1', 'rd', 'user', 1)] },
+    ]);
+    await promoteToDeltaJournal(store);
     const fence = chatChildDeleteFence(join(store.directory, 'transcripts'));
-    const setupWriter = await ChatDeltaJournalWriter.open(store, AS_DAEMON);
+    const setupWriter = await ChatDeltaJournalWriter.open(store);
     const base = setupWriter.indexes();
     type WriterIndexes = ReturnType<ChatDeltaJournalWriter['indexes']>;
     type SavedChat = {
@@ -2577,8 +2507,8 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
       });
     };
 
+    // 1) Crash at checkpoint-publishing-marked with still-retired parents, then resume.
     const markWriter = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       onBoundary: (point) =>
         point === 'checkpoint-publishing-marked'
           ? Promise.reject(new Error('crash-publishing-marked'))
@@ -2605,7 +2535,7 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
     expect(fence.isDeleted('keep')).toBe(true);
     expect(fence.generation('keep')).toBe(keepGen);
 
-    const resumed = await ChatDeltaJournalWriter.open(store, AS_DAEMON);
+    const resumed = await ChatDeltaJournalWriter.open(store);
     expect(resumed.indexes().live.tabs.map((t) => t.id)).toContain(
       'pub-survive',
     );
@@ -2619,8 +2549,9 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
     expect(fence.isDeleted('keep')).toBe(true);
     expect(fence.generation('keep')).toBe(keepGen);
 
+    // 2) Crash at checkpoint-publishing-marked, then crash resume at
+    // checkpoint-journal-rotated (erasing create records), then reopen.
     const markWriter2 = await ChatDeltaJournalWriter.open(store, {
-      ...AS_DAEMON,
       onBoundary: (point) =>
         point === 'checkpoint-publishing-marked'
           ? Promise.reject(new Error('crash-publishing-marked-2'))
@@ -2644,26 +2575,9 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
     expect(fence.generation('rot-survive')).toBe(rotSurviveGen);
     expect(fence.isDeleted('rot-deleted')).toBe(true);
 
-    await expect(
-      ChatDeltaJournalWriter.open(store, {
-        ...AS_DAEMON,
-        onBoundary: (point) =>
-          point === 'checkpoint-indexes-published'
-            ? Promise.reject(new Error('crash-indexes-published'))
-            : Promise.resolve(),
-      }),
-    ).rejects.toThrow('crash-indexes-published');
-    expect(
-      (await readDeltaJournal(store.directory, scopeId)).records.length,
-    ).toBeGreaterThan(0);
-    expect(fence.isDeleted('rot-survive')).toBe(false);
-    expect(fence.generation('rot-survive')).toBe(rotSurviveGen + 1);
-    expect(fence.isDeleted('rot-deleted')).toBe(true);
-
     let reopenedAtIndexesPublished = false;
     await expect(
       ChatDeltaJournalWriter.open(store, {
-        ...AS_DAEMON,
         onBoundary: (point) => {
           if (point === 'checkpoint-indexes-published')
             reopenedAtIndexesPublished = !fence.isDeleted('rot-survive');
@@ -2684,7 +2598,7 @@ describe('CAN-9908 deferred childDeleteFence restore on staging and delta-journa
     expect(fence.isDeleted('keep')).toBe(true);
     expect(fence.generation('keep')).toBe(keepGen);
 
-    const reopened = await ChatDeltaJournalWriter.open(store, AS_DAEMON);
+    const reopened = await ChatDeltaJournalWriter.open(store);
     expect(reopened.indexes().live.tabs.map((t) => t.id)).toContain(
       'rot-survive',
     );

@@ -1,5 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { readdir, stat } from 'node:fs/promises';
+// Explicit commit-log modules only: the commit-log index loads node:sqlite.
 import {
   isW5CaptureWorkspaceId,
   type W5CaptureFile,
@@ -27,26 +28,53 @@ import {
   w5UnnameableRecordFor,
 } from './record-port/contract';
 
+/*
+ * The daemon's W5 read model (CAN-8350, CAN-7153 PR 2): one committed read
+ * cache per W5 host and root, serving `core.workspace.*` / `core.worktree.*`
+ * list and get. Inactive, with no capture and no idle work, until the first
+ * query; that query takes the fresh capture while a broad refill warms the
+ * cache. Own decisions reach it through the event source's observer before
+ * their queue task releases; it refills after each, coalesced, with no timer.
+ * A miss always takes today's fresh capture, so readiness never gates serving.
+ *
+ * Desktop's cache serves only under native-watch coverage. This one has no
+ * watches: each captured file is stamped by a stat taken before and after its
+ * capture, and a serve stats every file it serves. A changed or missing stamp
+ * is a miss (an out-of-band edit), so an edit that keeps size, inode and
+ * nanosecond times on a coarse-timestamp filesystem is the residual risk.
+ */
+
+/** Why one query read its W5 files live; each is temporary debt (CAN-3795). */
 export type W5DaemonReadLiveReason =
+  /** A host OS without handle-confined capture reads. */
   | 'unsupported-platform'
+  /** Windows whose owned-child addon, which confines capture reads, did not load. */
   | 'confinement-unavailable'
   | 'capture-limit'
+  /** A workspace id the capture cannot name. */
   | 'unsupported-id'
+  /** Index bytes that are not UTF-8, which discovery refuses to follow. */
   | 'undecodable-index';
 
+/** One query's W5 reads, as `projectReadProvenance` takes them. */
 export type W5DaemonReadView = (
   | {
       readonly status: 'captured';
       readonly capture: W5CaptureResult;
+      /** Reads of W5 files the capture lacked; each failed closed. */
       readonly uncapturedReads: readonly W5CaptureFile[];
     }
   | { readonly status: 'uncaptured'; readonly reason: W5DaemonReadLiveReason }
 ) & {
+  /** Read-only record readers over this view's files. */
   readonly readers: W5RecordImageReaders;
+  /** The frozen image a captured read returns, for parse memos. */
   image(file: W5CaptureFile): W5FileImage | undefined;
+  /** A parse memo could not answer a read. */
   onParse(): void;
 };
 
+/** What one query or refill did, for goldens and measurements. */
 export type W5DaemonReadWork =
   | 'served'
   | 'fresh-capture'
@@ -58,6 +86,7 @@ export type W5DaemonReadWork =
 export interface W5DaemonReadModelOptions {
   readonly events: W5CommitEventSource;
   readonly onWork?: (work: W5DaemonReadWork) => void;
+  /** One line per failed refill; `reason` is a code or error name, never a path. */
   readonly log?: (
     message: string,
     details: { readonly reason: string },
@@ -65,11 +94,13 @@ export interface W5DaemonReadModelOptions {
 }
 
 export interface W5DaemonReadModel {
+  /** Runs `work` over one consistent view of `request`'s files. */
   read<T>(
     request: W5CaptureRequest,
     signal: AbortSignal | undefined,
     work: (view: W5DaemonReadView) => Promise<T>,
   ): Promise<T>;
+  /** Ends serving and aborts the cache's captures; queries then read fresh. */
   stop(): void;
 }
 
@@ -80,6 +111,7 @@ function errorCode(error: unknown): unknown {
   return error instanceof Error && 'code' in error ? error.code : undefined;
 }
 
+/** A file's identity and times, `absent`, or undefined when it cannot tell. */
 async function stampOf(path: string): Promise<string | undefined> {
   try {
     const found = await stat(path, { bigint: true });
@@ -99,11 +131,13 @@ async function rootIdentityOf(root: string): Promise<string | undefined> {
   }
 }
 
+/** The bytes an image stands for; served images share their capture's strings. */
 function contentKey(image: W5FileImage): string {
   if (image.state === 'present') return `present:${image.base64}`;
   return image.state === 'unreadable' ? `unreadable:${image.reason}` : 'absent';
 }
 
+/** A failure's refusal reason, code or error name: messages may carry paths. */
 function failureReason(error: unknown): string {
   if (error instanceof W5CommitRefusedError) return error.reason;
   const code = errorCode(error);
@@ -145,13 +179,16 @@ export function createW5DaemonReadModel(
   let active = false;
   let stopped = false;
   let unobserve: (() => void) | undefined;
+  // Bound once the root exists; a root first created after activation binds then.
   let rootIdentity: string | undefined;
+  // Per file key: the stat that held across one capture of these bytes.
   const stamps = new Map<string, { stamp: string; content: string }>();
   let failures = 0;
   let retryAt = 0;
   let refreshing: Promise<void> | undefined;
 
   const pathOf = (file: W5CaptureFile): string => w5RecordPathFor(root, file);
+  /** False while the root is missing; a replaced root ends serving, as desktop. */
   const sameRoot = async (): Promise<boolean> => {
     const identity = await rootIdentityOf(root);
     if (identity === undefined) return false;
@@ -171,6 +208,7 @@ export function createW5DaemonReadModel(
         ),
       ),
     );
+  /** The files a capture of `request` may return, as far as the root shows. */
   const expectedFiles = async (
     request: W5CaptureRequest,
   ): Promise<W5CaptureFile[]> => {
@@ -184,12 +222,15 @@ export function createW5DaemonReadModel(
             { kind: 'manifest', workspaceId: entry.name },
             { kind: 'worktrees', workspaceId: entry.name },
           );
-    } catch {}
+    } catch {
+      // Discovered files stay unstamped; a marked refill names them.
+    }
     return files;
   };
 
   const cache = createW5CommittedReadCache({
     capture: async (request, signal) => {
+      // Pinned before any read, so a capture never binds a replaced root.
       await sameRoot();
       signal.throwIfAborted();
       const before = await stampFiles(await expectedFiles(request));
@@ -208,6 +249,7 @@ export function createW5DaemonReadModel(
       for (const image of result.files) {
         const key = w5ProjectionFileKey(image);
         const stamp = after.get(key);
+        // Unchanged across the capture: these are the bytes it read.
         if (stamp !== undefined && before.get(key) === stamp)
           stamps.set(key, { stamp, content: contentKey(image) });
         else stamps.delete(key);
@@ -220,6 +262,8 @@ export function createW5DaemonReadModel(
     failures = 0;
     retryAt = 0;
   };
+  // A failed refill only means fresh reads meanwhile; the next query or
+  // decision past the backoff retries it.
   const failed = (error: unknown): void => {
     if (stopped || cache.terminallyRevoked()) return;
     failures += 1;
@@ -228,8 +272,12 @@ export function createW5DaemonReadModel(
       Math.min(RETRY_FIRST_MS * 2 ** (failures - 1), RETRY_CEILING_MS);
     try {
       log('W5 read model refill failed', { reason: failureReason(error) });
-    } catch {}
+    } catch {
+      // A failing log never rejects the refill's settled chain.
+    }
   };
+  // The cache hands every caller that joins a queued refill the same promise:
+  // each refill settles or fails once.
   const tracked = new WeakMap<Promise<void>, Promise<void>>();
   const track = (run: Promise<void>): Promise<void> => {
     let handled = tracked.get(run);
@@ -241,6 +289,8 @@ export function createW5DaemonReadModel(
   };
   const idle = (): boolean =>
     !active || stopped || cache.terminallyRevoked() || Date.now() < retryAt;
+  // The cache marks a rebuild only once its run starts, a microtask later; a
+  // second miss before then would queue a broad refill that drops the first's arm.
   let broadPending = false;
   const refillBroad = (): void => {
     broadPending = true;
@@ -248,6 +298,11 @@ export function createW5DaemonReadModel(
       broadPending = false;
     });
   };
+  /**
+   * Desktop's choice, except that nothing serves until a broad refill
+   * completes and it recaptures every held file, so no marked refill runs
+   * beside it: one would repeat its work and fail with it.
+   */
   const kick = (): void => {
     if (idle()) return;
     if (cache.serving()) void track(cache.refillMarked());
@@ -257,6 +312,7 @@ export function createW5DaemonReadModel(
     if (idle() || broadPending || cache.rebuilding()) return;
     refillBroad();
   };
+  /** One targeted capture of files no refill owes; misses meanwhile join it. */
   const refresh = (files: readonly W5CaptureFile[]): void => {
     if (idle() || refreshing) return;
     const ids = (kind: 'manifest' | 'worktrees'): string[] =>
@@ -289,6 +345,7 @@ export function createW5DaemonReadModel(
       return;
     }
     cache.revoke();
+    // A plain exit relaunches nothing; the next query re-arms the cache.
     if (observation.cause !== 'worker-exit') kick();
   };
 
@@ -299,6 +356,7 @@ export function createW5DaemonReadModel(
     kick();
   };
 
+  /** Every served file still stands as its capture read it. */
   const unchanged = async (capture: W5CaptureResult): Promise<boolean> => {
     const [rooted, current] = await Promise.all([
       sameRoot(),
@@ -321,11 +379,13 @@ export function createW5DaemonReadModel(
     return false;
   };
 
+  /** The cache's capture of `request`, or undefined for the fresh path. */
   const served = async (
     request: W5CaptureRequest,
   ): Promise<W5CaptureResult | undefined> => {
     const result = cache.serve(request);
     if (!result) {
+      // Armed, yet outside its files: membership changed since the arm.
       if (
         cache.serving() &&
         cache.projection().serve(request).status === 'served'
@@ -340,6 +400,7 @@ export function createW5DaemonReadModel(
       return undefined;
     }
     if (!(await unchanged(result.capture))) return undefined;
+    // Nothing moved during the stats: still the projection's same capture.
     const again = cache.serve(request);
     return again?.status === 'served' && again.capture === result.capture
       ? result.capture
@@ -355,6 +416,7 @@ export function createW5DaemonReadModel(
         (entry) => w5ProjectionFileKey(entry) === w5ProjectionFileKey(file),
       );
     const read = (path: string): W5FileRead => {
+      // Any workspace's file maps, so a read the capture lacked is recorded.
       const file =
         w5RecordTargetFor(root, path) ?? w5UnnameableRecordFor(root, path);
       const found = file && image(file);
@@ -398,6 +460,7 @@ export function createW5DaemonReadModel(
     };
   };
 
+  /** Today's live read, inside the decision queue so no commit is half-applied. */
   const live = <T>(
     reason: W5DaemonReadLiveReason,
     work: (view: W5DaemonReadView) => Promise<T>,
@@ -417,6 +480,10 @@ export function createW5DaemonReadModel(
     );
   };
 
+  /**
+   * Why discovery left out files of a workspace the index names: one it
+   * cannot name, or every one behind bytes it will not decode.
+   */
   const discoverySkippedReads = async (
     capture: W5CaptureResult,
   ): Promise<W5DaemonReadLiveReason | undefined> => {
@@ -450,6 +517,7 @@ export function createW5DaemonReadModel(
   return {
     async read(request, signal, work) {
       if (!active && !stopped) activate();
+      // Today's path reads such a query live.
       if (
         !request.files.every(
           (file) =>
@@ -472,6 +540,7 @@ export function createW5DaemonReadModel(
       } catch (error) {
         const reason = liveReason(error);
         if (reason) return live(reason, work);
+        // As desktop: a failed capture fails the query with its own error.
         if (isRootRefusal(error)) cache.revoke(true);
         throw error;
       }

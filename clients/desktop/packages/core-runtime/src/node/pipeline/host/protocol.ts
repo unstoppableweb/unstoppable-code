@@ -3,7 +3,6 @@ import {
   type WORKER_PIPELINE_MATRIX_RETRY_MODES,
   WorkerPipelineExecutionSchema,
   type PipelineSandboxErrorCode,
-  type WorkerAgentTurnCredentialRoute,
   type WorkerPipelineCancelMode,
   type WorkerPipelineExecution,
   type WorkerPipelineExecutionResumeParams,
@@ -24,142 +23,201 @@ import {
 import type { PipelineOwnerSettlement } from '../execution/host-requests';
 import type { PipelineExecutionListQuery } from '../execution/worker-pipelines';
 
-export interface PipelineAgentPayer {
-  readonly route: WorkerAgentTurnCredentialRoute;
-  readonly identityDigest: string;
-  readonly accountType?: 'subscription';
-}
+/*
+ * The private protocol between a worker and the pipeline host it supervises
+ * (CAN-5086). Structured-clone values on the execution host channel; nothing
+ * here is a wire operation. Every path in it was verified by the worker.
+ */
 
+/** What the host runs: the start's params, its verified launch and base environment. */
 export interface PipelineHostLaunch {
   readonly params: Omit<WorkerPipelineExecutionStartParams, 'secrets'>;
   readonly launch: WorkerPipelineHostLaunch;
+  /** The run's base environment (`_execution.childEnvironment`). */
   readonly processEnvironment: Readonly<Record<string, string>>;
-  readonly packagePath?: string;
-  readonly planRoot?: string;
-  readonly projectFolder?: string;
+  /** Prepared by the supervisor's authority, not a caller's start params. */
   readonly survivalAssessment?: WorkerPipelineSurvivalAssessment;
-  readonly restored?: true;
-  readonly claimRevision?: string;
-  readonly savedRoots?: readonly string[];
-  readonly withoutApp?: true;
-  readonly agentSteps?: 'daemon';
-  readonly agentPayer?: PipelineAgentPayer;
-  readonly reviewAccount?: string;
 }
 
+/**
+ * A recovery control (CAN-4141) the host runs on a run it stored (CAN-6103),
+ * without its secret bindings: the supervisor redeemed them into the
+ * launch it sends beside it.
+ */
 export type PipelineHostControl =
   | {
       readonly operation: 'worker.pipeline.execution.resume';
       readonly params: Omit<WorkerPipelineExecutionResumeParams, 'secrets'>;
-      readonly remoteCommand?: true;
-      readonly cwd?: string;
-      readonly repoPath?: string;
-      readonly inputs?: Readonly<Record<string, string>>;
-      readonly inputAnswers?: Readonly<
-        Record<string, string | number | boolean>
-      >;
     }
   | {
       readonly operation: 'worker.pipeline.execution.retry';
       readonly params: Omit<WorkerPipelineExecutionRetryParams, 'secrets'>;
-      readonly remoteCommand?: true;
     };
 
-export interface PipelineHostControlReceipt {
-  readonly replayed: true;
-  readonly result: unknown;
-}
-
-export function isPipelineHostControlReceipt(
-  value: unknown,
-): value is PipelineHostControlReceipt {
-  return isRecord(value) && value.replayed === true && 'result' in value;
-}
-
+/** How the supervisor ended one host request (CAN-5771). */
 export type PipelineHostStepSettlement =
   | {
       readonly kind: 'settled';
       readonly result: Exclude<WorkerPipelineHostResult, { status: 'owner' }>;
+      /** `_execution.pipelineHostStep` from the owner's respond; null when it sent none. */
       readonly values: WorkerPipelineHostStepValues | null;
     }
+  /** No owner subscribed within the wait. */
   | { readonly kind: 'unavailable' };
 
+/** How the supervisor ended one request the host raised: a host step's, or an owner request's (CAN-5095). */
 export type PipelineHostSettlement =
   | PipelineHostStepSettlement
   | { readonly kind: 'owner'; readonly settlement: PipelineOwnerSettlement };
 
+/** The daemon executable's own command; it serves the Codex MCP launcher mode (CAN-4117). */
 export interface PipelineHostLauncherCommand {
   readonly command: string;
   readonly args: readonly string[];
 }
 
+/**
+ * The delegation lease a cloud runner incarnation holds (CAN-6198): its
+ * epoch, from the runner credential the relay admitted it with, and when the
+ * lease lapses unless the web core renews it, in epoch milliseconds.
+ */
 export interface PipelineOwnerLease {
   readonly leaseEpoch: number;
   readonly expiresAt: number;
 }
 
+/** How a lease fence ends: unrenewed past its expiry, or a newer epoch exists. */
 export type PipelineOwnerLeaseEnd = 'lapsed' | 'superseded';
 
+/** The host's answer to `lease`: its fence after the observation. */
 export interface PipelineOwnerLeaseAnswer {
   readonly state: 'held' | PipelineOwnerLeaseEnd;
 }
 
+/**
+ * What the runner learned about its lease over the relay (CAN-6198):
+ * `renewed` moves the expiry of its own epoch, or names a newer epoch the
+ * web core reported; `superseded` means a newer epoch exists, such as when
+ * the relay closed the runner's leg with `superseded`, whose number the
+ * runner may not know.
+ */
 export type PipelineOwnerLeaseObservation =
   | { readonly kind: 'renewed'; readonly lease: PipelineOwnerLease }
   | { readonly kind: 'superseded'; readonly leaseEpoch?: number };
 
+/**
+ * A sized host's memory (CAN-6325): a cloud runner's run sandbox. The host
+ * holds a step that would start while its own processes and the machine
+ * leave less than the step needs.
+ */
 export interface PipelineHostMemoryBudget {
+  /** What the host's steps may take together. */
   readonly budgetBytes: number;
+  /** Kept free for chats sharing the sandbox; the host's runs leave it alone. */
   readonly chatReserveBytes?: number;
 }
 
 export type PipelineHostRequest =
+  /** Sent once, first, by the supervisor; the host refuses every other op before it. */
   | {
       op: 'configure';
       dataRoot: string;
-      secureDataRoot?: string;
+      /** The pipeline host's Codex MCP launcher (CAN-5095 D18). */
       codexMcpLauncher?: PipelineHostLauncherCommand;
-      remoteOwner?: boolean;
+      /**
+       * A cloud runner's delegation lease (CAN-6198): the host fences its
+       * writes with the lease epoch instead of its process identity.
+       */
       ownerLease?: PipelineOwnerLease;
+      /** A sized host's memory; absent, steps start without waiting (CAN-6325). */
       memory?: PipelineHostMemoryBudget;
+      /**
+       * A remote owner's lease TTL (CP-11): an owner request the host would
+       * give the short deadline waits at least this long instead.
+       */
       ownerRequestDeadlineMs?: number;
+      /** Local Ledger authority presence; unrelated to a remote delegation lease. */
       ledgerOwnerAvailable?: boolean;
+      /**
+       * The supervisor's decision on the daemon's `local_sandbox_state`
+       * writes (CAN-8965), which the host applies to each sandbox write.
+       */
       localSandboxWrites?: StorageWriteDecision;
     }
   | { op: 'start'; start: PipelineHostLaunch }
+  /** With `detail`, the host answers the summary and its detail (CAN-6117). */
   | { op: 'get'; executionId: string; detail?: true }
+  /** One list page of the executions the host's store holds (CAN-6117). */
   | { op: 'list'; query: PipelineExecutionListQuery }
   | { op: 'cancel'; executionId: string; mode: WorkerPipelineCancelMode }
   | { op: 'sweep'; executionIds: string[] }
   | { op: 'checkpoint' }
+  /**
+   * Run a recovery control on a stored run (CAN-6103), as a cloud runner
+   * serves it: `start` is the run's launch, resolved again for the control
+   * (for a `from_start` retry, the new run's). The host answers a
+   * `WorkerPipelineControlResult`.
+   */
   | { op: 'control'; control: PipelineHostControl; start: PipelineHostLaunch }
+  /** The supervisor's answer to a host request the host raised (CAN-5771). */
   | {
       op: 'hostSettled';
       requestId: string;
       settlement: PipelineHostSettlement;
     }
+  /**
+   * Pause these owner-bound executions at a checkpoint: their owner is gone
+   * (CAN-5771). `owner_lost` records that cause for a remote owner (CAN-6102);
+   * without it the pause records `app_shutdown`, as on desktop.
+   */
   | { op: 'pause'; executionIds: string[]; reason?: 'owner_lost' }
   | {
       op: 'invalidateSurvival';
       executionId: string;
       blocker: WorkerPipelineSurvivalAssessment['blockers'][number];
     }
+  /**
+   * Checkpoint one run so its host can roll over (CAN-6199): no new step
+   * starts, running steps may finish within `drainMs`, then the rest pauses
+   * with `host_rollover`. Answered with the run once it stopped.
+   */
   | { op: 'checkpointRun'; executionId: string; drainMs: number }
+  /**
+   * What the runner learned about the lease it configured (CAN-6198); the
+   * host answers {@link PipelineOwnerLeaseAnswer}.
+   */
   | { op: 'lease'; observation: PipelineOwnerLeaseObservation }
+  /** Close admission and exit once nothing runs. */
+  /**
+   * The owner-request deadline floor for a host that started before the
+   * remote owner's lease TTL was known (CP-11), as `ownerRequestDeadlineMs`
+   * at configure.
+   */
   | { op: 'ownerDeadline'; ownerRequestDeadlineMs: number }
+  /** Local Ledger forwarding stops immediately; this does not keep a run alive. */
   | { op: 'ledgerOwnerAvailability'; available: boolean }
+  /**
+   * Cancel one matrix variant (CAN-9910 S3): in place when the run is live, or
+   * against stored state when the run has settled as paused (`start` lets the
+   * host auto-resume if cancelling the last blocker leaves pending work).
+   * The host answers a `WorkerPipelineControlResult`.
+   */
   | {
       op: 'cancelVariant';
       executionId: string;
       jobId: string;
       variantJobId: string;
-      start?: PipelineHostLaunch;
+      start: PipelineHostLaunch;
+      /** No new start was admitted: a run the cancel would continue stays paused. */
       holdPaused?: true;
     }
+  /**
+   * Retry one matrix job from a stored execution (CAN-9910 S3). `start` is
+   * the run's original launch; the host answers a `WorkerPipelineControlResult`.
+   */
   | {
       op: 'retryJob';
       start: PipelineHostLaunch;
-      requestId: string;
       executionId: string;
       jobId: string;
       mode: (typeof WORKER_PIPELINE_MATRIX_RETRY_MODES)[number];
@@ -182,13 +240,14 @@ export type PipelineHostErrorCode =
   | 'cancel_failed'
   | 'checkpoint_failed'
   | 'host_steps'
-  | 'package'
-  | 'workflow'
-  | 'paired_device'
+  /** The executor refused a recovery control (CAN-6103). */
   | 'control_failed'
-  | 'run_changed'
   | 'closed';
 
+/**
+ * The error names a refusal may carry (CAN-7113); any other is dropped, so a
+ * name never carries a customer's or a path's text.
+ */
 const PIPELINE_HOST_ERROR_NAMES: ReadonlySet<string> = new Set([
   'Error',
   'TypeError',
@@ -196,14 +255,19 @@ const PIPELINE_HOST_ERROR_NAMES: ReadonlySet<string> = new Set([
   'SyntaxError',
   'AbortError',
   'MatrixExecutorInactiveError',
-  'ChildPipelineRunningError',
 ]);
 
+/** A refusal's value-free facts: an allowlisted error name and errno. */
 export interface PipelineHostErrorFacts {
   errorName?: string;
   errno?: string;
 }
 
+/**
+ * The allowlisted facts of a refusal, or undefined when it has none. A value
+ * off the allowlists is dropped, never the refusal, so drift between a host
+ * and its supervisor still answers the request.
+ */
 export function pipelineHostErrorFacts(
   error: Readonly<Record<string, unknown>>,
 ): PipelineHostErrorFacts | undefined {
@@ -227,6 +291,7 @@ export type PipelineHostMessage =
       error: {
         code: PipelineHostErrorCode;
         message: string;
+        /** Read only through {@link pipelineHostErrorFacts}. */
         errorName?: unknown;
         errno?: unknown;
       };
@@ -247,12 +312,18 @@ export type PipelineHostMessage =
       stream: 'stdout' | 'stderr';
       text: string;
     }
+  /**
+   * A child workflow of run `executionId` changed (CAN-6868): a
+   * `run-pipeline` step started it in the run's own executor, at any depth.
+   * Only a cloud runner's host runs children and posts these.
+   */
   | {
       kind: 'child';
       executionId: string;
       event: string;
       execution: WorkerPipelineExecution;
     }
+  /** A desktop notification a step asked for (CAN-5868). */
   | {
       kind: 'notification';
       executionId: string;
@@ -262,8 +333,10 @@ export type PipelineHostMessage =
     }
   | { kind: 'process'; state: 'started'; id: string; processGroupId: number }
   | { kind: 'process'; state: 'exited'; id: string }
+  /** An owner-bound run's host step or owner request, for the owner to settle (CAN-5771, CAN-5095). */
   | { kind: 'hostRequest'; request: WorkerPipelineHostRequest }
   | { kind: 'hostRequestWithdrawn'; executionId: string; requestId: string }
+  /** The host's lease fence closed for good: it stopped its runs (CAN-6198). */
   | { kind: 'fenced'; state: PipelineOwnerLeaseEnd };
 
 function isOptionalCount(value: unknown, minimum: number): boolean {
@@ -281,11 +354,7 @@ const HOST_ERROR_CODES: ReadonlySet<string> = new Set([
   'cancel_failed',
   'checkpoint_failed',
   'host_steps',
-  'package',
-  'workflow',
-  'paired_device',
   'control_failed',
-  'run_changed',
   'closed',
 ]);
 
@@ -401,6 +470,12 @@ function isStorageWriteRefusalReason(
   );
 }
 
+/**
+ * The host's check of each local sandbox write, from the decision its
+ * supervisor configured (CAN-8965): a refusal throws `StorageWriteRefusedError`
+ * before anything is written. No decision checks nothing; `null` is a
+ * decision the host can't read, so it refuses the configure.
+ */
 export function pipelineHostLocalSandboxWriteCheck(
   decision: unknown,
 ): { readonly check?: () => void } | null {

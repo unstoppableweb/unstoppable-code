@@ -14,8 +14,10 @@ import { useSettingsErrorCopy, type KnownSettingsError } from '../errors';
 import { createOrganization } from './team-api';
 import type { SettingsFailure } from '../errors';
 
+/** Failures of `organization.create` that have their own copy. */
 const CREATE_ORGANIZATION_KNOWN_ERRORS: readonly KnownSettingsError[] = [
   {
+    // The viewer already owns as many organizations as their limit allows.
     status: 409,
     copy: "You've reached the limit of organizations you can own. Delete one you no longer use, then try again.",
   },
@@ -23,9 +25,15 @@ const CREATE_ORGANIZATION_KNOWN_ERRORS: readonly KnownSettingsError[] = [
 
 interface CreateTeamDialogProps {
   onClose: () => void;
+  /** Invoked with the freshly created org so the caller can navigate to it. */
   onCreated: (detail: OrganizationDetail) => void;
 }
 
+/**
+ * Modal form for creating a new organization (Organization). Any ACTIVE user
+ * may create one and becomes its OWNER. On success the parent navigates to the
+ * new `/organization/[orgId]` route.
+ */
 export function CreateTeamDialog({
   onClose,
   onCreated,
@@ -89,6 +97,7 @@ export function CreateTeamDialog({
             data-testid="create-team-name-input"
           />
         </FormField>
+        {/* No Cancel: the dialog closes from its X, Escape, or the backdrop. */}
         <div className="flex items-center justify-end gap-2">
           <Button
             type="submit"

@@ -1,30 +1,25 @@
 import { type JSX, useCallback, useEffect } from 'react';
-import { LiveShareDialog, type ShareAccessPorts } from '@canopy/ui-app/sharing';
-import type { LiveShareAudienceInput } from '@canopy/protocol/canopy-core';
+import { LiveShareDialog } from '@canopy/ui-app/sharing';
 import type { LiveShareOwnerResult } from '@canopy/protocol/live-share';
-import { useSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
-import {
-  listDesktopShareOrganizations,
-  listDesktopShareTeams,
-  loadDesktopShareAccount,
-  subscribeDesktopAccountChanged,
-} from '@/components/shared/share/DesktopShareResourceDialog';
 import {
   closeLiveShareDialog,
   noteLiveSharePresenceChanged,
   useLiveShareDialogStore,
 } from './live-share-dialog-store';
 import { useLiveShareTitleSync } from './live-share-entry-titles';
-import { showLiveSharePresenceNotice } from './live-share-presence-notices';
 import { startOwnerLayoutPublisher } from './owner-layout-publisher';
 import { useLiveShareOwnerAvailable } from './useLiveShareOwnerAvailable';
-import { useProjectsStore } from '@/stores/projectsStore';
 
+/** Keeps shared entries' titles current; renders nothing (CAN-10561). */
 function LiveShareTitleSync(): null {
   useLiveShareTitleSync();
   return null;
 }
 
+/**
+ * Sends the shared entries' layouts while someone views them, so viewers
+ * follow the owner (CAN-10565); renders nothing.
+ */
 function LiveShareLayoutPublisher(): null {
   const available = useLiveShareOwnerAvailable();
   useEffect(
@@ -34,30 +29,11 @@ function LiveShareLayoutPublisher(): null {
   return null;
 }
 
-const ACCESS_PORTS: ShareAccessPorts = {
-  loadAccount: loadDesktopShareAccount,
-  subscribeAccountChanged: subscribeDesktopAccountChanged,
-  listTeams: listDesktopShareTeams,
-  listOrganizations: listDesktopShareOrganizations,
-};
-
+/** The Share dialog on desktop, over main's owner service (CAN-10120). */
 export function DesktopLiveShareDialog(): JSX.Element {
   const target = useLiveShareDialogStore((state) => state.target);
   const presenceRevision = useLiveShareDialogStore(
     (state) => state.presenceRevision,
-  );
-  const context = useSidebarScopingContext();
-  const workOrganizationId =
-    context === undefined
-      ? undefined
-      : context.kind === 'organization'
-        ? context.organizationId
-        : null;
-  const coworkProjectName = useProjectsStore((state) =>
-    target?.kind === 'coworkEntry'
-      ? (state.projects.find((project) => project.id === target.projectId)
-          ?.name ?? null)
-      : undefined,
   );
 
   useEffect(
@@ -65,8 +41,6 @@ export function DesktopLiveShareDialog(): JSX.Element {
       window.api.liveShare.onEvent((event) => {
         if (event.type === 'ownerPresenceChanged')
           noteLiveSharePresenceChanged();
-        else if (event.type === 'ownerPresenceNotice')
-          showLiveSharePresenceNotice(event);
       }),
     [],
   );
@@ -101,22 +75,6 @@ export function DesktopLiveShareDialog(): JSX.Element {
     [target],
   );
 
-  const setAudience = useCallback(
-    (
-      audience: LiveShareAudienceInput,
-      organizationId: string | undefined,
-    ): Promise<LiveShareOwnerResult> =>
-      target
-        ? window.api.liveShare.owner({
-            type: 'audience',
-            entry: target,
-            audience,
-            ...(organizationId === undefined ? {} : { organizationId }),
-          })
-        : Promise.resolve({ ok: false, reason: 'unavailable' }),
-    [target],
-  );
-
   return (
     <>
       <LiveShareTitleSync />
@@ -125,13 +83,9 @@ export function DesktopLiveShareDialog(): JSX.Element {
         <LiveShareDialog
           key={`${target.projectId}/${target.entryId}`}
           entryTitle={target.title}
-          sharedProjectName={coworkProjectName}
           load={load}
           add={add}
           remove={remove}
-          setAudience={setAudience}
-          accessPorts={ACCESS_PORTS}
-          {...(workOrganizationId === undefined ? {} : { workOrganizationId })}
           presenceRevision={presenceRevision}
           onClose={closeLiveShareDialog}
         />

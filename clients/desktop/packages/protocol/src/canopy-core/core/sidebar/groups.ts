@@ -13,6 +13,11 @@ import {
 } from '../../sidebar-values';
 import { keyedOperationErrorSchema } from '../shared';
 
+// Local code projects use the W5 daemon. The desktop dispatcher retains
+// paired windows and Work Entry scopes for its five compatibility commands.
+
+// The workspace, worktree and repository id charset (`validateId`), with the
+// catalog's 512-character identifier bound.
 const SidebarIdSchema = z
   .string()
   .min(1)
@@ -25,6 +30,7 @@ export const SidebarGroupIdSchema = z
   .max(512)
   .regex(/^grp-[a-z0-9][a-z0-9-]*$/);
 
+/** A project's groups, or the Default Bot's (`app-advisor`) Work Entries. */
 export const SidebarGroupScopeSchema = z.union([
   z.strictObject({ workspaceId: SidebarIdSchema }),
   z.strictObject({ appAdvisor: z.literal(true) }),
@@ -43,6 +49,8 @@ export const SidebarGroupSchema = z.strictObject({
   memberIds: z.array(z.string().min(1)),
 });
 
+// Names carry no length bound: the host clamps them to 80 characters, as
+// today, rather than refusing a longer one.
 export const CoreSidebarGroupCreateParamsSchema = z.strictObject({
   scope: SidebarGroupScopeSchema,
   itemId: SidebarIdSchema,
@@ -50,6 +58,12 @@ export const CoreSidebarGroupCreateParamsSchema = z.strictObject({
   color: SidebarGroupColorSchema.optional(),
   labelHidden: z.boolean().optional(),
 });
+/*
+ * A new group as normalization stores it: expanded, with the item as its only
+ * member, and not kept when empty. The name clamp and the default-name label
+ * rule are host behaviour on the page, not schema rules: the catalog's JSON
+ * Schema cannot carry them.
+ */
 const SidebarCreatedGroupSchema = SidebarGroupSchema.omit({
   keepWhenEmpty: true,
   emptyAnchorId: true,
@@ -86,6 +100,11 @@ export const CoreSidebarGroupUngroupParamsSchema = z.strictObject({
   groupId: SidebarGroupIdSchema,
 });
 
+/*
+ * Exactly one anchor or neither, as `SidebarItemGroupPosition`: each branch is
+ * closed, so a request naming both anchors matches none. Anchors are item ids
+ * or group ids, so they take the wider item charset.
+ */
 const itemMoveShape = {
   scope: SidebarGroupScopeSchema,
   itemId: SidebarIdSchema,
@@ -109,6 +128,10 @@ export const CoreSidebarGroupMoveParamsSchema = z.union([
 
 export const CoreSidebarGroupEmptyResultSchema = z.strictObject({});
 
+/**
+ * `core.sidebar.group.list` (CAN-9905): normalized sidebar groups in left-nav
+ * order for a project or the Default Bot (`app-advisor`), read only.
+ */
 export const CORE_SIDEBAR_GROUP_READ_GRANT = 'core.sidebar.read';
 export const CoreSidebarGroupListParamsSchema = z.strictObject({
   scope: SidebarGroupScopeSchema,
@@ -151,6 +174,7 @@ export type CoreSidebarGroupMoveParams = z.output<
   typeof CoreSidebarGroupMoveParamsSchema
 >;
 
+// Every write: the scope, the stored groups and the keyed replay contract.
 const STORE_CODES = [
   'core.sidebar.idempotencyKeyReused',
   'core.sidebar.requestInProgress',
@@ -159,6 +183,8 @@ const STORE_CODES = [
   'core.sidebar.unappliedChange',
   'core.sidebar.unsupportedVersion',
 ] as const;
+// Every write refuses a remote session that lost its pairing before the write
+// (CAN-8093); move-group gained that check with its serving leg.
 const SCOPE_CODES = [...STORE_CODES, 'core.sidebar.callerRefused'] as const;
 
 export const CORE_SIDEBAR_GROUP_ERROR_CODES = {
@@ -278,6 +304,7 @@ export const CORE_SIDEBAR_GROUP_QUERY_ERROR_CODES = {
   ],
 } as const;
 
+/** Read-only sidebar group listing served by core-daemon (CAN-9905). */
 export const CORE_SIDEBAR_GROUP_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {

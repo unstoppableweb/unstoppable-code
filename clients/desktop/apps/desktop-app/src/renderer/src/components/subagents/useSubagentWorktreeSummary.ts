@@ -19,6 +19,7 @@ interface WorktreeReadState {
   readonly state: SubagentWorktreeSummaryState;
 }
 
+/** Reads isolated-delegate details on disclosure, never while the panel is hidden. */
 export function useSubagentWorktreeSummary(
   scope: SubagentHostScope,
   node: SubagentNode | undefined,
@@ -64,6 +65,7 @@ export function useSubagentWorktreeSummary(
       : undefined;
   const delegationId =
     canRead && isolatedNode !== undefined ? isolatedNode.id : undefined;
+  // A follow-up run can end in the same status, so the run counts too.
   const latestRunGeneration = (isolatedNode?.runs ?? []).reduce(
     (latest, run) => Math.max(latest, run.runGeneration),
     0,

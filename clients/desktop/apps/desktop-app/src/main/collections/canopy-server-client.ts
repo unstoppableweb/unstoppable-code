@@ -52,13 +52,19 @@ import {
 
 const API_PREFIX = `/api/v1/${BRAND.web.apiNamespace}`;
 const PACKAGE_API_PREFIX = '/api/v1';
+/** One shared Collection's own API path. */
 const sharePath = (collectionId: string): string =>
   `${API_PREFIX}/collections/${encodeURIComponent(collectionId)}`;
 
 const listLanes = createResourceLaneInventory<SharedCollectionSummary>();
+/**
+ * A fail-closed read's own lanes: it never shares an in-flight page with a
+ * read that may fall back in process (CAN-9913 7.11be).
+ */
 const failClosedListLanes =
   createResourceLaneInventory<SharedCollectionSummary>();
 
+/** One list page's query: the request's, plus a resource lane's audience. */
 export interface SharedCollectionPageQuery {
   limit?: number;
   cursor?: string;
@@ -68,6 +74,10 @@ export interface SharedCollectionPageQuery {
   organizationId?: string;
 }
 
+/**
+ * Reads one page. A lane read passes its cached ETag (`null` for none) and
+ * may answer `not-modified`; the read without lanes passes `undefined`.
+ */
 export type SharedCollectionPageFetch = (
   query: SharedCollectionPageQuery,
   etag: string | null | undefined,
@@ -80,6 +90,7 @@ export type SharedCollectionPageFetch = (
     }
 >;
 
+/** The page read with main's own cloud client. */
 export const fetchSharedCollectionPage: SharedCollectionPageFetch = async (
   page,
   etag,
@@ -157,6 +168,7 @@ export async function listSharedCollections(
   return page.body;
 }
 
+/** Reads one share's detail; main's own client unless a caller passes another. */
 export type SharedCollectionDetailRead = (
   collectionId: string,
   signal?: AbortSignal,
@@ -200,6 +212,11 @@ export async function getSharedCollectionForContext(
   return detail;
 }
 
+/**
+ * One private package request, checked against the resource context before
+ * and after when it is on: the share is read first, and nothing is sent once
+ * `signal` aborts.
+ */
 async function inResourceContext<T>(
   collectionId: string,
   signal: AbortSignal | undefined,
@@ -221,6 +238,7 @@ async function inResourceContext<T>(
 export function getCollectionPackage(
   collectionId: string,
   expectedPackageDigest: string,
+  /** Aborts each request, also before it is sent (CAN-4170 PR 4d). */
   signal?: AbortSignal,
 ): Promise<PipelinePackageDownload> {
   return inResourceContext(collectionId, signal, () => {
@@ -238,6 +256,7 @@ export function getCollectionPackageBlob(
   collectionId: string,
   expectedPackageDigest: string,
   sha256: string,
+  /** Aborts each request, also before it is sent (CAN-4170 PR 4d). */
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
   return inResourceContext(collectionId, signal, async () => {
@@ -256,6 +275,7 @@ export function getCollectionPackageBlob(
 export async function getPublicCollectionPackage(
   collectionId: string,
   expectedPackageDigest: string,
+  /** Aborts each request, also before it is sent (CAN-4170 PR 4d). */
   signal?: AbortSignal,
 ): Promise<PipelinePackageDownload> {
   const query = new URLSearchParams({ expectedPackageDigest });
@@ -271,6 +291,7 @@ export async function getPublicCollectionPackageBlob(
   collectionId: string,
   expectedPackageDigest: string,
   sha256: string,
+  /** Aborts each request, also before it is sent (CAN-4170 PR 4d). */
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
   const query = new URLSearchParams({ expectedPackageDigest });
@@ -300,6 +321,12 @@ async function assertCollectionCanBeShared(
   }
 }
 
+/**
+ * Refuses to upload a collection whose custom skill text looks like it holds
+ * a secret (CAN-7226). It runs on the exact text that would be sent, before
+ * any read or request, so a refused share makes no network call. The message
+ * names the skill, file and rule, never the match.
+ */
 function assertCustomSkillsHoldNoSecrets(
   customSkills: CreateSharedCollectionRequest['customSkills'],
 ): void {
@@ -316,11 +343,17 @@ function assertCustomSkillsHoldNoSecrets(
   }
 }
 
+/** A detail getter with main's resource fences over `read`. */
 const fencedGet =
   (read: SharedCollectionDetailRead) =>
   (id: string): Promise<SharedCollectionDetail> =>
     getSharedCollection(id, undefined, read);
 
+/**
+ * Main's checks before a share is created, wherever it is sent: audience,
+ * secrets in the exact skill text, MCP members, destination and installed
+ * source. `read` reads share details for the installed-source check.
+ */
 export async function assertSharedCollectionCreate(
   request: CreateSharedCollectionRequest,
   read: SharedCollectionDetailRead = readSharedCollection,
@@ -341,10 +374,12 @@ export async function assertSharedCollectionCreate(
   }
 }
 
+/** A share write's reviewed request: main's own pins (CAN-10044 rule C1). */
 type ShareWriteRequest = CreateSharedCollectionRequest & {
   pluginPins?: readonly PinnedShareablePluginRef[];
 };
 
+/** The body fields a create and an update both send, each only when set. */
 const shareBodyTail = (
   request: ShareWriteRequest,
 ): Partial<ShareWriteRequest> => ({
@@ -367,6 +402,7 @@ const shareBodyTail = (
 
 export async function createSharedCollection(
   request: CreateSharedCollectionRequest & {
+    /** Main's reviewed pins (CAN-10044 rule C1), never a renderer field. */
     pluginPins?: readonly PinnedShareablePluginRef[];
   },
 ): Promise<SharedCollectionDetail> {
@@ -387,6 +423,7 @@ export async function createSharedCollection(
   );
 }
 
+/** Main's checks before a share is updated, wherever it is sent; see create. */
 export async function assertSharedCollectionUpdate(
   request: UpdateSharedCollectionRequest,
   read: SharedCollectionDetailRead = readSharedCollection,
@@ -413,6 +450,7 @@ export async function assertSharedCollectionUpdate(
 
 export async function updateSharedCollection(
   request: UpdateSharedCollectionRequest & {
+    /** Main's reviewed pins (CAN-10044 rule C1), never a renderer field. */
     pluginPins?: readonly PinnedShareablePluginRef[];
   },
 ): Promise<SharedCollectionDetail> {
@@ -434,6 +472,10 @@ export async function updateSharedCollection(
   );
 }
 
+/**
+ * A share's delete and public link changes are checked against the selected
+ * resource context first: its owner must be in that context.
+ */
 export async function assertSharedCollectionAccess(
   collectionId: string,
   read: SharedCollectionDetailRead = readSharedCollection,
@@ -443,10 +485,8 @@ export async function assertSharedCollectionAccess(
 
 export async function deleteSharedCollection(
   request: DeleteSharedCollectionRequest,
-  assertCanRemove?: () => void,
 ): Promise<void> {
   await assertSharedCollectionAccess(request.collectionId);
-  assertCanRemove?.();
   await requestCanopyCloudNoContent(sharePath(request.collectionId), {
     method: 'DELETE',
   });

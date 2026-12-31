@@ -11,20 +11,39 @@ import type {
   WorktreeCreateResult,
 } from '@canopy/app-core';
 
+/**
+ * The write-once worktree sidebar for the Code tab — unifies the desktop
+ * `WorktreeManager` sidebar and the web `PortalWorkspaceRail` over the neutral
+ * shell snapshot (`useActivityStore().snapshot`). Renders workspace sections
+ * (shared `WorkspaceSectionHeader`) each containing their worktrees (shared
+ * `WorktreeRow`), with selection + collapse.
+ *
+ * Worktree sections and mutations are delegated to
+ * {@link WorkspacesSidebarSections}; this wrapper owns only shell chrome and
+ * top-level actions.
+ */
 export interface WorktreeSidebarProps {
   readonly selectedWorktreeLocalId?: string;
   readonly onSelectWorktree: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => void;
+  /**
+   * Host-owned worktree creation dispatch. `options.worktreeId` is the
+   * surface's claimed id, sent only for a workspace that publishes
+   * `worktreeIdClaimPrefix`; the host's own id stays authoritative.
+   */
   readonly onAddWorktree?: (
     workspaceLocalId: string,
     options?: WorktreeCreateOptions,
   ) => Promise<WorktreeCreateResult> | void;
+  /** Host-owned navigation rows rendered after the worktree sections. */
   readonly navigationExtension?: ReactNode;
+  /** Workspace-level entry points owned by the host. */
   readonly workspaceActions?: ReactNode;
   readonly onAddWorkspace?: () => void;
   readonly onCreateTask?: () => void;
+  /** Enlarges interactive targets without prescribing a responsive layout. */
   readonly touchTargets?: boolean;
 }
 
@@ -65,6 +84,9 @@ export function WorktreeSidebar({
     );
   }
 
+  // A selected worktree that has not reached the snapshot yet (first-load
+  // race) resolves to the canonical no-selection sentinel rather than a
+  // fabricated empty workspace id.
   const selectedWorkspaceLocalId = selectedWorktreeLocalId
     ? snapshot?.worktrees.find(
         (worktree) => worktree.localId === selectedWorktreeLocalId,
@@ -125,6 +147,8 @@ export function WorktreeSidebar({
             _groupId,
             options,
           ): Promise<WorktreeCreateResult> =>
+            // A host that names the created id passes it through, so the
+            // pending row follows the host's id, not snapshot-diff adoption.
             (await onAddWorktree?.(workspaceLocalId, options)) ?? {
               status: 'pending',
             }

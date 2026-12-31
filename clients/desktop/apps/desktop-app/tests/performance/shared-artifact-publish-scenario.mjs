@@ -1,3 +1,24 @@
+// Shared artifact publish workload (CAN-8231): repeated `shared-artifacts:create`
+// of one workspace HTML file against a local hosted-service fake, so a build
+// that captures a poster at publish time can be compared with one that
+// doesn't. It times, in the running app, each publish's renderer round trip
+// (read, prepare, capture where the build does it, stage, upload, commit,
+// index) and the slowest renderer-to-main ping overlapping it (the
+// main-thread block the publish caused), and counts the poster uploads the
+// fake received. Nothing here depends on how main publishes, so the same
+// driver measures an unchanged and a changed build.
+//
+// The fake is the performance mock server's shared-artifacts routes
+// (tests/electron/mock-server/routes/shared-artifacts.mjs), which answer the
+// operations and upload routes with no added latency by default, so the
+// timings are the app's own work. `--shared-artifact-latency-ms` delays every
+// operation and upload by that much, as over a network, so work a build
+// overlaps with requests shows (CAN-8238). `--shared-artifact-payload` picks
+// what is published (CAN-8294): the default ~40 KiB HTML file, or a payload
+// at the 8 MiB limit (a PDF or a PNG just under it, or a 50-page site whose
+// prepared bundle is about 7 MiB), so the base64 hop between the worker and
+// main is measured at its largest. A release-like pair is built against the
+// performance mock origin, as every release-like run is.
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -10,8 +31,12 @@ import {
   stopMainPingRenderer,
 } from './code-review-registry-scenario.mjs';
 
+export const SHARED_ARTIFACT_PUBLISH_SCENARIO = 'shared-artifact-publish';
+/** The mock account's key; the mock keeps shared artifact state per key. */
 const API_KEY = 'csk_shared_artifact_perf';
+/** The key the mock mints for a production build's guest session. */
 const MOCK_GUEST_API_KEY = 'csk_guest_e2e';
+/** How long a production build may take to mint its guest session. */
 const SIGN_IN_TIMEOUT_MS = 30_000;
 
 const PING_GLOBAL = '__canopySharedArtifactPublishPing';
@@ -21,13 +46,21 @@ const PING_LEAD_MS = 100;
 const PING_WINDOW_PAD_MS = 50;
 const ARTIFACT_FILE = 'perf-artifact.html';
 
+/** The publish limit, MAX_SHARED_ARTIFACT_BYTES in @canopy/protocol. */
 const MAX_PUBLISH_BYTES = 8 * 1024 * 1024;
+/** How far under the limit the PDF and PNG stay, for their own overhead. */
 const LIMIT_MARGIN_BYTES = 64 * 1024;
 const PDF_FILE = 'perf-artifact.pdf';
 const IMAGE_FILE = 'perf-artifact.png';
 const SITE_FOLDER = 'perf-site';
+/** The site's page count: MAX_SHARED_ARTIFACT_SITE_PAGES. */
 const SITE_PAGES = 50;
 
+/**
+ * A page with enough to render: headings, a table, inline SVG and styles,
+ * about 40 KiB, as a typical agent-built report. `sample` changes its text,
+ * so every publish prepares and captures new bytes.
+ */
 function artifactHtml(sample) {
   const rows = Array.from(
     { length: 120 },
@@ -42,6 +75,12 @@ function artifactHtml(sample) {
 <table>${rows}</table>${'<p>Notes. '.repeat(400)}</body></html>`;
 }
 
+/**
+ * A one-page PDF just under the limit: a text page plus an unreferenced
+ * stream of random bytes, as a large scanned or image-heavy PDF carries, so
+ * every publish reads, encodes and uploads new bytes. The cross-reference
+ * table is exact, so the system thumbnailer can open it for the poster.
+ */
 function artifactPdf(sample) {
   const text = `BT /F1 24 Tf 72 720 Td (Quarterly report ${sample}) Tj ET`;
   const objects = [
@@ -92,6 +131,12 @@ function pngChunk(type, data) {
   return Buffer.concat([length, typed, crc]);
 }
 
+/**
+ * An RGB PNG of noise just under the limit (1600 × 1733), which doesn't
+ * compress, so the file is as large as its pixels, as a large photo or
+ * screenshot is. The offscreen render decodes and scales its poster
+ * (CAN-8322).
+ */
 function artifactPng() {
   const width = 1600;
   const rowBytes = width * 3 + 1;
@@ -99,12 +144,13 @@ function artifactPng() {
     (MAX_PUBLISH_BYTES - LIMIT_MARGIN_BYTES) / rowBytes,
   );
   const pixels = randomBytes(rowBytes * height);
+  // Filter type 0 (none) on every row.
   for (let row = 0; row < height; row += 1) pixels[row * rowBytes] = 0;
   const header = Buffer.alloc(13);
   header.writeUInt32BE(width, 0);
   header.writeUInt32BE(height, 4);
-  header[8] = 8;
-  header[9] = 2;
+  header[8] = 8; // bit depth
+  header[9] = 2; // truecolor
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     pngChunk('IHDR', header),
@@ -113,6 +159,7 @@ function artifactPng() {
   ]);
 }
 
+/** A small PNG logo every site page shows, so each page inlines an image. */
 function siteLogoPng() {
   const width = 96;
   const rowBytes = width * 3 + 1;
@@ -131,6 +178,12 @@ function siteLogoPng() {
   ]);
 }
 
+/**
+ * A documentation-style site at the page limit: an index and 49 pages, each
+ * about 110 KiB of text with a shared stylesheet, a classic script and a
+ * logo, which preparation inlines into every page. The prepared bundle is
+ * about 7 MiB, under the 8 MiB limit with room for its JSON escaping.
+ */
 function writeArtifactSite(folder, sample) {
   rmSync(folder, { recursive: true, force: true });
   mkdirSync(path.join(folder, 'pages'), { recursive: true });
@@ -173,6 +226,7 @@ function writeArtifactSite(folder, sample) {
   });
 }
 
+/** Writes sample `sample` of the payload into the worktree. */
 function writePayload(fixture, sample) {
   const at = (name) => path.join(fixture.worktreePath, name);
   switch (fixture.payload) {
@@ -215,6 +269,7 @@ function positiveInteger(value, name) {
   return value;
 }
 
+/** The mock server's counters for the scenario's key. */
 async function mockCounters(apiKey) {
   const response = await fetch(
     `${PERFORMANCE_MOCK_BASE_URL}/__mock/shared-artifacts/state?key=${encodeURIComponent(apiKey)}`,
@@ -254,6 +309,7 @@ export async function prepareSharedArtifactPublish(
   };
 }
 
+/** Runs in the renderer: one create, timed. */
 async function publishInRenderer({ source, idempotencyKey }) {
   const startedAt = performance.now();
   const result = await window.api.sharedArtifacts.create({
@@ -289,6 +345,14 @@ async function publishOnce(page, fixture, sample) {
   return result;
 }
 
+/**
+ * Before the measured window: signs an account in and publishes once, which
+ * loads the publish code, the hosted client and, where the build has it, the
+ * capture path. An E2E build stays signed out, so the mock account connects
+ * with the scenario's key. A production build mints the mock's guest account
+ * at launch and refuses a manual key over it, so that session publishes once
+ * it is signed in.
+ */
 export async function setupSharedArtifactPublish({ page, app, fixture }) {
   await app.waitForShell({ timeout: 60_000 });
   if (!fixture.releaseLike) await connectMockCloudAccount(page, API_KEY);
@@ -380,6 +444,7 @@ export async function runSharedArtifactPublish({ page, tasks, fixture }) {
       posterUploads: after.posterUploads - before.posterUploads,
       posterBytes: after.posterBytes - before.posterBytes,
       commits: after.commits - before.commits,
+      // A poster upload per publish where the build captures one, else 0.
       postersOnArtifacts,
       pingsPerPublish,
     },

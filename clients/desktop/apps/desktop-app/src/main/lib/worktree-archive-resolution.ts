@@ -63,6 +63,7 @@ function resultOf(
   };
 }
 
+/** Core policy; worker primitives keep evidence, vacate staging and retire exact journal copies. */
 export async function resolveWorktreeArchive(
   request: WorktreeRecoveryResolveParams,
 ): Promise<WorktreeRecoveryResolveResult> {
@@ -129,6 +130,7 @@ export async function resolveWorktreeArchive(
             ),
         );
       }
+      // Cancelled intents must pass the full current diagnosis before atomic replacement.
       const cancelled = receipt?.cancelled ? receipt : null;
       if (cancelled) receipt = null;
       if (
@@ -206,6 +208,7 @@ export async function resolveWorktreeArchive(
                   });
                   await settlementPorts.qualifyRefs(cancelled);
                 }
+                // Read-only preflights above; prepare is the single exact-content gate before effects.
                 receipt = await store.prepare(preparation);
               }
               receipt = await settleArchiveRecovery(
@@ -219,6 +222,7 @@ export async function resolveWorktreeArchive(
       );
     });
   } catch (error) {
+    // Receipt and source evidence remain discoverable. Never report withdrawal as removal.
     const saved = await store
       .read(request.workspaceId, request.operationId)
       .catch(() => null);

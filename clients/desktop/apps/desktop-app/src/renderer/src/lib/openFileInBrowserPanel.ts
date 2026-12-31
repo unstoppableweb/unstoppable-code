@@ -2,6 +2,11 @@ import { requestBrowserPanel } from '@/lib/browserPanelActivation';
 import { extractIpcErrorMessage } from '@/lib/errors';
 import { useBrowserStore } from '@/stores/browserStore';
 
+/**
+ * `file://` URL for an absolute host path, without Node's `pathToFileURL`
+ * (unavailable in the renderer). Windows drive paths gain the leading slash a
+ * file URL requires; every segment is percent-encoded.
+ */
 export function absolutePathToFileUrl(absolutePath: string): string {
   const normalized = absolutePath.replace(/\\/g, '/');
   const rooted = /^[A-Za-z]:\//.test(normalized)
@@ -18,6 +23,11 @@ export function absolutePathToFileUrl(absolutePath: string): string {
   return `file://${encoded}`;
 }
 
+/**
+ * The absolute host path of a `file:` URL, the reverse of
+ * {@link absolutePathToFileUrl}, or null for any other URL. Its query and
+ * fragment are not part of the path.
+ */
 export function fileUrlToAbsolutePath(url: string): string | null {
   if (!URL.canParse(url)) return null;
   const parsed = new URL(url);
@@ -26,16 +36,36 @@ export function fileUrlToAbsolutePath(url: string): string | null {
   try {
     path = decodeURIComponent(parsed.pathname);
   } catch (error) {
+    // An escape that isn't UTF-8 names no file on this computer.
     if (error instanceof URIError) return null;
     throw error;
   }
+  // `/C:/dir/page.html` is the Windows path `C:/dir/page.html`.
   return /^\/[A-Za-z]:\//.test(path) ? path.slice(1) : path;
 }
 
+/** True for files the in-app browser renders better than the file viewer. */
 export function isBrowserRenderedFile(filename: string): boolean {
   return /\.html?$/i.test(filename);
 }
 
+/**
+ * Open a local file (an HTML page, typically) in a new in-app browser tab for
+ * the given scope and reveal its panel. The browser loads linked stylesheets,
+ * scripts and fonts, which the sandboxed `srcDoc` HTML preview cannot. Main
+ * confines `file:` navigation for read-only viewer scopes to the replica.
+ *
+ * The tab is placed at once with its URL prefilled; the session is created in
+ * the background. `originChatTabId` places the panel beside that chat;
+ * `focus: false` adds it without moving focus. `awaitReady` (for callers that
+ * report the outcome, like agent tools) resolves only after the session
+ * exists, removing the tab when it could not be opened; otherwise a failed
+ * open stays in the tab with a Retry. Resolves to the browser id, or `null`
+ * when the page could not be opened; `onFailure` then receives main's reason,
+ * when the browser reported one, so a caller can say why. `reuseBrowserId`
+ * may select a browser returned by an earlier activation; URL equality alone
+ * never chooses an account.
+ */
 export async function openFileInBrowserPanel(
   projectId: string,
   worktreeId: string,
@@ -88,6 +118,7 @@ export async function openFileInBrowserPanel(
     !activated ||
     (options.awaitReady === true && (await opened.ready) === null)
   ) {
+    // The open's error lives on the tab, which is discarded below.
     const reason =
       useBrowserStore.getState().worktrees[`${projectId}/${worktreeId}`]
         ?.browsers[opened.browserId]?.lastError;

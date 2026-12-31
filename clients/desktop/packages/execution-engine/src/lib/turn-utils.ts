@@ -60,6 +60,10 @@ function isAppAdvisorWatcherToolName(toolName: string): boolean {
   );
 }
 
+// App Advisor's names for the Agent Ledger tools. Every surface records into
+// the same Ledger, so these count with the other Ledger calls rather than in
+// the App Advisor chip, as the App Advisor watcher tools count as watchers.
+// A Bot chat's memory tools count with the other memory calls the same way.
 function isAppAdvisorLedgerToolName(toolName: string): boolean {
   const key = getCanonicalAppAdvisorToolKey(toolName);
   return (
@@ -68,11 +72,23 @@ function isAppAdvisorLedgerToolName(toolName: string): boolean {
   );
 }
 
+// Pipeline-editor tools roll up to a single `pipelineEditor` summary chip, but
+// the assistant's `AskUserQuestion` is excluded here so it shares the common
+// `askUser` bucket (it folds into the shared ask-user card in the UI).
 function isPipelineEditorSummaryToolName(toolName: string): boolean {
   const key = getCanonicalPipelineEditorToolKey(toolName);
   return key !== null && key !== 'ask_user_question';
 }
 
+/**
+ * Brand-agnostic recognizer for the plan-explore "Plan" tool family. Matches
+ * the plan-comment tools (RespondToComment, GetPlanComments) and their
+ * code-review counterpart (GetReviewComments, which reuses RespondToComment
+ * for replies) across the Claude MCP names (`mcp__<ns>__RespondToComment` or
+ * bare `RespondToComment`) and the Codex dynamic-tool names
+ * (`<ns>_respond_to_comment`) by suffix so they stay correct across brand
+ * namespaces and all bucket into the single `plan` category.
+ */
 function isPlanToolName(name: string | null | undefined): boolean {
   return (
     typeof name === 'string' &&
@@ -130,6 +146,7 @@ function toLegacyClaudeTerminalTimerMessage(message: TurnMessage): TurnMessage {
   };
 }
 
+/** A wake turn's display-only head row (turn-state phase 40d). */
 export function isWakeBoundaryMessage(message: {
   blocks: readonly { type: string }[];
 }): boolean {
@@ -139,15 +156,26 @@ export function isWakeBoundaryMessage(message: {
 export function groupIntoTurns(
   messages: TurnMessage[],
   options: {
+    /**
+     * The chat runs no turn, so a last turn with no timer row has ended. An
+     * authority that writes no timer rows (the web core) leaves it open
+     * otherwise. Like a turn the next user message ends, it shows no duration.
+     */
     readonly trailingTurnSettled?: boolean;
   } = {},
 ): TurnGroupOrMessage[] {
   const result: TurnGroupOrMessage[] = [];
   let currentUserMessage: TurnMessage | null = null;
   let currentAssistantMessages: TurnMessage[] = [];
+  // The turn a real timer row closed, which the current run of trailing
+  // timers follows, and its index in `result`. A legacy result row's
+  // synthesized timer also closes a turn, but its time is when that row
+  // arrived, not a recorded execution.
   let trailingOwner: {
     group: TurnGroup;
     index: number;
+    // The run's folded ids, attached to the group on the first fold and
+    // appended to in place, so a long run costs linear time.
     folded?: string[];
   } | null = null;
 
@@ -197,6 +225,7 @@ export function groupIntoTurns(
     const turnTimerMessage = isTurnTimer
       ? message
       : legacyClaudeTerminalTimerMessage;
+    // Any other row ends the run of timers trailing a turn.
     if (!isTurnTimer) trailingOwner = null;
 
     if (isUserTurnBoundary(message) || isWakeBoundaryMessage(message)) {
@@ -224,6 +253,16 @@ export function groupIntoTurns(
     }
 
     if (isTurnTimer) {
+      // An earlier, finished execution of the turn just closed, which
+      // `reorderMessagesForDisplay` places after the timer that owns it. The
+      // turn's header and stamp already speak for it, and on its own row it
+      // would be a bare timestamp. A completion newer than the owner's keeps
+      // its row, so the latest time is never hidden, and every timer in the
+      // run is compared with the owner, not with a row kept before it. Only
+      // a real timer row speaks for it: a turn closed by a legacy result row,
+      // whose time is when that row arrived, keeps this timer's own row.
+      // The turn records the folded row's id, so a fork point or jump target
+      // on it still finds the turn.
       const timerBlock = message.blocks[0];
       const ownerBlock = trailingOwner?.group.timerMessage.blocks[0];
       if (
@@ -264,6 +303,21 @@ export function groupIntoTurns(
   return result;
 }
 
+/**
+ * Strip app-managed MCP server prefixes from a raw server segment.
+ *
+ * The segment is the chunk between `mcp__` and `__<tool>` in a Claude-style
+ * MCP tool name. The app injects servers under three prefixes:
+ *
+ * - `appdyn-<friendly>--<digest>` — dynamic worktree-scoped MCP servers.
+ * - `appproxy-<friendly>--<digest>` — proxied OAuth-backed MCP servers.
+ * - `appplugin-<friendly>--<digest>` — plugin-declared MCP servers routed
+ *   through the app in both app-managed and provider HTTP-auth modes.
+ *
+ * All three encode the user-friendly name first, followed by `--` and an
+ * opaque digest. For display we want only the friendly name. Server
+ * names that do not match any of these prefixes are returned unchanged.
+ */
 export function normalizeCanopyMcpServerDisplayName(
   serverName: string,
 ): string {
@@ -272,6 +326,7 @@ export function normalizeCanopyMcpServerDisplayName(
     'appdyn-',
     'appproxy-',
     'appplugin-',
+    // Historical persisted transcript names.
     `${legacyPrefixRoot}dyn-`,
     `${legacyPrefixRoot}proxy-`,
     `${legacyPrefixRoot}plugin-`,
@@ -329,22 +384,32 @@ export function getToolCategory(
     return 'watcher';
   }
 
+  // Same bucket as the injected Ledger tools below.
   if (isAppAdvisorLedgerToolName(toolName)) {
     return 'canopy';
   }
 
+  // The Workflow tool (multi-agent launch) gets its own category/chip.
   if (toolName === 'Workflow') {
     return 'workflow';
   }
 
+  // App Advisor tools roll up to a single category regardless of capability
+  // so the per-turn summary shows one AppAdvisorIcon-keyed chip rather than
+  // a separate chip per app-advisor action.
   if (isAppAdvisorToolName(toolName)) {
     return 'appAdvisor';
   }
 
+  // Pipeline-editor assistant tools roll up to a single category so the
+  // per-turn summary shows one PipelineIcon-keyed chip. `AskUserQuestion` is
+  // excluded (see helper) so it stays in the shared `askUser` bucket.
   if (isPipelineEditorSummaryToolName(toolName)) {
     return 'pipelineEditor';
   }
 
+  // Canonical Canopy-injected tools first. Claude and Codex raw names map to
+  // the same category for the same capability (Section 8 of plan-transport.md).
   const canopyKey = getCanonicalCanopyToolKey(toolName);
   if (canopyKey === 'ask_user_question') {
     return 'askUser';
@@ -379,12 +444,16 @@ export function getToolCategory(
   ) {
     return 'canopy';
   }
+  // A spawn is agent work; its delegated-agent card counts the same way.
   if (canopyKey === 'delegate_task') {
     return 'agent';
   }
   if (canopyKey === 'read_pipeline_yaml') {
     return 'canopy';
   }
+  // Ledger tools (three tools performing CRUD-style operations on structured
+  // records) fold into the generic `canopy` bucket, mirroring the local
+  // memory tools above rather than the larger watcher/code-graph groups.
   if (
     canopyKey === 'add_ledger_entry' ||
     canopyKey === 'search_ledger_entries' ||
@@ -418,6 +487,7 @@ export function getToolCategory(
 
   switch (toolName) {
     case 'Bash':
+    // Windows Claude sessions expose `PowerShell` in place of `Bash`.
     case 'PowerShell':
     case 'command':
       return 'bash';
@@ -443,11 +513,15 @@ export function getToolCategory(
     case 'Monitor':
     case legacyMcpToolName('Monitor'):
       return 'monitor';
+    // Claude's own scheduler counts with the other scheduling tools.
     case 'ScheduleWakeup':
     case 'CronCreate':
     case 'CronDelete':
     case 'CronList':
       return 'scheduleWakeup';
+    // Codex built-in ask-user tool — not a Canopy-injected name but shares
+    // the `askUser` analytics bucket so Claude MCP, Codex dynamic, and
+    // Codex built-in all aggregate the same way.
     case 'request_user_input':
       return 'askUser';
     case 'TaskCreate':
@@ -458,6 +532,10 @@ export function getToolCategory(
       return 'tasks';
     case 'TaskStop':
       return 'taskStop';
+    // Agent-to-agent messages roll into the same `agent` bucket as
+    // `Task`/`Agent` dispatch. `TaskOutput` can remain a standalone tool row
+    // when its parent agent cannot be resolved, so it must also map here
+    // instead of falling through to the generic tool chip.
     case 'SendMessage':
     case 'TaskOutput':
       return 'agent';
@@ -470,6 +548,10 @@ export function getToolCategory(
   }
 }
 
+/**
+ * Explicit turn ownership wins over commit position. Unscoped legacy receipts
+ * belong to the supplied current-turn source; helper receipts are unsupported.
+ */
 export function getTurnSafetyDeniedToolUseIds(
   receiptMessages: readonly TurnMessage[],
   turnUserMessageId?: string,
@@ -492,6 +574,7 @@ export function getTurnSafetyDeniedToolUseIds(
   return Array.from(blockedIds);
 }
 
+/** Compact eligible-step states also let the index apply a later receipt. */
 export function getTurnOutcomeStepStates(
   countedMessages: readonly TurnMessage[],
   blockedIds: ReadonlySet<string>,
@@ -516,6 +599,8 @@ export function getTurnOutcomeStepStates(
         block.type === 'agent'
           ? (block.taskOutputResult ?? block.result)
           : block.result;
+      // Folding already selects the authoritative result. A repeated display
+      // representation must not count twice or erase a known result with none.
       steps.set(block.toolUseId, result ?? steps.get(block.toolUseId));
     }
   }
@@ -530,11 +615,17 @@ export function getTurnOutcomeStepStates(
   return outcomes;
 }
 
+/** What a counted step does and whether a result arrived, by step id. */
 export interface TurnStepCall {
   kind: string;
   answered: boolean;
 }
 
+/**
+ * The same counted steps as {@link getTurnOutcomeStepStates}, in the same
+ * order, with what each does, so an errored step can be matched with a
+ * later retry of the same kind.
+ */
 export function getTurnStepCalls(
   countedMessages: readonly TurnMessage[],
 ): Map<string, TurnStepCall> {
@@ -564,6 +655,7 @@ export function getTurnStepCalls(
   return calls;
 }
 
+/** How many of the errored `states` a later call of the same kind recovered. */
 export function countTurnRecoveredFailures(
   calls: ReadonlyMap<string, TurnStepCall>,
   states: ReadonlyMap<string, TurnOutcomeStep['outcome'] | undefined>,
@@ -571,6 +663,7 @@ export function countTurnRecoveredFailures(
   return getTurnRecoveredFailureIds(calls, states).size;
 }
 
+/** The ids of the errored `states` a later call of the same kind recovered. */
 export function getTurnRecoveredFailureIds(
   calls: ReadonlyMap<string, TurnStepCall>,
   states: ReadonlyMap<string, TurnOutcomeStep['outcome'] | undefined>,
@@ -585,6 +678,7 @@ export function getTurnRecoveredFailureIds(
   return new Set(Array.from(recovered, (step) => step.toolUseId));
 }
 
+/** {@link countTurnRecoveredFailures} over the same inputs as {@link computeTurnOutcomes}. */
 export function computeTurnRecoveredFailures(
   countedMessages: readonly TurnMessage[],
   receiptMessages: readonly TurnMessage[] = countedMessages,
@@ -605,6 +699,11 @@ export function computeTurnRecoveredFailures(
   );
 }
 
+/**
+ * Derive outcomes from exactly the messages used by the host's summary. The
+ * receipt source includes separate current-turn notices beside the final answer.
+ * Order follows logical steps; nested, Codex and delegated outcomes are excluded.
+ */
 export function getTurnOutcomeSteps(
   countedMessages: readonly TurnMessage[],
   receiptMessages: readonly TurnMessage[] = countedMessages,
@@ -627,6 +726,7 @@ export function getTurnOutcomeSteps(
   return steps;
 }
 
+/** The display call and authoritative result of one counted step block. */
 function getOutcomeStepCall(
   block: Extract<TurnBlock, { type: 'tool_use' | 'agent' | 'workflow' }>,
 ): Omit<TurnOutcomeStepDetail, 'outcome'> & { result?: TurnToolResult } {
@@ -659,6 +759,11 @@ function getOutcomeStepCall(
   }
 }
 
+/**
+ * {@link getTurnOutcomeSteps} joined to each step's display call and raw
+ * result output, in the same order, for the outcome tooltip. Only loaded rows
+ * carry calls, so a paged turn's summary has counts but no details.
+ */
 export function getTurnOutcomeStepDetails(
   countedMessages: readonly TurnMessage[],
   receiptMessages: readonly TurnMessage[] = countedMessages,
@@ -677,6 +782,7 @@ export function getTurnOutcomeStepDetails(
   const outcomeById = new Map(
     steps.map((step) => [step.toolUseId, step.outcome]),
   );
+  // A step missing here succeeded (or never answered), as in the states.
   const recoveredIds = getTurnRecoveredFailureIds(
     getTurnStepCalls(countedMessages),
     outcomeById,
@@ -692,6 +798,8 @@ export function getTurnOutcomeStepDetails(
       )
         continue;
       const call = getOutcomeStepCall(block);
+      // Same rule as the outcome states: a repeated representation without a
+      // result keeps the known one.
       const previous = calls.get(block.toolUseId);
       calls.set(block.toolUseId, {
         ...(previous ?? call),
@@ -817,6 +925,8 @@ export function computeTurnSummary(
           ) {
             break;
           }
+          // Plan artifacts are not project edits. Result status is handled
+          // separately by the outcome projection, including failed writes.
           if (isPlanFileWrite(block.toolName, block.input)) break;
           if (block.toolName === 'file_change') {
             countFileChangeBlock(block.input);
@@ -834,10 +944,16 @@ export function computeTurnSummary(
         case 'agent':
           counts.agent += 1;
           break;
+        // Codex `codex_agent` rows aggregate the same way as Claude `agent`
+        // rows so the per-turn UI count stays provider-neutral. Internal
+        // `subBlocks` are not double-counted — that mirrors existing Claude
+        // `agent` behavior (Phase F3 §5).
         case 'delegated_agent_call':
         case 'codex_agent':
           counts.agent += 1;
           break;
+        // A Workflow row is a multi-agent launch and gets its own distinct
+        // per-turn count/chip rather than folding into the agent count.
         case 'workflow':
           counts.workflow += 1;
           break;
@@ -854,6 +970,10 @@ export function computeTurnSummary(
   return counts;
 }
 
+/**
+ * A host notice that stays beside the final answer when a turn collapses: a
+ * system text message, an account proxy switch, or skipped Claude Mods.
+ */
 function isSystemTextMessage(message: TurnMessage): boolean {
   return (
     message.role === 'system' &&
@@ -861,12 +981,17 @@ function isSystemTextMessage(message: TurnMessage): boolean {
       (block) =>
         block.type === 'text' ||
         block.type === 'account_proxy_switch' ||
-        block.type === 'claude_mods_skipped' ||
-        block.type === 'session_restart_info',
+        block.type === 'claude_mods_skipped',
     )
   );
 }
 
+/**
+ * A message the person sent into the running turn (a steer). It is their own
+ * words, so it stays beside the final answer when the turn collapses, also
+ * when steps such as a thinking row sit between it and that answer. An answer
+ * to a question draws as that question's card, so it is not one.
+ */
 function isPersonSteerMessage(message: TurnMessage): boolean {
   return (
     message.role === 'user' &&
@@ -882,10 +1007,15 @@ function isPersonSteerMessage(message: TurnMessage): boolean {
   );
 }
 
+/** Stays visible when the turn collapses, wherever it sits in the turn. */
 function staysInCollapsedTurn(message: TurnMessage): boolean {
   return isSystemTextMessage(message) || isPersonSteerMessage(message);
 }
 
+/**
+ * The text a turn's reply Copy and Read aloud use: the messages' text, never
+ * a person's own row (a steer shown among the final messages).
+ */
 export function turnReplyText(messages: readonly TurnMessage[]): string {
   return messages
     .flatMap((message) =>
@@ -972,6 +1102,9 @@ export function splitFinalMessages(messages: TurnMessage[]): {
     break;
   }
 
+  // Keep the existing allocation path for ordinary turns. Notice and steer
+  // promotion is uncommon and should not filter every array on each
+  // transcript render.
   if (!hasNotices && !messages.some(isPersonSteerMessage))
     return {
       intermediateMessages: splitIndex > 0 ? messages.slice(0, splitIndex) : [],
@@ -979,6 +1112,9 @@ export function splitFinalMessages(messages: TurnMessage[]): {
       trailingToolMessages: messages.slice(lastAnchorIndex + 1),
     };
 
+  // Host notices, error guidance and the person's steers remain visible when
+  // activity collapses. Preserve their transcript order without promoting
+  // assistant commentary.
   return {
     intermediateMessages: messages
       .slice(0, splitIndex)

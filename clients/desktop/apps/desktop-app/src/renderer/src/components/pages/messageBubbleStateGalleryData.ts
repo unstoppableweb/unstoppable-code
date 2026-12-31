@@ -4,11 +4,20 @@ import type { QueuedChatMessage } from '@/stores/chatStore';
 import type { ScheduledQueuedMessage } from '@/lib/worktreeSessionPromptAutomations';
 import type { DisplayMessage } from '../chat/types';
 
+/**
+ * Fixture data for the dev-only Message Bubble States gallery page. Every
+ * entry feeds the REAL chat components (`ChatMessageItem`,
+ * `QueuedMessageBubble`) with direct props so the gallery always reflects the
+ * shipped styling — including the shared `UserBubble` shell from
+ * `@canopy/ui-shared`.
+ */
+
 export interface MessageGalleryState {
   id: string;
   title: string;
   description: string;
   message: DisplayMessage;
+  /** Renders the revert hover affordance when true. */
   withRevert?: boolean;
 }
 
@@ -19,11 +28,22 @@ export interface QueuedGalleryState {
   message: QueuedChatMessage;
   canForce?: boolean;
   scheduled?: boolean;
+  /** A scheduled message other schedules' shared workflow makes read-only. */
   scheduledWorkflow?: boolean;
+  /** A scheduled message whose Send now is already in flight. */
   scheduledSending?: boolean;
+  /** The row offers Steer as well as Interrupt. */
   steerable?: boolean;
 }
 
+/**
+ * Fixed epoch rather than `Date.now()`. The gallery is the surface the capture
+ * spec screenshots, and the queued/scheduled bubbles render values derived
+ * from these timestamps — a wall-clock value would change on every run and
+ * make before/after captures impossible to compare.
+ *
+ * 2026-01-01T00:00:00Z.
+ */
 export const GALLERY_FIXED_NOW = 1_767_225_600_000;
 
 const NOW = GALLERY_FIXED_NOW;
@@ -276,6 +296,7 @@ function steerRow(
   };
 }
 
+/** A steer sent into a running turn, from send to settle (CAN-7354). */
 export const STEER_DELIVERY_STATES: SteerDeliveryGalleryState[] = [
   {
     id: 'steer-claude-pending',
@@ -355,6 +376,11 @@ function recurringAutomation(
   };
 }
 
+/**
+ * Recurring automations never render as transcript bubbles; they surface as
+ * one composer notice line. Shown here so the capture spec can compare it
+ * against the one-time bubble above.
+ */
 export const RECURRING_NOTICE_STATES: RecurringNoticeGalleryState[] = [
   {
     id: 'scheduled-recurring-notice',

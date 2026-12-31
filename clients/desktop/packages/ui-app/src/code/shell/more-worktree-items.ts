@@ -12,6 +12,7 @@ import {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** `Nov 10`, or `Nov 10, 2025` outside the current year; empty when unknown. */
 export function formatMoreWorktreeDate(
   timestamp: number | string | null | undefined,
   now: number = Date.now(),
@@ -27,6 +28,7 @@ export function formatMoreWorktreeDate(
   });
 }
 
+/** `26 days to restore`, from a deleted item's expiry. */
 export function formatRestoreNote(
   expiresAt: number | string | null | undefined,
   now: number = Date.now(),
@@ -46,20 +48,28 @@ export interface ArchivedMoreWorktreeItemInput {
   readonly branch?: string;
   readonly insertions?: number;
   readonly deletions?: number;
+  /** What it cost, already formatted. */
   readonly costLabel?: string;
+  /** How much disk it uses, already formatted. */
   readonly sizeLabel?: string;
+  /** When it reached its state. */
   readonly date: string;
   readonly expiresAt?: number | string | null;
   readonly note?: string;
+  /** A lifecycle change is in flight: actions are disabled. */
   readonly busy?: boolean;
+  /** Set when Restore is unavailable, saying why. */
   readonly restoreBlockedReason?: string;
   readonly onOpen?: () => void;
   readonly onRestore: () => void;
+  /** Archived items move to Deleted and back. */
   readonly onToggleState: () => void;
+  /** Hosts confirm before purging. */
   readonly onDeletePermanently: () => void;
   readonly testIdPrefix?: string;
 }
 
+/** An archived or deleted worktree as a More page item, with the actions every host offers. */
 export function archivedMoreWorktreeItem(
   input: ArchivedMoreWorktreeItemInput,
 ): MoreWorktreeItem {
@@ -226,14 +236,17 @@ function hiddenItem(
 }
 
 interface HiddenItemOptions extends MoreHiddenWorktreeOptions {
+  /** The sidebar is mounted to serve Unhide, Archive and Delete. */
   readonly removalAvailable: boolean;
 }
 
 export interface MoreHiddenWorktreeOptions {
+  /** Leaves the page before the sidebar opens the worktree. */
   readonly onBeforeOpen?: () => void;
   readonly testIdPrefix?: string;
 }
 
+/** A workspace's hidden worktrees as More page items, wired to the sidebar. */
 export function useHiddenMoreWorktreeItems(
   workspaceLocalId: string,
   options: MoreHiddenWorktreeOptions = {},

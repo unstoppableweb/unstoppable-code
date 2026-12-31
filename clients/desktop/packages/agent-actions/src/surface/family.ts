@@ -11,7 +11,6 @@ import {
   findUiOnlyActionField,
   uiOnlyActionFieldMessage,
 } from '../tools/dispatch-action';
-import { agentActionIssueMessages } from '../tools/issue-messages';
 import type { SearchActionsInput } from '../tools/search-actions';
 import type { AgentActionHostCapabilities } from './capabilities';
 
@@ -19,6 +18,7 @@ export interface AgentActionPayload {
   type: string;
 }
 
+/** The caller scope fields the dispatch envelope strips from actions. */
 export type AgentActionScopeField = 'projectId' | 'worktreeId';
 
 export interface AgentActionCallScope {
@@ -27,26 +27,38 @@ export interface AgentActionCallScope {
   chatId: string;
 }
 
+/** One tool call: the trusted caller identity plus the host's own context. */
 export interface AgentActionCall<H> {
   scope?: AgentActionCallScope;
   turnKey?: string;
   actorKey?: string;
   toolUseId?: string;
+  /**
+   * True only when `toolUseId` is the provider's own id for the call, which a
+   * retry resends; never for a transport stand-in that restarts on reconnect.
+   */
   toolUseIdStable?: boolean;
   signal?: AbortSignal;
+  /** The host's report of an unexpected (untyped) action failure; never given the error text. */
   reportUnexpectedError?: (error: unknown) => void;
   host: H;
 }
 
+/**
+ * A dispatched action's outcome: a response the engine serializes, or a
+ * finished tool result for outcomes that are not a single action response.
+ */
 export type AgentActionDispatchOutput =
   | AgentActionResponse<string>
   | AgentActionToolResult;
 
+/** Advertised DispatchAction payload properties for a family's actions. */
 export interface AgentActionFamilyJsonSchema {
   properties: AgentJsonSchema;
   allOf?: readonly AgentJson[];
 }
 
+/** A static schema or one projected from the host's capabilities. */
 export type AgentActionFamilyJsonSchemaSource =
   | AgentActionFamilyJsonSchema
   | ((
@@ -55,19 +67,30 @@ export type AgentActionFamilyJsonSchemaSource =
 
 interface AgentActionFamilyBase<H> {
   readonly id: string;
+  /** Every action type the family defines, independent of capabilities. */
   readonly types: readonly string[];
   catalog(
     brand: AgentActionBrand,
     capabilities?: AgentActionHostCapabilities,
   ): readonly AgentActionCatalogEntry[];
+  /** The action types the family offers under these capabilities. */
   supportedTypes(capabilities: AgentActionHostCapabilities): readonly string[];
+  /** Replaces the generic catalog search for this family. */
   search?: (
     input: SearchActionsInput,
     call: AgentActionCall<H>,
     capabilities: AgentActionHostCapabilities,
   ) => AgentActionSearchResult;
+  /** Action fields the trusted runtime supplies; search hides them. */
   readonly hiddenFields?: readonly string[];
+  /**
+   * Scope-named fields this family's actions take as explicit targets; search
+   * shows them. Declaring it, even empty, makes the family explicit-target:
+   * the dispatch envelope strips no scope field from its actions, so their
+   * strict schemas reject the ones they do not take.
+   */
   readonly targetFields?: readonly AgentActionScopeField[];
+  /** Pins the advertised DispatchAction type enum order. */
   readonly jsonEnumOrder?: readonly string[];
   readonly dispatchJsonSchema?: AgentActionFamilyJsonSchemaSource;
 }
@@ -76,8 +99,13 @@ export interface AgentActionFamilyDefinition<
   H,
   A extends AgentActionPayload,
 > extends AgentActionFamilyBase<H> {
+  /**
+   * Whether this family parses an action with this `type`. Defaults to
+   * membership in `types`; the first family that owns an action parses it.
+   */
   ownsType?: (type: unknown) => boolean;
   actionSchema: z.ZodType<A>;
+  /** Replaces the generic top-level UI-only field check. */
   findUiOnlyField?: (action: Record<string, unknown>) => string | null;
   dispatch(
     action: A,
@@ -93,7 +121,9 @@ export type AgentActionFamilyParse<H> =
     }
   | { ok: false; issues: string[] };
 
+/** A family with its action type erased, ready to plug into a surface. */
 export interface AgentActionFamily<H> extends AgentActionFamilyBase<H> {
+  /** Null when the family does not own the action. */
   parse(raw: unknown): AgentActionFamilyParse<H> | null;
 }
 
@@ -139,7 +169,12 @@ export function defineAgentActionFamily<H, A extends AgentActionPayload>(
       if (!parsed.success) {
         return {
           ok: false,
-          issues: agentActionIssueMessages(parsed.error.issues),
+          // A bare union or refinement failure names no field; add its path.
+          issues: parsed.error.issues.map((issue) =>
+            issue.message === 'Invalid input' && issue.path.length > 0
+              ? `${issue.path.join('.')}: Invalid input`
+              : issue.message,
+          ),
         };
       }
       const action = parsed.data;

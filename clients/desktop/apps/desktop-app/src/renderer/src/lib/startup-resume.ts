@@ -4,16 +4,39 @@ import type {
   SidebarItem,
 } from '@canopy/desktop-shared/types';
 
+/** Preference fields consumed by {@link resolveStartupResumeTarget}. */
 export interface StartupResumePreferences {
   lastActiveContext: LastActiveContext | null;
   lastSelectedWorktreeProjectId: string;
   lastSelectedWorktreeId: string;
 }
 
+/**
+ * Where the startup Resume offer would take the user. Startup never navigates
+ * to this target automatically — the app always lands on the Home composer and
+ * surfaces this as a dismissible "Resume" card instead (see
+ * `startupResumeStore`).
+ */
 export type StartupResumeTarget =
   | { kind: 'worktree'; projectId: string; worktreeId: string }
   | { kind: 'cowork'; workspaceId: string; workEntryId?: string };
 
+/**
+ * Pure decision function for the one-time startup resume-offer pass.
+ *
+ * Rules:
+ * - A `cowork` `lastActiveContext` offers that cowork workspace's chat page,
+ *   but only when the workspace still exists as a cowork sidebar entry. The
+ *   legacy `lastSelectedWorktree*` fields are never consulted here — cowork
+ *   flows never rewrite them, so they can still name an old worktree.
+ * - A `worktree` `lastActiveContext` is authoritative: offer its target if it
+ *   still exists, otherwise offer nothing. Legacy fields are never consulted.
+ * - Legacy fields are a migration-only fallback used solely when
+ *   `lastActiveContext` is `null` (preferences written before the field
+ *   existed).
+ * - A dead target yields `null` (no offer) — startup already lands on Home,
+ *   so there is no separate home-redirect outcome anymore.
+ */
 export function resolveStartupResumeTarget(
   preferences: StartupResumePreferences,
   projects: SidebarItem[],
@@ -50,6 +73,7 @@ export function resolveStartupResumeTarget(
   }
 
   const project = projects.find((candidate) => candidate.id === projectId);
+  // A selection saved before UUID IDs names the worktree by its old ID.
   const worktree =
     project !== undefined && project.type !== 'cowork'
       ? project.worktrees.find((row) =>

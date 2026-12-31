@@ -38,10 +38,22 @@ function isAbsentError(error: unknown): boolean {
 
 const confirmedFolders: ConfirmedFolders = new Map();
 
+/**
+ * The daemon's writer of `<data>/mcp-servers/removal-evidence` (CAN-10223):
+ * private operation folders, bounded receipts and the rename-only custody
+ * move of `server-<id>.json`. Writes are plain durable `fs` calls (exclusive
+ * create for a prepared receipt, temporary file plus `fsync` plus rename
+ * afterwards, folder flushes), like the repository's config and index
+ * writes. They do not pass the runtime writer admission: the
+ * `mcp_removal_evidence` row stays `transitionOwner: legacy` until W2's bulk
+ * flip of the MCP rows (recorded debt). Only the repository's locked disk
+ * turns call this host.
+ */
 export function createMcpRemovalEvidenceDiskHost(options: {
   readonly dataRoot: string;
   readonly serverPath: (serverId: string) => string;
   readonly secureFiles: PlatformSecureFileServices;
+  /** Retries transient Windows sharing violations; defaults to one rename. */
   readonly rename?: (source: string, target: string) => Promise<void>;
 }): McpRemovalEvidenceHost {
   const dataRoot = resolve(options.dataRoot);
@@ -205,6 +217,9 @@ export function createMcpRemovalEvidenceDiskHost(options: {
         throw new McpRemovalEvidenceError('receipt_unusable');
       const folder = operation(receipt.recoveryId);
       const target = join(folder, 'receipt.json');
+      // Exclusive: the operation folder was just created with a plain
+      // (non-recursive) mkdir under the lock, so nothing else names it. A
+      // crash never leaves a partly written receipt under the real name.
       if (exclusive && (await leaf(target)).kind !== 'absent')
         throw new McpRemovalEvidenceError('evidence_conflict');
       const temporary = join(folder, `.receipt.json.${randomUUID()}.tmp`);
@@ -229,6 +244,10 @@ export function createMcpRemovalEvidenceDiskHost(options: {
         throw new McpRemovalEvidenceError('evidence_conflict');
       if ((await leaf(source(serverId))).kind !== 'file')
         throw new McpRemovalEvidenceError('unexpected_leaf');
+      // Only the holder of the repository's lock writes this exclusive
+      // private slot. Native no-replace uses link+unlink, which is not a
+      // custody rename. Another OS process racing inside private storage is
+      // not excluded.
       await renameFile(source(serverId), path);
     },
     flushCustody: async (serverId, id, sourceExisted) => {

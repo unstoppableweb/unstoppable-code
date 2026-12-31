@@ -3,6 +3,18 @@ import type { Dirent } from 'node:fs';
 import { open, opendir, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 
+// ---------------------------------------------------------------------------
+// A short digest of the folder one harness's session reads an item from
+// (CAN-6817), kept with the item's per-harness install record so a copy
+// changed or removed outside the app shows on its row.
+//
+// The digest covers every file's relative path and size, and the full text
+// of the files that say what loads (manifests, `SKILL.md`, MCP and hook
+// tables). It never reads modification times, which installs and copies do
+// not keep, so an untouched copy keeps its digest. The walk is bounded and
+// skips `.git` and `node_modules`. A partial walk never yields a digest.
+// ---------------------------------------------------------------------------
+
 const MAX_ENTRIES = 2_000;
 const MAX_DEPTH = 8;
 const SKIPPED_DIRS = new Set(['.git', 'node_modules']);
@@ -13,15 +25,23 @@ const CONTENT_FILES = new Set([
   '.mcp.json',
   'hooks.json',
 ]);
+/** Larger files count by size only, as in the original digest format. */
 const MAX_CONTENT_BYTES = 256 * 1024;
 const MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+/** How long one digest is reused: rows are served often, copies rarely change. */
 const CACHE_TTL_MS = 5_000;
 
 const cache = new Map<string, { at: number; digest: string | undefined }>();
 
+/**
+ * The digest of `folder`, or `undefined` when it cannot be read (it is not a
+ * folder, or a read failed). Unreadable is not changed: callers flag nothing.
+ * Reads asynchronously, so a served row never blocks the process it runs in.
+ */
 export async function harnessCopyFingerprint(
   folder: string,
   options: {
+    /** Skip the cache: a digest that is saved must be the copy as it is now. */
     readonly fresh?: boolean;
     readonly now?: number;
   } = {},
@@ -39,6 +59,7 @@ export async function harnessCopyFingerprint(
   return digest;
 }
 
+/** Drops cached digests, after this app writes a copy itself. */
 export function forgetHarnessCopyFingerprints(): void {
   cache.clear();
 }
@@ -55,6 +76,8 @@ async function digestFolder(folder: string): Promise<string | undefined> {
   let bytes = 0;
   const walk = async (dir: string, depth: number): Promise<void> => {
     if (depth > MAX_DEPTH) throw new Error('Fingerprint depth limit');
+    // Charge entries before retaining or sorting them. Finish enumerating
+    // this directory before descending so only one handle is open at once.
     const children: Dirent[] = [];
     for await (const child of await opendir(dir, { bufferSize: 32 })) {
       if (++entries > MAX_ENTRIES) throw new Error('Fingerprint entry limit');
@@ -79,6 +102,7 @@ async function digestFolder(folder: string): Promise<string | undefined> {
       if (!CONTENT_FILES.has(child.name) || size > MAX_CONTENT_BYTES) continue;
       bytes += size;
       if (bytes > MAX_TOTAL_BYTES) throw new Error('Fingerprint content limit');
+      // A file that grows after stat cannot enlarge this read.
       const file = await open(full, 'r');
       try {
         const buffer = Buffer.alloc(size);

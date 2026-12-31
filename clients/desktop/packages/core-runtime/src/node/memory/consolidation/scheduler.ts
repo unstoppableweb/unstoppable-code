@@ -10,13 +10,19 @@ export const CONSOLIDATION_SCHEDULER_DEBOUNCE_MS = 5 * 60_000;
 export const CONSOLIDATION_SCHEDULER_HOURLY_CAP_MS = 60 * 60_000;
 export const CONSOLIDATION_SCHEDULER_SWEEP_MS = 60 * 60_000;
 
+/** Background consolidation never schedules Bot memory (CAN-9910 O6). */
 export type ScheduledConsolidationTarget = Exclude<
   ExplorerMemoryTarget,
   { scope: 'bot' }
 >;
 
+/**
+ * What the desktop owner says about its chats. `reachable: false` means no
+ * owner answered; the scheduler then runs nothing (fails closed).
+ */
 export interface ConsolidationSchedulerHostState {
   readonly reachable: boolean;
+  /** Global: no chat on the desktop is busy (CAN-9910 O6 Q2). */
   readonly idle: boolean;
   readonly learnFromChats: boolean;
 }
@@ -36,11 +42,14 @@ export interface ConsolidationSchedulerRunOutcome {
 export interface ConsolidationSchedulerPorts {
   hostState(signal: AbortSignal): Promise<ConsolidationSchedulerHostState>;
   memoryEnabled(): Promise<boolean>;
+  /** The user scope and every listed project scope. */
   scopes(): Promise<readonly ScheduledConsolidationTarget[]>;
+  /** Watches a scope's folder; resolves to its unsubscribe. */
   watch?(
     target: ScheduledConsolidationTarget,
     onDirty: () => void,
   ): Promise<() => void>;
+  /** Where the scope lives now (replica or device-local); null skips it. */
   scopeDir(target: ScheduledConsolidationTarget): string | null;
   isReplica(scopeDir: string): boolean;
   readState(scopeDir: string): Promise<ConsolidationSchedulerState | null>;
@@ -49,6 +58,7 @@ export interface ConsolidationSchedulerPorts {
     target: ScheduledConsolidationTarget,
     signal: AbortSignal,
   ): Promise<void>;
+  /** One run through the daemon's own run path (tracker, lock, outcome). */
   run(
     target: ScheduledConsolidationTarget,
     scopeDir: string,
@@ -58,6 +68,7 @@ export interface ConsolidationSchedulerPorts {
   warn(message: string, code: string): void;
   onStaleAlert?(alert: ConsolidationStaleAlert): void;
   now?(): number;
+  /** Test seam: shorter debounce, hourly cap and sweep. */
   readonly timing?: {
     readonly debounceMs?: number;
     readonly hourlyCapMs?: number;
@@ -68,7 +79,9 @@ export interface ConsolidationSchedulerPorts {
 export interface ConsolidationScheduler {
   start(): void;
   stop(): void;
+  /** Arms the scope after the debounce (dirt, an import, a learn commit). */
   request(target: ScheduledConsolidationTarget): void;
+  /** Arms a sync-dropped run again after `delayMs`, clearing its hourly stamp. */
   retry(target: ScheduledConsolidationTarget, delayMs: number): void;
 }
 
@@ -78,6 +91,12 @@ const keyOf = (target: ScheduledConsolidationTarget): string =>
 const reasonOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
+/**
+ * Daemon-side background consolidation (CAN-9910 O6): 5-minute debounce, at
+ * most one run per scope per hour, skips clean or unchanged input, and only
+ * runs while every desktop chat is idle. Cancellation is pulled: the run asks
+ * again before the helper call and before it commits.
+ */
 export function createConsolidationScheduler(
   ports: ConsolidationSchedulerPorts,
 ): ConsolidationScheduler {
@@ -162,6 +181,7 @@ export function createConsolidationScheduler(
     inFlight.add(key);
     try {
       const host = await ports.hostState(signal);
+      // No owner answer: nothing runs; dirt, a retry or the sweep re-arms.
       if (!host.reachable || !current(key, epoch)) return;
       if (!host.idle) {
         arm(target, debounceMs);
@@ -193,6 +213,8 @@ export function createConsolidationScheduler(
         arm(target, hourlyCapMs - since(mostRecent));
         return;
       }
+      // Learning may write the first inbox note, so it runs before the
+      // clean-input check. It never blocks ordinary consolidation.
       if (host.learnFromChats && ports.learnBefore) {
         await ports.learnBefore(target, signal).catch(() => {
           ports.warn(
@@ -242,6 +264,7 @@ export function createConsolidationScheduler(
   const request = (target: ScheduledConsolidationTarget): void =>
     arm(target, debounceMs);
 
+  /** Watches scopes not yet watched; arms each scope at most once an hour. */
   const sweep = async (armAll: boolean): Promise<void> => {
     const targets = await ports.scopes().catch(() => []);
     for (const target of targets) {

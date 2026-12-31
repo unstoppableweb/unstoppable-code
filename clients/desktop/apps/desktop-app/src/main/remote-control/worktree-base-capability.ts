@@ -32,6 +32,7 @@ function usesExactBase(
   }
 }
 
+/** Refuse a new selection after reconnecting to an older peer. */
 export function assertLegacyWorktreeBaseRequest(
   channel: string,
   request: unknown,

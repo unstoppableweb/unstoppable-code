@@ -26,6 +26,7 @@ import { publishSidebarItemGroupsChangedElsewhere } from '../lib/sidebar-item-gr
 
 const owner = new AbortController();
 
+/** Dedicated, lazy main session for the workspace default-plugins save. */
 async function pluginsSession(): Promise<DaemonWorktreeSettingsClient> {
   getElectronDaemonHealth().setConsumerEnabled('worktree_settings', true);
   let authorityId: string;
@@ -45,12 +46,14 @@ async function pluginsSession(): Promise<DaemonWorktreeSettingsClient> {
     .client;
 }
 
+/** Main's own session: this app's proven peer, never a window. */
 async function session(): Promise<DaemonWorktreeSettingsClient> {
   getElectronDaemonHealth().setConsumerEnabled('worktree_settings', true);
   let authorityId: string;
   try {
     ({ authorityId } = await getElectronDaemonFilesContext());
   } catch (error) {
+    // Without a trusted host no daemon can start.
     throw markUnreachable(error, 'host_unavailable');
   }
   const caller: CanopyCallerDescriptor = {
@@ -72,6 +75,16 @@ async function session(): Promise<DaemonWorktreeSettingsClient> {
     .client;
 }
 
+/**
+ * After a save the daemon took or may have applied: the files it may have
+ * written stop being served from main's read cache, a Cowork or default
+ * plugins save's plugin layer is marked unsettled (advancing the defaults
+ * revision when the save may change it), the windows refresh the
+ * sidebar groups the daemon may have written, and the desktop structure is
+ * scheduled, before the IPC answers. The W5 commit-event bridge refreshes
+ * registries and reconciles plugin defaults when the event arrives; main
+ * runs no reconcile of its own (CAN-10387).
+ */
 export function afterSave({
   operation,
   workspaceId,
@@ -86,6 +99,7 @@ export function afterSave({
     scheduleDesktopStructureChanged('structural.workspace-metadata');
     return Promise.resolve();
   }
+  // A Cowork create (CAN-9912 L6 S2): the index re-capture finds its manifest.
   if (operation === 'core.workspace.create') {
     markDesktopW5ReadCacheDirty([{ kind: 'index' }]);
     scheduleDesktopStructureChanged('structural.cowork-workspace');
@@ -111,6 +125,9 @@ export function afterSave({
       operation === 'core.workspace.plugins.update' ||
         mayChangePluginDefaults === true,
     );
+  // The daemon may have reconciled or written the sidebar groups (CAN-9912
+  // Q5, B-1). A Cowork save's Work Entry stamp is published by the route's
+  // `workEntriesMayHaveChanged`, refused saves included (CAN-10387).
   if (
     operation === 'core.worktree.update' ||
     operation === 'core.worktree.reorder' ||
@@ -122,9 +139,17 @@ export function afterSave({
       ? 'structural.cowork-workspace'
       : 'structural.workspace-metadata',
   );
+  // Settled: callers await this hook, as they did its earlier reconcile.
   return Promise.resolve();
 }
 
+/**
+ * Registers the production worktree settings route (CAN-9912): macOS, Linux
+ * and Windows send the local window's own worktree update and move to the
+ * daemon, and every retention save, which only the daemon decides (CAN-4414).
+ * `track` receives each routed save, so the runtime's shutdown waits for it
+ * before the daemon sessions close. Registering makes no contact.
+ */
 export function registerDesktopDaemonWorktreeSettingsRoute(
   track: (pending: Promise<unknown>) => void,
 ): () => void {
@@ -146,6 +171,8 @@ export function registerDesktopDaemonWorktreeSettingsRoute(
       track,
     }),
   );
+  // CAN-9912 L6 S2: refuse new chat project creates synchronously as soon as
+  // app quit begins (`beginDaemonOwnerQuit` in cleanupRuntimeResources).
   let activeRegistration = true;
   onDaemonOwnerQuit(() => {
     if (activeRegistration) closeDaemonCoworkCreates();

@@ -40,6 +40,18 @@ import {
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir, isSameDataRoot } from './paths';
 
+/**
+ * Electron main's MCP harness install records, staging (CAN-9911 T14) and
+ * provider connector read on the daemon (CAN-3166 S14). macOS, Linux, and
+ * Windows route all eight ops over
+ * main's proven peer; an unreachable or latched daemon, or another data root
+ * (compared as real paths, then by device and inode; case is never folded by
+ * name), throws `unavailable` with no in-process call: `retry: same_request`
+ * for the reads, `never` for the instructions (never replayed). A daemon that
+ * doesn't offer the operation throws `capability_unavailable` with
+ * `retry: never`. None carries an operation code, so main's dispatcher passes
+ * them through unchanged.
+ */
 type HarnessInstallQueries = CanopyDispatcherHandlerMap<
   typeof CORE_CATALOG_MCP_HARNESS_INSTALL_QUERY_DEFINITIONS
 >;
@@ -63,6 +75,7 @@ export function selectDaemonMcpHarnessInstalls(mutation = false): boolean {
   );
 }
 
+/** Writes are instructions that are never replayed, so their retry is `never`. */
 function unavailableError(write: boolean): CanopyOperationError {
   return daemonUnavailableError(write ? 'never' : 'same_request');
 }
@@ -96,6 +109,7 @@ export { McpHarnessInstallUnconfirmedError };
 
 const owner = new AbortController();
 
+/** The setup stage: nothing has been sent when this resolves or throws. */
 async function acquireSession(
   operation: string,
   write: boolean,
@@ -203,6 +217,7 @@ async function isDefaultCodexHome(codexHomeHash: string): Promise<boolean> {
   return codexHomeHash === (await hashCodexHomePath(defaultHome));
 }
 
+/** The handlers with every call routed to the daemon. */
 export function withDaemonMcpHarnessInstalls(): {
   queries: HarnessInstallQueries;
   instructions: HarnessInstallInstructions;
@@ -244,6 +259,10 @@ export function withDaemonMcpHarnessInstalls(): {
               error.payload.kind === 'invalid_argument' &&
               error.payload.code === undefined
             ) {
+              // Older daemons serve providerConnector.list@1 without
+              // `codexHomeHash` in their strict request schema and always read
+              // the default home. Retry without the hash only when desktop is
+              // also on the default home; otherwise decline as a mismatch.
               if (await isDefaultCodexHome(codexHomeHash)) {
                 return await runOnDaemon(OP_CONNECTORS, (s) =>
                   s.query(OP_CONNECTORS, { catalog: p.catalog }),
@@ -280,6 +299,7 @@ export function withDaemonMcpHarnessInstalls(): {
           (s) => s.instruction(OP_RESYNC, withoutMeta(p)),
           true,
         ),
+      // CAN-9911 T14: staging runs only on the daemon; never in process.
       [OP_STAGE]: (p) =>
         runOnDaemon(
           OP_STAGE,

@@ -13,9 +13,11 @@ function createReferenceId(
   if (!(bytes instanceof Uint8Array) || bytes.length !== 8) {
     throw new TypeError('Reference IDs require eight random bytes');
   }
+  // 256 is divisible by 32, so masking introduces no alphabet bias.
   return `${prefix}-${Array.from(bytes, (byte) => ALPHABET.charAt(byte & 31)).join('')}`;
 }
 
+/** Requires Web Crypto unless cryptographic random bytes are injected. */
 export function createErrorReferenceId(
   random: ErrorRandomBytes = randomBytes,
 ): string {

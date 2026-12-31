@@ -41,6 +41,10 @@ import {
   agentSelectionEntries,
 } from '@/lib/marketplaceAgents';
 
+/**
+ * A local agent's primary, as its tile draws it: an agent has no status to
+ * change, so it reads Installed.
+ */
 export function LocalAgentInstalledAction({
   entry,
 }: {
@@ -54,6 +58,7 @@ export function LocalAgentInstalledAction({
   });
   return (
     <CustomizeRowSplitButton
+      // The title names it; labels keep its name out of replay.
       entryName="this model preset"
       idPrefix={`agent-detail-${entry.id}`}
       action={{ ...action, accessibleName: 'This model preset is installed' }}
@@ -62,6 +67,10 @@ export function LocalAgentInstalledAction({
   );
 }
 
+/**
+ * The Details card of a local and a shared agent's page: the same rows for
+ * both, with any the record lacks left out rather than shown empty.
+ */
 export function AgentDetailsSection({
   baseModel,
   modelId,
@@ -86,6 +95,7 @@ export function AgentDetailsSection({
             label="Model ID"
             control={
               <SettingsRowsValue>
+                {/* Derived from the agent's own name: masked with it. */}
                 <span
                   className={`font-mono text-xs ${POSTHOG_REPLAY_MASK_CLASS}`}
                 >
@@ -110,21 +120,38 @@ export function AgentDetailsSection({
 export interface LocalAgentMarketplaceDetailProps {
   agent: AgentModelDefinition;
   onEdit: () => void;
+  /**
+   * While the agent list is loading or its last read failed, the cached
+   * definition may be older than the agent, so Edit waits for a fresh one.
+   */
   editDisabled?: boolean;
+  /** The list's load failure and its Try again, above the detail. */
   notice?: ReactNode;
   onDelete: () => void;
+  /**
+   * New Customize: the shared layout with the tile's identity. Delete moves
+   * to the shell's ⋯ menu, and the list's load failure is said under the
+   * facts with its Try again.
+   */
   layout?: {
     readonly entry: UnifiedPluginEntry;
     readonly logo: ReactNode;
     readonly publisher: ReactNode;
     readonly loadFailed: boolean;
     readonly onRetry?: () => void;
+    /** The list's entries, which the agent's plugins and skills resolve in. */
     readonly entries?: readonly UnifiedPluginEntry[];
+    /** Publisher skills whose installed copy the list folds into their entry. */
     readonly publisherSkills?: readonly DesktopPublisherSkill[];
+    /** Opens a plugin or skill's own page. */
     readonly onOpenEntry?: (entry: UnifiedPluginEntry) => void;
   };
 }
 
+/**
+ * A local agent in the Marketplace (CAN-4266): what it runs and selects, with
+ * Edit and Delete beside the shell's Share. The dialogs stay host-mounted.
+ */
 export function LocalAgentMarketplaceDetail({
   agent,
   onEdit,
@@ -252,6 +279,7 @@ export function LocalAgentMarketplaceDetail({
         updatedAt={agent.updatedAt}
       />
 
+      {/* Instructions are prompt content, not a label. */}
       <div className={POSTHOG_REPLAY_BLOCK_CLASS}>
         <AgentDefinitionSummary
           instructions={agent.instructions}

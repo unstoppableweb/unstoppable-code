@@ -11,16 +11,26 @@ import {
 } from '@canopy/ui-shared/components';
 
 export interface StopAllConfirmControlProps {
+  /** The live items one Stop all covers; the control leaves with the last. */
   liveIds: readonly string[];
   onStopAll: () => Promise<boolean>;
+  /** The resting action's visible caption. */
   label: string;
+  /** The resting action's accessible name. */
   accessibleLabel: string;
+  /** The confirm step's question, naming the count. */
   prompt: (count: number) => string;
+  /** Section actions confirm in a dialog without displacing the heading. */
   appearance?: 'default' | 'section';
   message?: string;
+  /** Test id of the resting action; its confirm parts add suffixes. */
   testId: string;
 }
 
+/**
+ * A Stop all action with inline confirmation. Accepted, it reads Stopping…
+ * until every item it covered has left `liveIds`.
+ */
 export function StopAllConfirmControl({
   liveIds,
   onStopAll,
@@ -33,6 +43,9 @@ export function StopAllConfirmControl({
 }: StopAllConfirmControlProps): JSX.Element | null {
   const [confirming, setConfirming] = useState(false);
   const [sending, setSending] = useState(false);
+  // Items the accepted stop covered. They stay listed until they
+  // settle; meanwhile the header reads Stopping… instead of offering Stop all
+  // for work that is already being stopped.
   const [stoppedIds, setStoppedIds] = useState<ReadonlySet<string> | null>(
     null,
   );
@@ -68,6 +81,7 @@ export function StopAllConfirmControl({
     if (sending) return;
     const covered = new Set(liveIds);
     setSending(true);
+    // After a failure, focus returns to Stop all so the user can retry.
     const settle = (accepted: boolean): void => {
       if (accepted) setStoppedIds(covered);
       else focusTargetRef.current = testId;

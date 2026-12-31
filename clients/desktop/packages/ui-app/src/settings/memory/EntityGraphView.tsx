@@ -75,8 +75,10 @@ import {
 import type { SettingsFailure } from '../errors';
 import { Surface } from '@canopy/ui-shared/components';
 
+// Matches MAX_FACT_DETAIL_BATCH on the facts/batch route.
 const MAX_SELECTED_FACTS = 25;
 
+/** The legend over the graph: a swatch of each kind's node color. */
 const ENTITY_GRAPH_LEGEND: readonly {
   readonly kind: EntityGraphKind;
   readonly label: string;
@@ -86,12 +88,18 @@ const ENTITY_GRAPH_LEGEND: readonly {
   { kind: 'tool', label: 'Tool' },
 ];
 
+// The canvas force graph needs `window`: it loads in its own chunk and mounts
+// only on the client (the server render and hydration show the loading state).
 const EntityForceGraph = lazy(() =>
   import('./EntityForceGraph').then((mod) => ({
     default: mod.EntityForceGraph,
   })),
 );
 
+/**
+ * Holds the canvas while its chunk loads. A spinner, not a skeleton: the graph
+ * is drawn on a canvas, so there is nothing to measure.
+ */
 function GraphLoading(): JSX.Element {
   return (
     <div className="flex h-full p-3">
@@ -106,6 +114,7 @@ function subscribeToNothing(): () => void {
   return () => undefined;
 }
 
+/** `false` on the server and during hydration, `true` once on the client. */
 function useIsClient(): boolean {
   return useSyncExternalStore(
     subscribeToNothing,
@@ -114,6 +123,12 @@ function useIsClient(): boolean {
   );
 }
 
+// Graph payloads are expensive to recompute server-side, so cache them per
+// organization + filter signature for the lifetime of the client session. Tab
+// switches are client-side navigations, which keeps this module (and the
+// cache) alive; the Refresh button invalidates only the current key and full
+// page loads fetch fresh data. The payload still only ever comes from the
+// authz-checked graph API route.
 const graphCache = new Map<string, ExplorerEntityGraph>();
 
 interface EntityGraphViewProps {
@@ -128,6 +143,9 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
   const { blockClassName } = useSettingsPrivacy();
   const isClient = useIsClient();
   const errorCopy = useMemoryErrorCopy();
+  // Filters live in the URL search params so they survive reload and are
+  // shareable. They are read once on mount; the URL is then kept in sync with
+  // a router replace, which leaves this component (and its state) mounted.
   const [filters, setFilters] = useState<EntityGraphFilters>(() =>
     parseEntityGraphFilters(searchParams),
   );
@@ -136,6 +154,8 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
     () => graphCache.get(entityGraphCacheKey(orgId, filters)) ?? null,
   );
   const [graphError, setGraphError] = useState<SettingsFailure | null>(null);
+  // The failure Try again is reading past: it stays on screen, its capsule
+  // spinning, until the read settles, instead of blanking to the skeleton.
   const [retriedGraphError, setRetriedGraphError] = useState<string | null>(
     null,
   );
@@ -146,12 +166,15 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
   const [selectedFacts, setSelectedFacts] = useState<ExplorerFactDetail[]>([]);
   const [selectedFactsError, setSelectedFactsError] =
     useState<SettingsFailure | null>(null);
+  // Bumped by the facts sidebar's Retry to read the same selection again.
   const [selectedFactsRetry, setSelectedFactsRetry] = useState(0);
   const [preview, setPreview] = useState<ExplorerRetrievalPreview | null>(null);
   const graphRequestRef = useRef(0);
   const selectedFactIdsRef = useRef<string[]>([]);
 
   useEffect(() => {
+    // Claim a fresh sequence number so any in-flight fetch (earlier filter
+    // change or refresh) is superseded the moment this one starts.
     const requestId = graphRequestRef.current + 1;
     graphRequestRef.current = requestId;
     const key = entityGraphCacheKey(orgId, filters);
@@ -167,6 +190,7 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
       setGraphLoading(true);
       setGraphError(null);
       try {
+        // Defaults are omitted, matching the shareable URL search.
         const payload = await fetchMemoryGraph(client, {
           organizationId: orgId,
           liveness: filters.liveness === 'live' ? undefined : filters.liveness,
@@ -196,6 +220,7 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
       setFilters((current) =>
         sameEntityGraphFilters(current, next) ? current : next,
       );
+      // URL sync: preserve any unrelated params, replace only ours.
       const params = new URLSearchParams(searchParams.toString());
       for (const name of ['liveness', 'from', 'to', 'q']) {
         params.delete(name);
@@ -227,6 +252,8 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
     setRefreshVersion((version) => version + 1);
   }, [orgId, filters, clearSelection]);
 
+  // Re-clicking the same node/edge (same fact-id set) keeps the loaded facts
+  // instead of clearing and refetching the batch.
   const applySelection = useCallback(
     (title: string, factIds: readonly string[]): void => {
       setSelectionTitle(title);
@@ -278,6 +305,8 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
         setSelectedFactsError(errorCopy.loadFailure(caught));
       }
     };
+    // Clearing stale facts happens in the click handlers (setState in an
+    // effect body triggers cascading renders and is linted against).
     if (selectedFactIds.length > 0) {
       void load();
     }
@@ -318,6 +347,8 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
 
   const onQueryChange = (value: string): void => {
     setQueryInput(value);
+    // Clearing the input immediately drops the name filter without requiring
+    // another submit; non-empty edits still wait for one.
     if (value.trim().length === 0 && filters.q.length > 0) {
       applyFilters({ ...filters, q: '' });
     }
@@ -347,6 +378,8 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
         onPreview={setPreview}
       />
 
+      {/* The graph === null fallback card below already shows the error, so
+          this alert only covers failures while a graph is on screen. */}
       {graph !== null && (
         <ErrorBanner
           errorSource="entity-graph"
@@ -430,6 +463,7 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
                   Refresh
                 </Button>
               </MemoryGraphLegend>
+              {/* The canvas paints entity names. */}
               <div
                 className={withPrivacyClass('h-full w-full', blockClassName)}
               >

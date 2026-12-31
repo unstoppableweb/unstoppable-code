@@ -6,7 +6,6 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-speed-availability';
 import {
   isCodexSpeedReadRouteRequest,
@@ -23,6 +22,7 @@ import {
 export interface UseCodexSpeedRouteOptions {
   request: ReadCodexSpeedRouteRequest | null;
   enabled?: boolean;
+  /** Changes to local billing, captured harness or other routing inputs. */
   revalidationKey?: string;
 }
 
@@ -40,6 +40,11 @@ interface RouteState {
   refreshing: boolean;
 }
 
+/**
+ * Read the host's route for this surface. The catalog owns refresh scheduling;
+ * this hook rechecks on its invalidations, focus and explicit route changes.
+ * Old answers never qualify a new context, and no private error crosses into UI.
+ */
 export function useCodexSpeedRoute({
   request,
   enabled = true,
@@ -52,13 +57,11 @@ export function useCodexSpeedRoute({
     return isCodexSpeedReadRouteRequest(parsed) ? parsed : null;
   }, [requestKey]);
   const catalogKey = useCodexSpeedStore((state) =>
-    JSON.stringify([state.catalog?.generation, state.catalog?.status]),
-  );
-  const catalogFetchedAt = useCodexSpeedStore(
-    (state) => state.catalog?.fetchedAt,
-  );
-  const savedRouteSettings = useCodexSpeedStore(
-    (state) => state.savedRouteSettings,
+    JSON.stringify([
+      state.catalog?.generation,
+      state.catalog?.fetchedAt,
+      state.catalog?.status,
+    ]),
   );
   const environmentData = useEnvironmentsStore((value) => value.data);
   const modelFactsVersion = useSyncExternalStore(
@@ -66,6 +69,8 @@ export function useCodexSpeedRoute({
     getRendererModelFactsVersion,
     getRendererModelFactsVersion,
   );
+  // Only compare identities. Environment values never enter the portable
+  // request, a serialized key or the returned route projection.
   const key = useMemo(
     () => ({
       requestKey,
@@ -105,11 +110,7 @@ export function useCodexSpeedRoute({
         setState({ key, route: null, status: 'unknown', refreshing: false });
         return Promise.resolve();
       }
-      setState((previous) =>
-        previous.key === key && previous.route !== null
-          ? { ...previous, refreshing: true }
-          : { key, route: null, status: 'loading', refreshing: true },
-      );
+      setState({ key, route: null, status: 'loading', refreshing: true });
       const perform = async (): Promise<void> => {
         try {
           const route: unknown = await api.readRoute(stableRequest);
@@ -129,15 +130,14 @@ export function useCodexSpeedRoute({
             status: route.routeProfile === 'unknown' ? 'unknown' : 'ready',
             refreshing: false,
           });
-        } catch (error) {
-          reportClientAppError(error, { source: 'codex-speed-route' });
-          if (!alive) return;
-          setState({
-            key,
-            route: null,
-            status: 'unknown',
-            refreshing: false,
-          });
+        } catch {
+          if (alive)
+            setState({
+              key,
+              route: null,
+              status: 'unknown',
+              refreshing: false,
+            });
         }
       };
       flight = perform().finally(() => {
@@ -158,7 +158,7 @@ export function useCodexSpeedRoute({
       document.removeEventListener('visibilitychange', readWhenVisible);
       window.removeEventListener('focus', readWhenVisible);
     };
-  }, [enabled, stableRequest, key, catalogFetchedAt, savedRouteSettings]);
+  }, [enabled, stableRequest, key]);
 
   const active = enabled && stableRequest !== null;
   const current = active && state.key === key ? state : null;

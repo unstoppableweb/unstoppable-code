@@ -5,6 +5,7 @@ import { COMPACT_ACTIVITY_ITEM_CLASS_NAME } from './activity-item-density';
 import { ControlButton, Button } from '../primitives/Button';
 import { Surface } from '../primitives/Surface';
 
+/** Hosts resolve identities; the shared row only renders the supplied control. */
 export type McpRowDestination =
   | { readonly kind: 'button'; readonly onActivate: () => void }
   | { readonly kind: 'link'; readonly href: string };
@@ -67,6 +68,10 @@ export function McpManageRowSurface({
 
 export interface McpServerCardRowProps {
   readonly name: string;
+  /**
+   * Masks the name in session replay, for a name another person chose, such
+   * as an organization's shared connection.
+   */
   readonly maskName?: boolean;
   readonly enabled: boolean;
   readonly destination?: McpRowDestination;
@@ -75,6 +80,7 @@ export interface McpServerCardRowProps {
   readonly metadata?: ReactNode;
   readonly status?: ReactNode;
   readonly children?: ReactNode;
+  /** Margin-free host prompts below the row; the MCP control owns the 6px gap. */
   readonly footer?: ReactNode;
   readonly actions?: ReactNode;
 }
@@ -111,7 +117,7 @@ export function McpServerCardRow({
           <ControlButton
             type="button"
             presentation="mcp-card-title"
-            appearance={{ text: compact ? 'inherit' : 'card' }}
+            appearance={{ compact: !!compact }}
             onClick={destination.onActivate}
             data-testid="mcp-servers-card-name"
           >

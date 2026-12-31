@@ -22,49 +22,90 @@ import {
 import { HAIRLINE_INSET_RING_CLASS } from '../../lib/row-chips';
 import { LIFTED_CARD_CLASS } from './OnboardingAgentRow';
 
+/** One project the person can pick. */
 export interface OnboardingProjectItem {
   readonly id: string;
   readonly name: string;
+  /** Where it is, from the home folder: `code/storefront`. */
   readonly location: string;
+  /** How long ago an agent last worked in it, such as `2d`; empty for none. */
   readonly age: string;
+  /** The project's color, as its sidebar badge draws it; none until added. */
   readonly color?: string;
+  /**
+   * The GitHub owner's avatar of a project on GitHub, at 2x the 36px tile,
+   * passed once it has loaded; the tile keeps its color and glyph without
+   * one.
+   */
   readonly avatarUrl?: string | null;
 }
 
+/** Where the search for projects stands. */
 export type OnboardingProjectScan = 'scanning' | 'found' | 'none' | 'failed';
 
 export interface OnboardingProjectListProps {
   readonly scan: OnboardingProjectScan;
   readonly projects: readonly OnboardingProjectItem[];
   readonly picked: ReadonlySet<string>;
+  /** A folder chosen by hand that is being checked, by its name. */
   readonly adding: string | null;
+  /** Projects that turned up a moment ago: they arrive rather than appear. */
   readonly fresh: ReadonlySet<string>;
   readonly onToggle: (id: string) => void;
+  /** Every project `Select all` covers is picked. */
   readonly allPicked: boolean;
+  /**
+   * Picks every project, or drops them all when `allPicked`. Absent when
+   * Select all would cover none of them, so the mark is left out.
+   */
   readonly onToggleAll?: () => void;
   readonly onRetry: () => void;
   readonly onChooseFolder: () => void;
+  /**
+   * As many folders are chosen as one search checks: choosing another is
+   * not offered, and the row says where to add more.
+   */
   readonly folderLimitReached?: boolean;
 }
 
+/**
+ * A row's box: the agents list's row exactly, so steps 2 and 3 read as one
+ * list design. `group/choice-row` lets the checkbox take the row's hover.
+ */
 const ROW_CLASS =
   'group/card group/choice-row focus-ring flex min-h-17 w-full min-w-0 items-center gap-4 rounded-lg px-4 py-3.5 text-left transition-[scale] duration-200 ease-drawer hover:bg-subtle active:scale-99 active:duration-100 motion-reduce:transition-none';
+/** The list's grey circle, for the marks that are not a project. */
 const CIRCLE_CLASS =
   'relative flex size-9 shrink-0 items-center justify-center rounded-full bg-subtle fg-primary';
+/**
+ * The project badge is 16px; drawn at 36px it is 2.25 times that, its
+ * corner grown the same way, so a tile beside it has the same shape.
+ */
 const TILE_SCALE = String(36 / 16);
 const TILE_RADIUS = `calc((var(--radius-md) - 3px) * ${TILE_SCALE})`;
+/**
+ * The sidebar's 16px badge at the tile's 36px, with its own hairline off:
+ * scaled, that edge would be 2.25 times as thick, so the tile draws it.
+ */
 const AVATAR_SCALE_STYLE: CSSProperties & Record<`--${string}`, string> = {
   scale: TILE_SCALE,
   '--border-hairline': '0px',
 };
 const NAME_CLASS = 'min-w-0 text-s font-medium fg-primary';
 const LINE_CLASS = 'block pt-0.5 text-xs fg-secondary';
+/** The trailing column, as wide as an agent row's ⋯. */
 const TRAILING_CLASS = 'flex size-7 shrink-0 items-center justify-center';
+/** A row that has just turned up eases in from a little above. */
 const ARRIVE_CLASS =
   'transition-[opacity,translate] duration-200 ease-drawer starting:opacity-0 motion-safe:starting:-translate-y-1';
+/**
+ * The end of a line too long for its row fades out over its last 24px, in
+ * place of an ellipsis.
+ */
 const OVERFLOW_FADE_MASK =
   'linear-gradient(to right, black calc(100% - 24px), transparent)';
 
+/** One line on one line: when it overflows, its end fades out. */
 function FadeLine({
   className,
   children,
@@ -87,6 +128,7 @@ function FadeLine({
   return (
     <span
       ref={ref}
+      // The full text for the pointer, as a cut line has nowhere else to show it.
       title={overflowing ? children : undefined}
       className={`overflow-hidden whitespace-nowrap ${className}`}
       style={
@@ -103,6 +145,7 @@ function FadeLine({
   );
 }
 
+/** A row's name over its quiet line. */
 function RowText({
   name,
   line,
@@ -111,7 +154,12 @@ function RowText({
 }: {
   readonly name: string;
   readonly line: string;
+  /**
+   * The name is the person's own project or folder: masked in session
+   * replay, its tooltip too.
+   */
   readonly privateName?: boolean;
+  /** The line names the person's folders: kept out of session replay. */
   readonly privateLine?: boolean;
 }): JSX.Element {
   return (
@@ -130,6 +178,17 @@ function RowText({
   );
 }
 
+/**
+ * The project's tile at the list circles' size, in the sidebar badge's shape.
+ * A project takes its color when it is added, so one not added yet is the
+ * quiet grey; one with a color draws it as its sidebar badge does.
+ *
+ * A project on GitHub shows its owner's avatar, as its sidebar badge will:
+ * the sidebar's own badge (`ProjectAvatarBadge`, 16px) drawn 2.25 times its
+ * size, so the avatar has the tile's size and corner exactly. The host passes
+ * an avatar only once it has loaded, so it paints at once; one that fails
+ * later gives the tile back.
+ */
 function ProjectTile({
   color,
   avatarUrl = null,
@@ -144,6 +203,10 @@ function ProjectTile({
         className="relative flex size-9 shrink-0 items-center justify-center"
         data-testid="onboarding-project-avatar"
       >
+        {/* Scaled, the badge's own hairline would be 2.25 times as thick, so
+            it is turned off here and drawn once below, at the tile's size. */}
+        {/* The avatar's address names the repository's owner, so session
+            replay leaves the image out; the rest of the row is recorded. */}
         <span
           className={`flex ${REPLAY_BLOCK_CLASS}`}
           style={AVATAR_SCALE_STYLE}
@@ -183,6 +246,7 @@ function ProjectTile({
   );
 }
 
+/** One project: a press picks it or drops it. */
 function ProjectRow({
   project,
   picked,
@@ -197,6 +261,8 @@ function ProjectRow({
       type="button"
       role="checkbox"
       aria-checked={picked}
+      // Not the project's id: it is a hash of the folder's path, and
+      // session recordings keep attributes. Tests find rows by their name.
       data-testid="onboarding-project-row"
       onClick={onToggle}
       className={ROW_CLASS}
@@ -218,6 +284,11 @@ function ProjectRow({
   );
 }
 
+/**
+ * Picks every project or drops them all, mixed while only some are picked.
+ * It sits in the top row's trailing slot, above the rows' checkboxes; a
+ * sibling of that row's button, as a button can't hold another.
+ */
 function SelectAllMark({
   pickedCount,
   allPicked,
@@ -251,6 +322,7 @@ function SelectAllMark({
   );
 }
 
+/** Choosing a folder by hand: a row in a project's shape, at the top. */
 function ChooseFolderRow({
   onChoose,
 }: {
@@ -270,11 +342,16 @@ function ChooseFolderRow({
         <FolderPlusIcon size={16} exactSize aria-hidden="true" />
       </span>
       <RowText name="Choose a folder" line="Add a project that isn’t listed" />
+      {/* Kept for the select-all mark drawn over it, as a project row's. */}
       <span aria-hidden className={TRAILING_CLASS} />
     </button>
   );
 }
 
+/**
+ * Choosing a folder once as many are chosen as one search checks: the row
+ * stays in place, says so, and no longer opens the picker.
+ */
 function FolderLimitRow(): JSX.Element {
   return (
     <div
@@ -297,6 +374,7 @@ function FolderLimitRow(): JSX.Element {
   );
 }
 
+/** A folder chosen by hand while the app checks it. */
 function AddingRow({ name }: { readonly name: string }): JSX.Element {
   return (
     <div
@@ -328,6 +406,7 @@ function AddingRow({ name }: { readonly name: string }): JSX.Element {
   );
 }
 
+/** A failed search under folders chosen by hand: lifted, with Try again. */
 function ScanFailedRow({
   onRetry,
 }: {
@@ -351,6 +430,10 @@ function ScanFailedRow({
   );
 }
 
+/**
+ * Lengths for the skeleton's bars: never shown as text, they give the bars
+ * a project row's shape and lengths that vary as real names do.
+ */
 const SKELETON_ROWS = [
   {
     id: 'skeleton-1',
@@ -367,6 +450,7 @@ const SKELETON_ROWS = [
   },
 ] as const;
 
+/** Skeleton rows where projects will be, while the app looks for them. */
 function ScanSkeleton(): JSX.Element {
   return (
     <Skeleton loading label="Looking for projects">
@@ -389,6 +473,12 @@ function ScanSkeleton(): JSX.Element {
   );
 }
 
+/**
+ * The projects step's list, in the agents list's shape: choosing a folder at
+ * the top, so it stays in view; the projects found, each a row that is
+ * picked or dropped with a press; and where the search stands. With nothing
+ * to list, a centred message fills the section.
+ */
 export function OnboardingProjectList({
   scan,
   projects,
@@ -407,6 +497,8 @@ export function OnboardingProjectList({
     adding === null &&
     projects.length === 0;
   return (
+    // Project and folder names are the person's own: a click on a row is
+    // left out of analytics, not only masked in recordings.
     <div
       role="group"
       aria-label="Projects"

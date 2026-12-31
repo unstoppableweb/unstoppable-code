@@ -3,7 +3,6 @@ import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
   evaluateStorageWrite,
   STORAGE_OWNERSHIP,
-  StorageWriteRefusedError,
   type StorageOwnershipRow,
 } from '@canopy/core-runtime/storage';
 import {
@@ -13,6 +12,14 @@ import {
   type CoreSearchIndexRefreshParams,
 } from '@canopy/protocol/canopy-core';
 
+/*
+ * CAN-9199 B1 (Rulings 13:52 Q1 = B, 14:30): once the rows make core-daemon
+ * the chat search index's writer, main sends the index changes no daemon
+ * chat commit shows (plans writes, deletions) and never writes its own index
+ * or retries; the daemon's next sync reconciles from disk.
+ */
+
+/** Platforms where the daemon writes the chat search index once the rows say so. */
 export const DAEMON_SEARCH_INDEX_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -21,6 +28,7 @@ export const DAEMON_SEARCH_INDEX_PLATFORMS: Readonly<
   win32: true,
 };
 
+/** Whether core-daemon, not Electron main, writes the chat search index. */
 export function daemonWritesChatSearchIndex(
   rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP,
   platform?: PlatformOperatingSystem | null,
@@ -40,19 +48,12 @@ export function daemonWritesChatSearchIndex(
   );
 }
 
-export function mainSearchIndexRefusal(): StorageWriteRefusedError {
-  return new StorageWriteRefusedError(
-    'chat_search_index',
-    'electron_main',
-    'daemon_owned',
-  );
-}
-
 type IndexParams = {
   'core.search.index.refresh': CoreSearchIndexRefreshParams;
   'core.search.index.delete': CoreSearchIndexDeleteParams;
 };
 
+/** Sends one index write; tests inject one. */
 export type DaemonSearchIndexSend = <Name extends keyof IndexParams>(
   operation: Name,
   params: IndexParams[Name],
@@ -64,6 +65,7 @@ export const electronDaemonSearchIndexSend: DaemonSearchIndexSend = async (
   operation,
   params,
 ) => {
+  // Loaded on first use: main never opens this session under in-process rows.
   const { getElectronDaemonConnections, getElectronDaemonFilesContext } =
     await import('./electron-daemon-access');
   const caller: CanopyCallerDescriptor = {
@@ -85,6 +87,10 @@ export const electronDaemonSearchIndexSend: DaemonSearchIndexSend = async (
     : client.instruction('core.search.index.delete', params);
 };
 
+/**
+ * main's forward: false while main writes its own index, else a
+ * fire-and-forget send that logs one line on failure.
+ */
 export function daemonSearchIndexForwarder(
   send: DaemonSearchIndexSend = electronDaemonSearchIndexSend,
   selected: () => boolean = daemonWritesChatSearchIndex,

@@ -50,6 +50,7 @@ export function hasProjectSourceHookDraft(
   return serializeHooks(sourceHooks) !== serializeHooks(manifestHooks);
 }
 
+/** Tabs callers open project settings on, kept so deep links still land. */
 export type ProjectSettingsTab =
   | 'details'
   | 'scripts'
@@ -62,6 +63,7 @@ export type ProjectSettingsTab =
   | 'start-page'
   | 'danger';
 
+/** The pages in the project settings rail. */
 export type ProjectSettingsPageId =
   | 'general'
   | 'scripts'
@@ -72,6 +74,10 @@ export type ProjectSettingsPageId =
   | 'start-page'
   | 'code-graph';
 
+/**
+ * The page a caller's tab opens on. Scripts and hooks share one page, and
+ * removing the project is the last row of General.
+ */
 export function projectSettingsPageForTab(
   tab: ProjectSettingsTab | undefined,
 ): ProjectSettingsPageId {

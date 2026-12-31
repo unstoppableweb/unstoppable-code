@@ -29,33 +29,77 @@ import {
   inlineFailureText,
   type InlineFailure,
 } from '@/lib/inline-app-error';
-import { ComputerNameRow } from './ComputerNameRow';
 import { SettingsPage, SettingsLoading, SettingsRow } from './SettingsLayout';
 import { openCloudAccountSettings } from '@/lib/navigation/settings-destinations';
 
+/**
+ * B1 copy (CAN-5985), shortened for the Settings redesign (2026-11-23): how
+ * to pair is explained where pairing happens, the Remote Control dialog.
+ */
 const ALLOW_INCOMING_HELPER =
   'Paired devices get full access, including running commands.';
+// One line: who installs, and the two things that keep it safe (it waits for
+// idle, and the update prompt on this computer can cancel).
 const ALLOW_UPDATES_HELPER =
   'It restarts once nothing is running, and you can cancel here.';
+/** B3: turning Remote Control off keeps every pairing. */
 const TURN_OFF_MESSAGE =
   "Paired devices disconnect now and can't reconnect until you turn it back on. Their pairings are kept.";
+/**
+ * Inventory sync (CAN-5986): a data-sharing opt-out, paused while Allow
+ * incoming is off. Turning it off removes this computer's synced lists from
+ * the web for the signed-in account, so it asks first. The tab renders only
+ * while signed in, and main falls back to the last account signed in here
+ * if the sign-in ended meanwhile, so the confirmation can always say the
+ * lists are removed. Turning it off stays available while Allow incoming
+ * is off; only turning it on waits for Allow incoming.
+ */
 const INVENTORY_SYNC_LABEL = 'Sync lists to the web';
 const INVENTORY_SYNC_HELPER =
   "Show this computer's plugin, MCP server and pipeline lists on the web.";
+// Shown only while the switch is on but nothing syncs, so an on switch
+// isn't read as syncing now.
 const INVENTORY_SYNC_PAUSED =
   "Paused while your other devices can't control this computer.";
+// The agent approval card repeats this message and the dialog's title from
+// main: keep main/agent-actions/desktop-inventory-sync-port.ts in step.
 const INVENTORY_SYNC_TURN_OFF_MESSAGE =
   "This computer's synced plugin, MCP server and pipeline lists are removed from the web. Turn it back on to sync them again.";
+/**
+ * Web preview consent (CAN-7712): off until turned on, and the helper
+ * says so first, since turning it on lets another computer in. "Local web
+ * servers" names what people run; "(localhost)" says which ones, since only
+ * this computer's own addresses are reachable, not the network's. "Paired
+ * computers" matches the pairing list below; only paired desktop computers
+ * can use it.
+ */
 const WEB_PREVIEW_LABEL =
-  "Let paired computers and phones open this computer's local web servers (localhost)";
+  "Let paired computers open this computer's local web servers (localhost)";
 const WEB_PREVIEW_HELPER =
-  'Off by default. When on, a paired computer or phone can open sites this computer serves on localhost, such as a dev server, in its own preview. Other addresses on your network stay out of reach, and servers this app runs for itself are never shared.';
+  'Off by default. When on, a paired computer can open sites this computer serves on localhost, such as a dev server, in its own browser. Other addresses on your network stay out of reach, and servers this app runs for itself are never shared.';
+/**
+ * The saved web preview choice couldn't be read, so preview is off for now,
+ * but an earlier opt-in may still be in the file and come back after a
+ * restart. The switch shows off, so it could only turn preview on; this
+ * notice's button is how the person saves off.
+ */
 const WEB_PREVIEW_UNREAD_TITLE = "Couldn't read your saved web preview choice";
 const WEB_PREVIEW_UNREAD_MESSAGE =
   'Web preview is off for now, but an earlier choice to allow it may come back after a restart. Turn it off to save that.';
+// One status covers both failure paths: a transient failure retries on a
+// timer, and a refused one (401/403) retries once you sign in again, so the
+// copy names both instead of promising an automatic retry.
 const INVENTORY_DELETE_FAILED =
   "Couldn't remove this computer's lists from the web yet. It tries again later, or after you log in again.";
 
+/**
+ * Settings → Remote Control, in three sections: the switches (the single
+ * opt-in that lets this account's other devices control this computer, the
+ * updates it allows them under it, inventory sync), then the devices that
+ * can control this computer, then the computers this one can control. Main
+ * owns every value; each action returns the new state, which the store
+ * applies.
+ */
 export function RemoteAccessTab(): JSX.Element {
   const {
     hydrated,
@@ -129,6 +173,8 @@ export function RemoteAccessTab(): JSX.Element {
   const incoming = useMemo<RemoteControlIncomingDevices>(
     () => ({
       controllers: state.controllers,
+      // The Remote Control dialog opens the pairing window, or offers to
+      // turn Remote Control on first.
       pairDevice: openRemoteControl,
     }),
     [state.controllers, openRemoteControl],
@@ -196,6 +242,8 @@ export function RemoteAccessTab(): JSX.Element {
       .finally(() => setSavingInventorySync(false));
   };
 
+  // Turning sync on re-syncs at once; turning it off deletes the synced
+  // lists from the web, so it asks first.
   const toggleInventorySync = (next: boolean): void => {
     if (next) {
       void saveInventorySync(true);
@@ -204,8 +252,11 @@ export function RemoteAccessTab(): JSX.Element {
     setConfirmingInventoryOff(true);
   };
 
+  // Hosts that predate the field omit it; absent reads as on.
   const inventorySyncEnabled = state.inventorySyncEnabled ?? true;
 
+  // Turning on takes effect at once; turning off disconnects paired devices,
+  // so it asks first (B3).
   const toggleAllow = (next: boolean): void => {
     if (next) {
       void saveAllow(true);
@@ -214,6 +265,9 @@ export function RemoteAccessTab(): JSX.Element {
     setConfirmingTurnOff(true);
   };
 
+  // Shown whatever the flag, and signed out too: an opt-in left in the file
+  // would come back once the flag and the read both work, so saving off
+  // can't wait for either.
   const unreadNotice =
     state.webPreviewChoiceUnread === true ? (
       <Notice
@@ -239,6 +293,7 @@ export function RemoteAccessTab(): JSX.Element {
     return page(
       <>
         {unreadNotice}
+        {/* A failed save from the notice shows here too. */}
         <DesktopErrorBanner
           errorSource="settings-remote-access-error"
           className=""
@@ -246,6 +301,9 @@ export function RemoteAccessTab(): JSX.Element {
           {...(error?.details === undefined ? {} : { details: error.details })}
           testId="settings-remote-access-error"
         />
+        {/* Signed out is where the page starts, not a problem: the empty
+            state with the feature's own glyph and the one way forward, as
+            the hosted settings pages draw their signed-out state. */}
         <EmptyState
           testId="settings-remote-access-signed-out"
           art={MacbookIcon}
@@ -262,6 +320,7 @@ export function RemoteAccessTab(): JSX.Element {
           }
         />
       </>,
+      // Signed out the page is this one state, with no title over it.
       true,
     );
   }
@@ -300,9 +359,6 @@ export function RemoteAccessTab(): JSX.Element {
         ports={devicePorts}
         testIdPrefix="settings-remote-access"
       >
-        {state.computerName ? (
-          <ComputerNameRow name={state.computerName} />
-        ) : null}
         <SettingsRow
           label={ALLOW_INCOMING_LABEL}
           description={ALLOW_INCOMING_HELPER}
@@ -355,6 +411,8 @@ export function RemoteAccessTab(): JSX.Element {
         ) : null}
         <SettingsRow
           label={INVENTORY_SYNC_LABEL}
+          // One line either way: while nothing syncs, the reason takes the
+          // helper's place.
           description={
             !state.allowIncoming && inventorySyncEnabled
               ? INVENTORY_SYNC_PAUSED
@@ -368,6 +426,8 @@ export function RemoteAccessTab(): JSX.Element {
               checked={inventorySyncEnabled}
               label={INVENTORY_SYNC_LABEL}
               dataTestId="settings-remote-access-inventory-sync"
+              // Turning it off (and deleting) never waits for Allow
+              // incoming; turning it on does.
               disabled={
                 savingInventorySync ||
                 (!state.allowIncoming && !inventorySyncEnabled)

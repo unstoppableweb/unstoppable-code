@@ -4,6 +4,7 @@ import {
   type CodeGraphDatabase,
 } from './database';
 
+/** Private W3 source draft. Adopt beside store/database.ts only after review. */
 export interface PriorResolutionSourceFacts {
   fileId: string;
   previousFile: Record<string, unknown> | null;
@@ -12,6 +13,13 @@ export interface PriorResolutionSourceFacts {
   previousDependencies: readonly Record<string, unknown>[];
 }
 
+/**
+ * A build-owned TEMP preimage, populated before any replacement/deletion.
+ * It never publishes, opens another DB, or owns a transaction. Only planned
+ * files are copied; neither the whole graph nor an all-edge JavaScript map is
+ * duplicated. Rows persist through resolver execution and rollback ownership
+ * remains with the enclosing engine build.
+ */
 export class ResolutionPriorFacts {
   public constructor(private readonly db: CodeGraphDatabase) {
     this.requireOwner();
@@ -42,6 +50,7 @@ export class ResolutionPriorFacts {
     }
   }
 
+  /** Include new, removed, retried, oversized and renamed files BEFORE writer calls. */
   public preserve(fileId: string): void {
     this.requireOwner();
     const added = this.db
@@ -100,6 +109,7 @@ export class ResolutionPriorFacts {
     };
   }
 
+  /** Bounded DISTINCT file owners; multiple edges/resolvers never consume file cap. */
   public reverseDependencyOwners(
     repositoryId: string,
     kind: string,

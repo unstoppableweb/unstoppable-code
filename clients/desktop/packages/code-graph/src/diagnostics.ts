@@ -63,6 +63,7 @@ const schema = z.object({
   ),
 }) satisfies z.ZodType<CodeGraphDiagnostics>;
 
+/** Parses stored `graph_diagnostics`; anything unreadable is null. */
 export function parseGraphDiagnostics(
   raw: string | null,
 ): CodeGraphDiagnostics | null {
@@ -110,6 +111,7 @@ export function recordGraphDiagnostics(input: GraphDiagnosticsInput): void {
   );
 }
 
+/** Reads only: the diagnostics `recordGraphDiagnostics` would store. */
 export function computeGraphDiagnostics(
   input: GraphDiagnosticsInput,
 ): CodeGraphDiagnostics {
@@ -237,6 +239,13 @@ export function computeGraphDiagnostics(
   };
 }
 
+/**
+ * Published without derived analysis: every repository whose analysis was
+ * ever recorded now describes an earlier build, so its community and flow
+ * statuses read `stale` (never-computed ones stay `not-computed`) until the
+ * deferred analysis records fresh diagnostics. Scan coverage is this build's.
+ * Cheap: no graph-wide query runs.
+ */
 export function markGraphDiagnosticsStale(input: {
   db: CodeGraphDatabase;
   scans: Map<string, ScanDiagnostics>;

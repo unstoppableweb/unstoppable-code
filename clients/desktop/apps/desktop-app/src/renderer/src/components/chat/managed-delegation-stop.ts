@@ -12,35 +12,53 @@ import {
   stopAllCloudDelegations,
   stopCloudDelegation,
 } from '@/cloud-chats/cloud-delegation-stop';
-import {
-  holdMessagesForStop,
-  holdMessagesForStopAll,
-} from '@/components/subagents/hold-queued-messages';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { extractIpcErrorMessage } from '@/lib/errors';
-import {
-  chatFailurePlace,
-  raiseActionFailure,
-} from '@/stores/actionFailureStore';
+import { useGitHubStore } from '@/stores/githubStore';
 import type { DisplayBlock, TurnGroupOrMessage } from './types';
 
+/** The root chat whose delegation tree a user stop targets. */
 export interface ManagedDelegationChatTarget {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
 }
 
+/** Live managed delegations in one chat, derived from its transcript. */
 export interface ManagedDelegationStopState {
+  /** Queued, starting or running delegations at any depth and mode. */
   readonly liveDelegationIds: readonly string[];
+  /** Delegations with at least one live descendant, sorted. */
   readonly withLiveDescendants: readonly string[];
 }
 
+/**
+ * Host wiring for the delegated-task card's Stop. Provided by the chat's
+ * message list; absent (so no Stop renders) in read-only and detached views.
+ */
 export interface ManagedDelegationStopControls {
   readonly target: ManagedDelegationChatTarget;
   readonly withLiveDescendants: ReadonlySet<string>;
+  /**
+   * The scope reads a delegate's retained worktree here
+   * (`delegationWorktreeDetails`): a card offers Load changes only then.
+   */
   readonly worktreeDetails: boolean;
+  /**
+   * A cloud chat's delegates as the web core last read them (CAN-7245): the
+   * transcript keeps each card's first state, so a card shows and stops by
+   * this instead.
+   */
   readonly liveSnapshots?: ReadonlyMap<string, AgentDelegationSnapshot>;
+  /**
+   * Per cloud delegate, bumps when the web core reads its lifecycle change:
+   * its open child pages read again, as the web's do (CAN-7245).
+   */
   readonly liveEpochs?: ReadonlyMap<string, number>;
+  /**
+   * The delegates a cloud chat's cards own (CAN-7245): only these get a
+   * Stop, so a delegate's own delegate shown in a card's pages offers none.
+   */
   readonly ownDelegationIds?: ReadonlySet<string>;
 }
 
@@ -57,6 +75,11 @@ function isLiveStatus(status: AgentDelegationStatus): boolean {
   return status === 'pending' || status === 'running';
 }
 
+/**
+ * Walks every managed delegation block (nested ones included), keeping the
+ * latest run of each, the way the Agent activity section does. A settled
+ * intermediate parent still links a live grandchild to its ancestors.
+ */
 export function selectManagedDelegationStopState(
   groups: readonly TurnGroupOrMessage[],
   liveSnapshots?: ReadonlyMap<string, AgentDelegationSnapshot>,
@@ -107,6 +130,7 @@ export function selectManagedDelegationStopState(
   };
 }
 
+/** Every managed delegation a chat's transcript names, at any depth. */
 export function selectManagedDelegationIds(
   groups: readonly TurnGroupOrMessage[],
 ): string[] {
@@ -128,19 +152,24 @@ function reportStopFailure(
   lead: string,
   detail: string,
 ): void {
-  const details = detail.trim();
-  raiseActionFailure(chatFailurePlace(target), {
-    source: 'chat-helper-agent-stop',
-    message: lead,
-    ...(details === '' ? {} : { details }),
+  const message = detail.trim() ? `${lead} ${detail.trim()}` : lead;
+  useGitHubStore.getState().addToast(message, 'error', undefined, {
+    category: 'Chat',
+    projectId: target.projectId,
+    worktreeId: target.worktreeId,
+    chatId: target.chatId,
   });
 }
 
+/**
+ * Stops one delegation and the tasks it started, as the user. Resolves
+ * `true` when main accepted the stop; a failure raises a notice and resolves
+ * `false`.
+ */
 export async function requestManagedDelegationStop(
   target: ManagedDelegationChatTarget,
   delegationId: string,
 ): Promise<boolean> {
-  holdMessagesForStop(target, target.chatId, delegationId);
   if (isWebCoreScope(target.projectId)) {
     const result = await stopCloudDelegation(target, delegationId);
     if (result.ok) return true;
@@ -167,10 +196,13 @@ export async function requestManagedDelegationStop(
   }
 }
 
+/**
+ * Stops every live managed delegation in the chat, as the user. Background
+ * processes, pipeline runs and native provider subagents are untouched.
+ */
 export async function requestManagedDelegationStopAll(
   target: ManagedDelegationChatTarget,
 ): Promise<boolean> {
-  holdMessagesForStopAll(target.chatId);
   if (isWebCoreScope(target.projectId)) {
     const result = await stopAllCloudDelegations(target);
     if (result.ok) return true;
@@ -204,6 +236,10 @@ export async function requestManagedDelegationStopAll(
   }
 }
 
+/**
+ * Reads an isolated delegate's changes from its retained worktree for the
+ * delegated-task card, which reports a failure itself.
+ */
 export async function requestManagedDelegationChanges(
   target: ManagedDelegationChatTarget,
   delegationId: string,

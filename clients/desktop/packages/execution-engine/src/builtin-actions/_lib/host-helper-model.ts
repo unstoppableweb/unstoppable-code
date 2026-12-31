@@ -1,22 +1,49 @@
+/**
+ * Model requests for bundled helper actions whose single model turn can run
+ * through a host prompt runner (CAN-6702). The executor builds the request
+ * from the step's inputs, runs it on the step's own harness, and hands the
+ * redacted result to the action, which applies its usual output mapping and
+ * redaction. The action builds the same request when it calls Claude itself,
+ * so both paths share one prompt and schema.
+ */
+
+/** Brand-managed env name for the host-written model result file. */
 export const HOST_HELPER_MODEL_RESULT_ENV = 'HELPER_MODEL_RESULT_FILE';
 
+/**
+ * Helper actions whose model turn can run through a host prompt runner. Every
+ * member must make no model call of its own when the result file is present:
+ * the executor skips its Claude route and refusal for these steps.
+ */
 export const HOST_HELPER_MODEL_ACTIONS: ReadonlySet<string> = new Set([
   'builtin/router',
   'builtin/condenser',
 ]);
 
+/**
+ * Helper actions that make one model call per discovered repository and have
+ * git or GitHub side effects, keyed to the input that names their model
+ * (CAN-6702 stage 1b). On a host-run harness they run in three phases: the
+ * action prepares one request per repository with no side effects, the
+ * executor runs each request on the host runner, and the action applies the
+ * results, refusing any repository whose request no longer matches.
+ */
 export const HOST_HELPER_BATCH_ACTIONS: ReadonlyMap<string, string> = new Map([
   ['builtin/git-commit-push', 'commit_model'],
   ['builtin/github-create-pr', 'pr_model'],
 ]);
 
+/** Brand-managed env name for the file a preparing action writes requests to. */
 export const HOST_HELPER_PREPARE_ENV = 'HELPER_MODEL_PREPARE_FILE';
 
+/** Brand-managed env name for the host-written batch results file. */
 export const HOST_HELPER_RESULTS_ENV = 'HELPER_MODEL_RESULTS_FILE';
 
+/** At most this many host turns run for one step. */
 export const HOST_HELPER_BATCH_MAX_REQUESTS = 32;
 
 export interface HostHelperBatchRequest {
+  /** sha256 hex of the repository and the request, computed by the action. */
   digest: string;
   systemPrompt: string;
   userMessage: string;
@@ -29,13 +56,24 @@ export interface HostHelperBatchResult {
   structured?: unknown;
 }
 
+/**
+ * Where a repository that prepared no model request would push: a clean
+ * worktree with unpushed commits, or a branch that already has a pull
+ * request. Prepare records the repository and its target (HEAD, branch and
+ * push URL) as digests; the host copies them into the results, and apply
+ * pushes only while the digest still matches, so a push never goes
+ * somewhere prepare did not see (CAN-6702).
+ */
 export interface HostHelperPreparedTarget {
+  /** sha256 hex of the repository path. */
   repo: string;
+  /** sha256 hex of the repository and its target. */
   digest: string;
 }
 
 const DIGEST_PATTERN = /^[0-9a-f]{64}$/;
 
+/** Requests a preparing action wrote. Malformed or oversized input throws. */
 export function parseHostHelperBatchRequests(
   text: string,
 ): HostHelperBatchRequest[] {
@@ -73,6 +111,10 @@ export function parseHostHelperBatchRequests(
   });
 }
 
+/**
+ * Prepared targets in a requests or results file; a file without any has
+ * none. Malformed or oversized input throws.
+ */
 export function parseHostHelperPreparedTargets(
   text: string,
 ): HostHelperPreparedTarget[] {
@@ -102,6 +144,7 @@ export function parseHostHelperPreparedTargets(
   });
 }
 
+/** Results the host wrote, keyed by request digest. */
 export function parseHostHelperBatchResults(
   text: string,
 ): ReadonlyMap<string, HostHelperBatchResult> {
@@ -143,6 +186,7 @@ export interface HostHelperModelResult {
   structured?: unknown;
 }
 
+// One copy of the router's routes rule, which the workflow designer reads too.
 export { parseRouterRoutes } from '@canopy/pipeline-interop/router-step';
 
 export function buildRouterModelRequest(input: {
@@ -213,6 +257,7 @@ export function clipCondenserText(text: string, maxChars: number): string {
   return text.length <= maxChars ? text : `${text.slice(0, maxChars)}\n...`;
 }
 
+/** Only the summarizing strategies call a model. */
 export function condenserUsesModel(strategy: CondenseStrategy): boolean {
   return strategy === 'llm-summary' || strategy === 'structured-summary';
 }
@@ -220,6 +265,10 @@ export function condenserUsesModel(strategy: CondenseStrategy): boolean {
 export const DEFAULT_CONDENSER_SCHEMA_TEXT =
   '{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}';
 
+/**
+ * `text` is the full source; the request clips it to the same bound the
+ * action has always used for its model call.
+ */
 export function buildCondenserModelRequest(input: {
   text: string;
   maxChars: number;

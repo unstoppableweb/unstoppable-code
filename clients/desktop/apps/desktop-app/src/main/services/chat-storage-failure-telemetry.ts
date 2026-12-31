@@ -24,10 +24,12 @@ function failureReason(error: unknown): FailureReason {
         return 'other';
     }
   } catch {
+    // Error getters and proxies are untrusted diagnostic input.
     return 'other';
   }
 }
 
+/** Original errors stay local; only fixed failure categories reach telemetry. */
 export function recordChatStorageFailure(failure: ChatStorageFailure): void {
   try {
     switch (failure.kind) {
@@ -47,7 +49,9 @@ export function recordChatStorageFailure(failure: ChatStorageFailure): void {
         );
         break;
     }
-  } catch {}
+  } catch {
+    // A logging failure must not suppress the independent telemetry attempt.
+  }
   try {
     const reason = failureReason(failure.error);
     switch (failure.kind) {
@@ -70,5 +74,7 @@ export function recordChatStorageFailure(failure: ChatStorageFailure): void {
         });
         break;
     }
-  } catch {}
+  } catch {
+    // Instrumentation must not change storage results or cleanup.
+  }
 }

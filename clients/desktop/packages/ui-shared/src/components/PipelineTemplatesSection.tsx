@@ -58,6 +58,11 @@ export function PipelineTemplatesSection({
   catalog,
 }: PipelineTemplatesSectionProps): JSX.Element | null {
   const [catalogOpen, setCatalogOpen] = useState(false);
+  // The cards on screen when "View all templates" opened the catalog. A
+  // search or filter in the catalog narrows `rows` (a host may clear them
+  // while it refetches), which must not unmount the button the dialog returns
+  // focus to. The cards stay until the catalog's own rows are back, or until
+  // the catalog settles empty.
   const [openedCards, setOpenedCards] = useState<
     CuratedPipelineSummary[] | null
   >(null);
@@ -73,6 +78,9 @@ export function PipelineTemplatesSection({
     (catalogOpen || rowsPending);
   const cards = keepOpenedCards ? openedCards : catalog.rows;
   const hasCards = cards.length > 0;
+  // Without cards or filters, the first page is still loading or failed: say
+  // so, with a retry, instead of hiding the section. Only a successful empty
+  // catalog hides it.
   const unfilteredStatus =
     !hasCards && !filtered && (Boolean(catalog.error) || catalog.loading);
   if (!hasCards && !unfilteredStatus && !dialogOpen) return null;
@@ -80,6 +88,8 @@ export function PipelineTemplatesSection({
   const close = (): void => {
     setCatalogOpen(false);
     catalog.onBack();
+    // Only a search or filter needs resetting; an unchanged query keeps the
+    // pages already loaded, and the catalog's rows are on screen again.
     if (filtered) catalog.onQueryChange({ limit: 25 });
     else setOpenedCards(null);
   };
@@ -128,6 +138,8 @@ export function PipelineTemplatesSection({
                 View all templates
               </Button>
             </div>
+            {/* The kept cards stand in while the catalog reloads after a reset;
+              a failed reload says so here, with a retry. */}
             {keepOpenedCards && !catalogOpen && catalog.error && (
               <CatalogStatus catalog={catalog} />
             )}
@@ -142,6 +154,8 @@ export function PipelineTemplatesSection({
           }
           onClose={close}
           maxWidth="3xl"
+          // Modal for the keyboard too: focus moves in, stays in, and returns
+          // to the control that opened it.
           trapFocus
           restoreFocusRef={viewAllRef}
           dataTestId="pipeline-templates-dialog"
@@ -160,6 +174,7 @@ type TemplateCardFields = Pick<
   'key' | 'name' | 'shortDescription'
 >;
 
+/** Sample cards for the measured loading skeleton. */
 const SAMPLE_CARDS: readonly TemplateCardFields[] = [1, 2, 3].map((index) => ({
   key: `sample-${index}`,
   name: 'Review pull request',
@@ -171,9 +186,11 @@ function TemplateCards<Card extends TemplateCardFields>({
   onUse,
 }: {
   cards: readonly Card[];
+  /** Omitted for the loading skeleton's sample cards. */
   onUse?: (card: Card) => void;
 }): JSX.Element {
   return (
+    // Columns follow the section's own width, not the viewport's.
     <div className="@container min-w-0">
       <ul className="grid min-w-0 grid-cols-1 gap-3 @min-[40rem]:grid-cols-3">
         {cards.slice(0, 3).map((row) => (

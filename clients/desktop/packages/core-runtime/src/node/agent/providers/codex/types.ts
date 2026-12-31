@@ -1,5 +1,12 @@
 import type { ClaudeModsSkippedEntry } from '@canopy/agent-transcript';
 import type { McpServerStatusData } from '@canopy/agent-transcript/chat-state/types';
+/*
+ * Portable Codex provider contract types (CAN-9909, Lane 3 PR 5).
+ *
+ * Core-runtime defines only portable contracts and host-extension slots; it
+ * never imports Electron, `@canopy/desktop-shared`, `@canopy/execution-engine`,
+ * or any Codex runtime implementation.
+ */
 import type { PersistedChatMessage } from '@canopy/agent-transcript';
 import type { AssistantMode } from '@canopy/agent-transcript/chat-state/assistant-mode';
 import type { ModelHarness } from '@canopy/agent-transcript/chat-state/model-harnesses';
@@ -95,6 +102,7 @@ interface CodexInputBinding {
   userMessageId?: string;
 }
 
+/** Root-only source evidence. This callback is never an admission/control path. */
 export type CodexTurnLifecycleObservation =
   | (CodexNativeTurn &
       CodexInputBinding & {
@@ -118,6 +126,7 @@ export type CodexTurnLifecycleObservation =
       state: SessionState['state'];
     };
 
+/** The client's evidence plus the session's own terminal for an execution's input. */
 export type CodexTurnTrackerObservation =
   | CodexTurnLifecycleObservation
   | {
@@ -139,7 +148,7 @@ export const CODEX_DELEGATION_PLANNING_CONTINUATION =
   '<system_instruction>The parent chat started planning, so the rest of this task is read-only: shell commands and file edits can no longer write. Continue the interrupted request without writing, and report any changes that are still needed.</system_instruction>';
 
 export const CODEX_DELEGATION_GRANTS_REVOKED_CONTINUATION =
-  "<system_instruction>The parent chat's rules changed, so shell commands can no longer write. File edits may still work, and each may need the parent's approval. Continue the interrupted request, and report any changes that are still needed.</system_instruction>";
+  "<system_instruction>The parent chat's rules no longer allow writes within your granted paths, so the rest of this task is read-only: shell commands can no longer write, and each file edit needs the parent's approval. Continue the interrupted request, and report any changes that are still needed.</system_instruction>";
 
 export interface CodexMcpLauncherCommandContract {
   readonly command: string;
@@ -189,6 +198,24 @@ export interface CodexSpeedRouteEvidenceContract {
 export interface CodexSpeedTurnFailureContract {
   readonly codexErrorInfo?: unknown;
   readonly message?: string;
+}
+
+export interface CodexForkOptionsContract {
+  cwd: string;
+  projectId: string;
+  worktreeId: string;
+  chatId: string;
+  sourceThreadId: string;
+  sourceProjectId?: string;
+  sourceWorktreeId?: string;
+  sourceChatId?: string;
+  pluginSelections?: ChatTabPluginSelections;
+  codexMultiAgentEnabled?: boolean;
+  codexMaxConcurrentSubagents?: number | null;
+  modelConfig?: AgentModelConfig;
+  /** @deprecated Use modelConfig.speed. */
+  codexFastModeEnabled?: boolean;
+  onForked?: (threadId: string) => Promise<void>;
 }
 
 export interface CodexCapabilityTransitionInputContract {
@@ -258,6 +285,7 @@ export interface CodexSpeedRouteInputsContract {
 export interface CodexBuildDynamicToolSpecsOptionsContract {
   includeWorktreeActions?: boolean;
   mode?: 'worktree' | 'cowork' | 'minimal';
+  isCodeReview?: boolean;
   includeCodeGraph?: boolean;
   includeLedger?: boolean;
   includeSecretRequests?: boolean;

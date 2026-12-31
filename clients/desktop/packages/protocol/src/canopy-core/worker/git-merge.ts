@@ -52,6 +52,7 @@ export const WorkerGitMergeErrorSchema = CanopyErrorPayloadSchema.extend({
   ]),
 });
 
+/** Source into local base, not base into source (CAN-5884 legacy direction). */
 export const WORKER_GIT_MERGE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.git.merge': defineCanopyInstruction({

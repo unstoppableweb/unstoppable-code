@@ -28,6 +28,7 @@ export type NativeOperation =
   | 'replace'
   | 'delete';
 
+/** Host-local binding only. No native handles, paths or diagnostics cross the port. */
 export interface KeychainNative {
   run(
     this: void,
@@ -87,6 +88,11 @@ function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+/**
+ * Unlock is a separate, coalesced phase with no slot effects. Aborting it settles
+ * immediately but cannot dismiss legacy OS UI; other slots wait for its answer.
+ * Slot work is noninteractive and awaited through native completion on abort.
+ */
 export function createDarwinSecretProtection(
   native: () => KeychainNative | undefined,
   namespace: KeychainNamespace,
@@ -154,6 +160,7 @@ export function createDarwinSecretProtection(
         ),
       );
     } catch {
+      // No backend error text, path or native diagnostic is allowed to escape.
       const mutating =
         operation === 'create' ||
         operation === 'replace' ||
@@ -291,6 +298,7 @@ export function createDarwinSecretProtection(
         throw new TypeError('Invalid key-slot material.');
       options.signal.throwIfAborted();
       const mode = options.mode;
+      // Uint8Array constructor copies even Buffer and custom slice subclasses.
       const owned = new Uint8Array(material);
       return slotWork(options, mode, name, owned, writeResult, (): void => {
         owned.fill(0);

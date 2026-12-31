@@ -1,5 +1,7 @@
+/** GitHub device flow for a GitHub App: client id only, never a secret. */
 export interface DeviceFlowOptions {
   clientId: string;
+  /** Overrides https://github.com. The caller gates this to E2E builds. */
   baseUrl?: string;
   fetch?: typeof fetch;
   now?: () => number;
@@ -26,6 +28,7 @@ export type DeviceFlowOutcome =
   | { status: 'declined' }
   | { status: 'expired' };
 
+/** GitHub refused the refresh token; the grant is gone and must be re-created. */
 export class DeviceFlowRefreshRejectedError extends Error {
   constructor(code: string) {
     super(`GitHub rejected the Copilot refresh token (${code}).`);
@@ -35,6 +38,7 @@ export class DeviceFlowRefreshRejectedError extends Error {
 
 const DEFAULT_BASE_URL = 'https://github.com';
 const DEVICE_CODE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
+/** Consecutive poll failures tolerated before the sign-in is abandoned. */
 const MAX_TRANSIENT_POLL_FAILURES = 3;
 
 function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -168,6 +172,8 @@ export async function pollDeviceFlow(
         signal,
       );
     } catch (error) {
+      // The user may be approving in the browser right now; a blip in one
+      // poll must not throw the sign-in away. Cancellation still wins.
       signal.throwIfAborted();
       transientFailures += 1;
       if (transientFailures > MAX_TRANSIENT_POLL_FAILURES) throw error;
@@ -206,6 +212,9 @@ export async function refreshDeviceGrant(
       refresh_token: refreshToken,
     },
     signal,
+    // Only 400/401 mean GitHub refused this grant. Throttling (403/429), a
+    // proxy challenge (407), a timeout (408) or a server failure leave the
+    // stored grant worth keeping.
     (status) =>
       status === 400 || status === 401
         ? new DeviceFlowRefreshRejectedError(String(status))

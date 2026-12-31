@@ -43,6 +43,8 @@ const DETAIL_MODES: readonly SegmentedControlOption<DetailMode>[] = [
   { value: 'pipelines', label: 'Workflows' },
 ];
 
+// Chart series take the categorical chart tokens in order, in the donut's
+// order; the stat tiles and detail bars reuse each series' color.
 const SEGMENT_COLORS = {
   chats: 'var(--chart-categorical-1)',
   prs: 'var(--chart-categorical-2)',
@@ -51,6 +53,9 @@ const SEGMENT_COLORS = {
   tokens: 'var(--chart-categorical-5)',
 } as const;
 
+// Defensive upper bound: with limit=500 per page, this caps the loop at
+// 25 000 entries - well above any realistic single-day audit volume - so a
+// backend regression that returns a perpetual cursor cannot hang the panel.
 const MAX_HISTORY_PAGES = 50;
 
 const DETAIL_MODE_COLORS: Record<DetailMode, string> = {
@@ -130,13 +135,14 @@ function StatTile({
         <ActivitySwatch size="summary" color={accent} />
       </div>
       <Stack gap="tight">
-        <div className="text-2xl font-medium fg-primary">{value}</div>
+        <div className="text-2xl font-semibold fg-primary">{value}</div>
         <div className="text-xs fg-secondary">{detail}</div>
       </Stack>
     </Surface>
   );
 }
 
+/** A bar's fill: a compositor stretch on the Tailwind default curve. */
 const BAR_FILL = {
   durationMs: 150,
   easing: 'cubic-bezier(0.4, 0, 0.2, 1)',
@@ -403,7 +409,7 @@ export function TodayStatisticsPanel(): JSX.Element {
             <Surface variant="base" corner="16" gap="group" padding="default">
               <ActivityDonut gradient={gradient}>
                 <div>
-                  <div className="text-2xl font-medium fg-primary">
+                  <div className="text-2xl font-semibold fg-primary">
                     {formatNumber(totalActivity)}
                   </div>
                   <div className="text-xs fg-secondary">events</div>

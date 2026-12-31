@@ -45,6 +45,7 @@ import type {
 } from './types';
 
 export interface CanopyFramedAuthOptions {
+  /** Token-file secret; never sent, only used to key the nonce proof. */
   readonly secret: string | Uint8Array;
   readonly dataRootHash: string;
 }
@@ -53,28 +54,41 @@ export interface CanopyFramedConnectionOptions {
   readonly role: 'client' | 'server';
   readonly auth: CanopyFramedAuthOptions;
   readonly maxFrameBytes?: number;
+  /**
+   * Largest inbound envelope reassembled from message parts; one frame by
+   * default. Peers learn it out of band, such as `core.runtime.initialize`.
+   */
   readonly maxMessageBytes?: number;
+  /** The peer's `maxMessageBytes`, when the composition already knows it. */
   readonly peerMaxMessageBytes?: number;
+  /** Inbound envelopes held before the binding stops reading (backpressure). */
   readonly maxBufferedMessages?: number;
+  /** Encoded bytes of inbound envelopes held before the binding stops reading. */
   readonly maxBufferedBytes?: number;
+  /** Accepted channels are clamped to these receive caps and this count. */
   readonly maxChannels?: number;
   readonly maxChannelChunkBytes?: number;
   readonly maxChannelBufferedChunks?: number;
+  /** Bytes in flight per accepted channel: `maxChunkBytes × maxBufferedChunks` stays within it. */
   readonly maxChannelBufferedBytes?: number;
   readonly handshakeTimeoutMs?: number;
+  /** After a close, a duplex the peer has not finished closing is destroyed. */
   readonly closeTimeoutMs?: number;
+  /** Server only: the accepted socket's peer credentials, as the host read them (CAN-6986). */
   readonly peer?: CanopyConnectionPeer | null;
-  readonly livingPeer?: () => CanopyConnectionPeer | null;
 }
 
 const DEFAULT_MAX_BUFFERED_MESSAGES = 256;
 const DEFAULT_MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
+/** Receive caps an accepting end applies when its options leave them unset. */
 export const CANOPY_DEFAULT_CHANNEL_LIMITS = {
   maxChannels: 16,
   maxChunkBytes: 256 * 1024,
   maxBufferedChunks: 16,
+  // 16 channels x 4 MiB bounds channel buffering at 64 MiB per connection.
   maxBufferedBytes: 4 * 1024 * 1024,
 } as const;
+/** Effective accept-side channel limits: what an accepter enforces and advertises. */
 export interface CanopyChannelReceiveLimits {
   readonly maxChannels: number;
   readonly maxChunkBytes: number;
@@ -91,6 +105,10 @@ type ChannelLimitOptions = Pick<
   | 'maxChannelBufferedBytes'
 >;
 
+/**
+ * Applies defaults and clamps: a chunk fits one data frame and the byte
+ * budget, and the window holds at least one chunk.
+ */
 export function resolveCanopyChannelLimits(
   options: ChannelLimitOptions = {},
 ): CanopyChannelReceiveLimits {
@@ -122,6 +140,7 @@ export function resolveCanopyChannelLimits(
   };
 }
 
+/** Caps an accepter grants: never above the request or its limits. */
 export function negotiateCanopyChannelCaps(
   requested: CanopyChannelCaps,
   limits: CanopyChannelReceiveLimits,
@@ -152,11 +171,15 @@ function windowFor(
   );
 }
 
+// Schema ceilings for negotiated caps (`CanopyChannelCapsSchema`).
 const MAX_CHANNEL_CHUNK_BYTES = 16_777_216;
 const MAX_CHANNEL_BUFFERED_CHUNKS = 65_536;
+// Unflushed replies (protocol errors, channel acks) tolerated before a peer that
+// does not read is dropped.
 const MAX_PENDING_REPLIES = 16;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 5_000;
+// Tag, id length, and a 64-byte channel id precede the chunk in a data frame.
 const CHANNEL_DATA_OVERHEAD_BYTES = 66;
 
 function transportError(
@@ -185,6 +208,7 @@ function payloadOf(error: unknown): CanopyErrorPayload {
     : transportError('internal', 'Transport failure.');
 }
 
+/** Base64url HMAC-SHA256 of the challenge nonce keyed by the token-file secret (D3). */
 export function createCanopyAuthProof(
   secret: string | Uint8Array,
   nonce: string,
@@ -198,8 +222,14 @@ function proofMatches(expected: string, actual: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+/** Keeps an owner proof from ever matching an auth proof (CAN-5771). */
 export const CANOPY_OWNER_PROOF_LABEL = 'canopy-daemon-owner-v1';
 
+/**
+ * Base64url HMAC-SHA256, keyed by a daemon's owner secret, over this
+ * connection's server-issued id and the data root hash (CAN-5771). Valid on
+ * that one connection only.
+ */
 export function createCanopyOwnerProof(
   secret: Uint8Array,
   connectionId: string,
@@ -213,6 +243,7 @@ export function createCanopyOwnerProof(
     .digest('base64url');
 }
 
+/** Timing-safe comparison of two proofs (the file's `proofMatches`). */
 export function canopyOwnerProofMatches(
   expected: string,
   actual: string,
@@ -220,8 +251,15 @@ export function canopyOwnerProofMatches(
   return proofMatches(expected, actual);
 }
 
+/** Keeps a desktop peer proof from ever matching an owner proof. */
 export const CANOPY_DESKTOP_PEER_PROOF_LABEL = 'canopy-daemon-desktop-peer-v1';
 
+/**
+ * Base64url HMAC-SHA256, keyed by a daemon's owner secret, over this
+ * connection's server-issued id and the data root hash: proves an
+ * ordinary connection comes from the desktop that launched the daemon. Valid
+ * on that one connection only, and never as an owner proof.
+ */
 export function createCanopyDesktopPeerProof(
   secret: Uint8Array,
   connectionId: string,
@@ -235,8 +273,16 @@ export function createCanopyDesktopPeerProof(
     .digest('base64url');
 }
 
+/** Keeps a server proof from ever matching an owner, peer or auth proof (CAN-5865). */
 export const CANOPY_DAEMON_SERVER_PROOF_LABEL = 'canopy-daemon-server-v1';
 
+/**
+ * Base64url HMAC-SHA256, keyed by a daemon's spawn owner secret, over this
+ * connection's server-issued id, the data root hash and the client's
+ * challenge: proves to the launching desktop that the daemon answering holds
+ * the secret it spawned with (CAN-5865 L10). A relay can pass it through, so
+ * it is never confidentiality on its own.
+ */
 export function createCanopyDaemonServerProof(
   secret: Uint8Array,
   connectionId: string,
@@ -256,10 +302,12 @@ interface Waiter<T> {
   reject(error: CanopyTransportError): void;
 }
 
+/** Queue whose readers wait; `end` drains buffered values before failing. */
 class AsyncQueue<T> {
   private readonly values: T[] = [];
   private readonly waiters: Waiter<T>[] = [];
   private ended: CanopyErrorPayload | null = null;
+  /** Sum of `weigh` over buffered values. */
   weight = 0;
 
   constructor(
@@ -332,7 +380,9 @@ class FramedChannel implements CanopyByteChannel {
   );
   private readonly creditWaiters: Waiter<void>[] = [];
   private sendCredit: number;
+  /** Chunks written to the wire that the peer has not credited back yet. */
   private uncredited = 0;
+  /** Credit the peer holds: the window, less deliveries, plus credit sent. */
   private peerCredit: number;
   private unreturned = 0;
   private terminalPayload: CanopyErrorPayload | null = null;
@@ -398,6 +448,7 @@ class FramedChannel implements CanopyByteChannel {
     this.finish(error);
   }
 
+  /** Inbound chunk; a peer that ignores the negotiated caps loses the channel. */
   deliver(bytes: Uint8Array): void {
     if (bytes.length > this.caps.maxChunkBytes)
       return this.close(
@@ -407,6 +458,7 @@ class FramedChannel implements CanopyByteChannel {
           { maxChunkBytes: this.caps.maxChunkBytes },
         ),
       );
+    // Consumed chunks free no peer credit until their batched credit is sent.
     if (this.peerCredit <= 0)
       return this.close(
         transportError(
@@ -424,6 +476,8 @@ class FramedChannel implements CanopyByteChannel {
     const reason = error ?? CONNECTION_CLOSED;
     this.terminalPayload = reason;
     this.connection.forgetChannel(this.channelId);
+    // Directly, not through the abort event, which a consumer's own listener
+    // on this public signal can stop from reaching the waiter.
     this.connection.rejectDrainWaiters(this.signal, reason);
     this.chunks.end(reason);
     for (const waiter of this.creditWaiters.splice(0))
@@ -433,6 +487,8 @@ class FramedChannel implements CanopyByteChannel {
 
   addCredit(chunks: number): void {
     if (this.signal.aborted) return;
+    // Credit can only return chunks the peer has received; a grant for a
+    // write released but not yet sent would let it exceed the window.
     if (chunks > this.uncredited)
       return this.close(
         transportError(
@@ -490,7 +546,6 @@ class FramedConnection implements CanopyFramedConnection {
     () => this.drainBacklog(),
     (entry) => entry.byteLength,
   );
-  private readonly received = new WeakMap<CanopyJsonRpcMessage, number>();
   private readonly handshakeFrames = new AsyncQueue<CanopyBindingFrame>();
   private readonly channels = new Map<string, FramedChannel>();
   private readonly pendingOpens = new Map<
@@ -504,6 +559,11 @@ class FramedConnection implements CanopyFramedConnection {
   private authenticated = false;
   private awaitingAuthOutcome = false;
   private repliesAwaitingDrain = 0;
+  /**
+   * Writes waiting for the duplex to drain. They share the connection's own
+   * `drain` and `close` handling, so concurrent writes under backpressure add
+   * no listener to the duplex each (CAN-8954).
+   */
   private readonly drainWaiters = new Map<Waiter<void>, AbortSignal>();
   private peerMessageBytes: number;
   private closeReason: CanopyErrorPayload = CONNECTION_CLOSED;
@@ -515,6 +575,7 @@ class FramedConnection implements CanopyFramedConnection {
     private readonly duplex: Duplex,
     private readonly options: CanopyFramedConnectionOptions,
   ) {
+    // Parts are joined only once the peer has authenticated.
     this.decoder = new CanopyFrameDecoder(this.maxFrameBytes);
     this.peerMessageBytes = options.peerMaxMessageBytes ?? this.maxFrameBytes;
     this.maxBufferedMessages =
@@ -538,10 +599,6 @@ class FramedConnection implements CanopyFramedConnection {
 
   get peer(): CanopyConnectionPeer | null | undefined {
     return this.options.peer;
-  }
-
-  get livingPeer(): (() => CanopyConnectionPeer | null) | undefined {
-    return this.options.livingPeer;
   }
 
   get maxFrameBytes(): number {
@@ -605,6 +662,7 @@ class FramedConnection implements CanopyFramedConnection {
           throw new CanopyTransportError(error);
         }
         this.connectionId = randomUUID();
+        // The client may send as soon as auth.ok lands.
         this.authenticate();
         await this.writeBinding({
           type: 'auth.ok',
@@ -669,6 +727,9 @@ class FramedConnection implements CanopyFramedConnection {
         markCanopyPreWriteRefusal(error);
       throw error;
     }
+    // Validating and encoding a large envelope takes time, and bytes handed
+    // to the duplex cannot be recalled: a request that expired meanwhile is
+    // never written (`writeFrame` is synchronous up to the write).
     const expired = expiredRequestDeadline(message);
     if (expired) throw markCanopyPreWriteRefusal(expired);
     await this.writeFrame(frame, this.signal, undefined, options?.beforeWrite);
@@ -677,20 +738,12 @@ class FramedConnection implements CanopyFramedConnection {
   receive(options?: {
     readonly signal?: AbortSignal;
   }): Promise<CanopyJsonRpcMessage> {
-    return this.messages
-      .next(options?.signal)
-      .then(({ message, byteLength }) => {
-        this.received.set(message, byteLength);
-        return message;
-      });
-  }
-
-  receivedBytes(message: CanopyJsonRpcMessage): number | undefined {
-    return this.received.get(message);
+    return this.messages.next(options?.signal).then(({ message }) => message);
   }
 
   openChannel(request: CanopyChannelOpenRequest): Promise<CanopyByteChannel> {
     const channelId = randomBytes(16).toString('base64url');
+    // Never request a chunk this end cannot encode into one frame.
     const caps = {
       ...request.caps,
       maxChunkBytes: Math.min(
@@ -733,6 +786,7 @@ class FramedConnection implements CanopyFramedConnection {
 
   close(error?: CanopyErrorPayload): void {
     if (this.signal.aborted) return;
+    // Written before `finish` ends the duplex, so the frame flushes first.
     void this.writeBinding({
       type: 'connection.close',
       error: error ?? null,
@@ -761,6 +815,13 @@ class FramedConnection implements CanopyFramedConnection {
     }
   }
 
+  /**
+   * Resolves on the duplex's next `drain`. Waiters share the connection's
+   * own `drain` listener and are resolved together; the connection's end
+   * rejects them all, and a channel's end rejects its own
+   * ({@link rejectDrainWaiters}). So writes waiting under backpressure add
+   * no listener to the duplex, or to any signal, each.
+   */
   private waitForDrain(signal: AbortSignal): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       if (this.signal.aborted || signal.aborted) {
@@ -772,6 +833,7 @@ class FramedConnection implements CanopyFramedConnection {
     });
   }
 
+  /** Rejects the writes waiting for a drain on behalf of `signal`'s owner. */
   rejectDrainWaiters(signal: AbortSignal, reason: CanopyErrorPayload): void {
     for (const [waiter, owner] of Array.from(this.drainWaiters)) {
       if (owner !== signal) continue;
@@ -797,11 +859,16 @@ class FramedConnection implements CanopyFramedConnection {
   }
 
   private onData(chunk: Buffer): void {
+    // A closed connection ignores whatever the peer keeps writing.
     if (this.signal.aborted) return;
     this.decoder.append(chunk);
     this.drainBacklog();
   }
 
+  /**
+   * Decodes one frame at a time while the inbound queue is under its bound;
+   * the rest stays as raw bytes in the decoder until the queue drains.
+   */
   private drainBacklog(): void {
     while (!this.signal.aborted && this.hasInboundRoom()) {
       let frame: CanopyDecodedFrame | null;
@@ -820,12 +887,15 @@ class FramedConnection implements CanopyFramedConnection {
 
   private dispatch(frame: CanopyDecodedFrame): void {
     if (frame.type === 'channel.data') {
+      // Data racing a local close is dropped.
       if (this.authenticated)
         this.channels.get(frame.channelId)?.deliver(frame.bytes);
       else this.fail(transportError('unauthenticated', 'Not authenticated.'));
       return;
     }
     const { value } = frame;
+    // Anything that is not a known binding frame is judged as an envelope, so
+    // a request missing `jsonrpc` gets -32600 rather than closing the connection.
     if (
       Array.isArray(value) ||
       'jsonrpc' in value ||
@@ -851,6 +921,7 @@ class FramedConnection implements CanopyFramedConnection {
       );
     const bindingFrame = binding.data;
     if (bindingFrame.type === 'auth.ok' && this.awaitingAuthOutcome) {
+      // Authenticate synchronously: frames sharing this chunk dispatch next.
       this.awaitingAuthOutcome = false;
       this.connectionId = bindingFrame.connectionId;
       this.authenticate();
@@ -862,6 +933,7 @@ class FramedConnection implements CanopyFramedConnection {
     else this.fail(transportError('unauthenticated', 'Not authenticated.'));
   }
 
+  /** Servers answer a well-framed invalid envelope; clients treat it as a broken peer. */
   private rejectEnvelope(value: unknown, error: CanopyErrorPayload): void {
     if (this.options.role === 'client')
       return this.fail(transportError('internal', 'Malformed peer envelope.'));
@@ -883,6 +955,10 @@ class FramedConnection implements CanopyFramedConnection {
     });
   }
 
+  /**
+   * Writes a reply the dispatcher cannot await. Too many unflushed replies
+   * mean the peer is not reading, so the connection closes.
+   */
   private replyWithoutWaiting(frame: object): void {
     if (this.signal.aborted) return;
     let encoded: Buffer;
@@ -891,6 +967,7 @@ class FramedConnection implements CanopyFramedConnection {
     } catch (error) {
       return this.fail(payloadOf(error));
     }
+    // Only replies queued behind an undrained write count; `drain` resets it.
     if (this.duplex.writableNeedDrain) {
       if (this.repliesAwaitingDrain >= MAX_PENDING_REPLIES)
         return this.fail(
@@ -915,10 +992,13 @@ class FramedConnection implements CanopyFramedConnection {
           frame.caps.maxBufferedChunks <= requested.maxBufferedChunks
         ) {
           this.pendingOpens.delete(frame.channelId);
+          // Registered before the next frame in this chunk is dispatched, so
+          // data or a close that follows `channel.opened` reaches the channel.
           return pending.resolve(
             this.registerChannel(frame.channelId, pending.request, frame.caps),
           );
         }
+        // Left pending so `finish` rejects the open with this error.
         return this.fail(
           transportError('invalid_argument', 'Bad channel.opened.'),
         );
@@ -955,6 +1035,8 @@ class FramedConnection implements CanopyFramedConnection {
         channelId: frame.channelId,
         error,
       });
+    // A pending outbound open owns its id too, or `channel.opened` would
+    // later overwrite the inbound channel and misroute its frames.
     if (
       this.channels.has(frame.channelId) ||
       this.pendingOpens.has(frame.channelId)
@@ -1037,8 +1119,13 @@ class FramedConnection implements CanopyFramedConnection {
     Array.from(this.channels.values()).forEach((channel) =>
       channel.finish(reason),
     );
+    // End our side so the peer sees EOF whatever closed us. Backpressure may
+    // have paused input: resume so `onData` drops the rest and the peer's EOF
+    // is read, or neither duplex finishes closing.
     this.duplex.end();
     if (this.duplex.isPaused()) this.duplex.resume();
+    // A peer that stops reading never completes the graceful close; destroy
+    // the duplex so its queued writes are released.
     if (!this.duplex.destroyed) {
       const deadline = setTimeout(
         () => this.duplex.destroy(),
@@ -1050,6 +1137,7 @@ class FramedConnection implements CanopyFramedConnection {
   }
 }
 
+/** Authenticates `duplex` (D3 nonce handshake) and returns the framed connection. */
 export async function createCanopyFramedConnection(
   duplex: Duplex,
   options: CanopyFramedConnectionOptions,
@@ -1081,6 +1169,7 @@ export async function createCanopyFramedConnection(
         'auth.dataRootHash must be a SHA-256 hex digest.',
       ),
     );
+  // HMAC accepts an empty key, so two unconfigured ends would authenticate.
   if (options.auth.secret.length === 0)
     throw new CanopyTransportError(
       transportError('invalid_argument', 'auth.secret must not be empty.'),

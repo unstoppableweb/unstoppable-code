@@ -8,6 +8,10 @@ import {
 
 const SRC = 'packages/ui-shared/src/components';
 
+/**
+ * Specimen sheets that close the component-completeness gap (list root-3,
+ * batch 3): each shows a shared component in every state it has.
+ */
 export const GAP_ROOT_3C_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   {
     id: 'provider-row-label',

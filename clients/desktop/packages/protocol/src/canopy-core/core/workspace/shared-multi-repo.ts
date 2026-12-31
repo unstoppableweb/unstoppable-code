@@ -169,6 +169,7 @@ export const CORE_SHARED_MULTI_REPO_INSTRUCTIONS = {
   }),
 };
 
+/** Only the proven desktop peer signals that interrupted setup recovery finished. */
 export const CORE_SHARED_MULTI_REPO_RECOVERY_INSTRUCTIONS =
   defineCanopyInstructionRegistry('core', {
     'core.workspace.sharedMultiRepo.resumePending': defineCanopyInstruction({

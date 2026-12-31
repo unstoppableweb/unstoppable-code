@@ -1,3 +1,4 @@
+/** Reveal only content opened by a pointer, never streamed or initially open content. */
 export function revealDisclosure(
   trigger: HTMLButtonElement,
   scope: 'local' | 'turn',
@@ -14,6 +15,8 @@ export function revealDisclosure(
     scope === 'turn'
       ? ':scope > [data-role="assistant"], :scope > [data-testid^="chat-tool-step"]'
       : ':scope > [data-chat-reveal-body]';
+  // StepRow calls this before toggling. Keep the existing reply out of the
+  // turn reveal; it only changes position to make room for the opened work.
   const existing = new Set(
     scope === 'turn' ? root.querySelectorAll<HTMLElement>(selector) : [],
   );
@@ -30,6 +33,8 @@ export function revealDisclosure(
         const rows = Array.from(
           target.querySelectorAll<HTMLElement>('[data-chat-disclosure]'),
         );
+        // Animate each whole row, including its details, never both a row
+        // and its enclosing stack (which would compound the transforms).
         return rows.length === 0
           ? [target]
           : rows.filter(
@@ -56,6 +61,12 @@ export function revealDisclosure(
   });
 }
 
+/**
+ * The turn a header belongs to: its `data-chat-turn-group` wrapper, on web
+ * and desktop alike. A header the desktop transcript
+ * pins in its section head sits outside that wrapper; the head names the
+ * turn by its user message, and the turn is a sibling in the same section.
+ */
 function turnRoot(trigger: HTMLElement): Element | null {
   const own = trigger.closest('[data-chat-turn-group]');
   if (own) return own;

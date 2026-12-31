@@ -8,7 +8,7 @@ import { readPreferencesFile } from '../lib/preferences-store';
 import { getManagedCursorRuntime } from './connection';
 import { cursorConnectionStatus } from './runtime-status';
 import { runCursorRuntimeCommand } from '@canopy/desktop-shared/node/cursor/runtime-process';
-import { readCursorAccessToken } from '@canopy/core-platform/cursor-credentials';
+import { readCursorAccessToken } from './account-credentials';
 import { cursorUsageRateLimits } from './account-usage-data';
 import { cursorBackendHeaders, readCursorBackendJson } from './backend-request';
 
@@ -46,6 +46,9 @@ function sameAccount(
   );
 }
 
+/** Reads the existing login without a prompt, login, logout, or credential copies.
+ * The CLI's status call owns token refresh. The captured access token then pins
+ * all four reads to one account; only the normalized snapshot leaves this module. */
 export async function readCursorAccountUsage(
   signal: AbortSignal,
 ): Promise<ProviderUsageSummary | null> {

@@ -11,6 +11,12 @@ import type { PlanDisplayStatusKind } from '@canopy/ui-shared/lib';
 import { ActivityCardRowMenu } from '../ActivityCardRowMenu';
 import { planCardStatusGlyph } from './planCardStatusGlyph';
 
+/**
+ * One plan in the Activity card: its status glyph and title. A click opens
+ * or loads the plan; the host's other actions are on its right-click menu.
+ * A plan with nothing to open opens that menu on click, so its actions stay
+ * reachable from the keyboard.
+ */
 export function PlanCardRow({
   title,
   status,
@@ -24,6 +30,7 @@ export function PlanCardRow({
   readonly status: PlanDisplayStatusKind;
   readonly menuItems: readonly ActionMenuItem[];
   readonly onOpen?: () => void;
+  /** False keeps the title out of attributes (a paired computer's plan). */
   readonly titleAttribute?: boolean;
   readonly testId: string;
   readonly menuTestId?: string;
@@ -54,6 +61,10 @@ export function PlanCardRow({
   );
 }
 
+/**
+ * The Activity card's plan list: every shown plan, then hidden plans under a
+ * `Hidden` label. The section scrolls under its header when it runs long.
+ */
 export function PlansCardList<T>({
   shownPlans,
   hiddenPlans,

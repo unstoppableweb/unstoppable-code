@@ -1,5 +1,6 @@
 import type { InternalRootRepairPlan } from './internal-root-repairs';
 import type { PlatformOperatingSystem } from '../platform/platform-services';
+/** Compare persisted migration evidence; callers still verify path and ownership. */
 export function matchesInternalRootNodeIdentity(
   current: string | null,
   recorded: unknown,
@@ -10,9 +11,11 @@ export function matchesInternalRootNodeIdentity(
   const prior = /^\d+:([1-9]\d*)$/.exec(recorded);
   if (!actual || !prior || actual[0] !== current || prior[0] !== recorded)
     return false;
+  // macOS device numbers can change after reboot; the inode stays stable.
   return current === recorded || (os === 'darwin' && actual[1] === prior[1]);
 }
 
+/** Offline core policy. Trusted workers supply paths and filesystem/process effects. */
 export interface InternalRootIdentity {
   readonly brandId: 'canopy' | 'unstoppable-code';
   readonly brandDisplayName: string;
@@ -34,6 +37,7 @@ export interface InternalRootInventory {
 }
 export interface InternalRootBuildResult {
   readonly publicationIdentity: string;
+  /** Post-clone inventory from the same walk that qualified the copy. */
   readonly sourceInventory: InternalRootInventory;
 }
 export interface InternalRootSpace {
@@ -68,13 +72,16 @@ export interface InternalRootJournal {
   readonly settledFingerprint?: string;
   readonly publicationIdentity?: string;
   readonly publicationFingerprint?: string;
+  /** Secure relocation is CAN-5786, never implied by root completion. */
   readonly secureRelocation: 'pending' | 'complete';
   readonly repairPlan?: InternalRootRepairPlan;
 }
+/** Lifetime-bound qualification issued only while migration coordination is held. */
 export interface InternalRootColdRecovery {
   readonly identity: InternalRootIdentity;
   readonly transactionId: string;
   readonly assertHeld: () => Promise<void>;
+  /** Native process/open-file snapshot; W5 checks its own claim/cohort separately. */
   readonly assertCold?: () => Promise<void>;
 }
 export type InternalRootRefusal =
@@ -113,21 +120,48 @@ export interface InternalRootRepairContext {
   readonly identity: InternalRootIdentity;
   readonly transactionId: string;
   readonly inventory: InternalRootInventory;
+  /** Physical sibling staging tree, or the final root for qualifyPublished only. */
   readonly workingRoot: string;
+  /** Exact journaled external write membership; preimages are saved before repair. */
   readonly externalFiles: readonly string[];
   readonly repairPlan?: InternalRootRepairPlan;
 }
 export type InternalRootRepairResult =
   | { readonly kind: 'ok' }
   | { readonly kind: 'refused'; readonly recovery: string };
+/**
+ * CAN-5785 seam, composed/published by CAN-5786. prepare is read-only and
+ * enumerates every external metadata file.
+ * prepare runs for fresh/source-settled construction, not partial repair or
+ * publication resume. repair/verify/qualifyPublished reopen frozen evidence by
+ * transactionId; they cannot depend on prepare running in the same process.
+ * Membership must remain identical after partial repairs. repair/verify operate
+ * on workingRoot, but project hard absolute paths to identity.destination.
+ * They must not write the source, decode credentials or rewrite historical images.
+ * External writes are restricted to externalFiles, and must be restart-idempotent:
+ * failed builds are discarded and rebuilt from the settled, intact source.
+ * verify qualifies staging only, never the final root. After rename B rechecks
+ * its inode/tree seal and external postimages, then qualifyPublished must verify
+ * final authority and read-only Git common directory, HEAD, branch and complete
+ * dirty/untracked status against the projected frozen plan. Git probes disable
+ * optional locks/index refresh with --no-optional-locks or GIT_OPTIONAL_LOCKS=0.
+ * Only this hook gets
+ * workingRoot equal to identity.destination. No daemon/proxy may run in staging.
+ * Qualification repeats on every published-but-incomplete resume; a refusal
+ * retains publishing intent for journal/W5 recovery, never fresh preparation.
+ */
 export interface InternalRootRepairs {
+  /** Live composition freezes owner/Git evidence only after original-root W5 recovery. */
   readonly settleSourceFirst?: boolean;
+  /** Read-only Linux census scope, including external Git roots before any journal. */
   coldExternalFiles?(
     context: InternalRootRepairContext,
   ): Promise<readonly string[]>;
+  /** Read-only omission projection before source settlement or plan freezing. */
   preflightOmissions?(
     identity: InternalRootIdentity,
   ): Promise<readonly string[]>;
+  /** Read-only inventory qualification; never persists a plan or repairs state. */
   inspect?(context: InternalRootRepairContext): Promise<readonly string[]>;
   prepare(context: InternalRootRepairContext): Promise<
     | {
@@ -171,11 +205,13 @@ export interface InternalRootMigrationWorker {
   space(
     identity: InternalRootIdentity,
     sourceBytes: number,
+    /** Only trees this build will discard; never pass the attempt retained by restart. */
     reclaim?: InternalRootJournal,
   ): Promise<InternalRootSpace>;
   inventory(
     identity: InternalRootIdentity,
     destination?: boolean,
+    /** Inventory, fresh apply and restart only; never constrain frozen journal resume. */
     preflightPaths?: boolean,
     abandonedPaths?: readonly string[],
   ): Promise<InternalRootInventory>;
@@ -204,6 +240,7 @@ export interface InternalRootMigrationWorker {
     journal: InternalRootJournal,
     publicationIdentity: string,
   ): Promise<string>;
+  /** Reuse only an in-process seal with no intervening repair; always check identity. */
   publicationRoot(
     journal: InternalRootJournal,
     verifiedFingerprint?: string,
@@ -227,6 +264,7 @@ export interface InternalRootMigrationWorker {
   assertExternalPostimages(journal: InternalRootJournal): Promise<void>;
   assertExternalPreimages(journal: InternalRootJournal): Promise<void>;
   restoreExternal(journal: InternalRootJournal): Promise<void>;
+  /** Called under coordination and repeated cold proof, after root publication. */
   relocateSecure(journal: InternalRootJournal): Promise<void>;
   validateSecureResume(journal: InternalRootJournal): Promise<void>;
   transactionId(): string;
@@ -345,6 +383,7 @@ export async function migrateInternalRoot(
           'source-changed',
           `Restart requires the original source directory. ${restartRecovery}`,
         );
+      // Prove trees before rolling back any backlink, then recheck before moving.
       try {
         await worker.preserveUnpublished(prior, true);
       } catch (error) {
@@ -428,6 +467,9 @@ export async function migrateInternalRoot(
     if (worker.os !== 'linux' || !repairs.coldExternalFiles)
       return prior?.externalFiles;
     try {
+      // Prepared journals can predate external discovery. Resume cannot refuse
+      // before that existing journal; renew its scope before staging construction,
+      // leaving the journal prepared and unchanged if capacity refuses.
       const discovered = await repairs.coldExternalFiles({
         identity,
         transactionId: 'read-only-cold-census',
@@ -590,6 +632,7 @@ export async function migrateInternalRoot(
     externalFiles: journal?.externalFiles ?? [],
     repairPlan: journal?.repairPlan,
   });
+  // Evidence never survives this invocation; every repair hook is a write barrier.
   let sourceInventory: InternalRootInventory | undefined;
   let sealedFingerprint: string | undefined;
   const invalidate = (): void => {
@@ -626,6 +669,9 @@ export async function migrateInternalRoot(
       'building',
       'publishing',
     ].includes(prior.phase);
+  // C cannot freshly observe authority/Git until backlinks are restored and the
+  // previous destination is absent. Partial repairs/publication use frozen
+  // evidence, never a fresh Git inventory. The inert default still refuses first.
   let externalFiles =
     needsFrozenEvidence && repairs !== unavailableInternalRootRepairs
       ? prior.externalFiles
@@ -753,6 +799,7 @@ export async function migrateInternalRoot(
       const { publicationIdentity, sourceInventory: builtSource } =
         await worker.build(journal);
       sourceInventory = builtSource;
+      // Journal the inode before exposing a clone outside private coordination.
       await advance('building', { stagingIdentity: publicationIdentity });
       await worker.exposeStaging(journal);
       await worker.proveCold(identity, externalFiles);

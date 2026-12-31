@@ -6,6 +6,10 @@ interface DiffCountsProps {
   compact?: boolean;
 }
 
+/**
+ * A worktree's `+N -M` line counts as plain colored text, zeros included. It
+ * draws no marker: the counts sit beside a row's other metadata.
+ */
 export function DiffCounts({ stats, compact }: DiffCountsProps): JSX.Element {
   const insertions = stats?.insertions ?? 0;
   const deletions = stats?.deletions ?? 0;

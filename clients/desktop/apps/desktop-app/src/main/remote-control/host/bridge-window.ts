@@ -16,49 +16,61 @@ import {
   sendToWebContents,
 } from '../../lib/web-contents-send';
 
+/**
+ * A hidden window that replays one controller's IPC calls on this computer.
+ *
+ * Calls go through Electron IPC from a real renderer, so every handler sees
+ * a real sender exactly as it would for the app window, with no change to
+ * the handlers. Messages main sends this window (broadcasts and replies to
+ * its calls) are taken before encoding and before they reach the page, and
+ * handed to the remote session instead.
+ */
 export interface HostBridge {
+  /** The chat interest the controller's window declared through this bridge. */
   getChatInterest(): ChatInterestDeclaration | undefined;
+  /**
+   * The hidden window. Main reaches the controller's window behind it by
+   * sending to it, like any renderer window; null only in tests.
+   */
   readonly window: BrowserWindow | null;
   invoke(channel: string, args: unknown[]): Promise<unknown>;
   post(channel: string, args: unknown[]): void;
   onPush(
     listener: (channel: string, args: ReadonlyArray<unknown>) => void,
   ): () => void;
+  /** Called once when the bridge goes away, for example if it crashes. */
   onClosed(listener: () => void): () => void;
   destroy(): void;
 }
 
 interface BridgeRecord {
-  readonly lifetime: AbortController;
   supportsCodexPersistentEffort: boolean;
   controllerDeviceId: string;
   controllerKind: DeviceKind;
+  /** Owns the edit holds this bridge's session takes, across its windows (CAN-8548). */
   holdOwner: string;
   exactWorktreeBaseBranch: boolean;
+  /** Whether the bridge's session still holds its pairing (CAN-7872). */
   isAuthorized: () => boolean;
-  isOwnerDevice: () => boolean;
+  /** Whether the bridge serves a one-window session (CAN-7854). */
   oneWindow: boolean;
+  /** Whether its controller reads `refusedSend` (CAN-8169). */
   readsSendRefusal: boolean;
+  /** Whether its controller is a full-control desktop (CAN-9188). */
   fullControl: boolean;
   onReady: () => void;
   onResult: (message: unknown) => void;
 }
 
 const bridgesByWebContentsId = new Map<number, BridgeRecord>();
-const guardSenders = new WeakMap<
-  () => boolean,
-  { controllerDeviceId: string; bridgeId: number }
->();
-
-export function remoteBridgeOfGuard(
-  guard: () => boolean,
-): { controllerDeviceId: string; bridgeId: number } | undefined {
-  return guardSenders.get(guard);
-}
-
 const goneBridgeWebContentsIds = new Set<number>();
 let listenersInstalled = false;
 
+/**
+ * Returns every remote-bridge `webContents.id` destroyed in this shell process,
+ * so a call that arrives after its bridge closed is still told apart from one
+ * of this computer's own windows.
+ */
 export function listGoneRemoteBridgeIds(): number[] {
   return Array.from(goneBridgeWebContentsIds);
 }
@@ -79,89 +91,99 @@ function installIpcListeners(): void {
 
 const bridgeWindows = new Set<BrowserWindow>();
 
+/**
+ * Open bridge windows. Pushes main addresses to each subscribing window
+ * separately (`chat:state-changed`) include them, so each controller receives
+ * the scopes it declared.
+ */
 export function remoteBridgeWindows(): BrowserWindow[] {
   return Array.from(bridgeWindows);
 }
 
+/**
+ * Whether a call comes from a remote controller's bridge, of any kind,
+ * rather than one of this computer's own windows (CAN-7865).
+ */
 export function isRemoteBridgeSender(sender: { id: number }): boolean {
   return bridgesByWebContentsId.has(sender.id);
 }
 
+/** The kind of controller behind a bridge sender, or null for this computer's own windows. */
 export function remoteBridgeControllerKind(sender: {
   id: number;
 }): DeviceKind | null {
   return bridgesByWebContentsId.get(sender.id)?.controllerKind ?? null;
 }
 
+/** Controller device behind a bridge sender, for IPC caller attribution. */
 export function resolveRemoteBridgeSender(sender: {
   id: number;
 }): string | null {
   return bridgesByWebContentsId.get(sender.id)?.controllerDeviceId ?? null;
 }
 
-export interface RemoteBridgeOwnerDevice {
-  readonly kind: DeviceKind;
-  readonly deviceId: string;
-  readonly holds: () => boolean;
-}
-
-export function remoteBridgeOwnerDevice(sender: {
-  id: number;
-}): RemoteBridgeOwnerDevice | null {
-  const record = bridgesByWebContentsId.get(sender.id);
-  const authorized = remoteBridgeCommitGuard(sender);
-  if (!record || !authorized) return null;
-  const holds = (): boolean => authorized() && record.isOwnerDevice();
-  return holds()
-    ? {
-        kind: record.controllerKind,
-        deviceId: record.controllerDeviceId,
-        holds,
-      }
-    : null;
-}
-
+/**
+ * For a call a remote controller's bridge replays, a check that its send or
+ * new chat may still commit: false once the bridge is gone or its session
+ * lost its pairing (CAN-7872). Undefined for this computer's own windows,
+ * whose sends are not held to it.
+ */
 export function remoteBridgeCommitGuard(sender: {
   id: number;
-}): ((() => boolean) & { readonly signal?: AbortSignal }) | undefined {
+}): (() => boolean) | undefined {
   const id = sender.id;
   const record = bridgesByWebContentsId.get(id);
   if (!record) return undefined;
-  const guard = Object.assign(
-    (): boolean =>
-      bridgesByWebContentsId.get(id) === record && record.isAuthorized(),
-    { signal: record.lifetime.signal },
-  );
-  guardSenders.set(guard, {
-    controllerDeviceId: record.controllerDeviceId,
-    bridgeId: id,
-  });
-  return guard;
+  return (): boolean =>
+    bridgesByWebContentsId.get(id) === record && record.isAuthorized();
 }
 
+/** Local windows have no bridge and don't need to negotiate. */
 export function remoteBridgeHasLegacyEffort(sender: { id: number }): boolean {
   const bridge = bridgesByWebContentsId.get(sender.id);
   return bridge !== undefined && !bridge.supportsCodexPersistentEffort;
 }
 
+/** The edit hold owner of a bridge sender's session, if any (CAN-8548). */
 export function remoteBridgeHoldOwner(sender: {
   id: number;
 }): string | undefined {
   return bridgesByWebContentsId.get(sender.id)?.holdOwner;
 }
 
+/**
+ * Whether a call comes from a one-window session's bridge (CAN-7854): its
+ * exact-turn Stop stops only the running turn. False for this computer's own
+ * windows and every other controller's bridge.
+ */
 export function remoteBridgeIsOneWindow(sender: { id: number }): boolean {
   return bridgesByWebContentsId.get(sender.id)?.oneWindow === true;
 }
 
+/**
+ * Whether a call comes from a full-control desktop controller's bridge: a
+ * desktop paired outside one-window mode, which drives every tunneled channel
+ * and writes a chat's pending system instructions itself (CAN-9188,
+ * CAN-9213). False for one-window, mobile, browser and hosted controllers,
+ * any unknown one and this computer's own windows.
+ */
 export function remoteBridgeIsFullControl(sender: { id: number }): boolean {
   return bridgesByWebContentsId.get(sender.id)?.fullControl === true;
 }
 
+/**
+ * Whether a bridge's controller reads `refusedSend` in a send's result and
+ * hands the draft back (CAN-8169). A controller that doesn't would take the
+ * refusal for an accepted send, so it is told by a failed call instead.
+ */
 export function remoteBridgeReadsSendRefusal(sender: { id: number }): boolean {
   return bridgesByWebContentsId.get(sender.id)?.readsSendRefusal === true;
 }
 
+/**
+ * Local windows and bridges whose desktop or browser controller negotiated
+ * the exact mode use the exact catalogue.
+ */
 export function usesExactWorktreeBaseCatalogue(sender: {
   id: number;
 }): boolean {
@@ -188,11 +210,15 @@ export async function createBridgeWindow(options: {
   controllerKind: DeviceKind;
   exactWorktreeBaseBranch: boolean;
   preloadPath: string;
+  /** The owning session's authorization, checked before a send commits. */
   isAuthorized: () => boolean;
-  isOwnerDevice?: () => boolean;
+  /** Whether the owning session is a one-window session. */
   oneWindow: boolean;
+  /** Whether the owning session's controller reads `refusedSend`. */
   readsSendRefusal: boolean;
+  /** The owning session's edit hold owner, shared by its windows (CAN-8548). */
   holdOwner: string;
+  /** Whether the owning session's controller is a full-control desktop. */
   fullControl?: boolean;
   supportsCodexPersistentEffort: boolean;
 }): Promise<HostBridge> {
@@ -244,13 +270,11 @@ export async function createBridgeWindow(options: {
   });
 
   const record: BridgeRecord = {
-    lifetime: new AbortController(),
     controllerDeviceId: options.controllerDeviceId,
     controllerKind: options.controllerKind,
     holdOwner: options.holdOwner,
     exactWorktreeBaseBranch: options.exactWorktreeBaseBranch,
     isAuthorized: options.isAuthorized,
-    isOwnerDevice: options.isOwnerDevice ?? ((): boolean => false),
     oneWindow: options.oneWindow,
     readsSendRefusal: options.readsSendRefusal,
     fullControl: options.fullControl === true,
@@ -294,7 +318,6 @@ export async function createBridgeWindow(options: {
     if (destroyed) return;
     destroyed = true;
     bridgesByWebContentsId.delete(webContentsId);
-    record.lifetime.abort();
     goneBridgeWebContentsIds.add(webContentsId);
     bridgeWindows.delete(window);
     stopIntercepting();
@@ -356,7 +379,9 @@ export async function createBridgeWindow(options: {
       const message: RemoteBridgePostMessage = { channel, args };
       try {
         sendToWebContents(webContents, REMOTE_BRIDGE_CHANNELS.post, message);
-      } catch {}
+      } catch {
+        // A fire-and-forget message to a closing bridge is dropped.
+      }
     },
     onPush(listener) {
       pushListeners.add(listener);

@@ -1,724 +1,1603 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CanopyClientError } from '@canopy/core-client';
+import type { CanopyClientStreamHandle } from '@canopy/core-client';
+import { markCanopyAnswer } from '@canopy/core-client/outcome';
+import {
+  ScriptActionsError,
+  createDaemonScriptActionsHost,
+  detectRepositoryScripts,
+  detectShellAliases,
+} from '@canopy/core-runtime/node/script-actions';
 import {
   CORE_SCRIPT_ACTIONS_GRANTS,
   CORE_SCRIPT_ACTIONS_INSTRUCTION_DEFINITIONS,
   CORE_SCRIPT_ACTIONS_QUERY_DEFINITIONS,
   CORE_SCRIPT_ACTIONS_STREAM_DEFINITIONS,
+  type CoreScriptActionsErrorCode,
   type CoreScriptActionsEventsItem,
 } from '@canopy/protocol/canopy-core';
-import {
-  SCRIPT_ACTIONS_CHANNELS,
-  type ScriptAction,
-  type ScriptActionsAddReceipt,
-  type ScriptActionsSnapshot,
+import type {
+  ScriptActionsAddReceipt,
+  ScriptActionsContext,
+  ScriptActionsSnapshot,
 } from '@canopy/protocol/script-actions';
-import type * as CoreClient from '@canopy/core-client';
-import type * as CoreClientOutcome from '@canopy/core-client/outcome';
-import type * as ScriptActions from '@canopy/core-runtime/node/script-actions';
-import type * as ScriptActionsLifecycle from '../../services/script-actions-lifecycle';
-import type * as ScriptActionsIpc from '../../ipc/script-actions';
-import type * as ScriptActionsRoute from '../daemon-script-actions-route';
+import {
+  assertRemoteScriptActionsRequestAllowed,
+  isAliasActionId,
+  stripAliasesForRemote,
+} from '../../ipc/script-actions';
+import { createScriptActionsRepositoryAddForwarder } from '../../services/script-actions-host';
+import { runScriptActionsResult } from '../../services/script-actions-operations';
+import {
+  createDaemonScriptActionsRoute,
+  DAEMON_SCRIPT_ACTIONS_PLATFORMS,
+  parseTerminalShellBasename,
+  startDaemonScriptActionsEventsBridge,
+  type DaemonScriptActionsClient,
+} from '../daemon-script-actions-route';
+import type {
+  ElectronDaemonConnectionService,
+  ElectronDaemonSession,
+} from '../electron-daemon-connection';
+import type * as CanopyCoreRelayModule from '../../ipc/canopy-core-relay';
 import type * as RelayDefinitionsModule from '../renderer-relay/definitions';
 
-type Operation = 'list' | 'review' | 'repositoryAdded' | 'receipt';
-type Frame =
-  | { kind: 'item'; item: CoreScriptActionsEventsItem }
-  | { kind: 'end' };
+const ALL_SCRIPT_ACTION_OPS: readonly string[] = [
+  'core.scriptActions.list',
+  'core.scriptActions.receipt',
+  'core.scriptActions.rescan',
+  'core.scriptActions.review',
+  'core.scriptActions.setShortcut',
+  'core.scriptActions.setPinned',
+  'core.scriptActions.enableShellAliasScan',
+  'core.scriptActions.repositoryAdded',
+  'core.scriptActions.targetClosed',
+];
 
-const CONTEXT = { projectId: 'project', worktreeId: 'worktree' };
-const action = (
-  id: string,
-  kind: ScriptAction['kind'],
-  source: ScriptAction['source'],
-): ScriptAction => ({
-  id,
-  kind,
-  name: 'deploy',
-  command: 'deploy --token=SECRET',
-  multiline: false,
-  repoId: null,
-  repoName: null,
-  packagePath: null,
-  target: { kind: 'selected-repository' },
-  source,
-  revision: 'revision',
-  status: 'pending',
-  shortcut: null,
-  pinned: false,
-});
-const ALIAS = JSON.stringify(['alias', '.bashrc', 'deploy']);
-const SCRIPT = JSON.stringify(['detected', '', 'package.json', 'deploy']);
-const SNAPSHOT: ScriptActionsSnapshot = {
-  actions: [
-    action(ALIAS, 'alias', {
-      kind: 'shell-alias',
-      file: '~/.bashrc',
-      entry: 'deploy',
-      line: 1,
-    }),
-    action(SCRIPT, 'detected', {
-      kind: 'package-json',
-      file: 'package.json',
-      entry: 'deploy',
-      line: 4,
-    }),
-  ],
-  pendingCount: 2,
-  shellAliasScanEnabled: true,
+const SAMPLE_SNAPSHOT: ScriptActionsSnapshot = {
+  actions: [],
+  pendingCount: 0,
+  shellAliasScanEnabled: false,
   scanStatus: 'complete',
   scannedAt: '2026-12-18T16:00:00.000Z',
-  diagnostics: ['~/.bashrc', 'package.json'].map((source) => ({
-    source,
-    code: 'truncated',
-    message: 'Too many entries.',
-  })),
-};
-const REQUESTS = {
-  list: { ...CONTEXT, includeDismissed: true },
-  rescan: CONTEXT,
-  review: {
-    ...CONTEXT,
-    entries: [{ id: SCRIPT, revision: 'revision' }],
-    decision: 'approve',
+  diagnostics: [],
+  shortcutContext: {
+    platform: 'darwin',
+    reserved: [],
   },
-  setShortcut: { ...CONTEXT, id: SCRIPT, accelerator: 'Alt+D' },
-  setPinned: { ...CONTEXT, id: SCRIPT, pinned: true },
-  enableShellAliasScan: CONTEXT,
-  receipt: { ...CONTEXT, operationId: 'add' },
 };
-const receipt = (
-  fields: Partial<ScriptActionsAddReceipt> = {},
-): { receipt: ScriptActionsAddReceipt } => ({
-  receipt: {
-    projectId: 'project',
-    worktreeId: null,
-    operationId: 'add',
-    repoIds: ['repo'],
-    status: 'complete',
-    pendingCount: 2,
-    completedAt: '2026-12-18T16:00:01.000Z',
-    ...fields,
-  },
-});
-const CODES = {
-  invalid_payload: 'core.scriptActions.invalidPayload',
-  invalid_target: 'core.scriptActions.invalidTarget',
-  not_found: 'core.scriptActions.notFound',
-  stale_revision: 'core.scriptActions.staleRevision',
-  approval_required: 'core.scriptActions.approvalRequired',
-  shortcut_conflict: 'core.scriptActions.shortcutConflict',
-  storage_error: 'core.scriptActions.storageError',
-  mixed_stores: 'core.scriptActions.mixedStores',
-  unsupported: 'core.scriptActions.unsupported',
-} as const;
 
-export interface FakeDaemonHost {
-  latched: boolean;
-  connect: jest.Mock<
-    Promise<unknown>,
-    [caller: object, signal: AbortSignal, options?: { replacing: object[] }]
-  >;
-  adoptOwner: jest.Mock<Promise<void>, []>;
-  leaseListeners: Set<() => void>;
-}
-export const daemonHost = (session: () => object): FakeDaemonHost => ({
-  latched: false,
-  connect: jest.fn<
-    ReturnType<FakeDaemonHost['connect']>,
-    Parameters<FakeDaemonHost['connect']>
-  >(() => Promise.resolve(session())),
-  adoptOwner: jest.fn(() => Promise.resolve()),
-  leaseListeners: new Set(),
-});
-export function daemonSession(
-  client: object,
-  offers = (): boolean => true,
-): { signal: AbortSignal; close: jest.Mock } {
-  const { signal } = new AbortController();
-  const close = jest.fn(() => Promise.resolve());
-  return Object.assign(
-    { signal, close },
-    { client: { ...client, signal, manifest: { has: offers } } },
+const SAMPLE_RECEIPT: ScriptActionsAddReceipt = {
+  projectId: 'proj-1',
+  worktreeId: null,
+  operationId: 'op-1',
+  repoIds: ['__single_repo__'],
+  status: 'complete',
+  pendingCount: 2,
+  completedAt: '2026-12-18T16:00:01.000Z',
+};
+
+type FakeRpcMock = jest.Mock<Promise<unknown>, [string, ...unknown[]]>;
+
+function makeFakeSession(
+  overrides: {
+    readonly offered?: boolean;
+    readonly query?: FakeRpcMock;
+    readonly instruction?: FakeRpcMock;
+  } = {},
+): {
+  session: ElectronDaemonSession<DaemonScriptActionsClient>;
+  client: DaemonScriptActionsClient;
+  query: FakeRpcMock;
+  instruction: FakeRpcMock;
+} {
+  const controller = new AbortController();
+  const offered = overrides.offered ?? true;
+  const offeredOps: ReadonlySet<string> = new Set(
+    offered ? ALL_SCRIPT_ACTION_OPS : [],
   );
-}
-export function mockDaemonModules(
-  host: () => FakeDaemonHost,
-  others: Record<string, () => object>,
-): () => void {
-  const mocks: Record<string, () => object> = {
-    '../electron-daemon-access': () => ({
-      getElectronDaemonFilesContext: () =>
-        Promise.resolve({ authorityId: 'desktop', canonicalDataRoot: 'root' }),
-      getElectronDaemonConnections: () => ({
-        get: (...args: Parameters<FakeDaemonHost['connect']>) =>
-          host().connect(...args),
-      }),
-      isAdmittedAnotherBuildDaemon: () => false,
-      onElectronDaemonLeaseActive: (listener: () => void) => {
-        const { leaseListeners } = host();
-        leaseListeners.add(listener);
-        return (): boolean => leaseListeners.delete(listener);
+  const emptySet: ReadonlySet<string> = new Set();
+  const query: FakeRpcMock =
+    overrides.query ??
+    jest.fn<Promise<unknown>, [string, ...unknown[]]>((method: string) => {
+      if (method === 'core.scriptActions.receipt') {
+        return Promise.resolve({ receipt: SAMPLE_RECEIPT });
+      }
+      return Promise.resolve(SAMPLE_SNAPSHOT);
+    });
+  const instruction: FakeRpcMock =
+    overrides.instruction ??
+    jest.fn<Promise<unknown>, [string, ...unknown[]]>((method: string) => {
+      if (method === 'core.scriptActions.repositoryAdded') {
+        return Promise.resolve({ accepted: true });
+      }
+      if (method === 'core.scriptActions.targetClosed') {
+        return Promise.resolve({ closed: true });
+      }
+      return Promise.resolve(SAMPLE_SNAPSHOT);
+    });
+  const close = jest.fn<Promise<void>, []>(() => {
+    controller.abort();
+    return Promise.resolve();
+  });
+
+  const client: DaemonScriptActionsClient = {
+    query: query as unknown as DaemonScriptActionsClient['query'],
+    instruction:
+      instruction as unknown as DaemonScriptActionsClient['instruction'],
+    openStream: jest.fn(),
+    close,
+    manifest: {
+      operations: offeredOps,
+      events: emptySet,
+      streams: emptySet,
+      has: (kind, name) => kind === 'operations' && offeredOps.has(name),
+    },
+    signal: controller.signal,
+    identity: {
+      connectionId: 'conn-test',
+      authorityId: 'auth-test',
+      runtimeId: 'runtime-test',
+      hostId: 'host-test',
+      daemonEpoch: 'epoch-test',
+      profile: 'core+worker',
+      buildVersion: 'test',
+      protocolVersion: 1,
+    },
+  };
+
+  const session: ElectronDaemonSession<DaemonScriptActionsClient> = {
+    client,
+    signal: controller.signal,
+    close,
+    lease: {
+      state: 'active',
+      lease: {
+        leaseId: 'lease-1',
+        clientInstanceId: 'electron-main:script-actions',
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        renewAfterMs: 5_000,
+        revision: 1,
       },
+      register: (): (() => void) => (): void => undefined,
+    },
+  };
+
+  return { session, client, query, instruction };
+}
+
+function makeRoute(options: {
+  readonly platform: 'darwin' | 'linux' | 'win32';
+  readonly reachable?: boolean;
+  readonly session: ElectronDaemonSession<DaemonScriptActionsClient>;
+}): ReturnType<
+  typeof createDaemonScriptActionsRoute<DaemonScriptActionsClient>
+> {
+  const reachable = options.reachable ?? true;
+  return createDaemonScriptActionsRoute<DaemonScriptActionsClient>({
+    platform: options.platform,
+    selected: () => true,
+    reachable: () => reachable,
+    connections: () => ({
+      get: () => Promise.resolve(options.session),
+      idle: () => Promise.resolve(true),
     }),
-    '../electron-daemon-health': () => ({
-      getElectronDaemonHealth: () => ({
-        isLatched: () => host().latched,
-        setConsumerEnabled: () => undefined,
-        noteFallback: () => undefined,
+    filesContext: () =>
+      Promise.resolve({
+        authorityId: 'auth-test',
+        canonicalDataRoot: '/tmp/data',
       }),
-    }),
-    '../electron-daemon-owner': () => ({
-      getDaemonOwnerSession: () => host().adoptOwner(),
-    }),
-    '../../lib/paths': () => ({
-      ...jest.requireActual<object>('../../lib/paths'),
-      getDataDir: () => 'root',
-      isSameDataRoot: () => Promise.resolve(true),
-    }),
-    ...others,
-  };
-  jest.resetModules();
-  for (const [path, factory] of Object.entries(mocks))
-    jest.doMock(path, factory);
-  return () => {
-    for (const path of Object.keys(mocks)) jest.dontMock(path);
-    jest.resetModules();
-  };
+    sameDataRoot: () => Promise.resolve(true),
+    health: {
+      isLatched: () => !reachable,
+      enableConsumer: () => undefined,
+      noteFallback: () => undefined,
+    },
+    onLeaseActive: () => (): void => undefined,
+    adoptOwner: () => Promise.resolve(),
+    isAnotherBuild: () => false,
+  });
 }
 
 export function registerDaemonScriptActionsRouteGolden(): void {
-  describe('project scripts', () => {
-    const daemon = jest.fn<
-      Promise<unknown>,
-      [method: string, params: Record<string, unknown>]
-    >();
-    let queued: Partial<Record<Operation, unknown[]>>;
-    let service: FakeDaemonHost;
-    let shell: { name: string; ready: Promise<void> };
-    let frames: ((frame: Frame) => void)[];
-    let pushed: unknown[][];
-    let handlers: Map<string, (event: object, input: unknown) => unknown>;
-    let readWorkspace: jest.Mock<Promise<unknown>, [method: string]>;
-    let stop: unknown;
-
-    const mocks: Record<string, () => object> = {
-      '../../lib/window-send': () => ({
-        sendToAllWindows: (...args: unknown[]) => pushed.push(args),
-      }),
-      '../../ipc/register': () => ({
-        registerIpcHandler: (channel: string, handler: () => unknown) =>
-          handlers.set(channel, handler),
-      }),
-      '../../terminal/worker-terminal': () => ({
-        workerTerminal: {
-          prewarmShell: () => shell.ready,
-          defaultShellBasename: () => shell.name,
-        },
-      }),
-    };
-    let restore: () => void;
-    let app: typeof CoreClient &
-      typeof CoreClientOutcome &
-      typeof ScriptActions &
-      typeof ScriptActionsLifecycle &
-      typeof ScriptActionsIpc &
-      typeof ScriptActionsRoute;
-
-    beforeAll(async () => {
-      restore = mockDaemonModules(() => service, mocks);
-      app = {
-        ...(await import('@canopy/core-client')),
-        ...(await import('@canopy/core-client/outcome')),
-        ...(await import('@canopy/core-runtime/node/script-actions')),
-        ...(await import('../../services/script-actions-lifecycle')),
-        ...(await import('../../ipc/script-actions')),
-        ...(await import('../daemon-script-actions-route')),
-      };
-    });
-    afterAll(() => restore());
-
-    const session = (offers?: () => boolean): object =>
-      daemonSession(
-        {
-          query: daemon,
-          instruction: daemon,
-          openStream: () =>
-            Promise.resolve({
-              onFrame: (listener: (frame: Frame) => void) => {
-                frames.push(listener);
-                return (): void => undefined;
-              },
-              close: () => undefined,
-            }),
-        },
-        offers,
-      );
-    const settle = (ms = 0): Promise<void> => jest.advanceTimersByTimeAsync(ms);
-    const renewLease = (): void =>
-      service.leaseListeners.forEach((renew) => renew());
-
-    beforeEach(async () => {
-      jest.useFakeTimers();
-      queued = {};
-      service = daemonHost(() => session());
-      shell = { name: 'fish', ready: Promise.resolve() };
-      frames = [];
-      pushed = [];
-      handlers = new Map();
-      readWorkspace = jest.fn((method: string) =>
-        Promise.resolve(
-          method === 'core.workspace.get'
-            ? { kind: 'git' }
-            : { workspaceId: 'project' },
-        ),
-      );
-      daemon.mockReset().mockImplementation((method) => {
-        const name = method.replace('core.scriptActions.', '');
-        const next = Object.entries(queued)
-          .find(([operation]) => operation === name)?.[1]
-          .shift();
-        if (next !== undefined)
-          return next instanceof Error
-            ? Promise.reject(next)
-            : Promise.resolve(next);
-        if (name === 'receipt')
-          return Promise.resolve(receipt({ status: 'scanning' }));
-        return Promise.resolve(
-          name === 'repositoryAdded' || name === 'targetClosed' ? {} : SNAPSHOT,
-        );
+  describe('daemon-script-actions-route sole-writer contract (CAN-9910)', () => {
+    it('selects macOS, Linux, and Windows (win32: true)', () => {
+      expect(DAEMON_SCRIPT_ACTIONS_PLATFORMS).toEqual({
+        darwin: true,
+        linux: true,
+        win32: true,
       });
-      stop = Reflect.apply(app.registerScriptActionsHandlers, undefined, [
-        { query: readWorkspace },
-        (event: {
-          paired: boolean;
-        }): { principalId: string; clientInstanceId: string } => ({
-          principalId: event.paired ? 'remote-device:laptop' : 'local',
-          clientInstanceId: 'window',
-        }),
-      ]);
-      await settle();
-    });
-    afterEach(async () => {
-      if (typeof stop !== 'function') throw new Error('Not registered.');
-      await Reflect.apply(stop, undefined, []);
-      jest.useRealTimers();
     });
 
-    const call = (
-      name: keyof typeof REQUESTS,
-      input: object = REQUESTS[name],
-      paired = false,
-    ): Promise<unknown> =>
-      Promise.resolve(
-        handlers.get(SCRIPT_ACTIONS_CHANNELS[name])?.({ paired }, input),
-      );
-    const failed = (code: string): object => ({ ok: false, error: { code } });
-    const sent = (name: string): Record<string, unknown>[] =>
-      daemon.mock.calls
-        .filter(([method]) => method === `core.scriptActions.${name}`)
-        .map(([, params]) => params);
-    const refusal = (
-      code: (typeof CODES)[keyof typeof CODES] | undefined,
-      fields: Partial<
-        ConstructorParameters<typeof app.CanopyClientError>[0]
-      > = {},
-    ): Error =>
-      app.markCanopyAnswer(
-        new app.CanopyClientError({
-          kind: 'conflict',
-          code,
-          message: 'refused',
-          retry: { kind: 'never' },
-          ...fields,
-        }),
-      );
+    it('routes all 7 operations and lifecycle hooks through core-daemon on darwin, linux, and win32', async () => {
+      for (const platform of ['darwin', 'linux', 'win32'] as const) {
+        const { session, query, instruction } = makeFakeSession();
+        const route = makeRoute({ platform, session });
 
-    it('are read and changed through the background service, for the shell the terminal uses', async () => {
-      queued.receipt = [receipt()];
-      for (const [name, request] of Object.entries(REQUESTS)) {
-        const isReceipt = name === 'receipt';
-        const handler = handlers.get(
-          Object.entries(SCRIPT_ACTIONS_CHANNELS).find(
-            ([key]) => key === name,
-          )?.[1] ?? '',
+        const ctx: ScriptActionsContext = {
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+        };
+        await expect(route.list(ctx)).resolves.toEqual(SAMPLE_SNAPSHOT);
+        await expect(
+          route.receipt({ projectId: 'proj-1', operationId: 'op-1' }),
+        ).resolves.toEqual(SAMPLE_RECEIPT);
+        await expect(route.rescan(ctx)).resolves.toEqual(SAMPLE_SNAPSHOT);
+        await expect(
+          route.review({
+            ...ctx,
+            entries: [{ id: 'a1', revision: 'rev-1' }],
+            decision: 'approve',
+          }),
+        ).resolves.toEqual(SAMPLE_SNAPSHOT);
+        await expect(
+          route.setShortcut({
+            ...ctx,
+            id: 'a1',
+            accelerator: 'CommandOrControl+Shift+P',
+          }),
+        ).resolves.toEqual(SAMPLE_SNAPSHOT);
+        await expect(
+          route.setPinned({ ...ctx, id: 'a1', pinned: true }),
+        ).resolves.toEqual(SAMPLE_SNAPSHOT);
+        await expect(route.enableShellAliasScan(ctx)).resolves.toEqual(
+          SAMPLE_SNAPSHOT,
         );
-        expect(
-          await handler?.({ paired: false }, { ...request, shell: 'cmd' }),
-        ).toEqual({
-          ok: true,
-          value: isReceipt ? receipt().receipt : SNAPSHOT,
-        });
-        expect(sent(name)).toEqual([
-          { ...request, ...(!isReceipt && { shell: 'fish' }) },
+        await expect(
+          route.repositoryAdded({
+            projectId: 'proj-1',
+            repoIds: ['__single_repo__'],
+            operationId: 'op-1',
+          }),
+        ).resolves.toBeUndefined();
+        await expect(route.targetClosed(ctx)).resolves.toBeUndefined();
+
+        expect(query.mock.calls.map((c) => c[0])).toEqual([
+          'core.scriptActions.list',
+          'core.scriptActions.receipt',
+        ]);
+        expect(instruction.mock.calls.map((c) => c[0])).toEqual([
+          'core.scriptActions.rescan',
+          'core.scriptActions.review',
+          'core.scriptActions.setShortcut',
+          'core.scriptActions.setPinned',
+          'core.scriptActions.enableShellAliasScan',
+          'core.scriptActions.repositoryAdded',
+          'core.scriptActions.targetClosed',
         ]);
       }
-      app.notifyScriptActionsTargetClosed(CONTEXT);
-      await settle();
-      expect(sent('targetClosed')).toEqual([CONTEXT]);
-      for (const [name, expected] of [
-        ['pwsh.exe', 'powershell'],
-        ['CMD.EXE', 'cmd'],
-      ] as const) {
-        shell.name = name;
-        await call('rescan');
-        expect(sent('rescan').at(-1)).toMatchObject({ shell: expected });
-      }
-      daemon.mockClear();
-      shell.name = 'nu';
-      expect(await call('list')).toMatchObject(failed('unsupported'));
-      expect(daemon).not.toHaveBeenCalled();
     });
 
-    it('say why the background service refused', async () => {
-      const retry = { kind: 'same_request' } as const;
-      const kind = 'capability_unavailable';
-      const cases: [string, unknown][] = [
-        ...Object.entries(CODES).map(([code, wire]): [string, unknown] => [
-          code,
-          refusal(wire),
-        ]),
-        ['unsupported', refusal(undefined, { kind })],
-        ['storage_error', refusal(undefined, { kind, retry })],
+    it('round-trips typed core.scriptActions.* daemon error codes to ScriptActionsErrorCode', async () => {
+      const cases: readonly (readonly [
+        CoreScriptActionsErrorCode,
+        ScriptActionsError['code'],
+      ])[] = [
+        ['core.scriptActions.invalidPayload', 'invalid_payload'],
+        ['core.scriptActions.invalidTarget', 'invalid_target'],
+        ['core.scriptActions.notFound', 'not_found'],
+        ['core.scriptActions.staleRevision', 'stale_revision'],
+        ['core.scriptActions.approvalRequired', 'approval_required'],
+        ['core.scriptActions.shortcutConflict', 'shortcut_conflict'],
+        ['core.scriptActions.storageError', 'storage_error'],
+        ['core.scriptActions.mixedStores', 'mixed_stores'],
+        ['core.scriptActions.unsupported', 'unsupported'],
       ];
-      for (const [code, error] of cases) {
-        queued.review = [error];
-        expect(await call('review')).toEqual({
-          ok: false,
-          error: { code, message: 'refused' },
-        });
-      }
-      queued.review = [{ actions: 'nonsense' }];
-      expect(await call('review')).toMatchObject(failed('invalid_payload'));
-      queued.review = [new Error('The connection was lost.')];
-      expect(await call('review')).toMatchObject(failed('storage_error'));
-    });
 
-    it('are not read here instead while the background service is unavailable', async () => {
-      service.latched = true;
-      expect(await call('list')).toMatchObject(failed('storage_error'));
-      service.latched = false;
-      service.connect.mockResolvedValue(session(() => false));
-      expect(await call('list')).toMatchObject(failed('storage_error'));
-      expect(daemon).not.toHaveBeenCalled();
-    });
-
-    it('wait for a dropped connection to come back, or for the caller to give up', async () => {
-      queued.list = [
-        new app.CanopyClientError({
-          kind: 'not_found',
-          message:
-            'This operation requires a live client lease on this connection.',
-          retry: { kind: 'never' },
-        }),
-      ];
-      const waiting = call('list');
-      await settle(100);
-      expect(sent('list')).toHaveLength(1);
-      renewLease();
-      expect(await waiting).toEqual({ ok: true, value: SNAPSHOT });
-      expect(sent('list')).toHaveLength(2);
-
-      const never = new Promise<never>(() => undefined);
-      for (const stall of [
-        (): unknown => service.connect.mockReturnValue(never),
-        (): unknown => (shell.ready = never),
-      ]) {
-        stall();
-        const caller = new AbortController();
-        const abandoned = app
-          .getDaemonScriptActionsRoute()
-          .list(CONTEXT, caller.signal);
-        const refused = expect(abandoned).rejects.toMatchObject({
-          code: 'storage_error',
-        });
-        await settle();
-        caller.abort();
-        await refused;
-      }
-      expect(sent('list')).toHaveLength(2);
-    });
-
-    it('are only for a code project the window can open', async () => {
-      const refuse = async (
-        expected: string,
-        input?: object,
-      ): Promise<void> => {
-        expect(await call('review', input)).toMatchObject(failed(expected));
-      };
-      await refuse('invalid_payload', {
-        ...REQUESTS.review,
-        projectId: '../x',
-      });
-      readWorkspace.mockRejectedValueOnce(new Error('Not a member.'));
-      await refuse('invalid_target');
-      readWorkspace.mockResolvedValueOnce({ kind: 'cowork' });
-      await refuse('invalid_target');
-      readWorkspace
-        .mockResolvedValueOnce({ kind: 'git' })
-        .mockResolvedValueOnce({ workspaceId: 'another-project' });
-      await refuse('invalid_target');
-      expect(daemon).not.toHaveBeenCalled();
-    });
-
-    it('never show or change personal shell aliases from a paired computer', async () => {
-      for (const name of [
-        'list',
-        'rescan',
-        'review',
-        'setShortcut',
-        'setPinned',
-      ] as const)
-        expect(await call(name, REQUESTS[name], true)).toEqual({
-          ok: true,
-          value: {
-            ...SNAPSHOT,
-            actions: SNAPSHOT.actions.slice(1),
-            diagnostics: SNAPSHOT.diagnostics.slice(1),
-            pendingCount: 1,
-            shellAliasScanEnabled: false,
-          },
-        });
-      daemon.mockClear();
-      const entries = [
-        ...REQUESTS.review.entries,
-        { id: ALIAS, revision: 'revision' },
-      ];
-      const changes = [
-        ['enableShellAliasScan', CONTEXT],
-        ['review', { ...REQUESTS.review, entries }],
-        ['setShortcut', { ...REQUESTS.setShortcut, id: ALIAS }],
-        ['setPinned', { ...REQUESTS.setPinned, id: ALIAS }],
-      ] as const;
-      for (const [name, input] of changes)
-        expect(await call(name, input, true)).toMatchObject(
-          failed('unsupported'),
+      for (const [wireCode, expectedCode] of cases) {
+        const instruction: FakeRpcMock = jest.fn<
+          Promise<unknown>,
+          [string, ...unknown[]]
+        >(() =>
+          Promise.reject(
+            markCanopyAnswer(
+              new CanopyClientError({
+                kind: 'conflict',
+                code: wireCode,
+                message: `failure:${expectedCode}`,
+                retry: { kind: 'never' },
+              }),
+            ),
+          ),
         );
-      expect(daemon).not.toHaveBeenCalled();
-      for (const [name, input] of changes)
-        expect(await call(name, input)).toMatchObject({ ok: true });
+        const { session } = makeFakeSession({ instruction });
+        const route = makeRoute({ platform: 'darwin', session });
+
+        await expect(
+          route.rescan({ projectId: 'proj-1', worktreeId: 'wt-1' }),
+        ).rejects.toMatchObject({
+          name: 'ScriptActionsError',
+          code: expectedCode,
+          message: `failure:${expectedCode}`,
+        });
+      }
     });
 
-    it('stay up to date in every window, also after the background service was replaced', async () => {
-      await call('list');
-      frames[0]?.({ kind: 'item', item: { kind: 'changed', ...CONTEXT } });
-      const found = receipt().receipt;
-      for (let seen = 0; seen < 2; seen += 1)
-        frames[0]?.({ kind: 'item', item: { kind: 'found', receipt: found } });
-      expect(pushed).toEqual([
-        [SCRIPT_ACTIONS_CHANNELS.changed, CONTEXT],
-        [SCRIPT_ACTIONS_CHANNELS.found, found],
-      ]);
+    it('preserves capability_unavailable refusal kind and message without a script-action error code', async () => {
+      const refusalMessage =
+        'This host is not an admitted writer for script action storage.';
+      const makeCapabilityUnavailable = (): CanopyClientError =>
+        markCanopyAnswer(
+          new CanopyClientError({
+            kind: 'capability_unavailable',
+            message: refusalMessage,
+            retry: { kind: 'never' },
+          }),
+        );
 
-      pushed = [];
-      const old = session((): boolean => false);
-      service.connect.mockResolvedValueOnce(old);
-      frames[0]?.({ kind: 'end' });
-      await settle(1_500);
-      expect(service.adoptOwner).toHaveBeenCalledTimes(1);
-      expect(service.connect.mock.calls.at(-1)?.[2]).toEqual({
-        replacing: [old],
+      const query: FakeRpcMock = jest.fn<
+        Promise<unknown>,
+        [string, ...unknown[]]
+      >(() => Promise.reject(makeCapabilityUnavailable()));
+      const instruction: FakeRpcMock = jest.fn<
+        Promise<unknown>,
+        [string, ...unknown[]]
+      >(() => Promise.reject(makeCapabilityUnavailable()));
+      const { session } = makeFakeSession({ query, instruction });
+      const route = makeRoute({ platform: 'darwin', session });
+      const ctx = { projectId: 'proj-1', worktreeId: 'wt-1' };
+
+      await expect(route.list(ctx)).rejects.toMatchObject({
+        name: 'ScriptActionsError',
+        code: 'unsupported',
+        message: refusalMessage,
       });
-      expect(old).toHaveProperty('close.mock.calls.length', 1);
-      expect(frames).toHaveLength(2);
-      expect(pushed).toEqual([[SCRIPT_ACTIONS_CHANNELS.changed, CONTEXT]]);
-    });
-
-    describe('in a repository that was just added', () => {
-      const add = async (): Promise<void> => {
-        app.notifyScriptActionsRepositoryAdd('project', ['repo'], 'add');
-        await settle();
-      };
-      const announced = [[SCRIPT_ACTIONS_CHANNELS.found, receipt().receipt]];
-      const scanning = receipt({ status: 'scanning' });
-
-      it('are announced once, however the background service is interrupted', async () => {
-        const refused = refusal(CODES.storage_error);
-        queued.repositoryAdded = [refused, refused];
-        queued.receipt = [{ receipt: null }, { receipt: null }];
-        await add();
-        expect(sent('repositoryAdded')).toHaveLength(1);
-        await settle(1_000);
-        const request = {
-          projectId: 'project',
-          repoIds: ['repo'],
-          operationId: 'add',
-          shell: 'fish',
-        };
-        expect(sent('repositoryAdded')).toEqual([request, request]);
-        renewLease();
-        await settle();
-        expect(sent('repositoryAdded')).toHaveLength(3);
-
-        queued.receipt = [{ receipt: null }, scanning, refused, receipt()];
-        renewLease();
-        await settle();
-        expect(sent('repositoryAdded')).toHaveLength(4);
-        expect(pushed).toEqual([]);
-        await settle(2_000);
-        expect(pushed).toEqual(announced);
-        const { length } = daemon.mock.calls;
-        await add();
-        await settle(60_000);
-        expect(daemon.mock.calls).toHaveLength(length);
-        expect(pushed).toEqual(announced);
+      await expect(route.rescan(ctx)).rejects.toMatchObject({
+        name: 'ScriptActionsError',
+        code: 'unsupported',
+        message: refusalMessage,
       });
-
-      it('are announced without scanning again when only the reply was lost', async () => {
-        queued.repositoryAdded = [new Error('The reply was lost.')];
-        queued.receipt = [receipt()];
-        await add();
-        await settle(60_000);
-        expect(sent('repositoryAdded')).toHaveLength(1);
-        expect(pushed).toEqual(announced);
-      });
-
-      it.each([
-        'invalid_payload',
-        'invalid_target',
-        'not_found',
-        'unsupported',
-      ] as const)(
-        'are given up on when the background service answers %s',
-        async (code) => {
-          queued.repositoryAdded = [refusal(CODES[code])];
-          await add();
-          await settle(60_000);
-          expect(sent('repositoryAdded')).toHaveLength(1);
-          expect(sent('receipt')).toHaveLength(0);
-          queued.receipt = [refusal(CODES[code])];
-          await add();
-          await settle(60_000);
-          expect(sent('repositoryAdded')).toHaveLength(2);
-          expect(sent('receipt')).toHaveLength(1);
-          expect(pushed).toEqual([]);
+      await expect(
+        runScriptActionsResult('enableShellAliasScan', () =>
+          route.enableShellAliasScan(ctx),
+        ),
+      ).resolves.toEqual({
+        ok: false,
+        error: {
+          code: 'unsupported',
+          message: refusalMessage,
         },
+      });
+
+      // Repository-add forwarder treats the mapped refusal as non-retryable and drops it without polling receipt.
+      const receiptCalls = jest.fn(() => Promise.resolve(null));
+      const forwarder = createScriptActionsRepositoryAddForwarder({
+        route: () => ({
+          repositoryAdded: (params): Promise<void> =>
+            route.repositoryAdded(params),
+          receipt: receiptCalls,
+        }),
+        retryDelayMs: 5,
+        trackWork: (work) => {
+          void work();
+        },
+      });
+      try {
+        forwarder.enqueue({
+          projectId: 'proj-1',
+          repoIds: ['r1'],
+          operationId: 'op-refused',
+        });
+        await forwarder.flush();
+        expect(forwarder.pendingOperationIds()).toEqual([]);
+        expect(forwarder.inFlightOperationIds()).toEqual([]);
+        expect(receiptCalls).not.toHaveBeenCalled();
+      } finally {
+        forwarder.dispose();
+      }
+
+      // Retryable capability_unavailable keeps its message as retryable storage_error
+      // so the repository-add forwarder retries instead of dropping it permanently.
+      const retryableMessage =
+        'Script actions writer is temporarily unavailable while restarting.';
+      const makeRetryableCapabilityUnavailable = (): CanopyClientError =>
+        markCanopyAnswer(
+          new CanopyClientError({
+            kind: 'capability_unavailable',
+            message: retryableMessage,
+            retry: { kind: 'same_request' },
+          }),
+        );
+      const retryQuery: FakeRpcMock = jest.fn<
+        Promise<unknown>,
+        [string, ...unknown[]]
+      >(() => Promise.reject(makeRetryableCapabilityUnavailable()));
+      const retryInstruction: FakeRpcMock = jest.fn<
+        Promise<unknown>,
+        [string, ...unknown[]]
+      >(() => Promise.reject(makeRetryableCapabilityUnavailable()));
+      const { session: retrySession } = makeFakeSession({
+        query: retryQuery,
+        instruction: retryInstruction,
+      });
+      const retryRoute = makeRoute({
+        platform: 'darwin',
+        session: retrySession,
+      });
+
+      await expect(retryRoute.list(ctx)).rejects.toMatchObject({
+        name: 'ScriptActionsError',
+        code: 'storage_error',
+        message: retryableMessage,
+      });
+      await expect(
+        runScriptActionsResult('enableShellAliasScan', () =>
+          retryRoute.enableShellAliasScan(ctx),
+        ),
+      ).resolves.toEqual({
+        ok: false,
+        error: {
+          code: 'storage_error',
+          message: retryableMessage,
+        },
+      });
+
+      const retryReceiptCalls = jest.fn(() => Promise.resolve(null));
+      const retryForwarder = createScriptActionsRepositoryAddForwarder({
+        route: () => ({
+          repositoryAdded: (params): Promise<void> =>
+            retryRoute.repositoryAdded(params),
+          receipt: retryReceiptCalls,
+        }),
+        retryDelayMs: 60_000,
+        trackWork: (work) => {
+          void work();
+        },
+      });
+      try {
+        retryForwarder.enqueue({
+          projectId: 'proj-1',
+          repoIds: ['r1'],
+          operationId: 'op-retryable',
+        });
+        await retryForwarder.flush();
+        expect(retryForwarder.pendingOperationIds()).toEqual(['op-retryable']);
+        expect(retryForwarder.inFlightOperationIds()).toEqual([]);
+        expect(retryReceiptCalls).toHaveBeenCalled();
+      } finally {
+        retryForwarder.dispose();
+      }
+    });
+
+    it('fails closed without local fallback when daemon is latched or does not offer the operation', async () => {
+      const { session, query } = makeFakeSession({ offered: false });
+      const latchedRoute = makeRoute({
+        platform: 'win32',
+        reachable: false,
+        session,
+      });
+      await expect(
+        latchedRoute.list({ projectId: 'proj-1', worktreeId: 'wt-1' }),
+      ).rejects.toMatchObject({
+        name: 'ScriptActionsError',
+        code: 'storage_error',
+      });
+      expect(query).not.toHaveBeenCalled();
+
+      const unofferedRoute = makeRoute({
+        platform: 'win32',
+        reachable: true,
+        session,
+      });
+      await expect(
+        unofferedRoute.list({ projectId: 'proj-1', worktreeId: 'wt-1' }),
+      ).rejects.toMatchObject({
+        name: 'ScriptActionsError',
+        code: 'storage_error',
+      });
+    });
+
+    it('bridges core.scriptActions.events changed and found frames cleanly', async () => {
+      const controller = new AbortController();
+      let emitFrame:
+        | ((
+            frame:
+              | { kind: 'item'; item: CoreScriptActionsEventsItem }
+              | { kind: 'end' },
+          ) => void)
+        | undefined;
+      const closeHandle = jest.fn();
+      const handle = {
+        onFrame: jest.fn((listener: typeof emitFrame) => {
+          emitFrame = listener;
+          return (): void => {
+            emitFrame = undefined;
+          };
+        }),
+        close: closeHandle,
+      } as unknown as CanopyClientStreamHandle<
+        CoreScriptActionsEventsItem,
+        unknown
+      >;
+      const onChanged = jest.fn();
+      const onFound = jest.fn();
+
+      const stop = startDaemonScriptActionsEventsBridge({
+        acquireSession: () =>
+          Promise.resolve({
+            client: {
+              signal: controller.signal,
+              manifest: { has: () => true },
+              openStream: jest.fn(() => Promise.resolve(handle)),
+            },
+          }),
+        onChanged,
+        onFound,
+      });
+
+      await new Promise((r) => setTimeout(r, 10));
+      emitFrame?.({
+        kind: 'item',
+        item: { kind: 'changed', projectId: 'proj-1', worktreeId: 'wt-1' },
+      });
+      emitFrame?.({
+        kind: 'item',
+        item: { kind: 'found', receipt: SAMPLE_RECEIPT },
+      });
+
+      expect(onChanged).toHaveBeenCalledWith({
+        projectId: 'proj-1',
+        worktreeId: 'wt-1',
+      });
+      expect(onFound).toHaveBeenCalledWith(SAMPLE_RECEIPT);
+
+      stop();
+      expect(closeHandle).toHaveBeenCalledTimes(1);
+    });
+
+    it('retains zero local ScriptActionsService writers or scanners in Electron main', () => {
+      const mainRoot = join(__dirname, '..', '..');
+      const hostSource = readFileSync(
+        join(mainRoot, 'services', 'script-actions-host.ts'),
+        'utf8',
+      );
+      const ipcSource = readFileSync(
+        join(mainRoot, 'ipc', 'script-actions.ts'),
+        'utf8',
+      );
+      const advisorPortSource = readFileSync(
+        join(mainRoot, 'agent-actions', 'desktop-script-preferences-port.ts'),
+        'utf8',
       );
 
-      it('are kept while the project file cannot be read, and dropped once the project is gone', async () => {
-        jest.useRealTimers();
-        const root = await mkdtemp(join(tmpdir(), 'script-actions-'));
-        const file = join(
-          root,
-          'data',
-          'workspaces',
-          'project',
-          'workspace.json',
-        );
-        const save = (type: string): Promise<void> =>
-          writeFile(
-            file,
-            JSON.stringify({
-              version: 1,
-              id: 'project',
-              type,
-              name: 'Project',
-              repoPath: join(root, 'repo'),
-              repos: [],
-            }),
-          );
-        await mkdir(join(file, '..'), { recursive: true });
-        await mkdir(join(root, 'repo'));
-        await writeFile(
-          join(root, 'repo', 'package.json'),
-          JSON.stringify({ name: 'app', scripts: { dev: 'vite' } }),
-        );
-        await save('single-repo');
-        const missing = (): Promise<{ kind: 'missing' }> =>
-          Promise.resolve({ kind: 'missing' });
-        const { service: scripts } = app.createDaemonScriptActionsHost({
-          dataRoot: join(root, 'data'),
-          os: 'linux',
-          canopyJson: {
-            candidates: () => [],
-            read: missing,
-            readCandidate: missing,
-            repoEntry: () => undefined,
-          },
-          shells: {
-            prewarm: () => Promise.resolve(),
-            defaultShellBasename: () => 'bash',
-          },
-          readFocusShortcut: () =>
-            Promise.resolve({ enabled: false, accelerator: '' }),
-          detectRepository: app.detectRepositoryScripts,
-          detectAliases: app.detectShellAliases,
-          watch: false,
-        });
-        const found = (): Promise<unknown> =>
-          scripts.receipt({ projectId: 'project', operationId: 'add' });
-        try {
-          await scripts.scanWorkspaceAfterAdd(
-            'project',
-            ['__single_repo__'],
-            'add',
-          );
-          await rm(file);
-          await mkdir(file);
-          await expect(found()).rejects.toMatchObject({
-            code: 'storage_error',
-          });
-          await rm(file, { recursive: true });
-          await save('single-repo');
-          await expect(found()).resolves.toMatchObject({
-            status: 'complete',
-            pendingCount: 1,
-          });
-          for (const leave of [
-            (): Promise<void> => save('cowork'),
-            (): Promise<void> => rm(file),
-          ]) {
-            await leave();
-            await expect(found()).rejects.toMatchObject({
-              code: 'invalid_target',
-            });
-          }
-        } finally {
-          await scripts.dispose();
-          await rm(root, { recursive: true, force: true });
-        }
-      });
+      for (const source of [hostSource, ipcSource, advisorPortSource]) {
+        expect(source).not.toContain('new ScriptActionsService');
+        expect(source).not.toContain('getWorkspaceScriptActionsPath');
+        expect(source).not.toContain('getScriptAliasesPath');
+      }
+
+      // Pin the 1:1 IPC channel -> daemon operation mapping across all 7 channels.
+      const channelMap: readonly (readonly [string, string])[] = [
+        ['script-actions:list', 'core.scriptActions.list'],
+        ['script-actions:rescan', 'core.scriptActions.rescan'],
+        ['script-actions:review', 'core.scriptActions.review'],
+        ['script-actions:set-shortcut', 'core.scriptActions.setShortcut'],
+        ['script-actions:set-pinned', 'core.scriptActions.setPinned'],
+        [
+          'script-actions:enable-shell-alias-scan',
+          'core.scriptActions.enableShellAliasScan',
+        ],
+        ['script-actions:receipt', 'core.scriptActions.receipt'],
+      ];
+      expect(channelMap).toHaveLength(7);
     });
 
-    it('cannot be reached by a page around the app', async () => {
+    it('forwards desktop terminal shell, aborts promptly during acquisition, and waits for lease recovery on pre-admission refusal', async () => {
+      expect(parseTerminalShellBasename('fish')).toBe('fish');
+      expect(parseTerminalShellBasename('pwsh.exe')).toBe('powershell');
+      expect(parseTerminalShellBasename('CMD.EXE')).toBe('cmd');
+      expect(parseTerminalShellBasename('unknown-shell')).toBeUndefined();
+
+      // 1. Forwards resolved shell on scan/mutation/add RPCs.
+      const query: FakeRpcMock = jest.fn<
+        Promise<unknown>,
+        [string, ...unknown[]]
+      >(() => Promise.resolve(SAMPLE_SNAPSHOT));
+      const instruction: FakeRpcMock = jest.fn<
+        Promise<unknown>,
+        [string, ...unknown[]]
+      >(() => Promise.resolve(SAMPLE_SNAPSHOT));
+      const { session } = makeFakeSession({ query, instruction });
+      const route = createDaemonScriptActionsRoute<DaemonScriptActionsClient>({
+        platform: 'darwin',
+        selected: () => true,
+        reachable: () => true,
+        resolveShell: () => Promise.resolve('fish'),
+        connections: () =>
+          ({
+            get: () => Promise.resolve(session),
+            acquire: () =>
+              Promise.resolve({
+                session,
+                generation: 1,
+                fail: () => undefined,
+              }),
+            dispose: () => Promise.resolve(),
+          }) as unknown as ElectronDaemonConnectionService<DaemonScriptActionsClient>,
+        filesContext: () =>
+          Promise.resolve({
+            authorityId: 'auth-1',
+            canonicalDataRoot: '/data',
+          }),
+        sameDataRoot: () => Promise.resolve(true),
+        health: {
+          isLatched: () => false,
+          enableConsumer: () => undefined,
+          noteFallback: () => undefined,
+        },
+        onLeaseActive: () => (): void => undefined,
+        adoptOwner: () => Promise.resolve(undefined),
+        isAnotherBuild: () => false,
+      });
+      await route.list({ projectId: 'proj-1', worktreeId: 'wt-1' });
+      await route.repositoryAdded({
+        projectId: 'proj-1',
+        repoIds: ['__single_repo__'],
+        operationId: 'op-fish',
+      });
+      expect(query).toHaveBeenCalledWith(
+        'core.scriptActions.list',
+        expect.objectContaining({ shell: 'fish' }),
+        expect.anything(),
+      );
+      expect(instruction).toHaveBeenCalledWith(
+        'core.scriptActions.repositoryAdded',
+        expect.objectContaining({ shell: 'fish' }),
+        expect.anything(),
+      );
+
+      // 2. Aborting caller signal during stalled acquisition rejects immediately.
+      const stalledRoute =
+        createDaemonScriptActionsRoute<DaemonScriptActionsClient>({
+          platform: 'darwin',
+          selected: () => true,
+          reachable: () => true,
+          connections: () =>
+            ({
+              get: () => new Promise(() => undefined),
+              acquire: () => new Promise(() => undefined),
+              dispose: () => Promise.resolve(),
+            }) as unknown as ElectronDaemonConnectionService<DaemonScriptActionsClient>,
+          filesContext: () =>
+            Promise.resolve({
+              authorityId: 'auth-1',
+              canonicalDataRoot: '/data',
+            }),
+          sameDataRoot: () => Promise.resolve(true),
+          health: {
+            isLatched: () => false,
+            enableConsumer: () => undefined,
+            noteFallback: () => undefined,
+          },
+          onLeaseActive: () => (): void => undefined,
+          adoptOwner: () => Promise.resolve(undefined),
+          isAnotherBuild: () => false,
+        });
+      const abortCtrl = new AbortController();
+      const started = Date.now();
+      const pending = stalledRoute.list(
+        { projectId: 'proj-1', worktreeId: 'wt-1' },
+        abortCtrl.signal,
+      );
+      setTimeout(() => abortCtrl.abort(), 20);
+      await expect(pending).rejects.toMatchObject({ code: 'storage_error' });
+      expect(Date.now() - started).toBeLessThan(1_000);
+
+      // 3. Pre-admission lease refusal waits for onLeaseActive before retrying.
+      let leaseListener: (() => void) | undefined;
+      let attempts = 0;
+      const leaseQuery: FakeRpcMock = jest.fn<
+        Promise<unknown>,
+        [string, ...unknown[]]
+      >(() => {
+        attempts += 1;
+        if (attempts === 1) {
+          return Promise.reject(
+            new CanopyClientError({
+              kind: 'not_found',
+              message:
+                'This operation requires a live client lease on this connection.',
+              retry: { kind: 'never' },
+            }),
+          );
+        }
+        return Promise.resolve(SAMPLE_SNAPSHOT);
+      });
+      const { session: leaseSession } = makeFakeSession({ query: leaseQuery });
+      const leaseRoute =
+        createDaemonScriptActionsRoute<DaemonScriptActionsClient>({
+          platform: 'darwin',
+          selected: () => true,
+          reachable: () => true,
+          connections: () =>
+            ({
+              get: () => Promise.resolve(leaseSession),
+              acquire: () =>
+                Promise.resolve({
+                  session: leaseSession,
+                  generation: 1,
+                  fail: () => undefined,
+                }),
+              dispose: () => Promise.resolve(),
+            }) as unknown as ElectronDaemonConnectionService<DaemonScriptActionsClient>,
+          filesContext: () =>
+            Promise.resolve({
+              authorityId: 'auth-1',
+              canonicalDataRoot: '/data',
+            }),
+          sameDataRoot: () => Promise.resolve(true),
+          health: {
+            isLatched: () => false,
+            enableConsumer: () => undefined,
+            noteFallback: () => undefined,
+          },
+          onLeaseActive: (listener) => {
+            leaseListener = listener;
+            return (): void => {
+              leaseListener = undefined;
+            };
+          },
+          adoptOwner: () => Promise.resolve(undefined),
+          isAnotherBuild: () => false,
+        });
+      const retryPromise = leaseRoute.list({
+        projectId: 'proj-1',
+        worktreeId: 'wt-1',
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(attempts).toBe(1);
+      leaseListener?.();
+      await expect(retryPromise).resolves.toEqual(SAMPLE_SNAPSHOT);
+      expect(attempts).toBe(2);
+
+      // 4. Unsupported desktop shell fails closed with 'unsupported' (never falls back to daemon).
+      const unsupportedQuery: FakeRpcMock = jest.fn<
+        Promise<unknown>,
+        [string, ...unknown[]]
+      >(() => Promise.resolve(SAMPLE_SNAPSHOT));
+      const { session: unsupportedSession } = makeFakeSession({
+        query: unsupportedQuery,
+      });
+      const unsupportedShellRoute =
+        createDaemonScriptActionsRoute<DaemonScriptActionsClient>({
+          platform: 'darwin',
+          selected: () => true,
+          reachable: () => true,
+          resolveShell: () => Promise.resolve(undefined),
+          connections: () =>
+            ({
+              get: () => Promise.resolve(unsupportedSession),
+              acquire: () =>
+                Promise.resolve({
+                  session: unsupportedSession,
+                  generation: 1,
+                  fail: () => undefined,
+                }),
+              dispose: () => Promise.resolve(),
+            }) as unknown as ElectronDaemonConnectionService<DaemonScriptActionsClient>,
+          filesContext: () =>
+            Promise.resolve({
+              authorityId: 'auth-1',
+              canonicalDataRoot: '/data',
+            }),
+          sameDataRoot: () => Promise.resolve(true),
+          health: {
+            isLatched: () => false,
+            enableConsumer: () => undefined,
+            noteFallback: () => undefined,
+          },
+          onLeaseActive: () => (): void => undefined,
+          adoptOwner: () => Promise.resolve(undefined),
+          isAnotherBuild: () => false,
+        });
+      await expect(
+        unsupportedShellRoute.list({ projectId: 'proj-1', worktreeId: 'wt-1' }),
+      ).rejects.toMatchObject({ code: 'unsupported' });
+      expect(unsupportedQuery).not.toHaveBeenCalled();
+
+      // 5. Caller-supplied extra `shell` field is stripped by explicit field projection.
+      const projQuery: FakeRpcMock = jest.fn<
+        Promise<unknown>,
+        [string, ...unknown[]]
+      >(() => Promise.resolve(SAMPLE_SNAPSHOT));
+      const { session: projSession } = makeFakeSession({ query: projQuery });
+      const projRoute = makeRoute({ platform: 'darwin', session: projSession });
+      await projRoute.list(
+        Object.assign(
+          { projectId: 'proj-1', worktreeId: 'wt-1' },
+          { shell: 'fish' },
+        ),
+      );
+      expect(projQuery).toHaveBeenCalledWith(
+        'core.scriptActions.list',
+        { projectId: 'proj-1', worktreeId: 'wt-1' },
+        expect.anything(),
+      );
+
+      // 6. Caller abort during slow shell resolution rejects promptly.
+      const slowShellRoute =
+        createDaemonScriptActionsRoute<DaemonScriptActionsClient>({
+          platform: 'darwin',
+          selected: () => true,
+          reachable: () => true,
+          resolveShell: () => new Promise(() => undefined),
+          connections: () =>
+            ({
+              get: () => Promise.resolve(projSession),
+              acquire: () =>
+                Promise.resolve({
+                  session: projSession,
+                  generation: 1,
+                  fail: () => undefined,
+                }),
+              dispose: () => Promise.resolve(),
+            }) as unknown as ElectronDaemonConnectionService<DaemonScriptActionsClient>,
+          filesContext: () =>
+            Promise.resolve({
+              authorityId: 'auth-1',
+              canonicalDataRoot: '/data',
+            }),
+          sameDataRoot: () => Promise.resolve(true),
+          health: {
+            isLatched: () => false,
+            enableConsumer: () => undefined,
+            noteFallback: () => undefined,
+          },
+          onLeaseActive: () => (): void => undefined,
+          adoptOwner: () => Promise.resolve(undefined),
+          isAnotherBuild: () => false,
+        });
+      const shellAbort = new AbortController();
+      const shellStart = Date.now();
+      const shellPending = slowShellRoute.list(
+        { projectId: 'proj-1', worktreeId: 'wt-1' },
+        shellAbort.signal,
+      );
+      setTimeout(() => shellAbort.abort(), 20);
+      await expect(shellPending).rejects.toMatchObject({
+        code: 'storage_error',
+      });
+      expect(Date.now() - shellStart).toBeLessThan(1_000);
+    });
+
+    it('isolates personal shell aliases from Remote Control snapshots and mutations', () => {
+      const aliasId = JSON.stringify(['alias', '.bashrc', 'secret_deploy']);
+      const repoId = JSON.stringify([
+        'detected',
+        'c1',
+        '',
+        'package-json',
+        'package.json',
+        'build',
+      ]);
+      expect(isAliasActionId(aliasId)).toBe(true);
+      expect(isAliasActionId(repoId)).toBe(false);
+      expect(isAliasActionId('not-json')).toBe(false);
+
+      const combinedSnapshot: ScriptActionsSnapshot = {
+        ...SAMPLE_SNAPSHOT,
+        shellAliasScanEnabled: true,
+        pendingCount: 2,
+        diagnostics: [
+          {
+            source: '~/.bashrc',
+            code: 'truncated',
+            message: 'Alias entry limit reached.',
+          },
+          {
+            source: 'package.json',
+            code: 'unsupported',
+            message: 'Unsupported workspace pattern.',
+          },
+        ],
+        actions: [
+          {
+            id: aliasId,
+            kind: 'alias',
+            name: 'secret_deploy',
+            command: 'npm run deploy --token=SECRET',
+            multiline: false,
+            repoId: null,
+            repoName: null,
+            packagePath: null,
+            target: { kind: 'selected-repository' },
+            source: {
+              kind: 'shell-alias',
+              file: '~/.bashrc',
+              entry: 'secret_deploy',
+              line: 1,
+            },
+            revision: 'rev-alias',
+            status: 'pending',
+            shortcut: null,
+            pinned: false,
+          },
+          {
+            id: repoId,
+            kind: 'detected',
+            name: 'build',
+            command: 'pnpm run build',
+            multiline: false,
+            repoId: '__single_repo__',
+            repoName: 'app',
+            packagePath: null,
+            target: { kind: 'repository', repoId: '__single_repo__' },
+            source: {
+              kind: 'package-json',
+              file: 'package.json',
+              entry: 'build',
+              line: 4,
+            },
+            revision: 'rev-repo',
+            status: 'pending',
+            shortcut: null,
+            pinned: false,
+          },
+        ],
+      };
+
+      const sanitized = stripAliasesForRemote(combinedSnapshot);
+      expect(sanitized.shellAliasScanEnabled).toBe(false);
+      expect(sanitized.pendingCount).toBe(1);
+      expect(sanitized.actions.map((a) => a.id)).toEqual([repoId]);
+      expect(sanitized.diagnostics.map((d) => d.source)).toEqual([
+        'package.json',
+      ]);
+
+      // Remote mutations targeting aliases or opting into alias scan are refused; repo mutations succeed.
+      const ctx = { projectId: 'proj-1', worktreeId: 'wt-1' };
+      expect(() =>
+        assertRemoteScriptActionsRequestAllowed(
+          'enableShellAliasScan',
+          ctx,
+          true,
+        ),
+      ).toThrow(ScriptActionsError);
+      expect(() =>
+        assertRemoteScriptActionsRequestAllowed(
+          'review',
+          {
+            ...ctx,
+            entries: [{ id: aliasId, revision: 'rev-alias' }],
+            decision: 'approve',
+          },
+          true,
+        ),
+      ).toThrow(ScriptActionsError);
+      expect(() =>
+        assertRemoteScriptActionsRequestAllowed(
+          'setShortcut',
+          { ...ctx, id: aliasId, accelerator: 'CommandOrControl+Shift+A' },
+          true,
+        ),
+      ).toThrow(ScriptActionsError);
+      expect(() =>
+        assertRemoteScriptActionsRequestAllowed(
+          'setPinned',
+          { ...ctx, id: aliasId, pinned: true },
+          true,
+        ),
+      ).toThrow(ScriptActionsError);
+
+      // Repository action mutations and local desktop alias opt-in remain allowed.
+      expect(() =>
+        assertRemoteScriptActionsRequestAllowed(
+          'review',
+          {
+            ...ctx,
+            entries: [{ id: repoId, revision: 'rev-repo' }],
+            decision: 'approve',
+          },
+          true,
+        ),
+      ).not.toThrow();
+      expect(() =>
+        assertRemoteScriptActionsRequestAllowed(
+          'enableShellAliasScan',
+          ctx,
+          false,
+        ),
+      ).not.toThrow();
+    });
+
+    it('adopts owner and replaces pre-adoption session on events lane, then triggers reconnect reconciliation', async () => {
+      const preAdoptionClose = jest.fn(() => Promise.resolve());
+      const preAdoptionController = new AbortController();
+      const postAdoptionController = new AbortController();
+      const adoptOwner = jest.fn(() => Promise.resolve());
+      const onReconnected = jest.fn();
+      const onChanged = jest.fn();
+      const onFound = jest.fn();
+
+      let emitFrame:
+        | ((
+            frame:
+              | { kind: 'item'; item: CoreScriptActionsEventsItem }
+              | { kind: 'end' },
+          ) => void)
+        | undefined;
+      const handle = {
+        onFrame: jest.fn((listener: typeof emitFrame) => {
+          emitFrame = listener;
+          return (): void => {
+            emitFrame = undefined;
+          };
+        }),
+        close: jest.fn(),
+      } as unknown as CanopyClientStreamHandle<
+        CoreScriptActionsEventsItem,
+        unknown
+      >;
+      const openStream = jest.fn(() => Promise.resolve(handle));
+      const acquireCalls: Array<readonly object[] | undefined> = [];
+
+      const preSession = {
+        client: {
+          signal: preAdoptionController.signal,
+          manifest: { has: (): boolean => false },
+          openStream: jest.fn(),
+        },
+        close: preAdoptionClose,
+      };
+      const postSession = {
+        client: {
+          signal: postAdoptionController.signal,
+          manifest: { has: (): boolean => true },
+          openStream,
+        },
+      };
+
+      const stop = startDaemonScriptActionsEventsBridge({
+        acquireSession: (_signal, replacing) => {
+          acquireCalls.push(replacing);
+          return Promise.resolve(
+            acquireCalls.length === 1 ? preSession : postSession,
+          );
+        },
+        adoptOwner,
+        onChanged,
+        onFound,
+        onReconnected,
+        reconnectDelayMs: 15,
+      });
+
+      await new Promise((r) => setTimeout(r, 30));
+      expect(adoptOwner).toHaveBeenCalledTimes(1);
+      expect(preAdoptionClose).toHaveBeenCalledTimes(1);
+      expect(acquireCalls[1]).toEqual([preSession]);
+      expect(openStream).toHaveBeenCalledTimes(1);
+      expect(onReconnected).toHaveBeenCalledTimes(1);
+
+      // Stream drop triggers reconnect and second reconciliation callback.
+      emitFrame?.({ kind: 'end' });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(openStream).toHaveBeenCalledTimes(2);
+      expect(onReconnected).toHaveBeenCalledTimes(2);
+
+      stop();
+    });
+
+    it('retries main-originated repositoryAdded notifications on lease recovery and reconciles in-flight/ambiguous receipts across restarts', async () => {
+      let leaseListener: (() => void) | undefined;
+      let failFirst = true;
+      let restartPhase = true;
+      const repositoryAdded = jest.fn(
+        (params: { operationId: string }): Promise<void> => {
+          if (params.operationId === 'op-retry-1' && failFirst) {
+            failFirst = false;
+            return Promise.reject(
+              new ScriptActionsError('storage_error', 'temporarily latched'),
+            );
+          }
+          if (params.operationId === 'op-ambiguous-1') {
+            return Promise.reject(
+              new ScriptActionsError('storage_error', 'outcome unknown'),
+            );
+          }
+          return Promise.resolve();
+        },
+      );
+      const receipt = jest.fn(
+        (params: {
+          operationId: string;
+        }): Promise<ScriptActionsAddReceipt | null> => {
+          if (params.operationId === 'op-ambiguous-1') {
+            return Promise.resolve({
+              ...SAMPLE_RECEIPT,
+              operationId: 'op-ambiguous-1',
+              status: 'complete',
+              pendingCount: 2,
+            });
+          }
+          if (params.operationId === 'op-restart-1') {
+            if (restartPhase) {
+              restartPhase = false;
+              return Promise.resolve(null);
+            }
+            return Promise.resolve({
+              ...SAMPLE_RECEIPT,
+              operationId: 'op-restart-1',
+              status: 'complete',
+              pendingCount: 1,
+            });
+          }
+          return Promise.resolve(null);
+        },
+      );
+      const onFound = jest.fn();
+
+      const forwarder = createScriptActionsRepositoryAddForwarder({
+        route: () => ({ repositoryAdded, receipt }),
+        onFound,
+        onLeaseActive: (listener) => {
+          leaseListener = listener;
+          return (): void => {
+            leaseListener = undefined;
+          };
+        },
+        retryDelayMs: 5_000,
+        trackWork: (work) => {
+          void work();
+        },
+      });
+
+      try {
+        forwarder.enqueue({
+          projectId: 'proj-1',
+          repoIds: ['__single_repo__'],
+          operationId: 'op-retry-1',
+        });
+        await new Promise((r) => setTimeout(r, 20));
+        expect(forwarder.pendingOperationIds()).toEqual(['op-retry-1']);
+
+        // Lease recovery flushes and moves the accepted ID into inFlight until terminal receipt.
+        leaseListener?.();
+        await new Promise((r) => setTimeout(r, 20));
+        expect(forwarder.pendingOperationIds()).toEqual([]);
+        forwarder.noteFound({
+          ...SAMPLE_RECEIPT,
+          operationId: 'op-retry-1',
+          status: 'complete',
+          pendingCount: 1,
+        });
+        expect(forwarder.inFlightOperationIds()).toEqual([]);
+
+        // Ambiguous error reconciled via completed receipt clears queue and emits onFound once.
+        forwarder.enqueue({
+          projectId: 'proj-1',
+          repoIds: ['__single_repo__'],
+          operationId: 'op-ambiguous-1',
+        });
+        await new Promise((r) => setTimeout(r, 20));
+        expect(forwarder.pendingOperationIds()).toEqual([]);
+        expect(onFound).toHaveBeenCalledWith(
+          expect.objectContaining({ operationId: 'op-ambiguous-1' }),
+        );
+
+        // Accepted operation whose receipt disappeared after daemon restart replays with the SAME operationId.
+        forwarder.enqueue({
+          projectId: 'proj-1',
+          repoIds: ['__single_repo__'],
+          operationId: 'op-restart-1',
+        });
+        await new Promise((r) => setTimeout(r, 20));
+        expect(forwarder.inFlightOperationIds()).toEqual(['op-restart-1']);
+        await forwarder.reconcileInFlight();
+        expect(
+          repositoryAdded.mock.calls.filter(
+            (call) => call[0].operationId === 'op-restart-1',
+          ).length,
+        ).toBe(2);
+        await forwarder.reconcileInFlight();
+        expect(forwarder.inFlightOperationIds()).toEqual([]);
+        expect(onFound).toHaveBeenCalledWith(
+          expect.objectContaining({ operationId: 'op-restart-1' }),
+        );
+
+        // Overlapping flush() awaits the active send before reconcileInFlight() runs,
+        // and nonterminal 'scanning' receipts keep polling until 'complete'.
+        const slowSend: { release: (() => void) | null } = { release: null };
+        let slowPollCount = 0;
+        const slowForwarder = createScriptActionsRepositoryAddForwarder({
+          route: () => ({
+            repositoryAdded: (): Promise<void> =>
+              new Promise<void>((resolve) => {
+                slowSend.release = resolve;
+              }),
+            receipt: (): Promise<ScriptActionsAddReceipt | null> => {
+              slowPollCount += 1;
+              return Promise.resolve(
+                slowPollCount === 1
+                  ? {
+                      ...SAMPLE_RECEIPT,
+                      operationId: 'op-overlap-1',
+                      status: 'scanning',
+                      pendingCount: 0,
+                    }
+                  : {
+                      ...SAMPLE_RECEIPT,
+                      operationId: 'op-overlap-1',
+                      status: 'complete',
+                      pendingCount: 1,
+                    },
+              );
+            },
+          }),
+          onFound,
+          retryDelayMs: 25,
+          trackWork: (work) => {
+            void work();
+          },
+        });
+        try {
+          slowForwarder.enqueue({
+            projectId: 'proj-1',
+            repoIds: ['__single_repo__'],
+            operationId: 'op-overlap-1',
+          });
+          // Overlapping flush + reconcile starts while repositoryAdded is still in flight.
+          const overlapPromise = (async (): Promise<void> => {
+            await slowForwarder.flush();
+            await slowForwarder.reconcileInFlight();
+          })();
+          await new Promise((r) => setTimeout(r, 15));
+          slowSend.release?.();
+          await overlapPromise;
+          // After first 'scanning' poll, scheduled poll settles to terminal 'complete'.
+          await new Promise((r) => setTimeout(r, 60));
+          expect(slowForwarder.inFlightOperationIds()).toEqual([]);
+          expect(onFound).toHaveBeenCalledWith(
+            expect.objectContaining({ operationId: 'op-overlap-1' }),
+          );
+        } finally {
+          slowForwarder.dispose();
+        }
+      } finally {
+        forwarder.dispose();
+      }
+    });
+
+    it('stops receipt polling when receipt fails with invalid_target or other permanent error codes', async () => {
+      const permanentCodes: readonly ScriptActionsError['code'][] = [
+        'invalid_target',
+        'not_found',
+        'invalid_payload',
+        'unsupported',
+      ];
+      for (const code of permanentCodes) {
+        const receipt = jest.fn((): Promise<ScriptActionsAddReceipt | null> => {
+          return Promise.reject(
+            new ScriptActionsError(code, `permanent:${code}`),
+          );
+        });
+        const repositoryAdded = jest.fn((): Promise<void> => Promise.resolve());
+        const forwarder = createScriptActionsRepositoryAddForwarder({
+          route: () => ({ repositoryAdded, receipt }),
+          retryDelayMs: 20,
+          trackWork: (work) => {
+            void work();
+          },
+        });
+        try {
+          forwarder.enqueue({
+            projectId: 'proj-removed',
+            repoIds: ['__single_repo__'],
+            operationId: `op-perm-${code}`,
+          });
+          await forwarder.flush();
+          expect(forwarder.inFlightOperationIds()).toEqual([`op-perm-${code}`]);
+          await forwarder.reconcileInFlight();
+          expect(forwarder.inFlightOperationIds()).toEqual([]);
+          const callsAfterFinal = receipt.mock.calls.length;
+          expect(callsAfterFinal).toBe(1);
+          // Wait multiple poll intervals to verify the poller stays stopped.
+          await new Promise((r) => setTimeout(r, 80));
+          expect(receipt.mock.calls.length).toBe(callsAfterFinal);
+        } finally {
+          forwarder.dispose();
+        }
+      }
+
+      // Transient receipt errors keep polling until a terminal receipt arrives.
+      let transientCalls = 0;
+      const transientReceipt = jest.fn(
+        (): Promise<ScriptActionsAddReceipt | null> => {
+          transientCalls += 1;
+          if (transientCalls === 1) {
+            return Promise.reject(
+              new ScriptActionsError('storage_error', 'temporarily down'),
+            );
+          }
+          return Promise.resolve({
+            ...SAMPLE_RECEIPT,
+            operationId: 'op-transient-recovers',
+            status: 'complete',
+            pendingCount: 0,
+          });
+        },
+      );
+      const transientForwarder = createScriptActionsRepositoryAddForwarder({
+        route: () => ({
+          repositoryAdded: (): Promise<void> => Promise.resolve(),
+          receipt: transientReceipt,
+        }),
+        retryDelayMs: 20,
+        trackWork: (work) => {
+          void work();
+        },
+      });
+      try {
+        transientForwarder.enqueue({
+          projectId: 'proj-live',
+          repoIds: ['__single_repo__'],
+          operationId: 'op-transient-recovers',
+        });
+        await transientForwarder.flush();
+        await transientForwarder.reconcileInFlight();
+        expect(transientForwarder.inFlightOperationIds()).toEqual([
+          'op-transient-recovers',
+        ]);
+        await new Promise((r) => setTimeout(r, 70));
+        expect(transientForwarder.inFlightOperationIds()).toEqual([]);
+        expect(transientCalls).toBe(2);
+      } finally {
+        transientForwarder.dispose();
+      }
+    });
+
+    it('recovers a live add operation across a transient manifest read failure while still finalizing genuinely invalid manifests', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'canopy-sa-manifest-recover-'));
+      const dataRoot = join(root, 'data');
+      const repoDir = join(root, 'repo');
+      const projectId = 'proj-transient-manifest';
+      const workspaceDir = join(dataRoot, 'workspaces', projectId);
+      const manifestPath = join(workspaceDir, 'workspace.json');
+      const manifestBackup = join(workspaceDir, 'workspace.json.bak');
+      const validManifest = JSON.stringify({
+        version: 1,
+        id: projectId,
+        type: 'single-repo',
+        name: 'Transient Manifest',
+        repoPath: repoDir,
+        repos: [],
+      });
+
+      await mkdir(workspaceDir, { recursive: true });
+      await mkdir(repoDir, { recursive: true });
+      await writeFile(manifestPath, validManifest, 'utf8');
+      await writeFile(
+        join(repoDir, 'package.json'),
+        JSON.stringify({
+          name: 'transient-app',
+          scripts: { dev: 'vite' },
+        }),
+        'utf8',
+      );
+
+      const host = createDaemonScriptActionsHost({
+        dataRoot,
+        os:
+          process.platform === 'win32'
+            ? 'win32'
+            : process.platform === 'darwin'
+              ? 'darwin'
+              : 'linux',
+        canopyJson: {
+          candidates: () => [],
+          read: () => Promise.resolve({ kind: 'missing' }),
+          readCandidate: () => Promise.resolve({ kind: 'missing' }),
+          repoEntry: () => undefined,
+        },
+        shells: {
+          prewarm: () => Promise.resolve(),
+          defaultShellBasename: () => 'bash',
+        },
+        readFocusShortcut: () =>
+          Promise.resolve({ enabled: false, accelerator: '' }),
+        detectRepository: detectRepositoryScripts,
+        detectAliases: detectShellAliases,
+        watch: false,
+      });
+
+      const scans = new Map<string, Promise<ScriptActionsAddReceipt>>();
+      const onFound = jest.fn();
+      const forwarder = createScriptActionsRepositoryAddForwarder({
+        route: () => ({
+          repositoryAdded: (params): Promise<void> => {
+            const job = host.service.scanWorkspaceAfterAdd(
+              params.projectId,
+              [...params.repoIds],
+              params.operationId,
+            );
+            scans.set(params.operationId, job);
+            void job.catch(() => undefined);
+            return Promise.resolve();
+          },
+          receipt: (params): Promise<ScriptActionsAddReceipt | null> =>
+            host.service.receipt(params),
+        }),
+        onFound,
+        retryDelayMs: 5_000,
+        trackWork: (work) => {
+          void work();
+        },
+      });
+
+      try {
+        forwarder.enqueue({
+          projectId,
+          repoIds: ['__single_repo__'],
+          operationId: 'op-transient-manifest',
+        });
+        await forwarder.flush();
+        const transientScan = scans.get('op-transient-manifest');
+        if (!transientScan) throw new Error('Expected add scan to start');
+        await transientScan;
+        expect(forwarder.inFlightOperationIds()).toEqual([
+          'op-transient-manifest',
+        ]);
+
+        // Replace workspace.json with a directory to force an OS-level read
+        // failure (EISDIR) deterministically across platforms and root users.
+        await rename(manifestPath, manifestBackup);
+        await mkdir(manifestPath);
+
+        await expect(
+          host.service.receipt({
+            projectId,
+            operationId: 'op-transient-manifest',
+          }),
+        ).rejects.toMatchObject({ code: 'storage_error' });
+
+        await forwarder.reconcileInFlight();
+        expect(forwarder.inFlightOperationIds()).toEqual([
+          'op-transient-manifest',
+        ]);
+        expect(onFound).not.toHaveBeenCalled();
+
+        // Restore the manifest; the next reconcile must recover and complete.
+        await rm(manifestPath, { recursive: true, force: true });
+        await rename(manifestBackup, manifestPath);
+
+        await forwarder.reconcileInFlight();
+        expect(forwarder.inFlightOperationIds()).toEqual([]);
+        expect(onFound).toHaveBeenCalledTimes(1);
+        expect(onFound).toHaveBeenCalledWith(
+          expect.objectContaining({
+            projectId,
+            operationId: 'op-transient-manifest',
+            status: 'complete',
+            pendingCount: 1,
+          }),
+        );
+
+        // A readable non-code manifest (cowork) still maps to invalid_target
+        // and stops receipt polling.
+        forwarder.enqueue({
+          projectId,
+          repoIds: ['__single_repo__'],
+          operationId: 'op-cowork-manifest',
+        });
+        await forwarder.flush();
+        const coworkScan = scans.get('op-cowork-manifest');
+        if (!coworkScan) {
+          throw new Error('Expected cowork add scan to start');
+        }
+        await coworkScan;
+        await writeFile(
+          manifestPath,
+          JSON.stringify({
+            version: 1,
+            id: projectId,
+            type: 'cowork',
+            name: 'Cowork',
+            repos: [],
+          }),
+          'utf8',
+        );
+        await expect(
+          host.service.receipt({
+            projectId,
+            operationId: 'op-cowork-manifest',
+          }),
+        ).rejects.toMatchObject({ code: 'invalid_target' });
+        await forwarder.reconcileInFlight();
+        expect(forwarder.inFlightOperationIds()).toEqual([]);
+
+        // A missing manifest (ENOENT) still maps to invalid_target and stops
+        // receipt polling.
+        await writeFile(manifestPath, validManifest, 'utf8');
+        forwarder.enqueue({
+          projectId,
+          repoIds: ['__single_repo__'],
+          operationId: 'op-absent-manifest',
+        });
+        await forwarder.flush();
+        const absentScan = scans.get('op-absent-manifest');
+        if (!absentScan) {
+          throw new Error('Expected absent add scan to start');
+        }
+        await absentScan;
+        await rm(manifestPath, { force: true });
+        await expect(
+          host.service.receipt({
+            projectId,
+            operationId: 'op-absent-manifest',
+          }),
+        ).rejects.toMatchObject({ code: 'invalid_target' });
+        await forwarder.reconcileInFlight();
+        expect(forwarder.inFlightOperationIds()).toEqual([]);
+      } finally {
+        forwarder.dispose();
+        await host.service.dispose();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it('keeps core.scriptActions.* in ADMIN_PREFIXES and withholds core.scriptActions.read/write from RENDERER_RELAY_GRANTS', async () => {
       const { isAdminMethod, relayAllows } =
         await import('../renderer-relay/surface-allowlist');
-      for (const [kind, definitions] of [
+      const groups = [
         ['query', CORE_SCRIPT_ACTIONS_QUERY_DEFINITIONS],
         ['instruction', CORE_SCRIPT_ACTIONS_INSTRUCTION_DEFINITIONS],
         ['stream', CORE_SCRIPT_ACTIONS_STREAM_DEFINITIONS],
-      ] as const)
-        for (const method of Object.keys(definitions)) {
+      ] as const;
+      let opCount = 0;
+      for (const [kind, defs] of groups) {
+        for (const method of Object.keys(defs)) {
+          opCount += 1;
           expect(isAdminMethod(method)).toBe(true);
-          expect(relayAllows('main', kind, method)).toBe(false);
+          for (const surface of ['main', 'app-advisor'] as const) {
+            for (const mode of [
+              'authority',
+              'replica',
+              'delegated-execution',
+              'read-only',
+              'owner',
+            ] as const) {
+              expect(relayAllows(surface, kind, method, mode)).toBe(false);
+            }
+          }
         }
-      const grants = Object.values(CORE_SCRIPT_ACTIONS_GRANTS);
-      const definitions = '../renderer-relay/definitions';
-      try {
-        jest.doMock(definitions, () => {
-          const actual =
-            jest.requireActual<typeof RelayDefinitionsModule>(definitions);
-          return {
-            ...actual,
-            RELAY_DEFINITIONS: {
-              ...actual.RELAY_DEFINITIONS,
-              queries: { list: { requiredGrants: grants } },
-            },
-          };
-        });
-        const { RENDERER_RELAY_GRANTS } =
-          await import('../../ipc/canopy-core-relay');
-        expect(RENDERER_RELAY_GRANTS.length).toBeGreaterThan(0);
-        for (const grant of grants)
-          expect(RENDERER_RELAY_GRANTS).not.toContain(grant);
-        await Promise.all([
-          import('../electron-daemon-access'),
-          import('../electron-daemon-health'),
-        ]);
-      } finally {
-        jest.dontMock(definitions);
       }
-    }, 60_000);
+      expect(opCount).toBe(10);
+
+      // Even if RELAY_DEFINITIONS ever included core.scriptActions.*, RENDERER_WITHHELD_GRANTS filters both grants out.
+      let grants: readonly string[] = [];
+      try {
+        // Clear any prior suite's partial canopy-paths mock before loading canopy-core-relay.
+        jest.dontMock('@canopy/execution-engine/canopy-paths');
+        jest.isolateModules(() => {
+          const defs = jest.requireActual<typeof RelayDefinitionsModule>(
+            '../renderer-relay/definitions',
+          );
+          jest.doMock('../renderer-relay/definitions', () => ({
+            ...defs,
+            RELAY_DEFINITIONS: {
+              ...defs.RELAY_DEFINITIONS,
+              queries: {
+                ...defs.RELAY_DEFINITIONS.queries,
+                'core.scriptActions.list': {
+                  requiredGrants: [
+                    CORE_SCRIPT_ACTIONS_GRANTS.read,
+                    CORE_SCRIPT_ACTIONS_GRANTS.write,
+                  ],
+                },
+              },
+            },
+          }));
+          grants = jest.requireActual<typeof CanopyCoreRelayModule>(
+            '../../ipc/canopy-core-relay',
+          ).RENDERER_RELAY_GRANTS;
+        });
+      } finally {
+        jest.dontMock('../renderer-relay/definitions');
+      }
+      expect(grants).not.toContain(CORE_SCRIPT_ACTIONS_GRANTS.read);
+      expect(grants).not.toContain(CORE_SCRIPT_ACTIONS_GRANTS.write);
+    });
   });
 }

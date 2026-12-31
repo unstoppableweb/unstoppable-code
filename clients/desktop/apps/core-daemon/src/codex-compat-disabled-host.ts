@@ -12,6 +12,20 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { WriteLatch } from './write-latch';
 
+/**
+ * CAN-9911 B1: `core.catalog.plugin.codexCompat.setDisabled` on the daemon,
+ * the writer of both stores it touches: it finds the plugin in its own
+ * `plugins-cache.json`, read and normalized by main's catalog reader so the
+ * reply is the row main would send, and saves `codexCompatDisabledPlugins`
+ * through the preferences document, so main's projection reads it after its
+ * own sync. The key is `<marketplaceId>/<lowercased plugin name>`, as main's
+ * `buildCodexCompatDisabledKey` reads it. Main runs it in process, declined
+ * before any write, whenever this file is not the catalog main resolves the
+ * plugin from: absent, older format, recovered from damage, or not yet
+ * refreshed, a built-in or curated row (main's live scans), a row the reply
+ * could not carry, or a closed document. Main filters the legacy Codex chat
+ * marketplace out, so its rows are not found here either.
+ */
 export function createDaemonCodexCompatDisabledHost(options: {
   readonly dataRoot: string;
   readonly preferences: Pick<PreferenceMigrationStore, 'update'>;

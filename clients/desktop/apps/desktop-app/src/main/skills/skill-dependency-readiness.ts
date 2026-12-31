@@ -16,6 +16,18 @@ import {
   type RequirementAvailability,
 } from '../pipelines/pipeline-package-service';
 
+/**
+ * Local readiness of what a shared skill says it needs, for the recipient's
+ * landing before they install it.
+ *
+ * A skill's requirements are the MCP servers and plugins its instructions
+ * name, so they are probed as exactly that: an MCP server by the name the
+ * skill uses, a plugin against the installed plugins. The pipeline probe is
+ * not reused for plugins because it maps `runtime` to an executable on PATH,
+ * which would call every plugin missing. Nothing is marked required, so an
+ * unmet requirement warns and never makes the skill read as unusable.
+ */
+
 const MAX_DEPENDENCIES = 50;
 const MAX_NAME_LENGTH = 200;
 
@@ -27,6 +39,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Validate the renderer's request. Malformed entries are dropped rather than
+ * failing the whole check, because the list comes from a share's content and
+ * one odd name should not hide the others.
+ */
 export function normalizeSkillDependencyReadinessRequest(
   value: unknown,
 ): SkillDependencyReadinessRequest {
@@ -86,6 +103,7 @@ export async function getSkillDependencyReadiness(
           return UNKNOWN_REQUIREMENT;
         }
       }
+      // The only other kind a skill dependency produces is a plugin.
       if (!plugins) return UNKNOWN_REQUIREMENT;
       return plugins.has(requirement.displayName.toLowerCase())
         ? { status: 'available', detail: 'Plugin is installed.' }

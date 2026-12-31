@@ -8,7 +8,8 @@ import {
   findClaudeCodeSessionTranscriptInProjectsDir,
   resolveClaudeCodeSessionTranscriptPath,
 } from '@canopy/execution-engine/node/claude/claude-project-paths';
-import { registerMainHostedInputHistorySuite } from '../../canopy-runtime/__tests__/main-hosted-input-history-suite';
+import * as chatClaudeConfig from '../chat-claude-config-dir';
+import { readDeliveryHistory } from '../../services/chat-input-delivery-history';
 import {
   rewriteInternalRootFileTabs,
   repairCompletedInternalRootFileTabs,
@@ -189,31 +190,22 @@ import {
 import { archiveWorktree } from '../worktree-archive';
 import type * as Workers from '../../ledger/__tests__/fixtures/tsx-worker-threads';
 import { startedWorkers } from '../../ledger/__tests__/fixtures/tsx-worker-threads';
-import type * as BundledWorker from './fixtures/bundled-w5-source-worker';
-import {
-  buildW5SourceWorker,
-  removeW5SourceWorker,
-} from './fixtures/bundled-w5-source-worker';
 jest.mock('node:worker_threads', () =>
   jest
-    .requireActual<typeof BundledWorker>('./fixtures/bundled-w5-source-worker')
-    .withBundledW5SourceWorker(
-      jest
-        .requireActual<typeof Workers>(
-          '../../ledger/__tests__/fixtures/tsx-worker-threads',
-        )
-        .createTsxWorkerThreads(),
-    ),
+    .requireActual<
+      typeof Workers
+    >('../../ledger/__tests__/fixtures/tsx-worker-threads')
+    .createTsxWorkerThreads(),
 );
 jest.setTimeout(60_000);
-beforeAll(buildW5SourceWorker);
-afterAll(removeW5SourceWorker);
 import {
   cloneInternalRoot,
   readInternalRootAbandonmentPlan,
   statIfPresent,
 } from '@canopy/desktop-shared/node/internal-root-migration/filesystem';
 
+// POSIX fixture clone only; Darwin production requires APFS clonefile.
+// Windows always uses native construction instead of this seam.
 async function portableClone(
   source: string,
   destination: string,
@@ -232,6 +224,7 @@ async function portableClone(
     if (stat.isDirectory())
       for (const name of await readdir(from))
         await times(join(from, name), join(to, name));
+    // utimes loses precision at bucket edges; preserve the manifest's millisecond.
     const mtime = (Math.floor(stat.mtimeMs) + 0.5) / 1000;
     if (stat.isSymbolicLink()) await lutimes(to, stat.atimeMs / 1000, mtime);
     else await utimes(to, stat.atimeMs / 1000, mtime);
@@ -239,6 +232,7 @@ async function portableClone(
   await times(source, destination);
 }
 
+// C's working-root.ts refuses both nested staging and the final destination.
 function assertCWorkingRoot(context: InternalRootRepairContext): void {
   expect(context.workingRoot).not.toBe(context.identity.destination);
   expect(dirname(context.workingRoot)).toBe(
@@ -246,6 +240,8 @@ function assertCWorkingRoot(context: InternalRootRepairContext): void {
   );
 }
 
+// Cold proof and repair policy are fixtures; Windows custody, construction,
+// coordination and publication use the native B2-2 host (no clone substitute).
 const windows = process.platform === 'win32';
 const fileSymlinkFixture = windows ? test.skip : test;
 const unixEndpointFixture = windows ? test.skip : test;
@@ -1527,13 +1523,6 @@ describe('cold metadata adoption policy', () => {
     expect(host.commit).not.toHaveBeenCalled();
   });
 });
-function seedAsDaemon(
-  store: ChatStorageV2,
-  source: Parameters<ChatStorageV2['migrate']>[0],
-): Promise<void> {
-  return store.migrate(source, undefined, { writerPrincipal: 'daemon' });
-}
-
 describe('offline filesystem transaction (fixture cold proof)', () => {
   let home: string;
   let temporaryHome: string;
@@ -1572,6 +1561,7 @@ describe('offline filesystem transaction (fixture cold proof)', () => {
     selected: InternalRootIdentity,
   ): ReturnType<typeof readInternalRootJournal> =>
     readInternalRootJournal(selected, host);
+  // Synthetic cold callback only; custody, process identity and the W5 writer are native.
   async function fixtureW5(
     root: string,
     entry: string,
@@ -1633,6 +1623,7 @@ describe('offline filesystem transaction (fixture cold proof)', () => {
   };
   beforeEach(async () => {
     const temporary = await realpath(tmpdir());
+    // Include the longest predecessor and the endpoint's temporary bind name.
     const endpoint = join(
       temporary,
       'ir-XXXXXX',
@@ -1688,6 +1679,7 @@ describe('offline filesystem transaction (fixture cold proof)', () => {
     await rm(temporaryHome, { recursive: true, force: true });
   });
   async function checkInstalledShape(): Promise<void> {
+    // At 262435a30d32, only isRepairPlan differs: its key set is exact.
     const raw = validateInternalRootJournal(
       JSON.parse(
         await readFile(join(identity.coordination, 'journal.json'), 'utf8'),
@@ -1734,6 +1726,7 @@ describe('offline filesystem transaction (fixture cold proof)', () => {
     return images;
   }
 
+  // Canonical and legacy state are both a core cold-migration invariant.
   test.each(
     [2, 3, 4].flatMap((format) =>
       [
@@ -1798,7 +1791,7 @@ describe('offline filesystem transaction (fixture cold proof)', () => {
         unreadMarkedManually: true,
       };
       const store = new ChatStorageV2(workspace, 'home');
-      await seedAsDaemon(store, () =>
+      await store.migrate(() =>
         Promise.resolve({
           revision: 0,
           index: { activeTabId: 'present', runtimeByChatId: {} },
@@ -1850,7 +1843,6 @@ describe('offline filesystem transaction (fixture cold proof)', () => {
       const seed = new ChatStateV2Backend(store, {
         enableFormat4: true,
         deltaJournal: {},
-        writerPrincipal: 'daemon',
       });
       if (format >= 3) await seed.promoteToDeltaJournal();
       if (format === 4) await seed.promoteToFormat4();
@@ -1912,7 +1904,6 @@ describe('offline filesystem transaction (fixture cold proof)', () => {
       const reader = new ChatStateV2Backend(current, {
         enableFormat4: true,
         deltaJournal: {},
-        writerPrincipal: 'daemon',
       });
       expect(
         (await reader.state({ chatIds: ['archived'], fullTranscript: true }))
@@ -2007,7 +1998,7 @@ describe('offline filesystem transaction (fixture cold proof)', () => {
       await source();
       for (const scopeId of ['home', 'later']) {
         const store = new ChatStorageV2(identity.source, scopeId);
-        await seedAsDaemon(store, () =>
+        await store.migrate(() =>
           Promise.resolve({
             revision: 0,
             index: { activeTabId: 'file', runtimeByChatId: {} },
@@ -2411,7 +2402,7 @@ describe('offline filesystem transaction (fixture cold proof)', () => {
         filePath: join(identity.source, 'missing.txt'),
       };
       const store = new ChatStorageV2(identity.source, 'home');
-      await seedAsDaemon(store, () =>
+      await store.migrate(() =>
         Promise.resolve({
           revision: 0,
           index: { activeTabId: tab.id, runtimeByChatId: {} },
@@ -2443,7 +2434,6 @@ describe('offline filesystem transaction (fixture cold proof)', () => {
       const seed = new ChatStateV2Backend(store, {
         enableFormat4: true,
         deltaJournal: {},
-        writerPrincipal: 'daemon',
       });
       await seed.promoteToDeltaJournal();
       await seed.promoteToFormat4();
@@ -2502,6 +2492,7 @@ describe('offline filesystem transaction (fixture cold proof)', () => {
   test.each(['--apply', '--repair-file-tabs'])(
     'published Node operator %s refuses absent migration state without loading Electron',
     async (mode) => {
+      // Missing state refuses before native cold proof, independent of live host apps.
       const guard = join(temporaryHome, 'reject-electron.cjs');
       const attempted = join(temporaryHome, 'electron-import-attempt');
       await writeFile(
@@ -2811,6 +2802,7 @@ jobs:
         repair: async (context): ReturnType<InternalRootRepairs['repair']> => {
           const result = await live.repair(context);
           if (legacySealed) {
+            // Preserve a fixture of the pre-CAN-6551 tree before it is sealed.
             await writeFile(
               join(context.workingRoot, 'pipeline-executions', `${id}.json`),
               raw,
@@ -2982,6 +2974,7 @@ jobs:
         ).resolves.toEqual({ inspected: 1, updated: 0 });
         expect(await readFile(destinationFile)).toEqual(bytes);
         expect((await lstat(destinationFile)).mtimeMs).toBe(before.mtimeMs);
+        // Finished installations recover in place without rebuild or deletes.
         await writeFile(destinationFile, raw);
         await expect(
           repairCompletedInternalRootPipelineRecords({
@@ -3038,6 +3031,7 @@ jobs:
         if (!log) throw new Error('Resumed step did not write a log');
         expect(await readFile(log, 'utf8')).toContain(mapped(cwd));
         expect(await readFile(file, 'utf8')).toBe(raw);
+        // A genuinely foreign log is not made acceptable by migration.
         record(record(projectedResult.steps).gather).log_file = join(
           home,
           'foreign.log',
@@ -3121,6 +3115,7 @@ jobs:
         entry,
       );
       const copied = await lstat(destination);
+      // Linux tolerates device-only drift only with a real birth time on the fixture's filesystem.
       const accepted =
         change === 'device' &&
         (process.platform === 'darwin' ||
@@ -3238,6 +3233,7 @@ jobs:
     ];
     try {
       expect(await areOwnedPathsUnreplaced(record)).toBe(unreplaced);
+      // Completed deletions cannot be superseded, even with deferred cleanup.
       expect(
         await isAdmittedByUserProjectDeletion({
           ...record,
@@ -3583,6 +3579,7 @@ jobs:
           nativeColdHost: { kind: 'repository', root: home },
           executableBrands: [canopy],
         });
+        // Exercise native admission, not the host-dependent Linux copy preflight.
         nativeWorker.inventory = (): ReturnType<
           InternalRootMigrationWorker['inventory']
         > => Promise.resolve(inventory);
@@ -3590,6 +3587,7 @@ jobs:
           InternalRootMigrationWorker['space']
         > => Promise.resolve({ requiredBytes: 0, availableBytes: 1 });
         if (splitScope) {
+          // Each root fits alone; only the combined scope exceeds admission.
           await expect(
             nativeWorker.proveCold(identity, priorFiles),
           ).resolves.toBeUndefined();
@@ -4064,6 +4062,7 @@ jobs:
           JSON.stringify({ version: 1, repoPath: dirname(malformed) }),
         );
       }
+      // A broken hint must not discard other discoverable external roots.
       const checkout = join(identity.source, 'valid-checkout');
       const admin = join(home, 'valid/.git/worktrees/installed');
       await mkdir(checkout);
@@ -4341,6 +4340,8 @@ jobs:
           'utf8',
         ),
       ),
+      // Relocation writes the destination list as version 2; the row keeps
+      // its name as display name and storage key.
     ).toEqual({
       version: 2,
       worktrees: [
@@ -4449,6 +4450,7 @@ jobs:
         }
       }
       if (version === 1) {
+        // v1 retained applied contents; its upgrader derives the fingerprint.
         db.prepare('UPDATE w5_commit_files SET contents = ?').run(
           await readFile(
             join(identity.source, 'workspaces/index.json'),
@@ -4797,6 +4799,7 @@ jobs:
         'fixture',
       );
       await git('worktree', 'add', '-b', 'shadow', linked);
+      // Empty directories are not tracked by Git.
       await mkdir(join(linked, 'packages/desktop-shared/src'), {
         recursive: true,
       });
@@ -4911,6 +4914,7 @@ jobs:
         context,
       ): ReturnType<InternalRootRepairs['repair']> => {
         if (!context.repairPlan) throw new Error('Missing plan');
+        // Reproduce the old runner's exact link proof, not an arbitrary interruption.
         await assertRelocationOwnedPathsSafe(
           context.repairPlan.transition,
           context.repairPlan.ownedPaths,
@@ -4927,6 +4931,7 @@ jobs:
       });
       if (!prior?.repairPlan) throw new Error('Missing frozen plan');
       expect(await statIfPresent(prior.stagingRoot)).not.toBeNull();
+      // The previous runner did not enumerate links inside checkouts, and omitted dangling targets.
       const legacyPlan = {
         ...prior.repairPlan,
         ownedPaths: [
@@ -4952,6 +4957,7 @@ jobs:
         );
         return repair(context);
       };
+      // A resumed legacy plan must still check previously uninventoried checkout links.
       await expect(run()).rejects.toThrow('repos/canopy/unsafe-link');
       expect(await statIfPresent(join(repository, 'unsafe-link'))).toBeNull();
       repairs.repair = repair;
@@ -5483,6 +5489,7 @@ jobs:
       );
       expect(startup).toThrow('unsupported');
       await writeFile(journalPath, completed);
+      // Completion binds destination, not a later retained-source observation.
       await rm(selected, { recursive: true });
       await writeFile(selected, 'unrelated replacement');
       expect(startup).not.toThrow();
@@ -5634,6 +5641,7 @@ jobs:
       if (fault === 'journal-replace-failure') {
         if (!frozen?.repairPlan) throw new Error('Missing frozen plan');
         const checkpoint = await readFile(journalPath);
+        // Make only the journal replacement fail, after the new evidence is durable.
         await rm(journalPath);
         await mkdir(journalPath);
         try {
@@ -5711,6 +5719,7 @@ jobs:
             'utf8',
           ),
         );
+        // journalSchema is unchanged from internal-478/base, including string identities.
         expect(journalSchema.parse(copied)).toMatchObject({
           state: item.record.state,
           operation: item.record.operation,
@@ -6043,6 +6052,7 @@ jobs:
       const sid = 'S-1-5-21-1-2-3-1001';
       const principal = jest.fn(() => Promise.resolve(sid));
       const getuid = jest.fn(() => undefined);
+      // Exercise SID authority on the native fixture filesystem, not native Windows custody.
       const authorityObservation = jest
         .spyOn(authorityHost, 'hostLocalAuthorityObservation')
         .mockImplementation((windowsPrincipal) => ({
@@ -6259,6 +6269,11 @@ jobs:
       identity = internalRootIdentity(home, brand);
       await source();
       const before = await worker.inventory(identity);
+      // The operator script loads the repository cache's addon (resolved from
+      // its own location, not the working directory). Other suites in the same
+      // Jest shard build that cache on demand with an atomic rename and never
+      // remove it, so the addon can appear while a command runs. Only assert on
+      // a run whose addon presence was the same before and after it.
       const addon = resolve(
         '.cache/native-owned-child',
         `${process.platform}-${process.arch}`,
@@ -6300,8 +6315,12 @@ jobs:
         let missingAddon = addonMissing();
         let execution = inventory();
         if (missingAddon) {
+          // Settle the run before checking whether the addon appeared during it.
           await execution.catch(() => undefined);
           if (!addonMissing()) {
+            // Ambiguous run: the addon is present from now on, so repeat it.
+            // A discarded success wrote only what the repeat writes again (the
+            // coordination root and its advisory report), so it changes nothing.
             missingAddon = false;
             execution = inventory();
           }
@@ -6315,6 +6334,7 @@ jobs:
             },
             (error: unknown) => error,
           );
+          // Node's process errors can come from outside Jest's Error realm.
           if (
             typeof error !== 'object' ||
             error === null ||
@@ -6429,6 +6449,7 @@ jobs:
         ).sort(),
       );
     },
+    // Up to five operator launches when an ambiguous run is repeated.
     180_000,
   );
 
@@ -6716,6 +6737,8 @@ jobs:
       const secureInode = (
         await lstat(join(identity.historicalSecure, 'vault', 'vault.sqlite'))
       ).ino;
+      // Ordinary diagnosis retains its full artifact census; only internal-root
+      // settlement scopes admission to W5's documents and log/journal evidence.
       const diagnosis = await diagnoseW5State(identity.source);
       expect(diagnosis.files).toEqual(
         expect.arrayContaining(
@@ -6797,6 +6820,8 @@ jobs:
           join(identity.historicalSecure, 'vault', 'vault.sqlite'),
         ),
       ).toEqual(opaque);
+      // Restart discards partial staging and reapplies frozen C evidence, without
+      // capturing changed Git backlinks or repeating source W5 settlement.
       worker = newWorker();
       repairs = createInternalRootRelocationRepairs({
         ...nativeRepairOptions(),
@@ -6869,6 +6894,7 @@ jobs:
             identity: { brandId: brand.id, build },
           }),
         ).toThrow('--apply');
+      // The retained source is no longer authoritative, even before secure resume.
       await writeFile(
         join(identity.source, 'preferences.json'),
         'recreated old installation',
@@ -6887,6 +6913,7 @@ jobs:
         code: 'ENOENT',
       });
       worker = newWorker();
+      // A new adapter instance must reopen the plan from B's journal, not memory.
       repairs = createInternalRootRelocationRepairs({
         ...nativeRepairOptions(),
         durability: desktopW5Durability,
@@ -7123,6 +7150,7 @@ jobs:
           repairs,
         ),
       ).rejects.toMatchObject({ reason: 'source-changed' });
+      // Completion stays authoritative if the predecessor is deleted/recreated.
       await rm(identity.source, { recursive: true });
       await mkdir(identity.source, { mode: 0o700 });
       await writeFile(join(identity.source, 'foreign'), 'new installation');
@@ -7165,7 +7193,7 @@ jobs:
         inventory: { files: 2 },
         coldProof: { kind: 'ready' },
       });
-      expect(await readdir(home)).toHaveLength(2);
+      expect(await readdir(home)).toHaveLength(2); // Inventory creates neither lock nor journal.
       const result = await run();
       expect(result.kind).toBe('complete');
       expect(await readFile(readonly)).toEqual(opaque);
@@ -7232,6 +7260,7 @@ jobs:
           repairs,
         ),
       ).rejects.toMatchObject({ reason: 'recovery-required' });
+      // Explicit operator recovery removes secure state from the rebuild candidate.
       await rename(
         join(identity.destination, 'secure-storage'),
         identity.historicalSecure,
@@ -7578,10 +7607,12 @@ jobs:
       });
       expect(await statIfPresent(identity.coordination)).toBeNull();
       expect(await readFile(index, 'utf8')).toBe(before);
+      // Test-only qualified paths, NOT the general CAN-5785 repair implementation.
       repairs = {
         prepare: async (
           context,
         ): ReturnType<InternalRootRepairs['prepare']> => {
+          // C observes an absent destination and inventories Git from the old root.
           if (await statIfPresent(identity.destination))
             return { kind: 'refused', recovery: 'existing destination' };
           const paths = [managed, linked, external, externalLinked];
@@ -7589,6 +7620,8 @@ jobs:
             const records = (
               await git(checkout, 'worktree', 'list', '--porcelain', '-z')
             ).split('\0\0');
+            // C git.ts observe() requires this exact checkout before its
+            // complete-common-repository membership check can run.
             const entry = records
               .map((record) => record.split('\0'))
               .find((fields) =>
@@ -7664,6 +7697,8 @@ jobs:
               expect(copiedAttributes).toBe(sourceAttributes);
             }
           }
+          // Git's hidden .git cannot be opened with CREATE_ALWAYS on Windows.
+          // Exercise the real attribute-preserving repair, not a writeFile model.
           await repairRelocationGit(transition, plan, context.workingRoot);
           await writeFile(
             join(context.workingRoot, 'account-proxy-local', 'config.yaml'),
@@ -7752,6 +7787,7 @@ jobs:
       const externalHead = await readFile(externalHeadPath);
       worker.publish = async (journal): Promise<void> => {
         await publish(journal);
+        // An external checkout can drift without changing B's root/backlink seal.
         await writeFile(
           externalHeadPath,
           'ref: refs/heads/external-development\n',
@@ -7824,6 +7860,7 @@ jobs:
       const temporarilyHidden = `${identity.destination}.fixture-probe`;
       await rename(identity.destination, temporarilyHidden);
       try {
+        // Removing only the destination does not repair old-root Git inventory.
         await expect(
           repairs.prepare(preparationContext),
         ).resolves.toMatchObject({
@@ -8404,6 +8441,7 @@ jobs:
         ).rejects.toThrow('interrupted restart');
         worker.preserveUnpublished = preserve;
       }
+      // Match CLI selection after a fresh invocation with neither abandonment flag.
       const plan = await readInternalRootAbandonmentPlan(
         identity,
         await worker.readJournal(identity),
@@ -8464,6 +8502,7 @@ jobs:
       ).toThrow('already frozen');
       await rename(join(checkout, '.git'), join(home, 'broken-git'));
       execFileSync('git', ['init', '-q', checkout]);
+      // Report refresh is advisory; new construction must still reject a healed checkout.
       const cleanupEntries: unknown = expect.arrayContaining([
         expect.objectContaining({ path: checkout, copy: 'old-root' }),
       ]);
@@ -8907,6 +8946,7 @@ jobs:
         try {
           await recover(journal);
         } finally {
+          // Still prepared and coordinated: only the recovery callback has ended.
           expect((await worker.readJournal(identity))?.phase).toBe('prepared');
           const qualification = qualifications[0];
           expect(qualification).toBeDefined();
@@ -9050,6 +9090,7 @@ jobs:
   test('rebuild refuses to discard a substituted destination', async () => {
     await source();
     await run();
+    // Keep the old inode alive to avoid filesystem inode reuse in this test.
     await rename(identity.destination, join(home, 'quarantined'));
     await createPrivateMigrationDirectory(identity.destination, host);
     await writeFile(join(identity.destination, 'independent'), 'keep');
@@ -9121,6 +9162,7 @@ jobs:
       inventory,
       publication,
       inspections,
+      // This fixture has only its root and preferences.json in each tree.
       walks: () =>
         inspections.mock.calls.filter(
           ([detail]) => detail === 'inspected manifest entry',
@@ -9506,6 +9548,7 @@ jobs:
       );
       expect(qualify).toHaveBeenCalledTimes(1);
       worker.saveJournal = save;
+      // A durable root completion still has pending secure work; resume it.
       await expect(run()).resolves.toMatchObject({
         kind: 'complete',
         journal: { secureRelocation: 'complete' },
@@ -9663,6 +9706,8 @@ jobs:
     ).toBe('{"theme":"dark"}');
   });
 
+  // Windows file symlinks require developer mode/SeCreateSymbolicLinkPrivilege;
+  // directory reparse refusal executes below using an unprivileged junction.
   fileSymlinkFixture.each(['', '-wal', '-shm', '-journal'])(
     'POSIX file-symlink W5 sidecar %s refuses before worker admission (Windows needs symlink privilege)',
     async (suffix) => {
@@ -9802,6 +9847,8 @@ jobs:
       failure: typedFailure,
       detail: typedFailure.recovery,
     },
+    // CAN-10363: hold checks take no snapshot, so the next proof after the
+    // cohort fence is the reopen snapshot, and its refusal surfaces unchanged.
     {
       timing: 'reopen',
       failure: typedFailure,
@@ -9868,6 +9915,8 @@ jobs:
       const claimPath = join(identity.source, 'runtime/startup-claim.json');
       let observed: { record: boolean; claim: boolean } | undefined;
       let recordPresentCalls = 0;
+      // Where the refused proof ran: a hold check runs before maintenance
+      // diagnosis, the reopen snapshot after it and before the writer starts.
       const workersBefore = startedWorkers.length;
       let diagnosesFinished = 0;
       let diagnosesAtFence: number | undefined;
@@ -9892,6 +9941,8 @@ jobs:
                 if (record) recordPresentCalls++;
                 if (recordPresentCalls === 1)
                   diagnosesAtFence ??= diagnosesFinished;
+                // The cohort fence takes the first proof once the record exists;
+                // the reopen snapshot takes the second.
                 if (
                   timing === 'before-claim' ||
                   (record &&
@@ -9956,6 +10007,7 @@ jobs:
       });
       if (timing === 'reopen') {
         expect(recordPresentCalls).toBe(2);
+        // CAN-10363: a hold-check snapshot would be refused before diagnosis.
         expect(refusedAt).toEqual({ diagnoses: 1, writerStarted: false });
       }
       expect(await statIfPresent(identity.destination)).toBeNull();
@@ -10879,6 +10931,8 @@ jobs:
         })),
       );
       const report = await reportInternalRootCleanup(identity, false, host);
+      // Duplicate worktree IDs make the whole list unreadable on this branch,
+      // so the workspace is skipped and every sidecar, `gone` included, is kept.
       expect(report.entries).toEqual([]);
       expect(report.reclaimableBytes).toBe(0);
       expect(report.warnings.join('\n')).toContain(
@@ -11057,6 +11111,7 @@ jobs:
       if (previousBytes)
         expect(await readFile(reportPath)).toEqual(previousBytes);
       expect(await worker.readJournal(identity)).toBeNull();
+      // The migration is still required, but its coordination directory is valid.
       expect(startup).toThrow('required');
       await expect(
         migrateInternalRoot(
@@ -11241,6 +11296,7 @@ jobs:
         if (choice === 'inventory') expect(startup).toThrow('required');
         else expect(startup).not.toThrow();
       }
+      // Readers never remove advisory staging or mistake it for completion.
       expect(await readFile(staged[0], 'utf8')).toBe('');
       expect(await readFile(staged[1], 'utf8')).toBe('{"version":');
       await reportInternalRootCleanup(
@@ -11536,6 +11592,7 @@ jobs:
         );
         opaquePaths.push(sidecar);
       }
+      // Daniil's unindexed "hey" also has a valid, untracked manifest.
       const heyManifest = 'workspaces/hey/workspace.json';
       await writeFile(
         join(identity.source, heyManifest),
@@ -11644,6 +11701,7 @@ jobs:
         join(identity.destination, 'workspaces', 'fixture', filename),
         'utf8',
       );
+      // Relocation writes the destination list as version 2.
       if (filename === 'worktrees.json')
         expect(JSON.parse(copied)).toEqual({
           version: 2,
@@ -11668,6 +11726,8 @@ jobs:
           readOnly: true,
         });
         try {
+          // The destination log also records relocation's own list write, so
+          // find the adoption by the adopted file's path.
           expect(
             db
               .prepare(
@@ -12051,6 +12111,7 @@ jobs:
       const keepCreatedAt = item.record.createdAt;
       if (keepCreatedAt === undefined)
         throw new Error('Fixture journal has no creation time');
+      // Relocation writes the destination list as version 2.
       expect(copiedList).toEqual({
         version: 2,
         worktrees: [
@@ -12238,7 +12299,9 @@ jobs:
         await recoverArchivedGitTeardownsForWorkspace('fixture');
         await reconcileArchivedGitRefsForWorkspace('fixture');
         expect(await git('rev-parse', protectedRef)).toBe(snapshotOid);
-        expect(await git('rev-parse', snapshotRef)).toBe(snapshotOid);
+        await expect(
+          git('show-ref', '--verify', snapshotRef),
+        ).rejects.toThrow();
       } finally {
         if (previousRoot === undefined) delete process.env.CANOPY_DATA_DIR;
         else process.env.CANOPY_DATA_DIR = previousRoot;
@@ -12958,6 +13021,7 @@ jobs:
       state === 'prepared-inert'
     ) {
       const recover = worker.recoverW5.bind(worker);
+      // Model the old script's post-recovery filename-count refusal.
       worker.recoverW5 = async (journal): Promise<void> => {
         await recover(journal);
         throw new InternalRootMigrationRefused(
@@ -13006,6 +13070,7 @@ jobs:
         await expect(migration).rejects.toThrow(
           `worktree-archive workspace=fixture worktree=history-worktree-archive state=${state === 'active-lifecycle' ? 'active' : 'recovery-required'}`,
         );
+        // A previously prepared invocation resumes its transaction after offline repair.
         await lifecycleFixture('completed');
         repairs = createInternalRootRelocationRepairs({
           ...nativeRepairOptions(),
@@ -13171,6 +13236,7 @@ jobs:
           );
         },
       });
+      // Too long for `runtime/core.sock`: an alias under the user's temporary root.
       const endpoints = createPlatformEndpointServices(
         process.platform === 'darwin' ? 'darwin' : 'linux',
       );
@@ -13343,6 +13409,7 @@ jobs:
       repairs = {
         qualifyPublished,
         prepare: async (): ReturnType<InternalRootRepairs['prepare']> => {
+          // Models C's authority observer and old-root Git backlink inventory.
           if (await statIfPresent(identity.destination))
             return { kind: 'refused', recovery: 'existing destination' };
           for (const file of files)
@@ -13510,6 +13577,8 @@ jobs:
         { ...apply, rebuild: true },
         repairs,
       );
+      // Readonly is admitted for observation, not authorization to rewrite an
+      // external postimage whose recorded mode no longer matches.
       await expect(rebuild).rejects.toMatchObject({
         reason: 'recovery-required',
       });
@@ -14159,6 +14228,7 @@ test('targeted process proof admits unrelated jobs but refuses both brands and h
   ).toThrow('Incomplete');
 });
 
+// lsof is Darwin-only; native Windows handles are qualified by the composed matrix.
 const lsofParserFixture = windows ? test.skip : test;
 lsofParserFixture(
   'POSIX lsof parser fixture: single-pass open-file proof covers cwd, files, coordination and external Git without prefix collisions',
@@ -14243,6 +14313,7 @@ lsofParserFixture(
   },
 );
 
+// Protected or deleted macOS mappings retain their accessible ancestor aliases.
 lsofParserFixture.each(['EACCES', 'EPERM', 'ENOENT'])(
   'POSIX lsof cold proof projects %s paths through the deepest accessible ancestor',
   async (code) => {
@@ -14403,6 +14474,7 @@ test.each([
   },
 );
 
+// Native filesystem/W5/Git outcomes in CI; whole-host admission is manual evidence.
 defineComposedMigrationCases({ wholeHost: false });
 
 test('orphaned crash reporter refusal names the reporter and exact manual stop command', () => {
@@ -14471,8 +14543,6 @@ describe('Claude transcript recovery options', () => {
     });
   });
 });
-
-registerMainHostedInputHistorySuite();
 
 describe('offline Claude transcript relocation', () => {
   test('delivery history follows the migrated current-slug copy while retaining the original', async () => {
@@ -15160,6 +15230,7 @@ describe('offline Claude transcript relocation', () => {
         await writeFile(join(oldProject, 'empty.jsonl'), '');
       }
       const options = { source, destination, configDirs };
+      // Both the empty originals and the non-JSON destination shadows have no cwd.
       expect(await copyInternalRootClaudeTranscripts(options)).toMatchObject({
         copied: 2,
         skippedExisting: 2,
@@ -15351,6 +15422,7 @@ describe('offline Claude transcript relocation', () => {
         );
         expect(await readdir(destination)).toEqual([]);
         expect(await readdir(join(configDir, 'projects'))).toEqual([oldSlug]);
+        // The root migration already copies this folder; the operator retargets overrides.
         await cp(configDir, relocatedConfigDir, { recursive: true });
         const recovery = {
           source,
@@ -15568,6 +15640,72 @@ describe('Claude transcript lookup authority', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  test.each([undefined, 'claude-code', 'auto'] as const)(
+    'delivery reconciliation reads the chat config folder for %s chats',
+    async (interfaceMode) => {
+      const root = await mkdtemp(join(tmpdir(), 'claude-chat-config-'));
+      const originalConfig = process.env.CLAUDE_CONFIG_DIR;
+      const resolver = jest.spyOn(chatClaudeConfig, 'chatClaudeConfigDir');
+      try {
+        const cwd = join(root, 'cwd');
+        const configDir = join(root, 'chat-config ');
+        process.env.CLAUDE_CONFIG_DIR = join(root, 'default-config');
+        const [slug] = await claudeProjectDirCandidates(cwd);
+        if (!slug) throw new Error('Missing cwd slug');
+        const project = join(configDir, 'projects', slug);
+        const defaultProject = join(
+          process.env.CLAUDE_CONFIG_DIR,
+          'projects',
+          slug,
+        );
+        await mkdir(project, { recursive: true });
+        await mkdir(defaultProject, { recursive: true });
+        await writeFile(join(project, 'session.jsonl'), body('attempt'));
+        await writeFile(
+          join(defaultProject, 'session.jsonl'),
+          body('default-only'),
+        );
+        const tab: PersistedChatTab = {
+          id: 'chat',
+          title: 'Chat',
+          messages: [],
+          createdAt: '',
+          interfaceMode,
+        };
+        resolver.mockResolvedValue(configDir);
+        const serviceQuery = {
+          ...query,
+          cwd,
+          provider: 'claude' as const,
+          target: { sessionId: 'session' },
+          projectId: 'workspace',
+          worktreeId: 'worktree',
+          tab,
+        };
+        expect(await readDeliveryHistory(serviceQuery)).toBe('found');
+        expect(
+          await readDeliveryHistory({
+            ...serviceQuery,
+            attemptId: 'default-only',
+          }),
+        ).toBe('not-found');
+        expect(resolver).toHaveBeenCalledWith(
+          expect.objectContaining({
+            projectId: 'workspace',
+            worktreeId: 'worktree',
+            cwd,
+            tab,
+          }),
+        );
+      } finally {
+        resolver.mockRestore();
+        if (originalConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = originalConfig;
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   test('fallback history stays conservative without a current copy', async () => {
     const root = await mkdtemp(join(tmpdir(), 'claude-fallback-'));

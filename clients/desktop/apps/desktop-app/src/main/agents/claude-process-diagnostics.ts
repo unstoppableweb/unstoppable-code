@@ -16,6 +16,7 @@ function chatIds(sessionKey: string): typeof NO_CHAT_IDS {
   try {
     return parseChatSessionKey(sessionKey);
   } catch {
+    // A malformed key must not drop the record: the PID still names the CLI.
     return NO_CHAT_IDS;
   }
 }
@@ -57,6 +58,7 @@ function recordSessionScoped(
   });
 }
 
+/** Records a chat's or delegated run's hosted CLI lifecycle. */
 export function recordHostedClaudeProcessDiagnostic(
   context: HostedClaudeProcessContext,
   diagnostic: HostedClaudeProcessDiagnostic,
@@ -64,6 +66,11 @@ export function recordHostedClaudeProcessDiagnostic(
   recordSessionScoped(context, diagnostic, 'owner_unregistered');
 }
 
+/**
+ * Records a CLI the startup sweep reaped from a previous run: a session
+ * diagnostic when the file named its chat, otherwise a global app diagnostic
+ * that carries only the PID and uptime.
+ */
 export function recordReapedClaudeProcessDiagnostic(
   record: HostedClaudeProcessRecord,
 ): void {

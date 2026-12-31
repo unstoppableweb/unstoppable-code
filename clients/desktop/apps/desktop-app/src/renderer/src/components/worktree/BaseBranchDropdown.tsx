@@ -47,6 +47,7 @@ export function BaseBranchDropdown({
     if (disabled) setOpen(false);
   }, [disabled]);
 
+  // Load branches when opened
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
@@ -78,6 +79,7 @@ export function BaseBranchDropdown({
     [branches, currentValue],
   );
 
+  // Preserve current value even if it doesn't appear in the fetched list
   const displayValue = currentValue ?? 'none';
 
   const handleSelect = useCallback(

@@ -5,9 +5,14 @@ import { GitActionProgressTooltip } from '../github/GitActionProgressTooltip';
 interface WorktreePrProgressIndicatorProps {
   readonly projectId: string;
   readonly worktreeId: string;
+  /** The row's automation id, suffixed for a pinned copy by the caller. */
   readonly testId: string;
 }
 
+/**
+ * The single right-rail loader a worktree row shows while its PR is being
+ * created; hover keeps the rich progress detail. Shared by both rails.
+ */
 export function WorktreePrCreatingIndicator({
   projectId,
   worktreeId,
@@ -18,6 +23,9 @@ export function WorktreePrCreatingIndicator({
       projectId={projectId}
       worktreeId={worktreeId}
       action={{ type: 'create-pr' }}
+      // Derived from the SAME (already-suffixed) `testId` the badge itself
+      // carries, not a bare literal — a pinned copy's tooltip must not share
+      // the in-flow row's id (CAN-3127-style collision).
       dataTestId={`${testId}-tooltip`}
     >
       <span
@@ -33,6 +41,7 @@ export function WorktreePrCreatingIndicator({
   );
 }
 
+/** The same loader while the user's Merge click is being processed. */
 export function WorktreePrMergingIndicator({
   projectId,
   worktreeId,
@@ -43,6 +52,7 @@ export function WorktreePrMergingIndicator({
       projectId={projectId}
       worktreeId={worktreeId}
       action={{ type: 'merge-pr' }}
+      // See `WorktreePrCreatingIndicator` above.
       dataTestId={`${testId}-tooltip`}
     >
       <span

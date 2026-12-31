@@ -1,7 +1,11 @@
 import { ControlButton } from '@canopy/ui-shared/components';
 import { useLayoutEffect, useRef, useState, type JSX } from 'react';
 import { Popover, Tooltip } from '@canopy/ui-shared';
-import { ChipSimpleIcon } from '@canopy/ui-shared/icons/AppIcons';
+import {
+  ChipSimpleIcon,
+  ResourceMonitorIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
+import { OPERATIONAL_STATUS_COLORS } from '@canopy/ui-shared/lib';
 import { useResourceMonitorStore } from '@/stores/resourceMonitorStore';
 import { ResourceDiagnosticsPopover } from './ResourceDiagnosticsPopover';
 import {
@@ -9,13 +13,31 @@ import {
   type CompactResourceLayout,
 } from './compact-resource-layout';
 import { formatCpuPercent } from './format';
+import {
+  APP_STATUS_ICON_CLASSNAME,
+  APP_STATUS_LABEL_CLASSNAME,
+  SIDEBAR_FOOTER_ICON_CLASSNAME,
+} from '../sidebar/sidebar-styles';
 import { TITLEBAR_CORNER_TRAILING_PX } from '../sidebar-layout';
 
 export interface ResourceDiagnosticsPillProps {
+  collapsed: boolean;
+  /** True once the resource monitor store has received its first snapshot. */
   ready: boolean;
+  statusBar?: boolean;
+  compactLabel?: boolean;
 }
 
 type Tone = 'ok' | 'warning' | 'critical' | 'loading' | 'error';
+
+/** The diagnostics glyph's ink for each tone. */
+const TONE_GLYPH_CLASS_NAMES: Readonly<Record<Tone, string>> = {
+  ok: OPERATIONAL_STATUS_COLORS.success.foreground,
+  warning: 'fg-warning',
+  critical: OPERATIONAL_STATUS_COLORS.failed.foreground,
+  error: OPERATIONAL_STATUS_COLORS.failed.foreground,
+  loading: 'fg-quaternary',
+};
 
 function formatMemoryGigabytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0.0 GB';
@@ -23,24 +45,33 @@ function formatMemoryGigabytes(bytes: number): string {
 }
 
 export function ResourceDiagnosticsControl({
+  collapsed,
   ready,
+  statusBar = false,
+  compactLabel = false,
 }: ResourceDiagnosticsPillProps): JSX.Element {
   const snapshot = useResourceMonitorStore((s) => s.snapshot);
   const error = useResourceMonitorStore((s) => s.error);
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  // The trigger: measured for the compact layout, and where focus returns
+  // when the panel closes (the anchor is the wrapper, which takes no focus).
   const buttonRef = useRef<HTMLButtonElement | null>(null);
-  const iconRef = useRef<HTMLSpanElement | null>(null);
-  const cpuSegmentRef = useRef<HTMLSpanElement | null>(null);
-  const memoryRef = useRef<HTMLSpanElement | null>(null);
-  const measureRef = useRef<(() => void) | null>(null);
+  const compactIconRef = useRef<HTMLSpanElement | null>(null);
+  const compactTextRef = useRef<HTMLSpanElement | null>(null);
+  const compactCpuSegmentRef = useRef<HTMLSpanElement | null>(null);
+  const compactMemoryRef = useRef<HTMLSpanElement | null>(null);
+  const compactMeasureRef = useRef<(() => void) | null>(null);
+  // Opening focuses the panel itself, not its first control: the settings
+  // button's tooltip would otherwise open over the readings on every open.
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const [layout, setLayout] = useState<CompactResourceLayout>('icon');
+  const [compactLayout, setCompactLayout] =
+    useState<CompactResourceLayout>('icon');
 
   const isLoading = !ready;
-  const cpuText =
+  const compactCpu =
     snapshot === null ? null : `${formatCpuPercent(snapshot.cpuPercent)}%`;
-  const memoryText =
+  const compactMemory =
     snapshot === null ? null : formatMemoryGigabytes(snapshot.memoryRssBytes);
 
   let tone: Tone;
@@ -56,6 +87,8 @@ export function ResourceDiagnosticsControl({
     primaryText = 'Resource metrics unavailable';
     title = 'Resource metrics unavailable';
   } else if (error !== null) {
+    // We have a snapshot but the latest sample failed; show the error tone
+    // while still surfacing the prior CPU/memory readings to the user.
     tone = 'error';
     const cpu = formatCpuPercent(snapshot.cpuPercent);
     const mem = formatMemoryGigabytes(snapshot.memoryRssBytes);
@@ -72,21 +105,32 @@ export function ResourceDiagnosticsControl({
     }
     const cpu = formatCpuPercent(snapshot.cpuPercent);
     const mem = formatMemoryGigabytes(snapshot.memoryRssBytes);
-    primaryText = `${cpu}% · ${mem}`;
+    primaryText = compactLabel
+      ? `${cpu}% · ${mem}`
+      : `CPU ${cpu}% · Mem. ${mem}`;
     title = `CPU ${cpu}%, memory ${mem}`;
   }
 
-  const hasMetrics =
-    !isLoading && error === null && cpuText !== null && memoryText !== null;
+  const hasCompactMetrics =
+    compactLabel &&
+    !isLoading &&
+    error === null &&
+    compactCpu !== null &&
+    compactMemory !== null;
 
   useLayoutEffect((): (() => void) | void => {
+    if (!statusBar || !compactLabel) {
+      return;
+    }
+
     const button = buttonRef.current;
-    const icon = iconRef.current;
-    const cpuSegment = cpuSegmentRef.current;
-    const memory = memoryRef.current;
+    const icon = compactIconRef.current;
+    const text = compactTextRef.current;
+    const cpuSegment = compactCpuSegmentRef.current;
+    const memory = compactMemoryRef.current;
     const host = rootRef.current?.parentElement;
-    if (!button || !icon || !cpuSegment || !memory || !host) {
-      setLayout('icon');
+    if (!button || !icon || !text || !cpuSegment || !memory || !host) {
+      setCompactLayout('icon');
       return;
     }
 
@@ -95,9 +139,12 @@ export function ResourceDiagnosticsControl({
       const paddingRight = Number.parseFloat(buttonStyle.paddingRight) || 0;
       const controlGap =
         Number.parseFloat(buttonStyle.columnGap || buttonStyle.gap) || 0;
-      setLayout(
+      setCompactLayout(
         selectCompactResourceLayout({
           buttonRight: button.getBoundingClientRect().right,
+          // The resource host starts immediately after the shared titlebar
+          // corner spacer. Its exported trailing token is the exact rendered
+          // distance from Forward's right edge to this host's left edge.
           forwardRight:
             host.getBoundingClientRect().left - TITLEBAR_CORNER_TRAILING_PX,
           paddingRight,
@@ -109,12 +156,12 @@ export function ResourceDiagnosticsControl({
       );
     };
 
-    measureRef.current = measure;
+    compactMeasureRef.current = measure;
     measure();
     if (typeof ResizeObserver === 'undefined') {
       return (): void => {
-        if (measureRef.current === measure) {
-          measureRef.current = null;
+        if (compactMeasureRef.current === measure) {
+          compactMeasureRef.current = null;
         }
       };
     }
@@ -125,19 +172,33 @@ export function ResourceDiagnosticsControl({
     observer.observe(memory);
     return (): void => {
       observer.disconnect();
-      if (measureRef.current === measure) {
-        measureRef.current = null;
+      if (compactMeasureRef.current === measure) {
+        compactMeasureRef.current = null;
       }
     };
-  }, []);
+  }, [compactLabel, statusBar]);
 
   useLayoutEffect((): void => {
-    measureRef.current?.();
-  }, [cpuText, memoryText, error, isLoading, primaryText]);
+    compactMeasureRef.current?.();
+  }, [compactCpu, compactMemory, error, isLoading, primaryText]);
 
   return (
-    <div ref={rootRef} className="shrink-0">
-      <Tooltip label={title} suppressed={open}>
+    <div
+      ref={rootRef}
+      className={
+        statusBar
+          ? compactLabel
+            ? 'shrink-0'
+            : 'min-w-0 max-w-full shrink-0'
+          : undefined
+      }
+    >
+      <Tooltip
+        label={title}
+        className={statusBar ? undefined : 'w-full'}
+        disabled={!collapsed && !compactLabel}
+        suppressed={open}
+      >
         <ControlButton
           ref={buttonRef}
           type="button"
@@ -147,52 +208,101 @@ export function ResourceDiagnosticsControl({
           aria-expanded={open}
           data-testid="sidebar-resource-diagnostics-pill"
           data-tone={tone}
-          data-compact-layout={layout}
-          presentation="bar-picker"
-          appearance={{ extent: 'fixed' }}
+          data-compact-layout={
+            statusBar && compactLabel ? compactLayout : undefined
+          }
+          presentation="resource-diagnostics-trigger"
+          appearance={{
+            placement: statusBar
+              ? compactLabel
+                ? 'titlebar-compact'
+                : 'titlebar'
+              : 'sidebar',
+            tone,
+          }}
         >
           <span
-            ref={iconRef}
-            className="order-2 inline-flex h-4 w-4 shrink-0 items-center justify-center"
+            ref={statusBar && compactLabel ? compactIconRef : undefined}
+            className={
+              statusBar
+                ? compactLabel
+                  ? 'order-2 inline-flex h-4 w-4 shrink-0 items-center justify-center'
+                  : APP_STATUS_ICON_CLASSNAME
+                : SIDEBAR_FOOTER_ICON_CLASSNAME
+            }
           >
-            <ChipSimpleIcon size={16} />
+            {statusBar ? (
+              compactLabel ? (
+                <ChipSimpleIcon size={16} />
+              ) : (
+                <ResourceMonitorIcon size={14} />
+              )
+            ) : (
+              <ResourceMonitorIcon
+                size="sm"
+                className={TONE_GLYPH_CLASS_NAMES[tone]}
+                aria-hidden="true"
+                data-testid="sidebar-resource-diagnostics-icon"
+              />
+            )}
           </span>
           <span
-            aria-hidden={layout === 'icon' ? true : undefined}
-            className={`order-1 shrink-0 whitespace-nowrap text-left tabular-nums ${
-              layout === 'icon'
-                ? 'pointer-events-none absolute invisible w-max'
-                : 'inline-flex'
-            }`}
+            ref={statusBar && compactLabel ? compactTextRef : undefined}
+            aria-hidden={
+              statusBar && compactLabel && compactLayout === 'icon'
+                ? true
+                : undefined
+            }
+            className={`text-left tabular-nums ${
+              statusBar && compactLabel
+                ? `order-1 shrink-0 whitespace-nowrap ${
+                    compactLayout === 'icon'
+                      ? 'pointer-events-none absolute invisible w-max'
+                      : 'inline-flex'
+                  }`
+                : `min-w-0 flex-1 truncate ${
+                    statusBar ? APP_STATUS_LABEL_CLASSNAME : ''
+                  }`
+            } ${collapsed ? 'w-0 opacity-0' : 'opacity-100'}`}
           >
-            <span
-              ref={cpuSegmentRef}
-              className={
-                !hasMetrics
-                  ? 'hidden'
-                  : layout === 'memory'
-                    ? 'pointer-events-none absolute invisible w-max'
-                    : undefined
-              }
-              data-testid={
-                hasMetrics ? 'sidebar-resource-diagnostics-cpu' : undefined
-              }
-            >
-              {hasMetrics && (
-                <>
-                  {cpuText}
-                  {'\u00a0·\u00a0'}
-                </>
-              )}
-            </span>
-            <span
-              ref={memoryRef}
-              data-testid={
-                hasMetrics ? 'sidebar-resource-diagnostics-memory' : undefined
-              }
-            >
-              {hasMetrics ? memoryText : primaryText}
-            </span>
+            {compactLabel ? (
+              <>
+                <span
+                  ref={statusBar ? compactCpuSegmentRef : undefined}
+                  className={
+                    !hasCompactMetrics
+                      ? 'hidden'
+                      : compactLayout === 'memory'
+                        ? 'pointer-events-none absolute invisible w-max'
+                        : undefined
+                  }
+                  data-testid={
+                    hasCompactMetrics
+                      ? 'sidebar-resource-diagnostics-cpu'
+                      : undefined
+                  }
+                >
+                  {hasCompactMetrics && (
+                    <>
+                      {compactCpu}
+                      {'\u00a0·\u00a0'}
+                    </>
+                  )}
+                </span>
+                <span
+                  ref={statusBar ? compactMemoryRef : undefined}
+                  data-testid={
+                    hasCompactMetrics
+                      ? 'sidebar-resource-diagnostics-memory'
+                      : undefined
+                  }
+                >
+                  {hasCompactMetrics ? compactMemory : primaryText}
+                </span>
+              </>
+            ) : (
+              primaryText
+            )}
           </span>
         </ControlButton>
       </Tooltip>
@@ -202,8 +312,7 @@ export function ResourceDiagnosticsControl({
         anchorRef={rootRef}
         returnFocusRef={buttonRef}
         initialFocusRef={panelRef}
-        width="xl"
-        inset="flush"
+        width="lg"
         aria-label="Resources"
         data-testid="resource-diagnostics-popover"
       >

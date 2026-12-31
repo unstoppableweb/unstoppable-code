@@ -2,6 +2,20 @@ import { BOT_AVATAR_SVG_MAX_CHARS } from '@canopy/protocol/bot-avatar-generation
 import type { BotImageGlyph } from '@canopy/protocol/bot-glyph';
 import { encodeAvatarCanvas, pickAvatarEncoding } from './bot-avatar-encode';
 
+/*
+ * A model-written avatar SVG (CAN-9946) is untrusted. This is the one place
+ * that reads it: the browser's XML parser builds an inert document (no
+ * script runs, nothing loads), and a NEW document is rebuilt from an
+ * allow-list of drawing elements and attributes whose values must match a
+ * closed grammar. Anything else is dropped; an element not on the list is
+ * dropped with its whole subtree. The result is only ever loaded as an
+ * image and drawn to a canvas, never inserted into the page.
+ *
+ * It is an allow-list rebuild, not a renderer check: it guarantees no
+ * script, style, CSS, external or `data:` reference, foreignObject or
+ * entity, and bounded size. It does not guarantee what the drawing shows.
+ */
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MAX_ELEMENTS = 2_000;
 const MAX_DEPTH = 32;
@@ -41,6 +55,7 @@ const KEYWORDS = /^[a-zA-Z\s]{1,64}$/;
 const TRANSFORM = /^[a-zA-Z0-9\s.,()+-]{1,1024}$/;
 const PATH = /^[MmLlHhVvCcSsQqTtAaZz0-9\s.,+eE-]{1,32768}$/;
 
+/** A same-document reference rewritten as `url(#id)`, or null. */
 function reference(value: string): string | null {
   const match = URL_REF.exec(value);
   return match ? `url(#${match[2] ?? ''})` : null;
@@ -59,6 +74,7 @@ const transform = (value: string): string | null =>
 const numbers = matches(NUMBERS);
 const keywords = matches(KEYWORDS);
 
+/** Each allowed attribute and the grammar its value must match. */
 const ATTRIBUTES: ReadonlyMap<string, (value: string) => string | null> =
   new Map([
     ['id', matches(ID)],
@@ -112,6 +128,7 @@ const ATTRIBUTES: ReadonlyMap<string, (value: string) => string | null> =
 const VIEW_BOX = /^\s*-?[\d.]+(?:[\s,]+-?[\d.]+){3}\s*$/;
 const PLAIN_LENGTH = /^\s*([\d.]+)(?:px)?\s*$/;
 
+/** The root's area to draw; an empty or inverted one falls back. */
 function viewBox(root: Element): string {
   const declared = root.getAttribute('viewBox');
   if (declared !== null && VIEW_BOX.test(declared)) {
@@ -132,6 +149,11 @@ function viewBox(root: Element): string {
     : `0 0 ${SIDE} ${SIDE}`;
 }
 
+/**
+ * Copies `source`'s allowed children into `target`. Returns true when a
+ * shape that paints on its own was kept: one whose ancestors are only the
+ * root and groups (not defs, a gradient, a clip path or another shape).
+ */
 function copyChildren(
   source: Element,
   target: Element,
@@ -158,6 +180,11 @@ function copyChildren(
   return drawn;
 }
 
+/**
+ * The allow-listed rebuild of a model-written SVG, 256 px square, or null
+ * when it is too large, declares a DOCTYPE or entity, fails to parse, is not
+ * an SVG root or keeps nothing that paints.
+ */
 export function sanitizeAvatarSvg(text: string): string | null {
   if (text.length > BOT_AVATAR_SVG_MAX_CHARS) return null;
   if (/<!DOCTYPE|<!ENTITY/i.test(text)) return null;
@@ -180,11 +207,19 @@ export function sanitizeAvatarSvg(text: string): string | null {
   return serialized.length > BOT_AVATAR_SVG_MAX_CHARS ? null : serialized;
 }
 
+/**
+ * Draws a sanitized SVG into an image glyph: loaded as an image (an image
+ * runs no script and loads nothing), never placed in the page, and encoded
+ * by the same ladder as Upload. Null when it fails to load or no encoding
+ * passes CAN-9943's rule.
+ */
 export async function rasterizeAvatarSvg(
   svg: string,
 ): Promise<BotImageGlyph | null> {
   try {
     const image = new Image();
+    // A data URL, as the Mermaid export draws SVG to a canvas: same-origin
+    // to every renderer origin, so the canvas stays readable.
     image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
     await image.decode();
     return await pickAvatarEncoding((side, type, quality) =>

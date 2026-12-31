@@ -34,8 +34,11 @@ export interface ChildStreamCompatibilitySource {
 export interface ChildStreamCompatibilityPage<T> {
   items: T[];
   hasMore: boolean;
+  /** Bytes read from committed child-log row ranges. */
   physicalBytes: number;
+  /** Serialized bytes of active rows considered for the page. */
   activeBytes: number;
+  /** Serialized bytes of journal-pending rows considered for the page. */
   pendingBytes: number;
 }
 
@@ -56,6 +59,11 @@ function compatibilityId(candidate: ChildCompatibilityCandidate): string {
   return candidate.kind === 'committed' ? candidate.entry.id : candidate.row.id;
 }
 
+/**
+ * Read the newest contiguous compatibility suffix. The complete committed
+ * sequence index, active rows and pending overlay are checked for duplicate identities
+ * before selecting; physical lengths are selected before any row read.
+ */
 export async function readChildStreamCompatibilityPage<T>(
   committedEntries: readonly ChildStreamSequenceEntry[],
   activeRows: readonly DelegationChildRow[],
@@ -220,6 +228,10 @@ type ReadCommittedChildPage = (options: {
   limit: number;
 }) => Promise<ChildStreamPage>;
 
+/**
+ * Merge a bounded committed page with rows still held by the journal overlay.
+ * Pending rows sort by the same sequence/ID key as the committed stream index.
+ */
 export async function readMergedChildStreamPage(
   committedRowCount: number,
   pendingRows: readonly DelegationChildRow[],
@@ -296,10 +308,12 @@ function rowDigest(row: DelegationChildRow): string {
   return createHash('sha256').update(JSON.stringify(row)).digest('hex');
 }
 
+/** Pending child rows overlay the checkpointed stream without changing it. */
 export class ChildJournalOverlay {
   private readonly rows = new Map<string, DelegationChildRow>();
   private readonly finalizationOrder: DelegationChildRow[] = [];
   private changed = false;
+  /** Distinguish checkpointed active rows from revisions still in the journal. */
   private readonly pendingIds = new Set<string>();
 
   public constructor(
@@ -321,6 +335,7 @@ export class ChildJournalOverlay {
     return copy;
   }
 
+  /** Exact revision+digest replay is a no-op, even after mutation-ID expiry. */
   public async apply(
     changes: readonly DelegationChildRow[],
     allowMaterializedStale = false,
@@ -341,6 +356,7 @@ export class ChildJournalOverlay {
           rowDigest(previous) === rowDigest(row)
         )
           continue;
+        // A resumed checkpoint may already have written a later open or final revision.
         if (allowMaterializedStale && previous.itemRevision > row.itemRevision)
           continue;
         if (previous.final)
@@ -372,11 +388,13 @@ export class ChildJournalOverlay {
     for (const row of changes) {
       const previous =
         this.rows.get(row.id) ?? (await this.committedRow(row.id));
-      if (!(
-        previous !== undefined &&
-        previous.itemRevision === row.itemRevision &&
-        rowDigest(previous) === rowDigest(row)
-      ))
+      if (
+        !(
+          previous !== undefined &&
+          previous.itemRevision === row.itemRevision &&
+          rowDigest(previous) === rowDigest(row)
+        )
+      )
         return false;
     }
     return true;

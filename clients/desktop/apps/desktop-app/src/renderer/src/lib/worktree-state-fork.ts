@@ -7,6 +7,7 @@ export interface ForkOpenWorktreeStateRequest {
   readonly destinationWorktreeId: string;
 }
 
+/** Carries live tabs and their panel layout into a branched worktree. */
 export async function forkOpenWorktreeState(
   request: ForkOpenWorktreeStateRequest,
 ): Promise<void> {

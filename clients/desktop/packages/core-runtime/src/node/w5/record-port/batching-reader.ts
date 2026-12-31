@@ -21,6 +21,7 @@ export { isW5CaptureLimitRefusal } from './capture-result';
 export const W5_RECORD_READ_CONCURRENCY = 4;
 const OVERLOAD_RETRIES = 2;
 
+/** Retry only explicit, safe same-request overloads; no authority-loss retry. */
 export async function retryW5RecordCapture(
   capture: () => Promise<W5CaptureResult>,
 ): Promise<W5CaptureResult> {
@@ -56,6 +57,7 @@ export interface W5RecordBatchingReader {
   ): Promise<W5CaptureResult>;
 }
 
+/** Per-store fresh captures. Only requests not yet sent may share an image. */
 export function createW5RecordBatchingReader(options: {
   readonly root: string;
   readonly capture: (
@@ -65,6 +67,7 @@ export function createW5RecordBatchingReader(options: {
     request: W5CaptureRequest,
   ) => Promise<W5CaptureResult>;
   readonly onUnserved?: (reason: W5RecordUnservedReason) => void;
+  /** Bytes each served record read decoded from its captured image. */
   readonly onRecordDecoded?: (bytes: number) => void;
 }): W5RecordBatchingReader {
   interface Cohort {
@@ -118,6 +121,7 @@ export function createW5RecordBatchingReader(options: {
     } finally {
       active -= 1;
       unit.active -= 1;
+      // Preserve writer continuation headroom and ordinary setImmediate flushing.
       requestFlush();
     }
   }
@@ -161,6 +165,7 @@ export function createW5RecordBatchingReader(options: {
         void send(unit, batch);
         continue;
       }
+      // A sealed cohort keeps its position until all possible split descendants settle.
       if (unit === pending || unit.active) return;
       queue.shift();
     }
@@ -222,7 +227,9 @@ export function createW5RecordBatchingReader(options: {
         const bytes = Buffer.from(image.base64, 'base64');
         try {
           options.onRecordDecoded?.(bytes.byteLength);
-        } catch {}
+        } catch {
+          // Counting must never change the read.
+        }
         return { state: 'present', raw: bytes.toString('utf8') };
       }
       if (image?.state === 'absent') return { state: 'absent' };

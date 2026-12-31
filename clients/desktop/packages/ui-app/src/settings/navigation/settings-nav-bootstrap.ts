@@ -6,6 +6,16 @@ import type {
 } from '@canopy/protocol/settings';
 import { visibleOrganizationSettingsSubtabs } from '@canopy/protocol/settings/organization-permissions';
 
+/**
+ * The settings rail model for a bootstrap. The organization group appears
+ * only when the bootstrap was requested for an organization the viewer is
+ * browsing (explicit navigation or selection), never from membership order.
+ * Hosts without a server-rendered rail (desktop) build the rail from this.
+ *
+ * A lapsed organization keeps Integrations only while GitHub is connected
+ * (or a server too old to say), so the connection can be removed. Hosts
+ * without the outside-agents card never offer it.
+ */
 export function settingsNavModelFromBootstrap(
   bootstrap: SettingsBootstrap,
   browsedOrganizationId: string | null,
@@ -32,6 +42,7 @@ export function settingsNavModelFromBootstrap(
       delegationEnabled: bootstrap.account.delegationEnabled,
       providerApiKeys: bootstrap.account.providerApiKeys,
     },
+    // Global Admin is a web-only surface; organization roles never imply it.
     adminVisible: false,
     organization:
       organization === null
@@ -63,6 +74,14 @@ export function settingsNavModelFromBootstrap(
   };
 }
 
+/**
+ * The organization's rail tabs. The server never names `transcripts` in
+ * `visibleTabs` (shipped desktops reject a tab they don't know); it sends
+ * `transcriptsEnabled` instead, and the tab goes before Settings. An older
+ * server sends no field, so no tab shows. Hosts read tabs from a bootstrap
+ * through this, never from `visibleTabs` directly, so a route guard or a
+ * preload doesn't drop Transcripts.
+ */
 export function organizationVisibleTabsFromBootstrap(
   organization: SettingsOrganizationBootstrap,
 ): SettingsOrganizationBootstrap['visibleTabs'] {
@@ -74,6 +93,11 @@ export function organizationVisibleTabsFromBootstrap(
   return [...tabs.slice(0, at), 'transcripts', ...tabs.slice(at)];
 }
 
+/**
+ * Personal's Settings tab. The server never names it for Personal (shipped
+ * desktops would open team pages that refuse Personal); hosts add it here
+ * when Personal has a Settings page.
+ */
 function personalSettingsTabs(
   organization: SettingsOrganizationBootstrap,
 ): SettingsOrganizationBootstrap['visibleTabs'] {
@@ -87,6 +111,10 @@ function personalSettingsTabs(
   return [...tabs, 'settings'];
 }
 
+/**
+ * The Settings pages a bootstrap's organization offers this viewer, in rail
+ * order: the rail's rows, and the page a bare or hidden `?tab=` opens.
+ */
 export function organizationSettingsSubtabsFromBootstrap(
   organization: SettingsOrganizationBootstrap,
 ): OrganizationSettingsSubtab[] {

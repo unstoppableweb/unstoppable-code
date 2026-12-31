@@ -28,6 +28,11 @@ async function cancelSetup(
   );
 }
 
+/**
+ * The desktop host: an IPC projection runs the request it carries, with its
+ * renderer's completion events; any other admitted caller runs the same
+ * cancellation without a renderer to tell.
+ */
 export const desktopWorktreeSetupHost: CoreWorktreeSetupHost = {
   async cancelSetup(target) {
     const projection = takeWorkspaceLifecycleProjection(
@@ -38,8 +43,10 @@ export const desktopWorktreeSetupHost: CoreWorktreeSetupHost = {
   },
 };
 
-export function createCoreWorktreeSetupAdapter(): DesktopDomainAdapter {
-  const handlers = createCoreWorktreeSetupHandlers(desktopWorktreeSetupHost);
+export function createCoreWorktreeSetupAdapter(
+  host: CoreWorktreeSetupHost = desktopWorktreeSetupHost,
+): DesktopDomainAdapter {
+  const handlers = createCoreWorktreeSetupHandlers(host);
   return {
     instructions: {
       'core.worktree.setup.cancel': handlers['core.worktree.setup.cancel'],
@@ -47,6 +54,12 @@ export function createCoreWorktreeSetupAdapter(): DesktopDomainAdapter {
   };
 }
 
+/**
+ * `script:cancel-worktree-setup` as a projection of
+ * `core.worktree.setup.cancel`, with the worktree write grant added for this
+ * call only. The host runs today's request, so its renderer still receives
+ * each stopped run's completion event, and its errors stay the same.
+ */
 export function projectWorktreeSetupCancel(
   target: {
     dispatcher: Pick<DesktopCanopyDispatcher, 'instruction'>;
@@ -62,6 +75,8 @@ export function projectWorktreeSetupCancel(
   const run = (): Promise<void> =>
     cancelSetup(workspaceTarget, onRendererComplete);
   const params = CoreWorktreeSetupCancelParamsSchema.safeParse(workspaceTarget);
+  // A request the wire cannot express keeps its in-process call, which
+  // refuses it with today's validation error.
   if (!params.success) return run();
   return projectWorkspaceLifecycleCommand(
     'core.worktree.setup.cancel',

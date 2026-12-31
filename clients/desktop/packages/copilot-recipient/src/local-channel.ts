@@ -12,6 +12,7 @@ import type {
 } from './local-host';
 
 type LocalHost = ReturnType<typeof createCopilotLocalRecipientHost>;
+/** Trusted binding supplies a private authenticated local duplex, not a public socket. */
 export async function openCopilotLocalChannel(
   host: LocalHost,
   binding: CopilotRecipientBinding,
@@ -107,6 +108,7 @@ export async function openCopilotLocalChannel(
           return;
         }
         const { requestId, command } = parsed.data;
+        // No cross-handle command authority, even if a peer learns another UUID.
         if (
           command.handle !== handle ||
           requests.has(requestId) ||
@@ -116,6 +118,8 @@ export async function openCopilotLocalChannel(
           return;
         }
         requests.add(requestId);
+        // Deliberately not chained to other receives: replies/renewal/cancel must pass a
+        // pending run. Each outbound write remains ordered and acknowledged.
         let responded = false;
         const outcome = await host.receive(
           command,
@@ -135,6 +139,7 @@ export async function openCopilotLocalChannel(
         if (!responded) await send({ kind: 'response', requestId, outcome });
       } catch {
         disconnect();
+        // A post-delivery guard failure must not look like an acknowledged success.
         if (successSubmitted) throw new Error('Copilot channel unavailable.');
       } finally {
         active--;

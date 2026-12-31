@@ -37,6 +37,10 @@ import { ChatVisualDialog } from './ChatVisualDialog';
 
 export interface ChatVisualBlockProps {
   owner: ChatVisualOwner;
+  /**
+   * `inline` and `visual-only` are the transcript's two placements; `panel`
+   * is an entry in the Chat visuals panel, which has nothing to expand to.
+   */
   variant: 'inline' | 'visual-only' | 'panel';
 }
 
@@ -80,6 +84,11 @@ export function useChatVisualDocument(
   return { document, error, loading };
 }
 
+/**
+ * The first owner seen for its content. Hosts that parse the reference from a
+ * part on every render pass an equal owner as a new object, which must not
+ * restart the read or close an open dialog.
+ */
 function useStableOwner(owner: ChatVisualOwner): ChatVisualOwner {
   const key = chatVisualOwnerKey(owner);
   const [stable, setStable] = useState({ key, owner });
@@ -90,6 +99,7 @@ function useStableOwner(owner: ChatVisualOwner): ChatVisualOwner {
   return stable.owner;
 }
 
+/** How far outside the viewport a visual starts loading. */
 const VISUAL_LOAD_MARGIN = '1200px';
 
 function ChatVisualBlockContent({
@@ -102,6 +112,8 @@ function ChatVisualBlockContent({
   const enabled = capabilities.chatVisuals === true && host !== null;
   const network = allowsAgentVisualRemoteAssets(capabilities) ? 'cdn' : 'none';
   const [block, setBlock] = useState<HTMLDivElement | null>(null);
+  // Collapsed turns keep their visuals mounted, so a long chat would otherwise
+  // read every artifact on open.
   const near = useNearViewport(block, VISUAL_LOAD_MARGIN);
   const { document, error, loading } = useChatVisualDocument(
     owner,
@@ -114,6 +126,8 @@ function ChatVisualBlockContent({
     (url: string): void => host?.openLink(url),
     [host],
   );
+  // The host's panel when it has one for this chat; otherwise the dialog,
+  // including when a panel the host meant to place could not be placed.
   const onExpand = useCallback((): void => {
     const opened = host?.expand?.(owner);
     if (opened === true) return;
@@ -141,12 +155,21 @@ function ChatVisualBlockContent({
       network,
     });
   }, [document, theme, title, ownerDocument, network]);
+  // Read from the host port's capability only: no per-block read. The
+  // source index lookup runs when the control is used.
   const shareControl = useSharedArtifactShareControl(host?.share !== undefined);
+  // The hover action and the card's Share button open the same panel,
+  // anchored to the visible Share button; before the card's state arrives
+  // there is no button, and the host opens the panel unanchored.
   const shareButtonRef = useRef<HTMLButtonElement>(null);
   const onShare = useCallback(
     (): void => host?.share?.(owner, shareButtonRef.current),
     [host, owner],
   );
+  // The action reads Share, its glyph shows who can open the visual's
+  // artifact, and the card's Share button says so too (CAN-8230,
+  // CAN-8222). Looked up only once the
+  // visual is near the viewport.
   const shareSource = useMemo(
     () =>
       shareControl.state === 'enabled'
@@ -158,6 +181,7 @@ function ChatVisualBlockContent({
     shareSource,
     near && Boolean(document),
   );
+  // Only a loaded, non-empty stored visual can be shared.
   const share =
     shareControl.state === 'hidden' || !document
       ? undefined
@@ -181,6 +205,8 @@ function ChatVisualBlockContent({
       onSave={onSave}
       {...(share === undefined ? {} : { share })}
       variant="inline"
+      // The user opened the panel to look at these visuals, so they take a
+      // live frame before visuals in the transcript.
       prioritized={variant === 'panel'}
       frameUrl={host.frameUrl}
       network={network}
@@ -194,6 +220,7 @@ function ChatVisualBlockContent({
       data-variant={variant}
     >
       {document === undefined && !error ? (
+        // Holds the frame's initial height so the transcript does not jump.
         <div
           className="flex items-center justify-center"
           style={{
@@ -228,6 +255,8 @@ function ChatVisualBlockContent({
         </p>
       ) : null}
       {document ? (
+        // One wrapper either way, so the frame isn't remounted (and the
+        // visual reloaded) when the card's share state (CAN-8230) arrives.
         <div className="flex flex-col gap-1.5">
           {frame}
           {shareState === undefined ? null : (

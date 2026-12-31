@@ -48,6 +48,11 @@ function createPanelExpand(
   return (owner) => expandDesktopChatVisual(visualScope, owner);
 }
 
+/**
+ * Every visual the loaded messages carry, in transcript order. An owner is
+ * kept per block, so a streaming transcript that rebuilds its message list
+ * hands the panel the same objects.
+ */
 export function collectDesktopChatVisualOwners(
   messages: readonly ChatMessage[],
 ): ChatVisualOwner[] {
@@ -86,6 +91,11 @@ export function createDesktopChatVisualHost(
   },
   options?: {
     readonly expandInPanel?: boolean;
+    /**
+     * Offer Share as artifact (CAN-8018): only for a live chat in a window
+     * with a share dialog host. Archived and history views have no stored
+     * chat to resolve the visual in.
+     */
     readonly share?: boolean;
   },
 ): ChatVisualHost {

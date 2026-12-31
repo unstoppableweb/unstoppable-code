@@ -40,6 +40,9 @@ async function revokeDelegationsAfterEnvironmentChange(): Promise<void> {
 }
 
 async function refreshRuntimesAfterEnvironmentChange(): Promise<void> {
+  // The write is already durable (or confirmed on disk after an uncertain
+  // reply). Refresh failures must not report that this credential operation was
+  // discarded or invite a duplicate save.
   try {
     invalidateUserEnvironmentInjectionCache();
     await revokeDelegationsAfterEnvironmentChange();
@@ -98,6 +101,7 @@ export function registerUserEnvironmentHandlers(): void {
             storedSecretError: error.code,
           };
         }
+        // Stored-secret and validation failures are fixable input, not defects.
         if (!(error instanceof EnvironmentConfigValidationError)) {
           reportMainAppError(error, { source: 'environment_config.save' });
         }

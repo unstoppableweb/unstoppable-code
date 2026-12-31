@@ -28,6 +28,7 @@ import {
   type DelegationTranscriptSource,
 } from '@/stores/delegationTranscriptStore';
 
+/** The chat (and archive) whose transcript is being rendered. */
 export const DelegationTranscriptSourceContext =
   createContext<DelegationTranscriptSource | null>(null);
 
@@ -69,6 +70,11 @@ export function resolveDelegationTranscriptSource(params: {
   };
 }
 
+/**
+ * A paired chat's delegate reads (CAN-9185): only its delegate cards read
+ * that computer's pages, so every other block keeps no source for it. An
+ * archived or history chat reads none.
+ */
 export const PairedDelegationReadSourceContext =
   createContext<TranscriptReadSource | null>(null);
 
@@ -87,6 +93,7 @@ function resolvePairedDelegationReadSource({
     : null;
 }
 
+/** The rendered chat's delegate sources: its own, and a paired chat's. */
 export function DelegationSourcesProvider({
   value,
   chat,
@@ -97,6 +104,7 @@ export function DelegationSourcesProvider({
   readonly children: ReactNode;
 }): ReactElement {
   const { projectId, worktreeId, chatId } = chat;
+  // An archived or history chat's delegates never cross.
   const archived =
     chat.archivedContainerId !== undefined || chat.standaloneHistory === true;
   const paired = useMemo(
@@ -117,6 +125,7 @@ export function DelegationSourcesProvider({
   );
 }
 
+/** The shared transcript readers' form of the rendered chat. */
 export function transcriptReadSource(
   source: DelegationTranscriptSource,
 ): TranscriptReadSource {
@@ -138,14 +147,17 @@ type DelegatedAgentDisplayBlock = Extract<
   { type: 'delegated_agent_call' }
 >;
 
+/** Accepted revision state is independent of the card's own loaded snapshot. */
 export function useDelegationStreamHint(
   block: DelegatedAgentDisplayBlock,
 ): { epoch: number; streamRevision: number } | undefined {
   const source = useContext(DelegationTranscriptSourceContext);
+  // A paired chat's commits carry its delegates' stream revisions too.
   const paired = useContext(PairedDelegationReadSourceContext)?.scope;
   const projectId = source?.projectId ?? paired?.workspaceId;
   const worktreeId = source?.worktreeId ?? paired?.worktreeId;
   const chatId = source?.chatId ?? paired?.chatId;
+  // Only a stream card reads child pages, so only it subscribes to hints.
   const streamBacked = isStreamBackedDelegation(block.transcriptStore);
   const selector = useMemo(
     () =>
@@ -177,6 +189,11 @@ function persistedBlock(
   return card;
 }
 
+/**
+ * A logged card gets live progress and child blocks from its session snapshots
+ * or delegate log. A stream-backed card overlays only its live card progress;
+ * stream child pages are mounted separately by the shared managed card.
+ */
 export function useDelegatedAgentTranscript(
   block: DelegatedAgentDisplayBlock,
 ): DelegatedAgentDisplayBlock {
@@ -204,6 +221,7 @@ export function useDelegatedAgentTranscript(
   const current =
     source !== null && !source.archivedContainerId && !source.standaloneHistory;
   const active = block.status === 'pending' || block.status === 'running';
+  // The store keeps the run while this card shows it.
   useEffect(
     () => (key === undefined ? undefined : holdDelegationRun(key)),
     [key],
@@ -246,11 +264,15 @@ export function useDelegatedAgentTranscript(
     }
     if (!logged || !entry) return block;
     const live = entry.live;
+    // A historical copy never reads current state. A settled committed card
+    // also wins over reconnect hydration, even at the same revision.
     const hydrated = current && active ? entry.hydrated : undefined;
     const progress =
       live && (!hydrated || live.sequence >= hydrated.revision)
         ? { snapshot: live.snapshot, revision: live.sequence }
         : hydrated;
+    // Read and live progress can only overlay a committed card whose
+    // sequence has not passed their revision.
     const card: DelegatedAgentCallBlock =
       progress && progress.revision >= block.sequence
         ? {

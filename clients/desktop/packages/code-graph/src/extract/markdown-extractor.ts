@@ -20,10 +20,22 @@ import type {
 import type { NonCodeExtractorInput } from './extractor-registry';
 import { isTestFilePath } from './tags-extractor';
 
+// Doc sections are capped like code-definition containment (Phase 1 parity):
+// past this many headings in one file, remaining headings are dropped and the
+// drop count is recorded on the file symbol's `extra_json.truncatedFacts`.
 const MAX_DOC_SECTIONS = 200;
 const MAX_HEADING_NAME_LENGTH = 120;
 
+// External targets (a URI scheme, e.g. `https:`/`mailto:`, in any letter
+// case — `HTTPS://x` is exactly as external as `https://x`) or
+// protocol-relative (`//host/...`) links are never repo-relative doc links.
+// This pattern also (intentionally, and unchanged by the `i` flag) matches a
+// Windows drive letter like `C:\...` / `c:\...`, which is likewise never a
+// repo-relative reference.
 const EXTERNAL_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*:/i;
+// `[[wikilink]]` targets — the markdown grammar has no concept of these (they
+// parse as an ordinary `shortcut_link` with no destination), so they are
+// recovered with a regex over the raw source instead of the parsed tree.
 const WIKILINK_PATTERN = /\[\[([^\]]+)\]\]/g;
 
 interface HeadingInfo {
@@ -82,7 +94,7 @@ function collectHeadings(root: Node): HeadingInfo[] {
   for (const node of nodes) {
     const level = headingLevel(node);
     if (level === null) {
-      continue;
+      continue; // defensive: every heading node the grammar emits has a marker/underline
     }
     headings.push({
       level,
@@ -95,6 +107,12 @@ function collectHeadings(root: Node): HeadingInfo[] {
   return headings;
 }
 
+// Section end = the line just before the next heading at the SAME OR
+// SHALLOWER level (standard heading-based sectioning), or end of file. This
+// intentionally looks ahead across the FULL heading list (not just the
+// retained/under-cap slice) so a truncated tail heading still correctly
+// terminates the last retained section's span instead of letting it swallow
+// content that conceptually belongs to a dropped section.
 function computeLineEnd(
   headings: readonly HeadingInfo[],
   index: number,
@@ -136,9 +154,14 @@ function lineForIndex(lineStarts: readonly number[], index: number): number {
       high = mid - 1;
     }
   }
-  return low + 1;
+  return low + 1; // 1-based line number
 }
 
+// Collects every `inline` node range in the block tree — headings AND
+// paragraphs alike — exactly the recipe confirmed against the real grammar in
+// the parser-runtime spike/test: a single inline-grammar parse over these
+// ranges (via `{ includedRanges }`) recovers link destinations without a
+// second full reparse.
 function collectInlineRanges(root: Node): Range[] {
   const ranges: Range[] = [];
   const stack: Node[] = [root];
@@ -217,6 +240,11 @@ interface DocSectionStackEntry {
   ancestorSlugs: readonly string[];
 }
 
+// Builds the `doc_section` symbols + CONTAINS edges for a file's heading
+// hierarchy: a level stack (an h3 under the preceding h2 gets it as parent,
+// exactly like code-definition containment), a per-file slug dedupe map
+// (GitHub-anchor style `-2`/`-3` suffixes so colliding headings never drop a
+// section), and the 200-section cap.
 function buildDocSections(input: {
   repoId: string;
   relativePath: string;
@@ -237,6 +265,13 @@ function buildDocSections(input: {
   const symbols: CodeGraphSymbolRecord[] = [];
   const edges: CodeGraphEdgeRecord[] = [];
   const placedSections: PlacedSection[] = [];
+  // Tracks FINAL (already-suffixed) slugs, not raw pre-suffix slugs. A count
+  // keyed on the raw slug alone can hand out a suffix that collides with a
+  // heading whose OWN literal text already is that suffixed form (e.g.
+  // "Section", "Section 2", "Section" — the count-based scheme assigns the
+  // third heading "section-2", colliding with the second heading's literal
+  // "section-2" slug). Looping suffix increments until the candidate is
+  // actually unused avoids that collision regardless of literal heading text.
   const usedSlugs = new Set<string>();
   const stack: DocSectionStackEntry[] = [];
 
@@ -299,6 +334,10 @@ function buildDocSections(input: {
   return { symbols, edges, truncatedFacts, placedSections };
 }
 
+// Runs the inline-grammar parse over the block tree's `inline` ranges to
+// recover `link_destination` texts, then adds `[[wikilink]]` targets found by
+// a raw-source regex (the grammar has no concept of wikilinks). Returned
+// candidates are deduped by (target, line).
 function extractLinkCandidates(input: {
   runtime: CodeGraphParserRuntime;
   inlineGrammar: LoadedMarkdownGrammar;
@@ -372,6 +411,12 @@ function extractLinkCandidates(input: {
     );
   }
 
+  // Wikilinks are scanned only within the SAME `inline` node ranges used
+  // above (headings and paragraphs), not the raw source — otherwise a
+  // `[[literal]]`-looking sequence inside a fenced code block (or any other
+  // non-inline block content) would be recovered as a spurious doc-link
+  // candidate. Each range is scanned independently and match offsets are
+  // rebased onto the full source before computing line numbers.
   const lineStarts = buildLineStarts(input.source);
   for (const range of inlineRanges) {
     const rangeSource = input.source.slice(range.startIndex, range.endIndex);
@@ -407,6 +452,10 @@ function enclosingSectionId(
   return best === null ? fileSymbolId : best.symbol.id;
 }
 
+// Filters link candidates down to repo doc references (skipping external
+// schemes, protocol-relative, and pure-fragment links) and emits a
+// `DOCUMENTS` edge per surviving link, sourced from its enclosing doc_section
+// (by line containment) or the file symbol.
 function buildDocumentEdges(input: {
   repoId: string;
   fileId: string;
@@ -421,15 +470,15 @@ function buildDocumentEdges(input: {
       continue;
     }
     if (EXTERNAL_SCHEME_PATTERN.test(target) || target.startsWith('//')) {
-      continue;
+      continue; // external link, not a repo doc reference
     }
     if (target.startsWith('#')) {
-      continue;
+      continue; // pure-fragment link (same-doc anchor), not a doc reference
     }
     const hashIndex = target.indexOf('#');
     const targetRef = hashIndex === -1 ? target : target.slice(0, hashIndex);
     if (targetRef.length === 0) {
-      continue;
+      continue; // defensive: malformed target left nothing after stripping the fragment
     }
     const sourceSymbolId = enclosingSectionId(
       input.placedSections,

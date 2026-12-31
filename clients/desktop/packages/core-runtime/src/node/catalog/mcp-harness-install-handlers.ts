@@ -35,18 +35,30 @@ import {
   type McpHarnessStagingPort,
 } from './mcp-harness-staging';
 
+/**
+ * The record writer behind `core.catalog.mcpServer.harnessInstall.*` and the
+ * Codex half of `core.catalog.providerConnector.list` (CAN-3166 S14). The
+ * daemon serves it over its data root; Electron main serves the same handlers
+ * in process when the daemon cannot be reached before a call is sent.
+ */
 export interface CoreMcpHarnessInstallHost {
   readonly records: McpHarnessInstallRecordPort;
+  /** Hosts or tests may supply Codex home verification and directory reads. */
   readonly listProviderConnectors?: (
     catalog: readonly ProviderConnectorCatalogEntry[],
     options?: { readonly codexHomeHash?: string },
   ) => Promise<CatalogProviderConnectorListResult>;
+  /**
+   * Staging on the core (CAN-9911 T14); only core-daemon supplies it. Without
+   * it, `stage` and `commit` refuse with `capability_unavailable`.
+   */
   readonly staging?: {
     readonly port: McpHarnessStagingPort;
     readonly leases: McpHarnessStageLeases;
   };
 }
 
+/** Domain refusals keep the words the desktop reply has always carried. */
 function asOperationError(error: unknown): unknown {
   if (error instanceof McpHarnessStageLeaseRefusedError)
     return new CanopyOperationError({
@@ -86,6 +98,7 @@ function asOperationError(error: unknown): unknown {
   return error;
 }
 
+/** The params without their request metadata, which the commits never read. */
 function withoutMeta<T extends { readonly _meta?: unknown }>(
   params: T,
 ): Omit<T, '_meta'> {
@@ -113,6 +126,10 @@ function requireStaging(
   });
 }
 
+/**
+ * A claimed lease is released only by its writer, so a cancelled read stops
+ * waiting for it instead of holding the call until the write ends.
+ */
 function untilSettledOrCancelled(
   settled: Promise<void>,
   signal: AbortSignal,
@@ -211,14 +228,23 @@ export function createCoreMcpHarnessInstallHandlers(
       'core.catalog.mcpServer.harnessInstall.commit': ({ lease }) =>
         refusing(async () => {
           const staging = requireStaging(host);
+          // The lease is spent here, before waiting for the fence: a fence
+          // that fails to open (directory setup, lock timeout) still answers
+          // this commit, so the same lease can never publish later.
           const claimed = claimMcpHarnessStageLease(
             staging.port,
             staging.leases,
             lease,
           );
+          // Configuration saves are fenced out from the lease's digest check
+          // through record publication (lock order: configuration fence,
+          // then the record lock), so the record never carries states staged
+          // from a definition a save already replaced. Admission re-checks
+          // the lease's deadline, which may pass while the fence is awaited.
           try {
             return await staging.port.withConfigurationFence(async () => {
               const { commit, assertStaged } = await claimed.admit();
+              // The digest is checked again under the record writer's lock.
               const fence = { precondition: assertStaged };
               if (commit.kind === 'retry')
                 return {

@@ -52,21 +52,37 @@ export interface CollectionMutationPorts {
     skills: CollectionSkillRef[];
     mcpServers: CollectionMcpRef[];
     uninstalledResourceLabels?: string[];
+    /** CAN-10146 R4: the labels a plugin's own resources carry. */
     pluginResources?: CollectionPluginResource[];
     keptLocalFiles?: string[];
   }>;
+  /**
+   * CAN-10146 R4: of `resources`, the labels every one of whose resources a
+   * Collection member plugin, as installed now, lists.
+   */
   pluginsProvide?(
     plugins: readonly CollectionPluginRef[],
     resources: readonly CollectionPluginResource[],
   ): Promise<ReadonlySet<string>>;
 }
 
+/**
+ * A package resource that belongs to a plugin (CAN-10146 R4). A package never
+ * installs one: its plugin does, when the plugin is a Collection member.
+ */
 export interface CollectionPluginResource {
+  /** The resource's `displayName`, as the skipped-resources notice shows it. */
   label: string;
   kind: 'skills' | 'commands';
+  /** The publisher's name for the plugin (`installedItemRef.pluginName`). */
   pluginName: string;
 }
 
+/**
+ * CAN-10146 R4: the package labels to show as not installed after a
+ * successful Apply. A label is dropped only when the host confirms an
+ * installed member plugin lists it; when that can't be read, all stay.
+ */
 async function labelsNotInstalled(
   host: CollectionMutationPorts,
   labels: readonly string[],
@@ -84,6 +100,10 @@ async function labelsNotInstalled(
   return labels.filter((label) => !provided.has(label));
 }
 
+/**
+ * CAN-10141 rule P3: each member's pinned commit, in document order. The
+ * content hash fixes the members, so this tells a pin-only republish apart.
+ */
 function pinFingerprint(collection: SharedCollectionDocument): string {
   return JSON.stringify(
     collection.items.map((item) =>
@@ -107,6 +127,11 @@ export class CollectionUpdateError extends Error {
   }
 }
 
+/**
+ * A refusal the package install raised before it wrote anything, such as a
+ * device MCP read the background service refused (CAN-10595). The update
+ * rethrows the refusal itself, without the partial-effects warning.
+ */
 export class CollectionUpdateRefusedBeforeWrite extends Error {
   constructor(readonly refusal: unknown) {
     super('The Collection update was refused before any write.');
@@ -154,11 +179,13 @@ async function portsOrDefault(
   );
 }
 
+/** Creates exactly one detached copy. Refresh/open-editor are host concerns. */
 export async function duplicateLocalCollection(
   request: DuplicateLocalCollectionRequest,
+  ports?: CollectionMutationPorts,
 ): Promise<CollectionConfig> {
   assertId(request?.collectionId);
-  const host = await portsOrDefault();
+  const host = await portsOrDefault(ports);
   const context = await host.captureContext();
   const initial = await host.read(request.collectionId);
   if (!initial)
@@ -179,12 +206,14 @@ export async function duplicateLocalCollection(
   );
 }
 
+/** Additional authority of an interface that delegates the existing operation. */
 export interface CollectionUpdateAuthorization {
   readonly key: string;
   assertCurrent(): Promise<void>;
   validatePrepared?: CollectionSaveGuard['validatePrepared'];
 }
 
+/** Core-owned orchestration over the established collection and import writers. */
 export async function applyCollectionUpdate(
   request: ApplyCollectionUpdateRequest,
   ports?: CollectionMutationPorts,
@@ -257,6 +286,7 @@ async function update(
       );
   };
   await assertCurrent();
+  // Authorization and a coherent detail/package snapshot precede all effects.
   const snapshot = await host.live(source);
   if (!snapshot.contentHash)
     throw new CollectionUpdateError(
@@ -268,6 +298,8 @@ async function update(
     expired?: () => boolean,
   ): Promise<void> => {
     await assertCurrent();
+    // A package install past its check budget has given up: fail closed
+    // instead of starting the live read.
     if (expired?.())
       throw new CollectionUpdateError(
         'conflict',
@@ -305,6 +337,8 @@ async function update(
         item.type === 'custom_skill'
           ? packaged?.customSkills.get(item.skillId)
           : undefined;
+      // A packaged custom member must map by manifest resource/hash. Never run
+      // the legacy importer again just because a display name did not match.
       if (packaged && item.type === 'custom_skill' && !packagedSkill)
         throw new CollectionUpdateError(
           'execution_failed',
@@ -324,6 +358,8 @@ async function update(
         plugins.set(JSON.stringify([ref.marketplaceId, ref.pluginName]), ref);
     }
     await assertAuthorizedCurrent();
+    // No installer writes the grouping. Persist exact membership and hash once,
+    // after all represented members and package provenance have succeeded.
     const collection = await host.save(
       {
         ...initial,
@@ -342,6 +378,8 @@ async function update(
         validatePrepared: authorization?.validatePrepared,
       },
     );
+    // Every member resolved before the save, so each member plugin is
+    // installed: what it lists isn't a skipped resource.
     const uninstalledResourceLabels = await labelsNotInstalled(
       host,
       packaged?.uninstalledResourceLabels ?? [],

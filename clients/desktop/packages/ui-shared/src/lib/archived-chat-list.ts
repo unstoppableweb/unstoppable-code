@@ -1,10 +1,21 @@
+/**
+ * Pure helpers behind the archived chats list: sort, filter, count, group by
+ * date and label times. No React, so they test without a renderer.
+ *
+ * Every calendar comparison reads local date parts, never milliseconds
+ * divided by a day, so a DST change does not move a chat into another day.
+ */
 import { groupContiguousRuns } from './group-runs';
 import { formatRelativeTime } from './format-relative-time';
 
+/** The facts the list sorts, filters and groups on. */
 export interface ArchivedChatListEntry {
   readonly id: string;
+  /** The title the row renders, including any untitled fallback. */
   readonly title: string;
+  /** ISO timestamp the chat was archived. */
   readonly archivedAt: string;
+  /** ISO timestamp the chat was started. */
   readonly createdAt: string;
   readonly turnCount: number;
   readonly unread?: boolean;
@@ -31,11 +42,13 @@ export function isArchivedChatSort(value: unknown): value is ArchivedChatSort {
   return ARCHIVED_CHAT_SORT_OPTIONS.some((option) => option.value === value);
 }
 
+/** Milliseconds since the epoch, or `null` for a missing or bad timestamp. */
 function parseTime(iso: string): number | null {
   const time = Date.parse(iso);
   return Number.isFinite(time) ? time : null;
 }
 
+/** Keeps rows matching the query (title, case-insensitive) and the filter. */
 export function filterArchivedChats<T extends ArchivedChatListEntry>(
   items: readonly T[],
   {
@@ -51,6 +64,7 @@ export function filterArchivedChats<T extends ArchivedChatListEntry>(
   });
 }
 
+/** Newest first; an unparseable time sorts after every parseable one. */
 function compareTimesDesc(a: string, b: string): number {
   const left = parseTime(a);
   const right = parseTime(b);
@@ -82,6 +96,10 @@ function compareByKey(
   }
 }
 
+/**
+ * A sorted copy. Ties break by archived time (newest first), then by id, so
+ * the order is stable across renders.
+ */
 export function sortArchivedChats<T extends ArchivedChatListEntry>(
   items: readonly T[],
   sort: ArchivedChatSort,
@@ -102,6 +120,7 @@ export interface ArchivedChatCounts {
   readonly restorable: number;
 }
 
+/** Totals over the unfiltered list; they do not follow the query. */
 export function countArchivedChats(
   items: readonly ArchivedChatListEntry[],
 ): ArchivedChatCounts {
@@ -138,11 +157,17 @@ const clockFormatter = new Intl.DateTimeFormat(undefined, {
   minute: '2-digit',
 });
 
+/** Local midnight of the day `time` falls on. */
 function startOfLocalDay(time: number): Date {
   const date = new Date(time);
   return new Date(date.getFullYear(), date.getMonth(), date.getDate());
 }
 
+/**
+ * Whole calendar days from `then` to `now` in local time. Built from local
+ * date parts through `Date.UTC`, so a 23- or 25-hour DST day still counts as
+ * one day.
+ */
 function calendarDaysBetween(then: number, now: number): number {
   const a = new Date(then);
   const b = new Date(now);
@@ -152,11 +177,18 @@ function calendarDaysBetween(then: number, now: number): number {
 }
 
 export interface ArchivedChatGroup<T> {
+  /** Stable key for React. */
   readonly key: string;
+  /** The sticky header; `null` for the one unlabelled group of a flat sort. */
   readonly label: string | null;
   readonly items: readonly T[];
 }
 
+/**
+ * The bucket a time falls in, first match wins: Today, Yesterday, Earlier
+ * this week, Earlier this month, then one bucket per older month. Weeks start
+ * on Monday. A time after `now` (clock skew) counts as Today.
+ */
 function dateBucket(
   time: number | null,
   now: number,
@@ -172,6 +204,7 @@ function dateBucket(
   if (time >= yesterday.getTime()) {
     return { key: 'yesterday', label: 'Yesterday' };
   }
+  // getDay() is 0 for Sunday; Monday starts the week.
   const sinceMonday = (today.getDay() + 6) % 7;
   const weekStart = new Date(
     today.getFullYear(),
@@ -195,6 +228,11 @@ function dateBucket(
   };
 }
 
+/**
+ * Splits an already sorted list into date groups. Only the two date sorts
+ * group (on archived or started time); Most turns and Name return one
+ * unlabelled group. Empty groups never appear.
+ */
 export function groupArchivedChats<T extends ArchivedChatListEntry>(
   items: readonly T[],
   sort: ArchivedChatSort,
@@ -221,6 +259,12 @@ export function groupArchivedChats<T extends ArchivedChatListEntry>(
   }));
 }
 
+/**
+ * A row's short time: `just now` under a minute (the list ticks once a
+ * minute, so seconds would go stale), `12m ago` the same day, `Thu 4:12 PM`
+ * within the past six calendar days, then `Nov 3`, or `Nov 3, 2025` in
+ * another year. Unparseable reads as an empty string.
+ */
 export function formatArchivedChatTime(iso: string, now: number): string {
   const time = parseTime(iso);
   if (time === null) return '';
@@ -239,6 +283,10 @@ function fullDateTime(iso: string): string | null {
   return `${monthDayYearFormatter.format(time)} at ${clockFormatter.format(time)}`;
 }
 
+/**
+ * The row tooltip: `Archived Nov 13, 2026 at 2:04 PM · Started Nov 12, 2026
+ * at 9:30 AM`. An unparseable half is left out; both leaves an empty string.
+ */
 export function archivedChatTimeTooltip(
   item: Pick<ArchivedChatListEntry, 'archivedAt' | 'createdAt'>,
 ): string {

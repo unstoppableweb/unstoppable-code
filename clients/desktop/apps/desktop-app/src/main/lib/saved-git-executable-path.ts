@@ -1,5 +1,16 @@
 import { statPreferencesFile } from './preferences-store';
 
+/*
+ * The saved Git path that spawn-time resolution checks on every Linux Git
+ * launch (CAN-6897). It is read through the preferences store's public read
+ * and kept while preferences.json, the preferences document's own file, keeps
+ * the same device, inode, size, modification and change times. Every writer
+ * replaces the file atomically, so a write changes that identity. A file
+ * changed within the settle window, a timestamp in the future, or a file that
+ * cannot be stat'ed is read again on every launch, as before.
+ */
+
+/** Timestamps closer to now than this may not yet reflect a write. */
 const SETTLE_WINDOW_MS = 3_000;
 
 let remembered:
@@ -39,6 +50,10 @@ async function preferencesFileIdentity(now: number): Promise<string | null> {
   return [dev, ino, size, mtimeNs, ctimeNs].join(':');
 }
 
+/**
+ * The saved Git path, read with `load` unless preferences.json is unchanged
+ * and settled. `clock` is the time the settle window is measured against.
+ */
 export async function readSavedGitExecutablePath(
   load: () => Promise<string | null>,
   clock: () => number = Date.now,

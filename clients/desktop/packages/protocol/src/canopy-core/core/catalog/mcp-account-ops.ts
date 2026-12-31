@@ -13,7 +13,6 @@ import {
   inherentOperationErrorSchema,
   keyedOperationErrorSchema,
 } from '../shared';
-import { McpAccountReauthReportSchema } from './mcp-account-reauth';
 import { CATALOG_GRANTS } from './operations';
 import { CANOPY_JSON_ID_PATTERN } from '../../../canopy-json';
 import { McpScopeAccountsListSchema } from '../integration/mcp-scope-accounts';
@@ -25,6 +24,12 @@ import {
 } from '../integration/mcp-account';
 import { isAccountMcpSignInPath } from '../../../mcp-servers';
 
+/**
+ * Reply bounds (CAN-9911 S12): every daemon answer is capped on the wire so a
+ * cloud reply the daemon passes on can never grow main's memory without limit.
+ * Tool names follow `tools.set`'s own cap; a reply past a bound fails its
+ * schema instead of reaching the renderer.
+ */
 export const MCP_ACCOUNT_REPLY_LIMITS = {
   connections: 1000,
   tools: 1000,
@@ -58,6 +63,7 @@ const AccountMcpConnectionSchema = z.object({
   isDefault: z.boolean().optional(),
 });
 
+/** A PENDING row's refused sign-in code (CAN-4451), the only `lastError` sent (CAN-9913). */
 export function mcpAccountSignInError(
   status: unknown,
   lastError: unknown,
@@ -69,6 +75,7 @@ export function mcpAccountSignInError(
     : null;
 }
 
+/** Summary omits routeId and enabledTools (non-secret metadata). */
 const AccountMcpConnectionSummarySchema = AccountMcpConnectionSchema.omit({
   routeId: true,
   enabledTools: true,
@@ -81,29 +88,51 @@ const AccountMcpUpstreamToolSchema = z.object({
   readOnly: z.boolean().optional(),
 });
 
+/** Error codes for account connection operations. */
 const ACCOUNT_ERROR_CODES = [
   'core.catalog.mcpAccount.connectionFailed',
   'core.catalog.mcpAccount.accountUnavailable',
+  // Pre-effect daemon declines (CAN-9911 S12): nothing reached the cloud, so
+  // Electron main may run the operation in process.
   'core.catalog.mcpAccount.hostUnattached',
   'core.catalog.mcpAccount.notProvisioned',
   'core.catalog.mcpAccount.accountMismatch',
+  // The cloud lacks mcp-connections-v1; no connections request was sent.
   'core.catalog.mcpAccount.capabilityUnavailable',
+  // The daemon session ended after a write may have been sent; never replayed.
   'core.catalog.mcpAccount.daemonUnavailable',
+  // A write reached the cloud but its result is unknown (lost reply, timeout,
+  // gateway timeout, unreadable acknowledgement): never a failure or success,
+  // and never retried blindly.
   'core.catalog.mcpAccount.outcomeUnknown',
 ] as const;
 
+/**
+ * MCP account connection id matching the core id alphabet
+ * (`CANOPY_JSON_ID_PATTERN` / `validateId`). Rejects path dot segments
+ * (`.`, `..`), slashes, percent-encoded traversal, and control characters
+ * before the daemon interpolates `id` into cloud REST URLs.
+ */
 const McpAccountConnectionIdSchema = z
   .string()
   .min(1)
   .max(512)
   .regex(CANOPY_JSON_ID_PATTERN);
 
+/** Params for the id-only ops (get, disconnect, tools.listUpstream). */
 const McpAccountIdParamsSchema = z.strictObject({
   id: McpAccountConnectionIdSchema,
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
+/**
+ * Minor schema revision 2 of `core.catalog.mcpAccount.get` (protocol rule
+ * 5): a caller that sends `revision: 2` may receive a PENDING row's sign-in
+ * code in `lastError`; without it the result is the version-1 row. Main's
+ * sign-in await sends it only to a daemon that advertises it (CAN-9913).
+ */
 export const CORE_CATALOG_MCP_ACCOUNT_GET_SIGN_IN_REVISION = 2;
+// Only callers requesting revision 2 receive the reduced copy receipt.
 export const MCP_ACCOUNT_COPY_SUMMARY_REVISION = 2;
 export const CORE_CATALOG_MCP_ACCOUNT_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
@@ -136,16 +165,20 @@ const McpAccountToolsListUpstreamResultSchema = z.strictObject({
     .max(MCP_ACCOUNT_REPLY_LIMITS.tools),
 });
 
-const McpAccountReauthReportParamsSchema = McpAccountReauthReportSchema.extend({
-  _meta: CanopyQueryRequestMetadataSchema.optional(),
-});
-
+/**
+ * `full` (Electron main's own readers, CAN-9911 S2): full rows, the account's
+ * scope claims and when the cloud answered, from the daemon's 60 s
+ * per-account cache. `fresh` drops that cache first. Without `full` (the
+ * settings window's refresh) the list is read from the cloud and answered as
+ * summaries, as in version 1.
+ */
 const McpAccountListParamsSchema = z.strictObject({
   full: z.boolean().optional(),
   fresh: z.boolean().optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
+/** A summary, plus `routeId` and `enabledTools` on a `full` answer. */
 const AccountMcpConnectionListRowSchema =
   AccountMcpConnectionSummarySchema.extend({
     routeId: AccountMcpConnectionSchema.shape.routeId.optional(),
@@ -159,18 +192,26 @@ const McpAccountListResultSchema = z.strictObject({
   connections: z
     .array(AccountMcpConnectionListRowSchema)
     .max(MCP_ACCOUNT_REPLY_LIMITS.connections),
+  /** The cloud's "All projects" claims for the CAN-8553 fills (`full` only). */
   scopeAccounts: McpScopeAccountsListSchema.extend({
     claims: ScopeClaims.max(MCP_ACCOUNT_REPLY_LIMITS.connections),
     storedClaims: StoredScopeClaims.unwrap()
       .max(MCP_ACCOUNT_REPLY_LIMITS.connections)
       .optional(),
   }).optional(),
+  /** Epoch ms the cloud answered the cached list (`full` only). */
   fetchedAt: z.number().int().nonnegative().optional(),
 });
 export type McpAccountListResult = z.output<typeof McpAccountListResultSchema>;
 
 const ACCOUNT_ERROR = inherentOperationErrorSchema([...ACCOUNT_ERROR_CODES]);
 
+/**
+ * A copy's own refusals (CAN-10237), beside the account codes: the cloud's
+ * typed answers to the start, and `secretSlotRefused` when the stored server,
+ * its configuration, its URL or a consented slot no longer matches what the
+ * person agreed to (nothing is sent).
+ */
 export const CORE_CATALOG_MCP_ACCOUNT_COPY_CODES = [
   'core.catalog.mcpAccount.secretSlotRefused',
   'core.catalog.mcpAccount.invalidHeaders',
@@ -180,6 +221,10 @@ export const CORE_CATALOG_MCP_ACCOUNT_COPY_CODES = [
   'core.catalog.mcpAccount.busy',
 ] as const;
 
+/**
+ * The started connection, or the cloud's sign-in for an OAuth server, which
+ * the desktop opens (`signInPath` through an auth link for the account).
+ */
 const McpAccountLoginSchema = z.strictObject({
   authorizationUrl: z
     .string()
@@ -277,6 +322,7 @@ export const CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS =
         'core.catalog.mcpAccount.reauthRequired',
       ]),
     ),
+    // Version 2 (CAN-9911 S2): full rows, claims and fetchedAt on `full`.
     'core.catalog.mcpAccount.list': accountQuery(
       McpAccountListParamsSchema,
       McpAccountListResultSchema,
@@ -285,6 +331,11 @@ export const CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS =
     ),
   });
 
+/**
+ * The trusted desktop sends typed credentials once, after native consent.
+ * Only this hop carries the curated catalog's token endpoint pin and returns
+ * the cloud login path. A saved server uses copyDeviceServer instead.
+ */
 const DaemonMcpAccountConnectParamsSchema =
   McpAccountConnectParamsSchema.safeExtend({
     oauthClient: McpAccountConnectParamsSchema.shape.oauthClient
@@ -321,6 +372,7 @@ export type DaemonMcpAccountConnectResult = z.output<
   typeof DaemonMcpAccountConnectResultSchema
 >;
 
+/** The daemon account session is lease-bound and restricted to the proven desktop peer. */
 export const CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.integration.mcpAccount.connect': defineCanopyInstruction({
@@ -365,10 +417,6 @@ export const CORE_CATALOG_MCP_ACCOUNT_INSTRUCTION_DEFINITIONS =
         ...ACCOUNT_ERROR_CODES,
         'core.catalog.mcpAccount.notFound',
       ]),
-    ),
-    'core.catalog.mcpAccount.reauth.report': accountInstruction(
-      McpAccountReauthReportParamsSchema,
-      z.strictObject({}),
     ),
     'core.catalog.mcpAccount.tools.set': accountInstruction(
       McpAccountToolsSetParamsSchema,

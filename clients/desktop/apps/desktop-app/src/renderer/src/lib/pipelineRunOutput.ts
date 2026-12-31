@@ -32,6 +32,7 @@ function createEmptyBufferEntry(): BufferedStepOutput {
   };
 }
 
+/** Buffer key for one physical job step's live output stream. */
 function createStepOutputBufferKey(
   executionId: string,
   jobId: string,
@@ -175,6 +176,19 @@ export function getStepOutputLines(
   return lines;
 }
 
+export function clearExecutionStepOutput(
+  buffer: StepOutputBuffer,
+  executionId: string,
+): StepOutputBuffer {
+  const executionPrefix = `${executionId}\0`;
+  const entries = Object.entries(buffer).filter(
+    ([key]) => !key.startsWith(executionPrefix),
+  );
+  return entries.length === Object.keys(buffer).length
+    ? buffer
+    : Object.fromEntries(entries);
+}
+
 function findLineOverlap(
   persistedLines: string[],
   bufferedLines: string[],
@@ -236,6 +250,10 @@ export function mergeStepOutputLines(
     return persistedLines;
   }
 
+  // During a live run, the in-memory buffer commonly contains the complete
+  // stream while the persisted read captured an earlier prefix. Prefer the
+  // complete buffer in that case instead of appending it and duplicating every
+  // persisted line.
   if (
     bufferedLines.length >= persistedLines.length &&
     persistedLines.every((line, index) => bufferedLines[index] === line)
@@ -247,6 +265,45 @@ export function mergeStepOutputLines(
   return [...persistedLines, ...bufferedLines.slice(overlap)];
 }
 
+// ---------------------------------------------------------------------------
+// Snapshot-plus-stream reconciliation (log catch-up)
+//
+// Joins one persisted step log snapshot with the live output events of the
+// same log, so a view that was hidden (and dropped its live buffer) can be
+// revealed without losing or duplicating output.
+//
+// Coordinator contract:
+//
+// 1. Register interest in the exact log identity, and start buffering its
+//    events (bounded by bytes), BEFORE reading the snapshot with
+//    `readStepLog(locator, { format: 'text' })`.
+// 2. When the read responds, call `reconcileStepLogSnapshot` with every
+//    buffered event, then drop the buffer unless the result is `stale`.
+//    Event arrival order relative to the response does not matter: older
+//    generations are ignored and newer ones mark the log stale.
+// 3. Feed each later event to `applyStepLogOutputEvent`.
+// 4. While a positioned log is `stale`, keep buffering events (including the
+//    one that made it stale), issue at most one re-read (one in flight plus a
+//    dirty marker), and reconcile that snapshot with the buffer, passing the
+//    stale log as `previous`. A re-read that makes no progress degrades to
+//    the heuristic instead of re-reading again.
+// 5. A heuristic log with `upgradeAvailable` may be re-read once, the same
+//    way, to upgrade it to a positioned join.
+// 6. Re-read once more when the step reaches a terminal state. A writer may
+//    emit before its append lands, so a reveal that raced the last append
+//    sees no later event to expose the gap; the terminal read is complete
+//    because every writer settles its log before the step settles. It also
+//    corrects anything positions cannot describe (a step script writing to
+//    its own log path, a failed write).
+// 7. On buffer overflow, drop the buffer and re-read as in (4).
+//
+// For agent steps the rich transcript source is the same file as the plain
+// log for every current writer, so one positioned snapshot serves both.
+//
+// Nothing here queues events: the caller owns the only buffer and bounds it.
+// ---------------------------------------------------------------------------
+
+/** One physical step log: the exact interest key for its output events. */
 export interface StepLogIdentity {
   executionId: string;
   jobId: string;
@@ -256,22 +313,45 @@ export interface StepLogIdentity {
   recovery?: number;
 }
 
+/** A persisted snapshot as returned by `readStepLog`. */
 export type StepLogSnapshot = StepLogReadResult;
 
+/** Byte-exact join of a positioned snapshot with the events after it. */
 export interface PositionedStepLog {
   mode: 'positioned';
   generation: number;
+  /**
+   * Persisted content up to `byteLength`, decoded: from byte 0, or for a log
+   * over the read limit its last lines after a line that says so. Only
+   * `byteLength` places later output, so where the text starts doesn't matter.
+   */
   text: string;
   byteLength: number;
+  /**
+   * A chunk could not be joined: it starts past `byteLength` (its preceding
+   * bytes were never observed) or it belongs to a newer generation (the log
+   * was replaced). Content stops at the last contiguous byte until re-read.
+   */
   stale: boolean;
 }
 
+/**
+ * Textual-overlap reconciliation — the pre-existing behavior — used when the
+ * snapshot carries no generation (no live positioned writer in this process,
+ * a read overlapping a truncation, a `lines` read, or aggregated
+ * descendant output) or after a positioned join stopped making progress.
+ */
 export interface HeuristicStepLog {
   mode: 'heuristic';
   identity: StepLogIdentity;
   snapshotLines: string[];
   live: StepOutputBuffer;
+  /**
+   * Positioned output of this exact log was seen, so one `text` re-read will
+   * probably return a generation and allow a byte-exact join.
+   */
   upgradeAvailable: boolean;
+  /** Produced after a positioned join made no progress; never upgrades. */
   degraded: boolean;
 }
 
@@ -281,6 +361,7 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }
 
+/** UTF-8 bytes and UTF-16 units of the character starting at `index`. */
 function utf8CharacterAt(
   text: string,
   index: number,
@@ -296,9 +377,15 @@ function utf8CharacterAt(
   ) {
     return { bytes: 4, units: 2 };
   }
+  // Other BMP characters, and lone surrogates, which UTF-8 writers encode as
+  // the three-byte replacement character.
   return { bytes: 3, units: 1 };
 }
 
+/**
+ * The part of `text` after its first `byteOffset` UTF-8 bytes, or undefined
+ * when that offset falls inside a character (an incoherent position).
+ */
 function sliceAfterUtf8Bytes(
   text: string,
   byteOffset: number,
@@ -313,6 +400,7 @@ function sliceAfterUtf8Bytes(
   return bytes === byteOffset ? text.slice(index) : undefined;
 }
 
+/** Cheap sanity bound: every UTF-16 unit encodes to one to three bytes. */
 function isCoherentPosition(
   data: string,
   position: StepOutputLogPosition,
@@ -346,6 +434,7 @@ function eventMatchesStepLog(
   );
 }
 
+/** Mirrors the `readStepLog` `lines` shape: CRLF-normalized, no final ''. */
 function toLogLines(text: string): string[] {
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   if (lines.length > 0 && lines[lines.length - 1] === '') {
@@ -359,6 +448,8 @@ function applyPositionedEvent(
   event: StepOutputEvent,
 ): PositionedStepLog {
   const position = event.logPosition;
+  // Every persisted chunk of a positioned log is positioned; an unpositioned
+  // event of the same log was emitted but never persisted.
   if (!position || position.generation < log.generation) return log;
   if (
     position.generation > log.generation ||
@@ -402,6 +493,17 @@ function createHeuristicStepLog(
   };
 }
 
+/**
+ * Joins a snapshot with the events buffered since interest was registered.
+ *
+ * A snapshot with a generation and raw `text` is joined byte-exactly: events
+ * wholly inside it are dropped, a straddling event is sliced at the snapshot
+ * end, and later events are appended in order. Older generations are
+ * ignored; a newer generation or a gap marks the log `stale`. Anything else
+ * falls back to the textual-overlap heuristic. Pass the previous log when
+ * this is a re-read, so a join that made no progress degrades rather than
+ * re-reading forever.
+ */
 export function reconcileStepLogSnapshot(
   snapshot: StepLogSnapshot,
   bufferedEvents: readonly StepOutputEvent[],
@@ -442,6 +544,10 @@ export function reconcileStepLogSnapshot(
   return log;
 }
 
+/**
+ * Applies one event that arrived after the snapshot response. A stale
+ * positioned log is returned unchanged: keep buffering and re-read.
+ */
 export function applyStepLogOutputEvent(
   log: ReconciledStepLog,
   event: StepOutputEvent,
@@ -463,6 +569,7 @@ export function applyStepLogOutputEvent(
   };
 }
 
+/** Display lines, in the `readStepLog` `lines` shape. */
 export function getReconciledStepLogLines(log: ReconciledStepLog): string[] {
   if (log.mode === 'positioned') return toLogLines(log.text);
   const { identity } = log;
@@ -480,6 +587,10 @@ export function getReconciledStepLogLines(log: ReconciledStepLog): string[] {
   );
 }
 
+/**
+ * Says under a log that its beginning was left out. The log's own first line
+ * says it too, but the view opens at the end and Rich hides that line.
+ */
 export function omittedStepLogFooter(
   lines: readonly string[],
 ): string | undefined {

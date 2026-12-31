@@ -8,10 +8,15 @@ export interface NewTabPanelProps {
   readonly worktreeKey: string;
 }
 
+/**
+ * A new tab: the `+` button's empty tab. It lists what can be opened and,
+ * once a surface opens, closes itself so the chosen panel takes its place.
+ */
 export function NewTabPanel({
   panelId,
   worktreeKey,
 }: NewTabPanelProps): JSX.Element {
+  // Strings, so the selectors stay stable between store updates.
   const layoutKey = usePanelLayoutStore(
     () => findPanelLocation(worktreeKey, panelId)?.layoutKey ?? null,
   );

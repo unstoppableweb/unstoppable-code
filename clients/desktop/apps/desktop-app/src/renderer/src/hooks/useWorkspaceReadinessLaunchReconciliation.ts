@@ -14,6 +14,7 @@ import { useWorkspaceReadinessLaunchStore } from '@/stores/workspaceReadinessLau
 import { hydratedKeys } from '@/stores/chat/hydration';
 import { useChatStore } from '@/stores/chatStore';
 
+/** Confirmed missing destinations only; unopened chats remain inconclusive. */
 export function useWorkspaceReadinessMissingChats(
   records: LaunchedReadinessFixes,
 ): readonly string[] {
@@ -59,6 +60,12 @@ function currentInventory(): WorkspaceReadinessLaunchInventory {
   };
 }
 
+/**
+ * Clears launch records that the worktree inventory retires: a merged fix
+ * worktree, or a workspace or fix worktree absent from a complete list. A
+ * launch whose first send is still settling is left alone, so a worktree the
+ * list has not caught up with yet is not mistaken for a removed one.
+ */
 export function reconcileWorkspaceReadinessLaunches(): void {
   const launches = useWorkspaceReadinessLaunchStore.getState();
   const records = Object.values(launches.records);
@@ -81,6 +88,11 @@ export function reconcileWorkspaceReadinessLaunches(): void {
   if (obsolete.length > 0) launches.removeLaunches(obsolete);
 }
 
+/**
+ * Keeps launch records reconciled with worktree and PR state while a
+ * readiness surface is mounted. Subscribes outside React so inventory churn
+ * does not re-render the host.
+ */
 export function useWorkspaceReadinessLaunchReconciliation(): void {
   useEffect(() => {
     reconcileWorkspaceReadinessLaunches();

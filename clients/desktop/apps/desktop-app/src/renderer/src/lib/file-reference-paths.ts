@@ -106,6 +106,12 @@ function getParentDirectory(pathValue: string): string {
   });
 }
 
+/**
+ * Convert a file's absolute path into a path the agent can resolve from its
+ * working directory. Files inside the cwd become relative paths; files
+ * outside (sibling repos, attachments, workspace-root files when scoped to a
+ * child repo) keep their absolute path so they remain unambiguous.
+ */
 export function formatFileReferencePath(
   absolutePath: string,
   cwd: string | undefined,
@@ -149,6 +155,13 @@ export function formatFileReferencePath(
     .join(separator);
 }
 
+/**
+ * Resolve the working directory for the chat from the file index. The main
+ * process owns the canonical resolution via `resolveWorktreeCwd`, but the
+ * renderer needs the same answer to render the user message exactly as it
+ * will be sent to the agent. We derive it from the file-index roots so the
+ * renderer never has to round-trip the cwd through IPC.
+ */
 export function getCwdFromFileIndex(
   repos: RepoFileIndex[],
   selectedRepoId: string | undefined,
@@ -162,6 +175,9 @@ export function getCwdFromFileIndex(
   if (workspaceRoot) return workspaceRoot.absolutePath;
   const gitRepo = repos.find((repo) => repo.rootKind === 'git-repo');
   if (gitRepo) return gitRepo.absolutePath;
+  // Cowork and Bot file indexes list the agent cwd itself as a
+  // standalone root with a recognized id. Other standalone roots represent
+  // subdirectories whose parent is the meaningful working directory.
   const managedWorkspaceRoot = repos.find(
     (repo) =>
       repo.rootKind === 'standalone' &&
@@ -181,6 +197,49 @@ export interface RewrittenFileReferences {
   fileReferences: FileReference[];
 }
 
+/**
+ * Rewrite the user message so the same text is shown in the bubble and sent
+ * to the agent. Slate serializes each `@`-mention by inlining the reference's
+ * `displayPath` directly into the message text (`serializeEditorValue` in
+ * `slate-utils.ts`). We walk the references in document order, replacing each
+ * inline occurrence forward from the previous match so repeated references
+ * map to repeated text occurrences. Each reference's `displayPath` is also
+ * updated so badges, clipboard copy, and the persisted transcript stay
+ * consistent with the rendered bubble.
+ */
+/**
+ * Rewrite each reference's `absolutePath` onto `targetCwd` when it currently
+ * points somewhere else, by re-rooting the reference's own root-relative path
+ * (recovered from its `displayPath`) under the target cwd. `displayPath` (and
+ * therefore the serialized message text, which inlines it verbatim via
+ * `serializeEditorValue`) is never touched.
+ *
+ * Why this exists (Task F3 + review fix round 1): the Home composer's `@`
+ * typeahead indexes whatever the draft's branch target resolves to at
+ * pick time — a repo-shadow checkout for `new-worktree`/`branch` targets, a
+ * worktree checkout, or the cowork root — and the draft's pills survive
+ * later target/workspace switches (clearing them would delete user-typed
+ * message content). So by send time a pill's `absolutePath` can point into
+ * a root that is NOT the send target's cwd (the shadow, or a previously
+ * selected worktree). Every send route that dispatches structured
+ * `fileReferences` against a known target cwd runs them through here first.
+ *
+ * Per-reference rules:
+ * - Already inside (or equal to) `targetCwd` → unchanged (picked against
+ *   this target; multi-repo worktree child-repo roots all live under the
+ *   workspace worktree dir, so one containment check covers them).
+ * - Carries `repoName` → unchanged. `repoName` is only set when the pill
+ *   was picked from a multi-root index (`includeRepoName`), where
+ *   `displayPath` may or may not be repo-prefixed — the original root
+ *   cannot be recovered unambiguously from the suffix alone, so the
+ *   reference passes through with its (still correct) display text.
+ * - Otherwise the pill came from a single-root index (repo shadow, cowork
+ *   root, or a single-repo worktree), where `displayPath` IS the path
+ *   relative to that root: verify the `absolutePath` actually ends with the
+ *   `displayPath` segments, then re-root those segments under `targetCwd`.
+ *   Absolute `displayPath`s (attachment-root pills) and any suffix mismatch
+ *   pass through unchanged.
+ */
 export function rewriteFileReferencesForTargetCwd(
   fileReferences: FileReference[],
   targetCwd: string,
@@ -210,9 +269,11 @@ export function rewriteFileReferencesForTargetCwd(
     }
 
     if (reference.repoName) {
+      // Multi-root-sourced pill — original root is ambiguous (see doc).
       return reference;
     }
     if (parseAbsolutePath(reference.displayPath)) {
+      // Absolute displayPath (attachment-root pills) — not root-relative.
       return reference;
     }
 
@@ -266,29 +327,27 @@ function isInsideRoot(
   );
 }
 
-export function rewriteFilePathRoot(
-  filePath: string,
-  rewrites: readonly { readonly fromRoot: string; readonly toRoot: string }[],
-): string {
-  const parsedFile = parseAbsolutePath(filePath);
-  if (!parsedFile || parsedFile.segments.includes('..')) return filePath;
-  const [match] = rewrites
-    .flatMap(({ fromRoot, toRoot }) => {
-      const from = parseAbsolutePath(fromRoot);
-      const to = parseAbsolutePath(toRoot);
-      return from && to && isInsideRoot(parsedFile, from) ? [{ from, to }] : [];
-    })
-    .sort((a, b) => b.from.segments.length - a.from.segments.length);
-  if (!match) return filePath;
-  return buildAbsolutePath({
-    ...match.to,
-    segments: [
-      ...match.to.segments,
-      ...parsedFile.segments.slice(match.from.segments.length),
-    ],
-  });
-}
-
+/**
+ * Re-roots references picked from one multi-root file index onto the
+ * matching roots of another, keyed by `repoId` (the multi-repo working-tree
+ * shape: `WORKSPACE_ROOT_REPO_ID` plus child repo ids — the Home baseline
+ * shadow index deliberately mirrors the real worktree index's repo ids so
+ * this mapping is exact).
+ *
+ * Why this exists: `rewriteFileReferencesForTargetCwd` intentionally passes
+ * `repoName`-carrying pills through untouched (a repo-prefixed `displayPath`
+ * can't be re-rooted unambiguously from its suffix alone). Multi-repo
+ * baseline indexes ARE multi-root, so shadow-picked pills would otherwise
+ * keep pointing into the shadow checkout after a send provisions the real
+ * worktree. Here the source index's roots are still known, so each pill's
+ * root — and therefore its root-relative tail — is recovered by containment
+ * instead of display-path guessing.
+ *
+ * Per-reference rules: already inside some target root → unchanged; inside a
+ * source root whose `repoId` also exists in the target index → re-rooted
+ * under that target root; anything else (unknown root, unmatched repoId) →
+ * unchanged, for the suffix-based fallback to handle.
+ */
 export function rewriteFileReferencesAcrossRepoRoots(
   fileReferences: FileReference[],
   sourceRepos: readonly RepoFileIndex[],
@@ -321,6 +380,9 @@ export function rewriteFileReferencesAcrossRepoRoots(
     if (parsedTargets.some(({ parsed }) => isInsideRoot(parsedFile, parsed))) {
       return reference;
     }
+    // Deepest containing source root wins so a root that nests another
+    // (workspace root containing child repo checkouts) never shadows the
+    // more specific child match.
     const sourceMatch = parsedSources
       .filter(({ parsed }) => isInsideRoot(parsedFile, parsed))
       .sort((a, b) => b.parsed.segments.length - a.parsed.segments.length)[0];
@@ -358,6 +420,8 @@ export function rewriteFileReferencesForCwd(
   let cursor = 0;
   const rewrittenReferences: FileReference[] = [];
   for (const reference of fileReferences) {
+    // Plugin mentions carry a `plugin://` locator, not a path: their display
+    // token is the plugin name and must never be rewritten against the cwd.
     if (isPluginMentionReference(reference)) {
       rewrittenReferences.push(reference);
       continue;

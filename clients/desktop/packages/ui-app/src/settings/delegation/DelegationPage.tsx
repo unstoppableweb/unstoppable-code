@@ -26,6 +26,7 @@ function parseSettings(value: unknown): AccountDelegationSettings {
   };
 }
 
+/** `record` without `field`'s entry. */
 function withoutField<T>(
   record: Partial<Record<DelegationField, T>>,
   field: DelegationField,
@@ -38,20 +39,33 @@ function withoutField<T>(
   return next;
 }
 
+/**
+ * The owner's limits for delegates in their cloud chats (CAN-7571), saved on
+ * the account for every workspace they own and sent to Core with each new
+ * delegate: the Delegation section of Cloud chats. A pick shows while its
+ * save runs and goes back if the save fails; the pickers wait while a save
+ * runs.
+ */
 export function DelegationSection(): JSX.Element {
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy(ACCOUNT_DELEGATION_ERROR_SCOPE);
   const [saved, setSaved] = useState<AccountDelegationSettings | null>(null);
+  // The pick whose save is running, shown until it settles. One save runs
+  // at a time and the pickers wait for it, so no pick is ever queued: each
+  // goes out at once under the session it was made in.
   const [saving, setSaving] = useState<{
     readonly field: DelegationField;
     readonly value: number;
   } | null>(null);
+  // Each field's last failed save; a failure reverts only its own field.
   const [failures, setFailures] = useState<
     Partial<Record<DelegationField, SettingsFailure>>
   >({});
   const [loadError, setLoadError] = useState<SettingsFailure | null>(null);
+  // Bumped by Retry so the load effect runs again.
   const [loadAttempt, setLoadAttempt] = useState(0);
   const mounted = useRef(true);
+  // Set at once on a pick, so a second pick in the same frame is ignored.
   const saveRunning = useRef(false);
 
   useEffect(() => {
@@ -109,14 +123,20 @@ export function DelegationSection(): JSX.Element {
                 action: 'save your choice',
               }),
             }));
+          // A save whose answer was lost may still have landed: show what
+          // the account holds now, not the value from before the pick.
           try {
             const held = parseSettings(
               await client.read('account.settings.delegation.read', {}),
             );
             if (mounted.current) setSaved(held);
-          } catch {}
+          } catch {
+            // Unread, the page keeps the last saved values beside the error.
+          }
         } finally {
           saveRunning.current = false;
+          // Cleared whether or not the page is on screen: a kept page hidden
+          // during the save keeps this state and would stay busy when shown again.
           setSaving(null);
         }
       };
@@ -157,6 +177,13 @@ export function DelegationSection(): JSX.Element {
   );
 }
 
+/**
+ * `/account/delegation`, from before Delegation became a section of Cloud
+ * chats. Both hosts now open Cloud chats for it; a server still answers its
+ * page data for older desktops, so the registry keeps a page for the kind.
+ */
+// `account.delegation` page data is empty, so the page takes no props (it
+// still satisfies the registry's `SettingsPageProps` component type).
 export function DelegationPage(): JSX.Element {
   return <DelegationSection />;
 }

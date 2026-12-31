@@ -14,8 +14,6 @@ import {
   TurnHoverScope,
 } from '@canopy/ui-shared/components/chat/TurnHoverScope';
 import {
-  chatPromptTiming,
-  type ChatPromptTiming,
   computeRemoteControlTurnOutcomes,
   countRemoteControlRecoveredFailures,
   getRemoteControlTurnOutcomeSteps,
@@ -45,13 +43,10 @@ import {
   useLiveThinkingDue,
   WakeTurnBoundary,
   TurnWorkHeader,
-  turnHeaderStartedAt,
-  type TurnStartingSetup,
   ToolApprovalWaitProvider,
   isStartingTurnOutput,
   orderTurnOutcomeSteps,
   resolveTurnCompletionStatus,
-  type TurnTerminalStatus,
   STEP_GROUP_BODY_CLASS,
   useTurnCollapse,
   useGroupToolCalls,
@@ -89,17 +84,10 @@ export function isTurnAwaitingFirstOutput(
 ): boolean {
   return (
     (turnGroup.complete !== true ||
+      // A complete user row alone is not a terminal turn acknowledgement.
       (awaitingTimer &&
-        turnGroup.finalMessageIds.length === 0 &&
-        turnGroup.intermediateMessageIds.every((id) => {
-          const message = messagesById[id];
-          return (
-            message?.role === 'assistant' &&
-            !message.silent &&
-            !message.text.trim() &&
-            !message.parts?.length
-          );
-        }))) &&
+        turnGroup.intermediateMessageIds.length === 0 &&
+        turnGroup.finalMessageIds.length === 0)) &&
     messagesById[turnGroup.userMessageId] !== undefined &&
     !lookup(
       [...turnGroup.intermediateMessageIds, ...turnGroup.finalMessageIds],
@@ -123,6 +111,13 @@ export function isTurnAwaitingFirstOutput(
   );
 }
 
+/**
+ * Whether a chat's only turn is the one its host holds while the chat's
+ * worktree finishes its Git setup. Nothing else runs in a `git-pending`
+ * worktree, so an unanswered first turn there is that held turn, which has
+ * no timer until it dispatches: a host that did not send it still shows it
+ * starting.
+ */
 export function isFirstTurnHeldForSetup(
   turnGroups: readonly RemoteControlChatTurnGroup[],
   messagesById: Readonly<Record<string, RemoteControlChatMessage>>,
@@ -135,27 +130,71 @@ export function isFirstTurnHeldForSetup(
   );
 }
 
+/**
+ * Renders one {@link RemoteControlChatTurnGroup}: the user prompt, the collapsed
+ * "intermediate" tool/thinking steps behind a {@link CollapsedTurnSummary} header
+ * (expandable), then the inline "final" assistant messages. Mirrors the desktop
+ * `TurnGroupRenderer` / web collapsed-turn UX over the neutral store types.
+ *
+ * Messages are looked up by id from `messagesById` (the transcript owns the
+ * flat message map); ids that are not present are skipped.
+ */
 export interface TurnGroupViewProps {
   readonly outputlessAutoResume?: boolean;
+  /** First send is accepted locally and is waiting for its first visible output. */
   readonly starting?: boolean;
-  readonly startingSetup?: TurnStartingSetup;
+  /** A transcript can own the stable live region outside this turn. */
+  readonly startingStatusSlot?: ReactNode;
+  /** The host confirms no results were omitted from this transcript snapshot. */
   readonly resultsComplete?: boolean;
   readonly turnGroup: RemoteControlChatTurnGroup;
   readonly messagesById: Readonly<Record<string, RemoteControlChatMessage>>;
   readonly appIcon?: ReactNode;
+  /**
+   * Turn-level thumbs up/down control (CAN-1521), rendered at the foot of the
+   * turn beside its completion stamp. Omitted when the host does not report
+   * the `turnFeedback` capability, so an unwired host renders nothing rather
+   * than throwing on dispatch.
+   */
   readonly feedbackSlot?: ReactNode;
+  /** Optional host-owned action rendered at the foot of this turn. */
   readonly actionSlot?: ReactNode;
+  /**
+   * The transcript's fallback working indicator, for the send→timer gap on the
+   * last turn only. It renders exactly where this turn's `turn_timer` row would
+   * (after the finals, before {@link actionSlot}) so the indicator does not move
+   * when the real timer frame arrives and takes over.
+   */
   readonly workingSlot?: ReactNode;
+  /** Brings a wake's spawning tool call (or its prompt) into view. */
   readonly onShowSpawningCall?: (target: {
     readonly toolUseId?: string;
     readonly userMessageId?: string;
   }) => void;
+  /**
+   * Opens this turn so the host can bring the call into view. A new object
+   * for each request.
+   */
   readonly revealRequest?: { readonly toolUseId: string };
+  /**
+   * Whether this is the newest turn. Under the clean chat look its reply row
+   * stays in view, as ChatGPT does; older rows show on hover or focus.
+   */
   readonly latest?: boolean;
-  readonly includeSubmissionTime?: boolean;
+  /**
+   * The turn's Agent activity receipts after the transcript placed each run
+   * once across the chat (CAN-4690). Omitted, the turn collects its own.
+   */
   readonly agentArtifacts?: readonly AgentArtifactReceiptV1[];
 }
 
+/**
+ * Map the `*Count` wire summary onto the ui-shared camelCase {@link TurnSummary}.
+ * Note: `TurnSummary.appAdvisor` / `pipelineEditor` are intentionally unset —
+ * the shared protocol summary folds those tool families into `otherCount`, so
+ * they count as tools ("used 2 tools"). Add mappings here if the wire summary
+ * grows dedicated count fields.
+ */
 function toTurnSummary(
   summary: NonNullable<RemoteControlChatTurnGroup['summary']>,
   intermediates: readonly RemoteControlChatMessage[],
@@ -255,6 +294,7 @@ function readAskUserMatch(message: RemoteControlChatMessage): {
   return null;
 }
 
+/** A message that only carries the turn's completion stamp. */
 function isTimerOnly(message: RemoteControlChatMessage): boolean {
   const parts = message.parts ?? [];
   return (
@@ -264,6 +304,11 @@ function isTimerOnly(message: RemoteControlChatMessage): boolean {
   );
 }
 
+/**
+ * Whether a timer-only message renders a timer row. A settled message whose
+ * timer never completed is an interrupted turn, and ChatPartView renders
+ * nothing for it.
+ */
 function rendersTimerRow(message: RemoteControlChatMessage): boolean {
   return (
     message.status === 'streaming' ||
@@ -294,15 +339,17 @@ function TurnGroupViewImpl({
   onShowSpawningCall,
   revealRequest,
   latest = false,
-  includeSubmissionTime = false,
-  starting: showStarting = false,
-  startingSetup,
+  starting = false,
+  startingStatusSlot,
   agentArtifacts,
   resultsComplete: hostResultsComplete = false,
 }: TurnGroupViewProps): JSX.Element {
-  const complete = !showStarting && turnGroup.complete === true;
+  const complete = turnGroup.complete === true;
   const askUserInteraction = useAskUserQuestionInteraction();
   const visualHost = useChatVisualHost();
+  // Clean chat look: the turn opens with "Working for 28s" and, once done,
+  // its folded steps' header reads "Worked for 3m 24s". Every step between
+  // two replies is one line; the running turn's tail shimmers what it does.
 
   const groupToolCalls = useGroupToolCalls();
   const [collapsed, setCollapsed] = useTurnCollapse(complete);
@@ -321,6 +368,8 @@ function TurnGroupViewImpl({
     ],
     messagesById,
   );
+  // Receipts may sit on any assistant row of the turn, folded or not, so the
+  // tiles read every intermediate and final message in order.
   const assistantMessages = useMemo(
     () =>
       lookup(
@@ -329,20 +378,31 @@ function TurnGroupViewImpl({
       ),
     [turnGroup.intermediateMessageIds, turnGroup.finalMessageIds, messagesById],
   );
+  const showStarting =
+    starting && isTurnAwaitingFirstOutput(turnGroup, messagesById);
+  // The completion stamp closes the turn, so the capability tiles sit above
+  // it, as they do on desktop.
   const lastFinal = finals[finals.length - 1];
   const trailingTimer =
     lastFinal !== undefined && isTimerOnly(lastFinal) ? lastFinal : undefined;
   const summary: TurnSummary = turnGroup.summary
     ? toTurnSummary(turnGroup.summary, intermediates)
     : {};
-  const { timerData, turnSettled, recordedEnd, timer, runId } = readTurnHeader(
-    assistantMessages,
-    lastFinal,
-    includeSubmissionTime && user?.role === 'user'
-      ? chatPromptTiming(user)
-      : undefined,
-    user?.createdAtMs,
+  const timerMessages = [...intermediates, ...finals].filter((message) =>
+    message.parts?.some((part) => part.kind === 'turn_timer'),
   );
+  const timerMessage =
+    timerMessages[timerMessages.length - 1] ?? finals[finals.length - 1];
+  const timerData = timerMessage?.parts?.find(
+    (part) => part.kind === 'turn_timer',
+  )?.data;
+  // Only a completion stamp settles the turn; its unresolved calls then
+  // render interrupted rather than pending.
+  const turnSettled =
+    isRecord(timerData) && typeof timerData.completedAt === 'number';
+  // A missing result is evidence of an interruption only when the turn has
+  // settled and the host confirms all results are available. Loading every
+  // known id in a bounded snapshot does not prove result completeness.
   const resultsComplete =
     hostResultsComplete &&
     assistantMessages.length ===
@@ -361,6 +421,9 @@ function TurnGroupViewImpl({
       }),
     [complete, turnSettled, timerData, assistantMessages],
   );
+  // Outcomes among the folded steps, matched with results anywhere in the
+  // turn. The Portal carries no safety receipt, so a denial is recognized by
+  // its text, as the step line does.
   const outcomes = useMemo(
     () =>
       computeRemoteControlTurnOutcomes(
@@ -376,6 +439,7 @@ function TurnGroupViewImpl({
       outcomeEvidence,
     ],
   );
+  // How many of the errors a later call of the same kind recovered.
   const recoveredFailed = useMemo(
     () =>
       outcomes.failed === 0
@@ -394,6 +458,8 @@ function TurnGroupViewImpl({
       outcomeEvidence,
     ],
   );
+  // The blocked, errored and interrupted steps behind `outcomes`, for the
+  // outcome tooltip; most turns have none, so nothing is collected for them.
   const outcomeSteps = useMemo(
     () =>
       outcomes.blocked === 0 &&
@@ -418,7 +484,20 @@ function TurnGroupViewImpl({
       outcomeEvidence,
     ],
   );
+  const endReason = isRecord(timerData) ? timerData.endReason : undefined;
+  // One resolved end for the summary, header and footer: a recorded failure
+  // or cancellation, then the projected restart evidence, then any
+  // interrupted step. Nothing terminal while the turn runs.
+  const recordedEnd =
+    timerMessage?.status === 'failed' || timerMessage?.status === 'cancelled'
+      ? timerMessage.status
+      : endReason === 'failed' ||
+          endReason === 'cancelled' ||
+          endReason === 'interrupted'
+        ? endReason
+        : undefined;
   const completionStatus = resolveTurnCompletionStatus({
+    // A failed or cancelled row has ended even before its group says so.
     settled:
       complete ||
       turnSettled ||
@@ -429,6 +508,9 @@ function TurnGroupViewImpl({
   });
   const outcome =
     completionStatus === 'complete' ? undefined : completionStatus;
+  // Clicking the outcome, or a tooltip entry, reveals that call the way a
+  // wake's spawning call is revealed: the turn and its step group open, and
+  // the row scrolls into view with the call-focus ring.
   const firstOutcomeStep = outcomeSteps[0];
   const onJumpToOutcome =
     onShowSpawningCall && firstOutcomeStep
@@ -438,9 +520,19 @@ function TurnGroupViewImpl({
           })
       : undefined;
   const foldable = complete && intermediates.some(hasFoldableContent);
+  // Opened as saved state, so the person can collapse the turn again.
   useEffect(() => {
     if (revealRequest) setCollapsed(false);
   }, [revealRequest, setCollapsed]);
+  // A pending projected question must remain visible without asking the user
+  // to discover it inside the collapsed agent-steps row. Match the
+  // intermediate transcript block using the same Claude/Codex rules as the
+  // card renderer.
+  // Only an UNANSWERED projection forces the turn open — that is the card the
+  // user must not miss. Answered projections exist to converge the tool row
+  // to its read-only answered state (CAN-2608 retains them indefinitely for
+  // App Advisor), and pinning those turns expanded forever would make every
+  // historical question turn non-collapsible.
   const hasProjectedAskUser =
     askUserInteraction !== null &&
     intermediates.some((message) => {
@@ -457,6 +549,7 @@ function TurnGroupViewImpl({
   const showTrailingTimer =
     trailingTimer !== undefined &&
     (!foldable || !isExpanded || expandedMessages.includes(trailingTimer));
+  // The actions and thumbs ride in the timer row only when it renders.
   const inTimerRow =
     showTrailingTimer &&
     trailingTimer !== undefined &&
@@ -469,6 +562,10 @@ function TurnGroupViewImpl({
       {feedbackSlot}
     </span>
   ) : undefined;
+  const timer = readTurnHeaderTimer(timerData);
+  // The reply's Copy button copies the answer, or every reply text when the
+  // turn has no final message, under either chat look (CAN-4704).
+  // A person's steer shown among the finals is never reply text (CAN-10308).
   const textOf = (messages: readonly RemoteControlChatMessage[]): string =>
     messages
       .filter(isTurnReplyMessage)
@@ -476,6 +573,8 @@ function TurnGroupViewImpl({
       .filter((text) => text.trim() !== '')
       .join('\n\n');
   const replyCopyText = textOf(finals) || textOf(intermediates);
+  // A finished plan turn copies its plan instead of its prose, and keeps the
+  // action while the plan's Markdown is unavailable (CAN-5354).
   const planCopy = useRemoteControlTurnPlanCopy(assistantMessages, complete);
   const collapsedVisuals = intermediates.flatMap((message) =>
     (message.parts ?? []).flatMap((part, index) => {
@@ -494,6 +593,8 @@ function TurnGroupViewImpl({
         : [];
     }),
   );
+  // Segment every clean turn so step spacing does not depend on provider
+  // message boundaries. Detail controls folding, not the step container.
   const cleanSegments = segmentCleanTurn(
     (foldable && !isExpanded
       ? finals
@@ -502,6 +603,8 @@ function TurnGroupViewImpl({
         : [...intermediates, ...finals]
     ).filter((message) => message !== trailingTimer),
   );
+  // Agent-sent steers group into runs among the rows the fold shows now;
+  // a step group or any other row ends a run.
   const agentSentRows = useChatAgentSentRunRows(
     cleanSegments.map((segment) =>
       segment.kind === 'message' && segment.message.role === 'user'
@@ -514,6 +617,7 @@ function TurnGroupViewImpl({
     !complete && lastCleanSegment?.kind === 'steps'
       ? lastCleanSegment
       : undefined;
+  // Without grouping, the step still running on screen shimmers itself.
   const shownMessages = [...intermediates, ...finals].filter(
     (message) => message !== trailingTimer,
   );
@@ -524,20 +628,38 @@ function TurnGroupViewImpl({
     ((lastPart.kind === 'tool_use' &&
       !(isRecord(lastPart.data) && lastPart.data.result != null)) ||
       lastPart.kind === 'thinking');
+  // The timer row is the live line's slot while the turn runs; empty while
+  // a step line above already says what the turn does.
   const liveLineInSteps = !groupToolCalls && lastCleanSegment?.kind === 'steps';
+  // A paused turn is not working, so it shows no "Thinking".
   const turnPaused = isTurnTimerPaused({
     pausedAt: timer.pausedAt,
     resumedAt: timer.resumedAt,
   });
+  // Compact: one line a run, in the run's own place. The run the turn is
+  // adding to says what the turn does now. A held call stays on its own
+  // run. After a reply the same place reads "Thinking" until the next run
+  // takes it over, so the work never swaps a row under the turn for one
+  // inside it. The row under the turn then holds no line.
+  // A starting turn already reads "Starting…", and the transcript's own
+  // fallback row covers the gap before the turn's timer: one status at a time.
   const liveLineAfterSteps =
     groupToolCalls &&
     !showStarting &&
     workingSlot == null &&
     liveRun === undefined &&
     !turnPaused;
+  // Compact names a run's line by what comes before it, not by its first
+  // step, so the "Thinking" line after a reply and the run that takes its
+  // place are one row: its held words, its wipe and its open state carry
+  // over when the first call arrives.
   const lineKeyAfter = (index: number): string =>
     `clean-run-after-${index === 0 ? 'start' : cleanSegments[index - 1].key}`;
   const timerRowHoldsNoLine = groupToolCalls || liveLineInSteps || turnPaused;
+  // In Detailed mode the "Thinking" line stands apart from the steps
+  // and shows only after a quiet moment with none running, so it does not
+  // flash between two quick calls. A wait the host names ("Compacting
+  // context…") shows at once.
   const thinkingDue = useLiveThinkingDue(
     !complete && !turnPaused && !stepShimmersOnScreen,
   );
@@ -547,16 +669,20 @@ function TurnGroupViewImpl({
       ? liveLineAfterSteps
       : thinkingDue || (workingStatus !== null && !stepShimmersOnScreen)) ? (
       <ChatToolStepGroup
+        // A line of its own after each reply, so the words it held for the
+        // run before never follow it down the turn.
         key={
           groupToolCalls
             ? lineKeyAfter(cleanSegments.length)
             : `clean-live-${lastCleanSegment?.key ?? 'start'}`
         }
         summary=""
+        // The timer row sits inside its message's text inset already.
         inset={liveLineInSteps || groupToolCalls}
         live={cleanLiveActivity(undefined, workingStatus, approvalWait)}
       />
     ) : null;
+  // Read aloud reads the reply's prose, even on a plan turn (CAN-8467).
   const readAloud =
     complete && replyCopyText.trim() !== '' ? (
       <TurnReadAloudAction
@@ -565,6 +691,8 @@ function TurnGroupViewImpl({
         text={replyCopyText}
       />
     ) : null;
+  // The reply is still typing in (Smooth streaming): its Copy and Read aloud
+  // wait, as the timer row's do.
   const textDrawing = useTurnTextDrawing();
   const fallbackCopy =
     planCopy !== undefined ? (
@@ -585,6 +713,7 @@ function TurnGroupViewImpl({
     <TurnFooterReveal
       completed={complete}
       completionStatus={outcome}
+      // Clean chat look: the reply row is always in view.
       alwaysVisible={true}
       data-testid="chat-turn-action-slot"
     >
@@ -593,6 +722,12 @@ function TurnGroupViewImpl({
   ) : undefined;
 
   return (
+    // The pointer or focus anywhere in the turn reveals its footer (CAN-4278)
+    // and feedback control (CAN-1521). The wrapper reports them and only the
+    // footer's own `TurnHoverScope` restyles, as on desktop: a `group/turn`
+    // class here would restyle the whole turn on every hover.
+    // Clean chat look: the desktop turn's 8px rhythm, with more room under
+    // the prompt than between steps.
     <ToolTurnSettledContext.Provider
       value={outcomeEvidence.settled && outcomeEvidence.resultsComplete}
     >
@@ -642,25 +777,27 @@ function TurnGroupViewImpl({
             )
           )}
 
-          {!complete ? (
+          {showStarting ? (
+            startingStatusSlot === undefined ? (
+              <TurnWorkHeader starting dataTestId="turn-starting-status" />
+            ) : (
+              startingStatusSlot
+            )
+          ) : !complete ? (
             <TurnWorkHeader
-              starting={showStarting}
-              keepInitialStart={includeSubmissionTime}
-              setup={startingSetup}
-              key={runId ?? turnGroup.userMessageId}
               startedAt={timer.startedAt}
               finishedAt={null}
               pausedAt={timer.pausedAt}
               resumedAt={timer.resumedAt}
               accumulatedPausedDurationMs={timer.accumulatedPausedDurationMs}
               live
-              trailing={showStarting ? undefined : actionSlot}
-              dataTestId={
-                showStarting ? 'turn-starting-status' : 'turn-work-header'
-              }
+              trailing={actionSlot}
+              dataTestId="turn-work-header"
             />
           ) : (
             !foldable && (
+              // A finished reply-only turn keeps its header, with nothing to
+              // fold, so the hairline and time stay where they were.
               <TurnWorkHeader
                 live={false}
                 completionStatus={outcome}
@@ -672,6 +809,8 @@ function TurnGroupViewImpl({
             )
           )}
 
+          {/* Agent-sent steers group into runs among the rows the fold
+              shows now; a step group or any other row ends a run. */}
           <AgentSentRunsProvider
             rows={agentSentRows}
             messageText={chatAgentSentRunText}
@@ -691,6 +830,8 @@ function TurnGroupViewImpl({
                   : { elapsedMs: timer.elapsedMs })}
               />
             )}
+            {/* One keyed list, the line after the last reply at its end, so
+                that line is matched with the run that replaces it. */}
             {[...cleanSegments, null].map((segment, index) => {
               if (segment === null) return liveLineAfterSteps ? liveLine : null;
               if (segment.kind === 'message') {
@@ -725,6 +866,7 @@ function TurnGroupViewImpl({
               }
               const done = describeCleanTurnSteps(segment, outcomeEvidence);
               const liveHere = segment === liveRun;
+              // A call reveal opens the folded line that holds the call.
               const holdsRevealedCall =
                 revealRequest !== undefined &&
                 segment.messages.some(({ message }) =>
@@ -781,12 +923,16 @@ function TurnGroupViewImpl({
                 {...(inTimerRow
                   ? {
                       turnTimerStampAccessory: feedback,
+                      // Like desktop, the turn actions follow the elapsed label.
                       turnTimerTrailing: actions,
                     }
                   : {})}
+                // ChatTranscript separates turns with an 8px column gap. Only the
+                // turn's last row borders that gap; a row below keeps the full margin.
                 turnTimerHostTurnGap={workingSlot == null}
-                turnTimerOutcomeInHeader={complete}
                 turnTimerLiveLine={timerRowHoldsNoLine ? null : liveLine}
+                // Copy rides in the timer row only when it renders; otherwise the
+                // actions row below carries it, so a reply never shows two.
                 {...(inTimerRow && complete
                   ? planCopy !== undefined
                     ? { turnTimerPlanCopy: planCopy }
@@ -801,10 +947,14 @@ function TurnGroupViewImpl({
               />
             )}
 
+            {/* Compact: a live run's line already says what the turn does,
+                so the transcript's fallback row steps aside for it. */}
             {!showStarting &&
               !(groupToolCalls && liveRun !== undefined) &&
               workingSlot}
 
+            {/* Without a timer row, Copy, the actions and thumbs get a row of
+          their own. */}
             {!inTimerRow &&
               (actions || feedback || (fallbackCopy && !textDrawing)) &&
               !!complete && (
@@ -813,6 +963,8 @@ function TurnGroupViewImpl({
                   data-testid="chat-turn-actions"
                 >
                   <>
+                    {/* Like the timer row's, Copy and Read aloud wait until
+                        the reply has finished typing in. */}
                     {textDrawing ? null : fallbackCopy}
                     {textDrawing ? null : readAloud}
                     <TurnFooterReveal
@@ -843,6 +995,8 @@ function reportTurnPointerLeave(event: MouseEvent<HTMLElement>): void {
   setTurnHover(event.currentTarget, 'pointer', false);
 }
 
+// Focus anywhere in the turn reveals its footer, as hover does; focus moving
+// within the turn keeps it revealed.
 function reportTurnFocus(event: FocusEvent<HTMLElement>): void {
   setTurnHover(event.currentTarget, 'focus', true);
 }
@@ -853,6 +1007,7 @@ function reportTurnBlur(event: FocusEvent<HTMLElement>): void {
   setTurnHover(event.currentTarget, 'focus', false);
 }
 
+/** A reply's text: its whole-message text, or else its text parts. */
 function replyTextOf(message: RemoteControlChatMessage): string {
   if (message.text.trim() !== '') return message.text;
   return (message.parts ?? [])
@@ -869,102 +1024,27 @@ function replyTextOf(message: RemoteControlChatMessage): string {
     .join('\n\n');
 }
 
-export function readTurnHeader(
-  messages: readonly RemoteControlChatMessage[],
-  lastFinal: RemoteControlChatMessage | undefined,
-  submission?: ChatPromptTiming,
-  hostPromptAt?: number,
-): {
-  timerData: unknown;
-  turnSettled: boolean;
-  recordedEnd: TurnTerminalStatus | undefined;
-  timer: ReturnType<typeof readTurnHeaderTimer>;
-  timerId: string | undefined;
-  runId: string | undefined;
-} {
-  const timerMessages = messages.filter((message) =>
-    message.parts?.some((part) => part.kind === 'turn_timer'),
-  );
-  const currentTimer = timerMessages[timerMessages.length - 1];
-  const timerMessage = currentTimer ?? lastFinal;
-  const timerData = timerMessage?.parts?.find(
-    (part) => part.kind === 'turn_timer',
-  )?.data;
-  const turnSettled =
-    isRecord(timerData) && typeof timerData.completedAt === 'number';
-  const endReason = isRecord(timerData) ? timerData.endReason : undefined;
-  const recordedEnd =
-    timerMessage?.status === 'failed' || timerMessage?.status === 'cancelled'
-      ? timerMessage.status
-      : endReason === 'failed' ||
-          endReason === 'cancelled' ||
-          endReason === 'interrupted'
-        ? endReason
-        : undefined;
-  const timerId = currentTimer?.messageId;
-  const resumed =
-    timerMessages.length > 1 ||
-    (isRecord(timerData) && timerData.resumedTurnTimer === true);
-  return {
-    timerData,
-    turnSettled,
-    recordedEnd,
-    timerId,
-    runId: resumed ? timerId : undefined,
-    timer: readTurnHeaderTimer(
-      timerData,
-      resumed ? undefined : submission,
-      hostPromptAt,
-    ),
-  };
-}
-
 function readNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value)
     ? value
     : undefined;
 }
 
-function readTurnHeaderTimer(
-  data: unknown,
-  submission?: ChatPromptTiming,
-  hostPromptAt?: number,
-): {
+/** A turn timer part's times, as the clean chat look's header reads them. */
+function readTurnHeaderTimer(data: unknown): {
   startedAt?: number;
   pausedAt?: number;
   resumedAt?: number;
   accumulatedPausedDurationMs?: number;
   elapsedMs?: number;
 } {
-  const submittedAt = submission?.startedAt;
-  if (data === undefined && submittedAt !== undefined && submittedAt > 0)
-    return { startedAt: submittedAt };
   if (!isRecord(data)) return {};
-  const hostStart = readNumber(data.startedAt);
-  const startedAt = turnHeaderStartedAt(hostStart, submittedAt);
-  const hostOrigin =
-    hostPromptAt !== undefined && hostPromptAt > 0
-      ? Math.min(hostPromptAt, hostStart ?? hostPromptAt)
-      : hostStart;
-  let offset = 0;
-  if (hostOrigin !== undefined && submission && submission.startedAt > 0) {
-    if (hostOrigin < submission.startedAt) {
-      offset = submission.startedAt - hostOrigin;
-    } else if (
-      submission.acknowledgedAt !== undefined &&
-      hostOrigin > submission.acknowledgedAt
-    ) {
-      offset = submission.acknowledgedAt - hostOrigin;
-    }
-  }
-  const localTime = (value: unknown): number | undefined => {
-    const time = readNumber(value);
-    return time === undefined ? undefined : time + offset;
-  };
-  const completedAt = localTime(data.completedAt);
-  const pausedAt = localTime(data.pausedAt);
-  const resumedAt = localTime(data.resumedAt);
+  const startedAt = readNumber(data.startedAt);
+  const completedAt = readNumber(data.completedAt);
+  const pausedAt = readNumber(data.pausedAt);
+  const resumedAt = readNumber(data.resumedAt);
   const pausedMs = readNumber(data.accumulatedPausedDurationMs);
+  // Keep timer pause accounting, including a saved pause without a total.
   const elapsedSecond =
     completedAt === undefined
       ? null
@@ -978,6 +1058,10 @@ function readTurnHeaderTimer(
   };
 }
 
+/**
+ * Memoized so settled turn groups skip re-render during streaming (CLAUDE.md).
+ * The scope lets the turn's footer wait for a reply that is still typing in.
+ */
 export const TurnGroupView = memo(function TurnGroupView(
   props: TurnGroupViewProps,
 ): JSX.Element {

@@ -1,3 +1,15 @@
+/*
+ * Owner-only named pipe server for Node on Windows. Every instance is created
+ * with an explicit descriptor (owner = token user, protected DACL, one allow
+ * ACE for that user), so no default-DACL instance ever exists. Connected
+ * instances reach JS as fds in Node's CRT, for `new net.Socket({ fd })`.
+ * Each fd comes with a duplicated HANDLE for a lazy read after client input
+ * (CAN-6986): the impersonation token's user compared
+ * with the server's (the SID itself never leaves this file), its integrity,
+ * AppContainer, restricted and elevation state, and the client-reported pid
+ * and session, which are hints only (a client can set its reported pid).
+ * JS contract: packages/core-platform/src/endpoints/windows-pipe.ts.
+ */
 #ifndef _WIN32
 #error "windows-pipe-security is Windows-only."
 #endif
@@ -24,19 +36,22 @@
 #include <uv.h>
 
 #define RING_CAP 32u
-#define SID_CAP 256
+#define SID_CAP 256 /* SID text is at most 183 characters */
 #define SDDL_CAP 512
 #define PIPE_BUFFER 65536
+/* Version of the peer record below; JS reads it as `peerCapture`. */
 #define PEER_CAPTURE 3u
 
+/* Client token facts read after first input. No SID, no path. */
 typedef struct {
-  DWORD pid, session;
+  DWORD pid, session; /* reported by the client side: hints, never authority */
   bool has_pid, has_session;
-  DWORD token_error;
+  DWORD token_error; /* ERROR_SUCCESS: the token fields below were read */
   bool same_user, elevated, app_container, restricted;
-  DWORD integrity;
-  bool same_session;
-  bool below_server;
+  DWORD integrity; /* mandatory label RID */
+  /* Token-derived, unlike `session`: the client cannot set these. */
+  bool same_session; /* TokenSessionId equals the server's */
+  bool below_server; /* lower integrity than the server, or elevation differs */
 } peer_t;
 
 typedef struct {
@@ -51,20 +66,20 @@ typedef union {
 
 typedef struct {
   WCHAR *path;
-  PSECURITY_DESCRIPTOR sd;
+  PSECURITY_DESCRIPTOR sd; /* reused for every later instance */
   SECURITY_ATTRIBUTES sa;
-  HANDLE pending;
+  HANDLE pending; /* the instance holding the name until close() */
   HANDLE connect_event, cancel_event, space_event, thread;
   napi_threadsafe_function tsfn;
-  CRITICAL_SECTION lock;
+  CRITICAL_SECTION lock; /* ring, fatal state, and swaps of `pending` */
   conn_t ring[RING_CAP];
-  BYTE user[SECURITY_MAX_SID_SIZE];
-  DWORD integrity, session;
-  bool elevated;
+  BYTE user[SECURITY_MAX_SID_SIZE]; /* the server's token user, for EqualSid */
+  DWORD integrity, session;         /* the server's own label RID and session */
+  bool elevated;                    /* the server's own TokenElevation */
   unsigned head, count;
   DWORD fatal;
   bool fatal_reported, listening, closed;
-  int refs;
+  int refs; /* the external plus the tsfn; touched on the JS thread only */
 } server_t;
 
 static const napi_type_tag SERVER_TAG = {0x6b1f0c2e9d4a4f37ULL, 0xb85e21d7c3a96f04ULL};
@@ -89,12 +104,14 @@ static napi_value throw_type(napi_env env, const char *msg) {
   return NULL;
 }
 
+/* Fixed text plus the Win32 code; never a path or a SID. */
 static napi_value throw_win32(napi_env env, const char *api, DWORD code) {
   char msg[128];
   snprintf(msg, sizeof msg, "%s failed: %lu", api, (unsigned long)code);
   return throw_msg(env, msg);
 }
 
+/* The process token's user. Returns the failing API, or NULL. */
 static const char *process_user(token_user_t *info, DWORD *err) {
   HANDLE token;
   DWORD size;
@@ -111,6 +128,7 @@ static const char *process_user(token_user_t *info, DWORD *err) {
   return api;
 }
 
+/* Token user SID as a LocalAlloc'd string. Returns the failing API, or NULL. */
 static const char *user_sid_text(LPWSTR *text, DWORD *err) {
   token_user_t info;
   const char *api = process_user(&info, err);
@@ -123,6 +141,7 @@ static const char *user_sid_text(LPWSTR *text, DWORD *err) {
   return NULL;
 }
 
+/* Copies SID text as JSON-safe ASCII. */
 static bool ascii_sid(LPCWSTR text, char *out, size_t cap) {
   size_t i;
   for (i = 0; text[i]; i++) {
@@ -171,6 +190,7 @@ static bool wappend(WCHAR *buf, size_t cap, size_t *len, LPCWSTR text) {
   return true;
 }
 
+/* Owner = user, protected DACL, one allow ACE: FILE_GENERIC_READ|FILE_GENERIC_WRITE. */
 static const char *make_descriptor(server_t *s, DWORD *err) {
   WCHAR sddl[SDDL_CAP];
   size_t len = 0, i;
@@ -195,6 +215,8 @@ static const char *make_descriptor(server_t *s, DWORD *err) {
   return NULL;
 }
 
+/* Integrity RID, elevation, and session of a token; the same reads for
+   the server's own token and for an impersonated client's. */
 static DWORD token_level(HANDLE token, DWORD *integrity, bool *elevated, DWORD *session) {
   union {
     TOKEN_MANDATORY_LABEL label;
@@ -215,6 +237,8 @@ static DWORD token_level(HANDLE token, DWORD *integrity, bool *elevated, DWORD *
   return ERROR_SUCCESS;
 }
 
+/* Keeps the server's own user SID, integrity, elevation and session, which
+   the lazy capture compares each client's token against. */
 static const char *server_user(server_t *s, DWORD *err) {
   token_user_t info;
   HANDLE token;
@@ -239,7 +263,9 @@ static HANDLE create_instance(server_t *s, DWORD first) {
                           PIPE_UNLIMITED_INSTANCES, PIPE_BUFFER, PIPE_BUFFER, 0, &s->sa);
 }
 
+/* ---- peer capture and accept thread ---- */
 
+/* Reads the facts from the client's token; the user is compared, not copied. */
 static DWORD read_token(server_t *s, HANDLE token, peer_t *p) {
   token_user_t user;
   DWORD app = 0, size, session = 0, err;
@@ -260,6 +286,13 @@ static DWORD read_token(server_t *s, HANDLE token, peer_t *p) {
   return ERROR_SUCCESS;
 }
 
+/*
+ * Reads the connected client's identity after its first input, through a
+ * duplicated HANDLE. Impersonation lasts only for
+ * OpenThreadToken; OpenAsSelf checks access as the server. Returns a fatal
+ * code when RevertToSelf or its self-check fails: JavaScript must never resume
+ * as the client, so the caller terminates the process.
+ */
 static DWORD capture_peer(server_t *s, HANDLE h, peer_t *p) {
   HANDLE token = NULL;
   DWORD err = ERROR_SUCCESS;
@@ -277,6 +310,7 @@ static DWORD capture_peer(server_t *s, HANDLE h, peer_t *p) {
     if (token) CloseHandle(token);
     return fatal != ERROR_SUCCESS ? fatal : ERROR_GEN_FAILURE;
   }
+  /* Proof, not promise: a reverted thread has no thread token at all. */
   {
     HANDLE left = NULL;
     DWORD check = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &left) ? ERROR_GEN_FAILURE : GetLastError();
@@ -290,15 +324,18 @@ static DWORD capture_peer(server_t *s, HANDLE h, peer_t *p) {
     err = read_token(s, token, p);
     CloseHandle(token);
   }
+  /* Any failure leaves the client unidentified: never same-user. */
   p->token_error = err == ERROR_SUCCESS && token == NULL ? ERROR_NO_TOKEN : err;
   if (p->token_error != ERROR_SUCCESS) p->same_user = p->same_session = p->below_server = false;
   return ERROR_SUCCESS;
 }
 
+/* Pure wake-up: the queue item carries no ownership. False once the tsfn is closing. */
 static bool wake(server_t *s) {
   return napi_call_threadsafe_function(s->tsfn, NULL, napi_tsfn_nonblocking) != napi_closing;
 }
 
+/* Stops accepting. The pending instance stays open: it holds the name until close(). */
 static void fail(server_t *s, DWORD err) {
   EnterCriticalSection(&s->lock);
   s->fatal = err != ERROR_SUCCESS ? err : ERROR_GEN_FAILURE;
@@ -306,6 +343,7 @@ static void fail(server_t *s, DWORD err) {
   wake(s);
 }
 
+/* Queues a connected handle, waiting for space rather than dropping it. */
 static bool ring_push(server_t *s, HANDLE h, const peer_t *peer) {
   HANDLE waits[2] = {s->space_event, s->cancel_event};
   for (;;) {
@@ -329,11 +367,15 @@ static bool ring_push(server_t *s, HANDLE h, const peer_t *peer) {
   }
 }
 
+/* Hands off the connected pending instance. False when the thread must exit. */
 static bool hand_off(server_t *s, const peer_t *peer) {
   HANDLE connected = s->pending, dup;
+  /* The successor exists before this instance leaves, so the name never has zero instances. */
   HANDLE next = create_instance(s, 0);
   if (next == INVALID_HANDLE_VALUE) {
     DWORD err = GetLastError();
+    /* No successor: deliver a duplicate and keep this instance as `pending`, so the
+       name stays held until close() even after JS closes its socket. */
     if (DuplicateHandle(GetCurrentProcess(), connected, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
       if (!ring_push(s, dup, peer)) return false;
     } else {
@@ -363,6 +405,7 @@ static DWORD WINAPI accept_thread(LPVOID arg) {
     if (err == ERROR_IO_PENDING) {
       DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
       if (w != WAIT_OBJECT_0) {
+        /* `ov` lives on this stack: the I/O must finish before the thread returns. */
         err = w == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
         CancelIoEx(s->pending, &ov);
         GetOverlappedResult(s->pending, &ov, &n, TRUE);
@@ -371,8 +414,8 @@ static DWORD WINAPI accept_thread(LPVOID arg) {
       }
       err = GetOverlappedResult(s->pending, &ov, &n, FALSE) ? ERROR_SUCCESS : GetLastError();
     }
-    if (err == ERROR_PIPE_CONNECTED) err = ERROR_SUCCESS;
-    if (err == ERROR_NO_DATA) {
+    if (err == ERROR_PIPE_CONNECTED) err = ERROR_SUCCESS; /* the client arrived first */
+    if (err == ERROR_NO_DATA) {                           /* the client already left: reuse */
       if (DisconnectNamedPipe(s->pending)) continue;
       err = GetLastError();
     }
@@ -389,6 +432,7 @@ static DWORD WINAPI accept_thread(LPVOID arg) {
   }
 }
 
+/* ---- lifetime (JS thread) ---- */
 
 static void stop_thread(server_t *s) {
   if (!s->thread) return;
@@ -450,6 +494,7 @@ static void server_finalize(napi_env env, void *data, void *hint) {
   server_unref(data);
 }
 
+/* Env teardown can finalize the tsfn before close(); the thread must not outlive it. */
 static void tsfn_finalize(napi_env env, void *data, void *hint) {
   server_t *s = data;
   (void)env;
@@ -459,6 +504,7 @@ static void tsfn_finalize(napi_env env, void *data, void *hint) {
   server_unref(s);
 }
 
+/* Closes an fd in Node's CRT; this addon's static CRT has its own fd table. */
 static void close_node_fd(napi_env env, int fd) {
   uv_loop_t *loop = NULL;
   uv_fs_t req;
@@ -482,6 +528,9 @@ static bool set_bool(napi_env env, napi_value obj, const char *key, bool value) 
   return napi_get_boolean(env, value, &v) == napi_ok && set_prop(env, obj, key, v);
 }
 
+/* {pid, sessionId, token: {sameUser, integrity, elevated, appContainer, restricted, sameSession,
+   belowServer} | null, tokenError}.
+   Null when it cannot be built: JS then treats the client as unidentified. */
 static napi_value peer_value(napi_env env, const peer_t *p, napi_value null) {
   napi_value obj, token = null;
   bool ok = napi_create_object(env, &obj) == napi_ok;
@@ -495,6 +544,7 @@ static napi_value peer_value(napi_env env, const peer_t *p, napi_value null) {
          set_bool(env, token, "sameSession", p->same_session) && set_bool(env, token, "belowServer", p->below_server);
   ok = ok && set_prop(env, obj, "token", token);
   if (!ok) {
+    /* Unavailable peer facts must not leave an exception pending. */
     bool pending = false;
     napi_value ignored;
     if (napi_is_exception_pending(env, &pending) == napi_ok && pending)
@@ -503,6 +553,7 @@ static napi_value peer_value(napi_env env, const peer_t *p, napi_value null) {
   return ok ? obj : null;
 }
 
+/* Delivers one handle as an fd with its lazy context. False when draining must stop. */
 static bool deliver(napi_env env, server_t *s, napi_value cb, napi_value recv, napi_value null, const conn_t *c) {
   napi_value argv[3];
   bool thrown = false;
@@ -543,10 +594,10 @@ static bool deliver(napi_env env, server_t *s, napi_value cb, napi_value recv, n
     return true;
   napi_is_exception_pending(env, &thrown);
   if (!thrown) {
-    close_node_fd(env, fd);
+    close_node_fd(env, fd); /* JS never received it */
     peer_close(context);
   }
-  if (!s->closed) wake(s);
+  if (!s->closed) wake(s);             /* the rest arrive on a later turn */
   return false;
 }
 
@@ -554,7 +605,7 @@ static void call_js(napi_env env, napi_value cb, void *context, void *data) {
   server_t *s = context;
   napi_value recv, null;
   (void)data;
-  if (env == NULL) return;
+  if (env == NULL) return; /* teardown: `context` may already be freed */
   if (s->closed || napi_get_undefined(env, &recv) != napi_ok || napi_get_null(env, &null) != napi_ok) return;
   for (;;) {
     conn_t c = {0};
@@ -567,6 +618,7 @@ static void call_js(napi_env env, napi_value cb, void *context, void *data) {
       s->count--;
       popped = true;
     } else if (s->fatal != ERROR_SUCCESS && !s->fatal_reported) {
+      /* Read with the ring empty under one lock, so every connection precedes the error. */
       fatal = s->fatal;
       s->fatal_reported = true;
     }
@@ -588,6 +640,7 @@ static void call_js(napi_env env, napi_value cb, void *context, void *data) {
   }
 }
 
+/* ---- exports ---- */
 
 static peer_context_t *peer_args(napi_env env, napi_callback_info info) {
   size_t argc = 1;
@@ -627,6 +680,7 @@ static napi_value js_close_peer(napi_env env, napi_callback_info info) {
   return NULL;
 }
 
+/* Reads `argc` arguments; the first must be a server from createServer. */
 static server_t *server_args(napi_env env, napi_callback_info info, size_t argc, napi_value *argv) {
   napi_valuetype type;
   bool tagged = false;
@@ -670,6 +724,7 @@ static napi_value js_create_server(napi_env env, napi_callback_info info) {
     server_destroy(s);
     return throw_msg(env, "Out of memory.");
   }
+  /* A NUL inside the path would silently name a different pipe. */
   if (napi_get_value_string_utf16(env, arg, s->path, len + 1, &len) != napi_ok || wcslen(s->path) != len) {
     server_destroy(s);
     return throw_type(env, "Expected a pipe path.");
@@ -689,7 +744,7 @@ static napi_value js_create_server(napi_env env, napi_callback_info info) {
     err = GetLastError();
     server_destroy(s);
     if (err != ERROR_ACCESS_DENIED && err != ERROR_PIPE_BUSY) return throw_win32(env, "CreateNamedPipeW", err);
-    napi_get_null(env, &result);
+    napi_get_null(env, &result); /* the name is taken */
     return result;
   }
   if (napi_create_external(env, s, server_finalize, NULL, &result) != napi_ok) {
@@ -697,7 +752,7 @@ static napi_value js_create_server(napi_env env, napi_callback_info info) {
     return throw_msg(env, "napi_create_external failed.");
   }
   if (napi_type_tag_object(env, result, &SERVER_TAG) != napi_ok) {
-    server_close(s);
+    server_close(s); /* the external's finalizer frees the rest */
     return throw_msg(env, "napi_type_tag_object failed.");
   }
   return result;
@@ -740,12 +795,12 @@ static napi_value js_describe(napi_env env, napi_callback_info info) {
   else j.ok = false;
   jput(&j, ",\"protected\":%s,\"aces\":", (control & SE_DACL_PROTECTED) ? "true" : "false");
   if (dacl == NULL) {
-    jput(&j, "null");
+    jput(&j, "null"); /* NULL DACL grants everyone access; JS rejects it */
   } else {
     jput(&j, "[");
     for (WORD i = 0; j.ok && i < dacl->AceCount; i++) {
       void *raw = NULL;
-      ACCESS_ALLOWED_ACE *ace = GetAce(dacl, i, &raw) ? raw : NULL;
+      ACCESS_ALLOWED_ACE *ace = GetAce(dacl, i, &raw) ? raw : NULL; /* every ACE type has Mask after its header */
       if (ace == NULL || (size_t)ace->Header.AceSize < sizeof(ACE_HEADER) + sizeof(ACCESS_MASK)) {
         j.ok = false;
         break;
@@ -779,12 +834,14 @@ static napi_value js_listen(napi_env env, napi_callback_info info) {
   if (s->listening) return throw_msg(env, "Pipe server is already listening.");
   if (napi_typeof(env, argv[1], &type) != napi_ok || type != napi_function)
     return throw_type(env, "Expected a connection callback.");
+  /* Queue bound 1: items are wake-ups, and each drains the whole ring. */
   if (napi_create_string_utf8(env, "windowsPipeAccept", NAPI_AUTO_LENGTH, &name) != napi_ok ||
       napi_create_threadsafe_function(env, argv[1], NULL, name, 1, 1, s, tsfn_finalize, s, call_js, &tsfn) != napi_ok)
     return throw_msg(env, "napi_create_threadsafe_function failed.");
   s->tsfn = tsfn;
   s->refs++;
-  s->listening = true;
+  s->listening = true; /* stays set on failure: the released tsfn finalizes later and would stop a retry */
+  /* A dedicated thread: the libuv threadpool must not block on ConnectNamedPipe. */
   if ((s->thread = CreateThread(NULL, 0, accept_thread, s, 0, NULL)) == NULL) {
     err = GetLastError();
     napi_release_threadsafe_function(s->tsfn, napi_tsfn_abort);

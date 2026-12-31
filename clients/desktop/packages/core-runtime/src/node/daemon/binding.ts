@@ -13,6 +13,7 @@ import type {
 } from '../../platform/platform-services';
 import type { DaemonStartupClaimPort } from '../../platform/startup-claim';
 
+/** Fixed-text binding refusals requiring an explicit offline maintenance attempt. */
 export class CanopyEndpointRepairRequiredError extends Error {
   constructor(message: string) {
     super(message);
@@ -20,6 +21,10 @@ export class CanopyEndpointRepairRequiredError extends Error {
   }
 }
 
+/**
+ * Which stale-endpoint recovery check refused. Closed and content-free, so a
+ * launcher may log it where the message never crosses (CAN-10181).
+ */
 export type CanopyEndpointRecoveryRefusal =
   | 'data_root_not_canonical'
   | 'foreign_runtime_directory'
@@ -30,8 +35,10 @@ export type CanopyEndpointRecoveryRefusal =
   | 'endpoint_unverified'
   | 'endpoint_changed';
 
+/** The probe's reason when the endpoint path is not a socket it can verify. */
 const UNVERIFIED_SOCKET = 'Not a verified socket.';
 
+/** Fixed text, plus the refusing check and an ambiguous probe's error code. */
 function recoveryRefusal(
   message: string,
   recovery: CanopyEndpointRecoveryRefusal,
@@ -48,7 +55,12 @@ export interface CanopyDaemonEndpointOptions {
   readonly signal?: AbortSignal;
   readonly platform: PlatformServices;
   readonly claims: DaemonStartupClaimPort;
+  /** Caller retains the claim until descriptor publication completes. */
   readonly claimHandle: object;
+  /**
+   * The claim replaced a departed holder that marked a bind (CAN-3935), so an
+   * unpublished socket at the path is that holder's and may be unlinked.
+   */
   readonly recoveredEndpointBind?: boolean;
 }
 
@@ -56,9 +68,11 @@ export interface CanopyDaemonEndpointBinding {
   readonly listener: PlatformEndpointListener<
     PlatformUnixSocketAddress | PlatformNamedPipeAddress
   >;
+  /** POSIX receipt; the publisher (CAN-3934) must record it in the descriptor. */
   readonly socketIdentity?: CanopyRuntimeDescriptor['socketIdentity'];
 }
 
+/** Missing or invalid is undefined; an unreadable descriptor cannot be ruled out, so it throws. */
 async function publishedDescriptor(
   path: string,
 ): Promise<CanopyRuntimeDescriptor | undefined> {
@@ -113,6 +127,7 @@ async function remappedBeforeBoot(
   }
 }
 
+/** Decision only: caller holds the startup claim and revalidates before unlink. */
 export async function assertCanopyDaemonEndpointStale({
   descriptorPath,
   address,
@@ -128,7 +143,9 @@ export async function assertCanopyDaemonEndpointStale({
   readonly recoveredEndpointBind?: boolean;
   readonly signal?: AbortSignal;
 }): Promise<void> {
+  // Refusal also occurs with a live full backlog; it is never owner-death proof.
   const previous = await publishedDescriptor(descriptorPath);
+  // Owner death alone could authorize unlinking a later listener's live socket.
   const published =
     previous?.endpoint.kind === 'socket' &&
     previous.endpoint.path === address.path &&
@@ -163,8 +180,10 @@ export async function assertCanopyDaemonEndpointStale({
         : 'Stale owner unproven; offline repair required.',
     );
   }
+  // Otherwise only the departed marker's lineage could bind here, and it never published.
 }
 
+/** Removes only a proven-stale socket under the caller's already-held startup claim. Never binds or publishes. */
 export async function recoverStaleCanopyDaemonEndpoint({
   dataRoot,
   platform,
@@ -190,28 +209,30 @@ export async function recoverStaleCanopyDaemonEndpoint({
   const claim = await claims.identity(claimHandle);
   if (!claim || claim.dataRoot !== dataRoot)
     throw recoveryRefusal('Foreign startup claim.', 'foreign_claim');
-  const permissions = await Promise.all(
-    [dataRoot, directory].map((path) =>
-      platform.secureFiles.permissions({
-        path,
-        kind: 'directory',
-        action: 'verify',
-        mode: 'owner-only',
-        foreignTrustees: 'accept',
-      }),
-    ),
-  );
-  if (permissions.some(({ state }) => state !== 'private'))
-    throw recoveryRefusal(
-      'Runtime permissions are not private.',
-      'runtime_not_private',
-    );
+  for (const path of [dataRoot, directory]) {
+    const permissions = await platform.secureFiles.permissions({
+      path,
+      kind: 'directory',
+      action: 'verify',
+      mode: 'owner-only',
+      // The launching host admitted the same folders (CAN-7915).
+      foreignTrustees: 'accept',
+    });
+    if (permissions.state !== 'private')
+      throw recoveryRefusal(
+        'Runtime permissions are not private.',
+        'runtime_not_private',
+      );
+  }
   const endpoints = platform.endpoints;
   if (endpoints.semantics === 'filesystem-socket') {
     const address = endpoints.address({ dataRoot, endpointName: 'core' });
     const observed = await endpoints.probe(address);
     if (observed.state === 'live')
       throw recoveryRefusal('Endpoint is live.', 'endpoint_live');
+    // The probe's reason is an error code, `timeout`, `unknown` or fixed
+    // text for a path that is not a verifiable socket; the launcher keeps
+    // only an allowlisted code.
     if (observed.state === 'ambiguous')
       throw observed.reason === UNVERIFIED_SOCKET
         ? recoveryRefusal(
@@ -246,19 +267,7 @@ export async function recoverStaleCanopyDaemonEndpoint({
   }
 }
 
-export async function assertCanopyDaemonEndpointFree(
-  options: CanopyDaemonEndpointOptions,
-): Promise<void> {
-  await recoverStaleCanopyDaemonEndpoint(options);
-  const { endpoints } = options.platform;
-  if (endpoints.semantics !== 'first-instance-pipe') return;
-  const { state } = await endpoints.probe(
-    endpoints.address({ dataRoot: options.dataRoot, endpointName: 'core' }),
-  );
-  options.signal?.throwIfAborted();
-  if (state !== 'absent') throw new Error('Endpoint is in use.');
-}
-
+/** Binds under an already-held claim; the caller owns claim release and discovery publication. */
 export async function bindCanopyDaemonEndpoint(
   options: CanopyDaemonEndpointOptions,
 ): Promise<CanopyDaemonEndpointBinding> {
@@ -267,6 +276,7 @@ export async function bindCanopyDaemonEndpoint(
   const endpoints = platform.endpoints;
   if (endpoints.semantics === 'filesystem-socket') {
     const address = endpoints.address({ dataRoot, endpointName: 'core' });
+    // The path is empty or proven stale: any socket bound after this marker is this lineage's.
     if (
       claims.markEndpointBind &&
       !(await claims.markEndpointBind(claimHandle))

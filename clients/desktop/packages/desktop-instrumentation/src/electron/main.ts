@@ -92,6 +92,8 @@ export async function capturePreviousMainCrash(
   if (!isMainCrashDumpName(dumpId)) return 'discard';
   if (!posthogErrorsCaptureEnabled) return 'retry';
   const epoch = posthogErrorsEpoch;
+  // A missing file may have moved within Crashpad since the sweep listed
+  // it. I/O failure leaves the dump pending for the next launch.
   const crash = await readMainCrash(dumpPath).catch(() => null);
   if (policy() !== 'allow' || crash === null) return 'retry';
   if (!crash) return 'discard';
@@ -116,7 +118,9 @@ export async function capturePreviousMainCrash(
       if (blocked) return false;
       try {
         if (policy() === 'allow') return true;
-      } catch {}
+      } catch {
+        // A policy read failure defers delivery just like an unavailable policy.
+      }
       blocked = true;
       return false;
     },
@@ -125,6 +129,7 @@ export async function capturePreviousMainCrash(
   try {
     const error = new Error('Native main-process crash');
     error.name = 'NativeMainProcessCrash';
+    // A native dump has no JavaScript frames from the crashing process.
     error.stack = error.toString();
     if (
       !delivery.canSend() ||
@@ -136,6 +141,8 @@ export async function capturePreviousMainCrash(
       )
     )
       return 'retry';
+    // The Node SDK's flush waits for captureException's pending preparation
+    // and network batches. Only our gated transport can confirm this UUID.
     await client.flush().catch(() => undefined);
     if (delivery.status === 'receipt-failed')
       throw new Error('Could not persist native crash delivery receipt');
@@ -145,6 +152,7 @@ export async function capturePreviousMainCrash(
   }
 }
 
+/** Reports retained dumps and returns whether the sweep finished without retries. */
 export async function capturePreviousMainCrashes(
   dumpPaths: readonly string[],
   policy: () => MainCrashCapturePolicy,
@@ -168,7 +176,9 @@ export async function capturePreviousMainCrashes(
 function safelyInvoke(callback: () => void): void {
   try {
     callback();
-  } catch {}
+  } catch {
+    // Instrumentation must never affect the app path.
+  }
 }
 
 const posthogOperations = createPostHogOperationTracker({
@@ -181,6 +191,7 @@ function forwardPostHogOperation(
   options: DesktopInstrumentationOperationOptions | undefined,
 ): void {
   safelyInvoke(() => {
+    // Finish even while capture is off so the start time is released.
     const operation = posthogOperations.finish(
       name,
       outcome,
@@ -201,6 +212,8 @@ function isPostHogErrorEvent(event: string): boolean {
   );
 }
 
+/** Product operations, memory counts, Bot usage events (CAN-10679) and
+ * `$set` need the capture flag. */
 function isPostHogFlagGatedProductEvent(event: string): boolean {
   return (
     isDesktopPostHogOperationEvent(event) ||
@@ -210,6 +223,7 @@ function isPostHogFlagGatedProductEvent(event: string): boolean {
   );
 }
 
+/** Each category's epoch, stamped at capture and checked at delivery. */
 function postHogEpochFor(event: string): number {
   if (isPostHogErrorEvent(event)) return posthogErrorsEpoch;
   return isPostHogFlagGatedProductEvent(event)
@@ -264,6 +278,8 @@ export function failDesktopOperation(
   forwardPostHogOperation(name, { status: 'failure', failureReason }, options);
 }
 
+/** Main-process errors reach PostHog `$exception` through the observability
+ * port. Gated by the errors flag and epoch, independent of product events. */
 export function captureDesktopInstrumentationError(
   error: unknown,
   options?: DesktopInstrumentationErrorOptions,
@@ -284,22 +300,29 @@ let posthogShutdown: Promise<void> | undefined;
 let posthogShutdownRequested = false;
 const posthogSessionStore = createPostHogSessionStore();
 let posthogPlatformProperties: PostHogPlatformProperties = {};
+/** Operations, `$set`, and other LaunchDarkly-gated product events. */
 let posthogEventsCaptureEnabled = false;
+/** `$exception` and the app-error events. */
 let posthogErrorsCaptureEnabled = false;
 let posthogNativeCrashDeliveryEnabled = false;
+/** Product events the LaunchDarkly kill switch does not gate. */
 let posthogLaunchEventsCaptureEnabled = false;
 let posthogInitializationUnavailable = false;
 let posthogEventsEpoch = 0;
 let posthogLaunchEventsEpoch = 0;
 let posthogErrorsEpoch = 0;
+/** A policy restart starts a new client, not a new launch. */
 let posthogAppStartCaptured = false;
+/** Read by the launch's first client and kept for a later `app_start`. */
 let posthogInstallLaunch: PostHogInstallLaunch | undefined;
 let posthogInstallLaunchRead = false;
+/** Serializes policy shutdowns and re-initializations. */
 let posthogLifecycle: Promise<void> = Promise.resolve();
 const POSTHOG_OPERATION_EPOCH_KEY = '__canopy_operation_epoch';
 const MAX_PENDING_POSTHOG_OPERATIONS = 100;
 const pendingPostHogOperations: PostHogOperationEvent[] = [];
 const POSTHOG_INITIALIZATION_SHUTDOWN_TIMEOUT_MS = 5_000;
+/** Unlike operations, exceptions buffer before the first flag snapshot. */
 let posthogCaptureFlagKnown = false;
 interface PendingPostHogException {
   error: unknown;
@@ -319,9 +342,13 @@ function clearPendingPostHogExceptions(): void {
   pendingPostHogExceptions.instrumentation.length = 0;
   pendingPostHogExceptions.handled.length = 0;
 }
+/** Per-window cap, so a crash loop (a `child_process_gone` storm, for
+ * example) cannot flood PostHog. Drops past it are counted locally, and the
+ * first one in a window sends `app:error_cap_reach`. */
 const MAX_POSTHOG_EXCEPTIONS_PER_WINDOW = 100;
 let posthogExceptionsSent = 0;
 let posthogExceptionsDroppedOverCap = 0;
+/** Both caps reset in one fixed window so a long session never goes dark. */
 const POSTHOG_CAP_WINDOW_MS = 60 * 60 * 1000;
 let posthogCapWindowStartedAt = 0;
 const posthogCapsReportedInWindow = new Set<'exception' | 'app_error'>();
@@ -335,6 +362,7 @@ interface MainCrashDelivery {
 
 const crashDeliveries = new Map<string, MainCrashDelivery>();
 
+/** The SDK retries the same batch body, so filter it on every network attempt. */
 async function sendPostHogRequest(
   url: string,
   options: Parameters<typeof fetch>[1] & {
@@ -345,8 +373,11 @@ async function sendPostHogRequest(
     return fetch(url, options);
   }
   if (typeof options.body !== 'string') {
+    // A batch we cannot inspect must fail closed while operation capture is off.
     return new Response('{}', { status: 200 });
   }
+  // Only reading the batch fails closed. The send is returned after the try,
+  // so a network failure rejects and posthog-node retries the batch.
   let send: Promise<Response>;
   try {
     const payload: unknown = JSON.parse(options.body);
@@ -367,6 +398,11 @@ async function sendPostHogRequest(
         typeof message.event !== 'string'
       )
         return [];
+      // Errors follow Error reports; every other event follows Usage
+      // analytics. Operations and `$set` also need the LaunchDarkly capture
+      // flag; launch events such as `desktop:app_start` do not. An event
+      // without its category's epoch, such as one posthog-node sends on its
+      // own, is dropped.
       const permitted = isPostHogErrorEvent(message.event)
         ? posthogErrorsCaptureEnabled
         : isPostHogFlagGatedProductEvent(message.event)
@@ -396,6 +432,8 @@ async function sendPostHogRequest(
           'uuid' in message && typeof message.uuid === 'string'
             ? crashDeliveries.get(message.uuid)
             : undefined;
+        // The SDK can replay a body after the sweep has finished. Only an
+        // active native delivery can authorize that crash on this attempt.
         if (!delivery || delivery.status !== 'pending' || !delivery.canSend())
           return [];
       }
@@ -422,6 +460,8 @@ async function sendPostHogRequest(
           try {
             delivery.onAcknowledged?.();
           } catch {
+            // Keep the successful HTTP result. The sweep stops on the failed
+            // receipt instead of asking the SDK to retry the accepted event.
             delivery.status = 'receipt-failed';
           }
         }
@@ -436,11 +476,20 @@ async function sendPostHogRequest(
 
 export type { DesktopPostHogCapturePolicy };
 
+/**
+ * Applies the combined LaunchDarkly flag and usage-data policy to forwarded
+ * operations, product events, and errors. Closed until the host supplies its
+ * first policy. Narrowing a category bumps its epoch and drops its queue;
+ * re-enabling events republishes `$set` and re-enabling errors drains the
+ * exception buffer.
+ */
 export function setDesktopPostHogCapturePolicy(
   policy: DesktopPostHogCapturePolicy,
 ): void {
   posthogCaptureFlagKnown = true;
   const eventsNarrowed = posthogEventsCaptureEnabled && !policy.events;
+  // Separate so the LaunchDarkly kill switch alone never drops a queued
+  // `desktop:app_start`.
   const launchEventsNarrowed =
     posthogLaunchEventsCaptureEnabled && !policy.launchEvents;
   posthogEventsCaptureEnabled = policy.events;
@@ -474,6 +523,7 @@ function removePendingPostHogOperations(
   pendingPostHogOperations.push(...kept);
 }
 
+/** Eligibility for durable product milestones. Never consume one while capture is off. */
 export function isDesktopPostHogOperationCaptureEnabled(): boolean {
   return Boolean(
     posthogEventsCaptureEnabled &&
@@ -515,12 +565,16 @@ export function getDesktopPostHogSession(): PostHogSessionState {
   return posthogSessionStore.get();
 }
 
+/** Synchronous compare-and-swap on main's event loop. Concurrent or delayed
+ * proposals receive the winning state and cannot resurrect an old session. */
 export function adoptDesktopPostHogSession(
   proposal: PostHogSessionState,
 ): PostHogSessionState {
   return posthogSessionStore.adopt(proposal);
 }
 
+/** Takes over a session the node entry handed out before this module
+ * registered, keeping its id and never lowering a revision readers hold. */
 export function carryDesktopPostHogSession(
   state: PostHogSessionState,
 ): PostHogSessionState {
@@ -536,6 +590,7 @@ export function initializePostHogMain(
   const lifecycle = posthogLifecycle;
   return (posthogInitialization ??=
     (async (): Promise<DesktopInstrumentationInitResult> => {
+      // A policy shutdown in flight finishes before a new client starts.
       await lifecycle;
       try {
         const result = await initializePostHogMainClient(
@@ -548,6 +603,7 @@ export function initializePostHogMain(
         return result;
       } finally {
         pendingPostHogOperations.length = 0;
+        // Exceptions still waiting on the first flag snapshot stay buffered.
         if (posthogInitializationUnavailable) clearPendingPostHogExceptions();
       }
     })());
@@ -590,6 +646,7 @@ async function initializePostHogMainClient(
       failureReason = 'anonymous_id_unavailable';
       throw new Error('PostHog anonymous identity is unavailable');
     }
+    // Install facts describe the launch, so only its first client reads them.
     if (!posthogInstallLaunchRead) {
       posthogInstallLaunchRead = true;
       posthogInstallLaunch = await readPostHogInstallLaunch(getInstallLaunch);
@@ -604,6 +661,8 @@ async function initializePostHogMainClient(
         'PostHog' in value &&
         typeof value.PostHog === 'function',
     });
+    // The SDK reads this setting at construction. Only its V0 batch route
+    // has the native crash policy and acknowledgement guard.
     const captureMode = process.env.POSTHOG_CAPTURE_MODE ?? 'v0';
     posthog = new sdk.PostHog(readiness.config.projectKey, {
       host: readiness.config.host,
@@ -614,9 +673,13 @@ async function initializePostHogMainClient(
       disableCompression: true,
       fetch: sendPostHogRequest,
       requestTimeout: 5_000,
+      // Main's own `uncaughtException` handler reports and flushes before it
+      // exits; SDK autocapture would install a listener that cannot flush.
       enableExceptionAutocapture: false,
       before_send: (event): typeof event | null => {
         try {
+          // The SDK adds sent_at to batches. Skip server clock-skew
+          // correction so it cannot change the crash's deduplication key.
           const delivery =
             event?.event === '$exception' && event.uuid
               ? crashDeliveries.get(event.uuid)
@@ -629,6 +692,9 @@ async function initializePostHogMainClient(
                   properties: { ...event.properties, $ignore_sent_at: true },
                 }
               : event;
+          // Main owns the global hooks and uses the manual SDK capture API,
+          // whose default mechanism is handled. Only these diagnostic kinds
+          // carry unhandled provenance; ordinary manual captures keep theirs.
           const exceptions: readonly unknown[] | undefined = Array.isArray(
             outgoing?.properties?.$exception_list,
           )
@@ -677,7 +743,9 @@ async function initializePostHogMainClient(
       },
     });
     posthogNativeCrashDeliveryEnabled = captureMode === 'v0';
-    posthog.on('error', () => {});
+    posthog.on('error', () => {
+      /* Delivery failure must not affect the app. */
+    });
     posthogAnonymousId = id;
     if (posthogShutdownRequested) {
       void shutdownDesktopPostHogClient();
@@ -700,10 +768,17 @@ async function initializePostHogMainClient(
     drainPendingPostHogExceptions();
     return { enabled: true, provider: 'posthog' };
   } catch {
+    // Never the error's message: it can quote paths or received values.
     return { enabled: false, provider: 'posthog', reason: failureReason };
   }
 }
 
+/**
+ * `desktop:app_start` follows Usage analytics alone, once per process: when
+ * the first client starts with launch events open, or when they open later in
+ * that launch, so a session that began with analytics off keeps its install
+ * facts.
+ */
 function captureDesktopPostHogAppStart(): void {
   if (
     posthogAppStartCaptured ||
@@ -736,6 +811,7 @@ function captureDesktopPostHogAppStart(): void {
   });
 }
 
+/** Launch facts are best-effort; a failed read never blocks startup. */
 async function readPostHogInstallLaunch(
   getInstallLaunch: (() => Promise<PostHogInstallLaunch>) | undefined,
 ): Promise<PostHogInstallLaunch | undefined> {
@@ -753,6 +829,8 @@ function captureDesktopPostHogOperation(
   captureDesktopPostHogEvent(operation.event, operation.properties);
 }
 
+/** Explicit product events. Operations reach PostHog only through the
+ * `DESKTOP_OPERATIONS` allowlist, never by calling this directly. */
 export function captureDesktopPostHogEvent(
   event: string,
   context?: DesktopInstrumentationContext,
@@ -782,6 +860,8 @@ export function captureDesktopPostHogEvent(
           email_domain: domain,
           ...(event === '$set' && { $set: { email_domain: domain } }),
         }),
+        // Every event carries its category's epoch so `sendPostHogRequest`
+        // drops anything captured before a later narrowing.
         [POSTHOG_OPERATION_EPOCH_KEY]: postHogEpochFor(event),
       },
     });
@@ -789,6 +869,9 @@ export function captureDesktopPostHogEvent(
   });
 }
 
+/** Buffers while the SDK, anonymous id or first policy is pending; drops
+ * when error capture is off. The epoch lets `sendPostHogRequest` discard
+ * an exception captured before a later off/on toggle. */
 function captureDesktopPostHogException(
   error: unknown,
   context: DesktopInstrumentationContext | undefined,
@@ -821,6 +904,7 @@ function drainPendingPostHogExceptions(): void {
 
 function rollPostHogCapWindow(): void {
   const now = Date.now();
+  // A clock moved backwards starts a new window instead of extending this one.
   const elapsed = now - posthogCapWindowStartedAt;
   if (elapsed >= 0 && elapsed < POSTHOG_CAP_WINDOW_MS) return;
   posthogCapWindowStartedAt = now;
@@ -831,6 +915,8 @@ function rollPostHogCapWindow(): void {
   mainAppErrorsDroppedOverCap = 0;
 }
 
+/** One fixed event per cap and window, outside both caps. Only enums and
+ * counts. */
 function reportPostHogCapReached(cap: 'exception' | 'app_error'): void {
   if (posthogCapsReportedInWindow.has(cap)) return;
   posthogCapsReportedInWindow.add(cap);
@@ -853,6 +939,8 @@ function sendDesktopPostHogException(
   uuid?: string,
 ): boolean {
   if (!posthog || !posthogAnonymousId) return false;
+  // Handled records have their own admission cap. Native dumps share the
+  // instrumentation quota and stay pending when this process hits that cap.
   if (kind === 'instrumentation') {
     rollPostHogCapWindow();
     if (posthogExceptionsSent >= MAX_POSTHOG_EXCEPTIONS_PER_WINDOW) {
@@ -863,10 +951,14 @@ function sendDesktopPostHogException(
     posthogExceptionsSent += 1;
   }
   const distinctId = posthogAnonymousId;
+  // The account domain and person profile follow Usage analytics, not Error
+  // reports, as they do for product events.
   const domain = posthogEventsCaptureEnabled
     ? posthogAccount?.domain
     : undefined;
   try {
+    // `before_send` runs `sanitizePostHogEvent`, which also sanitizes the
+    // SDK-built `$exception_*` properties.
     posthog.captureException(
       error,
       distinctId,
@@ -895,6 +987,7 @@ async function flushDesktopPostHog(): Promise<void> {
       `PostHog app error cap reached; ${mainAppErrorsDroppedOverCap} main error records were not sent.`,
     );
   }
+  // The fatal path flushes twice; warn only on the first.
   if (!posthogShutdownRequested && posthogExceptionsDroppedOverCap > 0) {
     // eslint-disable-next-line no-console
     console.warn(
@@ -928,15 +1021,24 @@ async function waitForPostHogInitializationDuringShutdown(): Promise<void> {
 
 function shutdownDesktopPostHogClient(): Promise<void> {
   if (!posthog) return Promise.resolve();
-  return (posthogShutdown ??= posthog.shutdown(5_000).catch(() => {}));
+  return (posthogShutdown ??= posthog.shutdown(5_000).catch(() => {
+    // Best-effort shutdown flush.
+  }));
 }
 
+/**
+ * Shut the client down because the member's usage-data policy turned both
+ * product events and error reports off. Unlike the quit path, a later
+ * `initializePostHogMain` can start a new client. Serialized with
+ * initialization so rapid toggles never leave two clients. Sends no event.
+ */
 export function suspendPostHogMain(): Promise<void> {
   const initialization = posthogInitialization;
   posthogInitialization = undefined;
   posthogLifecycle = posthogLifecycle.then(async (): Promise<void> => {
     if (!initialization) return;
     await initialization.catch(() => undefined);
+    // Quit owns the client from here.
     if (posthogShutdownRequested) return;
     const client = posthog;
     posthogAccount?.dispose();
@@ -949,8 +1051,11 @@ export function suspendPostHogMain(): Promise<void> {
     publishedPostHogAccountEpoch = undefined;
     pendingPostHogOperations.length = 0;
     clearPendingPostHogExceptions();
-    await client?.shutdown(5_000).catch(() => {});
+    await client?.shutdown(5_000).catch(() => {
+      // Best-effort shutdown flush.
+    });
   });
+  // A failed suspend must not leave every later start awaiting a rejection.
   posthogLifecycle = posthogLifecycle.catch(() => undefined);
   return posthogLifecycle;
 }
@@ -979,6 +1084,8 @@ function captureMainAppError(
     reportPostHogCapReached('app_error');
     return;
   }
+  // Admission includes closing summaries and precedes queueing. Ownership is
+  // local recording, not an acknowledgement of telemetry delivery.
   mainAppErrorAdmissions++;
   const properties = buildAppErrorPostHogProperties(record);
   forwardGatedPostHogEvent({ event: APP_ERROR_POSTHOG_EVENT, properties });
@@ -1024,6 +1131,7 @@ const captureDisabledMainAppErrorHandler: AppErrorHandler = {
     const report = disposedMainAppErrorHandler.report(value, options);
     if (!report || report.error.kind === 'input' || report.error.recordedBy)
       return report;
+    // Preserve local ownership without retaining or emitting disabled-period data.
     return { ...report, error: { ...report.error, recordedBy: 'main' } };
   },
 };

@@ -5,28 +5,15 @@ import {
   type CreateFromSource,
 } from '@canopy/desktop-shared/lib/create-from-reference';
 import type {
+  LinearTicketSearchResult,
   ResolvePullRequestResponse,
   SidebarItem,
 } from '@canopy/desktop-shared/types';
-import {
-  buildIssueTaskText,
-  issueTrackerLabel,
-  issueTrackerSearchFailureMessage,
-  LINEAR_ISSUE_TRACKER,
-  type IssueTrackerIssueSummary,
-} from '@canopy/protocol/issue-trackers';
-import {
-  findIssueByIdentifier,
-  severalIssuesMessage,
-} from '@/lib/issueTrackers';
-import {
-  otherIssueTrackerShapes,
-  parseOfferedIssueTrackerLink,
-  offeredIssueTrackers,
-} from '@/lib/offeredIssueTrackers';
-import { issueTrackerOf } from '@/lib/projectIssueTracker';
-import { loadOrganizationIssueTrackers } from '@/stores/organizationIssueTrackerStore';
 
+/**
+ * Options threaded into `useProjectsStore.createWorktree` by the
+ * "Create from ..." flows (ECW-8121). Exactly one of the two fields is set.
+ */
 export interface CreateFromOptions {
   existingBranch?: string;
   branchName?: string;
@@ -35,7 +22,9 @@ export interface CreateFromOptions {
 
 export interface ResolvedCreateFromTarget {
   createOptions: CreateFromOptions;
+  /** Suggested task text (empty when the source has none). */
   prefillText: string;
+  /** Short human-readable description of what was resolved. */
   resolvedLabel: string;
 }
 
@@ -46,13 +35,13 @@ export interface ResolvedCreateFromReferenceInput {
 
 export function resolveCreateFromReferenceInput(
   input: string,
-  issueAvailable: boolean,
+  linearAvailable: boolean,
 ): ResolvedCreateFromReferenceInput {
-  const detected = detectCreateFromReference(input, otherIssueTrackerShapes());
+  const detected = detectCreateFromReference(input);
   return {
     detected,
     referenceQuery:
-      detected?.mode === 'issue' && issueAvailable ? detected.value : input,
+      detected?.mode === 'linear' && linearAvailable ? detected.value : input,
   };
 }
 
@@ -84,10 +73,23 @@ export function createOptionsForPr(
   return { existingBranch: pr.headRefName };
 }
 
-export function createOptionsForIssue(
-  issue: Pick<IssueTrackerIssueSummary, 'branchName'>,
+/**
+ * Let the backend atomically decide whether the Linear-suggested branch should
+ * be checked out or created. Renderer branch snapshots are advisory UI data
+ * and can be stale or scoped to a previously selected workspace.
+ */
+export function createOptionsForLinear(
+  ticket: LinearTicketSearchResult,
 ): CreateFromOptions {
-  return { suggestedBranch: issue.branchName };
+  return { suggestedBranch: ticket.branchName };
+}
+
+export function buildLinearTaskText(ticket: LinearTicketSearchResult): string {
+  const description = ticket.description?.trim() ?? '';
+  if (description.length > 0) {
+    return `${ticket.identifier}: ${ticket.title}\n\n${description}`;
+  }
+  return `${ticket.identifier}: ${ticket.title}`;
 }
 
 export function replaceGeneratedTaskText(
@@ -104,75 +106,15 @@ export function replaceGeneratedTaskText(
   return currentText;
 }
 
-export type CreateFromTargetSource = CreateFromSource | 'linear';
-
-async function resolveIssueCreateFromTarget(
-  reference: string,
-  workspace: SidebarItem,
-  providerId: string | undefined,
-): Promise<ResolvedCreateFromTarget> {
-  const trimmed = reference.trim();
-  const link = parseOfferedIssueTrackerLink(trimmed);
-  const otherLink = link?.providerId === LINEAR_ISSUE_TRACKER.id ? null : link;
-  const linearIdentifier = parseLinearIdentifier(reference);
-  const identifier = otherLink?.identifier ?? linearIdentifier ?? trimmed;
-  const isLinearLink =
-    linearIdentifier !== null && linearIdentifier !== trimmed;
-  if (otherLink && providerId && otherLink.providerId !== providerId)
-    throw new Error(
-      `"${reference}" is a ${issueTrackerLabel(otherLink.providerId)} link. Set provider to "${otherLink.providerId}", or leave it out.`,
-    );
-  const trackerId =
-    providerId ??
-    otherLink?.providerId ??
-    (isLinearLink ? LINEAR_ISSUE_TRACKER.id : undefined);
-  const trackers = offeredIssueTrackers();
-  if (trackers.length > 1) await loadOrganizationIssueTrackers([workspace]);
-  const projectTracker = issueTrackerOf(workspace);
-  const lookup = await findIssueByIdentifier(identifier, {
-    projectId: workspace.id,
-    trackerCount: projectTracker ? 1 : trackers.length,
-    ...(trackerId ? { providerId: trackerId } : {}),
-    ...(otherLink ? { link: trimmed } : {}),
-    site: link?.site ?? projectTracker?.site ?? undefined,
-  });
-  const tracker = (id: string): string => `${issueTrackerLabel(id)} ("${id}")`;
-  if (lookup.status === 'ambiguous') {
-    throw new Error(
-      `${identifier} is an issue in ${lookup.providerIds.map(tracker).join(' and ')}. Set provider to the one to use.`,
-    );
-  }
-  if (lookup.status === 'several') {
-    throw new Error(severalIssuesMessage(identifier, lookup.issues));
-  }
-  if (lookup.status === 'unchecked') {
-    throw new Error(
-      `${identifier} is an issue in ${tracker(lookup.foundIn)}, but ${tracker(lookup.failure.providerId)} couldn’t be checked for it. ${issueTrackerSearchFailureMessage(lookup.failure)} Or set provider to the one to use.`,
-    );
-  }
-  if (lookup.status === 'failed') {
-    throw new Error(issueTrackerSearchFailureMessage(lookup.failure));
-  }
-  if (lookup.status === 'missing') {
-    throw new Error(
-      providerId
-        ? `No ${issueTrackerLabel(providerId)} issue found for "${reference}".`
-        : `No issue found for "${reference}".`,
-    );
-  }
-  const { issue } = lookup;
-  return {
-    createOptions: createOptionsForIssue(issue),
-    prefillText: buildIssueTaskText(issue),
-    resolvedLabel: `${issue.identifier} (${issue.branchName})`,
-  };
-}
-
+/**
+ * Resolve a raw reference string for one source into worktree-create options.
+ * Shared by the Create Task modal and the App Advisor
+ * `worktree.create_from` action so both paths behave identically.
+ */
 export async function resolveCreateFromTarget(
-  source: CreateFromTargetSource,
+  source: CreateFromSource,
   reference: string,
   workspace: SidebarItem,
-  providerId?: string,
 ): Promise<ResolvedCreateFromTarget> {
   switch (source) {
     case 'branch': {
@@ -203,13 +145,21 @@ export async function resolveCreateFromTarget(
         resolvedLabel: `PR #${pr.number} (${pr.headRefName})`,
       };
     }
-    case 'linear':
-      return resolveIssueCreateFromTarget(
-        reference,
-        workspace,
-        LINEAR_ISSUE_TRACKER.id,
+    case 'linear': {
+      const identifier = parseLinearIdentifier(reference) ?? reference.trim();
+      const results = await window.api.searchLinearIssues(identifier);
+      const ticket = results.find(
+        (candidate) =>
+          candidate.identifier.toUpperCase() === identifier.toUpperCase(),
       );
-    case 'issue':
-      return resolveIssueCreateFromTarget(reference, workspace, providerId);
+      if (!ticket) {
+        throw new Error(`No Linear issue found for "${reference}".`);
+      }
+      return {
+        createOptions: createOptionsForLinear(ticket),
+        prefillText: buildLinearTaskText(ticket),
+        resolvedLabel: `${ticket.identifier} (${ticket.branchName})`,
+      };
+    }
   }
 }

@@ -21,6 +21,8 @@ import { installWorktreeCreateAddRoute } from './worktree-create-add-route';
 
 let route: DaemonGitWriteRoute | undefined;
 const routedWrites = new Set<Promise<unknown>>();
+// CAN-9221: main's own worktree lifecycle writes, owned by the runtime and
+// not by any window; aborted once when the app quits or exits fatally.
 const lifecycleOwner = coreGitSessionOwner;
 
 function track(pending: Promise<unknown>): void {
@@ -31,8 +33,14 @@ function track(pending: Promise<unknown>): void {
   pending.then(forget, forget);
 }
 
+/**
+ * The production Git write route (CAN-4731): macOS, Linux and Windows send a window's
+ * checkout, branch create, rename and delete, fetch, pull, commit, push and
+ * merge, plus remote attach, to the daemon; constructing it makes no contact.
+ */
 export function getDesktopDaemonGitWriteRoute(): DaemonGitWriteRoute {
   route ??= createDaemonGitWriteRoute({
+    failClosed: true,
     reachable: () => !getElectronDaemonHealth().isLatched(),
     lifetime: getElectronDaemonCallerLifetime(),
     connections: getElectronDaemonConnections,
@@ -46,6 +54,7 @@ export function getDesktopDaemonGitWriteRoute(): DaemonGitWriteRoute {
   return route;
 }
 
+// CAN-9221: worktree create's add goes through this route once main loads it.
 installWorktreeCreateAddRoute((caller, params, direct) =>
   getDesktopDaemonGitWriteRoute().runForLifecycle(
     'worker.git.worktree.add',
@@ -55,6 +64,8 @@ installWorktreeCreateAddRoute((caller, params, direct) =>
   ),
 );
 
+// CAN-9912: remaining checkout/remote Git writes and action cancellation route
+// through the daemon once main loads it.
 installDaemonCheckoutWriteRoute({
   revertCheckoutFile: (caller, request, params) =>
     getDesktopDaemonGitWriteRoute().revertCheckoutFile(caller, request, params),
@@ -116,10 +127,12 @@ installDaemonCheckoutWriteRoute({
     ),
 });
 
+/** Quit or fatal exit: an unsent lifecycle write is never sent (CAN-9221). */
 export function abortLifecycleGitWrites(): void {
   lifecycleOwner.abort();
 }
 
+/** The dispatcher a window's Git write IPC hands its projections. */
 export function desktopGitWriteDispatcher(
   direct: DesktopGitWriteDispatcher,
   request: DaemonGitWriteRequest,
@@ -131,6 +144,10 @@ export function desktopGitWriteDispatcher(
   );
 }
 
+/**
+ * Waits for the routed Git writes still in flight, so shutdown closes no
+ * daemon session under one; a write the daemon started still runs to its end.
+ */
 export function settleDaemonGitWrites(): Promise<unknown> {
   return Promise.allSettled([...routedWrites]);
 }

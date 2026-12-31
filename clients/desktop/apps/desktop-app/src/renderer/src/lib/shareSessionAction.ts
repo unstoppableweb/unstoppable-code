@@ -13,6 +13,10 @@ export interface ShareSessionActionOptions {
   exportSession?: NonNullable<CanopyApi['chat']['exportSession']>;
 }
 
+/**
+ * Uploads a private, account-scoped, importable session snapshot export.
+ * This is distinct from redacted synchronized run sharing.
+ */
 export async function shareSessionAction(
   { projectId, worktreeId, chatId }: ShareSessionActionTarget,
   options: ShareSessionActionOptions = {},
@@ -29,6 +33,8 @@ export async function shareSessionAction(
   }
 
   try {
+    // Checkpoint main's canonical state so the uploaded session includes the
+    // newest committed messages.
     await window.api.chat.flushScope({ projectId, worktreeId });
     const response = options.exportSession
       ? await options.exportSession(target)

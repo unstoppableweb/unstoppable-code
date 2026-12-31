@@ -6,6 +6,12 @@ import type {
   LedgerFeedWorkContextReader,
 } from './feed-service';
 
+/*
+ * The Feed's work-row context on core-daemon (CAN-9905 LG-4): project and
+ * task names and live chats from main over the host channel, actor labels
+ * and hosts from the daemon's own actor directory.
+ */
+
 export interface LedgerFeedWorkContextSources {
   readonly workNames: (container: LedgerContainer) => Promise<{
     readonly projectName: string | null;
@@ -47,6 +53,14 @@ async function mostRecentTaskChatId(
   return mostRecent?.chatId ?? null;
 }
 
+/**
+ * Resolves the main-process registry names and this-device actor metadata for
+ * Feed work rows. Names use the workspace index, worktree registry or
+ * Work Entry registry; chat recency uses the persisted tab's last message
+ * time, falling back to creation time for an empty chat. A chat owner gets its
+ * own live chat as the Message target; non-chat owners use the most recently
+ * active live chat in the task scope, or null when there is no such chat.
+ */
 export function createLedgerFeedWorkContextReader(
   actors: Pick<LedgerActorDirectory, 'workViewFor'>,
   sources: LedgerFeedWorkContextSources,

@@ -69,10 +69,12 @@ export type RoutedWorkspaceCreateRequest =
   | { kind: 'remote'; remoteUrl: string; destinationDir: string }
   | { kind: 'single' | 'multi'; name: string };
 
+/** Borrowed by remote→manifest preparation; never opens/closes a store or lease. */
 export interface RoutedWorkspaceCreateContext {
   store: W5CommitLogFileStore;
   idempotencyKey: string;
   signal: AbortSignal;
+  /** The CLI single-repo command keeps its source-file initialization contract. */
   initializationProfile?: 'cli';
 }
 
@@ -171,15 +173,10 @@ function assertRepositoryDirectoryName(name: string): void {
     name === '.' ||
     name === '..' ||
     name.includes('\0') ||
-    /^\.git[. ]*(?:$|:)/i.test(
-      name.replace(/\p{Default_Ignorable_Code_Point}/gu, ''),
-    ) ||
     name !== posix.basename(name) ||
     name !== win32.basename(name)
   )
-    throw new Error(
-      "Couldn't use a repository name. Each one must be a plain folder name, such as app.",
-    );
+    throw new Error('Repository name must be a single directory name.');
 }
 
 function remoteRepositoryDirectoryName(remoteUrl: string): string {
@@ -189,6 +186,7 @@ function remoteRepositoryDirectoryName(remoteUrl: string): string {
       ? remoteUrl.slice(remoteUrl.indexOf(':') + 1)
       : remoteUrl;
   const literalPath = remotePath.replace(/\/+$/, '');
+  // Validate before URL parsing can normalize dot segments or split separators.
   assertRepositoryDirectoryName(
     literalPath
       .split('/')
@@ -202,6 +200,7 @@ function remoteRepositoryDirectoryName(remoteUrl: string): string {
   return name;
 }
 
+/** One authoritative admission, one provisioning pass, then fresh publication decisions. */
 export function createRoutedCliWorkspace(
   request: RoutedWorkspaceCreateRequest,
   context: RoutedWorkspaceCreateContext,
@@ -224,6 +223,7 @@ export function createRoutedCliWorkspace(
       markReservationRecoveryRequired: (id, failure): Promise<void> =>
         store.markReservationRecoveryRequired(id, failure),
       reserve: async (input): Promise<void> => {
+        // Receipt lookup has already happened. A replay never touches a source path.
         signal.throwIfAborted();
         if (normalized.kind === 'import') {
           await assertImportFolderExists(normalized.repoPath);
@@ -244,6 +244,7 @@ export function createRoutedCliWorkspace(
         } else {
           name = normalized.name;
           if (!name) throw new Error('Project name is required.');
+          // Refused before any effect; the admission holds the row until the create settles.
           if (normalized.kind === 'multi')
             assertStorageWriteAllowed(
               'workspace_claude_md',
@@ -253,6 +254,7 @@ export function createRoutedCliWorkspace(
           source = join(getCanopyDataDir(), 'repos', workspaceIdBase(name));
         }
         const conflictedIdentities: string[] = [];
+        // Identity conflicts are returned no-decision refusals. Only admission is retried.
         for (let attempt = 1; ; attempt += 1) {
           signal.throwIfAborted();
           const snapshot = await readWorkspaceCreationSnapshot(store);
@@ -399,6 +401,7 @@ export function createRoutedCliWorkspace(
             url?: string,
             exactDestination = false,
           ): Promise<string> => {
+            // Only exclusive mkdir claims ownership; a rival advances the disk suffix.
             for (
               let attemptNumber = 1;
               attemptNumber <= 10000;
@@ -596,6 +599,7 @@ export function createRoutedCliWorkspace(
             await record({ ...sidecar, status: 'acquired' });
             await record({ ...sidecar, status: 'started' });
             signal.throwIfAborted();
+            // Non-W5 sidecar must finish before the keyed success becomes replayable.
             await createFileDurably(
               join(sidecar.path, 'CLAUDE.md'),
               instructions,

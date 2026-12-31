@@ -15,7 +15,9 @@ export interface HelperTranscriptObserver {
   seed: (seed: HelperTranscriptSeed) => void | Promise<void>;
   appendEvent: (event: unknown) => void | Promise<void>;
   markChatMode?: (chatMode: AgentAuditChatMode) => void | Promise<void>;
+  /** Update the original helper audit entry for a new 1-based attempt. */
   markAttempt?: (attempt: number) => void | Promise<void>;
+  /** Attach the resumable provider session to the original helper entry. */
   markSessionId?: (sessionId: string) => void | Promise<void>;
 }
 

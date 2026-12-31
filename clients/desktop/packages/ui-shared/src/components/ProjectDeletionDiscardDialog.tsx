@@ -20,6 +20,7 @@ export const PROJECT_DELETION_DISCARD_DIALOG_TEST_ID =
 
 export interface ProjectDeletionDiscardDialogItem {
   readonly worktreeId: string;
+  /** Absent for an interrupted discard whose row is gone. */
   readonly worktreeName?: string;
   readonly description: WorktreeDiscardDescription;
   readonly progress: ProjectDeletionDiscardItemProgress;
@@ -33,17 +34,28 @@ interface ProjectDeletionDiscardDialogBaseProps {
   readonly earlierDiscarded: readonly string[];
   readonly busy: boolean;
   readonly onConfirm: () => void;
+  /** Discards one row only; the confirmation stays open with the rest. */
   readonly onDiscardItem?: (worktreeId: string) => void;
   readonly onCancel: () => void;
 }
 
+/** `errorMessage` is why the run stopped; the dialog stays open. */
 export type ProjectDeletionDiscardDialogProps =
   ProjectDeletionDiscardDialogBaseProps & ConfirmDialogErrorProps;
 
+/** A row the run hasn't finished, so it can still be discarded on its own. */
 function discardable(progress: ProjectDeletionDiscardItemProgress): boolean {
   return progress === 'pending' || progress === 'stopped';
 }
 
+/**
+ * CAN-5337: one confirmation for every item that keeps a project's deletion
+ * from finishing, each worktree named with the paths its discard deletes and
+ * its progress once the run starts. Design deviation, as for the worktree
+ * discard (docs/design/feedback.md "ConfirmDialog"): the message slot holds
+ * several sentences and a bounded list per worktree, because every deleted
+ * path must be named before the one confirmation.
+ */
 export function ProjectDeletionDiscardDialog({
   projectName,
   pendingRecovery = false,

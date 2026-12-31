@@ -14,6 +14,16 @@ import {
   SHARED_PLUGINS_CHANGED_EVENT,
 } from '@/hooks/useSharedMarketplaceShares';
 
+/**
+ * Deletes an account share through the existing preload methods, for the
+ * shared Marketplace Unshare (CAN-4263). `shareId` is the account share's
+ * own identifier: the summary `id` for skills, collections and agents, and
+ * the plugin's `externalId` (the preload request's `remoteId`).
+ *
+ * Resolves only once main confirmed the delete. The plugin channel answers
+ * with an `IPCResult` instead of rejecting, so a resolved failure is turned
+ * into a rejection here and never reads as success.
+ */
 export async function unshareMarketplaceResource(
   kind: SharedLinkKind,
   shareId: string,
@@ -56,6 +66,7 @@ export async function unshareMarketplaceResource(
     throw new MarketplaceUnshareError(
       marketplaceUnshareReasonForStatus(readSharedResourceErrorStatus(error)),
       error instanceof Error ? error.message : undefined,
+      // Main already recorded an IPC rejection; the dialog must not again.
       {
         alreadyReported:
           toAppError(resolveClientAppError(error))?.recordedBy !== undefined,
@@ -64,6 +75,7 @@ export async function unshareMarketplaceResource(
   }
 }
 
+/** The team or organization a share reaches, for the Unshare confirmation. */
 export function unshareOwnerName(owner: {
   type: string;
   name?: string | null;
@@ -72,6 +84,10 @@ export function unshareOwnerName(owner: {
   return owner.name?.trim() || null;
 }
 
+/**
+ * What follows a confirmed Unshare, from a detail or a Shared by me row
+ * (CAN-4840): the kind's shared list re-reads and a toast confirms it.
+ */
 export function followMarketplaceUnshare(
   kind: SharedLinkKind,
   name: string,

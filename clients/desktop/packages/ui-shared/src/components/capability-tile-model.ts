@@ -9,6 +9,10 @@ import type { StatusGlyphState } from '../lib/status-glyph';
 import { WORKFLOW_ITEM_LABEL } from '../lib/workflow-labels';
 import { MODEL_PRESET_LABEL } from '../lib/model-preset-labels';
 
+/**
+ * Receipts that render as a compact capability tile. Pipeline runs and watched
+ * GitHub workflow runs keep their specialized live rows on desktop.
+ */
 export type CapabilityTileReceipt = Exclude<
   AgentArtifactReceiptV1,
   { kind: 'pipeline_run' } | { kind: 'github_workflow_run' }
@@ -30,32 +34,55 @@ export type CapabilityTileTone =
   | 'danger'
   | 'muted';
 
+/**
+ * A tile's state. A run or waiting state draws its status glyph in place of
+ * the label; availability states such as "Installed" stay as text.
+ */
 export interface CapabilityTileState {
   label: string;
   tone: CapabilityTileTone;
   glyph?: StatusGlyphState;
+  /** A finished run's duration, e.g. "4 s". */
   detail?: string;
 }
 
+/**
+ * Host-observed state layered over a persisted receipt. `unknown` keeps the
+ * snapshot; only a confirmed removal disables the tile.
+ */
 export interface CapabilityTileLiveState {
   availability?: 'unknown' | 'available' | 'removed';
+  /** A newer status for an automation-run receipt, from a matching run. */
   runStatus?: AutomationRunArtifactReceiptV1['status'];
   runDurationMs?: number;
 }
 
+/** Everything a {@link CapabilityTile} shows, already worded. */
 export interface CapabilityTileModel {
   iconKind: CapabilityTileIconKind;
+  /** Short type label, e.g. "Automation run" or "MCP server". */
   kindLabel: string;
+  /** What this turn did with the item: "Created", "Found", "Triggered"… */
   operationLabel: string;
+  /**
+   * Leads the tile's detail line: "Skill" for a found or recommended item,
+   * "Created pipeline" when the turn changed it.
+   */
   kindPhrase: string;
   name: string;
+  /** One-line purpose or configuration summary. */
   summary?: string;
+  /** Readable list of changed settings, for updates that report them. */
   changeSummary?: string;
   sourceLabel?: string;
   state?: CapabilityTileState;
+  /** Why the agent recommended the item. */
   reason?: string;
+  /** The receipt names an unverified external source. */
   external: boolean;
+  /** A confirmed removal: the tile keeps its history but cannot open. */
   removed: boolean;
+  /** Removal note for tiles whose state still describes their outcome. */
   removedNote?: string;
 }
 
@@ -125,6 +152,10 @@ const REFERENCE_STATES: Record<
   unknown: undefined,
 };
 
+/**
+ * Source labels that only say the item is on this machine, which the state
+ * already says. Shared, plugin, catalog and external sources stay visible.
+ */
 const LOCAL_SOURCE_LABELS: ReadonlySet<string> = new Set([
   'Installed',
   'Local',
@@ -138,6 +169,7 @@ function mutationLabel(operation: string): string {
   return CREATE_OPERATION.test(operation) ? 'Created' : 'Updated';
 }
 
+/** "Changed schedule and name", capped so long lists stay one line. */
 export function describeCapabilityChangedFields(
   fields: readonly AgentArtifactChangedField[] | undefined,
 ): string | undefined {
@@ -154,6 +186,7 @@ export function describeCapabilityChangedFields(
   return `Changed ${listed.slice(0, -1).join(', ')} and ${listed[listed.length - 1]}`;
 }
 
+/** "3 s", "2 min 5 s"; undefined for missing or invalid durations. */
 export function formatCapabilityRunDuration(
   durationMs: number | undefined,
 ): string | undefined {
@@ -171,10 +204,12 @@ export function formatCapabilityRunDuration(
   return rest > 0 ? `${minutes} min ${rest} s` : `${minutes} min`;
 }
 
+/** "Failed · 4 s", or the label alone when there is no duration. */
 export function capabilityTileStatusText(state: CapabilityTileState): string {
   return state.detail ? `${state.label} · ${state.detail}` : state.label;
 }
 
+/** "Pipeline" → "pipeline"; an acronym such as "MCP server" stays as is. */
 function lowerFirstWord(label: string): string {
   return /^[A-Z][a-z]/.test(label)
     ? `${label.charAt(0).toLowerCase()}${label.slice(1)}`
@@ -192,6 +227,7 @@ function automationRunModel(
   receipt: AutomationRunArtifactReceiptV1,
   live: CapabilityTileLiveState,
 ): Omit<CapabilityTileModel, 'external' | 'removed' | 'kindPhrase'> {
+  // A terminal receipt never regresses to running from older live data.
   const status =
     live.runStatus &&
     !(receipt.status !== 'running' && live.runStatus === 'running')
@@ -201,6 +237,7 @@ function automationRunModel(
     status === receipt.status
       ? (receipt.durationMs ?? live.runDurationMs)
       : live.runDurationMs;
+  // A running run has no duration yet, even when stale data carries one.
   const duration =
     status === 'running' ? undefined : formatCapabilityRunDuration(durationMs);
   const trigger =
@@ -221,6 +258,8 @@ function automationRunModel(
         : undefined,
       duration,
     ),
+    // A run is listed for as long as it runs, so one no list names has ended
+    // in a way this receipt never saw.
     state:
       status === 'running' && live.runStatus === undefined
         ? { label: 'Started', tone: 'muted' }
@@ -301,11 +340,17 @@ function baseModel(
   }
 }
 
+/**
+ * Word one receipt for the shared capability tile. All tile copy lives here so
+ * desktop and web never drift.
+ */
 export function capabilityTileModel(
   receipt: CapabilityTileReceipt,
   live: CapabilityTileLiveState = {},
 ): CapabilityTileModel {
   const model = baseModel(receipt, live);
+  // A found or recommended item and a run are named by kind alone; a turn
+  // that saved the item leads with what it did, e.g. "Updated pipeline".
   const kindPhrase =
     receipt.kind === 'capability_reference' || receipt.kind === 'automation_run'
       ? model.kindLabel
@@ -318,6 +363,8 @@ export function capabilityTileModel(
     receipt.kind === 'capability_reference' || receipt.kind === 'automation_run'
       ? undefined
       : describeCapabilityChangedFields(receipt.changedFields);
+  // A run keeps its outcome after its automation is deleted; everything else
+  // reports the removal as its state.
   const removedState =
     removed && receipt.kind !== 'automation_run'
       ? { state: { label: 'Removed', tone: 'muted' as const } }
@@ -335,6 +382,7 @@ export function capabilityTileModel(
   };
 }
 
+/** True for receipts the shared tile renders. */
 export function isCapabilityTileReceipt(
   receipt: AgentArtifactReceiptV1,
 ): receipt is CapabilityTileReceipt {

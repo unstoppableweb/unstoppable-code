@@ -5,8 +5,13 @@ import { join } from 'node:path';
 import { isNativeError } from 'node:util/types';
 import { BRAND } from '@canopy/brand/current';
 
+/** Architectures with a published Debian package; nothing else is offered. */
 export type LinuxPackageArchitecture = 'x64' | 'arm64';
 
+/**
+ * How the running executable was installed. Only package-manager ownership
+ * records count; an executable suffix or environment flag never does.
+ */
 export type LinuxInstallSource =
   | { kind: 'deb'; packageName: string }
   | { kind: 'pacman'; packageName: string; version: string }
@@ -32,6 +37,7 @@ export interface LinuxInstallRoots {
 
 const DPKG_ARCHITECTURE_TIMEOUT_MS = 5_000;
 
+/** dpkg architecture names map onto the Node/Electron target names. */
 const DPKG_ARCHITECTURES: ReadonlyMap<string, LinuxPackageArchitecture> =
   new Map([
     ['amd64', 'x64'],
@@ -60,10 +66,12 @@ async function isDpkgOwned(
     );
     return files.split('\n').includes(execPath);
   } catch {
+    // Missing/unreadable ownership records never authorize a package path.
     return false;
   }
 }
 
+/** pacman database files hold `%SECTION%` headers, values, and a blank line. */
 function pacmanSections(text: string): Map<string, string[]> {
   const sections = new Map<string, string[]>();
   let current: string[] | null = null;
@@ -182,6 +190,7 @@ async function detectPacman(
   try {
     const resolved = await realpath(execPath);
     if (!resolved.startsWith('/')) return { kind: 'unknown' };
+    // pacman records owned paths relative to the filesystem root.
     const ownedPath = resolved.slice(1);
     const observed = await observePacmanEntries(
       pacmanLocalDir,
@@ -201,6 +210,7 @@ async function detectPacman(
   }
 }
 
+/** Reads ownership records directly: no subprocess, no elevation, no writes. */
 export async function probeLinuxInstallSource(
   roots: LinuxInstallRoots = {},
 ): Promise<LinuxInstallProbe> {
@@ -249,6 +259,12 @@ function dpkgPrintArchitecture(): Promise<string | null> {
   });
 }
 
+/**
+ * The installed package architecture. dpkg's native architecture is
+ * authoritative; an unsupported dpkg answer never falls back to the process
+ * architecture, which only stands in when dpkg itself is unavailable (for
+ * example on Arch Linux, where a missing dpkg resolves silently).
+ */
 export async function installedLinuxPackageArchitecture(): Promise<LinuxPackageArchitecture | null> {
   const reported = (await dpkgPrintArchitecture())?.trim();
   if (!reported) return processArchitecture();

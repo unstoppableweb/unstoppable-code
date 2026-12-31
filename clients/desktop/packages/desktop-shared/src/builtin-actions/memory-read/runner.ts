@@ -68,6 +68,8 @@ export async function runMemoryReadAction(
     const limit = parseLimit(env.INPUT_LIMIT);
     const filePath = path.resolve(process.cwd(), file);
     const records = await loadRecords(filePath);
+    // limit 0 is the "unlimited" sentinel (parseLimit accepts non-negative
+    // integers); a positive limit keeps only the most recent N records.
     const filtered = records
       .filter((record) => matchesQuery(record, query))
       .slice(limit > 0 ? -limit : 0)

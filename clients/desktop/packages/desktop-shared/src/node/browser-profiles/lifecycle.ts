@@ -35,6 +35,7 @@ export async function uniquelyOwnedLegacyPartition(
   return owners.size === 1 && owners.has(ownerKey) ? partition : undefined;
 }
 
+/** Call before the owner's irreversible work; commit only with an owner receipt. */
 export async function prepareBrowserTaskRetirement(
   repository: BrowserProfileRepository,
   dataRoot: string,
@@ -42,6 +43,10 @@ export async function prepareBrowserTaskRetirement(
   resolveLegacyPartition: () => Promise<string | undefined> = () =>
     uniquelyOwnedLegacyPartition(repository, dataRoot, owner),
   reusePending = true,
+  /**
+   * Called when this call records a new retirement, with whether the task
+   * had a browser slot before it, read in the same writer turn.
+   */
   onPrepared?: (prepared: { readonly slotExisted: boolean }) => void,
 ): Promise<string | null> {
   let slot = await repository.getTask(owner.scope);

@@ -34,9 +34,15 @@ import { useTranscriptExportsStatus } from './use-transcript-exports-status';
 
 export interface TranscriptSessionsViewProps {
   readonly organizationId: string;
+  /** From page data: false when this server has no export storage. */
   readonly storageAvailable: boolean;
 }
 
+/**
+ * Sessions: the filter bar (member, project, date range, model) with
+ * Export, and the table of matching sessions, 50 at a time as the reader
+ * scrolls. Each row opens the session.
+ */
 export function TranscriptSessionsView({
   organizationId,
   storageAvailable,
@@ -66,6 +72,7 @@ export function TranscriptSessionsView({
     [rangePreset, memberUserId, projectId, model],
   );
 
+  // The first page asks for the filter options once, on mount.
   const [optionsRequested, setOptionsRequested] = useState(false);
   const load = useCallback(
     async (cursor: string | null) => {

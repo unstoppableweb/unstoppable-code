@@ -3,6 +3,12 @@ import type { WorkerGitActionCancelResult } from '@canopy/protocol/canopy-core';
 const GIT_ACTION_DISPATCH_PREFIX = 'git-action:';
 const MAX_DISPATCH_ID_LENGTH = 512;
 
+/**
+ * Encodes a logical Git action `operationId` with a per-RPC unique `nonce` so
+ * multi-repo and multi-step actions never collide on single-use worker
+ * `dispatchId` receipts (`tag-reused`), while still correlating every queued
+ * write back to the same logical `operationId` for `worker.git.action.cancel`.
+ */
 export function formatGitActionDispatchId(
   operationId: string,
   nonce: string,
@@ -15,6 +21,11 @@ export function formatGitActionDispatchId(
   return operationId.slice(0, MAX_DISPATCH_ID_LENGTH);
 }
 
+/**
+ * Extracts the logical `operationId` from a `dispatchId` created by
+ * {@link formatGitActionDispatchId}, or returns plain `dispatchId` values
+ * unchanged for direct protocol callers.
+ */
 export function parseGitActionOperationId(dispatchId: string): string {
   if (!dispatchId.startsWith(GIT_ACTION_DISPATCH_PREFIX)) {
     return dispatchId;
@@ -43,7 +54,18 @@ function worktreeKey(workspaceId: string, worktreeId: string): string {
   return `${workspaceId}\0${worktreeId}`;
 }
 
+/**
+ * Tracks active and queued daemon Git writes per `(workspaceId, worktreeId)` so
+ * `worker.git.action.cancel` can cancel queued waits by exact
+ * `(scope, operationId, principal)` without killing a Git child that has
+ * already started or interfering with untagged checkout writes.
+ */
 export interface DaemonGitActionCancellationRegistry {
+  /**
+   * Registers an in-flight or queued Git write for `(workspaceId, worktreeId)`
+   * and returns its cancellation signal, a `markRunning()` transition once the
+   * repository lock is acquired, and a release function.
+   */
   track(target: {
     readonly workspaceId: string;
     readonly worktreeId: string;
@@ -54,6 +76,12 @@ export interface DaemonGitActionCancellationRegistry {
     readonly markRunning: () => void;
     readonly release: () => void;
   };
+  /**
+   * Requests cancellation for active/queued writes matching `(workspaceId, worktreeId)`,
+   * exact `operationId`, and caller `principal`. Aborts queued matches with
+   * reason `'caller'`; returns `refreshing` when matching writes are already
+   * executing Git so they settle cleanly.
+   */
   cancel(target: {
     readonly workspaceId: string;
     readonly worktreeId: string;

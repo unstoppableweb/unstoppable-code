@@ -17,6 +17,7 @@ export const BLOCKED_NAMES = [
   'NPM_CONFIG_NODE_OPTIONS',
 ];
 
+/** Only trusted application helpers, never authorized pipeline/MCP payloads. */
 export function cleanTrustedNodeEnvironment(
   source: Readonly<NodeJS.ProcessEnv>,
 ): Record<string, string> {
@@ -40,9 +41,14 @@ function posixPattern(name: string): string {
   );
 }
 
+/*
+ * The shell preamble of a launcher stub that runs a trusted application helper
+ * on Node: it clears every blocked variable before Node starts. Builtins only,
+ * since an external filter could itself consume loader injection. Bash's
+ * readonly SHELLOPTS/BASHOPTS must be de-exported when unset refuses them.
+ */
 export const TRUSTED_NODE_POSIX_SCRUB = `for entry in $(set); do
   name=\${entry%%=*}
-  case "$name" in ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
   case "$name" in ${[
     ...BLOCKED_NAMES.map(posixPattern),
     ...BLOCKED_PREFIXES.map((prefix) => `${posixPattern(prefix)}*`),
@@ -51,6 +57,7 @@ export const TRUSTED_NODE_POSIX_SCRUB = `for entry in $(set); do
   )}) unset "$name" 2>/dev/null || export -n "$name" 2>/dev/null || exit 2 ;; esac
 done`;
 
+/** The Windows batch equivalent of {@link TRUSTED_NODE_POSIX_SCRUB}. */
 export const TRUSTED_NODE_WINDOWS_SCRUB = [
   ...BLOCKED_NAMES.map((name) => `set "${name}="`),
   ...BLOCKED_PREFIXES.map(

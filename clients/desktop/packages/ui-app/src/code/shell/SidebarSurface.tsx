@@ -1,6 +1,5 @@
 'use client';
 
-import type { ProjectRepositoryReviewOutcome } from '../../worktree-discard/useProjectRepositoryReview';
 import {
   SearchEmptyState,
   TextLink,
@@ -35,13 +34,8 @@ import {
 } from '@canopy/ui-shared/components';
 import { DEFAULT_SIDEBAR_WIDTH_PX } from '@canopy/protocol';
 import { DEFAULT_ARCHIVE_RETENTION_DAYS } from '@canopy/protocol/archive-retention';
-import {
-  makeArchiveSchedulesYoursThenRecheck,
-  type ArchiveScheduleImpact,
-  type ArchiveScheduleTarget,
-} from '@canopy/protocol/automations';
+import type { ArchiveScheduleImpact } from '@canopy/protocol/automations';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   recordSurfacedError,
   useSidebarHeaderRest,
@@ -137,7 +131,6 @@ import {
   useIsMobile,
   ArchiveScheduleConfirmDialog,
   ArchiveScheduleWarning,
-  archiveMakeYoursProblemMessage,
 } from '@canopy/ui-shared/components';
 import {
   ArchiveBoxIcon,
@@ -151,8 +144,6 @@ import {
   SettingsIcon,
   TrashIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
-import { useIsWorktreeArchiving } from '../../worktree-discard/archiving-worktrees';
-import { opensAnchorInPlace, routeAnchorClick } from './sidebar-anchor';
 import {
   getSidebarNavItemDefs,
   type SidebarNavItemDef,
@@ -168,7 +159,6 @@ import {
 } from './SidebarProjectsSkeleton';
 import { newWorktreeIdsAfterSnapshot } from './workspace-sections-model';
 import {
-  hasHoistedPinnedStandaloneChats,
   StandaloneChatsSidebarSection,
   standaloneChatsForWorkspace,
 } from './StandaloneChatsSidebarSection';
@@ -184,15 +174,18 @@ import {
   PROJECTS_HEADER_SELECTOR,
   RAIL_SECTION_HEADER_PADDING_RIGHT,
   shouldShowProjectsPin,
-  sidebarPinnedChatsContextKey,
   sidebarNavigationMaskStops,
   SIDEBAR_FOOTER_CALLOUT_HOST_SELECTOR,
   SIDEBAR_ROOT_SELECTOR,
   SIDEBAR_VIEWPORT_ATTR,
   SIDEBAR_VIEWPORT_SELECTOR,
   SidebarChrome,
+  NO_CHATS_YET_LABEL,
+  NO_PROJECTS_YET_LABEL,
+  SidebarNoneFoundRow,
   STICKY_WORKSPACE_SLOT_SELECTOR,
   SHARED_WITH_YOU_SECTION_LABEL,
+  useBotFirstSectionLines,
   SidebarListMemoryContext,
   canDragSidebarRow,
   resolveSidebarSortMode,
@@ -207,7 +200,6 @@ import {
   type SplitPrEligibilityInputs,
   worktreeArchiveBlockedReason,
 } from './worktree-menu-items';
-import { projectDeletionWarning } from '@canopy/ui-shared/lib/project-deletion-discard-copy';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   isSidebarActivityAvailable,
@@ -215,7 +207,6 @@ import {
   type SidebarActivityHost,
 } from './sidebar-activity-host';
 import { SidebarActivityModeSwitch } from './SidebarActivityModeView';
-import { IGNORED_FILES_NOTICE } from './worktree-removal-labels';
 import { SidebarContextHeader } from './sidebar/SidebarContextHeader';
 import type {
   GetWorktreeBatchRemovalFacts,
@@ -243,6 +234,16 @@ import {
 } from './sidebar/use-sidebar-bulk';
 import { useArchiveScheduleImpact } from './sidebar/use-archive-schedule-impact';
 
+/**
+ * How many chats the hoisted Chats section lists before "Show all".
+ *
+ * THE cap, not a copy of desktop's: the desktop host imports this rather
+ * than declaring its own, so the shared section and the host that caps its
+ * own rows cannot drift apart. An earlier revision had two constants and
+ * a comment claiming they were shared, which they were not — this file's
+ * symbol was never exported from the package barrel, so the host could not
+ * have imported it.
+ */
 export const CHATS_SECTION_VISIBLE_ENTRIES = 5;
 
 import type {
@@ -303,9 +304,15 @@ export interface SidebarPipelineEntry {
   readonly running: boolean;
 }
 
+/**
+ * Minimal structural snapshot consumed by the consolidated sidebar. It
+ * deliberately excludes unrelated session collections so browser-local
+ * projections need not masquerade as the full protocol session model.
+ */
 export interface SidebarSurfaceSnapshot extends StandaloneChatsSidebarSnapshot {
   readonly workspaces: readonly SidebarWorkspace[];
   readonly worktrees: readonly SnapshotWorktree[];
+  /** Per-chat attention rolled up onto worktree rows (waiting questions). */
   readonly chatSummaries?: WorkspaceSectionsSnapshot['chatSummaries'];
 }
 
@@ -317,19 +324,32 @@ export interface SidebarSurfaceTestIds {
   readonly root?: string;
   readonly scroll?: string;
   readonly loading?: string;
+  readonly empty?: string;
   readonly workspaceList?: string;
   readonly workspaceSection?: string | ((workspaceLocalId: string) => string);
+  /** The project header itself; pinned copies suffix their own ids. */
   readonly workspaceHeader?: (workspaceLocalId: string) => string;
+  /**
+   * The header's name button that toggles collapse; pinned copies suffix it.
+   * Receives the workspace type so a host can keep per-kind legacy ids.
+   */
   readonly workspaceToggle?: (
     workspaceLocalId: string,
     workspaceType: string,
   ) => string;
+  /** The header's sortable wrapper, in flow and around each pinned copy. */
   readonly workspaceSortableHeader?: (workspaceLocalId: string) => string;
+  /** The header's hover-revealed options button; pinned copies suffix it. */
   readonly workspaceOptionsButton?: string;
+  /** The header's right-click / options menu; pinned copies suffix it. */
   readonly workspaceContextMenu?: string;
+  /** The line an expanded project with no rows shows in their place. */
   readonly workspaceEmpty?: (workspaceLocalId: string) => string;
+  /** The Projects section (header and list) inside the rail. */
   readonly workspacesSection?: string;
+  /** The Projects section's collapse toggle. */
   readonly workspacesSectionToggle?: string;
+  /** The Chats section and its header controls; hosts map their own ids. */
   readonly chatsSection?: string;
   readonly chatsSectionToggle?: string;
   readonly chatsSectionSettings?: string;
@@ -337,6 +357,9 @@ export interface SidebarSurfaceTestIds {
   readonly chatsSectionMenuContent?: string;
   readonly chatsSectionShowAll?: string;
   readonly chatsSectionCreateChat?: string;
+  /** The `None found` row an empty Chats section lists. */
+  readonly chatsSectionEmpty?: string;
+  /** The Chats section's rows container. */
   readonly chatsSectionContent?: string;
   readonly worktreeRow?: (
     workspaceLocalId: string,
@@ -361,15 +384,21 @@ export interface SidebarSurfaceTestIds {
   readonly worktreeActionToggleHidden?: WorktreeTestId;
   readonly worktreeActionTogglePin?: WorktreeTestId;
   readonly worktreeActionMoveToOrganization?: WorktreeTestId;
+  /** "Share…", live share (CAN-10120). */
   readonly worktreeActionShare?: WorktreeTestId;
+  /** The branch-grouping item (group/ungroup with base or children). */
   readonly worktreeActionGrouping?: WorktreeTestId;
   readonly worktreeRemoval?: WorktreeTestId;
+  /** The destructive (Delete) removal item, where a host tells it apart from Archive. */
   readonly worktreeDeletion?: WorktreeTestId;
   readonly worktreeDirectRemoval?: WorktreeTestId;
+  /** The hover-revealed Show chip on a hidden row. */
   readonly worktreeDirectShow?: WorktreeTestId;
+  /** Prefix for a row's notification choices and their status line. */
   readonly worktreeNotifications?: WorktreeTestId;
   readonly worktreeRemovalConfirm?: WorktreeTestId;
   readonly worktreeBatchRemovalDialog?: string;
+  /** The Work Entry batch dialog; defaults to `work-entry-batch-removal-dialog`. */
   readonly workEntryBatchRemovalDialog?: string;
   readonly workspaceRemovalConfirm?: string;
   readonly coworkWorkspace?: (workspaceLocalId: string) => string;
@@ -378,60 +407,167 @@ export interface SidebarSurfaceTestIds {
   readonly standaloneChatRow?: (chatLocalId: string) => string;
 }
 
+/**
+ * Host wiring for the sidebar chat search (CAN-1990). The host builds the
+ * flat candidate inventory (worktree chat summaries + standalone chats) via
+ * `buildSidebarChatSearchCandidates` and handles result selection; the
+ * surface owns the query state, filtering, and result presentation.
+ */
 export interface SidebarChatSearchHost {
   readonly candidates: readonly SidebarChatSearchResult[];
+  /**
+   * True while the batched chat-summary hydration is still in flight —
+   * results may be incomplete, so the results view shows a syncing hint.
+   */
   readonly hydrating?: boolean;
   readonly onSelectResult: (result: SidebarChatSearchResult) => void;
 }
 
+/** Host-provided action that enables one sidebar nav item. */
 export interface SidebarNavItemAction {
+  /**
+   * Renders the item as a real link. The surface is router-agnostic (ui-app
+   * must not import `next/link`), so this is a plain anchor; hosts that need
+   * client-side routing supply `onSelect` instead of (or alongside) `href`.
+   */
   readonly href?: string;
+  /** Invoked when the item is activated (pointer or keyboard). */
   readonly onSelect?: () => void;
+  /** Marks the item as the current destination. */
   readonly active?: boolean;
+  /**
+   * Invoked instead of `onSelect` when the current item is activated: it
+   * returns the section to its root, the same as entering it fresh (see
+   * `activateSidebarNavItem`). An `href` item routes to its href either way,
+   * which for a URL host is already the section's root. `attention` is whether
+   * the item's dot showed: the root must then show what it points at.
+   */
   readonly onReturnToRoot?: (attention: boolean) => void;
 }
 
 export interface SidebarSurfaceProps {
+  /**
+   * Layout SHAPE. A `'rail'` is a fixed-width column; a `'drawer'` fills its
+   * parent. This is deliberately not a statement about the input device — see
+   * `pointer`.
+   */
   readonly variant: 'rail' | 'drawer';
+  /**
+   * Hit-target sizing. Defaults to whatever `variant` implies — a drawer is a
+   * phone surface, a rail is not — so hosts that never think about it are
+   * unchanged.
+   *
+   * It is a separate axis because one real host needs the two to disagree: the
+   * desktop rail nests this surface inside its own scroll area, which is
+   * drawer-shaped, on a mouse-and-keyboard machine. Folded into `variant`, it
+   * had to choose between the wrong layout and 44px touch rows under a mouse
+   * pointer, and chose the latter.
+   */
   readonly pointer?: 'fine' | 'coarse';
   readonly snapshot: SidebarSurfaceSnapshot;
+  /**
+   * Identity token for the host's authoritative workspace projection. Hosts
+   * that derive the rendered snapshot (for example, by overlaying local
+   * collapse state) pass the source workspace collection so presentation-only
+   * rerenders do not look like a newly applied workspace snapshot.
+   */
   readonly workspaceSnapshotVersion?: object;
   readonly selection: SidebarSelection;
+  /** Host-owned targets, including newly added projects, archives, and flat chats. */
   readonly projectListRetainedWorkspaceIds?: readonly (
     | string
     | null
     | undefined
   )[];
+  /**
+   * Baseline for chrome that addresses no particular row, and the fallback for
+   * `capabilitiesFor`.
+   */
   readonly capabilities: CanopyCapabilities;
+  /**
+   * Per-row capability resolution, addressed by any workspace or worktree local
+   * id. Supplied by hosts whose client fronts more than one backend; omitted
+   * (the desktop host), every row falls back to `capabilities`.
+   */
   readonly capabilitiesFor?: (localId: string) => CanopyCapabilities;
+  /**
+   * Identity of whatever currently supplies the command handlers, for hosts
+   * that can swap it under a mounted rail.
+   *
+   * The web rail hands down a different set of mutation handlers depending on
+   * whether `/chat` owns the live session, and it does that WITHOUT
+   * remounting, so the user keeps their search and menus across the handoff.
+   * The command-bound dialogs cannot come along: their handler may be gone on
+   * the other side, and confirming one then silently does nothing. Change this
+   * value whenever the handler set changes and those dialogs reset.
+   *
+   * Omit it on a host with one permanent owner (the desktop app).
+   */
   readonly dataOwnerId?: string;
   readonly contentState: 'waiting' | 'loading' | 'empty' | 'ready';
+  /** Reserve Chats while loading, before the host has rows or callbacks. */
   readonly loadingChatsSection?: boolean;
+  /**
+   * The rail is ready but its Chats section's own data has not arrived. Chats
+   * shows its skeleton, holding the section's place, while Projects already
+   * lists its rows: a project list the host has is never hidden behind a
+   * skeleton while another section loads.
+   */
   readonly chatsSectionRowsLoading?: boolean;
+  /**
+   * Header chrome presentation. `'full'` (the default) renders the command
+   * entry points — the New Task button and the More menu — alongside the
+   * navigation rows. `'navigation-only'` suppresses exactly those two
+   * controls for read-only hosts (e.g. the web Plugins section's sidebar),
+   * where a permanently disabled New Task button and a menu of dead entries
+   * are phantom chrome: omitting the mutation handlers already blocks the
+   * commands, but not the controls' presence. Rows, the Workspaces header,
+   * and the main-nav items (plain navigation, and only ever rendered for keys
+   * the host actually serves) are unaffected.
+   */
   readonly chrome?: 'full' | 'navigation-only';
   readonly onSelect: (selection: SidebarSelection) => void;
   readonly onCreateTask?: () => void;
   readonly createTaskTooltip?: string;
+  /**
+   * Marks the New task row as the current destination, the way desktop selects
+   * its New task row while the Home page is showing (web chat parity, slice 6).
+   */
   readonly createTaskActive?: boolean;
   readonly onCreateWorkspace?: (
     payload: RemoteControlWorkspaceCreatePayload,
   ) => Promise<WorkspaceCreateResult>;
+  /** Additional project types available through the host's create flow. */
   readonly renderProjectCreationMenuItems?: (close: () => void) => ReactNode;
   readonly onOpenCreateWorkspaceOverride?: (
     anchor: HTMLButtonElement,
   ) => boolean;
+  /**
+   * A creating host returns its result. `undefined`, returned or resolved,
+   * means no create was started (a navigation-only rail hands off to another
+   * page, or a repair must come first), so no pending row is kept.
+   */
   readonly onCreateWorktree?: (
     workspaceLocalId: string,
     sidebarItemGroupId?: string,
+    /** `worktreeId` is a client claim; the result's id is authoritative. */
     options?: WorktreeCreateOptions,
   ) => Promise<WorktreeCreateResult | undefined> | undefined;
   readonly itemGroupCommandsFor?: WorkspacesSidebarSectionsProps['itemGroupCommandsFor'];
+  /** A paired computer's group commands (CAN-8093). */
   readonly pairedItemGroupCommandsFor?: WorkspacesSidebarSectionsProps['pairedItemGroupCommandsFor'];
   readonly onCreateStandaloneGroupItem?: (
     workspaceLocalId: string,
     groupId: string,
   ) => void;
   readonly onGroupError?: (workspaceLocalId: string, error: unknown) => void;
+  /**
+   * Archives a standalone chat's whole Work Entry, locked and restorable on
+   * desktop (CAN-5461). Offered only for rows whose owning project's
+   * capabilities include `standaloneChatArchive` and whose commands are
+   * enabled; never in a read-only list or for a cloud project. Settle once
+   * the removal is confirmed or failed; the host reports failures.
+   */
   readonly onArchiveStandaloneChat?: (
     chat: StandaloneChatsSidebarChat & { readonly projectLocalId: string },
   ) => void | Promise<void>;
@@ -440,50 +576,104 @@ export interface SidebarSurfaceProps {
     workspaceLocalId: string,
     baseWorktreeLocalId: string,
   ) => void;
+  /** Read-only diagnostics, offered for cloud rows when the host supplies it. */
   readonly onShowWorktreeDebugInfo?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => void;
+  /**
+   * A handler that returns a promise keeps the confirmation open, busy, until
+   * it settles, and shows `removalFailedMessage` in it when it rejects
+   * (CAN-6511); one that returns nothing closes it at once.
+   */
   readonly onArchiveWorktree?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
     mode?: 'archive' | 'delete',
   ) => void | Promise<void>;
+  /** What the removal confirmation says when its removal rejects. */
   readonly removalFailedMessage?: string;
+  /**
+   * Bulk removal (CAN-3975): removes one worktree of a confirmed batch and
+   * settles when that removal has finished, rejecting with the reason when
+   * it failed. Omitted: rows offer no multi-select, the Select multiple item is
+   * absent, and no selection bar renders.
+   */
   readonly onRemoveWorktreeInBatch?: RemoveWorktreeInBatch;
+  /**
+   * The schedules a bulk removal would break, read before its confirm. Absent:
+   * the surrounding client's read, if it has one (desktop).
+   */
   readonly archiveScheduleImpact?: CanopyClient['archiveScheduleImpact'];
+  /**
+   * Host facts for a batch confirm row: local work to warn about and a
+   * host-only reason the worktree can't be removed right now (desktop: the
+   * delete action is disabled or an archive is in flight). Omitted or
+   * `undefined`: the shared signals alone decide.
+   */
   readonly getWorktreeBatchRemovalFacts?: GetWorktreeBatchRemovalFacts;
+  /**
+   * The batch confirm offers the keep-local-branch switch, applied to every
+   * included worktree. Only hosts whose removal takes a branch choice set it.
+   */
   readonly worktreeBatchBranchChoice?: boolean;
+  /** The batch dialog opened, changed phase, or closed (`null`). */
   readonly onWorktreeBatchRemovalStateChange?: (
     state: WorktreeBatchRemovalUiState | null,
   ) => void;
+  /**
+   * Bulk removal of Work Entries (chats): removes one entry of a confirmed
+   * batch and settles when that removal has finished, rejecting with the
+   * reason when it failed. Omitted: Work Entry rows offer no multi-select.
+   */
   readonly onRemoveWorkEntryInBatch?: RemoveWorkEntryInBatch;
+  /**
+   * Host facts for one Work Entry of a batch: `undefined` when the entry no
+   * longer exists, a reason when it can't be removed right now. Hosts that
+   * wire {@link onRemoveWorkEntryInBatch} wire this too.
+   */
   readonly getWorkEntryBatchRemovalFacts?: GetWorkEntryBatchRemovalFacts;
+  /**
+   * A Work Entry's pin and done state for the selection's Pin and Mark
+   * items. Hosts that wire {@link onSetWorkEntryPinned} or
+   * {@link onSetWorkEntryStatus} wire this too.
+   */
   readonly getWorkEntryBulkState?: GetWorkEntryBulkState;
+  /** The Work Entry row's own Pin to top, for a selection; settles when saved. */
   readonly onSetWorkEntryPinned?: (
     workspaceLocalId: string,
     workEntryId: string,
     pinned: boolean,
   ) => Promise<void>;
+  /** The Work Entry row's own Mark done / Mark active, for a selection. */
   readonly onSetWorkEntryStatus?: (
     workspaceLocalId: string,
     workEntryId: string,
     status: 'active' | 'done',
   ) => Promise<void>;
+  /** A workspace's deletion-retention window for the Work Entry batch copy. */
   readonly workEntryRetentionDaysFor?: (
     workspaceLocalId: string,
   ) => number | undefined;
+  /** The Work Entry batch dialog opened, changed phase, or closed (`null`). */
   readonly onWorkEntryBatchRemovalStateChange?: (
     state: SidebarBatchRemovalUiState | null,
   ) => void;
+  /**
+   * The saved notification choice for a row's space, read synchronously from
+   * host state on render. `undefined` means the host cannot identify the
+   * space, and the row offers no notification choices.
+   */
   readonly getWorktreeNotificationSettings?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => SpaceNotificationMenuState | undefined;
+  /** A row's menu opened: the host refreshes that space's saved choice. */
   readonly onWorktreeNotificationSettingsRequested?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => void;
+  /** Saves a space's notification choice; `null` clears the override. */
   readonly onSetWorktreeNotificationLevel?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
@@ -493,25 +683,70 @@ export interface SidebarSurfaceProps {
     workspaceLocalId: string,
     mode?: 'archive' | 'delete',
   ) => Promise<void>;
-  readonly onReviewProjectDeletion?: (project: {
-    readonly workspaceId: string;
-    readonly projectName: string;
-    readonly afterFailedDelete: boolean;
-  }) => Promise<ProjectRepositoryReviewOutcome>;
-  readonly onCancelProjectDeletionReview?: () => void;
+  /**
+   * Renders the first-class "Advisor" sidebar item (CAN-2562), mirroring the
+   * desktop sidebar. The host gates availability (capability + kill-switch)
+   * and owns the overlay; omitted, the row is absent.
+   */
   readonly onOpenAppAdvisor?: () => void;
+  /** Marks the Advisor navigation row as the current destination. */
   readonly appAdvisorActive?: boolean;
+  /**
+   * Enables individual sidebar nav items, keyed by the canonical nav keys the
+   * desktop sidebar uses (`@canopy/protocol/sidebar`), so both hosts render one
+   * vocabulary instead of two hand-maintained lists.
+   *
+   * A host supplies an action only for the sections that actually exist there
+   * (web wires Plugins and Pipelines to its portal routes and Remote Control to
+   * its pairing flow; desktop navigates to its own pages). Keys without an
+   * action are dropped from both regions —
+   * main-nav rows and More entries alike — rather than rendered as dead rows or
+   * disabled entries, and the More trigger itself is omitted once its list
+   * comes out empty.
+   */
   readonly navItemActions?: Partial<
     Record<SidebarNavItemKey, SidebarNavItemAction>
   >;
+  /**
+   * Client-side routing for the rail's anchors (nav rows, More entries, and
+   * the current destination). An unmodified primary click is handed to the
+   * host instead of loading a new document; modified and middle clicks keep
+   * the browser's link behavior. Omitted (desktop), anchors navigate natively.
+   */
   readonly onNavigateHref?: (href: string) => void;
+  /**
+   * One host-supplied row marking the destination the host is currently
+   * showing, for destinations that have no permanent nav row. Rendered in the
+   * nav block below the served nav items, always as the current page.
+   *
+   * Exists so a host whose right-hand pane is showing something the rail
+   * cannot otherwise name (web's `/account`, `/organization`, `/admin`, a plan
+   * or a run) still has exactly one row *in the rail* carrying
+   * `aria-current="page"`, and that row describes what is on screen. The
+   * guarantee is scoped to this nav block: a page is free to mark its own
+   * current tab the same way in its own nav set (web's account and admin tabs
+   * both do), which is conformant because they are distinct nav sets. Hosts
+   * whose every destination has a real nav row (desktop, `/chat`) omit the
+   * prop and are unchanged.
+   */
   readonly currentDestination?: {
     readonly label: string;
     readonly icon?: ReactNode;
+    /** Section root; omitted renders a non-interactive row. */
     readonly href?: string;
     readonly testId?: string;
   };
+  /**
+   * Ordering and the main-nav/More split. Defaults to the same layout a fresh
+   * desktop install starts from; the desktop host passes the user's persisted
+   * customization.
+   */
   readonly navLayout?: SidebarNavLayout;
+  /**
+   * Host-owned routing for the settings dialog. `initialTab` lets an entry
+   * point land directly on one tab — the sidebar's `Share template` opens
+   * settings on `'share'` rather than on Details.
+   */
   readonly onOpenWorkspaceSettingsOverride?: (
     workspaceLocalId: string,
     initialTab?: string,
@@ -522,10 +757,18 @@ export interface SidebarSurfaceProps {
     label: string,
     mode: 'archive' | 'delete' | undefined,
   ) => boolean;
+  /**
+   * Host-owned Branch Info: return `true` to take the request (desktop opens
+   * its git-aware dialog), `false` to let the shared info dialog open.
+   */
   readonly onBranchInfoRequestedOverride?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => boolean;
+  /**
+   * Host-owned Set label: return `true` to take the request (desktop opens
+   * Branch Info with the label field active), `false` for the shared sheet.
+   */
   readonly onSetLabelRequestedOverride?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
@@ -536,6 +779,7 @@ export interface SidebarSurfaceProps {
     patch: {
       label?: string | null;
       hidden?: boolean;
+      /** Pin the row to the top of its section (desktop sidebar parity). */
       pinned?: boolean;
     },
   ) => void;
@@ -558,6 +802,10 @@ export interface SidebarSurfaceProps {
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => void;
+  /**
+   * Stops every script running in a worktree: its menu's Stop running
+   * scripts, and the bulk selection's, row by row.
+   */
   readonly onStopRunningScripts?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
@@ -570,71 +818,131 @@ export interface SidebarSurfaceProps {
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => readonly string[];
+  /** Host-owned preflight/modal entry point; shared code owns no workflow UI. */
   readonly onSplitPrRequested?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => void;
+  /** Host-owned availability; omitted/false keeps repository attachment hidden. */
   readonly isAddRepositoryAvailable?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => boolean;
+  /**
+   * The row holds a saved Add repository attempt to resume or cancel: the
+   * item stays enabled through the active-work rule, which the attempt
+   * itself may be what keeps busy.
+   */
   readonly isAddRepositoryResumable?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => boolean;
+  /** Runtime session state used by the desktop-compatible disabled rule. */
   readonly hasActiveWorktreeSession?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => boolean;
+  /**
+   * Host verdict that a row which is not done may still show the hover
+   * removal chip (desktop: a clean or freshly created worktree). The shared
+   * rail has no local-git state to decide this itself.
+   */
   readonly isDirectRemovalAvailable?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => boolean;
+  /**
+   * Host-owned rows for a workspace header's right-click menu (also opened
+   * by the header's options button). See `WorkspacesSidebarSectionsProps`.
+   */
   readonly renderWorkspaceContextMenuItems?: (
     context: WorkspaceContextMenuSlotContext,
   ) => ReactNode;
+  /**
+   * Whether the host serves a context menu for this workspace. Headers it
+   * declines get neither the hover "…" nor a right-click menu. Omitted: every
+   * workspace is served when `renderWorkspaceContextMenuItems` is supplied.
+   */
   readonly isWorkspaceContextMenuAvailable?: (
     workspaceLocalId: string,
   ) => boolean;
+  /** Host-driven emphasis on a header's controls (onboarding tour). */
   readonly getWorkspaceHeaderEmphasis?: (
     workspaceLocalId: string,
   ) => WorkspaceHeaderEmphasis | undefined;
+  /**
+   * Host-owned: the project is pinned to the top of the Projects list (the
+   * header's pin mark). The portable snapshot carries no workspace pin, so a
+   * host without project pinning omits this and headers show no mark.
+   */
   readonly isWorkspacePinned?: (workspaceLocalId: string) => boolean;
+  /**
+   * Host-owned rows for a worktree's actions menu, placed after Branch info.
+   * Omitted hosts get the shared items only.
+   */
   readonly getWorktreeExtraMenuItems?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => readonly WorktreeMenuItem[];
+  /** Host-owned setup/teardown phase for a row (desktop tracks it live). */
   readonly getWorktreeSetupPhase?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => WorktreeSetupPhase | undefined;
+  /**
+   * Host-owned: the row's removal is in flight (desktop: teardown and archive
+   * capture). The row is muted and inert and offers no removal meanwhile.
+   */
   readonly isWorktreeRemovalInProgress?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => boolean;
+  /** Host veto on listing a snapshot row (desktop: an archive in flight). */
   readonly isWorktreeListed?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => boolean;
+  /**
+   * Host-owned Move to organization dialog for a Personal project. Offered
+   * only with the `workspaceMoveToOrganization` capability and when
+   * `isWorkspaceMoveToOrganizationAvailable` returns `true` for the project.
+   */
   readonly onMoveWorkspaceToOrganizationRequested?: (
     workspaceLocalId: string,
   ) => void;
+  /**
+   * Opens the live-share dialog for one worktree or Cowork entry (CAN-10120).
+   * Offered only while `capabilities.liveShareOwner` is true.
+   */
   readonly onShareWorktreeRequested?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => void;
+  /** Host verdict that this project can move; absent means it cannot. */
   readonly isWorkspaceMoveToOrganizationAvailable?: (
     workspaceLocalId: string,
   ) => boolean;
+  /** Host-owned modal entry point; shared code owns no repository picker UI. */
   readonly onAddRepositoryRequested?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => void;
+  /**
+   * Starts a workflow from the shared picker. A returned promise keeps the
+   * picker open and busy until it settles; a rejection shows its error.
+   */
   readonly onDispatchPipeline?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
     pipelineLocalId: string,
   ) => void | Promise<void>;
+  /**
+   * Host-owned Dispatch Pipeline dialog. Desktop's lists the pipelines, the
+   * working directory and the inputs itself, so a host that supplies this
+   * offers Dispatch Pipeline on every row and opens its own dialog instead of
+   * the shared picker; `getPipelineEntries`/`onDispatchPipeline` then do not
+   * gate the item.
+   */
   readonly onDispatchPipelineRequested?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
@@ -643,14 +951,24 @@ export interface SidebarSurfaceProps {
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => readonly SidebarPipelineEntry[];
+  /**
+   * Set when the row's pipeline list holds synced entries from a computer
+   * that has paused syncing, so the picker says the list may be out of date
+   * (CAN-7262). A host without synced lists leaves it unset.
+   */
   readonly getPipelineSyncPause?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
   ) => { readonly deviceName: string | null } | null;
+  /**
+   * Launch availability and progress for a row. The workspace id is passed
+   * for hosts whose worktree ids are only unique within a workspace.
+   */
   readonly isLaunchAvailable?: (
     worktreeLocalId: string,
     workspaceLocalId: string,
   ) => boolean;
+  /** A row's actions menu opened, so the host can refresh what it offers. */
   readonly onWorktreeMenuOpened?: (
     workspaceLocalId: string,
     worktreeLocalId: string,
@@ -659,24 +977,53 @@ export interface SidebarSurfaceProps {
     worktreeLocalId: string,
     workspaceLocalId: string,
   ) => boolean;
+  /** Any of the row's scripts is running (the row's Scripts running badge). */
   readonly hasRunningScripts?: (
     worktreeLocalId: string,
     workspaceLocalId: string,
   ) => boolean;
+  /**
+   * The runs behind a row's pipeline badge. `workspaceLocalId` disambiguates
+   * hosts whose worktree ids are only unique within a workspace (desktop).
+   */
   readonly getPipelinePopoverEntries?: (
     worktreeLocalId: string,
     workspaceLocalId: string,
   ) => PipelineStatusPopoverEntry[];
+  /**
+   * Keeps an open pipeline popover live. A run's job list or status can
+   * change (or a new run start) while the row's own aggregate `pipelineStatus`
+   * badge does not, so a host whose rows come from its own stores subscribes
+   * here and the popover re-reads `getPipelinePopoverEntries` on each
+   * notification, the same shape as `subscribeTerminalPopoverRows` below.
+   * Without it, entries are read once when the popover opens.
+   */
   readonly subscribePipelinePopoverEntries?: (
     worktreeLocalId: string,
     workspaceLocalId: string,
     onChange: () => void,
   ) => () => void;
+  /**
+   * A mouse click on a row's pipeline badge, after the row selects itself.
+   * Desktop opens the activity panel, which marks the row's runs seen.
+   */
   readonly onPipelineBadgeClick?: () => void;
+  /**
+   * Live per-row state the host layers over the snapshot. A hook run inside
+   * each row; see `UseWorktreeRowOverrides`.
+   */
   readonly useWorktreeRowOverrides?: UseWorktreeRowOverrides;
   readonly getTerminalPopoverRows?: (
     worktreeLocalId: string,
   ) => TerminalPopoverRow[];
+  /**
+   * Keeps an open terminal popover live. A row's terminals can change while
+   * its `terminalStatus` does not (a second command starts, a terminal is
+   * renamed), so a host whose rows come from its own stores subscribes here
+   * and the popover re-reads `getTerminalPopoverRows` on each notification.
+   * With this set, `getTerminalPopoverRows` must return the same array until
+   * the rows change.
+   */
   readonly subscribeTerminalPopoverRows?: (
     worktreeLocalId: string,
     onChange: () => void,
@@ -692,6 +1039,7 @@ export interface SidebarSurfaceProps {
     workspaceLocalId: string,
     patch: { name?: string; color?: string },
   ) => Promise<void>;
+  /** The settings dialog's removal copy for a row whose host words it. */
   readonly workspaceDangerCopy?: (
     workspaceLocalId: string,
   ) => WorkspaceSettingsDangerCopy | undefined;
@@ -702,54 +1050,165 @@ export interface SidebarSurfaceProps {
     workspaceLocalId: string,
     commands: Record<string, string>,
   ) => Promise<void>;
+  /**
+   * Saves a code project's deletion retention days (CAN-7438). The settings
+   * dialog shows the field only for a row whose capabilities report
+   * `workspaceArchiveRetention`, a project that is not cowork, and a value
+   * `worktreeRetentionDaysFor` supplies; it never invents a default.
+   */
   readonly onSaveWorkspaceArchiveRetention?: (
     workspaceLocalId: string,
     archiveRetentionDays: number,
   ) => Promise<void>;
+  /** Host content for the organization workspace’s Repositories tab. */
   readonly renderWorkspaceRepositoriesAccessory?: (
     workspaceLocalId: string,
     onClose: () => void,
     onOpenDestination: (workspaceLocalId: string) => Promise<void>,
   ) => ReactNode;
+  /** Host content for a workspace's settings Scripts tab. */
   readonly renderWorkspaceScriptsAccessory?: (
     workspaceLocalId: string,
   ) => ReactNode;
+  /**
+   * The rail's section state: collapse (sections and projects), the
+   * Projects and Chats sort modes, hidden projects and project paging. The
+   * host owns the store and how it persists (desktop preferences, the web
+   * account's browser storage); the surface reads and writes it here and
+   * nowhere else. Omitted, the surface keeps an in-memory store of its own.
+   */
   readonly sections?: SidebarSectionsStore;
+  /**
+   * A project's activity watermark for the Projects `Last updated` sort,
+   * when the host knows more than the snapshot (desktop's cowork activity).
+   * `undefined` falls back to the newest of the project's rows.
+   */
   readonly projectRecencyMs?: (workspaceLocalId: string) => number | undefined;
+  /** Whether a project is pinned to the top of Projects. */
   readonly isProjectPinned?: (workspaceLocalId: string) => boolean;
+  /**
+   * Imports a session into a project, offered from the Chats menu and, while
+   * Projects lists one project, from the Projects menu. Omitted: no entry.
+   */
   readonly onImportSession?: (workspaceLocalId: string) => void;
+  /** Opens the Chats project's template sharing. Omitted: no entry. */
   readonly onShareChatsTemplate?: (workspaceLocalId: string) => void;
+  /**
+   * Desktop's project headers. Tree workspace names toggle collapse on every
+   * host; this also makes flat (chat) workspace names toggle instead of
+   * selecting the workspace — desktop's legacy cowork row toggled on its name
+   * and opened chats from its entries — and gives tree headers desktop's
+   * icon-slot disclosure and name drag activator.
+   */
   readonly workspaceNameTogglesCollapse?: boolean;
+  /**
+   * A host rail's sticky band, rendered around the Projects header in the
+   * flow after the Chats section. Desktop's rail seats its workspace headers,
+   * selected-row pins, and header slot relative to that band.
+   */
   readonly renderProjectsBand?: (header: ReactNode) => ReactNode;
+  /**
+   * Told after a project's collapse changes in {@link sections}, for a host
+   * that mirrors the choice elsewhere (the web tells the paired computer).
+   * Persisting it is the sections store's job, not this callback's.
+   */
   readonly onWorkspaceCollapsedChange?: (
     workspaceLocalId: string,
     collapsed: boolean,
   ) => void;
+  /**
+   * Per-workspace command gate. `true` ⇒ that workspace's host cannot accept
+   * commands right now, so its mutation affordances (create/label/hide/launch/
+   * dispatch/archive/delete/reorder) are withheld while read-only ones stay.
+   *
+   * Exists because a host can front MORE THAN ONE backend (the web Chat tab
+   * fronts always-on cloud workspaces beside a possibly-disconnected desktop),
+   * which a single global `commandsDisabled` cannot express. Omitted — the
+   * desktop host — nothing is gated and every render path is unchanged.
+   */
   readonly isWorkspaceCommandDisabled?: (workspaceLocalId: string) => boolean;
+  /** Host-identified recipient placeholders rendered outside Projects. */
   readonly sharedWorkspaceIds?: ReadonlySet<string>;
+  /**
+   * Notices about shares that ended, at the top of Shared with you. Present
+   * (not nullish) keeps the section even with nothing else in it, and before
+   * the rows are ready: they do not depend on any workspace.
+   */
   readonly sharedWithMeNotices?: ReactNode;
+  /** Host-withheld rows that remain mounted elsewhere, such as an active revoked chat. */
   readonly hiddenWorktreeIds?: ReadonlySet<string>;
+  /** Optional host policy for adding or suppressing row-menu entries. */
   readonly transformWorktreeMenuItems?: (
     context: WorktreeRowSlotContext,
     items: readonly WorktreeMenuItem[],
   ) => readonly WorktreeMenuItem[];
+  /** Optional host-owned status rendered beside a row's action menu. */
   readonly renderWorktreeStatus?: (
     context: WorktreeRowSlotContext,
   ) => ReactNode;
+  /**
+   * Optional host-owned replacement for a row's worktree id (desktop: the
+   * stop control while the launch script runs). Returning nothing keeps the
+   * plain id.
+   */
   readonly renderWorktreeIdSlot?: (
     context: WorktreeRowSlotContext,
   ) => ReactNode;
+  /** Forwarded verbatim to {@link WorkspacesSidebarSections}. */
   readonly deriveWorktreeRowLabel?: WorkspacesSidebarSectionsProps['deriveWorktreeRowLabel'];
+  /**
+   * Rendered beneath the workspace list, in every content state INCLUDING
+   * `empty` — the affordance a host hangs here is typically the one that
+   * populates an empty sidebar, so the "No projects yet" row must not
+   * replace it (REG-2814).
+   */
   readonly listFooter?: ReactNode;
+  /**
+   * A host-owned "Shared with you" section (desktop's live share), rendered
+   * in the `shared` section's place in the user's order, after any shared
+   * projects the snapshot lists. Rendered in every content state and while
+   * Projects is collapsed, because it does not depend on the project list.
+   * The section owns its header, collapse, and rows.
+   */
   readonly sharedWithYouSection?: ReactNode;
+  /**
+   * Pinned to the bottom of the sidebar: rendered OUTSIDE the scroll region,
+   * directly above {@link footer}, so it stays on screen no matter how long the
+   * workspace list grows.
+   *
+   * Distinct from {@link listFooter}, which scrolls away with the list, and
+   * from {@link footer}, which is a single-row status strip. This slot is for a
+   * persistent card-shaped notice — the web Chat tab's connect/reconnect CTA —
+   * whose whole job is to explain the state of the list above it. Something
+   * that has to be read to make sense of the tree cannot be allowed to scroll
+   * out of view.
+   *
+   * Carries no divider, and suppresses {@link footer}'s: the content here is
+   * expected to be a self-bounded card, which separates itself. Stacking rules
+   * around it is the exact clutter the pinned card was meant to reduce.
+   */
   readonly footerCallout?: ReactNode;
   readonly visibleWorkspaceIds?: ReadonlySet<string>;
+  /** Selected Personal/organization context; see WorkspacesSidebarSectionsProps. */
   readonly context?: WorkspacesSidebarSectionsProps['context'];
+  /**
+   * The empty organization Projects list (see WorkspacesSidebarSectionsProps).
+   * `chatsListed` is true when the organization's Chats section shows above
+   * it (CAN-3537). The host still renders its empty Projects row; the flag
+   * only lets it hold back copy that would call the organization empty.
+   */
   readonly renderContextEmptyState?: (state: {
     readonly chatsListed: boolean;
   }) => ReactNode;
+  /** Host-owned extra rows; see WorkspacesSidebarSectionsProps. */
   readonly additionalRows?: WorkspacesSidebarSectionsProps['additionalRows'];
+  /**
+   * Projects the host is still adding. Forwarded to the owned Projects list
+   * directly, never through `additionalRows`, so the read-only and
+   * collapsible-section rules for host rows cannot drop them.
+   */
   readonly pendingProjects?: WorkspacesSidebarSectionsProps['pendingProjects'];
+  /** Projects the host could not load; forwarded like `pendingProjects`. */
   readonly unavailableProjects?: WorkspacesSidebarSectionsProps['unavailableProjects'];
   readonly additionalProjects?: WorkspacesSidebarSectionsProps['additionalProjects'];
   readonly linkedPersonalWorkspaceIds?: WorkspacesSidebarSectionsProps['linkedPersonalWorkspaceIds'];
@@ -764,51 +1223,208 @@ export interface SidebarSurfaceProps {
     readonly worktreeLocalId: string;
   } | null;
   readonly renderCoworkWorkspace?: WorkspacesSidebarSectionsProps['renderCoworkWorkspace'];
+  /**
+   * Rows for the hoisted Chats section, when the host's differ from the
+   * portal's flat chats. The shared header, its controls, the sticky marks and
+   * the scroll mask stay shared either way.
+   *
+   * Desktop supplies this because its Chats bucket holds multi-chat Work
+   * Entries; the portal wire carries flat chats. That is a protocol
+   * divergence with an open product decision behind it, not a UI gap, so the
+   * seam is deliberately the ROWS only — see `StandaloneChatsSidebarSection`'s
+   * `renderRows`.
+   *
+   * Supplying it also takes over the section's emptiness rule: the host knows
+   * whether it has rows, and desktop deliberately keeps the header visible
+   * while empty because it carries the only entry point to a first chat.
+   *
+   * Collapsed, the rows are asked for their collapsed form (the selected
+   * chat only), and only while {@link chatsSectionHasSelectedRow} is set.
+   */
   readonly renderChatsSectionRows?: (
     state: StandaloneChatsSidebarRowsState,
   ) => ReactNode;
+  /**
+   * Whether {@link renderChatsSectionRows}' rows hold the selected chat, so
+   * a collapsed Chats section keeps that one row.
+   */
   readonly chatsSectionHasSelectedRow?: boolean;
+  /**
+   * Whether {@link renderChatsSectionRows}' rows are empty, so the Chats "+"
+   * stays on screen as the only way in rather than waiting for a hover.
+   */
   readonly chatsSectionEmpty?: boolean;
+  /** First-use placeholder: disable settings/overflow, but keep "+" active. */
   readonly chatsSectionPending?: boolean;
 
+  /** Shows the Chats rows' last-activity age (`5m`, `3h`, `2d`). */
+  readonly showChatActivityAge?: boolean;
+  /** Where the Chats rows show their status (`WorkEntryRow`). */
   readonly chatsRowStatusPlacement?: 'trailing' | 'leading';
+  /** Project headers drop their row counters. */
   readonly hideWorkspaceCounts?: boolean;
+  /** `hairline`: 1px between every worktree row, stacks and groups included. */
   readonly worktreeRowGap?: 'hairline';
+  /**
+   * Worktree rows offer Pin and Archive on hover; the full menu opens by
+   * right-click (and stays on ••• for touch, which has no right-click).
+   */
   readonly compactWorktreeHoverActions?: boolean;
+  /** A short hover on a worktree row opens its preview card. */
   readonly worktreeHoverPreview?: boolean;
+  /** Worktree menu rows read in sentence case ("Dispatch pipeline"). */
   readonly sentenceCaseMenuLabels?: boolean;
+  /**
+   * Reports the `worktreeRowKey` values of task rows currently rendered in the
+   * Projects section (empty when the section is collapsed or empty, and
+   * reflecting project pagination, collapse, and Hidden tasks disclosures).
+   */
   readonly onRenderedWorktreeKeysChange?: (
     worktreeKeys: ReadonlySet<string>,
   ) => void;
+  /**
+   * Keep the Projects "+" visible at rest (onboarding spotlight, filter on).
+   * The surface also keeps it there while the Projects body lists no project.
+   */
   readonly addWorkspaceRevealed?: boolean;
+  /** Data attributes for the Projects "+" (an onboarding anchor, for one). */
   readonly addWorkspaceButtonDataAttrs?: Record<`data-${string}`, string>;
+  /**
+   * Creates a chat in the Chats bucket. Desktop's creates a Work Entry; the
+   * portal has no equivalent action to bind, so it supplies nothing and the
+   * "+" does not render rather than rendering dead.
+   */
   readonly onCreateChatsSectionChat?: () => void;
+  /**
+   * One line an EMPTY Chats section lists under its header, for a host whose
+   * rail would otherwise show a header over nothing (a web guest with no
+   * chats yet, CAN-2989). Unset, an organization lists `None found` and any
+   * other context `No chats yet`; while Bots is on, both list "Talk to any
+   * model" (CAN-10441).
+   * Hosts that pass `renderChatsSectionRows` own their empty state instead.
+   * Whether the header renders at all still follows `onCreateChatsSectionChat`,
+   * `renderChatsSectionRows`, and the list. Unrelated to `chatsSectionEmpty`
+   * (the host-rendered-rows emptiness flag).
+   */
+  readonly chatsSectionEmptyLabel?: string;
+  /**
+   * Who owns the scrolling viewport the sections live in.
+   *
+   * `'surface'` (the default) makes the surface its own scroll container, as
+   * the portal needs. `'host'` is for a surface nested inside a rail that
+   * already has one — desktop's `AppSidebar`, which owns the custom
+   * scrollbar, the sticky-rail sync and the selected-item pin.
+   *
+   * This is not cosmetic. Nesting a second `overflow-y-auto` makes it the
+   * nearest scrolling ancestor, so the section headers inside stick to a box
+   * that never scrolls instead of to the rail's real viewport — and its
+   * padding lands on top of the host's, indenting every row.
+   */
   readonly scrollOwner?: 'surface' | 'host';
   readonly worktreeRetentionDaysFor?: (
     workspaceLocalId: string,
   ) => number | undefined;
   readonly renderArchivedSection?: WorkspacesSidebarSectionsProps['renderArchivedSection'];
   readonly renderCoworkArchivedSection?: (workspaceId: string) => ReactNode;
+  /**
+   * Per workspace, `'more'` moves hidden worktrees out of the list and onto
+   * the More page: the sidebar publishes them and serves the page's Open,
+   * Unhide, Archive and Delete through `sidebar-more-bridge`. Omitted, every
+   * workspace keeps its Hidden row.
+   */
   readonly hiddenWorktreesPlacement?: WorkspacesSidebarSectionsProps['hiddenWorktreesPlacement'];
   readonly archivedCount?: WorkspacesSidebarSectionsProps['archivedCount'];
   readonly footer?: ReactNode;
+  /**
+   * Rendered in place of an empty Personal Projects list that sits under the
+   * Chats catch-all. Not used for an organization, a non-empty list, or the
+   * `'empty'` content state. Omitted ⇒ the shared "No projects yet" row, or
+   * "Add a project" while Bots is on (CAN-10441).
+   */
   readonly emptyProjectsSlot?: ReactNode;
+  /**
+   * The host could not read its project list (a failed cloud read), so an
+   * empty list is unknown, not empty: no "No projects yet" row. The host
+   * says why in its own row through `additionalRows`.
+   */
   readonly projectsUnavailable?: boolean;
+  /**
+   * The shared Bots section (CAN-8318), rendered where the user's section
+   * order puts it (first by default; above Activity while Activity shows).
+   * Omitted while Bots are unavailable, so the slot renders nothing.
+   */
   readonly botsSection?: ReactNode;
+  /**
+   * Opens Customize sidebar from the More menu's last item. Omitted: the
+   * menu offers none (desktop's rail draws its own More menu).
+   */
   readonly onCustomizeSidebar?: () => void;
+  /** Omitted → no search affordance renders (host opts in). */
   readonly chatSearch?: SidebarChatSearchHost;
+  /**
+   * Activity mode wiring (CAN-390). With `capabilities.sidebarActivityMode`,
+   * Activity replaces the workspace tree while it is on. Supplying a host does
+   * not place a bell; see {@link activityToggleInHeader}.
+   */
   readonly activity?: SidebarActivityHost;
+  /**
+   * Render the Activity bell in the surface header, or beside the context
+   * switcher with activityToggleInContextRow. Desktop places its own bell
+   * outside this surface and leaves this off.
+   */
   readonly activityToggleInHeader?: boolean;
+  /** Seat the header bell beside the context switcher, with a header fallback. */
   readonly activityToggleInContextRow?: boolean;
+  /**
+   * Rendered above the New Task / Advisor block, inside the sidebar's own
+   * chrome. Chromeless hosts (web `/chat` and `/portal/plugins/*`) put the
+   * brand row here, since the site header that used to carry it no longer
+   * renders on those routes. Omitted ⇒ nothing renders (desktop).
+   */
   readonly headerSlot?: ReactNode;
+  /**
+   * The Personal/organization switcher, directly below {@link headerSlot} and
+   * above New task (CAN-4057). Hosts pass it only when the switcher is
+   * available, decided before mounting: an element that later renders `null`
+   * would still leave its wrapper. Omitted ⇒ nothing renders.
+   */
   readonly contextRowSlot?: ReactNode;
+  /**
+   * How {@link chatSearch} is disclosed.
+   *
+   * - `'row'` (default) — a permanent search row between the nav block and the
+   *   sections (above the Chats and Projects headers, where desktop keeps its
+   *   Search row).
+   * - `'header-icon'` — a magnifier at the right of {@link headerSlot} that
+   *   toggles the SAME input in place. A disclosure change only, so the input,
+   *   its testids, the query state, and the results overlay are identical
+   *   either way.
+   * - `'nav-row'` — a `Search` row directly under New task, where the desktop
+   *   sidebar keeps its Search row, toggling that same input. The chromeless
+   *   web chat shell picks this (web chat parity, slice 6).
+   *
+   * Disclosed search moves beside Activity when a context row is present.
+   * Never more than one: two search affordances is worse than either one.
+   */
   readonly chatSearchPresentation?: 'row' | 'header-icon' | 'nav-row';
+  /**
+   * Whether the Workspaces heading owns a section-wide disclosure.
+   *
+   * Defaults off so existing desktop and navigation-only hosts keep the
+   * static heading they had before the web chat restyle. Chromeless `/chat`
+   * opts in alongside its other sidebar-owned chrome.
+   */
   readonly workspacesSectionCollapsible?: boolean;
+  /** Forwarded verbatim to {@link WorkspacesSidebarSections}. */
   readonly rowPresentation?: WorkspacesSidebarSectionsProps['rowPresentation'];
   readonly worktreeDiffStatsStyle?: 'short' | 'complete';
   readonly testIds?: SidebarSurfaceTestIds;
 }
 
+/**
+ * Apply grouping overrides in desktop-compatible sequence. Mutations stop at
+ * the first failure and the rejected promise is returned to the caller.
+ */
 export async function applyBranchGroupingOverrides(
   ids: readonly string[],
   override: 'group' | 'ungroup',
@@ -820,10 +1436,26 @@ export async function applyBranchGroupingOverrides(
   }
 }
 
+/**
+ * Desktop's sidebar row icon size. The shared rail used to render 20px glyphs;
+ * web chat parity (slice 6) pins it to the desktop reference.
+ */
 const NAV_ICON_SIZE = 16;
 
+/** Built once: the defs are immutable label/icon pairs. */
 const NAV_ITEM_DEFS = getSidebarNavItemDefs(NAV_ICON_SIZE);
 
+/**
+ * Look a def up by an untrusted key. Layout keys arrive as `string[]` from a
+ * persisted, user-ordered list, so this narrows instead of indexing the
+ * exhaustive record directly.
+ */
+/**
+ * The removal confirmation of a worktree whose client asks for the
+ * saved-changes wording (`worktreeRemovalCopy`): its removal saves the
+ * worktree's changes first and asks the user when it cannot. Delete archives
+ * first; no mode is the archive of a host without retention.
+ */
 function savedChangesRemovalMessage(
   mode: 'archive' | 'delete' | undefined,
   retentionDays: number,
@@ -843,6 +1475,7 @@ function navItemDef(key: string): SidebarNavItemDef | undefined {
   return Object.entries(NAV_ITEM_DEFS).find(([defKey]) => defKey === key)?.[1];
 }
 
+/** The row a worktree or session removal confirmation was opened for. */
 interface WorktreeRemovalConfirmTarget {
   readonly label: string;
   readonly subject: 'worktree' | 'session';
@@ -852,6 +1485,12 @@ interface WorktreeRemovalConfirmTarget {
   readonly copy?: 'saved-changes';
 }
 
+/**
+ * Title, sentence and action for a row removal confirmation. The title is a
+ * question naming the row, the action repeats its verb and noun, and the
+ * sentence says what happens to the work. Cloud rows are chats to the user,
+ * so they read as chats.
+ */
 function worktreeRemovalConfirmCopy(
   target: WorktreeRemovalConfirmTarget,
   retentionDays: number,
@@ -862,6 +1501,7 @@ function worktreeRemovalConfirmCopy(
   const chatLike = target.backend === 'cloud';
   const noun = chatLike ? 'chat' : target.subject;
   const label = target.label.trim();
+  // A row's name is user-authored, so it is masked in session replay.
   const title =
     label === '' ? (
       `${verb} ${noun}?`
@@ -872,10 +1512,6 @@ function worktreeRemovalConfirmCopy(
       </>
     );
   const kept = `${retentionDays} ${retentionDays === 1 ? 'day' : 'days'}`;
-  const ignoredFiles =
-    target.subject === 'worktree' && !chatLike
-      ? ` ${IGNORED_FILES_NOTICE}`
-      : '';
   let message: string;
   if (target.copy === 'saved-changes') {
     message = savedChangesRemovalMessage(target.mode, retentionDays);
@@ -883,23 +1519,37 @@ function worktreeRemovalConfirmCopy(
     message =
       target.backend === 'cloud'
         ? 'Archived chats are kept until you delete them.'
-        : `This removes the active checkout. Archived worktrees are kept until you delete them. Restore it from the desktop app.${ignoredFiles}`;
+        : 'This removes the active checkout. Archived worktrees are kept until you delete them. Restore it from the desktop app.';
   } else if (target.mode === 'delete') {
     message =
       target.backend === 'cloud'
         ? `Deleted chats are kept for ${kept}, then removed. You can restore it from Archived and deleted.`
-        : `This removes the active checkout. Deleted worktrees are kept for ${remoteRetentionWindow}, then removed. If its folder is missing, only its chats, plans and attachments are kept. Restore it from the desktop app.${ignoredFiles}`;
+        : `This removes the active checkout. Deleted worktrees are kept for ${remoteRetentionWindow}, then removed. Restore it from the desktop app.`;
   } else if (removal === 'archive') {
     message =
       target.subject === 'session'
         ? 'This removes the session from the sidebar while keeping its chat history.'
-        : `This removes the worktree from disk while keeping its chats and eligible workflow history.${ignoredFiles}`;
+        : 'This removes the worktree from disk while keeping its chats and eligible workflow history.';
   } else {
     message = 'This removes the worktree and its checkout and can’t be undone.';
   }
   return { title, message, confirmLabel: `${verb} ${noun}` };
 }
 
+/**
+ * Split the canonical nav keys into the rows rendered inline and the entries
+ * rendered inside the More menu. Both regions follow one policy: keys the host
+ * cannot serve are dropped. A permanently dead row — or a More list of things
+ * you cannot open — is phantom chrome, not a signpost.
+ *
+ * `slots` caps the inline destinations plus the More trigger. When every
+ * served main-nav key and a needed More fit, nothing moves. Otherwise one slot
+ * goes to More and the main-nav keys past the rest fold into the front of More,
+ * in resolved order, so every served key stays reachable exactly once. The fold
+ * runs after layout resolution and the served filter, on fresh arrays —
+ * neither the layout nor the actions are mutated, and no different layout is
+ * persisted.
+ */
 function sidebarNavRegions(
   layout: SidebarNavLayout | undefined,
   actions: SidebarSurfaceProps['navItemActions'],
@@ -919,6 +1569,10 @@ function sidebarNavRegions(
   const kept = new Set(mainNav.slice(0, keepMainNav));
   const isActive = (key: string): boolean =>
     navActionFor(actions, key)?.active === true;
+  // The current destination must stay visible. When no kept row is active,
+  // the first active key in resolved order takes the last kept slot; an
+  // already-kept active key wins over a folded one, so a malformed state with
+  // several active flags stays deterministic without growing the row budget.
   if (!mainNav.some((key) => kept.has(key) && isActive(key))) {
     const promoted = mainNav.find(isActive);
     const displaced = mainNav[keepMainNav - 1];
@@ -933,12 +1587,29 @@ function sidebarNavRegions(
   };
 }
 
+/**
+ * Where the rail's scrolling nav rows end in the list's content: the height
+ * that leaves the list when they move into the fixed block (CAN-10105).
+ */
 function scrollingNavEnd(nav: HTMLElement | null): number {
   return nav === null ? 0 : nav.offsetTop + nav.offsetHeight;
 }
 
+/**
+ * How many 44px icon buttons the narrow-width strip holds: Search, the
+ * destinations, a host current destination, and More. Five fit the narrowest
+ * drawer, 85% of a 320px phone less the nav block's 8px sides (256px), with
+ * the strip's 4px gaps. What does not fit folds into More, so the whole nav
+ * block above Projects stays two rows tall: New task and the strip.
+ */
 const NARROW_NAV_STRIP_SLOTS = 5;
 
+/**
+ * The one served-ness policy, expressed over an action so every caller shares
+ * it: a key is served only when its action can actually go somewhere. Both nav
+ * regions filter on it and `MoreMenu` re-applies it, so the policy cannot drift
+ * into two subtly different shapes.
+ */
 function isServedAction(action: SidebarNavItemAction): boolean {
   return action.href !== undefined || !!action.onSelect;
 }
@@ -949,6 +1620,47 @@ function isServed(
 ): boolean {
   const action = navActionFor(actions, key);
   return action !== undefined && isServedAction(action);
+}
+
+/**
+ * Hands an unmodified primary anchor click to the host router. Anything the
+ * browser gives a meaning of its own (new tab, new window, download, a
+ * non-self target) stays a native link.
+ */
+function routeAnchorClick(
+  event: ReactMouseEvent<HTMLAnchorElement>,
+  href: string,
+  onNavigateHref: ((href: string) => void) | undefined,
+): void {
+  if (
+    onNavigateHref === undefined ||
+    event.defaultPrevented ||
+    !opensAnchorInPlace(event)
+  ) {
+    return;
+  }
+  event.preventDefault();
+  onNavigateHref(href);
+}
+
+/**
+ * An unmodified primary click on a same-tab anchor. Anything else opens the
+ * link elsewhere (new tab, new window, download), leaving this tab as it is.
+ */
+function opensAnchorInPlace(
+  event: ReactMouseEvent<HTMLAnchorElement>,
+): boolean {
+  if (
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return false;
+  }
+  const target = event.currentTarget.getAttribute('target');
+  return target === null || target === '' || target === '_self';
 }
 
 function navActionFor(
@@ -977,25 +1689,49 @@ export function scriptsForSave(
   return changed ? normalized : undefined;
 }
 
+/**
+ * One inline sidebar nav row. Anchors keep browser link affordances
+ * (middle-click, new tab) for hosts that navigate by URL; hosts that route
+ * client-side supply `onSelect`. `app-advisor` keeps its historical testid —
+ * the Advisor row predates this shared model and E2E specs select it by name.
+ */
 interface SidebarNavItemRowProps {
   readonly navKey: string;
   readonly action: SidebarNavItemAction | undefined;
   readonly touch: boolean;
+  /** Icon only, for the narrow-width strip; the label names it instead. */
   readonly compact?: boolean;
   readonly onNavigateHref?: (href: string) => void;
+  /** Accessible name of an attention dot on the row, when it has one. */
   readonly attention?: string;
 }
 
+/**
+ * The ONE active-state vocabulary for rows in the nav block. Shared by
+ * `SidebarNavItemRow` and the host-supplied `currentDestination` anchor so the
+ * anchor is visually indistinguishable from an active Plugins/Pipelines row —
+ * two literals here would let the rail grow two ways of saying "current".
+ */
 function sidebarNavRowClassName(active: boolean, touch: boolean): string {
   return sidebarNavItemClassName(active, touch);
 }
 
+/**
+ * A nav item's class list and content: a labelled row, or in the narrow
+ * strip, a 44px icon button whose label becomes its accessible name and
+ * tooltip. The current item's glyph takes the primary ink beside the selected
+ * background, so the state reads from more than one cue.
+ */
 function sidebarNavItemPresentation(
   icon: ReactNode,
   label: string,
   active: boolean,
   touch: boolean,
   compact: boolean,
+  /**
+   * Something there waits on the member (CAN-8460: recommended tools): the
+   * tooltip's text. The dot itself reads the generic label.
+   */
   attention?: string,
 ): { className: string; content: ReactNode; ariaLabel: string | undefined } {
   const dot =
@@ -1028,6 +1764,8 @@ function sidebarNavItemPresentation(
         {dot}
       </span>
     ),
+    // The icon-only row's name carries the dot's meaning too: the dot's own
+    // label sits inside a control whose aria-label replaces it.
     ariaLabel:
       attention === undefined
         ? label
@@ -1035,6 +1773,11 @@ function sidebarNavItemPresentation(
   };
 }
 
+/**
+ * Icon-only strip items name themselves in a tooltip; rows show the label.
+ * An attention dot says why in the tooltip on both (CAN-9875); it can name
+ * an organization, so it stays out of session replay.
+ */
 function NavItemTooltip({
   label,
   compact,
@@ -1063,6 +1806,11 @@ function NavItemTooltip({
   );
 }
 
+/**
+ * The host's current destination, rendered with the active nav row's exact
+ * presentation. Always current: the host only supplies it for the destination
+ * it is showing right now.
+ */
 function SidebarCurrentDestinationRow({
   destination,
   touch,
@@ -1074,6 +1822,8 @@ function SidebarCurrentDestinationRow({
   readonly compact?: boolean;
   readonly onNavigateHref?: (href: string) => void;
 }): JSX.Element {
+  // Without a glyph there is nothing to draw in an icon slot, so the strip
+  // keeps the label as text rather than inventing an icon.
   const iconOnly = compact && destination.icon !== undefined;
   const presentation = sidebarNavItemPresentation(
     destination.icon,
@@ -1163,6 +1913,8 @@ function SidebarNavItemRow({
         <TextLink
           href={href}
           onClick={(event): void => {
+            // Opening the current row in a new tab leaves this tab's section
+            // where it is.
             activateSidebarNavItem(
               opensAnchorInPlace(event)
                 ? action
@@ -1226,8 +1978,9 @@ function SidebarNavItemRow({
         aria-current={action.active ? 'page' : undefined}
         aria-label={ariaLabel}
         data-selected={action.active || undefined}
-        presentation="sidebar-icon"
-        appearance={{ selected: action.active }}
+        presentation={
+          action.active ? 'sidebar-icon-selected' : 'sidebar-icon-idle'
+        }
       >
         {content}
       </ControlButton>
@@ -1235,6 +1988,14 @@ function SidebarNavItemRow({
   );
 }
 
+/**
+ * A More destination that is a real anchor, so it keeps browser link
+ * affordances (middle-click, new tab). `Menu` drives every
+ * `[role="menuitem"]` element — roving arrow-key focus, Enter/Space
+ * activation, and close-on-select — so the anchor only needs the role and the
+ * canonical `MenuItem` presentation in the menu's row style (its
+ * enabled default tone; anchors have no `:enabled` pseudo-class).
+ */
 function MoreMenuAnchorRow({
   testId,
   href,
@@ -1278,14 +2039,19 @@ function MoreMenu({
   onCustomize,
 }: {
   readonly touch: boolean;
+  /** Icon only, as the last item of the narrow-width strip. */
   readonly compact?: boolean;
   readonly itemKeys: readonly string[];
   readonly itemActions?: SidebarSurfaceProps['navItemActions'];
   readonly onNavigateHref?: (href: string) => void;
+  /** Customize sidebar, below the items, as desktop's More menu ends. */
   readonly onCustomize?: () => void;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  // The 44px floor for touch on the anchor variant; the button variant takes
+  // it through `MenuItem`'s `touchTarget`. `h-8` stays: it does not
+  // override a CSS minimum height, so the row grows with its content centered.
   return (
     <SidebarMoreControl
       open={open}
@@ -1299,6 +2065,13 @@ function MoreMenu({
       {itemKeys.map((key) => {
         const item = navItemDef(key);
         if (!item) return null;
+        // `sidebarNavRegions` already dropped the keys this host cannot
+        // serve, so today every key reaching here is served. Re-applying the
+        // same predicate — rather than a weaker bare `!action` check — is
+        // what keeps that true if `itemKeys` ever gains a second caller: an
+        // action carrying only presentational fields (`{ active: true }`) is
+        // truthy, so `!action` alone would let it through as an enabled row
+        // whose click does nothing.
         const action = navActionFor(itemActions, key);
         if (!action || !isServedAction(action)) return null;
         const href = action.href;
@@ -1314,6 +2087,13 @@ function MoreMenu({
               onClick={(event): void => {
                 action.onSelect?.();
                 routeAnchorClick(event, href, onNavigateHref);
+                // Menu's close-on-select skips defaultPrevented
+                // clicks, and a host router that intercepts the anchor
+                // prevents its default — close here so the menu never
+                // lingers over a client-side navigation, and return focus
+                // to the trigger ourselves (the unmounting anchor would
+                // otherwise drop focus to <body>). Ordinary clicks keep the
+                // single focus from Menu's own close-and-focus.
                 setOpen(false);
                 if (event.defaultPrevented) {
                   triggerRef.current?.focus({ preventScroll: true });
@@ -1358,6 +2138,11 @@ function MoreMenu({
   );
 }
 
+/**
+ * Mounted wherever the Projects body renders no project row, so the surface
+ * learns the list is empty from the code that decides it, rather than from a
+ * second copy of the list's own partitioning.
+ */
 function ProjectsEmptyStateMark({
   onChange,
 }: {
@@ -1370,6 +2155,7 @@ function ProjectsEmptyStateMark({
   return null;
 }
 
+/** Splices a host's rows in after Branch info, or at the end without one. */
 function withHostMenuItems(
   items: readonly WorktreeMenuItem[],
   extra: readonly WorktreeMenuItem[] | undefined,
@@ -1380,6 +2166,12 @@ function withHostMenuItems(
   return [...items.slice(0, anchor + 1), ...extra, ...items.slice(anchor + 1)];
 }
 
+/**
+ * Extends a list's binding with Work Entry selectability. Built outside the
+ * render on purpose: the cached binding outlives the render that created it,
+ * and a closure made inside the render would keep that render's whole scope
+ * (and the host data its props hold) alive for as long as the cache does.
+ */
 function withWorkEntrySelectability(
   base: SidebarRowMultiSelect,
   isSelectableRef: { readonly current: (workspaceLocalId: string) => boolean },
@@ -1390,6 +2182,7 @@ function withWorkEntrySelectability(
   };
 }
 
+/** A store for a host that keeps the section state for this mount only. */
 const IN_MEMORY_SECTIONS_HOST: SidebarSectionsHost = {
   save: () => Promise.resolve(),
 };
@@ -1399,6 +2192,9 @@ export function SidebarSurface(props: SidebarSurfaceProps): JSX.Element {
     createSidebarSectionsStore(IN_MEMORY_SECTIONS_HOST),
   );
   const sections = props.sections ?? ownSections;
+  // A host's store keeps how far each list was opened ("Show more"), so it
+  // outlives this mount (the web drawer unmounts on every navigation).
+  // Without one, an enclosing list memory, if any, still applies.
   const listMemory = useMemo(
     () =>
       props.sections === undefined
@@ -1442,6 +2238,14 @@ function SidebarSurfaceContent(
     onSelect,
     testIds,
   } = props;
+  // CAN-10441: while Bots is on, an empty Chats or Projects section says
+  // what it is for. A host that names its own line keeps it.
+  const botFirstLines = useBotFirstSectionLines();
+  const chatsSectionEmptyLabel =
+    props.chatsSectionEmptyLabel ?? botFirstLines?.chats;
+  const projectsEmptyLabel = botFirstLines?.projects ?? NO_PROJECTS_YET_LABEL;
+  // Project collapse and visibility read the sections store first: the
+  // user's choice, saving or saved, over the snapshot's own flags.
   const collapsedChoices = sectionPrefs.collapsed;
   const visibilityChoices = sectionPrefs.projectVisibility;
   const collapsedSnapshot = useMemo((): SidebarSurfaceSnapshot => {
@@ -1487,13 +2291,18 @@ function SidebarSurfaceContent(
       ),
     };
   }, [collapsedSnapshot, props.context, props.linkedPersonalWorkspaceIds]);
+  // Shape and pointer are separate questions; `variant` only answers the first.
   const fillsParent = variant === 'drawer';
   const touch =
     (props.pointer ?? (fillsParent ? 'coarse' : 'fine')) === 'coarse';
   const commandChrome = (props.chrome ?? 'full') === 'full';
   const narrow = useIsMobile();
+  // This surface scrolls itself only when no host rail owns the viewport; the
+  // desktop rail carries its own stand-in and must not get a second.
   const ownsScroll = props.scrollOwner !== 'host';
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
+  // Keep the lifecycle gate mounted after a host disappears, while preserving
+  // the provider-free tree contract for callers that never attach Activity.
   const [activityAttached, setActivityAttached] = useState(
     props.activity !== undefined,
   );
@@ -1508,6 +2317,9 @@ function SidebarSurfaceContent(
     props.contextRowSlot != null;
   const activityToggleInHeader =
     activityToggleAvailable && !activityToggleInContextRow;
+  // Entering or leaving Activity scrolls the viewport back to its top (in a
+  // scrolling drawer, that is the nav chrome above the list); the tree's own
+  // position is deliberately not preserved across the swap.
   const resetActivityScroll = (): void => {
     const scroller = scrollViewportRef.current?.closest<HTMLElement>(
       SIDEBAR_VIEWPORT_SELECTOR,
@@ -1515,6 +2327,10 @@ function SidebarSurfaceContent(
     if (scroller) scroller.scrollTop = 0;
   };
   const projectsPinRef = useRef<HTMLButtonElement | null>(null);
+  // The rail's slot container. Its per-workspace rows are the portal targets
+  // for pinned header copies, and the rail creates the container but not the
+  // rows — whoever renders the workspace list owns those, because only it
+  // knows which workspaces there are.
   const [slotContainer, setSlotContainer] = useState<HTMLElement | null>(null);
   const [chatsStuck, setChatsStuck] = useState(false);
   const [pendingCloudChat, setPendingCloudChat] = useState<{
@@ -1522,7 +2338,11 @@ function SidebarSurfaceContent(
     baseline: ReadonlySet<string>;
     worktreeId?: string;
   } | null>(null);
+  // The Projects body lists no project: its header "+" is then the only way
+  // to add one, so it stays on screen instead of waiting for a hover.
   const [projectsListEmpty, setProjectsListEmpty] = useState(false);
+  // A rail that owns scrolling seats the footer callout in its footer stack;
+  // in flow here it would scroll away with the rows below the fold.
   const [footerCalloutHost, setFooterCalloutHost] =
     useState<HTMLElement | null>(null);
   useLayoutEffect(() => {
@@ -1531,6 +2351,8 @@ function SidebarSurfaceContent(
       setFooterCalloutHost(null);
       return;
     }
+    // Reached from the viewport rather than a root ref: `SidebarChrome`
+    // forwards none, and this element is inside the rail either way.
     const rail = scrollViewportRef.current?.closest<HTMLElement>(
       SIDEBAR_ROOT_SELECTOR,
     );
@@ -1547,6 +2369,9 @@ function SidebarSurfaceContent(
     const viewport = scrollViewportRef.current;
     const pin = projectsPinRef.current;
     if (!viewport || !pin) return;
+    // Reads only, and only two rects: the decision is a pure predicate shared
+    // with the desktop rail, so the two platforms cannot drift on when the
+    // stand-in appears.
     const sync = (): void => {
       const header = viewport.querySelector<HTMLElement>(
         PROJECTS_HEADER_SELECTOR,
@@ -1558,22 +2383,40 @@ function SidebarSurfaceContent(
           controlsTop: headerRect.top,
           controlsHeight: headerRect.height,
           hostBottom: viewport.getBoundingClientRect().bottom,
+          // At rest the measurement and the decision share a frame.
           scrollDelta: 0,
         });
       if (pin.hidden !== nextHidden) pin.hidden = nextHidden;
     };
     sync();
     viewport.addEventListener('scroll', sync, { passive: true });
+    // Expanding the chat list pushes Projects below the fold WITHOUT moving
+    // the scroll position, so a scroll listener alone never re-measures.
+    // Optional because jsdom has no `ResizeObserver`; without it the stand-in
+    // simply waits for the next scroll rather than crashing the whole surface.
     const observer =
       typeof ResizeObserver === 'function' ? new ResizeObserver(sync) : null;
     observer?.observe(viewport);
+    // Every child present now, not just the first: a scrolling drawer puts
+    // its nav chrome first, ahead of the list whose growth this watches. A
+    // child that mounts later is not observed; the next scroll re-measures.
     for (const content of viewport.children) observer?.observe(content);
     return (): void => {
       viewport.removeEventListener('scroll', sync);
       observer?.disconnect();
     };
+    // `ownsScroll` only. With no dependency array this re-ran on every commit
+    // — a forced synchronous layout plus an observer teardown and rebuild per
+    // keystroke in the search box, on the PORTAL's default path, in the
+    // component whose `getBoundingClientRect` cost CLAUDE.md already calls
+    // out. The refs are stable for the component's lifetime, and content
+    // growth reaches `sync` through the observer rather than a re-subscribe.
   }, [ownsScroll]);
 
+  // `onOpenAppAdvisor`/`appAdvisorActive` predate the shared nav model and stay
+  // the Advisor row's contract, so hosts did not have to be rewritten; folding
+  // them in here keeps Advisor ordered by the canonical layout like every other
+  // key rather than pinned to a hand-placed slot.
   const navItemActions: SidebarSurfaceProps['navItemActions'] =
     props.onOpenAppAdvisor
       ? {
@@ -1593,8 +2436,22 @@ function SidebarSurfaceContent(
     Boolean(props.contextRowSlot) &&
     (props.chatSearchPresentation === 'nav-row' ||
       props.chatSearchPresentation === 'header-icon');
+  // Below 1024px, New task stays a row and everything else in the nav block
+  // becomes one strip of icon buttons; what does not fit folds into More. The
+  // gate is WIDTH alone, not "coarse pointer or narrow": a touch laptop keeps
+  // the full rail. It also requires `commandChrome` because More is command
+  // chrome — a `navigation-only` surface has no trigger, so folding there
+  // would make the folded keys unreachable.
   const navStrip = narrow && commandChrome;
+  // On a rail whose scroll viewport this surface owns, the nav rows scroll
+  // away with the list as desktop's do (CAN-10098). A scrolling drawer already
+  // scrolls all of its chrome, the narrow strip stays put, and a host-owned
+  // viewport (desktop) lays its own nav out.
   const navScrolls = ownsScroll && !fillsParent && !navStrip;
+  // The member's recommendations: Customize gets an attention dot while one
+  // still needs a connection (CAN-8460 phase 05a).
+  // Only where this surface renders a Customize row (desktop's own rail
+  // reads for its row; its nested surface has none).
   const recommendationsRead = useRecommendedConnectorCues(
     props.navItemActions?.plugins === undefined ? null : {},
   );
@@ -1618,6 +2475,8 @@ function SidebarSurfaceContent(
   );
   const navBlockRef = useRef<HTMLDivElement | null>(null);
   const focusedNavRef = useRef<HTMLElement | null>(null);
+  // The nav rows that scroll with the list on a rail (CAN-10098), apart from
+  // the fixed New task block above.
   const scrollingNavRef = useRef<HTMLDivElement | null>(null);
   const removalPresentation =
     capabilities.worktreeRemoval === 'archive' ? 'archive' : 'delete';
@@ -1636,13 +2495,22 @@ function SidebarSurfaceContent(
     props.chatSearch !== undefined &&
     props.chatSearchPresentation === 'header-icon' &&
     !chatSearchInContextRow;
+  // The two disclosed presentations share one reveal state; `'row'` is always
+  // open.
   const chatSearchDisclosed =
     chatSearchInHeader || chatSearchInNav || chatSearchInContextRow;
   const [chatSearchRevealed, setChatSearchRevealed] = useState(false);
   const chatSearchInputRef = useRef<HTMLInputElement | null>(null);
+  // The disclosure's trigger (header magnifier or Search row). Collapsing
+  // from the keyboard unmounts the focused input, so focus is handed back
+  // here rather than dropped on `<body>`.
   const chatSearchToggleRef = useRef<HTMLButtonElement | null>(null);
   const chatSearchInputId = useId();
   const chatSearchVisible = !chatSearchDisclosed || chatSearchRevealed;
+  // Revealing the nav-row search moves the rail's scrolling nav rows into the
+  // fixed block above the field (CAN-10105), and collapsing moves them back.
+  // The list keeps its place: the scroll offset and the nav's height are read
+  // here, before the move, and applied once the move commits.
   const pendingNavMoveRef = useRef<{
     readonly scrollTop: number;
     readonly navEnd: number;
@@ -1655,6 +2523,7 @@ function SidebarSurfaceContent(
       navEnd: scrollingNavEnd(scrollingNavRef.current),
     };
   };
+  // Collapsing must not strand a query the user can no longer see or clear.
   const collapseChatSearch = (): void => {
     if (chatSearchRevealed) captureNavMove();
     setChatSearchRevealed(false);
@@ -1684,6 +2553,8 @@ function SidebarSurfaceContent(
     void sectionsStore.setProjectCollapsed(workspaceLocalId, collapsed);
     props.onWorkspaceCollapsedChange?.(workspaceLocalId, collapsed);
   };
+  // The Projects order: pins first, then the section's sort mode. In
+  // `Last updated` an unpinned project has no manual slot to drag to.
   const projectSortMode = resolveSidebarSortMode(sectionPrefs.sort.projects);
   const isProjectPinned = props.isProjectPinned;
   const projectRecencyMs = props.projectRecencyMs;
@@ -1703,6 +2574,9 @@ function SidebarSurfaceContent(
     projectSortMode === 'manual'
       ? props.capabilitiesFor
       : (localId: string): CanopyCapabilities => {
+          // The sortable list raises reorder on its own when no per-row
+          // resolver is given; this resolver keeps that default for the rows
+          // it does not withhold.
           const base = props.capabilitiesFor?.(localId) ?? {
             ...capabilities,
             workspaceReordering: true,
@@ -1731,6 +2605,11 @@ function SidebarSurfaceContent(
   );
   const chatSearchActive =
     props.chatSearch !== undefined && chatSearchQuery.trim().length > 0;
+  // Desktop's nav rows are never covered by search results (its search opens
+  // the command palette). While the rail's disclosed search field is revealed
+  // (its context-row, header or nav-row trigger), the rows wait in the fixed
+  // block above the field, so the results overlay covers only the list
+  // (CAN-10105).
   const searchPinsNav = chatSearchDisclosed && chatSearchRevealed;
   const navRowsScroll = navScrolls && !searchPinsNav;
   const navSearchPin = useRef({ navScrolls, searchPinsNav });
@@ -1751,11 +2630,19 @@ function SidebarSurfaceContent(
       !previous.navScrolls ||
       !navScrolls
     ) {
+      // A move no click captured (the host dropped search, or the rail
+      // crossed the breakpoint) leaves the browser's offset and forgets the
+      // pin's, so a later collapse cannot restore an unrelated offset.
       navPinOffsetsRef.current = null;
       return;
     }
+    // Absolute values from the click, so any scroll anchoring the browser
+    // applied to the same move is overridden rather than doubled. A list left
+    // where the pin put it returns to its exact offset, including one that
+    // still showed some nav rows; a list scrolled meanwhile keeps its rows.
     if (searchPinsNav) {
       viewport.scrollTop = Math.max(0, pending.scrollTop - pending.navEnd);
+      // What the browser applied (zoom rounding, clamping), not the request.
       navPinOffsetsRef.current = {
         from: pending.scrollTop,
         to: viewport.scrollTop,
@@ -1776,6 +2663,9 @@ function SidebarSurfaceContent(
     focusedNavRef.current = null;
     const doc = block.ownerDocument;
     if (doc.activeElement !== doc.body) return;
+    // A resize (or availability update) can remove the focused menu item or
+    // row. Follow its destination into the new partition instead of leaving
+    // keyboard focus on body; portal focus events bubble through this block.
     const id = previous.dataset.testid ?? '';
     const inBlock = (testId: string): HTMLElement | undefined =>
       [navBlockRef.current, scrollingNavRef.current]
@@ -1787,6 +2677,8 @@ function SidebarSurfaceContent(
               ),
         )
         .find((node) => node.dataset.testid === testId);
+    // Crossing the breakpoint remounts controls that stay visible (a row
+    // becomes a strip icon), so the same control, found by its own id, wins.
     const sameControl = id === '' ? undefined : inBlock(id);
     const key =
       id === 'remote-control-sidebar-advisor'
@@ -1812,7 +2704,10 @@ function SidebarSurfaceContent(
       inBlock('remote-control-more') ??
       fallback
     )?.focus();
+    // `navRowsScroll` moves the nav rows and More between containers
+    // without changing the regions.
   }, [navRegions.mainNav, navRegions.more, navRowsScroll]);
+  // The scroll fade under New task, from the same stops desktop's rail uses.
   useEffect((): (() => void) | undefined => {
     const viewport = scrollViewportRef.current;
     const nav = scrollingNavRef.current;
@@ -1844,6 +2739,7 @@ function SidebarSurfaceContent(
     mode?: 'archive' | 'delete';
     backend?: RemoteControlRowBackend;
     presentation: 'archive' | 'delete';
+    /** The row's client asks for its own removal wording. */
     copy?: CanopyCapabilities['worktreeRemovalCopy'];
   } | null>(null);
   const [pendingDeleteStatus, setPendingDeleteStatus] = useState<
@@ -1856,6 +2752,8 @@ function SidebarSurfaceContent(
     pendingRetentionDays === undefined
       ? "the project's retention window"
       : `${pendingRetentionDays} ${pendingRetentionDays === 1 ? 'day' : 'days'}`;
+  // The schedules removing it would break, read from the computer that runs
+  // them, as the bulk removal reads them. Confirm waits for the read.
   const clientArchiveImpact = useOptionalCanopyClient()?.archiveScheduleImpact;
   const archiveImpact = props.archiveScheduleImpact ?? clientArchiveImpact;
   const pendingDeleteImpact = useArchiveScheduleImpact(
@@ -1898,14 +2796,14 @@ function SidebarSurfaceContent(
       confirmLabel: `${action === 'archive' ? 'Archive' : 'Delete'} anyway`,
     };
   };
-  const [standaloneScheduleWarning, setStandaloneScheduleWarning] = useState<{
-    readonly schedules: readonly ArchiveScheduleImpact[];
-    readonly target: ArchiveScheduleTarget;
-    readonly makingYours?: true;
-    readonly makeYoursError?: string;
-    readonly madeYours?: number;
-    readonly taken?: readonly string[];
-  } | null>(null);
+  // A Work Entry's row Archive has no confirmation of its own: when an
+  // enabled schedule depends on one of its chats, it asks first. A failed
+  // read archives as before.
+  const [standaloneScheduleWarning, setStandaloneScheduleWarning] = useState<
+    readonly ArchiveScheduleImpact[] | null
+  >(null);
+  // The open warning's answer: a second row's warning replaces it, which
+  // cancels the first archive rather than leaving it waiting.
   const standaloneScheduleSettleRef = useRef<
     ((confirmed: boolean) => void) | null
   >(null);
@@ -1914,37 +2812,6 @@ function SidebarSurfaceContent(
     standaloneScheduleSettleRef.current = null;
     setStandaloneScheduleWarning(null);
   };
-  const makeStandaloneSchedulesYours = async (): Promise<void> => {
-    const warning = standaloneScheduleWarning;
-    const settle = standaloneScheduleSettleRef.current;
-    const impact = archiveImpact;
-    if (!warning || impact?.makeYours === undefined) return;
-    setStandaloneScheduleWarning({ ...warning, makingYours: true });
-    const outcome = await makeArchiveSchedulesYoursThenRecheck(
-      warning.schedules,
-      warning.target,
-      () => impact.list(warning.target),
-      (schedules, target) =>
-        impact.makeYours?.(schedules, target) ?? Promise.resolve({ taken: [] }),
-      warning.taken,
-    );
-    if (standaloneScheduleSettleRef.current !== settle) return;
-    if (outcome.archive) {
-      settleStandaloneScheduleWarning(true);
-      return;
-    }
-    setStandaloneScheduleWarning({
-      schedules: outcome.schedules,
-      target: warning.target,
-      madeYours: (warning.madeYours ?? 0) + outcome.madeYours,
-      taken: outcome.taken,
-      ...(outcome.problem === undefined
-        ? {}
-        : {
-            makeYoursError: archiveMakeYoursProblemMessage(outcome.problem),
-          }),
-    });
-  };
   const [pendingWorkspaceRemoval, setPendingWorkspaceRemoval] = useState<{
     workspaceId: string;
     name: string;
@@ -1952,7 +2819,6 @@ function SidebarSurfaceContent(
     busy: boolean;
     error: string | null;
   } | null>(null);
-  const menuTriggersRef = useRef(new Map<string, HTMLButtonElement>());
   const [worktreeDialog, setWorktreeDialog] = useState<{
     workspaceId: string;
     id: string;
@@ -1964,7 +2830,9 @@ function SidebarSurfaceContent(
     initialTab?: string;
     content: string;
     scripts: Record<string, string>;
+    /** The row's `workspaceSettings` is `'details'`: name, colour, removal. */
     detailsOnly?: true;
+    /** The saved deletion retention days, when the dialog offers the field. */
     retentionDays?: number;
   } | null>(null);
   const [pendingWorkspaceMetadata, setPendingWorkspaceMetadata] = useState<
@@ -1986,6 +2854,19 @@ function SidebarSurfaceContent(
       >
     >
   >({});
+  // Interaction state divides in two, and the data owner is the line.
+  //
+  // A search disclosure, an open menu, and the section collapse belong to the
+  // USER and survive an owner change — that is the whole point of dropping the
+  // host's `key`. These dialogs belong to a COMMAND, and the handler that
+  // command needs can disappear with the owner: the web rail only mounts the
+  // mutation session on `/chat`, so navigating away leaves `onArchiveWorktree`
+  // undefined. The confirm path calls it optionally and then closes
+  // regardless, so a stale removal dialog would report a destructive action as
+  // done having done nothing. Reset them when the owner changes.
+  //
+  // Adjusted during render for the same reason as the collapse above: an
+  // effect would let the stale dialog paint once, and that frame is clickable.
   const [lastDataOwnerId, setLastDataOwnerId] = useState(props.dataOwnerId);
   const [ownerGeneration, setOwnerGeneration] = useState(0);
   if (props.dataOwnerId !== lastDataOwnerId) {
@@ -2012,6 +2893,7 @@ function SidebarSurfaceContent(
     };
   }, [snapshot.workspaces, workspaceSnapshotVersion]);
   const settingsRequest = useRef(0);
+  // Cleared on unmount: a settings load that rejects afterwards is discarded.
   const sidebarMountedRef = useRef(false);
   useEffect(() => {
     sidebarMountedRef.current = true;
@@ -2019,10 +2901,33 @@ function SidebarSurfaceContent(
       sidebarMountedRef.current = false;
     };
   }, []);
+  // How many times the owner has changed, readable from an async continuation.
+  //
+  // Clearing the dialogs when the owner changes is not enough on its own: a
+  // command already in flight resolves later and writes state back. Removing a
+  // project and then leaving `/chat` and returning used to be covered by the
+  // host's `key` — the continuation landed on an unmounted instance and did
+  // nothing — and dropping that key makes these writes live again. A rejected
+  // removal would otherwise reopen its confirmation against a session that
+  // never issued it.
+  //
+  // A COUNTER rather than the owner id, because the id comes back: away and
+  // back is `live:live -> live:navigation-only -> live:live`, and comparing
+  // identity finds those equal and lets the stale write through. Mirrored into
+  // a ref so callbacks read the latest value; written in an effect and never
+  // during render.
+  //
+  // LAYOUT effect, not a passive one. A passive effect is scheduled, so a
+  // promise settling in the gap between the owner-change commit and that
+  // callback would still read the old generation and write through the guard —
+  // the exact interleaving the guard exists to stop. Layout effects run inside
+  // the commit, which closes it.
   const generationRef = useRef(ownerGeneration);
   useLayoutEffect(() => {
     generationRef.current = ownerGeneration;
   }, [ownerGeneration]);
+  // A confirmation the owner change closed answers no, so its row stops
+  // waiting on it.
   useLayoutEffect(() => {
     standaloneScheduleSettleRef.current?.(false);
     standaloneScheduleSettleRef.current = null;
@@ -2032,6 +2937,8 @@ function SidebarSurfaceContent(
     archiveStandaloneChat === undefined
       ? undefined
       : async (chat): Promise<void> => {
+          // Tied to the owner it started under: a change of owner, or the
+          // sidebar going away, drops the read and its confirmation.
           const generation = ownerGeneration;
           const current = (): boolean =>
             sidebarMountedRef.current && generationRef.current === generation;
@@ -2041,69 +2948,35 @@ function SidebarSurfaceContent(
             entryId !== undefined &&
             archiveImpact.supports(chat.projectLocalId)
           ) {
-            const target = {
-              projectId: chat.projectLocalId,
-              worktreeId: entryId,
-            };
             const schedules = await archiveImpact
-              .list(target)
+              .list({ projectId: chat.projectLocalId, worktreeId: entryId })
               .catch((): ArchiveScheduleImpact[] => []);
             if (!current()) return;
             if (schedules.length > 0) {
               const confirmed = await new Promise<boolean>((settle) => {
                 standaloneScheduleSettleRef.current?.(false);
                 standaloneScheduleSettleRef.current = settle;
-                setStandaloneScheduleWarning({ schedules, target });
+                setStandaloneScheduleWarning(schedules);
               });
               if (!confirmed || !current()) return;
             }
           }
           await archiveStandaloneChat(chat);
         };
-  const reviewProjectDeletion = (
-    workspaceId: string,
-    projectName: string,
-    afterFailedDelete = false,
-  ): Promise<ProjectRepositoryReviewOutcome> | undefined =>
-    snapshot.workspaces.find((item) => item.localId === workspaceId)?.type ===
-    'cowork'
-      ? props.onReviewProjectDeletion?.({
-          workspaceId,
-          projectName,
-          afterFailedDelete,
-        })
-      : undefined;
-  const confirmWorkspaceRemoval = (workspaceId: string, name: string): void => {
-    const presentation =
-      workspaceRemovalOf(workspaceId) === 'delete' ? 'delete' : 'archive';
-    const open = (): void =>
-      setPendingWorkspaceRemoval({
-        workspaceId,
-        name,
-        presentation,
-        busy: false,
-        error: null,
-      });
-    const review =
-      presentation === 'delete'
-        ? reviewProjectDeletion(workspaceId, name)
-        : undefined;
-    if (!review) {
-      open();
-      return;
-    }
-    const generation = ownerGeneration;
-    void review.then((outcome) => {
-      if (outcome === 'clear' && generationRef.current === generation) open();
-    });
-  };
-  const pendingRemovalType = snapshot.workspaces.find(
-    (item) => item.localId === pendingWorkspaceRemoval?.workspaceId,
-  )?.type;
+  // CAN-5337: a discard confirmation's Retry runs the current owner's
+  // deletion, and only for the owner that offered it.
   const deleteWorkspaceRef = useRef(props.onDeleteWorkspace);
   useLayoutEffect(() => {
     deleteWorkspaceRef.current = props.onDeleteWorkspace;
   });
+  /**
+   * CAN-5337: offers the discards a refused project deletion can take. The
+   * host opens the confirmation only when discardable items are all that
+   * block it (`onOpen` then hands over from this surface's own dialog);
+   * otherwise the refusal shown here stands. A retry that is refused again
+   * shows its refusal and offers again. A refusal that settles after the
+   * owner changed offers nothing: the new owner did not issue it.
+   */
   const offerDeletionDiscard = (
     removal: {
       workspaceId: string;
@@ -2141,6 +3014,14 @@ function SidebarSurfaceContent(
       },
     });
   };
+  // The workspace the open settings dialog describes, re-read from the live
+  // snapshot every render. Renaming or recoloring from Details persists through
+  // the host and comes back on the next overview refresh, so holding the object
+  // captured at open time would leave the dialog subtitle naming the pre-rename
+  // workspace and would keep Save diffing against a stale baseline — re-sending
+  // an update that changes nothing on every later save. Falls back to the
+  // captured workspace so a snapshot that momentarily drops the row (a refresh
+  // in flight) does not blank out an open dialog.
   const liveSettingsWorkspace = settingsDialog
     ? snapshot.workspaces.find(
         (item) => item.localId === settingsDialog.workspace.localId,
@@ -2213,9 +3094,15 @@ function SidebarSurfaceContent(
       (typeof value === 'function'
         ? value(workspaceLocalId, worktreeLocalId)
         : value) ?? fallback;
+  // Bulk selection and removal (CAN-3975): offered only where the host wired
+  // an awaitable batch removal.
+  // Normalize both classification axes once, so the list below and the
+  // placement branches inside it read concrete values (REG-2819).
   const defaultChatsWorkspaceId = defaultCoworkWorkspaceIdForContext(
     props.context,
   );
+  // The Chats sort choice lives in the sections store; the catch-all's own
+  // mode is the fallback until the user picks one.
   const chatsSortMode = sectionPrefs.sort.chats;
   const sections = scopedSnapshot.workspaces.map((workspace) => {
     const layout = workspaceLayout(workspace);
@@ -2235,6 +3122,11 @@ function SidebarSurfaceContent(
       workspace.layout === 'flat' &&
       workspace.localId === defaultChatsWorkspaceId,
   );
+  // CAN-3898: with no flat catch-all in this context, the automatic default
+  // cloud workspace owns Chats, keeping its tree rows. The server's marker
+  // elects it, never its name; more than one candidate hoists none rather
+  // than choosing by order. `sections` is already context-scoped, so an
+  // out-of-context default never reaches this.
   const cloudChatsCandidates = defaultChatsWorkspace
     ? []
     : sections.filter(
@@ -2248,17 +3140,7 @@ function SidebarSurfaceContent(
   const cloudChatsWorkspace =
     cloudChatsCandidates.length === 1 ? cloudChatsCandidates[0] : undefined;
   const chatsOwner = defaultChatsWorkspace ?? cloudChatsWorkspace;
-  const chatsSectionHoistsPinned =
-    defaultChatsWorkspace !== undefined && shownSections.includes('chats');
   const selectionRows = useSidebarSelectionRows();
-  const isArchiving = useIsWorktreeArchiving();
-  const { isWorktreeRemovalInProgress } = props;
-  const hostRemovalInProgress = useCallback(
-    (workspaceLocalId: string, worktreeLocalId: string): boolean =>
-      isWorktreeRemovalInProgress?.(workspaceLocalId, worktreeLocalId) ===
-        true || isArchiving(workspaceLocalId, worktreeLocalId),
-    [isArchiving, isWorktreeRemovalInProgress],
-  );
   const worktreeBulk = useSidebarWorktreeBulk({
     enabled: props.onRemoveWorktreeInBatch !== undefined,
     snapshot,
@@ -2269,7 +3151,7 @@ function SidebarSurfaceContent(
     branchChoice: props.worktreeBatchBranchChoice === true,
     onStateChange: props.onWorktreeBatchRemovalStateChange,
     isWorkspaceCommandDisabled: props.isWorkspaceCommandDisabled,
-    isWorktreeRemovalInProgress: hostRemovalInProgress,
+    isWorktreeRemovalInProgress: props.isWorktreeRemovalInProgress,
     hasActiveWorktreeSession: props.hasActiveWorktreeSession,
     getWorktreeSetupPhase: (workspaceLocalId, worktreeLocalId) => {
       const phase = props.getWorktreeSetupPhase?.(
@@ -2282,14 +3164,15 @@ function SidebarSurfaceContent(
     },
     worktreeRetentionDaysFor: props.worktreeRetentionDaysFor,
     dialogTestId: testIds?.worktreeBatchRemovalDialog,
-    setWorktreePinned: props.onUpdateWorktree
-      ? (workspaceLocalId, worktreeLocalId, pinned): void => {
-          if (capabilitiesOf(worktreeLocalId).worktreePinning !== true) return;
-          props.onUpdateWorktree?.(workspaceLocalId, worktreeLocalId, {
-            pinned,
-          });
-        }
-      : undefined,
+    // The same commands the rows' own Pin to top, Hide, and notification
+    // choices run, with the same gates (see the row's callbacks below).
+    setWorktreePinned:
+      props.capabilities.worktreePinning === true && props.onUpdateWorktree
+        ? (workspaceLocalId, worktreeLocalId, pinned): void =>
+            props.onUpdateWorktree?.(workspaceLocalId, worktreeLocalId, {
+              pinned,
+            })
+        : undefined,
     hideWorktree: props.onUpdateWorktree
       ? (workspaceLocalId, worktreeLocalId): void =>
           props.onUpdateWorktree?.(workspaceLocalId, worktreeLocalId, {
@@ -2303,6 +3186,8 @@ function SidebarSurfaceContent(
     setNotificationChoice: props.onSetWorktreeNotificationLevel,
     requestNotificationState: props.onWorktreeNotificationSettingsRequested,
   });
+  // Work Entry rows (chats) select with the same gestures and confirm. The
+  // open row is read when a batch starts: `rows` can hold a stale one.
   const readSelectionRows = selectionRows.readLiveRows;
   const readOpenWorkEntryKey = useCallback((): string | undefined => {
     for (const listRows of readSelectionRows().values()) {
@@ -2326,6 +3211,8 @@ function SidebarSurfaceContent(
     getEntryState: props.getWorkEntryBulkState,
     setPinned: props.onSetWorkEntryPinned,
     setStatus: props.onSetWorkEntryStatus,
+    // A Work Entry keys its notification choice like a worktree does, as the
+    // row's own menu does below.
     getNotificationState: props.getWorktreeNotificationSettings,
     setNotificationChoice: props.onSetWorktreeNotificationLevel,
     requestNotificationState: props.onWorktreeNotificationSettingsRequested,
@@ -2339,14 +3226,20 @@ function SidebarSurfaceContent(
       ? { archiveScheduleImpact: props.archiveScheduleImpact }
       : {}),
   });
+  // A row queued for bulk removal is muted and inert like one the host is
+  // already removing; the binding itself keeps reading the host's own signal
+  // so the queue never skips its own items.
+  const hostRemovalInProgress = props.isWorktreeRemovalInProgress;
   const isQueuedForRemoval = bulk.isQueuedForRemoval;
   const isRowRemovalInProgress = useCallback(
     (workspaceLocalId: string, worktreeLocalId: string): boolean =>
-      hostRemovalInProgress(workspaceLocalId, worktreeLocalId) ||
+      hostRemovalInProgress?.(workspaceLocalId, worktreeLocalId) === true ||
       isQueuedForRemoval(worktreeRowKey(workspaceLocalId, worktreeLocalId)),
     [hostRemovalInProgress, isQueuedForRemoval],
   );
   const queuedRemovalFor = bulk.queuedRemovalFor;
+  // Archive all and Delete all on a project's Hidden worktrees row: the same
+  // confirm and background queue as a selection, over every hidden row.
   const hiddenWorktreeActions = (
     workspaceLocalId: string,
     worktreeLocalIds: readonly string[],
@@ -2383,6 +3276,8 @@ function SidebarSurfaceContent(
       queuedRemovalFor(worktreeRowKey(workspaceLocalId, worktreeLocalId)),
     [queuedRemovalFor],
   );
+  // Kept per list binding, so a Work Entry list's binding is as stable as
+  // the core's; selectability reads the latest host facts.
   const workEntryIsSelectableRef = useRef(workEntryBulk.isSelectable);
   workEntryIsSelectableRef.current = workEntryBulk.isSelectable;
   const workEntryBindingsRef = useRef(
@@ -2400,6 +3295,12 @@ function SidebarSurfaceContent(
     return extended;
   };
 
+  // Mirrors the two escape hatches inside `openSettings` below: a host either
+  // handles the request itself, or supplies the loaders the built-in dialog
+  // needs. Without one of those the call is a no-op, and any control bound to
+  // it would be phantom chrome.
+  // A Cowork Work Entry occupies its workspace's worktree slot, so its
+  // notification choices use the same host lookups as a worktree row's.
   const getNotificationSettings = props.getWorktreeNotificationSettings;
   const requestNotificationSettings =
     props.onWorktreeNotificationSettingsRequested;
@@ -2420,6 +3321,8 @@ function SidebarSurfaceContent(
       setNotificationLevel,
     ],
   );
+  // A muted space hides its rows' blue dots (CAN-4378). Without a host lookup
+  // nothing is muted, so the rows keep every dot.
   const isWorktreeSpaceMuted = useMemo(
     () =>
       getNotificationSettings
@@ -2430,6 +3333,7 @@ function SidebarSurfaceContent(
         : undefined,
     [getNotificationSettings],
   );
+  // Activity follows the same mute: its builds and dots read this lookup.
   const activityHost = useMemo(
     () => withSidebarActivitySpaceMute(props.activity, isWorktreeSpaceMuted),
     [props.activity, isWorktreeSpaceMuted],
@@ -2438,6 +3342,9 @@ function SidebarSurfaceContent(
     props.onOpenWorkspaceSettingsOverride !== undefined ||
     (props.onLoadClaudeMd !== undefined && props.onLoadScripts !== undefined);
 
+  // A code project's deletion retention, offered only where the host saves
+  // it and reads the computer's value (CAN-7438). Cowork projects save
+  // retention through their own project update, on desktop only.
   const archiveRetentionOf = (
     workspace: SidebarSurfaceSnapshot['workspaces'][number],
   ): { retentionDays?: number } => {
@@ -2487,6 +3394,8 @@ function SidebarSurfaceContent(
       .then(([content, scripts]) => {
         if (
           token === settingsRequest.current &&
+          // A load the previous owner started must not open a dialog the
+          // owner change just closed.
           generationRef.current === generation &&
           content !== null &&
           scripts !== null
@@ -2501,6 +3410,9 @@ function SidebarSurfaceContent(
         }
       })
       .catch((error: unknown) => {
+        // The dialog stays closed and shows nothing, so this records with no
+        // surface. A load a newer one or an owner change superseded counts as
+        // cancelled, and so does an unmounted sidebar.
         if (
           !sidebarMountedRef.current ||
           token !== settingsRequest.current ||
@@ -2515,11 +3427,14 @@ function SidebarSurfaceContent(
       });
   };
 
+  // Shared creation can finish after this render's destination snapshot.
   const openSettingsRef = useRef({ snapshot, open: openSettings });
   useLayoutEffect(() => {
     openSettingsRef.current = { snapshot, open: openSettings };
   });
 
+  // Hidden worktrees behind More (sidebar-more-bridge): what this sidebar
+  // can do for each, by the same gates as the row menu.
   const hiddenWorktreeAbilities = (
     workspace: SidebarWorkspace,
     worktree: SnapshotWorktree,
@@ -2541,6 +3456,8 @@ function SidebarSurfaceContent(
         ? removal
         : removalPresentation;
     const retention = rowCapabilities.worktreeRetention === 'archive-or-delete';
+    // The row menu's removal locks: a running session, a split PR, or a
+    // removal already under way.
     const removalBlocked =
       worktree.isStreaming === true ||
       props.hasActiveWorktreeSession?.(workspace.localId, worktree.localId) ===
@@ -2676,6 +3593,8 @@ function SidebarSurfaceContent(
     );
     const splitPrBlockers =
       props.getSplitPrBlockers?.(workspace.localId, worktree.localId) ?? [];
+    // The row's own client answers: a cloud repository worktree grants it
+    // per row while the composite's instance-wide set does not.
     const rowRepositoryAttachment = capabilitiesOf(
       worktree.localId,
     ).worktreeRepositoryAttachment;
@@ -2688,19 +3607,27 @@ function SidebarSurfaceContent(
       workspace.localId,
       worktree.localId,
     );
+    // A pinned copy's controls carry the surface suffix, like the row itself,
+    // so `getByTestId('…-menu-button')` still resolves to the in-flow row
+    // alone while a copy is mounted (CAN-3127).
     const worktreeTestId = (
       value: WorktreeTestId | undefined,
       fallback: string,
     ): string =>
       `${baseWorktreeTestId(value, fallback)}${pinnedSurface ? `-${pinnedSurface}` : ''}`;
-    const triggerKey = `${worktreeRowKey(workspace.localId, worktree.localId)}${pinnedSurface ? `-${pinnedSurface}` : ''}`;
-    const currentTrigger = (): HTMLButtonElement | null =>
-      menuTriggersRef.current.get(triggerKey) ?? null;
+    let trigger: HTMLButtonElement | null = null;
+    // Row-level command gate (REG-2785). A workspace whose host cannot accept
+    // commands right now keeps its read-only affordances (branch info) and
+    // loses every mutation, instead of offering actions guaranteed to fail.
+    // Absent predicate ⇒ nothing is gated, so the desktop path is unchanged.
     const rowCommandsDisabled =
       props.isWorkspaceCommandDisabled?.(workspace.localId) === true;
     const gate = <THandler,>(
       handler: THandler | undefined,
     ): THandler | undefined => (rowCommandsDisabled ? undefined : handler);
+    // Removal is offered only where THIS row's client implements it. The host
+    // handler addresses every row, so without this a row whose own client
+    // reports `worktreeRemoval: false` would still advertise archive.
     const rowRemoval =
       worktreeRemoval === undefined || worktreeRemoval === false
         ? undefined
@@ -2713,6 +3640,10 @@ function SidebarSurfaceContent(
     const rowLabel = sidebarRowLabel(workspace, worktree);
     const menuLabel =
       rowSubject === 'session' ? (worktree.label?.trim() ?? '') : rowLabel;
+    // "Branch from" creates a worktree like the project `+` AND forks an
+    // existing one, so THIS row's client must report both `worktreeCreation`
+    // and `worktreeBranching` (default-deny): a client can create worktrees
+    // without being able to branch from one (every cloud target).
     const branchCapabilities = capabilitiesOf(worktree.localId);
     const createBranchWorktree =
       rowSubject === 'worktree' &&
@@ -2720,6 +3651,9 @@ function SidebarSurfaceContent(
       branchCapabilities.worktreeBranching === true
         ? gate(props.onCreateBranchWorktree)
         : undefined;
+    // The host's own dispatch dialog targets a code worktree (its working
+    // directory picker lists that checkout's repositories); session rows keep
+    // the shared picker, if the host serves one.
     const hostDispatch =
       rowSubject === 'worktree'
         ? gate(props.onDispatchPipelineRequested)
@@ -2757,6 +3691,8 @@ function SidebarSurfaceContent(
           true,
         launchRunning:
           props.isLaunchRunning?.(worktree.localId, workspace.localId) === true,
+        // Main's snapshot covers every worktree; the host's live read sees a
+        // run that started since the snapshot was built.
         scriptsRunning:
           worktree.scriptStatus === 'running' ||
           props.hasRunningScripts?.(worktree.localId, workspace.localId) ===
@@ -2800,6 +3736,7 @@ function SidebarSurfaceContent(
           workspace.localId,
           worktree.localId,
         ),
+        // Early access (compact rows): "Rename" with a pencil.
         renameLabelAction: props.compactWorktreeHoverActions === true,
       },
       {
@@ -2828,7 +3765,7 @@ function SidebarSurfaceContent(
                 workspaceId: workspace.localId,
                 id: worktree.localId,
                 mode: 'label',
-                focus: { current: currentTrigger() },
+                focus: { current: trigger },
               });
             }
           : undefined,
@@ -2847,7 +3784,7 @@ function SidebarSurfaceContent(
                   workspaceId: workspace.localId,
                   id: worktree.localId,
                   mode: 'info',
-                  focus: { current: currentTrigger() },
+                  focus: { current: trigger },
                 });
               }
             : undefined,
@@ -2875,7 +3812,7 @@ function SidebarSurfaceContent(
                   workspaceId: workspace.localId,
                   id: worktree.localId,
                   mode: 'pipeline',
-                  focus: { current: currentTrigger() },
+                  focus: { current: trigger },
                 })
             : undefined,
         onSplitPrRequested: gate(props.onSplitPrRequested)
@@ -2920,6 +3857,8 @@ function SidebarSurfaceContent(
                   worktree.localId,
                 )
             : undefined,
+        // Live share (CAN-10120): the host owns the dialog and reports the
+        // capability only on the entry's own computer with sharing on.
         onShareRequested:
           props.capabilities.liveShareOwner === true &&
           gate(props.onShareWorktreeRequested)
@@ -2929,6 +3868,8 @@ function SidebarSurfaceContent(
                   worktree.localId,
                 )
             : undefined,
+        // The surface only emits the request: the dialog and the move belong
+        // to the host, which reports the capability where it has a backend.
         onMoveToOrganizationRequested:
           props.capabilities.workspaceMoveToOrganization === true &&
           props.isWorkspaceMoveToOrganizationAvailable?.(workspace.localId) ===
@@ -2945,14 +3886,19 @@ function SidebarSurfaceContent(
                 hidden: worktree.hidden !== true,
               })
           : undefined,
+        // Pinning is a desktop affordance: offered only where the host reports
+        // it, so the portal — whose snapshot never carries `pinned` — shows no
+        // dead item.
         onTogglePinnedRequested:
-          capabilitiesOf(worktree.localId).worktreePinning === true &&
+          props.capabilities.worktreePinning === true &&
           gate(props.onUpdateWorktree)
             ? (): void =>
                 props.onUpdateWorktree?.(workspace.localId, worktree.localId, {
                   pinned: worktree.pinned !== true,
                 })
             : undefined,
+        // Not behind `gate`: the choice is the viewer's own server-stored
+        // preference, not a command against the row's host session.
         onNotificationChoiceRequested: props.onSetWorktreeNotificationLevel
           ? (choice): void =>
               props.onSetWorktreeNotificationLevel?.(
@@ -3106,6 +4052,9 @@ function SidebarSurfaceContent(
       ...(pinnedSurface ? { pinnedSurface } : {}),
     };
     const pinIndex = menu.items.findIndex((item) => item.key === 'toggle-pin');
+    // A selection's menu is the selection's actions alone, with its group
+    // moves after its Pin row as on the row's menu; host rows address one
+    // worktree and stay out of it.
     const bulkMenu =
       rowBulk.context.bulkSelection !== undefined &&
       rowBulk.context.bulkSelection.count >= 2 &&
@@ -3145,6 +4094,10 @@ function SidebarSurfaceContent(
       ? armedItems
       : (props.transformWorktreeMenuItems?.(hostContext, armedItems) ??
         armedItems);
+    // A hover shortcut copies a menu row, so a row the host withholds takes
+    // its shortcut with it: Show rides on Hide/Show, and the removal chip on
+    // the row it runs (Delete where Archive and Delete both exist, otherwise
+    // either). Otherwise the row keeps offering what the host took away.
     const removalSourceKeys: readonly string[] =
       capabilitiesOf(worktree.localId).worktreeRetention === 'archive-or-delete'
         ? ['delete']
@@ -3169,12 +4122,16 @@ function SidebarSurfaceContent(
             worktree.localId,
           ),
         );
+    // Notifications use one submenu in every sidebar style. Compact rows
+    // additionally fold their rarer actions into More.
     const notificationMenuItems =
       foldWorktreeNotificationsIntoSubmenu(allMenuItems);
     const menuItems =
       props.compactWorktreeHoverActions === true
         ? foldWorktreeMenuIntoMore(notificationMenuItems)
         : notificationMenuItems;
+    // Compact hover: Pin and Archive, copied from this row's own menu items
+    // so a withheld or unavailable action stays out of the hover too.
     const pinItem = menuItems.find(
       (item) => item.key === 'toggle-pin' && !item.disabled && item.onSelect,
     );
@@ -3183,6 +4140,11 @@ function SidebarSurfaceContent(
     );
     const pinSelect = pinItem?.onSelect;
     const archiveSelect = archiveItem?.onSelect;
+    // An Archive that can't run stays in the hover, greyed out, saying why:
+    // one the menu offers but blocks right now, and one this row's client
+    // doesn't offer at all, so the hover always ends on Archive. A
+    // selection's menu archives through its own Archive item, so the row
+    // claims nothing about archiving then.
     const archiveBlockedReason =
       archiveSelect === undefined && !bulkMenu
         ? menuItems.some(
@@ -3219,6 +4181,9 @@ function SidebarSurfaceContent(
                   },
                 ]
               : []),
+            // An armed auto-archive or auto-delete badge already holds the
+            // row's end with the removal; a second Archive beside it would
+            // repeat it (Archive now stays in the right-click menu).
             ...(isAutoDeleteArmed(workspace.localId, worktree.localId)
               ? []
               : archiveSelect
@@ -3259,12 +4224,14 @@ function SidebarSurfaceContent(
     const menuControl = (
       <WorktreeActionsMenu
         ref={(node) => {
-          if (node) menuTriggersRef.current.set(triggerKey, node);
-          else menuTriggersRef.current.delete(triggerKey);
+          trigger = node;
         }}
         items={menuItems}
         directActions={hoverActions}
         hideTriggerForFinePointer={props.compactWorktreeHoverActions === true}
+        // The menu portals outside the masked row, and its label is an
+        // attribute replay keeps: a paired computer's task (CAN-8093) is
+        // never named in it.
         accessibleLabel={
           isPairedComputerId(worktree.localId)
             ? 'Actions for this task'
@@ -3300,10 +4267,8 @@ function SidebarSurfaceContent(
     );
     return {
       node: menuControl,
-      archiveAfterPin:
-        props.compactWorktreeHoverActions === true &&
-        hoverActions[hoverActions.length - 2]?.key === 'pin' &&
-        hoverActions[hoverActions.length - 1]?.key === 'archive',
+      // Compact hover: the ••• trigger is hidden for fine pointers, so the
+      // title reserves room for the hover buttons alone.
       buttonCount:
         props.compactWorktreeHoverActions === true
           ? hoverActions.length
@@ -3378,6 +4343,8 @@ function SidebarSurfaceContent(
   const style: CSSProperties | undefined = fillsParent
     ? undefined
     : { width: `var(--worktree-panel-width, ${DEFAULT_SIDEBAR_WIDTH_PX}px)` };
+  // Placement only; the frame paints itself on `--bg-sidebar` like desktop's
+  // rail (web chat parity, slice 6) and owns the responsive `split`.
   const className = fillsParent
     ? 'relative min-w-0 flex-1'
     : 'relative min-w-0';
@@ -3389,6 +4356,8 @@ function SidebarSurfaceContent(
   const hiddenWorkspacesToggleId =
     testIds?.hiddenWorkspacesToggle ??
     'remote-control-hidden-workspaces-toggle';
+  // Archive is judged per chat by its owning project, so a fallback row never
+  // borrows another project's capability (CAN-5461).
   const canArchiveStandaloneChat = (chat: {
     readonly projectLocalId: string;
   }): boolean => {
@@ -3405,34 +4374,6 @@ function SidebarSurfaceContent(
       (props.capabilitiesFor?.(chat.projectLocalId) ?? capabilities)
         .standaloneChatArchive === true
     );
-  };
-  const collaborateLiveProps = (
-    readOnly: boolean,
-  ): {
-    readonly collaborateLiveFor?: (
-      workspaceLocalId: string,
-    ) => ((workEntryId: string) => void) | undefined;
-  } => {
-    const share = props.onShareWorktreeRequested;
-    if (readOnly || share === undefined) return {};
-    return {
-      collaborateLiveFor: (workspaceLocalId) => {
-        const owner = scopedSnapshot.workspaces.find(
-          (workspace) => workspace.localId === workspaceLocalId,
-        );
-        return owner !== undefined &&
-          owner.type === 'cowork' &&
-          owner.backend !== 'cloud' &&
-          owner.sharedFrom !== true &&
-          !isBotProjectId(workspaceLocalId) &&
-          !props.sharedWorkspaceIds?.has(workspaceLocalId) &&
-          !props.isWorkspaceCommandDisabled?.(workspaceLocalId) &&
-          (props.capabilitiesFor?.(workspaceLocalId) ?? capabilities)
-            .liveShareOwner === true
-          ? (workEntryId): void => share(workspaceLocalId, workEntryId)
-          : undefined;
-      },
-    };
   };
   const standaloneChatArchiveProps = (
     readOnly: boolean,
@@ -3459,12 +4400,19 @@ function SidebarSurfaceContent(
     },
     readOnly = false,
     suppressContextEmptyState = false,
+    // The rows of a tree-shaped Chats owner, under the Chats header rather
+    // than their own project header (CAN-3898).
     headerless = false,
   ): JSX.Element => {
+    // Pending projects belong to the viewer's own list, not Shared with me.
     const listPendingProjects = readOnly ? [] : (props.pendingProjects ?? []);
     const listUnavailableProjects = readOnly
       ? []
       : (props.unavailableProjects ?? []);
+    // An organization's empty Projects list still reaches the host's empty
+    // state below its Chats section (CAN-3537). An empty Personal list under
+    // Chats lists the same "No projects yet" row as anywhere else: a header
+    // with nothing under it reads as still loading.
     if (
       suppressContextEmptyState &&
       listWorkspaces.length === 0 &&
@@ -3477,19 +4425,46 @@ function SidebarSurfaceContent(
       ) : (
         <>
           <ProjectsEmptyStateMark onChange={setProjectsListEmpty} />
+          {/* The host's rows, unless the collapsible section already lists
+              them once for the whole section. */}
           {props.workspacesSectionCollapsible ? null : props.additionalRows}
-          {props.projectsUnavailable !== true && props.emptyProjectsSlot}
+          {/* A list the host could not read is not an empty one: its own
+              row (cloud offline) says why, so no "No projects yet". */}
+          {props.projectsUnavailable === true
+            ? null
+            : (props.emptyProjectsSlot ?? (
+                <SidebarNoneFoundRow
+                  data-testid={props.testIds?.empty}
+                  label={projectsEmptyLabel}
+                />
+              ))}
         </>
       );
     }
     const renderContextEmptyState = props.renderContextEmptyState;
+    // The transient host-state gate is resolved PER ROW inside
+    // `WorkspacesSidebarSections`, not here. It used to be list-level — "withhold
+    // creation and reorder while ANY member's host cannot accept commands" —
+    // which was exact only while sections kept the backends in separate lists.
+    // In one mixed list it is lossy in the worst direction: a single
+    // disconnected desktop row would withdraw create and reorder from every
+    // cloud row, whose backend is reachable and which the host deliberately
+    // keeps always-eligible. Handlers are therefore passed unconditionally and
+    // each row decides for itself, mirroring `capabilitiesFor`'s per-row split.
     return (
       <SortableWorkspacesSidebar
+        // Chats lists its one owner's rows; project pagination has nothing
+        // to bound there.
         paginateProjects={!headerless}
         projectPaginationKey={readOnly ? 'shared' : 'projects'}
+        // The Show choice belongs to the owned Projects list only: Chats is
+        // headerless, and the read-only Shared with you list must not filter
+        // to its own hidden rows.
         projectOrdering={headerless ? undefined : projectOrdering}
         headerless={headerless}
         hideWorkspaceCounts={props.hideWorkspaceCounts}
+        // Early access (compact rows): project menus open by right-click
+        // too, so their hover `•••` goes the way of the worktree rows'.
         hideWorkspaceOptionsForFinePointer={
           props.compactWorktreeHoverActions === true
         }
@@ -3506,6 +4481,7 @@ function SidebarSurfaceContent(
         state={{
           workspaces: listWorkspaces,
           worktrees: visibleWorktrees,
+          // A flat project's live content, for the `alwaysShow: false` rule.
           standaloneChats: scopedSnapshot.standaloneChats,
           chatSummaries: scopedSnapshot.chatSummaries,
         }}
@@ -3520,12 +4496,19 @@ function SidebarSurfaceContent(
         onRemoveWorkspace={
           !readOnly && props.onDeleteWorkspace
             ? (workspaceLocalId): void =>
-                confirmWorkspaceRemoval(
-                  workspaceLocalId,
-                  listWorkspaces.find(
-                    (workspace) => workspace.localId === workspaceLocalId,
-                  )?.name ?? workspaceLocalId,
-                )
+                setPendingWorkspaceRemoval({
+                  workspaceId: workspaceLocalId,
+                  name:
+                    listWorkspaces.find(
+                      (workspace) => workspace.localId === workspaceLocalId,
+                    )?.name ?? workspaceLocalId,
+                  presentation:
+                    workspaceRemovalOf(workspaceLocalId) === 'delete'
+                      ? 'delete'
+                      : 'archive',
+                  busy: false,
+                  error: null,
+                })
             : undefined
         }
         selected={selection?.kind === 'standalone-chat' ? null : selection}
@@ -3545,6 +4528,7 @@ function SidebarSurfaceContent(
             ? undefined
             : {
                 ...bulk.bindingFor(listTestIds.hiddenWorkspacesToggle),
+                // A queued row is inert until the queue finishes or stops.
                 isSelectable: (workspace, worktree) =>
                   worktreeBulk.isSelectable(workspace, worktree) &&
                   !isQueuedForRemoval(
@@ -3579,15 +4563,24 @@ function SidebarSurfaceContent(
           )
         }
         renderContextEmptyState={
-          !headerless &&
-          !readOnly &&
-          props.context?.kind === 'organization' &&
-          renderContextEmptyState
-            ? (): ReactNode =>
-                renderContextEmptyState({
-                  chatsListed: suppressContextEmptyState,
-                })
-            : undefined
+          headerless || readOnly
+            ? undefined
+            : props.context?.kind === 'organization'
+              ? renderContextEmptyState === undefined
+                ? undefined
+                : (): ReactNode =>
+                    renderContextEmptyState({
+                      chatsListed: suppressContextEmptyState,
+                    })
+              : // Never a bare header outside an organization either, and
+                // never "No projects yet" over a list the host couldn't read.
+                (): ReactNode =>
+                  props.projectsUnavailable === true ? null : (
+                    <SidebarNoneFoundRow
+                      data-testid={props.testIds?.empty}
+                      label={projectsEmptyLabel}
+                    />
+                  )
         }
         additionalRows={
           readOnly || props.workspacesSectionCollapsible || headerless
@@ -3613,6 +4606,8 @@ function SidebarSurfaceContent(
           testIdSuffix,
           collapsed,
         }) => {
+          // The glyph is the whole icon, as on cowork rows: a tinted tile
+          // behind it would ring the 16px badge and avatar with project color.
           const icon = (
             <ProjectAvatarBadge
               workspaceId={workspace.localId}
@@ -3624,6 +4619,8 @@ function SidebarSurfaceContent(
               avatarUrl={workspace.avatarUrl}
             />
           );
+          // The hover chevron is desktop's disclosure; other hosts keep the
+          // header's trailing chevron beside the name.
           return props.workspaceNameTogglesCollapse === true ? (
             <WorkspaceIconDisclosureSwap
               collapsed={collapsed}
@@ -3717,13 +4714,11 @@ function SidebarSurfaceContent(
               <StandaloneChatsSidebarSection
                 snapshot={scopedSnapshot}
                 workspace={workspace}
-                excludePinnedChats={chatsSectionHoistsPinned}
                 archivedNav={props.renderCoworkArchivedSection?.(
                   workspace.localId,
                 )}
                 workEntryMultiSelect={workEntryMultiSelect}
                 {...standaloneChatArchiveProps(readOnly)}
-                {...collaborateLiveProps(readOnly)}
                 itemGroupCommands={
                   !readOnly &&
                   !props.isWorkspaceCommandDisabled?.(workspace.localId) &&
@@ -3778,6 +4773,10 @@ function SidebarSurfaceContent(
             ? openSettings
             : undefined
         }
+        // Served only where a host actually owns the settings dialog. The
+        // read-only rail (every protected route outside /chat) omits the
+        // override, so the item — and with it the whole menu — is dropped
+        // rather than rendered dead. Same policy as `isServed` for nav rows.
         onShareWorkspaceTemplate={
           !readOnly && props.onOpenWorkspaceSettingsOverride
             ? (workspaceId: string): void => openSettings(workspaceId, 'share')
@@ -3802,6 +4801,14 @@ function SidebarSurfaceContent(
     );
   };
 
+  // Web chat parity, slice 6: desktop renders the catch-all Cowork workspace
+  // as a `Chats` section ABOVE the Projects header, not as a folder inside the
+  // project list. Elected by its stable id, never by name: workspace names are
+  // user-editable and non-unique, so a user project called "Personal" or
+  // "Chats" must keep its place in the list. Only the FLAT catch-all
+  // qualifies; a cloud workspace (cowork-typed but tree-shaped) never leaves
+  // the list (REG-2819). Each context has its own catch-all: Personal's
+  // `cowork-default`, or the organization's `cowork-org-<id>` in org scope.
   const cloudChatsWorkspaceId = cloudChatsWorkspace?.localId;
   useEffect(() => {
     if (!pendingCloudChat) return;
@@ -3809,6 +4816,8 @@ function SidebarSurfaceContent(
       setPendingCloudChat(null);
       return;
     }
+    // Live /chat returns `pending`: select the row when the authoritative
+    // snapshot publishes it, just as the former project-header action did.
     const newIds = pendingCloudChat.worktreeId
       ? [pendingCloudChat.worktreeId]
       : newWorktreeIdsAfterSnapshot(
@@ -3818,6 +4827,7 @@ function SidebarSurfaceContent(
         );
     if (newIds.length === 0) return;
     setPendingCloudChat(null);
+    // Multiple additions are ambiguous without a request correlation id.
     if (newIds.length === 1) {
       onSelect({
         kind: 'worktree',
@@ -3848,6 +4858,10 @@ function SidebarSurfaceContent(
         (workspace) => !props.sharedWorkspaceIds?.has(workspace.localId),
       )
     : listedSections;
+  // The Projects menu's one hidden-projects control lists every owned
+  // project in scope, hidden or not, from the snapshot itself: a collapsed
+  // Projects section unmounts the list, and the control must not depend on
+  // it. Keyed on the snapshot and id sets, not on the per-render arrays.
   const chatsOwnerId = chatsOwner?.localId;
   const projectVisibilityOptions = useMemo(
     (): readonly SidebarProjectVisibilityOption[] =>
@@ -3878,6 +4892,8 @@ function SidebarSurfaceContent(
                     worktree.hidden !== true,
                 ).length,
           icon: (
+            // The same badge as the project's row, so a project without a
+            // stored colour (a cloud one) shows its rail colour here too.
             <ProjectAvatarBadge
               workspaceId={workspace.localId}
               kind={workspaceKind(workspace)}
@@ -3906,31 +4922,42 @@ function SidebarSurfaceContent(
   const projectsFiltered = projectVisibilityOptions.some((option) =>
     hiddenProjectIds.includes(option.id),
   );
+  // A collapsed body unmounts its empty-state reporter. The canonical
+  // partition still proves there is no owned project, so keep creation visible
+  // even before the body first mounts; pending project rows make it nonempty.
   const projectsPartitionEmpty =
     contentState === 'ready' &&
     ownedSections.length === 0 &&
     (props.pendingProjects?.length ?? 0) === 0 &&
     (props.unavailableProjects?.length ?? 0) === 0;
+  // No headline for nothing: an empty Chats section renders nothing at all
+  // (Daniil, 2026-09-16). Emptiness follows the section's own ownership rule
+  // (unparented chats count only when the catch-all is the primary flat
+  // workspace), so the gate and the list can never disagree.
   const defaultChatsCount = defaultChatsWorkspace
     ? standaloneChatsForWorkspace(scopedSnapshot, defaultChatsWorkspace).length
     : 0;
+  // A host that supplies its own rows also owns the emptiness rule, and the
+  // header stays while empty whenever its "+" can start a chat: that "+" is
+  // the only route to a first chat, on desktop and portal alike (CAN-3537).
+  // An elected cloud owner keeps its header while empty, creatable or not:
+  // the server elected it as this account's home for chats.
   const hostKeepsChatsSection =
     props.renderChatsSectionRows !== undefined ||
     props.onCreateChatsSectionChat !== undefined;
+  // `'waiting'` is the first moment of a load, before the delayed skeleton
+  // shows: the skeleton already holds its place, invisible, so the Projects
+  // header below never moves down when it appears.
   const railLoading = contentState === 'loading' || contentState === 'waiting';
   const chatsSectionLoading =
     (railLoading && (props.loadingChatsSection ?? hostKeepsChatsSection)) ||
     (contentState === 'ready' && props.chatsSectionRowsLoading === true);
-  const hasHoistedPinnedChats =
-    chatsSectionHoistsPinned && hasHoistedPinnedStandaloneChats(scopedSnapshot);
-  const pinnedChatsContextKey = sidebarPinnedChatsContextKey(props.context);
   const chatsSectionVisible =
     cloudChatsWorkspace !== undefined ||
     (defaultChatsWorkspace !== undefined &&
       (props.renderChatsSectionRows !== undefined ||
         props.onCreateChatsSectionChat !== undefined ||
         defaultChatsCount > 0 ||
-        hasHoistedPinnedChats ||
         Boolean(
           props.renderCoworkArchivedSection?.(defaultChatsWorkspace.localId),
         )));
@@ -3946,6 +4973,8 @@ function SidebarSurfaceContent(
     cloudChatsWorkspace !== undefined &&
     props.isWorkspaceCommandDisabled?.(cloudChatsWorkspace.localId) === true;
   const onCreateWorktree = props.onCreateWorktree;
+  // The tree owner's "+" creates in THAT workspace, exactly as its project
+  // header's did; a host's flat-owner chat callback never applies to it.
   const createCloudChatsChat =
     cloudChatsWorkspace && onCreateWorktree && !cloudChatsCommandsDisabled
       ? (): void => {
@@ -3963,8 +4992,9 @@ function SidebarSurfaceContent(
           };
           setPendingCloudChat(request);
           void Promise.resolve()
-            .then(async (): Promise<WorktreeCreateResult | undefined> =>
-              onCreateWorktree(workspaceLocalId),
+            .then(
+              async (): Promise<WorktreeCreateResult | undefined> =>
+                onCreateWorktree(workspaceLocalId),
             )
             .then((result) => {
               if (result?.status === 'completed') {
@@ -4006,20 +5036,43 @@ function SidebarSurfaceContent(
     }
     bulk.enterSection(section);
   };
-  const sectionGap = <div aria-hidden="true" className="h-3" />;
   const chatsSection =
     chatsOwner && chatsSectionVisible ? (
       <div
         data-testid={testIds?.chatsSection ?? 'remote-control-chats-section'}
         data-workspace-id={chatsOwner.localId}
+        // The rail advertises the state that changes what the header's click
+        // means (stuck: back to the rows), as desktop's section did.
         data-sidebar-chats-stuck={chatsStuck ? 'true' : undefined}
+        // `contents`: this wrapper must NOT generate a box. A sticky element
+        // cannot leave its containing block, so a wrapper that ends where the
+        // section ends would drag the Chats header off screen the moment its
+        // own rows scrolled past — and the header's whole job in that state is
+        // to still be there, as the way back to them. Desktop renders the
+        // header and its rows as flat siblings for exactly this reason.
+        //
+        // The gap above the header therefore belongs to the spacer below
+        // rather than to padding here; a host that owns the scroll viewport
+        // also owns the sticky group directly above (desktop's pinned More row
+        // and its literal 12px gap), so it needs no gap at all.
+        // `contents` on both: a wrapper that ends with this section would
+        // bound the sticky header inside it, so the header would scroll away
+        // exactly when Projects arrives — and the stack would break.
         className="contents"
       >
-        {ownsScroll && sectionGap}
+        {props.scrollOwner === 'host' ? null : (
+          // The 4px the boxless wrapper can no longer carry as padding.
+          <div aria-hidden="true" className="h-1" />
+        )}
         <StandaloneChatsSidebarSection
           key={chatsOwner.localId}
+          // `scopedSnapshot`, not `snapshot`: develop narrowed every other
+          // consumer to the scoped view while this branch was open, and the
+          // Chats section must not be the one place that still lists chats
+          // from outside the active scope.
           snapshot={scopedSnapshot}
           workspace={chatsOwner}
+          // A tree owner's rows carry their own item groups (below).
           itemGroupCommands={
             cloudChatsWorkspace === undefined &&
             !props.isWorkspaceCommandDisabled?.(chatsOwner.localId) &&
@@ -4031,39 +5084,11 @@ function SidebarSurfaceContent(
           onCreateInGroup={(groupId) =>
             props.onCreateStandaloneGroupItem?.(chatsOwner.localId, groupId)
           }
-          hoistPinnedChats={chatsSectionHoistsPinned}
-          pinnedChatOrder={sectionPrefs.pinnedChatOrder[pinnedChatsContextKey]}
-          onReorderPinnedChats={
-            cloudChatsWorkspace === undefined
-              ? (order): void => {
-                  void sectionsStore.setPinnedChatOrder(
-                    pinnedChatsContextKey,
-                    order,
-                  );
-                }
-              : undefined
-          }
-          itemGroupCommandsFor={
-            cloudChatsWorkspace === undefined
-              ? (
-                  workspaceLocalId,
-                ): ReturnType<
-                  NonNullable<SidebarSurfaceProps['itemGroupCommandsFor']>
-                > =>
-                  !props.isWorkspaceCommandDisabled?.(workspaceLocalId) &&
-                  (props.capabilitiesFor?.(workspaceLocalId) ?? capabilities)
-                    .itemGrouping === true
-                    ? props.itemGroupCommandsFor?.(workspaceLocalId)
-                    : undefined
-              : undefined
-          }
-          onWorkspaceGroupError={props.onGroupError}
           onGroupError={(error) =>
             props.onGroupError?.(chatsOwner.localId, error)
           }
           headerPresentation="section"
           {...standaloneChatArchiveProps(cloudChatsWorkspace !== undefined)}
-          {...collaborateLiveProps(cloudChatsWorkspace !== undefined)}
           workEntryNotifications={workEntryNotifications}
           selectionActions={selectionActionsFor('chats')}
           onEnterSelection={
@@ -4081,11 +5106,18 @@ function SidebarSurfaceContent(
               ? undefined
               : props.renderCoworkArchivedSection?.(chatsOwner.localId)
           }
+          // Desktop's Chats header carries a settings control; wiring it
+          // here gives both hosts the same one. Passed only when the action
+          // can actually run — the host either overrides it or supplies the
+          // dialog's own data loaders — so a host that cannot open settings
+          // renders no control rather than a dead one.
           onOpenSettings={
             chatsOwnerSettings
               ? (): void => openSettings(chatsOwner.localId)
               : undefined
           }
+          // A tree owner collapses as its project header did; the flat
+          // catch-all is the Chats section's own key in the sections store.
           collapsed={
             cloudChatsWorkspace
               ? cloudChatsWorkspace.collapsed === true
@@ -4106,6 +5138,7 @@ function SidebarSurfaceContent(
               : null
           }
           touchTargets={touch}
+          showActivityAge={props.showChatActivityAge}
           rowStatusPlacement={props.chatsRowStatusPlacement}
           onSelectChat={(standaloneChatId) =>
             onSelect({ kind: 'standalone-chat', standaloneChatId })
@@ -4117,6 +5150,8 @@ function SidebarSurfaceContent(
             })
           }
           testIds={{
+            // Host-rendered rows carry the cowork workspace's own id (desktop's
+            // legacy row does); giving the section the same id would double it.
             root:
               props.renderChatsSectionRows || cloudChatsWorkspace
                 ? `${
@@ -4142,23 +5177,45 @@ function SidebarSurfaceContent(
             sectionCreateChat:
               testIds?.chatsSectionCreateChat ??
               'remote-control-chats-section-new-chat',
+            sectionEmpty:
+              testIds?.chatsSectionEmpty ??
+              'remote-control-chats-section-empty',
             sectionContent: testIds?.chatsSectionContent,
             chatRow: testIds?.standaloneChatRow,
           }}
+          // A tree owner reuses the project worktree rows, headerless, so its
+          // menus, groups, status, and reveal behave as they did in Projects.
           renderRows={
             cloudChatsWorkspace
               ? ({ collapsed }): ReactNode =>
-                  cloudChatsRows.length === 0
-                    ? null
-                    : renderWorkspaceList(
-                        [{ ...cloudChatsWorkspace, collapsed }],
-                        {
-                          hiddenWorkspacesToggle: `${hiddenWorkspacesToggleId}-chats`,
-                        },
-                        false,
-                        false,
-                        true,
-                      )
+                  // The tree owner's headerless list draws nothing while it
+                  // has no chats; the section still says so.
+                  cloudChatsRows.length === 0 ? (
+                    collapsed ? null : (
+                      <SidebarNoneFoundRow
+                        data-testid={
+                          testIds?.chatsSectionEmpty ??
+                          'remote-control-chats-section-empty'
+                        }
+                        label={
+                          chatsSectionEmptyLabel ??
+                          (props.context?.kind === 'organization'
+                            ? undefined
+                            : NO_CHATS_YET_LABEL)
+                        }
+                      />
+                    )
+                  ) : (
+                    renderWorkspaceList(
+                      [{ ...cloudChatsWorkspace, collapsed }],
+                      {
+                        hiddenWorkspacesToggle: `${hiddenWorkspacesToggleId}-chats`,
+                      },
+                      false,
+                      false,
+                      true,
+                    )
+                  )
               : props.renderChatsSectionRows
           }
           hasSelectedRow={
@@ -4175,6 +5232,8 @@ function SidebarSurfaceContent(
               ? cloudChatsRows.length === 0
               : props.chatsSectionEmpty
           }
+          // No overflow actions for a tree owner (CAN-3108 owns those); the
+          // host's menu and pending flag belong to the flat catch-all.
           renderHeaderMenuItems={
             cloudChatsWorkspace
               ? undefined
@@ -4206,7 +5265,25 @@ function SidebarSurfaceContent(
               : props.chatsSectionPending === true
           }
           stickyHeader={props.scrollOwner === 'host'}
+          // Desktop's cap. Chats sits above the project list, so an uncapped
+          // list pushes every project below the fold.
           maxEntries={CHATS_SECTION_VISIBLE_ENTRIES}
+          // Never a bare header: an organization's empty Chats reads like its
+          // empty Projects list, anywhere else it has no chats yet, and a host
+          // that names its own line lists that instead (CAN-2989).
+          listsNoneFoundWhenEmpty
+          emptyLabel={
+            chatsSectionEmptyLabel ??
+            (props.context?.kind === 'organization'
+              ? undefined
+              : NO_CHATS_YET_LABEL)
+          }
+          // No fallback to `onCreateWorktree`. Creating a chat in this bucket
+          // is NOT creating a worktree: the Chats workspace is cowork, and
+          // both the desktop adapter and the portal's relay of it reject a
+          // worktree create there outright. A host with no chat-creation
+          // action supplies nothing and the control does not render — the rule
+          // the settings gear already follows.
           onCreateChat={
             cloudChatsWorkspace
               ? createCloudChatsChat
@@ -4216,14 +5293,22 @@ function SidebarSurfaceContent(
       </div>
     ) : null;
 
+  // Desktop's section header vocabulary (slice 6): 32px, product `text-s`,
+  // quaternary at rest and secondary on hover, chevron and add-project "+"
+  // revealed on hover, no rules. Sticky inside the scroll region so it stays
+  // put while the list scrolls beneath it, as desktop's does.
   const canAddWorkspace =
     props.onCreateWorkspace !== undefined ||
     props.onOpenCreateWorkspaceOverride !== undefined;
+  // A header below a sticky Chats header seats under it, as Projects does.
   const belowChatsHeader =
     props.scrollOwner !== 'host' && chatsSection !== null;
+  // Only a section after Chats in the user's order seats under its header.
   const sectionFollowsChats = (section: SidebarSectionId): boolean =>
     shownSections.indexOf('chats') !== -1 &&
     shownSections.indexOf('chats') < shownSections.indexOf(section);
+  // Import session belongs to the Projects header only while one project is
+  // listed; with more, each project's own menu carries it.
   const listedProjectIds = projectVisibilityOptions
     .map((option) => option.id)
     .filter((id) => !hiddenProjectIds.includes(id));
@@ -4232,6 +5317,9 @@ function SidebarSurfaceContent(
     onImportSession !== undefined && listedProjectIds.length === 1
       ? listedProjectIds[0]
       : undefined;
+  // After optional creation actions, every host shows sort, session import and
+  // the one hidden-projects control. Picking a sort mode is a command and
+  // closes the menu; the visibility rows are multi-select and leave it open.
   const renderProjectsMenuItems = (close: () => void): ReactNode => (
     <>
       {props.renderProjectCreationMenuItems?.(close)}
@@ -4274,13 +5362,10 @@ function SidebarSurfaceContent(
       />
     </>
   );
-  const projectsEmpty =
-    projectsListEmpty || projectsPartitionEmpty || contentState === 'empty';
   const workspacesHeader = (
     <RailSectionHeader
       kind="projects"
       label={WORKSPACE_LABEL_PLURAL}
-      empty={projectsEmpty}
       touchTargets={touch}
       expanded={!workspacesSectionCollapsed}
       chevronTestId="remote-control-workspaces-chevron"
@@ -4361,10 +5446,17 @@ function SidebarSurfaceContent(
       }
       createTestId={testIds?.addWorkspace ?? 'remote-control-add-workspace'}
       createDataAttrs={props.addWorkspaceButtonDataAttrs}
-      createRevealed={props.addWorkspaceRevealed === true || projectsEmpty}
+      createRevealed={
+        props.addWorkspaceRevealed === true ||
+        projectsListEmpty ||
+        projectsPartitionEmpty ||
+        contentState === 'empty'
+      }
     />
   );
 
+  // Without a context header, Search keeps its navigation row or narrow strip
+  // seat. Every placement uses the same disclosure, input and results overlay.
   const searchPresentation = sidebarNavItemPresentation(
     <SearchIcon size={16} />,
     'Search',
@@ -4372,6 +5464,8 @@ function SidebarSurfaceContent(
     touch,
     navStrip,
   );
+  // Search opens the field right below the fixed block, so on a rail whose
+  // nav rows scroll it stays up there with New task (CAN-10098).
   const navSearchRow = chatSearchInNav && (
     <NavItemTooltip label="Search" compact={navStrip}>
       <ControlButton
@@ -4381,15 +5475,19 @@ function SidebarSurfaceContent(
         aria-controls={chatSearchRevealed ? chatSearchInputId : undefined}
         aria-label={searchPresentation.ariaLabel}
         data-testid="remote-control-sidebar-chat-search-toggle"
-        {...(navStrip
-          ? {
-              presentation: 'sidebar-icon',
-              appearance: { selected: chatSearchRevealed },
-            }
-          : {
-              presentation: 'sidebar-nav',
-              appearance: { selected: chatSearchRevealed, touchTarget: touch },
-            })}
+        presentation={
+          navStrip
+            ? chatSearchRevealed
+              ? 'sidebar-icon-selected'
+              : 'sidebar-icon-idle'
+            : chatSearchRevealed
+              ? touch
+                ? 'sidebar-nav-touch-selected'
+                : 'sidebar-nav-selected'
+              : touch
+                ? 'sidebar-nav-touch-idle'
+                : 'sidebar-nav-idle'
+        }
       >
         {searchPresentation.content}
       </ControlButton>
@@ -4442,35 +5540,62 @@ function SidebarSurfaceContent(
     navRegions.more.length > 0 ||
     props.onCustomizeSidebar !== undefined;
 
+  // Everything Activity replaces: the Chats section, shared and owned
+  // projects, standalone chats, and host trailing rows. Fixed navigation and
+  // the search overlay sit outside it.
+  // Each section's rows, rendered in the user's order (the sections store's
+  // layout). A section the host cannot show renders nothing.
   const chatsNode = (
     <>
       {chatsSectionLoading && (
+        // Reserve the section before the snapshot supplies its rows and actions.
         <div
           className={
             contentState === 'waiting' ? 'contents invisible' : 'contents'
           }
           aria-hidden={contentState === 'waiting' ? true : undefined}
         >
-          {ownsScroll && sectionGap}
+          {props.scrollOwner === 'host' ? null : (
+            <div aria-hidden="true" className="h-1" />
+          )}
           <SidebarChatsSkeleton
             rowStatusPlacement={props.chatsRowStatusPlacement}
           />
+          {!props.renderProjectsBand && (
+            <div aria-hidden="true" className="h-3" />
+          )}
         </div>
       )}
       {contentState === 'ready' && !chatsSectionLoading && chatsSection}
+      {contentState === 'ready' &&
+        !chatsSectionLoading &&
+        chatsSection &&
+        !props.renderProjectsBand && (
+          // Desktop leaves 12px between the Chats section and the
+          // Projects header; a spacer rather than header padding, so the
+          // sticky header keeps its 32px band. A host band carries its
+          // own gap.
+          <div aria-hidden="true" className="h-3" />
+        )}
     </>
   );
   const sharedNode = (
     <>
       {((contentState === 'ready' && sharedSections.length > 0) ||
         props.sharedWithMeNotices) && (
+        // Boxless, as the Chats and Bots sections are (CAN-10105): its header
+        // sticks like theirs, and a sticky header only sticks inside its
+        // parent box. Boxed, it left with the last shared row and showed the
+        // stuck header beneath for the gap before Projects covered it.
         <section
           data-testid="remote-control-shared-with-me-section"
           aria-labelledby="portal-shared-with-me-heading"
           className="contents"
           data-sidebar-flow-section=""
         >
-          {sectionGap}
+          {/* The shared rail header, as Bots and Projects use: it sticks,
+              under a sticky Chats header when one is up, and names the
+              section. */}
           <RailSectionHeader
             kind="projects"
             label={SHARED_WITH_YOU_SECTION_LABEL}
@@ -4497,6 +5622,7 @@ function SidebarSurfaceContent(
               )}
             </Stack>
           )}
+          <div aria-hidden="true" className="h-3" />
         </section>
       )}
       {props.sharedWithYouSection}
@@ -4504,17 +5630,23 @@ function SidebarSurfaceContent(
   );
   const projectsNode = (
     <>
-      {props.renderProjectsBand ? (
-        props.renderProjectsBand(workspacesHeader)
-      ) : (
-        <>
-          {sectionGap}
-          {workspacesHeader}
-        </>
-      )}
+      {/* A host rail seats the header inside its own sticky band, HERE
+          in the flow after the Chats section — the legacy section's
+          shape, which the rail's seat geometry (the band's height, the
+          workspace-header seat it publishes, the row clip) assumes. A
+          header left below the band read as "external" and seated one
+          header-height under the line every consumer measures against. */}
+      {props.renderProjectsBand
+        ? props.renderProjectsBand(workspacesHeader)
+        : workspacesHeader}
+      {/* The Projects list, addressable apart from the rail (desktop:
+            `sidebar-section-code`). `contents`: no box, so the sticky header
+            above keeps the scroller as its parent. */}
       <div className="contents" data-testid={testIds?.workspacesSection}>
         {props.workspacesSectionCollapsible &&
         workspacesSectionCollapsed ? null : railLoading ? (
+          // Invisible while `'waiting'`: the skeleton's place is held from
+          // the first render, so nothing shifts when it shows.
           <div
             className={contentState === 'waiting' ? 'invisible' : undefined}
             aria-hidden={contentState === 'waiting' ? true : undefined}
@@ -4525,10 +5657,31 @@ function SidebarSurfaceContent(
             />
           </div>
         ) : contentState === 'empty' &&
+          // A list the host could not read is unknown, not empty: the list
+          // below lists the host's own row (cloud offline) instead.
           props.projectsUnavailable !== true &&
           (props.pendingProjects?.length ?? 0) === 0 &&
-          (props.unavailableProjects?.length ?? 0) === 0 ? null : (
+          (props.unavailableProjects?.length ?? 0) === 0 ? (
+          // The same row every empty sidebar section lists (CAN-3550): row
+          // height, and the label where a project name starts. The header's
+          // "+" is revealed while the list is empty, so it is the next step.
+          <SidebarNoneFoundRow
+            data-testid={testIds?.empty}
+            label={projectsEmptyLabel}
+          />
+        ) : (
           <div
+            // The host rail's sticky band is TRANSPARENT (the macOS
+            // translucent sidebar has no opaque surface to hide behind),
+            // so rows are occluded by a scroll-driven `clip-path` rather
+            // than by paint order. Without this the band's z-index is
+            // irrelevant and every row shows straight through it.
+            //
+            // The mark is how the rail finds this container to write the
+            // clip geometry onto; the class is the animation that consumes
+            // it. Host-only because both live in the desktop renderer's
+            // stylesheet — the portal has an opaque sidebar and needs
+            // neither.
             className={
               props.scrollOwner === 'host'
                 ? 'sidebar-workspaces-rows-clip flex flex-col gap-1 pb-1'
@@ -4547,11 +5700,14 @@ function SidebarSurfaceContent(
               false,
               chatsOwner !== undefined,
             )}
+            {/* The global standalone block is the fallback for hosts with
+              no flat-layout project to own those chats. A cloud
+              project is repoless but tree-shaped and owns none of
+              them, so it must not suppress this block (REG-2819). */}
             {showStandaloneChats && (
               <StandaloneChatsSidebarSection
                 snapshot={scopedSnapshot}
                 {...standaloneChatArchiveProps(false)}
-                {...collaborateLiveProps(false)}
                 selectedStandaloneChatId={
                   selection?.kind === 'standalone-chat'
                     ? selection.standaloneChatId
@@ -4581,26 +5737,17 @@ function SidebarSurfaceContent(
       </div>
     </>
   );
-  const botsNode = props.botsSection && (
-    <>
-      <div
-        data-sidebar-flow-section=""
-        aria-hidden="true"
-        className={
-          !ownsScroll && (activityAttached || shownSections[0] === 'bots')
-            ? 'h-2.75'
-            : 'h-3'
-        }
-      />
-      {props.botsSection}
-    </>
-  );
+  // A section the order can put ahead of Projects carries
+  // `data-sidebar-flow-section` (or, for the Chats rows,
+  // `data-sidebar-chats-mask`): the desktop rail sums their heights to know
+  // when the project rows reach its sticky band (SIDEBAR_FLOW_SECTION_SELECTOR).
   const sectionNodes: Readonly<Record<SidebarSectionId, ReactNode>> = {
-    bots: botsNode,
+    bots: props.botsSection,
     chats: chatsNode,
     shared: sharedNode,
     projects: projectsNode,
   };
+  // Activity replaces every section but Bots, which stays above it.
   const treeSections = activityAttached
     ? shownSections.filter((section) => section !== 'bots')
     : shownSections;
@@ -4645,6 +5792,11 @@ function SidebarSurfaceContent(
       />
     </div>
   );
+  // A drawer that scrolls itself is a phone's navigation sheet: there, the
+  // header, context row and nav block pinned above the list left only a
+  // sliver of the screen for projects. They scroll away with the list
+  // instead, and only the footer stays put. A rail keeps them fixed, and a
+  // host-owned viewport (desktop) lays this surface out itself.
   const chromeScrolls = fillsParent && ownsScroll;
   const topChrome = (
     <>
@@ -4691,6 +5843,12 @@ function SidebarSurfaceContent(
             {props.contextRowSlot}
           </div>
         ))}
+      {/*
+          With unserved nav keys dropped from both regions, this wrapper can
+          come out completely empty (no rows, no More) under navigation-only
+          chrome — `commandChrome` always renders New Task, if only disabled.
+          Skip it rather than render bare padding.
+        */}
       {(commandChrome ||
         chatSearchInNav ||
         (!navRowsScroll &&
@@ -4703,7 +5861,11 @@ function SidebarSurfaceContent(
               focusedNavRef.current = event.target;
             }
           }}
-          className={`relative flex shrink-0 flex-col gap-px px-2 pt-2 ${navRowsScroll ? 'pb-px' : ''}`}
+          // Desktop's fixed nav block: 1px between rows, 8px sides and top.
+          // When the nav rows scroll, only New task stays here, 1px above
+          // them, as desktop's does. While the rail's search is revealed the
+          // rows wait here instead, above the field (CAN-10105).
+          className={`relative flex shrink-0 flex-col gap-px px-2 pt-2 ${navRowsScroll ? 'pb-px' : 'pb-1'}`}
         >
           {commandChrome && (
             <Tooltip
@@ -4717,6 +5879,8 @@ function SidebarSurfaceContent(
                 data-testid="remote-control-create-task"
                 aria-current={props.createTaskActive ? 'page' : undefined}
                 data-selected={props.createTaskActive || undefined}
+                // Desktop's `SidebarNavRow`: the same row vocabulary as every
+                // nav row beneath it, selected while the Home page shows.
                 selected={props.createTaskActive === true}
                 touchTarget={touch ? 'always' : 'none'}
                 icon={<EditBigIcon size={16} />}
@@ -4733,6 +5897,12 @@ function SidebarSurfaceContent(
                   ? 'remote-control-sidebar-nav-strip'
                   : undefined
               }
+              // Below the breakpoint: one row of 44px icon buttons under New
+              // task, so the nav block stays two rows tall in a phone drawer.
+              // Above it the wrapper draws no box and the rows stack as
+              // before. Within the fixed block it stays mounted across the
+              // breakpoint; a rail whose nav scrolls (CAN-10098) moves the
+              // rows, so crossing there remounts More and focus follows it.
               className={
                 navStrip && navStripHasItems
                   ? 'flex min-w-0 items-center gap-1'
@@ -4754,13 +5924,19 @@ function SidebarSurfaceContent(
           className="min-w-0 flex-1"
           clearLabel="Clear chat search"
           clearTestId="remote-control-sidebar-chat-search-clear"
+          // Escape is handled below: clear first, then collapse.
           clearOnEscape={false}
           ref={chatSearchInputRef}
+          // Revealing a disclosure that the user cannot then type into is
+          // a dead click; focus follows the reveal, never the row default.
           autoFocus={chatSearchDisclosed}
           value={chatSearchQuery}
           onValueChange={setChatSearchQuery}
           onKeyDown={(event) => {
             if (event.key !== 'Escape') return;
+            // Clear first, collapse second: Escape on a typed query means
+            // "undo the query", and only an already-empty one means
+            // "put the affordance away".
             if (chatSearchQuery.length > 0) {
               event.stopPropagation();
               setChatSearchQuery('');
@@ -4784,6 +5960,9 @@ function SidebarSurfaceContent(
       variant="rail"
       padding="tight"
       data-testid="remote-control-sidebar-chat-search-results"
+      // In a scrolling drawer the results take the list's place in
+      // the flow, under the field, instead of covering a viewport
+      // that now also holds the field and the nav above it.
       className={
         chromeScrolls
           ? undefined
@@ -4800,6 +5979,8 @@ function SidebarSurfaceContent(
         </p>
       )}
       {chatSearchResults.length === 0 ? (
+        // While chats are still syncing an empty result is not an answer
+        // yet: the syncing line above says so on its own.
         props.chatSearch.hydrating === true ? null : (
           <SearchEmptyState
             testId="remote-control-sidebar-chat-search-empty"
@@ -4844,6 +6025,8 @@ function SidebarSurfaceContent(
   const listBody = (
     <>
       {navRowsScroll && (
+        // Desktop's top menu (CAN-10098): the nav rows lead the scrolling
+        // list under the fixed New task, and fade out under it as they go.
         <div
           ref={scrollingNavRef}
           data-testid="remote-control-sidebar-scrolling-nav"
@@ -4857,14 +6040,12 @@ function SidebarSurfaceContent(
           {navItems}
         </div>
       )}
-      {activityAttached && shownSections.includes('bots') && botsNode}
+      {activityAttached && shownSections.includes('bots') && props.botsSection}
       {activityAttached ? (
         <SidebarActivityModeSwitch
           host={activityHost}
-          sections={sectionsStore}
           capabilities={capabilities}
           touch={touch}
-          rowStatusPlacement={props.chatsRowStatusPlacement}
           tree={workspaceTree}
           liveSnapshot={scopedSnapshot ?? undefined}
           onModeChange={resetActivityScroll}
@@ -4880,6 +6061,8 @@ function SidebarSurfaceContent(
         variant={variant}
         width="full"
         density={touch ? 'touch' : 'default'}
+        // Nested in a host rail, this frame must not clip: `overflow: hidden`
+        // would become the sticky scrollport for the section headers inside.
         scroll={props.scrollOwner === 'host' ? 'none' : 'host'}
         fullHeight={false}
         surface="sidebar"
@@ -4895,19 +6078,41 @@ function SidebarSurfaceContent(
           <div
             ref={scrollViewportRef}
             data-testid={testIds?.scroll}
+            // Marks the scrolling viewport when this surface owns it, so the
+            // shared geometry helpers can find it without the desktop rail's
+            // test id. Omitted under a host rail, whose own viewport is the
+            // real scroller — marking this non-scrolling box would shadow it.
             {...(props.scrollOwner === 'host'
               ? {}
               : { [SIDEBAR_VIEWPORT_ATTR]: '' })}
+            // On a rail the grouped tree stays mounted under the results
+            // overlay so scroll position survives a search, but its visually
+            // covered controls must not stay reachable by keyboard or
+            // assistive tech while the overlay is up. A scrolling drawer has
+            // no overlay: it hides the list below instead, which keeps its
+            // sections and paging but not its scroll offset.
             inert={!chromeScrolls && chatSearchActive}
             aria-hidden={(!chromeScrolls && chatSearchActive) || undefined}
+            // `isolate`: the sticky Projects header inside carries `z-10`,
+            // and so does the sibling search-results overlay above. Without
+            // its own stacking context the header (later in DOM order) would
+            // paint over the overlay's first rows.
             className={
               props.scrollOwner === 'host'
-                ? undefined
+                ? // Deliberately bare. `isolate` would make this whole subtree
+                  // one stacking context painted in DOM order — after the host
+                  // rail's sticky More/Projects band, which is a sibling BEFORE
+                  // it — so every scrolling row would paint straight over that
+                  // band no matter what z-index the band carried. `relative`
+                  // would likewise re-base `offsetTop` for anything measuring
+                  // against the viewport.
+                  undefined
                 : 'relative isolate h-full overflow-y-auto overflow-x-hidden overscroll-contain px-2 pb-2'
             }
           >
             {chromeScrolls ? (
               <>
+                {/* Cancels the viewport's side padding: the chrome carries its own. */}
                 <div
                   data-testid="remote-control-sidebar-scrolling-chrome"
                   className="-mx-2 flex flex-col"
@@ -4916,6 +6121,8 @@ function SidebarSurfaceContent(
                   {chatSearchField}
                   {chatSearchResultsPanel}
                 </div>
+                {/* Hidden, not unmounted, while results show: the tree keeps
+                    its expanded sections and paged lists across a search. */}
                 <div hidden={chatSearchActive}>{listBody}</div>
               </>
             ) : (
@@ -4931,6 +6138,10 @@ function SidebarSurfaceContent(
         </div>
         {slotContainer !== null &&
           createPortal(
+            // One seat per listed workspace, marked with its id. The rail's
+            // band creates the container; only the list knows which
+            // workspaces exist, so the rows belong here. Empty and hidden
+            // until a section portals its header copy in.
             ownedSections.map((workspace) => (
               <div
                 key={workspace.localId}
@@ -4943,6 +6154,15 @@ function SidebarSurfaceContent(
             slotContainer,
           )}
         {ownsScroll && (
+          // Projects, pinned to the foot of the rail while the real header is
+          // below the fold — which an expanded chat list makes the normal case.
+          // Sticky cannot do this: it never lifts an element above its own
+          // place in the flow, and Chats is a top-level sibling of Projects.
+          //
+          // OUTSIDE the scroll viewport on purpose, as the desktop rail does
+          // it. Floating it over the viewport means masking the rows passing
+          // underneath, and that mask is re-rasterised over a multi-thousand
+          // pixel layer every scroll frame. Out here nothing renders behind it.
           <SidebarProjectsReturn
             ref={projectsPinRef}
             label={WORKSPACE_LABEL_PLURAL}
@@ -4970,6 +6190,11 @@ function SidebarSurfaceContent(
             ? footerCallout
             : createPortal(footerCallout, footerCalloutHost))}
         {props.footer && (
+          // The status strip's rule separates it from the SCROLLING list. A
+          // callout already stands between the two as its own bounded object,
+          // so the rule would be a second divider inside one small block of
+          // chrome — three lines in as many rows, which is what the card was
+          // supposed to make the sidebar quieter than.
           <Surface
             variant="section"
             padding="tight"
@@ -4998,6 +6223,9 @@ function SidebarSurfaceContent(
           }}
         />
       )}
+      {/* Same guard, same reason as the worktree confirm below: this one
+       * awaits `onDeleteWorkspace` optionally and then clears itself, so an
+       * absent handler reads as a completed removal. */}
       {pendingWorkspaceRemoval && props.onDeleteWorkspace && (
         <ConfirmDialog
           title={
@@ -5015,9 +6243,13 @@ function SidebarSurfaceContent(
           message={
             pendingWorkspaceRemoval.presentation === 'archive'
               ? 'It stops appearing in the sidebar and its work is kept on the server.'
-              : projectDeletionWarning(pendingRemovalType)
+              : 'Its work is removed. This can’t be undone.'
           }
           errorMessage={pendingWorkspaceRemoval.error}
+          // The removal error reaches here as message text only, so typed
+          // refusals and failures a paired desktop already recorded can't be
+          // told apart; recording it here would double-count or log expected
+          // refusals.
           errorRecordingDisabled
           busy={pendingWorkspaceRemoval.busy}
           busyLabel={
@@ -5035,6 +6267,8 @@ function SidebarSurfaceContent(
             testIds?.workspaceRemovalConfirm ??
             'remote-control-remove-workspace-confirm'
           }
+          // A rejected removal keeps the dialog open and shows why, so a
+          // failure is distinguishable from a slow success and can be retried.
           onConfirm={() => {
             const pending = pendingWorkspaceRemoval;
             const generation = ownerGeneration;
@@ -5046,24 +6280,13 @@ function SidebarSurfaceContent(
             void (async (): Promise<void> => {
               try {
                 await props.onDeleteWorkspace?.(pending.workspaceId);
+                // The owner that issued this is gone; the dialog went with it
+                // and must not be revived from here.
                 if (generationRef.current !== generation) return;
                 setPendingWorkspaceRemoval(null);
               } catch (error) {
                 offerLifecycleJournalQuarantine(error);
                 if (generationRef.current !== generation) return;
-                const reviewed =
-                  pending.presentation === 'delete'
-                    ? await reviewProjectDeletion(
-                        pending.workspaceId,
-                        pending.name,
-                        true,
-                      )
-                    : undefined;
-                if (generationRef.current !== generation) return;
-                if (reviewed !== undefined && reviewed !== 'clear') {
-                  setPendingWorkspaceRemoval(null);
-                  return;
-                }
                 const message =
                   error instanceof Error && error.message
                     ? error.message
@@ -5083,9 +6306,13 @@ function SidebarSurfaceContent(
           onCancel={() => setPendingWorkspaceRemoval(null)}
         />
       )}
+      {/* Handler presence is re-checked at render, not only when the owner
+       * changes: a confirm that calls an absent `onArchiveWorktree` closes
+       * the dialog anyway, so it would report a removal that never ran. The
+       * settings dialog below has always been guarded this way. */}
       {standaloneScheduleWarning && (
         <ArchiveScheduleConfirmDialog
-          schedules={standaloneScheduleWarning.schedules}
+          schedules={standaloneScheduleWarning}
           scope="task"
           onOpenWorkflow={
             archiveImpact?.openWorkflow
@@ -5097,12 +6324,6 @@ function SidebarSurfaceContent(
           }
           onConfirm={() => settleStandaloneScheduleWarning(true)}
           onCancel={() => settleStandaloneScheduleWarning(false)}
-          {...(archiveImpact?.makeYours
-            ? { onMakeYours: () => void makeStandaloneSchedulesYours() }
-            : {})}
-          madeYoursCount={standaloneScheduleWarning.madeYours ?? 0}
-          makingYours={standaloneScheduleWarning.makingYours === true}
-          makeYoursError={standaloneScheduleWarning.makeYoursError ?? null}
         />
       )}
       {pendingDelete && props.onArchiveWorktree && (
@@ -5253,18 +6474,14 @@ function SidebarSurfaceContent(
               placeholder:
                 'Add instructions for agents working in this project',
             }}
-            onBeforeDelete={() =>
-              reviewProjectDeletion(
-                settingsWorkspace.localId,
-                settingsWorkspace.name,
-              )
-            }
             onDelete={
               props.onDeleteWorkspace &&
+              // The danger tab now asks the capability rather than inferring
+              // removal from handler presence alone.
               workspaceRemovalOf(settingsWorkspace.localId) !== false &&
               props.isWorkspaceCommandDisabled?.(settingsWorkspace.localId) !==
                 true
-                ? async (): Promise<void | 'cancelled'> => {
+                ? async (): Promise<void> => {
                     const generation = ownerGeneration;
                     try {
                       await props.onDeleteWorkspace?.(
@@ -5272,13 +6489,6 @@ function SidebarSurfaceContent(
                       );
                     } catch (error) {
                       offerLifecycleJournalQuarantine(error);
-                      const reviewed = await reviewProjectDeletion(
-                        settingsWorkspace.localId,
-                        settingsWorkspace.name,
-                        true,
-                      );
-                      if (reviewed === 'deleted') return;
-                      if (reviewed === 'cancelled') return reviewed;
                       offerDeletionDiscard(
                         {
                           workspaceId: settingsWorkspace.localId,
@@ -5307,6 +6517,10 @@ function SidebarSurfaceContent(
               deletionRetentionDays,
             }) => {
               const workspace = settingsWorkspace;
+              // Same generation guard as the removal below: the owner-change
+              // reset drops the optimistic metadata, and a save that was
+              // already awaiting its command would otherwise write it back
+              // under an owner that never issued it.
               const generation = ownerGeneration;
               const patch: { name?: string; color?: string } = {};
               if (name !== workspace.name) patch.name = name;
@@ -5337,6 +6551,10 @@ function SidebarSurfaceContent(
                       pending.name = {
                         value: patch.name,
                         before: workspace.name,
+                        // Capture after the command returns. A workspace
+                        // snapshot applied while the request was in flight is
+                        // already reflected above and must not be mistaken for
+                        // a later acknowledgement.
                         afterSnapshotVersion: authoritativeSnapshot.version,
                       };
                     }
@@ -5381,6 +6599,9 @@ function SidebarSurfaceContent(
                     : current,
                 );
               }
+              // Only a changed, whole-day value is sent; the dialog refuses an
+              // empty or out-of-range one before this runs. A retry after a
+              // later failure does not resend it.
               if (
                 settingsDialog.retentionDays !== undefined &&
                 deletionRetentionDays !== undefined &&
@@ -5408,10 +6629,7 @@ function SidebarSurfaceContent(
                   normalizedScripts,
                 );
             }}
-            onClose={() => {
-              props.onCancelProjectDeletionReview?.();
-              setSettingsDialog(null);
-            }}
+            onClose={() => setSettingsDialog(null)}
             testIds={{
               dialog: 'remote-control-workspace-settings-dialog',
               nameInput: 'remote-control-workspace-name-input',

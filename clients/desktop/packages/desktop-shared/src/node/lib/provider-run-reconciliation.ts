@@ -1,10 +1,4 @@
-import {
-  attachAnsweredMessageId,
-  getAnsweredMessageId,
-} from '@canopy/core-runtime/node/agent/answered-message';
 import { isRecord } from '@canopy/core-runtime/node/type-guards';
-
-export { attachAnsweredMessageId, getAnsweredMessageId };
 
 interface ProviderRunScope {
   readonly projectId: string;
@@ -12,6 +6,7 @@ interface ProviderRunScope {
   readonly chatId: string;
 }
 
+/** Identity only: validity and ownership are held privately, never in payloads. */
 export interface ProviderRunGeneration {
   readonly scope: ProviderRunScope;
 }
@@ -145,8 +140,6 @@ export function copyProviderRunProvenance<T extends object>(
 ): T {
   const descriptor = getProviderRunDescriptor(source);
   if (descriptor) provenance.set(target, descriptor);
-  const answered = getAnsweredMessageId(source);
-  if (answered !== undefined) attachAnsweredMessageId(target, answered);
   return target;
 }
 export function getProviderRunDescriptor(
@@ -162,6 +155,9 @@ export function classifyProviderRunEvent(
 ): ProviderRunClassification {
   const run = getProviderRunDescriptor(data);
   if (!run) return { kind: 'ordinary', reason: 'no_run_provenance' };
+  // Running frames have already entered today's ordered ingestion path. A
+  // later transport retirement cannot retroactively revoke their content or
+  // terminal; only newly requested late reconciliation fails closed.
   const refuse = (reason: string): ProviderRunClassification =>
     run.phase === 'running'
       ? { kind: 'ordinary', reason }

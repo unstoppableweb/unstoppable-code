@@ -10,12 +10,22 @@ import {
   type RefCallback,
 } from 'react';
 
+/**
+ * Links the chat's compact queue (rendered by `ChatMessageList`, which owns
+ * the queue and its handlers) to the composer's `ComposerWorkDrawer`
+ * (rendered by `ChatInput`): the list reports how many rows it has, and
+ * renders them into the drawer's Queued panel while that tab is open.
+ */
 export interface ComposerWorkDrawerLink {
+  /** The open Queued panel's list element; null while the tab is closed. */
   readonly queuedSlot: HTMLDivElement | null;
+  /** Main composer's open panel; an editor takes precedence while mounted. */
   readonly queuedPanelRef: RefCallback<HTMLDivElement>;
+  /** The visible queued-message editor's open panel. */
   readonly queuedEditorPanelRef: RefCallback<HTMLDivElement>;
   readonly queuedCount: number;
   readonly setQueuedCount: (count: number) => void;
+  /** A queued row waits for background work before it sends. */
   readonly queuedWaitingForBackgroundWork: boolean;
   readonly setQueuedWaitingForBackgroundWork: (waiting: boolean) => void;
 }
@@ -24,6 +34,11 @@ const ComposerWorkDrawerContext = createContext<ComposerWorkDrawerLink | null>(
   null,
 );
 
+/**
+ * Provides the link to a chat's transcript and composer. A surface that
+ * renders them in separate slots provides it around both; a nested provider
+ * then reuses the outer link.
+ */
 export function ComposerWorkDrawerProvider({
   children,
 }: {
@@ -109,6 +124,7 @@ function OwnComposerWorkDrawerLink({
   );
 }
 
+/** The link, or null outside a chat transcript (no queue to show). */
 export function useComposerWorkDrawerLink(): ComposerWorkDrawerLink | null {
   return useContext(ComposerWorkDrawerContext);
 }

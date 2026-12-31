@@ -28,6 +28,12 @@ const processLauncherEntryHost: CodexMcpLauncherEntryHost = {
   },
 };
 
+/**
+ * The daemon executable's hidden launcher mode (CAN-4117): the Codex
+ * app-server starts `<daemon> __codex-mcp-stdio-launcher <capabilityId>
+ * <routeId>` as an MCP stdio server. True when `args` ask for it; the relay
+ * then runs on its own and never starts a daemon.
+ */
 export function runRequestedCodexMcpLauncher(
   args: readonly string[],
   host: CodexMcpLauncherEntryHost = processLauncherEntryHost,
